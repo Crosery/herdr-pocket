@@ -1,0 +1,148 @@
+# One-click automated release pipeline:
+# 1. Runs preflight typecheck & tests on main.
+# 2. Bumps the SemVer version across all packages/apps (`scripts/set-version.mjs`).
+# 3. Uses existing `docs/releases/vX.Y.Z.md` or generates the 5-section Chinese release notes.
+# 4. Commits, creates an annotated tag (`git tag -a vX.Y.Z -F docs/releases/vX.Y.Z.md`), and pushes.
+# 5. Chains directly into `.github/workflows/release.yml` via `workflow_call` (no PAT required).
+name: Auto Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump strategy
+        required: true
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+          - custom
+      version:
+        description: Explicit SemVer when bump=custom (e.g. 0.3.0)
+        required: false
+        type: string
+        default: ""
+      channels:
+        description: Release channels (auto, all, or comma list e.g. desktop,android,ios)
+        required: false
+        type: string
+        default: auto
+      upload_testflight:
+        description: Explicit opt-in to upload signed iOS build to TestFlight (keep false for frequent patches)
+        required: false
+        type: boolean
+        default: false
+      notes:
+        description: Optional custom Chinese highlights (used only when docs/releases/vX.Y.Z.md does not exist yet)
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: Run preflight checks and preview version/notes without committing, tagging, or publishing
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.prep.outputs.tag }}
+      version: ${{ steps.prep.outputs.version }}
+      should_release: ${{ steps.publish_guard.outputs.should_release }}
+    steps:
+      - name: Enforce main branch for real releases
+        if: inputs.dry_run != true
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::Auto Release can only cut real releases from main (got ${GITHUB_REF}). Use dry_run=true on feature branches."
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Preflight checks (relay, hostd, update)
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm --filter @herdr-pocket/relay test
+          pnpm --filter @herdr-pocket/hostd test
+          pnpm --filter @herdr-pocket/update test
+          shellcheck -S warning scripts/*.sh
+      - name: Preflight checks (mobile typecheck)
+        working-directory: apps/mobile
+        run: |
+          pnpm install --frozen-lockfile --ignore-workspace
+          pnpm typecheck
+      - name: Prepare version and release notes
+        id: prep
+        env:
+          BUMP: ${{ inputs.bump }}
+          CUSTOM_VERSION: ${{ inputs.version }}
+          CUSTOM_NOTES: ${{ inputs.notes }}
+        run: |
+          args=(--bump "$BUMP" --write --github-output "$GITHUB_OUTPUT")
+          if [ -n "$CUSTOM_VERSION" ]; then
+            args+=(--version "$CUSTOM_VERSION")
+          fi
+          if [ -n "$CUSTOM_NOTES" ]; then
+            args+=(--notes "$CUSTOM_NOTES")
+          fi
+          node scripts/prepare-release.mjs "${args[@]}"
+      - name: Stamp version across workspace
+        run: node scripts/set-version.mjs "${{ steps.prep.outputs.version }}"
+      - name: Preview summary (dry-run or release)
+        run: |
+          {
+            echo "### Auto Release summary"
+            echo ""
+            echo "- **Version**: \`${{ steps.prep.outputs.version }}\` (tag \`${{ steps.prep.outputs.tag }}\`)"
+            echo "- **Previous tag**: \`${{ steps.prep.outputs.prev_tag || 'none' }}\` (${{ steps.prep.outputs.commit_count }} commits)"
+            echo "- **Channels**: \`${{ inputs.channels }}\`"
+            echo "- **TestFlight upload**: \`${{ inputs.upload_testflight }}\`"
+            echo "- **Dry run**: \`${{ inputs.dry_run }}\`"
+            echo "- **Notes file**: \`${{ steps.prep.outputs.notes_file }}\` (auto-created: \`${{ steps.prep.outputs.notes_created }}\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Commit version bump and push annotated tag
+        id: publish_guard
+        if: inputs.dry_run != true
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "release: ${{ steps.prep.outputs.tag }}"
+            git push origin HEAD:main
+          fi
+          git tag -a "${{ steps.prep.outputs.tag }}" -F "${{ steps.prep.outputs.notes_file }}"
+          git push origin "refs/tags/${{ steps.prep.outputs.tag }}"
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    permissions:
+      contents: write
+      packages: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+      channels: ${{ inputs.channels }}
+      upload_testflight: ${{ inputs.upload_testflight }}
+    secrets: inherit

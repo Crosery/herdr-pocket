@@ -79,6 +79,7 @@ export function groupMatchesPath(group, filePath) {
   if (
     filePath.startsWith("scripts/build-release-manifest") ||
     filePath.startsWith("scripts/detect-release-channels") ||
+    filePath.startsWith("scripts/prepare-release") ||
     filePath.startsWith("scripts/sync-carried-release-assets")
   ) {
     return false;
@@ -103,8 +104,13 @@ export function groupMatchesPath(group, filePath) {
         filePath === "Dockerfile"
       );
     case "android":
-    case "ios":
       return filePath.startsWith("apps/mobile/") || filePath.startsWith("packages/protocol/");
+    case "ios":
+      return (
+        filePath.startsWith("apps/mobile/") ||
+        filePath.startsWith("packages/protocol/") ||
+        filePath === "scripts/ios-sign-and-upload.sh"
+      );
     case "harmony":
       return (
         filePath.startsWith("apps/harmony/") ||
