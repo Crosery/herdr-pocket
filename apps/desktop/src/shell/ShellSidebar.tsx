@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ChevronDown, ChevronRight, Columns2, Laptop, PanelLeft, Pencil, Plus, QrCode, Radio, Rows2, Search, Server, Settings, SquareArrowOutUpRight, Terminal, Trash2 } from "lucide-react";
 import type { Agent } from "@herdr-pocket/protocol";
@@ -24,7 +24,7 @@ import {
 import { setInteractiveResizeActive } from "./splitMotion";
 import { updateStore } from "../lib/updates";
 import { useVisibleTick } from "../lib/layout";
-import { endPanelDrag, startPanelDrag } from "../lib/fileDrag";
+import { endPanelDrag, endTabDrag, hasTabDrag, readTabDrag, startPanelDrag } from "../lib/fileDrag";
 import { lastChange, listGroup, shortAgo, type ListGroup } from "./agentInfo";
 import { pullHostDocNow } from "./herdrDocSync";
 import { formatSidebarAgentRow } from "./sidebarAgentRow";
@@ -45,6 +45,7 @@ import {
   closeTabsForSpace,
   focusedLeafOfTab,
   focusTabPane,
+  moveTabToSpace,
   openAgentTab,
   openSettingsFrame,
   renameSpaceInShellStore,
@@ -367,6 +368,7 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
   onNewTerminal,
   onDeleteSpace,
   onContextMenuSpace,
+  onDropTabToSpace,
 }: {
   space: SidebarSpace;
   machineName: string;
@@ -384,17 +386,58 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
   onNewTerminal: (host: string, space: string) => void;
   onDeleteSpace: (space: SidebarSpace) => void;
   onContextMenuSpace: (x: number, y: number, space: SidebarSpace) => void;
+  onDropTabToSpace: (tabId: string, space: SidebarSpace) => void;
 }) {
   const pointerActivatedAtRef = useRef(0);
+  const [tabDropOver, setTabDropOver] = useState(false);
   const label = space.name;
   const hasSplit = splitPageCount > 0;
+
+  useEffect(() => {
+    if (!tabDropOver) return;
+    const clear = () => setTabDropOver(false);
+    window.addEventListener("dragend", clear, true);
+    window.addEventListener("drop", clear, true);
+    return () => {
+      window.removeEventListener("dragend", clear, true);
+      window.removeEventListener("drop", clear, true);
+    };
+  }, [tabDropOver]);
+
+  const handleDragOver = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (!hasTabDrag(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    if (!tabDropOver) setTabDropOver(true);
+  };
+
+  const handleDragLeave = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setTabDropOver(false);
+    }
+  };
+
+  const handleDrop = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (!hasTabDrag(e)) return;
+    const tabId = readTabDrag(e);
+    setTabDropOver(false);
+    if (!tabId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    endTabDrag();
+    onDropTabToSpace(tabId, space);
+  };
+
   return (
     <div
       role="button"
       tabIndex={0}
       aria-pressed={selected}
-      className={`v3-row v3-space${space.count === 0 ? " empty" : ""}${selected ? " selected" : ""}${isSplitPeerHover ? " is-split-peer-hover" : ""}`}
+      className={`v3-row v3-space${space.count === 0 ? " empty" : ""}${selected ? " selected" : ""}${isSplitPeerHover ? " is-split-peer-hover" : ""}${tabDropOver ? " is-tab-drop-over" : ""}`}
       title={collapsed ? `${machineName} · ${label}` : space.folder || undefined}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
       onPointerDown={(e) => {
         if (e.button !== 0 || e.ctrlKey || e.metaKey || e.altKey) return;
         if ((e.target as HTMLElement | null)?.closest("button")) return;
@@ -591,6 +634,19 @@ export const ShellSidebar = memo(function ShellSidebar({
   const handleDeleteSpace = useCallback((space: SidebarSpace) => {
     setDeleteSpaceTarget(space);
   }, []);
+  const handleDropTabToSpace = useCallback(
+    (tabId: string, space: SidebarSpace) => {
+      const tab = shellStore.get().tabs.find((t) => t.id === tabId);
+      if (!tab) return;
+      if (tab.kind === "agent" && !tab.split) {
+        toast("Agent 归属其终端空间，可拖动浏览器或文件标签移至其他空间");
+        return;
+      }
+      moveTabToSpace(tabId, space.id);
+      toast(`已移至空间「${space.name}」`);
+    },
+    [toast],
+  );
 
   useEffect(() => {
     if (!agentMenu && !spaceMenu) return;
@@ -1155,6 +1211,7 @@ export const ShellSidebar = memo(function ShellSidebar({
                               onNewTerminal={onNewTerminal}
                               onDeleteSpace={handleDeleteSpace}
                               onContextMenuSpace={handleSpaceContextMenu}
+                              onDropTabToSpace={handleDropTabToSpace}
                             />
                             {drawerExpanded && spTopo ? (
                               <div className="v3-space-pages-drawer" role="region" aria-label={`${s.name} 的标签页与分屏`}>

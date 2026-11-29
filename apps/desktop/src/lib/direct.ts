@@ -91,6 +91,7 @@ export const SAFE_AGAIN = new Set<RpcMethod>([
   "portal.bundleHtml",
   "browser.status",
   "browser.net",
+  "restore.list",
 ]);
 
 export type WebRtcSignaler = (offer: WebRtcOfferParams) => Promise<WebRtcAnswerResult>;

@@ -55,6 +55,45 @@ export interface DirectTunnelInfo {
   remoteAddr: string;
 }
 
+export interface SystemSoundItem {
+  id: string;
+  name: string;
+  label: string;
+  source: "macos" | "windows" | "linux";
+}
+
+export interface SoundCatalog {
+  platform: "macos" | "windows" | "linux" | "web";
+  systemSounds: SystemSoundItem[];
+  defaultBlocked: string;
+  defaultDone: string;
+  defaultError: string;
+}
+
+export interface NotificationStatus {
+  platform: "macos" | "windows" | "linux" | "web";
+  permission: "granted" | "denied" | "notDetermined" | "provisional" | "unknown";
+  canOpenSettings: boolean;
+  note?: string;
+}
+
+export interface SendNativeNotificationReq {
+  title: string;
+  body: string;
+  subtitle?: string;
+  osSound?: "default" | "none";
+  soundId?: string;
+  volume?: number;
+  forceForeground?: boolean;
+}
+
+export interface SendNativeNotificationResult {
+  delivered: boolean;
+  permission: "granted" | "denied" | "notDetermined" | "provisional" | "unknown";
+  backend: string;
+  detail?: string;
+}
+
 export interface Rect {
   x: number;
   y: number;
@@ -1165,6 +1204,28 @@ export const native = {
     inTauri()
       ? invoke<TrafficLightMetrics>("query_traffic_light_metrics").catch(() => UNSUPPORTED_TRAFFIC_LIGHTS)
       : UNSUPPORTED_TRAFFIC_LIGHTS,
+  notificationSoundCatalog: async (): Promise<SoundCatalog | null> =>
+    inTauri() ? invoke<SoundCatalog>("notification_sound_catalog").catch(() => null) : null,
+  notificationPlaySound: async (soundId: string, volume?: number): Promise<boolean> =>
+    inTauri()
+      ? invoke<boolean>("notification_play_sound", {
+          soundId,
+          volume: volume ?? null,
+        }).catch(() => false)
+      : false,
+  notificationPermissionStatus: async (): Promise<NotificationStatus | null> =>
+    inTauri() ? invoke<NotificationStatus>("notification_permission_status").catch(() => null) : null,
+  notificationOpenSettings: async (): Promise<void> =>
+    inTauri() ? invoke<void>("notification_open_settings") : Promise.reject(new Error("仅桌面端支持打开系统通知设置")),
+  notificationSendNative: async (req: SendNativeNotificationReq): Promise<SendNativeNotificationResult | null> =>
+    inTauri()
+      ? invoke<SendNativeNotificationResult>("notification_send_native", { req }).catch((e) => ({
+          delivered: false,
+          permission: "unknown" as const,
+          backend: "error",
+          detail: e instanceof Error ? e.message : String(e),
+        }))
+      : null,
   onTrafficLightMetrics: (cb: (metrics: TrafficLightMetrics) => void): (() => void) => {
     if (!inTauri()) return () => {};
     let alive = true;

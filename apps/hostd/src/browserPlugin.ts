@@ -111,7 +111,7 @@ async function fetchBridge<T>(bridge: BridgeFileInfo, path: string, body?: unkno
   return json;
 }
 
-function normalizeBridgeSpaces(raw: unknown): BrowserSpaceSummary[] {
+function normalizeBridgeSpaces(raw: unknown, includePreviews = false): BrowserSpaceSummary[] {
   if (!Array.isArray(raw)) return [];
   return raw
     .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
@@ -125,6 +125,12 @@ function normalizeBridgeSpaces(raw: unknown): BrowserSpaceSummary[] {
       ...(typeof s.handoffReason === "string" ? { handoffReason: s.handoffReason } : {}),
       ...(typeof s.activePage === "string" ? { activePage: s.activePage } : {}),
       ...(typeof s.portalId === "string" ? { portalId: s.portalId } : {}),
+      ...(typeof s.hostId === "string" ? { hostId: s.hostId } : {}),
+      ...(typeof s.profileId === "string" ? { profileId: s.profileId } : {}),
+      ...(typeof s.profileLabel === "string" ? { profileLabel: s.profileLabel } : {}),
+      ...(typeof s.ownerAgentId === "string" ? { ownerAgentId: s.ownerAgentId } : {}),
+      ...(typeof s.revision === "number" ? { revision: s.revision } : {}),
+      ...(includePreviews && typeof s.previewDataUrl === "string" ? { previewDataUrl: s.previewDataUrl } : {}),
       ...(typeof s.networkCount === "number" ? { networkCount: s.networkCount } : {}),
       ...(s.cursor && typeof s.cursor === "object" ? { cursor: s.cursor as BrowserSpaceSummary["cursor"] } : {}),
       ...(typeof s.headed === "boolean" ? { headed: s.headed } : {}),
@@ -135,8 +141,10 @@ function normalizeBridgeSpaces(raw: unknown): BrowserSpaceSummary[] {
             .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === "object"))
             .map((p) => ({
               label: String(p.label ?? "p1"),
+              ...(typeof p.pageId === "string" ? { pageId: p.pageId } : {}),
               title: String(p.title ?? ""),
               url: String(p.url ?? "about:blank"),
+              ...(typeof p.origin === "string" ? { origin: p.origin } : {}),
               active: Boolean(p.active),
               ...(typeof p.targetId === "string" ? { targetId: p.targetId } : {}),
               ...(typeof p.portalId === "string" ? { portalId: p.portalId } : {}),
@@ -145,6 +153,7 @@ function normalizeBridgeSpaces(raw: unknown): BrowserSpaceSummary[] {
               ...(typeof p.canGoBack === "boolean" ? { canGoBack: p.canGoBack } : {}),
               ...(typeof p.canGoForward === "boolean" ? { canGoForward: p.canGoForward } : {}),
               ...(typeof p.snapshotId === "string" ? { snapshotId: p.snapshotId } : {}),
+              ...(typeof p.documentGeneration === "number" ? { documentGeneration: p.documentGeneration } : {}),
             }))
         : [],
     }));
@@ -217,7 +226,8 @@ export async function startResidentBrowserBridge(
           sendJson(res, 200, { enabled: false, backend: "none", spaces: [], resident: true, platform: process.platform });
           return;
         }
-        const status = await engine.getStatus();
+        // Local HTTP bridge is the CLI/Agent channel — never leak preview thumbnails of other/user spaces.
+        const status = await engine.getStatus({ includePreviews: false });
         sendJson(res, 200, status);
         return;
       }
@@ -228,7 +238,8 @@ export async function startResidentBrowserBridge(
           sendJson(res, 403, { code: "unsupported", error: DISABLED_MSG });
           return;
         }
-        const out = await engine.act(body);
+        // Local HTTP bridge is the CLI/Agent channel — force actor="agent" so callers cannot spoof actor="user".
+        const out = await engine.act({ ...body, actor: "agent" });
         sendJson(res, 200, out);
         return;
       }
@@ -351,14 +362,15 @@ function classifyEngineError(err: unknown): BrowserPluginError {
 }
 
 export async function getBrowserStatus(
-  opts?: BrowserPluginOptions,
+  opts?: BrowserPluginOptions & { includePreviews?: boolean },
 ): Promise<RpcResult<"browser.status">> {
+  const includePreviews = opts?.includePreviews === true;
   if (!isAiBrowserEnabled(opts)) {
     return { enabled: false, backend: "none", spaces: [] };
   }
 
   if (opts?.engine || opts?.inHostd) {
-    return getEngineForLocal(opts).getStatus();
+    return getEngineForLocal(opts).getStatus({ includePreviews });
   }
 
   // Explicit bridge path (used by unit tests and custom bridge setups)
@@ -383,7 +395,7 @@ export async function getBrowserStatus(
               : explicit.kind === "hostd"
                 ? "cdp"
                 : "desktop",
-          spaces: normalizeBridgeSpaces(res.spaces),
+          spaces: normalizeBridgeSpaces(res.spaces, false),
           ...(typeof res.activeSpaceId === "string" ? { activeSpaceId: res.activeSpaceId } : {}),
           ...(typeof res.chromePath === "string" ? { chromePath: res.chromePath } : {}),
           ...(typeof res.resident === "boolean" ? { resident: res.resident } : {}),
@@ -402,7 +414,7 @@ export async function getBrowserStatus(
         return {
           enabled: res.enabled !== false,
           backend: res.backend === "cdp" || res.backend === "desktop" || res.backend === "none" ? res.backend : "cdp",
-          spaces: normalizeBridgeSpaces(res.spaces),
+          spaces: normalizeBridgeSpaces(res.spaces, false),
           ...(typeof res.activeSpaceId === "string" ? { activeSpaceId: res.activeSpaceId } : {}),
           ...(typeof res.chromePath === "string" ? { chromePath: res.chromePath } : {}),
           resident: true,
@@ -426,7 +438,7 @@ export async function getBrowserStatus(
   }
 
   const bin = await findChromiumBinary(process.platform, process.env, { preferHeadlessShell: true }).catch(() => null);
-  const existingSpaces = sharedEngine ? (await sharedEngine.getStatus()).spaces : [];
+  const existingSpaces = sharedEngine ? (await sharedEngine.getStatus({ includePreviews })).spaces : [];
   return {
     enabled: true,
     backend: bin || existingSpaces.length > 0 ? "cdp" : "none",

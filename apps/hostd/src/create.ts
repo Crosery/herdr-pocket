@@ -15,6 +15,7 @@ import { base, run } from "./util.ts";
 export const LAUNCHERS: Array<LaunchOption & { argv: string[] }> = [
   { id: "shell", label: "终端", argv: [], takesTask: false },
   { id: "claude", label: "Claude Code", argv: ["claude"], takesTask: true },
+  { id: "antigravity", label: "Antigravity", argv: ["agy"], takesTask: false },
   { id: "codex", label: "Codex", argv: ["codex"], takesTask: true },
   { id: "omp", label: "omp", argv: ["omp"], takesTask: true },
   { id: "opencode", label: "OpenCode", argv: ["opencode"], takesTask: false },

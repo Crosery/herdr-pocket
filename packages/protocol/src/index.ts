@@ -676,6 +676,24 @@ export function isStaleWorkingAfterTurnEnd(opts: {
   return opts.statusSince <= turnEndTs - STALE_WORKING_STATUS_SLACK_MS;
 }
 
+/** A recorded interrupted agent or recent stopped Uniflo root session eligible for fast 1-click recovery. */
+export interface RestorableSession {
+  id: string;
+  source: "tracked_lost" | "uniflo_recent";
+  reason: "shell_reset" | "crash_lost" | "recent_stopped";
+  harness: string;
+  title?: string;
+  sessionKey?: string;
+  address?: string;
+  where?: string;
+  spaceId?: string;
+  cwd?: string;
+  model?: string;
+  lastStatus?: AgentStatus;
+  lastSeenAt: number;
+  canResume: boolean;
+}
+
 // ---------------------------------------------------------------------------
 // RPC methods a host serves (callable by viewers and by other hosts)
 // ---------------------------------------------------------------------------
@@ -1056,7 +1074,10 @@ export interface RpcMethods {
   };
   /** Optional built-in AI Browser status (disabled by default via `plugins.aiBrowser`). */
   "browser.status": {
-    params: Record<string, never>;
+    params: {
+      /** Opt-in lightweight preview thumbnails for authenticated UI Hubs (omitted by default for CLI/Agent calls). */
+      includePreviews?: boolean;
+    };
     result: {
       enabled: boolean;
       backend: "desktop" | "cdp" | "none";
@@ -1132,6 +1153,18 @@ export interface RpcMethods {
       toX?: number;
       toY?: number;
       agentKey?: string;
+      /** Caller role: `"user"` for direct human UI toolbar actions, `"agent"` (default) for automated callers. */
+      actor?: "agent" | "user";
+      /** Retryable idempotency key for explicit space creation (same agent + createKey returns the same space). */
+      createKey?: string;
+      /** Explicitly create a fresh dedicated space instead of reusing an existing active space. */
+      explicitCreate?: boolean;
+      /** Profile isolation mode when opening a space (`"persistent"` default or `"ephemeral"` isolated context). */
+      profileMode?: "persistent" | "ephemeral";
+      /** Optional named profile identifier attached to the space. */
+      profileId?: string;
+      /** Optional expected space revision for optimistic write-lease enforcement. */
+      expectedRevision?: number;
     };
     result: {
       ok: boolean;
@@ -1143,6 +1176,10 @@ export interface RpcMethods {
       title?: string;
       ownership: BrowserSpaceOwnership;
       handoffReason?: string;
+      revision?: number;
+      documentGeneration?: number;
+      profileId?: string;
+      profileLabel?: string;
       snapshot?: string;
       snapshotId?: string;
       popups?: Array<{ label: string; targetId: string; url: string }>;
@@ -1167,6 +1204,7 @@ export interface RpcMethods {
       tabs?: BrowserSpacePageSummary[];
       doctor?: Record<string, unknown>;
       cursor?: BrowserCursorOverlay;
+      ambiguousCandidates?: Array<{ ref?: string; role: string; label: string; selectorHint?: string }>;
       code?: string;
       note?: string;
     };
@@ -1178,6 +1216,9 @@ export interface RpcMethods {
       spaceId?: string;
       timeoutMs?: number;
       agentKey?: string;
+      createKey?: string;
+      profileMode?: "persistent" | "ephemeral";
+      profileId?: string;
     };
     result: {
       ok: boolean;
@@ -1209,6 +1250,30 @@ export interface RpcMethods {
       body?: BrowserNetworkBodyResult;
       total?: number;
     };
+  };
+  /** List crash-interrupted tracked agents & recent stopped Uniflo root sessions for 1-click recovery. */
+  "restore.list": {
+    params: { includeUnifloRecent?: boolean; limit?: number };
+    result: {
+      autoResume: boolean;
+      unifloReady: boolean;
+      trackedLostCount: number;
+      items: RestorableSession[];
+    };
+  };
+  /** One-click resume a lost tracked agent (in-place shell or new kept terminal) or a stopped Uniflo session. */
+  "restore.resume": {
+    params: { id?: string; address?: string; sessionKey?: string; space?: string; all?: boolean };
+    result: {
+      resumed: Array<{ id: string; agent: string; terminal: string; space: string; harness: string; title?: string; inPlace: boolean }>;
+      skipped: number;
+      errors: string[];
+    };
+  };
+  /** Dismiss a tracked lost session from the recovery banner without launching it. */
+  "restore.dismiss": {
+    params: { id?: string; address?: string; sessionKey?: string; all?: boolean };
+    result: { ok: true; dismissed: number };
   };
 }
 
@@ -1296,8 +1361,10 @@ export interface BrowserNetworkBodyResult {
 
 export interface BrowserSpacePageSummary {
   label: string;
+  pageId?: string;
   title: string;
   url: string;
+  origin?: string;
   active?: boolean;
   targetId?: string;
   portalId?: string;
@@ -1306,6 +1373,7 @@ export interface BrowserSpacePageSummary {
   canGoBack?: boolean;
   canGoForward?: boolean;
   snapshotId?: string;
+  documentGeneration?: number;
 }
 
 export interface BrowserSpaceSummary {
@@ -1318,6 +1386,11 @@ export interface BrowserSpaceSummary {
   activePage?: string;
   portalId?: string;
   hostId?: string;
+  profileId?: string;
+  profileLabel?: string;
+  ownerAgentId?: string;
+  revision?: number;
+  previewDataUrl?: string;
   networkCount?: number;
   cursor?: BrowserCursorOverlay;
   headed?: boolean;

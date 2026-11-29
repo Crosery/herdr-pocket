@@ -61,8 +61,8 @@ Look and talk (works with any computer on the relay)
 
 Browser (cross-platform built-in Chromium CDP AI Browser; enable via plugins.aiBrowser)
   browser skill|doctor|status [--json]
-  browser run [-e <code>] [--space <id>] [--timeout <ms>]   (reads stdin when -e omitted)
-  browser open|navigate <url> [--space <id>] [--page <label>] [--label <text>]
+  browser run [-e <code>] [--space <id>] [--agent <key>] [--create-key <key>] [--profile-mode persistent|ephemeral] [--timeout <ms>]   (reads stdin when -e omitted)
+  browser open|navigate <url> [--space <id>] [--page <label>] [--label <text>] [--agent <key>] [--create-key <key>] [--new-space] [--profile-mode persistent|ephemeral]
   browser back|forward|reload [--space <id>] [--page <label>]
   browser snapshot [--full-page] [--diff] [--subtree <@eN>] [--max-chars N]
   browser click|dblclick|hover <@eN|text=...|css> [--space <id>] [--page <label>]
@@ -75,7 +75,7 @@ Browser (cross-platform built-in Chromium CDP AI Browser; enable via plugins.aiB
   browser eval <js> | fetch <url> [--method POST] [--body ...] | cdp <Method> [json]
   browser screenshot [absPath] [--full-page] | tabs list|open|switch|close [arg]
   browser dialog accept|dismiss [text] | upload <target> <file1,file2>
-  browser handoff|takeover|resume|popout|finish [--keep p1,p2] [--reason <text>]
+  browser handoff|takeover|popout|finish [--keep p1,p2] [--reason <text>]
 
 <device> is a device name or id; <agent> is a local id such as t42.
 
@@ -724,11 +724,28 @@ async function browserCli(argv: string[]): Promise<void> {
       body: { type: "string" },
       headers: { type: "string" },
       "snapshot-id": { type: "string" },
+      agent: { type: "string" },
+      "create-key": { type: "string" },
+      "new-space": { type: "boolean" },
+      "profile-mode": { type: "string" },
+      "profile-id": { type: "string" },
     },
   });
   const subRaw = positionals[0] || "status";
   const sub = subRaw === "goto" ? "navigate" : subRaw === "nodejs" ? "run" : subRaw;
   const timeoutMs = values.timeout ? Number(values.timeout) : undefined;
+  const agentKey =
+    values.agent?.trim() ||
+    process.env.HERDR_AGENT_KEY?.trim() ||
+    process.env.HERDR_TERMINAL?.trim() ||
+    undefined;
+  const createKey = values["create-key"]?.trim() || undefined;
+  const profileModeRaw = values["profile-mode"]?.trim();
+  if (profileModeRaw && profileModeRaw !== "persistent" && profileModeRaw !== "ephemeral") {
+    fail(`unknown --profile-mode: ${profileModeRaw} (expected persistent|ephemeral)`);
+  }
+  const profileMode = profileModeRaw as "persistent" | "ephemeral" | undefined;
+  const profileId = values["profile-id"]?.trim() || undefined;
 
   try {
     if (sub === "skill" || sub === "guide" || sub === "help") {
@@ -792,6 +809,10 @@ async function browserCli(argv: string[]): Promise<void> {
         script,
         spaceId: values.space,
         ...(timeoutMs && Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
+        ...(agentKey ? { agentKey } : {}),
+        ...(createKey ? { createKey } : {}),
+        ...(profileMode ? { profileMode } : {}),
+        ...(profileId ? { profileId } : {}),
       });
       if (values.json) {
         console.log(JSON.stringify(res, null, 2));
@@ -822,6 +843,7 @@ async function browserCli(argv: string[]): Promise<void> {
           includeBuffered: values["include-buffered"] ?? true,
           includeBody: values["include-body"] ?? true,
           ...(values.status ? { expect: { status: Number(values.status) } } : {}),
+          ...(agentKey ? { agentKey } : {}),
         });
         console.log(JSON.stringify(values.json ? res : res.response ?? res, null, 2));
         return;
@@ -900,6 +922,11 @@ async function browserCli(argv: string[]): Promise<void> {
       keep: values.keep ? values.keep.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
       ...(timeoutMs && Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
       ...(values["snapshot-id"] ? { snapshotId: values["snapshot-id"] } : {}),
+      ...(agentKey ? { agentKey } : {}),
+      ...(createKey ? { createKey } : {}),
+      ...(values["new-space"] ? { explicitCreate: true } : {}),
+      ...(profileMode ? { profileMode } : {}),
+      ...(profileId ? { profileId } : {}),
     };
     if (op === "open" || op === "navigate") {
       params.url = positionals[1] || "about:blank";

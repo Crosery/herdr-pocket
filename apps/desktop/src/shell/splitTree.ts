@@ -29,6 +29,7 @@ export type PaneContent =
       title: string;
       portalId?: string;
       spaceKey?: string | null;
+      globalPinned?: boolean;
     }
   | {
       kind: "diff";

@@ -54,6 +54,7 @@ import { extractCommandFromTerminalScreenLine } from "./portal/shims.ts";
 import { ToolUpdateManager } from "./toolUpdate.ts";
 import { UnifloAdapter, harnessId } from "./uniflo.ts";
 import { SessionHints } from "./sessionhint.ts";
+import { AgentSessionRestorer } from "./sessionRestore.ts";
 import { base, debounce } from "./util.ts";
 import { InputWaits } from "./waiting.ts";
 import { typeFirstTask, type TypeTaskOptions } from "./firsttask.ts";
@@ -107,6 +108,8 @@ const MUTATING = new Set([
   "herdr.command",
   "herdr.doc.set",
   "sessions.resume",
+  "restore.resume",
+  "restore.dismiss",
   "git.stage",
   "git.unstage",
   "git.discard",
@@ -159,6 +162,8 @@ export interface HostOptions {
   /** Device ids allowed to drive this computer. Empty = every paired device. */
   allow?: string[];
   readOnly?: boolean;
+  /** Override path for crash/reboot session restore state (used by tests). */
+  restoreStatePath?: string;
   log?: (msg: string) => void;
 }
 
@@ -218,6 +223,7 @@ export class Host {
   portal: PortalManager;
   chunkedPut: ChunkedPutManager;
   toolUpdater: ToolUpdateManager;
+  sessionRestorer: AgentSessionRestorer;
   private sendQueues = new Map<string, Array<{ id: string; text: string; enter: boolean; delivery?: "auto" | "steer" }>>();
   private queueSeq = 0;
   private subscreenByAgent = new Map<string, "viewer" | "pager">();
@@ -400,6 +406,37 @@ export class Host {
       portalTickets: this.portal.tickets,
       log: (level, kind, msg, data) => this.note(level, kind, msg, data),
     });
+    this.sessionRestorer = new AgentSessionRestorer({
+      statePath: opts.restoreStatePath,
+      deviceId: () => this.deviceId,
+      writable: () => !this.opts.readOnly,
+      autoResumeEnabled: () =>
+        !this.opts.readOnly &&
+        this.opts.config.autoResume !== false &&
+        process.env.HERDR_POCKET_AUTO_RESUME !== "0",
+      getTerminals: () => this.hc.terminals,
+      refreshLiveTerminals: () => this.hc.list(),
+      listAllTerminals: () => this.hc.listAll(),
+      setKeep: (addr, enabled) => this.hc.setKeep(addr, enabled),
+      sendToTerminal: (addr, cmd) => this.hc.send(addr, cmd, true),
+      snapshotTerminalTail: (addr, lines = 6) => this.hc.snapshotText(addr, lines),
+      respawnTerminal: (o) =>
+        this.newTerminal(
+          () => this.app.open({ space: o.space, folder: o.folder, argv: o.argv }),
+          o.argv,
+          o.folder,
+          { space: o.space, spaceName: o.spaceName, tabName: o.tabName },
+        ),
+      rootSessionKey: (key) => (this.sources.includes("uniflo") ? this.uniflo.rootSessionKey(key) : key),
+      unifloReady: () => this.sources.includes("uniflo"),
+      listRecentUnifloSessions: (limit) =>
+        this.sources.includes("uniflo") ? this.uniflo.list(undefined, limit).catch(() => []) : Promise.resolve([]),
+      unifloResume: (key) =>
+        this.sources.includes("uniflo") ? this.uniflo.resume(key).catch(() => null) : Promise.resolve(null),
+      installedLaunchers: () => this.installed(),
+      collectAgents: () => this.collect(),
+      log: (level, msg, data) => this.note(level, "restore", msg, data),
+    });
   }
 
   /** Direct links are on unless `"direct": false` in hostd.json or HERDR_POCKET_DIRECT=0. */
@@ -573,6 +610,7 @@ export class Host {
         void this.refreshNames().then(() => this.publish());
       });
       this.hc.start();
+      this.sessionRestorer.scheduleRecovery();
       void this.refreshNames();
       this.namesTimer = setInterval(() => void this.refreshNames(), 10_000);
       this.namesTimer.unref?.();
@@ -641,6 +679,7 @@ export class Host {
       this.portsDebounceTimer = null;
     }
     this.flushLogs();
+    this.sessionRestorer.stop();
     this.hc.stop();
     this.herdr.stop();
     this.uniflo.stop();
@@ -1058,6 +1097,9 @@ export class Host {
 
   private publishNow(): void {
     this.agents = this.collect();
+    if (this.sources.includes("hc")) {
+      this.sessionRestorer.observe(this.hc.terminals, this.agents);
+    }
     if (this.modelOverrides.size) {
       const byKey = new Map(this.agents.map((a) => [a.key, a] as const));
       for (const [k, ov] of this.modelOverrides.entries()) {
@@ -2688,6 +2730,7 @@ export class Host {
         this.hc,
         { names: this.names, herdr: this.herdr },
       );
+      this.sessionRestorer.forgetSpace(p.spaceId, p.spaceName);
       await Promise.all([this.hc.list().catch(() => undefined), this.refreshNames().catch(() => undefined)]);
       this.publishNow();
       return { ok: true as const, closedTerminals: res.closedTerminals };
@@ -2830,6 +2873,7 @@ export class Host {
         await this.hc.rm(a.localId).catch(() => {});
       }
       this.hc.terminals.delete(a.localId);
+      this.sessionRestorer.forgetTerminal(a.localId);
       await Promise.all([this.hc.list().catch(() => undefined), this.refreshNames().catch(() => undefined)]);
       this.publishNow();
       return { ok: true as const };
@@ -3137,13 +3181,25 @@ export class Host {
     "portal.egoSpaces": async (p) => {
       return this.portal.listEgoSpaces(p?.serverName);
     },
-    "browser.status": async () => {
-      return getBrowserStatus({ inHostd: true });
+    "browser.status": async (p, from) => {
+      const caller = this.devices.get(from);
+      const status = await getBrowserStatus({
+        inHostd: true,
+        includePreviews: caller?.kind === "viewer" && Boolean(p?.includePreviews),
+      });
+      if (!this.deviceId || !status.spaces.length) return status;
+      return {
+        ...status,
+        spaces: status.spaces.map((sp) => (sp.hostId ? sp : { ...sp, hostId: this.deviceId })),
+      };
     },
-    "browser.act": async (p) => {
+    "browser.act": async (p, from) => {
       this.writable();
+      const caller = this.devices.get(from);
+      // Only an authenticated viewer device may perform user-privileged browser actions (`actor: "user"`).
+      const safeParams = caller?.kind === "viewer" ? p : { ...p, actor: "agent" as const };
       try {
-        return await runBrowserAct(p, { inHostd: true });
+        return await runBrowserAct(safeParams, { inHostd: true });
       } catch (err) {
         if (err instanceof BrowserPluginError) {
           throw new RpcFailure(err.code, err.message);
@@ -3172,6 +3228,46 @@ export class Host {
         }
         throw err;
       }
+    },
+    "restore.list": async (p) => {
+      if (!this.sources.includes("hc")) {
+        return {
+          autoResume: !this.opts.readOnly && this.opts.config.autoResume !== false,
+          unifloReady: this.sources.includes("uniflo"),
+          trackedLostCount: 0,
+          items: [],
+        };
+      }
+      return this.sessionRestorer.listRestorable({
+        includeUnifloRecent: p?.includeUnifloRecent !== false,
+        limit: p?.limit,
+      });
+    },
+    "restore.resume": async (p) => {
+      this.writable();
+      this.needApp();
+      const res = await this.sessionRestorer.resumeSession({
+        id: typeof p?.id === "string" ? p.id.slice(0, 200) : undefined,
+        address: typeof p?.address === "string" ? p.address.slice(0, 80) : undefined,
+        sessionKey: typeof p?.sessionKey === "string" ? p.sessionKey.slice(0, 200) : undefined,
+        space: typeof p?.space === "string" ? p.space.slice(0, 100) : undefined,
+        all: p?.all === true,
+      });
+      if (res.resumed.length > 0) {
+        await Promise.all([this.hc.list().catch(() => undefined), this.refreshNames().catch(() => undefined)]);
+        this.publishNow();
+      }
+      return res;
+    },
+    "restore.dismiss": async (p) => {
+      this.writable();
+      const dismissed = this.sessionRestorer.dismissSession({
+        id: typeof p?.id === "string" ? p.id.slice(0, 200) : undefined,
+        address: typeof p?.address === "string" ? p.address.slice(0, 80) : undefined,
+        sessionKey: typeof p?.sessionKey === "string" ? p.sessionKey.slice(0, 200) : undefined,
+        all: p?.all === true,
+      });
+      return { ok: true as const, dismissed };
     },
   };
 }

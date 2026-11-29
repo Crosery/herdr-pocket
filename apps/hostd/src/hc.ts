@@ -19,6 +19,12 @@ export interface HcTerminal {
   argv?: string[];
   cwd?: string | null;
   state?: string; // live | finished
+  keep?: boolean;
+  die_with_parent?: boolean;
+  rm?: boolean;
+  exit_code?: number | null;
+  finished_ms?: number | null;
+  reason?: string | null;
   status?: { app?: string; state?: string; kind?: string | null; msg?: string } | null;
   status_ms?: number | null;
   title?: string | null;
@@ -1244,15 +1250,48 @@ export class HcAdapter extends EventEmitter {
     };
   }
 
+  /** Lists all terminals including `finished` ones (does not mutate live `this.terminals`). */
+  async listAll(): Promise<HcTerminal[]> {
+    const r = await this.oneShot("terminal.list", { all: true });
+    return Array.isArray(r?.result?.terminals) ? (r.result.terminals as HcTerminal[]) : [];
+  }
+
+  /** Enables or disables crash/reboot shell recovery (`hc keep <t>`) on a live terminal. */
+  async setKeep(address: string, enabled = true): Promise<void> {
+    await run(this.hcBin, enabled ? ["keep", address] : ["keep", "--off", address], { timeoutMs: 10_000 });
+    const t = this.terminals.get(address);
+    if (t) t.keep = enabled;
+  }
+
   /**
-   * Starts a program (empty argv: the shell) in a new terminal of hc's own, in `cwd`, and
-   * returns its address. For computers without the desktop app; it belongs to no space.
+   * Starts a program (empty argv: the shell) in a new kept terminal of hc's own, in `cwd`, and
+   * returns its address. Passes `--keep` so crash/reboot revives the terminal instead of losing it.
    */
   async spawnTerminal(argv: string[], cwd: string, env?: Record<string, string>): Promise<string> {
-    const out = await run(this.hcBin, ["run", "--bg", "--no-parent", "--no-notify", "--json", "--cwd", cwd, ...(argv.length ? ["--", ...argv] : [])], {
+    const execOpts = {
       timeoutMs: 30_000,
       ...(env ? { env: { ...process.env, ...env } } : {}),
-    });
+    };
+    const tail = argv.length ? ["--", ...argv] : [];
+    let out: string;
+    try {
+      out = await run(
+        this.hcBin,
+        ["run", "--bg", "--keep", "--no-parent", "--no-notify", "--json", "--cwd", cwd, ...tail],
+        execOpts,
+      );
+    } catch (err) {
+      // Older `hc` binaries without `--keep` still spawn cleanly without it.
+      if (/--keep|unexpected argument|unknown (?:option|flag)/i.test((err as Error).message)) {
+        out = await run(
+          this.hcBin,
+          ["run", "--bg", "--no-parent", "--no-notify", "--json", "--cwd", cwd, ...tail],
+          execOpts,
+        );
+      } else {
+        throw err;
+      }
+    }
     const line = out.trim().split("\n").pop() ?? "";
     let address: unknown;
     try {

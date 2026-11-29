@@ -1180,6 +1180,10 @@ export function MachinesPane({
     () => onlineHosts.filter((h) => Boolean(directMap[h.id])).length,
     [onlineHosts, directMap],
   );
+  const webrtcP2pCount = useMemo(
+    () => onlineHosts.filter((h) => Boolean(directMap[h.id]) && directMeta[h.id]?.linkKind === "webrtc-p2p").length,
+    [onlineHosts, directMap, directMeta],
+  );
   const totalAgentsCount = useMemo(
     () =>
       Object.values(agents)
@@ -1359,7 +1363,7 @@ export function MachinesPane({
         <div className="sf-net-stat">
           <span className="sf-net-stat-label">
             <Radio size={12} aria-hidden />
-            <span>直连通道</span>
+            <span>P2P / 直连通道</span>
           </span>
           <div className="sf-net-stat-val">
             <span className="mono">
@@ -1372,7 +1376,17 @@ export function MachinesPane({
           <span className="sf-net-stat-sub truncate">
             {onlineHosts.length === 0
               ? "暂无在线主机"
-              : `${directHostCount} 台直连 · ${Math.max(0, onlineHosts.length - directHostCount)} 台经中继`}
+              : (() => {
+                  const relayCount = Math.max(0, onlineHosts.length - directHostCount);
+                  const localOrLanCount = Math.max(0, directHostCount - webrtcP2pCount);
+                  if (webrtcP2pCount > 0 && localOrLanCount > 0) {
+                    return `${webrtcP2pCount} 台 P2P · ${localOrLanCount} 台直连 · ${relayCount} 台经中继`;
+                  }
+                  if (webrtcP2pCount > 0) {
+                    return `${directHostCount} 台直连（含 ${webrtcP2pCount} 台 P2P）· ${relayCount} 台经中继`;
+                  }
+                  return `${directHostCount} 台直连 · ${relayCount} 台经中继`;
+                })()}
           </span>
         </div>
 

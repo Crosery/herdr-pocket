@@ -146,6 +146,7 @@ export type AiBrowserTab = TabSplitFields & {
   title: string;
   portalId?: string;
   spaceKey?: string | null;
+  globalPinned?: boolean;
 };
 export type DiffTab = TabSplitFields & {
   id: string;
@@ -297,6 +298,7 @@ export function tabToPaneContent(tab: ShellTab): PaneContent {
       title: tab.title,
       ...(tab.portalId ? { portalId: tab.portalId } : {}),
       ...(tab.spaceKey !== undefined ? { spaceKey: tab.spaceKey } : {}),
+      ...(tab.globalPinned ? { globalPinned: true } : {}),
     };
   }
   return {
@@ -410,13 +412,48 @@ export function visibleTabsForSpace(
       if (matchedSpaceId && t.docSpaceId && t.docSpaceId === matchedSpaceId) return true;
       return t.docSpaceName === selName;
     }
-    return tabLeaves(t).some((l) => {
-      if (l.content.kind === "ai-browser" && !l.content.spaceKey && (!selHost || l.content.hostId === selHost)) {
-        return true;
+    const leaves = tabLeaves(t);
+    // Only tabs made solely of globally pinned AI browser panes appear across every workspace;
+    // once split with a workspace-scoped agent/file pane, the tab stays scoped to that workspace.
+    if (leaves.length > 0 && leaves.every((l) => l.content.kind === "ai-browser" && Boolean(l.content.globalPinned))) {
+      return true;
+    }
+    return leaves.some((l) => {
+      if (l.content.kind === "ai-browser" && !l.content.spaceKey && !l.content.globalPinned) {
+        return !selHost || l.content.hostId === selHost;
       }
       return paneContentSpaceKey(l.content, lookupAgent) === selectedSpace;
     });
   });
+}
+
+/**
+ * Picks a workspace-scoped agent to split beside a browser pane without ever stealing an
+ * agent that belongs to a different workspace on the same host.
+ */
+export function pickSplitPartnerAgentKey(
+  tabs: ShellTab[],
+  selectedSpace: string | null,
+  agents: readonly (AgentSpaceRef & { key: string })[],
+  hostSpacesMap?: Record<string, readonly Pick<SpaceInfo, "id" | "name">[]>,
+  excludeTabId?: string,
+): string | null {
+  const byKey = new Map(agents.map((a) => [a.key, a] as const));
+  const lookup = (k: string) => byKey.get(k);
+  const vis = visibleTabsForSpace(tabs, selectedSpace, lookup, hostSpacesMap);
+  for (const t of vis) {
+    if (t.id === excludeTabId) continue;
+    for (const leaf of tabLeaves(t)) {
+      if (leaf.content.kind !== "agent") continue;
+      const ag = byKey.get(leaf.content.agentKey);
+      if (!selectedSpace || (ag && spaceKeyFromAgent(ag) === selectedSpace)) {
+        return leaf.content.agentKey;
+      }
+    }
+  }
+  if (!selectedSpace) return null;
+  const sameSpaceAgent = agents.find((a) => spaceKeyFromAgent(a) === selectedSpace);
+  return sameSpaceAgent?.key ?? null;
 }
 
 export function activeTabIdForSpace(
@@ -457,6 +494,10 @@ export interface ShellState {
   palette: false | "command" | "jump";
   /** Agent shown in the peek overlay (a sub-agent or a row opened without a tab). */
   peek: string | null;
+  /** Global Ego-style Browser Spaces Hub overlay open state (transient, not persisted). */
+  browserHubOpen: boolean;
+  /** Session Recovery modal (Herdr × Uniflo) open state (transient, not persisted). */
+  recoveryOpen: boolean;
 }
 
 const KEY = "herdr-pocket-shell";
@@ -620,6 +661,8 @@ export const shellStore = createStore<ShellState>({
   settings: null,
   palette: false,
   peek: null,
+  browserHubOpen: false,
+  recoveryOpen: false,
 });
 
 const SHELL_PERSIST_DEBOUNCE_MS = 120;
@@ -852,6 +895,7 @@ export function contentToStandaloneTab(content: PaneContent, id: string, primary
       title: content.title,
       ...(content.portalId ? { portalId: content.portalId } : {}),
       ...(content.spaceKey !== undefined ? { spaceKey: content.spaceKey } : {}),
+      ...(content.globalPinned ? { globalPinned: true } : {}),
       ...paneField,
     };
   }
@@ -1385,11 +1429,77 @@ export function openAiBrowserTab(
   opts?: { portalId?: string; spaceKey?: string | null; focus?: boolean; splitBesideActive?: boolean },
 ): void {
   const s = shellStore.get();
-  const id = `aib:${hostId}:${spaceId}`;
   const lookup = makeLiveAgentLookup();
   const spacesMap = liveStore.get().spaces;
   const scope = opts?.spaceKey !== undefined ? opts.spaceKey : s.selectedSpace;
-  const hit = findTabWithLeaf(s.tabs, (c) => c.kind === "ai-browser" && c.hostId === hostId && c.spaceId === spaceId);
+  const content: PaneContent = {
+    kind: "ai-browser",
+    hostId,
+    spaceId,
+    title: title || "AI 浏览器",
+    ...(opts?.portalId ? { portalId: opts.portalId } : {}),
+    spaceKey: scope ?? null,
+  };
+
+  if (opts?.splitBesideActive) {
+    const activeId =
+      activeTabIdForSpace(
+        { tabs: s.tabs, active: s.active, selectedSpace: scope, activeBySpace: s.activeBySpace },
+        lookup,
+        spacesMap,
+      ) ?? s.active;
+    const activeTab = activeId ? s.tabs.find((t) => t.id === activeId) : undefined;
+    if (activeTab) {
+      const existingInActive = tabLeaves(activeTab).find(
+        (l) => l.content.kind === "ai-browser" && l.content.hostId === hostId && l.content.spaceId === spaceId,
+      );
+      if (existingInActive) {
+        set(
+          focusTabAndLeaf(
+            s,
+            activeTab,
+            existingInActive.id,
+            scope,
+            lookup,
+            spacesMap,
+            (c) =>
+              c.kind === "ai-browser"
+                ? { ...c, title: title || c.title, ...(opts?.portalId ? { portalId: opts.portalId } : {}) }
+                : c,
+            { capturePeek: true },
+          ),
+        );
+        return;
+      }
+      splitTabPane(activeTab.id, null, "right", content);
+      return;
+    }
+  }
+
+  // Search only tabs/leaves already visible in `scope` so opening the same Browser Space in another workspace
+  // creates an independent tab instance in that workspace without stealing tabs from other workspaces.
+  const scopeHost = scope && scope.includes("\u0000") ? scope.slice(0, scope.indexOf("\u0000")) : "";
+  let hit: { tab: ShellTab; leaf: SplitLeafNode } | null = null;
+  for (const tab of s.tabs) {
+    const tabVisibleInScope =
+      scope === null || visibleTabsForSpace([tab], scope, lookup, spacesMap).length > 0;
+    for (const leaf of tabLeaves(tab)) {
+      const c = leaf.content;
+      if (c.kind !== "ai-browser" || c.hostId !== hostId || c.spaceId !== spaceId) continue;
+      const leafVisibleInScope =
+        scope === null ||
+        Boolean(c.globalPinned) ||
+        (c.spaceKey ?? null) === scope ||
+        (!c.spaceKey && (!scopeHost || c.hostId === scopeHost)) ||
+        tabVisibleInScope;
+      if (leafVisibleInScope) {
+        hit = { tab, leaf };
+        break;
+      }
+    }
+    if (hit) break;
+  }
+
   if (hit) {
     if (opts?.focus === false) {
       set((prev) => ({
@@ -1423,7 +1533,6 @@ export function openAiBrowserTab(
                 ...c,
                 title: title || c.title,
                 ...(opts?.portalId ? { portalId: opts.portalId } : {}),
-                ...(scope ? { spaceKey: scope } : {}),
               }
             : c,
         { capturePeek: true },
@@ -1432,20 +1541,9 @@ export function openAiBrowserTab(
     return;
   }
 
-  const content: PaneContent = {
-    kind: "ai-browser",
-    hostId,
-    spaceId,
-    title: title || "AI 浏览器",
-    ...(opts?.portalId ? { portalId: opts.portalId } : {}),
-    ...(scope ? { spaceKey: scope } : {}),
-  };
-
-  if (opts?.splitBesideActive && s.active) {
-    splitActivePaneWithContent("right", content);
-    return;
-  }
-
+  const baseId = scope ? `aib:${hostId}:${spaceId}@${scope}` : `aib:${hostId}:${spaceId}`;
+  const existingIds = new Set(s.tabs.map((t) => t.id));
+  const id = existingIds.has(baseId) ? `${baseId}:${makeSplitId("p")}` : baseId;
   const tab: AiBrowserTab = {
     id,
     kind: "ai-browser",
@@ -1453,7 +1551,7 @@ export function openAiBrowserTab(
     spaceId,
     title: title || "AI 浏览器",
     ...(opts?.portalId ? { portalId: opts.portalId } : {}),
-    ...(scope ? { spaceKey: scope } : {}),
+    spaceKey: scope ?? null,
   };
   if (opts?.focus === false) {
     set({ tabs: [...s.tabs, tab] });
@@ -1462,6 +1560,111 @@ export function openAiBrowserTab(
   set({
     tabs: [...s.tabs, tab],
     ...activationTransition(s, id, scope, lookup, spacesMap, { capturePeek: true }),
+  });
+}
+
+function isMovablePaneKind(kind: PaneContent["kind"]): boolean {
+  return kind === "ai-browser" || kind === "web" || kind === "file" || kind === "diff" || kind === "portal";
+}
+
+function updateMovableLeavesSpaceKey(node: SplitNode, targetSpaceKey: string | null): SplitNode {
+  if (node.type === "leaf") {
+    if (!isMovablePaneKind(node.content.kind)) return node;
+    if (node.content.kind === "ai-browser") {
+      return {
+        ...node,
+        content: {
+          ...node.content,
+          spaceKey: targetSpaceKey,
+          globalPinned: targetSpaceKey === null,
+        },
+      };
+    }
+    return {
+      ...node,
+      content: {
+        ...node.content,
+        spaceKey: targetSpaceKey,
+      } as PaneContent,
+    };
+  }
+  return {
+    ...node,
+    children: node.children.map((ch) => updateMovableLeavesSpaceKey(ch, targetSpaceKey)),
+  };
+}
+
+/**
+ * Moves a tab (and all movable leaves inside its split layout) to `targetSpaceKey`,
+ * or pins it globally across all spaces when `targetSpaceKey === null`.
+ */
+export function moveTabToSpace(tabId: string, targetSpaceKey: string | null): void {
+  const lookup = makeLiveAgentLookup();
+  const spacesMap = liveStore.get().spaces;
+  set((s) => {
+    const target = s.tabs.find((t) => t.id === tabId);
+    if (!target) return s;
+
+    const nextTabs = s.tabs.map((t) => {
+      if (t.id !== tabId) return t;
+      const {
+        docHostId: _docHostId,
+        docSpaceId: _docSpaceId,
+        docSpaceName: _docSpaceName,
+        ...rest
+      } = t;
+      let updated: ShellTab =
+        rest.kind === "ai-browser"
+          ? { ...rest, spaceKey: targetSpaceKey, globalPinned: targetSpaceKey === null }
+          : rest.kind !== "agent"
+            ? ({ ...rest, spaceKey: targetSpaceKey } as ShellTab)
+            : ({ ...rest } as ShellTab);
+      if (updated.split) {
+        updated = {
+          ...updated,
+          split: {
+            ...updated.split,
+            root: updateMovableLeavesSpaceKey(updated.split.root, targetSpaceKey),
+          },
+        };
+      }
+      return updated;
+    });
+
+    const nextBySpace: Record<string, string | null> = {};
+    for (const [k, v] of Object.entries(s.activeBySpace)) {
+      if (v !== tabId) {
+        nextBySpace[k] = v;
+        continue;
+      }
+      const scope = k === ALL_SPACES_KEY ? null : k;
+      const vis = visibleTabsForSpace(nextTabs, scope, lookup, spacesMap);
+      nextBySpace[k] = vis.some((t) => t.id === tabId) ? tabId : (vis[0]?.id ?? null);
+    }
+
+    if (targetSpaceKey !== null) {
+      nextBySpace[targetSpaceKey] = tabId;
+    }
+
+    const curScopeKey = s.selectedSpace ?? ALL_SPACES_KEY;
+    const curVisible = visibleTabsForSpace(nextTabs, s.selectedSpace, lookup, spacesMap);
+    const nextActive =
+      s.active && curVisible.some((t) => t.id === s.active)
+        ? s.active
+        : (curVisible[0]?.id ?? null);
+    nextBySpace[curScopeKey] = nextActive;
+
+    logAction("ui", "ui.tab.moveSpace", {
+      kind: target.kind,
+      global: targetSpaceKey === null,
+    });
+
+    return {
+      ...s,
+      tabs: nextTabs,
+      active: nextActive,
+      activeBySpace: nextBySpace,
+    };
   });
 }
 
@@ -2195,6 +2398,32 @@ export function setPalette(open: false | "command" | "jump"): void {
 
 export function setPeek(agentKey: string | null): void {
   set({ peek: agentKey });
+}
+
+export function openBrowserHub(): void {
+  logAction("ui", "ui.browserHub", { open: true });
+  set({ browserHubOpen: true, palette: false });
+}
+
+export function closeBrowserHub(): void {
+  set((s) => (s.browserHubOpen ? { ...s, browserHubOpen: false } : s));
+}
+
+export function toggleBrowserHub(): void {
+  set((s) => {
+    const next = !s.browserHubOpen;
+    logAction("ui", "ui.browserHub", { open: next });
+    return { ...s, browserHubOpen: next, ...(next ? { palette: false } : {}) };
+  });
+}
+
+export function openRecoveryModal(): void {
+  logAction("ui", "ui.recoveryModal", { open: true });
+  set({ recoveryOpen: true, palette: false, browserHubOpen: false });
+}
+
+export function closeRecoveryModal(): void {
+  set((s) => (s.recoveryOpen ? { ...s, recoveryOpen: false } : s));
 }
 
 /** Renames a tab (empty string clears custom name back to numbered label). */

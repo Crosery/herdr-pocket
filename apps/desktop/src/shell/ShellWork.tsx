@@ -1,6 +1,6 @@
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, Bell, Check, ChevronDown, Columns2, Compass, Copy, Equal, ExternalLink, EyeOff, File, FileText, FolderOpen, FolderTree, GitBranch, Globe, GripHorizontal, HelpCircle, Keyboard, Laptop, Layers, Maximize2, MessageSquare, Minimize2, MoreHorizontal, PanelTop, Pencil, Plus, Rows2, ScreenShare, Search, ShieldAlert, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, X } from "lucide-react";
+import { AlertTriangle, Bell, Check, ChevronDown, ChevronRight, Columns2, Compass, Copy, Equal, ExternalLink, EyeOff, File, FileText, FolderInput, FolderOpen, FolderTree, GitBranch, Globe, GripHorizontal, HelpCircle, Keyboard, Laptop, Layers, LayoutGrid, Maximize2, MessageSquare, Minimize2, MoreHorizontal, PanelTop, Pencil, Pin, PinOff, Plus, RotateCcw, Rows2, ScreenShare, Search, ShieldAlert, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, X } from "lucide-react";
 import type { Agent, ConvEvent, PortalEgoSpaceState, SubSession } from "@herdr-pocket/protocol";
 import { PocketButton, PocketErrorBoundary, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
 import { InstanceRuntimePopover } from "../components/InstanceRuntimePopover";
@@ -9,6 +9,8 @@ import { DiffTabView, GitPanel } from "../components/GitPanel";
 import { XiaoyangOrb, VendorIcon, mascotAssetPath, resolveCallMascotMood, resolveVendor } from "../components/MascotAndVendor";
 import { PortalTabPane } from "../components/PortalTabPane";
 import { AiBrowserTabPane } from "../components/AiBrowserTabPane";
+import { browserHubCacheStore, countBrowserHandoffFromKey, selectBrowserHandoffKey } from "../components/BrowserSpacesHub";
+import { countTrackedLostFromKey, restoreCacheStore, selectTrackedLostKey } from "../components/SessionRecoveryModal";
 import { PortalViewerModal } from "../components/PortalViewerModal";
 import { serverLabel } from "../components/Sidebar";
 import { SubagentHeaderLineage, SubagentReadOnlyBar, subLabel } from "../components/SubagentNav";
@@ -59,13 +61,14 @@ import { registerMountedTabsCounter, reportSplitTransitionPerf } from "../lib/pe
 import { resizeSplitPair, type CssRect, type SplitNode, type UnitRect } from "./splitTree";
 import { native } from "../lib/native";
 import { openAgentFileTarget } from "../lib/openFileTarget";
-import { openPortalSurface } from "../lib/portalClient";
+import { openPortalSurface, portalStore } from "../lib/portalClient";
 import { pingRelay, refreshHostSpaces, rpcCall, subscribeStream } from "../lib/relay";
 import { agentSpace, agentTitle, allAgents, createStore, findAgent, liveStore, lookupAgentByKey, settingsStore, spacedTitle } from "../lib/store";
 import { dismissVoiceMessage, hangupVoiceCall, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
 import { homeFolder, listGroup, type ListGroup } from "./agentInfo";
 import { formatHerdrTabLabel } from "./herdrDoc";
 import { StatusMark } from "./ShellSidebar";
+import { buildHostSpaces } from "./spaceSync";
 import {
   activeTabIdForSpace,
   closeTab,
@@ -76,14 +79,18 @@ import {
   detachPaneToTab,
   equalizeTabSplits,
   focusedLeafOfTab,
+  pickSplitPartnerAgentKey,
   focusTabPane,
   mergeTabIntoSplit,
   moveTab,
   moveTabPaneToEdge,
   moveTabRelative,
+  moveTabToSpace,
   openAgentTab,
   openAiBrowserTab,
+  openBrowserHub,
   openFileTab,
+  openRecoveryModal,
   openSettingsFrame,
   openWebTab,
   renameShellTab,
@@ -94,6 +101,7 @@ import {
   setPeek,
   shellStore,
   showPanel,
+  spaceKeyFromAgent,
   splitActivePaneWithContent,
   splitTabPane,
   stableSplitLeafKeys,
@@ -101,6 +109,7 @@ import {
   tabLeaves,
   tabRootNode,
   tabSpaceKey,
+  toggleBrowserHub,
   togglePanel,
   toggleZoomTabPane,
   unsplitTabToTabs,
@@ -462,6 +471,14 @@ const TabChip = memo(function TabChip({
     [registerTabRef, tab.id],
   );
   const waitingInitialSync = liveStore.use((s) => !s.hasSnapshot && (s.link === "connecting" || s.link === "idle"));
+  const aiPortalId =
+    primaryContent.kind === "ai-browser"
+      ? (primaryContent.portalId || `ptl-aib-${primaryContent.spaceId}`)
+      : null;
+  const aiHandoff = portalStore.use((s) =>
+    aiPortalId ? s.itemsById[aiPortalId]?.aiBrowserOwnership === "agentHandoff" : false,
+  );
+  const isGlobalAiBrowser = primaryContent.kind === "ai-browser" && Boolean(primaryContent.globalPinned);
   const title = contentTitle(primaryContent, agent, waitingInitialSync);
   const primaryProgram = leadContent.kind === "agent"
     ? (agent ? (agent.isShell ? "Terminal" : resolveVendor(agent.harness, false).label) : waitingInitialSync ? "正在连接…" : "已结束的 Agent")
@@ -485,7 +502,7 @@ const TabChip = memo(function TabChip({
       role="tab"
       aria-selected={active}
       tabIndex={active ? 0 : -1}
-      draggable={total > 1 && !isRenaming}
+      draggable={!isRenaming}
       data-tauri-drag-region="false"
       className={`v3-tab${active ? " active" : ""}${primaryContent.kind === "agent" && !agent ? " gone" : ""}${isDragging ? " dragging" : ""}${dropSide ? ` drop-${dropSide}` : ""}`}
       title={
@@ -566,8 +583,13 @@ const TabChip = memo(function TabChip({
         <span className="v3-tab-label truncate">{shownLabel}</span>
       )}
       {group === "working" ? <span className="v3-spinner small" aria-label="运行中" /> : null}
-      {group === "blocked" ? <span className="v3-dot blocked" aria-label="需要你" /> : null}
+      {group === "blocked" || aiHandoff ? <span className="v3-dot blocked" aria-label="需要你" /> : null}
       {group === "done" ? <span className="v3-dot done" aria-label="已完成" /> : null}
+      {isGlobalAiBrowser ? (
+        <span className="bhub-tab-pin" title="全局固定（所有空间可见）">
+          <Pin size={10} />
+        </span>
+      ) : null}
       <SpatialHint
         text={index < 8 ? String(index + 1) : total >= 9 && index === total - 1 ? "9" : ""}
         corner="right"
@@ -619,8 +641,10 @@ function Popup({ x, y, onClose, children, width = 220, dataTour }: { x: number; 
       data-tauri-drag-region="false"
       style={{
         left: Math.max(8, Math.min(x, window.innerWidth - width - 8)),
-        top: Math.max(8, Math.min(y, window.innerHeight - 240)),
+        top: Math.max(8, Math.min(y, window.innerHeight - 280)),
         width,
+        maxHeight: "calc(100vh - 20px)",
+        overflowY: "auto",
       }}
       onPointerDown={(e) => e.stopPropagation()}
     >
@@ -647,11 +671,29 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
   const selectedSpace = shellStore.use((s) => s.selectedSpace);
   const activeBySpace = shellStore.use((s) => s.activeBySpace);
   const panel = shellStore.use((s) => s.panel);
+  const browserHubOpen = shellStore.use((s) => s.browserHubOpen);
   const agentsMap = liveStore.use((s) => s.agents);
   const devices = liveStore.use((s) => s.devices);
   const spacesMap = liveStore.use((s) => s.spaces);
+  const portalItems = portalStore.use((s) => s.itemsById);
+  const hubHandoffKey = browserHubCacheStore.use(selectBrowserHandoffKey);
+  const restoreLostKey = restoreCacheStore.use(selectTrackedLostKey);
+  const browserHandoffCount = useMemo(
+    () => countBrowserHandoffFromKey(portalItems, hubHandoffKey),
+    [hubHandoffKey, portalItems],
+  );
+  const trackedLostCount = useMemo(() => {
+    if (!restoreLostKey) return 0;
+    const onlineIds = new Set(
+      Object.values(devices)
+        .filter((d) => d.kind === "host" && d.online)
+        .map((d) => d.id),
+    );
+    return countTrackedLostFromKey(restoreLostKey, onlineIds);
+  }, [devices, restoreLostKey]);
   const homePage = useClientConfig().browser.homePage;
   const [menu, setMenu] = useState<{ x: number; y: number; tab: ShellTab } | null>(null);
+  const [showMoveSpaces, setShowMoveSpaces] = useState(false);
   const [newMenu, setNewMenu] = useState<{ x: number; y: number } | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
@@ -808,6 +850,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
   const handleCancelRename = useCallback(() => setRenamingId(null), []);
   const handleTabMenu = useCallback((e: ReactMouseEvent, tab: ShellTab) => {
     e.preventDefault();
+    setShowMoveSpaces(false);
     setMenu({ x: e.clientX, y: e.clientY, tab });
   }, []);
 
@@ -1039,9 +1082,35 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
       </div>
       <div className="v3-tabs-drag-gap" aria-hidden="true" />
       <div className="v3-tabs-right" data-tour="tabs-right-panels">
+        {trackedLostCount > 0 ? (
+          <button
+            type="button"
+            className="v3-panel-btn is-restore-alert"
+            title="查看并一键恢复异常中断的 Agent 会话"
+            onClick={() => openRecoveryModal()}
+          >
+            <RotateCcw size={13} />
+            <span>恢复 {trackedLostCount}</span>
+          </button>
+        ) : null}
         {panelBtn("files", "文件", FolderTree, shortcutText("togglePanel"))}
         {panelBtn("git", "Git", GitBranch, shortcutText("toggleGit"))}
-        {panelBtn("browser", "浏览器", Globe, shortcutText("toggleBrowser"))}
+        <button
+          type="button"
+          className={`v3-panel-btn has-hint${browserHubOpen || panel === "browser" ? " on" : ""}`}
+          aria-pressed={browserHubOpen || panel === "browser"}
+          title={`全局浏览器空间（${shortcutText("toggleBrowser")}）`}
+          onClick={() => toggleBrowserHub()}
+        >
+          <Globe size={14} />
+          <span>浏览器</span>
+          {browserHandoffCount > 0 ? (
+            <span className="bhub-nav-badge" aria-label={`${browserHandoffCount} 个浏览器空间待处理`}>
+              {browserHandoffCount}
+            </span>
+          ) : null}
+          <SpatialHint text={shortcutText("toggleBrowser")} corner="tr" />
+        </button>
         {panelBtn("assistant", "小羊", Sparkles, shortcutText("assistant"))}
       </div>
 
@@ -1049,6 +1118,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
         <Popup x={newMenu.x} y={newMenu.y} onClose={() => setNewMenu(null)} dataTour="tabs-new-popup">
           <MenuItem label="新建终端" icon={Terminal} keys={shortcutText("newAgent")} onClick={() => (setNewMenu(null), onNewTerminal())} />
           <MenuItem label="新建 Agent…" icon={Plus} onClick={() => (setNewMenu(null), onNewAgent())} />
+          <MenuItem label="恢复中断 / 历史会话…" icon={RotateCcw} onClick={() => (setNewMenu(null), openRecoveryModal())} />
           <MenuItem
             label="新建 AI 浏览器"
             icon={Sparkles}
@@ -1101,8 +1171,148 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
         const rightTabs = idx >= 0 ? visibleTabs.slice(idx + 1) : [];
         const canMergeIntoActive = Boolean(active && menu.tab.id !== active && visibleTabs.some((t) => t.id === active));
         const isMultiPane = menuLeaves.length > 1;
+        const aiLeaf =
+          menuFocused.kind === "ai-browser"
+            ? menuFocused
+            : (menuLeaves.find((l) => l.content.kind === "ai-browser")?.content ?? null);
+        const isAiBrowserTab = Boolean(aiLeaf && aiLeaf.kind === "ai-browser");
+        const isGlobalAiTab = Boolean(aiLeaf && aiLeaf.kind === "ai-browser" && aiLeaf.globalPinned);
+        const currentAiSpaceKey = aiLeaf && aiLeaf.kind === "ai-browser" ? (aiLeaf.spaceKey ?? null) : null;
+        const allAvailableSpaces = isAiBrowserTab
+          ? (() => {
+              const allAgentsList = allAgents(agentsMap);
+              const hostIds = new Set<string>([
+                ...Object.values(devices)
+                  .filter((d) => d.kind === "host")
+                  .map((d) => d.id),
+                ...allAgentsList.map((a) => a.deviceId),
+              ]);
+              const sortedHosts = [...hostIds].sort(
+                (a, b) =>
+                  Number(a === menuLocalHostId) === Number(b === menuLocalHostId)
+                    ? Number(Boolean(devices[b]?.online)) - Number(Boolean(devices[a]?.online)) ||
+                      (devices[a]?.name ?? a).localeCompare(devices[b]?.name ?? b)
+                    : Number(b === menuLocalHostId) - Number(a === menuLocalHostId),
+              );
+              const multi = sortedHosts.length > 1;
+              return sortedHosts.flatMap((hid) =>
+                buildHostSpaces(hid, spacesMap[hid], allAgentsList, devices).map((sp) => ({
+                  id: sp.id,
+                  name: sp.name,
+                  hostName: multi ? (devices[hid]?.name ?? hid) : "",
+                })),
+              );
+            })()
+          : [];
+        const splitAiTab = (direction: "right" | "down") => {
+          const target = menu.tab;
+          setMenu(null);
+          if (canMergeIntoActive && active) {
+            mergeTabIntoSplit(target.id, active, null, direction);
+            return;
+          }
+          const peerAgentTab = visibleTabs.find((t) => t.id !== target.id && t.kind === "agent");
+          if (peerAgentTab) {
+            mergeTabIntoSplit(peerAgentTab.id, target.id, null, direction);
+            return;
+          }
+          const partnerKey = pickSplitPartnerAgentKey(
+            shellStore.get().tabs,
+            selectedSpace,
+            allAgents(agentsMap),
+            liveStore.get().spaces,
+            target.id,
+          );
+          if (partnerKey) {
+            splitTabPane(target.id, null, direction, { kind: "agent", agentKey: partnerKey });
+            return;
+          }
+          toast("当前空间暂无可并排的 Agent，可直接拖动其他标签到此窗格分屏");
+        };
         return (
-          <Popup x={menu.x} y={menu.y} onClose={() => setMenu(null)} width={228}>
+          <Popup
+            x={menu.x}
+            y={menu.y}
+            onClose={() => {
+              setMenu(null);
+              setShowMoveSpaces(false);
+            }}
+            width={244}
+          >
+            {isAiBrowserTab ? (
+              <>
+                <MenuItem
+                  label="打开浏览器空间总览"
+                  icon={LayoutGrid}
+                  onClick={() => {
+                    setMenu(null);
+                    openBrowserHub();
+                  }}
+                />
+                <MenuItem
+                  label="向右分屏"
+                  icon={Columns2}
+                  onClick={() => splitAiTab("right")}
+                />
+                <MenuItem
+                  label="向下分屏"
+                  icon={Rows2}
+                  onClick={() => splitAiTab("down")}
+                />
+                <MenuItem
+                  label={isGlobalAiTab ? "仅当前空间显示" : "全局固定（所有空间可见）"}
+                  icon={isGlobalAiTab ? PinOff : Pin}
+                  disabled={isGlobalAiTab && !selectedSpace}
+                  onClick={() => {
+                    const targetId = menu.tab.id;
+                    const nextScope = isGlobalAiTab ? selectedSpace : null;
+                    setMenu(null);
+                    moveTabToSpace(targetId, nextScope);
+                    toast(nextScope === null ? "已全局固定，所有空间均可见" : "已设为仅当前空间显示");
+                  }}
+                />
+                <button
+                  type="button"
+                  className="menu-item v3-menu-item"
+                  role="menuitem"
+                  aria-expanded={showMoveSpaces}
+                  disabled={allAvailableSpaces.length === 0}
+                  onClick={() => setShowMoveSpaces((v) => !v)}
+                >
+                  <FolderInput size={14} />
+                  <span className="grow">移动到空间</span>
+                  <ChevronRight
+                    size={13}
+                    style={{
+                      transform: showMoveSpaces ? "rotate(90deg)" : undefined,
+                      transition: "transform 120ms ease",
+                    }}
+                  />
+                </button>
+                {showMoveSpaces && allAvailableSpaces.length > 0 ? (
+                  <div className="bhub-menu-space-list" role="group" aria-label="选择目标空间">
+                    {allAvailableSpaces.map((sp) => (
+                      <button
+                        key={sp.id}
+                        type="button"
+                        className={`bhub-menu-space-item${currentAiSpaceKey === sp.id ? " is-current" : ""}`}
+                        onClick={() => {
+                          const targetId = menu.tab.id;
+                          setMenu(null);
+                          setShowMoveSpaces(false);
+                          moveTabToSpace(targetId, sp.id);
+                          toast(`已移至空间「${sp.name}」`);
+                        }}
+                      >
+                        <span className="truncate grow">{sp.name}</span>
+                        {sp.hostName ? <span className="bhub-menu-space-host">{sp.hostName}</span> : null}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+                <div className="menu-sep" />
+              </>
+            ) : null}
             <MenuItem
               label={isLive ? "关闭并结束" : "关闭"}
               icon={X}
@@ -2045,6 +2255,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
 }) {
   const { leaf, visible, css } = item;
   const { content } = leaf;
+  const toast = useToast();
   const agentKey =
     content.kind === "agent" || content.kind === "file" || content.kind === "portal"
       ? content.agentKey
@@ -2325,10 +2536,19 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
                 title={content.title}
                 onSplitBeside={() => {
                   const s = shellStore.get();
-                  const agentTab = s.tabs.find((t) => t.kind === "agent");
-                  if (agentTab && agentTab.kind === "agent") {
-                    splitActivePaneWithContent("left", { kind: "agent", agentKey: agentTab.agentKey });
+                  const live = liveStore.get();
+                  const partnerKey = pickSplitPartnerAgentKey(
+                    s.tabs,
+                    s.selectedSpace,
+                    allAgents(live.agents),
+                    live.spaces,
+                    tabId,
+                  );
+                  if (partnerKey) {
+                    splitActivePaneWithContent("left", { kind: "agent", agentKey: partnerKey });
+                    return;
                   }
+                  toast("当前空间暂无可并排的 Agent，可直接拖动其他标签到此窗格分屏");
                 }}
                 onClosedSpace={() => closeTab(tabId)}
               />

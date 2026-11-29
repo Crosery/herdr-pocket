@@ -20,6 +20,7 @@ mod local_term;
 mod logging;
 mod mainwin;
 mod net;
+mod notifications;
 mod perm_companion;
 mod perms;
 mod portal_bridge;
@@ -555,6 +556,7 @@ fn on_setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     portal_bridge::start(&handle);
     voice::init(&handle);
     browser_ai::init(&handle);
+    notifications::init(&handle);
     mainwin::init(&handle);
     local_term::warmup(&handle);
     Ok(())
@@ -815,6 +817,11 @@ pub fn run() {
             workspace_state::workspace_state_load,
             workspace_state::workspace_state_save,
             portal_bridge::local_portal_capture_frame,
+            notifications::notification_sound_catalog,
+            notifications::notification_play_sound,
+            notifications::notification_permission_status,
+            notifications::notification_open_settings,
+            notifications::notification_send_native,
         ])
         .build(context)
         .expect("error while building Herdr Pocket desktop application");

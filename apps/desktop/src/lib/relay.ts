@@ -25,7 +25,8 @@ import { DirectError, DirectLink, SAFE_AGAIN, isHttpsOrigin } from "./direct";
 import { createIdentityProof } from "./h5Identity";
 import { localHostIdStore, refreshLocalHostIdFast } from "./fonts";
 import { liveStore, mergeTutorialStatus, normalizeTutorialStatus, settingsStore, updateSettings } from "./store";
-import { appVersion, clearSession, defaultDeviceName, detectPlatform, getLocalPairCode, pushSystemNotification, saveSession, type LocalPairError } from "./bridge";
+import { appVersion, clearSession, defaultDeviceName, detectPlatform, getLocalPairCode, isAgentAlertRecentlyNotified, markAgentAlertNotified, saveSession, type LocalPairError } from "./bridge";
+import { notifyWithSelectedSound, relayNoticeSoundCategory } from "./alertSound";
 import { isMockServer, mockApi } from "./mock";
 import { loadAssistant, onAssistantFrame } from "./assistant";
 import { logger, registerWebLogUploader } from "./log";
@@ -651,20 +652,33 @@ class SocketClient {
     ws.onmessage = (ev) => {
       if (typeof ev.data !== "string") return;
       try {
-        const msg = JSON.parse(ev.data) as { type?: string; notice?: { id: string; title: string; body: string } };
+        const msg = JSON.parse(ev.data) as {
+          type?: string;
+          notice?: { id: string; kind?: string; title: string; body: string; verdict?: string; agent?: string };
+        };
         if (msg.type === "notice" && msg.notice && !this.seenNoticeIds.has(msg.notice.id)) {
           this.seenNoticeIds.add(msg.notice.id);
           if (this.seenNoticeIds.size > 100) {
             const first = this.seenNoticeIds.values().next().value;
             if (first) this.seenNoticeIds.delete(first);
           }
-          if (settingsStore.get().notifications) {
+          const curSettings = settingsStore.get();
+          if (curSettings.notifications) {
             const winActive =
               typeof document !== "undefined" &&
               document.visibilityState === "visible" &&
               document.hasFocus();
-            if (!winActive) {
-              void pushSystemNotification(msg.notice.title, msg.notice.body);
+            const soundCat = relayNoticeSoundCategory(msg.notice);
+            const alreadyHandledLocally =
+              Boolean(msg.notice.agent) && isAgentAlertRecentlyNotified(msg.notice.agent!, soundCat);
+            if (!alreadyHandledLocally && (!winActive || !curSettings.notifySuppressWhenFocused)) {
+              if (msg.notice.agent) markAgentAlertNotified(msg.notice.agent, soundCat);
+              void notifyWithSelectedSound(msg.notice.title, msg.notice.body, {
+                category: soundCat,
+                playSound: curSettings.alertSound,
+                forceForeground: !curSettings.notifySuppressWhenFocused,
+                dedupKey: `relay:${msg.notice.id}`,
+              });
             }
           }
         }

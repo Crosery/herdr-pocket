@@ -9,13 +9,16 @@ import {
   ExternalLink,
   Globe,
   Hand,
+  LayoutGrid,
   Play,
   Plus,
   RefreshCw,
   RotateCw,
+  Shield,
   Sparkles,
   Square,
   Trash2,
+  UserRound,
   X,
 } from "lucide-react";
 import type {
@@ -33,6 +36,7 @@ import {
   subscribePortalFrames,
 } from "../lib/portalClient";
 import { rpcCall } from "../lib/relay";
+import { openBrowserHub } from "../shell/shellStore";
 import { PocketBadge, PocketButton, PocketIconButton, useToast } from "./PocketUI";
 import { PortalRemoteStage, type StageStreamMetrics } from "./PortalRemoteStage";
 import "../styles/ai-browser.css";
@@ -289,7 +293,7 @@ export function AiBrowserTabPane({
     ) => {
       setBusyOp(opLabel);
       try {
-        const res = await rpcCall(hostId, "browser.act", { spaceId, ...params }, 30_000);
+        const res = await rpcCall(hostId, "browser.act", { spaceId, actor: "user", ...params }, 30_000);
         if (successMsg) toast(successMsg);
         await refreshStatus();
         return res;
@@ -410,12 +414,27 @@ export function AiBrowserTabPane({
   );
 
   const hasLiveSession = Boolean(space?.pages.length || portalItem || frame);
+  const profileLabel = space?.profileLabel || "Pocket 持久";
+  const isEphemeralProfile = Boolean(
+    space?.profileId?.startsWith("ephemeral") || profileLabel.includes("临时") || profileLabel.includes("无痕"),
+  );
 
   return (
     <div className="aib-root" data-testid="ai-browser-tab-pane">
       {/* Top chrome: sub-tabs + nav + address bar */}
       <div className="aib-top-strip">
         <div className="aib-subtabs-row">
+          <PocketButton
+            size="sm"
+            variant="soft"
+            className="aib-hub-btn"
+            title="打开全局浏览器空间总览"
+            aria-label="空间总览"
+            onClick={() => openBrowserHub()}
+          >
+            <LayoutGrid size={13} />
+            <span className="aib-btn-label-opt">空间总览</span>
+          </PocketButton>
           <div className="aib-subtabs-list" role="tablist" aria-label="AI 浏览器标签页">
             {(space?.pages ?? []).map((pg) => (
               <div
@@ -474,26 +493,27 @@ export function AiBrowserTabPane({
           </div>
           <div className="aib-collab-actions">
             {streamMetrics.fps > 0 ? (
-              <PocketBadge tone="neutral">
+              <PocketBadge tone="neutral" className="aib-fps-badge">
                 <span className="mono">{streamMetrics.fps} fps · {streamMetrics.kbps} KB/s</span>
               </PocketBadge>
             ) : null}
             {onSplitBeside ? (
-              <PocketButton size="sm" variant="ghost" onClick={onSplitBeside}>
+              <PocketButton size="sm" variant="ghost" title="分屏对照" onClick={onSplitBeside}>
                 <Columns2 size={13} />
-                <span>分屏</span>
+                <span className="aib-btn-label-opt">分屏</span>
               </PocketButton>
             ) : null}
             <PocketButton
               size="sm"
               variant="ghost"
+              title="在有头浏览器窗口弹出当前页"
               disabled={busyOp !== null || !hasLiveSession}
               onClick={() =>
                 void runAct("popout", { op: "popout", url: currentUrl || undefined }, "已在有头浏览器窗口打开当前页")
               }
             >
               <ExternalLink size={13} />
-              <span>弹出窗口</span>
+              <span className="aib-btn-label-opt">弹出窗口</span>
             </PocketButton>
           </div>
         </div>
@@ -586,6 +606,13 @@ export function AiBrowserTabPane({
                 ? "你已接管"
                 : "AI 操作中"}
           </PocketBadge>
+          <PocketBadge
+            tone={isEphemeralProfile ? "lav" : "neutral"}
+            className="aib-profile-badge"
+          >
+            {isEphemeralProfile ? <Shield size={11} /> : <UserRound size={11} />}
+            <span className="mono">{profileLabel}</span>
+          </PocketBadge>
           <span className="aib-collab-text truncate" title={statusText}>
             {statusText}
           </span>
@@ -616,15 +643,18 @@ export function AiBrowserTabPane({
           <PocketButton
             size="sm"
             variant={netOpen ? "primary" : "soft"}
+            title={`网络抓包 (${networkCount})`}
             onClick={() => setNetOpen((v) => !v)}
           >
             <Activity size={13} />
-            <span>网络抓包 ({networkCount})</span>
+            <span className="aib-btn-label-opt">网络抓包</span>
+            <span className="mono">({networkCount})</span>
           </PocketButton>
           {hasLiveSession ? (
             <PocketButton
               size="sm"
               variant="ghost"
+              title="结束浏览器空间"
               disabled={busyOp !== null}
               onClick={async () => {
                 const res = await runAct("finish", { op: "finish", keep: [] }, "已结束 AI 浏览空间");
@@ -632,7 +662,7 @@ export function AiBrowserTabPane({
               }}
             >
               <Square size={12} />
-              <span>结束空间</span>
+              <span className="aib-btn-label-opt">结束空间</span>
             </PocketButton>
           ) : null}
         </div>

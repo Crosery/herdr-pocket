@@ -1,5 +1,6 @@
 import type { Agent, AgentStatus, SpaceInfo } from "@herdr-pocket/protocol";
-import { playAttentionChime } from "./alertSound";
+import { loadSoundCatalog, notifyWithSelectedSound, playAttentionChime, type AlertSoundCategory } from "./alertSound";
+import { isAgentAlertRecentlyNotified, markAgentAlertNotified } from "./bridge";
 import { rpcCall } from "./relay";
 import { agentSpace, allAgents, createStore, findAgent, liveStore, settingsStore, spacedTitle } from "./store";
 import {
@@ -114,10 +115,17 @@ export function createAttentionTracker(): AttentionTracker {
   };
 }
 
+export interface AttentionSystemAlert {
+  item: AttentionItem;
+  category: AttentionCategory;
+  elapsedMs: number;
+}
+
 export interface ReconcileResult {
   items: AttentionItem[];
   newPeek: AttentionItem | null;
   chimes: Array<{ kind: "blocked" | "done"; elapsedMs: number }>;
+  systemAlerts: AttentionSystemAlert[];
 }
 
 function defaultSubtitleFor(
@@ -173,6 +181,7 @@ export function reconcileAttentionSnapshot(
   }
 
   const chimes: Array<{ kind: "blocked" | "done"; elapsedMs: number }> = [];
+  const systemAlerts: AttentionSystemAlert[] = [];
   let newPeek: AttentionItem | null = null;
   const firstSeed = !tracker.seeded;
   tracker.seeded = true;
@@ -236,6 +245,7 @@ export function reconcileAttentionSnapshot(
       itemMap.set(a.key, item);
       if (enteredBlocked && !viewingNow) {
         chimes.push({ kind: "blocked", elapsedMs: 0 });
+        systemAlerts.push({ item, category, elapsedMs: 0 });
         newPeek = item;
       }
       continue;
@@ -255,6 +265,7 @@ export function reconcileAttentionSnapshot(
       itemMap.set(a.key, item);
       if (enteredError && !viewingNow) {
         chimes.push({ kind: "blocked", elapsedMs: 0 });
+        systemAlerts.push({ item, category: "error", elapsedMs: 0 });
         if (!newPeek) newPeek = item;
       }
       continue;
@@ -273,6 +284,7 @@ export function reconcileAttentionSnapshot(
         deviceId: a.deviceId,
       };
       itemMap.set(a.key, item);
+      systemAlerts.push({ item, category: "completed", elapsedMs });
       if (elapsedMs >= LONG_TASK_MS) {
         chimes.push({ kind: "done", elapsedMs });
         if (!newPeek) newPeek = item;
@@ -284,6 +296,7 @@ export function reconcileAttentionSnapshot(
     items: sortAttentionItems([...itemMap.values()]),
     newPeek,
     chimes,
+    systemAlerts,
   };
 }
 
@@ -314,13 +327,20 @@ function showTransientPeek(item: AttentionItem | null, durationMs = PEEK_DURATIO
   }
 }
 
+function soundCategoryFor(category: AttentionCategory): AlertSoundCategory {
+  if (category === "error") return "error";
+  if (category === "completed") return "done";
+  return "blocked";
+}
+
 function syncAttentionFromRuntime(): void {
   const live = liveStore.get();
   const all = allAgents(live.agents);
   const byKey = new Map(all.map((a) => [a.key, a] as const));
   const focused = collectFocusedAgentKeys(shellStore.get(), byKey, live.spaces);
   const prevState = attentionStore.get();
-  const notifOn = settingsStore.get().notifications;
+  const settings = settingsStore.get();
+  const notifOn = settings.notifications;
 
   const result = reconcileAttentionSnapshot(
     runtimeTracker,
@@ -330,8 +350,29 @@ function syncAttentionFromRuntime(): void {
     prevState.windowFocused,
   );
 
-  for (const chime of result.chimes) {
-    playAttentionChime(chime.kind, chime.elapsedMs);
+  const allowOsBanner = notifOn && (!prevState.windowFocused || !settings.notifySuppressWhenFocused);
+  for (const alert of result.systemAlerts) {
+    if (alert.category === "completed" && settings.alertChimeOnlyLongTasks && alert.elapsedMs < LONG_TASK_MS) {
+      continue;
+    }
+    const soundCat = soundCategoryFor(alert.category);
+    if (isAgentAlertRecentlyNotified(alert.item.agentKey, soundCat)) {
+      continue;
+    }
+    if (allowOsBanner) {
+      markAgentAlertNotified(alert.item.agentKey, soundCat);
+      const tag = ATTENTION_CATEGORY_META[alert.category].label;
+      void notifyWithSelectedSound(`${alert.item.title} · ${tag}`, alert.item.subtitle, {
+        subtitle: alert.item.spaceName,
+        category: soundCat,
+        playSound: settings.alertSound,
+        forceForeground: !settings.notifySuppressWhenFocused,
+        dedupKey: alert.item.id,
+      });
+    } else if (notifOn && settings.alertSound) {
+      markAgentAlertNotified(alert.item.agentKey, soundCat);
+      playAttentionChime(soundCat, alert.elapsedMs);
+    }
   }
 
   let nextPeek = prevState.peek;
@@ -442,15 +483,15 @@ export function triggerDemoAttentionPreview(): void {
       id: `demo-question-${now}`,
       agentKey: "demo/hc:question",
       category: "question",
-      title: "ibuki-next · 媒体优化",
-      subtitle: "是否确认将视频直链切换为七牛 CDN",
+      title: "web-app · 媒体优化",
+      subtitle: "是否确认将视频资源切换为 CDN 直链",
       ts: now - 15_000,
     },
     {
       id: `demo-completed-${now}`,
       agentKey: "demo/hc:completed",
       category: "completed",
-      title: "Taproom · 类型校验",
+      title: "demo-api · 类型校验",
       subtitle: "已完成（耗时 68 秒）",
       ts: now - 42_000,
     },
@@ -466,6 +507,7 @@ export function triggerDemoAttentionPreview(): void {
 }
 
 export function startAttentionCenter(): () => void {
+  void loadSoundCatalog();
   syncAttentionFromRuntime();
 
   const unsubLive = liveStore.subscribe(syncAttentionFromRuntime);

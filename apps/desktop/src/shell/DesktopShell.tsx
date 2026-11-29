@@ -30,6 +30,7 @@ import {
   Plus,
   QrCode,
   RefreshCw,
+  RotateCcw,
   Rows2,
   ScrollText,
   Search,
@@ -44,6 +45,13 @@ import {
 } from "lucide-react";
 import type { Agent } from "@herdr-pocket/protocol";
 import { VendorIcon } from "../components/MascotAndVendor";
+import { BrowserSpacesHub, pollBrowserHubHosts } from "../components/BrowserSpacesHub";
+import {
+  SessionRecoveryModal,
+  countTrackedLostSessions,
+  pollRestoreHosts,
+  restoreCacheStore,
+} from "../components/SessionRecoveryModal";
 import { PocketDroplet } from "../components/PocketDroplet";
 import { AddDeviceModal } from "../views/DevicesView";
 import { CreateAgentModal } from "../views/AgentsView";
@@ -73,6 +81,7 @@ import { ShellSidebar } from "./ShellSidebar";
 import { PeekOverlay, ShellMain, ShellPanel, ShellStatus, ShellTabs, requestClosePane, requestCloseShellTab } from "./ShellWork";
 import {
   activeTabIdForSpace,
+  closeBrowserHub,
   closeSettingsFrame,
   cycleTab,
   detachPaneToTab,
@@ -81,6 +90,7 @@ import {
   focusPaneDirection,
   openAgentTab,
   openAiBrowserTab,
+  openRecoveryModal,
   openSettingsFrame,
   openWebTab,
   renameSpaceInShellStore,
@@ -93,6 +103,7 @@ import {
   splitTabPane,
   swapPaneDirection,
   tabLeaves,
+  toggleBrowserHub,
   togglePanel,
   toggleZoomTabPane,
   unsplitTabToTabs,
@@ -185,6 +196,7 @@ export function DesktopShell({
 }) {
   const toast = useToast();
   const palette = shellStore.use((s) => s.palette);
+  const browserHubOpen = shellStore.use((s) => s.browserHubOpen);
   const paletteTabs = shellStore.use((s) => (s.palette ? s.tabs : EMPTY_TABS));
   const agentsMap = liveStore.use((s) => s.agents);
   const devices = liveStore.use((s) => s.devices);
@@ -232,8 +244,23 @@ export function DesktopShell({
   useEffect(() => {
     const ids = onlineHostIdsKey ? onlineHostIdsKey.split(",") : [];
     if (!ids.length) return;
+    let cancelled = false;
+    let settleRefresh: ReturnType<typeof setTimeout> | null = null;
     const unsubs = ids.map((hid) => subscribeHostPortals(hid));
+    void pollBrowserHubHosts(ids);
+    void pollRestoreHosts(ids, { includeUnifloRecent: false }).then(() => {
+      if (cancelled) return;
+      if (countTrackedLostSessions(restoreCacheStore.get(), new Set(ids)) > 0) {
+        // One-shot follow-up after hostd's 12s auto-resume settle window so recovered badges clear automatically.
+        settleRefresh = setTimeout(() => {
+          settleRefresh = null;
+          if (!cancelled) void pollRestoreHosts(ids, { includeUnifloRecent: false });
+        }, 18_000);
+      }
+    });
     return () => {
+      cancelled = true;
+      if (settleRefresh) clearTimeout(settleRefresh);
       for (const fn of unsubs) fn();
     };
   }, [onlineHostIdsKey]);
@@ -265,6 +292,7 @@ export function DesktopShell({
         setCreate(null);
         setAddComputer(false);
         setHelpOpen(false);
+        closeBrowserHub();
         closeSettingsFrame();
         window.dispatchEvent(new CustomEvent("pocket:close-popovers", { detail: "tour" }));
       } else if (cmd === "openMachinesSettings") {
@@ -750,6 +778,7 @@ export function DesktopShell({
     list.push(
       { id: "new-terminal", group: "标签", label: "新建终端", keys: ["Mod", "T"], icon: Terminal, terms: "new terminal shell 终端", run: () => void spawnTerminalNow() },
       { id: "new-agent", group: "标签", label: "新建 Agent…", keys: ["Mod", "N"], icon: Plus, terms: "new agent claude codex", run: () => newAgent() },
+      { id: "restore-sessions", group: "标签", label: "恢复中断 / 历史 Agent 会话…", icon: RotateCcw, terms: "restore resume uniflo crash reboot 恢复 续接 重启", run: () => openRecoveryModal() },
       { id: "new-space", group: "空间", label: "新建工作空间…", keys: ["Mod", "Shift", "N"], icon: Layers, terms: "space workspace new 空间", run: () => newSpace() },
       { id: "prev-space", group: "空间", label: "切换到上一个空间", keys: ["Mod", "Alt", "["], icon: Layers, terms: "space prev 空间", run: () => cycleSpace(-1) },
       { id: "next-space", group: "空间", label: "切换到下一个空间", keys: ["Mod", "Alt", "]"], icon: Layers, terms: "space next 空间", run: () => cycleSpace(1) },
@@ -937,7 +966,7 @@ export function DesktopShell({
       },
       { id: "panel-files", group: "面板", label: "显示或隐藏文件", keys: ["Mod", "J"], icon: FolderTree, terms: "files", run: () => togglePanel("files") },
       { id: "panel-git", group: "面板", label: "显示或隐藏 Git 管理", keys: ["Mod", "Shift", "G"], icon: GitBranch, terms: "git diff commit branch", run: () => togglePanel("git") },
-      { id: "panel-browser", group: "面板", label: "显示或隐藏浏览器", keys: ["Mod", "Alt", "B"], icon: Globe, run: () => togglePanel("browser") },
+      { id: "panel-browser", group: "面板", label: "打开或关闭全局浏览器空间", keys: ["Mod", "Alt", "B"], icon: Globe, terms: "browser spaces web 浏览器 空间", run: () => toggleBrowserHub() },
       { id: "panel-assistant", group: "面板", label: "和小羊说话", keys: ["Mod", "Shift", "A"], icon: Sparkles, terms: "assistant 助理", run: () => togglePanel("assistant") },
       { id: "sidebar", group: "面板", label: collapsed ? "展开侧栏" : "收起侧栏", keys: ["Mod", "B"], icon: PanelLeft, run: onToggleSidebar },
       { id: "shortcut-help", group: "应用", label: "快捷键指南与帮助", keys: ["Mod", "/"], icon: Keyboard, terms: "shortcut help keymap 快捷键", run: () => setHelpOpen(true) },
@@ -1156,7 +1185,7 @@ export function DesktopShell({
       if (mod && !e.altKey && !e.shiftKey && /^[1-9]$/.test(e.key)) {
         const s = shellStore.get();
         const dialogUp = Boolean(document.querySelector("[role=dialog][data-state=open]")) && !s.settings && !s.palette;
-        if (dialogUp || s.settings || s.palette) return;
+        if (dialogUp || s.settings || s.palette || s.browserHubOpen || s.recoveryOpen) return;
         const vis = currentVisibleTabs();
         const picked = e.key === "9" ? vis[vis.length - 1] : vis[Number(e.key) - 1];
         if (picked) {
@@ -1171,7 +1200,7 @@ export function DesktopShell({
         const inEditable = Boolean(tgt && (tgt.tagName === "INPUT" || tgt.tagName === "TEXTAREA" || tgt.isContentEditable));
         const s = shellStore.get();
         const dialogUp = Boolean(document.querySelector("[role=dialog][data-state=open]"));
-        if (!inEditable && !dialogUp && overlayStore.get().open === 0 && !s.settings && !s.palette && !s.peek) {
+        if (!inEditable && !dialogUp && overlayStore.get().open === 0 && !s.settings && !s.palette && !s.peek && !s.browserHubOpen && !s.recoveryOpen) {
           const ref = currentFocusedPane();
           if (ref && tabLeaves(ref.tab).length === 1) {
             const leaf = focusedLeafOfTab(ref.tab);
@@ -1236,7 +1265,7 @@ export function DesktopShell({
           break;
         }
         case "toggleBrowser":
-          togglePanel("browser");
+          toggleBrowserHub();
           break;
         case "togglePaneMode":
           toggleFocusedAgentMode();
@@ -1402,6 +1431,8 @@ export function DesktopShell({
       </div>
 
       <Palette mode={palette} onClose={() => setPalette(false)} items={items} />
+      {browserHubOpen ? <BrowserSpacesHub /> : null}
+      <SessionRecoveryModal />
       <ModifierChordHud />
       <PocketDroplet />
       <ShortcutHelpModal open={helpOpen} onOpenChange={setHelpOpen} />

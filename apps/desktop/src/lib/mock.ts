@@ -831,111 +831,315 @@ const demoPortals: PortalItem[] = [
       at: now,
     },
   },
+  {
+    id: "ptl-aib-ai-2",
+    hostId: "dev-mac",
+    kind: "browser",
+    title: "OAuth 授权确认 · 本地调试",
+    subtitle: "等待你完成登录授权确认 · https://accounts.example.com/oauth/authorize",
+    url: "https://accounts.example.com/oauth/authorize?client_id=demo-pocket",
+    canInteract: true,
+    width: 1280,
+    height: 800,
+    createdAt: now - 4 * min,
+    updatedAt: now - 8_000,
+    aiBrowserSpaceId: "ai-2",
+    aiBrowserPageLabel: "p1",
+    aiBrowserOwnership: "agentHandoff",
+    aiBrowserStatusText: "需要你完成一次二次验证授权后点击交还 AI",
+    aiBrowserNetworkCount: 1,
+  },
 ];
 
-let demoAiBrowserState: {
+function buildDemoSpacePreviewSvg(opts: {
+  domain: string;
+  headline: string;
+  subline: string;
+  accent: string;
+  accentSoft: string;
+  badge?: string;
+}): string {
+  const esc = (s: string) =>
+    s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const svg = [
+    '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400" viewBox="0 0 640 400">',
+    `<rect width="640" height="400" fill="#fff9fb"/>`,
+    `<rect width="640" height="46" fill="${opts.accentSoft}"/>`,
+    '<circle cx="24" cy="23" r="6" fill="#ff8fb3"/>',
+    '<circle cx="44" cy="23" r="6" fill="#f6c4d8"/>',
+    '<circle cx="64" cy="23" r="6" fill="#e5d4f7"/>',
+    `<rect x="92" y="10" width="380" height="26" rx="13" fill="#ffffff" stroke="#f1e4ec"/>`,
+    `<text x="110" y="27" font-family="monospace" font-size="12" fill="#6e6280">${esc(opts.domain)}</text>`,
+    opts.badge
+      ? `<rect x="492" y="11" width="128" height="24" rx="12" fill="${opts.accent}"/><text x="556" y="27" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#ffffff">${esc(opts.badge)}</text>`
+      : "",
+    `<rect x="34" y="72" width="572" height="114" rx="16" fill="#ffffff" stroke="#f1e4ec"/>`,
+    `<text x="58" y="116" font-family="sans-serif" font-size="22" font-weight="700" fill="#4a3b5c">${esc(opts.headline)}</text>`,
+    `<text x="58" y="148" font-family="sans-serif" font-size="14" fill="#6e6280">${esc(opts.subline)}</text>`,
+    `<rect x="34" y="206" width="178" height="156" rx="14" fill="#ffffff" stroke="#f1e4ec"/>`,
+    `<rect x="50" y="224" width="146" height="72" rx="10" fill="${opts.accentSoft}"/>`,
+    `<rect x="50" y="310" width="118" height="12" rx="6" fill="#eadce6"/>`,
+    `<rect x="50" y="332" width="84" height="10" rx="5" fill="#f3e8f0"/>`,
+    `<rect x="231" y="206" width="178" height="156" rx="14" fill="#ffffff" stroke="#f1e4ec"/>`,
+    `<rect x="247" y="224" width="146" height="72" rx="10" fill="#eee8ff"/>`,
+    `<rect x="247" y="310" width="124" height="12" rx="6" fill="#eadce6"/>`,
+    `<rect x="247" y="332" width="90" height="10" rx="5" fill="#f3e8f0"/>`,
+    `<rect x="428" y="206" width="178" height="156" rx="14" fill="#ffffff" stroke="#f1e4ec"/>`,
+    `<rect x="444" y="224" width="146" height="72" rx="10" fill="#ddf5ee"/>`,
+    `<rect x="444" y="310" width="110" height="12" rx="6" fill="#eadce6"/>`,
+    `<rect x="444" y="332" width="76" height="10" rx="5" fill="#f3e8f0"/>`,
+    "</svg>",
+  ].join("");
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+interface DemoBrowserNetEntry {
+  requestId: string;
+  seq: number;
+  method: string;
+  url: string;
+  resourceType: string;
+  status: number;
+  statusText: string;
+  mimeType: string;
+  startedAt: number;
+  durationMs: number;
+  encodedDataLength: number;
+  completed: boolean;
+  requestHeaders: Record<string, string>;
+  responseHeaders: Record<string, string>;
+  body: unknown;
+}
+
+interface DemoBrowserSpaceRecord {
+  id: string;
+  hostId: string;
+  name: string;
+  kind: "ai" | "user";
   ownership: "agentWorking" | "agentHandoff" | "user";
   statusText: string;
   handoffReason?: string;
   activePage: string;
+  portalId: string;
+  profileId: string;
+  profileLabel: string;
+  revision: number;
+  previewDataUrl: string;
+  createdAt: number;
+  updatedAt: number;
   pages: Array<{ label: string; title: string; url: string; openedBy: "agent" | "user" | "popup" }>;
-  net: Array<{
-    requestId: string;
-    seq: number;
-    method: string;
-    url: string;
-    resourceType: string;
-    status: number;
-    statusText: string;
-    mimeType: string;
-    startedAt: number;
-    durationMs: number;
-    encodedDataLength: number;
-    completed: boolean;
-    requestHeaders: Record<string, string>;
-    responseHeaders: Record<string, string>;
-    body: unknown;
-  }>;
-} = {
-  ownership: "agentWorking",
-  statusText: "已点击「最新发布」，捕获接口 HTTP 200（42 条结果）",
-  activePage: "p2",
-  pages: [
-    { label: "p1", title: "哔哩哔哩 (゜-゜)つロ 干杯~-bilibili", url: "https://www.bilibili.com/", openedBy: "agent" },
-    {
-      label: "p2",
-      title: "国际空间站 - 搜索结果 - 哔哩哔哩",
-      url: "https://search.bilibili.com/all?keyword=%E5%9B%BD%E9%99%85%E7%A9%BA%E9%97%B4%E7%AB%99&order=pubdate",
-      openedBy: "popup",
-    },
-  ],
-  net: [
-    {
-      requestId: "req-demo-1",
-      seq: 1,
-      method: "GET",
-      url: "https://search.bilibili.com/all?keyword=%E5%9B%BD%E9%99%85%E7%A9%BA%E9%97%B4%E7%AB%99&order=pubdate",
-      resourceType: "Document",
-      status: 200,
-      statusText: "OK",
-      mimeType: "text/html",
-      startedAt: now - 28_000,
-      durationMs: 142,
-      encodedDataLength: 38_420,
-      completed: true,
-      requestHeaders: { Accept: "text/html,application/xhtml+xml" },
-      responseHeaders: { "content-type": "text/html; charset=utf-8" },
-      body: "<!doctype html><html><title>国际空间站 - 搜索结果</title></html>",
-    },
-    {
-      requestId: "req-demo-2",
-      seq: 2,
-      method: "GET",
-      url: "https://api.bilibili.com/x/web-interface/wbi/search/type?search_type=video&keyword=%E5%9B%BD%E9%99%85%E7%A9%BA%E9%97%B4%E7%AB%99&order=pubdate&page=1",
-      resourceType: "XHR",
-      status: 200,
-      statusText: "OK",
-      mimeType: "application/json",
-      startedAt: now - 24_000,
-      durationMs: 86,
-      encodedDataLength: 18_940,
-      completed: true,
-      requestHeaders: { Accept: "application/json", Origin: "https://search.bilibili.com" },
-      responseHeaders: { "content-type": "application/json; charset=utf-8" },
-      body: {
-        code: 0,
-        message: "0",
-        data: {
-          page: 1,
-          pagesize: 42,
-          numResults: 1000,
-          order: "pubdate",
-          result: [
-            { bvid: "BV1demoISS01", title: "国际空间站 4K 实时轨道视角回放", author: "深空观测站", pubdate: 1732700000 },
-            { bvid: "BV1demoISS02", title: "空间站宇航员舱外维修全纪录", author: "航天前沿", pubdate: 1732695000 },
-          ],
+  net: DemoBrowserNetEntry[];
+}
+
+let demoBrowserSpaceSeq = 10;
+
+const demoBrowserSpaces: DemoBrowserSpaceRecord[] = [
+  {
+    id: "ai-1",
+    hostId: "dev-mac",
+    name: "AI 调研 · 国际空间站",
+    kind: "ai",
+    ownership: "agentWorking",
+    statusText: "已点击「最新发布」，捕获接口 HTTP 200（42 条结果）",
+    activePage: "p2",
+    portalId: "ptl-aib-ai-1",
+    profileId: "default",
+    profileLabel: "Pocket 持久",
+    revision: 4,
+    previewDataUrl: buildDemoSpacePreviewSvg({
+      domain: "search.bilibili.com/all?keyword=国际空间站",
+      headline: "国际空间站 · 最新发布结果",
+      subline: "AI 正在采集前 42 条视频元数据与播放趋势",
+      accent: "#b8336a",
+      accentSoft: "#ffe3ec",
+      badge: "AI 运行中",
+    }),
+    createdAt: now - 8 * min,
+    updatedAt: now - 15_000,
+    pages: [
+      { label: "p1", title: "哔哩哔哩 (゜-゜)つロ 干杯~-bilibili", url: "https://www.bilibili.com/", openedBy: "agent" },
+      {
+        label: "p2",
+        title: "国际空间站 - 搜索结果 - 哔哩哔哩",
+        url: "https://search.bilibili.com/all?keyword=%E5%9B%BD%E9%99%85%E7%A9%BA%E9%97%B4%E7%AB%99&order=pubdate",
+        openedBy: "popup",
+      },
+    ],
+    net: [
+      {
+        requestId: "req-demo-1",
+        seq: 1,
+        method: "GET",
+        url: "https://search.bilibili.com/all?keyword=%E5%9B%BD%E9%99%85%E7%A9%BA%E9%97%B4%E7%AB%99&order=pubdate",
+        resourceType: "Document",
+        status: 200,
+        statusText: "OK",
+        mimeType: "text/html",
+        startedAt: now - 28_000,
+        durationMs: 142,
+        encodedDataLength: 38_420,
+        completed: true,
+        requestHeaders: { Accept: "text/html,application/xhtml+xml" },
+        responseHeaders: { "content-type": "text/html; charset=utf-8" },
+        body: "<!doctype html><html><title>国际空间站 - 搜索结果</title></html>",
+      },
+      {
+        requestId: "req-demo-2",
+        seq: 2,
+        method: "GET",
+        url: "https://api.bilibili.com/x/web-interface/wbi/search/type?search_type=video&keyword=%E5%9B%BD%E9%99%85%E7%A9%BA%E9%97%B4%E7%AB%99&order=pubdate&page=1",
+        resourceType: "XHR",
+        status: 200,
+        statusText: "OK",
+        mimeType: "application/json",
+        startedAt: now - 24_000,
+        durationMs: 86,
+        encodedDataLength: 18_940,
+        completed: true,
+        requestHeaders: { Accept: "application/json", Origin: "https://search.bilibili.com" },
+        responseHeaders: { "content-type": "application/json; charset=utf-8" },
+        body: {
+          code: 0,
+          message: "0",
+          data: {
+            page: 1,
+            pagesize: 42,
+            numResults: 1000,
+            order: "pubdate",
+            result: [
+              { bvid: "BV1demoISS01", title: "国际空间站 4K 实时轨道视角回放", author: "深空观测站", pubdate: 1732700000 },
+              { bvid: "BV1demoISS02", title: "空间站宇航员舱外维修全纪录", author: "航天前沿", pubdate: 1732695000 },
+            ],
+          },
         },
       },
-    },
-    {
-      requestId: "req-demo-3",
-      seq: 3,
-      method: "GET",
-      url: "https://api.bilibili.com/x/web-interface/search/square?limit=10",
-      resourceType: "Fetch",
-      status: 200,
-      statusText: "OK",
-      mimeType: "application/json",
-      startedAt: now - 20_000,
-      durationMs: 41,
-      encodedDataLength: 2_310,
-      completed: true,
-      requestHeaders: { Accept: "application/json" },
-      responseHeaders: { "content-type": "application/json; charset=utf-8" },
-      body: { code: 0, data: { trending: { list: [{ keyword: "国际空间站" }, { keyword: "中国空间站" }] } } },
-    },
-  ],
-};
+      {
+        requestId: "req-demo-3",
+        seq: 3,
+        method: "GET",
+        url: "https://api.bilibili.com/x/web-interface/search/square?limit=10",
+        resourceType: "Fetch",
+        status: 200,
+        statusText: "OK",
+        mimeType: "application/json",
+        startedAt: now - 20_000,
+        durationMs: 41,
+        encodedDataLength: 2_310,
+        completed: true,
+        requestHeaders: { Accept: "application/json" },
+        responseHeaders: { "content-type": "application/json; charset=utf-8" },
+        body: { code: 0, data: { trending: { list: [{ keyword: "国际空间站" }, { keyword: "中国空间站" }] } } },
+      },
+    ],
+  },
+  {
+    id: "ai-2",
+    hostId: "dev-mac",
+    name: "OAuth 授权确认 · 本地调试",
+    kind: "ai",
+    ownership: "agentHandoff",
+    statusText: "需要你完成一次二次验证授权后点击交还 AI",
+    handoffReason: "需要你完成一次二次验证授权后点击交还 AI",
+    activePage: "p1",
+    portalId: "ptl-aib-ai-2",
+    profileId: "default",
+    profileLabel: "Pocket 持久",
+    revision: 2,
+    previewDataUrl: buildDemoSpacePreviewSvg({
+      domain: "accounts.example.com/oauth/authorize",
+      headline: "OAuth PKCE 授权确认",
+      subline: "请在页面确认一次安全校验，随后点击「已完成，交还 AI」",
+      accent: "#9a5b00",
+      accentSoft: "#fff3dc",
+      badge: "需要你处理",
+    }),
+    createdAt: now - 5 * min,
+    updatedAt: now - 8_000,
+    pages: [
+      {
+        label: "p1",
+        title: "OAuth 授权确认 · Demo App",
+        url: "https://accounts.example.com/oauth/authorize?client_id=demo-pocket",
+        openedBy: "agent",
+      },
+    ],
+    net: [
+      {
+        requestId: "req-demo-auth-1",
+        seq: 1,
+        method: "GET",
+        url: "https://accounts.example.com/oauth/authorize?client_id=demo-pocket",
+        resourceType: "Document",
+        status: 200,
+        statusText: "OK",
+        mimeType: "text/html",
+        startedAt: now - 16_000,
+        durationMs: 95,
+        encodedDataLength: 14_200,
+        completed: true,
+        requestHeaders: { Accept: "text/html" },
+        responseHeaders: { "content-type": "text/html; charset=utf-8" },
+        body: "<!doctype html><html><title>OAuth 授权确认</title></html>",
+      },
+    ],
+  },
+  {
+    id: "usr-1",
+    hostId: "dev-mac",
+    name: "文档与组件规范",
+    kind: "user",
+    ownership: "user",
+    statusText: "自由浏览 · 保留登录态与 Cookie",
+    activePage: "p1",
+    portalId: "ptl-aib-usr-1",
+    profileId: "default",
+    profileLabel: "Pocket 持久",
+    revision: 3,
+    previewDataUrl: buildDemoSpacePreviewSvg({
+      domain: "github.com/herdr-pocket/releases",
+      headline: "Release Notes & UI Tokens",
+      subline: "跨端设计系统规范、图标语义与暗色模式对照文档",
+      accent: "#177861",
+      accentSoft: "#ddf5ee",
+    }),
+    createdAt: now - 22 * min,
+    updatedAt: now - 45_000,
+    pages: [
+      { label: "p1", title: "Herdr Pocket Releases", url: "https://github.com/herdr-pocket/releases", openedBy: "user" },
+      { label: "p2", title: "React 19 Reference", url: "https://react.dev/reference/react", openedBy: "user" },
+      { label: "p3", title: "Local Storybook · Demo App", url: "http://localhost:5173/docs", openedBy: "user" },
+    ],
+    net: [],
+  },
+  {
+    id: "iso-1",
+    hostId: "dev-linux",
+    name: "无痕回归测试 · CI 预发",
+    kind: "user",
+    ownership: "user",
+    statusText: "临时隔离上下文 · 关闭即销毁会话",
+    activePage: "p1",
+    portalId: "ptl-aib-iso-1",
+    profileId: "ephemeral-iso-1",
+    profileLabel: "临时隔离",
+    revision: 1,
+    previewDataUrl: buildDemoSpacePreviewSvg({
+      domain: "staging.example.com/dashboard",
+      headline: "Staging Build Dashboard",
+      subline: "临时无痕隔离 Profile · 零 Cookie 污染回归验证",
+      accent: "#6e51d2",
+      accentSoft: "#eee8ff",
+      badge: "临时隔离",
+    }),
+    createdAt: now - 14 * min,
+    updatedAt: now - 70_000,
+    pages: [
+      { label: "p1", title: "Staging Dashboard", url: "https://staging.example.com/dashboard", openedBy: "user" },
+      { label: "p2", title: "Build Metrics", url: "https://staging.example.com/metrics", openedBy: "user" },
+    ],
+    net: [],
+  },
+];
 
 // Minimal 1x1 PNG fallback for Node unit tests when canvas is unavailable.
 const FALLBACK_PNG_B64 =
@@ -2266,65 +2470,108 @@ export const mockApi = {
         spaces: demoSpacesForHost(to),
       };
     }
-    if (method === "browser.status") {
+    if (method === "restore.list") {
       return {
-        enabled: true,
-        backend: "cdp" as const,
-        resident: true,
-        platform: "darwin",
-        chromePath: "/mock/chrome-headless-shell",
-        activeSpaceId: "ai-1",
-        spaces: [
+        autoResume: true,
+        unifloReady: true,
+        trackedLostCount: 0,
+        items: [
           {
-            id: "ai-1",
-            name: "AI 调研 · 国际空间站",
-            kind: "ai" as const,
-            ownership: demoAiBrowserState.ownership,
-            statusText: demoAiBrowserState.statusText,
-            ...(demoAiBrowserState.handoffReason ? { handoffReason: demoAiBrowserState.handoffReason } : {}),
-            activePage: demoAiBrowserState.activePage,
-            portalId: "ptl-aib-ai-1",
-            networkCount: demoAiBrowserState.net.length,
-            cursor: {
-              x: 588,
-              y: 192,
-              viewportW: 1280,
-              viewportH: 800,
-              box: { x: 525, y: 168, width: 120, height: 44 },
-              label: "点击 最新发布",
-              op: "click",
-              at: Date.now(),
-            },
-            createdAt: now - 2 * min,
-            updatedAt: Date.now(),
-            pages: demoAiBrowserState.pages.map((p) => ({
-              label: p.label,
-              title: p.title,
-              url: p.url,
-              active: p.label === demoAiBrowserState.activePage,
-              openedBy: p.openedBy,
-              networkCount: demoAiBrowserState.net.length,
-              canGoBack: true,
-              canGoForward: false,
-            })),
+            id: "uniflo:claude:demo-prev-session",
+            source: "uniflo_recent",
+            reason: "recent_stopped",
+            harness: "claude",
+            title: "示例历史会话 · 性能压测与内存优化",
+            sessionKey: "claude:demo-prev-session",
+            cwd: "~/work/herdr-pocket",
+            model: "claude-opus-5-5",
+            lastSeenAt: Date.now() - 45 * 60_000,
+            canResume: true,
           },
         ],
       };
     }
+    if (method === "restore.resume") {
+      return {
+        resumed: [],
+        skipped: 0,
+        errors: ["演示模式仅预览恢复列表，连接真实电脑后可一键续接会话"],
+      };
+    }
+    if (method === "restore.dismiss") {
+      return { ok: true as const, dismissed: 1 };
+    }
+    if (method === "browser.status") {
+      const hostSpaces = demoBrowserSpaces.filter((sp) => sp.hostId === to);
+      const includePreviews = params?.includePreviews === true;
+      return {
+        enabled: true,
+        backend: "cdp" as const,
+        resident: true,
+        platform: to === "dev-linux" ? "linux" : "darwin",
+        chromePath: "/mock/chrome-headless-shell",
+        activeSpaceId: hostSpaces[0]?.id,
+        spaces: hostSpaces.map((sp) => ({
+          id: sp.id,
+          name: sp.name,
+          kind: sp.kind,
+          ownership: sp.ownership,
+          statusText: sp.statusText,
+          ...(sp.handoffReason ? { handoffReason: sp.handoffReason } : {}),
+          activePage: sp.activePage,
+          portalId: sp.portalId,
+          hostId: sp.hostId,
+          profileId: sp.profileId,
+          profileLabel: sp.profileLabel,
+          revision: sp.revision,
+          ...(includePreviews ? { previewDataUrl: sp.previewDataUrl } : {}),
+          networkCount: sp.net.length,
+          ...(sp.id === "ai-1"
+            ? {
+                cursor: {
+                  x: 588,
+                  y: 192,
+                  viewportW: 1280,
+                  viewportH: 800,
+                  box: { x: 525, y: 168, width: 120, height: 44 },
+                  label: "点击 最新发布",
+                  op: "click",
+                  at: Date.now(),
+                },
+              }
+            : {}),
+          createdAt: sp.createdAt,
+          updatedAt: sp.updatedAt,
+          pages: sp.pages.map((p) => ({
+            label: p.label,
+            title: p.title,
+            url: p.url,
+            active: p.label === sp.activePage,
+            openedBy: p.openedBy,
+            networkCount: sp.net.length,
+            canGoBack: true,
+            canGoForward: false,
+          })),
+        })),
+      };
+    }
     if (method === "browser.net") {
+      const sid = typeof params?.spaceId === "string" && params.spaceId ? params.spaceId : "ai-1";
+      const sp = demoBrowserSpaces.find((x) => x.id === sid && x.hostId === to) ?? demoBrowserSpaces.find((x) => x.id === sid) ?? demoBrowserSpaces[0];
       const action = String(params?.action ?? "list");
-      const activePg = demoAiBrowserState.activePage;
+      const activePg = sp?.activePage ?? "p1";
+      if (!sp) return { spaceId: sid, page: activePg, requests: [], total: 0 };
       if (action === "clear") {
-        demoAiBrowserState.net = [];
-        return { spaceId: "ai-1", page: activePg, requests: [], total: 0 };
+        sp.net = [];
+        return { spaceId: sp.id, page: activePg, requests: [], total: 0 };
       }
       if (action === "body") {
         const reqId = String(params?.requestId ?? "");
-        const hit = demoAiBrowserState.net.find((n) => n.requestId === reqId);
+        const hit = sp.net.find((n) => n.requestId === reqId);
         if (!hit) throw new Error(`请求 ${reqId} 不存在`);
         const isObj = typeof hit.body === "object" && hit.body !== null;
         return {
-          spaceId: "ai-1",
+          spaceId: sp.id,
           page: activePg,
           body: {
             requestId: hit.requestId,
@@ -2341,77 +2588,194 @@ export const mockApi = {
       const types = Array.isArray(params?.resourceTypes)
         ? new Set((params.resourceTypes as string[]).map((t) => t.toLowerCase()))
         : null;
-      const list = demoAiBrowserState.net
+      const list = sp.net
         .filter((n) => (!filter || n.url.toLowerCase().includes(filter)) && (!types || types.has(n.resourceType.toLowerCase())))
         .map(({ body: _b, ...entry }) => entry);
-      return { spaceId: "ai-1", page: activePg, requests: list, total: demoAiBrowserState.net.length };
+      return { spaceId: sp.id, page: activePg, requests: list, total: sp.net.length };
     }
     if (method === "browser.run") {
+      const sid = typeof params?.spaceId === "string" && params.spaceId ? params.spaceId : "ai-1";
       return {
         ok: true,
         stdout: '{"status":200,"count":42}',
         stderr: "",
-        spaceId: "ai-1",
-        portalId: "ptl-aib-ai-1",
+        spaceId: sid,
+        portalId: `ptl-aib-${sid}`,
         durationMs: 120,
       };
     }
     if (method === "browser.act") {
-      const sid = typeof params?.spaceId === "string" && params.spaceId ? params.spaceId : "ai-1";
       const op = String(params?.op ?? "");
+      const actor = params?.actor === "user" ? "user" : "agent";
+
+      if (op === "open" && params?.explicitCreate) {
+        const isEphemeral = params?.profileMode === "ephemeral";
+        const newId = `${isEphemeral ? "iso" : actor === "user" ? "usr" : "ai"}-${++demoBrowserSpaceSeq}`;
+        const label = typeof params?.label === "string" && params.label.trim() ? params.label.trim() : "新建浏览器空间";
+        const url = typeof params?.url === "string" && params.url.trim() ? params.url.trim() : "about:blank";
+        const portalId = `ptl-aib-${newId}`;
+        const profileId = isEphemeral ? `ephemeral-${newId}` : (typeof params?.profileId === "string" && params.profileId ? params.profileId : "default");
+        const profileLabel = isEphemeral ? "临时隔离" : "Pocket 持久";
+        let hostDomain = "about:blank";
+        try {
+          if (url !== "about:blank") hostDomain = new URL(url).host || url;
+        } catch {
+          hostDomain = url;
+        }
+        const created: DemoBrowserSpaceRecord = {
+          id: newId,
+          hostId: to,
+          name: label,
+          kind: actor === "user" ? "user" : "ai",
+          ownership: actor === "user" ? "user" : "agentWorking",
+          statusText: isEphemeral ? "临时隔离上下文 · 退出即清理" : "自由浏览 · 保留登录态",
+          activePage: "p1",
+          portalId,
+          profileId,
+          profileLabel,
+          revision: 1,
+          previewDataUrl: buildDemoSpacePreviewSvg({
+            domain: hostDomain,
+            headline: label,
+            subline: isEphemeral ? "独立无痕隔离空间已就绪" : "Pocket 持久化浏览空间已就绪",
+            accent: isEphemeral ? "#6e51d2" : "#b8336a",
+            accentSoft: isEphemeral ? "#eee8ff" : "#ffe3ec",
+            badge: isEphemeral ? "临时隔离" : undefined,
+          }),
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          pages: [{ label: "p1", title: label, url, openedBy: actor }],
+          net: [],
+        };
+        demoBrowserSpaces.unshift(created);
+        const portalItem: PortalItem = {
+          id: portalId,
+          hostId: to,
+          kind: "browser",
+          title: label,
+          subtitle: url,
+          url,
+          canInteract: true,
+          width: 1280,
+          height: 800,
+          createdAt: created.createdAt,
+          updatedAt: created.updatedAt,
+          aiBrowserSpaceId: newId,
+          aiBrowserPageLabel: "p1",
+          aiBrowserOwnership: created.ownership,
+          aiBrowserStatusText: created.statusText,
+          aiBrowserNetworkCount: 0,
+        };
+        demoPortals.unshift(portalItem);
+        emitMockPortalEvent("opened", portalItem);
+        return {
+          ok: true,
+          spaceId: newId,
+          page: "p1",
+          portalId,
+          url,
+          title: label,
+          ownership: created.ownership,
+          revision: created.revision,
+          profileId,
+          profileLabel,
+        };
+      }
+
+      const sid = typeof params?.spaceId === "string" && params.spaceId ? params.spaceId : "ai-1";
+      const spIdx = demoBrowserSpaces.findIndex((x) => x.id === sid && x.hostId === to);
+      const sp = spIdx >= 0 ? demoBrowserSpaces[spIdx] : demoBrowserSpaces.find((x) => x.id === sid);
+
+      if (op === "finish") {
+        if (sp) {
+          const idx = demoBrowserSpaces.indexOf(sp);
+          if (idx >= 0) demoBrowserSpaces.splice(idx, 1);
+          const pIdx = demoPortals.findIndex((p) => p.id === sp.portalId);
+          if (pIdx >= 0) {
+            const [removed] = demoPortals.splice(pIdx, 1);
+            if (removed) emitMockPortalEvent("closed", removed);
+          }
+        }
+        return {
+          ok: true,
+          spaceId: sid,
+          page: sp?.activePage ?? "p1",
+          ownership: "user" as const,
+        };
+      }
+
+      if (!sp) {
+        return {
+          ok: true,
+          spaceId: sid,
+          page: "p1",
+          portalId: `ptl-aib-${sid}`,
+          url: "about:blank",
+          title: "AI 浏览器",
+          ownership: "user" as const,
+        };
+      }
+
+      sp.revision += 1;
+      sp.updatedAt = Date.now();
       if (op === "takeover") {
-        demoAiBrowserState.ownership = "user";
-        demoAiBrowserState.statusText = "已由你接管，可直接操作页面";
+        sp.ownership = "user";
+        sp.statusText = "已由你接管，可直接操作页面";
       } else if (op === "handoff") {
-        demoAiBrowserState.ownership = "agentHandoff";
-        demoAiBrowserState.handoffReason = String(params?.reason ?? "请完成验证后交还 AI");
-        demoAiBrowserState.statusText = demoAiBrowserState.handoffReason;
+        sp.ownership = "agentHandoff";
+        sp.handoffReason = String(params?.reason ?? "请完成验证后交还 AI");
+        sp.statusText = sp.handoffReason;
       } else if (op === "resume") {
-        demoAiBrowserState.ownership = "agentWorking";
-        demoAiBrowserState.handoffReason = undefined;
-        demoAiBrowserState.statusText = "已交还 AI 继续执行";
+        sp.ownership = "agentWorking";
+        sp.handoffReason = undefined;
+        sp.statusText = "已交还 AI 继续执行";
       } else if (op === "tabs") {
         const ta = String(params?.tabAction ?? "list");
         if (ta === "open") {
-          const nextLabel = `p${demoAiBrowserState.pages.length + 1}`;
-          demoAiBrowserState.pages.push({
+          const nextLabel = `p${sp.pages.length + 1}`;
+          sp.pages.push({
             label: nextLabel,
             title: "新标签页",
             url: typeof params?.url === "string" ? params.url : "about:blank",
-            openedBy: "user",
+            openedBy: actor,
           });
-          demoAiBrowserState.activePage = nextLabel;
+          sp.activePage = nextLabel;
         } else if (ta === "switch" && typeof params?.page === "string") {
-          demoAiBrowserState.activePage = params.page;
-        } else if (ta === "close" && typeof params?.page === "string" && demoAiBrowserState.pages.length > 1) {
-          demoAiBrowserState.pages = demoAiBrowserState.pages.filter((p) => p.label !== params.page);
-          demoAiBrowserState.activePage = demoAiBrowserState.pages[0]!.label;
+          sp.activePage = params.page;
+        } else if (ta === "close" && typeof params?.page === "string" && sp.pages.length > 1) {
+          sp.pages = sp.pages.filter((p) => p.label !== params.page);
+          sp.activePage = sp.pages[0]!.label;
         }
       } else if ((op === "open" || op === "navigate") && typeof params?.url === "string") {
-        const pg = demoAiBrowserState.pages.find((p) => p.label === demoAiBrowserState.activePage) ?? demoAiBrowserState.pages[0];
+        const pg = sp.pages.find((p) => p.label === sp.activePage) ?? sp.pages[0];
         if (pg) {
           pg.url = params.url;
           pg.title = params.url;
         }
       }
-      const ptl = demoPortals.find((p) => p.id === "ptl-aib-ai-1");
+
+      const ptl = demoPortals.find((p) => p.id === sp.portalId);
       if (ptl) {
-        ptl.aiBrowserOwnership = demoAiBrowserState.ownership;
-        ptl.aiBrowserStatusText = demoAiBrowserState.statusText;
-        ptl.aiBrowserPageLabel = demoAiBrowserState.activePage;
-        const curPg = demoAiBrowserState.pages.find((p) => p.label === demoAiBrowserState.activePage);
+        ptl.aiBrowserOwnership = sp.ownership;
+        ptl.aiBrowserStatusText = sp.statusText;
+        ptl.aiBrowserPageLabel = sp.activePage;
+        const curPg = sp.pages.find((p) => p.label === sp.activePage);
         if (curPg) ptl.url = curPg.url;
         emitMockPortalEvent("updated", ptl);
       }
+      const curPage = sp.pages.find((p) => p.label === sp.activePage) ?? sp.pages[0];
       return {
         ok: true,
-        spaceId: sid,
-        page: demoAiBrowserState.activePage,
-        portalId: "ptl-aib-ai-1",
-        url: demoAiBrowserState.pages.find((p) => p.label === demoAiBrowserState.activePage)?.url ?? "https://www.bilibili.com/",
-        title: demoAiBrowserState.pages.find((p) => p.label === demoAiBrowserState.activePage)?.title ?? "AI 浏览器",
-        ownership: demoAiBrowserState.ownership,
-        ...(demoAiBrowserState.handoffReason ? { handoffReason: demoAiBrowserState.handoffReason } : {}),
+        spaceId: sp.id,
+        page: sp.activePage,
+        portalId: sp.portalId,
+        url: curPage?.url ?? "about:blank",
+        title: curPage?.title ?? sp.name,
+        ownership: sp.ownership,
+        revision: sp.revision,
+        profileId: sp.profileId,
+        profileLabel: sp.profileLabel,
+        ...(sp.handoffReason ? { handoffReason: sp.handoffReason } : {}),
         ...(op === "screenshot" ? { screenshotPath: "/tmp/herdr-pocket-demo-screenshot.png" } : {}),
         ...(op === "snapshot"
           ? { snapshot: 'Title: 国际空间站 - 搜索结果\nURL: https://search.bilibili.com/all?keyword=国际空间站&order=pubdate\n---\n@e1 [button] "最新发布"\n@e2 [textbox] "国际空间站"' }

@@ -8,6 +8,17 @@
   background: var(--page);
   color: var(--ink);
   overflow: hidden;
+  container-type: inline-size;
+}
+
+.aib-hub-btn {
+  flex: none;
+  white-space: nowrap;
+}
+
+.aib-profile-badge {
+  flex: none;
+  gap: 4px;
 }
 
 /* Row 1: sub-tabs + nav + address bar */
@@ -520,4 +531,85 @@
   color: var(--faint);
   font-size: calc(12px * var(--ts, 1));
   text-align: center;
+}
+
+/* Container-query adaptation for narrow split panes */
+@container (max-width: 560px) {
+  .aib-top-strip {
+    padding: 6px 8px;
+    gap: 5px;
+  }
+
+  .aib-btn-label-opt,
+  .aib-fps-badge {
+    display: none;
+  }
+
+  .aib-subtab {
+    max-width: 156px;
+    padding: 0 7px;
+  }
+
+  .aib-collab-bar {
+    padding: 5px 8px;
+    gap: 6px;
+  }
+
+  .aib-collab-status {
+    flex: 1 1 160px;
+    gap: 6px;
+  }
+
+  .aib-net-body {
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr 1fr;
+  }
+
+  .aib-net-list {
+    border-right: 0;
+    border-bottom: 1px solid var(--divider);
+  }
+
+  .aib-net-row {
+    grid-template-columns: 44px 44px minmax(0, 1fr) 54px;
+    padding: 5px 8px;
+  }
+
+  .aib-net-row > :nth-child(5) {
+    display: none;
+  }
+}
+
+@container (max-width: 400px) {
+  .aib-subtab {
+    max-width: 112px;
+    height: 26px;
+  }
+
+  .aib-collab-text,
+  .aib-profile-badge {
+    display: none;
+  }
+
+  .aib-collab-status {
+    flex: 0 1 auto;
+  }
+
+  .aib-url-input {
+    height: 28px;
+    padding: 0 8px 0 26px;
+    font-size: calc(11.5px * var(--ts, 1));
+  }
+
+  .aib-url-icon {
+    left: 7px;
+  }
+
+  .aib-net-row {
+    grid-template-columns: 40px 40px minmax(0, 1fr);
+  }
+
+  .aib-net-row > :nth-child(4) {
+    display: none;
+  }
 }

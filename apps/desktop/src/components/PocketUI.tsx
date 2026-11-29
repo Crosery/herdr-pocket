@@ -242,6 +242,7 @@ export interface SelectOption {
   label: string;
   badge?: string;
   tone?: "default" | "accent";
+  group?: string;
 }
 
 const EMPTY_SENTINEL = "__pk_empty__";
@@ -290,10 +291,40 @@ export function PocketSelect({
         label: o.label,
         badge: o.badge,
         tone: o.tone,
+        group: o.group,
       })),
     [options],
   );
   const selectedOpt = safeOptions.find((o) => o.value === safeValue);
+  const hasGroups = useMemo(() => safeOptions.some((o) => Boolean(o.group)), [safeOptions]);
+  const groupedOptions = useMemo(() => {
+    if (!hasGroups) return null;
+    const order: Array<{ group: string; items: typeof safeOptions }> = [];
+    const byName = new Map<string, typeof safeOptions>();
+    for (const opt of safeOptions) {
+      const key = opt.group || "";
+      let list = byName.get(key);
+      if (!list) {
+        list = [];
+        byName.set(key, list);
+        order.push({ group: key, items: list });
+      }
+      list.push(opt);
+    }
+    return order;
+  }, [hasGroups, safeOptions]);
+
+  const renderItem = (o: (typeof safeOptions)[number]) => (
+    <Select.Item key={o.value} value={o.value} className="pk-select-item">
+      <span className={`pk-select-item-text${o.tone === "accent" ? " accent" : ""}${mono && o.tone !== "accent" ? " mono" : ""}`}>
+        <Select.ItemText>{o.label}</Select.ItemText>
+      </span>
+      {o.badge ? <span className="pk-select-item-badge mono">{o.badge}</span> : null}
+      <Select.ItemIndicator className="pk-select-item-check">
+        <Check size={14} />
+      </Select.ItemIndicator>
+    </Select.Item>
+  );
 
   return (
     <Select.Root
@@ -329,17 +360,15 @@ export function PocketSelect({
           onCloseAutoFocus={onCloseAutoFocus}
         >
           <Select.Viewport className="pk-select-viewport">
-            {safeOptions.map((o) => (
-              <Select.Item key={o.value} value={o.value} className="pk-select-item">
-                <span className={`pk-select-item-text${o.tone === "accent" ? " accent" : ""}${mono && o.tone !== "accent" ? " mono" : ""}`}>
-                  <Select.ItemText>{o.label}</Select.ItemText>
-                </span>
-                {o.badge ? <span className="pk-select-item-badge mono">{o.badge}</span> : null}
-                <Select.ItemIndicator className="pk-select-item-check">
-                  <Check size={14} />
-                </Select.ItemIndicator>
-              </Select.Item>
-            ))}
+            {groupedOptions
+              ? groupedOptions.map((grp, idx) => (
+                  <Select.Group key={grp.group || `g-${idx}`} className="pk-select-group">
+                    {idx > 0 ? <Select.Separator className="pk-select-sep" /> : null}
+                    {grp.group ? <Select.Label className="pk-select-group-label">{grp.group}</Select.Label> : null}
+                    {grp.items.map(renderItem)}
+                  </Select.Group>
+                ))
+              : safeOptions.map(renderItem)}
           </Select.Viewport>
         </Select.Content>
       </Select.Portal>

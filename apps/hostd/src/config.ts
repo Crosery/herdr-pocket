@@ -11,6 +11,8 @@ export interface HostConfig {
   direct?: boolean;
   /** Port for direct links (default 7421; a busy one falls back to any free port). */
   directPort?: number;
+  /** Automatically resume persisted agents after a crash/reboot (default on); `false` turns it off. */
+  autoResume?: boolean;
 }
 
 export const CONFIG_DIR = configDir();

@@ -258,38 +258,209 @@ export async function getLocalPairCode(): Promise<LocalPairCode> {
   }
 }
 
-export async function pushSystemNotification(title: string, body: string): Promise<void> {
-  if (window.PocketHarmony?.notify) {
+export interface SystemNotificationOptions {
+  subtitle?: string;
+  osSound?: "default" | "none";
+  soundId?: string;
+  volume?: number;
+  forceForeground?: boolean;
+  /** Bypass duplicate suppression (reserved for manual test notifications). */
+  skipDedup?: boolean;
+  dedupKey?: string;
+}
+
+export interface SystemNotificationResult {
+  ok: boolean;
+  status: "sent" | "denied" | "unsupported" | "error";
+  permission?: "granted" | "denied" | "notDetermined" | "provisional" | "unknown";
+  backend?: string;
+  /** True when the OS notification or native sound player actually played audio. */
+  soundPlayed?: boolean;
+  detail?: string;
+  deduped?: boolean;
+}
+
+const RECENT_NOTIF_TTL_MS = 3500;
+const AGENT_ALERT_DEDUP_TTL_MS = 90_000;
+const recentNotifSentAt = new Map<string, number>();
+const recentAgentAlertAt = new Map<string, number>();
+
+export function markAgentAlertNotified(agentKey: string, category: string, now = Date.now()): void {
+  const key = `${agentKey}\0${category}`;
+  recentAgentAlertAt.set(key, now);
+  for (const [k, ts] of recentAgentAlertAt) {
+    if (now - ts > AGENT_ALERT_DEDUP_TTL_MS * 2) recentAgentAlertAt.delete(k);
+  }
+}
+
+export function isAgentAlertRecentlyNotified(
+  agentKey: string,
+  category: string,
+  windowMs = AGENT_ALERT_DEDUP_TTL_MS,
+  now = Date.now(),
+): boolean {
+  const key = `${agentKey}\0${category}`;
+  const prev = recentAgentAlertAt.get(key);
+  return prev !== undefined && now - prev < windowMs;
+}
+
+export function resetNotificationDedupForTest(): void {
+  recentNotifSentAt.clear();
+  recentAgentAlertAt.clear();
+}
+
+function isRecentDuplicateNotification(key: string): boolean {
+  const now = Date.now();
+  for (const [k, ts] of recentNotifSentAt) {
+    if (now - ts > RECENT_NOTIF_TTL_MS) recentNotifSentAt.delete(k);
+  }
+  const prev = recentNotifSentAt.get(key);
+  if (prev !== undefined && now - prev < RECENT_NOTIF_TTL_MS) {
+    return true;
+  }
+  recentNotifSentAt.set(key, now);
+  return false;
+}
+
+export async function pushSystemNotification(
+  title: string,
+  body: string,
+  opts?: SystemNotificationOptions,
+): Promise<SystemNotificationResult> {
+  const dedupKey = opts?.dedupKey ?? `${title}\0${body}`;
+  if (!opts?.skipDedup && isRecentDuplicateNotification(dedupKey)) {
+    return { ok: true, status: "sent", backend: "dedup", deduped: true, soundPlayed: false };
+  }
+
+  if (typeof window !== "undefined" && window.PocketHarmony?.notify) {
     try {
       window.PocketHarmony.notify(title, body);
-      return;
+      return {
+        ok: true,
+        status: "sent",
+        permission: "granted",
+        backend: "harmony",
+        soundPlayed: opts?.osSound === "default",
+      };
     } catch {
       // fallback
     }
   }
   if (isTauri()) {
     try {
-      const notif = await import("@tauri-apps/plugin-notification");
-      let granted = await notif.isPermissionGranted();
-      if (!granted) {
-        granted = (await notif.requestPermission()) === "granted";
-      }
-      if (granted) {
-        notif.sendNotification({ title, body });
-        return;
-      }
+      const res = await tauriInvoke<{
+        delivered: boolean;
+        permission: "granted" | "denied" | "notDetermined" | "provisional" | "unknown";
+        backend: string;
+        soundPlayed?: boolean;
+        detail?: string;
+      }>("notification_send_native", {
+        req: {
+          title,
+          body,
+          subtitle: opts?.subtitle ?? null,
+          osSound: opts?.osSound ?? "none",
+          soundId: opts?.soundId ?? null,
+          volume: opts?.volume ?? null,
+          forceForeground: opts?.forceForeground ?? false,
+        },
+      });
+      return {
+        ok: res.delivered,
+        status: res.delivered ? "sent" : res.permission === "denied" ? "denied" : "error",
+        permission: res.permission,
+        backend: res.backend,
+        soundPlayed: Boolean(res.soundPlayed),
+        detail: res.detail,
+      };
     } catch {
-      // fallback
+      // Fallback to plugin-notification for older builds without notification_send_native.
+      try {
+        const notif = await import("@tauri-apps/plugin-notification");
+        let granted = await notif.isPermissionGranted();
+        if (!granted) {
+          granted = (await notif.requestPermission()) === "granted";
+        }
+        if (granted) {
+          notif.sendNotification({ title, body });
+          return {
+            ok: true,
+            status: "sent",
+            permission: "granted",
+            backend: "tauri-plugin",
+            soundPlayed: opts?.osSound === "default",
+          };
+        }
+        return {
+          ok: false,
+          status: "denied",
+          permission: "denied",
+          backend: "tauri-plugin",
+          soundPlayed: false,
+          detail: "系统未授予通知权限",
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          status: "error",
+          permission: "unknown",
+          backend: "tauri-plugin",
+          soundPlayed: false,
+          detail: err instanceof Error ? err.message : String(err),
+        };
+      }
     }
   }
   if (typeof Notification !== "undefined") {
+    const webSilent = opts?.osSound === "none";
     if (Notification.permission === "granted") {
-      new Notification(title, { body });
-    } else if (Notification.permission === "default") {
-      const p = await Notification.requestPermission().catch(() => "denied");
-      if (p === "granted") new Notification(title, { body });
+      new Notification(title, { body, silent: webSilent });
+      return {
+        ok: true,
+        status: "sent",
+        permission: "granted",
+        backend: "web",
+        soundPlayed: !webSilent,
+      };
     }
+    if (Notification.permission === "default") {
+      const p = await Notification.requestPermission().catch(() => "denied");
+      if (p === "granted") {
+        new Notification(title, { body, silent: webSilent });
+        return {
+          ok: true,
+          status: "sent",
+          permission: "granted",
+          backend: "web",
+          soundPlayed: !webSilent,
+        };
+      }
+      return {
+        ok: false,
+        status: "denied",
+        permission: "denied",
+        backend: "web",
+        soundPlayed: false,
+        detail: "浏览器通知权限未开启，请在浏览器地址栏站点设置中允许通知",
+      };
+    }
+    return {
+      ok: false,
+      status: "denied",
+      permission: "denied",
+      backend: "web",
+      soundPlayed: false,
+      detail: "浏览器已拦截通知，请在站点权限中允许通知",
+    };
   }
+  return {
+    ok: false,
+    status: "unsupported",
+    permission: "unknown",
+    backend: "none",
+    soundPlayed: false,
+    detail: "当前运行环境不支持系统通知",
+  };
 }
 
 export async function requestMicrophonePermission(): Promise<boolean> {

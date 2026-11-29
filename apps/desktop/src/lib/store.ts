@@ -60,6 +60,18 @@ export interface AppSettings {
   alertSound: boolean;
   /** Only chime for completed tasks that ran >= 45s (blocked/permission always chime when alertSound is on). */
   alertChimeOnlyLongTasks: boolean;
+  /** Suppress OS system notification banners while the Herdr Pocket window is focused (Orca-style). */
+  notifySuppressWhenFocused: boolean;
+  /** Selected notification sound ID for approval / question alerts ("auto" | "system:*" | "chime:*" | "none"). */
+  alertSoundBlocked: string;
+  /** Selected notification sound ID for task completed alerts. */
+  alertSoundDone: string;
+  /** Selected notification sound ID for error alerts. */
+  alertSoundError: string;
+  /** Playback volume (0.05..1.0) for selectable notification sounds. */
+  alertSoundVolume: number;
+  /** Optional custom local audio file path (Desktop Tauri) for `custom` notification sound. */
+  alertSoundCustomPath: string | null;
   /** Show the graduated test-tube ("实体试管") fill visualization in the context window HUD. */
   contextVialMode: boolean;
   /** How the sidebar Agent section is grouped: status, space hierarchy, or recent activity. */
@@ -142,6 +154,12 @@ function persistPrefs(s: AppSettings): void {
     modifierHintsExplicit,
     alertSound: s.alertSound,
     alertChimeOnlyLongTasks: s.alertChimeOnlyLongTasks,
+    notifySuppressWhenFocused: s.notifySuppressWhenFocused,
+    alertSoundBlocked: s.alertSoundBlocked,
+    alertSoundDone: s.alertSoundDone,
+    alertSoundError: s.alertSoundError,
+    alertSoundVolume: s.alertSoundVolume,
+    alertSoundCustomPath: s.alertSoundCustomPath,
     contextVialMode: s.contextVialMode,
     sidebarAgentGrouping: s.sidebarAgentGrouping,
     sidebarStyleScheme: s.sidebarStyleScheme,
@@ -234,6 +252,18 @@ export const settingsStore = createStore<AppSettings>({
   showModifierHoldHints: saved.modifierHintsExplicit ? (saved.showModifierHoldHints ?? true) : true,
   alertSound: saved.alertSound ?? true,
   alertChimeOnlyLongTasks: saved.alertChimeOnlyLongTasks ?? false,
+  notifySuppressWhenFocused: saved.notifySuppressWhenFocused ?? true,
+  alertSoundBlocked: typeof saved.alertSoundBlocked === "string" && saved.alertSoundBlocked.trim() ? saved.alertSoundBlocked : "auto",
+  alertSoundDone: typeof saved.alertSoundDone === "string" && saved.alertSoundDone.trim() ? saved.alertSoundDone : "auto",
+  alertSoundError: typeof saved.alertSoundError === "string" && saved.alertSoundError.trim() ? saved.alertSoundError : "auto",
+  alertSoundVolume:
+    typeof saved.alertSoundVolume === "number" && Number.isFinite(saved.alertSoundVolume)
+      ? Math.max(0.05, Math.min(1, saved.alertSoundVolume))
+      : 0.75,
+  alertSoundCustomPath:
+    typeof saved.alertSoundCustomPath === "string" && saved.alertSoundCustomPath.trim()
+      ? saved.alertSoundCustomPath.trim()
+      : null,
   contextVialMode: saved.contextVialMode ?? true,
   sidebarAgentGrouping:
     saved.sidebarAgentGrouping === "status" ||

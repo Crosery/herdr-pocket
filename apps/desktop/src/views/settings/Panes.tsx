@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Copy, Download, ExternalLink, FileText, Fingerprint, FolderOpen, LogOut, QrCode, RefreshCw, RotateCcw, Server, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { Bell, Copy, Download, ExternalLink, FileText, Fingerprint, FolderOpen, LogOut, QrCode, RefreshCw, RotateCcw, Server, Trash2 } from "lucide-react";
 import {
   DIRECT_SOURCE,
   RELEASES_PAGE,
@@ -11,15 +11,21 @@ import {
   sourceLabel,
   sourcePrefixes,
 } from "@herdr-pocket/protocol";
-import { PocketBadge, PocketButton, PocketInput, PocketSelect, PocketSwitch, PocketTextarea, useToast, type SelectOption } from "../../components/PocketUI";
+import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketSelect, PocketSwitch, PocketTextarea, useToast, type SelectOption } from "../../components/PocketUI";
 import { openInteractiveTutorialReplay } from "../../components/TutorialSandboxStage";
 import { H5InstallAppCard } from "../../components/H5InstallAppCard";
 import { LocalHostDeps } from "../../components/LocalHostDeps";
 import { CookieImportButton } from "../../components/CookieImport";
+import { NotificationSoundGallery } from "../../components/NotificationSoundGallery";
 import { serverLabel } from "../../components/Sidebar";
-import { appVersion, copyToClipboard, detectPlatform, getHostdStatus, isH5Web, isTauri, openExternalUrl, pushSystemNotification, type HostdLocalStatus } from "../../lib/bridge";
+import { appVersion, copyToClipboard, detectPlatform, getHostdStatus, isH5Web, isTauri, openExternalUrl, type HostdLocalStatus } from "../../lib/bridge";
 import { isPasskeySupported, recognizeWebDevice, registerDevicePasskey } from "../../lib/h5Identity";
-import { native, type ResourceUsage } from "../../lib/native";
+import { native, type NotificationStatus, type ResourceUsage, type SoundCatalog } from "../../lib/native";
+import {
+  getCachedSoundCatalog,
+  loadSoundCatalog,
+  notifyWithSelectedSound,
+} from "../../lib/alertSound";
 import { refreshH5Bundle } from "../../lib/pwa";
 import { clientConfigStore, setConfig, useClientConfig } from "../../lib/config";
 import {
@@ -403,45 +409,220 @@ export function ConnectionPane({ onConnectRelay, onPairPhone }: { onConnectRelay
   );
 }
 
+function browserNotificationStatus(): NotificationStatus {
+  if (typeof Notification === "undefined") {
+    return { platform: "web", permission: "unknown", canOpenSettings: false, note: "当前浏览器环境不支持系统通知" };
+  }
+  const p = Notification.permission;
+  return {
+    platform: "web",
+    permission: p === "granted" ? "granted" : p === "denied" ? "denied" : "notDetermined",
+    canOpenSettings: false,
+    note: p === "denied" ? "浏览器已拦截通知，请在地址栏站点权限中允许通知" : undefined,
+  };
+}
+
+function permissionBadgeMeta(
+  perm: NotificationStatus["permission"],
+): { label: string; tone: "mint" | "warn" | "neutral" | "sky" } {
+  switch (perm) {
+    case "granted":
+      return { label: "已授权", tone: "mint" };
+    case "provisional":
+      return { label: "静默授权", tone: "sky" };
+    case "denied":
+      return { label: "已关闭", tone: "warn" };
+    case "notDetermined":
+      return { label: "待授权", tone: "neutral" };
+    default:
+      return { label: "兼容模式", tone: "neutral" };
+  }
+}
+
 export function NotificationsPane() {
+  const toast = useToast();
   const denoise = settingsStore.use((s) => s.denoise);
+  const notificationsOn = settingsStore.use((s) => s.notifications);
+  const notifySuppressWhenFocused = settingsStore.use((s) => s.notifySuppressWhenFocused);
   const alertSound = settingsStore.use((s) => s.alertSound);
   const alertChimeOnlyLongTasks = settingsStore.use((s) => s.alertChimeOnlyLongTasks);
+
+  const [catalog, setCatalog] = useState<SoundCatalog | null>(() => getCachedSoundCatalog());
+  const [permStatus, setPermStatus] = useState<NotificationStatus | null>(() =>
+    isTauri() ? null : browserNotificationStatus(),
+  );
+  const [testing, setTesting] = useState(false);
+
+  const refreshPermissionStatus = useCallback(async () => {
+    if (isTauri()) {
+      const status = await native.notificationPermissionStatus();
+      if (status) setPermStatus(status);
+    } else {
+      setPermStatus(browserNotificationStatus());
+    }
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    void loadSoundCatalog().then((cat) => {
+      if (alive) setCatalog(cat);
+    });
+    void refreshPermissionStatus();
+    const onFocus = () => void refreshPermissionStatus();
+    window.addEventListener("focus", onFocus);
+    return () => {
+      alive = false;
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [refreshPermissionStatus]);
+
+  const platformName = PLATFORM_LABEL[catalog?.platform ?? detectPlatform()] ?? "当前设备";
+  const badge = permStatus ? permissionBadgeMeta(permStatus.permission) : null;
+
+  const handleOpenSystemSettings = useCallback(async () => {
+    try {
+      await native.notificationOpenSettings();
+    } catch (e) {
+      toast((e as Error).message, true);
+    }
+  }, [toast]);
+
+  const handleSendTest = useCallback(async () => {
+    setTesting(true);
+    try {
+      const res = await notifyWithSelectedSound(
+        "Herdr Pocket",
+        `系统提醒测试（${platformName}）· 已按当前所选提示音播放`,
+        {
+          subtitle: "系统通知与提示音正常",
+          category: "blocked",
+          playSound: alertSound,
+          forceForeground: true,
+          skipDedup: true,
+        },
+      );
+      await refreshPermissionStatus();
+      if (res.ok) {
+        toast("测试通知已发送");
+      } else if (res.status === "denied") {
+        toast(res.detail || "系统通知权限已关闭，请前往系统设置开启", true);
+      } else {
+        toast(res.detail || "当前环境无法发送系统通知", true);
+      }
+    } finally {
+      setTesting(false);
+    }
+  }, [alertSound, platformName, refreshPermissionStatus, toast]);
+
   return (
     <div className="pane">
-      <PaneTitle title="通知" />
+      <PaneTitle title="通知与提示音" />
       <ConfigSwitch
         k="general.notifications"
-        about="完成或需要确认时提醒"
+        about={`开启后，Agent 需要审批、提问、报错或完成任务时通过 ${platformName} 原生通知提醒`}
         onChanged={(v) => {
           updateSettings({ notifications: v });
           void refreshNotifyChannel();
         }}
       />
-      <SetRow title="提示音" about="后台 Agent 需要你确认或长任务完成时播放轻柔提示音">
-        <PocketSwitch checked={alertSound} onCheckedChange={(v) => updateSettings({ alertSound: v })} label="提示音" />
+      <SetRow
+        title="窗口聚焦时静默系统通知"
+        about="正在查看 Herdr Pocket 时仅保留窗口内提醒，切到其他应用时再弹系统横幅；关闭后前台也会弹出"
+      >
+        <PocketSwitch
+          checked={notifySuppressWhenFocused}
+          disabled={!notificationsOn}
+          onCheckedChange={(v) => updateSettings({ notifySuppressWhenFocused: v })}
+          label="窗口聚焦时静默系统通知"
+        />
       </SetRow>
-      <SetRow title="仅长耗时任务完成时响铃" about="超过 45 秒完成的任务才播放完成提示音（阻塞确认始终响铃）">
+      {permStatus ? (
+        <SetRow
+          title="系统通知权限"
+          about={
+            permStatus.permission === "denied"
+              ? `${platformName} 当前未允许推送通知`
+              : permStatus.note ||
+                (isTauri()
+                  ? `当前为 ${platformName} 原生通知通道；如果未看到横幅，请确认系统勿扰/专注模式未静音`
+                  : "浏览器原生通知通道")
+          }
+        >
+          <div className="sf-notify-status-row">
+            {badge ? <PocketBadge tone={badge.tone}>{badge.label}</PocketBadge> : null}
+            {permStatus.canOpenSettings ? (
+              <PocketButton size="sm" variant="soft" onClick={() => void handleOpenSystemSettings()}>
+                <ExternalLink size={13} />
+                <span>打开系统设置</span>
+              </PocketButton>
+            ) : null}
+            <PocketIconButton
+              size="sm"
+              tooltip="重新检测权限"
+              aria-label="重新检测通知权限"
+              onClick={() => void refreshPermissionStatus()}
+            >
+              <RefreshCw size={14} />
+            </PocketIconButton>
+          </div>
+        </SetRow>
+      ) : null}
+      {permStatus?.permission === "denied" ? (
+        <div className="inline-alert" style={{ marginTop: 8, marginBottom: 4 }}>
+          <span>{permStatus.note || "系统通知权限已关闭，开启「允许通知」后即可收到桌面横幅。"}</span>
+          {permStatus.canOpenSettings ? (
+            <PocketButton size="sm" variant="primary" onClick={() => void handleOpenSystemSettings()}>
+              前往开启
+            </PocketButton>
+          ) : null}
+        </div>
+      ) : null}
+
+      <SetHeading>可视化提示音库</SetHeading>
+      <SetRow
+        title="启用提示音"
+        about={
+          catalog && catalog.systemSounds.length > 0
+            ? `内置 9 种经典提示音 + ${platformName} 系统原生音（${catalog.systemSounds.length} 种）+ 自定义音频，点击卡片即可选中并试听`
+            : "内置 9 种经典跨端提示音与自定义音频，桌面版额外支持 macOS / Windows / Linux 系统原生音"
+        }
+      >
+        <PocketSwitch checked={alertSound} onCheckedChange={(v) => updateSettings({ alertSound: v })} label="启用提示音" />
+      </SetRow>
+      <NotificationSoundGallery catalog={catalog} disabled={!alertSound} platformName={platformName} />
+      <SetRow title="仅长耗时任务完成时响铃" about="超过 45 秒完成的任务才播放完成提示音（审批、提问与报错始终提醒）">
         <PocketSwitch
           checked={alertChimeOnlyLongTasks}
+          disabled={!alertSound}
           onCheckedChange={(v) => updateSettings({ alertChimeOnlyLongTasks: v })}
           label="仅长耗时任务完成时响铃"
         />
       </SetRow>
+
+      <SetHeading>预览与测试</SetHeading>
       {isTauri() ? (
-        <>
-          <SetRow title="提醒小弹窗预览" about="触发示例审批、提问与完成提醒，预览窗口内提醒小弹窗与待办队列">
-            <PocketButton size="sm" variant="soft" onClick={() => triggerDemoAttentionPreview()}>
-              预览提醒效果
-            </PocketButton>
-          </SetRow>
-          <SetRow title="测试通知">
-            <PocketButton size="sm" variant="ghost" onClick={() => void pushSystemNotification("Herdr Pocket", "通知能正常弹出")}>
-              发一条试试
-            </PocketButton>
-          </SetRow>
-        </>
+        <SetRow title="提醒小弹窗预览" about="触发示例审批、提问与完成提醒，预览窗口内提醒小弹窗与待办队列">
+          <PocketButton size="sm" variant="soft" onClick={() => triggerDemoAttentionPreview()}>
+            预览提醒效果
+          </PocketButton>
+        </SetRow>
       ) : null}
+      <SetRow
+        title="测试系统通知"
+        about="立即发送一条前景系统横幅并播放当前所选提示音，验证 macOS / Windows / Linux 系统提醒通路"
+      >
+        <PocketButton
+          size="sm"
+          variant="soft"
+          disabled={testing}
+          data-testid="notify-test-btn"
+          onClick={() => void handleSendTest()}
+        >
+          <Bell size={13} />
+          <span>{testing ? "发送中…" : "发一条试试"}</span>
+        </PocketButton>
+      </SetRow>
+
       <SetHeading>和小羊通话</SetHeading>
       <SetRow title="通话降噪" about="系统回声消除与降噪">
         <PocketSwitch checked={denoise} onCheckedChange={(v) => updateSettings({ denoise: v })} label="通话降噪" />

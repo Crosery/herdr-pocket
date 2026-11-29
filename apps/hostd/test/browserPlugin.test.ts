@@ -128,3 +128,51 @@ test("normalizeWorktreeBranch validates safe git branch names", () => {
     assert.throws(() => normalizeWorktreeBranch(invalid), /Git 分支名称格式不对/);
   }
 });
+
+test("HTTP bridge strips previewDataUrl on status responses even if upstream bridge includes one", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hp-browser-preview-strip-"));
+  const bridgePath = join(dir, "browser-bridge.json");
+  const token = "strip-preview-token";
+  const srv = createServer((req, res) => {
+    if (req.headers.authorization !== `Bearer ${token}`) {
+      res.writeHead(401).end();
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        enabled: true,
+        backend: "cdp",
+        spaces: [
+          {
+            id: "ai-1",
+            name: "Private Tab",
+            kind: "user",
+            ownership: "user",
+            profileId: "default",
+            profileLabel: "Pocket 持久",
+            revision: 3,
+            previewDataUrl: "data:image/jpeg;base64,SECRET_SCREENSHOT_BYTES",
+            pages: [{ label: "p1", title: "Bank", url: "https://example.com/bank", origin: "https://example.com", documentGeneration: 2, active: true }],
+          },
+        ],
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  try {
+    const port = (srv.address() as AddressInfo).port;
+    writeFileSync(bridgePath, JSON.stringify({ port, token, kind: "hostd" }), "utf8");
+    const status = await getBrowserStatus({ enabledOverride: true, bridgePath });
+    assert.equal(status.spaces.length, 1);
+    assert.equal(status.spaces[0]?.previewDataUrl, undefined);
+    assert.equal(status.spaces[0]?.profileId, "default");
+    assert.equal(status.spaces[0]?.revision, 3);
+    assert.equal(status.spaces[0]?.pages[0]?.origin, "https://example.com");
+    assert.equal(status.spaces[0]?.pages[0]?.documentGeneration, 2);
+  } finally {
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+    await shutdownBrowserPluginCdp();
+  }
+});
