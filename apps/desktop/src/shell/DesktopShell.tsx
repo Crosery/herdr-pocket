@@ -20,6 +20,7 @@ import {
   Info,
   Keyboard,
   Layers,
+  LayoutGrid,
   Maximize2,
   MessageSquare,
   Mic,
@@ -957,7 +958,8 @@ export function DesktopShell({
       },
       { id: "panel-files", group: "面板", label: "显示或隐藏文件", keys: ["Mod", "J"], icon: FolderTree, terms: "files", run: () => togglePanel("files") },
       { id: "panel-git", group: "面板", label: "显示或隐藏 Git 管理", keys: ["Mod", "Shift", "G"], icon: GitBranch, terms: "git diff commit branch", run: () => togglePanel("git") },
-      { id: "panel-browser", group: "面板", label: "打开或关闭全局浏览器空间", keys: ["Mod", "Alt", "B"], icon: Globe, terms: "browser spaces web 浏览器 空间", run: () => toggleBrowserHub() },
+      { id: "panel-browser", group: "面板", label: "显示或隐藏原生浏览器", keys: ["Mod", "Alt", "B"], icon: Globe, terms: "browser web webview 浏览器 网页", run: () => togglePanel("browser") },
+      { id: "ai-browser-hub", group: "面板", label: "打开或关闭 AI 浏览器空间总览", icon: LayoutGrid, terms: "ai browser spaces hub 浏览器空间", run: () => toggleBrowserHub() },
       { id: "panel-assistant", group: "面板", label: "和小羊说话", keys: ["Mod", "Shift", "A"], icon: Sparkles, terms: "assistant 助理", run: () => togglePanel("assistant") },
       { id: "sidebar", group: "面板", label: collapsed ? "展开侧栏" : "收起侧栏", keys: ["Mod", "B"], icon: PanelLeft, run: onToggleSidebar },
       { id: "shortcut-help", group: "应用", label: "快捷键指南与帮助", keys: ["Mod", "/"], icon: Keyboard, terms: "shortcut help keymap 快捷键", run: () => setHelpOpen(true) },
@@ -1256,7 +1258,7 @@ export function DesktopShell({
           break;
         }
         case "toggleBrowser":
-          toggleBrowserHub();
+          togglePanel("browser");
           break;
         case "togglePaneMode":
           toggleFocusedAgentMode();

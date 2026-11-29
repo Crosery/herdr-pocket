@@ -75,3 +75,49 @@ test("buildHostSpaces omits unassigned or unnamed spaces instead of creating an 
     false,
   );
 });
+
+test("buildHostSpaces hides empty or bare-shell-only ~ ghost spaces when named spaces exist, while preserving ~ with live AI agents", () => {
+  const hostSpaces: SpaceInfo[] = [
+    { id: "sp-home", name: "~", folder: "/home/dev", tabs: 1, terminals: 1 },
+    { id: "sp-real", name: "Backend", folder: "/work/backend", tabs: 1, terminals: 1 },
+  ];
+  const bareShellOnly: Agent[] = [
+    { ...mkAgent("sh1", "~ / zsh", "idle"), isShell: true },
+    mkAgent("r1", "Backend / tab1", "working"),
+  ];
+  const filtered = buildHostSpaces("mac1", hostSpaces, bareShellOnly, devices);
+  assert.deepEqual(
+    filtered.map((s) => s.name),
+    ["Backend"],
+  );
+
+  // Orphan bare shell in `~` must not resurrect a ghost `~` space either
+  const orphanShellOnly = buildHostSpaces(
+    "mac1",
+    [{ id: "sp-real", name: "Backend", folder: "/work/backend", tabs: 1, terminals: 1 }],
+    bareShellOnly,
+    devices,
+  );
+  assert.deepEqual(
+    orphanShellOnly.map((s) => s.name),
+    ["Backend"],
+  );
+
+  // When a real non-shell AI agent runs inside `~`, keep `~` visible
+  const withRealAi: Agent[] = [
+    { ...mkAgent("ai1", "~ / claude", "working"), isShell: false },
+    mkAgent("r1", "Backend / tab1", "idle"),
+  ];
+  const kept = buildHostSpaces("mac1", hostSpaces, withRealAi, devices);
+  assert.deepEqual(
+    kept.map((s) => s.name),
+    ["~", "Backend"],
+  );
+
+  // When `~` is the ONLY space on a fresh host, keep it visible
+  const onlyHome = buildHostSpaces("mac1", [{ id: "sp-home", name: "~", folder: "/home/dev", tabs: 0, terminals: 0 }], [], devices);
+  assert.deepEqual(
+    onlyHome.map((s) => s.name),
+    ["~"],
+  );
+});

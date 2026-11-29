@@ -62,12 +62,19 @@ export function buildHostSpaces(
 
   const out: SidebarSpace[] = [];
   const consumed = new Set<string>();
+  const rawSpaces = hostSpaces ?? [];
+  const hasNamedSpaces = rawSpaces.some((s) => s.name.trim() !== "" && s.name.trim() !== "~");
 
-  for (const sp of hostSpaces ?? []) {
+  for (const sp of rawSpaces) {
     const name = sp.name.trim();
     if (!name) continue;
     const list = per.get(name) ?? [];
     if (per.has(name)) consumed.add(name);
+    // Suppress ghost `~` placeholder spaces (including those reported by older hostd versions)
+    // whenever other real spaces exist and `~` has no non-shell AI agents running.
+    if (name === "~" && hasNamedSpaces && !list.some((a) => !a.isShell)) {
+      continue;
+    }
     const groups = list.map((a) => listGroup(a, devices));
     const blocked = groups.filter((g) => g === "blocked").length;
     const best = list.length
@@ -95,6 +102,7 @@ export function buildHostSpaces(
   const orphans: SidebarSpace[] = [];
   for (const [name, list] of per.entries()) {
     if (!name.trim() || consumed.has(name)) continue;
+    if (name.trim() === "~" && out.length > 0 && !list.some((a) => !a.isShell)) continue;
     const groups = list.map((a) => listGroup(a, devices));
     const blocked = groups.filter((g) => g === "blocked").length;
     const best = groups.reduce<ListGroup>((b, g) => (GROUP_RANK[g] < GROUP_RANK[b] ? g : b), "offline");

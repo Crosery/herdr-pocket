@@ -253,6 +253,8 @@ export class Host {
   private namesTimer: NodeJS.Timeout | null = null;
   /** Resolved space folders cached from `spaces.list` so empty `agent.create` folder inherits live cwd. */
   private spaceFolders = new Map<string, string>();
+  /** Set once the user explicitly deletes `~` so empty/bare-shell default `~` stays suppressed. */
+  private dismissedDefaultHomeSpace = false;
   /** Optimistic current model / thinking overrides per agent after `agent.setModel`. */
   private modelOverrides = new Map<string, { model?: string; thinking?: string; setAt?: number }>();
   /**
@@ -2354,13 +2356,22 @@ export class Host {
       }
       if (herdrWsPromise) {
         await herdrWsPromise;
+        const tildeWsIds = new Set(
+          this.herdr.workspaces
+            .filter((ws) => (ws.label || "").trim() === "~" || (ws.label || "").trim().toLowerCase() === "home")
+            .map((ws) => ws.id),
+        );
         const herdrCounts = new Map<string, number>();
         for (const a of this.herdr.agents) {
           if (this.herdr.isMirroredCoreAgent(a)) {
             const coreAddr = this.herdr.mirroredCoreAddrOf(a);
             if (!coreAddr || this.hc.terminals.has(coreAddr)) continue;
           }
-          if (a.workspace_id) herdrCounts.set(a.workspace_id, (herdrCounts.get(a.workspace_id) ?? 0) + 1);
+          if (!a.workspace_id) continue;
+          // Bare idle shells auto-spawned in `herdr` TUI's built-in `~` workspace must never resurrect `~`.
+          const isAiAgent = Boolean(a.agent || a.display_agent);
+          if (tildeWsIds.has(a.workspace_id) && !isAiAgent) continue;
+          herdrCounts.set(a.workspace_id, (herdrCounts.get(a.workspace_id) ?? 0) + 1);
         }
         // Read-only merge: keep `herdr-core` as the single authoritative space store when core spaces exist,
         // while pure `herdr` TUI users (`spaces.length === 0`) still see all their named TUI workspaces cleanly.
@@ -2368,9 +2379,15 @@ export class Host {
           onlyWithAgents: spaces.length > 0,
         });
       }
-      // Hide empty ghost `~` placeholder spaces (`tabs === 0 && terminals === 0`) when other real spaces exist.
+      // Hide empty or bare-shell-only ghost `~` placeholder spaces when other real spaces exist.
       if (spaces.length > 1) {
-        spaces = spaces.filter((s) => !(s.name.trim() === "~" && s.tabs === 0 && s.terminals === 0));
+        const hasRealAiInTilde = this.agents.some((a) => !a.isShell && a.where?.split(" / ")[0]?.trim() === "~");
+        spaces = spaces.filter((s) => {
+          if (s.name.trim() !== "~") return true;
+          if (hasRealAiInTilde) return true;
+          if (this.dismissedDefaultHomeSpace) return false;
+          return !(s.tabs === 0 && s.terminals === 0);
+        });
       }
       for (const s of spaces) {
         if (s.folder) this.spaceFolders.set(s.id, s.folder);
@@ -2695,13 +2712,20 @@ export class Host {
     "space.delete": async (p) => {
       this.writable();
       if (this.hc.terminals.size === 0) await this.hc.list().catch(() => undefined);
+      if (p.spaceName?.trim() === "~") {
+        this.dismissedDefaultHomeSpace = true;
+      }
       const res = await this.app.deleteSpace(
         { spaceId: p.spaceId, spaceName: p.spaceName },
         this.hc,
         { names: this.names, herdr: this.herdr },
       );
       this.sessionRestorer.forgetSpace(p.spaceId, p.spaceName);
-      await Promise.all([this.hc.list().catch(() => undefined), this.refreshNames().catch(() => undefined)]);
+      await Promise.all([
+        this.hc.list().catch(() => undefined),
+        this.refreshNames().catch(() => undefined),
+        this.sources.includes("herdr") ? this.herdr.refreshNow().catch(() => undefined) : Promise.resolve(),
+      ]);
       this.publishNow();
       return { ok: true as const, closedTerminals: res.closedTerminals };
     },

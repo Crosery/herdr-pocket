@@ -795,6 +795,12 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
+}
+
+.bhub-field .pk-select-trigger {
+  width: 100%;
+  min-width: 0;
 }
 
 .bhub-field-label {
@@ -805,8 +811,19 @@
 
 .bhub-form-row {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 10px;
+  min-width: 0;
+}
+
+.bhub-form-hint {
+  font-size: calc(11.5px * var(--ts, 1));
+  line-height: 1.5;
+  color: var(--muted);
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
 }
 
 @media (max-width: 520px) {

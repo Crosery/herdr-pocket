@@ -109,7 +109,6 @@ import {
   tabLeaves,
   tabRootNode,
   tabSpaceKey,
-  toggleBrowserHub,
   togglePanel,
   toggleZoomTabPane,
   unsplitTabToTabs,
@@ -671,7 +670,6 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
   const selectedSpace = shellStore.use((s) => s.selectedSpace);
   const activeBySpace = shellStore.use((s) => s.activeBySpace);
   const panel = shellStore.use((s) => s.panel);
-  const browserHubOpen = shellStore.use((s) => s.browserHubOpen);
   const agentsMap = liveStore.use((s) => s.agents);
   const devices = liveStore.use((s) => s.devices);
   const spacesMap = liveStore.use((s) => s.spaces);
@@ -1097,15 +1095,23 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
         {panelBtn("git", "Git", GitBranch, shortcutText("toggleGit"))}
         <button
           type="button"
-          className={`v3-panel-btn has-hint${browserHubOpen || panel === "browser" ? " on" : ""}`}
-          aria-pressed={browserHubOpen || panel === "browser"}
-          title={`全局浏览器空间（${shortcutText("toggleBrowser")}）`}
-          onClick={() => toggleBrowserHub()}
+          className={`v3-panel-btn has-hint${panel === "browser" ? " on" : ""}`}
+          aria-pressed={panel === "browser"}
+          title={`原生内置浏览器（${shortcutText("toggleBrowser")}）`}
+          onClick={() => togglePanel("browser")}
         >
           <Globe size={14} />
           <span>浏览器</span>
           {browserHandoffCount > 0 ? (
-            <span className="bhub-nav-badge" aria-label={`${browserHandoffCount} 个浏览器空间待处理`}>
+            <span
+              className="bhub-nav-badge"
+              aria-label={`${browserHandoffCount} 个 AI 浏览器空间待处理`}
+              title="点击查看待处理的 AI 浏览器空间"
+              onClick={(e) => {
+                e.stopPropagation();
+                openBrowserHub();
+              }}
+            >
               {browserHandoffCount}
             </span>
           ) : null}
@@ -1119,27 +1125,15 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
           <MenuItem label="新建终端" icon={Terminal} keys={shortcutText("newAgent")} onClick={() => (setNewMenu(null), onNewTerminal())} />
           <MenuItem label="新建 Agent…" icon={Plus} onClick={() => (setNewMenu(null), onNewAgent())} />
           <MenuItem label="恢复中断 / 历史会话…" icon={RotateCcw} onClick={() => (setNewMenu(null), openRecoveryModal())} />
+          <MenuItem label="打开网页（原生 WebView）" icon={Globe} onClick={() => (setNewMenu(null), openWebTab(homePage || "about:blank", undefined, { spaceKey: selectedSpace }))} />
           <MenuItem
-            label="新建 AI 浏览器"
-            icon={Sparkles}
+            label="AI 浏览器空间总览…"
+            icon={LayoutGrid}
             onClick={() => {
               setNewMenu(null);
-              const spaceHost = selectedSpace?.includes("\u0000") ? selectedSpace.split("\u0000")[0] : "";
-              const localId = localHostIdStore.get();
-              const targetHost =
-                (spaceHost && devices[spaceHost]?.kind === "host" && devices[spaceHost]?.online ? spaceHost : "") ||
-                (localId && devices[localId]?.online ? localId : "") ||
-                Object.values(devices).find((d) => d.kind === "host" && d.online)?.id ||
-                Object.values(devices).find((d) => d.kind === "host")?.id ||
-                "";
-              if (!targetHost) {
-                toast("请先连接至少一台主机或进入演示模式", true);
-                return;
-              }
-              openAiBrowserTab(targetHost, "ai-1", "AI 浏览器", { spaceKey: selectedSpace });
+              openBrowserHub();
             }}
           />
-          <MenuItem label="打开网页" icon={Globe} onClick={() => (setNewMenu(null), openWebTab(homePage || "about:blank", undefined, { spaceKey: selectedSpace }))} />
           {native.available() ? (
             <MenuItem label="打开本地文件…" icon={FolderOpen} onClick={() => { setNewMenu(null); void openPickedLocalFile(); }} />
           ) : null}
@@ -3808,18 +3802,30 @@ function ShellPanelOpen({ panel }: { panel: PanelId }) {
         <span className={`v3-pane-name${showSub ? "" : " grow"}`}>{PANEL_TITLE[panel]}</span>
         {showSub ? <span className="v3-pane-sub grow truncate" title={subTitleText}>{subTitleText}</span> : null}
         {panel === "browser" ? (
-          <button
-            type="button"
-            className="v3-icon-btn small"
-            aria-label="移入顶部标签页"
-            title="在顶部标签页打开当前网页（也可直接拖动标题栏放入）"
-            onClick={() => {
-              openWebTab(browserMeta.url || homePage || "about:blank", browserMeta.title || browserMeta.url || "网页");
-              showPanel(null);
-            }}
-          >
-            <SquareArrowOutUpRight size={13} />
-          </button>
+          <>
+            <button
+              type="button"
+              className="v3-pane-tool-btn"
+              aria-label="打开 AI 浏览器空间总览"
+              title="查看远程/AI 无头 Chromium 浏览器空间"
+              onClick={() => openBrowserHub()}
+            >
+              <LayoutGrid size={12} />
+              <span>AI 空间</span>
+            </button>
+            <button
+              type="button"
+              className="v3-icon-btn small"
+              aria-label="移入顶部标签页"
+              title="在顶部标签页打开当前网页（也可直接拖动标题栏放入）"
+              onClick={() => {
+                openWebTab(browserMeta.url || homePage || "about:blank", browserMeta.title || browserMeta.url || "网页");
+                showPanel(null);
+              }}
+            >
+              <SquareArrowOutUpRight size={13} />
+            </button>
+          </>
         ) : null}
         <button className="v3-icon-btn small" aria-label="关闭面板" onClick={() => showPanel(null)}>
           <X size={13} />

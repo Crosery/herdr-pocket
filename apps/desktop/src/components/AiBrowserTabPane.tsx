@@ -38,6 +38,7 @@ import {
   subscribePortalFrames,
 } from "../lib/portalClient";
 import { rpcCall } from "../lib/relay";
+import { liveStore } from "../lib/store";
 import { openBrowserHub } from "../shell/shellStore";
 import {
   PocketBadge,
@@ -111,6 +112,8 @@ export function AiBrowserTabPane({
   const resolvedPortalId = portalId || `ptl-aib-${spaceId}`;
   // Subscribe only to lightweight metadata — never to `framesById`, so high-FPS frames cause zero React re-renders.
   const portalItem = portalStore.use((s) => s.itemsById[resolvedPortalId]);
+  const isDirectLink = liveStore.use((s) => Boolean(s.direct[hostId]));
+  const viewportBackoffUntilRef = useRef(0);
 
   const [space, setSpace] = useState<BrowserSpaceSummary | null>(null);
   const [urlDraft, setUrlDraft] = useState("");
@@ -197,11 +200,14 @@ export function AiBrowserTabPane({
     }
   }, [hostId, spaceId, urlFocused]);
 
-  // Keep host portals & browser status fresh
+  // Keep host portals & browser status fresh (slow fallback poll; live portal events push updates immediately).
   useEffect(() => {
     const stopHost = subscribeHostPortals(hostId);
     void refreshStatus();
-    const timer = setInterval(() => void refreshStatus(), 3_500);
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void refreshStatus();
+    }, 15_000);
     return () => {
       stopHost();
       clearInterval(timer);
@@ -224,36 +230,46 @@ export function AiBrowserTabPane({
   hasLiveSessionRef.current = hasLiveSession;
 
   // Subscribe live CDP frames — never depends on stageBox.width to avoid re-subscribe churn during split drags.
+  // Use bandwidth-safe settings over remote relay to avoid saturating the relay WebSocket / starving pong.
   useEffect(() => {
     if (!portalItem && !space?.pages.length) return;
-    return subscribePortalFrames(hostId, resolvedPortalId, {
-      fps: 30,
-      maxWidth: 2560,
-      quality: 68,
-      showCursor: true,
-    });
-  }, [hostId, portalItem?.id, resolvedPortalId, space?.pages.length]);
+    return subscribePortalFrames(
+      hostId,
+      resolvedPortalId,
+      isDirectLink
+        ? { fps: 24, maxWidth: 1920, quality: 68, showCursor: true }
+        : { fps: 10, maxWidth: 1280, quality: 55, showCursor: true },
+    );
+  }, [hostId, isDirectLink, portalItem?.id, resolvedPortalId, space?.pages.length]);
 
   const syncViewportToHost = useCallback(
     (vp: { width: number; height: number; dpr: number }) => {
-      lastViewportRef.current = vp;
+      const clamped = isDirectLink
+        ? vp
+        : { width: Math.min(1280, vp.width), height: Math.min(900, vp.height), dpr: 1 };
+      lastViewportRef.current = clamped;
       if (!hasLiveSessionRef.current) return;
+      if (Date.now() < viewportBackoffUntilRef.current) return;
       void rpcCall(
         hostId,
         "portal.input",
         {
           portalId: resolvedPortalId,
-          input: { type: "viewport", width: vp.width, height: vp.height, dpr: vp.dpr },
+          input: { type: "viewport", width: clamped.width, height: clamped.height, dpr: clamped.dpr },
         },
         4_000,
-      ).catch(() => {});
+      ).catch(() => {
+        // Back off for 30s if an older hostd or congested relay rejects/times out viewport sync.
+        viewportBackoffUntilRef.current = Date.now() + 30_000;
+      });
     },
-    [hostId, resolvedPortalId],
+    [hostId, isDirectLink, resolvedPortalId],
   );
 
   // Sync stage viewport once a brand-new space becomes live so headless Chromium matches pane aspect ratio immediately.
   useEffect(() => {
     if (!hasLiveSession || !lastViewportRef.current) return;
+    if (Date.now() < viewportBackoffUntilRef.current) return;
     const vp = lastViewportRef.current;
     void rpcCall(
       hostId,
@@ -263,7 +279,9 @@ export function AiBrowserTabPane({
         input: { type: "viewport", width: vp.width, height: vp.height, dpr: vp.dpr },
       },
       4_000,
-    ).catch(() => {});
+    ).catch(() => {
+      viewportBackoffUntilRef.current = Date.now() + 30_000;
+    });
   }, [hasLiveSession, hostId, portalItem?.id, resolvedPortalId]);
 
   // Sync address bar with live URL

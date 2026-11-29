@@ -819,9 +819,9 @@ export function BrowserSpacesHub({
         onOpenChange={(next) => {
           if (!creating) setCreateOpen(next);
         }}
-        title="新建浏览器空间"
-        subtitle="创建一个独立的跨平台浏览器空间，并立即加入当前工作区标签栏。"
-        width={460}
+        title="新建 AI 浏览器空间"
+        subtitle="独立无头 Chromium 环境，用于 AI 操控或跨机协作。"
+        width={520}
       >
         <form className="bhub-form" onSubmit={(e) => void handleCreateSubmit(e)}>
           <div className="bhub-field">
@@ -869,12 +869,16 @@ export function BrowserSpacesHub({
                 value={createProfileMode}
                 onValueChange={(v) => setCreateProfileMode(v === "ephemeral" ? "ephemeral" : "persistent")}
                 options={[
-                  { value: "persistent", label: "Pocket 持久（保留登录态）" },
-                  { value: "ephemeral", label: "临时隔离（独立无痕上下文）" },
+                  { value: "persistent", label: "独立持久（首次需登录）" },
+                  { value: "ephemeral", label: "临时无痕（关闭即清除）" },
                 ]}
                 ariaLabel="选择 Profile 隔离模式"
               />
             </div>
+          </div>
+
+          <div className="bhub-form-hint">
+            提示：独立持久配置不继承系统 Chrome/Safari Cookie，首次进入需登录一次；日常原生浏览请直接使用顶栏「浏览器」（原生 WebView）。
           </div>
 
           <div className="bhub-form-actions">

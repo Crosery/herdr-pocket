@@ -975,7 +975,9 @@ export class HerdrApp {
       }
     }
 
-    if (!closedByApp && hc.docGet && hc.docSet) {
+    // Even when Herdr.app acknowledged `space.close`, verify `docs.json` actually dropped the space;
+    // otherwise remove it directly via `docSet` so phantom spaces (like `~`) cannot survive.
+    if (hc.docGet && hc.docSet) {
       const doc = await hc.docGet("herdr-app").catch(() => null);
       const val = doc?.value && typeof doc.value === "object" && !Array.isArray(doc.value)
         ? (doc.value as Record<string, unknown>)
@@ -988,6 +990,7 @@ export class HerdrApp {
           return s.name === reqName;
         });
         if (idx >= 0) {
+          closedByApp = false;
           const removed = list[idx]!;
           if (!targetId && typeof removed.id === "string") targetId = removed.id;
           const tabs = Array.isArray(removed.tabs) ? removed.tabs : [];
@@ -1044,11 +1047,14 @@ export class HerdrApp {
       );
     }
 
-    if (!closedByApp && !targetId && reqName && deps.herdr) {
-      const hasTuiWs = deps.herdr.agents.some((a) => a.workspace_id === reqName);
-      if (hasTuiWs) {
-        const count = deps.herdr.agents.filter((a) => a.workspace_id === reqName).length;
-        await deps.herdr.call("workspace.close", { workspace_id: reqName, close_group: true }).catch(() => {});
+    if (reqName && deps.herdr) {
+      const matchedWs = deps.herdr.workspaces?.find(
+        (w) => w.id === reqName || (w.label || "").trim() === reqName,
+      );
+      const wsIdToClose = matchedWs?.id ?? (deps.herdr.agents.some((a) => a.workspace_id === reqName) ? reqName : "");
+      if (wsIdToClose) {
+        const count = deps.herdr.agents.filter((a) => a.workspace_id === wsIdToClose).length;
+        await deps.herdr.call("workspace.close", { workspace_id: wsIdToClose, close_group: true }).catch(() => {});
         closedTerminals += count;
       }
     }
