@@ -1,6 +1,6 @@
-import { closeSync, existsSync, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import {
   extractModelExplicitEffort,
   formatModelSwitchSummary,
@@ -324,30 +324,306 @@ export function cleanEvent(e: ConvEvent & Record<string, unknown>): ConvEvent | 
   return e;
 }
 
-/** The longest tool output the phone gets; it shows a preview. */
+/** The longest tool output / string tool input the client gets; it shows a preview. */
 const TOOL_OUTPUT_MAX = 4000;
+const TOOL_INPUT_MAX = 4000;
+/** Maximum characters for a single conversation message sent to the client (surrogate-safe). */
+const MESSAGE_TEXT_MAX = 64_000;
 
-/** What the phone gets for one Uniflo event: injected blocks folded, usage ticks dropped, long tool output clipped. */
+/** Matches Antigravity compact-transcript middle truncation markers (`\n<truncated N bytes>\n`). */
+const ANTIGRAVITY_TRUNCATED_RE = /\r?\n<truncated (\d+) bytes>\r?\n/;
+const ANTIGRAVITY_EVENT_ID_RE = /^s(\d+):([aur])$/;
+const MAX_FULL_TRANSCRIPT_LINE_BYTES = 4 * 1024 * 1024;
+const MAX_FULL_TRANSCRIPT_INDEX_CACHE = 8;
+
+interface FullTranscriptIndexEntry {
+  size: number;
+  mtimeMs: number;
+  indexedOffset: number;
+  offsets: Map<number, { offset: number; length: number }>;
+}
+
+const fullTranscriptIndexCache = new Map<string, FullTranscriptIndexEntry>();
+
+/** Clips `s` to at most `maxChars` UTF-16 code units without splitting a surrogate pair. */
+export function clipCharsSafe(s: string, maxChars: number): { text: string; truncated: boolean } {
+  if (s.length <= maxChars) return { text: s, truncated: false };
+  let end = maxChars;
+  if (end > 0) {
+    const code = s.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return { text: `${s.slice(0, end)}\n…`, truncated: true };
+}
+
+function clipToolInput(input: unknown): { value: unknown; truncated: boolean } {
+  if (typeof input === "string") {
+    const clipped = clipCharsSafe(input, TOOL_INPUT_MAX);
+    return { value: clipped.text, truncated: clipped.truncated };
+  }
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return { value: input, truncated: false };
+  }
+  let truncated = false;
+  const src = input as Record<string, unknown>;
+  let copy: Record<string, unknown> | null = null;
+  for (const [k, v] of Object.entries(src)) {
+    if (typeof v === "string" && v.length > TOOL_INPUT_MAX) {
+      copy ??= { ...src };
+      copy[k] = clipCharsSafe(v, TOOL_INPUT_MAX).text;
+      truncated = true;
+    }
+  }
+  return { value: copy ?? input, truncated };
+}
+
+function resolveAntigravityFullTranscriptPath(rawSource: string, allowedRoot?: string): string | null {
+  const resolved = resolveTranscriptPath(rawSource);
+  if (!resolved) return null;
+  let realSource: string;
+  try {
+    realSource = realpathSync(resolved);
+  } catch {
+    return null;
+  }
+  if (basename(realSource) !== "transcript.jsonl") return null;
+  const root = allowedRoot ?? join(homedir(), ".gemini");
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(root);
+  } catch {
+    realRoot = root;
+  }
+  const normalizedRoot = realRoot.endsWith(sep) ? realRoot : `${realRoot}${sep}`;
+  if (realSource !== realRoot && !realSource.startsWith(normalizedRoot)) return null;
+
+  const fullPath = join(dirname(realSource), "transcript_full.jsonl");
+  try {
+    const st = lstatSync(fullPath);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+  } catch {
+    return null;
+  }
+  return fullPath;
+}
+
+function indexFullTranscriptSteps(fullPath: string): FullTranscriptIndexEntry | null {
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(fullPath);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+  } catch {
+    return null;
+  }
+
+  let entry = fullTranscriptIndexCache.get(fullPath);
+  if (entry) {
+    // Refresh LRU recency.
+    fullTranscriptIndexCache.delete(fullPath);
+    fullTranscriptIndexCache.set(fullPath, entry);
+    if (entry.size === st.size && entry.mtimeMs === st.mtimeMs) {
+      return entry;
+    }
+    if (st.size < entry.indexedOffset) {
+      // File was truncated/rewritten — rebuild from offset 0.
+      entry = undefined;
+    }
+  }
+
+  if (!entry) {
+    entry = { size: 0, mtimeMs: 0, indexedOffset: 0, offsets: new Map() };
+    if (fullTranscriptIndexCache.size >= MAX_FULL_TRANSCRIPT_INDEX_CACHE) {
+      const oldest = fullTranscriptIndexCache.keys().next().value;
+      if (oldest !== undefined) fullTranscriptIndexCache.delete(oldest);
+    }
+    fullTranscriptIndexCache.set(fullPath, entry);
+  }
+
+  let fd: number;
+  try {
+    fd = openSync(fullPath, "r");
+  } catch {
+    return null;
+  }
+  try {
+    const chunkSize = 64 * 1024;
+    const buf = Buffer.allocUnsafe(chunkSize);
+    let filePos = entry.indexedOffset;
+    let lineStart = filePos;
+    let lineLen = 0;
+    let headBuf = Buffer.alloc(0);
+
+    const recordLine = (start: number, length: number, head: Buffer) => {
+      if (length <= 0 || length > MAX_FULL_TRANSCRIPT_LINE_BYTES) return;
+      const snippet = head.toString("utf8");
+      const m = /"step_index"\s*:\s*(\d+)/.exec(snippet);
+      if (m) {
+        const stepIdx = Number(m[1]);
+        if (Number.isSafeInteger(stepIdx)) {
+          entry!.offsets.set(stepIdx, { offset: start, length });
+        }
+      }
+    };
+
+    while (filePos < st.size) {
+      const toRead = Math.min(chunkSize, st.size - filePos);
+      const n = readSync(fd, buf, 0, toRead, filePos);
+      if (n <= 0) break;
+      let cursor = 0;
+      while (cursor < n) {
+        const nl = buf.indexOf(0x0a, cursor);
+        if (nl < 0 || nl >= n) {
+          const segLen = n - cursor;
+          if (headBuf.length < 256) {
+            const take = Math.min(256 - headBuf.length, segLen);
+            headBuf = Buffer.concat([headBuf, buf.subarray(cursor, cursor + take)]);
+          }
+          lineLen += segLen;
+          cursor = n;
+        } else {
+          const segLen = nl - cursor;
+          if (headBuf.length < 256 && segLen > 0) {
+            const take = Math.min(256 - headBuf.length, segLen);
+            headBuf = Buffer.concat([headBuf, buf.subarray(cursor, cursor + take)]);
+          }
+          lineLen += segLen;
+          recordLine(lineStart, lineLen, headBuf);
+          lineStart = filePos + nl + 1;
+          lineLen = 0;
+          headBuf = Buffer.alloc(0);
+          cursor = nl + 1;
+        }
+      }
+      filePos += n;
+    }
+    if (lineLen > 0 && lineStart < st.size) {
+      recordLine(lineStart, lineLen, headBuf);
+    }
+    entry.indexedOffset = lineStart;
+    entry.size = st.size;
+    entry.mtimeMs = st.mtimeMs;
+    return entry;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function readFullTranscriptStepField(
+  fullPath: string,
+  entry: FullTranscriptIndexEntry,
+  stepIndex: number,
+  slot: "a" | "u" | "r",
+): string | null {
+  const loc = entry.offsets.get(stepIndex);
+  if (!loc || loc.length <= 0 || loc.length > MAX_FULL_TRANSCRIPT_LINE_BYTES) return null;
+  let fd: number;
+  try {
+    fd = openSync(fullPath, "r");
+  } catch {
+    return null;
+  }
+  try {
+    const buf = Buffer.allocUnsafe(loc.length);
+    const n = readSync(fd, buf, 0, loc.length, loc.offset);
+    if (n <= 0) return null;
+    const obj = JSON.parse(buf.subarray(0, n).toString("utf8")) as Record<string, unknown>;
+    const raw = slot === "r" ? obj.thinking : obj.content;
+    return typeof raw === "string" ? raw : null;
+  } catch {
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Hydrates Antigravity compact-transcript middle-truncated events (`\n<truncated N bytes>\n`)
+ * from the sibling `transcript_full.jsonl`, guarded by strict prefix/suffix matching and path safety.
+ */
+export function hydrateAntigravityEvents(
+  sessionKey: string,
+  events: Array<ConvEvent & Record<string, unknown>>,
+  sourcePath: string | undefined,
+  allowedRoot?: string,
+): Array<ConvEvent & Record<string, unknown>> {
+  if (!sourcePath || !sessionKey.startsWith("antigravity:")) return events;
+  const needsHydration = events.some(
+    (e) =>
+      typeof e.text === "string" &&
+      ANTIGRAVITY_TRUNCATED_RE.test(e.text) &&
+      typeof e.id === "string" &&
+      ANTIGRAVITY_EVENT_ID_RE.test(e.id),
+  );
+  if (!needsHydration) return events;
+
+  const fullPath = resolveAntigravityFullTranscriptPath(sourcePath, allowedRoot);
+  if (!fullPath) return events;
+  const index = indexFullTranscriptSteps(fullPath);
+  if (!index) return events;
+
+  return events.map((e) => {
+    if (typeof e.text !== "string" || typeof e.id !== "string") return e;
+    const truncMatch = ANTIGRAVITY_TRUNCATED_RE.exec(e.text);
+    if (!truncMatch) return e;
+    const idMatch = ANTIGRAVITY_EVENT_ID_RE.exec(e.id);
+    if (!idMatch) return e;
+    const stepIndex = Number(idMatch[1]);
+    const slot = idMatch[2] as "a" | "u" | "r";
+    const fullText = readFullTranscriptStepField(fullPath, index, stepIndex, slot);
+    if (!fullText) return e;
+
+    const head = e.text.slice(0, truncMatch.index);
+    const tail = e.text.slice(truncMatch.index + truncMatch[0].length);
+    const exactMatch = (!head || fullText.startsWith(head)) && (!tail || fullText.endsWith(tail));
+    const trimmedFull = fullText.trim();
+    const trimmedHead = head.trim();
+    const trimmedTail = tail.trim();
+    const trimmedMatch =
+      (!trimmedHead || trimmedFull.startsWith(trimmedHead)) &&
+      (!trimmedTail || trimmedFull.endsWith(trimmedTail));
+    if (!exactMatch && !trimmedMatch) return e;
+
+    return { ...e, text: fullText };
+  });
+}
+
+/** What the client gets for one Uniflo event: injected blocks folded, usage ticks dropped, oversized payloads clipped safely. */
 export function toConvEvent(raw: ConvEvent & Record<string, unknown>): ConvEvent | null {
   const e = cleanEvent(raw);
   if (!e) return null;
   const out = { ...e, pos: e.pos === undefined || e.pos === null ? undefined : String(e.pos) };
   if (e.kind === "tool_result" && typeof e.output === "string" && e.output.length > TOOL_OUTPUT_MAX) {
-    return { ...out, output: `${e.output.slice(0, TOOL_OUTPUT_MAX)}\n…`, truncated: true } as ConvEvent;
+    const clipped = clipCharsSafe(e.output, TOOL_OUTPUT_MAX);
+    return { ...out, output: clipped.text, truncated: true } as ConvEvent;
+  }
+  if (e.kind === "tool_call" && e.input !== undefined) {
+    const clipped = clipToolInput(e.input);
+    if (clipped.truncated) {
+      return { ...out, input: clipped.value, truncated: true } as ConvEvent;
+    }
+  }
+  if (
+    (e.kind === "assistant_message" || e.kind === "user_message" || e.kind === "reasoning" || e.kind === "system") &&
+    typeof e.text === "string" &&
+    e.text.length > MESSAGE_TEXT_MAX
+  ) {
+    const clipped = clipCharsSafe(e.text, MESSAGE_TEXT_MAX);
+    return { ...out, text: clipped.text, truncated: true } as ConvEvent;
   }
   return out as ConvEvent;
 }
 
-/** `max_text` asked of the events API. */
-const PAGE_TEXT_MAX = 6000;
+/** `max_text` asked of the events API (256 KiB UTF-8 so long CJK messages are never byte-chopped prematurely). */
+const PAGE_TEXT_MAX = 256 * 1024;
 
 /**
  * True when the events API returns this live-stream event unchanged: no field is long enough for
- * `max_text` to cut. Counted in UTF-8 bytes with room to spare, so it holds however Uniflo counts.
+ * `max_text` to cut, and no Antigravity compact truncation marker requires `transcript_full.jsonl` hydration.
  */
 export function sameAsPage(raw: Record<string, unknown>): boolean {
   for (const v of Object.values(raw)) {
     if (v === null || v === undefined || typeof v === "number" || typeof v === "boolean") continue;
+    if (typeof v === "string" && ANTIGRAVITY_TRUNCATED_RE.test(v)) return false;
     if (Buffer.byteLength(typeof v === "string" ? v : JSON.stringify(v)) > PAGE_TEXT_MAX - 200) return false;
   }
   return true;
@@ -1781,7 +2057,14 @@ export class UnifloAdapter {
     const q = new URLSearchParams({ limit: String(Math.min(Math.max(limit, 1), 300)), max_text: String(PAGE_TEXT_MAX) });
     if (before) q.set("before", before);
     const r = await this.get(`/v1/sessions/${encodeURIComponent(sessionKey)}/events?${q}`);
-    const events = (r.events ?? []) as Array<ConvEvent & Record<string, unknown>>;
+    let events = (r.events ?? []) as Array<ConvEvent & Record<string, unknown>>;
+    if (
+      sessionKey.startsWith("antigravity:") &&
+      events.some((e) => typeof e.text === "string" && ANTIGRAVITY_TRUNCATED_RE.test(e.text))
+    ) {
+      const sourcePath = await this.sessionSourcePath(sessionKey);
+      events = hydrateAntigravityEvents(sessionKey, events, sourcePath);
+    }
     return {
       events: coalesceLocalCommandEvents(events.map(toConvEvent).filter((e): e is ConvEvent => e !== null)),
       more: r.next_before !== null && r.next_before !== undefined,

@@ -1,17 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { isAttachedPathLine, splitFiles } from "@herdr-pocket/protocol";
 import {
   composeTextWithAttachments,
   extractImageTargets,
+  findAdjacentAttachmentToken,
   formatAttachmentPlaceholder,
   insertAttachmentPlaceholders,
   nextAttachmentPlaceholderIndex,
   parseMessageImageSegments,
   parseOutgoingMessageSegments,
   removeAttachmentPlaceholder,
+  splitComposerAttachmentTokens,
   stripAttachmentPlaceholders,
 } from "../src/lib/chatImages.ts";
-import { reconcileOutgoingSends, type OutgoingSendLike } from "../src/lib/chatQueueLogic.ts";
+import { filterTerminalQueuedItems, reconcileOutgoingSends, type OutgoingSendLike } from "../src/lib/chatQueueLogic.ts";
 import type { ChatRow } from "../src/lib/chatFold.ts";
 
 test("extractImageTargets extracts local markdown, file URIs, and paths in exact document order while skipping http URLs", () => {
@@ -98,21 +101,30 @@ test("parseMessageImageSegments handles multiple interleaved image groups, inlin
   ]);
 });
 
-test("composer cursor-anchored attachment insertion, removal, and path composition keep exact text positions", () => {
-  // Paste 1 after first paragraph
+test("composer cursor-anchored attachment insertion stays inline without forced newlines and highlights tokens cleanly", () => {
+  // Paste 1 after first sentence — stays on the SAME line without unwanted `\n`
   const p1 = formatAttachmentPlaceholder("image", nextAttachmentPlaceholderIndex([], "第一段说明"));
   assert.equal(p1, "[图片 #1]");
   const step1 = insertAttachmentPlaceholders("第一段说明", 5, 5, [p1]);
-  assert.equal(step1.text, "第一段说明\n[图片 #1]\n");
+  assert.equal(step1.text, "第一段说明 [图片 #1] ");
   assert.equal(step1.caret, step1.text.length);
 
-  // Paste 2 right after Paste 1
+  // Paste 2 right after Paste 1 — stays inline on the same line
   const p2 = formatAttachmentPlaceholder("image", nextAttachmentPlaceholderIndex([p1], step1.text));
   assert.equal(p2, "[图片 #2]");
   const step2 = insertAttachmentPlaceholders(step1.text, step1.caret, step1.caret, [p2]);
-  assert.equal(step2.text, "第一段说明\n[图片 #1]\n[图片 #2]\n");
+  assert.equal(step2.text, "第一段说明 [图片 #1] [图片 #2] ");
 
-  // User continues typing paragraph 2 after the pasted images
+  // Token splitter highlights `[图片 #1]` / `[文件 #3]` accurately for inline composer pills
+  assert.deepEqual(splitComposerAttachmentTokens("看看 [图片 #1] 和 [文件 #3] 说明"), [
+    { kind: "text", text: "看看 " },
+    { kind: "token", text: "[图片 #1]", attKind: "image" },
+    { kind: "text", text: " 和 " },
+    { kind: "token", text: "[文件 #3]", attKind: "file" },
+    { kind: "text", text: " 说明" },
+  ]);
+
+  // User continues typing after the pasted images on the same line
   const typed = `${step2.text}第二段补充说明`;
 
   // Resolve placeholders in-place to uploaded host paths
@@ -122,19 +134,95 @@ test("composer cursor-anchored attachment insertion, removal, and path compositi
   ]);
   assert.equal(
     composed,
-    "第一段说明\n/Users/demo/files/image-1.png\n/Users/demo/files/image-2.png\n第二段补充说明",
+    "第一段说明 /Users/demo/files/image-1.png /Users/demo/files/image-2.png 第二段补充说明",
   );
 
-  // Removing attachment #1 removes its placeholder cleanly without breaking paragraph 2
+  // Removing attachment #1 removes its placeholder cleanly without breaking surrounding text
   const afterRemove = removeAttachmentPlaceholder(typed, p1);
-  assert.equal(afterRemove, "第一段说明\n[图片 #2]\n第二段补充说明");
-  assert.equal(stripAttachmentPlaceholders(afterRemove), "第一段说明\n第二段补充说明");
+  assert.equal(afterRemove, "第一段说明 [图片 #2] 第二段补充说明");
+  assert.equal(stripAttachmentPlaceholders(afterRemove), "第一段说明 第二段补充说明");
 
   // Unreferenced attachment (placeholder deleted by user) is still appended at the end so nothing is lost
   const fallbackComposed = composeTextWithAttachments("第一段说明\n第二段补充说明", [
     { placeholder: p1, path: "/Users/demo/files/image-1.png" },
   ]);
   assert.equal(fallbackComposed, "第一段说明\n第二段补充说明\n/Users/demo/files/image-1.png");
+});
+
+test("splitFiles and user inline image parsing never swallow Chinese/English prose after an image path", () => {
+  // Real-world user inputs where prose immediately follows `.png` (with full-width punctuation, space, or direct CJK)
+  const cases = [
+    {
+      raw: "/Users/demo/.local/state/herdr-core/default/files/sess1/image-10.png？这里面没有删除空间的按钮",
+      img: "/Users/demo/.local/state/herdr-core/default/files/sess1/image-10.png",
+      prose: "？这里面没有删除空间的按钮",
+    },
+    {
+      raw: "/Users/demo/.local/state/herdr-core/default/files/sess1/image-11.png 你去看看全量日志吧，又显示 bug 了",
+      img: "/Users/demo/.local/state/herdr-core/default/files/sess1/image-11.png",
+      prose: "你去看看全量日志吧，又显示 bug 了",
+    },
+    {
+      raw: "/Users/demo/.local/state/herdr-core/default/files/sess1/image-12.png这里直接跟中文没有空格",
+      img: "/Users/demo/.local/state/herdr-core/default/files/sess1/image-12.png",
+      prose: "这里直接跟中文没有空格",
+    },
+  ];
+
+  for (const c of cases) {
+    assert.equal(isAttachedPathLine(c.raw), false, `must not treat mixed prose as pure path: ${c.raw}`);
+    const split = splitFiles(c.raw);
+    assert.equal(split.text, c.raw);
+    assert.deepEqual(split.lines, []);
+    assert.equal(split.count, 0);
+
+    const parsed = parseMessageImageSegments(split.text, { splitInlinePaths: true });
+    assert.equal(parsed.hasInlineImages, true);
+    assert.deepEqual(parsed.segments, [
+      { kind: "images", replacedLine: true, targets: [c.img] },
+      { kind: "text", text: c.prose },
+    ]);
+  }
+
+  // Backtick-quoted inline image paths consume matching backticks without leaving orphan `` ` ``
+  const backtickParsed = parseMessageImageSegments("核对 `README.md` 和 `docs/design/oauth-pkce.png`。", {
+    splitInlinePaths: true,
+  });
+  assert.deepEqual(backtickParsed.segments, [
+    { kind: "text", text: "核对 `README.md` 和" },
+    { kind: "images", replacedLine: true, targets: ["docs/design/oauth-pkce.png"] },
+    { kind: "text", text: "。" },
+  ]);
+
+  // Genuine standalone paths (including spaced macOS screenshots) MUST still be recognized as standalone paths
+  assert.equal(isAttachedPathLine("/Users/demo/.local/state/herdr-core/default/files/sess1/image-10.png"), true);
+  assert.equal(isAttachedPathLine("/Users/demo/Downloads/Screenshot 2026-11-29 at 23.19.png"), true);
+  assert.equal(isAttachedPathLine("/Users/demo/Downloads/新录音 (1).txt"), true);
+  assert.equal(isAttachedPathLine("/Users/demo/work/Makefile"), true);
+  assert.equal(isAttachedPathLine("/Users/demo/work 帮我看看这个目录"), false);
+
+  // Optimistic inline placeholder mixed on the same line matches the exact same order
+  const outSameLine = parseOutgoingMessageSegments(
+    "[图片 #1] 这里面没有删除空间的按钮",
+    [{ id: "att-1", name: "image-10.png", kind: "image", previewUrl: "blob:img-10", placeholder: "[图片 #1]" }],
+  );
+  assert.deepEqual(outSameLine.segments, [
+    { kind: "images", replacedLine: true, items: [{ kind: "preview", id: "att-1", url: "blob:img-10", name: "image-10.png" }] },
+    { kind: "text", text: "这里面没有删除空间的按钮" },
+  ]);
+
+  // Ghost generic `附件 ×1` terminal queue stub is suppressed once the user's image turn is present
+  const rows: ChatRow[] = [
+    {
+      kind: "user",
+      id: "u10",
+      text: cases[0]!.raw,
+      ts: 1000,
+      attachedLines: [],
+      attachedCount: 0,
+    },
+  ];
+  assert.deepEqual(filterTerminalQueuedItems(["附件 ×1", "图片 ×1"], [], [], [], rows), []);
 });
 
 test("parseOutgoingMessageSegments renders optimistic thumbnails inline at placeholder positions and reconciles echoed turns", () => {
@@ -198,4 +286,38 @@ test("parseOutgoingMessageSegments renders optimistic thumbnails inline at place
   const rec2 = reconcileOutgoingSends([send], echoedWithTags, "working", 11_000);
   assert.deepEqual(rec2.matchedIds, ["out-1"]);
   assert.equal(rec2.unmatched.length, 0);
+});
+
+test("findAdjacentAttachmentToken supports atomic Backspace/Delete and composeTextWithAttachments quotes spaced inline paths", () => {
+  const allowed = new Set(["[图片 #1]", "[文件 #2]"]);
+  const draft = "请看 [图片 #1] 和 [文件 #2]";
+  const endOfImg = draft.indexOf("[图片 #1]") + "[图片 #1]".length;
+  assert.deepEqual(findAdjacentAttachmentToken(draft, endOfImg, "backward", allowed), {
+    token: "[图片 #1]",
+    start: draft.indexOf("[图片 #1]"),
+    end: endOfImg,
+  });
+  const startOfFile = draft.indexOf("[文件 #2]");
+  assert.deepEqual(findAdjacentAttachmentToken(draft, startOfFile, "forward", allowed), {
+    token: "[文件 #2]",
+    start: startOfFile,
+    end: startOfFile + "[文件 #2]".length,
+  });
+  // Unbacked typed tokens are ignored when `allowed` is provided
+  const parts = splitComposerAttachmentTokens("手打 [图片 #9] 真实 [图片 #1]", allowed);
+  assert.equal(parts.filter((p) => p.kind === "token").length, 1);
+
+  // Spaced inline paths are quoted so agents resolve them intact
+  const composed = composeTextWithAttachments("看看 [图片 #1] 的问题", [
+    { placeholder: "[图片 #1]", path: "/Users/demo/Desktop/Screen Shot 2026.png" },
+  ]);
+  assert.equal(composed, '看看 "/Users/demo/Desktop/Screen Shot 2026.png" 的问题');
+
+  // Repeated image path in user message is preserved as text rather than dropped
+  const repeated = parseMessageImageSegments("对比 /tmp/a.png 和 /tmp/a.png 差异", { splitInlinePaths: true });
+  assert.equal(repeated.targets.length, 1);
+  assert.ok(
+    repeated.segments.some((s) => s.kind === "text" && s.text.includes("/tmp/a.png")),
+    "repeated inline image path must be preserved as text",
+  );
 });

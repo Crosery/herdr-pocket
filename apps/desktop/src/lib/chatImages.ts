@@ -2,13 +2,75 @@ const INLINE_IMAGE_LIMIT = 24;
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|avif|svg)$/i;
 const MD_IMAGE_RE = /!\[[^\]]*\]\(([^)\s]+)\)/g;
 const PATH_IMAGE_RE =
-  /(?:^|[\s"'`(<@])((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\|[a-zA-Z0-9._-]+\/)[^\s"'`<>|(){}[\]]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg))(?=[?#\s"'`<>|(){}[\]),.;:]|$)/gi;
+  /(?:^|[\s"'`(<@，。！？；：、（）【】《》“”‘’])((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)[^\s"'`<>|(){}[\]，。！？；：、（）【】《》“”‘’]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg))(?![a-zA-Z0-9_-])|(?:^|[\s"'`(<@，。！？；：、（）【】《》“”‘’])([a-zA-Z0-9._-]+\/[^\s"'`<>|(){}[\]，。！？；：、（）【】《》“”‘’]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg))(?![a-zA-Z0-9_-])|(?<=[\u4e00-\u9fff])((?:file:\/\/|\/(?:Users|home|tmp|var|opt|etc|private|Volumes|content|mnt|srv|data|app|workspace|root)\/|~\/|[a-zA-Z]:\\)[^\s"'`<>|(){}[\]，。！？；：、（）【】《》“”‘’]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg))(?![a-zA-Z0-9_-])/gi;
 const QUOTED_IMAGE_RE =
   /["']((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)[^"'\r\n<>|;`]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg))["']/gi;
 const STANDALONE_SPACED_PATH_RE =
-  /^(?:file:\/\/)?(?:~\/|\/[^\s/]+\/|[A-Za-z]:\\)[^\r\n|;&<>`]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg)$/i;
+  /^(?:file:\/\/)?(?:~\/|\/[^\s/]+\/|[A-Za-z]:\\)[^\r\n|;&<>`，。！？；：、]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg)$/i;
 const IMAGE_PREFIX_TAG_RE = /^(?:\[(?:Image|图片|File|Attachment)\s*#?\d*(?:,\s*\d+\s*[x×]\s*\d+)?\]\s*)+/i;
 export const ATTACHMENT_PLACEHOLDER_RE = /\[(图片|文件) #(\d+)\]/g;
+const HAS_ATTACHMENT_PLACEHOLDER_RE = /\[(图片|文件) #(\d+)\]/;
+
+export interface ComposerAttachmentTokenPart {
+  kind: "text" | "token";
+  text: string;
+  attKind?: "image" | "file";
+}
+
+/** Splits composer draft text into plain text runs and `[图片 #n]` / `[文件 #n]` badge tokens. */
+export function splitComposerAttachmentTokens(
+  text: string,
+  allowedTokens?: ReadonlySet<string>,
+): ComposerAttachmentTokenPart[] {
+  if (!text || !HAS_ATTACHMENT_PLACEHOLDER_RE.test(text)) {
+    return text ? [{ kind: "text", text }] : [];
+  }
+  const out: ComposerAttachmentTokenPart[] = [];
+  let cursor = 0;
+  for (const m of text.matchAll(ATTACHMENT_PLACEHOLDER_RE)) {
+    if (allowedTokens && !allowedTokens.has(m[0])) continue;
+    const start = m.index ?? 0;
+    if (start > cursor) {
+      out.push({ kind: "text", text: text.slice(cursor, start) });
+    }
+    out.push({
+      kind: "token",
+      text: m[0],
+      attKind: m[1] === "图片" ? "image" : "file",
+    });
+    cursor = start + m[0].length;
+  }
+  if (cursor < text.length) {
+    out.push({ kind: "text", text: text.slice(cursor) });
+  }
+  return out;
+}
+
+/**
+ * Finds an attachment placeholder token immediately adjacent to `caret` (`backward` for Backspace,
+ * `forward` for Delete) so the composer can delete the entire token and its staged attachment atomically.
+ */
+export function findAdjacentAttachmentToken(
+  text: string,
+  caret: number,
+  direction: "backward" | "forward",
+  allowedTokens?: ReadonlySet<string>,
+): { token: string; start: number; end: number } | null {
+  if (!text || !HAS_ATTACHMENT_PLACEHOLDER_RE.test(text)) return null;
+  for (const m of text.matchAll(ATTACHMENT_PLACEHOLDER_RE)) {
+    const token = m[0];
+    if (allowedTokens && !allowedTokens.has(token)) continue;
+    const start = m.index ?? 0;
+    const end = start + token.length;
+    if (direction === "backward" && caret > start && caret <= end) {
+      return { token, start, end };
+    }
+    if (direction === "forward" && caret >= start && caret < end) {
+      return { token, start, end };
+    }
+  }
+  return null;
+}
 
 export interface MessageTextSegment {
   kind: "text";
@@ -105,7 +167,7 @@ function extractOrderedMatchesFromLine(line: string): Array<{ index: number; end
   }
 
   for (const m of line.matchAll(PATH_IMAGE_RE)) {
-    const raw = m[1];
+    const raw = m[1] || m[2] || m[3];
     const target = raw ? cleanImageTarget(raw) : null;
     if (raw && target && m.index !== undefined) {
       const start = m.index + m[0].indexOf(raw);
@@ -213,11 +275,12 @@ export function extractImageTargets(sources: Array<string | undefined>): string[
  */
 export function parseMessageImageSegments(
   rawText: string,
-  opts: { respectCodeFences?: boolean; limit?: number } = {},
+  opts: { respectCodeFences?: boolean; splitInlinePaths?: boolean; limit?: number } = {},
 ): ParsedMessageImageSegments {
   if (!rawText) return { segments: [], targets: [], hasInlineImages: false };
   const limit = opts.limit ?? INLINE_IMAGE_LIMIT;
   const respectCodeFences = Boolean(opts.respectCodeFences);
+  const splitInlinePaths = Boolean(opts.splitInlinePaths);
   const lines = rawText.replace(/\r\n?/g, "\n").split("\n");
 
   const segments: MessageImageSegment[] = [];
@@ -305,6 +368,45 @@ export function parseMessageImageSegments(
       } else {
         textBuf.push(line);
       }
+    } else if (splitInlinePaths) {
+      // User messages: split mixed lines right at each image path so every image appears at its exact position
+      // (e.g. `/path/image-10.png？这里面没有删除按钮` renders `[image]` then `？这里面没有删除按钮`).
+      const hits = extractOrderedMatchesFromLine(line);
+      if (hits.length > 0) {
+        let cursor = 0;
+        for (const h of hits) {
+          let spanStart = h.index;
+          let spanEnd = h.end;
+          // Consume matching enclosing backticks/quotes/angle brackets (e.g. `` `docs/a.png` `` -> clean split).
+          const openCh = spanStart > cursor ? line[spanStart - 1] : "";
+          const closeCh = spanEnd < line.length ? line[spanEnd] : "";
+          if (
+            (openCh === "`" && closeCh === "`") ||
+            (openCh === '"' && closeCh === '"') ||
+            (openCh === "'" && closeCh === "'") ||
+            (openCh === "<" && closeCh === ">")
+          ) {
+            spanStart -= 1;
+            spanEnd += 1;
+          }
+          const prefix = line.slice(cursor, spanStart).trim();
+          if (prefix) textBuf.push(prefix);
+          const hasRoom = !seenAll.has(h.target) && allTargets.length < limit;
+          if (hasRoom) {
+            flushText();
+            pushImages([h.target], true);
+          } else {
+            textBuf.push(line.slice(spanStart, spanEnd));
+          }
+          cursor = spanEnd;
+        }
+        const tail = line.slice(cursor).trim();
+        if (tail) textBuf.push(tail);
+      } else {
+        textBuf.push(line);
+        flushText();
+        pushImages(targets, false);
+      }
     } else {
       textBuf.push(line);
       flushText();
@@ -349,8 +451,8 @@ export function nextAttachmentPlaceholderIndex(
 }
 
 /**
- * Inserts one or more attachment placeholders (`[图片 #1]`, `[文件 #2]`) on clean line(s)
- * at `[selectionStart, selectionEnd]` and returns the updated text and next caret offset.
+ * Inserts one or more attachment placeholders (`[图片 #1]`, `[文件 #2]`) inline at
+ * `[selectionStart, selectionEnd]` without forcing unwanted newlines, keeping the caret on the same line.
  */
 export function insertAttachmentPlaceholders(
   text: string,
@@ -363,16 +465,16 @@ export function insertAttachmentPlaceholders(
   const end = Math.max(start, Math.min(text.length, selectionEnd));
   const before = text.slice(0, start);
   const after = text.slice(end);
-  const block = placeholders.join("\n");
-  const lead = before.length > 0 && !before.endsWith("\n") ? "\n" : "";
-  const trail = after.length === 0 ? "\n" : after.startsWith("\n") ? "" : "\n";
+  const block = placeholders.join(" ");
+  const lead = before.length > 0 && !/[\s\n]$/.test(before) ? " " : "";
+  const trail = after.length === 0 || !/^[\s\n]/.test(after) ? " " : "";
   const inserted = `${lead}${block}${trail}`;
   const nextText = `${before}${inserted}${after}`;
-  const caret = before.length + lead.length + block.length + (after.length === 0 ? trail.length : 0);
+  const caret = before.length + lead.length + block.length + trail.length;
   return { text: nextText, caret };
 }
 
-/** Removes a specific attachment placeholder token from composer text without leaving orphan blank lines. */
+/** Removes a specific attachment placeholder token from composer text without leaving orphan spaces or blank lines. */
 export function removeAttachmentPlaceholder(text: string, placeholder?: string): string {
   if (!placeholder || !text.includes(placeholder)) return text;
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
@@ -382,11 +484,13 @@ export function removeAttachmentPlaceholder(text: string, placeholder?: string):
       continue;
     }
     if (line.includes(placeholder)) {
-      const cleaned = line
+      const startsWithToken = line.trimStart().startsWith(placeholder);
+      let cleaned = line
         .split(placeholder)
         .join("")
         .replace(/[ \t]{2,}/g, " ")
         .trimEnd();
+      if (startsWithToken) cleaned = cleaned.replace(/^[ \t]+/, "");
       if (cleaned.trim()) out.push(cleaned);
     } else {
       out.push(line);
@@ -423,7 +527,8 @@ export function composeTextWithAttachments(
     if (!cleanPath) continue;
     const token = entry.placeholder?.trim();
     if (token && out.includes(token)) {
-      out = out.split(token).join(cleanPath);
+      const inlinePath = /\s/.test(cleanPath) && !/^["'].*["']$/.test(cleanPath) ? `"${cleanPath}"` : cleanPath;
+      out = out.split(token).join(inlinePath);
     } else {
       trailing.push(cleanPath);
     }
@@ -518,49 +623,86 @@ export function parseOutgoingMessageSegments(
       continue;
     }
 
-    // Inline placeholder(s) mixed on the same line with prose
-    let lineWithResolved = line;
-    const lineVisuals: OutgoingVisualItem[] = [];
+    // Inline placeholder(s) mixed on the same line with prose: preserve exact left-to-right order
+    const tokenHits: Array<{
+      index: number;
+      end: number;
+      token: string;
+      att?: OutgoingAttachmentLike;
+      path?: string;
+    }> = [];
     for (const [token, entry] of byPlaceholder.entries()) {
-      if (!lineWithResolved.includes(token)) continue;
-      const { att, path } = entry;
-      const isImg = att ? att.kind === "image" : Boolean(path && IMAGE_EXT_RE.test(path));
-      if (isImg) {
-        if (att?.previewUrl) {
-          consumedAttachmentIds.add(att.id);
-          if (path) consumedPaths.add(path);
-          lineVisuals.push({ kind: "preview", id: att.id, url: att.previewUrl, name: att.name });
-        } else if (path) {
-          if (att) consumedAttachmentIds.add(att.id);
-          consumedPaths.add(path);
-          lineVisuals.push({ kind: "path", target: path });
-        }
-        lineWithResolved = lineWithResolved.split(token).join(path || att?.name || "");
-      } else {
-        lineWithResolved = lineWithResolved.split(token).join(path || att?.name || token);
+      let searchFrom = 0;
+      while (searchFrom < line.length) {
+        const idx = line.indexOf(token, searchFrom);
+        if (idx < 0) break;
+        tokenHits.push({ index: idx, end: idx + token.length, token, ...entry });
+        searchFrom = idx + token.length;
       }
     }
-    if (lineVisuals.length > 0) {
-      if (lineWithResolved.trim()) textBuf.push(lineWithResolved.trim());
-      flushText();
-      pushItems(lineVisuals, !lineWithResolved.trim());
+    if (tokenHits.length > 0) {
+      tokenHits.sort((a, b) => a.index - b.index || b.end - a.end);
+      let cursor = 0;
+      for (const h of tokenHits) {
+        if (h.index < cursor) continue;
+        const prefix = line.slice(cursor, h.index).trim();
+        if (prefix) textBuf.push(prefix);
+        const { att, path } = h;
+        const isImg = att ? att.kind === "image" : Boolean(path && IMAGE_EXT_RE.test(path));
+        if (isImg) {
+          flushText();
+          if (att?.previewUrl) {
+            consumedAttachmentIds.add(att.id);
+            if (path) consumedPaths.add(path);
+            pushItems([{ kind: "preview", id: att.id, url: att.previewUrl, name: att.name }], true);
+          } else if (path) {
+            if (att) consumedAttachmentIds.add(att.id);
+            consumedPaths.add(path);
+            pushItems([{ kind: "path", target: path }], true);
+          }
+        } else {
+          textBuf.push(path || att?.name || h.token);
+        }
+        cursor = h.end;
+      }
+      const tail = line.slice(cursor).trim();
+      if (tail) textBuf.push(tail);
       continue;
     }
 
-    // Raw local image paths pasted directly into composer text
+    // Raw local image paths pasted directly into composer text (exact inline order)
     const { targets, standalone } = inspectLineImages(line);
     if (targets.length > 0) {
-      const items: OutgoingVisualItem[] = targets.map((t) => {
-        consumedPaths.add(t);
-        return { kind: "path", target: t };
-      });
       if (standalone) {
+        const items: OutgoingVisualItem[] = targets.map((t) => {
+          consumedPaths.add(t);
+          return { kind: "path", target: t };
+        });
         flushText();
         pushItems(items, true);
       } else {
-        textBuf.push(line);
-        flushText();
-        pushItems(items, false);
+        const hits = extractOrderedMatchesFromLine(line);
+        if (hits.length > 0) {
+          let cursor = 0;
+          for (const h of hits) {
+            const prefix = line.slice(cursor, h.index).trim();
+            if (prefix) textBuf.push(prefix);
+            consumedPaths.add(h.target);
+            flushText();
+            pushItems([{ kind: "path", target: h.target }], true);
+            cursor = h.end;
+          }
+          const tail = line.slice(cursor).trim();
+          if (tail) textBuf.push(tail);
+        } else {
+          const items: OutgoingVisualItem[] = targets.map((t) => {
+            consumedPaths.add(t);
+            return { kind: "path", target: t };
+          });
+          textBuf.push(line);
+          flushText();
+          pushItems(items, false);
+        }
       }
       continue;
     }

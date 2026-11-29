@@ -7,7 +7,7 @@ import {
   WEBRTC_PORTAL_CHANNEL,
   WEBRTC_PUT_CHANNEL,
   WEBRTC_RPC_CHANNEL,
-  WEBRTC_STUN_URLS,
+  selectWebRtcStunUrls,
   type WebRtcAnswerResult,
   type WebRtcOfferParams,
 } from "@herdr-pocket/protocol";
@@ -129,6 +129,203 @@ function sendJson(dc: RTCDataChannel, payload: unknown): boolean {
   }
 }
 
+interface WeriftSctpChunk {
+  retransmit?: boolean;
+  misses?: number;
+  sentCount: number;
+  sentTime?: number;
+}
+
+interface WeriftSctpInternals {
+  __hpPipelined?: boolean;
+  timer3Handle?: ReturnType<typeof setTimeout>;
+  timer3Expired?: () => void;
+  timer3Start?: () => void;
+  timer3Restart?: () => void;
+  timer3Cancel?: () => void;
+  rto?: number;
+  outboundQueue?: WeriftSctpChunk[];
+  sentQueue?: WeriftSctpChunk[];
+  forwardTsnChunk?: unknown;
+  fastRecoveryExit?: unknown;
+  fastRecoveryTransmit?: boolean;
+  flightSize?: number;
+  cwnd?: number;
+  flush?: { execute: () => void };
+  flightSizeIncrease?: (chunk: WeriftSctpChunk) => void;
+  sendChunk?: (chunk: unknown) => Promise<void>;
+  transmit?: () => Promise<void>;
+  send?: (...args: unknown[]) => Promise<void>;
+}
+
+const WERIFT_USERDATA_MAX_LENGTH = 1200;
+let loggedWeriftFieldMismatch = false;
+
+function maskIpForLog(host?: string): string | undefined {
+  if (!host) return undefined;
+  const h = host.trim();
+  if (!h) return undefined;
+  if (
+    h === "127.0.0.1" ||
+    h === "::1" ||
+    h.startsWith("10.") ||
+    h.startsWith("192.168.") ||
+    /^172\.(?:1[6-9]|2\d|3[01])\./.test(h) ||
+    /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h) ||
+    /^198\.18\./.test(h)
+  ) {
+    return h;
+  }
+  const v4 = /^(\d+\.\d+)\.\d+\.\d+$/.exec(h);
+  if (v4) return `${v4[1]}.x.x`;
+  if (h.includes(":")) {
+    const parts = h.split(":").slice(0, 2).join(":");
+    return `${parts}:xxxx`;
+  }
+  return h;
+}
+
+/**
+ * Fixes three interacting bugs in werift@0.22.2's bundled SCTP layer (`sctp.js`):
+ * 1. `send()` skips `transmit()` whenever `timer3Handle` is active (stop-and-wait stall behind
+ *    Chrome/WebKit's 200ms delayed-SACK timer).
+ * 2. `transmit()` drains `outboundQueue` without checking `flightSize >= cwnd` and unconditionally
+ *    clears `outboundQueue = []`, bypassing congestion control.
+ * 3. `timer3Restart()` passes `this.rto` (in seconds!) directly to `setTimeout(..., ms)`, firing
+ *    T3-rtx after ~1ms on partial SACKs and triggering retransmit storms on lossy TUN paths.
+ *
+ * Exported for unit testing. Verifies all expected internal fields before patching.
+ */
+export function patchWeriftSctpInternals(
+  sctp: WeriftSctpInternals | undefined,
+  log?: (msg: string) => void,
+): boolean {
+  if (!sctp) return false;
+  if (sctp.__hpPipelined) return true;
+  const hasRequired =
+    typeof sctp.transmit === "function" &&
+    typeof sctp.send === "function" &&
+    typeof sctp.timer3Start === "function" &&
+    typeof sctp.timer3Cancel === "function" &&
+    typeof sctp.timer3Expired === "function" &&
+    typeof sctp.sendChunk === "function" &&
+    typeof sctp.flightSizeIncrease === "function" &&
+    Array.isArray(sctp.outboundQueue) &&
+    Array.isArray(sctp.sentQueue) &&
+    typeof sctp.flush?.execute === "function";
+  if (!hasRequired) {
+    if (!loggedWeriftFieldMismatch) {
+      loggedWeriftFieldMismatch = true;
+      log?.("werift SCTP internals changed; skipping SCTP pipelining/T3 fix");
+    }
+    return false;
+  }
+
+  sctp.__hpPipelined = true;
+
+  // Fix #3: werift@0.22.2 `timer3Restart` passes `this.rto` (seconds) instead of `this.rto * 1000` (ms).
+  sctp.timer3Restart = () => {
+    sctp.timer3Cancel!();
+    const delayMs = Math.max(50, Math.round((typeof sctp.rto === "number" && sctp.rto > 0 ? sctp.rto : 1) * 1000));
+    sctp.timer3Handle = setTimeout(sctp.timer3Expired!, delayMs);
+  };
+
+  let transmitting = false;
+  let transmitAgain = false;
+
+  // Fix #2: serialized `transmit()` with strict RFC 9260 `cwnd` enforcement that preserves
+  // remaining `outboundQueue` chunks when `flightSize >= cwnd` instead of clearing the queue.
+  const runTransmit = async () => {
+    if (sctp.forwardTsnChunk) {
+      await sctp.sendChunk!(sctp.forwardTsnChunk).catch(() => {});
+      sctp.forwardTsnChunk = undefined;
+      if (!sctp.timer3Handle) {
+        sctp.timer3Start!();
+      }
+    }
+    const burstSize =
+      sctp.fastRecoveryExit !== undefined ? 2 * WERIFT_USERDATA_MAX_LENGTH : 4 * WERIFT_USERDATA_MAX_LENGTH;
+    const baseCwnd = typeof sctp.cwnd === "number" && sctp.cwnd > 0 ? sctp.cwnd : 3 * WERIFT_USERDATA_MAX_LENGTH;
+    const cwnd = Math.min((sctp.flightSize ?? 0) + burstSize, baseCwnd);
+    let retransmitEarliest = true;
+    for (const dataChunk of sctp.sentQueue!) {
+      if (dataChunk.retransmit) {
+        if (sctp.fastRecoveryTransmit) {
+          sctp.fastRecoveryTransmit = false;
+        } else if ((sctp.flightSize ?? 0) >= cwnd) {
+          return;
+        }
+        sctp.flightSizeIncrease!(dataChunk);
+        dataChunk.misses = 0;
+        dataChunk.retransmit = false;
+        dataChunk.sentCount += 1;
+        await sctp.sendChunk!(dataChunk).catch(() => {});
+        if (retransmitEarliest) {
+          sctp.timer3Restart!();
+        }
+      }
+      retransmitEarliest = false;
+    }
+
+    while (sctp.outboundQueue!.length > 0) {
+      const inFlight = sctp.flightSize ?? 0;
+      if (inFlight >= cwnd && inFlight > 0) {
+        return;
+      }
+      const chunk = sctp.outboundQueue!.shift();
+      if (!chunk) return;
+      sctp.sentQueue!.push(chunk);
+      sctp.flightSizeIncrease!(chunk);
+      chunk.sentCount += 1;
+      chunk.sentTime = Date.now() / 1000;
+      await sctp.sendChunk!(chunk).catch(() => {});
+      if (!sctp.timer3Handle) {
+        sctp.timer3Start!();
+      }
+    }
+    sctp.flush!.execute();
+  };
+
+  const safeTransmit = async () => {
+    if (transmitting) {
+      transmitAgain = true;
+      return;
+    }
+    transmitting = true;
+    try {
+      do {
+        transmitAgain = false;
+        await runTransmit();
+      } while (transmitAgain);
+    } finally {
+      transmitting = false;
+    }
+  };
+  sctp.transmit = safeTransmit;
+
+  // Fix #1: pipeline `send()` whenever `flightSize < cwnd` and no chunk is pending retransmission.
+  const origSend = sctp.send!.bind(sctp);
+  sctp.send = (...args: unknown[]) => {
+    const p = origSend(...args);
+    const curCwnd = typeof sctp.cwnd === "number" && sctp.cwnd > 0 ? sctp.cwnd : 3 * WERIFT_USERDATA_MAX_LENGTH;
+    if (
+      sctp.timer3Handle &&
+      sctp.outboundQueue!.length > 0 &&
+      (sctp.flightSize ?? 0) < curCwnd &&
+      !sctp.sentQueue!.some((c) => Boolean(c.retransmit))
+    ) {
+      void safeTransmit().catch(() => {});
+    }
+    return p;
+  };
+  return true;
+}
+
+function enableWeriftSctpPipelining(pc: RTCPeerConnection, log?: (msg: string) => void): void {
+  const sctp = (pc as unknown as { sctpTransport?: { sctp?: WeriftSctpInternals } }).sctpTransport?.sctp;
+  patchWeriftSctpInternals(sctp, log);
+}
+
 async function waitBufferedAmountBelow(dc: RTCDataChannel, threshold: number): Promise<void> {
   if (dc.readyState !== "open" || dc.bufferedAmount <= threshold) return;
   dc.bufferedAmountLowThreshold = threshold;
@@ -193,8 +390,12 @@ export class WebRtcDirectServer {
     }
 
     const peerId = `rtc-${randomBytes(8).toString("hex")}`;
+    const reqPool = params.stunPool === "cn" || params.stunPool === "global" ? params.stunPool : undefined;
     const iceServers =
-      this.opts.iceServers ?? (WEBRTC_STUN_URLS.map((urls) => ({ urls })) satisfies Array<{ urls: string }>);
+      this.opts.iceServers ??
+      (selectWebRtcStunUrls(reqPool ? { pool: reqPool } : undefined).map((urls) => ({ urls })) satisfies Array<{
+        urls: string;
+      }>);
 
     const pc = new RTCPeerConnection({
       iceServers,
@@ -202,6 +403,26 @@ export class WebRtcDirectServer {
       iceUseIpv4: true,
       iceUseIpv6: false,
     });
+
+    const summarizeSelectedPair = (): Record<string, unknown> | undefined => {
+      try {
+        const iceConn = (pc as unknown as {
+          sctpTransport?: { dtlsTransport?: { iceTransport?: { connection?: { nominated?: { localCandidate?: { type?: string; host?: string; port?: number }; remoteCandidate?: { type?: string; host?: string; port?: number } } } } } };
+        }).sctpTransport?.dtlsTransport?.iceTransport?.connection;
+        const pair = iceConn?.nominated;
+        if (!pair) return undefined;
+        const localMasked = maskIpForLog(pair.localCandidate?.host);
+        const remoteMasked = maskIpForLog(pair.remoteCandidate?.host);
+        return {
+          localType: pair.localCandidate?.type,
+          localAddr: localMasked ? `${localMasked}:${pair.localCandidate?.port ?? 0}` : undefined,
+          remoteType: pair.remoteCandidate?.type,
+          remoteAddr: remoteMasked ? `${remoteMasked}:${pair.remoteCandidate?.port ?? 0}` : undefined,
+        };
+      } catch {
+        return undefined;
+      }
+    };
 
     const active: ActivePeer = {
       peerId,
@@ -229,7 +450,8 @@ export class WebRtcDirectServer {
         this.opts.onClose(rpcPeer);
       }
       if (reason) {
-        this.opts.log?.("info", "direct", `webrtc peer closed ${deviceId} (${peerId}): ${reason}`);
+        const pair = summarizeSelectedPair();
+        this.opts.log?.("info", "direct", `webrtc peer closed ${deviceId} (${peerId}): ${reason}`, pair);
       }
       void pc.close().catch(() => {});
     };
@@ -258,11 +480,14 @@ export class WebRtcDirectServer {
 
     pc.onDataChannel.subscribe((dc) => {
       touch();
+      enableWeriftSctpPipelining(pc, (msg) => this.opts.log?.("warn", "webrtc", msg));
       if (dc.label === WEBRTC_RPC_CHANNEL) {
         this.attachRpcChannel(active, dc, touch, (peer) => {
           rpcPeer = peer;
           if (!openedEmitted) {
             openedEmitted = true;
+            const pair = summarizeSelectedPair();
+            this.opts.log?.("info", "direct", `webrtc rpc opened ${deviceId} (${peerId})`, pair);
             this.opts.onOpen?.(peer);
           }
         }, () => {

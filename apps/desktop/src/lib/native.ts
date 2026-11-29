@@ -108,6 +108,7 @@ export type {
   BrowserAiBridgeState,
   BrowserAiCommand,
   BrowserEvent,
+  CdpCookieInjectRequest,
   CookieBrowser as BrowserFamily,
   CookieImportResult,
   CookieSource,
@@ -532,6 +533,7 @@ export const native = {
   browserNavigate: (id: string, op: bridge.BrowserNavOp): Promise<void> => (inTauri() ? bridge.browserNavigate(id, op) : noop()),
   browserSetVisible: (id: string, visible: boolean): Promise<void> => bridge.browserSetVisible(id, visible),
   browserClose: (id: string): Promise<void> => bridge.browserClose(id),
+  browserSnapshot: (id: string): Promise<string | null> => bridge.browserSnapshot(id),
   onBrowserEvent: (cb: (e: BrowserEvent) => void): (() => void) => bridge.onBrowserEvent(cb),
   browserClearData: (): Promise<number> => bridge.browserClearData(),
   browserStoreKind: (): Promise<"persistent" | "session" | null> => bridge.browserStoreKind(),
@@ -554,6 +556,10 @@ export const native = {
   importCookies: (req: bridge.CookieImportRequest): Promise<CookieImportResult> => {
     if (!inTauri()) return Promise.reject(new Error("导入 Cookie 需要 Herdr Pocket 桌面版"));
     return bridge.importCookies(req);
+  },
+  injectCookiesToLocalCdpSpace: (req: bridge.CdpCookieInjectRequest): Promise<CookieImportResult> => {
+    if (!inTauri()) return Promise.reject(new Error("导入 Cookie 需要 Herdr Pocket 桌面版"));
+    return bridge.injectCookiesToLocalCdpSpace(req);
   },
 
   // Xiaoyang wake hotkey & live call HUD (lib/bridge.ts; settings live in config.json) -

@@ -399,8 +399,21 @@ export function filterTerminalQueuedItems<T extends OutgoingSendLike>(
 ): string[] {
   const injectedList = injectedTexts ? Array.from(injectedTexts) : [];
   const recentUsers = foldedRows ? foldedRows.slice(-8).filter((r) => r.kind === "user") : [];
+  const latestUser = recentUsers.length > 0 ? recentUsers[recentUsers.length - 1] : undefined;
+  const hasRecentImageOrAttach =
+    unmatched.some((u) => u.attachedCount > 0 || Boolean(u.uploadedPaths?.length)) ||
+    Boolean(
+      latestUser &&
+        (latestUser.attachedCount > 0 ||
+          latestUser.attachedLines.length > 0 ||
+          /\.(?:png|jpe?g|gif|webp|bmp|avif|svg)(?![a-zA-Z0-9_-])/i.test(latestUser.text)),
+    );
   return rawItems.filter((qText) => {
-    if (!qText.trim()) return false;
+    const trimmed = qText.trim();
+    if (!trimmed) return false;
+    // Older hostd versions could format a path+prose wait preview as bare `附件 ×1` / `图片 ×1`;
+    // drop that duplicate generic stub once a matching user attachment turn is already visible.
+    if (/^(?:图片|附件)\s*[×x]\s*\d+$/i.test(trimmed) && hasRecentImageOrAttach) return false;
     if (unmatched.some((u) => outgoingMatchesUserText(qText, u))) return false;
     if (queuedTexts.some((q) => sameMessage(qText, q))) return false;
     if (injectedList.some((inj) => sameMessage(qText, inj))) return false;

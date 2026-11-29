@@ -97,3 +97,52 @@ test("parseFileTarget cleans quotes, zero-width chars, and embedded line breaks 
   assert.equal(parsed.absPath, "/Users/demo/.gemini/antigravity-cli/brain/a1f764a6/report.html");
   assert.equal(parsed.title, "report.html");
 });
+
+test("RichMarkdown renders GFM tables with escaped pipes, inline-code pipes, single-dash separator, and mid-table truncation recovery", () => {
+  // 1. Escaped pipe, backtick pipe, single-dash separator
+  const trickyTable = [
+    "| 列名 | 表达式 | 说明 |",
+    "| - | :-: | -: |",
+    "| 转义 | a \\| b | `x | y` |",
+  ].join("\n");
+  const htmlTricky = renderToStaticMarkup(React.createElement(RichMarkdown, { text: trickyTable }));
+  assert.match(htmlTricky, /<table class="md-table">/);
+  assert.match(htmlTricky, /a \| b/);
+  assert.match(htmlTricky, /<code class="md-code">x \| y<\/code>/);
+
+  // 2. Exact image-13 truncation scenario: different table shapes before & after `<truncated 2894 bytes>`
+  const truncatedMsg = [
+    "| 阶段 / Step | wall_s | loss | 关键指标",
+    "<truncated 2894 bytes>",
+    "  | C=1 (10ms) | **RUNNING**: S0 完成 | `[unverified]` 待出 |",
+    "| 2 | V10_Sol_C2_W80 | C=2 (20ms) | RUNNING | 待出 |",
+    "| 3 | V10_Sol_C1_W80 | C=1 (10ms) | QUEUED | 待出 |",
+  ].join("\n");
+  const htmlTrunc = renderToStaticMarkup(React.createElement(RichMarkdown, { text: truncatedMsg }));
+  assert.match(htmlTrunc, /class="md-trunc"/);
+  assert.match(htmlTrunc, /已省略 2,894 字节/);
+  assert.match(htmlTrunc, /<table class="md-table">/);
+  assert.match(htmlTrunc, /<td[^>]*>V10_Sol_C2_W80<\/td>/);
+  assert.doesNotMatch(htmlTrunc, /&lt;truncated 2894 bytes&gt;/);
+
+  // 3. Same-column-count mid-table truncation stitches into a single table with md-trunc-row
+  const sameShape = [
+    "| 编号 | 状态 |",
+    "<truncated 512 bytes>",
+    "| 2 | 完成 |",
+    "| 3 | 排队 |",
+  ].join("\n");
+  const htmlSame = renderToStaticMarkup(React.createElement(RichMarkdown, { text: sameShape }));
+  assert.match(htmlSame, /class="md-trunc-row"/);
+  assert.match(htmlSame, /colSpan="2"|colspan="2"/);
+  assert.match(htmlSame, /<th[^>]*>编号<\/th>/);
+  assert.match(htmlSame, /<td[^>]*>完成<\/td>/);
+
+  // 4. Wrapped link label starting with `.py` joins cleanly without space (`train_v10.py`, not `train_v10 .py`)
+  const wrappedPy = "[train_v10\n.py](file:///tmp/train_v10.py)";
+  assert.equal(normalizeMarkdownText(wrappedPy), "[train_v10.py](file:///tmp/train_v10.py)");
+
+  // 5. `<truncated>` line never gets glued into an open link URL
+  const cutLink = "[report](file:///tmp/a\n<truncated 100 bytes>\nrest)";
+  assert.ok(normalizeMarkdownText(cutLink).includes("\n<truncated 100 bytes>\n"));
+});

@@ -158,9 +158,12 @@ export function countsAsDeliveredStreamEvent(stream: StreamKind, event: unknown)
 
 export class RelayError extends Error {
   code: RpcError["code"];
-  constructor(code: RpcError["code"], message: string) {
+  /** True when the request may already have reached the host (e.g. reliable transport timeout). */
+  uncertain?: boolean;
+  constructor(code: RpcError["code"], message: string, uncertain?: boolean) {
     super(message);
     this.code = code;
+    this.uncertain = uncertain;
   }
 }
 
@@ -339,9 +342,20 @@ interface DirectTryState {
   busy: boolean;
   next: number;
   fails: number;
+  stallEvictions: number;
   lastFailAt: number;
   lastError: string | null;
 }
+
+const INTERACTIVE_TERMINAL_METHODS = new Set<RpcMethod>([
+  "terminal.input",
+  "terminal.resize",
+  "terminal.send",
+  "terminal.keys",
+  "terminal.interrupt",
+]);
+const WEBRTC_STALL_BACKOFF_BASE_MS = 60_000;
+const WEBRTC_STALL_BACKOFF_MAX_MS = 180_000;
 
 class SocketClient {
   private ws: WebSocket | null = null;
@@ -1003,12 +1017,15 @@ class SocketClient {
     }
     const t = this.directTry.get(to);
     if (t) {
+      if (!manual && Date.now() < t.next) {
+        return;
+      }
       if (!manual && t.fails > 0 && Date.now() - t.lastFailAt < MIN_FORCE_DIRECT_COOLDOWN_MS) {
         return;
       }
       if (manual || t.next !== Infinity) t.next = 0;
     }
-    this.tryDirect(to, true);
+    this.tryDirect(to, manual);
   }
 
   private directRttUpdated(link: DirectLink, rttMs: number): void {
@@ -1039,7 +1056,7 @@ class SocketClient {
   private tryDirect(to: string, now: boolean): void {
     if (this.closed || this.ws?.readyState !== WebSocket.OPEN) return;
     if (this.direct.get(to)?.open) return;
-    const t = this.directTry.get(to) ?? { busy: false, next: 0, fails: 0, lastFailAt: 0, lastError: null };
+    const t = this.directTry.get(to) ?? { busy: false, next: 0, fails: 0, stallEvictions: 0, lastFailAt: 0, lastError: null };
     this.directTry.set(to, t);
     if (t.busy || t.next === Infinity || (!now && Date.now() < t.next)) return;
     t.busy = true;
@@ -1138,9 +1155,23 @@ class SocketClient {
       return { ...prev, direct, directMeta };
     });
     if (this.closed) return;
-    logger.info("link", `direct link closed (${link.to}), using relay`);
     const t = this.directTry.get(link.to);
-    if (t && t.next !== Infinity) t.next = Date.now() + 3_000;
+    if (link.wasEvictedForStall && link.transportKind === "webrtc" && !link.wasSleepGap) {
+      const prevEvictions = link.connectedDurationMs > 120_000 ? 0 : (t?.stallEvictions ?? 0);
+      const nextEvictions = prevEvictions + 1;
+      const backoffMs = Math.min(WEBRTC_STALL_BACKOFF_MAX_MS, WEBRTC_STALL_BACKOFF_BASE_MS * nextEvictions);
+      logger.warn("link", `direct link evicted for stall (${link.to}), staying on relay for ${Math.round(backoffMs / 1000)}s`);
+      if (t) {
+        t.stallEvictions = nextEvictions;
+        if (t.next !== Infinity) t.next = Date.now() + backoffMs;
+      }
+    } else {
+      logger.info("link", `direct link closed (${link.to}), using relay`);
+      if (t) {
+        if (link.connectedDurationMs > 30_000) t.stallEvictions = 0;
+        if (t.next !== Infinity) t.next = Date.now() + 3_000;
+      }
+    }
     this.rehome(link.to);
   }
 
@@ -1173,8 +1204,22 @@ class SocketClient {
       link?.transportKind === "webrtc" &&
       (method === "terminal.put" || method === "terminal.putChunk");
     const bypassCongestedDirect = Boolean(relayReady && link?.open && link.isCongested());
+    const bypassDegradedWebRtc = Boolean(
+      relayReady &&
+        link?.open &&
+        link.transportKind === "webrtc" &&
+        INTERACTIVE_TERMINAL_METHODS.has(method) &&
+        link.isDegradedForInteractive(liveStore.get().rttMs),
+    );
 
-    if (!link?.open || method === "direct.offer" || method === "webrtc.offer" || avoidWebRtcBulkOnRpc || bypassCongestedDirect) {
+    if (
+      !link?.open ||
+      method === "direct.offer" ||
+      method === "webrtc.offer" ||
+      avoidWebRtcBulkOnRpc ||
+      bypassCongestedDirect ||
+      bypassDegradedWebRtc
+    ) {
       try {
         const out = await this.relayCall(to, method, params, timeoutMs);
         recordClientRpcSample(method, elapsed(), false, true);
@@ -1204,7 +1249,7 @@ class SocketClient {
         }
       }
       recordClientRpcSample(method, elapsed(), true, false);
-      throw new RelayError(err.code, err.message);
+      throw new RelayError(err.code, err.message, err.uncertain);
     }
   }
 

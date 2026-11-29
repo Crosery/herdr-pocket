@@ -45,9 +45,30 @@ function rendererFor(style: StyleMap): AstRenderer {
   return r;
 }
 
+const TRUNCATED_LINE_RE = /^\s*<truncated\s+(\d+)\s+bytes>\s*$/i;
+
+function normalizeTruncatedMarkers(raw: string): string {
+  if (!raw.includes("<truncated ")) return raw;
+  let inFence = false;
+  return raw
+    .split("\n")
+    .map((line) => {
+      if (/^\s*(?:```|~~~)/.test(line)) {
+        inFence = !inFence;
+        return line;
+      }
+      if (inFence) return line;
+      const m = TRUNCATED_LINE_RE.exec(line);
+      if (!m) return line;
+      const n = Number(m[1]);
+      return `> *已省略 ${Number.isFinite(n) && n > 0 ? n.toLocaleString() : m[1]} 字节*`;
+    })
+    .join("\n");
+}
+
 /** Markdown text; pass the same `style` object for the same look (see `mdStyles`) so the renderer is shared. */
 export const Md = memo(function Md({ children, style }: { children: string; style: StyleMap }): React.ReactNode {
   // The library's declarations type the render callback as taking one node; it gets the node list, as <Markdown> passes it.
   const render = rendererFor(style).render as unknown as Parameters<typeof parser>[1];
-  return parser(children, render, PARSER);
+  return parser(normalizeTruncatedMarkers(children), render, PARSER);
 });

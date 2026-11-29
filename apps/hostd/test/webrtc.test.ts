@@ -14,7 +14,7 @@ import {
   type Agent,
 } from "@herdr-pocket/protocol";
 import { Host } from "../src/host.ts";
-import { splitWebRtcRpcPayload } from "../src/webrtc.ts";
+import { patchWeriftSctpInternals, splitWebRtcRpcPayload } from "../src/webrtc.ts";
 
 function agent(root: string): Agent {
   return {
@@ -258,4 +258,84 @@ test("DirectServer /v1/direct-ping and WebRTC DataChannels handle RPC chunking, 
     h.stop();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("patchWeriftSctpInternals fixes rto ms units, preserves outboundQueue under cwnd, and skips pipelining during retransmit", async () => {
+  const sent: unknown[] = [];
+  let flushed = 0;
+  let timerCanceled = 0;
+  let timerStarted = 0;
+  let expiredCalled = 0;
+
+  const sctp: Record<string, any> = {
+    rto: 1.5,
+    cwnd: 2400,
+    flightSize: 0,
+    outboundQueue: [] as Array<{ id: number; sentCount: number; retransmit?: boolean }>,
+    sentQueue: [] as Array<{ id: number; sentCount: number; retransmit?: boolean }>,
+    timer3Handle: undefined as ReturnType<typeof setTimeout> | undefined,
+    timer3Expired: () => {
+      expiredCalled += 1;
+    },
+    timer3Start: () => {
+      timerStarted += 1;
+      sctp.timer3Handle = setTimeout(() => {}, 60_000);
+    },
+    timer3Cancel: () => {
+      timerCanceled += 1;
+      if (sctp.timer3Handle) {
+        clearTimeout(sctp.timer3Handle);
+        sctp.timer3Handle = undefined;
+      }
+    },
+    flightSizeIncrease: () => {
+      sctp.flightSize += 1200;
+    },
+    sendChunk: async (chunk: unknown) => {
+      sent.push(chunk);
+    },
+    flush: {
+      execute: () => {
+        flushed += 1;
+      },
+    },
+    transmit: async () => {},
+    send: async (chunk: { id: number; sentCount: number }) => {
+      sctp.outboundQueue.push(chunk);
+    },
+  };
+
+  assert.equal(patchWeriftSctpInternals(sctp), true);
+
+  // 1. timer3Restart must schedule in milliseconds (rto * 1000), NOT 1ms!
+  sctp.timer3Restart();
+  assert.equal(timerCanceled, 1);
+  assert.ok(sctp.timer3Handle);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(expiredCalled, 0, "timer3Restart must NOT fire within 30ms when rto=1.5s");
+  sctp.timer3Cancel();
+
+  // 2. transmit() enforces cwnd (2400 = 2 chunks) and MUST NOT wipe remaining outboundQueue chunks
+  sctp.outboundQueue.push({ id: 1, sentCount: 0 }, { id: 2, sentCount: 0 }, { id: 3, sentCount: 0 });
+  await sctp.transmit();
+  assert.equal(sent.length, 2);
+  assert.equal(sctp.outboundQueue.length, 1, "unsent chunk beyond cwnd must stay queued");
+  assert.equal(sctp.outboundQueue[0].id, 3);
+  assert.equal(flushed, 0);
+  assert.equal(timerStarted, 1);
+
+  // 3. send() must NOT pipeline while a chunk in sentQueue is marked for retransmit
+  sctp.flightSize = 0;
+  sctp.sentQueue[0].retransmit = true;
+  await sctp.send({ id: 4, sentCount: 0 });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(sent.length, 2, "must not pipeline new sends while retransmit is pending");
+
+  // 4. Once retransmit clears, send() pipelines cleanly within cwnd
+  sctp.sentQueue[0].retransmit = false;
+  await sctp.send({ id: 5, sentCount: 0 });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(sent.length, 4);
+  assert.equal(sctp.outboundQueue.length, 1);
+  sctp.timer3Cancel();
 });

@@ -8,6 +8,7 @@
 
 .hp-drop-rail {
   display: flex;
+  align-items: center;
   gap: 8px;
   overflow-x: auto;
   overflow-y: hidden;
@@ -31,25 +32,148 @@
   width: 64px;
   height: 64px;
   padding: 0;
-  border: 1px solid var(--divider);
+  border: 1px solid var(--line-pink);
   border-radius: 14px;
   background: var(--surface);
   cursor: zoom-in;
   overflow: hidden;
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--primary) 12%, transparent);
+}
+
+.hp-drop-thumb:disabled {
+  cursor: default;
 }
 
 .hp-drop-index {
   position: absolute;
   left: 4px;
+  right: 4px;
   bottom: 4px;
   padding: 1px 5px;
   border-radius: 999px;
-  background: rgba(24, 18, 32, 0.72);
-  color: #fff;
+  border: 1px solid color-mix(in srgb, var(--line-pink) 80%, transparent);
+  background: color-mix(in srgb, var(--accent-soft) 92%, var(--surface));
+  color: var(--accent-text);
   font-size: 9.5px;
   font-weight: 700;
   line-height: 13px;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   pointer-events: none;
+}
+
+:root[data-theme="dark"] .hp-drop-index {
+  background: color-mix(in srgb, var(--surface-3) 86%, var(--accent-soft));
+  color: var(--accent-text);
+}
+
+/* `/btw · 旁路 ×`-style soft-pink capsule pill for file / reference attachments inside DropRail */
+.hp-drop-pill {
+  flex: none;
+  max-width: 260px;
+  min-width: 0;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line-pink);
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface));
+  color: var(--ink);
+  user-select: none;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.hp-drop-pill[data-kind="file"] {
+  background: color-mix(in srgb, var(--lav-soft) 52%, var(--accent-soft));
+  border-color: color-mix(in srgb, var(--primary) 46%, var(--lav));
+}
+
+:root[data-theme="dark"] .hp-drop-pill {
+  background: color-mix(in srgb, var(--accent-soft) 62%, var(--surface-3));
+}
+
+:root[data-theme="dark"] .hp-drop-pill[data-kind="file"] {
+  background: color-mix(in srgb, var(--lav-soft) 54%, var(--surface-3));
+}
+
+.hp-drop-pill:hover {
+  border-color: var(--primary);
+}
+
+.hp-drop-pill-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.hp-drop-pill-main:disabled {
+  cursor: default;
+}
+
+.hp-drop-pill-ic {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent-text);
+}
+
+.hp-drop-pill[data-kind="file"] .hp-drop-pill-ic {
+  color: var(--lav-text);
+}
+
+.hp-drop-pill-ext {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+
+.hp-drop-pill-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.hp-drop-pill-meta {
+  flex: none;
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.hp-drop-pill-x {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.hp-drop-pill-x:hover {
+  background: color-mix(in srgb, var(--primary) 16%, transparent);
+  color: var(--ink);
 }
 
 .hp-drop-thumb img,

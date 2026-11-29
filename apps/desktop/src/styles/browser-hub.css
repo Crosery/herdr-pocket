@@ -687,7 +687,7 @@
   max-width: 100%;
 }
 
-/* Hover Quick Actions inside Preview */
+/* Quick Actions inside Preview (always subtly visible so Delete/Split stay discoverable on desktop) */
 .bhub-card-actions {
   position: absolute;
   top: 8px;
@@ -695,8 +695,8 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  opacity: 0;
-  transform: translateY(-2px);
+  opacity: 0.78;
+  transform: translateY(0);
   transition: opacity 140ms ease, transform 140ms ease;
   z-index: 2;
 }
@@ -705,6 +705,13 @@
 .bhub-card:focus-within .bhub-card-actions {
   opacity: 1;
   transform: translateY(0);
+}
+
+@media (hover: none) {
+  .bhub-card-actions {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 .bhub-quick-btn {
@@ -1041,6 +1048,32 @@
   font-size: calc(11.5px * var(--ts, 1));
   color: var(--muted);
   line-height: 1.45;
+}
+
+.bhub-cookie-inherit {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--line-pink);
+  background: color-mix(in srgb, var(--accent-soft) 45%, var(--surface));
+}
+
+.bhub-cookie-inherit-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.bhub-cookie-inherit-label {
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 600;
+  color: var(--ink);
+  cursor: pointer;
+  user-select: none;
+  line-height: 1.35;
 }
 
 .bhub-field {

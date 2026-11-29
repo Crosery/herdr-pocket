@@ -334,6 +334,7 @@ export class CdpSession {
   readonly portalId: string;
   readonly targetId: string;
   readonly browserContextId?: string;
+  private readonly isSoftwareRenderer: boolean;
   private ws: WebSocket | null = null;
   private nextId = 1;
   private pending = new Map<number, CdpPending>();
@@ -369,12 +370,13 @@ export class CdpSession {
   canGoForward = false;
   closed = false;
 
-  constructor(portalId: string, targetId: string, url: string, browserContextId?: string) {
+  constructor(portalId: string, targetId: string, url: string, browserContextId?: string, isSoftwareRenderer = false) {
     this.portalId = portalId;
     this.targetId = targetId;
     this.url = url;
     this.title = url;
     this.browserContextId = browserContextId;
+    this.isSoftwareRenderer = isSoftwareRenderer;
   }
 
   onFrame(cb: (frame: PortalFramePayload) => void): () => void {
@@ -423,13 +425,14 @@ export class CdpSession {
   }
 
   private scheduleIdleSharpFrame(): void {
-    if (this.closed || this.listeners.size === 0 || this.screencastQuality >= 82) return;
+    // Only sharpen low-quality remote streams after true idle; never stall local/high-quality motion with synchronous captureScreenshot.
+    if (this.closed || this.listeners.size === 0 || this.screencastQuality >= 72) return;
     if (this.settleSharpTimer) clearTimeout(this.settleSharpTimer);
     this.settleSharpTimer = setTimeout(() => {
       this.settleSharpTimer = null;
       if (this.closed || this.listeners.size === 0) return;
-      void this.captureOnce(true, 84).catch(() => {});
-    }, 220);
+      void this.captureOnce(true, 80).catch(() => {});
+    }, 550);
     this.settleSharpTimer.unref?.();
   }
 
@@ -958,6 +961,61 @@ export class CdpSession {
     await this.cdp("DOM.setFileInputFiles", { nodeId, files });
   }
 
+  /** Captures a compact scaled JPEG thumbnail (`data:image/jpeg;base64,...`) suitable for Hub space preview cards. */
+  async captureThumbnail(maxWidth = 560, quality = 54, timeoutMs = 4_000): Promise<string | null> {
+    if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return null;
+    const deadline = Date.now() + Math.max(400, timeoutMs);
+    const vw = Math.max(320, this.viewportW);
+    const vh = Math.max(240, this.viewportH);
+    const scale = Math.min(1, Math.max(0.25, maxWidth / vw));
+    const q = Math.min(82, Math.max(35, Math.round(quality)));
+    let scrollX = 0;
+    let scrollY = 0;
+    try {
+      const metrics = await this.cdp("Page.getLayoutMetrics", {}, Math.min(350, Math.max(150, deadline - Date.now()))).catch(
+        () => null,
+      );
+      const vv = metrics?.cssVisualViewport ?? metrics?.visualViewport;
+      if (vv && typeof vv.pageX === "number" && Number.isFinite(vv.pageX) && vv.pageX >= 0) scrollX = vv.pageX;
+      if (vv && typeof vv.pageY === "number" && Number.isFinite(vv.pageY) && vv.pageY >= 0) scrollY = vv.pageY;
+    } catch {
+      // ignore scroll offset fallback
+    }
+    const remaining = deadline - Date.now();
+    if (remaining < 150) return null;
+    try {
+      const clip = { x: scrollX, y: scrollY, width: vw, height: vh, scale };
+      const r = await this.cdp(
+        "Page.captureScreenshot",
+        {
+          format: "jpeg",
+          quality: q,
+          fromSurface: true,
+          clip,
+        },
+        remaining,
+      ).catch(() => {
+        const left = deadline - Date.now();
+        if (left < 200) return null;
+        return this.cdp(
+          "Page.captureScreenshot",
+          {
+            format: "jpeg",
+            quality: q,
+            clip,
+          },
+          left,
+        );
+      });
+      if (typeof r?.data === "string" && r.data) {
+        return `data:image/jpeg;base64,${r.data}`;
+      }
+    } catch {
+      // ignore transient thumbnail errors
+    }
+    return null;
+  }
+
   async setCookies(
     cookies: Array<{
       name: string;
@@ -970,10 +1028,57 @@ export class CdpSession {
       sameSite?: "Strict" | "Lax" | "None";
       expires?: number;
     }>,
-  ): Promise<number> {
-    if (!cookies.length) return 0;
-    await this.cdp("Network.setCookies", { cookies });
-    return cookies.length;
+  ): Promise<{ applied: number; rejected: number }> {
+    if (!cookies.length) return { applied: 0, rejected: 0 };
+    let applied = 0;
+    let rejected = 0;
+    const CHUNK = 200;
+    const setOne = async (cookie: (typeof cookies)[number]): Promise<boolean> => {
+      try {
+        await this.cdp(
+          "Storage.setCookies",
+          {
+            cookies: [cookie],
+            ...(this.browserContextId ? { browserContextId: this.browserContextId } : {}),
+          },
+          5_000,
+        );
+        return true;
+      } catch {
+        try {
+          const res = await this.cdp("Network.setCookie", cookie as Record<string, unknown>, 5_000);
+          return res?.success !== false;
+        } catch {
+          return false;
+        }
+      }
+    };
+    for (let i = 0; i < cookies.length; i += CHUNK) {
+      const slice = cookies.slice(i, i + CHUNK);
+      try {
+        await this.cdp(
+          "Storage.setCookies",
+          {
+            cookies: slice,
+            ...(this.browserContextId ? { browserContextId: this.browserContextId } : {}),
+          },
+          15_000,
+        );
+        applied += slice.length;
+      } catch {
+        try {
+          await this.cdp("Network.setCookies", { cookies: slice }, 15_000);
+          applied += slice.length;
+        } catch {
+          // One invalid cookie makes CDP reject the whole batch — retry individually so valid cookies succeed.
+          for (const c of slice) {
+            if (await setOne(c)) applied += 1;
+            else rejected += 1;
+          }
+        }
+      }
+    }
+    return { applied, rejected };
   }
 
   async refreshNavState(): Promise<void> {
@@ -1015,7 +1120,9 @@ export class CdpSession {
     if (this.closed || !this.ws) return;
     const nextW = Math.min(2560, Math.max(320, Math.round(width)));
     const nextH = Math.min(1600, Math.max(240, Math.round(height)));
-    const nextDpr = Math.min(2, Math.max(1, Math.round(dpr * 2) / 2));
+    // Cap software headless-shell DPR at 1.5 so Retina displays don't CPU-encode 2560px JPEGs every frame.
+    const maxDpr = this.isSoftwareRenderer ? 1.5 : 2;
+    const nextDpr = Math.min(maxDpr, Math.max(1, Math.round(dpr * 2) / 2));
     if (
       Math.abs(nextW - this.viewportW) <= 4 &&
       Math.abs(nextH - this.viewportH) <= 4 &&
@@ -1603,7 +1710,8 @@ export class CdpBrowserPool {
     if (byTarget) return byTarget;
 
     await this.ensureSharedBrowser();
-    const session = new CdpSession(portalId, targetId, url, browserContextId);
+    const isSoftware = Boolean(this.browserBinPath && /headless[_-]?shell/i.test(this.browserBinPath));
+    const session = new CdpSession(portalId, targetId, url, browserContextId, isSoftware);
     const pageWsUrl = await this.resolvePageWsUrl(targetId);
     await session.connect(pageWsUrl, { skipInitialNavigate: true });
     this.sessions.set(portalId, session);
@@ -1630,7 +1738,8 @@ export class CdpBrowserPool {
     const targetId = created?.targetId;
     if (!targetId) throw new Error("无法创建远端浏览器标签页");
 
-    const session = new CdpSession(portalId, targetId, url, opts?.browserContextId);
+    const isSoftware = Boolean(this.browserBinPath && /headless[_-]?shell/i.test(this.browserBinPath));
+    const session = new CdpSession(portalId, targetId, url, opts?.browserContextId, isSoftware);
     try {
       const pageWsUrl = await this.resolvePageWsUrl(targetId);
       await session.connect(pageWsUrl);

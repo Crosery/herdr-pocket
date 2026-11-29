@@ -704,6 +704,122 @@ pub fn browser_store_kind() -> &'static str {
     store_kind()
 }
 
+#[cfg(target_os = "macos")]
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// Captures a compact JPEG thumbnail (`data:image/jpeg;base64,...`) of an open native browser panel
+/// for Browser Spaces Hub preview cards. TIFF->JPEG encoding runs off the main AppKit thread.
+#[tauri::command]
+pub async fn browser_snapshot(app: AppHandle, id: String) -> Result<Option<String>, String> {
+    let Ok(w) = panel(&app, &id) else {
+        return Ok(None);
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Option<Vec<u8>>>();
+        let tx_cell = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+        let tx_err = std::sync::Arc::clone(&tx_cell);
+        let res = w.with_webview(move |platform| {
+            let Some(mtm) = objc2::MainThreadMarker::new() else {
+                if let Some(t) = tx_cell.lock().ok().and_then(|mut g| g.take()) {
+                    let _ = t.send(None);
+                }
+                return;
+            };
+            let wk: &objc2_web_kit::WKWebView = unsafe { &*(platform.inner() as *const objc2_web_kit::WKWebView) };
+            let cfg = unsafe { objc2_web_kit::WKSnapshotConfiguration::new(mtm) };
+            // 320pt = 640px on 2x Retina: sharp in Hub cards while cutting TIFF size ~3x.
+            let width = objc2_foundation::NSNumber::new_f64(320.0);
+            unsafe {
+                cfg.setSnapshotWidth(Some(&width));
+                cfg.setAfterScreenUpdates(false);
+            }
+            let tx_done = std::sync::Arc::clone(&tx_cell);
+            let handler = block2::RcBlock::new(
+                move |image: *mut objc2_app_kit::NSImage, err: *mut objc2_foundation::NSError| {
+                    let tiff_bytes = if !err.is_null() || image.is_null() {
+                        None
+                    } else {
+                        unsafe {
+                            (&*image)
+                                .TIFFRepresentation()
+                                .map(|tiff| tiff.as_bytes_unchecked().to_vec())
+                        }
+                    };
+                    if let Some(t) = tx_done.lock().ok().and_then(|mut g| g.take()) {
+                        let _ = t.send(tiff_bytes);
+                    }
+                },
+            );
+            unsafe {
+                wk.takeSnapshotWithConfiguration_completionHandler(Some(&cfg), &handler);
+            }
+        });
+        if res.is_err() {
+            if let Some(t) = tx_err.lock().ok().and_then(|mut g| g.take()) {
+                let _ = t.send(None);
+            }
+            return Ok(None);
+        }
+        let Some(tiff_bytes) = (match tokio::time::timeout(std::time::Duration::from_secs(3), rx).await {
+            Ok(Ok(val)) => val,
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        let encoded = tokio::task::spawn_blocking(move || -> Option<String> {
+            unsafe {
+                let data = objc2_foundation::NSData::with_bytes(&tiff_bytes);
+                let rep = objc2_app_kit::NSBitmapImageRep::imageRepWithData(&data)?;
+                let key = objc2_app_kit::NSImageCompressionFactor;
+                for quality in [0.60_f64, 0.40_f64] {
+                    let val = objc2_foundation::NSNumber::new_f64(quality);
+                    let props = objc2_foundation::NSDictionary::<
+                        objc2_app_kit::NSBitmapImageRepPropertyKey,
+                        objc2::runtime::AnyObject,
+                    >::from_slices(
+                        &[key],
+                        &[val.as_ref() as &objc2::runtime::AnyObject],
+                    );
+                    if let Some(jpeg) = rep.representationUsingType_properties(
+                        objc2_app_kit::NSBitmapImageFileType::JPEG,
+                        &props,
+                    ) {
+                        let bytes = jpeg.as_bytes_unchecked();
+                        if !bytes.is_empty() && bytes.len() <= 260_000 {
+                            return Some(format!("data:image/jpeg;base64,{}", encode_base64(bytes)));
+                        }
+                    }
+                }
+                None
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+        return Ok(encoded);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = w;
+        Ok(None)
+    }
+}
+
 pub fn config_changed(app: &AppHandle) {
     crate::browser_ai::config_changed(app);
 }

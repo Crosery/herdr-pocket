@@ -1852,6 +1852,39 @@ export function updateWebPane(tabId: string, paneId: string, patch: Partial<{ ur
   }));
 }
 
+/** Closes any open workbench tab or split pane bound to a deleted native or AI browser space. */
+export function closeBrowserSpaceTabs(
+  target: { kind: "native"; browserSpaceId: string } | { kind: "ai"; hostId: string; spaceId: string },
+): void {
+  const s = shellStore.get();
+  const hits: Array<{ tabId: string; paneId: string; leafCount: number }> = [];
+  for (const tab of s.tabs) {
+    const leaves = tabLeaves(tab);
+    for (const leaf of leaves) {
+      const c = leaf.content;
+      const matched =
+        target.kind === "native"
+          ? c.kind === "web" && c.browserSpaceId === target.browserSpaceId
+          : c.kind === "ai-browser" && c.hostId === target.hostId && c.spaceId === target.spaceId;
+      if (matched) {
+        hits.push({ tabId: tab.id, paneId: leaf.id, leafCount: leaves.length });
+      }
+    }
+  }
+  const closedTabs = new Set<string>();
+  for (const h of hits) {
+    if (closedTabs.has(h.tabId)) continue;
+    const latest = shellStore.get().tabs.find((t) => t.id === h.tabId);
+    if (!latest) continue;
+    if (tabLeaves(latest).length <= 1) {
+      closedTabs.add(h.tabId);
+      closeTab(h.tabId);
+    } else {
+      closeTabPane(h.tabId, h.paneId);
+    }
+  }
+}
+
 export function closeTab(id: string): void {
   focusHistoryByTab.delete(id);
   const s = shellStore.get();

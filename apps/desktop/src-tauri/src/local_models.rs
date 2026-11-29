@@ -176,7 +176,7 @@ pub fn strip_model_effort_suffix(raw: &str) -> (String, Option<String>) {
 fn has_boundary_after(s: &str, prefix_len: usize, allow_dot: bool) -> bool {
     match s.as_bytes().get(prefix_len).copied() {
         None => true,
-        Some(b'-' | b'_' | b'@' | b':') => true,
+        Some(b'-' | b'_' | b'@' | b':' | b'[') => true,
         Some(b'.') if allow_dot => true,
         _ => false,
     }
@@ -292,11 +292,21 @@ fn match_explicit_model_family_levels(base_model: &str) -> Option<Vec<String>> {
     {
         return Some(to_vec(&["low", "high", "max"]));
     }
+    if contains_claude_ver(&leaf, '4', '7')
+        || contains_claude_ver(&leaf, '4', '8')
+        || contains_claude_ver(&leaf, '4', '9')
+        || contains_claude_ver(&leaf, '5', '5')
+        || starts_with_bound(&leaf, "claude-opus-5", false)
+        || starts_with_bound(&leaf, "claude-sonnet-5", false)
+        || starts_with_bound(&leaf, "claude-haiku-5", false)
+        || starts_with_bound(&leaf, "claude-fable-5", false)
+    {
+        return Some(to_vec(&["low", "medium", "high", "xhigh", "max"]));
+    }
     if contains_claude_ver(&leaf, '4', '6') {
         return Some(to_vec(&["low", "medium", "high", "max"]));
     }
     if contains_claude_ver(&leaf, '4', '5')
-        || contains_claude_ver(&leaf, '5', '5')
         || starts_with_bound(&leaf, "claude-3-7", false)
         || starts_with_bound(&leaf, "claude-3.7", false)
     {

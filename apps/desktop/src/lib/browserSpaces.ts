@@ -19,6 +19,8 @@ export interface BrowserSpace {
   ownership: BrowserSpaceOwnership;
   statusText?: string;
   handoffReason?: string;
+  /** In-memory live screenshot data URL (`data:image/jpeg;base64,...`) — never persisted to localStorage. */
+  previewDataUrl?: string;
   activeTabId: string;
   tabs: BrowserSpaceTab[];
 }
@@ -58,13 +60,14 @@ function loadInitial(): BrowserSpacesState {
     const raw = typeof localStorage !== "undefined" ? localStorage.getItem(STORAGE_KEY) : null;
     if (!raw) return defaultState();
     const parsed = JSON.parse(raw) as Partial<BrowserSpacesState>;
-    const spaces = Array.isArray(parsed.spaces)
-      ? parsed.spaces
+    const hasSavedSpaces = Array.isArray(parsed.spaces);
+    const spaces = hasSavedSpaces
+      ? parsed.spaces!
           .filter((s): s is BrowserSpace => Boolean(s && typeof s.id === "string" && Array.isArray(s.tabs) && s.tabs.length > 0))
           .filter((s) => s.kind === "user") // Transient AI task spaces start fresh per session.
       : [];
-    if (!spaces.length) return defaultState();
-    const activeSpaceId = spaces.some((s) => s.id === parsed.activeSpaceId) ? parsed.activeSpaceId! : spaces[0]!.id;
+    if (!hasSavedSpaces) return defaultState();
+    const activeSpaceId = spaces.some((s) => s.id === parsed.activeSpaceId) ? parsed.activeSpaceId! : (spaces[0]?.id ?? "");
     const bookmarks = Array.isArray(parsed.bookmarks)
       ? parsed.bookmarks.filter((b): b is { url: string; title: string } => Boolean(b && typeof b.url === "string")).slice(0, 12)
       : [];
@@ -77,9 +80,11 @@ function loadInitial(): BrowserSpacesState {
 function persistState(s: BrowserSpacesState): void {
   try {
     if (typeof localStorage === "undefined") return;
-    // Keep only persistent user spaces & bookmarks across restarts.
-    const userSpaces = s.spaces.filter((sp) => sp.kind === "user");
-    const active = userSpaces.some((sp) => sp.id === s.activeSpaceId) ? s.activeSpaceId : (userSpaces[0]?.id ?? DEFAULT_SPACE_ID);
+    // Keep only persistent user spaces & bookmarks across restarts (strip transient previewDataUrl).
+    const userSpaces = s.spaces
+      .filter((sp) => sp.kind === "user")
+      .map(({ previewDataUrl: _drop, ...rest }) => rest);
+    const active = userSpaces.some((sp) => sp.id === s.activeSpaceId) ? s.activeSpaceId : (userSpaces[0]?.id ?? "");
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ spaces: userSpaces, activeSpaceId: active, bookmarks: s.bookmarks }));
   } catch {
     // ignore storage errors
@@ -101,6 +106,8 @@ export function removeBrowserBookmark(url: string): void {
 
 let tabCounter = 1;
 let spaceCounter = 1;
+/** Recently deleted space IDs suppressed from stale native AI snapshots until absent from a snapshot. */
+const deletedSpaceIds = new Set<string>();
 
 function nextTabId(spaceId: string): string {
   const clean = spaceId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 10) || "u";
@@ -137,7 +144,12 @@ function commit(next: BrowserSpacesState): void {
 
 export function selectBrowserSpace(spaceId: string): void {
   const cur = browserSpacesStore.get();
-  if (!cur.spaces.some((s) => s.id === spaceId)) return;
+  if (!cur.spaces.some((s) => s.id === spaceId)) {
+    if (cur.spaces.length === 0) {
+      createUserBrowserSpace("默认浏览");
+    }
+    return;
+  }
   commit({ ...cur, activeSpaceId: spaceId });
 }
 
@@ -160,21 +172,63 @@ export function createUserBrowserSpace(name?: string, initialUrl = "about:blank"
 
 export function deleteBrowserSpace(spaceId: string): void {
   const cur = browserSpacesStore.get();
-  if (spaceId === DEFAULT_SPACE_ID) return;
   const victim = cur.spaces.find((s) => s.id === spaceId);
   if (!victim) return;
+  deletedSpaceIds.add(spaceId);
   for (const t of victim.tabs) void native.browserClose(t.id);
   const spaces = cur.spaces.filter((s) => s.id !== spaceId);
-  const activeSpaceId = cur.activeSpaceId === spaceId ? (spaces[0]?.id ?? DEFAULT_SPACE_ID) : cur.activeSpaceId;
+  const activeSpaceId = cur.activeSpaceId === spaceId ? (spaces[0]?.id ?? "") : cur.activeSpaceId;
   commit({ ...cur, spaces, activeSpaceId });
   if (victim.kind === "ai" && native.available()) {
     void native.browserAiControl(spaceId, "close_space").catch(() => {});
   }
 }
 
-export function openBrowserTab(spaceId?: string, url = "about:blank", title = "新标签页"): string {
+/** Updates an in-memory live thumbnail preview for the space owning `panelIdOrSpaceId` (not persisted). */
+export function updateBrowserSpacePreview(panelIdOrSpaceId: string, previewDataUrl: string): void {
+  if (!previewDataUrl || !previewDataUrl.startsWith("data:image/")) return;
   const cur = browserSpacesStore.get();
-  const sid = spaceId && cur.spaces.some((s) => s.id === spaceId) ? spaceId : cur.activeSpaceId;
+  let changed = false;
+  const spaces = cur.spaces.map((sp) => {
+    if (sp.id !== panelIdOrSpaceId && !sp.tabs.some((t) => t.id === panelIdOrSpaceId)) return sp;
+    if (sp.previewDataUrl === previewDataUrl) return sp;
+    changed = true;
+    return { ...sp, previewDataUrl };
+  });
+  if (changed) browserSpacesStore.set({ ...cur, spaces });
+}
+
+/** Captures a live JPEG thumbnail from an open native WKWebView panel and caches it in memory for the Hub. */
+export async function captureNativeSpacePreview(panelId: string): Promise<string | null> {
+  if (!native.browserSupported() || !panelId) return null;
+  try {
+    const dataUrl = await native.browserSnapshot(panelId);
+    if (dataUrl && dataUrl.startsWith("data:image/")) {
+      updateBrowserSpacePreview(panelId, dataUrl);
+      return dataUrl;
+    }
+  } catch {
+    // ignore snapshot failure when panel is not yet mounted or hidden
+  }
+  return null;
+}
+
+export function openBrowserTab(spaceId?: string, url = "about:blank", title = "新标签页"): string {
+  let cur = browserSpacesStore.get();
+  let sid =
+    spaceId && cur.spaces.some((s) => s.id === spaceId)
+      ? spaceId
+      : cur.spaces.some((s) => s.id === cur.activeSpaceId)
+        ? cur.activeSpaceId
+        : (cur.spaces[0]?.id ?? "");
+  if (!sid) {
+    const created = createUserBrowserSpace("默认浏览", url);
+    if (title && title !== "新标签页") {
+      updateBrowserTab(created.activeTabId, { title });
+    }
+    return created.activeTabId;
+  }
+  cur = browserSpacesStore.get();
   const tabId = nextTabId(sid);
   const spaces = cur.spaces.map((sp) => {
     if (sp.id !== sid) return sp;
@@ -204,10 +258,6 @@ export function closeBrowserTab(spaceId: string, tabId: string): void {
       if (sp.id !== spaceId) return sp;
       const remaining = sp.tabs.filter((t) => t.id !== tabId);
       if (remaining.length === 0) {
-        if (sp.id === DEFAULT_SPACE_ID) {
-          const fresh = defaultTab(nextTabId(sp.id));
-          return { ...sp, activeTabId: fresh.id, tabs: [fresh] };
-        }
         return null;
       }
       const activeTabId = sp.activeTabId === tabId ? remaining[remaining.length - 1]!.id : sp.activeTabId;
@@ -215,7 +265,7 @@ export function closeBrowserTab(spaceId: string, tabId: string): void {
     })
     .filter((sp): sp is BrowserSpace => sp !== null);
   if (!spaces.some((s) => s.id === nextActiveSpace)) {
-    nextActiveSpace = spaces[0]?.id ?? DEFAULT_SPACE_ID;
+    nextActiveSpace = spaces[0]?.id ?? "";
   }
   commit({ ...cur, spaces, activeSpaceId: nextActiveSpace });
 }
@@ -275,9 +325,13 @@ export function installBrowserAiBridgeListeners(onOpenBrowserPanel: () => void):
     if (!clientConfigStore.get().config.plugins.aiBrowser && !snap.enabled) return;
     const cur = browserSpacesStore.get();
     const userById = new Map(cur.spaces.map((s) => [s.id, s]));
+    const snapshotIds = new Set(snap.spaces.map((r) => r.id));
+    for (const deadId of [...deletedSpaceIds]) {
+      if (!snapshotIds.has(deadId)) deletedSpaceIds.delete(deadId);
+    }
     const nextSpaces: BrowserSpace[] = [...cur.spaces.filter((s) => s.kind === "user")];
     for (const remote of snap.spaces) {
-      if (remote.kind !== "ai") continue;
+      if (remote.kind !== "ai" || deletedSpaceIds.has(remote.id)) continue;
       const existing = userById.get(remote.id);
       const tabs: BrowserSpaceTab[] = remote.pages.map((p) => ({
         id: p.panelId,
@@ -354,8 +408,27 @@ export function installBrowserAiBridgeListeners(onOpenBrowserPanel: () => void):
       const victim = cur.spaces.find((s) => s.id === cmd.spaceId);
       if (victim) {
         const keep = new Set(cmd.keep ?? []);
-        for (const t of victim.tabs) {
-          if (!keep.has(t.label || "")) void native.browserClose(t.id);
+        if (keep.size === 0) {
+          deleteBrowserSpace(cmd.spaceId);
+        } else {
+          for (const t of victim.tabs) {
+            if (!keep.has(t.label || "")) void native.browserClose(t.id);
+          }
+          const remaining = victim.tabs.filter((t) => keep.has(t.label || ""));
+          if (remaining.length === 0) {
+            deleteBrowserSpace(cmd.spaceId);
+          } else {
+            const spaces = cur.spaces.map((s) =>
+              s.id === cmd.spaceId
+                ? {
+                    ...s,
+                    activeTabId: remaining.some((t) => t.id === s.activeTabId) ? s.activeTabId : remaining[0]!.id,
+                    tabs: remaining,
+                  }
+                : s,
+            );
+            commit({ ...cur, spaces });
+          }
         }
       }
     }

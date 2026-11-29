@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { Agent } from "@herdr-pocket/protocol";
 import { Host } from "../src/host.ts";
-import { cleanEvent, UnifloAdapter } from "../src/uniflo.ts";
+import { cleanEvent, clipCharsSafe, hydrateAntigravityEvents, sameAsPage, toConvEvent, UnifloAdapter } from "../src/uniflo.ts";
 
 const S = "claude:aaaaaaaa-0000-0000-0000-000000000001";
 
@@ -94,7 +94,7 @@ test("Uniflo's live stream reaches a listener as the phone would get it; what ca
   u.push("event", { event: ev("e1#0", "hi") });
   u.push("event", { event: { id: "m:usage", session: S, ts: 1, kind: "usage", input: 1 } });
   u.push("event", { event: { ...ev("o1#0", "elsewhere"), session: "claude:other" } });
-  u.push("event", { event: ev("e2#0", "长".repeat(3000)) });
+  u.push("event", { event: ev("e2#0", "长".repeat(90_000)) });
   await until("two more", () => got.length === 3);
   assert.deepEqual(got[1], { ...ev("e1#0", "hi"), pos: "7" });
   assert.equal(got[2], null, "too long for the page to show it unchanged: read the page instead");
@@ -249,7 +249,7 @@ test("a conversation stream sends a pushed event at once and does not send it ag
 
   // The page catches up later with the same event: nothing is sent twice.
   u.setPage([ev("e0#0", "before"), ev("e1#0", "now")]);
-  u.push("event", { event: ev("e2#0", "长".repeat(3000)) });
+  u.push("event", { event: ev("e2#0", "长".repeat(90_000)) });
   await until("a page read", () => u.pages() > pagesBefore);
   await new Promise((r) => setTimeout(r, 50));
   assert.deepEqual(events().map((e) => e.id), ["e0#0", "e1#0"]);
@@ -359,4 +359,84 @@ test("cleanEvent parses model switch XML commands and drops empty local-command-
   if (otherCmd.kind === "system") {
     assert.equal(otherCmd.summary, "命令 /compact");
   }
+});
+
+test("hydrateAntigravityEvents restores compact-truncated tables from transcript_full.jsonl safely", () => {
+  const root = mkdtempSync(join(tmpdir(), "pocket-ag-hydrate-"));
+  try {
+    const convDir = join(root, "brain", "conv-1", ".system_generated", "logs");
+    mkdirSync(convDir, { recursive: true });
+    const compactPath = join(convDir, "transcript.jsonl");
+    const fullPath = join(convDir, "transcript_full.jsonl");
+    const fullContent = [
+      "| 阶段 | 结果 |",
+      "| --- | --- |",
+      "| S0 | 26.30c |",
+      "| S1 | 24.10c |",
+      "| S2 | 22.80c |",
+    ].join("\n");
+    const compactContent = "| 阶段 | 结果 |\n<truncated 42 bytes>\n| S2 | 22.80c |";
+    writeFileSync(compactPath, `${JSON.stringify({ step_index: 38, content: compactContent })}\n`);
+    writeFileSync(fullPath, `${JSON.stringify({ step_index: 38, content: fullContent, thinking: "full thinking" })}\n`);
+
+    const agSession = "antigravity:conv-1";
+    const ev = {
+      id: "s38:a",
+      session: agSession,
+      ts: 2000,
+      kind: "assistant_message" as const,
+      text: compactContent,
+    };
+
+    // Live-stream parity: compact truncated events must NOT be treated as `sameAsPage`.
+    assert.equal(sameAsPage(ev), false);
+
+    // Hydrates full text when prefix & suffix match inside allowedRoot.
+    const hydrated = hydrateAntigravityEvents(agSession, [ev], compactPath, root);
+    assert.equal((hydrated[0] as { text?: string }).text, fullContent);
+
+    // Mismatched head/tail guard: never substitutes wrong step content.
+    const mismatchEv = { ...ev, text: "WRONG HEAD\n<truncated 10 bytes>\nWRONG TAIL" };
+    const kept = hydrateAntigravityEvents(agSession, [mismatchEv], compactPath, root);
+    assert.equal((kept[0] as { text?: string }).text, mismatchEv.text);
+
+    // Path confinement & symlink rejection.
+    const outsideDir = mkdtempSync(join(tmpdir(), "pocket-ag-outside-"));
+    try {
+      const target = join(outsideDir, "secret.jsonl");
+      writeFileSync(target, `${JSON.stringify({ step_index: 38, content: fullContent })}\n`);
+      const symDir = join(root, "brain", "conv-sym", ".system_generated", "logs");
+      mkdirSync(symDir, { recursive: true });
+      const symCompact = join(symDir, "transcript.jsonl");
+      writeFileSync(symCompact, "{}\n");
+      symlinkSync(target, join(symDir, "transcript_full.jsonl"));
+      const refused = hydrateAntigravityEvents(agSession, [ev], symCompact, root);
+      assert.equal((refused[0] as { text?: string }).text, compactContent);
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("clipCharsSafe and toConvEvent preserve surrogate pairs and long CJK assistant replies", () => {
+  // Surrogate pair at exact boundary must not produce a lone high surrogate (\uD83D).
+  const withEmoji = "abc\uD83D\uDE80def";
+  const clipped = clipCharsSafe(withEmoji, 4);
+  assert.equal(clipped.truncated, true);
+  assert.equal(clipped.text, "abc\n…");
+
+  // Long CJK assistant message (> 6000 UTF-8 bytes, < 64k chars) stays intact.
+  const cjkLong = "中".repeat(3000); // 9000 UTF-8 bytes
+  const conv = toConvEvent({
+    id: "a1",
+    session: S,
+    ts: 3000,
+    kind: "assistant_message",
+    text: cjkLong,
+  });
+  assert.ok(conv && conv.kind === "assistant_message");
+  assert.equal(conv.text.length, 3000);
+  assert.equal(conv.truncated, undefined);
 });

@@ -875,16 +875,75 @@ export async function readOmpLocalConfig(homeDir = homedir()): Promise<{
 const LOCAL_CONFIGURED_CACHE_MS = 15_000;
 const localConfiguredCache = new Map<
   string,
-  { at: number; value: { models: AgentModelOption[]; thinkingByHarness: Record<string, string> } }
+  {
+    at: number;
+    value: {
+      models: AgentModelOption[];
+      thinkingByHarness: Record<string, string>;
+      claudeCapabilities: Record<string, string[]>;
+    };
+  }
 >();
 
 export function readLocalConfiguredModels(homeDir = homedir()): AgentModelOption[] {
   return readLocalConfiguredDetails(homeDir).models;
 }
 
+function parseClaudeModelCapabilities(
+  raw: unknown,
+  fallbackModels: readonly unknown[] = [],
+): Record<string, string[]> {
+  if (typeof raw !== "string" || !raw.trim()) return {};
+  const map: Record<string, string[]> = {};
+  const parseFlags = (flagStr: string): string[] | null => {
+    const flags = flagStr
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (!flags.length) return null;
+    if (flags.includes("effort") || flags.includes("xhigh_effort") || flags.includes("max_effort")) {
+      const levels = ["low", "medium", "high"];
+      if (flags.includes("xhigh_effort")) levels.push("xhigh");
+      if (flags.includes("max_effort")) levels.push("max");
+      return levels;
+    }
+    return null;
+  };
+  for (const part of raw.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq > 0) {
+      const modelId = stripModelEffortSuffix(trimmed.slice(0, eq).trim())
+        .replace(/\[(?:\d+(?:\.\d+)?[kmg])\]$/i, "")
+        .toLowerCase();
+      const levels = parseFlags(trimmed.slice(eq + 1));
+      if (modelId && levels) {
+        map[modelId] = levels;
+      }
+      continue;
+    }
+    // Bare flag list (`effort,xhigh_effort,max_effort`) applies to the configured Claude model(s).
+    const bareLevels = parseFlags(trimmed);
+    if (bareLevels) {
+      for (const fm of fallbackModels) {
+        if (typeof fm !== "string" || !fm.trim()) continue;
+        const modelId = stripModelEffortSuffix(fm.trim())
+          .replace(/\[(?:\d+(?:\.\d+)?[kmg])\]$/i, "")
+          .toLowerCase();
+        if (modelId && !map[modelId]) {
+          map[modelId] = [...bareLevels];
+        }
+      }
+    }
+  }
+  return map;
+}
+
 function readLocalConfiguredDetails(homeDir = homedir()): {
   models: AgentModelOption[];
   thinkingByHarness: Record<string, string>;
+  claudeCapabilities: Record<string, string[]>;
 } {
   const cacheKey = resolve(homeDir);
   const cached = localConfiguredCache.get(cacheKey);
@@ -893,12 +952,17 @@ function readLocalConfiguredDetails(homeDir = homedir()): {
   }
   const out: AgentModelOption[] = [];
   const thinkingByHarness: Record<string, string> = {};
+  let claudeCapabilities: Record<string, string[]> = {};
 
   const claudeSettings = join(homeDir, ".claude", "settings.json");
   if (existsSync(claudeSettings)) {
     try {
       const json = JSON.parse(readFileSync(claudeSettings, "utf8")) as Record<string, unknown>;
       const env = (json.env && typeof json.env === "object" ? json.env : {}) as Record<string, unknown>;
+      claudeCapabilities = parseClaudeModelCapabilities(env.CLAUDE_CODE_MODEL_CAPABILITIES, [
+        json.model,
+        env.ANTHROPIC_MODEL,
+      ]);
       if (typeof json.effortLevel === "string" && json.effortLevel.trim()) {
         thinkingByHarness.claude = json.effortLevel.trim().toLowerCase();
       }
@@ -913,7 +977,15 @@ function readLocalConfiguredDetails(homeDir = homedir()): {
         if (typeof v !== "string") continue;
         const id = v.trim();
         if (id && !/^sk-|^https?:\/\//i.test(id)) {
-          out.push({ id, label: id, provider: "claude", source: "catalog" });
+          const capKey = stripModelEffortSuffix(id).replace(/\[(?:\d+(?:\.\d+)?[kmg])\]$/i, "").toLowerCase();
+          const capLevels = claudeCapabilities[capKey];
+          out.push({
+            id,
+            label: id,
+            provider: "claude",
+            ...(capLevels?.length ? { reasoning: true, thinkingLevels: capLevels } : {}),
+            source: "catalog",
+          });
         }
       }
     } catch {
@@ -1018,7 +1090,7 @@ function readLocalConfiguredDetails(homeDir = homedir()): {
     }
   }
 
-  const value = { models: out, thinkingByHarness };
+  const value = { models: out, thinkingByHarness, claudeCapabilities };
   localConfiguredCache.set(cacheKey, { at: Date.now(), value });
   return value;
 }
@@ -1604,7 +1676,39 @@ export async function getAgentModels(
     },
     finalModel,
   );
-  const thinkingLevels = resolvedThinkingLevels.length > 0 ? resolvedThinkingLevels : undefined;
+  // Apply declared CLAUDE_CODE_MODEL_CAPABILITIES and never clamp away an explicit live effort level.
+  const canonicalOrder = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"];
+  const sortThinkingLevels = (levels: string[]) =>
+    levels.sort((a, b) => {
+      const ia = canonicalOrder.indexOf(a);
+      const ib = canonicalOrder.indexOf(b);
+      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+    });
+  let mergedThinkingLevels = [...resolvedThinkingLevels];
+  if (hNorm === "claude" && finalModel) {
+    const capKey = stripModelEffortSuffix(finalModel).replace(/\[(?:\d+(?:\.\d+)?[kmg])\]$/i, "").toLowerCase();
+    const declared = localCfg.claudeCapabilities[capKey];
+    if (declared?.length) {
+      for (const lvl of declared) {
+        if (!mergedThinkingLevels.includes(lvl)) mergedThinkingLevels.push(lvl);
+      }
+      sortThinkingLevels(mergedThinkingLevels);
+    }
+  }
+  const explicitLiveThinking =
+    opts.currentThinkingOverride?.trim().toLowerCase() ||
+    liveSession.currentThinking?.trim().toLowerCase() ||
+    undefined;
+  if (
+    explicitLiveThinking &&
+    mergedThinkingLevels.length > 0 &&
+    !mergedThinkingLevels.includes(explicitLiveThinking) &&
+    /^(?:off|minimal|low|medium|high|xhigh|max|auto)$/.test(explicitLiveThinking)
+  ) {
+    mergedThinkingLevels.push(explicitLiveThinking);
+    sortThinkingLevels(mergedThinkingLevels);
+  }
+  const thinkingLevels = mergedThinkingLevels.length > 0 ? mergedThinkingLevels : undefined;
   currentThinking = thinkingLevels ? clampThinkingLevel(thinkingLevels, currentThinking) : undefined;
 
   return {

@@ -4,6 +4,13 @@ import { PocketButton, PocketCheckbox, PocketInput, PocketModal, useToast } from
 import { native, type CookieImportResult, type CookieSource } from "../lib/native";
 import { useClientConfig } from "../lib/config";
 import { logger } from "../lib/log";
+import { rpcCall } from "../lib/relay";
+
+export interface CookieCdpTarget {
+  hostId: string;
+  spaceId: string;
+  onImported?: (count: number, sourceLabel: string) => void;
+}
 
 /** One sentence per import warning, each saying what to do next. */
 export function describeImport(r: CookieImportResult, from: string): { summary: string; notes: string[] } {
@@ -35,7 +42,17 @@ function matchesHost(domain: string, host: string): boolean {
 
 type Domain = { domain: string; count: number };
 
-export function CookieImportDialog({ open, onOpenChange, currentHost }: { open: boolean; onOpenChange: (v: boolean) => void; currentHost?: string }) {
+export function CookieImportDialog({
+  open,
+  onOpenChange,
+  currentHost,
+  cdpTarget,
+}: {
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+  currentHost?: string;
+  cdpTarget?: CookieCdpTarget;
+}) {
   const toast = useToast();
   const supported = native.cookieImportSupported();
   const [sources, setSources] = useState<CookieSource[] | null>(null);
@@ -108,19 +125,46 @@ export function CookieImportDialog({ open, onOpenChange, currentHost }: { open: 
       return next;
     });
 
+  const deliverCookies = async (
+    s: CookieSource,
+    targetDomains: string[],
+    withSession: boolean,
+  ): Promise<CookieImportResult> => {
+    if (!cdpTarget) {
+      return native.importCookies({ sourceId: s.id, domains: targetDomains, includeSession: withSession });
+    }
+    const res = await native.injectCookiesToLocalCdpSpace({
+      sourceId: s.id,
+      domains: targetDomains,
+      includeSession: withSession,
+      spaceId: cdpTarget.spaceId,
+      sourceLabel: s.label,
+    });
+    if (res.imported > 0) {
+      void rpcCall(
+        cdpTarget.hostId,
+        "browser.act",
+        { op: "reload", actor: "user", spaceId: cdpTarget.spaceId },
+        10_000,
+      ).catch(() => {});
+      cdpTarget.onImported?.(res.imported, s.label);
+    }
+    return res;
+  };
+
   const run = async (all: boolean) => {
     if (!source) return;
-    const list = all ? (domains ?? []).map((d) => d.domain) : [...picked];
+    const list = all ? (cdpTarget ? ["*"] : (domains ?? []).map((d) => d.domain)) : [...picked];
     if (!list.length) return;
     setBusy(true);
     setError(null);
     setResult(null);
     try {
-      const r = await native.importCookies({ sourceId: source.id, domains: list.map(bare), includeSession });
+      const r = await deliverCookies(source, list.map((d) => (d === "*" ? "*" : bare(d))), includeSession);
       const d = describeImport(r, source.label);
       setResult(d);
       toast(d.summary);
-      logger.info("cookie", `imported ${r.imported}, skipped ${r.skipped}, sites ${r.domains.length} from ${source.browser}`);
+      logger.info("cookie", `imported ${r.imported}, skipped ${r.skipped}, sites ${r.domains.length} from ${source.browser}${cdpTarget ? " (cdp)" : ""}`);
     } catch (e) {
       const msg = (e as Error).message;
       setError(msg);
@@ -137,11 +181,11 @@ export function CookieImportDialog({ open, onOpenChange, currentHost }: { open: 
     setError(null);
     setResult(null);
     try {
-      const r = await native.importCookies({ sourceId: s.id, domains: [bare(currentHost)], includeSession: true });
+      const r = await deliverCookies(s, [bare(currentHost)], true);
       const d = describeImport(r, s.label);
       setResult(d);
       toast(d.summary);
-      logger.info("cookie", `quick imported ${r.imported}, skipped ${r.skipped} for ${currentHost} from ${s.browser}`);
+      logger.info("cookie", `quick imported ${r.imported}, skipped ${r.skipped} for ${currentHost} from ${s.browser}${cdpTarget ? " (cdp)" : ""}`);
     } catch (e) {
       const msg = (e as Error).message;
       setError(msg);
@@ -154,7 +198,17 @@ export function CookieImportDialog({ open, onOpenChange, currentHost }: { open: 
   const total = domains?.length ?? 0;
 
   return (
-    <PocketModal open={open} onOpenChange={onOpenChange} title="导入浏览器数据" subtitle="把其他浏览器里某些网站的登录带进内置浏览器" width={540}>
+    <PocketModal
+      open={open}
+      onOpenChange={onOpenChange}
+      title={cdpTarget ? "导入本机浏览器登录态" : "导入浏览器数据"}
+      subtitle={
+        cdpTarget
+          ? "将本机 Chrome / Edge / Arc 等浏览器的网站 Cookie 注入当前 AI 浏览器空间"
+          : "把其他浏览器里某些网站的登录带进内置浏览器"
+      }
+      width={540}
+    >
       <div className="stack" style={{ gap: 12 }}>
         <div className="inline-alert soft">
           <ShieldCheck size={16} />
@@ -319,27 +373,30 @@ export function CookieImportButton({
   size = "sm",
   compact = false,
   currentHost,
+  cdpTarget,
 }: {
   size?: "sm" | "md";
   compact?: boolean;
   currentHost?: string;
+  cdpTarget?: CookieCdpTarget;
 }) {
   const [open, setOpen] = useState(false);
   const mode = useClientConfig().browser.cookieImport;
   if (mode === "off") return null;
+  const label = cdpTarget ? "导入 Chrome / 本机浏览器登录态" : "导入其他浏览器 Cookie";
   return (
     <>
       <PocketButton
         size={size}
         variant="soft"
-        aria-label={compact ? "导入其他浏览器 Cookie" : undefined}
-        title={compact ? "导入其他浏览器 Cookie" : undefined}
+        aria-label={compact ? label : undefined}
+        title={compact ? label : undefined}
         onClick={() => setOpen(true)}
       >
         <Cookie size={14} />
-        {compact ? null : <span>导入浏览器数据…</span>}
+        {compact ? null : <span>{cdpTarget ? "导入登录态…" : "导入浏览器数据…"}</span>}
       </PocketButton>
-      <CookieImportDialog open={open} onOpenChange={setOpen} currentHost={currentHost} />
+      <CookieImportDialog open={open} onOpenChange={setOpen} currentHost={currentHost} cdpTarget={cdpTarget} />
     </>
   );
 }

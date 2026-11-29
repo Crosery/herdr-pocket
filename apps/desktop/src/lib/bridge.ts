@@ -1464,6 +1464,11 @@ export function browserClose(id: string): Promise<void> {
   return isTauri() ? call<void>("browser_close", { id }).catch(() => {}) : Promise.resolve();
 }
 
+/** Captures a compact JPEG data-URL thumbnail (`data:image/jpeg;base64,...`) of an open native WebView panel. */
+export function browserSnapshot(id: string): Promise<string | null> {
+  return isTauri() ? call<string | null>("browser_snapshot", { id }).catch(() => null) : Promise.resolve(null);
+}
+
 export function onBrowserEvent(cb: (e: BrowserEvent) => void): () => void {
   return listenTauri<BrowserEvent>("browser://event", cb);
 }
@@ -1657,6 +1662,44 @@ export async function importCookies(req: CookieImportRequest | { file: true }): 
   if (r.expired) warnings.push({ code: "expired", count: r.expired });
   if (r.failed) warnings.push({ code: "other", count: r.failed });
   return { imported: r.imported, skipped: r.expired + r.session + r.appBound + r.failed, domains, warnings, note: r.note };
+}
+
+export interface CdpCookieInjectRequest extends CookieImportRequest {
+  spaceId: string;
+  sourceLabel?: string;
+}
+
+/**
+ * Injects browser cookies strictly from Rust directly into a local AI Chromium space over
+ * the authenticated `127.0.0.1` loopback hostd bridge. Plaintext cookie values never enter JS.
+ */
+export async function injectCookiesToLocalCdpSpace(
+  req: CdpCookieInjectRequest,
+): Promise<CookieImportResult> {
+  const { browser, profile } = splitSource(req.sourceId);
+  const domains = (req.domains ?? []).map((d) => d.trim()).filter(Boolean);
+  if (!domains.length) throw new Error("请先选择至少一个网站");
+  if (!req.spaceId?.trim()) throw new Error("缺少目标浏览器空间 ID");
+  const r = await call<RawImportResult>("cookie_inject_cdp", {
+    browser,
+    profile,
+    domains,
+    includeSession: req.includeSession ?? true,
+    spaceId: req.spaceId.trim(),
+    sourceLabel: req.sourceLabel?.trim() || undefined,
+  });
+  const warnings: CookieImportResult["warnings"] = [];
+  if (r.appBound) warnings.push({ code: "app_bound", count: r.appBound });
+  if (r.session) warnings.push({ code: "session", count: r.session });
+  if (r.expired) warnings.push({ code: "expired", count: r.expired });
+  if (r.failed) warnings.push({ code: "other", count: r.failed });
+  return {
+    imported: r.imported,
+    skipped: r.expired + r.session + r.appBound + r.failed,
+    domains,
+    warnings,
+    note: r.note,
+  };
 }
 
 // Xiaoyang wake hotkey & live call HUD ---------------------------------------------------------------

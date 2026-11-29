@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ChevronLeft, ChevronRight, Folder, Play, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, FileText, Folder, Image as ImageIcon, Play, X } from "lucide-react";
 import { overlayStore } from "../components/PocketUI";
 import { PocketAudioPlayer, PocketVideoPlayer } from "./PocketMediaPlayer";
 import {
@@ -174,8 +174,12 @@ export function DropRail({
           const isVisual = (item.kind === "image" || item.kind === "video") && Boolean(item.previewUrl);
           const badge = item.isDir ? "" : kindBadge(item.name);
           const placeholderNo = extractAttachmentPlaceholderNumber(item.placeholder);
-          const metaBase = item.isDir ? "文件夹" : [KIND_TEXT_ZH[item.kind], formatDropBytes(item.size)].filter(Boolean).join(" · ");
-          const meta = placeholderNo ? `#${placeholderNo} · ${metaBase}` : metaBase;
+          const canOpen = Boolean((item.hostRef && !item.isDir && onOpenFile) || item.file);
+          const metaParts = [
+            placeholderNo ? `#${placeholderNo}` : "",
+            item.isDir ? "文件夹" : formatDropBytes(item.size) || KIND_TEXT_ZH[item.kind],
+          ].filter(Boolean);
+          const meta = metaParts.join(" · ");
           const openItem = () => {
             if (item.hostRef && !item.isDir && onOpenFile) {
               onOpenFile(item);
@@ -183,12 +187,13 @@ export function DropRail({
             }
             if (item.file) setOpenId(item.id);
           };
-          return (
-            <div key={item.id} className="hp-drop-item">
-              {isVisual ? (
+          if (isVisual) {
+            return (
+              <div key={item.id} className="hp-drop-item is-visual">
                 <button
                   type="button"
                   className="hp-drop-thumb"
+                  disabled={!canOpen}
                   title={item.placeholder ? `${item.placeholder} · ${item.hostRef || item.name}` : item.hostRef || item.name}
                   aria-label={`预览 ${item.name}`}
                   onClick={openItem}
@@ -200,7 +205,7 @@ export function DropRail({
                   )}
                   {placeholderNo ? (
                     <span className="hp-drop-index num" aria-hidden="true">
-                      #{placeholderNo}
+                      图片 #{placeholderNo}
                     </span>
                   ) : null}
                   {item.kind === "video" ? (
@@ -209,30 +214,57 @@ export function DropRail({
                     </span>
                   ) : null}
                 </button>
-              ) : (
                 <button
                   type="button"
-                  className="hp-drop-doc"
-                  title={item.hostRef || item.name}
-                  aria-label={item.hostRef && !item.isDir ? `打开 ${item.name}` : `预览 ${item.name}`}
-                  onClick={openItem}
+                  className="hp-drop-remove"
+                  aria-label={`移除 ${item.name}`}
+                  title="移除附件"
+                  onClick={() => onRemove(item.id)}
                 >
-                  <span className="hp-drop-glyph" aria-hidden="true">
-                    {badge ? <span className="hp-drop-badge">{badge}</span> : <Folder size={16} />}
-                  </span>
-                  <span className="hp-drop-lines">
-                    <span className="hp-drop-name">{item.name}</span>
-                    <span className="hp-drop-meta num">{meta}</span>
-                  </span>
+                  <X size={10} strokeWidth={2.5} />
                 </button>
-              )}
+              </div>
+            );
+          }
+          // Non-visual files & restored image references adopt the soft-pink capsule pill style
+          // matching ComposerSlashChip (`/btw · 旁路 ×`).
+          const isImageRef = item.kind === "image";
+          return (
+            <div
+              key={item.id}
+              className={`hp-drop-pill${isImageRef ? " is-image" : " is-file"}`}
+              data-kind={isImageRef ? "image" : "file"}
+            >
               <button
                 type="button"
-                className="hp-drop-remove"
+                className="hp-drop-pill-main"
+                disabled={!canOpen}
+                title={item.hostRef || item.name}
+                aria-label={canOpen ? (item.hostRef && !item.isDir ? `打开 ${item.name}` : `预览 ${item.name}`) : item.name}
+                onClick={openItem}
+              >
+                <span className="hp-drop-pill-ic" aria-hidden="true">
+                  {item.isDir ? (
+                    <Folder size={13} />
+                  ) : isImageRef ? (
+                    <ImageIcon size={13} />
+                  ) : badge ? (
+                    <span className="hp-drop-pill-ext">{badge}</span>
+                  ) : (
+                    <FileText size={13} />
+                  )}
+                </span>
+                <span className="hp-drop-pill-name truncate">{item.name}</span>
+                {meta ? <span className="hp-drop-pill-meta num">· {meta}</span> : null}
+              </button>
+              <button
+                type="button"
+                className="hp-drop-pill-x"
                 aria-label={`移除 ${item.name}`}
+                title="移除附件"
                 onClick={() => onRemove(item.id)}
               >
-                <X size={10} strokeWidth={2.5} />
+                <X size={11} />
               </button>
             </div>
           );

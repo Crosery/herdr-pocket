@@ -257,6 +257,10 @@ export class Host {
   private dismissedDefaultHomeSpace = false;
   /** Optimistic current model / thinking overrides per agent after `agent.setModel`. */
   private modelOverrides = new Map<string, { model?: string; thinking?: string; setAt?: number }>();
+  /** Bounded per-agent dedup sets for `terminal.input` `inputId` retries. */
+  private recentTerminalInputIds = new Map<string, Set<string>>();
+  /** Highest applied `resizeSeq` per agent so out-of-order resizes never overwrite newer sizes. */
+  private lastTerminalResizeSeq = new Map<string, number>();
   /**
    * Sources that did not answer are looked for again this often. After a reboot or a login the
    * daemon can start before the herdr app or Uniflo; without this it would never read
@@ -726,6 +730,7 @@ export class Host {
     const hints = new Map<string, string>();
     const created = new Map<string, number>();
     const statusMsgs = new Map<string, string>();
+    const argvByAgent = new Map<string, string[]>();
     const live = new Set<number>();
     const agents: Agent[] = [];
     const appTerms = this.names?.terminals;
@@ -752,8 +757,12 @@ export class Host {
       if (t.created_ms) created.set(a.key, t.created_ms);
       if (t.status?.msg?.trim()) statusMsgs.set(a.key, t.status.msg.trim());
       if (pid) live.add(pid);
-      const hint = a.isShell ? undefined : this.sessionHints.key(harnessId(a.harness), t.foreground?.argv, pid);
+      const argv = t.foreground?.argv;
+      const hint = a.isShell ? undefined : this.sessionHints.key(harnessId(a.harness), argv, pid);
       if (hint) hints.set(a.key, hint);
+      if (!a.isShell && Array.isArray(argv) && argv.length > 1) {
+        argvByAgent.set(a.key, argv);
+      }
       agents.push(a);
     }
     this.sessionHints.prune(live);
@@ -768,7 +777,28 @@ export class Host {
       }
       agents.push(HerdrAdapter.toAgent(info, id, herdrLabels));
     }
-    const unifloEnriched = this.uniflo.enrich(agents, pids, hints, created, statusMsgs);
+    const unifloEnriched = this.uniflo.enrich(agents, pids, hints, created, statusMsgs).map((a) => {
+      // Startup argv `--model` is lowest-precedence fallback: only fill when Uniflo did not report a model.
+      if (a.model || a.isShell) return a;
+      const argv = argvByAgent.get(a.key);
+      if (!argv) return a;
+      const allowShortM = /^(?:codex|gemini|claude|claude-code)$/i.test(a.harness ?? "");
+      for (let i = 1; i < argv.length; i += 1) {
+        const arg = argv[i]!;
+        if (arg === "--model" || (allowShortM && arg === "-m")) {
+          const next = argv[i + 1]?.trim();
+          if (next && !next.startsWith("-")) {
+            return { ...a, model: next };
+          }
+        } else if (arg.startsWith("--model=")) {
+          const val = arg.slice("--model=".length).trim();
+          if (val) {
+            return { ...a, model: val };
+          }
+        }
+      }
+      return a;
+    });
     if (
       this.subscreenByAgent.size ||
       this.falseReviewBlockedByAgent.size ||
@@ -1066,15 +1096,33 @@ export class Host {
       this.sessionRestorer.observe(this.hc.terminals, this.agents);
     }
     if (this.modelOverrides.size) {
+      const nowMs = Date.now();
+      const MODEL_OVERRIDE_TTL_MS = 90_000;
+      const MODEL_OVERRIDE_HARD_TTL_MS = 600_000;
       const byKey = new Map(this.agents.map((a) => [a.key, a] as const));
+      const normModel = (m?: string) =>
+        (m ?? "")
+          .trim()
+          .toLowerCase()
+          .replace(/\[(?:\d+(?:\.\d+)?[kmg])\]$/i, "");
       for (const [k, ov] of this.modelOverrides.entries()) {
         const liveAgent = byKey.get(k);
         if (!liveAgent) {
           this.modelOverrides.delete(k);
           continue;
         }
-        // Expire optimistic model override once Uniflo observes a newer authoritative turn after `setAt`.
-        if (ov.setAt && liveAgent.updatedAt > ov.setAt + 2500 && liveAgent.model && ov.model && liveAgent.model !== ov.model) {
+        const unifloObservedNewer = Boolean(ov.setAt && liveAgent.updatedAt > ov.setAt + 2500);
+        const expiredAfterSourceUpdate = Boolean(unifloObservedNewer && ov.setAt && nowMs - ov.setAt > MODEL_OVERRIDE_TTL_MS);
+        const expiredHard = Boolean(ov.setAt && nowMs - ov.setAt > MODEL_OVERRIDE_HARD_TTL_MS);
+        const liveNorm = normModel(liveAgent.model);
+        const ovNorm = normModel(ov.model);
+        const modelDiverged = Boolean(liveNorm && ovNorm && liveNorm !== ovNorm && !liveNorm.endsWith(`/${ovNorm}`) && !ovNorm.endsWith(`/${liveNorm}`));
+        const thinkingDiverged = Boolean(
+          liveAgent.thinkingLevel &&
+            ov.thinking &&
+            liveAgent.thinkingLevel.trim().toLowerCase() !== ov.thinking.trim().toLowerCase(),
+        );
+        if (expiredHard || expiredAfterSourceUpdate || (unifloObservedNewer && (modelDiverged || thinkingDiverged))) {
           this.modelOverrides.delete(k);
         }
       }
@@ -2156,36 +2204,41 @@ export class Host {
       return { ok: true as const };
     },
     "terminal.input": async (p) => {
+      const t0 = Date.now();
       this.writable();
       const a = this.resolve(p.agent);
       if (typeof p.data !== "string" || !p.data || p.data.length > 262_144) throw new RpcFailure("bad_request", "data is required");
-      if (a.source === "hc" || (a.source === "herdr" && this.hc.terminals.has(a.localId))) {
-        let screenCmd = "";
-        if (!p.auto && /[\r\n]/.test(p.data)) {
-          try {
-            const snap = await this.hc.read(a.localId, 8);
-            const lines = (snap?.text ?? "").split("\n");
-            let lastNonEmpty = "";
-            for (let i = lines.length - 1; i >= 0; i -= 1) {
-              const l = lines[i]?.trimEnd() ?? "";
-              if (l.trim()) {
-                lastNonEmpty = l;
-                break;
-              }
-            }
-            if (lastNonEmpty && /^(?:.*(?:→|❯|➜|λ)\s+|\(?[^)]+\)?\s+[^$%#>\r\n]*[$%#>]\s+|[^$%#>\r\n]{1,64}[$%#>]\s+)/u.test(lastNonEmpty)) {
-              screenCmd = extractCommandFromTerminalScreenLine(lastNonEmpty);
-            }
-          } catch {
-            // ignore transient snapshot error before typing
-          }
+      if (typeof p.inputId === "string" && p.inputId) {
+        let seen = this.recentTerminalInputIds.get(a.key);
+        if (!seen) {
+          seen = new Set();
+          this.recentTerminalInputIds.set(a.key, seen);
         }
+        if (seen.has(p.inputId)) {
+          return { ok: true as const };
+        }
+        seen.add(p.inputId);
+        if (seen.size > 256) {
+          const oldest = seen.values().next().value;
+          if (oldest !== undefined) seen.delete(oldest);
+        }
+      }
+      if (a.source === "hc" || (a.source === "herdr" && this.hc.terminals.has(a.localId))) {
+        const ptyStart = Date.now();
         await this.hc.input(a.localId, p.data, Boolean(p.auto));
+        const ptyMs = Date.now() - ptyStart;
+        const totalMs = Date.now() - t0;
+        if (totalMs >= 250) {
+          this.note("warn", "perf.input", `slow terminal.input ${a.localId} (${totalMs}ms)`, {
+            agent: a.localId,
+            bytes: p.data.length,
+            auto: Boolean(p.auto),
+            ptyMs,
+            totalMs,
+          });
+        }
         if (!p.auto) {
           this.portal.observeTerminalInput(a, p.data);
-          if (screenCmd) {
-            this.portal.observeSubmittedCommand(a, screenCmd, "terminal_input");
-          }
           if (this.activeInteractionByAgent.has(a.key) || this.liveQuestionToolByAgent.has(a.key)) {
             this.scheduleInteractionRescan();
           }
@@ -2205,6 +2258,13 @@ export class Host {
       const rows = Number(p.rows);
       if (!Number.isFinite(cols) || !Number.isFinite(rows) || cols < 10 || cols > 500 || rows < 2 || rows > 200) {
         throw new RpcFailure("bad_request", "cols and rows must be valid terminal dimensions");
+      }
+      if (typeof p.resizeSeq === "number" && Number.isFinite(p.resizeSeq)) {
+        const prevSeq = this.lastTerminalResizeSeq.get(a.key) ?? 0;
+        if (p.resizeSeq <= prevSeq) {
+          return { ok: true as const };
+        }
+        this.lastTerminalResizeSeq.set(a.key, p.resizeSeq);
       }
       if (a.source === "hc" || (a.source === "herdr" && this.hc.terminals.has(a.localId))) {
         const display = p.display && typeof p.display === "object" ? p.display : undefined;
@@ -3189,6 +3249,11 @@ export class Host {
     },
     "browser.act": async (p, from) => {
       this.writable();
+      if (p?.op === "import_cookies") {
+        // Security invariant: decrypted browser cookies must never traverse WebSocket/relay RPC;
+        // they are injected exclusively over the local loopback hostd-browser bridge by the desktop Rust process.
+        throw new RpcFailure("forbidden", "Cookie 导入仅限本机桌面端受信任回环注入，禁止通过中继传输");
+      }
       const caller = this.devices.get(from);
       // Only an authenticated viewer device may perform user-privileged browser actions (`actor: "user"`).
       const safeParams = caller?.kind === "viewer" ? p : { ...p, actor: "agent" as const };

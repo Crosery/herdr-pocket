@@ -8,7 +8,7 @@ import {
   WEBRTC_PORTAL_CHANNEL,
   WEBRTC_PUT_CHANNEL,
   WEBRTC_RPC_CHANNEL,
-  WEBRTC_STUN_URLS,
+  selectWebRtcStunUrls,
   decodeBinaryPortalStreamFrame,
   jsChaCha20Poly1305,
   utf8Decode,
@@ -106,6 +106,32 @@ interface Pending {
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  startedAt: number;
+  method: RpcMethod;
+}
+
+const HEALTH_PROBE_RPC_METHODS = new Set<RpcMethod>(["terminal.input", "terminal.resize", "agent.seen"]);
+
+function maskCandidateAddress(raw: string): string {
+  const h = raw.trim();
+  if (
+    !h ||
+    h === "?" ||
+    h === "127.0.0.1" ||
+    h === "::1" ||
+    h.startsWith("10.") ||
+    h.startsWith("192.168.") ||
+    /^172\.(?:1[6-9]|2\d|3[01])\./.test(h) ||
+    /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h) ||
+    /^198\.18\./.test(h) ||
+    h.endsWith(".local")
+  ) {
+    return h;
+  }
+  const v4 = /^(\d+\.\d+)\.\d+\.\d+$/.exec(h);
+  if (v4) return `${v4[1]}.x.x`;
+  if (h.includes(":")) return `${h.split(":").slice(0, 2).join(":")}:xxxx`;
+  return h;
 }
 
 interface PartialRpcChunk {
@@ -135,6 +161,9 @@ const PONG_DRAIN_GRACE_MS = 250;
 const MISSED_PONG_LIMIT = 2;
 const TIMEOUT_EVICT_LIMIT = 2;
 const WEBRTC_CONGESTED_BYTES = 64 * 1024;
+const WEBRTC_INTERACTIVE_CONGESTED_BYTES = 32 * 1024;
+const WEBRTC_SLOW_RPC_MS = 1_500;
+const WEBRTC_SLOW_DECAY_MS = 30_000;
 const PUT_OPEN_TIMEOUT_MS = 8_000;
 const PUT_IDLE_TIMEOUT_MS = 20_000;
 const RPC_MAX_UTF8_BYTES = 44 * 1024;
@@ -363,16 +392,15 @@ function dialCandidate(
   });
 }
 
-async function dialWebRtc(
+async function dialWebRtcOnce(
   to: string,
   signalWebRtc: WebRtcSignaler,
-  timeoutMs = DIAL_WEBRTC_MS,
-): Promise<WebRtcDialWinner> {
-  if (typeof RTCPeerConnection === "undefined") {
-    throw new DirectError("unsupported", "当前环境不支持 WebRTC P2P");
-  }
+  stunUrls: readonly string[],
+  stunPool: "cn" | "global",
+  timeoutMs: number,
+): Promise<{ winner: WebRtcDialWinner; seenSrflx: boolean }> {
   const pc = new RTCPeerConnection({
-    iceServers: WEBRTC_STUN_URLS.map((urls) => ({ urls })),
+    iceServers: stunUrls.map((urls) => ({ urls })),
   });
   const dc = pc.createDataChannel(WEBRTC_RPC_CHANNEL, { ordered: true });
   dc.binaryType = "arraybuffer";
@@ -383,6 +411,7 @@ async function dialWebRtc(
   portalDc.binaryType = "arraybuffer";
 
   const gathered: string[] = [];
+  let seenSrflx = false;
   let settled = false;
   let overallTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -411,12 +440,12 @@ async function dialWebRtc(
     }
   };
 
-  return await new Promise<WebRtcDialWinner>((resolve, reject) => {
+  return await new Promise<{ winner: WebRtcDialWinner; seenSrflx: boolean }>((resolve, reject) => {
     const fail = (err: DirectError) => {
       if (settled) return;
       settled = true;
       cleanupFailed();
-      reject(err);
+      reject(Object.assign(err, { seenSrflx }));
     };
 
     overallTimer = setTimeout(() => {
@@ -441,7 +470,7 @@ async function dialWebRtc(
           }
           dc.onopen = dc.onmessage = dc.onclose = dc.onerror = null;
           pc.onicecandidate = pc.onicegatheringstatechange = pc.onconnectionstatechange = null;
-          resolve({ kind: "webrtc", pc, dc, portalDc, peerId: "" });
+          resolve({ winner: { kind: "webrtc", pc, dc, portalDc, peerId: "" }, seenSrflx });
         }
       } catch {
         // ignore non-welcome
@@ -464,7 +493,6 @@ async function dialWebRtc(
         const gatherDone = new Promise<void>((r) => {
           resolveGather = r;
         });
-        let seenSrflx = false;
 
         pc.onicecandidate = (ev) => {
           if (!ev.candidate) {
@@ -498,7 +526,7 @@ async function dialWebRtc(
 
         const baseSdp = pc.localDescription?.sdp ?? offer.sdp ?? "";
         const sdp = mergeWebRtcCandidates(baseSdp, gathered);
-        const answer = await signalWebRtc({ type: "offer", sdp });
+        const answer = await signalWebRtc({ type: "offer", sdp, stunPool });
         if (settled) return;
         await pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
       } catch (err) {
@@ -513,6 +541,41 @@ async function dialWebRtc(
       }
     })();
   });
+}
+
+async function dialWebRtc(
+  to: string,
+  signalWebRtc: WebRtcSignaler,
+  timeoutMs = DIAL_WEBRTC_MS,
+): Promise<WebRtcDialWinner> {
+  if (typeof RTCPeerConnection === "undefined") {
+    throw new DirectError("unsupported", "当前环境不支持 WebRTC P2P");
+  }
+  // Never mix overseas STUN (e.g. Cloudflare) with CN STUN on the same RTCPeerConnection UDP socket:
+  // under Clash TUN full-cone NAT, hitting an overseas STUN server pins the entire local UDP socket
+  // to an overseas proxy node, hijacking all China-to-China WebRTC packets through that proxy.
+  const primaryStun = selectWebRtcStunUrls();
+  const primaryPool: "cn" | "global" = primaryStun.some((u) => u.includes("cloudflare") || u.includes("google"))
+    ? "global"
+    : "cn";
+  try {
+    const res = await dialWebRtcOnce(to, signalWebRtc, primaryStun, primaryPool, timeoutMs);
+    return res.winner;
+  } catch (err) {
+    const seenSrflx = Boolean((err as { seenSrflx?: boolean } | null)?.seenSrflx);
+    const code = err instanceof DirectError ? err.code : "offline";
+    if (seenSrflx || code === "unsupported" || code === "forbidden") {
+      throw err;
+    }
+    const fallbackPool: "cn" | "global" = primaryPool === "cn" ? "global" : "cn";
+    const fallbackStun = selectWebRtcStunUrls({ pool: fallbackPool });
+    if (fallbackStun.every((u, i) => u === primaryStun[i])) {
+      throw err;
+    }
+    logger.info("link.webrtc", `primary STUN (${primaryPool}) gathered no srflx for ${to}; retrying on fresh RTCPeerConnection with ${fallbackPool} STUN`);
+    const res = await dialWebRtcOnce(to, signalWebRtc, fallbackStun, fallbackPool, timeoutMs);
+    return res.winner;
+  }
 }
 
 function closeDialWinner(w: DialWinner): void {
@@ -565,15 +628,22 @@ export class DirectLink {
   private chunkSeq = 0;
   private pingTimer: ReturnType<typeof setInterval>;
   private initPingTimer: ReturnType<typeof setTimeout> | null = null;
+  private statsTimer: ReturnType<typeof setTimeout> | null = null;
   private pongTimer: ReturnType<typeof setTimeout> | null = null;
   private pongGraceTimer: ReturnType<typeof setTimeout> | null = null;
   private lastRxAt = Date.now();
   /** Last time a bidirectional response (`pong` or `rpc_result`) proved client -> host -> client works. */
   private lastBidirectionalRxAt = Date.now();
   private lastPingSentAt = 0;
+  private readonly openedAt = Date.now();
   private rttMs: number | null = null;
   private missedPongs = 0;
   private consecutiveTimeouts = 0;
+  private slowRpcCount = 0;
+  private lastSlowRpcAt = 0;
+  private evictedForStall = false;
+  private evictedAfterSleepGap = false;
+  private closing = false;
   private pongWaiters: Array<(rttMs: number | null) => void> = [];
   private rxChain: Promise<void> = Promise.resolve();
   private closed = false;
@@ -649,10 +719,28 @@ export class DirectLink {
       this.initPingTimer = null;
       this.sendPing();
     }, 60);
+    if (this.transportKind === "webrtc") {
+      this.statsTimer = setTimeout(() => {
+        this.statsTimer = null;
+        void this.logWebRtcStats("open");
+      }, 800);
+    }
   }
 
   getRttMs(): number | null {
     return this.rttMs;
+  }
+
+  get connectedDurationMs(): number {
+    return Date.now() - this.openedAt;
+  }
+
+  get wasEvictedForStall(): boolean {
+    return this.evictedForStall;
+  }
+
+  get wasSleepGap(): boolean {
+    return this.evictedAfterSleepGap;
   }
 
   getBufferedAmount(): number {
@@ -671,6 +759,70 @@ export class DirectLink {
       return true;
     }
     return false;
+  }
+
+  /**
+   * True when a WebRTC P2P link is degraded relative to the TCP relay (e.g. high RTT, SCTP buffer buildup,
+   * or recent multi-second RPC stalls), so interactive terminal keystrokes/resizes should route over the relay.
+   */
+  isDegradedForInteractive(relayRttMs?: number | null): boolean {
+    if (!this.open) return true;
+    if (this.transportKind !== "webrtc") return this.isCongested();
+    if (this.consecutiveTimeouts > 0) return true;
+    if (this.getBufferedAmount() > WEBRTC_INTERACTIVE_CONGESTED_BYTES) return true;
+    if (this.slowRpcCount > 0 && Date.now() - this.lastSlowRpcAt < WEBRTC_SLOW_DECAY_MS) {
+      return true;
+    }
+    if (this.rttMs !== null) {
+      const thresholdMs = Math.max(250, (relayRttMs && relayRttMs > 0 ? relayRttMs : 120) * 2.5);
+      if (this.rttMs > thresholdMs) return true;
+    }
+    return false;
+  }
+
+  private async logWebRtcStats(reason: string): Promise<void> {
+    const pc = this.pc;
+    if (!pc || typeof pc.getStats !== "function") return;
+    try {
+      const report = await pc.getStats();
+      let selectedPair: Record<string, unknown> | null = null;
+      const locals = new Map<string, Record<string, unknown>>();
+      const remotes = new Map<string, Record<string, unknown>>();
+      report.forEach((rawStat: unknown) => {
+        const s = rawStat as Record<string, unknown>;
+        if (s.type === "local-candidate" && typeof s.id === "string") locals.set(s.id, s);
+        else if (s.type === "remote-candidate" && typeof s.id === "string") remotes.set(s.id, s);
+        else if (s.type === "candidate-pair") {
+          if (s.nominated || s.selected) {
+            selectedPair = s;
+          } else if (!selectedPair && s.state === "succeeded") {
+            selectedPair = s;
+          }
+        }
+      });
+      if (!selectedPair) return;
+      const pair = selectedPair as Record<string, unknown>;
+      const loc = typeof pair.localCandidateId === "string" ? locals.get(pair.localCandidateId) : undefined;
+      const rem = typeof pair.remoteCandidateId === "string" ? remotes.get(pair.remoteCandidateId) : undefined;
+      const fmtCand = (c?: Record<string, unknown>) => {
+        if (!c) return "unknown";
+        const addr = maskCandidateAddress(String(c.address ?? c.ip ?? "?"));
+        const port = c.port !== undefined ? `:${c.port}` : "";
+        return `${String(c.candidateType ?? "?")} ${String(c.protocol ?? "udp")} ${addr}${port}`;
+      };
+      const rttSec = typeof pair.currentRoundTripTime === "number" ? pair.currentRoundTripTime : null;
+      const rttLabel = rttSec !== null ? `${Math.round(rttSec * 1000)}ms` : "n/a";
+      const sent = typeof pair.bytesSent === "number" ? pair.bytesSent : 0;
+      const recv = typeof pair.bytesReceived === "number" ? pair.bytesReceived : 0;
+      const reqSent = typeof pair.requestsSent === "number" ? pair.requestsSent : undefined;
+      const resRecv = typeof pair.responsesReceived === "number" ? pair.responsesReceived : undefined;
+      logger.info(
+        "link.webrtc",
+        `[${reason}] ${this.to} pair: ${fmtCand(loc)} -> ${fmtCand(rem)} (iceRtt=${rttLabel}, appRtt=${this.rttMs ?? "n/a"}ms, tx=${sent}B, rx=${recv}B${reqSent !== undefined ? `, stunReq=${reqSent}/${resRecv ?? 0}` : ""})`,
+      );
+    } catch {
+      // ignore stats errors on closed peer connections
+    }
   }
 
   pingNow(): void {
@@ -699,11 +851,28 @@ export class DirectLink {
   }
 
   get open(): boolean {
-    if (this.closed) return false;
+    if (this.closed || this.closing) return false;
     if (this.transportKind === "ws") {
       return this.ws?.readyState === WebSocket.OPEN;
     }
     return this.dc?.readyState === "open";
+  }
+
+  private evictForStall(reason: string): void {
+    if (this.closed || this.closing) return;
+    this.closing = true;
+    const rxGapMs = Date.now() - this.lastRxAt;
+    this.evictedAfterSleepGap = rxGapMs > 30_000;
+    this.evictedForStall = !this.evictedAfterSleepGap;
+    if (this.transportKind === "webrtc" && this.pc) {
+      const statsDone = Promise.race([
+        this.logWebRtcStats(reason),
+        new Promise<void>((resolve) => setTimeout(resolve, 300)),
+      ]);
+      void statsDone.finally(() => this.close());
+    } else {
+      this.close();
+    }
   }
 
   static async open(
@@ -1060,6 +1229,13 @@ export class DirectLink {
       if (!p) return;
       this.pending.delete(frame.id);
       clearTimeout(p.timer);
+      if (this.transportKind === "webrtc" && HEALTH_PROBE_RPC_METHODS.has(p.method)) {
+        const dur = now - p.startedAt;
+        if (dur >= WEBRTC_SLOW_RPC_MS) {
+          this.slowRpcCount += 1;
+          this.lastSlowRpcAt = now;
+        }
+      }
       if (frame.error) p.reject(new DirectError(frame.error.code, frame.error.message));
       else p.resolve(frame.result);
       return;
@@ -1105,7 +1281,7 @@ export class DirectLink {
             "link.direct",
             `direct pong timeout on ${this.displayAddr} (${Date.now() - this.lastBidirectionalRxAt}ms bidirectional idle, ${Date.now() - this.lastRxAt}ms rx idle)`,
           );
-          this.close();
+          this.evictForStall("pong-timeout");
         }, PONG_DRAIN_GRACE_MS);
       }, PONG_WAIT_MS);
     }
@@ -1322,10 +1498,13 @@ export class DirectLink {
       return Promise.reject(new DirectError("offline", "直连已断开", false));
     }
     const id = `d${++this.seq}`;
+    const startedAt = Date.now();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         this.consecutiveTimeouts += 1;
+        this.slowRpcCount += 1;
+        this.lastSlowRpcAt = Date.now();
         const staleBidirectional = Date.now() - this.lastBidirectionalRxAt > PONG_WAIT_MS;
         const shouldEvict =
           this.consecutiveTimeouts >= TIMEOUT_EVICT_LIMIT ||
@@ -1337,12 +1516,12 @@ export class DirectLink {
             "link.direct",
             `evicting stalled direct link on ${this.displayAddr} (${method} timed out, timeouts=${this.consecutiveTimeouts}, buf=${this.getBufferedAmount()}B)`,
           );
-          this.close();
+          this.evictForStall("evict");
         } else {
           this.sendPing();
         }
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, startedAt, method });
       const status = this.sendFrame({ type: "rpc", id, to: this.to, method, params });
       if (status !== "sent") {
         this.pending.delete(id);
@@ -1367,6 +1546,10 @@ export class DirectLink {
     if (this.initPingTimer) {
       clearTimeout(this.initPingTimer);
       this.initPingTimer = null;
+    }
+    if (this.statsTimer) {
+      clearTimeout(this.statsTimer);
+      this.statsTimer = null;
     }
     this.clearPongTimers();
     for (const w of this.pongWaiters.splice(0)) w(null);

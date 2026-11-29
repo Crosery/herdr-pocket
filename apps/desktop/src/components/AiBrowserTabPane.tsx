@@ -31,16 +31,19 @@ import type {
   PortalItem,
 } from "@herdr-pocket/protocol";
 import { copyToClipboard } from "../lib/bridge";
+import { createUserBrowserSpace } from "../lib/browserSpaces";
 import { useLocalHostDeviceId } from "../lib/fonts";
+import { native } from "../lib/native";
 import {
   computeContainedRect,
   portalStore,
   subscribeHostPortals,
   subscribePortalFrames,
 } from "../lib/portalClient";
-import { rpcCall } from "../lib/relay";
+import { ensureDirectLinkNow, rpcCall } from "../lib/relay";
 import { liveStore } from "../lib/store";
-import { openBrowserHub } from "../shell/shellStore";
+import { openBrowserHub, openNativeBrowserSpaceTab } from "../shell/shellStore";
+import { CookieImportButton } from "./CookieImport";
 import {
   PocketBadge,
   PocketButton,
@@ -115,8 +118,17 @@ export function AiBrowserTabPane({
   // Subscribe only to lightweight metadata — never to `framesById`, so high-FPS frames cause zero React re-renders.
   const portalItem = portalStore.use((s) => s.itemsById[resolvedPortalId]);
   const isDirectLink = liveStore.use((s) => Boolean(s.direct[hostId]));
-  const isRemoteHost = Boolean(localHostId && hostId !== localHostId);
+  const directLinkKind = liveStore.use((s) => s.directMeta[hostId]?.linkKind ?? null);
+  const isLocalHost = Boolean((localHostId && hostId === localHostId) || directLinkKind === "local");
+  const isRemoteHost = Boolean(localHostId && hostId !== localHostId && directLinkKind !== "local");
   const viewportBackoffUntilRef = useRef(0);
+
+  // Immediately establish local loopback direct link so local AI Chromium streams at full 45fps without relay bottleneck.
+  useEffect(() => {
+    if (isLocalHost && !isDirectLink) {
+      ensureDirectLinkNow(hostId);
+    }
+  }, [hostId, isDirectLink, isLocalHost]);
 
   const [space, setSpace] = useState<BrowserSpaceSummary | null>(null);
   const [urlDraft, setUrlDraft] = useState("");
@@ -233,22 +245,21 @@ export function AiBrowserTabPane({
   hasLiveSessionRef.current = hasLiveSession;
 
   // Subscribe live CDP frames — never depends on stageBox.width to avoid re-subscribe churn during split drags.
-  // Use bandwidth-safe settings over remote relay to avoid saturating the relay WebSocket / starving pong.
+  // Local loopback uses 45fps for near-native smoothness; remote P2P uses 24fps; remote relay caps at 10fps.
   useEffect(() => {
     if (!portalItem && !space?.pages.length) return;
-    return subscribePortalFrames(
-      hostId,
-      resolvedPortalId,
-      isDirectLink
-        ? { fps: 24, maxWidth: 1920, quality: 68, showCursor: true }
-        : { fps: 10, maxWidth: 1280, quality: 55, showCursor: true },
-    );
-  }, [hostId, isDirectLink, portalItem?.id, resolvedPortalId, space?.pages.length]);
+    const opts = isLocalHost
+      ? { fps: 45, maxWidth: 1440, quality: 75, showCursor: true }
+      : isDirectLink
+        ? { fps: 24, maxWidth: 1600, quality: 68, showCursor: true }
+        : { fps: 10, maxWidth: 1280, quality: 55, showCursor: true };
+    return subscribePortalFrames(hostId, resolvedPortalId, opts);
+  }, [hostId, isDirectLink, isLocalHost, portalItem?.id, resolvedPortalId, space?.pages.length]);
 
   const syncViewportToHost = useCallback(
     (vp: { width: number; height: number; dpr: number }) => {
-      const clamped = isDirectLink
-        ? vp
+      const clamped = isDirectLink || isLocalHost
+        ? { width: Math.min(1600, vp.width), height: Math.min(1100, vp.height), dpr: Math.min(1.5, vp.dpr || 1) }
         : { width: Math.min(1280, vp.width), height: Math.min(900, vp.height), dpr: 1 };
       lastViewportRef.current = clamped;
       if (!hasLiveSessionRef.current) return;
@@ -266,7 +277,7 @@ export function AiBrowserTabPane({
         viewportBackoffUntilRef.current = Date.now() + 30_000;
       });
     },
-    [hostId, isDirectLink, resolvedPortalId],
+    [hostId, isDirectLink, isLocalHost, resolvedPortalId],
   );
 
   // Sync stage viewport once a brand-new space becomes live so headless Chromium matches pane aspect ratio immediately.
@@ -294,6 +305,15 @@ export function AiBrowserTabPane({
   }, [space]);
 
   const currentUrl = portalItem?.url || activePage?.url || "";
+  const currentUrlHost = useMemo(() => {
+    if (!currentUrl || currentUrl === "about:blank") return undefined;
+    try {
+      const u = new URL(currentUrl);
+      return u.protocol === "http:" || u.protocol === "https:" ? u.hostname : undefined;
+    } catch {
+      return undefined;
+    }
+  }, [currentUrl]);
   useEffect(() => {
     if (!urlFocused && currentUrl && currentUrl !== "about:blank") {
       setUrlDraft(currentUrl);
@@ -684,6 +704,20 @@ export function AiBrowserTabPane({
               <Play size={13} />
               <span className="aib-ctrl-label">交还 AI</span>
             </PocketButton>
+          ) : null}
+
+          {isLocalHost && native.cookieImportSupported() ? (
+            <CookieImportButton
+              compact
+              currentHost={currentUrlHost}
+              cdpTarget={{
+                hostId,
+                spaceId,
+                onImported: () => {
+                  void refreshStatus();
+                },
+              }}
+            />
           ) : null}
 
           {onSplitBeside ? (
@@ -1200,6 +1234,27 @@ export function AiBrowserTabPane({
                   <span className="aib-menu-label">与 Agent 分屏对照</span>
                 </button>
               ) : null}
+              {isLocalHost && native.browserSupported() ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="aib-menu-item"
+                  onClick={() => {
+                    setMorePos(null);
+                    const targetUrl = currentUrl && currentUrl !== "about:blank" ? currentUrl : "about:blank";
+                    const created = createUserBrowserSpace(space?.name || title || "原生视图", targetUrl);
+                    openNativeBrowserSpaceTab(created.id, targetUrl, created.name, {
+                      webId: created.activeTabId,
+                    });
+                    toast("已在本机原生 60fps 视图中打开");
+                  }}
+                >
+                  <span className="aib-menu-icon is-window">
+                    <Globe size={13} />
+                  </span>
+                  <span className="aib-menu-label">切到原生 60fps 视图</span>
+                </button>
+              ) : null}
               <button
                 type="button"
                 role="menuitem"
@@ -1272,7 +1327,7 @@ export function AiBrowserTabPane({
                     <span className="aib-menu-icon is-danger">
                       <Trash2 size={13} />
                     </span>
-                    <span className="aib-menu-label">结束此浏览器空间</span>
+                    <span className="aib-menu-label">删除此浏览器空间</span>
                   </button>
                 </>
               ) : null}
@@ -1281,17 +1336,17 @@ export function AiBrowserTabPane({
           )
         : null}
 
-      {/* Confirmation modal for closing/finishing the browser space */}
+      {/* Confirmation modal for deleting the browser space */}
       <PocketModal
         open={finishConfirmOpen}
         onOpenChange={(next) => {
           if (!next && busyOp !== "finish") setFinishConfirmOpen(false);
         }}
-        title="结束浏览器空间"
+        title="删除浏览器空间"
         width={420}
       >
         <div className="aib-confirm-body">
-          确认结束「{space?.name || title || "当前浏览器空间"}」？该空间下的全部标签页与正在执行的 AI 浏览任务将被关闭。
+          确认删除「{space?.name || title || "当前浏览器空间"}」？该空间下的全部标签页与正在执行的 AI 浏览任务将被关闭。
         </div>
         <div className="aib-confirm-actions">
           <PocketButton
@@ -1305,13 +1360,13 @@ export function AiBrowserTabPane({
             variant="danger"
             disabled={busyOp === "finish"}
             onClick={async () => {
-              const res = await runAct("finish", { op: "finish", keep: [] }, "已结束浏览器空间");
+              const res = await runAct("finish", { op: "finish", keep: [] }, "已删除浏览器空间");
               setFinishConfirmOpen(false);
               if (res?.ok) onClosedSpace?.();
             }}
           >
             <Trash2 size={13} />
-            <span>{busyOp === "finish" ? "正在结束…" : "确认结束"}</span>
+            <span>{busyOp === "finish" ? "正在删除…" : "确认删除"}</span>
           </PocketButton>
         </div>
       </PocketModal>

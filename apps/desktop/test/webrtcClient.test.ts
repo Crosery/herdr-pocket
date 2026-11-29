@@ -1,8 +1,21 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { WEBRTC_CHUNK_CHARS } from "@herdr-pocket/protocol";
+import { WEBRTC_CHUNK_CHARS, WEBRTC_STUN_URLS, selectWebRtcStunUrls } from "@herdr-pocket/protocol";
 import { mergeWebRtcCandidates, splitWebRtcRpcPayload } from "../src/lib/direct.ts";
 import { buildPortalP2pUrl } from "../src/lib/portalClient.ts";
+
+test("selectWebRtcStunUrls keeps CN and overseas STUN pools strictly isolated so Clash TUN never pins CN sockets overseas", () => {
+  assert.ok(WEBRTC_STUN_URLS.length >= 4);
+  const cnUrls = selectWebRtcStunUrls({ timeZone: "Asia/Shanghai" });
+  assert.ok(cnUrls.length >= 2);
+  assert.equal(cnUrls.some((u) => u.includes("cloudflare") || u.includes("google")), false);
+  const explicitCn = selectWebRtcStunUrls({ pool: "cn", timeZone: "America/Los_Angeles" });
+  assert.equal(explicitCn.some((u) => u.includes("cloudflare") || u.includes("google")), false);
+  const globalUrls = selectWebRtcStunUrls({ timeZone: "America/Los_Angeles" });
+  assert.ok(globalUrls.some((u) => u.includes("cloudflare")));
+  const fallbackGlobal = selectWebRtcStunUrls({ timeZone: "Asia/Shanghai", pool: "global" });
+  assert.ok(fallbackGlobal.some((u) => u.includes("cloudflare")));
+});
 
 test("splitWebRtcRpcPayload respects both character and UTF-8 byte bounds and handles surrogate pairs", () => {
   const emojiText = "🎉🚀".repeat(8000); // 16k chars, 32k code units, ~64 KB UTF-8

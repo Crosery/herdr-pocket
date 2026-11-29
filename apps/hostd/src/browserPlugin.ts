@@ -238,8 +238,39 @@ export async function startResidentBrowserBridge(
           sendJson(res, 403, { code: "unsupported", error: DISABLED_MSG });
           return;
         }
+        if (body?.op === "import_cookies") {
+          sendJson(res, 403, { code: "unsupported", error: "Cookie 导入仅限本机桌面端受信任通道调用" });
+          return;
+        }
         // Local HTTP bridge is the CLI/Agent channel — force actor="agent" so callers cannot spoof actor="user".
         const out = await engine.act({ ...body, actor: "agent" });
+        sendJson(res, 200, out);
+        return;
+      }
+
+      if (req.method === "POST" && url === "/v1/browser/local-import-cookies") {
+        if (!enabled) {
+          sendJson(res, 403, { code: "unsupported", error: DISABLED_MSG });
+          return;
+        }
+        const body = (await readJsonBody(req)) as unknown as {
+          spaceId?: string;
+          cookies?: RpcMethods["browser.act"]["params"]["cookies"];
+          sourceLabel?: string;
+        };
+        if (!body?.spaceId || !Array.isArray(body.cookies)) {
+          sendJson(res, 400, { code: "bad_request", error: "缺少 spaceId 或 cookies" });
+          return;
+        }
+        const out = await engine.act({
+          op: "import_cookies",
+          actor: "user",
+          spaceId: body.spaceId,
+          cookies: body.cookies,
+          ...(typeof body.sourceLabel === "string" && body.sourceLabel.trim()
+            ? { sourceLabel: body.sourceLabel.trim() }
+            : {}),
+        });
         sendJson(res, 200, out);
         return;
       }

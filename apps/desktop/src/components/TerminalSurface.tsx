@@ -439,8 +439,10 @@ export function TerminalSurface({
   const localConnRef = useRef<string | null>(null);
   const localAttachPendingRef = useRef(false);
   const relayActiveRef = useRef(false);
-  const relayPendingRef = useRef<string[]>([]);
+  const relayPendingRef = useRef<Array<{ data: string; auto?: boolean }>>([]);
   const relayFlushingRef = useRef(false);
+  const inputSeqRef = useRef(0);
+  const resizeSeqRef = useRef(0);
   const kittyKeysRef = useRef(new KittyKeyboardState());
   const osc66Ref = useRef<Osc66Run[]>([]);
   const kittyAssetsRef = useRef<Map<number, KittyImageAsset>>(new Map());
@@ -661,16 +663,36 @@ export function TerminalSurface({
       for (const cmdLine of collectSubmittedCommands(data)) {
         void rpcCall(agent.deviceId, "portal.observeCommand", { agent: agent.key, command: cmdLine }).catch(() => {});
       }
-      relayPendingRef.current.push(...chunks);
+      for (const chunk of chunks) {
+        relayPendingRef.current.push({ data: chunk });
+      }
       if (relayFlushingRef.current) return;
       relayFlushingRef.current = true;
       try {
         while (relayPendingRef.current.length > 0) {
-          const batch = relayPendingRef.current.shift()!;
+          const item = relayPendingRef.current.shift()!;
+          const batch = item.data;
+          const inputId = `${Date.now().toString(36)}-${++inputSeqRef.current}`;
+          const inputT0 = performance.now();
+          const directBefore = isDirectConnected(agent.deviceId);
           try {
-            await rpcCall(agent.deviceId, "terminal.input", { agent: agent.key, data: batch });
-          } catch {
-            await rpcCall(agent.deviceId, "terminal.send", { agent: agent.key, text: batch, enter: false }).catch(() => {});
+            await rpcCall(
+              agent.deviceId,
+              "terminal.input",
+              { agent: agent.key, data: batch, ...(item.auto ? { auto: true } : {}), inputId },
+              6_000,
+            );
+            const dur = Math.round(performance.now() - inputT0);
+            if (dur >= 800) {
+              logger.warn("perf.term_input", `slow terminal.input ${dur}ms (direct=${directBefore}, bytes=${batch.length})`);
+            }
+          } catch (err) {
+            const errCode = (err as { code?: string } | null)?.code;
+            const uncertain = (err as { uncertain?: boolean } | null)?.uncertain;
+            // Never double-send on an uncertain timeout (reliable SCTP/TCP may still deliver the original batch).
+            if (!item.auto && (errCode === "unsupported" || uncertain === false)) {
+              await rpcCall(agent.deviceId, "terminal.send", { agent: agent.key, text: batch, enter: false }, 6_000).catch(() => {});
+            }
           }
           if (relayPendingRef.current.length > 0) {
             await new Promise((r) => setTimeout(r, 4));
@@ -695,7 +717,26 @@ export function TerminalSurface({
           if (localConnRef.current === localConnId) localConnRef.current = null;
         }
       }
-      await rpcCall(agent.deviceId, "terminal.input", { agent: agent.key, data, auto: true }).catch(() => {});
+      relayPendingRef.current.push({ data, auto: true });
+      if (relayFlushingRef.current) return;
+      relayFlushingRef.current = true;
+      try {
+        while (relayPendingRef.current.length > 0) {
+          const item = relayPendingRef.current.shift()!;
+          const inputId = `${Date.now().toString(36)}-${++inputSeqRef.current}`;
+          await rpcCall(
+            agent.deviceId,
+            "terminal.input",
+            { agent: agent.key, data: item.data, ...(item.auto ? { auto: true } : {}), inputId },
+            6_000,
+          ).catch(() => {});
+          if (relayPendingRef.current.length > 0) {
+            await new Promise((r) => setTimeout(r, 4));
+          }
+        }
+      } finally {
+        relayFlushingRef.current = false;
+      }
     },
     [agent.deviceId, agent.key],
   );
@@ -821,6 +862,7 @@ export function TerminalSurface({
         cols: term.cols,
         rows: term.rows,
         display,
+        resizeSeq: ++resizeSeqRef.current,
       }).catch(() => {});
     },
     [agent.deviceId, agent.key, currentDisplay],

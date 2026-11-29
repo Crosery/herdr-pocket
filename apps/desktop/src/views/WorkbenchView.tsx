@@ -28,10 +28,11 @@ import {
   Rows2,
   Search,
   Sparkles,
+  Trash2,
   X,
 } from "lucide-react";
 import type { Agent, FileEntry, RpcResult } from "@herdr-pocket/protocol";
-import { EmptyState, PocketButton, PocketInput, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
+import { EmptyState, PocketButton, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
 import { PocketAudioPlayer, PocketVideoPlayer } from "../components/PocketMediaPlayer";
 import {
   PocketDataGrid,
@@ -77,7 +78,13 @@ import { openAgentFileTarget } from "../lib/openFileTarget";
 import { buildPortalP2pUrl, fetchPortalFileP2p } from "../lib/portalClient";
 import { getDirectEndpoint, getDirectLink, rpcCall, RelayError } from "../lib/relay";
 import { allAgents, createStore, liveStore, spacedTitle } from "../lib/store";
-import { controlAiBrowserSpace, removeBrowserBookmark, useBrowserSpaces, type BrowserSpace } from "../lib/browserSpaces";
+import {
+  captureNativeSpacePreview,
+  controlAiBrowserSpace,
+  removeBrowserBookmark,
+  useBrowserSpaces,
+  type BrowserSpace,
+} from "../lib/browserSpaces";
 import { openSettingsFrame, openWebTab, shellStore, updateResolvedFilePanePath } from "../shell/shellStore";
 import { useWindowHidden } from "../lib/layout";
 import { endWorkspaceDrag, startWorkspaceDrag } from "../lib/fileDrag";
@@ -1664,6 +1671,7 @@ export function WebPane({
   onSelectSubTab,
   onAddSubTab,
   onCloseSubTab,
+  onCloseSpace,
 }: {
   tab: Pick<WebTab, "id" | "url">;
   active: boolean;
@@ -1681,6 +1689,8 @@ export function WebPane({
   onSelectSubTab?: (tabId: string, url: string, title: string) => void;
   onAddSubTab?: () => void;
   onCloseSubTab?: (tabId: string) => void;
+  /** Optional handler to delete/close the owning native browser space. */
+  onCloseSpace?: () => void;
 }) {
   const toast = useToast();
   const update = (patch: { url?: string; title?: string }) =>
@@ -1693,10 +1703,14 @@ export function WebPane({
   const overlays = overlayStore.use((s) => s.open);
   const hostRef = useRef<HTMLDivElement>(null);
   const opened = useRef(false);
+  const wasVisibleRef = useRef(false);
+  const visGenRef = useRef(0);
+  const loadedSnapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [address, setAddress] = useState(() => parseLocalFileAddress(tab.url) ?? (tab.url === "about:blank" ? "" : tab.url));
   const [startQuery, setStartQuery] = useState("");
   const [loading, setLoading] = useState(false);
   const [morePos, setMorePos] = useState<{ left: number; top: number } | null>(null);
+  const [deleteSpaceConfirmOpen, setDeleteSpaceConfirmOpen] = useState(false);
   const moreBtnRef = useRef<HTMLButtonElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const supported = native.browserSupported();
@@ -1768,10 +1782,28 @@ export function WebPane({
         }
         if (e.kind === "title" && e.title) update({ title: e.title });
         if (e.kind === "loading") setLoading(true);
-        if (e.kind === "loaded" || e.kind === "error") setLoading(false);
+        if (e.kind === "loaded" || e.kind === "error") {
+          setLoading(false);
+          if (e.kind === "loaded" && supported) {
+            if (loadedSnapTimerRef.current) clearTimeout(loadedSnapTimerRef.current);
+            loadedSnapTimerRef.current = setTimeout(() => {
+              loadedSnapTimerRef.current = null;
+              void captureNativeSpacePreview(tab.id);
+            }, 450);
+          }
+        }
       }),
-    [tab.id],
+    [supported, tab.id],
   );
+
+  useEffect(() => {
+    return () => {
+      if (loadedSnapTimerRef.current) {
+        clearTimeout(loadedSnapTimerRef.current);
+        loadedSnapTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // The native webview follows its placeholder; it hides behind dialogs, blank start view, local previews, and other tabs.
   useLayoutEffect(() => {
@@ -1803,7 +1835,32 @@ export function WebPane({
 
   useEffect(() => {
     if (!supported) return;
-    void native.browserSetVisible(tab.id, active && !hidden && overlays === 0 && !localPath && !isBlankStart);
+    const shouldShow = active && !hidden && overlays === 0 && !localPath && !isBlankStart;
+    const gen = ++visGenRef.current;
+    const wasVisible = wasVisibleRef.current;
+    wasVisibleRef.current = shouldShow;
+    if (shouldShow) {
+      void native.browserSetVisible(tab.id, true);
+      return;
+    }
+    if (wasVisible && opened.current && !localPath && !isBlankStart) {
+      // When a modal/overlay opens (`overlays > 0`), hide the native WKWebView immediately so it never covers PocketModal;
+      // only capture a live thumbnail before hiding on tab switches.
+      if (overlays > 0) {
+        void native.browserSetVisible(tab.id, false);
+        return;
+      }
+      void Promise.race([
+        captureNativeSpacePreview(tab.id),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 220)),
+      ]).finally(() => {
+        if (visGenRef.current === gen) {
+          void native.browserSetVisible(tab.id, false);
+        }
+      });
+      return;
+    }
+    void native.browserSetVisible(tab.id, false);
   }, [supported, tab.id, active, hidden, overlays, localPath, isBlankStart]);
 
   useEffect(() => () => void native.browserSetVisible(tab.id, false), [tab.id]);
@@ -2081,15 +2138,61 @@ export function WebPane({
                   }
                 }}
               >
-                <span className="aib-menu-icon is-window">
-                  <ExternalLink size={13} />
-                </span>
-                <span className="aib-menu-label">{localPath ? "用系统默认应用打开" : "在系统浏览器打开"}</span>
-              </button>
-            </div>,
+                  <span className="aib-menu-icon is-window">
+                    <ExternalLink size={13} />
+                  </span>
+                  <span className="aib-menu-label">{localPath ? "用系统默认应用打开" : "在系统浏览器打开"}</span>
+                </button>
+                {onCloseSpace ? (
+                  <>
+                    <div className="aib-menu-sep" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="aib-menu-item is-danger"
+                      onClick={() => {
+                        setMorePos(null);
+                        setDeleteSpaceConfirmOpen(true);
+                      }}
+                    >
+                      <span className="aib-menu-icon is-danger">
+                        <Trash2 size={13} />
+                      </span>
+                      <span className="aib-menu-label">删除此浏览器空间</span>
+                    </button>
+                  </>
+                ) : null}
+              </div>,
             document.body,
           )
         : null}
+      {onCloseSpace ? (
+        <PocketModal
+          open={deleteSpaceConfirmOpen}
+          onOpenChange={setDeleteSpaceConfirmOpen}
+          title="删除浏览器空间"
+          width={420}
+        >
+          <div className="aib-confirm-body">
+            确认删除「{browserSpace?.name || "当前浏览器空间"}」？该空间下的全部标签页将被关闭。
+          </div>
+          <div className="aib-confirm-actions">
+            <PocketButton variant="ghost" onClick={() => setDeleteSpaceConfirmOpen(false)}>
+              取消
+            </PocketButton>
+            <PocketButton
+              variant="danger"
+              onClick={() => {
+                setDeleteSpaceConfirmOpen(false);
+                onCloseSpace();
+              }}
+            >
+              <Trash2 size={13} />
+              <span>确认删除</span>
+            </PocketButton>
+          </div>
+        </PocketModal>
+      ) : null}
       {showAiBar && browserSpace ? (
         <div
           className={`web-ai-bar ${

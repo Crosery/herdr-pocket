@@ -437,27 +437,62 @@ const IMAGE_TAG = /\[Image #\d+(?:,\s*\d+\s*[x×]\s*\d+)?\]/gi;
 const HAS_IMAGE_TAG = /\[Image #\d+(?:,\s*\d+\s*[x×]\s*\d+)?\]/i;
 const IMAGE_BLOCK = /\[image\]/gi;
 const TRAILING_IMAGE_BLOCKS = /(?:\s*\[image\])+$/i;
-const PICTURE_LINE = /^(?:(?:\/|[A-Za-z]:\\).*\.(?:jpe?g|png|webp|gif)|(?:\[Image #\d+(?:,\s*\d+\s*[x×]\s*\d+)?\]\s*)+|(?:\[image\]\s*)+)$/i;
+const PICTURE_TAG_ONLY_LINE = /^(?:(?:\[Image #\d+(?:,\s*\d+\s*[x×]\s*\d+)?\]\s*)+|(?:\[image\]\s*)+)$/i;
+const IMAGE_PATH_EXT_RE = /\.(?:jpe?g|png|webp|gif|bmp|avif|svg)$/i;
 /** Absolute Unix (`/dir/...`), home (`~/...`), or Windows (`C:\...`) file path line (rejecting slash commands, URLs, and shell pipelines). */
 const ATTACHED_PATH_CORE = /^(?:\/[^\s/]+\/.+|~\/[^\s/].*|[A-Za-z]:\\.+)$/;
-const ATTACHED_PATH_REJECT = /(?:^\/\/|^https?:\/\/|[|;&<>`]|\s--?[a-zA-Z]|[。！？；]$)/i;
+const ATTACHED_PATH_REJECT = /(?:^\/\/|^https?:\/\/|[|;&<>`]|\s--?[a-zA-Z])/;
+const ATTACHED_PATH_UNQUOTED_PUNCT = /[，。！？；：、\u3000]/;
+const KNOWN_FILE_EXT_IN_LINE_RE =
+  /\.(?:png|jpe?g|gif|webp|bmp|avif|svg|pdf|txt|md|json|ya?ml|toml|xml|csv|html?|css|scss|jsx?|tsx?|mjs|cjs|py|rs|go|java|kt|swift|rb|php|sh|zsh|bash|zip|tar|gz|mp4|mov|mp3|wav|m4a|docx?|xlsx?|pptx?|log|sql)(?=[^a-zA-Z0-9._-]|$)/gi;
+const ENDS_WITH_FILE_EXT_RE = /\.[a-zA-Z0-9]{1,10}$/;
 
-function unwrapAttachedPath(line: string): string {
+function unwrapAttachedPath(line: string): { path: string; quoted: boolean } {
   let s = line.trim();
   if (s.startsWith("@")) s = s.slice(1).trim();
-  if (
+  const quoted =
     s.length >= 2 &&
-    ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))
-  ) {
+    ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")));
+  if (quoted) {
     s = s.slice(1, -1).trim();
   }
-  return s;
+  return { path: s, quoted };
 }
 
 export function isAttachedPathLine(line: string): boolean {
-  const s = unwrapAttachedPath(line);
-  if (!s || ATTACHED_PATH_REJECT.test(s)) return false;
-  return ATTACHED_PATH_CORE.test(s);
+  const { path: s, quoted } = unwrapAttachedPath(line);
+  if (!s || ATTACHED_PATH_REJECT.test(s) || !ATTACHED_PATH_CORE.test(s)) return false;
+  if (!quoted && ATTACHED_PATH_UNQUOTED_PUNCT.test(s)) return false;
+
+  // Reject lines where a file path with a known extension is followed by additional prose or another path
+  // (e.g. `/path/image-10.png 请检查...`, `/path/image-12.png这里有误`, `/a.png /b.png`).
+  KNOWN_FILE_EXT_IN_LINE_RE.lastIndex = 0;
+  for (const m of s.matchAll(KNOWN_FILE_EXT_IN_LINE_RE)) {
+    const end = (m.index ?? 0) + m[0].length;
+    if (end < s.length) {
+      const nextCh = s[end]!;
+      // Allow compound extensions like `.tar.gz`, `.d.ts`, or path segments containing a dot.
+      if (nextCh !== "." && nextCh !== "/" && nextCh !== "\\") {
+        return false;
+      }
+    }
+  }
+
+  // Unquoted paths containing unescaped spaces are only treated as standalone file paths when
+  // they have no sentence punctuation and end with a file extension (e.g. macOS `Screenshot ... .png`).
+  if (!quoted && /(?<!\\)\s/.test(s)) {
+    if (/[?!,;]/.test(s)) return false;
+    const base = s.split(/[\\/]/).pop() ?? "";
+    if (!base || base.length > 120 || !ENDS_WITH_FILE_EXT_RE.test(base)) return false;
+  }
+  return true;
+}
+
+function isPictureLine(line: string): boolean {
+  const t = line.trim();
+  if (PICTURE_TAG_ONLY_LINE.test(t)) return true;
+  if (!isAttachedPathLine(t)) return false;
+  return IMAGE_PATH_EXT_RE.test(unwrapAttachedPath(t).path);
 }
 
 /** Undoes `textWithFiles`: the words, the attached file/picture marks or paths, and how many attachments those are. */
@@ -470,7 +505,7 @@ export function splitFiles(message: string): { text: string; lines: string[]; co
       all.pop();
       continue;
     }
-    if (!PICTURE_LINE.test(top) && !isAttachedPathLine(top)) break;
+    if (!isPictureLine(top) && !isAttachedPathLine(top)) break;
     popped.unshift(all.pop()!.trim());
   }
   const inlineBlocks: string[] = [];
@@ -782,13 +817,13 @@ export interface RpcMethods {
    * control bytes ("\r" Enter, "\x7f" Backspace). No queue, no Enter added.
    * Hosts before this call answer `unsupported`; fall back to `terminal.send`.
    */
-  "terminal.input": { params: { agent: string; data: string; auto?: boolean }; result: { ok: true } };
+  "terminal.input": { params: { agent: string; data: string; auto?: boolean; inputId?: string }; result: { ok: true } };
   /**
    * Resizes the attached terminal view (and optionally reports the viewer's cell size /
    * theme colors so `hc` answers display queries accurately). Hosts before this call answer
    * `unsupported`; viewers can ignore failures.
    */
-  "terminal.resize": { params: { agent: string; cols: number; rows: number; display?: TerminalDisplay }; result: { ok: true } };
+  "terminal.resize": { params: { agent: string; cols: number; rows: number; display?: TerminalDisplay; resizeSeq?: number }; result: { ok: true } };
   /**
    * Puts files or pictures beside the agent on its computer (like `hc put`) and says
    * where each landed, in order. Nothing is typed: the caller names the paths
@@ -1204,6 +1239,8 @@ export interface RpcMethods {
       profileId?: string;
       /** Optional expected space revision for optimistic write-lease enforcement. */
       expectedRevision?: number;
+      /** Optional label describing cookie source (e.g. `"Google Chrome"`), reflected on space `profileLabel`. */
+      sourceLabel?: string;
     };
     result: {
       ok: boolean;
@@ -3899,11 +3936,50 @@ export interface DirectOffer {
 export const DIRECT_PATH = "/v1/direct";
 export const DIRECT_PING_PATH = "/v1/direct-ping";
 
-export const WEBRTC_STUN_URLS = [
+/** Domestic China STUN servers (routed DIRECT by GeoSite/GeoIP rules under Clash/mihomo TUN). */
+export const WEBRTC_STUN_URLS_CN = [
   "stun:stun.miwifi.com:3478",
-  "stun:stun.qq.com:3478",
-  "stun:stun.cloudflare.com:3478",
+  "stun:stun.douyucdn.cn:18000",
+  "stun:stun.chat.bilibili.com:3478",
 ] as const;
+
+/** Global STUN servers (used outside Mainland China or as separate retry when CN STUN yields no srflx). */
+export const WEBRTC_STUN_URLS_GLOBAL = [
+  "stun:stun.cloudflare.com:3478",
+  "stun:stun.l.google.com:19302",
+] as const;
+
+/**
+ * @deprecated Prefer `selectWebRtcStunUrls()` which avoids mixing CN-direct and overseas-proxied
+ * STUN servers on a single UDP socket under Clash/mihomo full-cone TUN NAT.
+ */
+export const WEBRTC_STUN_URLS = [...WEBRTC_STUN_URLS_CN, ...WEBRTC_STUN_URLS_GLOBAL] as const;
+
+export type WebRtcStunPool = "cn" | "global";
+
+/** Selects STUN URLs for an ICE gather without mixing CN-direct and overseas-proxied destinations on one socket. */
+export function selectWebRtcStunUrls(opts?: { pool?: WebRtcStunPool; preferGlobal?: boolean; timeZone?: string }): readonly string[] {
+  if (opts?.pool === "cn") return WEBRTC_STUN_URLS_CN;
+  if (opts?.pool === "global" || opts?.preferGlobal) return WEBRTC_STUN_URLS_GLOBAL;
+  let tz = opts?.timeZone ?? "";
+  if (!tz) {
+    try {
+      tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+    } catch {
+      tz = "";
+    }
+  }
+  const isChinaTz =
+    tz === "Asia/Shanghai" ||
+    tz === "Asia/Chongqing" ||
+    tz === "Asia/Harbin" ||
+    tz === "Asia/Urumqi" ||
+    tz === "PRC";
+  if (tz && !isChinaTz) {
+    return WEBRTC_STUN_URLS_GLOBAL;
+  }
+  return WEBRTC_STUN_URLS_CN;
+}
 
 export const WEBRTC_RPC_CHANNEL = "hp-rpc";
 export const WEBRTC_PUT_CHANNEL = "hp-put";
@@ -3915,6 +3991,8 @@ export const WEBRTC_BIN_CHUNK_BYTES = 32 * 1024;
 export interface WebRtcOfferParams {
   type: "offer";
   sdp: string;
+  /** Optional STUN pool chosen by the caller so hostd gathers matching candidates without mixing CN/global. */
+  stunPool?: WebRtcStunPool;
 }
 
 export interface WebRtcAnswerResult {

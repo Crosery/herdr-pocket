@@ -12,6 +12,8 @@ import {
 } from "lucide-react";
 import type { BrowserSpaceOwnership, BrowserSpaceSummary, PortalItem } from "@herdr-pocket/protocol";
 import {
+  browserSpacesStore,
+  captureNativeSpacePreview,
   createUserBrowserSpace,
   deleteBrowserSpace,
   useBrowserSpaces,
@@ -19,18 +21,20 @@ import {
 } from "../lib/browserSpaces";
 import { setConfig, useClientConfig } from "../lib/config";
 import { useLocalHostDeviceId } from "../lib/fonts";
-import { native } from "../lib/native";
+import { native, type CookieSource } from "../lib/native";
 import { portalStore } from "../lib/portalClient";
 import { rpcCall } from "../lib/relay";
 import { createStore, liveStore } from "../lib/store";
 import {
   closeBrowserHub,
+  closeBrowserSpaceTabs,
   openAiBrowserTab,
   openNativeBrowserSpaceTab,
   shellStore,
 } from "../shell/shellStore";
 import {
   PocketButton,
+  PocketCheckbox,
   PocketIconButton,
   PocketInput,
   PocketModal,
@@ -202,6 +206,55 @@ function shortHostFromUrl(rawUrl?: string): string {
   }
 }
 
+function extractRegistrableDomain(rawUrl: string): string | null {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    const host = u.hostname.trim().toLowerCase().replace(/^\.+|\.+$/g, "");
+    if (!host || host === "localhost" || /^[\d.]+$/.test(host) || host.includes(":")) return null;
+    const parts = host.split(".");
+    if (parts.length <= 2) return host;
+    const lastTwo = parts.slice(-2).join(".");
+    if (/^(?:co|com|org|net|gov|edu|ac)\.[a-z]{2}$/.test(lastTwo) && parts.length >= 3) {
+      return parts.slice(-3).join(".");
+    }
+    return lastTwo;
+  } catch {
+    return null;
+  }
+}
+
+/** Short-lived deletion tombstones (`hostId:spaceId -> expiresAt`) so in-flight 15s polls cannot resurrect deleted cards. */
+const deletedHubSpaceTombstones = new Map<string, number>();
+const DELETED_TOMBSTONE_TTL_MS = 60_000;
+
+function markHubSpaceDeleted(hostId: string, spaceId: string): void {
+  const key = `${hostId}:${spaceId}`;
+  deletedHubSpaceTombstones.set(key, Date.now() + DELETED_TOMBSTONE_TTL_MS);
+  browserHubCacheStore.set((prev) => {
+    const existing = prev.spacesByHost[hostId];
+    if (!existing) return prev;
+    return {
+      ...prev,
+      spacesByHost: {
+        ...prev.spacesByHost,
+        [hostId]: existing.filter((sp) => sp.id !== spaceId),
+      },
+    };
+  });
+}
+
+function isHubSpaceDeleted(hostId: string, spaceId: string): boolean {
+  const key = `${hostId}:${spaceId}`;
+  const exp = deletedHubSpaceTombstones.get(key);
+  if (!exp) return false;
+  if (Date.now() > exp) {
+    deletedHubSpaceTombstones.delete(key);
+    return false;
+  }
+  return true;
+}
+
 function normalizeUrlInput(raw: string, fallback: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return fallback || "about:blank";
@@ -290,7 +343,7 @@ const SpacePreviewCard = memo(function SpacePreviewCard({
         ? domain
         : space.name || "空白标签页";
   const source = inferSourceTag(entry);
-  const canDelete = !(entry.engineKind === "native" && space.id === "default");
+  const canDelete = true;
   const pagesNote = space.pages.length > 1 ? ` · ${space.pages.length}页` : "";
 
   return (
@@ -384,8 +437,8 @@ const SpacePreviewCard = memo(function SpacePreviewCard({
           <button
             type="button"
             className="bhub-quick-btn is-danger"
-            aria-label={`关闭空间 ${space.name}`}
-            title="关闭空间"
+            aria-label={`删除空间 ${space.name}`}
+            title="删除空间"
             disabled={closing}
             onClick={() => onCloseSpace(entry)}
           >
@@ -432,7 +485,15 @@ export function BrowserSpacesHub({
   const [createEngineMode, setCreateEngineMode] = useState<CreateSpaceEngineMode>(
     nativeSupported ? "native" : "persistent",
   );
+  const [cookieSources, setCookieSources] = useState<CookieSource[]>([]);
+  const [inheritCookies, setInheritCookies] = useState(false);
+  const [inheritCookieSourceId, setInheritCookieSourceId] = useState("");
   const [creating, setCreating] = useState(false);
+
+  const importableCookieSources = useMemo(
+    () => cookieSources.filter((s) => s.importable),
+    [cookieSources],
+  );
 
   const subModalOpenRef = useRef(false);
   subModalOpenRef.current = createOpen || closeConfirmTarget !== null;
@@ -454,15 +515,27 @@ export function BrowserSpacesHub({
     async (silent = false) => {
       if (previewSpaces) return;
       const ids = onlineHostIdsKey ? onlineHostIdsKey.split(",") : [];
-      if (!ids.length) return;
       if (!silent) setRefreshing(true);
       try {
-        await pollBrowserHubHosts(ids, { includePreviews: true });
+        const tasks: Array<Promise<unknown>> = [];
+        if (ids.length) {
+          tasks.push(pollBrowserHubHosts(ids, { includePreviews: true }));
+        }
+        if (nativeSupported) {
+          const nativeSpaces = browserSpacesStore.get().spaces;
+          for (const sp of nativeSpaces) {
+            const activeTab = sp.tabs.find((t) => t.id === sp.activeTabId) ?? sp.tabs[0];
+            if (activeTab?.url && activeTab.url !== "about:blank" && !activeTab.url.startsWith("file://")) {
+              tasks.push(captureNativeSpacePreview(activeTab.id));
+            }
+          }
+        }
+        await Promise.all(tasks);
       } finally {
         if (!silent) setRefreshing(false);
       }
     },
-    [onlineHostIdsKey, previewSpaces],
+    [nativeSupported, onlineHostIdsKey, previewSpaces],
   );
 
   useEffect(() => {
@@ -505,6 +578,7 @@ export function BrowserSpacesHub({
       const list = cache.spacesByHost[host.id] ?? [];
       const isLocal = Boolean(localHostId && host.id === localHostId);
       for (const rawSpace of list) {
+        if (isHubSpaceDeleted(host.id, rawSpace.id)) continue;
         seenHostdIds.add(rawSpace.id);
         const portalId = rawSpace.portalId || `ptl-aib-${rawSpace.id}`;
         const livePortal = portalItems[portalId];
@@ -553,6 +627,7 @@ export function BrowserSpacesHub({
             ownership: sp.ownership,
             statusText: sp.statusText,
             handoffReason: sp.handoffReason,
+            ...(sp.previewDataUrl ? { previewDataUrl: sp.previewDataUrl } : {}),
             activePage: activeTab?.label ?? "p1",
             pages: sp.tabs.map((t, idx) => ({
               label: t.label || `p${idx + 1}`,
@@ -622,9 +697,13 @@ export function BrowserSpacesHub({
   const effectiveCreateHostId = createHostId || defaultCreateHostId;
   const createTargetIsLocal =
     effectiveCreateHostId === "__local__" ||
-    !localHostId ||
-    effectiveCreateHostId === localHostId;
+    Boolean(localHostId && effectiveCreateHostId === localHostId);
+  const createTargetIsStrictLocalHost = Boolean(localHostId && effectiveCreateHostId === localHostId);
   const canCreateNative = nativeSupported && createTargetIsLocal;
+  const createUrlTargetDomain = useMemo(() => {
+    const resolved = normalizeUrlInput(createUrl, homePage || "about:blank");
+    return extractRegistrableDomain(resolved);
+  }, [createUrl, homePage]);
 
   useEffect(() => {
     if (!canCreateNative && createEngineMode === "native") {
@@ -644,6 +723,16 @@ export function BrowserSpacesHub({
     setCreateHostId(targetHost);
     setCreateEngineMode(nativeSupported && isLocal ? "native" : "persistent");
     setCreateOpen(true);
+    if (native.cookieImportSupported()) {
+      void native.listCookieSources().then((list) => {
+        setCookieSources(list);
+        const importable = list.filter((s) => s.importable);
+        const preferred = importable.find((s) => s.browser === "chrome") ?? importable[0];
+        if (preferred) {
+          setInheritCookieSourceId((prev) => (prev && importable.some((s) => s.id === prev) ? prev : preferred.id));
+        }
+      }).catch(() => {});
+    }
   };
 
   const handleOpenSpace = useCallback(
@@ -680,8 +769,9 @@ export function BrowserSpacesHub({
   const handleCloseSpace = async (entry: HubSpaceEntry) => {
     if (entry.engineKind === "native") {
       deleteBrowserSpace(entry.space.id);
+      closeBrowserSpaceTabs({ kind: "native", browserSpaceId: entry.space.id });
       setCloseConfirmTarget(null);
-      toast(`已关闭浏览器空间「${entry.space.name}」`);
+      toast(`已删除浏览器空间「${entry.space.name}」`);
       return;
     }
     const key = `${entry.hostId}:${entry.space.id}`;
@@ -698,11 +788,13 @@ export function BrowserSpacesHub({
         },
         12_000,
       );
+      markHubSpaceDeleted(entry.hostId, entry.space.id);
+      closeBrowserSpaceTabs({ kind: "ai", hostId: entry.hostId, spaceId: entry.space.id });
       setCloseConfirmTarget(null);
-      toast(`已关闭浏览器空间「${entry.space.name}」`);
-      await doRefresh(true);
+      toast(`已删除浏览器空间「${entry.space.name}」`);
+      void doRefresh(true);
     } catch (err) {
-      toast((err as Error)?.message || "关闭浏览器空间失败", true);
+      toast((err as Error)?.message || "删除浏览器空间失败", true);
     } finally {
       setClosingKey(null);
     }
@@ -745,6 +837,14 @@ export function BrowserSpacesHub({
     }
     setCreating(true);
     try {
+      const targetDomain = extractRegistrableDomain(url);
+      const selectedCookieSource =
+        createEngineMode === "persistent" && createTargetIsStrictLocalHost && inheritCookies && targetDomain
+          ? importableCookieSources.find((s) => s.id === inheritCookieSourceId) ?? importableCookieSources[0] ?? null
+          : null;
+      // When inheriting Chrome/Edge/Arc cookies for the target site, open at about:blank first,
+      // inject scoped cookies strictly over local loopback from Rust, then navigate.
+      const initialOpenUrl = selectedCookieSource && url !== "about:blank" ? "about:blank" : url;
       const res = await rpcCall(
         targetHost,
         "browser.act",
@@ -753,11 +853,45 @@ export function BrowserSpacesHub({
           explicitCreate: true,
           actor: "user",
           label,
-          url,
+          url: initialOpenUrl,
           profileMode: createEngineMode === "ephemeral" ? "ephemeral" : "persistent",
         },
         20_000,
       );
+      let importedNote = "";
+      if (selectedCookieSource && targetDomain && res?.spaceId) {
+        try {
+          const imported = await native.injectCookiesToLocalCdpSpace({
+            sourceId: selectedCookieSource.id,
+            domains: [targetDomain],
+            includeSession: true,
+            spaceId: res.spaceId,
+            sourceLabel: selectedCookieSource.label,
+          });
+          if (imported.imported > 0) {
+            importedNote = `（已从 ${selectedCookieSource.label} 继承 ${targetDomain} 的 ${imported.imported} 个 Cookie）`;
+          } else if (imported.note) {
+            toast(imported.note);
+          }
+        } catch (cookieErr) {
+          toast(
+            `空间已创建，但导入 ${selectedCookieSource.label} 的 ${targetDomain} 登录态失败：${(cookieErr as Error)?.message || "请检查钥匙串授权"}`,
+            true,
+          );
+        }
+        if (url !== "about:blank") {
+          try {
+            await rpcCall(
+              targetHost,
+              "browser.act",
+              { op: "navigate", actor: "user", spaceId: res.spaceId, url },
+              15_000,
+            );
+          } catch (navErr) {
+            toast(`空间已创建，但自动打开网址失败：${(navErr as Error)?.message || url}`, true);
+          }
+        }
+      }
       setCreateOpen(false);
       void doRefresh(true);
       openAiBrowserTab(targetHost, res.spaceId, label, {
@@ -765,7 +899,7 @@ export function BrowserSpacesHub({
         spaceKey: selectedSpace,
       });
       closeBrowserHub();
-      toast(`已创建浏览器空间「${label}」`);
+      toast(`已创建浏览器空间「${label}」${importedNote}`);
     } catch (err) {
       toast((err as Error)?.message || "创建浏览器空间失败", true);
     } finally {
@@ -1108,11 +1242,37 @@ export function BrowserSpacesHub({
                   </div>
                   <div className="bhub-engine-desc">
                     {createTargetIsLocal
-                      ? "独立持久化 Chromium 目录（不继承系统 Chrome Cookie，首次需在页面内登录一次），支持 AI 自动操控与实时抓包。"
+                      ? "独立持久化 Chromium 引擎（本机 45fps 回环），支持一键继承 Chrome / Edge / Arc 登录态、AI 自动操控与实时抓包。"
                       : "在远端电脑运行并回传画面（中继限流 10fps / P2P 24fps），可直接预览远端内网端口。"}
                   </div>
                 </div>
               </button>
+
+              {createEngineMode === "persistent" && createTargetIsStrictLocalHost && importableCookieSources.length > 0 ? (
+                <div className="bhub-cookie-inherit" data-testid="bhub-cookie-inherit">
+                  <label className="bhub-cookie-inherit-row">
+                    <PocketCheckbox
+                      checked={inheritCookies}
+                      onCheckedChange={setInheritCookies}
+                      ariaLabel="仅继承目标站点的本机浏览器登录态"
+                    />
+                    <span className="bhub-cookie-inherit-label">
+                      {createUrlTargetDomain
+                        ? `仅继承 ${createUrlTargetDomain} 的本机登录态（本机回环直注，不经过中继）`
+                        : "填入起始网址后，可勾选仅继承该站点的本机登录态（也可打开后按站点导入）"}
+                    </span>
+                  </label>
+                  {inheritCookies ? (
+                    <PocketSelect
+                      size="sm"
+                      value={inheritCookieSourceId || importableCookieSources[0]!.id}
+                      onValueChange={setInheritCookieSourceId}
+                      options={importableCookieSources.map((s) => ({ value: s.id, label: s.label }))}
+                      ariaLabel="选择要继承登录态的本机浏览器"
+                    />
+                  ) : null}
+                </div>
+              ) : null}
 
               <button
                 type="button"
@@ -1157,12 +1317,12 @@ export function BrowserSpacesHub({
         onOpenChange={(next) => {
           if (!next && !closingKey) setCloseConfirmTarget(null);
         }}
-        title="关闭浏览器空间"
+        title="删除浏览器空间"
         width={440}
       >
         <div className="bhub-confirm-body">
           {closeConfirmTarget
-            ? `确认关闭「${closeConfirmTarget.space.name}」？（将关闭该空间下全部 ${closeConfirmTarget.space.pages.length} 个页签${closeConfirmTarget.engineKind === "native" ? "" : "，正在运行的 AI 任务或未保存页面将被结束"}）`
+            ? `确认删除「${closeConfirmTarget.space.name}」？（将移除该空间并关闭其全部 ${closeConfirmTarget.space.pages.length} 个页签${closeConfirmTarget.engineKind === "native" ? "" : "，正在运行的 AI 任务或未保存页面将被结束"}）`
             : ""}
         </div>
         <div className="bhub-form-actions">
@@ -1181,7 +1341,7 @@ export function BrowserSpacesHub({
             }}
           >
             <Trash2 size={13} />
-            <span>{closingKey !== null ? "正在关闭…" : "确认关闭"}</span>
+            <span>{closingKey !== null ? "正在删除…" : "确认删除"}</span>
           </PocketButton>
         </div>
       </PocketModal>

@@ -91,11 +91,13 @@ import { computeTurnTelemetry, fmtLatencyClean, fmtPctClean } from "../lib/turnT
 import { copyToClipboard } from "../lib/bridge";
 import {
   extractImageTargets,
+  findAdjacentAttachmentToken,
   formatAttachmentPlaceholder,
   insertAttachmentPlaceholders,
   nextAttachmentPlaceholderIndex,
   parseOutgoingMessageSegments,
   removeAttachmentPlaceholder,
+  splitComposerAttachmentTokens,
 } from "../lib/chatImages";
 import {
   createBufferedEventMerger,
@@ -2262,6 +2264,74 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
   const leadingSlashRef = useRef(leadingSlash);
   leadingSlashRef.current = leadingSlash;
+  const composerComposingRef = useRef(composerComposing);
+  composerComposingRef.current = composerComposing;
+  const pendingAttTokensRef = useRef<string[]>([]);
+  const attBackdropRef = useRef<HTMLDivElement | null>(null);
+  const liveAttachmentTokens = useMemo(() => {
+    const s = new Set<string>();
+    for (const a of attachments) {
+      if (a.placeholder) s.add(a.placeholder);
+    }
+    return s;
+  }, [attachments]);
+  const composerAttParts = useMemo(() => {
+    if (liveAttachmentTokens.size === 0) return null;
+    const parts = splitComposerAttachmentTokens(composerInputValue, liveAttachmentTokens);
+    return parts.some((p) => p.kind === "token") ? parts : null;
+  }, [composerInputValue, liveAttachmentTokens]);
+  useLayoutEffect(() => {
+    const bd = attBackdropRef.current;
+    const ta = composer.textareaRef.current;
+    if (!bd || !ta) return;
+    const sync = () => {
+      bd.scrollTop = ta.scrollTop;
+      if (ta.offsetHeight > 0) {
+        bd.style.height = `${ta.offsetHeight}px`;
+      }
+    };
+    sync();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(sync);
+    ro.observe(ta);
+    return () => ro.disconnect();
+  }, [composerInputValue, composerAttParts, composer.textareaRef]);
+
+  const applyDeferredAttachmentTokens = useCallback(
+    (tokens: string[], insertRange?: { start: number; end: number; snapshotValue: string }) => {
+      if (!tokens.length) return;
+      const el = composer.textareaRef.current;
+      const curInput = el ? el.value : composer.readValue();
+      const slash = leadingSlashRef.current;
+      let selStart = curInput.length;
+      let selEnd = curInput.length;
+      if (insertRange && curInput === insertRange.snapshotValue) {
+        selStart = insertRange.start;
+        selEnd = insertRange.end;
+      } else if (el && document.activeElement === el) {
+        selStart = el.selectionStart ?? curInput.length;
+        selEnd = el.selectionEnd ?? selStart;
+      }
+      const { text: nextInput, caret } = insertAttachmentPlaceholders(curInput, selStart, selEnd, tokens);
+      const nextFull = slash ? `${slash.rawToken} ${nextInput}` : nextInput;
+      setText(nextFull);
+      requestAnimationFrame(() => {
+        const node = composer.textareaRef.current;
+        if (!node) return;
+        node.focus({ preventScroll: true });
+        const clamped = Math.min(caret, node.value.length);
+        node.setSelectionRange(clamped, clamped);
+        composer.syncSize();
+      });
+    },
+    [composer, setText],
+  );
+
+  useEffect(() => {
+    if (composerComposing || pendingAttTokensRef.current.length === 0) return;
+    const queued = pendingAttTokensRef.current.splice(0);
+    applyDeferredAttachmentTokens(queued);
+  }, [composerComposing, applyDeferredAttachmentTokens]);
 
   const stageAttachmentsAtCursor = useCallback(
     (
@@ -2296,35 +2366,14 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       attachmentsRef.current = nextAttachments;
       setAttachments(nextAttachments);
 
-      let selStart = curInput.length;
-      let selEnd = curInput.length;
-      if (insertRange && curInput === insertRange.snapshotValue) {
-        selStart = insertRange.start;
-        selEnd = insertRange.end;
-      } else if (el && document.activeElement === el) {
-        selStart = el.selectionStart ?? curInput.length;
-        selEnd = el.selectionEnd ?? selStart;
+      const newTokens = tagged.map((a) => a.placeholder!);
+      if (composerComposingRef.current) {
+        pendingAttTokensRef.current.push(...newTokens);
+        return;
       }
-
-      const { text: nextInput, caret } = insertAttachmentPlaceholders(
-        curInput,
-        selStart,
-        selEnd,
-        tagged.map((a) => a.placeholder!),
-      );
-      const nextFull = slash ? `${slash.rawToken} ${nextInput}` : nextInput;
-      setText(nextFull);
-
-      requestAnimationFrame(() => {
-        const node = composer.textareaRef.current;
-        if (!node) return;
-        node.focus({ preventScroll: true });
-        const clamped = Math.min(caret, node.value.length);
-        node.setSelectionRange(clamped, clamped);
-        composer.syncSize();
-      });
+      applyDeferredAttachmentTokens(newTokens, insertRange);
     },
-    [composer, setAttachments, setText, toast],
+    [applyDeferredAttachmentTokens, composer, setAttachments, toast],
   );
 
   const handleFiles = useCallback(
@@ -3280,9 +3329,36 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 }}
               />
             ) : null}
-            <textarea
-              {...composer.textareaProps}
-              onKeyDown={(e) => {
+            <div
+              className={`composer-textarea-stage${composerAttParts && !composerComposing ? " has-att-highlights" : ""}`}
+            >
+              {composerAttParts && !composerComposing ? (
+                <div ref={attBackdropRef} className="composer-att-backdrop" aria-hidden="true">
+                  {composerAttParts.map((part, idx) =>
+                    part.kind === "token" ? (
+                      <mark
+                        key={idx}
+                        className="composer-att-mark"
+                        data-kind={part.attKind || "image"}
+                      >
+                        {part.text}
+                      </mark>
+                    ) : (
+                      <span key={idx}>{part.text}</span>
+                    ),
+                  )}
+                  {composerInputValue.endsWith("\n") ? "\u200b" : null}
+                </div>
+              ) : null}
+              <textarea
+                {...composer.textareaProps}
+                spellCheck={composerAttParts ? false : undefined}
+                onScroll={(e) => {
+                  if (attBackdropRef.current) {
+                    attBackdropRef.current.scrollTop = e.currentTarget.scrollTop;
+                  }
+                }}
+                onKeyDown={(e) => {
                 if (slashOpen && matchedSlash.length > 0 && !e.nativeEvent.isComposing) {
                   if (e.key === "ArrowDown") {
                     e.preventDefault();
@@ -3336,6 +3412,40 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                   }
                   return;
                 }
+                if (
+                  !e.nativeEvent.isComposing &&
+                  (e.key === "Backspace" || e.key === "Delete") &&
+                  liveAttachmentTokens.size > 0 &&
+                  e.currentTarget.selectionStart === e.currentTarget.selectionEnd
+                ) {
+                  const caret = e.currentTarget.selectionStart ?? 0;
+                  const adj = findAdjacentAttachmentToken(
+                    e.currentTarget.value,
+                    caret,
+                    e.key === "Backspace" ? "backward" : "forward",
+                    liveAttachmentTokens,
+                  );
+                  if (adj) {
+                    e.preventDefault();
+                    const owner = attachmentsRef.current.find((a) => a.placeholder === adj.token);
+                    if (owner) {
+                      removeAttachment(owner.id);
+                    } else {
+                      const before = e.currentTarget.value.slice(0, adj.start);
+                      const after = e.currentTarget.value.slice(adj.end);
+                      const nextInput = `${before}${after}`.replace(/[ \t]{2,}/g, " ");
+                      const slash = leadingSlashRef.current;
+                      setText(slash ? `${slash.rawToken} ${nextInput}` : nextInput);
+                    }
+                    requestAnimationFrame(() => {
+                      const node = composer.textareaRef.current;
+                      if (!node) return;
+                      const nextPos = Math.min(adj.start, node.value.length);
+                      node.setSelectionRange(nextPos, nextPos);
+                    });
+                    return;
+                  }
+                }
                 composer.textareaProps.onKeyDown(e);
               }}
               placeholder={
@@ -3363,7 +3473,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                   });
                 }
               }}
-            />
+              />
+            </div>
           </div>
           <div className="composer-foot">
             <div className="composer-tools">

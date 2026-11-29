@@ -22,7 +22,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { isQuestionToolName, parseAskQuestionInput, type SubSession } from "@herdr-pocket/protocol";
+import { isAttachedPathLine, isQuestionToolName, parseAskQuestionInput, type SubSession } from "@herdr-pocket/protocol";
 import { copyToClipboard } from "../lib/bridge";
 import { extractImageTargets, parseMessageImageSegments } from "../lib/chatImages";
 import { useLocalHostDeviceId } from "../lib/fonts";
@@ -278,11 +278,9 @@ function extractTargetFromLine(line: string): string | null {
     .replace(/^@/, "")
     .replace(/^["'`<]+|["'`>]+$/g, "");
   if (looksLikeClickableFilePath(cleaned)) return cleaned;
-  // Trailing attached paths (e.g. `/Users/me/Downloads/新录音 (1).txt`) may contain spaces.
-  if (
-    /^(?:\/[^\s/]+\/.+|~\/[^\s/].*|[A-Za-z]:\\.+)$/.test(cleaned) &&
-    !/[|;&<>`]/.test(cleaned)
-  ) {
+  // Trailing attached paths (e.g. `/Users/me/Downloads/新录音 (1).txt`) may contain spaces,
+  // but must never swallow prose after a path (e.g. `/path/image-10.png？这里面...`).
+  if (isAttachedPathLine(cleaned)) {
     return cleaned;
   }
   const tokens = line.trim().split(/\s+/);
@@ -842,7 +840,7 @@ const UserRowItem = memo(function UserRowItem({
     return row.text.length > 900 || row.text.split("\n").length > 12;
   }, [row.text]);
   const parsedInline = useMemo(
-    () => parseMessageImageSegments(row.text),
+    () => parseMessageImageSegments(row.text, { respectCodeFences: true, splitInlinePaths: true }),
     [row.text],
   );
   const trailingImageTargets = useMemo(() => {

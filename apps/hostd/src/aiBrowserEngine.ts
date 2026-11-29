@@ -54,6 +54,7 @@ interface ManagedSpace {
   profileLabel: string;
   revision: number;
   lastPreviewDataUrl?: string;
+  lastPreviewAt?: number;
   portalId?: string;
   cursor?: BrowserCursorOverlay;
   headed?: boolean;
@@ -674,15 +675,24 @@ export class AiBrowserEngine {
   }
 
   private captureThumbnailAsync(sp: ManagedSpace, sess: CdpSession): void {
-    if (typeof sess.captureOnce !== "function") return;
-    void sess
-      .captureOnce(false)
-      .then((frame) => {
+    const capture = async (): Promise<void> => {
+      if (typeof sess.captureThumbnail === "function") {
+        const thumb = await sess.captureThumbnail(560, 54, 3_000).catch(() => null);
+        if (thumb && thumb.length <= MAX_PREVIEW_DATA_CHARS + 64) {
+          sp.lastPreviewDataUrl = thumb;
+          sp.lastPreviewAt = Date.now();
+          return;
+        }
+      }
+      if (typeof sess.captureOnce === "function") {
+        const frame = await sess.captureOnce(false).catch(() => null);
         if (frame?.data && frame.data.length <= MAX_PREVIEW_DATA_CHARS) {
           sp.lastPreviewDataUrl = `data:${frame.mime || "image/jpeg"};base64,${frame.data}`;
+          sp.lastPreviewAt = Date.now();
         }
-      })
-      .catch(() => {});
+      }
+    };
+    void capture();
   }
 
   private async allocateNewSpace(opts: {
@@ -1062,9 +1072,54 @@ export class AiBrowserEngine {
     return res;
   }
 
+  private previewScanCursor = 0;
+
   async getStatus(opts?: { includePreviews?: boolean }): Promise<RpcResult<"browser.status">> {
     const includePreviews = opts?.includePreviews === true;
     const info = await this.pool.resolveBinaryInfo();
+    if (includePreviews) {
+      const now = Date.now();
+      const refreshTasks: Array<Promise<void>> = [];
+      const list = [...this.spaces.values()];
+      const count = list.length;
+      const start = count > 0 ? this.previewScanCursor % count : 0;
+      for (let step = 0; step < count; step += 1) {
+        const sp = list[(start + step) % count]!;
+        const activePg = sp.pages.find((p) => p.label === sp.activePage) ?? sp.pages[0];
+        const activeSess = activePg ? this.pool.get(activePg.portalKey) : undefined;
+        if (!activeSess || activeSess.closed) continue;
+        const latestFrame = activeSess.getLatestFrame?.() ?? null;
+        const hasFreshSmallFrame = Boolean(
+          latestFrame?.data &&
+            latestFrame.data.length <= MAX_PREVIEW_DATA_CHARS &&
+            now - latestFrame.at < 12_000,
+        );
+        const hasFreshThumb = Boolean(
+          sp.lastPreviewDataUrl && sp.lastPreviewAt && now - sp.lastPreviewAt < 12_000,
+        );
+        if (hasFreshSmallFrame || hasFreshThumb) continue;
+        if (typeof activeSess.captureThumbnail === "function") {
+          refreshTasks.push(
+            activeSess
+              .captureThumbnail(560, 54, 1_800)
+              .then((thumb) => {
+                if (thumb && thumb.length <= MAX_PREVIEW_DATA_CHARS + 64) {
+                  sp.lastPreviewDataUrl = thumb;
+                  sp.lastPreviewAt = Date.now();
+                }
+              })
+              .catch(() => {}),
+          );
+        }
+        if (refreshTasks.length >= 6) {
+          this.previewScanCursor = (start + step + 1) % Math.max(1, count);
+          break;
+        }
+      }
+      if (refreshTasks.length) {
+        await Promise.all(refreshTasks);
+      }
+    }
     const spaces = [...this.spaces.values()].map((sp) => this.summarizeSpace(sp, includePreviews));
     return {
       enabled: true,
@@ -1198,11 +1253,27 @@ export class AiBrowserEngine {
       const body = await sess.getNetworkBody(params.requestId);
       return { spaceId: sp.id, page: pg.label, body };
     }
-    const requests = sess.listNetwork({
+    const rawRequests = sess.listNetwork({
       filter: params.filter,
       resourceTypes: params.resourceTypes,
       limit: params.limit,
     });
+    const shouldRedactCookies = Boolean(sp.profileLabel && sp.profileLabel.includes("登录态"));
+    const redactHeaders = (hdrs?: Record<string, string>) => {
+      if (!hdrs) return hdrs;
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(hdrs)) {
+        out[k] = /^(?:cookie|set-cookie|authorization|proxy-authorization)$/i.test(k) ? "[redacted]" : v;
+      }
+      return out;
+    };
+    const requests = shouldRedactCookies
+      ? rawRequests.map((r) => ({
+          ...r,
+          ...(r.requestHeaders ? { requestHeaders: redactHeaders(r.requestHeaders) } : {}),
+          ...(r.responseHeaders ? { responseHeaders: redactHeaders(r.responseHeaders) } : {}),
+        }))
+      : rawRequests;
     return { spaceId: sp.id, page: pg.label, requests, total: sess.getNetworkCount() };
   }
 
@@ -1852,7 +1923,17 @@ export class AiBrowserEngine {
       }
 
       if (op === "import_cookies") {
-        const n = await curSess.setCookies(params.cookies ?? []);
+        if (!isUserActor) {
+          throw makeEngineError("forbidden", "仅用户操作允许导入浏览器登录态 Cookie");
+        }
+        const { applied, rejected } = await curSess.setCookies(params.cookies ?? []);
+        const srcLabel = params.sourceLabel?.trim();
+        if (srcLabel && applied > 0) {
+          sp.profileLabel = srcLabel.includes("登录态") ? srcLabel : `${srcLabel} 登录态`;
+          sp.revision += 1;
+          sp.updatedAt = Date.now();
+          this.emitSpaceChanged(sp);
+        }
         return {
           ok: true,
           spaceId: sp.id,
@@ -1862,9 +1943,13 @@ export class AiBrowserEngine {
           title: curSess.title,
           ownership: sp.ownership,
           revision: sp.revision,
+          profileId: sp.profileId,
+          profileLabel: sp.profileLabel,
           documentGeneration: curPg.documentGeneration,
-          note: `已导入 ${n} 条 Cookie`,
-        };
+          applied,
+          rejected,
+          note: rejected > 0 ? `已导入 ${applied} 条 Cookie（跳过 ${rejected} 条无效项）` : `已导入 ${applied} 条 Cookie`,
+        } as RpcResult<"browser.act"> & { applied: number; rejected: number };
       }
 
       if (op === "navigate") {

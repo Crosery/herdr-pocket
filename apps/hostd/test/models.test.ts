@@ -950,3 +950,114 @@ test("setAgentModelAndThinking clears stray TUI input (Ctrl+E + Ctrl+U) before s
     "send:/model claude-opus-5-5[1m]",
   ]);
 });
+
+test("Claude 5.5 supports xhigh/max thinking and status line parser handles custom models without CLAUDE.md/subagent false positives", async () => {
+  const { parseTerminalModelAndThinking, inferModelThinkingLevels } = await import("@herdr-pocket/protocol");
+
+  const levels55 = inferModelThinkingLevels("claude-code", "claude-opus-5-5[1m]");
+  assert.deepEqual(levels55, ["low", "medium", "high", "xhigh", "max"]);
+
+  // Real Claude Code status lines: Opus 5.5 (1M) + custom proxy model gemini-4-argon[1m]
+  const parsedOpus = parseTerminalModelAndThinking(
+    "claude-code",
+    "Opus 5.5 (1M) · ctx 33% · effort: xhigh\n",
+  );
+  assert.equal(parsedOpus.currentModel, "claude-opus-5-5");
+  assert.equal(parsedOpus.currentThinking, "xhigh");
+
+  const parsedCustom = parseTerminalModelAndThinking(
+    "claude-code",
+    "gemini-4-argon[1m] · ctx 24% · 12 files\n",
+  );
+  assert.equal(parsedCustom.currentModel, "gemini-4-argon");
+
+  // Must NOT misparse CLAUDE.md or subagent `[sonnet]` log lines as the session's active model
+  const parsedNoise = parseTerminalModelAndThinking(
+    "claude-code",
+    "Loaded CLAUDE.md and 3 MCPs\n✓ general-purpose [sonnet]: finished research\n",
+  );
+  assert.equal(parsedNoise.currentModel, undefined);
+
+  // Full getAgentModels preserves live `xhigh` on claude-opus-5-5 without clamping down to `high`
+  const dir = mkdtempSync(join(tmpdir(), "pocket-claude55-"));
+  try {
+    mkdirSync(join(dir, ".claude"), { recursive: true });
+    writeFileSync(
+      join(dir, ".claude", "settings.json"),
+      JSON.stringify({
+        model: "claude-opus-5-5[1m]",
+        effortLevel: "xhigh",
+        env: {
+          CLAUDE_CODE_MODEL_CAPABILITIES: "effort,xhigh_effort,max_effort",
+        },
+      }),
+    );
+    const out = await getAgentModels(
+      {
+        ...hcAgent,
+        harness: "claude-code",
+        model: "claude-opus-5-5",
+        thinkingLevel: "xhigh",
+      },
+      { homeDir: dir, unifloReady: false },
+    );
+    assert.equal(out.currentThinking, "xhigh");
+    assert.ok((out.thinkingLevels ?? []).includes("xhigh"));
+    assert.ok((out.thinkingLevels ?? []).includes("max"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Claude 4.5 models stay 3-level while 4.7+/5.x get xhigh/max, bare CLAUDE_CODE_MODEL_CAPABILITIES works on custom models, and HUD status bars parse accurately", async () => {
+  const { parseTerminalModelAndThinking, inferModelThinkingLevels } = await import("@herdr-pocket/protocol");
+
+  // Regression for P1-3: claude-sonnet-4-5 / opus-4-5 must NOT match 5.x xhigh/max rule!
+  assert.deepEqual(inferModelThinkingLevels("claude-code", "claude-sonnet-4-5"), ["low", "medium", "high"]);
+  assert.deepEqual(inferModelThinkingLevels("claude-code", "claude-opus-4-5-20251101"), ["low", "medium", "high"]);
+  assert.deepEqual(inferModelThinkingLevels("claude-code", "claude-sonnet-4-6[1m]"), ["low", "medium", "high", "max"]);
+  assert.deepEqual(inferModelThinkingLevels("claude-code", "claude-opus-4-7[1m]"), ["low", "medium", "high", "xhigh", "max"]);
+
+  // Regression for P1-7: compact claude-hud line with CLAUDE.md + MCPs STILL extracts [Opus 5.5]
+  const parsedHud = parseTerminalModelAndThinking(
+    "claude-code",
+    "[Opus 5.5] │ ctx 31% │ 2 CLAUDE.md | 4 MCPs\n",
+  );
+  assert.equal(parsedHud.currentModel, "claude-opus-5-5");
+
+  // Regression for P1-7: directory/branch line with ctx NN% must NOT be misread as a model
+  const parsedRepo = parseTerminalModelAndThinking(
+    "claude-code",
+    "herdr-pocket · main · ctx 24%\n",
+  );
+  assert.equal(parsedRepo.currentModel, undefined);
+
+  // Regression for P1-11: bare CLAUDE_CODE_MODEL_CAPABILITIES applies to a custom model not covered by any regex
+  const dir = mkdtempSync(join(tmpdir(), "pocket-claude-custom-cap-"));
+  try {
+    mkdirSync(join(dir, ".claude"), { recursive: true });
+    writeFileSync(
+      join(dir, ".claude", "settings.json"),
+      JSON.stringify({
+        model: "gateway/custom-reasoning-alpha",
+        effortLevel: "xhigh",
+        env: {
+          CLAUDE_CODE_MODEL_CAPABILITIES: "effort,xhigh_effort,max_effort",
+        },
+      }),
+    );
+    const out = await getAgentModels(
+      {
+        ...hcAgent,
+        harness: "claude-code",
+        model: "gateway/custom-reasoning-alpha",
+        thinkingLevel: "xhigh",
+      },
+      { homeDir: dir, unifloReady: false },
+    );
+    assert.deepEqual(out.thinkingLevels, ["low", "medium", "high", "xhigh", "max", "auto"]);
+    assert.equal(out.currentThinking, "xhigh");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -309,7 +309,7 @@ test("BrowserSpacesHub renders Ego 4-column Space cards, 需要你处理 badge, 
         name: "哔哩哔哩日常",
         kind: "user" as const,
         ownership: "user" as const,
-        pages: [{ label: "p1", title: "Bilibili", url: "https://www.bilibili.com/", active: true }],
+        pages: [{ label: "p1", title: "Example Portal", url: "https://portal.example.com/", active: true }],
       },
     },
     {
@@ -405,7 +405,7 @@ test("openNativeBrowserSpaceTab opens movable, splittable, workspace-scoped & gl
   const lookup = () => undefined;
 
   setSelectedSpace(wsA, lookup);
-  openNativeBrowserSpaceTab("default", "https://www.bilibili.com/", "哔哩哔哩日常", {
+  openNativeBrowserSpaceTab("default", "https://portal.example.com/", "示例站点", {
     webId: "panel-web",
     spaceKey: wsA,
   });
@@ -417,7 +417,7 @@ test("openNativeBrowserSpaceTab opens movable, splittable, workspace-scoped & gl
   assert.equal(visibleTabsForSpace(shellStore.get().tabs, wsB, lookup).length, 0);
 
   // Re-opening same native space in same workspace focuses without duplicating
-  openNativeBrowserSpaceTab("default", "https://www.bilibili.com/", "哔哩哔哩日常", {
+  openNativeBrowserSpaceTab("default", "https://portal.example.com/", "示例站点", {
     webId: "panel-web",
     spaceKey: wsA,
   });
@@ -538,4 +538,40 @@ test("pickSplitPartnerAgentKey never steals an agent from another workspace and 
   const visInWsY = visibleTabsForSpace([splitWithPinnedBrowser, standalonePinned], "host-a\u0000wsY", lookup);
   assert.deepEqual(visInWsX.map((t) => t.id), ["tab-split", "tab-pin"]);
   assert.deepEqual(visInWsY.map((t) => t.id), ["tab-pin"]);
+});
+
+test("BrowserSpacesHub renders delete button and live preview screenshot for native default space and closes bound tabs", async () => {
+  const { closeBrowserSpaceTabs } = await import("../src/shell/shellStore.ts");
+  const html = renderToStaticMarkup(
+    React.createElement(
+      ToastProvider,
+      null,
+      React.createElement(BrowserSpacesHub, {
+        previewSpaces: [
+          {
+            hostId: "host-a",
+            hostName: "本机",
+            isLocalHost: true,
+            engineKind: "native",
+            space: {
+              id: "default",
+              name: "默认浏览",
+              kind: "user",
+              ownership: "user",
+              previewDataUrl: "data:image/jpeg;base64,/9j/4AAQSkZJRg==",
+              pages: [{ label: "p1", title: "示例站", url: "https://portal.example.com/", active: true }],
+            },
+          },
+        ],
+      }),
+    ),
+  );
+  assert.ok(html.includes('aria-label="删除空间 默认浏览"'), "default native space must expose delete button");
+  assert.ok(html.includes('src="data:image/jpeg;base64,/9j/4AAQSkZJRg=="'), "native space card must render live preview image");
+
+  // Deleting a space closes any bound workbench tab
+  openNativeBrowserSpaceTab("default", "https://portal.example.com/", "默认浏览", { webId: "panel-web" });
+  assert.equal(shellStore.get().tabs.length, 1);
+  closeBrowserSpaceTabs({ kind: "native", browserSpaceId: "default" });
+  assert.equal(shellStore.get().tabs.length, 0);
 });

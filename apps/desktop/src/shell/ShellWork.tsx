@@ -21,6 +21,7 @@ import { assistantStore, loadAssistant } from "../lib/assistant";
 import {
   browserSpacesStore,
   closeBrowserTab,
+  deleteBrowserSpace,
   openBrowserTab,
   selectBrowserTab,
   updateBrowserTab,
@@ -68,6 +69,7 @@ import { StatusMark } from "./ShellSidebar";
 import { buildHostSpaces } from "./spaceSync";
 import {
   activeTabIdForSpace,
+  closeBrowserSpaceTabs,
   closeTab,
   closeTabPane,
   commitTabSplitRoot,
@@ -3416,6 +3418,14 @@ function NativeWebSpaceTabHost({
                   title: nextSp?.name || nextSub.title || "浏览器",
                 });
               }
+            }
+          : undefined
+      }
+      onCloseSpace={
+        boundSpace
+          ? () => {
+              deleteBrowserSpace(boundSpace.id);
+              closeBrowserSpaceTabs({ kind: "native", browserSpaceId: boundSpace.id });
             }
           : undefined
       }

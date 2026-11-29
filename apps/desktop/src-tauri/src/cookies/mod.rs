@@ -18,7 +18,7 @@
 mod sqlite;
 
 use crate::logging;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1148,6 +1148,252 @@ pub async fn cookie_domains(browser: String, profile: String) -> Result<Vec<Doma
     tauri::async_runtime::spawn_blocking(move || domains(&browser, &profile))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CdpCookiePayload {
+    name: String,
+    value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    domain: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    path: String,
+    secure: bool,
+    http_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    same_site: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HostdBrowserBridgeInfo {
+    port: u16,
+    token: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LocalCookieImportReply {
+    #[serde(default)]
+    applied: Option<usize>,
+    #[serde(default)]
+    rejected: Option<usize>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+fn read_local_browser_bridge() -> Result<HostdBrowserBridgeInfo, String> {
+    let dir = crate::hostd_config_dir()
+        .ok_or_else(|| "无法定位本机 herdr-pocket 配置目录".to_string())?;
+    let path = dir.join("hostd-browser.json");
+    let raw = std::fs::read_to_string(&path).map_err(|_| {
+        "未找到本机 AI 浏览器桥接信息（请确认本机 hostd 正在运行且已开启 AI 浏览器引擎）"
+            .to_string()
+    })?;
+    let info: HostdBrowserBridgeInfo = serde_json::from_str(&raw)
+        .map_err(|_| "本机 AI 浏览器桥接配置损坏，请重启 hostd".to_string())?;
+    if info.port == 0 || info.token.trim().is_empty() {
+        return Err("本机 AI 浏览器桥接端口或令牌无效".to_string());
+    }
+    Ok(info)
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn build_cdp_cookies_for_injection(
+    browser_id: &str,
+    profile: &str,
+    domains: Vec<String>,
+    include_session: bool,
+) -> Result<(Vec<CdpCookiePayload>, ImportResult), String> {
+    let wanted: Vec<String> = domains
+        .into_iter()
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return Err("请先选择至少一个网站".into());
+    }
+    let mut result = ImportResult {
+        domains: if wanted.iter().any(|w| w == "*") { 0 } else { wanted.len() },
+        ..ImportResult::default()
+    };
+    logging::info(
+        "cookie",
+        "local cdp cookie inject started",
+        json!({ "browser": browser_id, "domains": wanted.len(), "all": wanted.iter().any(|w| w == "*"), "includeSession": include_session }),
+    );
+    let plains = read::read(browser_id, profile, &wanted, include_session, &mut result)?;
+    let total_plain = plains.len();
+
+    const MAX_CDP_COOKIES: usize = 2500;
+    let mut domain_set = std::collections::BTreeSet::new();
+    let mut cookies = Vec::with_capacity(total_plain.min(MAX_CDP_COOKIES));
+    for p in plains.into_iter().take(MAX_CDP_COOKIES) {
+        if p.name.is_empty() || p.host_key.is_empty() {
+            result.failed += 1;
+            continue;
+        }
+        let host_clean = p.host_key.trim();
+        let bare_host = host_clean.trim_start_matches('.');
+        if bare_host.is_empty() {
+            result.failed += 1;
+            continue;
+        }
+        domain_set.insert(base_domain(host_clean));
+
+        let is_host_prefix = p.name.starts_with("__Host-");
+        let secure = if is_host_prefix { true } else { p.secure };
+        let path = if is_host_prefix || p.path.is_empty() {
+            "/".to_string()
+        } else if p.path.starts_with('/') {
+            p.path
+        } else {
+            format!("/{}", p.path)
+        };
+        // CDP rejects `SameSite=None` without `Secure`; omit `sameSite` in that case.
+        let same_site = match p.same_site {
+            0 if secure => Some("None"),
+            0 => None,
+            1 => Some("Lax"),
+            2 => Some("Strict"),
+            _ => None,
+        };
+        // Preserve host-only semantics and `__Host-` prefix rules:
+        // domain cookies have a leading dot; host-only and `__Host-` cookies must pass `url` without `domain`.
+        let (domain, url) = if is_host_prefix {
+            (None, Some(format!("https://{bare_host}/")))
+        } else if host_clean.starts_with('.') {
+            (Some(host_clean.to_string()), None)
+        } else {
+            let scheme = if secure { "https" } else { "http" };
+            (None, Some(format!("{scheme}://{bare_host}{path}")))
+        };
+
+        cookies.push(CdpCookiePayload {
+            name: p.name,
+            value: p.value,
+            domain,
+            url,
+            path,
+            secure,
+            http_only: p.http_only,
+            same_site,
+            expires: p.expires,
+        });
+    }
+    if result.domains == 0 {
+        result.domains = domain_set.len();
+    }
+    if total_plain > MAX_CDP_COOKIES {
+        result.note = Some(format!(
+            "共匹配 {total_plain} 个 Cookie，本次已按上限导入前 {MAX_CDP_COOKIES} 个；如需其他站点可按域名单独导入"
+        ));
+    }
+    Ok((cookies, result))
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn build_cdp_cookies_for_injection(
+    _browser_id: &str,
+    _profile: &str,
+    _domains: Vec<String>,
+    _include_session: bool,
+) -> Result<(Vec<CdpCookiePayload>, ImportResult), String> {
+    Err("这个系统暂不支持导入 Cookie".into())
+}
+
+/// Reads and decrypts browser cookies strictly inside Rust and injects them directly into the
+/// local hostd AI Chromium space over `127.0.0.1` loopback (`no_proxy`). Plaintext cookie values
+/// never enter the WebView JS heap and never traverse the relay.
+#[tauri::command]
+pub async fn cookie_inject_cdp(
+    browser: String,
+    profile: String,
+    domains: Vec<String>,
+    include_session: Option<bool>,
+    space_id: String,
+    source_label: Option<String>,
+) -> Result<ImportResult, String> {
+    let space_id = space_id.trim().to_string();
+    if space_id.is_empty() {
+        return Err("缺少目标浏览器空间 ID".into());
+    }
+    let include_session = include_session.unwrap_or(true);
+    let browser_for_log = browser.clone();
+    let (cookies, mut result) = tauri::async_runtime::spawn_blocking(move || {
+        build_cdp_cookies_for_injection(&browser, &profile, domains, include_session)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if cookies.is_empty() {
+        if result.app_bound > 0 {
+            result.note = Some(format!(
+                "有 {} 个 Cookie 使用了浏览器的应用绑定加密，无法导入；这些网站请在页面内直接登录",
+                result.app_bound
+            ));
+        } else if result.note.is_none() {
+            result.note = Some("所选网站在这个浏览器里没有有效的 Cookie".into());
+        }
+        return Ok(result);
+    }
+
+    let bridge = read_local_browser_bridge()?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("无法创建本机回环连接：{e}"))?;
+    let payload = json!({
+        "spaceId": space_id,
+        "cookies": cookies,
+        "sourceLabel": source_label,
+    });
+    let resp = client
+        .post(format!(
+            "http://127.0.0.1:{}/v1/browser/local-import-cookies",
+            bridge.port
+        ))
+        .bearer_auth(&bridge.token)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("无法连接本机 AI 浏览器引擎（127.0.0.1:{}）：{e}", bridge.port))?;
+    let status = resp.status();
+    let reply: LocalCookieImportReply = resp
+        .json()
+        .await
+        .unwrap_or(LocalCookieImportReply {
+            applied: None,
+            rejected: None,
+            error: None,
+        });
+    if !status.is_success() {
+        return Err(reply
+            .error
+            .unwrap_or_else(|| format!("本机 AI 浏览器引擎拒绝导入（HTTP {status}）")));
+    }
+
+    let applied = reply.applied.unwrap_or(cookies.len());
+    let rejected = reply.rejected.unwrap_or(0);
+    result.imported = applied;
+    result.failed += rejected;
+    if result.app_bound > 0 {
+        result.note = Some(format!(
+            "有 {} 个 Cookie 使用了浏览器的应用绑定加密，无法导入；这些网站请在页面内直接登录",
+            result.app_bound
+        ));
+    } else if result.imported == 0 && result.failed == 0 && result.note.is_none() {
+        result.note = Some("所选网站在这个浏览器里没有有效的 Cookie".into());
+    }
+    logging::info(
+        "cookie",
+        "local cdp cookie inject done",
+        json!({ "browser": browser_for_log, "imported": result.imported, "expired": result.expired, "session": result.session, "appBound": result.app_bound, "failed": result.failed, "domains": result.domains }),
+    );
+    Ok(result)
 }
 
 /// Must stay async: set_cookie deadlocks in a synchronous command on Windows (wry#583).

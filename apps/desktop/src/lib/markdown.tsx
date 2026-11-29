@@ -41,6 +41,8 @@ function CodeFence({ lang, code }: { lang: string; code: string }) {
   );
 }
 
+const TRUNCATED_MARKER_RE = /^\s*<truncated\s+(\d+)\s+bytes>\s*$/i;
+
 /**
  * Rejoins hard terminal line-wraps inside Markdown `[label](url\nmore)` links outside fenced
  * code blocks and strips leaked TUI footer hints so links like `file:///.../antigravity-\ncli/...`
@@ -75,7 +77,7 @@ export function normalizeMarkdownText(raw: string): string {
     let joined = 0;
     while (joined < 4 && i + 1 < lines.length) {
       const next = lines[i + 1]!;
-      if (/^\s*```/.test(next) || !next.trim()) break;
+      if (/^\s*```/.test(next) || !next.trim() || TRUNCATED_MARKER_RE.test(next)) break;
       const openLinkUrl = /\[[^\]\n]+\]\([^)\n]*$/.test(merged);
       const openLinkLabel = /\[[^\]\n]*$/.test(merged) && /^[^[\n]*\]\([^)\n]+/.test(next.trim());
       if (openLinkUrl) {
@@ -85,7 +87,9 @@ export function normalizeMarkdownText(raw: string): string {
         continue;
       }
       if (openLinkLabel) {
-        merged = `${merged.replace(/[ \t]+$/, "")} ${next.trimStart()}`;
+        const nextTrim = next.trimStart();
+        const sep = /^[._/-]/.test(nextTrim) ? "" : " ";
+        merged = `${merged.replace(/[ \t]+$/, "")}${sep}${nextTrim}`;
         i += 1;
         joined += 1;
         continue;
@@ -261,16 +265,67 @@ function decodeURIComponentSafe(s: string): string {
 }
 
 function splitTableRow(line: string): string[] {
-  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
-  return trimmed.split("|").map((c) => c.trim());
+  const trimmed = line.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "");
+  const cells: string[] = [];
+  let cur = "";
+  let tickRun = 0;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]!;
+    if (ch === "\\" && trimmed[i + 1] === "|") {
+      cur += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      let n = 1;
+      while (trimmed[i + n] === "`") n += 1;
+      tickRun = tickRun === 0 ? n : tickRun === n ? 0 : tickRun;
+      cur += trimmed.slice(i, i + n);
+      i += n - 1;
+      continue;
+    }
+    if (ch === "|" && tickRun === 0) {
+      cells.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
 }
 
 function isTableSeparator(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed.includes("|")) return false;
   const cells = splitTableRow(trimmed);
-  return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+  return cells.length > 0 && cells.every((c) => /^:?-+:?$/.test(c));
 }
+
+function isPipeTableBodyLine(line: string, expectedCols?: number): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || /^\s*```/.test(line) || TRUNCATED_MARKER_RE.test(trimmed)) return false;
+  if (!trimmed.includes("|")) return false;
+  if (trimmed.startsWith("|")) return true;
+  if (expectedCols && expectedCols >= 2) {
+    return splitTableRow(trimmed).length === expectedCols;
+  }
+  return false;
+}
+
+function isStrictBracketedPipeRow(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || /^\s*```/.test(line) || TRUNCATED_MARKER_RE.test(trimmed)) return false;
+  if (!trimmed.startsWith("|") || !trimmed.endsWith("|") || trimmed.length < 3) return false;
+  return splitTableRow(trimmed).length >= 2;
+}
+
+function formatTruncatedBytesLabel(rawBytes: string): string {
+  const n = Number(rawBytes);
+  return Number.isFinite(n) && n > 0 ? `已省略 ${n.toLocaleString()} 字节` : "已省略部分内容";
+}
+
+type TableBodyItem = { kind: "row"; cells: string[]; padLeft?: boolean } | { kind: "trunc"; bytes: string };
 
 export function RichMarkdown({
   text,
@@ -313,36 +368,181 @@ export function RichMarkdown({
       blocks.push(<hr key={k++} className="md-hr" />);
       continue;
     }
-    // GFM pipe table: header row + | --- | separator row + body rows
+    const truncStandalone = TRUNCATED_MARKER_RE.exec(line);
+    if (truncStandalone) {
+      blocks.push(
+        <div key={k++} className="md-trunc" role="note">
+          <span>{formatTruncatedBytesLabel(truncStandalone[1]!)}</span>
+        </div>,
+      );
+      continue;
+    }
+    // GFM pipe table: header row + | --- | separator row + body rows (preserving mid-table `<truncated>` markers)
     if (line.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1]!)) {
       const headers = splitTableRow(line);
       const alignments = splitTableRow(lines[i + 1]!).map((c) =>
         c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : "left",
       );
-      const bodyRows: string[][] = [];
+      const bodyItems: TableBodyItem[] = [];
+      let maxCols = headers.length;
       let j = i + 2;
-      while (j < lines.length && lines[j]!.includes("|") && lines[j]!.trim() !== "") {
-        bodyRows.push(splitTableRow(lines[j]!));
-        j++;
+      while (j < lines.length) {
+        const curLine = lines[j]!;
+        const truncMid = TRUNCATED_MARKER_RE.exec(curLine);
+        if (truncMid && j + 1 < lines.length && isPipeTableBodyLine(lines[j + 1]!, headers.length)) {
+          bodyItems.push({ kind: "trunc", bytes: truncMid[1]! });
+          j += 1;
+          continue;
+        }
+        if (!isPipeTableBodyLine(curLine, headers.length)) break;
+        const cells = splitTableRow(curLine);
+        if (cells.length > maxCols) maxCols = cells.length;
+        bodyItems.push({ kind: "row", cells });
+        j += 1;
       }
       blocks.push(
         <div key={k++} className="md-table-wrap">
           <table className="md-table">
             <thead>
               <tr>
-                {headers.map((h, ci) => (
+                {Array.from({ length: maxCols }, (_, ci) => (
                   <th key={ci} style={{ textAlign: alignments[ci] ?? "left" }}>
-                    {renderInline(h, onOpenFile)}
+                    {renderInline(headers[ci] ?? "", onOpenFile)}
                   </th>
                 ))}
               </tr>
             </thead>
             <tbody>
-              {bodyRows.map((row, ri) => (
+              {bodyItems.map((item, ri) =>
+                item.kind === "trunc" ? (
+                  <tr key={ri} className="md-trunc-row">
+                    <td colSpan={maxCols}>{formatTruncatedBytesLabel(item.bytes)}</td>
+                  </tr>
+                ) : (
+                  <tr key={ri}>
+                    {Array.from({ length: maxCols }, (_, ci) => (
+                      <td key={ci} style={{ textAlign: alignments[ci] ?? "left" }}>
+                        {renderInline(item.cells[ci] ?? "", onOpenFile)}
+                      </td>
+                    ))}
+                  </tr>
+                ),
+              )}
+            </tbody>
+          </table>
+        </div>,
+      );
+      i = j - 1;
+      continue;
+    }
+    // Truncated pipe-table header directly followed by `<truncated N bytes>` + surviving pipe rows
+    if (
+      line.trim().startsWith("|") &&
+      splitTableRow(line).length >= 2 &&
+      i + 1 < lines.length &&
+      TRUNCATED_MARKER_RE.test(lines[i + 1]!)
+    ) {
+      const preHeaders = splitTableRow(line);
+      const truncBytes = TRUNCATED_MARKER_RE.exec(lines[i + 1]!)![1]!;
+      let j = i + 2;
+      const postRows: Array<{ cells: string[]; partial: boolean }> = [];
+      while (j < lines.length && isPipeTableBodyLine(lines[j]!)) {
+        const rawRow = lines[j]!;
+        const cells = splitTableRow(rawRow);
+        postRows.push({ cells, partial: !isStrictBracketedPipeRow(rawRow) });
+        j += 1;
+      }
+      if (postRows.length >= 1) {
+        const completePostCols = postRows.filter((r) => !r.partial).map((r) => r.cells.length);
+        const postTargetCols = completePostCols.length > 0 ? Math.max(...completePostCols) : Math.max(...postRows.map((r) => r.cells.length));
+        if (postTargetCols === preHeaders.length) {
+          blocks.push(
+            <div key={k++} className="md-table-wrap">
+              <table className="md-table">
+                <thead>
+                  <tr>
+                    {preHeaders.map((h, ci) => (
+                      <th key={ci} style={{ textAlign: "left" }}>
+                        {renderInline(h, onOpenFile)}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr className="md-trunc-row">
+                    <td colSpan={preHeaders.length}>{formatTruncatedBytesLabel(truncBytes)}</td>
+                  </tr>
+                  {postRows.map((r, ri) => (
+                    <tr key={ri}>
+                      {Array.from({ length: preHeaders.length }, (_, ci) => (
+                        <td key={ci} style={{ textAlign: "left" }}>
+                          {renderInline(r.cells[ci] ?? "", onOpenFile)}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>,
+          );
+          i = j - 1;
+          continue;
+        }
+        // Different table shapes before/after truncation: keep the pre-header note + truncation badge,
+        // and render surviving pipe rows cleanly as a header-less table instead of raw `| ... |` soup.
+        blocks.push(
+          <div key={k++} className="md-trunc" role="note">
+            <span>{formatTruncatedBytesLabel(truncBytes)}</span>
+          </div>,
+        );
+        const maxCols = Math.max(2, postTargetCols);
+        blocks.push(
+          <div key={k++} className="md-table-wrap">
+            <table className="md-table">
+              <tbody>
+                {postRows.map((r, ri) => {
+                  const padLeft = ri === 0 && r.cells.length < maxCols ? maxCols - r.cells.length : 0;
+                  return (
+                    <tr key={ri}>
+                      {Array.from({ length: maxCols }, (_, ci) => {
+                        const cellIdx = ci - padLeft;
+                        return (
+                          <td key={ci} style={{ textAlign: "left" }}>
+                            {cellIdx >= 0 ? renderInline(r.cells[cellIdx] ?? "", onOpenFile) : ""}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>,
+        );
+        i = j - 1;
+        continue;
+      }
+    }
+    // Header-less consecutive pipe rows (e.g. surviving rows after a mid-table truncation)
+    if (isStrictBracketedPipeRow(line) && i + 1 < lines.length && isStrictBracketedPipeRow(lines[i + 1]!)) {
+      const rows: string[][] = [];
+      let maxCols = 0;
+      let j = i;
+      while (j < lines.length && isStrictBracketedPipeRow(lines[j]!)) {
+        const cells = splitTableRow(lines[j]!);
+        if (cells.length > maxCols) maxCols = cells.length;
+        rows.push(cells);
+        j += 1;
+      }
+      blocks.push(
+        <div key={k++} className="md-table-wrap">
+          <table className="md-table">
+            <tbody>
+              {rows.map((cells, ri) => (
                 <tr key={ri}>
-                  {headers.map((_, ci) => (
-                    <td key={ci} style={{ textAlign: alignments[ci] ?? "left" }}>
-                      {renderInline(row[ci] ?? "", onOpenFile)}
+                  {Array.from({ length: maxCols }, (_, ci) => (
+                    <td key={ci} style={{ textAlign: "left" }}>
+                      {renderInline(cells[ci] ?? "", onOpenFile)}
                     </td>
                   ))}
                 </tr>

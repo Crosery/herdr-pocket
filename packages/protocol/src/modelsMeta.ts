@@ -34,8 +34,9 @@ const MODEL_FAMILY_THINKING_RULES: ReadonlyArray<readonly [RegExp, readonly stri
   [/^gemini-3(?:$|[-_.@])/i, ["low", "high"]],
   [/^gemma-4(?:$|[-_.@])/i, ["high"]],
   [/^(?:k3(?:$|[-_.@])|kimi-k2-thinking(?:$|[-_@])|kimi-for-coding(?:$|[-_@]))/i, ["low", "high", "max"]],
-  [/^claude-(?:[a-z0-9-]+-)?4[-.]6(?:$|[-_@])/i, ["low", "medium", "high", "max"]],
-  [/^claude-(?:(?:[a-z0-9-]+-)?(?:4[-.]5|5[-.]5)|3[-.]7)(?:$|[-_@])/i, ["low", "medium", "high"]],
+  [/^claude-(?:(?:opus|sonnet|haiku|fable)-)?(?:4[-.][789]|5(?:[-.]\d+)?)(?:$|[-_@[])/i, ["low", "medium", "high", "xhigh", "max"]],
+  [/^claude-(?:(?:opus|sonnet|haiku|fable)-)?4[-.]6(?:$|[-_@[])/i, ["low", "medium", "high", "max"]],
+  [/^claude-(?:(?:(?:opus|sonnet|haiku|fable)-)?4[-.]5|3[-.]7)(?:$|[-_@[])/i, ["low", "medium", "high"]],
   [/^(?:gpt-(?:5\.[2-9]\d*|6(?:\.\d+)?)|(?:.*-)?codex|mimo-v2\.6)(?:$|[-_.@])/i, ["low", "medium", "high", "xhigh"]],
   [/^(?:o1|o3|o4-mini|gpt-5(?:\.[01]|-(?:mini|nano))?)(?:$|[-_@])/i, ["low", "medium", "high"]],
 ];
@@ -931,8 +932,13 @@ function normalizeClaudeBracketModel(
   inner: string,
   catalog?: readonly AgentModelOption[],
 ): { model?: string; effort?: string } {
-  let clean = inner.replace(/\([^)]*(?:context|ctx|token)[^)]*\)/gi, "").trim();
+  let clean = inner
+    .replace(/\([^)]*(?:context|ctx|token|\d+(?:\.\d+)?\s*[kmg]\b)[^)]*\)/gi, "")
+    .replace(/\[(?:\d+(?:\.\d+)?[kmg])\]/gi, "")
+    .trim();
   if (!clean) return {};
+  // Ignore file names like `1 CLAUDE.md` or prose/tool tags.
+  if (/\.(?:md|json|ts|tsx|js|jsx|py|rs|txt|log)\b/i.test(clean)) return {};
 
   let effort: string | undefined;
   const parts = clean.split(/\s*[|·•]\s*/).map((s) => s.trim()).filter(Boolean);
@@ -949,7 +955,7 @@ function normalizeClaudeBracketModel(
     return { model: catalogHit.id, ...(effort ? { effort } : {}) };
   }
 
-  const famVer = /^(?:claude[\s-]+)?(opus|sonnet|haiku)[\s-]+(\d+(?:[.-]\d+)?)$/i.exec(clean);
+  const famVer = /^(?:claude[\s-]+)?(opus|sonnet|haiku|fable)[\s-]+(\d+(?:[.-]\d+)?)$/i.exec(clean);
   if (famVer?.[1] && famVer[2]) {
     return {
       model: `claude-${famVer[1].toLowerCase()}-${famVer[2].replace(/\./g, "-")}`,
@@ -960,7 +966,7 @@ function normalizeClaudeBracketModel(
   if (famOnly?.[1]) {
     return { model: famOnly[1].toLowerCase(), ...(effort ? { effort } : {}) };
   }
-  if (/^claude-[a-z0-9.-]+$/i.test(clean)) {
+  if (/^claude-(?:[a-z]|\d+[-.]\d+-[a-z])[a-z0-9._-]*$/i.test(clean) && !/^claude-\d+$/i.test(clean)) {
     return { model: clean.toLowerCase(), ...(effort ? { effort } : {}) };
   }
   return {};
@@ -970,15 +976,32 @@ function parseClaudeStatusLine(
   line: string,
   catalog?: readonly AgentModelOption[],
 ): { currentModel?: string; currentThinking?: string } | null {
+  const rawTrimmed = line.trim();
   const cleanLine = stripTerminalIcons(line).replace(/\s+/g, " ").trim();
   if (!cleanLine) return null;
 
+  // Skip pure subagent/tool completion lines (`✓ general-purpose [sonnet]: ...`, `◐ Bash: ...`, `Tokens 123`).
+  if (/^(?:[✓✔✗✘◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏●○•*+-]\s+|Tokens\s+\d)/i.test(rawTrimmed)) {
+    return null;
+  }
+  // Strip compact HUD metadata segments (`1 CLAUDE.md`, `4 MCPs`, `2 钩子`, `general-purpose [sonnet]`)
+  // instead of discarding the entire status line when `[Opus 5.5]` shares the same row.
+  const strippedLine = cleanLine
+    .replace(/\b\d+\s+(?:CLAUDE\.md|MCPs?)\b/gi, "")
+    .replace(/\d+\s*钩子/g, "")
+    .replace(/\bgeneral-purpose\s*\[[^\]]*\]/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!strippedLine || /^[\s|·•│─-]+$/.test(strippedLine)) {
+    return null;
+  }
+
   const extractLineEffort = (): string | undefined => {
-    const labeled = /\b(?:effort|thinking)\s*[:=]\s*(minimal|min|low|lo|medium|med|high|hi|xhigh|xhi|max|auto)\b/i.exec(cleanLine);
+    const labeled = /\b(?:effort|thinking)\s*[:=]\s*(minimal|min|low|lo|medium|med|high|hi|xhigh|xhi|max|auto)\b/i.exec(strippedLine);
     if (labeled?.[1]) return parseTerminalEffortToken(labeled[1], { allowAuto: true });
-    const suffixEff = /\b(minimal|low|medium|high|xhigh|max)\s+effort\b/i.exec(cleanLine);
+    const suffixEff = /\b(minimal|low|medium|high|xhigh|max)\s+effort\b/i.exec(strippedLine);
     if (suffixEff?.[1]) return parseTerminalEffortToken(suffixEff[1], { allowAuto: false });
-    for (const segs of splitStatusColumnsAndSegments(line)) {
+    for (const segs of splitStatusColumnsAndSegments(strippedLine)) {
       if (segs.length < 2) continue;
       for (const seg of segs) {
         const eff = parseTerminalEffortToken(seg, { allowAuto: true });
@@ -988,7 +1011,7 @@ function parseClaudeStatusLine(
     return undefined;
   };
 
-  for (const m of cleanLine.matchAll(/\[([^\[\]]{2,64})\]/g)) {
+  for (const m of strippedLine.matchAll(/\[([^\[\]]{2,64})\]/g)) {
     const parsed = normalizeClaudeBracketModel(m[1]!, catalog);
     if (parsed.model) {
       const eff = parsed.effort ?? extractLineEffort();
@@ -999,13 +1022,18 @@ function parseClaudeStatusLine(
     }
   }
 
-  for (const segs of splitStatusColumnsAndSegments(line)) {
-    for (const seg of segs) {
-      if (/^claude-[a-z0-9._-]+$/i.test(seg)) {
-        const hit = matchCatalogOption(catalog, seg);
-        const eff = extractLineEffort() ?? extractModelExplicitEffort(hit?.id ?? seg);
+  const hasCtxStatusBar = /(?:^|[·•|])\s*ctx\s+\d+%/i.test(strippedLine);
+
+  for (const segs of splitStatusColumnsAndSegments(strippedLine)) {
+    for (let idx = 0; idx < segs.length; idx += 1) {
+      const seg = segs[idx]!;
+      const hasContextTag = /\[(?:\d+(?:\.\d+)?[kmg])\]/i.test(seg);
+      const segNoCtx = seg.replace(/\[(?:\d+(?:\.\d+)?[kmg])\]/gi, "").trim();
+      if (/^claude-(?:[a-z]|\d+[-.]\d+-[a-z])[a-z0-9._-]*$/i.test(segNoCtx) && !/^claude-\d+$/i.test(segNoCtx)) {
+        const hit = matchCatalogOption(catalog, segNoCtx);
+        const eff = extractLineEffort() ?? extractModelExplicitEffort(hit?.id ?? segNoCtx);
         return {
-          currentModel: hit?.id ?? seg.toLowerCase(),
+          currentModel: hit?.id ?? segNoCtx.toLowerCase(),
           ...(eff ? { currentThinking: eff } : {}),
         };
       }
@@ -1017,6 +1045,25 @@ function parseClaudeStatusLine(
             currentModel: parsed.model,
             ...(eff ? { currentThinking: eff } : {}),
           };
+        }
+        // Custom gateway / proxy model on Claude Code's status bar (e.g. `gemini-4-argon[1m] · ctx 24%`).
+        // Require a catalog match, a `[1m]`/`[200k]` context tag, or a digit-bearing version token so
+        // repo/directory names like `herdr-pocket · main · ctx 24%` are never misread as models.
+        if (
+          hasCtxStatusBar &&
+          idx === 0 &&
+          /^(?:[a-z0-9._-]+\/)?[a-z][a-z0-9._:-]{2,80}$/i.test(segNoCtx) &&
+          !/^(?:ctx|tokens?|mcp|bypass|shift|esc|tab|ctrl|alt)$/i.test(segNoCtx)
+        ) {
+          const hit = matchCatalogOption(catalog, segNoCtx);
+          const looksLikeVersionedModel = hasContextTag || /[-._/]\d/.test(segNoCtx);
+          if (hit || looksLikeVersionedModel) {
+            const eff = extractLineEffort() ?? extractModelExplicitEffort(hit?.id ?? segNoCtx);
+            return {
+              currentModel: hit?.id ?? segNoCtx,
+              ...(eff ? { currentThinking: eff } : {}),
+            };
+          }
         }
       }
     }
