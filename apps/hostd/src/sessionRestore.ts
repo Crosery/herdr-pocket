@@ -566,7 +566,10 @@ export class AgentSessionRestorer {
   }
 
   private bootId(): string | undefined {
-    return this.deps.bootId ? this.deps.bootId() : currentBootId();
+    if (this.deps.bootId) return this.deps.bootId();
+    // If caller explicitly mocks `bootBucket` (e.g. unit tests), do not let the host Linux `boot_id` shadow it.
+    if (this.deps.bootBucket) return undefined;
+    return currentBootId();
   }
 
   private hasRebooted(): boolean {

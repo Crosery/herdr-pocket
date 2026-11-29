@@ -1091,6 +1091,63 @@ describe("AgentSessionRestorer lifecycle and crash recovery", () => {
       assert.equal(rec4.resumedInPlace, 1);
       assert.deepEqual(sent4, ["t_idle"]);
       r4.stop();
+
+      // Linux bootId reboot detection: distinct bootId triggers reboot even when bootBucket stays equal
+      const statePath5 = join(dir, "restore-bootid.json");
+      const terms5 = new Map<string, HcTerminal>([
+        ["t_bid", { address: "t_bid", state: "live", keep: false, pid: 10, created_ms: 10, cwd: dir }],
+      ]);
+      const agents5 = [
+        makeAgent({ localId: "t_bid", harness: "claude-code", sessionKey: "claude:cccc9999-3333-3333-3333-333333333333", cwd: dir }),
+      ];
+      const before5 = new AgentSessionRestorer({
+        statePath: statePath5,
+        getTerminals: () => terms5,
+        refreshLiveTerminals: async () => {},
+        listAllTerminals: async () => [...terms5.values()],
+        setKeep: async () => {},
+        sendToTerminal: async () => {},
+        snapshotTerminalTail: async () => "",
+        respawnTerminal: async () => ({ space: "", tab: "", terminal: "tnew" }),
+        unifloResume: async () => null,
+        installedLaunchers: async () => ["claude"],
+        collectAgents: () => agents5,
+        log: () => {},
+        now: () => t4,
+        bootBucket: () => 95_000,
+        bootId: () => "boot-uuid-aaa",
+      });
+      before5.observe(terms5, agents5);
+      before5.stop();
+
+      let bidRespawned = 0;
+      const after5 = new AgentSessionRestorer({
+        statePath: statePath5,
+        getTerminals: () => new Map(),
+        refreshLiveTerminals: async () => {},
+        listAllTerminals: async () => [
+          { address: "t_bid", state: "finished", keep: false, exit_code: null, reason: "stopped_by_restart", created_ms: 10 },
+        ],
+        setKeep: async () => {},
+        sendToTerminal: async () => {},
+        snapshotTerminalTail: async () => "",
+        respawnTerminal: async () => {
+          bidRespawned += 1;
+          return { space: "sp1", tab: "tb1", terminal: "t_bid_new" };
+        },
+        unifloResume: async () => ({ supported: true, argv: ["claude", "--resume", "cccc9999-3333-3333-3333-333333333333"], cwd: dir }),
+        installedLaunchers: async () => ["claude"],
+        collectAgents: () => [],
+        log: () => {},
+        now: () => t4 + 30_000,
+        bootBucket: () => 95_000,
+        bootId: () => "boot-uuid-bbb",
+        staggerMs: 0,
+      });
+      const rec5 = await after5.runRecoveryPass();
+      assert.equal(rec5.respawned, 1);
+      assert.equal(bidRespawned, 1);
+      after5.stop();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
