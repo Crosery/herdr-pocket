@@ -15,6 +15,7 @@ import {
   parseSlashCommandTag,
   sameMessage,
   summarizeAskQuestionInput,
+  unwrapPastedContent,
   type Agent,
   type ChatDisplayMode,
   type ConvEvent,
@@ -1109,7 +1110,8 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
         </View>
       );
     case "user":
-      return <UserBubble text={item.text} injected={item.injected} ts={item.ts} pictures={item.pictures} />;
+      // Row text stays as the transcript has it (send matching needs the paste boundaries); show it without paste tags.
+      return <UserBubble text={unwrapPastedContent(item.text).text} injected={item.injected} ts={item.ts} pictures={item.pictures} />;
     case "pending":
       return <UserBubble text={item.text} pictures={item.pictures} send={item.send} agentKey={item.agentKey} />;
     case "terminal_queued":

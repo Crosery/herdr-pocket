@@ -515,8 +515,29 @@ export function splitFiles(message: string): { text: string; lines: string[]; co
 const foldMessageText = (s: string) =>
   s.replace(/[\s\u200B-\u200D\uFEFF\u2060\u00AD]+/g, "");
 
-/** Whether a conversation copy matches what was typed/sent, ignoring attached picture marks and PTY whitespace shifts. */
-export function sameMessage(said: string, sent: string, hasFiles?: boolean): boolean {
+/**
+ * A harness-wrapped paste block: `<pasted_content id="3ffa">…</pasted_content>` (the closing tag
+ * may repeat the attributes). Lazy and paired, so two blocks in one message stay two blocks.
+ */
+const PASTED_CONTENT_BLOCK = /<pasted_content\b[^>\n]*>[ \t]*\r?\n?([\s\S]*?)\r?\n?[ \t]*<\/pasted_content\b[^>\n]*>/gi;
+
+/**
+ * Unwraps harness paste blocks (`<pasted_content id="…">…</pasted_content>`) that some agent
+ * TUIs write into the transcript around a long or multi-line paste. `text` is the message as the
+ * person reads it (tags removed, bodies kept in place); `pasted` lists the bodies in order, empty
+ * when the message has no such block. Unclosed tags are left as they are.
+ */
+export function unwrapPastedContent(message: string): { text: string; pasted: string[] } {
+  if (!message.includes("<pasted_content")) return { text: message, pasted: [] };
+  const pasted: string[] = [];
+  const text = message.replace(PASTED_CONTENT_BLOCK, (_m, body: string) => {
+    pasted.push(body);
+    return body;
+  });
+  return pasted.length ? { text, pasted } : { text: message, pasted: [] };
+}
+
+function sameMessagePlain(said: string, sent: string, hasFiles?: boolean): boolean {
   const a = splitFiles(said);
   const b = splitFiles(sent);
   const ta = foldMessageText(a.text);
@@ -524,6 +545,24 @@ export function sameMessage(said: string, sent: string, hasFiles?: boolean): boo
   if (ta !== tb) return false;
   if (!tb) return hasFiles ? a.count > 0 : a.count > 0 || b.count === 0;
   return true;
+}
+
+/**
+ * Whether a conversation copy matches what was typed/sent, ignoring attached picture marks and PTY whitespace shifts.
+ * A transcript copy whose words arrived as one paste block (`<pasted_content …>`) matches the text that was sent
+ * even when the agent's input box already held other characters in front of the paste (a draft or stray IME
+ * keys typed in the terminal): the paste body alone is exactly what the client delivered.
+ */
+export function sameMessage(said: string, sent: string, hasFiles?: boolean): boolean {
+  if (sameMessagePlain(said, sent, hasFiles)) return true;
+  const a = unwrapPastedContent(said);
+  const b = unwrapPastedContent(sent);
+  if (!a.pasted.length && !b.pasted.length) return false;
+  if (sameMessagePlain(a.text, b.text, hasFiles)) return true;
+  // Text outside the paste block came from the terminal's input box, not from the sender.
+  if (a.pasted.length && sameMessagePlain(a.pasted.join("\n"), b.text, hasFiles)) return true;
+  if (b.pasted.length && sameMessagePlain(a.text, b.pasted.join("\n"), hasFiles)) return true;
+  return false;
 }
 
 const ANSI_ESCAPE_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]/g;
@@ -1573,6 +1612,7 @@ export type PortalInputAction =
   | { type: "text"; text: string }
   | { type: "clipboard"; action: "get" | "set"; text?: string }
   | { type: "config"; fps?: number; maxWidth?: number; quality?: number; showCursor?: boolean }
+  | { type: "viewport"; width: number; height: number; dpr?: number }
   | { type: "promptPermission"; kind: "accessibility" | "screenRecording" }
   | { type: "navigate"; action: "goto" | "back" | "forward" | "reload"; url?: string }
   | { type: "ack"; seq: number };

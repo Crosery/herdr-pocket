@@ -545,6 +545,29 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
         (raw.data ? Math.floor((raw.data.length * 3) / 4) : 0),
       ...(resolvedTransport ? { transport: resolvedTransport } : {}),
     };
+    const directActive = hasDirectFrameListeners(hostId, frame.portalId);
+    if (directActive) {
+      dispatchDirectFrame(hostId, frame);
+      // Throttle React store updates while direct canvas listeners own high-FPS rendering.
+      const dKey = directFrameKey(hostId, frame.portalId);
+      const prevState = portalStore.get();
+      const curFrame = prevState.framesById[frame.portalId];
+      const existing = prevState.itemsById[frame.portalId];
+      const metaChanged = Boolean(
+        !curFrame ||
+          (existing &&
+            (existing.streamError ||
+              existing.width !== frame.width ||
+              existing.height !== frame.height ||
+              (!existing.egoSpace && frame.url && frame.url !== existing.url))),
+      );
+      const now = Date.now();
+      const lastCommit = lastDirectStoreCommitAt.get(dKey) ?? 0;
+      if (!metaChanged && now - lastCommit < 1_200) {
+        return;
+      }
+      lastDirectStoreCommitAt.set(dKey, now);
+    }
     setState((prev) => {
       const cur = prev.framesById[frame.portalId];
       if (cur && cur.seq >= frame.seq && cur.at >= frame.at) return prev;
@@ -576,6 +599,62 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
         ...(nextItem ? { itemsById: { ...prev.itemsById, [frame.portalId]: nextItem } } : {}),
       };
     });
+  }
+}
+
+const directFrameListeners = new Map<string, Set<(frame: PortalFramePayload) => void>>();
+const lastDirectStoreCommitAt = new Map<string, number>();
+
+function directFrameKey(hostId: string | undefined, portalId: string): string {
+  return hostId ? `${hostId}\u0000${portalId}` : portalId;
+}
+
+/**
+ * Zero-React-render frame subscription for high-FPS `<canvas>` renderers (`PortalRemoteStage`).
+ * Delivers incoming binary/JPEG frames directly without cloning `portalStore` on every frame.
+ */
+export function subscribePortalFrameDirect(
+  hostId: string,
+  portalId: string,
+  cb: (frame: PortalFramePayload) => void,
+): () => void {
+  const key = directFrameKey(hostId, portalId);
+  let set = directFrameListeners.get(key);
+  if (!set) {
+    set = new Set();
+    directFrameListeners.set(key, set);
+  }
+  set.add(cb);
+  const existing = portalStore.get().framesById[portalId];
+  if (existing) cb(existing);
+  return () => {
+    const s = directFrameListeners.get(key);
+    if (!s) return;
+    s.delete(cb);
+    if (s.size === 0) {
+      directFrameListeners.delete(key);
+      lastDirectStoreCommitAt.delete(key);
+    }
+  };
+}
+
+function hasDirectFrameListeners(hostId: string | undefined, portalId: string): boolean {
+  const scoped = directFrameListeners.get(directFrameKey(hostId, portalId));
+  if (scoped && scoped.size > 0) return true;
+  const bare = directFrameListeners.get(portalId);
+  return Boolean(bare && bare.size > 0);
+}
+
+function dispatchDirectFrame(hostId: string | undefined, frame: PortalFramePayload): void {
+  const scoped = directFrameListeners.get(directFrameKey(hostId, frame.portalId));
+  if (scoped) {
+    for (const cb of scoped) cb(frame);
+  }
+  if (hostId) {
+    const bare = directFrameListeners.get(frame.portalId);
+    if (bare) {
+      for (const cb of bare) cb(frame);
+    }
   }
 }
 

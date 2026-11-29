@@ -2373,6 +2373,13 @@ export const mockApi = {
       } else if (input?.type === "text") {
         meta.lastAction = `text:${String(input.text ?? "").slice(0, 14)}`;
         emitMockPortalFrame(item);
+      } else if (input?.type === "viewport") {
+        const w = Math.max(320, Math.min(2560, Math.round(input.width || 1280)));
+        const h = Math.max(240, Math.min(2000, Math.round(input.height || 820)));
+        item.width = w;
+        item.height = h;
+        meta.lastAction = `viewport:${w}x${h}`;
+        emitMockPortalFrame(item);
       } else if (input?.type === "config") {
         if (typeof input.fps === "number") meta.fps = Math.max(0, Math.min(60, input.fps));
         if (typeof input.maxWidth === "number") meta.maxWidth = Math.max(480, Math.min(3840, input.maxWidth));

@@ -923,6 +923,7 @@ export class HerdrApp {
       names?: AppNames;
       herdr?: {
         agents: Array<{ workspace_id?: string }>;
+        workspaces?: Array<{ id: string; label: string }>;
         call: (method: string, params: unknown) => Promise<unknown>;
       };
     } = {},
@@ -930,6 +931,17 @@ export class HerdrApp {
     const reqId = opts.spaceId?.trim() || "";
     const reqName = opts.spaceName?.trim() || "";
     if (!reqId && !reqName) throw new Error("需要提供 spaceId 或 spaceName");
+
+    // Synthetic read-only `herdr:<wsId>` workspace: close directly in `herdr` TUI without touching `herdr-app`.
+    if (reqId.startsWith("herdr:")) {
+      const wsId = reqId.slice(6).trim();
+      let closedTerminals = 0;
+      if (wsId && deps.herdr) {
+        closedTerminals = deps.herdr.agents.filter((a) => a.workspace_id === wsId).length;
+        await deps.herdr.call("workspace.close", { workspace_id: wsId, close_group: true }).catch(() => {});
+      }
+      return { closedTerminals };
+    }
 
     let targetId = reqId;
     if (!targetId && reqName) {

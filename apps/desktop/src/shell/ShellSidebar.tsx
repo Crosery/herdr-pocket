@@ -745,6 +745,7 @@ export const ShellSidebar = memo(function ShellSidebar({
         }));
       }
       refreshHostSpaces(target.deviceId);
+      void pullHostDocNow(target.deviceId);
       void rpcCall(target.deviceId, "agents.list", { includeShells: true })
         .then((res) => {
           liveStore.set((prev) => ({ ...prev, agents: { ...prev.agents, [target.deviceId]: res.agents } }));

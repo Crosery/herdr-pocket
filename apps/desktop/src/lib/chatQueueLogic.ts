@@ -99,6 +99,7 @@ function rowStartTs(row: ChatRow): number {
 }
 
 function transcriptForm(row: Extract<ChatRow, { kind: "user" }>): string {
+  if (row.matchText) return row.matchText;
   const attached = row.attachedLines ?? [];
   return attached.length > 0
     ? [row.text, ...attached].filter(Boolean).join("\n")

@@ -463,12 +463,24 @@ export function extractHostHerdrDoc(
     return created;
   };
 
-  // Seed spaces from baseDoc first to keep their exact order, IDs, folders, and extra metadata.
+  // Seed spaces from baseDoc first to keep their exact order, IDs, folders, and extra metadata,
+  // but never resurrect empty (`tabs: []`) spaces that are no longer present in live `hostSpaces`.
+  const liveSpaceIds = new Set(hostSpaces.map((s) => s.id).filter(Boolean));
+  const liveSpaceNames = new Set(hostSpaces.map((s) => s.name.trim()).filter(Boolean));
   const prevTabMap = new Map<string, HerdrDocTab>();
   for (const rawSp of baseDoc?.spaces ?? []) {
     if (!rawSp || typeof rawSp !== "object") continue;
+    const rawTabs = rawSp.tabs ?? [];
+    if (
+      hostSpaces.length > 0 &&
+      rawTabs.length === 0 &&
+      !(rawSp.id && liveSpaceIds.has(rawSp.id)) &&
+      !(rawSp.name?.trim() && liveSpaceNames.has(rawSp.name.trim()))
+    ) {
+      continue;
+    }
     const id = rawSp.id && !usedSpaceIds.has(rawSp.id) ? (usedSpaceIds.add(rawSp.id), rawSp.id) : freshHerdrId("sp", usedSpaceIds);
-    for (const rt of rawSp.tabs ?? []) {
+    for (const rt of rawTabs) {
       if (rt?.id) prevTabMap.set(`${id}\u0000${rt.id}`, rt);
     }
     const { tabs: _dropTabs, ...restSpace } = rawSp;

@@ -1,24 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Activity,
   ArrowLeft,
   ArrowRight,
   Camera,
+  Check,
   Columns2,
   Copy,
   ExternalLink,
+  Gauge,
   Globe,
   Hand,
   LayoutGrid,
+  MoreHorizontal,
   Play,
   Plus,
   RefreshCw,
   RotateCw,
   Shield,
   Sparkles,
-  Square,
   Trash2,
-  UserRound,
   X,
 } from "lucide-react";
 import type {
@@ -37,7 +39,14 @@ import {
 } from "../lib/portalClient";
 import { rpcCall } from "../lib/relay";
 import { openBrowserHub } from "../shell/shellStore";
-import { PocketBadge, PocketButton, PocketIconButton, useToast } from "./PocketUI";
+import {
+  PocketBadge,
+  PocketButton,
+  PocketIconButton,
+  PocketInput,
+  PocketModal,
+  useToast,
+} from "./PocketUI";
 import { PortalRemoteStage, type StageStreamMetrics } from "./PortalRemoteStage";
 import "../styles/ai-browser.css";
 
@@ -100,16 +109,19 @@ export function AiBrowserTabPane({
 }) {
   const toast = useToast();
   const resolvedPortalId = portalId || `ptl-aib-${spaceId}`;
+  // Subscribe only to lightweight metadata — never to `framesById`, so high-FPS frames cause zero React re-renders.
   const portalItem = portalStore.use((s) => s.itemsById[resolvedPortalId]);
-  const frame = portalStore.use((s) => s.framesById[resolvedPortalId]);
 
   const [space, setSpace] = useState<BrowserSpaceSummary | null>(null);
   const [urlDraft, setUrlDraft] = useState("");
   const [urlFocused, setUrlFocused] = useState(false);
   const [busyOp, setBusyOp] = useState<string | null>(null);
+  const [showStreamStats, setShowStreamStats] = useState(false);
   const [streamMetrics, setStreamMetrics] = useState<StageStreamMetrics>({ fps: 0, kbps: 0 });
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [morePos, setMorePos] = useState<{ left: number; top: number } | null>(null);
+  const [finishConfirmOpen, setFinishConfirmOpen] = useState(false);
 
   // Network Inspector state
   const [netOpen, setNetOpen] = useState(false);
@@ -123,9 +135,12 @@ export function AiBrowserTabPane({
   const [selectedBody, setSelectedBody] = useState<BrowserNetworkBodyResult | null>(null);
   const [bodyLoading, setBodyLoading] = useState(false);
 
-  // Stage size measurement for accurate ghost cursor mapping
+  // Stage size measurement for accurate ghost cursor mapping & viewport syncing
   const stageWrapRef = useRef<HTMLDivElement | null>(null);
+  const moreBtnRef = useRef<HTMLButtonElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const [stageBox, setStageBox] = useState({ width: 960, height: 540 });
+  const lastViewportRef = useRef<{ width: number; height: number; dpr: number } | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   useEffect(() => {
@@ -143,6 +158,30 @@ export function AiBrowserTabPane({
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  // Dismiss "⋯" popover on outside click, Escape, window resize, or global popover-close signal
+  useEffect(() => {
+    if (!morePos) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (moreMenuRef.current?.contains(target) || moreBtnRef.current?.contains(target)) return;
+      setMorePos(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMorePos(null);
+    };
+    const onCloseAll = () => setMorePos(null);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("resize", onCloseAll);
+    window.addEventListener("pocket:close-popovers", onCloseAll);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("resize", onCloseAll);
+      window.removeEventListener("pocket:close-popovers", onCloseAll);
+    };
+  }, [morePos]);
 
   const refreshStatus = useCallback(async () => {
     try {
@@ -162,14 +201,14 @@ export function AiBrowserTabPane({
   useEffect(() => {
     const stopHost = subscribeHostPortals(hostId);
     void refreshStatus();
-    const timer = setInterval(() => void refreshStatus(), 3_000);
+    const timer = setInterval(() => void refreshStatus(), 3_500);
     return () => {
       stopHost();
       clearInterval(timer);
     };
   }, [hostId, refreshStatus]);
 
-  // Trigger fast status refresh whenever portal metadata changes (activePage, ownership, networkCount)
+  // Trigger fast status refresh whenever portal metadata changes (activePage, ownership, url)
   useEffect(() => {
     if (!portalItem) return;
     void refreshStatus();
@@ -180,17 +219,52 @@ export function AiBrowserTabPane({
     refreshStatus,
   ]);
 
-  // Subscribe live CDP frames for this AI browser space
+  const hasLiveSession = Boolean(space?.pages.length || portalItem);
+  const hasLiveSessionRef = useRef(hasLiveSession);
+  hasLiveSessionRef.current = hasLiveSession;
+
+  // Subscribe live CDP frames — never depends on stageBox.width to avoid re-subscribe churn during split drags.
   useEffect(() => {
     if (!portalItem && !space?.pages.length) return;
-    const maxWidth = Math.min(1440, Math.max(960, Math.round(stageBox.width * Math.min(2, window.devicePixelRatio || 1))));
     return subscribePortalFrames(hostId, resolvedPortalId, {
-      fps: 24,
-      maxWidth,
-      quality: 82,
+      fps: 30,
+      maxWidth: 2560,
+      quality: 68,
       showCursor: true,
     });
-  }, [hostId, portalItem?.id, resolvedPortalId, space?.pages.length, stageBox.width]);
+  }, [hostId, portalItem?.id, resolvedPortalId, space?.pages.length]);
+
+  const syncViewportToHost = useCallback(
+    (vp: { width: number; height: number; dpr: number }) => {
+      lastViewportRef.current = vp;
+      if (!hasLiveSessionRef.current) return;
+      void rpcCall(
+        hostId,
+        "portal.input",
+        {
+          portalId: resolvedPortalId,
+          input: { type: "viewport", width: vp.width, height: vp.height, dpr: vp.dpr },
+        },
+        4_000,
+      ).catch(() => {});
+    },
+    [hostId, resolvedPortalId],
+  );
+
+  // Sync stage viewport once a brand-new space becomes live so headless Chromium matches pane aspect ratio immediately.
+  useEffect(() => {
+    if (!hasLiveSession || !lastViewportRef.current) return;
+    const vp = lastViewportRef.current;
+    void rpcCall(
+      hostId,
+      "portal.input",
+      {
+        portalId: resolvedPortalId,
+        input: { type: "viewport", width: vp.width, height: vp.height, dpr: vp.dpr },
+      },
+      4_000,
+    ).catch(() => {});
+  }, [hasLiveSession, hostId, portalItem?.id, resolvedPortalId]);
 
   // Sync address bar with live URL
   const activePage = useMemo(() => {
@@ -198,7 +272,7 @@ export function AiBrowserTabPane({
     return space.pages.find((p) => p.active) ?? space.pages[0] ?? null;
   }, [space]);
 
-  const currentUrl = frame?.url || activePage?.url || portalItem?.url || "";
+  const currentUrl = portalItem?.url || activePage?.url || "";
   useEffect(() => {
     if (!urlFocused && currentUrl && currentUrl !== "about:blank") {
       setUrlDraft(currentUrl);
@@ -294,7 +368,11 @@ export function AiBrowserTabPane({
       setBusyOp(opLabel);
       try {
         const res = await rpcCall(hostId, "browser.act", { spaceId, actor: "user", ...params }, 30_000);
-        if (successMsg) toast(successMsg);
+        if (res?.ok && successMsg) {
+          toast(successMsg);
+        } else if (res && !res.ok) {
+          toast(res.note || "浏览器操作未成功", true);
+        }
         await refreshStatus();
         return res;
       } catch (err) {
@@ -312,9 +390,10 @@ export function AiBrowserTabPane({
     let target = urlDraft.trim();
     if (!target) return;
     if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target)) {
-      target = target.includes(".") && !target.includes(" ")
-        ? `https://${target}`
-        : `https://www.bing.com/search?q=${encodeURIComponent(target)}`;
+      target =
+        target.includes(".") && !target.includes(" ")
+          ? `https://${target}`
+          : `https://www.bing.com/search?q=${encodeURIComponent(target)}`;
     }
     setUrlFocused(false);
     const hasPages = Boolean(space?.pages.length);
@@ -336,15 +415,24 @@ export function AiBrowserTabPane({
     [hostId, resolvedPortalId],
   );
 
-  const ownership = portalItem?.aiBrowserOwnership ?? space?.ownership ?? "agentWorking";
+  const ownership = portalItem?.aiBrowserOwnership ?? space?.ownership ?? "user";
+  const isAiAssociated = Boolean(
+    space?.kind === "ai" ||
+      space?.ownerAgentId ||
+      space?.handoffReason ||
+      ownership === "agentWorking" ||
+      ownership === "agentHandoff",
+  );
   const statusText =
     portalItem?.aiBrowserStatusText ??
     space?.statusText ??
     (ownership === "agentHandoff"
       ? space?.handoffReason || "AI 需要你协助完成后再继续"
-      : ownership === "user"
-        ? "当前由你接管，可直接点击、滚轮和键盘输入"
-        : "AI 正在操控内置跨平台 Chromium 会话");
+      : ownership === "agentWorking"
+        ? "AI 正在操控页面"
+        : isAiAssociated
+          ? "你已接管，完成后可交还 AI"
+          : "自由浏览");
   const networkCount = portalItem?.aiBrowserNetworkCount ?? space?.networkCount ?? netTotal;
 
   const syntheticItem: PortalItem = useMemo(
@@ -353,31 +441,43 @@ export function AiBrowserTabPane({
         id: resolvedPortalId,
         hostId,
         kind: "browser",
-        title: space?.name || title || "AI 浏览器",
+        title: space?.name || title || "浏览器空间",
         url: currentUrl || "about:blank",
         canInteract: true,
-        width: frame?.width ?? 1280,
-        height: frame?.height ?? 800,
+        width: Math.max(320, Math.round(stageBox.width)),
+        height: Math.max(240, Math.round(stageBox.height)),
         createdAt: space?.createdAt ?? Date.now(),
         updatedAt: space?.updatedAt ?? Date.now(),
         aiBrowserSpaceId: spaceId,
         aiBrowserPageLabel: activePage?.label ?? "p1",
         aiBrowserOwnership: ownership,
       },
-    [activePage?.label, currentUrl, frame?.height, frame?.width, hostId, ownership, portalItem, resolvedPortalId, space, spaceId, title],
+    [
+      activePage?.label,
+      currentUrl,
+      hostId,
+      ownership,
+      portalItem,
+      resolvedPortalId,
+      space,
+      spaceId,
+      stageBox.height,
+      stageBox.width,
+      title,
+    ],
   );
 
   const showGhostCursor = Boolean(
     activeCursor &&
       ownership === "agentWorking" &&
       nowTick - activeCursor.at < 6_500 &&
-      frame,
+      hasLiveSession,
   );
 
   const ghostOverlayGeometry = useMemo(() => {
     if (!showGhostCursor || !activeCursor) return null;
-    const imgW = frame?.width ?? syntheticItem.width ?? 1280;
-    const imgH = frame?.height ?? syntheticItem.height ?? 800;
+    const imgW = syntheticItem.width ?? 1280;
+    const imgH = syntheticItem.height ?? 820;
     const { drawLeft, drawTop, drawW, drawH } = computeContainedRect(
       stageBox.width,
       stageBox.height,
@@ -406,44 +506,181 @@ export function AiBrowserTabPane({
         : null,
       label: activeCursor.label,
     };
-  }, [activeCursor, frame?.height, frame?.width, pan.x, pan.y, showGhostCursor, stageBox.height, stageBox.width, syntheticItem.height, syntheticItem.width, zoom]);
+  }, [
+    activeCursor,
+    pan.x,
+    pan.y,
+    showGhostCursor,
+    stageBox.height,
+    stageBox.width,
+    syntheticItem.height,
+    syntheticItem.width,
+    zoom,
+  ]);
 
   const selectedEntry = useMemo(
     () => netEntries.find((e) => e.requestId === selectedReqId) ?? null,
     [netEntries, selectedReqId],
   );
 
-  const hasLiveSession = Boolean(space?.pages.length || portalItem || frame);
   const profileLabel = space?.profileLabel || "Pocket 持久";
   const isEphemeralProfile = Boolean(
     space?.profileId?.startsWith("ephemeral") || profileLabel.includes("临时") || profileLabel.includes("无痕"),
   );
+  const pages = space?.pages ?? [];
+  const showMultiTabs = pages.length >= 2;
+
+  const toggleMoreMenu = () => {
+    if (morePos) {
+      setMorePos(null);
+      return;
+    }
+    const btn = moreBtnRef.current;
+    if (!btn) return;
+    const r = btn.getBoundingClientRect();
+    const menuW = 224;
+    const left = Math.max(10, Math.min(window.innerWidth - menuW - 10, r.right - menuW));
+    const top = Math.min(window.innerHeight - 300, r.bottom + 6);
+    setMorePos({ left, top });
+  };
 
   return (
     <div className="aib-root" data-testid="ai-browser-tab-pane">
-      {/* Top chrome: sub-tabs + nav + address bar */}
-      <div className="aib-top-strip">
-        <div className="aib-subtabs-row">
-          <PocketButton
+      {/* Row 1 (38px): Clean Ego-style single primary toolbar */}
+      <div className="aib-bar">
+        <div className="aib-nav-group">
+          <PocketIconButton
             size="sm"
-            variant="soft"
-            className="aib-hub-btn"
-            title="打开全局浏览器空间总览"
+            className="aib-icon-btn"
+            tooltip="浏览器空间总览"
             aria-label="空间总览"
             onClick={() => openBrowserHub()}
           >
-            <LayoutGrid size={13} />
-            <span className="aib-btn-label-opt">空间总览</span>
-          </PocketButton>
-          <div className="aib-subtabs-list" role="tablist" aria-label="AI 浏览器标签页">
-            {(space?.pages ?? []).map((pg) => (
+            <LayoutGrid size={14} />
+          </PocketIconButton>
+          <PocketIconButton
+            size="sm"
+            className="aib-icon-btn"
+            tooltip="后退"
+            aria-label="后退"
+            disabled={busyOp !== null || !hasLiveSession}
+            onClick={() => void runAct("back", { op: "back", page: activePage?.label })}
+          >
+            <ArrowLeft size={14} />
+          </PocketIconButton>
+          <PocketIconButton
+            size="sm"
+            className="aib-icon-btn"
+            tooltip="前进"
+            aria-label="前进"
+            disabled={busyOp !== null || !hasLiveSession}
+            onClick={() => void runAct("forward", { op: "forward", page: activePage?.label })}
+          >
+            <ArrowRight size={14} />
+          </PocketIconButton>
+          <PocketIconButton
+            size="sm"
+            className="aib-icon-btn"
+            tooltip="刷新页面"
+            aria-label="刷新页面"
+            disabled={busyOp !== null || !hasLiveSession}
+            onClick={() => void runAct("reload", { op: "reload", page: activePage?.label })}
+          >
+            <RotateCw size={13.5} className={busyOp === "reload" ? "pk-spin" : undefined} />
+          </PocketIconButton>
+        </div>
+
+        <form className="aib-url-form" onSubmit={(e) => void handleNavigateSubmit(e)}>
+          <span
+            className={`aib-url-status-dot ${
+              ownership === "agentHandoff"
+                ? "is-handoff"
+                : ownership === "agentWorking"
+                  ? "is-working"
+                  : "is-user"
+            }`}
+            title={statusText}
+            aria-label={statusText}
+          />
+          <PocketInput
+            mono
+            className={`aib-url-input${isEphemeralProfile ? " has-ephemeral" : ""}${showStreamStats && streamMetrics.fps > 0 ? " has-fps" : ""}`}
+            value={urlDraft}
+            placeholder="输入网址或搜索词并按 Enter"
+            aria-label="AI 浏览器地址栏"
+            onFocus={() => setUrlFocused(true)}
+            onBlur={() => setUrlFocused(false)}
+            onChange={(e) => setUrlDraft(e.target.value)}
+          />
+          <div className="aib-url-trail">
+            {isEphemeralProfile ? (
+              <span className="aib-ephemeral-pill mono" title="临时隔离上下文（关闭即清理）">
+                <Shield size={11} />
+                <span className="aib-ephemeral-text">临时隔离</span>
+              </span>
+            ) : null}
+            {showStreamStats && streamMetrics.fps > 0 ? (
+              <span className="aib-fps-pill mono" title={`画面传输速率：${streamMetrics.fps} fps · ${streamMetrics.kbps} KB/s`}>
+                {streamMetrics.fps} fps
+              </span>
+            ) : null}
+          </div>
+        </form>
+
+        <div className="aib-end-group">
+          {hasLiveSession && ownership === "agentWorking" ? (
+            <PocketButton
+              size="sm"
+              variant="soft"
+              className="aib-ctrl-btn"
+              title="暂停 AI 并由你直接操作页面"
+              disabled={busyOp !== null}
+              onClick={() => void runAct("takeover", { op: "takeover" }, "已切换为你接管")}
+            >
+              <Hand size={13} />
+              <span className="aib-ctrl-label">接管</span>
+            </PocketButton>
+          ) : hasLiveSession && ownership === "user" && isAiAssociated ? (
+            <PocketButton
+              size="sm"
+              variant="primary"
+              className="aib-ctrl-btn"
+              title="交还控制权给 AI 继续执行"
+              disabled={busyOp !== null}
+              onClick={() => void runAct("resume", { op: "resume" }, "已交还 AI 继续执行")}
+            >
+              <Play size={13} />
+              <span className="aib-ctrl-label">交还 AI</span>
+            </PocketButton>
+          ) : null}
+
+          <button
+            ref={moreBtnRef}
+            type="button"
+            className={`pk-icon-btn sm aib-icon-btn${morePos ? " active" : ""}`}
+            aria-label="更多浏览器操作"
+            aria-haspopup="menu"
+            aria-expanded={morePos !== null}
+            title="更多操作"
+            onClick={toggleMoreMenu}
+          >
+            <MoreHorizontal size={15} />
+          </button>
+        </div>
+      </div>
+
+      {/* Row 2 (28px, conditional): Sub-tabs strip — ONLY shown when space has >= 2 pages */}
+      {showMultiTabs ? (
+        <div className="aib-subtabs-row" data-testid="ai-browser-subtabs">
+          <div className="aib-subtabs-list" role="tablist" aria-label="浏览器空间子标签页">
+            {pages.map((pg) => (
               <div
                 key={pg.label}
                 role="tab"
                 tabIndex={0}
                 aria-selected={Boolean(pg.active)}
                 className={`aib-subtab${pg.active ? " is-active" : ""}`}
-                title={`${pg.label} · ${pg.title || pg.url}`}
+                title={`${pg.title || pg.url || "新标签页"} (${pg.label})`}
                 onClick={() => {
                   if (!pg.active) {
                     void runAct("switch", { op: "tabs", tabAction: "switch", page: pg.label });
@@ -458,215 +695,60 @@ export function AiBrowserTabPane({
                   }
                 }}
               >
-                <span className="aib-subtab-id mono">{pg.label}</span>
                 <span className="aib-subtab-title">{pg.title || pg.url || "新标签页"}</span>
-                {(space?.pages.length ?? 0) > 1 ? (
-                  <button
-                    type="button"
-                    className="aib-subtab-x"
-                    aria-label={`关闭页面 ${pg.label}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void runAct("closeTab", { op: "tabs", tabAction: "close", page: pg.label });
-                    }}
-                  >
-                    <X size={11} />
-                  </button>
-                ) : null}
+                <button
+                  type="button"
+                  className="aib-subtab-x"
+                  aria-label={`关闭页面 ${pg.title || pg.label}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void runAct("closeTab", { op: "tabs", tabAction: "close", page: pg.label });
+                  }}
+                >
+                  <X size={11} />
+                </button>
               </div>
             ))}
-            <PocketIconButton
-              size="sm"
-              tooltip="新建子标签页"
-              aria-label="新建子标签页"
-              disabled={busyOp !== null}
-              onClick={() =>
-                void runAct("newTab", {
-                  op: "tabs",
-                  tabAction: "open",
-                  url: "about:blank",
-                })
-              }
-            >
-              <Plus size={13} />
-            </PocketIconButton>
           </div>
-          <div className="aib-collab-actions">
-            {streamMetrics.fps > 0 ? (
-              <PocketBadge tone="neutral" className="aib-fps-badge">
-                <span className="mono">{streamMetrics.fps} fps · {streamMetrics.kbps} KB/s</span>
-              </PocketBadge>
-            ) : null}
-            {onSplitBeside ? (
-              <PocketButton size="sm" variant="ghost" title="分屏对照" onClick={onSplitBeside}>
-                <Columns2 size={13} />
-                <span className="aib-btn-label-opt">分屏</span>
-              </PocketButton>
-            ) : null}
-            <PocketButton
-              size="sm"
-              variant="ghost"
-              title="在有头浏览器窗口弹出当前页"
-              disabled={busyOp !== null || !hasLiveSession}
-              onClick={() =>
-                void runAct("popout", { op: "popout", url: currentUrl || undefined }, "已在有头浏览器窗口打开当前页")
-              }
-            >
-              <ExternalLink size={13} />
-              <span className="aib-btn-label-opt">弹出窗口</span>
-            </PocketButton>
-          </div>
-        </div>
-
-        <div className="aib-nav-row">
           <PocketIconButton
             size="sm"
-            tooltip="后退"
-            aria-label="后退"
-            disabled={busyOp !== null || !hasLiveSession}
-            onClick={() => void runAct("back", { op: "back", page: activePage?.label })}
-          >
-            <ArrowLeft size={14} />
-          </PocketIconButton>
-          <PocketIconButton
-            size="sm"
-            tooltip="前进"
-            aria-label="前进"
-            disabled={busyOp !== null || !hasLiveSession}
-            onClick={() => void runAct("forward", { op: "forward", page: activePage?.label })}
-          >
-            <ArrowRight size={14} />
-          </PocketIconButton>
-          <PocketIconButton
-            size="sm"
-            tooltip="刷新页面"
-            aria-label="刷新页面"
-            disabled={busyOp !== null || !hasLiveSession}
-            onClick={() => void runAct("reload", { op: "reload", page: activePage?.label })}
-          >
-            <RotateCw size={14} className={busyOp === "reload" ? "pk-spin" : undefined} />
-          </PocketIconButton>
-          <form className="aib-url-form" onSubmit={(e) => void handleNavigateSubmit(e)}>
-            <span className="aib-url-icon" aria-hidden>
-              <Globe size={13} />
-            </span>
-            <input
-              type="text"
-              className="aib-url-input mono"
-              value={urlDraft}
-              placeholder="输入网址并按 Enter 打开，例如 https://www.bilibili.com"
-              aria-label="AI 浏览器地址栏"
-              onFocus={() => setUrlFocused(true)}
-              onBlur={() => setUrlFocused(false)}
-              onChange={(e) => setUrlDraft(e.target.value)}
-            />
-          </form>
-          <PocketIconButton
-            size="sm"
-            tooltip="截图"
-            aria-label="截图"
-            disabled={busyOp !== null || !hasLiveSession}
-            onClick={async () => {
-              const res = await runAct("screenshot", { op: "screenshot", page: activePage?.label });
-              if (res?.screenshotPath) {
-                toast(`截图已保存：${res.screenshotPath}`);
-              }
-            }}
-          >
-            <Camera size={14} />
-          </PocketIconButton>
-        </div>
-      </div>
-
-      {/* Live AI Collaboration & Handoff Bar */}
-      <div className={`aib-collab-bar${ownership === "agentHandoff" ? " is-handoff" : ""}`}>
-        <div className="aib-collab-status">
-          <span
-            className={`aib-pulse-dot ${
-              ownership === "agentHandoff"
-                ? "is-handoff"
-                : ownership === "user"
-                  ? "is-user"
-                  : "is-working"
-            }`}
-            aria-hidden
-          />
-          <PocketBadge
-            tone={
-              ownership === "agentHandoff"
-                ? "pink"
-                : ownership === "user"
-                  ? "mint"
-                  : "lav"
+            className="aib-subtab-add"
+            tooltip="新建标签页"
+            aria-label="新建标签页"
+            disabled={busyOp !== null}
+            onClick={() =>
+              void runAct("newTab", {
+                op: "tabs",
+                tabAction: "open",
+                url: "about:blank",
+              })
             }
           >
-            {ownership === "agentHandoff"
-              ? "等你接管"
-              : ownership === "user"
-                ? "你已接管"
-                : "AI 操作中"}
-          </PocketBadge>
-          <PocketBadge
-            tone={isEphemeralProfile ? "lav" : "neutral"}
-            className="aib-profile-badge"
-          >
-            {isEphemeralProfile ? <Shield size={11} /> : <UserRound size={11} />}
-            <span className="mono">{profileLabel}</span>
-          </PocketBadge>
-          <span className="aib-collab-text truncate" title={statusText}>
-            {statusText}
-          </span>
+            <Plus size={13} />
+          </PocketIconButton>
         </div>
+      ) : null}
 
-        <div className="aib-collab-actions">
-          {ownership === "agentWorking" ? (
-            <PocketButton
-              size="sm"
-              variant="soft"
-              disabled={busyOp !== null || !hasLiveSession}
-              onClick={() => void runAct("takeover", { op: "takeover" }, "已切换为你接管，可直接操作页面")}
-            >
-              <Hand size={13} />
-              <span>我来接管</span>
-            </PocketButton>
-          ) : (
-            <PocketButton
-              size="sm"
-              variant="primary"
-              disabled={busyOp !== null || !hasLiveSession}
-              onClick={() => void runAct("resume", { op: "resume" }, "已交还 AI 继续执行")}
-            >
-              <Play size={13} />
-              <span>已完成，交还 AI</span>
-            </PocketButton>
-          )}
+      {/* Row 3 (conditional): Actionable handoff alert — ONLY shown when AI explicitly asks human to step in */}
+      {ownership === "agentHandoff" ? (
+        <div className="aib-handoff-banner inline-alert" role="status" data-testid="ai-browser-handoff-banner">
+          <div className="aib-handoff-copy">
+            <span className="aib-pulse-dot is-handoff" aria-hidden />
+            <span className="aib-handoff-text truncate" title={space?.handoffReason || statusText}>
+              AI 需要你协助：{space?.handoffReason || statusText}
+            </span>
+          </div>
           <PocketButton
             size="sm"
-            variant={netOpen ? "primary" : "soft"}
-            title={`网络抓包 (${networkCount})`}
-            onClick={() => setNetOpen((v) => !v)}
+            variant="primary"
+            disabled={busyOp !== null}
+            onClick={() => void runAct("takeover", { op: "takeover" }, "已接管，完成后点击「交还 AI」")}
           >
-            <Activity size={13} />
-            <span className="aib-btn-label-opt">网络抓包</span>
-            <span className="mono">({networkCount})</span>
+            <Hand size={12} />
+            <span>开始处理</span>
           </PocketButton>
-          {hasLiveSession ? (
-            <PocketButton
-              size="sm"
-              variant="ghost"
-              title="结束浏览器空间"
-              disabled={busyOp !== null}
-              onClick={async () => {
-                const res = await runAct("finish", { op: "finish", keep: [] }, "已结束 AI 浏览空间");
-                if (res?.ok) onClosedSpace?.();
-              }}
-            >
-              <Square size={12} />
-              <span className="aib-btn-label-opt">结束空间</span>
-            </PocketButton>
-          ) : null}
         </div>
-      </div>
+      ) : null}
 
       {/* Main Stage + Optional Network Inspector */}
       <div className="aib-body">
@@ -675,7 +757,6 @@ export function AiBrowserTabPane({
             <>
               <PortalRemoteStage
                 item={syntheticItem}
-                frame={frame}
                 controlMode="pointer"
                 showRemoteCursor
                 zoom={zoom}
@@ -685,7 +766,8 @@ export function AiBrowserTabPane({
                 latchedMods={[]}
                 onConsumeLatchedMods={() => {}}
                 onSendInput={handleSendInput}
-                onMetricsChange={setStreamMetrics}
+                onViewportChange={syncViewportToHost}
+                onMetricsChange={showStreamStats ? setStreamMetrics : undefined}
                 placeholder={
                   <div className="aib-empty">
                     <div className="aib-empty-card">
@@ -695,10 +777,10 @@ export function AiBrowserTabPane({
                         </span>
                         <div>
                           <div style={{ fontWeight: 700, fontSize: "calc(13.5px * var(--ts, 1))" }}>
-                            正在连接内置 Chromium CDP 画面…
+                            正在连接浏览器画面…
                           </div>
                           <div style={{ fontSize: "calc(12px * var(--ts, 1))", color: "var(--muted)", marginTop: 2 }}>
-                            无焦点抢占后台渲染，支持真实键鼠、弹窗接管与全程 HTTP 抓包。
+                            支持直接点击、滚轮、中文输入法与 AI 接管协作。
                           </div>
                         </div>
                       </div>
@@ -751,10 +833,10 @@ export function AiBrowserTabPane({
                   </span>
                   <div style={{ minWidth: 0 }}>
                     <div style={{ fontWeight: 700, fontSize: "calc(14px * var(--ts, 1))" }}>
-                      内置跨平台 AI 浏览器已就绪
+                      浏览器空间已就绪
                     </div>
                     <div style={{ fontSize: "calc(12px * var(--ts, 1))", color: "var(--muted)", marginTop: 2 }}>
-                      输入任意网址立即打开，或在终端运行 <code className="mono">herdr-pocket browser run</code> 让 AI 操控并实时回传到这里。
+                      在上方输入网址开始浏览，或让 AI 接管执行自动化任务。
                     </div>
                   </div>
                 </div>
@@ -808,9 +890,9 @@ export function AiBrowserTabPane({
                     </button>
                   ))}
                 </div>
-                <input
-                  type="text"
-                  className="aib-net-search mono"
+                <PocketInput
+                  mono
+                  className="aib-net-search"
                   value={netSearch}
                   placeholder="按 URL / 接口路径筛选…"
                   aria-label="按 URL 筛选网络请求"
@@ -820,7 +902,7 @@ export function AiBrowserTabPane({
                   <span className="mono">{netEntries.length} / {netTotal}</span>
                 </PocketBadge>
               </div>
-              <div className="aib-collab-actions">
+              <div className="aib-net-actions">
                 <PocketIconButton
                   size="sm"
                   tooltip="刷新抓包列表"
@@ -991,6 +1073,204 @@ export function AiBrowserTabPane({
           </div>
         ) : null}
       </div>
+
+      {/* Semantic "⋯ 更多" popover menu */}
+      {morePos && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              ref={moreMenuRef}
+              className="aib-more-menu"
+              role="menu"
+              aria-label="更多浏览器操作"
+              data-testid="ai-browser-more-menu"
+              style={{ left: morePos.left, top: morePos.top }}
+            >
+              <div className="aib-menu-group-label">页面</div>
+              <button
+                type="button"
+                role="menuitem"
+                className="aib-menu-item"
+                disabled={busyOp !== null}
+                onClick={() => {
+                  setMorePos(null);
+                  void runAct("newTab", { op: "tabs", tabAction: "open", url: "about:blank" });
+                }}
+              >
+                <span className="aib-menu-icon is-page">
+                  <Plus size={13} />
+                </span>
+                <span className="aib-menu-label">新建标签页</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="aib-menu-item"
+                disabled={busyOp !== null || !hasLiveSession}
+                onClick={async () => {
+                  setMorePos(null);
+                  const res = await runAct("screenshot", { op: "screenshot", page: activePage?.label });
+                  if (res?.ok && res.screenshotPath) {
+                    toast(`截图已保存：${res.screenshotPath}`);
+                  }
+                }}
+              >
+                <span className="aib-menu-icon is-page">
+                  <Camera size={13} />
+                </span>
+                <span className="aib-menu-label">保存页面截图</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="aib-menu-item"
+                disabled={!currentUrl || currentUrl === "about:blank"}
+                onClick={() => {
+                  setMorePos(null);
+                  if (currentUrl) {
+                    void copyToClipboard(currentUrl);
+                    toast("已复制当前网址");
+                  }
+                }}
+              >
+                <span className="aib-menu-icon is-page">
+                  <Copy size={13} />
+                </span>
+                <span className="aib-menu-label">复制当前网址</span>
+              </button>
+
+              <div className="aib-menu-sep" />
+              <div className="aib-menu-group-label">窗口</div>
+              {onSplitBeside ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="aib-menu-item"
+                  onClick={() => {
+                    setMorePos(null);
+                    onSplitBeside();
+                  }}
+                >
+                  <span className="aib-menu-icon is-window">
+                    <Columns2 size={13} />
+                  </span>
+                  <span className="aib-menu-label">与 Agent 分屏对照</span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                role="menuitem"
+                className="aib-menu-item"
+                disabled={busyOp !== null || !hasLiveSession}
+                onClick={() => {
+                  setMorePos(null);
+                  void runAct(
+                    "popout",
+                    { op: "popout", url: currentUrl || undefined },
+                    "已在系统浏览器打开该链接",
+                  );
+                }}
+              >
+                <span className="aib-menu-icon is-window">
+                  <ExternalLink size={13} />
+                </span>
+                <span className="aib-menu-label">在系统浏览器打开链接</span>
+              </button>
+
+              <div className="aib-menu-sep" />
+              <div className="aib-menu-group-label">调试</div>
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={netOpen}
+                className={`aib-menu-item${netOpen ? " is-active" : ""}`}
+                onClick={() => {
+                  setMorePos(null);
+                  setNetOpen((v) => !v);
+                }}
+              >
+                <span className="aib-menu-icon is-debug">
+                  <Activity size={13} />
+                </span>
+                <span className="aib-menu-label">网络抓包</span>
+                <span className="aib-menu-meta mono">{networkCount}</span>
+                {netOpen ? <Check size={13} className="aib-menu-check" /> : null}
+              </button>
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={showStreamStats}
+                className={`aib-menu-item${showStreamStats ? " is-active" : ""}`}
+                onClick={() => {
+                  setMorePos(null);
+                  setShowStreamStats((v) => !v);
+                }}
+              >
+                <span className="aib-menu-icon is-debug">
+                  <Gauge size={13} />
+                </span>
+                <span className="aib-menu-label">显示串流帧率</span>
+                {showStreamStats ? <Check size={13} className="aib-menu-check" /> : null}
+              </button>
+
+              {hasLiveSession ? (
+                <>
+                  <div className="aib-menu-sep" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="aib-menu-item is-danger"
+                    disabled={busyOp !== null}
+                    onClick={() => {
+                      setMorePos(null);
+                      setFinishConfirmOpen(true);
+                    }}
+                  >
+                    <span className="aib-menu-icon is-danger">
+                      <Trash2 size={13} />
+                    </span>
+                    <span className="aib-menu-label">结束此浏览器空间</span>
+                  </button>
+                </>
+              ) : null}
+            </div>,
+            document.body,
+          )
+        : null}
+
+      {/* Confirmation modal for closing/finishing the browser space */}
+      <PocketModal
+        open={finishConfirmOpen}
+        onOpenChange={(next) => {
+          if (!next && busyOp !== "finish") setFinishConfirmOpen(false);
+        }}
+        title="结束浏览器空间"
+        width={420}
+      >
+        <div className="aib-confirm-body">
+          确认结束「{space?.name || title || "当前浏览器空间"}」？该空间下的全部标签页与正在执行的 AI 浏览任务将被关闭。
+        </div>
+        <div className="aib-confirm-actions">
+          <PocketButton
+            variant="ghost"
+            disabled={busyOp === "finish"}
+            onClick={() => setFinishConfirmOpen(false)}
+          >
+            取消
+          </PocketButton>
+          <PocketButton
+            variant="danger"
+            disabled={busyOp === "finish"}
+            onClick={async () => {
+              const res = await runAct("finish", { op: "finish", keep: [] }, "已结束浏览器空间");
+              setFinishConfirmOpen(false);
+              if (res?.ok) onClosedSpace?.();
+            }}
+          >
+            <Trash2 size={13} />
+            <span>{busyOp === "finish" ? "正在结束…" : "确认结束"}</span>
+          </PocketButton>
+        </div>
+      </PocketModal>
     </div>
   );
 }

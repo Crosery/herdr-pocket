@@ -3,10 +3,10 @@ import {
   Columns2,
   Globe,
   Laptop,
-  PanelRight,
   Plus,
   RefreshCw,
   Search,
+  Shield,
   Sparkles,
   Trash2,
   X,
@@ -17,14 +17,13 @@ import { useLocalHostDeviceId } from "../lib/fonts";
 import { portalStore } from "../lib/portalClient";
 import { rpcCall } from "../lib/relay";
 import { createStore, liveStore } from "../lib/store";
-import { closeBrowserHub, openAiBrowserTab, shellStore, showPanel } from "../shell/shellStore";
+import { closeBrowserHub, openAiBrowserTab, shellStore } from "../shell/shellStore";
 import {
   PocketButton,
   PocketIconButton,
   PocketInput,
   PocketModal,
   PocketSelect,
-  overlayStore,
   useToast,
 } from "./PocketUI";
 import "../styles/browser-hub.css";
@@ -304,11 +303,14 @@ const SpacePreviewCard = memo(function SpacePreviewCard({
               {space.name}
             </span>
           </div>
-          <div className="bhub-card-foot-right">
-            <span className={`bhub-profile-tag mono${isEphemeral ? " is-ephemeral" : ""}`}>
-              {profileLabel}
-            </span>
-          </div>
+          {isEphemeral ? (
+            <div className="bhub-card-foot-right">
+              <span className="bhub-profile-tag mono is-ephemeral" title="临时隔离上下文（关闭即清理）">
+                <Shield size={10} />
+                <span>{profileLabel}</span>
+              </span>
+            </div>
+          ) : null}
         </div>
       </button>
 
@@ -320,7 +322,7 @@ const SpacePreviewCard = memo(function SpacePreviewCard({
           onClick={() => onSplitOpen(entry)}
         >
           <Columns2 size={12} />
-          <span>分屏打开</span>
+          <span>分屏</span>
         </button>
         <button
           type="button"
@@ -350,7 +352,6 @@ export function BrowserSpacesHub({
   const devices = liveStore.use((s) => s.devices);
   const localHostId = useLocalHostDeviceId();
   const selectedSpace = shellStore.use((s) => s.selectedSpace);
-  const panel = shellStore.use((s) => s.panel);
   const homePage = useClientConfig().browser.homePage;
   const cache = browserHubCacheStore.use((s) => s);
   const portalItems = portalStore.use((s) => s.itemsById);
@@ -386,22 +387,6 @@ export function BrowserSpacesHub({
     [devices, localHostId],
   );
   const onlineHostIdsKey = useMemo(() => onlineHosts.map((h) => h.id).join(","), [onlineHosts]);
-
-  // Keep native WebViews hidden while Hub is open + close on Escape (unless a child modal is open).
-  useEffect(() => {
-    overlayStore.set((p) => ({ open: p.open + 1 }));
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !subModalOpenRef.current) {
-        e.preventDefault();
-        closeBrowserHub();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
-    };
-  }, []);
 
   const doRefresh = useCallback(
     async (silent = false) => {
@@ -646,28 +631,36 @@ export function BrowserSpacesHub({
   );
 
   const multiHost = onlineHosts.length > 1 || new Set(allEntries.map((e) => e.hostId)).size > 1;
+  const showFilters = allEntries.length >= 4 || handoffCount > 0 || filter !== "all";
+  const showHostSelect = onlineHosts.length > 1;
+  const showSearch = allEntries.length >= 7 || query.length > 0;
 
-  return (
-    <div
-      className="bhub-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="全局浏览器空间"
-      data-testid="browser-spaces-hub"
-      onPointerDown={(e) => {
-        if (e.target === e.currentTarget) closeBrowserHub();
-      }}
-    >
-      <div className="bhub-canvas">
-        <header className="bhub-header">
-          <div className="bhub-header-left">
-            <div className="bhub-title-group">
-              <span className="bhub-globe-badge" aria-hidden="true">
-                <Globe size={16} />
-              </span>
-              <h2 className="bhub-title">{allEntries.length} 个浏览器空间</h2>
-            </div>
+  // Adaptive centered modal width: hugs small counts tightly, scales cleanly for larger grids.
+  const totalCards = filteredEntries.length + 1;
+  const modalWidth =
+    totalCards >= 7 || showSearch
+      ? 1060
+      : totalCards >= 3 || showFilters || showHostSelect
+        ? 880
+        : totalCards === 2 || disabledHosts.length > 0
+          ? 640
+          : 520;
 
+  const hubContent = (
+    <div className="bhub-shell" data-testid="browser-spaces-hub">
+      <header className="bhub-header">
+        <div className="bhub-header-left">
+          <div className="bhub-title-group">
+            <span className="bhub-globe-badge" aria-hidden="true">
+              <Globe size={15} />
+            </span>
+            <h2 className="bhub-title">浏览器空间</h2>
+            <span className="bhub-count-pill mono" aria-label={`共 ${allEntries.length} 个浏览器空间`}>
+              {allEntries.length}
+            </span>
+          </div>
+
+          {showFilters ? (
             <div className="bhub-filter-seg" role="tablist" aria-label="按空间状态筛选">
               {(
                 [
@@ -690,21 +683,23 @@ export function BrowserSpacesHub({
                 </button>
               ))}
             </div>
-          </div>
+          ) : null}
+        </div>
 
-          <div className="bhub-header-right">
-            {onlineHosts.length > 0 ? (
-              <PocketSelect
-                size="sm"
-                className="bhub-host-select-trigger"
-                prefixIcon={<Laptop size={13} />}
-                value={hostFilter}
-                onValueChange={setHostFilter}
-                options={hostSelectOptions}
-                ariaLabel="按电脑筛选浏览器空间"
-              />
-            ) : null}
+        <div className="bhub-header-right">
+          {showHostSelect ? (
+            <PocketSelect
+              size="sm"
+              className="bhub-host-select-trigger"
+              prefixIcon={<Laptop size={13} />}
+              value={hostFilter}
+              onValueChange={setHostFilter}
+              options={hostSelectOptions}
+              ariaLabel="按电脑筛选浏览器空间"
+            />
+          ) : null}
 
+          {showSearch ? (
             <div className="bhub-search-wrap">
               <span className="bhub-search-icon" aria-hidden="true">
                 <Search size={13} />
@@ -717,133 +712,105 @@ export function BrowserSpacesHub({
                 aria-label="搜索浏览器空间"
               />
             </div>
+          ) : null}
 
-            {handoffCount > 0 ? (
-              <PocketButton
-                size="sm"
-                variant={filter === "handoff" ? "primary" : "soft"}
-                className="bhub-toolbar-btn bhub-attn-btn"
-                onClick={() => setFilter((f) => (f === "handoff" ? "all" : "handoff"))}
-              >
-                <span className="bhub-attn-dot" aria-hidden="true" />
-                <span>{handoffCount} 待处理</span>
-              </PocketButton>
-            ) : null}
+          <PocketIconButton
+            size="sm"
+            className="bhub-toolbar-icon"
+            tooltip="刷新浏览器空间"
+            aria-label="刷新浏览器空间"
+            disabled={refreshing}
+            onClick={() => void doRefresh(false)}
+          >
+            <RefreshCw size={14} className={refreshing ? "pk-spin" : undefined} />
+          </PocketIconButton>
 
-            <PocketButton
-              size="sm"
-              variant="ghost"
-              className="bhub-toolbar-btn"
-              title="打开或关闭右侧轻量网页栏"
-              onClick={() => {
-                closeBrowserHub();
-                showPanel(panel === "browser" ? null : "browser");
-              }}
-            >
-              <PanelRight size={13} />
-              <span>侧栏网页</span>
-            </PocketButton>
+          <PocketIconButton
+            size="sm"
+            className="bhub-toolbar-icon"
+            tooltip="关闭（Esc）"
+            aria-label="关闭浏览器空间总览"
+            onClick={() => closeBrowserHub()}
+          >
+            <X size={15} />
+          </PocketIconButton>
+        </div>
+      </header>
 
-            <span className="bhub-toolbar-sep" aria-hidden="true" />
-
-            <PocketIconButton
-              size="sm"
-              className="bhub-toolbar-icon"
-              tooltip="刷新浏览器空间"
-              aria-label="刷新浏览器空间"
-              disabled={refreshing}
-              onClick={() => void doRefresh(false)}
-            >
-              <RefreshCw size={14} className={refreshing ? "pk-spin" : undefined} />
-            </PocketIconButton>
-
-            <PocketIconButton
-              size="sm"
-              className="bhub-toolbar-icon"
-              tooltip="关闭（Esc）"
-              aria-label="关闭浏览器空间总览"
-              onClick={() => closeBrowserHub()}
-            >
-              <X size={15} />
-            </PocketIconButton>
-          </div>
-        </header>
-
-        {disabledHosts.length > 0 ? (
-          <div className="bhub-enable-banner" role="region" aria-label="AI 浏览器引擎未开启">
-            <div className="bhub-enable-copy">
-              <span className="bhub-enable-icon" aria-hidden="true">
-                <Sparkles size={17} />
-              </span>
-              <div style={{ minWidth: 0 }}>
-                <div className="bhub-enable-title">
-                  {disabledHosts.join("、")} 尚未开启 AI 浏览器引擎
-                </div>
-                <div className="bhub-enable-sub">
-                  开启后可在任意工作区并行打开多个持久化或隔离浏览器空间，并实时观看与接管 AI 浏览任务。
-                </div>
+      {disabledHosts.length > 0 ? (
+        <div className="bhub-enable-banner" role="region" aria-label="AI 浏览器引擎未开启">
+          <div className="bhub-enable-copy">
+            <span className="bhub-enable-icon" aria-hidden="true">
+              <Sparkles size={17} />
+            </span>
+            <div style={{ minWidth: 0 }}>
+              <div className="bhub-enable-title">
+                {disabledHosts.join("、")} 尚未开启 AI 浏览器引擎
+              </div>
+              <div className="bhub-enable-sub">
+                开启后可在任意工作区并行打开多个持久化或隔离浏览器空间，并实时观看与接管 AI 浏览任务。
               </div>
             </div>
+          </div>
+          <PocketButton
+            size="sm"
+            variant="primary"
+            disabled={enablingEngine}
+            onClick={() => void handleEnableEngine()}
+          >
+            <Sparkles size={13} />
+            <span>{enablingEngine ? "正在开启…" : "开启 AI 浏览器引擎"}</span>
+          </PocketButton>
+        </div>
+      ) : null}
+
+      <div className="bhub-scroll">
+        {filteredEntries.length === 0 && allEntries.length > 0 ? (
+          <div className="bhub-empty-hint">
+            <span>当前筛选条件下没有匹配的浏览器空间。</span>
             <PocketButton
               size="sm"
-              variant="primary"
-              disabled={enablingEngine}
-              onClick={() => void handleEnableEngine()}
+              variant="soft"
+              onClick={() => {
+                setFilter("all");
+                setHostFilter("__all__");
+                setQuery("");
+              }}
             >
-              <Sparkles size={13} />
-              <span>{enablingEngine ? "正在开启…" : "开启 AI 浏览器引擎"}</span>
+              清除筛选
             </PocketButton>
           </div>
         ) : null}
 
-        <div className="bhub-scroll">
-          {filteredEntries.length === 0 && allEntries.length > 0 ? (
-            <div className="bhub-empty-hint">
-              <span>当前筛选条件下没有匹配的浏览器空间。</span>
-              <PocketButton
-                size="sm"
-                variant="soft"
-                onClick={() => {
-                  setFilter("all");
-                  setHostFilter("__all__");
-                  setQuery("");
-                }}
-              >
-                清除筛选
-              </PocketButton>
+        <div className={`bhub-grid${totalCards === 1 ? " is-single" : ""}`}>
+          {filteredEntries.map((entry) => {
+            const entryKey = `${entry.hostId}:${entry.space.id}`;
+            return (
+              <SpacePreviewCard
+                key={entryKey}
+                entry={entry}
+                multiHost={multiHost}
+                closing={closingKey === entryKey}
+                onOpen={handleOpenSpaceDefault}
+                onSplitOpen={handleOpenSpaceSplit}
+                onCloseSpace={handleRequestCloseSpace}
+              />
+            );
+          })}
+
+          <button
+            type="button"
+            className="bhub-new-card"
+            data-testid="browser-hub-add-card"
+            onClick={openCreateModal}
+          >
+            <div className="bhub-new-preview">
+              <span className="bhub-new-plus" aria-hidden="true">
+                <Plus size={20} strokeWidth={2.2} />
+              </span>
+              <span className="bhub-new-label">新建浏览器空间</span>
             </div>
-          ) : null}
-
-          <div className="bhub-grid">
-            {filteredEntries.map((entry) => {
-              const entryKey = `${entry.hostId}:${entry.space.id}`;
-              return (
-                <SpacePreviewCard
-                  key={entryKey}
-                  entry={entry}
-                  multiHost={multiHost}
-                  closing={closingKey === entryKey}
-                  onOpen={handleOpenSpaceDefault}
-                  onSplitOpen={handleOpenSpaceSplit}
-                  onCloseSpace={handleRequestCloseSpace}
-                />
-              );
-            })}
-
-            <button
-              type="button"
-              className="bhub-new-card"
-              data-testid="browser-hub-add-card"
-              onClick={openCreateModal}
-            >
-              <div className="bhub-new-preview">
-                <span className="bhub-new-plus" aria-hidden="true">
-                  <Plus size={20} strokeWidth={2.2} />
-                </span>
-                <span className="bhub-new-label">新建浏览器空间</span>
-              </div>
-            </button>
-          </div>
+          </button>
         </div>
       </div>
 
@@ -964,5 +931,36 @@ export function BrowserSpacesHub({
         </div>
       </PocketModal>
     </div>
+  );
+
+  // In Node SSR unit tests (no DOM for Radix Portal), render the dialog surface directly.
+  if (previewSpaces !== undefined && typeof document === "undefined") {
+    return (
+      <div
+        className="pk-dialog bhub-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label="全局浏览器空间"
+        style={{ maxWidth: modalWidth }}
+      >
+        {hubContent}
+      </div>
+    );
+  }
+
+  return (
+    <PocketModal
+      open
+      onOpenChange={(next) => {
+        if (!next && !subModalOpenRef.current) closeBrowserHub();
+      }}
+      title="全局浏览器空间"
+      subtitle="查看、分屏和创建跨电脑浏览器空间"
+      hideHeader
+      width={modalWidth}
+      className="bhub-dialog"
+    >
+      {hubContent}
+    </PocketModal>
   );
 }

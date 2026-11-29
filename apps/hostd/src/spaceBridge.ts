@@ -74,27 +74,29 @@ function normFolder(raw?: string): string {
 }
 
 /**
- * Returns true for `herdr` TUI's built-in empty default scratch workspace (`~` with no tabs/agents),
- * which should neither clutter `spaces.list` nor be resurrected into `herdr-core` after deletion.
+ * Returns true for `herdr` TUI's built-in default scratch workspace (`~` with zero live AI agents),
+ * even when `herdr` TUI starts it with its default bare shell tab (`tabCount >= 1`).
+ * Such scratch workspaces must neither clutter `spaces.list` nor be resurrected into `herdr-core`.
  */
 export function isEmptyDefaultHomeWorkspace(ws: HerdrWorkspaceInfo, agentCount = 0): boolean {
   const label = ws.label.trim();
   if (label !== "~") return false;
   const nf = normFolder(ws.folder);
   if (nf && nf !== "~") return false;
-  const tabCount = Math.max(ws.tabs?.length ?? 0, ws.tabCount ?? 0);
-  const paneCount = ws.paneCount ?? 0;
-  return tabCount === 0 && paneCount === 0 && agentCount <= 0;
+  return agentCount <= 0;
 }
 
 /**
  * Merges `herdr` TUI workspaces into `spaces.list` results without duplicating spaces that
  * already exist in `herdr-core` (matched by normalized name or working folder).
+ * When `onlyWithAgents` is true (default for read-only `spaces.list`), empty `herdr` TUI
+ * workspaces are omitted so `herdr-core` remains the single authoritative space store.
  */
 export function mergeHerdrWorkspacesIntoSpaces(
   coreSpaces: readonly SpaceInfo[],
   herdrWorkspaces: readonly HerdrWorkspaceInfo[],
   herdrAgentCounts?: ReadonlyMap<string, number>,
+  opts?: { onlyWithAgents?: boolean },
 ): SpaceInfo[] {
   if (herdrWorkspaces.length === 0) return [...coreSpaces];
   const out = coreSpaces.map((s) => ({ ...s }));
@@ -122,6 +124,7 @@ export function mergeHerdrWorkspacesIntoSpaces(
       }
       continue;
     }
+    if (opts?.onlyWithAgents && extraTerms <= 0) continue;
     const created: SpaceInfo = {
       id: `herdr:${ws.id}`,
       name: label,

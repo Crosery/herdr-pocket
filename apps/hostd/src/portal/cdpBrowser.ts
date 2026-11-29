@@ -344,7 +344,11 @@ export class CdpSession {
   private postLoadTimer: NodeJS.Timeout | null = null;
   private captureInflight: Promise<PortalFramePayload | null> | null = null;
   private screencastMaxW = VIEWPORT_W;
-  private screencastQuality = 78;
+  private screencastQuality = 68;
+  private screencastActive = false;
+  private screencastStopTimer: NodeJS.Timeout | null = null;
+  private settleSharpTimer: NodeJS.Timeout | null = null;
+  private viewportDpr = 1;
   private moveInFlight = false;
   private pendingMove: { x: number; y: number; button: string } | null = null;
   private wheelInFlight = false;
@@ -375,8 +379,58 @@ export class CdpSession {
 
   onFrame(cb: (frame: PortalFramePayload) => void): () => void {
     this.listeners.add(cb);
+    if (this.screencastStopTimer) {
+      clearTimeout(this.screencastStopTimer);
+      this.screencastStopTimer = null;
+    }
+    if (!this.screencastActive && !this.closed && this.ws) {
+      void this.startScreencastNow();
+    }
     if (this.latestFrame) cb(this.latestFrame);
-    return () => this.listeners.delete(cb);
+    return () => {
+      this.listeners.delete(cb);
+      if (this.listeners.size === 0 && !this.closed) {
+        this.scheduleScreencastStop();
+      }
+    };
+  }
+
+  private scheduleScreencastStop(): void {
+    if (this.screencastStopTimer) clearTimeout(this.screencastStopTimer);
+    this.screencastStopTimer = setTimeout(() => {
+      this.screencastStopTimer = null;
+      if (this.listeners.size > 0 || this.closed || !this.screencastActive) return;
+      this.screencastActive = false;
+      void this.cdp("Page.stopScreencast", {}).catch(() => {});
+    }, 1_500);
+    this.screencastStopTimer.unref?.();
+  }
+
+  private async startScreencastNow(): Promise<void> {
+    if (this.closed || !this.ws) return;
+    this.screencastActive = true;
+    const targetW = Math.min(2560, Math.max(320, Math.round(this.screencastMaxW)));
+    const targetH = Math.max(240, Math.round((targetW * this.viewportH) / Math.max(1, this.viewportW)));
+    await this.cdp("Page.startScreencast", {
+      format: "jpeg",
+      quality: this.screencastQuality,
+      maxWidth: targetW,
+      maxHeight: targetH,
+      everyNthFrame: 1,
+    }).catch(() => {
+      this.screencastActive = false;
+    });
+  }
+
+  private scheduleIdleSharpFrame(): void {
+    if (this.closed || this.listeners.size === 0 || this.screencastQuality >= 82) return;
+    if (this.settleSharpTimer) clearTimeout(this.settleSharpTimer);
+    this.settleSharpTimer = setTimeout(() => {
+      this.settleSharpTimer = null;
+      if (this.closed || this.listeners.size === 0) return;
+      void this.captureOnce(true, 84).catch(() => {});
+    }, 220);
+    this.settleSharpTimer.unref?.();
   }
 
   onNetworkChange(cb: () => void): () => void {
@@ -591,7 +645,11 @@ export class CdpSession {
 
       if (msg.method === "Page.screencastFrame" && msg.params?.data) {
         const sessionId = Number(msg.params.sessionId ?? 0);
-        void this.cdp("Page.screencastFrameAck", { sessionId }).catch(() => {});
+        if (this.listeners.size === 0) {
+          void this.cdp("Page.screencastFrameAck", { sessionId }).catch(() => {});
+          this.scheduleScreencastStop();
+          return;
+        }
         const meta = msg.params.metadata ?? {};
         const dataStr = String(msg.params.data);
         const rawBytes = Buffer.from(dataStr, "base64");
@@ -621,6 +679,9 @@ export class CdpSession {
             : {}),
           at: Date.now(),
         });
+        // ACK after handing frame to downstream listeners so Chromium paces to our actual consumer.
+        void this.cdp("Page.screencastFrameAck", { sessionId }).catch(() => {});
+        this.scheduleIdleSharpFrame();
       } else if (msg.method === "Page.frameNavigated" && !msg.params?.frame?.parentId) {
         const nextUrl = msg.params?.frame?.url;
         if (typeof nextUrl === "string" && nextUrl && !nextUrl.startsWith("chrome-error://") && nextUrl !== "about:blank") {
@@ -730,18 +791,15 @@ export class CdpSession {
     }).catch(() => {});
     await this.cdp("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
     await this.cdp("Emulation.setDeviceMetricsOverride", {
-      width: VIEWPORT_W,
-      height: VIEWPORT_H,
-      deviceScaleFactor: 1,
+      width: this.viewportW,
+      height: this.viewportH,
+      deviceScaleFactor: this.viewportDpr,
       mobile: false,
     }).catch(() => {});
-    await this.cdp("Page.startScreencast", {
-      format: "jpeg",
-      quality: this.screencastQuality,
-      maxWidth: this.screencastMaxW,
-      maxHeight: Math.round((this.screencastMaxW * VIEWPORT_H) / VIEWPORT_W),
-      everyNthFrame: 2,
-    }).catch(() => {});
+    // Demand-driven screencast: only stream frames while an active viewer is attached (saves CPU/battery when idle).
+    if (this.listeners.size > 0) {
+      await this.startScreencastNow();
+    }
 
     if (!opts?.skipInitialNavigate && this.url && this.url !== "about:blank") {
       const loadWait = this.waitForLoadSignal(4_000);
@@ -953,34 +1011,59 @@ export class CdpSession {
     });
   }
 
-  async updateScreencastConfig(opts: { maxWidth?: number; quality?: number }): Promise<void> {
-    if (this.closed) return;
-    const nextQ = Math.min(90, Math.max(40, Math.round(opts.quality ?? this.screencastQuality)));
-    const nextW = Math.min(1440, Math.max(640, Math.round(opts.maxWidth ?? this.screencastMaxW)));
-    if (nextQ === this.screencastQuality && nextW === this.screencastMaxW) return;
-    this.screencastQuality = nextQ;
-    this.screencastMaxW = nextW;
-    const nextH = Math.max(360, Math.round((nextW * VIEWPORT_H) / VIEWPORT_W));
-    await this.cdp("Page.stopScreencast", {}).catch(() => {});
-    await this.cdp("Page.startScreencast", {
-      format: "jpeg",
-      quality: nextQ,
-      maxWidth: nextW,
-      maxHeight: nextH,
-      everyNthFrame: 2,
+  async setViewport(width: number, height: number, dpr = 1): Promise<void> {
+    if (this.closed || !this.ws) return;
+    const nextW = Math.min(2560, Math.max(320, Math.round(width)));
+    const nextH = Math.min(1600, Math.max(240, Math.round(height)));
+    const nextDpr = Math.min(2, Math.max(1, Math.round(dpr * 2) / 2));
+    if (
+      Math.abs(nextW - this.viewportW) <= 4 &&
+      Math.abs(nextH - this.viewportH) <= 4 &&
+      Math.abs(nextDpr - this.viewportDpr) < 0.01
+    ) {
+      return;
+    }
+    this.viewportW = nextW;
+    this.viewportH = nextH;
+    this.viewportDpr = nextDpr;
+    this.screencastMaxW = Math.min(2560, Math.max(640, Math.round(nextW * nextDpr)));
+    await this.cdp("Emulation.setDeviceMetricsOverride", {
+      width: nextW,
+      height: nextH,
+      deviceScaleFactor: nextDpr,
+      mobile: false,
     }).catch(() => {});
+    if (this.screencastActive) {
+      await this.cdp("Page.stopScreencast", {}).catch(() => {});
+      await this.startScreencastNow();
+    }
     void this.captureOnce(true).catch(() => {});
   }
 
-  async captureOnce(force = false): Promise<PortalFramePayload | null> {
+  async updateScreencastConfig(opts: { maxWidth?: number; quality?: number }): Promise<void> {
+    if (this.closed) return;
+    const nextQ = Math.min(90, Math.max(40, Math.round(opts.quality ?? this.screencastQuality)));
+    const nextW = Math.min(2560, Math.max(640, Math.round(opts.maxWidth ?? this.screencastMaxW)));
+    if (nextQ === this.screencastQuality && nextW === this.screencastMaxW) return;
+    this.screencastQuality = nextQ;
+    this.screencastMaxW = nextW;
+    if (this.screencastActive) {
+      await this.cdp("Page.stopScreencast", {}).catch(() => {});
+      await this.startScreencastNow();
+      void this.captureOnce(true).catch(() => {});
+    }
+  }
+
+  async captureOnce(force = false, qualityOverride?: number): Promise<PortalFramePayload | null> {
     if (!force && this.latestFrame && Date.now() - this.latestFrame.at < 220) {
       return this.latestFrame;
     }
     if (this.captureInflight) return this.captureInflight;
+    const q = Math.min(92, Math.max(40, Math.round(qualityOverride ?? this.screencastQuality)));
     const run = (async () => {
       try {
-        const r = await this.cdp("Page.captureScreenshot", { format: "jpeg", quality: this.screencastQuality, fromSurface: true }).catch(() =>
-          this.cdp("Page.captureScreenshot", { format: "jpeg", quality: this.screencastQuality }),
+        const r = await this.cdp("Page.captureScreenshot", { format: "jpeg", quality: q, fromSurface: true }).catch(() =>
+          this.cdp("Page.captureScreenshot", { format: "jpeg", quality: q }),
         );
         if (typeof r?.data === "string" && r.data) {
           const rawBytes = Buffer.from(r.data, "base64");
@@ -1106,6 +1189,8 @@ export class CdpSession {
       }
     } else if (input.type === "config") {
       await this.updateScreencastConfig({ maxWidth: input.maxWidth, quality: input.quality });
+    } else if (input.type === "viewport") {
+      await this.setViewport(input.width, input.height, input.dpr ?? 1);
     }
     return { url: this.url, title: this.title };
   }
@@ -1113,6 +1198,15 @@ export class CdpSession {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.screencastActive = false;
+    if (this.screencastStopTimer) {
+      clearTimeout(this.screencastStopTimer);
+      this.screencastStopTimer = null;
+    }
+    if (this.settleSharpTimer) {
+      clearTimeout(this.settleSharpTimer);
+      this.settleSharpTimer = null;
+    }
     if (this.postLoadTimer) {
       clearTimeout(this.postLoadTimer);
       this.postLoadTimer = null;

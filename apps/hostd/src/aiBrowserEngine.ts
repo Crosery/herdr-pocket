@@ -1025,15 +1025,39 @@ export class AiBrowserEngine {
   async dispatchPortalInput(spaceId: string, input: PortalInputAction): Promise<{ url?: string; title?: string }> {
     const sess = this.getActiveSession(spaceId);
     if (!sess) throw new Error("浏览器页面未就绪");
-    const res = await sess.dispatchInput(input);
     const sp = this.spaces.get(spaceId);
+    // Do not mutate page viewport while an AI agent is actively executing actions/snapshots.
+    if (input.type === "viewport" && sp?.ownership === "agentWorking") {
+      return { url: sess.url, title: sess.title };
+    }
+    // High-frequency pointer/wheel/viewport events skip redundant space broadcasts; active clicks/keys
+    // while the agent is working or waiting for handoff automatically transfer ownership to the user.
+    let ownershipChanged = false;
+    const isActiveHumanEdit =
+      (input.type === "pointer" && (input.action === "down" || input.action === "click" || input.action === "dblclick")) ||
+      input.type === "key" ||
+      input.type === "text" ||
+      input.type === "navigate";
+    if (sp && isActiveHumanEdit && sp.ownership !== "user") {
+      sp.ownership = "user";
+      sp.statusText = "你已接管";
+      sp.handoffReason = undefined;
+      sp.revision += 1;
+      ownershipChanged = true;
+    }
+    const prevUrl = sess.url;
+    const prevTitle = sess.title;
+    const res = await sess.dispatchInput(input);
     if (sp) {
       const pg = sp.pages.find((p) => p.label === sp.activePage);
-      if (pg) {
+      const navChanged = Boolean((res.url && res.url !== prevUrl) || (res.title && res.title !== prevTitle));
+      if (pg && navChanged) {
         this.observePageUrl(pg, res.url, res.title);
       }
-      sp.updatedAt = Date.now();
-      this.emitSpaceChanged(sp);
+      if (ownershipChanged || navChanged) {
+        sp.updatedAt = Date.now();
+        this.emitSpaceChanged(sp);
+      }
     }
     return res;
   }

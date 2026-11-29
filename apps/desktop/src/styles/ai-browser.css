@@ -1,3 +1,8 @@
+/*
+ * Ego-style 1-bar AI Browser tab pane.
+ * Uses Herdr Pocket Light + Dark tokens exclusively; zero hardcoded colors.
+ */
+
 .aib-root {
   display: flex;
   flex-direction: column;
@@ -11,31 +16,158 @@
   container-type: inline-size;
 }
 
-.aib-hub-btn {
-  flex: none;
-  white-space: nowrap;
-}
+/* Row 1 (38px): Primary unified navigation & control bar ---------------------- */
 
-.aib-profile-badge {
-  flex: none;
-  gap: 4px;
-}
-
-/* Row 1: sub-tabs + nav + address bar */
-.aib-top-strip {
+.aib-bar {
   display: flex;
-  flex-direction: column;
+  align-items: center;
   gap: 6px;
-  padding: 8px 10px;
+  height: 38px;
+  padding: 0 8px;
   background: var(--surface);
   border-bottom: 1px solid var(--divider);
   flex: none;
+  min-width: 0;
 }
+
+.aib-nav-group,
+.aib-end-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+
+.aib-icon-btn {
+  width: 26px !important;
+  height: 26px !important;
+  border-radius: 7px !important;
+}
+
+.aib-url-form {
+  display: flex;
+  align-items: center;
+  flex: 1 1 0;
+  min-width: 0;
+  position: relative;
+}
+
+.aib-url-status-dot {
+  position: absolute;
+  left: 10px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  z-index: 1;
+  background: var(--muted);
+  flex: none;
+}
+
+.aib-url-status-dot.is-working {
+  background: var(--primary);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  animation: aibPulse 1.6s ease-in-out infinite;
+}
+
+.aib-url-status-dot.is-handoff {
+  background: var(--warn-text);
+  box-shadow: 0 0 0 3px var(--warn-soft);
+  animation: aibPulse 1.2s ease-in-out infinite;
+}
+
+.aib-url-status-dot.is-user {
+  background: var(--mint-text);
+}
+
+.aib-url-input {
+  width: 100%;
+  height: 28px !important;
+  padding: 0 10px 0 26px !important;
+  border-radius: 8px !important;
+  font-size: calc(12px * var(--ts, 1)) !important;
+  background: var(--page) !important;
+  min-width: 0;
+}
+
+.aib-url-input.has-ephemeral {
+  padding-right: 78px !important;
+}
+
+.aib-url-input.has-fps {
+  padding-right: 60px !important;
+}
+
+.aib-url-input.has-ephemeral.has-fps {
+  padding-right: 132px !important;
+}
+
+.aib-url-trail {
+  position: absolute;
+  right: 5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  pointer-events: none;
+}
+
+.aib-ephemeral-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--lav-soft);
+  color: var(--lav-text);
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.aib-fps-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+  color: var(--muted);
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.aib-ctrl-btn {
+  height: 26px !important;
+  padding: 0 9px !important;
+  border-radius: 7px !important;
+  font-size: calc(11.5px * var(--ts, 1)) !important;
+  white-space: nowrap;
+}
+
+@keyframes aibPulse {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.22);
+    opacity: 0.7;
+  }
+}
+
+/* Row 2 (28px, conditional): Multi-page sub-tabs strip ------------------------ */
 
 .aib-subtabs-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+  height: 30px;
+  padding: 0 8px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--divider);
+  flex: none;
   min-width: 0;
 }
 
@@ -56,38 +188,32 @@
 .aib-subtab {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  max-width: 220px;
+  gap: 5px;
+  max-width: 210px;
   min-width: 0;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: 8px;
-  border: 1px solid var(--divider);
-  background: var(--page);
+  height: 22px;
+  padding: 0 6px 0 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--muted);
-  font-size: calc(12px * var(--ts, 1));
+  font-size: calc(11.5px * var(--ts, 1));
   cursor: pointer;
-  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
   flex: none;
 }
 
 .aib-subtab:hover {
-  border-color: var(--line-pink);
+  background: var(--surface);
+  border-color: var(--divider);
   color: var(--ink);
 }
 
 .aib-subtab.is-active {
-  background: var(--accent-soft);
+  background: var(--surface);
   border-color: var(--line-pink);
   color: var(--ink);
   font-weight: 600;
-}
-
-.aib-subtab-id {
-  font-size: calc(10.5px * var(--ts, 1));
-  font-weight: 700;
-  color: var(--accent-text);
-  flex: none;
 }
 
 .aib-subtab-title {
@@ -101,9 +227,9 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
-  border-radius: 5px;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
   border: none;
   background: transparent;
   color: var(--faint);
@@ -117,73 +243,42 @@
   color: var(--ink);
 }
 
-.aib-nav-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
+.aib-subtab-add {
+  width: 22px !important;
+  height: 22px !important;
+  border-radius: 6px !important;
+  flex: none;
 }
 
-.aib-url-form {
-  display: flex;
-  align-items: center;
-  flex: 1 1 auto;
-  min-width: 0;
-  position: relative;
-}
+/* Row 3 (conditional): Actionable AI handoff alert ---------------------------- */
 
-.aib-url-input {
-  width: 100%;
-  height: 30px;
-  padding: 0 10px 0 30px;
-  border-radius: 9px;
-  border: 1px solid var(--divider);
-  background: var(--page);
-  color: var(--ink);
-  font-size: calc(12px * var(--ts, 1));
-  appearance: none;
-  outline: none;
-  min-width: 0;
-}
-
-.aib-url-input:focus {
-  border-color: var(--primary);
-  box-shadow: 0 0 0 2px var(--ring-focus);
-}
-
-.aib-url-icon {
-  position: absolute;
-  left: 9px;
-  color: var(--faint);
-  pointer-events: none;
-  display: inline-flex;
-  align-items: center;
-}
-
-/* Row 2: Live AI collaboration & handoff banner */
-.aib-collab-bar {
+.aib-handoff-banner {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 6px 12px;
-  background: var(--surface-2);
-  border-bottom: 1px solid var(--divider);
+  padding: 6px 10px;
+  border-radius: 0;
+  border: 0;
+  border-bottom: 1px solid var(--line-pink);
+  background: linear-gradient(90deg, var(--warn-soft), var(--accent-soft));
   flex: none;
-  flex-wrap: wrap;
+  min-width: 0;
 }
 
-.aib-collab-bar.is-handoff {
-  background: var(--accent-soft);
-  border-bottom-color: var(--line-pink);
-}
-
-.aib-collab-status {
+.aib-handoff-copy {
   display: inline-flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
-  flex: 1 1 220px;
+  flex: 1 1 auto;
+}
+
+.aib-handoff-text {
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 600;
+  color: var(--ink);
+  min-width: 0;
 }
 
 .aib-pulse-dot {
@@ -194,48 +289,151 @@
   background: var(--muted);
 }
 
-.aib-pulse-dot.is-working {
-  background: var(--primary);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-  animation: aibPulse 1.6s ease-in-out infinite;
-}
-
 .aib-pulse-dot.is-handoff {
-  background: #d97706;
-  box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.22);
+  background: var(--warn-text);
+  box-shadow: 0 0 0 3px var(--warn-soft);
   animation: aibPulse 1.2s ease-in-out infinite;
 }
 
-.aib-pulse-dot.is-user {
-  background: #10b981;
-}
+/* Semantic "⋯ 更多" popover menu ---------------------------------------------- */
 
-@keyframes aibPulse {
-  0%, 100% { transform: scale(1); opacity: 1; }
-  50% { transform: scale(1.22); opacity: 0.7; }
-}
-
-.aib-collab-text {
-  font-size: calc(12px * var(--ts, 1));
+.aib-more-menu {
+  position: fixed;
+  z-index: 220;
+  width: 224px;
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
   color: var(--ink);
-  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
-.aib-collab-sub {
-  font-size: calc(11.5px * var(--ts, 1));
-  color: var(--muted);
-  min-width: 0;
+.aib-menu-group-label {
+  padding: 4px 8px 2px;
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--faint);
 }
 
-.aib-collab-actions {
-  display: inline-flex;
+.aib-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--divider);
+}
+
+.aib-menu-item {
+  display: flex;
   align-items: center;
-  gap: 6px;
-  flex: none;
-  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease;
 }
 
-/* Main workspace body: stage + optional Network Inspector drawer */
+.aib-menu-item:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.aib-menu-item:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.aib-menu-item.is-active {
+  font-weight: 600;
+}
+
+.aib-menu-item.is-danger {
+  color: var(--blush-text);
+}
+
+.aib-menu-item.is-danger:hover:not(:disabled) {
+  background: var(--blush-soft);
+  color: var(--blush-text);
+}
+
+.aib-menu-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+
+.aib-menu-icon.is-page {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.aib-menu-icon.is-window {
+  background: var(--sky-soft, var(--surface-2));
+  color: var(--sky-text, var(--muted));
+}
+
+.aib-menu-icon.is-debug {
+  background: var(--lav-soft);
+  color: var(--lav-text);
+}
+
+.aib-menu-icon.is-danger {
+  background: var(--blush-soft);
+  color: var(--blush-text);
+}
+
+.aib-menu-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aib-menu-meta {
+  font-size: calc(10.5px * var(--ts, 1));
+  color: var(--muted);
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+  flex: none;
+}
+
+.aib-menu-check {
+  color: var(--primary);
+  flex: none;
+}
+
+.aib-confirm-body {
+  font-size: calc(13px * var(--ts, 1));
+  line-height: 1.55;
+  color: var(--muted);
+  margin-bottom: 16px;
+}
+
+.aib-confirm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* Main workspace body: stage + optional Network Inspector drawer -------------- */
+
 .aib-body {
   display: flex;
   flex-direction: column;
@@ -249,16 +447,20 @@
   position: relative;
   flex: 1 1 auto;
   min-width: 0;
-  min-height: 220px;
+  min-height: 0;
   background: var(--page);
   overflow: hidden;
   display: flex;
 }
 
-.aib-stage-wrap > .pr-stage {
+.aib-stage-wrap > .portal-stage {
   flex: 1 1 auto;
   width: 100%;
   height: 100%;
+  min-height: 0;
+  border: none;
+  border-radius: 0;
+  background: var(--page);
 }
 
 /* AI Ghost Cursor + Spotlight Overlay */
@@ -291,11 +493,11 @@
   padding: 2px 8px;
   border-radius: 999px;
   background: var(--primary);
-  color: #ffffff;
+  color: var(--on-primary);
   font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
-  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.18);
+  box-shadow: var(--shadow-sm);
   margin-top: 10px;
 }
 
@@ -313,9 +515,9 @@
 }
 
 .aib-empty-card {
-  max-width: 520px;
+  max-width: 480px;
   width: 100%;
-  padding: 22px 24px;
+  padding: 20px 22px;
   border-radius: 14px;
   border: 1px solid var(--divider);
   background: var(--surface);
@@ -349,12 +551,13 @@
   gap: 6px;
 }
 
-/* Collapsible Network Inspector Drawer */
+/* Collapsible Network Inspector Drawer --------------------------------------- */
+
 .aib-net-drawer {
   display: flex;
   flex-direction: column;
   height: 44%;
-  min-height: 210px;
+  min-height: 200px;
   max-height: 420px;
   border-top: 1px solid var(--divider);
   background: var(--surface);
@@ -382,23 +585,21 @@
   flex: 1 1 260px;
 }
 
+.aib-net-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
 .aib-net-search {
-  height: 26px;
-  padding: 0 8px;
-  border-radius: 7px;
-  border: 1px solid var(--divider);
-  background: var(--page);
-  color: var(--ink);
-  font-size: calc(11.5px * var(--ts, 1));
-  appearance: none;
-  outline: none;
+  height: 26px !important;
+  padding: 0 8px !important;
+  border-radius: 7px !important;
+  font-size: calc(11.5px * var(--ts, 1)) !important;
   min-width: 120px;
   flex: 1 1 160px;
   max-width: 280px;
-}
-
-.aib-net-search:focus {
-  border-color: var(--primary);
 }
 
 .aib-net-body {
@@ -407,13 +608,6 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
-}
-
-@media (max-width: 760px) {
-  .aib-net-body {
-    grid-template-columns: 1fr;
-    grid-template-rows: 1fr 1fr;
-  }
 }
 
 .aib-net-list {
@@ -464,8 +658,8 @@
 }
 
 .aib-net-status.is-ok {
-  background: rgba(16, 185, 129, 0.14);
-  color: #059669;
+  background: var(--mint-soft);
+  color: var(--mint-text);
 }
 
 .aib-net-status.is-err {
@@ -533,33 +727,8 @@
   text-align: center;
 }
 
-/* Container-query adaptation for narrow split panes */
+/* Container-query adaptation for narrow split panes (zero clipping down to 300px) */
 @container (max-width: 560px) {
-  .aib-top-strip {
-    padding: 6px 8px;
-    gap: 5px;
-  }
-
-  .aib-btn-label-opt,
-  .aib-fps-badge {
-    display: none;
-  }
-
-  .aib-subtab {
-    max-width: 156px;
-    padding: 0 7px;
-  }
-
-  .aib-collab-bar {
-    padding: 5px 8px;
-    gap: 6px;
-  }
-
-  .aib-collab-status {
-    flex: 1 1 160px;
-    gap: 6px;
-  }
-
   .aib-net-body {
     grid-template-columns: 1fr;
     grid-template-rows: 1fr 1fr;
@@ -580,29 +749,34 @@
   }
 }
 
-@container (max-width: 400px) {
-  .aib-subtab {
-    max-width: 112px;
-    height: 26px;
+@container (max-width: 520px) {
+  .aib-bar {
+    padding: 0 6px;
+    gap: 4px;
   }
 
-  .aib-collab-text,
-  .aib-profile-badge {
+  .aib-ctrl-label {
     display: none;
   }
 
-  .aib-collab-status {
-    flex: 0 1 auto;
+  .aib-ctrl-btn {
+    padding: 0 7px !important;
+  }
+}
+
+@container (max-width: 440px) {
+  .aib-ephemeral-text,
+  .aib-fps-pill {
+    display: none;
   }
 
-  .aib-url-input {
-    height: 28px;
-    padding: 0 8px 0 26px;
-    font-size: calc(11.5px * var(--ts, 1));
+  .aib-url-input.has-ephemeral,
+  .aib-url-input.has-ephemeral.has-fps {
+    padding-right: 32px !important;
   }
 
-  .aib-url-icon {
-    left: 7px;
+  .aib-url-input.has-fps {
+    padding-right: 10px !important;
   }
 
   .aib-net-row {

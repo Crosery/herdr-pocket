@@ -216,17 +216,8 @@ export function DesktopShell({
   useEffect(
     () =>
       installBrowserAiBridgeListeners(() => {
-        const localId = localHostIdStore.get();
-        const devs = liveStore.get().devices;
-        const targetHost =
-          (localId && devs[localId]?.online ? localId : "") ||
-          Object.values(devs).find((d) => d.kind === "host" && d.online)?.id ||
-          "";
-        if (targetHost) {
-          openAiBrowserTab(targetHost, "ai-1", "AI 浏览器", { focus: true });
-        } else {
-          showPanel("browser");
-        }
+        // Native Tauri WebView bridge commands belong to the local native WebPane panel.
+        showPanel("browser");
       }),
     [],
   );

@@ -478,6 +478,12 @@ a {
   transform: scale(0.92);
 }
 
+.pk-icon-btn:focus-visible {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: var(--ring-focus);
+}
+
 .pk-input,
 .pk-textarea {
   width: 100%;
@@ -7717,6 +7723,21 @@ html[data-app-focused="false"] .usage-vial-bubble,
   width: 100%;
   height: 100%;
   display: block;
+  pointer-events: none;
+}
+
+.portal-ime-sink {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 2px;
+  height: 2px;
+  opacity: 0;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  resize: none;
+  overflow: hidden;
   pointer-events: none;
 }
 

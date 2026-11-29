@@ -9,6 +9,7 @@ import {
   parseSlashCommandTag,
   splitFiles,
   summarizeAskQuestionInput,
+  unwrapPastedContent,
   type ChatDisplayMode,
   type ConvEvent,
 } from "@herdr-pocket/protocol";
@@ -45,7 +46,19 @@ export type TurnEntry =
   | { kind: "note"; id: string; summary: string; text: string; ts: number };
 
 export type ChatRow =
-  | { kind: "user"; id: string; text: string; ts: number; pos?: string; injected?: string; attachedLines: string[]; attachedCount: number }
+  | {
+      kind: "user";
+      id: string;
+      /** What the person reads: harness paste tags (`<pasted_content …>`) removed. */
+      text: string;
+      ts: number;
+      pos?: string;
+      injected?: string;
+      attachedLines: string[];
+      attachedCount: number;
+      /** The transcript copy as the agent got it, when it differs from `text`: matching optimistic sends needs the paste boundaries. */
+      matchText?: string;
+    }
   | { kind: "assistant"; id: string; text: string; ts: number; pos?: string; partial?: boolean; model?: string }
   | { kind: "thinking"; id: string; text: string; ts: number; pos?: string; defaultOpen?: boolean }
   | { kind: "system"; id: string; summary: string; text: string; ts: number; pos?: string }
@@ -866,8 +879,9 @@ export function foldConvEvents(events: ConvEvent[], mode: ChatDisplayMode = "sta
         if (!e.text.trim() && !e.injected?.trim()) break;
         finalizeOpenSteps();
         flushPending();
-        const split = splitFiles(e.text);
-        const nextText = split.text || (split.count ? "" : e.text.trim());
+        const unwrapped = unwrapPastedContent(e.text);
+        const split = splitFiles(unwrapped.text);
+        const nextText = split.text || (split.count ? "" : unwrapped.text.trim());
         const prevRow = rows[rows.length - 1];
         const sameAttachments =
           prevRow?.kind === "user" &&
@@ -897,6 +911,7 @@ export function foldConvEvents(events: ConvEvent[], mode: ChatDisplayMode = "sta
           injected: e.injected?.trim() || undefined,
           attachedLines: split.lines,
           attachedCount: split.count,
+          ...(unwrapped.pasted.length ? { matchText: e.text } : {}),
         });
         break;
       }

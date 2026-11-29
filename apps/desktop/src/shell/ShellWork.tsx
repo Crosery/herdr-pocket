@@ -1657,8 +1657,12 @@ function PaneHead({
   } else if (content.kind === "ai-browser") {
     icon = <Sparkles size={14} style={{ color: "var(--primary)" }} />;
     name = content.title || "AI 浏览器";
-    sub = `内置跨平台 Chromium · ${content.spaceId}`;
-    subTitle = sub;
+    const remoteHostName =
+      localHostId && content.hostId === localHostId
+        ? ""
+        : (liveStore.get().devices[content.hostId]?.name ?? "");
+    sub = remoteHostName;
+    subTitle = remoteHostName ? `${name} · ${remoteHostName}` : name;
   } else {
     icon = <Globe size={14} />;
     name = content.title === "about:blank" ? "新网页" : content.title;
@@ -2463,25 +2467,27 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
         className={`v3-pane${isSplit ? " is-split" : ""}${isFocused ? " is-focused" : ""}${isZoomed ? " is-zoomed" : ""}`}
         aria-label={label}
       >
-        <PaneHead
-          tabId={tabId}
-          paneId={leaf.id}
-          content={content}
-          agent={agent}
-          mode={mode}
-          subHead={subHead}
-          fileHead={fileHead}
-          isSplit={isSplit}
-          isFocused={isFocused}
-          isZoomed={isZoomed}
-          onDraggingPaneChange={onDraggingPaneChange}
-          onModeChange={content.kind === "agent" ? (m) => setPaneAgentMode(tabId, leaf.id, m) : undefined}
-          onSplitNewTerminal={onSplitNewTerminal}
-          onToggleZoom={() => toggleZoomTabPane(tabId, leaf.id)}
-          onEqualize={() => equalizeTabSplits(tabId)}
-          onDetach={() => detachPaneToTab(tabId, leaf.id)}
-          onClose={() => requestClosePane(tabId, leaf.id)}
-        />
+        {content.kind === "ai-browser" && !isSplit ? null : (
+          <PaneHead
+            tabId={tabId}
+            paneId={leaf.id}
+            content={content}
+            agent={agent}
+            mode={mode}
+            subHead={subHead}
+            fileHead={fileHead}
+            isSplit={isSplit}
+            isFocused={isFocused}
+            isZoomed={isZoomed}
+            onDraggingPaneChange={onDraggingPaneChange}
+            onModeChange={content.kind === "agent" ? (m) => setPaneAgentMode(tabId, leaf.id, m) : undefined}
+            onSplitNewTerminal={onSplitNewTerminal}
+            onToggleZoom={() => toggleZoomTabPane(tabId, leaf.id)}
+            onEqualize={() => equalizeTabSplits(tabId)}
+            onDetach={() => detachPaneToTab(tabId, leaf.id)}
+            onClose={() => requestClosePane(tabId, leaf.id)}
+          />
+        )}
         {isSplit && !isZoomed ? (
           <div
             className="v3-pane-grip"

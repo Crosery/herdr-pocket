@@ -517,6 +517,15 @@ class FakeCdpSession {
     return { method, params };
   }
 
+  async dispatchInput(input: { type: string; [key: string]: unknown }): Promise<{ url?: string; title?: string }> {
+    this.calls.push({ method: "dispatchInput", args: [input] });
+    if (input.type === "viewport") {
+      if (typeof input.width === "number") this.viewportW = Math.round(input.width);
+      if (typeof input.height === "number") this.viewportH = Math.round(input.height);
+    }
+    return { url: this.url, title: this.title };
+  }
+
   async evalJson<T = unknown>(expression: string): Promise<T> {
     this.calls.push({ method: "evalJson", args: [expression.slice(0, 48)] });
     const elements = this.elements;
@@ -1680,6 +1689,62 @@ test("HP-B01 adversarial R2: ephemeral open never reuses persistent user space, 
     });
     assert.equal(run3.ok, false);
     assert.match(run3.error ?? "", /PROFILE_MISMATCH/);
+  } finally {
+    engine.shutdown();
+  }
+});
+
+test("dispatchPortalInput protects agentWorking viewport, auto-transfers ownership on active input, and suppresses event storms on move/wheel/viewport", async () => {
+  const pool = new FakeCdpBrowserPool();
+  let changeEvents = 0;
+  const engine = new AiBrowserEngine({
+    pool: pool as unknown as NonNullable<ConstructorParameters<typeof AiBrowserEngine>[0]>["pool"],
+    hooks: {
+      onSpaceChanged: () => {
+        changeEvents += 1;
+      },
+    },
+  });
+  try {
+    const opened = await engine.act({
+      op: "open",
+      url: "https://example.com/live",
+      agentKey: "agent-smooth",
+    });
+    assert.equal(opened.ok, true);
+    assert.equal(opened.ownership, "agentWorking");
+    const spaceId = opened.spaceId;
+    const sess = engine.getActiveSession(spaceId, "p1") as unknown as FakeCdpSession;
+    const beforeEvents = changeEvents;
+
+    // 1. Viewport resize while agentWorking is ignored so AI coordinates remain stable
+    await engine.dispatchPortalInput(spaceId, { type: "viewport", width: 920, height: 610, dpr: 2 });
+    assert.equal(
+      sess.calls.some((c) => c.method === "dispatchInput" && (c.args[0] as { type?: string })?.type === "viewport"),
+      false,
+      "viewport resize must not mutate active AI layout",
+    );
+    assert.equal(changeEvents, beforeEvents);
+
+    // 2. Passive pointer move / wheel must NOT spam onSpaceChanged or steal ownership
+    await engine.dispatchPortalInput(spaceId, { type: "pointer", action: "move", nx: 0.4, ny: 0.4 });
+    await engine.dispatchPortalInput(spaceId, { type: "wheel", nx: 0.4, ny: 0.4, deltaX: 0, deltaY: 120 });
+    assert.equal(changeEvents, beforeEvents, "mousemove and wheel must not trigger spaceChanged broadcasts");
+    assert.equal((await engine.getStatus()).spaces[0]?.ownership, "agentWorking");
+
+    // 3. Active human click auto-transfers ownership to user (freezing agent) and emits exactly one spaceChanged
+    await engine.dispatchPortalInput(spaceId, { type: "pointer", action: "down", nx: 0.5, ny: 0.5, button: "left" });
+    assert.equal((await engine.getStatus()).spaces[0]?.ownership, "user");
+    assert.equal(changeEvents, beforeEvents + 1);
+
+    // 4. Now under user ownership, viewport resize dispatches to CDP cleanly with zero extra spaceChanged storm
+    const eventsAfterTakeover = changeEvents;
+    await engine.dispatchPortalInput(spaceId, { type: "viewport", width: 920, height: 610, dpr: 2 });
+    assert.equal(sess.viewportW, 920);
+    assert.equal(sess.viewportH, 610);
+    await engine.dispatchPortalInput(spaceId, { type: "pointer", action: "move", nx: 0.6, ny: 0.6 });
+    await engine.dispatchPortalInput(spaceId, { type: "wheel", nx: 0.6, ny: 0.6, deltaX: 0, deltaY: -80 });
+    assert.equal(changeEvents, eventsAfterTakeover);
   } finally {
     engine.shutdown();
   }

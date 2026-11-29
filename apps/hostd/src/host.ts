@@ -215,8 +215,6 @@ export class Host {
   private portsDebounceTimer: NodeJS.Timeout | null = null;
   private lastTerminalPidSig = "";
   private portsInFlight = false;
-  private lastSpaceBridgeAt = 0;
-  private spaceBridgeInFlight = false;
   /** Phones connected straight to this computer (see direct.ts). */
   direct: DirectServer;
   webrtc: WebRtcDirectServer;
@@ -1058,41 +1056,6 @@ export class Host {
     } finally {
       this.portsInFlight = false;
     }
-  }
-
-  private scheduleBackgroundSpaceBridge(): void {
-    if (this.stopped || this.opts.readOnly || this.spaceBridgeInFlight) return;
-    if (!this.sources.includes("hc") || !this.sources.includes("herdr")) return;
-    if (Date.now() - this.lastSpaceBridgeAt < 15_000) return;
-    this.spaceBridgeInFlight = true;
-    this.lastSpaceBridgeAt = Date.now();
-    void syncSpacesBidirectional({
-      core: this.hc,
-      herdr: this.herdr,
-      herdrAvailable: true,
-      mirrorToHerdr: true,
-    })
-      .then(async (res) => {
-        if (res.syncedToCore > 0 || res.syncedToHerdr > 0) {
-          this.note("info", "spaces", `background space bridge synced core:+${res.syncedToCore} herdr:+${res.syncedToHerdr}`);
-          void this.refreshNames().then(() => this.publish());
-        }
-        // Lightweight metadata-only refresh on ALREADY-mirrored panes (never spawns new PTYs in background).
-        if (this.herdr.mirroredCorePaneMap.size > 0) {
-          const coreAgents = this.agents.filter((a) => a.source === "hc" && !a.isShell);
-          await syncCoreAgentsToHerdr({
-            agents: coreAgents,
-            herdrWorkspaces: this.herdr.workspaces,
-            herdr: this.herdr,
-            hcBin: defaultHcBin(),
-            updateExistingOnly: true,
-          }).catch(() => {});
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        this.spaceBridgeInFlight = false;
-      });
   }
 
   private publishNow(): void {
@@ -2399,8 +2362,15 @@ export class Host {
           }
           if (a.workspace_id) herdrCounts.set(a.workspace_id, (herdrCounts.get(a.workspace_id) ?? 0) + 1);
         }
-        spaces = mergeHerdrWorkspacesIntoSpaces(spaces, this.herdr.workspaces, herdrCounts);
-        this.scheduleBackgroundSpaceBridge();
+        // Read-only merge: keep `herdr-core` as the single authoritative space store when core spaces exist,
+        // while pure `herdr` TUI users (`spaces.length === 0`) still see all their named TUI workspaces cleanly.
+        spaces = mergeHerdrWorkspacesIntoSpaces(spaces, this.herdr.workspaces, herdrCounts, {
+          onlyWithAgents: spaces.length > 0,
+        });
+      }
+      // Hide empty ghost `~` placeholder spaces (`tabs === 0 && terminals === 0`) when other real spaces exist.
+      if (spaces.length > 1) {
+        spaces = spaces.filter((s) => !(s.name.trim() === "~" && s.tabs === 0 && s.terminals === 0));
       }
       for (const s of spaces) {
         if (s.folder) this.spaceFolders.set(s.id, s.folder);

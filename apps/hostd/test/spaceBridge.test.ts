@@ -798,7 +798,7 @@ test("Host spaces.sync RPC performs bidirectional space + agent sync without dup
   );
 });
 
-test("empty default '~' herdr TUI workspace is excluded from spaces.list and never resurrected into herdr-core", async () => {
+test("default '~' herdr TUI workspace with 0 live agents (even with bare shell tabs) is excluded and never resurrected, while active agents in '~' still appear", async () => {
   const coreSpaces: SpaceInfo[] = [
     { id: "s1", name: "uniflo", folder: "~/work/uniflo", tabs: 1, terminals: 1 },
   ];
@@ -806,18 +806,21 @@ test("empty default '~' herdr TUI workspace is excluded from spaces.list and nev
   const shellOnlyHome: HerdrWorkspaceInfo = { id: "wShell", label: "~", active: false, tabs: [], tabCount: 3 };
   const paneOnlyHome: HerdrWorkspaceInfo = { id: "wPane", label: "~", active: false, tabs: [], paneCount: 1 };
   const activeHome: HerdrWorkspaceInfo = { id: "wHome", label: "~", folder: homedir(), active: false, tabs: [{ id: "t1", label: "shell" }] };
+  const emptyOther: HerdrWorkspaceInfo = { id: "wEmptyOther", label: "scratch", folder: "~/scratch", active: false, tabs: [] };
 
-  const mergedEmpty = mergeHerdrWorkspacesIntoSpaces(coreSpaces, [emptyHome]);
-  assert.deepEqual(mergedEmpty.map((s) => s.name), ["uniflo"]);
+  // All 0-agent '~' workspaces (including TUI's built-in 1-shell-tab default) are suppressed.
+  assert.deepEqual(mergeHerdrWorkspacesIntoSpaces(coreSpaces, [emptyHome]).map((s) => s.name), ["uniflo"]);
+  assert.deepEqual(mergeHerdrWorkspacesIntoSpaces(coreSpaces, [shellOnlyHome]).map((s) => s.name), ["uniflo"]);
+  assert.deepEqual(mergeHerdrWorkspacesIntoSpaces(coreSpaces, [paneOnlyHome]).map((s) => s.name), ["uniflo"]);
+  assert.deepEqual(mergeHerdrWorkspacesIntoSpaces(coreSpaces, [activeHome]).map((s) => s.name), ["uniflo"]);
 
-  // Real '~' workspaces with tabCount/paneCount > 0 (even if tabs array is omitted/empty) must NOT be hidden.
-  const mergedShellOnly = mergeHerdrWorkspacesIntoSpaces(coreSpaces, [shellOnlyHome]);
-  assert.deepEqual(mergedShellOnly.map((s) => s.name), ["uniflo", "~"]);
-  const mergedPaneOnly = mergeHerdrWorkspacesIntoSpaces(coreSpaces, [paneOnlyHome]);
-  assert.deepEqual(mergedPaneOnly.map((s) => s.name), ["uniflo", "~"]);
+  // A '~' workspace that actually has live running agents MUST still appear.
+  const mergedWithAgents = mergeHerdrWorkspacesIntoSpaces(coreSpaces, [activeHome], new Map([["wHome", 2]]));
+  assert.deepEqual(mergedWithAgents.map((s) => s.name), ["uniflo", "~"]);
 
-  const mergedWithTabs = mergeHerdrWorkspacesIntoSpaces(coreSpaces, [activeHome]);
-  assert.deepEqual(mergedWithTabs.map((s) => s.name), ["uniflo", "~"]);
+  // Read-only `onlyWithAgents: true` skips empty TUI workspaces so herdr-core remains the sole space store.
+  const readOnlyMerged = mergeHerdrWorkspacesIntoSpaces(coreSpaces, [emptyOther], new Map(), { onlyWithAgents: true });
+  assert.deepEqual(readOnlyMerged.map((s) => s.name), ["uniflo"]);
 
   let docVersion = 1;
   let docValue: HerdrDoc = {
@@ -835,7 +838,7 @@ test("empty default '~' herdr TUI workspace is excluded from spaces.list and nev
   };
   const herdr: SpaceBridgeHerdrLike = {
     get workspaces() {
-      return [emptyHome, { id: "w1", label: "uniflo", folder: "~/work/uniflo", active: false, tabs: [] }];
+      return [emptyHome, paneOnlyHome, { id: "w1", label: "uniflo", folder: "~/work/uniflo", active: false, tabs: [] }];
     },
     async refreshWorkspaces() {
       return this.workspaces;

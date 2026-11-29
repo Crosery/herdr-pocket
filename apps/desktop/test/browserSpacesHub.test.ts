@@ -320,17 +320,19 @@ test("BrowserSpacesHub renders Space cards, 需要你处理 badge, Profile label
     ),
   );
 
-  assert.match(html, /3 个浏览器空间/);
+  assert.match(html, /class="bhub-title">浏览器空间<\/h2>/);
+  assert.match(html, /class="bhub-count-pill mono"[^>]*>3<\/span>/);
   assert.match(html, /需要你处理/);
   assert.match(html, /AI 运行中/);
   assert.match(html, /OAuth 授权确认/);
-  assert.match(html, /Pocket 持久/);
+  assert.equal(/Pocket 持久/.test(html), false, "Default persistent profile noise must stay hidden on Hub cards");
   assert.match(html, /临时隔离/);
   assert.match(html, /2 页/);
   assert.match(html, /新建浏览器空间/);
   assert.match(html, /data-testid="browser-hub-add-card"/);
-  assert.match(html, /1 待处理/);
-  assert.match(html, /侧栏网页/);
+  assert.equal(/侧栏网页/.test(html), false, "Hub must not expose competing sidebar browser entry");
+  assert.equal(/待处理/.test(html), false, "Hub must not duplicate handoff counter outside filter tabs");
+  assert.match(html, /class="pk-dialog bhub-dialog"/);
 
   // Valid ARIA: cards use <article class="bhub-card"> with sibling action buttons (zero nested buttons / role="button" on cards)
   assert.match(html, /<article class="bhub-card is-handoff"/);
@@ -346,6 +348,18 @@ test("BrowserSpacesHub renders Space cards, 需要你处理 badge, Profile label
   assert.match(html, /pk-select-trigger/);
   assert.equal(/<select\b(?![^>]*aria-hidden="true")/i.test(html), false, "Must not render visible native <select>");
   assert.equal(/type="checkbox"/i.test(html), false, "Must not render raw checkbox");
+
+  // Compact single-space layout hides filter tabs & search box to avoid visual clutter
+  const compactHtml = renderToStaticMarkup(
+    React.createElement(
+      ToastProvider,
+      null,
+      React.createElement(BrowserSpacesHub, { previewSpaces: [sampleSpaces[2]!] }),
+    ),
+  );
+  assert.match(compactHtml, /max-width:880px|max-width:640px/);
+  assert.equal(/bhub-filter-seg/.test(compactHtml), false, "Single normal space should hide filter bar");
+  assert.equal(/bhub-search-wrap/.test(compactHtml), false, "Small hub should hide search bar");
 
   // Also verify zero-friction AI Browser Engine activation banner renders cleanly when a host is disabled
   const disabledHtml = renderToStaticMarkup(
