@@ -1,5 +1,6 @@
 import { useEffect, useMemo } from "react";
-import { buildHarnessSwitchCommands, sameMessage, stripModelEffortSuffix, textWithFiles, type Agent } from "@herdr-pocket/protocol";
+import { buildHarnessSwitchCommands, sameMessage, stripModelEffortSuffix, type Agent } from "@herdr-pocket/protocol";
+import { composeTextWithAttachments } from "./chatImages";
 import {
   filterTerminalQueuedItems,
   reconcileOutgoingSends,
@@ -113,6 +114,8 @@ interface SerializedOutgoingSend {
   text: string;
   attachments: SerializedAttachment[];
   uploadedPaths?: string[];
+  attachmentPlaceholders?: Array<string | undefined>;
+  deliveredText?: string;
   attachedCount: number;
   attachedNames: string[];
   ts: number;
@@ -222,6 +225,12 @@ function hydrateChatQueue(raw: unknown): void {
         const uploadedPaths = Array.isArray(r.uploadedPaths)
           ? r.uploadedPaths.filter((p): p is string => typeof p === "string" && p.length > 0)
           : undefined;
+        const attachmentPlaceholders = Array.isArray(r.attachmentPlaceholders)
+          ? r.attachmentPlaceholders.map((p) => (typeof p === "string" && p.length > 0 ? p : undefined))
+          : attachments.some((a) => a.placeholder)
+            ? attachments.map((a) => a.placeholder)
+            : undefined;
+        const deliveredText = typeof r.deliveredText === "string" && r.deliveredText ? r.deliveredText : undefined;
         const wasSending = r.state === "sending";
         const attachedNames = Array.isArray(r.attachedNames)
           ? r.attachedNames.filter((n): n is string => typeof n === "string")
@@ -233,6 +242,8 @@ function hydrateChatQueue(raw: unknown): void {
           text: r.text,
           attachments,
           ...(uploadedPaths?.length ? { uploadedPaths } : {}),
+          ...(attachmentPlaceholders?.some(Boolean) ? { attachmentPlaceholders } : {}),
+          ...(deliveredText ? { deliveredText } : {}),
           attachedCount: typeof r.attachedCount === "number" ? r.attachedCount : attachments.length,
           attachedNames,
           ts: typeof r.ts === "number" ? r.ts : Date.now(),
@@ -392,8 +403,16 @@ async function deliverOutgoing(send: OutgoingSend, delivery: DeliveryMode = "aut
   try {
     let body = send.text;
     let uploadedPaths = send.uploadedPaths;
+    const composeWithPaths = (paths: string[]): string =>
+      composeTextWithAttachments(
+        send.text,
+        paths.map((path, idx) => ({
+          placeholder: send.attachments[idx]?.placeholder ?? send.attachmentPlaceholders?.[idx],
+          path,
+        })),
+      );
     if (uploadedPaths?.length) {
-      body = textWithFiles(send.text, uploadedPaths);
+      body = composeWithPaths(uploadedPaths);
     } else if (send.attachments.length > 0) {
       const direct = getDirectLink(send.deviceId);
       const isWebRtcDirect = Boolean(direct?.open && direct.transportKind === "webrtc");
@@ -441,7 +460,7 @@ async function deliverOutgoing(send: OutgoingSend, delivery: DeliveryMode = "aut
         }
       }
       uploadedPaths = paths;
-      body = textWithFiles(send.text, paths);
+      body = composeWithPaths(paths);
       updateOutgoing(send.agentKey, (list) =>
         list.map((x) =>
           x.id === send.id
@@ -449,6 +468,7 @@ async function deliverOutgoing(send: OutgoingSend, delivery: DeliveryMode = "aut
                 ...x,
                 ...(x.progressText ? { progressText: undefined } : {}),
                 ...(uploadedPaths?.length ? { uploadedPaths } : {}),
+                deliveredText: body,
               }
             : x,
         ),
@@ -506,6 +526,7 @@ async function deliverOutgoing(send: OutgoingSend, delivery: DeliveryMode = "aut
               ...x,
               state: nextState,
               ...(uploadedPaths?.length ? { uploadedPaths } : {}),
+              deliveredText: body,
               error: undefined,
             }
           : x,
@@ -532,12 +553,16 @@ function createOutgoingEntry(
   attachments: StagedAttachment[],
   state: OutgoingSend["state"] = "sending",
 ): OutgoingSend {
+  const placeholders = attachments.some((a) => a.placeholder)
+    ? attachments.map((a) => a.placeholder)
+    : undefined;
   return {
     id: nextId("out"),
     agentKey: agent.key,
     deviceId: agent.deviceId,
     text: cleanText,
     attachments,
+    ...(placeholders ? { attachmentPlaceholders: placeholders } : {}),
     attachedCount: attachments.length,
     attachedNames: attachments.map((a) => a.name),
     ts: Date.now(),

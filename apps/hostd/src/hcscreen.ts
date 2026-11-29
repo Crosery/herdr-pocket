@@ -652,9 +652,15 @@ export class HcScreens {
       .replace(/\x1b\[20[01]~/g, "")
       .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
     if (clean.length > 0) {
-      const payload = bracketedPaste
-        ? `\x1b[200~${clean.replace(/\r?\n/g, "\r")}\x1b[201~`
-        : clean.replace(/\r\n/g, "\n");
+      // Single-line slash commands (`/model ...`, `/effort ...`, `/switch ...`) must be typed
+      // literally without bracketed-paste framing so TUI harnesses (Claude Code/Ink, Codex, OMP)
+      // always dispatch them as commands rather than inserting pasted chat text.
+      const isSingleLineSlashCmd =
+        clean.length <= 240 && /^\/[a-zA-Z0-9._:-]+(?:[ \t][^\r\n]*)?$/.test(clean);
+      const payload =
+        bracketedPaste && !isSingleLineSlashCmd
+          ? `\x1b[200~${clean.replace(/\r?\n/g, "\r")}\x1b[201~`
+          : clean.replace(/\r\n/g, "\n");
       this.send(ch, DATA, Buffer.from(payload, "utf8"));
     }
     if (enter) {

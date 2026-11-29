@@ -17,7 +17,9 @@ import {
   FolderOpen,
   Globe,
   Hand,
+  LayoutGrid,
   Lock,
+  MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
   Pin,
@@ -1657,6 +1659,11 @@ export function WebPane({
   onChange,
   layoutKey,
   browserSpace,
+  onOpenHub,
+  onSplitBeside,
+  onSelectSubTab,
+  onAddSubTab,
+  onCloseSubTab,
 }: {
   tab: Pick<WebTab, "id" | "url">;
   active: boolean;
@@ -1664,8 +1671,16 @@ export function WebPane({
   onChange?: (patch: { url?: string; title?: string }) => void;
   /** Layout version string to force re-measuring native WebView bounds across split resizes. */
   layoutKey?: string;
-  /** Optional owning browser space metadata (for live AI status & takeover bar). */
+  /** Optional owning browser space metadata (for live AI status, sub-tabs & takeover bar). */
   browserSpace?: BrowserSpace;
+  /** Optional global Ego-style Browser Spaces Hub trigger (top-left toolbar icon). */
+  onOpenHub?: () => void;
+  /** Optional split-beside-agent trigger (toolbar button + more menu). */
+  onSplitBeside?: () => void;
+  /** Optional native space sub-tab handlers (renders 28px sub-tab strip when space has >= 2 pages). */
+  onSelectSubTab?: (tabId: string, url: string, title: string) => void;
+  onAddSubTab?: () => void;
+  onCloseSubTab?: (tabId: string) => void;
 }) {
   const toast = useToast();
   const update = (patch: { url?: string; title?: string }) =>
@@ -1681,6 +1696,9 @@ export function WebPane({
   const [address, setAddress] = useState(() => parseLocalFileAddress(tab.url) ?? (tab.url === "about:blank" ? "" : tab.url));
   const [startQuery, setStartQuery] = useState("");
   const [loading, setLoading] = useState(false);
+  const [morePos, setMorePos] = useState<{ left: number; top: number } | null>(null);
+  const moreBtnRef = useRef<HTMLButtonElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const supported = native.browserSupported();
   const localPath = useMemo(() => parseLocalFileAddress(tab.url), [tab.url]);
   const isBlankStart = !localPath && (!tab.url || tab.url === "about:blank");
@@ -1694,6 +1712,44 @@ export function WebPane({
       browserSpace &&
       (browserSpace.kind === "ai" || browserSpace.ownership !== "user"),
   );
+  const showSubTabs = Boolean(browserSpace && browserSpace.tabs.length >= 2 && onSelectSubTab);
+
+  useEffect(() => {
+    if (!morePos) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (moreMenuRef.current?.contains(target) || moreBtnRef.current?.contains(target)) return;
+      setMorePos(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMorePos(null);
+    };
+    const onCloseAll = () => setMorePos(null);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("resize", onCloseAll);
+    window.addEventListener("pocket:close-popovers", onCloseAll);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("resize", onCloseAll);
+      window.removeEventListener("pocket:close-popovers", onCloseAll);
+    };
+  }, [morePos]);
+
+  const toggleMoreMenu = () => {
+    if (morePos) {
+      setMorePos(null);
+      return;
+    }
+    const btn = moreBtnRef.current;
+    if (!btn) return;
+    const r = btn.getBoundingClientRect();
+    const menuW = 216;
+    const left = Math.max(10, Math.min(window.innerWidth - menuW - 10, r.right - menuW));
+    const top = Math.min(window.innerHeight - 240, r.bottom + 6);
+    setMorePos({ left, top });
+  };
 
   useEffect(() => {
     const parsed = parseLocalFileAddress(tab.url);
@@ -1779,6 +1835,17 @@ export function WebPane({
           go(address);
         }}
       >
+        {onOpenHub ? (
+          <button
+            type="button"
+            className="side-icon-btn"
+            aria-label="全局浏览器空间总览"
+            title="浏览器空间总览"
+            onClick={onOpenHub}
+          >
+            <LayoutGrid size={14} />
+          </button>
+        ) : null}
         <button type="button" className="side-icon-btn" aria-label="后退" disabled={!supported || Boolean(localPath) || isBlankStart} onClick={() => void native.browserNavigate(tab.id, { back: true })}>
           <ArrowLeft size={15} />
         </button>
@@ -1788,8 +1855,19 @@ export function WebPane({
         <button type="button" className="side-icon-btn" aria-label={loading ? "停止" : "刷新"} disabled={!supported || Boolean(localPath) || isBlankStart} onClick={() => void native.browserNavigate(tab.id, loading ? { stop: true } : { reload: true })}>
           {loading ? <X size={15} /> : <RotateCw size={15} />}
         </button>
-        <div className="grow">
-          <PocketInput value={address} onChange={(e) => setAddress(e.target.value)} placeholder="输入网址、本机文件路径，或搜索" spellCheck={false} />
+        <div className="grow web-url-box">
+          <PocketInput
+            className={supported && !localPath && !isBlankStart ? "has-engine-pill" : undefined}
+            value={address}
+            onChange={(e) => setAddress(e.target.value)}
+            placeholder="输入网址、本机文件路径，或搜索"
+            spellCheck={false}
+          />
+          {supported && !localPath && !isBlankStart ? (
+            <span className="web-engine-pill" title="本机原生 WKWebView 渲染（60fps 零回传 · 保留已登录态）">
+              原生 60fps
+            </span>
+          ) : null}
         </div>
         {native.available() ? (
           <button
@@ -1818,26 +1896,200 @@ export function WebPane({
             <FolderOpen size={15} />
           </button>
         ) : null}
-        <button
-          type="button"
-          className="side-icon-btn"
-          aria-label={localPath ? "用系统默认应用打开" : "在系统浏览器打开"}
-          title={localPath ? "用系统默认应用打开" : "在系统默认程序打开"}
-          disabled={isBlankStart && !address.trim()}
-          onClick={() => {
-            if (localPath && native.available()) {
-              void openLocalFileDefault({ path: localPath }).catch((e: Error) =>
-                toast(e.message || "无法用系统默认应用打开", true),
-              );
-            } else {
-              void openExternalUrl(localPath ? toFileUrl(localPath) : toUrl(address || tab.url, engine));
-            }
-          }}
-        >
-          <ExternalLink size={15} />
-        </button>
+        {onSplitBeside ? (
+          <button
+            type="button"
+            className="side-icon-btn"
+            aria-label="与 Agent 左右分屏对照"
+            title="与 Agent 左右分屏对照"
+            onClick={onSplitBeside}
+          >
+            <Columns2 size={14} />
+          </button>
+        ) : null}
         <CookieImportButton compact currentHost={hostOf(tab.url)} />
+        {onAddSubTab || onSplitBeside ? (
+          <button
+            ref={moreBtnRef}
+            type="button"
+            className={`side-icon-btn${morePos ? " active" : ""}`}
+            aria-label="更多浏览器操作"
+            aria-haspopup="menu"
+            aria-expanded={morePos !== null}
+            title="更多操作"
+            onClick={toggleMoreMenu}
+          >
+            <MoreHorizontal size={15} />
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="side-icon-btn"
+            aria-label={localPath ? "用系统默认应用打开" : "在系统浏览器打开"}
+            title={localPath ? "用系统默认应用打开" : "在系统默认程序打开"}
+            disabled={isBlankStart && !address.trim()}
+            onClick={() => {
+              if (localPath && native.available()) {
+                void openLocalFileDefault({ path: localPath }).catch((e: Error) =>
+                  toast(e.message || "无法用系统默认应用打开", true),
+                );
+              } else {
+                void openExternalUrl(localPath ? toFileUrl(localPath) : toUrl(address || tab.url, engine));
+              }
+            }}
+          >
+            <ExternalLink size={15} />
+          </button>
+        )}
       </form>
+      {showSubTabs && browserSpace ? (
+        <div className="aib-subtabs-row" data-testid="native-browser-subtabs">
+          <div className="aib-subtabs-list" role="tablist" aria-label="浏览器空间子标签页">
+            {browserSpace.tabs.map((st) => {
+              const isCur = st.id === tab.id || st.id === browserSpace.activeTabId;
+              const label =
+                st.title && st.title !== "about:blank"
+                  ? st.title
+                  : st.url && st.url !== "about:blank"
+                    ? hostOf(st.url) || st.url
+                    : "新标签页";
+              return (
+                <div
+                  key={st.id}
+                  role="tab"
+                  tabIndex={0}
+                  aria-selected={isCur}
+                  className={`aib-subtab${isCur ? " is-active" : ""}`}
+                  title={st.url && st.url !== "about:blank" ? st.url : label}
+                  onClick={() => {
+                    if (!isCur) onSelectSubTab?.(st.id, st.url, st.title);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      if (!isCur) onSelectSubTab?.(st.id, st.url, st.title);
+                    }
+                  }}
+                >
+                  <span className="aib-subtab-title">{label}</span>
+                  {onCloseSubTab ? (
+                    <button
+                      type="button"
+                      className="aib-subtab-x"
+                      aria-label={`关闭子页 ${label}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onCloseSubTab(st.id);
+                      }}
+                    >
+                      <X size={11} />
+                    </button>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+          {onAddSubTab ? (
+            <button
+              type="button"
+              className="side-icon-btn aib-subtab-add"
+              aria-label="在此空间新建子页"
+              title="新建子标签页"
+              onClick={onAddSubTab}
+            >
+              <Plus size={13} />
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      {morePos && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              ref={moreMenuRef}
+              className="aib-more-menu"
+              role="menu"
+              aria-label="更多浏览器操作"
+              style={{ left: morePos.left, top: morePos.top }}
+            >
+              <div className="aib-menu-group-label">页面</div>
+              {onAddSubTab ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="aib-menu-item"
+                  onClick={() => {
+                    setMorePos(null);
+                    onAddSubTab();
+                  }}
+                >
+                  <span className="aib-menu-icon is-page">
+                    <Plus size={13} />
+                  </span>
+                  <span className="aib-menu-label">新建子标签页</span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                role="menuitem"
+                className="aib-menu-item"
+                disabled={isBlankStart && !address.trim()}
+                onClick={() => {
+                  setMorePos(null);
+                  const target = localPath || address || tab.url;
+                  if (target && target !== "about:blank") {
+                    void copyToClipboard(target);
+                    toast("已复制当前网址");
+                  }
+                }}
+              >
+                <span className="aib-menu-icon is-page">
+                  <Copy size={13} />
+                </span>
+                <span className="aib-menu-label">复制当前网址</span>
+              </button>
+              <div className="aib-menu-sep" />
+              <div className="aib-menu-group-label">窗口</div>
+              {onSplitBeside ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="aib-menu-item"
+                  onClick={() => {
+                    setMorePos(null);
+                    onSplitBeside();
+                  }}
+                >
+                  <span className="aib-menu-icon is-window">
+                    <Columns2 size={13} />
+                  </span>
+                  <span className="aib-menu-label">与 Agent 分屏对照</span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                role="menuitem"
+                className="aib-menu-item"
+                disabled={isBlankStart && !address.trim()}
+                onClick={() => {
+                  setMorePos(null);
+                  if (localPath && native.available()) {
+                    void openLocalFileDefault({ path: localPath }).catch((e: Error) =>
+                      toast(e.message || "无法用系统默认应用打开", true),
+                    );
+                  } else {
+                    void openExternalUrl(localPath ? toFileUrl(localPath) : toUrl(address || tab.url, engine));
+                  }
+                }}
+              >
+                <span className="aib-menu-icon is-window">
+                  <ExternalLink size={13} />
+                </span>
+                <span className="aib-menu-label">{localPath ? "用系统默认应用打开" : "在系统浏览器打开"}</span>
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
       {showAiBar && browserSpace ? (
         <div
           className={`web-ai-bar ${

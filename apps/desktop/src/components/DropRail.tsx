@@ -10,6 +10,7 @@ import {
   looksBinary,
   type StagedAttachment,
 } from "../lib/dropPreview";
+import { extractAttachmentPlaceholderNumber } from "../lib/chatImages";
 
 const TEXT_PREVIEW_BYTES = 64 * 1024;
 
@@ -172,7 +173,9 @@ export function DropRail({
         {items.map((item) => {
           const isVisual = (item.kind === "image" || item.kind === "video") && Boolean(item.previewUrl);
           const badge = item.isDir ? "" : kindBadge(item.name);
-          const meta = item.isDir ? "文件夹" : [KIND_TEXT_ZH[item.kind], formatDropBytes(item.size)].filter(Boolean).join(" · ");
+          const placeholderNo = extractAttachmentPlaceholderNumber(item.placeholder);
+          const metaBase = item.isDir ? "文件夹" : [KIND_TEXT_ZH[item.kind], formatDropBytes(item.size)].filter(Boolean).join(" · ");
+          const meta = placeholderNo ? `#${placeholderNo} · ${metaBase}` : metaBase;
           const openItem = () => {
             if (item.hostRef && !item.isDir && onOpenFile) {
               onOpenFile(item);
@@ -186,7 +189,7 @@ export function DropRail({
                 <button
                   type="button"
                   className="hp-drop-thumb"
-                  title={item.hostRef || item.name}
+                  title={item.placeholder ? `${item.placeholder} · ${item.hostRef || item.name}` : item.hostRef || item.name}
                   aria-label={`预览 ${item.name}`}
                   onClick={openItem}
                 >
@@ -195,6 +198,11 @@ export function DropRail({
                   ) : (
                     <video src={`${item.previewUrl}#t=0.1`} muted playsInline preload="metadata" />
                   )}
+                  {placeholderNo ? (
+                    <span className="hp-drop-index num" aria-hidden="true">
+                      #{placeholderNo}
+                    </span>
+                  ) : null}
                   {item.kind === "video" ? (
                     <span className="hp-drop-play" aria-hidden="true">
                       <Play size={10} fill="currentColor" />

@@ -1,7 +1,7 @@
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, Bell, Check, ChevronDown, ChevronRight, Columns2, Compass, Copy, Equal, ExternalLink, EyeOff, File, FileText, FolderInput, FolderOpen, FolderTree, GitBranch, Globe, GripHorizontal, HelpCircle, Keyboard, Laptop, Layers, LayoutGrid, Maximize2, MessageSquare, Minimize2, MoreHorizontal, PanelTop, Pencil, Pin, PinOff, Plus, RotateCcw, Rows2, ScreenShare, Search, ShieldAlert, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, X } from "lucide-react";
-import type { Agent, ConvEvent, PortalEgoSpaceState, SubSession } from "@herdr-pocket/protocol";
+import { AlertTriangle, Bell, Check, ChevronDown, ChevronRight, Columns2, Copy, Equal, ExternalLink, EyeOff, File, FileText, FolderInput, FolderOpen, FolderTree, GitBranch, Globe, GripHorizontal, HelpCircle, Keyboard, Laptop, Layers, LayoutGrid, Maximize2, MessageSquare, Minimize2, MoreHorizontal, PanelTop, Pencil, Pin, PinOff, Plus, RotateCcw, Rows2, ScreenShare, Search, ShieldAlert, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, X } from "lucide-react";
+import type { Agent, ConvEvent, SubSession } from "@herdr-pocket/protocol";
 import { PocketButton, PocketErrorBoundary, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
 import { InstanceRuntimePopover } from "../components/InstanceRuntimePopover";
 import { ChatTimelineRows } from "../components/ChatTimeline";
@@ -21,10 +21,7 @@ import { assistantStore, loadAssistant } from "../lib/assistant";
 import {
   browserSpacesStore,
   closeBrowserTab,
-  createUserBrowserSpace,
-  deleteBrowserSpace,
   openBrowserTab,
-  selectBrowserSpace,
   selectBrowserTab,
   updateBrowserTab,
   useBrowserSpaces,
@@ -42,7 +39,7 @@ import {
 } from "../lib/attentionCenter";
 import { createBufferedEventMerger, foldConvEvents, mergeConvEvents } from "../lib/chatFold";
 import { useClientConfig } from "../lib/config";
-import { endPaneDrag, endPanelDrag, endTabDrag, endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasTabDrag, hasWorkspaceDrag, readPaneDrag, readPanelDrag, readTabDrag, readWorkspaceDrag, startPaneDrag, startPanelDrag, startTabDrag } from "../lib/fileDrag";
+import { endPaneDrag, endPanelDrag, endTabDrag, endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasTabDrag, hasWorkspaceDrag, readPaneDrag, readPanelDrag, readTabDrag, readWorkspaceDrag, startPaneDrag, startTabDrag } from "../lib/fileDrag";
 import { localHostIdStore, useLocalHostDeviceId } from "../lib/fonts";
 import { canActOnLocalFile, isAbsoluteOrHomePath, openLocalFileDefault, openLocalFileInBuiltinBrowser, revealInFolderLabel, revealInFolderShortLabel, revealLocalFile } from "../lib/localFileActions";
 import { isMockServer } from "../lib/mock";
@@ -61,7 +58,7 @@ import { registerMountedTabsCounter, reportSplitTransitionPerf } from "../lib/pe
 import { resizeSplitPair, type CssRect, type SplitNode, type UnitRect } from "./splitTree";
 import { native } from "../lib/native";
 import { openAgentFileTarget } from "../lib/openFileTarget";
-import { openPortalSurface, portalStore } from "../lib/portalClient";
+import { portalStore } from "../lib/portalClient";
 import { pingRelay, refreshHostSpaces, rpcCall, subscribeStream } from "../lib/relay";
 import { agentSpace, agentTitle, allAgents, createStore, findAgent, liveStore, lookupAgentByKey, settingsStore, spacedTitle } from "../lib/store";
 import { dismissVoiceMessage, hangupVoiceCall, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
@@ -109,6 +106,7 @@ import {
   tabLeaves,
   tabRootNode,
   tabSpaceKey,
+  toggleBrowserHub,
   togglePanel,
   toggleZoomTabPane,
   unsplitTabToTabs,
@@ -134,10 +132,16 @@ function useAgent(key: string | null | undefined): Agent | undefined {
   return liveStore.use((s) => lookupAgentByKey(s.agents, key));
 }
 
-/** Closes a tab in the UI only; any web pane native views inside go with it. */
+/** Closes a tab in the UI only; standalone web views close, while persistent browser spaces hide and stay in Hub. */
 export function closeShellTab(tab: ShellTab): void {
   for (const leaf of tabLeaves(tab)) {
-    if (leaf.content.kind === "web") void native.browserClose(leaf.content.webId);
+    if (leaf.content.kind === "web") {
+      if (leaf.content.browserSpaceId) {
+        void native.browserSetVisible(leaf.content.webId, false).catch(() => undefined);
+      } else {
+        void native.browserClose(leaf.content.webId);
+      }
+    }
   }
   closeTab(tab.id);
 }
@@ -477,7 +481,8 @@ const TabChip = memo(function TabChip({
   const aiHandoff = portalStore.use((s) =>
     aiPortalId ? s.itemsById[aiPortalId]?.aiBrowserOwnership === "agentHandoff" : false,
   );
-  const isGlobalAiBrowser = primaryContent.kind === "ai-browser" && Boolean(primaryContent.globalPinned);
+  const isGlobalAiBrowser =
+    (primaryContent.kind === "ai-browser" || primaryContent.kind === "web") && Boolean(primaryContent.globalPinned);
   const title = contentTitle(primaryContent, agent, waitingInitialSync);
   const primaryProgram = leadContent.kind === "agent"
     ? (agent ? (agent.isShell ? "Terminal" : resolveVendor(agent.harness, false).label) : waitingInitialSync ? "正在连接…" : "已结束的 Agent")
@@ -670,6 +675,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
   const selectedSpace = shellStore.use((s) => s.selectedSpace);
   const activeBySpace = shellStore.use((s) => s.activeBySpace);
   const panel = shellStore.use((s) => s.panel);
+  const browserHubOpen = shellStore.use((s) => s.browserHubOpen);
   const agentsMap = liveStore.use((s) => s.agents);
   const devices = liveStore.use((s) => s.devices);
   const spacesMap = liveStore.use((s) => s.spaces);
@@ -943,7 +949,6 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
           spaceKey: panelItem.spaceKey ?? curSpace,
           insertBeforeId,
         });
-        if (shellStore.get().panel === "browser") showPanel(null);
       } else if (panelItem.kind === "agent") {
         openAgentTab(panelItem.agentKey);
         if (targetTabId && side) {
@@ -1095,22 +1100,18 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
         {panelBtn("git", "Git", GitBranch, shortcutText("toggleGit"))}
         <button
           type="button"
-          className={`v3-panel-btn has-hint${panel === "browser" ? " on" : ""}`}
-          aria-pressed={panel === "browser"}
-          title={`原生内置浏览器（${shortcutText("toggleBrowser")}）`}
-          onClick={() => togglePanel("browser")}
+          className={`v3-panel-btn has-hint${browserHubOpen ? " on" : ""}`}
+          aria-pressed={browserHubOpen}
+          title={`全局浏览器空间总览（${shortcutText("toggleBrowser")}）`}
+          onClick={() => toggleBrowserHub()}
         >
           <Globe size={14} />
           <span>浏览器</span>
           {browserHandoffCount > 0 ? (
             <span
               className="bhub-nav-badge"
-              aria-label={`${browserHandoffCount} 个 AI 浏览器空间待处理`}
-              title="点击查看待处理的 AI 浏览器空间"
-              onClick={(e) => {
-                e.stopPropagation();
-                openBrowserHub();
-              }}
+              aria-label={`${browserHandoffCount} 个浏览器空间待处理`}
+              title="点击查看待处理的浏览器空间"
             >
               {browserHandoffCount}
             </span>
@@ -1125,15 +1126,16 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
           <MenuItem label="新建终端" icon={Terminal} keys={shortcutText("newAgent")} onClick={() => (setNewMenu(null), onNewTerminal())} />
           <MenuItem label="新建 Agent…" icon={Plus} onClick={() => (setNewMenu(null), onNewAgent())} />
           <MenuItem label="恢复中断 / 历史会话…" icon={RotateCcw} onClick={() => (setNewMenu(null), openRecoveryModal())} />
-          <MenuItem label="打开网页（原生 WebView）" icon={Globe} onClick={() => (setNewMenu(null), openWebTab(homePage || "about:blank", undefined, { spaceKey: selectedSpace }))} />
           <MenuItem
-            label="AI 浏览器空间总览…"
+            label="浏览器空间总览…"
             icon={LayoutGrid}
+            keys={shortcutText("toggleBrowser")}
             onClick={() => {
               setNewMenu(null);
               openBrowserHub();
             }}
           />
+          <MenuItem label="新建原生网页标签" icon={Globe} onClick={() => (setNewMenu(null), openWebTab(homePage || "about:blank", undefined, { spaceKey: selectedSpace }))} />
           {native.available() ? (
             <MenuItem label="打开本地文件…" icon={FolderOpen} onClick={() => { setNewMenu(null); void openPickedLocalFile(); }} />
           ) : null}
@@ -1166,12 +1168,15 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
         const canMergeIntoActive = Boolean(active && menu.tab.id !== active && visibleTabs.some((t) => t.id === active));
         const isMultiPane = menuLeaves.length > 1;
         const aiLeaf =
-          menuFocused.kind === "ai-browser"
+          menuFocused.kind === "ai-browser" || menuFocused.kind === "web"
             ? menuFocused
-            : (menuLeaves.find((l) => l.content.kind === "ai-browser")?.content ?? null);
-        const isAiBrowserTab = Boolean(aiLeaf && aiLeaf.kind === "ai-browser");
-        const isGlobalAiTab = Boolean(aiLeaf && aiLeaf.kind === "ai-browser" && aiLeaf.globalPinned);
-        const currentAiSpaceKey = aiLeaf && aiLeaf.kind === "ai-browser" ? (aiLeaf.spaceKey ?? null) : null;
+            : (menuLeaves.find((l) => l.content.kind === "ai-browser" || l.content.kind === "web")?.content ?? null);
+        const isAiBrowserTab = Boolean(aiLeaf && (aiLeaf.kind === "ai-browser" || aiLeaf.kind === "web"));
+        const isGlobalAiTab = Boolean(
+          aiLeaf && (aiLeaf.kind === "ai-browser" || aiLeaf.kind === "web") && aiLeaf.globalPinned,
+        );
+        const currentAiSpaceKey =
+          aiLeaf && (aiLeaf.kind === "ai-browser" || aiLeaf.kind === "web") ? (aiLeaf.spaceKey ?? null) : null;
         const allAvailableSpaces = isAiBrowserTab
           ? (() => {
               const allAgentsList = allAgents(agentsMap);
@@ -2378,7 +2383,6 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
           title: panelItem.title,
           ...(panelItem.spaceKey ? { spaceKey: panelItem.spaceKey } : {}),
         });
-        if (shellStore.get().panel === "browser") showPanel(null);
       } else if (panelItem.kind === "agent") {
         const targetAgent = lookupAgentByKey(liveStore.get().agents, panelItem.agentKey);
         splitTabPane(
@@ -2461,7 +2465,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
         className={`v3-pane${isSplit ? " is-split" : ""}${isFocused ? " is-focused" : ""}${isZoomed ? " is-zoomed" : ""}`}
         aria-label={label}
       >
-        {content.kind === "ai-browser" && !isSplit ? null : (
+        {(content.kind === "ai-browser" || content.kind === "web") && !isSplit ? null : (
           <PaneHead
             tabId={tabId}
             paneId={leaf.id}
@@ -2555,12 +2559,30 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
             </PocketErrorBoundary>
           ) : content.kind === "web" ? (
             <PocketErrorBoundary resetKey={paneKey} title="网页加载出错">
-              <WebPane
-                key={content.webId}
-                tab={{ id: content.webId, url: content.url }}
+              <NativeWebSpaceTabHost
+                tabId={tabId}
+                leafId={leaf.id}
+                webId={content.webId}
+                url={content.url}
+                browserSpaceId={content.browserSpaceId}
                 active={visible && tabActive}
                 layoutKey={layoutKey}
-                onChange={(patch) => updateWebPane(tabId, leaf.id, patch)}
+                onSplitBeside={() => {
+                  const s = shellStore.get();
+                  const live = liveStore.get();
+                  const partnerKey = pickSplitPartnerAgentKey(
+                    s.tabs,
+                    s.selectedSpace,
+                    allAgents(live.agents),
+                    live.spaces,
+                    tabId,
+                  );
+                  if (partnerKey) {
+                    splitActivePaneWithContent("left", { kind: "agent", agentKey: partnerKey });
+                    return;
+                  }
+                  toast("当前空间暂无可并排的 Agent，可直接拖动其他标签到此窗格分屏");
+                }}
               />
             </PocketErrorBoundary>
           ) : (
@@ -3141,7 +3163,7 @@ export const ShellMain = memo(function ShellMain({
 
 // Side panel -----------------------------------------------------------------------
 
-const PANEL_TITLE: Record<PanelId, string> = { files: "文件", git: "Git 管理", browser: "浏览器", assistant: "小羊", subagent: "子 Agent" };
+const PANEL_TITLE: Record<PanelId, string> = { files: "文件", git: "Git 管理", assistant: "小羊", subagent: "子 Agent" };
 
 /** Resolves the Space and backing Agent for the right-hand Files panel without any Agent dropdown. */
 function useFilesTarget() {
@@ -3319,254 +3341,96 @@ function FilesPanel({ agent, spaceName, spaceKey, fromSelectedSpace }: ReturnTyp
   );
 }
 
-const PANEL_WEB_ID = "panel-web";
-
-function browserTabLabel(title: string, url: string): string {
-  if (title && title !== "新标签页" && title !== url) return title;
-  if (!url || url === "about:blank") return "新标签页";
-  try {
-    const u = new URL(url);
-    return u.hostname || url;
-  } catch {
-    return url;
-  }
-}
-
-function BrowserPanel({
-  onMetaChange,
+function NativeWebSpaceTabHost({
+  tabId,
+  leafId,
+  webId,
+  url,
+  browserSpaceId,
+  active,
+  layoutKey,
+  onSplitBeside,
 }: {
-  url?: string;
-  onMetaChange: (meta: { url: string; title: string }) => void;
+  tabId: string;
+  leafId: string;
+  webId: string;
+  url: string;
+  browserSpaceId?: string;
+  active: boolean;
+  layoutKey?: string;
+  onSplitBeside: () => void;
 }) {
-  const toast = useToast();
-  const homePage = useClientConfig().browser.homePage;
   const bState = useBrowserSpaces();
-  const activeSpace = bState.spaces.find((s) => s.id === bState.activeSpaceId) ?? bState.spaces[0]!;
-  const activeTab = activeSpace.tabs.find((t) => t.id === activeSpace.activeTabId) ?? activeSpace.tabs[0]!;
-  const [addingSpace, setAddingSpace] = useState(false);
-  const [spaceDraft, setSpaceDraft] = useState("");
-  const [egoSpaces, setEgoSpaces] = useState<PortalEgoSpaceState[]>([]);
-  const localHostId = useLocalHostDeviceId();
-  const devices = liveStore.use((s) => s.devices);
-  const activeShellTab = shellStore.use((s) => s.tabs.find((t) => t.id === s.active));
-
-  const targetHostId = useMemo(() => {
-    if (localHostId && devices[localHostId]?.online) return localHostId;
-    return Object.values(devices).find((d) => d.kind === "host" && d.online)?.id ?? "";
-  }, [devices, localHostId]);
-
-  const activeAgentKey = useMemo(() => {
-    if (!activeShellTab) return undefined;
-    const f = focusedLeafOfTab(activeShellTab).content;
-    if (f.kind === "agent") return f.agentKey;
-    return tabLeaves(activeShellTab).find((l) => l.content.kind === "agent")?.content.kind === "agent"
-      ? (tabLeaves(activeShellTab).find((l) => l.content.kind === "agent")!.content as { agentKey: string }).agentKey
-      : undefined;
-  }, [activeShellTab]);
-
-  useEffect(() => {
-    if (!targetHostId) {
-      setEgoSpaces([]);
-      return;
-    }
-    let alive = true;
-    const poll = () => {
-      void rpcCall(targetHostId, "portal.egoSpaces", {}, 5_000)
-        .then((res) => {
-          if (alive && res?.available && Array.isArray(res.spaces)) {
-            setEgoSpaces(res.spaces);
-          }
-        })
-        .catch(() => {});
-    };
-    poll();
-    const t = window.setInterval(poll, 6_000);
-    return () => {
-      alive = false;
-      window.clearInterval(t);
-    };
-  }, [targetHostId]);
-
-  const submitNewSpace = () => {
-    createUserBrowserSpace(spaceDraft.trim() || undefined, homePage || "about:blank");
-    setSpaceDraft("");
-    setAddingSpace(false);
-  };
-
-  const launchEgoFloatingWindow = (sp: PortalEgoSpaceState) => {
-    if (!targetHostId) return;
-    void openPortalSurface(targetHostId, {
-      ...(activeAgentKey ? { agent: activeAgentKey } : {}),
-      kind: "window",
-      title: `EG 空间 · ${sp.spaceName}`,
-    })
-      .then(() => toast(`已弹出 Ego 空间「${sp.spaceName}」实时小浮窗`))
-      .catch((e: Error) => toast(e.message || "弹出 Ego 小浮窗失败", true));
-  };
+  const boundSpace = browserSpaceId
+    ? bState.spaces.find((sp) => sp.id === browserSpaceId)
+    : undefined;
+  const activeSubTab = boundSpace
+    ? (boundSpace.tabs.find((t) => t.id === boundSpace.activeTabId) ?? boundSpace.tabs[0])
+    : undefined;
+  const effectiveWebId = activeSubTab?.id ?? webId;
+  const effectiveUrl = activeSubTab?.url ?? url;
 
   return (
-    <div className="v3-panel-web">
-      <div className="v3-bspace-strip" role="tablist" aria-label="浏览空间">
-        <div className="v3-bspace-pills">
-          {bState.spaces.map((sp) => {
-            const isCur = sp.id === activeSpace.id;
-            return (
-              <div key={sp.id} className={`v3-bspace-pill${isCur ? " active" : ""}${sp.kind === "ai" ? " is-ai" : ""}`}>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={isCur}
-                  className="v3-bspace-pill-btn"
-                  title={`${sp.name}（${sp.tabs.length} 个标签页）`}
-                  onClick={() => selectBrowserSpace(sp.id)}
-                >
-                  {sp.kind === "ai" ? <Sparkles size={11} /> : <Compass size={11} />}
-                  <span className="truncate">{sp.name}</span>
-                  <span className="v3-bspace-count num">{sp.tabs.length}</span>
-                </button>
-                {sp.id !== "default" ? (
-                  <button
-                    type="button"
-                    className="v3-bspace-pill-x"
-                    aria-label={`关闭浏览空间 ${sp.name}`}
-                    title={`关闭空间 ${sp.name}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      deleteBrowserSpace(sp.id);
-                    }}
-                  >
-                    <X size={10} />
-                  </button>
-                ) : null}
-              </div>
-            );
-          })}
-        </div>
-        <button
-          type="button"
-          className="v3-icon-btn small"
-          aria-label="新建浏览空间"
-          title="新建浏览空间（隔离 Cookie / 任务分组）"
-          onClick={() => setAddingSpace((v) => !v)}
-        >
-          <Plus size={13} />
-        </button>
-      </div>
-
-      {egoSpaces.length > 0 ? (
-        <div className="v3-ego-live-strip" role="region" aria-label="Ego 实时任务空间">
-          <span className="v3-ego-live-label">
-            <Compass size={11} />
-            <span>Ego 空间</span>
-          </span>
-          <div className="v3-ego-live-list">
-            {egoSpaces.map((sp) => (
-              <button
-                key={sp.spaceId ?? sp.spaceName}
-                type="button"
-                className={`v3-ego-chip${sp.phase === "handoff" ? " handoff" : ""}`}
-                title={`${sp.spaceName}${sp.lastAction ? ` · ${sp.lastAction}` : ""}（点击弹出实时小浮窗）`}
-                onClick={() => launchEgoFloatingWindow(sp)}
-              >
-                <span className={`v3-ego-dot ${sp.phase}`} aria-hidden />
-                <span className="truncate">{sp.spaceName}</span>
-                <span className="v3-ego-chip-act">小浮窗</span>
-              </button>
-            ))}
-          </div>
-        </div>
-      ) : null}
-
-      {addingSpace ? (
-        <form
-          className="v3-bspace-new"
-          onSubmit={(e) => {
-            e.preventDefault();
-            submitNewSpace();
-          }}
-        >
-          <PocketInput
-            value={spaceDraft}
-            onChange={(e) => setSpaceDraft(e.target.value)}
-            placeholder="空间名称（例如：文档研究 / 本地调试）"
-            autoFocus
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                setAddingSpace(false);
-                setSpaceDraft("");
+    <WebPane
+      key={effectiveWebId}
+      tab={{ id: effectiveWebId, url: effectiveUrl }}
+      browserSpace={boundSpace}
+      active={active}
+      layoutKey={layoutKey}
+      onOpenHub={openBrowserHub}
+      onSplitBeside={onSplitBeside}
+      onSelectSubTab={
+        boundSpace
+          ? (subId, subUrl, subTitle) => {
+              selectBrowserTab(boundSpace.id, subId);
+              updateWebPane(tabId, leafId, {
+                webId: subId,
+                url: subUrl,
+                title: boundSpace.name || subTitle || "浏览器",
+              });
+            }
+          : undefined
+      }
+      onAddSubTab={
+        boundSpace
+          ? () => {
+              const newId = openBrowserTab(boundSpace.id, "about:blank", "新标签页");
+              updateWebPane(tabId, leafId, {
+                webId: newId,
+                url: "about:blank",
+                title: boundSpace.name || "浏览器",
+              });
+            }
+          : undefined
+      }
+      onCloseSubTab={
+        boundSpace
+          ? (subId) => {
+              closeBrowserTab(boundSpace.id, subId);
+              const nextSp = browserSpacesStore.get().spaces.find((sp) => sp.id === boundSpace.id);
+              const nextSub = nextSp?.tabs.find((t) => t.id === nextSp.activeTabId) ?? nextSp?.tabs[0];
+              if (nextSub) {
+                updateWebPane(tabId, leafId, {
+                  webId: nextSub.id,
+                  url: nextSub.url,
+                  title: nextSp?.name || nextSub.title || "浏览器",
+                });
               }
-            }}
-          />
-          <PocketButton size="sm" variant="primary" type="submit">
-            创建
-          </PocketButton>
-          <PocketButton
-            size="sm"
-            variant="ghost"
-            type="button"
-            onClick={() => {
-              setAddingSpace(false);
-              setSpaceDraft("");
-            }}
-          >
-            取消
-          </PocketButton>
-        </form>
-      ) : null}
-
-      <div className="v3-btabs" role="tablist" aria-label="浏览器标签页">
-        {activeSpace.tabs.map((t) => {
-          const isCur = t.id === activeTab.id;
-          const label = browserTabLabel(t.title, t.url);
-          return (
-            <div key={t.id} className={`v3-btab${isCur ? " active" : ""}`}>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={isCur}
-                className="v3-btab-btn truncate"
-                title={t.url && t.url !== "about:blank" ? t.url : "新标签页"}
-                onClick={() => selectBrowserTab(activeSpace.id, t.id)}
-              >
-                {t.openedBy === "agent" ? <Sparkles size={11} className="v3-btab-ai" /> : null}
-                <span className="truncate">{label}</span>
-              </button>
-              <button
-                type="button"
-                className="v3-btab-x"
-                aria-label={`关闭标签页 ${label}`}
-                onClick={() => closeBrowserTab(activeSpace.id, t.id)}
-              >
-                <X size={11} />
-              </button>
-            </div>
-          );
-        })}
-        <button
-          type="button"
-          className="v3-icon-btn small v3-btab-add"
-          aria-label="新建网页标签页"
-          title="新建网页标签页"
-          onClick={() => openBrowserTab(activeSpace.id, "about:blank")}
-        >
-          <Plus size={12} />
-        </button>
-      </div>
-
-      <WebPane
-        key={activeTab.id}
-        tab={{ id: activeTab.id, url: activeTab.url }}
-        browserSpace={activeSpace}
-        active
-        onChange={(p) => {
-          updateBrowserTab(activeTab.id, p);
-          onMetaChange({
-            url: p.url ?? activeTab.url,
-            title: p.title ?? (p.url ? p.url : activeTab.title),
+            }
+          : undefined
+      }
+      onChange={(patch) => {
+        if (boundSpace) {
+          updateBrowserTab(effectiveWebId, patch);
+          updateWebPane(tabId, leafId, {
+            ...(patch.url ? { url: patch.url } : {}),
+            title: boundSpace.name || patch.title || "浏览器",
           });
-        }}
-      />
-    </div>
+        } else {
+          updateWebPane(tabId, leafId, patch);
+        }
+      }}
+    />
   );
 }
 
@@ -3716,15 +3580,6 @@ function SubagentAsidePanel() {
 export const ShellPanel = memo(function ShellPanel() {
   const panel = shellStore.use((s) => s.panel);
 
-  // Hide visible browser space WebViews when the browser panel closes while keeping tabs/spaces intact.
-  useEffect(() => {
-    if (panel === "browser") return;
-    void native.browserSetVisible(PANEL_WEB_ID, false).catch(() => undefined);
-    for (const sp of browserSpacesStore.get().spaces) {
-      for (const t of sp.tabs) void native.browserSetVisible(t.id, false).catch(() => undefined);
-    }
-  }, [panel]);
-
   if (!panel) return null;
   return <ShellPanelOpen panel={panel} />;
 });
@@ -3732,14 +3587,9 @@ export const ShellPanel = memo(function ShellPanel() {
 function ShellPanelOpen({ panel }: { panel: PanelId }) {
   const width = shellStore.use((s) => s.panelWidth);
   const aside = shellStore.use((s) => s.subagentAside);
-  const homePage = useClientConfig().browser.homePage;
   const filesTarget = useFilesTarget();
   const gitTarget = useGitTarget(filesTarget);
   const drag = useRef<{ x: number; w: number } | null>(null);
-  const [browserMeta, setBrowserMeta] = useState<{ url: string; title: string }>({
-    url: homePage || "about:blank",
-    title: "浏览器",
-  });
   const onDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     drag.current = { x: e.clientX, w: width };
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -3757,9 +3607,7 @@ function ShellPanelOpen({ panel }: { panel: PanelId }) {
         ? gitTarget.spaceName
         : panel === "subagent" && aside
           ? subLabel(aside.sub)
-          : panel === "browser"
-            ? "可拖到顶部标签栏"
-            : "";
+          : "";
   const showSub = Boolean(subTitleText);
 
   return (
@@ -3774,26 +3622,11 @@ function ShellPanelOpen({ panel }: { panel: PanelId }) {
         onPointerUp={onUp}
         onDoubleClick={() => setPanelWidth(368)}
       />
-      <div
-        className={`v3-pane-head${panel === "browser" ? " draggable" : ""}`}
-        draggable={panel === "browser"}
-        title={panel === "browser" ? "拖动标题栏到顶部标签栏，即可固定为标签页" : undefined}
-        onDragStart={(e) => {
-          if (panel !== "browser") return;
-          startPanelDrag(e, {
-            kind: "browser",
-            url: browserMeta.url || homePage || "about:blank",
-            title: browserMeta.title || browserMeta.url || "网页",
-          });
-        }}
-        onDragEnd={() => endPanelDrag()}
-      >
+      <div className="v3-pane-head">
         {panel === "files" ? (
           <FolderTree size={14} />
         ) : panel === "git" ? (
           <GitBranch size={14} />
-        ) : panel === "browser" ? (
-          <Globe size={14} />
         ) : panel === "subagent" ? (
           <GitBranch size={14} />
         ) : (
@@ -3801,32 +3634,6 @@ function ShellPanelOpen({ panel }: { panel: PanelId }) {
         )}
         <span className={`v3-pane-name${showSub ? "" : " grow"}`}>{PANEL_TITLE[panel]}</span>
         {showSub ? <span className="v3-pane-sub grow truncate" title={subTitleText}>{subTitleText}</span> : null}
-        {panel === "browser" ? (
-          <>
-            <button
-              type="button"
-              className="v3-pane-tool-btn"
-              aria-label="打开 AI 浏览器空间总览"
-              title="查看远程/AI 无头 Chromium 浏览器空间"
-              onClick={() => openBrowserHub()}
-            >
-              <LayoutGrid size={12} />
-              <span>AI 空间</span>
-            </button>
-            <button
-              type="button"
-              className="v3-icon-btn small"
-              aria-label="移入顶部标签页"
-              title="在顶部标签页打开当前网页（也可直接拖动标题栏放入）"
-              onClick={() => {
-                openWebTab(browserMeta.url || homePage || "about:blank", browserMeta.title || browserMeta.url || "网页");
-                showPanel(null);
-              }}
-            >
-              <SquareArrowOutUpRight size={13} />
-            </button>
-          </>
-        ) : null}
         <button className="v3-icon-btn small" aria-label="关闭面板" onClick={() => showPanel(null)}>
           <X size={13} />
         </button>
@@ -3841,7 +3648,6 @@ function ShellPanelOpen({ panel }: { panel: PanelId }) {
             spaceKey={gitTarget.spaceKey}
           />
         ) : null}
-        {panel === "browser" ? <BrowserPanel url={browserMeta.url} onMetaChange={setBrowserMeta} /> : null}
         {panel === "subagent" ? <SubagentAsidePanel /> : null}
         {panel === "assistant" ? (
           <Suspense fallback={<div className="v3-empty-line">正在打开小羊…</div>}>

@@ -13,7 +13,15 @@ export type PaneContent =
       endLine?: number;
       spaceKey?: string | null;
     }
-  | { kind: "web"; webId: string; url: string; title: string; spaceKey?: string | null }
+  | {
+      kind: "web";
+      webId: string;
+      url: string;
+      title: string;
+      browserSpaceId?: string;
+      spaceKey?: string | null;
+      globalPinned?: boolean;
+    }
   | {
       kind: "portal";
       hostId: string;

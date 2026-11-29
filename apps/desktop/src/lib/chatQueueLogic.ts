@@ -7,12 +7,15 @@ import {
   type ConvEvent,
 } from "@herdr-pocket/protocol";
 import type { ChatRow } from "./chatFold";
+import { composeTextWithAttachments, stripAttachmentPlaceholders } from "./chatImages";
 
 export interface OutgoingSendLike {
   id: string;
   text: string;
   attachedCount: number;
   uploadedPaths?: string[];
+  attachmentPlaceholders?: Array<string | undefined>;
+  deliveredText?: string;
   attachedNames?: string[];
   ts: number;
   state: "sending" | "sent" | "queued_terminal" | "failed";
@@ -169,10 +172,24 @@ function hayContainsUniqueUpload(said: string, path: string): boolean {
 function outgoingMatchesUserText(said: string, send: OutgoingSendLike): boolean {
   const hasFiles = send.attachedCount > 0 || Boolean(send.uploadedPaths?.length);
   if (sameMessage(said, send.text, hasFiles)) return true;
+  if (send.deliveredText) {
+    if (sameMessage(said, send.deliveredText, hasFiles)) return true;
+    if (sameMessage(unescapeShellPath(said), send.deliveredText, hasFiles)) return true;
+  }
+  const stripped = stripAttachmentPlaceholders(send.text);
+  if (stripped !== send.text && sameMessage(said, stripped, hasFiles)) return true;
   if (send.uploadedPaths?.length) {
-    const withPaths = textWithFiles(send.text, send.uploadedPaths);
-    if (sameMessage(said, withPaths, true)) return true;
-    if (sameMessage(unescapeShellPath(said), withPaths, true)) return true;
+    const composed = send.attachmentPlaceholders?.some(Boolean)
+      ? composeTextWithAttachments(
+          send.text,
+          send.uploadedPaths.map((path, idx) => ({
+            placeholder: send.attachmentPlaceholders?.[idx],
+            path,
+          })),
+        )
+      : textWithFiles(send.text, send.uploadedPaths);
+    if (sameMessage(said, composed, true)) return true;
+    if (sameMessage(unescapeShellPath(said), composed, true)) return true;
   }
   return false;
 }

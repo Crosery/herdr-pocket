@@ -1,23 +1,34 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ChevronDown,
   Columns2,
-  Globe,
   Laptop,
   Plus,
   RefreshCw,
   Search,
-  Shield,
   Sparkles,
   Trash2,
   X,
 } from "lucide-react";
 import type { BrowserSpaceOwnership, BrowserSpaceSummary, PortalItem } from "@herdr-pocket/protocol";
+import {
+  createUserBrowserSpace,
+  deleteBrowserSpace,
+  useBrowserSpaces,
+  type BrowserSpace,
+} from "../lib/browserSpaces";
 import { setConfig, useClientConfig } from "../lib/config";
 import { useLocalHostDeviceId } from "../lib/fonts";
+import { native } from "../lib/native";
 import { portalStore } from "../lib/portalClient";
 import { rpcCall } from "../lib/relay";
 import { createStore, liveStore } from "../lib/store";
-import { closeBrowserHub, openAiBrowserTab, shellStore } from "../shell/shellStore";
+import {
+  closeBrowserHub,
+  openAiBrowserTab,
+  openNativeBrowserSpaceTab,
+  shellStore,
+} from "../shell/shellStore";
 import {
   PocketButton,
   PocketIconButton,
@@ -28,12 +39,16 @@ import {
 } from "./PocketUI";
 import "../styles/browser-hub.css";
 
-export type HubFilter = "all" | "handoff" | "working" | "user";
+export type HubFilter = "all" | "handoff" | "working";
+export type HubEngineKind = "native" | "ai" | "remote";
+export type CreateSpaceEngineMode = "native" | "persistent" | "ephemeral";
 
 export interface HubSpaceEntry {
   hostId: string;
   hostName: string;
   isLocalHost: boolean;
+  engineKind?: HubEngineKind;
+  nativeSpace?: BrowserSpace;
   space: BrowserSpaceSummary;
 }
 
@@ -61,7 +76,7 @@ export function selectBrowserHandoffKey(cache: BrowserHubCacheState): string {
   return keys.join("\u0001");
 }
 
-/** Counts unique AI Browser spaces currently in `agentHandoff` from live portals and a pre-selected handoff key. */
+/** Counts unique Browser spaces currently in `agentHandoff` from live portals and a pre-selected handoff key. */
 export function countBrowserHandoffFromKey(
   portalItems: Record<string, PortalItem>,
   hubHandoffKey: string,
@@ -178,7 +193,7 @@ export async function pollBrowserHubHosts(
 }
 
 function shortHostFromUrl(rawUrl?: string): string {
-  if (!rawUrl || rawUrl === "about:blank") return "about:blank";
+  if (!rawUrl || rawUrl === "about:blank") return "起始页";
   try {
     const u = new URL(rawUrl);
     return u.host || rawUrl;
@@ -195,25 +210,64 @@ function normalizeUrlInput(raw: string, fallback: string): string {
   return `https://www.bing.com/search?q=${encodeURIComponent(trimmed)}`;
 }
 
+function inferSourceTag(entry: HubSpaceEntry): { label: string; title: string; isEphemeral: boolean } {
+  const { space, hostName, isLocalHost, engineKind } = entry;
+  const profileLabel = space.profileLabel || "";
+  const isEphemeral = Boolean(
+    space.profileId?.startsWith("ephemeral") || profileLabel.includes("临时") || profileLabel.includes("无痕"),
+  );
+  if (engineKind === "native") {
+    return {
+      label: "原生",
+      title: "本机原生 WebView（60fps 零回传 · 保留已登录态）",
+      isEphemeral: false,
+    };
+  }
+  if (!isLocalHost) {
+    return {
+      label: hostName,
+      title: `远端电脑「${hostName}」串流预览`,
+      isEphemeral,
+    };
+  }
+  if (isEphemeral) {
+    return {
+      label: "无痕",
+      title: "独立临时无痕上下文（关闭即清除）",
+      isEphemeral: true,
+    };
+  }
+  if (/chrome/i.test(profileLabel)) {
+    return {
+      label: "Chrome",
+      title: "已登录 Chrome Profile 直连",
+      isEphemeral: false,
+    };
+  }
+  return {
+    label: "AI 引擎",
+    title: "本机 AI Chromium 持久空间（支持 AI 操控与抓包）",
+    isEphemeral: false,
+  };
+}
+
 const SpacePreviewCard = memo(function SpacePreviewCard({
   entry,
-  multiHost,
   closing,
   onOpen,
   onSplitOpen,
   onCloseSpace,
 }: {
   entry: HubSpaceEntry;
-  multiHost: boolean;
   closing: boolean;
   onOpen: (entry: HubSpaceEntry) => void;
   onSplitOpen: (entry: HubSpaceEntry) => void;
   onCloseSpace: (entry: HubSpaceEntry) => void;
 }) {
-  const { space, hostName } = entry;
+  const { space } = entry;
   const portalId = space.portalId || `ptl-aib-${space.id}`;
   // Subscribe only to this card's own screencast frame so live frames never re-render the Hub or sibling cards.
-  const frame = portalStore.use((s) => s.framesById[portalId]);
+  const frame = portalStore.use((s) => (entry.engineKind === "native" ? undefined : s.framesById[portalId]));
   const liveFrameSrc = frame?.data ? `data:${frame.mime || "image/jpeg"};base64,${frame.data}` : null;
   const [imgFailed, setImgFailed] = useState(false);
   const activePage = space.pages.find((p) => p.active) ?? space.pages[0];
@@ -228,12 +282,16 @@ const SpacePreviewCard = memo(function SpacePreviewCard({
   const isHandoff = space.ownership === "agentHandoff";
   const isWorking = space.ownership === "agentWorking";
   const isUserTakenOverAi = space.ownership === "user" && space.kind === "ai";
-  const profileLabel = space.profileLabel || "Pocket 持久";
-  const isEphemeral = Boolean(
-    space.profileId?.startsWith("ephemeral") || profileLabel.includes("临时") || profileLabel.includes("无痕"),
-  );
   const domain = shortHostFromUrl(activePage?.url);
-  const pageTitle = activePage?.title || space.name || "空白标签页";
+  const pageTitle =
+    activePage?.title && activePage.title !== "新标签页"
+      ? activePage.title
+      : activePage?.url && activePage.url !== "about:blank"
+        ? domain
+        : space.name || "空白标签页";
+  const source = inferSourceTag(entry);
+  const canDelete = !(entry.engineKind === "native" && space.id === "default");
+  const pagesNote = space.pages.length > 1 ? ` · ${space.pages.length}页` : "";
 
   return (
     <article
@@ -245,49 +303,48 @@ const SpacePreviewCard = memo(function SpacePreviewCard({
         className="bhub-card-main"
         onClick={() => onOpen(entry)}
       >
-        <div className="bhub-preview">
-          {imgSrc ? (
-            <img
-              className="bhub-preview-img"
-              src={imgSrc}
-              alt={space.name}
-              draggable={false}
-              onError={() => setImgFailed(true)}
-            />
-          ) : (
-            <div className="bhub-preview-fallback">
-              <div className="bhub-preview-chrome">
-                <span className="bhub-preview-dots" aria-hidden="true">
-                  <span />
-                  <span />
-                  <span />
-                </span>
-                <span className="bhub-preview-domain mono truncate">{domain}</span>
+        <div className="ego-hub-card-ring">
+          <div className="bhub-preview">
+            {imgSrc ? (
+              <img
+                className="bhub-preview-img"
+                src={imgSrc}
+                alt={space.name}
+                draggable={false}
+                onError={() => setImgFailed(true)}
+              />
+            ) : (
+              <div className="bhub-preview-fallback">
+                <div className="bhub-preview-chrome">
+                  <span className="bhub-preview-dots" aria-hidden="true">
+                    <span />
+                    <span />
+                    <span />
+                  </span>
+                  <span className="bhub-preview-domain mono truncate">{domain}</span>
+                </div>
+                <div className="bhub-preview-body">
+                  <div className="bhub-preview-page-title">{pageTitle}</div>
+                  {activePage?.url && activePage.url !== "about:blank" ? (
+                    <div className="bhub-preview-url mono truncate">{activePage.url}</div>
+                  ) : (
+                    <div className="bhub-preview-url truncate">
+                      {entry.engineKind === "native"
+                        ? "本机原生 60fps · 保留已登录态"
+                        : !entry.isLocalHost
+                          ? `远端内网预览 · ${entry.hostName}`
+                          : "输入网址或交给 AI 浏览"}
+                    </div>
+                  )}
+                  {space.handoffReason || space.statusText ? (
+                    <div className="bhub-preview-status-note truncate">
+                      {space.handoffReason || space.statusText}
+                    </div>
+                  ) : null}
+                </div>
               </div>
-              <div className="bhub-preview-body">
-                <div className="bhub-preview-page-title">{pageTitle}</div>
-                {activePage?.url && activePage.url !== "about:blank" ? (
-                  <div className="bhub-preview-url mono truncate">{activePage.url}</div>
-                ) : null}
-                {space.handoffReason || space.statusText ? (
-                  <div className="bhub-preview-status-note truncate">
-                    {space.handoffReason || space.statusText}
-                  </div>
-                ) : null}
-              </div>
-            </div>
-          )}
-
-          {multiHost ? (
-            <span className="bhub-host-tag" title={hostName}>
-              <Laptop size={10} />
-              <span className="truncate">{hostName}</span>
-            </span>
-          ) : null}
-
-          {space.pages.length > 1 ? (
-            <span className="bhub-pages-chip mono">{space.pages.length} 页</span>
-          ) : null}
+            )}
+          </div>
         </div>
 
         <div className="bhub-card-foot">
@@ -295,7 +352,7 @@ const SpacePreviewCard = memo(function SpacePreviewCard({
             {isHandoff ? (
               <span className="bhub-state-pill is-handoff">需要你处理</span>
             ) : isWorking ? (
-              <span className="bhub-state-pill is-working">AI 运行中</span>
+              <span className="bhub-state-pill is-working">AI 中</span>
             ) : isUserTakenOverAi ? (
               <span className="bhub-state-pill is-user">已接管</span>
             ) : null}
@@ -303,14 +360,13 @@ const SpacePreviewCard = memo(function SpacePreviewCard({
               {space.name}
             </span>
           </div>
-          {isEphemeral ? (
-            <div className="bhub-card-foot-right">
-              <span className="bhub-profile-tag mono is-ephemeral" title="临时隔离上下文（关闭即清理）">
-                <Shield size={10} />
-                <span>{profileLabel}</span>
-              </span>
-            </div>
-          ) : null}
+          <span
+            className={`ego-card-source truncate${source.isEphemeral ? " is-ephemeral" : ""}`}
+            title={source.title}
+          >
+            {source.label}
+            {pagesNote}
+          </span>
         </div>
       </button>
 
@@ -324,16 +380,18 @@ const SpacePreviewCard = memo(function SpacePreviewCard({
           <Columns2 size={12} />
           <span>分屏</span>
         </button>
-        <button
-          type="button"
-          className="bhub-quick-btn is-danger"
-          aria-label={`关闭空间 ${space.name}`}
-          title="关闭空间"
-          disabled={closing}
-          onClick={() => onCloseSpace(entry)}
-        >
-          <Trash2 size={12} />
-        </button>
+        {canDelete ? (
+          <button
+            type="button"
+            className="bhub-quick-btn is-danger"
+            aria-label={`关闭空间 ${space.name}`}
+            title="关闭空间"
+            disabled={closing}
+            onClick={() => onCloseSpace(entry)}
+          >
+            <Trash2 size={12} />
+          </button>
+        ) : null}
       </div>
     </article>
   );
@@ -355,6 +413,8 @@ export function BrowserSpacesHub({
   const homePage = useClientConfig().browser.homePage;
   const cache = browserHubCacheStore.use((s) => s);
   const portalItems = portalStore.use((s) => s.itemsById);
+  const localNativeState = useBrowserSpaces();
+  const nativeSupported = native.browserSupported();
 
   const [filter, setFilter] = useState<HubFilter>("all");
   const [hostFilter, setHostFilter] = useState<string>("__all__");
@@ -369,7 +429,9 @@ export function BrowserSpacesHub({
   const [createName, setCreateName] = useState("");
   const [createUrl, setCreateUrl] = useState("");
   const [createHostId, setCreateHostId] = useState("");
-  const [createProfileMode, setCreateProfileMode] = useState<"persistent" | "ephemeral">("persistent");
+  const [createEngineMode, setCreateEngineMode] = useState<CreateSpaceEngineMode>(
+    nativeSupported ? "native" : "persistent",
+  );
   const [creating, setCreating] = useState(false);
 
   const subModalOpenRef = useRef(false);
@@ -407,7 +469,10 @@ export function BrowserSpacesHub({
     if (previewSpaces) return;
     void doRefresh(false);
     const timer = window.setInterval(() => {
-      if (typeof document !== "undefined" && (document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus()))) {
+      if (
+        typeof document !== "undefined" &&
+        (document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus()))
+      ) {
         return;
       }
       void doRefresh(true);
@@ -433,9 +498,14 @@ export function BrowserSpacesHub({
   const allEntries = useMemo<HubSpaceEntry[]>(() => {
     if (previewSpaces) return previewSpaces;
     const out: HubSpaceEntry[] = [];
+    const seenHostdIds = new Set<string>();
+
+    // 1. Hostd AI / Remote browser spaces
     for (const host of onlineHosts) {
       const list = cache.spacesByHost[host.id] ?? [];
+      const isLocal = Boolean(localHostId && host.id === localHostId);
       for (const rawSpace of list) {
+        seenHostdIds.add(rawSpace.id);
         const portalId = rawSpace.portalId || `ptl-aib-${rawSpace.id}`;
         const livePortal = portalItems[portalId];
         const merged: BrowserSpaceSummary = livePortal
@@ -450,20 +520,64 @@ export function BrowserSpacesHub({
         out.push({
           hostId: host.id,
           hostName: host.name,
-          isLocalHost: Boolean(localHostId && host.id === localHostId),
+          isLocalHost: isLocal,
+          engineKind: isLocal ? "ai" : "remote",
           space: merged,
         });
       }
     }
-    // Sort attention-needed spaces first, then AI working, then recent updates.
-    const rank = (own: BrowserSpaceOwnership) =>
-      own === "agentHandoff" ? 0 : own === "agentWorking" ? 1 : 2;
+
+    // 2. Local Native 60fps WebView browser spaces (persistent login state, zero screencast overhead)
+    const includeNative =
+      nativeSupported ||
+      localNativeState.spaces.some(
+        (sp) => sp.id !== "default" || sp.tabs.some((t) => Boolean(t.url && t.url !== "about:blank")),
+      );
+    if (includeNative) {
+      const localDev = localHostId ? devices[localHostId] : undefined;
+      const localHostName = localDev?.name || "本机";
+      const nativeHostKey = localHostId || "__local__";
+      for (const sp of localNativeState.spaces) {
+        if (sp.kind === "ai" && seenHostdIds.has(sp.id)) continue;
+        const activeTab = sp.tabs.find((t) => t.id === sp.activeTabId) ?? sp.tabs[0];
+        out.push({
+          hostId: nativeHostKey,
+          hostName: localHostName,
+          isLocalHost: true,
+          engineKind: "native",
+          nativeSpace: sp,
+          space: {
+            id: sp.id,
+            name: sp.name,
+            kind: sp.kind,
+            ownership: sp.ownership,
+            statusText: sp.statusText,
+            handoffReason: sp.handoffReason,
+            activePage: activeTab?.label ?? "p1",
+            pages: sp.tabs.map((t, idx) => ({
+              label: t.label || `p${idx + 1}`,
+              title: t.title || "新标签页",
+              url: t.url || "about:blank",
+              active: t.id === sp.activeTabId,
+            })),
+          },
+        });
+      }
+    }
+
+    // Sort attention-needed spaces first, then AI working, then native/user spaces.
+    const rank = (e: HubSpaceEntry) => {
+      if (e.space.ownership === "agentHandoff") return 0;
+      if (e.space.ownership === "agentWorking") return 1;
+      if (e.engineKind === "native") return 2;
+      return 3;
+    };
     return out.sort(
       (a, b) =>
-        rank(a.space.ownership) - rank(b.space.ownership) ||
+        rank(a) - rank(b) ||
         (b.space.updatedAt ?? 0) - (a.space.updatedAt ?? 0),
     );
-  }, [cache.spacesByHost, localHostId, onlineHosts, portalItems, previewSpaces]);
+  }, [cache.spacesByHost, devices, localHostId, localNativeState.spaces, nativeSupported, onlineHosts, portalItems, previewSpaces]);
 
   const disabledHosts = useMemo(() => {
     if (disabledHostNames) return disabledHostNames;
@@ -487,7 +601,6 @@ export function BrowserSpacesHub({
       if (hostFilter !== "__all__" && entry.hostId !== hostFilter) return false;
       if (filter === "handoff" && entry.space.ownership !== "agentHandoff") return false;
       if (filter === "working" && entry.space.ownership !== "agentWorking") return false;
-      if (filter === "user" && entry.space.ownership !== "user") return false;
       if (!q) return true;
       if (entry.space.name.toLowerCase().includes(q)) return true;
       if ((entry.space.profileLabel ?? "").toLowerCase().includes(q)) return true;
@@ -501,25 +614,56 @@ export function BrowserSpacesHub({
   const defaultCreateHostId = useMemo(() => {
     const spaceHost = selectedSpace?.includes("\u0000") ? selectedSpace.split("\u0000")[0] : "";
     if (hostFilter !== "__all__" && onlineHosts.some((h) => h.id === hostFilter)) return hostFilter;
-    if (spaceHost && onlineHosts.some((h) => h.id === spaceHost)) return spaceHost;
     if (localHostId && onlineHosts.some((h) => h.id === localHostId)) return localHostId;
-    return onlineHosts[0]?.id ?? "";
+    if (spaceHost && onlineHosts.some((h) => h.id === spaceHost)) return spaceHost;
+    return onlineHosts[0]?.id ?? "__local__";
   }, [hostFilter, localHostId, onlineHosts, selectedSpace]);
 
+  const effectiveCreateHostId = createHostId || defaultCreateHostId;
+  const createTargetIsLocal =
+    effectiveCreateHostId === "__local__" ||
+    !localHostId ||
+    effectiveCreateHostId === localHostId;
+  const canCreateNative = nativeSupported && createTargetIsLocal;
+
+  useEffect(() => {
+    if (!canCreateNative && createEngineMode === "native") {
+      setCreateEngineMode("persistent");
+    }
+  }, [canCreateNative, createEngineMode]);
+
   const openCreateModal = () => {
-    if (!onlineHosts.length && !previewSpaces) {
+    if (!nativeSupported && !onlineHosts.length && !previewSpaces) {
       toast("请先连接至少一台在线电脑或进入演示模式", true);
       return;
     }
+    const targetHost = defaultCreateHostId;
+    const isLocal = targetHost === "__local__" || !localHostId || targetHost === localHostId;
     setCreateName("");
     setCreateUrl(homePage && homePage !== "about:blank" ? homePage : "");
-    setCreateHostId(defaultCreateHostId);
-    setCreateProfileMode("persistent");
+    setCreateHostId(targetHost);
+    setCreateEngineMode(nativeSupported && isLocal ? "native" : "persistent");
     setCreateOpen(true);
   };
 
   const handleOpenSpace = useCallback(
     (entry: HubSpaceEntry, splitBesideActive = false) => {
+      if (entry.engineKind === "native") {
+        const sp = entry.nativeSpace;
+        const activeTab = sp ? (sp.tabs.find((t) => t.id === sp.activeTabId) ?? sp.tabs[0]) : undefined;
+        openNativeBrowserSpaceTab(
+          entry.space.id,
+          activeTab?.url || entry.space.pages[0]?.url || "about:blank",
+          entry.space.name,
+          {
+            webId: activeTab?.id,
+            spaceKey: selectedSpace,
+            ...(splitBesideActive ? { splitBesideActive: true } : {}),
+          },
+        );
+        closeBrowserHub();
+        return;
+      }
       openAiBrowserTab(entry.hostId, entry.space.id, entry.space.name, {
         portalId: entry.space.portalId,
         spaceKey: selectedSpace,
@@ -534,6 +678,12 @@ export function BrowserSpacesHub({
   const handleRequestCloseSpace = useCallback((entry: HubSpaceEntry) => setCloseConfirmTarget(entry), []);
 
   const handleCloseSpace = async (entry: HubSpaceEntry) => {
+    if (entry.engineKind === "native") {
+      deleteBrowserSpace(entry.space.id);
+      setCloseConfirmTarget(null);
+      toast(`已关闭浏览器空间「${entry.space.name}」`);
+      return;
+    }
     const key = `${entry.hostId}:${entry.space.id}`;
     setClosingKey(key);
     try {
@@ -573,13 +723,26 @@ export function BrowserSpacesHub({
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const targetHost = createHostId || defaultCreateHostId;
-    if (!targetHost) {
+    const label = createName.trim() || "新建浏览器空间";
+    const url = normalizeUrlInput(createUrl, homePage || "about:blank");
+
+    if (createEngineMode === "native" && canCreateNative) {
+      const created = createUserBrowserSpace(label, url);
+      setCreateOpen(false);
+      openNativeBrowserSpaceTab(created.id, url, created.name, {
+        webId: created.activeTabId,
+        spaceKey: selectedSpace,
+      });
+      closeBrowserHub();
+      toast(`已创建原生浏览器空间「${created.name}」`);
+      return;
+    }
+
+    const targetHost = effectiveCreateHostId;
+    if (!targetHost || targetHost === "__local__") {
       toast("请选择一台在线电脑", true);
       return;
     }
-    const label = createName.trim() || "新建浏览器空间";
-    const url = normalizeUrlInput(createUrl, homePage || "about:blank");
     setCreating(true);
     try {
       const res = await rpcCall(
@@ -591,7 +754,7 @@ export function BrowserSpacesHub({
           actor: "user",
           label,
           url,
-          profileMode: createProfileMode,
+          profileMode: createEngineMode === "ephemeral" ? "ephemeral" : "persistent",
         },
         20_000,
       );
@@ -621,53 +784,69 @@ export function BrowserSpacesHub({
     [localHostId, onlineHosts],
   );
 
-  const createHostOptions = useMemo(
-    () =>
-      onlineHosts.map((h) => ({
+  const createHostOptions = useMemo(() => {
+    if (onlineHosts.length > 0) {
+      return onlineHosts.map((h) => ({
         value: h.id,
         label: h.id === localHostId ? `${h.name} (本机)` : h.name,
-      })),
-    [localHostId, onlineHosts],
-  );
+      }));
+    }
+    return nativeSupported ? [{ value: "__local__", label: "本机（原生浏览）" }] : [];
+  }, [localHostId, nativeSupported, onlineHosts]);
 
-  const multiHost = onlineHosts.length > 1 || new Set(allEntries.map((e) => e.hostId)).size > 1;
-  const showFilters = allEntries.length >= 4 || handoffCount > 0 || filter !== "all";
   const showHostSelect = onlineHosts.length > 1;
-  const showSearch = allEntries.length >= 7 || query.length > 0;
+  const showSearch = allEntries.length >= 8 || query.length > 0;
+  const showFilterSeg = allEntries.length >= 2 || handoffCount > 0 || workingCount > 0 || filter !== "all";
 
-  // Adaptive centered modal width: hugs small counts tightly, scales cleanly for larger grids.
+  // Adaptive centered modal width matching Ego's clean 4-column proportion.
   const totalCards = filteredEntries.length + 1;
   const modalWidth =
-    totalCards >= 7 || showSearch
-      ? 1060
-      : totalCards >= 3 || showFilters || showHostSelect
+    totalCards >= 4 || showSearch || showHostSelect
+      ? 1140
+      : totalCards === 3
         ? 880
         : totalCards === 2 || disabledHosts.length > 0
           ? 640
           : 520;
 
+  const gridClass =
+    totalCards === 1
+      ? "bhub-grid is-single"
+      : totalCards === 2
+        ? "bhub-grid is-two"
+        : totalCards === 3
+          ? "bhub-grid is-three"
+          : "bhub-grid ego-grid-4";
+
+  const cycleFilter = () => {
+    if (filter === "all") {
+      if (handoffCount > 0) setFilter("handoff");
+      else if (workingCount > 0) setFilter("working");
+    } else if (filter === "handoff") {
+      setFilter(workingCount > 0 ? "working" : "all");
+    } else {
+      setFilter("all");
+    }
+  };
+
+  const centerTitleLabel =
+    filter === "handoff"
+      ? `${filteredEntries.length} 个待处理空间`
+      : filter === "working"
+        ? `${filteredEntries.length} 个 AI 运行中空间`
+        : `${allEntries.length} 个浏览器空间`;
+
   const hubContent = (
     <div className="bhub-shell" data-testid="browser-spaces-hub">
-      <header className="bhub-header">
-        <div className="bhub-header-left">
-          <div className="bhub-title-group">
-            <span className="bhub-globe-badge" aria-hidden="true">
-              <Globe size={15} />
-            </span>
-            <h2 className="bhub-title">浏览器空间</h2>
-            <span className="bhub-count-pill mono" aria-label={`共 ${allEntries.length} 个浏览器空间`}>
-              {allEntries.length}
-            </span>
-          </div>
-
-          {showFilters ? (
+      <header className="ego-hub-head">
+        <div className="ego-hub-left">
+          {showFilterSeg ? (
             <div className="bhub-filter-seg" role="tablist" aria-label="按空间状态筛选">
               {(
                 [
-                  { id: "all", label: "全部", count: 0 },
-                  { id: "handoff", label: "需要处理", count: handoffCount },
-                  { id: "working", label: "AI 运行中", count: workingCount },
-                  { id: "user", label: "自由浏览", count: 0 },
+                  { id: "all", label: "全部" },
+                  { id: "handoff", label: "待处理" },
+                  { id: "working", label: "AI 中" },
                 ] as const
               ).map((item) => (
                 <button
@@ -679,14 +858,11 @@ export function BrowserSpacesHub({
                   onClick={() => setFilter(item.id)}
                 >
                   <span>{item.label}</span>
-                  {item.count > 0 ? <span className="bhub-filter-count mono">{item.count}</span> : null}
                 </button>
               ))}
             </div>
           ) : null}
-        </div>
 
-        <div className="bhub-header-right">
           {showHostSelect ? (
             <PocketSelect
               size="sm"
@@ -698,7 +874,21 @@ export function BrowserSpacesHub({
               ariaLabel="按电脑筛选浏览器空间"
             />
           ) : null}
+        </div>
 
+        <div className="ego-hub-center">
+          <button
+            type="button"
+            className="ego-hub-title-btn"
+            title="点击切换空间筛选视图"
+            onClick={cycleFilter}
+          >
+            <h2 className="bhub-title">{centerTitleLabel}</h2>
+            <ChevronDown size={13} />
+          </button>
+        </div>
+
+        <div className="ego-hub-right">
           {showSearch ? (
             <div className="bhub-search-wrap">
               <span className="bhub-search-icon" aria-hidden="true">
@@ -708,10 +898,23 @@ export function BrowserSpacesHub({
                 className="bhub-search-input"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索空间、标题或网址…"
+                placeholder="搜索空间或网址…"
                 aria-label="搜索浏览器空间"
               />
             </div>
+          ) : null}
+
+          {handoffCount > 0 ? (
+            <button
+              type="button"
+              className={`ego-attn-circle mono${filter === "handoff" ? " active" : ""}`}
+              title="只看需要你处理的浏览器空间"
+              aria-label={`${handoffCount} 个浏览器空间需要处理`}
+              aria-pressed={filter === "handoff"}
+              onClick={() => setFilter((prev) => (prev === "handoff" ? "all" : "handoff"))}
+            >
+              {handoffCount}
+            </button>
           ) : null}
 
           <PocketIconButton
@@ -748,7 +951,7 @@ export function BrowserSpacesHub({
                 {disabledHosts.join("、")} 尚未开启 AI 浏览器引擎
               </div>
               <div className="bhub-enable-sub">
-                开启后可在任意工作区并行打开多个持久化或隔离浏览器空间，并实时观看与接管 AI 浏览任务。
+                本机原生 60fps 浏览可直接使用；开启 AI 引擎后可支持 AI 自动操控、网络抓包与跨机预览。
               </div>
             </div>
           </div>
@@ -777,20 +980,19 @@ export function BrowserSpacesHub({
                 setQuery("");
               }}
             >
-              清除筛选
+              显示全部
             </PocketButton>
           </div>
         ) : null}
 
-        <div className={`bhub-grid${totalCards === 1 ? " is-single" : ""}`}>
+        <div className={gridClass}>
           {filteredEntries.map((entry) => {
-            const entryKey = `${entry.hostId}:${entry.space.id}`;
+            const entryKey = `${entry.engineKind ?? "ai"}:${entry.hostId}:${entry.space.id}`;
             return (
               <SpacePreviewCard
                 key={entryKey}
                 entry={entry}
-                multiHost={multiHost}
-                closing={closingKey === entryKey}
+                closing={closingKey === `${entry.hostId}:${entry.space.id}`}
                 onOpen={handleOpenSpaceDefault}
                 onSplitOpen={handleOpenSpaceSplit}
                 onCloseSpace={handleRequestCloseSpace}
@@ -819,23 +1021,41 @@ export function BrowserSpacesHub({
         onOpenChange={(next) => {
           if (!creating) setCreateOpen(next);
         }}
-        title="新建 AI 浏览器空间"
-        subtitle="独立无头 Chromium 环境，用于 AI 操控或跨机协作。"
+        title="新建浏览器空间"
+        subtitle="创建后立即在当前工作区顶部标签栏打开，可拖动、分屏或跨工作区移动。"
         width={520}
       >
         <form className="bhub-form" onSubmit={(e) => void handleCreateSubmit(e)}>
-          <div className="bhub-field">
-            <label className="bhub-field-label" htmlFor="bhub-create-name">
-              空间名称
-            </label>
-            <PocketInput
-              id="bhub-create-name"
-              autoFocus
-              maxLength={60}
-              value={createName}
-              onChange={(e) => setCreateName(e.target.value)}
-              placeholder="例如：B 站调研 / 本地调试"
-            />
+          <div className="bhub-form-row">
+            <div className="bhub-field">
+              <label className="bhub-field-label" htmlFor="bhub-create-name">
+                空间名称
+              </label>
+              <PocketInput
+                id="bhub-create-name"
+                autoFocus
+                maxLength={60}
+                value={createName}
+                onChange={(e) => setCreateName(e.target.value)}
+                placeholder="例如：B 站调研 / 本地调试"
+              />
+            </div>
+
+            <div className="bhub-field">
+              <span className="bhub-field-label">运行电脑</span>
+              <PocketSelect
+                value={effectiveCreateHostId}
+                onValueChange={(nextHost) => {
+                  setCreateHostId(nextHost);
+                  const isLocal = nextHost === "__local__" || !localHostId || nextHost === localHostId;
+                  if (nativeSupported && isLocal) setCreateEngineMode("native");
+                  else if (!isLocal && createEngineMode === "native") setCreateEngineMode("persistent");
+                }}
+                options={createHostOptions.length ? createHostOptions : [{ value: "", label: "暂无在线电脑" }]}
+                disabled={createHostOptions.length === 0}
+                ariaLabel="选择目标电脑"
+              />
+            </div>
           </div>
 
           <div className="bhub-field">
@@ -851,34 +1071,65 @@ export function BrowserSpacesHub({
             />
           </div>
 
-          <div className="bhub-form-row">
-            <div className="bhub-field">
-              <span className="bhub-field-label">运行电脑</span>
-              <PocketSelect
-                value={createHostId || defaultCreateHostId}
-                onValueChange={setCreateHostId}
-                options={createHostOptions.length ? createHostOptions : [{ value: "", label: "暂无在线电脑" }]}
-                disabled={createHostOptions.length === 0}
-                ariaLabel="选择目标电脑"
-              />
-            </div>
+          <div className="bhub-field">
+            <span className="bhub-field-label">渲染引擎与登录态来源</span>
+            <div className="bhub-engine-choices" role="radiogroup" aria-label="选择浏览器渲染引擎与登录态来源">
+              {canCreateNative ? (
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={createEngineMode === "native"}
+                  className={`bhub-engine-choice${createEngineMode === "native" ? " is-selected" : ""}`}
+                  onClick={() => setCreateEngineMode("native")}
+                >
+                  <span className="bhub-engine-radio" aria-hidden="true" />
+                  <div className="bhub-engine-copy">
+                    <div className="bhub-engine-title">本机原生浏览器（默认 · 60fps · 保留已登录态）</div>
+                    <div className="bhub-engine-desc">
+                      直走原生 WebView（零回传不卡顿），复用当前已登录网站与地址栏 Cookie 一键导入，完整保留本地文件查看器。
+                    </div>
+                  </div>
+                </button>
+              ) : null}
 
-            <div className="bhub-field">
-              <span className="bhub-field-label">Profile 隔离模式</span>
-              <PocketSelect
-                value={createProfileMode}
-                onValueChange={(v) => setCreateProfileMode(v === "ephemeral" ? "ephemeral" : "persistent")}
-                options={[
-                  { value: "persistent", label: "独立持久（首次需登录）" },
-                  { value: "ephemeral", label: "临时无痕（关闭即清除）" },
-                ]}
-                ariaLabel="选择 Profile 隔离模式"
-              />
-            </div>
-          </div>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={createEngineMode === "persistent"}
+                className={`bhub-engine-choice${createEngineMode === "persistent" ? " is-selected" : ""}`}
+                onClick={() => setCreateEngineMode("persistent")}
+              >
+                <span className="bhub-engine-radio" aria-hidden="true" />
+                <div className="bhub-engine-copy">
+                  <div className="bhub-engine-title">
+                    {createTargetIsLocal
+                      ? "AI 可控持久空间（Chromium · 抓包与 AI 协作）"
+                      : "远端电脑持久串流（访问远端 localhost）"}
+                  </div>
+                  <div className="bhub-engine-desc">
+                    {createTargetIsLocal
+                      ? "独立持久化 Chromium 目录（不继承系统 Chrome Cookie，首次需在页面内登录一次），支持 AI 自动操控与实时抓包。"
+                      : "在远端电脑运行并回传画面（中继限流 10fps / P2P 24fps），可直接预览远端内网端口。"}
+                  </div>
+                </div>
+              </button>
 
-          <div className="bhub-form-hint">
-            提示：独立持久配置不继承系统 Chrome/Safari Cookie，首次进入需登录一次；日常原生浏览请直接使用顶栏「浏览器」（原生 WebView）。
+              <button
+                type="button"
+                role="radio"
+                aria-checked={createEngineMode === "ephemeral"}
+                className={`bhub-engine-choice${createEngineMode === "ephemeral" ? " is-selected" : ""}`}
+                onClick={() => setCreateEngineMode("ephemeral")}
+              >
+                <span className="bhub-engine-radio" aria-hidden="true" />
+                <div className="bhub-engine-copy">
+                  <div className="bhub-engine-title">独立临时无痕空间（空白隔离 · 关闭即焚）</div>
+                  <div className="bhub-engine-desc">
+                    明确为空白无痕上下文（不读取任何日常账号 Cookie），关闭空间即自动清理，适合隔离测试或一次性任务。
+                  </div>
+                </div>
+              </button>
+            </div>
           </div>
 
           <div className="bhub-form-actions">
@@ -911,7 +1162,7 @@ export function BrowserSpacesHub({
       >
         <div className="bhub-confirm-body">
           {closeConfirmTarget
-            ? `确认关闭「${closeConfirmTarget.space.name}」？（将关闭该空间下全部 ${closeConfirmTarget.space.pages.length} 个页签，正在运行的 AI 任务或未保存页面将被结束）`
+            ? `确认关闭「${closeConfirmTarget.space.name}」？（将关闭该空间下全部 ${closeConfirmTarget.space.pages.length} 个页签${closeConfirmTarget.engineKind === "native" ? "" : "，正在运行的 AI 任务或未保存页面将被结束"}）`
             : ""}
         </div>
         <div className="bhub-form-actions">
@@ -959,7 +1210,7 @@ export function BrowserSpacesHub({
         if (!next && !subModalOpenRef.current) closeBrowserHub();
       }}
       title="全局浏览器空间"
-      subtitle="查看、分屏和创建跨电脑浏览器空间"
+      subtitle="查看、分屏和创建浏览器空间"
       hideHeader
       width={modalWidth}
       className="bhub-dialog"

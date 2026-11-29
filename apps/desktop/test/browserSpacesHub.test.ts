@@ -42,6 +42,7 @@ const {
   moveTabToSpace,
   openAiBrowserTab,
   openBrowserHub,
+  openNativeBrowserSpaceTab,
   setSelectedSpace,
   shellStore,
   tabLeaves,
@@ -262,12 +263,13 @@ test("moveTabToSpace moves ai-browser tabs between workspaces and supports globa
   );
 });
 
-test("BrowserSpacesHub renders Space cards, 需要你处理 badge, Profile labels, and + New Space card with zero emoji", () => {
+test("BrowserSpacesHub renders Ego 4-column Space cards, 需要你处理 badge, honest source labels, and + New Space card with zero emoji", () => {
   const sampleSpaces = [
     {
       hostId: "host-a",
       hostName: "workstation",
       isLocalHost: true,
+      engineKind: "ai" as const,
       space: {
         id: "ai-2",
         name: "OAuth 授权确认",
@@ -283,6 +285,7 @@ test("BrowserSpacesHub renders Space cards, 需要你处理 badge, Profile label
       hostId: "host-a",
       hostName: "workstation",
       isLocalHost: true,
+      engineKind: "ai" as const,
       space: {
         id: "ai-1",
         name: "AI 调研空间",
@@ -297,9 +300,23 @@ test("BrowserSpacesHub renders Space cards, 需要你处理 badge, Profile label
       },
     },
     {
+      hostId: "host-a",
+      hostName: "workstation",
+      isLocalHost: true,
+      engineKind: "native" as const,
+      space: {
+        id: "default",
+        name: "哔哩哔哩日常",
+        kind: "user" as const,
+        ownership: "user" as const,
+        pages: [{ label: "p1", title: "Bilibili", url: "https://www.bilibili.com/", active: true }],
+      },
+    },
+    {
       hostId: "host-b",
       hostName: "buildbox",
       isLocalHost: false,
+      engineKind: "remote" as const,
       space: {
         id: "iso-1",
         name: "无痕回归测试",
@@ -320,30 +337,35 @@ test("BrowserSpacesHub renders Space cards, 需要你处理 badge, Profile label
     ),
   );
 
-  assert.match(html, /class="bhub-title">浏览器空间<\/h2>/);
-  assert.match(html, /class="bhub-count-pill mono"[^>]*>3<\/span>/);
+  // Ego-aligned centered header & 4-column grid
+  assert.match(html, /class="ego-hub-head"/);
+  assert.match(html, /class="bhub-title">4 个浏览器空间<\/h2>/);
+  assert.match(html, /class="bhub-grid ego-grid-4"/);
+  assert.match(html, /class="ego-attn-circle mono"[^>]*>1<\/button>/);
   assert.match(html, /需要你处理/);
-  assert.match(html, /AI 运行中/);
+  assert.match(html, /AI 中/);
   assert.match(html, /OAuth 授权确认/);
+  assert.match(html, /哔哩哔哩日常/);
+  assert.match(html, /class="ego-card-source[^"]*"[^>]*>原生<\/span>/);
+  assert.match(html, /class="ego-card-source[^"]*"[^>]*>buildbox<\/span>/);
+  assert.match(html, /· 2页/);
   assert.equal(/Pocket 持久/.test(html), false, "Default persistent profile noise must stay hidden on Hub cards");
-  assert.match(html, /临时隔离/);
-  assert.match(html, /2 页/);
   assert.match(html, /新建浏览器空间/);
   assert.match(html, /data-testid="browser-hub-add-card"/);
   assert.equal(/侧栏网页/.test(html), false, "Hub must not expose competing sidebar browser entry");
-  assert.equal(/待处理/.test(html), false, "Hub must not duplicate handoff counter outside filter tabs");
   assert.match(html, /class="pk-dialog bhub-dialog"/);
 
-  // Valid ARIA: cards use <article class="bhub-card"> with sibling action buttons (zero nested buttons / role="button" on cards)
+  // Clean Ego thumbnails: zero corner overlay pills inside .bhub-preview
+  assert.equal(/bhub-host-tag/.test(html), false, "Preview thumbnail must stay clean without overlaid host chip");
+  assert.equal(/bhub-pages-chip/.test(html), false, "Preview thumbnail must stay clean without overlaid page chip");
+
+  // Valid ARIA: cards use <article class="bhub-card"> with sibling action buttons (zero nested buttons)
   assert.match(html, /<article class="bhub-card is-handoff"/);
   assert.match(html, /<button type="button" class="bhub-card-main"/);
   assert.equal(/<div[^>]*role="button"[^>]*class="bhub-card/.test(html), false);
-  // Ensure bhub-card-actions is rendered as a sibling after </button>, never nested inside bhub-card-main
   assert.match(html, /<\/button><div class="bhub-card-actions">/);
-  // Ensure host tag sits inside bhub-preview rather than crowding bhub-card-foot
-  assert.match(html, /<div class="bhub-preview">[\s\S]*?<span class="bhub-host-tag"/);
 
-  // Guardrails: zero emoji and zero visible raw native form primitives (Radix Select renders only an aria-hidden proxy)
+  // Guardrails: zero emoji and zero visible raw native form primitives
   assert.equal(/\p{Extended_Pictographic}/u.test(html), false, "BrowserSpacesHub must contain zero emoji");
   assert.match(html, /pk-select-trigger/);
   assert.equal(/<select\b(?![^>]*aria-hidden="true")/i.test(html), false, "Must not render visible native <select>");
@@ -354,10 +376,10 @@ test("BrowserSpacesHub renders Space cards, 需要你处理 badge, Profile label
     React.createElement(
       ToastProvider,
       null,
-      React.createElement(BrowserSpacesHub, { previewSpaces: [sampleSpaces[2]!] }),
+      React.createElement(BrowserSpacesHub, { previewSpaces: [sampleSpaces[3]!] }),
     ),
   );
-  assert.match(compactHtml, /max-width:880px|max-width:640px/);
+  assert.match(compactHtml, /max-width:1140px|max-width:640px/);
   assert.equal(/bhub-filter-seg/.test(compactHtml), false, "Single normal space should hide filter bar");
   assert.equal(/bhub-search-wrap/.test(compactHtml), false, "Small hub should hide search bar");
 
@@ -375,6 +397,45 @@ test("BrowserSpacesHub renders Space cards, 需要你处理 badge, Profile label
   assert.match(disabledHtml, /开启 AI 浏览器引擎/);
   assert.match(disabledHtml, /workstation 尚未开启 AI 浏览器引擎/);
   assert.equal(/\p{Extended_Pictographic}/u.test(disabledHtml), false);
+});
+
+test("openNativeBrowserSpaceTab opens movable, splittable, workspace-scoped & globally pinnable native WebView tabs", () => {
+  const wsA = "host-a\u0000workspaceA";
+  const wsB = "host-a\u0000workspaceB";
+  const lookup = () => undefined;
+
+  setSelectedSpace(wsA, lookup);
+  openNativeBrowserSpaceTab("default", "https://www.bilibili.com/", "哔哩哔哩日常", {
+    webId: "panel-web",
+    spaceKey: wsA,
+  });
+  assert.equal(shellStore.get().tabs.length, 1);
+  const tab = shellStore.get().tabs[0]!;
+  assert.equal(tab.kind, "web");
+  assert.equal(tab.kind === "web" ? tab.browserSpaceId : "", "default");
+  assert.equal(visibleTabsForSpace(shellStore.get().tabs, wsA, lookup).length, 1);
+  assert.equal(visibleTabsForSpace(shellStore.get().tabs, wsB, lookup).length, 0);
+
+  // Re-opening same native space in same workspace focuses without duplicating
+  openNativeBrowserSpaceTab("default", "https://www.bilibili.com/", "哔哩哔哩日常", {
+    webId: "panel-web",
+    spaceKey: wsA,
+  });
+  assert.equal(shellStore.get().tabs.length, 1);
+
+  // Pin globally -> visible in all workspaces
+  moveTabToSpace(tab.id, null);
+  assert.equal(visibleTabsForSpace(shellStore.get().tabs, wsB, lookup).length, 1);
+
+  // Split another native space beside the active tab
+  openNativeBrowserSpaceTab("bs-docs", "https://example.com/", "文档空间", {
+    webId: "w-docs-1",
+    spaceKey: wsA,
+    splitBesideActive: true,
+  });
+  const splitLeaves = tabLeaves(shellStore.get().tabs[0]!);
+  assert.equal(splitLeaves.length, 2);
+  assert.equal(splitLeaves.some((l) => l.content.kind === "web" && l.content.browserSpaceId === "bs-docs"), true);
 });
 
 test("countBrowserHandoffSpaces deduplicates live portal handoffs and cached hub poll results", () => {

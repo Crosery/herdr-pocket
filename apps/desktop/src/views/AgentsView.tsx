@@ -67,7 +67,7 @@ import {
 } from "../components/PocketUI";
 import { AgentUsageCard } from "../components/AgentUsageCard";
 import { BtwSideDrawer, executeAgentBtw, type BtwTurn } from "../components/BtwSideDrawer";
-import { ChatTimelineRows, CommandResultCard, InlineImageStrip, clockStr } from "../components/ChatTimeline";
+import { ChatInlineImageThumb, ChatTimelineRows, CommandResultCard, InlineImageStrip, clockStr } from "../components/ChatTimeline";
 import { COMPOSER_SLASH_CHIP_PLACEHOLDER, ComposerSlashChip } from "../components/ComposerSlashChip";
 import { DropRail } from "../components/DropRail";
 import { PortalViewerModal } from "../components/PortalViewerModal";
@@ -89,7 +89,14 @@ import {
 } from "../lib/askQuestion";
 import { computeTurnTelemetry, fmtLatencyClean, fmtPctClean } from "../lib/turnTelemetry";
 import { copyToClipboard } from "../lib/bridge";
-import { extractImageTargets } from "../lib/chatImages";
+import {
+  extractImageTargets,
+  formatAttachmentPlaceholder,
+  insertAttachmentPlaceholders,
+  nextAttachmentPlaceholderIndex,
+  parseOutgoingMessageSegments,
+  removeAttachmentPlaceholder,
+} from "../lib/chatImages";
 import {
   createBufferedEventMerger,
   foldConvEvents,
@@ -2253,8 +2260,78 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
   };
 
+  const leadingSlashRef = useRef(leadingSlash);
+  leadingSlashRef.current = leadingSlash;
+
+  const stageAttachmentsAtCursor = useCallback(
+    (
+      rawAdded: StagedAttachment[],
+      insertRange?: { start: number; end: number; snapshotValue: string },
+    ) => {
+      if (!rawAdded.length) return;
+      const existing = attachmentsRef.current;
+      const room = Math.max(0, PUT_LIMITS.files - existing.length);
+      if (room <= 0) {
+        toast(`一次最多附带 ${PUT_LIMITS.files} 个文件`, true);
+        return;
+      }
+      const seenSigs = new Set(existing.map((a) => a.sig));
+      const fresh = rawAdded.filter((a) => !seenSigs.has(a.sig)).slice(0, room);
+      if (!fresh.length) return;
+
+      const el = composer.textareaRef.current;
+      const curInput = el ? el.value : composer.readValue();
+      const slash = leadingSlashRef.current;
+      const fullText = slash ? `${slash.rawToken} ${curInput}` : curInput;
+      const startIndex = nextAttachmentPlaceholderIndex(
+        existing.map((a) => a.placeholder),
+        fullText,
+      );
+      const tagged = fresh.map((item, idx) => ({
+        ...item,
+        placeholder: item.placeholder || formatAttachmentPlaceholder(item.kind, startIndex + idx),
+      }));
+
+      const nextAttachments = [...existing, ...tagged].slice(0, PUT_LIMITS.files);
+      attachmentsRef.current = nextAttachments;
+      setAttachments(nextAttachments);
+
+      let selStart = curInput.length;
+      let selEnd = curInput.length;
+      if (insertRange && curInput === insertRange.snapshotValue) {
+        selStart = insertRange.start;
+        selEnd = insertRange.end;
+      } else if (el && document.activeElement === el) {
+        selStart = el.selectionStart ?? curInput.length;
+        selEnd = el.selectionEnd ?? selStart;
+      }
+
+      const { text: nextInput, caret } = insertAttachmentPlaceholders(
+        curInput,
+        selStart,
+        selEnd,
+        tagged.map((a) => a.placeholder!),
+      );
+      const nextFull = slash ? `${slash.rawToken} ${nextInput}` : nextInput;
+      setText(nextFull);
+
+      requestAnimationFrame(() => {
+        const node = composer.textareaRef.current;
+        if (!node) return;
+        node.focus({ preventScroll: true });
+        const clamped = Math.min(caret, node.value.length);
+        node.setSelectionRange(clamped, clamped);
+        composer.syncSize();
+      });
+    },
+    [composer, setAttachments, setText, toast],
+  );
+
   const handleFiles = useCallback(
-    async (files: FileList | File[] | null) => {
+    async (
+      files: FileList | File[] | null,
+      insertRange?: { start: number; end: number; snapshotValue: string },
+    ) => {
       const list = files ? Array.from(files) : [];
       if (!list.length) return;
       try {
@@ -2266,23 +2343,27 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           PUT_LIMITS.totalBytes,
         );
         if (res.added.length) {
-          setAttachments((prev) => [...prev, ...res.added].slice(0, PUT_LIMITS.files));
+          stageAttachmentsAtCursor(res.added, insertRange);
         }
         if (res.notice) toast(res.notice, true);
       } catch (e) {
         toast((e as Error).message, true);
       }
     },
-    [toast],
+    [stageAttachmentsAtCursor, toast],
   );
 
-  const removeAttachment = useCallback((id: string) => {
-    setAttachments((prev) => {
-      const target = prev.find((x) => x.id === id);
+  const removeAttachment = useCallback(
+    (id: string) => {
+      const target = attachmentsRef.current.find((x) => x.id === id);
       if (target) revokeAttachment(target);
-      return prev.filter((x) => x.id !== id);
-    });
-  }, []);
+      setAttachments((prev) => prev.filter((x) => x.id !== id));
+      if (target?.placeholder) {
+        setText((prevText) => removeAttachmentPlaceholder(prevText, target.placeholder));
+      }
+    },
+    [setAttachments, setText],
+  );
 
   const prevFocusedRef = useRef(focused);
 
@@ -2407,6 +2488,15 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     if (activeMode !== "chat" || isSplitOnlyDrag(e)) return;
     dragDepthRef.current = 0;
     setDragOver(false);
+    const ta = composer.textareaRef.current;
+    const dropRange =
+      ta && document.activeElement === ta
+        ? {
+            start: ta.selectionStart ?? ta.value.length,
+            end: ta.selectionEnd ?? ta.value.length,
+            snapshotValue: ta.value,
+          }
+        : undefined;
     const snap = snapshotDroppedDataTransfer(e.dataTransfer);
     const wsItem = readWorkspaceDrag(e);
     if (wsItem) {
@@ -2414,15 +2504,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       e.stopPropagation();
       endWorkspaceDrag();
       const stagedItem = stageWorkspaceDragItem(wsItem, agent.deviceId);
-      setAttachments((prev) => {
-        if (prev.some((x) => x.sig === stagedItem.sig)) return prev;
-        if (prev.length >= PUT_LIMITS.files) {
-          toast(`一次最多附带 ${PUT_LIMITS.files} 个文件`, true);
-          return prev;
-        }
-        return [...prev, stagedItem];
-      });
-      requestAnimationFrame(() => composer.textareaRef.current?.focus());
+      stageAttachmentsAtCursor([stagedItem], dropRange);
       return;
     }
     const hasDropPayload =
@@ -2439,7 +2521,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         if (osItems.length > 0) {
           const res = stageOsDraggedItems(attachmentsRef.current, osItems, PUT_LIMITS.files);
           if (res.added.length > 0) {
-            setAttachments((prev) => [...prev, ...res.added].slice(0, PUT_LIMITS.files));
+            stageAttachmentsAtCursor(res.added, dropRange);
           }
           if (res.notice) toast(res.notice, true);
           requestAnimationFrame(() => composer.textareaRef.current?.focus());
@@ -2449,7 +2531,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
       const collected = await collectDroppedFilesSafe(snap, { maxFiles: PUT_LIMITS.files });
       if (collected.files.length > 0) {
-        await handleFiles(collected.files);
+        await handleFiles(collected.files, dropRange);
       } else if (collected.skippedDirs.length > 0) {
         toast("当前连接不支持直接读取空文件夹或受限目录，请拖入具体文件", true);
       }
@@ -2677,34 +2759,97 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       onDismissCard={() => dismissCapturedCommand(agent.key, seg.cap.id)}
                     />
                   ) : (() => {
-                    const imgAtts = seg.send.attachments.filter((a) => a.kind === "image" && a.previewUrl);
-                    const fileAtts = seg.send.attachments.filter((a) => !(a.kind === "image" && a.previewUrl));
-                    const outImgs = !imgAtts.length
-                      ? extractImageTargets([...(seg.send.uploadedPaths ?? []), seg.send.text])
+                    const parsedOut = parseOutgoingMessageSegments(
+                      seg.send.text,
+                      seg.send.attachments,
+                      seg.send.uploadedPaths,
+                      seg.send.attachmentPlaceholders,
+                    );
+                    const hasTextSegment = parsedOut.segments.some((s) => s.kind === "text");
+                    const remainingImgAtts = seg.send.attachments.filter(
+                      (a) => a.kind === "image" && a.previewUrl && !parsedOut.consumedAttachmentIds.has(a.id),
+                    );
+                    const fileAtts = seg.send.attachments.filter(
+                      (a) => !(a.kind === "image" && (a.previewUrl || parsedOut.consumedAttachmentIds.has(a.id))),
+                    );
+                    const trailingOutImgs = !remainingImgAtts.length
+                      ? extractImageTargets(seg.send.uploadedPaths ?? []).filter(
+                          (t) => !parsedOut.consumedPaths.has(t),
+                        )
                       : [];
+                    const hasAnyRenderedImages =
+                      parsedOut.hasInlineImages || remainingImgAtts.length > 0 || trailingOutImgs.length > 0;
                     const syncedPastSend =
                       seg.send.state === "sent" &&
                       displayedEvents.some((ev) => ev.kind !== "system" && ev.ts >= seg.send.ts - 1000);
+                    const renderOutgoingItems = (
+                      items: Extract<(typeof parsedOut.segments)[number], { kind: "images" }>["items"],
+                      inline: boolean,
+                      fallbackPath?: boolean,
+                    ) => (
+                      <div className={`chat-img-strip${inline ? " is-inline" : ""}`}>
+                        {items.map((item, itemIdx) =>
+                          item.kind === "preview" ? (
+                            <span key={item.id} className="chat-img-card" title={item.name}>
+                              <img src={item.url} alt={item.name} />
+                            </span>
+                          ) : (
+                            <ChatInlineImageThumb
+                              key={`${item.target}-${itemIdx}`}
+                              target={item.target}
+                              agentKey={agent.key}
+                              deviceId={agent.deviceId}
+                              cwd={agent.cwd}
+                              fallbackPath={fallbackPath}
+                              onOpenFile={(target) => openAgentFileTarget(agent, target)}
+                            />
+                          ),
+                        )}
+                      </div>
+                    );
                     return (
                       <div key={seg.send.id} className="bubble-row user">
-                        {seg.send.text ? <div className="bubble user">{seg.send.text}</div> : null}
-                        {outImgs.length > 0 ? (
+                        {hasTextSegment ? (
+                          <div className="bubble user">
+                            <div className="user-msg-body">
+                              {parsedOut.hasInlineImages
+                                ? parsedOut.segments.map((part, partIdx) =>
+                                    part.kind === "text" ? (
+                                      <div key={`ot-${partIdx}`} className="user-msg-text">
+                                        {part.text}
+                                      </div>
+                                    ) : (
+                                      <div key={`oi-${partIdx}`}>
+                                        {renderOutgoingItems(part.items, true, part.replacedLine)}
+                                      </div>
+                                    ),
+                                  )
+                                : seg.send.text}
+                            </div>
+                          </div>
+                        ) : parsedOut.hasInlineImages ? (
+                          parsedOut.segments.map((part, partIdx) =>
+                            part.kind === "images" ? (
+                              <div key={`oi-${partIdx}`}>
+                                {renderOutgoingItems(part.items, false, part.replacedLine)}
+                              </div>
+                            ) : null,
+                          )
+                        ) : null}
+                        {trailingOutImgs.length > 0 ? (
                           <InlineImageStrip
-                            targets={outImgs}
+                            targets={trailingOutImgs}
                             agentKey={agent.key}
                             deviceId={agent.deviceId}
                             cwd={agent.cwd}
                             onOpenFile={(target) => openAgentFileTarget(agent, target)}
                           />
-                        ) : imgAtts.length > 0 ? (
-                          <div className="chat-img-strip-inline">
-                            {imgAtts.map((att) => (
-                              <img
-                                key={att.id}
-                                src={att.previewUrl}
-                                alt={att.name}
-                                className="chat-img-strip-thumb"
-                              />
+                        ) : remainingImgAtts.length > 0 ? (
+                          <div className="chat-img-strip">
+                            {remainingImgAtts.map((att) => (
+                              <span key={att.id} className="chat-img-card" title={att.name}>
+                                <img src={att.previewUrl} alt={att.name} />
+                              </span>
                             ))}
                           </div>
                         ) : null}
@@ -2717,7 +2862,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                               </span>
                             ))}
                           </div>
-                        ) : seg.send.attachedCount > 0 && imgAtts.length === 0 && !(seg.send.uploadedPaths?.length) ? (
+                        ) : seg.send.attachedCount > 0 && !hasAnyRenderedImages && !(seg.send.uploadedPaths?.length) ? (
                           <div className="chat-attach-note row" style={{ gap: 5 }} title={seg.send.attachedNames.join("\n")}>
                             <Paperclip size={12} />
                             <span>已附带 {seg.send.attachedCount} 个文件/图片</span>
@@ -3210,7 +3355,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 const files = extractClipboardFiles(e.clipboardData);
                 if (files.length) {
                   e.preventDefault();
-                  void handleFiles(files);
+                  const el = e.currentTarget;
+                  void handleFiles(files, {
+                    start: el.selectionStart ?? el.value.length,
+                    end: el.selectionEnd ?? el.value.length,
+                    snapshotValue: el.value,
+                  });
                 }
               }}
             />

@@ -3746,9 +3746,12 @@ html[data-app-focused="false"] .update-toast-card,
 .web-toolbar {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 6px 8px;
+  gap: 5px;
+  height: 40px;
+  padding: 0 8px;
+  background: var(--surface);
   border-bottom: 1px solid var(--divider);
+  flex: none;
   min-width: 0;
 }
 
@@ -3756,11 +3759,37 @@ html[data-app-focused="false"] .update-toast-card,
   min-width: 80px;
 }
 
+.web-url-box {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
 .web-toolbar .pk-input {
-  height: 32px;
+  height: 30px;
   padding: 4px 12px;
   border-radius: var(--r-pill);
-  font-size: calc(13px * var(--ts, 1));
+  font-size: calc(12.5px * var(--ts, 1));
+}
+
+.web-toolbar .pk-input.has-engine-pill {
+  padding-right: 84px;
+}
+
+.web-engine-pill {
+  position: absolute;
+  right: 5px;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--mint-soft);
+  color: var(--mint-text);
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 700;
+  white-space: nowrap;
+  pointer-events: none;
 }
 
 .web-ai-bar {

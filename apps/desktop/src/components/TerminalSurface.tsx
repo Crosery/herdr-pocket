@@ -2439,6 +2439,13 @@ export function TerminalSurface({
     });
 
     const dispData = term.onData((data) => {
+      // Never forward xterm mouse-tracking escape sequences when the terminal surface is hidden
+      // (e.g. while user is in Chat mode) or hover-motion SGR sequences (`ESC[<35;...M`) while
+      // unfocused; leaked mouse bytes land in Claude Code's prompt and corrupt `/model` commands.
+      if (/^(?:\x1b\[<[0-9;]+[Mm]|\x1b\[M[\s\S]{3})+$/.test(data)) {
+        if (!activeRef.current) return;
+        if (!focusedRef.current && /^(?:\x1b\[<35;[0-9;]+[Mm])+$/.test(data)) return;
+      }
       imeBridge.handleXtermData(data);
     });
 

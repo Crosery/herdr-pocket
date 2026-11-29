@@ -31,6 +31,7 @@ import type {
   PortalItem,
 } from "@herdr-pocket/protocol";
 import { copyToClipboard } from "../lib/bridge";
+import { useLocalHostDeviceId } from "../lib/fonts";
 import {
   computeContainedRect,
   portalStore,
@@ -109,10 +110,12 @@ export function AiBrowserTabPane({
   onClosedSpace?: () => void;
 }) {
   const toast = useToast();
+  const localHostId = useLocalHostDeviceId();
   const resolvedPortalId = portalId || `ptl-aib-${spaceId}`;
   // Subscribe only to lightweight metadata — never to `framesById`, so high-FPS frames cause zero React re-renders.
   const portalItem = portalStore.use((s) => s.itemsById[resolvedPortalId]);
   const isDirectLink = liveStore.use((s) => Boolean(s.direct[hostId]));
+  const isRemoteHost = Boolean(localHostId && hostId !== localHostId);
   const viewportBackoffUntilRef = useRef(0);
 
   const [space, setSpace] = useState<BrowserSpaceSummary | null>(null);
@@ -622,7 +625,7 @@ export function AiBrowserTabPane({
           />
           <PocketInput
             mono
-            className={`aib-url-input${isEphemeralProfile ? " has-ephemeral" : ""}${showStreamStats && streamMetrics.fps > 0 ? " has-fps" : ""}`}
+            className={`aib-url-input has-engine${showStreamStats && streamMetrics.fps > 0 ? " has-fps" : ""}`}
             value={urlDraft}
             placeholder="输入网址或搜索词并按 Enter"
             aria-label="AI 浏览器地址栏"
@@ -632,11 +635,22 @@ export function AiBrowserTabPane({
           />
           <div className="aib-url-trail">
             {isEphemeralProfile ? (
-              <span className="aib-ephemeral-pill mono" title="临时隔离上下文（关闭即清理）">
+              <span className="aib-ephemeral-pill mono" title="独立临时无痕上下文（关闭即清理）">
                 <Shield size={11} />
                 <span className="aib-ephemeral-text">临时隔离</span>
               </span>
-            ) : null}
+            ) : isRemoteHost ? (
+              <span
+                className="aib-engine-pill is-remote mono"
+                title={isDirectLink ? "跨机 P2P 直连串流" : "跨机中继限流串流，切走自动停流"}
+              >
+                远程流 · {isDirectLink ? "24fps" : "10fps"}
+              </span>
+            ) : (
+              <span className="aib-engine-pill is-ai" title="独立持久化 Chromium · 支持 AI 操控与网络抓包">
+                AI 引擎
+              </span>
+            )}
             {showStreamStats && streamMetrics.fps > 0 ? (
               <span className="aib-fps-pill mono" title={`画面传输速率：${streamMetrics.fps} fps · ${streamMetrics.kbps} KB/s`}>
                 {streamMetrics.fps} fps
@@ -670,6 +684,18 @@ export function AiBrowserTabPane({
               <Play size={13} />
               <span className="aib-ctrl-label">交还 AI</span>
             </PocketButton>
+          ) : null}
+
+          {onSplitBeside ? (
+            <PocketIconButton
+              size="sm"
+              className="aib-icon-btn"
+              tooltip="与 Agent 左右分屏对照"
+              aria-label="与 Agent 左右分屏对照"
+              onClick={onSplitBeside}
+            >
+              <Columns2 size={14} />
+            </PocketIconButton>
           ) : null}
 
           <button

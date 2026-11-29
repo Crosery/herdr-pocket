@@ -898,3 +898,55 @@ test("readSessionLiveModelAndThinking and getAgentModels recover Antigravity PLA
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("setAgentModelAndThinking clears stray TUI input (Ctrl+E + Ctrl+U) before sending /model or /effort", async () => {
+  const events: string[] = [];
+  await setAgentModelAndThinking(
+    { ...hcAgent, harness: "claude-code" },
+    { modelId: "claude-opus-5-5[1m]", thinkingLevel: "xhigh" },
+    {
+      hc: {
+        input: async (_addr, data) => {
+          events.push(`input:${JSON.stringify(data)}`);
+        },
+        send: async (_addr, text) => {
+          events.push(`send:${text}`);
+        },
+        keys: async () => {},
+        snapshotText: async () => "",
+      },
+    },
+  );
+  assert.deepEqual(events, [
+    `input:"\\u0005\\u0015"`,
+    "send:/model claude-opus-5-5[1m]",
+    `input:"\\u0005\\u0015"`,
+    "send:/effort xhigh",
+  ]);
+
+  const herdrEvents: string[] = [];
+  await setAgentModelAndThinking(
+    { ...hcAgent, source: "herdr", harness: "claude-code" },
+    { modelId: "claude-opus-5-5[1m]" },
+    {
+      hc: {
+        input: async () => {},
+        send: async () => {},
+        keys: async () => {},
+        snapshotText: async () => "",
+      },
+      herdr: {
+        keys: async (_id, keys) => {
+          herdrEvents.push(`keys:${keys.join(",")}`);
+        },
+        send: async (_id, text) => {
+          herdrEvents.push(`send:${text}`);
+        },
+      },
+    },
+  );
+  assert.deepEqual(herdrEvents, [
+    "keys:ctrl+e,ctrl+u",
+    "send:/model claude-opus-5-5[1m]",
+  ]);
+});

@@ -24,7 +24,7 @@ import {
 } from "lucide-react";
 import { isQuestionToolName, parseAskQuestionInput, type SubSession } from "@herdr-pocket/protocol";
 import { copyToClipboard } from "../lib/bridge";
-import { extractImageTargets } from "../lib/chatImages";
+import { extractImageTargets, parseMessageImageSegments } from "../lib/chatImages";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { native } from "../lib/native";
 import { RichMarkdown } from "../lib/markdown";
@@ -38,18 +38,20 @@ import "../styles/chat-tools.css";
 const STEP_WINDOW = 50;
 const IO_PREVIEW_LIMIT = 4000;
 
-const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
+export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
   target,
   agentKey,
   deviceId,
   cwd,
   onOpenFile,
+  fallbackPath = false,
 }: {
   target: string;
   agentKey?: string;
   deviceId?: string;
   cwd?: string;
   onOpenFile?: (target: string) => void;
+  fallbackPath?: boolean;
 }) {
   const localId = useLocalHostDeviceId();
   const isLocal = Boolean(deviceId && localId && deviceId === localId);
@@ -125,9 +127,36 @@ const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
     };
   }, [remoteUrl]);
 
-  if (status === "gone") return null;
+  if (status === "gone") {
+    if (!fallbackPath) return null;
+    const baseName = target.split(/[\\/]/).filter(Boolean).pop() || target;
+    return onOpenFile ? (
+      <button
+        type="button"
+        className="chat-img-fallback"
+        title={`打开路径 ${target}`}
+        onClick={() => onOpenFile(target)}
+      >
+        <ImageIcon size={12} />
+        <span className="mono truncate">{baseName}</span>
+      </button>
+    ) : (
+      <span className="chat-img-fallback" title={target}>
+        <ImageIcon size={12} />
+        <span className="mono truncate">{target}</span>
+      </span>
+    );
+  }
   const src = localUrl ?? remoteUrl;
-  if (!localUrl && !agentKey) return null;
+  if (!localUrl && !agentKey) {
+    if (!fallbackPath) return null;
+    return (
+      <span className="chat-img-fallback" title={target}>
+        <ImageIcon size={12} />
+        <span className="mono truncate">{target}</span>
+      </span>
+    );
+  }
   const name = target.split("/").filter(Boolean).pop() || target;
 
   return (
@@ -161,24 +190,29 @@ export function InlineImageStrip({
   deviceId,
   cwd,
   onOpenFile,
+  inline = false,
+  fallbackPath = false,
 }: {
   targets: string[];
   agentKey?: string;
   deviceId?: string;
   cwd?: string;
   onOpenFile?: (target: string) => void;
+  inline?: boolean;
+  fallbackPath?: boolean;
 }) {
   if (targets.length === 0) return null;
   return (
-    <div className="chat-img-strip">
-      {targets.map((target) => (
+    <div className={`chat-img-strip${inline ? " is-inline" : ""}`}>
+      {targets.map((target, idx) => (
         <ChatInlineImageThumb
-          key={target}
+          key={`${target}-${idx}`}
           target={target}
           agentKey={agentKey}
           deviceId={deviceId}
           cwd={cwd}
           onOpenFile={onOpenFile}
+          fallbackPath={fallbackPath}
         />
       ))}
     </div>
@@ -807,13 +841,22 @@ const UserRowItem = memo(function UserRowItem({
     if (!row.text) return false;
     return row.text.length > 900 || row.text.split("\n").length > 12;
   }, [row.text]);
-  const imageTargets = useMemo(
-    () => extractImageTargets([...row.attachedLines, row.text]),
-    [row.attachedLines, row.text],
+  const parsedInline = useMemo(
+    () => parseMessageImageSegments(row.text),
+    [row.text],
+  );
+  const trailingImageTargets = useMemo(() => {
+    if (!row.attachedLines.length) return [];
+    const inlineSet = new Set(parsedInline.targets.map((t) => t.trim()));
+    return extractImageTargets(row.attachedLines).filter((t) => !inlineSet.has(t.trim()));
+  }, [parsedInline.targets, row.attachedLines]);
+  const allImageTargets = useMemo(
+    () => [...parsedInline.targets, ...trailingImageTargets],
+    [parsedInline.targets, trailingImageTargets],
   );
   const attachTargets = useMemo(() => {
     if (!row.attachedLines.length) return [];
-    const imageSet = new Set(imageTargets.map((t) => t.trim()));
+    const imageSet = new Set(allImageTargets.map((t) => t.trim()));
     return row.attachedLines
       .map((line) => {
         const target = extractTargetFromLine(line);
@@ -822,16 +865,39 @@ const UserRowItem = memo(function UserRowItem({
       })
       .filter((att) => {
         if (att.target && imageSet.has(att.target.trim())) return false;
-        if (imageTargets.length > 0 && /^\[(?:Image|图片)\s*#?\d*\]$/i.test(att.raw.trim())) return false;
+        if (allImageTargets.length > 0 && /^\[(?:Image|图片)\s*#?\d*\]$/i.test(att.raw.trim())) return false;
         return true;
       });
-  }, [imageTargets, row.attachedLines]);
+  }, [allImageTargets, row.attachedLines]);
 
   return (
     <div className="bubble-row user">
       {row.text ? (
         <div className={`bubble user${isLong && !expanded ? " is-folded" : ""}`}>
-          <div>{row.text}</div>
+          <div className="user-msg-body">
+            {parsedInline.hasInlineImages ? (
+              parsedInline.segments.map((seg, idx) =>
+                seg.kind === "text" ? (
+                  <div key={`t-${idx}`} className="user-msg-text">
+                    {seg.text}
+                  </div>
+                ) : (
+                  <InlineImageStrip
+                    key={`img-${idx}`}
+                    inline
+                    fallbackPath={seg.replacedLine}
+                    targets={seg.targets}
+                    agentKey={agentKey}
+                    deviceId={deviceId}
+                    cwd={cwd}
+                    onOpenFile={onOpenFile}
+                  />
+                ),
+              )
+            ) : (
+              row.text
+            )}
+          </div>
           {isLong ? (
             <button
               type="button"
@@ -844,7 +910,7 @@ const UserRowItem = memo(function UserRowItem({
         </div>
       ) : null}
       <InlineImageStrip
-        targets={imageTargets}
+        targets={trailingImageTargets}
         agentKey={agentKey}
         deviceId={deviceId}
         cwd={cwd}
@@ -879,7 +945,7 @@ const UserRowItem = memo(function UserRowItem({
             <span>已附带 {attachTargets.length} 个文件</span>
           </div>
         )
-      ) : row.attachedCount > 0 && imageTargets.length === 0 ? (
+      ) : row.attachedCount > 0 && allImageTargets.length === 0 ? (
         <div className="chat-attach-note row" style={{ gap: 5 }} title={row.attachedLines.join("\n")}>
           <Paperclip size={12} />
           <span>已附带 {row.attachedCount} 个文件/图片</span>
@@ -913,20 +979,35 @@ const AssistantRowItem = memo(function AssistantRowItem({
   onOpenFile?: (target: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
-  const imageTargets = useMemo(() => extractImageTargets([row.text]), [row.text]);
+  const parsedInline = useMemo(
+    () => parseMessageImageSegments(row.text, { respectCodeFences: true }),
+    [row.text],
+  );
   const shortModel = row.model ? shortModelLabel(row.model) : undefined;
   return (
     <div className="bubble-row assistant t3-assistant-row">
       <div className="t3-assistant-body">
-        <RichMarkdown text={row.text} onOpenFile={onOpenFile} />
+        {parsedInline.hasInlineImages ? (
+          parsedInline.segments.map((seg, idx) =>
+            seg.kind === "text" ? (
+              <RichMarkdown key={`t-${idx}`} text={seg.text} onOpenFile={onOpenFile} />
+            ) : (
+              <InlineImageStrip
+                key={`img-${idx}`}
+                inline
+                fallbackPath={seg.replacedLine}
+                targets={seg.targets}
+                agentKey={agentKey}
+                deviceId={deviceId}
+                cwd={cwd}
+                onOpenFile={onOpenFile}
+              />
+            ),
+          )
+        ) : (
+          <RichMarkdown text={row.text} onOpenFile={onOpenFile} />
+        )}
       </div>
-      <InlineImageStrip
-        targets={imageTargets}
-        agentKey={agentKey}
-        deviceId={deviceId}
-        cwd={cwd}
-        onOpenFile={onOpenFile}
-      />
       {row.ts > 0 || shortModel || row.text ? (
         <div className="bubble-time-meta t3-hover-meta assistant" title={fullTimeTitle(row.ts, row.pos)}>
           {row.ts > 0 ? <span>{clockStr(row.ts)}</span> : null}

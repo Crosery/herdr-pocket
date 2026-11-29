@@ -161,6 +161,8 @@ export interface StagedAttachment {
   openPath?: string;
   openAgentKey?: string;
   previewUrl?: string;
+  /** Inline composer anchor token (e.g. `[图片 #1]`) tracking exact cursor insertion position. */
+  placeholder?: string;
 }
 
 export type SerializedAttachment = Omit<StagedAttachment, "file" | "previewUrl">;

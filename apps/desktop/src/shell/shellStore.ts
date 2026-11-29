@@ -128,7 +128,16 @@ export type FileTab = TabSplitFields & {
   endLine?: number;
   spaceKey?: string | null;
 };
-export type WebTab = TabSplitFields & { id: string; kind: "web"; webId?: string; url: string; title: string; spaceKey?: string | null };
+export type WebTab = TabSplitFields & {
+  id: string;
+  kind: "web";
+  webId?: string;
+  url: string;
+  title: string;
+  browserSpaceId?: string;
+  spaceKey?: string | null;
+  globalPinned?: boolean;
+};
 export type PortalTab = TabSplitFields & {
   id: string;
   kind: "portal";
@@ -162,8 +171,8 @@ export type DiffTab = TabSplitFields & {
 };
 export type ShellTab = AgentTab | FileTab | WebTab | DiffTab | PortalTab | AiBrowserTab;
 
-/** Side panel sections (Herdr: files / changes; ours adds git, browser, 小羊, and subagent aside). */
-export type PanelId = "files" | "git" | "browser" | "assistant" | "subagent";
+/** Side panel sections (Herdr: files / changes; ours adds git, 小羊, and subagent aside). */
+export type PanelId = "files" | "git" | "assistant" | "subagent";
 
 export interface SubagentAside {
   agentKey: string;
@@ -306,7 +315,9 @@ export function tabToPaneContent(tab: ShellTab): PaneContent {
     webId: tab.webId ?? tab.id,
     url: tab.url,
     title: tab.title,
+    ...(tab.browserSpaceId ? { browserSpaceId: tab.browserSpaceId } : {}),
     ...(tab.spaceKey !== undefined ? { spaceKey: tab.spaceKey } : {}),
+    ...(tab.globalPinned ? { globalPinned: true } : {}),
   };
 }
 
@@ -413,9 +424,16 @@ export function visibleTabsForSpace(
       return t.docSpaceName === selName;
     }
     const leaves = tabLeaves(t);
-    // Only tabs made solely of globally pinned AI browser panes appear across every workspace;
+    // Only tabs made solely of globally pinned browser panes appear across every workspace;
     // once split with a workspace-scoped agent/file pane, the tab stays scoped to that workspace.
-    if (leaves.length > 0 && leaves.every((l) => l.content.kind === "ai-browser" && Boolean(l.content.globalPinned))) {
+    if (
+      leaves.length > 0 &&
+      leaves.every(
+        (l) =>
+          (l.content.kind === "ai-browser" || l.content.kind === "web") &&
+          Boolean(l.content.globalPinned),
+      )
+    ) {
       return true;
     }
     return leaves.some((l) => {
@@ -595,13 +613,13 @@ function normalizePersistedShellState(rawInput: unknown): PersistedShellState | 
     }
   }
   const panel =
-    raw.panel === "files" || raw.panel === "git" || raw.panel === "browser" || raw.panel === "assistant"
+    raw.panel === "files" || raw.panel === "git" || raw.panel === "assistant"
       ? raw.panel
       : null;
   const panelBySpace: Record<string, PanelId | null> = {};
   if (raw.panelBySpace && typeof raw.panelBySpace === "object" && !Array.isArray(raw.panelBySpace)) {
     for (const [k, v] of Object.entries(raw.panelBySpace)) {
-      if (v === null || v === "files" || v === "git" || v === "browser" || v === "assistant") {
+      if (v === null || v === "files" || v === "git" || v === "assistant") {
         panelBySpace[k] = v;
       }
     }
@@ -905,7 +923,9 @@ export function contentToStandaloneTab(content: PaneContent, id: string, primary
     ...(content.webId && content.webId !== id ? { webId: content.webId } : {}),
     url: content.url,
     title: content.title,
+    ...(content.browserSpaceId ? { browserSpaceId: content.browserSpaceId } : {}),
     ...(content.spaceKey !== undefined ? { spaceKey: content.spaceKey } : {}),
+    ...(content.globalPinned ? { globalPinned: true } : {}),
     ...paneField,
   };
 }
@@ -1570,7 +1590,7 @@ function isMovablePaneKind(kind: PaneContent["kind"]): boolean {
 function updateMovableLeavesSpaceKey(node: SplitNode, targetSpaceKey: string | null): SplitNode {
   if (node.type === "leaf") {
     if (!isMovablePaneKind(node.content.kind)) return node;
-    if (node.content.kind === "ai-browser") {
+    if (node.content.kind === "ai-browser" || node.content.kind === "web") {
       return {
         ...node,
         content: {
@@ -1614,7 +1634,7 @@ export function moveTabToSpace(tabId: string, targetSpaceKey: string | null): vo
         ...rest
       } = t;
       let updated: ShellTab =
-        rest.kind === "ai-browser"
+        rest.kind === "ai-browser" || rest.kind === "web"
           ? { ...rest, spaceKey: targetSpaceKey, globalPinned: targetSpaceKey === null }
           : rest.kind !== "agent"
             ? ({ ...rest, spaceKey: targetSpaceKey } as ShellTab)
@@ -1668,13 +1688,20 @@ export function moveTabToSpace(tabId: string, targetSpaceKey: string | null): vo
   });
 }
 
-export function openWebTab(url: string, title?: string, opts?: { spaceKey?: string | null; insertBeforeId?: string }): void {
+export function openWebTab(url: string, title?: string, opts?: { spaceKey?: string | null; insertBeforeId?: string; browserSpaceId?: string }): void {
   const s = shellStore.get();
   const lookup = makeLiveAgentLookup();
   const spacesMap = liveStore.get().spaces;
   const id = `w:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
   const spaceKey = opts?.spaceKey !== undefined ? opts.spaceKey : s.selectedSpace;
-  const nextTab: WebTab = { id, kind: "web", url, title: title || url || "新网页", ...(spaceKey ? { spaceKey } : {}) };
+  const nextTab: WebTab = {
+    id,
+    kind: "web",
+    url,
+    title: title || url || "新网页",
+    ...(opts?.browserSpaceId ? { browserSpaceId: opts.browserSpaceId } : {}),
+    ...(spaceKey ? { spaceKey } : {}),
+  };
   let tabs = [...s.tabs, nextTab];
   if (opts?.insertBeforeId) {
     const idx = s.tabs.findIndex((t) => t.id === opts.insertBeforeId);
@@ -1688,7 +1715,123 @@ export function openWebTab(url: string, title?: string, opts?: { spaceKey?: stri
   });
 }
 
-export function updateWebTab(id: string, patch: Partial<Pick<WebTab, "url" | "title">>): void {
+/**
+ * Opens or focuses a local native 60fps WebView browser space as a movable, splittable
+ * workspace Tab (exact parity with `openAiBrowserTab`).
+ */
+export function openNativeBrowserSpaceTab(
+  browserSpaceId: string,
+  url: string,
+  title: string,
+  opts?: { webId?: string; spaceKey?: string | null; splitBesideActive?: boolean },
+): void {
+  const s = shellStore.get();
+  const lookup = makeLiveAgentLookup();
+  const spacesMap = liveStore.get().spaces;
+  const scope = opts?.spaceKey !== undefined ? opts.spaceKey : s.selectedSpace;
+  const resolvedWebId = opts?.webId || `ws-${browserSpaceId}`;
+  const content: PaneContent = {
+    kind: "web",
+    webId: resolvedWebId,
+    browserSpaceId,
+    url: url || "about:blank",
+    title: title || "浏览器",
+    spaceKey: scope ?? null,
+  };
+
+  if (opts?.splitBesideActive) {
+    const activeId =
+      activeTabIdForSpace(
+        { tabs: s.tabs, active: s.active, selectedSpace: scope, activeBySpace: s.activeBySpace },
+        lookup,
+        spacesMap,
+      ) ?? s.active;
+    const activeTab = activeId ? s.tabs.find((t) => t.id === activeId) : undefined;
+    if (activeTab) {
+      const existingInActive = tabLeaves(activeTab).find(
+        (l) => l.content.kind === "web" && l.content.browserSpaceId === browserSpaceId,
+      );
+      if (existingInActive) {
+        set(
+          focusTabAndLeaf(
+            s,
+            activeTab,
+            existingInActive.id,
+            scope,
+            lookup,
+            spacesMap,
+            (c) =>
+              c.kind === "web"
+                ? { ...c, title: title || c.title, url: url || c.url, webId: resolvedWebId }
+                : c,
+            { capturePeek: true },
+          ),
+        );
+        return;
+      }
+      splitTabPane(activeTab.id, null, "right", content);
+      return;
+    }
+  }
+
+  let hit: { tab: ShellTab; leaf: SplitLeafNode } | null = null;
+  for (const tab of s.tabs) {
+    const tabVisibleInScope =
+      scope === null || visibleTabsForSpace([tab], scope, lookup, spacesMap).length > 0;
+    for (const leaf of tabLeaves(tab)) {
+      const c = leaf.content;
+      if (c.kind !== "web" || c.browserSpaceId !== browserSpaceId) continue;
+      const leafVisibleInScope =
+        scope === null ||
+        Boolean(c.globalPinned) ||
+        (c.spaceKey ?? null) === scope ||
+        tabVisibleInScope;
+      if (leafVisibleInScope) {
+        hit = { tab, leaf };
+        break;
+      }
+    }
+    if (hit) break;
+  }
+
+  if (hit) {
+    set(
+      focusTabAndLeaf(
+        s,
+        hit.tab,
+        hit.leaf.id,
+        scope,
+        lookup,
+        spacesMap,
+        (c) =>
+          c.kind === "web"
+            ? { ...c, title: title || c.title, url: url || c.url, webId: resolvedWebId }
+            : c,
+        { capturePeek: true },
+      ),
+    );
+    return;
+  }
+
+  const baseId = scope ? `websp:${browserSpaceId}@${scope}` : `websp:${browserSpaceId}`;
+  const existingIds = new Set(s.tabs.map((t) => t.id));
+  const id = existingIds.has(baseId) ? `${baseId}:${makeSplitId("p")}` : baseId;
+  const tab: WebTab = {
+    id,
+    kind: "web",
+    webId: resolvedWebId,
+    browserSpaceId,
+    url: url || "about:blank",
+    title: title || "浏览器",
+    spaceKey: scope ?? null,
+  };
+  set({
+    tabs: [...s.tabs, tab],
+    ...activationTransition(s, id, scope, lookup, spacesMap, { capturePeek: true }),
+  });
+}
+
+export function updateWebTab(id: string, patch: Partial<Pick<WebTab, "url" | "title" | "webId">>): void {
   const s = shellStore.get();
   const tab = s.tabs.find((t) => t.id === id);
   if (!tab) return;
@@ -1698,7 +1841,7 @@ export function updateWebTab(id: string, patch: Partial<Pick<WebTab, "url" | "ti
   updateWebPane(id, webLeaf.id, patch);
 }
 
-export function updateWebPane(tabId: string, paneId: string, patch: Partial<{ url: string; title: string }>): void {
+export function updateWebPane(tabId: string, paneId: string, patch: Partial<{ url: string; title: string; webId: string }>): void {
   set((s) => ({
     ...s,
     tabs: s.tabs.map((t) => {
@@ -2819,7 +2962,9 @@ export function stableSplitLeafKeys(leaves: readonly SplitLeafNode[]): string[] 
       c.kind === "agent"
         ? `agent:${c.agentKey}`
         : c.kind === "web"
-          ? `web:${c.webId}`
+          ? c.browserSpaceId
+            ? `websp:${c.browserSpaceId}`
+            : `web:${c.webId}`
           : c.kind === "portal"
             ? `portal:${c.agentKey}`
             : c.kind === "ai-browser"

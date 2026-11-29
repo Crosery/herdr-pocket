@@ -138,7 +138,7 @@ export const SHORTCUTS: Shortcut[] = [
   { id: "toggleSidebar", category: "panel", label: "显示或隐藏侧栏", keys: ["Mod", "B"] },
   { id: "togglePanel", category: "panel", label: "显示或隐藏文件面板", keys: ["Mod", "J"] },
   { id: "toggleGit", category: "panel", label: "显示或隐藏 Git 管理", keys: ["Mod", "Shift", "G"] },
-  { id: "toggleBrowser", category: "panel", label: "显示或隐藏内置浏览器", keys: ["Mod", "Alt", "B"] },
+  { id: "toggleBrowser", category: "panel", label: "打开或关闭浏览器空间总览", keys: ["Mod", "Alt", "B"] },
   { id: "assistant", category: "panel", label: "打开小羊", keys: ["Mod", "Shift", "A"] },
 
   // Agent 与对话

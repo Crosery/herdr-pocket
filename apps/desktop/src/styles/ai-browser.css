@@ -89,16 +89,18 @@
   min-width: 0;
 }
 
+.aib-url-input.has-engine,
 .aib-url-input.has-ephemeral {
-  padding-right: 78px !important;
+  padding-right: 98px !important;
 }
 
 .aib-url-input.has-fps {
   padding-right: 60px !important;
 }
 
+.aib-url-input.has-engine.has-fps,
 .aib-url-input.has-ephemeral.has-fps {
-  padding-right: 132px !important;
+  padding-right: 156px !important;
 }
 
 .aib-url-trail {
@@ -108,6 +110,28 @@
   align-items: center;
   gap: 4px;
   pointer-events: none;
+}
+
+.aib-engine-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.aib-engine-pill.is-remote {
+  background: var(--sky-soft);
+  color: var(--sky-text);
+}
+
+.aib-engine-pill.is-ai {
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .aib-ephemeral-pill {

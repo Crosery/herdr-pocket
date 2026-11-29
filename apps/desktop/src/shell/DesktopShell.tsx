@@ -60,7 +60,7 @@ import { SettingsFrame } from "../views/settings/SettingsFrame";
 import { openInteractiveTutorialReplay } from "../components/TutorialSandboxStage";
 import { useClientConfig, clientConfigStore } from "../lib/config";
 import { overlayStore, useToast } from "../components/PocketUI";
-import { installBrowserAiBridgeListeners } from "../lib/browserSpaces";
+import { browserSpacesStore, installBrowserAiBridgeListeners } from "../lib/browserSpaces";
 import { portalStore, subscribeHostPortals } from "../lib/portalClient";
 import { isH5Web, isTauri } from "../lib/bridge";
 import { refreshH5Bundle } from "../lib/pwa";
@@ -91,6 +91,7 @@ import {
   focusPaneDirection,
   openAgentTab,
   openAiBrowserTab,
+  openNativeBrowserSpaceTab,
   openRecoveryModal,
   openSettingsFrame,
   openWebTab,
@@ -217,8 +218,14 @@ export function DesktopShell({
   useEffect(
     () =>
       installBrowserAiBridgeListeners(() => {
-        // Native Tauri WebView bridge commands belong to the local native WebPane panel.
-        showPanel("browser");
+        // Open the native WebView browser space directly as a full-width topbar Tab (never the removed right drawer).
+        const st = browserSpacesStore.get();
+        const activeSp = st.spaces.find((sp) => sp.id === st.activeSpaceId) ?? st.spaces[0];
+        if (!activeSp) return;
+        const activePg = activeSp.tabs.find((t) => t.id === activeSp.activeTabId) ?? activeSp.tabs[0];
+        openNativeBrowserSpaceTab(activeSp.id, activePg?.url || "about:blank", activeSp.name, {
+          webId: activePg?.id,
+        });
       }),
     [],
   );
@@ -958,8 +965,7 @@ export function DesktopShell({
       },
       { id: "panel-files", group: "面板", label: "显示或隐藏文件", keys: ["Mod", "J"], icon: FolderTree, terms: "files", run: () => togglePanel("files") },
       { id: "panel-git", group: "面板", label: "显示或隐藏 Git 管理", keys: ["Mod", "Shift", "G"], icon: GitBranch, terms: "git diff commit branch", run: () => togglePanel("git") },
-      { id: "panel-browser", group: "面板", label: "显示或隐藏原生浏览器", keys: ["Mod", "Alt", "B"], icon: Globe, terms: "browser web webview 浏览器 网页", run: () => togglePanel("browser") },
-      { id: "ai-browser-hub", group: "面板", label: "打开或关闭 AI 浏览器空间总览", icon: LayoutGrid, terms: "ai browser spaces hub 浏览器空间", run: () => toggleBrowserHub() },
+      { id: "ai-browser-hub", group: "面板", label: "打开或关闭浏览器空间总览", keys: ["Mod", "Alt", "B"], icon: LayoutGrid, terms: "browser web webview ai spaces hub 浏览器 网页 空间", run: () => toggleBrowserHub() },
       { id: "panel-assistant", group: "面板", label: "和小羊说话", keys: ["Mod", "Shift", "A"], icon: Sparkles, terms: "assistant 助理", run: () => togglePanel("assistant") },
       { id: "sidebar", group: "面板", label: collapsed ? "展开侧栏" : "收起侧栏", keys: ["Mod", "B"], icon: PanelLeft, run: onToggleSidebar },
       { id: "shortcut-help", group: "应用", label: "快捷键指南与帮助", keys: ["Mod", "/"], icon: Keyboard, terms: "shortcut help keymap 快捷键", run: () => setHelpOpen(true) },
@@ -1258,7 +1264,7 @@ export function DesktopShell({
           break;
         }
         case "toggleBrowser":
-          togglePanel("browser");
+          toggleBrowserHub();
           break;
         case "togglePaneMode":
           toggleFocusedAgentMode();

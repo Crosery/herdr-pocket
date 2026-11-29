@@ -25,6 +25,7 @@
 }
 
 .hp-drop-thumb {
+  position: relative;
   display: grid;
   place-items: center;
   width: 64px;
@@ -35,6 +36,20 @@
   background: var(--surface);
   cursor: zoom-in;
   overflow: hidden;
+}
+
+.hp-drop-index {
+  position: absolute;
+  left: 4px;
+  bottom: 4px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(24, 18, 32, 0.72);
+  color: #fff;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 13px;
+  pointer-events: none;
 }
 
 .hp-drop-thumb img,

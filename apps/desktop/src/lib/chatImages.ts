@@ -1,31 +1,573 @@
-const INLINE_IMAGE_LIMIT = 6;
+const INLINE_IMAGE_LIMIT = 24;
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|avif|svg)$/i;
 const MD_IMAGE_RE = /!\[[^\]]*\]\(([^)\s]+)\)/g;
-const PATH_IMAGE_RE = /(?:^|[\s"'`(<@])((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z0-9._-]+\/)[^\s"'`<>|(){}[\]]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg))(?=[?#\s"'`<>|(){}[\]),.;:]|$)/gi;
+const PATH_IMAGE_RE =
+  /(?:^|[\s"'`(<@])((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\|[a-zA-Z0-9._-]+\/)[^\s"'`<>|(){}[\]]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg))(?=[?#\s"'`<>|(){}[\]),.;:]|$)/gi;
+const QUOTED_IMAGE_RE =
+  /["']((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)[^"'\r\n<>|;`]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg))["']/gi;
+const STANDALONE_SPACED_PATH_RE =
+  /^(?:file:\/\/)?(?:~\/|\/[^\s/]+\/|[A-Za-z]:\\)[^\r\n|;&<>`]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg)$/i;
+const IMAGE_PREFIX_TAG_RE = /^(?:\[(?:Image|图片|File|Attachment)\s*#?\d*(?:,\s*\d+\s*[x×]\s*\d+)?\]\s*)+/i;
+export const ATTACHMENT_PLACEHOLDER_RE = /\[(图片|文件) #(\d+)\]/g;
+
+export interface MessageTextSegment {
+  kind: "text";
+  text: string;
+}
+
+export interface MessageImagesSegment {
+  kind: "images";
+  targets: string[];
+  /** True when these targets replaced standalone image-path line(s) rather than trailing a prose line. */
+  replacedLine?: boolean;
+}
+
+export type MessageImageSegment = MessageTextSegment | MessageImagesSegment;
+
+export interface ParsedMessageImageSegments {
+  segments: MessageImageSegment[];
+  targets: string[];
+  hasInlineImages: boolean;
+}
+
+export interface AttachmentPlacementEntry {
+  placeholder?: string;
+  path: string;
+}
+
+export interface OutgoingAttachmentLike {
+  id: string;
+  name: string;
+  kind: string;
+  previewUrl?: string;
+  placeholder?: string;
+  hostRef?: string;
+}
+
+export type OutgoingVisualItem =
+  | { kind: "preview"; id: string; url: string; name: string }
+  | { kind: "path"; target: string };
+
+export type OutgoingDisplaySegment =
+  | { kind: "text"; text: string }
+  | { kind: "images"; items: OutgoingVisualItem[]; replacedLine?: boolean };
+
+export interface ParsedOutgoingDisplay {
+  segments: OutgoingDisplaySegment[];
+  hasInlineImages: boolean;
+  consumedAttachmentIds: Set<string>;
+  consumedPaths: Set<string>;
+}
+
+function cleanImageTarget(raw: string): string | null {
+  const unescaped = raw.trim().replace(/\\ /g, " ");
+  const cleaned = unescaped
+    .replace(/^["'`<(@]+|["'`>),.;:]+$/g, "")
+    .replace(/[?#].*$/, "");
+  if (!cleaned || /^https?:\/\//i.test(cleaned) || cleaned.startsWith("//")) return null;
+  if (!IMAGE_EXT_RE.test(cleaned)) return null;
+  return cleaned;
+}
+
+function unescapeShellSpaces(raw: string): string {
+  return raw.replace(/\\([ ()[\]'"])/g, "$1");
+}
+
+function extractOrderedMatchesFromLine(line: string): Array<{ index: number; end: number; target: string }> {
+  const hits: Array<{ index: number; end: number; target: string }> = [];
+
+  for (const m of line.matchAll(MD_IMAGE_RE)) {
+    const target = m[1] ? cleanImageTarget(m[1]) : null;
+    if (target && m.index !== undefined) {
+      hits.push({ index: m.index, end: m.index + m[0].length, target });
+    }
+  }
+
+  for (const m of line.matchAll(QUOTED_IMAGE_RE)) {
+    const raw = m[1];
+    const target = raw ? cleanImageTarget(raw) : null;
+    if (target && m.index !== undefined) {
+      hits.push({ index: m.index, end: m.index + m[0].length, target });
+    }
+  }
+
+  // Handle shell-escaped paths with spaces (e.g. `/Users/me/Screen\ Shot.png`)
+  const escapedPathRe =
+    /(?:^|[\s"'`(<@])((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)(?:\\ |[^\s"'`<>|(){}[\]])+\.(?:png|jpe?g|gif|webp|bmp|avif|svg))(?=[?#\s"'`<>|(){}[\]),.;:]|$)/gi;
+  for (const m of line.matchAll(escapedPathRe)) {
+    const raw = m[1];
+    if (!raw || !raw.includes("\\ ")) continue;
+    const target = cleanImageTarget(unescapeShellSpaces(raw));
+    if (target && m.index !== undefined) {
+      const start = m.index + m[0].indexOf(raw);
+      hits.push({ index: start, end: start + raw.length, target });
+    }
+  }
+
+  for (const m of line.matchAll(PATH_IMAGE_RE)) {
+    const raw = m[1];
+    const target = raw ? cleanImageTarget(raw) : null;
+    if (raw && target && m.index !== undefined) {
+      const start = m.index + m[0].indexOf(raw);
+      hits.push({ index: start, end: start + raw.length, target });
+    }
+  }
+
+  hits.sort((a, b) => a.index - b.index || b.end - a.end);
+
+  // Drop overlapping matches (keep earlier / wider span, e.g. markdown or quoted over inner bare path)
+  const nonOverlapping: Array<{ index: number; end: number; target: string }> = [];
+  let cursor = -1;
+  for (const h of hits) {
+    if (h.index < cursor) continue;
+    nonOverlapping.push(h);
+    cursor = h.end;
+  }
+  return nonOverlapping;
+}
+
+/**
+ * Inspects a single line and determines whether it is a standalone image line
+ * (containing only image path(s) / markdown image(s) / optional `[Image #n]` prefix)
+ * or a prose line that references image path(s) inline.
+ */
+function inspectLineImages(line: string): { targets: string[]; standalone: boolean } {
+  const trimmed = line.trim();
+  if (!trimmed) return { targets: [], standalone: false };
+
+  const withoutPrefix = trimmed.replace(IMAGE_PREFIX_TAG_RE, "").trim();
+  const unwrapped = withoutPrefix
+    .replace(/^@/, "")
+    .replace(/^["'`<]+|["'`>]+$/g, "")
+    .trim();
+
+  // Whole-line local image path (including unquoted macOS screenshot names containing spaces).
+  if (
+    STANDALONE_SPACED_PATH_RE.test(unwrapped) &&
+    !/^https?:\/\//i.test(unwrapped) &&
+    !unwrapped.startsWith("//")
+  ) {
+    const target = cleanImageTarget(unescapeShellSpaces(unwrapped));
+    if (target) {
+      // Ensure this isn't actually two space-separated image paths glued together.
+      const multiHits = extractOrderedMatchesFromLine(withoutPrefix);
+      if (multiHits.length > 1) {
+        const residual = stripMatchedSpans(withoutPrefix, multiHits);
+        if (!residual) {
+          return { targets: multiHits.map((h) => h.target), standalone: true };
+        }
+      }
+      return { targets: [target], standalone: true };
+    }
+  }
+
+  const hits = extractOrderedMatchesFromLine(line);
+  if (hits.length === 0) return { targets: [], standalone: false };
+
+  const residual = stripMatchedSpans(withoutPrefix, extractOrderedMatchesFromLine(withoutPrefix));
+  return {
+    targets: hits.map((h) => h.target),
+    standalone: residual.length === 0,
+  };
+}
+
+function stripMatchedSpans(text: string, spans: Array<{ index: number; end: number }>): string {
+  let out = "";
+  let pos = 0;
+  for (const s of spans) {
+    if (s.index > pos) out += text.slice(pos, s.index);
+    pos = Math.max(pos, s.end);
+  }
+  if (pos < text.length) out += text.slice(pos);
+  return out
+    .replace(/^[\s,.;:()[\]<>@"'`-]+|[\s,.;:()[\]<>@"'`-]+$/g, "")
+    .trim();
+}
 
 export function extractImageTargets(sources: Array<string | undefined>): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
-  const add = (raw: string) => {
-    const cleaned = raw
-      .trim()
-      .replace(/^["'`<(@]+|["'`>),.;:]+$/g, "")
-      .replace(/[?#].*$/, "");
-    if (!cleaned || /^https?:\/\//i.test(cleaned) || cleaned.startsWith("//")) return;
-    if (!/\.(png|jpe?g|gif|webp|bmp|avif|svg)$/i.test(cleaned)) return;
-    if (seen.has(cleaned)) return;
-    seen.add(cleaned);
-    out.push(cleaned);
+  const add = (target: string) => {
+    if (seen.has(target) || out.length >= INLINE_IMAGE_LIMIT) return;
+    seen.add(target);
+    out.push(target);
   };
   for (const src of sources) {
     if (!src) continue;
-    for (const m of src.matchAll(MD_IMAGE_RE)) {
-      if (m[1]) add(m[1]);
-      if (out.length >= INLINE_IMAGE_LIMIT) return out;
-    }
-    for (const m of src.matchAll(PATH_IMAGE_RE)) {
-      if (m[1]) add(m[1]);
-      if (out.length >= INLINE_IMAGE_LIMIT) return out;
+    const lines = src.replace(/\r\n?/g, "\n").split("\n");
+    for (const line of lines) {
+      const { targets } = inspectLineImages(line);
+      for (const t of targets) {
+        add(t);
+        if (out.length >= INLINE_IMAGE_LIMIT) return out;
+      }
     }
   }
   return out;
+}
+
+/**
+ * Splits a message into ordered `text` and `images` segments so every local image
+ * appears at the exact position of its absolute path / markdown image reference.
+ * Consecutive standalone image-path lines are grouped into a single inline strip.
+ */
+export function parseMessageImageSegments(
+  rawText: string,
+  opts: { respectCodeFences?: boolean; limit?: number } = {},
+): ParsedMessageImageSegments {
+  if (!rawText) return { segments: [], targets: [], hasInlineImages: false };
+  const limit = opts.limit ?? INLINE_IMAGE_LIMIT;
+  const respectCodeFences = Boolean(opts.respectCodeFences);
+  const lines = rawText.replace(/\r\n?/g, "\n").split("\n");
+
+  const segments: MessageImageSegment[] = [];
+  const allTargets: string[] = [];
+  const seenAll = new Set<string>();
+  let textBuf: string[] = [];
+  let inFence = false;
+  let fenceChar = "";
+
+  const flushText = () => {
+    if (!textBuf.length) return;
+    // Trim leading/trailing empty boundary lines around inserted image strips,
+    // while keeping intentional inner blank lines intact.
+    let start = 0;
+    let end = textBuf.length;
+    while (start < end && !textBuf[start]!.trim()) start += 1;
+    while (end > start && !textBuf[end - 1]!.trim()) end -= 1;
+    if (start < end) {
+      const joined = textBuf.slice(start, end).join("\n");
+      const prev = segments[segments.length - 1];
+      if (prev?.kind === "text") {
+        prev.text = `${prev.text}\n${joined}`;
+      } else {
+        segments.push({ kind: "text", text: joined });
+      }
+    }
+    textBuf = [];
+  };
+
+  const pushImages = (targets: string[], replacedLine: boolean) => {
+    const fresh: string[] = [];
+    for (const t of targets) {
+      if (allTargets.length >= limit) break;
+      if (!seenAll.has(t)) {
+        seenAll.add(t);
+        allTargets.push(t);
+        fresh.push(t);
+      }
+    }
+    if (!fresh.length) return;
+    const prev = segments[segments.length - 1];
+    if (prev?.kind === "images" && Boolean(prev.replacedLine) === replacedLine) {
+      prev.targets.push(...fresh);
+    } else {
+      segments.push({ kind: "images", targets: fresh, replacedLine });
+    }
+  };
+
+  for (const line of lines) {
+    if (respectCodeFences) {
+      const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
+      if (fenceMatch) {
+        const ch = fenceMatch[1]![0]!;
+        if (!inFence) {
+          inFence = true;
+          fenceChar = ch;
+        } else if (ch === fenceChar) {
+          inFence = false;
+          fenceChar = "";
+        }
+        textBuf.push(line);
+        continue;
+      }
+      if (inFence) {
+        textBuf.push(line);
+        continue;
+      }
+    }
+
+    const { targets, standalone } = inspectLineImages(line);
+    if (targets.length === 0) {
+      textBuf.push(line);
+      continue;
+    }
+
+    if (standalone) {
+      // Only replace standalone line if we still have room under the cap; otherwise leave text untouched.
+      const hasRoom = targets.some((t) => !seenAll.has(t) && allTargets.length < limit);
+      if (hasRoom) {
+        flushText();
+        pushImages(targets, true);
+      } else if (targets.every((t) => seenAll.has(t))) {
+        // Duplicate of an already-emitted image on a standalone line: keep order without double-showing path.
+        flushText();
+      } else {
+        textBuf.push(line);
+      }
+    } else {
+      textBuf.push(line);
+      flushText();
+      pushImages(targets, false);
+    }
+  }
+
+  flushText();
+  return {
+    segments,
+    targets: allTargets,
+    hasInlineImages: allTargets.length > 0,
+  };
+}
+
+export function formatAttachmentPlaceholder(kind: string, index: number): string {
+  return `[${kind === "image" ? "图片" : "文件"} #${index}]`;
+}
+
+export function extractAttachmentPlaceholderNumber(placeholder?: string): number | null {
+  if (!placeholder) return null;
+  const m = /^\[(?:图片|文件) #(\d+)\]$/.exec(placeholder.trim());
+  if (!m?.[1]) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+export function nextAttachmentPlaceholderIndex(
+  existingPlaceholders: ReadonlyArray<string | undefined>,
+  text: string,
+): number {
+  let max = 0;
+  for (const p of existingPlaceholders) {
+    const n = extractAttachmentPlaceholderNumber(p);
+    if (n !== null && n > max) max = n;
+  }
+  for (const m of text.matchAll(ATTACHMENT_PLACEHOLDER_RE)) {
+    const n = Number(m[2]);
+    if (Number.isFinite(n) && n > max) max = n;
+  }
+  return max + 1;
+}
+
+/**
+ * Inserts one or more attachment placeholders (`[图片 #1]`, `[文件 #2]`) on clean line(s)
+ * at `[selectionStart, selectionEnd]` and returns the updated text and next caret offset.
+ */
+export function insertAttachmentPlaceholders(
+  text: string,
+  selectionStart: number,
+  selectionEnd: number,
+  placeholders: readonly string[],
+): { text: string; caret: number } {
+  if (!placeholders.length) return { text, caret: selectionEnd };
+  const start = Math.max(0, Math.min(text.length, selectionStart));
+  const end = Math.max(start, Math.min(text.length, selectionEnd));
+  const before = text.slice(0, start);
+  const after = text.slice(end);
+  const block = placeholders.join("\n");
+  const lead = before.length > 0 && !before.endsWith("\n") ? "\n" : "";
+  const trail = after.length === 0 ? "\n" : after.startsWith("\n") ? "" : "\n";
+  const inserted = `${lead}${block}${trail}`;
+  const nextText = `${before}${inserted}${after}`;
+  const caret = before.length + lead.length + block.length + (after.length === 0 ? trail.length : 0);
+  return { text: nextText, caret };
+}
+
+/** Removes a specific attachment placeholder token from composer text without leaving orphan blank lines. */
+export function removeAttachmentPlaceholder(text: string, placeholder?: string): string {
+  if (!placeholder || !text.includes(placeholder)) return text;
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const out: string[] = [];
+  for (const line of lines) {
+    if (line.trim() === placeholder) {
+      continue;
+    }
+    if (line.includes(placeholder)) {
+      const cleaned = line
+        .split(placeholder)
+        .join("")
+        .replace(/[ \t]{2,}/g, " ")
+        .trimEnd();
+      if (cleaned.trim()) out.push(cleaned);
+    } else {
+      out.push(line);
+    }
+  }
+  return out.join("\n").replace(/\n{3,}/g, "\n\n").replace(/^\n+|\n+$/g, (m) => (m.length > 1 ? "\n" : ""));
+}
+
+/** Strips composer inline attachment placeholders (`[图片 #n]`, `[文件 #n]`) for message reconciliation. */
+export function stripAttachmentPlaceholders(text: string): string {
+  if (!text) return "";
+  const out: string[] = [];
+  for (const line of text.replace(/\r\n?/g, "\n").split("\n")) {
+    const stripped = line.replace(ATTACHMENT_PLACEHOLDER_RE, "").replace(/[ \t]{2,}/g, " ").trimEnd();
+    if (stripped !== line && !stripped.trim()) continue;
+    out.push(stripped);
+  }
+  return out.join("\n").trim();
+}
+
+/**
+ * Replaces inline attachment placeholders (`[图片 #1]`, `[文件 #2]`) in-place with their
+ * resolved host paths; any attachments whose placeholder is absent or was deleted are
+ * appended at the end on their own lines so no attachment is ever lost.
+ */
+export function composeTextWithAttachments(
+  text: string,
+  entries: ReadonlyArray<AttachmentPlacementEntry>,
+): string {
+  let out = text.replace(/\r\n?/g, "\n");
+  const trailing: string[] = [];
+  for (const entry of entries) {
+    const cleanPath = entry.path.trim();
+    if (!cleanPath) continue;
+    const token = entry.placeholder?.trim();
+    if (token && out.includes(token)) {
+      out = out.split(token).join(cleanPath);
+    } else {
+      trailing.push(cleanPath);
+    }
+  }
+  const trimmed = out.trim();
+  return [trimmed, ...trailing].filter(Boolean).join("\n");
+}
+
+/**
+ * Parses an optimistic outgoing message into ordered `text` and `images` segments so
+ * pasted/dropped images appear inline at their exact placeholder or path positions
+ * immediately upon send, matching the persisted ChatTimeline render with zero layout jump.
+ */
+export function parseOutgoingMessageSegments(
+  rawText: string,
+  attachments: readonly OutgoingAttachmentLike[],
+  uploadedPaths?: readonly string[],
+  placeholders?: ReadonlyArray<string | undefined>,
+): ParsedOutgoingDisplay {
+  const consumedAttachmentIds = new Set<string>();
+  const consumedPaths = new Set<string>();
+  if (!rawText) {
+    return { segments: [], hasInlineImages: false, consumedAttachmentIds, consumedPaths };
+  }
+
+  const byPlaceholder = new Map<
+    string,
+    { att?: OutgoingAttachmentLike; path?: string }
+  >();
+  const count = Math.max(attachments.length, uploadedPaths?.length ?? 0, placeholders?.length ?? 0);
+  for (let i = 0; i < count; i += 1) {
+    const att = attachments[i];
+    const token = (att?.placeholder ?? placeholders?.[i])?.trim();
+    const path = uploadedPaths?.[i]?.trim() || att?.hostRef?.trim();
+    if (token) {
+      byPlaceholder.set(token, { att, path });
+    }
+  }
+
+  const lines = rawText.replace(/\r\n?/g, "\n").split("\n");
+  const segments: OutgoingDisplaySegment[] = [];
+  let textBuf: string[] = [];
+  let hasInlineImages = false;
+
+  const flushText = () => {
+    if (!textBuf.length) return;
+    let start = 0;
+    let end = textBuf.length;
+    while (start < end && !textBuf[start]!.trim()) start += 1;
+    while (end > start && !textBuf[end - 1]!.trim()) end -= 1;
+    if (start < end) {
+      const joined = textBuf.slice(start, end).join("\n");
+      const prev = segments[segments.length - 1];
+      if (prev?.kind === "text") prev.text = `${prev.text}\n${joined}`;
+      else segments.push({ kind: "text", text: joined });
+    }
+    textBuf = [];
+  };
+
+  const pushItems = (items: OutgoingVisualItem[], replacedLine: boolean) => {
+    if (!items.length) return;
+    hasInlineImages = true;
+    const prev = segments[segments.length - 1];
+    if (prev?.kind === "images" && Boolean(prev.replacedLine) === replacedLine) {
+      prev.items.push(...items);
+    } else {
+      segments.push({ kind: "images", items: [...items], replacedLine });
+    }
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const exactPlaceholder = byPlaceholder.get(trimmed);
+    if (exactPlaceholder) {
+      const { att, path } = exactPlaceholder;
+      const isImg = att ? att.kind === "image" : Boolean(path && IMAGE_EXT_RE.test(path));
+      if (isImg) {
+        flushText();
+        if (att?.previewUrl) {
+          consumedAttachmentIds.add(att.id);
+          if (path) consumedPaths.add(path);
+          pushItems([{ kind: "preview", id: att.id, url: att.previewUrl, name: att.name }], true);
+        } else if (path) {
+          if (att) consumedAttachmentIds.add(att.id);
+          consumedPaths.add(path);
+          pushItems([{ kind: "path", target: path }], true);
+        }
+        continue;
+      }
+      // Non-image file placeholder: show clean filename/path in text while waiting for echo.
+      textBuf.push(path || att?.name || trimmed);
+      continue;
+    }
+
+    // Inline placeholder(s) mixed on the same line with prose
+    let lineWithResolved = line;
+    const lineVisuals: OutgoingVisualItem[] = [];
+    for (const [token, entry] of byPlaceholder.entries()) {
+      if (!lineWithResolved.includes(token)) continue;
+      const { att, path } = entry;
+      const isImg = att ? att.kind === "image" : Boolean(path && IMAGE_EXT_RE.test(path));
+      if (isImg) {
+        if (att?.previewUrl) {
+          consumedAttachmentIds.add(att.id);
+          if (path) consumedPaths.add(path);
+          lineVisuals.push({ kind: "preview", id: att.id, url: att.previewUrl, name: att.name });
+        } else if (path) {
+          if (att) consumedAttachmentIds.add(att.id);
+          consumedPaths.add(path);
+          lineVisuals.push({ kind: "path", target: path });
+        }
+        lineWithResolved = lineWithResolved.split(token).join(path || att?.name || "");
+      } else {
+        lineWithResolved = lineWithResolved.split(token).join(path || att?.name || token);
+      }
+    }
+    if (lineVisuals.length > 0) {
+      if (lineWithResolved.trim()) textBuf.push(lineWithResolved.trim());
+      flushText();
+      pushItems(lineVisuals, !lineWithResolved.trim());
+      continue;
+    }
+
+    // Raw local image paths pasted directly into composer text
+    const { targets, standalone } = inspectLineImages(line);
+    if (targets.length > 0) {
+      const items: OutgoingVisualItem[] = targets.map((t) => {
+        consumedPaths.add(t);
+        return { kind: "path", target: t };
+      });
+      if (standalone) {
+        flushText();
+        pushItems(items, true);
+      } else {
+        textBuf.push(line);
+        flushText();
+        pushItems(items, false);
+      }
+      continue;
+    }
+
+    textBuf.push(line);
+  }
+
+  flushText();
+  return { segments, hasInlineImages, consumedAttachmentIds, consumedPaths };
 }

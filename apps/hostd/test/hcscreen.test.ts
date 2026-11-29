@@ -104,6 +104,18 @@ test("paste wraps text with bracketed paste (?2004h) or plain text (?2004l) and 
   } finally {
     screensSlow.stop();
   }
+
+  // Single-line slash commands (/model, /effort, /switch) must NOT be wrapped in bracketed paste
+  // even when ?2004h is enabled, so Claude Code / Ink dispatches them as slash commands.
+  const slash = fakeHc(mkdtempSync(join(tmpdir(), "hc-paste-slash-")), "\x1b[?2004h❯ ");
+  const screensSlash = new HcScreens(slash.bin);
+  try {
+    await screensSlash.paste("t1", "/model claude-opus-5-5[1m]", 120, 40, true);
+    await wait(50);
+    assert.equal(readFileSync(slash.typed, "utf8"), "/model claude-opus-5-5[1m]\r");
+  } finally {
+    screensSlash.stop();
+  }
 });
 
 test("vt Screen treats U+10EEEE as width 1 and Kitty combining diacritics as width 0 without column drift", () => {

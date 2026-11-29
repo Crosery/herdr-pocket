@@ -1739,7 +1739,20 @@ export async function setAgentModelAndThinking(
 
   const plan = buildHarnessSwitchCommands(agent.harness, { modelId, thinkingLevel });
 
+  const clearPromptLine = async () => {
+    // Move to end-of-line (Ctrl+E) and kill back to column 0 (Ctrl+U) so stray TUI residue
+    // such as leaked SGR mouse sequences (`[<35;...`) can never prefix `/model` or `/effort`.
+    if (agent.source === "hc") {
+      await transport.hc.input(agent.localId, "\x05\x15").catch(() => undefined);
+    } else if (transport.herdr) {
+      await transport.herdr.keys(agent.localId, ["ctrl+e", "ctrl+u"]).catch(() => undefined);
+    }
+    await wait(45);
+  };
   const sendLine = async (line: string) => {
+    if (line.startsWith("/")) {
+      await clearPromptLine();
+    }
     if (agent.source === "hc") await transport.hc.send(agent.localId, line, true);
     else if (transport.herdr) await transport.herdr.send(agent.localId, line, true);
   };
