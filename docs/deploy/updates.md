@@ -83,6 +83,44 @@ git push origin main vX.Y.Z
 4. 若本地额外构建并上传公证后的 macOS DMG，需一并更新该版本的 `SHA256SUMS`（覆盖含 `RELEASE-NOTES.md` 在内的全部资产），并用 `gh release view vX.Y.Z` 核对 Release 顶部公告与全部资产是否完整无误。
 5. 已经存在的标签可在 Actions 里手动运行 Release 重新构建（`workflow_dispatch`，填标签），产物和公告都会同步刷新。
 
+## 一键自动发版（Auto Release）
+
+除了本地手工执行 `set-version.mjs` 与打附注标签外，仓库还提供 `.github/workflows/auto-release.yml`（Actions → **Auto Release** → Run workflow），在 `main` 上一键完成：
+
+1. 自动跑完发版前置检查（`relay` / `hostd` / `update` 类型检查与单测、`shellcheck`、`apps/mobile` 类型检查）；
+2. 通过 `scripts/prepare-release.mjs` 计算下一版本号（`patch` / `minor` / `major` / `custom`）；若 `docs/releases/vX.Y.Z.md` 尚未提前写好，则按上一版本以来的提交自动生成包含五段固定标题的中文公告（已手工写好则原样保留）；
+3. 执行 `scripts/set-version.mjs` 同步全仓库版本号，提交并推送附注标签 `vX.Y.Z`；
+4. 直接通过 `workflow_call` 串联 `.github/workflows/release.yml` 完成全平台构建、GitHub Release 发布与 iOS TestFlight 上传（支持勾选 `dry_run` 先预览不推代码不打 tag）。
+
+## iOS 签名与自动 TestFlight
+
+GitHub Release 仍继续发布面向侧载用户的未签名 `.ipa`；配置好以下独立的 `IOS_*` Secrets（与 macOS 公证用的 `APPLE_*` Secrets 完全隔离）后，支持按需一键签名并上传 TestFlight：
+
+- **默认防刷护栏（显式开启才推 TestFlight）**：日常 `git push origin vX.Y.Z` 触发 `release.yml` 时**默认不自动上传 TestFlight**，避免高频迭代连续推包触发 Apple `ITMS-90382` 冷却限流；仅在手动运行 **TestFlight** 工作流，或在 **Auto Release / Release** 中显式勾选 `upload_testflight = true` 时执行 `scripts/ios-sign-and-upload.sh` 签名并上传。
+- **快速补传 / 验签**：可随时手动运行 Actions → **TestFlight**（`.github/workflows/testflight.yml`），默认 `resign-release-ipa` 模式直接下载已有 Release 的未签名 `.ipa` 重签上传（约 1 分钟，无需重编 Xcode），并支持 `dry_run` 先验证证书与描述文件匹配度。
+- **零人工点击分发**：`apps/mobile/app.json` 已声明 `ITSAppUsesNonExemptEncryption: false`，配合 App Store Connect 内部测试组开启「自动分发」，新包处理完成后自动推送到内测设备，无需每次到后台手动填写出口合规。
+
+### CI 用的 iOS Secrets
+
+在 GitHub 仓库 Settings → Secrets and variables → Actions 中配置：
+
+| Secret | 必填 | 说明 |
+|---|---|---|
+| `IOS_DISTRIBUTION_P12_BASE64` | 是 | `Apple Distribution` 证书 `.p12` 的 base64（macOS `base64 -i cert.p12 \| tr -d '\n'`） |
+| `IOS_DISTRIBUTION_P12_PASSWORD` | 是 | `.p12` 导出密码 |
+| `IOS_PROVISIONING_PROFILE_BASE64` | 是 | 绑定对应 Bundle ID 与上述证书的 App Store `.mobileprovision` 的 base64（需含 `beta-reports-active=true`） |
+| `IOS_ASC_API_KEY` | 是 | App Store Connect API `.p8` 私钥内容（原文 PEM 或 base64 均可） |
+| `IOS_ASC_KEY_ID` | 是 | App Store Connect API Key ID |
+| `IOS_ASC_ISSUER_ID` | 是 | App Store Connect Issuer ID（UUID） |
+| `IOS_ASC_KEY_SUBJECT` | 推荐 | 若使用按单 App 隔离的 **Individual API Key**（`ApiKey_<KEY_ID>.p8`），填 `user`；若使用 Team API Key，留空 |
+| `IOS_APP_APPLE_ID` | 可选 | App Store Connect 中该 App 的数字 Apple ID；填写后走 `xcrun altool --upload-package` 并支持等待处理状态 |
+
+### Apple 风控与限流护栏
+
+- **绝不**在每次 `main` 提交或普通 `push tag` 上自动推包；仅在显式运行 `TestFlight` 工作流或 `Auto Release / Release` 手动勾选 `upload_testflight` 时上传，从机制上避开高频刷包限流（`ITMS-90382` / HTTP 429）。
+- 仅使用固定预签 `.p12` + `.mobileprovision` 手动重签，CI 绝不调用 `-allowProvisioningUpdates` 自动创建证书。
+- 仅面向内部测试组（Internal Testing，免 Beta 审核、上限 100 人）自用与团队联调，不对外公开分发，不触碰 Apple 开发者协议红线。
+
 ## Android 签名
 
 本地构建和 CI 用同一把密钥、同一种方式签名：Gradle 的 `-Pandroid.injected.signing.*` 参数。密钥只生成一次，放在仓库外面。

@@ -25,6 +25,27 @@ on:
         description: Channels to build (auto, all, or comma list e.g. desktop,android)
         required: false
         default: auto
+      upload_testflight:
+        description: Explicit opt-in to sign iOS IPA and upload to TestFlight (default false to prevent high-frequency upload throttling)
+        required: false
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      tag:
+        description: Existing tag to build and publish, e.g. v0.2.0
+        required: true
+        type: string
+      channels:
+        description: Channels to build (auto, all, or comma list e.g. desktop,android)
+        required: false
+        type: string
+        default: auto
+      upload_testflight:
+        description: Explicit opt-in to sign iOS IPA and upload to TestFlight (default false to prevent high-frequency upload throttling)
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -269,6 +290,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ipa/Payload" "$GITHUB_WORKSPACE/dist"
           app_src=$(find "$RUNNER_TEMP/HerdrPocket.xcarchive/Products/Applications" -maxdepth 1 -name "*.app" | head -n 1)
           test -n "$app_src"
+          echo "IOS_ARCHIVE_APP_PATH=$app_src" >> "$GITHUB_ENV"
           app_dst="$RUNNER_TEMP/ipa/Payload/$(basename "$app_src")"
           ditto "$app_src" "$app_dst"
           if [ -d "$app_dst/Frameworks" ]; then
@@ -279,6 +301,23 @@ jobs:
           codesign --force --sign - --timestamp=none "$app_dst"
           codesign -dv "$app_dst" 2>&1 | grep -E "^(Identifier|Signature)"
           (cd "$RUNNER_TEMP/ipa" && ditto -c -k --sequesterRsrc --keepParent Payload "$GITHUB_WORKSPACE/dist/herdr-pocket-$VERSION-ios-arm64.ipa")
+      - name: Sign and upload to TestFlight
+        if: inputs.upload_testflight == true || inputs.upload_testflight == 'true'
+        env:
+          IOS_DISTRIBUTION_P12_BASE64: ${{ secrets.IOS_DISTRIBUTION_P12_BASE64 }}
+          IOS_DISTRIBUTION_P12_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_P12_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          IOS_ASC_API_KEY: ${{ secrets.IOS_ASC_API_KEY }}
+          IOS_ASC_KEY_ID: ${{ secrets.IOS_ASC_KEY_ID }}
+          IOS_ASC_ISSUER_ID: ${{ secrets.IOS_ASC_ISSUER_ID }}
+          IOS_ASC_KEY_SUBJECT: ${{ secrets.IOS_ASC_KEY_SUBJECT }}
+          IOS_APP_APPLE_ID: ${{ secrets.IOS_APP_APPLE_ID }}
+        run: |
+          if [ -z "$IOS_DISTRIBUTION_P12_BASE64" ] || [ -z "$IOS_DISTRIBUTION_P12_PASSWORD" ] || [ -z "$IOS_PROVISIONING_PROFILE_BASE64" ] || [ -z "$IOS_ASC_API_KEY" ] || [ -z "$IOS_ASC_KEY_ID" ] || [ -z "$IOS_ASC_ISSUER_ID" ]; then
+            echo "::notice::IOS_* TestFlight secrets not fully configured; skipping TestFlight upload (unsigned sideload IPA still published)."
+            exit 0
+          fi
+          bash scripts/ios-sign-and-upload.sh --app "$IOS_ARCHIVE_APP_PATH" --upload
       - uses: actions/upload-artifact@v7
         with:
           name: ios

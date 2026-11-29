@@ -1,0 +1,136 @@
+# Manual TestFlight signing & upload workflow.
+# - resign-release-ipa (default, ~1 min): downloads an existing GitHub Release's unsigned IPA,
+#   re-signs it with the Apple Distribution certificate + App Store profile, and uploads to TestFlight.
+# - build-from-source (~20 min): archives Herdr Pocket fresh from the chosen tag/ref, signs, and uploads.
+# Never triggers on branch pushes so frequent commits cannot trip Apple TestFlight upload rate limits.
+name: TestFlight
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag or git ref (leave empty for latest published Release)
+        required: false
+        type: string
+        default: ""
+      mode:
+        description: Fast re-sign of existing Release IPA, or full Xcode archive from source
+        required: false
+        type: choice
+        default: resign-release-ipa
+        options:
+          - resign-release-ipa
+          - build-from-source
+      dry_run:
+        description: Sign and verify locally on runner without uploading to App Store Connect
+        required: false
+        type: boolean
+        default: false
+      wait:
+        description: Wait for Apple build processing to finish (requires IOS_APP_APPLE_ID secret)
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: testflight-upload
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    runs-on: macos-26
+    timeout-minutes: 75
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      XCODE_APP: /Applications/Xcode_26.6.app
+    steps:
+      - uses: actions/checkout@v7
+      - name: Resolve target tag
+        id: target
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ]; then
+            tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+          fi
+          test -n "$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "Target: $tag (mode=$MODE)"
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s "$XCODE_APP"
+          xcodebuild -version | tee /dev/stderr | grep -q "^Xcode 26.6"
+      - name: Download unsigned IPA from GitHub Release
+        if: inputs.mode == 'resign-release-ipa'
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-ipa"
+          gh release download "${{ steps.target.outputs.tag }}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "herdr-pocket-*-ios-arm64.ipa" \
+            --dir "$RUNNER_TEMP/release-ipa"
+          ipa=$(find "$RUNNER_TEMP/release-ipa" -maxdepth 1 -name "herdr-pocket-*-ios-arm64.ipa" | head -n 1)
+          test -s "$ipa"
+          echo "TARGET_IPA=$ipa" >> "$GITHUB_ENV"
+          echo "Downloaded release IPA: $(basename "$ipa")"
+      - uses: actions/checkout@v7
+        if: inputs.mode == 'build-from-source'
+        with:
+          ref: ${{ steps.target.outputs.tag }}
+          path: build-src
+      - uses: pnpm/action-setup@v6
+        if: inputs.mode == 'build-from-source'
+      - uses: actions/setup-node@v7
+        if: inputs.mode == 'build-from-source'
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: build-src/apps/mobile/pnpm-lock.yaml
+      - name: Build iOS archive from source
+        if: inputs.mode == 'build-from-source'
+        working-directory: build-src
+        run: |
+          version="${{ steps.target.outputs.version }}"
+          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            node scripts/set-version.mjs "$version"
+          fi
+          cd apps/mobile
+          pnpm install --frozen-lockfile --ignore-workspace
+          pnpm exec expo prebuild --platform ios --no-install
+          node scripts/stage-ios-onnxruntime.mjs
+          cd ios
+          pod install
+          xcodebuild archive -workspace HerdrPocket.xcworkspace -scheme HerdrPocket -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/HerdrPocket.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" -quiet
+          app_src=$(find "$RUNNER_TEMP/HerdrPocket.xcarchive/Products/Applications" -maxdepth 1 -name "*.app" | head -n 1)
+          test -d "$app_src"
+          echo "TARGET_APP=$app_src" >> "$GITHUB_ENV"
+      - name: Sign and upload to TestFlight
+        env:
+          IOS_DISTRIBUTION_P12_BASE64: ${{ secrets.IOS_DISTRIBUTION_P12_BASE64 }}
+          IOS_DISTRIBUTION_P12_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_P12_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          IOS_ASC_API_KEY: ${{ secrets.IOS_ASC_API_KEY }}
+          IOS_ASC_KEY_ID: ${{ secrets.IOS_ASC_KEY_ID }}
+          IOS_ASC_ISSUER_ID: ${{ secrets.IOS_ASC_ISSUER_ID }}
+          IOS_ASC_KEY_SUBJECT: ${{ secrets.IOS_ASC_KEY_SUBJECT }}
+          IOS_APP_APPLE_ID: ${{ secrets.IOS_APP_APPLE_ID }}
+          IOS_TESTFLIGHT_WAIT: ${{ inputs.wait && 'true' || 'false' }}
+          DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+        run: |
+          args=()
+          if [ "${{ inputs.mode }}" = "resign-release-ipa" ]; then
+            args+=(--ipa "$TARGET_IPA")
+          else
+            args+=(--app "$TARGET_APP")
+          fi
+          if [ "$DRY_RUN" != "true" ]; then
+            args+=(--upload)
+          fi
+          bash scripts/ios-sign-and-upload.sh "${args[@]}"
