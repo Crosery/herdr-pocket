@@ -28,6 +28,7 @@ import {
   type AgentUsageReport,
   type ConvEvent,
   type OmpModelRole,
+  type SlashCommandItem,
   type TerminalStreamParams,
 } from "@herdr-pocket/protocol";
 import { loadAssistant, sendToAssistant, useAssistant } from "../lib/assistant";
@@ -65,6 +66,7 @@ import {
   type MobileQuestionEntry,
 } from "../lib/choices";
 import { BUILTIN_SLASH, builtinSlashCommands, extractSlashQuery, matchSlashCommands, mergeSlashCommands, slashCommandIconKind, type SlashIconKind } from "../lib/slashCommands";
+import { getMobilePluginSlashCommands, useExtensions } from "../lib/extensions";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 
 function inferMobileFallbackContextLimit(model?: string, harness?: string, contextTokens = 0): number {
@@ -1385,10 +1387,20 @@ export function Composer({
     staleTime: 30_000,
     retry: false,
   });
+  const installedMobilePlugins = useExtensions((s) => s.installedPlugins);
   const allSlashCommands = useMemo(() => {
     const builtins = builtinSlashCommands(agent.harness, agent.isShell);
-    return mergeSlashCommands(builtins, cmdQ.data?.commands ?? []);
-  }, [agent.harness, agent.isShell, cmdQ.data?.commands]);
+    const extCmds: SlashCommandItem[] = getMobilePluginSlashCommands({
+      ...useExtensions.getState(),
+      installedPlugins: installedMobilePlugins,
+    }).map((c) => ({
+      name: c.name,
+      description: `${c.description}（扩展：${c.pluginNameZh}）`,
+      category: "custom",
+      source: "user",
+    }));
+    return mergeSlashCommands(builtins, [...(cmdQ.data?.commands ?? []), ...extCmds]);
+  }, [agent.harness, agent.isShell, cmdQ.data?.commands, installedMobilePlugins]);
   const slashMatches = useMemo(() => {
     if (slashQuery === null) return [];
     return matchSlashCommands(allSlashCommands, slashQuery);
@@ -2986,6 +2998,11 @@ export function Composer({
                     if (/^\/(?:effort|thinking|reasoning)$/i.test(cmd.name) && effectiveThinkingLevels.length > 0) {
                       setText("");
                       openModelPicker("thinking");
+                      return;
+                    }
+                    const extCmd = getMobilePluginSlashCommands().find((c) => c.name.toLowerCase() === cmd.name.toLowerCase());
+                    if (extCmd) {
+                      setText(extCmd.template);
                       return;
                     }
                     const needsArgs = Boolean(cmd.argHint) || ["/btw", "/add", "/model", "/ask", "/architect", "/add-dir", "/goal"].includes(cmd.name);

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AppState, Image, Pressable, ScrollView, useWindowDimensions, View } from "react-native";
+import { AppState, Image, Modal, Pressable, ScrollView, useWindowDimensions, View } from "react-native";
 import { Text } from "react-native-paper";
 import { router, type Href } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -13,6 +13,7 @@ import { PocketDialog, PocketProgress, PocketSpinner } from "../../components/po
 import { HostToolsSheet } from "../../components/HostToolsSheet";
 import { Bow, Mascot } from "../../components/Mascot";
 import { useLive, useSettings, type ThemeMode } from "../../lib/store";
+import { getActiveMobileThemePack, getAvailableMobileThemes, useExtensions } from "../../lib/extensions";
 import { signOut } from "../../lib/session";
 import { isMockServer } from "../../lib/mock";
 import { loadAssistant, setAssistantConfirm, useAssistant } from "../../lib/assistant";
@@ -95,7 +96,7 @@ export default function SettingsScreen() {
           }}
         >
           <LinearGradient
-            colors={p.dark ? ["#4A2B3A", "#352C4A"] : ["#FFE3EC", "#EDE4FF"]}
+            colors={[p.accentContainer, p.lavenderContainer]}
             start={{ x: 0, y: 0 }}
             end={{ x: 1, y: 1 }}
             style={{ borderRadius: radius.xl, padding: space.lg, flexDirection: "row", alignItems: "center", gap: space.lg, overflow: "hidden" }}
@@ -135,9 +136,11 @@ export default function SettingsScreen() {
 
         <SectionHeader title="外观" />
         <Card style={{ paddingVertical: space.xs }}>
-          <Row icon="theme-light-dark" title="主题" sub="浅色、深色，或者跟着系统走">
+          <Row icon="theme-light-dark" title="明暗模式" sub="浅色、深色，或跟随系统（不改字体）">
             <ThemeChoice />
           </Row>
+          <Divider />
+          <ColorThemePickerRow />
           <Divider />
           <DisplaySettingsEntryRow />
         </Card>
@@ -257,6 +260,139 @@ function ThemeChoice() {
   );
 }
 
+function ColorThemePickerRow() {
+  const p = usePalette();
+  const [open, setOpen] = useState(false);
+  const activeThemeId = useExtensions((s) => s.activeThemeId);
+  const installedThemes = useExtensions((s) => s.installedThemes);
+  const setActiveTheme = useExtensions((s) => s.setActiveTheme);
+  const mode = p.dark ? "dark" : "light";
+  const all = getAvailableMobileThemes({ ...useExtensions.getState(), activeThemeId, installedThemes });
+  const activePack = getActiveMobileThemePack({ ...useExtensions.getState(), activeThemeId, installedThemes });
+  const activeSw = activePack?.preview[mode] ?? activePack?.preview[activePack.defaultMode];
+
+  return (
+    <>
+      <Row
+        icon="palette-outline"
+        title="配色主题"
+        sub={`${activePack?.nameZh ?? "极简纯白"} · ${all.length} 套`}
+        right={
+          activeSw ? (
+            <View style={{ flexDirection: "row", alignItems: "center" }}>
+              {[activeSw.page, activeSw.primary, activeSw.accent].map((c, idx) => (
+                <View
+                  key={`${c}-${idx}`}
+                  style={{
+                    width: 12,
+                    height: 12,
+                    borderRadius: 6,
+                    backgroundColor: c,
+                    borderWidth: 1,
+                    borderColor: p.divider,
+                    marginLeft: idx === 0 ? 0 : -3,
+                  }}
+                />
+              ))}
+            </View>
+          ) : undefined
+        }
+        onPress={() => setOpen(true)}
+      />
+      <Modal visible={open} transparent animationType="fade" onRequestClose={() => setOpen(false)}>
+        <Pressable
+          style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.45)", justifyContent: "flex-end" }}
+          onPress={() => setOpen(false)}
+        >
+          <Pressable
+            style={{
+              backgroundColor: p.surface,
+              borderTopLeftRadius: radius.xl,
+              borderTopRightRadius: radius.xl,
+              padding: space.lg,
+              maxHeight: "74%",
+              gap: space.md,
+            }}
+            onPress={(e) => e.stopPropagation()}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 16, color: p.ink }}>配色主题</Text>
+              <Pressable
+                onPress={() => {
+                  setOpen(false);
+                  router.push("/assistant-config/plugins?tab=themes" as Href);
+                }}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: radius.pill,
+                  backgroundColor: p.accentContainer,
+                }}
+              >
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.accentText }}>更多主题</Text>
+              </Pressable>
+            </View>
+            <ScrollView style={{ maxHeight: 400 }} contentContainerStyle={{ gap: 6, paddingBottom: space.md }}>
+              {all.map(({ pack, source }) => {
+                const selected = pack.id === activeThemeId;
+                const sw = pack.preview[mode] ?? pack.preview[pack.defaultMode];
+                return (
+                  <Pressable
+                    key={pack.id}
+                    onPress={() => {
+                      setActiveTheme(pack.id);
+                      setOpen(false);
+                    }}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 10,
+                      paddingHorizontal: 12,
+                      paddingVertical: 11,
+                      borderRadius: radius.md,
+                      backgroundColor: selected ? p.accentContainer : p.surface2,
+                      borderWidth: 1,
+                      borderColor: selected ? p.primary : p.divider,
+                    }}
+                  >
+                    {sw ? (
+                      <View style={{ flexDirection: "row", alignItems: "center" }}>
+                        {[sw.page, sw.primary, sw.accent].map((c, idx) => (
+                          <View
+                            key={`${c}-${idx}`}
+                            style={{
+                              width: 13,
+                              height: 13,
+                              borderRadius: 7,
+                              backgroundColor: c,
+                              borderWidth: 1,
+                              borderColor: p.divider,
+                              marginLeft: idx === 0 ? 0 : -3,
+                            }}
+                          />
+                        ))}
+                      </View>
+                    ) : null}
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>
+                        {pack.nameZh}
+                      </Text>
+                      <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>
+                        {pack.name} · {source === "builtin" ? "内置" : source === "store" ? "商店" : "本地"} · v{pack.version}
+                      </Text>
+                    </View>
+                    {selected ? <MaterialCommunityIcons name="check" size={18} color={p.primary} /> : null}
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          </Pressable>
+        </Pressable>
+      </Modal>
+    </>
+  );
+}
+
 function DisplaySettingsEntryRow() {
   const textScale = useSettings((x) => x.textScale);
   const chatDisplayMode = useSettings((x) => x.chatDisplayMode);
@@ -366,9 +502,10 @@ function AssistantConfigCard() {
   const configError = useAssistantConfig((x) => x.configError);
   const prompts = useAssistantConfig((x) => x.prompts);
   const promptsError = useAssistantConfig((x) => x.promptsError);
-  const plugins = useAssistant((x) => x.plugins);
-  const enabledPlugins = Object.values(plugins).filter(Boolean).length;
-  const pluginsLine = enabledPlugins > 0 ? `已开启 ${enabledPlugins} 项扩展工具` : "默认全部关闭（按需开启）";
+  const installedThemes = useExtensions((x) => x.installedThemes);
+  const installedPluginsCount = useExtensions((x) => x.installedPlugins.length);
+  const installedThemesCount = getAvailableMobileThemes({ ...useExtensions.getState(), installedThemes }).length;
+  const marketLine = `${installedThemesCount} 主题 · ${installedPluginsCount} 插件`;
   const main = config?.models[0];
   const spare = (config?.models.length ?? 1) - 1;
   const modelsLine = config
@@ -388,7 +525,12 @@ function AssistantConfigCard() {
       <Divider />
       <Row icon="text-box-edit-outline" title="提示词" sub={promptsLine} dim={!prompts} onPress={() => router.push("/assistant-config/prompts")} />
       <Divider />
-      <Row icon="puzzle-outline" title="插件中心" sub={pluginsLine} onPress={() => router.push("/assistant-config/plugins" as Href)} />
+      <Row
+        icon="puzzle-outline"
+        title="扩展市场"
+        sub={marketLine}
+        onPress={() => router.push("/assistant-config/plugins" as Href)}
+      />
     </Card>
   );
 }

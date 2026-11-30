@@ -7,6 +7,12 @@
  * every color override while strictly preserving user font settings (`--font-*`).
  */
 import { useSyncExternalStore } from "react";
+import {
+  EXTENSIONS_REPO_URL,
+  OFFICIAL_EXTENSIONS_SOURCE_URL,
+  validatePluginRegistryEntry,
+  type PluginRegistryEntryV1,
+} from "@herdr-pocket/protocol";
 import { BUILTIN_THEME_JSON } from "./themePresets";
 
 export type ThemeMode = "light" | "dark";
@@ -95,6 +101,8 @@ export interface ThemeRegistryV1 {
   store: { id: string; name: string; nameZh?: string; description?: string; descriptionZh?: string; homepage?: string };
   updatedAt?: string;
   themes: ThemeRegistryEntryV1[];
+  /** Optional plugin catalog entries when loaded from a unified `extensions.json`. */
+  plugins?: PluginRegistryEntryV1[];
 }
 
 export interface ThemeStoreSource {
@@ -119,9 +127,9 @@ export type ValidationResult<T> = { ok: true; value: T } | { ok: false; errors: 
 // ---------------------------------------------------------------------------------------- spec
 
 export const DEFAULT_THEME_ID = "minimal-white";
-export const THEME_REPO_URL = "https://github.com/Crosery/herdr-pocket-themes";
+export const THEME_REPO_URL = EXTENSIONS_REPO_URL;
 export const OFFICIAL_SOURCE_ID = "official";
-export const OFFICIAL_SOURCE_URL = "https://raw.githubusercontent.com/Crosery/herdr-pocket-themes/main/registry.json";
+export const OFFICIAL_SOURCE_URL = OFFICIAL_EXTENSIONS_SOURCE_URL;
 
 export const REQUIRED_TOKEN_KEYS = [
   "page", "page-top", "page-bottom",
@@ -310,6 +318,22 @@ export function validateThemeRegistry(raw: unknown): ValidationResult<ThemeRegis
       }
       for (const e of sub) errors.push(`themes[${i}]${typeof t.id === "string" ? `（${t.id}）` : ""}: ${e}`);
     });
+  }
+  if (raw.plugins !== undefined) {
+    if (!Array.isArray(raw.plugins)) errors.push("plugins 必须是数组");
+    else {
+      if (raw.plugins.length > 500) errors.push("plugins 数量过多");
+      const seenPlugins = new Set<string>();
+      raw.plugins.forEach((p, i) => {
+        const res = validatePluginRegistryEntry(p);
+        if (!res.ok) {
+          for (const e of res.errors) errors.push(`plugins[${i}]: ${e}`);
+        } else {
+          if (seenPlugins.has(res.value.id)) errors.push(`plugins[${i}]（${res.value.id}）: id 重复`);
+          seenPlugins.add(res.value.id);
+        }
+      });
+    }
   }
   return errors.length ? { ok: false, errors } : { ok: true, value: raw as unknown as ThemeRegistryV1 };
 }
@@ -806,6 +830,26 @@ export function storeEntries(s: ThemeState = state): Array<{ sourceId: string; e
     }
   }
   return out;
+}
+
+/** Plugin entries across enabled extension sources, first source wins for a duplicate id. */
+export function storePluginEntries(s: ThemeState = state): Array<{ sourceId: string; entry: PluginRegistryEntryV1 }> {
+  const seen = new Set<string>();
+  const out: Array<{ sourceId: string; entry: PluginRegistryEntryV1 }> = [];
+  for (const src of s.sources) {
+    if (!src.enabled) continue;
+    for (const entry of s.catalogs[src.id]?.registry?.plugins ?? []) {
+      if (seen.has(entry.id)) continue;
+      seen.add(entry.id);
+      out.push({ sourceId: src.id, entry });
+    }
+  }
+  return out;
+}
+
+/** URL of a plugin registry entry's `plugin.json` (resolved against the catalog URL). */
+export function pluginFileUrl(source: ThemeStoreSource, entry: PluginRegistryEntryV1): string {
+  return new URL(entry.path, source.url).href;
 }
 
 export interface InstalledThemeSelectOption {

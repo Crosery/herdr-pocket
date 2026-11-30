@@ -170,6 +170,7 @@ import { SpatialHint } from "../shell/useModifierHoldHints";
 import { logAction } from "../lib/log";
 import { native } from "../lib/native";
 import { RichMarkdown, parseChoices } from "../lib/markdown";
+import { getInstalledPluginCommands, pluginStore } from "../lib/extensions";
 import { openAgentFileTarget } from "../lib/openFileTarget";
 import { ingestPortalStreamEvent } from "../lib/portalClient";
 import { pingRelay, rpcCall, subscribeStream } from "../lib/relay";
@@ -1417,10 +1418,16 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     return segs;
   }, [activeMode, activeSub, captured, foldedRows, isPlainShellChat, reconciled.unmatched]);
 
-  const allSlashCommands = useMemo(
-    () => mergeSlashCommands(builtinSlashCommands(agent.harness, agent.isShell), discoveredSlash),
-    [agent.harness, agent.isShell, discoveredSlash],
-  );
+  const installedPlugins = pluginStore.use((s) => s);
+  const allSlashCommands = useMemo(() => {
+    const extCmds: SlashCommandItem[] = getInstalledPluginCommands(installedPlugins).map((c) => ({
+      name: c.name,
+      description: `${c.description}（扩展：${c.pluginNameZh}）`,
+      category: "custom",
+      source: "user",
+    }));
+    return mergeSlashCommands(builtinSlashCommands(agent.harness, agent.isShell), [...discoveredSlash, ...extCmds]);
+  }, [agent.harness, agent.isShell, discoveredSlash, installedPlugins]);
   const parsedLeadingSlash = !agent.isShell && !activeSub ? parseLeadingSlashToken(text, allSlashCommands) : null;
   const rawLeadingSlash =
     composerComposing && compHadChipRef.current === false ? null : parsedLeadingSlash;
@@ -2512,6 +2519,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         setText("");
         setAttachments([]);
         setModelMenuMode("thinking");
+        return;
+      }
+      const extCmd = getInstalledPluginCommands().find((c) => c.name.toLowerCase() === cmd.name.toLowerCase());
+      if (extCmd) {
+        composer.applyValue(extCmd.template, extCmd.template.length, true);
+        setText(extCmd.template);
         return;
       }
       if (allowAutoSend && !cmd.argHint && !/^\/btw$/i.test(cmd.name)) {

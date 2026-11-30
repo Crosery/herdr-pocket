@@ -2305,12 +2305,12 @@ export function WebPane({
             {!aiBrowserEnabled ? (
               <div className="web-start-plugin">
                 <div className="web-start-plugin-copy">
-                  <strong>AI 浏览器插件</strong>
-                  <span>开启后可在主标签栏实时操控页面、查看网络抓包并随时接管。</span>
+                  <strong>AI 浏览器</strong>
+                  <span>安装后可在标签栏操控页面与抓包</span>
                 </div>
-                <PocketButton size="sm" variant="soft" onClick={() => openSettingsFrame("plugins")}>
+                <PocketButton size="sm" variant="soft" onClick={() => openSettingsFrame("plugins", "plugins")}>
                   <Blocks size={13} />
-                  <span>插件中心</span>
+                  <span>扩展市场</span>
                 </PocketButton>
               </div>
             ) : null}

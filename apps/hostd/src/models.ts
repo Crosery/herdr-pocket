@@ -1556,12 +1556,17 @@ export async function getAgentModels(
     (liveOpt !== undefined && liveOpt.thinkingLevels !== undefined && liveOpt.thinkingLevels.length === 0) ||
     (liveModel ? isNonReasoningModelName(liveModel) : false);
 
-  if (!agent.isShell && opts.readTerminalTail && (!liveModel || (!liveThinking && !liveIsNonReasoning))) {
+  const preferClaudeLiveScreen = hNorm === "claude" && !opts.currentModelOverride?.trim();
+  if (!agent.isShell && opts.readTerminalTail && (preferClaudeLiveScreen || !liveModel || (!liveThinking && !liveIsNonReasoning))) {
     const screenText = await opts.readTerminalTail().catch(() => "");
     if (screenText) {
       const termParsed = parseTerminalModelAndThinking(agent.harness, screenText, combinedCatalog);
-      if (!liveModel && termParsed.currentModel) liveModel = termParsed.currentModel;
-      if (!liveThinking && termParsed.currentThinking) liveThinking = termParsed.currentThinking;
+      if (termParsed.currentModel && (!liveModel || preferClaudeLiveScreen)) {
+        liveModel = termParsed.currentModel;
+      }
+      if (termParsed.currentThinking && (!liveThinking || (preferClaudeLiveScreen && !opts.currentThinkingOverride?.trim()))) {
+        liveThinking = termParsed.currentThinking;
+      }
     }
   }
 

@@ -1,24 +1,26 @@
 import { useState } from "react";
-import { ChevronLeft, ChevronRight, GraduationCap, Link2, LogOut, Mic, Palette, QrCode, RefreshCw, ScrollText, Sliders, Sparkles } from "lucide-react";
+import { Blocks, ChevronLeft, ChevronRight, GraduationCap, Link2, LogOut, Mic, QrCode, RefreshCw, ScrollText, Sliders, Sparkles } from "lucide-react";
 import type { PortalDisplayMode } from "@herdr-pocket/protocol";
 import { PROTOCOL_VERSION } from "@herdr-pocket/protocol";
 import { H5InstallAppCard } from "../components/H5InstallAppCard";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
 import { PocketButton, PocketIconButton, PocketModal, PocketSwitch, fs } from "../components/PocketUI";
-import { ThemeStorePanel } from "../components/ThemeStorePanel";
+import { ActiveThemeRow } from "../components/ThemeStorePanel";
 import { openInteractiveTutorialReplay } from "../components/TutorialSandboxStage";
 import { VoiceInputSetup } from "../components/VoiceInput";
 import { serverLabel } from "../components/Sidebar";
 import { appVersion, isH5Web } from "../lib/bridge";
+import { pluginStore } from "../lib/extensions";
 import { signOut } from "../lib/relay";
 import { liveStore, settingsStore, updateSettings, type ThemeChoice } from "../lib/store";
-import { getThemePack, themeStore } from "../lib/themes";
+import { availableThemes, getThemePack, themeStore } from "../lib/themes";
 import { updateStore } from "../lib/updates";
 import { AssistantSettings, type AssistantTab } from "../views/settings/AssistantSettings";
 import { LogsPane } from "../views/settings/LogsPane";
 import { UpdatesPane } from "../views/settings/Panes";
+import { PluginsPane, type MarketplaceTab } from "../views/settings/PluginsPane";
 
-type SubPane = "assistant" | "themes" | "display" | "voice" | "updates" | "logs" | null;
+type SubPane = "assistant" | "extensions" | "display" | "voice" | "updates" | "logs" | null;
 
 const LINK_LABELS: Record<string, string> = {
   idle: "未连接",
@@ -65,15 +67,19 @@ export function MobileSettingsTab({
   const showShells = settingsStore.use((s) => s.showShells);
   const link = liveStore.use((s) => s.link);
   const rttMs = liveStore.use((s) => s.rttMs);
-  const activeThemeId = themeStore.use((s) => s.activeId);
-  const activeThemeLabel = getThemePack(activeThemeId)?.nameZh ?? "极简纯白";
+  const themeState = themeStore.use((s) => s);
+  const installedPluginsCount = pluginStore.use((s) => s.installed.length);
+  const installedThemesCount = availableThemes(themeState).length;
+  const activeThemeLabel = getThemePack(themeState.activeId, themeState)?.nameZh ?? "极简纯白";
   const hasUpdate = updateStore.use((s) => !isH5Web() && Boolean(s.info?.hasUpdate));
 
   const [subPane, setSubPaneState] = useState<SubPane>(null);
+  const [extTab, setExtTab] = useState<MarketplaceTab>("all");
   const [assistantTab, setAssistantTab] = useState<AssistantTab>("models");
   const [confirmSignOut, setConfirmSignOut] = useState(false);
 
-  const openSubPane = (pane: SubPane) => {
+  const openSubPane = (pane: SubPane, nextExtTab?: MarketplaceTab) => {
+    if (pane === "extensions") setExtTab(nextExtTab ?? "all");
     setSubPaneState(pane);
     onSubPaneChange?.(pane !== null);
   };
@@ -82,8 +88,8 @@ export function MobileSettingsTab({
     const title =
       subPane === "assistant"
         ? "小羊助理设置"
-        : subPane === "themes"
-          ? "配色主题与商店"
+        : subPane === "extensions"
+          ? "扩展市场"
           : subPane === "display"
             ? "显示与排版"
             : subPane === "voice"
@@ -103,7 +109,7 @@ export function MobileSettingsTab({
         </div>
         <div className="mp-scroll">
           {subPane === "assistant" ? <AssistantSettings subTab={assistantTab} onSubTab={setAssistantTab} /> : null}
-          {subPane === "themes" ? <ThemeStorePanel /> : null}
+          {subPane === "extensions" ? <PluginsPane embedded initialTab={extTab} /> : null}
           {subPane === "voice" ? <VoiceInputSetup audioOnly /> : null}
           {subPane === "display" ? (
             <div className="mp-card stack" style={{ gap: 14 }}>
@@ -222,18 +228,24 @@ export function MobileSettingsTab({
             ))}
           </div>
         </div>
+        <div style={{ padding: "0 14px", borderTop: "1px solid var(--mp-divider)" }}>
+          <ActiveThemeRow compact onOpenMarketplace={() => openSubPane("extensions", "themes")} />
+        </div>
         <button
           type="button"
           className="mp-setting-row"
           style={{ borderTop: "1px solid var(--mp-divider)" }}
-          onClick={() => openSubPane("themes")}
+          onClick={() => openSubPane("extensions", "all")}
         >
           <div className="row" style={{ gap: 10 }}>
-            <Palette size={17} style={{ color: "var(--mp-accent-text)" }} />
-            <div style={{ fontWeight: 700, fontSize: fs(14) }}>配色主题与商店</div>
+            <Blocks size={17} style={{ color: "var(--mp-accent-text)" }} />
+            <div>
+              <div style={{ fontWeight: 700, fontSize: fs(14) }}>扩展市场</div>
+              <div className="faint" style={{ fontSize: fs(12) }}>{activeThemeLabel}</div>
+            </div>
           </div>
           <div className="row" style={{ gap: 4 }}>
-            <span className="faint" style={{ fontSize: fs(12) }}>{activeThemeLabel}</span>
+            <span className="faint" style={{ fontSize: fs(12) }}>{installedThemesCount} 主题 · {installedPluginsCount} 插件</span>
             <ChevronRight size={16} className="faint" />
           </div>
         </button>

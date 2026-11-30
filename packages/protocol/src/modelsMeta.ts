@@ -1144,6 +1144,10 @@ export function parseTerminalModelAndThinking(
   if (nonEmptyLines.length === 0) return {};
   const hNorm = normalizeSwitchHarness(harness);
 
+  let claudeStandaloneEffort: string | undefined;
+  let claudeMatchedModel: string | undefined;
+  let claudeMatchedEffort: string | undefined;
+
   for (let i = nonEmptyLines.length - 1; i >= 0; i--) {
     const line = nonEmptyLines[i]!;
     let parsed: { currentModel?: string; currentThinking?: string } | null = null;
@@ -1152,7 +1156,22 @@ export function parseTerminalModelAndThinking(
     } else if (hNorm === "omp" || hNorm === "pi") {
       parsed = parseOmpStatusLine(line, catalog);
     } else if (hNorm === "claude") {
+      if (!claudeStandaloneEffort) {
+        const effLine = /(?:^|\s)(?:[◉●○•]\s*)?(minimal|low|medium|high|xhigh|max)\s*[·•|]\s*\/effort\b/i.exec(line);
+        if (effLine?.[1]) claudeStandaloneEffort = parseTerminalEffortToken(effLine[1], { allowAuto: false });
+      }
       parsed = parseClaudeStatusLine(line, catalog);
+      if (parsed?.currentModel && !claudeMatchedModel) {
+        claudeMatchedModel = parsed.currentModel;
+        claudeMatchedEffort = parsed.currentThinking;
+      }
+      if (claudeMatchedModel && (claudeMatchedEffort || claudeStandaloneEffort)) {
+        return {
+          currentModel: claudeMatchedModel,
+          currentThinking: claudeMatchedEffort ?? claudeStandaloneEffort,
+        };
+      }
+      continue;
     } else if (hNorm === "codex" || hNorm === "gemini") {
       parsed = parseCodexOrGeminiStatusLine(hNorm, line, catalog);
     } else {
@@ -1164,6 +1183,15 @@ export function parseTerminalModelAndThinking(
     if (parsed?.currentModel) {
       return parsed;
     }
+  }
+
+  if (claudeMatchedModel) {
+    return {
+      currentModel: claudeMatchedModel,
+      ...(claudeMatchedEffort ?? claudeStandaloneEffort
+        ? { currentThinking: claudeMatchedEffort ?? claudeStandaloneEffort }
+        : {}),
+    };
   }
 
   return {};

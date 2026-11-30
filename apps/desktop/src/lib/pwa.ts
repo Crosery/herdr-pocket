@@ -71,6 +71,13 @@ export function readCurrentH5EntrySignature(doc: Document | undefined = typeof d
   return [...found].sort().join("|");
 }
 
+/** Returns true when every entry asset declared by upstream HTML is already loaded in the current document (ignoring runtime-injected lazy chunk CSS). */
+function isUpstreamEntryCoveredByCurrent(currentSig: string, upstreamSig: string): boolean {
+  if (upstreamSig === currentSig) return true;
+  const currentAssets = new Set(currentSig.split("|"));
+  return upstreamSig.split("|").every((asset) => currentAssets.has(asset));
+}
+
 /** Checks upstream `./` HTML on H5 and silently reloads when the relay has published a newer built web bundle. */
 export async function checkAndApplyH5Update(opts?: {
   force?: boolean;
@@ -96,7 +103,7 @@ export async function checkAndApplyH5Update(opts?: {
       if (!res.ok) return false;
       const html = await res.text();
       const upstreamSig = extractH5EntrySignature(html);
-      if (!upstreamSig || upstreamSig === currentSig) {
+      if (!upstreamSig || isUpstreamEntryCoveredByCurrent(currentSig, upstreamSig)) {
         try {
           if (typeof sessionStorage !== "undefined") sessionStorage.removeItem(H5_RELOAD_SIG_KEY);
         } catch {

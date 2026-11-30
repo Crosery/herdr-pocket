@@ -14,7 +14,7 @@ import {
 import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketSelect, PocketSwitch, PocketTextarea, useToast, type SelectOption } from "../../components/PocketUI";
 import { openInteractiveTutorialReplay } from "../../components/TutorialSandboxStage";
 import { H5InstallAppCard } from "../../components/H5InstallAppCard";
-import { ThemeStorePanel } from "../../components/ThemeStorePanel";
+import { ActiveThemeRow } from "../../components/ThemeStorePanel";
 import { LocalHostDeps } from "../../components/LocalHostDeps";
 import { CookieImportButton } from "../../components/CookieImport";
 import { NotificationSoundGallery } from "../../components/NotificationSoundGallery";
@@ -128,7 +128,7 @@ export function ThemeRow() {
   const toast = useToast();
   const theme = useClientConfig().general.theme;
   return (
-    <SetRow title="明暗模式" about="仅切换浅色与深色外观，不会改动你设置的 UI 字体与终端字体">
+    <SetRow title="明暗模式">
       <div className="segmented" role="radiogroup" aria-label="明暗模式">
         {(
           [
@@ -273,9 +273,7 @@ export function GeneralPane({ onReopenGuide }: { onReopenGuide: () => void }) {
       <PaneTitle title="通用" />
       <SetHeading>外观</SetHeading>
       <ThemeRow />
-      <SetRow title="主题" about="内置主题离线可用；更多主题可从主题商店一键安装，或导入本地 theme.json" stack>
-        <ThemeStorePanel />
-      </SetRow>
+      <ActiveThemeRow />
       <H5LayoutModeRow />
       <H5InstallAppCard />
       <SetRow title="文字大小" about={`当前 ${general.textScale}%`}>

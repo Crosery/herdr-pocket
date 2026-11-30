@@ -734,10 +734,18 @@ export function readJsonlModelAndThinkingTail(
       continue;
     }
 
+    const isMainApiRequest =
+      obj.type === "api-request" &&
+      (obj.querySource === undefined || obj.querySource === "repl_main_thread") &&
+      obj.params &&
+      typeof obj.params === "object";
+
     if (thinkingLevel === undefined) {
       let t: string | undefined;
       if (obj.type === "thinking_level_change") {
         t = typeof obj.thinkingLevel === "string" ? obj.thinkingLevel : typeof obj.level === "string" ? obj.level : undefined;
+      } else if (isMainApiRequest && typeof obj.params.output_config?.effort === "string") {
+        t = obj.params.output_config.effort;
       } else if (obj.thinkingMetadata && typeof obj.thinkingMetadata === "object") {
         if (obj.thinkingMetadata.disabled === true) {
           t = "off";
@@ -775,6 +783,8 @@ export function readJsonlModelAndThinkingTail(
           const prov = typeof obj.provider === "string" ? obj.provider.trim() : "";
           m = prov && !mid.startsWith(`${prov}/`) ? `${prov}/${mid}` : mid;
         }
+      } else if (isMainApiRequest && typeof obj.params.model === "string" && obj.params.model.trim() && obj.params.model.trim() !== "<synthetic>") {
+        m = obj.params.model.trim();
       } else if (typeof obj.requestedModel === "string" && obj.requestedModel.trim() && obj.requestedModel.trim() !== "<synthetic>") {
         m = obj.requestedModel.trim();
       } else if (typeof obj.message?.model === "string" && obj.message.model.trim() && obj.message.model.trim() !== "<synthetic>") {
@@ -1533,7 +1543,7 @@ export class UnifloAdapter {
       } else {
         meta = undefined;
       }
-      const model = s.model ?? meta?.model;
+      const model = meta?.model ?? s.model;
       const thinkingLevel = meta?.thinkingLevel ?? (model ? extractModelExplicitEffort(model) : undefined);
       const queuedItems = (a.status === "working" || a.status === "blocked") && meta?.queuedItems?.length ? meta.queuedItems : undefined;
       const cacheHitPct = computeSessionCacheHitPct(s.usage);

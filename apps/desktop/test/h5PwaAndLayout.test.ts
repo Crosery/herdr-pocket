@@ -36,7 +36,7 @@ test("PWA manifest.webmanifest, icons, and sw.js are valid and non-empty", () =>
   }
 
   const sw = readFileSync(swPath, "utf8");
-  assert.equal(sw.includes("herdr-pocket-shell-v28"), true);
+  assert.equal(sw.includes("herdr-pocket-shell-v29"), true);
   assert.equal(sw.includes("__pocket_check"), true, "SW must bypass cache-probing requests");
   assert.equal(sw.includes("SKIP_WAITING"), true);
   assert.equal(sw.includes('cache: "no-cache"'), true, "SW must revalidate document navigations against upstream");
@@ -139,7 +139,13 @@ test("H5 silently detects upstream bundle hash changes without reload loops or v
   g.document = {
     querySelectorAll: (sel: string) => {
       if (sel.includes("script")) return [{ getAttribute: () => "./assets/index-AAA11111.js" }];
-      if (sel.includes("link")) return [{ getAttribute: () => "./assets/index-BBB22222.css" }];
+      if (sel.includes("link")) {
+        // Include a Vite lazy-loaded chunk stylesheet appended to <head> at runtime; must NOT trigger a false reload!
+        return [
+          { getAttribute: () => "./assets/index-BBB22222.css" },
+          { getAttribute: () => "./assets/AssistantView-LAZY9999.css" },
+        ];
+      }
       return [];
     },
   };

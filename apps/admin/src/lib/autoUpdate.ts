@@ -61,6 +61,12 @@ function defaultCanReloadAdmin(): boolean {
   return true;
 }
 
+function isUpstreamEntryCoveredByCurrent(currentSig: string, upstreamSig: string): boolean {
+  if (upstreamSig === currentSig) return true;
+  const currentAssets = new Set(currentSig.split("|"));
+  return upstreamSig.split("|").every((asset) => currentAssets.has(asset));
+}
+
 export async function checkAndApplyAdminUpdate(opts?: {
   force?: boolean;
   canReloadNow?: () => boolean;
@@ -87,7 +93,7 @@ export async function checkAndApplyAdminUpdate(opts?: {
       if (!res.ok) return false;
       const html = await res.text();
       const upstreamSig = extractAdminEntrySignature(html);
-      if (!upstreamSig || upstreamSig === currentSig) {
+      if (!upstreamSig || isUpstreamEntryCoveredByCurrent(currentSig, upstreamSig)) {
         deferredPending = false;
         try {
           if (typeof sessionStorage !== "undefined") sessionStorage.removeItem(ADMIN_RELOAD_SIG_KEY);

@@ -508,6 +508,8 @@ export interface ShellState {
   subagentAside: SubagentAside | null;
   /** The settings frame's section, or null when it is closed. */
   settings: FrameSection | null;
+  /** Optional sub-tab hint when opening a settings section (e.g. "themes" in plugins). */
+  settingsSubTab: string | null;
   /** The palette: all commands, or "jump" (agents and tabs only, from the brand row's search). */
   palette: false | "command" | "jump";
   /** Agent shown in the peek overlay (a sub-agent or a row opened without a tab). */
@@ -677,6 +679,7 @@ export const shellStore = createStore<ShellState>({
   peekReturnByTab: {},
   subagentAside: null,
   settings: null,
+  settingsSubTab: null,
   palette: false,
   peek: null,
   browserHubOpen: false,
@@ -2559,12 +2562,12 @@ export function setPanelWidth(px: number): void {
   set({ panelWidth: clampPanel(px) });
 }
 
-export function openSettingsFrame(section: FrameSection = "look"): void {
-  set({ settings: section, palette: false });
+export function openSettingsFrame(section: FrameSection = "look", subTab: string | null = null): void {
+  set({ settings: section, settingsSubTab: subTab, palette: false });
 }
 
 export function closeSettingsFrame(): void {
-  set({ settings: null });
+  set({ settings: null, settingsSubTab: null });
 }
 
 export function setPalette(open: false | "command" | "jump"): void {

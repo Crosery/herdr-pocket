@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Check, Copy, Download, FileJson, Globe, Plus, RefreshCw, Search, Store, Trash2, Upload } from "lucide-react";
+import { isNewerSemver } from "@herdr-pocket/protocol";
 import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketSelect, PocketSwitch, useToast } from "./PocketUI";
 import { copyToClipboard } from "../lib/bridge";
 import { settingsStore } from "../lib/store";
+import { importPluginJson } from "../lib/extensions";
 import {
   DEFAULT_THEME_ID,
   OFFICIAL_SOURCE_ID,
@@ -68,7 +70,9 @@ export function buildThemeGallery(filter: ThemeFilter, query: string, s = themeS
         descriptionZh: t.pack.descriptionZh,
         tags: t.pack.tags,
         source: t.source,
-        ...(r && t.source !== "local" && r.entry.version !== t.pack.version ? { store: { sourceId: r.sourceId, version: r.entry.version } } : {}),
+        ...(r && t.source !== "local" && isNewerSemver(r.entry.version, t.pack.version)
+          ? { store: { sourceId: r.sourceId, version: r.entry.version } }
+          : {}),
       });
     }
   }
@@ -171,36 +175,255 @@ function downloadText(name: string, text: string): boolean {
   }
 }
 
-/** 设置 › 外观: theme gallery, theme store sources and developer tools. */
-export function ThemeStorePanel() {
+function useEffectiveAppMode(): ThemeMode {
+  const appTheme = settingsStore.use((s) => s.theme);
+  return appTheme === "dark"
+    ? "dark"
+    : appTheme === "light"
+      ? "light"
+      : typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)")?.matches
+        ? "dark"
+        : typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "dark"
+          ? "dark"
+          : "light";
+}
+
+/** Compact top switcher row for 设置 › 外观 and H5 外观与显示. */
+export function ActiveThemeRow({
+  onOpenMarketplace,
+  compact = false,
+}: {
+  onOpenMarketplace?: () => void;
+  compact?: boolean;
+}) {
+  const toast = useToast();
+  const st = themeStore.use((s) => s);
+  const appMode = useEffectiveAppMode();
+  const localThemes = useMemo(() => availableThemes(st), [st]);
+  const installedOptions = useMemo(() => buildInstalledThemeOptions(st, appMode), [st, appMode]);
+
+  return (
+    <div className={`ts-active-row${compact ? " is-compact" : ""}`}>
+      <div className="ts-active-text">
+        <div className="ts-active-title">配色主题</div>
+        <div className="ts-active-about">已安装 {localThemes.length} 套</div>
+      </div>
+      <div className="ts-active-control">
+        <PocketSelect
+          ariaLabel="选择当前配色主题"
+          className="ts-active-select"
+          value={st.activeId}
+          options={installedOptions}
+          onValueChange={(id) => {
+            if (!id || id === st.activeId) return;
+            setActiveTheme(id);
+            const hit = localThemes.find((t) => t.pack.id === id);
+            if (hit) toast(`已切换为「${hit.pack.nameZh}」`);
+          }}
+        />
+        {onOpenMarketplace ? (
+          <PocketButton size="sm" variant="soft" onClick={onOpenMarketplace}>
+            <Store size={13} />
+            更多主题
+          </PocketButton>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/** Unified Extensions Marketplace sources & local JSON import/export (supports both theme.json and plugin.json). */
+export function ExtensionSourcesSection() {
+  const toast = useToast();
+  const st = themeStore.use((s) => s);
+  const [newSource, setNewSource] = useState("");
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const loading = st.sources.some((s) => s.enabled && st.catalogs[s.id]?.status === "loading");
+
+  const onImport = async (file: File | undefined) => {
+    if (!file) return;
+    if (file.size > 256 * 1024) {
+      toast("扩展文件过大（上限 256 KB）", true);
+      return;
+    }
+    const text = await file.text();
+    let parsedKind: unknown;
+    try {
+      parsedKind = (JSON.parse(text) as { kind?: unknown })?.kind;
+    } catch {
+      toast("导入失败：文件内容不是有效的 JSON", true);
+      return;
+    }
+    if (parsedKind === "plugin") {
+      const r = importPluginJson(text);
+      if (r.ok) toast(`${r.replaced ? "已更新" : "已导入"}插件「${r.pack.nameZh}」`);
+      else toast(`导入失败：${r.errors.slice(0, 3).join("；")}${r.errors.length > 3 ? ` 等 ${r.errors.length} 项` : ""}`, true);
+      return;
+    }
+    const r = importThemeJson(text);
+    if (r.ok) toast(`${r.replaced ? "已更新" : "已导入"}并启用主题「${r.pack.nameZh}」`);
+    else toast(`导入失败：${r.errors.slice(0, 3).join("；")}${r.errors.length > 3 ? ` 等 ${r.errors.length} 项` : ""}`, true);
+  };
+
+  const exportActive = async () => {
+    const text = exportThemeTemplate();
+    const id = st.activeId;
+    if (downloadText(`${id}.theme.json`, text)) toast(`已导出 ${id}.theme.json`);
+    else if (await copyToClipboard(text)) toast("无法直接下载，已复制主题 JSON 到剪贴板");
+    else toast("导出失败", true);
+  };
+
+  return (
+    <div className="ts-sources-stack">
+      <div className="ts-section">
+        <div className="ts-section-head">
+          <Store size={14} />
+          <span>扩展源</span>
+          <span className="grow" />
+          <PocketButton size="sm" variant="soft" disabled={loading} onClick={() => void refreshAllThemeSources()}>
+            <RefreshCw size={13} />
+            {loading ? "刷新中…" : "刷新"}
+          </PocketButton>
+        </div>
+        {st.sources.map((src) => {
+          const cat = st.catalogs[src.id];
+          const themeCount = cat?.registry?.themes.length ?? 0;
+          const pluginCount = cat?.registry?.plugins?.length ?? 0;
+          const status =
+            cat?.status === "loading"
+              ? "加载中"
+              : cat?.status === "error"
+                ? cat.error ?? "加载失败"
+                : cat?.status === "ready"
+                  ? pluginCount > 0
+                    ? `${themeCount} 主题 · ${pluginCount} 插件`
+                    : `${themeCount} 主题`
+                  : "未加载";
+          return (
+            <div key={src.id} className="ts-source">
+              <Globe size={14} className="ts-source-ic" />
+              <div className="ts-source-text">
+                <div className="ts-source-name truncate">
+                  {src.id === OFFICIAL_SOURCE_ID
+                    ? "官方扩展源"
+                    : cat?.registry?.store.nameZh || cat?.registry?.store.name || "自定义扩展源"}
+                </div>
+                <div className="ts-source-url mono faint truncate" title={src.url}>
+                  {src.url}
+                </div>
+                <div className={`ts-source-status${cat?.status === "error" ? " is-error" : ""}`}>{status}</div>
+              </div>
+              <PocketIconButton size="sm" tooltip="刷新" disabled={!src.enabled || cat?.status === "loading"} onClick={() => void refreshThemeSource(src.id)}>
+                <RefreshCw size={13} />
+              </PocketIconButton>
+              {src.official ? null : (
+                <PocketIconButton size="sm" tooltip="删除" onClick={() => removeThemeSource(src.id)}>
+                  <Trash2 size={13} />
+                </PocketIconButton>
+              )}
+              <PocketSwitch
+                checked={src.enabled}
+                label={src.enabled ? "停用" : "启用"}
+                onCheckedChange={(v) => {
+                  toggleThemeSource(src.id, v);
+                  if (v) void refreshThemeSource(src.id);
+                }}
+              />
+            </div>
+          );
+        })}
+        <form
+          className="ts-add-source"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const r = addThemeSource(newSource);
+            if (!r.ok) {
+              toast(r.error, true);
+              return;
+            }
+            setNewSource("");
+            void refreshThemeSource(r.source.id);
+          }}
+        >
+          <PocketInput mono value={newSource} placeholder="https://example.com/extensions.json" onChange={(e) => setNewSource(e.target.value)} spellCheck={false} />
+          <PocketButton size="sm" variant="soft" type="submit" disabled={!newSource.trim()}>
+            <Plus size={13} />
+            添加
+          </PocketButton>
+        </form>
+      </div>
+
+      <div className="ts-section">
+        <div className="ts-section-head">
+          <FileJson size={14} />
+          <span>本地导入</span>
+        </div>
+        <div className="ts-dev">
+          <PocketButton size="sm" variant="soft" onClick={() => fileRef.current?.click()}>
+            <Upload size={13} />
+            导入 JSON
+          </PocketButton>
+          <PocketButton size="sm" variant="soft" onClick={() => void exportActive()}>
+            <Download size={13} />
+            导出当前主题
+          </PocketButton>
+          <input
+            ref={fileRef}
+            type="file"
+            accept=".json,application/json"
+            style={{ display: "none" }}
+            onChange={(e) => {
+              void onImport(e.target.files?.[0]);
+              e.target.value = "";
+            }}
+          />
+        </div>
+        <div className="ts-hint faint">
+          <span className="mono truncate">{THEME_REPO_URL}</span>
+          <PocketIconButton
+            size="sm"
+            tooltip="复制仓库地址"
+            onClick={() => void copyToClipboard(THEME_REPO_URL).then((ok) => toast(ok ? "已复制" : "复制失败", !ok))}
+          >
+            <Copy size={13} />
+          </PocketIconButton>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Theme gallery panel (used inside 扩展市场 and standalone theme views). */
+export function ThemeStorePanel({
+  hideActiveRow = false,
+  hideToolbar = false,
+  hideSources = false,
+  externalQuery,
+  externalFilter,
+}: {
+  hideActiveRow?: boolean;
+  hideToolbar?: boolean;
+  hideSources?: boolean;
+  externalQuery?: string;
+  externalFilter?: ThemeFilter;
+} = {}) {
   const toast = useToast();
   const st = themeStore.use((s) => s);
   const appTheme = settingsStore.use((s) => s.theme);
   const [filter, setFilter] = useState<ThemeFilter>("all");
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
-  const [newSource, setNewSource] = useState("");
-  const fileRef = useRef<HTMLInputElement | null>(null);
-
-  const appMode: ThemeMode =
-    appTheme === "dark"
-      ? "dark"
-      : appTheme === "light"
-        ? "light"
-        : typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)")?.matches
-          ? "dark"
-          : typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "dark"
-            ? "dark"
-            : "light";
+  const appMode = useEffectiveAppMode();
 
   useEffect(() => {
     const anyLoaded = Object.values(themeStore.get().catalogs).some((c) => c.status !== "idle");
     if (!anyLoaded) void refreshAllThemeSources();
   }, []);
 
+  const effFilter = externalFilter ?? filter;
+  const effQuery = externalQuery ?? query;
   const localThemes = useMemo(() => availableThemes(st), [st]);
-  const installedOptions = useMemo(() => buildInstalledThemeOptions(st, appMode), [st, appMode]);
-  const cards = useMemo(() => buildThemeGallery(filter, query, st), [filter, query, st]);
+  const cards = useMemo(() => buildThemeGallery(effFilter, effQuery, st), [effFilter, effQuery, st]);
   const localIds = useMemo(() => new Set(localThemes.map((t) => t.pack.id)), [localThemes]);
   const loading = st.sources.some((s) => s.enabled && st.catalogs[s.id]?.status === "loading");
 
@@ -219,73 +442,35 @@ export function ThemeStorePanel() {
     }
   };
 
-  const onImport = async (file: File | undefined) => {
-    if (!file) return;
-    if (file.size > 256 * 1024) {
-      toast("主题文件过大（上限 256 KB）", true);
-      return;
-    }
-    const r = importThemeJson(await file.text());
-    if (r.ok) toast(`${r.replaced ? "已更新" : "已导入"}并启用「${r.pack.nameZh}」`);
-    else toast(`导入失败：${r.errors.slice(0, 3).join("；")}${r.errors.length > 3 ? ` 等 ${r.errors.length} 项` : ""}`, true);
-  };
-
-  const exportActive = async () => {
-    const text = exportThemeTemplate();
-    const id = st.activeId;
-    if (downloadText(`${id}.theme.json`, text)) toast(`已导出 ${id}.theme.json`);
-    else if (await copyToClipboard(text)) toast("无法直接下载，已复制主题 JSON 到剪贴板");
-    else toast("导出失败", true);
-  };
-
   return (
     <div className="ts-panel" data-app-theme={appTheme}>
-      <div className="ts-active-row">
-        <div className="ts-active-text">
-          <div className="ts-active-title">配色主题</div>
-          <div className="ts-active-about">
-            已安装 {localThemes.length} 套主题，可在此快速替换；下方安装或导入的主题包会自动加入列表
+      {hideActiveRow ? null : <ActiveThemeRow />}
+
+      {hideToolbar ? null : (
+        <div className="ts-toolbar">
+          <div className="ts-search">
+            <Search size={14} />
+            <PocketInput value={query} placeholder="搜索主题（如 Gruvbox、小猫、Tokyo）" onChange={(e) => setQuery(e.target.value)} spellCheck={false} />
+          </div>
+          <div className="segmented" role="radiogroup" aria-label="主题筛选">
+            {(
+              [
+                ["all", "全部"],
+                ["installed", "已安装"],
+                ["store", "商店"],
+              ] as const
+            ).map(([v, label]) => (
+              <button key={v} role="radio" aria-checked={filter === v} className={filter === v ? "active" : ""} onClick={() => setFilter(v)}>
+                {label}
+              </button>
+            ))}
           </div>
         </div>
-        <div className="ts-active-control">
-          <PocketSelect
-            ariaLabel="选择当前配色主题"
-            className="ts-active-select"
-            value={st.activeId}
-            options={installedOptions}
-            onValueChange={(id) => {
-              if (!id || id === st.activeId) return;
-              setActiveTheme(id);
-              const hit = localThemes.find((t) => t.pack.id === id);
-              if (hit) toast(`已切换主题为「${hit.pack.nameZh}」`);
-            }}
-          />
-        </div>
-      </div>
-
-      <div className="ts-toolbar">
-        <div className="ts-search">
-          <Search size={14} />
-          <PocketInput value={query} placeholder="搜索主题（如 Gruvbox、小猫、Tokyo）" onChange={(e) => setQuery(e.target.value)} spellCheck={false} />
-        </div>
-        <div className="segmented" role="radiogroup" aria-label="主题筛选">
-          {(
-            [
-              ["all", "全部"],
-              ["installed", "已安装"],
-              ["store", "商店"],
-            ] as const
-          ).map(([v, label]) => (
-            <button key={v} role="radio" aria-checked={filter === v} className={filter === v ? "active" : ""} onClick={() => setFilter(v)}>
-              {label}
-            </button>
-          ))}
-        </div>
-      </div>
+      )}
 
       <div className="ts-grid" role="list">
         {cards.length === 0 ? (
-          <div className="ts-empty faint">{loading ? "正在载入主题商店…" : filter === "store" ? "商店里暂时没有可安装的新主题" : "没有匹配的主题"}</div>
+          <div className="ts-empty faint">{loading ? "加载中…" : "无匹配主题"}</div>
         ) : null}
         {cards.map((card) => {
           const active = st.activeId === card.id;
@@ -293,6 +478,7 @@ export function ThemeStorePanel() {
           const removable = local && card.source !== "builtin" && card.id !== DEFAULT_THEME_ID;
           const badge = themeSourceBadge(card.source, local);
           const previewMode = card.modes.includes(appMode) ? appMode : card.defaultMode;
+          const singleMode = card.modes.length === 1 ? (card.modes[0] === "light" ? "仅浅色" : "仅深色") : null;
           return (
             <article key={card.id} role="listitem" className={`ts-card${active ? " is-active" : ""}`}>
               <Preview
@@ -306,12 +492,12 @@ export function ThemeStorePanel() {
                   <span className="ts-card-en faint truncate">{card.name}</span>
                 </div>
                 <div className="ts-card-badges">
-                  {card.modes.map((m) => (
-                    <PocketBadge key={m} tone="neutral" className="ts-mode">
-                      {m === "light" ? "浅色" : "深色"}
+                  {local ? <PocketBadge tone={badge.tone}>{badge.label}</PocketBadge> : null}
+                  {singleMode ? (
+                    <PocketBadge tone="neutral" className="ts-mode">
+                      {singleMode}
                     </PocketBadge>
-                  ))}
-                  <PocketBadge tone={badge.tone}>{badge.label}</PocketBadge>
+                  ) : null}
                   <span className="ts-ver mono faint">v{card.version}</span>
                 </div>
                 <div className="ts-card-desc faint" title={card.descriptionZh}>
@@ -332,13 +518,13 @@ export function ThemeStorePanel() {
                   ) : (
                     <PocketButton size="sm" disabled={busy === card.id} onClick={() => void install(card)}>
                       <Download size={13} />
-                      {busy === card.id ? "安装中…" : "安装并应用"}
+                      {busy === card.id ? "安装中…" : "安装"}
                     </PocketButton>
                   )}
                   {local && card.store ? (
                     <PocketButton size="sm" variant="soft" disabled={busy === card.id} onClick={() => void install(card)}>
                       <RefreshCw size={13} />
-                      更新到 v{card.store.version}
+                      更新 v{card.store.version}
                     </PocketButton>
                   ) : null}
                   {removable ? (
@@ -361,115 +547,7 @@ export function ThemeStorePanel() {
         })}
       </div>
 
-      <div className="ts-section">
-        <div className="ts-section-head">
-          <Store size={14} />
-          <span>主题商店源</span>
-          <span className="grow" />
-          <PocketButton size="sm" variant="soft" disabled={loading} onClick={() => void refreshAllThemeSources()}>
-            <RefreshCw size={13} />
-            {loading ? "刷新中…" : "刷新目录"}
-          </PocketButton>
-        </div>
-        {st.sources.map((src) => {
-          const cat = st.catalogs[src.id];
-          const status =
-            cat?.status === "loading"
-              ? "载入中"
-              : cat?.status === "error"
-                ? cat.error ?? "载入失败"
-                : cat?.status === "ready"
-                  ? `${cat.registry?.themes.length ?? 0} 个主题`
-                  : "未载入";
-          return (
-            <div key={src.id} className="ts-source">
-              <Globe size={14} className="ts-source-ic" />
-              <div className="ts-source-text">
-                <div className="ts-source-name truncate">
-                  {src.id === OFFICIAL_SOURCE_ID ? "官方主题源 · Crosery/herdr-pocket-themes" : cat?.registry?.store.nameZh || cat?.registry?.store.name || "自定义主题源"}
-                </div>
-                <div className="ts-source-url mono faint truncate" title={src.url}>
-                  {src.url}
-                </div>
-                <div className={`ts-source-status${cat?.status === "error" ? " is-error" : ""}`}>{status}</div>
-              </div>
-              <PocketIconButton size="sm" tooltip="刷新此源" disabled={!src.enabled || cat?.status === "loading"} onClick={() => void refreshThemeSource(src.id)}>
-                <RefreshCw size={13} />
-              </PocketIconButton>
-              {src.official ? null : (
-                <PocketIconButton size="sm" tooltip="删除此源" onClick={() => removeThemeSource(src.id)}>
-                  <Trash2 size={13} />
-                </PocketIconButton>
-              )}
-              <PocketSwitch
-                checked={src.enabled}
-                label={src.enabled ? "停用此源" : "启用此源"}
-                onCheckedChange={(v) => {
-                  toggleThemeSource(src.id, v);
-                  if (v) void refreshThemeSource(src.id);
-                }}
-              />
-            </div>
-          );
-        })}
-        <form
-          className="ts-add-source"
-          onSubmit={(e) => {
-            e.preventDefault();
-            const r = addThemeSource(newSource);
-            if (!r.ok) {
-              toast(r.error, true);
-              return;
-            }
-            setNewSource("");
-            void refreshThemeSource(r.source.id);
-          }}
-        >
-          <PocketInput mono value={newSource} placeholder="https://example.com/registry.json" onChange={(e) => setNewSource(e.target.value)} spellCheck={false} />
-          <PocketButton size="sm" variant="soft" type="submit" disabled={!newSource.trim()}>
-            <Plus size={13} />
-            添加主题源
-          </PocketButton>
-        </form>
-      </div>
-
-      <div className="ts-section">
-        <div className="ts-section-head">
-          <FileJson size={14} />
-          <span>二次开发</span>
-        </div>
-        <div className="ts-dev">
-          <PocketButton size="sm" variant="soft" onClick={() => fileRef.current?.click()}>
-            <Upload size={13} />
-            导入本地主题 JSON
-          </PocketButton>
-          <PocketButton size="sm" variant="soft" onClick={() => void exportActive()}>
-            <Download size={13} />
-            导出当前主题模板
-          </PocketButton>
-          <input
-            ref={fileRef}
-            type="file"
-            accept=".json,application/json"
-            style={{ display: "none" }}
-            onChange={(e) => {
-              void onImport(e.target.files?.[0]);
-              e.target.value = "";
-            }}
-          />
-        </div>
-        <div className="ts-hint faint">
-          <span>按 Theme Pack v1 规范编写 theme.json，同 id 重复导入即覆盖并立即生效；欢迎提交到</span>
-          <span className="mono truncate">{THEME_REPO_URL}</span>
-          <PocketIconButton
-            size="sm"
-            tooltip="复制仓库地址"
-            onClick={() => void copyToClipboard(THEME_REPO_URL).then((ok) => toast(ok ? "已复制仓库地址" : "复制失败", !ok))}
-          >
-            <Copy size={13} />
-          </PocketIconButton>
-        </div>
-      </div>
+      {hideSources ? null : <ExtensionSourcesSection />}
     </div>
   );
 }

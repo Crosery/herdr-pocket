@@ -4833,3 +4833,24 @@ export function formatModelSwitchSummary(sw: { model?: string; thinking?: string
   if (effort) return `已切换思考等级为 ${effort}`;
   return "已切换模型配置";
 }
+
+export {
+  EXTENSIONS_REPO_URL,
+  LEGACY_OFFICIAL_THEME_SOURCE_URL,
+  OFFICIAL_EXTENSIONS_SOURCE_URL,
+  compareSemver,
+  isNewerSemver,
+  normalizeOfficialExtensionSourceUrl,
+  validatePluginPack,
+  validatePluginRegistryEntry,
+  type ExtensionAuthor,
+  type ExtensionValidationResult,
+  type PluginCapabilityBinding,
+  type ExtensionPluginCategory,
+  type PluginIconName,
+  type PluginPackV1,
+  type PluginPlatform,
+  type PluginRegistryEntryV1,
+  type PluginSlashCommand,
+  type PluginWebhookPreset,
+} from "./extensions.ts";

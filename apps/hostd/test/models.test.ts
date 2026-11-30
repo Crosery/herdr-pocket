@@ -1061,3 +1061,56 @@ test("Claude 4.5 models stay 3-level while 4.7+/5.x get xhigh/max, bare CLAUDE_C
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Claude Code real-time model sync parses api-request params.model/effort and lets live [Opus 5.5] statusbar override stale JSONL", async () => {
+  const { readJsonlModelAndThinkingTail } = await import("../src/uniflo.ts");
+  const { parseTerminalModelAndThinking } = await import("@herdr-pocket/protocol");
+
+  const dir = mkdtempSync(join(tmpdir(), "pocket-claude-apireq-"));
+  try {
+    const jsonl = join(dir, "session.jsonl");
+    writeFileSync(
+      jsonl,
+      [
+        JSON.stringify({ type: "assistant", message: { model: "claude-fable-5-2" } }),
+        JSON.stringify({ type: "assistant", message: { model: "<synthetic>" } }),
+        JSON.stringify({
+          type: "api-request",
+          querySource: "repl_main_thread",
+          params: { model: "claude-opus-5-5", output_config: { effort: "xhigh" } },
+        }),
+        JSON.stringify({
+          type: "api-request",
+          querySource: "prompt_suggestion",
+          params: { model: "claude-haiku-4-5" },
+        }),
+      ].join("\n") + "\n",
+    );
+    const tail = readJsonlModelAndThinkingTail(jsonl);
+    assert.equal(tail.model, "claude-opus-5-5");
+    assert.equal(tail.thinkingLevel, "xhigh");
+
+    // Multi-line Claude Code terminal footer (`◉ xhigh · /effort` above `[Opus 5.5] | tmp | ...`)
+    const screen = [
+      "· Working…",
+      "                                        ◉ xhigh · /effort",
+      "─────────────────────────────────────────────────────────",
+      "> ",
+      "[Opus 5.5] | tmp | quirky-strolling-nautilus | 18h 45m",
+      "1 CLAUDE.md | 3 MCPs | 15 钩子",
+    ].join("\n");
+    const parsedScreen = parseTerminalModelAndThinking("claude-code", screen);
+    assert.equal(parsedScreen.currentModel, "claude-opus-5-5");
+    assert.equal(parsedScreen.currentThinking, "xhigh");
+
+    // Live terminal statusbar overrides stale agent.model ("claude-fable-5-2")
+    const liveOut = await getAgentModels(
+      { ...hcAgent, harness: "claude-code", model: "claude-fable-5-2", thinkingLevel: "high" },
+      { homeDir: dir, unifloReady: false, readTerminalTail: async () => screen },
+    );
+    assert.equal(liveOut.currentModel, "claude-opus-5-5");
+    assert.equal(liveOut.currentThinking, "xhigh");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

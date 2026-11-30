@@ -1,28 +1,49 @@
-import { useEffect, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import {
+  Bell,
+  Blocks,
   BookOpen,
+  Code,
   Database,
+  Download,
+  FileText,
   FolderSearch,
   Globe,
-  MousePointerClick,
   Plus,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  Sparkles,
   Terminal,
   Trash2,
   Webhook,
 } from "lucide-react";
-import type { AssistantPluginId, AssistantWebhookTool, PocketPluginId } from "@herdr-pocket/protocol";
+import type { AssistantPluginId, AssistantWebhookTool, PluginIconName } from "@herdr-pocket/protocol";
 import { PocketBadge, PocketButton, PocketCard, PocketInput, PocketSwitch, useToast } from "../../components/PocketUI";
+import { ExtensionSourcesSection, ThemeStorePanel } from "../../components/ThemeStorePanel";
 import {
   assistantStore,
   loadAssistantSettings,
   resolveAssistantPlugins,
   updateAssistantSettings,
 } from "../../lib/assistant";
+import {
+  buildPluginMarketplace,
+  getInstalledWebhookPresets,
+  installPluginFromStore,
+  pluginStore,
+  setInstalledPluginEnabled,
+  uninstallPlugin,
+  type PluginMarketplaceItem,
+} from "../../lib/extensions";
 import { localHostIdStore } from "../../lib/fonts";
 import { setConfig, useClientConfig } from "../../lib/config";
 import { liveStore, settingsStore } from "../../lib/store";
+import { refreshAllThemeSources, themeStore } from "../../lib/themes";
 import { closeSettingsFrame, openAiBrowserTab } from "../../shell/shellStore";
-import { PaneTitle, SetHeading, SetRow } from "./rows";
+import { SetHeading, SetRow } from "./rows";
+
+export type MarketplaceTab = "all" | "themes" | "plugins" | "installed" | "sources";
 
 const TAG_STYLE: CSSProperties = {
   fontSize: "calc(11px * var(--ts, 1))",
@@ -34,73 +55,40 @@ const TAG_STYLE: CSSProperties = {
   lineHeight: 1.45,
 };
 
-const XIAOYANG_PLUGINS: Array<{
+const PLUGIN_ICONS: Record<PluginIconName, typeof Globe> = {
+  globe: Globe,
+  terminal: Terminal,
+  database: Database,
+  "folder-search": FolderSearch,
+  "book-open": BookOpen,
+  webhook: Webhook,
+  bell: Bell,
+  code: Code,
+  "shield-alert": ShieldAlert,
+  "file-text": FileText,
+  sparkles: Sparkles,
+  blocks: Blocks,
+};
+
+const CATEGORY_LABELS: Record<PluginMarketplaceItem["category"], string> = {
+  capability: "浏览器",
+  webhook: "通知",
+  commands: "指令",
+  workflow: "工作流",
+};
+
+/** Built-in assistant plugins installed by default. AI Browser is NOT built-in; it is installed from the store. */
+const BASE_ASSISTANT_PLUGINS: Array<{
   id: AssistantPluginId;
   title: string;
   about: string;
-  tags: string[];
   icon: typeof Globe;
 }> = [
-  {
-    id: "herdr",
-    title: "Herdr",
-    about: "空间、终端与会话管理",
-    tags: ["list_agents", "herdr_do", "+11"],
-    icon: Terminal,
-  },
-  {
-    id: "uniflo",
-    title: "Uniflo",
-    about: "会话历史、检索与用量查询",
-    tags: ["search_sessions", "usage", "+3"],
-    icon: Database,
-  },
-  {
-    id: "browser",
-    title: "AI 浏览器操作",
-    about: "网页浏览、操作与接口抓包",
-    tags: ["browser_act", "browser_run", "browser_net"],
-    icon: MousePointerClick,
-  },
-  {
-    id: "workspace",
-    title: "代码与 Git",
-    about: "文件读取、搜索与 Git 状态",
-    tags: ["inspect_workspace"],
-    icon: FolderSearch,
-  },
-  {
-    id: "webfetch",
-    title: "网页阅读",
-    about: "抓取公开网页并提取正文",
-    tags: ["fetch_webpage"],
-    icon: BookOpen,
-  },
-  {
-    id: "webhooks",
-    title: "Webhook",
-    about: "通知外部服务",
-    tags: ["webhook_*"],
-    icon: Webhook,
-  },
-];
-
-const POCKET_PLUGINS: Array<{
-  id: PocketPluginId;
-  title: string;
-  categoryLabel: string;
-  cli: string;
-  about: string;
-  icon: typeof Globe;
-}> = [
-  {
-    id: "ai-browser",
-    title: "AI 浏览器",
-    categoryLabel: "操作流",
-    cli: "herdr-pocket browser",
-    about: "内置跨平台浏览器，提供页面操作流、主标签画面与接口抓包",
-    icon: Globe,
-  },
+  { id: "herdr", title: "Herdr", about: "空间、终端与会话管理", icon: Terminal },
+  { id: "uniflo", title: "Uniflo", about: "会话历史、检索与用量", icon: Database },
+  { id: "workspace", title: "代码与 Git", about: "文件读取、搜索与 Git 状态", icon: FolderSearch },
+  { id: "webfetch", title: "网页阅读", about: "抓取公开网页正文", icon: BookOpen },
+  { id: "webhooks", title: "Webhook", about: "通知外部服务", icon: Webhook },
 ];
 
 function slugifyHookId(raw: string, existing: AssistantWebhookTool[]): string {
@@ -118,12 +106,18 @@ function slugifyHookId(raw: string, existing: AssistantWebhookTool[]): string {
   return `${base.slice(0, 20)}_${i}`;
 }
 
-export function PluginsPane() {
+export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded?: boolean; initialTab?: MarketplaceTab } = {}) {
   const toast = useToast();
   const cfg = useClientConfig();
   const server = settingsStore.use((s) => s.server);
   const assistantSettings = assistantStore.use((s) => s.settings);
+  const ts = themeStore.use((s) => s);
+  const ps = pluginStore.use((s) => s);
+
+  const [tab, setTab] = useState<MarketplaceTab>(initialTab);
+  const [query, setQuery] = useState("");
   const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [busyPlugin, setBusyPlugin] = useState<string | null>(null);
   const [addingHook, setAddingHook] = useState(false);
   const [hookName, setHookName] = useState("");
   const [hookDesc, setHookDesc] = useState("");
@@ -131,22 +125,120 @@ export function PluginsPane() {
   const [hookSecret, setHookSecret] = useState("");
 
   useEffect(() => {
-    if (!server) return;
-    void loadAssistantSettings().catch(() => undefined);
+    setTab(initialTab);
+  }, [initialTab]);
+
+  useEffect(() => {
+    if (server) void loadAssistantSettings().catch(() => undefined);
   }, [server]);
+
+  useEffect(() => {
+    const anyLoaded = Object.values(themeStore.get().catalogs).some((c) => c.status !== "idle");
+    if (!anyLoaded) void refreshAllThemeSources();
+  }, []);
 
   const plugins = resolveAssistantPlugins(assistantSettings.plugins);
   const webhooks = assistantSettings.webhooks ?? [];
+  const loadingCatalog = ts.sources.some((s) => s.enabled && ts.catalogs[s.id]?.status === "loading");
 
-  const toggleAiBrowser = async (next: boolean) => {
-    setSavingKey("ai-browser");
+  const queryWords = useMemo(() => query.trim().toLowerCase().split(/\s+/).filter(Boolean), [query]);
+  const matchesQuery = (hay: string) => queryWords.length === 0 || queryWords.every((w) => hay.toLowerCase().includes(w));
+
+  // Installable store/local plugin packs (includes AI Browser; excludes the 5 built-in assistant capability manifests).
+  const allStorePlugins = useMemo(() => buildPluginMarketplace(query, ps, ts), [query, ps, ts]);
+  const downloadablePlugins = useMemo(() => {
+    const list: PluginMarketplaceItem[] = [];
+    let hasAiBrowser = false;
+    for (const p of allStorePlugins) {
+      if (p.category === "capability" && p.id !== "ai-browser") continue;
+      const isAiBrowser = p.id === "ai-browser";
+      if (isAiBrowser) hasAiBrowser = true;
+      // Preserve legacy installs where config.plugins.aiBrowser was already enabled before store tracking.
+      const installed = isAiBrowser ? p.installed || cfg.plugins.aiBrowser : p.installed;
+      const enabled = isAiBrowser ? cfg.plugins.aiBrowser && (p.installed ? p.enabled : true) : p.enabled;
+      if (tab === "installed" && !installed) continue;
+      list.push({ ...p, installed, enabled });
+    }
+    if (!hasAiBrowser && cfg.plugins.aiBrowser && matchesQuery("ai-browser AI 浏览器 browser cdp")) {
+      list.unshift({
+        id: "ai-browser",
+        name: "AI Browser",
+        nameZh: "AI 浏览器",
+        version: "1.0.0",
+        category: "capability",
+        icon: "globe",
+        descriptionZh: "跨平台浏览器，支持操作流与接口抓包",
+        tags: ["browser", "cdp"],
+        platforms: ["desktop", "h5", "mobile"],
+        installed: true,
+        enabled: true,
+        source: "store",
+      });
+    }
+    return list;
+  }, [allStorePlugins, cfg.plugins.aiBrowser, queryWords, tab]);
+
+  const webhookPresets = useMemo(() => getInstalledWebhookPresets(ps), [ps]);
+
+  const filteredBasePlugins = useMemo(
+    () =>
+      BASE_ASSISTANT_PLUGINS.filter((item) => matchesQuery(`${item.id} ${item.title} ${item.about}`)),
+    [queryWords],
+  );
+
+  const syncAiBrowserState = async (enabled: boolean) => {
+    await setConfig("plugins.aiBrowser", enabled);
+    if (server && plugins.browser !== enabled) {
+      await updateAssistantSettings({ plugins: { ...plugins, browser: enabled } }).catch(() => undefined);
+    }
+  };
+
+  const handleInstallPlugin = async (item: PluginMarketplaceItem) => {
+    const target = item.updateAvailable ?? item.store;
+    if (!target) return;
+    setBusyPlugin(item.id);
     try {
-      await setConfig("plugins.aiBrowser", next);
-      toast(next ? "已启用 AI 浏览器" : "已关闭 AI 浏览器");
+      const pack = await installPluginFromStore(target.sourceId, target.entry);
+      if (item.id === "ai-browser") {
+        await syncAiBrowserState(true);
+      }
+      toast(`${item.installed ? "已更新" : "已安装"}「${pack.nameZh}」`);
     } catch (e) {
       toast((e as Error).message, true);
     } finally {
-      setSavingKey(null);
+      setBusyPlugin(null);
+    }
+  };
+
+  const handleTogglePlugin = async (item: PluginMarketplaceItem, next: boolean) => {
+    setBusyPlugin(item.id);
+    try {
+      if (ps.installed.some((p) => p.pack.id === item.id)) {
+        setInstalledPluginEnabled(item.id, next);
+      }
+      if (item.id === "ai-browser") {
+        await syncAiBrowserState(next);
+      }
+      toast(next ? `已启用「${item.nameZh}」` : `已停用「${item.nameZh}」`);
+    } catch (e) {
+      toast((e as Error).message, true);
+    } finally {
+      setBusyPlugin(null);
+    }
+  };
+
+  const handleUninstallPlugin = async (item: PluginMarketplaceItem) => {
+    setBusyPlugin(item.id);
+    try {
+      uninstallPlugin(item.id);
+      if (item.id === "ai-browser") {
+        await syncAiBrowserState(false);
+      }
+      toast(`已卸载「${item.nameZh}」`);
+    } catch (e) {
+      toast((e as Error).message, true);
+    } finally {
+      setBusyPlugin(null);
     }
   };
 
@@ -159,7 +251,7 @@ export function PluginsPane() {
       Object.values(devs).find((d) => d.kind === "host")?.id ||
       "";
     if (!hostId) {
-      toast("请先连接至少一台主机或进入演示模式", true);
+      toast("请先连接主机", true);
       return;
     }
     closeSettingsFrame();
@@ -168,13 +260,13 @@ export function PluginsPane() {
 
   const toggleAssistantPlugin = async (id: AssistantPluginId, next: boolean) => {
     if (!server) {
-      toast("请先连接中继或进入演示模式", true);
+      toast("请先连接中继", true);
       return;
     }
     setSavingKey(id);
     try {
       await updateAssistantSettings({ plugins: { ...plugins, [id]: next } });
-      toast(next ? "已启用插件" : "已关闭插件");
+      toast(next ? "已启用" : "已关闭");
     } catch (e) {
       toast((e as Error).message, true);
     } finally {
@@ -186,16 +278,16 @@ export function PluginsPane() {
     const name = hookName.trim();
     const url = hookUrl.trim();
     if (!name || !url) {
-      toast("请填写名称与 HTTP/HTTPS URL", true);
+      toast("请填写名称与地址", true);
       return;
     }
     try {
       const parsed = new URL(url);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        throw new Error("URL 必须以 http:// 或 https:// 开头");
+        throw new Error("地址需以 http:// 或 https:// 开头");
       }
     } catch (e) {
-      toast((e as Error).message || "URL 格式不正确", true);
+      toast((e as Error).message || "地址格式错误", true);
       return;
     }
     setSavingKey("webhooks");
@@ -205,7 +297,7 @@ export function PluginsPane() {
         {
           id: slugifyHookId(name, webhooks),
           name,
-          description: hookDesc.trim() || `调用自定义 Webhook「${name}」`,
+          description: hookDesc.trim() || name,
           url,
           ...(hookSecret.trim() ? { secretHeader: hookSecret.trim() } : {}),
         },
@@ -230,9 +322,8 @@ export function PluginsPane() {
   const removeWebhook = async (id: string) => {
     setSavingKey(`rm-${id}`);
     try {
-      const next = webhooks.filter((w) => w.id !== id);
-      await updateAssistantSettings({ webhooks: next });
-      toast("已移除 Webhook");
+      await updateAssistantSettings({ webhooks: webhooks.filter((w) => w.id !== id) });
+      toast("已移除");
     } catch (e) {
       toast((e as Error).message, true);
     } finally {
@@ -240,177 +331,271 @@ export function PluginsPane() {
     }
   };
 
+  const showThemes = tab === "all" || tab === "themes" || tab === "installed";
+  const showPlugins = tab === "all" || tab === "plugins" || tab === "installed";
+  const showSources = tab === "sources";
+  const showSectionTitles = tab === "all" || tab === "installed";
+
   return (
-    <div className="pane">
-      <PaneTitle title="插件中心" />
-
-      <SetHeading>小羊助理插件</SetHeading>
-      {!server ? (
-        <div className="faint" style={{ padding: "4px 0 8px" }}>
-          连接中继或进入演示模式后可调整小羊插件开关。
-        </div>
-      ) : null}
-
-      {XIAOYANG_PLUGINS.map((item) => {
-        const Icon = item.icon;
-        const checked = plugins[item.id];
-        return (
-          <SetRow
-            key={item.id}
-            title={
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
-                <Icon size={15} style={{ color: "var(--primary)", flex: "none" }} />
-                <span>{item.title}</span>
-                {item.tags.map((tag) => (
-                  <code key={tag} className="mono" style={TAG_STYLE}>
-                    {tag}
-                  </code>
-                ))}
-              </span>
-            }
-            about={
-              item.id === "browser" && checked && !cfg.plugins.aiBrowser ? (
-                <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-                  <span>{item.about}</span>
-                  <span style={{ color: "var(--blush-text)", fontWeight: 600 }}>
-                    需同时开启下方「AI 浏览器」插件。
-                  </span>
-                </div>
-              ) : (
-                item.about
-              )
-            }
-          >
-            <PocketSwitch
-              checked={checked}
-              disabled={!server || savingKey === item.id}
-              label={item.title}
-              onCheckedChange={(v) => void toggleAssistantPlugin(item.id, v)}
+    <div className={embedded ? "ext-mkt" : "pane ext-mkt"}>
+      <div className="ext-mkt-head">
+        {!showSources ? (
+          <div className="ts-search">
+            <Search size={14} />
+            <PocketInput
+              value={query}
+              placeholder="搜索主题或插件"
+              onChange={(e) => setQuery(e.target.value)}
+              spellCheck={false}
             />
-          </SetRow>
-        );
-      })}
-
-      {(plugins.webhooks || webhooks.length > 0) && server ? (
-        <div style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 10 }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <span style={{ fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
-              Webhook 列表（{webhooks.length}/16）
-            </span>
-            <PocketButton size="sm" variant="soft" onClick={() => setAddingHook((v) => !v)}>
-              <Plus size={13} />
-              <span>{addingHook ? "收起" : "新增 Webhook"}</span>
-            </PocketButton>
           </div>
-
-          {addingHook ? (
-            <PocketCard>
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                <PocketInput
-                  value={hookName}
-                  onChange={(e) => setHookName(e.target.value)}
-                  placeholder="名称（如：触发部署）"
-                />
-                <PocketInput
-                  value={hookDesc}
-                  onChange={(e) => setHookDesc(e.target.value)}
-                  placeholder="用途说明（可选）"
-                />
-                <PocketInput
-                  value={hookUrl}
-                  onChange={(e) => setHookUrl(e.target.value)}
-                  placeholder="https://hooks.example.com/trigger"
-                  spellCheck={false}
-                />
-                <PocketInput
-                  value={hookSecret}
-                  onChange={(e) => setHookSecret(e.target.value)}
-                  placeholder="X-Webhook-Secret（可选）"
-                  spellCheck={false}
-                />
-                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                  <PocketButton size="sm" variant="ghost" onClick={() => setAddingHook(false)}>
-                    取消
-                  </PocketButton>
-                  <PocketButton
-                    size="sm"
-                    variant="primary"
-                    disabled={savingKey === "webhooks"}
-                    onClick={() => void addWebhook()}
-                  >
-                    保存
-                  </PocketButton>
-                </div>
-              </div>
-            </PocketCard>
-          ) : null}
-
-          {webhooks.map((w) => (
-            <PocketCard key={w.id}>
-              <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
-                <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 3 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <strong style={{ color: "var(--ink)", fontSize: "calc(13px * var(--ts, 1))" }}>{w.name}</strong>
-                    <code className="mono" style={TAG_STYLE}>
-                      webhook_{w.id}
-                    </code>
-                    {w.secretHeader ? <PocketBadge tone="mint">已设密钥</PocketBadge> : null}
-                  </div>
-                  <div style={{ fontSize: "calc(12px * var(--ts, 1))", color: "var(--muted)" }}>{w.description}</div>
-                  <div className="mono truncate" style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--faint)" }}>
-                    {w.url}
-                  </div>
-                </div>
-                <PocketButton
-                  size="sm"
-                  variant="ghost"
-                  aria-label={`移除 ${w.name}`}
-                  disabled={savingKey === `rm-${w.id}`}
-                  onClick={() => void removeWebhook(w.id)}
-                >
-                  <Trash2 size={14} />
-                </PocketButton>
-              </div>
-            </PocketCard>
+        ) : null}
+        <div className="segmented" role="tablist" aria-label="扩展市场分类">
+          {(
+            [
+              ["all", "全部"],
+              ["themes", "主题"],
+              ["plugins", "插件"],
+              ["installed", "已安装"],
+              ["sources", "扩展源"],
+            ] as const
+          ).map(([v, label]) => (
+            <button key={v} role="tab" aria-selected={tab === v} className={tab === v ? "active" : ""} onClick={() => setTab(v)}>
+              {label}
+            </button>
           ))}
         </div>
+      </div>
+
+      {showThemes ? (
+        <>
+          {showSectionTitles ? <SetHeading>主题</SetHeading> : null}
+          <ThemeStorePanel
+            hideActiveRow
+            hideToolbar
+            hideSources
+            externalQuery={query}
+            externalFilter={tab === "installed" ? "installed" : "all"}
+          />
+        </>
       ) : null}
 
-      <SetHeading>Herdr Pocket 插件</SetHeading>
-      {POCKET_PLUGINS.map((item) => {
-        const Icon = item.icon;
-        const checked = cfg.plugins.aiBrowser;
-        return (
-          <SetRow
-            key={item.id}
-            title={
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
-                <Icon size={15} style={{ color: "var(--primary)", flex: "none" }} />
-                <span>{item.title}</span>
-                <PocketBadge tone="lav">{item.categoryLabel}</PocketBadge>
-                <code className="mono" style={TAG_STYLE}>
-                  {item.cli}
-                </code>
-              </span>
-            }
-            about={item.about}
-          >
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
-              {checked ? (
-                <PocketButton size="sm" variant="soft" onClick={handleOpenAiBrowser}>
-                  打开标签
-                </PocketButton>
-              ) : null}
-              <PocketSwitch
-                checked={checked}
-                disabled={savingKey === item.id}
-                label={item.title}
-                onCheckedChange={(v) => void toggleAiBrowser(v)}
-              />
+      {showPlugins ? (
+        <>
+          {showSectionTitles ? <SetHeading>插件</SetHeading> : null}
+          {downloadablePlugins.length === 0 ? (
+            <div className="faint" style={{ fontSize: "calc(12.5px * var(--ts, 1))", padding: "6px 0" }}>
+              {loadingCatalog ? "加载中…" : tab === "installed" ? "暂无已安装扩展插件" : "无匹配插件"}
             </div>
-          </SetRow>
-        );
-      })}
+          ) : (
+            <div className="ext-plugin-grid" role="list">
+              {downloadablePlugins.map((item) => {
+                const Icon = PLUGIN_ICONS[item.icon] ?? Blocks;
+                const busy = busyPlugin === item.id;
+                return (
+                  <article key={item.id} role="listitem" className={`ext-plugin-card${item.installed ? " is-installed" : ""}`}>
+                    <div className="ext-plugin-top">
+                      <span className="ext-plugin-icon" aria-hidden="true">
+                        <Icon size={16} />
+                      </span>
+                      <div className="ext-plugin-meta">
+                        <div className="ext-plugin-title">
+                          <span className="truncate">{item.nameZh}</span>
+                          <span className="ts-ver mono faint">v{item.version}</span>
+                        </div>
+                        <div className="ts-card-badges">
+                          <PocketBadge tone={item.category === "commands" ? "lav" : "sky"}>
+                            {CATEGORY_LABELS[item.category]}
+                          </PocketBadge>
+                          {item.installed ? (
+                            <PocketBadge tone="mint">{item.source === "local" ? "本地" : "已安装"}</PocketBadge>
+                          ) : null}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="ext-plugin-desc" title={item.descriptionZh}>
+                      {item.descriptionZh}
+                    </div>
+                    <div className="ext-plugin-foot">
+                      {item.installed ? (
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <PocketSwitch
+                            checked={item.enabled}
+                            disabled={busy}
+                            label={item.nameZh}
+                            onCheckedChange={(v) => void handleTogglePlugin(item, v)}
+                          />
+                          {item.id === "ai-browser" && item.enabled ? (
+                            <PocketButton size="sm" variant="soft" onClick={handleOpenAiBrowser}>
+                              打开
+                            </PocketButton>
+                          ) : null}
+                          {item.updateAvailable ? (
+                            <PocketButton
+                              size="sm"
+                              variant="soft"
+                              disabled={busy}
+                              onClick={() => void handleInstallPlugin(item)}
+                            >
+                              <RefreshCw size={13} />
+                              更新 v{item.updateAvailable.version}
+                            </PocketButton>
+                          ) : null}
+                          <PocketButton
+                            size="sm"
+                            variant="ghost"
+                            disabled={busy}
+                            onClick={() => void handleUninstallPlugin(item)}
+                          >
+                            <Trash2 size={13} />
+                            卸载
+                          </PocketButton>
+                        </div>
+                      ) : (
+                        <PocketButton size="sm" disabled={busy} onClick={() => void handleInstallPlugin(item)}>
+                          <Download size={13} />
+                          {busy ? "安装中…" : "安装"}
+                        </PocketButton>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+
+          {filteredBasePlugins.length > 0 ? (
+            <>
+              <SetHeading>基础插件</SetHeading>
+              {filteredBasePlugins.map((item) => {
+                const Icon = item.icon;
+                const checked = plugins[item.id];
+                return (
+                  <SetRow
+                    key={item.id}
+                    title={
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                        <Icon size={15} style={{ color: "var(--primary)", flex: "none" }} />
+                        <span>{item.title}</span>
+                      </span>
+                    }
+                    about={item.about}
+                  >
+                    <PocketSwitch
+                      checked={checked}
+                      disabled={!server || savingKey === item.id}
+                      label={item.title}
+                      onCheckedChange={(v) => void toggleAssistantPlugin(item.id, v)}
+                    />
+                  </SetRow>
+                );
+              })}
+            </>
+          ) : null}
+
+          {(plugins.webhooks || webhooks.length > 0 || webhookPresets.length > 0) && server ? (
+            <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 10 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <span style={{ fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
+                  Webhook（{webhooks.length}/16）
+                </span>
+                <PocketButton size="sm" variant="soft" onClick={() => setAddingHook((v) => !v)}>
+                  <Plus size={13} />
+                  <span>{addingHook ? "收起" : "新增"}</span>
+                </PocketButton>
+              </div>
+
+              {webhookPresets.length > 0 ? (
+                <div className="ext-preset-strip">
+                  <span className="faint">模板：</span>
+                  {webhookPresets.map((preset) => (
+                    <PocketButton
+                      key={preset.pluginId}
+                      size="sm"
+                      variant="soft"
+                      onClick={() => {
+                        setHookName(preset.defaultName);
+                        setHookDesc(preset.description);
+                        setHookUrl("");
+                        setHookSecret("");
+                        setAddingHook(true);
+                        toast(`已套用「${preset.defaultName}」`);
+                      }}
+                    >
+                      <Bell size={12} />
+                      {preset.defaultName}
+                    </PocketButton>
+                  ))}
+                </div>
+              ) : null}
+
+              {addingHook ? (
+                <PocketCard>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    <PocketInput value={hookName} onChange={(e) => setHookName(e.target.value)} placeholder="名称" />
+                    <PocketInput value={hookDesc} onChange={(e) => setHookDesc(e.target.value)} placeholder="说明（可选）" />
+                    <PocketInput
+                      value={hookUrl}
+                      onChange={(e) => setHookUrl(e.target.value)}
+                      placeholder="https://hooks.example.com/trigger"
+                      spellCheck={false}
+                    />
+                    <PocketInput
+                      value={hookSecret}
+                      onChange={(e) => setHookSecret(e.target.value)}
+                      placeholder="X-Webhook-Secret（可选）"
+                      spellCheck={false}
+                    />
+                    <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                      <PocketButton size="sm" variant="ghost" onClick={() => setAddingHook(false)}>
+                        取消
+                      </PocketButton>
+                      <PocketButton
+                        size="sm"
+                        variant="primary"
+                        disabled={savingKey === "webhooks"}
+                        onClick={() => void addWebhook()}
+                      >
+                        保存
+                      </PocketButton>
+                    </div>
+                  </div>
+                </PocketCard>
+              ) : null}
+
+              {webhooks.map((w) => (
+                <PocketCard key={w.id}>
+                  <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
+                    <div style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 3 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <strong style={{ color: "var(--ink)", fontSize: "calc(13px * var(--ts, 1))" }}>{w.name}</strong>
+                        <code className="mono" style={TAG_STYLE}>
+                          webhook_{w.id}
+                        </code>
+                        {w.secretHeader ? <PocketBadge tone="mint">已设密钥</PocketBadge> : null}
+                      </div>
+                      <div className="mono truncate" style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--faint)" }}>
+                        {w.url}
+                      </div>
+                    </div>
+                    <PocketButton
+                      size="sm"
+                      variant="ghost"
+                      aria-label={`移除 ${w.name}`}
+                      disabled={savingKey === `rm-${w.id}`}
+                      onClick={() => void removeWebhook(w.id)}
+                    >
+                      <Trash2 size={14} />
+                    </PocketButton>
+                  </div>
+                </PocketCard>
+              ))}
+            </div>
+          ) : null}
+        </>
+      ) : null}
+
+      {showSources ? <ExtensionSourcesSection /> : null}
     </div>
   );
 }

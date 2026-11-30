@@ -4,7 +4,7 @@ import { configKeySpec, type Device } from "@herdr-pocket/protocol";
 import { VendorIcon } from "../../components/MascotAndVendor";
 import { PocketBadge, PocketButton, PocketInput, PocketSelect, PocketSwitch, useToast } from "../../components/PocketUI";
 import { LocalHostDeps } from "../../components/LocalHostDeps";
-import { ThemeStorePanel } from "../../components/ThemeStorePanel";
+import { ActiveThemeRow } from "../../components/ThemeStorePanel";
 import { PermissionCards, prettyHotkey } from "../../components/VoiceInput";
 import { serverLabel } from "../../components/Sidebar";
 import { appVersion, copyToClipboard } from "../../lib/bridge";
@@ -918,10 +918,9 @@ export function SidebarWorkspaceUxRows() {
 export function LookPane() {
   return (
     <div className="pane">
-      <PaneTitle title="外观与主题" />
-      <SetHeading>明暗与配色主题</SetHeading>
+      <SetHeading>主题</SetHeading>
       <ThemeRow />
-      <ThemeStorePanel />
+      <ActiveThemeRow onOpenMarketplace={() => openSettingsFrame("plugins", "themes")} />
       <H5LayoutModeRow />
       <SetHeading>大小与字体</SetHeading>
       <TextScaleRow />

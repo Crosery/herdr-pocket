@@ -4,6 +4,7 @@ import { useColorScheme } from "react-native";
 import { MD3DarkTheme, MD3LightTheme, PaperProvider, type MD3Theme } from "react-native-paper";
 import type { MD3Type } from "react-native-paper/lib/typescript/types";
 import { useSettings } from "../lib/store";
+import { getActiveMobileThemePack, useExtensions } from "../lib/extensions";
 import { fonts, makePalette, type Palette } from "./tokens";
 
 const PaletteContext = createContext<Palette>(makePalette(false));
@@ -80,10 +81,17 @@ function paperTheme(p: Palette): MD3Theme {
 export function ThemeRoot({ children }: { children: ReactNode }) {
   const scheme = useColorScheme();
   const mode = useSettings((s) => s.themeMode);
+  const activeThemeId = useExtensions((s) => s.activeThemeId);
+  const installedThemes = useExtensions((s) => s.installedThemes);
   // A new look re-renders everything on screen. Deferred, the tap that picked it is answered
   // first (the tile shows it selected) and the new colours follow as one interruptible render.
   const dark = useDeferredValue(mode === "system" ? scheme === "dark" : mode === "dark");
-  const palette = useMemo(() => makePalette(dark), [dark]);
+  const deferredThemeId = useDeferredValue(activeThemeId);
+  const activePack = useMemo(
+    () => getActiveMobileThemePack({ ...useExtensions.getState(), activeThemeId: deferredThemeId, installedThemes }),
+    [deferredThemeId, installedThemes],
+  );
+  const palette = useMemo(() => makePalette(dark, activePack), [dark, activePack]);
   const theme = useMemo(() => paperTheme(palette), [palette]);
   useEffect(() => {
     // Window background shows behind the gesture bar on edge-to-edge Android.

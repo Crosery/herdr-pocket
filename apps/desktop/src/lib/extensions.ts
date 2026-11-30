@@ -1,0 +1,296 @@
+/**
+ * Downloadable Plugin Packs client for the unified Herdr Pocket Extensions Marketplace
+ * (https://github.com/Crosery/herdr-pocket-extensions).
+ *
+ * Reuses the shared extension sources, mirror racing, and SHA-256 verification from `themes.ts`.
+ * Optional plugins install on demand with zero permanent dependency overhead.
+ */
+import { useSyncExternalStore } from "react";
+import {
+  isNewerSemver,
+  validatePluginPack,
+  type PluginPackV1,
+  type PluginRegistryEntryV1,
+  type PluginSlashCommand,
+  type PluginWebhookPreset,
+} from "@herdr-pocket/protocol";
+import {
+  fetchTextWithMirrors,
+  pluginFileUrl,
+  storePluginEntries,
+  themeStore,
+  type FetchTextOptions,
+} from "./themes";
+
+export interface InstalledPlugin {
+  pack: PluginPackV1;
+  source: "store" | "local";
+  sourceId?: string;
+  sha256?: string;
+  enabled: boolean;
+  installedAt: number;
+}
+
+export interface PluginStoreState {
+  installed: InstalledPlugin[];
+}
+
+const INSTALLED_PLUGINS_KEY = "herdr-pocket-plugins-installed-v1";
+
+function storage(): Storage | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function loadInstalledPlugins(): InstalledPlugin[] {
+  try {
+    const raw = storage()?.getItem(INSTALLED_PLUGINS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: InstalledPlugin[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as Record<string, unknown>;
+      if (obj.source !== "store" && obj.source !== "local") continue;
+      const v = validatePluginPack(obj.pack);
+      if (!v.ok) continue;
+      out.push({
+        pack: v.value,
+        source: obj.source,
+        ...(typeof obj.sourceId === "string" ? { sourceId: obj.sourceId } : {}),
+        ...(typeof obj.sha256 === "string" ? { sha256: obj.sha256 } : {}),
+        enabled: obj.enabled !== false,
+        installedAt: typeof obj.installedAt === "number" ? obj.installedAt : 0,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function saveInstalledPlugins(list: InstalledPlugin[]): void {
+  try {
+    storage()?.setItem(INSTALLED_PLUGINS_KEY, JSON.stringify(list));
+  } catch {
+    // storage unavailable
+  }
+}
+
+let state: PluginStoreState = { installed: loadInstalledPlugins() };
+const listeners = new Set<() => void>();
+
+function setState(next: PluginStoreState): void {
+  state = next;
+  for (const l of listeners) l();
+}
+
+export const pluginStore = {
+  get: (): PluginStoreState => state,
+  subscribe(fn: () => void): () => void {
+    listeners.add(fn);
+    return () => {
+      listeners.delete(fn);
+    };
+  },
+  use<U>(selector: (s: PluginStoreState) => U): U {
+    return useSyncExternalStore(pluginStore.subscribe, () => selector(state), () => selector(state));
+  },
+  reloadFromStorage(): void {
+    setState({ installed: loadInstalledPlugins() });
+  },
+};
+
+function upsertInstalledPlugin(entry: InstalledPlugin): void {
+  const next = [...state.installed.filter((p) => p.pack.id !== entry.pack.id), entry];
+  saveInstalledPlugins(next);
+  setState({ installed: next });
+}
+
+export async function installPluginFromStore(
+  sourceId: string,
+  entry: PluginRegistryEntryV1,
+  opts: FetchTextOptions = {},
+): Promise<PluginPackV1> {
+  const src = themeStore.get().sources.find((s) => s.id === sourceId);
+  if (!src) throw new Error("扩展源不存在");
+  const { text } = await fetchTextWithMirrors(pluginFileUrl(src, entry), { ...opts, expectedSha256: entry.sha256 });
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new Error("plugin.json 不是有效的 JSON");
+  }
+  const r = validatePluginPack(raw);
+  if (!r.ok) throw new Error(`插件校验失败：${r.errors.slice(0, 3).join("；")}`);
+  if (r.value.id !== entry.id) throw new Error("插件文件 id 与商店条目不一致");
+  upsertInstalledPlugin({
+    pack: r.value,
+    source: "store",
+    sourceId,
+    sha256: entry.sha256,
+    enabled: true,
+    installedAt: Date.now(),
+  });
+  return r.value;
+}
+
+export function importPluginJson(text: string): { ok: true; pack: PluginPackV1; replaced: boolean } | { ok: false; errors: string[] } {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return { ok: false, errors: ["文件内容不是有效的 JSON"] };
+  }
+  const r = validatePluginPack(raw);
+  if (!r.ok) return r;
+  const replaced = state.installed.some((p) => p.pack.id === r.value.id);
+  upsertInstalledPlugin({
+    pack: r.value,
+    source: "local",
+    enabled: true,
+    installedAt: Date.now(),
+  });
+  return { ok: true, pack: r.value, replaced };
+}
+
+export function setInstalledPluginEnabled(id: string, enabled: boolean): void {
+  const next = state.installed.map((p) => (p.pack.id === id ? { ...p, enabled } : p));
+  saveInstalledPlugins(next);
+  setState({ installed: next });
+}
+
+export function uninstallPlugin(id: string): void {
+  const next = state.installed.filter((p) => p.pack.id !== id);
+  saveInstalledPlugins(next);
+  setState({ installed: next });
+}
+
+export interface PluginMarketplaceItem {
+  id: string;
+  name: string;
+  nameZh: string;
+  version: string;
+  category: PluginPackV1["category"];
+  icon: PluginPackV1["icon"];
+  descriptionZh: string;
+  tags: string[];
+  platforms: PluginPackV1["platforms"];
+  optional?: boolean;
+  requiresRelay?: boolean;
+  capability?: PluginPackV1["capability"];
+  webhookPreset?: PluginWebhookPreset;
+  commands?: PluginSlashCommand[];
+  commandCount?: number;
+  installed: boolean;
+  enabled: boolean;
+  source: "store" | "local";
+  store?: { sourceId: string; version: string; entry: PluginRegistryEntryV1 };
+  updateAvailable?: { sourceId: string; version: string; entry: PluginRegistryEntryV1 };
+}
+
+/** Builds merged marketplace items for downloadable plugins (with strict semver update detection). */
+export function buildPluginMarketplace(
+  query: string,
+  ps: PluginStoreState = state,
+  ts = themeStore.get(),
+): PluginMarketplaceItem[] {
+  const installedById = new Map(ps.installed.map((p) => [p.pack.id, p]));
+  const remote = storePluginEntries(ts);
+  const remoteById = new Map(remote.map((r) => [r.entry.id, r]));
+  const items: PluginMarketplaceItem[] = [];
+  const seen = new Set<string>();
+
+  for (const inst of ps.installed) {
+    seen.add(inst.pack.id);
+    const r = remoteById.get(inst.pack.id);
+    const updateAvailable =
+      r && inst.source !== "local" && isNewerSemver(r.entry.version, inst.pack.version)
+        ? { sourceId: r.sourceId, version: r.entry.version, entry: r.entry }
+        : undefined;
+    items.push({
+      id: inst.pack.id,
+      name: inst.pack.name,
+      nameZh: inst.pack.nameZh,
+      version: inst.pack.version,
+      category: inst.pack.category,
+      icon: inst.pack.icon,
+      descriptionZh: inst.pack.descriptionZh,
+      tags: inst.pack.tags,
+      platforms: inst.pack.platforms,
+      optional: inst.pack.optional,
+      requiresRelay: inst.pack.requiresRelay,
+      capability: inst.pack.capability,
+      webhookPreset: inst.pack.webhookPreset,
+      commands: inst.pack.commands,
+      commandCount: inst.pack.commands?.length,
+      installed: true,
+      enabled: inst.enabled,
+      source: inst.source,
+      ...(r ? { store: { sourceId: r.sourceId, version: r.entry.version, entry: r.entry } } : {}),
+      ...(updateAvailable ? { updateAvailable } : {}),
+    });
+  }
+
+  for (const r of remote) {
+    if (seen.has(r.entry.id)) continue;
+    const e = r.entry;
+    items.push({
+      id: e.id,
+      name: e.name,
+      nameZh: e.nameZh,
+      version: e.version,
+      category: e.category,
+      icon: e.icon,
+      descriptionZh: e.descriptionZh,
+      tags: e.tags,
+      platforms: e.platforms,
+      optional: e.optional,
+      requiresRelay: e.requiresRelay,
+      capability: e.capability,
+      webhookPreset: e.webhookPreset,
+      commandCount: e.commandCount,
+      installed: false,
+      enabled: false,
+      source: "store",
+      store: { sourceId: r.sourceId, version: e.version, entry: e },
+    });
+  }
+
+  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return items;
+  return items.filter((item) => {
+    const hay = `${item.id} ${item.name} ${item.nameZh} ${item.category} ${item.tags.join(" ")} ${item.descriptionZh} ${item.capability?.cli ?? ""}`.toLowerCase();
+    return words.every((w) => hay.includes(w));
+  });
+}
+
+/** Active slash commands provided by installed & enabled `commands` plugin packs. */
+export function getInstalledPluginCommands(ps: PluginStoreState = state): Array<PluginSlashCommand & { pluginId: string; pluginNameZh: string }> {
+  const out: Array<PluginSlashCommand & { pluginId: string; pluginNameZh: string }> = [];
+  const seen = new Set<string>();
+  for (const inst of ps.installed) {
+    if (!inst.enabled || !inst.pack.commands?.length) continue;
+    for (const cmd of inst.pack.commands) {
+      const k = cmd.name.toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push({ ...cmd, pluginId: inst.pack.id, pluginNameZh: inst.pack.nameZh });
+    }
+  }
+  return out;
+}
+
+/** Active Webhook presets provided by installed & enabled `webhook` plugin packs. */
+export function getInstalledWebhookPresets(ps: PluginStoreState = state): Array<PluginWebhookPreset & { pluginId: string; pluginNameZh: string }> {
+  const out: Array<PluginWebhookPreset & { pluginId: string; pluginNameZh: string }> = [];
+  for (const inst of ps.installed) {
+    if (!inst.enabled || !inst.pack.webhookPreset) continue;
+    out.push({ ...inst.pack.webhookPreset, pluginId: inst.pack.id, pluginNameZh: inst.pack.nameZh });
+  }
+  return out;
+}

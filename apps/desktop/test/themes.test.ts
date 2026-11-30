@@ -215,9 +215,9 @@ test("SHA-256 verification matches a known vector", async () => {
 
 test("store source mirrors: raw GitHub URLs race jsDelivr, gh-proxy and direct", () => {
   assert.deepEqual(themes.mirrorCandidates(themes.OFFICIAL_SOURCE_URL), [
-    "https://cdn.jsdelivr.net/gh/Crosery/herdr-pocket-themes@main/registry.json",
-    "https://gh-proxy.com/https://raw.githubusercontent.com/Crosery/herdr-pocket-themes/main/registry.json",
-    "https://raw.githubusercontent.com/Crosery/herdr-pocket-themes/main/registry.json",
+    "https://cdn.jsdelivr.net/gh/Crosery/herdr-pocket-extensions@main/extensions.json",
+    "https://gh-proxy.com/https://raw.githubusercontent.com/Crosery/herdr-pocket-extensions/main/extensions.json",
+    "https://raw.githubusercontent.com/Crosery/herdr-pocket-extensions/main/extensions.json",
   ]);
   assert.deepEqual(themes.mirrorCandidates("https://themes.example.com/registry.json"), ["https://themes.example.com/registry.json"]);
   assert.deepEqual(themes.mirrorCandidates("http://themes.example.com/registry.json"), []);
@@ -274,7 +274,7 @@ test("install from store (SHA-256 verified) applies DOM tokens + xterm palette; 
   const text = JSON.stringify(pack, null, 2);
   const reg = registryFor([{ pack, text }]);
   const fetchImpl = (async (url: string) => {
-    if (url.endsWith("registry.json")) return new Response(JSON.stringify(reg));
+    if (url.endsWith("extensions.json") || url.endsWith("registry.json")) return new Response(JSON.stringify(reg));
     if (url.endsWith("themes/test-dusk/theme.json")) return new Response(text);
     return new Response("", { status: 404 });
   }) as unknown as typeof fetch;
@@ -375,9 +375,58 @@ test("stylesheets: no stray pink literals left in terminal/app CSS; H5 parity fo
   assert.ok(html.includes(themes.THEME_BOOT_KEY), "index.html boot script paints the cached theme before first frame");
   assert.ok(html.includes('k.indexOf("font-") !== 0'), "index.html boot script never overwrites user fonts");
   const lookPane = readFileSync(new URL("../src/views/settings/FramePanes.tsx", import.meta.url), "utf8");
-  assert.match(lookPane, /<ThemeStorePanel \/>/, "Desktop LookPane must render ThemeStorePanel");
+  assert.match(lookPane, /<ActiveThemeRow\b[^\n]*openSettingsFrame\("plugins",\s*"themes"\)/, "Desktop LookPane must render ActiveThemeRow jumping to themes tab");
+  const pluginsPane = readFileSync(new URL("../src/views/settings/PluginsPane.tsx", import.meta.url), "utf8");
+  assert.match(pluginsPane, /<ThemeStorePanel\b/, "Desktop Extensions Marketplace (PluginsPane) must host ThemeStorePanel");
+  assert.equal(/<ActiveThemeRow\b/.test(pluginsPane), false, "Extensions Marketplace must NOT duplicate ActiveThemeRow");
+  assert.equal(/id:\s*"browser"/.test(pluginsPane), false, "AI Browser must NOT be hardcoded in built-in base assistant plugins");
   const panel = readFileSync(new URL("../src/components/ThemeStorePanel.tsx", import.meta.url), "utf8");
-  assert.match(panel, /<PocketSelect[\s\S]*ariaLabel="选择当前配色主题"/, "ThemeStorePanel top area must expose PocketSelect theme switcher");
+  assert.match(panel, /<PocketSelect[\s\S]*ariaLabel="选择当前配色主题"/, "ThemeStorePanel must expose PocketSelect theme switcher");
+  assert.match(panel, /更多主题/, "ActiveThemeRow must label the marketplace jump button as 更多主题");
+  assert.match(panel, /isNewerSemver\(/, "ThemeStorePanel must use strict semver comparison instead of !==");
+});
+
+test("compareSemver & isNewerSemver prevent stale CDN downgrades (v1.0.0 must NEVER update v1.0.1)", async () => {
+  const { compareSemver, isNewerSemver } = await import("@herdr-pocket/protocol");
+  assert.equal(compareSemver("1.0.0", "1.0.1"), -1);
+  assert.equal(isNewerSemver("1.0.0", "1.0.1"), false);
+  assert.equal(isNewerSemver("1.0.1", "1.0.1"), false);
+  assert.equal(isNewerSemver("1.0.2", "1.0.1"), true);
+  assert.equal(isNewerSemver("1.10.0", "1.2.0"), true);
+  assert.equal(isNewerSemver("2.0.0", "1.9.9"), true);
+});
+
+test("unified extensions store: plugin packs install, toggle, inject slash commands & webhook presets, and uninstall cleanly", async () => {
+  resetState();
+  const ext = await import("../src/lib/extensions.ts");
+  ext.pluginStore.reloadFromStorage();
+  const samplePlugin = {
+    schemaVersion: 1,
+    kind: "plugin",
+    id: "prompt-test-pack",
+    name: "Test Pack",
+    nameZh: "测试指令包",
+    version: "1.1.0",
+    author: { name: "Herdr Pocket", url: "https://github.com/Crosery/herdr-pocket-extensions" },
+    license: "MIT",
+    category: "commands",
+    icon: "code",
+    description: "Test command pack for extensions marketplace.",
+    descriptionZh: "测试扩展指令包",
+    tags: ["test", "commands"],
+    platforms: ["desktop", "h5", "mobile"],
+    commands: [{ name: "/ext-demo", description: "示例指令", template: "执行示例检查流程" }],
+  };
+  const imp = ext.importPluginJson(JSON.stringify(samplePlugin));
+  assert.equal(imp.ok, true);
+  assert.equal(ext.getInstalledPluginCommands().length, 1);
+  assert.equal(ext.getInstalledPluginCommands()[0]!.name, "/ext-demo");
+  ext.setInstalledPluginEnabled("prompt-test-pack", false);
+  assert.equal(ext.getInstalledPluginCommands().length, 0);
+  ext.setInstalledPluginEnabled("prompt-test-pack", true);
+  assert.equal(ext.getInstalledPluginCommands().length, 1);
+  ext.uninstallPlugin("prompt-test-pack");
+  assert.equal(ext.getInstalledPluginCommands().length, 0);
 });
 
 test("buildInstalledThemeOptions exposes all installed/built-in/local themes with swatches and groups custom packs first", () => {
