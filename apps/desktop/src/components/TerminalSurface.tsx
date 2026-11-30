@@ -19,7 +19,10 @@ import { hasFileJumpModifier, openAgentFileTarget } from "../lib/openFileTarget"
 import { setConfig, useClientConfig } from "../lib/config";
 import { attachTerminalImeBridge, chunkTerminalInputPayload, isImeKeyEvent } from "../lib/terminalIme";
 import {
+  createTerminalWheelController,
+  isTerminalMouseReport,
   isTerminalRendererReady,
+  needsTerminalBottomSnap,
   paintTerminalViewportImmediate,
   reconcileTerminalBottomSticky,
   snapTerminalViewportImmediate,
@@ -506,6 +509,7 @@ export function TerminalSurface({
   const userScrollUpUntilRef = useRef(0);
   const userScrollAdjustUntilRef = useRef(0);
   const scrollbarDraggingRef = useRef(false);
+  const cancelWheelAnimRef = useRef<(() => void) | null>(null);
   const pendingViewportSyncRef = useRef(true);
   const localCmdBufRef = useRef("");
 
@@ -615,21 +619,26 @@ export function TerminalSurface({
   }, []);
 
   const sendInput = useCallback(
-    async (data: string) => {
+    async (data: string, opts?: { preserveViewport?: boolean }) => {
       if (!data) return;
-      lastInputAtRef.current = typeof performance !== "undefined" ? performance.now() : Date.now();
-      lastInputLenRef.current = data.length;
+      const preserveViewport = Boolean(opts?.preserveViewport);
       const term = termRef.current;
-      if (term) {
-        if (term.hasSelection()) term.clearSelection();
-        savedOffsetFromBottomRef.current = 0;
-        wasAtBottomRef.current = true;
-        userScrollUpUntilRef.current = 0;
-        userScrollAdjustUntilRef.current = 0;
-        snapTerminalViewportImmediate(term, true, 0);
+      if (!preserveViewport) {
+        lastInputAtRef.current = typeof performance !== "undefined" ? performance.now() : Date.now();
+        lastInputLenRef.current = data.length;
+        cancelWheelAnimRef.current?.();
+        if (term) {
+          if (term.hasSelection()) term.clearSelection();
+          savedOffsetFromBottomRef.current = 0;
+          wasAtBottomRef.current = true;
+          userScrollUpUntilRef.current = 0;
+          userScrollAdjustUntilRef.current = 0;
+          snapTerminalViewportImmediate(term, true, 0);
+        }
       }
-      const screenCmd = /[\r\n]/.test(data) ? extractPromptCommandFromXterm(termRef.current) : "";
+      const screenCmd = !preserveViewport && /[\r\n]/.test(data) ? extractPromptCommandFromXterm(termRef.current) : "";
       const collectSubmittedCommands = (rawBytes: string): string[] => {
+        if (preserveViewport) return [];
         const lines = feedLocalCommandLineBuffer(localCmdBufRef, rawBytes);
         const out: string[] = [];
         const seen = new Set<string>();
@@ -1742,6 +1751,9 @@ export function TerminalSurface({
       });
     };
 
+    const wheelCtrl = createTerminalWheelController();
+    cancelWheelAnimRef.current = wheelCtrl.cancelAnimation;
+
     let syncingSticky = false;
     const syncBottomSticky = () => {
       if (
@@ -1773,6 +1785,7 @@ export function TerminalSurface({
         userScrollUpUntilRef.current = 0;
       }
       if (next.shouldSnapToBottom) {
+        wheelCtrl.cancelAnimation();
         syncingSticky = true;
         try {
           snapTerminalViewportImmediate(term, true, 0);
@@ -1795,7 +1808,15 @@ export function TerminalSurface({
     });
     const dispWriteParsed = term.onWriteParsed(() => {
       if (!activeRef.current) dirtyWhileInactiveRef.current = true;
-      if (wasAtBottomRef.current && term.buffer.active === term.buffer.normal) {
+      const now = Date.now();
+      const userScrollingUp = scrollbarDraggingRef.current || now <= userScrollUpUntilRef.current;
+      if (
+        wasAtBottomRef.current &&
+        !userScrollingUp &&
+        term.buffer.active === term.buffer.normal &&
+        (pendingViewportSyncRef.current || needsTerminalBottomSnap(term))
+      ) {
+        wheelCtrl.cancelAnimation();
         snapTerminalViewportImmediate(term, true, 0);
       }
       syncBottomSticky();
@@ -1815,6 +1836,7 @@ export function TerminalSurface({
     };
 
     const dispBuf = term.buffer.onBufferChange(() => {
+      wheelCtrl.dispose();
       if (!isAlt()) {
         clearOverlayMarkers(true);
       }
@@ -2128,6 +2150,7 @@ export function TerminalSurface({
     };
     const onHostMouseDownCapture = (e: MouseEvent) => {
       if ((e.target as HTMLElement | null)?.closest(".scrollbar")) {
+        wheelCtrl.cancelAnimation();
         scrollbarDraggingRef.current = true;
         const now = Date.now();
         userScrollUpUntilRef.current = now + 900;
@@ -2252,34 +2275,46 @@ export function TerminalSurface({
     };
 
     const onHostWheelCapture = (e: WheelEvent) => {
-      if (!isAlt() && term.modes.mouseTrackingMode === "none" && Math.abs(e.deltaY) >= 0.5) {
-        const now = Date.now();
-        userScrollAdjustUntilRef.current = now + 900;
-        if (e.deltaY < 0) {
-          userScrollUpUntilRef.current = now + 900;
-        } else if (e.deltaY > 0 && term.buffer.normal.viewportY >= term.buffer.normal.baseY - 1) {
-          userScrollUpUntilRef.current = 0;
-        }
+      if (e.ctrlKey || e.metaKey) return;
+      if (isAlt() || term.modes.mouseTrackingMode !== "none") return;
+      if (e.deltaY === 0 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      const now = Date.now();
+      userScrollAdjustUntilRef.current = now + 900;
+      if (e.deltaY < 0) {
+        userScrollUpUntilRef.current = now + 900;
+      } else {
+        userScrollUpUntilRef.current = 0;
+      }
+      const res = wheelCtrl.handleNormalWheel(term, e, () => {
+        const stepNow = Date.now();
+        userScrollUpUntilRef.current = stepNow + 900;
+        userScrollAdjustUntilRef.current = stepNow + 900;
+      });
+      if (res.handled) {
+        e.preventDefault();
+        e.stopPropagation();
       }
     };
 
     const onHostWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) return;
       if (!isAlt() || term.modes.mouseTrackingMode !== "none") return;
-      if (Math.abs(e.deltaY) < 1) return;
+      if (e.deltaY === 0 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
       e.preventDefault();
       e.stopPropagation();
-      const ticks = Math.max(1, Math.min(5, Math.round(Math.abs(e.deltaY) / 36) || 1));
+      const ticks = wheelCtrl.consumeAltWheelTicks(e, cellSizeRef.current[1]);
+      if (ticks === 0) return;
       const appCursor = Boolean(
         (term.modes as { applicationCursorKeysMode?: boolean }).applicationCursorKeysMode,
       );
-      const unit = e.deltaY < 0 ? (appCursor ? "\x1bOA" : "\x1b[A") : appCursor ? "\x1bOB" : "\x1b[B";
-      void sendInput(unit.repeat(ticks));
+      const unit = ticks < 0 ? (appCursor ? "\x1bOA" : "\x1b[A") : appCursor ? "\x1bOB" : "\x1b[B";
+      void sendInput(unit.repeat(Math.abs(ticks)), { preserveViewport: true });
     };
 
     hostEl.addEventListener("mousemove", onHostMouseMoveHover);
     hostEl.addEventListener("mouseleave", onHostMouseLeaveHover);
     hostEl.addEventListener("mousedown", onHostMouseDownCapture, true);
-    hostEl.addEventListener("wheel", onHostWheelCapture, { capture: true, passive: true });
+    hostEl.addEventListener("wheel", onHostWheelCapture, { capture: true, passive: false });
     hostEl.addEventListener("wheel", onHostWheel, { passive: false });
     window.addEventListener("keyup", onModifierKeyUp, true);
 
@@ -2490,9 +2525,11 @@ export function TerminalSurface({
       // Never forward xterm mouse-tracking escape sequences when the terminal surface is hidden
       // (e.g. while user is in Chat mode) or hover-motion SGR sequences (`ESC[<35;...M`) while
       // unfocused; leaked mouse bytes land in Claude Code's prompt and corrupt `/model` commands.
-      if (/^(?:\x1b\[<[0-9;]+[Mm]|\x1b\[M[\s\S]{3})+$/.test(data)) {
+      if (isTerminalMouseReport(data)) {
         if (!activeRef.current) return;
         if (!focusedRef.current && /^(?:\x1b\[<35;[0-9;]+[Mm])+$/.test(data)) return;
+        void sendInput(data, { preserveViewport: true });
+        return;
       }
       imeBridge.handleXtermData(data);
     });
@@ -3991,6 +4028,10 @@ export function TerminalSurface({
       dispLinkProvider.dispose();
       dispData.dispose();
       imeBridge.dispose();
+      wheelCtrl.dispose();
+      if (cancelWheelAnimRef.current === wheelCtrl.cancelAnimation) {
+        cancelWheelAnimRef.current = null;
+      }
       document.removeEventListener("copy", onDocumentCopy, true);
       activeDragCleanup?.();
       activeScrollbarCleanup?.();
@@ -4082,6 +4123,7 @@ export function TerminalSurface({
   useLayoutEffect(() => {
     const localConnId = localConnRef.current;
     if (!active || !termRef.current) {
+      cancelWheelAnimRef.current?.();
       if (!active) {
         prevActiveRef.current = false;
       }
