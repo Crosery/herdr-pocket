@@ -21,7 +21,15 @@ import {
   type WebRtcAnswerResult,
   type WebRtcOfferParams,
 } from "@herdr-pocket/protocol";
-import { DirectError, DirectLink, SAFE_AGAIN, isHttpsOrigin } from "./direct";
+import {
+  DirectError,
+  DirectLink,
+  SAFE_AGAIN,
+  chooseRpcRoute,
+  directFailureLogLevel,
+  isHttpsOrigin,
+  shouldCloseDirectOnRelayHostOffline,
+} from "./direct";
 import { createIdentityProof } from "./h5Identity";
 import { localHostIdStore, refreshLocalHostIdFast } from "./fonts";
 import { liveStore, mergeTutorialStatus, normalizeTutorialStatus, settingsStore, updateSettings } from "./store";
@@ -30,6 +38,7 @@ import { notifyWithSelectedSound, relayNoticeSoundCategory } from "./alertSound"
 import { isMockServer, mockApi } from "./mock";
 import { loadAssistant, onAssistantFrame } from "./assistant";
 import { logger, registerWebLogUploader } from "./log";
+import { createReadCoalescer } from "./rpcCoalesce";
 import { native, onNativeEvent } from "./native";
 import { recordClientRpcSample } from "./perfTelemetry";
 import { notifyReleaseAvailable } from "./updates";
@@ -298,7 +307,11 @@ const SILENT_DEAD_MS = 2 * HEARTBEAT_MS;
 /** A watchdog tick this late means timers were throttled or the page was frozen, not that the link died. */
 const TIMER_GAP_MS = 3 * TICK_MS;
 const PONG_TIMEOUT_MS = 8_000;
-const WAKE_PONG_TIMEOUT_MS = 4_000;
+/**
+ * After window focus / app wake / a timer gap, a full ping-pong round trip gets this long. macOS App Nap
+ * and WKWebView timer throttling delay both the send and the pong handler, so 4 s gave false disconnects.
+ */
+const WAKE_PONG_TIMEOUT_MS = 6_000;
 const CONNECT_TIMEOUT_MS = 20_000;
 const MAX_BACKOFF_MS = 15_000;
 const SOFT_WAKE_DEBOUNCE_MS = 1_500;
@@ -356,6 +369,29 @@ const INTERACTIVE_TERMINAL_METHODS = new Set<RpcMethod>([
 ]);
 const WEBRTC_STALL_BACKOFF_BASE_MS = 60_000;
 const WEBRTC_STALL_BACKOFF_MAX_MS = 180_000;
+
+export interface PongDeadlineInput {
+  /** When the ping went out. */
+  sentAt: number;
+  /** Last time any frame arrived on the socket. */
+  lastSeen: number;
+  /** When the deadline timer actually ran, and when it was supposed to. */
+  firedAt: number;
+  dueAt: number;
+}
+
+/**
+ * What a missed-pong deadline means:
+ * - `alive`: a frame arrived after the ping, so the socket works (the pong may just be queued);
+ * - `recheck`: the timer itself ran far too late (App Nap / frozen page), so silence proves nothing yet;
+ *   send a fresh ping with a fresh wake grace instead of dropping a possibly healthy socket;
+ * - `reconnect`: a real timeout.
+ */
+export function pongDeadlineVerdict(i: PongDeadlineInput): "alive" | "recheck" | "reconnect" {
+  if (i.lastSeen >= i.sentAt) return "alive";
+  if (i.firedAt - i.dueAt > TIMER_GAP_MS) return "recheck";
+  return "reconnect";
+}
 
 class SocketClient {
   private ws: WebSocket | null = null;
@@ -538,6 +574,8 @@ class SocketClient {
       clearTimeout(p.timer);
       safely(() => p.reject(new RelayError("offline", "连接断开")));
     }
+    // Open direct links stay up; make sure this computer's own loopback link is (re)dialed now.
+    if (!this.closed) setTimeout(() => this.tryLocalDirect(), 0);
   }
 
   /** Closes the socket and connects again now; `cause` is logged. */
@@ -560,6 +598,7 @@ class SocketClient {
     const gap = now - this.lastTick;
     this.lastTick = now;
     const ws = this.ws;
+    if (ws?.readyState !== WebSocket.OPEN) this.tryLocalDirect();
     if (!ws) {
       if (this.pausedHiddenReplace) {
         if (typeof document === "undefined" || document.visibilityState === "visible") {
@@ -622,10 +661,11 @@ class SocketClient {
     this.tryDirectAll(isNetwork || isUser);
     const ws = this.ws;
     if (ws?.readyState === WebSocket.OPEN) {
-      // One ping in flight is enough (focus and app wake usually arrive together).
-      if (this.pongTimer || now - this.lastPing < 2_000) return;
+      // One fresh ping is enough (focus and app wake usually arrive together).
+      if (this.pongTimer && now - this.lastPing < 2_000) return;
       logger.debug("link", `${cause}: checking the link`);
-      this.ping(WAKE_PONG_TIMEOUT_MS, `${cause}: no pong`);
+      // A deadline armed before sleep is stale: restart it with a full wake grace window.
+      this.ping(WAKE_PONG_TIMEOUT_MS, `${cause}: no pong`, true);
       return;
     }
     if (ws?.readyState === WebSocket.CONNECTING) {
@@ -715,6 +755,8 @@ class SocketClient {
         this.welcomed = true;
         const connectMs = Math.max(1, Date.now() - this.connectStartedAt);
         setLink("online", `attempt ${this.attempt}, ${connectMs} ms`);
+        // Fresh socket: background reads may hit every host again immediately.
+        readCoalescer.reset();
         liveStore.set({ relayConnectMs: connectMs });
         this.backoff = 1000;
         this.attempt = 0;
@@ -760,7 +802,7 @@ class SocketClient {
         }
         liveStore.set({ hasSnapshot: true, devices, agents, rev: prev.rev + 1 });
         for (const d of f.devices) {
-          if (d.kind === "host" && !d.online) this.closeDirectFor(d.id);
+          if (d.kind === "host" && !d.online) this.closeDirectForOfflineHost(d.id);
         }
         // Respect backoff for unreachable remote hosts across reconnects; local loopback still dials immediately.
         this.tryDirectAll(false);
@@ -780,7 +822,7 @@ class SocketClient {
             this.tryDirect(f.device.id, true);
             this.scheduleSpacesRefresh(f.device.id, 0);
           } else {
-            this.closeDirectFor(f.device.id);
+            this.closeDirectForOfflineHost(f.device.id);
           }
         }
         break;
@@ -887,13 +929,24 @@ class SocketClient {
     }
   }
 
-  private ping(timeoutMs: number, cause: string): void {
+  /** Sends a ping; `restartDeadline` replaces a pending (possibly stale, pre-sleep) pong deadline. */
+  private ping(timeoutMs: number, cause: string, restartDeadline = false): void {
     if (this.ws?.readyState !== WebSocket.OPEN) return;
-    this.lastPing = Date.now();
-    this.send({ type: "ping", t: this.lastPing });
+    const sentAt = Date.now();
+    this.lastPing = sentAt;
+    this.send({ type: "ping", t: sentAt });
+    if (restartDeadline) this.clearPong();
     if (!this.pongTimer) {
+      const dueAt = sentAt + timeoutMs;
       this.pongTimer = setTimeout(() => {
         this.pongTimer = null;
+        const verdict = pongDeadlineVerdict({ sentAt, lastSeen: this.lastSeen, firedAt: Date.now(), dueAt });
+        if (verdict === "alive") return;
+        if (verdict === "recheck") {
+          logger.info("link", `${cause}: deadline ran late (timers throttled); re-checking with a ${WAKE_PONG_TIMEOUT_MS} ms grace`);
+          this.ping(WAKE_PONG_TIMEOUT_MS, cause, true);
+          return;
+        }
         this.reconnect(cause);
       }, timeoutMs);
     }
@@ -999,8 +1052,32 @@ class SocketClient {
     }
   }
 
+  /**
+   * The relay says a host went offline. A healthy `127.0.0.1` link to this computer is kept: it only
+   * means hostd's own relay socket flapped, and the loopback link has its own ping/pong.
+   */
+  private closeDirectForOfflineHost(to: string): void {
+    const link = this.direct.get(to);
+    if (!shouldCloseDirectOnRelayHostOffline(link)) {
+      logger.info("link", `relay reports ${to} offline; keeping the healthy loopback direct link`);
+      return;
+    }
+    link?.close();
+  }
+
+  /** Dials (or keeps) this computer's own loopback link; needs no relay. */
+  private tryLocalDirect(): void {
+    if (this.closed || !native.available()) return;
+    const localId = localHostIdStore.get();
+    if (localId) this.tryDirect(localId, false);
+  }
+
   private tryDirectAll(now: boolean): void {
-    if (this.closed || this.ws?.readyState !== WebSocket.OPEN) return;
+    if (this.closed) return;
+    if (this.ws?.readyState !== WebSocket.OPEN) {
+      this.tryLocalDirect();
+      return;
+    }
     const localId = localHostIdStore.get();
     for (const d of Object.values(liveStore.get().devices)) {
       if (d.kind === "host" && d.online) {
@@ -1054,7 +1131,10 @@ class SocketClient {
   }
 
   private tryDirect(to: string, now: boolean): void {
-    if (this.closed || this.ws?.readyState !== WebSocket.OPEN) return;
+    if (this.closed) return;
+    const relayUp = this.ws?.readyState === WebSocket.OPEN;
+    // Without the relay only this computer's own hostd is reachable (loopback bootstrap).
+    if (!relayUp && !(native.available() && localHostIdStore.get() === to)) return;
     if (this.direct.get(to)?.open) return;
     const t = this.directTry.get(to) ?? { busy: false, next: 0, fails: 0, stallEvictions: 0, lastFailAt: 0, lastError: null };
     this.directTry.set(to, t);
@@ -1064,21 +1144,34 @@ class SocketClient {
       try {
         const localId = localHostIdStore.get() ?? (await refreshLocalHostIdFast());
         const preferLoopback = localId !== null && localId === to;
-        const skipDirectOffer = !preferLoopback && !native.available() && isHttpsOrigin();
-        const offer = skipDirectOffer ? null : ((await this.relayCall(to, "direct.offer", {}, 8_000)) as DirectOffer);
-        if (this.closed) return;
-        const signalWebRtc = (webrtcOffer: WebRtcOfferParams) =>
-          this.relayCall(to, "webrtc.offer", webrtcOffer, 12_000) as Promise<WebRtcAnswerResult>;
-        const link = await DirectLink.open(
-          to,
-          offer,
-          {
-            onStream: (frame) => this.onFrame(frame),
-            onClose: (l) => this.directGone(l),
-            onRtt: (l, rttMs) => this.directRttUpdated(l, rttMs),
-          },
-          { preferLoopback, signalWebRtc },
-        );
+        const handlers = {
+          onStream: (frame: ServerFrame) => this.onFrame(frame),
+          onClose: (l: DirectLink) => this.directGone(l),
+          onRtt: (l: DirectLink, rttMs: number) => this.directRttUpdated(l, rttMs),
+        };
+        let link: DirectLink | null = null;
+        if (preferLoopback && native.available()) {
+          // Zero relay dependency: the 0600 bootstrap file hostd wrote for this computer.
+          const boot = await native.localDirectBootstrap();
+          if (boot && boot.hostId === to) {
+            try {
+              link = await DirectLink.openLocal(to, boot, settingsStore.get().deviceId || "local-desktop", handlers);
+            } catch (e) {
+              logger.debug("link.direct", `loopback bootstrap dial failed: ${(e as Error)?.message ?? String(e)}`);
+            }
+          }
+        }
+        if (!link) {
+          if (this.ws?.readyState !== WebSocket.OPEN) {
+            throw new RelayError("offline", "当前未连上服务器，本机直连引导也不可用");
+          }
+          const skipDirectOffer = !preferLoopback && !native.available() && isHttpsOrigin();
+          const offer = skipDirectOffer ? null : ((await this.relayCall(to, "direct.offer", {}, 8_000)) as DirectOffer);
+          if (this.closed) return;
+          const signalWebRtc = (webrtcOffer: WebRtcOfferParams) =>
+            this.relayCall(to, "webrtc.offer", webrtcOffer, 12_000) as Promise<WebRtcAnswerResult>;
+          link = await DirectLink.open(to, offer, handlers, { preferLoopback, signalWebRtc });
+        }
         if (this.closed) {
           link.close();
           return;
@@ -1087,6 +1180,8 @@ class SocketClient {
         t.next = 0;
         t.lastError = null;
         this.direct.set(to, link);
+        // Reads that cooled down after relay timeouts may go again right away over the new link.
+        readCoalescer.resetHost(to);
         const nowAt = Date.now();
         liveStore.set((prev) => ({
           ...prev,
@@ -1109,8 +1204,9 @@ class SocketClient {
         t.fails += 1;
         t.lastFailAt = Date.now();
         const errMsg = (e as Error)?.message ?? String(e);
+        const level = directFailureLogLevel(t.fails, errMsg, t.lastError);
         t.lastError = errMsg;
-        logger.warn("link.direct", `direct attempt #${t.fails} to ${liveStore.get().devices[to]?.name ?? to} failed: ${errMsg}`);
+        logger[level]("link.direct", `direct attempt #${t.fails} to ${liveStore.get().devices[to]?.name ?? to} failed: ${errMsg}`);
         liveStore.set((prev) => ({
           ...prev,
           directMeta: {
@@ -1212,14 +1308,13 @@ class SocketClient {
         link.isDegradedForInteractive(liveStore.get().rttMs),
     );
 
-    if (
-      !link?.open ||
-      method === "direct.offer" ||
-      method === "webrtc.offer" ||
-      avoidWebRtcBulkOnRpc ||
-      bypassCongestedDirect ||
-      bypassDegradedWebRtc
-    ) {
+    const route = chooseRpcRoute({
+      linkOpen: Boolean(link?.open),
+      relayReady,
+      signalingMethod: method === "direct.offer" || method === "webrtc.offer",
+      preferRelay: avoidWebRtcBulkOnRpc || bypassCongestedDirect || bypassDegradedWebRtc,
+    });
+    if (route === "relay" || !link) {
       try {
         const out = await this.relayCall(to, method, params, timeoutMs);
         recordClientRpcSample(method, elapsed(), false, true);
@@ -1470,8 +1565,14 @@ export async function rpcCall<M extends RpcMethod>(
     return mockApi.call(to, method, params) as Promise<RpcResult<M>>;
   }
   if (!activeClient) throw new RelayError("offline", "还没连上服务器");
-  return activeClient.call(to, method, params, timeoutMs) as Promise<RpcResult<M>>;
+  const client = activeClient;
+  return readCoalescer.run(to, method, params, () => client.call(to, method, params, timeoutMs)) as Promise<
+    RpcResult<M>
+  >;
 }
+
+/** Background read RPCs share in-flight requests and back off from a stalled host (see rpcCoalesce.ts). */
+export const readCoalescer = createReadCoalescer();
 
 export function getDirectLink(to: string): DirectLink | null {
   return activeClient?.directLink(to) ?? null;

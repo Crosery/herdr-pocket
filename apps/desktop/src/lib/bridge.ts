@@ -32,6 +32,7 @@ import {
 import { desktopSessionStore, type DesktopSessionStore } from "./sessionStore";
 import { clearVaultSession, readVaultSession, recognizeWebDevice, writeVaultSession } from "./h5Identity";
 import { logger } from "./log";
+import { OPTIONAL_IMAGE_ATTR, resourceErrorLevel } from "./chatImages";
 
 declare const __POCKET_TARGET__: "desktop" | "harmony" | "web";
 declare const __APP_VERSION__: string;
@@ -1716,7 +1717,7 @@ export interface VoiceRuntime {
   /** Why it is not live (syntax, taken by another app, permission), in Chinese. */
   error?: string;
   warning?: string;
-  /** Grant this first (`inputMonitoring`). */
+  /** Grant this first (`inputMonitoring`; macOS Accessibility also satisfies it). */
   needsPermission?: "inputMonitoring";
   phase: "idle" | "connecting" | "active";
   lastError?: string;
@@ -1816,7 +1817,17 @@ export function installErrorLogging(): void {
   let windowStart = Date.now();
   let windowCount = 0;
   let lastSig = "";
-  const send = (kind: string, msg: string, data: Record<string, unknown>) => {
+  const send = (
+    kind: string,
+    msg: string,
+    data: Record<string, unknown>,
+    level: "error" | "warn" | "debug" = "error",
+  ) => {
+    if (level === "debug") {
+      // Expected fallbacks never consume the error budget below.
+      logger.debug(kind, msg.slice(0, 500), data);
+      return;
+    }
     const now = Date.now();
     if (now - windowStart > 60_000) {
       windowStart = now;
@@ -1826,7 +1837,8 @@ export function installErrorLogging(): void {
     if (sig === lastSig && windowCount > 3) return;
     if (++windowCount > 30) return;
     lastSig = sig;
-    logger.error(kind, msg.slice(0, 500), data);
+    if (level === "warn") logger.warn(kind, msg.slice(0, 500), data);
+    else logger.error(kind, msg.slice(0, 500), data);
   };
   window.addEventListener(
     "error",
@@ -1842,10 +1854,13 @@ export function installErrorLogging(): void {
       } else {
         const tag = target.tagName?.toLowerCase() || "element";
         const src = (target as HTMLImageElement | HTMLScriptElement).src || "";
-        send("app.resource", `failed to load <${tag}>`, {
-          tag,
-          src: src.slice(0, 180),
-        });
+        const optional = Boolean(target.closest?.(`[${OPTIONAL_IMAGE_ATTR}]`));
+        send(
+          "app.resource",
+          `failed to load <${tag}>`,
+          { tag, src: src.slice(0, 180), ...(optional ? { optional: true } : {}) },
+          resourceErrorLevel(src, optional),
+        );
       }
     },
     true,

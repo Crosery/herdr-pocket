@@ -67,7 +67,7 @@
   border-radius: 10px;
   border: 2px dashed var(--primary);
   background: var(--tp-term-drop-bg, rgba(22, 20, 29, 0.84));
-  color: var(--tp-term-drop-fg, #f9d7e5);
+  color: var(--tp-term-drop-fg);
   font-size: calc(13.5px * var(--ts, 1));
   font-weight: 700;
   pointer-events: none;
@@ -159,7 +159,7 @@
   padding: 0;
   margin: 0;
   text-decoration: underline;
-  text-decoration-color: var(--primary, #ff8fb3);
+  text-decoration-color: var(--primary);
   text-underline-offset: 3px;
   white-space: pre-wrap;
   word-break: break-word;
@@ -249,7 +249,7 @@
   user-select: none;
   padding: 3px 9px;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--primary, #ff8fb3) 40%, var(--divider, rgba(255, 255, 255, 0.16)));
+  border: 1px solid color-mix(in srgb, var(--primary) 40%, var(--divider, rgba(255, 255, 255, 0.16)));
   background: color-mix(in srgb, var(--surface, #1d1a24) 88%, transparent);
   backdrop-filter: blur(8px);
   color: var(--ink, #f3edf7);

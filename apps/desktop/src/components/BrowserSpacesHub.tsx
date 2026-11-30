@@ -1158,6 +1158,8 @@ export function BrowserSpacesHub({
         title="新建浏览器空间"
         subtitle="创建后立即在当前工作区顶部标签栏打开，可拖动、分屏或跨工作区移动。"
         width={520}
+        overlayClassName="bhub-sub-overlay"
+        className="bhub-sub-dialog"
       >
         <form className="bhub-form" onSubmit={(e) => void handleCreateSubmit(e)}>
           <div className="bhub-form-row">
@@ -1319,6 +1321,8 @@ export function BrowserSpacesHub({
         }}
         title="删除浏览器空间"
         width={440}
+        overlayClassName="bhub-sub-overlay"
+        className="bhub-sub-dialog"
       >
         <div className="bhub-confirm-body">
           {closeConfirmTarget
@@ -1374,6 +1378,7 @@ export function BrowserSpacesHub({
       hideHeader
       width={modalWidth}
       className="bhub-dialog"
+      overlayClassName="bhub-overlay"
     >
       {hubContent}
     </PocketModal>

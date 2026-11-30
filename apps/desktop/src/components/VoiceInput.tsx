@@ -26,6 +26,7 @@ import {
   defaultVoiceAiDownloadLabel,
   ensureVoiceAiDownloadWatcher,
   isVoiceAiCancelMessage,
+  pickVoiceAiState,
   startVoiceAiDownload,
   syncVoiceAiDownloadFromState,
   voiceAiDownloadStore,
@@ -45,6 +46,7 @@ import { isMockServer } from "../lib/mock";
 import { settingsStore } from "../lib/store";
 import { useWindowHidden } from "../lib/layout";
 import { dismissVoiceMessage, hangupVoiceCall, setVoiceMuted, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
+import { inputMonitoringCoveredByAccessibility } from "../lib/modifierHotkeyPermission";
 import "../styles/btw-slash.css";
 
 const PLATFORM = detectPlatform();
@@ -111,7 +113,7 @@ const PERMISSION_INFO: Record<PermissionKind, { title: string; why: string; how:
   },
   inputMonitoring: {
     title: "输入监控",
-    why: "使用右 Option、Fn 等单键按一下唤醒小羊时需要",
+    why: "使用右 Option、Fn 等单键按一下唤醒小羊时需要；已开启「辅助功能」时可不开",
     how: "系统设置 › 隐私与安全性 › 输入监控",
   },
   keyboard: {
@@ -199,7 +201,10 @@ export function PermissionCards({
     setPendingGrant((prev) => {
       let changed = false;
       const next = { ...prev };
-      if (prev.inputMonitoring && effectivePerms.inputMonitoring === "granted") {
+      if (
+        prev.inputMonitoring &&
+        (effectivePerms.inputMonitoring === "granted" || inputMonitoringCoveredByAccessibility(effectivePerms))
+      ) {
         delete next.inputMonitoring;
         changed = true;
       }
@@ -322,8 +327,10 @@ export function PermissionCards({
         const info = PERMISSION_INFO[k];
         const state: Permission = (effectivePerms ? effectivePerms[k] : undefined) ?? "unknown";
         if (state === "notApplicable") return null;
-        const label = PERM_LABEL[state];
-        const done = state === "granted";
+        // Accessibility already lets the single-key hotkey work: nothing more to grant here.
+        const coveredByAx = k === "inputMonitoring" && inputMonitoringCoveredByAccessibility(effectivePerms);
+        const label = coveredByAx ? { tone: "mint" as const, text: "辅助功能已覆盖" } : PERM_LABEL[state];
+        const done = state === "granted" || coveredByAx;
         const isMacRepairable = isMac && (k === "inputMonitoring" || k === "screenRecording" || k === "accessibility");
         const showPendingBar = isMacRepairable && !done && Boolean(pendingGrant[k]);
         const optionalCombo = isMac && k === "inputMonitoring" && !singleKey;
@@ -343,7 +350,9 @@ export function PermissionCards({
                     <strong className="perm-row-title">{info.title}</strong>
                     {optionalCombo ? <span className="perm-opt-pill">可选（当前为组合键）</span> : null}
                   </div>
-                  <div className="perm-row-desc">{info.why}</div>
+                  <div className="perm-row-desc">
+                    {coveredByAx ? "单键唤醒已通过「辅助功能」监听按键，无需另外开启" : info.why}
+                  </div>
                 </div>
               </div>
               <div className="perm-row-side">
@@ -471,7 +480,11 @@ export function VoiceInputSetup({ compact = false, audioOnly = false }: { compac
   const [runtime, setRuntime] = useState<VoiceRuntime | null>(null);
   const [checking, setChecking] = useState(false);
   const [hotkeyNote, setHotkeyNote] = useState<{ error?: boolean; text: string } | null>(null);
-  const [aiState, setAiState] = useState<VoiceAiState | null>(null);
+  const [aiState, setAiStateRaw] = useState<VoiceAiState | null>(null);
+  /** Content-equal native reads keep the current reference, so mirrors never echo (React #185). */
+  const setAiState = useCallback((next: VoiceAiState | null) => {
+    setAiStateRaw((cur) => pickVoiceAiState(cur, next));
+  }, []);
   const [vpModalOpen, setVpModalOpen] = useState(false);
   const refreshingRef = useRef(false);
   const singleKey = isModifierKey(cfg.hotkey);
@@ -519,11 +532,10 @@ export function VoiceInputSetup({ compact = false, audioOnly = false }: { compac
     ensureVoiceAiDownloadWatcher();
   }, []);
 
+  // The only store -> view mirror. Nothing mirrors `aiState` back into the store from an effect.
   useEffect(() => {
-    if (vpDownload.lastState) {
-      setAiState(vpDownload.lastState);
-    }
-  }, [vpDownload.lastState]);
+    if (vpDownload.lastState) setAiState(vpDownload.lastState);
+  }, [vpDownload.lastState, setAiState]);
 
   useEffect(() => {
     void refresh();
@@ -549,15 +561,15 @@ export function VoiceInputSetup({ compact = false, audioOnly = false }: { compac
 
   useEffect(() => {
     return native.onVoiceAiProgress((ev) => {
-      setAiState((cur) =>
+      setAiStateRaw((cur) =>
         cur
-          ? {
+          ? pickVoiceAiState(cur, {
               ...cur,
               downloading: ev.downloading,
               progress: ev.progress,
               dlLabel: ev.dlLabel ?? null,
               dlError: ev.dlError ?? null,
-            }
+            })
           : cur,
       );
       if (!ev.downloading && ev.done) {
@@ -656,7 +668,7 @@ export function VoiceInputSetup({ compact = false, audioOnly = false }: { compac
       return;
     }
     await set("hotkey", value);
-    const notes = [check?.warning, check?.needsPermission === "inputMonitoring" ? "还需要打开下面的“输入监控”权限。" : ""].filter(Boolean);
+    const notes = [check?.warning, check?.needsPermission === "inputMonitoring" ? "还需要打开下面的“辅助功能”或“输入监控”权限（任选其一）。" : ""].filter(Boolean);
     setHotkeyNote(notes.length ? { text: notes.join(" ") } : null);
     toast(`唤醒快捷键已设为 ${prettyHotkey(value)}`);
   };
@@ -986,11 +998,6 @@ export function VoiceInputSetup({ compact = false, audioOnly = false }: { compac
                         onCheckedChange={(v) => void updateAiConfig({ filter: v })}
                         label="只认我的声音"
                       />
-                      <PocketSwitch
-                        checked={aiState.firstSpeaker}
-                        onCheckedChange={(v) => void updateAiConfig({ firstSpeaker: v })}
-                        label="首说话人锁定"
-                      />
                       <PocketSelect
                         aria-label="声纹识别灵敏度"
                         value={String(
@@ -1034,6 +1041,21 @@ export function VoiceInputSetup({ compact = false, audioOnly = false }: { compac
                   >
                     {aiDownloading ? `下载进度 ${aiDlPct}%` : aiState.enrolled ? "管理声纹" : "录制声纹"}
                   </PocketButton>
+                </div>
+              </div>
+
+              {/* Its own labeled row: it used to sit unlabeled beside the filter switch (two identical toggles). */}
+              <div className="set-row">
+                <div className="set-text">
+                  <div className="set-title">未录声纹只认第一个说话人</div>
+                  <div className="set-about">暂未录入个人声纹时，自动锁定本次通话的首位说话人</div>
+                </div>
+                <div className="set-control">
+                  <PocketSwitch
+                    checked={aiState.firstSpeaker}
+                    onCheckedChange={(v) => void updateAiConfig({ firstSpeaker: v })}
+                    label="未录声纹只认第一个说话人"
+                  />
                 </div>
               </div>
                   </>

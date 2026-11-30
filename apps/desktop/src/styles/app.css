@@ -446,7 +446,7 @@ a {
 .pk-btn.danger {
   background: var(--blush-soft);
   color: var(--blush-text);
-  border-color: rgba(184, 58, 82, 0.2);
+  border-color: color-mix(in srgb, var(--blush-text) 20%, transparent);
 }
 
 .pk-icon-btn {
@@ -995,7 +995,7 @@ html[data-app-focused="false"] *::after,
 
 .agent-row.needs-you {
   background: var(--blush-soft);
-  border-color: rgba(184, 58, 82, 0.25);
+  border-color: color-mix(in srgb, var(--blush-text) 25%, transparent);
 }
 
 /* Chat & Terminal */
@@ -1868,7 +1868,7 @@ html[data-app-focused="false"] *::after,
 }
 
 .toast-item.error {
-  border-color: rgba(184, 58, 82, 0.35);
+  border-color: color-mix(in srgb, var(--blush-text) 35%, transparent);
 }
 
 .toast-badge {
@@ -2402,7 +2402,7 @@ html[data-app-focused="false"] .update-toast-card,
 
 .conn-card.warn {
   background: var(--blush-soft);
-  border-color: rgba(184, 58, 82, 0.2);
+  border-color: color-mix(in srgb, var(--blush-text) 20%, transparent);
 }
 
 .sidebar.rail .conn-card {
@@ -5211,7 +5211,7 @@ html[data-app-focused="false"] .update-toast-card,
 }
 
 .slash-row-ic[data-cat="custom"] {
-  background: color-mix(in srgb, #ec4899 14%, var(--surface-2));
+  background: color-mix(in srgb, var(--primary) 14%, var(--surface-2));
   color: var(--accent-text);
 }
 
@@ -5441,7 +5441,7 @@ html[data-app-focused="false"] .update-toast-card,
 }
 
 .usage-vial-pct.bad {
-  color: #e11d48;
+  color: var(--blush-text);
 }
 
 .usage-vial-stage {
@@ -5622,7 +5622,7 @@ html[data-app-focused="false"] .usage-vial-bubble,
 }
 
 .usage-hero-pct.bad {
-  color: #e11d48;
+  color: var(--blush-text);
 }
 
 .usage-hero-tok {
@@ -5812,9 +5812,9 @@ html[data-app-focused="false"] .usage-vial-bubble,
 }
 
 .usage-health-pill.tight {
-  background: rgba(244, 63, 94, 0.14);
-  color: #f43f5e;
-  border: 1px solid rgba(244, 63, 94, 0.35);
+  background: color-mix(in srgb, var(--blush-text) 14%, transparent);
+  color: var(--blush-text);
+  border: 1px solid color-mix(in srgb, var(--blush-text) 35%, transparent);
 }
 
 .usage-provider-tabs {
@@ -5887,7 +5887,7 @@ html[data-app-focused="false"] .usage-vial-bubble,
 }
 
 .usage-quota-bar-fill.bad {
-  background: #f43f5e;
+  background: var(--blush-text);
 }
 
 .usage-quota-meta {

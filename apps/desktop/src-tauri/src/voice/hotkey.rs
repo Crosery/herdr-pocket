@@ -212,10 +212,12 @@ pub fn check<R: Runtime>(app: &AppHandle<R>, s: &str, current: Option<&Spec>) ->
     }
 }
 
+/// True when a single-modifier hotkey cannot be watched yet. Accessibility alone is enough
+/// (pass-through event tap), so Input Monitoring is only asked for when neither is granted.
 pub fn needs_input_monitoring() -> bool {
     #[cfg(target_os = "macos")]
     {
-        crate::perms::status().input_monitoring != crate::perms::State::Granted
+        crate::perms::modifier_hotkey() != crate::perms::State::Granted
     }
     #[cfg(not(target_os = "macos"))]
     {

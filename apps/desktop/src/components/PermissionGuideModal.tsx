@@ -83,7 +83,7 @@ export function permissionGuideSpec(kind: PermissionKind): PermissionGuideSpec {
       return {
         title: "输入监控",
         breadcrumbs: ["系统设置", "隐私与安全性", "输入监控"],
-        why: "用于监听右 Option、Fn 等单键按一下唤醒小羊。",
+        why: "用于监听右 Option、Fn 等单键按一下唤醒小羊；已开启「辅助功能」时可不开。",
         actionLabel: "打开系统设置「输入监控」",
         dragSupported: true,
         steps: [
@@ -502,7 +502,7 @@ export function PermissionGuideModal({
             </div>
             <div className="perm-step-desc">
               {kind === "inputMonitoring"
-                ? "macOS 开启「输入监控」后需重启应用才会生效；若更新版本后仍显示待开启，可先重置权限缓存。"
+                ? "macOS 开启「输入监控」后需重启应用才会生效；若更新版本后开关已开却仍显示待开启，说明系统记录的是旧版本签名，请重置权限缓存后重新开启。已开启「辅助功能」时单键唤醒可直接使用，无需此项。"
                 : kind === "fullDiskAccess"
                   ? "开启「完全磁盘访问权限」后，点击立即重启即可生效。"
                   : "若列表中已打开开关但仍显示待开启，可重置旧版本权限缓存后重新开启，再重启应用。"}

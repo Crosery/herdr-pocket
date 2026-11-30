@@ -1,6 +1,13 @@
-//! Watches one modifier key held alone (right Option, Fn, ...) with a listen-only
-//! CGEventTap on its own thread. Needs Input Monitoring; it never changes or
-//! swallows events.
+//! Watches one modifier key held alone (right Option, Fn, ...) with a CGEventTap on its
+//! own thread. It never changes or swallows events.
+//!
+//! Two documented ways to receive keyboard events, tried in this order:
+//! - a listen-only tap, authorized by Input Monitoring (`kTCCServiceListenEvent`);
+//! - an active tap that always returns the event unchanged, authorized by Accessibility.
+//!
+//! Accessibility survives app updates reliably, while an Input Monitoring entry recorded for
+//! an older code signature can keep reporting "denied" even with the switch shown on, so the
+//! hotkey keeps working whenever either permission is granted.
 
 use super::hotkey::{KeyEvent, ModKey};
 use core_graphics::event::{
@@ -8,8 +15,9 @@ use core_graphics::event::{
     CallbackResult, EventField,
 };
 use std::ffi::c_void;
+use crate::perms::{tap_modes, TapMode};
 use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
@@ -27,6 +35,11 @@ extern "C" {
 #[link(name = "IOKit", kind = "framework")]
 extern "C" {
     fn IOHIDCheckAccess(request: u32) -> u32;
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> bool;
 }
 
 const LISTEN_EVENT: u32 = 1; // kIOHIDRequestTypeListenEvent
@@ -47,10 +60,19 @@ fn code_and_mask(key: ModKey) -> Option<(i64, u64)> {
 
 pub struct Hook {
     runloop: usize,
+    mode: TapMode,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Hook {
+    /// `listenOnly` (Input Monitoring) or `passThrough` (Accessibility), for logs.
+    pub fn mode_name(&self) -> &'static str {
+        match self.mode {
+            TapMode::ListenOnly => "listenOnly",
+            TapMode::PassThrough => "passThrough",
+        }
+    }
+
     pub fn stop(mut self) {
         self.halt();
     }
@@ -72,60 +94,74 @@ impl Drop for Hook {
     }
 }
 
-pub fn start(key: ModKey, sink: impl Fn(KeyEvent) + Send + 'static) -> Result<Hook, String> {
+pub fn start(key: ModKey, sink: impl Fn(KeyEvent) + Send + Sync + 'static) -> Result<Hook, String> {
     let (code, mask) =
         code_and_mask(key).ok_or_else(|| "这个按键在 macOS 上不能单独做快捷键".to_string())?;
-    let permitted =
-        unsafe { CGPreflightListenEventAccess() || IOHIDCheckAccess(LISTEN_EVENT) == 0 };
-    if !permitted {
-        return Err("需要「输入监控」权限才能用单个修饰键做快捷键".into());
+    let listen = unsafe { CGPreflightListenEventAccess() || IOHIDCheckAccess(LISTEN_EVENT) == 0 };
+    let ax = unsafe { AXIsProcessTrusted() };
+    let modes = tap_modes(listen, ax);
+    if modes.is_empty() {
+        return Err("需要「辅助功能」或「输入监控」权限才能用单个修饰键做快捷键".into());
     }
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<usize, String>>();
+    let sink = Arc::new(sink);
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<(usize, TapMode), String>>();
     let thread = std::thread::Builder::new()
         .name("pocket-hotkey".into())
         .spawn(move || {
-            let callback = move |_proxy,
-                                 etype: CGEventType,
-                                 event: &core_graphics::event::CGEvent| {
-                match etype {
-                    CGEventType::FlagsChanged => {
-                        let kc = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
-                        if kc == code {
-                            let down = event.get_flags().bits() & mask != 0;
-                            sink(if down {
-                                KeyEvent::ModDown
+            let mut tap = None;
+            for mode in modes {
+                let sink = Arc::clone(&sink);
+                let callback = move |_proxy,
+                                     etype: CGEventType,
+                                     event: &core_graphics::event::CGEvent| {
+                    match etype {
+                        CGEventType::FlagsChanged => {
+                            let kc = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
+                            if kc == code {
+                                let down = event.get_flags().bits() & mask != 0;
+                                sink(if down {
+                                    KeyEvent::ModDown
+                                } else {
+                                    KeyEvent::ModUp
+                                });
+                            } else if kc == 63 && code != 63 {
+                                // Ignore spurious Apple Silicon Fn (63) events around other hotkeys.
                             } else {
-                                KeyEvent::ModUp
-                            });
-                        } else if kc == 63 && code != 63 {
-                            // Ignore spurious Apple Silicon Fn (63) events around other hotkeys.
-                        } else {
-                            sink(KeyEvent::Other);
+                                sink(KeyEvent::Other);
+                            }
                         }
-                    }
-                    CGEventType::KeyDown => sink(KeyEvent::Other),
-                    CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
-                        let port = PORT.load(Ordering::Relaxed);
-                        if !port.is_null() {
-                            unsafe { CGEventTapEnable(port, true) };
+                        CGEventType::KeyDown => sink(KeyEvent::Other),
+                        CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
+                            let port = PORT.load(Ordering::Relaxed);
+                            if !port.is_null() {
+                                unsafe { CGEventTapEnable(port, true) };
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
+                    // Both modes pass every event through untouched.
+                    CallbackResult::Keep
+                };
+                let options = match mode {
+                    TapMode::ListenOnly => CGEventTapOptions::ListenOnly,
+                    TapMode::PassThrough => CGEventTapOptions::Default,
+                };
+                if let Ok(t) = CGEventTap::new(
+                    CGEventTapLocation::Session,
+                    CGEventTapPlacement::TailAppendEventTap,
+                    options,
+                    vec![CGEventType::FlagsChanged, CGEventType::KeyDown],
+                    callback,
+                ) {
+                    tap = Some((t, mode));
+                    break;
                 }
-                CallbackResult::Keep
-            };
-            let tap = match CGEventTap::new(
-                CGEventTapLocation::Session,
-                CGEventTapPlacement::TailAppendEventTap,
-                CGEventTapOptions::ListenOnly,
-                vec![CGEventType::FlagsChanged, CGEventType::KeyDown],
-                callback,
-            ) {
-                Ok(t) => t,
-                Err(()) => {
-                    let _ = ready_tx.send(Err("无法监听键盘（请检查「输入监控」权限）".into()));
-                    return;
-                }
+            }
+            let Some((tap, mode)) = tap else {
+                let _ = ready_tx.send(Err(
+                    "无法监听键盘（请检查「辅助功能」或「输入监控」权限）".into(),
+                ));
+                return;
             };
             let Ok(source) = tap.mach_port().create_runloop_source(0) else {
                 let _ = ready_tx.send(Err("无法监听键盘".into()));
@@ -143,15 +179,16 @@ pub fn start(key: ModKey, sink: impl Fn(KeyEvent) + Send + 'static) -> Result<Ho
                 );
             }
             tap.enable();
-            let _ = ready_tx.send(Ok(unsafe { CFRunLoopGetCurrent() } as usize));
+            let _ = ready_tx.send(Ok((unsafe { CFRunLoopGetCurrent() } as usize, mode)));
             unsafe { CFRunLoopRun() };
             PORT.store(std::ptr::null_mut(), Ordering::Relaxed);
             drop(tap);
         })
         .map_err(|e| e.to_string())?;
     match ready_rx.recv_timeout(std::time::Duration::from_secs(3)) {
-        Ok(Ok(runloop)) => Ok(Hook {
+        Ok(Ok((runloop, mode))) => Ok(Hook {
             runloop,
+            mode,
             thread: Some(thread),
         }),
         Ok(Err(e)) => {

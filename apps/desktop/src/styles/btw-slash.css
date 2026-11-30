@@ -68,37 +68,59 @@
   -webkit-text-fill-color: transparent;
 }
 
-/* Soft-pink capsule tint matching ComposerSlashChip (`/btw · 旁路 ×`) with zero horizontal padding so caret stays aligned */
+/*
+ * Inline attachment pill for `[图片 #n]` / `[文件 #n]` (ComposerAttachmentMark).
+ *
+ * Caret safety: this mirror sits exactly under the textarea's (transparent) text, so nothing here may
+ * change horizontal metrics: no horizontal padding, margin or border, no font, weight, size,
+ * letter-spacing or numeric-variant changes. Only paint is allowed: colors, background and inset
+ * shadows. The brackets stay in the text but are painted transparent, which turns them into the
+ * pill's symmetric side padding, so the token reads as a quiet "图片 #1" tag instead of a boxed "[...]".
+ */
 .composer-att-mark {
-  background: color-mix(in srgb, var(--accent-soft) 78%, var(--surface));
-  color: var(--accent-text);
-  font: inherit;
-  border-radius: 8px;
-  padding: 0;
+  --att-tint: var(--accent-soft);
+  --att-ring: color-mix(in srgb, var(--primary) 26%, transparent);
+  --att-ink: var(--accent-text);
+  padding: 1px 0; /* vertical only: paints a taller pill without moving any glyph */
   margin: 0;
-  box-shadow:
-    0 0 0 1px var(--line-pink),
-    0 1px 2px color-mix(in srgb, var(--primary) 12%, transparent);
+  border-radius: 999px;
+  color: var(--att-ink);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--att-tint) 62%, var(--surface)) 0%,
+    color-mix(in srgb, var(--att-tint) 92%, var(--surface)) 100%
+  );
+  box-shadow: inset 0 0 0 1px var(--att-ring);
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
 }
 
 .composer-att-mark[data-kind="file"] {
-  background: color-mix(in srgb, var(--lav-soft) 52%, var(--accent-soft));
-  color: var(--lav-text);
-  box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--primary) 46%, var(--lav)),
-    0 1px 2px color-mix(in srgb, var(--lav) 12%, transparent);
+  --att-tint: var(--lav-soft);
+  --att-ring: color-mix(in srgb, var(--lav) 40%, transparent);
+  --att-ink: var(--lav-text);
+}
+
+.composer-att-br {
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+
+.composer-att-hash {
+  color: color-mix(in srgb, var(--att-ink) 48%, transparent);
 }
 
 :root[data-theme="dark"] .composer-att-mark {
-  background: color-mix(in srgb, var(--accent-soft) 66%, var(--surface-3));
-  box-shadow: 0 0 0 1px var(--line-pink);
+  --att-ring: color-mix(in srgb, var(--primary) 34%, transparent);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--att-tint) 70%, var(--surface-3)) 0%,
+    color-mix(in srgb, var(--att-tint) 96%, var(--surface-3)) 100%
+  );
 }
 
 :root[data-theme="dark"] .composer-att-mark[data-kind="file"] {
-  background: color-mix(in srgb, var(--lav-soft) 56%, var(--surface-3));
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 48%, var(--lav));
+  --att-ring: color-mix(in srgb, var(--lav) 42%, transparent);
 }
 
 .composer-slash-chip {

@@ -137,6 +137,8 @@ export interface Permissions {
   inputMonitoring: Permission;
   screenRecording?: Permission;
   fullDiskAccess?: Permission;
+  /** Single-modifier wake hotkey readiness: granted with Input Monitoring or, on macOS, Accessibility alone. */
+  modifierHotkey?: Permission;
   /** macOS: what the 🌐/Fn key does now; "none" is needed to use Fn as the dictation key. */
   fnKeyAction?: "none" | "inputSource" | "emoji" | "dictation" | "unknown";
   appBundlePath?: string;
@@ -505,6 +507,13 @@ export function onNativeEvent<T>(name: string, cb: (payload: T) => void): () => 
     dead = true;
     off?.();
   };
+}
+
+/** `local_direct_bootstrap` result (see `apps/desktop/src-tauri/src/commands.rs`). */
+export interface LocalDirectBootstrap {
+  hostId: string;
+  port: number;
+  token: string;
 }
 
 export const native = {
@@ -1004,6 +1013,13 @@ export const native = {
   // Local terminal direct `hc connect` bridge --------------------------------
   localHostDeviceId: async (): Promise<string | null> =>
     inTauri() ? invoke<string | null>("local_host_device_id").catch(() => null) : null,
+  /**
+   * This computer's hostd loopback bootstrap (`hostd-direct.json`, 0600): lets the desktop open a
+   * `127.0.0.1` direct link with zero dependency on the public relay. `null` on Web/H5 or when absent.
+   * The token is a secret: never log it.
+   */
+  localDirectBootstrap: async (): Promise<LocalDirectBootstrap | null> =>
+    inTauri() ? invoke<LocalDirectBootstrap | null>("local_direct_bootstrap").catch(() => null) : null,
   localTermCreateShell: (params: {
     cwd?: string;
     cols: number;

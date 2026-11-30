@@ -2,13 +2,14 @@
 import { createServer } from "node:net";
 import { existsSync, rmSync } from "node:fs";
 import { hostname, platform } from "node:os";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { WebSocket } from "ws";
 import { createInterface } from "node:readline/promises";
 import QRCode from "qrcode";
-import { parsePairInput, parsePairLink } from "@herdr-pocket/protocol";
+import { DIRECT_LOCAL_BOOTSTRAP_FILE, parsePairInput, parsePairLink } from "@herdr-pocket/protocol";
 import type { Agent, Device, JoinClaim, JoinTicket, LogEntry, PairCode, PairResponse, RpcMethod, ServerFrame } from "@herdr-pocket/protocol";
-import { CONFIG_PATH, CONTROL_SOCKET, loadConfig, saveConfig, type HostConfig } from "./config.ts";
+import { CONFIG_DIR, CONFIG_PATH, CONTROL_SOCKET, loadConfig, saveConfig, type HostConfig } from "./config.ts";
 import { Host, HOSTD_VERSION } from "./host.ts";
 import { IS_WINDOWS } from "./platform.ts";
 import { lineSplitter } from "./util.ts";
@@ -322,6 +323,7 @@ async function runDaemon(argv: string[]): Promise<void> {
   const cfg = needConfig();
   const host = new Host({
     config: cfg,
+    directBootstrapPath: join(CONFIG_DIR, DIRECT_LOCAL_BOOTSTRAP_FILE),
     readOnly: values["read-only"],
     allow: values.allow?.split(",").map((s) => s.trim()).filter(Boolean),
   });
@@ -692,10 +694,18 @@ async function readAllStdin(): Promise<string> {
 }
 
 async function browserCli(argv: string[]): Promise<void> {
-  const { values, positionals } = parseArgs({
+  let parsed;
+  try {
+    parsed = parseArgs({
     args: argv,
     allowPositionals: true,
     options: {
+      help: { type: "boolean", short: "h" },
+      button: { type: "string" },
+      as: { type: "string" },
+      html: { type: "string" },
+      since: { type: "string" },
+      "save-as": { type: "string" },
       space: { type: "string" },
       page: { type: "string" },
       label: { type: "string" },
@@ -731,6 +741,15 @@ async function browserCli(argv: string[]): Promise<void> {
       "profile-id": { type: "string" },
     },
   });
+  } catch (err) {
+    const sub0 = argv.find((a) => !a.startsWith("-"));
+    fail(`${(err as Error).message}\n\n${browserSubcommandHelp(sub0)}`);
+  }
+  const { values, positionals } = parsed;
+  if (values.help) {
+    console.log(browserSubcommandHelp(positionals[0]));
+    return;
+  }
   const subRaw = positionals[0] || "status";
   const sub = subRaw === "goto" ? "navigate" : subRaw === "nodejs" ? "run" : subRaw;
   const timeoutMs = values.timeout ? Number(values.timeout) : undefined;
@@ -747,8 +766,48 @@ async function browserCli(argv: string[]): Promise<void> {
   const profileMode = profileModeRaw as "persistent" | "ephemeral" | undefined;
   const profileId = values["profile-id"]?.trim() || undefined;
 
+  /** Space for generated scripts: --space, else the active / most recent one (never silently create one). */
+  const resolveCliSpace = async (): Promise<string> => {
+    if (values.space) return values.space;
+    const st = await getBrowserStatus();
+    const sp = st.spaces.find((x) => (x as { active?: boolean }).active) ?? st.spaces.at(-1);
+    if (!sp) fail("还没有浏览器空间：先运行 herdr-pocket browser open <url>，或用 --space <id> 指定。");
+    return sp.id;
+  };
+  const runScriptCli = async (script: string, opts?: { printResult?: boolean; noSpace?: boolean }) => {
+    const res = await runBrowserScript({
+      script,
+      spaceId: opts?.noSpace ? values.space : await resolveCliSpace(),
+      ...(timeoutMs && Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
+      ...(agentKey ? { agentKey } : {}),
+    });
+    if (values.json) {
+      console.log(JSON.stringify(res, null, 2));
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+    if (res.stdout) console.log(res.stdout);
+    if (res.stderr) console.error(res.stderr);
+    if (!res.ok) fail(res.error || "browser command failed");
+    if (opts?.printResult !== false && res.result !== undefined && !res.stdout) {
+      console.log(typeof res.result === "string" ? res.result : JSON.stringify(res.result, null, 2));
+    }
+  };
+  const J = (v: unknown) => JSON.stringify(v ?? null);
+  /** Opens the space the user named (or the most recent one) and the requested page inside a generated script. */
+  const scriptPrelude = () => `const task = await taskSpace(); const page = task.page(${J(values.page || "p1")});`;
+  const num = (v: string | undefined, what: string): number => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) fail(`${what} 需要数字（收到 ${v ?? "空"}）`);
+    return n;
+  };
+
   try {
     if (sub === "skill" || sub === "guide" || sub === "help") {
+      if (sub === "help" && positionals[1]) {
+        console.log(browserSubcommandHelp(positionals[1]));
+        return;
+      }
       console.log(AI_BROWSER_SKILL_GUIDE);
       return;
     }
@@ -875,6 +934,109 @@ async function browserCli(argv: string[]): Promise<void> {
           `  ${r.requestId}  ${(r.method || "GET").padEnd(6)} ${String(r.status ?? "...").padStart(3)}  ${(r.resourceType || "").padEnd(10)} ${r.durationMs !== undefined ? `${r.durationMs}ms`.padStart(6) : "     -"}  ${r.url}`,
         );
       }
+      return;
+    }
+
+    if (sub === "spaces" && positionals[1] && positionals[1] !== "list") {
+      const action = positionals[1];
+      const id = positionals[2];
+      if (!id) fail(`browser spaces ${action} 需要空间 id`);
+      if (action === "delete") {
+        const res = await runBrowserAct({ op: "finish", spaceId: id, keep: [], ...(agentKey ? { agentKey } : {}) });
+        console.log(values.json ? JSON.stringify(res, null, 2) : `${res.ok ? "ok" : "refused"} ${res.note ?? ""} space=${res.spaceId}`);
+        if (!res.ok) process.exitCode = 1;
+        return;
+      }
+      if (action === "claim") {
+        await runScriptCli(`const task = await claimTaskSpace(${J(id)}); return { spaceId: task.spaceId, ownership: task.ownership, tabs: await task.tabs() };`, { noSpace: true });
+        return;
+      }
+      fail(`unknown browser spaces action: ${action} (expected list|delete|claim)`);
+    }
+
+    if (sub === "tabs" && (positionals[1] === "adopt" || positionals[1] === "release")) {
+      const which = positionals[2];
+      if (!which) fail(`browser tabs ${positionals[1]} 需要页签名或 targetId`);
+      await runScriptCli(
+        positionals[1] === "adopt"
+          ? `${scriptPrelude()} const p = await task.adopt(${J(which)}${values.as ? `, { as: ${J(values.as)} }` : ""}); return { page: p.label, url: await p.url() };`
+          : `${scriptPrelude()} return await task.release(${J(which)});`,
+      );
+      return;
+    }
+
+    if (sub === "mouse") {
+      const action = positionals[1] || "";
+      const label = values.label ? `, { label: ${J(values.label)} }` : "";
+      const button = values.button ? `{ button: ${J(values.button)} }` : "";
+      const body =
+        action === "click" || action === "move"
+          ? `await page.mouse.${action}(${num(positionals[2], "x")}, ${num(positionals[3], "y")}${label});`
+          : action === "down" || action === "up"
+            ? `${positionals[2] ? `await page.mouse.move(${num(positionals[2], "x")}, ${num(positionals[3], "y")});` : ""} await page.mouse.${action}(${button});`
+            : action === "wheel"
+              ? `await page.mouse.wheel(${num(positionals[2] ?? "0", "dx")}, ${num(positionals[3] ?? "480", "dy")}${label});`
+              : action === "drag"
+                ? `await page.mouse.drag(${num(positionals[2], "x")}, ${num(positionals[3], "y")}, ${num(positionals[4], "toX")}, ${num(positionals[5], "toY")});`
+                : fail(`unknown browser mouse action: ${action} (expected click|move|down|up|wheel|drag)`);
+      await runScriptCli(`${scriptPrelude()} ${body} return "ok";`);
+      return;
+    }
+
+    if (sub === "keyboard") {
+      const action = positionals[1] || "";
+      const arg = positionals.slice(2).join(" ");
+      if (!arg && action !== "paste") fail(`browser keyboard ${action} 需要按键或文本`);
+      const body =
+        action === "press" || action === "down" || action === "up" || action === "type"
+          ? `await page.keyboard.${action}(${J(arg)});`
+          : action === "paste"
+            ? `await page.keyboard.paste(${values.html ? `{ text: ${J(arg)}, html: ${J(values.html)} }` : J(arg)});`
+            : fail(`unknown browser keyboard action: ${action} (expected press|type|down|up|paste)`);
+      await runScriptCli(`${scriptPrelude()} ${body} return "ok";`);
+      return;
+    }
+
+    if (sub === "focus") {
+      if (!positionals[1]) fail("browser focus 需要目标选择器");
+      await runScriptCli(`${scriptPrelude()} await page.focus(${J(positionals[1])}); return "ok";`);
+      return;
+    }
+
+    if (sub === "console" || sub === "events") {
+      const kinds = sub === "console" ? "" : values.kind ? `kinds: ${J(values.kind.split(",").map((k) => k.trim()))},` : "";
+      const opts = `{ ${kinds} ${values.since ? `since: ${num(values.since, "--since")},` : ""} ${values.limit ? `limit: ${num(values.limit, "--limit")}` : ""} }`;
+      await runScriptCli(
+        `${scriptPrelude()} const list = await page.${sub === "console" ? "console" : "events"}(${opts});
+         if (!list.length) console.log("(no ${sub === "console" ? "console messages or page errors" : "page events"})");
+         for (const e of list) console.log("#" + e.seq + " " + e.kind + (e.level ? "/" + e.level : "") + "  " + e.text + (e.url ? "  (" + e.url + ")" : ""));`,
+      );
+      return;
+    }
+
+    if (sub === "download") {
+      const trigger = positionals[1];
+      const dest = values["save-as"] || positionals[2];
+      if (!trigger || !dest) fail("用法：herdr-pocket browser download <触发下载的目标> --save-as </绝对路径/文件>");
+      await runScriptCli(
+        `${scriptPrelude()} const waiting = page.waitForEvent("download", { timeout: ${timeoutMs ?? 30_000} });
+         await page.click(${J(trigger)}); const d = await waiting; const saved = await d.saveAs(${J(dest)});
+         return { url: d.url(), suggestedFilename: d.suggestedFilename(), saved };`,
+      );
+      return;
+    }
+
+    if (sub === "cookies") {
+      const action = positionals[1] || "status";
+      if (action !== "status") {
+        fail("browser cookies 只支持 status。导入本机登录态请在桌面端「浏览器」里操作（只走本机受信任通道）。");
+      }
+      // Counts and domains only: cookie values never leave the browser through this command.
+      await runScriptCli(
+        `${scriptPrelude()} const r = await page.cdp("Network.getCookies", {}); const list = (r && r.cookies) || [];
+         const domains = {}; for (const c of list) domains[c.domain] = (domains[c.domain] || 0) + 1;
+         return { url: await page.url(), cookies: list.length, domains };`,
+      );
       return;
     }
 
@@ -1035,6 +1197,65 @@ async function browserCli(argv: string[]): Promise<void> {
       await shutdownBrowserPluginCdp();
     }
   }
+}
+
+const BROWSER_SUBCOMMAND_HELP: Record<string, string> = {
+  run: "browser run [-e <code>] [--space <id>] [--timeout <ms>]   Run a script (stdin / heredoc / -e). Alias: nodejs. Inside scripts call help() for the API.",
+  skill: "browser skill   Print the full operating guide for AI agents.",
+  doctor: "browser doctor [--json]   Detect Chromium / headless shell and plugin state.",
+  status: "browser status|spaces [--json]   List spaces, tabs and network counts.",
+  spaces: "browser spaces [list] | spaces delete <id> | spaces claim <id>   (claim only works while the space is under agent control; the user hands control back in the app)",
+  open: "browser open <url> [--space <id>] [--new-space] [--label <name>] [--create-key <key>] [--profile-mode persistent|ephemeral]",
+  navigate: "browser navigate|goto <url> [--space <id>] [--page <p>]",
+  snapshot: "browser snapshot [--full-page] [--diff] [--subtree <@N>] [--max-chars <n>]",
+  click: "browser click|dblclick|hover <target> [--label <text>]   target: @N | text=... | css | loc=role:button[name='Save'] | xpath=...",
+  fill: "browser fill|type <target> <value>",
+  select: "browser select <target> <value>   (scripts: page.selectOption supports {label|value|index}, arrays and null)",
+  press: "browser press <key> [target]   e.g. Enter, Escape, ControlOrMeta+a",
+  focus: "browser focus <target>",
+  scroll: "browser scroll [deltaY] [target]",
+  drag: "browser drag <x> <y> <toX> <toY>",
+  mouse: "browser mouse click|move <x> <y> [--label t] | down|up [x y] [--button left|right|middle] | wheel <dx> <dy> [--label t] | drag <x> <y> <toX> <toY>",
+  keyboard: "browser keyboard press|down|up <key> | type <text> | paste <text> [--html <html>]",
+  upload: "browser upload <target> </abs/a,/abs/b>",
+  download: "browser download <target that starts the download> --save-as </abs/path/file> [--timeout <ms>]",
+  dialog: "browser dialog accept|dismiss [promptText]",
+  console: "browser console [--since <seq>] [--limit <n>]   Page console messages and uncaught errors.",
+  events: "browser events [--kind console,pageerror,dialog,popup] [--since <seq>] [--limit <n>]",
+  wait: "browser wait --kind url|selector|response|function|load|human|timeout <value> [--timeout <ms>]",
+  verify: "browser verify [--url ..] [--title ..] [--selector ..] [--text ..]",
+  net: "browser net list [--filter <url>] [--type XHR,Fetch] | net body <requestId> | net wait <pattern> [--status 200] | net clear",
+  eval: "browser eval <js-expression>",
+  fetch: "browser fetch <url> [--method POST] [--headers '{\"k\":\"v\"}'] [--body ...]",
+  cdp: "browser cdp <Method> [jsonParams]",
+  screenshot: "browser screenshot [/abs/path.png] [--full-page]",
+  tabs: "browser tabs list | open <url> | switch <page> | close <page> | adopt <page|targetId> [--as <label>] | release <page>",
+  cookies: "browser cookies status   Cookie counts per domain for the page (never values).",
+  handoff: "browser handoff [--reason <text>]   Give control to the user (login, 2FA, CAPTCHA).",
+  takeover: "browser takeover   (user action)",
+  resume: "browser resume   Only the user may resume a taken-over / handed-off space.",
+  finish: "browser finish [--keep p1,p2]   End the task; default closes all agent pages.",
+  popout: "browser popout [url]   Open in a headed window.",
+};
+BROWSER_SUBCOMMAND_HELP.nodejs = BROWSER_SUBCOMMAND_HELP.run!;
+BROWSER_SUBCOMMAND_HELP.goto = BROWSER_SUBCOMMAND_HELP.navigate!;
+for (const k of ["dblclick", "hover"]) BROWSER_SUBCOMMAND_HELP[k] = BROWSER_SUBCOMMAND_HELP.click!;
+BROWSER_SUBCOMMAND_HELP.type = BROWSER_SUBCOMMAND_HELP.fill!;
+
+/** `herdr-pocket browser --help` / `browser <sub> --help`. */
+export function browserSubcommandHelp(sub?: string): string {
+  const one = sub ? BROWSER_SUBCOMMAND_HELP[sub] : undefined;
+  if (one) return `usage: herdr-pocket ${one}\n\nCommon flags: --space <id> --page <label> --json --timeout <ms> --agent <key>`;
+  return [
+    "usage: herdr-pocket browser <command> [args] [--space <id>] [--page <p>] [--json]",
+    "",
+    ...Object.entries(BROWSER_SUBCOMMAND_HELP)
+      .filter(([k]) => !["nodejs", "goto", "dblclick", "hover", "type"].includes(k))
+      .map(([, v]) => `  ${v}`),
+    "",
+    "herdr-pocket browser <command> --help   details for one command",
+    "herdr-pocket browser skill              full guide with recipes",
+  ].join("\n");
 }
 
 async function openPortalCli(argv: string[]): Promise<void> {

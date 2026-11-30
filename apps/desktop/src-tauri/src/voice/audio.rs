@@ -1217,6 +1217,7 @@ mod tests {
 
     #[test]
     fn resampler_and_batcher_emit_320_sample_frames_through_live_call_processor() {
+        let _ort = crate::voice_ai::ReleaseOrtModelsOnDrop;
         let mut rs = Resampler::new(48_000, RATE);
         let mut batcher = FrameBatcher320::new();
         let mut proc = crate::voice_ai::LiveCallProcessor::with_config(

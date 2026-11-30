@@ -1,0 +1,401 @@
+/*
+ * PocketLightbox (src/components/PocketLightbox.tsx): frosted theater scrim, minimal top bar and a
+ * floating glass zoom dock. Media is shown on a dark theater in both themes so screenshots read
+ * cleanly; the HUD keeps the Pocket pink accents and focus ring.
+ */
+
+.pk-lb {
+  --lb-glass: rgba(30, 23, 40, 0.66);
+  --lb-glass-line: rgba(255, 255, 255, 0.1);
+  --lb-ink: rgba(255, 248, 252, 0.95);
+  --lb-muted: rgba(244, 232, 246, 0.62);
+  --lb-hover: rgba(255, 255, 255, 0.11);
+  --lb-press: rgba(255, 255, 255, 0.17);
+  --lb-gap-top: 68px;
+  --lb-gap-bottom: 92px;
+  --lb-gap-side: 80px;
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  color: var(--lb-ink);
+  outline: none;
+  overscroll-behavior: contain;
+}
+
+.pk-lb:focus,
+.pk-lb :focus {
+  outline: none;
+}
+
+.pk-lb-scrim {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(120% 90% at 50% 42%, rgba(46, 32, 54, 0.74) 0%, rgba(16, 11, 22, 0.9) 100%);
+  backdrop-filter: blur(16px) saturate(118%);
+  -webkit-backdrop-filter: blur(16px) saturate(118%);
+  animation: pk-lb-fade 180ms ease-out both;
+}
+
+:root[data-theme="dark"] .pk-lb-scrim {
+  background:
+    radial-gradient(120% 90% at 50% 42%, rgba(30, 22, 38, 0.8) 0%, rgba(8, 6, 12, 0.92) 100%);
+}
+
+/* ---- Top bar ---------------------------------------------------------------- */
+
+.pk-lb-top {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  z-index: 2;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(720px, calc(100vw - 32px));
+  min-width: 0;
+  height: 40px;
+  padding: 0 4px 0 12px;
+  border-radius: 999px;
+  background: var(--lb-glass);
+  box-shadow:
+    inset 0 0 0 1px var(--lb-glass-line),
+    0 10px 30px rgba(8, 4, 12, 0.32);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  transform: translateX(-50%);
+  animation: pk-lb-drop 220ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.pk-lb-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.pk-lb-title-ic {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--primary) 26%, transparent);
+  color: var(--primary);
+}
+
+.pk-lb-name {
+  min-width: 0;
+  flex: 0 1 auto;
+  font-size: calc(13px * var(--ts, 1));
+  font-weight: 650;
+  line-height: 20px;
+  color: var(--lb-ink);
+}
+
+.pk-lb-meta {
+  flex: none;
+  font-size: calc(11.5px * var(--ts, 1));
+  line-height: 20px;
+  color: var(--lb-muted);
+  white-space: nowrap;
+}
+
+/* ---- Buttons ------------------------------------------------------------------ */
+
+.pk-lb-btn {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lb-ink);
+  cursor: pointer;
+  transition:
+    background 0.14s ease,
+    color 0.14s ease,
+    transform 0.14s ease;
+}
+
+.pk-lb-btn:hover:not(:disabled) {
+  background: var(--lb-hover);
+}
+
+.pk-lb-btn:active:not(:disabled) {
+  background: var(--lb-press);
+  transform: scale(0.94);
+}
+
+.pk-lb-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.pk-lb-close {
+  color: var(--lb-muted);
+}
+
+.pk-lb-close:hover {
+  color: var(--lb-ink);
+}
+
+/* Pocket pink ring for keyboard focus only; never on mouse clicks or the initial auto-focus. */
+.pk-lb-btn:focus-visible,
+.pk-lb-seg:focus-visible {
+  box-shadow: var(--ring-focus), inset 0 0 0 1px color-mix(in srgb, var(--primary) 70%, transparent);
+}
+
+.pk-lb-nav {
+  position: absolute;
+  top: 50%;
+  z-index: 2;
+  width: 44px;
+  height: 44px;
+  margin-top: -22px;
+  background: var(--lb-glass);
+  box-shadow:
+    inset 0 0 0 1px var(--lb-glass-line),
+    0 8px 24px rgba(8, 4, 12, 0.3);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  animation: pk-lb-fade 220ms ease-out both;
+}
+
+.pk-lb-nav:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--lb-glass) 70%, rgba(255, 255, 255, 0.2));
+}
+
+.pk-lb-nav.prev {
+  left: 20px;
+}
+
+.pk-lb-nav.next {
+  right: 20px;
+}
+
+/* ---- Stage ---------------------------------------------------------------------- */
+
+.pk-lb-stage {
+  position: absolute;
+  inset: var(--lb-gap-top) var(--lb-gap-side) var(--lb-gap-bottom);
+  z-index: 1;
+  overflow: hidden;
+  touch-action: none;
+}
+
+.pk-lb-stage.is-image {
+  cursor: zoom-in;
+}
+
+.pk-lb-stage.can-pan {
+  cursor: grab;
+}
+
+.pk-lb-stage.is-dragging {
+  cursor: grabbing;
+}
+
+.pk-lb-img {
+  --lb-scale: 1;
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  max-width: none;
+  max-height: none;
+  transform-origin: center;
+  /* Hairline, corner radius and shadow are divided by the zoom so they look the same at any scale. */
+  border-radius: calc(10px / var(--lb-scale));
+  background: var(--surface);
+  box-shadow:
+    0 0 0 calc(1px / var(--lb-scale)) rgba(255, 255, 255, 0.1),
+    0 calc(22px / var(--lb-scale)) calc(56px / var(--lb-scale)) rgba(6, 3, 10, 0.5),
+    0 calc(3px / var(--lb-scale)) calc(12px / var(--lb-scale)) rgba(6, 3, 10, 0.28);
+  user-select: none;
+  -webkit-user-drag: none;
+  opacity: 0;
+  will-change: transform;
+}
+
+.pk-lb-img.is-ready {
+  opacity: 1;
+  animation: pk-lb-fade 200ms ease-out both;
+}
+
+.pk-lb-img.is-smooth {
+  transition: transform 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.pk-lb-content {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  min-height: 0;
+  color: var(--ink);
+  animation: pk-lb-fade 200ms ease-out both;
+}
+
+.pk-lb-content > * {
+  max-width: 100%;
+  max-height: 100%;
+}
+
+/* ---- Bottom dock ---------------------------------------------------------------- */
+
+.pk-lb-dock {
+  position: absolute;
+  bottom: 22px;
+  left: 50%;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 44px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--lb-glass);
+  box-shadow:
+    inset 0 0 0 1px var(--lb-glass-line),
+    0 12px 32px rgba(8, 4, 12, 0.36);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  transform: translateX(-50%);
+  animation: pk-lb-rise 240ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.pk-lb-pct {
+  min-width: 52px;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  line-height: 32px;
+  text-align: center;
+  color: var(--lb-ink);
+  user-select: none;
+}
+
+.pk-lb-sep {
+  width: 1px;
+  height: 18px;
+  margin: 0 6px;
+  background: var(--lb-glass-line);
+}
+
+.pk-lb-seg {
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lb-muted);
+  font: inherit;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background 0.14s ease,
+    color 0.14s ease;
+}
+
+.pk-lb-seg:hover:not(:disabled) {
+  background: var(--lb-hover);
+  color: var(--lb-ink);
+}
+
+.pk-lb-seg.on {
+  background: color-mix(in srgb, var(--primary) 30%, transparent);
+  color: var(--lb-ink);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 52%, transparent);
+}
+
+.pk-lb-seg:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+/* ---- Narrow windows --------------------------------------------------------------- */
+
+@media (max-width: 720px) {
+  .pk-lb {
+    --lb-gap-side: 12px;
+    --lb-gap-top: 64px;
+    --lb-gap-bottom: 84px;
+  }
+
+  .pk-lb-nav {
+    top: auto;
+    bottom: 22px;
+    margin-top: 0;
+    width: 40px;
+    height: 40px;
+  }
+
+  .pk-lb-nav.prev {
+    left: 12px;
+  }
+
+  .pk-lb-nav.next {
+    right: 12px;
+  }
+
+  .pk-lb-seg {
+    padding: 0 8px;
+  }
+}
+
+/* ---- Motion ------------------------------------------------------------------------ */
+
+@keyframes pk-lb-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes pk-lb-drop {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -6px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+@keyframes pk-lb-rise {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 8px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pk-lb-scrim,
+  .pk-lb-top,
+  .pk-lb-dock,
+  .pk-lb-nav,
+  .pk-lb-img.is-ready,
+  .pk-lb-content {
+    animation: none;
+  }
+
+  .pk-lb-img.is-smooth,
+  .pk-lb-btn,
+  .pk-lb-seg {
+    transition: none;
+  }
+}

@@ -5408,6 +5408,19 @@ fn live_model_cache() -> &'static Mutex<Option<CachedLiveModels>> {
     LIVE_MODEL_CACHE.get_or_init(|| Mutex::new(None))
 }
 
+/// Test guard: releases cached ONNX Runtime sessions when a test ends. Sessions left in the
+/// process-wide cache keep ORT worker threads alive while the dynamically loaded runtime's C++
+/// statics are torn down at process exit, which aborts the test binary ("mutex lock failed").
+#[cfg(test)]
+pub(crate) struct ReleaseOrtModelsOnDrop;
+
+#[cfg(test)]
+impl Drop for ReleaseOrtModelsOnDrop {
+    fn drop(&mut self) {
+        invalidate_live_model_cache();
+    }
+}
+
 fn invalidate_live_model_cache() {
     if let Ok(mut guard) = live_model_cache().lock() {
         *guard = None;
@@ -6625,6 +6638,8 @@ pub fn preview_process_pcm_bytes(pcm_bytes: &[u8]) -> Result<VoiceAiPreviewResul
 
 #[cfg(test)]
 mod tests {
+    use super::ReleaseOrtModelsOnDrop;
+
     use super::dsp::*;
     use super::ort::parse_onnx_custom_metadata;
     use super::*;
@@ -7096,6 +7111,7 @@ mod tests {
 
     #[test]
     fn live_call_processor_streams_with_real_ort_when_available() {
+        let _ort = ReleaseOrtModelsOnDrop;
         let Some(_) = discover_ort_library() else {
             return;
         };
@@ -7325,6 +7341,7 @@ mod tests {
 
     #[test]
     fn preview_process_pcm_bytes_returns_equal_length_pcm_and_metrics() {
+        let _ort = ReleaseOrtModelsOnDrop;
         // Reject too-short inputs cleanly.
         assert!(preview_process_pcm_bytes(&[0u8; 100]).is_err());
 

@@ -692,5 +692,35 @@ html[data-kb-open="true"] .mp-shell.no-tabs .composer-card {
   background: var(--mp-primary);
   color: var(--mp-on-primary);
   border-radius: 999px;
-  box-shadow: 0 6px 18px rgba(255, 126, 168, 0.34);
+  box-shadow: 0 6px 18px color-mix(in srgb, var(--mp-primary) 34%, transparent);
+}
+
+/*
+ * Installed themes (Settings › 外观 › 主题): the H5 parity palette follows the active theme's
+ * semantic tokens, so non-pink themes carry zero stray pink. The default 樱粉 theme sets no
+ * `data-pocket-theme` and keeps the exact mobile token values above (apps/mobile parity).
+ */
+:root[data-pocket-theme] .mp-shell {
+  --mp-page-top: var(--page-top);
+  --mp-page-bottom: var(--page-bottom);
+  --mp-surface: var(--surface);
+  --mp-surface-2: var(--surface-2);
+  --mp-surface-3: var(--surface-3);
+  --mp-ink: var(--ink);
+  --mp-muted: var(--muted);
+  --mp-faint: var(--faint);
+  --mp-divider: var(--divider);
+  --mp-primary: var(--primary);
+  --mp-primary-pressed: var(--primary-hover);
+  --mp-on-primary: var(--on-primary);
+  --mp-accent-text: var(--accent-text);
+  --mp-accent-container: var(--accent-soft);
+  --mp-lavender: var(--lav);
+  --mp-lavender-container: var(--lav-soft);
+  --mp-bubble: var(--accent-soft);
+  --mp-error: var(--blush-text);
+  --mp-error-container: var(--blush-soft);
+  --mp-hero-start: var(--accent-soft);
+  --mp-hero-end: var(--lav-soft);
+  --mp-shadow: var(--shadow-sm);
 }

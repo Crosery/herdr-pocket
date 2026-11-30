@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 import type { Agent, AgentStatus, ChatDisplayMode, Device, PortalDisplayMode, SpaceInfo, TutorialStatus } from "@herdr-pocket/protocol";
 import { STATUS_ORDER } from "@herdr-pocket/protocol";
+import { applyActiveTheme, getThemePack, registerThemeReapply, resolveThemeMode, themeStore } from "./themes";
 
 export function normalizeTutorialStatus(v: unknown): TutorialStatus {
   return v === 2 ? 2 : v === 1 ? 1 : 0;
@@ -296,19 +297,26 @@ export function updateSettings(patch: Partial<AppSettings>): void {
 }
 
 export function applyThemeAttribute(choice: ThemeChoice): void {
-  const dark =
+  const wantDark =
     choice === "dark" ||
     (choice === "system" &&
       typeof window !== "undefined" &&
       Boolean(window.matchMedia?.("(prefers-color-scheme: dark)")?.matches));
+  // An installed theme may only offer one of light / dark: paint the variant it has.
+  const mode = resolveThemeMode(wantDark ? "dark" : "light");
   if (typeof document !== "undefined") {
-    document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+    document.documentElement.setAttribute("data-theme", mode);
+    applyActiveTheme(mode);
     const themeMeta = document.querySelector('meta[name="theme-color"]');
     if (themeMeta) {
-      themeMeta.setAttribute("content", dark ? "#1E1A26" : "#FBF4FC");
+      const pack = getThemePack(themeStore.get().activeId);
+      const page = pack?.preview[mode]?.page;
+      themeMeta.setAttribute("content", page ?? (mode === "dark" ? "#1E1A26" : "#FBF4FC"));
     }
   }
 }
+
+registerThemeReapply(() => applyThemeAttribute(settingsStore.get().theme));
 
 export const liveStore = createStore<LiveState>({
   link: "idle",

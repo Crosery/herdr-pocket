@@ -18,6 +18,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { mergeMobileTutorialStatus, useLive, useSettings } from "./store";
 import { isMockServer, mockLink, mockApi } from "./mock";
+import { currentVersion } from "./update";
 import { loadAssistant, onAssistantFrame } from "./assistant";
 import { onLinkBack } from "./assistantConfig";
 import { applog } from "./applog";
@@ -218,7 +219,8 @@ class SocketLink implements Link {
     ws.onopen = () => {
       applog("info", "link", "socket open");
       this.backoff = 1000;
-      this.send({ type: "hello", version: PROTOCOL_VERSION, platform: "mobile" });
+      // appVersion lets the relay / logs show the real installed version instead of "?".
+      this.send({ type: "hello", version: PROTOCOL_VERSION, platform: "mobile", appVersion: currentVersion() });
       // Under new ids: an older relay or computer may still hold the old ones and refuse them as duplicates.
       // Streams on a direct link stay there.
       for (const s of [...this.streams.values()]) {
@@ -352,8 +354,10 @@ class SocketLink implements Link {
             f.error.code === "forbidden" ||
             f.error.code === "unsupported";
           if (permanent) this.streams.delete(f.id);
-          if (f.error.code !== "not_found") {
-            applog("warn", "stream", `${s?.stream ?? "?"} stream failed: ${f.error.code}: ${f.error.message}`, { to: s?.to });
+          // No entry: the answer is for a stream we already replaced or closed (e.g. re-subscribed under a
+          // new id after reconnecting). Nothing listens to it, so it is not worth a warning ("? stream failed").
+          if (s && f.error.code !== "not_found") {
+            applog("warn", "stream", `${s.stream} stream failed: ${f.error.code}: ${f.error.message}`, { to: s.to });
           }
           s?.onState?.({ status: "error", code: f.error.code, message: f.error.message });
         } else {

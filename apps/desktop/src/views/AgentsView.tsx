@@ -70,6 +70,7 @@ import { BtwSideDrawer, executeAgentBtw, type BtwTurn } from "../components/BtwS
 import { ChatInlineImageThumb, ChatTimelineRows, CommandResultCard, InlineImageStrip, clockStr } from "../components/ChatTimeline";
 import { COMPOSER_SLASH_CHIP_PLACEHOLDER, ComposerSlashChip } from "../components/ComposerSlashChip";
 import { DropRail } from "../components/DropRail";
+import { ComposerAttachmentMark } from "../components/ComposerAttachmentMark";
 import { PortalViewerModal } from "../components/PortalViewerModal";
 import { SessionPortalPiP } from "../components/SessionPortalPiP";
 import { FolderExplorerModal, normalizeFolderKey } from "../components/FolderExplorerModal";
@@ -91,7 +92,10 @@ import { computeTurnTelemetry, fmtLatencyClean, fmtPctClean } from "../lib/turnT
 import { copyToClipboard } from "../lib/bridge";
 import {
   extractImageTargets,
+  computeArrowStepAcrossTokens,
   findAdjacentAttachmentToken,
+  findStagedAttachmentTokens,
+  snapCollapsedCaretOutsideTokens,
   formatAttachmentPlaceholder,
   insertAttachmentPlaceholders,
   nextAttachmentPlaceholderIndex,
@@ -2268,6 +2272,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   composerComposingRef.current = composerComposing;
   const pendingAttTokensRef = useRef<string[]>([]);
   const attBackdropRef = useRef<HTMLDivElement | null>(null);
+  const composerPointerDownRef = useRef(false);
+  const composerLastCaretRef = useRef<number | null>(null);
   const liveAttachmentTokens = useMemo(() => {
     const s = new Set<string>();
     for (const a of attachments) {
@@ -2275,6 +2281,25 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
     return s;
   }, [attachments]);
+  const liveAttachmentTokensRef = useRef(liveAttachmentTokens);
+  liveAttachmentTokensRef.current = liveAttachmentTokens;
+  /** Keeps a collapsed click/tap caret out of staged `[图片 #n]` / `[文件 #n]` pills. */
+  const snapComposerCaret = (el: HTMLTextAreaElement) => {
+    const start = el.selectionStart ?? 0;
+    const end = el.selectionEnd ?? 0;
+    if (composerComposingRef.current || liveAttachmentTokensRef.current.size === 0 || start !== end) {
+      if (start === end) composerLastCaretRef.current = start;
+      return;
+    }
+    const tokens = findStagedAttachmentTokens(el.value, liveAttachmentTokensRef.current);
+    const snapped = snapCollapsedCaretOutsideTokens(tokens, start, end, composerLastCaretRef.current);
+    if (snapped !== null && snapped !== start) {
+      el.setSelectionRange(snapped, snapped);
+      composerLastCaretRef.current = snapped;
+      return;
+    }
+    composerLastCaretRef.current = start;
+  };
   const composerAttParts = useMemo(() => {
     if (liveAttachmentTokens.size === 0) return null;
     const parts = splitComposerAttachmentTokens(composerInputValue, liveAttachmentTokens);
@@ -3336,13 +3361,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 <div ref={attBackdropRef} className="composer-att-backdrop" aria-hidden="true">
                   {composerAttParts.map((part, idx) =>
                     part.kind === "token" ? (
-                      <mark
-                        key={idx}
-                        className="composer-att-mark"
-                        data-kind={part.attKind || "image"}
-                      >
-                        {part.text}
-                      </mark>
+                      <ComposerAttachmentMark key={idx} token={part.text} kind={part.attKind || "image"} />
                     ) : (
                       <span key={idx}>{part.text}</span>
                     ),
@@ -3357,6 +3376,18 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                   if (attBackdropRef.current) {
                     attBackdropRef.current.scrollTop = e.currentTarget.scrollTop;
                   }
+                }}
+                onMouseDown={() => {
+                  composerPointerDownRef.current = true;
+                }}
+                onMouseUp={(e) => {
+                  composerPointerDownRef.current = false;
+                  snapComposerCaret(e.currentTarget);
+                }}
+                onSelect={(e) => {
+                  // Mid-drag selections are left alone; the mouseup handles the final click caret.
+                  if (composerPointerDownRef.current) return;
+                  snapComposerCaret(e.currentTarget);
                 }}
                 onKeyDown={(e) => {
                 if (slashOpen && matchedSlash.length > 0 && !e.nativeEvent.isComposing) {
@@ -3411,6 +3442,33 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                     setChipDismissedPrefix(leadingSlash.rawToken);
                   }
                   return;
+                }
+                if (
+                  (e.key === "ArrowLeft" || e.key === "ArrowRight") &&
+                  !e.nativeEvent.isComposing &&
+                  !composerComposingRef.current &&
+                  !e.metaKey &&
+                  !e.ctrlKey &&
+                  !e.altKey &&
+                  liveAttachmentTokens.size > 0
+                ) {
+                  const el = e.currentTarget;
+                  const tokens = findStagedAttachmentTokens(el.value, liveAttachmentTokens);
+                  const step = computeArrowStepAcrossTokens(
+                    el.value,
+                    tokens,
+                    el.selectionStart ?? 0,
+                    el.selectionEnd ?? 0,
+                    e.key === "ArrowLeft" ? "left" : "right",
+                    e.shiftKey,
+                    el.selectionDirection ?? "none",
+                  );
+                  if (step) {
+                    e.preventDefault();
+                    el.setSelectionRange(step.start, step.end, step.direction);
+                    composerLastCaretRef.current = step.direction === "backward" ? step.start : step.end;
+                    return;
+                  }
                 }
                 if (
                   !e.nativeEvent.isComposing &&

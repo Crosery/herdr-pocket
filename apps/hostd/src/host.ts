@@ -127,6 +127,21 @@ const MUTATING = new Set([
 
 const QUIET_READ_RPCS = new Set(["portal.frame", "terminal.read", "session.events", "terminal.putChunk"]);
 
+/**
+ * Lower layers throw plain Errors when the thing a call targets is already gone: hc's
+ * `agent target term_… not found` for an exited terminal, or the portal manager's
+ * `回传窗口不存在或已关闭`. Those are `not_found`, not `internal`: they used to be logged at `error` level
+ * on every poll of a stale terminal / every mouse move into a closed window.
+ */
+const GONE_TARGET_RE = /\bagent target \S+ not found\b|回传窗口不存在或已关闭/;
+
+export function classifyRpcHandlerError(e: unknown): RpcError {
+  if (e instanceof RpcFailure) return { code: e.code, message: e.message };
+  const message = e instanceof Error ? e.message : String(e);
+  if (GONE_TARGET_RE.test(message)) return { code: "not_found", message };
+  return { code: "internal", message };
+}
+
 /** What a call was about, short: never more than 200 characters of anyone's message. */
 function callSummary(params: unknown, result?: unknown): Record<string, unknown> | undefined {
   const out: Record<string, unknown> = {};
@@ -164,6 +179,8 @@ export interface HostOptions {
   readOnly?: boolean;
   /** Override path for crash/reboot session restore state (used by tests). */
   restoreStatePath?: string;
+  /** Publish the loopback direct bootstrap here (the daemon: `~/.config/herdr-pocket/hostd-direct.json`). */
+  directBootstrapPath?: string | null;
   log?: (msg: string) => void;
 }
 
@@ -397,6 +414,7 @@ export class Host {
         (await this.chunkedPut.handleHttpRequest(req, res)) ||
         (await this.portal.tickets.handleHttpRequest(req, res)),
       log: (m) => this.log(m),
+      localBootstrapPath: opts.directBootstrapPath ?? null,
     });
     this.webrtc = new WebRtcDirectServer({
       hostId: () => this.deviceId,
@@ -1193,7 +1211,11 @@ export class Host {
       } catch {
         return;
       }
-      if (f.type === "welcome") this.deviceId = f.device.id;
+      if (f.type === "welcome") {
+        const changed = this.deviceId !== f.device.id;
+        this.deviceId = f.device.id;
+        if (changed) this.direct.publishLocalBootstrap();
+      }
       else if (f.type === "rpc") void this.handleRpc(f);
       else if (f.type === "stream_subscribe") void this.handleStreamSubscribe(f);
       else if (f.type === "stream_unsubscribe") this.stopStream(f.id);
@@ -1305,10 +1327,7 @@ export class Host {
         this.note("info", "rpc.read", `${f.method} from ${this.who(f.from)} ok (${ms}ms)`, { ...(callSummary(f.params) ?? {}), ms });
       }
     } catch (e) {
-      const error: RpcError =
-        e instanceof RpcFailure
-          ? { code: e.code, message: e.message }
-          : { code: "internal", message: e instanceof Error ? e.message : String(e) };
+      const error: RpcError = classifyRpcHandlerError(e);
       reply({ type: "rpc_result", id: f.id, error });
       // Reads that find nothing are normal; anything else failing is worth a line.
       const quiet = error.code === "not_found" && !MUTATING.has(f.method);

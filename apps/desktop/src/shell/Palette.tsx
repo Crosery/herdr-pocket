@@ -2,6 +2,9 @@ import { useEffect, useMemo, useState, type ComponentType } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Command, Search } from "lucide-react";
 import { overlayStore } from "../components/PocketUI";
+import { VendorIcon } from "../components/MascotAndVendor";
+import { filterPaletteItems, type PaletteAgentMeta } from "./paletteAgents";
+import { SidebarDeviceChip, StatusMark } from "./ShellSidebar";
 import { usePaletteNav } from "../lib/usePaletteNav";
 import { keyChips } from "./shortcuts";
 
@@ -16,7 +19,36 @@ export interface PaletteItem {
   icon?: ComponentType<{ size?: number }>;
   /** Extra words the query matches (pinyin-free aliases, English names). */
   terms?: string;
+  /** `agent` and `tab` rows make up the "跳到 Agent 或标签" list. */
+  kind?: "agent" | "tab" | "command";
+  /** Sidebar-style Agent row (vendor icon, status, age, computer / space / page / cwd). */
+  agent?: PaletteAgentMeta;
   run: () => void;
+}
+
+function PaletteAgentRow({ meta }: { meta: PaletteAgentMeta }) {
+  return (
+    <>
+      <VendorIcon harness={meta.harness} isShell={meta.isShell} size={16} />
+      <span className="v3-palette-agent">
+        <span className="v3-palette-agent-line">
+          <span className="v3-palette-label truncate">{meta.title}</span>
+          <span className={`v3-palette-status is-${meta.status}`}>
+            <StatusMark group={meta.status} compact />
+            <span>{meta.statusLabel}</span>
+          </span>
+          <span className="grow" />
+          <span className="v3-palette-age mono">{meta.ageLabel}</span>
+        </span>
+        <span className="v3-palette-agent-meta">
+          <SidebarDeviceChip label={meta.device.label} fullLabel={meta.device.fullLabel} isLocal={meta.device.isLocal} />
+          {meta.spaceName ? <span className="v3-palette-meta-text truncate">{meta.spaceName}</span> : null}
+          {meta.pageLabel ? <span className="v3-palette-page">{meta.pageLabel}</span> : null}
+          {meta.cwdTail ? <span className="v3-palette-meta-text mono truncate" title={meta.cwdTail}>{meta.cwdTail}</span> : null}
+        </span>
+      </span>
+    </>
+  );
 }
 
 const RECENT_KEY = "herdr-pocket-palette-recent";
@@ -64,20 +96,9 @@ export function Palette({
     return () => overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
   }, [open]);
 
-  const shown = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const pool = mode === "jump" ? items.filter((i) => i.group === "标签" || i.group === "Agent") : items;
-    if (q) {
-      return pool
-        .filter((i) => `${i.label} ${i.hint ?? ""} ${i.terms ?? ""}`.toLowerCase().includes(q))
-        .map((i) => ({ ...i }));
-    }
-    if (mode === "jump") return pool;
-    // Empty query: what was run lately first, as Herdr's "Recent".
-    const byId = new Map(items.map((i) => [i.id, i]));
-    const head = recent.map((id) => byId.get(id)).filter((i): i is PaletteItem => Boolean(i)).map((i) => ({ ...i, group: "最近", id: `recent:${i.id}` }));
-    return [...head, ...pool];
-  }, [items, mode, query, recent]);
+  // Every query word must match (title, space, computer, vendor, cwd or status such as 运行中 / 本机);
+  // an empty command query puts what was run lately first, as Herdr's "Recent".
+  const shown = useMemo(() => (mode === false ? [] : filterPaletteItems(items, mode, query, recent)), [items, mode, query, recent]);
 
   const runnable = useMemo(
     () =>
@@ -124,10 +145,14 @@ export function Palette({
               return (
                 <div key={item.id}>
                   {head ? <div className="v3-palette-group">{item.group}</div> : null}
-                  <div {...nav.optionProps(i)} className={`v3-palette-row${i === nav.active ? " active" : ""}`}>
-                    {Icon ? <Icon size={14} /> : null}
-                    <span className="v3-palette-label truncate">{item.label}</span>
-                    {item.hint ? <span className="v3-palette-hint truncate">{item.hint}</span> : <span className="grow" />}
+                  <div
+                    {...nav.optionProps(i)}
+                    className={`v3-palette-row${item.agent ? " is-agent" : ""}${i === nav.active ? " active" : ""}`}
+                  >
+                    {item.agent ? <PaletteAgentRow meta={item.agent} /> : null}
+                    {!item.agent && Icon ? <Icon size={14} /> : null}
+                    {item.agent ? null : <span className="v3-palette-label truncate">{item.label}</span>}
+                    {item.agent ? null : item.hint ? <span className="v3-palette-hint truncate">{item.hint}</span> : <span className="grow" />}
                     {item.keys ? (
                       <span className="v3-palette-keys">
                         {keyChips(item.keys).map((k, j) => (

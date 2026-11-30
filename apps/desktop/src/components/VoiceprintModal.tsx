@@ -132,14 +132,18 @@ export function VoiceprintModal({
     ensureVoiceAiDownloadWatcher();
   }, []);
 
-  useEffect(() => {
-    syncVoiceAiDownloadFromState(aiState);
-  }, [aiState]);
-
-  useEffect(() => {
-    if (!open || !dl.lastState) return;
-    onStateChange(dl.lastState);
-  }, [open, dl.lastState, onStateChange]);
+  // One-directional flow only. The parent (`VoiceInput`) already mirrors `voiceAiDownloadStore.lastState`
+  // into `aiState`; this modal used to also push `aiState` into the store AND push the store back
+  // into the parent from effects. When two native reads with equal content but distinct identity
+  // landed in one commit ("voice models ready"), those two effects swapped them back and forth
+  // forever (React #185). Fresh states produced here are written to the store imperatively
+  // (`applyState`) instead, and `onStateChange` is read through a ref so an inline callback is safe.
+  const onStateChangeRef = useRef(onStateChange);
+  onStateChangeRef.current = onStateChange;
+  const applyState = useCallback((next: VoiceAiState) => {
+    syncVoiceAiDownloadFromState(next);
+    onStateChangeRef.current(next);
+  }, []);
 
   useEffect(() => {
     if (!open) {
@@ -179,7 +183,7 @@ export function VoiceprintModal({
     const label = defaultVoiceAiDownloadLabel(target, aiState);
     try {
       const next = await startVoiceAiDownload(target, label);
-      onStateChange(next);
+      applyState(next);
       return true;
     } catch (e) {
       const msg = (e as Error).message || "模型下载失败";
@@ -191,7 +195,7 @@ export function VoiceprintModal({
   const handleCancelDownload = async () => {
     await cancelVoiceAiDownload();
     const fresh = await native.voiceAiState().catch(() => null);
-    if (fresh) onStateChange(fresh);
+    if (fresh) applyState(fresh);
   };
 
   const handleRequestOpenChange = (next: boolean) => {
@@ -210,7 +214,7 @@ export function VoiceprintModal({
     setError(null);
     try {
       const updated = await native.voiceAiSetConfig({ tier: nextTier });
-      onStateChange(updated);
+      applyState(updated);
       if (nextTier === "sv" && (!updated.svReady || !updated.dpdfReady || !updated.vadReady || !updated.ortReady)) {
         await ensureModelForTier("sv");
       } else if (nextTier === "tse" && (!updated.svReady || !updated.tseReady || !updated.dpdfReady || !updated.vadReady || !updated.ortReady)) {
@@ -227,7 +231,7 @@ export function VoiceprintModal({
     setError(null);
     try {
       await native.voiceAiBenchmark();
-      onStateChange(await native.voiceAiState());
+      applyState(await native.voiceAiState());
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -263,7 +267,7 @@ export function VoiceprintModal({
     setError(null);
     try {
       const res = await native.voiceAiFinishEnroll();
-      onStateChange(res.state);
+      applyState(res.state);
       setPhase("idle");
       setLevel(0);
       void pushVoiceprintToRelay().catch(() => {});
@@ -314,7 +318,7 @@ export function VoiceprintModal({
     setAskClear(false);
     try {
       const next = await native.voiceAiClearVoiceprint();
-      onStateChange(next);
+      applyState(next);
       setTestResult(null);
       void deleteVoiceprintFromRelay().catch(() => {});
       toast("已清除本地声纹");
@@ -438,7 +442,7 @@ export function VoiceprintModal({
                 checked={aiState.filter}
                 disabled={busy}
                 label="只认我的声音"
-                onCheckedChange={(v) => void native.voiceAiSetConfig({ filter: v }).then(onStateChange)}
+                onCheckedChange={(v) => void native.voiceAiSetConfig({ filter: v }).then(applyState)}
               />
             </div>
           ) : null}
@@ -455,7 +459,7 @@ export function VoiceprintModal({
               disabled={busy}
               label="未录声纹只认第一个说话人"
               onCheckedChange={(v) =>
-                void native.voiceAiSetConfig({ firstSpeaker: v }).then(onStateChange)
+                void native.voiceAiSetConfig({ firstSpeaker: v }).then(applyState)
               }
             />
           </div>
@@ -508,7 +512,7 @@ export function VoiceprintModal({
                     onClick={() =>
                       void native
                         .voiceAiSetConfig({ threshold: opt.value })
-                        .then(onStateChange)
+                        .then(applyState)
                     }
                   >
                     {opt.label} {opt.value.toFixed(2)}

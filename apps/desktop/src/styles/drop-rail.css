@@ -32,41 +32,79 @@
   width: 64px;
   height: 64px;
   padding: 0;
-  border: 1px solid var(--line-pink);
+  border: 0;
   border-radius: 14px;
   background: var(--surface);
   cursor: zoom-in;
   overflow: hidden;
-  box-shadow: 0 1px 4px color-mix(in srgb, var(--primary) 12%, transparent);
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--primary) 18%, var(--divider)),
+    0 1px 3px color-mix(in srgb, var(--primary) 10%, transparent);
+  transition:
+    box-shadow 0.16s ease,
+    transform 0.16s ease;
+}
+
+/* The inset hairline must sit above the image, so draw it on a pseudo element. */
+.hp-drop-thumb::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 16%, rgba(40, 24, 48, 0.08));
+  pointer-events: none;
+}
+
+.hp-drop-thumb:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--primary) 40%, transparent),
+    0 6px 16px color-mix(in srgb, var(--primary) 18%, transparent);
+}
+
+.hp-drop-thumb:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
 }
 
 .hp-drop-thumb:disabled {
   cursor: default;
 }
 
+/* Same quiet "图片 #1" tag as the composer's inline token (ComposerAttachmentMark). */
 .hp-drop-index {
   position: absolute;
-  left: 4px;
-  right: 4px;
-  bottom: 4px;
-  padding: 1px 5px;
+  left: 5px;
+  bottom: 5px;
+  z-index: 1;
+  max-width: calc(100% - 10px);
+  padding: 1px 6px;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--line-pink) 80%, transparent);
-  background: color-mix(in srgb, var(--accent-soft) 92%, var(--surface));
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--primary) 26%, transparent),
+    0 1px 4px rgba(40, 20, 40, 0.12);
+  backdrop-filter: blur(8px) saturate(140%);
+  -webkit-backdrop-filter: blur(8px) saturate(140%);
   color: var(--accent-text);
   font-size: 9.5px;
-  font-weight: 700;
+  font-weight: 650;
   line-height: 13px;
-  text-align: center;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   pointer-events: none;
 }
 
+.hp-drop-index-hash {
+  color: color-mix(in srgb, var(--accent-text) 48%, transparent);
+}
+
 :root[data-theme="dark"] .hp-drop-index {
-  background: color-mix(in srgb, var(--surface-3) 86%, var(--accent-soft));
-  color: var(--accent-text);
+  background: color-mix(in srgb, var(--surface-3) 78%, transparent);
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--primary) 34%, transparent),
+    0 1px 4px rgba(0, 0, 0, 0.3);
 }
 
 /* `/btw · 旁路 ×`-style soft-pink capsule pill for file / reference attachments inside DropRail */
@@ -203,8 +241,7 @@
   cursor: pointer;
 }
 
-.hp-drop-doc:hover,
-.hp-drop-thumb:hover {
+.hp-drop-doc:hover {
   border-color: var(--line-pink);
 }
 
@@ -345,91 +382,6 @@
 
 .hp-drop-arrow:hover {
   color: var(--ink);
-}
-
-.hp-drop-lightbox {
-  position: fixed;
-  inset: 0;
-  z-index: 1000;
-  display: grid;
-  grid-template-rows: auto 1fr;
-  gap: 12px;
-  padding: 24px 24px 32px;
-}
-
-.hp-drop-mask {
-  position: absolute;
-  inset: 0;
-  background: rgba(24, 18, 32, 0.46);
-  backdrop-filter: blur(4px);
-}
-
-.hp-drop-head {
-  position: relative;
-  justify-self: center;
-  box-sizing: border-box;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  max-width: 100%;
-  min-width: 0;
-  padding: 6px 6px 6px 16px;
-  border: 1px solid var(--divider);
-  border-radius: 999px;
-  background: var(--surface);
-  box-shadow: var(--shadow);
-  color: var(--ink);
-}
-
-.hp-drop-head-name {
-  min-width: 0;
-  flex: auto;
-  font-size: calc(13.5px * var(--ts, 1));
-  font-weight: 700;
-  line-height: 20px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.hp-drop-head-meta {
-  flex: none;
-  font-size: calc(12px * var(--ts, 1));
-  color: var(--faint);
-}
-
-.hp-drop-head-close {
-  flex: none;
-  display: grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
-}
-
-.hp-drop-head-close:hover {
-  background: var(--surface-2);
-  color: var(--ink);
-}
-
-.hp-drop-stage {
-  position: relative;
-  display: grid;
-  place-items: center;
-  min-height: 0;
-}
-
-.hp-drop-stage-img {
-  max-width: 100%;
-  max-height: 100%;
-  border-radius: 12px;
-  object-fit: contain;
-  background: var(--surface);
 }
 
 .hp-drop-stage-video {

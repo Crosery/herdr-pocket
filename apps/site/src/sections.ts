@@ -646,6 +646,9 @@ function detectVisitorOs(): VisitorOs | null {
   if (/OpenHarmony|HarmonyOS/i.test(src)) return "harmony";
   if (/Android/i.test(src)) return "android";
   if (/iPhone|iPad|iPod/i.test(src)) return "ios";
+  // Only the OS is detected, never the CPU: Safari/Chrome on Apple Silicon
+  // (M1–M4) still report `MacIntel` / "Intel Mac OS X", so the arm64 DMG
+  // stays the primary macOS button and Intel x64 is the secondary option.
   if (/Mac/i.test(src)) return "macos";
   if (/Win/i.test(src)) return "windows";
   if (/Linux|X11/i.test(src)) return "linux";

@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Bot,
@@ -24,7 +24,13 @@ import {
 } from "lucide-react";
 import { isAttachedPathLine, isQuestionToolName, parseAskQuestionInput, type SubSession } from "@herdr-pocket/protocol";
 import { copyToClipboard } from "../lib/bridge";
-import { extractImageTargets, parseMessageImageSegments } from "../lib/chatImages";
+import {
+  extractImageTargets,
+  isChatImageKnownMissing,
+  markChatImageMissing,
+  OPTIONAL_IMAGE_ATTR,
+  parseMessageImageSegments,
+} from "../lib/chatImages";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { native } from "../lib/native";
 import { RichMarkdown } from "../lib/markdown";
@@ -60,19 +66,24 @@ export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
     [cwd, isLocal, target],
   );
   const [remoteUrl, setRemoteUrl] = useState<string | null>(null);
+  const knownMissing = isChatImageKnownMissing(target, cwd);
   const [status, setStatus] = useState<"idle" | "loading" | "ready" | "gone">(() =>
-    localUrl ? "ready" : "idle",
+    knownMissing ? "gone" : localUrl ? "ready" : "idle",
   );
   const [visible, setVisible] = useState(isLocal);
   const ref = useRef<HTMLButtonElement | null>(null);
+  const markGone = useCallback(() => {
+    markChatImageMissing(target, cwd);
+    setStatus("gone");
+  }, [cwd, target]);
 
   useEffect(() => {
-    setRemoteUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return null;
-    });
-    setStatus(localUrl ? "ready" : "idle");
-  }, [localUrl, target]);
+    // The previous blob (if any) is revoked by the `[remoteUrl]` cleanup below, after React has
+    // swapped the <img> out. Revoking here (inside a state updater) could run before the commit
+    // and leave a mounted <img> pointing at a dead `blob:` URL.
+    setRemoteUrl(null);
+    setStatus(isChatImageKnownMissing(target, cwd) ? "gone" : localUrl ? "ready" : "idle");
+  }, [cwd, localUrl, target]);
 
   useEffect(() => {
     if (localUrl || visible || !ref.current) return;
@@ -91,6 +102,7 @@ export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
 
   useEffect(() => {
     if (localUrl || !visible || !deviceId || !agentKey) return;
+    if (isChatImageKnownMissing(target, cwd)) return;
     let dead = false;
     setStatus("loading");
     void rpcCall(deviceId, "files.read", { agent: agentKey, path: target }, 20_000)
@@ -111,15 +123,15 @@ export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
           setStatus("ready");
           return;
         }
-        setStatus("gone");
+        markGone();
       })
       .catch(() => {
-        if (!dead) setStatus("gone");
+        if (!dead) markGone();
       });
     return () => {
       dead = true;
     };
-  }, [agentKey, deviceId, localUrl, target, visible]);
+  }, [agentKey, cwd, deviceId, localUrl, markGone, target, visible]);
 
   useEffect(() => {
     return () => {
@@ -172,7 +184,8 @@ export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
           src={src}
           alt={name}
           loading="lazy"
-          onError={() => setStatus("gone")}
+          {...{ [OPTIONAL_IMAGE_ATTR]: "" }}
+          onError={markGone}
         />
       ) : (
         <span className="chat-img-skel">

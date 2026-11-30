@@ -125,8 +125,10 @@ import {
   erasePlacementsInLine,
   getTerminalThemeSpec,
   resolveTerminalAppearance,
+  terminalPaletteSig,
   type TerminalThemeSpec,
 } from "../lib/terminalTheme";
+import { themeStore } from "../lib/themes";
 import { openSettingsFrame, openWebTab } from "../shell/shellStore";
 import { IS_MAC, matchShortcut } from "../shell/shortcuts";
 import { useToast } from "./PocketUI";
@@ -416,9 +418,13 @@ export function TerminalSurface({
     mq.addEventListener?.("change", onChange);
     return () => mq.removeEventListener?.("change", onChange);
   }, []);
+  // Installed themes (and imported ones being iterated on) repaint the xterm palette live.
+  const activeThemeId = themeStore.use((s) => s.activeId);
+  const activeThemeRev = themeStore.use((s) => s.installed);
   const activeSpec = useMemo<TerminalThemeSpec>(
     () => getTerminalThemeSpec(resolveTerminalAppearance(themeChoice, systemDark)),
-    [themeChoice, systemDark],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [themeChoice, systemDark, activeThemeId, activeThemeRev],
   );
   const activeSpecRef = useRef<TerminalThemeSpec>(activeSpec);
   activeSpecRef.current = activeSpec;
@@ -1395,8 +1401,8 @@ export function TerminalSurface({
 
   const visualSig = useCallback(
     (familyCss: string) =>
-      `${familyCss}|${termCfg.fontSize}|${lineHeight}|${termCfg.fontWeight}|${activeSpec.fg}|${activeSpec.bg}|${activeSpec.cursor}|${activeSpec.minimumContrastRatio}`,
-    [activeSpec.bg, activeSpec.cursor, activeSpec.fg, activeSpec.minimumContrastRatio, lineHeight, termCfg.fontSize, termCfg.fontWeight],
+      `${familyCss}|${termCfg.fontSize}|${lineHeight}|${termCfg.fontWeight}|${activeSpec.minimumContrastRatio}|${terminalPaletteSig(activeSpec)}`,
+    [activeSpec, lineHeight, termCfg.fontSize, termCfg.fontWeight],
   );
 
   // Keep font faces, theme colors, texture atlas, and overlay coordinates synchronized with live changes.

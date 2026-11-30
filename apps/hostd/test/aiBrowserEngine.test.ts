@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { AiBrowserEngine } from "../src/aiBrowserEngine.ts";
+import { AiBrowserEngine, browserScriptHelp, buildPageHelperBootstrap } from "../src/aiBrowserEngine.ts";
 import {
   BrowserPluginError,
   getBrowserStatus,
@@ -14,7 +16,7 @@ import {
   stopResidentBrowserBridge,
 } from "../src/browserPlugin.ts";
 import { readFileSlice, sanitizeRequestedFilePath } from "../src/files.ts";
-import { findChromiumBinary, parseCdpKeyChord } from "../src/portal/cdpBrowser.ts";
+import { CdpSession, findChromiumBinary, formatConsoleArgs, parseCdpKeyChord } from "../src/portal/cdpBrowser.ts";
 import { selectMatchingEgoSpaceWindow } from "../src/portal/egoSpace.ts";
 
 test("parseCdpKeyChord builds real CDP key payloads for Enter and cross-platform ControlOrMeta chords", () => {
@@ -385,7 +387,29 @@ class FakeCdpSession {
     },
   ];
   navDelayMs = 0;
+  pageEvents: Array<{ seq: number; at: number; kind: string; level?: string; text: string }> = [];
+  private cdpTaps = new Set<(method: string, params: any) => void>();
   private domWindow: Record<string, unknown> = { innerWidth: 1280, innerHeight: 820 };
+
+  onCdpEvent(cb: (method: string, params: any) => void): () => void {
+    this.cdpTaps.add(cb);
+    return () => this.cdpTaps.delete(cb);
+  }
+  emitCdp(method: string, params: unknown): void {
+    for (const t of [...this.cdpTaps]) t(method, params);
+  }
+  getPageEvents(opts?: { sinceSeq?: number; kinds?: string[]; limit?: number }) {
+    return this.pageEvents
+      .filter((e) => (opts?.sinceSeq === undefined || e.seq > opts.sinceSeq) && (!opts?.kinds || opts.kinds.includes(e.kind)))
+      .slice(-(opts?.limit ?? 100));
+  }
+  notePopup(): void {}
+  async keyHalf(kind: "down" | "up", chord: string): Promise<void> {
+    this.calls.push({ method: "keyHalf", args: [kind, chord] });
+  }
+  async mouseButton(kind: "down" | "up", x: number, y: number, button = "left"): Promise<void> {
+    this.calls.push({ method: "mouseButton", args: [kind, x, y, button] });
+  }
   private netListeners = new Set<() => void>();
 
   constructor(portalId: string, targetId: string, url: string, browserContextId?: string) {
@@ -586,6 +610,15 @@ class FakeCdpBrowserPool {
   createContextMode: "ok" | "undefined" | "throw" = "ok";
   private nextTargetSeq = 1;
   private nextCtxSeq = 1;
+  private browserTaps = new Set<(method: string, params: any) => void>();
+
+  onBrowserEvent(cb: (method: string, params: any) => void): () => void {
+    this.browserTaps.add(cb);
+    return () => this.browserTaps.delete(cb);
+  }
+  emitBrowser(method: string, params: unknown): void {
+    for (const t of [...this.browserTaps]) t(method, params);
+  }
 
   onPopupCreated(): () => void {
     return () => {};
@@ -1748,4 +1781,294 @@ test("dispatchPortalInput protects agentWorking viewport, auto-transfers ownersh
   } finally {
     engine.shutdown();
   }
+});
+
+
+// ---------------------------------------------------------------------------------------------
+// v0.2.67 browser parity: help, downloads, file chooser, events, select, pointer/keyboard halves,
+// adopt/release/waitForControl, CLI --help. Takeover protection must stay intact.
+
+async function openAgentSpace(engine: AiBrowserEngine, agentKey = "agent-a") {
+  const opened = await engine.act({ op: "open", url: "https://example.com/start", agentKey, explicitCreate: true });
+  assert.equal(opened.ok, true);
+  return opened.spaceId;
+}
+
+test("browser run: help() prints into stdout by itself, topics resolve", async () => {
+  const { engine } = makeFakeEngine();
+  try {
+    const res = await engine.runScript({ agentKey: "agent-a", script: `help(); help("downloads");` });
+    assert.equal(res.ok, true, res.error);
+    assert.match(res.stdout, /TaskSpace: .*adopt/);
+    assert.match(res.stdout, /waitForEvent\('download'/);
+    assert.match(browserScriptHelp("page.selectOption"), /null or \[\] clears/);
+    assert.match(browserScriptHelp("nonsense-topic"), /No help/);
+  } finally {
+    engine.shutdown();
+  }
+});
+
+test("browser run: screenshot rejects relative paths and auto-writes to a temp file when omitted", async () => {
+  const { engine } = makeFakeEngine();
+  try {
+    const spaceId = await openAgentSpace(engine);
+    const rel = await engine.runScript({ spaceId, agentKey: "agent-a", script: `await (await taskSpace()).page("p1").screenshot({ path: "shot.png" });` });
+    assert.equal(rel.ok, false);
+    assert.match(rel.error ?? "", /绝对路径/);
+    const auto = await engine.runScript({ spaceId, agentKey: "agent-a", script: `return await (await taskSpace()).page("p1").screenshot();` });
+    assert.equal(auto.ok, true, auto.error);
+    assert.match(String(auto.result), /hp-shot-.*\.png$/);
+    assert.ok(String(auto.result).startsWith("/") || /^[A-Za-z]:\\/.test(String(auto.result)));
+  } finally {
+    engine.shutdown();
+  }
+});
+
+test("browser run: waitForEvent('download') saves to an absolute path, creates parents, cleans the round dir", async () => {
+  const { engine, pool } = makeFakeEngine();
+  const outRoot = mkdtempSync(join(tmpdir(), "hp-dl-test-"));
+  try {
+    const spaceId = await openAgentSpace(engine);
+    const dest = join(outRoot, "nested", "deeper", "report.csv");
+    const run = engine.runScript({
+      spaceId,
+      agentKey: "agent-a",
+      script: `
+        const page = (await taskSpace()).page("p1");
+        const d = await page.waitForEvent("download", { timeout: 5000 });
+        const saved = await d.saveAs(${JSON.stringify(dest)});
+        let rel = null; try { await d.saveAs("relative.csv"); } catch (e) { rel = e.message; }
+        return { url: d.url(), name: d.suggestedFilename(), saved, failure: await d.failure(), rel };
+      `,
+    });
+    let dir = "";
+    for (let i = 0; i < 100 && !dir; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+      const call = pool.browserCdpCalls.find((c) => c.method === "Browser.setDownloadBehavior" && c.params.behavior === "allowAndName");
+      dir = String(call?.params.downloadPath ?? "");
+    }
+    assert.ok(dir, "download behaviour armed with a temp dir");
+    const sess = engine.getActiveSession(spaceId) as unknown as FakeCdpSession;
+    pool.emitBrowser("Browser.downloadWillBegin", { guid: "g-1", url: "https://example.com/r.csv", suggestedFilename: "r.csv", frameId: sess.targetId });
+    writeFileSync(join(dir, "g-1"), "a,b\n1,2\n");
+    pool.emitBrowser("Browser.downloadProgress", { guid: "g-1", state: "completed" });
+    const res = await run;
+    assert.equal(res.ok, true, res.error);
+    const r = res.result as { url: string; name: string; saved: string; failure: unknown; rel: string };
+    assert.equal(r.url, "https://example.com/r.csv");
+    assert.equal(r.name, "r.csv");
+    assert.equal(r.failure, null);
+    assert.match(r.rel, /绝对路径/);
+    assert.equal(readFileSync(dest, "utf8"), "a,b\n1,2\n");
+    assert.equal(existsSync(dir), false, "round-local download dir removed");
+    assert.ok(pool.browserCdpCalls.some((c) => c.method === "Browser.setDownloadBehavior" && c.params.behavior === "default"));
+  } finally {
+    rmSync(outRoot, { recursive: true, force: true });
+    engine.shutdown();
+  }
+});
+
+test("browser run: waitForFileChooser intercepts the chooser and sets absolute files by backend node", async () => {
+  const { engine } = makeFakeEngine();
+  const root = mkdtempSync(join(tmpdir(), "hp-fc-"));
+  try {
+    const file = join(root, "a.pdf");
+    writeFileSync(file, "%PDF");
+    const spaceId = await openAgentSpace(engine);
+    const sess = engine.getActiveSession(spaceId) as unknown as FakeCdpSession;
+    const run = engine.runScript({
+      spaceId,
+      agentKey: "agent-a",
+      script: `
+        const page = (await taskSpace()).page("p1");
+        const fc = await page.waitForFileChooser({ timeout: 3000 });
+        let rel = null; try { await fc.setFiles("a.pdf"); } catch (e) { rel = e.message; }
+        const r = await fc.setFiles(${JSON.stringify(file)});
+        return { multiple: fc.isMultiple(), ok: r.ok, rel };
+      `,
+    });
+    for (let i = 0; i < 100 && !sess.calls.some((c) => c.method === "rawCdp" && (c.args[0] as string) === "Page.setInterceptFileChooserDialog"); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    sess.emitCdp("Page.fileChooserOpened", { backendNodeId: 77, mode: "selectSingle" });
+    const res = await run;
+    assert.equal(res.ok, true, res.error);
+    assert.deepEqual(res.result, { multiple: false, ok: true, rel: (res.result as { rel: string }).rel });
+    assert.match((res.result as { rel: string }).rel, /绝对路径/);
+    const set = sess.calls.find((c) => c.method === "rawCdp" && c.args[0] === "DOM.setFileInputFiles");
+    assert.deepEqual(set?.args[1], { files: [file], backendNodeId: 77 });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    engine.shutdown();
+  }
+});
+
+test("browser run: console()/events()/waitForEvent('dialog') expose page events", async () => {
+  const { engine } = makeFakeEngine();
+  try {
+    const spaceId = await openAgentSpace(engine);
+    const sess = engine.getActiveSession(spaceId) as unknown as FakeCdpSession;
+    sess.pageEvents = [
+      { seq: 1, at: 1, kind: "console", level: "log", text: "hello" },
+      { seq: 2, at: 2, kind: "pageerror", level: "error", text: "TypeError: x is undefined" },
+      { seq: 3, at: 3, kind: "dialog", level: "confirm", text: "Delete?" },
+    ];
+    const run = engine.runScript({
+      spaceId,
+      agentKey: "agent-a",
+      script: `
+        const page = (await taskSpace()).page("p1");
+        const consoleOnly = await page.console();
+        const newer = await page.console({ since: 1 });
+        const dialogs = await page.events({ kinds: ["dialog"] });
+        const d = await page.waitForEvent("dialog", { timeout: 2000 });
+        return { consoleOnly: consoleOnly.length, newer: newer.map((e) => e.text), dialogs: dialogs.length, d };
+      `,
+    });
+    for (let i = 0; i < 50; i++) await new Promise((r) => setTimeout(r, 5));
+    sess.emitCdp("Page.javascriptDialogOpening", { type: "prompt", message: "Name?", defaultPrompt: "x" });
+    const res = await run;
+    assert.equal(res.ok, true, res.error);
+    assert.deepEqual(res.result, {
+      consoleOnly: 2,
+      newer: ["TypeError: x is undefined"],
+      dialogs: 1,
+      d: { type: "prompt", message: "Name?", defaultPrompt: "x" },
+    });
+  } finally {
+    engine.shutdown();
+  }
+});
+
+test("CdpSession records console, uncaught errors and dialogs into a bounded ring", () => {
+  const s = new CdpSession("portal-x", "target-x", "about:blank");
+  const rec = (m: string, p: unknown) => (s as unknown as { recordPageEvent: (m: string, p: unknown) => void }).recordPageEvent(m, p);
+  rec("Runtime.consoleAPICalled", { type: "warning", args: [{ type: "string", value: "careful" }, { type: "number", value: 3 }] });
+  rec("Runtime.exceptionThrown", { exceptionDetails: { text: "Uncaught", exception: { description: "Error: boom" } } });
+  rec("Page.javascriptDialogOpening", { type: "alert", message: "hi" });
+  rec("Network.requestWillBeSent", {});
+  const ev = s.getPageEvents();
+  assert.deepEqual(ev.map((e) => [e.kind, e.level, e.text]), [
+    ["console", "warning", "careful 3"],
+    ["pageerror", "error", "Error: boom"],
+    ["dialog", "alert", "hi"],
+  ]);
+  for (let i = 0; i < 400; i++) rec("Runtime.consoleAPICalled", { type: "log", args: [{ value: i }] });
+  assert.equal(s.getPageEvents({ limit: 1000 }).length, 300);
+  assert.equal(formatConsoleArgs([{ type: "object", description: "Object" }, { unserializableValue: "NaN" }]), "Object NaN");
+  s.close();
+});
+
+test("page helper selectOption: value/label/index, multi-select arrays, and null/[] clear", () => {
+  const mkOpt = (value: string, label: string) => ({ value, label, text: label, selected: false });
+  const makeSelect = (multiple: boolean) => {
+    const options = [mkOpt("9", "September"), mkOpt("10", "October"), mkOpt("11", "November")];
+    const el = {
+      tagName: "SELECT", multiple, options, selectedIndex: 0, isConnected: true, events: [] as string[],
+      getAttribute: () => null, getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 20, right: 100, bottom: 20 }),
+      dispatchEvent(e: { type: string }) { this.events.push(e.type); return true; },
+      querySelectorAll: () => [],
+    };
+    return el;
+  };
+  const run = (el: ReturnType<typeof makeSelect>, specs: unknown) => {
+    const doc = { title: "t", activeElement: null, querySelectorAll: (sel: string) => (sel === "select" ? [el] : []) };
+    const fn = new Function("window", "document", "location", "getComputedStyle", "Event",
+      `return (${buildPageHelperBootstrap()}).selectOption("select", "", ${JSON.stringify(specs)});`);
+    return fn({ innerWidth: 1280, innerHeight: 820 }, doc, { href: "https://example.com/" },
+      () => ({ display: "block", visibility: "visible", opacity: "1" }), class { type: string; constructor(t: string) { this.type = t; } });
+  };
+  const single = makeSelect(false);
+  assert.deepEqual(run(single, [{ label: "October" }]).values, ["10"]);
+  assert.deepEqual(run(single, [{ index: 2 }]).values, ["11"]);
+  assert.deepEqual(run(single, ["9"]).values, ["9"]);
+  assert.match(run(single, ["9", "10"]).error, /不支持多选/);
+  assert.match(run(single, [{ label: "Nope" }]).error, /未找到匹配选项/);
+  assert.ok(single.events.includes("change"));
+  const multi = makeSelect(true);
+  assert.deepEqual(run(multi, ["September", { value: "11" }]).values, ["9", "11"]);
+  assert.deepEqual(run(multi, []).values, [], "[] clears");
+});
+
+test("browser run: mouse.wheel uses the pointer position and honours deltaY 0; down/up and keyboard halves dispatch", async () => {
+  const { engine } = makeFakeEngine();
+  try {
+    const spaceId = await openAgentSpace(engine);
+    const sess = engine.getActiveSession(spaceId) as unknown as FakeCdpSession;
+    const res = await engine.runScript({
+      spaceId,
+      agentKey: "agent-a",
+      script: `
+        const page = (await taskSpace()).page("p1");
+        await page.mouse.move(300, 200, { label: "over the board" });
+        await page.mouse.wheel(120, 0, { label: "scroll sideways" });
+        await page.mouse.down(); await page.mouse.move(340, 220); await page.mouse.up({ button: "left" });
+        await page.keyboard.down("Shift"); await page.keyboard.up("Shift");
+      `,
+    });
+    assert.equal(res.ok, true, res.error);
+    const wheel = sess.calls.find((c) => c.method === "wheelAt");
+    assert.deepEqual(wheel?.args, [300, 200, 120, 0]);
+    assert.deepEqual(sess.calls.filter((c) => c.method === "mouseButton").map((c) => c.args), [
+      ["down", 300, 200, "left"],
+      ["up", 340, 220, "left"],
+    ]);
+    assert.deepEqual(sess.calls.filter((c) => c.method === "keyHalf").map((c) => c.args), [["down", "Shift"], ["up", "Shift"]]);
+  } finally {
+    engine.shutdown();
+  }
+});
+
+test("browser run: adopt({as}) relabels, release() keeps the tab through finish, waitForControl never steals control", async () => {
+  const { engine } = makeFakeEngine();
+  try {
+    const spaceId = await openAgentSpace(engine);
+    const res = await engine.runScript({
+      spaceId,
+      agentKey: "agent-a",
+      script: `
+        const task = await taskSpace();
+        const p2 = await task.newPage("https://example.com/two");
+        const adopted = await task.adopt(p2.label, { as: "report" });
+        await task.release("report");
+        const tabs = await task.tabs();
+        await task.finish({ keep: [] });
+        return { adopted: adopted.label, released: tabs.find((t) => t.label === "report").openedBy, user: task.userPage().label };
+      `,
+    });
+    assert.equal(res.ok, true, res.error);
+    assert.deepEqual(res.result, { adopted: "report", released: "user", user: "report" });
+    const after = await engine.getStatus();
+    const sp = after.spaces.find((x) => x.id === spaceId);
+    assert.deepEqual(sp?.pages.map((p) => p.label), ["report"], "released tab survives finish({ keep: [] })");
+
+    const spaceB = await openAgentSpace(engine, "agent-b");
+    const tk = await engine.act({ op: "takeover", spaceId: spaceB, actor: "user" });
+    assert.equal(tk.ownership, "user");
+    const waiting = await engine.runScript({
+      agentKey: "agent-b",
+      script: `
+        const all = await listTaskSpaces();
+        const sp = all.find((s) => s.id === ${JSON.stringify(spaceB)});
+        try { await claimTaskSpace(sp.id); return "claimed"; } catch (e) { return e.message; }
+      `,
+    });
+    assert.match(String(waiting.result), /TAKEN_OVER/, "claim still refused while the user controls the space");
+    assert.equal((await engine.getStatus()).spaces.find((x) => x.id === spaceB)?.ownership, "user", "ownership untouched");
+  } finally {
+    engine.shutdown();
+  }
+});
+
+test("herdr-pocket browser --help / <sub> --help print usage instead of crashing", () => {
+  const cli = join(dirname(fileURLToPath(import.meta.url)), "../src/cli.ts");
+  const top = execFileSync(process.execPath, [cli, "browser", "--help"], { encoding: "utf8" });
+  assert.match(top, /usage: herdr-pocket browser <command>/);
+  assert.match(top, /browser mouse click\|move/);
+  const sub = execFileSync(process.execPath, [cli, "browser", "keyboard", "-h"], { encoding: "utf8" });
+  assert.match(sub, /usage: herdr-pocket browser keyboard press\|down\|up/);
+  const viaHelp = execFileSync(process.execPath, [cli, "browser", "help", "download"], { encoding: "utf8" });
+  assert.match(viaHelp, /--save-as/);
+  const guide = execFileSync(process.execPath, [cli, "browser", "skill"], { encoding: "utf8" });
+  assert.match(guide.trim(), /\[herdr-pocket:browser:skill\] end of guide$/);
 });

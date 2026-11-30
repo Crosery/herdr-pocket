@@ -391,7 +391,10 @@ mod mac {
                             }
                         }
                         "relaunch" => {
-                            crate::commands::relaunch_app(app_nav.clone());
+                            // Not inside WebKit's navigation callback: shutting down tears this
+                            // very webview down and flushes logs.
+                            let h = app_nav.clone();
+                            std::thread::spawn(move || crate::commands::relaunch_app(h));
                         }
                         "close" => {
                             hide(&app_nav);

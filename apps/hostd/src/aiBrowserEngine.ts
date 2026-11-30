@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { tmpdir } from "node:os";
 import { format } from "node:util";
@@ -15,7 +15,7 @@ import type {
   RpcResult,
 } from "@herdr-pocket/protocol";
 import { stateDir } from "@herdr-pocket/update";
-import { CdpBrowserPool, CdpSession, findChromiumBinary, type PopupTargetInfo } from "./portal/cdpBrowser.ts";
+import { CdpBrowserPool, CdpSession, findChromiumBinary, type CdpPageEvent, type PopupTargetInfo } from "./portal/cdpBrowser.ts";
 
 export interface AiBrowserEngineHooks {
   onSpaceChanged?: (space: BrowserSpaceSummary, session: CdpSession | null, agentKey?: string) => void;
@@ -139,9 +139,10 @@ function makeEngineError(code: string, message: string): Error & { code: string 
   return err;
 }
 
-function buildPageHelperBootstrap(): string {
+/** In-page helper source (selectors, snapshot, select). Exported for tests. */
+export function buildPageHelperBootstrap(): string {
   return `(function(){
-    if (window.__hpCdpHelper && window.__hpCdpHelper.__v === 3) return window.__hpCdpHelper;
+    if (window.__hpCdpHelper && window.__hpCdpHelper.__v === 4) return window.__hpCdpHelper;
     var st = { refs: new Map(), next: 1 };
 
     function isVisible(el) {
@@ -482,7 +483,39 @@ function buildPageHelperBootstrap(): string {
       };
     }
 
-    function selectOption(target, val) {
+    function selectOptions(el, specs) {
+      var opts = el.options || [];
+      if (specs.length > 1 && !el.multiple) {
+        return { ok: false, error: '这个下拉框不支持多选，只能传一个选项' };
+      }
+      var picks = [];
+      for (var s = 0; s < specs.length; s++) {
+        var sp = specs[s];
+        var hit = -1;
+        for (var i = 0; i < opts.length && hit < 0; i++) {
+          var o = opts[i];
+          var label = (o.label || o.text || '').trim();
+          if (typeof sp === 'string') {
+            if (o.value === sp || label === sp) hit = i;
+          } else if (sp && typeof sp === 'object') {
+            if (typeof sp.index === 'number' && sp.index === i) hit = i;
+            else if (typeof sp.value === 'string' && o.value === sp.value) hit = i;
+            else if (typeof sp.label === 'string' && label === sp.label.trim()) hit = i;
+          }
+        }
+        if (hit < 0) return { ok: false, error: '未找到匹配选项：' + JSON.stringify(sp) };
+        picks.push(hit);
+      }
+      for (var j = 0; j < opts.length; j++) opts[j].selected = picks.indexOf(j) >= 0;
+      if (!picks.length && !el.multiple) el.selectedIndex = -1;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      var values = [];
+      for (var k = 0; k < opts.length; k++) if (opts[k].selected) values.push(opts[k].value);
+      return { ok: true, value: el.multiple ? JSON.stringify(values) : (values[0] || ''), values: values, url: location.href, title: document.title || '' };
+    }
+
+    function selectOption(target, val, specs) {
       var res = resolveSelectorDetail(target, true);
       if (res.ambiguous) {
         return {
@@ -499,6 +532,7 @@ function buildPageHelperBootstrap(): string {
       if (!el || (el.tagName || '').toLowerCase() !== 'select') {
         return { ok: false, error: '未找到下拉选择框：' + String(target || '') };
       }
+      if (Array.isArray(specs)) return selectOptions(el, specs);
       var want = String(val ?? '');
       var opts = el.options || [];
       var matched = false;
@@ -520,7 +554,7 @@ function buildPageHelperBootstrap(): string {
     }
 
     window.__hpCdpHelper = {
-      __v: 3,
+      __v: 4,
       snapshot: snapshot,
       locateForAction: locateForAction,
       selectOption: selectOption,
@@ -2418,10 +2452,13 @@ export class AiBrowserEngine {
 
       if (op === "scroll") {
         const dx = Number(params.deltaX ?? 0) || 0;
-        const dy = Number(params.deltaY ?? 480) || 480;
+        // An explicit deltaY of 0 is a horizontal wheel, not "use the default".
+        const dyRaw = Number(params.deltaY);
+        const dy = params.deltaY === undefined || !Number.isFinite(dyRaw) ? 480 : dx === 0 && dyRaw === 0 ? 480 : dyRaw;
         const beforeY = await curSess.evalJson<number>("window.scrollY || document.documentElement.scrollTop || 0").catch(() => 0);
-        const cx = Math.round(curSess.viewportW / 2);
-        const cy = Math.round(curSess.viewportH / 2);
+        // Wheel where the pointer is (mouse.wheel after mouse.move), else the viewport centre.
+        const cx = Number.isFinite(params.x) ? Math.round(params.x as number) : Math.round(curSess.viewportW / 2);
+        const cy = Number.isFinite(params.y) ? Math.round(params.y as number) : Math.round(curSess.viewportH / 2);
         recordCursor(cx, cy, curSess.viewportW, curSess.viewportH, params.label || (dy >= 0 ? "向下滚动页面" : "向上滚动页面"));
         await curSess.wheelAt(cx, cy, dx, dy);
         await delay(180);
@@ -2476,7 +2513,7 @@ export class AiBrowserEngine {
           url?: string;
           title?: string;
         }>(
-          `(${buildPageHelperBootstrap()}).selectOption(${JSON.stringify(params.target ?? "")}, ${JSON.stringify(params.value ?? "")})`,
+          `(${buildPageHelperBootstrap()}).selectOption(${JSON.stringify(params.target ?? "")}, ${JSON.stringify(params.value ?? "")}, ${JSON.stringify(params.selectOptions ?? null)})`,
         );
         if (res?.ambiguous) {
           return {
@@ -2713,6 +2750,177 @@ export class AiBrowserEngine {
       error: (...args: unknown[]) => stderrLines.push(format(...args)),
     };
 
+    // Round-scoped state: mouse positions per page, download temp dir, listeners to drop on exit.
+    const mousePos = new Map<string, { x: number; y: number }>();
+    const roundDisposers: Array<() => void> = [];
+    let downloadDir: string | null = null;
+    let downloadBehaviorSet = false;
+    const helpOut = (topic?: string) => {
+      stdoutLines.push(browserScriptHelp(topic));
+    };
+
+    const guardedSession = async <T>(spaceId: string, pageLabel: string, fn: (s: CdpSession) => Promise<T>): Promise<T> => {
+      assertLeaseActive();
+      const sp = this.spaces.get(spaceId);
+      if (!sp) throw makeEngineError("not_found", `浏览器空间 ${spaceId} 不存在`);
+      const fastLeaseErr = this.checkLeaseConflict(sp, pageLabel, "agent", params.agentKey);
+      if (fastLeaseErr) throw makeEngineError("SPACE_LEASE_CONFLICT", fastLeaseErr.note || "SPACE_LEASE_CONFLICT");
+      const fastFreezeErr = this.checkTakeoverFreeze(sp, pageLabel, "agent");
+      if (fastFreezeErr) throw makeEngineError("TAKEN_OVER", fastFreezeErr.note || "TAKEN_OVER");
+      return this.withPageWriteLock(spaceId, pageLabel, async () => {
+        assertLeaseActive();
+        const curSp = this.spaces.get(spaceId);
+        if (!curSp) throw makeEngineError("not_found", `浏览器空间 ${spaceId} 不存在`);
+        const leaseErr = this.checkLeaseConflict(curSp, pageLabel, "agent", params.agentKey);
+        if (leaseErr) throw makeEngineError("SPACE_LEASE_CONFLICT", leaseErr.note || "SPACE_LEASE_CONFLICT");
+        const freezeErr = this.checkTakeoverFreeze(curSp, pageLabel, "agent");
+        if (freezeErr) throw makeEngineError("TAKEN_OVER", freezeErr.note || "TAKEN_OVER");
+        const s = this.getActiveSession(spaceId, pageLabel);
+        if (!s) throw makeEngineError("not_found", "页面未打开");
+        return fn(s);
+      });
+    };
+
+    const requireAbsolute = (p: string, what: string): string => {
+      if (typeof p !== "string" || !p.trim()) throw makeEngineError("bad_request", `${what} 需要一个绝对路径`);
+      if (!isAbsolute(p)) throw makeEngineError("bad_request", `${what} 只接受绝对路径（收到相对路径：${p}）`);
+      return p;
+    };
+
+    /** Waits for one CDP page event matching `pred`, bounded by `timeoutMs` and the round lease. */
+    const waitPageEvent = <T>(s: CdpSession, timeoutMs: number, pick: (method: string, p: any) => T | undefined): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        let off = () => {};
+        const timer = setTimeout(() => {
+          off();
+          reject(makeEngineError("timeout", `等待页面事件超时（${timeoutMs}ms）`));
+        }, timeoutMs);
+        timer.unref?.();
+        off = s.onCdpEvent((method, p) => {
+          const hit = pick(method, p);
+          if (hit === undefined) return;
+          clearTimeout(timer);
+          off();
+          resolve(hit);
+        });
+        roundDisposers.push(() => {
+          clearTimeout(timer);
+          off();
+        });
+      });
+
+    const ensureDownloadDir = async (sp: ManagedSpace): Promise<string> => {
+      if (!downloadDir) downloadDir = mkdtempSync(join(tmpdir(), "hp-dl-"));
+      if (!downloadBehaviorSet) {
+        await this.pool.browserCdp("Browser.setDownloadBehavior", {
+          behavior: "allowAndName",
+          downloadPath: downloadDir,
+          eventsEnabled: true,
+          ...(sp.browserContextId ? { browserContextId: sp.browserContextId } : {}),
+        });
+        downloadBehaviorSet = true;
+        roundDisposers.push(() => {
+          void this.pool
+            .browserCdp("Browser.setDownloadBehavior", {
+              behavior: "default",
+              ...(sp.browserContextId ? { browserContextId: sp.browserContextId } : {}),
+            })
+            .catch(() => {});
+        });
+      }
+      return downloadDir;
+    };
+
+    const waitForDownload = async (spaceId: string, pageLabel: string, timeoutMs: number) => {
+      assertLeaseActive();
+      const sp = this.spaces.get(spaceId);
+      if (!sp) throw makeEngineError("not_found", `浏览器空间 ${spaceId} 不存在`);
+      const dir = await ensureDownloadDir(sp);
+      const targetId = this.getActiveSession(spaceId, pageLabel)?.targetId;
+      // Record progress from the start: a small file can finish in the same tick it begins.
+      const finalStates = new Map<string, "completed" | "canceled">();
+      const settleWaiters = new Set<() => void>();
+      const offProgress = this.pool.onBrowserEvent((method, p) => {
+        if (method !== "Browser.downloadProgress" || typeof p?.guid !== "string") return;
+        if (p.state === "completed" || p.state === "canceled") {
+          finalStates.set(p.guid, p.state);
+          for (const w of [...settleWaiters]) w();
+        }
+      });
+      roundDisposers.push(offProgress);
+      const begun = await new Promise<{ guid: string; url: string; suggestedFilename: string }>((resolve, reject) => {
+        let off = () => {};
+        const timer = setTimeout(() => {
+          off();
+          reject(makeEngineError("timeout", `等待下载开始超时（${timeoutMs}ms）`));
+        }, timeoutMs);
+        timer.unref?.();
+        off = this.pool.onBrowserEvent((method, p) => {
+          if (method !== "Browser.downloadWillBegin") return;
+          if (targetId && typeof p?.frameId === "string" && p.frameId !== targetId && p.frameId.length === targetId.length) return;
+          clearTimeout(timer);
+          off();
+          resolve({ guid: String(p.guid), url: String(p.url ?? ""), suggestedFilename: String(p.suggestedFilename ?? "download") });
+        });
+        roundDisposers.push(() => {
+          clearTimeout(timer);
+          off();
+        });
+      });
+      const stateOf = (): "inProgress" | "completed" | "canceled" => finalStates.get(begun.guid) ?? "inProgress";
+      const settled = (ms = 120_000) =>
+        stateOf() !== "inProgress"
+          ? Promise.resolve()
+          : new Promise<void>((resolve, reject) => {
+              const waiter = () => {
+                if (stateOf() === "inProgress") return;
+                clearTimeout(t);
+                settleWaiters.delete(waiter);
+                resolve();
+              };
+              const t = setTimeout(() => {
+                settleWaiters.delete(waiter);
+                reject(makeEngineError("timeout", "等待下载完成超时"));
+              }, ms);
+              t.unref?.();
+              settleWaiters.add(waiter);
+            });
+      const filePath = join(dir, begun.guid);
+      return {
+        url: () => begun.url,
+        suggestedFilename: () => begun.suggestedFilename,
+        path: async () => {
+          await settled();
+          return stateOf() === "completed" ? filePath : null;
+        },
+        failure: async () => {
+          await settled();
+          return stateOf() === "completed" ? null : stateOf();
+        },
+        saveAs: async (dest: string) => {
+          requireAbsolute(dest, "download.saveAs()");
+          await settled();
+          if (stateOf() !== "completed") throw makeEngineError("DOWNLOAD_FAILED", `下载未完成：${stateOf()}`);
+          mkdirSync(dirname(dest), { recursive: true });
+          copyFileSync(filePath, dest);
+          return dest;
+        },
+        cancel: async () => {
+          if (stateOf() !== "inProgress") return;
+          await this.pool
+            .browserCdp("Browser.cancelDownload", {
+              guid: begun.guid,
+              ...(sp.browserContextId ? { browserContextId: sp.browserContextId } : {}),
+            })
+            .catch(() => {});
+        },
+        delete: async () => {
+          await settled().catch(() => {});
+          rmSync(filePath, { force: true });
+        },
+      };
+    };
+
     const makePageHandle = (spaceId: string, pageLabel: string) => {
       const actOn = (op: RpcMethods["browser.act"]["params"]["op"], extra: Partial<RpcMethods["browser.act"]["params"]> = {}) => {
         assertLeaseActive();
@@ -2720,27 +2928,24 @@ export class AiBrowserEngine {
       };
       const getSess = () => this.getActiveSession(spaceId, pageLabel);
 
-      const guardedInsertText = async (text: string) => {
-        assertLeaseActive();
-        const sp = this.spaces.get(spaceId);
-        if (!sp) throw makeEngineError("not_found", `浏览器空间 ${spaceId} 不存在`);
-        const fastLeaseErr = this.checkLeaseConflict(sp, pageLabel, "agent", params.agentKey);
-        if (fastLeaseErr) throw makeEngineError("SPACE_LEASE_CONFLICT", fastLeaseErr.note || "SPACE_LEASE_CONFLICT");
-        const fastFreezeErr = this.checkTakeoverFreeze(sp, pageLabel, "agent");
-        if (fastFreezeErr) throw makeEngineError("TAKEN_OVER", fastFreezeErr.note || "TAKEN_OVER");
+      const guardedInsertText = (text: string) => guardedSession(spaceId, pageLabel, (s) => s.insertText(text));
+      const posKey = `${spaceId}\u0000${pageLabel}`;
+      const setPos = (x: number, y: number) => mousePos.set(posKey, { x, y });
+      const getPos = () => mousePos.get(posKey) ?? { x: 0, y: 0 };
 
-        return this.withPageWriteLock(spaceId, pageLabel, async () => {
-          assertLeaseActive();
-          const curSp = this.spaces.get(spaceId);
-          if (!curSp) throw makeEngineError("not_found", `浏览器空间 ${spaceId} 不存在`);
-          const leaseErr = this.checkLeaseConflict(curSp, pageLabel, "agent", params.agentKey);
-          if (leaseErr) throw makeEngineError("SPACE_LEASE_CONFLICT", leaseErr.note || "SPACE_LEASE_CONFLICT");
-          const freezeErr = this.checkTakeoverFreeze(curSp, pageLabel, "agent");
-          if (freezeErr) throw makeEngineError("TAKEN_OVER", freezeErr.note || "TAKEN_OVER");
-          const s = this.getActiveSession(spaceId, pageLabel);
-          if (!s) throw makeEngineError("not_found", "页面未打开");
-          await s.insertText(text);
-        });
+      /** Resolves a selector to its on-screen centre (scrolled into view) without acting on it. */
+      const locateCenter = async (target: string): Promise<{ x: number; y: number }> => {
+        assertLeaseActive();
+        const s = getSess();
+        if (!s) throw makeEngineError("not_found", "页面未打开");
+        const res = await s.evalJson<{ found?: boolean; x?: number; y?: number; error?: string; ambiguous?: boolean }>(
+          `(function(){ var h = (${buildPageHelperBootstrap()}); var r = h.locateForAction(${JSON.stringify(target)}, false);
+            if (!r || !r.found) return r; return { found: true, x: r.x, y: r.y }; })()`,
+        );
+        if (!res?.found || typeof res.x !== "number" || typeof res.y !== "number") {
+          throw makeEngineError(res?.ambiguous ? "AMBIGUOUS_TARGET" : "not_found", res?.error || `未找到目标元素：${target}`);
+        }
+        return { x: res.x, y: res.y };
       };
 
       const pickSnapshotOpts = (opts?: { scope?: "viewport" | "full_page" | "subtree"; root?: string; diff?: boolean; maxChars?: number }) => ({
@@ -2792,7 +2997,8 @@ export class AiBrowserEngine {
         snapshotFull: async (opts?: { scope?: "viewport" | "full_page" | "subtree"; root?: string; diff?: boolean; maxChars?: number }) =>
           actOn("snapshot", pickSnapshotOpts(opts)),
         screenshot: async (opts?: { path?: string; fullPage?: boolean }) => {
-          const outPath = opts?.path ?? join(tmpdir(), `hp-shot-${Date.now()}.png`);
+          if (opts?.path !== undefined) requireAbsolute(opts.path, "page.screenshot({ path })");
+          const outPath = opts?.path ?? join(tmpdir(), `hp-shot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`);
           const r = await actOn("screenshot", { path: outPath, ...(opts?.fullPage !== undefined ? { fullPage: opts.fullPage } : {}) });
           return r.screenshotPath ?? outPath;
         },
@@ -2821,9 +3027,71 @@ export class AiBrowserEngine {
             ...(opts?.snapshotId ? { snapshotId: opts.snapshotId } : {}),
           }),
         type: async (target: string, value: string) => actOn("type", { target, value }),
-        selectOption: async (target: string, value: string | { label?: string; value?: string; index?: number }) => {
-          const v = typeof value === "string" ? value : (value?.value ?? value?.label ?? String(value?.index ?? 0));
-          return actOn("select", { target, value: v });
+        selectOption: async (
+          target: string,
+          value: string | { label?: string; value?: string; index?: number } | Array<string | { label?: string; value?: string; index?: number }> | null,
+        ) => {
+          const list = value === null ? [] : Array.isArray(value) ? value : [value];
+          const first = list[0];
+          const legacy = typeof first === "string" ? first : (first?.value ?? first?.label ?? (first?.index !== undefined ? String(first.index) : ""));
+          return actOn("select", { target, value: legacy, selectOptions: list });
+        },
+        focus: async (target: string) => {
+          const r = await actOn("eval", {
+            expression: `(function(){ var el = (${buildPageHelperBootstrap()}).resolveSelector(${JSON.stringify(target)}); if (!el) return false;
+              var f = (el.matches && el.matches('input,textarea,select,button,a[href],[tabindex],[contenteditable="true"]')) ? el
+                : (el.closest && el.closest('input,textarea,select,button,a[href],[tabindex],[contenteditable="true"]')) || (el.querySelector && el.querySelector('input,textarea,select,[contenteditable="true"]')) || el;
+              f.focus(); return document.activeElement === f; })()`,
+          });
+          if (r.value !== true) throw makeEngineError("not_found", `无法聚焦目标元素：${target}`);
+          return r;
+        },
+        dragAndDrop: async (source: string, target: string, opts?: { label?: string }) => {
+          const from = await locateCenter(source);
+          const to = await locateCenter(target);
+          const r = await actOn("drag", { x: from.x, y: from.y, toX: to.x, toY: to.y, ...(opts?.label ? { label: opts.label } : {}) });
+          setPos(to.x, to.y);
+          return r;
+        },
+        events: async (opts?: { since?: number; kinds?: CdpPageEvent["kind"][]; limit?: number }) =>
+          getSess()?.getPageEvents({
+            ...(opts?.since !== undefined ? { sinceSeq: opts.since } : {}),
+            ...(opts?.kinds ? { kinds: opts.kinds } : {}),
+            ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
+          }) ?? [],
+        console: async (opts?: { since?: number; limit?: number }) =>
+          getSess()?.getPageEvents({
+            kinds: ["console", "pageerror"],
+            ...(opts?.since !== undefined ? { sinceSeq: opts.since } : {}),
+            ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
+          }) ?? [],
+        waitForFileChooser: async (opts?: { timeout?: number }) => {
+          const timeoutMs = opts?.timeout ?? 10_000;
+          const s0 = getSess();
+          if (!s0) throw makeEngineError("not_found", "页面未打开");
+          await guardedSession(spaceId, pageLabel, (s) => s.rawCdp("Page.setInterceptFileChooserDialog", { enabled: true }));
+          const restore = () => void s0.rawCdp("Page.setInterceptFileChooserDialog", { enabled: false }).catch(() => {});
+          roundDisposers.push(restore);
+          let opened: { backendNodeId: number; mode: string };
+          try {
+            opened = await waitPageEvent(s0, timeoutMs, (m, p) =>
+              m === "Page.fileChooserOpened" ? { backendNodeId: Number(p?.backendNodeId), mode: String(p?.mode ?? "selectSingle") } : undefined,
+            );
+          } finally {
+            restore();
+          }
+          return {
+            isMultiple: () => opened.mode === "selectMultiple",
+            setFiles: async (files: string | string[]) => {
+              const list = (Array.isArray(files) ? files : [files]).map((f) => requireAbsolute(f, "fileChooser.setFiles()"));
+              for (const f of list) if (!existsSync(f)) throw makeEngineError("not_found", `文件不存在：${f}`);
+              if (list.length > 1 && opened.mode !== "selectMultiple") throw makeEngineError("bad_request", "这个文件框只接受一个文件");
+              await guardedSession(spaceId, pageLabel, (s) => s.rawCdp("DOM.setFileInputFiles", { files: list, backendNodeId: opened.backendNodeId }));
+              await delay(60);
+              const dialog = getSess()?.getDialog() ?? null;
+              return { ok: true, files: list, ...(dialog ? { dialog } : {}) };
+            },
+          };
         },
         press: async (targetOrKey: string, maybeKey?: string) =>
           maybeKey !== undefined
@@ -2854,11 +3122,31 @@ export class AiBrowserEngine {
         waitForLoadState: async (_state?: string, opts?: { timeout?: number }) =>
           actOn("wait", { waitKind: "load", ...(opts?.timeout !== undefined ? { timeoutMs: opts.timeout } : {}) }),
         waitForTimeout: async (ms: number) => delay(Math.min(ms, 15_000)),
-        waitForEvent: async (event: "popup", opts?: { timeout?: number }) => {
+        waitForEvent: async (event: "popup" | "dialog" | "download" | "console" | "pageerror", opts?: { timeout?: number }) => {
           assertLeaseActive();
-          if (event !== "popup") throw new Error(`暂不支持 waitForEvent("${event}")`);
-          const pop = await this.waitForPopup(spaceId, opts?.timeout ?? 12_000);
-          return makePageHandle(spaceId, pop.label);
+          const timeoutMs = opts?.timeout ?? (event === "download" ? 30_000 : 12_000);
+          if (event === "popup") {
+            const pop = await this.waitForPopup(spaceId, timeoutMs);
+            getSess()?.notePopup(pop.label, pop.url);
+            return makePageHandle(spaceId, pop.label);
+          }
+          if (event === "download") return waitForDownload(spaceId, pageLabel, timeoutMs);
+          const s = getSess();
+          if (!s) throw makeEngineError("not_found", "页面未打开");
+          if (event === "dialog") {
+            const current = s.getDialog();
+            if (current) return current;
+            return waitPageEvent(s, timeoutMs, (m, p) =>
+              m === "Page.javascriptDialogOpening"
+                ? { type: String(p?.type ?? "alert"), message: String(p?.message ?? ""), ...(typeof p?.defaultPrompt === "string" ? { defaultPrompt: p.defaultPrompt } : {}) }
+                : undefined,
+            );
+          }
+          if (event === "console" || event === "pageerror") {
+            const after = s.getPageEvents({ limit: 1 }).at(-1)?.seq ?? 0;
+            return waitPageEvent(s, timeoutMs, () => s.getPageEvents({ sinceSeq: after, kinds: [event] })[0]);
+          }
+          throw makeEngineError("bad_request", `不支持的事件：${String(event)}（支持 popup|dialog|download|console|pageerror）`);
         },
         waitForHuman: async (opts?: { selector?: string; timeout?: number }) =>
           actOn("wait", {
@@ -2878,7 +3166,30 @@ export class AiBrowserEngine {
           const r = await actOn("eval", { expression });
           return r.value;
         },
-        fetch: async (url: string, opts?: { method?: string; headers?: Record<string, string>; body?: string; timeout?: number }) => {
+        fetch: async (url: string, opts?: { method?: string; headers?: Record<string, string>; body?: string; timeout?: number; saveAs?: string }) => {
+          if (opts?.saveAs !== undefined) {
+            const dest = requireAbsolute(opts.saveAs, "page.fetch({ saveAs })");
+            const timeoutMs = opts.timeout ?? 30_000;
+            const expr = `(async function(){
+              var ctl = new AbortController(); var t = setTimeout(function(){ ctl.abort(); }, ${Math.max(1000, Math.min(120_000, timeoutMs))});
+              try {
+                var res = await fetch(${JSON.stringify(url)}, { method: ${JSON.stringify(opts.method ?? "GET")}, headers: ${JSON.stringify(opts.headers ?? {})},
+                  ${opts.body !== undefined ? `body: ${JSON.stringify(opts.body)},` : ""} credentials: 'include', signal: ctl.signal });
+                var buf = new Uint8Array(await res.arrayBuffer()); var bin = ''; var CH = 0x8000;
+                for (var i = 0; i < buf.length; i += CH) bin += String.fromCharCode.apply(null, buf.subarray(i, i + CH));
+                var headers = {}; res.headers.forEach(function(v, k){ headers[k] = v; });
+                return { ok: res.ok, status: res.status, statusText: res.statusText, url: res.url, headers: headers, b64: btoa(bin), bytes: buf.length };
+              } finally { clearTimeout(t); }
+            })()`;
+            const out = await guardedSession(spaceId, pageLabel, (s) =>
+              s.rawCdp("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true }, timeoutMs + 5_000),
+            );
+            if (out?.exceptionDetails) throw makeEngineError("FETCH_FAILED", String(out.exceptionDetails.exception?.description ?? out.exceptionDetails.text ?? "fetch failed"));
+            const v = out?.result?.value as { ok: boolean; status: number; statusText: string; url: string; headers: Record<string, string>; b64: string; bytes: number };
+            mkdirSync(dirname(dest), { recursive: true });
+            writeFileSync(dest, Buffer.from(v.b64, "base64"));
+            return { ok: v.ok, status: v.status, statusText: v.statusText, url: v.url, headers: v.headers, path: dest, bytes: v.bytes };
+          }
           const r = await actOn("fetch", {
             url,
             ...(opts?.method ? { method: opts.method } : {}),
@@ -2897,17 +3208,57 @@ export class AiBrowserEngine {
         setInputFiles: async (target: string, files: string[]) => actOn("upload", { target, files }),
         close: async () => actOn("tabs", { tabAction: "close", page: pageLabel }),
         mouse: {
-          click: async (x: number, y: number, opts?: { label?: string }) =>
-            actOn("click", { x, y, ...(opts?.label ? { label: opts.label } : {}) }),
-          move: async (x: number, y: number, opts?: { label?: string }) =>
-            actOn("hover", { x, y, ...(opts?.label ? { label: opts.label } : {}) }),
-          wheel: async (deltaX: number, deltaY: number) => actOn("scroll", { deltaX, deltaY }),
-          drag: async (x: number, y: number, toX: number, toY: number) => actOn("drag", { x, y, toX, toY }),
+          click: async (x: number, y: number, opts?: { label?: string }) => {
+            setPos(x, y);
+            return actOn("click", { x, y, ...(opts?.label ? { label: opts.label } : {}) });
+          },
+          move: async (x: number, y: number, opts?: { label?: string }) => {
+            setPos(x, y);
+            return actOn("hover", { x, y, ...(opts?.label ? { label: opts.label } : {}) });
+          },
+          down: async (opts?: { button?: "left" | "right" | "middle" }) => {
+            const { x, y } = getPos();
+            await guardedSession(spaceId, pageLabel, (s) => s.mouseButton("down", x, y, opts?.button ?? "left"));
+          },
+          up: async (opts?: { button?: "left" | "right" | "middle" }) => {
+            const { x, y } = getPos();
+            await guardedSession(spaceId, pageLabel, (s) => s.mouseButton("up", x, y, opts?.button ?? "left"));
+          },
+          wheel: async (deltaX: number, deltaY: number, opts?: { label?: string }) => {
+            const { x, y } = getPos();
+            return actOn("scroll", { deltaX, deltaY, x, y, ...(opts?.label ? { label: opts.label } : {}) });
+          },
+          drag: async (x: number, y: number, toX: number, toY: number) => {
+            setPos(toX, toY);
+            return actOn("drag", { x, y, toX, toY });
+          },
         },
         keyboard: {
           press: async (key: string) => actOn("press", { key }),
+          down: async (key: string) => guardedSession(spaceId, pageLabel, (s) => s.keyHalf("down", key)),
+          up: async (key: string) => guardedSession(spaceId, pageLabel, (s) => s.keyHalf("up", key)),
           type: async (text: string) => guardedInsertText(text),
           insertText: async (text: string) => guardedInsertText(text),
+          /**
+           * Pastes into the focused element without touching the user's system clipboard: dispatches a
+           * real \`paste\` ClipboardEvent carrying text/plain (+ text/html) so rich editors run their own
+           * paste handlers; if the page does not handle it, the plain text is inserted.
+           */
+          paste: async (content: string | { text: string; html?: string }) => {
+            const text = typeof content === "string" ? content : content.text;
+            const html = typeof content === "string" ? undefined : content.html;
+            const handled = await guardedSession(spaceId, pageLabel, async (s) => {
+              const r = await s.evalJson<boolean>(`(function(){
+                var el = document.activeElement || document.body; var dt;
+                try { dt = new DataTransfer(); dt.setData('text/plain', ${JSON.stringify(text)}); ${html !== undefined ? `dt.setData('text/html', ${JSON.stringify(html)});` : ""} } catch (_) { return false; }
+                var ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+                return !el.dispatchEvent(ev);
+              })()`);
+              if (!r) await s.insertText(text);
+              return r;
+            });
+            return { ok: true, handledByPage: handled };
+          },
         },
         network: {
           list: async (opts?: { filter?: string; resourceTypes?: string[]; limit?: number }) =>
@@ -2950,7 +3301,65 @@ export class AiBrowserEngine {
         },
         page: (label = "p1") => makePageHandle(sp.id, label),
         pages: async () => sp.pages.map((p) => makePageHandle(sp.id, p.label)),
-        tabs: async () => this.summarizeSpace(sp, false).pages,
+        tabs: async () =>
+          this.summarizeSpace(sp, false).pages.map((t) => ({
+            ...t,
+            page: t.label,
+            openedBy: sp.pages.find((p) => p.label === t.label)?.openedBy ?? "user",
+          })),
+        /** The tab the user last focused in this space (adopt-free: every tab here is already labelled). */
+        userPage: () => makePageHandle(sp.id, sp.activePage || sp.pages[0]?.label || "p1"),
+        /**
+         * Returns a handle for an existing tab by label, targetId or tab entry; `{ as }` renames its label.
+         * A user-opened tab stays user-owned: \`finish()\` never closes it.
+         */
+        adopt: async (pageOrTarget: string | { label?: string; targetId?: string; page?: string }, opts?: { as?: string }) => {
+          assertLeaseActive();
+          const key =
+            typeof pageOrTarget === "string" ? pageOrTarget : (pageOrTarget?.label ?? pageOrTarget?.page ?? pageOrTarget?.targetId ?? "");
+          const pg = sp.pages.find((p) => p.label === key || p.targetId === key);
+          if (!pg) throw makeEngineError("not_found", `这个空间里没有页签：${key}`);
+          const want = opts?.as?.trim();
+          if (want && want !== pg.label) {
+            if (sp.pages.some((p) => p.label === want)) throw makeEngineError("bad_request", `页签名 ${want} 已被占用`);
+            if (sp.activePage === pg.label) sp.activePage = want;
+            pg.label = want;
+            sp.revision += 1;
+            sp.updatedAt = Date.now();
+            this.emitSpaceChanged(sp);
+          }
+          return makePageHandle(sp.id, pg.label);
+        },
+        /** Hands a tab back to the user without closing it: \`finish()\` will keep it. */
+        release: async (label: string) => {
+          assertLeaseActive();
+          const pg = sp.pages.find((p) => p.label === label);
+          if (!pg) throw makeEngineError("not_found", `这个空间里没有页签：${label}`);
+          if (pg.openedBy !== "user") {
+            pg.openedBy = "user";
+            sp.revision += 1;
+            sp.updatedAt = Date.now();
+            this.emitSpaceChanged(sp);
+          }
+          return { ok: true, label };
+        },
+        /**
+         * Waits until the user hands control back (ownership returns to agentWorking). Never changes
+         * ownership itself: only the user can resume a taken-over or handed-off space.
+         */
+        waitForControl: async (opts?: { timeout?: number }) => {
+          const deadline = Date.now() + Math.max(500, Math.min(110_000, opts?.timeout ?? 60_000));
+          for (;;) {
+            assertLeaseActive();
+            const cur = this.spaces.get(sp.id);
+            if (!cur) throw makeEngineError("not_found", `浏览器空间 ${sp.id} 已关闭`);
+            if (cur.ownership === "agentWorking") return { ok: true, ownership: cur.ownership };
+            if (Date.now() >= deadline) {
+              throw makeEngineError("TAKEN_OVER", `仍由用户控制（${cur.ownership}），请等待用户在界面点“交还 AI”后再继续 [TAKEN_OVER]`);
+            }
+            await delay(400);
+          }
+        },
         newPage: async (url = "about:blank") => {
           assertLeaseActive();
           const res = await this.act({
@@ -3136,9 +3545,10 @@ export class AiBrowserEngine {
         "claimTaskSpace",
         "takeOverTaskSpace",
         "console",
+        "help",
         params.script,
       );
-      const execPromise = fn(taskSpace, listTaskSpaces, claimTaskSpace, takeOverTaskSpace, fakeConsole);
+      const execPromise = fn(taskSpace, listTaskSpaces, claimTaskSpace, takeOverTaskSpace, fakeConsole, helpOut);
       const result = await Promise.race([
         execPromise,
         new Promise<never>((_, reject) => {
@@ -3175,6 +3585,15 @@ export class AiBrowserEngine {
     } finally {
       leaseAborted = true;
       if (timeoutHandle) clearTimeout(timeoutHandle);
+      for (const d of roundDisposers.splice(0)) {
+        try {
+          d();
+        } catch {
+          // cleanup is best effort
+        }
+      }
+      // Downloads are round-local: anything not saved with saveAs() is removed with the round.
+      if (downloadDir) rmSync(downloadDir, { recursive: true, force: true });
     }
   }
 
@@ -3192,52 +3611,183 @@ export class AiBrowserEngine {
   }
 }
 
-export const AI_BROWSER_SKILL_GUIDE = `# Herdr Pocket Built-in AI Browser (Cross-Platform Chromium CDP)
+const SCRIPT_HELP: Record<string, string> = {
+  overview: [
+    "herdr-pocket browser run: script API (Node.js ESM, async; not Playwright).",
+    "Globals: taskSpace(nameOrId?), listTaskSpaces(), claimTaskSpace(id), takeOverTaskSpace(id), help(topic?), console.",
+    "TaskSpace: spaceId, name, ownership, page(label), userPage(), pages(), tabs(), newPage(url?), adopt(labelOrTargetId,{as?}), release(label), waitForControl({timeout}), handOff(reason?), finish({keep}), cdp(method,params).",
+    "Page: url() title() info() snapshot(opts?) screenshot({path?,fullPage?}) goto(url,{timeout}) reload() goBack() goForward()",
+    "      click/dblclick/hover(target,{label?}) fill(target,value) type(target,text) press([target,]key) focus(target)",
+    "      selectOption(target, value|{value,label,index}|array|null) dragAndDrop(source,target,{label?}) setInputFiles(target,[abs])",
+    "      waitForURL/waitForSelector/waitForLoadState/waitForFunction/waitForTimeout/waitForResponse(filter)/waitForHuman()",
+    "      waitForEvent('popup'|'dialog'|'download'|'console'|'pageerror',{timeout}) waitForFileChooser({timeout})",
+    "      acceptDialog(text?) dismissDialog() evaluate(fn,arg) fetch(url,{method,headers,body,timeout,saveAs}) cdp(method,params)",
+    "      events({since,kinds,limit}) console({since,limit}) network.list/body/wait/clear verify(expect) close()",
+    "      mouse.click/move(x,y,{label?}) mouse.down/up({button?}) mouse.wheel(dx,dy,{label?}) mouse.drag(x,y,toX,toY)",
+    "      keyboard.press(key) keyboard.down/up(key) keyboard.type/insertText(text) keyboard.paste(text|{text,html})",
+    "Topics: help('selectors') help('downloads') help('files') help('events') help('control') help('page.selectOption')",
+  ].join("\n"),
+  selectors:
+    "Targets: @12 / @e12 / ref=12 (snapshot refs), text=foo (case-insensitive substring), text=\"Exact\" (exact), css=... or raw CSS (open shadow DOM searched), loc=css:..., loc=role:button[name='Save'] / [name*='sav'], loc=href:/path, xpath=//a, terminal :has-text(\"x\") / :text-is(\"x\"), suffix >> nth=N (N may be -1). Ambiguous matches fail with candidates; targets scroll into view automatically.",
+  downloads:
+    "const dl = page.waitForEvent('download', { timeout: 30000 }); await page.click('text=Export'); const d = await dl;\nd.url() d.suggestedFilename() await d.path() await d.saveAs('/abs/out.csv') await d.failure() await d.cancel() await d.delete(). Files not saved are removed when the script ends.",
+  files:
+    "Existing input: await page.setInputFiles('input[type=file]', ['/abs/a.pdf']).\nInput created by a click: const fc = page.waitForFileChooser({ timeout: 10000 }); await page.click('text=Upload'); await (await fc).setFiles('/abs/a.pdf'). Paths must be absolute.",
+  events:
+    "page.console() -> console + uncaught page errors; page.events({ kinds: ['dialog','popup'] }); page.waitForEvent('console'|'pageerror'|'dialog'|'popup'). Action receipts carry popups[] when a click opened tabs; page.info().dialog shows an open JS dialog.",
+  control:
+    "Login / 2FA / CAPTCHA: await task.handOff('reason') and stop. Only the user can hand control back (button in the app). Next script: const task = await taskSpace(ID); await task.waitForControl({ timeout: 60000 }); const page = task.userPage();",
+  "page.selectOption":
+    "page.selectOption(target, 'October') matches value or label; { label: 'October' } / { value: '10' } / { index: 9 }; ['a','b'] for <select multiple>; null or [] clears.",
+};
 
-Cross-platform (macOS / Windows / Linux) resident Chromium CDP browser built into \`herdr-pocket\`, with live full-width Tab streaming, real mouse/keyboard input, popup adoption, and always-on network packet/response-body inspection.
+/** Text printed by `help(topic?)` inside `herdr-pocket browser run` scripts. */
+export function browserScriptHelp(topic?: string): string {
+  const key = topic?.trim();
+  if (!key) return SCRIPT_HELP.overview!;
+  const hit = SCRIPT_HELP[key] ?? SCRIPT_HELP[key.replace(/^page\./, "")];
+  if (hit) return hit;
+  const lines = SCRIPT_HELP.overview!.split("\n").filter((l) => l.toLowerCase().includes(key.replace(/^page\./, "").toLowerCase()));
+  return lines.length ? lines.join("\n") : `No help for "${key}". ${SCRIPT_HELP.overview!.split("\n").at(-1)}`;
+}
 
-## Quick Multi-Step Script (Recommended — parity with ego-browser nodejs)
+export const AI_BROWSER_SKILL_GUIDE = `[herdr-pocket:browser:skill] herdr-pocket browser usage guide
+
+# herdr-pocket browser
+
+A resident Chromium (CDP) browser on this computer, shared by every agent and visible live in the Herdr Pocket desktop / phone apps. Call \`help()\` or \`help("downloads")\` inside a script to print signatures; it prints by itself, so do not wrap it in \`console.log\`. \`herdr-pocket browser <command> --help\` documents one CLI command.
+
+## Run browser scripts
 
 \`\`\`bash
 herdr-pocket browser run <<'EOF'
-const task = await taskSpace("bilibili search");
+const task = await taskSpace("inspect example page");
 const page = task.page("p1");
-await page.goto("https://www.bilibili.com");
+await page.goto("https://example.com");
+console.log({ taskSpaceId: task.spaceId, page: page.label });
 console.log(await page.snapshot());
-
-const popupPromise = page.waitForEvent("popup");
-await page.fill("input.nav-search-input", "国际空间站");
-await page.press("input.nav-search-input", "Enter");
-const p2 = await popupPromise;
-await p2.waitForLoadState();
-
-const resPromise = p2.waitForResponse("/x/web-interface/wbi/search/type");
-await p2.click("text=最新发布");
-const api = await resPromise;
-console.log({ status: api.status, count: api.json?.data?.result?.length });
 EOF
 \`\`\`
 
-## Structured Single Commands (share the same resident browser spaces!)
+When heredocs are blocked use \`herdr-pocket browser run -e '<code>'\` (single quotes outside, double quotes inside). \`browser nodejs\` is an alias.
 
-- \`herdr-pocket browser doctor\` — check detected Chromium/headless-shell binary & capabilities
-- \`herdr-pocket browser status\` — list live AI browser spaces, tabs, and network counts
-- \`herdr-pocket browser open <url> [--space <id>] [--label <name>] [--agent <key>] [--create-key <key>] [--new-space] [--profile-mode persistent|ephemeral]\`
-- \`herdr-pocket browser snapshot [--space <id>] [--page <p>] [--full-page] [--diff] [--subtree <@eN>]\`
-- \`herdr-pocket browser click|dblclick|hover <@eN|text=...|css> [--space <id>] [--page <p>]\`
-- \`herdr-pocket browser fill|type|select <target> <value>\`
-- \`herdr-pocket browser press <key> [target]\` (real CDP key events: Enter, Escape, ControlOrMeta+a, etc.)
-- \`herdr-pocket browser scroll [deltaY]\`
-- \`herdr-pocket browser wait --kind <url|selector|response|function|load|human|timeout> <value>\`
-- \`herdr-pocket browser verify [--url ...] [--title ...] [--selector ...] [--text ...]\`
-- \`herdr-pocket browser net list [--filter <url>] [--type XHR,Fetch]\`
-- \`herdr-pocket browser net body <requestId>\`
-- \`herdr-pocket browser net wait <url-pattern> [--timeout <ms>]\`
-- \`herdr-pocket browser net clear\`
-- \`herdr-pocket browser eval <js-expression>\`
-- \`herdr-pocket browser fetch <url> [--method POST] [--body ...]\`
-- \`herdr-pocket browser cdp <Method> [jsonParams]\`
-- \`herdr-pocket browser screenshot [absPath] [--full-page]\`
-- \`herdr-pocket browser tabs list|open|switch|close [page|url]\`
-- \`herdr-pocket browser handoff|takeover|popout|finish\`（\`resume\` 仅限用户在界面主动交还控制权）
-`;
+The script runs in the host daemon's Node.js, not in the page: \`window\` / \`document\` exist only inside \`page.evaluate()\`. It does not run in your shell's working directory and does not see your shell's environment, so write absolute paths and literal inputs into the script. The API is small and custom. It is not Playwright: there is no \`locator()\`, \`getByRole()\`, \`context()\`, \`expect()\` or \`route()\`. When the listed API does not cover something, use \`page.evaluate()\` or \`page.cdp()\`.
+
+Only pointer actions take \`{ label }\` (the caption shown next to the live agent cursor): \`click\`, \`dblclick\`, \`hover\`, \`dragAndDrop\`, \`mouse.click\`, \`mouse.move\`, \`mouse.wheel\`. Keep it 3-6 words.
+
+## Spaces, rounds and pages
+
+- One user goal = one TaskSpace across your replies. Print \`task.spaceId\` and reuse it; do not open a new space to escape a stuck page.
+- Every invocation is a new process: spaces, tabs and page labels persist, JavaScript variables do not.
+- A new space starts with page \`p1\`; navigate it with \`goto()\` instead of opening pages per URL.
+- \`task.page(label)\` only refers to an existing page. \`await task.newPage(url?)\` opens another one. \`await task.pages()\` lists managed pages, \`await task.tabs()\` lists every tab with \`label\`, \`targetId\`, \`url\`, \`active\`, \`openedBy\`.
+- \`await task.adopt(labelOrTargetId, { as? })\` returns a handle (optionally renaming the label); \`await task.release(label)\` hands a tab to the user without closing it (finish keeps it). Tabs with \`openedBy: "user"\` are the user's: never close them.
+- All times are milliseconds.
+
+## Page operations
+
+State: \`url()\`, \`title()\`, \`info()\` (includes an open JS \`dialog\`), \`snapshot()\`, \`screenshot()\`. Navigation and waits: \`goto()\`, \`reload()\`, \`goBack()\`, \`goForward()\`, \`waitForURL()\`, \`waitForSelector()\`, \`waitForLoadState()\`, \`waitForFunction()\`, \`waitForTimeout()\`, \`waitForResponse(urlPart)\`, \`waitForEvent()\`, \`waitForFileChooser()\`, \`waitForHuman()\`. Elements: \`click()\`, \`dblclick()\`, \`hover()\`, \`fill()\`, \`type()\`, \`press()\`, \`focus()\`, \`selectOption()\`, \`dragAndDrop()\`, \`setInputFiles()\`. Dialogs: \`acceptDialog(text?)\`, \`dismissDialog()\`. Pointer: \`mouse.click/move/down/up/wheel/drag\`. Keyboard: \`keyboard.press/down/up/type/insertText/paste\`. Code and protocol: \`evaluate(fn, arg)\`, \`fetch(url, opts)\`, \`cdp(method, params)\`, \`network.list/body/wait/clear\`, \`events()\`, \`console()\`, \`verify(expect)\`.
+
+Observe cheaply: a snapshot for structure and refs, a screenshot only for visual confirmation. If an action did not do what you expected, look at the page before retrying. Stop once the page shows the result.
+
+### Semantic pages: snapshot and selectors
+
+Take a snapshot before acting on an unfamiliar page. Plan several actions from one snapshot, run them in one script, wait for the final state, and print a fresh snapshot last so the next round can act on it directly.
+
+Targets:
+- snapshot refs \`@12\`, \`@e12\`, \`ref=12\`
+- \`text=Sign in\` (whitespace-normalised, case-insensitive substring) and \`text="Sign in"\` (exact)
+- \`loc=css:...\`, \`css=...\` or raw CSS (open shadow roots are searched)
+- \`loc=role:button[name='Save']\`, \`loc=role:link[name*="pricing"]\`, \`loc=href:/docs\`
+- \`xpath=//main//a\`
+- terminal \`:has-text("...")\`, \`:text-is("...")\`, and \`>> nth=N\` (\`-1\` = last)
+
+A target must match exactly one element; ambiguous matches fail and list candidates with ready-to-use \`>> nth=\` hints. Targets are scrolled into view automatically: do not pre-scroll. \`page.snapshot()\` covers the viewport and ends with \`[more content below the viewport: ...]\` when nodes were omitted; scroll or use \`{ scope: "full_page" }\` before concluding something is missing. \`{ scope: "subtree", root: "@12" }\` focuses one region; \`{ diff: true }\` prints only what changed.
+
+\`selectOption(target, "October")\` matches value or label; \`{ label }\`, \`{ value }\`, \`{ index }\` are explicit; pass an array for \`<select multiple>\`; \`null\` or \`[]\` clears.
+
+### Visual pages: screenshot, mouse and keyboard
+
+For canvas, maps, spreadsheets and rich editors without DOM semantics:
+
+\`\`\`js
+const shot = await page.screenshot();            // no path: a temp file, absolute path returned
+await page.mouse.move(420, 260, { label: "over the chart" });
+await page.mouse.wheel(0, 600, { label: "scroll the board" });   // wheels where the pointer is
+await page.mouse.down(); await page.mouse.move(520, 300); await page.mouse.up();
+await page.keyboard.down("Shift"); await page.keyboard.press("ArrowRight"); await page.keyboard.up("Shift");
+await page.keyboard.paste({ text: "hello", html: "<b>hello</b>" });
+console.log({ shot });
+\`\`\`
+
+\`screenshot({ path })\` only accepts absolute paths. Coordinates are CSS pixels; key names and \`+\` chords follow Playwright naming, \`ControlOrMeta\` is portable. \`keyboard.paste()\` never touches the user's clipboard: it dispatches a real \`paste\` event with text/plain (+ text/html) and falls back to inserting the text when the page ignores it. Validate one small edit before repeating it.
+
+## Action receipts, popups, dialogs and console
+
+Arm a wait before the action that triggers it:
+
+\`\`\`js
+const popupWait = page.waitForEvent("popup");
+await page.click('a[target="_blank"]');
+const p2 = await popupWait;
+await p2.waitForLoadState();
+\`\`\`
+
+Click / press receipts also carry \`popups: [{ label, targetId }]\`. A JS dialog shows up in \`page.info().dialog\` or via \`page.waitForEvent("dialog")\`; handle it with \`acceptDialog()\` / \`dismissDialog()\` before continuing. \`page.console()\` returns console messages and uncaught page errors (\`{ seq, kind, level, text }\`); pass \`{ since: seq }\` to read only new ones, or \`page.waitForEvent("console" | "pageerror")\`.
+
+## Files and requests
+
+\`\`\`js
+await page.setInputFiles("input[type=file]", ["/abs/report.pdf"]);
+
+const chooserWait = page.waitForFileChooser({ timeout: 10_000 });
+await page.click("text=Upload");
+const res = await (await chooserWait).setFiles("/abs/report.pdf");   // res.dialog if one appeared
+
+const dlWait = page.waitForEvent("download", { timeout: 30_000 });
+await page.click("text=Export CSV");
+const dl = await dlWait;
+console.log(dl.url(), dl.suggestedFilename());
+await dl.saveAs("/abs/out/report.csv");   // waits for completion, creates parent dirs
+\`\`\`
+
+\`download.path()\`, \`failure()\`, \`cancel()\`, \`delete()\` manage the round-local temp file, which is removed when the script ends: call \`saveAs()\` in the same script. \`page.fetch(url, { method, headers, body, timeout })\` runs in the page (its cookies, CORS applies) and returns \`{ ok, status, headers, body }\`; add \`saveAs: "/abs/file.bin"\` to write the raw bytes. Network capture is always on: \`page.waitForResponse("/api/items")\`, \`page.network.list({ filter })\`, \`page.network.body(requestId)\`.
+
+## Starting and ending a reply
+
+\`\`\`js
+const SPACE_ID = null; // or the id your last reply printed for this goal
+const all = await listTaskSpaces();
+const entry = SPACE_ID === null ? undefined : all.find((s) => s.id === SPACE_ID);
+const task = !entry ? await taskSpace("descriptive goal name")
+  : entry.ownership === "agentWorking" ? await taskSpace(SPACE_ID)
+  : null;
+if (!task) { console.log(\`space \${SPACE_ID} is with the user (\${entry.ownership}); ask them to hand it back\`); }
+else {
+  const page = (await task.pages())[0] ?? (await task.newPage());
+  console.log({ taskSpaceId: task.spaceId, page: page.label, tabs: await task.tabs() });
+}
+\`\`\`
+
+End each reply's browser work with one \`finish()\` in a separate last script, after earlier output showed the request is done: \`await (await taskSpace(ID)).finish({ keep: [] })\`. Keep pages (\`{ keep: ["p2"] }\`) only when the user should see or continue there; kept pages pass to the user. Do not operate pages after \`finish()\` in the same script, and do not call \`finish()\` when you stop for the user or an error.
+
+## User control
+
+Stop when the user takes over. Never guess credentials, solve CAPTCHAs or route around a stop. For a login without given credentials, 2FA, CAPTCHA or any manual step: \`await task.handOff("why")\`, end the round, tell the user what to do. Only the user can hand control back (the "交还 AI" button in the app); \`claimTaskSpace()\` / \`takeOverTaskSpace()\` refuse spaces the user controls. After they confirm:
+
+\`\`\`js
+const task = await taskSpace(7);                 // or: await task.waitForControl({ timeout: 60_000 }) to wait in place
+const page = task.userPage();                    // the tab the user was on
+console.log(await page.snapshot());
+\`\`\`
+
+## Recipes for common tasks
+
+1. 登录 / 2FA / CAPTCHA 人工接管与恢复: \`goto\` the login page → \`snapshot()\` shows \`Notice: [HANDOFF_RECOMMENDED]\` on password / OTP / CAPTCHA fields (fills there are refused) → \`task.handOff("请登录")\` → next reply after the user hands back: \`taskSpace(ID)\`, \`userPage()\`, \`snapshot()\`.
+2. 表单 / 下拉 / 上传 / 下载闭环: \`fill("@4", "...")\` → \`selectOption("select[name=plan]", { label: "Pro" })\` → \`setInputFiles\` or \`waitForFileChooser\` → arm \`waitForEvent("download")\` → click export → \`saveAs("/abs/...")\` → \`verify({ textIncludes: "Saved" })\`.
+3. 弹窗 / 多页签 / 实时网络抓包与接口校验: arm \`waitForEvent("popup")\` before the click; arm \`waitForResponse("/api/search")\` before the action; read \`res.status\` / \`res.json\`; \`page.network.list({ filter: "/api/" })\` for everything captured.
+4. Canvas / 富文本视觉操作: \`screenshot()\` → inspect the image → \`mouse.move/down/up\`, \`mouse.wheel\`, \`keyboard.down/up\`, \`keyboard.paste({ text, html })\` → \`screenshot()\` to confirm.
+5. Web 应用 QA 回归验收: per page \`goto\` → \`waitForLoadState()\` → \`snapshot({ diff: true })\` → \`page.console({ since })\` for new errors → \`network.list({ filter })\` for 4xx/5xx → \`verify({...})\`; report findings, keep the space for follow-up.
+6. 单命令快捷模式与跨电脑协同: one-shot CLI commands share the same spaces as scripts: \`herdr-pocket browser open <url>\`, \`snapshot\`, \`click "text=Next"\`, \`mouse wheel 0 600\`, \`keyboard press Enter\`, \`console\`, \`download "text=Export" --save-as /abs/x.csv\`, \`cookies status\`. Every space streams live to the desktop and phone apps, so the user can watch, take over, or import this computer's own login cookies in the desktop app (local trusted channel only).
+
+[herdr-pocket:browser:skill] end of guide`;

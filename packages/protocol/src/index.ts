@@ -1171,6 +1171,11 @@ export interface RpcMethods {
       url?: string;
       target?: string;
       value?: string;
+      /**
+       * Structured `select` choice (newer hosts): each entry matches by value, visible label or index;
+       * a bare string matches value or label. `[]` clears the selection. Older hosts ignore it and use `value`.
+       */
+      selectOptions?: Array<string | { value?: string; label?: string; index?: number }>;
       key?: string;
       deltaX?: number;
       deltaY?: number;
@@ -3935,6 +3940,28 @@ export interface DirectOffer {
 
 export const DIRECT_PATH = "/v1/direct";
 export const DIRECT_PING_PATH = "/v1/direct-ping";
+
+/**
+ * Loopback direct bootstrap (`~/.config/herdr-pocket/hostd-direct.json`, 0600): the desktop app on
+ * the SAME computer opens `ws://127.0.0.1:<port>${DIRECT_PATH}?local=1&device=<id>&nonce=<hex>&proof=<hex>`
+ * without asking the relay for a ticket. hostd accepts it only from a loopback TCP peer.
+ *
+ * - `nonce`: 16 random bytes, hex, single use.
+ * - `proof`: hex HMAC-SHA256(key = token bytes, msg = `${DIRECT_LOCAL_AUTH_LABEL}${nonce}`).
+ * - link key: HMAC-SHA256(key = token bytes, msg = `${DIRECT_LOCAL_KEY_LABEL}${nonce}`), 32 bytes.
+ * The token itself never travels on the socket.
+ */
+export interface DirectLocalBootstrapFile {
+  hostId: string;
+  port: number;
+  /** 32 random bytes, hex. */
+  token: string;
+  pid: number;
+  updatedAt: number;
+}
+export const DIRECT_LOCAL_BOOTSTRAP_FILE = "hostd-direct.json";
+export const DIRECT_LOCAL_AUTH_LABEL = "herdr-pocket/direct-local/v1/auth:";
+export const DIRECT_LOCAL_KEY_LABEL = "herdr-pocket/direct-local/v1/key:";
 
 /** Domestic China STUN servers (routed DIRECT by GeoSite/GeoIP rules under Clash/mihomo TUN). */
 export const WEBRTC_STUN_URLS_CN = [

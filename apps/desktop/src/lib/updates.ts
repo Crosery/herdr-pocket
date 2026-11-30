@@ -382,7 +382,26 @@ export function notifyReleaseAvailable(version: string | undefined): void {
   void checkForUpdate("push", clean);
 }
 
-export async function startUpdateDownload(): Promise<void> {
+/** Native updater answer when a download is already running (`updater.rs`). Not a failure. */
+export const UPDATE_ALREADY_DOWNLOADING_RE = /已有更新正在下载中/;
+
+let downloadInFlight: Promise<void> | null = null;
+
+/**
+ * Starts (or joins) the update download. Concurrent callers (auto check, re-check after a newer release,
+ * the user's button) share one run: v0.2.66 logged `download/stage failed: 已有更新正在下载中` 13 times
+ * because overlapping calls all passed the phase guard during the freshness probe.
+ */
+export function startUpdateDownload(): Promise<void> {
+  if (downloadInFlight) return downloadInFlight;
+  const run = runUpdateDownload().finally(() => {
+    if (downloadInFlight === run) downloadInFlight = null;
+  });
+  downloadInFlight = run;
+  return run;
+}
+
+async function runUpdateDownload(): Promise<void> {
   ensureProgressListener();
   const st = updateStore.get();
   let info = st.info;
@@ -509,6 +528,12 @@ export async function startUpdateDownload(): Promise<void> {
   } catch (e) {
     const msg = (e as Error).message || "下载或校验更新失败";
     if (msg === "SUPERSEDED_BY_NEWER_RELEASE") return;
+    if (UPDATE_ALREADY_DOWNLOADING_RE.test(msg)) {
+      // The native download started earlier is still running; its progress events keep the UI current.
+      logger.debug("update", "download already running natively; attached to its progress");
+      updateStore.set((cur) => (cur.installPhase === "error" ? cur : { ...cur, installPhase: "downloading", installError: null }));
+      return;
+    }
     logger.warn("update", `download/stage failed: ${msg}`);
     updateStore.set({
       installPhase: "error",

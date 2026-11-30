@@ -703,12 +703,16 @@ impl Controller {
         let started = hook_win::start(m, sink);
         match started {
             Ok(h) => {
+                #[cfg(target_os = "macos")]
+                let tap = Some(h.mode_name());
+                #[cfg(not(target_os = "macos"))]
+                let tap: Option<&str> = None;
                 self.hook = Some(h);
                 self.spec = Some(hotkey::Spec::Modifier(m));
                 logging::info(
                     "hotkey",
                     "modifier hotkey watching",
-                    json!({ "hotkey": hk, "kind": "modifier" }),
+                    json!({ "hotkey": hk, "kind": "modifier", "tap": tap }),
                 );
                 self.set_registration(Some("modifier"), true, None, warning, None);
             }

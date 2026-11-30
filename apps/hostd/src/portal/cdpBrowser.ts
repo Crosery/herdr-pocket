@@ -330,6 +330,31 @@ export interface CdpDialogState {
   url?: string;
 }
 
+/** One observed page-side event, kept in a small ring buffer for `page.events()` / `browser console`. */
+export interface CdpPageEvent {
+  seq: number;
+  at: number;
+  kind: "console" | "pageerror" | "dialog" | "popup";
+  level?: string;
+  text: string;
+  url?: string;
+}
+
+const PAGE_EVENT_LIMIT = 300;
+
+/** Formats a `Runtime.consoleAPICalled` argument list without evaluating anything in the page. */
+export function formatConsoleArgs(args: unknown): string {
+  if (!Array.isArray(args)) return "";
+  return args
+    .map((a) => {
+      const r = (a ?? {}) as { type?: string; value?: unknown; description?: string; unserializableValue?: string };
+      if (r.value !== undefined) return typeof r.value === "string" ? r.value : JSON.stringify(r.value);
+      return r.unserializableValue ?? r.description ?? r.type ?? "";
+    })
+    .join(" ")
+    .slice(0, 2000);
+}
+
 export class CdpSession {
   readonly portalId: string;
   readonly targetId: string;
@@ -362,6 +387,9 @@ export class CdpSession {
   private networkChangeListeners = new Set<() => void>();
   private activeDialog: CdpDialogState | null = null;
   private cursorOverlay: BrowserCursorOverlay | null = null;
+  private pageEvents: CdpPageEvent[] = [];
+  private pageEventSeq = 0;
+  private eventTaps = new Set<(method: string, params: any) => void>();
   viewportW = VIEWPORT_W;
   viewportH = VIEWPORT_H;
   url: string;
@@ -443,6 +471,47 @@ export class CdpSession {
 
   getLatestFrame(): PortalFramePayload | null {
     return this.latestFrame;
+  }
+
+  /** Subscribe to every CDP event of this page session (method, params). */
+  onCdpEvent(cb: (method: string, params: any) => void): () => void {
+    this.eventTaps.add(cb);
+    return () => this.eventTaps.delete(cb);
+  }
+
+  /** Page console messages, uncaught errors and dialogs seen on this page (oldest first). */
+  getPageEvents(opts?: { sinceSeq?: number; kinds?: CdpPageEvent["kind"][]; limit?: number }): CdpPageEvent[] {
+    let list = this.pageEvents;
+    if (opts?.sinceSeq !== undefined) list = list.filter((e) => e.seq > opts.sinceSeq!);
+    if (opts?.kinds?.length) list = list.filter((e) => opts.kinds!.includes(e.kind));
+    const limit = opts?.limit ?? 100;
+    return list.slice(-Math.max(1, limit));
+  }
+
+  clearPageEvents(): void {
+    this.pageEvents = [];
+  }
+
+  /** Records a popup this page opened (fed by the engine's popup adoption). */
+  notePopup(label: string, url: string): void {
+    this.pushPageEvent({ kind: "popup", text: label, url });
+  }
+
+  private pushPageEvent(e: Omit<CdpPageEvent, "seq" | "at">): void {
+    this.pageEvents.push({ ...e, seq: ++this.pageEventSeq, at: Date.now() });
+    if (this.pageEvents.length > PAGE_EVENT_LIMIT) this.pageEvents.splice(0, this.pageEvents.length - PAGE_EVENT_LIMIT);
+  }
+
+  private recordPageEvent(method: string, params: any): void {
+    if (method === "Runtime.consoleAPICalled") {
+      this.pushPageEvent({ kind: "console", level: String(params?.type ?? "log"), text: formatConsoleArgs(params?.args) });
+    } else if (method === "Runtime.exceptionThrown") {
+      const d = params?.exceptionDetails ?? {};
+      const text = String(d.exception?.description ?? d.text ?? "Uncaught exception").slice(0, 2000);
+      this.pushPageEvent({ kind: "pageerror", level: "error", text, ...(typeof d.url === "string" ? { url: d.url } : {}) });
+    } else if (method === "Page.javascriptDialogOpening") {
+      this.pushPageEvent({ kind: "dialog", level: String(params?.type ?? "alert"), text: String(params?.message ?? "") });
+    }
   }
 
   getDialog(): CdpDialogState | null {
@@ -644,6 +713,17 @@ export class CdpSession {
         if (msg.error) p.reject(new Error(msg.error.message || "CDP error"));
         else p.resolve(msg.result);
         return;
+      }
+
+      if (typeof msg.method === "string" && msg.method !== "Page.screencastFrame") {
+        this.recordPageEvent(msg.method, msg.params);
+        for (const tap of this.eventTaps) {
+          try {
+            tap(msg.method, msg.params);
+          } catch {
+            // a script-side listener must never break the session
+          }
+        }
       }
 
       if (msg.method === "Page.screencastFrame" && msg.params?.data) {
@@ -925,6 +1005,32 @@ export class CdpSession {
       modifiers,
       windowsVirtualKeyCode: def.windowsVirtualKeyCode,
       nativeVirtualKeyCode: def.windowsVirtualKeyCode,
+    });
+  }
+
+  /** Sends only the down or up half of a key chord (for `keyboard.down()` / `keyboard.up()`). */
+  async keyHalf(kind: "down" | "up", chord: string): Promise<void> {
+    const { def, modifiers } = parseCdpKeyChord(chord, []);
+    await this.cdp("Input.dispatchKeyEvent", {
+      type: kind === "up" ? "keyUp" : def.text ? "keyDown" : "rawKeyDown",
+      key: def.key,
+      code: def.code,
+      modifiers,
+      windowsVirtualKeyCode: def.windowsVirtualKeyCode,
+      nativeVirtualKeyCode: def.windowsVirtualKeyCode,
+      ...(kind === "down" && def.text ? { text: def.text, unmodifiedText: def.text } : {}),
+    });
+  }
+
+  /** Presses or releases a mouse button at a point without the matching other half (`mouse.down()` / `mouse.up()`). */
+  async mouseButton(kind: "down" | "up", x: number, y: number, button: "left" | "right" | "middle" = "left"): Promise<void> {
+    await this.cdp("Input.dispatchMouseEvent", {
+      type: kind === "down" ? "mousePressed" : "mouseReleased",
+      x,
+      y,
+      button,
+      buttons: kind === "down" ? (button === "left" ? 1 : button === "right" ? 2 : 4) : 0,
+      clickCount: 1,
     });
   }
 
@@ -1353,6 +1459,13 @@ export class CdpBrowserPool {
   private preferHeadlessShell: boolean;
   private browserProc: ChildProcess | null = null;
   private browserWs: WebSocket | null = null;
+  private browserEventTaps = new Set<(method: string, params: any) => void>();
+
+  /** Subscribe to browser-level CDP events (e.g. `Browser.downloadWillBegin`, `Browser.downloadProgress`). */
+  onBrowserEvent(cb: (method: string, params: any) => void): () => void {
+    this.browserEventTaps.add(cb);
+    return () => this.browserEventTaps.delete(cb);
+  }
   private browserHost: string | null = null;
   private browserBinPath: string | null = null;
   private browserPending = new Map<number, CdpPending>();
@@ -1614,6 +1727,15 @@ export class CdpBrowserPool {
           if (msg.error) p.reject(new Error(msg.error.message || "Browser CDP error"));
           else p.resolve(msg.result);
           return;
+        }
+        if (typeof msg.method === "string") {
+          for (const tap of this.browserEventTaps) {
+            try {
+              tap(msg.method, msg.params);
+            } catch {
+              // listeners must never break the shared browser channel
+            }
+          }
         }
         if (msg.method === "Target.targetCreated") {
           const ti = msg.params?.targetInfo;

@@ -476,6 +476,27 @@ fn install_panic_hook() {
     }));
 }
 
+/// Known-harmless dependency messages, matched by `target: message` prefix fragments.
+///
+/// tao logs `UCKeyTranslate was succesful but gave a string of 0 length.` at *error* level for every
+/// dead key / modifier-only key press on macOS. It is expected and made real errors hard to spot.
+const BENIGN_DEP_MESSAGES: &[(&str, &[&str])] = &[(
+    "tao::platform_impl::platform::event",
+    &["UCKeyTranslate", "gave a string of 0 length"],
+)];
+
+/// Keeps the line in the local log at `debug` (never relayed) when it is a known benign message.
+fn dep_level(level: Level, msg: &str) -> Level {
+    let benign = BENIGN_DEP_MESSAGES
+        .iter()
+        .any(|(target, needles)| msg.starts_with(target) && needles.iter().all(|n| msg.contains(n)));
+    if benign {
+        Level::Debug
+    } else {
+        level
+    }
+}
+
 /// Warnings and errors from Tauri, wry and other crates that use the `log` facade.
 struct DepLogger;
 
@@ -492,13 +513,8 @@ impl log::Log for DepLogger {
         } else {
             Level::Warn
         };
-        write(
-            level,
-            "native",
-            "dep",
-            &format!("{}: {}", record.target(), record.args()),
-            Value::Null,
-        );
+        let msg = format!("{}: {}", record.target(), record.args());
+        write(dep_level(level, &msg), "native", "dep", &msg, Value::Null);
     }
     fn flush(&self) {}
 }
@@ -579,6 +595,16 @@ mod tests {
         assert!(relay_worthy(Level::Debug, "pair"));
         assert!(!relay_worthy(Level::Warn, "dep"));
         assert!(relay_worthy(Level::Error, "dep"));
+    }
+
+    #[test]
+    fn benign_tao_keytranslate_is_debug_and_not_relayed() {
+        // Exact production line (tao wraps the function name in backticks).
+        let msg = "tao::platform_impl::platform::event: `UCKeyTranslate` was succesful but gave a string of 0 length.";
+        assert_eq!(dep_level(Level::Error, msg), Level::Debug);
+        assert!(!relay_worthy(dep_level(Level::Error, msg), "dep"));
+        assert_eq!(dep_level(Level::Error, "wry::webview: crashed"), Level::Error);
+        assert_eq!(dep_level(Level::Warn, "tao::platform_impl::platform::event: other"), Level::Warn);
     }
 
     #[test]

@@ -57,6 +57,31 @@ export function defaultVoiceAiDownloadLabel(
   return `灵巧声纹模型（约 ${mb} MB）`;
 }
 
+/**
+ * Field-by-field equality for two native voice AI snapshots. Two separate `voiceAiState()` reads
+ * of an unchanged runtime return distinct objects with identical content; treating those as
+ * "changed" is what let the settings view and the download store echo each other forever
+ * (React #185 right after "voice models ready").
+ */
+export function sameVoiceAiState(
+  a: VoiceAiState | null | undefined,
+  b: VoiceAiState | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]) as Set<keyof VoiceAiState>;
+  for (const k of keys) {
+    if (!Object.is(a[k], b[k])) return false;
+  }
+  return true;
+}
+
+/** Keep the current snapshot reference when the incoming one carries no new content. */
+export function pickVoiceAiState(cur: VoiceAiState | null, next: VoiceAiState | null): VoiceAiState | null {
+  if (!next) return cur;
+  return sameVoiceAiState(cur, next) ? cur : next;
+}
+
 function tierAlreadyReady(tier: VoiceAiDownloadTier, st: VoiceAiState): boolean {
   const baseReady = Boolean(st.dpdfReady && st.vadReady && st.ortReady);
   if (tier === "base") return baseReady;
@@ -140,7 +165,7 @@ export function createVoiceAiDownloadController(driver: VoiceAiDownloadDriver) {
             label: null,
             progress: 1,
             error: null,
-            lastState: fresh,
+            lastState: pickVoiceAiState(cur.lastState, fresh),
             // If this download was attached from a pre-existing native job (not started via startDownload),
             // fire the completion counter here so global notifications still trigger once.
             ...(trackedByCall
@@ -186,18 +211,22 @@ export function createVoiceAiDownloadController(driver: VoiceAiDownloadDriver) {
   }
 
   function syncFromState(st: VoiceAiState): void {
-    store.set((cur) => {
-      const isActive = st.downloading || (inFlight !== null && cur.downloading);
-      const cleanErr = isVoiceAiCancelMessage(st.dlError) ? null : (st.dlError ?? null);
-      return {
-        ...cur,
-        lastState: st,
-        downloading: isActive,
-        progress: isActive ? Math.max(cur.progress, st.progress || 0) : st.progress,
-        label: isActive ? (st.dlLabel ?? cur.label ?? "声纹模型") : null,
-        error: isActive ? null : (cleanErr ?? cur.error),
-      };
-    });
+    const cur = store.get();
+    const isActive = st.downloading || (inFlight !== null && cur.downloading);
+    const cleanErr = isVoiceAiCancelMessage(st.dlError) ? null : (st.dlError ?? null);
+    const next: VoiceAiDownloadState = {
+      ...cur,
+      // Keep the old reference when the content is identical, so subscribers do not see a change.
+      lastState: sameVoiceAiState(cur.lastState, st) ? cur.lastState : st,
+      downloading: isActive,
+      progress: isActive ? Math.max(cur.progress, st.progress || 0) : st.progress,
+      label: isActive ? (st.dlLabel ?? cur.label ?? "声纹模型") : null,
+      error: isActive ? null : (cleanErr ?? cur.error),
+    };
+    // Nothing changed: do not publish a fresh object (that alone re-rendered every subscriber).
+    const keys = Object.keys(next) as Array<keyof VoiceAiDownloadState>;
+    if (keys.every((k) => Object.is(next[k], cur[k]))) return;
+    store.set(next);
   }
 
   async function startDownload(
@@ -247,7 +276,7 @@ export function createVoiceAiDownloadController(driver: VoiceAiDownloadDriver) {
           label: null,
           progress: 1,
           error: null,
-          lastState: next,
+          lastState: pickVoiceAiState(cur.lastState, next),
           completedSeq: cur.completedSeq + 1,
           completedLabel: label,
         }));

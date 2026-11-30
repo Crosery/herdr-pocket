@@ -1,0 +1,293 @@
+/* 设置 › 外观 › 主题与主题商店. Design tokens only, so it reads in light, dark and every installed theme. */
+
+.ts-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin: 4px 0 18px;
+  min-width: 0;
+}
+
+.ts-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ts-search {
+  flex: 1 1 220px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--faint);
+}
+
+.ts-search .pk-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.ts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(208px, 1fr));
+  gap: 12px;
+}
+
+.ts-empty {
+  grid-column: 1 / -1;
+  padding: 18px 0;
+  text-align: center;
+  font-size: calc(12.5px * var(--ts, 1));
+}
+
+.ts-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--divider);
+  border-radius: var(--r-card, 14px);
+  background: var(--surface);
+  overflow: hidden;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.ts-card:hover {
+  border-color: var(--line-pink);
+}
+
+.ts-card.is-active {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 1px var(--primary);
+}
+
+/* Mini preview: sidebar strip + page with a card (ink lines, accent chip) and a primary button. */
+.ts-preview {
+  height: 84px;
+  display: flex;
+  background: var(--tp-page);
+  border-bottom: 1px solid var(--divider);
+}
+
+.ts-preview.is-empty {
+  background: var(--surface-2);
+}
+
+.ts-pv-side {
+  width: 26%;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 7px;
+  background: color-mix(in srgb, var(--tp-surface) 82%, var(--tp-ink) 6%);
+}
+
+.ts-pv-side i {
+  display: block;
+  height: 5px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--tp-ink) 22%, transparent);
+}
+
+.ts-pv-side i:first-child {
+  background: var(--tp-primary);
+}
+
+.ts-pv-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 9px 10px;
+  min-width: 0;
+}
+
+.ts-pv-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  background: var(--tp-surface);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--tp-ink) 14%, transparent);
+}
+
+.ts-pv-ink {
+  display: block;
+  height: 5px;
+  width: 80%;
+  border-radius: 3px;
+  background: var(--tp-ink);
+  opacity: 0.82;
+}
+
+.ts-pv-ink.short {
+  width: 52%;
+  opacity: 0.45;
+}
+
+.ts-pv-accent {
+  display: block;
+  height: 8px;
+  width: 38%;
+  border-radius: 4px;
+  background: var(--tp-accent);
+}
+
+.ts-pv-primary {
+  display: block;
+  align-self: flex-end;
+  height: 10px;
+  width: 34%;
+  border-radius: 5px;
+  background: var(--tp-primary);
+}
+
+.ts-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 11px 11px;
+  min-width: 0;
+}
+
+.ts-card-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-weight: 600;
+  color: var(--ink);
+  font-size: calc(13.5px * var(--ts, 1));
+}
+
+.ts-card-en {
+  font-weight: 400;
+  font-size: calc(11.5px * var(--ts, 1));
+}
+
+.ts-card-badges {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.ts-ver {
+  margin-left: auto;
+  font-size: calc(10.5px * var(--ts, 1));
+}
+
+.ts-card-desc {
+  font-size: calc(11.5px * var(--ts, 1));
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  min-height: calc(2 * 1.45em);
+}
+
+.ts-card-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.ts-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--divider);
+  border-radius: var(--r-card, 14px);
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.ts-section-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--ink);
+  font-size: calc(13px * var(--ts, 1));
+}
+
+.ts-source {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line-soft);
+  min-width: 0;
+}
+
+.ts-source-ic {
+  flex: none;
+  color: var(--faint);
+}
+
+.ts-source-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ts-source-name {
+  color: var(--ink);
+  font-size: calc(12.5px * var(--ts, 1));
+}
+
+.ts-source-url,
+.ts-source-status {
+  font-size: calc(11px * var(--ts, 1));
+}
+
+.ts-source-status {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.ts-source-status.is-error {
+  color: var(--blush-text);
+}
+
+.ts-add-source {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+
+.ts-add-source .pk-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.ts-dev {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ts-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: calc(11.5px * var(--ts, 1));
+  min-width: 0;
+}
+
+.ts-hint .mono {
+  min-width: 0;
+  color: var(--accent-text);
+}

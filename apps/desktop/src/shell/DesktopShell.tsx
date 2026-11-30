@@ -74,6 +74,8 @@ import { agentSpace, allAgents, liveStore, settingsStore, spacedTitle, updateSet
 import { terminalOwnsCtrlK } from "../lib/termKeys";
 import { getTerminalThemeSpec, resolveTerminalAppearance } from "../lib/terminalTheme";
 import { GROUP_RANK, lastChange, listGroup } from "./agentInfo";
+import { buildPaletteAgentEntries, PALETTE_TAB_GROUP } from "./paletteAgents";
+import { computeWorkspaceTopology, getAgentPlacement } from "./sidebarTopology";
 import { flushHostNow, pullHostDocNow, registerPendingSplitPlacement, syncHostNow, useHerdrDocSync } from "./herdrDocSync";
 import { ModifierChordHud } from "./ModifierChordHud";
 import { Palette, type PaletteItem } from "./Palette";
@@ -732,9 +734,29 @@ export function DesktopShell({
     if (!palette) return EMPTY_PALETTE_ITEMS;
     const list: PaletteItem[] = [];
     const allByAgentKey = allAgents(agentsMap);
+    // Agents first, as the left sidebar shows them: grouped 待处理 / 运行中 / 空闲 (…).
+    const byKey = new Map(allByAgentKey.map((x) => [x.key, x]));
+    const topology = computeWorkspaceTopology(paletteTabs, shellStore.get().active, (k) => byKey.get(k), spacesMap, agents);
+    for (const entry of buildPaletteAgentEntries(agents, devices, {
+      localHostId: localHostIdStore.get(),
+      pageNumberOf: (a) => getAgentPlacement(a, topology, spacesMap).pageNumber,
+    })) {
+      const key = entry.meta.agentKey;
+      list.push({
+        id: entry.id,
+        group: entry.group,
+        kind: "agent",
+        label: entry.meta.title,
+        terms: entry.terms,
+        agent: entry.meta,
+        run: () => openAgentTab(key),
+      });
+    }
     for (const t of paletteTabs) {
       const focusedContent = focusedLeafOfTab(t).content;
       const leaves = tabLeaves(t);
+      // A single-agent tab is already reachable through its Agent row above.
+      if (focusedContent.kind === "agent" && leaves.length <= 1 && byKey.has(focusedContent.agentKey)) continue;
       const a = focusedContent.kind === "agent" ? allByAgentKey.find((x) => x.key === focusedContent.agentKey) : undefined;
       const waitingInitialSync = !liveStore.get().hasSnapshot && (liveStore.get().link === "connecting" || liveStore.get().link === "idle");
       const baseLabel =
@@ -750,8 +772,9 @@ export function DesktopShell({
       const label = leaves.length > 1 ? `${baseLabel}（${leaves.length} 分屏）` : baseLabel;
       list.push({
         id: `tab:${t.id}`,
-        group: "标签",
-        label: `切到：${label}`,
+        group: PALETTE_TAB_GROUP,
+        kind: "tab",
+        label,
         hint:
           focusedContent.kind === "file" || focusedContent.kind === "diff"
             ? focusedContent.path
@@ -971,27 +994,16 @@ export function DesktopShell({
       { id: "shortcut-help", group: "应用", label: "快捷键指南与帮助", keys: ["Mod", "/"], icon: Keyboard, terms: "shortcut help keymap 快捷键", run: () => setHelpOpen(true) },
       { id: "jump-agent", group: "应用", label: "快速跳转到 Agent 或标签", keys: ["Mod", "O"], icon: Search, terms: "jump switch agent 跳转", run: () => setPalette("jump") },
       { id: "jump-urgent", group: "应用", label: "跳转到下一个需要你的 Agent", keys: ["Mod", "Shift", "U"], icon: Bell, terms: "urgent blocked waiting 阻塞 需要你", run: () => jumpUrgentAgent() },
-      { id: "agent-toggle-mode", group: "Agent", label: "切换当前 Agent 对话 / 终端视图", keys: ["Mod", "E"], icon: MessageSquare, terms: "chat terminal mode toggle 切换视图", run: () => toggleFocusedAgentMode() },
-      { id: "agent-focus-composer", group: "Agent", label: "聚焦对话输入框", keys: ["Mod", "L"], icon: MessageSquare, terms: "focus composer input 输入框", run: () => dispatchFocusedAgentAction("focusComposer") },
-      { id: "agent-model", group: "Agent", label: "切换当前 Agent 模型", keys: ["Mod", "Alt", "M"], icon: Bot, terms: "model switch 模型", run: () => dispatchFocusedAgentAction("openModelPicker") },
-      { id: "agent-thinking", group: "Agent", label: "调整思考强度", keys: ["Mod", "Alt", "T"], icon: Cpu, terms: "thinking effort 思考", run: () => dispatchFocusedAgentAction("openThinkingPicker") },
-      { id: "agent-usage", group: "Agent", label: "查看会话用量统计", keys: ["Mod", "Alt", "U"], icon: BarChart2, terms: "usage cost 费用 用量", run: () => dispatchFocusedAgentAction("openUsageCard") },
-      { id: "agent-interrupt", group: "Agent", label: "中断当前 Agent 回复", keys: ["Mod", "."], icon: OctagonX, terms: "stop interrupt cancel 停止 中断", run: () => dispatchFocusedAgentAction("interruptAgent") },
+      { id: "agent-toggle-mode", group: "Agent 操作", label: "切换当前 Agent 对话 / 终端视图", keys: ["Mod", "E"], icon: MessageSquare, terms: "chat terminal mode toggle 切换视图", run: () => toggleFocusedAgentMode() },
+      { id: "agent-focus-composer", group: "Agent 操作", label: "聚焦对话输入框", keys: ["Mod", "L"], icon: MessageSquare, terms: "focus composer input 输入框", run: () => dispatchFocusedAgentAction("focusComposer") },
+      { id: "agent-model", group: "Agent 操作", label: "切换当前 Agent 模型", keys: ["Mod", "Alt", "M"], icon: Bot, terms: "model switch 模型", run: () => dispatchFocusedAgentAction("openModelPicker") },
+      { id: "agent-thinking", group: "Agent 操作", label: "调整思考强度", keys: ["Mod", "Alt", "T"], icon: Cpu, terms: "thinking effort 思考", run: () => dispatchFocusedAgentAction("openThinkingPicker") },
+      { id: "agent-usage", group: "Agent 操作", label: "查看会话用量统计", keys: ["Mod", "Alt", "U"], icon: BarChart2, terms: "usage cost 费用 用量", run: () => dispatchFocusedAgentAction("openUsageCard") },
+      { id: "agent-interrupt", group: "Agent 操作", label: "中断当前 Agent 回复", keys: ["Mod", "."], icon: OctagonX, terms: "stop interrupt cancel 停止 中断", run: () => dispatchFocusedAgentAction("interruptAgent") },
       isH5Web()
         ? { id: "check-update", group: "应用", label: "刷新载入最新网页版", icon: RefreshCw, terms: "update upgrade reload 更新 版本 刷新", run: () => void refreshH5Bundle() }
         : { id: "check-update", group: "应用", label: "检查软件更新", icon: RefreshCw, terms: "update upgrade 更新 版本", run: () => void checkForUpdate("manual") },
     );
-    for (const a of [...agents].sort((x, y) => GROUP_RANK[listGroup(x, devices)] - GROUP_RANK[listGroup(y, devices)] || lastChange(y) - lastChange(x))) {
-      list.push({
-        id: `agent:${a.key}`,
-        group: "Agent",
-        label: spacedTitle(a),
-        hint: devices[a.deviceId]?.name,
-        terms: `${a.harness} ${a.cwd ?? ""}`,
-        icon: (({ size }: { size?: number }) => <VendorIcon harness={a.harness} isShell={a.isShell} size={size ?? 14} />) as PaletteItem["icon"],
-        run: () => openAgentTab(a.key),
-      });
-    }
     list.push(
       { id: "pair", group: "操作", label: "扫码连接手机", icon: QrCode, terms: "phone qr", run: onPairPhone },
       { id: "relay", group: "操作", label: "连接中转服务器", icon: Server, terms: "relay server", run: onConnectRelay },
@@ -1030,7 +1042,7 @@ export function DesktopShell({
     return list;
     // closeActive reads the store when it runs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agents, agentsMap, collapsed, devices, homePage, isDark, newAgent, onConnectRelay, onPairPhone, onReopenGuide, onToggleSidebar, palette, paletteTabs, spawnTerminalNow]);
+  }, [agents, agentsMap, collapsed, devices, homePage, isDark, newAgent, onConnectRelay, onPairPhone, onReopenGuide, onToggleSidebar, palette, paletteTabs, spacesMap, spawnTerminalNow]);
 
   function currentVisibleTabs() {
     const s = shellStore.get();

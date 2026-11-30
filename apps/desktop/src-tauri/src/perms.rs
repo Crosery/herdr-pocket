@@ -36,6 +36,10 @@ pub struct Status {
     pub input_monitoring: State,
     pub screen_recording: State,
     pub full_disk_access: State,
+    /// Whether a single-modifier wake hotkey (right Option, Fn, ...) can be watched right now.
+    /// macOS: Input Monitoring allows a listen-only event tap, and Accessibility alone allows a
+    /// pass-through (never modifying) active tap, so either grant is enough.
+    pub modifier_hotkey: State,
     /// macOS: what the fn (globe) key does: `none`, `inputSource`, `emoji` or `dictation`
     /// (absent when the system never stored a choice, and on other systems).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -367,23 +371,72 @@ mod win {
     }
 }
 
+/// How the macOS modifier-hotkey watcher may tap keyboard events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) enum TapMode {
+    /// `kCGEventTapOptionListenOnly`: authorized by Input Monitoring (`kTCCServiceListenEvent`).
+    ListenOnly,
+    /// `kCGEventTapOptionDefault` that always returns the event unchanged: authorized by
+    /// Accessibility (`kTCCServicePostEvent` / AX trust), no Input Monitoring needed.
+    PassThrough,
+}
+
+/// Tap modes to try, most restrictive first. Empty when neither permission is granted.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn tap_modes(listen_granted: bool, ax_trusted: bool) -> Vec<TapMode> {
+    let mut modes = Vec::with_capacity(2);
+    if listen_granted {
+        modes.push(TapMode::ListenOnly);
+    }
+    if ax_trusted {
+        modes.push(TapMode::PassThrough);
+    }
+    modes
+}
+
+/// Effective permission for a single-modifier wake hotkey: either grant is enough.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn modifier_hotkey_state(input_monitoring: State, accessibility: State) -> State {
+    if input_monitoring == State::Granted || accessibility == State::Granted {
+        State::Granted
+    } else {
+        input_monitoring
+    }
+}
+
+/// Cheap check for the modifier hotkey (no file-system probes): what [`Status::modifier_hotkey`] says.
+pub fn modifier_hotkey() -> State {
+    #[cfg(target_os = "macos")]
+    {
+        modifier_hotkey_state(mac::input_monitoring(), mac::accessibility())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        State::NotApplicable
+    }
+}
+
 pub fn status() -> Status {
     #[cfg(target_os = "macos")]
     {
+        let accessibility = mac::accessibility();
+        let input_monitoring = mac::input_monitoring();
         Status {
             platform: "macos",
             microphone: mac::microphone(),
-            accessibility: mac::accessibility(),
-            input_monitoring: mac::input_monitoring(),
+            accessibility,
+            input_monitoring,
             screen_recording: mac::screen_recording(),
             full_disk_access: mac::full_disk_access(),
+            modifier_hotkey: modifier_hotkey_state(input_monitoring, accessibility),
             fn_key_action: mac::fn_key_action(),
             app_bundle_path: current_app_bundle().map(|p| p.to_string_lossy().into_owned()),
             notes: vec![
                 "屏幕录制：跨端窗口回传与本机浮窗预览时需要。".into(),
-                "辅助功能：跨端远控时向本机注入真实鼠标与键盘操作时需要。".into(),
+                "辅助功能：跨端远控时向本机注入真实鼠标与键盘操作时需要；已开启时单键唤醒也可直接使用。".into(),
                 "麦克风：与小羊实时语音通话和录制声纹时需要。".into(),
-                "输入监控：只用一个修饰键（如右 Option、Fn）做小羊唤醒快捷键时需要。".into(),
+                "输入监控：只用一个修饰键（如右 Option、Fn）做小羊唤醒快捷键、且未开启「辅助功能」时需要。".into(),
             ],
         }
     }
@@ -396,6 +449,7 @@ pub fn status() -> Status {
             input_monitoring: State::NotApplicable,
             screen_recording: State::NotApplicable,
             full_disk_access: State::NotApplicable,
+            modifier_hotkey: State::NotApplicable,
             fn_key_action: None,
             app_bundle_path: None,
             notes: vec![
@@ -413,6 +467,7 @@ pub fn status() -> Status {
             input_monitoring: State::NotApplicable,
             screen_recording: State::NotApplicable,
             full_disk_access: State::NotApplicable,
+            modifier_hotkey: State::NotApplicable,
             fn_key_action: None,
             app_bundle_path: None,
             notes: vec!["Linux 版暂不支持全局小羊唤醒快捷键。".into()],
@@ -925,6 +980,7 @@ fn states_value(s: &Status) -> Value {
         "inputMonitoring": s.input_monitoring,
         "screenRecording": s.screen_recording,
         "fullDiskAccess": s.full_disk_access,
+        "modifierHotkey": s.modifier_hotkey,
         "fnKey": s.fn_key_action,
     })
 }
@@ -932,10 +988,56 @@ fn states_value(s: &Status) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{
-        app_bundle_from_exe, format_tccutil_error, mac_tcc_service, resolve_input_monitoring,
-        settings_url, State,
+        app_bundle_from_exe, format_tccutil_error, mac_tcc_service, modifier_hotkey_state,
+        resolve_input_monitoring, settings_url, tap_modes, State, TapMode,
     };
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn modifier_hotkey_is_ready_with_either_input_monitoring_or_accessibility() {
+        // The case seen after updates: Input Monitoring stuck at denied, Accessibility kept.
+        assert_eq!(
+            modifier_hotkey_state(State::Denied, State::Granted),
+            State::Granted
+        );
+        assert_eq!(
+            modifier_hotkey_state(State::Granted, State::Denied),
+            State::Granted
+        );
+        assert_eq!(
+            modifier_hotkey_state(State::Granted, State::Granted),
+            State::Granted
+        );
+        assert_eq!(
+            modifier_hotkey_state(State::Denied, State::Denied),
+            State::Denied
+        );
+        assert_eq!(
+            modifier_hotkey_state(State::NotDetermined, State::Denied),
+            State::NotDetermined
+        );
+    }
+
+    #[test]
+    fn tap_modes_prefer_listen_only_and_fall_back_to_accessibility_pass_through() {
+        assert_eq!(
+            tap_modes(true, true),
+            vec![TapMode::ListenOnly, TapMode::PassThrough]
+        );
+        assert_eq!(tap_modes(true, false), vec![TapMode::ListenOnly]);
+        assert_eq!(tap_modes(false, true), vec![TapMode::PassThrough]);
+        assert!(tap_modes(false, false).is_empty());
+    }
+
+    #[test]
+    fn status_serializes_modifier_hotkey_in_camel_case() {
+        let s = super::status();
+        let v = serde_json::to_value(&s).expect("status serializes");
+        assert!(v.get("modifierHotkey").is_some(), "{v}");
+        if cfg!(not(target_os = "macos")) {
+            assert_eq!(v["modifierHotkey"], "notApplicable");
+        }
+    }
 
     #[test]
     fn app_bundle_resolution_prefers_outermost_app_bundle() {

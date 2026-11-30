@@ -383,6 +383,7 @@ export function PocketModal({
   subtitle,
   width = 520,
   className = "",
+  overlayClassName = "",
   hideHeader = false,
   dataTour,
   children,
@@ -393,6 +394,8 @@ export function PocketModal({
   subtitle?: string;
   width?: number;
   className?: string;
+  /** Extra class on the backdrop, so layered modals can pin an explicit z-index pair. */
+  overlayClassName?: string;
   hideHeader?: boolean;
   dataTour?: string;
   children: ReactNode;
@@ -413,7 +416,7 @@ export function PocketModal({
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
-        <Dialog.Overlay className="pk-overlay" />
+        <Dialog.Overlay className={`pk-overlay${overlayClassName ? ` ${overlayClassName}` : ""}`} />
         <Dialog.Content
           className={`pk-dialog${className ? ` ${className}` : ""}`}
           style={{ maxWidth: width }}

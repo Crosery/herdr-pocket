@@ -394,6 +394,7 @@ export function getPortalWatcherSnapshotForTest(
 
 export function resetPortalClientStateForTest(): void {
   unsupportedHostVersions.clear();
+  closedPortals.clear();
   for (const w of hostPortalWatchers.values()) {
     if (w.disposeTimer !== undefined) {
       clearTimeout(w.disposeTimer);
@@ -724,6 +725,7 @@ export async function refreshHostPortals(
         }
       }
       for (const item of res.items) {
+        closedPortals.delete(closedKey(hostId, item.id));
         const prevItem = prev.itemsById[item.id];
         nextItems[item.id] = prevItem ? { ...item, updatedAt: prevItem.updatedAt } : item;
         if (nextOpenedAt[item.id] === undefined) {
@@ -833,12 +835,67 @@ export function capturePortalFrameOnce(
   return p;
 }
 
+// Closed portal windows ---------------------------------------------------------------------------
+//
+// When a portal window closes on the host, the viewer used to keep streaming mouse moves / acks into
+// it: the host logged `portal.input failed: 回传窗口不存在或已关闭` 15 times in 3 s. The first such
+// answer now marks the portal closed: later input is rejected locally (no RPC), the item leaves the UI
+// and the host's portal list is refreshed once. A portal id that reappears in a list is usable again.
+
+const PORTAL_CLOSED_RE = /回传窗口不存在或已关闭|portal (?:window )?(?:not found|closed)/i;
+const closedPortals = new Set<string>();
+
+export class PortalClosedError extends Error {
+  constructor() {
+    super("回传窗口不存在或已关闭");
+    this.name = "PortalClosedError";
+  }
+}
+
+export function isPortalClosedError(err: unknown): boolean {
+  if (err instanceof PortalClosedError) return true;
+  const msg = (err as { message?: string } | null)?.message ?? (typeof err === "string" ? err : "");
+  return PORTAL_CLOSED_RE.test(msg);
+}
+
+function closedKey(hostId: string, portalId: string): string {
+  return `${hostId}|${portalId}`;
+}
+
+export function isPortalMarkedClosed(hostId: string, portalId: string): boolean {
+  return closedPortals.has(closedKey(hostId, portalId));
+}
+
+/** Marks a portal closed after the host said so: drops it from the UI and refreshes the host list once. */
+export function markPortalClosed(hostId: string, portalId: string): void {
+  const key = closedKey(hostId, portalId);
+  if (closedPortals.has(key)) return;
+  closedPortals.add(key);
+  setState((prev) => {
+    if (!prev.itemsById[portalId]) return prev;
+    const itemsById = { ...prev.itemsById };
+    delete itemsById[portalId];
+    return { ...prev, itemsById };
+  });
+  void refreshHostPortals(hostId).catch(() => {});
+}
+
 export async function sendPortalInput(
   hostId: string,
   portalId: string,
   input: PortalInputAction,
 ): Promise<{ url?: string; title?: string; clipboardText?: string }> {
-  const res = await rpcCall(hostId, "portal.input", { portalId, input }, 10_000);
+  if (isPortalMarkedClosed(hostId, portalId)) throw new PortalClosedError();
+  let res: { url?: string; title?: string; clipboardText?: string };
+  try {
+    res = await rpcCall(hostId, "portal.input", { portalId, input }, 10_000);
+  } catch (err) {
+    if (isPortalClosedError(err)) {
+      markPortalClosed(hostId, portalId);
+      throw new PortalClosedError();
+    }
+    throw err;
+  }
   if (res.url || res.title) {
     setState((prev) => {
       const existing = prev.itemsById[portalId];
@@ -1025,7 +1082,13 @@ export function subscribePortalFrames(
       ackInFlight = true;
       lastAckedSeq = seq;
       void rpcCall(hostId, "portal.input", { portalId, input: { type: "ack", seq } }, 4000)
-        .catch(() => {})
+        .catch((err) => {
+          // The window is gone: stop acking instead of hammering the host every frame.
+          if (isPortalClosedError(err)) {
+            alive = false;
+            markPortalClosed(hostId, portalId);
+          }
+        })
         .finally(() => {
           ackInFlight = false;
           if (!alive || pendingAckSeq <= lastAckedSeq) return;

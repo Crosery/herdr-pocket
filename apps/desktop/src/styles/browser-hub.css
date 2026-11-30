@@ -4,19 +4,33 @@
  * Re-skinned 100% in Herdr Pocket's warm pink Light + Dark design tokens.
  */
 
-.pk-overlay:has(+ .bhub-dialog) {
-  z-index: 140;
+/*
+ * Explicit layer pairs (never rely on sibling selectors such as `:has(+ …)`,
+ * which WebKit can fail to match for Radix portal mounts / focus guards):
+ *   .bhub-overlay      150  <  .bhub-dialog      160
+ *   .bhub-sub-overlay  170  <  .bhub-sub-dialog  180   (nested create / delete modals)
+ */
+.pk-overlay.bhub-overlay {
+  z-index: 150;
   background: color-mix(in srgb, var(--page) 56%, rgba(28, 18, 38, 0.36));
   backdrop-filter: blur(6px);
   -webkit-backdrop-filter: blur(6px);
 }
 
-:root[data-theme="dark"] .pk-overlay:has(+ .bhub-dialog) {
+:root[data-theme="dark"] .pk-overlay.bhub-overlay {
   background: color-mix(in srgb, var(--page) 52%, rgba(8, 6, 14, 0.56));
 }
 
+.pk-overlay.bhub-sub-overlay {
+  z-index: 170;
+}
+
+.pk-dialog.bhub-sub-dialog {
+  z-index: 180;
+}
+
 .pk-dialog.bhub-dialog {
-  z-index: 145;
+  z-index: 160;
   top: calc(50% + (var(--safe-top, 0px) - var(--safe-bottom, 0px)) / 2);
   left: 50%;
   transform: translate(-50%, -50%);
@@ -32,7 +46,10 @@
   border: 1px solid var(--line-pink);
   box-shadow: var(--shadow-lg);
   color: var(--ink);
-  animation: bhubDialogIn 160ms var(--ease-out) both;
+  opacity: 1;
+  /* Transform-only entry: if WKWebView skips or interrupts the animation the
+     dialog is still fully opaque (no `backwards`/`both` fill on opacity: 0). */
+  animation: bhubDialogIn 160ms var(--ease-out);
 }
 
 .bhub-shell {
@@ -46,11 +63,9 @@
 
 @keyframes bhubDialogIn {
   from {
-    opacity: 0;
     transform: translate(-50%, calc(-50% + 8px)) scale(0.985);
   }
   to {
-    opacity: 1;
     transform: translate(-50%, -50%) scale(1);
   }
 }

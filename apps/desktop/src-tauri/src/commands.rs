@@ -223,11 +223,15 @@ pub async fn permission_open_settings(
     Ok(())
 }
 
+/// Async: a sync command runs on the main thread, and `/usr/bin/open -R` must not hold it.
 #[tauri::command]
-pub fn permission_reveal_app_bundle() -> Result<String, String> {
-    perms::reveal_app_bundle()
+pub async fn permission_reveal_app_bundle() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(perms::reveal_app_bundle)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
+/// Sync on purpose: AppKit drag sessions must start on the main thread, inside the mouse event.
 #[tauri::command]
 pub fn permission_drag_app_bundle(app: AppHandle) -> Result<bool, String> {
     perms::start_app_bundle_drag(&app)
@@ -2610,9 +2614,70 @@ pub async fn open_direct_tunnel(
         .map_err(|_| "direct tunnel worker aborted".to_string())?
 }
 
+/// What the desktop needs to open a loopback direct link to this computer's hostd without the relay.
+/// The token never leaves this process except back to our own webview; it is never logged.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDirectBootstrap {
+    host_id: String,
+    port: u16,
+    token: String,
+}
+
+/// Parses `hostd-direct.json` (`{ hostId, port, token, pid, updatedAt }`, written 0600 by hostd).
+/// Rejects anything malformed: a 64-hex-char token, a non-zero port and a sane host id are required.
+pub(crate) fn parse_local_direct_bootstrap(raw: &str) -> Option<LocalDirectBootstrap> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let host_id = v.get("hostId").and_then(Value::as_str)?.trim().to_string();
+    if host_id.is_empty()
+        || host_id.len() > 128
+        || !host_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+    {
+        return None;
+    }
+    let port = v.get("port").and_then(Value::as_u64)?;
+    if port == 0 || port > u64::from(u16::MAX) {
+        return None;
+    }
+    let token = v.get("token").and_then(Value::as_str)?.to_string();
+    if token.len() != 64 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(LocalDirectBootstrap {
+        host_id,
+        port: port as u16,
+        token,
+    })
+}
+
+pub(crate) fn read_local_direct_bootstrap(dir: &Path) -> Option<LocalDirectBootstrap> {
+    let path = dir.join("hostd-direct.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Only trust a file other users cannot have written or read (same model as hostd-browser.json).
+        let meta = fs::metadata(&path).ok()?;
+        if meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+            return None;
+        }
+    }
+    let raw = fs::read_to_string(&path).ok()?;
+    parse_local_direct_bootstrap(&raw)
+}
+
+/// Reads `~/.config/herdr-pocket/hostd-direct.json` so the webview can dial `127.0.0.1` directly.
+#[tauri::command]
+pub fn local_direct_bootstrap() -> Option<LocalDirectBootstrap> {
+    let dir = crate::hostd_config_dir()?;
+    read_local_direct_bootstrap(&dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
+        parse_local_direct_bootstrap, read_local_direct_bootstrap,
         is_sums_url, issue_local_preview_url, open_direct_tunnel_blocking,
         process_pcm_bytes_with_processor, query_os_modifiers, read_local_file_sync,
         resolve_safe_local_file, resolve_safe_local_reveal_target,
@@ -2808,6 +2873,7 @@ mod tests {
 
     #[test]
     fn voice_call_dsp_process_handles_multiples_and_remainders_cleanly() {
+        let _ort = crate::voice_ai::ReleaseOrtModelsOnDrop;
         let empty = process_pcm_bytes_with_processor(None, &[]);
         assert!(empty.pcm_base64.is_empty());
         assert_eq!(empty.level, 0.0);
@@ -2933,5 +2999,55 @@ mod tests {
             cli.read_exact(&mut got).unwrap();
             assert_eq!(&got, payload);
         }
+    }
+
+    #[test]
+    fn local_direct_bootstrap_parses_valid_file_and_rejects_malformed() {
+        let token = "a".repeat(64);
+        let ok = format!(
+            r#"{{"hostId":"host-1","port":7421,"token":"{token}","pid":42,"updatedAt":1}}"#
+        );
+        let b = parse_local_direct_bootstrap(&ok).expect("valid bootstrap");
+        assert_eq!(b.port, 7421);
+        assert_eq!(b.host_id, "host-1");
+        let json = serde_json::to_value(&b).unwrap();
+        assert_eq!(json["hostId"], "host-1");
+        assert_eq!(json["token"], token.as_str());
+        assert!(json.get("pid").is_none());
+
+        assert!(parse_local_direct_bootstrap("not json").is_none());
+        assert!(parse_local_direct_bootstrap(&ok.replace("7421", "0")).is_none());
+        assert!(parse_local_direct_bootstrap(&ok.replace("7421", "70000")).is_none());
+        assert!(parse_local_direct_bootstrap(&ok.replace(&token, "short")).is_none());
+        assert!(parse_local_direct_bootstrap(&ok.replace(&token, &"z".repeat(64))).is_none());
+        assert!(parse_local_direct_bootstrap(&ok.replace("host-1", "bad host/../x")).is_none());
+        assert!(parse_local_direct_bootstrap(&ok.replace("host-1", "")).is_none());
+    }
+
+    #[test]
+    fn local_direct_bootstrap_reads_only_private_files() {
+        let dir = std::env::temp_dir().join(format!("hp-direct-boot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(read_local_direct_bootstrap(&dir).is_none());
+        let path = dir.join("hostd-direct.json");
+        let body = format!(
+            r#"{{"hostId":"h","port":7421,"token":"{}","pid":1,"updatedAt":1}}"#,
+            "0f".repeat(32)
+        );
+        std::fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                read_local_direct_bootstrap(&dir).is_none(),
+                "group/world-readable bootstrap must be ignored"
+            );
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let b = read_local_direct_bootstrap(&dir).expect("0600 bootstrap readable");
+        assert_eq!(b.port, 7421);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

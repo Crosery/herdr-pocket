@@ -1,5 +1,7 @@
 import {
   DIRECT_FROM_PHONE,
+  DIRECT_LOCAL_AUTH_LABEL,
+  DIRECT_LOCAL_KEY_LABEL,
   DIRECT_PATH,
   DirectCipher,
   WEBRTC_BIN_CHUNK_BYTES,
@@ -21,7 +23,7 @@ import {
   type WebRtcAnswerResult,
   type WebRtcOfferParams,
 } from "@herdr-pocket/protocol";
-import { native } from "./native";
+import { native, type LocalDirectBootstrap } from "./native";
 import { logger } from "./log";
 
 export type DirectLinkKind = "local" | "lan-p2p" | "vpn-p2p" | "webrtc-p2p";
@@ -314,6 +316,47 @@ async function waitDcBufferedBelow(dc: RTCDataChannel, threshold: number): Promi
   });
 }
 
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (const b of bytes) out += b.toString(16).padStart(2, "0");
+  return out;
+}
+
+function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+export interface LocalDirectAuth {
+  nonce: string;
+  proof: string;
+  key: Uint8Array;
+}
+
+/**
+ * Derives the loopback handshake (see `DIRECT_LOCAL_*` in the protocol): a fresh nonce, the HMAC
+ * proof sent instead of the token, and the link key. `null` when WebCrypto is unavailable.
+ */
+export async function deriveLocalDirectAuth(tokenHex: string, nonceHex?: string): Promise<LocalDirectAuth | null> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle || !/^[0-9a-f]{64}$/i.test(tokenHex)) return null;
+  const nonce =
+    nonceHex ?? bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16)));
+  const hmacKey = await subtle.importKey("raw", hexToBytes(tokenHex.toLowerCase()), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const enc = new TextEncoder();
+  const [proof, key] = await Promise.all([
+    subtle.sign("HMAC", hmacKey, enc.encode(`${DIRECT_LOCAL_AUTH_LABEL}${nonce}`)),
+    subtle.sign("HMAC", hmacKey, enc.encode(`${DIRECT_LOCAL_KEY_LABEL}${nonce}`)),
+  ]);
+  return { nonce, proof: bytesToHex(new Uint8Array(proof)), key: new Uint8Array(key) };
+}
+
+/** Query string of a loopback bootstrap dial (never contains the token itself). */
+export function localDirectQuery(deviceId: string, auth: LocalDirectAuth): string {
+  return `local=1&device=${encodeURIComponent(deviceId)}&nonce=${auth.nonce}&proof=${auth.proof}`;
+}
+
 type WsDialWinner = { kind: "ws"; ws: WebSocket; cipher: DirectCipher; addr: string; port: number; displayAddr: string };
 type WebRtcDialWinner = { kind: "webrtc"; pc: RTCPeerConnection; dc: RTCDataChannel; portalDc: RTCDataChannel; peerId: string };
 type DialWinner = WsDialWinner | WebRtcDialWinner;
@@ -325,13 +368,14 @@ function dialCandidate(
   key: Uint8Array,
   timeoutMs: number,
   displayAddr = addr,
+  authQuery?: string,
 ): Promise<WsDialWinner> {
   return new Promise((resolve, reject) => {
     let settled = false;
     let ws: WebSocket;
     const cipher = new DirectCipher(jsChaCha20Poly1305, key, DIRECT_FROM_PHONE);
     const host = addr.includes(":") ? `[${addr}]` : addr;
-    const url = `ws://${host}:${port}${DIRECT_PATH}?ticket=${encodeURIComponent(ticket)}`;
+    const url = `ws://${host}:${port}${DIRECT_PATH}?${authQuery ?? `ticket=${encodeURIComponent(ticket)}`}`;
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
@@ -873,6 +917,31 @@ export class DirectLink {
     } else {
       this.close();
     }
+  }
+
+  /**
+   * Opens a `127.0.0.1` link to this computer's own hostd from the 0600 bootstrap file: no relay,
+   * no ticket. Throws `DirectError("offline")` when the daemon does not answer.
+   */
+  static async openLocal(
+    to: string,
+    bootstrap: LocalDirectBootstrap,
+    deviceId: string,
+    handlers: DirectHandlers,
+  ): Promise<DirectLink> {
+    if (bootstrap.hostId !== to) throw new DirectError("offline", "本机直连引导不属于这台电脑");
+    const auth = await deriveLocalDirectAuth(bootstrap.token);
+    if (!auth) throw new DirectError("unsupported", "本机直连需要 WebCrypto");
+    const win = await dialCandidate(
+      "127.0.0.1",
+      bootstrap.port,
+      "",
+      auth.key,
+      DIAL_LOCAL_MS,
+      "127.0.0.1",
+      localDirectQuery(deviceId, auth),
+    );
+    return new DirectLink(to, win, handlers);
   }
 
   static async open(
@@ -1595,3 +1664,45 @@ export class DirectLink {
     this.handlers.onClose(this);
   }
 }
+
+/**
+ * Log level for a failed direct-link attempt. The same unreachable LAN / Tailscale candidate used to log
+ * `direct attempt #1..#33 failed: native tunnel unavailable` at `warn` every backoff tick. Warn once for a
+ * new failure (first attempt, or the error text changed); identical repeats are `debug`.
+ */
+export function directFailureLogLevel(fails: number, errMsg: string, prevErr: string | null): "warn" | "debug" {
+  if (fails <= 1) return "warn";
+  const norm = (m: string | null) => (m ?? "").replace(/\d+(?:\.\d+)?\s*ms\b/g, "").trim();
+  return norm(errMsg) === norm(prevErr) ? "debug" : "warn";
+}
+
+export interface RpcRouteInput {
+  linkOpen: boolean;
+  relayReady: boolean;
+  /** `direct.offer` / `webrtc.offer` must go through the relay (they set the link up). */
+  signalingMethod: boolean;
+  /** Bulk upload on WebRTC, congested or degraded link: prefer the relay when it is there. */
+  preferRelay: boolean;
+}
+
+/**
+ * Where an RPC goes. An open direct link (above all the `127.0.0.1` loopback one) carries calls
+ * even while the public relay is reconnecting; the relay is only preferred when it is actually up.
+ */
+export function chooseRpcRoute(i: RpcRouteInput): "direct" | "relay" {
+  if (!i.linkOpen) return "relay";
+  if (i.signalingMethod) return "relay";
+  if (i.preferRelay && i.relayReady) return "relay";
+  return "direct";
+}
+
+/**
+ * Whether a "host offline" from the relay should tear the direct link down. A loopback link to this
+ * computer proves the host is alive on its own (it has its own ping/pong), so a relay-side flap of
+ * hostd's socket must not kill it.
+ */
+export function shouldCloseDirectOnRelayHostOffline(link: { open: boolean; linkKind: DirectLinkKind } | null | undefined): boolean {
+  if (!link) return false;
+  return !(link.open && link.linkKind === "local");
+}
+

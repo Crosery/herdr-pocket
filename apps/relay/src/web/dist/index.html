@@ -25,14 +25,31 @@
         var raw = localStorage.getItem("herdr-pocket-client-prefs-v1");
         var saved = raw ? JSON.parse(raw).theme : localStorage.getItem("herdr-pocket-client-theme");
         var dark = saved === "dark" || (saved !== "light" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
-        document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+        var mode = dark ? "dark" : "light";
         var meta = document.getElementById("pocket-theme-color");
         if (meta) meta.setAttribute("content", dark ? "#1E1A26" : "#FBF4FC");
+        // Installed theme (Settings > Appearance > Theme): paint its tokens before the first frame.
+        var boot = JSON.parse(localStorage.getItem("herdr-pocket-theme-boot-v1") || "null");
+        if (boot && typeof boot.id === "string") {
+          var vars = boot[mode] || boot[boot.defaultMode === "dark" ? "dark" : "light"];
+          if (vars && !boot[mode]) mode = boot.defaultMode === "dark" ? "dark" : "light";
+          if (vars) {
+            for (var k in vars) {
+              var v = vars[k];
+              if (/^[a-z0-9-]{1,32}$/.test(k) && typeof v === "string" && v.length <= 600 && !/[;{}<>\\]|url\s*\(|@import|expression\s*\(|javascript:|data:/i.test(v)) {
+                document.documentElement.style.setProperty("--" + k, v);
+              }
+            }
+            document.documentElement.setAttribute("data-pocket-theme", boot.id);
+            if (meta && typeof vars.page === "string" && /^#[0-9a-fA-F]{6}$/.test(vars.page)) meta.setAttribute("content", vars.page);
+          }
+        }
+        document.documentElement.setAttribute("data-theme", mode);
       } catch (e) {}
     })();
   </script>
-  <script type="module" crossorigin src="./assets/index-DsxeoQ5f.js"></script>
-  <link rel="stylesheet" crossorigin href="./assets/index-xugYdT9g.css">
+  <script type="module" crossorigin src="./assets/index-Cd2pWdip.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-Cd9EvBCt.css">
 </head>
 <body>
   <div id="root"></div>

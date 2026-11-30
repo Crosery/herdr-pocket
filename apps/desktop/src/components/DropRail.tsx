@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, FileText, Folder, Image as ImageIcon, Play, X } from "lucide-react";
-import { overlayStore } from "../components/PocketUI";
+import { PocketLightbox, type LightboxItem } from "./PocketLightbox";
 import { PocketAudioPlayer, PocketVideoPlayer } from "./PocketMediaPlayer";
 import {
   KIND_TEXT_ZH,
@@ -45,30 +44,12 @@ function useOverflowControls(count: number) {
   return { ref, ...edges, sync, page };
 }
 
-function DropLightbox({ item, onClose }: { item: StagedAttachment; onClose: () => void }) {
-  const closeRef = useRef<HTMLButtonElement>(null);
+/** In-page preview for non-image attachments (video, audio, PDF, text) inside `PocketLightbox`. */
+function DropPreviewContent({ item }: { item: StagedAttachment }) {
   const [textState, setTextState] = useState<{ status: "loading" | "ready" | "binary"; text: string }>({
     status: "loading",
     text: "",
   });
-
-  useEffect(() => {
-    overlayStore.set((p) => ({ open: p.open + 1 }));
-    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    closeRef.current?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
-      prev?.focus();
-    };
-  }, [onClose]);
 
   useEffect(() => {
     if (item.kind !== "text" || !item.file) return;
@@ -90,51 +71,48 @@ function DropLightbox({ item, onClose }: { item: StagedAttachment; onClose: () =
     };
   }, [item]);
 
-  const size = formatDropBytes(item.size);
-  const stage = (() => {
-    if (item.kind === "image" && item.previewUrl) {
-      return <img className="hp-drop-stage-img" src={item.previewUrl} alt={item.name} />;
-    }
-    if (item.kind === "video" && item.previewUrl) {
-      return (
-        <div className="hp-drop-stage-video" style={{ width: "min(960px, 90vw)", height: "min(72vh, 640px)", borderRadius: 12, overflow: "hidden" }}>
-          <PocketVideoPlayer src={item.previewUrl} title={item.name} autoPlay />
-        </div>
-      );
-    }
-    if (item.kind === "audio" && item.previewUrl) {
-      return <PocketAudioPlayer src={item.previewUrl} title={item.name} autoPlay />;
-    }
-    if (item.kind === "pdf" && item.previewUrl) {
-      return <iframe className="hp-drop-stage-frame" src={item.previewUrl} title={item.name} />;
-    }
-    if (item.kind === "text") {
-      if (textState.status === "loading") return <div className="hp-drop-stage-empty">正在读取文本…</div>;
-      if (textState.status === "binary") return <div className="hp-drop-stage-empty">这个文件包含二进制内容，发送后会直接交给 Agent 读取。</div>;
-      return (
-        <pre className="hp-drop-stage-text">
-          {textState.text}
-          {item.size > TEXT_PREVIEW_BYTES ? `\n\n…（预览仅显示前 64 KB，发送后会完整读取）` : ""}
-        </pre>
-      );
-    }
-    return <div className="hp-drop-stage-empty">这类文件暂不支持页面内直接预览，发送后会交给 Agent 读取。</div>;
-  })();
-
-  return createPortal(
-    <div className="hp-drop-lightbox" role="dialog" aria-modal="true" aria-label={item.name}>
-      <div className="hp-drop-mask" aria-hidden="true" onMouseDown={onClose} />
-      <div className="hp-drop-head">
-        <span className="hp-drop-head-name">{item.name}</span>
-        {size ? <span className="hp-drop-head-meta num">{size}</span> : null}
-        <button ref={closeRef} type="button" className="hp-drop-head-close" aria-label="关闭预览" onClick={onClose}>
-          <X size={15} />
-        </button>
+  if (item.kind === "video" && item.previewUrl) {
+    return (
+      <div className="hp-drop-stage-video" style={{ width: "min(960px, 100%)", height: "min(72vh, 640px)", borderRadius: 12, overflow: "hidden" }}>
+        <PocketVideoPlayer src={item.previewUrl} title={item.name} autoPlay />
       </div>
-      <div className="hp-drop-stage">{stage}</div>
-    </div>,
-    document.body,
-  );
+    );
+  }
+  if (item.kind === "audio" && item.previewUrl) {
+    return <PocketAudioPlayer src={item.previewUrl} title={item.name} autoPlay />;
+  }
+  if (item.kind === "pdf" && item.previewUrl) {
+    return <iframe className="hp-drop-stage-frame" src={item.previewUrl} title={item.name} />;
+  }
+  if (item.kind === "text") {
+    if (textState.status === "loading") return <div className="hp-drop-stage-empty">正在读取文本…</div>;
+    if (textState.status === "binary") return <div className="hp-drop-stage-empty">这个文件包含二进制内容，发送后会直接交给 Agent 读取。</div>;
+    return (
+      <pre className="hp-drop-stage-text">
+        {textState.text}
+        {item.size > TEXT_PREVIEW_BYTES ? `\n\n…（预览仅显示前 64 KB，发送后会完整读取）` : ""}
+      </pre>
+    );
+  }
+  return <div className="hp-drop-stage-empty">这类文件暂不支持页面内直接预览，发送后会交给 Agent 读取。</div>;
+}
+
+/** True when clicking the attachment opens the in-page lightbox (not a host file tab). */
+export function previewsInLightbox(item: StagedAttachment, canOpenHostFile: boolean): boolean {
+  if (item.hostRef && !item.isDir && canOpenHostFile) return false;
+  return Boolean(item.file);
+}
+
+function toLightboxItem(item: StagedAttachment): LightboxItem {
+  const isImage = item.kind === "image" && Boolean(item.previewUrl);
+  return {
+    id: item.id,
+    name: item.name,
+    sizeLabel: formatDropBytes(item.size) || undefined,
+    imageSrc: isImage ? item.previewUrl : undefined,
+    icon: isImage ? undefined : <FileText size={14} />,
+    content: isImage ? undefined : <DropPreviewContent key={item.id} item={item} />,
+  };
 }
 
 /**
@@ -153,11 +131,17 @@ export function DropRail({
 }) {
   const [openId, setOpenId] = useState<string | null>(null);
   const overflow = useOverflowControls(items.length);
-  const previewed = items.find((i) => i.id === openId) ?? null;
+  const canOpenHostFile = Boolean(onOpenFile);
+  const viewable = useMemo(
+    () => items.filter((i) => previewsInLightbox(i, canOpenHostFile)),
+    [items, canOpenHostFile],
+  );
+  const lightboxItems = useMemo(() => viewable.map(toLightboxItem), [viewable]);
+  const openIndex = openId ? viewable.findIndex((i) => i.id === openId) : -1;
 
   useEffect(() => {
-    if (openId && !previewed) setOpenId(null);
-  }, [openId, previewed]);
+    if (openId && openIndex < 0) setOpenId(null);
+  }, [openId, openIndex]);
 
   if (!items.length) return null;
 
@@ -205,7 +189,8 @@ export function DropRail({
                   )}
                   {placeholderNo ? (
                     <span className="hp-drop-index num" aria-hidden="true">
-                      图片 #{placeholderNo}
+                      图片 <span className="hp-drop-index-hash">#</span>
+                      {placeholderNo}
                     </span>
                   ) : null}
                   {item.kind === "video" ? (
@@ -280,7 +265,14 @@ export function DropRail({
           <ChevronRight size={14} />
         </button>
       ) : null}
-      {previewed ? <DropLightbox item={previewed} onClose={() => setOpenId(null)} /> : null}
+      {openIndex >= 0 ? (
+        <PocketLightbox
+          items={lightboxItems}
+          index={openIndex}
+          onIndexChange={(next) => setOpenId(viewable[next]?.id ?? null)}
+          onClose={() => setOpenId(null)}
+        />
+      ) : null}
     </div>
   );
 }

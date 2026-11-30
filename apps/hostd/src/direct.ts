@@ -7,12 +7,29 @@
  * minute. Every frame is sealed with that key (ChaCha20-Poly1305, counted nonces), so the network
  * between them sees neither content nor anything it could replay. A request without a live ticket is
  * refused before the WebSocket opens.
+ *
+ * The desktop app on THIS computer has a second, relay-free way in: hostd writes a random 32-byte
+ * token to `hostd-direct.json` (0600, same model as `hostd-browser.json`) and accepts an HMAC proof
+ * of it, with a fresh single-use nonce, only from a loopback TCP peer. A public relay flap then never
+ * stops the desktop from reaching its own computer.
  */
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { networkInterfaces } from "node:os";
+import { dirname } from "node:path";
 import type { Duplex } from "node:stream";
-import { DIRECT_FROM_HOST, DIRECT_PATH, DIRECT_PING_PATH, DirectCipher, type DirectAead, type DirectOffer } from "@herdr-pocket/protocol";
+import {
+  DIRECT_FROM_HOST,
+  DIRECT_LOCAL_AUTH_LABEL,
+  DIRECT_LOCAL_KEY_LABEL,
+  DIRECT_PATH,
+  DIRECT_PING_PATH,
+  DirectCipher,
+  type DirectAead,
+  type DirectLocalBootstrapFile,
+  type DirectOffer,
+} from "@herdr-pocket/protocol";
 import { WebSocket, WebSocketServer } from "ws";
 
 /** RFC 8439 ChaCha20-Poly1305 from Node's crypto. */
@@ -35,6 +52,43 @@ export const nodeAead: DirectAead = {
 
 export const DIRECT_PORT = 7421;
 const TICKET_MS = 60_000;
+const LOCAL_NONCE_RE = /^[0-9a-f]{32}$/;
+const LOCAL_PROOF_RE = /^[0-9a-f]{64}$/;
+const LOCAL_DEVICE_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const LOCAL_NONCE_MEMORY = 512;
+
+/** True only for a loopback TCP peer (`127.0.0.0/8`, `::1`, IPv4-mapped loopback). */
+export function isLoopbackAddress(addr: string | undefined | null): boolean {
+  if (!addr) return false;
+  const a = addr.trim().toLowerCase();
+  if (a === "::1") return true;
+  const v4 = a.startsWith("::ffff:") ? a.slice(7) : a;
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(v4);
+}
+
+/** hex HMAC-SHA256(token, AUTH_LABEL + nonce): what a local client sends instead of the token. */
+export function localDirectProof(tokenHex: string, nonceHex: string): string {
+  return createHmac("sha256", Buffer.from(tokenHex, "hex")).update(`${DIRECT_LOCAL_AUTH_LABEL}${nonceHex}`).digest("hex");
+}
+
+/** The 32-byte ChaCha20-Poly1305 key of one local link: HMAC-SHA256(token, KEY_LABEL + nonce). */
+export function localDirectKey(tokenHex: string, nonceHex: string): Buffer {
+  return createHmac("sha256", Buffer.from(tokenHex, "hex")).update(`${DIRECT_LOCAL_KEY_LABEL}${nonceHex}`).digest();
+}
+
+/** Writes `file` atomically (temp + rename) with mode 0600. */
+export function writeLocalBootstrapFile(path: string, file: DirectLocalBootstrapFile): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, `${JSON.stringify(file, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+    if (process.platform !== "win32") chmodSync(tmp, 0o600);
+    renameSync(tmp, path);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
+}
 
 /** One phone connected directly. */
 export interface DirectPeer {
@@ -58,6 +112,11 @@ export interface DirectServerOptions {
   onClose: (peer: DirectPeer) => void;
   onHttpRequest?: (req: IncomingMessage, res: ServerResponse) => boolean | Promise<boolean>;
   log?: (msg: string) => void;
+  /**
+   * Where to publish the loopback bootstrap (`~/.config/herdr-pocket/hostd-direct.json` for the
+   * daemon). Unset: the local token stays in memory only (tests, embedded hosts).
+   */
+  localBootstrapPath?: string | null;
 }
 
 const isPrivate = (a: string) => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(a);
@@ -90,6 +149,8 @@ export class DirectServer {
   private peers = new Map<WebSocket, DirectPeer>();
   private seq = 0;
   private beat: NodeJS.Timeout | null = null;
+  private localToken: string | null = null;
+  private usedLocalNonces = new Set<string>();
 
   constructor(opts: DirectServerOptions) {
     this.opts = opts;
@@ -179,6 +240,61 @@ export class DirectServer {
       ws.on("pong", () => alive.add(ws));
       ws.on("message", () => alive.add(ws));
     });
+    this.localToken = randomBytes(32).toString("hex");
+    this.usedLocalNonces.clear();
+    this.publishLocalBootstrap();
+  }
+
+  /** The loopback token (tests only; production clients read the 0600 bootstrap file). */
+  get localBootstrapToken(): string | null {
+    return this.localToken;
+  }
+
+  /** (Re)writes `hostd-direct.json`, e.g. after the relay assigned this computer its device id. */
+  publishLocalBootstrap(): void {
+    const path = this.opts.localBootstrapPath;
+    if (!path || !this.port || !this.localToken) return;
+    const hostId = this.opts.hostId();
+    if (!hostId) return;
+    try {
+      writeLocalBootstrapFile(path, { hostId, port: this.port, token: this.localToken, pid: process.pid, updatedAt: Date.now() });
+    } catch (e) {
+      this.opts.log?.(`direct links: cannot write local bootstrap: ${(e as Error).message}`);
+    }
+  }
+
+  /** Removes the bootstrap file, but only if it is still ours (another hostd may have replaced it). */
+  private removeLocalBootstrap(): void {
+    const path = this.opts.localBootstrapPath;
+    if (!path || !this.localToken) return;
+    try {
+      const cur = JSON.parse(readFileSync(path, "utf8")) as Partial<DirectLocalBootstrapFile>;
+      if (cur.token === this.localToken) rmSync(path, { force: true });
+    } catch {
+      // already gone or unreadable
+    }
+  }
+
+  /**
+   * Checks a loopback bootstrap handshake. Returns the link key and caller id, or null.
+   * Never accepts a non-loopback peer, a reused nonce, or a malformed / wrong proof.
+   */
+  private verifyLocal(url: URL, remoteAddress: string | undefined): { deviceId: string; key: Buffer } | null {
+    if (!this.localToken || !isLoopbackAddress(remoteAddress)) return null;
+    const nonce = (url.searchParams.get("nonce") ?? "").toLowerCase();
+    const proof = (url.searchParams.get("proof") ?? "").toLowerCase();
+    const deviceId = url.searchParams.get("device") ?? "";
+    if (!LOCAL_NONCE_RE.test(nonce) || !LOCAL_PROOF_RE.test(proof) || !LOCAL_DEVICE_RE.test(deviceId)) return null;
+    if (this.usedLocalNonces.has(nonce)) return null;
+    const want = Buffer.from(localDirectProof(this.localToken, nonce), "hex");
+    const got = Buffer.from(proof, "hex");
+    if (got.length !== want.length || !timingSafeEqual(got, want)) return null;
+    this.usedLocalNonces.add(nonce);
+    if (this.usedLocalNonces.size > LOCAL_NONCE_MEMORY) {
+      const oldest = this.usedLocalNonces.values().next().value;
+      if (oldest) this.usedLocalNonces.delete(oldest);
+    }
+    return { deviceId, key: localDirectKey(this.localToken, nonce) };
   }
 
   /** A ticket for `deviceId` (the caller the relay authenticated). */
@@ -200,6 +316,19 @@ export class DirectServer {
     // A peer that resets mid-handshake must not take the daemon down (an unhandled socket error would).
     socket.on("error", () => socket.destroy());
     const url = new URL(req.url ?? "/", "http://x");
+    if (url.pathname === DIRECT_PATH && url.searchParams.get("local") === "1") {
+      const local = this.verifyLocal(url, req.socket.remoteAddress);
+      if (!local) {
+        this.opts.log?.(`direct links: refused local bootstrap from ${isLoopbackAddress(req.socket.remoteAddress) ? "loopback" : "non-loopback"} peer`);
+        socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit("connection", ws, req);
+        this.accept(ws, local.deviceId, local.key);
+      });
+      return;
+    }
     const ticket = url.searchParams.get("ticket") ?? "";
     const t = url.pathname === DIRECT_PATH ? this.tickets.get(ticket) : undefined;
     if (!t || t.expiresAt < Date.now()) {
@@ -266,6 +395,9 @@ export class DirectServer {
   }
 
   stop(): void {
+    this.removeLocalBootstrap();
+    this.localToken = null;
+    this.usedLocalNonces.clear();
     if (this.beat) clearInterval(this.beat);
     for (const ws of this.peers.keys()) ws.terminate();
     this.peers.clear();

@@ -710,6 +710,7 @@ pub fn run() {
             hostd_status,
             hostd_local_pair_code,
             local_host_device_id,
+            commands::local_direct_bootstrap,
             runtime_arch,
             commands::log_write,
             commands::log_info,

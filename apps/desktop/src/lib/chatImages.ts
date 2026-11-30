@@ -46,6 +46,29 @@ export function splitComposerAttachmentTokens(
   return out;
 }
 
+export interface AttachmentTokenGlyphs {
+  open: string;
+  label: string;
+  gap: string;
+  hash: string;
+  num: string;
+  close: string;
+}
+
+/**
+ * Splits a `[图片 #n]` / `[文件 #n]` token into glyph runs for the composer's mirror pill.
+ *
+ * The runs always concatenate back to the exact token: the mirror layer behind the textarea must
+ * contain the same characters in the same font, or the caret drifts. Styling may only recolor runs
+ * (the brackets are drawn transparent and act as the pill's side padding), never resize them.
+ */
+export function attachmentTokenGlyphs(token: string): AttachmentTokenGlyphs | null {
+  const m = /^(\[)(图片|文件)( )(#)(\d+)(\])$/.exec(token);
+  if (!m) return null;
+  const [, open = "[", label = "", gap = " ", hash = "#", num = "", close = "]"] = m;
+  return { open, label, gap, hash, num, close };
+}
+
 /**
  * Finds an attachment placeholder token immediately adjacent to `caret` (`backward` for Backspace,
  * `forward` for Delete) so the composer can delete the entire token and its staged attachment atomically.
@@ -70,6 +93,136 @@ export function findAdjacentAttachmentToken(
     }
   }
   return null;
+}
+
+export interface StagedAttachmentToken {
+  token: string;
+  start: number;
+  end: number;
+}
+
+/**
+ * Lists every `[图片 #n]` / `[文件 #n]` placeholder in `text` that belongs to a currently staged
+ * attachment (`allowedTokens`). A literal `[图片 #99]` the user typed by hand stays plain text.
+ */
+export function findStagedAttachmentTokens(
+  text: string,
+  allowedTokens?: ReadonlySet<string>,
+): StagedAttachmentToken[] {
+  if (!text || !HAS_ATTACHMENT_PLACEHOLDER_RE.test(text)) return [];
+  if (allowedTokens && allowedTokens.size === 0) return [];
+  const out: StagedAttachmentToken[] = [];
+  for (const m of text.matchAll(ATTACHMENT_PLACEHOLDER_RE)) {
+    const token = m[0];
+    if (allowedTokens && !allowedTokens.has(token)) continue;
+    const start = m.index ?? 0;
+    out.push({ token, start, end: start + token.length });
+  }
+  return out;
+}
+
+export type CaretSelectionDirection = "forward" | "backward" | "none";
+
+export interface ComposerSelectionStep {
+  start: number;
+  end: number;
+  direction: CaretSelectionDirection;
+}
+
+function tokenEndingAtOrContaining(tokens: readonly StagedAttachmentToken[], pos: number) {
+  return tokens.find((t) => pos > t.start && pos <= t.end) ?? null;
+}
+
+function tokenStartingAtOrContaining(tokens: readonly StagedAttachmentToken[], pos: number) {
+  return tokens.find((t) => pos >= t.start && pos < t.end) ?? null;
+}
+
+function tokenStrictlyContaining(tokens: readonly StagedAttachmentToken[], pos: number) {
+  return tokens.find((t) => pos > t.start && pos < t.end) ?? null;
+}
+
+/**
+ * Computes the caret/selection after an ArrowLeft / ArrowRight keypress so staged attachment
+ * pills behave like a single glyph. Returns `null` when the browser's default step is already
+ * correct (the caller must then NOT preventDefault).
+ *
+ * - Collapsed: `←` from `t.end` or inside the token lands on `t.start`; `→` from `t.start` or
+ *   inside lands on `t.end`.
+ * - Range without Shift: collapses to the edge in the arrow's direction, snapped out of a token.
+ * - Shift: moves the active edge (`selDir` `"backward"` = start, otherwise end) across whole tokens.
+ */
+export function computeArrowStepAcrossTokens(
+  text: string,
+  tokens: readonly StagedAttachmentToken[],
+  selStart: number,
+  selEnd: number,
+  direction: "left" | "right",
+  shiftKey: boolean,
+  selDir: CaretSelectionDirection = "none",
+): ComposerSelectionStep | null {
+  if (!tokens.length) return null;
+  const len = text.length;
+  const lo = Math.max(0, Math.min(selStart, selEnd, len));
+  const hi = Math.max(0, Math.min(Math.max(selStart, selEnd), len));
+  const left = direction === "left";
+
+  if (!shiftKey) {
+    if (lo === hi) {
+      const t = left ? tokenEndingAtOrContaining(tokens, lo) : tokenStartingAtOrContaining(tokens, lo);
+      if (!t) return null;
+      const pos = left ? t.start : t.end;
+      return { start: pos, end: pos, direction: "none" };
+    }
+    // A range collapses to its edge in the arrow's direction; only intervene when that edge
+    // sits inside a token.
+    const edge = left ? lo : hi;
+    const inside = tokenStrictlyContaining(tokens, edge);
+    if (!inside) return null;
+    const pos = left ? inside.start : inside.end;
+    return { start: pos, end: pos, direction: "none" };
+  }
+
+  // Shift+Arrow: the anchor stays put, the focus edge moves.
+  const collapsed = lo === hi;
+  const focusIsStart = collapsed ? left : selDir === "backward";
+  const anchor = focusIsStart ? hi : lo;
+  const focus = focusIsStart ? lo : hi;
+  let next: number;
+  if (left) {
+    const t = tokenEndingAtOrContaining(tokens, focus);
+    if (!t) return null;
+    next = t.start;
+  } else {
+    const t = tokenStartingAtOrContaining(tokens, focus);
+    if (!t) return null;
+    next = t.end;
+  }
+  if (next === focus) return null;
+  if (next === anchor) return { start: anchor, end: anchor, direction: "none" };
+  if (next < anchor) return { start: next, end: anchor, direction: "backward" };
+  return { start: anchor, end: next, direction: "forward" };
+}
+
+/**
+ * After a click / tap, a collapsed caret must never sit inside a staged pill. Returns the snapped
+ * caret (nearer boundary; a tie goes back toward `prevCaret`'s side, else to `t.end`) or `null`
+ * when nothing needs to change. Range selections are never disturbed.
+ */
+export function snapCollapsedCaretOutsideTokens(
+  tokens: readonly StagedAttachmentToken[],
+  selStart: number,
+  selEnd: number,
+  prevCaret?: number | null,
+): number | null {
+  if (selStart !== selEnd) return null;
+  const t = tokenStrictlyContaining(tokens, selStart);
+  if (!t) return null;
+  const toStart = selStart - t.start;
+  const toEnd = t.end - selStart;
+  if (toStart < toEnd) return t.start;
+  if (toEnd < toStart) return t.end;
+  if (typeof prevCaret === "number" && prevCaret <= t.start) return t.start;
+  return t.end;
 }
 
 export interface MessageTextSegment {
@@ -121,6 +274,22 @@ export interface ParsedOutgoingDisplay {
   consumedPaths: Set<string>;
 }
 
+/** A path segment elided by an agent (`.../x.png`, `a/.../b.png`, `wxacode/...png`, `…/x.png`). */
+const ELLIPSIS_SEGMENT_RE = /(?:^|[\\/])(?:\.{3,}|…)/;
+/** Paths that live on an Android device / emulator, never on the host computer. */
+const DEVICE_PATH_RE = /^\/(?:data\/local\/tmp|data\/data|data\/user|sdcard|storage\/emulated|storage\/self|mnt\/sdcard)(?:\/|$)/i;
+/** HTTP API routes quoted in prose (`/v1/public/...png`, `/api/x.png`): not files on disk. */
+const API_ROUTE_RE = /^\/(?:v\d+|api)\//i;
+
+/** Whether a cleaned target could plausibly be an image file on the agent's computer. */
+export function isRenderableImageTarget(target: string): boolean {
+  const t = target.replace(/^file:\/\//i, "");
+  if (ELLIPSIS_SEGMENT_RE.test(t)) return false;
+  if (DEVICE_PATH_RE.test(t)) return false;
+  if (API_ROUTE_RE.test(t)) return false;
+  return true;
+}
+
 function cleanImageTarget(raw: string): string | null {
   const unescaped = raw.trim().replace(/\\ /g, " ");
   const cleaned = unescaped
@@ -128,7 +297,54 @@ function cleanImageTarget(raw: string): string | null {
     .replace(/[?#].*$/, "");
   if (!cleaned || /^https?:\/\//i.test(cleaned) || cleaned.startsWith("//")) return null;
   if (!IMAGE_EXT_RE.test(cleaned)) return null;
+  if (!isRenderableImageTarget(cleaned)) return null;
   return cleaned;
+}
+
+// Known-missing chat images ------------------------------------------------------------------------
+//
+// Agents often mention screenshots that never existed on this computer (relative to another repo,
+// already deleted, or on a phone). Without memory, every re-render / tab switch re-requested them and
+// logged another `failed to load <img>`. Remember misses per (cwd, target) for the app session.
+
+const MISSING_LIMIT = 512;
+const missingImages = new Map<string, number>();
+
+export function chatImageKey(target: string, cwd?: string | null): string {
+  return `${cwd?.trim() || ""}\u0000${target}`;
+}
+
+export function markChatImageMissing(target: string, cwd?: string | null, now = Date.now()): void {
+  const key = chatImageKey(target, cwd);
+  missingImages.delete(key);
+  missingImages.set(key, now);
+  while (missingImages.size > MISSING_LIMIT) {
+    const oldest = missingImages.keys().next().value;
+    if (oldest === undefined) break;
+    missingImages.delete(oldest);
+  }
+}
+
+export function isChatImageKnownMissing(target: string, cwd?: string | null): boolean {
+  return missingImages.has(chatImageKey(target, cwd));
+}
+
+export function clearChatImageMissingCache(): void {
+  missingImages.clear();
+}
+
+/** Marks `<img>` elements whose failure is an expected fallback (chat-referenced paths), not a broken asset. */
+export const OPTIONAL_IMAGE_ATTR = "data-pocket-optional";
+
+/**
+ * Log level for a failed `<img>`/`<script>`/... load. Genuine app UI assets stay `error`; chat-referenced
+ * images (they render a path fallback) are expected and only `debug`; a `blob:` URL that no longer loads
+ * means it was revoked while still on screen, which is a lifecycle bug worth seeing but not a crash: `warn`.
+ */
+export function resourceErrorLevel(src: string, optional: boolean): "error" | "warn" | "debug" {
+  if (optional) return "debug";
+  if (/^blob:/i.test(src)) return "warn";
+  return "error";
 }
 
 function unescapeShellSpaces(raw: string): string {

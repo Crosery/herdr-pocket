@@ -22,6 +22,7 @@ import {
   type SubSession,
 } from "@herdr-pocket/protocol";
 import { call, subscribe } from "../lib/relay";
+import { planStreamRetry } from "../lib/streamRetry";
 import { splitPictures } from "../lib/attach";
 import { followSends, forget, useCapturedCommands } from "../lib/outbox";
 import { recordMobileSessionEvents } from "../lib/chatQueue";
@@ -1354,6 +1355,8 @@ function SessionChatView({
   const [streamState, setStreamState] = useState<"connecting" | "live" | "stale" | "error">("connecting");
   const [waitingForSession, setWaitingForSession] = useState(() => !sub && !agent.sessionKey);
   const linkOnline = useLive((s) => s.link === "online");
+  /** Re-subscribes the session stream when the host comes back (no timer retries while it is offline). */
+  const hostOnline = useLive((s) => s.devices[agent.deviceId]?.online !== false);
   const hasSession = Boolean(session || sub);
   const q = useQuery({
     queryKey: ["session.events", agent.key, sub ?? null, session ?? null],
@@ -1480,11 +1483,19 @@ function SessionChatView({
         if (opened) void q.refetch();
         opened = true;
       } else if (!noSession) {
-        // Refused, or ended because the computer went away: try again a little later.
-        retry ??= setTimeout(() => {
-          setStreamState("connecting");
-          setAttempt((n) => n + 1);
-        }, Math.min(30_000, 3000 * 2 ** failures.current++));
+        // Dropped or refused: retry later, unless it is terminal (not_found until the session changes)
+        // or the host is known offline (presence coming back re-runs this effect).
+        const plan = planStreamRetry(state.code, {
+          hostOnline: useLive.getState().devices[agent.deviceId]?.online !== false,
+          failures: failures.current,
+        });
+        if (plan.retry) {
+          failures.current += 1;
+          retry ??= setTimeout(() => {
+            setStreamState("connecting");
+            setAttempt((n) => n + 1);
+          }, plan.delayMs);
+        }
       }
     });
     return () => {
@@ -1494,7 +1505,7 @@ function SessionChatView({
       stop();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, agent.deviceId, agent.key, sub, session, attempt]);
+  }, [active, agent.deviceId, agent.key, sub, session, attempt, hostOnline]);
   useEffect(() => {
     if (active && linkOnline && !q.isFetching && Boolean(session || sub)) void q.refetch();
     // The socket may have come back before the stream is ready.

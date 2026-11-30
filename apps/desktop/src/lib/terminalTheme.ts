@@ -1,3 +1,5 @@
+import { activeTerminalPalette } from "./themes";
+
 export type TerminalThemeChoice = "system" | "light" | "dark";
 export type TerminalAppearance = "light" | "dark";
 
@@ -107,9 +109,28 @@ export function resolveTerminalAppearance(
   return systemDark ? "dark" : "light";
 }
 
-/** Returns Herdr.app-aligned xterm palette and contrast settings for light or dark mode. */
+/**
+ * Returns the xterm palette for light or dark mode: the active installed theme's `terminal` palette
+ * when one is set (Settings › 外观 › 主题), otherwise the Herdr.app-aligned presets.
+ */
 export function getTerminalThemeSpec(mode: TerminalAppearance): TerminalThemeSpec {
+  const themed = activeTerminalPalette(mode);
+  if (themed) {
+    return {
+      mode: themed.mode,
+      bg: themed.palette.background,
+      fg: themed.palette.foreground,
+      cursor: themed.palette.cursor,
+      minimumContrastRatio: 1,
+      theme: themed.palette,
+    };
+  }
   return mode === "light" ? LIGHT_SPEC : DARK_SPEC;
+}
+
+/** Compact signature of every palette colour, so a theme switch with the same bg still repaints. */
+export function terminalPaletteSig(spec: TerminalThemeSpec): string {
+  return Object.values(spec.theme).join(",");
 }
 
 /**
