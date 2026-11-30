@@ -25,12 +25,18 @@ interface XTermCoreInternals {
     _latestYDisp?: number;
     _sync?: (ydisp?: number) => void;
     scrollToLine?: (line: number, immediate?: boolean) => void;
+    _scrollableElement?: {
+      getScrollPosition?: () => { scrollTop: number; scrollLeft?: number };
+      setScrollPosition?: (position: { scrollTop: number; reuseAnimation?: boolean }) => void;
+      getScrollDimensions?: () => { height: number; scrollHeight: number };
+    };
   };
   _bufferService?: {
     isUserScrolling?: boolean;
     buffer?: {
       ydisp: number;
       ybase: number;
+      lines?: { length: number };
     };
     scrollLines?: (disp: number, suppressScrollEvent?: boolean) => void;
   };
@@ -184,7 +190,8 @@ export interface ReconcileStickyResult extends StickyScrollState {
 
 /**
  * Reconciles sticky bottom scroll tracking without letting passive programmatic reflows,
- * hidden-tab clamps, or renderer swaps poison `wasAtBottom` into scrolling to the top.
+ * hidden-tab clamps, or renderer swaps poison `wasAtBottom` into scrolling to the top,
+ * while immediately honoring explicit user upward scrolls even on the very first line (`baseY - 1`).
  */
 export function reconcileTerminalBottomSticky(input: ReconcileStickyInput): ReconcileStickyResult {
   if (input.isAltBuffer) {
@@ -192,14 +199,15 @@ export function reconcileTerminalBottomSticky(input: ReconcileStickyInput): Reco
   }
   const safeBaseY = Math.max(0, input.baseY);
   const safeViewportY = Math.max(0, Math.min(safeBaseY, input.viewportY));
-  const atBottom = safeViewportY >= safeBaseY - 1;
+  const atExactBottom = safeViewportY >= safeBaseY;
+  const nearBottom = safeViewportY >= safeBaseY - 1;
 
   if (input.prev.wasAtBottom) {
-    if (atBottom) {
+    if (atExactBottom) {
       return {
         wasAtBottom: true,
         savedOffsetFromBottom: 0,
-        shouldSnapToBottom: safeViewportY < safeBaseY,
+        shouldSnapToBottom: false,
       };
     }
     if (input.hasUserScrollUpIntent) {
@@ -217,7 +225,7 @@ export function reconcileTerminalBottomSticky(input: ReconcileStickyInput): Reco
     };
   }
 
-  if (atBottom) {
+  if (atExactBottom || (nearBottom && !input.hasUserScrollUpIntent && input.hasUserScrollAdjustIntent)) {
     return {
       wasAtBottom: true,
       savedOffsetFromBottom: 0,
@@ -242,5 +250,308 @@ export function reconcileTerminalBottomSticky(input: ReconcileStickyInput): Reco
     wasAtBottom: false,
     savedOffsetFromBottom: Math.max(1, safeBaseY - safeViewportY),
     shouldSnapToBottom: false,
+  };
+}
+
+/**
+ * Returns true when a bottom-pinned normal-buffer terminal has drifted from `baseY`
+ * or its internal `SmoothScrollableElement` dimensions/position fell out of sync.
+ * Avoids redundant double `_sync` + `scrollToLine` calls on steady-state in-place redraws.
+ */
+export function needsTerminalBottomSnap(term: Pick<XTerm, "buffer"> | null | undefined): boolean {
+  if (!term) return false;
+  const buf = term.buffer;
+  if (buf.active !== buf.normal) return false;
+  const baseY = Math.max(0, buf.normal.baseY);
+  if (buf.normal.viewportY !== baseY) return true;
+  if (!isTerminalRendererReady(term)) return false;
+
+  const core = (term as unknown as { _core?: XTermCoreInternals })._core;
+  const scrollable = core?._viewport?._scrollableElement;
+  const cellH = core?._renderService?.dimensions?.css?.cell?.height ?? 0;
+  if (!scrollable || cellH <= 0) return true;
+
+  const pos = scrollable.getScrollPosition?.();
+  const dims = scrollable.getScrollDimensions?.();
+  if (!pos || !dims) return true;
+
+  const expectedTop = baseY * cellH;
+  if (Math.abs(pos.scrollTop - expectedTop) > 1) return true;
+
+  const lineCount = core?._bufferService?.buffer?.lines?.length ?? buf.normal.length;
+  if (typeof lineCount === "number" && lineCount > 0) {
+    const expectedScrollH = lineCount * cellH;
+    if (Math.abs(dims.scrollHeight - expectedScrollH) > 1) return true;
+  }
+  return false;
+}
+
+const MOUSE_REPORT_SEQ_RE = /^(?:\x1b\[<[0-9;]+[Mm]|\x1b\[M[\s\S]{3})+$/;
+
+/** Matches SGR (`ESC[<...M/m`) and X10/VT200 (`ESC[M...`) mouse tracking escape sequences. */
+export function isTerminalMouseReport(data: string): boolean {
+  return MOUSE_REPORT_SEQ_RE.test(data);
+}
+
+export interface TerminalWheelEventLike {
+  deltaX: number;
+  deltaY: number;
+  deltaMode: number;
+  wheelDeltaY?: number;
+  altKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  shiftKey?: boolean;
+}
+
+export interface TerminalWheelControllerOptions {
+  now?: () => number;
+  requestFrame?: (cb: (ts: number) => void) => number;
+  cancelFrame?: (id: number) => void;
+  discreteAnimMs?: number;
+}
+
+export interface NormalWheelResult {
+  handled: boolean;
+  direction: "up" | "down" | "none";
+  animated: boolean;
+}
+
+const TRACKPAD_RECENT_WINDOW_MS = 350;
+const ALT_WHEEL_IDLE_RESET_MS = 180;
+const DEFAULT_DISCRETE_ANIM_MS = 95;
+const DOM_DELTA_PIXEL = 0;
+const DOM_DELTA_LINE = 1;
+const DOM_DELTA_PAGE = 2;
+
+function hasTrackpadSignature(e: TerminalWheelEventLike): boolean {
+  if (e.deltaMode !== DOM_DELTA_PIXEL) return false;
+  if (e.deltaX !== 0) return true;
+  if (!Number.isInteger(e.deltaY)) return true;
+  if (Math.abs(e.deltaY) < 16) return true;
+  if (typeof e.wheelDeltaY === "number" && e.wheelDeltaY !== 0 && Math.abs(e.wheelDeltaY) % 120 !== 0) {
+    return true;
+  }
+  return false;
+}
+
+function isDiscreteMouseWheel(e: TerminalWheelEventLike, recentTrackpad: boolean): boolean {
+  if (recentTrackpad) return false;
+  if (e.deltaMode === DOM_DELTA_LINE || e.deltaMode === DOM_DELTA_PAGE) return true;
+  return (
+    typeof e.wheelDeltaY === "number" &&
+    e.wheelDeltaY !== 0 &&
+    Math.abs(e.wheelDeltaY) % 120 === 0 &&
+    Math.abs(e.deltaY) >= 16
+  );
+}
+
+function resolveWheelDeltaPx(
+  e: TerminalWheelEventLike,
+  cellHeight: number,
+  viewportHeight: number,
+  scrollSensitivity = 1,
+  fastScrollSensitivity = 5,
+): number {
+  let px: number;
+  if (e.deltaMode === DOM_DELTA_LINE) {
+    px = e.deltaY * cellHeight;
+  } else if (e.deltaMode === DOM_DELTA_PAGE) {
+    px = e.deltaY * Math.max(cellHeight, viewportHeight);
+  } else {
+    px = e.deltaY;
+  }
+  const sens = scrollSensitivity > 0 ? scrollSensitivity : 1;
+  const mult = e.altKey && fastScrollSensitivity > 0 ? sens * fastScrollSensitivity : sens;
+  return px * mult;
+}
+
+/**
+ * Handles smooth, floating-point normal-buffer wheel scrolling on xterm v6's `SmoothScrollableElement`
+ * (avoiding xterm's legacy `wheelDeltaY` + away-from-zero `Math.ceil`/`Math.floor` quantization on
+ * macOS trackpads while smoothly easing discrete notched mouse-wheel clicks) and accumulates
+ * sub-row deltas cleanly for alternate-screen fallback scrolling.
+ */
+export function createTerminalWheelController(options: TerminalWheelControllerOptions = {}) {
+  const getNow = options.now ?? (() => (typeof performance !== "undefined" ? performance.now() : Date.now()));
+  const reqFrame =
+    options.requestFrame ??
+    ((cb: (ts: number) => void) => (typeof requestAnimationFrame === "function" ? requestAnimationFrame(cb) : 0));
+  const canFrame =
+    options.cancelFrame ??
+    ((id: number) => {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(id);
+    });
+  const animDurationMs = Math.max(0, options.discreteAnimMs ?? DEFAULT_DISCRETE_ANIM_MS);
+
+  let lastTrackpadAt = -Infinity;
+  let animRaf = 0;
+  let animStartAt = 0;
+  let animFrom = 0;
+  let animTarget = 0;
+  let animTerm: Pick<XTerm, "buffer" | "options"> | null = null;
+  let animOnStepUp: (() => void) | null = null;
+
+  let altRemainder = 0;
+  let altLastAt = -Infinity;
+  let altLastSign = 0;
+
+  const cancelAnimation = () => {
+    if (animRaf) {
+      canFrame(animRaf);
+      animRaf = 0;
+    }
+    animTerm = null;
+    animOnStepUp = null;
+  };
+
+  const applyScrollTop = (
+    term: Pick<XTerm, "buffer" | "options">,
+    scrollTop: number,
+  ): boolean => {
+    const scrollable = (term as unknown as { _core?: XTermCoreInternals })._core?._viewport?._scrollableElement;
+    if (!scrollable || typeof scrollable.setScrollPosition !== "function") return false;
+    scrollable.setScrollPosition({ scrollTop, reuseAnimation: false });
+    return true;
+  };
+
+  const stepAnimation = (ts: number) => {
+    animRaf = 0;
+    const term = animTerm;
+    if (!term || term.buffer.active !== term.buffer.normal || !isTerminalRendererReady(term)) {
+      cancelAnimation();
+      return;
+    }
+    const elapsed = Math.max(0, ts - animStartAt);
+    const t = animDurationMs > 0 ? Math.min(1, elapsed / animDurationMs) : 1;
+    const eased = 1 - Math.pow(1 - t, 3);
+    const nextTop = animFrom + (animTarget - animFrom) * eased;
+    if (animTarget < animFrom) {
+      animOnStepUp?.();
+    }
+    if (!applyScrollTop(term, nextTop) || t >= 1) {
+      cancelAnimation();
+      return;
+    }
+    animRaf = reqFrame(stepAnimation);
+  };
+
+  const handleNormalWheel = (
+    term: Pick<XTerm, "buffer" | "options">,
+    e: TerminalWheelEventLike,
+    onStepUp?: () => void,
+  ): NormalWheelResult => {
+    if (e.ctrlKey || e.metaKey) return { handled: false, direction: "none", animated: false };
+    if (e.deltaY === 0 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+      return { handled: false, direction: "none", animated: false };
+    }
+    const direction: "up" | "down" = e.deltaY < 0 ? "up" : "down";
+    if (term.buffer.active !== term.buffer.normal || !isTerminalRendererReady(term)) {
+      cancelAnimation();
+      return { handled: false, direction, animated: false };
+    }
+
+    const core = (term as unknown as { _core?: XTermCoreInternals })._core;
+    const vp = core?._viewport;
+    const scrollable = vp?._scrollableElement;
+    if (
+      !scrollable ||
+      typeof scrollable.getScrollPosition !== "function" ||
+      typeof scrollable.setScrollPosition !== "function" ||
+      typeof scrollable.getScrollDimensions !== "function"
+    ) {
+      cancelAnimation();
+      return { handled: false, direction, animated: false };
+    }
+
+    let dims = scrollable.getScrollDimensions();
+    if (dims.height <= 0 || dims.scrollHeight <= 0) {
+      vp?._sync?.();
+      dims = scrollable.getScrollDimensions();
+    }
+    const cellH = core?._renderService?.dimensions?.css?.cell?.height ?? 16;
+    const viewportH = dims.height > 0 ? dims.height : (core?._renderService?.dimensions?.css?.canvas?.height ?? cellH * 24);
+    const maxTop = Math.max(0, dims.scrollHeight - dims.height);
+    const now = getNow();
+
+    if (hasTrackpadSignature(e)) {
+      lastTrackpadAt = now;
+    }
+    const recentTrackpad = now - lastTrackpadAt <= TRACKPAD_RECENT_WINDOW_MS;
+    const discrete = isDiscreteMouseWheel(e, recentTrackpad);
+    const deltaPx = resolveWheelDeltaPx(
+      e,
+      cellH > 0 ? cellH : 16,
+      viewportH,
+      term.options?.scrollSensitivity ?? 1,
+      term.options?.fastScrollSensitivity ?? 5,
+    );
+
+    const curTop = scrollable.getScrollPosition().scrollTop;
+    const baseTop = animRaf && animTerm === term ? animTarget : curTop;
+    const nextTop = Math.max(0, Math.min(maxTop, baseTop + deltaPx));
+
+    if (!discrete || animDurationMs <= 0 || Math.abs(nextTop - curTop) < 1) {
+      cancelAnimation();
+      if (Math.abs(nextTop - curTop) > 1e-4) {
+        scrollable.setScrollPosition({ scrollTop: nextTop, reuseAnimation: false });
+      }
+      return { handled: true, direction, animated: false };
+    }
+
+    animTerm = term;
+    animFrom = curTop;
+    animTarget = nextTop;
+    animStartAt = now;
+    animOnStepUp = onStepUp ?? null;
+    if (!animRaf) {
+      animRaf = reqFrame(stepAnimation);
+      if (!animRaf) {
+        // Environment without RAF support falls back immediately.
+        cancelAnimation();
+        scrollable.setScrollPosition({ scrollTop: nextTop, reuseAnimation: false });
+        return { handled: true, direction, animated: false };
+      }
+    }
+    return { handled: true, direction, animated: true };
+  };
+
+  const consumeAltWheelTicks = (e: TerminalWheelEventLike, cellHeight: number): number => {
+    if (e.ctrlKey || e.metaKey) return 0;
+    if (e.deltaY === 0 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return 0;
+    const now = getNow();
+    const sign = e.deltaY < 0 ? -1 : 1;
+    if (now - altLastAt > ALT_WHEEL_IDLE_RESET_MS || (altLastSign !== 0 && altLastSign !== sign)) {
+      altRemainder = 0;
+    }
+    altLastAt = now;
+    altLastSign = sign;
+
+    const unitPx = Math.max(18, Math.round((cellHeight > 0 ? cellHeight : 16) * 1.5));
+    const deltaPx = resolveWheelDeltaPx(e, cellHeight > 0 ? cellHeight : 16, unitPx * 10, 1, 5);
+    altRemainder += deltaPx / unitPx;
+    const rawTicks = Math.trunc(altRemainder);
+    if (rawTicks === 0) return 0;
+    altRemainder -= rawTicks;
+    return Math.max(-5, Math.min(5, rawTicks));
+  };
+
+  const resetAltAccumulator = () => {
+    altRemainder = 0;
+    altLastSign = 0;
+    altLastAt = -Infinity;
+  };
+
+  const dispose = () => {
+    cancelAnimation();
+    resetAltAccumulator();
+  };
+
+  return {
+    handleNormalWheel,
+    consumeAltWheelTicks,
+    cancelAnimation,
+    resetAltAccumulator,
+    dispose,
   };
 }

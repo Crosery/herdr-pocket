@@ -9,6 +9,9 @@ export interface TerminalThemePalette {
   cursor: string;
   cursorAccent: string;
   selectionBackground: string;
+  scrollbarSliderBackground: string;
+  scrollbarSliderHoverBackground: string;
+  scrollbarSliderActiveBackground: string;
   black: string;
   red: string;
   green: string;
@@ -49,6 +52,9 @@ const LIGHT_SPEC: TerminalThemeSpec = {
     cursor: "#25272c",
     cursorAccent: "#ffffff",
     selectionBackground: "rgba(207, 220, 245, 0.78)",
+    scrollbarSliderBackground: "rgba(37, 39, 44, 0.22)",
+    scrollbarSliderHoverBackground: "rgba(37, 39, 44, 0.38)",
+    scrollbarSliderActiveBackground: "rgba(37, 39, 44, 0.52)",
     black: "#25272c",
     red: "#c62a2a",
     green: "#1a7f37",
@@ -81,6 +87,9 @@ const DARK_SPEC: TerminalThemeSpec = {
     cursor: "#d2d4d9",
     cursorAccent: "#17191d",
     selectionBackground: "rgba(57, 68, 84, 0.72)",
+    scrollbarSliderBackground: "rgba(210, 212, 217, 0.22)",
+    scrollbarSliderHoverBackground: "rgba(210, 212, 217, 0.38)",
+    scrollbarSliderActiveBackground: "rgba(210, 212, 217, 0.52)",
     black: "#45484f",
     red: "#dc8c95",
     green: "#a6bd91",
@@ -116,13 +125,19 @@ export function resolveTerminalAppearance(
 export function getTerminalThemeSpec(mode: TerminalAppearance): TerminalThemeSpec {
   const themed = activeTerminalPalette(mode);
   if (themed) {
+    const fallback = themed.mode === "light" ? LIGHT_SPEC.theme : DARK_SPEC.theme;
     return {
       mode: themed.mode,
       bg: themed.palette.background,
       fg: themed.palette.foreground,
       cursor: themed.palette.cursor,
       minimumContrastRatio: 1,
-      theme: themed.palette,
+      theme: {
+        ...themed.palette,
+        scrollbarSliderBackground: fallback.scrollbarSliderBackground,
+        scrollbarSliderHoverBackground: fallback.scrollbarSliderHoverBackground,
+        scrollbarSliderActiveBackground: fallback.scrollbarSliderActiveBackground,
+      },
     };
   }
   return mode === "light" ? LIGHT_SPEC : DARK_SPEC;

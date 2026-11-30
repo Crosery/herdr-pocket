@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  createTerminalWheelController,
+  isTerminalMouseReport,
   isTerminalRendererReady,
+  needsTerminalBottomSnap,
   reconcileTerminalBottomSticky,
   snapTerminalViewportImmediate,
 } from "../src/lib/terminalScroll.ts";
@@ -260,4 +263,268 @@ test("reconcileTerminalBottomSticky resists programmatic clamps and honors real 
     }),
     { wasAtBottom: true, savedOffsetFromBottom: 0, shouldSnapToBottom: true },
   );
+
+  // Fine-grained 1-line trackpad scroll up from the bottom unsticks immediately instead of snapping back.
+  assert.deepEqual(
+    reconcileTerminalBottomSticky({
+      prev: { wasAtBottom: true, savedOffsetFromBottom: 0 },
+      isAltBuffer: false,
+      baseY: 500,
+      viewportY: 499,
+      hasUserScrollUpIntent: true,
+      hasUserScrollAdjustIntent: true,
+    }),
+    { wasAtBottom: false, savedOffsetFromBottom: 1, shouldSnapToBottom: false },
+  );
+
+  // Staying paused 1 line above bottom while reading is not yanked back to baseY by passive redraws.
+  assert.deepEqual(
+    reconcileTerminalBottomSticky({
+      prev: { wasAtBottom: false, savedOffsetFromBottom: 1 },
+      isAltBuffer: false,
+      baseY: 500,
+      viewportY: 499,
+      hasUserScrollUpIntent: false,
+      hasUserScrollAdjustIntent: false,
+    }),
+    { wasAtBottom: false, savedOffsetFromBottom: 1, shouldSnapToBottom: false },
+  );
+
+  // Reaching exact baseY always re-attaches sticky bottom tracking even without active adjust intent.
+  assert.deepEqual(
+    reconcileTerminalBottomSticky({
+      prev: { wasAtBottom: false, savedOffsetFromBottom: 1 },
+      isAltBuffer: false,
+      baseY: 500,
+      viewportY: 500,
+      hasUserScrollUpIntent: false,
+      hasUserScrollAdjustIntent: false,
+    }),
+    { wasAtBottom: true, savedOffsetFromBottom: 0, shouldSnapToBottom: false },
+  );
+});
+
+function makeScrollableMockTerm({
+  baseY = 200,
+  viewportY = 200,
+  rows = 40,
+  cellHeight = 18,
+  alt = false,
+  scrollTop = viewportY * cellHeight,
+  scrollHeight = (baseY + rows) * cellHeight,
+  height = rows * cellHeight,
+} = {}) {
+  let curTop = scrollTop;
+  let curScrollH = scrollHeight;
+  let curH = height;
+  const setPositions: Array<{ scrollTop: number; reuseAnimation?: boolean }> = [];
+  let syncCalls = 0;
+
+  const normalBuf = {
+    get baseY() {
+      return baseY;
+    },
+    get viewportY() {
+      return viewportY;
+    },
+    get length() {
+      return baseY + rows;
+    },
+  };
+  const altBuf = {
+    baseY: 0,
+    viewportY: 0,
+    length: rows,
+  };
+  const term = {
+    rows,
+    options: { scrollSensitivity: 1, fastScrollSensitivity: 5 },
+    buffer: {
+      normal: normalBuf,
+      alternate: altBuf,
+      active: alt ? altBuf : normalBuf,
+    },
+    _core: {
+      _renderService: {
+        _isPaused: false,
+        hasRenderer: () => true,
+        dimensions: {
+          css: {
+            cell: { height: cellHeight },
+            canvas: { height: rows * cellHeight },
+          },
+        },
+      },
+      _bufferService: {
+        buffer: {
+          ydisp: viewportY,
+          ybase: baseY,
+          lines: { length: baseY + rows },
+        },
+      },
+      _viewport: {
+        _sync() {
+          syncCalls += 1;
+          curH = rows * cellHeight;
+          curScrollH = (baseY + rows) * cellHeight;
+        },
+        _scrollableElement: {
+          getScrollPosition: () => ({ scrollTop: curTop }),
+          getScrollDimensions: () => ({ height: curH, scrollHeight: curScrollH }),
+          setScrollPosition(pos: { scrollTop: number; reuseAnimation?: boolean }) {
+            setPositions.push(pos);
+            curTop = Math.max(0, Math.min(Math.max(0, curScrollH - curH), pos.scrollTop));
+            viewportY = Math.round(curTop / cellHeight);
+          },
+        },
+      },
+    },
+  };
+  return {
+    term,
+    setPositions,
+    getScrollTop: () => curTop,
+    getViewportY: () => viewportY,
+    getSyncCalls: () => syncCalls,
+  };
+}
+
+test("needsTerminalBottomSnap skips redundant snaps when aligned and detects drift or height changes", () => {
+  const aligned = makeScrollableMockTerm({ baseY: 200, viewportY: 200, rows: 40, cellHeight: 18 });
+  assert.equal(needsTerminalBottomSnap(aligned.term as never), false);
+
+  const driftedLogical = makeScrollableMockTerm({ baseY: 200, viewportY: 198, rows: 40, cellHeight: 18 });
+  assert.equal(needsTerminalBottomSnap(driftedLogical.term as never), true);
+
+  const clampedScrollTop = makeScrollableMockTerm({
+    baseY: 200,
+    viewportY: 200,
+    rows: 40,
+    cellHeight: 18,
+    scrollTop: 0,
+  });
+  assert.equal(needsTerminalBottomSnap(clampedScrollTop.term as never), true);
+
+  const staleScrollHeight = makeScrollableMockTerm({
+    baseY: 200,
+    viewportY: 200,
+    rows: 40,
+    cellHeight: 18,
+    scrollHeight: 200 * 18,
+  });
+  assert.equal(needsTerminalBottomSnap(staleScrollHeight.term as never), true);
+
+  const altTerm = makeScrollableMockTerm({ alt: true });
+  assert.equal(needsTerminalBottomSnap(altTerm.term as never), false);
+});
+
+test("createTerminalWheelController preserves sub-pixel trackpad deltas without ceil inflation or false animation", () => {
+  let clock = 1000;
+  const mock = makeScrollableMockTerm({ baseY: 200, viewportY: 200, rows: 40, cellHeight: 18 });
+  const ctrl = createTerminalWheelController({ now: () => clock });
+
+  // Gentle sub-pixel macOS trackpad inertial frames must accumulate exact floating-point scrollTop.
+  const r1 = ctrl.handleNormalWheel(mock.term as never, { deltaX: 0, deltaY: -0.5, deltaMode: 0, wheelDeltaY: 2 });
+  assert.deepEqual(r1, { handled: true, direction: "up", animated: false });
+  assert.equal(mock.getScrollTop(), 200 * 18 - 0.5);
+
+  clock += 8;
+  const r2 = ctrl.handleNormalWheel(mock.term as never, { deltaX: 0, deltaY: -1.25, deltaMode: 0, wheelDeltaY: 4 });
+  assert.deepEqual(r2, { handled: true, direction: "up", animated: false });
+  assert.equal(mock.getScrollTop(), 200 * 18 - 1.75);
+
+  // Fast trackpad flick that momentarily hits wheelDeltaY=120 stays immediate (no animation stutter).
+  clock += 8;
+  const r3 = ctrl.handleNormalWheel(mock.term as never, { deltaX: 0, deltaY: -40, deltaMode: 0, wheelDeltaY: 120 });
+  assert.deepEqual(r3, { handled: true, direction: "up", animated: false });
+  assert.equal(mock.getScrollTop(), 200 * 18 - 41.75);
+
+  // Pinch-to-zoom (ctrlKey) and predominantly horizontal swipes are left unhandled.
+  assert.equal(
+    ctrl.handleNormalWheel(mock.term as never, { deltaX: 0, deltaY: -10, deltaMode: 0, ctrlKey: true }).handled,
+    false,
+  );
+  assert.equal(
+    ctrl.handleNormalWheel(mock.term as never, { deltaX: -24, deltaY: -4, deltaMode: 0 }).handled,
+    false,
+  );
+
+  ctrl.dispose();
+});
+
+test("createTerminalWheelController eases discrete notched mouse-wheel clicks and retargets cleanly", () => {
+  let clock = 5000;
+  let nextFrameId = 1;
+  const frames = new Map<number, (ts: number) => void>();
+  const mock = makeScrollableMockTerm({ baseY: 200, viewportY: 200, rows: 40, cellHeight: 18 });
+  const ctrl = createTerminalWheelController({
+    now: () => clock,
+    discreteAnimMs: 100,
+    requestFrame: (cb) => {
+      const id = nextFrameId++;
+      frames.set(id, cb);
+      return id;
+    },
+    cancelFrame: (id) => {
+      frames.delete(id);
+    },
+  });
+
+  let stepUpCalls = 0;
+  const res = ctrl.handleNormalWheel(
+    mock.term as never,
+    { deltaX: 0, deltaY: -3, deltaMode: 1 },
+    () => {
+      stepUpCalls += 1;
+    },
+  );
+  assert.deepEqual(res, { handled: true, direction: "up", animated: true });
+  assert.equal(frames.size, 1);
+
+  // Advance halfway (50ms -> cubic ease-out 1 - 0.5^3 = 0.875 of -54px = -47.25px).
+  const [id1, cb1] = [...frames.entries()][0]!;
+  frames.delete(id1);
+  clock = 5050;
+  cb1(clock);
+  assert.equal(stepUpCalls, 1);
+  assert.equal(mock.getScrollTop(), 200 * 18 - 47.25);
+  assert.equal(frames.size, 1);
+
+  // Finish animation at 100ms.
+  const [id2, cb2] = [...frames.entries()][0]!;
+  frames.delete(id2);
+  clock = 5100;
+  cb2(clock);
+  assert.equal(mock.getScrollTop(), 200 * 18 - 54);
+  assert.equal(frames.size, 0);
+
+  ctrl.dispose();
+});
+
+test("consumeAltWheelTicks accumulates sub-row trackpad deltas and resets on reversal or pause", () => {
+  let clock = 100;
+  const ctrl = createTerminalWheelController({ now: () => clock });
+
+  // cellHeight=18 -> unitPx=27px. Small 8px trackpad events accumulate rather than firing 1 tick each.
+  assert.equal(ctrl.consumeAltWheelTicks({ deltaX: 0, deltaY: -8, deltaMode: 0 }, 18), 0);
+  clock += 10;
+  assert.equal(ctrl.consumeAltWheelTicks({ deltaX: 0, deltaY: -10, deltaMode: 0 }, 18), 0);
+  clock += 10;
+  assert.equal(ctrl.consumeAltWheelTicks({ deltaX: 0, deltaY: -10, deltaMode: 0 }, 18), -1);
+
+  // Reversal resets fractional remainder.
+  clock += 10;
+  assert.equal(ctrl.consumeAltWheelTicks({ deltaX: 0, deltaY: 12, deltaMode: 0 }, 18), 0);
+
+  // Idle pause >180ms resets remainder.
+  clock += 300;
+  assert.equal(ctrl.consumeAltWheelTicks({ deltaX: 0, deltaY: 20, deltaMode: 0 }, 18), 0);
+});
+
+test("isTerminalMouseReport distinguishes SGR/X10 mouse sequences from regular user input", () => {
+  assert.equal(isTerminalMouseReport("\x1b[<64;12;8M"), true);
+  assert.equal(isTerminalMouseReport("\x1b[<65;12;8M\x1b[<65;12;8M"), true);
+  assert.equal(isTerminalMouseReport("\x1b[M !#"), true);
+  assert.equal(isTerminalMouseReport("ls -la\r"), false);
+  assert.equal(isTerminalMouseReport("\x1b[A"), false);
 });

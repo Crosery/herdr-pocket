@@ -126,6 +126,13 @@
   background: var(--tp-term-scroll-hover, rgba(255, 255, 255, 0.34));
 }
 
+/* xterm.js v6 SmoothScrollableElement overlay scrollbar pill styling */
+.tp-term-host .xterm .xterm-scrollable-element > .scrollbar.vertical > .slider {
+  left: 4px !important;
+  width: 6px !important;
+  border-radius: 999px;
+}
+
 .tp-term-host .xterm-screen {
   position: relative;
   overflow: hidden;
