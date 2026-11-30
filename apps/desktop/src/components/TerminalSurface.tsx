@@ -19,12 +19,15 @@ import { hasFileJumpModifier, openAgentFileTarget } from "../lib/openFileTarget"
 import { setConfig, useClientConfig } from "../lib/config";
 import { attachTerminalImeBridge, chunkTerminalInputPayload, isImeKeyEvent } from "../lib/terminalIme";
 import {
+  computeVerticalCenterMarginPx,
   createTerminalWheelController,
   isTerminalMouseReport,
   isTerminalRendererReady,
+  measureTerminalCellCss,
   needsTerminalBottomSnap,
   paintTerminalViewportImmediate,
   reconcileTerminalBottomSticky,
+  resolveLiveResizeContentWidth,
   snapTerminalViewportImmediate,
   wakeTerminalRendererImmediate,
 } from "../lib/terminalScroll";
@@ -381,21 +384,16 @@ function hasDropFiles(dt: DataTransfer | null | undefined): boolean {
 }
 
 function measureCellCss(hostEl: HTMLElement | null, term: XTerm): [number, number] {
-  const screen = hostEl?.querySelector<HTMLElement>(".xterm-screen");
-  if (screen && term.cols > 0 && term.rows > 0 && screen.clientWidth > 0 && screen.clientHeight > 0) {
-    return [screen.clientWidth / term.cols, screen.clientHeight / term.rows];
-  }
-  const fs = term.options.fontSize ?? 14;
-  const lh = term.options.lineHeight ?? 1.15;
-  return [Math.max(5, fs * 0.6), Math.max(10, fs * lh)];
+  return measureTerminalCellCss(hostEl, term);
 }
 
 /** Centers residual vertical sub-row slack like herdr-app's terminal renderer without detaching overlays. */
 function centerScreenVerticalGap(hostEl: HTMLElement | null, term: XTerm): void {
   const screen = hostEl?.querySelector<HTMLElement>(".xterm-screen");
   if (!hostEl || !screen || term.rows <= 0) return;
-  const spare = hostEl.clientHeight - screen.clientHeight;
-  screen.style.marginTop = spare > 1 ? `${Math.floor(spare / 2)}px` : "";
+  const [, cellH] = measureTerminalCellCss(hostEl, term);
+  const margin = computeVerticalCenterMarginPx(hostEl.clientHeight, screen.clientHeight, term.rows, cellH);
+  screen.style.marginTop = margin > 0 ? `${margin}px` : "";
 }
 
 export function TerminalSurface({
@@ -1805,6 +1803,10 @@ export function TerminalSurface({
         }
       }
       scheduleOverlay();
+    });
+    const dispResize = term.onResize(() => {
+      refreshCachedCellSize(term);
+      centerScreenVerticalGap(hostEl, term);
     });
     const dispWriteParsed = term.onWriteParsed(() => {
       if (!activeRef.current) dirtyWhileInactiveRef.current = true;
@@ -3824,11 +3826,9 @@ export function TerminalSurface({
       if (externalSizeOverrideRef.current && !paneOwnsFocus() && !windowOwnsActivePane()) return;
       externalSizeOverrideRef.current = false;
 
-      if (cellSizeRef.current[0] <= 1 || cellSizeRef.current[1] <= 1) {
-        refreshCachedCellSize(term);
-      }
-      const [cw, ch] = cellSizeRef.current;
-      const grid = proposeGridFast(w, h, cw, ch);
+      const [cw, ch] = refreshCachedCellSize(term);
+      const availW = resolveLiveResizeContentWidth(w, term);
+      const grid = proposeGridFast(availW, h, cw, ch);
       if (!grid) {
         syncResize(term);
         return;
@@ -4006,6 +4006,7 @@ export function TerminalSurface({
       relayPendingRef.current = [];
       dispScroll.dispose();
       dispRender.dispose();
+      dispResize.dispose();
       dispWriteParsed.dispose();
       dispBuf.dispose();
       dispOsc52.dispose();
@@ -4221,6 +4222,7 @@ export function TerminalSurface({
           Math.abs(w - lastObservedBoxRef.current.w) < 1 &&
           Math.abs(h - lastObservedBoxRef.current.h) < 1;
         if (sameBox) {
+          centerScreenVerticalGap(hostRef.current, term);
           flushPtyResize(term, focusedRef.current);
         } else {
           lastObservedBoxRef.current = { w, h };

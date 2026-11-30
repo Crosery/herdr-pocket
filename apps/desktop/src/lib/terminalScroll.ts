@@ -16,8 +16,8 @@ interface XTermCoreInternals {
     _renderRows?: (start: number, end: number) => void;
     dimensions?: {
       css?: {
-        cell?: { height?: number };
-        canvas?: { height?: number };
+        cell?: { width?: number; height?: number };
+        canvas?: { width?: number; height?: number };
       };
     };
   };
@@ -554,4 +554,87 @@ export function createTerminalWheelController(options: TerminalWheelControllerOp
     resetAltAccumulator,
     dispose,
   };
+}
+
+/**
+ * Measures CSS cell width & height from xterm's authoritative `RenderService.dimensions.css.cell`
+ * (matching `@xterm/addon-fit`). Falls back to `.xterm-screen` division only when RenderService
+ * metrics are unavailable AND the ratio stays within sane bounds for the configured fontSize,
+ * preventing stale pre-resize DOM dimensions (e.g. default 80x24 divided by 175x41) from poisoning
+ * `cellSizeRef` and triggering `368x71` / `84x24` layout jumps.
+ */
+export function measureTerminalCellCss(
+  hostEl: Pick<HTMLElement, "querySelector"> | null | undefined,
+  term: Pick<XTerm, "cols" | "rows" | "options">,
+): [number, number] {
+  const cell = (term as unknown as { _core?: XTermCoreInternals })._core?._renderService?.dimensions?.css?.cell;
+  if (
+    cell &&
+    typeof cell.width === "number" &&
+    Number.isFinite(cell.width) &&
+    cell.width > 0 &&
+    typeof cell.height === "number" &&
+    Number.isFinite(cell.height) &&
+    cell.height > 0
+  ) {
+    return [cell.width, cell.height];
+  }
+
+  const fs = typeof term.options?.fontSize === "number" && term.options.fontSize > 0 ? term.options.fontSize : 14;
+  const lh = typeof term.options?.lineHeight === "number" && term.options.lineHeight > 0 ? term.options.lineHeight : 1.15;
+  const estW = Math.max(5, fs * 0.6);
+  const estH = Math.max(10, fs * lh);
+
+  const screen = hostEl?.querySelector<HTMLElement>(".xterm-screen");
+  if (screen && term.cols > 0 && term.rows > 0 && screen.clientWidth > 0 && screen.clientHeight > 0) {
+    const domW = screen.clientWidth / term.cols;
+    const domH = screen.clientHeight / term.rows;
+    const widthSane = domW >= fs * 0.38 && domW <= fs * 1.15;
+    const heightSane = domH >= fs * 0.8 && domH <= fs * lh * 1.6;
+    if (widthSane && heightSane) {
+      return [domW, domH];
+    }
+  }
+  return [estW, estH];
+}
+
+/**
+ * Computes vertical centering margin ONLY for true sub-row slack (`1 < spare < cellHeight`,
+ * i.e. at most half a row). Large multi-row differences caused by transient resizes or stale
+ * `.xterm-screen` DOM heights return `0` so the terminal is never pushed down by ~180px and clipped.
+ */
+export function computeVerticalCenterMarginPx(
+  hostHeight: number,
+  screenHeight: number,
+  termRows: number,
+  cellHeight: number,
+): number {
+  if (hostHeight <= 0 || termRows <= 0) return 0;
+  const validCellH = Number.isFinite(cellHeight) && cellHeight > 0 ? cellHeight : 0;
+  const expectedH = validCellH > 0 ? Math.round(termRows * validCellH) : 0;
+  const effectiveScreenH =
+    screenHeight > 0 && validCellH > 0 && Math.abs(screenHeight - expectedH) <= validCellH
+      ? screenHeight
+      : expectedH > 0
+        ? expectedH
+        : screenHeight;
+  if (effectiveScreenH <= 0) return 0;
+  const spare = hostHeight - effectiveScreenH;
+  const maxSubRowSlack = validCellH > 0 ? validCellH : 20;
+  if (spare <= 1 || spare >= maxSubRowSlack) return 0;
+  return Math.floor(spare / 2);
+}
+
+/**
+ * Returns the usable terminal content width for `proposeGridFast`, matching `@xterm/addon-fit`
+ * by reserving xterm v6's vertical scrollbar gutter (`overviewRuler.width || 14`) when scrollback > 0.
+ */
+export function resolveLiveResizeContentWidth(
+  hostWidth: number,
+  term: Pick<XTerm, "options">,
+): number {
+  if (hostWidth <= 0) return 0;
+  const scrollback = term.options?.scrollback ?? 0;
+  const scrollbarW = scrollback === 0 ? 0 : term.options?.overviewRuler?.width || 14;
+  return Math.max(0, hostWidth - scrollbarW);
 }

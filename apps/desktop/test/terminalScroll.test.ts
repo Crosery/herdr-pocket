@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  computeVerticalCenterMarginPx,
   createTerminalWheelController,
   isTerminalMouseReport,
   isTerminalRendererReady,
+  measureTerminalCellCss,
   needsTerminalBottomSnap,
   reconcileTerminalBottomSticky,
+  resolveLiveResizeContentWidth,
   snapTerminalViewportImmediate,
 } from "../src/lib/terminalScroll.ts";
 
@@ -527,4 +530,73 @@ test("isTerminalMouseReport distinguishes SGR/X10 mouse sequences from regular u
   assert.equal(isTerminalMouseReport("\x1b[M !#"), true);
   assert.equal(isTerminalMouseReport("ls -la\r"), false);
   assert.equal(isTerminalMouseReport("\x1b[A"), false);
+});
+
+test("measureTerminalCellCss prefers RenderService cell metrics and rejects stale DOM resize ratios", () => {
+  const staleSmallDomHost = {
+    querySelector: () => ({ clientWidth: 672, clientHeight: 408 }) as unknown as HTMLElement,
+  };
+  const staleLargeDomHost = {
+    querySelector: () => ({ clientWidth: 1470, clientHeight: 705 }) as unknown as HTMLElement,
+  };
+
+  // Authoritative RenderService metrics win even when DOM still holds stale 80x24 size after resize(175, 41).
+  const termWithMetrics = {
+    cols: 175,
+    rows: 41,
+    options: { fontSize: 14, lineHeight: 1.15 },
+    _core: {
+      _renderService: {
+        dimensions: { css: { cell: { width: 8.4, height: 17.2 } } },
+      },
+    },
+  };
+  assert.deepEqual(measureTerminalCellCss(staleSmallDomHost, termWithMetrics as never), [8.4, 17.2]);
+
+  // Without RenderService metrics, poisoned 672/175=3.84px (which previously blew up grid to 368x71) is rejected.
+  const termNoMetricsExpanded = {
+    cols: 175,
+    rows: 41,
+    options: { fontSize: 14, lineHeight: 1.15 },
+  };
+  assert.deepEqual(measureTerminalCellCss(staleSmallDomHost, termNoMetricsExpanded as never), [14 * 0.6, 14 * 1.15]);
+
+  // Reverse stale DOM (1470/80=18.375px, which previously collapsed grid to 84x24) is also rejected.
+  const termNoMetricsShrunk = {
+    cols: 80,
+    rows: 24,
+    options: { fontSize: 14, lineHeight: 1.15 },
+  };
+  assert.deepEqual(measureTerminalCellCss(staleLargeDomHost, termNoMetricsShrunk as never), [14 * 0.6, 14 * 1.15]);
+
+  // Sane DOM ratio is accepted when RenderService metrics are unavailable.
+  const saneDomHost = {
+    querySelector: () => ({ clientWidth: 840, clientHeight: 408 }) as unknown as HTMLElement,
+  };
+  assert.deepEqual(
+    measureTerminalCellCss(saneDomHost, { cols: 100, rows: 24, options: { fontSize: 14, lineHeight: 1.15 } } as never),
+    [8.4, 17],
+  );
+});
+
+test("computeVerticalCenterMarginPx clamps to sub-row slack and never creates multi-row top gaps", () => {
+  // Normal sub-row slack (10px left over with 17px rows) centers cleanly by 5px.
+  assert.equal(computeVerticalCenterMarginPx(707, 697, 41, 17), 5);
+  assert.equal(computeVerticalCenterMarginPx(700, 699, 41, 17), 0);
+
+  // Transient 24-row resize inside 765px host (375px spare) must return 0, NOT 187px top white gap!
+  assert.equal(computeVerticalCenterMarginPx(765, 390, 24, 17), 0);
+
+  // Stale 390px screen height while logical term already grew to 44 rows x 17px (=748px) uses expected height cleanly.
+  assert.equal(computeVerticalCenterMarginPx(758, 390, 44, 17), 5);
+  assert.equal(computeVerticalCenterMarginPx(765, 390, 41, 17), 0);
+});
+
+test("resolveLiveResizeContentWidth matches FitAddon scrollbar gutter reservation", () => {
+  assert.equal(resolveLiveResizeContentWidth(1414, { options: { scrollback: 1500 } } as never), 1400);
+  assert.equal(
+    resolveLiveResizeContentWidth(1414, { options: { scrollback: 1500, overviewRuler: { width: 10 } } } as never),
+    1404,
+  );
+  assert.equal(resolveLiveResizeContentWidth(1414, { options: { scrollback: 0 } } as never), 1414);
 });
