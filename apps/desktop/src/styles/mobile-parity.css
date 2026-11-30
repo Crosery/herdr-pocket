@@ -1,28 +1,28 @@
-/* Mobile H5 1:1 Parity Theme & Layout — mirrors apps/mobile/src/theme/tokens.ts */
+/* Mobile H5 1:1 Parity Theme & Layout — follows semantic theme tokens across light, dark & all theme packs */
 
 .mp-shell {
-  --mp-page-top: #FFF8FB;
-  --mp-page-bottom: #FDF3FA;
-  --mp-surface: #FFFFFF;
-  --mp-surface-2: #F8EFF5;
-  --mp-surface-3: #F5E1EC;
-  --mp-ink: #3D2E4F;
-  --mp-muted: #7A6B8D;
-  --mp-faint: #A092B2;
-  --mp-divider: #F2E2EC;
-  --mp-primary: #FF7EA8;
-  --mp-primary-pressed: #EE5F8E;
-  --mp-on-primary: #FFFFFF;
-  --mp-accent-text: #D84B7E;
-  --mp-accent-container: #FFE3EC;
-  --mp-lavender: #9D80E2;
-  --mp-lavender-container: #F1EBFF;
-  --mp-bubble: #FFE3EC;
-  --mp-error: #D9485C;
-  --mp-error-container: #FFE8EB;
-  --mp-hero-start: #FFE3EC;
-  --mp-hero-end: #EDE4FF;
-  --mp-shadow: 0 6px 18px rgba(74, 59, 92, 0.06);
+  --mp-page-top: var(--page-top);
+  --mp-page-bottom: var(--page-bottom);
+  --mp-surface: var(--surface);
+  --mp-surface-2: var(--surface-2);
+  --mp-surface-3: var(--surface-3);
+  --mp-ink: var(--ink);
+  --mp-muted: var(--muted);
+  --mp-faint: var(--faint);
+  --mp-divider: var(--divider);
+  --mp-primary: var(--primary);
+  --mp-primary-pressed: var(--primary-hover);
+  --mp-on-primary: var(--on-primary);
+  --mp-accent-text: var(--accent-text);
+  --mp-accent-container: var(--accent-soft);
+  --mp-lavender: var(--lav);
+  --mp-lavender-container: var(--lav-soft);
+  --mp-bubble: var(--accent-soft);
+  --mp-error: var(--blush-text);
+  --mp-error-container: var(--blush-soft);
+  --mp-hero-start: var(--accent-soft);
+  --mp-hero-end: var(--lav-soft);
+  --mp-shadow: var(--shadow-sm);
 
   height: 100%;
   flex: 1 1 auto;
@@ -63,28 +63,7 @@
 }
 
 :root[data-theme="dark"] .mp-shell {
-  --mp-page-top: #221D2B;
-  --mp-page-bottom: #1E1A26;
-  --mp-surface: #27212F;
-  --mp-surface-2: #312A3B;
-  --mp-surface-3: #3A3246;
-  --mp-ink: #F3EDF7;
-  --mp-muted: #CFC5DA;
-  --mp-faint: #A79DB5;
-  --mp-divider: #3A3246;
-  --mp-primary: #FF7EA8;
-  --mp-primary-pressed: #FF9DBD;
-  --mp-on-primary: #1E1A26;
-  --mp-accent-text: #FF9DBD;
-  --mp-accent-container: #4A2B3A;
-  --mp-lavender: #C9B6F7;
-  --mp-lavender-container: #352C4A;
-  --mp-bubble: #4A2B3A;
-  --mp-error: #FFA3AF;
-  --mp-error-container: #45262C;
-  --mp-hero-start: #4A2B3A;
-  --mp-hero-end: #352C4A;
-  --mp-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
+  --mp-shadow: var(--shadow);
 }
 
 .mp-body {

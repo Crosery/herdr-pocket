@@ -315,32 +315,36 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
                     <span className="truncate">{subLabel}</span>
                   </>
                 ) : null}
-                {ports.length > 0 ? (
-                  <span
-                    className="v3-port-chip"
-                    title={`监听端口 ${ports.map((p) => `:${p.port}`).join("、")}`}
-                  >
-                    <Radio size={9.5} aria-hidden />
-                    <span>:{ports[0]!.port}{ports.length > 1 ? ` +${ports.length - 1}` : ""}</span>
-                  </span>
-                ) : null}
               </span>
-              {showGlyph && placement ? (
-                <SplitMatrixGlyph placement={placement} />
-              ) : badge ? (
-                <span
-                  className={`v3-topo-badge is-${badge.kind}`}
-                  title={
-                    badge.kind === "split" && placement
-                      ? `与另外 ${placement.paneCount - 1} 个窗格在同一窗口分屏（第 ${placement.paneIndex}/${placement.paneCount} 屏）`
-                      : badge.kind === "page" && placement
-                        ? `位于该空间第 ${placement.pageNumber ?? 1} 个独立标签页`
-                        : "尚未在主区打开标签页（点击自动打开）"
-                  }
-                >
-                  {badge.kind === "split" ? <Columns2 size={10} /> : null}
-                  <span>{badge.label}</span>
-                  {badge.slot ? <span className="v3-topo-slot">{badge.slot}</span> : null}
+              {ports.length > 0 || (showGlyph && placement) || badge ? (
+                <span className="v3-agent-sub-end">
+                  {ports.length > 0 ? (
+                    <span
+                      className="v3-port-chip"
+                      title={`监听端口 ${ports.map((p) => `:${p.port}`).join("、")}`}
+                    >
+                      <Radio size={9.5} aria-hidden />
+                      <span>:{ports[0]!.port}{ports.length > 1 ? ` +${ports.length - 1}` : ""}</span>
+                    </span>
+                  ) : null}
+                  {showGlyph && placement ? (
+                    <SplitMatrixGlyph placement={placement} />
+                  ) : badge ? (
+                    <span
+                      className={`v3-topo-badge is-${badge.kind}`}
+                      title={
+                        badge.kind === "split" && placement
+                          ? `与另外 ${placement.paneCount - 1} 个窗格在同一窗口分屏（第 ${placement.paneIndex}/${placement.paneCount} 屏）`
+                          : badge.kind === "page" && placement
+                            ? `位于该空间第 ${placement.pageNumber ?? 1} 个独立标签页`
+                            : "尚未在主区打开标签页（点击自动打开）"
+                      }
+                    >
+                      {badge.kind === "split" ? <Columns2 size={10} /> : null}
+                      <span>{badge.label}</span>
+                      {badge.slot ? <span className="v3-topo-slot">{badge.slot}</span> : null}
+                    </span>
+                  ) : null}
                 </span>
               ) : null}
             </div>

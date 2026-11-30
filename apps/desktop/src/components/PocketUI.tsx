@@ -243,6 +243,8 @@ export interface SelectOption {
   badge?: string;
   tone?: "default" | "accent";
   group?: string;
+  /** Optional color dots (e.g. theme swatches) rendered before the label in trigger & menu items. */
+  swatches?: readonly string[];
 }
 
 const EMPTY_SENTINEL = "__pk_empty__";
@@ -292,6 +294,7 @@ export function PocketSelect({
         badge: o.badge,
         tone: o.tone,
         group: o.group,
+        swatches: o.swatches,
       })),
     [options],
   );
@@ -314,8 +317,18 @@ export function PocketSelect({
     return order;
   }, [hasGroups, safeOptions]);
 
+  const renderSwatches = (swatches?: readonly string[]) =>
+    swatches && swatches.length > 0 ? (
+      <span className="pk-select-swatches" aria-hidden="true">
+        {swatches.slice(0, 4).map((color, idx) => (
+          <i key={`${color}-${idx}`} className="pk-select-swatch" style={{ backgroundColor: color }} />
+        ))}
+      </span>
+    ) : null;
+
   const renderItem = (o: (typeof safeOptions)[number]) => (
     <Select.Item key={o.value} value={o.value} className="pk-select-item">
+      {renderSwatches(o.swatches)}
       <span className={`pk-select-item-text${o.tone === "accent" ? " accent" : ""}${mono && o.tone !== "accent" ? " mono" : ""}`}>
         <Select.ItemText>{o.label}</Select.ItemText>
       </span>
@@ -343,6 +356,7 @@ export function PocketSelect({
         disabled={disabled}
       >
         {prefixIcon ? <span className="pk-select-prefix">{prefixIcon}</span> : null}
+        {renderSwatches(selectedOpt?.swatches)}
         <span className="pk-select-value">
           <Select.Value placeholder={placeholder} />
         </span>

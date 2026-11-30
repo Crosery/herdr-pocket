@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   accessSync,
@@ -23,7 +23,16 @@ import {
   type ToolUpdateItemResult,
   type ToolUpdateJobSnapshot,
 } from "@herdr-pocket/protocol";
-import { VERSION, extractTarGz } from "@herdr-pocket/update";
+import {
+  VERSION,
+  extractTarGz,
+  findLayout,
+  restartService,
+  update as runManagedUpdate,
+  type Layout,
+  type UpdateOptions,
+  type UpdateResult,
+} from "@herdr-pocket/update";
 import { findPrograms, isHerdrWindowClosedError, NoDesktopApp } from "./create.ts";
 import { defaultHcBin } from "./platform.ts";
 import { herdrAppPlaces, herdrAppVersion, releasesUrl } from "./upstream.ts";
@@ -73,7 +82,7 @@ export interface ToolUpdateDeps {
   refreshUpstream: () => Promise<void>;
   getToolBin: (id: "herdr" | "uniflo") => string | undefined;
   setToolBin: (id: "herdr" | "uniflo", bin: string) => void;
-  updateHostd?: () => Promise<ToolUpdateItemResult>;
+  updateHostd?: (onProgress?: (message: string) => void) => Promise<ToolUpdateItemResult>;
   log?: (msg: string) => void;
 }
 
@@ -173,24 +182,118 @@ async function defaultFetchBytes(url: string, timeoutMs: number): Promise<Buffer
   throw new Error(formatFetchError(lastErr));
 }
 
-async function defaultUpdateHostd(): Promise<ToolUpdateItemResult> {
-  const fromVersion = VERSION;
+export interface HostdSelfUpdateHooks {
+  fromVersion?: string;
+  findLayout?: () => Layout;
+  runUpdate?: (opts: UpdateOptions) => Promise<UpdateResult>;
+  scheduleRestart?: (root: string, log: (msg: string) => void) => void;
+  log?: (msg: string) => void;
+}
+
+export function formatHostdUpdateError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || "");
+  if (/not a release install|git checkout|findLayout/i.test(raw)) {
+    return "当前主机以源码/非标准目录运行，不支持远程自更新，请在该电脑更新后重启";
+  }
+  if (/another update is running|\.update\.lock/i.test(raw)) {
+    return "该电脑已有升级任务正在进行，请稍候等待重连";
+  }
+  if (/can't write to|EACCES|EPERM/i.test(raw)) {
+    return `安装目录无写入权限：${raw}`;
+  }
+  if (/timeout|timed out|ETIMEDOUT|aborted/i.test(raw)) {
+    return "下载更新包超时，请检查该电脑网络后重试";
+  }
+  if (/sha256|checksum|mismatch/i.test(raw)) {
+    return `安装包校验失败：${raw}`;
+  }
+  return raw || "后台服务自更新失败";
+}
+
+function progressMessageFromUpdateLog(line: string): string | null {
+  const clean = line.trim();
+  if (!clean) return null;
+  const dlMatch = /^downloading\s+(\d+(?:\.\d+)+(?:-[\w.]+)?)/i.exec(clean);
+  if (dlMatch) return `正在下载 v${dlMatch[1]} 安装包…`;
+  if (/^downloading\b/i.test(clean)) return "正在下载新版本安装包…";
+  if (/^installed\s+(\d+(?:\.\d+)+(?:-[\w.]+)?)/i.test(clean)) {
+    const v = /^installed\s+(\d+(?:\.\d+)+(?:-[\w.]+)?)/i.exec(clean)?.[1];
+    return v ? `已校验并安装 v${v}，准备重启守护进程…` : "已校验并安装新版本，准备重启守护进程…";
+  }
+  if (/mirror|fallback|retry/i.test(clean)) return "正在切换更新源下载…";
+  return null;
+}
+
+/**
+ * Runs a preflighted, tracked in-process hostd self-update: downloads, verifies SHA-256, extracts,
+ * smoke-tests, and swaps the `current` symlink while keeping RPC alive so clients receive real
+ * progress (`tools.updateStatus`) and real errors. Only after the new release is verified on disk
+ * does it schedule the service restart (~450 ms later so the RPC reply flushes cleanly).
+ */
+export async function defaultUpdateHostd(
+  onProgress?: (message: string) => void,
+  hooks: HostdSelfUpdateHooks = {},
+): Promise<ToolUpdateItemResult> {
+  const fromVersion = hooks.fromVersion ?? VERSION;
+  const log = hooks.log ?? (() => {});
+  let layout: Layout;
   try {
-    const bin = process.execPath;
-    const script = process.argv[1];
-    if (!script) throw new Error("找不到当前后台服务入口脚本");
-    const child = spawn(bin, [script, "update"], {
-      detached: true,
-      stdio: "ignore",
-      windowsHide: true,
+    onProgress?.("正在检查安装目录与最新版本…");
+    layout = (hooks.findLayout ?? findLayout)();
+  } catch (e) {
+    return {
+      id: "hostd",
+      ok: false,
+      status: "failed",
+      fromVersion,
+      message: formatHostdUpdateError(e),
+    };
+  }
+
+  try {
+    const res = await (hooks.runUpdate ?? runManagedUpdate)({
+      service: "host",
+      restart: false,
+      layout,
+      log: (line) => {
+        log(`hostd update: ${line}`);
+        const step = progressMessageFromUpdateLog(line);
+        if (step) onProgress?.(step);
+      },
     });
-    child.unref();
+    if (!res.changed) {
+      return {
+        id: "hostd",
+        ok: true,
+        status: "up_to_date",
+        fromVersion: res.from || fromVersion,
+        toVersion: res.to || fromVersion,
+        message: `Pocket 守护进程已是最新 v${res.to || fromVersion}`,
+      };
+    }
+
+    onProgress?.(`已安装 v${res.to}，正在重启守护进程…`);
+    const triggerRestart =
+      hooks.scheduleRestart ??
+      ((root: string, restartLog: (m: string) => void) => {
+        const timer = setTimeout(() => {
+          try {
+            restartService("host", root, restartLog);
+          } catch (err) {
+            restartLog(`hostd restart failed: ${(err as Error)?.message || String(err)}`);
+          }
+        }, 450);
+        timer.unref?.();
+      });
+    triggerRestart(layout.root, log);
+
     return {
       id: "hostd",
       ok: true,
       status: "restarting",
-      fromVersion,
-      message: "已启动后台服务自更新，完成后将自动重连",
+      fromVersion: res.from || fromVersion,
+      toVersion: res.to,
+      message: `已安装 v${res.to}，正在重启并自动重连…`,
     };
   } catch (e) {
     return {
@@ -198,7 +301,7 @@ async function defaultUpdateHostd(): Promise<ToolUpdateItemResult> {
       ok: false,
       status: "failed",
       fromVersion,
-      message: (e as Error).message || "启动后台自更新失败",
+      message: formatHostdUpdateError(e),
     };
   }
 }
@@ -357,9 +460,12 @@ export class ToolUpdateManager {
     try {
       for (const target of snap.targets) {
         snap.current = target;
+        snap.currentMessage = target === "hostd" ? "正在检查安装目录与最新版本…" : `正在更新 ${target}…`;
         let res: ToolUpdateItemResult;
         try {
-          res = await this.updateOne(target);
+          res = await this.updateOne(target, (msg) => {
+            if (snap.current === target && msg) snap.currentMessage = msg;
+          });
         } catch (e) {
           res = {
             id: target,
@@ -375,6 +481,7 @@ export class ToolUpdateManager {
       snap.tools = this.deps.getTools();
     } finally {
       snap.current = undefined;
+      snap.currentMessage = undefined;
       snap.running = false;
       snap.finishedAt = now();
     }
@@ -402,7 +509,7 @@ export class ToolUpdateManager {
     }
   }
 
-  async updateOne(id: HostToolId): Promise<ToolUpdateItemResult> {
+  async updateOne(id: HostToolId, onProgress?: (message: string) => void): Promise<ToolUpdateItemResult> {
     const runCmd = this.deps.runCmd ?? defaultRunCmd;
     const env = this.deps.env ?? process.env;
     const plat = this.deps.platform ?? process.platform;
@@ -411,7 +518,17 @@ export class ToolUpdateManager {
     const tools = this.deps.getTools();
 
     if (id === "hostd") {
-      return (this.deps.updateHostd ?? defaultUpdateHostd)();
+      const fn = this.deps.updateHostd;
+      const res = fn
+        ? await fn(onProgress)
+        : await defaultUpdateHostd(onProgress, {
+            fromVersion: this.deps.hostVersion ?? VERSION,
+            log: this.deps.log,
+          });
+      if (res.ok && res.toVersion) {
+        this.deps.setLatestVersion("hostd", res.toVersion);
+      }
+      return res;
     }
 
     if (id === "hc") {

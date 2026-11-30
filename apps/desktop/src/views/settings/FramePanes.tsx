@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, ArrowUpCircle, Copy, Laptop, Monitor, Plus, QrCode, Radio, RefreshCw, Server, Smartphone, Trash2, Upload, Zap } from "lucide-react";
+import { Activity, ArrowUpCircle, Check, Copy, Laptop, Monitor, Plus, QrCode, Radio, RefreshCw, Server, Smartphone, Trash2, Upload, X, Zap } from "lucide-react";
 import { configKeySpec, type Device } from "@herdr-pocket/protocol";
 import { VendorIcon } from "../../components/MascotAndVendor";
 import { PocketBadge, PocketButton, PocketInput, PocketSelect, PocketSwitch, useToast } from "../../components/PocketUI";
 import { LocalHostDeps } from "../../components/LocalHostDeps";
+import { ThemeStorePanel } from "../../components/ThemeStorePanel";
 import { PermissionCards, prettyHotkey } from "../../components/VoiceInput";
 import { serverLabel } from "../../components/Sidebar";
 import { appVersion, copyToClipboard } from "../../lib/bridge";
@@ -21,6 +22,13 @@ import { native, type LogFolderInfo, type Permissions } from "../../lib/native";
 import { setConfig, useClientConfig } from "../../lib/config";
 import { isMockServer } from "../../lib/mock";
 import { classifyLatency, describeHostTransport, isOlderVersion, summarizeDirectError } from "../../lib/networkMeta";
+import {
+  dismissHostUpgrade,
+  hostUpgradeStore,
+  isHostUpgradeActive,
+  startHostdUpgrade,
+  type HostUpgradeEntry,
+} from "../../lib/hostUpgrade";
 import { ensureDirectLinkNow, measureHostRtt, measureRelayRtt, pingRelay, refreshHostSpaces, rpcCall } from "../../lib/relay";
 import {
   liveStore,
@@ -910,8 +918,10 @@ export function SidebarWorkspaceUxRows() {
 export function LookPane() {
   return (
     <div className="pane">
-      <SetHeading>主题</SetHeading>
+      <PaneTitle title="外观与主题" />
+      <SetHeading>明暗与配色主题</SetHeading>
       <ThemeRow />
+      <ThemeStorePanel />
       <H5LayoutModeRow />
       <SetHeading>大小与字体</SetHeading>
       <TextScaleRow />
@@ -1017,10 +1027,11 @@ function DeviceRow({
   probeRttMs,
   relayRttMs,
   probing,
-  upgrading,
+  upgradeEntry,
   onProbe,
   onTryDirect,
   onUpgradeHostd,
+  onDismissUpgrade,
   onRemove,
 }: {
   item: ClassifiedDevice;
@@ -1030,10 +1041,11 @@ function DeviceRow({
   probeRttMs?: number;
   relayRttMs?: number | null;
   probing?: boolean;
-  upgrading?: boolean;
+  upgradeEntry?: HostUpgradeEntry;
   onProbe?: () => void;
   onTryDirect?: () => void;
   onUpgradeHostd?: () => void;
+  onDismissUpgrade?: () => void;
   onRemove?: () => void;
 }) {
   const { device: d, isCurrentDevice, isLocalHost, isExecutionHost, roleLabel, mergedViewer } = item;
@@ -1045,21 +1057,32 @@ function DeviceRow({
     : null;
   const quality = classifyLatency(shownRtt);
   const directDiag = isHost && online && !directAddr ? summarizeDirectError(directMeta?.lastError) : null;
+  const upgradeActive = isHostUpgradeActive(upgradeEntry);
+  const upgradeElapsedSec = upgradeActive && upgradeEntry ? Math.max(0, Math.floor((Date.now() - upgradeEntry.startedAt) / 1000)) : 0;
   const outdatedHost = isHost && isOlderVersion(d.version, appVersion());
 
   const meta = [
     isHost ? `${agents ?? 0} 个 Agent` : null,
     d.platform,
     d.version ? `v${d.version}` : null,
-    online ? "在线" : `上次 ${relTime(d.lastSeenAt)}`,
+    online ? "在线" : upgradeActive ? "重启中" : `上次 ${relTime(d.lastSeenAt)}`,
   ]
     .filter(Boolean)
     .join(" · ");
   const roleTone = isLocalHost ? "mint" : isExecutionHost ? "lav" : "neutral";
+  const showUpgradeBtn = Boolean(isHost && onUpgradeHostd && (upgradeActive || (online && outdatedHost)));
   const showActionBar = Boolean(
-    (isHost && online && (onProbe || (!directAddr && onTryDirect) || (outdatedHost && onUpgradeHostd))) ||
+    (isHost && online && (onProbe || (!directAddr && onTryDirect))) ||
+      showUpgradeBtn ||
       (isHost && onRemove),
   );
+  const upgradeBtnLabel = upgradeActive
+    ? upgradeEntry?.phase === "restarting"
+      ? "重启重连中…"
+      : "升级中…"
+    : upgradeEntry?.phase === "failed"
+      ? "重试升级"
+      : "升级 hostd";
   return (
     <div className="sf-net-card">
       <div className="sf-net-card-top">
@@ -1075,10 +1098,37 @@ function DeviceRow({
             <span className="truncate">{d.name}</span>
             {isCurrentDevice ? <PocketBadge tone="pink">当前设备 · 本机</PocketBadge> : null}
             <PocketBadge tone={roleTone}>{roleLabel}</PocketBadge>
-            {outdatedHost ? <PocketBadge tone="lav">可升级</PocketBadge> : null}
+            {upgradeActive ? (
+              <PocketBadge tone="sky">升级中</PocketBadge>
+            ) : outdatedHost ? (
+              <PocketBadge tone="lav">可升级</PocketBadge>
+            ) : null}
           </div>
           <div className="sf-net-card-meta">{meta}</div>
           {directDiag ? <div className="sf-net-card-diag">{directDiag}</div> : null}
+          {upgradeEntry ? (
+            <div className={`sf-upgrade-status is-${upgradeEntry.phase}`} role="status" aria-live="polite">
+              {upgradeActive ? (
+                <RefreshCw size={12} className="pk-spin sf-upgrade-ic" aria-hidden />
+              ) : upgradeEntry.phase === "done" ? (
+                <Check size={12} className="sf-upgrade-ic" aria-hidden />
+              ) : null}
+              <span className="sf-upgrade-msg">
+                {upgradeEntry.message}
+                {upgradeActive && upgradeElapsedSec > 0 ? `（${upgradeElapsedSec}s）` : ""}
+              </span>
+              {!upgradeActive && onDismissUpgrade ? (
+                <button
+                  type="button"
+                  className="sf-upgrade-close"
+                  aria-label="关闭升级提示"
+                  onClick={onDismissUpgrade}
+                >
+                  <X size={12} />
+                </button>
+              ) : null}
+            </div>
+          ) : null}
         </div>
         <span className="sf-combo" style={{ flexWrap: "nowrap" }}>
           {isHost && online && transport ? (
@@ -1107,21 +1157,21 @@ function DeviceRow({
       {showActionBar ? (
         <div className="sf-net-card-actions">
           {isHost && online && onProbe ? (
-            <PocketButton size="sm" variant="soft" disabled={probing} onClick={onProbe}>
+            <PocketButton size="sm" variant="soft" disabled={probing || upgradeActive} onClick={onProbe}>
               <Activity size={13} className={probing ? "pk-spin" : undefined} />
               <span>{probing ? "测速中…" : "测速"}</span>
             </PocketButton>
           ) : null}
           {isHost && online && !directAddr && onTryDirect ? (
-            <PocketButton size="sm" variant="ghost" onClick={onTryDirect}>
+            <PocketButton size="sm" variant="ghost" disabled={upgradeActive} onClick={onTryDirect}>
               <Zap size={13} />
               <span>尝试直连</span>
             </PocketButton>
           ) : null}
-          {isHost && online && outdatedHost && onUpgradeHostd ? (
-            <PocketButton size="sm" variant="primary" disabled={upgrading} onClick={onUpgradeHostd}>
-              <ArrowUpCircle size={13} className={upgrading ? "pk-spin" : undefined} />
-              <span>{upgrading ? "升级中…" : "升级 hostd"}</span>
+          {showUpgradeBtn ? (
+            <PocketButton size="sm" variant="primary" disabled={upgradeActive} onClick={onUpgradeHostd}>
+              <ArrowUpCircle size={13} className={upgradeActive ? "pk-spin" : undefined} />
+              <span>{upgradeBtnLabel}</span>
             </PocketButton>
           ) : null}
           {onRemove ? (
@@ -1165,7 +1215,8 @@ export function MachinesPane({
   const [syncingSpaces, setSyncingSpaces] = useState<"sync" | "migrate" | null>(null);
   const [probingAll, setProbingAll] = useState(false);
   const [probingHostId, setProbingHostId] = useState<string | null>(null);
-  const [upgradingHostId, setUpgradingHostId] = useState<string | null>(null);
+  const hostUpgrades = hostUpgradeStore.use((s) => s.byHost);
+  hostUpgradeStore.use((s) => s.tick);
   const status = linkLabel(link);
   const real = Boolean(server && !isMockServer(server));
   const { desktop, mobile, desktopOnlineCount, mobileOnlineCount } = useMemo(
@@ -1237,31 +1288,12 @@ export function MachinesPane({
   );
 
   const runUpgradeHostd = useCallback(
-    async (hostId: string, hostName: string) => {
-      setUpgradingHostId(hostId);
-      try {
-        const res = await rpcCall(hostId, "tools.update", { targets: ["hostd"], waitMs: 15_000 }, 25_000);
-        const item = res.completed?.find((c) => c.id === "hostd");
-        if (item?.status === "failed") {
-          toast(`${hostName} hostd 升级失败：${item.message}`, true);
-        } else if (item?.status === "up_to_date") {
-          toast(`${hostName} hostd 已是最新版本`);
-        } else if (item?.status === "restarting" || item?.status === "updated") {
-          toast(`${hostName} hostd 升级已启动（正在自动重启重连…）`);
-        } else {
-          toast(`${hostName} hostd 升级任务已下发`);
-        }
-      } catch (err) {
-        const msg = (err as Error)?.message || "升级请求失败";
-        toast(
-          /unsupported|unknown/i.test(msg)
-            ? `${hostName} 当前版本不支持远程升级，请在该电脑运行 herdr-pocket update`
-            : `${hostName} 升级 hostd 失败：${msg}`,
-          true,
-        );
-      } finally {
-        setUpgradingHostId((cur) => (cur === hostId ? null : cur));
-      }
+    async (hostId: string, hostName: string, fromVersion?: string) => {
+      await startHostdUpgrade(hostId, hostName, {
+        fromVersion,
+        targetVersion: appVersion(),
+        onToast: toast,
+      });
     },
     [toast],
   );
@@ -1569,7 +1601,7 @@ export function MachinesPane({
                 probeRttMs={isHost ? hostProbeRttMs[id] : undefined}
                 relayRttMs={relayRttMs}
                 probing={probingHostId === id || probingAll}
-                upgrading={upgradingHostId === id}
+                upgradeEntry={isHost ? hostUpgrades[id] : undefined}
                 onProbe={isHost ? () => void runProbeSingleHost(id, item.device.name) : undefined}
                 onTryDirect={
                   isHost
@@ -1579,7 +1611,10 @@ export function MachinesPane({
                       }
                     : undefined
                 }
-                onUpgradeHostd={isHost ? () => void runUpgradeHostd(id, item.device.name) : undefined}
+                onUpgradeHostd={
+                  isHost ? () => void runUpgradeHostd(id, item.device.name, item.device.version) : undefined
+                }
+                onDismissUpgrade={isHost ? () => dismissHostUpgrade(id) : undefined}
                 onRemove={item.isCurrentDevice ? undefined : () => setRemoving(item.device)}
               />
             );

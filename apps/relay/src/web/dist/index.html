@@ -11,7 +11,7 @@
   <meta name="apple-mobile-web-app-title" content="Herdr Pocket" />
   <meta name="application-name" content="Herdr Pocket" />
   <meta name="format-detection" content="telephone=no" />
-  <meta name="theme-color" id="pocket-theme-color" content="#FBF4FC" />
+  <meta name="theme-color" id="pocket-theme-color" content="#FFFFFF" />
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="icon" type="image/x-icon" href="./assets/brand/favicon.ico" />
   <link rel="icon" type="image/png" sizes="64x64" href="./assets/brand/favicon-64.png" />
@@ -27,8 +27,8 @@
         var dark = saved === "dark" || (saved !== "light" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
         var mode = dark ? "dark" : "light";
         var meta = document.getElementById("pocket-theme-color");
-        if (meta) meta.setAttribute("content", dark ? "#1E1A26" : "#FBF4FC");
-        // Installed theme (Settings > Appearance > Theme): paint its tokens before the first frame.
+        if (meta) meta.setAttribute("content", dark ? "#0E0F12" : "#FFFFFF");
+        // Installed theme (Settings > Appearance > Theme): paint its color tokens before the first frame (never fonts).
         var boot = JSON.parse(localStorage.getItem("herdr-pocket-theme-boot-v1") || "null");
         if (boot && typeof boot.id === "string") {
           var vars = boot[mode] || boot[boot.defaultMode === "dark" ? "dark" : "light"];
@@ -36,7 +36,7 @@
           if (vars) {
             for (var k in vars) {
               var v = vars[k];
-              if (/^[a-z0-9-]{1,32}$/.test(k) && typeof v === "string" && v.length <= 600 && !/[;{}<>\\]|url\s*\(|@import|expression\s*\(|javascript:|data:/i.test(v)) {
+              if (k.indexOf("font-") !== 0 && /^[a-z0-9-]{1,32}$/.test(k) && typeof v === "string" && v.length <= 600 && !/[;{}<>\\]|url\s*\(|@import|expression\s*\(|javascript:|data:/i.test(v)) {
                 document.documentElement.style.setProperty("--" + k, v);
               }
             }
@@ -48,8 +48,8 @@
       } catch (e) {}
     })();
   </script>
-  <script type="module" crossorigin src="./assets/index-D_poL5T4.js"></script>
-  <link rel="stylesheet" crossorigin href="./assets/index-BYqtsyC5.css">
+  <script type="module" crossorigin src="./assets/index-aGJGVH1r.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-Ci-3SdzX.css">
 </head>
 <body>
   <div id="root"></div>

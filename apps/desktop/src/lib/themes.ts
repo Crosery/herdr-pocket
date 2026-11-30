@@ -3,7 +3,8 @@
  * mirrors), persistence and live application to CSS tokens and the xterm palette.
  *
  * Spec: https://github.com/Crosery/herdr-pocket-themes (`schema/theme-pack.v1.schema.json`).
- * The default 樱粉 theme (`blush-pink`) is the stylesheet itself: applying it removes every override.
+ * The default Minimal White theme (`minimal-white`) is the stylesheet itself: applying it removes
+ * every color override while strictly preserving user font settings (`--font-*`).
  */
 import { useSyncExternalStore } from "react";
 import { BUILTIN_THEME_JSON } from "./themePresets";
@@ -117,7 +118,7 @@ export type ValidationResult<T> = { ok: true; value: T } | { ok: false; errors: 
 
 // ---------------------------------------------------------------------------------------- spec
 
-export const DEFAULT_THEME_ID = "blush-pink";
+export const DEFAULT_THEME_ID = "minimal-white";
 export const THEME_REPO_URL = "https://github.com/Crosery/herdr-pocket-themes";
 export const OFFICIAL_SOURCE_ID = "official";
 export const OFFICIAL_SOURCE_URL = "https://raw.githubusercontent.com/Crosery/herdr-pocket-themes/main/registry.json";
@@ -142,7 +143,8 @@ export const REQUIRED_TOKEN_KEYS = [
   "shadow-sm", "shadow", "shadow-lg", "btn-glow", "ring-focus", "aura",
 ] as const;
 
-export const OPTIONAL_TOKEN_KEYS = ["r-xs", "r-sm", "r-md", "r-card", "r-xl", "font-body", "font-cute", "font-mono"] as const;
+/** Themes control colors and radii only — typography (`--font-*`) is owned exclusively by user font settings. */
+export const OPTIONAL_TOKEN_KEYS = ["r-xs", "r-sm", "r-md", "r-card", "r-xl"] as const;
 
 export const TERMINAL_KEYS = [
   "background", "foreground", "cursor", "cursorAccent", "selectionBackground",
@@ -574,7 +576,9 @@ const appliedProps = new Set<string>();
 
 /**
  * Applies the active theme's `variants[mode].tokens` as `--<key>` on `<html>` and cleans up
- * overrides when switching back to the 樱粉 default. Returns the mode actually painted.
+ * overrides when switching back to the Minimal White default. Never sets or clears `--font-*`
+ * custom properties, so switching light/dark mode or themes preserves the user's chosen UI font.
+ * Returns the mode actually painted.
  */
 export function applyActiveTheme(resolvedMode: ThemeMode, doc: Document | undefined = typeof document !== "undefined" ? document : undefined): ThemeMode {
   const pack = state.activeId === DEFAULT_THEME_ID ? null : getThemePack(state.activeId);
@@ -585,14 +589,18 @@ export function applyActiveTheme(resolvedMode: ThemeMode, doc: Document | undefi
     const next = new Set<string>();
     if (tokens) {
       for (const [k, v] of Object.entries(tokens)) {
-        if (!ALLOWED_TOKENS.has(k) || !isSafeCssValue(v)) continue;
+        if (k.startsWith("font-") || !ALLOWED_TOKENS.has(k) || !isSafeCssValue(v)) continue;
         root.style.setProperty(`--${k}`, v);
         next.add(`--${k}`);
       }
     }
-    for (const prop of appliedProps) if (!next.has(prop)) root.style.removeProperty(prop);
-    // Also clear boot-script overrides this session never tracked.
-    if (!tokens) for (const k of ALLOWED_TOKENS) root.style.removeProperty(`--${k}`);
+    for (const prop of appliedProps) if (!next.has(prop) && !prop.startsWith("--font-")) root.style.removeProperty(prop);
+    // Also clear boot-script overrides this session never tracked (never touching `--font-*`).
+    if (!tokens) {
+      for (const k of ALLOWED_TOKENS) {
+        if (!k.startsWith("font-")) root.style.removeProperty(`--${k}`);
+      }
+    }
     appliedProps.clear();
     for (const p of next) appliedProps.add(p);
     if (pack) root.setAttribute("data-pocket-theme", pack.id);
@@ -666,7 +674,7 @@ export function importThemeJson(text: string, now = Date.now()): ImportResult {
   }
   const r = validateThemePack(raw);
   if (!r.ok) return r;
-  if (r.value.id === DEFAULT_THEME_ID) return { ok: false, errors: ["blush-pink 是默认主题，请换一个 id 再导入"] };
+  if (r.value.id === DEFAULT_THEME_ID) return { ok: false, errors: [`${DEFAULT_THEME_ID} 是默认主题，请换一个 id 再导入`] };
   const replaced = state.installed.some((t) => t.pack.id === r.value.id) || BUILTIN_BY_ID.has(r.value.id);
   upsertInstalled({ pack: r.value, source: "local", installedAt: now });
   setActiveTheme(r.value.id);
@@ -798,4 +806,43 @@ export function storeEntries(s: ThemeState = state): Array<{ sourceId: string; e
     }
   }
   return out;
+}
+
+export interface InstalledThemeSelectOption {
+  value: string;
+  label: string;
+  badge: string;
+  group?: string;
+  swatches?: readonly string[];
+}
+
+function formatThemeOptionLabel(nameZh: string, name: string): string {
+  const zh = nameZh.trim();
+  const en = name.trim();
+  if (!en || zh.toLowerCase().includes(en.toLowerCase())) return zh;
+  return `${zh} · ${en}`;
+}
+
+/** Builds PocketSelect options (with live color swatches) for every installed, local and built-in theme. */
+export function buildInstalledThemeOptions(s: ThemeState = state, mode: ThemeMode = "light"): InstalledThemeSelectOption[] {
+  const local = availableThemes(s);
+  const custom = local.filter((t) => t.source !== "builtin");
+  const builtins = local.filter((t) => t.source === "builtin");
+  const hasCustom = custom.length > 0;
+  const toOpt = (t: (typeof local)[number], group?: string): InstalledThemeSelectOption => {
+    const pvMode = t.pack.modes.includes(mode) ? mode : t.pack.defaultMode;
+    const sw = t.pack.preview[pvMode] ?? t.pack.preview[t.pack.defaultMode];
+    return {
+      value: t.pack.id,
+      label: formatThemeOptionLabel(t.pack.nameZh, t.pack.name),
+      badge: t.source === "local" ? "本地" : t.source === "store" ? "商店" : "内置",
+      ...(group ? { group } : {}),
+      ...(sw ? { swatches: [sw.page, sw.primary, sw.accent] } : {}),
+    };
+  };
+  if (!hasCustom) return builtins.map((t) => toOpt(t));
+  return [
+    ...custom.map((t) => toOpt(t, "已安装（商店与本地）")),
+    ...builtins.map((t) => toOpt(t, "内置主流主题")),
+  ];
 }

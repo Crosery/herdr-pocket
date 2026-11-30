@@ -1,22 +1,24 @@
 import { useState } from "react";
-import { ChevronLeft, ChevronRight, GraduationCap, Link2, LogOut, Mic, QrCode, RefreshCw, ScrollText, Sliders, Sparkles } from "lucide-react";
+import { ChevronLeft, ChevronRight, GraduationCap, Link2, LogOut, Mic, Palette, QrCode, RefreshCw, ScrollText, Sliders, Sparkles } from "lucide-react";
 import type { PortalDisplayMode } from "@herdr-pocket/protocol";
 import { PROTOCOL_VERSION } from "@herdr-pocket/protocol";
 import { H5InstallAppCard } from "../components/H5InstallAppCard";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
 import { PocketButton, PocketIconButton, PocketModal, PocketSwitch, fs } from "../components/PocketUI";
+import { ThemeStorePanel } from "../components/ThemeStorePanel";
 import { openInteractiveTutorialReplay } from "../components/TutorialSandboxStage";
 import { VoiceInputSetup } from "../components/VoiceInput";
 import { serverLabel } from "../components/Sidebar";
 import { appVersion, isH5Web } from "../lib/bridge";
 import { signOut } from "../lib/relay";
 import { liveStore, settingsStore, updateSettings, type ThemeChoice } from "../lib/store";
+import { getThemePack, themeStore } from "../lib/themes";
 import { updateStore } from "../lib/updates";
 import { AssistantSettings, type AssistantTab } from "../views/settings/AssistantSettings";
 import { LogsPane } from "../views/settings/LogsPane";
 import { UpdatesPane } from "../views/settings/Panes";
 
-type SubPane = "assistant" | "display" | "voice" | "updates" | "logs" | null;
+type SubPane = "assistant" | "themes" | "display" | "voice" | "updates" | "logs" | null;
 
 const LINK_LABELS: Record<string, string> = {
   idle: "未连接",
@@ -63,6 +65,8 @@ export function MobileSettingsTab({
   const showShells = settingsStore.use((s) => s.showShells);
   const link = liveStore.use((s) => s.link);
   const rttMs = liveStore.use((s) => s.rttMs);
+  const activeThemeId = themeStore.use((s) => s.activeId);
+  const activeThemeLabel = getThemePack(activeThemeId)?.nameZh ?? "极简纯白";
   const hasUpdate = updateStore.use((s) => !isH5Web() && Boolean(s.info?.hasUpdate));
 
   const [subPane, setSubPaneState] = useState<SubPane>(null);
@@ -78,13 +82,15 @@ export function MobileSettingsTab({
     const title =
       subPane === "assistant"
         ? "小羊助理设置"
-        : subPane === "display"
-          ? "显示与排版"
-          : subPane === "voice"
-            ? "降噪、声纹与试听"
-            : subPane === "updates"
-              ? "组件与版本更新"
-              : "运行日志与诊断";
+        : subPane === "themes"
+          ? "配色主题与商店"
+          : subPane === "display"
+            ? "显示与排版"
+            : subPane === "voice"
+              ? "降噪、声纹与试听"
+              : subPane === "updates"
+                ? "组件与版本更新"
+                : "运行日志与诊断";
     return (
       <div className="mp-detail-root">
         <div className="mp-detail-header">
@@ -97,6 +103,7 @@ export function MobileSettingsTab({
         </div>
         <div className="mp-scroll">
           {subPane === "assistant" ? <AssistantSettings subTab={assistantTab} onSubTab={setAssistantTab} /> : null}
+          {subPane === "themes" ? <ThemeStorePanel /> : null}
           {subPane === "voice" ? <VoiceInputSetup audioOnly /> : null}
           {subPane === "display" ? (
             <div className="mp-card stack" style={{ gap: 14 }}>
@@ -199,8 +206,8 @@ export function MobileSettingsTab({
       <div className="mp-section-head"><span>外观与显示</span></div>
       <div className="mp-card-list">
         <div style={{ padding: "10px 14px", display: "flex", flexDirection: "column", gap: 8 }}>
-          <div style={{ fontWeight: 700, fontSize: fs(13.5) }}>主题风格</div>
-          <div className="mp-seg" role="tablist" aria-label="主题切换">
+          <div style={{ fontWeight: 700, fontSize: fs(13.5) }}>明暗模式</div>
+          <div className="mp-seg" role="tablist" aria-label="明暗模式">
             {THEMES.map((t) => (
               <button
                 key={t.value}
@@ -215,6 +222,21 @@ export function MobileSettingsTab({
             ))}
           </div>
         </div>
+        <button
+          type="button"
+          className="mp-setting-row"
+          style={{ borderTop: "1px solid var(--mp-divider)" }}
+          onClick={() => openSubPane("themes")}
+        >
+          <div className="row" style={{ gap: 10 }}>
+            <Palette size={17} style={{ color: "var(--mp-accent-text)" }} />
+            <div style={{ fontWeight: 700, fontSize: fs(14) }}>配色主题与商店</div>
+          </div>
+          <div className="row" style={{ gap: 4 }}>
+            <span className="faint" style={{ fontSize: fs(12) }}>{activeThemeLabel}</span>
+            <ChevronRight size={16} className="faint" />
+          </div>
+        </button>
         <button
           type="button"
           className="mp-setting-row"

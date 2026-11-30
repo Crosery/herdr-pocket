@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import type { HostTools } from "@herdr-pocket/protocol";
 import { Host } from "../src/host.ts";
-import { ToolUpdateManager, type ToolUpdateDeps } from "../src/toolUpdate.ts";
+import { ToolUpdateManager, defaultUpdateHostd, type ToolUpdateDeps } from "../src/toolUpdate.ts";
 
 /** Build a deterministic POSIX ustar .tar.gz archive purely in memory (cross-platform). */
 function buildTarGz(files: Array<{ name: string; content: string | Buffer; mode?: number }>): Buffer {
@@ -335,4 +335,88 @@ test("updateApp returns clean Chinese timeout message when fetchBytes aborts wit
   assert.equal(res.status, "failed");
   assert.match(res.message, /连接上游更新源超时/);
   assert.ok(!/The operation was aborted due to timeout/.test(res.message));
+});
+
+test("defaultUpdateHostd preflights layout, streams live progress, verifies install, and defers restart", async () => {
+  // 1) Non-managed layout (e.g. git checkout) fails fast with clear Chinese message.
+  const badLayout = await defaultUpdateHostd(undefined, {
+    fromVersion: "0.2.67",
+    findLayout: () => {
+      throw new Error("not a release install (this looks like a git checkout)");
+    },
+  });
+  assert.equal(badLayout.ok, false);
+  assert.equal(badLayout.status, "failed");
+  assert.match(badLayout.message, /不支持远程自更新/);
+
+  // 2) Already up-to-date reports up_to_date without triggering restart.
+  let restarted = 0;
+  const currentRes = await defaultUpdateHostd(undefined, {
+    fromVersion: "0.2.69",
+    findLayout: () => ({ root: "/tmp/mock-hp", current: "/tmp/mock-hp/current" }),
+    runUpdate: async () => ({ from: "0.2.69", to: "0.2.69", changed: false }),
+    scheduleRestart: () => {
+      restarted += 1;
+    },
+  });
+  assert.equal(currentRes.ok, true);
+  assert.equal(currentRes.status, "up_to_date");
+  assert.equal(restarted, 0);
+
+  // 3) Real update streams progress, swaps symlink with restart:false, and triggers deferred restart.
+  const steps: string[] = [];
+  let restartRoot = "";
+  const okRes = await defaultUpdateHostd((msg) => steps.push(msg), {
+    fromVersion: "0.2.67",
+    findLayout: () => ({ root: "/tmp/mock-hp", current: "/tmp/mock-hp/current" }),
+    runUpdate: async (opts) => {
+      assert.equal(opts.service, "host");
+      assert.equal(opts.restart, false);
+      opts.log?.("downloading 0.2.69 https://example.com/bundle.tar.gz");
+      opts.log?.("installed 0.2.69 (was 0.2.67)");
+      return { from: "0.2.67", to: "0.2.69", changed: true };
+    },
+    scheduleRestart: (root) => {
+      restarted += 1;
+      restartRoot = root;
+    },
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.status, "restarting");
+  assert.equal(okRes.fromVersion, "0.2.67");
+  assert.equal(okRes.toVersion, "0.2.69");
+  assert.equal(restarted, 1);
+  assert.equal(restartRoot, "/tmp/mock-hp");
+  assert.ok(steps.some((s) => s.includes("0.2.69") && s.includes("下载")));
+  assert.ok(steps.some((s) => s.includes("重启")));
+
+  // 4) ToolUpdateManager surfaces live currentMessage while hostd job is in progress.
+  let releaseDownload!: () => void;
+  const gate = new Promise<void>((r) => {
+    releaseDownload = r;
+  });
+  const { mgr } = makeDeps({
+    hostVersion: "0.2.67",
+    updateHostd: async (onProgress) => {
+      onProgress?.("正在下载 v0.2.69 安装包…");
+      await gate;
+      return {
+        id: "hostd",
+        ok: true,
+        status: "restarting",
+        fromVersion: "0.2.67",
+        toVersion: "0.2.69",
+        message: "已安装 v0.2.69，正在重启并自动重连…",
+      };
+    },
+  });
+  const pending = await mgr.startOrJoinUpdate({ targets: ["hostd"], waitMs: 25 });
+  assert.equal(pending.running, true);
+  assert.equal(pending.current, "hostd");
+  assert.equal(pending.currentMessage, "正在下载 v0.2.69 安装包…");
+  releaseDownload();
+  await new Promise((r) => setTimeout(r, 30));
+  const doneSnap = mgr.getStatus(pending.jobId);
+  assert.equal(doneSnap?.running, false);
+  assert.equal(doneSnap?.completed[0]?.toVersion, "0.2.69");
 });

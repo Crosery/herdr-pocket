@@ -10,6 +10,7 @@ import {
 import { PocketButton, useToast } from "../../components/PocketUI";
 import { appVersion } from "../../lib/bridge";
 import { useClientConfig } from "../../lib/config";
+import { hostUpgradeStore, isHostUpgradeActive, startHostdUpgrade } from "../../lib/hostUpgrade";
 import { rpcCall } from "../../lib/relay";
 import { liveStore, relTime } from "../../lib/store";
 import { ConfigSwitch, SetHeading, SetRow } from "./rows";
@@ -95,6 +96,9 @@ function HostToolCard({
   const toast = useToast();
   const [checking, setChecking] = useState(false);
   const [job, setJob] = useState<ToolUpdateJobSnapshot | null>(null);
+  const hostUpgrade = hostUpgradeStore.use((s) => s.byHost[host.id]);
+  hostUpgradeStore.use((s) => s.tick);
+  const hostUpgradeActive = isHostUpgradeActive(hostUpgrade);
   const pollRef = useRef<number | null>(null);
   const finishedJobIdRef = useRef<string | null>(null);
 
@@ -138,6 +142,14 @@ function HostToolCard({
 
   const runUpdate = async (targets: HostToolId[]) => {
     if (!targets.length || job?.running) return;
+    if (targets.length === 1 && targets[0] === "hostd") {
+      await startHostdUpgrade(host.id, host.name, {
+        fromVersion: hostVer || host.version,
+        targetVersion: hostTargetVer,
+        onToast: toast,
+      });
+      return;
+    }
     stopPolling();
     try {
       const snap = await rpcCall(host.id, "tools.update", { targets, waitMs: 12_000 }, 20_000);
@@ -206,8 +218,15 @@ function HostToolCard({
 
   const renderStatus = (id: HostToolId, newer: string | null, known: string | undefined) => {
     const done = job?.completed.find((c) => c.id === id);
-    const active = job?.running && job.current === id;
+    const active = (job?.running && job.current === id) || (id === "hostd" && hostUpgradeActive);
     const queued = job?.running && job.targets.includes(id) && !done && !active;
+    const busyText =
+      id === "hostd" && hostUpgradeActive
+        ? hostUpgrade?.message || "正在更新…"
+        : job?.running && job.current === id
+          ? job.currentMessage || "正在更新…"
+          : "正在更新…";
+    const hostdTerminal = id === "hostd" && !hostUpgradeActive ? hostUpgrade : undefined;
 
     return (
       <span className="tool-actions">
@@ -217,9 +236,20 @@ function HostToolCard({
           <span className="faint">最新</span>
         ) : null}
         {active ? (
-          <span className="tool-status-busy">正在更新…</span>
+          <span className="tool-status-busy" title={busyText}>{busyText}</span>
         ) : queued ? (
           <span className="faint">排队中…</span>
+        ) : hostdTerminal ? (
+          <span className={hostdTerminal.phase === "done" ? "tool-status-ok" : "tool-status-err"} title={hostdTerminal.message}>
+            {hostdTerminal.phase === "done" ? (
+              <>
+                <Check size={12} />
+                <span>已更新</span>
+              </>
+            ) : (
+              "失败"
+            )}
+          </span>
         ) : done ? (
           <span className={done.ok ? "tool-status-ok" : "tool-status-err"} title={done.message}>
             {done.ok ? (
@@ -235,12 +265,12 @@ function HostToolCard({
         <PocketButton
           size="sm"
           variant={newer ? "primary" : "soft"}
-          disabled={Boolean(job?.running) || checking}
+          disabled={Boolean(job?.running) || checking || (id === "hostd" && hostUpgradeActive)}
           onClick={() => void runUpdate([id])}
           title={newer ? `直接更新 ${id} 到 ${newer}` : `检查并更新 ${id}`}
         >
-          <ArrowUpCircle size={12} />
-          <span>{newer ? "更新" : "检查/更新"}</span>
+          <ArrowUpCircle size={12} className={active ? "pk-spin" : undefined} />
+          <span>{active ? "升级中…" : newer ? "更新" : "检查/更新"}</span>
         </PocketButton>
       </span>
     );

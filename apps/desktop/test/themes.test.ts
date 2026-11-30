@@ -51,9 +51,23 @@ function resetState(): void {
   themes.themeStore.reloadFromStorage();
 }
 
-test("built-in offline presets: 6 core packs incl. the exact default blush-pink and minimal-white, all schema-valid", () => {
+test("built-in offline presets: 12 mainstream packs with pure-white minimal-white default, Gruvbox & Catppuccin included, all schema-valid and font-free", () => {
+  assert.equal(themes.DEFAULT_THEME_ID, "minimal-white");
   const ids = themes.BUILTIN_THEMES.map((p) => p.id);
-  assert.deepEqual(ids, ["blush-pink", "minimal-white", "obsidian-slate", "catppuccin", "tokyo-night", "nord"]);
+  assert.deepEqual(ids, [
+    "minimal-white",
+    "obsidian-slate",
+    "blush-pink",
+    "github-clean",
+    "catppuccin",
+    "gruvbox",
+    "tokyo-night",
+    "one-dark",
+    "nord",
+    "dracula",
+    "rose-pine",
+    "solarized",
+  ]);
   for (const p of themes.BUILTIN_THEMES) {
     const r = themes.validateThemePack(p);
     assert.equal(r.ok, true, `${p.id}: ${r.ok ? "" : r.errors.join("; ")}`);
@@ -62,11 +76,46 @@ test("built-in offline presets: 6 core packs incl. the exact default blush-pink 
     }
   }
   assert.equal(themes.REQUIRED_TOKEN_KEYS.length, 56);
-  assert.equal(themes.OPTIONAL_TOKEN_KEYS.length, 8);
-  // Minimal White carries zero pink in its light primary/accent.
+  assert.equal(themes.OPTIONAL_TOKEN_KEYS.length, 5);
+  assert.equal((themes.OPTIONAL_TOKEN_KEYS as readonly string[]).some((k) => k.startsWith("font-")), false);
+  // Minimal White is pure white in light mode and carries zero pink in its light primary/accent.
   const mw = minimal().variants.light!.tokens;
+  assert.equal(mw.page, "#FFFFFF");
+  assert.equal(mw.surface, "#FFFFFF");
   assert.equal(mw.primary, "#18181B");
   assert.equal(/ff8fb3|ff7ea8|ffe3ec/i.test(JSON.stringify(mw)), false);
+});
+
+test("switching light/dark mode or themes NEVER clears or mutates user font CSS variables", () => {
+  resetState();
+  root.style.setProperty("--font-body", '"Maple Mono NF CN", sans-serif');
+  root.style.setProperty("--font-cute", '"Maple Mono NF CN", sans-serif');
+  root.style.setProperty("--font-mono", '"Maple Mono NF CN", monospace');
+
+  // Switching light -> dark -> light on default theme preserves fonts.
+  themes.applyActiveTheme("dark");
+  assert.equal(root.style.getPropertyValue("--font-body"), '"Maple Mono NF CN", sans-serif');
+  assert.equal(root.style.getPropertyValue("--font-cute"), '"Maple Mono NF CN", sans-serif');
+  assert.equal(root.style.getPropertyValue("--font-mono"), '"Maple Mono NF CN", monospace');
+
+  // Switching to blush-pink, then tokyo-night, then back to minimal-white preserves fonts.
+  themes.setActiveTheme("blush-pink");
+  assert.equal(root.style.getPropertyValue("--font-body"), '"Maple Mono NF CN", sans-serif');
+  themes.setActiveTheme("tokyo-night");
+  assert.equal(root.style.getPropertyValue("--font-body"), '"Maple Mono NF CN", sans-serif');
+  themes.setActiveTheme("minimal-white");
+  assert.equal(root.style.getPropertyValue("--font-body"), '"Maple Mono NF CN", sans-serif');
+  assert.equal(root.style.getPropertyValue("--font-cute"), '"Maple Mono NF CN", sans-serif');
+  assert.equal(root.style.getPropertyValue("--font-mono"), '"Maple Mono NF CN", monospace');
+  // Only font props remain on root.style; all theme color overrides are cleared.
+  assert.deepEqual([...root.style.props.keys()].sort(), ["--font-body", "--font-cute", "--font-mono"]);
+
+  // Font tokens in theme packs are explicitly rejected by validateThemePack.
+  const withFont = minimal() as Record<string, any>;
+  withFont.id = "bad-font-theme";
+  withFont.variants.light.tokens["font-body"] = "Comic Sans MS";
+  const r = themes.validateThemePack(withFont);
+  assert.equal(r.ok, false);
 });
 
 test("validateThemePack enforces schema v1 and blocks CSS injection", () => {
@@ -241,7 +290,7 @@ test("install from store (SHA-256 verified) applies DOM tokens + xterm palette; 
   await themes.installThemeFromStore(themes.OFFICIAL_SOURCE_ID, reg.themes[0] as never, { fetchImpl, staggerMs: 0 });
   assert.equal(themes.themeStore.get().activeId, "test-dusk");
   assert.equal(root.style.getPropertyValue("--primary"), "#18181B");
-  assert.equal(root.style.getPropertyValue("--page"), "#F7F8FA");
+  assert.equal(root.style.getPropertyValue("--page"), "#FFFFFF");
   assert.equal(attrs.get("data-pocket-theme"), "test-dusk");
   assert.equal(getTerminalThemeSpec("light").theme.background, "#FFFFFF");
   assert.equal(getTerminalThemeSpec("dark").theme.background, "#0B0C0F");
@@ -250,7 +299,7 @@ test("install from store (SHA-256 verified) applies DOM tokens + xterm palette; 
   themes.applyActiveTheme("dark");
   assert.equal(root.style.getPropertyValue("--primary"), "#E4E4E7");
 
-  themes.setActiveTheme("blush-pink");
+  themes.setActiveTheme("minimal-white");
   assert.equal(root.style.props.size, 0, "default theme leaves zero overrides");
   assert.equal(attrs.has("data-pocket-theme"), false);
   assert.equal(mem.has(themes.THEME_BOOT_KEY), false);
@@ -261,7 +310,7 @@ test("install from store (SHA-256 verified) applies DOM tokens + xterm palette; 
   themes.themeStore.reloadFromStorage();
   assert.equal(themes.themeStore.get().activeId, "test-dusk");
   themes.uninstallTheme("test-dusk");
-  assert.equal(themes.themeStore.get().activeId, "blush-pink");
+  assert.equal(themes.themeStore.get().activeId, "minimal-white");
   assert.equal(root.style.props.size, 0);
 });
 
@@ -293,7 +342,7 @@ test("local JSON import validates with Chinese feedback, updates the same id, an
   assert.equal(ev.ok, false);
   if (!ev.ok) assert.ok(ev.errors.some((e) => /不安全/.test(e)));
   const def = themes.importThemeJson(JSON.stringify(themes.BUILTIN_THEMES[0]));
-  assert.equal(def.ok, false, "blush-pink id is reserved for the default");
+  assert.equal(def.ok, false, "minimal-white id is reserved for the default");
 
   const mine = minimal() as any;
   mine.id = "my-theme";
@@ -320,8 +369,45 @@ test("stylesheets: no stray pink literals left in terminal/app CSS; H5 parity fo
   const app = css("app.css");
   assert.equal(/rgba\(184, 58, 82|#ec4899|#e11d48|#f43f5e|rgba\(244, 63, 94/i.test(app), false);
   const mp = css("mobile-parity.css");
-  assert.match(mp, /:root\[data-pocket-theme\] \.mp-shell \{[^}]*--mp-primary: var\(--primary\);/);
-  assert.equal(/rgba\(255, 126, 168/.test(mp), false);
+  assert.match(mp, /\.mp-shell \{[^}]*--mp-primary: var\(--primary\);/);
+  assert.equal(/rgba\(255, 126, 168|#FF7EA8|#FFE3EC/i.test(mp), false);
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
   assert.ok(html.includes(themes.THEME_BOOT_KEY), "index.html boot script paints the cached theme before first frame");
+  assert.ok(html.includes('k.indexOf("font-") !== 0'), "index.html boot script never overwrites user fonts");
+  const lookPane = readFileSync(new URL("../src/views/settings/FramePanes.tsx", import.meta.url), "utf8");
+  assert.match(lookPane, /<ThemeStorePanel \/>/, "Desktop LookPane must render ThemeStorePanel");
+  const panel = readFileSync(new URL("../src/components/ThemeStorePanel.tsx", import.meta.url), "utf8");
+  assert.match(panel, /<PocketSelect[\s\S]*ariaLabel="选择当前配色主题"/, "ThemeStorePanel top area must expose PocketSelect theme switcher");
+});
+
+test("buildInstalledThemeOptions exposes all installed/built-in/local themes with swatches and groups custom packs first", () => {
+  resetState();
+  const baseOpts = themes.buildInstalledThemeOptions(themes.themeStore.get(), "light");
+  assert.equal(baseOpts.length, 12);
+  assert.equal(baseOpts.every((o) => !o.group), true, "flat list when only built-in packs exist");
+  const gruv = baseOpts.find((o) => o.value === "gruvbox");
+  assert.ok(gruv);
+  assert.equal(gruv.label, "Gruvbox 复古暖调");
+  assert.deepEqual(gruv.swatches, ["#F2E5BC", "#AF3A03", "#F6DFC9"]);
+  const cat = baseOpts.find((o) => o.value === "catppuccin");
+  assert.ok(cat);
+  assert.equal(cat.label, "Catppuccin 小猫柔彩");
+
+  const darkOpts = themes.buildInstalledThemeOptions(themes.themeStore.get(), "dark");
+  const gruvDark = darkOpts.find((o) => o.value === "gruvbox");
+  assert.deepEqual(gruvDark?.swatches, ["#1D2021", "#FABD2F", "#44371B"]);
+
+  // Importing a local pack puts it at the top under 已安装（商店与本地）.
+  const custom = minimal() as any;
+  custom.id = "custom-vesper";
+  custom.name = "Custom Vesper";
+  custom.nameZh = "自定义暮光";
+  const r = themes.importThemeJson(JSON.stringify(custom));
+  assert.equal(r.ok, true);
+  const withCustom = themes.buildInstalledThemeOptions(themes.themeStore.get(), "dark");
+  assert.equal(withCustom.length, 13);
+  assert.equal(withCustom[0]!.value, "custom-vesper");
+  assert.equal(withCustom[0]!.group, "已安装（商店与本地）");
+  assert.equal(withCustom[0]!.badge, "本地");
+  assert.equal(withCustom[1]!.group, "内置主流主题");
 });

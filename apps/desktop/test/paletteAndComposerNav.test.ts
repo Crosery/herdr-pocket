@@ -107,6 +107,22 @@ test("click/tap snap: a collapsed caret inside a pill moves to the nearer bounda
   assert.equal(snapCollapsedCaretOutsideTokens(tk, midpoint, midpoint), even.length);
 });
 
+test("nav-mode snap NEVER traps a rightward caret on the left of a pill (e.g. Option+Right or Ctrl+F from 0)", () => {
+  const text = `${IMG1} 你好`;
+  const toks = findStagedAttachmentTokens(text, staged(IMG1));
+  const e = IMG1.length; // 7
+  // Caret was at 0 (left of pill) and keyboard nav landed at 1, 2, or 3 inside `[图片 #1]`:
+  // must advance to `e` (right of pill), never bounce back to 0!
+  for (const landed of [1, 2, 3, 4, 5, 6]) {
+    assert.equal(snapCollapsedCaretOutsideTokens(toks, landed, landed, 0, "nav"), e, `rightward nav landed=${landed}`);
+  }
+  // Caret was at `e` or past `e` and keyboard nav moved left into pill: must land at 0!
+  for (const landed of [1, 2, 3, 4, 5, 6]) {
+    assert.equal(snapCollapsedCaretOutsideTokens(toks, landed, landed, e, "nav"), 0, `leftward nav landed=${landed}`);
+    assert.equal(snapCollapsedCaretOutsideTokens(toks, landed, landed, e + 1, "nav"), 0, `leftward nav from trailing space landed=${landed}`);
+  }
+});
+
 // ------------------------------------------------------------------ search palette
 
 const NOW = 10_000_000;

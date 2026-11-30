@@ -1497,6 +1497,8 @@ export interface ToolUpdateJobSnapshot {
   targets: HostToolId[];
   completed: ToolUpdateItemResult[];
   current?: HostToolId;
+  /** Optional human-readable live step message for the currently running target (e.g. downloading/verifying). */
+  currentMessage?: string;
   tools: HostTools;
   hostVersion: string;
   startedAt: number;

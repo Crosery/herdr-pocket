@@ -2270,9 +2270,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   leadingSlashRef.current = leadingSlash;
   const composerComposingRef = useRef(composerComposing);
   composerComposingRef.current = composerComposing;
-  const pendingAttTokensRef = useRef<string[]>([]);
+  const pendingAttTokensRef = useRef<
+    Array<{ tokens: string[]; insertRange?: { start: number; end: number; snapshotValue: string } }>
+  >([]);
   const attBackdropRef = useRef<HTMLDivElement | null>(null);
   const composerPointerDownRef = useRef(false);
+  const composerPointerSelectRef = useRef(false);
   const composerLastCaretRef = useRef<number | null>(null);
   const liveAttachmentTokens = useMemo(() => {
     const s = new Set<string>();
@@ -2283,8 +2286,19 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   }, [attachments]);
   const liveAttachmentTokensRef = useRef(liveAttachmentTokens);
   liveAttachmentTokensRef.current = liveAttachmentTokens;
-  /** Keeps a collapsed click/tap caret out of staged `[图片 #n]` / `[文件 #n]` pills. */
-  const snapComposerCaret = (el: HTMLTextAreaElement) => {
+  useEffect(() => {
+    const clearPointer = () => {
+      composerPointerDownRef.current = false;
+    };
+    window.addEventListener("mouseup", clearPointer);
+    window.addEventListener("pointerup", clearPointer);
+    return () => {
+      window.removeEventListener("mouseup", clearPointer);
+      window.removeEventListener("pointerup", clearPointer);
+    };
+  }, []);
+  /** Keeps a collapsed caret out of staged `[图片 #n]` / `[文件 #n]` pills without trapping rightward navigation. */
+  const snapComposerCaret = (el: HTMLTextAreaElement, mode: "click" | "nav" = "nav") => {
     const start = el.selectionStart ?? 0;
     const end = el.selectionEnd ?? 0;
     if (composerComposingRef.current || liveAttachmentTokensRef.current.size === 0 || start !== end) {
@@ -2292,7 +2306,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       return;
     }
     const tokens = findStagedAttachmentTokens(el.value, liveAttachmentTokensRef.current);
-    const snapped = snapCollapsedCaretOutsideTokens(tokens, start, end, composerLastCaretRef.current);
+    const snapped = snapCollapsedCaretOutsideTokens(tokens, start, end, composerLastCaretRef.current, mode);
     if (snapped !== null && snapped !== start) {
       el.setSelectionRange(snapped, snapped);
       composerLastCaretRef.current = snapped;
@@ -2305,22 +2319,20 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const parts = splitComposerAttachmentTokens(composerInputValue, liveAttachmentTokens);
     return parts.some((p) => p.kind === "token") ? parts : null;
   }, [composerInputValue, liveAttachmentTokens]);
+  const showAttBackdrop = Boolean(composerAttParts && !composerComposing);
   useLayoutEffect(() => {
     const bd = attBackdropRef.current;
     const ta = composer.textareaRef.current;
     if (!bd || !ta) return;
     const sync = () => {
       bd.scrollTop = ta.scrollTop;
-      if (ta.offsetHeight > 0) {
-        bd.style.height = `${ta.offsetHeight}px`;
-      }
     };
     sync();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(sync);
     ro.observe(ta);
     return () => ro.disconnect();
-  }, [composerInputValue, composerAttParts, composer.textareaRef]);
+  }, [composerInputValue, showAttBackdrop, composer.textareaRef]);
 
   const applyDeferredAttachmentTokens = useCallback(
     (tokens: string[], insertRange?: { start: number; end: number; snapshotValue: string }) => {
@@ -2339,13 +2351,18 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       }
       const { text: nextInput, caret } = insertAttachmentPlaceholders(curInput, selStart, selEnd, tokens);
       const nextFull = slash ? `${slash.rawToken} ${nextInput}` : nextInput;
+      // Write synchronously to the DOM textarea and lock the caret BEFORE React commits so WKWebView
+      // can never reset selection to index 0 (left of `[图片 #1]`).
+      composer.applyValue(nextInput, caret, true);
+      composerLastCaretRef.current = caret;
       setText(nextFull);
       requestAnimationFrame(() => {
         const node = composer.textareaRef.current;
-        if (!node) return;
+        if (!node || node.value !== nextInput) return;
         node.focus({ preventScroll: true });
         const clamped = Math.min(caret, node.value.length);
         node.setSelectionRange(clamped, clamped);
+        composerLastCaretRef.current = clamped;
         composer.syncSize();
       });
     },
@@ -2355,7 +2372,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   useEffect(() => {
     if (composerComposing || pendingAttTokensRef.current.length === 0) return;
     const queued = pendingAttTokensRef.current.splice(0);
-    applyDeferredAttachmentTokens(queued);
+    for (const batch of queued) {
+      applyDeferredAttachmentTokens(batch.tokens, batch.insertRange);
+    }
   }, [composerComposing, applyDeferredAttachmentTokens]);
 
   const stageAttachmentsAtCursor = useCallback(
@@ -2393,7 +2412,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
       const newTokens = tagged.map((a) => a.placeholder!);
       if (composerComposingRef.current) {
-        pendingAttTokensRef.current.push(...newTokens);
+        pendingAttTokensRef.current.push({ tokens: newTokens, insertRange });
         return;
       }
       applyDeferredAttachmentTokens(newTokens, insertRange);
@@ -3354,24 +3373,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 }}
               />
             ) : null}
-            <div
-              className={`composer-textarea-stage${composerAttParts && !composerComposing ? " has-att-highlights" : ""}`}
-            >
-              {composerAttParts && !composerComposing ? (
-                <div ref={attBackdropRef} className="composer-att-backdrop" aria-hidden="true">
-                  {composerAttParts.map((part, idx) =>
-                    part.kind === "token" ? (
-                      <ComposerAttachmentMark key={idx} token={part.text} kind={part.attKind || "image"} />
-                    ) : (
-                      <span key={idx}>{part.text}</span>
-                    ),
-                  )}
-                  {composerInputValue.endsWith("\n") ? "\u200b" : null}
-                </div>
-              ) : null}
+            <div className={`composer-textarea-stage${showAttBackdrop ? " has-att-highlights" : ""}`}>
               <textarea
                 {...composer.textareaProps}
-                spellCheck={composerAttParts ? false : undefined}
+                spellCheck={false}
                 onScroll={(e) => {
                   if (attBackdropRef.current) {
                     attBackdropRef.current.scrollTop = e.currentTarget.scrollTop;
@@ -3379,15 +3384,20 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 }}
                 onMouseDown={() => {
                   composerPointerDownRef.current = true;
+                  composerPointerSelectRef.current = true;
                 }}
                 onMouseUp={(e) => {
                   composerPointerDownRef.current = false;
-                  snapComposerCaret(e.currentTarget);
+                  composerPointerSelectRef.current = true;
+                  snapComposerCaret(e.currentTarget, "click");
+                  requestAnimationFrame(() => {
+                    composerPointerSelectRef.current = false;
+                  });
                 }}
                 onSelect={(e) => {
-                  // Mid-drag selections are left alone; the mouseup handles the final click caret.
+                  // Mid-drag selections are left alone; mouseup handles click snap.
                   if (composerPointerDownRef.current) return;
-                  snapComposerCaret(e.currentTarget);
+                  snapComposerCaret(e.currentTarget, composerPointerSelectRef.current ? "click" : "nav");
                 }}
                 onKeyDown={(e) => {
                 if (slashOpen && matchedSlash.length > 0 && !e.nativeEvent.isComposing) {
@@ -3443,15 +3453,18 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                   }
                   return;
                 }
-                if (
-                  (e.key === "ArrowLeft" || e.key === "ArrowRight") &&
-                  !e.nativeEvent.isComposing &&
-                  !composerComposingRef.current &&
-                  !e.metaKey &&
-                  !e.ctrlKey &&
-                  !e.altKey &&
-                  liveAttachmentTokens.size > 0
-                ) {
+                const navDir: "left" | "right" | null =
+                  (e.key === "ArrowLeft" || e.key === "ArrowRight") && !e.metaKey && !e.ctrlKey
+                    ? e.key === "ArrowLeft"
+                      ? "left"
+                      : "right"
+                    : e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "f" || e.key === "F")
+                      ? "right"
+                      : e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "b" || e.key === "B")
+                        ? "left"
+                        : null;
+                if (navDir && !e.nativeEvent.isComposing && liveAttachmentTokens.size > 0) {
+                  composer.cancelStaleComposition();
                   const el = e.currentTarget;
                   const tokens = findStagedAttachmentTokens(el.value, liveAttachmentTokens);
                   const step = computeArrowStepAcrossTokens(
@@ -3459,7 +3472,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                     tokens,
                     el.selectionStart ?? 0,
                     el.selectionEnd ?? 0,
-                    e.key === "ArrowLeft" ? "left" : "right",
+                    navDir,
                     e.shiftKey,
                     el.selectionDirection ?? "none",
                   );
@@ -3520,6 +3533,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                         : `发给 ${clip(agent.name || agent.title || agent.harness, 16)}（/ 命令 · 可拖入或粘贴文件）`
               }
               onPaste={(e) => {
+                // Pasting into the textarea is never an active IME composition; self-heal any stuck flag
+                // (e.g. from macOS voice dictation tools) so text syncs immediately and tokens insert inline.
+                composer.cancelStaleComposition();
                 const files = extractClipboardFiles(e.clipboardData);
                 if (files.length) {
                   e.preventDefault();
@@ -3532,6 +3548,22 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 }
               }}
               />
+              <div
+                ref={attBackdropRef}
+                className={`composer-att-backdrop${showAttBackdrop ? "" : " is-hidden"}`}
+                aria-hidden="true"
+              >
+                {showAttBackdrop && composerAttParts
+                  ? composerAttParts.map((part, idx) =>
+                      part.kind === "token" ? (
+                        <ComposerAttachmentMark key={idx} token={part.text} kind={part.attKind || "image"} />
+                      ) : (
+                        <span key={idx}>{part.text}</span>
+                      ),
+                    )
+                  : null}
+                {showAttBackdrop && composerInputValue.endsWith("\n") ? "\u200b" : null}
+              </div>
             </div>
           </div>
           <div className="composer-foot">

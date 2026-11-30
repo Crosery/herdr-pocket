@@ -124,6 +124,7 @@ export function useComposerInput(
   const roRef = useRef<ResizeObserver | null>(null);
   const lastWidthRef = useRef<number>(-1);
   const gateRef = useRef<ComposerImeGate>(createImeGate());
+  const pendingCaretRef = useRef<{ value: string; pos: number } | null>(null);
   const valueRef = useRef(value);
   const onSubmitRef = useRef(onSubmit);
   const onSteerRef = useRef(onSteerSubmit);
@@ -183,11 +184,50 @@ export function useComposerInput(
     if (unmanagedDuringIme && !gateRef.current.composing && el && el.value !== value) {
       el.value = value;
     }
+    const pending = pendingCaretRef.current;
+    if (el && pending && pending.value === value && el.value === value) {
+      pendingCaretRef.current = null;
+      const clamped = Math.max(0, Math.min(pending.pos, el.value.length));
+      if (document.activeElement === el) {
+        el.setSelectionRange(clamped, clamped);
+      }
+    }
     resizeComposerTextarea(el, gateRef.current.composing);
   }, [unmanagedDuringIme, value]);
 
   const syncSize = useCallback(() => {
     resizeComposerTextarea(textareaRef.current, gateRef.current.composing);
+  }, []);
+
+  /**
+   * Synchronously writes a programmatic value (such as inserting an inline `[图片 #1]` token) into
+   * the uncontrolled textarea and locks the caret to `caretPos`, preventing React/WebKit commit
+   * races from resetting selection back to index 0.
+   */
+  const applyValue = useCallback((nextValue: string, caretPos?: number, focus = true) => {
+    const el = textareaRef.current;
+    const pos = typeof caretPos === "number" ? Math.max(0, Math.min(caretPos, nextValue.length)) : nextValue.length;
+    pendingCaretRef.current = { value: nextValue, pos };
+    if (!el) return;
+    if (el.value !== nextValue) {
+      el.value = nextValue;
+    }
+    if (focus) {
+      el.focus({ preventScroll: true });
+    }
+    if (document.activeElement === el || focus) {
+      el.setSelectionRange(pos, pos);
+    }
+    resizeComposerTextarea(el, false);
+  }, []);
+
+  /** Clears a stale `composing` flag (e.g. when a macOS voice tool pastes without firing compositionend). */
+  const cancelStaleComposition = useCallback(() => {
+    if (!gateRef.current.composing) return;
+    gateRef.current.composing = false;
+    setIsComposing(false);
+    setHasComposingText(false);
+    onCompChangeRef.current?.(false);
   }, []);
 
   const syncHasText = (raw: string) => {
@@ -245,14 +285,32 @@ export function useComposerInput(
 
   const onChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
     const el = e.currentTarget;
-    const evComposing =
-      gateRef.current.composing ||
-      Boolean((e.nativeEvent as unknown as { isComposing?: boolean } | undefined)?.isComposing);
+    const nativeEv = e.nativeEvent as unknown as { isComposing?: boolean; inputType?: string } | undefined;
+    const nativeComposing = Boolean(nativeEv?.isComposing);
+    const inputType = nativeEv?.inputType ?? "";
+    // Self-heal stuck composition when a non-IME edit (e.g. voice tool synthetic Cmd+V paste or
+    // deletion) arrives with `isComposing === false`.
+    if (
+      gateRef.current.composing &&
+      !nativeComposing &&
+      (inputType === "insertFromPaste" ||
+        inputType === "insertFromDrop" ||
+        inputType === "deleteByCut" ||
+        inputType === "deleteContentBackward" ||
+        inputType === "deleteContentForward" ||
+        inputType === "insertText")
+    ) {
+      gateRef.current.composing = false;
+      setIsComposing(false);
+      onCompChangeRef.current?.(false);
+    }
+    const evComposing = gateRef.current.composing || nativeComposing;
     if (evComposing) {
       syncHasText(el.value);
       resizeComposerTextarea(el, true);
       return;
     }
+    pendingCaretRef.current = null;
     setHasComposingText(false);
     onValueChangeRef.current?.(el.value);
     resizeComposerTextarea(el, false);
@@ -301,6 +359,8 @@ export function useComposerInput(
     hasText: Boolean(value.trim()) || (isComposing && hasComposingText),
     readValue,
     clearValue,
+    applyValue,
+    cancelStaleComposition,
     syncSize,
     textareaProps: {
       ref: setTextareaNode,

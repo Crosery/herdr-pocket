@@ -128,13 +128,13 @@ export function ThemeRow() {
   const toast = useToast();
   const theme = useClientConfig().general.theme;
   return (
-    <SetRow title="外观">
-      <div className="segmented" role="radiogroup" aria-label="外观">
+    <SetRow title="明暗模式" about="仅切换浅色与深色外观，不会改动你设置的 UI 字体与终端字体">
+      <div className="segmented" role="radiogroup" aria-label="明暗模式">
         {(
           [
             ["system", "跟随系统"],
             ["light", "浅色"],
-            ["dark", "暗色"],
+            ["dark", "深色"],
           ] as const
         ).map(([v, label]) => (
           <button

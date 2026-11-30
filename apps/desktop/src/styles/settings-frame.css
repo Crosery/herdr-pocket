@@ -703,8 +703,8 @@
   padding: 10px 12px;
   border-radius: 8px;
   border: 1px solid var(--divider);
-  background: #16141d;
-  color: #f4eef8;
+  background: var(--tp-term-bg);
+  color: var(--tp-term-fg);
   white-space: nowrap;
   overflow-x: auto;
 }
@@ -1359,4 +1359,69 @@
   .sf-sound-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
+
+.sf-upgrade-status {
+  margin-top: 6px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.4;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sf-upgrade-status.is-starting,
+.sf-upgrade-status.is-running,
+.sf-upgrade-status.is-restarting {
+  background: var(--sky-soft);
+  border-color: color-mix(in srgb, var(--sky-text) 28%, transparent);
+  color: var(--sky-text);
+}
+
+.sf-upgrade-status.is-done {
+  background: var(--mint-soft);
+  border-color: color-mix(in srgb, var(--mint-text) 28%, transparent);
+  color: var(--mint-text);
+}
+
+.sf-upgrade-status.is-failed {
+  background: var(--blush-soft);
+  border-color: color-mix(in srgb, var(--blush-text) 28%, transparent);
+  color: var(--blush-text);
+}
+
+.sf-upgrade-ic {
+  flex: none;
+}
+
+.sf-upgrade-msg {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sf-upgrade-close {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.72;
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.sf-upgrade-close:hover {
+  opacity: 1;
+  background: color-mix(in srgb, currentColor 12%, transparent);
 }

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Check, Copy, Download, FileJson, Globe, Plus, RefreshCw, Search, Store, Trash2, Upload } from "lucide-react";
-import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketSwitch, useToast } from "./PocketUI";
+import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketSelect, PocketSwitch, useToast } from "./PocketUI";
 import { copyToClipboard } from "../lib/bridge";
 import { settingsStore } from "../lib/store";
 import {
@@ -9,6 +9,7 @@ import {
   THEME_REPO_URL,
   addThemeSource,
   availableThemes,
+  buildInstalledThemeOptions,
   exportThemeTemplate,
   importThemeJson,
   installThemeFromStore,
@@ -25,6 +26,8 @@ import {
   type ThemeSourceKind,
 } from "../lib/themes";
 import "../styles/theme-store.css";
+
+export { buildInstalledThemeOptions };
 
 export type ThemeFilter = "all" | "installed" | "store";
 
@@ -103,7 +106,15 @@ export function themeSourceBadge(source: ThemeSourceKind, installed: boolean): {
   return installed ? { label: "已安装", tone: "mint" } : { label: "商店", tone: "lav" };
 }
 
-function Preview({ sw }: { sw: ThemePreviewSwatches | undefined }) {
+function Preview({
+  sw,
+  interactive,
+  onClick,
+}: {
+  sw: ThemePreviewSwatches | undefined;
+  interactive?: boolean;
+  onClick?: () => void;
+}) {
   if (!sw) return <div className="ts-preview is-empty" aria-hidden="true" />;
   const style = {
     "--tp-page": sw.page,
@@ -113,7 +124,12 @@ function Preview({ sw }: { sw: ThemePreviewSwatches | undefined }) {
     "--tp-accent": sw.accent,
   } as CSSProperties;
   return (
-    <div className="ts-preview" style={style} aria-hidden="true">
+    <div
+      className={`ts-preview${interactive ? " is-clickable" : ""}`}
+      style={style}
+      aria-hidden="true"
+      onClick={interactive ? onClick : undefined}
+    >
       <span className="ts-pv-side">
         <i />
         <i />
@@ -125,7 +141,15 @@ function Preview({ sw }: { sw: ThemePreviewSwatches | undefined }) {
           <i className="ts-pv-ink short" />
           <i className="ts-pv-accent" />
         </span>
-        <i className="ts-pv-primary" />
+        <span className="ts-pv-foot">
+          <span className="ts-pv-dots">
+            <i style={{ backgroundColor: sw.page }} />
+            <i style={{ backgroundColor: sw.surface }} />
+            <i style={{ backgroundColor: sw.primary }} />
+            <i style={{ backgroundColor: sw.accent }} />
+          </span>
+          <i className="ts-pv-primary" />
+        </span>
       </span>
     </div>
   );
@@ -159,15 +183,25 @@ export function ThemeStorePanel() {
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const appMode: ThemeMode =
-    typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+    appTheme === "dark"
+      ? "dark"
+      : appTheme === "light"
+        ? "light"
+        : typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)")?.matches
+          ? "dark"
+          : typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "dark"
+            ? "dark"
+            : "light";
 
   useEffect(() => {
     const anyLoaded = Object.values(themeStore.get().catalogs).some((c) => c.status !== "idle");
     if (!anyLoaded) void refreshAllThemeSources();
   }, []);
 
+  const localThemes = useMemo(() => availableThemes(st), [st]);
+  const installedOptions = useMemo(() => buildInstalledThemeOptions(st, appMode), [st, appMode]);
   const cards = useMemo(() => buildThemeGallery(filter, query, st), [filter, query, st]);
-  const localIds = useMemo(() => new Set(availableThemes(st).map((t) => t.pack.id)), [st]);
+  const localIds = useMemo(() => new Set(localThemes.map((t) => t.pack.id)), [localThemes]);
   const loading = st.sources.some((s) => s.enabled && st.catalogs[s.id]?.status === "loading");
 
   const install = async (card: ThemeGalleryCard) => {
@@ -206,17 +240,40 @@ export function ThemeStorePanel() {
 
   return (
     <div className="ts-panel" data-app-theme={appTheme}>
+      <div className="ts-active-row">
+        <div className="ts-active-text">
+          <div className="ts-active-title">配色主题</div>
+          <div className="ts-active-about">
+            已安装 {localThemes.length} 套主题，可在此快速替换；下方安装或导入的主题包会自动加入列表
+          </div>
+        </div>
+        <div className="ts-active-control">
+          <PocketSelect
+            ariaLabel="选择当前配色主题"
+            className="ts-active-select"
+            value={st.activeId}
+            options={installedOptions}
+            onValueChange={(id) => {
+              if (!id || id === st.activeId) return;
+              setActiveTheme(id);
+              const hit = localThemes.find((t) => t.pack.id === id);
+              if (hit) toast(`已切换主题为「${hit.pack.nameZh}」`);
+            }}
+          />
+        </div>
+      </div>
+
       <div className="ts-toolbar">
         <div className="ts-search">
           <Search size={14} />
-          <PocketInput value={query} placeholder="搜索主题、标签或模式" onChange={(e) => setQuery(e.target.value)} spellCheck={false} />
+          <PocketInput value={query} placeholder="搜索主题（如 Gruvbox、小猫、Tokyo）" onChange={(e) => setQuery(e.target.value)} spellCheck={false} />
         </div>
         <div className="segmented" role="radiogroup" aria-label="主题筛选">
           {(
             [
               ["all", "全部"],
               ["installed", "已安装"],
-              ["store", "商店发现"],
+              ["store", "商店"],
             ] as const
           ).map(([v, label]) => (
             <button key={v} role="radio" aria-checked={filter === v} className={filter === v ? "active" : ""} onClick={() => setFilter(v)}>
@@ -238,7 +295,11 @@ export function ThemeStorePanel() {
           const previewMode = card.modes.includes(appMode) ? appMode : card.defaultMode;
           return (
             <article key={card.id} role="listitem" className={`ts-card${active ? " is-active" : ""}`}>
-              <Preview sw={card.preview[previewMode] ?? card.preview[card.defaultMode]} />
+              <Preview
+                sw={card.preview[previewMode] ?? card.preview[card.defaultMode]}
+                interactive={local && !active}
+                onClick={() => setActiveTheme(card.id)}
+              />
               <div className="ts-card-body">
                 <div className="ts-card-title">
                   <span className="truncate">{card.nameZh}</span>

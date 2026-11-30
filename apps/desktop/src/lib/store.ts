@@ -17,7 +17,7 @@ export type ThemeChoice = "system" | "light" | "dark";
 export type H5LayoutMode = "auto" | "mobile" | "desktop";
 
 export const DEFAULT_SIDEBAR_WIDTH = 268;
-export const MIN_SIDEBAR_WIDTH = 200;
+export const MIN_SIDEBAR_WIDTH = 220;
 export const MAX_SIDEBAR_WIDTH = 400;
 
 export function clampSidebarWidth(w: unknown): number {
@@ -311,7 +311,7 @@ export function applyThemeAttribute(choice: ThemeChoice): void {
     if (themeMeta) {
       const pack = getThemePack(themeStore.get().activeId);
       const page = pack?.preview[mode]?.page;
-      themeMeta.setAttribute("content", page ?? (mode === "dark" ? "#1E1A26" : "#FBF4FC"));
+      themeMeta.setAttribute("content", page ?? (mode === "dark" ? "#0E0F12" : "#FFFFFF"));
     }
   }
 }

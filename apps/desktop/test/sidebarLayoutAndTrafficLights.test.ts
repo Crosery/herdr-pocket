@@ -70,6 +70,12 @@ test("desktop shell header alignment, macOS traffic-light clearance, and CSP rul
   assert.equal(css.includes("var(--tl-safe-left, 88px)"), true);
   assert.equal(css.includes(".v3-tabs.lights"), true);
   assert.equal(/\.v3-brand-name\s*\{[^}]*overflow:\s*hidden/.test(css), true);
+  assert.ok(MIN_SIDEBAR_WIDTH >= 220, "sidebar min width prevents header & segmented switcher collisions");
+  assert.match(css, /\.v3-sidebar\s*\{[^}]*container-type:\s*inline-size/);
+  assert.match(css, /\.v3-seg-mini-btn\s*\{[^}]*white-space:\s*nowrap/);
+  assert.match(css, /\.v3-agent-sub-main\s*\{[^}]*overflow:\s*hidden/);
+  assert.match(css, /\.v3-agent-sub-end\s*\{[^}]*display:\s*inline-flex/);
+  assert.match(css, /@container\s+v3-sidebar/);
 
   const conf = JSON.parse(readFileSync(resolve(ROOT, "src-tauri/tauri.conf.json"), "utf8")) as {
     app: { security: { csp: Record<string, string> } };

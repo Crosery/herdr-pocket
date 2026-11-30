@@ -204,19 +204,30 @@ export function computeArrowStepAcrossTokens(
 }
 
 /**
- * After a click / tap, a collapsed caret must never sit inside a staged pill. Returns the snapped
- * caret (nearer boundary; a tie goes back toward `prevCaret`'s side, else to `t.end`) or `null`
- * when nothing needs to change. Range selections are never disturbed.
+ * Keeps a collapsed caret out of staged `[图片 #n]` / `[文件 #n]` pills. Range selections are never
+ * disturbed.
+ *
+ * - `"nav"` (keyboard / non-pointer `select`): honors movement direction so moving right from
+ *   `prevCaret <= t.start` (e.g. `Option+Right`, `Ctrl+F`, or an unhandled `ArrowRight`) ALWAYS
+ *   advances to `t.end` instead of bouncing back to `t.start` and trapping the caret on the left;
+ *   moving left from `prevCaret >= t.end` always advances to `t.start`.
+ * - `"click"` (mouse / tap): snaps to the nearer boundary; an exact tie goes toward `prevCaret`'s
+ *   side, else `t.end`.
  */
 export function snapCollapsedCaretOutsideTokens(
   tokens: readonly StagedAttachmentToken[],
   selStart: number,
   selEnd: number,
   prevCaret?: number | null,
+  mode: "click" | "nav" = "click",
 ): number | null {
   if (selStart !== selEnd) return null;
   const t = tokenStrictlyContaining(tokens, selStart);
   if (!t) return null;
+  if (mode === "nav" && typeof prevCaret === "number") {
+    if (prevCaret <= t.start) return t.end;
+    if (prevCaret >= t.end) return t.start;
+  }
   const toStart = selStart - t.start;
   const toEnd = t.end - selStart;
   if (toStart < toEnd) return t.start;

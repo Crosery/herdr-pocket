@@ -4,8 +4,59 @@
   display: flex;
   flex-direction: column;
   gap: 14px;
-  margin: 4px 0 18px;
+  margin: 0 0 18px;
   min-width: 0;
+}
+
+.ts-active-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--divider);
+  min-width: 0;
+}
+
+.ts-active-text {
+  flex: 1 1 220px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ts-active-title {
+  font-weight: 600;
+  color: var(--ink);
+  font-size: calc(13.5px * var(--ts, 1));
+  line-height: 1.35;
+}
+
+.ts-active-about {
+  color: var(--muted);
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.45;
+}
+
+.ts-active-control {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ts-active-select {
+  min-width: 228px;
+  max-width: 100%;
+}
+
+@media (max-width: 560px) {
+  .ts-active-control,
+  .ts-active-select {
+    width: 100%;
+    min-width: 0;
+  }
 }
 
 .ts-toolbar {
@@ -62,12 +113,16 @@
   box-shadow: 0 0 0 1px var(--primary);
 }
 
-/* Mini preview: sidebar strip + page with a card (ink lines, accent chip) and a primary button. */
+/* Mini preview: sidebar strip + page with a card (ink lines, accent chip), swatch dots and primary button. */
 .ts-preview {
   height: 84px;
   display: flex;
   background: var(--tp-page);
   border-bottom: 1px solid var(--divider);
+}
+
+.ts-preview.is-clickable {
+  cursor: pointer;
 }
 
 .ts-preview.is-empty {
@@ -135,9 +190,29 @@
   background: var(--tp-accent);
 }
 
+.ts-pv-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ts-pv-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.ts-pv-dots i {
+  display: block;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--tp-ink) 24%, transparent);
+}
+
 .ts-pv-primary {
   display: block;
-  align-self: flex-end;
   height: 10px;
   width: 34%;
   border-radius: 5px;

@@ -34,8 +34,8 @@ test("MobileAppShell provides 4-tab parity (助理 first, Agents, 设备, 设置
   const cssPath = resolve(DESKTOP_ROOT, "src/styles/mobile-parity.css");
   assert.equal(existsSync(cssPath), true);
   const css = readFileSync(cssPath, "utf8");
-  assert.ok(css.includes("#FFF8FB"), "mobile light gradient matches apps/mobile");
-  assert.ok(css.includes("#221D2B"), "mobile dark gradient matches apps/mobile");
+  assert.ok(css.includes("--mp-page-top: var(--page-top)"), "mobile palette derives from semantic theme tokens");
+  assert.ok(css.includes(':root[data-theme="dark"] .mp-shell'), "mobile dark override present");
   assert.ok(css.includes("54px") && css.includes("30px"), "active tab indicator matches 54x30 pill");
   assert.ok(
     css.includes(".mp-shell .assistant-pane-header") && css.includes("--safe-top"),

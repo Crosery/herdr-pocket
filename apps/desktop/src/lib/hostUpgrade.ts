@@ -1,0 +1,364 @@
+import { compareVersions, type Device, type ToolUpdateJobSnapshot } from "@herdr-pocket/protocol";
+import { rpcCall } from "./relay";
+import { createStore, liveStore } from "./store";
+
+export type HostUpgradePhase = "starting" | "running" | "restarting" | "done" | "failed";
+
+export interface HostUpgradeEntry {
+  hostId: string;
+  hostName: string;
+  phase: HostUpgradePhase;
+  fromVersion?: string;
+  targetVersion?: string;
+  message: string;
+  startedAt: number;
+  updatedAt: number;
+  sawOffline: boolean;
+  reconnectedOldAt?: number;
+  jobId?: string;
+}
+
+export interface HostUpgradeState {
+  byHost: Record<string, HostUpgradeEntry>;
+  /** Increments once per second while any upgrade is active so elapsed-time UI stays fresh. */
+  tick: number;
+}
+
+export const HOST_UPGRADE_TIMEOUT_MS = 180_000;
+const RECONNECT_SAME_VERSION_GRACE_MS = 12_000;
+const DONE_BANNER_LINGER_MS = 8_000;
+
+export const hostUpgradeStore = createStore<HostUpgradeState>({ byHost: {}, tick: 0 });
+
+export function bareVersion(raw: string | undefined): string {
+  if (!raw) return "";
+  return raw.match(/\d+(?:\.\d+)+(?:-[\w.]+)?/)?.[0] ?? raw.trim().replace(/^v/i, "");
+}
+
+export function isHostUpgradeActive(entry: HostUpgradeEntry | undefined | null): boolean {
+  if (!entry) return false;
+  return entry.phase === "starting" || entry.phase === "running" || entry.phase === "restarting";
+}
+
+export interface HostUpgradeEvaluation {
+  next: HostUpgradeEntry;
+  toast?: { text: string; isError?: boolean };
+}
+
+/**
+ * Pure state-machine transition evaluated whenever the host's `liveStore.devices[hostId]` snapshot
+ * changes or the periodic tick runs while an upgrade is in flight.
+ */
+export function evaluateHostUpgradeDevice(
+  entry: HostUpgradeEntry,
+  device: Pick<Device, "online" | "version"> | undefined,
+  now: number,
+): HostUpgradeEvaluation | null {
+  if (!isHostUpgradeActive(entry)) return null;
+
+  const fromBare = bareVersion(entry.fromVersion);
+  const targetBare = bareVersion(entry.targetVersion);
+  const liveBare = bareVersion(device?.version);
+
+  if (device?.online && liveBare) {
+    const newerThanFrom = Boolean(fromBare && compareVersions(liveBare, fromBare) > 0);
+    const reachedTarget = Boolean(targetBare && compareVersions(liveBare, targetBare) >= 0 && (!fromBare || compareVersions(liveBare, fromBare) > 0));
+    if (newerThanFrom || reachedTarget) {
+      const next: HostUpgradeEntry = {
+        ...entry,
+        phase: "done",
+        targetVersion: liveBare,
+        message: `已升级至 v${liveBare} 并重新上线`,
+        updatedAt: now,
+      };
+      return { next, toast: { text: `${entry.hostName} hostd 已升级至 v${liveBare}` } };
+    }
+
+    if (entry.phase === "restarting" && entry.sawOffline) {
+      if (!entry.reconnectedOldAt) {
+        return {
+          next: {
+            ...entry,
+            reconnectedOldAt: now,
+            message: `已重连，正在确认新版本上线（当前回报 v${liveBare}）…`,
+            updatedAt: now,
+          },
+        };
+      }
+      if (now - entry.reconnectedOldAt >= RECONNECT_SAME_VERSION_GRACE_MS) {
+        const msg = `重启后版本仍为 v${liveBare}，升级未生效，请在该电脑手动运行 herdr-pocket update`;
+        return {
+          next: { ...entry, phase: "failed", message: msg, updatedAt: now },
+          toast: { text: `${entry.hostName}：${msg}`, isError: true },
+        };
+      }
+    }
+  }
+
+  if (entry.phase === "restarting" && (!device || !device.online) && !entry.sawOffline) {
+    return {
+      next: {
+        ...entry,
+        sawOffline: true,
+        reconnectedOldAt: undefined,
+        message: entry.targetVersion
+          ? `守护进程正在重启至 v${entry.targetVersion}，等待重新连入…`
+          : "守护进程正在重启，等待重新连入…",
+        updatedAt: now,
+      },
+    };
+  }
+
+  if (now - entry.startedAt >= HOST_UPGRADE_TIMEOUT_MS) {
+    const msg = `升级等待超时（当前仍为 ${fromBare ? `v${fromBare}` : "旧版本"}），请在该电脑检查网络或运行 herdr-pocket update`;
+    return {
+      next: { ...entry, phase: "failed", message: msg, updatedAt: now },
+      toast: { text: `${entry.hostName}：${msg}`, isError: true },
+    };
+  }
+
+  return null;
+}
+
+const pollTimers = new Map<string, ReturnType<typeof setInterval>>();
+const doneClearTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const toastCallbacks = new Map<string, (text: string, isError?: boolean) => void>();
+let watcherInstalled = false;
+let tickTimer: ReturnType<typeof setInterval> | null = null;
+
+function patchEntry(hostId: string, entry: HostUpgradeEntry | null): void {
+  hostUpgradeStore.set((cur) => {
+    const nextMap = { ...cur.byHost };
+    if (entry) nextMap[hostId] = entry;
+    else delete nextMap[hostId];
+    return { ...cur, byHost: nextMap };
+  });
+  syncGlobalWatchers();
+}
+
+function stopPoll(hostId: string): void {
+  const t = pollTimers.get(hostId);
+  if (t !== undefined) {
+    clearInterval(t);
+    pollTimers.delete(hostId);
+  }
+}
+
+function scheduleDoneClear(hostId: string, updatedAt: number): void {
+  const prev = doneClearTimers.get(hostId);
+  if (prev !== undefined) clearTimeout(prev);
+  const timer = setTimeout(() => {
+    doneClearTimers.delete(hostId);
+    const cur = hostUpgradeStore.get().byHost[hostId];
+    if (cur && cur.phase === "done" && cur.updatedAt === updatedAt) {
+      patchEntry(hostId, null);
+    }
+  }, DONE_BANNER_LINGER_MS);
+  doneClearTimers.set(hostId, timer);
+}
+
+function emitToast(hostId: string, text: string, isError = false): void {
+  toastCallbacks.get(hostId)?.(text, isError);
+}
+
+function sweepAllHosts(now = Date.now()): void {
+  const byHost = hostUpgradeStore.get().byHost;
+  const devices = liveStore.get().devices;
+  for (const [hostId, entry] of Object.entries(byHost)) {
+    if (!isHostUpgradeActive(entry)) continue;
+    const res = evaluateHostUpgradeDevice(entry, devices[hostId], now);
+    if (!res) continue;
+    if (!isHostUpgradeActive(res.next)) stopPoll(hostId);
+    patchEntry(hostId, res.next);
+    if (res.next.phase === "done") scheduleDoneClear(hostId, res.next.updatedAt);
+    if (res.toast) emitToast(hostId, res.toast.text, res.toast.isError);
+  }
+}
+
+function syncGlobalWatchers(): void {
+  const hasActive = Object.values(hostUpgradeStore.get().byHost).some(isHostUpgradeActive);
+  if (hasActive && !watcherInstalled) {
+    watcherInstalled = true;
+    liveStore.subscribe(() => sweepAllHosts());
+  }
+  if (hasActive && tickTimer === null && typeof setInterval === "function") {
+    tickTimer = setInterval(() => {
+      sweepAllHosts();
+      if (Object.values(hostUpgradeStore.get().byHost).some(isHostUpgradeActive)) {
+        hostUpgradeStore.set((s) => ({ ...s, tick: s.tick + 1 }));
+      } else if (tickTimer !== null) {
+        clearInterval(tickTimer);
+        tickTimer = null;
+      }
+    }, 1000);
+  } else if (!hasActive && tickTimer !== null) {
+    clearInterval(tickTimer);
+    tickTimer = null;
+  }
+}
+
+function applySnapshot(hostId: string, snap: ToolUpdateJobSnapshot): void {
+  const cur = hostUpgradeStore.get().byHost[hostId];
+  if (!cur || !isHostUpgradeActive(cur)) return;
+  const now = Date.now();
+  const item = snap.completed?.find((c) => c.id === "hostd");
+  if (item) {
+    stopPoll(hostId);
+    if (!item.ok || item.status === "failed") {
+      const msg = item.message || "升级失败";
+      patchEntry(hostId, { ...cur, phase: "failed", message: msg, updatedAt: now });
+      emitToast(hostId, `${cur.hostName} hostd 升级失败：${msg}`, true);
+      return;
+    }
+    if (item.status === "up_to_date") {
+      const ver = bareVersion(item.toVersion || cur.fromVersion);
+      const msg = ver ? `已是最新版本 v${ver}` : item.message || "已是最新版本";
+      patchEntry(hostId, { ...cur, phase: "done", targetVersion: ver || undefined, message: msg, updatedAt: now });
+      scheduleDoneClear(hostId, now);
+      emitToast(hostId, `${cur.hostName} hostd ${msg}`);
+      return;
+    }
+    // `restarting` or `updated`: keep tracking until liveStore reports the new version online!
+    const nextTarget = bareVersion(item.toVersion) || cur.targetVersion;
+    const isTrackedRestart = Boolean(item.toVersion);
+    patchEntry(hostId, {
+      ...cur,
+      phase: "restarting",
+      targetVersion: nextTarget,
+      message: isTrackedRestart
+        ? `已安装 v${nextTarget}，正在重启并等待重新上线…`
+        : "已触发后台自更新（下载与重启通常需 20–90 秒），等待重新上线…",
+      updatedAt: now,
+    });
+    sweepAllHosts(now);
+    return;
+  }
+
+  if (snap.running) {
+    patchEntry(hostId, {
+      ...cur,
+      phase: "running",
+      jobId: snap.jobId,
+      message: snap.currentMessage || "正在下载并校验新版 hostd…",
+      updatedAt: now,
+    });
+  }
+}
+
+export function dismissHostUpgrade(hostId: string): void {
+  stopPoll(hostId);
+  patchEntry(hostId, null);
+}
+
+/**
+ * Starts (or attaches to) a remote `hostd` self-update for `hostId`, persisting progress across
+ * Settings tab switches and watching `liveStore.devices[hostId]` until the upgraded version comes
+ * back online or fails.
+ */
+export async function startHostdUpgrade(
+  hostId: string,
+  hostName: string,
+  opts: {
+    fromVersion?: string;
+    targetVersion?: string;
+    onToast?: (text: string, isError?: boolean) => void;
+  } = {},
+): Promise<void> {
+  if (opts.onToast) toastCallbacks.set(hostId, opts.onToast);
+  const existing = hostUpgradeStore.get().byHost[hostId];
+  if (isHostUpgradeActive(existing)) return;
+
+  const liveDev = liveStore.get().devices[hostId];
+  const fromVersion = bareVersion(opts.fromVersion || liveDev?.version) || undefined;
+  const targetVersion = bareVersion(opts.targetVersion) || undefined;
+  const now = Date.now();
+
+  patchEntry(hostId, {
+    hostId,
+    hostName,
+    phase: "starting",
+    fromVersion,
+    targetVersion,
+    message: "正在向主机下发升级指令…",
+    startedAt: now,
+    updatedAt: now,
+    sawOffline: false,
+  });
+
+  try {
+    // Use a short initial waitMs (3s) so tracked hostd returns promptly with `running: true`
+    // and we can stream live `tools.updateStatus` progress updates instead of blocking the RPC.
+    const snap = await rpcCall(hostId, "tools.update", { targets: ["hostd"], waitMs: 3_000 }, 20_000);
+    applySnapshot(hostId, snap);
+
+    const after = hostUpgradeStore.get().byHost[hostId];
+    if (!after || after.phase !== "running" || !snap.running) return;
+
+    stopPoll(hostId);
+    let inFlight = false;
+    let consecutiveErrors = 0;
+    const timer = setInterval(() => {
+      if (inFlight) return;
+      const latest = hostUpgradeStore.get().byHost[hostId];
+      if (!latest || latest.phase !== "running") {
+        stopPoll(hostId);
+        return;
+      }
+      inFlight = true;
+      void rpcCall(hostId, "tools.updateStatus", { jobId: snap.jobId }, 8_000)
+        .then((next) => {
+          consecutiveErrors = 0;
+          if (!next) {
+            // Daemon restarted cleanly before we polled completion: move to restarting watcher.
+            stopPoll(hostId);
+            patchEntry(hostId, {
+              ...latest,
+              phase: "restarting",
+              message: "守护进程正在重启，等待重新上线…",
+              updatedAt: Date.now(),
+            });
+            sweepAllHosts();
+            return;
+          }
+          applySnapshot(hostId, next);
+        })
+        .catch(() => {
+          consecutiveErrors += 1;
+          const dev = liveStore.get().devices[hostId];
+          if (!dev?.online || consecutiveErrors >= 3) {
+            stopPoll(hostId);
+            patchEntry(hostId, {
+              ...latest,
+              phase: "restarting",
+              sawOffline: !dev?.online,
+              message: "守护进程正在重启，等待重新上线…",
+              updatedAt: Date.now(),
+            });
+            sweepAllHosts();
+          }
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    }, 1_200);
+    pollTimers.set(hostId, timer);
+  } catch (err) {
+    stopPoll(hostId);
+    const raw = (err as Error)?.message || "升级请求失败";
+    const msg = /unsupported|unknown/i.test(raw)
+      ? "当前主机 hostd 版本过旧，不支持远程升级，请在该电脑运行 herdr-pocket update"
+      : raw;
+    patchEntry(hostId, {
+      hostId,
+      hostName,
+      phase: "failed",
+      fromVersion,
+      targetVersion,
+      message: msg,
+      startedAt: now,
+      updatedAt: Date.now(),
+      sawOffline: false,
+    });
+    emitToast(hostId, `${hostName} 升级 hostd 失败：${msg}`, true);
+  }
+}

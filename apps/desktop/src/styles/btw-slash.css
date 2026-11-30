@@ -17,7 +17,7 @@
 /* Synchronized inline pill highlight for `[图片 #n]` / `[文件 #n]` inside the real composer textarea */
 .composer-textarea-stage {
   position: relative;
-  display: grid;
+  display: block;
   flex: 1 1 0;
   width: 100%;
   min-width: 0;
@@ -25,11 +25,13 @@
 
 .composer-textarea-stage > textarea,
 .composer-att-backdrop {
-  grid-area: 1 / 1;
   width: 100%;
   min-width: 0;
   font: inherit;
+  font-variant-ligatures: none;
+  font-kerning: none;
   letter-spacing: inherit;
+  tab-size: 4;
   padding: 4px 2px;
   margin: 0;
   line-height: calc(22px * var(--ts, 1));
@@ -41,17 +43,22 @@
 }
 
 .composer-att-backdrop {
+  position: absolute;
+  inset: 0;
   pointer-events: none;
   user-select: none;
   color: var(--ink);
-  min-height: 36px;
-  max-height: 200px;
   overflow-y: hidden;
   overflow-x: hidden;
   z-index: 0;
 }
 
+.composer-att-backdrop.is-hidden {
+  visibility: hidden;
+}
+
 .composer-textarea-stage > textarea {
+  display: block;
   position: relative;
   z-index: 1;
 }
