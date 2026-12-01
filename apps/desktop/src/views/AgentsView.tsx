@@ -71,7 +71,7 @@ import { BtwSideDrawer, executeAgentBtw, type BtwTurn } from "../components/BtwS
 import { ChatInlineImageThumb, ChatTimelineRows, CommandResultCard, InlineImageStrip, clockStr } from "../components/ChatTimeline";
 import { COMPOSER_SLASH_CHIP_PLACEHOLDER, ComposerSlashChip } from "../components/ComposerSlashChip";
 import { DropRail } from "../components/DropRail";
-import { ComposerAttachmentMark } from "../components/ComposerAttachmentMark";
+import { ComposerAttBackdrop } from "../components/ComposerAttBackdrop";
 import { PortalViewerModal } from "../components/PortalViewerModal";
 import { SessionPortalPiP } from "../components/SessionPortalPiP";
 import { FolderExplorerModal, normalizeFolderKey } from "../components/FolderExplorerModal";
@@ -2330,7 +2330,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const parts = splitComposerAttachmentTokens(composerInputValue, liveAttachmentTokens);
     return parts.some((p) => p.kind === "token") ? parts : null;
   }, [composerInputValue, liveAttachmentTokens]);
-  const showAttBackdrop = Boolean(composerAttParts && !composerComposing);
+  // Stays on through IME compositions: ComposerAttBackdrop mirrors the live (uncommitted) text.
+  const showAttBackdrop = Boolean(composerAttParts);
   useLayoutEffect(() => {
     const bd = attBackdropRef.current;
     const ta = composer.textareaRef.current;
@@ -3565,22 +3566,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 }
               }}
               />
-              <div
-                ref={attBackdropRef}
-                className={`composer-att-backdrop${showAttBackdrop ? "" : " is-hidden"}`}
-                aria-hidden="true"
-              >
-                {showAttBackdrop && composerAttParts
-                  ? composerAttParts.map((part, idx) =>
-                      part.kind === "token" ? (
-                        <ComposerAttachmentMark key={idx} token={part.text} kind={part.attKind || "image"} />
-                      ) : (
-                        <span key={idx}>{part.text}</span>
-                      ),
-                    )
-                  : null}
-                {showAttBackdrop && composerInputValue.endsWith("\n") ? "\u200b" : null}
-              </div>
+              <ComposerAttBackdrop
+                backdropRef={attBackdropRef}
+                textareaRef={composer.textareaRef}
+                value={composerInputValue}
+                tokens={liveAttachmentTokens}
+                visible={showAttBackdrop}
+              />
             </div>
           </div>
           <div className="composer-foot">

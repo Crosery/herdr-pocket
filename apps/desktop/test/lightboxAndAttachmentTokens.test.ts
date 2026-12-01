@@ -62,7 +62,7 @@ test("attachment token glyph runs always rebuild the exact token text (no caret 
       assert.equal(g.num, String(n));
     }
   }
-  for (const bad of ["", "[图片 #]", "[图片#1]", "图片 #1", "[Image #1]", "[图片 #1] x", "[视频 #1]"]) {
+  for (const bad of ["", "[图片 #]", "[图片#1]", "图片 #1", "[Image #1]", "[图片 #1] x", "[音频 #1]"]) {
     assert.equal(attachmentTokenGlyphs(bad), null, bad);
   }
 });

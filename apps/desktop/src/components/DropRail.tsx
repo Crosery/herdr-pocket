@@ -9,7 +9,7 @@ import {
   looksBinary,
   type StagedAttachment,
 } from "../lib/dropPreview";
-import { extractAttachmentPlaceholderNumber } from "../lib/chatImages";
+import { parseAttachmentPlaceholder } from "../lib/chatImages";
 
 const TEXT_PREVIEW_BYTES = 64 * 1024;
 
@@ -157,7 +157,10 @@ export function DropRail({
         {items.map((item) => {
           const isVisual = (item.kind === "image" || item.kind === "video") && Boolean(item.previewUrl);
           const badge = item.isDir ? "" : kindBadge(item.name);
-          const placeholderNo = extractAttachmentPlaceholderNumber(item.placeholder);
+          const placeholderTag = parseAttachmentPlaceholder(item.placeholder);
+          const placeholderNo = placeholderTag?.index ?? null;
+          // The thumbnail tag repeats the inline token (视频 #n for a video), never a fixed 图片.
+          const placeholderLabel = placeholderTag?.label ?? (item.kind === "video" ? "视频" : "图片");
           const canOpen = Boolean((item.hostRef && !item.isDir && onOpenFile) || item.file);
           const metaParts = [
             placeholderNo ? `#${placeholderNo}` : "",
@@ -189,7 +192,7 @@ export function DropRail({
                   )}
                   {placeholderNo ? (
                     <span className="hp-drop-index num" aria-hidden="true">
-                      图片 <span className="hp-drop-index-hash">#</span>
+                      {placeholderLabel} <span className="hp-drop-index-hash">#</span>
                       {placeholderNo}
                     </span>
                   ) : null}

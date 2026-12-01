@@ -8,16 +8,22 @@ const QUOTED_IMAGE_RE =
 const STANDALONE_SPACED_PATH_RE =
   /^(?:file:\/\/)?(?:~\/|\/[^\s/]+\/|[A-Za-z]:\\)[^\r\n|;&<>`，。！？；：、]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg)$/i;
 const IMAGE_PREFIX_TAG_RE = /^(?:\[(?:Image|图片|File|Attachment)\s*#?\d*(?:,\s*\d+\s*[x×]\s*\d+)?\]\s*)+/i;
-export const ATTACHMENT_PLACEHOLDER_RE = /\[(图片|文件) #(\d+)\]/g;
-const HAS_ATTACHMENT_PLACEHOLDER_RE = /\[(图片|文件) #(\d+)\]/;
+export const ATTACHMENT_PLACEHOLDER_RE = /\[(图片|视频|文件) #(\d+)\]/g;
+const HAS_ATTACHMENT_PLACEHOLDER_RE = /\[(图片|视频|文件) #(\d+)\]/;
+
+export type AttachmentTokenKind = "image" | "video" | "file";
+
+function tokenKindOf(label: string | undefined): AttachmentTokenKind {
+  return label === "图片" ? "image" : label === "视频" ? "video" : "file";
+}
 
 export interface ComposerAttachmentTokenPart {
   kind: "text" | "token";
   text: string;
-  attKind?: "image" | "file";
+  attKind?: AttachmentTokenKind;
 }
 
-/** Splits composer draft text into plain text runs and `[图片 #n]` / `[文件 #n]` badge tokens. */
+/** Splits composer draft text into plain text runs and `[图片 #n]` / `[视频 #n]` / `[文件 #n]` badge tokens. */
 export function splitComposerAttachmentTokens(
   text: string,
   allowedTokens?: ReadonlySet<string>,
@@ -36,7 +42,7 @@ export function splitComposerAttachmentTokens(
     out.push({
       kind: "token",
       text: m[0],
-      attKind: m[1] === "图片" ? "image" : "file",
+      attKind: tokenKindOf(m[1]),
     });
     cursor = start + m[0].length;
   }
@@ -63,7 +69,7 @@ export interface AttachmentTokenGlyphs {
  * (the brackets are drawn transparent and act as the pill's side padding), never resize them.
  */
 export function attachmentTokenGlyphs(token: string): AttachmentTokenGlyphs | null {
-  const m = /^(\[)(图片|文件)( )(#)(\d+)(\])$/.exec(token);
+  const m = /^(\[)(图片|视频|文件)( )(#)(\d+)(\])$/.exec(token);
   if (!m) return null;
   const [, open = "[", label = "", gap = " ", hash = "#", num = "", close = "]"] = m;
   return { open, label, gap, hash, num, close };
@@ -650,15 +656,20 @@ export function parseMessageImageSegments(
 }
 
 export function formatAttachmentPlaceholder(kind: string, index: number): string {
-  return `[${kind === "image" ? "图片" : "文件"} #${index}]`;
+  return `[${kind === "image" ? "图片" : kind === "video" ? "视频" : "文件"} #${index}]`;
+}
+
+/** Parses a staged placeholder (`[视频 #2]`) into its label and number, or null for any other text. */
+export function parseAttachmentPlaceholder(placeholder?: string): { label: string; kind: AttachmentTokenKind; index: number } | null {
+  if (!placeholder) return null;
+  const m = /^\[(图片|视频|文件) #(\d+)\]$/.exec(placeholder.trim());
+  if (!m?.[1] || !m[2]) return null;
+  const n = Number(m[2]);
+  return Number.isFinite(n) && n > 0 ? { label: m[1], kind: tokenKindOf(m[1]), index: n } : null;
 }
 
 export function extractAttachmentPlaceholderNumber(placeholder?: string): number | null {
-  if (!placeholder) return null;
-  const m = /^\[(?:图片|文件) #(\d+)\]$/.exec(placeholder.trim());
-  if (!m?.[1]) return null;
-  const n = Number(m[1]);
-  return Number.isFinite(n) && n > 0 ? n : null;
+  return parseAttachmentPlaceholder(placeholder)?.index ?? null;
 }
 
 export function nextAttachmentPlaceholderIndex(

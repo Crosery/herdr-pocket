@@ -399,3 +399,23 @@
     transition: none;
   }
 }
+
+/*
+ * app.css pauses every animation while the window is hidden, unfocused, idle or in energy saver.
+ * Paused on their first frame these entrances stay at opacity 0, so the viewer opened invisible
+ * (clicking an image looked like nothing happened). Skip them instead, like the other entrances there.
+ */
+html[data-app-focused="false"] .pk-lb-scrim,
+html[data-app-focused="false"] .pk-lb-top,
+html[data-app-focused="false"] .pk-lb-dock,
+html[data-app-focused="false"] .pk-lb-nav,
+html[data-app-focused="false"] .pk-lb-img.is-ready,
+html[data-app-focused="false"] .pk-lb-content,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .pk-lb-scrim,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .pk-lb-top,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .pk-lb-dock,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .pk-lb-nav,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .pk-lb-img.is-ready,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .pk-lb-content {
+  animation: none !important;
+}

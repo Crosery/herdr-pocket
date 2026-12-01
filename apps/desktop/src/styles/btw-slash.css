@@ -117,6 +117,13 @@
   color: color-mix(in srgb, var(--att-ink) 48%, transparent);
 }
 
+/* IME marked text mirrored while composing (ComposerAttBackdrop): an underline only, never metrics. */
+.composer-att-ime {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+
 :root[data-theme="dark"] .composer-att-mark {
   --att-ring: color-mix(in srgb, var(--primary) 34%, transparent);
   background: linear-gradient(
