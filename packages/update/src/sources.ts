@@ -25,7 +25,7 @@ import { stateDir, type Env } from "./paths.ts";
 
 /** This machine's region now: HERDR_POCKET_MIRROR, then `update.region` in config.json, then the time zone. */
 export function currentRegion(env: Env = process.env): RegionDecision {
-  return decideRegion({ env: env.HERDR_POCKET_MIRROR, setting: currentClientConfig().config.update.region });
+  return decideRegion({ env: env.HERDR_POCKET_MIRROR, setting: currentClientConfig(undefined, env).config.update.region });
 }
 
 export interface SourcePlan {
@@ -62,7 +62,7 @@ export function writeSourceCache(cache: SourceCache, path = sourceCachePath()): 
 
 export function sourcePlan(env: Env = process.env, now = Date.now()): SourcePlan {
   const decision = currentRegion(env);
-  const { mirrors, preferredSource } = currentClientConfig().config.update;
+  const { mirrors, preferredSource } = currentClientConfig(undefined, env).config.update;
   const base = sourcePrefixes(decision.region, mirrors);
   const cached = cachedWinner(readSourceCache(sourceCachePath(env)), decision.region, base, now);
   if (preferredSource === "direct") {

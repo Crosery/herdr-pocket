@@ -28,17 +28,22 @@ const ANSI_16 = [
   "#ffffff",
 ];
 
+function isByteChannel(n: number | undefined): n is number {
+  return typeof n === "number" && Number.isInteger(n) && n >= 0 && n <= 255;
+}
+
 function color256(n: number): string {
-  if (n < 16) return ANSI_16[n] ?? "#ffffff";
-  if (n < 232) {
-    const k = n - 16;
+  const idx = isByteChannel(n) ? n : Math.max(0, Math.min(255, Math.trunc(Number.isFinite(n) ? n : 0)));
+  if (idx < 16) return ANSI_16[idx] ?? "#ffffff";
+  if (idx < 232) {
+    const k = idx - 16;
     const r = Math.floor(k / 36);
     const g = Math.floor((k % 36) / 6);
     const b = k % 6;
     const c = (v: number) => (v === 0 ? 0 : 55 + v * 40);
     return `rgb(${c(r)},${c(g)},${c(b)})`;
   }
-  const v = 8 + (n - 232) * 10;
+  const v = 8 + (idx - 232) * 10;
   return `rgb(${v},${v},${v})`;
 }
 
@@ -60,52 +65,79 @@ export function parseAnsiLine(line: string): Span[] {
 
   while (i < line.length) {
     if (line.charCodeAt(i) === 27 && line[i + 1] === "[") {
-      const mEnd = line.indexOf("m", i + 2);
-      if (mEnd > 0 && mEnd - i <= 40) {
-        flush(i);
-        const params = line
-          .slice(i + 2, mEnd)
-          .split(";")
-          .map((x) => (x === "" ? 0 : Number.parseInt(x, 10)));
-        for (let k = 0; k < params.length; k++) {
-          const code = params[k] ?? 0;
-          if (code === 0) {
-            fg = undefined;
-            bg = undefined;
-            bold = false;
-            dim = false;
-            underline = false;
-          } else if (code === 1) bold = true;
-          else if (code === 2) dim = true;
-          else if (code === 4) underline = true;
-          else if (code === 22) {
-            bold = false;
-            dim = false;
-          } else if (code === 24) underline = false;
-          else if (code >= 30 && code <= 37) fg = ANSI_16[code - 30];
-          else if (code === 39) fg = undefined;
-          else if (code >= 40 && code <= 47) bg = ANSI_16[code - 40];
-          else if (code === 49) bg = undefined;
-          else if (code >= 90 && code <= 97) fg = ANSI_16[code - 90 + 8];
-          else if (code >= 100 && code <= 107) bg = ANSI_16[code - 100 + 8];
-          else if ((code === 38 || code === 48) && k + 1 < params.length) {
-            const isFg = code === 38;
-            if (params[k + 1] === 5 && k + 2 < params.length) {
-              const col = color256(params[k + 2] ?? 0);
-              if (isFg) fg = col;
-              else bg = col;
-              k += 2;
-            } else if (params[k + 1] === 2 && k + 4 < params.length) {
-              const col = `rgb(${params[k + 2]},${params[k + 3]},${params[k + 4]})`;
-              if (isFg) fg = col;
-              else bg = col;
-              k += 4;
+      // ECMA-48 CSI: ESC [ <param 0x30-0x3F>* <intermediate 0x20-0x2F>* <final 0x40-0x7E>
+      let j = i + 2;
+      while (j < line.length) {
+        const c = line.charCodeAt(j);
+        if (c < 0x30 || c > 0x3f) break;
+        j++;
+      }
+      const paramEnd = j;
+      while (j < line.length) {
+        const c = line.charCodeAt(j);
+        if (c < 0x20 || c > 0x2f) break;
+        j++;
+      }
+      if (j < line.length) {
+        const finalCode = line.charCodeAt(j);
+        if (finalCode >= 0x40 && finalCode <= 0x7e) {
+          flush(i);
+          if (finalCode === 0x6d && paramEnd === j) {
+            const rawParams = line.slice(i + 2, paramEnd);
+            if (/^[0-9;]*$/.test(rawParams)) {
+              const params = rawParams
+                .split(";")
+                .map((x) => (x === "" ? 0 : Number.parseInt(x, 10)));
+              for (let k = 0; k < params.length; k++) {
+                const code = params[k] ?? 0;
+                if (code === 0) {
+                  fg = undefined;
+                  bg = undefined;
+                  bold = false;
+                  dim = false;
+                  underline = false;
+                } else if (code === 1) bold = true;
+                else if (code === 2) dim = true;
+                else if (code === 4) underline = true;
+                else if (code === 22) {
+                  bold = false;
+                  dim = false;
+                } else if (code === 24) underline = false;
+                else if (code >= 30 && code <= 37) fg = ANSI_16[code - 30];
+                else if (code === 39) fg = undefined;
+                else if (code >= 40 && code <= 47) bg = ANSI_16[code - 40];
+                else if (code === 49) bg = undefined;
+                else if (code >= 90 && code <= 97) fg = ANSI_16[code - 90 + 8];
+                else if (code >= 100 && code <= 107) bg = ANSI_16[code - 100 + 8];
+                else if ((code === 38 || code === 48) && k + 1 < params.length) {
+                  const isFg = code === 38;
+                  if (params[k + 1] === 5 && k + 2 < params.length) {
+                    const idx = params[k + 2];
+                    if (isByteChannel(idx)) {
+                      const col = color256(idx);
+                      if (isFg) fg = col;
+                      else bg = col;
+                    }
+                    k += 2;
+                  } else if (params[k + 1] === 2 && k + 4 < params.length) {
+                    const r = params[k + 2];
+                    const g = params[k + 3];
+                    const b = params[k + 4];
+                    if (isByteChannel(r) && isByteChannel(g) && isByteChannel(b)) {
+                      const col = `rgb(${r},${g},${b})`;
+                      if (isFg) fg = col;
+                      else bg = col;
+                    }
+                    k += 4;
+                  }
+                }
+              }
             }
           }
+          i = j + 1;
+          textStart = i;
+          continue;
         }
-        i = mEnd + 1;
-        textStart = i;
-        continue;
       }
     }
     i++;

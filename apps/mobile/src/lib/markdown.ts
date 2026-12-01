@@ -65,12 +65,21 @@ export function fixCjkEmphasis(md: string): string {
   return md
     .split("\n")
     .map((line) => {
-      const m = line.match(/^\s*(`{3,}|~{3,})/);
+      const m = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
       if (m) {
         const tick = m[1]!;
-        if (!fence) fence = tick;
-        else if (tick.startsWith(fence[0]!) && tick.length >= fence.length) fence = null;
-        return line;
+        const rest = m[2] ?? "";
+        if (!fence) {
+          if (tick[0] !== "`" || !rest.includes("`")) {
+            fence = tick;
+            return line;
+          }
+        } else {
+          if (tick[0] === fence[0] && tick.length >= fence.length && rest.trim() === "") {
+            fence = null;
+          }
+          return line;
+        }
       }
       if (fence) return line;
       return fixLine(line);

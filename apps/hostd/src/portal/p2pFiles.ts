@@ -5,7 +5,15 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
 import { DIRECT_PORTAL_FS_PREFIX, FILES_LIMITS, type FileEntry, type PortalFileTicket } from "@herdr-pocket/protocol";
-import { FilesError, inside, isPrivateName, resolveInside, smartResolveFile, type FilesOptions } from "../files.ts";
+import {
+  FilesError,
+  inside,
+  isPrivateAgentCredentialsPath,
+  isPrivateName,
+  resolveInside,
+  smartResolveFile,
+  type FilesOptions,
+} from "../files.ts";
 
 const CAP_TTL_MS = 30 * 60_000;
 const CAP_MAX = 256;
@@ -200,7 +208,7 @@ export class PortalFileTicketStore {
     if (parts.includes("..")) {
       throw new FilesError("forbidden", "禁止访问目录之外的文件");
     }
-    if (parts.some(isPrivateName)) {
+    if (parts.some(isPrivateName) || isPrivateAgentCredentialsPath(parts.join("/"))) {
       throw new FilesError("forbidden", "禁止读取可能包含密钥的私有文件");
     }
 
@@ -215,7 +223,11 @@ export class PortalFileTicketStore {
       throw new FilesError("forbidden", "禁止越界读取目录外符号链接");
     }
     const realParts = relative(cap.capRoot, realFile).split(sep).filter(Boolean);
-    if (realParts.some(isPrivateName) || isPrivateName(basename(realFile))) {
+    if (
+      realParts.some(isPrivateName) ||
+      isPrivateName(basename(realFile)) ||
+      isPrivateAgentCredentialsPath(realFile)
+    ) {
       throw new FilesError("forbidden", "禁止读取可能包含密钥的私有文件");
     }
     for (const priv of cap.privateDirs) {
@@ -427,7 +439,7 @@ export async function bundleHtmlForRelay(
     const real = await realpath(candidate).catch(() => null);
     if (!real || !inside(allowedRoot, real)) return null;
     const parts = relative(allowedRoot, real).split(sep).filter(Boolean);
-    if (parts.some(isPrivateName) || isPrivateName(basename(real))) return null;
+    if (parts.some(isPrivateName) || isPrivateName(basename(real)) || isPrivateAgentCredentialsPath(real)) return null;
     if (realPrivates.some((d) => inside(d, real))) return null;
     const s = await stat(real).catch(() => null);
     if (!s || !s.isFile() || s.size > budget || s.size > perAssetCap) return null;
@@ -445,7 +457,7 @@ export async function bundleHtmlForRelay(
       const hit = await resolveAsset(cssDir, m[2]!, BUNDLE_CSS_URL_MAX);
       if (!hit) continue;
       const b64 = hit.bytes.toString("base64");
-      out = out.replace(m[0], `url("data:${hit.mime};base64,${b64}")`);
+      out = out.replace(m[0], () => `url("data:${hit.mime};base64,${b64}")`);
     }
     return out;
   };
@@ -469,11 +481,11 @@ export async function bundleHtmlForRelay(
       if (childInlined === null) return null;
       const dataUri = `data:text/javascript;base64,${Buffer.from(childInlined, "utf8").toString("base64")}`;
       if (m[3] !== undefined) {
-        out = out.replace(m[0], `${m[1]}"${dataUri}"`);
+        out = out.replace(m[0], () => `${m[1]}"${dataUri}"`);
       } else if (m[6] !== undefined) {
-        out = out.replace(m[0], `${m[4]}"${dataUri}"${m[7]}`);
+        out = out.replace(m[0], () => `${m[4]}"${dataUri}"${m[7]}`);
       } else if (m[10] !== undefined) {
-        out = out.replace(m[0], `${m[8]}"${dataUri}"`);
+        out = out.replace(m[0], () => `${m[8]}"${dataUri}"`);
       }
     }
     return out;
@@ -484,7 +496,7 @@ export async function bundleHtmlForRelay(
   for (const m of [...html.matchAll(styleBlockRe)]) {
     const inlined = await inlineCssUrls(m[2]!, baseDir);
     if (inlined !== m[2]) {
-      html = html.replace(m[0], `<style${m[1]}>${inlined}</style>`);
+      html = html.replace(m[0], () => `<style${m[1]}>${inlined}</style>`);
     }
   }
 
@@ -496,7 +508,7 @@ export async function bundleHtmlForRelay(
     const hit = await resolveAsset(baseDir, m[3]!);
     if (!hit) continue;
     const css = await inlineCssUrls(hit.bytes.toString("utf8"), dirname(hit.real));
-    html = html.replace(m[0], `<style>${css}</style>`);
+    html = html.replace(m[0], () => `<style>${css}</style>`);
   }
 
   // Inline local <script src="...">...</script> (classic and ES module)
@@ -510,10 +522,10 @@ export async function bundleHtmlForRelay(
       const seen = new Set<string>([hit.real]);
       const inlinedMod = await inlineModuleSpecifiers(dirname(hit.real), hit.bytes.toString("utf8"), seen);
       if (inlinedMod === null) continue;
-      html = html.replace(m[0], `<script${m[1]}${m[4]}>${escapeScriptClose(inlinedMod)}</script>`);
+      html = html.replace(m[0], () => `<script${m[1]}${m[4]}>${escapeScriptClose(inlinedMod)}</script>`);
       continue;
     }
-    html = html.replace(m[0], `<script${m[1]}${m[4]}>${escapeScriptClose(hit.bytes.toString("utf8"))}</script>`);
+    html = html.replace(m[0], () => `<script${m[1]}${m[4]}>${escapeScriptClose(hit.bytes.toString("utf8"))}</script>`);
   }
 
   // Inline small local <img src="...">
@@ -523,7 +535,7 @@ export async function bundleHtmlForRelay(
     const hit = await resolveAsset(baseDir, m[3]!);
     if (!hit) continue;
     const b64 = hit.bytes.toString("base64");
-    html = html.replace(m[0], `${m[1]}"data:${hit.mime};base64,${b64}"`);
+    html = html.replace(m[0], () => `${m[1]}"data:${hit.mime};base64,${b64}"`);
   }
 
   const titleMatch = /<title>([^<]+)<\/title>/i.exec(html);
@@ -567,7 +579,7 @@ export async function listDirectoryForPortal(opts: {
       kind: d.isDirectory() ? "dir" : "file",
     };
     if (d.name.startsWith(".")) e.hidden = true;
-    if (isPrivateName(d.name)) e.private = true;
+    if (isPrivateName(d.name) || isPrivateAgentCredentialsPath(full)) e.private = true;
     try {
       const s = await stat(full);
       e.kind = s.isDirectory() ? "dir" : "file";

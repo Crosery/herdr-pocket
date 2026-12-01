@@ -12,7 +12,25 @@ export interface SplitDiffRow {
   right: { no: number | null; kind: "ctx" | "add" | "empty"; text: string };
 }
 
-const HUNK_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/;
+const HUNK_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
+
+function isDiffFileHeaderLine(line: string): boolean {
+  return (
+    line.startsWith("diff --git ") ||
+    line.startsWith("index ") ||
+    line.startsWith("old mode ") ||
+    line.startsWith("new mode ") ||
+    line.startsWith("new file ") ||
+    line.startsWith("deleted file ") ||
+    line.startsWith("similarity index ") ||
+    line.startsWith("dissimilarity index ") ||
+    line.startsWith("copy from ") ||
+    line.startsWith("copy to ") ||
+    line.startsWith("rename ") ||
+    line.startsWith("--- ") ||
+    line.startsWith("+++ ")
+  );
+}
 
 export function parseUnifiedPatch(patch: string): UnifiedDiffLine[] {
   if (!patch) return [];
@@ -23,26 +41,37 @@ export function parseUnifiedPatch(patch: string): UnifiedDiffLine[] {
   let inHunk = false;
   let oldLine = 0;
   let newLine = 0;
+  let oldRemaining = 0;
+  let newRemaining = 0;
 
-  for (const line of raw) {
+  for (let idx = 0; idx < raw.length; idx += 1) {
+    const line = raw[idx]!;
+    if (line.startsWith("diff --git ")) {
+      inHunk = false;
+      continue;
+    }
+    if (
+      inHunk &&
+      oldRemaining <= 0 &&
+      newRemaining <= 0 &&
+      line.startsWith("--- ") &&
+      raw[idx + 1]?.startsWith("+++ ")
+    ) {
+      inHunk = false;
+      continue;
+    }
     const hm = HUNK_RE.exec(line);
     if (hm) {
       inHunk = true;
       oldLine = Number(hm[1]);
-      newLine = Number(hm[2]);
+      oldRemaining = hm[2] !== undefined ? Number(hm[2]) : 1;
+      newLine = Number(hm[3]);
+      newRemaining = hm[4] !== undefined ? Number(hm[4]) : 1;
       out.push({ kind: "hunk", oldNo: null, newNo: null, text: line });
       continue;
     }
     if (!inHunk) {
-      if (
-        line.startsWith("diff --git ") ||
-        line.startsWith("index ") ||
-        line.startsWith("new file ") ||
-        line.startsWith("deleted file ") ||
-        line.startsWith("rename ") ||
-        line.startsWith("--- ") ||
-        line.startsWith("+++ ")
-      ) {
+      if (isDiffFileHeaderLine(line)) {
         continue;
       }
       out.push({ kind: "meta", oldNo: null, newNo: null, text: line });
@@ -51,9 +80,11 @@ export function parseUnifiedPatch(patch: string): UnifiedDiffLine[] {
     if (line.startsWith("+")) {
       out.push({ kind: "add", oldNo: null, newNo: newLine, text: line.slice(1) });
       newLine += 1;
+      newRemaining -= 1;
     } else if (line.startsWith("-")) {
       out.push({ kind: "del", oldNo: oldLine, newNo: null, text: line.slice(1) });
       oldLine += 1;
+      oldRemaining -= 1;
     } else if (line.startsWith("\\ No newline")) {
       out.push({ kind: "meta", oldNo: null, newNo: null, text: line });
     } else {
@@ -61,6 +92,8 @@ export function parseUnifiedPatch(patch: string): UnifiedDiffLine[] {
       out.push({ kind: "ctx", oldNo: oldLine, newNo: newLine, text: content });
       oldLine += 1;
       newLine += 1;
+      oldRemaining -= 1;
+      newRemaining -= 1;
     }
   }
   return out;
@@ -98,9 +131,15 @@ export function buildSplitDiffRows(patch: string): SplitDiffRow[] {
     }
     const dels: UnifiedDiffLine[] = [];
     const adds: UnifiedDiffLine[] = [];
-    while (i < lines.length && (lines[i]!.kind === "del" || lines[i]!.kind === "add")) {
-      if (lines[i]!.kind === "del") dels.push(lines[i]!);
-      else adds.push(lines[i]!);
+    while (
+      i < lines.length &&
+      (lines[i]!.kind === "del" ||
+        lines[i]!.kind === "add" ||
+        (lines[i]!.kind === "meta" && lines[i]!.text.startsWith("\\ No newline")))
+    ) {
+      const entry = lines[i]!;
+      if (entry.kind === "del") dels.push(entry);
+      else if (entry.kind === "add") adds.push(entry);
       i += 1;
     }
     const maxLen = Math.max(dels.length, adds.length);

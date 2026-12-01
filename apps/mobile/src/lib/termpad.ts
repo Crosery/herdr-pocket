@@ -35,7 +35,10 @@ export function padSpecial(key: PadSpecial, mods: { ctrl?: boolean; shift?: bool
   if (key === "tab" && mods.shift) return "\x1b[Z";
   if (key === "enter" && mods.shift) return "\x1b[27;2;13~";
   const letter = CSI_LETTER[key];
-  if (letter && (mods.ctrl || mods.shift)) return `\x1b[1;${mods.ctrl ? 5 : 2}${letter}`;
+  if (letter && (mods.ctrl || mods.shift)) {
+    const mod = 1 + (mods.shift ? 1 : 0) + (mods.ctrl ? 4 : 0);
+    return `\x1b[1;${mod}${letter}`;
+  }
   return PAD_SEQ[key];
 }
 

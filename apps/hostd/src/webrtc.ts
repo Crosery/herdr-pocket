@@ -11,10 +11,15 @@ import {
   type WebRtcAnswerResult,
   type WebRtcOfferParams,
 } from "@herdr-pocket/protocol";
-import { RTCPeerConnection, type RTCDataChannel } from "werift";
+import type { RTCDataChannel, RTCPeerConnection } from "werift";
 import { directAddrs, type DirectPeer } from "./direct.ts";
 import type { ChunkedPutManager, DirectUploadWriter } from "./put.ts";
 import type { PortalFileTicketStore } from "./portal/p2pFiles.ts";
+
+let weriftMod: Promise<typeof import("werift")> | null = null;
+function loadWerift(): Promise<typeof import("werift")> {
+  return (weriftMod ??= import("werift"));
+}
 
 const RPC_MAX_UTF8_BYTES = 44 * 1024;
 const RPC_MAX_PARTIAL_BYTES = 32 * 1024 * 1024;
@@ -50,21 +55,35 @@ export function splitWebRtcRpcPayload(
   maxChars = WEBRTC_CHUNK_CHARS,
   maxBytes = RPC_MAX_UTF8_BYTES,
 ): string[] {
-  if (json.length <= maxChars && Buffer.byteLength(json, "utf8") <= maxBytes) {
+  const charLimit = Math.max(1, Math.floor(maxChars));
+  const byteLimit = Math.max(1, Math.floor(maxBytes));
+  if (json.length <= charLimit && Buffer.byteLength(json, "utf8") <= byteLimit) {
     return [json];
   }
   const parts: string[] = [];
   let start = 0;
   while (start < json.length) {
-    let end = Math.min(json.length, start + maxChars);
+    const firstCode = json.charCodeAt(start);
+    const minStep = firstCode >= 0xd800 && firstCode <= 0xdbff && start + 1 < json.length ? 2 : 1;
+    let end = Math.min(json.length, start + Math.max(minStep, charLimit));
     // Avoid splitting inside a UTF-16 surrogate pair.
-    if (end < json.length && end > start + 1) {
+    if (end < json.length && end > start + minStep) {
       const code = json.charCodeAt(end - 1);
       if (code >= 0xd800 && code <= 0xdbff) end -= 1;
     }
-    while (end > start + 1 && Buffer.byteLength(json.slice(start, end), "utf8") > maxBytes) {
-      end = start + Math.max(1024, Math.floor((end - start) * 0.6));
-      if (end < json.length && end > start + 1) {
+    if (end > start + minStep && Buffer.byteLength(json.slice(start, end), "utf8") > byteLimit) {
+      let lo = start + minStep;
+      let hi = end;
+      while (lo + 1 < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (Buffer.byteLength(json.slice(start, mid), "utf8") <= byteLimit) {
+          lo = mid;
+        } else {
+          hi = mid;
+        }
+      }
+      end = lo;
+      if (end < json.length && end > start + minStep) {
         const code = json.charCodeAt(end - 1);
         if (code >= 0xd800 && code <= 0xdbff) end -= 1;
       }
@@ -397,7 +416,8 @@ export class WebRtcDirectServer {
         urls: string;
       }>);
 
-    const pc = new RTCPeerConnection({
+    const { RTCPeerConnection: PeerConnection } = await loadWerift();
+    const pc = new PeerConnection({
       iceServers,
       iceAdditionalHostAddresses: directAddrs(),
       iceUseIpv4: true,

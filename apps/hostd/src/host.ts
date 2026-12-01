@@ -1318,7 +1318,9 @@ export class Host {
     try {
       const allow = this.opts.allow ?? [];
       if (allow.length && !allow.includes(f.from)) throw new RpcFailure("forbidden", "这台电脑没有授权给你");
-      const handler = (this.handlers as Record<string, Handler<any> | undefined>)[f.method];
+      const handler = Object.hasOwn(this.handlers, f.method)
+        ? (this.handlers as Record<string, Handler<any> | undefined>)[f.method]
+        : undefined;
       if (!handler) throw new RpcFailure("unsupported", `unknown method ${f.method}`);
       const result = await handler((f.params ?? {}) as never, f.from);
       reply({ type: "rpc_result", id: f.id, result });

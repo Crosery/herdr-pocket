@@ -37,16 +37,18 @@ export const ANSI16 = [
 ];
 
 function hex(n: number) {
-  return n.toString(16).padStart(2, "0");
+  const v = Number.isFinite(n) ? Math.min(255, Math.max(0, Math.round(n))) : 0;
+  return v.toString(16).padStart(2, "0");
 }
 
 export function color256(n: number): string {
-  if (n < 16) return ANSI16[n]!;
-  if (n >= 232) {
-    const v = 8 + (n - 232) * 10;
+  const idx = Number.isFinite(n) ? Math.min(255, Math.max(0, Math.trunc(n))) : 0;
+  if (idx < 16) return ANSI16[idx]!;
+  if (idx >= 232) {
+    const v = 8 + (idx - 232) * 10;
     return `#${hex(v)}${hex(v)}${hex(v)}`;
   }
-  const i = n - 16;
+  const i = idx - 16;
   const step = [0, 95, 135, 175, 215, 255];
   return `#${hex(step[Math.floor(i / 36) % 6]!)}${hex(step[Math.floor(i / 6) % 6]!)}${hex(step[i % 6]!)}`;
 }
@@ -79,9 +81,17 @@ function applySgr(st: Sgr, params: number[], raw: string[]): Sgr {
     // Colon sub-params (38:2::r:g:b) arrive as one raw token; expand them.
     if ((p === 38 || p === 48 || p === 58) && raw[i]?.includes(":")) {
       const sub = raw[i]!.split(":").map((x) => Number(x) || 0);
-      const c = sub[1] === 5 ? color256(sub[2] ?? 0) : sub[1] === 2 ? `#${hex(sub[sub.length - 3] ?? 0)}${hex(sub[sub.length - 2] ?? 0)}${hex(sub[sub.length - 1] ?? 0)}` : undefined;
-      if (p === 38) s.fg = c;
-      else if (p === 48) s.bg = c;
+      let c: string | undefined;
+      if (sub[1] === 5 && sub.length >= 3) {
+        c = color256(sub[2]!);
+      } else if (sub[1] === 2 && sub.length >= 5) {
+        const off = sub.length >= 6 ? 3 : 2;
+        c = `#${hex(sub[off]!)}${hex(sub[off + 1]!)}${hex(sub[off + 2]!)}`;
+      }
+      if (c !== undefined) {
+        if (p === 38) s.fg = c;
+        else if (p === 48) s.bg = c;
+      }
       continue;
     }
     if (p === 0) {
@@ -105,15 +115,19 @@ function applySgr(st: Sgr, params: number[], raw: string[]): Sgr {
     else if (p >= 100 && p <= 107) s.bg = ANSI16[p - 100 + 8];
     else if (p === 38 || p === 48 || p === 58) {
       let c: string | undefined;
-      if (params[i + 1] === 5) {
-        c = color256(params[i + 2] ?? 0);
+      if (params[i + 1] === 5 && i + 2 < params.length) {
+        c = color256(params[i + 2]!);
         i += 2;
-      } else if (params[i + 1] === 2) {
-        c = `#${hex(params[i + 2] ?? 0)}${hex(params[i + 3] ?? 0)}${hex(params[i + 4] ?? 0)}`;
+      } else if (params[i + 1] === 2 && i + 4 < params.length) {
+        c = `#${hex(params[i + 2]!)}${hex(params[i + 3]!)}${hex(params[i + 4]!)}`;
         i += 4;
+      } else if (params[i + 1] === 5 || params[i + 1] === 2) {
+        i = params.length;
       }
-      if (p === 38) s.fg = c;
-      else if (p === 48) s.bg = c;
+      if (c !== undefined) {
+        if (p === 38) s.fg = c;
+        else if (p === 48) s.bg = c;
+      }
     }
   }
   return s;
@@ -126,7 +140,12 @@ function sameStyle(a: Sgr, b: Sgr) {
 /** Parse a snapshot (with or without escapes) into styled lines; trailing blank lines are trimmed. */
 export function parseAnsi(input: string): TermLine[] {
   const { lines } = parseLines(input, {});
-  while (lines.length > 1 && lines[lines.length - 1]!.runs.every((r) => !r.text.trim() && !r.bg)) lines.pop();
+  while (
+    lines.length > 1 &&
+    lines[lines.length - 1]!.runs.every((r) => !r.text || (!r.text.trim() && !r.bg && !r.inverse))
+  ) {
+    lines.pop();
+  }
   return lines;
 }
 
@@ -263,9 +282,10 @@ export function ensureReadable(fg: string, bg: string): string {
   if (hit) return hit;
   let out = fg;
   if (contrast(fg, bg) < 4.5) {
-    const target = lum(bg) < 0.2 ? [255, 255, 255] : [0, 0, 0];
+    const target = contrast("#ffffff", bg) >= contrast("#000000", bg) ? [255, 255, 255] : [0, 0, 0];
     const src = rgb(fg);
-    for (let t = 0.1; t <= 1.0001; t += 0.1) {
+    for (let step = 1; step <= 10; step++) {
+      const t = step / 10;
       const mix = src.map((v, i) => Math.round(v + (target[i]! - v) * t));
       out = `#${mix.map(hex).join("")}`;
       if (contrast(out, bg) >= 4.5) break;

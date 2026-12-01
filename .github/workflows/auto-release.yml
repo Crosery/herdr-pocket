@@ -77,19 +77,38 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-      - name: Preflight checks (relay, hostd, update)
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            apps/desktop/pnpm-lock.yaml
+            apps/mobile/pnpm-lock.yaml
+      - name: Preflight checks (workspace, contracts, guardrails, bugs, hygiene)
         run: |
           pnpm install --frozen-lockfile
           pnpm typecheck
+          pnpm --filter @herdr-pocket/protocol test
           pnpm --filter @herdr-pocket/relay test
           pnpm --filter @herdr-pocket/hostd test
           pnpm --filter @herdr-pocket/update test
+          node --test tests/contracts/*.test.ts
+          node --test tests/guardrails/*.test.ts
+          node --test tests/bugs/protocol-update-bugs.test.ts tests/bugs/relay-hostd-bugs.test.ts
+          node scripts/verify/hygiene.mjs
           shellcheck -S warning scripts/*.sh
-      - name: Preflight checks (mobile typecheck)
+      - name: Preflight checks (mobile)
         working-directory: apps/mobile
         run: |
           pnpm install --frozen-lockfile --ignore-workspace
           pnpm typecheck
+          pnpm test
+          node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test ../../tests/bugs/mobile-bugs.test.ts
+      - name: Preflight checks (desktop)
+        working-directory: apps/desktop
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm test
+      - name: Preflight checks (desktop bug regressions)
+        run: node --import ./apps/desktop/test/_loader.mjs --test tests/bugs/desktop-bugs.test.ts
       - name: Prepare version and release notes
         id: prep
         env:

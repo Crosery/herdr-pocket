@@ -59,11 +59,22 @@ export function extractTerminalPrompt(lines: readonly string[]): string | undefi
   if (!cleanLines.length) return undefined;
 
   let firstOptionIdx = -1;
+  let sawNumbered = false;
   for (let i = cleanLines.length - 1; i >= 0; i -= 1) {
     const m = OPTION_LINE_RE.exec(cleanLines[i]!);
-    if (m && (!m[1] || m[1] === "1")) {
-      firstOptionIdx = i;
-      if (m[1] === "1") break;
+    if (m) {
+      if (m[1]) {
+        if (firstOptionIdx !== -1) break;
+        sawNumbered = true;
+        if (m[1] === "1") {
+          firstOptionIdx = i;
+          break;
+        }
+      } else if (!sawNumbered) {
+        firstOptionIdx = i;
+      }
+    } else if (firstOptionIdx !== -1) {
+      break;
     }
   }
   if (firstOptionIdx <= 0) {

@@ -376,7 +376,9 @@ export function resizeSplitPair(
       const pairSum = wA + wB;
       const minW = Math.min(pairSum / 2, Math.max(WEIGHT_MIN, total * minShare));
       const deltaW = deltaFraction * total;
-      const nextA = Math.min(pairSum - minW, Math.max(minW, wA + deltaW));
+      const loA = Math.max(minW, pairSum - WEIGHT_MAX);
+      const hiA = Math.min(WEIGHT_MAX, pairSum - minW);
+      const nextA = Math.min(hiA, Math.max(loA, wA + deltaW));
       const nextB = pairSum - nextA;
       if (Math.abs(nextA - wA) < 1e-6) return { node, changed: false };
       const children = node.children.map((c, idx) => {

@@ -743,7 +743,7 @@ const CATALOG_BY_HARNESS: Record<string, SlashCommandItem[]> = {
 export function builtinSlashCommands(harness: string, isShell = false): SlashCommandItem[] {
   if (isShell) return [];
   const canonical = canonicalHarnessId(harness);
-  return CATALOG_BY_HARNESS[canonical] ?? GENERIC_AGENT_COMMANDS;
+  return Object.hasOwn(CATALOG_BY_HARNESS, canonical) ? CATALOG_BY_HARNESS[canonical]! : GENERIC_AGENT_COMMANDS;
 }
 
 const ICON_BY_NAME: Record<string, SlashIconKind> = {
@@ -977,7 +977,7 @@ const ICON_BY_NAME: Record<string, SlashIconKind> = {
 /** Maps a slash command to a functional semantic icon kind (never one generic placeholder). */
 export function slashCommandIconKind(cmd: SlashCommandItem): SlashIconKind {
   const bare = cmd.name.trim().toLowerCase().replace(/^[/\\]/, "");
-  const direct = ICON_BY_NAME[bare];
+  const direct = Object.hasOwn(ICON_BY_NAME, bare) ? ICON_BY_NAME[bare] : undefined;
   if (direct) return direct;
   if (cmd.category === "skill") return "skill";
   if (cmd.category === "custom") return "custom";

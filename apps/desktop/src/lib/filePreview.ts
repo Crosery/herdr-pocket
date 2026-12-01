@@ -188,7 +188,7 @@ function decodeXmlEntities(raw: string): string {
       const code = ent[1] === "x" || ent[1] === "X"
         ? Number.parseInt(ent.slice(2), 16)
         : Number.parseInt(ent.slice(1), 10);
-      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : "";
+      return Number.isInteger(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
     }
     if (ent === "lt") return "<";
     if (ent === "gt") return ">";
@@ -484,7 +484,8 @@ function formatTableCellValue(val: unknown): string {
   if (typeof val === "string") return val;
   if (typeof val === "number" || typeof val === "boolean") return String(val);
   try {
-    return JSON.stringify(val);
+    const serialized = JSON.stringify(val);
+    return typeof serialized === "string" ? serialized : String(val);
   } catch {
     return String(val);
   }
@@ -551,7 +552,9 @@ export function parseJsonTable(
   }
   if (columns.length === 0) return null;
 
-  const rows = items.map((item) => columns.map((col) => formatTableCellValue(item[col])));
+  const rows = items.map((item) =>
+    columns.map((col) => (Object.hasOwn(item, col) ? formatTableCellValue(item[col]) : "")),
+  );
   return {
     sheets: [{ name: isJsonLines ? "JSONL" : "JSON", columns, rows }],
     truncated,
@@ -1506,6 +1509,7 @@ export function parseRtfText(raw: string): DocPreviewData {
     }
     if (ch === "}") {
       flushHex();
+      skipChars = 0;
       if (stack.length > 1) stack.pop();
       i += 1;
       continue;
@@ -1519,7 +1523,8 @@ export function parseRtfText(raw: string): DocPreviewData {
       if (i >= len) break;
       const next = raw[i]!;
       if (next === "\\" || next === "{" || next === "}") {
-        appendChar(next);
+        if (skipChars > 0) skipChars -= 1;
+        else appendChar(next);
         i += 1;
         continue;
       }
@@ -1531,13 +1536,18 @@ export function parseRtfText(raw: string): DocPreviewData {
       if (next === "'") {
         const hex = raw.slice(i + 1, i + 3);
         if (/^[0-9a-fA-F]{2}$/.test(hex)) {
-          hexBytes.push(Number.parseInt(hex, 16));
+          if (skipChars > 0) {
+            skipChars -= 1;
+          } else {
+            hexBytes.push(Number.parseInt(hex, 16));
+          }
           i += 3;
           continue;
         }
       }
       if (next === "~") {
-        appendChar(" ");
+        if (skipChars > 0) skipChars -= 1;
+        else appendChar(" ");
         i += 1;
         continue;
       }
@@ -1572,7 +1582,7 @@ export function parseRtfText(raw: string): DocPreviewData {
           top.uc = Math.max(0, param);
         } else if (word === "u" && param !== undefined) {
           const cp = param < 0 ? 65536 + param : param;
-          if (cp > 0) appendChar(String.fromCodePoint(cp));
+          if (Number.isInteger(cp) && cp > 0 && cp <= 0x10ffff) appendChar(String.fromCodePoint(cp));
           skipChars = top.uc;
         }
         continue;

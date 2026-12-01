@@ -10,7 +10,7 @@ All scripts use Node.js built-in ESM modules (`node >= 22.18`) with **zero exter
 | --- | --- | --- |
 | `scripts/verify/lib.mjs` | — | Shared step runner, timing, summary table / `--json` output, test-count ratchet, bug-ledger helpers, strict exit propagation |
 | `scripts/verify/fast.mjs` | `pnpm verify:fast` | L1 + L2 fast gate: root typecheck, workspace package tests, desktop TS + Rust tests, mobile typecheck + unit tests |
-| `scripts/verify/pr.mjs` | `pnpm verify:pr` | Full PR gate: `fast.mjs`, `tests/contracts/*.test.ts`, `tests/guardrails/*.test.ts`, `test-guard.mjs`, `hygiene.mjs`, optional `--with-build` & observational `--bugs` |
+| `scripts/verify/pr.mjs` | `pnpm verify:pr` | Full PR gate: `fast.mjs`, `tests/contracts/*.test.ts`, `tests/guardrails/*.test.ts`, `tests/bugs/*-bugs.test.ts` (blocking), `test-guard.mjs`, `hygiene.mjs`, optional `--with-build` |
 | `scripts/verify/test-guard.mjs` | `pnpm verify:guard` | Anti-tampering guardrail blocking unauthorized edits/deletions to protected test paths |
 | `scripts/verify/hygiene.mjs` | `pnpm verify:hygiene` | Per-module source/test ratio table (including Rust inline `#[test]`), package test-script check, anti-fake/anti-flake audit, bug-ledger summary, sensitive-leak scan |
 | `scripts/verify/nightly.mjs` | `pnpm verify:nightly` | Nightly deep verification: repeat-consistency flake check (`--repeat 3`), optional `--stress-new <N>` shuffled burn-in, `tests/simulation/*.test.ts`, `hygiene.mjs`, optional mutation-testing hook |
@@ -56,20 +56,20 @@ Runs:
 1. `scripts/verify/fast.mjs`
 2. `tests/contracts/*.test.ts` (skipped cleanly if absent unless `--require-root-tests` is passed)
 3. `tests/guardrails/*.test.ts` (skipped cleanly if absent unless `--require-root-tests` is passed)
-4. `scripts/verify/test-guard.mjs`
-5. `scripts/verify/hygiene.mjs`
-6. Optional `--with-build`: `apps/desktop` `pnpm build` and `pnpm build:harmony`
-7. Optional `--bugs` / `--bugs-only`: executes `tests/bugs/*.test.ts` in read-only observation mode to report which recorded bugs still reproduce without turning `pr.mjs` red
+4. `tests/bugs/*-bugs.test.ts` (blocking green bug regression suite — every file must pass with exit `0` and `>= 1` executed tests; `desktop-bugs.test.ts` runs with `--import ./apps/desktop/test/_loader.mjs` and `mobile-bugs.test.ts` with `--disable-warning=MODULE_TYPELESS_PACKAGE_JSON`; remains strictly read-only under `test-guard.mjs`)
+5. `scripts/verify/test-guard.mjs`
+6. `scripts/verify/hygiene.mjs`
+7. Optional `--with-build`: `apps/desktop` `pnpm build` and `pnpm build:harmony`
 
 Flags:
 - `--base <ref>`: base git ref forwarded to `test-guard.mjs` (`<ref>...HEAD`)
 - `--staged`: inspect staged changes in `test-guard.mjs`
 - `--strict`: forwarded to `test-guard.mjs` (block added protected test files too)
 - `--allow-test-edit`: forwarded to `test-guard.mjs` (audit-logged override)
-- `--require-root-tests`: fail if `tests/contracts/*.test.ts` or `tests/guardrails/*.test.ts` matches zero files
+- `--require-root-tests`: fail if `tests/contracts/*.test.ts`, `tests/guardrails/*.test.ts`, or `tests/bugs/*-bugs.test.ts` matches zero files
 - `--with-build`: run `apps/desktop` `pnpm build` and `pnpm build:harmony`
-- `--bugs`: append observational `tests/bugs/*.test.ts` run to the PR report (non-gating)
-- `--bugs-only`: run only the observational `tests/bugs/*.test.ts` check and exit `0`
+- `--bugs`: backward-compatible alias/no-op (`tests/bugs/*-bugs.test.ts` now run by default in `pr.mjs`)
+- `--bugs-only`: run only the blocking `tests/bugs/*-bugs.test.ts` regression suite and fail if any bug regresses
 - `--skip-desktop`, `--skip-rust`, `--skip-mobile`, `--filter <name>`: forwarded to `fast.mjs`
 - `--fail-fast`, `--json`, `-h` / `--help`
 
@@ -161,8 +161,9 @@ Flags & Environment:
 
 | Workflow / Trigger | Verification Commands | Notes |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` (`server` job) | `pnpm typecheck`, workspace package tests (`protocol`, `update`, `relay`, `hostd`), `node --test tests/contracts/*.test.ts`, `node --test tests/guardrails/*.test.ts`, `node scripts/verify/hygiene.mjs` | Runs on every push to `main` and every pull request |
+| `.github/workflows/ci.yml` (`server` job) | `pnpm typecheck`, workspace package tests (`protocol`, `update`, `relay`, `hostd`), `node --test tests/contracts/*.test.ts`, `node --test tests/guardrails/*.test.ts`, `node --test tests/bugs/protocol-update-bugs.test.ts tests/bugs/relay-hostd-bugs.test.ts`, `node scripts/verify/hygiene.mjs` | Runs on every push to `main` and every pull request |
 | `.github/workflows/ci.yml` (PR `test-guard` step) | `node scripts/verify/test-guard.mjs --base "origin/${{ github.base_ref }}"` | Requires base history (`fetch-depth: 0`); sets `ALLOW_TEST_EDIT=1` only when the PR carries label `allow-test-edit` |
-| `.github/workflows/ci.yml` (`desktop` & `mobile` jobs) | `pnpm typecheck` + `pnpm test` (+ desktop `pnpm build` & `pnpm build:harmony`) | Matches `fast.mjs` desktop/mobile checks and `pr.mjs --with-build` |
+| `.github/workflows/ci.yml` (`desktop` & `mobile` jobs) | `pnpm typecheck`, `pnpm test`, blocking `node --import ./apps/desktop/test/_loader.mjs --test tests/bugs/desktop-bugs.test.ts` (repo root) & `mobile-bugs.test.ts` (`--disable-warning=MODULE_TYPELESS_PACKAGE_JSON`) (+ desktop `pnpm build` & `pnpm build:harmony`) | Matches `fast.mjs` / `pr.mjs` desktop & mobile gates and `pr.mjs --with-build` |
 | `.github/workflows/ci.yml` (`desktop-rust` job) | `cargo test` in `apps/desktop/src-tauri` | Dedicated Ubuntu job with Tauri Linux system libs matching `fast.mjs` `rust:test` |
-| `.github/workflows/nightly.yml` (scheduled / manual) | `node scripts/verify/nightly.mjs` (+ root contract/guardrail suites & desktop/Harmony builds) | Daily deep repeat-consistency, simulation, hygiene, and optional mutation hook |
+| `.github/workflows/nightly.yml` (scheduled / manual) | `tests/contracts/*.test.ts`, `tests/guardrails/*.test.ts`, `node scripts/verify/pr.mjs --bugs-only --require-root-tests`, `node scripts/verify/nightly.mjs`, and desktop/Harmony builds | Daily deep repeat-consistency, blocking bug regression suite, simulation, hygiene, and optional mutation hook |
+| `.github/workflows/auto-release.yml` (manual CD preflight) | Workspace `pnpm typecheck` + package tests (`protocol`, `relay`, `hostd`, `update`), `tests/contracts/*.test.ts`, `tests/guardrails/*.test.ts`, all 4 `tests/bugs/*-bugs.test.ts` suites, `node scripts/verify/hygiene.mjs`, `shellcheck`, and `apps/mobile` + `apps/desktop` typecheck/tests | Matches CI blocking checks before cutting a release tag |

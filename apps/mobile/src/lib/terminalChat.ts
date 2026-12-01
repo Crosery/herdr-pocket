@@ -24,12 +24,14 @@ export function stripTermAnsi(raw: string): string {
     .replace(ANSI_OSC_RE, "")
     .replace(ANSI_CSI_RE, "")
     .replace(ANSI_ESC_RE, "")
-    .replace(/\r\n/g, "\n");
+    .replace(/\r+\n/g, "\n");
 }
 
 function applyCarriageReturns(line: string): string {
   if (!line.includes("\r")) return line;
-  const parts = line.split("\r");
+  const trimmed = line.replace(/\r+$/, "");
+  if (!trimmed.includes("\r")) return trimmed;
+  const parts = trimmed.split("\r");
   return parts[parts.length - 1] ?? "";
 }
 

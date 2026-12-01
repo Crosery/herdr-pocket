@@ -149,7 +149,7 @@ export function wavDurationMs(buf: Uint8Array): number | undefined {
   while (off + 8 <= buf.length) {
     const id = tag(off);
     const size = view.getUint32(off + 4, true);
-    if (id === "fmt " && off + 16 <= buf.length) byteRate = view.getUint32(off + 16, true);
+    if (id === "fmt " && size >= 12 && off + 20 <= buf.length) byteRate = view.getUint32(off + 16, true);
     if (id === "data") return byteRate ? Math.round((Math.min(size, buf.length - off - 8) / byteRate) * 1000) : undefined;
     off += 8 + size + (size & 1);
   }

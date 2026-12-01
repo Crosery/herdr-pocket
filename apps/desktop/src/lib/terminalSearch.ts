@@ -81,13 +81,35 @@ export function searchTerminalBuffer(
 
     if (paraText) {
       const lowerPara = paraText.toLowerCase();
+      let searchCoords = coords;
+      if (lowerPara.length !== paraText.length) {
+        const mapped: Array<{ row: number; col: number; width: number }> = [];
+        for (let i = 0; i < paraText.length; ) {
+          const code = paraText.charCodeAt(i);
+          const step =
+            code >= 0xd800 &&
+            code <= 0xdbff &&
+            i + 1 < paraText.length &&
+            paraText.charCodeAt(i + 1) >= 0xdc00 &&
+            paraText.charCodeAt(i + 1) <= 0xdfff
+              ? 2
+              : 1;
+          const lowerLen = paraText.slice(i, i + step).toLowerCase().length;
+          const cell = coords[i]!;
+          for (let k = 0; k < lowerLen; k++) {
+            mapped.push(cell);
+          }
+          i += step;
+        }
+        searchCoords = mapped;
+      }
       let from = 0;
       while (from <= lowerPara.length - lowerQuery.length) {
         const hitIdx = lowerPara.indexOf(lowerQuery, from);
         if (hitIdx < 0) break;
         const endIdx = hitIdx + lowerQuery.length - 1;
-        const startCell = coords[hitIdx];
-        const endCell = coords[endIdx];
+        const startCell = searchCoords[hitIdx];
+        const endCell = searchCoords[endIdx];
         if (startCell && endCell) {
           const cellSpan = (endCell.row - startCell.row) * Math.max(1, cols) + (endCell.col + endCell.width - startCell.col);
           out.push({

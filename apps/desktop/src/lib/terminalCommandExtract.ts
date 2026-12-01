@@ -1,8 +1,8 @@
 const LOCAL_ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1bO[\s\S]?|\x1b[\s\S]?/g;
 const XTERM_OMZ_PROMPT_RE =
-  /^.*?➜\s+(?:\S+\s+git:\([^)]+\)(?:\s+[✗×*!+])?\s+|(?:~(?:\/[^\s]*)?|\/[^\s]+|\.\.?)\s+)/u;
-const XTERM_PROMPT_GLYPH_RE = /^.*?(?:→|❯|➜|λ)\s+/u;
-const XTERM_STD_PROMPT_RE = /^(?:\([^)]+\)\s+)?(?:[^$%#>\r\n]{0,64}[$%#>]\s+)/;
+  /^[^$%#>'"`\r\n]{0,64}?➜\s+(?:\S+\s+git:\([^)]+\)(?:\s+[✗×*!+])?\s+|(?:~(?:\/[^\s]*)?|\/[^\s]+|\.\.?)\s+)/u;
+const XTERM_PROMPT_GLYPH_RE = /^[^$%#>'"`\r\n]{0,64}?(?:→|❯|➜|λ)\s+/u;
+const XTERM_STD_PROMPT_RE = /^(?:\([^)]+\)\s+)?(?:[^$%#>→❯➜λ'"`\r\n]{0,64}[$%#>]\s+)/u;
 
 /** Tracks typed local keystrokes into trimmed command lines on CR/LF submission. */
 export function feedLocalCommandLineBuffer(bufRef: { current: string }, raw: string): string[] {
@@ -68,17 +68,22 @@ export function extractPromptCommandFromXterm(term: XtermCommandBufferLike | nul
       guard += 1;
     }
     const parts: string[] = [];
-    for (let r = startRow; r < Math.min(buf.length, startRow + 12); r += 1) {
+    const maxRow = Math.min(buf.length, startRow + 12);
+    for (let r = startRow; r < maxRow; r += 1) {
       const line = buf.getLine(r);
       if (!line) break;
       if (r > startRow && !line.isWrapped && r > curRow) break;
-      parts.push(line.translateToString(true));
-      if (r >= curRow && !buf.getLine(r + 1)?.isWrapped) break;
+      const hasWrappedNext = r + 1 < maxRow && Boolean(buf.getLine(r + 1)?.isWrapped);
+      parts.push(line.translateToString(!hasWrappedNext));
+      if (r >= curRow && !hasWrappedNext) break;
     }
     const raw = parts.join("").replace(LOCAL_ANSI_RE, "").trimEnd();
     if (!raw.trim()) return "";
-    const glyphMatch = XTERM_OMZ_PROMPT_RE.exec(raw) ?? XTERM_PROMPT_GLYPH_RE.exec(raw);
-    const stripped = glyphMatch ? raw.slice(glyphMatch[0].length) : raw.replace(XTERM_STD_PROMPT_RE, "");
+    const promptMatch =
+      XTERM_OMZ_PROMPT_RE.exec(raw) ??
+      XTERM_STD_PROMPT_RE.exec(raw) ??
+      XTERM_PROMPT_GLYPH_RE.exec(raw);
+    const stripped = promptMatch ? raw.slice(promptMatch[0].length) : raw;
     const cmd = stripped.trim();
     return cmd && !/^(?:→|❯|➜|λ|[$%#>])$/u.test(cmd) ? cmd : "";
   } catch {

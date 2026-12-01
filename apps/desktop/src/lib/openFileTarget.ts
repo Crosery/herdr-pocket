@@ -119,11 +119,14 @@ export function parseFileTarget(raw: string, cwd?: string): ParsedFileTarget | n
   if (!clean || URL_SCHEME_RE.test(clean)) return null;
   if (/^file:\/\//i.test(clean)) {
     clean = clean.slice("file://".length);
-    if (clean.startsWith("localhost/")) clean = clean.slice("localhost".length);
+    if (/^localhost\//i.test(clean)) clean = clean.slice("localhost".length);
     try {
       clean = decodeURIComponent(clean);
     } catch {
       // keep raw string if percent-encoding is malformed
+    }
+    if (/^\/[A-Za-z]:(?:\/|\\|$)/.test(clean)) {
+      clean = clean.slice(1);
     }
   }
 
@@ -137,7 +140,13 @@ export function parseFileTarget(raw: string, cwd?: string): ParsedFileTarget | n
 
   if (normTarget.startsWith("/") || normTarget.startsWith("~/") || /^[A-Za-z]:\//.test(normTarget)) {
     absPath = normTarget;
-    if (normCwd && normTarget.startsWith(`${normCwd}/`)) {
+    const isWinCwdMatch =
+      normCwd.length >= 2 &&
+      /^[A-Za-z]:\//.test(normTarget) &&
+      /^[A-Za-z]:(?:\/|$)/.test(normCwd) &&
+      normTarget[0]!.toLowerCase() === normCwd[0]!.toLowerCase() &&
+      normTarget.slice(1).startsWith(`${normCwd.slice(1)}/`);
+    if (normCwd && (normTarget.startsWith(`${normCwd}/`) || isWinCwdMatch)) {
       path = normTarget.slice(normCwd.length + 1);
     } else if (normCwd) {
       const homeRelTarget = stripHomePrefix(normTarget);

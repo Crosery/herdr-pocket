@@ -1682,14 +1682,18 @@ export class Relay {
     ws.on("message", (data, isBinary) => {
       conn.alive = true;
       if (isBinary) return;
-      let frame: ClientFrame;
+      let raw: unknown;
       try {
-        frame = JSON.parse(data.toString()) as ClientFrame;
+        raw = JSON.parse(data.toString());
       } catch {
         this.send(conn, { type: "error", error: { code: "bad_request", message: "invalid json" } });
         return;
       }
-      this.onFrame(conn, frame);
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        this.send(conn, { type: "error", error: { code: "bad_request", message: "invalid frame" } });
+        return;
+      }
+      this.onFrame(conn, raw as ClientFrame);
     });
     ws.on("close", () => {
       if (this.closing) return;
@@ -1738,6 +1742,7 @@ export class Relay {
   }
 
   private onFrame(conn: Conn, frame: ClientFrame): void {
+    if (!frame || typeof frame !== "object" || Array.isArray(frame)) return;
     switch (frame.type) {
       case "hello": {
         conn.device.platform = str(frame.platform, 32) ?? conn.device.platform;
@@ -1930,11 +1935,12 @@ export class Relay {
     }
     const id = randomUUID();
     const t0 = Date.now();
+    const slowMs = Object.hasOwn(SLOW_RPC_MS, frame.method) ? (SLOW_RPC_MS[frame.method] ?? 0) : 0;
     const timer = setTimeout(() => {
       this.pending.delete(id);
       this.rpcEvent({ method: frame.method, from: caller.device.id, target: target.device.id, params: frame.params, t0 }, { code: "timeout", message: "电脑端没有及时回应" });
       fail({ code: "timeout", message: "电脑端没有及时回应" });
-    }, Math.max(this.opts.rpcTimeoutMs ?? 30_000, SLOW_RPC_MS[frame.method] ?? 0));
+    }, Math.max(this.opts.rpcTimeoutMs ?? 30_000, slowMs));
     this.pending.set(id, { caller, callerId: frame.id, target: target.device.id, timer, method: frame.method, from: caller.device.id, params: frame.params, t0 });
     this.send(target, { type: "rpc", id, from: caller.device.id, method: frame.method, params: frame.params });
   }

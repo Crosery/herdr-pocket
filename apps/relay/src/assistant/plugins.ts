@@ -117,8 +117,13 @@ export function normalizeWebhooks(
       continue;
     }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
-    let id = sanitizeWebhookId(obj.id || name, out.length + 1);
-    while (seen.has(id)) id = `${id.slice(0, 20)}_${out.length + 1}`;
+    const baseId = sanitizeWebhookId(obj.id || name, out.length + 1);
+    let id = baseId;
+    let suffix = 2;
+    while (seen.has(id)) {
+      const tag = `_${suffix++}`;
+      id = `${baseId.slice(0, Math.min(20, Math.max(1, 24 - tag.length)))}${tag}`;
+    }
     seen.add(id);
     const rawSecret = typeof obj.secretHeader === "string" ? obj.secretHeader.trim() : "";
     const secretHeader =
@@ -159,47 +164,95 @@ function ipv4ToInt(ip: string): number | null {
   return val;
 }
 
+function isBlockedIpv4Int(n: number): boolean {
+  const a = (n >>> 24) & 0xff;
+  const b = (n >>> 16) & 0xff;
+  if (a === 0) return true; // 0.0.0.0/8 "this network"
+  if (a === 10) return true; // 10.0.0.0/8 RFC1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
+  if (a === 192 && b === 0 && ((n >>> 8) & 0xff) === 0) return true; // 192.0.0.0/24 IETF protocol
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmark
+  if (a >= 224) return true; // multicast & reserved
+  return false;
+}
+
+function parseIpv6Hextets(raw: string): number[] | null {
+  let addr = raw;
+  if (addr.includes(".")) {
+    const lastColon = addr.lastIndexOf(":");
+    if (lastColon < 0) return null;
+    const v4 = ipv4ToInt(addr.slice(lastColon + 1));
+    if (v4 === null) return null;
+    const hi = ((v4 >>> 16) & 0xffff).toString(16);
+    const lo = (v4 & 0xffff).toString(16);
+    addr = `${addr.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = addr.split("::");
+  if (halves.length > 2) return null;
+  let groups: string[];
+  if (halves.length === 2) {
+    const left = halves[0] ? halves[0].split(":") : [];
+    const right = halves[1] ? halves[1].split(":") : [];
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    groups = [...left, ...Array<string>(missing).fill("0"), ...right];
+  } else {
+    groups = halves[0]!.split(":");
+    if (groups.length !== 8) return null;
+  }
+  const out: number[] = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/i.test(g)) return null;
+    out.push(parseInt(g, 16));
+  }
+  return out;
+}
+
 export function isBlockedIp(rawIp: string): boolean {
   const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] || "";
   if (!ip) return true;
 
-  // Handle IPv4-mapped IPv6 addresses like ::ffff:127.0.0.1 or ::ffff:7f00:1
-  if (ip.startsWith("::ffff:")) {
-    const tail = ip.slice("::ffff:".length);
-    if (net.isIPv4(tail)) return isBlockedIp(tail);
-    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(tail);
-    if (hexMatch) {
-      const hi = parseInt(hexMatch[1]!, 16);
-      const lo = parseInt(hexMatch[2]!, 16);
-      const dotted = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-      return isBlockedIp(dotted);
-    }
-  }
-
   if (net.isIPv4(ip)) {
     const n = ipv4ToInt(ip);
     if (n === null) return true;
-    const a = (n >>> 24) & 0xff;
-    const b = (n >>> 16) & 0xff;
-    if (a === 0) return true; // 0.0.0.0/8 "this network"
-    if (a === 10) return true; // 10.0.0.0/8 RFC1918
-    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
-    if (a === 127) return true; // 127.0.0.0/8 loopback
-    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
-    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
-    if (a === 192 && b === 0 && ((n >>> 8) & 0xff) === 0) return true; // 192.0.0.0/24 IETF protocol
-    if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
-    if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmark
-    if (a >= 224) return true; // multicast & reserved
-    return false;
+    return isBlockedIpv4Int(n);
   }
 
   if (net.isIPv6(ip)) {
-    if (ip === "::" || ip === "::1" || /^0+(:0+)*(:0+)?$/.test(ip) || /^0+(:0+)*:1$/.test(ip)) return true;
-    const first = parseInt(ip.split(":")[0] || "0", 16);
-    if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
-    if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-    if ((first & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    const h = parseIpv6Hextets(ip);
+    if (!h) return true;
+    const [h0, h1, h2, h3, h4, h5, h6, h7] = h as [number, number, number, number, number, number, number, number];
+    // Unspecified (::/128), loopback (::1/128), and deprecated IPv4-compatible IPv6 (::/96)
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) return true;
+    // IPv4-mapped IPv6 (::ffff:0:0/96)
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+      return isBlockedIpv4Int(((h6 << 16) | h7) >>> 0);
+    }
+    // IPv4-translated IPv6 (::ffff:0:0:0/96)
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0) {
+      return isBlockedIpv4Int(((h6 << 16) | h7) >>> 0);
+    }
+    // NAT64 well-known prefix (64:ff9b::/96) & local-use (64:ff9b:1::/48)
+    if (h0 === 0x0064 && h1 === 0xff9b) {
+      if (h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) {
+        return isBlockedIpv4Int(((h6 << 16) | h7) >>> 0);
+      }
+      if (h2 === 0x0001) return true;
+    }
+    // Discard-only (100::/64)
+    if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) return true;
+    // 6to4 (2002::/16) carrying embedded IPv4
+    if (h0 === 0x2002 && isBlockedIpv4Int(((h1 << 16) | h2) >>> 0)) return true;
+    // Teredo (2001:0000::/32) carrying obfuscated IPv4
+    if (h0 === 0x2001 && h1 === 0 && isBlockedIpv4Int((((h6 ^ 0xffff) << 16) | (h7 ^ 0xffff)) >>> 0)) return true;
+    if ((h0 & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
+    if ((h0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((h0 & 0xffc0) === 0xfec0) return true; // fec0::/10 deprecated site-local
+    if ((h0 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
     return false;
   }
 

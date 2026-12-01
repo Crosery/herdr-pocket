@@ -642,7 +642,7 @@ export function safeIconSvg(raw: string): string | undefined {
   const svg = raw.replace(/<\?xml[^>]*\?>/g, "").replace(/<!--[\s\S]*?-->/g, "").trim();
   if (!svg.startsWith("<svg") || !svg.endsWith("</svg>") || svg.length > 65_536) return undefined;
   for (const m of svg.matchAll(/<\/?\s*([A-Za-z][\w:.-]*)/g)) if (!SVG_TAGS.has(m[1]!.toLowerCase())) return undefined;
-  if (/<!|\son\w+\s*=|href|url\s*\(|javascript:|data:/i.test(svg)) return undefined;
+  if (/<!|(?:^|[^\w:-])on\w+\s*=|href|url\s*\(|javascript:|data:/i.test(svg)) return undefined;
   return svg;
 }
 

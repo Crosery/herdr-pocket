@@ -52,6 +52,8 @@ jobs:
         run: |
           node --test tests/contracts/*.test.ts
           node --test tests/guardrails/*.test.ts
+      - name: Bug regression tests
+        run: node scripts/verify/pr.mjs --bugs-only --require-root-tests
       - name: Nightly verification suite
         run: node scripts/verify/nightly.mjs
       - name: Desktop and Harmony production builds

@@ -187,7 +187,7 @@ export function verifyPasskeyAssertion(params: {
     const flags = authData[32]!;
     if ((flags & 0x01) === 0) return { ok: false }; // UP bit must be set
     const signCount = authData.readUInt32BE(33);
-    if (signCount > 0 && params.prevSignCount > 0 && signCount <= params.prevSignCount) {
+    if ((signCount > 0 || params.prevSignCount > 0) && signCount <= params.prevSignCount) {
       return { ok: false };
     }
     const clientHash = createHash("sha256").update(cdBuf).digest();

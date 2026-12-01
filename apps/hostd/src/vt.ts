@@ -242,7 +242,10 @@ export class Screen {
         this.saved = { x: this.x, y: this.y, sgr: this.sgr, wrapNext: this.wrapNext };
         break;
       case "8":
-        ({ x: this.x, y: this.y, sgr: this.sgr, wrapNext: this.wrapNext } = this.saved);
+        this.x = this.clampX(this.saved.x);
+        this.y = this.clampY(this.saved.y);
+        this.sgr = this.saved.sgr;
+        this.wrapNext = this.saved.wrapNext;
         break;
       case "D":
         this.lineFeed();
@@ -356,14 +359,19 @@ export class Screen {
       }
       case "@": {
         const row = this.grid[this.y]!;
-        row.splice(this.x, 0, ...Array.from({ length: n(0) }, () => this.blankStyled()));
-        row.length = this.cols;
+        const count = Math.min(n(0), Math.max(0, this.cols - this.x));
+        if (count > 0) {
+          const blank = this.blankStyled();
+          for (let x = this.cols - 1; x >= this.x + count; x--) row[x] = row[x - count]!;
+          for (let x = this.x; x < this.x + count; x++) row[x] = blank;
+        }
         this.wrapNext = false;
         break;
       }
       case "L":
         if (this.y >= this.top && this.y <= this.bottom) {
-          for (let k = 0; k < n(0); k++) {
+          const count = Math.min(n(0), this.bottom - this.y + 1);
+          for (let k = 0; k < count; k++) {
             this.grid.splice(this.bottom, 1);
             this.grid.splice(this.y, 0, this.blankRow());
           }
@@ -372,7 +380,8 @@ export class Screen {
         break;
       case "M":
         if (this.y >= this.top && this.y <= this.bottom) {
-          for (let k = 0; k < n(0); k++) {
+          const count = Math.min(n(0), this.bottom - this.y + 1);
+          for (let k = 0; k < count; k++) {
             this.grid.splice(this.y, 1);
             this.grid.splice(this.bottom, 0, this.blankRow());
           }
@@ -402,7 +411,9 @@ export class Screen {
         this.saved = { x: this.x, y: this.y, sgr: this.sgr, wrapNext: this.wrapNext };
         break;
       case "u":
-        ({ x: this.x, y: this.y, wrapNext: this.wrapNext } = this.saved);
+        this.x = this.clampX(this.saved.x);
+        this.y = this.clampY(this.saved.y);
+        this.wrapNext = this.saved.wrapNext;
         break;
       default:
         break;
@@ -460,22 +471,34 @@ export class Screen {
     }
   }
 
+  private resizeGrid(grid: Cell[][], nextCols: number, nextRows: number): Cell[][] {
+    const out = grid.slice(0, nextRows).map((r) => {
+      const row = r.slice(0, nextCols);
+      while (row.length < nextCols) row.push(BLANK);
+      return row;
+    });
+    while (out.length < nextRows) out.push(this.blankRow());
+    return out;
+  }
+
   resize(cols: number, rows: number): void {
     const nextCols = Math.max(1, cols);
     const nextRows = Math.max(1, rows);
     if (nextCols === this.cols && nextRows === this.rows) return;
     this.cols = nextCols;
     this.rows = nextRows;
-    this.grid = this.grid.slice(0, nextRows).map((r) => {
-      const row = r.slice(0, nextCols);
-      while (row.length < nextCols) row.push(BLANK);
-      return row;
-    });
-    while (this.grid.length < nextRows) this.grid.push(this.blankRow());
+    this.grid = this.resizeGrid(this.grid, nextCols, nextRows);
+    if (this.alt) this.alt = this.resizeGrid(this.alt, nextCols, nextRows);
     this.top = 0;
     this.bottom = nextRows - 1;
     this.x = this.clampX(this.x);
     this.y = this.clampY(this.y);
+    this.saved = {
+      ...this.saved,
+      x: this.clampX(this.saved.x),
+      y: this.clampY(this.saved.y),
+      wrapNext: false,
+    };
     this.wrapNext = false;
   }
 

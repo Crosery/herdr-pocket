@@ -359,27 +359,29 @@ export function canonicalHarnessId(harness: string): string {
   return h;
 }
 
-const BY_HARNESS: Record<string, SlashCommandItem[]> = {
-  claude: CLAUDE_COMMANDS,
-  codex: CODEX_COMMANDS,
-  gemini: GEMINI_COMMANDS,
-  antigravity: ANTIGRAVITY_COMMANDS,
-  omp: OMP_COMMANDS,
-  pi: PI_COMMANDS,
-  dsh: DSH_COMMANDS,
-  hermes: HERMES_COMMANDS,
-  grok: GROK_COMMANDS,
-  codebuddy: CODEBUDDY_COMMANDS,
-  opencode: OPENCODE_KILO_COMMANDS,
-  aider: AIDER_COMMANDS,
-};
+const BY_HARNESS = new Map<string, SlashCommandItem[]>(
+  Object.entries({
+    claude: CLAUDE_COMMANDS,
+    codex: CODEX_COMMANDS,
+    gemini: GEMINI_COMMANDS,
+    antigravity: ANTIGRAVITY_COMMANDS,
+    omp: OMP_COMMANDS,
+    pi: PI_COMMANDS,
+    dsh: DSH_COMMANDS,
+    hermes: HERMES_COMMANDS,
+    grok: GROK_COMMANDS,
+    codebuddy: CODEBUDDY_COMMANDS,
+    opencode: OPENCODE_KILO_COMMANDS,
+    aider: AIDER_COMMANDS,
+  }),
+);
 
 export function builtinSlashCommands(harness: string, isShell = false): SlashCommandItem[] {
   if (isShell) return [];
-  return BY_HARNESS[canonicalHarnessId(harness)] ?? GENERIC_COMMANDS;
+  return BY_HARNESS.get(canonicalHarnessId(harness)) ?? GENERIC_COMMANDS;
 }
 
-const ICON_BY_NAME: Record<string, SlashIconKind> = {
+const ICON_BY_NAME_TABLE: Record<string, SlashIconKind> = {
   usage: "usage",
   cost: "usage",
   tokens: "usage",
@@ -534,6 +536,8 @@ const ICON_BY_NAME: Record<string, SlashIconKind> = {
   "grill-me": "skill",
 };
 
+const ICON_BY_NAME = new Map<string, SlashIconKind>(Object.entries(ICON_BY_NAME_TABLE));
+
 export const BUILTIN_SLASH: readonly SlashCommandItem[] = (() => {
   const byName = new Map<string, SlashCommandItem>();
   const all = [
@@ -561,7 +565,7 @@ export const BUILTIN_SLASH: readonly SlashCommandItem[] = (() => {
 
 export function slashCommandIconKind(cmd: SlashCommandItem): SlashIconKind {
   const bare = cmd.name.trim().toLowerCase().replace(/^[/\\]/, "");
-  const direct = ICON_BY_NAME[bare];
+  const direct = ICON_BY_NAME.get(bare);
   if (direct) return direct;
   if (cmd.category === "skill") return "skill";
   if (cmd.category === "custom") return "custom";
@@ -598,7 +602,7 @@ export function matchSlashCommands(
   if (!q) return pool;
   const scored: Array<{ item: SlashCommandItem; rank: number }> = [];
   for (const item of pool) {
-    const bare = item.name.slice(1).toLowerCase();
+    const bare = item.name.trim().toLowerCase().replace(/^[/\\]/, "");
     const desc = item.description.toLowerCase();
     if (bare === q) scored.push({ item, rank: 0 });
     else if (bare.startsWith(q)) scored.push({ item, rank: 1 });

@@ -232,9 +232,52 @@ function mirrorCandidates(url: string): string[] {
   return [u.href];
 }
 
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const RELATIVE_JSON_PATH_RE = /^[a-z0-9._/-]+\.json$/i;
+
+function normalizeRequiredSha256(sha256: unknown): string {
+  if (typeof sha256 !== "string" || !SHA256_HEX_RE.test(sha256)) {
+    throw new Error("SHA-256 校验值无效");
+  }
+  return sha256.toLowerCase();
+}
+
+function isSafeRelativeJsonPath(path: unknown): path is string {
+  return typeof path === "string" && RELATIVE_JSON_PATH_RE.test(path) && !path.startsWith("/") && !path.includes("..");
+}
+
+function resolveEntryUrl(sourceUrl: string, entryPath: unknown): string {
+  if (!isSafeRelativeJsonPath(entryPath)) {
+    throw new Error("扩展路径必须是相对 JSON 路径");
+  }
+  const base = new URL(normalizeOfficialExtensionSourceUrl(sourceUrl));
+  const resolved = new URL(entryPath, base);
+  if (resolved.protocol !== "https:" || resolved.origin !== base.origin) {
+    throw new Error("扩展路径不允许跨源访问");
+  }
+  return resolved.href;
+}
+
+function isValidThemeRegistryEntry(raw: unknown): raw is MobileThemeRegistryEntryV1 {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const o = raw as Record<string, unknown>;
+  return (
+    typeof o.id === "string" &&
+    o.id.trim().length > 0 &&
+    typeof o.name === "string" &&
+    typeof o.nameZh === "string" &&
+    typeof o.version === "string" &&
+    Array.isArray(o.modes) &&
+    isSafeRelativeJsonPath(o.path) &&
+    typeof o.sha256 === "string" &&
+    SHA256_HEX_RE.test(o.sha256)
+  );
+}
+
 async function fetchTextWithMirrors(url: string, expectedSha256?: string): Promise<string> {
   const candidates = mirrorCandidates(url);
   if (!candidates.length) throw new Error("扩展源地址必须是 HTTPS");
+  const normalizedExpected = expectedSha256 !== undefined ? expectedSha256.toLowerCase() : undefined;
   const errors: string[] = [];
   for (const cand of candidates) {
     const ctrl = typeof AbortController === "function" ? new AbortController() : null;
@@ -246,7 +289,7 @@ async function fetchTextWithMirrors(url: string, expectedSha256?: string): Promi
         continue;
       }
       const text = await res.text();
-      if (expectedSha256 && sha256HexSync(text) !== expectedSha256) {
+      if (normalizedExpected !== undefined && (!SHA256_HEX_RE.test(normalizedExpected) || sha256HexSync(text) !== normalizedExpected)) {
         errors.push("SHA-256 不匹配");
         continue;
       }
@@ -336,11 +379,12 @@ export const useExtensions = create<ExtensionsState>()(
               if (r.ok) validPlugins.push(r.value);
             }
           }
+          const validThemes = parsed.themes.filter(isValidThemeRegistryEntry);
           const catalog: MobileExtensionsCatalogV1 = {
             schemaVersion: 1,
             store: (parsed.store as MobileExtensionsCatalogV1["store"]) ?? { id, name: "扩展源" },
             updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : undefined,
-            themes: parsed.themes as MobileThemeRegistryEntryV1[],
+            themes: validThemes,
             plugins: validPlugins,
           };
           set((s) => ({
@@ -391,8 +435,9 @@ export const useExtensions = create<ExtensionsState>()(
       async installTheme(sourceId, entry) {
         const src = get().sources.find((s) => s.id === sourceId);
         if (!src) throw new Error("扩展源不存在");
-        const fileUrl = new URL(entry.path, normalizeOfficialExtensionSourceUrl(src.url)).href;
-        const text = await fetchTextWithMirrors(fileUrl, entry.sha256);
+        const expectedSha256 = normalizeRequiredSha256(entry.sha256);
+        const fileUrl = resolveEntryUrl(src.url, entry.path);
+        const text = await fetchTextWithMirrors(fileUrl, expectedSha256);
         const raw = JSON.parse(text);
         if (!isBasicThemePack(raw) || raw.id !== entry.id) throw new Error("主题包校验失败");
         if (raw.id === DEFAULT_MOBILE_THEME_ID) {
@@ -402,7 +447,7 @@ export const useExtensions = create<ExtensionsState>()(
         set((s) => ({
           installedThemes: [
             ...s.installedThemes.filter((t) => t.pack.id !== raw.id),
-            { pack: raw, source: "store", sourceId, sha256: entry.sha256, installedAt: Date.now() },
+            { pack: raw, source: "store", sourceId, sha256: expectedSha256, installedAt: Date.now() },
           ],
           activeThemeId: raw.id,
         }));
@@ -420,8 +465,9 @@ export const useExtensions = create<ExtensionsState>()(
       async installPlugin(sourceId, entry) {
         const src = get().sources.find((s) => s.id === sourceId);
         if (!src) throw new Error("扩展源不存在");
-        const fileUrl = new URL(entry.path, normalizeOfficialExtensionSourceUrl(src.url)).href;
-        const text = await fetchTextWithMirrors(fileUrl, entry.sha256);
+        const expectedSha256 = normalizeRequiredSha256(entry.sha256);
+        const fileUrl = resolveEntryUrl(src.url, entry.path);
+        const text = await fetchTextWithMirrors(fileUrl, expectedSha256);
         const raw = JSON.parse(text);
         const r = validatePluginPack(raw);
         if (!r.ok) throw new Error(`插件校验失败：${r.errors.slice(0, 2).join("；")}`);
@@ -429,7 +475,7 @@ export const useExtensions = create<ExtensionsState>()(
         set((s) => ({
           installedPlugins: [
             ...s.installedPlugins.filter((p) => p.pack.id !== r.value.id),
-            { pack: r.value, source: "store", sourceId, sha256: entry.sha256, enabled: true, installedAt: Date.now() },
+            { pack: r.value, source: "store", sourceId, sha256: expectedSha256, enabled: true, installedAt: Date.now() },
           ],
         }));
         return r.value;

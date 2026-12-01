@@ -187,23 +187,41 @@ export function splitWebRtcRpcPayload(
   maxChars = WEBRTC_CHUNK_CHARS,
   maxBytes = RPC_MAX_UTF8_BYTES,
 ): string[] {
-  if (json.length <= maxChars && utf8ByteLength(json) <= maxBytes) {
+  const charCap = Math.max(1, Math.floor(maxChars));
+  const byteCap = Math.max(1, Math.floor(maxBytes));
+  if (json.length <= charCap && utf8ByteLength(json) <= byteCap) {
     return [json];
   }
   const parts: string[] = [];
   let start = 0;
   while (start < json.length) {
-    let end = Math.min(json.length, start + maxChars);
-    if (end < json.length && end > start + 1) {
-      const code = json.charCodeAt(end - 1);
-      if (code >= 0xd800 && code <= 0xdbff) end -= 1;
-    }
-    while (end > start + 1 && utf8ByteLength(json.slice(start, end)) > maxBytes) {
-      end = start + Math.max(1024, Math.floor((end - start) * 0.6));
-      if (end < json.length && end > start + 1) {
-        const code = json.charCodeAt(end - 1);
-        if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+    const limit = Math.min(json.length, start + charCap);
+    let end = start;
+    let bytes = 0;
+    while (end < limit) {
+      const code = json.charCodeAt(end);
+      let step = 1;
+      let charBytes: number;
+      if (code < 0x80) {
+        charBytes = 1;
+      } else if (code < 0x800) {
+        charBytes = 2;
+      } else if (
+        code >= 0xd800 &&
+        code <= 0xdbff &&
+        end + 1 < json.length &&
+        json.charCodeAt(end + 1) >= 0xdc00 &&
+        json.charCodeAt(end + 1) <= 0xdfff
+      ) {
+        if (end + 2 > limit && end > start) break;
+        step = 2;
+        charBytes = 4;
+      } else {
+        charBytes = 3;
       }
+      if (bytes + charBytes > byteCap && end > start) break;
+      bytes += charBytes;
+      end += step;
     }
     parts.push(json.slice(start, end));
     start = end;

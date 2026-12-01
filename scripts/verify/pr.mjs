@@ -6,26 +6,32 @@
  *   1. L1 + L2 fast gate (`scripts/verify/fast.mjs`)
  *   2. Root contract tests (`tests/contracts/*.test.ts`, optional unless `--require-root-tests`)
  *   3. Root guardrail tests (`tests/guardrails/*.test.ts`, optional unless `--require-root-tests`)
- *   4. Protected test anti-tampering guard (`scripts/verify/test-guard.mjs`)
- *   5. Repository hygiene audit (`scripts/verify/hygiene.mjs`)
- *   6. Optional `--with-build`: `apps/desktop` `pnpm build` & `pnpm build:harmony`
+ *   4. Bug regression tests (`tests/bugs/*-bugs.test.ts`, blocking green gate)
+ *   5. Protected test anti-tampering guard (`scripts/verify/test-guard.mjs`)
+ *   6. Repository hygiene audit (`scripts/verify/hygiene.mjs`)
+ *   7. Optional `--with-build`: `apps/desktop` `pnpm build` & `pnpm build:harmony`
  *
  * Usage:
  *   node scripts/verify/pr.mjs [options]
  */
+import { spawnSync } from "node:child_process";
 import { join, relative } from "node:path";
+import { performance } from "node:perf_hooks";
 import { parseArgs } from "node:util";
 import {
   REPO_ROOT,
   VERIFY_DIR,
+  collectBugLedger,
   commandExists,
   computeExitCode,
+  formatDuration,
+  formatTable,
   hasNodeModules,
   isDirectRun,
   listFilesBySuffix,
   normalizeCliArgs,
+  parseNodeTestSummary,
   printSummary,
-  runBugLedgerSuite,
   runSteps,
   toPosixPath,
 } from "./lib.mjs";
@@ -39,10 +45,10 @@ Options:
   --staged              Inspect staged changes in test-guard.mjs
   --strict              Forwarded to test-guard.mjs (block added test files too)
   --allow-test-edit     Forwarded to test-guard.mjs (audit-logged override)
-  --require-root-tests  Fail if tests/contracts/*.test.ts or tests/guardrails/*.test.ts is empty
+  --require-root-tests  Fail if tests/contracts/, tests/guardrails/, or tests/bugs/ matches zero files
   --with-build          Also run apps/desktop "pnpm build" and "pnpm build:harmony"
-  --bugs                Also run read-only bug-ledger reproduction check (tests/bugs/*.test.ts, non-gating)
-  --bugs-only           Run ONLY the read-only bug-ledger check (tests/bugs/*.test.ts) and exit 0
+  --bugs                Backward-compatible alias (tests/bugs/*-bugs.test.ts now run by default)
+  --bugs-only           Run ONLY the blocking bug regression suite (tests/bugs/*-bugs.test.ts)
   --skip-desktop        Forwarded to fast.mjs
   --skip-rust           Forwarded to fast.mjs
   --skip-mobile         Forwarded to fast.mjs
@@ -84,6 +90,150 @@ function rootTestStep({ id, name, relDir, requireRootTests }) {
   };
 }
 
+export async function runBugRegressionSuite(options = {}) {
+  const { json = false } = options;
+  const ledger = options.ledger ?? collectBugLedger();
+
+  if (ledger.entries.length === 0) {
+    const note = "No tests/bugs/*-bugs.test.ts files present";
+    if (!json) {
+      process.stdout.write(`[bugs] SKIP: ${note}\n`);
+    }
+    return {
+      skip: true,
+      ok: true,
+      note,
+      details: { ...ledger, passedFiles: 0, failedFiles: 0, runs: [] },
+    };
+  }
+
+  const runs = [];
+  for (const entry of ledger.entries) {
+    const nodeArgs = [];
+    if (entry.loader) {
+      nodeArgs.push("--import", entry.loader);
+    }
+    if (/(?:^|\/)mobile[^/]*\.test\.ts$/i.test(entry.file)) {
+      nodeArgs.push("--disable-warning=MODULE_TYPELESS_PACKAGE_JSON");
+    }
+    nodeArgs.push("--test", entry.file);
+
+    const started = performance.now();
+    const res = spawnSync(process.execPath, nodeArgs, {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    const durationMs = Math.round(performance.now() - started);
+    const rawExit = typeof res.status === "number" ? res.status : 1;
+    const combinedOutput = `${res.stdout ?? ""}\n${res.stderr ?? ""}`;
+    const testSummary = parseNodeTestSummary(combinedOutput);
+
+    let ok = !res.error && !res.signal && rawExit === 0;
+    let exitCode = ok ? 0 : rawExit || 1;
+    let failureNote = "";
+
+    if (res.error) {
+      failureNote = `Failed to spawn node: ${res.error.message}`;
+    } else if (res.signal) {
+      failureNote = `Terminated by signal ${res.signal}`;
+    } else if (!ok) {
+      failureNote =
+        testSummary && testSummary.fail > 0
+          ? `${testSummary.fail}/${testSummary.tests} failed`
+          : `Exited with code ${rawExit}`;
+    } else if (!testSummary || testSummary.tests < 1) {
+      ok = false;
+      exitCode = 1;
+      const actual = testSummary ? testSummary.tests : 0;
+      failureNote = `Test count ratchet failed: executed ${actual} test(s), expected >= 1`;
+    }
+
+    if (!ok && !json) {
+      if (res.stdout) process.stdout.write(res.stdout);
+      if (res.stderr) process.stderr.write(res.stderr);
+      if (failureNote) process.stderr.write(`[bugs] FAIL ${entry.file}: ${failureNote}\n`);
+    }
+
+    runs.push({
+      file: entry.file,
+      cases: entry.cases,
+      loader: entry.loader,
+      ok,
+      status: ok ? "pass" : "fail",
+      exitCode,
+      durationMs,
+      ...(testSummary ? { testSummary } : {}),
+      ...(failureNote ? { note: failureNote } : {}),
+    });
+  }
+
+  const passedFiles = runs.filter((r) => r.ok).length;
+  const failedFiles = runs.length - passedFiles;
+  const totalTests = runs.reduce((sum, r) => sum + (r.testSummary?.tests ?? 0), 0);
+  const totalPassedTests = runs.reduce((sum, r) => sum + (r.testSummary?.pass ?? 0), 0);
+  const totalFailedTests = runs.reduce((sum, r) => sum + (r.testSummary?.fail ?? 0), 0);
+
+  if (!json) {
+    const rows = runs.map((r) => {
+      const countCol = r.testSummary
+        ? `${r.testSummary.pass}/${r.testSummary.tests}`
+        : String(r.cases);
+      return [r.file, countCol, r.ok ? "PASS" : "FAIL", formatDuration(r.durationMs)];
+    });
+    process.stdout.write(
+      `${formatTable(["Bug Regression File", "Pass/Tests", "Status", "Duration"], rows, ["left", "right", "left", "right"])}\n`,
+    );
+  }
+
+  const allPassed = failedFiles === 0;
+  const firstFail = runs.find((r) => !r.ok);
+  const note = allPassed
+    ? `${passedFiles}/${runs.length} bug file(s) passed (${totalPassedTests}/${totalTests} tests)`
+    : `${failedFiles}/${runs.length} bug file(s) failed (${totalPassedTests} passed, ${totalFailedTests} failed)`;
+
+  return {
+    ok: allPassed,
+    exitCode: allPassed ? 0 : firstFail?.exitCode || 1,
+    note,
+    details: {
+      ...ledger,
+      passedFiles,
+      failedFiles,
+      totalExecutedTests: totalTests,
+      totalPassedTests,
+      totalFailedTests,
+      runs,
+    },
+  };
+}
+
+function buildBugRegressionStep({ requireRootTests = false } = {}) {
+  const ledger = collectBugLedger();
+  if (ledger.entries.length === 0) {
+    const glob = "tests/bugs/*-bugs.test.ts";
+    if (requireRootTests) {
+      return {
+        id: "tests:bugs",
+        name: "Bug regression tests (tests/bugs/*-bugs.test.ts)",
+        failReason: `No test files matched ${glob} (--require-root-tests)`,
+      };
+    }
+    return {
+      id: "tests:bugs",
+      name: "Bug regression tests (tests/bugs/*-bugs.test.ts)",
+      skipReason: `No files matched ${glob}`,
+    };
+  }
+
+  const count = ledger.entries.length;
+  return {
+    id: "tests:bugs",
+    name: `Bug regression tests (${count} file${count === 1 ? "" : "s"})`,
+    fn: async ({ json }) => await runBugRegressionSuite({ json, ledger }),
+  };
+}
+
 export function buildPrSteps(options = {}) {
   const {
     base = "",
@@ -101,14 +251,13 @@ export function buildPrSteps(options = {}) {
     failFast = false,
   } = options;
 
-  const bugLedgerStep = {
-    id: "tests:bugs",
-    name: "Recorded bug-repro ledger (tests/bugs/*.test.ts, observational)",
-    fn: async ({ json }) => await runBugLedgerSuite({ json }),
-  };
+  // `--bugs` is kept as a backward-compatible no-op alias since `tests:bugs` runs by default.
+  void withBugs;
+
+  const bugRegressionStep = buildBugRegressionStep({ requireRootTests });
 
   if (bugsOnly) {
-    return [bugLedgerStep];
+    return [bugRegressionStep];
   }
 
   const fastArgs = [join(VERIFY_DIR, "fast.mjs")];
@@ -146,6 +295,7 @@ export function buildPrSteps(options = {}) {
       relDir: "tests/guardrails",
       requireRootTests,
     }),
+    bugRegressionStep,
     {
       id: "test-guard",
       name: "Protected test anti-tampering guard",
@@ -191,10 +341,6 @@ export function buildPrSteps(options = {}) {
         ...(buildFail ? { failReason: buildFail } : {}),
       },
     );
-  }
-
-  if (withBugs) {
-    steps.push(bugLedgerStep);
   }
 
   return steps;

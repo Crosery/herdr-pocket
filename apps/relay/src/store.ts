@@ -168,11 +168,12 @@ export class Store {
     if (q.after !== undefined) (where.push("id > ?"), args.push(q.after));
     if (q.device) (where.push("device = ?"), args.push(q.device));
     if (q.source) (where.push("source = ?"), args.push(q.source));
-    if (q.kind) (where.push("(kind = ? OR kind LIKE ?)"), args.push(q.kind, `${q.kind.replace(/[%_]/g, "")}.%`));
+    const escapeLike = (s: string) => s.replace(/[\\%_]/g, "\\$&");
+    if (q.kind) (where.push("(kind = ? OR kind LIKE ? ESCAPE '\\')"), args.push(q.kind, `${escapeLike(q.kind)}.%`));
     if (q.levels?.length) (where.push(`level IN (${q.levels.map(() => "?").join(",")})`), args.push(...q.levels));
     if (q.text) {
-      const like = `%${q.text.replace(/[%_]/g, "")}%`;
-      where.push("(msg LIKE ? OR data LIKE ?)");
+      const like = `%${escapeLike(q.text)}%`;
+      where.push("(msg LIKE ? ESCAPE '\\' OR data LIKE ? ESCAPE '\\')");
       args.push(like, like);
     }
     const limit = Math.min(Math.max(q.limit ?? 200, 1), 5000);

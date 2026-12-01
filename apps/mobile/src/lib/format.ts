@@ -78,13 +78,16 @@ export function agentSubtitle(a: Agent): string {
 }
 
 export function money(usd?: number): string | null {
-  if (usd == null) return null;
+  if (usd == null || !Number.isFinite(usd)) return null;
   return usd < 0.01 ? "<$0.01" : `$${usd.toFixed(2)}`;
 }
 
 export function compactNum(n?: number): string | null {
-  if (n == null) return null;
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M`;
+  if (n == null || !Number.isFinite(n)) return null;
+  if (n >= 999_500) {
+    const m = (n / 1_000_000).toFixed(1).replace(/\.0$/, "");
+    return `${m}M`;
+  }
   if (n >= 1000) return `${Math.round(n / 1000)}k`;
   return String(n);
 }

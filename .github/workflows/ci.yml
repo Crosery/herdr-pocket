@@ -36,6 +36,8 @@ jobs:
         run: node --test tests/contracts/*.test.ts
       - name: Repository guardrail tests
         run: node --test tests/guardrails/*.test.ts
+      - name: Bug regression tests (protocol, update, relay, hostd)
+        run: node --test tests/bugs/protocol-update-bugs.test.ts tests/bugs/relay-hostd-bugs.test.ts
       - name: Verification hygiene
         run: node scripts/verify/hygiene.mjs
       - name: Test modification guard
@@ -143,6 +145,8 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-workspace
       - run: pnpm typecheck
       - run: pnpm test
+      - name: Bug regression tests (mobile)
+        run: node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test ../../tests/bugs/mobile-bugs.test.ts
 
   desktop:
     name: Desktop & Harmony UI
@@ -161,6 +165,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm test
+      - name: Bug regression tests (desktop)
+        working-directory: .
+        run: node --import ./apps/desktop/test/_loader.mjs --test tests/bugs/desktop-bugs.test.ts
       - run: pnpm build
       - run: pnpm build:harmony
 

@@ -7,7 +7,7 @@
 //   node untar.ts <bundle.tar.gz>            print the bundle's version
 //   node untar.ts <bundle.tar.gz> <folder>   unpack it into <folder> (its top folder dropped)
 
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
@@ -31,17 +31,23 @@ const text = (b: Buffer, start: number, len: number) => {
 function octal(b: Buffer, start: number, len: number): number {
   // Base-256 for values too big for octal (GNU): high bit of the first byte set.
   if (b[start]! & 0x80) {
+    if (b[start]! & 0x40) throw new Error("invalid negative base-256 tar header field");
     let n = b[start]! & 0x7f;
     for (let i = 1; i < len; i++) n = n * 256 + b[start + i]!;
+    if (!Number.isSafeInteger(n) || n < 0) throw new Error("invalid base-256 tar header field");
     return n;
   }
   const s = text(b, start, len).trim();
-  return s ? Number.parseInt(s, 8) : 0;
+  if (!s) return 0;
+  if (!/^[0-7]+$/.test(s)) throw new Error(`invalid octal tar header field: ${JSON.stringify(s)}`);
+  const n = Number.parseInt(s, 8);
+  if (!Number.isSafeInteger(n) || n < 0) throw new Error(`invalid octal tar header field: ${JSON.stringify(s)}`);
+  return n;
 }
 
 /** `key=value` records of a pax header. */
 function pax(data: Buffer): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = Object.create(null);
   let i = 0;
   while (i < data.length) {
     const space = data.indexOf(0x20, i);
@@ -61,14 +67,19 @@ export function readTar(tar: Buffer): TarEntry[] {
   const entries: TarEntry[] = [];
   let longName: string | undefined;
   let longLink: string | undefined;
-  let next: Record<string, string> = {};
+  let next: Record<string, string> = Object.create(null);
   let off = 0;
   while (off + 512 <= tar.length) {
     const h = tar.subarray(off, off + 512);
     if (h.every((x) => x === 0)) break;
     const size = octal(h, 124, 12);
+    const dataStart = off + 512;
+    const dataEnd = dataStart + size;
+    if (!Number.isSafeInteger(size) || size < 0 || dataEnd > tar.length) {
+      throw new Error(`truncated tar archive: entry needs ${size} bytes at offset ${off}`);
+    }
     const flag = String.fromCharCode(h[156]!);
-    const data = tar.subarray(off + 512, off + 512 + size);
+    const data = tar.subarray(dataStart, dataEnd);
     off += 512 + Math.ceil(size / 512) * 512;
     if (flag === "L") {
       longName = text(data, 0, data.length);
@@ -91,7 +102,7 @@ export function readTar(tar: Buffer): TarEntry[] {
     name = next.path ?? longName ?? name;
     const link = next.linkpath ?? longLink ?? text(h, 157, 100);
     longName = longLink = undefined;
-    next = {};
+    next = Object.create(null);
     const type =
       flag === "0" || flag === "\0" || flag === "7" ? "file" : flag === "5" ? "dir" : flag === "2" ? "symlink" : flag === "1" ? "hardlink" : "other";
     entries.push({ name, type, mode: octal(h, 100, 8) & 0o7777, data: Buffer.from(data), link });
@@ -127,31 +138,154 @@ export function extractTar(tar: Buffer, dest: string, o: ExtractOptions = {}): v
   const exclude = (o.exclude ?? []).map((e) => e.replace(/^\/+|\/+$/g, ""));
   const root = resolve(dest);
   mkdirSync(root, { recursive: true });
-  const within = (p: string) => p === root || p.startsWith(root + sep);
-  const links: Array<{ path: string; link: string; target: string; hard: boolean }> = [];
+  const realRoot = realpathSync(root);
+  const within = (p: string, base = realRoot) => p === base || p.startsWith(base + sep);
+
+  const ensureSafeDir = (relParts: readonly string[], name: string): string => {
+    let cur = realRoot;
+    for (const seg of relParts) {
+      cur = join(cur, seg);
+      try {
+        const st = lstatSync(cur);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new Error(`unsafe path in the archive: ${name}`);
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          mkdirSync(cur);
+        } else {
+          throw err;
+        }
+      }
+    }
+    return cur;
+  };
+
+  const assertNoSymlinkLeaf = (leafPath: string, name: string): void => {
+    try {
+      if (lstatSync(leafPath).isSymbolicLink()) {
+        throw new Error(`unsafe path in the archive: ${name}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+  };
+
+  const resolveSymlinkTarget = (parentReal: string, linkTarget: string, name: string): string => {
+    if (!linkTarget || isAbsolute(linkTarget) || /^[A-Za-z]:/.test(linkTarget) || linkTarget.startsWith("\\")) {
+      throw new Error(`link outside the archive: ${name} -> ${linkTarget}`);
+    }
+    let cur = parentReal;
+    const queue = linkTarget.replace(/\\/g, "/").split("/");
+    let hops = 0;
+    while (queue.length > 0) {
+      const seg = queue.shift()!;
+      if (!seg || seg === ".") continue;
+      if (seg === "..") {
+        const up = dirname(cur);
+        if (up === cur || !within(up)) {
+          throw new Error(`link outside the archive: ${name} -> ${linkTarget}`);
+        }
+        cur = up;
+        continue;
+      }
+      const next = join(cur, seg);
+      let st;
+      try {
+        st = lstatSync(next);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          cur = next;
+          continue;
+        }
+        throw err;
+      }
+      if (st.isSymbolicLink()) {
+        if (++hops > 40) throw new Error(`unsafe symlink loop in the archive: ${name} -> ${linkTarget}`);
+        const raw = readlinkSync(next);
+        if (isAbsolute(raw) || /^[A-Za-z]:/.test(raw)) {
+          const resolvedRaw = resolve(raw);
+          if (!within(resolvedRaw)) {
+            throw new Error(`link outside the archive: ${name} -> ${linkTarget}`);
+          }
+          cur = realRoot;
+          const relFromRoot = resolvedRaw.slice(realRoot.length).replace(/^[\\/]+/, "");
+          if (relFromRoot) queue.unshift(...relFromRoot.split(/[\\/]/));
+        } else {
+          queue.unshift(...raw.replace(/\\/g, "/").split("/"));
+        }
+        continue;
+      }
+      cur = next;
+    }
+    if (!within(cur)) throw new Error(`link outside the archive: ${name} -> ${linkTarget}`);
+    return cur;
+  };
+
+  const links: Array<{ name: string; relParts: string[]; path: string; link: string; target: string; hard: boolean }> = [];
 
   for (const e of readTar(tar)) {
     const rel = inside(e.name, strip);
     if (!rel || exclude.some((x) => rel === x || rel.startsWith(`${x}/`))) continue;
-    const path = join(root, ...rel.split("/"));
+    const parts = rel.split("/");
+    const path = join(realRoot, ...parts);
     if (e.type === "dir") {
-      mkdirSync(path, { recursive: true });
+      ensureSafeDir(parts, e.name);
     } else if (e.type === "file") {
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, e.data, { mode: (e.mode & 0o777) | 0o600 });
+      const parentReal = ensureSafeDir(parts.slice(0, -1), e.name);
+      const leafPath = join(parentReal, parts[parts.length - 1]!);
+      assertNoSymlinkLeaf(leafPath, e.name);
+      writeFileSync(leafPath, e.data, { mode: (e.mode & 0o777) | 0o600 });
     } else if (e.type === "symlink" || e.type === "hardlink") {
       // Hard links name another entry of the archive; symlinks are relative to their folder.
-      const target = e.type === "hardlink" ? join(root, ...(inside(e.link, strip) ?? "").split("/")) : resolve(dirname(path), e.link);
+      let target: string;
+      if (e.type === "hardlink") {
+        const targetRel = inside(e.link, strip);
+        if (!targetRel) throw new Error(`link outside the archive: ${e.name} -> ${e.link}`);
+        target = join(realRoot, ...targetRel.split("/"));
+      } else {
+        if (!e.link || isAbsolute(e.link) || /^[A-Za-z]:/.test(e.link) || e.link.startsWith("\\")) {
+          throw new Error(`link outside the archive: ${e.name} -> ${e.link}`);
+        }
+        target = resolve(dirname(path), e.link);
+      }
       if (!within(target)) throw new Error(`link outside the archive: ${e.name} -> ${e.link}`);
-      links.push({ path, link: e.link, target, hard: e.type === "hardlink" });
+      links.push({ name: e.name, relParts: parts, path, link: e.link, target, hard: e.type === "hardlink" });
     }
   }
 
   if (!junctions) {
+    const createdSymlinks: Array<{ parentReal: string; leafPath: string; link: string; name: string }> = [];
     for (const l of links) {
-      mkdirSync(dirname(l.path), { recursive: true });
-      if (l.hard) copyFileSync(l.target, l.path);
-      else symlinkSync(l.link, l.path);
+      const parentReal = ensureSafeDir(l.relParts.slice(0, -1), l.name);
+      const leafPath = join(parentReal, l.relParts[l.relParts.length - 1]!);
+      assertNoSymlinkLeaf(leafPath, l.name);
+      if (l.hard) {
+        const targetStat = lstatSync(l.target);
+        if (targetStat.isSymbolicLink() || !within(realpathSync(l.target))) {
+          throw new Error(`link outside the archive: ${l.name} -> ${l.link}`);
+        }
+        copyFileSync(l.target, leafPath);
+      } else {
+        resolveSymlinkTarget(parentReal, l.link, l.name);
+        symlinkSync(l.link, leafPath);
+        createdSymlinks.push({ parentReal, leafPath, link: l.link, name: l.name });
+      }
+    }
+    // Re-validate all created symlinks once all links exist, catching reverse-order symlink chains.
+    for (const s of createdSymlinks) {
+      try {
+        resolveSymlinkTarget(s.parentReal, s.link, s.name);
+      } catch (err) {
+        for (const created of createdSymlinks) {
+          try {
+            unlinkSync(created.leafPath);
+          } catch {
+            /* best-effort cleanup */
+          }
+        }
+        throw err;
+      }
     }
     return;
   }
@@ -160,13 +294,21 @@ export function extractTar(tar: Buffer, dest: string, o: ExtractOptions = {}): v
   for (let round = 0; pending.length && round < 8; round++) {
     const later: typeof links = [];
     for (const l of pending) {
-      if (!existsSync(l.target)) {
+      const parentReal = ensureSafeDir(l.relParts.slice(0, -1), l.name);
+      const resolvedTarget = l.hard ? l.target : resolveSymlinkTarget(parentReal, l.link, l.name);
+      if (!existsSync(resolvedTarget)) {
         later.push(l);
         continue;
       }
-      mkdirSync(dirname(l.path), { recursive: true });
-      if (statSync(l.target).isDirectory()) symlinkSync(l.target, l.path, "junction");
-      else copyFileSync(l.target, l.path);
+      const leafPath = join(parentReal, l.relParts[l.relParts.length - 1]!);
+      assertNoSymlinkLeaf(leafPath, l.name);
+      if (l.hard && lstatSync(resolvedTarget).isSymbolicLink()) {
+        throw new Error(`link outside the archive: ${l.name} -> ${l.link}`);
+      }
+      const realTarget = realpathSync(resolvedTarget);
+      if (!within(realTarget)) throw new Error(`link outside the archive: ${l.name} -> ${l.link}`);
+      if (statSync(realTarget).isDirectory()) symlinkSync(realTarget, leafPath, "junction");
+      else copyFileSync(realTarget, leafPath);
     }
     pending = later;
   }
@@ -176,8 +318,8 @@ export function extractTar(tar: Buffer, dest: string, o: ExtractOptions = {}): v
 /** The version in the archive's top-level package.json. */
 export function tarVersion(file: string): string {
   for (const e of readTar(gunzipSync(readFileSync(file)))) {
-    const parts = e.name.split("/").filter(Boolean);
-    if (e.type === "file" && parts.length === 2 && parts[1] === "package.json") {
+    const parts = e.name.replace(/\\/g, "/").split("/").filter((p) => p && p !== ".");
+    if (e.type === "file" && parts.length === 2 && parts[0] !== ".." && parts[1] === "package.json") {
       const v = JSON.parse(e.data.toString("utf8")).version;
       if (typeof v === "string" && v) return v;
     }

@@ -21,7 +21,7 @@ export class KittyApcSplitter {
   private apcTrailingEsc = false;
 
   push(chunk: string): VtOrKittySegment[] {
-    if (!chunk && !this.pendingPrefix && !this.inApc) return [];
+    if (!chunk) return [];
     const out: VtOrKittySegment[] = [];
     const pushVt = (s: string) => {
       if (!s) return;

@@ -201,7 +201,7 @@ export function normalizeServer(input: string): string {
 
 export function wsUrlFor(server: string, path: string, token: string): string {
   const base = server.trim().replace(/\/+$/, "");
-  const proto = base.startsWith("https://") ? "wss://" : base.startsWith("http://") ? "ws://" : "wss://";
+  const proto = /^http:\/\//i.test(base) ? "ws://" : "wss://";
   const host = base.replace(/^https?:\/\//i, "");
   const sep = path.includes("?") ? "&" : "?";
   return `${proto}${host}${path}${sep}token=${encodeURIComponent(token)}`;
@@ -1466,11 +1466,13 @@ class SocketClient {
       this.openStream(sub);
     }
     return () => {
-      const cur = this.subs.get(id);
-      if (cur === sub) this.subs.delete(id);
-      if (sub.via) sub.via.unsubscribe(id);
+      const activeId = sub.id;
+      const cur = this.subs.get(activeId);
+      if (cur !== sub) return;
+      this.subs.delete(activeId);
+      if (sub.via) sub.via.unsubscribe(activeId);
       else if (this.ws?.readyState === WebSocket.OPEN) {
-        this.send({ type: "stream_unsubscribe", id, to });
+        this.send({ type: "stream_unsubscribe", id: activeId, to });
       }
     };
   }

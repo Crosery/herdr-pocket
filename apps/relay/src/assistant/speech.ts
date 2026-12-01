@@ -192,11 +192,11 @@ export function parseWake(raw: string): { verdict: WakeVerdict; say: string; det
     .filter(Boolean);
   const firstRaw = lines[0] ?? "";
   const firstNorm = firstRaw.replace(/[\s\p{P}\p{S}]/gu, "");
-  let known = VERDICTS[firstNorm];
+  let known: WakeVerdict | undefined = Object.hasOwn(VERDICTS, firstNorm) ? VERDICTS[firstNorm] : undefined;
   let sentenceLines = known ? lines.slice(1) : lines;
   if (!known && firstRaw) {
     const m = VERDICT_PREFIX_RE.exec(firstRaw.replace(/^[【\[]\s*|\s*[】\]]$/g, ""));
-    if (m) {
+    if (m && Object.hasOwn(VERDICTS, m[1]!)) {
       known = VERDICTS[m[1]!];
       sentenceLines = [m[2]?.trim() ?? "", ...lines.slice(1)].filter(Boolean);
     }

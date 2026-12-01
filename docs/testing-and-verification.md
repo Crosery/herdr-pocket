@@ -44,11 +44,11 @@ Keep package tests, cross-package suites, known-bug repros, verification scripts
 | --- | --- | --- | --- |
 | `packages/*/test/`, `apps/*/test/`, `apps/desktop/src-tauri/src` (`#[test]`), `apps/desktop/src-tauri/tests/` | **L2 package-local tests** | Fast, isolated unit, boundary, and property tests for that single package or crate (including `safety-*.test.ts` expansion suites) | Multi-package integration tests, release scripts, live network calls, real-agent I/O |
 | `tests/{contracts,e2e,golden,simulation,guardrails}` | **L3–L5 passing repository suites** | Cross-package contracts, multi-process fake-agent E2E flows, canonical golden fixtures, DST simulations, repo-wide guardrails; see `tests/README.md` | Single-package unit tests that belong in `packages/*/test/` or `apps/*/test/`; external npm test frameworks; unresolved failing bug repros |
-| `tests/bugs/` | **Executable bug-reproduction ledger** | Paired `<domain>-bugs.test.ts` (minimal failing reproductions asserting expected behavior against unmodified `src/`) and `<domain>-bugs.md` (sanitized bug catalog) | Unverified/fabricated failures, production-code edits, or private/internal data |
+| `tests/bugs/` | **Read-only bug regression suite & ledger** | Paired `<domain>-bugs.test.ts` (blocking green regression tests in `pr.mjs`, `ci.yml`, `nightly.yml`, and `auto-release.yml`, protected as read-only under `test-guard.mjs`) and `<domain>-bugs.md` (sanitized bug catalog) | Unverified/fabricated failures, unauthorized edits to existing test assertions, or private/internal data |
 | `scripts/verify/` | **Unified verification pipeline** | Zero-dependency Node ESM scripts (`lib.mjs`, `fast.mjs`, `pr.mjs`, `test-guard.mjs`, `hygiene.mjs`, `nightly.mjs`) and `scripts/verify/README.md` | Packaging, signing, release manifest, or host/relay installer logic |
 | Top-level `scripts/*` | **Release, asset & install tooling** | `pack-release.sh`, `prepare-release.mjs`, `set-version.mjs`, `build-release-manifest.mjs`, `detect-release-channels.mjs`, `sync-carried-release-assets.mjs`, `install-*.{sh,ps1}`, `ios-sign-and-upload.sh`, `dmg-settings.py`, `gen-client-assets.py` | Test runners or CI verification orchestration (those belong in `scripts/verify/`) |
 | `.github/windows-agents/`, `.github/windows-install-test.ps1` | **Windows CI harnesses** | Existing Windows runner install/service/update and fake-agent E2E harnesses used by [ci.yml](../.github/workflows/ci.yml) | Unrelated cross-platform unit or contract tests |
-| `.github/workflows/ci.yml`, `.github/workflows/nightly.yml` | **CI & nightly automation** | Thin workflow triggers invoking the same `pnpm` / `scripts/verify/` entry points used locally | Duplicated ad-hoc verification logic that diverges from local commands |
+| `.github/workflows/ci.yml`, `.github/workflows/nightly.yml`, `.github/workflows/auto-release.yml` | **CI, nightly & release preflight** | Thin workflow triggers invoking the same `pnpm` / `scripts/verify/` entry points used locally | Duplicated ad-hoc verification logic that diverges from local commands |
 
 ### Quick Placement Rule
 
@@ -58,7 +58,7 @@ Keep package tests, cross-package suites, known-bug repros, verification scripts
 - Locking canonical serialized formats or deterministic fixtures -> `tests/golden/`.
 - Testing seeded fault schedules or protocol safety/liveness invariants -> `tests/simulation/`.
 - Enforcing repo-wide hygiene, licensing, or structure policies -> `tests/guardrails/`.
-- Recording a verified existing bug reproduced against unmodified `src/` without fixing `src/` yet -> `tests/bugs/<domain>-bugs.{test.ts,md}`.
+- Recording and locking confirmed domain bugs as read-only regression suites -> `tests/bugs/<domain>-bugs.{test.ts,md}`.
 
 ---
 
@@ -95,15 +95,13 @@ Authorization rules:
 2. **Anti-Oracle-Contamination & Mutation Mindset**: Derive expected outputs from protocol contracts, specifications, and safety invariants first — never copy buggy current behavior from `src/` into a passing assertion. Mentally mutate every branch/operator (`>` to `>=`, `+` to `-`, removing a guard) and verify the test would fail; avoid vacuous assertions (`!== null`, `>= 0` when an exact value or invariant is known).
 3. **Zero-Flake & Burn-In Discipline**: Do not depend on wall-clock timing, hardcoded `sleep`/`setTimeout` waits, unseeded `Math.random()`, fixed TCP ports, shared `/tmp` filenames, or `retry > 0` on PR gates. Run new suites consecutively (at least twice locally; multi-pass burn-in in nightly) to prove zero flakiness.
 
-### Bug-Recording Ledger (`tests/bugs/`)
+### Bug-Recording Ledger & Regression Gate (`tests/bugs/`)
 
-When auditing unmodified production code (test-only bug discovery) and uncovering a confirmed defect:
+`tests/bugs/*-bugs.test.ts` and their paired sanitized catalogs (`tests/bugs/*-bugs.md`) lock confirmed defects as permanent, strictly read-only regression tests under `test-guard.mjs`:
 
-1. **Do not modify `src/`** during a test-only discovery pass, and do not codify the buggy behavior as a passing test.
-2. **Add an executable failing reproduction** to `tests/bugs/<domain>-bugs.test.ts` asserting the expected spec-compliant behavior. Run it to prove it fails strictly because of the real defect (not a setup or import error).
-3. **Record the bug** in the paired sanitized ledger `tests/bugs/<domain>-bugs.md` with Bug ID, severity, `file:line`, test case name, expected vs actual behavior, and root cause (zero internal paths, tokens, or private identifiers).
-4. **Isolation from `verify:pr`**: `pnpm verify:pr` runs passing gates (`fast`, `contracts`, `guardrails`, `test-guard`, `hygiene`) so known open bugs in `tests/bugs/` do not block unrelated PRs, while `tests/bugs/*-bugs.test.ts` remain runnable on demand to confirm every cataloged bug still reproduces.
-5. **Graduation on fix**: When a recorded bug is fixed in a subsequent PR, move its reproduction test from `tests/bugs/` into the corresponding L2 package `test/` or L3 `tests/contracts/` passing suite and update the ledger entry (using authorized test-edit approval when removing the old ledger entry).
+1. **Discovery pass**: During test-only bug discovery against unmodified `src/`, add an executable failing reproduction asserting the expected spec-compliant behavior and record its Bug ID, severity, `file:line`, expected vs actual behavior, and root cause in the paired `<domain>-bugs.md` (zero internal paths, tokens, or private identifiers).
+2. **Active blocking regression gate**: Resolved bug-repro suites in `tests/bugs/*-bugs.test.ts` run **by default** as a blocking green gate in `scripts/verify/pr.mjs` (`tests:bugs`), `.github/workflows/ci.yml` (`server`, `mobile`, and `desktop` jobs), `.github/workflows/nightly.yml` (`node scripts/verify/pr.mjs --bugs-only --require-root-tests`), and `.github/workflows/auto-release.yml`. Any regression fails the gate.
+3. **Read-only protection**: All files under `tests/bugs/**` remain protected by `scripts/verify/test-guard.mjs` — never edit or weaken their assertions without explicit `ALLOW_TEST_EDIT=1` / `allow-test-edit` authorization.
 
 ### TDD Bug-Fix Workflow
 
@@ -125,7 +123,7 @@ All root verification commands delegate to zero-dependency Node ESM scripts unde
 | Command | Script | What It Runs | Typical Use |
 | --- | --- | --- | --- |
 | `pnpm verify:fast` | `scripts/verify/fast.mjs` | L1+L2 gate: root `pnpm typecheck`, workspace package tests (`protocol`, `update`, `relay`, `hostd`), `apps/desktop` typecheck + TS tests, `apps/desktop/src-tauri` `cargo test`, `apps/mobile` typecheck + tests | Run on every change during development |
-| `pnpm verify:pr` | `scripts/verify/pr.mjs` | Full PR gate: `fast.mjs`, `tests/contracts/*.test.ts`, `tests/guardrails/*.test.ts`, `test-guard.mjs`, `hygiene.mjs`, plus optional desktop/Harmony builds (excludes unresolved `tests/bugs/` repros) | Run before opening or merging a PR |
+| `pnpm verify:pr` | `scripts/verify/pr.mjs` | Full PR gate: `fast.mjs`, `tests/contracts/*.test.ts`, `tests/guardrails/*.test.ts`, blocking `tests/bugs/*-bugs.test.ts`, `test-guard.mjs`, `hygiene.mjs`, plus optional desktop/Harmony builds | Run before opening or merging a PR |
 | `pnpm verify:guard` | `scripts/verify/test-guard.mjs` | Diff audit blocking unauthorized edits/deletions of protected test paths | Run before commit and in PR CI |
 | `pnpm verify:hygiene` | `scripts/verify/hygiene.mjs` | Per-module source/test file & line ratio table (including inline Rust `#[test]` counts), public-repo leak & anti-pattern scan, package test-script check, and bug-ledger summary | Run in PR gate and periodic repo audits |
 | `pnpm verify:nightly` | `scripts/verify/nightly.mjs` | Deep verification: multi-run burn-in flake check over fast suites, `tests/simulation/*.test.ts` (when present), `hygiene.mjs`, and optional mutation-testing hook | Daily scheduled CI and pre-release hardening |
@@ -143,11 +141,10 @@ pnpm verify:fast --filter relay
 pnpm verify:fast --skip-rust --skip-mobile
 pnpm verify:fast --skip-desktop --json
 
-# Full PR gate (add --with-build to include desktop & HarmonyOS web bundles;
-# --bugs / --bugs-only run tests/bugs/ observationally without turning the PR gate red)
+# Full PR gate (runs blocking tests/bugs/*-bugs.test.ts by default; add --with-build for desktop & HarmonyOS web bundles;
+# --bugs-only runs ONLY the blocking bug regression suite; --bugs is a backward-compatible alias)
 pnpm verify:pr
 pnpm verify:pr --with-build --require-root-tests
-pnpm verify:pr --bugs
 pnpm verify:pr --bugs-only
 
 # Anti-tampering test guard
@@ -180,20 +177,21 @@ cd apps/desktop/src-tauri && cargo test
 # Mobile TypeScript tests & typecheck
 cd apps/mobile && pnpm typecheck && pnpm test
 
-# Reproduce a specific domain bug ledger on demand (expected to fail until fixed)
+# Run a specific domain bug regression suite directly (blocking in PR/CI/nightly/auto-release)
 node --test tests/bugs/protocol-update-bugs.test.ts
 ```
 
 ### CI Workflow Mapping
 
 - **Push & Pull Request ([.github/workflows/ci.yml](../.github/workflows/ci.yml))**:
-  - `server`: workspace `pnpm typecheck`, package tests (`@herdr-pocket/protocol`, `@herdr-pocket/update`, `@herdr-pocket/relay`, `@herdr-pocket/hostd`), root `tests/contracts/*.test.ts` and `tests/guardrails/*.test.ts`, `node scripts/verify/hygiene.mjs`, shell script `shellcheck`, release bundle check, and on `pull_request` `node scripts/verify/test-guard.mjs --base "origin/${{ github.base_ref }}"` (honoring the `allow-test-edit` PR label).
-  - `desktop`: `pnpm typecheck`, `pnpm test`, `pnpm build`, and `pnpm build:harmony`.
+  - `server`: workspace `pnpm typecheck`, package tests (`@herdr-pocket/protocol`, `@herdr-pocket/update`, `@herdr-pocket/relay`, `@herdr-pocket/hostd`), root `tests/contracts/*.test.ts`, `tests/guardrails/*.test.ts`, blocking `tests/bugs/protocol-update-bugs.test.ts` & `tests/bugs/relay-hostd-bugs.test.ts`, `node scripts/verify/hygiene.mjs`, shell script `shellcheck`, release bundle check, and on `pull_request` `node scripts/verify/test-guard.mjs --base "origin/${{ github.base_ref }}"` (honoring the `allow-test-edit` PR label).
+  - `desktop`: `pnpm typecheck`, `pnpm test`, blocking `node --import ./apps/desktop/test/_loader.mjs --test tests/bugs/desktop-bugs.test.ts` (from repository root), `pnpm build`, and `pnpm build:harmony`.
   - `desktop-rust`: runs on `ubuntu-24.04` with Linux Tauri system dependencies and executes `cargo test` in `apps/desktop/src-tauri`.
-  - `mobile`: `pnpm typecheck` and `pnpm test`.
+  - `mobile`: `pnpm typecheck`, `pnpm test`, and blocking `node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test ../../tests/bugs/mobile-bugs.test.ts`.
   - `windows` & `windows-agents`: hostd/update tests, PowerShell lint, bundle install/service/update test, and fake-agent E2E flow.
   - `image`: Relay container build check.
-- **Nightly (`.github/workflows/nightly.yml`)**: runs daily at `0 19 * * *` UTC (and on `workflow_dispatch`) on `ubuntu-24.04` (with Rust/Tauri system dependencies) and read-only permissions, executing `tests/contracts/*.test.ts`, `tests/guardrails/*.test.ts`, `node scripts/verify/nightly.mjs`, and `apps/desktop` `pnpm build` & `pnpm build:harmony`.
+- **Nightly ([.github/workflows/nightly.yml](../.github/workflows/nightly.yml))**: runs daily at `0 19 * * *` UTC (and on `workflow_dispatch`) on `ubuntu-24.04` (with Rust/Tauri system dependencies) and read-only permissions, executing `tests/contracts/*.test.ts`, `tests/guardrails/*.test.ts`, blocking `node scripts/verify/pr.mjs --bugs-only --require-root-tests`, `node scripts/verify/nightly.mjs`, and `apps/desktop` `pnpm build` & `pnpm build:harmony`.
+- **Auto Release ([.github/workflows/auto-release.yml](../.github/workflows/auto-release.yml))**: runs full CI-parity preflight checks before cutting a release — workspace `pnpm typecheck`, `@herdr-pocket/{protocol,relay,hostd,update}` tests, `tests/contracts/*.test.ts`, `tests/guardrails/*.test.ts`, all 4 blocking `tests/bugs/*-bugs.test.ts` suites, `node scripts/verify/hygiene.mjs`, `shellcheck`, plus `apps/mobile` and `apps/desktop` install/typecheck/tests.
 
 ---
 
@@ -213,7 +211,7 @@ Quality gates expand in three phases so fast inner-loop verification stays quick
 
 - Standardize local, agent, and CI verification on `scripts/verify/` and root `pnpm verify:*` commands.
 - Run all L1+L2 suites across workspace packages, desktop, mobile, and Rust, plus L3 cross-package contracts (`tests/contracts/`) and repository guardrails (`tests/guardrails/`).
-- Enforce read-only test protection (`pnpm verify:guard` + PR label `allow-test-edit`), maintain executable bug ledgers in `tests/bugs/`, and track per-module test coverage ratios via `pnpm verify:hygiene`.
+- Enforce read-only test protection (`pnpm verify:guard` + PR label `allow-test-edit`), run blocking read-only bug regression suites in `tests/bugs/`, and track per-module test coverage ratios via `pnpm verify:hygiene`.
 - Run nightly multi-pass burn-in flake detection (`pnpm verify:nightly`).
 
 ### Phase 2 — Coverage Baselines & L4 Expansion

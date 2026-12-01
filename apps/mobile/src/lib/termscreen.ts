@@ -46,7 +46,11 @@ function parse(line: string, start: Sgr): Parsed {
     const c = runColors(r);
     return { text: r.text, fg: c.fg, bg: c.bg, bold: r.bold || undefined, italic: r.italic || undefined, underline: r.underline || undefined, wide: r.wide };
   });
-  return { row: { runs, cells: l.cells, blank: l.runs.every((r) => !r.text.trim() && !r.bg) }, end, endKey: sgrKey(end) };
+  return {
+    row: { runs, cells: l.cells, blank: runs.every((r) => !r.text || (!r.text.trim() && !r.bg)) },
+    end,
+    endKey: sgrKey(end),
+  };
 }
 
 /** Distinct lines kept parsed: several screens' worth (history is at most 600 lines). */
@@ -71,7 +75,8 @@ class LineCache {
   }
 }
 
-const ESCAPES = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[^[\]]/g;
+const ESCAPES =
+  /\x1b\[[0-?]*[ -/]*(?:[@-~]|$)|\x1b[\]P_^][\s\S]*?(?:\x07|\x1b\\|$)|\x1b[()*+].?|\x1b[\s\S]?/g;
 
 export class TermScreen {
   private lines: string[] = [];

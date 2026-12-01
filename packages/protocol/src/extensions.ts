@@ -101,7 +101,29 @@ export interface PluginRegistryEntryV1 {
 
 export type ExtensionValidationResult<T> = { ok: true; value: T } | { ok: false; errors: string[] };
 
-const SEMVER_PARTS_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/;
+const SEMVER_PARTS_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+function comparePrerelease(preA: string, preB: string): number {
+  const partsA = preA.split(".");
+  const partsB = preB.split(".");
+  const len = Math.min(partsA.length, partsB.length);
+  for (let i = 0; i < len; i += 1) {
+    const a = partsA[i]!;
+    const b = partsB[i]!;
+    if (a === b) continue;
+    const numA = /^\d+$/.test(a);
+    const numB = /^\d+$/.test(b);
+    if (numA && numB) {
+      const ba = BigInt(a);
+      const bb = BigInt(b);
+      if (ba !== bb) return ba > bb ? 1 : -1;
+      continue;
+    }
+    if (numA !== numB) return numA ? -1 : 1;
+    return a < b ? -1 : 1;
+  }
+  return partsA.length === partsB.length ? 0 : partsA.length > partsB.length ? 1 : -1;
+}
 
 /**
  * Numeric semver comparison (`>0` when `a > b`, `0` when equal, `<0` when `a < b`).
@@ -123,7 +145,7 @@ export function compareSemver(a: string | undefined | null, b: string | undefine
   if (!preA && !preB) return 0;
   if (!preA) return 1;
   if (!preB) return -1;
-  return preA.localeCompare(preB);
+  return comparePrerelease(preA, preB);
 }
 
 /** True ONLY when `candidate` is strictly newer than `current` (never triggers downgrades from stale CDN mirrors). */

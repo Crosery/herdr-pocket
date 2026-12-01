@@ -43,6 +43,10 @@ const MODEL_FAMILY_THINKING_RULES: ReadonlyArray<readonly [RegExp, readonly stri
 
 const GPT_OSS_EFFORT_RE = /^gpt-oss-.+-(minimal|low|medium|high|xhigh|max)$/i;
 
+function ownGet<V>(record: Readonly<Record<string, V>> | undefined, key: string): V | undefined {
+  return record && Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
 const EFFORT_RANK: Record<string, number> = {
   off: 0,
   none: 0,
@@ -155,7 +159,7 @@ export function inferModelThinkingLevels(
   opts?: { hasReasoningEvents?: boolean; reasoning?: boolean },
 ): string[] {
   const hNorm = normalizeSwitchHarness(harness);
-  const defaults = HARNESS_DEFAULT_THINKING_LEVELS[hNorm];
+  const defaults = ownGet(HARNESS_DEFAULT_THINKING_LEVELS, hNorm);
   const fallbackLevels = defaults
     ? [...defaults]
     : opts?.hasReasoningEvents || opts?.reasoning === true
@@ -209,7 +213,8 @@ export function findModelOptionForModel(
   if (!models?.length || !modelId?.trim()) return undefined;
   let target = modelId.trim();
   if (target.startsWith("@") && opts?.harness && normalizeSwitchHarness(opts.harness) === "omp") {
-    target = opts.modelRoles?.[target.slice(1).toLowerCase()] ?? target;
+    const roleModel = ownGet(opts.modelRoles, target.slice(1).toLowerCase());
+    if (typeof roleModel === "string") target = roleModel;
   }
   const clean = stripModelEffortSuffix(target).toLowerCase();
   if (!clean) return undefined;
@@ -252,7 +257,8 @@ export function resolveThinkingLevelsForModel(
   let target = (modelId ?? catalogOrOpts.modelId ?? catalogOrOpts.currentModel ?? "").trim();
 
   if (target.startsWith("@") && normalizeSwitchHarness(harness) === "omp") {
-    target = catalogOrOpts.modelRoles?.[target.slice(1).toLowerCase()] ?? target;
+    const roleModel = ownGet(catalogOrOpts.modelRoles, target.slice(1).toLowerCase());
+    if (typeof roleModel === "string") target = roleModel;
   }
 
   const clean = stripModelEffortSuffix(target);
@@ -332,7 +338,7 @@ export function clampThinkingLevel(
   const exactIdx = lowerLevels.indexOf(cleanCandidate);
   if (exactIdx >= 0) return levels[exactIdx]!;
 
-  const targetRank = EFFORT_RANK[cleanCandidate];
+  const targetRank = ownGet(EFFORT_RANK, cleanCandidate);
   if (targetRank === undefined) {
     for (const pref of ["medium", "high", "low"]) {
       const idx = lowerLevels.indexOf(pref);
@@ -345,7 +351,7 @@ export function clampThinkingLevel(
   let bestDist = Infinity;
   let bestRank = -1;
   for (let i = 0; i < lowerLevels.length; i++) {
-    const r = EFFORT_RANK[lowerLevels[i]!];
+    const r = ownGet(EFFORT_RANK, lowerLevels[i]!);
     if (r === undefined) continue;
     const dist = Math.abs(r - targetRank);
     if (dist < bestDist || (dist === bestDist && r > bestRank)) {
@@ -367,7 +373,7 @@ export function inferAgentModelAndThinking(
   opts?: { hasReasoningEvents?: boolean; thinkingLevel?: string },
 ): { currentModel?: string; currentThinking?: string; thinkingLevels?: string[] } {
   const hNorm = normalizeSwitchHarness(harness);
-  const hasKnownHarness = Boolean(HARNESS_DEFAULT_THINKING_LEVELS[hNorm]);
+  const hasKnownHarness = Boolean(ownGet(HARNESS_DEFAULT_THINKING_LEVELS, hNorm));
   const explicitOptThinking = opts?.thinkingLevel?.trim().toLowerCase() || undefined;
   const trimmed = rawModel?.trim() || "";
   if (!trimmed) {
@@ -546,7 +552,7 @@ export function synthesizeFallbackAgentModels(
     });
   }
 
-  const presets = FALLBACK_MODEL_PRESETS[hNorm] ?? (models.length === 0 ? FALLBACK_MODEL_PRESETS.claude ?? [] : []);
+  const presets = ownGet(FALLBACK_MODEL_PRESETS, hNorm) ?? (models.length === 0 ? FALLBACK_MODEL_PRESETS.claude ?? [] : []);
   for (const preset of presets) {
     const levels = preset.thinkingLevels?.length
       ? [...preset.thinkingLevels]
@@ -635,7 +641,7 @@ function parseTerminalEffortToken(raw: string, opts?: { allowAuto?: boolean }): 
   if (paren?.[1]) clean = paren[1].trim();
   clean = clean.toLowerCase();
   if (!clean) return undefined;
-  const mapped = TERMINAL_EFFORT_ALIASES[clean];
+  const mapped = ownGet(TERMINAL_EFFORT_ALIASES, clean);
   if (!mapped) return undefined;
   if (opts?.allowAuto === false && mapped === "auto") return undefined;
   return mapped;
@@ -741,8 +747,8 @@ function matchCatalogOption(
   }
 
   if (!best) return undefined;
-  if (effort && best.effortModelMap?.[effort]) {
-    const targetId = best.effortModelMap[effort]!;
+  const targetId = effort ? ownGet(best.effortModelMap, effort) : undefined;
+  if (typeof targetId === "string" && targetId) {
     return catalog.find((m) => m.id.toLowerCase() === targetId.toLowerCase()) ?? { ...best, id: targetId };
   }
   return best;

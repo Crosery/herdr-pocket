@@ -31,21 +31,30 @@ export function numTurn(v: unknown): number | undefined {
  * (common in OpenAI Realtime when TTFA < input ASR), place the user caption above the reply.
  */
 export function upsertCallLine(lines: CallLine[], line: CallLine, maxLines = 30): CallLine[] {
+  const limit =
+    typeof maxLines === "number" && Number.isFinite(maxLines)
+      ? Math.floor(maxLines)
+      : maxLines === Number.POSITIVE_INFINITY
+        ? Number.POSITIVE_INFINITY
+        : 0;
+  if (limit <= 0) return [];
+  const cap = (arr: CallLine[]) => (arr.length > limit ? arr.slice(-limit) : arr);
+
   const i = lines.findIndex((l) => l.id === line.id);
   if (i >= 0) {
     const next = lines.slice();
     next[i] = { ...line, turn: line.turn ?? lines[i]!.turn };
-    return next;
+    return cap(next);
   }
   if (line.role === "user" && line.turn !== undefined) {
     const idx = lines.findIndex((l) => l.role === "assistant" && l.turn !== undefined && l.turn >= line.turn!);
     if (idx >= 0) {
       const next = lines.slice();
       next.splice(idx, 0, line);
-      return next.slice(-maxLines);
+      return cap(next);
     }
   }
-  return [...lines, line].slice(-maxLines);
+  return cap([...lines, line]);
 }
 
 /**

@@ -262,14 +262,14 @@ export async function resolveInside(root: string | undefined, rel: unknown, o: F
   if (!inside(realRoot, real) && !matchedExtra) {
     throw new FilesError("forbidden", "这个链接指向工作目录以外，不能打开");
   }
-  if (isPrivateAgentCredentialsPath(real)) {
+  const effectiveRoot = matchedExtra ?? realRoot;
+  const realParts = relative(effectiveRoot, real).split(sep).filter(Boolean);
+  if (
+    realParts.some(isPrivateName) ||
+    (real !== realRoot && isPrivateName(basename(real))) ||
+    isPrivateAgentCredentialsPath(real)
+  ) {
     throw new FilesError("forbidden", "这个文件可能存有密钥，不在这里显示");
-  }
-  if (matchedExtra) {
-    const extraParts = relative(matchedExtra, real).split(sep).filter(Boolean);
-    if (extraParts.some(isPrivateName)) {
-      throw new FilesError("forbidden", "这个文件可能存有密钥，不在这里显示");
-    }
   }
   for (const dir of o.privateDirs ?? []) {
     const realDir = await realpath(dir).catch(() => dir);
@@ -328,7 +328,8 @@ async function findWorkspaceFileBySuffix(
       if (!isExact && !isCi) continue;
       const real = await realpath(full).catch(() => null);
       if (!real || !inside(realRoot, real)) continue;
-      if (isPrivateAgentCredentialsPath(real)) continue;
+      const realParts = relative(realRoot, real).split(sep).filter(Boolean);
+      if (realParts.some(isPrivateName) || isPrivateAgentCredentialsPath(real)) continue;
       if (realPrivates.some((dir) => inside(dir, real))) continue;
       const depth = rel.split("/").length - 1;
       if (isExact) {

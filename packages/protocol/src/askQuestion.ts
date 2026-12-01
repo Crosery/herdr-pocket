@@ -37,7 +37,7 @@ export function isQuestionToolName(name?: string | null): boolean {
   return QUESTION_TOOL_NAMES.has(name.trim().toLowerCase());
 }
 
-const WRITE_IN_RE = /^(?:write[- ]?in|other|type something|custom|enter\s+custom|none of the above|自定义|其他|自由输入|手动输入)\b/i;
+const WRITE_IN_RE = /^(?:(?:write[- ]?in|other|type something|custom|enter\s+custom|none of the above)\b|自定义|其他|自由输入|手动输入)/i;
 const RECOMMENDED_PREFIX_RE = /^(?:\(\s*recommended\s*\)|（\s*推荐\s*）|\[\s*recommended\s*\])\s*/i;
 const RECOMMENDED_SUFFIX_RE = /\s*(?:\(\s*recommended\s*\)|（\s*推荐\s*）|\[\s*recommended\s*\])$/i;
 
@@ -187,7 +187,7 @@ export function parseAskQuestionInput(input: unknown): ParsedAskQuestionPayload 
     return { questions: out };
   }
 
-  if (typeof value === "object") {
+  if (value !== null && typeof value === "object") {
     const o = value as Record<string, unknown>;
     let rawQuestions = o.questions;
     if (typeof rawQuestions === "string") {

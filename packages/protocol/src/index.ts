@@ -581,6 +581,7 @@ const foldMessageText = (s: string) =>
  * may repeat the attributes). Lazy and paired, so two blocks in one message stay two blocks.
  */
 const PASTED_CONTENT_BLOCK = /<pasted_content\b[^>\n]*>[ \t]*\r?\n?([\s\S]*?)\r?\n?[ \t]*<\/pasted_content\b[^>\n]*>/gi;
+const PASTED_CONTENT_FAST_RE = /<pasted_content\b/i;
 
 /**
  * Unwraps harness paste blocks (`<pasted_content id="…">…</pasted_content>`) that some agent
@@ -589,7 +590,7 @@ const PASTED_CONTENT_BLOCK = /<pasted_content\b[^>\n]*>[ \t]*\r?\n?([\s\S]*?)\r?
  * when the message has no such block. Unclosed tags are left as they are.
  */
 export function unwrapPastedContent(message: string): { text: string; pasted: string[] } {
-  if (!message.includes("<pasted_content")) return { text: message, pasted: [] };
+  if (!PASTED_CONTENT_FAST_RE.test(message)) return { text: message, pasted: [] };
   const pasted: string[] = [];
   const text = message.replace(PASTED_CONTENT_BLOCK, (_m, body: string) => {
     pasted.push(body);
@@ -2687,8 +2688,12 @@ export function rowsChange(prev: readonly string[] | null, next: readonly string
 /** Applies a `RowsChange` (a `terminal_rows` event) to the lines it was made against. */
 export function applyRows(prev: readonly string[], change: RowsChange): string[] {
   if (Array.isArray(change.lines)) return change.lines.map(String);
-  const out = prev.slice(Math.max(0, Number(change.shift) || 0));
-  const length = typeof change.length === "number" && change.length >= 0 ? change.length : out.length;
+  const shift = typeof change.shift === "number" && Number.isFinite(change.shift) && change.shift > 0 ? Math.trunc(change.shift) : 0;
+  const out = prev.slice(shift);
+  const length =
+    typeof change.length === "number" && Number.isInteger(change.length) && change.length >= 0 && change.length <= 0xffff_ffff
+      ? change.length
+      : out.length;
   while (out.length < length) out.push("");
   out.length = length;
   for (const [i, line] of Array.isArray(change.set) ? change.set : []) {
@@ -3011,19 +3016,32 @@ const PAIR_CODE = /^[A-Za-z]{2,8}-?\d{2,8}$/;
 const JOIN_ID = /^[A-Za-z0-9_-]{8,32}$/;
 const trimSlash = (s: string) => s.trim().replace(/\/+$/, "");
 
+function isValidHttpServer(raw: string): boolean {
+  const s = raw.trim();
+  if (!/^https?:\/\/[^\s?#]+$/i.test(s)) return false;
+  try {
+    const u = new URL(s);
+    return (u.protocol === "http:" || u.protocol === "https:") && Boolean(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
 /** `<server>/<kind>/<value>`, allowing a trailing slash and query/fragment (chat apps append them). */
 function parseWebLink(link: string, kind: "p" | "j"): { server: string; value: string } | null {
   const m = new RegExp(`^(https?:\\/\\/[^\\s?#]+)\\/${kind}\\/([A-Za-z0-9_-]+)\\/?(?:[?#]\\S*)?$`, "i").exec(link.trim());
-  return m ? { server: m[1]!, value: m[2]! } : null;
+  return m && isValidHttpServer(m[1]!) ? { server: m[1]!, value: m[2]! } : null;
 }
 
 function parseAppLink(link: string, kind: "pair" | "join", key: "code" | "id"): { server: string; value: string } | null {
-  const m = new RegExp(`^herdrpocket:\\/\\/${kind}\\/?\\?(.*)$`, "i").exec(link.trim());
+  const m = new RegExp(`^herdrpocket:\\/\\/${kind}\\/?\\?([^#]*)(?:#.*)?$`, "i").exec(link.trim());
   if (!m) return null;
   const q = new URLSearchParams(m[1]);
-  const server = q.get("server");
+  const rawServer = q.get("server");
   const value = q.get(key);
-  return server && value ? { server, value } : null;
+  if (!rawServer || !value) return null;
+  const server = trimSlash(rawServer);
+  return isValidHttpServer(server) ? { server, value } : null;
 }
 
 /** What a join QR encodes: an https page on the relay. */
@@ -3088,8 +3106,11 @@ export function parsePairInput(input: string): { server?: string; code: string }
   if (!PAIR_CODE.test(code)) return null;
   const normalized = normalizeCode(code);
   if (parts.length === 1) return { code: normalized };
-  const server = parts.slice(0, -1).join("");
-  return /^(https?:\/\/)?[\w.-]+(:\d+)?(\/\S*)?$/i.test(server) ? { server, code: normalized } : null;
+  if (parts.length !== 2) return null;
+  const server = parts[0]!;
+  return /^(https?:\/\/)?[\w.-]+(:\d+)?(\/\S*)?$/i.test(server) && /(?:^https?:\/\/|[.:]|^localhost(?:$|\/))/i.test(server)
+    ? { server, code: normalized }
+    : null;
 }
 
 // Releases. The Android app is published as GitHub release assets; the in-app updater
@@ -3221,8 +3242,8 @@ export function resolveChannelFromManifest(
   manifest: ReleaseManifest | null | undefined,
   channel: ReleaseChannelId,
 ): ReleaseChannelEntry | null {
-  if (!manifest) return null;
-  return manifest.channels[channel] ?? null;
+  if (!manifest || !manifest.channels) return null;
+  return Object.hasOwn(manifest.channels, channel) ? manifest.channels[channel] ?? null : null;
 }
 
 /** Builds a merged `ReleaseManifest` by carrying forward unchanged channels from `previous` and updating newly built assets from `sums`. */
@@ -3246,7 +3267,7 @@ export function buildReleaseManifest(params: {
     const info = channelFromAssetName(fileName);
     const sha256 = rawHash.trim().toLowerCase();
     if (!info || !HEX64_RE.test(sha256)) continue;
-    const size = params.sizes?.[fileName];
+    const size = params.sizes && Object.hasOwn(params.sizes, fileName) ? params.sizes[fileName] : undefined;
     channels[info.channel] = {
       version: info.version,
       tag: `v${info.version}`,
@@ -3353,7 +3374,7 @@ export function releaseFromSums(listing: string): { version: string; sums: Recor
  */
 export function compareVersions(a: string, b: string): number {
   const split = (v: string) => {
-    const s = v.trim().replace(/^v/i, "");
+    const s = v.trim().replace(/^v/i, "").split("+")[0]!;
     const dash = s.indexOf("-");
     const main = dash < 0 ? s : s.slice(0, dash);
     return { nums: main.split(".").map((x) => Number.parseInt(x, 10) || 0), pre: dash < 0 ? undefined : s.slice(dash + 1) };
@@ -3467,14 +3488,15 @@ export interface SourceProbe {
  * a mirror over GitHub in mainland China). Undefined when none answered.
  */
 export function pickFastest(probes: readonly SourceProbe[], order: readonly string[], slackMs = SOURCE_PROBE_SLACK_MS): string | undefined {
-  const ok = probes.filter((p) => p.ok);
+  const ok = probes.filter((p) => p.ok && Number.isFinite(p.ms));
   if (!ok.length) return undefined;
   const best = Math.min(...ok.map((p) => p.ms));
+  const slack = Math.max(0, Number.isFinite(slackMs) ? slackMs : 0);
   const rank = (s: string) => {
     const i = order.indexOf(s);
     return i < 0 ? order.length : i;
   };
-  return ok.filter((p) => p.ms <= best + slackMs).sort((a, b) => rank(a.source) - rank(b.source) || a.ms - b.ms)[0]!.source;
+  return ok.filter((p) => p.ms <= best + slack).sort((a, b) => rank(a.source) - rank(b.source) || a.ms - b.ms)[0]!.source;
 }
 
 export {
@@ -3502,8 +3524,10 @@ export interface SourceCache {
 export function cachedWinner(cache: unknown, region: Region, order: readonly string[], now = Date.now(), ttlMs = SOURCE_CACHE_TTL_MS): string | undefined {
   if (!cache || typeof cache !== "object") return undefined;
   const c = cache as Partial<SourceCache>;
-  if (c.region !== region || typeof c.winner !== "string" || typeof c.at !== "number") return undefined;
-  if (now - c.at < 0 || now - c.at >= ttlMs || !order.includes(c.winner)) return undefined;
+  if (c.region !== region || typeof c.winner !== "string" || typeof c.at !== "number" || !Number.isFinite(c.at)) return undefined;
+  if (!Number.isFinite(now) || !Number.isFinite(ttlMs) || ttlMs <= 0) return undefined;
+  const age = now - c.at;
+  if (age < 0 || age >= ttlMs || !order.includes(c.winner)) return undefined;
   return c.winner;
 }
 
@@ -3744,7 +3768,8 @@ const HOTKEY_SOLO_ALIASES: Record<string, string> = {
 /** A hotkey as stored: a modifier key alone under its one name (RightAlt -> RightOption), a shortcut without spaces around "+". */
 export function normalizeHotkey(v: string): string {
   const t = v.trim();
-  return HOTKEY_SOLO_ALIASES[t.toLowerCase()] ?? t.split("+").map((p) => p.trim()).join("+");
+  const low = t.toLowerCase();
+  return (Object.hasOwn(HOTKEY_SOLO_ALIASES, low) ? HOTKEY_SOLO_ALIASES[low] : undefined) ?? t.split("+").map((p) => p.trim()).join("+");
 }
 
 /** A value as it is stored: aliases replaced by their one name (only hotkeys have any). */
@@ -3888,8 +3913,16 @@ export function parseClientConfig(raw: unknown): { config: ClientConfig; problem
 }
 
 export function getConfigValue(config: ClientConfig, key: string): ConfigValue | undefined {
-  const [section, name] = key.split(".");
-  return (config as unknown as Record<string, Record<string, ConfigValue> | undefined>)[section ?? ""]?.[name ?? ""];
+  const parts = key.split(".");
+  if (parts.length !== 2) return undefined;
+  const [section, name] = parts as [string, string];
+  if (!section || !name) return undefined;
+  const root = config as unknown as Record<string, unknown>;
+  if (!Object.hasOwn(root, section)) return undefined;
+  const sec = root[section];
+  if (!sec || typeof sec !== "object" || Array.isArray(sec)) return undefined;
+  const rec = sec as Record<string, ConfigValue>;
+  return Object.hasOwn(rec, name) ? rec[name] : undefined;
 }
 
 /**
@@ -3904,7 +3937,7 @@ export function withConfigValue(raw: unknown, key: string, value: ConfigValue | 
   const v = file.version;
   const out: Record<string, unknown> = { version: typeof v === "number" && Number.isInteger(v) && v > CLIENT_CONFIG_VERSION ? v : CLIENT_CONFIG_VERSION };
   for (const [k, x] of Object.entries(file)) if (k !== "version") out[k] = x;
-  const cur = out[section];
+  const cur = Object.hasOwn(out, section) ? out[section] : undefined;
   const sec: Record<string, unknown> = cur && typeof cur === "object" && !Array.isArray(cur) ? { ...(cur as Record<string, unknown>) } : {};
   if (value === undefined) delete sec[name];
   else sec[name] = Array.isArray(value) ? [...value] : value;
@@ -4024,12 +4057,7 @@ export function selectWebRtcStunUrls(opts?: { pool?: WebRtcStunPool; preferGloba
       tz = "";
     }
   }
-  const isChinaTz =
-    tz === "Asia/Shanghai" ||
-    tz === "Asia/Chongqing" ||
-    tz === "Asia/Harbin" ||
-    tz === "Asia/Urumqi" ||
-    tz === "PRC";
+  const isChinaTz = CHINA_TIME_ZONES.has(tz);
   if (tz && !isChinaTz) {
     return WEBRTC_STUN_URLS_GLOBAL;
   }
@@ -4547,27 +4575,35 @@ function parseConvEventStemAndSub(id: string): { stem: string; sub: number } | n
 }
 
 /**
- * Total, deterministic ordering over `ConvEvent` across live SSE frames and paged RPC fetches.
- * Primary key: numeric byte-offset `pos` when both events have one; breaks same-record ties
- * by same-stem block index (`#0 < #1 < #10`) and logical phase rank (`kind`).
- * Falls back cleanly to numeric `ts` (never lexicographic `pos`-vs-`ts` `localeCompare`) when `pos` is absent.
+ * Total, deterministic strict weak ordering over `ConvEvent` across live SSE frames and paged RPC fetches.
+ * Bucket 0: events with numeric byte-offset `pos`, ordered by `pos`, logical phase rank (`kind`),
+ * parsed ID stem & numeric sub-index (`#0 < #1 < #10`, `:c0 < :c2 < :c10`), and raw `id`.
+ * Bucket 1: events without numeric `pos`, ordered by finite numeric `ts` and raw `id`.
  */
 export function compareConvEvents(a: ConvEvent, b: ConvEvent): number {
   const ap = parseConvPos(a.pos);
   const bp = parseConvPos(b.pos);
 
+  const aBucket = ap !== null ? 0 : 1;
+  const bBucket = bp !== null ? 0 : 1;
+  if (aBucket !== bBucket) return aBucket - bBucket;
+
   if (ap !== null && bp !== null) {
     if (ap !== bp) return ap < bp ? -1 : 1;
 
+    const aRank = Object.hasOwn(CONV_KIND_RANK, a.kind) ? CONV_KIND_RANK[a.kind]! : 99;
+    const bRank = Object.hasOwn(CONV_KIND_RANK, b.kind) ? CONV_KIND_RANK[b.kind]! : 99;
+    if (aRank !== bRank) return aRank - bRank;
+
     const aSub = parseConvEventStemAndSub(a.id);
     const bSub = parseConvEventStemAndSub(b.id);
-    if (aSub && bSub && aSub.stem === bSub.stem && aSub.sub !== bSub.sub) {
-      return aSub.sub - bSub.sub;
-    }
+    const aStem = aSub ? aSub.stem : a.id;
+    const bStem = bSub ? bSub.stem : b.id;
+    if (aStem !== bStem) return aStem < bStem ? -1 : 1;
 
-    const aRank = CONV_KIND_RANK[a.kind] ?? 99;
-    const bRank = CONV_KIND_RANK[b.kind] ?? 99;
-    if (aRank !== bRank) return aRank - bRank;
+    const aHasSub = aSub ? 1 : 0;
+    const bHasSub = bSub ? 1 : 0;
+    if (aHasSub !== bHasSub) return aHasSub - bHasSub;
 
     if (aSub && bSub && aSub.sub !== bSub.sub) {
       return aSub.sub - bSub.sub;
@@ -4576,8 +4612,6 @@ export function compareConvEvents(a: ConvEvent, b: ConvEvent): number {
     const aTs = Number.isFinite(a.ts) ? a.ts : 0;
     const bTs = Number.isFinite(b.ts) ? b.ts : 0;
     if (aTs !== bTs) return aTs - bTs;
-    if (ap !== null && bp === null) return -1;
-    if (ap === null && bp !== null) return 1;
   }
 
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
@@ -4593,9 +4627,20 @@ export interface ParsedModelSwitch {
 const COMMAND_NAME_RE = /<command-name>\s*\/?(model|models|switch|effort|thinking)\s*<\/command-name>/i;
 const ANY_COMMAND_NAME_RE = /<command-name>\s*(\/?[^\s<]+)\s*<\/command-name>/i;
 const COMMAND_ARGS_RE = /<command-args>([\s\S]*?)<\/command-args>/i;
-const LOCAL_STDOUT_RE = /^\s*(?:<local-command-stdout>([\s\S]*?)<\/local-command-stdout>\s*)+$/i;
-const LOCAL_STDERR_RE = /^\s*(?:<local-command-stderr>([\s\S]*?)<\/local-command-stderr>\s*)+$/i;
-const INLINE_LOCAL_STDOUT_RE = /<local-command-stdout>([\s\S]*?)<\/local-command-stdout>/i;
+const LOCAL_STDOUT_RE = /^\s*(?:<local-command-stdout>[\s\S]*?<\/local-command-stdout>\s*)+$/i;
+const LOCAL_STDERR_RE = /^\s*(?:<local-command-stderr>[\s\S]*?<\/local-command-stderr>\s*)+$/i;
+const INLINE_LOCAL_STDOUT_RE = /<local-command-stdout>([\s\S]*?)<\/local-command-stdout>/gi;
+const INLINE_LOCAL_STDERR_RE = /<local-command-stderr>([\s\S]*?)<\/local-command-stderr>/gi;
+const HAS_INLINE_LOCAL_STDERR_RE = /<local-command-stderr>[\s\S]*?<\/local-command-stderr>/i;
+
+function extractLocalTagBodies(rawText: string, re: RegExp): string[] {
+  const bodies: string[] = [];
+  for (const m of rawText.matchAll(re)) {
+    const clean = m[1]!.replace(ANSI_ESCAPE_RE, "").trim();
+    if (clean) bodies.push(clean);
+  }
+  return bodies;
+}
 const KNOWN_EFFORT_WORD_RE =
   /^(?:off|none|minimal|min|low|medium|med|high|xhigh|max|ultra|auto|default|normal|fast|smart|rush)$/i;
 const COMMAND_ERROR_RE =
@@ -4631,14 +4676,12 @@ export function parseSlashCommandTag(rawText: string): { name: string; args: str
 /** Extracts clean text and error flag from `<local-command-stdout>` / `<local-command-stderr>` XML blocks. */
 export function parseLocalCommandOutputTag(rawText: string): { body: string; isError: boolean } | null {
   const trimmed = rawText.trim();
-  const errMatch = LOCAL_STDERR_RE.exec(trimmed);
-  if (errMatch) {
-    const body = errMatch[1]!.replace(ANSI_ESCAPE_RE, "").trim();
+  if (LOCAL_STDERR_RE.test(trimmed)) {
+    const body = extractLocalTagBodies(trimmed, INLINE_LOCAL_STDERR_RE).join("\n");
     return { body, isError: true };
   }
-  const outMatch = LOCAL_STDOUT_RE.exec(trimmed);
-  if (outMatch) {
-    const body = outMatch[1]!.replace(ANSI_ESCAPE_RE, "").trim();
+  if (LOCAL_STDOUT_RE.test(trimmed)) {
+    const body = extractLocalTagBodies(trimmed, INLINE_LOCAL_STDOUT_RE).join("\n");
     return { body, isError: isCommandErrorOutput(body) };
   }
   return null;
@@ -4664,7 +4707,8 @@ export function matchesOptimisticCommand(
       if (hay.includes(cmdArgs.toLowerCase())) return true;
       // Effort words translate in UI summary (e.g. `high` -> `高`, `xhigh` -> `超高`).
       if (cmdName === "/effort" || cmdName === "/thinking") {
-        const cn = SWITCH_EFFORT_LABELS[cmdArgs.toLowerCase()];
+        const effortKey = cmdArgs.toLowerCase();
+        const cn = Object.hasOwn(SWITCH_EFFORT_LABELS, effortKey) ? SWITCH_EFFORT_LABELS[effortKey] : undefined;
         if (cn && hay.includes(cn.toLowerCase())) return true;
       }
       return true;
@@ -4755,8 +4799,8 @@ export function parseModelSwitchText(rawText: string, subtype?: string): ParsedM
   if (cmdMatch) {
     const cmd = cmdMatch[1]!.toLowerCase();
     const argsRaw = COMMAND_ARGS_RE.exec(clean)?.[1]?.trim() ?? "";
-    const stdoutRaw = INLINE_LOCAL_STDOUT_RE.exec(clean)?.[1] ?? "";
-    const hasErr = Boolean(LOCAL_STDERR_RE.exec(clean)) || isCommandErrorOutput(stdoutRaw) || isDismissedCommandOutput(stdoutRaw);
+    const stdoutRaw = extractLocalTagBodies(clean, INLINE_LOCAL_STDOUT_RE).join("\n");
+    const hasErr = HAS_INLINE_LOCAL_STDERR_RE.test(clean) || isCommandErrorOutput(stdoutRaw) || isDismissedCommandOutput(stdoutRaw);
     if (hasErr) return null;
     const fromStdout = stdoutRaw ? parseStdoutModelSwitch(stdoutRaw) : {};
 
@@ -4782,9 +4826,8 @@ export function parseModelSwitchText(rawText: string, subtype?: string): ParsedM
     return { ackOnly: true };
   }
 
-  const stdoutOnly = LOCAL_STDOUT_RE.exec(clean);
-  if (stdoutOnly) {
-    const inner = stdoutOnly[1]!.replace(ANSI_ESCAPE_RE, "").trim();
+  if (LOCAL_STDOUT_RE.test(clean)) {
+    const inner = extractLocalTagBodies(clean, INLINE_LOCAL_STDOUT_RE).join("\n");
     if (!inner || isCommandErrorOutput(inner)) return null;
     if (isDismissedCommandOutput(inner)) return { ackOnly: true };
     const parsed = parseStdoutModelSwitch(inner);
@@ -4853,7 +4896,10 @@ export function parseModelSwitchEvent(
 
 /** Formats a user-facing single-line summary for a `model_switch` timeline pill. */
 export function formatModelSwitchSummary(sw: { model?: string; thinking?: string }): string {
-  const effort = sw.thinking ? (SWITCH_EFFORT_LABELS[sw.thinking.toLowerCase()] ?? sw.thinking) : undefined;
+  const effortKey = sw.thinking?.toLowerCase();
+  const effort = effortKey
+    ? (Object.hasOwn(SWITCH_EFFORT_LABELS, effortKey) ? SWITCH_EFFORT_LABELS[effortKey] : undefined) ?? sw.thinking
+    : undefined;
   if (sw.model && effort) return `已切换模型为 ${sw.model} · 思考 ${effort}`;
   if (sw.model) return `已切换模型为 ${sw.model}`;
   if (effort) return `已切换思考等级为 ${effort}`;

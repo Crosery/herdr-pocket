@@ -417,7 +417,14 @@ export class ChunkedPutManager {
       return true;
     }
 
-    const token = decodeURIComponent(pathname.slice(DIRECT_PUT_PREFIX.length + 1).split("/")[0] ?? "");
+    let token: string;
+    try {
+      token = decodeURIComponent(pathname.slice(DIRECT_PUT_PREFIX.length + 1).split("/")[0] ?? "");
+    } catch {
+      res.writeHead(400, { ...cors, "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid upload token" }));
+      return true;
+    }
     const session = token ? this.byToken.get(token) : undefined;
     if (!session) {
       res.writeHead(404, { ...cors, "Content-Type": "application/json" });

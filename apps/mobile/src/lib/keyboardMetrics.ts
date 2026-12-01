@@ -86,6 +86,9 @@ export function sanitizeKeyboardCoordinates(
     if (visibleHeight <= 2) {
       return { kind: "hidden" };
     }
+    if (visibleHeight > windowHeight * 0.82) {
+      return { kind: "invalid" };
+    }
     return { kind: "shown", screenY: coords.screenY, height: visibleHeight };
   }
   if (coords.screenY === 0 && windowHeight > coords.height && coords.height <= windowHeight * 0.82) {
@@ -100,7 +103,16 @@ export function sanitizeKeyboardCoordinates(
  */
 export function computeKeyboardAvoidingPadding(input: KeyboardAvoidingCalcInput): number {
   const { frame, keyboard } = input;
-  if (!frame || frame.height <= 0 || keyboard.kind !== "shown") {
+  if (
+    !frame ||
+    !Number.isFinite(frame.y) ||
+    !Number.isFinite(frame.height) ||
+    frame.height <= 0 ||
+    keyboard.kind !== "shown" ||
+    !Number.isFinite(keyboard.screenY) ||
+    !Number.isFinite(keyboard.height) ||
+    keyboard.height <= 0
+  ) {
     return 0;
   }
 
@@ -112,10 +124,11 @@ export function computeKeyboardAvoidingPadding(input: KeyboardAvoidingCalcInput)
   const rawOverlap = frame.y + frame.height - keyboardY;
   const clampedToKeyboard = Math.min(Math.max(0, rawOverlap), keyboard.height);
 
-  const minKeep =
-    frame.height >= 260
-      ? (input.minRemainingHeight ?? 140)
-      : Math.floor(frame.height * 0.35);
+  const configuredMinKeep =
+    typeof input.minRemainingHeight === "number" && Number.isFinite(input.minRemainingHeight)
+      ? Math.max(0, input.minRemainingHeight)
+      : 140;
+  const minKeep = frame.height >= 260 ? configuredMinKeep : Math.floor(frame.height * 0.35);
   const maxByContainer = Math.max(0, frame.height - minKeep);
 
   return Math.round(Math.min(clampedToKeyboard, maxByContainer));

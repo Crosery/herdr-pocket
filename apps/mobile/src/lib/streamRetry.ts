@@ -16,5 +16,6 @@ const TERMINAL_CODES = new Set(["not_found", "bad_request", "forbidden", "unsupp
 export function planStreamRetry(code: string | undefined, opts: { hostOnline: boolean; failures: number }): StreamRetryPlan {
   if (code && TERMINAL_CODES.has(code)) return { retry: false, reason: "terminal" };
   if (code === "offline" && !opts.hostOnline) return { retry: false, reason: "host_offline" };
-  return { retry: true, delayMs: Math.min(30_000, 3000 * 2 ** Math.max(0, opts.failures)) };
+  const failures = typeof opts.failures === "number" && !Number.isNaN(opts.failures) ? Math.max(0, opts.failures) : 0;
+  return { retry: true, delayMs: Math.min(30_000, 3000 * 2 ** failures) };
 }

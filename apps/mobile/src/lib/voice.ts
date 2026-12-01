@@ -74,13 +74,13 @@ const OPEN_USER = "u:open";
 let waitTimer: ReturnType<typeof setTimeout> | null = null;
 let lastOutAt = 0;
 let activeUserTurn: number | undefined;
-let lastAnsweredTurn = 0;
+let lastAnsweredTurn = -1;
 /** The sentence the person just finished, to tell its late pieces from a new sentence. */
 let lastHeard = { text: "", at: 0 };
 
 function resetCallTurnState() {
   activeUserTurn = undefined;
-  lastAnsweredTurn = 0;
+  lastAnsweredTurn = -1;
   lastOutAt = 0;
   lastHeard = { text: "", at: 0 };
 }
