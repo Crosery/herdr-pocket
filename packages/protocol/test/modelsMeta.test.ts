@@ -129,7 +129,7 @@ test("inferModelThinkingLevels resolves per-model family levels and falls back t
   assert.deepEqual(inferModelThinkingLevels("kimi", "kimi-for-coding"), ["low", "high", "max"]);
   assert.deepEqual(inferModelThinkingLevels("claude", "claude-sonnet-4-6"), ["low", "medium", "high", "max"]);
   assert.deepEqual(inferModelThinkingLevels("claude", "claude-opus-4-5"), ["low", "medium", "high"]);
-  assert.deepEqual(inferModelThinkingLevels("claude", "claude-opus-5-5"), ["low", "medium", "high"]);
+  assert.deepEqual(inferModelThinkingLevels("claude", "claude-opus-5-5"), ["low", "medium", "high", "xhigh", "max"]);
   assert.deepEqual(inferModelThinkingLevels("claude", "claude-haiku-4-5"), ["low", "medium", "high"]);
   assert.deepEqual(inferModelThinkingLevels("claude", "claude-3-7-sonnet-20250219"), ["low", "medium", "high"]);
   assert.deepEqual(inferModelThinkingLevels("codex", "o1"), ["low", "medium", "high"]);
@@ -178,7 +178,7 @@ test("resolveThinkingLevelsForModel & clampThinkingLevel dynamically track selec
   };
 
   assert.deepEqual(resolveThinkingLevelsForModel(catalog, "claude-opus-4-6"), ["low", "medium", "high", "max"]);
-  assert.deepEqual(resolveThinkingLevelsForModel(catalog, "claude-opus-5-5"), ["low", "medium", "high"]);
+  assert.deepEqual(resolveThinkingLevelsForModel(catalog, "claude-opus-5-5"), ["low", "medium", "high", "xhigh", "max"]);
   assert.deepEqual(resolveThinkingLevelsForModel(catalog, "gpt-4o"), []);
   assert.deepEqual(resolveThinkingLevelsForModel(catalog, "gemini-4-neon-low"), ["low", "medium", "high", "xhigh"]);
   assert.deepEqual(resolveThinkingLevelsForModel(catalog, "gemma-4-31b"), ["high"]);
