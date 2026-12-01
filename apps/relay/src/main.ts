@@ -43,8 +43,16 @@ if (env.POCKET_PROMPTS_DIR?.trim()) {
   }
 }
 
+// Unsent bytes one device socket may hold before the relay sheds its stream events (sendVerdict in server.ts).
+const connBufferMb = env.POCKET_CONN_BUFFER_MB?.trim() ? Number(env.POCKET_CONN_BUFFER_MB) : undefined;
+if (connBufferMb !== undefined && !(Number.isFinite(connBufferMb) && connBufferMb > 0)) {
+  console.error("[relay] POCKET_CONN_BUFFER_MB must be a positive number of megabytes.");
+  process.exit(1);
+}
+
 const relay = new Relay({
   dbPath,
+  ...(connBufferMb !== undefined ? { connBufferBytes: Math.round(connBufferMb * 1024 * 1024) } : {}),
   adminToken: env.POCKET_ADMIN_TOKEN,
   publicUrl: env.POCKET_PUBLIC_URL,
   trustProxy: env.POCKET_TRUST_PROXY === "1",

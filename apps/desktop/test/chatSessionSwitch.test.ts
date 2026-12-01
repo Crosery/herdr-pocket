@@ -389,3 +389,63 @@ test("relay helpers: countsAsDeliveredStreamEvent only counts actual terminal ou
   assert.equal(countsAsDeliveredStreamEvent("session", { kind: "session", event: {} }), true);
   assert.equal(countsAsDeliveredStreamEvent("session", { kind: "stale" }), true);
 });
+
+test("the chat follows the terminal: another program never shows the previous program's conversation", async () => {
+  const { agentProgram, isOtherProgram } = await import("@herdr-pocket/protocol");
+  const agentKey = "mac1/hc:t2z";
+  const agy = agentProgram({ isShell: false, programPid: 13157 })!;
+  const codex = agentProgram({ isShell: false, programPid: 83002 })!;
+  const shell = agentProgram({ isShell: true })!;
+  assert.equal(agy, "pid:13157");
+  assert.equal(shell, "shell");
+  assert.equal(agentProgram({ isShell: false }), null, "older hosts send no pid: unknown, not a change");
+  assert.equal(isOtherProgram(agy, codex), true);
+  assert.equal(isOtherProgram(agy, null), false);
+  assert.equal(isOtherProgram(undefined, codex), false);
+
+  // agy with its conversation.
+  let track: SessionOwner = { agentKey, sessionKey: "antigravity:a1" };
+  let owner: SessionOwner = { ...track };
+  let t = resolveSessionTrackTransition(track, owner, agentKey, "antigravity:a1", agy);
+  assert.equal(t.switched, false);
+  ({ nextTrack: track, nextOwner: owner } = t);
+
+  // Same program, session briefly unknown (`/clear`, a hostd restart): keeps what is shown.
+  t = resolveSessionTrackTransition(track, owner, agentKey, undefined, agy);
+  assert.equal(t.switched, false);
+  assert.equal(t.nextOwner.sessionKey, "antigravity:a1");
+  ({ nextTrack: track, nextOwner: owner } = t);
+
+  // agy quit, codex started and its session is not found yet: clear, do not keep agy's.
+  t = resolveSessionTrackTransition(track, owner, agentKey, undefined, codex);
+  assert.equal(t.switched, true);
+  assert.equal(t.nextOwner.sessionKey, null);
+  ({ nextTrack: track, nextOwner: owner } = t);
+  // Then its own session arrives: shown, nothing to merge with.
+  t = resolveSessionTrackTransition(track, owner, agentKey, "codex:c1", codex);
+  assert.equal(t.switched, false);
+  assert.equal(t.nextOwner.sessionKey, "codex:c1");
+  ({ nextTrack: track, nextOwner: owner } = t);
+
+  // A command run from the shell or an older host says nothing about the program: kept.
+  t = resolveSessionTrackTransition(track, owner, agentKey, "codex:c1", null);
+  assert.equal(t.switched, false);
+  assert.equal(t.nextTrack.program, codex);
+  ({ nextTrack: track, nextOwner: owner } = t);
+
+  // codex quit to the shell: its conversation goes.
+  t = resolveSessionTrackTransition(track, owner, agentKey, undefined, shell);
+  assert.equal(t.switched, true);
+  ({ nextTrack: track, nextOwner: owner } = t);
+
+  // A program that resumes the same conversation (restart with --resume): nothing is cleared.
+  const resumed = resolveSessionTrackTransition(
+    { agentKey, sessionKey: "claude:r1", program: "pid:1" },
+    { agentKey, sessionKey: "claude:r1", program: "pid:1" },
+    agentKey,
+    "claude:r1",
+    "pid:2",
+  );
+  assert.equal(resumed.switched, false);
+  assert.equal(resumed.nextOwner.program, "pid:2");
+});

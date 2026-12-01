@@ -432,3 +432,33 @@ test("uniflo matching: duplicate pid prefers working/newest session and accepts 
   assert.equal(bothOut[0]!.sessionKey, "agy:resumed");
   assert.equal(bothOut[1]!.sessionKey, "agy:sib-own");
 });
+
+test("a terminal that outlived earlier programs matches the session of the program running now", () => {
+  const now = Date.now();
+  const day = 86_400_000;
+  // Opened five days ago (agy then), running codex since a minute ago.
+  const codex = HcAdapter.toAgent(
+    { address: "t2z", cwd: "/private/tmp", created_ms: now - 5 * day, status: { app: "codex", state: "working" }, foreground: { argv: ["codex"], cwd: "/private/tmp", pid: 83002 } },
+    "d",
+  );
+  const u = new UnifloAdapter("http://127.0.0.1:9");
+  u.sessions = [
+    { key: "codex:yesterday", harness: "codex", cwd: "/private/tmp", started_at: now - day, updated_at: now - day + 3_600_000, status: "idle" } as UnifloSession,
+    { key: "codex:now", harness: "codex", cwd: "/private/tmp", started_at: now - 55_000, updated_at: now, status: "work" } as UnifloSession,
+  ];
+  const pids = new Map([[codex.key, 83002]]);
+  // Lifetime from the terminal: both sessions qualify, so no guess and an empty chat.
+  assert.equal(u.enrich([codex], pids, new Map(), new Map([[codex.key, now - 5 * day]]))[0]!.sessionKey, undefined);
+  // Lifetime from the program (what collect() passes now): only its own session.
+  assert.equal(u.enrich([codex], pids, new Map(), new Map([[codex.key, now - 60_000]]))[0]!.sessionKey, "codex:now");
+});
+
+test("an agent program's pid is published so apps notice another program in the same terminal; shells and commands never", () => {
+  const agent = HcAdapter.toAgent({ address: "t9", status: { app: "codex", state: "working" }, foreground: { argv: ["codex"], pid: 83002 } }, "d");
+  assert.equal(agent.programPid, 83002);
+  const shell = HcAdapter.toAgent({ address: "t9", argv: ["/bin/zsh"], foreground: { argv: ["zsh"], pid: 500 } }, "d");
+  assert.equal(shell.programPid, undefined);
+  // A command run from the shell is in the foreground too, but it reports no state.
+  const cmd = HcAdapter.toAgent({ address: "t9", argv: ["/bin/zsh"], foreground: { argv: ["git", "status"], pid: 501 } }, "d");
+  assert.equal(cmd.programPid, undefined);
+});

@@ -124,6 +124,10 @@ In `Asia/Shanghai` the assistant calls its times 北京时间, as before. In any
 
 `POCKET_ADMIN_TOKEN` is optional. A relay with no devices prints a one-time setup code and link for the first one, so pairing works without it. Only the `/admin` dashboard and the admin APIs need it; it must be at least 24 characters (`openssl rand -hex 24`), and a shorter one stops the relay at startup.
 
+## Connection buffer
+
+`POCKET_CONN_BUFFER_MB` (default `16`) is how many megabytes one phone or computer may have waiting unsent on its connection. The relay keeps unsent frames in memory until the device reads them, so a viewer on a slow link (browser frames are large) or a laptop going to sleep used to grow the relay until a small server ran out of memory and stopped answering everyone. Past this amount the relay drops live stream updates to that device (the app fetches them again once it catches up); at four times this amount it closes the connection, which frees the memory, and the device reconnects on its own. Both are written to the relay log. A value that is not a positive number stops the relay at startup.
+
 ## Voice calls
 
 `POCKET_VOICE_PROVIDER` selects the service: `moss-live` (default) or `openai-realtime`. Calls are off while the provider has no key. The phone app is the same for both: the relay converts audio and events, and the app never sees which service is behind a call. One call is open at a time; a new call replaces the old one.

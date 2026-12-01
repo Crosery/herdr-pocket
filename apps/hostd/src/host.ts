@@ -54,6 +54,7 @@ import { extractCommandFromTerminalScreenLine } from "./portal/shims.ts";
 import { ToolUpdateManager } from "./toolUpdate.ts";
 import { UnifloAdapter, harnessId } from "./uniflo.ts";
 import { SessionHints } from "./sessionhint.ts";
+import { ProcessStarts } from "./procstart.ts";
 import { AgentSessionRestorer } from "./sessionRestore.ts";
 import { base, debounce } from "./util.ts";
 import { InputWaits } from "./waiting.ts";
@@ -194,6 +195,8 @@ export class Host {
   uniflo = new UnifloAdapter();
   /** Session ids running agents name themselves (Claude Code registry, `--resume <id>`). */
   sessionHints = new SessionHints();
+  /** When each foreground program started: a terminal outlives its programs (see procstart.ts). */
+  procStarts = new ProcessStarts(() => this.publish());
   app = new HerdrApp();
   btwAsk = askAgentBtw;
   private launchersCache: { at: number; list: ReturnType<typeof installedLaunchers> } | null = null;
@@ -772,7 +775,9 @@ export class Host {
       const a = HcAdapter.toAgent(t, id, this.names);
       const pid = t.foreground?.pid;
       pids.set(a.key, pid);
-      if (t.created_ms) created.set(a.key, t.created_ms);
+      // The agent's lifetime for session guesses: since its program started, not since the terminal opened.
+      const born = Math.max(t.created_ms ?? 0, this.procStarts.get(pid) ?? 0);
+      if (born) created.set(a.key, born);
       if (t.status?.msg?.trim()) statusMsgs.set(a.key, t.status.msg.trim());
       if (pid) live.add(pid);
       const argv = t.foreground?.argv;
@@ -784,6 +789,7 @@ export class Host {
       agents.push(a);
     }
     this.sessionHints.prune(live);
+    this.procStarts.observe(live);
     const herdrLabels = {
       workspace: (wsId?: string) => this.herdr.resolveWorkspaceName(wsId),
       tab: (tabId?: string) => this.herdr.resolveTabName(tabId),

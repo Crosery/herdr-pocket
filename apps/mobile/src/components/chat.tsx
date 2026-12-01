@@ -16,6 +16,8 @@ import {
   sameMessage,
   summarizeAskQuestionInput,
   unwrapPastedContent,
+  agentProgram,
+  isOtherProgram,
   type Agent,
   type ChatDisplayMode,
   type ConvEvent,
@@ -1332,25 +1334,32 @@ function SessionChatView({
   const [loadingOlder, setLoadingOlder] = useState(false);
 
   // The session the agent is on. A new one (a fresh start, `/clear`) is another conversation: its file
-  // positions do not continue the old one's. A moment without a match keeps the last one.
+  // positions do not continue the old one's. A moment without a match keeps the last one, but only
+  // while the same program runs: when the terminal runs another one (agy quit, codex started; or back
+  // at the shell), the chat follows the terminal and never shows the previous program's conversation.
+  const program = agentProgram(agent) ?? undefined;
   const [sessionState, setSessionState] = useState<{
     agentKey: string;
     propSession: string | undefined;
     session: string | undefined;
+    program: string | undefined;
   }>(() => ({
     agentKey: agent.key,
     propSession: agent.sessionKey,
     session: agent.sessionKey,
+    program,
   }));
   let session = sessionState.session;
-  if (sessionState.agentKey !== agent.key) {
+  if (sessionState.agentKey !== agent.key || isOtherProgram(sessionState.program, program)) {
     session = agent.sessionKey;
-    setSessionState({ agentKey: agent.key, propSession: agent.sessionKey, session });
+    setSessionState({ agentKey: agent.key, propSession: agent.sessionKey, session, program });
   } else if (agent.sessionKey && agent.sessionKey !== sessionState.propSession) {
     // Only follow `agent.sessionKey` when the prop itself changes to a new non-empty value:
     // a transient `undefined` keeps the last known session, and a lagging prop won't revert a newer `q.data.sessionKey`.
     session = agent.sessionKey;
-    setSessionState({ agentKey: agent.key, propSession: agent.sessionKey, session });
+    setSessionState({ agentKey: agent.key, propSession: agent.sessionKey, session, program: program ?? sessionState.program });
+  } else if (program && !sessionState.program) {
+    setSessionState((prev) => ({ ...prev, program }));
   }
   const [streamState, setStreamState] = useState<"connecting" | "live" | "stale" | "error">("connecting");
   const [waitingForSession, setWaitingForSession] = useState(() => !sub && !agent.sessionKey);
@@ -1384,6 +1393,7 @@ function SessionChatView({
         agentKey: agent.key,
         propSession: prev.agentKey === agent.key ? prev.propSession : agent.sessionKey,
         session: resSessionKey,
+        program: prev.program,
       }));
     }
     setSynced({ conv, page: q.data });

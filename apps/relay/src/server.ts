@@ -93,12 +93,37 @@ export interface RelayOptions {
   releaseUpstreamBases?: string[];
   releasePollIntervalMs?: number;
   autoSyncUiBundles?: boolean;
+  /**
+   * Unsent bytes one device socket may hold before stream events to it are dropped
+   * (`POCKET_CONN_BUFFER_MB`); `sendVerdict`. Default `DEFAULT_CONN_BUFFER_BYTES`.
+   */
+  connBufferBytes?: number;
 }
 
 interface Conn {
   ws: WebSocket;
   device: Device;
   alive: boolean;
+  /** Stream frames not sent because this socket was too far behind (since the last one sent). */
+  dropped?: number;
+}
+
+/** Default for `RelayOptions.connBufferBytes` (`POCKET_CONN_BUFFER_MB`). */
+export const DEFAULT_CONN_BUFFER_BYTES = 16 * 1024 * 1024;
+/** A socket this many times over its buffer is closed: what it holds is freed and its device reconnects. */
+export const CONN_BUFFER_CLOSE_FACTOR = 4;
+
+/**
+ * What to do with a frame for a socket that has `buffered` bytes still unsent. Frames are queued in
+ * the relay's memory until the far end reads them, so one viewer that stops reading (a slow link
+ * under browser frames, a sleeping laptop) grew the relay until a small server ran out of memory
+ * and stopped answering everyone. Past `limit`, stream events are dropped (viewers recover them by
+ * polling); past `CONN_BUFFER_CLOSE_FACTOR` × `limit`, the socket is closed.
+ */
+export function sendVerdict(buffered: number, frameBytes: number, frameType: string, limit: number): "send" | "drop" | "close" {
+  if (buffered + frameBytes <= limit) return "send";
+  if (buffered + frameBytes > limit * CONN_BUFFER_CLOSE_FACTOR) return "close";
+  return frameType === "stream_event" ? "drop" : "send";
 }
 
 interface Pending {
@@ -1444,9 +1469,7 @@ export class Relay {
   private toViewers(frame: ServerFrame): void {
     const data = JSON.stringify(frame);
     for (const set of this.viewerConns.values()) {
-      for (const c of set) {
-        if (c.ws.readyState === WebSocket.OPEN) c.ws.send(data);
-      }
+      for (const c of set) this.sendData(c, data, frame.type);
     }
   }
 
@@ -1981,14 +2004,39 @@ export class Relay {
   }
 
   private send(conn: Conn, frame: ServerFrame): void {
-    if (conn.ws.readyState === WebSocket.OPEN) conn.ws.send(JSON.stringify(frame));
+    if (conn.ws.readyState === WebSocket.OPEN) this.sendData(conn, JSON.stringify(frame), frame.type);
   }
 
   private broadcast(frame: ServerFrame, exceptId?: string): void {
     const data = JSON.stringify(frame);
     for (const c of this.allConns()) {
-      if (c.device.id !== exceptId && c.ws.readyState === WebSocket.OPEN) c.ws.send(data);
+      if (c.device.id !== exceptId) this.sendData(c, data, frame.type);
     }
+  }
+
+  /** Sends one encoded frame unless the socket is too far behind (`sendVerdict`). */
+  private sendData(conn: Conn, data: string, frameType: string): void {
+    if (conn.ws.readyState !== WebSocket.OPEN) return;
+    const limit = this.opts.connBufferBytes ?? DEFAULT_CONN_BUFFER_BYTES;
+    const buffered = conn.ws.bufferedAmount;
+    const verdict = sendVerdict(buffered, data.length, frameType, limit);
+    if (verdict === "send") {
+      if (conn.dropped) {
+        this.log(`${conn.device.name} (${conn.device.id}) caught up; ${conn.dropped} stream events were dropped while it was behind`);
+        conn.dropped = 0;
+      }
+      conn.ws.send(data);
+      return;
+    }
+    if (verdict === "drop") {
+      conn.dropped = (conn.dropped ?? 0) + 1;
+      if (conn.dropped === 1) {
+        this.log(`${conn.device.name} (${conn.device.id}) is ${Math.round(buffered / 1048576)} MB behind; dropping stream events until it catches up`);
+      }
+      return;
+    }
+    this.log(`${conn.device.name} (${conn.device.id}) is ${Math.round(buffered / 1048576)} MB behind; closing its socket to free the relay's memory`);
+    conn.ws.terminate();
   }
 }
 

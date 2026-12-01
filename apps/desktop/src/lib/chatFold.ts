@@ -3,6 +3,7 @@ import {
   formatModelSwitchSummary,
   isCommandErrorOutput,
   isDismissedCommandOutput,
+  isOtherProgram,
   isQuestionToolName,
   parseLocalCommandOutputTag,
   parseModelSwitchEvent,
@@ -144,6 +145,8 @@ export function mergeConvEvents(prev: ConvEvent[], add: ConvEvent[]): ConvEvent[
 export interface SessionOwner {
   agentKey: string;
   sessionKey: string | null;
+  /** What ran in the terminal (`agentProgram`): last known value, absent while unknown. */
+  program?: string;
 }
 
 export interface SessionTrackTransition {
@@ -165,31 +168,44 @@ function normalizeSessionKey(key?: string | null): string | null {
  * For the same agent, a transient `undefined` / empty `agent.sessionKey` (during `/new`, `/clear`,
  * hostd restart, or Uniflo refresh) preserves the previously known non-empty sessionKey so the
  * subsequent new sessionKey is always detected as a switch and never merged with old events.
+ *
+ * That keeping applies to the same program only. When the terminal runs another program (`program`,
+ * from `agentProgram`: agy quit and codex started, or the agent quit to the shell), the chat follows
+ * the terminal: the new program's session, or an empty view until it is found, never the old one.
  */
 export function resolveSessionTrackTransition(
   prevTrack: SessionOwner,
   prevOwner: SessionOwner,
   agentKey: string,
   agentSessionKey?: string | null,
+  program?: string | null,
 ): SessionTrackTransition {
   const incoming = normalizeSessionKey(agentSessionKey);
+  const prog = program || undefined;
+  const withProgram = (o: SessionOwner, p: string | undefined): SessionOwner => (p ? { ...o, program: p } : o);
   if (prevTrack.agentKey !== agentKey || prevOwner.agentKey !== agentKey) {
-    const next: SessionOwner = { agentKey, sessionKey: incoming };
+    const next = withProgram({ agentKey, sessionKey: incoming }, prog);
     return { nextTrack: next, nextOwner: next, switched: true };
   }
   const prevTrackKey = normalizeSessionKey(prevTrack.sessionKey);
   const prevOwnerKey = normalizeSessionKey(prevOwner.sessionKey);
+  if (isOtherProgram(prevTrack.program, prog)) {
+    const next = withProgram({ agentKey, sessionKey: incoming }, prog);
+    // The same conversation carried over (a resumed program): nothing to clear.
+    return { nextTrack: next, nextOwner: next, switched: incoming === null || incoming !== prevOwnerKey };
+  }
+  const keepProg = prog ?? prevTrack.program;
   if (!incoming) {
     return {
-      nextTrack: { agentKey, sessionKey: prevTrackKey ?? prevOwnerKey },
-      nextOwner: { agentKey, sessionKey: prevOwnerKey ?? prevTrackKey },
+      nextTrack: withProgram({ agentKey, sessionKey: prevTrackKey ?? prevOwnerKey }, keepProg),
+      nextOwner: withProgram({ agentKey, sessionKey: prevOwnerKey ?? prevTrackKey }, keepProg),
       switched: false,
     };
   }
   const switched =
     (prevOwnerKey !== null && prevOwnerKey !== incoming) ||
     (prevTrackKey !== null && prevTrackKey !== incoming);
-  const next: SessionOwner = { agentKey, sessionKey: incoming };
+  const next = withProgram({ agentKey, sessionKey: incoming }, keepProg);
   return { nextTrack: next, nextOwner: next, switched };
 }
 

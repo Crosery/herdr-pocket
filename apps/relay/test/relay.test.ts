@@ -394,3 +394,23 @@ test("tutorial status persists in relay SQLite, merges monotonically, includes w
   wsA.close();
   wsB.close();
 });
+
+test("a device socket that stops reading cannot grow the relay without bound", async () => {
+  const { sendVerdict, DEFAULT_CONN_BUFFER_BYTES, CONN_BUFFER_CLOSE_FACTOR } = await import("../src/server.ts");
+  const mb = 1024 * 1024;
+  const limit = 16 * mb;
+  assert.equal(DEFAULT_CONN_BUFFER_BYTES, limit);
+  // Keeping up: everything goes.
+  assert.equal(sendVerdict(0, 2 * mb, "stream_event", limit), "send");
+  assert.equal(sendVerdict(10 * mb, 2 * mb, "rpc_result", limit), "send");
+  // Behind: live stream updates are shed, answers and state still go.
+  assert.equal(sendVerdict(20 * mb, 1 * mb, "stream_event", limit), "drop");
+  assert.equal(sendVerdict(20 * mb, 1 * mb, "rpc_result", limit), "send");
+  assert.equal(sendVerdict(20 * mb, 1 * mb, "agents", limit), "send");
+  // Far behind: the socket is closed so its queue is freed.
+  const hard = limit * CONN_BUFFER_CLOSE_FACTOR;
+  assert.equal(sendVerdict(hard, 1, "rpc_result", limit), "close");
+  assert.equal(sendVerdict(hard - 2 * mb, 4 * mb, "stream_event", limit), "close");
+  // POCKET_CONN_BUFFER_MB moves both thresholds.
+  assert.equal(sendVerdict(20 * mb, 1 * mb, "stream_event", 64 * mb), "send");
+});

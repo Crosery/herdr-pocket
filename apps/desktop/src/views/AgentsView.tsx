@@ -31,6 +31,7 @@ import {
 } from "lucide-react";
 import {
   PUT_LIMITS,
+  agentProgram,
   applyRows,
   buildHarnessSwitchCommands,
   normalizeSwitchHarness,
@@ -843,12 +844,15 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     [resetSessionViewState],
   );
 
+  // What runs in the terminal: when it changes, the chat shows the new program's conversation only.
+  const program = agentProgram(agent);
   useEffect(() => {
     const transition = resolveSessionTrackTransition(
       sessionTrackRef.current,
       eventsOwnerRef.current,
       agent.key,
       agent.sessionKey,
+      program,
     );
     const sessionSwitched = transition.switched;
     sessionTrackRef.current = transition.nextTrack;
@@ -960,7 +964,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       window.clearInterval(pollTimer);
       unsubSession();
     };
-  }, [agent.deviceId, agent.key, agent.sessionKey, applySessionEventsResponse, resetSessionViewState, sessionStreamPaused]);
+  }, [agent.deviceId, agent.key, agent.sessionKey, program, applySessionEventsResponse, resetSessionViewState, sessionStreamPaused]);
 
   const lastSeenMarkRef = useRef<string | null>(null);
   const wasVisibleForSeenRef = useRef(false);

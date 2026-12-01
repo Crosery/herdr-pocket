@@ -100,6 +100,9 @@ export function shallowEqualAgent(a: Agent, b: Agent): boolean {
     a.queuedText !== b.queuedText ||
     a.queuedSince !== b.queuedSince ||
     a.sessionKey !== b.sessionKey ||
+    a.harness !== b.harness ||
+    a.isShell !== b.isShell ||
+    a.programPid !== b.programPid ||
     a.updatedAt !== b.updatedAt
   ) {
     return false;
@@ -151,6 +154,19 @@ function reconcileAgentList(prevList: Agent[] | undefined, nextList: Agent[]): A
  */
 export function agentSpaceTopologySig(agents: readonly Pick<Agent, "key" | "where" | "cwd">[]): string {
   return agents.map((a) => `${a.key}\0${a.where ?? ""}\0${a.cwd ?? ""}`).join("\n");
+}
+
+/**
+ * The agents in an `agents.list` result read straight from host `deviceId` over a direct link, owned
+ * the way the relay owns the ones it forwards (`deviceId` and `key` from the link, not from the host).
+ * Null when the result has no agent list.
+ */
+export function agentsFromDirectList(deviceId: string, result: unknown): Agent[] | null {
+  const list = (result as { agents?: unknown } | null)?.agents;
+  if (!Array.isArray(list)) return null;
+  return (list as Agent[])
+    .filter((a) => a && typeof a.localId === "string" && typeof a.source === "string")
+    .map((a) => ({ ...a, deviceId, key: `${deviceId}/${a.source}:${a.localId}` }));
 }
 
 /**
@@ -302,6 +318,10 @@ export async function tokenStillValid(server: string, token: string): Promise<bo
 const HEARTBEAT_MS = 20_000;
 /** Watchdog cadence (also how soon a hung connect or a dead socket is noticed). */
 const TICK_MS = 5_000;
+/** While the relay is away, how often hosts still on a direct link are asked for their agents. */
+const DIRECT_AGENTS_POLL_MS = 2_000;
+/** How long one such `agents.list` read may take before the next poll tries again. */
+const DIRECT_AGENTS_TIMEOUT_MS = 8_000;
 /** An open socket with no frame and no pong for this long is dead. */
 const SILENT_DEAD_MS = 2 * HEARTBEAT_MS;
 /** A watchdog tick this late means timers were throttled or the page was frozen, not that the link died. */
@@ -408,6 +428,9 @@ class SocketClient {
   private backoff = 1000;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
+  private directAgentsTimer: ReturnType<typeof setInterval> | null = null;
+  /** Hosts with an `agents.list` call in flight on their direct link. */
+  private directAgentsBusy = new Set<string>();
   private pongTimer: ReturnType<typeof setTimeout> | null = null;
   private initPingTimer: ReturnType<typeof setTimeout> | null = null;
   private pongWaiters: Array<(rttMs: number | null) => void> = [];
@@ -441,6 +464,7 @@ class SocketClient {
     this.open();
     this.openNotify();
     this.tickTimer = setInterval(() => this.tick(), TICK_MS);
+    this.directAgentsTimer = setInterval(() => this.pollAgentsOverDirect(), DIRECT_AGENTS_POLL_MS);
     // Timers can stall while the window is hidden (App Nap, WKWebView throttling): these
     // events check the link again as soon as the app or the network comes back.
     if (typeof window !== "undefined") {
@@ -841,25 +865,9 @@ class SocketClient {
           return { ...prev, devices, agents, spaces, rev: prev.rev + 1 };
         });
         break;
-      case "agents": {
-        const prev = liveStore.get();
-        const prevList = prev.agents[f.deviceId];
-        const nextList = reconcileAgentList(prevList, f.agents);
-        if (nextList !== prevList) {
-          liveStore.set({
-            ...prev,
-            agents: { ...prev.agents, [f.deviceId]: nextList },
-            rev: prev.rev + 1,
-          });
-        }
-        const nextTopoSig = agentSpaceTopologySig(nextList);
-        const topoChanged = this.spaceTopoSig.get(f.deviceId) !== nextTopoSig;
-        this.spaceTopoSig.set(f.deviceId, nextTopoSig);
-        if (prev.devices[f.deviceId]?.online !== false && (!prev.spaces[f.deviceId] || topoChanged)) {
-          this.scheduleSpacesRefresh(f.deviceId, 500);
-        }
+      case "agents":
+        this.applyHostAgents(f.deviceId, f.agents);
         break;
-      }
       case "rpc_result": {
         const p = this.pending.get(f.id);
         if (!p) break;
@@ -1063,6 +1071,50 @@ class SocketClient {
       return;
     }
     link?.close();
+  }
+
+  /** Replaces the agents of one host (an `agents` frame from the relay, or a list read over a direct link). */
+  private applyHostAgents(deviceId: string, agents: Agent[]): void {
+    const prev = liveStore.get();
+    const prevList = prev.agents[deviceId];
+    const nextList = reconcileAgentList(prevList, agents);
+    if (nextList !== prevList) {
+      liveStore.set({
+        ...prev,
+        agents: { ...prev.agents, [deviceId]: nextList },
+        rev: prev.rev + 1,
+      });
+    }
+    const nextTopoSig = agentSpaceTopologySig(nextList);
+    const topoChanged = this.spaceTopoSig.get(deviceId) !== nextTopoSig;
+    this.spaceTopoSig.set(deviceId, nextTopoSig);
+    if (prev.devices[deviceId]?.online !== false && (!prev.spaces[deviceId] || topoChanged)) {
+      this.scheduleSpacesRefresh(deviceId, 500);
+    }
+  }
+
+  /**
+   * Agent changes reach the app as `agents` frames, and only the relay sends those. With the relay
+   * away the list froze on its last state: a terminal that had since started an agent stayed a
+   * shell, a closed one kept asking for the person. Hosts still on a direct link (this computer's
+   * loopback link needs no relay) are asked for their list instead until the relay is back.
+   */
+  private pollAgentsOverDirect(): void {
+    const relayUp = () => this.ws?.readyState === WebSocket.OPEN && this.welcomed;
+    if (this.closed || relayUp()) return;
+    for (const [to, link] of this.direct) {
+      if (!link.open || this.directAgentsBusy.has(to)) continue;
+      this.directAgentsBusy.add(to);
+      void link
+        .call("agents.list", { includeShells: true }, DIRECT_AGENTS_TIMEOUT_MS)
+        .then((res) => {
+          if (this.closed || relayUp() || this.direct.get(to) !== link) return;
+          const agents = agentsFromDirectList(to, res);
+          if (agents) this.applyHostAgents(to, agents);
+        })
+        .catch((e) => logger.debug("link.direct", `agents.list over direct link failed: ${(e as Error)?.message ?? String(e)}`))
+        .finally(() => this.directAgentsBusy.delete(to));
+    }
   }
 
   /** Dials (or keeps) this computer's own loopback link; needs no relay. */
@@ -1454,6 +1506,7 @@ class SocketClient {
     this.spaceTopoSig.clear();
     if (this.retryTimer) clearTimeout(this.retryTimer);
     if (this.tickTimer) clearInterval(this.tickTimer);
+    if (this.directAgentsTimer) clearInterval(this.directAgentsTimer);
     this.offWake();
     if (typeof window !== "undefined") {
       document.removeEventListener("visibilitychange", this.onVisible);

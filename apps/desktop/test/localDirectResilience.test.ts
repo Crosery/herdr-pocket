@@ -62,3 +62,33 @@ test("window-focus / wake pong grace: late timers and live frames never cause a 
   assert.match(src, /this\.ping\(WAKE_PONG_TIMEOUT_MS, `\$\{cause\}: no pong`, true\)/, "wake restarts a stale pre-sleep deadline");
   assert.match(src, /setTimeout\(\(\) => this\.tryLocalDirect\(\), 0\)/, "a dropped relay socket re-dials the loopback link");
 });
+
+test("with the relay away, agents keep updating from agents.list over the direct link, owned like relay frames", async () => {
+  const { agentsFromDirectList } = await import("../src/lib/relay.ts");
+  const host = "host-a";
+  const got = agentsFromDirectList(host, {
+    agents: [
+      // The host names another device and key: the link decides whose agents these are.
+      { key: "other/hc:t1", deviceId: "other", source: "hc", localId: "t1", harness: "claude-code", status: "working", isShell: false, sessionKey: "claude:s1" },
+      { key: "x", deviceId: "x", source: "hc", localId: "t2", harness: "zsh", status: "idle", isShell: true },
+      { source: "hc" },
+      null,
+    ],
+  });
+  assert.ok(got);
+  assert.deepEqual(
+    got.map((a) => [a.key, a.deviceId, a.harness, a.status, a.sessionKey ?? null]),
+    [
+      ["host-a/hc:t1", host, "claude-code", "working", "claude:s1"],
+      ["host-a/hc:t2", host, "zsh", "idle", null],
+    ],
+  );
+  assert.equal(agentsFromDirectList(host, null), null);
+  assert.equal(agentsFromDirectList(host, { agents: "nope" }), null);
+  assert.deepEqual(agentsFromDirectList(host, { agents: [] }), []);
+
+  const src = readFileSync(new URL("../src/lib/relay.ts", import.meta.url), "utf8");
+  assert.match(src, /setInterval\(\(\) => this\.pollAgentsOverDirect\(\), DIRECT_AGENTS_POLL_MS\)/, "the poll runs on its own timer");
+  assert.match(src, /link\s*\.call\("agents\.list", \{ includeShells: true \}/, "asks the host itself over the direct link");
+  assert.match(src, /case "agents":\s*this\.applyHostAgents\(f\.deviceId, f\.agents\);/, "relay frames and direct reads share one apply path");
+});

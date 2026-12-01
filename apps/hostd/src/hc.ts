@@ -1229,8 +1229,12 @@ export class HcAdapter extends EventEmitter {
     const restoredApp = metaApp && !SHELL_HARNESSES.has(metaApp.toLowerCase()) ? metaApp : undefined;
     if (restoredApp) harness = restoredApp;
     const name = t.name?.trim() || meta?.name?.trim() || undefined;
+    // Only a program that reports its state is an agent with a conversation; a command run from the
+    // shell changes the foreground too, and must not read as the terminal switching programs.
+    const programPid = t.status && typeof t.foreground?.pid === "number" ? t.foreground.pid : undefined;
     return {
       key: `${deviceId}/hc:${t.address}`,
+      ...(programPid !== undefined ? { programPid } : {}),
       deviceId,
       source: "hc",
       localId: t.address,

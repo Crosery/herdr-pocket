@@ -113,6 +113,12 @@ export interface Agent {
   isShell: boolean;
   /** Matching Uniflo session key, when found (enables the chat view). */
   sessionKey?: string;
+  /**
+   * Process id of the agent program in the terminal's foreground, when the host knows it (agents
+   * that report their state; not plain shells). A new id means the terminal runs another program:
+   * apps then show that program's conversation, never the previous one's (`isOtherProgram`).
+   */
+  programPid?: number;
   model?: string;
   /** Current thinking/reasoning effort inferred from the matched session, when known. */
   thinkingLevel?: string;
@@ -141,6 +147,26 @@ export interface Agent {
   /** Listening TCP ports started inside this agent's terminal process tree (Orca-style service discovery). */
   listeningPorts?: AgentListeningPort[];
   updatedAt: number;
+}
+
+/**
+ * What runs in an agent's terminal, as far as the chat view cares: `shell` at a shell prompt,
+ * `pid:<n>` for an agent program the host identified, null when unknown (older hosts, a command
+ * run from the shell). Compare two with `isOtherProgram`.
+ */
+export function agentProgram(a: Pick<Agent, "isShell" | "programPid">): string | null {
+  if (a.isShell) return "shell";
+  return typeof a.programPid === "number" && a.programPid > 0 ? `pid:${a.programPid}` : null;
+}
+
+/**
+ * True when the terminal now runs another program than before (agy quit and codex started, or
+ * the agent quit to the shell). The chat must then follow the terminal: the new program's
+ * conversation, or none yet, but not the old one. Unknown on either side is not a change, so a
+ * moment without information keeps what is shown.
+ */
+export function isOtherProgram(prev: string | null | undefined, next: string | null | undefined): boolean {
+  return Boolean(prev && next && prev !== next);
 }
 
 /** A space in the desktop herdr app on one computer. */
