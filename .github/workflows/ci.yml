@@ -164,7 +164,7 @@ jobs:
           cache-dependency-path: apps/desktop/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
-      - run: pnpm test
+      - run: node --import ./test/_loader.mjs --test --test-concurrency=1 "test/*.test.ts"
       - name: Bug regression tests (desktop)
         working-directory: .
         run: node --import ./apps/desktop/test/_loader.mjs --test tests/bugs/desktop-bugs.test.ts
