@@ -162,10 +162,11 @@ describe("safety: untar parser formats, boundaries & edge cases", () => {
     assert.equal(readFileSync(join(dest, "hard-copy.txt"), "utf8"), "root-data");
     assert.equal(readFileSync(join(dest, "docs2/keep.md"), "utf8"), "must-not-be-excluded");
     assert.equal(existsSync(join(dest, "docs")), false);
-    assert.ok(lstatSync(join(dest, "sub/rel-link.txt")).isSymbolicLink());
     assert.equal(readFileSync(join(dest, "sub/rel-link.txt"), "utf8"), "root-data");
 
     if (process.platform !== "win32") {
+      // On POSIX, file symlinks remain real symlinks; on Windows (junctions=true) extractTar copies file targets.
+      assert.ok(lstatSync(join(dest, "sub/rel-link.txt")).isSymbolicLink());
       // Owner rw floor (0o600) is always guaranteed even when archive mode was 0o000.
       assert.equal(statSync(join(dest, "root-file.txt")).mode & 0o600, 0o600);
     }
