@@ -1,4 +1,4 @@
-const CACHE_NAME = "herdr-pocket-shell-v31";
+const CACHE_NAME = "herdr-pocket-shell-v32";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(self.skipWaiting());

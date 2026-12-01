@@ -242,3 +242,47 @@ test("pickOwnCefTab returns the space's own tab, never a popup window the page o
   assert.equal(pickOwnCefTab([popup], "space-1"), null, "a lone popup is not the space's tab");
   assert.equal(pickOwnCefTab(tabs, "space-2")?.tabId, "other", "falls back to any own tab of the space");
 });
+
+test("shared CEF tab of an AI page is named after the page and filed under its browser space", async (t) => {
+  const { CdpBrowserPool } = await import("../src/portal/cdpBrowser.ts");
+  const created: Array<Record<string, unknown>> = [];
+  const tabs: Array<Record<string, unknown>> = [];
+  const server = createServer((req, res) => {
+    if (req.headers.authorization !== "Bearer tok") {
+      res.writeHead(401).end();
+      return;
+    }
+    if (req.method === "GET" && req.url === "/v1/tabs") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ tabs }));
+      return;
+    }
+    let body = "";
+    req.on("data", (d) => (body += d));
+    req.on("end", () => {
+      const parsed = JSON.parse(body) as Record<string, unknown>;
+      created.push(parsed);
+      const tab = { tabId: parsed.tabId, spaceId: parsed.spaceId, targetId: "T-1" };
+      tabs.push(tab);
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ tab }));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close());
+  const root = mkdtempSync(join(tmpdir(), "hp-cef-share-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const pool = new CdpBrowserPool(root);
+  const internals = pool as unknown as {
+    cefControl: { controlPort: number; token: string } | null;
+    ensureSharedCefTabTarget(portalId: string, url: string, ephemeral: boolean, ownerSpaceId?: string): Promise<{ tabId: string; targetId: string; reused: boolean } | null>;
+  };
+  internals.cefControl = { controlPort: (server.address() as AddressInfo).port, token: "tok" };
+
+  const first = await internals.ensureSharedCefTabTarget("ai-ai-7-p1", "https://example.com/", false, "ai-7");
+  assert.deepEqual(first, { tabId: "ai-ai-7-p1", targetId: "T-1", reused: false });
+  assert.equal(created[0]?.tabId, "ai-ai-7-p1");
+  assert.equal(created[0]?.spaceId, "ai-7");
+
+  const again = await internals.ensureSharedCefTabTarget("ai-ai-7-p1", "https://example.com/", false, "ai-7");
+  assert.equal(again?.reused, true, "the same page reuses its tab");
+  assert.equal(created.length, 1);
+});

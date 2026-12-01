@@ -32,7 +32,7 @@ import type {
   PortalInputAction,
   PortalItem,
 } from "@herdr-pocket/protocol";
-import { copyToClipboard } from "../lib/bridge";
+import { copyToClipboard, pickSpaceCefTab } from "../lib/bridge";
 import { createUserBrowserSpace } from "../lib/browserSpaces";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import {
@@ -136,6 +136,9 @@ export function AiBrowserTabPane({
   const resolvedPortalId = portalId || `ptl-aib-${spaceId}`;
   // Subscribe only to lightweight metadata — never to `framesById`, so high-FPS frames cause zero React re-renders.
   const portalItem = portalStore.use((s) => s.itemsById[resolvedPortalId]);
+  const livePageLabel = portalItem?.aiBrowserPageLabel;
+  const livePageLabelRef = useRef(livePageLabel);
+  livePageLabelRef.current = livePageLabel;
   const isDirectLink = liveStore.use((s) => Boolean(s.direct[hostId]));
   const directLinkKind = liveStore.use((s) => s.directMeta[hostId]?.linkKind ?? null);
   const isLocalHost = Boolean((localHostId && hostId === localHostId) || directLinkKind === "local");
@@ -187,9 +190,7 @@ export function AiBrowserTabPane({
       if (st.running) {
         const tabs = await native.cefTabList().catch(() => []);
         if (!alive) return;
-        // The space's own tab; popup windows a page opened share its spaceId but are not it.
-        const own = tabs.filter((t) => !t.openerTabId);
-        const existing = own.find((t) => t.tabId === spaceId) ?? own.find((t) => t.spaceId === spaceId) ?? null;
+        const existing = pickSpaceCefTab(tabs, spaceId, livePageLabelRef.current);
         if (existing) {
           setCefTab(existing);
           if (existing.url && existing.url !== "about:blank") {
@@ -354,6 +355,27 @@ export function AiBrowserTabPane({
 
   const cefReady = Boolean(isLocalHost && native.cefSupported() && cefStatus?.installed && cefStatus?.running);
   const cefNativeActive = Boolean(cefReady && cefStatus?.nativeSurfaceSupported && cefTab && !cefTab.windowed);
+
+  // Follow the CEF tab hostd shares with the agent: it can appear after this pane mounted, and the agent can
+  // switch the space to another page. Only the shown tab keeps a native surface.
+  useEffect(() => {
+    if (!cefReady || !portalItem) return;
+    let alive = true;
+    void native
+      .cefTabList()
+      .catch(() => [])
+      .then((tabs) => {
+        if (!alive) return;
+        const picked = pickSpaceCefTab(tabs, spaceId, livePageLabel);
+        if (!picked || picked.tabId === cefTabIdRef.current) return;
+        const prev = cefTabIdRef.current;
+        if (prev) void native.cefSurfaceDetach(prev).catch(() => {});
+        setCefTab(picked);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [cefReady, livePageLabel, Boolean(portalItem), spaceId]);
   const hasLiveSession = Boolean(cefTab || space?.pages.length || portalItem);
   const hasLiveSessionRef = useRef(hasLiveSession);
   hasLiveSessionRef.current = hasLiveSession;
@@ -1728,7 +1750,7 @@ export function AiBrowserTabPane({
                   </span>
                   <span className="aib-menu-label">独立 Chromium 窗口</span>
                 </button>
-              ) : isLocalHost && native.cefSupported() && cefStatus && !cefStatus.installed ? (
+              ) : isLocalHost && native.cefSupported() && cefStatus && (!cefStatus.installed || cefStatus.needsUpdate) ? (
                 <button
                   type="button"
                   role="menuitem"
@@ -1743,7 +1765,11 @@ export function AiBrowserTabPane({
                     <Download size={13} />
                   </span>
                   <span className="aib-menu-label">
-                    {cefInstalling || cefStatus.downloading ? "正在下载 CEF 158 内核…" : "下载 CEF 158 原生内核"}
+                    {cefInstalling || cefStatus.downloading
+                      ? "正在下载 CEF 158 内核…"
+                      : cefStatus.needsUpdate
+                        ? "更新 CEF 158 内核"
+                        : "下载 CEF 158 原生内核"}
                   </span>
                 </button>
               ) : null}

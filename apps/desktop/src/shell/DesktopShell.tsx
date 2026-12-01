@@ -46,6 +46,7 @@ import {
 } from "lucide-react";
 import type { Agent } from "@herdr-pocket/protocol";
 import { VendorIcon } from "../components/MascotAndVendor";
+import { AiBrowserPluginNotice } from "../components/AiBrowserPluginNotice";
 import { BrowserSpacesHub, pollBrowserHubHosts } from "../components/BrowserSpacesHub";
 import {
   SessionRecoveryModal,
@@ -61,7 +62,7 @@ import { openInteractiveTutorialReplay } from "../components/TutorialSandboxStag
 import { useClientConfig, clientConfigStore } from "../lib/config";
 import { overlayStore, useToast } from "../components/PocketUI";
 import { browserSpacesStore, installBrowserAiBridgeListeners } from "../lib/browserSpaces";
-import { portalStore, subscribeHostPortals } from "../lib/portalClient";
+import { subscribeHostPortals } from "../lib/portalClient";
 import { isH5Web, isTauri } from "../lib/bridge";
 import { refreshH5Bundle } from "../lib/pwa";
 import { logAction } from "../lib/log";
@@ -92,7 +93,6 @@ import {
   focusedLeafOfTab,
   focusPaneDirection,
   openAgentTab,
-  openAiBrowserTab,
   openNativeBrowserSpaceTab,
   openRecoveryModal,
   openSettingsFrame,
@@ -266,26 +266,8 @@ export function DesktopShell({
     };
   }, [onlineHostIdsKey]);
 
-  const seenAiBrowserSeqRef = useRef<Map<string, number>>(new Map());
-  useEffect(() => {
-    const checkPortals = () => {
-      const ps = portalStore.get();
-      for (const item of Object.values(ps.itemsById)) {
-        if (!item.aiBrowserSpaceId) continue;
-        const openSeq = ps.openSeqById[item.id] ?? 0;
-        const prevSeq = seenAiBrowserSeqRef.current.get(item.id) ?? -1;
-        if (openSeq > 0 && openSeq !== prevSeq) {
-          seenAiBrowserSeqRef.current.set(item.id, openSeq);
-          openAiBrowserTab(item.hostId, item.aiBrowserSpaceId, item.title || "AI 浏览器", {
-            portalId: item.id,
-            focus: true,
-          });
-        }
-      }
-    };
-    checkPortals();
-    return portalStore.subscribe(checkPortals);
-  }, []);
+  // AI browser spaces an agent opens run in the background: the topbar 浏览器 button counts them, and a space
+  // becomes a tab only when the user picks it in the Browser Hub (never auto-opened, never steals focus).
   useEffect(() => {
     const onTourCommand = (ev: Event) => {
       const cmd = (ev as CustomEvent<{ action?: string }>).detail?.action;
@@ -1443,6 +1425,7 @@ export function DesktopShell({
 
       <Palette mode={palette} onClose={() => setPalette(false)} items={items} />
       {browserHubOpen ? <BrowserSpacesHub /> : null}
+      <AiBrowserPluginNotice />
       <SessionRecoveryModal />
       <ModifierChordHud />
       <PocketDroplet />

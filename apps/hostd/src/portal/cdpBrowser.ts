@@ -1966,6 +1966,7 @@ export class CdpBrowserPool {
     portalId: string,
     url: string,
     ephemeral: boolean,
+    ownerSpaceId?: string,
   ): Promise<{ tabId: string; targetId: string; reused: boolean } | null> {
     if (!this.cefControl) return null;
     const { controlPort, token } = this.cefControl;
@@ -2001,7 +2002,8 @@ export class CdpBrowserPool {
           headers,
           body: JSON.stringify({
             tabId: spaceId,
-            spaceId,
+            // The browser space the page belongs to, so the desktop pane of that space finds this tab.
+            spaceId: ownerSpaceId || spaceId,
             url: url || "about:blank",
             width: VIEWPORT_W,
             height: VIEWPORT_H,
@@ -2034,7 +2036,7 @@ export class CdpBrowserPool {
   async open(
     portalId: string,
     url: string,
-    opts?: { browserContextId?: string },
+    opts?: { browserContextId?: string; spaceId?: string },
   ): Promise<{ url: string; title: string; targetId: string }> {
     const existing = this.get(portalId);
     if (existing) {
@@ -2058,6 +2060,7 @@ export class CdpBrowserPool {
         portalId,
         url,
         Boolean(opts?.browserContextId),
+        opts?.spaceId,
       );
       if (shared) {
         this.cefTabByPortal.set(portalId, { tabId: shared.tabId, ownedByHostd: !shared.reused });

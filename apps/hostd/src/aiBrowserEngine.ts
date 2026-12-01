@@ -1204,6 +1204,7 @@ export class AiBrowserEngine {
     const portalKey = `ai-${sp.id}-${label}`;
     const opened = await this.pool.open(portalKey, url, {
       ...(sp.browserContextId ? { browserContextId: sp.browserContextId } : {}),
+      spaceId: sp.id,
     });
     const sess = this.pool.get(portalKey);
     if (!sess) throw new Error("创建浏览器会话失败");

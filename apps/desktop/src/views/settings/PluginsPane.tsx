@@ -192,7 +192,12 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
       if (tab === "installed" && !installed) continue;
       list.push({ ...p, installed, enabled });
     }
-    if (!hasAiBrowser && cfg.plugins.aiBrowser && matchesQuery("ai-browser AI 浏览器 browser cdp")) {
+    // First-party plugin: listed even when the store catalog is unreachable, so it can always be (re)installed.
+    if (
+      !hasAiBrowser &&
+      (cfg.plugins.aiBrowser || (native.cefSupported() && tab !== "installed")) &&
+      matchesQuery("ai-browser AI 浏览器 browser cdp")
+    ) {
       list.unshift({
         id: "ai-browser",
         name: "AI Browser",
@@ -203,8 +208,8 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
         descriptionZh: "跨平台浏览器，支持操作流与接口抓包",
         tags: ["browser", "cdp"],
         platforms: ["desktop", "h5", "mobile"],
-        installed: true,
-        enabled: true,
+        installed: cfg.plugins.aiBrowser,
+        enabled: cfg.plugins.aiBrowser,
         source: "store",
       });
     }
@@ -228,14 +233,22 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
 
   const handleInstallPlugin = async (item: PluginMarketplaceItem) => {
     const target = item.updateAvailable ?? item.store;
-    if (!target) return;
+    const isAiBrowser = item.id === "ai-browser";
+    if (!target && !isAiBrowser) return;
     setBusyPlugin(item.id);
     try {
-      const pack = await installPluginFromStore(target.sourceId, target.entry);
-      if (item.id === "ai-browser") {
+      const pack = target ? await installPluginFromStore(target.sourceId, target.entry) : null;
+      const name = pack?.nameZh ?? item.nameZh;
+      if (isAiBrowser) {
         await syncAiBrowserState(true);
+        // Installing the AI browser also downloads (or updates) the engine it runs on.
+        if (native.cefSupported() && cefStatus && (!cefStatus.installed || cefStatus.needsUpdate) && !cefStatus.downloading) {
+          toast(`已安装「${name}」，正在下载内核`);
+          void handleInstallCefRuntime();
+          return;
+        }
       }
-      toast(`${item.installed ? "已更新" : "已安装"}「${pack.nameZh}」`);
+      toast(`${item.installed ? "已更新" : "已安装"}「${name}」`);
     } catch (e) {
       toast((e as Error).message, true);
     } finally {
@@ -482,11 +495,13 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                           ) : null}
                           {item.id === "ai-browser" && cefStatus ? (
                             <PocketBadge tone={cefStatus.running ? "mint" : cefStatus.installed ? "sky" : "neutral"}>
-                              {cefStatus.running
-                                ? "CEF 158 运行中"
-                                : cefStatus.installed
-                                  ? "CEF 158 就绪"
-                                  : "CEF 158"}
+                              {cefStatus.needsUpdate
+                                ? "内核需更新"
+                                : cefStatus.running
+                                  ? "CEF 158 运行中"
+                                  : cefStatus.installed
+                                    ? "CEF 158 就绪"
+                                    : "CEF 158"}
                             </PocketBadge>
                           ) : null}
                         </div>
@@ -533,7 +548,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                             >
                               取消下载
                             </PocketButton>
-                          ) : item.id === "ai-browser" && cefStatus && !cefStatus.installed ? (
+                          ) : item.id === "ai-browser" && cefStatus && (!cefStatus.installed || cefStatus.needsUpdate) ? (
                             <PocketButton
                               size="sm"
                               variant="soft"
@@ -541,7 +556,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                               onClick={() => void handleInstallCefRuntime()}
                             >
                               <Download size={13} />
-                              {cefBusy ? "下载中…" : "下载内核"}
+                              {cefBusy ? "下载中…" : cefStatus.needsUpdate ? "更新内核" : "下载内核"}
                             </PocketButton>
                           ) : item.id === "ai-browser" && cefStatus && !cefStatus.running ? (
                             <PocketButton

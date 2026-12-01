@@ -604,7 +604,7 @@ class FakeCdpBrowserPool {
   createdContexts: string[] = [];
   disposedContexts: string[] = [];
   closedPortalKeys: string[] = [];
-  openCalls: Array<{ portalId: string; url: string; browserContextId?: string }> = [];
+  openCalls: Array<{ portalId: string; url: string; browserContextId?: string; spaceId?: string }> = [];
   browserCdpCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
   createContextDelayMs = 0;
   createContextMode: "ok" | "undefined" | "throw" = "ok";
@@ -659,9 +659,9 @@ class FakeCdpBrowserPool {
   async open(
     portalId: string,
     url: string,
-    opts?: { browserContextId?: string },
+    opts?: { browserContextId?: string; spaceId?: string },
   ): Promise<{ url: string; title: string; targetId: string }> {
-    this.openCalls.push({ portalId, url, browserContextId: opts?.browserContextId });
+    this.openCalls.push({ portalId, url, browserContextId: opts?.browserContextId, spaceId: opts?.spaceId });
     const existing = this.get(portalId);
     if (existing) {
       await existing.navigateTo(url);
@@ -2071,4 +2071,17 @@ test("herdr-pocket browser --help / <sub> --help print usage instead of crashing
   assert.match(viaHelp, /--save-as/);
   const guide = execFileSync(process.execPath, [cli, "browser", "skill"], { encoding: "utf8" });
   assert.match(guide.trim(), /\[herdr-pocket:browser:skill\] end of guide$/);
+});
+
+test("pool.open learns which browser space a page belongs to, so the shared CEF tab is filed under that space", async () => {
+  const { pool, engine } = makeFakeEngine();
+  try {
+    const res = await engine.act({ op: "open", url: "https://example.com/", agentKey: "agent-a", explicitCreate: true, label: "Shared" });
+    assert.equal(res.ok, true);
+    const call = pool.openCalls.find((c) => c.portalId === `ai-${res.spaceId}-${res.page}`);
+    assert.ok(call, JSON.stringify(pool.openCalls));
+    assert.equal(call.spaceId, res.spaceId);
+  } finally {
+    engine.shutdown();
+  }
 });

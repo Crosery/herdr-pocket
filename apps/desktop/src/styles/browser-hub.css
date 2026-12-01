@@ -1160,6 +1160,13 @@
   flex: none;
 }
 
+/* Agents are running in the background but nothing waits on the user. */
+.bhub-nav-badge.is-running {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent-text) 30%, var(--line-pink));
+  color: var(--accent-text);
+}
+
 .bhub-tab-pin {
   color: var(--accent-text);
   opacity: 0.78;

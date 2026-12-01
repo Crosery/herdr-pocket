@@ -9,7 +9,7 @@ import { DiffTabView, GitPanel } from "../components/GitPanel";
 import { XiaoyangOrb, VendorIcon, mascotAssetPath, resolveCallMascotMood, resolveVendor } from "../components/MascotAndVendor";
 import { PortalTabPane } from "../components/PortalTabPane";
 import { AiBrowserTabPane } from "../components/AiBrowserTabPane";
-import { browserHubCacheStore, countBrowserHandoffFromKey, selectBrowserHandoffKey } from "../components/BrowserSpacesHub";
+import { browserHubCacheStore, countBrowserAgentSpacesFromKey, selectBrowserHandoffKey } from "../components/BrowserSpacesHub";
 import { countTrackedLostFromKey, restoreCacheStore, selectTrackedLostKey } from "../components/SessionRecoveryModal";
 import { PortalViewerModal } from "../components/PortalViewerModal";
 import { serverLabel } from "../components/Sidebar";
@@ -684,8 +684,8 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
   const portalItems = portalStore.use((s) => s.itemsById);
   const hubHandoffKey = browserHubCacheStore.use(selectBrowserHandoffKey);
   const restoreLostKey = restoreCacheStore.use(selectTrackedLostKey);
-  const browserHandoffCount = useMemo(
-    () => countBrowserHandoffFromKey(portalItems, hubHandoffKey),
+  const browserAgentSpaces = useMemo(
+    () => countBrowserAgentSpacesFromKey(portalItems, hubHandoffKey),
     [hubHandoffKey, portalItems],
   );
   const trackedLostCount = useMemo(() => {
@@ -1109,13 +1109,21 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
         >
           <Globe size={14} />
           <span>浏览器</span>
-          {browserHandoffCount > 0 ? (
+          {browserAgentSpaces.running > 0 ? (
             <span
-              className="bhub-nav-badge"
-              aria-label={`${browserHandoffCount} 个浏览器空间待处理`}
-              title="点击查看待处理的浏览器空间"
+              className={`bhub-nav-badge${browserAgentSpaces.handoff > 0 ? "" : " is-running"}`}
+              aria-label={
+                browserAgentSpaces.handoff > 0
+                  ? `${browserAgentSpaces.running} 个浏览器空间由 AI 运行，其中 ${browserAgentSpaces.handoff} 个待你处理`
+                  : `${browserAgentSpaces.running} 个浏览器空间由 AI 在后台运行`
+              }
+              title={
+                browserAgentSpaces.handoff > 0
+                  ? `${browserAgentSpaces.handoff} 个浏览器空间待你处理，点击查看`
+                  : "AI 正在后台使用浏览器，点击查看"
+              }
             >
-              {browserHandoffCount}
+              {browserAgentSpaces.running}
             </span>
           ) : null}
           <SpatialHint text={shortcutText("toggleBrowser")} corner="tr" />

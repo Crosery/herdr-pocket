@@ -36,6 +36,10 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 pub const CEF_ENGINE_VERSION: &str = "0.1.0";
+/// File in the install directory naming the engine version that was downloaded there.
+const ENGINE_VERSION_MARKER: &str = ".engine-version";
+/// Installs made before the marker existed are cef-v0.1.0, the first published engine.
+const UNMARKED_ENGINE_VERSION: &str = "0.1.0";
 pub const CEF_BRIDGE_FILENAME: &str = "cef-bridge.json";
 pub const EVENT_CEF_PROGRESS: &str = "cef://progress";
 const CEF_SHM_MAGIC: u32 = 0x4850_4346; // "HPCF"
@@ -208,6 +212,10 @@ pub struct CefRuntimeInstallStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub native_surface_supported: bool,
+    /// Engine version this desktop build needs.
+    pub required_engine_version: &'static str,
+    /// The downloaded engine is older than `required_engine_version` and must be downloaded again.
+    pub needs_update: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -263,6 +271,46 @@ fn cef_data_dir() -> PathBuf {
 
 fn install_root_dir() -> PathBuf {
     cef_data_dir().join("plugins").join("cef-browser")
+}
+
+/// Version of the engine downloaded into the install directory (`None` when nothing is installed there).
+fn installed_engine_version(root: &Path) -> Option<String> {
+    if !is_executable_file(&binary_inside_root(root)) {
+        return None;
+    }
+    let marked = fs::read_to_string(root.join(ENGINE_VERSION_MARKER))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Some(marked.unwrap_or_else(|| UNMARKED_ENGINE_VERSION.to_string()))
+}
+
+/// True when dotted version `a` is older than `b` (missing parts count as 0).
+fn version_older(a: &str, b: &str) -> bool {
+    let parse = |v: &str| -> Vec<u64> {
+        v.trim()
+            .trim_start_matches('v')
+            .split('.')
+            .map(|p| p.parse::<u64>().unwrap_or(0))
+            .collect()
+    };
+    let (pa, pb) = (parse(a), parse(b));
+    for i in 0..pa.len().max(pb.len()) {
+        let (x, y) = (
+            pa.get(i).copied().unwrap_or(0),
+            pb.get(i).copied().unwrap_or(0),
+        );
+        if x != y {
+            return x < y;
+        }
+    }
+    false
+}
+
+/// The downloaded engine is older than this build needs (dev engines are never flagged).
+fn installed_engine_outdated() -> bool {
+    installed_engine_version(&install_root_dir())
+        .is_some_and(|v| version_older(&v, CEF_ENGINE_VERSION))
 }
 
 fn bridge_file_path() -> Option<PathBuf> {
@@ -423,6 +471,12 @@ async fn current_status_inner() -> CefRuntimeInstallStatus {
         Some((p, src)) => (true, src, Some(p.display().to_string())),
         None => (false, "none", None),
     };
+    let downloaded_version = (source == "installed")
+        .then(|| installed_engine_version(&install_root_dir()))
+        .flatten();
+    let needs_update = downloaded_version
+        .as_deref()
+        .is_some_and(|v| version_older(v, CEF_ENGINE_VERSION));
 
     CefRuntimeInstallStatus {
         installed,
@@ -434,6 +488,7 @@ async fn current_status_inner() -> CefRuntimeInstallStatus {
             .as_ref()
             .map(|h| h.version.clone())
             .filter(|s| !s.is_empty())
+            .or_else(|| downloaded_version.clone())
             .or_else(|| installed.then(|| CEF_ENGINE_VERSION.to_string())),
         cef_version: health
             .as_ref()
@@ -453,6 +508,8 @@ async fn current_status_inner() -> CefRuntimeInstallStatus {
         stage: progress.stage,
         error: progress.error,
         native_surface_supported: cfg!(target_os = "macos"),
+        required_engine_version: CEF_ENGINE_VERSION,
+        needs_update,
     }
 }
 
@@ -2607,7 +2664,7 @@ pub async fn cef_engine_install(
     version: Option<String>,
     force: Option<bool>,
 ) -> Result<CefRuntimeInstallStatus, String> {
-    if force != Some(true) && discover_binary().is_some() {
+    if force != Some(true) && discover_binary().is_some() && !installed_engine_outdated() {
         let _ = ensure_running_bridge().await;
         return Ok(current_status_inner().await);
     }
@@ -2688,6 +2745,7 @@ pub async fn cef_engine_install(
         msg
     })?;
     let _ = fs::remove_dir_all(&tmp_dir);
+    let _ = fs::write(root.join(ENGINE_VERSION_MARKER), &ver);
 
     emit_progress(&app, true, 0.96, Some("启动 CEF 158 内核"), None);
     if let Err(e) = ensure_running_bridge().await {
@@ -2980,6 +3038,43 @@ mod tests {
             Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         );
         assert_eq!(parse_sha256_for_asset(sample, "missing.tar.gz"), None);
+    }
+
+    #[test]
+    fn engine_version_order() {
+        assert!(version_older("0.1.0", "0.1.1"));
+        assert!(version_older("0.1.9", "0.2"));
+        assert!(version_older("v0.1.0", "0.10.0"));
+        assert!(!version_older("0.1.0", "0.1.0"));
+        assert!(!version_older("0.2.0", "0.1.5"));
+    }
+
+    #[test]
+    fn installed_engine_version_reads_marker_and_defaults_unmarked_installs() {
+        let root = std::env::temp_dir().join(format!("hp-cef-ver-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(installed_engine_version(&root), None, "nothing installed");
+
+        let bin = binary_inside_root(&root);
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(
+            installed_engine_version(&root).as_deref(),
+            Some(UNMARKED_ENGINE_VERSION)
+        );
+
+        fs::write(root.join(ENGINE_VERSION_MARKER), "0.0.9\n").unwrap();
+        assert_eq!(installed_engine_version(&root).as_deref(), Some("0.0.9"));
+        assert!(
+            version_older("0.0.9", CEF_ENGINE_VERSION),
+            "an older marked engine needs a download"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

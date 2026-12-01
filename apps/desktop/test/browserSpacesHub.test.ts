@@ -34,7 +34,7 @@ const React = await import("react");
 const { renderToStaticMarkup } = await import("react-dom/server");
 const { liveStore } = await import("../src/lib/store.ts");
 const { ToastProvider } = await import("../src/components/PocketUI.tsx");
-const { BrowserSpacesHub, browserHubCacheStore, countBrowserHandoffSpaces } = await import(
+const { BrowserSpacesHub, browserHubCacheStore, countBrowserAgentSpacesFromKey, countBrowserHandoffSpaces } = await import(
   "../src/components/BrowserSpacesHub.tsx"
 );
 const {
@@ -574,4 +574,50 @@ test("BrowserSpacesHub renders delete button and live preview screenshot for nat
   assert.equal(shellStore.get().tabs.length, 1);
   closeBrowserSpaceTabs({ kind: "native", browserSpaceId: "default" });
   assert.equal(shellStore.get().tabs.length, 0);
+});
+
+test("browser button counts spaces agents run in the background; handoffs are the subset waiting on the user", () => {
+  const item = (space: string, ownership: "user" | "agentWorking" | "agentHandoff") => ({
+    id: `ptl-aib-${space}`,
+    hostId: "host-a",
+    kind: "browser" as const,
+    title: space,
+    canInteract: true,
+    createdAt: 1,
+    updatedAt: 2,
+    aiBrowserSpaceId: space,
+    aiBrowserOwnership: ownership,
+  });
+  const live = {
+    "ptl-aib-ai-1": item("ai-1", "agentWorking"),
+    "ptl-aib-ai-2": item("ai-2", "agentHandoff"),
+    "ptl-aib-ai-3": item("ai-3", "user"),
+  };
+  assert.deepEqual(countBrowserAgentSpacesFromKey(live, ""), { running: 2, handoff: 1 });
+  // A cached handoff the live portal already resolved to "user" no longer counts.
+  assert.deepEqual(countBrowserAgentSpacesFromKey(live, "host-a:ai-3"), { running: 2, handoff: 1 });
+  assert.deepEqual(countBrowserAgentSpacesFromKey({}, "host-b:ai-9"), { running: 1, handoff: 1 });
+  assert.deepEqual(countBrowserAgentSpacesFromKey({}, ""), { running: 0, handoff: 0 });
+});
+
+test("an AI browser space becomes a tab only when the user picks it, never when an agent opens it", () => {
+  const shell = readFileSync(fileURLToPath(new URL("../src/shell/DesktopShell.tsx", import.meta.url)), "utf8");
+  assert.equal(shell.includes("openAiBrowserTab("), false, "DesktopShell must not auto-open AI browser tabs");
+});
+
+test("pickSpaceCefTab finds the CEF tab hostd shares for the space's active page", async () => {
+  const { pickSpaceCefTab } = await import("../src/lib/bridge.ts");
+  const tabs = [
+    { tabId: "ai-ai-2-p1", spaceId: "ai-2" },
+    { tabId: "ai-ai-2-p2", spaceId: "ai-2" },
+    { tabId: "ai-ai-2-p2-popup-1", spaceId: "ai-2", openerTabId: "ai-ai-2-p2" },
+    { tabId: "ai-1", spaceId: "ai-1" },
+  ];
+  assert.equal(pickSpaceCefTab(tabs, "ai-2", "p2")?.tabId, "ai-ai-2-p2");
+  assert.equal(pickSpaceCefTab(tabs, "ai-2")?.tabId, "ai-ai-2-p1");
+  assert.equal(pickSpaceCefTab(tabs, "ai-1", "p1")?.tabId, "ai-1", "a tab the desktop opened is named after the space");
+  // Tabs from hostd v0.2.72 carry the page key as their spaceId.
+  assert.equal(pickSpaceCefTab([{ tabId: "ai-ai-5-p1", spaceId: "ai-ai-5-p1" }], "ai-5", "p1")?.tabId, "ai-ai-5-p1");
+  assert.equal(pickSpaceCefTab([{ tabId: "ai-ai-5-p1-popup", spaceId: "ai-5", openerTabId: "ai-ai-5-p1" }], "ai-5"), null);
+  assert.equal(pickSpaceCefTab(tabs, "ai-9"), null);
 });

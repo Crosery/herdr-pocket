@@ -85,6 +85,18 @@ export function countBrowserHandoffFromKey(
   portalItems: Record<string, PortalItem>,
   hubHandoffKey: string,
 ): number {
+  return countBrowserAgentSpacesFromKey(portalItems, hubHandoffKey).handoff;
+}
+
+/**
+ * Topbar badge numbers: `running` counts AI browser spaces an agent is driving or waiting on the user for;
+ * `handoff` is the subset waiting on the user. Live portal items carry each space's current ownership; cached
+ * Hub polls only add handoffs (a cached "working" may be stale once the agent finishes while the Hub is closed).
+ */
+export function countBrowserAgentSpacesFromKey(
+  portalItems: Record<string, PortalItem>,
+  hubHandoffKey: string,
+): { running: number; handoff: number } {
   const resolvedOwnership = new Map<string, BrowserSpaceOwnership>();
   if (hubHandoffKey) {
     for (const k of hubHandoffKey.split("\u0001")) {
@@ -95,11 +107,13 @@ export function countBrowserHandoffFromKey(
     if (!item.aiBrowserSpaceId || !item.aiBrowserOwnership) continue;
     resolvedOwnership.set(`${item.hostId}:${item.aiBrowserSpaceId}`, item.aiBrowserOwnership);
   }
-  let count = 0;
+  let running = 0;
+  let handoff = 0;
   for (const own of resolvedOwnership.values()) {
-    if (own === "agentHandoff") count += 1;
+    if (own === "agentHandoff") handoff += 1;
+    if (own === "agentHandoff" || own === "agentWorking") running += 1;
   }
-  return count;
+  return { running, handoff };
 }
 
 /** Counts unique AI Browser spaces currently in `agentHandoff` across live portals and cached Hub polls. */

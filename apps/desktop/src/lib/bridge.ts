@@ -1556,6 +1556,10 @@ export interface CefRuntimeInstallStatus {
   stage?: string;
   error?: string;
   nativeSurfaceSupported: boolean;
+  /** Engine version this desktop build needs. */
+  requiredEngineVersion?: string;
+  /** The downloaded engine is older than this build needs; downloading again updates it. */
+  needsUpdate?: boolean;
 }
 
 export interface CefProgressEvent {
@@ -1583,6 +1587,27 @@ export interface CefTabSummary {
   frameSeq: number;
   /** Set on popup windows a page opened with `window.open`; they belong to that tab. */
   openerTabId?: string;
+}
+
+/**
+ * The CEF tab a browser space's pane should show. hostd names the tab of each AI page `ai-<spaceId>-<page>`;
+ * a tab the desktop opened itself is named after the space. Popup windows (`openerTabId`) are never the space's tab.
+ */
+export function pickSpaceCefTab<T extends Pick<CefTabSummary, "tabId" | "spaceId" | "openerTabId">>(
+  tabs: T[],
+  spaceId: string,
+  activePage?: string,
+): T | null {
+  const own = tabs.filter((t) => !t.openerTabId);
+  const pagePrefix = `ai-${spaceId}-`;
+  return (
+    (activePage ? own.find((t) => t.tabId === `${pagePrefix}${activePage}`) : undefined) ??
+    own.find((t) => t.tabId === spaceId) ??
+    own.find((t) => t.spaceId === spaceId) ??
+    // hostd before v0.2.73 also wrote the page key into the tab's spaceId.
+    own.find((t) => t.tabId.startsWith(pagePrefix)) ??
+    null
+  );
 }
 
 /** A page dialog (`alert` / `confirm` / `prompt` / leave-page) waiting for an answer. */
