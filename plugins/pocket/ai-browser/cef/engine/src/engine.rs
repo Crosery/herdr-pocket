@@ -1583,6 +1583,12 @@ fn zh_menu_label(command_id: i32) -> Option<&'static str> {
 }
 
 /// Print and view-source need a window of their own, which an off-screen tab does not have.
+/// The platform cursor handle CEF passes to `on_cursor_change` (cef-rs has no alias on macOS).
+#[cfg(target_os = "macos")]
+type NativeCursor = *mut u8;
+#[cfg(not(target_os = "macos"))]
+type NativeCursor = CursorHandle;
+
 const MENU_ID_FORWARD: i32 = 101;
 const MENU_ID_RELOAD: i32 = 102;
 const MENU_ID_PRINT: i32 = 131;
@@ -2230,7 +2236,7 @@ wrap_display_handler! {
         fn on_cursor_change(
             &self,
             _browser: Option<&mut Browser>,
-            _cursor: *mut u8,
+            _cursor: NativeCursor,
             type_: CursorType,
             _custom_cursor_info: Option<&CursorInfo>,
         ) -> ::std::os::raw::c_int {
@@ -2360,7 +2366,18 @@ wrap_life_span_handler! {
                             // The opener is off-screen: the popup gets a native window of its own.
                             info.windowless_rendering_enabled = 0;
                             info.runtime_style = RuntimeStyle::ALLOY;
-                            info.parent_view = std::ptr::null_mut();
+                            #[cfg(target_os = "macos")]
+                            {
+                                info.parent_view = std::ptr::null_mut();
+                            }
+                            #[cfg(windows)]
+                            {
+                                info.parent_window = cef::sys::HWND(std::ptr::null_mut());
+                            }
+                            #[cfg(all(unix, not(target_os = "macos")))]
+                            {
+                                info.parent_window = 0;
+                            }
                             let f = popup_features;
                             let pick = |set: i32, v: i32, fallback: i32| if set != 0 && v > 0 { v } else { fallback };
                             info.bounds = Rect {

@@ -31,7 +31,7 @@ jobs:
       matrix:
         include:
           - platform: macos-arm64
-            os: macos-14
+            os: macos-latest
             ext: tar.gz
           - platform: macos-x64
             os: macos-15-intel
