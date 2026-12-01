@@ -1,5 +1,6 @@
 import { Platform } from "react-native";
-import { pairDevice, normalizeServer, revokeDevice, stopLink, RelayError } from "./relay";
+import { pairDevice, normalizeServer, revokeDevice, startLink, stopLink, RelayError } from "./relay";
+import { pairingMustRestartLink } from "./linkRestart";
 import { clearToken, loadToken, saveToken } from "./auth";
 import { isMockServer } from "./mock";
 import { useSettings } from "./store";
@@ -41,6 +42,8 @@ export async function completePairing(serverInput: string, code: string, name: s
   if (!code.trim()) throw new RelayError("bad_request", "配对码不能为空");
   const previous = await currentRegistration();
   const res = await pairDevice(server, code, name.trim() || defaultDeviceName(), Platform.OS, previous?.server === server ? previous.token : undefined);
+  const { server: linkedServer, deviceId: linkedDevice } = useSettings.getState();
+  const restart = pairingMustRestartLink({ server: linkedServer, deviceId: linkedDevice }, { server, deviceId: res.device.id });
   // Close the old socket first, so revoking the old registration is not read as "授权失效".
   stopLink();
   await saveToken(res.token);
@@ -50,6 +53,8 @@ export async function completePairing(serverInput: string, code: string, name: s
     deviceName: res.device.name,
     ...(isMockServer(server) ? {} : { lastServer: server }),
   });
+  // Same server and device id: useRelayLink sees no change, so open the new token's link here.
+  if (restart) startLink(server, isMockServer(server) ? "mock-token" : res.token);
   if (previous && previous.deviceId !== res.device.id) void forget(previous);
 }
 

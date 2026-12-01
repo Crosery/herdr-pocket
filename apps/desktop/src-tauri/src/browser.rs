@@ -39,6 +39,9 @@ pub(crate) const DATA_STORE_ID: [u8; 16] = [
 ];
 /// Written when browsing data should go but no panel is open to clear it; done when the next one opens.
 const CLEAR_PENDING: &str = "browser-clear-pending";
+/// The User-Agent the panels' HTTP cache was filled under.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const CACHE_UA: &str = "browser-cache-ua";
 const REFUSED: &str = "内置浏览器只能打开 http 和 https 网页";
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -290,6 +293,93 @@ fn pending_marker(app: &AppHandle) -> Option<PathBuf> {
         .map(|d| d.join(CLEAR_PENDING))
 }
 
+/// WebKit follows a cached redirect with the request it stored, User-Agent included: a redirect cached
+/// under another UA (builds before v0.2.5 sent WebKit's bare one) keeps sending it after a restart, and
+/// sites that sniff it on the redirect target answer "浏览器版本过低".
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn cache_ua_stale(recorded: Option<&str>) -> bool {
+    recorded.map(str::trim) != Some(modern_chrome_user_agent())
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn cache_ua_marker(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_local_data_dir()
+        .ok()
+        .map(|d| d.join(CACHE_UA))
+}
+
+fn record_cache_ua(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    if let Some(p) = cache_ua_marker(app) {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(p, modern_chrome_user_agent());
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
+}
+
+/// The persistent store's HTTP cache was filled under another UA (macOS 11–13 panels are incognito).
+fn http_cache_needs_reset(app: &AppHandle) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if macos_major() < 14 {
+            return false;
+        }
+        let recorded = cache_ua_marker(app).and_then(|p| std::fs::read_to_string(p).ok());
+        cache_ua_stale(recorded.as_deref())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        false
+    }
+}
+
+/// Drops the HTTP disk and memory cache (cookies and logins stay), then loads `target`.
+fn reset_http_cache_then_load(app: &AppHandle, w: &Webview, target: Url) {
+    #[cfg(target_os = "macos")]
+    {
+        let next = (app.clone(), w.clone(), target.clone());
+        let res = w.with_webview(move |platform| {
+            use objc2_foundation::{NSDate, NSSet};
+            // SAFETY: wry's WKWebView, on the main thread (with_webview runs there).
+            let wk = unsafe { &*(platform.inner() as *const objc2_web_kit::WKWebView) };
+            let store = unsafe { wk.configuration().websiteDataStore() };
+            let types = NSSet::from_slice(&[
+                unsafe { objc2_web_kit::WKWebsiteDataTypeDiskCache },
+                unsafe { objc2_web_kit::WKWebsiteDataTypeMemoryCache },
+            ]);
+            let pending = std::cell::Cell::new(Some(next));
+            let done = block2::RcBlock::new(move || {
+                if let Some((app, w, target)) = pending.take() {
+                    record_cache_ua(&app);
+                    logging::info(
+                        "browser",
+                        "http cache reset for the user agent",
+                        Value::Null,
+                    );
+                    let _ = w.navigate(target);
+                }
+            });
+            unsafe {
+                store.removeDataOfTypes_modifiedSince_completionHandler(
+                    &types,
+                    &NSDate::distantPast(),
+                    &done,
+                )
+            };
+        });
+        if res.is_ok() {
+            return;
+        }
+    }
+    let _ = app;
+    let _ = w.navigate(target);
+}
+
 fn unique_download_path(dir: &Path, name: &str) -> PathBuf {
     let clean: String = name
         .chars()
@@ -480,7 +570,8 @@ fn open(app: &AppHandle, id: &str, url: &str, rect: Rect) -> Result<(), String> 
         .get_window("main")
         .ok_or_else(|| "找不到主窗口".to_string())?;
     let clear_first = pending_marker(app).is_some_and(|p| p.exists());
-    let first_url = if clear_first {
+    let reset_cache = !clear_first && http_cache_needs_reset(app);
+    let first_url = if clear_first || reset_cache {
         Url::parse("about:blank").expect("valid url")
     } else {
         target.clone()
@@ -497,7 +588,10 @@ fn open(app: &AppHandle, id: &str, url: &str, rect: Rect) -> Result<(), String> 
             let _ = std::fs::remove_file(p);
         }
         logging::info("browser", "pending browsing data cleared", Value::Null);
+        record_cache_ua(app);
         let _ = w.navigate(target.clone());
+    } else if reset_cache {
+        reset_http_cache_then_load(app, &w, target.clone());
     }
     logging::info(
         "browser",
@@ -920,6 +1014,20 @@ mod tests {
             "https://www.baidu.com/s?wd=rust+%E5%BC%82%E6%AD%A5"
         );
         assert!(normalize_input("  ", "bing").is_none());
+    }
+
+    #[test]
+    fn http_cache_follows_the_user_agent() {
+        // No record: the cache may hold redirects stored under WebKit's bare UA.
+        assert!(cache_ua_stale(None));
+        assert!(cache_ua_stale(Some(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"
+        )));
+        assert!(!cache_ua_stale(Some(modern_chrome_user_agent())));
+        assert!(!cache_ua_stale(Some(&format!(
+            "{}\n",
+            modern_chrome_user_agent()
+        ))));
     }
 
     #[test]

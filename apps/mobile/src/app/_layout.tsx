@@ -32,7 +32,8 @@ const queryClient = new QueryClient({
 function useRelayLink() {
   const hydrated = useSettings((s) => s.hydrated);
   const server = useSettings((s) => s.server);
-  // Re-pairing on the same server issues a new token: the device id changes, so the link must restart.
+  // A pairing that changes the device id restarts the link here; one that keeps it (the relay reuses a
+  // re-paired phone's identity) restarts it in completePairing.
   const deviceId = useSettings((s) => s.deviceId);
   useEffect(() => {
     if (!hydrated) return;
