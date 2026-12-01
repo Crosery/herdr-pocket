@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { ChevronLeft, Cookie, Search, ShieldCheck } from "lucide-react";
 import { PocketButton, PocketCheckbox, PocketInput, PocketModal, useToast } from "./PocketUI";
+import { importCookies as importCookiesViaBridge } from "../lib/bridge";
 import { native, type CookieImportResult, type CookieSource } from "../lib/native";
 import { useClientConfig } from "../lib/config";
 import { logger } from "../lib/log";
@@ -16,7 +17,11 @@ export interface CookieCdpTarget {
 
 /** One sentence per import warning, each saying what to do next. */
 export function describeImport(r: CookieImportResult, from: string): { summary: string; notes: string[] } {
-  const summary = `已从 ${from} 导入 ${r.imported} 个 Cookie（${r.domains.length} 个站点）${r.skipped ? `，跳过 ${r.skipped} 个` : ""}。`;
+  const siteCount =
+    typeof r.domainCount === "number" && Number.isFinite(r.domainCount)
+      ? r.domainCount
+      : r.domains.filter((d) => d !== "*").length;
+  const summary = `已从 ${from} 导入 ${r.imported} 个 Cookie（${siteCount} 个站点）${r.skipped ? `，跳过 ${r.skipped} 个` : ""}。`;
   const notes = r.warnings.map((w) => {
     switch (w.code) {
       case "app_bound":
@@ -63,11 +68,12 @@ export function CookieImportDialog({
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [filter, setFilter] = useState("");
   const [includeSession, setIncludeSession] = useState(true);
-  const [confirmAll, setConfirmAll] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busySourceId, setBusySourceId] = useState<string | null>(null);
   const [result, setResult] = useState<{ summary: string; notes: string[] } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [storeKind, setStoreKind] = useState<"persistent" | "session" | null>(null);
+
+  const busy = busySourceId !== null;
 
   useEffect(() => {
     if (!open) return;
@@ -75,7 +81,7 @@ export function CookieImportDialog({
     setDomains(null);
     setResult(null);
     setError(null);
-    setConfirmAll(false);
+    setBusySourceId(null);
     if (!supported) return;
     void native.listCookieSources().then(setSources, () => setSources([]));
     void native.browserStoreKind().then(setStoreKind, () => setStoreKind(null));
@@ -94,13 +100,12 @@ export function CookieImportDialog({
     };
   }, [open, supported]);
 
-  const choose = (s: CookieSource) => {
+  const openDomainPicker = (s: CookieSource) => {
     setSource(s);
     setDomains(null);
     setResult(null);
     setError(null);
     setFilter("");
-    setConfirmAll(false);
     // Host names only: nothing is decrypted yet, so no Keychain prompt here.
     void native.listCookieDomains(s.id).then(
       (list) => {
@@ -165,11 +170,67 @@ export function CookieImportDialog({
     return res;
   };
 
+  const fullImport = async (s: CookieSource) => {
+    setBusySourceId(s.id);
+    setError(null);
+    setResult(null);
+    try {
+      const r = await deliverCookies(s, ["*"], includeSession);
+      const d = describeImport(r, s.label);
+      setResult(d);
+      toast(d.summary);
+      const sites = r.domainCount ?? r.domains.filter((x) => x !== "*").length;
+      logger.info("cookie", `full imported ${r.imported}, skipped ${r.skipped}, sites ${sites} from ${s.browser}${cdpTarget ? " (cdp)" : ""}`);
+    } catch (e) {
+      const msg = (e as Error).message;
+      setError(msg);
+      logger.warn("cookie", `full import from ${s.browser} failed: ${msg}`);
+    } finally {
+      setBusySourceId(null);
+    }
+  };
+
+  const importJsonFile = async () => {
+    setBusySourceId("__file__");
+    setError(null);
+    setResult(null);
+    try {
+      const r = await importCookiesViaBridge({
+        file: true,
+        includeSession,
+        ...(cdpTarget ? { spaceId: cdpTarget.spaceId, useCefDirect: cdpTarget.useCefDirect } : {}),
+      });
+      if (cdpTarget && r.imported > 0) {
+        if (!cdpTarget.useCefDirect) {
+          void rpcCall(
+            cdpTarget.hostId,
+            "browser.act",
+            { op: "reload", actor: "user", spaceId: cdpTarget.spaceId },
+            10_000,
+          ).catch(() => {});
+        }
+        cdpTarget.onImported?.(r.imported, "Cookie 文件");
+      }
+      const d = describeImport(r, "JSON 文件");
+      setResult(d);
+      toast(d.summary);
+      logger.info("cookie", `file imported ${r.imported}, skipped ${r.skipped}, sites ${r.domainCount ?? 0}`);
+    } catch (e) {
+      const msg = (e as Error).message;
+      if (!/取消/.test(msg)) {
+        setError(msg);
+        logger.warn("cookie", `file cookie import failed: ${msg}`);
+      }
+    } finally {
+      setBusySourceId(null);
+    }
+  };
+
   const run = async (all: boolean) => {
     if (!source) return;
-    const list = all ? (cdpTarget ? ["*"] : (domains ?? []).map((d) => d.domain)) : [...picked];
+    const list = all ? ["*"] : [...picked];
     if (!list.length) return;
-    setBusy(true);
+    setBusySourceId(source.id);
     setError(null);
     setResult(null);
     try {
@@ -177,38 +238,19 @@ export function CookieImportDialog({
       const d = describeImport(r, source.label);
       setResult(d);
       toast(d.summary);
-      logger.info("cookie", `imported ${r.imported}, skipped ${r.skipped}, sites ${r.domains.length} from ${source.browser}${cdpTarget ? " (cdp)" : ""}`);
+      const sites = r.domainCount ?? r.domains.filter((x) => x !== "*").length;
+      logger.info("cookie", `imported ${r.imported}, skipped ${r.skipped}, sites ${sites} from ${source.browser}${cdpTarget ? " (cdp)" : ""}`);
     } catch (e) {
       const msg = (e as Error).message;
       setError(msg);
       logger.warn("cookie", `import from ${source.browser} failed: ${msg}`);
     } finally {
-      setBusy(false);
-      setConfirmAll(false);
-    }
-  };
-
-  const quickImportHost = async (s: CookieSource) => {
-    if (!currentHost) return;
-    setBusy(true);
-    setError(null);
-    setResult(null);
-    try {
-      const r = await deliverCookies(s, [bare(currentHost)], true);
-      const d = describeImport(r, s.label);
-      setResult(d);
-      toast(d.summary);
-      logger.info("cookie", `quick imported ${r.imported}, skipped ${r.skipped} for ${currentHost} from ${s.browser}${cdpTarget ? " (cdp)" : ""}`);
-    } catch (e) {
-      const msg = (e as Error).message;
-      setError(msg);
-      logger.warn("cookie", `quick import from ${s.browser} failed: ${msg}`);
-    } finally {
-      setBusy(false);
+      setBusySourceId(null);
     }
   };
 
   const total = domains?.length ?? 0;
+  const firstImportable = sources?.find((s) => s.importable) ?? null;
 
   return (
     <PocketModal
@@ -217,8 +259,8 @@ export function CookieImportDialog({
       title={cdpTarget ? "导入本机浏览器登录态" : "导入浏览器数据"}
       subtitle={
         cdpTarget
-          ? "将本机 Chrome / Edge / Arc 等浏览器的网站 Cookie 注入当前 AI 浏览器空间"
-          : "把其他浏览器里某些网站的登录带进内置浏览器"
+          ? "一键全量导入本机 Chrome / Edge / Arc / Firefox / Safari 等浏览器的全部网站 Cookie"
+          : "一键全量导入本机其他浏览器里的全部网站登录态到内置浏览器"
       }
       width={540}
     >
@@ -237,25 +279,32 @@ export function CookieImportDialog({
           sources === null ? (
             <div className="muted">正在查找这台电脑上的浏览器…</div>
           ) : sources.length === 0 ? (
-            <div className="muted">没找到可以导入的浏览器（支持 Chrome、Edge、Brave、Arc、Chromium、Vivaldi）。直接在内置浏览器里登录也可以。</div>
+            <div className="stack" style={{ gap: 8 }}>
+              <div className="muted">没找到本机已安装的浏览器配置（支持 Chrome、Edge、Brave、Arc、Chromium、Vivaldi、Firefox、Safari 等），可从 JSON 文件导入或直接在内置浏览器里登录。</div>
+              <div className="row" style={{ justifyContent: "flex-end" }}>
+                <PocketButton size="sm" variant="soft" disabled={busy} onClick={() => void importJsonFile()}>
+                  {busySourceId === "__file__" ? "导入中…" : "从 JSON 文件导入"}
+                </PocketButton>
+              </div>
+            </div>
           ) : (
             <div className="stack" style={{ gap: 8 }}>
-              {currentHost ? (
+              {currentHost && firstImportable ? (
                 <div className="inline-alert soft" style={{ justifyContent: "space-between", alignItems: "center", gap: 10 }}>
-                  <span>当前打开 <strong>{currentHost}</strong>，可直接一键带入登录态：</span>
-                  {sources.find((s) => s.importable) ? (
-                    <PocketButton
-                      size="sm"
-                      variant="primary"
-                      disabled={busy}
-                      onClick={() => void quickImportHost(sources.find((s) => s.importable)!)}
-                    >
-                      {busy ? "导入中…" : `从 ${sources.find((s) => s.importable)!.label} 一键导入`}
-                    </PocketButton>
-                  ) : null}
+                  <span style={{ minWidth: 0 }}>
+                    当前打开 <strong>{currentHost}</strong>，可一键全量导入全部网站登录态：
+                  </span>
+                  <PocketButton
+                    size="sm"
+                    variant="primary"
+                    disabled={busy}
+                    onClick={() => void fullImport(firstImportable)}
+                  >
+                    {busySourceId === firstImportable.id ? "全量导入中…" : `从 ${firstImportable.label} 全量导入`}
+                  </PocketButton>
                 </div>
               ) : null}
-              <div className="faint">第 1 步：选一个浏览器</div>
+              <div className="faint">选择浏览器配置，一键全量导入所有网站 Cookie</div>
               {sources.map((s) => (
                 <div key={s.id} className="choice-card">
                   <Cookie size={16} />
@@ -266,9 +315,24 @@ export function CookieImportDialog({
                     {s.note ? <div className="faint">{s.note}</div> : null}
                   </div>
                   {s.importable ? (
-                    <PocketButton size="sm" variant="soft" onClick={() => choose(s)}>
-                      选网站
-                    </PocketButton>
+                    <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                      <PocketButton
+                        size="sm"
+                        variant="primary"
+                        disabled={busy}
+                        onClick={() => void fullImport(s)}
+                      >
+                        {busySourceId === s.id ? "导入中…" : "全量导入"}
+                      </PocketButton>
+                      <PocketButton
+                        size="sm"
+                        variant="ghost"
+                        disabled={busy}
+                        onClick={() => openDomainPicker(s)}
+                      >
+                        按站点筛选
+                      </PocketButton>
+                    </div>
                   ) : s.settings === "fullDiskAccess" ? (
                     <PocketButton
                       size="sm"
@@ -282,15 +346,35 @@ export function CookieImportDialog({
                   ) : null}
                 </div>
               ))}
+              <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <div
+                  role="button"
+                  tabIndex={0}
+                  className="cookie-domain plain"
+                  onClick={() => setIncludeSession((v) => !v)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setIncludeSession((v) => !v);
+                    }
+                  }}
+                >
+                  <PocketCheckbox checked={includeSession} onCheckedChange={setIncludeSession} ariaLabel="也导入会话 Cookie" />
+                  <span>也导入会话 Cookie（关掉浏览器就失效的那种）</span>
+                </div>
+                <PocketButton size="sm" variant="ghost" disabled={busy} onClick={() => void importJsonFile()}>
+                  {busySourceId === "__file__" ? "导入中…" : "JSON 文件…"}
+                </PocketButton>
+              </div>
             </div>
           )
         ) : (
           <div className="stack" style={{ gap: 10 }}>
             <button className="back-link" onClick={() => setSource(null)}>
               <ChevronLeft size={16} />
-              <span>换个浏览器（现在：{source.label}）</span>
+              <span>返回浏览器列表（现在：{source.label}）</span>
             </button>
-            <div className="faint">第 2 步：选要带过来的网站{currentHost ? `，已帮你选好正在打开的 ${currentHost}` : ""}</div>
+            <div className="faint">按站点筛选导入（也可直接全量导入全部网站）{currentHost ? `，已预选当前打开的 ${currentHost}` : ""}</div>
             {domains === null ? (
               <div className="muted">正在读取网站列表…</div>
             ) : total === 0 ? (
@@ -341,26 +425,14 @@ export function CookieImportDialog({
                   <PocketCheckbox checked={includeSession} onCheckedChange={setIncludeSession} ariaLabel="也导入会话 Cookie" />
                   <span>也导入会话 Cookie（关掉浏览器就失效的那种）</span>
                 </div>
-                {confirmAll ? (
-                  <div className="inline-alert">
-                    <span className="grow">要把 {total} 个网站的登录全部带进内置浏览器吗？以后可以在“性能与资源”里清除。</span>
-                    <PocketButton size="sm" variant="primary" disabled={busy} onClick={() => void run(true)}>
-                      {busy ? "导入中…" : "全部导入"}
-                    </PocketButton>
-                    <PocketButton size="sm" variant="ghost" onClick={() => setConfirmAll(false)}>
-                      取消
-                    </PocketButton>
-                  </div>
-                ) : (
-                  <div className="row wrap" style={{ gap: 8, justifyContent: "flex-end" }}>
-                    <PocketButton size="sm" variant="ghost" disabled={busy} onClick={() => setConfirmAll(true)}>
-                      全部网站…
-                    </PocketButton>
-                    <PocketButton size="sm" variant="primary" disabled={busy || picked.size === 0} onClick={() => void run(false)}>
-                      {busy ? "导入中…" : picked.size ? `导入 ${picked.size} 个网站` : "先勾选网站"}
-                    </PocketButton>
-                  </div>
-                )}
+                <div className="row wrap" style={{ gap: 8, justifyContent: "flex-end" }}>
+                  <PocketButton size="sm" variant="soft" disabled={busy || picked.size === 0} onClick={() => void run(false)}>
+                    {busy ? "导入中…" : picked.size ? `仅导入已选 ${picked.size} 个站点` : "先勾选站点"}
+                  </PocketButton>
+                  <PocketButton size="sm" variant="primary" disabled={busy} onClick={() => void run(true)}>
+                    {busy ? "导入中…" : `全量导入全部 ${total} 个站点`}
+                  </PocketButton>
+                </div>
               </>
             )}
           </div>

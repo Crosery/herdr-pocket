@@ -1766,31 +1766,33 @@ export function cefSurfaceDetach(tabId: string): Promise<void> {
 
 export async function importCookiesToCef(req: CookieImportRequest): Promise<CookieImportResult> {
   const { browser, profile } = splitSource(req.sourceId);
-  const domains = (req.domains ?? []).map((d) => d.trim()).filter(Boolean);
-  if (!domains.length) throw new Error("请先选择至少一个网站");
+  const normalized = (req.domains ?? []).map((d) => d.trim()).filter(Boolean);
+  const domains = normalized.length > 0 ? normalized : ["*"];
   const r = await call<RawImportResult>("cef_cookies_import", {
     browser,
     profile,
     domains,
     includeSession: req.includeSession ?? true,
   });
-  const warnings: CookieImportResult["warnings"] = [];
-  if (r.appBound) warnings.push({ code: "app_bound", count: r.appBound });
-  if (r.session) warnings.push({ code: "session", count: r.session });
-  if (r.expired) warnings.push({ code: "expired", count: r.expired });
-  if (r.failed) warnings.push({ code: "other", count: r.failed });
-  return {
-    imported: r.imported,
-    skipped: r.expired + r.session + r.appBound + r.failed,
-    domains,
-    warnings,
-    note: r.note,
-  };
+  return toCookieImportResult(r, domains);
 }
 
 // Cookie import from installed browsers --------------------------------------------
 
-export type CookieBrowser = "chrome" | "edge" | "brave" | "arc" | "chromium" | "vivaldi" | "safari";
+export type CookieBrowser =
+  | "chrome"
+  | "edge"
+  | "brave"
+  | "arc"
+  | "chromium"
+  | "vivaldi"
+  | "chrome-canary"
+  | "comet"
+  | "helium"
+  | "dia"
+  | "tabbit"
+  | "firefox"
+  | "safari";
 
 export interface CookieSource {
   /** `<browser>:<profile folder>`, what listCookieDomains / importCookies take. */
@@ -1821,8 +1823,9 @@ export async function listCookieSources(): Promise<CookieSource[]> {
   const raw = await call<RawCookieSource[]>("cookie_sources").catch(() => [] as RawCookieSource[]);
   const out: CookieSource[] = [];
   for (const s of raw) {
+    const needsFda = s.id === "safari" && !s.importable ? "fullDiskAccess" : undefined;
     if (!s.profiles.length) {
-      out.push({ id: `${s.id}:`, browser: s.id, label: s.name, profile: "", importable: s.importable, note: s.note, settings: s.id === "safari" ? "fullDiskAccess" : undefined });
+      out.push({ id: `${s.id}:`, browser: s.id, label: s.name, profile: "", importable: s.importable, note: s.note, settings: needsFda });
       continue;
     }
     for (const p of s.profiles) {
@@ -1833,6 +1836,7 @@ export async function listCookieSources(): Promise<CookieSource[]> {
         profile: p.name,
         importable: s.importable,
         note: s.note,
+        ...(needsFda ? { settings: needsFda } : {}),
       });
     }
   }
@@ -1845,7 +1849,7 @@ function splitSource(sourceId: string): { browser: string; profile: string } {
   return { browser: sourceId.slice(0, at), profile: sourceId.slice(at + 1) };
 }
 
-/** Sites with cookies in that profile, most cookies first (at most 1000). Counts only, no values. */
+/** Sites with cookies in that profile, most cookies first. Counts only, no values. */
 export async function listCookieDomains(sourceId: string): Promise<Array<{ domain: string; count: number }>> {
   const { browser, profile } = splitSource(sourceId);
   return call("cookie_domains", { browser, profile });
@@ -1853,10 +1857,22 @@ export async function listCookieDomains(sourceId: string): Promise<Array<{ domai
 
 export interface CookieImportRequest {
   sourceId: string;
-  /** Sites to bring over (a host such as `github.com` also takes its subdomains). `["*"]`: every site. */
+  /** Sites to bring over (a host such as `github.com` also takes its subdomains). Defaults to `["*"]` (every site). */
   domains?: string[];
-  /** Also session cookies (no expiry). Default false. */
+  /** Also session cookies (no expiry). Default true. */
   includeSession?: boolean;
+}
+
+export interface CookieFileImportRequest {
+  file: true;
+  /** Optional explicit JSON file path; when omitted the native file dialog opens. */
+  path?: string;
+  /** Also session cookies (no expiry). Default true. */
+  includeSession?: boolean;
+  /** Optional local AI Chromium space ID to target. */
+  spaceId?: string;
+  /** Optional CEF CookieManager direct injection flag. */
+  useCefDirect?: boolean;
 }
 
 export interface CookieImportResult {
@@ -1864,6 +1880,8 @@ export interface CookieImportResult {
   /** Expired, session (unless asked for), app-bound and undecryptable ones. */
   skipped: number;
   domains: string[];
+  /** Actual distinct site count imported (accurate even for wildcard `["*"]` full imports). */
+  domainCount?: number;
   warnings: Array<{ code: "app_bound" | "session" | "expired" | "other"; count: number }>;
   /** Chinese summary from the importer, when there is something to say. */
   note?: string;
@@ -1879,40 +1897,51 @@ interface RawImportResult {
   note?: string;
 }
 
-/**
- * Copies cookies for `domains` from an installed browser into the built-in browser (a panel
- * must be open). Without `domains`, the sites open in the built-in browser's tabs.
- * macOS asks once for the browser's Keychain item; Windows needs the browser quit.
- */
-export async function importCookies(req: CookieImportRequest | { file: true }): Promise<CookieImportResult> {
-  if ("file" in req) throw new Error("暂不支持从文件导入 Cookie");
-  const { browser, profile } = splitSource(req.sourceId);
-  let domains = (req.domains ?? []).map((d) => d.trim()).filter(Boolean);
-  if (!domains.length) {
-    const panels = await call<Array<{ id: string; url: string }>>("browser_list").catch(() => []);
-    domains = [
-      ...new Set(
-        panels
-          .map((p) => {
-            try {
-              const u = new URL(p.url);
-              return u.protocol === "http:" || u.protocol === "https:" ? u.hostname : "";
-            } catch {
-              return "";
-            }
-          })
-          .filter(Boolean),
-      ),
-    ];
-  }
-  if (!domains.length) throw new Error("先在内置浏览器里打开要登录的网站，或选择要导入的网站");
-  const r = await call<RawImportResult>("cookie_import", { browser, profile, domains, includeSession: req.includeSession ?? false });
+function toCookieImportResult(r: RawImportResult, requestedDomains: string[]): CookieImportResult {
   const warnings: CookieImportResult["warnings"] = [];
   if (r.appBound) warnings.push({ code: "app_bound", count: r.appBound });
   if (r.session) warnings.push({ code: "session", count: r.session });
   if (r.expired) warnings.push({ code: "expired", count: r.expired });
   if (r.failed) warnings.push({ code: "other", count: r.failed });
-  return { imported: r.imported, skipped: r.expired + r.session + r.appBound + r.failed, domains, warnings, note: r.note };
+  const domainCount =
+    typeof r.domains === "number" && Number.isFinite(r.domains) && r.domains >= 0
+      ? r.domains
+      : requestedDomains.filter((d) => d !== "*").length;
+  return {
+    imported: r.imported,
+    skipped: r.expired + r.session + r.appBound + r.failed,
+    domains: requestedDomains,
+    domainCount,
+    warnings,
+    note: r.note,
+  };
+}
+
+/**
+ * Copies cookies from an installed browser (or a JSON cookie file) into the built-in browser.
+ * Defaults to a full multi-domain import (`["*"]`, `includeSession: true`) without requiring an open tab.
+ * macOS asks once for the browser's Keychain item; Windows needs the browser quit.
+ */
+export async function importCookies(req: CookieImportRequest | CookieFileImportRequest): Promise<CookieImportResult> {
+  if ("file" in req) {
+    const r = await call<RawImportResult>("cookie_import_file", {
+      path: req.path,
+      includeSession: req.includeSession ?? true,
+      spaceId: req.spaceId,
+      useCefDirect: req.useCefDirect,
+    });
+    return toCookieImportResult(r, ["*"]);
+  }
+  const { browser, profile } = splitSource(req.sourceId);
+  const normalized = (req.domains ?? []).map((d) => d.trim()).filter(Boolean);
+  const domains = normalized.length > 0 ? normalized : ["*"];
+  const r = await call<RawImportResult>("cookie_import", {
+    browser,
+    profile,
+    domains,
+    includeSession: req.includeSession ?? true,
+  });
+  return toCookieImportResult(r, domains);
 }
 
 export interface CdpCookieInjectRequest extends CookieImportRequest {
@@ -1928,8 +1957,8 @@ export async function injectCookiesToLocalCdpSpace(
   req: CdpCookieInjectRequest,
 ): Promise<CookieImportResult> {
   const { browser, profile } = splitSource(req.sourceId);
-  const domains = (req.domains ?? []).map((d) => d.trim()).filter(Boolean);
-  if (!domains.length) throw new Error("请先选择至少一个网站");
+  const normalized = (req.domains ?? []).map((d) => d.trim()).filter(Boolean);
+  const domains = normalized.length > 0 ? normalized : ["*"];
   if (!req.spaceId?.trim()) throw new Error("缺少目标浏览器空间 ID");
   const r = await call<RawImportResult>("cookie_inject_cdp", {
     browser,
@@ -1939,18 +1968,7 @@ export async function injectCookiesToLocalCdpSpace(
     spaceId: req.spaceId.trim(),
     sourceLabel: req.sourceLabel?.trim() || undefined,
   });
-  const warnings: CookieImportResult["warnings"] = [];
-  if (r.appBound) warnings.push({ code: "app_bound", count: r.appBound });
-  if (r.session) warnings.push({ code: "session", count: r.session });
-  if (r.expired) warnings.push({ code: "expired", count: r.expired });
-  if (r.failed) warnings.push({ code: "other", count: r.failed });
-  return {
-    imported: r.imported,
-    skipped: r.expired + r.session + r.appBound + r.failed,
-    domains,
-    warnings,
-    note: r.note,
-  };
+  return toCookieImportResult(r, domains);
 }
 
 // Xiaoyang wake hotkey & live call HUD ---------------------------------------------------------------

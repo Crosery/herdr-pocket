@@ -1220,58 +1220,186 @@ export class CdpSession {
       httpOnly?: boolean;
       sameSite?: "Strict" | "Lax" | "None";
       expires?: number;
+      partitionKey?: {
+        topLevelSite: string;
+        hasCrossSiteAncestor?: boolean;
+      };
     }>,
-  ): Promise<{ applied: number; rejected: number }> {
-    if (!cookies.length) return { applied: 0, rejected: 0 };
-    let applied = 0;
+  ): Promise<{ applied: number; rejected: number; domains: number }> {
+    if (!cookies.length) return { applied: 0, rejected: 0, domains: 0 };
+
+    type PreparedCookie = {
+      payload: Record<string, unknown>;
+      baseDomain: string;
+    };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const prepared: PreparedCookie[] = [];
     let rejected = 0;
-    const CHUNK = 200;
-    const setOne = async (cookie: (typeof cookies)[number]): Promise<boolean> => {
-      try {
-        await this.cdp(
-          "Storage.setCookies",
-          {
-            cookies: [cookie],
-            ...(this.browserContextId ? { browserContextId: this.browserContextId } : {}),
-          },
-          5_000,
-        );
-        return true;
-      } catch {
-        try {
-          const res = await this.cdp("Network.setCookie", cookie as Record<string, unknown>, 5_000);
-          return res?.success !== false;
-        } catch {
-          return false;
+
+    for (const raw of cookies) {
+      if (!raw || typeof raw.name !== "string" || !raw.name.trim() || typeof raw.value !== "string") {
+        rejected += 1;
+        continue;
+      }
+      const name = raw.name;
+      const value = raw.value;
+
+      // Handle expiration:
+      // - `expires === 0` (e.g. WebKit/Chromium session sentinel) or omitted -> session cookie (omit `expires`).
+      // - `expires > 0 && expires <= nowSec` -> already expired; skip without counting as applied.
+      let expires: number | undefined;
+      if (typeof raw.expires === "number" && Number.isFinite(raw.expires)) {
+        if (raw.expires > 0) {
+          if (raw.expires <= nowSec) {
+            continue;
+          }
+          expires = raw.expires;
         }
       }
-    };
-    for (let i = 0; i < cookies.length; i += CHUNK) {
-      const slice = cookies.slice(i, i + CHUNK);
-      try {
-        await this.cdp(
-          "Storage.setCookies",
-          {
-            cookies: slice,
-            ...(this.browserContextId ? { browserContextId: this.browserContextId } : {}),
-          },
-          15_000,
-        );
-        applied += slice.length;
-      } catch {
+
+      const rawDomain = typeof raw.domain === "string" ? raw.domain.trim() : "";
+      const rawUrl = typeof raw.url === "string" ? raw.url.trim() : "";
+      if (!rawDomain && !rawUrl) {
+        rejected += 1;
+        continue;
+      }
+
+      let bareHost = "";
+      let parsedUrl: URL | null = null;
+      if (rawUrl) {
         try {
-          await this.cdp("Network.setCookies", { cookies: slice }, 15_000);
-          applied += slice.length;
+          parsedUrl = new URL(rawUrl);
         } catch {
-          // One invalid cookie makes CDP reject the whole batch — retry individually so valid cookies succeed.
-          for (const c of slice) {
-            if (await setOne(c)) applied += 1;
-            else rejected += 1;
+          if (!rawDomain) {
+            rejected += 1;
+            continue;
           }
         }
       }
+      if (rawDomain) {
+        bareHost = rawDomain.replace(/^\.+/, "").toLowerCase();
+      } else if (parsedUrl) {
+        bareHost = parsedUrl.hostname.toLowerCase();
+      }
+      if (!bareHost) {
+        rejected += 1;
+        continue;
+      }
+
+      const isHostPrefix = name.startsWith("__Host-");
+      const isSecurePrefix = name.startsWith("__Secure-");
+      const secure = isHostPrefix || isSecurePrefix ? true : Boolean(raw.secure);
+      const httpOnly = Boolean(raw.httpOnly);
+      const rawPath = typeof raw.path === "string" && raw.path.length > 0 ? raw.path : "/";
+      const path = isHostPrefix ? "/" : rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+
+      // Chromium rejects `SameSite=None` without `Secure`; omit `sameSite` in that case.
+      let sameSite: "Strict" | "Lax" | "None" | undefined;
+      if (raw.sameSite === "Strict" || raw.sameSite === "Lax") {
+        sameSite = raw.sameSite;
+      } else if (raw.sameSite === "None" && secure) {
+        sameSite = "None";
+      }
+
+      const payload: Record<string, unknown> = {
+        name,
+        value,
+        path,
+        secure,
+        httpOnly,
+      };
+
+      if (isHostPrefix) {
+        // RFC 6265bis `__Host-`: host-only (`url`, no `domain`), `secure: true`, `path: "/"`.
+        const urlHost = parsedUrl?.host || bareHost;
+        payload.url = `https://${urlHost}/`;
+      } else if (rawDomain) {
+        payload.domain = rawDomain;
+      } else if (parsedUrl) {
+        if (secure && parsedUrl.protocol === "http:") {
+          parsedUrl.protocol = "https:";
+        }
+        payload.url = parsedUrl.toString();
+      }
+
+      if (sameSite) {
+        payload.sameSite = sameSite;
+      }
+      if (expires !== undefined) {
+        payload.expires = expires;
+      }
+      if (
+        raw.partitionKey &&
+        typeof raw.partitionKey.topLevelSite === "string" &&
+        raw.partitionKey.topLevelSite.trim()
+      ) {
+        payload.partitionKey = {
+          topLevelSite: raw.partitionKey.topLevelSite.trim(),
+          hasCrossSiteAncestor: Boolean(raw.partitionKey.hasCrossSiteAncestor),
+        };
+      }
+
+      prepared.push({ payload, baseDomain: bareHost });
     }
-    return { applied, rejected };
+
+    if (!prepared.length) {
+      return { applied: 0, rejected, domains: 0 };
+    }
+
+    let applied = 0;
+    const appliedDomains = new Set<string>();
+    const CHUNK = 200;
+    const ctxParams = this.browserContextId ? { browserContextId: this.browserContextId } : {};
+
+    const applyBatch = async (slice: PreparedCookie[]): Promise<void> => {
+      if (!slice.length) return;
+      try {
+        await this.cdp(
+          "Storage.setCookies",
+          {
+            cookies: slice.map((item) => item.payload),
+            ...ctxParams,
+          },
+          slice.length > 1 ? 15_000 : 5_000,
+        );
+        applied += slice.length;
+        for (const item of slice) {
+          appliedDomains.add(item.baseDomain);
+        }
+        return;
+      } catch (err) {
+        // Never fall back to `Network.setCookies`: it ignores `browserContextId` (breaking space isolation)
+        // and silently drops invalid entries while returning `{}` (corrupting applied/rejected counts).
+        if (slice.length > 1) {
+          const mid = Math.ceil(slice.length / 2);
+          await applyBatch(slice.slice(0, mid));
+          await applyBatch(slice.slice(mid));
+          return;
+        }
+        // Single cookie failed `Storage.setCookies`: only try `Network.setCookie` if there is no
+        // isolated `browserContextId` AND the target reported `Storage.setCookies` itself unsupported.
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!this.browserContextId && /wasn't found|not found|unsupported/i.test(msg)) {
+          try {
+            const res = await this.cdp("Network.setCookie", slice[0]!.payload, 5_000);
+            if (res?.success === true) {
+              applied += 1;
+              appliedDomains.add(slice[0]!.baseDomain);
+              return;
+            }
+          } catch {
+            // fall through to rejected
+          }
+        }
+        rejected += 1;
+      }
+    };
+
+    for (let i = 0; i < prepared.length; i += CHUNK) {
+      await applyBatch(prepared.slice(i, i + CHUNK));
+    }
+    return { applied, rejected, domains: appliedDomains.size };
   }
 
   async refreshNavState(): Promise<void> {

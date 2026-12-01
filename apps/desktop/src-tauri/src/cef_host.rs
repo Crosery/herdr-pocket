@@ -2935,22 +2935,10 @@ pub async fn cef_surface_detach(app: AppHandle, tab_id: String) -> Result<(), St
     mac_surface::detach(&app, tab_id).await
 }
 
-/// Decrypts cookies strictly inside Rust (`crate::cookies`) and pushes them directly
-/// into `herdr-pocket-cef`'s native `CookieManager` over authenticated loopback HTTP.
-#[tauri::command]
-pub async fn cef_cookies_import(
-    browser: String,
-    profile: String,
-    domains: Vec<String>,
-    include_session: Option<bool>,
+pub(crate) async fn import_cdp_payloads_to_cef(
+    plain_cookies: Vec<cookies::CdpCookiePayload>,
+    mut result: cookies::ImportResult,
 ) -> Result<cookies::ImportResult, String> {
-    let include_session = include_session.unwrap_or(true);
-    let (plain_cookies, mut result) = tauri::async_runtime::spawn_blocking(move || {
-        cookies::build_cdp_cookies_for_injection(&browser, &profile, domains, include_session)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
     if plain_cookies.is_empty() {
         return Ok(result);
     }
@@ -2958,6 +2946,7 @@ pub async fn cef_cookies_import(
     let cef_cookies: Vec<Value> = plain_cookies
         .into_iter()
         .filter_map(|c| {
+            let host_only = c.domain.is_none();
             let domain = c.domain.or_else(|| {
                 c.url
                     .as_deref()
@@ -2970,16 +2959,24 @@ pub async fn cef_cookies_import(
                 Some("Strict") => "strict",
                 _ => "unspecified",
             };
-            Some(json!({
+            let mut obj = json!({
                 "name": c.name,
                 "value": c.value,
                 "domain": domain,
+                "hostOnly": host_only,
                 "path": c.path,
                 "secure": c.secure,
                 "httpOnly": c.http_only,
                 "sameSite": same_site,
                 "expires": c.expires,
-            }))
+            });
+            if let Some(u) = c.url {
+                obj["url"] = json!(u);
+            }
+            if let Some(pk) = c.partition_key {
+                obj["partitionKey"] = json!(pk);
+            }
+            Some(obj)
         })
         .collect();
 
@@ -2990,11 +2987,44 @@ pub async fn cef_cookies_import(
         #[serde(default)]
         rejected: usize,
     }
-    let reply: Reply =
-        cef_post_json("/v1/cookies/import", &json!({ "cookies": cef_cookies })).await?;
-    result.imported = reply.imported;
-    result.failed += reply.rejected;
+    const CEF_COOKIE_BATCH_SIZE: usize = 300;
+    const CEF_COOKIE_BATCH_MAX_BYTES: usize = 512 * 1024;
+    let mut total_imported = 0usize;
+    let mut total_rejected = 0usize;
+    for batch in cookies::build_cookie_batches(
+        &cef_cookies,
+        CEF_COOKIE_BATCH_SIZE,
+        CEF_COOKIE_BATCH_MAX_BYTES,
+    ) {
+        let reply: Reply =
+            cef_post_json("/v1/cookies/import", &json!({ "cookies": batch })).await?;
+        total_imported += reply.imported;
+        total_rejected += reply.rejected;
+    }
+    result.imported = total_imported;
+    result.failed += total_rejected;
     Ok(result)
+}
+
+/// Decrypts cookies strictly inside Rust (`crate::cookies`) and pushes them directly
+/// into `herdr-pocket-cef`'s native `CookieManager` over authenticated loopback HTTP
+/// in bounded batches so full multi-domain jars transfer cleanly.
+#[tauri::command]
+pub async fn cef_cookies_import(
+    browser: String,
+    profile: String,
+    domains: Vec<String>,
+    include_session: Option<bool>,
+) -> Result<cookies::ImportResult, String> {
+    let include_session = include_session.unwrap_or(true);
+    let (plain_cookies, result) = tauri::async_runtime::spawn_blocking(move || {
+        cookies::build_cdp_cookies_for_injection(&browser, &profile, domains, include_session)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    // Push chunked cookie batches over loopback `/v1/cookies/import` so large jars stay well under CEF limits.
+    import_cdp_payloads_to_cef(plain_cookies, result).await
 }
 
 fn encode_base64(input: &[u8]) -> String {

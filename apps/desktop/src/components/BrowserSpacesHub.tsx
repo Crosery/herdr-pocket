@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
+  Clock,
   Columns2,
   Laptop,
   Plus,
@@ -19,6 +20,7 @@ import {
   useBrowserSpaces,
   type BrowserSpace,
 } from "../lib/browserSpaces";
+import { normalizeBrowserAddress } from "../lib/browserUx";
 import { setConfig, useClientConfig } from "../lib/config";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { native, type CookieSource } from "../lib/native";
@@ -32,6 +34,13 @@ import {
   openNativeBrowserSpaceTab,
   shellStore,
 } from "../shell/shellStore";
+import {
+  BrowserHistoryPopover,
+  clearSharedBrowserHistory,
+  removeSharedBrowserHistory,
+  sharedBrowserHistoryStore,
+  undoRemoveSharedBrowserHistory,
+} from "./BrowserHistoryPopover";
 import {
   PocketButton,
   PocketCheckbox,
@@ -270,11 +279,9 @@ function isHubSpaceDeleted(hostId: string, spaceId: string): boolean {
 }
 
 function normalizeUrlInput(raw: string, fallback: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return fallback || "about:blank";
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return trimmed;
-  if (trimmed.includes(".") && !trimmed.includes(" ")) return `https://${trimmed}`;
-  return `https://www.bing.com/search?q=${encodeURIComponent(trimmed)}`;
+  const normalized = normalizeBrowserAddress(raw, "bing");
+  if (normalized) return normalized.url;
+  return fallback || "about:blank";
 }
 
 function inferSourceTag(entry: HubSpaceEntry): { label: string; title: string; isEphemeral: boolean } {
@@ -490,7 +497,10 @@ export function BrowserSpacesHub({
   const [enablingEngine, setEnablingEngine] = useState(false);
   const [closingKey, setClosingKey] = useState<string | null>(null);
 
-  // Create new space modal & close confirmation modal state
+  // Create new space modal, history popover & close confirmation modal state
+  const historyState = sharedBrowserHistoryStore.use((s) => s);
+  const [historyPos, setHistoryPos] = useState<{ left: number; top: number } | null>(null);
+  const historyBtnRef = useRef<HTMLButtonElement | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [closeConfirmTarget, setCloseConfirmTarget] = useState<HubSpaceEntry | null>(null);
   const [createName, setCreateName] = useState("");
@@ -510,7 +520,7 @@ export function BrowserSpacesHub({
   );
 
   const subModalOpenRef = useRef(false);
-  subModalOpenRef.current = createOpen || closeConfirmTarget !== null;
+  subModalOpenRef.current = createOpen || closeConfirmTarget !== null || historyPos !== null;
 
   const onlineHosts = useMemo(
     () =>
@@ -1065,6 +1075,30 @@ export function BrowserSpacesHub({
             </button>
           ) : null}
 
+          <button
+            ref={historyBtnRef}
+            type="button"
+            className={`pk-icon-btn sm bhub-toolbar-icon${historyPos ? " active" : ""}`}
+            title="浏览历史"
+            aria-label="浏览历史"
+            aria-expanded={historyPos !== null}
+            onClick={() => {
+              if (historyPos) {
+                setHistoryPos(null);
+                return;
+              }
+              const r = historyBtnRef.current?.getBoundingClientRect();
+              const popW = 360;
+              const left = r
+                ? Math.max(10, Math.min(window.innerWidth - popW - 10, r.right - popW))
+                : Math.max(10, window.innerWidth - popW - 14);
+              const top = r ? Math.min(window.innerHeight - 480, r.bottom + 6) : 56;
+              setHistoryPos({ left, top });
+            }}
+          >
+            <Clock size={14} />
+          </button>
+
           <PocketIconButton
             size="sm"
             className="bhub-toolbar-icon"
@@ -1363,6 +1397,24 @@ export function BrowserSpacesHub({
           </PocketButton>
         </div>
       </PocketModal>
+      <BrowserHistoryPopover
+        open={historyPos !== null}
+        anchorPos={historyPos}
+        historyState={historyState}
+        onNavigate={(url) => {
+          setHistoryPos(null);
+          const created = createUserBrowserSpace(shortHostFromUrl(url), url);
+          openNativeBrowserSpaceTab(created.id, url, created.name, {
+            webId: created.activeTabId,
+            spaceKey: selectedSpace,
+          });
+          closeBrowserHub();
+        }}
+        onRemoveEntry={removeSharedBrowserHistory}
+        onUndoRemove={undoRemoveSharedBrowserHistory}
+        onClearRange={clearSharedBrowserHistory}
+        onClose={() => setHistoryPos(null)}
+      />
     </div>
   );
 

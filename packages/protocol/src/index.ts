@@ -1253,6 +1253,10 @@ export interface RpcMethods {
         httpOnly?: boolean;
         sameSite?: "Strict" | "Lax" | "None";
         expires?: number;
+        partitionKey?: {
+          topLevelSite: string;
+          hasCrossSiteAncestor?: boolean;
+        };
       }>;
       x?: number;
       y?: number;
@@ -1313,6 +1317,9 @@ export interface RpcMethods {
       doctor?: Record<string, unknown>;
       cursor?: BrowserCursorOverlay;
       ambiguousCandidates?: Array<{ ref?: string; role: string; label: string; selectorHint?: string }>;
+      applied?: number;
+      rejected?: number;
+      domains?: number;
       code?: string;
       note?: string;
     };

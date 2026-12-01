@@ -10,7 +10,7 @@ import type {
   RpcResult,
 } from "@herdr-pocket/protocol";
 import { readClientConfig } from "@herdr-pocket/update";
-import { AiBrowserEngine } from "./aiBrowserEngine.ts";
+import { AiBrowserEngine, scrubCookieValuesFromText } from "./aiBrowserEngine.ts";
 import { CONFIG_DIR } from "./config.ts";
 import { CdpBrowserPool, findChromiumBinary } from "./portal/cdpBrowser.ts";
 
@@ -159,14 +159,21 @@ function normalizeBridgeSpaces(raw: unknown, includePreviews = false): BrowserSp
     }));
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+const DEFAULT_JSON_BODY_MAX_BYTES = 4 * 1024 * 1024;
+const LOCAL_COOKIE_IMPORT_MAX_BYTES = 32 * 1024 * 1024;
+
+async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes = DEFAULT_JSON_BODY_MAX_BYTES,
+): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.byteLength;
-    if (total > 4 * 1024 * 1024) {
-      throw new BrowserPluginError("bad_request", "请求体过大（上限 4 MB）");
+    if (total > maxBytes) {
+      const limitMb = Math.max(1, Math.round(maxBytes / (1024 * 1024)));
+      throw new BrowserPluginError("bad_request", `请求体过大（上限 ${limitMb} MB）`);
     }
     chunks.push(buf);
   }
@@ -253,7 +260,7 @@ export async function startResidentBrowserBridge(
           sendJson(res, 403, { code: "unsupported", error: DISABLED_MSG });
           return;
         }
-        const body = (await readJsonBody(req)) as unknown as {
+        const body = (await readJsonBody(req, LOCAL_COOKIE_IMPORT_MAX_BYTES)) as unknown as {
           spaceId?: string;
           cookies?: RpcMethods["browser.act"]["params"]["cookies"];
           sourceLabel?: string;
@@ -262,16 +269,35 @@ export async function startResidentBrowserBridge(
           sendJson(res, 400, { code: "bad_request", error: "缺少 spaceId 或 cookies" });
           return;
         }
-        const out = await engine.act({
-          op: "import_cookies",
-          actor: "user",
-          spaceId: body.spaceId,
-          cookies: body.cookies,
-          ...(typeof body.sourceLabel === "string" && body.sourceLabel.trim()
-            ? { sourceLabel: body.sourceLabel.trim() }
-            : {}),
-        });
-        sendJson(res, 200, out);
+        try {
+          const out = await engine.act({
+            op: "import_cookies",
+            actor: "user",
+            spaceId: body.spaceId,
+            cookies: body.cookies,
+            ...(typeof body.sourceLabel === "string" && body.sourceLabel.trim()
+              ? { sourceLabel: body.sourceLabel.trim() }
+              : {}),
+          });
+          sendJson(res, 200, out);
+        } catch (err) {
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const safeMsg = scrubCookieValuesFromText(rawMsg, body.cookies);
+          const isNotFound = /不存在|未打开|未找到/.test(safeMsg);
+          const status =
+            err instanceof BrowserPluginError
+              ? err.code === "unsupported"
+                ? 403
+                : err.code === "not_found"
+                  ? 404
+                  : 400
+              : isNotFound
+                ? 404
+                : 400;
+          const code =
+            err instanceof BrowserPluginError ? err.code : isNotFound ? "not_found" : "bad_request";
+          sendJson(res, status, { code, error: safeMsg });
+        }
         return;
       }
 

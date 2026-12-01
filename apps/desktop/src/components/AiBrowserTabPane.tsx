@@ -1,27 +1,38 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   Activity,
+  AlertTriangle,
   AppWindow,
   ArrowLeft,
   ArrowRight,
   Camera,
   Check,
+  Clock,
   Columns2,
   Copy,
+  Crosshair,
   Download,
   ExternalLink,
   Gauge,
   Globe,
   Hand,
   LayoutGrid,
+  MessageSquarePlus,
+  Minus,
+  Monitor,
+  Moon,
   MoreHorizontal,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
   RotateCw,
+  Search,
   Shield,
+  Smartphone,
   Sparkles,
+  Sun,
   Trash2,
   X,
 } from "lucide-react";
@@ -32,7 +43,53 @@ import type {
   PortalInputAction,
   PortalItem,
 } from "@herdr-pocket/protocol";
-import { copyToClipboard, pickSpaceCefTab } from "../lib/bridge";
+import { copyToClipboard, detectPlatform, pickSpaceCefTab } from "../lib/bridge";
+import {
+  addPageAnnotation,
+  buildAnnotationMarkerBridgePayload,
+  clearPageAnnotations,
+  createAnnotationStoreState,
+  createGrabModeState,
+  deletePageAnnotation,
+  formatGrabContext,
+  getPageAnnotations,
+  isPageAnnotationLimitReached,
+  removeDeliveredAnnotations,
+  sanitizeAnnotationUrl,
+  sanitizeElementGrabPayload,
+  transitionGrabMode,
+  updatePageAnnotation,
+  type AnnotationIntent,
+  type ElementGrabPayload,
+  type GrabModeState,
+  type OverlayViewportState,
+} from "../lib/browserAnnotations";
+import {
+  VIEWPORT_PRESETS,
+  applyFindInPageResult,
+  clampZoomFactor,
+  classifyBrowserLoadFailure,
+  closeFindInPage,
+  commitDebouncedFindQuery,
+  createFindInPageState,
+  createToolbarOverflowState,
+  formatViewportSizeBadge,
+  formatZoomBadge,
+  getCollapsedToolbarStages,
+  getSiteColorScheme,
+  matchBrowserShortcut,
+  nextLoadRetryDelayMs,
+  normalizeBrowserAddress,
+  openFindInPage,
+  rankOmniboxSuggestions,
+  resolveViewportPreset,
+  setFindQuery,
+  setSiteColorScheme,
+  stepToolbarOverflow,
+  stepZoomFactor,
+  type BrowserLoadFailureClassification,
+  type SiteColorScheme,
+} from "../lib/browserUx";
 import { createUserBrowserSpace } from "../lib/browserSpaces";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import {
@@ -51,6 +108,17 @@ import {
 import { ensureDirectLinkNow, rpcCall } from "../lib/relay";
 import { liveStore } from "../lib/store";
 import { openBrowserHub, openNativeBrowserSpaceTab } from "../shell/shellStore";
+import { BrowserAnnotationOverlay } from "./BrowserAnnotationOverlay";
+import { BrowserFindBar } from "./BrowserFindBar";
+import {
+  BrowserHistoryPopover,
+  clearSharedBrowserHistory,
+  recordSharedBrowserHistory,
+  removeSharedBrowserHistory,
+  sharedBrowserHistoryStore,
+  undoRemoveSharedBrowserHistory,
+} from "./BrowserHistoryPopover";
+import { BrowserMarkupOverlay, type BrowserMarkupExport } from "./BrowserMarkupOverlay";
 import { CookieImportButton } from "./CookieImport";
 import {
   PocketBadge,
@@ -58,6 +126,7 @@ import {
   PocketIconButton,
   PocketInput,
   PocketModal,
+  fs,
   overlayStore,
   useToast,
 } from "./PocketUI";
@@ -116,6 +185,260 @@ function prettyBody(body: BrowserNetworkBodyResult): string {
   return body.base64Encoded ? `[Base64 · ${raw.length} chars]\n${raw.slice(0, 600)}` : raw || "(响应体为空)";
 }
 
+const SITE_SCHEMES_STORAGE_KEY = "herdr-pocket:browser-site-schemes:v1";
+
+function loadSiteColorSchemes(): Record<string, SiteColorScheme> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(SITE_SCHEMES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, SiteColorScheme> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (v === "light" || v === "dark") out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveSiteColorSchemes(map: Record<string, SiteColorScheme>): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(SITE_SCHEMES_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function resolveShortcutPlatform(): "darwin" | "win32" | "linux" {
+  const p = detectPlatform();
+  if (p === "macos") return "darwin";
+  if (p === "windows") return "win32";
+  return "linux";
+}
+
+function originOfUrl(rawUrl: string): string {
+  if (!rawUrl || rawUrl === "about:blank") return "";
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+    return u.origin;
+  } catch {
+    return "";
+  }
+}
+
+function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (target.isContentEditable) return true;
+  return Boolean(target.closest('[contenteditable="true"], [role="textbox"]'));
+}
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  const CHUNK = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + CHUNK)));
+  }
+  return btoa(parts.join(""));
+}
+
+function normalizeImageDataUrl(raw: string | null | undefined, fallbackMime = "image/png"): string | null {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return null;
+  if (/^data:image\/[a-z0-9.+-]+;base64,/i.test(trimmed)) return trimmed;
+  if (/^blob:/i.test(trimmed)) return trimmed;
+  return `data:${fallbackMime};base64,${trimmed}`;
+}
+
+async function copyDataUrlPngToClipboard(dataUrl: string): Promise<boolean> {
+  if (
+    typeof navigator === "undefined" ||
+    !navigator.clipboard?.write ||
+    typeof ClipboardItem === "undefined"
+  ) {
+    return false;
+  }
+  try {
+    const res = await fetch(dataUrl);
+    const blob = await res.blob();
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function triggerPngDownload(dataUrl: string): void {
+  if (typeof document === "undefined") return;
+  const link = document.createElement("a");
+  link.href = dataUrl;
+  link.download = `browser-markup-${Date.now()}.png`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
+function buildElementProbeScript(px: number, py: number): string {
+  return `(() => {
+    const el = document.elementFromPoint(${Math.round(px)}, ${Math.round(py)});
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    const cs = window.getComputedStyle(el);
+    const attrs = {};
+    for (const a of Array.from(el.attributes || [])) {
+      attrs[a.name] = a.value;
+    }
+    const buildSel = (node) => {
+      if (node.id) return "#" + CSS.escape(node.id);
+      const tag = node.tagName.toLowerCase();
+      const cls = typeof node.className === "string"
+        ? node.className.trim().split(/\\s+/).filter(Boolean).slice(0, 2).map((c) => "." + CSS.escape(c)).join("")
+        : "";
+      return tag + cls;
+    };
+    const ancestors = [];
+    const fullParts = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1 && fullParts.length < 12) {
+      const part = buildSel(cur);
+      fullParts.unshift(part);
+      if (cur !== el && ancestors.length < 10) ancestors.unshift(part);
+      cur = cur.parentElement;
+    }
+    const nearbyText = [];
+    const nearbyElements = [];
+    if (el.parentElement) {
+      for (const sib of Array.from(el.parentElement.children)) {
+        if (sib === el) continue;
+        const txt = (sib.textContent || "").trim().replace(/\\s+/g, " ").slice(0, 120);
+        if (txt && nearbyText.length < 6) nearbyText.push(txt);
+        if (nearbyElements.length < 6) nearbyElements.push(buildSel(sib));
+      }
+    }
+    const selObj = window.getSelection ? window.getSelection() : null;
+    return {
+      page: {
+        sanitizedUrl: window.location.href,
+        title: document.title || "",
+        viewportWidth: window.innerWidth || 0,
+        viewportHeight: window.innerHeight || 0,
+        scrollX: window.scrollX || 0,
+        scrollY: window.scrollY || 0,
+        capturedAt: new Date().toISOString(),
+      },
+      target: {
+        tagName: el.tagName.toLowerCase(),
+        selector: buildSel(el),
+        elementPath: fullParts.slice(-4).join(" > "),
+        fullPath: fullParts.join(" > "),
+        cssClasses: typeof el.className === "string" ? el.className.trim() : "",
+        textSnippet: (el.textContent || "").trim().replace(/\\s+/g, " ").slice(0, 200),
+        selectedText: selObj ? String(selObj).trim().slice(0, 500) : "",
+        htmlSnippet: (el.outerHTML || "").slice(0, 4096),
+        sourceFile: "",
+        reactComponents: "",
+        nearbyElements,
+        isFixed: cs.position === "fixed" || cs.position === "sticky",
+        attributes: attrs,
+        accessibility: {
+          role: el.getAttribute("role") || "",
+          accessibleName: el.getAttribute("aria-label") || el.getAttribute("title") || "",
+        },
+        rectViewport: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
+        rectPage: {
+          x: rect.left + (window.scrollX || 0),
+          y: rect.top + (window.scrollY || 0),
+          width: rect.width,
+          height: rect.height,
+        },
+        computedStyles: {
+          display: cs.display,
+          position: cs.position,
+          width: cs.width,
+          height: cs.height,
+          color: cs.color,
+          backgroundColor: cs.backgroundColor,
+          fontSize: cs.fontSize,
+          lineHeight: cs.lineHeight,
+        },
+      },
+      nearbyText,
+      ancestorPath: ancestors,
+      screenshot: null,
+    };
+  })()`;
+}
+
+function buildFindScript(query: string, stepOffset: number): string {
+  const safeQuery = JSON.stringify(query);
+  return `(() => {
+    const q = ${safeQuery}.toLowerCase();
+    if (!q) return { activeMatch: 0, totalMatches: 0 };
+    const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+    const hits = [];
+    let node;
+    while ((node = walker.nextNode())) {
+      const text = node.nodeValue || "";
+      const lower = text.toLowerCase();
+      let idx = lower.indexOf(q);
+      while (idx !== -1 && hits.length < 500) {
+        hits.push({ node, idx });
+        idx = lower.indexOf(q, idx + q.length);
+      }
+    }
+    if (hits.length === 0) return { activeMatch: 0, totalMatches: 0 };
+    const prevIdx = typeof window.__pocketFindIdx === "number" ? window.__pocketFindIdx : -1;
+    const nextIdx = ${stepOffset === 0 ? "0" : `(prevIdx + ${stepOffset} + hits.length) % hits.length`};
+    window.__pocketFindIdx = nextIdx;
+    const hit = hits[nextIdx];
+    try {
+      const range = document.createRange();
+      range.setStart(hit.node, hit.idx);
+      range.setEnd(hit.node, hit.idx + q.length);
+      const sel = window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      if (hit.node.parentElement && hit.node.parentElement.scrollIntoView) {
+        hit.node.parentElement.scrollIntoView({ block: "center", inline: "nearest" });
+      }
+    } catch {}
+    return { activeMatch: nextIdx + 1, totalMatches: hits.length };
+  })()`;
+}
+
+function describeLoadFailure(info: BrowserLoadFailureClassification): string {
+  switch (info.kind) {
+    case "dev-server-not-running":
+      return `本地开发服务 ${info.host || "localhost"} 尚未就绪，正在自动重试`;
+    case "connection-refused":
+      return `无法连接到 ${info.host || "目标服务器"}（连接被拒绝）`;
+    case "dns-not-found":
+      return `找不到域名 ${info.host || "目标主机"}（DNS 解析失败）`;
+    case "offline":
+      return "当前处于离线状态，恢复联网后将自动重试";
+    case "timeout":
+      return `连接 ${info.host || "页面"} 超时，将自动重试`;
+    case "connection-reset":
+      return `与 ${info.host || "服务器"} 的连接被重置，将自动重试`;
+    case "certificate-error":
+      return `${info.host || "此站点"} 的 TLS 证书不受信任`;
+    case "blocked":
+      return "该请求已被安全策略拦截";
+    case "guest-crashed":
+      return "浏览器渲染进程已异常退出，请刷新恢复";
+    default:
+      return "页面加载失败，请稍后重试";
+  }
+}
+
 export function AiBrowserTabPane({
   hostId,
   spaceId,
@@ -123,6 +446,11 @@ export function AiBrowserTabPane({
   title,
   onSplitBeside,
   onClosedSpace,
+  onSendToAgent,
+  onMarkupConfirm,
+  markupActive: markupActiveProp,
+  onRequestMarkup,
+  renderMarkupSlot,
 }: {
   hostId: string;
   spaceId: string;
@@ -130,6 +458,16 @@ export function AiBrowserTabPane({
   title: string;
   onSplitBeside?: () => void;
   onClosedSpace?: () => void;
+  /** Optional callback delivering formatted annotation Markdown directly to the paired agent composer. */
+  onSendToAgent?: (markdown: string) => Promise<boolean> | boolean;
+  /** Optional callback receiving the composited PNG markup export when user confirms in the default overlay. */
+  onMarkupConfirm?: (result: BrowserMarkupExport) => Promise<boolean> | boolean | void;
+  /** Clean post-merge slot: indicates when screenshot markup overlay is active so shortcuts pause. */
+  markupActive?: boolean;
+  /** Clean post-merge callback to toggle the screenshot markup overlay. */
+  onRequestMarkup?: () => void;
+  /** Clean post-merge render slot inside the browser stage for the screenshot markup overlay. */
+  renderMarkupSlot?: ReactNode;
 }) {
   const toast = useToast();
   const localHostId = useLocalHostDeviceId();
@@ -154,6 +492,8 @@ export function AiBrowserTabPane({
   const [docHidden, setDocHidden] = useState(() => (typeof document !== "undefined" ? document.hidden : false));
   const cefTabIdRef = useRef<string | null>(null);
   cefTabIdRef.current = cefTab?.tabId ?? null;
+  const cefTabRef = useRef<CefTabSummary | null>(null);
+  cefTabRef.current = cefTab;
   // A page dialog (alert/confirm/prompt/leave page) waiting for the person, and the tab's downloads.
   const [cefDialog, setCefDialog] = useState<CefJsDialogPrompt | null>(null);
   const [cefDialogText, setCefDialogText] = useState("");
@@ -246,6 +586,44 @@ export function AiBrowserTabPane({
   const [morePos, setMorePos] = useState<{ left: number; top: number } | null>(null);
   const [finishConfirmOpen, setFinishConfirmOpen] = useState(false);
 
+  // Browser UX parity state: find-in-page, viewport preset, per-site color scheme, history, overflow, load recovery
+  const historyState = sharedBrowserHistoryStore.use((s) => s);
+  const [historyPos, setHistoryPos] = useState<{ left: number; top: number } | null>(null);
+  const [findState, setFindState] = useState(() => createFindInPageState(0));
+  const findRequestSeqRef = useRef(0);
+  const [viewportPresetId, setViewportPresetId] = useState<string>("default");
+  const [siteColorSchemes, setSiteColorSchemes] = useState<Record<string, SiteColorScheme>>(loadSiteColorSchemes);
+  const [toolbarOverflow, setToolbarOverflow] = useState(createToolbarOverflowState);
+  const [loadFailure, setLoadFailure] = useState<{
+    info: BrowserLoadFailureClassification;
+    url: string;
+    attempt: number;
+  } | null>(null);
+  const [omniboxActiveIdx, setOmniboxActiveIdx] = useState(0);
+
+  // Element Grab & DOM Design-Feedback Annotations state
+  const [annotationStore, setAnnotationStore] = useState(createAnnotationStoreState);
+  const [grabState, setGrabState] = useState<GrabModeState>(createGrabModeState);
+  const [overlayViewport, setOverlayViewport] = useState<OverlayViewportState>({
+    scrollX: 0,
+    scrollY: 0,
+    version: 0,
+  });
+  const annotationBridgeTokenRef = useRef(`pocket_ann_${spaceId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 24)}_0123456789abcdef`);
+  const annotationIdSeqRef = useRef(0);
+
+  // Screenshot Markup overlay state (supports both controlled `markupActive` and default self-managed mode)
+  const isMarkupControlled = markupActiveProp !== undefined;
+  const [internalMarkupOpen, setInternalMarkupOpen] = useState(false);
+  const effectiveMarkupActive = isMarkupControlled ? Boolean(markupActiveProp) : internalMarkupOpen;
+  const hasCustomMarkupSlot = renderMarkupSlot !== undefined && renderMarkupSlot !== null;
+  const shouldRenderDefaultMarkup = effectiveMarkupActive && !hasCustomMarkupSlot;
+  const [markupImageSrc, setMarkupImageSrc] = useState<string | null>(null);
+  const [markupCapturing, setMarkupCapturing] = useState(false);
+  const [markupCaptureError, setMarkupCaptureError] = useState<string | null>(null);
+  const markupCaptureSeqRef = useRef(0);
+  const markupClosingRef = useRef(false);
+
   // Network Inspector state
   const [netOpen, setNetOpen] = useState(false);
   const [netTab, setNetTab] = useState<NetFilterTab>("all");
@@ -259,6 +637,10 @@ export function AiBrowserTabPane({
   const [bodyLoading, setBodyLoading] = useState(false);
 
   // Stage size & window-relative rect measurement for ghost cursor, viewport sync, and native CEF NSView overlay
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const urlFormRef = useRef<HTMLFormElement | null>(null);
+  const historyBtnRef = useRef<HTMLButtonElement | null>(null);
   const stageWrapRef = useRef<HTMLDivElement | null>(null);
   const moreBtnRef = useRef<HTMLButtonElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
@@ -266,6 +648,23 @@ export function AiBrowserTabPane({
   const [stageRect, setStageRect] = useState<{ x: number; y: number; width: number; height: number } | null>(null);
   const lastViewportRef = useRef<{ width: number; height: number; dpr: number } | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
+
+  // Responsive toolbar overflow observer with hysteresis
+  useEffect(() => {
+    const bar = barRef.current;
+    const form = urlFormRef.current;
+    if (!bar || !form || typeof ResizeObserver === "undefined") return;
+    const measureToolbar = () => {
+      const addressWidth = form.getBoundingClientRect().width;
+      const overflow = Math.max(0, bar.scrollWidth - bar.clientWidth);
+      setToolbarOverflow((prev) => stepToolbarOverflow(prev, { addressWidth, overflow }));
+    };
+    measureToolbar();
+    const ro = new ResizeObserver(measureToolbar);
+    ro.observe(bar);
+    ro.observe(form);
+    return () => ro.disconnect();
+  }, []);
 
   useEffect(() => {
     const el = stageWrapRef.current;
@@ -440,6 +839,8 @@ export function AiBrowserTabPane({
     if (!space?.pages.length) return null;
     return space.pages.find((p) => p.active) ?? space.pages[0] ?? null;
   }, [space]);
+  const activePageLabelRef = useRef<string | undefined>(undefined);
+  activePageLabelRef.current = activePage?.label;
 
   const currentUrl = cefTab?.url || portalItem?.url || activePage?.url || "";
   const currentUrlHost = useMemo(() => {
@@ -587,14 +988,47 @@ export function AiBrowserTabPane({
   // Page dialogs show only while this pane is on screen; unseen ones are cancelled by the engine.
   const cefOnScreen = Boolean(cefNativeActive && !docHidden && stageRect && stageRect.width >= 20 && stageRect.height >= 20);
   const cefDialogOpen = Boolean(cefDialog && cefOnScreen);
+  const activeBrowserPageId = `${spaceId}:${activePage?.label ?? cefTab?.tabId ?? "p1"}`;
+  const pageAnnotations = getPageAnnotations(annotationStore, activeBrowserPageId);
+  const annotationLimitReached = isPageAnnotationLimitReached(annotationStore, activeBrowserPageId);
+  const activeViewportPreset = useMemo(() => resolveViewportPreset(viewportPresetId), [viewportPresetId]);
+  const collapsedStages = useMemo(() => getCollapsedToolbarStages(toolbarOverflow), [toolbarOverflow]);
+  const currentOrigin = useMemo(() => originOfUrl(currentUrl), [currentUrl]);
+  const activeSiteColorScheme = useMemo(
+    () => (currentOrigin ? getSiteColorScheme(siteColorSchemes, currentOrigin) : "match"),
+    [currentOrigin, siteColorSchemes],
+  );
+  const omniboxSuggestions = useMemo(() => {
+    if (!urlFocused || !urlDraft.trim()) return [];
+    const openTabs = (space?.pages ?? []).map((pg) => ({
+      tabId: pg.label,
+      url: pg.url || "",
+      title: pg.title || pg.label,
+    }));
+    return rankOmniboxSuggestions({
+      query: urlDraft,
+      openTabs,
+      history: historyState.entries,
+      limit: 6,
+    });
+  }, [historyState.entries, space?.pages, urlDraft, urlFocused]);
+  const urlSuggestionsOpen = urlFocused && omniboxSuggestions.length > 0;
 
-  // Keep native CEF NSView strictly hidden whenever any modal/popover/menu is open or tab is hidden.
+  // Keep native CEF NSView strictly hidden whenever any modal/popover/menu/overlay is open or tab is hidden.
   const cefSurfaceVisible = Boolean(
     cefNativeActive &&
       cefSurfaceAttached &&
       !cefDialogOpen &&
       overlays === 0 &&
       !morePos &&
+      !historyPos &&
+      !findState.open &&
+      !urlSuggestionsOpen &&
+      !effectiveMarkupActive &&
+      !hasCustomMarkupSlot &&
+      grabState.status === "idle" &&
+      pageAnnotations.length === 0 &&
+      !loadFailure &&
       !finishConfirmOpen &&
       !docHidden &&
       stageRect &&
@@ -607,12 +1041,12 @@ export function AiBrowserTabPane({
     void native.cefSurfaceSetVisible(cefTab.tabId, cefSurfaceVisible);
   }, [cefSurfaceAttached, cefSurfaceVisible, cefTab?.tabId]);
 
-  // Sync NSView frame immediately and debounce CEF off-screen browser resize.
+  // Sync NSView frame immediately and debounce CEF off-screen browser resize (respecting active viewport preset).
   useEffect(() => {
     if (!cefTab || !cefSurfaceVisible || !stageRect) return;
     void native.cefSurfaceSetBounds(cefTab.tabId, stageRect);
-    const w = Math.max(240, Math.round(stageRect.width));
-    const h = Math.max(180, Math.round(stageRect.height));
+    const w = activeViewportPreset ? activeViewportPreset.width : Math.max(240, Math.round(stageRect.width));
+    const h = activeViewportPreset ? activeViewportPreset.height : Math.max(180, Math.round(stageRect.height));
     const dpr = typeof window !== "undefined" ? Math.max(1, window.devicePixelRatio || 2) : 2;
     const t = setTimeout(() => {
       void native
@@ -621,7 +1055,15 @@ export function AiBrowserTabPane({
         .catch(() => {});
     }, 90);
     return () => clearTimeout(t);
-  }, [cefSurfaceVisible, cefTab?.tabId, stageRect?.x, stageRect?.y, stageRect?.width, stageRect?.height]);
+  }, [
+    activeViewportPreset,
+    cefSurfaceVisible,
+    cefTab?.tabId,
+    stageRect?.x,
+    stageRect?.y,
+    stageRect?.width,
+    stageRect?.height,
+  ]);
 
   // Lightweight loopback status sync while CEF tab is active (keeps URL, title, back/forward fresh).
   useEffect(() => {
@@ -806,28 +1248,710 @@ export function AiBrowserTabPane({
     }
   }, [toast]);
 
+  const ownership = portalItem?.aiBrowserOwnership ?? space?.ownership ?? "user";
+  const isAiAssociated = Boolean(
+    space?.kind === "ai" ||
+      space?.ownerAgentId ||
+      space?.handoffReason ||
+      ownership === "agentWorking" ||
+      ownership === "agentHandoff",
+  );
+
+  // Record visited URLs into shared browser history & reset per-page overlay viewport scroll on navigation
+  const lastRecordedUrlRef = useRef<string>("");
+  useEffect(() => {
+    setOverlayViewport({ scrollX: 0, scrollY: 0, viewportWidth: stageBox.width, version: 0 });
+    if (!currentUrl || currentUrl === "about:blank") return;
+    const pageTitle = cefTab?.title || activePage?.title || portalItem?.title || currentUrl;
+    if (lastRecordedUrlRef.current === `${currentUrl}\u0000${pageTitle}`) return;
+    lastRecordedUrlRef.current = `${currentUrl}\u0000${pageTitle}`;
+    recordSharedBrowserHistory({ url: currentUrl, title: pageTitle });
+  }, [activePage?.title, cefTab?.title, currentUrl, portalItem?.title, stageBox.width]);
+
+  // Apply viewport preset dimensions to remote CDP stage when preset changes
+  useEffect(() => {
+    if (!activeViewportPreset) return;
+    syncViewportToHost({
+      width: activeViewportPreset.width,
+      height: activeViewportPreset.height,
+      dpr: activeViewportPreset.mobile ? 2 : 1,
+    });
+  }, [activeViewportPreset, syncViewportToHost]);
+
+  // Apply per-site prefers-color-scheme override over CDP when site origin or scheme changes
+  useEffect(() => {
+    if (!currentOrigin || !hasLiveSession || cefTab) return;
+    const features =
+      activeSiteColorScheme === "match"
+        ? []
+        : [{ name: "prefers-color-scheme", value: activeSiteColorScheme }];
+    void rpcCall(
+      hostId,
+      "browser.act",
+      {
+        spaceId,
+        actor: "user",
+        op: "cdp",
+        page: activePage?.label ?? "p1",
+        cdpMethod: "Emulation.setEmulatedMedia",
+        cdpParams: { features },
+      },
+      4_000,
+    ).catch(() => {});
+  }, [activePage?.label, activeSiteColorScheme, cefTab, currentOrigin, hasLiveSession, hostId, spaceId]);
+
+  // Keep annotation marker bridge payload synchronized with current document URL & surface state
+  const annotationBridgePayload = useMemo(
+    () =>
+      buildAnnotationMarkerBridgePayload({
+        annotations: pageAnnotations,
+        currentDocumentUrl: currentUrl || null,
+        pendingPayload: grabState.pendingAnnotation,
+        surfaceActive: hasLiveSession && !docHidden,
+        token: annotationBridgeTokenRef.current,
+      }),
+    [currentUrl, docHidden, grabState.pendingAnnotation, hasLiveSession, pageAnnotations],
+  );
+  void annotationBridgePayload;
+
+  const navigateToUrl = useCallback(
+    async (rawInput: string, attempt = 0) => {
+      const normalized = normalizeBrowserAddress(rawInput, "bing");
+      if (!normalized) return;
+      const target = normalized.url;
+      setUrlFocused(false);
+      setUrlDraft(target);
+      setLoadFailure(null);
+
+      if (cefReady && cefStatus?.nativeSurfaceSupported && (cefTab || (!isAiAssociated && !portalItem))) {
+        try {
+          await openOrNavigateCef(target);
+        } catch (err) {
+          const msg = (err as Error)?.message || "";
+          setLoadFailure({
+            info: classifyBrowserLoadFailure({ errorDescription: msg, url: target }),
+            url: target,
+            attempt,
+          });
+        }
+        return;
+      }
+
+      const hasPages = Boolean(space?.pages.length);
+      const res = await runAct("navigate", {
+        op: hasPages ? "navigate" : "open",
+        url: target,
+        page: activePage?.label ?? "p1",
+      });
+      if (res && !res.ok && res.note) {
+        setLoadFailure({
+          info: classifyBrowserLoadFailure({ errorDescription: res.note, url: target }),
+          url: target,
+          attempt,
+        });
+      }
+    },
+    [
+      activePage?.label,
+      cefReady,
+      cefStatus?.nativeSurfaceSupported,
+      cefTab,
+      isAiAssociated,
+      openOrNavigateCef,
+      portalItem,
+      runAct,
+      space?.pages.length,
+    ],
+  );
+
+  // Automatic exponential backoff retry for auto-retryable load failures (e.g. local dev server starting)
+  useEffect(() => {
+    if (!loadFailure || !loadFailure.info.autoRetryable || loadFailure.attempt >= 5) return;
+    const delayMs = nextLoadRetryDelayMs(loadFailure.attempt);
+    const timer = window.setTimeout(() => {
+      void navigateToUrl(loadFailure.url, loadFailure.attempt + 1);
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [loadFailure, navigateToUrl]);
+
   const handleNavigateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    let target = urlDraft.trim();
-    if (!target) return;
-    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target)) {
-      target =
-        target.includes(".") && !target.includes(" ")
-          ? `https://${target}`
-          : `https://www.bing.com/search?q=${encodeURIComponent(target)}`;
+    await navigateToUrl(urlDraft);
+  };
+
+  // Zoom controls using browserUx zoom ladder
+  const applyZoomDirection = useCallback((direction: "in" | "out" | "reset") => {
+    setZoom((prev) => stepZoomFactor(prev, direction));
+    if (direction === "reset") {
+      setPan({ x: 0, y: 0 });
     }
-    setUrlFocused(false);
-    if (cefReady && cefStatus?.nativeSurfaceSupported && (cefTab || (!isAiAssociated && !portalItem))) {
-      await openOrNavigateCef(target);
+  }, []);
+
+  // Per-site color scheme setter
+  const handleSiteColorSchemeChange = useCallback(
+    (scheme: SiteColorScheme) => {
+      if (!currentOrigin) return;
+      setSiteColorSchemes((prev) => {
+        const next = setSiteColorScheme(prev, currentOrigin, scheme);
+        saveSiteColorSchemes(next);
+        return next;
+      });
+    },
+    [currentOrigin],
+  );
+
+  // History popover toggle
+  const toggleHistoryPopover = useCallback(() => {
+    if (historyPos) {
+      setHistoryPos(null);
       return;
     }
-    const hasPages = Boolean(space?.pages.length);
-    await runAct("navigate", {
-      op: hasPages ? "navigate" : "open",
-      url: target,
-      page: activePage?.label ?? "p1",
-    });
-  };
+    setMorePos(null);
+    const btn = historyBtnRef.current ?? moreBtnRef.current;
+    const r = btn?.getBoundingClientRect();
+    const popW = 360;
+    const left = r
+      ? Math.max(10, Math.min(window.innerWidth - popW - 10, r.right - popW))
+      : Math.max(10, window.innerWidth - popW - 14);
+    const top = r ? Math.min(window.innerHeight - 480, r.bottom + 6) : 52;
+    setHistoryPos({ left, top });
+  }, [historyPos]);
+
+  // Find in page execution
+  const runFindInPage = useCallback(
+    async (query: string, stepOffset: number) => {
+      const trimmed = query.trim();
+      if (!trimmed) return;
+      const reqId = ++findRequestSeqRef.current;
+      const gen = findState.guestGeneration;
+      setFindState((prev) => commitDebouncedFindQuery(prev, reqId));
+
+      if (!hasLiveSession || cefTab) {
+        setFindState((prev) =>
+          applyFindInPageResult(prev, {
+            requestId: reqId,
+            activeMatch: 0,
+            totalMatches: 0,
+            guestGeneration: gen,
+          }),
+        );
+        return;
+      }
+
+      try {
+        const res = await rpcCall(
+          hostId,
+          "browser.act",
+          {
+            spaceId,
+            actor: "user",
+            op: "eval",
+            page: activePage?.label ?? "p1",
+            expression: buildFindScript(trimmed, stepOffset),
+          },
+          6_000,
+        );
+        const val = res?.value as { activeMatch?: number; totalMatches?: number } | undefined;
+        setFindState((prev) =>
+          applyFindInPageResult(prev, {
+            requestId: reqId,
+            activeMatch: typeof val?.activeMatch === "number" ? val.activeMatch : 0,
+            totalMatches: typeof val?.totalMatches === "number" ? val.totalMatches : 0,
+            guestGeneration: gen,
+          }),
+        );
+      } catch {
+        setFindState((prev) =>
+          applyFindInPageResult(prev, {
+            requestId: reqId,
+            activeMatch: 0,
+            totalMatches: 0,
+            guestGeneration: gen,
+          }),
+        );
+      }
+    },
+    [activePage?.label, cefTab, findState.guestGeneration, hasLiveSession, hostId, spaceId],
+  );
+
+  // Element Grab & Annotation handlers
+  const handleCopyGrabContext = useCallback(
+    (payload: ElementGrabPayload) => {
+      const text = formatGrabContext(payload);
+      void copyToClipboard(text);
+      toast("已复制元素上下文");
+    },
+    [toast],
+  );
+
+  const handleCopyGrabScreenshot = useCallback(
+    (payload: ElementGrabPayload) => {
+      if (payload.screenshot?.dataUrl) {
+        void copyToClipboard(payload.screenshot.dataUrl);
+        toast("已复制元素截图数据");
+      } else {
+        void copyToClipboard(formatGrabContext(payload));
+        toast("当前模式无独立元素截图，已复制元素上下文");
+      }
+    },
+    [toast],
+  );
+
+  const handleToggleGrabIntent = useCallback(
+    (intent: "copy" | "annotate") => {
+      setGrabState((prev) => {
+        const tr = transitionGrabMode(prev, { type: "toggle", intent });
+        return tr.state;
+      });
+    },
+    [],
+  );
+
+  const handlePickAtPoint = useCallback(
+    async ({ x, y, viaContextMenu }: { x: number; y: number; viaContextMenu: boolean }) => {
+      const vw = Math.max(1, stageBox.width);
+      const vh = Math.max(1, stageBox.height);
+      const safeUrl = sanitizeAnnotationUrl(currentUrl || "about:blank") || "about:blank";
+      let probed: ElementGrabPayload | null = null;
+
+      if (hasLiveSession && !cefTab) {
+        try {
+          const res = await rpcCall(
+            hostId,
+            "browser.act",
+            {
+              spaceId,
+              actor: "user",
+              op: "eval",
+              page: activePage?.label ?? "p1",
+              expression: buildElementProbeScript(x, y),
+            },
+            5_000,
+          );
+          if (res?.value) {
+            probed = sanitizeElementGrabPayload(res.value);
+          }
+        } catch {
+          // fall back to coordinate payload below
+        }
+      }
+
+      const payload =
+        probed ??
+        sanitizeElementGrabPayload({
+          page: {
+            sanitizedUrl: safeUrl,
+            title: cefTab?.title || activePage?.title || title || "Browser",
+            viewportWidth: vw,
+            viewportHeight: vh,
+            scrollX: overlayViewport.scrollX,
+            scrollY: overlayViewport.scrollY,
+            capturedAt: new Date().toISOString(),
+          },
+          target: {
+            tagName: "element",
+            selector: `point(${x}, ${y})`,
+            elementPath: `viewport > point(${x}, ${y})`,
+            fullPath: `viewport > point(${x}, ${y})`,
+            cssClasses: "",
+            textSnippet: "",
+            selectedText: "",
+            htmlSnippet: "",
+            sourceFile: "",
+            reactComponents: "",
+            nearbyElements: [],
+            isFixed: false,
+            attributes: {},
+            accessibility: { role: "", accessibleName: "" },
+            rectViewport: { x: Math.max(0, x - 24), y: Math.max(0, y - 16), width: 48, height: 32 },
+            rectPage: {
+              x: Math.max(0, x - 24) + overlayViewport.scrollX,
+              y: Math.max(0, y - 16) + overlayViewport.scrollY,
+              width: 48,
+              height: 32,
+            },
+            computedStyles: {},
+          },
+          nearbyText: [],
+          ancestorPath: [],
+          screenshot: null,
+        });
+
+      if (!payload) return;
+
+      setGrabState((prev) => {
+        const tr = transitionGrabMode(prev, { type: "picked", payload, viaContextMenu });
+        if (tr.effect === "copy-context" && tr.effectPayload) {
+          handleCopyGrabContext(tr.effectPayload);
+        }
+        return tr.state;
+      });
+    },
+    [
+      activePage?.label,
+      activePage?.title,
+      cefTab,
+      currentUrl,
+      handleCopyGrabContext,
+      hasLiveSession,
+      hostId,
+      overlayViewport.scrollX,
+      overlayViewport.scrollY,
+      spaceId,
+      stageBox.height,
+      stageBox.width,
+      title,
+    ],
+  );
+
+  const handleAddAnnotation = useCallback(
+    (input: {
+      comment: string;
+      intent: AnnotationIntent;
+      payload: ElementGrabPayload;
+      imagePaths?: string[];
+    }) => {
+      const id = `ann-${Date.now()}-${++annotationIdSeqRef.current}`;
+      const res = addPageAnnotation(annotationStore, {
+        id,
+        browserPageId: activeBrowserPageId,
+        comment: input.comment,
+        intent: input.intent,
+        createdAt: new Date().toISOString(),
+        payload: input.payload,
+        imagePaths: input.imagePaths,
+      });
+      if (res.ok) {
+        setAnnotationStore(res.state);
+        setGrabState((prev) => transitionGrabMode(prev, { type: "commit-annotation" }).state);
+        toast("已添加页面批注");
+      }
+      return { ok: res.ok, reason: res.reason };
+    },
+    [activeBrowserPageId, annotationStore, toast],
+  );
+
+  const handleSendAnnotationsToAgent = useCallback(
+    async (markdown: string, deliveredIds: string[]): Promise<boolean> => {
+      if (!markdown.trim()) return false;
+      if (deliveredIds.length === 0) {
+        void copyToClipboard(markdown);
+        toast("已复制批注 Markdown");
+        return true;
+      }
+      if (onSendToAgent) {
+        const ok = await onSendToAgent(markdown);
+        if (ok) {
+          setAnnotationStore((prev) =>
+            removeDeliveredAnnotations(prev, activeBrowserPageId, deliveredIds),
+          );
+          toast(`已发送 ${deliveredIds.length} 条批注给 Agent`);
+        }
+        return ok;
+      }
+      void copyToClipboard(markdown);
+      setAnnotationStore((prev) =>
+        removeDeliveredAnnotations(prev, activeBrowserPageId, deliveredIds),
+      );
+      toast(`已复制并整理 ${deliveredIds.length} 条批注 Markdown，可直接粘贴给 Agent`);
+      return true;
+    },
+    [activeBrowserPageId, onSendToAgent, toast],
+  );
+
+  // Screenshot Markup capture, lifecycle & Send-to-Agent handlers
+  useEffect(() => {
+    markupClosingRef.current = false;
+  }, [effectiveMarkupActive]);
+
+  useEffect(() => {
+    markupCaptureSeqRef.current += 1;
+    setInternalMarkupOpen(false);
+    setMarkupImageSrc(null);
+    setMarkupCapturing(false);
+    setMarkupCaptureError(null);
+  }, [spaceId]);
+
+  const captureMarkupBaseImage = useCallback(async (): Promise<string | null> => {
+    const currentCefTab = cefTabRef.current;
+    if (currentCefTab && native.cefSupported()) {
+      try {
+        const png = await native.cefTabFramePng(currentCefTab.tabId);
+        const normalized = normalizeImageDataUrl(png, "image/png");
+        if (normalized) return normalized;
+      } catch {
+        // fall through to portal / stage canvas fallbacks
+      }
+    }
+
+    if (hasLiveSessionRef.current && !currentCefTab) {
+      try {
+        const res = await rpcCall(
+          hostId,
+          "browser.act",
+          {
+            spaceId,
+            actor: "user",
+            op: "screenshot",
+            page: activePageLabelRef.current,
+          },
+          12_000,
+        );
+        if (res?.ok && res.screenshotBase64) {
+          const normalized = normalizeImageDataUrl(res.screenshotBase64, "image/png");
+          if (normalized) return normalized;
+        }
+      } catch {
+        // fall through to cached portal frame / stage canvas
+      }
+    }
+
+    const frame = portalStore.get().framesById[resolvedPortalId];
+    if (frame) {
+      const mime = frame.mime || "image/jpeg";
+      if (frame.data) {
+        const normalized = normalizeImageDataUrl(frame.data, mime);
+        if (normalized) return normalized;
+      }
+      if (frame.rawBytes && frame.rawBytes.byteLength > 0 && typeof btoa === "function") {
+        try {
+          return `data:${mime};base64,${uint8ArrayToBase64(frame.rawBytes)}`;
+        } catch {
+          // fall through to canvas snapshot
+        }
+      }
+    }
+
+    const stageCanvas = stageWrapRef.current?.querySelector<HTMLCanvasElement>("canvas.portal-stage-canvas");
+    if (stageCanvas && stageCanvas.width > 0 && stageCanvas.height > 0) {
+      try {
+        const url = stageCanvas.toDataURL("image/png");
+        if (url && url.startsWith("data:image/png;base64,")) return url;
+      } catch {
+        // ignore unavailable or tainted canvas
+      }
+    }
+
+    return null;
+  }, [hostId, resolvedPortalId, spaceId]);
+
+  const startMarkupCapture = useCallback(async () => {
+    const seq = ++markupCaptureSeqRef.current;
+    setMarkupCapturing(true);
+    setMarkupCaptureError(null);
+    setMarkupImageSrc(null);
+    const captured = await captureMarkupBaseImage();
+    if (seq !== markupCaptureSeqRef.current) return;
+    setMarkupCapturing(false);
+    if (captured) {
+      setMarkupImageSrc(captured);
+    } else {
+      setMarkupCaptureError("未能截取当前浏览器画面，请确认页面已加载后重试");
+    }
+  }, [captureMarkupBaseImage]);
+
+  useEffect(() => {
+    if (!shouldRenderDefaultMarkup) {
+      markupCaptureSeqRef.current += 1;
+      setMarkupCapturing(false);
+      setMarkupCaptureError(null);
+      setMarkupImageSrc(null);
+      return;
+    }
+    setMorePos(null);
+    setHistoryPos(null);
+    setFindState((prev) => (prev.open ? closeFindInPage(prev) : prev));
+    setGrabState((prev) => (prev.status !== "idle" ? transitionGrabMode(prev, { type: "reset" }).state : prev));
+    void startMarkupCapture();
+  }, [shouldRenderDefaultMarkup, startMarkupCapture]);
+
+  const handleCloseMarkup = useCallback(() => {
+    markupCaptureSeqRef.current += 1;
+    setMarkupCapturing(false);
+    setMarkupCaptureError(null);
+    setMarkupImageSrc(null);
+    if (!isMarkupControlled) {
+      setInternalMarkupOpen(false);
+      return;
+    }
+    if (effectiveMarkupActive && !markupClosingRef.current) {
+      markupClosingRef.current = true;
+      onRequestMarkup?.();
+    }
+  }, [effectiveMarkupActive, isMarkupControlled, onRequestMarkup]);
+
+  const handleRequestMarkup = useCallback(() => {
+    if (isMarkupControlled) {
+      onRequestMarkup?.();
+      return;
+    }
+    setInternalMarkupOpen((v) => !v);
+    onRequestMarkup?.();
+  }, [isMarkupControlled, onRequestMarkup]);
+
+  // Allow Escape to cancel while the screenshot base image is capturing or showing a capture error
+  useEffect(() => {
+    if (!shouldRenderDefaultMarkup || markupImageSrc) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      handleCloseMarkup();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleCloseMarkup, markupImageSrc, shouldRenderDefaultMarkup]);
+
+  const handleConfirmMarkup = useCallback(
+    async (exported: BrowserMarkupExport) => {
+      if (onMarkupConfirm) {
+        const res = await onMarkupConfirm(exported);
+        if (res === false) return;
+        handleCloseMarkup();
+        return;
+      }
+
+      if (onSendToAgent) {
+        const safeUrl = sanitizeAnnotationUrl(currentUrl) || "about:blank";
+        const pageTitle = cefTab?.title || activePage?.title || title || "Browser";
+        const markdown = [
+          "## 浏览器标注截图",
+          `- 页面：${pageTitle} (${safeUrl})`,
+          `- 尺寸：${exported.width}×${exported.height} · 标注数：${exported.shapeCount}`,
+          "",
+          `![标注截图](${exported.dataUrl})`,
+        ].join("\n");
+        const ok = await onSendToAgent(markdown);
+        if (ok) {
+          toast("已发送标注截图给 Agent");
+          handleCloseMarkup();
+        } else {
+          toast("发送标注截图给 Agent 失败", true);
+        }
+        return;
+      }
+
+      const copied = await copyDataUrlPngToClipboard(exported.dataUrl);
+      if (copied) {
+        toast("已复制标注截图，可直接粘贴给 Agent");
+        handleCloseMarkup();
+        return;
+      }
+      triggerPngDownload(exported.dataUrl);
+      toast("已保存标注 PNG，可拖入 Agent 对话框发送");
+      handleCloseMarkup();
+    },
+    [activePage?.title, cefTab?.title, currentUrl, handleCloseMarkup, onMarkupConfirm, onSendToAgent, title, toast],
+  );
+
+  // Cross-platform keyboard shortcuts + Grab C/S/Escape transitions scoped to this browser pane
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      // Grab mode C / S / Escape shortcuts
+      if (!effectiveMarkupActive && grabState.status !== "idle") {
+        const lower = e.key.toLowerCase();
+        if (
+          (e.key === "Escape" || (!e.metaKey && !e.ctrlKey && !e.altKey && (lower === "c" || lower === "s"))) &&
+          !isEditableKeyboardTarget(e.target)
+        ) {
+          const shortcutKey: "c" | "s" | "Escape" =
+            e.key === "Escape" ? "Escape" : lower === "c" ? "c" : "s";
+          const tr = transitionGrabMode(grabState, { type: "shortcut", key: shortcutKey });
+          if (tr.effect !== "none" || tr.state !== grabState) {
+            e.preventDefault();
+            e.stopPropagation();
+            setGrabState(tr.state);
+            if (tr.effect === "copy-context" && tr.effectPayload) {
+              handleCopyGrabContext(tr.effectPayload);
+            } else if (tr.effect === "copy-screenshot" && tr.effectPayload) {
+              handleCopyGrabScreenshot(tr.effectPayload);
+            }
+            return;
+          }
+        }
+      }
+
+      const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+      const hasNonCollapsedSelection = Boolean(sel && !sel.isCollapsed && sel.toString().length > 0);
+      const cmd = matchBrowserShortcut(
+        {
+          key: e.key,
+          code: e.code,
+          metaKey: e.metaKey,
+          ctrlKey: e.ctrlKey,
+          shiftKey: e.shiftKey,
+          altKey: e.altKey,
+          repeat: e.repeat,
+          isEditableTarget: isEditableKeyboardTarget(e.target),
+          hasNonCollapsedSelection,
+          markupActive: effectiveMarkupActive,
+        },
+        resolveShortcutPlatform(),
+      );
+      if (!cmd) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+      switch (cmd) {
+        case "browser.focusAddressBar": {
+          const input = urlFormRef.current?.querySelector("input");
+          input?.focus();
+          input?.select();
+          break;
+        }
+        case "browser.find":
+          setFindState((prev) => openFindInPage(prev));
+          break;
+        case "browser.reload":
+        case "browser.hardReload":
+          if (cefTab) void handleCefNav("reload", { reload: true });
+          else void runAct("reload", { op: "reload", page: activePage?.label });
+          break;
+        case "browser.back":
+          if (cefTab) void handleCefNav("back", { back: true });
+          else void runAct("back", { op: "back", page: activePage?.label });
+          break;
+        case "browser.forward":
+          if (cefTab) void handleCefNav("forward", { forward: true });
+          else void runAct("forward", { op: "forward", page: activePage?.label });
+          break;
+        case "browser.showHistory":
+          toggleHistoryPopover();
+          break;
+        case "browser.zoomIn":
+          applyZoomDirection("in");
+          break;
+        case "browser.zoomOut":
+          applyZoomDirection("out");
+          break;
+        case "browser.zoomReset":
+          applyZoomDirection("reset");
+          break;
+        case "browser.grabElement":
+          handleToggleGrabIntent("copy");
+          break;
+        case "browser.annotateElement":
+          handleToggleGrabIntent("annotate");
+          break;
+      }
+    };
+    root.addEventListener("keydown", onKeyDown);
+    return () => root.removeEventListener("keydown", onKeyDown);
+  }, [
+    activePage?.label,
+    applyZoomDirection,
+    cefTab,
+    grabState,
+    handleCefNav,
+    handleCopyGrabContext,
+    handleCopyGrabScreenshot,
+    handleToggleGrabIntent,
+    effectiveMarkupActive,
+    runAct,
+    toggleHistoryPopover,
+  ]);
 
   const handleSendInput = useCallback(
     async (input: PortalInputAction) => {
@@ -840,14 +1964,6 @@ export function AiBrowserTabPane({
     [hostId, resolvedPortalId],
   );
 
-  const ownership = portalItem?.aiBrowserOwnership ?? space?.ownership ?? "user";
-  const isAiAssociated = Boolean(
-    space?.kind === "ai" ||
-      space?.ownerAgentId ||
-      space?.handoffReason ||
-      ownership === "agentWorking" ||
-      ownership === "agentHandoff",
-  );
   const statusText =
     portalItem?.aiBrowserStatusText ??
     space?.statusText ??
@@ -963,16 +2079,16 @@ export function AiBrowserTabPane({
     const btn = moreBtnRef.current;
     if (!btn) return;
     const r = btn.getBoundingClientRect();
-    const menuW = 224;
+    const menuW = 248;
     const left = Math.max(10, Math.min(window.innerWidth - menuW - 10, r.right - menuW));
-    const top = Math.min(window.innerHeight - 300, r.bottom + 6);
+    const top = Math.max(10, Math.min(window.innerHeight - 380, r.bottom + 6));
     setMorePos({ left, top });
   };
 
   return (
-    <div className="aib-root" data-testid="ai-browser-tab-pane">
+    <div ref={rootRef} tabIndex={-1} className="aib-root" data-testid="ai-browser-tab-pane">
       {/* Row 1 (38px): Clean Ego-style single primary toolbar */}
-      <div className="aib-bar">
+      <div ref={barRef} className="aib-bar">
         <div className="aib-nav-group">
           <PocketIconButton
             size="sm"
@@ -1033,7 +2149,7 @@ export function AiBrowserTabPane({
           </PocketIconButton>
         </div>
 
-        <form className="aib-url-form" onSubmit={(e) => void handleNavigateSubmit(e)}>
+        <form ref={urlFormRef} className="aib-url-form" onSubmit={(e) => void handleNavigateSubmit(e)}>
           <span
             className={`aib-url-status-dot ${
               ownership === "agentHandoff"
@@ -1051,11 +2167,65 @@ export function AiBrowserTabPane({
             value={urlDraft}
             placeholder="输入网址或搜索词并按 Enter"
             aria-label="AI 浏览器地址栏"
-            onFocus={() => setUrlFocused(true)}
-            onBlur={() => setUrlFocused(false)}
-            onChange={(e) => setUrlDraft(e.target.value)}
+            onFocus={() => {
+              setUrlFocused(true);
+              setOmniboxActiveIdx(0);
+            }}
+            onBlur={() => {
+              window.setTimeout(() => setUrlFocused(false), 120);
+            }}
+            onChange={(e) => {
+              setUrlDraft(e.target.value);
+              setOmniboxActiveIdx(0);
+            }}
+            onKeyDown={(e) => {
+              if (!urlSuggestionsOpen) return;
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setOmniboxActiveIdx((i) => (i + 1) % omniboxSuggestions.length);
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setOmniboxActiveIdx((i) => (i - 1 + omniboxSuggestions.length) % omniboxSuggestions.length);
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                setUrlFocused(false);
+              } else if (e.key === "Enter" && omniboxActiveIdx > 0) {
+                const picked = omniboxSuggestions[omniboxActiveIdx];
+                if (picked) {
+                  e.preventDefault();
+                  if (picked.kind === "open-tab" && picked.tabId) {
+                    setUrlFocused(false);
+                    void runAct("switch", { op: "tabs", tabAction: "switch", page: picked.tabId });
+                  } else {
+                    void navigateToUrl(picked.url);
+                  }
+                }
+              }
+            }}
           />
           <div className="aib-url-trail">
+            {activeViewportPreset ? (
+              <button
+                type="button"
+                className="aib-fps-pill mono"
+                style={{ pointerEvents: "auto", cursor: "pointer" }}
+                title="点击恢复默认自适应视口"
+                onClick={() => setViewportPresetId("default")}
+              >
+                {formatViewportSizeBadge(activeViewportPreset)}
+              </button>
+            ) : null}
+            {Math.abs(zoom - 1) > 0.005 ? (
+              <button
+                type="button"
+                className="aib-fps-pill mono"
+                style={{ pointerEvents: "auto", cursor: "pointer" }}
+                title="点击重置缩放至 100%"
+                onClick={() => applyZoomDirection("reset")}
+              >
+                {formatZoomBadge(zoom)}
+              </button>
+            ) : null}
             {isEphemeralProfile ? (
               <span className="aib-ephemeral-pill mono" title="独立临时无痕上下文（关闭即清理）">
                 <Shield size={11} />
@@ -1083,6 +2253,71 @@ export function AiBrowserTabPane({
               </span>
             ) : null}
           </div>
+
+          {urlSuggestionsOpen ? (
+            <div
+              role="listbox"
+              aria-label="地址栏建议"
+              data-testid="browser-omnibox-suggestions"
+              style={{
+                position: "absolute",
+                left: 0,
+                right: 0,
+                top: "calc(100% + 4px)",
+                zIndex: 60,
+                padding: 4,
+                borderRadius: 10,
+                border: "1px solid var(--divider)",
+                background: "var(--surface)",
+                boxShadow: "var(--shadow-lg)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 2,
+              }}
+            >
+              {omniboxSuggestions.map((item, idx) => (
+                <button
+                  key={`${item.kind}:${item.url}:${item.tabId ?? ""}`}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === omniboxActiveIdx}
+                  className={`aib-menu-item${idx === omniboxActiveIdx ? " is-active" : ""}`}
+                  style={{
+                    background: idx === omniboxActiveIdx ? "var(--accent-soft)" : undefined,
+                  }}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    if (item.kind === "open-tab" && item.tabId) {
+                      setUrlFocused(false);
+                      void runAct("switch", { op: "tabs", tabAction: "switch", page: item.tabId });
+                    } else {
+                      void navigateToUrl(item.url);
+                    }
+                  }}
+                >
+                  <span className="aib-menu-icon is-page">
+                    {item.kind === "search" ? (
+                      <Search size={12} />
+                    ) : item.kind === "history" ? (
+                      <Clock size={12} />
+                    ) : (
+                      <Globe size={12} />
+                    )}
+                  </span>
+                  <span className="aib-menu-label">{item.title || item.url}</span>
+                  <span className="aib-menu-meta mono">
+                    {item.kind === "open-tab"
+                      ? "已打开"
+                      : item.kind === "history"
+                        ? "历史"
+                        : item.kind === "search"
+                          ? "搜索"
+                          : "访问"}
+                  </span>
+                </button>
+              ))}
+            </div>
+          ) : null}
         </form>
 
         <div className="aib-end-group">
@@ -1135,7 +2370,69 @@ export function AiBrowserTabPane({
             </PocketButton>
           ) : null}
 
-          {cefReady && !cefTab?.windowed ? (
+          {!collapsedStages.has("grab") ? (
+            <PocketIconButton
+              size="sm"
+              className="aib-icon-btn"
+              active={grabState.status !== "idle" && grabState.intent === "copy"}
+              tooltip="抓取页面元素上下文"
+              aria-label="抓取页面元素上下文"
+              onClick={() => handleToggleGrabIntent("copy")}
+            >
+              <Crosshair size={14} />
+            </PocketIconButton>
+          ) : null}
+
+          {!collapsedStages.has("annotate") ? (
+            <PocketIconButton
+              size="sm"
+              className="aib-icon-btn"
+              active={grabState.status !== "idle" && grabState.intent === "annotate"}
+              tooltip={
+                pageAnnotations.length > 0
+                  ? `页面批注（已有 ${pageAnnotations.length} 条）`
+                  : "添加设计批注"
+              }
+              aria-label="添加设计批注"
+              onClick={() => handleToggleGrabIntent("annotate")}
+            >
+              <MessageSquarePlus size={14} />
+            </PocketIconButton>
+          ) : null}
+
+          {!collapsedStages.has("draw") ? (
+            <PocketIconButton
+              size="sm"
+              className="aib-icon-btn"
+              active={effectiveMarkupActive}
+              disabled={!effectiveMarkupActive && !hasLiveSession && !onRequestMarkup}
+              tooltip={
+                effectiveMarkupActive
+                  ? "退出截图涂鸦标注"
+                  : !hasLiveSession && !onRequestMarkup
+                    ? "打开页面后可截图涂鸦标注"
+                    : "截图涂鸦标注"
+              }
+              aria-label="截图涂鸦标注"
+              onClick={handleRequestMarkup}
+            >
+              <Pencil size={13.5} />
+            </PocketIconButton>
+          ) : null}
+
+          <button
+            ref={historyBtnRef}
+            type="button"
+            className={`pk-icon-btn sm aib-icon-btn${historyPos ? " active" : ""}`}
+            aria-label="浏览历史"
+            aria-expanded={historyPos !== null}
+            title="浏览历史"
+            onClick={toggleHistoryPopover}
+          >
+            <Clock size={14} />
+          </button>
+
+          {cefReady && !cefTab?.windowed && !collapsedStages.has("external") ? (
             <PocketIconButton
               size="sm"
               className="aib-icon-btn"
@@ -1148,7 +2445,7 @@ export function AiBrowserTabPane({
             </PocketIconButton>
           ) : null}
 
-          {isLocalHost && native.cookieImportSupported() ? (
+          {isLocalHost && native.cookieImportSupported() && !collapsedStages.has("import") ? (
             <CookieImportButton
               compact
               currentHost={currentUrlHost}
@@ -1336,7 +2633,7 @@ export function AiBrowserTabPane({
                 zoom={zoom}
                 pan={pan}
                 onPanChange={setPan}
-                onZoomChange={setZoom}
+                onZoomChange={(nextZoom) => setZoom(clampZoomFactor(nextZoom))}
                 latchedMods={[]}
                 onConsumeLatchedMods={() => {}}
                 onSendInput={handleSendInput}
@@ -1441,6 +2738,162 @@ export function AiBrowserTabPane({
               </div>
             </div>
           )}
+
+          {/* Find-in-page floating bar */}
+          <BrowserFindBar
+            state={findState}
+            onQueryChange={(q) => setFindState((prev) => setFindQuery(prev, q))}
+            onCommitQuery={(q) => void runFindInPage(q, 0)}
+            onFindNext={() => void runFindInPage(findState.query, 1)}
+            onFindPrev={() => void runFindInPage(findState.query, -1)}
+            onClose={() => setFindState((prev) => closeFindInPage(prev))}
+          />
+
+          {/* Element Grab & DOM Design-Feedback Annotations overlay */}
+          <BrowserAnnotationOverlay
+            browserPageId={activeBrowserPageId}
+            currentUrl={currentUrl}
+            stageRect={stageRect}
+            viewport={overlayViewport}
+            grabState={grabState}
+            annotations={pageAnnotations}
+            limitReached={annotationLimitReached}
+            onPickAtPoint={(pt) => void handlePickAtPoint(pt)}
+            onAddAnnotation={handleAddAnnotation}
+            onUpdateAnnotation={(annotationId, patch) =>
+              setAnnotationStore((prev) =>
+                updatePageAnnotation(prev, activeBrowserPageId, annotationId, patch),
+              )
+            }
+            onDeleteAnnotation={(annotationId) =>
+              setAnnotationStore((prev) =>
+                deletePageAnnotation(prev, activeBrowserPageId, annotationId),
+              )
+            }
+            onClearAnnotations={() =>
+              setAnnotationStore((prev) => clearPageAnnotations(prev, activeBrowserPageId))
+            }
+            onCancelPending={() =>
+              setGrabState((prev) => transitionGrabMode(prev, { type: "cancel-annotation" }).state)
+            }
+            onCopyGrabContext={handleCopyGrabContext}
+            onCopyGrabScreenshot={handleCopyGrabScreenshot}
+            onSendToAgent={handleSendAnnotationsToAgent}
+            onDisarm={() => setGrabState((prev) => transitionGrabMode(prev, { type: "reset" }).state)}
+          />
+
+          {/* Load-error classification & backoff recovery banner */}
+          {loadFailure ? (
+            <div
+              role="alert"
+              data-testid="browser-load-failure-banner"
+              style={{
+                position: "absolute",
+                left: 12,
+                right: 12,
+                bottom: 12,
+                zIndex: 26,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                padding: "8px 12px",
+                borderRadius: 10,
+                border: "1px solid var(--line-pink)",
+                background: "var(--surface)",
+                boxShadow: "var(--shadow)",
+                color: "var(--ink)",
+                fontSize: fs(12),
+              }}
+            >
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                <AlertTriangle size={15} style={{ color: "var(--warn-text)", flex: "none" }} />
+                <span className="truncate">{describeLoadFailure(loadFailure.info)}</span>
+              </div>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flex: "none" }}>
+                <PocketButton
+                  size="sm"
+                  variant="soft"
+                  onClick={() => void navigateToUrl(loadFailure.url, loadFailure.attempt + 1)}
+                >
+                  立即重试
+                </PocketButton>
+                <PocketIconButton size="sm" aria-label="忽略提示" onClick={() => setLoadFailure(null)}>
+                  <X size={12} />
+                </PocketIconButton>
+              </div>
+            </div>
+          ) : null}
+
+          {/* Screenshot markup overlay (custom renderMarkupSlot overrides default BrowserMarkupOverlay) */}
+          {hasCustomMarkupSlot ? (
+            renderMarkupSlot
+          ) : shouldRenderDefaultMarkup ? (
+            markupImageSrc ? (
+              <BrowserMarkupOverlay
+                imageSrc={markupImageSrc}
+                initialWidth={Math.max(320, Math.round(stageBox.width || 960))}
+                initialHeight={Math.max(240, Math.round(stageBox.height || 540))}
+                confirmLabel="发送给 Agent"
+                onConfirm={handleConfirmMarkup}
+                onClose={handleCloseMarkup}
+              />
+            ) : (
+              <div
+                role="region"
+                aria-label="截图画板标注"
+                data-testid={markupCaptureError ? "browser-markup-error" : "browser-markup-loading"}
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  zIndex: 40,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  padding: 16,
+                  background: "var(--page)",
+                  color: "var(--ink)",
+                }}
+              >
+                <div className="aib-empty-card">
+                  <div className="aib-empty-head">
+                    <span className="aib-empty-icon">
+                      {markupCaptureError ? (
+                        <AlertTriangle size={18} />
+                      ) : (
+                        <Camera size={18} />
+                      )}
+                    </span>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 700, fontSize: fs(13.5) }}>
+                        {markupCaptureError ? "无法截取当前页面画面" : "正在截取当前页面画面…"}
+                      </div>
+                      <div style={{ fontSize: fs(12), color: "var(--muted)", marginTop: 2 }}>
+                        {markupCaptureError ?? "截取完成后即可使用画笔、箭头、矩形、文字等工具标注并发送给 Agent。"}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="aib-empty-presets">
+                    {markupCaptureError ? (
+                      <PocketButton
+                        size="sm"
+                        variant="primary"
+                        disabled={markupCapturing}
+                        onClick={() => void startMarkupCapture()}
+                      >
+                        <RefreshCw size={12} className={markupCapturing ? "pk-spin" : undefined} />
+                        <span>重新截取</span>
+                      </PocketButton>
+                    ) : null}
+                    <PocketButton size="sm" variant="ghost" onClick={handleCloseMarkup}>
+                      <X size={12} />
+                      <span>取消</span>
+                    </PocketButton>
+                  </div>
+                </div>
+              </div>
+            )
+          ) : null}
         </div>
 
         {/* Collapsible Network Inspector Drawer */}
@@ -1661,7 +3114,13 @@ export function AiBrowserTabPane({
               role="menu"
               aria-label="更多浏览器操作"
               data-testid="ai-browser-more-menu"
-              style={{ left: morePos.left, top: morePos.top }}
+              style={{
+                left: morePos.left,
+                top: morePos.top,
+                width: 248,
+                maxHeight: "calc(100vh - 24px)",
+                overflowY: "auto",
+              }}
             >
               <div className="aib-menu-group-label">页面</div>
               <button
@@ -1715,6 +3174,183 @@ export function AiBrowserTabPane({
                 </span>
                 <span className="aib-menu-label">复制当前网址</span>
               </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                className="aib-menu-item"
+                onClick={() => {
+                  setMorePos(null);
+                  setFindState((prev) => openFindInPage(prev));
+                }}
+              >
+                <span className="aib-menu-icon is-page">
+                  <Search size={13} />
+                </span>
+                <span className="aib-menu-label">页面内查找</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="aib-menu-item"
+                onClick={() => {
+                  setMorePos(null);
+                  toggleHistoryPopover();
+                }}
+              >
+                <span className="aib-menu-icon is-page">
+                  <Clock size={13} />
+                </span>
+                <span className="aib-menu-label">浏览历史</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="aib-menu-item"
+                onClick={() => {
+                  setMorePos(null);
+                  handleToggleGrabIntent("copy");
+                }}
+              >
+                <span className="aib-menu-icon is-page">
+                  <Crosshair size={13} />
+                </span>
+                <span className="aib-menu-label">抓取页面元素</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="aib-menu-item"
+                onClick={() => {
+                  setMorePos(null);
+                  handleToggleGrabIntent("annotate");
+                }}
+              >
+                <span className="aib-menu-icon is-page">
+                  <MessageSquarePlus size={13} />
+                </span>
+                <span className="aib-menu-label">添加设计批注</span>
+                {pageAnnotations.length > 0 ? (
+                  <span className="aib-menu-meta mono">{pageAnnotations.length}</span>
+                ) : null}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className={`aib-menu-item${effectiveMarkupActive ? " is-active" : ""}`}
+                disabled={!effectiveMarkupActive && !hasLiveSession && !onRequestMarkup}
+                onClick={() => {
+                  setMorePos(null);
+                  handleRequestMarkup();
+                }}
+              >
+                <span className="aib-menu-icon is-page">
+                  <Pencil size={13} />
+                </span>
+                <span className="aib-menu-label">截图涂鸦标注</span>
+                {effectiveMarkupActive ? <Check size={13} className="aib-menu-check" /> : null}
+              </button>
+
+              <div className="aib-menu-sep" />
+              <div className="aib-menu-group-label">视图与缩放</div>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 6,
+                  padding: "4px 8px",
+                }}
+              >
+                <span style={{ fontSize: fs(11.5), color: "var(--muted)" }}>缩放</span>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  <PocketIconButton size="sm" aria-label="缩小" onClick={() => applyZoomDirection("out")}>
+                    <Minus size={12} />
+                  </PocketIconButton>
+                  <button
+                    type="button"
+                    className="aib-menu-meta mono"
+                    style={{ cursor: "pointer" }}
+                    title="重置缩放至 100%"
+                    onClick={() => applyZoomDirection("reset")}
+                  >
+                    {formatZoomBadge(zoom)}
+                  </button>
+                  <PocketIconButton size="sm" aria-label="放大" onClick={() => applyZoomDirection("in")}>
+                    <Plus size={12} />
+                  </PocketIconButton>
+                </div>
+              </div>
+              <div style={{ padding: "4px 8px", display: "flex", flexDirection: "column", gap: 4 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: fs(11), color: "var(--muted)" }}>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    {activeViewportPreset?.mobile ? <Smartphone size={11} /> : <Monitor size={11} />}
+                    <span>视口尺寸</span>
+                  </span>
+                  <span className="mono" style={{ fontSize: fs(10.5) }}>
+                    {activeViewportPreset ? formatViewportSizeBadge(activeViewportPreset) : "自适应"}
+                  </span>
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                  <button
+                    type="button"
+                    className={`pk-btn ${viewportPresetId === "default" ? "primary" : "ghost"} sm`}
+                    style={{ height: 22, padding: "0 7px", fontSize: fs(10.5) }}
+                    onClick={() => setViewportPresetId("default")}
+                  >
+                    自适应
+                  </button>
+                  {VIEWPORT_PRESETS.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      className={`pk-btn ${viewportPresetId === p.id ? "primary" : "ghost"} sm mono`}
+                      style={{ height: 22, padding: "0 6px", fontSize: fs(10) }}
+                      title={`${p.id} (${formatViewportSizeBadge(p)})`}
+                      onClick={() => setViewportPresetId(p.id)}
+                    >
+                      {p.width}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {currentOrigin ? (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 6,
+                    padding: "4px 8px",
+                  }}
+                >
+                  <span style={{ fontSize: fs(11.5), color: "var(--muted)" }}>站点外观</span>
+                  <div className="segmented" role="tablist" aria-label="站点配色模式">
+                    {(
+                      [
+                        { id: "match", label: "自动", icon: Monitor },
+                        { id: "light", label: "浅", icon: Sun },
+                        { id: "dark", label: "深", icon: Moon },
+                      ] as const
+                    ).map((opt) => {
+                      const Icon = opt.icon;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={activeSiteColorScheme === opt.id}
+                          className={activeSiteColorScheme === opt.id ? "active" : undefined}
+                          onClick={() => handleSiteColorSchemeChange(opt.id)}
+                        >
+                          <Icon size={11} />
+                          <span>{opt.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
 
               <div className="aib-menu-sep" />
               <div className="aib-menu-group-label">窗口</div>
@@ -1874,6 +3510,18 @@ export function AiBrowserTabPane({
             document.body,
           )
         : null}
+
+      {/* Browser History Popover */}
+      <BrowserHistoryPopover
+        open={historyPos !== null}
+        anchorPos={historyPos}
+        historyState={historyState}
+        onNavigate={(url) => void navigateToUrl(url)}
+        onRemoveEntry={removeSharedBrowserHistory}
+        onUndoRemove={undoRemoveSharedBrowserHistory}
+        onClearRange={clearSharedBrowserHistory}
+        onClose={() => setHistoryPos(null)}
+      />
 
       {/* A dialog the page opened (alert / confirm / prompt / leave page) */}
       <PocketModal

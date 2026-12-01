@@ -22,6 +22,60 @@ export interface AiBrowserEngineHooks {
   onSpaceClosed?: (spaceId: string) => void;
 }
 
+/**
+ * Scrubs plaintext cookie values from error strings so secrets never leak into HTTP responses or logs.
+ */
+export function scrubCookieValuesFromText(
+  text: string,
+  cookies?: ReadonlyArray<{ value?: unknown }>,
+): string {
+  let out = text;
+  if (Array.isArray(cookies)) {
+    const seen = new Set<string>();
+    for (const c of cookies) {
+      if (typeof c?.value !== "string") continue;
+      const val = c.value;
+      if (val.length < 3 || seen.has(val)) continue;
+      seen.add(val);
+      if (out.includes(val)) {
+        out = out.split(val).join("[REDACTED]");
+      }
+      try {
+        const enc = encodeURIComponent(val);
+        if (enc !== val && enc.length >= 3 && out.includes(enc)) {
+          out = out.split(enc).join("[REDACTED]");
+        }
+      } catch {
+        // ignore invalid surrogate sequences
+      }
+    }
+  }
+  out = out.replace(/("value"\s*:\s*")[^"]*(")/gi, "$1[REDACTED]$2");
+  out = out.replace(/(\bvalue\s*=\s*)[^\s,;)}\]]+/gi, "$1[REDACTED]");
+  return out;
+}
+
+function countDistinctCookieDomains(
+  cookies?: ReadonlyArray<{ domain?: unknown; url?: unknown }>,
+): number {
+  if (!Array.isArray(cookies) || !cookies.length) return 0;
+  const set = new Set<string>();
+  for (const c of cookies) {
+    if (typeof c?.domain === "string" && c.domain.trim()) {
+      const host = c.domain.trim().replace(/^\.+/, "").toLowerCase();
+      if (host) set.add(host);
+    } else if (typeof c?.url === "string" && c.url.trim()) {
+      try {
+        const host = new URL(c.url.trim()).hostname.toLowerCase();
+        if (host) set.add(host);
+      } catch {
+        // ignore invalid url
+      }
+    }
+  }
+  return set.size;
+}
+
 interface ManagedPage {
   label: string;
   pageId: string;
@@ -1961,7 +2015,22 @@ export class AiBrowserEngine {
         if (!isUserActor) {
           throw makeEngineError("forbidden", "仅用户操作允许导入浏览器登录态 Cookie");
         }
-        const { applied, rejected } = await curSess.setCookies(params.cookies ?? []);
+        const rawCookies = Array.isArray(params.cookies) ? params.cookies : [];
+        let setRes: number | { applied: number; rejected: number; domains?: number };
+        try {
+          setRes = await curSess.setCookies(rawCookies);
+        } catch (err) {
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const safeMsg = scrubCookieValuesFromText(rawMsg, rawCookies);
+          const code = (err as { code?: string })?.code;
+          throw code ? makeEngineError(code, safeMsg) : new Error(safeMsg);
+        }
+        const applied = typeof setRes === "number" ? setRes : (setRes?.applied ?? 0);
+        const rejected = typeof setRes === "number" ? 0 : (setRes?.rejected ?? 0);
+        const domains =
+          typeof setRes === "object" && setRes !== null && typeof setRes.domains === "number"
+            ? setRes.domains
+            : countDistinctCookieDomains(rawCookies);
         const srcLabel = params.sourceLabel?.trim();
         if (srcLabel && applied > 0) {
           sp.profileLabel = srcLabel.includes("登录态") ? srcLabel : `${srcLabel} 登录态`;
@@ -1983,8 +2052,12 @@ export class AiBrowserEngine {
           documentGeneration: curPg.documentGeneration,
           applied,
           rejected,
-          note: rejected > 0 ? `已导入 ${applied} 条 Cookie（跳过 ${rejected} 条无效项）` : `已导入 ${applied} 条 Cookie`,
-        } as RpcResult<"browser.act"> & { applied: number; rejected: number };
+          domains,
+          note:
+            rejected > 0
+              ? `已导入 ${applied} 条 Cookie（${domains} 个站点，跳过 ${rejected} 条无效项）`
+              : `已导入 ${applied} 条 Cookie（${domains} 个站点）`,
+        } as RpcResult<"browser.act"> & { applied: number; rejected: number; domains: number };
       }
 
       if (op === "navigate") {

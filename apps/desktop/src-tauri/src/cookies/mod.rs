@@ -142,7 +142,7 @@ const BROWSERS: &[Browser] = &[
         name: "Helium",
         mac_dir: "net.imput.helium",
         win_dir: "",
-        keychain: ("Helium Safe Storage", "Helium"),
+        keychain: ("Helium Storage Key", "Helium"),
     },
     Browser {
         id: "dia",
@@ -244,7 +244,9 @@ fn cookies_file(profile_dir: &Path) -> Option<PathBuf> {
 }
 
 fn profiles(user_data: &Path) -> Vec<Profile> {
-    let names: BTreeMap<String, String> = std::fs::read_to_string(user_data.join("Local State"))
+    let mut known_dirs = std::collections::BTreeSet::new();
+    let mut names: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(info_cache) = std::fs::read_to_string(user_data.join("Local State"))
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .and_then(|v| {
@@ -252,23 +254,34 @@ fn profiles(user_data: &Path) -> Vec<Profile> {
                 .and_then(|c| c.as_object())
                 .cloned()
         })
-        .map(|m| {
-            m.into_iter()
-                .filter_map(|(dir, info)| {
-                    info.get("name")
-                        .and_then(|n| n.as_str())
-                        .map(|n| (dir, n.to_string()))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    {
+        for (dir, info) in info_cache {
+            if dir.is_empty() || dir.contains(['/', '\\']) || dir.contains("..") {
+                continue;
+            }
+            known_dirs.insert(dir.clone());
+            if let Some(display) = info
+                .get("name")
+                .and_then(|n| n.as_str())
+                .or_else(|| info.get("shortcut_name").and_then(|n| n.as_str()))
+                .filter(|n| !n.trim().is_empty())
+            {
+                names.insert(dir, display.to_string());
+            }
+        }
+    }
     let mut out: Vec<Profile> = std::fs::read_dir(user_data)
         .map(|rd| {
             rd.flatten()
                 .filter_map(|e| {
+                    let path = e.path();
+                    if !path.is_dir() {
+                        return None;
+                    }
                     let id = e.file_name().to_string_lossy().into_owned();
-                    let is_profile = id == "Default" || id.starts_with("Profile ");
-                    (is_profile && cookies_file(&e.path()).is_some()).then(|| Profile {
+                    let matches_profile =
+                        known_dirs.contains(&id) || id == "Default" || id.starts_with("Profile ");
+                    (matches_profile && cookies_file(&path).is_some()).then(|| Profile {
                         name: names.get(&id).cloned().unwrap_or_else(|| id.clone()),
                         id,
                     })
@@ -278,6 +291,27 @@ fn profiles(user_data: &Path) -> Vec<Profile> {
         .unwrap_or_default();
     out.sort_by(|a, b| (a.id != "Default", &a.id).cmp(&(b.id != "Default", &b.id)));
     out
+}
+
+#[cfg(target_os = "macos")]
+fn safari_cookies_path() -> Option<PathBuf> {
+    let h = home()?;
+    let candidates = [
+        h.join("Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies"),
+        h.join("Library/Cookies/Cookies.binarycookies"),
+    ];
+    candidates
+        .iter()
+        .find(|p| p.exists())
+        .cloned()
+        .or_else(|| candidates.into_iter().next())
+}
+
+#[cfg(target_os = "macos")]
+fn is_permission_denied(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || err.raw_os_error() == Some(libc::EPERM)
+        || err.raw_os_error() == Some(libc::EACCES)
 }
 
 pub fn sources() -> Vec<Source> {
@@ -320,15 +354,31 @@ pub fn sources() -> Vec<Source> {
     }
     #[cfg(target_os = "macos")]
     if home().is_some_and(|h| h.join("Library/Containers/com.apple.Safari").exists()) {
-        out.push(Source {
-            id: "safari",
-            name: "Safari",
-            profiles: Vec::new(),
-            importable: false,
-            note: Some(
-                "Safari 的 Cookie 只有获得「完全磁盘访问权限」才能读取，暂不支持导入".into(),
-            ),
-        });
+        let safari_readable = safari_cookies_path()
+            .and_then(|p| std::fs::File::open(p).ok())
+            .is_some();
+        if safari_readable {
+            out.push(Source {
+                id: "safari",
+                name: "Safari",
+                profiles: vec![Profile {
+                    id: "Default".into(),
+                    name: "Safari".into(),
+                }],
+                importable: true,
+                note: Some("可直接读取 Safari 的 Cookies.binarycookies 进行全量导入".into()),
+            });
+        } else {
+            out.push(Source {
+                id: "safari",
+                name: "Safari",
+                profiles: Vec::new(),
+                importable: false,
+                note: Some(
+                    "读取 Safari 的 Cookies.binarycookies 需要先授予「完全磁盘访问权限」".into(),
+                ),
+            });
+        }
     }
     out
 }
@@ -451,7 +501,14 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// One decrypted cookie, ready for the webview.
+/// CHIPS partition key metadata (`top_frame_site_key`, `has_cross_site_ancestor`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionKey {
+    pub top_level_site: String,
+    pub has_cross_site_ancestor: bool,
+}
+
+/// One decrypted cookie, ready for the webview or CDP/CEF cookie store.
 pub struct Plain {
     pub host_key: String,
     pub name: String,
@@ -462,6 +519,319 @@ pub struct Plain {
     pub http_only: bool,
     /// -1 unspecified, 0 none, 1 lax, 2 strict (Chromium's values).
     pub same_site: i64,
+    pub partition_key: Option<PartitionKey>,
+}
+
+const SAFARI_CORE_DATA_EPOCH_OFFSET: f64 = 978_307_200.0;
+
+fn read_be_u32(data: &[u8], off: usize) -> Option<u32> {
+    let slice = data.get(off..off + 4)?;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_le_u32(data: &[u8], off: usize) -> Option<u32> {
+    let slice = data.get(off..off + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_le_f64(data: &[u8], off: usize) -> Option<f64> {
+    let slice = data.get(off..off + 8)?;
+    Some(f64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn read_cstr(data: &[u8], off: usize) -> Option<String> {
+    let tail = data.get(off..)?;
+    let nul = tail.iter().position(|&b| b == 0)?;
+    Some(String::from_utf8_lossy(&tail[..nul]).into_owned())
+}
+
+/// Parses Apple's `Cookies.binarycookies` format into normalized `Plain` cookies.
+pub fn parse_safari_binary_cookies(
+    bytes: &[u8],
+    wanted: &[String],
+    include_session: bool,
+    now: i64,
+    result: &mut ImportResult,
+) -> Result<Vec<Plain>, String> {
+    if bytes.len() < 8 || &bytes[0..4] != b"cook" {
+        return Err("Safari Cookies.binarycookies 格式无效".into());
+    }
+    let num_pages = read_be_u32(bytes, 4).unwrap_or(0) as usize;
+    let mut header_off = 8usize;
+    let mut page_sizes = Vec::with_capacity(num_pages.min(4096));
+    for _ in 0..num_pages {
+        let Some(sz) = read_be_u32(bytes, header_off) else {
+            return Err("Safari Cookies.binarycookies 页头截断".into());
+        };
+        page_sizes.push(sz as usize);
+        header_off += 4;
+    }
+
+    let mut page_off = header_off;
+    let mut out = Vec::new();
+    for page_size in page_sizes {
+        let Some(page) = bytes.get(page_off..page_off.saturating_add(page_size)) else {
+            break;
+        };
+        page_off = page_off.saturating_add(page_size);
+        if page.len() < 8 || read_be_u32(page, 0) != Some(0x0000_0100) {
+            continue;
+        }
+        let num_cookies = read_le_u32(page, 4).unwrap_or(0) as usize;
+        for idx in 0..num_cookies {
+            let Some(cookie_off) = read_le_u32(page, 8 + idx * 4) else {
+                break;
+            };
+            let start = cookie_off as usize;
+            let Some(rec_size) = read_le_u32(page, start) else {
+                continue;
+            };
+            let Some(rec) = page.get(start..start.saturating_add(rec_size as usize)) else {
+                continue;
+            };
+            if rec.len() < 56 {
+                continue;
+            }
+            let flags = read_le_u32(rec, 8).unwrap_or(0);
+            let url_off = read_le_u32(rec, 16).unwrap_or(0) as usize;
+            let name_off = read_le_u32(rec, 20).unwrap_or(0) as usize;
+            let path_off = read_le_u32(rec, 24).unwrap_or(0) as usize;
+            let value_off = read_le_u32(rec, 28).unwrap_or(0) as usize;
+            let exp_raw = read_le_f64(rec, 40).unwrap_or(0.0);
+
+            let Some(host) = read_cstr(rec, url_off) else {
+                continue;
+            };
+            let Some(name) = read_cstr(rec, name_off) else {
+                continue;
+            };
+            let path = read_cstr(rec, path_off).unwrap_or_else(|| "/".to_string());
+            let value = read_cstr(rec, value_off).unwrap_or_default();
+
+            if host.is_empty()
+                || name.is_empty()
+                || !domain_matches(&host, wanted)
+                || is_tls_bound_cookie(&name)
+            {
+                continue;
+            }
+
+            let expires = if exp_raw.is_finite() && exp_raw > 0.0 {
+                Some((exp_raw + SAFARI_CORE_DATA_EPOCH_OFFSET).floor() as i64)
+            } else {
+                None
+            };
+            if let Some(t) = expires {
+                if t <= now {
+                    result.expired += 1;
+                    continue;
+                }
+            } else if !include_session {
+                result.session += 1;
+                continue;
+            }
+
+            out.push(Plain {
+                host_key: host,
+                name,
+                value,
+                path: if path.is_empty() { "/".into() } else { path },
+                expires,
+                secure: (flags & 0x1) != 0,
+                http_only: (flags & 0x4) != 0,
+                same_site: -1,
+                partition_key: None,
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn safari_domains_from_bytes(bytes: &[u8]) -> Result<Vec<DomainCount>, String> {
+    let mut ignored = ImportResult::default();
+    let plains = parse_safari_binary_cookies(bytes, &["*".to_string()], true, 0, &mut ignored)?;
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for p in plains {
+        *counts.entry(base_domain(&p.host_key)).or_default() += 1;
+    }
+    let mut out: Vec<DomainCount> = counts
+        .into_iter()
+        .map(|(domain, count)| DomainCount { domain, count })
+        .collect();
+    out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.domain.cmp(&b.domain)));
+    Ok(out)
+}
+
+/// Parses a JSON cookie array (`[...]` or `{ "cookies": [...] }`) exported from browsers or tools.
+pub fn parse_json_cookie_file(
+    raw: &str,
+    include_session: bool,
+    now: i64,
+    result: &mut ImportResult,
+) -> Result<Vec<Plain>, String> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(raw).map_err(|_| "Cookie JSON 文件格式无效".to_string())?;
+    let items = parsed
+        .as_array()
+        .or_else(|| parsed.get("cookies").and_then(|v| v.as_array()))
+        .ok_or_else(|| "Cookie JSON 文件应为数组或包含 cookies 数组的对象".to_string())?;
+
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            result.failed += 1;
+            continue;
+        };
+        let name = obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            result.failed += 1;
+            continue;
+        }
+        if is_tls_bound_cookie(&name) {
+            continue;
+        }
+        let value = obj
+            .get("value")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let raw_domain = obj
+            .get("domain")
+            .or_else(|| obj.get("hostKey"))
+            .or_else(|| obj.get("host"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let raw_url = obj
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let host_only_flag = obj
+            .get("hostOnly")
+            .or_else(|| obj.get("host_only"))
+            .and_then(|v| v.as_bool());
+
+        let mut host_key = if let Some(d) = raw_domain {
+            d
+        } else if let Some(u) = raw_url.and_then(|u| url::Url::parse(u).ok()) {
+            u.host_str().unwrap_or("").to_string()
+        } else {
+            result.failed += 1;
+            continue;
+        };
+        if host_key.trim_start_matches('.').is_empty() {
+            result.failed += 1;
+            continue;
+        }
+        if let Some(host_only) = host_only_flag {
+            if host_only {
+                host_key = host_key.trim_start_matches('.').to_string();
+            } else if !host_key.starts_with('.') {
+                host_key = format!(".{host_key}");
+            }
+        }
+
+        let path = obj
+            .get("path")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("/")
+            .to_string();
+        let secure = obj
+            .get("secure")
+            .or_else(|| obj.get("isSecure"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let http_only = obj
+            .get("httpOnly")
+            .or_else(|| obj.get("http_only"))
+            .or_else(|| obj.get("isHttpOnly"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let same_site = match obj.get("sameSite").or_else(|| obj.get("same_site")) {
+            Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(-1),
+            Some(serde_json::Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                "none" | "no_restriction" => 0,
+                "lax" => 1,
+                "strict" => 2,
+                _ => -1,
+            },
+            _ => -1,
+        };
+        let is_session = obj
+            .get("session")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let exp_num = if is_session {
+            None
+        } else {
+            obj.get("expires")
+                .or_else(|| obj.get("expirationDate"))
+                .or_else(|| obj.get("expiry"))
+                .and_then(|v| v.as_f64())
+                .filter(|&v| v.is_finite() && v > 0.0)
+                .map(|v| v.floor() as i64)
+        };
+        if let Some(t) = exp_num {
+            if t <= now {
+                result.expired += 1;
+                continue;
+            }
+        } else if !include_session {
+            result.session += 1;
+            continue;
+        }
+        let partition_key = obj
+            .get("partitionKey")
+            .or_else(|| obj.get("partition_key"))
+            .and_then(|pk| {
+                if let Some(s) = pk.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(PartitionKey {
+                        top_level_site: s.to_string(),
+                        has_cross_site_ancestor: false,
+                    })
+                } else {
+                    let top = pk
+                        .get("topLevelSite")
+                        .or_else(|| pk.get("top_level_site"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    let cross = pk
+                        .get("hasCrossSiteAncestor")
+                        .or_else(|| pk.get("has_cross_site_ancestor"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    Some(PartitionKey {
+                        top_level_site: top.to_string(),
+                        has_cross_site_ancestor: cross,
+                    })
+                }
+            });
+
+        out.push(Plain {
+            host_key,
+            name,
+            value,
+            path,
+            expires: exp_num,
+            secure,
+            http_only,
+            same_site,
+            partition_key,
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -478,6 +848,12 @@ mod read {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    fn file_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+        let meta = std::fs::metadata(path).ok()?;
+        let modified = meta.modified().ok()?;
+        Some((meta.len(), modified))
     }
 
     pub fn copy_db(src: &Path, browser_name: &str) -> Result<Copy, String> {
@@ -499,19 +875,42 @@ mod read {
             db: dir.join("Cookies"),
             dir,
         };
-        if let Err(e) = std::fs::copy(src, &copy.db) {
-            // Windows: ERROR_SHARING_VIOLATION while the browser has the file open.
-            return Err(if e.raw_os_error() == Some(32) {
-                format!("{browser_name} 正在运行，请先完全退出它（包括后台），再导入")
-            } else {
-                format!("无法读取 {browser_name} 的 Cookie：{e}")
-            });
-        }
-        for ext in ["-wal", "-shm", "-journal"] {
-            let side = PathBuf::from(format!("{}{ext}", src.display()));
-            if side.is_file() {
-                let _ = std::fs::copy(&side, copy.dir.join(format!("Cookies{ext}")));
+        let wal_src = PathBuf::from(format!("{}-wal", src.display()));
+        let journal_src = PathBuf::from(format!("{}-journal", src.display()));
+        let max_attempts = 3usize;
+        for attempt in 0..max_attempts {
+            let before = (
+                file_stamp(src),
+                file_stamp(&wal_src),
+                file_stamp(&journal_src),
+            );
+            for ext in ["-wal", "-shm", "-journal"] {
+                let _ = std::fs::remove_file(copy.dir.join(format!("Cookies{ext}")));
             }
+            if let Err(e) = std::fs::copy(src, &copy.db) {
+                // Windows: ERROR_SHARING_VIOLATION while the browser has the file open.
+                return Err(if e.raw_os_error() == Some(32) {
+                    format!("{browser_name} 正在运行，请先完全退出它（包括后台），再导入")
+                } else {
+                    format!("无法读取 {browser_name} 的 Cookie：{e}")
+                });
+            }
+            for ext in ["-wal", "-shm", "-journal"] {
+                let side = PathBuf::from(format!("{}{ext}", src.display()));
+                if side.is_file() {
+                    let _ = std::fs::copy(&side, copy.dir.join(format!("Cookies{ext}")));
+                }
+            }
+            let after = (
+                file_stamp(src),
+                file_stamp(&wal_src),
+                file_stamp(&journal_src),
+            );
+            if before == after || attempt + 1 == max_attempts {
+                return Ok(copy);
+            }
+            // Retry briefly when the running browser writes or checkpoints WAL mid-copy.
+            std::thread::sleep(std::time::Duration::from_millis(25 * (attempt as u64 + 1)));
         }
         Ok(copy)
     }
@@ -563,9 +962,23 @@ mod read {
                     secure: r.int(5) != 0,
                     http_only: r.int(6) != 0,
                     same_site: r.int(7),
+                    partition_key: None,
                 });
             })?;
         Ok(out)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read_safari_bytes() -> Result<Vec<u8>, String> {
+        let path = safari_cookies_path()
+            .ok_or_else(|| "没有找到 Safari 的 Cookies.binarycookies 文件".to_string())?;
+        std::fs::read(&path).map_err(|e| {
+            if is_permission_denied(&e) {
+                "无法读取 Safari 的 Cookies.binarycookies：请先在「系统设置 › 隐私与安全性 › 完全磁盘访问权限」中允许 Herdr Pocket 后重试".to_string()
+            } else {
+                format!("无法读取 Safari 的 Cookies.binarycookies：{e}")
+            }
+        })
     }
 
     pub fn open(
@@ -584,6 +997,11 @@ mod read {
     }
 
     pub fn domains(browser_id: &str, profile: &str) -> Result<Vec<DomainCount>, String> {
+        #[cfg(target_os = "macos")]
+        if browser_id == "safari" {
+            let bytes = read_safari_bytes()?;
+            return safari_domains_from_bytes(&bytes);
+        }
         if browser_id == "firefox" {
             let copy = open_firefox(profile)?;
             let db = sqlite::Db::open(&copy.db)?;
@@ -596,7 +1014,6 @@ mod read {
                 .map(|(domain, count)| DomainCount { domain, count })
                 .collect();
             out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.domain.cmp(&b.domain)));
-            out.truncate(1000);
             return Ok(out);
         }
         let (_, _, copy) = open(browser_id, profile)?;
@@ -610,7 +1027,6 @@ mod read {
             .map(|(domain, count)| DomainCount { domain, count })
             .collect();
         out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.domain.cmp(&b.domain)));
-        out.truncate(1000);
         Ok(out)
     }
 
@@ -705,30 +1121,61 @@ mod read {
         secure: bool,
         http_only: bool,
         same_site: i64,
+        top_frame_site_key: String,
+        has_cross_site_ancestor: bool,
+    }
+
+    fn cookie_table_columns(db: &sqlite::Db) -> (bool, bool) {
+        let mut has_top_frame = false;
+        let mut has_cross_site = false;
+        if let Ok(mut st) = db.prepare("PRAGMA table_info(cookies)") {
+            let _ = st.each(|r| {
+                let col = r.text(1);
+                if col == "top_frame_site_key" {
+                    has_top_frame = true;
+                } else if col == "has_cross_site_ancestor" {
+                    has_cross_site = true;
+                }
+            });
+        }
+        (has_top_frame, has_cross_site)
     }
 
     /// The rows of a (copied) Cookies database for `wanted`, and its schema version.
     pub fn query(db_path: &Path, wanted: &[String]) -> Result<(i64, Vec<Raw>), String> {
         let db = sqlite::Db::open(db_path)?;
         let version = db_version(&db);
+        let (has_top_frame, has_cross_site) = cookie_table_columns(&db);
+        let sql = match (has_top_frame, has_cross_site) {
+            (true, true) => {
+                "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite, top_frame_site_key, has_cross_site_ancestor FROM cookies"
+            }
+            (true, false) => {
+                "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite, top_frame_site_key, 0 FROM cookies"
+            }
+            (false, _) => {
+                "SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite, '', 0 FROM cookies"
+            }
+        };
         let mut rows = Vec::new();
-        db.prepare("SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite FROM cookies")?
-            .each(|r| {
-                let host = r.text(0);
-                if domain_matches(&host, wanted) {
-                    rows.push(Raw {
-                        host,
-                        name: r.text(1),
-                        value: r.text(2),
-                        enc: r.blob(3),
-                        path: r.text(4),
-                        expires_utc: r.int(5),
-                        secure: r.int(6) != 0,
-                        http_only: r.int(7) != 0,
-                        same_site: r.int(8),
-                    });
-                }
-            })?;
+        db.prepare(sql)?.each(|r| {
+            let host = r.text(0);
+            if domain_matches(&host, wanted) {
+                rows.push(Raw {
+                    host,
+                    name: r.text(1),
+                    value: r.text(2),
+                    enc: r.blob(3),
+                    path: r.text(4),
+                    expires_utc: r.int(5),
+                    secure: r.int(6) != 0,
+                    http_only: r.int(7) != 0,
+                    same_site: r.int(8),
+                    top_frame_site_key: r.text(9),
+                    has_cross_site_ancestor: r.int(10) != 0,
+                });
+            }
+        })?;
         Ok((version, rows))
     }
 
@@ -740,6 +1187,12 @@ mod read {
         include_session: bool,
         result: &mut ImportResult,
     ) -> Result<Vec<Plain>, String> {
+        #[cfg(target_os = "macos")]
+        if browser_id == "safari" {
+            let bytes = read_safari_bytes()?;
+            let now = chrono::Utc::now().timestamp();
+            return parse_safari_binary_cookies(&bytes, wanted, include_session, now, result);
+        }
         if browser_id == "firefox" {
             let copy = open_firefox(profile)?;
             let now = chrono::Utc::now().timestamp();
@@ -800,6 +1253,8 @@ mod read {
                 secure,
                 http_only,
                 same_site,
+                top_frame_site_key,
+                has_cross_site_ancestor,
             } = r;
             let expires = chrome_time_to_unix(expires_utc);
             let value = if !value.is_empty() || enc.is_empty() {
@@ -830,6 +1285,11 @@ mod read {
                     }
                 }
             };
+            let top_site = top_frame_site_key.trim();
+            let partition_key = (!top_site.is_empty()).then(|| PartitionKey {
+                top_level_site: top_site.to_string(),
+                has_cross_site_ancestor,
+            });
             out.push(Plain {
                 host_key: host,
                 name,
@@ -839,6 +1299,7 @@ mod read {
                 secure,
                 http_only,
                 same_site,
+                partition_key,
             });
         }
         Ok(out)
@@ -888,7 +1349,8 @@ fn build_ns_http_cookie(p: Plain) -> Option<objc2::rc::Retained<objc2_foundation
     use objc2::runtime::AnyObject;
     use objc2_foundation::{
         ns_string, NSDate, NSHTTPCookie, NSHTTPCookieDomain, NSHTTPCookieExpires, NSHTTPCookieName,
-        NSHTTPCookieOriginURL, NSHTTPCookiePath, NSHTTPCookiePropertyKey, NSHTTPCookieSecure,
+        NSHTTPCookieOriginURL, NSHTTPCookiePath, NSHTTPCookiePropertyKey, NSHTTPCookieSameSiteLax,
+        NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteStrict, NSHTTPCookieSecure,
         NSHTTPCookieValue, NSHTTPCookieVersion, NSMutableDictionary, NSString, NSURL,
     };
 
@@ -899,6 +1361,8 @@ fn build_ns_http_cookie(p: Plain) -> Option<objc2::rc::Retained<objc2_foundation
         return None;
     }
     let is_host_prefix = name_s.starts_with("__Host-");
+    let is_secure_prefix = name_s.starts_with("__Secure-");
+    let effective_secure = is_host_prefix || is_secure_prefix || p.secure;
     let path_s = if is_host_prefix || p.path.is_empty() {
         "/"
     } else {
@@ -918,11 +1382,7 @@ fn build_ns_http_cookie(p: Plain) -> Option<objc2::rc::Retained<objc2_foundation
     let host_only = is_host_prefix || !p.host_key.starts_with('.');
     let mut set_origin = false;
     if host_only {
-        let scheme = if is_host_prefix || p.secure {
-            "https"
-        } else {
-            "http"
-        };
+        let scheme = if effective_secure { "https" } else { "http" };
         let origin_str = format!(
             "{scheme}://{bare_host}{}",
             if path_s.starts_with('/') { path_s } else { "/" }
@@ -937,12 +1397,30 @@ fn build_ns_http_cookie(p: Plain) -> Option<objc2::rc::Retained<objc2_foundation
         props.insert(unsafe { NSHTTPCookieDomain }, &*dom);
     }
 
-    if is_host_prefix || p.secure {
+    if effective_secure {
         props.insert(unsafe { NSHTTPCookieSecure }, ns_string!("TRUE"));
     }
 
     if p.http_only {
         props.insert(ns_string!("HttpOnly"), ns_string!("TRUE"));
+    }
+
+    match p.same_site {
+        1 => {
+            props.insert(
+                unsafe { NSHTTPCookieSameSitePolicy },
+                unsafe { NSHTTPCookieSameSiteLax },
+            );
+        }
+        2 => {
+            props.insert(
+                unsafe { NSHTTPCookieSameSitePolicy },
+                unsafe { NSHTTPCookieSameSiteStrict },
+            );
+        }
+        _ => {
+            // NSHTTPCookie treats nil SameSitePolicy as cross-site allowed (SameSite=None / Unspecified).
+        }
     }
 
     if let Some(t) = p.expires {
@@ -1035,31 +1513,12 @@ fn write_macos_persistent_cookies(
         .map_err(|_| "写入内置浏览器 Cookie 超时".to_string())?
 }
 
-/// Reads, decrypts and puts the cookies into the browser panel. Blocking: run off the main thread.
-pub fn import(
+fn write_plains_to_webview(
     app: &tauri::AppHandle,
-    browser_id: &str,
-    profile: &str,
-    wanted: Vec<String>,
-    include_session: bool,
-) -> Result<ImportResult, String> {
-    if crate::config::native().browser_cookie_import == "off" {
-        return Err("设置里关闭了从其他浏览器导入 Cookie".into());
-    }
-    let wanted: Vec<String> = wanted
-        .into_iter()
-        .map(|w| {
-            if w.trim() == "*" {
-                "*".to_string()
-            } else {
-                base_domain(w.trim())
-            }
-        })
-        .filter(|w| !w.is_empty())
-        .collect();
-    if wanted.is_empty() {
-        return Err("请至少选择一个网站".into());
-    }
+    plains: Vec<Plain>,
+    wanted: &[String],
+    result: &mut ImportResult,
+) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let use_persistent_mac_store = crate::browser::macos_major() >= 14;
     #[cfg(not(target_os = "macos"))]
@@ -1071,8 +1530,81 @@ pub fn import(
         Some(crate::browser::webview(app).ok_or_else(|| "请先打开内置浏览器".to_string())?)
     };
 
+    let mut distinct_domains = std::collections::BTreeSet::new();
+    for p in &plains {
+        let dom = base_domain(&p.host_key);
+        if !dom.is_empty() {
+            distinct_domains.insert(dom);
+        }
+    }
+    if !distinct_domains.is_empty() || wanted.iter().any(|w| w == "*") {
+        result.domains = distinct_domains.len();
+    }
+
+    #[cfg(target_os = "macos")]
+    if use_persistent_mac_store {
+        let (imported, failed) = write_macos_persistent_cookies(app, plains)?;
+        result.imported += imported;
+        result.failed += failed;
+    } else if let Some(wv) = webview {
+        for p in plains {
+            match wv.set_cookie(to_cookie(p)) {
+                Ok(()) => result.imported += 1,
+                Err(_) => result.failed += 1,
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(wv) = webview {
+        for p in plains {
+            match wv.set_cookie(to_cookie(p)) {
+                Ok(()) => result.imported += 1,
+                Err(_) => result.failed += 1,
+            }
+        }
+    }
+    if result.imported > 0 {
+        crate::browser::reload_matching_panels(app, wanted);
+    }
+    Ok(())
+}
+
+/// Reads, decrypts and puts the cookies into the browser panel. Blocking: run off the main thread.
+pub fn import(
+    app: &tauri::AppHandle,
+    browser_id: &str,
+    profile: &str,
+    wanted: Vec<String>,
+    include_session: bool,
+) -> Result<ImportResult, String> {
+    if crate::config::native().browser_cookie_import == "off" {
+        return Err("设置里关闭了从其他浏览器导入 Cookie".into());
+    }
+    let mut wanted: Vec<String> = wanted
+        .into_iter()
+        .map(|w| {
+            if w.trim() == "*" {
+                "*".to_string()
+            } else {
+                base_domain(w.trim())
+            }
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        wanted.push("*".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    let use_persistent_mac_store = crate::browser::macos_major() >= 14;
+    #[cfg(not(target_os = "macos"))]
+    let use_persistent_mac_store = false;
+
+    if !use_persistent_mac_store && crate::browser::webview(app).is_none() {
+        return Err("请先打开内置浏览器".to_string());
+    }
+
     let mut result = ImportResult {
-        domains: wanted.len(),
+        domains: if wanted.iter().any(|w| w == "*") { 0 } else { wanted.len() },
         ..Default::default()
     };
     logging::info(
@@ -1098,31 +1630,7 @@ pub fn import(
             return Err(e);
         }
     };
-    #[cfg(target_os = "macos")]
-    if use_persistent_mac_store {
-        let (imported, failed) = write_macos_persistent_cookies(app, plains)?;
-        result.imported += imported;
-        result.failed += failed;
-    } else if let Some(wv) = webview {
-        for p in plains {
-            match wv.set_cookie(to_cookie(p)) {
-                Ok(()) => result.imported += 1,
-                Err(_) => result.failed += 1,
-            }
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    if let Some(wv) = webview {
-        for p in plains {
-            match wv.set_cookie(to_cookie(p)) {
-                Ok(()) => result.imported += 1,
-                Err(_) => result.failed += 1,
-            }
-        }
-    }
-    if result.imported > 0 {
-        crate::browser::reload_matching_panels(app, &wanted);
-    }
+    write_plains_to_webview(app, plains, &wanted, &mut result)?;
     if result.app_bound > 0 {
         result.note = Some(format!("有 {} 个 Cookie 使用了浏览器的应用绑定加密，无法导入；这些网站请在内置浏览器里重新登录", result.app_bound));
     } else if result.imported == 0 && result.failed == 0 {
@@ -1152,6 +1660,13 @@ pub async fn cookie_domains(browser: String, profile: String) -> Result<Vec<Doma
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct CdpCookiePartitionKey {
+    pub top_level_site: String,
+    pub has_cross_site_ancestor: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct CdpCookiePayload {
     pub name: String,
     pub value: String,
@@ -1166,6 +1681,8 @@ pub(crate) struct CdpCookiePayload {
     pub same_site: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partition_key: Option<CdpCookiePartitionKey>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1200,37 +1717,42 @@ fn read_local_browser_bridge() -> Result<HostdBrowserBridgeInfo, String> {
     Ok(info)
 }
 
-#[cfg(any(target_os = "macos", windows))]
-pub(crate) fn build_cdp_cookies_for_injection(
-    browser_id: &str,
-    profile: &str,
-    domains: Vec<String>,
-    include_session: bool,
-) -> Result<(Vec<CdpCookiePayload>, ImportResult), String> {
-    let wanted: Vec<String> = domains
-        .into_iter()
-        .map(|d| d.trim().to_string())
-        .filter(|d| !d.is_empty())
-        .collect();
-    if wanted.is_empty() {
-        return Err("请先选择至少一个网站".into());
+pub(crate) fn build_cookie_batches<T: Serialize>(
+    items: &[T],
+    max_items: usize,
+    max_bytes: usize,
+) -> Vec<&[T]> {
+    if items.is_empty() {
+        return Vec::new();
     }
-    let mut result = ImportResult {
-        domains: if wanted.iter().any(|w| w == "*") { 0 } else { wanted.len() },
-        ..ImportResult::default()
-    };
-    logging::info(
-        "cookie",
-        "local cdp cookie inject started",
-        json!({ "browser": browser_id, "domains": wanted.len(), "all": wanted.iter().any(|w| w == "*"), "includeSession": include_session }),
-    );
-    let plains = read::read(browser_id, profile, &wanted, include_session, &mut result)?;
-    let total_plain = plains.len();
+    let cap_items = max_items.max(1);
+    let cap_bytes = max_bytes.max(4096);
+    let mut batches = Vec::new();
+    let mut start = 0usize;
+    let mut cur_bytes = 0usize;
+    for (idx, item) in items.iter().enumerate() {
+        let item_bytes = serde_json::to_vec(item).map(|v| v.len() + 2).unwrap_or(512);
+        let count = idx - start;
+        if count > 0 && (count >= cap_items || cur_bytes.saturating_add(item_bytes) > cap_bytes) {
+            batches.push(&items[start..idx]);
+            start = idx;
+            cur_bytes = 0;
+        }
+        cur_bytes = cur_bytes.saturating_add(item_bytes);
+    }
+    if start < items.len() {
+        batches.push(&items[start..]);
+    }
+    batches
+}
 
-    const MAX_CDP_COOKIES: usize = 2500;
+pub(crate) fn build_cdp_payloads_from_plains(
+    plains: Vec<Plain>,
+    result: &mut ImportResult,
+) -> Vec<CdpCookiePayload> {
     let mut domain_set = std::collections::BTreeSet::new();
-    let mut cookies = Vec::with_capacity(total_plain.min(MAX_CDP_COOKIES));
-    for p in plains.into_iter().take(MAX_CDP_COOKIES) {
+    let mut cookies = Vec::with_capacity(plains.len());
+    for p in plains {
         if p.name.is_empty() || p.host_key.is_empty() {
             result.failed += 1;
             continue;
@@ -1244,7 +1766,12 @@ pub(crate) fn build_cdp_cookies_for_injection(
         domain_set.insert(base_domain(host_clean));
 
         let is_host_prefix = p.name.starts_with("__Host-");
-        let secure = if is_host_prefix { true } else { p.secure };
+        let is_secure_prefix = p.name.starts_with("__Secure-");
+        let secure = if is_host_prefix || is_secure_prefix {
+            true
+        } else {
+            p.secure
+        };
         let path = if is_host_prefix || p.path.is_empty() {
             "/".to_string()
         } else if p.path.starts_with('/') {
@@ -1271,6 +1798,11 @@ pub(crate) fn build_cdp_cookies_for_injection(
             (None, Some(format!("{scheme}://{bare_host}{path}")))
         };
 
+        let partition_key = p.partition_key.map(|pk| CdpCookiePartitionKey {
+            top_level_site: pk.top_level_site,
+            has_cross_site_ancestor: pk.has_cross_site_ancestor,
+        });
+
         cookies.push(CdpCookiePayload {
             name: p.name,
             value: p.value,
@@ -1281,16 +1813,41 @@ pub(crate) fn build_cdp_cookies_for_injection(
             http_only: p.http_only,
             same_site,
             expires: p.expires,
+            partition_key,
         });
     }
-    if result.domains == 0 {
+    if result.domains == 0 || !domain_set.is_empty() {
         result.domains = domain_set.len();
     }
-    if total_plain > MAX_CDP_COOKIES {
-        result.note = Some(format!(
-            "共匹配 {total_plain} 个 Cookie，本次已按上限导入前 {MAX_CDP_COOKIES} 个；如需其他站点可按域名单独导入"
-        ));
+    cookies
+}
+
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn build_cdp_cookies_for_injection(
+    browser_id: &str,
+    profile: &str,
+    domains: Vec<String>,
+    include_session: bool,
+) -> Result<(Vec<CdpCookiePayload>, ImportResult), String> {
+    let mut wanted: Vec<String> = domains
+        .into_iter()
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        wanted.push("*".to_string());
     }
+    let mut result = ImportResult {
+        domains: if wanted.iter().any(|w| w == "*") { 0 } else { wanted.len() },
+        ..ImportResult::default()
+    };
+    logging::info(
+        "cookie",
+        "local cdp cookie inject started",
+        json!({ "browser": browser_id, "domains": wanted.len(), "all": wanted.iter().any(|w| w == "*"), "includeSession": include_session }),
+    );
+    let plains = read::read(browser_id, profile, &wanted, include_session, &mut result)?;
+    let cookies = build_cdp_payloads_from_plains(plains, &mut result);
     Ok((cookies, result))
 }
 
@@ -1302,6 +1859,60 @@ pub(crate) fn build_cdp_cookies_for_injection(
     _include_session: bool,
 ) -> Result<(Vec<CdpCookiePayload>, ImportResult), String> {
     Err("这个系统暂不支持导入 Cookie".into())
+}
+
+async fn post_cdp_cookie_batches(
+    space_id: &str,
+    source_label: Option<&str>,
+    cookies: &[CdpCookiePayload],
+) -> Result<(usize, usize), String> {
+    const CDP_COOKIE_BATCH_SIZE: usize = 400;
+    const CDP_COOKIE_BATCH_MAX_BYTES: usize = 768 * 1024;
+
+    let bridge = read_local_browser_bridge()?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("无法创建本机回环连接：{e}"))?;
+    let endpoint = format!(
+        "http://127.0.0.1:{}/v1/browser/local-import-cookies",
+        bridge.port
+    );
+
+    let mut total_applied = 0usize;
+    let mut total_rejected = 0usize;
+    for batch in build_cookie_batches(cookies, CDP_COOKIE_BATCH_SIZE, CDP_COOKIE_BATCH_MAX_BYTES) {
+        let payload = json!({
+            "spaceId": space_id,
+            "cookies": batch,
+            "sourceLabel": source_label,
+        });
+        let resp = client
+            .post(&endpoint)
+            .bearer_auth(&bridge.token)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("无法连接本机 AI 浏览器引擎（127.0.0.1:{}）：{e}", bridge.port))?;
+        let status = resp.status();
+        let reply: LocalCookieImportReply = resp
+            .json()
+            .await
+            .unwrap_or(LocalCookieImportReply {
+                applied: None,
+                rejected: None,
+                error: None,
+            });
+        if !status.is_success() {
+            return Err(reply
+                .error
+                .unwrap_or_else(|| format!("本机 AI 浏览器引擎拒绝导入（HTTP {status}）")));
+        }
+        total_applied += reply.applied.unwrap_or(batch.len());
+        total_rejected += reply.rejected.unwrap_or(0);
+    }
+    Ok((total_applied, total_rejected))
 }
 
 /// Reads and decrypts browser cookies strictly inside Rust and injects them directly into the
@@ -1340,44 +1951,9 @@ pub async fn cookie_inject_cdp(
         return Ok(result);
     }
 
-    let bridge = read_local_browser_bridge()?;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("无法创建本机回环连接：{e}"))?;
-    let payload = json!({
-        "spaceId": space_id,
-        "cookies": cookies,
-        "sourceLabel": source_label,
-    });
-    let resp = client
-        .post(format!(
-            "http://127.0.0.1:{}/v1/browser/local-import-cookies",
-            bridge.port
-        ))
-        .bearer_auth(&bridge.token)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| format!("无法连接本机 AI 浏览器引擎（127.0.0.1:{}）：{e}", bridge.port))?;
-    let status = resp.status();
-    let reply: LocalCookieImportReply = resp
-        .json()
-        .await
-        .unwrap_or(LocalCookieImportReply {
-            applied: None,
-            rejected: None,
-            error: None,
-        });
-    if !status.is_success() {
-        return Err(reply
-            .error
-            .unwrap_or_else(|| format!("本机 AI 浏览器引擎拒绝导入（HTTP {status}）")));
-    }
-
-    let applied = reply.applied.unwrap_or(cookies.len());
-    let rejected = reply.rejected.unwrap_or(0);
+    // Send chunked batches so large multi-domain jars never hit HTTP payload limits or timeouts.
+    let (applied, rejected) =
+        post_cdp_cookie_batches(&space_id, source_label.as_deref(), &cookies).await?;
     result.imported = applied;
     result.failed += rejected;
     if result.app_bound > 0 {
@@ -1394,6 +1970,74 @@ pub async fn cookie_inject_cdp(
         json!({ "browser": browser_for_log, "imported": result.imported, "expired": result.expired, "session": result.session, "appBound": result.app_bound, "failed": result.failed, "domains": result.domains }),
     );
     Ok(result)
+}
+
+/// Imports cookies from a local JSON file (`[...]` or `{ "cookies": [...] }`) into the built-in
+/// browser, standalone CEF CookieManager, or a local AI Chromium CDP space.
+#[tauri::command]
+pub async fn cookie_import_file(
+    app: tauri::AppHandle,
+    path: Option<String>,
+    include_session: Option<bool>,
+    space_id: Option<String>,
+    use_cef_direct: Option<bool>,
+) -> Result<ImportResult, String> {
+    if crate::config::native().browser_cookie_import == "off" {
+        return Err("设置里关闭了从其他浏览器导入 Cookie".into());
+    }
+    let chosen = match path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        Some(p) => p,
+        None => crate::commands::pick_file(app.clone(), None)
+            .await?
+            .ok_or_else(|| "已取消选择文件".to_string())?,
+    };
+    let include_session = include_session.unwrap_or(true);
+    let (plains, mut result) = tauri::async_runtime::spawn_blocking(move || {
+        const MAX_JSON_FILE_BYTES: u64 = 32 * 1024 * 1024;
+        let meta = std::fs::metadata(&chosen).map_err(|e| format!("无法读取 Cookie 文件：{e}"))?;
+        if meta.len() > MAX_JSON_FILE_BYTES {
+            return Err("Cookie JSON 文件过大（上限 32 MB）".into());
+        }
+        let raw =
+            std::fs::read_to_string(&chosen).map_err(|e| format!("无法读取 Cookie 文件：{e}"))?;
+        let mut r = ImportResult::default();
+        let now = chrono::Utc::now().timestamp();
+        let plains = parse_json_cookie_file(&raw, include_session, now, &mut r)?;
+        Ok::<(Vec<Plain>, ImportResult), String>((plains, r))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if use_cef_direct == Some(true) {
+        let payloads = build_cdp_payloads_from_plains(plains, &mut result);
+        return crate::cef_host::import_cdp_payloads_to_cef(payloads, result).await;
+    }
+    if let Some(sid) = space_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        let payloads = build_cdp_payloads_from_plains(plains, &mut result);
+        if payloads.is_empty() {
+            if result.note.is_none() {
+                result.note = Some("文件里没有有效的 Cookie".into());
+            }
+            return Ok(result);
+        }
+        let (applied, rejected) =
+            post_cdp_cookie_batches(&sid, Some("JSON 文件"), &payloads).await?;
+        result.imported = applied;
+        result.failed += rejected;
+        return Ok(result);
+    }
+
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let all = vec!["*".to_string()];
+        write_plains_to_webview(&app_clone, plains, &all, &mut result)?;
+        if result.imported == 0 && result.failed == 0 && result.note.is_none() {
+            result.note = Some("文件里没有有效的 Cookie".into());
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Must stay async: set_cookie deadlocks in a synchronous command on Windows (wry#583).
@@ -1798,6 +2442,7 @@ mod tests {
             secure: true,
             http_only: true,
             same_site: 1,
+            partition_key: None,
         })
         .expect("host-only cookie should build");
         assert_eq!(host_only.domain().to_string(), "example.com");
@@ -1805,6 +2450,12 @@ mod tests {
         assert!(host_only.isSecure());
         assert!(host_only.isHTTPOnly());
         assert!(host_only.expiresDate().is_none());
+        assert_eq!(
+            host_only
+                .sameSitePolicy()
+                .map(|s| s.to_string().to_ascii_lowercase()),
+            Some("lax".to_string())
+        );
 
         let domain_cookie = build_ns_http_cookie(Plain {
             host_key: ".example.com".into(),
@@ -1815,12 +2466,14 @@ mod tests {
             secure: false,
             http_only: false,
             same_site: -1,
+            partition_key: None,
         })
         .expect("domain cookie should build");
         assert_eq!(domain_cookie.domain().to_string(), ".example.com");
         assert!(!domain_cookie.isSecure());
         assert!(!domain_cookie.isHTTPOnly());
         assert!(domain_cookie.expiresDate().is_some());
+        assert!(domain_cookie.sameSitePolicy().is_none());
 
         let host_prefix = build_ns_http_cookie(Plain {
             host_key: ".example.com".into(),
@@ -1831,15 +2484,155 @@ mod tests {
             secure: false,
             http_only: true,
             same_site: 2,
+            partition_key: None,
         })
         .expect("__Host- cookie should coerce path=/ and secure=true");
         assert_eq!(host_prefix.path().to_string(), "/");
         assert!(host_prefix.isSecure());
+        assert_eq!(
+            host_prefix
+                .sameSitePolicy()
+                .map(|s| s.to_string().to_ascii_lowercase()),
+            Some("strict".to_string())
+        );
 
         // Singular setCookie:completionHandler: is available since macOS 10.13 on WKHTTPCookieStore,
         // whereas plural setCookies:completionHandler: only exists on macOS 26+.
         assert!(objc2_web_kit::WKHTTPCookieStore::class()
             .instance_method(objc2::sel!(setCookie:completionHandler:))
             .is_some());
+    }
+
+    #[test]
+    fn safari_binarycookies_parser_round_trip() {
+        fn build_cookie_rec(
+            domain: &str,
+            name: &str,
+            path: &str,
+            value: &str,
+            flags: u32,
+            exp_core_data: f64,
+        ) -> Vec<u8> {
+            let mut body = Vec::new();
+            let header_len = 56u32;
+            let url_off = header_len;
+            body.extend_from_slice(domain.as_bytes());
+            body.push(0);
+            let name_off = header_len + body.len() as u32;
+            body.extend_from_slice(name.as_bytes());
+            body.push(0);
+            let path_off = header_len + body.len() as u32;
+            body.extend_from_slice(path.as_bytes());
+            body.push(0);
+            let value_off = header_len + body.len() as u32;
+            body.extend_from_slice(value.as_bytes());
+            body.push(0);
+
+            let total_size = header_len + body.len() as u32;
+            let mut rec = Vec::with_capacity(total_size as usize);
+            rec.extend_from_slice(&total_size.to_le_bytes());
+            rec.extend_from_slice(&0u32.to_le_bytes()); // version
+            rec.extend_from_slice(&flags.to_le_bytes());
+            rec.extend_from_slice(&0u32.to_le_bytes()); // has_port
+            rec.extend_from_slice(&url_off.to_le_bytes());
+            rec.extend_from_slice(&name_off.to_le_bytes());
+            rec.extend_from_slice(&path_off.to_le_bytes());
+            rec.extend_from_slice(&value_off.to_le_bytes());
+            rec.extend_from_slice(&0u64.to_le_bytes()); // comment
+            rec.extend_from_slice(&exp_core_data.to_le_bytes());
+            rec.extend_from_slice(&0.0f64.to_le_bytes()); // creation
+            rec.extend_from_slice(&body);
+            rec
+        }
+
+        let now = 1_800_000_000i64;
+        let future_cd = (now + 3600) as f64 - SAFARI_CORE_DATA_EPOCH_OFFSET;
+        let past_cd = (now - 3600) as f64 - SAFARI_CORE_DATA_EPOCH_OFFSET;
+        let rec1 = build_cookie_rec(".example.test", "sid", "/", "safari-val", 0x5, future_cd);
+        let rec2 = build_cookie_rec("app.example.test", "old", "/", "expired-val", 0x1, past_cd);
+
+        let mut page = Vec::new();
+        page.extend_from_slice(&0x0000_0100u32.to_be_bytes());
+        page.extend_from_slice(&2u32.to_le_bytes());
+        let off1 = 8u32 + 2 * 4 + 4;
+        let off2 = off1 + rec1.len() as u32;
+        page.extend_from_slice(&off1.to_le_bytes());
+        page.extend_from_slice(&off2.to_le_bytes());
+        page.extend_from_slice(&0u32.to_le_bytes());
+        page.extend_from_slice(&rec1);
+        page.extend_from_slice(&rec2);
+
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"cook");
+        blob.extend_from_slice(&1u32.to_be_bytes());
+        blob.extend_from_slice(&(page.len() as u32).to_be_bytes());
+        blob.extend_from_slice(&page);
+
+        let mut res = ImportResult::default();
+        let parsed =
+            parse_safari_binary_cookies(&blob, &["*".to_string()], true, now, &mut res).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(res.expired, 1);
+        assert_eq!(parsed[0].host_key, ".example.test");
+        assert_eq!(parsed[0].name, "sid");
+        assert_eq!(parsed[0].value, "safari-val");
+        assert!(parsed[0].secure);
+        assert!(parsed[0].http_only);
+    }
+
+    #[test]
+    fn json_cookie_file_parser_and_batching() {
+        let now = 1_800_000_000i64;
+        let raw = format!(
+            r#"[
+              {{"name":"tok","value":"placeholder-1","domain":".example.test","path":"/","secure":true,"httpOnly":true,"sameSite":"Strict","expires":{},"partitionKey":{{"topLevelSite":"https://top.example.test","hasCrossSiteAncestor":true}}}},
+              {{"name":"sess","value":"placeholder-2","url":"https://localhost:3000/app","path":"/app","sameSite":"Lax","expires":0}},
+              {{"name":"expired","value":"gone","domain":".example.test","expires":{}}}
+            ]"#,
+            now + 7200,
+            now - 100
+        );
+        let mut res = ImportResult::default();
+        let plains = parse_json_cookie_file(&raw, true, now, &mut res).unwrap();
+        assert_eq!(plains.len(), 2);
+        assert_eq!(res.expired, 1);
+        assert_eq!(
+            plains[0].partition_key,
+            Some(PartitionKey {
+                top_level_site: "https://top.example.test".into(),
+                has_cross_site_ancestor: true,
+            })
+        );
+        let payloads = build_cdp_payloads_from_plains(plains, &mut res);
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(res.domains, 2);
+        let batches = build_cookie_batches(&payloads, 1, 64 * 1024);
+        assert_eq!(batches.len(), 2);
+    }
+
+    #[test]
+    fn custom_local_state_profiles_discovery() {
+        let dir = std::env::temp_dir().join(format!("hp-profiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Default/Network")).unwrap();
+        std::fs::create_dir_all(dir.join("WorkSpace/Network")).unwrap();
+        std::fs::write(dir.join("Default/Network/Cookies"), b"").unwrap();
+        std::fs::write(dir.join("WorkSpace/Network/Cookies"), b"").unwrap();
+        std::fs::write(
+            dir.join("Local State"),
+            r#"{"profile":{"info_cache":{"Default":{"name":"Personal"},"WorkSpace":{"name":"Work Profile"}}}}"#,
+        )
+        .unwrap();
+
+        let found = profiles(&dir);
+        let pairs: Vec<(String, String)> = found.into_iter().map(|p| (p.id, p.name)).collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("Default".into(), "Personal".into()),
+                ("WorkSpace".into(), "Work Profile".into())
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

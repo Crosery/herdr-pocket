@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const MAX_REQ_BYTES: usize = 2 * 1024 * 1024;
+const MAX_REQ_BYTES: usize = 16 * 1024 * 1024;
 
 pub fn random_hex_token() -> String {
     let mut seed = Vec::with_capacity(64);
@@ -175,8 +175,8 @@ pub fn start_server(listener: TcpListener, state: Arc<EngineState>) {
 }
 
 fn handle_connection(mut stream: TcpStream, state: &EngineState) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
@@ -298,12 +298,12 @@ fn handle_connection(mut stream: TcpStream, state: &EngineState) {
             }
             let req: Req = match serde_json::from_slice(body) {
                 Ok(r) => r,
-                Err(e) => {
+                Err(_) => {
                     send_json(
                         &mut stream,
                         400,
                         "Bad Request",
-                        json!({ "error": format!("invalid json: {e}") }),
+                        json!({ "error": "invalid cookie import payload" }),
                     );
                     return;
                 }

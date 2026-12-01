@@ -12,9 +12,9 @@ use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CEF_VERSION_STR: &str = "158.0.6";
@@ -239,6 +239,10 @@ pub struct CookieInput {
     pub name: String,
     pub value: String,
     pub domain: String,
+    #[serde(default)]
+    pub host_only: Option<bool>,
+    #[serde(default)]
+    pub url: Option<String>,
     pub path: Option<String>,
     pub secure: Option<bool>,
     pub http_only: Option<bool>,
@@ -1134,35 +1138,146 @@ pub fn popout_tab(tab_id: &str) -> Result<TabSummary, String> {
     })
 }
 
-pub fn import_cookies(cookies: Vec<CookieInput>) -> Result<(usize, usize), String> {
-    call_on_ui(move || {
-        let Some(mgr) = cookie_manager_get_global_manager(None::<&mut CompletionCallback>) else {
-            return Err("CEF global CookieManager unavailable".into());
-        };
-        let mut imported = 0usize;
-        let mut rejected = 0usize;
-        for c in cookies {
-            let scheme = if c.secure.unwrap_or(true) {
-                "https"
+struct CookieBatchState {
+    imported: AtomicUsize,
+    rejected: AtomicUsize,
+    remaining: AtomicUsize,
+    done_tx: Mutex<Option<mpsc::SyncSender<()>>>,
+}
+
+impl CookieBatchState {
+    fn complete_one(&self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if let Some(tx) = self.done_tx.lock().ok().and_then(|mut g| g.take()) {
+                let _ = tx.send(());
+            }
+        }
+    }
+}
+
+wrap_set_cookie_callback! {
+    struct CookieSetResultCallback {
+        state: Arc<CookieBatchState>,
+    }
+
+    impl SetCookieCallback {
+        fn on_complete(&self, success: ::std::os::raw::c_int) {
+            if success != 0 {
+                self.state.imported.fetch_add(1, Ordering::Relaxed);
             } else {
-                "http"
-            };
-            let clean_domain = c.domain.trim_start_matches('.');
+                self.state.rejected.fetch_add(1, Ordering::Relaxed);
+            }
+            self.state.complete_one();
+        }
+    }
+}
+
+wrap_completion_callback! {
+    struct CookieFlushCallback {
+        done: Arc<Mutex<Option<mpsc::SyncSender<()>>>>,
+    }
+
+    impl CompletionCallback {
+        fn on_complete(&self) {
+            if let Some(tx) = self.done.lock().ok().and_then(|mut g| g.take()) {
+                let _ = tx.send(());
+            }
+        }
+    }
+}
+
+pub fn import_cookies(cookies: Vec<CookieInput>) -> Result<(usize, usize), String> {
+    if cookies.is_empty() {
+        return Ok((0, 0));
+    }
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+
+    let (init_tx, init_rx) = mpsc::sync_channel::<Result<usize, String>>(1);
+    let (sets_tx, sets_rx) = mpsc::sync_channel::<()>(1);
+    let state = Arc::new(CookieBatchState {
+        imported: AtomicUsize::new(0),
+        rejected: AtomicUsize::new(0),
+        remaining: AtomicUsize::new(0),
+        done_tx: Mutex::new(Some(sets_tx)),
+    });
+    let state_ui = state.clone();
+
+    run_on_ui(move || {
+        let Some(mgr) = cookie_manager_get_global_manager(None::<&mut CompletionCallback>) else {
+            let _ = init_tx.send(Err("CEF global CookieManager unavailable".into()));
+            return;
+        };
+
+        let mut prepared: Vec<(String, Cookie)> = Vec::with_capacity(cookies.len());
+        let mut pre_rejected = 0usize;
+
+        for c in cookies {
+            let raw_domain = c.domain.trim();
+            let clean_domain = raw_domain.trim_start_matches('.');
             if clean_domain.is_empty() || c.name.is_empty() {
-                rejected += 1;
+                pre_rejected += 1;
                 continue;
             }
-            let path = c.path.as_deref().unwrap_or("/");
-            let url = format!("{scheme}://{clean_domain}{path}");
+            if let Some(exp_unix) = c.expires {
+                if exp_unix.is_finite() && exp_unix > 0.0 && exp_unix <= now_unix {
+                    continue;
+                }
+            }
+
+            let is_host_prefix = c.name.starts_with("__Host-");
+            let is_secure_prefix = c.name.starts_with("__Secure-");
+            let host_only = is_host_prefix
+                || c.host_only
+                    .unwrap_or_else(|| !raw_domain.starts_with('.'));
+            let secure = is_host_prefix || is_secure_prefix || c.secure.unwrap_or(false);
+            let path = if is_host_prefix {
+                "/".to_string()
+            } else {
+                let raw_path = c.path.as_deref().unwrap_or("/");
+                if raw_path.is_empty() {
+                    "/".to_string()
+                } else if raw_path.starts_with('/') {
+                    raw_path.to_string()
+                } else {
+                    format!("/{raw_path}")
+                }
+            };
+            let scheme = if secure { "https" } else { "http" };
+            let url = if is_host_prefix {
+                format!("https://{clean_domain}/")
+            } else if let Some(explicit_url) = c
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            {
+                if secure && explicit_url.starts_with("http://") {
+                    format!("https://{}", &explicit_url["http://".len()..])
+                } else {
+                    explicit_url.to_string()
+                }
+            } else {
+                format!("{scheme}://{clean_domain}{path}")
+            };
+
             let mut cef_cookie = Cookie::default();
             cef_cookie.name = CefString::from(c.name.as_str());
             cef_cookie.value = CefString::from(c.value.as_str());
-            cef_cookie.domain = CefString::from(c.domain.as_str());
-            cef_cookie.path = CefString::from(path);
-            cef_cookie.secure = i32::from(c.secure.unwrap_or(false));
+            // CEF treats empty `cef_cookie.domain` as host-only (mandatory for host-only and `__Host-` cookies).
+            if host_only {
+                cef_cookie.domain = CefString::default();
+            } else {
+                cef_cookie.domain = CefString::from(raw_domain);
+            }
+            cef_cookie.path = CefString::from(path.as_str());
+            cef_cookie.secure = i32::from(secure);
             cef_cookie.httponly = i32::from(c.http_only.unwrap_or(false));
             if let Some(exp_unix) = c.expires {
-                if exp_unix > 0.0 {
+                if exp_unix.is_finite() && exp_unix > 0.0 {
                     // CEF BaseTime is microseconds since 1601-01-01 UTC (Unix epoch offset: 11_644_473_600s).
                     let chrome_us = ((exp_unix + 11_644_473_600.0) * 1_000_000.0) as i64;
                     cef_cookie.has_expires = 1;
@@ -1170,25 +1285,61 @@ pub fn import_cookies(cookies: Vec<CookieInput>) -> Result<(usize, usize), Strin
                 }
             }
             cef_cookie.same_site = match c.same_site.as_deref() {
-                Some("no_restriction") => CookieSameSite::NO_RESTRICTION,
+                Some("no_restriction") if secure => CookieSameSite::NO_RESTRICTION,
                 Some("lax") => CookieSameSite::LAX_MODE,
                 Some("strict") => CookieSameSite::STRICT_MODE,
                 _ => CookieSameSite::UNSPECIFIED,
             };
+            prepared.push((url, cef_cookie));
+        }
+
+        state_ui.rejected.store(pre_rejected, Ordering::Relaxed);
+        let queued = prepared.len();
+        if queued == 0 {
+            let _ = init_tx.send(Ok(0));
+            return;
+        }
+        state_ui.remaining.store(queued, Ordering::Release);
+
+        for (url, cef_cookie) in prepared {
             let cef_url = CefString::from(url.as_str());
-            if mgr.set_cookie(
-                Some(&cef_url),
-                Some(&cef_cookie),
-                None::<&mut SetCookieCallback>,
-            ) != 0
-            {
-                imported += 1;
-            } else {
-                rejected += 1;
+            let mut cb = CookieSetResultCallback::new(state_ui.clone());
+            if mgr.set_cookie(Some(&cef_url), Some(&cef_cookie), Some(&mut cb)) == 0 {
+                state_ui.rejected.fetch_add(1, Ordering::Relaxed);
+                state_ui.complete_one();
             }
         }
-        Ok((imported, rejected))
-    })
+        let _ = init_tx.send(Ok(queued));
+    });
+
+    let queued = init_rx
+        .recv_timeout(Duration::from_secs(12))
+        .map_err(|_| "CEF UI thread timed out starting cookie import".to_string())??;
+
+    if queued > 0 {
+        let _ = sets_rx.recv_timeout(Duration::from_secs(25));
+        // Flush the CEF CookieManager backing store so imported cookies persist durably before reload.
+        let (flush_tx, flush_rx) = mpsc::sync_channel::<()>(1);
+        run_on_ui(move || {
+            if let Some(mgr) = cookie_manager_get_global_manager(None::<&mut CompletionCallback>) {
+                let done = Arc::new(Mutex::new(Some(flush_tx)));
+                let mut flush_cb = CookieFlushCallback::new(done.clone());
+                if mgr.flush_store(Some(&mut flush_cb)) == 0 {
+                    if let Some(tx) = done.lock().ok().and_then(|mut g| g.take()) {
+                        let _ = tx.send(());
+                    }
+                }
+            } else {
+                let _ = flush_tx.send(());
+            }
+        });
+        let _ = flush_rx.recv_timeout(Duration::from_secs(10));
+    }
+
+    Ok((
+        state.imported.load(Ordering::Acquire),
+        state.rejected.load(Ordering::Acquire),
+    ))
 }
 
 pub fn request_graceful_shutdown() {

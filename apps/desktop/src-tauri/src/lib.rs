@@ -806,6 +806,7 @@ pub fn run() {
             cookies::cookie_sources,
             cookies::cookie_domains,
             cookies::cookie_import,
+            cookies::cookie_import_file,
             cookies::cookie_inject_cdp,
             local_term::local_term_create_shell,
             local_term::local_term_attach,
