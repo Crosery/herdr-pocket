@@ -335,7 +335,7 @@ export function AiBrowserTabPane({
     const timer = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       void refreshStatus();
-    }, 15_000);
+    }, 45_000);
     return () => {
       stopHost();
       clearInterval(timer);

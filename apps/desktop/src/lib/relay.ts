@@ -38,6 +38,7 @@ import { notifyWithSelectedSound, relayNoticeSoundCategory } from "./alertSound"
 import { isMockServer, mockApi } from "./mock";
 import { loadAssistant, onAssistantFrame } from "./assistant";
 import { logger, registerWebLogUploader } from "./log";
+import { maybeAutoUpgradeLocalHost, resetLocalHostCoUpgradeDedup } from "./hostUpgrade";
 import { createReadCoalescer } from "./rpcCoalesce";
 import { native, onNativeEvent } from "./native";
 import { recordClientRpcSample } from "./perfTelemetry";
@@ -387,8 +388,18 @@ const INTERACTIVE_TERMINAL_METHODS = new Set<RpcMethod>([
   "terminal.keys",
   "terminal.interrupt",
 ]);
-const WEBRTC_STALL_BACKOFF_BASE_MS = 60_000;
-const WEBRTC_STALL_BACKOFF_MAX_MS = 180_000;
+export const WEBRTC_STALL_BACKOFF_STEPS_MS = [
+  60_000,
+  5 * 60_000,
+  15 * 60_000,
+  30 * 60_000,
+] as const;
+
+/** Exponential cooldown after WebRTC stall evictions: 60s -> 5m -> 15m -> 30m. */
+export function webrtcStallBackoffMs(evictions: number): number {
+  const idx = Math.max(0, Math.min(WEBRTC_STALL_BACKOFF_STEPS_MS.length - 1, Math.floor(evictions) - 1));
+  return WEBRTC_STALL_BACKOFF_STEPS_MS[idx]!;
+}
 
 export interface PongDeadlineInput {
   /** When the ping went out. */
@@ -415,6 +426,7 @@ export function pongDeadlineVerdict(i: PongDeadlineInput): "alive" | "recheck" |
 
 class SocketClient {
   private ws: WebSocket | null = null;
+  private wsGen = 0;
   private notifyWs: WebSocket | null = null;
   private pending = new Map<string, PendingRpc>();
   private subs = new Map<string, Sub>();
@@ -448,6 +460,7 @@ class SocketClient {
   /** When the current socket was first seen closing without its close event (0: not seen). */
   private stuckSince = 0;
   private readonly offWake: () => void;
+  private readonly offLocalHostId: () => void;
   private readonly onVisible = () => {
     if (document.visibilityState === "visible") this.wake("window visible");
   };
@@ -475,6 +488,11 @@ class SocketClient {
     }
     // The desktop app also tells us about Dock reopen and network changes the page cannot see.
     this.offWake = onNativeEvent<AppWake>(WAKE_EVENT, (p) => this.onAppWake(p ?? {}));
+    this.offLocalHostId = localHostIdStore.subscribe(() => {
+      if (!this.closed && this.welcomed) {
+        maybeAutoUpgradeLocalHost();
+      }
+    });
   }
 
   private onAppWake(p: AppWake): void {
@@ -516,6 +534,7 @@ class SocketClient {
       return;
     }
     this.ws = ws;
+    this.wsGen += 1;
     ws.onopen = () => {
       if (this.ws !== ws) return;
       this.lastSeen = Date.now();
@@ -825,6 +844,7 @@ class SocketClient {
           }
         }
         liveStore.set({ hasSnapshot: true, devices, agents, rev: prev.rev + 1 });
+        maybeAutoUpgradeLocalHost();
         for (const d of f.devices) {
           if (d.kind === "host" && !d.online) this.closeDirectForOfflineHost(d.id);
         }
@@ -843,6 +863,7 @@ class SocketClient {
         }));
         if (f.device.kind === "host") {
           if (f.device.online) {
+            maybeAutoUpgradeLocalHost();
             this.tryDirect(f.device.id, true);
             this.scheduleSpacesRefresh(f.device.id, 0);
           } else {
@@ -989,9 +1010,15 @@ class SocketClient {
     if (!sent) s.onState?.({ kind: "stale", error: "连接断开" });
   }
 
-  private rehome(to: string): void {
+  private canHostStreamsOnDirect(link: DirectLink | undefined): link is DirectLink {
+    if (!link?.open) return false;
+    if (link.transportKind !== "webrtc") return true;
+    return link.isStreamProbePassed() && !link.isDegradedForInteractive(liveStore.get().rttMs);
+  }
+
+  private rehome(to: string, allowDirect = true): void {
     const link = this.direct.get(to);
-    const active = link?.open ? link : undefined;
+    const active = allowDirect && this.canHostStreamsOnDirect(link) ? link : undefined;
     for (const s of [...this.subs.values()]) {
       if (s.to !== to || s.via === active) continue;
       if (s.via) s.via.unsubscribe(s.id);
@@ -1001,6 +1028,30 @@ class SocketClient {
       s.via = active;
       this.subs.set(s.id, s);
       this.openStream(s);
+    }
+  }
+
+  private directDegraded(link: DirectLink, reason: string): void {
+    if (this.closed || this.direct.get(link.to) !== link) return;
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    logger.warn("link", `webrtc quality gate degraded for ${link.to} (${reason}); routing interactive traffic & streams over relay`);
+    this.rehome(link.to, false);
+  }
+
+  private async verifyWebRtcBeforeRehome(to: string, link: DirectLink): Promise<void> {
+    const relayRtt = liveStore.get().rttMs;
+    const probe = await link.runBurstHealthProbe(relayRtt);
+    if (this.closed || this.direct.get(to) !== link || !link.open) return;
+    if (probe.ok) {
+      this.rehome(to, true);
+    } else {
+      logger.warn(
+        "link",
+        `webrtc burst probe failed for ${to} (loss=${(probe.lossRate * 100).toFixed(1)}%, p95=${probe.p95Ms ?? "n/a"}ms, relayRtt=${relayRtt ?? "n/a"}ms); keeping streams on relay`,
+      );
+      if (this.ws?.readyState === WebSocket.OPEN) {
+        this.rehome(to, false);
+      }
     }
   }
 
@@ -1200,6 +1251,7 @@ class SocketClient {
           onStream: (frame: ServerFrame) => this.onFrame(frame),
           onClose: (l: DirectLink) => this.directGone(l),
           onRtt: (l: DirectLink, rttMs: number) => this.directRttUpdated(l, rttMs),
+          onDegraded: (l: DirectLink, reason: string) => this.directDegraded(l, reason),
         };
         let link: DirectLink | null = null;
         if (preferLoopback && native.available()) {
@@ -1251,7 +1303,11 @@ class SocketClient {
           },
         }));
         logger.info("link", `direct link to ${liveStore.get().devices[to]?.name ?? to} via ${link.displayAddr}`);
-        this.rehome(to);
+        if (link.transportKind === "webrtc") {
+          void this.verifyWebRtcBeforeRehome(to, link);
+        } else {
+          this.rehome(to);
+        }
       } catch (e) {
         t.fails += 1;
         t.lastFailAt = Date.now();
@@ -1305,9 +1361,9 @@ class SocketClient {
     if (this.closed) return;
     const t = this.directTry.get(link.to);
     if (link.wasEvictedForStall && link.transportKind === "webrtc" && !link.wasSleepGap) {
-      const prevEvictions = link.connectedDurationMs > 120_000 ? 0 : (t?.stallEvictions ?? 0);
+      const prevEvictions = link.connectedDurationMs > 10 * 60_000 ? 0 : (t?.stallEvictions ?? 0);
       const nextEvictions = prevEvictions + 1;
-      const backoffMs = Math.min(WEBRTC_STALL_BACKOFF_MAX_MS, WEBRTC_STALL_BACKOFF_BASE_MS * nextEvictions);
+      const backoffMs = webrtcStallBackoffMs(nextEvictions);
       logger.warn("link", `direct link evicted for stall (${link.to}), staying on relay for ${Math.round(backoffMs / 1000)}s`);
       if (t) {
         t.stallEvictions = nextEvictions;
@@ -1343,8 +1399,9 @@ class SocketClient {
   }
 
   async call(to: string, method: RpcMethod, params: unknown, timeoutMs = 15_000): Promise<unknown> {
-    const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
-    const elapsed = () => (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
+    const nowMs = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+    const t0 = nowMs();
+    const elapsed = (since = t0) => nowMs() - since;
     const link = this.direct.get(to);
     const relayReady = this.ws?.readyState === WebSocket.OPEN;
     const avoidWebRtcBulkOnRpc =
@@ -1352,13 +1409,16 @@ class SocketClient {
       link?.transportKind === "webrtc" &&
       (method === "terminal.put" || method === "terminal.putChunk");
     const bypassCongestedDirect = Boolean(relayReady && link?.open && link.isCongested());
-    const bypassDegradedWebRtc = Boolean(
+    const webRtcDegraded = Boolean(
       relayReady &&
         link?.open &&
         link.transportKind === "webrtc" &&
-        INTERACTIVE_TERMINAL_METHODS.has(method) &&
         link.isDegradedForInteractive(liveStore.get().rttMs),
     );
+    const bypassDegradedWebRtc =
+      webRtcDegraded &&
+      (INTERACTIVE_TERMINAL_METHODS.has(method) ||
+        link!.getQualitySnapshot(liveStore.get().rttMs).udpLossRate > 0.02);
 
     const route = chooseRpcRoute({
       linkOpen: Boolean(link?.open),
@@ -1381,21 +1441,21 @@ class SocketClient {
       recordClientRpcSample(method, elapsed(), true, true);
       return out;
     } catch (err: unknown) {
+      recordClientRpcSample(method, elapsed(), true, false);
       if (!(err instanceof DirectError)) {
-        recordClientRpcSample(method, elapsed(), true, false);
         throw err;
       }
       if ((err.code === "offline" || err.code === "timeout") && (SAFE_AGAIN.has(method) || err.uncertain === false)) {
+        const fallbackT0 = nowMs();
         try {
           const fallback = await this.relayCall(to, method, params, timeoutMs);
-          recordClientRpcSample(method, elapsed(), false, true);
+          recordClientRpcSample(method, elapsed(fallbackT0), false, true);
           return fallback;
         } catch (err2) {
-          recordClientRpcSample(method, elapsed(), false, false);
+          recordClientRpcSample(method, elapsed(fallbackT0), false, false);
           throw err2;
         }
       }
-      recordClientRpcSample(method, elapsed(), true, false);
       throw new RelayError(err.code, err.message, err.uncertain);
     }
   }
@@ -1457,10 +1517,41 @@ class SocketClient {
     return link?.open ? { addr: link.addr, port: link.port } : null;
   }
 
+  /**
+   * Returns a unique identity token for the exact transport path that interactive RPCs
+   * (such as `terminal.input`) will currently use for `to`:
+   * - `"relay:<wsGen>"` when routed through the Relay TCP WebSocket (including degraded WebRTC failover)
+   * - `"ws:<linkId>"` when routed through a direct TCP WebSocket (`local` / `lan-p2p` / `vpn-p2p`)
+   * - `"webrtc:<linkId>"` when routed through an active, healthy WebRTC DataChannel
+   * - `"none"` when neither Relay nor DirectLink is open
+   */
+  interactiveRpcRoute(to: string): string {
+    const link = this.direct.get(to);
+    const relayReady = this.ws?.readyState === WebSocket.OPEN;
+    const bypassCongestedDirect = Boolean(relayReady && link?.open && link.isCongested());
+    const bypassDegradedWebRtc = Boolean(
+      relayReady &&
+        link?.open &&
+        link.transportKind === "webrtc" &&
+        link.isDegradedForInteractive(liveStore.get().rttMs),
+    );
+    const route = chooseRpcRoute({
+      linkOpen: Boolean(link?.open),
+      relayReady,
+      signalingMethod: false,
+      preferRelay: bypassCongestedDirect || bypassDegradedWebRtc,
+    });
+    if (route === "relay" || !link) {
+      return relayReady ? `relay:${this.wsGen}` : "none";
+    }
+    return `${link.transportKind}:${link.linkId}`;
+  }
+
   subscribe(to: string, stream: StreamKind, params: unknown, onEvent: StreamCb, onState?: StreamCb): () => void {
     const id = `s${++this.seq}`;
     const link = this.direct.get(to);
-    const sub: Sub = { id, to, stream, params, onEvent, onState, via: link?.open ? link : undefined };
+    const via = this.canHostStreamsOnDirect(link) ? link : undefined;
+    const sub: Sub = { id, to, stream, params, onEvent, onState, via };
     this.subs.set(id, sub);
     if (sub.via || this.ws?.readyState === WebSocket.OPEN) {
       this.openStream(sub);
@@ -1510,6 +1601,7 @@ class SocketClient {
     if (this.tickTimer) clearInterval(this.tickTimer);
     if (this.directAgentsTimer) clearInterval(this.directAgentsTimer);
     this.offWake();
+    this.offLocalHostId();
     if (typeof window !== "undefined") {
       document.removeEventListener("visibilitychange", this.onVisible);
       window.removeEventListener("focus", this.onFocus);
@@ -1562,6 +1654,7 @@ export function startRelayLink(server: string, token: string): void {
 
 export function stopRelayLink(): void {
   registerWebLogUploader(null);
+  resetLocalHostCoUpgradeDedup();
   activeClient?.close();
   activeClient = null;
   currentToken = null;
@@ -1635,6 +1728,10 @@ export function getDirectLink(to: string): DirectLink | null {
 
 export function isDirectConnected(to: string): boolean {
   return Boolean(activeClient?.directLink(to));
+}
+
+export function getInteractiveRpcRoute(to: string): string {
+  return activeClient?.interactiveRpcRoute(to) ?? "none";
 }
 
 export function getDirectEndpoint(to: string): { addr: string; port: number } | null {

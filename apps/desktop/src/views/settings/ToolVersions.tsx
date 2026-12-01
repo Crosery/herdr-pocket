@@ -10,7 +10,12 @@ import {
 import { PocketButton, useToast } from "../../components/PocketUI";
 import { appVersion } from "../../lib/bridge";
 import { useClientConfig } from "../../lib/config";
-import { hostUpgradeStore, isHostUpgradeActive, startHostdUpgrade } from "../../lib/hostUpgrade";
+import {
+  dispatchHostToolUpdate,
+  hostUpgradeStore,
+  isHostUpgradeActive,
+  type NonHostdToolId,
+} from "../../lib/hostUpgrade";
 import { rpcCall } from "../../lib/relay";
 import { liveStore, relTime } from "../../lib/store";
 import { ConfigSwitch, SetHeading, SetRow } from "./rows";
@@ -110,18 +115,23 @@ function HostToolCard({
     uniflo: "Uniflo",
   };
 
-  useEffect(() => {
-    return () => {
-      if (pollRef.current !== null) window.clearInterval(pollRef.current);
-    };
-  }, []);
+  const pollResolveRef = useRef<(() => void) | null>(null);
 
   const stopPolling = () => {
     if (pollRef.current !== null) {
       window.clearInterval(pollRef.current);
       pollRef.current = null;
     }
+    const resolve = pollResolveRef.current;
+    pollResolveRef.current = null;
+    resolve?.();
   };
+
+  useEffect(() => {
+    return () => {
+      stopPolling();
+    };
+  }, []);
 
   const finishJob = (snap: ToolUpdateJobSnapshot) => {
     stopPolling();
@@ -140,51 +150,45 @@ function HostToolCard({
     }
   };
 
-  const runUpdate = async (targets: HostToolId[]) => {
-    if (!targets.length || job?.running) return;
-    if (targets.length === 1 && targets[0] === "hostd") {
-      await startHostdUpgrade(host.id, host.name, {
-        fromVersion: hostVer || host.version,
-        targetVersion: hostTargetVer,
-        onToast: toast,
-      });
-      return;
-    }
+  const runNonHostdTargets = async (nonHostdTargets: NonHostdToolId[]): Promise<void> => {
     stopPolling();
     try {
-      const snap = await rpcCall(host.id, "tools.update", { targets, waitMs: 12_000 }, 20_000);
+      const snap = await rpcCall(host.id, "tools.update", { targets: nonHostdTargets, waitMs: 12_000 }, 20_000);
       setJob(snap);
       if (!snap.running) {
         finishJob(snap);
         return;
       }
-      let pollInFlight = false;
-      let missCount = 0;
-      pollRef.current = window.setInterval(() => {
-        if (pollInFlight) return;
-        pollInFlight = true;
-        void rpcCall(host.id, "tools.updateStatus", { jobId: snap.jobId }, 8_000)
-          .then((next) => {
-            missCount = 0;
-            if (!next) {
+      await new Promise<void>((resolve) => {
+        pollResolveRef.current = resolve;
+        let pollInFlight = false;
+        let missCount = 0;
+        pollRef.current = window.setInterval(() => {
+          if (pollInFlight) return;
+          pollInFlight = true;
+          void rpcCall(host.id, "tools.updateStatus", { jobId: snap.jobId }, 8_000)
+            .then((next) => {
+              missCount = 0;
+              if (!next) {
+                stopPolling();
+                setJob(null);
+                return;
+              }
+              setJob(next);
+              if (!next.running) finishJob(next);
+            })
+            .catch(() => {
+              missCount += 1;
+              if (missCount < 5) return;
               stopPolling();
               setJob(null);
-              return;
-            }
-            setJob(next);
-            if (!next.running) finishJob(next);
-          })
-          .catch(() => {
-            missCount += 1;
-            if (missCount < 5) return;
-            stopPolling();
-            setJob(null);
-            void onRefresh(false);
-          })
-          .finally(() => {
-            pollInFlight = false;
-          });
-      }, 1500);
+              void onRefresh(false);
+            })
+            .finally(() => {
+              pollInFlight = false;
+            });
+        }, 1500);
+      });
     } catch (e) {
       const msg = (e as Error).message || "更新失败";
       if (/unknown method|unsupported/i.test(msg)) {
@@ -193,6 +197,19 @@ function HostToolCard({
         toast(msg, true);
       }
     }
+  };
+
+  const runUpdate = async (targets: HostToolId[]) => {
+    if (!targets.length || job?.running) return;
+    await dispatchHostToolUpdate({
+      hostId: host.id,
+      hostName: host.name,
+      targets,
+      fromVersion: hostVer || host.version,
+      targetVersion: hostTargetVer,
+      onToast: toast,
+      runNonHostd: runNonHostdTargets,
+    });
   };
 
   const handleCheck = async () => {
@@ -297,7 +314,7 @@ function HostToolCard({
             <PocketButton
               size="sm"
               variant="primary"
-              disabled={Boolean(job?.running)}
+              disabled={Boolean(job?.running) || hostUpgradeActive}
               onClick={() => void runUpdate(outdatedIds)}
             >
               <ArrowUpCircle size={12} />

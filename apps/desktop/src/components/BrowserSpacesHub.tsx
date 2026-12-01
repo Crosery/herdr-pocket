@@ -563,7 +563,7 @@ export function BrowserSpacesHub({
         return;
       }
       void doRefresh(true);
-    }, 15_000);
+    }, 30_000);
     const onVisible = () => {
       if (typeof document !== "undefined" && !document.hidden) {
         void doRefresh(true);

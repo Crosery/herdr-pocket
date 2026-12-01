@@ -456,7 +456,14 @@ export function flushHostNow(hostId: string): Promise<void> {
  */
 export function useHerdrDocSync(): void {
   const link = liveStore.use((s) => s.link);
-  const devices = liveStore.use((s) => s.devices);
+  const onlineHostIdsKey = liveStore.use((s) => {
+    const ids: string[] = [];
+    for (const d of Object.values(s.devices)) {
+      if (d.kind === "host" && d.online) ids.push(d.id);
+    }
+    ids.sort();
+    return ids.join(",");
+  });
   const spacesMap = liveStore.use((s) => s.spaces);
   const localHostId = localHostIdStore.use((s) => s);
 
@@ -467,9 +474,10 @@ export function useHerdrDocSync(): void {
   }, [spacesMap]);
 
   useEffect(() => {
+    if (!onlineHostIdsKey && !localHostId) return;
     const ctrl = getSharedController();
     void ctrl.syncAllOnlineHosts();
-  }, [link, devices, localHostId]);
+  }, [link, onlineHostIdsKey, localHostId]);
 
   useEffect(() => {
     const ctrl = getSharedController();
@@ -524,7 +532,7 @@ export function useHerdrDocSync(): void {
     const timer = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       void ctrl.syncAllOnlineHosts();
-    }, 15_000);
+    }, 30_000);
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", onVisibility);
     }

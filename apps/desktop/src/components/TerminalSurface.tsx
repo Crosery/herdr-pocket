@@ -122,7 +122,7 @@ import {
   type RelayFallbackController,
 } from "../lib/terminalActivation";
 import { ingestPortalStreamEvent } from "../lib/portalClient";
-import { isDirectConnected, rpcCall, subscribeStream } from "../lib/relay";
+import { getInteractiveRpcRoute, isDirectConnected, rpcCall, subscribeStream } from "../lib/relay";
 import { uploadRemoteFile } from "../lib/uploadLargeFile";
 import { settingsStore } from "../lib/store";
 import {
@@ -146,6 +146,29 @@ registerWebglCounter(() => getActiveWebglPoolCount());
 
 export function getActiveWebglTerminalCount(): number {
   return getActiveWebglPoolCount();
+}
+
+const RELAY_INPUT_COALESCE_MAX_BYTES = 512;
+const RELAY_INPUT_MAX_IN_FLIGHT = 2;
+const RELAY_INPUT_BURST_DETECT_MS = 32;
+const RELAY_INPUT_BURST_MAX_WAIT_MS = 105;
+const RELAY_INPUT_PIPELINE_IDLE_MS = 12;
+const relayInputUtf8Encoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+
+/** Pipelining is permitted ONLY on a single ordered TCP WebSocket route (`relay:*` or `ws:*`), never on WebRTC. */
+function canPipelineOnTcpRoute(route: string): boolean {
+  return route.startsWith("relay:") || route.startsWith("ws:");
+}
+
+function relayInputByteLen(s: string): number {
+  if (relayInputUtf8Encoder) return relayInputUtf8Encoder.encode(s).byteLength;
+  return s.length * 3;
+}
+
+interface RelayInputQueueItem {
+  data: string;
+  auto?: boolean;
+  resolve?: () => void;
 }
 
 const localTermCloseListeners = new Set<(ev: LocalTermCloseEvent) => void>();
@@ -446,8 +469,12 @@ export function TerminalSurface({
   const localConnRef = useRef<string | null>(null);
   const localAttachPendingRef = useRef(false);
   const relayActiveRef = useRef(false);
-  const relayPendingRef = useRef<Array<{ data: string; auto?: boolean }>>([]);
-  const relayFlushingRef = useRef(false);
+  const relayPendingRef = useRef<RelayInputQueueItem[]>([]);
+  const relayInFlightRef = useRef(0);
+  const relayInFlightRouteRef = useRef<string | null>(null);
+  const relayPipelineTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const relayFirstQueuedAtRef = useRef(0);
+  const relayLastEnqueueAtRef = useRef(0);
   const inputSeqRef = useRef(0);
   const resizeSeqRef = useRef(0);
   const kittyKeysRef = useRef(new KittyKeyboardState());
@@ -616,6 +643,160 @@ export function TerminalSurface({
     }
   }, []);
 
+  const clearRelayPipelineTimer = useCallback(() => {
+    if (relayPipelineTimerRef.current !== null) {
+      clearTimeout(relayPipelineTimerRef.current);
+      relayPipelineTimerRef.current = null;
+    }
+  }, []);
+
+  const dispatchRelayBatchRef = useRef<() => void>(() => {});
+  const scheduleRelayCoalesceTimer = useCallback(() => {
+    clearRelayPipelineTimer();
+    if (relayPendingRef.current.length === 0) return;
+    const curRoute = getInteractiveRpcRoute(agent.deviceId);
+    // Strict FIFO barrier: never pipeline on WebRTC or across any route/socket transition;
+    // only allow a 2nd in-flight RPC on the exact same open TCP WebSocket (`relay:<gen>` or `ws:<id>`).
+    if (relayInFlightRef.current > 0) {
+      if (
+        relayInFlightRef.current >= RELAY_INPUT_MAX_IN_FLIGHT ||
+        !canPipelineOnTcpRoute(curRoute) ||
+        relayInFlightRouteRef.current !== curRoute
+      ) {
+        return;
+      }
+    }
+
+    const now = performance.now();
+    const firstAt = relayFirstQueuedAtRef.current || now;
+    const remainingBatchCap = Math.max(0, RELAY_INPUT_BURST_MAX_WAIT_MS - (now - firstAt));
+    const delayMs = Math.min(RELAY_INPUT_PIPELINE_IDLE_MS, remainingBatchCap);
+    if (delayMs <= 0) {
+      dispatchRelayBatchRef.current();
+      return;
+    }
+    relayPipelineTimerRef.current = setTimeout(() => {
+      relayPipelineTimerRef.current = null;
+      if (relayPendingRef.current.length === 0) return;
+      dispatchRelayBatchRef.current();
+    }, delayMs);
+  }, [agent.deviceId, clearRelayPipelineTimer]);
+
+  const dispatchRelayBatch = useCallback(() => {
+    clearRelayPipelineTimer();
+    const queue = relayPendingRef.current;
+    if (queue.length === 0) {
+      relayFirstQueuedAtRef.current = 0;
+      return;
+    }
+    const curRoute = getInteractiveRpcRoute(agent.deviceId);
+    if (relayInFlightRef.current > 0) {
+      if (
+        relayInFlightRef.current >= RELAY_INPUT_MAX_IN_FLIGHT ||
+        !canPipelineOnTcpRoute(curRoute) ||
+        relayInFlightRouteRef.current !== curRoute
+      ) {
+        return;
+      }
+    }
+
+    const first = queue.shift()!;
+    const isAuto = Boolean(first.auto);
+    let batch = first.data;
+    let batchBytes = relayInputByteLen(batch);
+    const resolvers: Array<() => void> = [];
+    if (first.resolve) resolvers.push(first.resolve);
+    // Coalesce all contiguous queued keystrokes with matching auto flag up to 512 UTF-8 bytes (Darwin PTY safe).
+    while (queue.length > 0 && Boolean(queue[0]!.auto) === isAuto) {
+      const next = queue[0]!;
+      const nextBytes = relayInputByteLen(next.data);
+      if (batchBytes + nextBytes > RELAY_INPUT_COALESCE_MAX_BYTES) break;
+      queue.shift();
+      batch += next.data;
+      batchBytes += nextBytes;
+      if (next.resolve) resolvers.push(next.resolve);
+    }
+    relayFirstQueuedAtRef.current = queue.length > 0 ? performance.now() : 0;
+
+    const directBefore = curRoute.startsWith("ws:") || curRoute.startsWith("webrtc:");
+    relayInFlightRef.current += 1;
+    if (relayInFlightRef.current === 1) relayInFlightRouteRef.current = curRoute;
+
+    const inputId = `${Date.now().toString(36)}-${++inputSeqRef.current}`;
+    const inputT0 = performance.now();
+    void rpcCall(
+      agent.deviceId,
+      "terminal.input",
+      { agent: agent.key, data: batch, ...(isAuto ? { auto: true } : {}), inputId },
+      6_000,
+    )
+      .then(() => {
+        const dur = Math.round(performance.now() - inputT0);
+        if (!isAuto && dur >= 800) {
+          logger.warn("perf.term_input", `slow terminal.input ${dur}ms (direct=${directBefore}, bytes=${batch.length})`);
+        }
+      })
+      .catch(async (err) => {
+        if (isAuto) return;
+        const errCode = (err as { code?: string } | null)?.code;
+        const uncertain = (err as { uncertain?: boolean } | null)?.uncertain;
+        // Never double-send on an uncertain timeout (reliable SCTP/TCP may still deliver the original batch).
+        if (errCode === "unsupported" || uncertain === false) {
+          await rpcCall(agent.deviceId, "terminal.send", { agent: agent.key, text: batch, enter: false }, 6_000).catch(() => {});
+        }
+      })
+      .finally(() => {
+        relayInFlightRef.current = Math.max(0, relayInFlightRef.current - 1);
+        if (relayInFlightRef.current === 0) relayInFlightRouteRef.current = null;
+        for (const done of resolvers) done();
+        // Zero artificial setTimeout(4) pacing: drain queued chunks immediately unless mid-burst coalescing.
+        if (relayPendingRef.current.length > 0) {
+          const now = performance.now();
+          const activeBurst = now - relayLastEnqueueAtRef.current < RELAY_INPUT_PIPELINE_IDLE_MS;
+          if (relayInFlightRef.current === 0 && !activeBurst) {
+            dispatchRelayBatchRef.current();
+          } else {
+            scheduleRelayCoalesceTimer();
+          }
+        }
+      });
+  }, [agent.deviceId, agent.key, clearRelayPipelineTimer, scheduleRelayCoalesceTimer]);
+  dispatchRelayBatchRef.current = dispatchRelayBatch;
+
+  const enqueueRelayInput = useCallback(
+    (items: Array<{ data: string; auto?: boolean }>): Promise<void> => {
+      if (items.length === 0) return Promise.resolve();
+      const now = performance.now();
+      const wasEmpty = relayPendingRef.current.length === 0;
+      const inRapidBurst =
+        relayLastEnqueueAtRef.current > 0 && now - relayLastEnqueueAtRef.current <= RELAY_INPUT_BURST_DETECT_MS;
+      relayLastEnqueueAtRef.current = now;
+      if (wasEmpty) relayFirstQueuedAtRef.current = now;
+
+      let queuedBytes = 0;
+      const donePromise = new Promise<void>((resolve) => {
+        for (let i = 0; i < items.length; i += 1) {
+          const item = items[i]!;
+          queuedBytes += relayInputByteLen(item.data);
+          relayPendingRef.current.push({
+            data: item.data,
+            ...(item.auto ? { auto: true } : {}),
+            ...(i === items.length - 1 ? { resolve } : {}),
+          });
+        }
+      });
+
+      // Single isolated keystrokes always dispatch at 0ms latency; rapid typing bursts coalesce cleanly.
+      if (relayInFlightRef.current === 0 && (!inRapidBurst || queuedBytes >= RELAY_INPUT_COALESCE_MAX_BYTES)) {
+        dispatchRelayBatch();
+      } else {
+        scheduleRelayCoalesceTimer();
+      }
+      return donePromise;
+    },
+    [dispatchRelayBatch, scheduleRelayCoalesceTimer],
+  );
+
   const sendInput = useCallback(
     async (data: string, opts?: { preserveViewport?: boolean }) => {
       if (!data) return;
@@ -676,46 +857,9 @@ export function TerminalSurface({
       for (const cmdLine of collectSubmittedCommands(data)) {
         void rpcCall(agent.deviceId, "portal.observeCommand", { agent: agent.key, command: cmdLine }).catch(() => {});
       }
-      for (const chunk of chunks) {
-        relayPendingRef.current.push({ data: chunk });
-      }
-      if (relayFlushingRef.current) return;
-      relayFlushingRef.current = true;
-      try {
-        while (relayPendingRef.current.length > 0) {
-          const item = relayPendingRef.current.shift()!;
-          const batch = item.data;
-          const inputId = `${Date.now().toString(36)}-${++inputSeqRef.current}`;
-          const inputT0 = performance.now();
-          const directBefore = isDirectConnected(agent.deviceId);
-          try {
-            await rpcCall(
-              agent.deviceId,
-              "terminal.input",
-              { agent: agent.key, data: batch, ...(item.auto ? { auto: true } : {}), inputId },
-              6_000,
-            );
-            const dur = Math.round(performance.now() - inputT0);
-            if (dur >= 800) {
-              logger.warn("perf.term_input", `slow terminal.input ${dur}ms (direct=${directBefore}, bytes=${batch.length})`);
-            }
-          } catch (err) {
-            const errCode = (err as { code?: string } | null)?.code;
-            const uncertain = (err as { uncertain?: boolean } | null)?.uncertain;
-            // Never double-send on an uncertain timeout (reliable SCTP/TCP may still deliver the original batch).
-            if (!item.auto && (errCode === "unsupported" || uncertain === false)) {
-              await rpcCall(agent.deviceId, "terminal.send", { agent: agent.key, text: batch, enter: false }, 6_000).catch(() => {});
-            }
-          }
-          if (relayPendingRef.current.length > 0) {
-            await new Promise((r) => setTimeout(r, 4));
-          }
-        }
-      } finally {
-        relayFlushingRef.current = false;
-      }
+      await enqueueRelayInput(chunks.map((chunk) => ({ data: chunk })));
     },
-    [agent.deviceId, agent.key],
+    [agent.deviceId, agent.key, enqueueRelayInput],
   );
 
   const sendAutoInput = useCallback(
@@ -730,28 +874,9 @@ export function TerminalSurface({
           if (localConnRef.current === localConnId) localConnRef.current = null;
         }
       }
-      relayPendingRef.current.push({ data, auto: true });
-      if (relayFlushingRef.current) return;
-      relayFlushingRef.current = true;
-      try {
-        while (relayPendingRef.current.length > 0) {
-          const item = relayPendingRef.current.shift()!;
-          const inputId = `${Date.now().toString(36)}-${++inputSeqRef.current}`;
-          await rpcCall(
-            agent.deviceId,
-            "terminal.input",
-            { agent: agent.key, data: item.data, ...(item.auto ? { auto: true } : {}), inputId },
-            6_000,
-          ).catch(() => {});
-          if (relayPendingRef.current.length > 0) {
-            await new Promise((r) => setTimeout(r, 4));
-          }
-        }
-      } finally {
-        relayFlushingRef.current = false;
-      }
+      await enqueueRelayInput([{ data, auto: true }]);
     },
-    [agent.deviceId, agent.key],
+    [enqueueRelayInput],
   );
 
   const sendFilesToPty = useCallback(
@@ -4003,7 +4128,14 @@ export function TerminalSurface({
       localAttachPendingRef.current = false;
       relayActiveRef.current = false;
       lastResizeSigRef.current = "";
-      relayPendingRef.current = [];
+      clearRelayPipelineTimer();
+      for (const pendingItem of relayPendingRef.current.splice(0)) {
+        pendingItem.resolve?.();
+      }
+      relayInFlightRef.current = 0;
+      relayInFlightRouteRef.current = null;
+      relayFirstQueuedAtRef.current = 0;
+      relayLastEnqueueAtRef.current = 0;
       dispScroll.dispose();
       dispRender.dispose();
       dispResize.dispose();

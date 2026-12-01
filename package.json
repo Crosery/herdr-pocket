@@ -13,7 +13,8 @@
     "verify:pr": "node scripts/verify/pr.mjs",
     "verify:guard": "node scripts/verify/test-guard.mjs",
     "verify:hygiene": "node scripts/verify/hygiene.mjs",
-    "verify:nightly": "node scripts/verify/nightly.mjs"
+    "verify:nightly": "node scripts/verify/nightly.mjs",
+    "verify:perf": "node scripts/verify/perf.mjs"
   },
   "engines": { "node": ">=22.18" }
 }

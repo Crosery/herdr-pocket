@@ -115,10 +115,13 @@ export function groupMatchesPath(group, filePath) {
       return (
         filePath.startsWith("apps/harmony/") ||
         filePath.startsWith("apps/desktop/src/") ||
+        filePath.startsWith("apps/desktop/public/") ||
         filePath === "apps/desktop/index.html" ||
         filePath.startsWith("apps/desktop/vite") ||
         filePath.startsWith("apps/desktop/scripts/") ||
         filePath === "apps/desktop/package.json" ||
+        filePath === "apps/desktop/pnpm-lock.yaml" ||
+        filePath === "apps/desktop/tsconfig.json" ||
         filePath.startsWith("packages/protocol/")
       );
     case "desktop":
@@ -144,6 +147,23 @@ function tagExists(tag) {
   }
 }
 
+function hasEffectiveChangesSince(group, baseTag, targetTag) {
+  let changedFiles = [];
+  try {
+    const raw = execFileSync("git", ["diff", "--name-only", baseTag, targetTag], { encoding: "utf8" });
+    changedFiles = raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  } catch {
+    return true;
+  }
+  const effective = changedFiles.filter((f) => {
+    if (f.startsWith("docs/") || f === "README.md" || f === "LICENSE") return false;
+    if (f.startsWith(".github/") && f !== ".github/workflows/release.yml") return false;
+    if (!groupMatchesPath(group, f)) return false;
+    return fileChangedSince(baseTag, targetTag, f);
+  });
+  return effective.length > 0;
+}
+
 export function detectReleaseChannels({ tag = "HEAD", channels = "auto", prevManifest = null } = {}) {
   const mode = String(channels || "auto").trim().toLowerCase();
   const result = Object.fromEntries(ALL_GROUPS.map((g) => [g, false]));
@@ -164,22 +184,12 @@ export function detectReleaseChannels({ tag = "HEAD", channels = "auto", prevMan
       result[group] = true;
       continue;
     }
-    const baseTag = tags[0];
-    let changedFiles = [];
-    try {
-      const raw = execFileSync("git", ["diff", "--name-only", baseTag, tag], { encoding: "utf8" });
-      changedFiles = raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-    } catch {
+    const uniqueTags = [...new Set(tags)];
+    if (uniqueTags.length > 1) {
       result[group] = true;
       continue;
     }
-    const effective = changedFiles.filter((f) => {
-      if (f.startsWith("docs/") || f === "README.md" || f === "LICENSE") return false;
-      if (f.startsWith(".github/") && f !== ".github/workflows/release.yml") return false;
-      if (!groupMatchesPath(group, f)) return false;
-      return fileChangedSince(baseTag, tag, f);
-    });
-    result[group] = effective.length > 0;
+    result[group] = uniqueTags.some((baseTag) => hasEffectiveChangesSince(group, baseTag, tag));
   }
   return result;
 }

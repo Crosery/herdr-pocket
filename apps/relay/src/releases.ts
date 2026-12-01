@@ -16,6 +16,7 @@ import {
   RELEASE_REPO,
   releaseAssetUrl,
   releaseFromSums,
+  resolveChannelFromManifest,
   type ReleaseManifest,
 } from "@herdr-pocket/protocol";
 
@@ -128,6 +129,7 @@ export class ReleaseCache {
   private readonly serverVer: string | null;
   private inflight = new Map<string, Promise<string>>();
   private uiSyncInflight = new Map<string, Promise<boolean>>();
+  private failedUiSync404 = new Set<string>();
   private latestKnown: string | null;
   private activeUiVer: string | null;
   private latestSnapshot: RelayLatestSnapshot | null = null;
@@ -205,22 +207,36 @@ export class ReleaseCache {
     }
   }
 
-  async syncUiBundleForVersion(version: string): Promise<boolean> {
+  async syncUiBundleForVersion(
+    version: string,
+    source?: { tag?: string; fileName?: string; sha256?: string },
+  ): Promise<boolean> {
     if (!SEMVER_RE.test(version)) return false;
     if (this.activeUiVer && compareVersions(this.activeUiVer, version) >= 0) return false;
+    const tag = source?.tag && isValidReleaseTag(source.tag) ? source.tag : `v${version}`;
+    const asset = source?.fileName && isValidReleaseAsset(source.fileName) ? source.fileName : `herdr-pocket-${version}.tar.gz`;
+    const assetKey = `${tag}/${asset}`;
+    if (this.failedUiSync404.has(assetKey)) return false;
     const existing = this.uiSyncInflight.get(version);
     if (existing) return existing;
 
     const job = (async (): Promise<boolean> => {
-      const tag = `v${version}`;
-      const asset = `herdr-pocket-${version}.tar.gz`;
-      const tarPath = await this.ensureCached(tag, asset);
+      const verTag = `v${version}`;
+      let tarPath: string;
+      try {
+        tarPath = await this.ensureCached(tag, asset, source?.sha256);
+      } catch (err) {
+        if (err instanceof ReleaseHttpError && err.status === 404) {
+          this.failedUiSync404.add(assetKey);
+        }
+        throw err;
+      }
       const entries = readTar(gunzipSync(readFileSync(tarPath)));
       mkdirSync(this.uiBundlesDir, { recursive: true });
-      const stageDir = join(this.uiBundlesDir, `.stage-${tag}-${randomBytes(4).toString("hex")}`);
+      const stageDir = join(this.uiBundlesDir, `.stage-${verTag}-${randomBytes(4).toString("hex")}`);
       const stageWeb = join(stageDir, "web");
       const stageAdmin = join(stageDir, "admin");
-      const destDir = join(this.uiBundlesDir, tag);
+      const destDir = join(this.uiBundlesDir, verTag);
 
       const safeWrite = (baseDir: string, relRaw: string, data: Buffer) => {
         if (!relRaw || relRaw.includes("\0") || relRaw.includes("\\") || relRaw.startsWith("/")) return;
@@ -256,8 +272,8 @@ export class ReleaseCache {
         const adminDir = join(destDir, "admin");
         this.activeUiVer = version;
         this.onUiBundleSynced?.({ version, webDir, adminDir });
-        this.pruneOldUiBundles(tag);
-        this.log(`releases: hot-synced H5 & admin UI bundles to ${tag}`);
+        this.pruneOldUiBundles(verTag);
+        this.log(`releases: hot-synced H5 & admin UI bundles to ${verTag}`);
         return true;
       } catch (err) {
         rmSync(stageDir, { recursive: true, force: true });
@@ -463,12 +479,25 @@ export class ReleaseCache {
         notes = await this.fetchFirstNotes(taggedNotesUrls);
       }
 
+      const bundleChannel = manifest ? resolveChannelFromManifest(manifest, "bundle") : null;
+      const uiTarget =
+        bundleChannel && SEMVER_RE.test(bundleChannel.version)
+          ? {
+              version: bundleChannel.version,
+              tag: bundleChannel.tag,
+              fileName: bundleChannel.fileName,
+              sha256: bundleChannel.sha256,
+            }
+          : !manifest && best
+            ? { version: best }
+            : null;
+
       let uiSyncedNow = false;
-      if (best && this.autoSyncUiBundles && (!this.activeUiVer || compareVersions(best, this.activeUiVer) > 0)) {
+      if (uiTarget && this.autoSyncUiBundles && (!this.activeUiVer || compareVersions(uiTarget.version, this.activeUiVer) > 0)) {
         try {
-          uiSyncedNow = await this.syncUiBundleForVersion(best);
+          uiSyncedNow = await this.syncUiBundleForVersion(uiTarget.version, uiTarget);
         } catch (err) {
-          this.log(`releases: UI bundle hot-sync for v${best} skipped (${err instanceof Error ? err.message : String(err)})`);
+          this.log(`releases: UI bundle hot-sync for v${uiTarget.version} skipped (${err instanceof Error ? err.message : String(err)})`);
         }
       }
 
@@ -616,7 +645,7 @@ export class ReleaseCache {
     res.end(JSON.stringify({ error: { code, message } }));
   }
 
-  async ensureCached(tag: string, asset: string): Promise<string> {
+  async ensureCached(tag: string, asset: string, expectedShaOverride?: string): Promise<string> {
     const tagDir = join(this.dir, tag);
     const dest = join(tagDir, asset);
     if (existsSync(dest)) {
@@ -628,7 +657,7 @@ export class ReleaseCache {
     const existing = this.inflight.get(key);
     if (existing) return existing;
 
-    const job = this.fetchAndCache(tag, asset, tagDir, dest).finally(() => {
+    const job = this.fetchAndCache(tag, asset, tagDir, dest, expectedShaOverride).finally(() => {
       if (this.inflight.get(key) === job) this.inflight.delete(key);
     });
     this.inflight.set(key, job);
@@ -654,12 +683,21 @@ export class ReleaseCache {
     }
   }
 
-  private async fetchAndCache(tag: string, asset: string, tagDir: string, dest: string): Promise<string> {
+  private async fetchAndCache(
+    tag: string,
+    asset: string,
+    tagDir: string,
+    dest: string,
+    expectedShaOverride?: string,
+  ): Promise<string> {
     if (existsSync(dest)) {
       const st = statSync(dest);
       if (st.isFile()) return dest;
     }
-    const expectedSha = await this.fetchExpectedSha(tag, asset);
+    const expectedSha =
+      expectedShaOverride && /^[0-9a-f]{64}$/i.test(expectedShaOverride)
+        ? expectedShaOverride.toLowerCase()
+        : await this.fetchExpectedSha(tag, asset);
     mkdirSync(tagDir, { recursive: true });
 
     const candidates = this.upstreamCandidates(tag, asset);

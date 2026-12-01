@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import { stat } from "node:fs/promises";
@@ -475,7 +475,30 @@ export class PortalManager {
     return job;
   }
 
-  private resolveAgentForHook(payload: HookOpenPayload): Agent | undefined {
+  private ppidCache = new Map<number, { ppid: number; at: number }>();
+
+  private readParentPidAsync(pid: number): Promise<number | null> {
+    const now = Date.now();
+    const cached = this.ppidCache.get(pid);
+    if (cached && now - cached.at < 2_000) {
+      return Promise.resolve(cached.ppid > 1 ? cached.ppid : null);
+    }
+    return new Promise((resolve) => {
+      execFile("ps", ["-o", "ppid=", "-p", String(pid)], { encoding: "utf8", timeout: 400 }, (err, stdout) => {
+        if (err) return resolve(null);
+        const next = Number(String(stdout ?? "").trim());
+        const valid = Number.isFinite(next) && next > 1 && next !== pid ? next : 0;
+        if (this.ppidCache.size >= 256) {
+          const oldest = this.ppidCache.keys().next().value;
+          if (oldest !== undefined) this.ppidCache.delete(oldest);
+        }
+        this.ppidCache.set(pid, { ppid: valid, at: Date.now() });
+        resolve(valid > 1 ? valid : null);
+      });
+    });
+  }
+
+  private async resolveAgentForHook(payload: HookOpenPayload): Promise<Agent | undefined> {
     const agents = this.deps.getAgents();
     if (payload.terminalId) {
       const hit = agents.find((a) => a.localId === payload.terminalId || a.key === payload.terminalId);
@@ -489,7 +512,7 @@ export class PortalManager {
           if (hit) return hit;
         }
       }
-      // Best-effort parent PID walk on Unix (short)
+      // Best-effort async parent PID walk on Unix (short, zero event-loop blocking)
       if (process.platform !== "win32") {
         let cur = payload.ppid;
         for (let depth = 0; depth < 8 && cur > 1; depth++) {
@@ -499,14 +522,9 @@ export class PortalManager {
               if (hit) return hit;
             }
           }
-          try {
-            const p = execFileSync("ps", ["-o", "ppid=", "-p", String(cur)], { encoding: "utf8", timeout: 400 }).trim();
-            const next = Number(p);
-            if (!Number.isFinite(next) || next <= 1 || next === cur) break;
-            cur = next;
-          } catch {
-            break;
-          }
+          const next = await this.readParentPidAsync(cur);
+          if (!next || next <= 1 || next === cur) break;
+          cur = next;
         }
       }
     }
@@ -529,7 +547,7 @@ export class PortalManager {
         : parseOpenerArgs(payload.tool, payload.argv, payload.cwd);
     if (!parsed) return { handled: false };
 
-    const agent = this.resolveAgentForHook(payload);
+    const agent = await this.resolveAgentForHook(payload);
     if (!agent) {
       // Strict per-terminal lineage: never open unattributed portals or leak across terminals.
       return { handled: false };

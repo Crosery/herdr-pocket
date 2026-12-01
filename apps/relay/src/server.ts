@@ -259,7 +259,7 @@ export class Relay {
     this.wss = new WebSocketServer({
       noServer: true,
       maxPayload: 32 * 1024 * 1024,
-      perMessageDeflate: { threshold: 512, zlibDeflateOptions: { level: 4 }, concurrencyLimit: 16 },
+      perMessageDeflate: { threshold: 1024, zlibDeflateOptions: { level: 1 }, concurrencyLimit: 16 },
     });
     this.http.on("upgrade", (req, socket, head) => this.handleUpgrade(req, socket, head));
     this.notifyWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });

@@ -102,6 +102,7 @@ export interface DirectHandlers {
   onStream: (frame: ServerFrame) => void;
   onClose: (link: DirectLink) => void;
   onRtt?: (link: DirectLink, rttMs: number) => void;
+  onDegraded?: (link: DirectLink, reason: string) => void;
 }
 
 interface Pending {
@@ -112,7 +113,32 @@ interface Pending {
   method: RpcMethod;
 }
 
-const HEALTH_PROBE_RPC_METHODS = new Set<RpcMethod>(["terminal.input", "terminal.resize", "agent.seen"]);
+/** Dual DataChannel labels negotiated on top of `hp-rpc` (gracefully falls back to `hp-rpc` on older hosts). */
+export const WEBRTC_FAST_CHANNEL = "hp-fast";
+export const WEBRTC_BULK_CHANNEL = "hp-bulk";
+
+/** Server-side long-running operations whose latency reflects host work rather than transport stalls. */
+const WEBRTC_LONG_SERVER_METHODS = new Set<RpcMethod>(["agent.create", "tools.update", "sessions.resume"]);
+
+/** Latency-critical RPC methods routed on `hp-fast` when dual DataChannels are active. */
+const WEBRTC_FAST_RPC_METHODS = new Set<RpcMethod>([
+  "terminal.input",
+  "terminal.resize",
+  "terminal.send",
+  "terminal.keys",
+  "terminal.interrupt",
+  "agent.seen",
+]);
+
+export interface WebRtcQualitySnapshot {
+  udpLossRate: number;
+  iceRttMs: number | null;
+  appRttMs: number | null;
+  rollingAppRttMs: number | null;
+  slowRpcCount: number;
+  hostQueueBytes: number;
+  degraded: boolean;
+}
 
 function maskCandidateAddress(raw: string): string {
   const h = raw.trim();
@@ -164,8 +190,12 @@ const MISSED_PONG_LIMIT = 2;
 const TIMEOUT_EVICT_LIMIT = 2;
 const WEBRTC_CONGESTED_BYTES = 64 * 1024;
 const WEBRTC_INTERACTIVE_CONGESTED_BYTES = 32 * 1024;
-const WEBRTC_SLOW_RPC_MS = 1_500;
+export const WEBRTC_SLOW_RPC_MS = 600;
 const WEBRTC_SLOW_DECAY_MS = 30_000;
+export const WEBRTC_LOSS_DEGRADE_THRESHOLD = 0.02;
+export const WEBRTC_BURST_PROBE_MAX_LOSS = 0.01;
+const WEBRTC_STATS_INIT_MS = 600;
+const WEBRTC_STATS_POLL_MS = 1_500;
 const PUT_OPEN_TIMEOUT_MS = 8_000;
 const PUT_IDLE_TIMEOUT_MS = 20_000;
 const RPC_MAX_UTF8_BYTES = 44 * 1024;
@@ -376,7 +406,17 @@ export function localDirectQuery(deviceId: string, auth: LocalDirectAuth): strin
 }
 
 type WsDialWinner = { kind: "ws"; ws: WebSocket; cipher: DirectCipher; addr: string; port: number; displayAddr: string };
-type WebRtcDialWinner = { kind: "webrtc"; pc: RTCPeerConnection; dc: RTCDataChannel; portalDc: RTCDataChannel; peerId: string };
+type WebRtcDialWinner = {
+  kind: "webrtc";
+  pc: RTCPeerConnection;
+  dc: RTCDataChannel;
+  fastDc: RTCDataChannel | null;
+  bulkDc: RTCDataChannel | null;
+  fastDcConfirmed: boolean;
+  bulkDcConfirmed: boolean;
+  portalDc: RTCDataChannel;
+  peerId: string;
+};
 type DialWinner = WsDialWinner | WebRtcDialWinner;
 
 function dialCandidate(
@@ -466,6 +506,18 @@ async function dialWebRtcOnce(
   });
   const dc = pc.createDataChannel(WEBRTC_RPC_CHANNEL, { ordered: true });
   dc.binaryType = "arraybuffer";
+  let fastDc: RTCDataChannel | null = null;
+  let bulkDc: RTCDataChannel | null = null;
+  try {
+    fastDc = pc.createDataChannel(WEBRTC_FAST_CHANNEL, { ordered: true });
+    fastDc.binaryType = "arraybuffer";
+    bulkDc = pc.createDataChannel(WEBRTC_BULK_CHANNEL, { ordered: true });
+    bulkDc.binaryType = "arraybuffer";
+  } catch {
+    // Gracefully fall back to single hp-rpc channel in restricted RTCPeerConnection shims.
+    fastDc = null;
+    bulkDc = null;
+  }
   const portalDc = pc.createDataChannel(WEBRTC_PORTAL_CHANNEL, {
     ordered: false,
     maxRetransmits: 2,
@@ -474,8 +526,21 @@ async function dialWebRtcOnce(
 
   const gathered: string[] = [];
   let seenSrflx = false;
+  let fastDcConfirmed = false;
+  let bulkDcConfirmed = false;
   let settled = false;
   let overallTimer: ReturnType<typeof setTimeout> | null = null;
+
+  if (fastDc) {
+    fastDc.onmessage = () => {
+      fastDcConfirmed = true;
+    };
+  }
+  if (bulkDc) {
+    bulkDc.onmessage = () => {
+      bulkDcConfirmed = true;
+    };
+  }
 
   const cleanupFailed = () => {
     if (overallTimer) {
@@ -483,10 +548,22 @@ async function dialWebRtcOnce(
       overallTimer = null;
     }
     dc.onopen = dc.onmessage = dc.onclose = dc.onerror = null;
+    if (fastDc) fastDc.onopen = fastDc.onmessage = fastDc.onclose = fastDc.onerror = null;
+    if (bulkDc) bulkDc.onopen = bulkDc.onmessage = bulkDc.onclose = bulkDc.onerror = null;
     portalDc.onopen = portalDc.onmessage = portalDc.onclose = portalDc.onerror = null;
     pc.onicecandidate = pc.onicegatheringstatechange = pc.onconnectionstatechange = null;
     try {
       dc.close();
+    } catch {
+      // ignore
+    }
+    try {
+      fastDc?.close();
+    } catch {
+      // ignore
+    }
+    try {
+      bulkDc?.close();
     } catch {
       // ignore
     }
@@ -519,11 +596,23 @@ async function dialWebRtcOnce(
       const raw = typeof ev.data === "string" ? ev.data : "";
       if (!raw) return;
       try {
-        const frame = JSON.parse(raw) as { type?: string; device?: string };
+        const frame = JSON.parse(raw) as {
+          type?: string;
+          device?: string;
+          channels?: unknown;
+          dualChannel?: unknown;
+        };
         if (frame.type === "welcome") {
           if (frame.device && frame.device !== to) {
             fail(new DirectError("offline", "WebRTC 对端设备不匹配"));
             return;
+          }
+          if (Array.isArray(frame.channels)) {
+            if (frame.channels.includes(WEBRTC_FAST_CHANNEL)) fastDcConfirmed = true;
+            if (frame.channels.includes(WEBRTC_BULK_CHANNEL)) bulkDcConfirmed = true;
+          } else if (frame.dualChannel === true) {
+            fastDcConfirmed = true;
+            bulkDcConfirmed = true;
           }
           settled = true;
           if (overallTimer) {
@@ -531,8 +620,23 @@ async function dialWebRtcOnce(
             overallTimer = null;
           }
           dc.onopen = dc.onmessage = dc.onclose = dc.onerror = null;
+          if (fastDc) fastDc.onmessage = null;
+          if (bulkDc) bulkDc.onmessage = null;
           pc.onicecandidate = pc.onicegatheringstatechange = pc.onconnectionstatechange = null;
-          resolve({ winner: { kind: "webrtc", pc, dc, portalDc, peerId: "" }, seenSrflx });
+          resolve({
+            winner: {
+              kind: "webrtc",
+              pc,
+              dc,
+              fastDc,
+              bulkDc,
+              fastDcConfirmed,
+              bulkDcConfirmed,
+              portalDc,
+              peerId: "",
+            },
+            seenSrflx,
+          });
         }
       } catch {
         // ignore non-welcome
@@ -650,10 +754,22 @@ function closeDialWinner(w: DialWinner): void {
     }
   } else {
     w.dc.onopen = w.dc.onmessage = w.dc.onclose = w.dc.onerror = null;
+    if (w.fastDc) w.fastDc.onopen = w.fastDc.onmessage = w.fastDc.onclose = w.fastDc.onerror = null;
+    if (w.bulkDc) w.bulkDc.onopen = w.bulkDc.onmessage = w.bulkDc.onclose = w.bulkDc.onerror = null;
     w.portalDc.onopen = w.portalDc.onmessage = w.portalDc.onclose = w.portalDc.onerror = null;
     w.pc.onicecandidate = w.pc.onicegatheringstatechange = w.pc.onconnectionstatechange = null;
     try {
       w.dc.close();
+    } catch {
+      // ignore
+    }
+    try {
+      w.fastDc?.close();
+    } catch {
+      // ignore
+    }
+    try {
+      w.bulkDc?.close();
     } catch {
       // ignore
     }
@@ -671,6 +787,8 @@ function closeDialWinner(w: DialWinner): void {
 }
 
 export class DirectLink {
+  private static nextLinkId = 0;
+  readonly linkId: number = ++DirectLink.nextLinkId;
   readonly to: string;
   readonly transportKind: "ws" | "webrtc";
   readonly linkKind: DirectLinkKind;
@@ -681,6 +799,10 @@ export class DirectLink {
   private cipher: DirectCipher | null = null;
   private pc: RTCPeerConnection | null = null;
   private dc: RTCDataChannel | null = null;
+  private fastDc: RTCDataChannel | null = null;
+  private bulkDc: RTCDataChannel | null = null;
+  private fastDcConfirmed = false;
+  private bulkDcConfirmed = false;
   private portalDc: RTCDataChannel | null = null;
   private partials = new Map<string, PartialRpcChunk>();
   private binPartials = new Map<number, PartialBinaryFrame>();
@@ -691,6 +813,7 @@ export class DirectLink {
   private pingTimer: ReturnType<typeof setInterval>;
   private initPingTimer: ReturnType<typeof setTimeout> | null = null;
   private statsTimer: ReturnType<typeof setTimeout> | null = null;
+  private qualityTimer: ReturnType<typeof setInterval> | null = null;
   private pongTimer: ReturnType<typeof setTimeout> | null = null;
   private pongGraceTimer: ReturnType<typeof setTimeout> | null = null;
   private lastRxAt = Date.now();
@@ -699,6 +822,17 @@ export class DirectLink {
   private lastPingSentAt = 0;
   private readonly openedAt = Date.now();
   private rttMs: number | null = null;
+  private rollingAppRttMs: number | null = null;
+  private iceRttMs: number | null = null;
+  private udpLossRate = 0;
+  private lastHighLossAt = 0;
+  private prevStatsReqSent: number | null = null;
+  private prevStatsResRecv: number | null = null;
+  private prevStatsPktsSent: number | null = null;
+  private prevStatsPktsLost: number | null = null;
+  private hostQueueBytes = 0;
+  private degradedNotified = false;
+  private streamProbePassed = true;
   private missedPongs = 0;
   private consecutiveTimeouts = 0;
   private slowRpcCount = 0;
@@ -745,7 +879,13 @@ export class DirectLink {
       this.port = 0;
       this.pc = winner.pc;
       this.dc = winner.dc;
+      this.fastDc = winner.fastDc;
+      this.bulkDc = winner.bulkDc;
+      this.fastDcConfirmed = winner.fastDcConfirmed;
+      this.bulkDcConfirmed = winner.bulkDcConfirmed;
       this.portalDc = winner.portalDc;
+      // Require burst health probe before rehoming active streams onto WebRTC.
+      this.streamProbePassed = false;
 
       winner.dc.onmessage = (ev) => {
         this.handleWebRtcMessage(ev.data);
@@ -758,6 +898,39 @@ export class DirectLink {
         logger.warn("link.direct", `webrtc channel error on ${this.displayAddr}`);
         this.close();
       };
+
+      const attachAuxChannel = (ch: RTCDataChannel | null, kind: "fast" | "bulk") => {
+        if (!ch) return;
+        const probeChannel = () => {
+          if (this.closed || ch.readyState !== "open") return;
+          if (kind === "fast" ? this.fastDcConfirmed : this.bulkDcConfirmed) return;
+          try {
+            ch.send(JSON.stringify({ type: "ping", t: Date.now(), ch: ch.label }));
+          } catch {
+            // ignore
+          }
+        };
+        ch.onopen = () => {
+          probeChannel();
+        };
+        ch.onmessage = (ev) => {
+          if (kind === "fast") this.fastDcConfirmed = true;
+          else this.bulkDcConfirmed = true;
+          this.handleWebRtcMessage(ev.data);
+        };
+        ch.onclose = () => {
+          if (kind === "fast") this.fastDcConfirmed = false;
+          else this.bulkDcConfirmed = false;
+        };
+        ch.onerror = () => {
+          if (kind === "fast") this.fastDcConfirmed = false;
+          else this.bulkDcConfirmed = false;
+        };
+        if (ch.readyState === "open") probeChannel();
+      };
+      attachAuxChannel(winner.fastDc, "fast");
+      attachAuxChannel(winner.bulkDc, "bulk");
+
       winner.portalDc.onmessage = (ev) => {
         this.handleWebRtcMessage(ev.data);
       };
@@ -784,8 +957,12 @@ export class DirectLink {
     if (this.transportKind === "webrtc") {
       this.statsTimer = setTimeout(() => {
         this.statsTimer = null;
-        void this.logWebRtcStats("open");
-      }, 800);
+        void this.sampleWebRtcStats("open");
+      }, WEBRTC_STATS_INIT_MS);
+      this.qualityTimer = setInterval(() => {
+        if (this.closed || isPageHidden()) return;
+        void this.sampleWebRtcStats();
+      }, WEBRTC_STATS_POLL_MS);
     }
   }
 
@@ -808,9 +985,54 @@ export class DirectLink {
   getBufferedAmount(): number {
     if (this.closed) return 0;
     if (this.transportKind === "webrtc") {
-      return this.dc?.readyState === "open" ? this.dc.bufferedAmount ?? 0 : 0;
+      const mainBuf = this.dc?.readyState === "open" ? this.dc.bufferedAmount ?? 0 : 0;
+      const fastBuf = this.fastDcConfirmed && this.fastDc?.readyState === "open" ? this.fastDc.bufferedAmount ?? 0 : 0;
+      const bulkBuf = this.bulkDcConfirmed && this.bulkDc?.readyState === "open" ? this.bulkDc.bufferedAmount ?? 0 : 0;
+      return Math.max(mainBuf, fastBuf, bulkBuf);
     }
     return this.ws?.readyState === WebSocket.OPEN ? this.ws.bufferedAmount ?? 0 : 0;
+  }
+
+  getInteractiveBufferedAmount(): number {
+    if (this.closed) return 0;
+    if (this.transportKind === "webrtc") {
+      if (this.fastDcConfirmed && this.fastDc?.readyState === "open") {
+        return this.fastDc.bufferedAmount ?? 0;
+      }
+      return this.dc?.readyState === "open" ? this.dc.bufferedAmount ?? 0 : 0;
+    }
+    return this.getBufferedAmount();
+  }
+
+  /** True when the direct link has passed its burst health probe and is eligible to host active streams. */
+  isStreamProbePassed(): boolean {
+    return this.transportKind !== "webrtc" || this.streamProbePassed;
+  }
+
+  /** True when any monitored in-flight RPC has already exceeded `WEBRTC_SLOW_RPC_MS`. */
+  private hasSlowInFlightRpc(now = Date.now()): boolean {
+    for (const p of this.pending.values()) {
+      if (!WEBRTC_LONG_SERVER_METHODS.has(p.method) && now - p.startedAt >= WEBRTC_SLOW_RPC_MS) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private recordAppRttSample(sampleMs: number): void {
+    const clamped = Math.max(1, Math.min(9999, Math.round(sampleMs)));
+    this.rollingAppRttMs =
+      this.rollingAppRttMs === null ? clamped : Math.round(this.rollingAppRttMs * 0.65 + clamped * 0.35);
+  }
+
+  private notifyDegradedOnce(reason: string): void {
+    if (this.degradedNotified || this.closed) return;
+    this.degradedNotified = true;
+    logger.warn(
+      "link.webrtc",
+      `[quality-gate] ${this.to} degraded (${reason}; udpLoss=${(this.udpLossRate * 100).toFixed(1)}%, iceRtt=${this.iceRttMs ?? "n/a"}ms, appRtt=${this.rollingAppRttMs ?? this.rttMs ?? "n/a"}ms, slowRpcs=${this.slowRpcCount})`,
+    );
+    this.handlers.onDegraded?.(this, reason);
   }
 
   /** True when the direct channel is backed up or recently timed out and interactive writes should bypass it. */
@@ -824,25 +1046,107 @@ export class DirectLink {
   }
 
   /**
-   * True when a WebRTC P2P link is degraded relative to the TCP relay (e.g. high RTT, SCTP buffer buildup,
-   * or recent multi-second RPC stalls), so interactive terminal keystrokes/resizes should route over the relay.
+   * Adaptive WebRTC-vs-Relay Quality Gate:
+   * Returns true immediately when WebRTC P2P shows >2% UDP loss, slow/stalled RPCs (>=600ms on any
+   * monitored RPC, completed or in-flight), SCTP/host queue congestion, or rolling RTT exceeding
+   * `max(250ms, 2 * relayRtt)` so interactive traffic routes cleanly over Relay.
    */
   isDegradedForInteractive(relayRttMs?: number | null): boolean {
     if (!this.open) return true;
     if (this.transportKind !== "webrtc") return this.isCongested();
+    const now = Date.now();
     if (this.consecutiveTimeouts > 0) return true;
-    if (this.getBufferedAmount() > WEBRTC_INTERACTIVE_CONGESTED_BYTES) return true;
-    if (this.slowRpcCount > 0 && Date.now() - this.lastSlowRpcAt < WEBRTC_SLOW_DECAY_MS) {
+    if (this.getInteractiveBufferedAmount() > WEBRTC_INTERACTIVE_CONGESTED_BYTES) return true;
+    if (this.hostQueueBytes > WEBRTC_INTERACTIVE_CONGESTED_BYTES) return true;
+    if (this.udpLossRate > WEBRTC_LOSS_DEGRADE_THRESHOLD && now - this.lastHighLossAt < WEBRTC_SLOW_DECAY_MS) {
       return true;
     }
-    if (this.rttMs !== null) {
-      const thresholdMs = Math.max(250, (relayRttMs && relayRttMs > 0 ? relayRttMs : 120) * 2.5);
-      if (this.rttMs > thresholdMs) return true;
+    if (this.slowRpcCount > 0 && now - this.lastSlowRpcAt < WEBRTC_SLOW_DECAY_MS) {
+      return true;
+    }
+    if (this.hasSlowInFlightRpc(now)) {
+      return true;
+    }
+    const effectiveRtt =
+      this.rollingAppRttMs !== null && this.rttMs !== null
+        ? Math.max(this.rollingAppRttMs, this.rttMs)
+        : (this.rollingAppRttMs ?? this.rttMs);
+    if (effectiveRtt !== null) {
+      const thresholdMs = Math.max(250, (relayRttMs && relayRttMs > 0 ? relayRttMs : 120) * 2);
+      if (effectiveRtt > thresholdMs) return true;
     }
     return false;
   }
 
+  /** Snapshot of the continuous WebRTC quality monitor for diagnostics and routing decisions. */
+  getQualitySnapshot(relayRttMs?: number | null): WebRtcQualitySnapshot {
+    return {
+      udpLossRate: this.udpLossRate,
+      iceRttMs: this.iceRttMs,
+      appRttMs: this.rttMs,
+      rollingAppRttMs: this.rollingAppRttMs,
+      slowRpcCount: this.slowRpcCount,
+      hostQueueBytes: this.hostQueueBytes,
+      degraded: this.isDegradedForInteractive(relayRttMs),
+    };
+  }
+
+  /**
+   * Runs a burst health probe (rapid ping burst + `pc.getStats()`) before migrating active streams
+   * onto a WebRTC link. Requires <1% loss and p95 < 0.9 * relayRtt (when relay RTT is known).
+   */
+  async runBurstHealthProbe(
+    relayRttMs?: number | null,
+    count = 3,
+  ): Promise<{ ok: boolean; lossRate: number; p95Ms: number | null }> {
+    if (this.transportKind !== "webrtc") {
+      return { ok: this.open, lossRate: 0, p95Ms: this.rttMs };
+    }
+    if (!this.open) {
+      this.streamProbePassed = false;
+      return { ok: false, lossRate: 1, p95Ms: null };
+    }
+    const samples: number[] = [];
+    let failed = 0;
+    const probeTimeout = relayRttMs && relayRttMs > 0 ? Math.max(250, Math.min(700, Math.round(relayRttMs * 2))) : 600;
+    for (let i = 0; i < count; i += 1) {
+      if (!this.open) {
+        failed += count - i;
+        break;
+      }
+      const rtt = await this.measureRtt(probeTimeout);
+      if (rtt === null) {
+        failed += 1;
+        break;
+      }
+      samples.push(rtt);
+    }
+    await this.sampleWebRtcStats();
+    const sorted = [...samples].sort((a, b) => a - b);
+    const p95Ms = sorted.length > 0 ? sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)]! : null;
+    const pingLoss = count > 0 ? failed / count : 1;
+    const lossRate = Math.max(this.udpLossRate, pingLoss);
+    const rttBudget =
+      relayRttMs && relayRttMs > 0 ? Math.max(15, relayRttMs * 0.9) : 250;
+    const ok =
+      this.open &&
+      failed === 0 &&
+      lossRate < WEBRTC_BURST_PROBE_MAX_LOSS &&
+      p95Ms !== null &&
+      p95Ms <= rttBudget &&
+      !this.isDegradedForInteractive(relayRttMs);
+    this.streamProbePassed = ok;
+    if (!ok) {
+      this.notifyDegradedOnce(`burst-probe-failed(loss=${(lossRate * 100).toFixed(1)}%,p95=${p95Ms ?? "n/a"}ms)`);
+    }
+    return { ok, lossRate, p95Ms };
+  }
+
   private async logWebRtcStats(reason: string): Promise<void> {
+    await this.sampleWebRtcStats(reason);
+  }
+
+  private async sampleWebRtcStats(logReason?: string): Promise<void> {
     const pc = this.pc;
     if (!pc || typeof pc.getStats !== "function") return;
     try {
@@ -873,15 +1177,68 @@ export class DirectLink {
         return `${String(c.candidateType ?? "?")} ${String(c.protocol ?? "udp")} ${addr}${port}`;
       };
       const rttSec = typeof pair.currentRoundTripTime === "number" ? pair.currentRoundTripTime : null;
-      const rttLabel = rttSec !== null ? `${Math.round(rttSec * 1000)}ms` : "n/a";
+      if (rttSec !== null && Number.isFinite(rttSec) && rttSec >= 0) {
+        this.iceRttMs = Math.round(rttSec * 1000);
+      }
+      const rttLabel = this.iceRttMs !== null ? `${this.iceRttMs}ms` : "n/a";
       const sent = typeof pair.bytesSent === "number" ? pair.bytesSent : 0;
       const recv = typeof pair.bytesReceived === "number" ? pair.bytesReceived : 0;
       const reqSent = typeof pair.requestsSent === "number" ? pair.requestsSent : undefined;
       const resRecv = typeof pair.responsesReceived === "number" ? pair.responsesReceived : undefined;
-      logger.info(
-        "link.webrtc",
-        `[${reason}] ${this.to} pair: ${fmtCand(loc)} -> ${fmtCand(rem)} (iceRtt=${rttLabel}, appRtt=${this.rttMs ?? "n/a"}ms, tx=${sent}B, rx=${recv}B${reqSent !== undefined ? `, stunReq=${reqSent}/${resRecv ?? 0}` : ""})`,
-      );
+      const pktsSent = typeof pair.packetsSent === "number" ? pair.packetsSent : undefined;
+      const pktsLost = typeof pair.packetsLost === "number" ? pair.packetsLost : undefined;
+
+      let measuredLoss: number | null = null;
+      if (reqSent !== undefined && resRecv !== undefined) {
+        if (this.prevStatsReqSent !== null && this.prevStatsResRecv !== null) {
+          const dSent = reqSent - this.prevStatsReqSent;
+          const dRecv = resRecv - this.prevStatsResRecv;
+          if (dSent >= 4) {
+            const dLost = Math.max(0, dSent - dRecv);
+            measuredLoss = dLost >= 2 ? dLost / dSent : 0;
+            this.prevStatsReqSent = reqSent;
+            this.prevStatsResRecv = resRecv;
+          }
+        } else {
+          this.prevStatsReqSent = reqSent;
+          this.prevStatsResRecv = resRecv;
+          if (reqSent >= 10) {
+            const cLost = Math.max(0, reqSent - resRecv);
+            measuredLoss = cLost >= 2 ? cLost / reqSent : 0;
+          }
+        }
+      } else if (pktsSent !== undefined && pktsLost !== undefined) {
+        if (this.prevStatsPktsSent !== null && this.prevStatsPktsLost !== null) {
+          const dSent = pktsSent - this.prevStatsPktsSent;
+          const dLost = Math.max(0, pktsLost - this.prevStatsPktsLost);
+          if (dSent >= 4) {
+            measuredLoss = dLost >= 2 ? dLost / dSent : 0;
+            this.prevStatsPktsSent = pktsSent;
+            this.prevStatsPktsLost = pktsLost;
+          }
+        } else {
+          this.prevStatsPktsSent = pktsSent;
+          this.prevStatsPktsLost = pktsLost;
+          if (pktsSent >= 10) {
+            measuredLoss = pktsLost >= 2 ? pktsLost / pktsSent : 0;
+          }
+        }
+      }
+
+      if (measuredLoss !== null) {
+        this.udpLossRate = measuredLoss;
+        if (measuredLoss > WEBRTC_LOSS_DEGRADE_THRESHOLD) {
+          this.lastHighLossAt = Date.now();
+          this.notifyDegradedOnce(`udp-loss-${Math.round(measuredLoss * 100)}pct`);
+        }
+      }
+
+      if (logReason) {
+        logger.info(
+          "link.webrtc",
+          `[${logReason}] ${this.to} pair: ${fmtCand(loc)} -> ${fmtCand(rem)} (iceRtt=${rttLabel}, appRtt=${this.rttMs ?? "n/a"}ms, loss=${(this.udpLossRate * 100).toFixed(1)}%, dualDc=${this.fastDcConfirmed ? "fast" : "rpc"}/${this.bulkDcConfirmed ? "bulk" : "rpc"}, tx=${sent}B, rx=${recv}B${reqSent !== undefined ? `, stunReq=${reqSent}/${resRecv ?? 0}` : ""})`,
+        );
+      }
     } catch {
       // ignore stats errors on closed peer connections
     }
@@ -1293,6 +1650,15 @@ export class DirectLink {
       this.missedPongs = 0;
       this.consecutiveTimeouts = 0;
       this.clearPongTimers();
+      const rawQueue =
+        (frame as { queueBytes?: unknown; txQueueBytes?: unknown }).queueBytes ??
+        (frame as { txQueueBytes?: unknown }).txQueueBytes;
+      if (typeof rawQueue === "number" && Number.isFinite(rawQueue) && rawQueue >= 0) {
+        this.hostQueueBytes = rawQueue;
+        if (this.transportKind === "webrtc" && rawQueue > WEBRTC_INTERACTIVE_CONGESTED_BYTES) {
+          this.notifyDegradedOnce(`host-queue-${rawQueue}B`);
+        }
+      }
       const echoedT =
         typeof (frame as { t?: unknown }).t === "number"
           ? (frame as { t: number }).t
@@ -1300,6 +1666,7 @@ export class DirectLink {
       if (echoedT > 0) {
         const measured = Math.max(1, Math.min(9999, now - echoedT));
         this.rttMs = measured;
+        this.recordAppRttSample(measured);
         this.handlers.onRtt?.(this, measured);
         for (const w of this.pongWaiters.splice(0)) w(measured);
       } else {
@@ -1316,11 +1683,13 @@ export class DirectLink {
       if (!p) return;
       this.pending.delete(frame.id);
       clearTimeout(p.timer);
-      if (this.transportKind === "webrtc" && HEALTH_PROBE_RPC_METHODS.has(p.method)) {
+      if (this.transportKind === "webrtc" && !WEBRTC_LONG_SERVER_METHODS.has(p.method)) {
         const dur = now - p.startedAt;
+        this.recordAppRttSample(dur);
         if (dur >= WEBRTC_SLOW_RPC_MS) {
           this.slowRpcCount += 1;
           this.lastSlowRpcAt = now;
+          this.notifyDegradedOnce(`slow-rpc:${p.method}:${dur}ms`);
         }
       }
       if (frame.error) p.reject(new DirectError(frame.error.code, frame.error.message));
@@ -1341,7 +1710,7 @@ export class DirectLink {
     }
     const now = Date.now();
     this.lastPingSentAt = now;
-    if (!this.send({ type: "ping", t: now })) return;
+    if (!this.send({ type: "ping", t: now }, "fast")) return;
     if (!this.pongTimer && !this.pongGraceTimer) {
       this.pongTimer = setTimeout(() => {
         this.pongTimer = null;
@@ -1374,12 +1743,26 @@ export class DirectLink {
     }
   }
 
+  private selectWebRtcChannel(lane: "fast" | "bulk" | "default"): RTCDataChannel | null {
+    if (lane === "fast" && this.fastDcConfirmed && this.fastDc?.readyState === "open") {
+      return this.fastDc;
+    }
+    if (lane === "bulk" && this.bulkDcConfirmed && this.bulkDc?.readyState === "open") {
+      return this.bulkDc;
+    }
+    return this.dc && this.dc.readyState === "open" ? this.dc : null;
+  }
+
   /**
-   * Sends a frame over WS or WebRTC DataChannel.
+   * Sends a frame over WS or WebRTC DataChannel (using `hp-fast` / `hp-bulk` when negotiated,
+   * gracefully falling back to `hp-rpc` with older hosts).
    * Returns `"sent"` on success, `"not_sent"` when refused before transmitting any bytes
    * (e.g. closed or WebRTC send buffer full), or `"failed_midway"` if a multi-chunk send threw mid-stream.
    */
-  private sendFrame(frame: Record<string, unknown>): "sent" | "not_sent" | "failed_midway" {
+  private sendFrame(
+    frame: Record<string, unknown>,
+    lane: "fast" | "bulk" | "default" = "default",
+  ): "sent" | "not_sent" | "failed_midway" {
     if (!this.open) return "not_sent";
     let json: string;
     try {
@@ -1397,37 +1780,44 @@ export class DirectLink {
         return "not_sent";
       }
     }
-    if (!this.dc || this.dc.readyState !== "open") return "not_sent";
+    const targetDc = this.selectWebRtcChannel(lane);
+    if (!targetDc || targetDc.readyState !== "open") return "not_sent";
     const parts = splitWebRtcRpcPayload(json);
-    // Avoid head-of-line deadlocking the ordered hp-rpc DataChannel with a large burst when SCTP buffer is already full.
-    if (parts.length > 1 && (this.dc.bufferedAmount ?? 0) > DC_HIGH_WATER) {
+    // Avoid head-of-line deadlocking the ordered DataChannel with a large burst when SCTP buffer is already full.
+    if (parts.length > 1 && (targetDc.bufferedAmount ?? 0) > DC_HIGH_WATER) {
       logger.warn(
         "link.direct",
-        `webrtc rpc buffer saturated (${this.dc.bufferedAmount}B); refusing ${parts.length}-chunk frame pre-send`,
+        `webrtc ${targetDc.label} buffer saturated (${targetDc.bufferedAmount}B); refusing ${parts.length}-chunk frame pre-send`,
       );
       return "not_sent";
     }
     let chunksSent = 0;
     try {
       if (parts.length === 1) {
-        this.dc.send(parts[0]!);
+        targetDc.send(parts[0]!);
         return "sent";
       }
       const id = `c${++this.chunkSeq}`;
       for (let idx = 0; idx < parts.length; idx += 1) {
-        this.dc.send(JSON.stringify({ type: "__chunk", id, idx, total: parts.length, part: parts[idx] }));
+        targetDc.send(JSON.stringify({ type: "__chunk", id, idx, total: parts.length, part: parts[idx] }));
         chunksSent += 1;
       }
       return "sent";
     } catch (err) {
-      logger.warn("link.direct", `webrtc send failed after ${chunksSent}/${parts.length} chunks: ${String(err)}`);
-      this.close();
+      logger.warn("link.direct", `webrtc send failed on ${targetDc.label} after ${chunksSent}/${parts.length} chunks: ${String(err)}`);
+      if (targetDc === this.dc) {
+        this.close();
+      } else if (targetDc === this.fastDc) {
+        this.fastDcConfirmed = false;
+      } else if (targetDc === this.bulkDc) {
+        this.bulkDcConfirmed = false;
+      }
       return chunksSent > 0 ? "failed_midway" : "not_sent";
     }
   }
 
-  private send(frame: Record<string, unknown>): boolean {
-    return this.sendFrame(frame) === "sent";
+  private send(frame: Record<string, unknown>, lane: "fast" | "bulk" | "default" = "default"): boolean {
+    return this.sendFrame(frame, lane) === "sent";
   }
 
   /** Streams a Blob/File directly over a dedicated ordered binary WebRTC DataChannel (`hp-put`). */
@@ -1609,7 +1999,8 @@ export class DirectLink {
         }
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer, startedAt, method });
-      const status = this.sendFrame({ type: "rpc", id, to: this.to, method, params });
+      const lane = WEBRTC_FAST_RPC_METHODS.has(method) ? "fast" : "bulk";
+      const status = this.sendFrame({ type: "rpc", id, to: this.to, method, params }, lane);
       if (status !== "sent") {
         this.pending.delete(id);
         clearTimeout(timer);
@@ -1619,11 +2010,12 @@ export class DirectLink {
   }
 
   subscribe(id: string, stream: StreamKind, params: unknown): boolean {
-    return this.send({ type: "stream_subscribe", id, to: this.to, stream, params });
+    const lane = stream === "terminal" ? "fast" : "bulk";
+    return this.send({ type: "stream_subscribe", id, to: this.to, stream, params }, lane);
   }
 
   unsubscribe(id: string): void {
-    this.send({ type: "stream_unsubscribe", id, to: this.to });
+    this.send({ type: "stream_unsubscribe", id, to: this.to }, "fast");
   }
 
   close(): void {
@@ -1637,6 +2029,10 @@ export class DirectLink {
     if (this.statsTimer) {
       clearTimeout(this.statsTimer);
       this.statsTimer = null;
+    }
+    if (this.qualityTimer) {
+      clearInterval(this.qualityTimer);
+      this.qualityTimer = null;
     }
     this.clearPongTimers();
     for (const w of this.pongWaiters.splice(0)) w(null);
@@ -1654,6 +2050,22 @@ export class DirectLink {
       this.portalDc.onopen = this.portalDc.onmessage = this.portalDc.onclose = this.portalDc.onerror = null;
       try {
         this.portalDc.close();
+      } catch {
+        // ignore
+      }
+    }
+    if (this.fastDc) {
+      this.fastDc.onopen = this.fastDc.onmessage = this.fastDc.onclose = this.fastDc.onerror = null;
+      try {
+        this.fastDc.close();
+      } catch {
+        // ignore
+      }
+    }
+    if (this.bulkDc) {
+      this.bulkDc.onopen = this.bulkDc.onmessage = this.bulkDc.onclose = this.bulkDc.onerror = null;
+      try {
+        this.bulkDc.close();
       } catch {
         // ignore
       }

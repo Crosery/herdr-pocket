@@ -732,6 +732,12 @@ export class HcAdapter extends EventEmitter {
   private child: ChildProcess | null = null;
   private nextId = 1;
   private waiting = new Map<number, (msg: any) => void>();
+  /** Persistent unsubscribed `hc connect` session reused by `doc.get` / `doc.set` / `terminal.list`. */
+  private rpcChild: ChildProcess | null = null;
+  private rpcNextId = 1;
+  private rpcWaiting = new Map<number, (msg: any) => void>();
+  private rpcIdleTimer: NodeJS.Timeout | null = null;
+  private rpcCallsServed = 0;
   private stopped = false;
   private backoff = 1000;
   private resync = debounce(() => void this.list(), 400);
@@ -827,6 +833,7 @@ export class HcAdapter extends EventEmitter {
       this.doneResyncTimer = null;
     }
     this.child?.kill();
+    this.closeRpcChild("stopped");
     this.screens.stop();
   }
 
@@ -1046,45 +1053,134 @@ export class HcAdapter extends EventEmitter {
     }
   }
 
-  /** One request on a short-lived `hc connect`. */
-  private oneShot(method: string, params: unknown, timeoutMs = 10_000): Promise<any> {
-    return new Promise((resolve) => {
-      let done = false;
-      const child = spawn(this.hcBin, ["connect"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
-      const finish = (v: any) => {
-        if (done) return;
-        done = true;
-        clearTimeout(t);
-        child.kill();
-        resolve(v);
-      };
-      const t = setTimeout(() => finish({ error: { message: "timeout" } }), timeoutMs);
-      child.stdout!.on(
-        "data",
-        lineSplitter((line) => {
-          try {
-            const msg = JSON.parse(line);
-            if (msg.id === 1) finish(msg);
-          } catch {
-            /* not ours */
-          }
-        }),
-      );
-      child.stdin?.on("error", (e) => finish({ error: { message: e.message } }));
-      child.on("error", (e) => finish({ error: { message: e.message } }));
-      child.on("exit", () => finish({ error: { message: "hc connect exited" } }));
-      if (child.stdin && !child.stdin.destroyed && child.stdin.writable) {
-        try {
-          child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })}\n`, (e) => {
-            if (e) finish({ error: { message: e.message } });
-          });
-        } catch (e) {
-          finish({ error: { message: (e as Error).message } });
-        }
-      } else {
-        finish({ error: { message: "hc stdin not writable" } });
+  private closeRpcChild(reason = "hc connect exited"): void {
+    if (this.rpcIdleTimer) {
+      clearTimeout(this.rpcIdleTimer);
+      this.rpcIdleTimer = null;
+    }
+    const ch = this.rpcChild;
+    this.rpcChild = null;
+    this.rpcCallsServed = 0;
+    if (this.rpcWaiting.size > 0) {
+      const pending = [...this.rpcWaiting.values()];
+      this.rpcWaiting.clear();
+      for (const cb of pending) cb({ error: { message: reason } });
+    }
+    if (ch) {
+      try {
+        ch.kill();
+      } catch {
+        // ignore
       }
+    }
+  }
+
+  private armRpcIdleTimer(): void {
+    if (this.rpcIdleTimer) clearTimeout(this.rpcIdleTimer);
+    this.rpcIdleTimer = setTimeout(() => {
+      this.rpcIdleTimer = null;
+      if (this.rpcWaiting.size === 0) this.closeRpcChild("idle");
+    }, 30_000);
+    this.rpcIdleTimer.unref?.();
+  }
+
+  private ensureRpcChild(): { child: ChildProcess; reused: boolean } | null {
+    if (
+      this.rpcChild &&
+      !this.rpcChild.killed &&
+      this.rpcChild.exitCode === null &&
+      this.rpcChild.stdin &&
+      !this.rpcChild.stdin.destroyed &&
+      this.rpcChild.stdin.writable
+    ) {
+      return { child: this.rpcChild, reused: this.rpcCallsServed > 0 };
+    }
+    this.closeRpcChild();
+    let child: ChildProcess;
+    try {
+      child = spawn(this.hcBin, ["connect"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+    } catch {
+      return null;
+    }
+    this.rpcChild = child;
+    this.rpcCallsServed = 0;
+    child.stdin?.on("error", () => {
+      if (this.rpcChild === child) this.closeRpcChild("hc stdin error");
     });
+    child.stdout!.on(
+      "data",
+      lineSplitter((line) => {
+        let msg: any;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          return;
+        }
+        if (typeof msg?.id === "number" && this.rpcWaiting.has(msg.id)) {
+          const cb = this.rpcWaiting.get(msg.id)!;
+          this.rpcWaiting.delete(msg.id);
+          if (this.rpcChild === child) this.rpcCallsServed += 1;
+          cb(msg);
+          if (this.rpcWaiting.size === 0 && this.rpcChild === child) this.armRpcIdleTimer();
+        }
+      }),
+    );
+    child.on("error", (e) => {
+      if (this.rpcChild === child) this.closeRpcChild(e.message);
+    });
+    child.on("exit", () => {
+      if (this.rpcChild === child) this.closeRpcChild("hc connect exited");
+    });
+    this.armRpcIdleTimer();
+    return { child, reused: false };
+  }
+
+  /** Reuses a persistent unsubscribed `hc connect` channel (with automatic one-time retry on broken pipe). */
+  private async rpcRequest(method: string, params: unknown, timeoutMs = 10_000): Promise<any> {
+    const attempt = (allowRetry: boolean): Promise<any> => {
+      const conn = this.ensureRpcChild();
+      if (!conn) return Promise.resolve({ error: { message: "hc spawn failed" } });
+      const { child, reused } = conn;
+      const id = this.rpcNextId++;
+      return new Promise((resolve) => {
+        const t = setTimeout(() => {
+          this.rpcWaiting.delete(id);
+          if (this.rpcChild === child) this.closeRpcChild("timeout");
+          resolve({ error: { message: "timeout" } });
+        }, timeoutMs);
+        t.unref?.();
+        this.rpcWaiting.set(id, (msg) => {
+          clearTimeout(t);
+          resolve(msg);
+        });
+        try {
+          child.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`, (err) => {
+            if (err && this.rpcWaiting.has(id)) {
+              clearTimeout(t);
+              this.rpcWaiting.delete(id);
+              if (this.rpcChild === child) this.closeRpcChild(err.message);
+              resolve({ error: { message: err.message } });
+            }
+          });
+        } catch (err) {
+          clearTimeout(t);
+          this.rpcWaiting.delete(id);
+          if (this.rpcChild === child) this.closeRpcChild((err as Error).message);
+          resolve({ error: { message: (err as Error).message } });
+        }
+      }).then((res: any) => {
+        if (allowRetry && reused && res?.error && !this.stopped && !this.rpcChild) {
+          return attempt(false);
+        }
+        return res;
+      });
+    };
+    return attempt(true);
+  }
+
+  /** One RPC request over the reused persistent unsubscribed `hc connect` channel. */
+  private oneShot(method: string, params: unknown, timeoutMs = 10_000): Promise<any> {
+    return this.rpcRequest(method, params, timeoutMs);
   }
 
   private static terminalsSig(map: Map<string, HcTerminal>): string {

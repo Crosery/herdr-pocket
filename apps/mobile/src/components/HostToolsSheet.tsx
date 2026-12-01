@@ -4,7 +4,6 @@ import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
-  compareVersions,
   type Device,
   type HostToolId,
   type HostTools,
@@ -13,36 +12,19 @@ import {
 import { call } from "../lib/relay";
 import { friendlyError } from "../lib/session";
 import { relTime } from "../lib/format";
-import { useLive } from "../lib/store";
+import { DISPLAY_TOOLS, computeHostToolUpdates, newerToolVersion, pickNewerVersion } from "../lib/hostTools";
+import { useLive, useSettings } from "../lib/store";
+import { currentVersion } from "../lib/update";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
 import { PocketButton, PocketSpinner } from "./pocket";
 import { Card, PageBackground } from "./ui";
-
-type DisplayToolId = "app" | "herdr" | "hc" | "uniflo";
-
-const TOOLS: Array<{ id: DisplayToolId; label: string }> = [
-  { id: "app", label: "Herdr 桌面版" },
-  { id: "herdr", label: "Herdr 终端" },
-  { id: "hc", label: "hc" },
-  { id: "uniflo", label: "uniflo" },
-];
 
 const PLATFORM_LABEL: Record<string, string> = {
   darwin: "macOS",
   linux: "Linux",
   win32: "Windows",
 };
-
-function bare(v: string): string {
-  return v.match(/\d+(?:\.\d+)+(?:-[\w.]+)?/)?.[0] ?? v;
-}
-
-function newerOf(tools: HostTools, id: DisplayToolId): string | null {
-  const have = tools[id];
-  const latest = tools.latest?.[id];
-  return have && latest && compareVersions(bare(latest), bare(have)) > 0 ? bare(latest) : null;
-}
 
 export function HostToolsSheet({
   visible,
@@ -56,6 +38,7 @@ export function HostToolsSheet({
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const devices = useLive((s) => s.devices);
+  const updateReleaseVersion = useSettings((s) => s.updateRelease?.version);
   const hostList = useMemo(
     () =>
       Object.values(devices)
@@ -189,10 +172,17 @@ export function HostToolsSheet({
     [activeHost, finishJob, hostVersion, job?.running, stopPolling, tools],
   );
 
-  const installedTools = tools ? TOOLS.filter((t) => tools[t.id]) : [];
-  const updateTargets = installedTools.filter((t) => Boolean(tools && newerOf(tools, t.id))).map((t) => t.id);
-  const hostdLatest = tools?.latest?.hostd;
-  const hostdUpdatable = Boolean(hostVersion && hostdLatest && compareVersions(bare(hostdLatest), bare(hostVersion)) > 0);
+  const appVer = currentVersion();
+  const fallbackVersion = pickNewerVersion(
+    updateReleaseVersion,
+    appVer && appVer !== "0.0.0" ? appVer : null,
+  );
+  const installedTools = tools ? DISPLAY_TOOLS.filter((t) => tools[t.id]) : [];
+  const { hostdLatest, hostdUpdatable, updateTargets } = computeHostToolUpdates({
+    tools,
+    hostVersion,
+    fallbackVersion,
+  });
   const isJobRunning = Boolean(job?.running);
   const hostdResult = job?.completed.find((c) => c.id === "hostd");
 
@@ -341,7 +331,7 @@ export function HostToolsSheet({
 
                   {installedTools.map((t) => {
                     const ver = tools?.[t.id] ?? "";
-                    const newer = tools ? newerOf(tools, t.id) : null;
+                    const newer = newerToolVersion(tools, t.id);
                     const busyThis = isJobRunning && job?.current === t.id;
                     const done = job?.completed.find((c) => c.id === t.id);
                     return (

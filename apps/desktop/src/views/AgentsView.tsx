@@ -935,10 +935,15 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       },
     );
 
+    let pollTick = 0;
     const pollTimer = window.setInterval(() => {
       if (!alive || !visibleRef.current) return;
       if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-      if (hasSubsRef.current) {
+      pollTick += 1;
+      // Subagent changes already trigger event-driven refreshes via agent.subagents/subagentsWorking;
+      // keep periodic catch-up light (9s when live/active, 30s fallback) instead of hammering every 3s.
+      const childrenStride = streamLiveRef.current ? 5 : 3;
+      if (hasSubsRef.current && pollTick % childrenStride === 0) {
         void rpcCall(agent.deviceId, "session.children", { agent: agent.key })
           .then((res) => {
             if (alive) setSubs(res.sessions);
@@ -1007,7 +1012,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     return () => {
       alive = false;
     };
-  }, [agent.deviceId, agent.key, agent.subagents, chatVisited]);
+  }, [agent.deviceId, agent.key, agent.subagents, agent.subagentsWorking, chatVisited]);
 
   const activeSubKey = activeSub?.key;
   useEffect(() => {
@@ -1056,9 +1061,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       },
     );
 
+    let subPollTick = 0;
     const pollTimer = window.setInterval(() => {
       if (!alive || !visibleRef.current) return;
       if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      subPollTick += 1;
       if (!subLive) {
         void rpcCall(agent.deviceId, "session.events", { agent: agent.key, sub: activeSubKey, limit: 120 })
           .then((res) => {
@@ -1066,11 +1073,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           })
           .catch(() => {});
       }
-      void rpcCall(agent.deviceId, "session.children", { agent: agent.key, sub: activeSubKey })
-        .then((res) => {
-          if (alive) setActiveChildSubs(res.sessions);
-        })
-        .catch(() => {});
+      if (subPollTick % (subLive ? 5 : 3) === 0) {
+        void rpcCall(agent.deviceId, "session.children", { agent: agent.key, sub: activeSubKey })
+          .then((res) => {
+            if (alive) setActiveChildSubs(res.sessions);
+          })
+          .catch(() => {});
+      }
     }, 3_000);
 
     return () => {

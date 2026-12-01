@@ -504,12 +504,14 @@ export function onNativeEvent<T>(name: string, cb: (payload: T) => void): () => 
   if (!inTauri()) return () => {};
   let off: (() => void) | null = null;
   let dead = false;
-  void import("@tauri-apps/api/event").then(({ listen }) =>
-    listen<T>(name, (e) => cb(e.payload)).then((un) => {
-      if (dead) un();
-      else off = un;
-    }),
-  );
+  void import("@tauri-apps/api/event")
+    .then(({ listen }) =>
+      listen<T>(name, (e) => cb(e.payload)).then((un) => {
+        if (dead) un();
+        else off = un;
+      }),
+    )
+    .catch(() => {});
   return () => {
     dead = true;
     off?.();

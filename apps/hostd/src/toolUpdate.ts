@@ -396,7 +396,18 @@ export class ToolUpdateManager {
     if (this.activeJob?.snapshot.running) {
       const wait = Math.min(Math.max(Number(opts.waitMs ?? 2000), 0), 25_000);
       if (wait > 0) {
-        await Promise.race([this.activeJob.donePromise, new Promise((r) => setTimeout(r, wait))]);
+        let t: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            this.activeJob.donePromise,
+            new Promise<void>((r) => {
+              t = setTimeout(r, wait);
+              t.unref?.();
+            }),
+          ]);
+        } finally {
+          if (t) clearTimeout(t);
+        }
       }
       return this.cloneSnapshot(this.activeJob.snapshot);
     }
@@ -441,7 +452,18 @@ export class ToolUpdateManager {
 
     const waitMs = Math.min(Math.max(Number(opts.waitMs ?? 15_000), 0), 25_000);
     if (waitMs > 0) {
-      await Promise.race([donePromise, new Promise((r) => setTimeout(r, waitMs))]);
+      let t: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          donePromise,
+          new Promise<void>((r) => {
+            t = setTimeout(r, waitMs);
+            t.unref?.();
+          }),
+        ]);
+      } finally {
+        if (t) clearTimeout(t);
+      }
     }
     return this.cloneSnapshot(snap);
   }

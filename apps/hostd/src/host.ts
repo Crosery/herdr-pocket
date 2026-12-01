@@ -51,7 +51,7 @@ import { DirectServer, directAddrs, type DirectPeer } from "./direct.ts";
 import { WebRtcDirectServer } from "./webrtc.ts";
 import { PortalManager } from "./portal/index.ts";
 import { extractCommandFromTerminalScreenLine } from "./portal/shims.ts";
-import { ToolUpdateManager } from "./toolUpdate.ts";
+import { ToolUpdateManager, type ToolUpdateDeps } from "./toolUpdate.ts";
 import { UnifloAdapter, harnessId } from "./uniflo.ts";
 import { SessionHints } from "./sessionhint.ts";
 import { ProcessStarts } from "./procstart.ts";
@@ -84,8 +84,8 @@ import {
 } from "./browserPlugin.ts";
 import { run } from "./util.ts";
 import { changedKeys } from "./configcmd.ts";
-import { VERSION, clientConfigPath, readClientConfig, type LoadedClientConfig } from "@herdr-pocket/update";
-import { getConfigValue, type ClientConfig, type HostTools, type LogLevel, type UpstreamLatest } from "@herdr-pocket/protocol";
+import { VERSION, clientConfigPath, findLayout, readClientConfig, type LoadedClientConfig } from "@herdr-pocket/update";
+import { compareVersions, getConfigValue, type ClientConfig, type HostTools, type LogLevel, type UpstreamLatest } from "@herdr-pocket/protocol";
 import { checkUpstream, herdrAppVersion, readUpstreamCache, writeUpstreamCache, type UpstreamDeps } from "./upstream.ts";
 
 /** The repository version (root package.json), shared with the relay and the app. */
@@ -173,6 +173,19 @@ class RpcFailure extends Error {
   }
 }
 
+const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
+function pickNewerSemver(...candidates: Array<string | undefined>): string | undefined {
+  let best: string | undefined;
+  for (const raw of candidates) {
+    if (typeof raw !== "string") continue;
+    const clean = raw.trim().replace(/^v/i, "");
+    if (!SEMVER_RE.test(clean)) continue;
+    if (!best || compareVersions(clean, best) > 0) best = clean;
+  }
+  return best;
+}
+
 export interface HostOptions {
   config: HostConfig;
   /** Device ids allowed to drive this computer. Empty = every paired device. */
@@ -182,6 +195,12 @@ export interface HostOptions {
   restoreStatePath?: string;
   /** Publish the loopback direct bootstrap here (the daemon: `~/.config/herdr-pocket/hostd-direct.json`). */
   directBootstrapPath?: string | null;
+  /** Enable managed (non-git-checkout) co-upgrade when Relay announces a newer release. */
+  autoUpgrade?: boolean;
+  /** Override managed-install detection (defaults to `findLayout()`). */
+  isManagedInstall?: () => boolean;
+  /** Override hostd self-update hook (forwarded to `ToolUpdateManager`). */
+  updateHostd?: ToolUpdateDeps["updateHostd"];
   log?: (msg: string) => void;
 }
 
@@ -324,6 +343,10 @@ export class Host {
   private toolBins: { herdr?: string; uniflo?: string } = {};
   /** Newer upstream releases, from `<state>/upstream.json` and the daily check (cli.ts schedules it). */
   private upstream: UpstreamLatest | undefined;
+  /** Target release versions for which managed co-upgrade has already been triggered (deduped). */
+  private coUpgradedVersions = new Set<string>();
+  /** Serializes managed co-upgrade runs so strictly newer releases execute cleanly after prior ones. */
+  private coUpgradeChain: Promise<void> = Promise.resolve();
 
   constructor(opts: HostOptions) {
     this.opts = opts;
@@ -397,6 +420,7 @@ export class Host {
       setToolBin: (id, bin) => {
         this.toolBins[id] = bin;
       },
+      ...(opts.updateHostd ? { updateHostd: opts.updateHostd } : {}),
       log: (m) => this.log(m),
     });
     this.chunkedPut = new ChunkedPutManager({
@@ -478,7 +502,19 @@ export class Host {
   /** A frame from a phone on a direct link: the same calls and streams as through the relay. */
   private onDirectFrame(peer: DirectPeer, f: Record<string, unknown>): void {
     const id = typeof f.id === "string" ? f.id : "";
-    if (f.type === "ping") peer.send({ type: "pong", t: f.t });
+    if (f.type === "ping") {
+      const hostQueue = peer.queueStats?.();
+      const ch = typeof f.ch === "string" ? f.ch : undefined;
+      if (hostQueue) {
+        const queueBytes =
+          (hostQueue.bufferedBytes ?? 0) +
+          (hostQueue.sctpFlightBytes ?? 0) +
+          (hostQueue.sctpOutboundChunks ?? 0) * 1200;
+        peer.send({ type: "pong", t: f.t, queueBytes, hostQueue, ...(ch ? { ch } : {}) });
+      } else {
+        peer.send({ type: "pong", t: f.t, ...(ch ? { ch } : {}) });
+      }
+    }
     else if (f.type === "rpc" && id && typeof f.method === "string") {
       void this.handleRpc({ type: "rpc", id, from: peer.deviceId, method: f.method as RpcMethod, params: f.params }, (x) => peer.send(x));
     } else if (f.type === "stream_subscribe" && id && (f.stream === "terminal" || f.stream === "session" || f.stream === "portal")) {
@@ -1221,6 +1257,10 @@ export class Host {
         const changed = this.deviceId !== f.device.id;
         this.deviceId = f.device.id;
         if (changed) this.direct.publishLocalBootstrap();
+        this.recordRelayRelease(pickNewerSemver(f.latestRelease, f.serverVersion));
+      }
+      else if (f.type === "release_update") {
+        this.recordRelayRelease(f.version);
       }
       else if (f.type === "rpc") void this.handleRpc(f);
       else if (f.type === "stream_subscribe") void this.handleStreamSubscribe(f);
@@ -1332,7 +1372,8 @@ export class Host {
           this.note("info", "rpc", `${f.method} from ${this.who(f.from)} ok`, { ...(callSummary(f.params, result) ?? {}), ms });
         }
       } else if (!QUIET_READ_RPCS.has(f.method)) {
-        this.note("info", "rpc.read", `${f.method} from ${this.who(f.from)} ok (${ms}ms)`, { ...(callSummary(f.params) ?? {}), ms });
+        const level: LogLevel = ms >= 200 ? "info" : "debug";
+        this.note(level, "rpc.read", `${f.method} from ${this.who(f.from)} ok (${ms}ms)`, { ...(callSummary(f.params) ?? {}), ms });
       }
     } catch (e) {
       const error: RpcError = classifyRpcHandlerError(e);
@@ -2126,6 +2167,54 @@ export class Host {
   /** host.info `tools`, and the daemon's state for `herdr-pocket status`. */
   tools(): HostTools {
     return { ...this.toolVersions, ...(this.hc.version ? { hc: this.hc.version } : {}), ...(this.upstream ? { latest: this.upstream } : {}) };
+  }
+
+  private shouldAutoUpgrade(): boolean {
+    if (this.opts.autoUpgrade !== undefined) return this.opts.autoUpgrade;
+    if (/^(0|false|off|no)$/i.test(process.env.HERDR_POCKET_AUTO_UPGRADE ?? "")) return false;
+    if (process.env.NODE_TEST_CONTEXT) return false;
+    return true;
+  }
+
+  private isManagedInstall(): boolean {
+    if (this.opts.isManagedInstall) return this.opts.isManagedInstall();
+    try {
+      findLayout();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Records a release version announced by the Relay (`welcome.latestRelease` / `serverVersion` or
+   * live `release_update`) into `tools.latest.hostd` and triggers a deduplicated managed self-update
+   * when co-upgrade is enabled on a non-git-checkout installation.
+   */
+  recordRelayRelease(rawVersion: string | undefined): void {
+    const clean = typeof rawVersion === "string" ? rawVersion.trim().replace(/^v/i, "") : "";
+    if (!SEMVER_RE.test(clean)) return;
+    const prev = this.upstream?.hostd;
+    if (!prev || compareVersions(clean, prev) > 0) {
+      this.upstream = { ...(this.upstream ?? {}), hostd: clean };
+    }
+    const target = this.upstream?.hostd ?? clean;
+    if (compareVersions(target, HOSTD_VERSION) <= 0) return;
+    if (!this.shouldAutoUpgrade()) return;
+    if (!this.isManagedInstall()) return;
+    if (this.coUpgradedVersions.has(target)) return;
+    this.coUpgradedVersions.add(target);
+    this.coUpgradeChain = this.coUpgradeChain
+      .catch(() => {})
+      .then(async () => {
+        if (this.stopped) return;
+        const latestNow = this.upstream?.hostd;
+        if (latestNow && compareVersions(latestNow, target) > 0) return;
+        await this.toolUpdater.startOrJoinUpdate({ targets: ["hostd"], waitMs: 15_000 });
+      })
+      .catch((err) => {
+        this.note("warn", "update", `managed co-upgrade to v${target} skipped: ${(err as Error)?.message ?? String(err)}`);
+      });
   }
 
   /**

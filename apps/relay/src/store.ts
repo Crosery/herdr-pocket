@@ -64,11 +64,13 @@ export interface PasskeyAuthRecord {
 
 export class Store {
   private db: DatabaseSync;
+  private insertEventStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
 
   constructor(path: string) {
     this.db = new DatabaseSync(path);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
       CREATE TABLE IF NOT EXISTS devices (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -155,8 +157,32 @@ export class Store {
   // Event log (see eventlog.ts): rows are already redacted and clipped.
 
   putEvents(rows: EventRow[]): void {
-    const stmt = this.db.prepare("INSERT INTO events (ts, source, device, kind, level, msg, data) VALUES (?, ?, ?, ?, ?, ?, ?)");
-    for (const r of rows) stmt.run(r.ts, r.source, r.device ?? null, r.kind, r.level, r.msg, r.data ?? null);
+    if (rows.length === 0) return;
+    if (!this.insertEventStmt) {
+      this.insertEventStmt = this.db.prepare(
+        "INSERT INTO events (ts, source, device, kind, level, msg, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      );
+    }
+    const stmt = this.insertEventStmt;
+    if (rows.length === 1) {
+      const r = rows[0]!;
+      stmt.run(r.ts, r.source, r.device ?? null, r.kind, r.level, r.msg, r.data ?? null);
+      return;
+    }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const r of rows) {
+        stmt.run(r.ts, r.source, r.device ?? null, r.kind, r.level, r.msg, r.data ?? null);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback failure
+      }
+      throw err;
+    }
   }
 
   /** Oldest first. `kind` matches itself and its dotted children (`assistant` matches `assistant.tool`). */

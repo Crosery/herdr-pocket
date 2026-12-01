@@ -976,6 +976,19 @@ export function subscribeAgentPortalUpdates(hostId: string, _agentKey: string): 
     }
   };
 
+  const startRecoveryTimer = () => {
+    if (!alive || timer !== null || isHostPortalUnsupported(hostId)) return;
+    // Light recovery poll only while stream: "portal" is degraded/unsupported on an older relay.
+    timer = setInterval(() => {
+      if (!alive) return;
+      if (isHostPortalUnsupported(hostId) || !streamFailed) {
+        stopRecoveryTimer();
+        return;
+      }
+      void refreshHostPortals(hostId, undefined, false).catch(() => {});
+    }, 5000);
+  };
+
   if (!isHostPortalUnsupported(hostId)) {
     void refreshHostPortals(hostId, undefined, false).catch(() => {});
   }
@@ -994,28 +1007,21 @@ export function subscribeAgentPortalUpdates(hostId: string, _agentKey: string): 
         if (isPortalUnsupportedError(st)) {
           markHostPortalUnsupported(hostId);
           stopRecoveryTimer();
+        } else {
+          startRecoveryTimer();
         }
-      }
-      if (st?.kind === "live" && Array.isArray(st.result?.items)) {
+      } else if (st?.kind === "live") {
+        streamFailed = false;
+        stopRecoveryTimer();
         unsupportedHostVersions.delete(hostId);
-        for (const item of st.result.items as PortalItem[]) {
-          ingestPortalStreamEvent({ kind: "portal_event", action: "updated", item, at: Date.now() });
+        if (Array.isArray(st.result?.items)) {
+          for (const item of st.result.items as PortalItem[]) {
+            ingestPortalStreamEvent({ kind: "portal_event", action: "updated", item, at: Date.now() });
+          }
         }
       }
     },
   );
-
-  // Light recovery poll in case an older relay rejects `stream: "portal"`, stopping immediately if hostd lacks portal.*.
-  timer = setInterval(() => {
-    if (!alive) return;
-    if (isHostPortalUnsupported(hostId)) {
-      stopRecoveryTimer();
-      return;
-    }
-    if (streamFailed) {
-      void refreshHostPortals(hostId, undefined, false).catch(() => {});
-    }
-  }, 5000);
 
   const entry: { refs: number; disposeTimer?: ReturnType<typeof setTimeout>; stop: () => void } = {
     refs: 1,

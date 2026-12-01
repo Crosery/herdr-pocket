@@ -1,4 +1,7 @@
-import { compareVersions, type Device, type ToolUpdateJobSnapshot } from "@herdr-pocket/protocol";
+import { compareVersions, type Device, type HostToolId, type ToolUpdateJobSnapshot } from "@herdr-pocket/protocol";
+import { appVersion, isTauri } from "./bridge";
+import { localHostIdStore } from "./fonts";
+import { logger } from "./log";
 import { rpcCall } from "./relay";
 import { createStore, liveStore } from "./store";
 
@@ -361,4 +364,116 @@ export async function startHostdUpgrade(
     });
     emitToast(hostId, `${hostName} 升级 hostd 失败：${msg}`, true);
   }
+}
+
+export type NonHostdToolId = Exclude<HostToolId, "hostd">;
+
+export interface DispatchHostToolUpdateOptions {
+  hostId: string;
+  hostName: string;
+  targets: HostToolId[];
+  fromVersion?: string;
+  targetVersion?: string;
+  onToast?: (text: string, isError?: boolean) => void;
+  runNonHostd?: (targets: NonHostdToolId[]) => Promise<void>;
+  runHostd?: (
+    hostId: string,
+    hostName: string,
+    opts: {
+      fromVersion?: string;
+      targetVersion?: string;
+      onToast?: (text: string, isError?: boolean) => void;
+    },
+  ) => Promise<void>;
+}
+
+export interface DispatchHostToolUpdateResult {
+  nonHostdTargets: NonHostdToolId[];
+  routedHostdToUpgradeStore: boolean;
+}
+
+/**
+ * Splits a multi-target tool update so non-`hostd` components run first while `"hostd"`
+ * always routes through `startHostdUpgrade` / `hostUpgradeStore` restart-and-version convergence tracking.
+ */
+export async function dispatchHostToolUpdate(
+  opts: DispatchHostToolUpdateOptions,
+): Promise<DispatchHostToolUpdateResult> {
+  const seen = new Set<HostToolId>();
+  const nonHostdTargets: NonHostdToolId[] = [];
+  let includesHostd = false;
+  for (const id of opts.targets) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    if (id === "hostd") includesHostd = true;
+    else nonHostdTargets.push(id);
+  }
+
+  if (nonHostdTargets.length > 0 && opts.runNonHostd) {
+    await opts.runNonHostd(nonHostdTargets);
+  }
+
+  if (includesHostd) {
+    const runHostd = opts.runHostd ?? startHostdUpgrade;
+    await runHostd(opts.hostId, opts.hostName, {
+      fromVersion: opts.fromVersion,
+      targetVersion: opts.targetVersion,
+      onToast: opts.onToast,
+    });
+  }
+
+  return {
+    nonHostdTargets,
+    routedHostdToUpgradeStore: includesHostd,
+  };
+}
+
+const coUpgradeTriggeredKeys = new Set<string>();
+
+/** Clears the Desktop <-> co-located hostd co-upgrade deduplication set (called on link teardown / tests). */
+export function resetLocalHostCoUpgradeDedup(): void {
+  coUpgradeTriggeredKeys.clear();
+}
+
+export interface LocalHostCoUpgradeOptions {
+  localHostId?: string | null;
+  appVersion?: string;
+  devices?: Record<string, Device>;
+  triggerUpgrade?: typeof startHostdUpgrade;
+}
+
+/**
+ * Automatically initiates a co-located `hostd` self-update once per `(hostId, targetVersion)`
+ * whenever the Desktop App is newer than its online co-located `hostd`.
+ * Safely skips offline hosts, remote hosts, up-to-date hosts, and non-Desktop clients.
+ */
+export function maybeAutoUpgradeLocalHost(opts: LocalHostCoUpgradeOptions = {}): boolean {
+  if (!isTauri()) return false;
+  const hostId = (opts.localHostId !== undefined ? opts.localHostId : localHostIdStore.get())?.trim() || null;
+  if (!hostId) return false;
+  const devices = opts.devices ?? liveStore.get().devices;
+  const host = devices[hostId];
+  if (!host || host.kind !== "host" || !host.online) return false;
+
+  const targetVer = bareVersion(opts.appVersion ?? appVersion());
+  const hostVer = bareVersion(host.version);
+  if (!targetVer || !hostVer) return false;
+  if (compareVersions(targetVer, hostVer) <= 0) return false;
+
+  if (isHostUpgradeActive(hostUpgradeStore.get().byHost[hostId])) return false;
+
+  const dedupKey = `${hostId}@${targetVer}`;
+  if (coUpgradeTriggeredKeys.has(dedupKey)) return false;
+  coUpgradeTriggeredKeys.add(dedupKey);
+
+  logger.info(
+    "update",
+    `co-upgrading co-located hostd ${host.name} (${hostId}) from v${hostVer} to Desktop v${targetVer}`,
+  );
+  const trigger = opts.triggerUpgrade ?? startHostdUpgrade;
+  void trigger(hostId, host.name || hostId, {
+    fromVersion: hostVer,
+    targetVersion: targetVer,
+  });
+  return true;
 }

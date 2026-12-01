@@ -457,9 +457,34 @@ export class HerdrApp {
     this.docsJsonPath = opts?.docsJsonPath ?? defaultDocsJsonPath();
   }
 
+  private sharedJsonCache: { mtimeMs: number; size: number; data: Record<string, any> } | null = null;
+  private docsJsonCache: { mtimeMs: number; size: number; data: Record<string, any> } | null = null;
+
+  private readCachedJsonFile(
+    filePath: string,
+    slot: "shared" | "docs",
+  ): Record<string, any> | null {
+    try {
+      const st = statSync(filePath);
+      const prev = slot === "shared" ? this.sharedJsonCache : this.docsJsonCache;
+      if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) {
+        return prev.data;
+      }
+      const data = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, any>;
+      const entry = { mtimeMs: st.mtimeMs, size: st.size, data };
+      if (slot === "shared") this.sharedJsonCache = entry;
+      else this.docsJsonCache = entry;
+      return data;
+    } catch {
+      if (slot === "shared") this.sharedJsonCache = null;
+      else this.docsJsonCache = null;
+      return null;
+    }
+  }
+
   private readSpaceColors(): Record<string, string> {
     try {
-      const raw = JSON.parse(readFileSync(this.sharedJsonPath, "utf8")) as { "space.colors"?: unknown };
+      const raw = this.readCachedJsonFile(this.sharedJsonPath, "shared") as { "space.colors"?: unknown } | null;
       const map = raw?.["space.colors"];
       if (!map || typeof map !== "object" || Array.isArray(map)) return {};
       const out: Record<string, string> = {};
@@ -475,7 +500,7 @@ export class HerdrApp {
   private readDocsWorktreeIds(): Set<string> {
     const out = new Set<string>();
     try {
-      const raw = JSON.parse(readFileSync(this.docsJsonPath, "utf8")) as Record<string, any>;
+      const raw = this.readCachedJsonFile(this.docsJsonPath, "docs");
       const docVal = raw?.["herdr-app"]?.value ?? raw?.docs?.["herdr-app"]?.value;
       const list = Array.isArray(docVal?.spaces) ? docVal.spaces : [];
       for (const s of list) {
@@ -490,7 +515,7 @@ export class HerdrApp {
   /** Reads persisted `"herdr-app"` doc and CAS version from `docs.json` when available. */
   readHerdrDocFromDisk(): { value: HerdrDoc | null; version: number } | null {
     try {
-      const raw = JSON.parse(readFileSync(this.docsJsonPath, "utf8")) as Record<string, any>;
+      const raw = this.readCachedJsonFile(this.docsJsonPath, "docs");
       const entry = raw?.["herdr-app"] ?? raw?.docs?.["herdr-app"];
       if (!entry || typeof entry !== "object") return null;
       const val = entry.value;
@@ -505,7 +530,7 @@ export class HerdrApp {
   /** Reads spaces, order, folders, and colors directly from Herdr's persisted docs.json + shared.json. */
   spacesFromDocs(terminals?: ReadonlyMap<string, SpaceTerminalMeta>): SpaceInfo[] {
     try {
-      const raw = JSON.parse(readFileSync(this.docsJsonPath, "utf8")) as Record<string, any>;
+      const raw = this.readCachedJsonFile(this.docsJsonPath, "docs");
       const docVal = raw?.["herdr-app"]?.value ?? raw?.docs?.["herdr-app"]?.value;
       const list = Array.isArray(docVal?.spaces) ? docVal.spaces : [];
       const activeSpaceId = typeof docVal?.activeSpaceId === "string" ? docVal.activeSpaceId : undefined;
@@ -624,7 +649,7 @@ export class HerdrApp {
   /** Fallback space, tab, and terminal names from persisted docs.json when the window is closed. */
   namesFromDocs(): AppNames | null {
     try {
-      const raw = JSON.parse(readFileSync(this.docsJsonPath, "utf8")) as Record<string, any>;
+      const raw = this.readCachedJsonFile(this.docsJsonPath, "docs");
       const docVal = raw?.["herdr-app"]?.value ?? raw?.docs?.["herdr-app"]?.value;
       const list = Array.isArray(docVal?.spaces) ? docVal.spaces : null;
       if (!list) return null;

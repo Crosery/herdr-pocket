@@ -7,8 +7,8 @@ import { parseArgs } from "node:util";
 import { WebSocket } from "ws";
 import { createInterface } from "node:readline/promises";
 import QRCode from "qrcode";
-import { DIRECT_LOCAL_BOOTSTRAP_FILE, parsePairInput, parsePairLink } from "@herdr-pocket/protocol";
-import type { Agent, Device, JoinClaim, JoinTicket, LogEntry, PairCode, PairResponse, RpcMethod, ServerFrame } from "@herdr-pocket/protocol";
+import { DIRECT_LOCAL_BOOTSTRAP_FILE, compareVersions, parsePairInput, parsePairLink } from "@herdr-pocket/protocol";
+import type { Agent, Device, JoinClaim, JoinTicket, LogEntry, PairCode, PairResponse, RpcMethod, ServerFrame, ToolUpdateJobSnapshot } from "@herdr-pocket/protocol";
 import { CONFIG_DIR, CONFIG_PATH, CONTROL_SOCKET, loadConfig, saveConfig, type HostConfig } from "./config.ts";
 import { Host, HOSTD_VERSION } from "./host.ts";
 import { IS_WINDOWS } from "./platform.ts";
@@ -52,6 +52,10 @@ ${CONFIG_HELP}
 
 Updates
 ${UPDATE_HELP}
+  update --host <name|id> [--no-wait]
+        Upgrade a specific online host over Relay RPC (no SSH required).
+  update --all-hosts [--no-wait]
+        Upgrade all online outdated hosts over Relay RPC (skips offline and source-checkout hosts).
 
 Look and talk (works with any computer on the relay)
   devices                     List paired devices.
@@ -124,7 +128,7 @@ async function main(): Promise<void> {
     case "version":
       return versionCommand(rest, { service: "host", bin: "herdr-pocket" });
     case "update":
-      return updateCommand(rest, { service: "host", bin: "herdr-pocket" });
+      return updateCli(rest);
     case undefined:
     case "help":
     case "-h":
@@ -393,6 +397,8 @@ async function runDaemon(argv: string[]): Promise<void> {
   watchForUpdates((m, data, level) => {
     console.log(`[hostd] ${m}`);
     host.note(level ?? "info", "update", m, data);
+    const latest = data && typeof data.latest === "string" ? data.latest : undefined;
+    if (latest) host.recordRelayRelease(latest);
   }, "herdr-pocket update");
   // Report only: newer hc / Herdr app / uniflo releases, a few minutes after start, then daily.
   watchUpstream(() => host.checkUpstream());
@@ -535,6 +541,278 @@ async function talk(cmd: "read" | "send" | "keys", argv: string[]): Promise<void
   const result = (await callRemote(d.id, method, params)) as { text?: string };
   if (cmd === "read") process.stdout.write(`${result.text ?? ""}\n`);
   else console.log("✓ sent");
+}
+
+const CLI_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const SOURCE_CHECKOUT_MSG_RE = /(git checkout|git pull|源码|source checkout|not installed by the install script|非托管)/i;
+
+function pickLatestSemver(...vals: Array<string | undefined>): string | undefined {
+  let best: string | undefined;
+  for (const raw of vals) {
+    if (typeof raw !== "string") continue;
+    const clean = raw.trim().replace(/^v/i, "");
+    if (!CLI_SEMVER_RE.test(clean)) continue;
+    if (!best || compareVersions(clean, best) > 0) best = clean;
+  }
+  return best;
+}
+
+interface RemoteUpdateSession {
+  selfDeviceId: string;
+  targetVersion?: string;
+  getDevices(): Promise<Device[]>;
+  call(to: string, method: RpcMethod, params: unknown, timeoutMs?: number): Promise<unknown>;
+  waitForVersion(deviceId: string, targetVer: string, timeoutMs: number): Promise<string | undefined>;
+}
+
+async function withRelayUpdateSession<T>(fn: (s: RemoteUpdateSession) => Promise<T>): Promise<T> {
+  const cfg = needConfig();
+  const health = await http<{ version?: string; latestRelease?: string }>(cfg.server, "/v1/health", {}).catch(() => null);
+  const viaDaemon = await control({ op: "state" }).catch(() => null);
+  if (viaDaemon && viaDaemon.connected) {
+    const targetVersion = pickLatestSemver(
+      health?.latestRelease,
+      health?.version,
+      viaDaemon.tools?.latest?.hostd,
+      HOSTD_VERSION,
+    );
+    const session: RemoteUpdateSession = {
+      selfDeviceId: viaDaemon.deviceId ?? cfg.deviceId,
+      targetVersion,
+      async getDevices() {
+        const cur = await control({ op: "state" }).catch(() => null);
+        if (cur && Array.isArray(cur.devices)) return cur.devices as Device[];
+        const r = await http<{ devices: Device[] }>(cfg.server, "/v1/devices", { token: cfg.token });
+        return r.devices;
+      },
+      async call(to, method, params) {
+        const r = await control({ op: "call", to, method, params });
+        if (!r.ok) throw new Error(r.error || "rpc failed");
+        return r.result;
+      },
+      async waitForVersion(deviceId, targetVer, timeoutMs) {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          const list = await session.getDevices().catch(() => []);
+          const d = list.find((x) => x.id === deviceId);
+          const clean = d?.version?.trim().replace(/^v/i, "");
+          if (d?.online && clean && CLI_SEMVER_RE.test(clean) && compareVersions(clean, targetVer) >= 0) {
+            return clean;
+          }
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        return undefined;
+      },
+    };
+    return fn(session);
+  }
+
+  const ws = new WebSocket(`${cfg.server.replace(/^http/, "ws")}/v1/ws`, { headers: { Authorization: `Bearer ${cfg.token}` } });
+  const pending = new Map<string, (f: Extract<ServerFrame, { type: "rpc_result" }>) => void>();
+  const deviceMap = new Map<string, Device>();
+  const deviceListeners = new Set<(d: Device) => void>();
+  let welcomeTarget: string | undefined;
+
+  const init = await new Promise<{ deviceId: string }>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error("relay did not answer")), 15_000);
+    let deviceId = cfg.deviceId;
+    ws.on("message", (data) => {
+      let f: ServerFrame;
+      try {
+        f = JSON.parse(data.toString()) as ServerFrame;
+      } catch {
+        return;
+      }
+      if (f.type === "welcome") {
+        deviceId = f.device.id;
+        welcomeTarget = pickLatestSemver(welcomeTarget, f.latestRelease, f.serverVersion);
+      } else if (f.type === "snapshot") {
+        clearTimeout(t);
+        deviceMap.clear();
+        for (const d of f.devices) deviceMap.set(d.id, d);
+        resolve({ deviceId });
+      } else if (f.type === "device") {
+        deviceMap.set(f.device.id, f.device);
+        for (const cb of deviceListeners) cb(f.device);
+      } else if (f.type === "device_removed") {
+        deviceMap.delete(f.id);
+      } else if (f.type === "rpc_result") {
+        const cb = pending.get(f.id);
+        if (cb) {
+          pending.delete(f.id);
+          cb(f);
+        }
+      }
+    });
+    ws.on("unexpected-response", (_q, res) => {
+      clearTimeout(t);
+      reject(new Error(`relay said ${res.statusCode}`));
+    });
+    ws.on("error", (err) => {
+      clearTimeout(t);
+      reject(err);
+    });
+  });
+
+  let seq = 0;
+  const targetVersion = pickLatestSemver(welcomeTarget, health?.latestRelease, health?.version, HOSTD_VERSION);
+  try {
+    const session: RemoteUpdateSession = {
+      selfDeviceId: init.deviceId,
+      targetVersion,
+      async getDevices() {
+        return [...deviceMap.values()];
+      },
+      call(to, method, params, timeoutMs = 180_000) {
+        return new Promise((resolve, reject) => {
+          const id = `cli-upd-${++seq}`;
+          const timer = setTimeout(() => {
+            pending.delete(id);
+            reject(new Error("timeout"));
+          }, timeoutMs);
+          timer.unref?.();
+          pending.set(id, (f) => {
+            clearTimeout(timer);
+            if (f.error) reject(new Error(`${f.error.code}: ${f.error.message}`));
+            else resolve(f.result);
+          });
+          ws.send(JSON.stringify({ type: "rpc", id, to, method, params }));
+        });
+      },
+      waitForVersion(deviceId, targetVer, timeoutMs) {
+        const check = (d: Device | undefined): string | undefined => {
+          const clean = d?.version?.trim().replace(/^v/i, "");
+          if (d?.online && clean && CLI_SEMVER_RE.test(clean) && compareVersions(clean, targetVer) >= 0) return clean;
+          return undefined;
+        };
+        const immediate = check(deviceMap.get(deviceId));
+        if (immediate) return Promise.resolve(immediate);
+        return new Promise((resolve) => {
+          const onDev = (d: Device) => {
+            if (d.id !== deviceId) return;
+            const hit = check(d);
+            if (hit) {
+              clearTimeout(timer);
+              deviceListeners.delete(onDev);
+              resolve(hit);
+            }
+          };
+          const timer = setTimeout(() => {
+            deviceListeners.delete(onDev);
+            resolve(undefined);
+          }, timeoutMs);
+          timer.unref?.();
+          deviceListeners.add(onDev);
+        });
+      },
+    };
+    return await fn(session);
+  } finally {
+    ws.close();
+  }
+}
+
+async function updateCli(argv: string[]): Promise<void> {
+  const wantsRemote = argv.some((a) => a === "--host" || a.startsWith("--host=") || a === "--all-hosts");
+  if (!wantsRemote) {
+    return updateCommand(argv, { service: "host", bin: "herdr-pocket" });
+  }
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      host: { type: "string" },
+      "all-hosts": { type: "boolean", default: false },
+      "no-wait": { type: "boolean", default: false },
+      timeout: { type: "string" },
+      help: { type: "boolean", short: "h", default: false },
+    },
+  });
+  if (values.help) {
+    console.log(
+      "Usage:\n  herdr-pocket update --host <name|id> [--no-wait] [--timeout <ms>]\n  herdr-pocket update --all-hosts [--no-wait] [--timeout <ms>]",
+    );
+    return;
+  }
+  const waitMs = values.timeout && Number.isFinite(Number(values.timeout)) ? Math.max(500, Number(values.timeout)) : 15_000;
+
+  await withRelayUpdateSession(async (session) => {
+    const allDevices = await session.getDevices();
+    const allHosts = allDevices.filter((d) => d.kind === "host");
+    let targets: Device[] = [];
+
+    if (values.host) {
+      const q = values.host.trim();
+      const found =
+        allHosts.find((d) => d.id === q) ??
+        allHosts.find((d) => d.name === q) ??
+        allHosts.find((d) => d.name.toLowerCase() === q.toLowerCase());
+      if (!found) fail(`no host "${q}". Try \`herdr-pocket devices\`.`);
+      if (!found.online) fail(`host "${found.name}" (${found.id}) is offline.`);
+      if (found.id === session.selfDeviceId) {
+        return updateCommand([], { service: "host", bin: "herdr-pocket" });
+      }
+      targets = [found];
+    } else if (values["all-hosts"]) {
+      const targetVer = session.targetVersion;
+      for (const d of allHosts) {
+        if (!d.online) continue;
+        if (d.id === session.selfDeviceId) continue;
+        const cleanVer = d.version?.trim().replace(/^v/i, "");
+        if (targetVer && cleanVer && CLI_SEMVER_RE.test(cleanVer) && compareVersions(targetVer, cleanVer) <= 0) {
+          continue;
+        }
+        targets.push(d);
+      }
+      if (targets.length === 0) {
+        console.log(`✓ all online remote hosts are already up to date${targetVer ? ` (v${targetVer})` : ""}.`);
+        return;
+      }
+    }
+
+    const failures: string[] = [];
+    for (const dev of targets) {
+      let snap: ToolUpdateJobSnapshot;
+      try {
+        snap = (await session.call(dev.id, "tools.update", { targets: ["hostd"] })) as ToolUpdateJobSnapshot;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        failures.push(`${dev.name} (${dev.id}): ${msg}`);
+        console.error(`✗ ${dev.name} (${dev.id}): ${msg}`);
+        continue;
+      }
+      const item = snap?.completed?.find((c) => c.id === "hostd");
+      if (!item) {
+        console.log(`• ${dev.name} (${dev.id}): tools.update accepted (job ${snap?.jobId ?? "?"})`);
+        continue;
+      }
+      if (!item.ok) {
+        if (SOURCE_CHECKOUT_MSG_RE.test(item.message ?? "")) {
+          console.log(`⊘ ${dev.name} (${dev.id}): skipped source checkout (${item.message})`);
+          continue;
+        }
+        failures.push(`${dev.name} (${dev.id}): ${item.message}`);
+        console.error(`✗ ${dev.name} (${dev.id}): ${item.message}`);
+        continue;
+      }
+      if (item.status === "up_to_date") {
+        console.log(`✓ ${dev.name} (${dev.id}): already up to date (v${item.toVersion ?? dev.version ?? "?"})`);
+        continue;
+      }
+      const wantVer = pickLatestSemver(item.toVersion, session.targetVersion);
+      let converged: string | undefined;
+      if (!values["no-wait"] && item.status === "restarting" && wantVer) {
+        converged = await session.waitForVersion(dev.id, wantVer, waitMs);
+      }
+      const fromVer = item.fromVersion ?? dev.version ?? "?";
+      const finalVer = converged ?? wantVer ?? "?";
+      const suffix = item.status === "restarting" ? (converged ? " (converged)" : " (restarting)") : "";
+      console.log(`✓ ${dev.name} (${dev.id}): v${fromVer} -> v${finalVer}${suffix}`);
+    }
+
+    if (failures.length > 0) {
+      fail(`failed to upgrade ${failures.length} host(s): ${failures.join("; ")}`);
+    }
+  });
 }
 
 /** Prefer the running daemon (one relay connection per device); otherwise connect directly. */

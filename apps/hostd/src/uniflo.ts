@@ -1,4 +1,5 @@
 import { closeSync, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { lstat, open as openAsync, realpath as realpathAsync } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import {
@@ -407,121 +408,192 @@ function resolveAntigravityFullTranscriptPath(rawSource: string, allowedRoot?: s
   return fullPath;
 }
 
-function indexFullTranscriptSteps(fullPath: string): FullTranscriptIndexEntry | null {
-  let st: ReturnType<typeof lstatSync>;
-  try {
-    st = lstatSync(fullPath);
-    if (st.isSymbolicLink() || !st.isFile()) return null;
-  } catch {
-    return null;
-  }
+const STEP_INDEX_KEY_BUF = Buffer.from('"step_index"', "ascii");
+const FAST_FULL_SCAN_LIMIT = 256 * 1024;
+const TAIL_PROBE_BYTES = 128 * 1024;
+const BSEARCH_WINDOW_BYTES = 32 * 1024;
 
+function extractStepIndexFromBytes(buf: Buffer, lineStart: number, lineEnd: number): number {
+  const scanEnd = Math.min(lineEnd, lineStart + 512);
+  let pos = buf.indexOf(STEP_INDEX_KEY_BUF, lineStart);
+  if (pos < 0 || pos >= scanEnd) return -1;
+  pos += STEP_INDEX_KEY_BUF.length;
+  while (pos < scanEnd && (buf[pos] === 0x20 || buf[pos] === 0x09)) pos++;
+  if (pos >= scanEnd || buf[pos] !== 0x3a) return -1; // ':'
+  pos++;
+  while (pos < scanEnd && (buf[pos] === 0x20 || buf[pos] === 0x09)) pos++;
+  if (pos >= scanEnd || buf[pos]! < 0x30 || buf[pos]! > 0x39) return -1;
+  let val = 0;
+  while (pos < scanEnd) {
+    const ch = buf[pos]!;
+    if (ch < 0x30 || ch > 0x39) break;
+    val = val * 10 + (ch - 0x30);
+    pos++;
+  }
+  return Number.isSafeInteger(val) ? val : -1;
+}
+
+function indexCompleteLinesInBuffer(
+  buf: Buffer,
+  validLen: number,
+  fileBaseOffset: number,
+  skipFirstPartial: boolean,
+  includeTrailingWithoutNewline: boolean,
+  offsets: Map<number, { offset: number; length: number }>,
+): { firstStep: number; lastStep: number; consumedEnd: number } {
+  let cursor = 0;
+  if (skipFirstPartial) {
+    const firstNl = buf.indexOf(0x0a, 0);
+    if (firstNl < 0 || firstNl >= validLen) {
+      return { firstStep: -1, lastStep: -1, consumedEnd: fileBaseOffset };
+    }
+    cursor = firstNl + 1;
+  }
+  let firstStep = -1;
+  let lastStep = -1;
+  let consumedEnd = fileBaseOffset + cursor;
+  while (cursor < validLen) {
+    const nl = buf.indexOf(0x0a, cursor);
+    if (nl < 0 || nl >= validLen) {
+      if (includeTrailingWithoutNewline) {
+        const len = validLen - cursor;
+        if (len > 0 && len <= MAX_FULL_TRANSCRIPT_LINE_BYTES) {
+          const step = extractStepIndexFromBytes(buf, cursor, validLen);
+          if (step >= 0) {
+            offsets.set(step, { offset: fileBaseOffset + cursor, length: len });
+            if (firstStep < 0) firstStep = step;
+            lastStep = step;
+          }
+        }
+        consumedEnd = fileBaseOffset + validLen;
+      }
+      break;
+    }
+    const len = nl - cursor;
+    if (len > 0 && len <= MAX_FULL_TRANSCRIPT_LINE_BYTES) {
+      const step = extractStepIndexFromBytes(buf, cursor, nl);
+      if (step >= 0) {
+        offsets.set(step, { offset: fileBaseOffset + cursor, length: len });
+        if (firstStep < 0) firstStep = step;
+        lastStep = step;
+      }
+    }
+    cursor = nl + 1;
+    consumedEnd = fileBaseOffset + cursor;
+  }
+  return { firstStep, lastStep, consumedEnd };
+}
+
+function getOrCreateTranscriptCacheEntry(
+  fullPath: string,
+  size: number,
+  mtimeMs: number,
+): FullTranscriptIndexEntry {
   let entry = fullTranscriptIndexCache.get(fullPath);
   if (entry) {
-    // Refresh LRU recency.
     fullTranscriptIndexCache.delete(fullPath);
     fullTranscriptIndexCache.set(fullPath, entry);
-    if (entry.size === st.size && entry.mtimeMs === st.mtimeMs) {
+    if (entry.size === size && entry.mtimeMs === mtimeMs) {
       return entry;
     }
-    if (st.size < entry.indexedOffset) {
-      // File was truncated/rewritten — rebuild from offset 0.
+    if (size < entry.size) {
       entry = undefined;
+    } else {
+      entry.size = size;
+      entry.mtimeMs = mtimeMs;
     }
   }
-
   if (!entry) {
-    entry = { size: 0, mtimeMs: 0, indexedOffset: 0, offsets: new Map() };
+    entry = { size, mtimeMs, indexedOffset: 0, offsets: new Map() };
     if (fullTranscriptIndexCache.size >= MAX_FULL_TRANSCRIPT_INDEX_CACHE) {
       const oldest = fullTranscriptIndexCache.keys().next().value;
       if (oldest !== undefined) fullTranscriptIndexCache.delete(oldest);
     }
     fullTranscriptIndexCache.set(fullPath, entry);
   }
+  return entry;
+}
 
-  let fd: number;
-  try {
-    fd = openSync(fullPath, "r");
-  } catch {
-    return null;
+function locateWantedStepsSync(
+  fd: number,
+  fileSize: number,
+  entry: FullTranscriptIndexEntry,
+  wantedSteps: Set<number>,
+): void {
+  const hasAll = () => {
+    for (const s of wantedSteps) {
+      if (!entry.offsets.has(s)) return false;
+    }
+    return true;
+  };
+  if (hasAll() || fileSize <= 0) return;
+
+  if (fileSize <= FAST_FULL_SCAN_LIMIT) {
+    const buf = Buffer.allocUnsafe(fileSize);
+    const n = readSync(fd, buf, 0, fileSize, 0);
+    if (n > 0) {
+      indexCompleteLinesInBuffer(buf, n, 0, false, true, entry.offsets);
+      entry.indexedOffset = n;
+    }
+    return;
   }
-  try {
-    const chunkSize = 64 * 1024;
-    const buf = Buffer.allocUnsafe(chunkSize);
-    let filePos = entry.indexedOffset;
-    let lineStart = filePos;
-    let lineLen = 0;
-    let headBuf = Buffer.alloc(0);
 
-    const recordLine = (start: number, length: number, head: Buffer) => {
-      if (length <= 0 || length > MAX_FULL_TRANSCRIPT_LINE_BYTES) return;
-      const snippet = head.toString("utf8");
-      const m = /"step_index"\s*:\s*(\d+)/.exec(snippet);
-      if (m) {
-        const stepIdx = Number(m[1]);
-        if (Number.isSafeInteger(stepIdx)) {
-          entry!.offsets.set(stepIdx, { offset: start, length });
-        }
-      }
-    };
+  // Fast tail probe: recent steps sit near EOF (avoids scanning tens of MB synchronously).
+  const tailStart = Math.max(0, fileSize - TAIL_PROBE_BYTES);
+  const tailLen = fileSize - tailStart;
+  const tailBuf = Buffer.allocUnsafe(tailLen);
+  const tailRead = readSync(fd, tailBuf, 0, tailLen, tailStart);
+  if (tailRead > 0) {
+    indexCompleteLinesInBuffer(tailBuf, tailRead, tailStart, tailStart > 0, true, entry.offsets);
+  }
+  if (hasAll()) return;
 
-    while (filePos < st.size) {
-      const toRead = Math.min(chunkSize, st.size - filePos);
-      const n = readSync(fd, buf, 0, toRead, filePos);
+  // Monotonic binary search in [0, tailStart] for any older step_index.
+  const probeBuf = Buffer.allocUnsafe(BSEARCH_WINDOW_BYTES);
+  for (const target of wantedSteps) {
+    if (entry.offsets.has(target)) continue;
+    let lo = 0;
+    let hi = tailStart;
+    for (let iter = 0; iter < 24 && lo < hi; iter++) {
+      const mid = Math.floor((lo + hi) / 2);
+      const toRead = Math.min(BSEARCH_WINDOW_BYTES, fileSize - mid);
+      const n = readSync(fd, probeBuf, 0, toRead, mid);
       if (n <= 0) break;
-      let cursor = 0;
-      while (cursor < n) {
-        const nl = buf.indexOf(0x0a, cursor);
-        if (nl < 0 || nl >= n) {
-          const segLen = n - cursor;
-          if (headBuf.length < 256) {
-            const take = Math.min(256 - headBuf.length, segLen);
-            headBuf = Buffer.concat([headBuf, buf.subarray(cursor, cursor + take)]);
-          }
-          lineLen += segLen;
-          cursor = n;
-        } else {
-          const segLen = nl - cursor;
-          if (headBuf.length < 256 && segLen > 0) {
-            const take = Math.min(256 - headBuf.length, segLen);
-            headBuf = Buffer.concat([headBuf, buf.subarray(cursor, cursor + take)]);
-          }
-          lineLen += segLen;
-          recordLine(lineStart, lineLen, headBuf);
-          lineStart = filePos + nl + 1;
-          lineLen = 0;
-          headBuf = Buffer.alloc(0);
-          cursor = nl + 1;
-        }
+      const { firstStep, lastStep, consumedEnd } = indexCompleteLinesInBuffer(
+        probeBuf,
+        n,
+        mid,
+        mid > 0,
+        mid + n >= fileSize,
+        entry.offsets,
+      );
+      if (entry.offsets.has(target)) break;
+      if (firstStep < 0 || lastStep < 0) {
+        lo = Math.max(lo + BSEARCH_WINDOW_BYTES, mid + n);
+        continue;
       }
-      filePos += n;
+      if (target < firstStep) {
+        if (mid === hi) break;
+        hi = mid;
+      } else if (target > lastStep) {
+        const nextLo = Math.max(mid + 1, consumedEnd);
+        if (nextLo <= lo) break;
+        lo = nextLo;
+      } else {
+        break;
+      }
     }
-    if (lineLen > 0 && lineStart < st.size) {
-      recordLine(lineStart, lineLen, headBuf);
-    }
-    entry.indexedOffset = lineStart;
-    entry.size = st.size;
-    entry.mtimeMs = st.mtimeMs;
-    return entry;
-  } finally {
-    closeSync(fd);
   }
 }
 
-function readFullTranscriptStepField(
-  fullPath: string,
+function readFullTranscriptStepFieldFd(
+  fd: number,
   entry: FullTranscriptIndexEntry,
   stepIndex: number,
   slot: "a" | "u" | "r",
 ): string | null {
   const loc = entry.offsets.get(stepIndex);
   if (!loc || loc.length <= 0 || loc.length > MAX_FULL_TRANSCRIPT_LINE_BYTES) return null;
-  let fd: number;
-  try {
-    fd = openSync(fullPath, "r");
-  } catch {
-    return null;
-  }
   try {
     const buf = Buffer.allocUnsafe(loc.length);
     const n = readSync(fd, buf, 0, loc.length, loc.offset);
@@ -531,14 +603,33 @@ function readFullTranscriptStepField(
     return typeof raw === "string" ? raw : null;
   } catch {
     return null;
-  } finally {
-    closeSync(fd);
   }
+}
+
+function applyFullTextMatch(
+  e: ConvEvent & Record<string, unknown>,
+  truncMatch: RegExpExecArray,
+  fullText: string | null,
+): ConvEvent & Record<string, unknown> {
+  if (!fullText || typeof e.text !== "string") return e;
+  const head = e.text.slice(0, truncMatch.index);
+  const tail = e.text.slice(truncMatch.index + truncMatch[0].length);
+  const exactMatch = (!head || fullText.startsWith(head)) && (!tail || fullText.endsWith(tail));
+  const trimmedFull = fullText.trim();
+  const trimmedHead = head.trim();
+  const trimmedTail = tail.trim();
+  const trimmedMatch =
+    (!trimmedHead || trimmedFull.startsWith(trimmedHead)) &&
+    (!trimmedTail || trimmedFull.endsWith(trimmedTail));
+  if (!exactMatch && !trimmedMatch) return e;
+  return { ...e, text: fullText };
 }
 
 /**
  * Hydrates Antigravity compact-transcript middle-truncated events (`\n<truncated N bytes>\n`)
  * from the sibling `transcript_full.jsonl`, guarded by strict prefix/suffix matching and path safety.
+ * Uses targeted tail-probe + O(log N) binary search so even multi-tens-of-MB transcripts never
+ * trigger a full-file synchronous event-loop stall.
  */
 export function hydrateAntigravityEvents(
   sessionKey: string,
@@ -547,44 +638,223 @@ export function hydrateAntigravityEvents(
   allowedRoot?: string,
 ): Array<ConvEvent & Record<string, unknown>> {
   if (!sourcePath || !sessionKey.startsWith("antigravity:")) return events;
-  const needsHydration = events.some(
-    (e) =>
-      typeof e.text === "string" &&
-      ANTIGRAVITY_TRUNCATED_RE.test(e.text) &&
-      typeof e.id === "string" &&
-      ANTIGRAVITY_EVENT_ID_RE.test(e.id),
-  );
-  if (!needsHydration) return events;
+  const wantedSteps = new Set<number>();
+  for (const e of events) {
+    if (typeof e.text !== "string" || typeof e.id !== "string") continue;
+    if (!ANTIGRAVITY_TRUNCATED_RE.test(e.text)) continue;
+    const idMatch = ANTIGRAVITY_EVENT_ID_RE.exec(e.id);
+    if (!idMatch) continue;
+    const stepIndex = Number(idMatch[1]);
+    if (Number.isSafeInteger(stepIndex)) wantedSteps.add(stepIndex);
+  }
+  if (wantedSteps.size === 0) return events;
 
   const fullPath = resolveAntigravityFullTranscriptPath(sourcePath, allowedRoot);
   if (!fullPath) return events;
-  const index = indexFullTranscriptSteps(fullPath);
-  if (!index) return events;
 
-  return events.map((e) => {
-    if (typeof e.text !== "string" || typeof e.id !== "string") return e;
-    const truncMatch = ANTIGRAVITY_TRUNCATED_RE.exec(e.text);
-    if (!truncMatch) return e;
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(fullPath);
+    if (st.isSymbolicLink() || !st.isFile()) return events;
+  } catch {
+    return events;
+  }
+  const entry = getOrCreateTranscriptCacheEntry(fullPath, st.size, st.mtimeMs);
+  let fd: number;
+  try {
+    fd = openSync(fullPath, "r");
+  } catch {
+    return events;
+  }
+  try {
+    locateWantedStepsSync(fd, st.size, entry, wantedSteps);
+    return events.map((e) => {
+      if (typeof e.text !== "string" || typeof e.id !== "string") return e;
+      const truncMatch = ANTIGRAVITY_TRUNCATED_RE.exec(e.text);
+      if (!truncMatch) return e;
+      const idMatch = ANTIGRAVITY_EVENT_ID_RE.exec(e.id);
+      if (!idMatch) return e;
+      const stepIndex = Number(idMatch[1]);
+      const slot = idMatch[2] as "a" | "u" | "r";
+      const fullText = readFullTranscriptStepFieldFd(fd, entry, stepIndex, slot);
+      return applyFullTextMatch(e, truncMatch, fullText);
+    });
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function resolveAntigravityFullTranscriptPathAsync(
+  rawSource: string,
+  allowedRoot?: string,
+): Promise<string | null> {
+  const resolved = resolveTranscriptPath(rawSource);
+  if (!resolved) return null;
+  let realSource: string;
+  try {
+    realSource = await realpathAsync(resolved);
+  } catch {
+    return null;
+  }
+  if (basename(realSource) !== "transcript.jsonl") return null;
+  const root = allowedRoot ?? join(homedir(), ".gemini");
+  let realRoot: string;
+  try {
+    realRoot = await realpathAsync(root);
+  } catch {
+    realRoot = root;
+  }
+  const normalizedRoot = realRoot.endsWith(sep) ? realRoot : `${realRoot}${sep}`;
+  if (realSource !== realRoot && !realSource.startsWith(normalizedRoot)) return null;
+
+  const fullPath = join(dirname(realSource), "transcript_full.jsonl");
+  try {
+    const st = await lstat(fullPath);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+  } catch {
+    return null;
+  }
+  return fullPath;
+}
+
+/** Fully asynchronous `fs.promises` variant used on live `UnifloAdapter.events()` hot paths. */
+export async function hydrateAntigravityEventsAsync(
+  sessionKey: string,
+  events: Array<ConvEvent & Record<string, unknown>>,
+  sourcePath: string | undefined,
+  allowedRoot?: string,
+): Promise<Array<ConvEvent & Record<string, unknown>>> {
+  if (!sourcePath || !sessionKey.startsWith("antigravity:")) return events;
+  const wantedSteps = new Set<number>();
+  for (const e of events) {
+    if (typeof e.text !== "string" || typeof e.id !== "string") continue;
+    if (!ANTIGRAVITY_TRUNCATED_RE.test(e.text)) continue;
     const idMatch = ANTIGRAVITY_EVENT_ID_RE.exec(e.id);
-    if (!idMatch) return e;
+    if (!idMatch) continue;
     const stepIndex = Number(idMatch[1]);
-    const slot = idMatch[2] as "a" | "u" | "r";
-    const fullText = readFullTranscriptStepField(fullPath, index, stepIndex, slot);
-    if (!fullText) return e;
+    if (Number.isSafeInteger(stepIndex)) wantedSteps.add(stepIndex);
+  }
+  if (wantedSteps.size === 0) return events;
 
-    const head = e.text.slice(0, truncMatch.index);
-    const tail = e.text.slice(truncMatch.index + truncMatch[0].length);
-    const exactMatch = (!head || fullText.startsWith(head)) && (!tail || fullText.endsWith(tail));
-    const trimmedFull = fullText.trim();
-    const trimmedHead = head.trim();
-    const trimmedTail = tail.trim();
-    const trimmedMatch =
-      (!trimmedHead || trimmedFull.startsWith(trimmedHead)) &&
-      (!trimmedTail || trimmedFull.endsWith(trimmedTail));
-    if (!exactMatch && !trimmedMatch) return e;
+  const fullPath = await resolveAntigravityFullTranscriptPathAsync(sourcePath, allowedRoot);
+  if (!fullPath) return events;
 
-    return { ...e, text: fullText };
-  });
+  let st: Awaited<ReturnType<typeof lstat>>;
+  try {
+    st = await lstat(fullPath);
+    if (st.isSymbolicLink() || !st.isFile()) return events;
+  } catch {
+    return events;
+  }
+  const entry = getOrCreateTranscriptCacheEntry(fullPath, st.size, st.mtimeMs);
+  let fh: Awaited<ReturnType<typeof openAsync>>;
+  try {
+    fh = await openAsync(fullPath, "r");
+  } catch {
+    return events;
+  }
+  try {
+    const hasAll = () => {
+      for (const s of wantedSteps) {
+        if (!entry.offsets.has(s)) return false;
+      }
+      return true;
+    };
+    if (!hasAll() && st.size > 0) {
+      if (st.size <= FAST_FULL_SCAN_LIMIT) {
+        const buf = Buffer.allocUnsafe(st.size);
+        const { bytesRead } = await fh.read(buf, 0, st.size, 0);
+        if (bytesRead > 0) {
+          indexCompleteLinesInBuffer(buf, bytesRead, 0, false, true, entry.offsets);
+          entry.indexedOffset = bytesRead;
+        }
+      } else {
+        const tailStart = Math.max(0, st.size - TAIL_PROBE_BYTES);
+        const tailLen = st.size - tailStart;
+        const tailBuf = Buffer.allocUnsafe(tailLen);
+        const { bytesRead } = await fh.read(tailBuf, 0, tailLen, tailStart);
+        if (bytesRead > 0) {
+          indexCompleteLinesInBuffer(tailBuf, bytesRead, tailStart, tailStart > 0, true, entry.offsets);
+        }
+        if (!hasAll()) {
+          const probeBuf = Buffer.allocUnsafe(BSEARCH_WINDOW_BYTES);
+          for (const target of wantedSteps) {
+            if (entry.offsets.has(target)) continue;
+            let lo = 0;
+            let hi = tailStart;
+            for (let iter = 0; iter < 24 && lo < hi; iter++) {
+              const mid = Math.floor((lo + hi) / 2);
+              const toRead = Math.min(BSEARCH_WINDOW_BYTES, st.size - mid);
+              const res = await fh.read(probeBuf, 0, toRead, mid);
+              if (res.bytesRead <= 0) break;
+              const { firstStep, lastStep, consumedEnd } = indexCompleteLinesInBuffer(
+                probeBuf,
+                res.bytesRead,
+                mid,
+                mid > 0,
+                mid + res.bytesRead >= st.size,
+                entry.offsets,
+              );
+              if (entry.offsets.has(target)) break;
+              if (firstStep < 0 || lastStep < 0) {
+                lo = Math.max(lo + BSEARCH_WINDOW_BYTES, mid + res.bytesRead);
+                continue;
+              }
+              if (target < firstStep) {
+                if (mid === hi) break;
+                hi = mid;
+              } else if (target > lastStep) {
+                const nextLo = Math.max(mid + 1, consumedEnd);
+                if (nextLo <= lo) break;
+                lo = nextLo;
+              } else {
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const out: Array<ConvEvent & Record<string, unknown>> = [];
+    for (const e of events) {
+      if (typeof e.text !== "string" || typeof e.id !== "string") {
+        out.push(e);
+        continue;
+      }
+      const truncMatch = ANTIGRAVITY_TRUNCATED_RE.exec(e.text);
+      if (!truncMatch) {
+        out.push(e);
+        continue;
+      }
+      const idMatch = ANTIGRAVITY_EVENT_ID_RE.exec(e.id);
+      if (!idMatch) {
+        out.push(e);
+        continue;
+      }
+      const stepIndex = Number(idMatch[1]);
+      const slot = idMatch[2] as "a" | "u" | "r";
+      const loc = entry.offsets.get(stepIndex);
+      let fullText: string | null = null;
+      if (loc && loc.length > 0 && loc.length <= MAX_FULL_TRANSCRIPT_LINE_BYTES) {
+        try {
+          const buf = Buffer.allocUnsafe(loc.length);
+          const { bytesRead } = await fh.read(buf, 0, loc.length, loc.offset);
+          if (bytesRead > 0) {
+            const obj = JSON.parse(buf.subarray(0, bytesRead).toString("utf8")) as Record<string, unknown>;
+            const raw = slot === "r" ? obj.thinking : obj.content;
+            if (typeof raw === "string") fullText = raw;
+          }
+        } catch {
+          fullText = null;
+        }
+      }
+      out.push(applyFullTextMatch(e, truncMatch, fullText));
+    }
+    return out;
+  } finally {
+    await fh.close();
+  }
 }
 
 /** What the client gets for one Uniflo event: injected blocks folded, usage ticks dropped, oversized payloads clipped safely. */
@@ -2073,7 +2343,7 @@ export class UnifloAdapter {
       events.some((e) => typeof e.text === "string" && ANTIGRAVITY_TRUNCATED_RE.test(e.text))
     ) {
       const sourcePath = await this.sessionSourcePath(sessionKey);
-      events = hydrateAntigravityEvents(sessionKey, events, sourcePath);
+      events = await hydrateAntigravityEventsAsync(sessionKey, events, sourcePath);
     }
     return {
       events: coalesceLocalCommandEvents(events.map(toConvEvent).filter((e): e is ConvEvent => e !== null)),

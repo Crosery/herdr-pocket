@@ -90,6 +90,15 @@ export function writeLocalBootstrapFile(path: string, file: DirectLocalBootstrap
   }
 }
 
+/** Host-side outbound queue depth telemetry returned in direct `pong` frames. */
+export interface DirectQueueStats {
+  bufferedBytes: number;
+  sctpOutboundChunks?: number;
+  sctpSentChunks?: number;
+  sctpFlightBytes?: number;
+  dcQueueLen?: number;
+}
+
 /** One phone connected directly. */
 export interface DirectPeer {
   /** Unique per link, so stream ids of two links (or of a link and the relay) never meet. */
@@ -100,6 +109,7 @@ export interface DirectPeer {
   sendBinary?(bytes: Uint8Array): void;
   close(): void;
   bufferedBytes?(): number;
+  queueStats?(): DirectQueueStats;
 }
 
 export interface DirectServerOptions {
@@ -356,6 +366,7 @@ export class DirectServer {
       },
       close: () => ws.close(),
       bufferedBytes: () => (ws.readyState === WebSocket.OPEN ? ws.bufferedAmount : 0),
+      queueStats: () => ({ bufferedBytes: ws.readyState === WebSocket.OPEN ? ws.bufferedAmount : 0 }),
     };
     // Allow concurrent direct sockets from multiple tabs/windows on the same viewer (cap 8).
     const sameDevicePeers: WebSocket[] = [];

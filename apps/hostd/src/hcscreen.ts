@@ -13,8 +13,17 @@ const FACTS = 5;
 const AUTOMATIC_INPUT = 6;
 const HEADER = 9;
 
+const BRACKETED_PASTE_ON_BUF = Buffer.from("\x1b[?2004h", "ascii");
+const BRACKETED_PASTE_OFF_BUF = Buffer.from("\x1b[?2004l", "ascii");
+
 /** Decodes whether the terminal most recently enabled (`?2004h`) or disabled (`?2004l`) bracketed paste. */
-export function scanBracketedPaste(chunk: string, prev: boolean): boolean {
+export function scanBracketedPaste(chunk: string | Buffer, prev: boolean): boolean {
+  if (Buffer.isBuffer(chunk)) {
+    const onIdx = chunk.lastIndexOf(BRACKETED_PASTE_ON_BUF);
+    const offIdx = chunk.lastIndexOf(BRACKETED_PASTE_OFF_BUF);
+    if (onIdx < 0 && offIdx < 0) return prev;
+    return onIdx > offIdx;
+  }
   const onIdx = chunk.lastIndexOf("\x1b[?2004h");
   const offIdx = chunk.lastIndexOf("\x1b[?2004l");
   if (onIdx < 0 && offIdx < 0) return prev;
@@ -452,7 +461,7 @@ export class HcScreens {
           }
         }
         if (processed.outBytes.length) {
-          rawEntry.bracketedPaste = scanBracketedPaste(processed.outBytes.toString("utf8"), rawEntry.bracketedPaste);
+          rawEntry.bracketedPaste = scanBracketedPaste(processed.outBytes, rawEntry.bracketedPaste);
           this.knownBracketedPaste.set(terminal, rawEntry.bracketedPaste);
           pending.push(processed.outBytes);
           pendingBytes += processed.outBytes.length;
@@ -586,7 +595,7 @@ export class HcScreens {
       const onFrame = (kind: number, payload: Buffer) => {
         if (kind === DATA) {
           if (payload.length) {
-            entry.bracketedPaste = scanBracketedPaste(payload.toString("utf8"), entry.bracketedPaste);
+            entry.bracketedPaste = scanBracketedPaste(payload, entry.bracketedPaste);
             this.knownBracketedPaste.set(terminal, entry.bracketedPaste);
           }
           donePaint();

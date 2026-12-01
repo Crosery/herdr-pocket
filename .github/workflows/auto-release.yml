@@ -92,6 +92,7 @@ jobs:
           node --test tests/contracts/*.test.ts
           node --test tests/guardrails/*.test.ts
           node --test tests/bugs/protocol-update-bugs.test.ts tests/bugs/relay-hostd-bugs.test.ts
+          node --test tests/bugs/upgrade-coupling-bugs.test.ts
           node scripts/verify/hygiene.mjs
           shellcheck -S warning scripts/*.sh
       - name: Preflight checks (mobile)
