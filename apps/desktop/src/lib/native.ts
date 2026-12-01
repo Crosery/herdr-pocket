@@ -109,6 +109,13 @@ export type {
   BrowserAiCommand,
   BrowserEvent,
   CdpCookieInjectRequest,
+  CefCreateTabRequest,
+  CefNavigateTabRequest,
+  CefProgressEvent,
+  CefDownload,
+  CefJsDialogPrompt,
+  CefRuntimeInstallStatus,
+  CefTabSummary,
   CookieBrowser as BrowserFamily,
   CookieImportResult,
   CookieSource,
@@ -1268,4 +1275,43 @@ export const native = {
       unlisten?.();
     };
   },
+
+  // Standalone CEF 158 browser engine plugin
+  cefSupported: (): boolean => inTauri(),
+  cefEngineStatus: (): Promise<bridge.CefRuntimeInstallStatus | null> => bridge.cefEngineStatus(),
+  cefEngineStart: (): Promise<bridge.CefRuntimeInstallStatus> => bridge.cefEngineStart(),
+  cefEngineStop: (): Promise<bridge.CefRuntimeInstallStatus> => bridge.cefEngineStop(),
+  cefEngineInstall: (version?: string): Promise<bridge.CefRuntimeInstallStatus> => bridge.cefEngineInstall(version),
+  cefEngineCancelInstall: (): Promise<void> => bridge.cefEngineCancelInstall(),
+  cefEngineUninstall: (clearProfile = false): Promise<bridge.CefRuntimeInstallStatus> =>
+    bridge.cefEngineUninstall(clearProfile),
+  onCefProgress: (cb: (ev: bridge.CefProgressEvent) => void): (() => void) => bridge.onCefProgress(cb),
+  cefTabList: (): Promise<bridge.CefTabSummary[]> => bridge.cefTabList(),
+  cefTabCreate: (req: bridge.CefCreateTabRequest): Promise<bridge.CefTabSummary> => bridge.cefTabCreate(req),
+  cefTabNavigate: (tabId: string, op: bridge.CefNavigateTabRequest): Promise<bridge.CefTabSummary> =>
+    bridge.cefTabNavigate(tabId, op),
+  cefTabResize: (tabId: string, width: number, height: number, dpr?: number): Promise<bridge.CefTabSummary> =>
+    bridge.cefTabResize(tabId, width, height, dpr),
+  cefTabInput: (tabId: string, event: Record<string, unknown>): Promise<void> => bridge.cefTabInput(tabId, event),
+  cefTabPopout: (tabId: string): Promise<bridge.CefTabSummary> => bridge.cefTabPopout(tabId),
+  cefTabClose: (tabId: string): Promise<void> => bridge.cefTabClose(tabId),
+  cefTabFramePng: (tabId: string): Promise<string> => bridge.cefTabFramePng(tabId),
+  cefTabUi: (tabId: string, claim = false): Promise<bridge.CefTabUiState | null> => bridge.cefTabUi(tabId, claim),
+  cefTabUiResolve: (tabId: string, body: bridge.CefResolvePrompt): Promise<void> => bridge.cefTabUiResolve(tabId, body),
+  cefTabDevtools: (tabId: string): Promise<void> => bridge.cefTabDevtools(tabId),
+  onCefDialog: (cb: (ev: { tabId: string; prompt: bridge.CefJsDialogPrompt | null }) => void): (() => void) =>
+    bridge.onCefDialog(cb),
+  onCefDownloads: (cb: (ev: { tabId: string; downloads: bridge.CefDownload[] }) => void): (() => void) =>
+    bridge.onCefDownloads(cb),
+  cefSurfaceAttach: (tabId: string, shmPath: string, rect: Rect): Promise<boolean> =>
+    bridge.cefSurfaceAttach(tabId, shmPath, rect),
+  cefSurfaceSetBounds: (tabId: string, rect: Rect): Promise<void> => bridge.cefSurfaceSetBounds(tabId, rect),
+  cefSurfaceSetVisible: (tabId: string, visible: boolean): Promise<void> =>
+    bridge.cefSurfaceSetVisible(tabId, visible),
+  cefSurfaceDetach: (tabId: string): Promise<void> => bridge.cefSurfaceDetach(tabId),
+  importCookiesToCef: (req: {
+    sourceId: string;
+    domains?: string[];
+    includeSession?: boolean;
+  }): Promise<CookieImportResult> => bridge.importCookiesToCef(req),
 };

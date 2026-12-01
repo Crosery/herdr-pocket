@@ -1152,20 +1152,20 @@ pub async fn cookie_domains(browser: String, profile: String) -> Result<Vec<Doma
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct CdpCookiePayload {
-    name: String,
-    value: String,
+pub(crate) struct CdpCookiePayload {
+    pub name: String,
+    pub value: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    domain: Option<String>,
+    pub domain: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    url: Option<String>,
-    path: String,
-    secure: bool,
-    http_only: bool,
+    pub url: Option<String>,
+    pub path: String,
+    pub secure: bool,
+    pub http_only: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    same_site: Option<&'static str>,
+    pub same_site: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    expires: Option<i64>,
+    pub expires: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1201,7 +1201,7 @@ fn read_local_browser_bridge() -> Result<HostdBrowserBridgeInfo, String> {
 }
 
 #[cfg(any(target_os = "macos", windows))]
-fn build_cdp_cookies_for_injection(
+pub(crate) fn build_cdp_cookies_for_injection(
     browser_id: &str,
     profile: &str,
     domains: Vec<String>,
@@ -1295,7 +1295,7 @@ fn build_cdp_cookies_for_injection(
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn build_cdp_cookies_for_injection(
+pub(crate) fn build_cdp_cookies_for_injection(
     _browser_id: &str,
     _profile: &str,
     _domains: Vec<String>,

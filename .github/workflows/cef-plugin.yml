@@ -1,0 +1,147 @@
+name: CEF 158 Browser Plugin
+
+on:
+  push:
+    tags:
+      - "cef-v*"
+  pull_request:
+    paths:
+      - "plugins/pocket/ai-browser/cef/**"
+      - ".github/workflows/cef-plugin.yml"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Engine version (e.g. 0.1.0); defaults to Cargo.toml version"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cef-plugin-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build CEF 158 (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            os: macos-14
+            ext: tar.gz
+          - platform: macos-x64
+            os: macos-15-intel
+            ext: tar.gz
+          - platform: linux-x64
+            os: ubuntu-24.04
+            ext: tar.gz
+          - platform: windows-x64
+            os: windows-latest
+            ext: zip
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: plugins/pocket/ai-browser/cef -> target
+
+      - name: Install Linux CEF build dependencies
+        if: matrix.platform == 'linux-x64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libatk1.0-dev libatk-bridge2.0-dev libcups2-dev libdrm-dev \
+            libgbm-dev libgtk-3-dev libnss3-dev libxcomposite-dev \
+            libxdamage-dev libxfixes-dev libxkbcommon-dev libxrandr-dev \
+            libasound2-dev libpango1.0-dev
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+          elif [[ "${GITHUB_REF_NAME}" == cef-v* ]]; then
+            VERSION="${GITHUB_REF_NAME#cef-v}"
+          else
+            VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' plugins/pocket/ai-browser/cef/Cargo.toml | head -n 1)"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build & bundle CEF 158 (macOS / Linux)
+        if: matrix.platform != 'windows-x64'
+        working-directory: plugins/pocket/ai-browser/cef
+        run: |
+          cargo test --manifest-path Cargo.toml
+          ./scripts/package-cef.sh "${{ steps.ver.outputs.version }}" "${{ matrix.platform }}" "${GITHUB_WORKSPACE}/dist"
+
+      - name: Build & bundle CEF 158 (Windows)
+        if: matrix.platform == 'windows-x64'
+        working-directory: plugins/pocket/ai-browser/cef
+        shell: pwsh
+        run: |
+          cargo test --manifest-path Cargo.toml
+          cargo build --release --bin herdr-pocket-cef
+          New-Item -ItemType Directory -Force -Path target/bundle | Out-Null
+          cargo run --bin bundle-cef -- --release target/bundle
+          New-Item -ItemType Directory -Force -Path "${env:GITHUB_WORKSPACE}\dist" | Out-Null
+          $archive = "${env:GITHUB_WORKSPACE}\dist\herdr-pocket-cef-${{ steps.ver.outputs.version }}-windows-x64.zip"
+          Compress-Archive -Path "target\bundle\*" -DestinationPath $archive -Force
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cef-${{ matrix.platform }}
+          path: dist/herdr-pocket-cef-*.${{ matrix.ext }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish CEF 158 Plugin Release
+    # Publish whichever platforms built; one failing platform must not block the others.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/cef-v') }}
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Compute SHA256SUMS
+        working-directory: dist
+        run: |
+          shopt -s nullglob
+          archives=(herdr-pocket-cef-*)
+          if [ ${#archives[@]} -eq 0 ]; then
+            echo "No platform built successfully; nothing to publish." >&2
+            exit 1
+          fi
+          sha256sum "${archives[@]}" > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          NOTES="Herdr Pocket standalone CEF 158 native browser engine plugin (${TAG}). Downloaded on demand when the AI Browser plugin is installed; main desktop installer stays zero-CEF."
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/herdr-pocket-cef-* dist/SHA256SUMS --clobber
+          else
+            # Never "latest": the desktop updater reads releases/latest for app versions.
+            gh release create "${TAG}" dist/herdr-pocket-cef-* dist/SHA256SUMS \
+              --title "AI Browser CEF 158 Plugin ${TAG}" \
+              --notes "${NOTES}" \
+              --latest=false
+          fi

@@ -1538,6 +1538,231 @@ export function onBrowserAiCommand(cb: (cmd: BrowserAiCommand) => void): () => v
   return listenTauri<BrowserAiCommand>("browser://ai-command", cb);
 }
 
+// Standalone CEF 158 native browser engine plugin ---------------------------------
+
+export interface CefRuntimeInstallStatus {
+  installed: boolean;
+  running: boolean;
+  source: "installed" | "dev" | "none";
+  installDir: string;
+  binaryPath?: string;
+  engineVersion?: string;
+  cefVersion?: string;
+  chromiumVersion?: string;
+  cdpPort?: number;
+  cdpWsUrl?: string;
+  downloading: boolean;
+  progress: number;
+  stage?: string;
+  error?: string;
+  nativeSurfaceSupported: boolean;
+}
+
+export interface CefProgressEvent {
+  downloading: boolean;
+  progress: number;
+  stage?: string;
+  error?: string;
+}
+
+export interface CefTabSummary {
+  tabId: string;
+  spaceId: string;
+  url: string;
+  title: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  width: number;
+  height: number;
+  dpr: number;
+  windowed: boolean;
+  ephemeral: boolean;
+  shmPath?: string;
+  targetId?: string;
+  frameSeq: number;
+  /** Set on popup windows a page opened with `window.open`; they belong to that tab. */
+  openerTabId?: string;
+}
+
+/** A page dialog (`alert` / `confirm` / `prompt` / leave-page) waiting for an answer. */
+export interface CefJsDialogPrompt {
+  id: number;
+  kind: "jsDialog";
+  dialogType: "alert" | "confirm" | "prompt" | "beforeunload";
+  origin?: string;
+  message: string;
+  defaultText?: string;
+  isReload?: boolean;
+}
+
+export interface CefDownload {
+  id: number;
+  tabId: string;
+  url: string;
+  name: string;
+  path: string;
+  receivedBytes: number;
+  totalBytes: number;
+  /** `-1` while the size is unknown. */
+  percent: number;
+  state: "progress" | "complete" | "canceled" | "interrupted";
+}
+
+export interface CefTabUiState {
+  uiSeq: number;
+  cursor: number;
+  prompt: (Record<string, unknown> & { id: number; kind: string }) | null;
+  downloads: CefDownload[];
+}
+
+export interface CefResolvePrompt {
+  id: number;
+  cancel?: boolean;
+  accept?: boolean;
+  text?: string;
+}
+
+export interface CefCreateTabRequest {
+  tabId?: string;
+  spaceId?: string;
+  url?: string;
+  width?: number;
+  height?: number;
+  dpr?: number;
+  windowed?: boolean;
+  ephemeral?: boolean;
+}
+
+export interface CefNavigateTabRequest {
+  url?: string;
+  back?: boolean;
+  forward?: boolean;
+  reload?: boolean;
+  stop?: boolean;
+}
+
+export async function cefEngineStatus(): Promise<CefRuntimeInstallStatus | null> {
+  return isTauri() ? call<CefRuntimeInstallStatus>("cef_engine_status").catch(() => null) : null;
+}
+
+export function cefEngineStart(): Promise<CefRuntimeInstallStatus> {
+  return call<CefRuntimeInstallStatus>("cef_engine_start");
+}
+
+export function cefEngineStop(): Promise<CefRuntimeInstallStatus> {
+  return call<CefRuntimeInstallStatus>("cef_engine_stop");
+}
+
+export function cefEngineInstall(version?: string, force?: boolean): Promise<CefRuntimeInstallStatus> {
+  return call<CefRuntimeInstallStatus>("cef_engine_install", { version: version ?? null, force: force ?? null });
+}
+
+export function cefEngineCancelInstall(): Promise<void> {
+  return isTauri() ? call<void>("cef_engine_cancel_install").catch(() => {}) : Promise.resolve();
+}
+
+export function cefEngineUninstall(clearProfile = false): Promise<CefRuntimeInstallStatus> {
+  return call<CefRuntimeInstallStatus>("cef_engine_uninstall", { clearProfile });
+}
+
+export function onCefProgress(cb: (ev: CefProgressEvent) => void): () => void {
+  return listenTauri<CefProgressEvent>("cef://progress", cb);
+}
+
+export function cefTabList(): Promise<CefTabSummary[]> {
+  return isTauri() ? call<CefTabSummary[]>("cef_tab_list") : Promise.resolve([]);
+}
+
+export function cefTabCreate(req: CefCreateTabRequest): Promise<CefTabSummary> {
+  return call<CefTabSummary>("cef_tab_create", { req });
+}
+
+export function cefTabNavigate(tabId: string, op: CefNavigateTabRequest): Promise<CefTabSummary> {
+  return call<CefTabSummary>("cef_tab_navigate", { tabId, op });
+}
+
+export function cefTabResize(tabId: string, width: number, height: number, dpr?: number): Promise<CefTabSummary> {
+  return call<CefTabSummary>("cef_tab_resize", { tabId, width, height, dpr: dpr ?? null });
+}
+
+export function cefTabInput(tabId: string, event: Record<string, unknown>): Promise<void> {
+  return isTauri() ? call<void>("cef_tab_input", { tabId, event }).catch(() => {}) : Promise.resolve();
+}
+
+export function cefTabPopout(tabId: string): Promise<CefTabSummary> {
+  return call<CefTabSummary>("cef_tab_popout", { tabId });
+}
+
+export function cefTabClose(tabId: string): Promise<void> {
+  return isTauri() ? call<void>("cef_tab_close", { tabId }).catch(() => {}) : Promise.resolve();
+}
+
+/** Reads the tab's UI state; `claim` keeps its open prompt from being cancelled as unseen. */
+export function cefTabUi(tabId: string, claim = false): Promise<CefTabUiState | null> {
+  return isTauri() ? call<CefTabUiState>("cef_tab_ui", { tabId, claim }).catch(() => null) : Promise.resolve(null);
+}
+
+export function cefTabUiResolve(tabId: string, body: CefResolvePrompt): Promise<void> {
+  return call<void>("cef_tab_ui_resolve", { tabId, body });
+}
+
+export function cefTabDevtools(tabId: string): Promise<void> {
+  return call<void>("cef_tab_devtools", { tabId });
+}
+
+export function onCefDialog(cb: (ev: { tabId: string; prompt: CefJsDialogPrompt | null }) => void): () => void {
+  return listenTauri("cef://dialog", cb);
+}
+
+export function onCefDownloads(cb: (ev: { tabId: string; downloads: CefDownload[] }) => void): () => void {
+  return listenTauri("cef://downloads", cb);
+}
+
+export function cefTabFramePng(tabId: string): Promise<string> {
+  return call<string>("cef_tab_frame_png", { tabId });
+}
+
+export function cefSurfaceAttach(tabId: string, shmPath: string, rect: BrowserRect): Promise<boolean> {
+  return isTauri() ? call<boolean>("cef_surface_attach", { tabId, shmPath, rect }) : Promise.resolve(false);
+}
+
+export function cefSurfaceSetBounds(tabId: string, rect: BrowserRect): Promise<void> {
+  return isTauri() ? call<void>("cef_surface_set_bounds", { tabId, rect }).catch(() => {}) : Promise.resolve();
+}
+
+export function cefSurfaceSetVisible(tabId: string, visible: boolean): Promise<void> {
+  return isTauri() ? call<void>("cef_surface_set_visible", { tabId, visible }).catch(() => {}) : Promise.resolve();
+}
+
+export function cefSurfaceDetach(tabId: string): Promise<void> {
+  return isTauri() ? call<void>("cef_surface_detach", { tabId }).catch(() => {}) : Promise.resolve();
+}
+
+export async function importCookiesToCef(req: CookieImportRequest): Promise<CookieImportResult> {
+  const { browser, profile } = splitSource(req.sourceId);
+  const domains = (req.domains ?? []).map((d) => d.trim()).filter(Boolean);
+  if (!domains.length) throw new Error("请先选择至少一个网站");
+  const r = await call<RawImportResult>("cef_cookies_import", {
+    browser,
+    profile,
+    domains,
+    includeSession: req.includeSession ?? true,
+  });
+  const warnings: CookieImportResult["warnings"] = [];
+  if (r.appBound) warnings.push({ code: "app_bound", count: r.appBound });
+  if (r.session) warnings.push({ code: "session", count: r.session });
+  if (r.expired) warnings.push({ code: "expired", count: r.expired });
+  if (r.failed) warnings.push({ code: "other", count: r.failed });
+  return {
+    imported: r.imported,
+    skipped: r.expired + r.session + r.appBound + r.failed,
+    domains,
+    warnings,
+    note: r.note,
+  };
+}
+
 // Cookie import from installed browsers --------------------------------------------
 
 export type CookieBrowser = "chrome" | "edge" | "brave" | "arc" | "chromium" | "vivaldi" | "safari";

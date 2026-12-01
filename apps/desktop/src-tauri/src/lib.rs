@@ -8,6 +8,7 @@ use tauri::Manager;
 
 mod browser;
 mod browser_ai;
+mod cef_host;
 mod commands;
 mod config;
 mod cookies;
@@ -608,6 +609,7 @@ pub(crate) fn prepare_relaunch(handle: &tauri::AppHandle) {
     commands::close_voice_preview_dsp_sync();
     voice_ai::shutdown();
     voice::shutdown(handle);
+    cef_host::on_exit(handle);
     browser::on_exit(handle);
     logging::flush(Duration::from_millis(300));
 }
@@ -627,6 +629,7 @@ fn on_quit(handle: &tauri::AppHandle, via: &str) {
     commands::close_voice_preview_dsp_sync();
     voice_ai::shutdown();
     voice::shutdown(handle);
+    cef_host::on_exit(handle);
     browser::on_exit(handle);
     relaylog::upload_blocking(handle, Duration::from_millis(1500));
     logging::flush(Duration::from_secs(1));
@@ -778,6 +781,28 @@ pub fn run() {
             browser_ai::browser_ai_state,
             browser_ai::browser_sync_spaces,
             browser_ai::browser_ai_control,
+            cef_host::cef_engine_status,
+            cef_host::cef_engine_start,
+            cef_host::cef_engine_stop,
+            cef_host::cef_engine_install,
+            cef_host::cef_engine_cancel_install,
+            cef_host::cef_engine_uninstall,
+            cef_host::cef_tab_list,
+            cef_host::cef_tab_create,
+            cef_host::cef_tab_navigate,
+            cef_host::cef_tab_resize,
+            cef_host::cef_tab_input,
+            cef_host::cef_tab_popout,
+            cef_host::cef_tab_close,
+            cef_host::cef_tab_frame_png,
+            cef_host::cef_tab_ui,
+            cef_host::cef_tab_ui_resolve,
+            cef_host::cef_tab_devtools,
+            cef_host::cef_surface_attach,
+            cef_host::cef_surface_set_bounds,
+            cef_host::cef_surface_set_visible,
+            cef_host::cef_surface_detach,
+            cef_host::cef_cookies_import,
             cookies::cookie_sources,
             cookies::cookie_domains,
             cookies::cookie_import,

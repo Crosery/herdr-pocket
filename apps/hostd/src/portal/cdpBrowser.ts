@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { stateDir } from "@herdr-pocket/update";
@@ -11,7 +11,87 @@ import type {
   PortalFramePayload,
   PortalInputAction,
 } from "@herdr-pocket/protocol";
+import { CONFIG_DIR } from "../config.ts";
 import { findPrograms } from "../create.ts";
+
+export interface RunningCefEndpoint {
+  wsEndpoint: string;
+  host: string;
+  controlPort: number;
+  cdpPort: number;
+  token: string;
+  profileDir: string;
+  cefVersion?: string;
+}
+
+export interface CefTabRef {
+  tabId?: string;
+  spaceId?: string;
+  targetId?: string;
+  openerTabId?: string;
+}
+
+/**
+ * The CEF tab that belongs to a browser space: its own tab id first, then any tab of the space.
+ * Popup windows a page opened (`openerTabId`) share the space id but are never the space's tab.
+ */
+export function pickOwnCefTab(tabs: CefTabRef[], spaceId: string): CefTabRef | null {
+  const own = tabs.filter((t) => !t.openerTabId);
+  return own.find((t) => t.tabId === spaceId) ?? own.find((t) => t.spaceId === spaceId) ?? null;
+}
+
+/**
+ * Probes `~/.config/herdr-pocket/cef-bridge.json` (written by the standalone CEF 158 plugin
+ * `plugins/pocket/ai-browser/cef`) and returns its live CDP endpoint when running.
+ */
+export async function discoverRunningCefCdpEndpoint(
+  bridgePath = join(CONFIG_DIR, "cef-bridge.json"),
+): Promise<RunningCefEndpoint | null> {
+  if (!existsSync(bridgePath)) return null;
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(readFileSync(bridgePath, "utf8")) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  const controlPort = Number(raw.controlPort);
+  const cdpPort = Number(raw.cdpPort);
+  const token = typeof raw.token === "string" ? raw.token.trim() : "";
+  if (!Number.isInteger(controlPort) || controlPort < 1 || !Number.isInteger(cdpPort) || cdpPort < 1 || !token) {
+    return null;
+  }
+  try {
+    const res = await fetch(`http://127.0.0.1:${controlPort}/v1/health`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(700),
+    });
+    if (!res.ok) return null;
+    const health = (await res.json()) as {
+      ok?: boolean;
+      cdpPort?: number;
+      cdpWsUrl?: string;
+      profileDir?: string;
+      cefVersion?: string;
+    };
+    const ws = typeof health.cdpWsUrl === "string" && health.cdpWsUrl.startsWith("ws://")
+      ? health.cdpWsUrl
+      : typeof raw.cdpWsUrl === "string" && raw.cdpWsUrl.startsWith("ws://")
+        ? raw.cdpWsUrl
+        : null;
+    if (!health.ok || !ws) return null;
+    return {
+      wsEndpoint: ws,
+      host: `127.0.0.1:${health.cdpPort || cdpPort}`,
+      controlPort,
+      cdpPort: health.cdpPort || cdpPort,
+      token,
+      profileDir: health.profileDir || (typeof raw.profileDir === "string" ? raw.profileDir : ""),
+      cefVersion: health.cefVersion,
+    };
+  } catch {
+    return null;
+  }
+}
 
 const VIEWPORT_W = 1280;
 const VIEWPORT_H = 820;
@@ -360,6 +440,7 @@ export class CdpSession {
   readonly targetId: string;
   readonly browserContextId?: string;
   private readonly isSoftwareRenderer: boolean;
+  private managedExternally = false;
   private ws: WebSocket | null = null;
   private nextId = 1;
   private pending = new Map<number, CdpPending>();
@@ -690,7 +771,11 @@ export class CdpSession {
     for (const cb of this.networkChangeListeners) cb();
   }
 
-  async connect(pageWsUrl: string, opts?: { skipInitialNavigate?: boolean }): Promise<void> {
+  async connect(
+    pageWsUrl: string,
+    opts?: { skipInitialNavigate?: boolean; skipDeviceMetricsOverride?: boolean },
+  ): Promise<void> {
+    this.managedExternally = Boolean(opts?.skipDeviceMetricsOverride);
     const ws = new WebSocket(pageWsUrl);
     this.ws = ws;
     await new Promise<void>((resolve, reject) => {
@@ -873,12 +958,14 @@ export class CdpSession {
       maxResourceBufferSize: 8 * 1024 * 1024,
     }).catch(() => {});
     await this.cdp("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
-    await this.cdp("Emulation.setDeviceMetricsOverride", {
-      width: this.viewportW,
-      height: this.viewportH,
-      deviceScaleFactor: this.viewportDpr,
-      mobile: false,
-    }).catch(() => {});
+    if (!this.managedExternally) {
+      await this.cdp("Emulation.setDeviceMetricsOverride", {
+        width: this.viewportW,
+        height: this.viewportH,
+        deviceScaleFactor: this.viewportDpr,
+        mobile: false,
+      }).catch(() => {});
+    }
     // Demand-driven screencast: only stream frames while an active viewer is attached (saves CPU/battery when idle).
     if (this.listeners.size > 0) {
       await this.startScreencastNow();
@@ -1223,12 +1310,12 @@ export class CdpSession {
   }
 
   async setViewport(width: number, height: number, dpr = 1): Promise<void> {
-    if (this.closed || !this.ws) return;
+    if (this.closed || !this.ws || this.managedExternally) return;
     const nextW = Math.min(2560, Math.max(320, Math.round(width)));
     const nextH = Math.min(1600, Math.max(240, Math.round(height)));
-    // Cap software headless-shell DPR at 1.5 so Retina displays don't CPU-encode 2560px JPEGs every frame.
-    const maxDpr = this.isSoftwareRenderer ? 1.5 : 2;
-    const nextDpr = Math.min(maxDpr, Math.max(1, Math.round(dpr * 2) / 2));
+    // Keep headless CDP screencast at deviceScaleFactor=1 so Chromium `--headless=new` on macOS
+    // Retina does not shrink the page into the top-left 1/4 quadrant of the compositor frame.
+    const nextDpr = this.isSoftwareRenderer ? Math.min(1.5, Math.max(1, Math.round(dpr * 2) / 2)) : 1;
     if (
       Math.abs(nextW - this.viewportW) <= 4 &&
       Math.abs(nextH - this.viewportH) <= 4 &&
@@ -1468,6 +1555,9 @@ export class CdpBrowserPool {
   }
   private browserHost: string | null = null;
   private browserBinPath: string | null = null;
+  private attachedExternalCef = false;
+  private cefControl: { controlPort: number; token: string } | null = null;
+  private cefTabByPortal = new Map<string, { tabId: string; ownedByHostd: boolean }>();
   private browserPending = new Map<number, CdpPending>();
   private browserNextId = 1;
   private browserStarting: Promise<void> | null = null;
@@ -1498,10 +1588,19 @@ export class CdpBrowserPool {
   }
 
   async hasBrowser(): Promise<boolean> {
+    if (await discoverRunningCefCdpEndpoint()) return true;
     return Boolean(await findChromiumBinary(process.platform, process.env, { preferHeadlessShell: this.preferHeadlessShell }));
   }
 
   async resolveBinaryInfo(): Promise<{ bin: string | null; isHeadlessShell: boolean; profileDir: string }> {
+    const cef = await discoverRunningCefCdpEndpoint();
+    if (cef) {
+      return {
+        bin: `herdr-pocket-cef (${cef.cefVersion ?? "158"})`,
+        isHeadlessShell: false,
+        profileDir: cef.profileDir || this.runtimeDir,
+      };
+    }
     const bin =
       this.browserBinPath ??
       (await findChromiumBinary(process.platform, process.env, { preferHeadlessShell: this.preferHeadlessShell }));
@@ -1598,6 +1697,9 @@ export class CdpBrowserPool {
     }
     this.browserWs = null;
     this.browserHost = null;
+    this.attachedExternalCef = false;
+    this.cefControl = null;
+    this.cefTabByPortal.clear();
     const proc = this.browserProc;
     this.browserProc = null;
     if (killProc && proc) {
@@ -1615,9 +1717,7 @@ export class CdpBrowserPool {
       this.idleTimer = null;
     }
     if (
-      this.browserProc &&
-      this.browserProc.exitCode === null &&
-      !this.browserProc.killed &&
+      (this.attachedExternalCef || (this.browserProc && this.browserProc.exitCode === null && !this.browserProc.killed)) &&
       this.browserWs?.readyState === WebSocket.OPEN &&
       this.browserHost
     ) {
@@ -1627,81 +1727,93 @@ export class CdpBrowserPool {
 
     const startPromise = (async () => {
       this.cleanupSharedBrowser(true);
-      const bin = await findChromiumBinary(process.platform, process.env, {
-        preferHeadlessShell: this.preferHeadlessShell,
-      });
-      if (!bin) {
-        throw new Error("这台电脑上没有找到 Chrome / Chromium / Edge，可切换为系统窗口回传或安装 Chromium");
-      }
-      this.browserBinPath = bin;
-      const isHeadlessShell = /headless[_-]?shell/i.test(bin);
-      const needsNoSandbox =
-        process.platform === "linux" ||
-        (typeof process.getuid === "function" && process.getuid() === 0) ||
-        existsSync("/.dockerenv");
 
-      this.pruneStaleRuntimeDirs();
-      mkdirSync(this.runtimeDir, { recursive: true });
-      const args = [
-        ...(isHeadlessShell ? [] : ["--headless=new", "--no-startup-window"]),
-        "--remote-debugging-port=0",
-        `--user-data-dir=${this.runtimeDir}`,
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-background-timer-throttling",
-        "--disable-renderer-backgrounding",
-        "--disable-blink-features=AutomationControlled",
-        "--disable-features=PasswordManager,AutofillServerCommunication,Translate",
-        "--hide-scrollbars",
-        "--mute-audio",
-        `--window-size=${VIEWPORT_W},${VIEWPORT_H}`,
-        ...(needsNoSandbox ? ["--no-sandbox", "--disable-dev-shm-usage"] : []),
-        ...(isHeadlessShell ? ["about:blank"] : []),
-      ];
-      const proc = /\.[mc]?js$/i.test(bin)
-        ? spawn(process.execPath, [bin, ...args], { stdio: ["ignore", "ignore", "pipe"], windowsHide: true })
-        : spawn(bin, args, { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
-      this.browserProc = proc;
-
-      const wsEndpoint = await new Promise<string>((resolve, reject) => {
-        let settled = false;
-        let buf = "";
-        const timer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          reject(new Error("启动内置远端浏览器超时"));
-        }, 18_000);
-
-        proc.once("exit", (code) => {
-          if (this.browserProc === proc) {
-            this.cleanupSharedBrowser(false);
-          }
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          reject(new Error(`远端浏览器提前退出 (${code ?? "null"})`));
+      // Prefer the standalone CEF 158 native browser engine plugin when installed & running.
+      const cef = await discoverRunningCefCdpEndpoint();
+      let wsEndpoint: string;
+      if (cef) {
+        this.attachedExternalCef = true;
+        this.cefControl = { controlPort: cef.controlPort, token: cef.token };
+        this.browserProc = null;
+        this.browserBinPath = `herdr-pocket-cef (${cef.cefVersion ?? "158"})`;
+        wsEndpoint = cef.wsEndpoint;
+      } else {
+        const bin = await findChromiumBinary(process.platform, process.env, {
+          preferHeadlessShell: this.preferHeadlessShell,
         });
+        if (!bin) {
+          throw new Error("未检测到 CEF 浏览器插件或本机 Chrome / Chromium / Edge");
+        }
+        this.browserBinPath = bin;
+        const isHeadlessShell = /headless[_-]?shell/i.test(bin);
+        const needsNoSandbox =
+          process.platform === "linux" ||
+          (typeof process.getuid === "function" && process.getuid() === 0) ||
+          existsSync("/.dockerenv");
 
-        proc.once("error", (err) => {
-          if (this.browserProc === proc) {
-            this.cleanupSharedBrowser(false);
-          }
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          reject(err);
-        });
+        this.pruneStaleRuntimeDirs();
+        mkdirSync(this.runtimeDir, { recursive: true });
+        const args = [
+          ...(isHeadlessShell ? [] : ["--headless=new", "--no-startup-window"]),
+          "--remote-debugging-port=0",
+          `--user-data-dir=${this.runtimeDir}`,
+          "--no-first-run",
+          "--no-default-browser-check",
+          "--disable-background-timer-throttling",
+          "--disable-renderer-backgrounding",
+          "--disable-blink-features=AutomationControlled",
+          "--disable-features=PasswordManager,AutofillServerCommunication,Translate",
+          "--hide-scrollbars",
+          "--mute-audio",
+          `--window-size=${VIEWPORT_W},${VIEWPORT_H}`,
+          ...(needsNoSandbox ? ["--no-sandbox", "--disable-dev-shm-usage"] : []),
+          ...(isHeadlessShell ? ["about:blank"] : []),
+        ];
+        const proc = /\.[mc]?js$/i.test(bin)
+          ? spawn(process.execPath, [bin, ...args], { stdio: ["ignore", "ignore", "pipe"], windowsHide: true })
+          : spawn(bin, args, { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
+        this.browserProc = proc;
 
-        proc.stderr?.on("data", (chunk: Buffer) => {
-          buf += chunk.toString("utf8");
-          const m = /DevTools listening on (ws:\/\/[^\s]+)/i.exec(buf);
-          if (m?.[1] && !settled) {
+        wsEndpoint = await new Promise<string>((resolve, reject) => {
+          let settled = false;
+          let buf = "";
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            reject(new Error("启动内置远端浏览器超时"));
+          }, 18_000);
+
+          proc.once("exit", (code) => {
+            if (this.browserProc === proc) {
+              this.cleanupSharedBrowser(false);
+            }
+            if (settled) return;
             settled = true;
             clearTimeout(timer);
-            resolve(m[1]);
-          }
+            reject(new Error(`远端浏览器提前退出 (${code ?? "null"})`));
+          });
+
+          proc.once("error", (err) => {
+            if (this.browserProc === proc) {
+              this.cleanupSharedBrowser(false);
+            }
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            reject(err);
+          });
+
+          proc.stderr?.on("data", (chunk: Buffer) => {
+            buf += chunk.toString("utf8");
+            const m = /DevTools listening on (ws:\/\/[^\s]+)/i.exec(buf);
+            if (m?.[1] && !settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve(m[1]);
+            }
+          });
         });
-      });
+      }
 
       const browserUrl = new URL(wsEndpoint);
       this.browserHost = browserUrl.host;
@@ -1825,6 +1937,7 @@ export class CdpBrowserPool {
     targetId: string,
     url = "about:blank",
     browserContextId?: string,
+    opts?: { skipDeviceMetricsOverride?: boolean },
   ): Promise<CdpSession> {
     const existing = this.get(portalId);
     if (existing) return existing;
@@ -1835,10 +1948,87 @@ export class CdpBrowserPool {
     const isSoftware = Boolean(this.browserBinPath && /headless[_-]?shell/i.test(this.browserBinPath));
     const session = new CdpSession(portalId, targetId, url, browserContextId, isSoftware);
     const pageWsUrl = await this.resolvePageWsUrl(targetId);
-    await session.connect(pageWsUrl, { skipInitialNavigate: true });
+    await session.connect(pageWsUrl, {
+      skipInitialNavigate: true,
+      skipDeviceMetricsOverride: opts?.skipDeviceMetricsOverride,
+    });
     this.sessions.set(portalId, session);
     this.sessionsByTargetId.set(targetId, session);
     return session;
+  }
+
+  /**
+   * When connected to the standalone CEF 158 plugin, ensures a shared OSR tab exists
+   * for `portalId` and resolves its CDP `targetId` so desktop UI and AI agents operate
+   * on the exact same live Chromium tab.
+   */
+  private async ensureSharedCefTabTarget(
+    portalId: string,
+    url: string,
+    ephemeral: boolean,
+  ): Promise<{ tabId: string; targetId: string; reused: boolean } | null> {
+    if (!this.cefControl) return null;
+    const { controlPort, token } = this.cefControl;
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    };
+    const spaceId = portalId.replace(/^ptl-aib-/, "") || portalId;
+
+    const findMatching = async (): Promise<{ tabId: string; targetId?: string } | null> => {
+      try {
+        const res = await fetch(`http://127.0.0.1:${controlPort}/v1/tabs`, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(1500),
+        });
+        if (!res.ok) return null;
+        const data = (await res.json()) as { tabs?: CefTabRef[] };
+        const hit = pickOwnCefTab(data.tabs ?? [], spaceId);
+        return hit?.tabId ? { tabId: hit.tabId, targetId: hit.targetId } : null;
+      } catch {
+        return null;
+      }
+    };
+
+    const existing = await findMatching();
+    let tabId = existing?.tabId ?? spaceId;
+    const reused = Boolean(existing);
+
+    if (!existing) {
+      try {
+        const createRes = await fetch(`http://127.0.0.1:${controlPort}/v1/tabs/create`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            tabId: spaceId,
+            spaceId,
+            url: url || "about:blank",
+            width: VIEWPORT_W,
+            height: VIEWPORT_H,
+            dpr: 2,
+            ephemeral,
+          }),
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!createRes.ok) return null;
+        const created = (await createRes.json()) as { tab?: { tabId?: string; targetId?: string } };
+        if (created.tab?.tabId) tabId = created.tab.tabId;
+        if (created.tab?.targetId) {
+          return { tabId, targetId: created.tab.targetId, reused: false };
+        }
+      } catch {
+        return null;
+      }
+    }
+
+    for (let i = 0; i < 20; i += 1) {
+      const m = await findMatching();
+      if (m?.targetId) {
+        return { tabId: m.tabId, targetId: m.targetId, reused };
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    return null;
   }
 
   async open(
@@ -1852,7 +2042,39 @@ export class CdpBrowserPool {
       return { url: existing.url, title: existing.title, targetId: existing.targetId };
     }
 
+    // If we previously fell back to Chrome and have 0 open sessions, seamlessly upgrade to CEF if it started.
+    if (!this.attachedExternalCef && this.sessions.size === 0 && this.browserProc) {
+      const cefNow = await discoverRunningCefCdpEndpoint();
+      if (cefNow) {
+        this.cleanupSharedBrowser(true);
+      }
+    }
+
     await this.ensureSharedBrowser();
+
+    // When attached to standalone CEF 158, share the exact same OSR tab between desktop UI and hostd AI agents.
+    if (this.attachedExternalCef && this.cefControl) {
+      const shared = await this.ensureSharedCefTabTarget(
+        portalId,
+        url,
+        Boolean(opts?.browserContextId),
+      );
+      if (shared) {
+        this.cefTabByPortal.set(portalId, { tabId: shared.tabId, ownedByHostd: !shared.reused });
+        const session = await this.attachExistingTarget(
+          portalId,
+          shared.targetId,
+          url,
+          opts?.browserContextId,
+          { skipDeviceMetricsOverride: true },
+        );
+        if (shared.reused && url && url !== "about:blank" && session.url !== url) {
+          await session.navigateTo(url);
+        }
+        return { url: session.url, title: session.title, targetId: session.targetId };
+      }
+    }
+
     const created = (await this.browserCdpRaw("Target.createTarget", {
       url: "about:blank",
       ...(opts?.browserContextId ? { browserContextId: opts.browserContextId } : {}),
@@ -1892,11 +2114,32 @@ export class CdpBrowserPool {
 
   close(portalId: string): void {
     const s = this.sessions.get(portalId);
+    const cefMeta = this.cefTabByPortal.get(portalId);
+    this.cefTabByPortal.delete(portalId);
     if (!s) return;
     this.sessions.delete(portalId);
     this.sessionsByTargetId.delete(s.targetId);
     s.close();
-    void this.browserCdpRaw("Target.closeTarget", { targetId: s.targetId }).catch(() => {});
+    if (cefMeta) {
+      // Only close the underlying CEF tab if hostd created it; if Desktop UI already
+      // owned that tab (`ownedByHostd === false`), only detach the CDP WebSocket.
+      if (cefMeta.ownedByHostd && this.cefControl) {
+        const { controlPort, token } = this.cefControl;
+        void fetch(
+          `http://127.0.0.1:${controlPort}/v1/tabs/${encodeURIComponent(cefMeta.tabId)}/close`,
+          {
+            method: "POST",
+            headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+            body: "{}",
+            signal: AbortSignal.timeout(2000),
+          },
+        ).catch(() => {
+          void this.browserCdpRaw("Target.closeTarget", { targetId: s.targetId }).catch(() => {});
+        });
+      }
+    } else {
+      void this.browserCdpRaw("Target.closeTarget", { targetId: s.targetId }).catch(() => {});
+    }
     if (this.sessions.size === 0 && !this.idleTimer) {
       this.idleTimer = setTimeout(() => {
         this.idleTimer = null;

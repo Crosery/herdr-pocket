@@ -176,3 +176,69 @@ test("HTTP bridge strips previewDataUrl on status responses even if upstream bri
     await shutdownBrowserPluginCdp();
   }
 });
+
+test("discoverRunningCefCdpEndpoint verifies Bearer auth and returns live CEF CDP endpoint", async () => {
+  const { discoverRunningCefCdpEndpoint } = await import("../src/portal/cdpBrowser.ts");
+  const dir = mkdtempSync(join(tmpdir(), "hp-cef-bridge-test-"));
+  const bridgePath = join(dir, "cef-bridge.json");
+  const token = "cef-test-token-987654";
+  const srv = createServer((req, res) => {
+    if (req.headers.authorization !== `Bearer ${token}`) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "unauthorized" }));
+      return;
+    }
+    if (req.url === "/v1/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          cefVersion: "158.0.6",
+          cdpPort: 59991,
+          cdpWsUrl: "ws://127.0.0.1:59991/devtools/browser/test-id",
+          profileDir: "/tmp/cef-profile",
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  const port = (srv.address() as { port: number }).port;
+  try {
+    writeFileSync(
+      bridgePath,
+      JSON.stringify({
+        controlPort: port,
+        cdpPort: 59991,
+        cdpWsUrl: "ws://127.0.0.1:59991/devtools/browser/test-id",
+        token,
+      }),
+    );
+    const found = await discoverRunningCefCdpEndpoint(bridgePath);
+    assert.ok(found, "should discover healthy CEF bridge");
+    assert.equal(found.wsEndpoint, "ws://127.0.0.1:59991/devtools/browser/test-id");
+    assert.equal(found.cdpPort, 59991);
+    assert.equal(found.cefVersion, "158.0.6");
+
+    writeFileSync(bridgePath, JSON.stringify({ controlPort: port, cdpPort: 59991, token: "wrong-token" }));
+    assert.equal(await discoverRunningCefCdpEndpoint(bridgePath), null, "must reject invalid token");
+  } finally {
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pickOwnCefTab returns the space's own tab, never a popup window the page opened", async () => {
+  const { pickOwnCefTab } = await import("../src/portal/cdpBrowser.ts");
+  const popup = { tabId: "space-1-popup-3", spaceId: "space-1", openerTabId: "space-1" };
+  const tabs = [
+    popup,
+    { tabId: "space-1", spaceId: "space-1", targetId: "T1" },
+    { tabId: "other", spaceId: "space-2" },
+  ];
+  assert.equal(pickOwnCefTab(tabs, "space-1")?.tabId, "space-1");
+  assert.equal(pickOwnCefTab([popup], "space-1"), null, "a lone popup is not the space's tab");
+  assert.equal(pickOwnCefTab(tabs, "space-2")?.tabId, "other", "falls back to any own tab of the space");
+});

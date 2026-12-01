@@ -134,6 +134,27 @@
   color: var(--accent-text);
 }
 
+.aib-engine-pill.is-cef {
+  background: var(--mint-soft);
+  color: var(--mint-text);
+}
+
+.aib-cef-progress-bar {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  overflow: hidden;
+  border: 1px solid var(--divider);
+}
+
+.aib-cef-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--primary);
+  transition: width 160ms ease;
+}
+
 .aib-ephemeral-pill {
   display: inline-flex;
   align-items: center;
@@ -447,6 +468,24 @@
   line-height: 1.55;
   color: var(--muted);
   margin-bottom: 16px;
+}
+
+/* Page dialogs keep the page's own line breaks and stay readable for long text. */
+.aib-dialog-message {
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 50vh;
+  overflow-y: auto;
+}
+
+.aib-dialog-message + .pk-input,
+.aib-dialog-message + input {
+  margin-bottom: 16px;
+}
+
+.aib-download-chip .aib-ctrl-label {
+  font-variant-numeric: tabular-nums;
 }
 
 .aib-confirm-actions {

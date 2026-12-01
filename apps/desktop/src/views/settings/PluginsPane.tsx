@@ -38,6 +38,7 @@ import {
 } from "../../lib/extensions";
 import { localHostIdStore } from "../../lib/fonts";
 import { setConfig, useClientConfig } from "../../lib/config";
+import { native, type CefRuntimeInstallStatus } from "../../lib/native";
 import { liveStore, settingsStore } from "../../lib/store";
 import { refreshAllThemeSources, themeStore } from "../../lib/themes";
 import { closeSettingsFrame, openAiBrowserTab } from "../../shell/shellStore";
@@ -118,6 +119,8 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   const [query, setQuery] = useState("");
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [busyPlugin, setBusyPlugin] = useState<string | null>(null);
+  const [cefStatus, setCefStatus] = useState<CefRuntimeInstallStatus | null>(null);
+  const [cefBusy, setCefBusy] = useState(false);
   const [addingHook, setAddingHook] = useState(false);
   const [hookName, setHookName] = useState("");
   const [hookDesc, setHookDesc] = useState("");
@@ -135,6 +138,36 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   useEffect(() => {
     const anyLoaded = Object.values(themeStore.get().catalogs).some((c) => c.status !== "idle");
     if (!anyLoaded) void refreshAllThemeSources();
+  }, []);
+
+  useEffect(() => {
+    if (!native.cefSupported()) return;
+    let alive = true;
+    const refresh = () => {
+      void native.cefEngineStatus().then((st) => {
+        if (alive && st) setCefStatus(st);
+      });
+    };
+    refresh();
+    const off = native.onCefProgress((ev) => {
+      if (!alive) return;
+      setCefStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              downloading: ev.downloading,
+              progress: ev.progress,
+              stage: ev.stage,
+              error: ev.error,
+            }
+          : prev,
+      );
+      if (!ev.downloading) refresh();
+    });
+    return () => {
+      alive = false;
+      off();
+    };
   }, []);
 
   const plugins = resolveAssistantPlugins(assistantSettings.plugins);
@@ -233,12 +266,49 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
       uninstallPlugin(item.id);
       if (item.id === "ai-browser") {
         await syncAiBrowserState(false);
+        if (native.cefSupported()) {
+          if (cefStatus?.source === "installed") {
+            const st = await native.cefEngineUninstall(false).catch(() => null);
+            if (st) setCefStatus(st);
+          } else if (cefStatus?.running) {
+            const st = await native.cefEngineStop().catch(() => null);
+            if (st) setCefStatus(st);
+          }
+        }
       }
       toast(`已卸载「${item.nameZh}」`);
     } catch (e) {
       toast((e as Error).message, true);
     } finally {
       setBusyPlugin(null);
+    }
+  };
+
+  const handleInstallCefRuntime = async () => {
+    setCefBusy(true);
+    try {
+      const st = await native.cefEngineInstall();
+      setCefStatus(st);
+      toast(st.running ? "CEF 158 内核已就绪" : "CEF 158 内核已安装");
+    } catch (e) {
+      toast((e as Error).message || "下载 CEF 内核失败", true);
+      const st = await native.cefEngineStatus().catch(() => null);
+      if (st) setCefStatus(st);
+    } finally {
+      setCefBusy(false);
+    }
+  };
+
+  const handleStartCefRuntime = async () => {
+    setCefBusy(true);
+    try {
+      const st = await native.cefEngineStart();
+      setCefStatus(st);
+      toast("CEF 158 内核已启动");
+    } catch (e) {
+      toast((e as Error).message || "启动 CEF 内核失败", true);
+    } finally {
+      setCefBusy(false);
     }
   };
 
@@ -410,12 +480,42 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                           {item.installed ? (
                             <PocketBadge tone="mint">{item.source === "local" ? "本地" : "已安装"}</PocketBadge>
                           ) : null}
+                          {item.id === "ai-browser" && cefStatus ? (
+                            <PocketBadge tone={cefStatus.running ? "mint" : cefStatus.installed ? "sky" : "neutral"}>
+                              {cefStatus.running
+                                ? "CEF 158 运行中"
+                                : cefStatus.installed
+                                  ? "CEF 158 就绪"
+                                  : "CEF 158"}
+                            </PocketBadge>
+                          ) : null}
                         </div>
                       </div>
                     </div>
                     <div className="ext-plugin-desc" title={item.descriptionZh}>
                       {item.descriptionZh}
                     </div>
+                    {item.id === "ai-browser" && cefStatus?.downloading ? (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            fontSize: "calc(11px * var(--ts, 1))",
+                            color: "var(--muted)",
+                          }}
+                        >
+                          <span>{cefStatus.stage || "下载 CEF 158 内核"}</span>
+                          <span className="mono">{Math.round(cefStatus.progress * 100)}%</span>
+                        </div>
+                        <div className="aib-cef-progress-bar">
+                          <div
+                            className="aib-cef-progress-fill"
+                            style={{ width: `${Math.max(4, Math.round(cefStatus.progress * 100))}%` }}
+                          />
+                        </div>
+                      </div>
+                    ) : null}
                     <div className="ext-plugin-foot">
                       {item.installed ? (
                         <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -425,6 +525,34 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                             label={item.nameZh}
                             onCheckedChange={(v) => void handleTogglePlugin(item, v)}
                           />
+                          {item.id === "ai-browser" && cefStatus?.downloading ? (
+                            <PocketButton
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => void native.cefEngineCancelInstall()}
+                            >
+                              取消下载
+                            </PocketButton>
+                          ) : item.id === "ai-browser" && cefStatus && !cefStatus.installed ? (
+                            <PocketButton
+                              size="sm"
+                              variant="soft"
+                              disabled={cefBusy}
+                              onClick={() => void handleInstallCefRuntime()}
+                            >
+                              <Download size={13} />
+                              {cefBusy ? "下载中…" : "下载内核"}
+                            </PocketButton>
+                          ) : item.id === "ai-browser" && cefStatus && !cefStatus.running ? (
+                            <PocketButton
+                              size="sm"
+                              variant="soft"
+                              disabled={cefBusy}
+                              onClick={() => void handleStartCefRuntime()}
+                            >
+                              {cefBusy ? "启动中…" : "启动内核"}
+                            </PocketButton>
+                          ) : null}
                           {item.id === "ai-browser" && item.enabled ? (
                             <PocketButton size="sm" variant="soft" onClick={handleOpenAiBrowser}>
                               打开

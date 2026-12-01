@@ -2,12 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Activity,
+  AppWindow,
   ArrowLeft,
   ArrowRight,
   Camera,
   Check,
   Columns2,
   Copy,
+  Download,
   ExternalLink,
   Gauge,
   Globe,
@@ -33,7 +35,13 @@ import type {
 import { copyToClipboard } from "../lib/bridge";
 import { createUserBrowserSpace } from "../lib/browserSpaces";
 import { useLocalHostDeviceId } from "../lib/fonts";
-import { native } from "../lib/native";
+import {
+  native,
+  type CefDownload,
+  type CefJsDialogPrompt,
+  type CefRuntimeInstallStatus,
+  type CefTabSummary,
+} from "../lib/native";
 import {
   computeContainedRect,
   portalStore,
@@ -50,6 +58,7 @@ import {
   PocketIconButton,
   PocketInput,
   PocketModal,
+  overlayStore,
   useToast,
 } from "./PocketUI";
 import { PortalRemoteStage, type StageStreamMetrics } from "./PortalRemoteStage";
@@ -57,6 +66,16 @@ import "../styles/ai-browser.css";
 
 type NetFilterTab = "all" | "xhr" | "doc";
 type NetDetailTab = "body" | "headers";
+
+/** Host part of a page origin for dialog titles (`https://a.example:8443` -> `a.example:8443`). */
+function hostOf(origin?: string): string {
+  if (!origin) return "";
+  try {
+    return new URL(origin).host || origin;
+  } catch {
+    return origin;
+  }
+}
 
 function formatBytes(n?: number): string {
   if (!n || n <= 0) return "-";
@@ -121,7 +140,23 @@ export function AiBrowserTabPane({
   const directLinkKind = liveStore.use((s) => s.directMeta[hostId]?.linkKind ?? null);
   const isLocalHost = Boolean((localHostId && hostId === localHostId) || directLinkKind === "local");
   const isRemoteHost = Boolean(localHostId && hostId !== localHostId && directLinkKind !== "local");
+  const overlays = overlayStore.use((s) => s.open);
   const viewportBackoffUntilRef = useRef(0);
+
+  // Standalone CEF 158 native engine state (Desktop local host only)
+  const [cefStatus, setCefStatus] = useState<CefRuntimeInstallStatus | null>(null);
+  const [cefTab, setCefTab] = useState<CefTabSummary | null>(null);
+  const [cefSurfaceAttached, setCefSurfaceAttached] = useState(false);
+  const [cefInstalling, setCefInstalling] = useState(false);
+  const [docHidden, setDocHidden] = useState(() => (typeof document !== "undefined" ? document.hidden : false));
+  const cefTabIdRef = useRef<string | null>(null);
+  cefTabIdRef.current = cefTab?.tabId ?? null;
+  // A page dialog (alert/confirm/prompt/leave page) waiting for the person, and the tab's downloads.
+  const [cefDialog, setCefDialog] = useState<CefJsDialogPrompt | null>(null);
+  const [cefDialogText, setCefDialogText] = useState("");
+  const cefDialogIdRef = useRef<number | null>(null);
+  const [cefDownloads, setCefDownloads] = useState<CefDownload[]>([]);
+  const [seenDownloadId, setSeenDownloadId] = useState<number | null>(null);
 
   // Immediately establish local loopback direct link so local AI Chromium streams at full 45fps without relay bottleneck.
   useEffect(() => {
@@ -129,6 +164,75 @@ export function AiBrowserTabPane({
       ensureDirectLinkNow(hostId);
     }
   }, [hostId, isDirectLink, isLocalHost]);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVis = () => setDocHidden(document.hidden);
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
+
+  // Probe & auto-start local CEF 158 engine when installed; re-attach existing tab for this spaceId.
+  useEffect(() => {
+    if (!isLocalHost || !native.cefSupported()) return;
+    let alive = true;
+    const boot = async () => {
+      let st = await native.cefEngineStatus().catch(() => null);
+      if (!alive || !st) return;
+      if (st.installed && !st.running) {
+        st = await native.cefEngineStart().catch(() => st);
+      }
+      if (!alive || !st) return;
+      setCefStatus(st);
+      if (st.running) {
+        const tabs = await native.cefTabList().catch(() => []);
+        if (!alive) return;
+        // The space's own tab; popup windows a page opened share its spaceId but are not it.
+        const own = tabs.filter((t) => !t.openerTabId);
+        const existing = own.find((t) => t.tabId === spaceId) ?? own.find((t) => t.spaceId === spaceId) ?? null;
+        if (existing) {
+          setCefTab(existing);
+          if (existing.url && existing.url !== "about:blank") {
+            setUrlDraft(existing.url);
+          }
+        }
+      }
+    };
+    void boot();
+    const offProgress = native.onCefProgress((ev) => {
+      if (!alive) return;
+      setCefStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              downloading: ev.downloading,
+              progress: ev.progress,
+              stage: ev.stage,
+              error: ev.error,
+            }
+          : prev,
+      );
+      if (!ev.downloading) {
+        void native.cefEngineStatus().then((st) => {
+          if (alive && st) setCefStatus(st);
+        });
+      }
+    });
+    return () => {
+      alive = false;
+      offProgress();
+    };
+  }, [isLocalHost, spaceId]);
+
+  // Detach native macOS NSView surface on unmount (tab stays alive in CEF for instant switch-back).
+  useEffect(() => {
+    return () => {
+      const tid = cefTabIdRef.current;
+      if (tid && native.cefSupported()) {
+        void native.cefSurfaceDetach(tid);
+      }
+    };
+  }, []);
 
   const [space, setSpace] = useState<BrowserSpaceSummary | null>(null);
   const [urlDraft, setUrlDraft] = useState("");
@@ -153,11 +257,12 @@ export function AiBrowserTabPane({
   const [selectedBody, setSelectedBody] = useState<BrowserNetworkBodyResult | null>(null);
   const [bodyLoading, setBodyLoading] = useState(false);
 
-  // Stage size measurement for accurate ghost cursor mapping & viewport syncing
+  // Stage size & window-relative rect measurement for ghost cursor, viewport sync, and native CEF NSView overlay
   const stageWrapRef = useRef<HTMLDivElement | null>(null);
   const moreBtnRef = useRef<HTMLButtonElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const [stageBox, setStageBox] = useState({ width: 960, height: 540 });
+  const [stageRect, setStageRect] = useState<{ x: number; y: number; width: number; height: number } | null>(null);
   const lastViewportRef = useRef<{ width: number; height: number; dpr: number } | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
@@ -166,16 +271,23 @@ export function AiBrowserTabPane({
     if (!el) return;
     const measure = () => {
       const r = el.getBoundingClientRect();
+      setStageRect({ x: r.left, y: r.top, width: r.width, height: r.height });
       if (r.width > 0 && r.height > 0) {
         setStageBox({ width: r.width, height: r.height });
       }
     };
     measure();
-    if (typeof ResizeObserver === "undefined") return;
+    window.addEventListener("resize", measure);
+    if (typeof ResizeObserver === "undefined") {
+      return () => window.removeEventListener("resize", measure);
+    }
     const ro = new ResizeObserver(measure);
     ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [netOpen]);
 
   // Dismiss "⋯" popover on outside click, Escape, window resize, or global popover-close signal
   useEffect(() => {
@@ -240,13 +352,16 @@ export function AiBrowserTabPane({
     refreshStatus,
   ]);
 
-  const hasLiveSession = Boolean(space?.pages.length || portalItem);
+  const cefReady = Boolean(isLocalHost && native.cefSupported() && cefStatus?.installed && cefStatus?.running);
+  const cefNativeActive = Boolean(cefReady && cefStatus?.nativeSurfaceSupported && cefTab && !cefTab.windowed);
+  const hasLiveSession = Boolean(cefTab || space?.pages.length || portalItem);
   const hasLiveSessionRef = useRef(hasLiveSession);
   hasLiveSessionRef.current = hasLiveSession;
 
-  // Subscribe live CDP frames — never depends on stageBox.width to avoid re-subscribe churn during split drags.
+  // Subscribe live CDP frames — skipped when local native CEF 158 SHM surface is presenting directly.
   // Local loopback uses 45fps for near-native smoothness; remote P2P uses 24fps; remote relay caps at 10fps.
   useEffect(() => {
+    if (cefTab) return;
     if (!portalItem && !space?.pages.length) return;
     const opts = isLocalHost
       ? { fps: 45, maxWidth: 1440, quality: 75, showCursor: true }
@@ -254,7 +369,7 @@ export function AiBrowserTabPane({
         ? { fps: 24, maxWidth: 1600, quality: 68, showCursor: true }
         : { fps: 10, maxWidth: 1280, quality: 55, showCursor: true };
     return subscribePortalFrames(hostId, resolvedPortalId, opts);
-  }, [hostId, isDirectLink, isLocalHost, portalItem?.id, resolvedPortalId, space?.pages.length]);
+  }, [cefTab, hostId, isDirectLink, isLocalHost, portalItem?.id, resolvedPortalId, space?.pages.length]);
 
   const syncViewportToHost = useCallback(
     (vp: { width: number; height: number; dpr: number }) => {
@@ -304,7 +419,7 @@ export function AiBrowserTabPane({
     return space.pages.find((p) => p.active) ?? space.pages[0] ?? null;
   }, [space]);
 
-  const currentUrl = portalItem?.url || activePage?.url || "";
+  const currentUrl = cefTab?.url || portalItem?.url || activePage?.url || "";
   const currentUrlHost = useMemo(() => {
     if (!currentUrl || currentUrl === "about:blank") return undefined;
     try {
@@ -426,6 +541,249 @@ export function AiBrowserTabPane({
     [hostId, refreshStatus, spaceId, toast],
   );
 
+  // Attach native macOS Retina 2x CEF surface when tab has SHM path and stage rect is known.
+  useEffect(() => {
+    if (!cefReady || !cefStatus?.nativeSurfaceSupported || !cefTab || cefTab.windowed || !cefTab.shmPath) {
+      setCefSurfaceAttached(false);
+      return;
+    }
+    if (!stageRect || stageRect.width < 20 || stageRect.height < 20) return;
+    let alive = true;
+    void native
+      .cefSurfaceAttach(cefTab.tabId, cefTab.shmPath, stageRect)
+      .then((ok) => {
+        if (alive) setCefSurfaceAttached(ok);
+      })
+      .catch(() => {
+        if (alive) setCefSurfaceAttached(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [cefReady, cefStatus?.nativeSurfaceSupported, cefTab?.tabId, cefTab?.shmPath, cefTab?.windowed, Boolean(stageRect && stageRect.width >= 20)]);
+
+  // Page dialogs show only while this pane is on screen; unseen ones are cancelled by the engine.
+  const cefOnScreen = Boolean(cefNativeActive && !docHidden && stageRect && stageRect.width >= 20 && stageRect.height >= 20);
+  const cefDialogOpen = Boolean(cefDialog && cefOnScreen);
+
+  // Keep native CEF NSView strictly hidden whenever any modal/popover/menu is open or tab is hidden.
+  const cefSurfaceVisible = Boolean(
+    cefNativeActive &&
+      cefSurfaceAttached &&
+      !cefDialogOpen &&
+      overlays === 0 &&
+      !morePos &&
+      !finishConfirmOpen &&
+      !docHidden &&
+      stageRect &&
+      stageRect.width >= 20 &&
+      stageRect.height >= 20,
+  );
+
+  useEffect(() => {
+    if (!cefTab || !cefSurfaceAttached) return;
+    void native.cefSurfaceSetVisible(cefTab.tabId, cefSurfaceVisible);
+  }, [cefSurfaceAttached, cefSurfaceVisible, cefTab?.tabId]);
+
+  // Sync NSView frame immediately and debounce CEF off-screen browser resize.
+  useEffect(() => {
+    if (!cefTab || !cefSurfaceVisible || !stageRect) return;
+    void native.cefSurfaceSetBounds(cefTab.tabId, stageRect);
+    const w = Math.max(240, Math.round(stageRect.width));
+    const h = Math.max(180, Math.round(stageRect.height));
+    const dpr = typeof window !== "undefined" ? Math.max(1, window.devicePixelRatio || 2) : 2;
+    const t = setTimeout(() => {
+      void native
+        .cefTabResize(cefTab.tabId, w, h, dpr)
+        .then((next) => setCefTab(next))
+        .catch(() => {});
+    }, 90);
+    return () => clearTimeout(t);
+  }, [cefSurfaceVisible, cefTab?.tabId, stageRect?.x, stageRect?.y, stageRect?.width, stageRect?.height]);
+
+  // Lightweight loopback status sync while CEF tab is active (keeps URL, title, back/forward fresh).
+  useEffect(() => {
+    if (!cefTab) return;
+    let alive = true;
+    const poll = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void native
+        .cefTabList()
+        .then((list) => {
+          if (!alive) return;
+          const match = list.find((t) => t.tabId === cefTab.tabId) ?? null;
+          if (match) {
+            setCefTab(match);
+          } else {
+            setCefTab(null);
+            setCefSurfaceAttached(false);
+          }
+        })
+        .catch(() => {});
+    };
+    const timer = setInterval(poll, 1200);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [cefTab?.tabId]);
+
+  // Follow the tab's page dialogs and downloads (pushed by the desktop host from the engine).
+  useEffect(() => {
+    const tabId = cefTab?.tabId;
+    if (!tabId || !native.cefSupported()) {
+      cefDialogIdRef.current = null;
+      setCefDialog(null);
+      setCefDownloads([]);
+      return;
+    }
+    let alive = true;
+    const applyDialog = (p: CefJsDialogPrompt | null) => {
+      if ((p?.id ?? null) === cefDialogIdRef.current) return;
+      cefDialogIdRef.current = p?.id ?? null;
+      setCefDialog(p);
+      if (p) setCefDialogText(p.defaultText ?? "");
+    };
+    const mine = (list: CefDownload[] | null | undefined) => (list ?? []).filter((d) => d.tabId === tabId);
+    void native.cefTabUi(tabId).then((st) => {
+      if (!alive || !st) return;
+      setCefDownloads(mine(st.downloads));
+      applyDialog(st.prompt?.kind === "jsDialog" ? (st.prompt as unknown as CefJsDialogPrompt) : null);
+    });
+    const offDialog = native.onCefDialog((ev) => {
+      if (alive && ev.tabId === tabId) applyDialog(ev.prompt);
+    });
+    const offDownloads = native.onCefDownloads((ev) => {
+      if (alive && ev.tabId === tabId) setCefDownloads(mine(ev.downloads));
+    });
+    return () => {
+      alive = false;
+      offDialog();
+      offDownloads();
+    };
+  }, [cefTab?.tabId]);
+
+  // Claim a dialog once it is on screen so the engine keeps it open until answered.
+  useEffect(() => {
+    if (cefDialogOpen && cefDialog && cefTab) void native.cefTabUi(cefTab.tabId, true);
+  }, [cefDialogOpen, cefDialog?.id, cefTab?.tabId]);
+
+  const answerCefDialog = useCallback(
+    (accept: boolean) => {
+      if (!cefDialog || !cefTab) return;
+      const body = {
+        id: cefDialog.id,
+        accept,
+        text: cefDialog.dialogType === "prompt" && accept ? cefDialogText : undefined,
+      };
+      cefDialogIdRef.current = null;
+      setCefDialog(null);
+      void native.cefTabUiResolve(cefTab.tabId, body).catch(() => {});
+    },
+    [cefDialog, cefDialogText, cefTab],
+  );
+
+  const latestDownload = cefDownloads.length ? cefDownloads[cefDownloads.length - 1] : null;
+  const showDownloadChip = Boolean(latestDownload && latestDownload.id !== seenDownloadId);
+
+  const openOrNavigateCef = useCallback(
+    async (targetUrl: string) => {
+      setBusyOp("navigate");
+      try {
+        if (cefTab) {
+          const next = await native.cefTabNavigate(cefTab.tabId, { url: targetUrl });
+          setCefTab(next);
+          return;
+        }
+        const r = stageWrapRef.current?.getBoundingClientRect();
+        const w = Math.max(320, Math.round(r?.width || stageBox.width || 1100));
+        const h = Math.max(240, Math.round(r?.height || stageBox.height || 700));
+        const dpr = typeof window !== "undefined" ? Math.max(1, window.devicePixelRatio || 2) : 2;
+        const created = await native.cefTabCreate({
+          tabId: spaceId,
+          spaceId,
+          url: targetUrl,
+          width: w,
+          height: h,
+          dpr,
+          ephemeral: Boolean(space?.profileId?.startsWith("ephemeral")),
+        });
+        setCefTab(created);
+        if (created.shmPath && r && r.width >= 20 && r.height >= 20 && cefStatus?.nativeSurfaceSupported) {
+          const ok = await native.cefSurfaceAttach(created.tabId, created.shmPath, {
+            x: r.left,
+            y: r.top,
+            width: r.width,
+            height: r.height,
+          });
+          setCefSurfaceAttached(ok);
+        }
+      } catch (err) {
+        toast((err as Error)?.message || "CEF 打开页面失败", true);
+      } finally {
+        setBusyOp(null);
+      }
+    },
+    [cefStatus?.nativeSurfaceSupported, cefTab, space?.profileId, space?.profileLabel, spaceId, stageBox.height, stageBox.width, toast],
+  );
+
+  const handleCefNav = useCallback(
+    async (opLabel: string, op: { back?: boolean; forward?: boolean; reload?: boolean }) => {
+      if (!cefTab) return;
+      setBusyOp(opLabel);
+      try {
+        const next = await native.cefTabNavigate(cefTab.tabId, op);
+        setCefTab(next);
+      } catch (err) {
+        toast((err as Error)?.message || "浏览器操作失败", true);
+      } finally {
+        setBusyOp(null);
+      }
+    },
+    [cefTab, toast],
+  );
+
+  const handleCefPopout = useCallback(async () => {
+    if (!cefReady) return;
+    setBusyOp("popout");
+    try {
+      if (cefTab) {
+        await native.cefSurfaceDetach(cefTab.tabId).catch(() => {});
+        setCefSurfaceAttached(false);
+        const popped = await native.cefTabPopout(cefTab.tabId);
+        setCefTab(popped);
+        toast("已在独立 Chromium 窗口打开");
+        return;
+      }
+      const target = currentUrl && currentUrl !== "about:blank" ? currentUrl : "https://www.bing.com";
+      const created = await native.cefTabCreate({
+        tabId: spaceId,
+        spaceId,
+        url: target,
+        windowed: true,
+      });
+      setCefTab(created);
+      toast("已在独立 Chromium 窗口打开");
+    } catch (err) {
+      toast((err as Error)?.message || "打开独立窗口失败", true);
+    } finally {
+      setBusyOp(null);
+    }
+  }, [cefReady, cefTab, currentUrl, spaceId, toast]);
+
+  const handleInstallCefInline = useCallback(async () => {
+    setCefInstalling(true);
+    try {
+      const st = await native.cefEngineInstall();
+      setCefStatus(st);
+      toast(st.running ? "CEF 158 内核已就绪" : "CEF 158 内核已安装");
+    } catch (err) {
+      toast((err as Error)?.message || "下载 CEF 158 内核失败", true);
+    } finally {
+      setCefInstalling(false);
+    }
+  }, [toast]);
+
   const handleNavigateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     let target = urlDraft.trim();
@@ -437,6 +795,10 @@ export function AiBrowserTabPane({
           : `https://www.bing.com/search?q=${encodeURIComponent(target)}`;
     }
     setUrlFocused(false);
+    if (cefReady && cefStatus?.nativeSurfaceSupported && (cefTab || (!isAiAssociated && !portalItem))) {
+      await openOrNavigateCef(target);
+      return;
+    }
     const hasPages = Boolean(space?.pages.length);
     await runAct("navigate", {
       op: hasPages ? "navigate" : "open",
@@ -604,8 +966,14 @@ export function AiBrowserTabPane({
             className="aib-icon-btn"
             tooltip="后退"
             aria-label="后退"
-            disabled={busyOp !== null || !hasLiveSession}
-            onClick={() => void runAct("back", { op: "back", page: activePage?.label })}
+            disabled={busyOp !== null || !hasLiveSession || (cefTab !== null && !cefTab.canGoBack)}
+            onClick={() => {
+              if (cefTab) {
+                void handleCefNav("back", { back: true });
+              } else {
+                void runAct("back", { op: "back", page: activePage?.label });
+              }
+            }}
           >
             <ArrowLeft size={14} />
           </PocketIconButton>
@@ -614,8 +982,14 @@ export function AiBrowserTabPane({
             className="aib-icon-btn"
             tooltip="前进"
             aria-label="前进"
-            disabled={busyOp !== null || !hasLiveSession}
-            onClick={() => void runAct("forward", { op: "forward", page: activePage?.label })}
+            disabled={busyOp !== null || !hasLiveSession || (cefTab !== null && !cefTab.canGoForward)}
+            onClick={() => {
+              if (cefTab) {
+                void handleCefNav("forward", { forward: true });
+              } else {
+                void runAct("forward", { op: "forward", page: activePage?.label });
+              }
+            }}
           >
             <ArrowRight size={14} />
           </PocketIconButton>
@@ -625,9 +999,15 @@ export function AiBrowserTabPane({
             tooltip="刷新页面"
             aria-label="刷新页面"
             disabled={busyOp !== null || !hasLiveSession}
-            onClick={() => void runAct("reload", { op: "reload", page: activePage?.label })}
+            onClick={() => {
+              if (cefTab) {
+                void handleCefNav("reload", { reload: true });
+              } else {
+                void runAct("reload", { op: "reload", page: activePage?.label });
+              }
+            }}
           >
-            <RotateCw size={13.5} className={busyOp === "reload" ? "pk-spin" : undefined} />
+            <RotateCw size={13.5} className={busyOp === "reload" || cefTab?.loading ? "pk-spin" : undefined} />
           </PocketIconButton>
         </div>
 
@@ -659,6 +1039,10 @@ export function AiBrowserTabPane({
                 <Shield size={11} />
                 <span className="aib-ephemeral-text">临时隔离</span>
               </span>
+            ) : cefTab || (cefReady && cefStatus?.nativeSurfaceSupported && !isAiAssociated && !portalItem) ? (
+              <span className="aib-engine-pill is-cef mono" title="原生 CEF 158 Chromium 内核 · 零拷贝 Retina 渲染">
+                CEF 158
+              </span>
             ) : isRemoteHost ? (
               <span
                 className="aib-engine-pill is-remote mono"
@@ -671,7 +1055,7 @@ export function AiBrowserTabPane({
                 AI 引擎
               </span>
             )}
-            {showStreamStats && streamMetrics.fps > 0 ? (
+            {showStreamStats && streamMetrics.fps > 0 && !cefNativeActive ? (
               <span className="aib-fps-pill mono" title={`画面传输速率：${streamMetrics.fps} fps · ${streamMetrics.kbps} KB/s`}>
                 {streamMetrics.fps} fps
               </span>
@@ -680,6 +1064,29 @@ export function AiBrowserTabPane({
         </form>
 
         <div className="aib-end-group">
+          {showDownloadChip && latestDownload ? (
+            <PocketButton
+              size="sm"
+              variant="soft"
+              className="aib-ctrl-btn aib-download-chip"
+              title={`${latestDownload.name}\n${latestDownload.path}`}
+              onClick={() => {
+                setSeenDownloadId(latestDownload.id);
+                if (latestDownload.path) void native.localRevealInFolder({ path: latestDownload.path }).catch(() => {});
+              }}
+            >
+              <Download size={13} />
+              <span className="aib-ctrl-label">
+                {latestDownload.state === "progress"
+                  ? latestDownload.percent >= 0
+                    ? `${latestDownload.percent}%`
+                    : "下载中"
+                  : latestDownload.state === "complete"
+                    ? "已下载"
+                    : "下载失败"}
+              </span>
+            </PocketButton>
+          ) : null}
           {hasLiveSession && ownership === "agentWorking" ? (
             <PocketButton
               size="sm"
@@ -706,6 +1113,19 @@ export function AiBrowserTabPane({
             </PocketButton>
           ) : null}
 
+          {cefReady && !cefTab?.windowed ? (
+            <PocketIconButton
+              size="sm"
+              className="aib-icon-btn"
+              tooltip="独立 Chromium 窗口"
+              aria-label="独立 Chromium 窗口"
+              disabled={busyOp !== null}
+              onClick={() => void handleCefPopout()}
+            >
+              <AppWindow size={14} />
+            </PocketIconButton>
+          ) : null}
+
           {isLocalHost && native.cookieImportSupported() ? (
             <CookieImportButton
               compact
@@ -713,8 +1133,13 @@ export function AiBrowserTabPane({
               cdpTarget={{
                 hostId,
                 spaceId,
+                useCefDirect: Boolean(cefTab),
                 onImported: () => {
-                  void refreshStatus();
+                  if (cefTab) {
+                    void handleCefNav("reload", { reload: true });
+                  } else {
+                    void refreshStatus();
+                  }
                 },
               }}
             />
@@ -831,7 +1256,56 @@ export function AiBrowserTabPane({
       {/* Main Stage + Optional Network Inspector */}
       <div className="aib-body">
         <div className="aib-stage-wrap" ref={stageWrapRef}>
-          {hasLiveSession ? (
+          {cefTab?.windowed ? (
+            <div className="aib-empty">
+              <div className="aib-empty-card">
+                <div className="aib-empty-head">
+                  <span className="aib-empty-icon">
+                    <AppWindow size={18} />
+                  </span>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 700, fontSize: "calc(14px * var(--ts, 1))" }}>
+                      独立 Chromium 窗口运行中
+                    </div>
+                    <div className="mono truncate" style={{ fontSize: "calc(12px * var(--ts, 1))", color: "var(--muted)", marginTop: 2 }}>
+                      {cefTab.url || "about:blank"}
+                    </div>
+                  </div>
+                </div>
+                <div className="aib-empty-presets">
+                  <PocketButton
+                    size="sm"
+                    variant="ghost"
+                    onClick={async () => {
+                      await native.cefTabClose(cefTab.tabId).catch(() => {});
+                      setCefTab(null);
+                    }}
+                  >
+                    关闭独立窗口
+                  </PocketButton>
+                </div>
+              </div>
+            </div>
+          ) : cefNativeActive ? (
+            <div
+              className="aib-empty"
+              aria-label="CEF 158 原生渲染视口"
+              data-testid="ai-browser-cef-stage"
+            >
+              {!cefSurfaceAttached ? (
+                <div className="aib-empty-card">
+                  <div className="aib-empty-head">
+                    <span className="aib-empty-icon">
+                      <Globe size={18} />
+                    </span>
+                    <div style={{ fontWeight: 700, fontSize: "calc(13.5px * var(--ts, 1))" }}>
+                      正在连接 CEF 158 渲染画面…
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : hasLiveSession ? (
             <>
               <PortalRemoteStage
                 item={syntheticItem}
@@ -920,18 +1394,22 @@ export function AiBrowserTabPane({
                 </div>
                 <div className="aib-empty-presets">
                   {[
+                    { label: "Bing", url: "https://www.bing.com" },
                     { label: "B 站", url: "https://www.bilibili.com" },
                     { label: "GitHub", url: "https://github.com" },
-                    { label: "Example", url: "https://example.com" },
                   ].map((p) => (
                     <PocketButton
                       key={p.url}
                       size="sm"
                       variant="soft"
                       disabled={busyOp !== null}
-                      onClick={() =>
-                        void runAct("open", { op: "open", url: p.url, page: "p1", label: `打开 ${p.label}` })
-                      }
+                      onClick={() => {
+                        if (cefReady && cefStatus?.nativeSurfaceSupported) {
+                          void openOrNavigateCef(p.url);
+                        } else {
+                          void runAct("open", { op: "open", url: p.url, page: "p1", label: `打开 ${p.label}` });
+                        }
+                      }}
                     >
                       <Globe size={12} />
                       <span>{p.label}</span>
@@ -1234,6 +1712,41 @@ export function AiBrowserTabPane({
                   <span className="aib-menu-label">与 Agent 分屏对照</span>
                 </button>
               ) : null}
+              {cefReady ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="aib-menu-item"
+                  disabled={busyOp !== null}
+                  onClick={() => {
+                    setMorePos(null);
+                    void handleCefPopout();
+                  }}
+                >
+                  <span className="aib-menu-icon is-window">
+                    <AppWindow size={13} />
+                  </span>
+                  <span className="aib-menu-label">独立 Chromium 窗口</span>
+                </button>
+              ) : isLocalHost && native.cefSupported() && cefStatus && !cefStatus.installed ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="aib-menu-item"
+                  disabled={cefInstalling || cefStatus.downloading}
+                  onClick={() => {
+                    setMorePos(null);
+                    void handleInstallCefInline();
+                  }}
+                >
+                  <span className="aib-menu-icon is-window">
+                    <Download size={13} />
+                  </span>
+                  <span className="aib-menu-label">
+                    {cefInstalling || cefStatus.downloading ? "正在下载 CEF 158 内核…" : "下载 CEF 158 原生内核"}
+                  </span>
+                </button>
+              ) : null}
               {isLocalHost && native.browserSupported() ? (
                 <button
                   type="button"
@@ -1336,6 +1849,49 @@ export function AiBrowserTabPane({
           )
         : null}
 
+      {/* A dialog the page opened (alert / confirm / prompt / leave page) */}
+      <PocketModal
+        open={cefDialogOpen}
+        onOpenChange={(next) => {
+          if (!next) answerCefDialog(false);
+        }}
+        title={
+          cefDialog?.dialogType === "beforeunload"
+            ? cefDialog.isReload
+              ? "重新加载此网站？"
+              : "离开此网站？"
+            : `${hostOf(cefDialog?.origin) || "网页"} 显示`
+        }
+        width={440}
+      >
+        <div className="aib-confirm-body aib-dialog-message">
+          {cefDialog?.dialogType === "beforeunload"
+            ? cefDialog.message || "系统可能不会保存你所做的更改。"
+            : cefDialog?.message}
+        </div>
+        {cefDialog?.dialogType === "prompt" ? (
+          <PocketInput
+            autoFocus
+            value={cefDialogText}
+            aria-label="网页输入"
+            onChange={(e) => setCefDialogText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") answerCefDialog(true);
+            }}
+          />
+        ) : null}
+        <div className="aib-confirm-actions">
+          {cefDialog?.dialogType === "alert" ? null : (
+            <PocketButton variant="ghost" onClick={() => answerCefDialog(false)}>
+              取消
+            </PocketButton>
+          )}
+          <PocketButton variant="primary" onClick={() => answerCefDialog(true)}>
+            {cefDialog?.dialogType === "beforeunload" ? (cefDialog.isReload ? "重新加载" : "离开") : "确定"}
+          </PocketButton>
+        </div>
+      </PocketModal>
+
       {/* Confirmation modal for deleting the browser space */}
       <PocketModal
         open={finishConfirmOpen}
@@ -1360,9 +1916,14 @@ export function AiBrowserTabPane({
             variant="danger"
             disabled={busyOp === "finish"}
             onClick={async () => {
+              if (cefTab) {
+                await native.cefTabClose(cefTab.tabId).catch(() => {});
+                setCefTab(null);
+                setCefSurfaceAttached(false);
+              }
               const res = await runAct("finish", { op: "finish", keep: [] }, "已删除浏览器空间");
               setFinishConfirmOpen(false);
-              if (res?.ok) onClosedSpace?.();
+              if (res?.ok || cefTab) onClosedSpace?.();
             }}
           >
             <Trash2 size={13} />

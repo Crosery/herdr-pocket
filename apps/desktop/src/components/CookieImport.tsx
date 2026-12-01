@@ -9,6 +9,8 @@ import { rpcCall } from "../lib/relay";
 export interface CookieCdpTarget {
   hostId: string;
   spaceId: string;
+  /** Inject directly into standalone CEF 158 CookieManager without requiring hostd bridge. */
+  useCefDirect?: boolean;
   onImported?: (count: number, sourceLabel: string) => void;
 }
 
@@ -132,6 +134,17 @@ export function CookieImportDialog({
   ): Promise<CookieImportResult> => {
     if (!cdpTarget) {
       return native.importCookies({ sourceId: s.id, domains: targetDomains, includeSession: withSession });
+    }
+    if (cdpTarget.useCefDirect) {
+      const res = await native.importCookiesToCef({
+        sourceId: s.id,
+        domains: targetDomains,
+        includeSession: withSession,
+      });
+      if (res.imported > 0) {
+        cdpTarget.onImported?.(res.imported, s.label);
+      }
+      return res;
     }
     const res = await native.injectCookiesToLocalCdpSpace({
       sourceId: s.id,
