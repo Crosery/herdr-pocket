@@ -49,6 +49,7 @@
     "ios": "expo run:ios",
     "android": "expo start --android",
     "typecheck": "tsc --noEmit",
+    "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test \"test/*.test.ts\"",
     "doctor": "expo-doctor",
     "lint": "expo lint"
   },

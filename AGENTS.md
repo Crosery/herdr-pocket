@@ -16,6 +16,8 @@ The repository contains the shared wire contract, the relay, the computer host d
 - `apps/harmony`: HarmonyOS NEXT Stage-Model ArkTS shell wrapping `apps/desktop` (`pnpm build:harmony`).
 - `deploy`: systemd, Caddy, launchd, and environment examples. Never put real tokens in these files.
 - `docs/design`, `docs/brand`, `apps/mobile/docs`: design source (`docs/design/ui-component-rules.md` defines the mandatory UI primitive & visual guardrails), brand assets, and emulator/phone evidence.
+- `tests/`: repository-level cross-package verification suites (`contracts/`, `e2e/`, `golden/`, `simulation/`, `guardrails/`, and `bugs/` for executable repro ledgers of known unfixed bugs). Package-local hermetic unit tests remain in each package's `test/` directory.
+- `scripts/verify/`: unified local and CI verification entry points (`fast.mjs`, `pr.mjs`, `test-guard.mjs`, `hygiene.mjs`, `nightly.mjs`). See `docs/testing-and-verification.md` for the layered verification model and boundaries.
 
 ## Commands
 
@@ -26,6 +28,16 @@ pnpm install
 pnpm typecheck
 pnpm --filter @herdr-pocket/relay test
 pnpm --filter @herdr-pocket/hostd test
+```
+
+Unified verification gates (`verify:fast` runs L1+L2 across workspace, desktop, mobile, and Rust; `verify:pr` adds `tests/` contracts, guardrails, `test-guard`, and hygiene — see `docs/testing-and-verification.md`):
+
+```sh
+pnpm verify:fast
+pnpm verify:pr
+pnpm verify:guard
+pnpm verify:hygiene
+pnpm verify:nightly
 ```
 
 For the Android app:
@@ -53,6 +65,7 @@ The host daemon reads local agents and publishes snapshots; terminal and convers
 - Before adding or editing UI views, form controls, dropdowns, modals, toolbars, or popups in `apps/desktop` or `apps/mobile`, read and follow `docs/design/ui-component-rules.md`: use Pocket primitives (`PocketSelect`, `PocketCheckbox`, `PocketSwitch`, `PocketModal`) — never native OS `<select>`, `<input type="checkbox">`, or `window.confirm` — and classify menu/command icons by function.
 - Preserve uncommitted work; do not reset, clean, stash, or commit unless explicitly requested.
 - Do not send text or keys to real agents during tests.
+- Do not modify or delete existing protected test files (`tests/**`, `packages/*/test/**`, `apps/*/test/**`, `apps/desktop/src-tauri/tests/**`) without explicit authorization. Adding new test files for TDD or regression coverage is allowed by default; intentional edits to existing tests are checked by `pnpm verify:guard` and require `ALLOW_TEST_EDIT=1` locally (or the `allow-test-edit` PR label in CI).
 - This repository is meant to be published: no real domains, IPs, machine names, project names, ids or tokens in tracked files; use placeholders such as `pocket.example.com`. The project's own public addresses are the exception: the GitHub repo (`RELEASE_REPO` in the protocol), its container image and the Android package id stay real, since in-app updates and installs depend on them.
 - The project is AGPL-3.0-only (`LICENSE`; the section 7 permission for GSAP and Remotion is in the README). New dependencies of the relay, hostd and app must be AGPL-compatible (MIT, BSD, ISC, Apache-2.0, MPL-2.0, LGPL/GPL-3.0); ask the maintainer before adding anything else.
 - For cross-process changes, update protocol types, relay forwarding, host handler, mobile client, mock mode, and focused tests together.

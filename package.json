@@ -8,7 +8,12 @@
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
     "relay": "pnpm --filter @herdr-pocket/relay start",
-    "hostd": "pnpm --filter @herdr-pocket/hostd start"
+    "hostd": "pnpm --filter @herdr-pocket/hostd start",
+    "verify:fast": "node scripts/verify/fast.mjs",
+    "verify:pr": "node scripts/verify/pr.mjs",
+    "verify:guard": "node scripts/verify/test-guard.mjs",
+    "verify:hygiene": "node scripts/verify/hygiene.mjs",
+    "verify:nightly": "node scripts/verify/nightly.mjs"
   },
   "engines": { "node": ">=22.18" }
 }
