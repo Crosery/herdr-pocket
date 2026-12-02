@@ -131,6 +131,46 @@
   min-width: 0;
 }
 
+.assistant-pane-root .bubble-row.is-card {
+  align-items: stretch;
+  width: 100%;
+}
+
+.assistant-pane-root .bubble-row.is-card > .pk-card {
+  width: 100%;
+}
+
+.assistant-card-cta {
+  position: static;
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--line-pink);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-radius: 10px;
+  padding: 5px 10px;
+  font-family: inherit;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 700;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.assistant-card-cta:hover {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 16%, var(--accent-soft));
+}
+
+.assistant-card-cta:focus-visible {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: var(--ring-focus);
+}
+
 @container assistant-pane (max-width: 360px) {
   .assistant-pane-root .chat-scroll {
     padding: 10px 12px;
@@ -139,6 +179,10 @@
 
   .assistant-pane-root .bubble-row {
     max-width: 92%;
+  }
+
+  .assistant-pane-root .bubble-row.is-card {
+    max-width: 100%;
   }
 
   .assistant-pane-root .composer-card {

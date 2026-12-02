@@ -88,6 +88,10 @@ a {
   gap: 12px;
 }
 
+.between.wrap {
+  flex-wrap: wrap;
+}
+
 .stack {
   display: flex;
   flex-direction: column;
@@ -830,6 +834,7 @@ a {
   height: 7px;
   border-radius: 50%;
   background: currentColor;
+  flex-shrink: 0;
 }
 
 .status-dot.breathe {
@@ -4664,7 +4669,7 @@ html[data-app-focused="false"] .update-toast-card,
   white-space: nowrap;
 }
 
-.term-key.accent:last-child {
+.term-keybar .term-key.accent:last-child {
   position: sticky;
   right: 0;
   box-shadow: -8px 0 10px -4px var(--surface);

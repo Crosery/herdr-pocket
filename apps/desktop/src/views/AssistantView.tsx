@@ -430,7 +430,7 @@ function AssistantBubble({
               ) : null}
             </div>
             {a.agent ? (
-              <button className="term-key accent" style={{ alignSelf: "flex-start", display: "inline-flex", alignItems: "center", gap: 4 }} onClick={() => onOpenAgent(a.agent!)}>
+              <button type="button" className="assistant-card-cta" onClick={() => onOpenAgent(a.agent!)}>
                 <span>查看目标 Agent</span>
                 <ChevronRight size={13} />
               </button>
@@ -458,7 +458,7 @@ function AssistantBubble({
             <div>{n.body}</div>
             {n.details ? <RichMarkdown text={n.details} /> : null}
             {n.agent ? (
-              <button className="term-key accent" style={{ alignSelf: "flex-start" }} onClick={() => onOpenAgent(n.agent!)}>
+              <button type="button" className="assistant-card-cta" onClick={() => onOpenAgent(n.agent!)}>
                 打开相关 Agent →
               </button>
             ) : null}
