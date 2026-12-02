@@ -773,7 +773,7 @@ export function hasMeaningfulGesture(gesture: MarkupGesture | null): boolean {
 function isFiniteDragShape(shape: MarkupDragShape): boolean {
   if (!Number.isFinite(shape.width) || shape.width <= 0) return false;
   if (shape.kind === "pen" || shape.kind === "highlight") {
-    return Array.isArray(shape.points) && shape.points.length > 0 && shape.points.every(isFinitePoint);
+    return Array.isArray(shape.points) && shape.points.every(isFinitePoint);
   }
   return isFinitePoint(shape.from) && isFinitePoint(shape.to);
 }
