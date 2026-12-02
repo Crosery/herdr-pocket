@@ -51,6 +51,7 @@ import {
   useMobileQueue,
 } from "../lib/chatQueue";
 import { onQueueEvent, sendOut } from "../lib/outbox";
+import { DIRECT_TYPING_RETRY_MS, resolveDirectTypingFlushError } from "../lib/directTyping";
 import { chunks, typingDiff } from "../lib/typing";
 import { useLive, usePending, useSettings } from "../lib/store";
 import { normalizeTermKeyLayout, TERM_KEYS, visibleTermKeys } from "../lib/termkeys";
@@ -1089,21 +1090,21 @@ function useDirectTyping(agent: Agent, onError: (message: string, unsupported: b
         }
       } catch (e) {
         const err = e as RelayError;
-        const terminalFailure = err.code === "unsupported" || err.code === "not_found" || err.code === "forbidden";
-        if (terminalFailure) {
-          o.queue = "";
-        } else if (!err.uncertain) {
-          const unsent = pieces.slice(sent).join("");
-          if (unsent) o.queue = unsent + o.queue;
-          if (!retryTimer.current && o.queue) {
-            retryTimer.current = setTimeout(() => {
-              retryTimer.current = null;
-              void flush();
-            }, 1200);
-          }
+        const resolved = resolveDirectTypingFlushError({
+          pieces,
+          sentCount: sent,
+          pendingQueue: o.queue,
+          error: err,
+        });
+        o.queue = resolved.nextQueue;
+        if (resolved.shouldRetry && !retryTimer.current) {
+          retryTimer.current = setTimeout(() => {
+            retryTimer.current = null;
+            void flush();
+          }, DIRECT_TYPING_RETRY_MS);
         }
-        onError(err.message || "终端输入发送失败", err.code === "unsupported");
-        if (err.code === "unsupported") box.current?.blur();
+        onError(resolved.message, resolved.unsupported);
+        if (resolved.blurInput) box.current?.blur();
         break;
       }
     }

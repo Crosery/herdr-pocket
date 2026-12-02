@@ -1025,6 +1025,20 @@ export class WebRtcDirectServer {
 
     try {
       await pc.setRemoteDescription({ type: "offer", sdp: params.sdp });
+      // werift's ICE Connection falls back to `["stun.l.google.com", 19302]` whenever `iceServers`
+      // has no `stun:` entry (including explicit `iceServers: []`). Clear it before gathering so
+      // host-only / non-STUN peers never leak overseas Google STUN traffic or stall ICE gathering.
+      if (!iceServers.some((s) => s.urls.includes("stun:"))) {
+        const pcInternal = pc as unknown as {
+          iceTransports?: Array<{ connection?: { stunServer?: unknown } }>;
+          sctpTransport?: { dtlsTransport?: { iceTransport?: { connection?: { stunServer?: unknown } } } };
+        };
+        for (const tr of pcInternal.iceTransports ?? []) {
+          if (tr?.connection) tr.connection.stunServer = undefined;
+        }
+        const sctpIce = pcInternal.sctpTransport?.dtlsTransport?.iceTransport?.connection;
+        if (sctpIce) sctpIce.stunServer = undefined;
+      }
       const answer = await pc.createAnswer();
       const setLocalPromise = pc.setLocalDescription(answer);
 
