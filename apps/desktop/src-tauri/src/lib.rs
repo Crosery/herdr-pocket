@@ -559,6 +559,22 @@ fn on_setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     browser_ai::init(&handle);
     notifications::init(&handle);
     mainwin::init(&handle);
+    #[cfg(all(target_os = "macos", not(debug_assertions)))]
+    if let Some(main_w) = app.get_webview_window("main") {
+        // `devtools` Cargo feature is enabled so browser child panels can open Web Inspector
+        // in release builds; keep the main app window non-inspectable in release.
+        let _ = main_w.with_webview(|platform| {
+            use objc2::runtime::AnyObject;
+            use objc2_foundation::{NSNumber, NSString};
+            let wk = unsafe { &*(platform.inner() as *const objc2_web_kit::WKWebView) };
+            let prefs = unsafe { wk.configuration().preferences() };
+            let key = NSString::from_str("developerExtrasEnabled");
+            let val = NSNumber::new_bool(false);
+            let _: () = unsafe {
+                objc2::msg_send![&*prefs, setValue: val.as_ref() as &AnyObject, forKey: &*key]
+            };
+        });
+    }
     local_term::warmup(&handle);
     Ok(())
 }
@@ -778,6 +794,14 @@ pub fn run() {
             browser::browser_clear_data,
             browser::browser_store_kind,
             browser::browser_snapshot,
+            browser::browser_capture_screenshot,
+            browser::browser_eval,
+            browser::browser_grab_set_mode,
+            browser::browser_pins_sync,
+            browser::browser_set_zoom,
+            browser::browser_find,
+            browser::browser_set_color_scheme,
+            browser::browser_open_devtools,
             browser_ai::browser_ai_state,
             browser_ai::browser_sync_spaces,
             browser_ai::browser_ai_control,

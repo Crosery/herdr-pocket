@@ -42,6 +42,8 @@ jobs:
         run: node --test tests/bugs/upgrade-coupling-bugs.test.ts
       - name: Bug regression tests (browser cookie import, markup & annotations/UX)
         run: node --test tests/bugs/browser-cookie-import-bugs.test.ts tests/bugs/browser-markup-bugs.test.ts tests/bugs/browser-annotations-ux-bugs.test.ts
+      - name: Simulation tests (browser 50k scenarios)
+        run: node --test tests/simulation/browser-scenarios-50k.test.ts
       - name: Verification hygiene
         run: node scripts/verify/hygiene.mjs
       - name: Test modification guard
@@ -172,6 +174,9 @@ jobs:
       - name: Bug regression tests (desktop)
         working-directory: .
         run: node --import ./apps/desktop/test/_loader.mjs --test tests/bugs/desktop-bugs.test.ts
+      - name: Bug regression tests (native browser parity & spaces hub layout)
+        working-directory: .
+        run: node --test tests/bugs/browser-native-workbench-parity-bugs.test.ts tests/bugs/browser-spaces-hub-layout-bugs.test.ts
       - run: pnpm build
       - run: pnpm build:harmony
 

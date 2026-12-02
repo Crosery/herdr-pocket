@@ -108,6 +108,11 @@ export type {
   BrowserAiBridgeState,
   BrowserAiCommand,
   BrowserEvent,
+  BrowserFindOptions,
+  BrowserFindResult,
+  BrowserGuestEvent,
+  BrowserGuestPin,
+  BrowserGuestPinRect,
   CdpCookieInjectRequest,
   CefCreateTabRequest,
   CefNavigateTabRequest,
@@ -552,6 +557,30 @@ export const native = {
   browserSetVisible: (id: string, visible: boolean): Promise<void> => bridge.browserSetVisible(id, visible),
   browserClose: (id: string): Promise<void> => bridge.browserClose(id),
   browserSnapshot: (id: string): Promise<string | null> => bridge.browserSnapshot(id),
+  browserCaptureScreenshot: (id: string): Promise<string | null> =>
+    inTauri() ? bridge.browserCaptureScreenshot(id) : Promise.resolve(null),
+  browserEval: <T = unknown>(id: string, js: string): Promise<T> =>
+    inTauri() ? bridge.browserEval<T>(id, js) : Promise.resolve(null as T),
+  browserGrabSetMode: (id: string, mode: "off" | "grab" | "annotate"): Promise<void> =>
+    inTauri() ? bridge.browserGrabSetMode(id, mode) : noop(),
+  browserPinsSync: (id: string, pins: bridge.BrowserGuestPin[]): Promise<void> =>
+    inTauri() ? bridge.browserPinsSync(id, pins) : noop(),
+  browserSetZoom: (id: string, factor: number): Promise<void> =>
+    inTauri() ? bridge.browserSetZoom(id, factor) : noop(),
+  browserFind: (
+    id: string,
+    query: string,
+    opts?: bridge.BrowserFindOptions,
+  ): Promise<bridge.BrowserFindResult> =>
+    inTauri()
+      ? bridge.browserFind(id, query, opts)
+      : Promise.resolve({ activeMatchOrdinal: 0, matches: 0 }),
+  browserSetColorScheme: (id: string, scheme: "match" | "light" | "dark"): Promise<void> =>
+    inTauri() ? bridge.browserSetColorScheme(id, scheme) : noop(),
+  browserOpenDevtools: (id: string): Promise<void> =>
+    inTauri() ? bridge.browserOpenDevtools(id) : noop(),
+  onBrowserGuestEvent: (cb: (ev: bridge.BrowserGuestEvent) => void): (() => void) =>
+    inTauri() ? bridge.onBrowserGuestEvent(cb) : () => {},
   onBrowserEvent: (cb: (e: BrowserEvent) => void): (() => void) => bridge.onBrowserEvent(cb),
   browserClearData: (): Promise<number> => bridge.browserClearData(),
   browserStoreKind: (): Promise<"persistent" | "session" | null> => bridge.browserStoreKind(),

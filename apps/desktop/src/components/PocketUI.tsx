@@ -15,7 +15,6 @@ import {
 } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Select from "@radix-ui/react-select";
-import * as Switch from "@radix-ui/react-switch";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import { AlertCircle, Check, CheckCircle2, ChevronDown, PhoneOff, X } from "lucide-react";
 import { XiaoyangOrb, type MascotMood } from "./MascotAndVendor";
@@ -193,16 +192,23 @@ export function PocketSwitch({
   disabled?: boolean;
   label?: string;
 }) {
+  const state = checked ? "checked" : "unchecked";
   return (
-    <Switch.Root
-      className="pk-switch"
-      checked={checked}
-      onCheckedChange={onCheckedChange}
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      data-state={state}
+      data-disabled={disabled ? "" : undefined}
       disabled={disabled}
       aria-label={label}
+      className="pk-switch"
+      onClick={() => {
+        if (!disabled) onCheckedChange(!checked);
+      }}
     >
-      <Switch.Thumb className="pk-switch-thumb" />
-    </Switch.Root>
+      <span className="pk-switch-thumb" data-state={state} />
+    </button>
   );
 }
 

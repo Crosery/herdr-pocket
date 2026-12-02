@@ -226,6 +226,7 @@ const HP_SCTP_RTO_ALPHA = 1 / 8;
 const HP_SCTP_RTO_BETA = 1 / 4;
 const HP_SCTP_MIN_CWND = 4 * WERIFT_USERDATA_MAX_LENGTH; // 4.8KB floor on timeout
 const HP_SCTP_INIT_CWND = 16 * WERIFT_USERDATA_MAX_LENGTH; // 19.2KB initial cwnd (fits 16KB burst)
+const HP_SCTP_SACK_PIGGYBACK_COUNT = 4; // RFC 9260 §6.10 SACK+DATA bundling redundancy on lossy links
 const WEBRTC_DCEP_PPID = 50;
 const SCTP_ESTABLISHED_STATE = 4; // werift SCTP_STATE.ESTABLISHED
 let loggedWeriftFieldMismatch = false;
@@ -315,9 +316,12 @@ export function patchWeriftSctpInternals(
   };
 
   if (isRealWeriftSctp) {
-    // Fix #4: Clamp SCTP_RTO_INITIAL (3s -> 250ms) and SCTP_RTO_MIN (1s -> 120ms) across
+    // Fix #4: Clamp SCTP_RTO_INITIAL (3s -> 160ms) and SCTP_RTO_MIN (1s -> 80ms) across
     // initial state, timer3Start, timer3Restart, and updateRto.
-    if (!sctp.srtt && (typeof sctp.rto !== "number" || sctp.rto > HP_SCTP_RTO_INITIAL_S)) {
+    if (typeof sctp.srtt === "number" && Number.isFinite(sctp.srtt) && sctp.srtt > 0) {
+      const rv = typeof sctp.rttvar === "number" && Number.isFinite(sctp.rttvar) ? sctp.rttvar : sctp.srtt / 2;
+      sctp.rto = Math.max(HP_SCTP_RTO_MIN_S, Math.min(sctp.srtt + 4 * rv, HP_SCTP_RTO_MAX_S));
+    } else if (typeof sctp.rto !== "number" || sctp.rto > HP_SCTP_RTO_INITIAL_S) {
       sctp.rto = HP_SCTP_RTO_INITIAL_S;
     }
     if (!sctp.srtt && typeof sctp.cwnd === "number" && sctp.cwnd < HP_SCTP_INIT_CWND) {
@@ -400,10 +404,16 @@ export function patchWeriftSctpInternals(
       };
     }
 
-    // Fix #6: Replace werift's lexicographic `sackMisOrdered.sort()` with RFC 1982 numeric TSN order
-    // across markReceived, receiveForwardTsnChunk, and outgoing SACK gap blocks.
+    // Fix #6 & #8: Replace werift's lexicographic `sackMisOrdered.sort()` with RFC 1982 numeric TSN order
+    // across markReceived, receiveForwardTsnChunk, and outgoing SACK gap blocks, AND bundle a compact
+    // RFC 9260 §6.10 cumulative SACK ahead of outgoing DATA chunks after inbound DATA arrives.
+    // Without SACK+DATA bundling, werift sends only one standalone SACK packet via setImmediate; dropping
+    // that single packet on a lossy link strands remote peers (usrsctp/werift) behind their 1,000ms RTO.Min.
     if (sctp.sackMisOrdered instanceof Set && typeof sctp.lastReceivedTsn === "number") {
+      let piggybackSackRemaining = sctp.sackNeeded ? HP_SCTP_SACK_PIGGYBACK_COUNT : 0;
+
       sctp.markReceived = (tsn: number) => {
+        piggybackSackRemaining = HP_SCTP_SACK_PIGGYBACK_COUNT;
         if (tsnGte(sctp.lastReceivedTsn!, tsn) || sctp.sackMisOrdered!.has(tsn)) {
           sctp.sackDuplicates?.push(tsn);
           return true;
@@ -427,6 +437,7 @@ export function patchWeriftSctpInternals(
       if (typeof sctp.getInboundStream === "function" && typeof sctp.receive === "function") {
         sctp.receiveForwardTsnChunk = (chunk) => {
           sctp.sackNeeded = true;
+          piggybackSackRemaining = HP_SCTP_SACK_PIGGYBACK_COUNT;
           if (tsnGte(sctp.lastReceivedTsn!, chunk.cumulativeTsn)) return;
           const isObsolete = (x: number) => tsnGt(x, sctp.lastReceivedTsn!);
           sctp.lastReceivedTsn = chunk.cumulativeTsn;
@@ -482,6 +493,35 @@ export function patchWeriftSctpInternals(
             gapNext = tsnPlusOne(tsn);
           }
           sack.gaps = gaps;
+        } else if (
+          piggybackSackRemaining > 0 &&
+          sctp.associationState === SCTP_ESTABLISHED_STATE &&
+          typeof sctp.lastReceivedTsn === "number" &&
+          sctp.sackMisOrdered instanceof Set &&
+          sctp.sackMisOrdered.size === 0 &&
+          chunk &&
+          typeof chunk === "object" &&
+          (chunk as { type?: unknown }).type === 0 &&
+          typeof (chunk as { tsn?: unknown }).tsn === "number" &&
+          Buffer.isBuffer((chunk as { userData?: unknown }).userData)
+        ) {
+          const dataBytes = (chunk as { bytes?: unknown }).bytes;
+          if (Buffer.isBuffer(dataBytes) && dataBytes.length <= WERIFT_USERDATA_MAX_LENGTH + 32) {
+            piggybackSackRemaining -= 1;
+            const sackBuf = Buffer.allocUnsafe(16);
+            sackBuf.writeUInt8(3, 0); // SCTP SACK chunk type
+            sackBuf.writeUInt8(0, 1); // flags
+            sackBuf.writeUInt16BE(16, 2); // chunk length (header only, 0 gaps, 0 duplicates)
+            sackBuf.writeUInt32BE(sctp.lastReceivedTsn >>> 0, 4);
+            const rwnd =
+              typeof sctp.advertisedRwnd === "number" && Number.isFinite(sctp.advertisedRwnd)
+                ? Math.max(0, Math.floor(sctp.advertisedRwnd)) >>> 0
+                : 1024 * 1024;
+            sackBuf.writeUInt32BE(rwnd, 8);
+            sackBuf.writeUInt16BE(0, 12);
+            sackBuf.writeUInt16BE(0, 14);
+            return rawSendChunk({ bytes: Buffer.concat([sackBuf, dataBytes]) });
+          }
         }
         return rawSendChunk(chunk);
       };

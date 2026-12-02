@@ -44,6 +44,13 @@ export interface BrowserAnnotationOverlayProps {
   annotations: readonly BrowserAnnotation[];
   limitReached: boolean;
   hoveredPayload?: ElementGrabPayload | null;
+  defaultTrayOpen?: boolean;
+  selectedAnnotationId?: string | null;
+  onSelectedAnnotationChange?: (id: string | null) => void;
+  hidePickShield?: boolean;
+  hidePins?: boolean;
+  hideTray?: boolean;
+  showGrabConfirmationSheet?: boolean;
   onPickAtPoint: (point: { x: number; y: number; viaContextMenu: boolean }) => void;
   onAddAnnotation: (input: {
     comment: string;
@@ -60,6 +67,7 @@ export interface BrowserAnnotationOverlayProps {
   onCancelPending: () => void;
   onCopyGrabContext: (payload: ElementGrabPayload) => void;
   onCopyGrabScreenshot?: (payload: ElementGrabPayload) => void;
+  onAttachGrabToAgent?: (payload: ElementGrabPayload) => void;
   onSendToAgent: (markdown: string, deliveredIds: string[]) => Promise<boolean> | boolean;
   onDisarm: () => void;
 }
@@ -111,6 +119,13 @@ export function BrowserAnnotationOverlay({
   annotations,
   limitReached,
   hoveredPayload,
+  defaultTrayOpen = false,
+  selectedAnnotationId,
+  onSelectedAnnotationChange,
+  hidePickShield = false,
+  hidePins = false,
+  hideTray = false,
+  showGrabConfirmationSheet = false,
   onPickAtPoint,
   onAddAnnotation,
   onUpdateAnnotation,
@@ -119,19 +134,31 @@ export function BrowserAnnotationOverlay({
   onCancelPending,
   onCopyGrabContext,
   onCopyGrabScreenshot,
+  onAttachGrabToAgent,
   onSendToAgent,
   onDisarm,
 }: BrowserAnnotationOverlayProps) {
-  const [editingId, setEditingId] = useState<string | null>(null);
+  const [internalEditingId, setInternalEditingId] = useState<string | null>(null);
+  const isEditingControlled = selectedAnnotationId !== undefined;
+  const editingId = isEditingControlled ? selectedAnnotationId : internalEditingId;
+  const setEditingId = (next: string | null | ((prev: string | null) => string | null)) => {
+    const resolved = typeof next === "function" ? next(editingId) : next;
+    if (!isEditingControlled) setInternalEditingId(resolved);
+    onSelectedAnnotationChange?.(resolved);
+  };
   const [draftComment, setDraftComment] = useState("");
   const [draftIntent, setDraftIntent] = useState<AnnotationIntent>("change");
   const [draftImages, setDraftImages] = useState<string[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
-  const [trayOpen, setTrayOpen] = useState(false);
+  const [trayOpen, setTrayOpen] = useState(() => Boolean(defaultTrayOpen));
   const [includeDiagnostics, setIncludeDiagnostics] = useState(false);
   const [sending, setSending] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (defaultTrayOpen) setTrayOpen(true);
+  }, [defaultTrayOpen]);
 
   const editingAnnotation = useMemo(
     () => (editingId ? annotations.find((a) => a.id === editingId) ?? null : null),
@@ -236,12 +263,42 @@ export function BrowserAnnotationOverlay({
   }, [activePopoverPayload, containerRect.width, hoveredPayload, viewport]);
 
   const isArmed = grabState.status === "armed";
+  const grabSheetPayload =
+    showGrabConfirmationSheet &&
+    grabState.status === "confirming" &&
+    grabState.intent === "copy" &&
+    grabState.selectedPayload &&
+    !grabState.contextMenuOpen &&
+    !grabState.pendingAnnotation
+      ? grabState.selectedPayload
+      : null;
+
+  const grabSheetAnchor = useMemo(() => {
+    if (!grabSheetPayload) return null;
+    const anchor = resolveAnnotationAnchor({
+      payload: grabSheetPayload,
+      containerRect,
+      webviewRect: containerRect,
+      viewport,
+      popoverHeight: 168,
+      popoverWidth: POPOVER_WIDTH,
+    });
+    return clampPopoverPosition(
+      anchor.x,
+      anchor.y,
+      anchor.side,
+      containerRect.width,
+      containerRect.height,
+    );
+  }, [containerRect, grabSheetPayload, viewport]);
+
   const showOverlay =
-    isArmed ||
-    pinMarkers.length > 0 ||
+    (isArmed && !hidePickShield) ||
+    (!hidePins && pinMarkers.length > 0) ||
     activePopoverPayload !== null ||
     contextMenuAnchor !== null ||
-    annotations.length > 0;
+    grabSheetPayload !== null ||
+    (!hideTray && annotations.length > 0);
 
   if (!showOverlay) return null;
 
@@ -337,7 +394,7 @@ export function BrowserAnnotationOverlay({
       />
 
       {/* Armed element-pick capture shield */}
-      {isArmed ? (
+      {isArmed && !hidePickShield ? (
         <div
           data-testid="browser-annotation-pick-shield"
           style={{
@@ -443,7 +500,8 @@ export function BrowserAnnotationOverlay({
       ) : null}
 
       {/* Numbered pin markers 1..N */}
-      {pinMarkers.map((marker) => {
+      {!hidePins
+        ? pinMarkers.map((marker) => {
         const ann = annotations.find((a) => a.id === marker.id);
         if (!ann) return null;
         const rect = resolveTargetViewportRect(ann.payload, viewport);
@@ -500,7 +558,102 @@ export function BrowserAnnotationOverlay({
             {marker.badge}
           </button>
         );
-      })}
+      })
+        : null}
+
+      {/* Grab confirmation sheet (Copy / Screenshot / Attach to AI) */}
+      {grabSheetPayload && grabSheetAnchor ? (
+        <div
+          role="dialog"
+          aria-label="已抓取页面元素"
+          data-testid="browser-grab-confirmation-sheet"
+          style={{
+            position: "absolute",
+            left: grabSheetAnchor.left,
+            top: grabSheetAnchor.top,
+            width: POPOVER_WIDTH,
+            maxWidth: "calc(100% - 24px)",
+            padding: 12,
+            borderRadius: 12,
+            border: "1px solid var(--line-pink)",
+            background: "var(--surface)",
+            boxShadow: "var(--shadow-lg)",
+            color: "var(--ink)",
+            pointerEvents: "auto",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+              <PocketBadge tone="pink">
+                <span className="mono">{grabSheetPayload.target.tagName || "el"}</span>
+              </PocketBadge>
+              <span
+                className="mono truncate"
+                style={{ fontSize: fs(11.5), color: "var(--muted)", minWidth: 0 }}
+                title={grabSheetPayload.target.selector}
+              >
+                {grabSheetPayload.target.selector || grabSheetPayload.target.elementPath}
+              </span>
+            </div>
+            <PocketIconButton size="sm" aria-label="关闭元素抓取面板" onClick={onDisarm}>
+              <X size={13} />
+            </PocketIconButton>
+          </div>
+
+          {grabSheetPayload.target.textSnippet ? (
+            <div
+              className="truncate"
+              style={{
+                padding: "5px 8px",
+                borderRadius: 7,
+                background: "var(--surface-2)",
+                border: "1px solid var(--divider)",
+                fontSize: fs(11.5),
+                color: "var(--muted)",
+              }}
+            >
+              {grabSheetPayload.target.textSnippet}
+            </div>
+          ) : null}
+
+          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+            <PocketButton
+              size="sm"
+              variant="soft"
+              onClick={() => onCopyGrabContext(grabSheetPayload)}
+            >
+              <Copy size={12} />
+              <span>复制上下文</span>
+              <span className="mono" style={{ opacity: 0.72 }}>C</span>
+            </PocketButton>
+            {onCopyGrabScreenshot ? (
+              <PocketButton
+                size="sm"
+                variant="soft"
+                onClick={() => onCopyGrabScreenshot(grabSheetPayload)}
+              >
+                <Camera size={12} />
+                <span>复制截图</span>
+                <span className="mono" style={{ opacity: 0.72 }}>S</span>
+              </PocketButton>
+            ) : null}
+            {onAttachGrabToAgent ? (
+              <PocketButton
+                size="sm"
+                variant="primary"
+                onClick={() => onAttachGrabToAgent(grabSheetPayload)}
+              >
+                <Send size={12} />
+                <span>发给 Agent</span>
+              </PocketButton>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
 
       {/* Right-click grab context menu */}
       {contextMenuAnchor && grabState.selectedPayload ? (
@@ -766,7 +919,7 @@ export function BrowserAnnotationOverlay({
       ) : null}
 
       {/* Floating bottom-right annotations summary & Send-to-Agent bar */}
-      {annotations.length > 0 ? (
+      {!hideTray && annotations.length > 0 ? (
         <div
           data-testid="browser-annotations-tray"
           style={{

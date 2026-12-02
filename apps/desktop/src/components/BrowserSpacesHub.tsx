@@ -229,6 +229,13 @@ function shortHostFromUrl(rawUrl?: string): string {
   }
 }
 
+function isBlankOrLocalPreviewUrl(rawUrl?: string): boolean {
+  const trimmed = (rawUrl ?? "").trim();
+  if (!trimmed) return true;
+  const lower = trimmed.toLowerCase();
+  return lower === "about:blank" || lower.startsWith("about:") || lower.startsWith("file://");
+}
+
 function extractRegistrableDomain(rawUrl: string): string | null {
   try {
     const u = new URL(rawUrl);
@@ -345,9 +352,11 @@ const SpacePreviewCard = memo(function SpacePreviewCard({
   const liveFrameSrc = frame?.data ? `data:${frame.mime || "image/jpeg"};base64,${frame.data}` : null;
   const [imgFailed, setImgFailed] = useState(false);
   const activePage = space.pages.find((p) => p.active) ?? space.pages[0];
-  const imgSrc = !imgFailed
-    ? liveFrameSrc || (space.previewDataUrl && space.previewDataUrl.startsWith("data:image/") ? space.previewDataUrl : null)
-    : null;
+  const hasNavigatedPreviewPage = !isBlankOrLocalPreviewUrl(activePage?.url);
+  const imgSrc =
+    !imgFailed && hasNavigatedPreviewPage
+      ? liveFrameSrc || (space.previewDataUrl && space.previewDataUrl.startsWith("data:image/") ? space.previewDataUrl : null)
+      : null;
 
   useEffect(() => {
     setImgFailed(false);
@@ -956,14 +965,14 @@ export function BrowserSpacesHub({
   const showSearch = allEntries.length >= 8 || query.length > 0;
   const showFilterSeg = allEntries.length >= 2 || handoffCount > 0 || workingCount > 0 || filter !== "all";
 
-  // Adaptive centered modal width matching Ego's clean 4-column proportion.
+  // Adaptive centered modal width matching clean 4-column proportion without bloating sparse grids.
   const totalCards = filteredEntries.length + 1;
   const modalWidth =
-    totalCards >= 4 || showSearch || showHostSelect
+    totalCards >= 4 || showSearch
       ? 1140
       : totalCards === 3
         ? 880
-        : totalCards === 2 || disabledHosts.length > 0
+        : totalCards === 2 || disabledHosts.length > 0 || showHostSelect
           ? 640
           : 520;
 
@@ -975,6 +984,8 @@ export function BrowserSpacesHub({
         : totalCards === 3
           ? "bhub-grid is-three"
           : "bhub-grid ego-grid-4";
+
+  const canCycleFilter = handoffCount > 0 || workingCount > 0 || filter !== "all";
 
   const cycleFilter = () => {
     if (filter === "all") {
@@ -1035,15 +1046,19 @@ export function BrowserSpacesHub({
         </div>
 
         <div className="ego-hub-center">
-          <button
-            type="button"
-            className="ego-hub-title-btn"
-            title="点击切换空间筛选视图"
-            onClick={cycleFilter}
-          >
+          {canCycleFilter ? (
+            <button
+              type="button"
+              className="ego-hub-title-btn"
+              title="点击切换空间筛选视图"
+              onClick={cycleFilter}
+            >
+              <h2 className="bhub-title">{centerTitleLabel}</h2>
+              <ChevronDown size={13} />
+            </button>
+          ) : (
             <h2 className="bhub-title">{centerTitleLabel}</h2>
-            <ChevronDown size={13} />
-          </button>
+          )}
         </div>
 
         <div className="ego-hub-right">
@@ -1188,11 +1203,13 @@ export function BrowserSpacesHub({
             data-testid="browser-hub-add-card"
             onClick={openCreateModal}
           >
-            <div className="bhub-new-preview">
-              <span className="bhub-new-plus" aria-hidden="true">
-                <Plus size={20} strokeWidth={2.2} />
-              </span>
-              <span className="bhub-new-label">新建浏览器空间</span>
+            <div className="ego-hub-card-ring">
+              <div className="bhub-new-preview">
+                <span className="bhub-new-plus" aria-hidden="true">
+                  <Plus size={20} strokeWidth={2.2} />
+                </span>
+                <span className="bhub-new-label">新建浏览器空间</span>
+              </div>
             </div>
           </button>
         </div>

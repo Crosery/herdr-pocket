@@ -873,3 +873,149 @@ export function matchBrowserShortcut(
 
   return null;
 }
+
+// ---------------------------------------------------------------------------
+// 9. Legacy-UA Downgrade Redirect Detection & Loop-Guarded Recovery
+// ---------------------------------------------------------------------------
+
+export interface DowngradeRecoveryInput {
+  currentUrl: string;
+  previousUrl?: string | null;
+  attemptCount: number;
+  maxAttempts?: number;
+}
+
+export interface DowngradeRecoveryOutput {
+  action: "recover" | "none";
+  targetUrl?: string;
+  clearHttpCache: boolean;
+  nextAttemptCount: number;
+}
+
+const BILIBILI_DOWNGRADE_PATH_RE = /^\/blackboard\/fe\/activity-cjjbuad7xw\.html\/?$/i;
+const GENERIC_DOWNGRADE_PATH_RE =
+  /^\/(?:unsupported[-_]?browser|browser[-_]?(?:unsupported|not[-_]?supported|outdated|upgrade|too[-_]?old)|outdated[-_]?browser|upgrade[-_]?browser|low[-_]?version)(?:\.html?)?\/?$/i;
+const DOWNGRADE_REDIRECT_PARAMS = ["redirect", "from", "return_url", "returnUrl", "target", "url"] as const;
+
+function parseHttpUrl(rawUrl: string | null | undefined): URL | null {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function isBilibiliHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === "bilibili.com" || lower.endsWith(".bilibili.com");
+}
+
+function registrableSiteKey(hostname: string): string {
+  const clean = hostname.toLowerCase().replace(/^www\./, "").replace(/\.+$/, "");
+  const parts = clean.split(".").filter(Boolean);
+  if (parts.length <= 2) return clean;
+  const lastTwo = parts.slice(-2).join(".");
+  if (/^(?:co|com|org|net|gov|edu|ac)\.[a-z]{2}$/.test(lastTwo) && parts.length >= 3) {
+    return parts.slice(-3).join(".");
+  }
+  return lastTwo;
+}
+
+export function isLegacyUaDowngradeUrl(rawUrl: string): boolean {
+  const parsed = parseHttpUrl(rawUrl);
+  if (!parsed) return false;
+  if (isBilibiliHost(parsed.hostname) && BILIBILI_DOWNGRADE_PATH_RE.test(parsed.pathname)) {
+    return true;
+  }
+  if (GENERIC_DOWNGRADE_PATH_RE.test(parsed.pathname)) {
+    return true;
+  }
+  return false;
+}
+
+export function recoverLegacyUaDowngradeUrl(rawUrl: string): string | null {
+  const parsed = parseHttpUrl(rawUrl);
+  if (!parsed) return null;
+
+  if (isBilibiliHost(parsed.hostname) && BILIBILI_DOWNGRADE_PATH_RE.test(parsed.pathname)) {
+    return "https://www.bilibili.com/";
+  }
+
+  if (!GENERIC_DOWNGRADE_PATH_RE.test(parsed.pathname)) {
+    return null;
+  }
+
+  for (const key of DOWNGRADE_REDIRECT_PARAMS) {
+    const candidate = parsed.searchParams.get(key);
+    if (!candidate) continue;
+    const target = parseHttpUrl(candidate);
+    if (target && !isLegacyUaDowngradeUrl(target.toString())) {
+      return target.toString();
+    }
+  }
+
+  return `${parsed.origin}/`;
+}
+
+export function resolveDowngradeRecoveryAction(
+  input: DowngradeRecoveryInput,
+): DowngradeRecoveryOutput {
+  const attemptCount = Number.isFinite(input.attemptCount)
+    ? Math.max(0, Math.floor(input.attemptCount))
+    : 0;
+  const maxAttempts =
+    input.maxAttempts !== undefined && Number.isFinite(input.maxAttempts)
+      ? Math.max(0, Math.floor(input.maxAttempts))
+      : 1;
+
+  const currentParsed = parseHttpUrl(input.currentUrl);
+  if (!currentParsed || !isLegacyUaDowngradeUrl(input.currentUrl)) {
+    return {
+      action: "none",
+      clearHttpCache: false,
+      nextAttemptCount: attemptCount,
+    };
+  }
+
+  if (attemptCount >= maxAttempts) {
+    return {
+      action: "none",
+      clearHttpCache: false,
+      nextAttemptCount: attemptCount,
+    };
+  }
+
+  let targetUrl: string | null = null;
+  const prevParsed = parseHttpUrl(input.previousUrl);
+  if (
+    prevParsed &&
+    !isLegacyUaDowngradeUrl(prevParsed.toString()) &&
+    registrableSiteKey(prevParsed.hostname) === registrableSiteKey(currentParsed.hostname)
+  ) {
+    targetUrl = prevParsed.toString();
+  }
+
+  if (!targetUrl) {
+    targetUrl = recoverLegacyUaDowngradeUrl(input.currentUrl);
+  }
+
+  if (!targetUrl || isLegacyUaDowngradeUrl(targetUrl)) {
+    return {
+      action: "none",
+      clearHttpCache: false,
+      nextAttemptCount: attemptCount,
+    };
+  }
+
+  return {
+    action: "recover",
+    targetUrl,
+    clearHttpCache: true,
+    nextAttemptCount: attemptCount + 1,
+  };
+}

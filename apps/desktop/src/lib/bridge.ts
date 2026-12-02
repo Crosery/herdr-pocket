@@ -33,6 +33,7 @@ import { desktopSessionStore, type DesktopSessionStore } from "./sessionStore";
 import { clearVaultSession, readVaultSession, recognizeWebDevice, writeVaultSession } from "./h5Identity";
 import { logger } from "./log";
 import { OPTIONAL_IMAGE_ATTR, resourceErrorLevel } from "./chatImages";
+import type { ElementGrabPayload } from "./browserAnnotations";
 
 declare const __POCKET_TARGET__: "desktop" | "harmony" | "web";
 declare const __APP_VERSION__: string;
@@ -1468,6 +1469,98 @@ export function browserClose(id: string): Promise<void> {
 /** Captures a compact JPEG data-URL thumbnail (`data:image/jpeg;base64,...`) of an open native WebView panel. */
 export function browserSnapshot(id: string): Promise<string | null> {
   return isTauri() ? call<string | null>("browser_snapshot", { id }).catch(() => null) : Promise.resolve(null);
+}
+
+export interface BrowserGuestPinRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface BrowserGuestPin {
+  id: string;
+  badge: number;
+  selector: string;
+  rectPage: BrowserGuestPinRect;
+  isFixed?: boolean;
+  commentPreview?: string;
+  intent?: string;
+  active?: boolean;
+}
+
+export interface BrowserGuestEvent {
+  id: string;
+  kind: "grab-hover" | "grab-pick" | "grab-cancel" | "pin-click";
+  rect?: BrowserGuestPinRect;
+  tagName?: string;
+  selector?: string;
+  viaContextMenu?: boolean;
+  payload?: ElementGrabPayload;
+  annotationId?: string;
+}
+
+export interface BrowserFindOptions {
+  forward?: boolean;
+  findNext?: boolean;
+  matchCase?: boolean;
+  clear?: boolean;
+}
+
+export interface BrowserFindResult {
+  activeMatchOrdinal: number;
+  matches: number;
+}
+
+/** Captures a full-resolution lossless PNG data URL (`data:image/png;base64,...`) of an open native WebView panel. */
+export function browserCaptureScreenshot(id: string): Promise<string | null> {
+  return isTauri() ? call<string | null>("browser_capture_screenshot", { id }).catch(() => null) : Promise.resolve(null);
+}
+
+/** Evaluates JavaScript in panel `id` and resolves to the JSON-serialized result. */
+export function browserEval<T = unknown>(id: string, js: string): Promise<T> {
+  return call<T>("browser_eval", { id, js });
+}
+
+/** Toggles isolated guest-page Element Grab / Annotate mode (`"off" | "grab" | "annotate"`). */
+export function browserGrabSetMode(id: string, mode: "off" | "grab" | "annotate"): Promise<void> {
+  return isTauri() ? call<void>("browser_grab_set_mode", { id, mode }) : Promise.resolve();
+}
+
+/** Syncs numbered design-annotation pins into panel `id`'s isolated guest overlay. */
+export function browserPinsSync(id: string, pins: BrowserGuestPin[]): Promise<void> {
+  return isTauri() ? call<void>("browser_pins_sync", { id, pins }).catch(() => {}) : Promise.resolve();
+}
+
+/** Sets zoom scale factor for panel `id` (clamped in Rust to `[0.25, 3.0]`). */
+export function browserSetZoom(id: string, factor: number): Promise<void> {
+  return isTauri() ? call<void>("browser_set_zoom", { id, factor }) : Promise.resolve();
+}
+
+/** Finds and highlights matches inside panel `id`, returning `{ activeMatchOrdinal, matches }`. */
+export function browserFind(
+  id: string,
+  query: string,
+  opts?: BrowserFindOptions,
+): Promise<BrowserFindResult> {
+  return isTauri()
+    ? call<BrowserFindResult>("browser_find", { id, query, opts: opts ?? null })
+    : Promise.resolve({ activeMatchOrdinal: 0, matches: 0 });
+}
+
+/** Applies per-panel color scheme (`"match" | "light" | "dark"`) via native appearance and CSS. */
+export function browserSetColorScheme(id: string, scheme: "match" | "light" | "dark"): Promise<void> {
+  return isTauri() ? call<void>("browser_set_color_scheme", { id, scheme }) : Promise.resolve();
+}
+
+/** Opens the native Web Inspector / DevTools window for browser panel `id`. */
+export function browserOpenDevtools(id: string): Promise<void> {
+  return isTauri() ? call<void>("browser_open_devtools", { id }) : Promise.resolve();
+}
+
+/** Subscribes to isolated guest push events (`grab-hover`, `grab-pick`, `grab-cancel`, `pin-click`). */
+export function onBrowserGuestEvent(cb: (ev: BrowserGuestEvent) => void): () => void {
+  return listenTauri<BrowserGuestEvent>("browser://guest-event", cb);
 }
 
 export function onBrowserEvent(cb: (e: BrowserEvent) => void): () => void {

@@ -21,7 +21,12 @@
 use crate::logging;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent};
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewBuilder,
@@ -30,8 +35,18 @@ use tauri::{
 
 /// To the main window: `{ id, kind: "url" | "title" | "loading" | "loaded" | "error" | "download", url?, title?, error?, ok?, path? }`.
 pub const EVENT: &str = "browser://event";
+/// Guest -> host push channel for isolated Element Grab & live Pin clicks.
+pub const GUEST_EVENT: &str = "browser://guest-event";
+const GUEST_TITLE_PREFIX: &str = "\u{200B}__HP_GUEST__:";
+#[cfg(target_os = "macos")]
+const GUEST_HANDLER_NAME: &str = "hpGuest";
 const PREFIX: &str = "browser-";
 const MAX_PANELS: usize = 8;
+const MAX_DOWNGRADE_RETRIES: u32 = 1;
+const MIN_ZOOM_FACTOR: f64 = 0.25;
+const MAX_ZOOM_FACTOR: f64 = 3.0;
+const MAX_SCREENSHOT_WIDTH_PT: f64 = 2560.0;
+static GUEST_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 /// The panels' own WKWebsiteDataStore (macOS 14+); any fixed UUID works, it only has to stay the same.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const DATA_STORE_ID: [u8; 16] = [
@@ -65,6 +80,286 @@ pub struct NavOp {
 pub struct PanelInfo {
     pub id: String,
     pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserGuestPinRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserGuestPin {
+    pub id: String,
+    pub badge: u32,
+    pub selector: String,
+    pub rect_page: BrowserGuestPinRect,
+    #[serde(default)]
+    pub is_fixed: bool,
+    #[serde(default)]
+    pub comment_preview: Option<String>,
+    #[serde(default)]
+    pub intent: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+}
+
+fn default_find_forward() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserFindOptions {
+    #[serde(default = "default_find_forward")]
+    pub forward: bool,
+    #[serde(default)]
+    pub find_next: bool,
+    #[serde(default)]
+    pub match_case: bool,
+    #[serde(default)]
+    pub clear: bool,
+}
+
+impl Default for BrowserFindOptions {
+    fn default() -> Self {
+        Self {
+            forward: true,
+            find_next: false,
+            match_case: false,
+            clear: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserFindResult {
+    pub active_match_ordinal: u32,
+    pub matches: u32,
+}
+
+#[derive(Debug, Clone)]
+struct PanelState {
+    guest_token: String,
+    grab_mode: String,
+    pins: Vec<BrowserGuestPin>,
+    color_scheme: String,
+    last_non_downgrade_url: Option<Url>,
+    downgrade_retry_count: u32,
+}
+
+impl PanelState {
+    fn new() -> Self {
+        Self {
+            guest_token: generate_guest_token(),
+            grab_mode: "off".to_string(),
+            pins: Vec::new(),
+            color_scheme: "match".to_string(),
+            last_non_downgrade_url: None,
+            downgrade_retry_count: 0,
+        }
+    }
+}
+
+fn panel_states() -> &'static Mutex<HashMap<String, PanelState>> {
+    static STATES: OnceLock<Mutex<HashMap<String, PanelState>>> = OnceLock::new();
+    STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn generate_guest_token() -> String {
+    let mut seed = Vec::with_capacity(64);
+    #[cfg(unix)]
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let mut buf = [0u8; 32];
+        if f.read_exact(&mut buf).is_ok() {
+            seed.extend_from_slice(&buf);
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    seed.extend_from_slice(&nanos.to_le_bytes());
+    seed.extend_from_slice(&std::process::id().to_le_bytes());
+    let seq = GUEST_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    seed.extend_from_slice(&seq.to_le_bytes());
+    let digest = Sha256::digest(&seed);
+    digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+fn ensure_panel_token(id: &str) -> String {
+    let mut guard = panel_states().lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(id.to_string())
+        .or_insert_with(PanelState::new)
+        .guest_token
+        .clone()
+}
+
+fn remove_panel_state(id: &str) {
+    let mut guard = panel_states().lock().unwrap_or_else(|e| e.into_inner());
+    guard.remove(id);
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_bilibili_downgrade_url(url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower != "bilibili.com" && !host_lower.ends_with(".bilibili.com") {
+        return false;
+    }
+    let path_lower = url.path().to_ascii_lowercase();
+    let trimmed = path_lower.trim_end_matches('/');
+    trimmed == "/blackboard/fe/activity-cjjbuad7xw.html"
+}
+
+fn is_generic_downgrade_path(path_lower: &str) -> bool {
+    let trimmed = path_lower.trim_end_matches('/');
+    matches!(
+        trimmed,
+        "/unsupported-browser"
+            | "/unsupported-browser.html"
+            | "/low-version"
+            | "/low-version.html"
+            | "/browser-unsupported"
+            | "/browser-unsupported.html"
+            | "/upgrade-browser"
+            | "/upgrade-browser.html"
+            | "/outdated-browser"
+            | "/outdated-browser.html"
+            | "/browser-upgrade"
+            | "/browser-upgrade.html"
+    )
+}
+
+fn is_legacy_ua_downgrade_url(url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    is_bilibili_downgrade_url(url) || is_generic_downgrade_path(&url.path().to_ascii_lowercase())
+}
+
+/// Detects known legacy-UA "browser version too old" bounce URLs (such as Bilibili's
+/// `activity-CjJbuaD7Xw.html` or `/unsupported-browser?redirect=...`) and returns the clean
+/// recovery target URL. Returns `None` for normal web pages.
+pub(crate) fn recover_legacy_ua_url(url: &Url) -> Option<Url> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    if is_bilibili_downgrade_url(url) {
+        return Url::parse("https://www.bilibili.com/").ok();
+    }
+    if !is_generic_downgrade_path(&url.path().to_ascii_lowercase()) {
+        return None;
+    }
+    const REDIRECT_KEYS: &[&str] = &[
+        "redirect",
+        "from",
+        "return_url",
+        "returnurl",
+        "target",
+        "url",
+        "next",
+    ];
+    for wanted_key in REDIRECT_KEYS {
+        for (k, v) in url.query_pairs() {
+            if !k.eq_ignore_ascii_case(wanted_key) {
+                continue;
+            }
+            let raw = v.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let parsed = if raw.starts_with('/') && !raw.starts_with("//") {
+                url.join(raw).ok()
+            } else {
+                Url::parse(raw).ok()
+            };
+            if let Some(cand) = parsed {
+                if matches!(cand.scheme(), "http" | "https")
+                    && cand.host_str().is_some()
+                    && !is_legacy_ua_downgrade_url(&cand)
+                {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    let mut root = url.clone();
+    root.set_path("/");
+    root.set_query(None);
+    root.set_fragment(None);
+    Some(root)
+}
+
+fn note_non_downgrade_start(id: &str, url: &Url) {
+    if url.as_str() == "about:blank" || is_legacy_ua_downgrade_url(url) {
+        return;
+    }
+    let mut guard = panel_states().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.entry(id.to_string()).or_insert_with(PanelState::new);
+    entry.last_non_downgrade_url = Some(url.clone());
+}
+
+fn note_non_downgrade_finished(id: &str, url: &Url) {
+    if url.as_str() == "about:blank" || is_legacy_ua_downgrade_url(url) {
+        return;
+    }
+    let mut guard = panel_states().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.entry(id.to_string()).or_insert_with(PanelState::new);
+    entry.last_non_downgrade_url = Some(url.clone());
+    entry.downgrade_retry_count = 0;
+}
+
+fn try_begin_downgrade_recovery(id: &str, recovered: &Url) -> Option<Url> {
+    let mut guard = panel_states().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.entry(id.to_string()).or_insert_with(PanelState::new);
+    if entry.downgrade_retry_count >= MAX_DOWNGRADE_RETRIES {
+        return None;
+    }
+    entry.downgrade_retry_count += 1;
+    let target = entry
+        .last_non_downgrade_url
+        .as_ref()
+        .filter(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && u.as_str() != "about:blank"
+                && !is_legacy_ua_downgrade_url(u)
+        })
+        .cloned()
+        .unwrap_or_else(|| recovered.clone());
+    Some(target)
+}
+
+fn clamp_zoom_factor(factor: f64) -> f64 {
+    if !factor.is_finite() {
+        1.0
+    } else {
+        factor.clamp(MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR)
+    }
 }
 
 /// The page's id for a panel ("panel-web", "w:k3x9") becomes the webview label `browser-<id>`.
@@ -338,19 +633,21 @@ fn http_cache_needs_reset(app: &AppHandle) -> bool {
     }
 }
 
-/// Drops the HTTP disk and memory cache (cookies and logins stay), then loads `target`.
+/// Drops the HTTP disk, memory, and fetch caches (cookies and logins stay), re-asserts
+/// `customUserAgent`, and then loads `target`.
 fn reset_http_cache_then_load(app: &AppHandle, w: &Webview, target: Url) {
     #[cfg(target_os = "macos")]
     {
         let next = (app.clone(), w.clone(), target.clone());
         let res = w.with_webview(move |platform| {
-            use objc2_foundation::{NSDate, NSSet};
+            use objc2_foundation::{NSDate, NSSet, NSString};
             // SAFETY: wry's WKWebView, on the main thread (with_webview runs there).
             let wk = unsafe { &*(platform.inner() as *const objc2_web_kit::WKWebView) };
             let store = unsafe { wk.configuration().websiteDataStore() };
             let types = NSSet::from_slice(&[
                 unsafe { objc2_web_kit::WKWebsiteDataTypeDiskCache },
                 unsafe { objc2_web_kit::WKWebsiteDataTypeMemoryCache },
+                unsafe { objc2_web_kit::WKWebsiteDataTypeFetchCache },
             ]);
             let pending = std::cell::Cell::new(Some(next));
             let done = block2::RcBlock::new(move || {
@@ -361,6 +658,11 @@ fn reset_http_cache_then_load(app: &AppHandle, w: &Webview, target: Url) {
                         "http cache reset for the user agent",
                         Value::Null,
                     );
+                    let _ = w.with_webview(move |platform| {
+                        let wk = unsafe { &*(platform.inner() as *const objc2_web_kit::WKWebView) };
+                        let ua = NSString::from_str(modern_chrome_user_agent());
+                        unsafe { wk.setCustomUserAgent(Some(&ua)) };
+                    });
                     let _ = w.navigate(target);
                 }
             });
@@ -377,6 +679,64 @@ fn reset_http_cache_then_load(app: &AppHandle, w: &Webview, target: Url) {
         }
     }
     let _ = app;
+    let _ = w.navigate(target);
+}
+
+/// Clears all browsing data for a pending clear request, then chains navigation to `target`
+/// strictly inside the async completion handler on macOS (avoiding a fire-and-forget race).
+fn clear_all_browsing_data_then_load(app: &AppHandle, w: &Webview, target: Url) {
+    #[cfg(target_os = "macos")]
+    {
+        let next = (app.clone(), w.clone(), target.clone());
+        let res = w.with_webview(move |platform| {
+            use objc2_foundation::{NSDate, NSString};
+            let Some(mtm) = objc2::MainThreadMarker::new() else {
+                if let Some((app, w, target)) = Some(next) {
+                    if let Some(p) = pending_marker(&app) {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    record_cache_ua(&app);
+                    let _ = w.navigate(target);
+                }
+                return;
+            };
+            let wk = unsafe { &*(platform.inner() as *const objc2_web_kit::WKWebView) };
+            let store = unsafe { wk.configuration().websiteDataStore() };
+            let types = unsafe { objc2_web_kit::WKWebsiteDataStore::allWebsiteDataTypes(mtm) };
+            let pending = std::cell::Cell::new(Some(next));
+            let done = block2::RcBlock::new(move || {
+                if let Some((app, w, target)) = pending.take() {
+                    if let Some(p) = pending_marker(&app) {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    logging::info("browser", "pending browsing data cleared", Value::Null);
+                    record_cache_ua(&app);
+                    let _ = w.with_webview(move |platform| {
+                        let wk = unsafe { &*(platform.inner() as *const objc2_web_kit::WKWebView) };
+                        let ua = NSString::from_str(modern_chrome_user_agent());
+                        unsafe { wk.setCustomUserAgent(Some(&ua)) };
+                    });
+                    let _ = w.navigate(target);
+                }
+            });
+            unsafe {
+                store.removeDataOfTypes_modifiedSince_completionHandler(
+                    &types,
+                    &NSDate::distantPast(),
+                    &done,
+                )
+            };
+        });
+        if res.is_ok() {
+            return;
+        }
+    }
+    let _ = w.clear_all_browsing_data();
+    if let Some(p) = pending_marker(app) {
+        let _ = std::fs::remove_file(p);
+    }
+    logging::info("browser", "pending browsing data cleared", Value::Null);
+    record_cache_ua(app);
     let _ = w.navigate(target);
 }
 
@@ -440,17 +800,50 @@ fn builder(app: &AppHandle, id: &str, label: &str, url: Url) -> WebviewBuilder<t
             }
             ok
         })
-        .on_page_load(move |_w, p| {
-            let url = p.url().as_str();
+        .on_page_load(move |w, p| {
+            let page_url = p.url();
+            let url = page_url.as_str();
             match p.event() {
                 PageLoadEvent::Started => {
+                    if let Some(recovered) = recover_legacy_ua_url(page_url) {
+                        if let Some(target) = try_begin_downgrade_recovery(&i2, &recovered) {
+                            logging::info(
+                                "browser",
+                                "legacy-ua downgrade redirect detected, clearing cache and retrying",
+                                json!({ "id": &i2, "origin": crate::net::origin(target.as_str()) }),
+                            );
+                            reset_http_cache_then_load(&a2, &w, target);
+                            return;
+                        }
+                    } else {
+                        note_non_downgrade_start(&i2, page_url);
+                    }
                     emit(&a2, &i2, "loading", json!({ "url": url }));
                     emit(&a2, &i2, "url", json!({ "url": url }));
                 }
-                PageLoadEvent::Finished => emit(&a2, &i2, "loaded", json!({ "url": url })),
+                PageLoadEvent::Finished => {
+                    if let Some(recovered) = recover_legacy_ua_url(page_url) {
+                        if let Some(target) = try_begin_downgrade_recovery(&i2, &recovered) {
+                            logging::info(
+                                "browser",
+                                "legacy-ua downgrade page detected after load, clearing cache and retrying",
+                                json!({ "id": &i2, "origin": crate::net::origin(target.as_str()) }),
+                            );
+                            reset_http_cache_then_load(&a2, &w, target);
+                            return;
+                        }
+                    } else {
+                        note_non_downgrade_finished(&i2, page_url);
+                    }
+                    emit(&a2, &i2, "loaded", json!({ "url": url }));
+                    reapply_panel_state_after_load(&w, &i2);
+                }
             }
         })
         .on_document_title_changed(move |_w, title| {
+            if on_guest_title(&a3, &i3, &title) {
+                return;
+            }
             if crate::browser_ai::on_rpc_title(&a3, &i3, &title) {
                 return;
             }
@@ -510,7 +903,7 @@ fn builder(app: &AppHandle, id: &str, label: &str, url: Url) -> WebviewBuilder<t
         })
         .user_agent(modern_chrome_user_agent())
         .initialization_script("if(!window.chrome){window.chrome={runtime:{}};}")
-        .devtools(cfg!(debug_assertions));
+        .devtools(true);
     #[cfg(target_os = "macos")]
     {
         b = if macos_major() >= 14 {
@@ -540,11 +933,21 @@ fn parse_target(app: &AppHandle, input: &str) -> Result<Url, String> {
     let engine = config_str("/browser/searchEngine").unwrap_or_else(|| "bing".into());
     let target = normalize_input(input, &engine).ok_or_else(|| "地址不能为空".to_string())?;
     let target = Url::parse(&target).map_err(|_| "地址不对".to_string())?;
-    if allowed(&target, dev_url(app).as_ref()) {
-        Ok(target)
-    } else {
-        Err(REFUSED.into())
+    let dev = dev_url(app);
+    if !allowed(&target, dev.as_ref()) {
+        return Err(REFUSED.into());
     }
+    if let Some(recovered) = recover_legacy_ua_url(&target) {
+        if allowed(&recovered, dev.as_ref()) {
+            logging::info(
+                "browser",
+                "recovered legacy-ua downgrade url before load",
+                json!({ "origin": crate::net::origin(recovered.as_str()) }),
+            );
+            return Ok(recovered);
+        }
+    }
+    Ok(target)
 }
 
 fn open(app: &AppHandle, id: &str, url: &str, rect: Rect) -> Result<(), String> {
@@ -576,20 +979,17 @@ fn open(app: &AppHandle, id: &str, url: &str, rect: Rect) -> Result<(), String> 
     } else {
         target.clone()
     };
+    let guest_token = ensure_panel_token(id);
     let w = window
         .add_child(builder(app, id, &label, first_url), pos, size)
         .map_err(|e| {
+            remove_panel_state(id);
             logging::warn("browser", "panel failed", json!({ "error": e.to_string() }));
             format!("无法打开内置浏览器：{e}")
         })?;
+    attach_guest_handler(app, &w, id, &guest_token);
     if clear_first {
-        let _ = w.clear_all_browsing_data();
-        if let Some(p) = pending_marker(app) {
-            let _ = std::fs::remove_file(p);
-        }
-        logging::info("browser", "pending browsing data cleared", Value::Null);
-        record_cache_ua(app);
-        let _ = w.navigate(target.clone());
+        clear_all_browsing_data_then_load(app, &w, target.clone());
     } else if reset_cache {
         reset_http_cache_then_load(app, &w, target.clone());
     }
@@ -763,9 +1163,11 @@ pub async fn browser_set_visible(app: AppHandle, id: String, visible: bool) -> R
 
 #[tauri::command]
 pub async fn browser_close(app: AppHandle, id: String) -> Result<(), String> {
+    remove_panel_state(&id);
     let Ok(w) = panel(&app, &id) else {
         return Ok(());
     };
+    detach_guest_handler(&w);
     w.close().map_err(|e| e.to_string())?;
     logging::info("browser", "panel closed", json!({ "id": id }));
     Ok(())
@@ -914,6 +1316,1456 @@ pub async fn browser_snapshot(app: AppHandle, id: String) -> Result<Option<Strin
     }
 }
 
+// ---------------------------------------------------------------------------
+// Isolated Guest Event Bridge (macOS WKScriptMessageHandler + cross-platform title fallback)
+// ---------------------------------------------------------------------------
+
+fn decode_base64_str(input: &str) -> Result<String, String> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+        .collect();
+    let mut out = Vec::with_capacity((clean.len() * 3) / 4);
+    let mut i = 0;
+    while i + 1 < clean.len() {
+        let b0 = val(clean[i]).ok_or_else(|| "invalid base64 char".to_string())?;
+        let b1 = val(clean[i + 1]).ok_or_else(|| "invalid base64 char".to_string())?;
+        out.push((b0 << 2) | (b1 >> 4));
+        if i + 2 < clean.len() {
+            let b2 = val(clean[i + 2]).ok_or_else(|| "invalid base64 char".to_string())?;
+            out.push((b1 << 4) | (b2 >> 2));
+            if i + 3 < clean.len() {
+                let b3 = val(clean[i + 3]).ok_or_else(|| "invalid base64 char".to_string())?;
+                out.push((b2 << 6) | b3);
+            }
+        }
+        i += 4;
+    }
+    String::from_utf8(out).map_err(|e| format!("invalid utf8 payload: {e}"))
+}
+
+fn is_allowed_guest_event_kind(kind: &str) -> bool {
+    matches!(kind, "grab-hover" | "grab-pick" | "grab-cancel" | "pin-click")
+}
+
+fn handle_guest_message_json(app: &AppHandle, panel_id: &str, expected_token: &str, raw_json: &str) {
+    let Ok(mut val) = serde_json::from_str::<Value>(raw_json) else {
+        return;
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    let Some(token) = obj.remove("token").and_then(|v| v.as_str().map(str::to_string)) else {
+        return;
+    };
+    if !constant_time_eq(&token, expected_token) {
+        return;
+    }
+    let Some(kind) = obj.get("kind").and_then(Value::as_str) else {
+        return;
+    };
+    if !is_allowed_guest_event_kind(kind) {
+        return;
+    }
+    obj.insert("id".to_string(), Value::String(panel_id.to_string()));
+    let _ = app.emit_to("main", GUEST_EVENT, Value::Object(std::mem::take(obj)));
+}
+
+fn parse_guest_title(title: &str) -> Option<(&str, &str)> {
+    let rest = title.strip_prefix(GUEST_TITLE_PREFIX)?;
+    let (token, b64) = rest.split_once(':')?;
+    if token.is_empty() || b64.is_empty() {
+        return None;
+    }
+    Some((token, b64))
+}
+
+/// Cross-platform fallback for guest push events encoded in `document.title` when
+/// macOS `WKScriptMessageHandler` is unavailable. Returns `true` if intercepted.
+fn on_guest_title(app: &AppHandle, panel_id: &str, title: &str) -> bool {
+    if !title.starts_with(GUEST_TITLE_PREFIX) {
+        return false;
+    }
+    let Some((token, b64)) = parse_guest_title(title) else {
+        return true;
+    };
+    let expected = {
+        let guard = panel_states().lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(panel_id).map(|s| s.guest_token.clone())
+    };
+    let Some(expected_token) = expected else {
+        return true;
+    };
+    if !constant_time_eq(token, &expected_token) {
+        return true;
+    }
+    if let Ok(decoded) = decode_base64_str(b64) {
+        handle_guest_message_json(app, panel_id, &expected_token, &decoded);
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+mod mac_guest {
+    use super::*;
+    use objc2::rc::Retained;
+    use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+    use objc2::{define_class, msg_send, DeclaredClass, MainThreadMarker, MainThreadOnly};
+    use objc2_foundation::NSString;
+    use objc2_web_kit::{
+        WKContentWorld, WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKWebView,
+    };
+
+    pub(super) struct GuestHandlerIvars {
+        app: AppHandle,
+        panel_id: String,
+        token: String,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "HerdrPocketGuestMessageHandler"]
+        #[ivars = GuestHandlerIvars]
+        pub(super) struct HpGuestMessageHandler;
+
+        unsafe impl NSObjectProtocol for HpGuestMessageHandler {}
+
+        unsafe impl WKScriptMessageHandler for HpGuestMessageHandler {
+            #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+            unsafe fn user_content_controller_did_receive_script_message(
+                &self,
+                _user_content_controller: &WKUserContentController,
+                message: &WKScriptMessage,
+            ) {
+                let body = unsafe { message.body() };
+                let Some(raw_ns) = body.downcast_ref::<NSString>() else {
+                    return;
+                };
+                let raw = raw_ns.to_string();
+                let ivars = self.ivars();
+                handle_guest_message_json(&ivars.app, &ivars.panel_id, &ivars.token, &raw);
+            }
+        }
+    );
+
+    impl HpGuestMessageHandler {
+        pub(super) fn new(
+            mtm: MainThreadMarker,
+            app: AppHandle,
+            panel_id: String,
+            token: String,
+        ) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(GuestHandlerIvars {
+                app,
+                panel_id,
+                token,
+            });
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    pub(super) fn attach(app: &AppHandle, w: &Webview, id: &str, token: &str) {
+        let app_c = app.clone();
+        let id_c = id.to_string();
+        let tok_c = token.to_string();
+        let _ = w.with_webview(move |platform| {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let wk = unsafe { &*(platform.inner() as *const WKWebView) };
+            let ucc = unsafe { wk.configuration().userContentController() };
+            let world = unsafe { WKContentWorld::defaultClientWorld(mtm) };
+            let name = NSString::from_str(GUEST_HANDLER_NAME);
+            unsafe {
+                ucc.removeScriptMessageHandlerForName_contentWorld(&name, &world);
+            }
+            let handler = HpGuestMessageHandler::new(mtm, app_c, id_c, tok_c);
+            let proto = ProtocolObject::from_ref(&*handler);
+            unsafe {
+                ucc.addScriptMessageHandler_contentWorld_name(proto, &world, &name);
+            }
+        });
+    }
+
+    pub(super) fn detach(w: &Webview) {
+        let _ = w.with_webview(|platform| {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let wk = unsafe { &*(platform.inner() as *const WKWebView) };
+            let ucc = unsafe { wk.configuration().userContentController() };
+            let world = unsafe { WKContentWorld::defaultClientWorld(mtm) };
+            let name = NSString::from_str(GUEST_HANDLER_NAME);
+            unsafe {
+                ucc.removeScriptMessageHandlerForName_contentWorld(&name, &world);
+            }
+        });
+    }
+}
+
+fn attach_guest_handler(app: &AppHandle, w: &Webview, id: &str, token: &str) {
+    #[cfg(target_os = "macos")]
+    mac_guest::attach(app, w, id, token);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, w, id, token);
+    }
+}
+
+fn detach_guest_handler(w: &Webview) {
+    #[cfg(target_os = "macos")]
+    mac_guest::detach(w);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = w;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON-wrapped Script Evaluation (isolated defaultClientWorld + cross-platform fallback)
+// ---------------------------------------------------------------------------
+
+fn wrap_eval_js(js: &str) -> String {
+    let trimmed = js.trim();
+    if trimmed.is_empty() {
+        return "(function(){return JSON.stringify({ok:true,data:null});})()".to_string();
+    }
+    let is_iife_expr = trimmed.starts_with("(function")
+        || trimmed.starts_with("(()")
+        || trimmed.starts_with("((function")
+        || trimmed.starts_with("(async");
+    let looks_like_statements = !is_iife_expr
+        && (trimmed.starts_with("return ")
+            || trimmed.starts_with("return;")
+            || trimmed.starts_with("return(")
+            || trimmed.starts_with("var ")
+            || trimmed.starts_with("let ")
+            || trimmed.starts_with("const ")
+            || trimmed.starts_with("if ")
+            || trimmed.starts_with("if(")
+            || trimmed.starts_with("for ")
+            || trimmed.starts_with("for(")
+            || trimmed.starts_with("while ")
+            || trimmed.starts_with("while(")
+            || trimmed.starts_with("try ")
+            || trimmed.starts_with("try{")
+            || trimmed.starts_with("throw ")
+            || trimmed.starts_with("function ")
+            || trimmed.contains(';'));
+    if looks_like_statements {
+        format!(
+            "(function(){{try{{var __r=(function(){{\n{trimmed}\n}})();return JSON.stringify({{ok:true,data:__r===undefined?null:__r}});}}catch(e){{return JSON.stringify({{ok:false,error:String(e&&e.message||e)}});}}}})()"
+        )
+    } else {
+        format!(
+            "(function(){{try{{var __r=({trimmed});return JSON.stringify({{ok:true,data:__r===undefined?null:__r}});}}catch(e){{return JSON.stringify({{ok:false,error:String(e&&e.message||e)}});}}}})()"
+        )
+    }
+}
+
+fn parse_eval_envelope(raw: &str) -> Result<Value, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Value::Null);
+    }
+    let first: Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("invalid eval json response: {e}"))?;
+    let envelope = match first {
+        Value::String(inner) => serde_json::from_str::<Value>(&inner).unwrap_or(Value::String(inner)),
+        other => other,
+    };
+    if let Some(obj) = envelope.as_object() {
+        if let Some(ok) = obj.get("ok").and_then(Value::as_bool) {
+            return if ok {
+                Ok(obj.get("data").cloned().unwrap_or(Value::Null))
+            } else {
+                Err(obj
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("script evaluation failed")
+                    .to_string())
+            };
+        }
+    }
+    Ok(envelope)
+}
+
+async fn eval_webview_json(
+    w: &Webview,
+    js: &str,
+    isolated_world: bool,
+    timeout_ms: u64,
+) -> Result<Value, String> {
+    let wrapped = wrap_eval_js(js);
+
+    #[cfg(target_os = "macos")]
+    if isolated_world {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+        let tx_cell = Arc::new(Mutex::new(Some(tx)));
+        let tx_err = Arc::clone(&tx_cell);
+        let script = wrapped.clone();
+        let res = w.with_webview(move |platform| {
+            let Some(mtm) = objc2::MainThreadMarker::new() else {
+                if let Some(t) = tx_cell.lock().ok().and_then(|mut g| g.take()) {
+                    let _ = t.send(Err("not on the main thread".into()));
+                }
+                return;
+            };
+            let wk = unsafe { &*(platform.inner() as *const objc2_web_kit::WKWebView) };
+            let world = unsafe { objc2_web_kit::WKContentWorld::defaultClientWorld(mtm) };
+            let ns_js = objc2_foundation::NSString::from_str(&script);
+            let tx_done = Arc::clone(&tx_cell);
+            let handler = block2::RcBlock::new(
+                move |val: *mut objc2::runtime::AnyObject, err: *mut objc2_foundation::NSError| {
+                    let out = if !err.is_null() {
+                        Err(unsafe { (*err).localizedDescription().to_string() })
+                    } else if !val.is_null() {
+                        let obj = unsafe { &*val };
+                        if let Some(ns_str) = obj.downcast_ref::<objc2_foundation::NSString>() {
+                            Ok(ns_str.to_string())
+                        } else {
+                            Ok(String::new())
+                        }
+                    } else {
+                        Ok(String::new())
+                    };
+                    if let Some(t) = tx_done.lock().ok().and_then(|mut g| g.take()) {
+                        let _ = t.send(out);
+                    }
+                },
+            );
+            unsafe {
+                wk.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+                    &ns_js,
+                    None,
+                    &world,
+                    Some(&handler),
+                );
+            }
+        });
+        if let Err(e) = res {
+            if let Some(t) = tx_err.lock().ok().and_then(|mut g| g.take()) {
+                let _ = t.send(Err(e.to_string()));
+            }
+            return Err(e.to_string());
+        }
+        return match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
+            Ok(Ok(Ok(raw))) => parse_eval_envelope(&raw),
+            Ok(Ok(Err(e))) => Err(e),
+            Ok(Err(_)) => Err("浏览器脚本回调通道已关闭".into()),
+            Err(_) => Err("浏览器页面脚本响应超时".into()),
+        };
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    let _ = isolated_world;
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    let tx_cell = Arc::new(Mutex::new(Some(tx)));
+    let tx_cb = Arc::clone(&tx_cell);
+    w.eval_with_callback(wrapped, move |raw| {
+        if let Some(t) = tx_cb.lock().ok().and_then(|mut g| g.take()) {
+            let _ = t.send(raw);
+        }
+    })
+    .map_err(|e| e.to_string())?;
+
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
+        Ok(Ok(raw)) => parse_eval_envelope(&raw),
+        Ok(Err(_)) => Err("浏览器脚本回调通道已关闭".into()),
+        Err(_) => Err("浏览器页面脚本响应超时".into()),
+    }
+}
+
+fn fire_and_forget_isolated_js(w: &Webview, js: String) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = w.with_webview(move |platform| {
+            let Some(mtm) = objc2::MainThreadMarker::new() else {
+                return;
+            };
+            let wk = unsafe { &*(platform.inner() as *const objc2_web_kit::WKWebView) };
+            let world = unsafe { objc2_web_kit::WKContentWorld::defaultClientWorld(mtm) };
+            let ns_js = objc2_foundation::NSString::from_str(&js);
+            unsafe {
+                wk.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+                    &ns_js, None, &world, None,
+                );
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = w.eval(&js);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guest Grab & Numbered Pins Runtime + Find-in-Page + Color Scheme Scripts
+// ---------------------------------------------------------------------------
+
+const GUEST_RUNTIME_JS: &str = r###"
+(function(token, titlePrefix, handlerName){
+  var g = globalThis;
+  if (g.__hpGuestRt && g.__hpGuestRt.__v === 1) {
+    g.__hpGuestRt.token = token;
+    return g.__hpGuestRt;
+  }
+
+  var state = {
+    __v: 1,
+    token: token,
+    mode: "off",
+    pins: [],
+    rootHost: null,
+    shadow: null,
+    hoverBox: null,
+    hoverBadge: null,
+    pinsLayer: null,
+    pinEls: new Map(),
+    listenersOn: false,
+    pinTrackOn: false,
+    mutationObserver: null,
+    hoverRaf: 0,
+    pinRaf: 0,
+    pendingHoverPt: null,
+    lastHoverEl: null
+  };
+
+  function send(obj) {
+    try {
+      var payload = Object.assign({}, obj, { token: state.token });
+      var encoded = JSON.stringify(payload);
+      if (
+        typeof window !== "undefined" &&
+        window.webkit &&
+        window.webkit.messageHandlers &&
+        window.webkit.messageHandlers[handlerName]
+      ) {
+        window.webkit.messageHandlers[handlerName].postMessage(encoded);
+        return;
+      }
+      var prev = document.title || "";
+      var b64 = btoa(unescape(encodeURIComponent(encoded)));
+      document.title = titlePrefix + state.token + ":" + b64;
+      setTimeout(function() {
+        if (document.title.indexOf(titlePrefix) === 0) {
+          document.title = prev;
+        }
+      }, 20);
+    } catch (_e) {}
+  }
+
+  function cssEscape(str) {
+    if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+      return CSS.escape(str);
+    }
+    return String(str).replace(/[^a-zA-Z0-9_-]/g, function(ch) {
+      return "\\" + ch;
+    });
+  }
+
+  function getClassString(el) {
+    if (!el) return "";
+    if (typeof el.className === "string") return el.className.trim();
+    if (el.className && typeof el.className.baseVal === "string") return el.className.baseVal.trim();
+    return "";
+  }
+
+  function simplePart(el) {
+    if (!el || el.nodeType !== 1) return "";
+    if (el.id) {
+      return "#" + cssEscape(el.id);
+    }
+    var tag = (el.tagName || "div").toLowerCase();
+    var cls = getClassString(el)
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map(function(c) { return "." + cssEscape(c); })
+      .join("");
+    return tag + cls;
+  }
+
+  function isUnique(sel) {
+    try {
+      return document.querySelectorAll(sel).length === 1;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function nthPart(el) {
+    var base = simplePart(el);
+    if (!el.parentElement) return base;
+    var tag = el.tagName;
+    var idx = 1;
+    var sib = el.previousElementSibling;
+    while (sib) {
+      if (sib.tagName === tag) idx += 1;
+      sib = sib.previousElementSibling;
+    }
+    return base + ":nth-of-type(" + idx + ")";
+  }
+
+  function buildUniqueSelector(el) {
+    if (!el || el.nodeType !== 1) return "element";
+    if (el.id) {
+      var idSel = "#" + cssEscape(el.id);
+      if (isUnique(idSel)) return idSel.slice(0, 700);
+    }
+    var own = simplePart(el);
+    if (isUnique(own)) return own.slice(0, 700);
+    var parts = [];
+    var cur = el;
+    for (var depth = 0; cur && cur.nodeType === 1 && depth < 6; depth += 1) {
+      var seg = cur.id ? "#" + cssEscape(cur.id) : nthPart(cur);
+      parts.unshift(seg);
+      var candidate = parts.join(" > ");
+      if (cur.id || isUnique(candidate)) {
+        return candidate.slice(0, 700);
+      }
+      cur = cur.parentElement;
+    }
+    return parts.join(" > ").slice(0, 700) || own;
+  }
+
+  function sanitizeUrl(raw) {
+    try {
+      var u = new URL(raw);
+      if (u.protocol === "http:" || u.protocol === "https:" || u.protocol === "file:") {
+        u.search = "";
+        u.hash = "";
+        return u.toString();
+      }
+      return raw === "about:blank" ? "about:blank" : "";
+    } catch (_e) {
+      return raw === "about:blank" ? "about:blank" : "";
+    }
+  }
+
+  function isElementFixed(el) {
+    var cur = el;
+    while (cur && cur.nodeType === 1) {
+      var pos = window.getComputedStyle(cur).position;
+      if (pos === "fixed" || pos === "sticky") return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function implicitRole(el) {
+    var explicit = el.getAttribute && el.getAttribute("role");
+    if (explicit) return explicit.trim().slice(0, 100);
+    var tag = (el.tagName || "").toLowerCase();
+    if (tag === "button") return "button";
+    if (tag === "a" && el.hasAttribute("href")) return "link";
+    if (tag === "img") return "img";
+    if (tag === "nav") return "navigation";
+    if (tag === "main") return "main";
+    if (tag === "header") return "banner";
+    if (tag === "footer") return "contentinfo";
+    if (tag === "textarea") return "textbox";
+    if (tag === "select") return "combobox";
+    if (tag === "input") {
+      var t = (el.getAttribute("type") || "text").toLowerCase();
+      if (t === "checkbox") return "checkbox";
+      if (t === "radio") return "radio";
+      if (t === "submit" || t === "button" || t === "reset") return "button";
+      return "textbox";
+    }
+    return "";
+  }
+
+  function accessibleName(el) {
+    var aria = el.getAttribute && el.getAttribute("aria-label");
+    if (aria && aria.trim()) return aria.trim().slice(0, 300);
+    var alt = el.getAttribute && el.getAttribute("alt");
+    if (alt && alt.trim()) return alt.trim().slice(0, 300);
+    var title = el.getAttribute && el.getAttribute("title");
+    if (title && title.trim()) return title.trim().slice(0, 300);
+    var placeholder = el.getAttribute && el.getAttribute("placeholder");
+    if (placeholder && placeholder.trim()) return placeholder.trim().slice(0, 300);
+    var txt = (el.textContent || "").trim().replace(/\s+/g, " ");
+    return txt.slice(0, 120);
+  }
+
+  function buildPayload(el) {
+    var rect = el.getBoundingClientRect();
+    var cs = window.getComputedStyle(el);
+    var attrs = {};
+    var attrList = el.attributes || [];
+    for (var i = 0; i < attrList.length && i < 24; i += 1) {
+      var a = attrList[i];
+      if (!a || !a.name) continue;
+      attrs[a.name] = String(a.value || "").slice(0, 300);
+    }
+    var fullParts = [];
+    var ancestors = [];
+    var cur = el;
+    while (cur && cur.nodeType === 1 && fullParts.length < 12) {
+      var p = simplePart(cur);
+      fullParts.unshift(p);
+      if (cur !== el && ancestors.length < 10) ancestors.unshift(p);
+      cur = cur.parentElement;
+    }
+    var nearbyText = [];
+    var nearbyElements = [];
+    if (el.parentElement) {
+      var children = el.parentElement.children;
+      for (var j = 0; j < children.length; j += 1) {
+        var sib = children[j];
+        if (sib === el || sib === state.rootHost) continue;
+        var stxt = (sib.textContent || "").trim().replace(/\s+/g, " ").slice(0, 200);
+        if (stxt && nearbyText.length < 10) nearbyText.push(stxt);
+        if (nearbyElements.length < 6) nearbyElements.push(simplePart(sib).slice(0, 160));
+      }
+    }
+    var selObj = window.getSelection ? window.getSelection() : null;
+    var sx = window.scrollX || 0;
+    var sy = window.scrollY || 0;
+    return {
+      page: {
+        sanitizedUrl: sanitizeUrl(window.location.href),
+        title: (document.title || "").slice(0, 300),
+        viewportWidth: window.innerWidth || 0,
+        viewportHeight: window.innerHeight || 0,
+        scrollX: sx,
+        scrollY: sy,
+        capturedAt: new Date().toISOString()
+      },
+      target: {
+        tagName: (el.tagName || "element").toLowerCase(),
+        selector: buildUniqueSelector(el),
+        elementPath: fullParts.slice(-4).join(" > ").slice(0, 900),
+        fullPath: fullParts.join(" > ").slice(0, 900),
+        cssClasses: getClassString(el).slice(0, 500),
+        textSnippet: (el.textContent || "").trim().replace(/\s+/g, " ").slice(0, 200),
+        selectedText: selObj ? String(selObj).trim().slice(0, 500) : "",
+        htmlSnippet: (el.outerHTML || "").slice(0, 4096),
+        sourceFile: "",
+        reactComponents: "",
+        nearbyElements: nearbyElements,
+        isFixed: isElementFixed(el),
+        attributes: attrs,
+        accessibility: {
+          role: implicitRole(el),
+          accessibleName: accessibleName(el)
+        },
+        rectViewport: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
+        rectPage: { x: rect.left + sx, y: rect.top + sy, width: rect.width, height: rect.height },
+        computedStyles: {
+          display: cs.display,
+          position: cs.position,
+          color: cs.color,
+          backgroundColor: cs.backgroundColor,
+          fontSize: cs.fontSize,
+          fontWeight: cs.fontWeight,
+          fontFamily: cs.fontFamily,
+          lineHeight: cs.lineHeight,
+          padding: cs.padding,
+          margin: cs.margin,
+          borderRadius: cs.borderRadius,
+          width: cs.width,
+          height: cs.height,
+          opacity: cs.opacity,
+          zIndex: cs.zIndex
+        }
+      },
+      nearbyText: nearbyText,
+      ancestorPath: ancestors,
+      screenshot: null
+    };
+  }
+
+  function ensureRoot() {
+    if (state.rootHost && document.documentElement && document.documentElement.contains(state.rootHost)) {
+      return true;
+    }
+    if (!document.documentElement) return false;
+    var existing = document.getElementById("__hp_grab_root__");
+    if (existing) existing.remove();
+    var host = document.createElement("div");
+    host.id = "__hp_grab_root__";
+    host.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:visible;";
+    var shadow = host.attachShadow({ mode: "closed" });
+    var style = document.createElement("style");
+    style.textContent = [
+      ".hp-hover-box{position:fixed;border:2px solid #F27BA6;border-radius:4px;background:rgba(242,123,166,0.12);box-shadow:0 0 0 1px rgba(255,255,255,0.72);pointer-events:none;display:none;box-sizing:border-box;}",
+      ".hp-hover-badge{position:fixed;background:#2A2231;color:#FFF6F9;border:1px solid rgba(242,123,166,0.65);border-radius:6px;padding:2px 7px;font:600 11px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:nowrap;max-width:340px;overflow:hidden;text-overflow:ellipsis;pointer-events:none;display:none;box-shadow:0 4px 12px rgba(0,0,0,0.22);}",
+      ".hp-pins-layer{position:fixed;inset:0;pointer-events:none;}",
+      ".hp-pin{position:fixed;width:24px;height:24px;margin:-12px 0 0 -12px;border-radius:999px;background:#F27BA6;color:#FFFFFF;border:2px solid #FFFFFF;box-shadow:0 2px 8px rgba(42,34,49,0.28);font:700 11px/1 -apple-system,BlinkMacSystemFont,sans-serif;display:flex;align-items:center;justify-content:center;cursor:pointer;pointer-events:auto;user-select:none;padding:0;transition:transform 120ms ease,box-shadow 120ms ease;}",
+      ".hp-pin:hover{transform:scale(1.14);}",
+      ".hp-pin.is-question{background:#B67AF2;}",
+      ".hp-pin.is-active{transform:scale(1.18);box-shadow:0 0 0 3px rgba(242,123,166,0.45),0 3px 10px rgba(42,34,49,0.34);}"
+    ].join("\n");
+    shadow.appendChild(style);
+    var hoverBox = document.createElement("div");
+    hoverBox.className = "hp-hover-box";
+    var hoverBadge = document.createElement("div");
+    hoverBadge.className = "hp-hover-badge";
+    var pinsLayer = document.createElement("div");
+    pinsLayer.className = "hp-pins-layer";
+    shadow.appendChild(hoverBox);
+    shadow.appendChild(hoverBadge);
+    shadow.appendChild(pinsLayer);
+    document.documentElement.appendChild(host);
+    state.rootHost = host;
+    state.shadow = shadow;
+    state.hoverBox = hoverBox;
+    state.hoverBadge = hoverBadge;
+    state.pinsLayer = pinsLayer;
+    state.pinEls.clear();
+    return true;
+  }
+
+  function hideHover() {
+    if (state.hoverBox) state.hoverBox.style.display = "none";
+    if (state.hoverBadge) state.hoverBadge.style.display = "none";
+    state.lastHoverEl = null;
+  }
+
+  function maybeCleanupRoot() {
+    if (state.mode === "off" && state.pins.length === 0) {
+      hideHover();
+      if (state.rootHost) {
+        state.rootHost.remove();
+        state.rootHost = null;
+        state.shadow = null;
+        state.hoverBox = null;
+        state.hoverBadge = null;
+        state.pinsLayer = null;
+        state.pinEls.clear();
+      }
+    }
+  }
+
+  function pickElementAt(x, y) {
+    var el = document.elementFromPoint(x, y);
+    if (!el || el === state.rootHost) return null;
+    if (el === document.documentElement || el === document.body) return el;
+    return el;
+  }
+
+  function updateHoverNow() {
+    state.hoverRaf = 0;
+    if (state.mode === "off" || !state.pendingHoverPt) return;
+    var pt = state.pendingHoverPt;
+    state.pendingHoverPt = null;
+    if (!ensureRoot()) return;
+    var el = pickElementAt(pt.x, pt.y);
+    if (!el) {
+      hideHover();
+      return;
+    }
+    var r = el.getBoundingClientRect();
+    state.hoverBox.style.display = "block";
+    state.hoverBox.style.left = Math.round(r.left) + "px";
+    state.hoverBox.style.top = Math.round(r.top) + "px";
+    state.hoverBox.style.width = Math.max(2, Math.round(r.width)) + "px";
+    state.hoverBox.style.height = Math.max(2, Math.round(r.height)) + "px";
+
+    var sel = simplePart(el);
+    state.hoverBadge.textContent = sel + " (" + Math.round(r.width) + "x" + Math.round(r.height) + ")";
+    state.hoverBadge.style.display = "block";
+    var badgeTop = r.top >= 28 ? r.top - 24 : Math.min(window.innerHeight - 26, r.bottom + 6);
+    var badgeLeft = Math.max(6, Math.min(window.innerWidth - 220, r.left));
+    state.hoverBadge.style.left = Math.round(badgeLeft) + "px";
+    state.hoverBadge.style.top = Math.round(Math.max(4, badgeTop)) + "px";
+
+    if (el !== state.lastHoverEl) {
+      state.lastHoverEl = el;
+      send({
+        kind: "grab-hover",
+        rect: { x: r.left, y: r.top, width: r.width, height: r.height },
+        tagName: (el.tagName || "element").toLowerCase(),
+        selector: sel
+      });
+    }
+  }
+
+  function onPointerMove(e) {
+    if (state.mode === "off") return;
+    state.pendingHoverPt = { x: e.clientX, y: e.clientY };
+    if (!state.hoverRaf) {
+      state.hoverRaf = requestAnimationFrame(updateHoverNow);
+    }
+  }
+
+  function onPick(e) {
+    if (state.mode === "off") return;
+    if (e.target === state.rootHost) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    var el = pickElementAt(e.clientX, e.clientY);
+    if (!el) return;
+    hideHover();
+    var payload = buildPayload(el);
+    send({
+      kind: "grab-pick",
+      viaContextMenu: e.type === "contextmenu",
+      payload: payload
+    });
+  }
+
+  function onKeyDown(e) {
+    if (state.mode === "off") return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      setMode("off");
+      send({ kind: "grab-cancel" });
+    }
+  }
+
+  function attachGrabListeners() {
+    if (state.listenersOn) return;
+    state.listenersOn = true;
+    document.addEventListener("pointermove", onPointerMove, true);
+    document.addEventListener("click", onPick, true);
+    document.addEventListener("contextmenu", onPick, true);
+    document.addEventListener("keydown", onKeyDown, true);
+  }
+
+  function detachGrabListeners() {
+    if (!state.listenersOn) return;
+    state.listenersOn = false;
+    document.removeEventListener("pointermove", onPointerMove, true);
+    document.removeEventListener("click", onPick, true);
+    document.removeEventListener("contextmenu", onPick, true);
+    document.removeEventListener("keydown", onKeyDown, true);
+    if (state.hoverRaf) {
+      cancelAnimationFrame(state.hoverRaf);
+      state.hoverRaf = 0;
+    }
+    hideHover();
+  }
+
+  function positionPinsNow() {
+    state.pinRaf = 0;
+    if (!state.pins.length || !state.pinsLayer) return;
+    var sx = window.scrollX || 0;
+    var sy = window.scrollY || 0;
+    var vw = window.innerWidth || 0;
+    var vh = window.innerHeight || 0;
+    for (var i = 0; i < state.pins.length; i += 1) {
+      var pin = state.pins[i];
+      var btn = state.pinEls.get(pin.id);
+      if (!btn) continue;
+      var rx = null;
+      var ry = null;
+      var visible = true;
+      if (pin.selector) {
+        try {
+          var target = document.querySelector(pin.selector);
+          if (target) {
+            var r = target.getBoundingClientRect();
+            if (r.width > 0 || r.height > 0) {
+              rx = r.left + Math.max(8, r.width - 4);
+              ry = r.top + 4;
+              if (r.bottom < -24 || r.top > vh + 24 || r.right < -24 || r.left > vw + 24) {
+                visible = false;
+              }
+            }
+          }
+        } catch (_e) {}
+      }
+      if (rx === null || ry === null) {
+        var rp = pin.rectPage || { x: 0, y: 0, width: 0, height: 0 };
+        var vx = pin.isFixed ? rp.x : rp.x - sx;
+        var vy = pin.isFixed ? rp.y : rp.y - sy;
+        rx = vx + Math.max(8, (rp.width || 0) - 4);
+        ry = vy + 4;
+        if (vy + (rp.height || 0) < -24 || vy > vh + 24 || vx + (rp.width || 0) < -24 || vx > vw + 24) {
+          visible = false;
+        }
+      }
+      if (!visible) {
+        btn.style.display = "none";
+      } else {
+        btn.style.display = "flex";
+        btn.style.left = Math.round(Math.max(12, Math.min(vw - 12, rx))) + "px";
+        btn.style.top = Math.round(Math.max(12, Math.min(vh - 12, ry))) + "px";
+      }
+    }
+  }
+
+  function schedulePinUpdate() {
+    if (!state.pins.length || state.pinRaf) return;
+    state.pinRaf = requestAnimationFrame(positionPinsNow);
+  }
+
+  function attachPinTracking() {
+    if (state.pinTrackOn) return;
+    state.pinTrackOn = true;
+    window.addEventListener("scroll", schedulePinUpdate, true);
+    window.addEventListener("resize", schedulePinUpdate, true);
+    if (typeof MutationObserver === "function" && document.documentElement) {
+      state.mutationObserver = new MutationObserver(schedulePinUpdate);
+      state.mutationObserver.observe(document.body || document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["style", "class"]
+      });
+    }
+  }
+
+  function detachPinTracking() {
+    if (!state.pinTrackOn) return;
+    state.pinTrackOn = false;
+    window.removeEventListener("scroll", schedulePinUpdate, true);
+    window.removeEventListener("resize", schedulePinUpdate, true);
+    if (state.mutationObserver) {
+      state.mutationObserver.disconnect();
+      state.mutationObserver = null;
+    }
+    if (state.pinRaf) {
+      cancelAnimationFrame(state.pinRaf);
+      state.pinRaf = 0;
+    }
+  }
+
+  function setMode(nextMode) {
+    state.mode = nextMode === "grab" || nextMode === "annotate" ? nextMode : "off";
+    if (state.mode !== "off") {
+      ensureRoot();
+      attachGrabListeners();
+    } else {
+      detachGrabListeners();
+      maybeCleanupRoot();
+    }
+  }
+
+  function syncPins(nextPins) {
+    state.pins = Array.isArray(nextPins) ? nextPins : [];
+    if (state.pins.length === 0) {
+      detachPinTracking();
+      if (state.pinsLayer) {
+        state.pinsLayer.textContent = "";
+      }
+      state.pinEls.clear();
+      maybeCleanupRoot();
+      return;
+    }
+    if (!ensureRoot()) return;
+    state.pinsLayer.textContent = "";
+    state.pinEls.clear();
+    for (var i = 0; i < state.pins.length; i += 1) {
+      (function(pin) {
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "hp-pin"
+          + (pin.intent === "question" ? " is-question" : "")
+          + (pin.active ? " is-active" : "");
+        btn.textContent = String(pin.badge);
+        if (pin.commentPreview) {
+          btn.title = String(pin.commentPreview).slice(0, 120);
+        }
+        btn.addEventListener("click", function(e) {
+          e.preventDefault();
+          e.stopPropagation();
+          send({ kind: "pin-click", annotationId: pin.id });
+        });
+        state.pinsLayer.appendChild(btn);
+        state.pinEls.set(pin.id, btn);
+      })(state.pins[i]);
+    }
+    attachPinTracking();
+    positionPinsNow();
+  }
+
+  state.setMode = setMode;
+  state.syncPins = syncPins;
+  g.__hpGuestRt = state;
+  return state;
+})
+"###;
+
+const FIND_SCRIPT_JS: &str = r###"
+(function(query, opts){
+  var g = globalThis;
+  var STYLE_ID = "__hp_find_style__";
+  var HIGHLIGHT_ALL = "hp-find";
+  var HIGHLIGHT_ACTIVE = "hp-find-active";
+
+  function clearMarks() {
+    var marks = document.querySelectorAll("mark[data-hp-find]");
+    for (var i = 0; i < marks.length; i += 1) {
+      var m = marks[i];
+      var parent = m.parentNode;
+      if (!parent) continue;
+      while (m.firstChild) parent.insertBefore(m.firstChild, m);
+      parent.removeChild(m);
+      parent.normalize();
+    }
+  }
+
+  function clearAll() {
+    try {
+      if (typeof CSS !== "undefined" && CSS.highlights) {
+        CSS.highlights.delete(HIGHLIGHT_ALL);
+        CSS.highlights.delete(HIGHLIGHT_ACTIVE);
+      }
+    } catch (_e) {}
+    clearMarks();
+    var st = document.getElementById(STYLE_ID);
+    if (st) st.remove();
+    g.__hpFindState = null;
+  }
+
+  if (!opts || opts.clear || !query) {
+    clearAll();
+    return { activeMatchOrdinal: 0, matches: 0 };
+  }
+
+  var matchCase = Boolean(opts.matchCase);
+  var forward = opts.forward !== false;
+  var findNext = Boolean(opts.findNext);
+  var needle = matchCase ? query : query.toLowerCase();
+
+  var styleEl = document.getElementById(STYLE_ID);
+  if (!styleEl && document.head) {
+    styleEl = document.createElement("style");
+    styleEl.id = STYLE_ID;
+    styleEl.textContent = [
+      "::highlight(hp-find){background-color:rgba(242,123,166,0.34);color:inherit;}",
+      "::highlight(hp-find-active){background-color:#F27BA6;color:#FFFFFF;}",
+      "mark[data-hp-find]{background:rgba(242,123,166,0.34);color:inherit;border-radius:2px;padding:0;}",
+      "mark[data-hp-find-active=\"1\"]{background:#F27BA6;color:#FFFFFF;}"
+    ].join("\n");
+    document.head.appendChild(styleEl);
+  }
+
+  clearMarks();
+  var root = document.body || document.documentElement;
+  if (!root) {
+    return { activeMatchOrdinal: 0, matches: 0 };
+  }
+
+  var hits = [];
+  var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode: function(node) {
+      var p = node.parentElement;
+      if (!p) return NodeFilter.FILTER_REJECT;
+      var tag = p.tagName;
+      if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEMPLATE") {
+        return NodeFilter.FILTER_REJECT;
+      }
+      if (p.id === "__hp_grab_root__" || (p.closest && p.closest("#__hp_grab_root__"))) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      var cs = window.getComputedStyle(p);
+      if (cs.display === "none" || cs.visibility === "hidden") {
+        return NodeFilter.FILTER_REJECT;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    }
+  });
+
+  var node;
+  while ((node = walker.nextNode())) {
+    var text = node.nodeValue || "";
+    if (!text) continue;
+    var hay = matchCase ? text : text.toLowerCase();
+    var idx = hay.indexOf(needle);
+    while (idx !== -1 && hits.length < 2000) {
+      hits.push({ node: node, start: idx, end: idx + needle.length });
+      idx = hay.indexOf(needle, idx + Math.max(1, needle.length));
+    }
+  }
+
+  var total = hits.length;
+  if (total === 0) {
+    try {
+      if (typeof CSS !== "undefined" && CSS.highlights) {
+        CSS.highlights.delete(HIGHLIGHT_ALL);
+        CSS.highlights.delete(HIGHLIGHT_ACTIVE);
+      }
+    } catch (_e) {}
+    g.__hpFindState = { query: query, matchCase: matchCase, index: -1 };
+    return { activeMatchOrdinal: 0, matches: 0 };
+  }
+
+  var prev = g.__hpFindState;
+  var nextIndex;
+  if (findNext && prev && prev.query === query && prev.matchCase === matchCase && typeof prev.index === "number" && prev.index >= 0) {
+    nextIndex = (prev.index + (forward ? 1 : -1) + total) % total;
+  } else {
+    nextIndex = forward ? 0 : total - 1;
+  }
+  g.__hpFindState = { query: query, matchCase: matchCase, index: nextIndex };
+
+  var useCustomHighlight = typeof CSS !== "undefined" && Boolean(CSS.highlights) && typeof Highlight === "function";
+  if (useCustomHighlight) {
+    try {
+      var ranges = [];
+      for (var r = 0; r < hits.length; r += 1) {
+        var range = document.createRange();
+        range.setStart(hits[r].node, hits[r].start);
+        range.setEnd(hits[r].node, hits[r].end);
+        ranges.push(range);
+      }
+      CSS.highlights.set(HIGHLIGHT_ALL, new Highlight(...ranges));
+      CSS.highlights.set(HIGHLIGHT_ACTIVE, new Highlight(ranges[nextIndex]));
+      var activeEl = hits[nextIndex].node.parentElement;
+      if (activeEl && activeEl.scrollIntoView) {
+        activeEl.scrollIntoView({ block: "center", inline: "nearest" });
+      }
+      return { activeMatchOrdinal: nextIndex + 1, matches: total };
+    } catch (_e) {}
+  }
+
+  // Fallback for engines without CSS Custom Highlight API: wrap in reverse order.
+  var activeMark = null;
+  for (var k = hits.length - 1; k >= 0; k -= 1) {
+    try {
+      var h = hits[k];
+      var mr = document.createRange();
+      mr.setStart(h.node, h.start);
+      mr.setEnd(h.node, h.end);
+      var mark = document.createElement("mark");
+      mark.setAttribute("data-hp-find", "1");
+      if (k === nextIndex) {
+        mark.setAttribute("data-hp-find-active", "1");
+        activeMark = mark;
+      }
+      mr.surroundContents(mark);
+    } catch (_e) {}
+  }
+  if (activeMark && activeMark.scrollIntoView) {
+    activeMark.scrollIntoView({ block: "center", inline: "nearest" });
+  }
+  return { activeMatchOrdinal: nextIndex + 1, matches: total };
+})
+"###;
+
+fn build_guest_mode_script(token: &str, mode: &str) -> String {
+    let tok = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".into());
+    let prefix = serde_json::to_string(GUEST_TITLE_PREFIX).unwrap_or_else(|_| "\"\"".into());
+    let mode_s = serde_json::to_string(mode).unwrap_or_else(|_| "\"off\"".into());
+    format!(
+        "var __rt = ({GUEST_RUNTIME_JS})({tok}, {prefix}, \"hpGuest\"); __rt.setMode({mode_s}); return true;"
+    )
+}
+
+fn build_guest_pins_script(token: &str, pins: &[BrowserGuestPin]) -> String {
+    let tok = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".into());
+    let prefix = serde_json::to_string(GUEST_TITLE_PREFIX).unwrap_or_else(|_| "\"\"".into());
+    let pins_json = serde_json::to_string(pins).unwrap_or_else(|_| "[]".into());
+    format!(
+        "var __rt = ({GUEST_RUNTIME_JS})({tok}, {prefix}, \"hpGuest\"); __rt.syncPins({pins_json}); return true;"
+    )
+}
+
+fn build_color_scheme_css_script(scheme: &str) -> String {
+    match scheme {
+        "dark" | "light" => {
+            let cs = serde_json::to_string(scheme).unwrap_or_else(|_| "\"light\"".into());
+            format!(
+                "(function(){{var el=document.getElementById('__hp_cs__');if(!el){{el=document.createElement('style');el.id='__hp_cs__';(document.head||document.documentElement).appendChild(el);}}el.textContent=':root{{color-scheme:'+{cs}+';}}';}})()"
+            )
+        }
+        _ => "(function(){var el=document.getElementById('__hp_cs__');if(el)el.remove();})()".to_string(),
+    }
+}
+
+fn apply_color_scheme_to_webview(w: &Webview, scheme: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let scheme_owned = scheme.to_string();
+        let _ = w.with_webview(move |platform| {
+            use objc2_app_kit::{
+                NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua,
+                NSAppearanceNameDarkAqua,
+            };
+            let wk = unsafe { &*(platform.inner() as *const objc2_web_kit::WKWebView) };
+            match scheme_owned.as_str() {
+                "dark" => {
+                    if let Some(app) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) {
+                        wk.setAppearance(Some(&app));
+                    }
+                }
+                "light" => {
+                    if let Some(app) = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }) {
+                        wk.setAppearance(Some(&app));
+                    }
+                }
+                _ => {
+                    wk.setAppearance(None);
+                }
+            }
+        });
+    }
+    let css_js = build_color_scheme_css_script(scheme);
+    let _ = w.eval(&css_js);
+}
+
+fn reapply_panel_state_after_load(w: &Webview, id: &str) {
+    let snapshot = {
+        let guard = panel_states().lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(id).cloned()
+    };
+    let Some(st) = snapshot else {
+        return;
+    };
+    if st.color_scheme != "match" {
+        apply_color_scheme_to_webview(w, &st.color_scheme);
+    }
+    if st.grab_mode != "off" {
+        let js = format!(
+            "(function(){{{}}})()",
+            build_guest_mode_script(&st.guest_token, &st.grab_mode)
+        );
+        fire_and_forget_isolated_js(w, js);
+    }
+    if !st.pins.is_empty() {
+        let js = format!(
+            "(function(){{{}}})()",
+            build_guest_pins_script(&st.guest_token, &st.pins)
+        );
+        fire_and_forget_isolated_js(w, js);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native Workbench Parity Commands
+// ---------------------------------------------------------------------------
+
+/// Captures a full-resolution lossless PNG (`data:image/png;base64,...`) of an open native
+/// browser panel for screenshot markup and frozen overlay backdrops.
+#[tauri::command]
+pub async fn browser_capture_screenshot(
+    app: AppHandle,
+    id: String,
+) -> Result<Option<String>, String> {
+    let Ok(w) = panel(&app, &id) else {
+        return Ok(None);
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Option<Vec<u8>>>();
+        let tx_cell = Arc::new(Mutex::new(Some(tx)));
+        let tx_err = Arc::clone(&tx_cell);
+        let res = w.with_webview(move |platform| {
+            let Some(mtm) = objc2::MainThreadMarker::new() else {
+                if let Some(t) = tx_cell.lock().ok().and_then(|mut g| g.take()) {
+                    let _ = t.send(None);
+                }
+                return;
+            };
+            let wk: &objc2_web_kit::WKWebView =
+                unsafe { &*(platform.inner() as *const objc2_web_kit::WKWebView) };
+            let cfg = unsafe { objc2_web_kit::WKSnapshotConfiguration::new(mtm) };
+            let view_width = wk.bounds().size.width;
+            if view_width > MAX_SCREENSHOT_WIDTH_PT {
+                let capped = objc2_foundation::NSNumber::new_f64(MAX_SCREENSHOT_WIDTH_PT);
+                unsafe {
+                    cfg.setSnapshotWidth(Some(&capped));
+                }
+            }
+            unsafe {
+                cfg.setAfterScreenUpdates(true);
+            }
+            let tx_done = Arc::clone(&tx_cell);
+            let handler = block2::RcBlock::new(
+                move |image: *mut objc2_app_kit::NSImage, err: *mut objc2_foundation::NSError| {
+                    let tiff_bytes = if !err.is_null() || image.is_null() {
+                        None
+                    } else {
+                        unsafe {
+                            (&*image)
+                                .TIFFRepresentation()
+                                .map(|tiff| tiff.as_bytes_unchecked().to_vec())
+                        }
+                    };
+                    if let Some(t) = tx_done.lock().ok().and_then(|mut g| g.take()) {
+                        let _ = t.send(tiff_bytes);
+                    }
+                },
+            );
+            unsafe {
+                wk.takeSnapshotWithConfiguration_completionHandler(Some(&cfg), &handler);
+            }
+        });
+        if res.is_err() {
+            if let Some(t) = tx_err.lock().ok().and_then(|mut g| g.take()) {
+                let _ = t.send(None);
+            }
+            return Ok(None);
+        }
+        let Some(tiff_bytes) =
+            (match tokio::time::timeout(Duration::from_secs(5), rx).await {
+                Ok(Ok(val)) => val,
+                _ => None,
+            })
+        else {
+            return Ok(None);
+        };
+        let encoded = tokio::task::spawn_blocking(move || -> Option<String> {
+            unsafe {
+                let data = objc2_foundation::NSData::with_bytes(&tiff_bytes);
+                let rep = objc2_app_kit::NSBitmapImageRep::imageRepWithData(&data)?;
+                let props = objc2_foundation::NSDictionary::<
+                    objc2_app_kit::NSBitmapImageRepPropertyKey,
+                    objc2::runtime::AnyObject,
+                >::new();
+                let png = rep.representationUsingType_properties(
+                    objc2_app_kit::NSBitmapImageFileType::PNG,
+                    &props,
+                )?;
+                let bytes = png.as_bytes_unchecked();
+                if bytes.is_empty() {
+                    return None;
+                }
+                Some(format!("data:image/png;base64,{}", encode_base64(bytes)))
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+        return Ok(encoded);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = w;
+        Ok(None)
+    }
+}
+
+/// Evaluates JavaScript inside panel `id` and returns the JSON-serialized result.
+#[tauri::command]
+pub async fn browser_eval(app: AppHandle, id: String, js: String) -> Result<Value, String> {
+    let w = panel(&app, &id)?;
+    eval_webview_json(&w, &js, false, 5_000).await
+}
+
+/// Sets the Element Grab / Annotate interaction mode (`"off" | "grab" | "annotate"`) inside
+/// panel `id`'s isolated closed ShadowRoot overlay.
+#[tauri::command]
+pub async fn browser_grab_set_mode(
+    app: AppHandle,
+    id: String,
+    mode: String,
+) -> Result<(), String> {
+    let normalized = match mode.trim() {
+        "off" => "off",
+        "grab" | "copy" => "grab",
+        "annotate" => "annotate",
+        _ => return Err("无效的元素抓取模式".into()),
+    };
+    let w = panel(&app, &id)?;
+    let token = {
+        let mut guard = panel_states().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(id.clone()).or_insert_with(PanelState::new);
+        entry.grab_mode = normalized.to_string();
+        entry.guest_token.clone()
+    };
+    let script = build_guest_mode_script(&token, normalized);
+    let _ = eval_webview_json(&w, &script, true, 5_000).await?;
+    Ok(())
+}
+
+/// Syncs numbered design-annotation pin badges into panel `id`'s guest page overlay.
+#[tauri::command]
+pub async fn browser_pins_sync(
+    app: AppHandle,
+    id: String,
+    pins: Vec<BrowserGuestPin>,
+) -> Result<(), String> {
+    let w = panel(&app, &id)?;
+    let token = {
+        let mut guard = panel_states().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(id.clone()).or_insert_with(PanelState::new);
+        entry.pins = pins.clone();
+        entry.guest_token.clone()
+    };
+    let script = build_guest_pins_script(&token, &pins);
+    let _ = eval_webview_json(&w, &script, true, 5_000).await?;
+    Ok(())
+}
+
+/// Sets page zoom for panel `id`, clamped to `[0.25, 3.0]`.
+#[tauri::command]
+pub async fn browser_set_zoom(app: AppHandle, id: String, factor: f64) -> Result<(), String> {
+    let w = panel(&app, &id)?;
+    let clamped = clamp_zoom_factor(factor);
+    w.set_zoom(clamped).map_err(|e| e.to_string())
+}
+
+/// Finds and highlights text inside panel `id` using CSS Custom Highlight API (with `<mark>` fallback).
+#[tauri::command]
+pub async fn browser_find(
+    app: AppHandle,
+    id: String,
+    query: String,
+    opts: Option<BrowserFindOptions>,
+) -> Result<BrowserFindResult, String> {
+    let w = panel(&app, &id)?;
+    let options = opts.unwrap_or_default();
+    let clear = options.clear || query.is_empty();
+    let q_json = serde_json::to_string(&query).unwrap_or_else(|_| "\"\"".into());
+    let opts_json = json!({
+        "forward": options.forward,
+        "findNext": options.find_next,
+        "matchCase": options.match_case,
+        "clear": clear,
+    });
+    let script = format!("return ({FIND_SCRIPT_JS})({q_json}, {opts_json});");
+    let val = eval_webview_json(&w, &script, true, 5_000).await?;
+    if clear {
+        return Ok(BrowserFindResult {
+            active_match_ordinal: 0,
+            matches: 0,
+        });
+    }
+    let parsed: BrowserFindResult = serde_json::from_value(val).unwrap_or_default();
+    Ok(parsed)
+}
+
+/// Applies per-panel preferred color scheme (`"match" | "light" | "dark"`) via native macOS
+/// `NSAppearance` and cross-platform CSS `:root { color-scheme }`.
+#[tauri::command]
+pub async fn browser_set_color_scheme(
+    app: AppHandle,
+    id: String,
+    scheme: String,
+) -> Result<(), String> {
+    let normalized = match scheme.trim() {
+        "match" => "match",
+        "light" => "light",
+        "dark" => "dark",
+        _ => return Err("无效的页面外观模式".into()),
+    };
+    let w = panel(&app, &id)?;
+    {
+        let mut guard = panel_states().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(id.clone()).or_insert_with(PanelState::new);
+        entry.color_scheme = normalized.to_string();
+    }
+    apply_color_scheme_to_webview(&w, normalized);
+    Ok(())
+}
+
+/// Opens the native Web Inspector / DevTools window for browser panel `id`.
+#[tauri::command]
+pub async fn browser_open_devtools(app: AppHandle, id: String) -> Result<(), String> {
+    let w = panel(&app, &id)?;
+    w.open_devtools();
+    Ok(())
+}
+
 pub fn config_changed(app: &AppHandle) {
     crate::browser_ai::config_changed(app);
 }
@@ -962,9 +2814,11 @@ pub fn navigate_panel_sync(app: &AppHandle, id: &str, input: &str) -> Result<(),
 }
 
 pub fn close_panel_sync(app: &AppHandle, id: &str) -> Result<(), String> {
+    remove_panel_state(id);
     let Ok(w) = panel(app, id) else {
         return Ok(());
     };
+    detach_guest_handler(&w);
     w.close().map_err(|e| e.to_string())
 }
 
@@ -1055,5 +2909,148 @@ mod tests {
             "r (1).zip"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_legacy_ua_url_handles_bilibili_and_generic_bounces() {
+        // Bilibili downgrade landing URLs (case variations, apex/www, http/https, query/hash)
+        for raw in [
+            "https://www.bilibili.com/blackboard/fe/activity-CjJbuaD7Xw.html",
+            "https://www.bilibili.com/blackboard/fe/activity-CjJbuaD7Xw.html?spm_id_from=333.1007&from=nav#upgrade",
+            "http://www.bilibili.com/blackboard/fe/activity-CjJbuaD7Xw.html",
+            "https://bilibili.com/blackboard/fe/activity-CjJbuaD7Xw.html",
+            "HTTPS://WWW.BILIBILI.COM/BLACKBOARD/FE/activity-CjJbuaD7Xw.html",
+        ] {
+            let recovered = recover_legacy_ua_url(&u(raw));
+            assert_eq!(
+                recovered.as_ref().map(Url::as_str),
+                Some("https://www.bilibili.com/"),
+                "raw={raw}"
+            );
+        }
+
+        // Normal Bilibili pages & unrelated pages must NEVER false-positive
+        for normal in [
+            "https://www.bilibili.com/",
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            "https://www.bilibili.com/video/BV1xx411c7mD?p=2",
+            "https://www.bilibili.com/blackboard/activity-normal-event.html",
+            "https://www.bilibili.com/opus/12345",
+            "https://space.bilibili.com/12345",
+            "https://docs.example.com/guide/upgrade-browser-policy",
+            "about:blank",
+        ] {
+            assert_eq!(
+                recover_legacy_ua_url(&u(normal)),
+                None,
+                "false positive on {normal}"
+            );
+        }
+
+        // Generic legacy-browser bounce URLs with redirect/from/return_url params
+        assert_eq!(
+            recover_legacy_ua_url(&u(
+                "https://app.example.com/unsupported-browser?redirect=https%3A%2F%2Fapp.example.com%2Fpage%2F42"
+            ))
+            .as_ref()
+            .map(Url::as_str),
+            Some("https://app.example.com/page/42")
+        );
+        assert_eq!(
+            recover_legacy_ua_url(&u(
+                "https://app.example.com/low-version?from=https%3A%2F%2Fapp.example.com%2Fdashboard"
+            ))
+            .as_ref()
+            .map(Url::as_str),
+            Some("https://app.example.com/dashboard")
+        );
+        assert_eq!(
+            recover_legacy_ua_url(&u(
+                "https://app.example.com/upgrade-browser?return_url=%2Fworkspace%2F1"
+            ))
+            .as_ref()
+            .map(Url::as_str),
+            Some("https://app.example.com/workspace/1")
+        );
+        // Unsafe redirect target falls back to clean host root (never javascript:/data:)
+        assert_eq!(
+            recover_legacy_ua_url(&u(
+                "https://app.example.com/unsupported-browser?redirect=javascript%3Aalert(1)"
+            ))
+            .as_ref()
+            .map(Url::as_str),
+            Some("https://app.example.com/")
+        );
+        // Bounce without redirect falls back to clean host root
+        assert_eq!(
+            recover_legacy_ua_url(&u("https://portal.example.org:8443/low-version"))
+                .as_ref()
+                .map(Url::as_str),
+            Some("https://portal.example.org:8443/")
+        );
+    }
+
+    #[test]
+    fn downgrade_retry_guard_caps_at_one_and_resets_after_clean_finish() {
+        let id = "test-downgrade-guard";
+        remove_panel_state(id);
+        let original = u("https://www.bilibili.com/video/BV1xx411c7mD");
+        let recovered = u("https://www.bilibili.com/");
+
+        note_non_downgrade_start(id, &original);
+        assert_eq!(
+            try_begin_downgrade_recovery(id, &recovered),
+            Some(original.clone())
+        );
+        // Second consecutive bounce must be blocked to prevent loops
+        assert_eq!(try_begin_downgrade_recovery(id, &recovered), None);
+
+        // Once a clean page finishes loading, the counter resets
+        note_non_downgrade_finished(id, &recovered);
+        assert_eq!(try_begin_downgrade_recovery(id, &recovered), Some(recovered));
+        remove_panel_state(id);
+    }
+
+    #[test]
+    fn eval_wrapping_and_envelope_parsing() {
+        assert!(wrap_eval_js("return 1;").contains("(function(){\nreturn 1;\n})()"));
+        assert!(wrap_eval_js("document.title").contains("var __r=(document.title);"));
+        assert!(wrap_eval_js("(() => 42)()").contains("var __r=((() => 42)());"));
+
+        // Double-encoded JSON string (as returned by NSJSONSerialization on macOS)
+        let mac_raw = serde_json::to_string(r#"{"ok":true,"data":{"matches":3}}"#).unwrap();
+        assert_eq!(
+            parse_eval_envelope(&mac_raw).unwrap(),
+            json!({ "matches": 3 })
+        );
+        // Direct JSON object
+        assert_eq!(
+            parse_eval_envelope(r#"{"ok":true,"data":123}"#).unwrap(),
+            json!(123)
+        );
+        // Error envelope
+        assert_eq!(
+            parse_eval_envelope(r#"{"ok":false,"error":"boom"}"#).unwrap_err(),
+            "boom"
+        );
+        assert_eq!(parse_eval_envelope("").unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn guest_title_parsing_and_zoom_clamping() {
+        let b64 = "eyJraW5kIjoiZ3JhYi1jYW5jZWwifQ==";
+        let title = format!("{GUEST_TITLE_PREFIX}deadbeef:{b64}");
+        assert_eq!(parse_guest_title(&title), Some(("deadbeef", b64)));
+        assert_eq!(
+            decode_base64_str(b64).unwrap(),
+            r#"{"kind":"grab-cancel"}"#
+        );
+        assert_eq!(parse_guest_title("Normal Page Title"), None);
+
+        assert_eq!(clamp_zoom_factor(0.1), 0.25);
+        assert_eq!(clamp_zoom_factor(1.25), 1.25);
+        assert_eq!(clamp_zoom_factor(5.0), 3.0);
+        assert_eq!(clamp_zoom_factor(f64::NAN), 1.0);
+        assert_eq!(clamp_zoom_factor(f64::INFINITY), 1.0);
     }
 }

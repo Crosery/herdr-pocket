@@ -9,6 +9,7 @@ import {
   Camera,
   Check,
   Clock,
+  Code2,
   Columns2,
   Copy,
   Crosshair,
@@ -90,6 +91,11 @@ import {
   type BrowserLoadFailureClassification,
   type SiteColorScheme,
 } from "../lib/browserUx";
+import {
+  buildColorSchemeScript,
+  buildGuestPinsFromAnnotations,
+  buildGuestPinsSyncScript,
+} from "../lib/browserEngineAdapter";
 import { createUserBrowserSpace } from "../lib/browserSpaces";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import {
@@ -458,8 +464,8 @@ export function AiBrowserTabPane({
   title: string;
   onSplitBeside?: () => void;
   onClosedSpace?: () => void;
-  /** Optional callback delivering formatted annotation Markdown directly to the paired agent composer. */
-  onSendToAgent?: (markdown: string) => Promise<boolean> | boolean;
+  /** Optional callback delivering formatted annotation Markdown or markup directly to the paired agent composer. */
+  onSendToAgent?: (markdown: string, opts?: { imageDataUrl?: string }) => Promise<boolean> | boolean;
   /** Optional callback receiving the composited PNG markup export when user confirms in the default overlay. */
   onMarkupConfirm?: (result: BrowserMarkupExport) => Promise<boolean> | boolean | void;
   /** Clean post-merge slot: indicates when screenshot markup overlay is active so shortcuts pause. */
@@ -604,6 +610,7 @@ export function AiBrowserTabPane({
   // Element Grab & DOM Design-Feedback Annotations state
   const [annotationStore, setAnnotationStore] = useState(createAnnotationStoreState);
   const [grabState, setGrabState] = useState<GrabModeState>(createGrabModeState);
+  const [editingAnnotationId, setEditingAnnotationId] = useState<string | null>(null);
   const [overlayViewport, setOverlayViewport] = useState<OverlayViewportState>({
     scrollX: 0,
     scrollY: 0,
@@ -1014,7 +1021,14 @@ export function AiBrowserTabPane({
   }, [historyState.entries, space?.pages, urlDraft, urlFocused]);
   const urlSuggestionsOpen = urlFocused && omniboxSuggestions.length > 0;
 
-  // Keep native CEF NSView strictly hidden whenever any modal/popover/menu/overlay is open or tab is hidden.
+  // Keep native CEF NSView strictly hidden only when a blocking modal/popover/card covers the stage
+  // (never blank the live CEF page merely because grab mode is armed or annotations exist).
+  const annotationBlockingOverlay = Boolean(
+    grabState.pendingAnnotation ||
+      editingAnnotationId ||
+      grabState.contextMenuOpen ||
+      (grabState.status === "confirming" && grabState.intent === "copy" && grabState.selectedPayload),
+  );
   const cefSurfaceVisible = Boolean(
     cefNativeActive &&
       cefSurfaceAttached &&
@@ -1026,8 +1040,7 @@ export function AiBrowserTabPane({
       !urlSuggestionsOpen &&
       !effectiveMarkupActive &&
       !hasCustomMarkupSlot &&
-      grabState.status === "idle" &&
-      pageAnnotations.length === 0 &&
+      !annotationBlockingOverlay &&
       !loadFailure &&
       !finishConfirmOpen &&
       !docHidden &&
@@ -1278,29 +1291,65 @@ export function AiBrowserTabPane({
     });
   }, [activeViewportPreset, syncViewportToHost]);
 
-  // Apply per-site prefers-color-scheme override over CDP when site origin or scheme changes
+  const evalActiveGuest = useCallback(
+    async <T = unknown,>(expression: string): Promise<T | null> => {
+      const currentCef = cefTabRef.current;
+      const cefEval = (native as unknown as { cefTabEval?: <R = unknown>(id: string, js: string) => Promise<R> }).cefTabEval;
+      if (currentCef && typeof cefEval === "function") {
+        try {
+          return await cefEval<T>(currentCef.tabId, expression);
+        } catch {
+          // fall through to hostd browser.act eval when available
+        }
+      }
+      if (!hasLiveSession) return null;
+      try {
+        const res = await rpcCall(
+          hostId,
+          "browser.act",
+          {
+            spaceId,
+            actor: "user",
+            op: "eval",
+            page: activePage?.label ?? "p1",
+            expression,
+          },
+          6_000,
+        );
+        return (res?.value as T | undefined) ?? null;
+      } catch {
+        return null;
+      }
+    },
+    [activePage?.label, hasLiveSession, hostId, spaceId],
+  );
+
+  // Apply per-site prefers-color-scheme override over CDP and CEF when site origin or scheme changes
   useEffect(() => {
-    if (!currentOrigin || !hasLiveSession || cefTab) return;
+    if (!currentOrigin || !hasLiveSession) return;
     const features =
       activeSiteColorScheme === "match"
         ? []
         : [{ name: "prefers-color-scheme", value: activeSiteColorScheme }];
-    void rpcCall(
-      hostId,
-      "browser.act",
-      {
-        spaceId,
-        actor: "user",
-        op: "cdp",
-        page: activePage?.label ?? "p1",
-        cdpMethod: "Emulation.setEmulatedMedia",
-        cdpParams: { features },
-      },
-      4_000,
-    ).catch(() => {});
-  }, [activePage?.label, activeSiteColorScheme, cefTab, currentOrigin, hasLiveSession, hostId, spaceId]);
+    if (!cefTab) {
+      void rpcCall(
+        hostId,
+        "browser.act",
+        {
+          spaceId,
+          actor: "user",
+          op: "cdp",
+          page: activePage?.label ?? "p1",
+          cdpMethod: "Emulation.setEmulatedMedia",
+          cdpParams: { features },
+        },
+        4_000,
+      ).catch(() => {});
+    }
+    void evalActiveGuest(buildColorSchemeScript(activeSiteColorScheme));
+  }, [activePage?.label, activeSiteColorScheme, cefTab, currentOrigin, evalActiveGuest, hasLiveSession, hostId, spaceId]);
 
-  // Keep annotation marker bridge payload synchronized with current document URL & surface state
+  // Keep annotation marker bridge payload actively synced to guest page pins (both CDP and CEF)
   const annotationBridgePayload = useMemo(
     () =>
       buildAnnotationMarkerBridgePayload({
@@ -1312,7 +1361,25 @@ export function AiBrowserTabPane({
       }),
     [currentUrl, docHidden, grabState.pendingAnnotation, hasLiveSession, pageAnnotations],
   );
-  void annotationBridgePayload;
+
+  useEffect(() => {
+    if (!hasLiveSession) return;
+    const guestPins = buildGuestPinsFromAnnotations(
+      pageAnnotations,
+      currentUrl || null,
+      editingAnnotationId,
+    );
+    if (!annotationBridgePayload.enabled && guestPins.length === 0) return;
+    void evalActiveGuest(buildGuestPinsSyncScript(guestPins, annotationBridgePayload.token));
+  }, [
+    annotationBridgePayload.enabled,
+    annotationBridgePayload.token,
+    currentUrl,
+    editingAnnotationId,
+    evalActiveGuest,
+    hasLiveSession,
+    pageAnnotations,
+  ]);
 
   const navigateToUrl = useCallback(
     async (rawInput: string, attempt = 0) => {
@@ -1417,7 +1484,7 @@ export function AiBrowserTabPane({
     setHistoryPos({ left, top });
   }, [historyPos]);
 
-  // Find in page execution
+  // Find in page execution (supports both CDP and CEF tabs via live guest evaluation)
   const runFindInPage = useCallback(
     async (query: string, stepOffset: number) => {
       const trimmed = query.trim();
@@ -1426,7 +1493,7 @@ export function AiBrowserTabPane({
       const gen = findState.guestGeneration;
       setFindState((prev) => commitDebouncedFindQuery(prev, reqId));
 
-      if (!hasLiveSession || cefTab) {
+      if (!hasLiveSession) {
         setFindState((prev) =>
           applyFindInPageResult(prev, {
             requestId: reqId,
@@ -1439,19 +1506,9 @@ export function AiBrowserTabPane({
       }
 
       try {
-        const res = await rpcCall(
-          hostId,
-          "browser.act",
-          {
-            spaceId,
-            actor: "user",
-            op: "eval",
-            page: activePage?.label ?? "p1",
-            expression: buildFindScript(trimmed, stepOffset),
-          },
-          6_000,
+        const val = await evalActiveGuest<{ activeMatch?: number; totalMatches?: number }>(
+          buildFindScript(trimmed, stepOffset),
         );
-        const val = res?.value as { activeMatch?: number; totalMatches?: number } | undefined;
         setFindState((prev) =>
           applyFindInPageResult(prev, {
             requestId: reqId,
@@ -1471,7 +1528,7 @@ export function AiBrowserTabPane({
         );
       }
     },
-    [activePage?.label, cefTab, findState.guestGeneration, hasLiveSession, hostId, spaceId],
+    [evalActiveGuest, findState.guestGeneration, hasLiveSession],
   );
 
   // Element Grab & Annotation handlers
@@ -1514,22 +1571,11 @@ export function AiBrowserTabPane({
       const safeUrl = sanitizeAnnotationUrl(currentUrl || "about:blank") || "about:blank";
       let probed: ElementGrabPayload | null = null;
 
-      if (hasLiveSession && !cefTab) {
+      if (hasLiveSession) {
         try {
-          const res = await rpcCall(
-            hostId,
-            "browser.act",
-            {
-              spaceId,
-              actor: "user",
-              op: "eval",
-              page: activePage?.label ?? "p1",
-              expression: buildElementProbeScript(x, y),
-            },
-            5_000,
-          );
-          if (res?.value) {
-            probed = sanitizeElementGrabPayload(res.value);
+          const rawVal = await evalActiveGuest<unknown>(buildElementProbeScript(x, y));
+          if (rawVal) {
+            probed = sanitizeElementGrabPayload(rawVal);
           }
         } catch {
           // fall back to coordinate payload below
@@ -1821,7 +1867,7 @@ export function AiBrowserTabPane({
           "",
           `![标注截图](${exported.dataUrl})`,
         ].join("\n");
-        const ok = await onSendToAgent(markdown);
+        const ok = await onSendToAgent(markdown, { imageDataUrl: exported.dataUrl });
         if (ok) {
           toast("已发送标注截图给 Agent");
           handleCloseMarkup();
@@ -2070,6 +2116,38 @@ export function AiBrowserTabPane({
   );
   const pages = space?.pages ?? [];
   const showMultiTabs = pages.length >= 2;
+
+  const handleOpenDevTools = useCallback(async () => {
+    const currentCef = cefTabRef.current;
+    if (currentCef && native.cefSupported()) {
+      try {
+        await native.cefTabDevtools(currentCef.tabId);
+      } catch (err) {
+        toast((err as Error)?.message || "打开开发者工具失败", true);
+      }
+      return;
+    }
+    setNetOpen((v) => !v);
+  }, [toast]);
+
+  const handleAttachGrabToAgent = useCallback(
+    async (payload: ElementGrabPayload) => {
+      const text = formatGrabContext(payload);
+      if (onSendToAgent) {
+        const ok = await onSendToAgent(text, {
+          imageDataUrl: payload.screenshot?.dataUrl,
+        });
+        if (ok) {
+          setGrabState((prev) => transitionGrabMode(prev, { type: "reset" }).state);
+          return;
+        }
+      }
+      void copyToClipboard(text);
+      toast("已复制元素上下文，可直接粘贴给 Agent");
+      setGrabState((prev) => transitionGrabMode(prev, { type: "reset" }).state);
+    },
+    [onSendToAgent, toast],
+  );
 
   const toggleMoreMenu = () => {
     if (morePos) {
@@ -2370,6 +2448,20 @@ export function AiBrowserTabPane({
             </PocketButton>
           ) : null}
 
+          <PocketIconButton
+            size="sm"
+            className="aib-icon-btn"
+            active={findState.open}
+            disabled={!hasLiveSession}
+            tooltip="页面内查找"
+            aria-label="页面内查找"
+            onClick={() =>
+              setFindState((prev) => (prev.open ? closeFindInPage(prev) : openFindInPage(prev)))
+            }
+          >
+            <Search size={14} />
+          </PocketIconButton>
+
           {!collapsedStages.has("grab") ? (
             <PocketIconButton
               size="sm"
@@ -2386,7 +2478,7 @@ export function AiBrowserTabPane({
           {!collapsedStages.has("annotate") ? (
             <PocketIconButton
               size="sm"
-              className="aib-icon-btn"
+              className="aib-icon-btn bp-annotate-btn"
               active={grabState.status !== "idle" && grabState.intent === "annotate"}
               tooltip={
                 pageAnnotations.length > 0
@@ -2396,6 +2488,11 @@ export function AiBrowserTabPane({
               aria-label="添加设计批注"
               onClick={() => handleToggleGrabIntent("annotate")}
             >
+              {pageAnnotations.length > 0 ? (
+                <span className="bp-count-badge mono" data-testid="browser-annotate-count">
+                  {pageAnnotations.length}
+                </span>
+              ) : null}
               <MessageSquarePlus size={14} />
             </PocketIconButton>
           ) : null}
@@ -2431,6 +2528,20 @@ export function AiBrowserTabPane({
           >
             <Clock size={14} />
           </button>
+
+          {!collapsedStages.has("devtools") ? (
+            <PocketIconButton
+              size="sm"
+              className="aib-icon-btn"
+              active={netOpen && !cefTab}
+              disabled={!hasLiveSession && !cefTab}
+              tooltip="开发者工具"
+              aria-label="开发者工具"
+              onClick={() => void handleOpenDevTools()}
+            >
+              <Code2 size={14} />
+            </PocketIconButton>
+          ) : null}
 
           {cefReady && !cefTab?.windowed && !collapsedStages.has("external") ? (
             <PocketIconButton
@@ -2758,6 +2869,9 @@ export function AiBrowserTabPane({
             grabState={grabState}
             annotations={pageAnnotations}
             limitReached={annotationLimitReached}
+            selectedAnnotationId={editingAnnotationId}
+            onSelectedAnnotationChange={setEditingAnnotationId}
+            showGrabConfirmationSheet
             onPickAtPoint={(pt) => void handlePickAtPoint(pt)}
             onAddAnnotation={handleAddAnnotation}
             onUpdateAnnotation={(annotationId, patch) =>
@@ -2778,6 +2892,7 @@ export function AiBrowserTabPane({
             }
             onCopyGrabContext={handleCopyGrabContext}
             onCopyGrabScreenshot={handleCopyGrabScreenshot}
+            onAttachGrabToAgent={(p) => void handleAttachGrabToAgent(p)}
             onSendToAgent={handleSendAnnotationsToAgent}
             onDisarm={() => setGrabState((prev) => transitionGrabMode(prev, { type: "reset" }).state)}
           />

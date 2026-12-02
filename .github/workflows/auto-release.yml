@@ -94,6 +94,7 @@ jobs:
           node --test tests/bugs/protocol-update-bugs.test.ts tests/bugs/relay-hostd-bugs.test.ts
           node --test tests/bugs/upgrade-coupling-bugs.test.ts
           node --test tests/bugs/browser-cookie-import-bugs.test.ts tests/bugs/browser-markup-bugs.test.ts tests/bugs/browser-annotations-ux-bugs.test.ts
+          node --test tests/simulation/browser-scenarios-50k.test.ts
           node scripts/verify/hygiene.mjs
           shellcheck -S warning scripts/*.sh
       - name: Preflight checks (mobile)
@@ -109,8 +110,10 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm typecheck
           pnpm test
-      - name: Preflight checks (desktop bug regressions)
-        run: node --import ./apps/desktop/test/_loader.mjs --test tests/bugs/desktop-bugs.test.ts
+      - name: Preflight checks (desktop bug regressions & browser parity)
+        run: |
+          node --import ./apps/desktop/test/_loader.mjs --test tests/bugs/desktop-bugs.test.ts
+          node --test tests/bugs/browser-native-workbench-parity-bugs.test.ts tests/bugs/browser-spaces-hub-layout-bugs.test.ts
       - name: Prepare version and release notes
         id: prep
         env:

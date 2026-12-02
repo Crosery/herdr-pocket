@@ -2,7 +2,6 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { createPortal } from "react-dom";
 import {
   ArrowLeft,
-  ArrowRight,
   Blocks,
   ChevronDown,
   ChevronRight,
@@ -17,9 +16,7 @@ import {
   FolderOpen,
   Globe,
   Hand,
-  LayoutGrid,
   Lock,
-  MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
   Pin,
@@ -41,7 +38,20 @@ import {
   PocketPdfViewer,
   PocketPptxViewer,
 } from "../components/FilePreviewRenderers";
-import { CookieImportButton } from "../components/CookieImport";
+import { BrowserFindBar } from "../components/BrowserFindBar";
+import { BrowserParityMoreMenu, BrowserParityToolbar } from "../components/BrowserParityToolbar";
+import {
+  BrowserParityAnnotationDock,
+  BrowserParityStageOverlays,
+} from "../components/BrowserParityStageOverlays";
+import { createNativeWebviewAdapter } from "../lib/browserEngineAdapter";
+import { useBrowserParityController } from "../lib/useBrowserParityController";
+import {
+  isLegacyUaDowngradeUrl,
+  recoverLegacyUaDowngradeUrl,
+  resolveDowngradeRecoveryAction,
+  type BrowserSearchEngine,
+} from "../lib/browserUx";
 import { RichMarkdown } from "../lib/markdown";
 import { detectCodeLanguage, renderSyntaxTokens, tokenizeCodeLines } from "../lib/syntaxHighlight";
 import { copyToClipboard, detectPlatform, openExternalUrl } from "../lib/bridge";
@@ -1660,6 +1670,13 @@ const QUICK_LOCAL_URLS = [
   { label: "127.0.0.1:7420", url: "http://127.0.0.1:7420" },
 ];
 
+function normalizeSearchEngine(engine: string): BrowserSearchEngine {
+  if (engine === "google" || engine === "baidu" || engine === "duckduckgo" || engine === "bing") {
+    return engine;
+  }
+  return "bing";
+}
+
 export function WebPane({
   tab,
   active,
@@ -1672,6 +1689,7 @@ export function WebPane({
   onAddSubTab,
   onCloseSubTab,
   onCloseSpace,
+  onSendToAgent,
 }: {
   tab: Pick<WebTab, "id" | "url">;
   active: boolean;
@@ -1681,7 +1699,7 @@ export function WebPane({
   layoutKey?: string;
   /** Optional owning browser space metadata (for live AI status, sub-tabs & takeover bar). */
   browserSpace?: BrowserSpace;
-  /** Optional global Ego-style Browser Spaces Hub trigger (top-left toolbar icon). */
+  /** Optional global Browser Spaces Hub trigger (top-left toolbar icon). */
   onOpenHub?: () => void;
   /** Optional split-beside-agent trigger (toolbar button + more menu). */
   onSplitBeside?: () => void;
@@ -1691,28 +1709,47 @@ export function WebPane({
   onCloseSubTab?: (tabId: string) => void;
   /** Optional handler to delete/close the owning native browser space. */
   onCloseSpace?: () => void;
+  /** Optional callback delivering formatted annotations/grab context/markup to the paired agent. */
+  onSendToAgent?: (text: string, opts?: { imageDataUrl?: string }) => Promise<boolean> | boolean | void;
 }) {
   const toast = useToast();
-  const update = (patch: { url?: string; title?: string }) =>
-    onChange ? onChange(patch) : wb.set((s) => ({ ...s, tabs: s.tabs.map((t) => (t.id === tab.id && t.kind === "web" ? { ...t, ...patch } : t)) }));
+  const update = useCallback(
+    (patch: { url?: string; title?: string }) =>
+      onChange
+        ? onChange(patch)
+        : wb.set((s) => ({
+            ...s,
+            tabs: s.tabs.map((t) => (t.id === tab.id && t.kind === "web" ? { ...t, ...patch } : t)),
+          })),
+    [onChange, tab.id],
+  );
   const cfg = useClientConfig();
   const engine = cfg.browser.searchEngine;
+  const searchEngine = normalizeSearchEngine(engine);
   const aiBrowserEnabled = cfg.plugins.aiBrowser;
   const bState = useBrowserSpaces();
   const hidden = useWindowHidden();
   const overlays = overlayStore.use((s) => s.open);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const barRef = useRef<HTMLDivElement>(null);
+  const urlFormRef = useRef<HTMLFormElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const opened = useRef(false);
   const wasVisibleRef = useRef(false);
   const visGenRef = useRef(0);
   const loadedSnapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [address, setAddress] = useState(() => parseLocalFileAddress(tab.url) ?? (tab.url === "about:blank" ? "" : tab.url));
+  const prevGoodUrlRef = useRef<string | null>(
+    /^https?:\/\//i.test(tab.url) && !isLegacyUaDowngradeUrl(tab.url) ? tab.url : null,
+  );
+  const downgradeAttemptRef = useRef(0);
   const [startQuery, setStartQuery] = useState("");
+  const [pageTitle, setPageTitle] = useState(() => {
+    const sub = browserSpace?.tabs.find((t) => t.id === tab.id);
+    return sub?.title || "";
+  });
   const [loading, setLoading] = useState(false);
-  const [morePos, setMorePos] = useState<{ left: number; top: number } | null>(null);
+  const [stageRect, setStageRect] = useState<{ x: number; y: number; width: number; height: number } | null>(null);
   const [deleteSpaceConfirmOpen, setDeleteSpaceConfirmOpen] = useState(false);
-  const moreBtnRef = useRef<HTMLButtonElement | null>(null);
-  const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const supported = native.browserSupported();
   const localPath = useMemo(() => parseLocalFileAddress(tab.url), [tab.url]);
   const isBlankStart = !localPath && (!tab.url || tab.url === "about:blank");
@@ -1727,49 +1764,94 @@ export function WebPane({
       (browserSpace.kind === "ai" || browserSpace.ownership !== "user"),
   );
   const showSubTabs = Boolean(browserSpace && browserSpace.tabs.length >= 2 && onSelectSubTab);
+  const currentUrlRef = useRef(tab.url);
+  currentUrlRef.current = tab.url;
 
-  useEffect(() => {
-    if (!morePos) return;
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (moreMenuRef.current?.contains(target) || moreBtnRef.current?.contains(target)) return;
-      setMorePos(null);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setMorePos(null);
-    };
-    const onCloseAll = () => setMorePos(null);
-    window.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("keydown", onKey);
-    window.addEventListener("resize", onCloseAll);
-    window.addEventListener("pocket:close-popovers", onCloseAll);
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("resize", onCloseAll);
-      window.removeEventListener("pocket:close-popovers", onCloseAll);
-    };
-  }, [morePos]);
+  const openTabsForOmnibox = useMemo(
+    () =>
+      (browserSpace?.tabs ?? []).map((st) => ({
+        tabId: st.id,
+        url: st.url || "",
+        title: st.title || st.label || st.url || "新标签页",
+      })),
+    [browserSpace?.tabs],
+  );
 
-  const toggleMoreMenu = () => {
-    if (morePos) {
-      setMorePos(null);
-      return;
-    }
-    const btn = moreBtnRef.current;
-    if (!btn) return;
-    const r = btn.getBoundingClientRect();
-    const menuW = 216;
-    const left = Math.max(10, Math.min(window.innerWidth - menuW - 10, r.right - menuW));
-    const top = Math.min(window.innerHeight - 240, r.bottom + 6);
-    setMorePos({ left, top });
-  };
+  const navigateWeb = useCallback(
+    (input: string) => {
+      const trimmed = input.trim();
+      if (!trimmed) return;
+      const local = parseLocalFileAddress(trimmed);
+      if (local) {
+        const fileUrl = toFileUrl(local);
+        const name = local.split(/[\\/]/).pop() || local;
+        update({ url: fileUrl, title: name });
+        if (supported) void native.browserSetVisible(tab.id, false);
+        return;
+      }
+      const rawUrl = toUrl(trimmed, engine);
+      const url = recoverLegacyUaDowngradeUrl(rawUrl) ?? rawUrl;
+      if (/^https?:\/\//i.test(url)) {
+        prevGoodUrlRef.current = url;
+        downgradeAttemptRef.current = 0;
+      }
+      update({ url, title: url });
+      if (supported && opened.current) void native.browserNavigate(tab.id, { url });
+    },
+    [engine, supported, tab.id, update],
+  );
+
+  const adapter = useMemo(() => createNativeWebviewAdapter(tab.id), [tab.id]);
+
+  const parity = useBrowserParityController({
+    pageId: tab.id,
+    currentUrl: tab.url,
+    currentTitle: pageTitle || localTitle || tab.url,
+    initialAddress: parseLocalFileAddress(tab.url) ?? (tab.url === "about:blank" ? "" : tab.url),
+    searchEngine,
+    openTabs: openTabsForOmnibox,
+    adapter,
+    active,
+    disabled: !supported || Boolean(localPath) || isBlankStart,
+    overlays,
+    cachedPreviewDataUrl: browserSpace?.previewDataUrl ?? null,
+    onNavigateUrl: (url) => navigateWeb(url),
+    onSelectOpenTab: (targetTabId) => {
+      const found = browserSpace?.tabs.find((st) => st.id === targetTabId);
+      if (found) onSelectSubTab?.(found.id, found.url, found.title);
+    },
+    onSendToAgent,
+    onToast: (msg, isError) => toast(msg, isError),
+    rootRef,
+    barRef,
+    urlFormRef,
+  });
+
+  const parityRef = useRef(parity);
+  parityRef.current = parity;
+  const activeViewportPresetRef = useRef(parity.activeViewportPreset);
+  activeViewportPresetRef.current = parity.activeViewportPreset;
+
+  const go = useCallback(
+    (input: string) => {
+      const trimmed = input.trim();
+      if (!trimmed) return;
+      const local = parseLocalFileAddress(trimmed);
+      if (local) {
+        parity.setAddress(local);
+        navigateWeb(local);
+        return;
+      }
+      parity.submitAddress(trimmed);
+    },
+    [navigateWeb, parity],
+  );
 
   useEffect(() => {
     const parsed = parseLocalFileAddress(tab.url);
-    if (parsed) setAddress(parsed);
-    else if (tab.url === "about:blank") setAddress("");
-    else if (tab.url) setAddress(tab.url);
+    if (parsed) parityRef.current.setAddress(parsed);
+    else if (tab.url === "about:blank") parityRef.current.setAddress("");
+    else if (tab.url) parityRef.current.setAddress(tab.url);
   }, [tab.url]);
 
   useEffect(
@@ -1777,14 +1859,45 @@ export function WebPane({
       native.onBrowserEvent((e) => {
         if (e.id !== tab.id) return;
         if (e.kind === "url" && e.url) {
-          setAddress(e.url);
+          const recovery = resolveDowngradeRecoveryAction({
+            currentUrl: e.url,
+            previousUrl: prevGoodUrlRef.current,
+            attemptCount: downgradeAttemptRef.current,
+            maxAttempts: 1,
+          });
+          if (recovery.action === "recover" && recovery.targetUrl) {
+            downgradeAttemptRef.current = recovery.nextAttemptCount;
+            parityRef.current.setAddress(recovery.targetUrl);
+            if (supported) {
+              void native.browserNavigate(tab.id, { url: recovery.targetUrl });
+            }
+            return;
+          }
+          if (/^https?:\/\//i.test(e.url) && !isLegacyUaDowngradeUrl(e.url)) {
+            prevGoodUrlRef.current = e.url;
+          }
+          parityRef.current.setAddress(e.url);
+          parityRef.current.clearLoadFailure();
           update({ url: e.url });
         }
-        if (e.kind === "title" && e.title) update({ title: e.title });
+        if (e.kind === "title" && e.title) {
+          setPageTitle(e.title);
+          update({ title: e.title });
+        }
         if (e.kind === "loading") setLoading(true);
-        if (e.kind === "loaded" || e.kind === "error") {
+        if (e.kind === "loaded") {
           setLoading(false);
-          if (e.kind === "loaded" && supported) {
+          const loadedUrl = (e.url || currentUrlRef.current || "").trim();
+          if (/^https?:\/\//i.test(loadedUrl) && !isLegacyUaDowngradeUrl(loadedUrl)) {
+            prevGoodUrlRef.current = loadedUrl;
+            downgradeAttemptRef.current = 0;
+          }
+          parityRef.current.clearLoadFailure();
+          parityRef.current.resyncGuestOverlays();
+        }
+        if (e.kind === "loaded" && supported) {
+          const urlNow = (e.url || currentUrlRef.current || "").trim();
+          if (urlNow && urlNow !== "about:blank" && /^https?:\/\//i.test(urlNow)) {
             if (loadedSnapTimerRef.current) clearTimeout(loadedSnapTimerRef.current);
             loadedSnapTimerRef.current = setTimeout(() => {
               loadedSnapTimerRef.current = null;
@@ -1792,8 +1905,15 @@ export function WebPane({
             }, 450);
           }
         }
+        if (e.kind === "error") {
+          setLoading(false);
+          parityRef.current.reportLoadError({
+            errorDescription: e.error || "页面加载失败",
+            url: e.url || currentUrlRef.current || tab.url,
+          });
+        }
       }),
-    [supported, tab.id],
+    [supported, tab.id, tab.url, update],
   );
 
   useEffect(() => {
@@ -1805,24 +1925,45 @@ export function WebPane({
     };
   }, []);
 
-  // The native webview follows its placeholder; it hides behind dialogs, blank start view, local previews, and other tabs.
+  // The native webview follows its placeholder (respecting centered viewport presets) and shrinks automatically when docked Find/Annotation bars mount.
   useLayoutEffect(() => {
-    if (!supported || localPath || isBlankStart) return;
     const el = hostRef.current;
     if (!el) return;
-    const rect = () => {
+    const computeBounds = () => {
       const r = el.getBoundingClientRect();
-      return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) };
+      const stageW = Math.round(r.width);
+      const stageH = Math.round(r.height);
+      setStageRect((prev) =>
+        prev && prev.width === stageW && prev.height === stageH
+          ? prev
+          : { x: 0, y: 0, width: stageW, height: stageH },
+      );
+      const preset = activeViewportPresetRef.current;
+      if (preset) {
+        const w = Math.max(120, Math.min(stageW, preset.width));
+        const h = Math.max(120, Math.min(stageH, preset.height));
+        const x = Math.round(r.left + Math.max(0, (r.width - w) / 2));
+        const y = Math.round(r.top + Math.max(0, (r.height - h) / 2));
+        return { x, y, width: w, height: h };
+      }
+      return { x: Math.round(r.left), y: Math.round(r.top), width: stageW, height: stageH };
     };
-    if (!opened.current) {
+    if (supported && !localPath && !isBlankStart && !opened.current) {
       opened.current = true;
-      void native.browserOpen(tab.id, tab.url, rect()).catch((e: Error) => logger.warn("browser", e.message));
+      const openUrl = recoverLegacyUaDowngradeUrl(tab.url) ?? tab.url;
+      void native.browserOpen(tab.id, openUrl, computeBounds()).catch((e: Error) => logger.warn("browser", e.message));
     }
     let frame = 0;
     const sync = () => {
       cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => void native.browserSetBounds(tab.id, rect()));
+      frame = requestAnimationFrame(() => {
+        const bounds = computeBounds();
+        if (supported && !localPath && !isBlankStart) {
+          void native.browserSetBounds(tab.id, bounds);
+        }
+      });
     };
+    sync();
     const ro = new ResizeObserver(sync);
     ro.observe(el);
     window.addEventListener("resize", sync);
@@ -1831,11 +1972,17 @@ export function WebPane({
       window.removeEventListener("resize", sync);
       cancelAnimationFrame(frame);
     };
-  }, [isBlankStart, layoutKey, localPath, supported, tab.id, tab.url]);
+  }, [isBlankStart, layoutKey, localPath, parity.viewportPresetId, supported, tab.id, tab.url]);
 
   useEffect(() => {
     if (!supported) return;
-    const shouldShow = active && !hidden && overlays === 0 && !localPath && !isBlankStart;
+    const shouldShow =
+      active &&
+      !hidden &&
+      overlays === 0 &&
+      !localPath &&
+      !isBlankStart &&
+      !parity.overlayBlocksNativeSurface;
     const gen = ++visGenRef.current;
     const wasVisible = wasVisibleRef.current;
     wasVisibleRef.current = shouldShow;
@@ -1844,9 +1991,12 @@ export function WebPane({
       return;
     }
     if (wasVisible && opened.current && !localPath && !isBlankStart) {
-      // When a modal/overlay opens (`overlays > 0`), hide the native WKWebView immediately so it never covers PocketModal;
-      // only capture a live thumbnail before hiding on tab switches.
-      if (overlays > 0) {
+      // Hide WKWebView immediately whenever any modal/popover/menu/markup/comment-card/failure overlay is open.
+      if (overlays > 0 || parity.overlayBlocksNativeSurface) {
+        void native.browserSetVisible(tab.id, false);
+        return;
+      }
+      if (!/^https?:\/\//i.test(currentUrlRef.current)) {
         void native.browserSetVisible(tab.id, false);
         return;
       }
@@ -1861,144 +2011,135 @@ export function WebPane({
       return;
     }
     void native.browserSetVisible(tab.id, false);
-  }, [supported, tab.id, active, hidden, overlays, localPath, isBlankStart]);
+  }, [
+    supported,
+    tab.id,
+    active,
+    hidden,
+    overlays,
+    localPath,
+    isBlankStart,
+    parity.overlayBlocksNativeSurface,
+  ]);
 
   useEffect(() => () => void native.browserSetVisible(tab.id, false), [tab.id]);
 
-  const go = (input: string) => {
-    const trimmed = input.trim();
-    if (!trimmed) return;
-    const local = parseLocalFileAddress(trimmed);
-    if (local) {
-      const fileUrl = toFileUrl(local);
-      const name = local.split(/[\\/]/).pop() || local;
-      setAddress(local);
-      update({ url: fileUrl, title: name });
-      if (supported) void native.browserSetVisible(tab.id, false);
-      return;
+  const toolsDisabled = !supported || Boolean(localPath) || isBlankStart;
+  const canCopyOrOpenUrl = !isBlankStart || Boolean(parity.address.trim());
+
+  const openCurrentExternal = () => {
+    if (localPath && native.available()) {
+      void openLocalFileDefault({ path: localPath }).catch((e: Error) =>
+        toast(e.message || "无法用系统默认应用打开", true),
+      );
+    } else {
+      void openExternalUrl(localPath ? toFileUrl(localPath) : toUrl(parity.address || tab.url, engine));
     }
-    const url = toUrl(trimmed, engine);
-    setAddress(url);
-    update({ url, title: url });
-    if (supported && opened.current) void native.browserNavigate(tab.id, { url });
   };
 
   return (
-    <div className="web-pane" style={{ display: active ? undefined : "none" }}>
-      <form
+    <div ref={rootRef} tabIndex={-1} className="web-pane" style={{ display: active ? undefined : "none" }}>
+      <BrowserParityToolbar
+        barRef={barRef}
+        urlFormRef={urlFormRef}
+        historyBtnRef={parity.historyBtnRef}
+        moreBtnRef={parity.moreBtnRef}
         className="web-toolbar"
-        onSubmit={(e) => {
-          e.preventDefault();
-          go(address);
+        address={parity.address}
+        zoom={parity.zoom}
+        viewportPreset={parity.activeViewportPreset}
+        annotationCount={parity.pageAnnotations.length}
+        engineLabel={supported && !localPath && !isBlankStart ? "原生 60fps" : undefined}
+        engineTone="native"
+        grabActive={parity.grabState.status !== "idle" && parity.grabState.intent === "copy"}
+        annotateActive={parity.grabState.status !== "idle" && parity.grabState.intent === "annotate"}
+        markupActive={parity.markupOpen}
+        findOpen={parity.findState.open}
+        historyOpen={parity.historyPos !== null}
+        moreOpen={parity.morePos !== null}
+        canGoBack={!toolsDisabled}
+        canGoForward={!toolsDisabled}
+        navDisabled={toolsDisabled}
+        toolsDisabled={toolsDisabled}
+        loading={loading}
+        currentHost={hostOf(tab.url)}
+        showCookieImport
+        collapsedStages={parity.collapsedStages}
+        omniboxSuggestions={parity.omniboxSuggestions}
+        urlSuggestionsOpen={parity.urlSuggestionsOpen}
+        omniboxActiveIdx={parity.omniboxActiveIdx}
+        onAddressFocus={() => {
+          parity.setUrlFocused(true);
+          parity.setOmniboxActiveIdx(0);
+          if (!toolsDisabled) void parity.captureBackdropNow();
         }}
-      >
-        {onOpenHub ? (
-          <button
-            type="button"
-            className="side-icon-btn"
-            aria-label="全局浏览器空间总览"
-            title="浏览器空间总览"
-            onClick={onOpenHub}
-          >
-            <LayoutGrid size={14} />
-          </button>
-        ) : null}
-        <button type="button" className="side-icon-btn" aria-label="后退" disabled={!supported || Boolean(localPath) || isBlankStart} onClick={() => void native.browserNavigate(tab.id, { back: true })}>
-          <ArrowLeft size={15} />
-        </button>
-        <button type="button" className="side-icon-btn" aria-label="前进" disabled={!supported || Boolean(localPath) || isBlankStart} onClick={() => void native.browserNavigate(tab.id, { forward: true })}>
-          <ArrowRight size={15} />
-        </button>
-        <button type="button" className="side-icon-btn" aria-label={loading ? "停止" : "刷新"} disabled={!supported || Boolean(localPath) || isBlankStart} onClick={() => void native.browserNavigate(tab.id, loading ? { stop: true } : { reload: true })}>
-          {loading ? <X size={15} /> : <RotateCw size={15} />}
-        </button>
-        <div className="grow web-url-box">
-          <PocketInput
-            className={supported && !localPath && !isBlankStart ? "has-engine-pill" : undefined}
-            value={address}
-            onChange={(e) => setAddress(e.target.value)}
-            placeholder="输入网址、本机文件路径，或搜索"
-            spellCheck={false}
-          />
-          {supported && !localPath && !isBlankStart ? (
-            <span className="web-engine-pill" title="本机原生 WKWebView 渲染（60fps 零回传 · 保留已登录态）">
-              原生 60fps
-            </span>
-          ) : null}
-        </div>
-        {native.available() ? (
-          <button
-            type="button"
-            className="side-icon-btn"
-            aria-label="在内置查看器打开文件"
-            title="选择本机文件在内置查看器打开 (PDF / 音视频 / HTML / SVG / 表格 / 文档)"
-            onClick={async () => {
-              const picked = await native.pickFile();
-              if (picked) go(picked);
-            }}
-          >
-            <FileSearch size={15} />
-          </button>
-        ) : null}
-        {canRevealLocalPath && localPath ? (
-          <button
-            type="button"
-            className="side-icon-btn"
-            aria-label={revealShort}
-            title={revealLabel}
-            onClick={() =>
-              void revealLocalFile({ path: localPath }).catch((e: Error) => toast(e.message || "打开所在目录失败", true))
+        onAddressBlur={() => {
+          window.setTimeout(() => parity.setUrlFocused(false), 120);
+        }}
+        onAddressChange={(val) => {
+          parity.setAddress(val);
+          parity.setOmniboxActiveIdx(0);
+        }}
+        onSubmitAddress={(val) => go(val)}
+        onOmniboxActiveIdxChange={(idx) => parity.setOmniboxActiveIdx(idx)}
+        onSelectSuggestion={(item) => {
+          parity.setUrlFocused(false);
+          if (item.kind === "open-tab" && item.tabId && browserSpace) {
+            const sub = browserSpace.tabs.find((st) => st.id === item.tabId);
+            if (sub) {
+              onSelectSubTab?.(sub.id, sub.url, sub.title);
+              return;
             }
-          >
-            <FolderOpen size={15} />
-          </button>
-        ) : null}
-        {onSplitBeside ? (
-          <button
-            type="button"
-            className="side-icon-btn"
-            aria-label="与 Agent 左右分屏对照"
-            title="与 Agent 左右分屏对照"
-            onClick={onSplitBeside}
-          >
-            <Columns2 size={14} />
-          </button>
-        ) : null}
-        <CookieImportButton compact currentHost={hostOf(tab.url)} />
-        {onAddSubTab || onSplitBeside ? (
-          <button
-            ref={moreBtnRef}
-            type="button"
-            className={`side-icon-btn${morePos ? " active" : ""}`}
-            aria-label="更多浏览器操作"
-            aria-haspopup="menu"
-            aria-expanded={morePos !== null}
-            title="更多操作"
-            onClick={toggleMoreMenu}
-          >
-            <MoreHorizontal size={15} />
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="side-icon-btn"
-            aria-label={localPath ? "用系统默认应用打开" : "在系统浏览器打开"}
-            title={localPath ? "用系统默认应用打开" : "在系统默认程序打开"}
-            disabled={isBlankStart && !address.trim()}
-            onClick={() => {
-              if (localPath && native.available()) {
-                void openLocalFileDefault({ path: localPath }).catch((e: Error) =>
-                  toast(e.message || "无法用系统默认应用打开", true),
-                );
-              } else {
-                void openExternalUrl(localPath ? toFileUrl(localPath) : toUrl(address || tab.url, engine));
-              }
-            }}
-          >
-            <ExternalLink size={15} />
-          </button>
-        )}
-      </form>
+          }
+          go(item.url);
+        }}
+        onBack={() => void adapter.back()}
+        onForward={() => void adapter.forward()}
+        onReload={() => void adapter.reload()}
+        onStop={() => void adapter.stop()}
+        onOpenHub={onOpenHub}
+        onToggleGrab={() => parity.toggleGrabIntent("copy")}
+        onToggleAnnotate={() => parity.toggleGrabIntent("annotate")}
+        onToggleMarkup={parity.toggleMarkup}
+        onToggleHistory={parity.toggleHistoryPopover}
+        onToggleFind={parity.toggleFind}
+        onOpenDevTools={() => void parity.openDevTools()}
+        onResetZoom={() => parity.applyZoom("reset")}
+        onResetViewport={() => parity.setViewportPresetId("default")}
+        onSplitBeside={onSplitBeside}
+        onToggleMore={parity.toggleMoreMenu}
+        leadingActions={
+          <>
+            {native.available() ? (
+              <button
+                type="button"
+                className="side-icon-btn"
+                aria-label="在内置查看器打开文件"
+                title="选择本机文件在内置查看器打开 (PDF / 音视频 / HTML / SVG / 表格 / 文档)"
+                onClick={async () => {
+                  const picked = await native.pickFile();
+                  if (picked) go(picked);
+                }}
+              >
+                <FileSearch size={15} />
+              </button>
+            ) : null}
+            {canRevealLocalPath && localPath ? (
+              <button
+                type="button"
+                className="side-icon-btn"
+                aria-label={revealShort}
+                title={revealLabel}
+                onClick={() =>
+                  void revealLocalFile({ path: localPath }).catch((e: Error) => toast(e.message || "打开所在目录失败", true))
+                }
+              >
+                <FolderOpen size={15} />
+              </button>
+            ) : null}
+          </>
+        }
+      />
       {showSubTabs && browserSpace ? (
         <div className="aib-subtabs-row" data-testid="native-browser-subtabs">
           <div className="aib-subtabs-list" role="tablist" aria-label="浏览器空间子标签页">
@@ -2059,140 +2200,6 @@ export function WebPane({
           ) : null}
         </div>
       ) : null}
-      {morePos && typeof document !== "undefined"
-        ? createPortal(
-            <div
-              ref={moreMenuRef}
-              className="aib-more-menu"
-              role="menu"
-              aria-label="更多浏览器操作"
-              style={{ left: morePos.left, top: morePos.top }}
-            >
-              <div className="aib-menu-group-label">页面</div>
-              {onAddSubTab ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="aib-menu-item"
-                  onClick={() => {
-                    setMorePos(null);
-                    onAddSubTab();
-                  }}
-                >
-                  <span className="aib-menu-icon is-page">
-                    <Plus size={13} />
-                  </span>
-                  <span className="aib-menu-label">新建子标签页</span>
-                </button>
-              ) : null}
-              <button
-                type="button"
-                role="menuitem"
-                className="aib-menu-item"
-                disabled={isBlankStart && !address.trim()}
-                onClick={() => {
-                  setMorePos(null);
-                  const target = localPath || address || tab.url;
-                  if (target && target !== "about:blank") {
-                    void copyToClipboard(target);
-                    toast("已复制当前网址");
-                  }
-                }}
-              >
-                <span className="aib-menu-icon is-page">
-                  <Copy size={13} />
-                </span>
-                <span className="aib-menu-label">复制当前网址</span>
-              </button>
-              <div className="aib-menu-sep" />
-              <div className="aib-menu-group-label">窗口</div>
-              {onSplitBeside ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="aib-menu-item"
-                  onClick={() => {
-                    setMorePos(null);
-                    onSplitBeside();
-                  }}
-                >
-                  <span className="aib-menu-icon is-window">
-                    <Columns2 size={13} />
-                  </span>
-                  <span className="aib-menu-label">与 Agent 分屏对照</span>
-                </button>
-              ) : null}
-              <button
-                type="button"
-                role="menuitem"
-                className="aib-menu-item"
-                disabled={isBlankStart && !address.trim()}
-                onClick={() => {
-                  setMorePos(null);
-                  if (localPath && native.available()) {
-                    void openLocalFileDefault({ path: localPath }).catch((e: Error) =>
-                      toast(e.message || "无法用系统默认应用打开", true),
-                    );
-                  } else {
-                    void openExternalUrl(localPath ? toFileUrl(localPath) : toUrl(address || tab.url, engine));
-                  }
-                }}
-              >
-                  <span className="aib-menu-icon is-window">
-                    <ExternalLink size={13} />
-                  </span>
-                  <span className="aib-menu-label">{localPath ? "用系统默认应用打开" : "在系统浏览器打开"}</span>
-                </button>
-                {onCloseSpace ? (
-                  <>
-                    <div className="aib-menu-sep" />
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="aib-menu-item is-danger"
-                      onClick={() => {
-                        setMorePos(null);
-                        setDeleteSpaceConfirmOpen(true);
-                      }}
-                    >
-                      <span className="aib-menu-icon is-danger">
-                        <Trash2 size={13} />
-                      </span>
-                      <span className="aib-menu-label">删除此浏览器空间</span>
-                    </button>
-                  </>
-                ) : null}
-              </div>,
-            document.body,
-          )
-        : null}
-      {onCloseSpace ? (
-        <PocketModal
-          open={deleteSpaceConfirmOpen}
-          onOpenChange={setDeleteSpaceConfirmOpen}
-          title="删除浏览器空间"
-          width={420}
-        >
-          <div className="aib-confirm-body">
-            确认删除「{browserSpace?.name || "当前浏览器空间"}」？该空间下的全部标签页将被关闭。
-          </div>
-          <div className="aib-confirm-actions">
-            <PocketButton variant="ghost" onClick={() => setDeleteSpaceConfirmOpen(false)}>
-              取消
-            </PocketButton>
-            <PocketButton
-              variant="danger"
-              onClick={() => {
-                setDeleteSpaceConfirmOpen(false);
-                onCloseSpace();
-              }}
-            >
-              <Trash2 size={13} />
-              <span>确认删除</span>
-            </PocketButton>
-          </div>
-        </PocketModal>
-      ) : null}
       {showAiBar && browserSpace ? (
         <div
           className={`web-ai-bar ${
@@ -2229,6 +2236,19 @@ export function WebPane({
               已完成，交还 AI
             </PocketButton>
           )}
+        </div>
+      ) : null}
+      {/* Docked Find-in-page strip outside hostRef so ResizeObserver shrinks WKWebView cleanly while keeping highlights visible */}
+      {parity.findState.open && !toolsDisabled ? (
+        <div className="web-docked-find" data-testid="web-docked-find">
+          <BrowserFindBar
+            state={parity.findState}
+            onQueryChange={parity.setFindQueryText}
+            onCommitQuery={(q) => void parity.commitFindQuery(q)}
+            onFindNext={() => void parity.findNext()}
+            onFindPrev={() => void parity.findPrev()}
+            onClose={parity.closeFind}
+          />
         </div>
       ) : null}
       <div ref={hostRef} className={`web-host${localPath ? " local" : isBlankStart ? " blank" : ""}`}>
@@ -2321,14 +2341,150 @@ export function WebPane({
             title="内置浏览器在这里还用不了"
             body="这个版本或平台还不支持内置浏览器。可以先在系统浏览器里打开。"
             action={
-              <PocketButton size="sm" variant="soft" onClick={() => void openExternalUrl(toUrl(address || tab.url, engine))}>
+              <PocketButton size="sm" variant="soft" onClick={openCurrentExternal}>
                 <ExternalLink size={13} />
                 <span>在系统浏览器打开</span>
               </PocketButton>
             }
           />
         ) : null}
+
+        <BrowserParityStageOverlays
+          browserPageId={tab.id}
+          currentUrl={tab.url}
+          stageRect={stageRect}
+          viewport={parity.overlayViewport}
+          showFrozenBackdrop={!toolsDisabled && parity.overlayBlocksNativeSurface}
+          frozenBackdropSrc={parity.frozenBackdropSrc}
+          mountFindBar={false}
+          findState={parity.findState}
+          onFindQueryChange={parity.setFindQueryText}
+          onFindCommitQuery={(q) => void parity.commitFindQuery(q)}
+          onFindNext={() => void parity.findNext()}
+          onFindPrev={() => void parity.findPrev()}
+          onFindClose={parity.closeFind}
+          grabState={parity.grabState}
+          hoveredPayload={parity.hoveredPayload}
+          annotations={parity.pageAnnotations}
+          annotationLimitReached={parity.annotationLimitReached}
+          selectedAnnotationId={parity.editingAnnotationId}
+          onSelectedAnnotationChange={parity.setEditingAnnotationId}
+          defaultTrayOpen={parity.trayExpanded}
+          hidePickShield={!toolsDisabled}
+          hidePins={!toolsDisabled && !parity.overlayBlocksNativeSurface}
+          hideTray={!parity.trayExpanded}
+          showGrabConfirmationSheet
+          onPickAtPoint={(pt) => void parity.handlePickAtPoint(pt)}
+          onAddAnnotation={parity.handleAddAnnotation}
+          onUpdateAnnotation={parity.handleUpdateAnnotation}
+          onDeleteAnnotation={parity.handleDeleteAnnotation}
+          onClearAnnotations={parity.handleClearAnnotations}
+          onCancelPending={parity.handleCancelPending}
+          onCopyGrabContext={parity.handleCopyGrabContext}
+          onCopyGrabScreenshot={(p) => void parity.handleCopyGrabScreenshot(p)}
+          onAttachGrabToAgent={(p) => void parity.handleAttachGrabToAgent(p)}
+          onSendAnnotationsToAgent={parity.handleSendAnnotationsToAgent}
+          onDisarmGrab={parity.disarmGrab}
+          markupOpen={parity.markupOpen}
+          markupImageSrc={parity.markupImageSrc}
+          markupCapturing={parity.markupCapturing}
+          markupCaptureError={parity.markupCaptureError}
+          onConfirmMarkup={parity.handleConfirmMarkup}
+          onRetryMarkupCapture={() => void parity.retryMarkupCapture()}
+          onCloseMarkup={parity.closeMarkup}
+          loadFailure={parity.loadFailure}
+          onRetryLoad={parity.retryLoadFailure}
+          onDismissLoadFailure={parity.clearLoadFailure}
+          historyOpen={parity.historyPos !== null}
+          historyPos={parity.historyPos}
+          historyState={parity.historyState}
+          onHistoryNavigate={(url) => go(url)}
+          onHistoryRemove={parity.removeHistoryEntry}
+          onHistoryUndo={parity.undoRemoveHistory}
+          onHistoryClearRange={parity.clearHistory}
+          onHistoryClose={() => parity.setHistoryPos(null)}
+        />
       </div>
+
+      {/* Docked bottom Annotation/Grab bar outside hostRef so live WKWebView pins stay visible */}
+      {!toolsDisabled ? (
+        <BrowserParityAnnotationDock
+          grabState={parity.grabState}
+          annotations={parity.pageAnnotations}
+          trayExpanded={parity.trayExpanded}
+          onToggleTray={() => {
+            if (!parity.trayExpanded) void parity.captureBackdropNow();
+            parity.setTrayExpanded((v) => !v);
+          }}
+          onDisarmGrab={parity.disarmGrab}
+          onSendAnnotations={parity.handleSendAnnotationsToAgent}
+        />
+      ) : null}
+
+      <BrowserParityMoreMenu
+        open={parity.morePos !== null}
+        pos={parity.morePos}
+        menuRef={parity.moreMenuRef}
+        disabled={toolsDisabled}
+        canCopyOrOpenUrl={canCopyOrOpenUrl}
+        annotationCount={parity.pageAnnotations.length}
+        markupActive={parity.markupOpen}
+        zoom={parity.zoom}
+        viewportPresetId={parity.viewportPresetId}
+        activeViewportPreset={parity.activeViewportPreset}
+        currentOrigin={parity.currentOrigin}
+        activeSiteColorScheme={parity.activeSiteColorScheme}
+        externalLabel={localPath ? "用系统默认应用打开" : "在系统浏览器打开"}
+        onClose={() => parity.setMorePos(null)}
+        onAddSubTab={onAddSubTab}
+        onCopyUrl={() => {
+          const target = localPath || parity.address || tab.url;
+          if (target && target !== "about:blank") {
+            void copyToClipboard(target);
+            toast("已复制当前网址");
+          }
+        }}
+        onOpenFind={parity.openFind}
+        onOpenHistory={parity.toggleHistoryPopover}
+        onToggleGrab={() => parity.toggleGrabIntent("copy")}
+        onToggleAnnotate={() => parity.toggleGrabIntent("annotate")}
+        onToggleMarkup={parity.toggleMarkup}
+        onZoomChange={parity.applyZoom}
+        onViewportPresetChange={parity.setViewportPresetId}
+        onSiteColorSchemeChange={parity.setSiteColorSchemeMode}
+        onOpenDevTools={() => void parity.openDevTools()}
+        onSplitBeside={onSplitBeside}
+        onOpenExternal={openCurrentExternal}
+        onRequestDeleteSpace={onCloseSpace ? () => setDeleteSpaceConfirmOpen(true) : undefined}
+      />
+
+      {onCloseSpace ? (
+        <PocketModal
+          open={deleteSpaceConfirmOpen}
+          onOpenChange={setDeleteSpaceConfirmOpen}
+          title="删除浏览器空间"
+          width={420}
+        >
+          <div className="aib-confirm-body">
+            确认删除「{browserSpace?.name || "当前浏览器空间"}」？该空间下的全部标签页将被关闭。
+          </div>
+          <div className="aib-confirm-actions">
+            <PocketButton variant="ghost" onClick={() => setDeleteSpaceConfirmOpen(false)}>
+              取消
+            </PocketButton>
+            <PocketButton
+              variant="danger"
+              onClick={() => {
+                setDeleteSpaceConfirmOpen(false);
+                onCloseSpace();
+              }}
+            >
+              <Trash2 size={13} />
+              <span>确认删除</span>
+            </PocketButton>
+          </div>
+        </PocketModal>
+      ) : null}
     </div>
   );
 }

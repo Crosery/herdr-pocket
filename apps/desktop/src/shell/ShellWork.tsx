@@ -39,6 +39,7 @@ import {
   type AttentionCategory,
 } from "../lib/attentionCenter";
 import { createBufferedEventMerger, foldConvEvents, mergeConvEvents } from "../lib/chatFold";
+import { getComposerDraft, setComposerDraftText } from "../lib/composerDrafts";
 import { useClientConfig } from "../lib/config";
 import { endPaneDrag, endPanelDrag, endTabDrag, endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasTabDrag, hasWorkspaceDrag, readPaneDrag, readPanelDrag, readTabDrag, readWorkspaceDrag, startPaneDrag, startTabDrag } from "../lib/fileDrag";
 import { localHostIdStore, useLocalHostDeviceId } from "../lib/fonts";
@@ -2434,6 +2435,46 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
       ? directionalShortcutsForSibling(focusedUnit, item.unit)
       : null;
 
+  const handleSendBrowserToAgent = useCallback(
+    async (text: string, opts?: { imageDataUrl?: string }): Promise<boolean> => {
+      const trimmed = text.trim();
+      if (!trimmed) return false;
+      const s = shellStore.get();
+      const live = liveStore.get();
+      const partnerKey = pickSplitPartnerAgentKey(
+        s.tabs,
+        s.selectedSpace,
+        allAgents(live.agents),
+        live.spaces,
+        tabId,
+      );
+      const payloadText =
+        opts?.imageDataUrl && !trimmed.includes(opts.imageDataUrl)
+          ? `${trimmed}\n\n![浏览器标注截图](${opts.imageDataUrl})`
+          : trimmed;
+      if (partnerKey) {
+        const prev = getComposerDraft(partnerKey).text;
+        const merged = prev.trim() ? `${prev.trimEnd()}\n\n${payloadText}` : payloadText;
+        setComposerDraftText(partnerKey, merged);
+        const curTab = s.tabs.find((t) => t.id === tabId);
+        const alreadyInTab = curTab
+          ? tabLeaves(curTab).some(
+              (lf) => lf.content.kind === "agent" && lf.content.agentKey === partnerKey,
+            )
+          : false;
+        if (!alreadyInTab) {
+          splitActivePaneWithContent("left", { kind: "agent", agentKey: partnerKey });
+        }
+        toast("已写入配对 Agent 输入框，可直接发送");
+        return true;
+      }
+      await copyToClipboard(payloadText).catch(() => {});
+      toast("当前空间暂无配对 Agent，已复制到剪贴板");
+      return true;
+    },
+    [tabId, toast],
+  );
+
   return (
     <div
       ref={attachSlotRef}
@@ -2548,6 +2589,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
                 spaceId={content.spaceId}
                 portalId={content.portalId}
                 title={content.title}
+                onSendToAgent={handleSendBrowserToAgent}
                 onSplitBeside={() => {
                   const s = shellStore.get();
                   const live = liveStore.get();
@@ -2577,6 +2619,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
                 browserSpaceId={content.browserSpaceId}
                 active={visible && tabActive}
                 layoutKey={layoutKey}
+                onSendToAgent={handleSendBrowserToAgent}
                 onSplitBeside={() => {
                   const s = shellStore.get();
                   const live = liveStore.get();
@@ -3360,6 +3403,7 @@ function NativeWebSpaceTabHost({
   active,
   layoutKey,
   onSplitBeside,
+  onSendToAgent,
 }: {
   tabId: string;
   leafId: string;
@@ -3369,6 +3413,7 @@ function NativeWebSpaceTabHost({
   active: boolean;
   layoutKey?: string;
   onSplitBeside: () => void;
+  onSendToAgent?: (text: string, opts?: { imageDataUrl?: string }) => Promise<boolean> | boolean;
 }) {
   const bState = useBrowserSpaces();
   const boundSpace = browserSpaceId
@@ -3389,6 +3434,7 @@ function NativeWebSpaceTabHost({
       layoutKey={layoutKey}
       onOpenHub={openBrowserHub}
       onSplitBeside={onSplitBeside}
+      onSendToAgent={onSendToAgent}
       onSelectSubTab={
         boundSpace
           ? (subId, subUrl, subTitle) => {

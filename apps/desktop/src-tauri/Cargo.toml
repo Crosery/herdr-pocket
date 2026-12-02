@@ -21,7 +21,8 @@ tauri-build = { version = "2", features = [] }
 # `unstable`: Window::add_child, for the browser panel inside the main window.
 # `macos-private-api`: a transparent dictation HUD (also `app.macOSPrivateApi` in tauri.conf.json).
 # `tray-icon`: config.json `general.closeToTray` (off by default; no icon unless it is on).
-tauri = { version = "2", features = ["unstable", "macos-private-api", "tray-icon"] }
+# `devtools`: lets browser child webviews open Web Inspector in release builds (main window stays disabled in release).
+tauri = { version = "2", features = ["unstable", "macos-private-api", "tray-icon", "devtools"] }
 tauri-plugin-notification = "2"
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
@@ -61,11 +62,11 @@ core-foundation = "0.10"
 core-graphics = "0.25"
 objc2 = "0.6"
 objc2-foundation = "0.3"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSRunningApplication", "NSSound", "NSResponder", "NSWindow", "NSApplication", "NSOpenPanel", "NSSavePanel", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSGraphicsContext", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSView", "NSScreen", "NSGraphics", "NSColor", "NSTextInputClient", "NSTrackingArea", "NSTextInputContext", "NSCursor", "NSMenu", "NSMenuItem", "NSCell"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAppearance", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSRunningApplication", "NSSound", "NSResponder", "NSWindow", "NSApplication", "NSOpenPanel", "NSSavePanel", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSGraphicsContext", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSView", "NSScreen", "NSGraphics", "NSColor", "NSTextInputClient", "NSTrackingArea", "NSTextInputContext", "NSCursor", "NSMenu", "NSMenuItem", "NSCell"] }
 block2 = "0.6"
-# Already in the tree through wry; for WKWebsiteDataStore.removeDataStoreForIdentifier and
-# WKPreferences.inactiveSchedulingPolicy (macOS 14+).
-objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "WKWebsiteDataStore", "WKWebsiteDataRecord", "WKHTTPCookieStore", "WKWebView", "WKWebViewConfiguration", "WKSnapshotConfiguration", "WKPreferences"] }
+# Already in the tree through wry; for WKWebsiteDataStore.removeDataStoreForIdentifier,
+# isolated guest script message handlers, and WKPreferences.inactiveSchedulingPolicy (macOS 14+).
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "WKWebsiteDataStore", "WKWebsiteDataRecord", "WKHTTPCookieStore", "WKWebView", "WKWebViewConfiguration", "WKSnapshotConfiguration", "WKPreferences", "WKContentWorld", "WKScriptMessage", "WKScriptMessageHandler", "WKUserContentController", "WKFrameInfo"] }
 security-framework = "3"
 
 [target.'cfg(windows)'.dependencies]

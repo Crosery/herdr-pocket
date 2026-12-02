@@ -43,7 +43,7 @@
   border-radius: 20px;
   background: var(--page);
   background-image: var(--aura);
-  border: 1px solid var(--line-pink);
+  border: 1px solid var(--divider);
   box-shadow: var(--shadow-lg);
   color: var(--ink);
   opacity: 1;
@@ -110,6 +110,8 @@
   display: inline-flex;
   align-items: center;
   justify-self: center;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .ego-hub-title-btn {
@@ -279,8 +281,9 @@
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 3px;
-  border-radius: 10px;
+  height: 28px;
+  padding: 2px;
+  border-radius: 8px;
   background: var(--surface-2);
   border: 1px solid var(--divider);
 }
@@ -289,10 +292,10 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 26px;
-  padding: 0 10px;
+  height: 22px;
+  padding: 0 9px;
   border: 0;
-  border-radius: 7px;
+  border-radius: 6px;
   background: transparent;
   color: var(--muted);
   font: inherit;
@@ -498,11 +501,13 @@
 }
 
 .bhub-grid.is-two {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 320px));
+  justify-content: center;
 }
 
 .bhub-grid.is-three {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 320px));
+  justify-content: center;
 }
 
 @media (max-width: 980px) {
@@ -521,6 +526,7 @@
 }
 
 .ego-hub-card-ring {
+  width: 100%;
   padding: 3px;
   border-radius: 16px;
   border: 2px solid transparent;
@@ -561,6 +567,7 @@
 .bhub-card-main {
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   gap: 9px;
   width: 100%;
   padding: 0;
@@ -594,7 +601,7 @@
 
 .bhub-card:hover .bhub-preview {
   transform: translateY(-2px);
-  border-color: var(--line-pink);
+  border-color: var(--primary);
   box-shadow: var(--shadow);
 }
 
@@ -631,7 +638,7 @@
   align-items: center;
   gap: 8px;
   padding: 8px 11px;
-  background: color-mix(in srgb, var(--accent-soft) 45%, var(--surface-2));
+  background: var(--surface-2);
   border-bottom: 1px solid var(--divider);
   flex: none;
 }
@@ -647,7 +654,7 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--line-pink);
+  background: var(--divider);
 }
 
 .bhub-preview-dots span:first-child {
@@ -705,8 +712,8 @@
 /* Quick Actions inside Preview (always subtly visible so Delete/Split stay discoverable on desktop) */
 .bhub-card-actions {
   position: absolute;
-  top: 8px;
-  right: 8px;
+  top: 13px;
+  right: 13px;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -736,7 +743,7 @@
   height: 26px;
   padding: 0 8px;
   border-radius: 8px;
-  border: 1px solid var(--line-pink);
+  border: 1px solid var(--divider);
   background: var(--glass-strong);
   color: var(--ink);
   font: inherit;
@@ -748,8 +755,8 @@
 }
 
 .bhub-quick-btn:hover {
-  background: var(--accent-soft);
-  color: var(--accent-text);
+  background: var(--surface-2);
+  color: var(--ink);
   border-color: var(--primary);
 }
 
@@ -790,6 +797,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  width: 100%;
   padding: 0 2px;
   min-width: 0;
 }
@@ -896,6 +904,8 @@
 .bhub-new-card {
   display: flex;
   flex-direction: column;
+  align-items: stretch;
+  width: 100%;
   gap: 9px;
   padding: 0;
   border: 0;
@@ -911,7 +921,7 @@
   width: 100%;
   aspect-ratio: 16 / 10;
   border-radius: 13px;
-  border: 1.5px dashed var(--line-pink);
+  border: 1.5px dashed var(--divider);
   background: color-mix(in srgb, var(--surface) 78%, var(--surface-2));
   display: flex;
   flex-direction: column;
@@ -925,7 +935,7 @@
 .bhub-new-card:focus-visible .bhub-new-preview {
   transform: translateY(-2px);
   border-color: var(--primary);
-  background: color-mix(in srgb, var(--accent-soft) 52%, var(--surface));
+  background: var(--surface-2);
   box-shadow: var(--shadow-sm);
 }
 
@@ -941,17 +951,18 @@
   width: 42px;
   height: 42px;
   border-radius: 50%;
-  background: var(--accent-soft);
-  border: 1px solid var(--line-pink);
-  color: var(--accent-text);
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+  color: var(--muted);
   display: grid;
   place-items: center;
-  transition: transform 160ms var(--ease-spring), background 140ms ease;
+  transition: transform 160ms var(--ease-spring), background 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 
 .bhub-new-card:hover .bhub-new-plus {
   transform: scale(1.06);
   background: var(--primary);
+  border-color: var(--primary);
   color: var(--on-primary);
 }
 
@@ -962,7 +973,7 @@
 }
 
 .bhub-new-card:hover .bhub-new-label {
-  color: var(--accent-text);
+  color: var(--ink);
 }
 
 .bhub-empty-hint {

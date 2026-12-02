@@ -1,4 +1,5 @@
 import type { BrowserSpaceOwnership } from "@herdr-pocket/protocol";
+import { isLegacyUaDowngradeUrl, recoverLegacyUaDowngradeUrl } from "./browserUx";
 import { clientConfigStore } from "./config";
 import { native } from "./native";
 import { createStore } from "./store";
@@ -55,6 +56,58 @@ function defaultState(): BrowserSpacesState {
   };
 }
 
+function isPlaceholderBookmarkTitle(title: string | undefined, url: string): boolean {
+  const trimmed = (title ?? "").trim();
+  if (!trimmed || trimmed === "新标签页") return true;
+  if (trimmed === url || trimmed === url.slice(0, 48)) return true;
+  if (/^https?:\/\//i.test(trimmed)) return true;
+  return false;
+}
+
+function sanitizeSavedTab(tab: BrowserSpaceTab): BrowserSpaceTab {
+  if (typeof tab.url !== "string") return tab;
+  const recovered = recoverLegacyUaDowngradeUrl(tab.url);
+  if (!recovered) return tab;
+  const isDowngradeTitle =
+    !tab.title ||
+    tab.title === tab.url ||
+    tab.title === tab.url.slice(0, 48) ||
+    /版本过低|升级浏览器|unsupported/i.test(tab.title);
+  return {
+    ...tab,
+    url: recovered,
+    title: isDowngradeTitle ? recovered : tab.title,
+  };
+}
+
+function sanitizeSavedBookmarks(raw: unknown): Array<{ url: string; title: string }> {
+  if (!Array.isArray(raw)) return [];
+  const byUrl = new Map<string, { url: string; title: string; recovered: boolean }>();
+  const order: string[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const b = item as { url?: unknown; title?: unknown };
+    if (typeof b.url !== "string" || !b.url.trim()) continue;
+    const rawUrl = b.url.trim();
+    const rawTitle = typeof b.title === "string" ? b.title.trim() : "";
+    const downgrade = isLegacyUaDowngradeUrl(rawUrl);
+    const finalUrl = downgrade ? recoverLegacyUaDowngradeUrl(rawUrl) : rawUrl;
+    if (!finalUrl) continue;
+    const finalTitle = downgrade ? finalUrl.slice(0, 48) : (rawTitle || finalUrl.slice(0, 48));
+    const existing = byUrl.get(finalUrl);
+    if (!existing) {
+      byUrl.set(finalUrl, { url: finalUrl, title: finalTitle, recovered: downgrade });
+      order.push(finalUrl);
+    } else if (existing.recovered && !downgrade) {
+      byUrl.set(finalUrl, { url: finalUrl, title: finalTitle, recovered: false });
+    }
+  }
+  return order.slice(0, 12).map((u) => {
+    const entry = byUrl.get(u)!;
+    return { url: entry.url, title: entry.title };
+  });
+}
+
 function loadInitial(): BrowserSpacesState {
   try {
     const raw = typeof localStorage !== "undefined" ? localStorage.getItem(STORAGE_KEY) : null;
@@ -65,12 +118,14 @@ function loadInitial(): BrowserSpacesState {
       ? parsed.spaces!
           .filter((s): s is BrowserSpace => Boolean(s && typeof s.id === "string" && Array.isArray(s.tabs) && s.tabs.length > 0))
           .filter((s) => s.kind === "user") // Transient AI task spaces start fresh per session.
+          .map((s) => ({
+            ...s,
+            tabs: s.tabs.map(sanitizeSavedTab),
+          }))
       : [];
     if (!hasSavedSpaces) return defaultState();
     const activeSpaceId = spaces.some((s) => s.id === parsed.activeSpaceId) ? parsed.activeSpaceId! : (spaces[0]?.id ?? "");
-    const bookmarks = Array.isArray(parsed.bookmarks)
-      ? parsed.bookmarks.filter((b): b is { url: string; title: string } => Boolean(b && typeof b.url === "string")).slice(0, 12)
-      : [];
+    const bookmarks = sanitizeSavedBookmarks(parsed.bookmarks);
     return { spaces, activeSpaceId, bookmarks };
   } catch {
     return defaultState();
@@ -201,6 +256,16 @@ export function updateBrowserSpacePreview(panelIdOrSpaceId: string, previewDataU
 /** Captures a live JPEG thumbnail from an open native WKWebView panel and caches it in memory for the Hub. */
 export async function captureNativeSpacePreview(panelId: string): Promise<string | null> {
   if (!native.browserSupported() || !panelId) return null;
+  const tab = browserSpacesStore
+    .get()
+    .spaces.flatMap((sp) => sp.tabs)
+    .find((t) => t.id === panelId);
+  if (tab) {
+    const u = (tab.url ?? "").trim().toLowerCase();
+    if (!u || u === "about:blank" || u.startsWith("about:") || u.startsWith("file://")) {
+      return null;
+    }
+  }
   try {
     const dataUrl = await native.browserSnapshot(panelId);
     if (dataUrl && dataUrl.startsWith("data:image/")) {
@@ -273,19 +338,41 @@ export function closeBrowserTab(spaceId: string, tabId: string): void {
 export function updateBrowserTab(panelId: string, patch: { url?: string; title?: string }): void {
   const cur = browserSpacesStore.get();
   let changed = false;
+  let updatedTabUrl = "";
   const spaces = cur.spaces.map((sp) => ({
     ...sp,
     tabs: sp.tabs.map((t) => {
       if (t.id !== panelId) return t;
       changed = true;
-      return { ...t, ...patch };
+      const nextTab = { ...t, ...patch };
+      updatedTabUrl = nextTab.url;
+      return nextTab;
     }),
   }));
   if (!changed) return;
   let bookmarks = cur.bookmarks;
   if (patch.url && /^https?:\/\//i.test(patch.url)) {
-    const label = (patch.title || patch.url).slice(0, 48);
-    bookmarks = [{ url: patch.url, title: label }, ...cur.bookmarks.filter((b) => b.url !== patch.url)].slice(0, 12);
+    if (!isLegacyUaDowngradeUrl(patch.url)) {
+      const existing = cur.bookmarks.find((b) => b.url === patch.url);
+      const trimmedTitle = patch.title?.trim() ?? "";
+      const label = (
+        trimmedTitle && !isPlaceholderBookmarkTitle(trimmedTitle, patch.url)
+          ? trimmedTitle
+          : existing?.title && !isPlaceholderBookmarkTitle(existing.title, patch.url)
+            ? existing.title
+            : trimmedTitle || patch.url
+      ).slice(0, 48);
+      bookmarks = [{ url: patch.url, title: label }, ...cur.bookmarks.filter((b) => b.url !== patch.url)].slice(0, 12);
+    }
+  } else if (patch.title && updatedTabUrl && /^https?:\/\//i.test(updatedTabUrl) && !isLegacyUaDowngradeUrl(updatedTabUrl)) {
+    const trimmedTitle = patch.title.trim();
+    if (trimmedTitle && !isPlaceholderBookmarkTitle(trimmedTitle, updatedTabUrl)) {
+      bookmarks = cur.bookmarks.map((b) => {
+        if (b.url !== updatedTabUrl) return b;
+        if (!isPlaceholderBookmarkTitle(b.title, b.url)) return b;
+        return { ...b, title: trimmedTitle.slice(0, 48) };
+      });
+    }
   }
   commit({ ...cur, spaces, bookmarks });
 }
