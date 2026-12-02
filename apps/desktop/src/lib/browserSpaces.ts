@@ -66,8 +66,21 @@ function isPlaceholderBookmarkTitle(title: string | undefined, url: string): boo
   return false;
 }
 
-function sanitizeSavedTab(tab: BrowserSpaceTab): BrowserSpaceTab {
-  if (typeof tab.url !== "string") return tab;
+function sanitizeSavedTab(raw: unknown, idx: number): BrowserSpaceTab | null {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as Partial<BrowserSpaceTab>;
+  if (typeof candidate.id !== "string" || !candidate.id.trim()) return null;
+  const url = typeof candidate.url === "string" && candidate.url.trim() ? candidate.url : "about:blank";
+  const title = typeof candidate.title === "string" ? candidate.title : url === "about:blank" ? "新标签页" : url;
+  const label = typeof candidate.label === "string" && candidate.label.trim() ? candidate.label : `p${idx + 1}`;
+  const tab: BrowserSpaceTab = {
+    id: candidate.id,
+    label,
+    title,
+    url,
+    ...(candidate.pinned ? { pinned: true } : {}),
+    ...(candidate.openedBy === "agent" || candidate.openedBy === "user" ? { openedBy: candidate.openedBy } : {}),
+  };
   const recovered = recoverLegacyUaDowngradeUrl(tab.url);
   if (!recovered) return tab;
   const isDowngradeTitle =
@@ -114,18 +127,36 @@ function loadInitial(): BrowserSpacesState {
   try {
     const raw = typeof localStorage !== "undefined" ? localStorage.getItem(STORAGE_KEY) : null;
     if (!raw) return defaultState();
-    const parsed = JSON.parse(raw) as Partial<BrowserSpacesState>;
+    const parsed = JSON.parse(raw) as Partial<BrowserSpacesState> | null;
+    if (!parsed || typeof parsed !== "object") return defaultState();
     const hasSavedSpaces = Array.isArray(parsed.spaces);
-    const spaces = hasSavedSpaces
-      ? parsed.spaces!
-          .filter((s): s is BrowserSpace => Boolean(s && typeof s.id === "string" && Array.isArray(s.tabs) && s.tabs.length > 0))
-          .filter((s) => s.kind === "user") // Transient AI task spaces start fresh per session.
-          .map(({ previewDataUrl: _dropLegacyPreview, ...s }) => ({
-            ...s,
-            tabs: s.tabs.map(sanitizeSavedTab),
-          }))
-      : [];
     if (!hasSavedSpaces) return defaultState();
+    const spaces: BrowserSpace[] = [];
+    for (const rawSpace of parsed.spaces!) {
+      if (!rawSpace || typeof rawSpace !== "object") continue;
+      if (typeof rawSpace.id !== "string" || !rawSpace.id.trim()) continue;
+      if (rawSpace.kind !== "user") continue; // Transient AI task spaces start fresh per session.
+      if (!Array.isArray(rawSpace.tabs) || rawSpace.tabs.length === 0) continue;
+      const cleanTabs: BrowserSpaceTab[] = [];
+      for (const rawTab of rawSpace.tabs) {
+        const sanitized = sanitizeSavedTab(rawTab, cleanTabs.length);
+        if (sanitized) cleanTabs.push(sanitized);
+      }
+      if (cleanTabs.length === 0) continue;
+      const activeTabId =
+        typeof rawSpace.activeTabId === "string" && cleanTabs.some((t) => t.id === rawSpace.activeTabId)
+          ? rawSpace.activeTabId
+          : cleanTabs[0]!.id;
+      const { previewDataUrl: _dropLegacyPreview, ...rest } = rawSpace;
+      spaces.push({
+        ...rest,
+        name: typeof rawSpace.name === "string" && rawSpace.name.trim() ? rawSpace.name : "默认浏览",
+        kind: "user",
+        ownership: "user",
+        activeTabId,
+        tabs: cleanTabs,
+      });
+    }
     const activeSpaceId = spaces.some((s) => s.id === parsed.activeSpaceId) ? parsed.activeSpaceId! : (spaces[0]?.id ?? "");
     const bookmarks = sanitizeSavedBookmarks(parsed.bookmarks);
     return { spaces, activeSpaceId, bookmarks };
@@ -326,7 +357,11 @@ export function openBrowserTab(spaceId?: string, url = "about:blank", title = "�
 
 export function selectBrowserTab(spaceId: string, tabId: string): void {
   const cur = browserSpacesStore.get();
-  const spaces = cur.spaces.map((sp) => (sp.id === spaceId ? { ...sp, activeTabId: tabId } : sp));
+  const spaces = cur.spaces.map((sp) => {
+    if (sp.id !== spaceId) return sp;
+    if (!sp.tabs.some((t) => t.id === tabId)) return sp;
+    return { ...sp, activeTabId: tabId };
+  });
   commit({ ...cur, spaces, activeSpaceId: spaceId });
 }
 

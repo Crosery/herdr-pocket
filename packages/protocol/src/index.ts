@@ -111,6 +111,11 @@ export interface Agent {
   turn?: number;
   /** True for plain shells; the app hides them by default. */
   isShell: boolean;
+  /**
+   * True when an agent tab fell back to a bare shell (e.g. crashed/killed while Herdr metadata
+   * still keeps `harness` and `isShell: false` for tab placement). `agentProgram()` reports `"shell"`.
+   */
+  exitedToShell?: boolean;
   /** Matching Uniflo session key, when found (enables the chat view). */
   sessionKey?: string;
   /**
@@ -154,8 +159,8 @@ export interface Agent {
  * `pid:<n>` for an agent program the host identified, null when unknown (older hosts, a command
  * run from the shell). Compare two with `isOtherProgram`.
  */
-export function agentProgram(a: Pick<Agent, "isShell" | "programPid">): string | null {
-  if (a.isShell) return "shell";
+export function agentProgram(a: Pick<Agent, "isShell" | "programPid" | "exitedToShell">): string | null {
+  if (a.isShell || a.exitedToShell) return "shell";
   return typeof a.programPid === "number" && a.programPid > 0 ? `pid:${a.programPid}` : null;
 }
 
@@ -1215,6 +1220,8 @@ export interface RpcMethods {
       diff?: boolean;
       maxChars?: number;
       expression?: string;
+      /** When true on `op: "eval"`, runs as a non-blocking read-only probe without acquiring `withPageWriteLock`. */
+      readOnly?: boolean;
       method?: string;
       headers?: Record<string, string>;
       body?: string;
@@ -1591,6 +1598,13 @@ export interface PortalEgoSpaceState {
   profileName?: string;
 }
 
+export interface PortalAiBrowserPage {
+  label: string;
+  title: string;
+  url: string;
+  active: boolean;
+}
+
 export interface PortalItem {
   id: string;
   hostId: string;
@@ -1611,6 +1625,7 @@ export interface PortalItem {
   aiBrowserStatusText?: string;
   aiBrowserNetworkCount?: number;
   aiBrowserCursor?: BrowserCursorOverlay;
+  aiBrowserPages?: PortalAiBrowserPage[];
   mime?: string;
   size?: number;
   width?: number;

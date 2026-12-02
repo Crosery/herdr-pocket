@@ -469,20 +469,29 @@ pub fn normalize_input(input: &str, engine: &str) -> Option<String> {
         return None;
     }
     if let Ok(u) = Url::parse(t) {
-        if matches!(u.scheme(), "http" | "https" | "about")
+        if matches!(u.scheme(), "http" | "https")
             || (u.scheme() == "pocket-local"
                 && u.host_str().map(|h| h.eq_ignore_ascii_case("localhost")).unwrap_or(false)
                 && u.path().starts_with("/cap/"))
         {
             return Some(u.to_string());
         }
+        if u.as_str().eq_ignore_ascii_case("about:blank") {
+            return Some("about:blank".to_string());
+        }
     }
+    let is_ipv6_loopback =
+        t == "[::1]" || t.starts_with("[::1]:") || t.starts_with("[::1]/");
     let looks_like_host = !t.contains(char::is_whitespace)
-        && (t.contains('.') || t.starts_with("localhost"))
-        && !t.starts_with('.')
-        && !t.ends_with('.');
+        && (is_ipv6_loopback
+            || ((t.contains('.') || t.starts_with("localhost"))
+                && !t.starts_with('.')
+                && !t.ends_with('.')));
     if looks_like_host {
-        let scheme = if t.starts_with("localhost") || t.starts_with("127.") {
+        let scheme = if t.starts_with("localhost")
+            || t.starts_with("127.")
+            || t.starts_with("[::1]")
+        {
             "http"
         } else {
             "https"
@@ -1935,6 +1944,45 @@ fn detach_guest_handler(w: &Webview) {
 // JSON-wrapped Script Evaluation (isolated defaultClientWorld + cross-platform fallback)
 // ---------------------------------------------------------------------------
 
+fn has_unquoted_semicolon(src: &str) -> bool {
+    let mut chars = src.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == '\\' {
+                let _ = chars.next();
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' | '`' => quote = Some(ch),
+            '/' => {
+                if chars.peek() == Some(&'/') {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if c == '\n' {
+                            break;
+                        }
+                    }
+                } else if chars.peek() == Some(&'*') {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '*' && chars.peek() == Some(&'/') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+            }
+            ';' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn wrap_eval_js(js: &str) -> String {
     let trimmed = js.trim();
     if trimmed.is_empty() {
@@ -1961,7 +2009,7 @@ fn wrap_eval_js(js: &str) -> String {
             || trimmed.starts_with("try{")
             || trimmed.starts_with("throw ")
             || trimmed.starts_with("function ")
-            || trimmed.contains(';'));
+            || has_unquoted_semicolon(trimmed));
     if looks_like_statements {
         format!(
             "(function(){{try{{var __r=(function(){{\n{trimmed}\n}})();return JSON.stringify({{ok:true,data:__r===undefined?null:__r}});}}catch(e){{return JSON.stringify({{ok:false,error:String(e&&e.message||e)}});}}}})()"
@@ -3661,5 +3709,52 @@ mod tests {
         let flat_straight =
             flatten_bitmap_to_opaque_white_rgb(&rgba_half, 1, 1, 4, 4, true, false, true).unwrap();
         assert_eq!(flat_straight, vec![127, 127, 127]);
+    }
+
+    #[test]
+    fn wrap_eval_js_ignores_semicolons_inside_string_and_template_literals() {
+        let split_expr = wrap_eval_js("location.href.split(';')[0]");
+        assert!(
+            split_expr.contains("var __r=(location.href.split(';')[0]);"),
+            "semicolon inside single-quoted string must wrap as expression, got: {split_expr}"
+        );
+        assert!(wrap_eval_js("'a;b'").contains("var __r=('a;b');"));
+        assert!(wrap_eval_js("\"x;y\"").contains("var __r=(\"x;y\");"));
+        assert!(wrap_eval_js("`a;b`").contains("var __r=(`a;b`);"));
+        assert!(wrap_eval_js("'it\\';ok'").contains("var __r=('it\\';ok');"));
+        assert!(wrap_eval_js("/* a; b */ document.title")
+            .contains("var __r=(/* a; b */ document.title);"));
+
+        // Real multi-statement scripts still wrap as statement blocks.
+        assert!(wrap_eval_js("const a = 1; return a;")
+            .contains("(function(){\nconst a = 1; return a;\n})()"));
+        assert!(wrap_eval_js("foo(); bar();").contains("(function(){\nfoo(); bar();\n})()"));
+        assert!(wrap_eval_js("\"a\\\\\"; bar()")
+            .contains("(function(){\n\"a\\\\\"; bar()\n})()"));
+    }
+
+    #[test]
+    fn normalize_input_handles_ipv6_loopback_and_non_blank_about_urls() {
+        assert_eq!(
+            normalize_input("[::1]", "bing").unwrap(),
+            "http://[::1]/"
+        );
+        assert_eq!(
+            normalize_input("[::1]:8080", "bing").unwrap(),
+            "http://[::1]:8080/"
+        );
+        assert_eq!(
+            normalize_input("[::1]:5173/app?ok=1", "bing").unwrap(),
+            "http://[::1]:5173/app?ok=1"
+        );
+        assert!(allowed(&u(&normalize_input("[::1]:8080", "bing").unwrap()), None));
+
+        assert_eq!(normalize_input("about:blank", "bing").unwrap(), "about:blank");
+        let srcdoc = normalize_input("about:srcdoc", "bing").unwrap();
+        assert_eq!(srcdoc, "https://www.bing.com/search?q=about%3Asrcdoc");
+        assert!(
+            allowed(&u(&srcdoc), None),
+            "about:srcdoc must route to an allowed search URL instead of hitting REFUSED"
+        );
     }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ChevronLeft, Cookie, Search, ShieldCheck } from "lucide-react";
 import * as PocketUI from "./PocketUI";
 import { importCookies as importCookiesViaBridge } from "../lib/bridge";
@@ -148,8 +148,11 @@ export function CookieImportDialog({
     }
   };
 
+  const domainPickerSeqRef = useRef(0);
+
   useEffect(() => {
     if (!open) return;
+    domainPickerSeqRef.current += 1;
     setSource(null);
     setDomains(null);
     setResult(null);
@@ -174,6 +177,7 @@ export function CookieImportDialog({
   }, [open, supported]);
 
   const openDomainPicker = (s: CookieSource) => {
+    const seq = ++domainPickerSeqRef.current;
     setSource(s);
     setDomains(null);
     setResult(null);
@@ -182,10 +186,12 @@ export function CookieImportDialog({
     // Host names only: nothing is decrypted yet, so no Keychain prompt here.
     void native.listCookieDomains(s.id).then(
       (list) => {
+        if (domainPickerSeqRef.current !== seq) return;
         setDomains(list);
         setPicked(new Set(currentHost ? list.filter((d) => matchesHost(d.domain, currentHost)).map((d) => d.domain) : []));
       },
       (e: Error) => {
+        if (domainPickerSeqRef.current !== seq) return;
         setDomains([]);
         setError(`${e.message}。`);
       },

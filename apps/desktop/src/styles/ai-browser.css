@@ -261,6 +261,29 @@
   font-weight: 600;
 }
 
+.aib-subtab-idx {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+  color: var(--muted);
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 700;
+  line-height: 1;
+  flex: none;
+}
+
+.aib-subtab.is-active .aib-subtab-idx {
+  background: var(--accent-soft);
+  border-color: var(--line-pink);
+  color: var(--accent-text);
+}
+
 .aib-subtab-title {
   min-width: 0;
   overflow: hidden;

@@ -14,9 +14,15 @@ export function MobileTermPad({
   const [page, setPage] = useState<"letters" | "symbols">("letters");
   const [shift, setShift] = useState<"off" | "once" | "lock">("off");
   const [ctrl, setCtrl] = useState(false);
+  const repeatDelayRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const repeatRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pointerHandledRef = useRef(false);
 
   const stopRepeat = () => {
+    if (repeatDelayRef.current) {
+      clearTimeout(repeatDelayRef.current);
+      repeatDelayRef.current = null;
+    }
     if (repeatRef.current) {
       clearInterval(repeatRef.current);
       repeatRef.current = null;
@@ -43,6 +49,8 @@ export function MobileTermPad({
     setCtrl(false);
     if (shift === "once") setShift("off");
   };
+  const hitRef = useRef(hit);
+  hitRef.current = hit;
 
   const rows = PAD_PAGES[page];
 
@@ -122,8 +130,13 @@ export function MobileTermPad({
                 onPointerDown={(e) => {
                   e.preventDefault();
                   stopRepeat();
+                  pointerHandledRef.current = true;
+                  hitRef.current(k);
                   if (repeat) {
-                    repeatRef.current = setInterval(() => hit(k), 75);
+                    repeatDelayRef.current = setTimeout(() => {
+                      repeatDelayRef.current = null;
+                      repeatRef.current = setInterval(() => hitRef.current(k), 75);
+                    }, 380);
                   }
                 }}
                 onPointerUp={stopRepeat}
@@ -131,6 +144,10 @@ export function MobileTermPad({
                 onPointerLeave={stopRepeat}
                 onClick={(e) => {
                   e.preventDefault();
+                  if (pointerHandledRef.current) {
+                    pointerHandledRef.current = false;
+                    return;
+                  }
                   hit(k);
                 }}
               >

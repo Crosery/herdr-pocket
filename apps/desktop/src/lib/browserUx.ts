@@ -9,6 +9,34 @@
  */
 
 // ---------------------------------------------------------------------------
+// 0. IME Composition Event Guard (B-UI-01)
+// ---------------------------------------------------------------------------
+
+export interface ImeKeyEventLike {
+  isComposing?: boolean;
+  keyCode?: number;
+  nativeEvent?: {
+    isComposing?: boolean;
+    keyCode?: number;
+  };
+}
+
+/**
+ * Returns true when a keyboard event belongs to an active CJK / IME composition
+ * session (`isComposing === true` or legacy WebKit/Chromium `keyCode === 229`),
+ * supporting both native `KeyboardEvent` and React `SyntheticEvent`.
+ */
+export function isImeComposingEvent(e: ImeKeyEventLike | null | undefined): boolean {
+  if (!e) return false;
+  return Boolean(
+    e.isComposing ||
+      e.keyCode === 229 ||
+      e.nativeEvent?.isComposing ||
+      e.nativeEvent?.keyCode === 229,
+  );
+}
+
+// ---------------------------------------------------------------------------
 // 1. Find in Page
 // ---------------------------------------------------------------------------
 
@@ -102,11 +130,19 @@ export function applyFindInPageResult(
     return state;
   }
 
-  const totalMatches = Math.max(0, Math.floor(result.totalMatches));
+  const rawTotal =
+    typeof result.totalMatches === "number" && Number.isFinite(result.totalMatches)
+      ? result.totalMatches
+      : 0;
+  const totalMatches = Math.max(0, Math.floor(rawTotal));
+  const rawActive =
+    typeof result.activeMatch === "number" && Number.isFinite(result.activeMatch)
+      ? result.activeMatch
+      : 1;
   const activeMatch =
     totalMatches === 0
       ? 0
-      : Math.min(totalMatches, Math.max(1, Math.floor(result.activeMatch)));
+      : Math.min(totalMatches, Math.max(1, Math.floor(rawActive)));
 
   return {
     ...state,
@@ -129,8 +165,17 @@ export function closeFindInPage(state: FindInPageState): FindInPageState {
 
 export function handleFindKeyAction(
   state: FindInPageState,
-  event: { key: string; shiftKey?: boolean },
+  event: {
+    key: string;
+    shiftKey?: boolean;
+    isComposing?: boolean;
+    keyCode?: number;
+    nativeEvent?: { isComposing?: boolean; keyCode?: number };
+  },
 ): { action: "close" | "next" | "prev" | "none"; nextState: FindInPageState } {
+  if (isImeComposingEvent(event)) {
+    return { action: "none", nextState: state };
+  }
   if (event.key === "Escape") {
     return {
       action: "close",
@@ -283,8 +328,10 @@ const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 
 function startOfDayEpochMs(epochMs: number, tzOffsetMinutes: number): number {
-  const offsetMs = tzOffsetMinutes * 60_000;
-  const shifted = epochMs + offsetMs;
+  const safeEpoch = Number.isFinite(epochMs) ? epochMs : Date.now();
+  const safeTz = Number.isFinite(tzOffsetMinutes) ? tzOffsetMinutes : 0;
+  const offsetMs = safeTz * 60_000;
+  const shifted = safeEpoch + offsetMs;
   const dayStartShifted = Math.floor(shifted / DAY_MS) * DAY_MS;
   return dayStartShifted - offsetMs;
 }
@@ -323,11 +370,15 @@ export function recordHistoryVisit(
   const existingIdx = state.entries.findIndex((e) => e.url === url);
   const existing = existingIdx >= 0 ? state.entries[existingIdx] : undefined;
 
+  const prevCount =
+    existing && Number.isFinite(existing.visitCount) && existing.visitCount >= 0
+      ? Math.floor(existing.visitCount)
+      : 0;
   const entry: BrowserHistoryEntry = {
     url,
     title: (visit.title?.trim() || existing?.title || url),
     visitedAt,
-    visitCount: existing ? existing.visitCount + 1 : 1,
+    visitCount: prevCount + 1,
     ...(visit.faviconUrl !== undefined
       ? { faviconUrl: visit.faviconUrl }
       : existing?.faviconUrl !== undefined
@@ -341,7 +392,8 @@ export function recordHistoryVisit(
       : state.entries;
 
   const merged = [entry, ...remaining].sort((a, b) => b.visitedAt - a.visitedAt);
-  const limit = Math.max(1, Math.floor(maxEntries));
+  const safeMax = Number.isFinite(maxEntries) ? maxEntries : 500;
+  const limit = Math.max(1, Math.floor(safeMax));
 
   return {
     entries: merged.slice(0, limit),
@@ -422,10 +474,11 @@ export function clearHistoryRange(
   if (range === "all") {
     return { entries: [], lastRemoved: null };
   }
+  const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now();
   const cutoff =
     range === "last-hour"
-      ? nowMs - HOUR_MS
-      : startOfDayEpochMs(nowMs, tzOffsetMinutes);
+      ? safeNow - HOUR_MS
+      : startOfDayEpochMs(safeNow, tzOffsetMinutes);
   return {
     entries: state.entries.filter((e) => e.visitedAt < cutoff),
     lastRemoved: null,
@@ -559,7 +612,11 @@ export function rankOmniboxSuggestions(args: {
 
   for (const entry of history) {
     if (!entry.url || seenUrls.has(entry.url)) continue;
-    const freqBonus = Math.min(50, Math.max(0, entry.visitCount) * 2);
+    const safeVisitCount =
+      typeof entry.visitCount === "number" && Number.isFinite(entry.visitCount)
+        ? Math.max(0, entry.visitCount)
+        : 0;
+    const freqBonus = Math.min(50, safeVisitCount * 2);
     const score = scoreOmniboxMatch(entry.url, entry.title || "", qLower, 500, freqBonus);
     if (score === null) continue;
     seenUrls.add(entry.url);
@@ -583,7 +640,8 @@ export function rankOmniboxSuggestions(args: {
   }
 
   suggestions.sort((a, b) => b.score - a.score);
-  return suggestions.slice(0, Math.max(1, Math.floor(limit)));
+  const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : 8;
+  return suggestions.slice(0, safeLimit);
 }
 
 // ---------------------------------------------------------------------------
@@ -841,7 +899,18 @@ export function matchBrowserShortcut(
   }
 
   const mod = isMac ? meta && !ctrl : ctrl && !meta;
-  if (!mod || alt) return null;
+  if (!mod) return null;
+
+  // Mod + Alt + Digit1..Digit9 -> jump to browser subtab (uses event.code for macOS Option symbols)
+  if (alt) {
+    if (!shift && typeof event.code === "string") {
+      const digitMatch = /^Digit([1-9])$/.exec(event.code);
+      if (digitMatch) {
+        return `browser.selectSubTab:${digitMatch[1]}`;
+      }
+    }
+    return null;
+  }
 
   if (!shift) {
     if (lower === "l") return "browser.focusAddressBar";

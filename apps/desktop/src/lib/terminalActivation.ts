@@ -250,6 +250,7 @@ export function createRelayFallbackController<TReadResult>(
   let disposed = false;
   let rawModeConfirmed = false;
   let sawStale = false;
+  let recoveryAfterError = false;
   let fallbackReadGen = 0;
   let seedTimer: ReturnType<typeof setTimeout> | null = null;
   let rawEmptyFallbackTimer: ReturnType<typeof setTimeout> | null = null;
@@ -274,41 +275,44 @@ export function createRelayFallbackController<TReadResult>(
     }
   };
 
-  const runFallbackRead = (attempt = 0) => {
-    if (disposed || !deps.isAlive() || deps.hasSawRaw() || rawModeConfirmed) return;
+  const runFallbackRead = (attempt = 0, allowAfterRaw = false) => {
+    const bypassRaw = allowAfterRaw || recoveryAfterError;
+    if (disposed || !deps.isAlive() || (!bypassRaw && (deps.hasSawRaw() || rawModeConfirmed))) return;
     if (attempt === 0) clearRetryTimer();
     deps.onFallbackReadStart?.();
     const gen = ++fallbackReadGen;
     void deps
       .readScreen()
       .then((res) => {
-        if (disposed || !deps.isAlive() || deps.hasSawRaw() || rawModeConfirmed) return;
+        if (disposed || !deps.isAlive()) return;
+        if (bypassRaw ? !recoveryAfterError : deps.hasSawRaw() || rawModeConfirmed) return;
         deps.onFallbackScreen(res);
       })
       .catch(() => {
         if (disposed || !deps.isAlive()) return;
         deps.onFallbackReadError?.();
-        if (gen !== fallbackReadGen || deps.hasSawRaw() || rawModeConfirmed) return;
+        if (gen !== fallbackReadGen) return;
+        if (bypassRaw ? !recoveryAfterError : deps.hasSawRaw() || rawModeConfirmed) return;
         if (attempt < maxRetries) {
           clearRetryTimer();
           fallbackRetryTimer = schedule(() => {
             fallbackRetryTimer = null;
-            runFallbackRead(attempt + 1);
+            runFallbackRead(attempt + 1, bypassRaw);
           }, retryDelayMs);
         }
       });
   };
 
-  const scheduleRawEmptyFallback = () => {
+  const scheduleRawEmptyFallback = (allowAfterRaw = false) => {
     clearRawEmptyTimer();
-    if (disposed || !deps.isAlive() || deps.hasSawRaw()) return;
+    if (disposed || !deps.isAlive() || (!allowAfterRaw && deps.hasSawRaw())) return;
     rawEmptyFallbackTimer = schedule(() => {
       rawEmptyFallbackTimer = null;
-      if (disposed || !deps.isAlive() || deps.hasSawRaw()) return;
+      if (disposed || !deps.isAlive() || (allowAfterRaw ? !recoveryAfterError : deps.hasSawRaw())) return;
       void deps
         .readScreen()
         .then((res) => {
-          if (!disposed && deps.isAlive() && !deps.hasSawRaw()) {
+          if (!disposed && deps.isAlive() && (allowAfterRaw ? recoveryAfterError : !deps.hasSawRaw())) {
             deps.onFallbackScreen(res);
           }
         })
@@ -329,6 +333,7 @@ export function createRelayFallbackController<TReadResult>(
       }, seedDelayMs);
     },
     onRawBytes() {
+      recoveryAfterError = false;
       clearSeedTimer();
       clearRawEmptyTimer();
       clearRetryTimer();
@@ -341,11 +346,11 @@ export function createRelayFallbackController<TReadResult>(
       }
       if (state.kind === "error") {
         sawStale = true;
-        if (!deps.hasSawRaw()) {
-          rawModeConfirmed = false;
-        }
+        rawModeConfirmed = false;
+        recoveryAfterError = true;
         clearSeedTimer();
-        runFallbackRead(0);
+        clearRawEmptyTimer();
+        runFallbackRead(0, true);
         return;
       }
       if (state.kind === "live") {
@@ -357,10 +362,14 @@ export function createRelayFallbackController<TReadResult>(
           clearSeedTimer();
           clearRetryTimer();
           if (!deps.hasSawRaw()) {
-            scheduleRawEmptyFallback();
+            recoveryAfterError = false;
+            scheduleRawEmptyFallback(false);
+          } else if (recoveryAfterError) {
+            scheduleRawEmptyFallback(true);
           }
         } else {
           rawModeConfirmed = false;
+          recoveryAfterError = false;
           if (recoveredFromStale && !deps.hasSawRaw()) {
             clearSeedTimer();
             runFallbackRead(0);

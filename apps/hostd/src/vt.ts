@@ -12,6 +12,7 @@ interface Cell {
 }
 
 const BLANK: Cell = { ch: " ", sgr: "" };
+const MAX_PENDING_ESCAPE_BYTES = 65_536;
 
 const KITTY_VIRTUAL_PLACEHOLDER = 0x10eeee;
 
@@ -88,6 +89,7 @@ export class Screen {
   private bottom: number;
   private alt: Cell[][] | null = null;
   private _bracketedPaste = false;
+  private _cursorVisible = true;
   private pending = "";
   private wrapNext = false;
   private maxScrollback: number;
@@ -108,6 +110,22 @@ export class Screen {
     return this._bracketedPaste;
   }
 
+  get cursorX(): number {
+    return this.x;
+  }
+
+  get cursorY(): number {
+    return this.y;
+  }
+
+  get cursorVisible(): boolean {
+    return this._cursorVisible;
+  }
+
+  get cursor(): { x: number; y: number; visible: boolean } {
+    return { x: this.x, y: this.y, visible: this._cursorVisible };
+  }
+
   private blankRow(): Cell[] {
     return Array.from({ length: this.cols }, () => BLANK);
   }
@@ -125,7 +143,10 @@ export class Screen {
       if (c === 0x1b) {
         const end = this.escape(s, i);
         if (end < 0) {
-          this.pending = s.slice(i); // incomplete sequence: wait for more
+          const rest = s.slice(i);
+          if (rest.length <= MAX_PENDING_ESCAPE_BYTES) {
+            this.pending = rest; // incomplete sequence: wait for more
+          }
           return;
         }
         i = end;
@@ -197,7 +218,9 @@ export class Screen {
   }
 
   private scrollUp(n: number): void {
-    for (let k = 0; k < n; k++) {
+    const regionHeight = Math.max(1, this.bottom - this.top + 1);
+    const count = Math.min(Math.max(0, Math.floor(n)), regionHeight);
+    for (let k = 0; k < count; k++) {
       const [gone] = this.grid.splice(this.top, 1);
       if (!this.alt && this.top === 0 && gone) {
         this.scrollback.push(gone);
@@ -208,7 +231,9 @@ export class Screen {
   }
 
   private scrollDown(n: number): void {
-    for (let k = 0; k < n; k++) {
+    const regionHeight = Math.max(1, this.bottom - this.top + 1);
+    const count = Math.min(Math.max(0, Math.floor(n)), regionHeight);
+    for (let k = 0; k < count; k++) {
       this.grid.splice(this.bottom, 1);
       this.grid.splice(this.top, 0, this.blankRow());
     }
@@ -220,18 +245,34 @@ export class Screen {
     const k = s[i + 1]!;
     if (k === "[") {
       let j = i + 2;
-      while (j < s.length && !(s.charCodeAt(j) >= 0x40 && s.charCodeAt(j) <= 0x7e)) j++;
-      if (j >= s.length) return -1;
+      const limit = Math.min(s.length, i + MAX_PENDING_ESCAPE_BYTES);
+      while (j < limit && !(s.charCodeAt(j) >= 0x40 && s.charCodeAt(j) <= 0x7e)) j++;
+      if (j >= s.length) {
+        return s.length - i > MAX_PENDING_ESCAPE_BYTES ? s.length : -1;
+      }
+      if (j >= limit) return j;
       this.csi(s.slice(i + 2, j), s[j]!);
       return j + 1;
     }
     if (k === "]" || k === "P" || k === "_" || k === "^" || k === "X") {
-      // OSC / DCS / APC / PM / SOS: skip to BEL or ST.
-      for (let j = i + 2; j < s.length; j++) {
-        if (s[j] === "\x07") return j + 1;
-        if (s[j] === "\x1b" && j + 1 < s.length && s[j + 1] === "\\") return j + 2;
-        if (s[j] === "\x1b" && j + 1 >= s.length) return -1;
+      // OSC / DCS / APC / PM / SOS: skip to BEL or ST without quadratic rescanning.
+      const bel = s.indexOf("\x07", i + 2);
+      let st = -1;
+      if (bel >= 0) {
+        let esc = s.indexOf("\x1b", i + 2);
+        while (esc >= 0 && esc < bel) {
+          if (esc + 1 < s.length && s[esc + 1] === "\\") {
+            st = esc;
+            break;
+          }
+          esc = s.indexOf("\x1b", esc + 1);
+        }
+      } else {
+        st = s.indexOf("\x1b\\", i + 2);
       }
+      if (st >= 0 && (bel < 0 || st < bel)) return st + 2;
+      if (bel >= 0) return bel + 1;
+      if (s.length - i > MAX_PENDING_ESCAPE_BYTES) return s.length;
       return -1;
     }
     if (k === "(" || k === ")" || k === "*" || k === "+" || k === "#" || k === "%" || k === " ") {
@@ -264,6 +305,7 @@ export class Screen {
         this.x = this.y = 0;
         this.sgr = "";
         this.wrapNext = false;
+        this._cursorVisible = true;
         break;
       default:
         break; // ESC H (tab set), ESC =, ESC > ...
@@ -284,6 +326,7 @@ export class Screen {
         for (const m of nums) {
           if (m === 1049 || m === 1047 || m === 47) this.altScreen(on);
           else if (m === 2004) this._bracketedPaste = on;
+          else if (m === 25) this._cursorVisible = on;
         }
       }
       return;
@@ -352,8 +395,11 @@ export class Screen {
       }
       case "P": {
         const row = this.grid[this.y]!;
-        row.splice(this.x, n(0));
-        while (row.length < this.cols) row.push(this.blankStyled());
+        const count = Math.min(n(0), Math.max(0, this.cols - this.x));
+        if (count > 0) {
+          row.splice(this.x, count);
+          while (row.length < this.cols) row.push(this.blankStyled());
+        }
         this.wrapNext = false;
         break;
       }

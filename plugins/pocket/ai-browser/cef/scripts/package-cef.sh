@@ -7,7 +7,7 @@ set -euo pipefail
 #
 # Usage:
 #   ./scripts/package-cef.sh [version] [platform] [out_dir]
-#   ./scripts/package-cef.sh 0.1.0 macos-arm64 ./dist
+#   ./scripts/package-cef.sh 0.1.1 macos-arm64 ./dist
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CEF_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -24,7 +24,7 @@ case "$OS" in
   *) DEFAULT_PLATFORM="${OS}-${ARCH}" ;;
 esac
 
-VERSION="${1:-${CEF_PLUGIN_VERSION:-0.1.0}}"
+VERSION="${1:-${CEF_PLUGIN_VERSION:-0.1.1}}"
 PLATFORM="${2:-$DEFAULT_PLATFORM}"
 OUT_DIR="${3:-$CEF_ROOT/dist}"
 

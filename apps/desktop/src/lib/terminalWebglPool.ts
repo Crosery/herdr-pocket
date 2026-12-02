@@ -1,6 +1,29 @@
 export const MAX_WEBGL_POOL = 14;
+export const MAX_MOBILE_WEBGL_POOL = 2;
 export const MAX_IDLE_WARM_SLOTS = 3;
 export const IDLE_WARM_DECAY_MS = 45_000;
+
+/**
+ * Mobile / H5 / HarmonyOS GPUs hit context limits at 2–4 WebGL contexts;
+ * keep desktop `MAX_WEBGL_POOL = 14` while capping mobile viewports to <= 2.
+ */
+export function resolveWebglPoolLimit(): number {
+  try {
+    const nav = typeof navigator !== "undefined" ? navigator : undefined;
+    const ua = typeof nav?.userAgent === "string" ? nav.userAgent : "";
+    const isMobileUa = /Android|iPhone|iPad|iPod|Mobile|OpenHarmony|HarmonyOS|ArkWeb/i.test(ua);
+    const win = typeof window !== "undefined" ? window : undefined;
+    const narrowViewport = typeof win?.innerWidth === "number" && win.innerWidth > 0 && win.innerWidth <= 820;
+    const coarsePointer = Boolean(win?.matchMedia?.("(pointer: coarse)")?.matches);
+    const maxTouch = typeof nav?.maxTouchPoints === "number" ? nav.maxTouchPoints : 0;
+    if (isMobileUa || (coarsePointer && narrowViewport) || (maxTouch > 0 && narrowViewport)) {
+      return MAX_MOBILE_WEBGL_POOL;
+    }
+  } catch {
+    // ignore environment probe failures
+  }
+  return MAX_WEBGL_POOL;
+}
 
 interface WebglPoolEntry {
   key: symbol;
@@ -27,9 +50,10 @@ function pruneExcessWarmSlots(): void {
   for (const entry of pool.values()) {
     if (!entry.active) inactive.push(entry);
   }
-  if (inactive.length <= MAX_IDLE_WARM_SLOTS) return;
+  const maxIdle = Math.min(MAX_IDLE_WARM_SLOTS, Math.max(1, resolveWebglPoolLimit() - 1));
+  if (inactive.length <= maxIdle) return;
   inactive.sort((a, b) => a.lastTouched - b.lastTouched);
-  const toEvict = inactive.slice(0, inactive.length - MAX_IDLE_WARM_SLOTS);
+  const toEvict = inactive.slice(0, inactive.length - maxIdle);
   for (const victim of toEvict) {
     pool.delete(victim.key);
     cancelIdleDecay(victim.key);
@@ -56,7 +80,8 @@ export function acquireWebglSlot(key: symbol, evict: () => void): boolean {
     return true;
   }
 
-  if (pool.size >= MAX_WEBGL_POOL) {
+  const limit = resolveWebglPoolLimit();
+  if (pool.size >= limit) {
     let victim: WebglPoolEntry | null = null;
     for (const entry of pool.values()) {
       if (entry.active) continue;

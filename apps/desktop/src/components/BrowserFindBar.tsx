@@ -4,6 +4,7 @@ import {
   FIND_IN_PAGE_DEBOUNCE_MS,
   formatFindMatchCounter,
   handleFindKeyAction,
+  isImeComposingEvent,
   type FindInPageState,
 } from "../lib/browserUx";
 import { PocketIconButton, PocketInput, fs } from "./PocketUI";
@@ -94,9 +95,12 @@ export function BrowserFindBar({
           }}
           onChange={(e) => onQueryChange(e.target.value)}
           onKeyDown={(e) => {
+            if (isImeComposingEvent(e)) return;
             const { action } = handleFindKeyAction(state, {
               key: e.key,
               shiftKey: e.shiftKey,
+              isComposing: e.nativeEvent.isComposing,
+              keyCode: e.keyCode,
             });
             if (action === "close") {
               e.preventDefault();

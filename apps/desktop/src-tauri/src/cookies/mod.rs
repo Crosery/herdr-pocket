@@ -1168,12 +1168,17 @@ pub fn parse_json_cookie_file(
             }
         }
 
-        let path = obj
+        let raw_path = obj
             .get("path")
             .and_then(|v| v.as_str())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("/")
-            .to_string();
+            .unwrap_or("/");
+        let path = if raw_path.starts_with('/') {
+            raw_path.to_string()
+        } else {
+            format!("/{raw_path}")
+        };
         let secure = obj
             .get("secure")
             .or_else(|| obj.get("isSecure"))
@@ -1207,7 +1212,10 @@ pub fn parse_json_cookie_file(
                 .or_else(|| obj.get("expiry"))
                 .and_then(|v| v.as_f64())
                 .filter(|&v| v.is_finite() && v > 0.0)
-                .map(|v| v.floor() as i64)
+                .map(|v| {
+                    let secs = if v > 1e11 { v / 1000.0 } else { v };
+                    secs.floor() as i64
+                })
         };
         if let Some(t) = exp_num {
             if t <= now {
@@ -3648,5 +3656,33 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_cookie_file_normalizes_millis_expiry_and_relative_paths() {
+        let now = 1_800_000_000i64;
+        let future_millis = (now + 3600) * 1_000;
+        let expired_millis = (now - 60) * 1_000;
+        let raw = format!(
+            r#"[
+              {{"name":"ms_future","value":"val1","domain":".example.test","path":"app/dashboard","expires":{future_millis}}},
+              {{"name":"ms_expired","value":"val2","domain":".example.test","path":"stale","expires":{expired_millis}}},
+              {{"name":"sec_future","value":"val3","domain":".example.test","path":"/keep","expires":{}}}
+            ]"#,
+            now + 7200
+        );
+        let mut res = ImportResult::default();
+        let plains = parse_json_cookie_file(&raw, true, now, &mut res).unwrap();
+        assert_eq!(plains.len(), 2);
+        assert_eq!(
+            res.expired, 1,
+            "expired millisecond timestamp must be normalized to seconds and rejected"
+        );
+        assert_eq!(plains[0].name, "ms_future");
+        assert_eq!(plains[0].expires, Some(now + 3600));
+        assert_eq!(plains[0].path, "/app/dashboard");
+        assert_eq!(plains[1].name, "sec_future");
+        assert_eq!(plains[1].expires, Some(now + 7200));
+        assert_eq!(plains[1].path, "/keep");
     }
 }

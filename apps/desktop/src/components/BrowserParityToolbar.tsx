@@ -31,6 +31,7 @@ import {
   VIEWPORT_PRESETS,
   formatViewportSizeBadge,
   formatZoomBadge,
+  isImeComposingEvent,
   type OmniboxSuggestion,
   type SiteColorScheme,
   type ViewportPreset,
@@ -246,6 +247,7 @@ export function BrowserParityToolbar({
           onBlur={onAddressBlur}
           onChange={(e) => onAddressChange(e.target.value)}
           onKeyDown={(e) => {
+            if (isImeComposingEvent(e)) return;
             if (!urlSuggestionsOpen || omniboxSuggestions.length === 0) return;
             if (e.key === "ArrowDown") {
               e.preventDefault();

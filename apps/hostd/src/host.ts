@@ -204,6 +204,10 @@ export interface HostOptions {
   log?: (msg: string) => void;
 }
 
+function isExitedToShell(a: Agent): boolean {
+  return Boolean((a as Agent & { exitedToShell?: boolean }).exitedToShell);
+}
+
 /**
  * Runs on each computer: publishes its herdr agents to the relay and answers
  * rpc calls from phones and other computers.
@@ -242,7 +246,10 @@ export class Host {
   private calls = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   private callSeq = 0;
   private streamStops = new Map<string, () => void>();
-  private streamMeta = new Map<string, { from: string; kind: StreamKind; agent: string }>();
+  private streamMeta = new Map<
+    string,
+    { from: string; kind: StreamKind; agent: string; agentSessionKey?: string; sessionKey?: string; programPid?: number }
+  >();
   /** Streams opened over a direct link answer there, not through the relay. */
   private streamReply = new Map<string, (f: ClientFrame) => void>();
   private streamReplyBinary = new Map<string, { send: (bytes: Uint8Array) => void; wireId: string }>();
@@ -817,9 +824,10 @@ export class Host {
       if (t.status?.msg?.trim()) statusMsgs.set(a.key, t.status.msg.trim());
       if (pid) live.add(pid);
       const argv = t.foreground?.argv;
-      const hint = a.isShell ? undefined : this.sessionHints.key(harnessId(a.harness), argv, pid);
+      const isBareShell = a.isShell || isExitedToShell(a);
+      const hint = isBareShell ? undefined : this.sessionHints.key(harnessId(a.harness), argv, pid);
       if (hint) hints.set(a.key, hint);
-      if (!a.isShell && Array.isArray(argv) && argv.length > 1) {
+      if (!isBareShell && Array.isArray(argv) && argv.length > 1) {
         argvByAgent.set(a.key, argv);
       }
       agents.push(a);
@@ -839,7 +847,7 @@ export class Host {
     }
     const unifloEnriched = this.uniflo.enrich(agents, pids, hints, created, statusMsgs).map((a) => {
       // Startup argv `--model` is lowest-precedence fallback: only fill when Uniflo did not report a model.
-      if (a.model || a.isShell) return a;
+      if (a.model || a.isShell || isExitedToShell(a)) return a;
       const argv = argvByAgent.get(a.key);
       if (!argv) return a;
       const allowShortM = /^(?:codex|gemini|claude|claude-code)$/i.test(a.harness ?? "");
@@ -1151,7 +1159,9 @@ export class Host {
   }
 
   private publishNow(): void {
+    const prevAgents = this.agents;
     this.agents = this.collect();
+    this.reconcileStreams(prevAgents, this.agents);
     if (this.sources.includes("hc")) {
       this.sessionRestorer.observe(this.hc.terminals, this.agents);
     }
@@ -1193,7 +1203,7 @@ export class Host {
     this.send({ type: "agents", agents: this.agents });
     const now = Date.now();
     const needsImmediateScan = this.agents.some((a) => {
-      if (a.source !== "hc" || a.isShell) return false;
+      if (a.source !== "hc" || a.isShell || isExitedToShell(a)) return false;
       const sig = this.rawHcSig(a.localId, a);
       if (this.activeInteractionByAgent.get(a.key)?.rawSig === sig) return false;
       if (isFalseBlockedCandidate(a)) return true;
@@ -1492,16 +1502,33 @@ export class Host {
       if (prev && prev.from !== f.from) throw new RpcFailure("bad_request", "重复的流 id");
       // The same viewer again (it reconnected through a relay that did not end the old one): the new one replaces it.
       if (prev) this.stopStream(f.id);
-      const meta = { from: f.from, kind: f.stream, agent: a.key };
+      const meta: {
+        from: string;
+        kind: StreamKind;
+        agent: string;
+        agentSessionKey?: string;
+        sessionKey?: string;
+        programPid?: number;
+      } = { from: f.from, kind: f.stream, agent: a.key, programPid: a.programPid };
       this.streamMeta.set(f.id, meta);
       if (reply) this.streamReply.set(f.id, reply);
       if (bufferedBytes) this.streamPeerBufferedBytes.set(f.id, bufferedBytes);
       if (f.stream === "terminal") {
         let stop: () => void = () => undefined;
         let openedRaw = false;
+        let opened = false;
+        const earlyClose: { error: Error | null } = { error: null };
         // `screen: false`: only queue notices (they go to every terminal stream of the agent).
         if (p.screen !== false) {
-          const onError = (error: Error) => this.sendStream(f.id, { kind: "stale", message: error.message, at: Date.now() });
+          const onHcError = (error: Error) => {
+            if (this.streamMeta.get(f.id) !== meta) return;
+            if (!opened) {
+              earlyClose.error = error;
+              return;
+            }
+            this.closeStreamWithError(f.id, { code: "not_found", message: error.message || "终端流已关闭" });
+          };
+          const onPollError = (error: Error) => this.sendStream(f.id, { kind: "stale", message: error.message, at: Date.now() });
           const hcBacked = a.source === "hc" || (a.source === "herdr" && this.hc.terminals.has(a.localId));
           if (p.raw === true && hcBacked) {
             openedRaw = true;
@@ -1525,13 +1552,13 @@ export class Host {
                 };
                 this.sendStream(f.id, ev);
               },
-              onError,
+              onHcError,
             );
           } else {
             const paint = this.terminalPainter(f.id, p.rows === true);
             if (a.source === "hc") {
               const history = Math.min(Math.max(Number(p.history ?? 120) || 120, 0), 600);
-              stop = await this.hc.watch(a.localId, history, paint, onError, { text: p.rows !== true });
+              stop = await this.hc.watch(a.localId, history, paint, onHcError, { text: p.rows !== true });
             } else {
               let busy = false;
               const tick = async () => {
@@ -1541,7 +1568,7 @@ export class Host {
                   const r = a.source === "herdr" ? await this.herdr.read(a.localId, 400) : null;
                   if (r) paint({ lines: (r.ansi ?? r.text).split("\n"), text: r.text, cols: 0, rows: 0 });
                 } catch (e) {
-                  onError(e as Error);
+                  onPollError(e as Error);
                 } finally {
                   busy = false;
                 }
@@ -1557,7 +1584,12 @@ export class Host {
           stop();
           return;
         }
+        if (earlyClose.error) {
+          stop();
+          throw new RpcFailure("not_found", earlyClose.error.message || "终端流已关闭");
+        }
         this.streamStops.set(f.id, stop);
+        opened = true;
         this.note("info", "stream", `terminal stream open ${a.key} from ${this.who(f.from)}`, { direct: Boolean(reply), raw: openedRaw });
         out({ type: "stream_open", id: f.id, result: { kind: "terminal", agent: a.key, ...(openedRaw ? { raw: true } : {}) } });
         return;
@@ -1565,6 +1597,8 @@ export class Host {
       const sessionKey = await this.sessionOf(a.key, p.sub);
       if (!sessionKey) throw new RpcFailure("not_found", "这个 agent 没有对话会话");
       if (this.streamMeta.get(f.id) !== meta) return; // unsubscribed while the session was looked up
+      meta.agentSessionKey = a.sessionKey;
+      meta.sessionKey = sessionKey;
       let stopped = false;
       const seen = new Map<string, string>();
       /** Event id -> `clock` when the live stream last sent it, so an older page read cannot undo it. */
@@ -1701,6 +1735,53 @@ export class Host {
     }
   }
 
+  private closeStreamWithError(id: string, error: RpcError): void {
+    const reply = this.streamReply.get(id);
+    this.stopStream(id);
+    const frame: ClientFrame = { type: "stream_open", id, error };
+    if (reply) reply(frame);
+    else this.send(frame);
+  }
+
+  private closeStreamsForAgent(agentKey: string, message: string): void {
+    for (const [id, meta] of [...this.streamMeta.entries()]) {
+      if (meta.kind === "portal" || meta.agent !== agentKey) continue;
+      this.closeStreamWithError(id, { code: "not_found", message });
+    }
+  }
+
+  private reconcileStreams(prevAgents: Agent[], nextAgents: Agent[]): void {
+    if (!this.streamMeta.size) return;
+    const prevByKey = new Map(prevAgents.map((a) => [a.key, a] as const));
+    const nextByKey = new Map(nextAgents.map((a) => [a.key, a] as const));
+    for (const [id, meta] of [...this.streamMeta.entries()]) {
+      if (meta.kind === "portal" || !meta.agent) continue;
+      const next = nextByKey.get(meta.agent);
+      const prev = prevByKey.get(meta.agent);
+      if (!next) {
+        this.closeStreamWithError(id, {
+          code: "not_found",
+          message: meta.kind === "session" ? "这个 agent 已退出，对话流已关闭" : "这个终端已关闭",
+        });
+        continue;
+      }
+      if (meta.kind === "session") {
+        const exited = next.isShell || isExitedToShell(next);
+        const boundSession = meta.agentSessionKey ?? prev?.sessionKey;
+        const boundPid = meta.programPid ?? prev?.programPid;
+        const sessionDropped = !next.sessionKey;
+        const sessionRotated = Boolean(boundSession && next.sessionKey && next.sessionKey !== boundSession);
+        const pidChanged = Boolean(typeof boundPid === "number" && boundPid > 0 && next.programPid !== boundPid);
+        if (exited || sessionDropped || sessionRotated || pidChanged) {
+          this.closeStreamWithError(id, {
+            code: "not_found",
+            message: sessionRotated || pidChanged ? "会话已切换，请重新订阅" : "这个 agent 已退出会话",
+          });
+        }
+      }
+    }
+  }
+
   private queueEvent(agent: string, event: unknown): void {
     for (const [id, meta] of this.streamMeta) {
       if (meta.kind === "terminal" && meta.agent === agent) this.sendStream(id, { kind: "queue", ...event as Record<string, unknown>, at: Date.now() });
@@ -1814,7 +1895,7 @@ export class Host {
     }
     const now = Date.now();
     const inspectable = this.agents.filter((a) => {
-      if (a.isShell || a.source !== "hc" || this.sendQueues.has(a.key)) return false;
+      if (a.isShell || isExitedToShell(a) || a.source !== "hc" || this.sendQueues.has(a.key)) return false;
       if (
         a.status === "working" ||
         a.status === "blocked" ||
@@ -2324,48 +2405,55 @@ export class Host {
       this.writable();
       const a = this.resolve(p.agent);
       if (typeof p.data !== "string" || !p.data || p.data.length > 262_144) throw new RpcFailure("bad_request", "data is required");
-      if (typeof p.inputId === "string" && p.inputId) {
-        let seen = this.recentTerminalInputIds.get(a.key);
+      const inputId = typeof p.inputId === "string" && p.inputId ? p.inputId : "";
+      let seen: Set<string> | undefined;
+      if (inputId) {
+        seen = this.recentTerminalInputIds.get(a.key);
         if (!seen) {
           seen = new Set();
           this.recentTerminalInputIds.set(a.key, seen);
         }
-        if (seen.has(p.inputId)) {
+        if (seen.has(inputId)) {
           return { ok: true as const };
         }
-        seen.add(p.inputId);
+        seen.add(inputId);
         if (seen.size > 256) {
           const oldest = seen.values().next().value;
           if (oldest !== undefined) seen.delete(oldest);
         }
       }
-      if (a.source === "hc" || (a.source === "herdr" && this.hc.terminals.has(a.localId))) {
-        const ptyStart = Date.now();
-        await this.hc.input(a.localId, p.data, Boolean(p.auto));
-        const ptyMs = Date.now() - ptyStart;
-        const totalMs = Date.now() - t0;
-        if (totalMs >= 250) {
-          this.note("warn", "perf.input", `slow terminal.input ${a.localId} (${totalMs}ms)`, {
-            agent: a.localId,
-            bytes: p.data.length,
-            auto: Boolean(p.auto),
-            ptyMs,
-            totalMs,
-          });
-        }
-        if (!p.auto) {
-          this.portal.observeTerminalInput(a, p.data);
-          if (this.activeInteractionByAgent.has(a.key) || this.liveQuestionToolByAgent.has(a.key)) {
-            this.scheduleInteractionRescan();
+      try {
+        if (a.source === "hc" || (a.source === "herdr" && this.hc.terminals.has(a.localId))) {
+          const ptyStart = Date.now();
+          await this.hc.input(a.localId, p.data, Boolean(p.auto));
+          const ptyMs = Date.now() - ptyStart;
+          const totalMs = Date.now() - t0;
+          if (totalMs >= 250) {
+            this.note("warn", "perf.input", `slow terminal.input ${a.localId} (${totalMs}ms)`, {
+              agent: a.localId,
+              bytes: p.data.length,
+              auto: Boolean(p.auto),
+              ptyMs,
+              totalMs,
+            });
           }
+          if (!p.auto) {
+            this.portal.observeTerminalInput(a, p.data);
+            if (this.activeInteractionByAgent.has(a.key) || this.liveQuestionToolByAgent.has(a.key)) {
+              this.scheduleInteractionRescan();
+            }
+          }
+          return { ok: true as const };
         }
-        return { ok: true as const };
+        if (a.source === "herdr" && (p.data === "\x1b[13;2u" || p.data === "\x1b[27;2;13~" || p.data === "\x1b\r")) {
+          await this.herdr.keys(a.localId, ["shift+enter"]);
+          return { ok: true as const };
+        }
+        throw new RpcFailure("unsupported", "这个 agent 不是桌面 herdr 开的，只能用输入框发送");
+      } catch (err) {
+        if (inputId) seen?.delete(inputId);
+        throw err;
       }
-      if (a.source === "herdr" && (p.data === "\x1b[13;2u" || p.data === "\x1b[27;2;13~" || p.data === "\x1b\r")) {
-        await this.herdr.keys(a.localId, ["shift+enter"]);
-        return { ok: true as const };
-      }
-      throw new RpcFailure("unsupported", "这个 agent 不是桌面 herdr 开的，只能用输入框发送");
     },
     "terminal.resize": async (p) => {
       this.writable();
@@ -3030,6 +3118,7 @@ export class Host {
           throw new RpcFailure("unsupported", "当前 herdr 终端不支持从这里关闭");
         }
         this.herdr.agents = this.herdr.agents.filter((x) => x.terminal_id !== a.localId);
+        this.closeStreamsForAgent(a.key, "终端已被关闭");
         this.publishNow();
         return { ok: true as const };
       }
@@ -3044,6 +3133,7 @@ export class Host {
       }
       this.hc.terminals.delete(a.localId);
       this.sessionRestorer.forgetTerminal(a.localId);
+      this.closeStreamsForAgent(a.key, "终端已被关闭");
       await Promise.all([this.hc.list().catch(() => undefined), this.refreshNames().catch(() => undefined)]);
       this.publishNow();
       return { ok: true as const };

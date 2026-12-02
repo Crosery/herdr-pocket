@@ -44,7 +44,11 @@ thread_local! {
 }
 
 fn clamp_viewport(width: u32, height: u32, dpr: f32) -> (u32, u32, f32) {
-    let dpr = dpr.clamp(1.0, 3.0);
+    let dpr = if dpr.is_finite() {
+        dpr.clamp(1.0, 3.0)
+    } else {
+        1.0
+    };
     let max_logical_w = ((MAX_PIXEL_WIDTH as f32) / dpr).floor() as u32;
     let max_logical_h = ((MAX_PIXEL_HEIGHT as f32) / dpr).floor() as u32;
     let w = width.clamp(MIN_VIEWPORT_W, max_logical_w.max(MIN_VIEWPORT_W));
@@ -2373,7 +2377,11 @@ wrap_render_handler! {
                 width: g.width.max(MIN_VIEWPORT_W) as i32,
                 height: g.height.max(MIN_VIEWPORT_H) as i32,
             };
-            info.device_scale_factor = g.dpr.clamp(1.0, 3.0);
+            info.device_scale_factor = if g.dpr.is_finite() {
+                g.dpr.clamp(1.0, 3.0)
+            } else {
+                1.0
+            };
             info.depth = 32;
             info.depth_per_component = 8;
             info.is_monochrome = 0;
@@ -3021,5 +3029,21 @@ mod download_tests {
             parse_runtime_evaluate_result(false, Some(err_bytes)).unwrap_err(),
             "Context destroyed"
         );
+    }
+
+    #[test]
+    fn clamp_viewport_sanitizes_non_finite_dpr() {
+        use super::clamp_viewport;
+
+        assert_eq!(clamp_viewport(1280, 820, f32::NAN), (1280, 820, 1.0));
+        assert_eq!(clamp_viewport(1280, 820, f32::INFINITY), (1280, 820, 1.0));
+        assert_eq!(
+            clamp_viewport(1280, 820, f32::NEG_INFINITY),
+            (1280, 820, 1.0)
+        );
+        assert_eq!(clamp_viewport(1280, 820, 0.25), (1280, 820, 1.0));
+        assert_eq!(clamp_viewport(1280, 820, 2.0), (1280, 820, 2.0));
+        assert_eq!(clamp_viewport(1280, 820, 9.0), (1280, 820, 3.0));
+        assert_eq!(clamp_viewport(10, 10, f32::NAN), (160, 120, 1.0));
     }
 }

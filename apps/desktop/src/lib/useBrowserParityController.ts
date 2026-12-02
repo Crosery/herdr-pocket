@@ -55,6 +55,7 @@ import {
   createToolbarOverflowState,
   getCollapsedToolbarStages,
   getSiteColorScheme,
+  isImeComposingEvent,
   matchBrowserShortcut,
   nextLoadRetryDelayMs,
   normalizeBrowserAddress,
@@ -184,6 +185,7 @@ export interface UseBrowserParityControllerOptions {
   cachedPreviewDataUrl?: string | null;
   onNavigateUrl: (url: string, opts?: { rawInput?: string }) => void | Promise<void>;
   onSelectOpenTab?: (tabId: string) => void;
+  onSelectSubTabIndex?: (oneBasedIndex: number) => void;
   onSendToAgent?: (
     text: string,
     opts?: { imageDataUrl?: string },
@@ -327,6 +329,7 @@ export function useBrowserParityController(
     cachedPreviewDataUrl = null,
     onNavigateUrl,
     onSelectOpenTab,
+    onSelectSubTabIndex,
     onSendToAgent,
     onToast,
     rootRef,
@@ -410,6 +413,24 @@ export function useBrowserParityController(
   currentTitleRef.current = currentTitle;
   const disabledRef = useRef(disabled);
   disabledRef.current = disabled;
+  const findStateRef = useRef(findState);
+  findStateRef.current = findState;
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const siteColorSchemesRef = useRef(siteColorSchemes);
+  siteColorSchemesRef.current = siteColorSchemes;
+  const grabStateRef = useRef(grabState);
+  grabStateRef.current = grabState;
+  const loadFailureRef = useRef(loadFailure);
+  loadFailureRef.current = loadFailure;
+  const pickSeqRef = useRef(0);
+
+  useEffect(() => {
+    pickSeqRef.current += 1;
+    return () => {
+      pickSeqRef.current += 1;
+    };
+  }, [pageId]);
 
   const activeViewportPreset = useMemo(
     () => resolveViewportPreset(viewportPresetId),
@@ -546,6 +567,7 @@ export function useBrowserParityController(
       setMorePos(null);
     };
     const onKey = (e: KeyboardEvent) => {
+      if (isImeComposingEvent(e)) return;
       if (e.key === "Escape") setMorePos(null);
     };
     const onCloseAll = () => setMorePos(null);
@@ -749,15 +771,14 @@ export function useBrowserParityController(
   }, []);
 
   const toggleFind = useCallback(() => {
-    setFindState((prev) => {
-      if (prev.open) {
-        void adapterRef.current.clearFind();
-        return closeFindInPage(prev);
-      }
+    if (findStateRef.current.open) {
+      setFindState((prev) => closeFindInPage(prev));
+      void adapterRef.current.clearFind();
+    } else {
       setMorePos(null);
       setHistoryPos(null);
-      return openFindInPage(prev);
-    });
+      setFindState((prev) => openFindInPage(prev));
+    }
   }, []);
 
   const setFindQueryText = useCallback((q: string) => {
@@ -821,22 +842,20 @@ export function useBrowserParityController(
 
   // Zoom ladder
   const applyZoom = useCallback((direction: "in" | "out" | "reset") => {
-    setZoom((prev) => {
-      const next = stepZoomFactor(prev, direction);
-      void adapterRef.current.setZoom(next);
-      return next;
-    });
+    const next = stepZoomFactor(zoomRef.current, direction);
+    zoomRef.current = next;
+    setZoom(next);
+    void adapterRef.current.setZoom(next);
   }, []);
 
   // Per-site color scheme
   const setSiteColorSchemeMode = useCallback(
     (scheme: SiteColorScheme) => {
       if (!currentOrigin) return;
-      setSiteColorSchemes((prev) => {
-        const next = setSiteColorScheme(prev, currentOrigin, scheme);
-        saveSiteColorSchemes(next);
-        return next;
-      });
+      const next = setSiteColorScheme(siteColorSchemesRef.current, currentOrigin, scheme);
+      siteColorSchemesRef.current = next;
+      setSiteColorSchemes(next);
+      saveSiteColorSchemes(next);
       void adapterRef.current.setColorScheme(scheme);
     },
     [currentOrigin],
@@ -904,9 +923,11 @@ export function useBrowserParityController(
 
   const handlePickAtPoint = useCallback(
     async ({ x, y, viaContextMenu }: { x: number; y: number; viaContextMenu: boolean }) => {
+      const seq = ++pickSeqRef.current;
       const safeUrl = sanitizeAnnotationUrl(currentUrlRef.current || "about:blank") || "about:blank";
       let probed: ElementGrabPayload | null = null;
       const raw = await adapterRef.current.evalJson<unknown>(buildElementProbeScript(x, y));
+      if (pickSeqRef.current !== seq) return;
       if (raw) {
         probed = sanitizeElementGrabPayload(raw);
       }
@@ -952,13 +973,13 @@ export function useBrowserParityController(
         });
       if (!payload) return;
       await captureBackdropNow();
-      setGrabState((prev) => {
-        const tr = transitionGrabMode(prev, { type: "picked", payload, viaContextMenu });
-        if (tr.effect === "copy-context" && tr.effectPayload && !adapterRef.current.capabilities.isNativeOverlay) {
-          handleCopyGrabContext(tr.effectPayload);
-        }
-        return tr.state;
-      });
+      if (pickSeqRef.current !== seq) return;
+      const tr = transitionGrabMode(grabStateRef.current, { type: "picked", payload, viaContextMenu });
+      grabStateRef.current = tr.state;
+      setGrabState(tr.state);
+      if (tr.effect === "copy-context" && tr.effectPayload && !adapterRef.current.capabilities.isNativeOverlay) {
+        handleCopyGrabContext(tr.effectPayload);
+      }
     },
     [captureBackdropNow, handleCopyGrabContext, overlayViewport.scrollX, overlayViewport.scrollY, overlayViewport.viewportWidth],
   );
@@ -1167,16 +1188,16 @@ export function useBrowserParityController(
   }, []);
 
   const retryLoadFailure = useCallback(() => {
-    setLoadFailure((prev) => {
-      if (!prev) return null;
-      const targetUrl = prev.url;
-      if (targetUrl && targetUrl !== "about:blank") {
-        void onNavigateUrl(targetUrl);
-      } else {
-        void adapterRef.current.reload(true);
-      }
-      return null;
-    });
+    const prev = loadFailureRef.current;
+    if (!prev) return;
+    loadFailureRef.current = null;
+    setLoadFailure(null);
+    const targetUrl = prev.url;
+    if (targetUrl && targetUrl !== "about:blank") {
+      void onNavigateUrl(targetUrl);
+    } else {
+      void adapterRef.current.reload(true);
+    }
   }, [onNavigateUrl]);
 
   useEffect(() => {
@@ -1200,6 +1221,7 @@ export function useBrowserParityController(
   useEffect(() => {
     if (!active || disabled) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposingEvent(e)) return;
       const root = rootRef?.current;
       const target = e.target as Node | null;
       const insideRoot = Boolean(root && target && root.contains(target));
@@ -1255,6 +1277,20 @@ export function useBrowserParityController(
 
       e.preventDefault();
       e.stopPropagation();
+      if (cmd.startsWith("browser.selectSubTab:")) {
+        const idx = Number.parseInt(cmd.slice("browser.selectSubTab:".length), 10);
+        if (Number.isFinite(idx) && idx >= 1) {
+          if (onSelectSubTabIndex) {
+            onSelectSubTabIndex(idx);
+          } else {
+            const targetTab = openTabs[idx - 1];
+            if (targetTab && onSelectOpenTab) {
+              onSelectOpenTab(targetTab.tabId);
+            }
+          }
+        }
+        return;
+      }
       switch (cmd) {
         case "browser.focusAddressBar": {
           const input = urlFormRef?.current?.querySelector("input");
@@ -1308,7 +1344,10 @@ export function useBrowserParityController(
     handleCopyGrabScreenshot,
     hoveredPayload,
     markupOpen,
+    onSelectOpenTab,
+    onSelectSubTabIndex,
     openFind,
+    openTabs,
     rootRef,
     toggleGrabIntent,
     toggleHistoryPopover,

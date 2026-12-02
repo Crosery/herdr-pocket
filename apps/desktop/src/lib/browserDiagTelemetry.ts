@@ -131,7 +131,7 @@ function pushDiagEvent(
   summary: string,
   data: Record<string, unknown>,
 ): void {
-  const cleanSummary = redactDiagText(summary);
+  const cleanSummary = redactDiagText(summary).slice(0, 400);
   const cleanData = sanitizeDiagData(data);
   const entry: BrowserDiagEvent = {
     ts: Date.now(),
@@ -147,37 +147,54 @@ function pushDiagEvent(
   log(level, `browser.${kind}`, cleanSummary, cleanData);
 }
 
+function isPositiveFinite(n: unknown): n is number {
+  return typeof n === "number" && Number.isFinite(n) && n > 0;
+}
+
+function fmtDim(n: number): number {
+  return Number.isFinite(n) ? Math.round(n) : 0;
+}
+
 /** Tracks browser stage/frame/viewport geometry and flags shrunken or mismatched frames (`fillRatio < 0.75`). */
 export function trackBrowserStageGeometry(
   data: StageGeometrySample,
 ): { anomalous: boolean; fillRatio: number; reason?: string } {
-  const vpFillW = data.viewportWidth > 0 ? data.frameWidth / data.viewportWidth : 1;
-  const vpFillH = data.viewportHeight > 0 ? data.frameHeight / data.viewportHeight : 1;
-  const vpFill = Math.min(vpFillW, vpFillH);
+  const engineLabel = redactDiagText(String(data.engine ?? "")).slice(0, 64);
+  const hasInvalidDim =
+    !isPositiveFinite(data.stageWidth) ||
+    !isPositiveFinite(data.stageHeight) ||
+    !isPositiveFinite(data.frameWidth) ||
+    !isPositiveFinite(data.frameHeight) ||
+    !isPositiveFinite(data.viewportWidth) ||
+    !isPositiveFinite(data.viewportHeight);
 
-  const stageFillMax =
-    data.stageWidth > 0 && data.stageHeight > 0
-      ? Math.max(data.frameWidth / data.stageWidth, data.frameHeight / data.stageHeight)
-      : 1;
+  const safeZoom = isPositiveFinite(data.zoom) ? data.zoom : 1;
 
-  const effectiveFill = data.zoom < 0.99 ? vpFill : Math.min(vpFill, stageFillMax);
-  const fillRatio = Number(Math.max(0, Math.min(1, effectiveFill)).toFixed(3));
+  let fillRatio = 0;
+  if (!hasInvalidDim) {
+    const vpFillW = data.frameWidth / data.viewportWidth;
+    const vpFillH = data.frameHeight / data.viewportHeight;
+    const vpFill = Math.min(vpFillW, vpFillH);
+    const stageFillMax = Math.max(data.frameWidth / data.stageWidth, data.frameHeight / data.stageHeight);
+    const effectiveFill = safeZoom < 0.99 ? vpFill : Math.min(vpFill, stageFillMax);
+    fillRatio = Number.isFinite(effectiveFill)
+      ? Number(Math.max(0, Math.min(1, effectiveFill)).toFixed(3))
+      : 0;
+  }
 
-  const anomalous =
-    data.frameWidth <= 0 ||
-    data.frameHeight <= 0 ||
-    fillRatio < FILL_RATIO_WARN_THRESHOLD;
+  const anomalous = hasInvalidDim || !Number.isFinite(fillRatio) || fillRatio < FILL_RATIO_WARN_THRESHOLD;
 
   const reason = anomalous
-    ? `画面填充率异常 (${Math.round(fillRatio * 100)}%，帧 ${Math.round(data.frameWidth)}×${Math.round(data.frameHeight)} / 视口 ${Math.round(data.viewportWidth)}×${Math.round(data.viewportHeight)} / 舞台 ${Math.round(data.stageWidth)}×${Math.round(data.stageHeight)})`
+    ? `画面填充率异常 (${Math.round(fillRatio * 100)}%，帧 ${fmtDim(data.frameWidth)}×${fmtDim(data.frameHeight)} / 视口 ${fmtDim(data.viewportWidth)}×${fmtDim(data.viewportHeight)} / 舞台 ${fmtDim(data.stageWidth)}×${fmtDim(data.stageHeight)})`
     : undefined;
 
   const summary = anomalous
-    ? `[${data.engine}] ${reason}`
-    : `[${data.engine}] 舞台几何正常 (${Math.round(data.frameWidth)}×${Math.round(data.frameHeight)}, fill=${Math.round(fillRatio * 100)}%)`;
+    ? `[${engineLabel}] ${reason}`
+    : `[${engineLabel}] 舞台几何正常 (${fmtDim(data.frameWidth)}×${fmtDim(data.frameHeight)}, fill=${Math.round(fillRatio * 100)}%)`;
 
   pushDiagEvent("stage.geometry", anomalous ? "warn" : "info", summary, {
     ...data,
+    engine: engineLabel,
     fillRatio,
     anomalous,
     ...(reason ? { reason } : {}),
@@ -190,20 +207,28 @@ export function trackBrowserStageGeometry(
 export function trackBrowserCursorState(
   data: CursorStateSample,
 ): { anomalous: boolean; reason?: string } {
+  const engineLabel = redactDiagText(String(data.engine ?? "")).slice(0, 64);
+  const overlayCount =
+    typeof data.overlayCount === "number" && !Number.isNaN(data.overlayCount)
+      ? Math.max(0, data.overlayCount)
+      : 0;
+
   let reason: string | undefined;
-  if (data.overlayCount > 1) {
-    reason = `检测到重复光标叠加 (overlayCount=${data.overlayCount}, owner=${data.owner})`;
-  } else if (data.owner === "none" && data.overlayCount > 0) {
-    reason = `空闲态残留伪光标 (owner=none, overlayCount=${data.overlayCount})`;
+  if (overlayCount > 1) {
+    reason = `检测到重复光标叠加 (overlayCount=${overlayCount}, owner=${data.owner})`;
+  } else if (data.owner === "none" && overlayCount > 0) {
+    reason = `空闲态残留伪光标 (owner=none, overlayCount=${overlayCount})`;
   }
 
   const anomalous = Boolean(reason);
   const summary = anomalous
-    ? `[${data.engine}] ${reason}`
-    : `[${data.engine}] 光标状态正常 (owner=${data.owner}, overlays=${data.overlayCount}, hovering=${data.hovering})`;
+    ? `[${engineLabel}] ${reason}`
+    : `[${engineLabel}] 光标状态正常 (owner=${data.owner}, overlays=${overlayCount}, hovering=${data.hovering})`;
 
   pushDiagEvent("cursor.state", anomalous ? "warn" : "info", summary, {
     ...data,
+    engine: engineLabel,
+    overlayCount,
     anomalous,
     ...(reason ? { reason } : {}),
   });
@@ -257,25 +282,30 @@ function formatDiagTime(ts: number): string {
 export function formatScenarioReproReport(snapshot: ScenarioReproSnapshot): string {
   const recent = getRecentBrowserDiagEvents(25);
   const anomalies = recent.filter((e) => e.level === "warn" || e.level === "error");
-  const safeUrl = snapshot.url ? redactDiagText(snapshot.url) : "(未打开页面)";
+  const safeEngine = redactDiagText(String(snapshot.engine ?? "")).slice(0, 120);
+  const safeUrl = snapshot.url ? redactDiagText(snapshot.url).slice(0, 320) : "(未打开页面)";
   const stageText = snapshot.stageRect
-    ? `${Math.round(snapshot.stageRect.width)}×${Math.round(snapshot.stageRect.height)}`
+    ? `${fmtDim(snapshot.stageRect.width)}×${fmtDim(snapshot.stageRect.height)}`
     : "未知";
   const viewportText = snapshot.viewport
-    ? `${Math.round(snapshot.viewport.width)}×${Math.round(snapshot.viewport.height)}`
+    ? `${fmtDim(snapshot.viewport.width)}×${fmtDim(snapshot.viewport.height)}`
     : "未知";
+  const safeAnnCount =
+    typeof snapshot.annotationCount === "number" && Number.isFinite(snapshot.annotationCount)
+      ? Math.max(0, Math.floor(snapshot.annotationCount))
+      : 0;
 
   const lines: string[] = [
     "# Herdr Pocket 浏览器场景复现报告",
     "",
     "## 当前状态快照",
-    `- 引擎：${snapshot.engine}`,
+    `- 引擎：${safeEngine}`,
     `- 页面：${safeUrl}`,
     `- 舞台尺寸：${stageText}`,
     `- 视口尺寸：${viewportText}`,
     `- 光标归属：${snapshot.cursorOwner || "未知"}`,
     `- 当前工具：${snapshot.activeTool || "无"}`,
-    `- 批注数量：${snapshot.annotationCount ?? 0}`,
+    `- 批注数量：${safeAnnCount}`,
     "",
     `## 异常告警 (${anomalies.length})`,
   ];

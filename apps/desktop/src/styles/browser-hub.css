@@ -1173,9 +1173,58 @@
 
 /* Agents are running in the background but nothing waits on the user. */
 .bhub-nav-badge.is-running {
+  gap: 3px;
   background: var(--accent-soft);
   border-color: color-mix(in srgb, var(--accent-text) 30%, var(--line-pink));
   color: var(--accent-text);
+}
+
+/* Open user-only browser spaces (zero AI running). */
+.bhub-nav-badge.is-neutral {
+  background: var(--surface-2);
+  border-color: var(--divider);
+  color: var(--muted);
+}
+
+.bhub-nav-pulse {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: currentColor;
+  flex: none;
+  animation: bhubNavPulse 1.4s ease-in-out infinite;
+}
+
+@keyframes bhubNavPulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.4;
+    transform: scale(0.75);
+  }
+}
+
+.bhub-space-idx {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+  color: var(--muted);
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 700;
+  line-height: 1;
+  flex: none;
+}
+
+.bhub-card-page-strip {
+  margin-right: 2px;
 }
 
 .bhub-tab-pin {

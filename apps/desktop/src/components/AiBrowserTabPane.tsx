@@ -80,6 +80,7 @@ import {
   formatZoomBadge,
   getCollapsedToolbarStages,
   getSiteColorScheme,
+  isImeComposingEvent,
   matchBrowserShortcut,
   nextLoadRetryDelayMs,
   normalizeBrowserAddress,
@@ -105,6 +106,8 @@ import {
   trackBrowserStageGeometry,
   trackBrowserToolAction,
 } from "../lib/browserDiagTelemetry";
+import { registerNativeBrowserSurface } from "../lib/aiBrowserPip";
+import { readPortalAiBrowserPages } from "../lib/browserTabBadges";
 import { createUserBrowserSpace } from "../lib/browserSpaces";
 import { autoCookieSync, isBlankEphemeralSpace } from "../lib/autoCookieSync";
 import { useLocalHostDeviceId } from "../lib/fonts";
@@ -141,6 +144,8 @@ import {
   undoRemoveSharedBrowserHistory,
 } from "./BrowserHistoryPopover";
 import { BrowserMarkupOverlay, type BrowserMarkupExport } from "./BrowserMarkupOverlay";
+import { browserHubCacheStore } from "./BrowserSpacesHub";
+import { BrowserTabIndexStrip } from "./BrowserTabIndexStrip";
 import { CookieImportButton } from "./CookieImport";
 import {
   PocketBadge,
@@ -572,7 +577,24 @@ export function AiBrowserTabPane({
   const isLocalHost = Boolean((localHostId && hostId === localHostId) || directLinkKind === "local");
   const isRemoteHost = Boolean(localHostId && hostId !== localHostId && directLinkKind !== "local");
   const overlays = overlayStore.use((s) => s.open);
-  const viewportBackoffUntilRef = useRef(0);
+  const statusSeqRef = useRef(0);
+  const netListSeqRef = useRef(0);
+  const bodySeqRef = useRef(0);
+  const pickSeqRef = useRef(0);
+  const busyOpCountRef = useRef(0);
+
+  useEffect(() => {
+    statusSeqRef.current += 1;
+    netListSeqRef.current += 1;
+    bodySeqRef.current += 1;
+    pickSeqRef.current += 1;
+    return () => {
+      statusSeqRef.current += 1;
+      netListSeqRef.current += 1;
+      bodySeqRef.current += 1;
+      pickSeqRef.current += 1;
+    };
+  }, [hostId, spaceId]);
 
   // Standalone CEF 158 native engine state (Desktop local host only)
   const [cefStatus, setCefStatus] = useState<CefRuntimeInstallStatus | null>(null);
@@ -800,6 +822,7 @@ export function AiBrowserTabPane({
       setMorePos(null);
     };
     const onKey = (e: KeyboardEvent) => {
+      if (isImeComposingEvent(e)) return;
       if (e.key === "Escape") setMorePos(null);
     };
     const onCloseAll = () => setMorePos(null);
@@ -816,8 +839,10 @@ export function AiBrowserTabPane({
   }, [morePos]);
 
   const refreshStatus = useCallback(async () => {
+    const seq = ++statusSeqRef.current;
     try {
       const st = await rpcCall(hostId, "browser.status", {}, 8_000);
+      if (statusSeqRef.current !== seq) return;
       const found = st.spaces.find((sp) => sp.id === spaceId) ?? null;
       setSpace(found);
       if (found) {
@@ -915,7 +940,6 @@ export function AiBrowserTabPane({
             };
       lastViewportRef.current = clamped;
       if (!hasLiveSessionRef.current) return;
-      if (Date.now() < viewportBackoffUntilRef.current) return;
       void rpcCall(
         hostId,
         "portal.input",
@@ -925,17 +949,15 @@ export function AiBrowserTabPane({
         },
         4_000,
       ).catch(() => {
-        // Back off for 30s if an older hostd or congested relay rejects/times out viewport sync.
-        viewportBackoffUntilRef.current = Date.now() + 30_000;
+        // Ignore transient viewport sync errors without imposing a global blackout.
       });
     },
     [hostId, isDirectLink, isLocalHost, resolvedPortalId],
   );
 
-  // Sync stage viewport once a brand-new space becomes live so headless Chromium matches pane aspect ratio immediately.
+  // Sync stage viewport when a space becomes live or ownership transitions (takeover/handoff).
   useEffect(() => {
     if (!hasLiveSession || !lastViewportRef.current) return;
-    if (Date.now() < viewportBackoffUntilRef.current) return;
     const vp = lastViewportRef.current;
     void rpcCall(
       hostId,
@@ -945,16 +967,32 @@ export function AiBrowserTabPane({
         input: { type: "viewport", width: vp.width, height: vp.height, dpr: vp.dpr },
       },
       4_000,
-    ).catch(() => {
-      viewportBackoffUntilRef.current = Date.now() + 30_000;
-    });
-  }, [hasLiveSession, hostId, portalItem?.id, resolvedPortalId]);
+    ).catch(() => {});
+  }, [hasLiveSession, hostId, portalItem?.aiBrowserOwnership, portalItem?.id, resolvedPortalId, space?.ownership]);
+
+  const cachedHubSpace = browserHubCacheStore.use(
+    (s) => (s.spacesByHost[hostId] ?? []).find((sp) => sp.id === spaceId) ?? null,
+  );
+  const portalPages = useMemo(() => readPortalAiBrowserPages(portalItem), [portalItem]);
+  const pages = useMemo(() => {
+    if (space?.pages.length) return space.pages;
+    if (portalPages.length) {
+      return portalPages.map((p, idx) => ({
+        label: p.label || `p${idx + 1}`,
+        title: p.title || "",
+        url: p.url || "",
+        active: Boolean(p.active),
+      }));
+    }
+    if (cachedHubSpace?.pages.length) return cachedHubSpace.pages;
+    return [];
+  }, [cachedHubSpace?.pages, portalPages, space?.pages]);
 
   // Sync address bar with live URL
   const activePage = useMemo(() => {
-    if (!space?.pages.length) return null;
-    return space.pages.find((p) => p.active) ?? space.pages[0] ?? null;
-  }, [space]);
+    if (!pages.length) return null;
+    return pages.find((p) => p.active) ?? pages[0] ?? null;
+  }, [pages]);
   const activePageLabelRef = useRef<string | undefined>(undefined);
   activePageLabelRef.current = activePage?.label;
 
@@ -986,6 +1024,7 @@ export function AiBrowserTabPane({
   // Network Inspector polling when drawer is open
   const fetchNetworkList = useCallback(async () => {
     if (!space?.pages.length && !portalItem) return;
+    const seq = ++netListSeqRef.current;
     setNetLoading(true);
     try {
       const resourceTypes =
@@ -1003,12 +1042,15 @@ export function AiBrowserTabPane({
         },
         8_000,
       );
+      if (netListSeqRef.current !== seq) return;
       setNetEntries(res.requests ?? []);
       setNetTotal(res.total ?? (res.requests?.length ?? 0));
     } catch {
       // ignore if page is navigating
     } finally {
-      setNetLoading(false);
+      if (netListSeqRef.current === seq) {
+        setNetLoading(false);
+      }
     }
   }, [activePage?.label, hostId, netSearch, netTab, portalItem, space?.pages.length, spaceId]);
 
@@ -1022,6 +1064,7 @@ export function AiBrowserTabPane({
   // Load selected response body lazily
   const selectRequest = useCallback(
     async (entry: BrowserNetworkEntry) => {
+      const seq = ++bodySeqRef.current;
       setSelectedReqId(entry.requestId);
       setSelectedBody(null);
       setBodyLoading(true);
@@ -1037,8 +1080,10 @@ export function AiBrowserTabPane({
           },
           10_000,
         );
+        if (bodySeqRef.current !== seq) return;
         setSelectedBody(res.body ?? null);
       } catch (err) {
+        if (bodySeqRef.current !== seq) return;
         setSelectedBody({
           requestId: entry.requestId,
           url: entry.url,
@@ -1048,7 +1093,9 @@ export function AiBrowserTabPane({
           body: `无法读取响应体：${(err as Error)?.message || "响应体未缓存或已被清理"}`,
         });
       } finally {
-        setBodyLoading(false);
+        if (bodySeqRef.current === seq) {
+          setBodyLoading(false);
+        }
       }
     },
     [activePage?.label, hostId, spaceId],
@@ -1060,6 +1107,7 @@ export function AiBrowserTabPane({
       params: Parameters<typeof rpcCall<"browser.act">>[2],
       successMsg?: string,
     ) => {
+      busyOpCountRef.current += 1;
       setBusyOp(opLabel);
       try {
         const res = await rpcCall(hostId, "browser.act", { spaceId, actor: "user", ...params }, 30_000);
@@ -1077,7 +1125,10 @@ export function AiBrowserTabPane({
         toast((err as Error)?.message || "浏览器操作失败", true);
         return null;
       } finally {
-        setBusyOp(null);
+        busyOpCountRef.current = Math.max(0, busyOpCountRef.current - 1);
+        if (busyOpCountRef.current === 0) {
+          setBusyOp(null);
+        }
       }
     },
     [hostId, refreshStatus, spaceId, toast],
@@ -1107,6 +1158,13 @@ export function AiBrowserTabPane({
   // Page dialogs show only while this pane is on screen; unseen ones are cancelled by the engine.
   const cefOnScreen = Boolean(cefNativeActive && !docHidden && stageRect && stageRect.width >= 20 && stageRect.height >= 20);
   const cefDialogOpen = Boolean(cefDialog && cefOnScreen);
+
+  // Notify workspace-level floating PiP when an OS-native CEF surface occupies the stage (without touching overlayStore).
+  useEffect(() => {
+    if (!active || !cefOnScreen || !cefSurfaceAttached || overlays > 0 || cefDialogOpen) return;
+    return registerNativeBrowserSurface();
+  }, [active, cefDialogOpen, cefOnScreen, cefSurfaceAttached, overlays]);
+
   const activeBrowserPageId = `${spaceId}:${activePage?.label ?? cefTab?.tabId ?? "p1"}`;
   const pageAnnotations = getPageAnnotations(annotationStore, activeBrowserPageId);
   const annotationLimitReached = isPageAnnotationLimitReached(annotationStore, activeBrowserPageId);
@@ -1478,7 +1536,10 @@ export function AiBrowserTabPane({
   }, [activeViewportPreset, cefTab, stageBox.height, stageBox.width, syncViewportToHost]);
 
   const evalActiveGuest = useCallback(
-    async <T = unknown,>(expression: string): Promise<T | null> => {
+    async <T = unknown,>(
+      expression: string,
+      opts?: { readOnly?: boolean },
+    ): Promise<T | null> => {
       const currentCef = cefTabRef.current;
       if (currentCef && native.cefSupported()) {
         try {
@@ -1489,18 +1550,15 @@ export function AiBrowserTabPane({
       }
       if (!hasLiveSession) return null;
       try {
-        const res = await rpcCall(
-          hostId,
-          "browser.act",
-          {
-            spaceId,
-            actor: "user",
-            op: "eval",
-            page: activePage?.label ?? "p1",
-            expression,
-          },
-          6_000,
-        );
+        const evalParams = {
+          spaceId,
+          actor: "user" as const,
+          op: "eval" as const,
+          page: activePage?.label ?? "p1",
+          expression,
+          ...(opts?.readOnly ? { readOnly: true } : {}),
+        } as Parameters<typeof rpcCall<"browser.act">>[2];
+        const res = await rpcCall(hostId, "browser.act", evalParams, 6_000);
         return (res?.value as T | undefined) ?? null;
       } catch {
         return null;
@@ -1722,7 +1780,10 @@ export function AiBrowserTabPane({
     if (!hasLiveSession || !active || docHidden) return;
     if (pageAnnotations.length === 0 && grabState.status === "idle") return;
     let alive = true;
+    let scrollProbeInFlight = false;
     const pollScroll = async () => {
+      if (!alive || scrollProbeInFlight) return;
+      scrollProbeInFlight = true;
       try {
         const res = await evalActiveGuest<{
           scrollX?: number;
@@ -1730,6 +1791,7 @@ export function AiBrowserTabPane({
           viewportWidth?: number;
         }>(
           "(() => ({ scrollX: Math.round(window.scrollX || document.documentElement.scrollLeft || 0), scrollY: Math.round(window.scrollY || document.documentElement.scrollTop || 0), viewportWidth: Math.round(window.innerWidth || 0) }))()",
+          { readOnly: true },
         );
         if (!alive || !res) return;
         const nextScrollX = typeof res.scrollX === "number" && Number.isFinite(res.scrollX) ? res.scrollX : 0;
@@ -1743,6 +1805,8 @@ export function AiBrowserTabPane({
         );
       } catch {
         // ignore transient scroll probe failures
+      } finally {
+        scrollProbeInFlight = false;
       }
     };
     void pollScroll();
@@ -1753,7 +1817,7 @@ export function AiBrowserTabPane({
     };
   }, [active, docHidden, evalActiveGuest, grabState.status, hasLiveSession, pageAnnotations.length, stageBox.width]);
 
-  // Live hover element highlight while element-grab / annotate mode is armed.
+  // Live hover element highlight while element-grab / annotate mode is armed (single-flight + pending-latest coalescing).
   useEffect(() => {
     if (grabState.status !== "armed" || !hasLiveSession || !active || docHidden) {
       setHoveredPayload(null);
@@ -1762,25 +1826,50 @@ export function AiBrowserTabPane({
     const el = stageWrapRef.current;
     if (!el) return;
     let alive = true;
-    const onPointerMove = (e: PointerEvent) => {
-      const now = Date.now();
-      if (now - lastHoverProbeAtRef.current < 140) return;
-      lastHoverProbeAtRef.current = now;
-      const r = el.getBoundingClientRect();
-      const guestPt = mapStagePointToGuest(e.clientX - r.left, e.clientY - r.top);
-      if (!guestPt.inside) {
-        setHoveredPayload(null);
-        return;
-      }
+    let hoverProbeInFlight = false;
+    let pendingHoverPt: { x: number; y: number } | null = null;
+    const runHoverProbe = (pt: { x: number; y: number }) => {
+      hoverProbeInFlight = true;
       const seq = ++hoverProbeSeqRef.current;
-      void evalActiveGuest<unknown>(buildElementProbeScript(guestPt.x, guestPt.y))
+      void evalActiveGuest<unknown>(buildElementProbeScript(pt.x, pt.y), { readOnly: true })
         .then((raw) => {
           if (!alive || seq !== hoverProbeSeqRef.current) return;
           setHoveredPayload(raw ? sanitizeElementGrabPayload(raw) : null);
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          hoverProbeInFlight = false;
+          if (!alive) return;
+          const nextPt = pendingHoverPt;
+          pendingHoverPt = null;
+          if (nextPt) {
+            lastHoverProbeAtRef.current = Date.now();
+            runHoverProbe(nextPt);
+          }
+        });
+    };
+    const onPointerMove = (e: PointerEvent) => {
+      const r = el.getBoundingClientRect();
+      const guestPt = mapStagePointToGuest(e.clientX - r.left, e.clientY - r.top);
+      if (!guestPt.inside) {
+        pendingHoverPt = null;
+        setHoveredPayload(null);
+        return;
+      }
+      if (hoverProbeInFlight) {
+        pendingHoverPt = { x: guestPt.x, y: guestPt.y };
+        return;
+      }
+      const now = Date.now();
+      if (now - lastHoverProbeAtRef.current < 140) {
+        pendingHoverPt = { x: guestPt.x, y: guestPt.y };
+        return;
+      }
+      lastHoverProbeAtRef.current = now;
+      runHoverProbe({ x: guestPt.x, y: guestPt.y });
     };
     const onPointerLeave = () => {
+      pendingHoverPt = null;
       hoverProbeSeqRef.current += 1;
       setHoveredPayload(null);
     };
@@ -1788,6 +1877,7 @@ export function AiBrowserTabPane({
     el.addEventListener("pointerleave", onPointerLeave);
     return () => {
       alive = false;
+      pendingHoverPt = null;
       el.removeEventListener("pointermove", onPointerMove);
       el.removeEventListener("pointerleave", onPointerLeave);
     };
@@ -1809,6 +1899,7 @@ export function AiBrowserTabPane({
       const gy = Math.round(pt.guestY);
       void evalActiveGuest<string>(
         `(() => { const el = document.elementFromPoint(${gx}, ${gy}); if (!el) return "default"; const c = window.getComputedStyle(el).cursor || "auto"; if (c === "auto") { const tag = el.tagName; if (tag === "A" || tag === "BUTTON" || el.closest("a,button,[role=button]")) return "pointer"; if (tag === "INPUT" || tag === "TEXTAREA" || el.isContentEditable) return "text"; return "default"; } return c; })()`,
+        { readOnly: true },
       )
         .then((cur) => {
           if (typeof cur === "string" && cur.trim()) {
@@ -2176,6 +2267,7 @@ export function AiBrowserTabPane({
 
   const handlePickAtPoint = useCallback(
     async ({ x, y, viaContextMenu }: { x: number; y: number; viaContextMenu: boolean }) => {
+      const seq = ++pickSeqRef.current;
       const guestPt = mapStagePointToGuest(x, y);
       if (!guestPt.inside) return;
       const gx = Math.round(guestPt.x);
@@ -2191,7 +2283,10 @@ export function AiBrowserTabPane({
 
       if (hasLiveSession) {
         try {
-          const rawVal = await evalActiveGuest<unknown>(buildElementProbeScript(gx, gy));
+          const rawVal = await evalActiveGuest<unknown>(buildElementProbeScript(gx, gy), {
+            readOnly: true,
+          });
+          if (pickSeqRef.current !== seq) return;
           if (rawVal) {
             probed = sanitizeElementGrabPayload(rawVal);
           }
@@ -2199,6 +2294,7 @@ export function AiBrowserTabPane({
           // fall back to coordinate payload below
         }
       }
+      if (pickSeqRef.current !== seq) return;
 
       const payload =
         probed ??
@@ -2488,6 +2584,7 @@ export function AiBrowserTabPane({
     const root = rootRef.current;
     if (!root) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposingEvent(e)) return;
       // Grab mode C / S / Escape shortcuts
       if (!effectiveMarkupActive && grabState.status !== "idle") {
         const lower = e.key.toLowerCase();
@@ -2533,6 +2630,14 @@ export function AiBrowserTabPane({
 
       e.preventDefault();
       e.stopPropagation();
+      if (cmd.startsWith("browser.selectSubTab:")) {
+        const idx = Number.parseInt(cmd.slice("browser.selectSubTab:".length), 10);
+        const targetPage = Number.isFinite(idx) && idx >= 1 ? pages[idx - 1] : undefined;
+        if (targetPage && !targetPage.active) {
+          void runAct("switch", { op: "tabs", tabAction: "switch", page: targetPage.label });
+        }
+        return;
+      }
       switch (cmd) {
         case "browser.focusAddressBar": {
           const input = urlFormRef.current?.querySelector("input");
@@ -2588,6 +2693,7 @@ export function AiBrowserTabPane({
     handleCopyGrabScreenshot,
     handleToggleGrabIntent,
     effectiveMarkupActive,
+    pages,
     runAct,
     toggleHistoryPopover,
   ]);
@@ -2732,7 +2838,6 @@ export function AiBrowserTabPane({
   const isEphemeralProfile = Boolean(
     space?.profileId?.startsWith("ephemeral") || profileLabel.includes("临时") || profileLabel.includes("无痕"),
   );
-  const pages = space?.pages ?? [];
   const showMultiTabs = pages.length >= 2;
 
   // Auto-hydrate local AI/CEF browser spaces on mount while strictly skipping remote hosts
@@ -2951,6 +3056,7 @@ export function AiBrowserTabPane({
               setOmniboxActiveIdx(0);
             }}
             onKeyDown={(e) => {
+              if (isImeComposingEvent(e)) return;
               if (!urlSuggestionsOpen) return;
               if (e.key === "ArrowDown") {
                 e.preventDefault();
@@ -3093,6 +3199,19 @@ export function AiBrowserTabPane({
         </form>
 
         <div className="aib-end-group">
+          {pages.length > 0 ? (
+            <BrowserTabIndexStrip
+              pages={pages}
+              maxVisible={6}
+              aiWorking={ownership === "agentWorking" || ownership === "agentHandoff"}
+              compact
+              onSelectPage={(pg) => {
+                if (!pg.active) {
+                  void runAct("switch", { op: "tabs", tabAction: "switch", page: pg.label });
+                }
+              }}
+            />
+          ) : null}
           {showDownloadChip && latestDownload ? (
             <PocketButton
               size="sm"
@@ -3305,7 +3424,7 @@ export function AiBrowserTabPane({
       {showMultiTabs ? (
         <div className="aib-subtabs-row" data-testid="ai-browser-subtabs">
           <div className="aib-subtabs-list" role="tablist" aria-label="浏览器空间子标签页">
-            {pages.map((pg) => (
+            {pages.map((pg, idx) => (
               <div
                 key={pg.label}
                 role="tab"
@@ -3327,6 +3446,7 @@ export function AiBrowserTabPane({
                   }
                 }}
               >
+                <span className="aib-subtab-idx mono">{idx + 1}</span>
                 <span className="aib-subtab-title">{pg.title || pg.url || "新标签页"}</span>
                 <button
                   type="button"
@@ -4231,7 +4351,8 @@ export function AiBrowserTabPane({
                   </span>
                   <span className="aib-menu-label">独立 Chromium 窗口</span>
                 </button>
-              ) : isLocalHost && native.cefSupported() && cefStatus && (!cefStatus.installed || cefStatus.needsUpdate) ? (
+              ) : null}
+              {isLocalHost && native.cefSupported() && cefStatus && (!cefStatus.installed || cefStatus.needsUpdate) ? (
                 <button
                   type="button"
                   role="menuitem"
@@ -4409,6 +4530,7 @@ export function AiBrowserTabPane({
             aria-label="网页输入"
             onChange={(e) => setCefDialogText(e.target.value)}
             onKeyDown={(e) => {
+              if (isImeComposingEvent(e)) return;
               if (e.key === "Enter") answerCefDialog(true);
             }}
           />

@@ -293,12 +293,39 @@ const TermRow = memo(function TermRow({ row, style, wideGap }: { row: ShownRow; 
 });
 
 /** Lines keyed by an id that moves with them, so a scroll mounts the new lines and moves the rest. */
-const TermRows = memo(function TermRows({ view, style, wideGap }: { view: ScreenView; style: TextStyle; wideGap: number }) {
+const TermRows = memo(function TermRows({
+  view,
+  style,
+  wideGap,
+  cellW,
+  lineHeight,
+}: {
+  view: ScreenView;
+  style: TextStyle;
+  wideGap: number;
+  cellW: number;
+  lineHeight: number;
+}) {
+  const cursor = view.cursor;
   return (
-    <View>
+    <View style={{ position: "relative" }}>
       {view.rows.map((r) => (
         <TermRow key={r.id} row={r.row} style={style} wideGap={wideGap} />
       ))}
+      {cursor?.visible ? (
+        <View
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            left: Math.max(0, cursor.col) * cellW,
+            top: Math.max(0, cursor.row) * lineHeight,
+            width: Math.max(2, Math.round(cellW)),
+            height: Math.max(4, lineHeight),
+            backgroundColor: "rgba(233, 129, 158, 0.55)",
+            borderRadius: 1,
+          }}
+        />
+      ) : null}
     </View>
   );
 });
@@ -310,6 +337,8 @@ export function TerminalView({ agent, active }: { agent: Agent; active: boolean 
   const insets = useSafeAreaInsets();
   const { width: winWidth } = useWindowDimensions();
   const scroller = useRef<ComponentRef<typeof ScrollView>>(null);
+  const hScroller = useRef<ComponentRef<typeof ScrollView>>(null);
+  const hostOnline = useLive((s) => s.devices[agent.deviceId]?.online !== false);
   const [follow, setFollow] = useState(true);
   const [copied, setCopied] = useState(false);
   const [width, setWidth] = useState(0);
@@ -366,6 +395,10 @@ export function TerminalView({ agent, active }: { agent: Agent; active: boolean 
   }, [q.data, screen, show]);
   useEffect(() => {
     if (!active) return;
+    if (!hostOnline) {
+      setLiveState("error");
+      return;
+    }
     setLiveState("connecting");
     gotLiveRef.current = false;
     setGotLive(false);
@@ -408,7 +441,9 @@ export function TerminalView({ agent, active }: { agent: Agent; active: boolean 
         } else {
           // Refused or ended (the computer went away): poll meanwhile and try the stream again.
           setLiveState("error");
-          again(Math.min(30_000, 3000 * 2 ** failures.current++));
+          if (useLive.getState().devices[agent.deviceId]?.online !== false) {
+            again(Math.min(30_000, 3000 * 2 ** failures.current++));
+          }
         }
       },
     );
@@ -418,7 +453,7 @@ export function TerminalView({ agent, active }: { agent: Agent; active: boolean 
       clearTimeout(slowTimer);
       stop();
     };
-  }, [active, agent.deviceId, agent.key, attempt, screen, show, setLiveState]);
+  }, [active, agent.deviceId, agent.key, attempt, hostOnline, screen, show, setLiveState]);
   const linkOnline = useLive((s) => s.link === "online");
   const shown: LiveState = !linkOnline ? "stale" : liveState;
   const { cellRatio, cjkRatio, probe } = useCellMetrics();
@@ -433,9 +468,16 @@ export function TerminalView({ agent, active }: { agent: Agent; active: boolean 
   const lineHeight = Math.round(fontSize * 1.38);
   const rowStyle = useMemo<TextStyle>(() => ({ fontFamily: fonts.mono, fontSize, lineHeight, height: lineHeight, color: TERM_FG }), [fontSize, lineHeight]);
 
+  const cursorCol = view?.cursor?.col ?? 0;
   useEffect(() => {
     if (follow) requestAnimationFrame(() => scroller.current?.scrollToEnd({ animated: false }));
   }, [follow, fontSize]);
+  useEffect(() => {
+    if (mode !== "read" || !follow || !width || !hScroller.current) return;
+    const cursorPx = cursorCol * cellW + TERM_PAD;
+    const targetX = Math.max(0, cursorPx - width * 0.75);
+    requestAnimationFrame(() => hScroller.current?.scrollTo({ x: targetX, animated: false }));
+  }, [mode, follow, width, cursorCol, cellW]);
 
   if (!view && q.isError) {
     return <EmptyState mood="waiting" title="终端画面没拿到" body={(q.error as Error).message} action={<PocketButton variant="soft" icon="refresh" onPress={() => void q.refetch()}>再试一次</PocketButton>} />;
@@ -525,14 +567,18 @@ export function TerminalView({ agent, active }: { agent: Agent; active: boolean 
           if (follow) scroller.current?.scrollToEnd({ animated: false });
         }}
         onScrollBeginDrag={() => setFollow(false)}
+        onScrollEndDrag={(e) => {
+          const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+          setFollow(contentOffset.y + layoutMeasurement.height >= contentSize.height - 24);
+        }}
         onMomentumScrollEnd={(e) => {
           const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
           setFollow(contentOffset.y + layoutMeasurement.height >= contentSize.height - 24);
         }}
         contentContainerStyle={{ paddingVertical: TERM_PAD }}
       >
-        <ScrollView horizontal showsHorizontalScrollIndicator={mode !== "fit"} contentContainerStyle={{ paddingHorizontal: TERM_PAD }}>
-          {empty ? <Text style={rowStyle}>（屏幕是空的）</Text> : <TermRows view={view} style={rowStyle} wideGap={wideGap} />}
+        <ScrollView horizontal ref={hScroller} showsHorizontalScrollIndicator={mode !== "fit"} contentContainerStyle={{ paddingHorizontal: TERM_PAD }}>
+          {empty ? <Text style={rowStyle}>（屏幕是空的）</Text> : <TermRows view={view} style={rowStyle} wideGap={wideGap} cellW={cellW} lineHeight={lineHeight} />}
         </ScrollView>
       </ScrollView>
       {!follow ? (
@@ -1010,7 +1056,21 @@ function useDirectTyping(agent: Agent, onError: (message: string, unsupported: b
   const box = useRef<ComponentRef<typeof RNTextInput>>(null);
   const line = useRef("");
   const out = useRef({ queue: "", busy: false });
+  const inputSeq = useRef(0);
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const imeComposing = useRef(false);
+  const imeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingImeText = useRef<string | null>(null);
+  const clearGuardUntil = useRef(0);
   const [on, setOn] = useState(false);
+
+  useEffect(
+    () => () => {
+      if (retryTimer.current) clearTimeout(retryTimer.current);
+      if (imeTimer.current) clearTimeout(imeTimer.current);
+    },
+    [],
+  );
 
   async function flush() {
     const o = out.current;
@@ -1019,12 +1079,30 @@ function useDirectTyping(agent: Agent, onError: (message: string, unsupported: b
     while (o.queue) {
       const data = o.queue;
       o.queue = "";
+      const pieces = chunks(data);
+      let sent = 0;
       try {
-        for (const piece of chunks(data)) await call(agent.deviceId, "terminal.input", { agent: agent.key, data: piece });
+        for (const piece of pieces) {
+          const inputId = `rn-${Date.now().toString(36)}-${++inputSeq.current}`;
+          await call(agent.deviceId, "terminal.input", { agent: agent.key, data: piece, inputId });
+          sent += 1;
+        }
       } catch (e) {
-        o.queue = "";
         const err = e as RelayError;
-        onError(err.message, err.code === "unsupported");
+        const terminalFailure = err.code === "unsupported" || err.code === "not_found" || err.code === "forbidden";
+        if (terminalFailure) {
+          o.queue = "";
+        } else if (!err.uncertain) {
+          const unsent = pieces.slice(sent).join("");
+          if (unsent) o.queue = unsent + o.queue;
+          if (!retryTimer.current && o.queue) {
+            retryTimer.current = setTimeout(() => {
+              retryTimer.current = null;
+              void flush();
+            }, 1200);
+          }
+        }
+        onError(err.message || "终端输入发送失败", err.code === "unsupported");
         if (err.code === "unsupported") box.current?.blur();
         break;
       }
@@ -1036,25 +1114,52 @@ function useDirectTyping(agent: Agent, onError: (message: string, unsupported: b
     out.current.queue += data;
     void flush();
   }
+  function commitPendingIme() {
+    if (imeTimer.current) {
+      clearTimeout(imeTimer.current);
+      imeTimer.current = null;
+    }
+    imeComposing.current = false;
+    const next = pendingImeText.current;
+    if (next === null) return;
+    pendingImeText.current = null;
+    push(typingDiff(line.current, next));
+    line.current = next;
+  }
   const input = (
     <RNTextInput
       ref={box}
       onChangeText={(v) => {
+        if (v === "" && line.current === "" && Date.now() < clearGuardUntil.current) return;
+        const looksLikeImeComposition = /['\u2006\u3000]/.test(v) || imeComposing.current;
+        if (looksLikeImeComposition) {
+          imeComposing.current = true;
+          pendingImeText.current = v;
+          if (imeTimer.current) clearTimeout(imeTimer.current);
+          imeTimer.current = setTimeout(commitPendingIme, 35);
+          return;
+        }
+        if (pendingImeText.current !== null) commitPendingIme();
         push(typingDiff(line.current, v));
         line.current = v;
       }}
       onKeyPress={(e) => {
         // Deleting past what was typed here still reaches the terminal.
-        if (e.nativeEvent.key === "Backspace" && line.current === "") push("\x7f");
+        if (e.nativeEvent.key === "Backspace" && line.current === "" && !imeComposing.current) push("\x7f");
       }}
       onSubmitEditing={() => {
+        commitPendingIme();
         push("\r");
         line.current = "";
+        clearGuardUntil.current = Date.now() + 120;
         box.current?.clear();
       }}
       submitBehavior="submit"
       onFocus={() => setOn(true)}
-      onBlur={() => setOn(false)}
+      onBlur={() => {
+        commitPendingIme();
+        setOn(false);
+      }}
       autoCapitalize="none"
       autoCorrect={false}
       spellCheck={false}
@@ -1065,7 +1170,10 @@ function useDirectTyping(agent: Agent, onError: (message: string, unsupported: b
   );
   const start = useCallback(() => {
     // The phone's own key panel may have typed in between: start the line afresh.
+    pendingImeText.current = null;
+    imeComposing.current = false;
     line.current = "";
+    clearGuardUntil.current = Date.now() + 120;
     box.current?.clear();
     box.current?.focus();
   }, []);

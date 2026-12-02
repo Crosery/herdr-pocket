@@ -109,6 +109,7 @@ interface ManagedSpace {
   revision: number;
   lastPreviewDataUrl?: string;
   lastPreviewAt?: number;
+  pendingViewport?: { width: number; height: number; dpr?: number };
   portalId?: string;
   cursor?: BrowserCursorOverlay;
   headed?: boolean;
@@ -167,6 +168,7 @@ function isReadOnlyBrowserAct(params: RpcMethods["browser.act"]["params"]): bool
   if (STRICT_READ_ONLY_OPS.has(params.op)) return true;
   if (params.op === "tabs" && (params.tabAction ?? "list") === "list") return true;
   if (params.op === "wait" && params.waitKind === "human") return true;
+  if (params.op === "eval" && params.readOnly === true) return true;
   return false;
 }
 
@@ -647,7 +649,13 @@ export class AiBrowserEngine {
   private activeSpaceId: string | null = null;
   private nextSpaceSeq = 1;
   private hooks: AiBrowserEngineHooks;
-  private popupWaiters = new Map<string, Array<(popup: { label: string; targetId: string; url: string }) => void>>();
+  private popupWaiters = new Map<
+    string,
+    Array<{
+      resolve: (popup: { label: string; targetId: string; url: string }) => void;
+      reject: (err: Error) => void;
+    }>
+  >();
   private recentPopupsBySpace = new Map<string, Array<{ label: string; targetId: string; url: string }>>();
   private pageWriteLocks = new Map<string, Promise<void>>();
   private creatingByKey = new Map<string, Promise<ManagedSpace>>();
@@ -968,14 +976,40 @@ export class AiBrowserEngine {
     }
   }
 
+  private rejectPopupWaiters(spaceId: string, reason: string): void {
+    const waiters = this.popupWaiters.get(spaceId);
+    this.popupWaiters.delete(spaceId);
+    if (waiters?.length) {
+      const err = makeEngineError("not_found", reason);
+      for (const w of waiters) w.reject(err);
+    }
+  }
+
+  private async flushPendingViewport(sp: ManagedSpace, sess?: CdpSession | null): Promise<void> {
+    const pending = sp.pendingViewport;
+    if (!pending) return;
+    sp.pendingViewport = undefined;
+    const targetSess = sess ?? this.getActiveSession(sp.id);
+    if (!targetSess || targetSess.closed) return;
+    if (typeof targetSess.setViewport === "function") {
+      await targetSess.setViewport(pending.width, pending.height, pending.dpr ?? 1).catch(() => {});
+    } else if (typeof targetSess.dispatchInput === "function") {
+      await targetSess
+        .dispatchInput({ type: "viewport", width: pending.width, height: pending.height, dpr: pending.dpr ?? 1 })
+        .catch(() => {});
+    }
+  }
+
   private teardownSpace(sp: ManagedSpace): void {
     sp.cursor = undefined;
     sp.lastPreviewDataUrl = undefined;
+    sp.lastPreviewAt = undefined;
+    sp.pendingViewport = undefined;
     sp.revision += 1;
     if (sp.browserContextId) void this.pool.disposeBrowserContext(sp.browserContextId);
     this.spaces.delete(sp.id);
     this.recentPopupsBySpace.delete(sp.id);
-    this.popupWaiters.delete(sp.id);
+    this.rejectPopupWaiters(sp.id, `浏览器空间 ${sp.id} 已关闭`);
     if (this.activeSpaceId === sp.id) this.activeSpaceId = this.spaces.keys().next().value ?? null;
     this.hooks.onSpaceClosed?.(sp.id);
   }
@@ -1062,7 +1096,7 @@ export class AiBrowserEngine {
       const waiters = this.popupWaiters.get(ownerSpace.id);
       if (waiters?.length) {
         this.popupWaiters.delete(ownerSpace.id);
-        for (const resolve of waiters) resolve(popupMeta);
+        for (const w of waiters) w.resolve(popupMeta);
       }
       this.emitSpaceChanged(ownerSpace);
     } catch {
@@ -1076,9 +1110,15 @@ export class AiBrowserEngine {
       if (idx < 0) continue;
       const [removed] = sp.pages.splice(idx, 1);
       removed?.unsubNet?.();
+      if (sp.pages.length === 0) {
+        this.teardownSpace(sp);
+        break;
+      }
       if (sp.activePage === removed?.label) {
         sp.activePage = sp.pages[sp.pages.length - 1]?.label ?? "p1";
         sp.cursor = undefined;
+        sp.lastPreviewDataUrl = undefined;
+        sp.lastPreviewAt = undefined;
       }
       sp.revision += 1;
       sp.updatedAt = Date.now();
@@ -1175,13 +1215,25 @@ export class AiBrowserEngine {
     const sess = this.getActiveSession(spaceId);
     if (!sess) throw new Error("浏览器页面未就绪");
     const sp = this.spaces.get(spaceId);
-    // Do not mutate page viewport while an AI agent is actively executing actions/snapshots.
+    // Do not mutate page viewport while an AI agent is actively executing actions/snapshots;
+    // record the latest stage viewport so takeover/handoff/auto-takeover flushes it immediately.
     if (input.type === "viewport" && sp?.ownership === "agentWorking") {
+      if (Number.isFinite(input.width) && Number.isFinite(input.height) && input.width > 0 && input.height > 0) {
+        sp.pendingViewport = {
+          width: input.width,
+          height: input.height,
+          ...(typeof input.dpr === "number" && Number.isFinite(input.dpr) ? { dpr: input.dpr } : {}),
+        };
+      }
       return { url: sess.url, title: sess.title };
+    }
+    if (input.type === "viewport" && sp) {
+      sp.pendingViewport = undefined;
     }
     // High-frequency pointer/wheel/viewport events skip redundant space broadcasts; active clicks/keys
     // while the agent is working or waiting for handoff automatically transfer ownership to the user.
     let ownershipChanged = false;
+    let transferredToUser = false;
     const isActiveHumanEdit =
       (input.type === "pointer" && (input.action === "down" || input.action === "click" || input.action === "dblclick")) ||
       input.type === "key" ||
@@ -1201,6 +1253,7 @@ export class AiBrowserEngine {
       }
       sp.revision += 1;
       ownershipChanged = true;
+      transferredToUser = true;
     } else if (sp && isActiveHumanEdit && sp.cursor) {
       sp.cursor = undefined;
       if (typeof sess.setCursorOverlay === "function") sess.setCursorOverlay(null);
@@ -1209,6 +1262,9 @@ export class AiBrowserEngine {
     const prevUrl = sess.url;
     const prevTitle = sess.title;
     const res = await sess.dispatchInput(input);
+    if (sp && transferredToUser) {
+      await this.flushPendingViewport(sp, sess);
+    }
     if (sp) {
       const pg = sp.pages.find((p) => p.label === sp.activePage);
       const navChanged = Boolean((res.url && res.url !== prevUrl) || (res.title && res.title !== prevTitle));
@@ -1365,26 +1421,44 @@ export class AiBrowserEngine {
       if (!existing.length) this.recentPopupsBySpace.delete(spaceId);
       return Promise.resolve(first);
     }
+    if (!this.spaces.has(spaceId)) {
+      return Promise.reject(makeEngineError("not_found", `浏览器空间 ${spaceId} 已关闭`));
+    }
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      let settled = false;
+      const removeWaiter = () => {
         const arr = this.popupWaiters.get(spaceId);
-        if (arr) {
-          const remaining = arr.filter((fn) => fn !== onPopup);
-          if (remaining.length > 0 && this.spaces.has(spaceId)) {
-            this.popupWaiters.set(spaceId, remaining);
-          } else {
-            this.popupWaiters.delete(spaceId);
-          }
+        if (!arr) return;
+        const remaining = arr.filter((w) => w !== waiter);
+        if (remaining.length > 0 && this.spaces.has(spaceId)) {
+          this.popupWaiters.set(spaceId, remaining);
+        } else {
+          this.popupWaiters.delete(spaceId);
         }
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        removeWaiter();
         reject(new Error(`等待新标签弹窗超时（${timeoutMs}ms）`));
       }, timeoutMs);
       timer.unref?.();
-      const onPopup = (p: { label: string; targetId: string; url: string }) => {
-        clearTimeout(timer);
-        resolve(p);
+      const waiter = {
+        resolve: (p: { label: string; targetId: string; url: string }) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(p);
+        },
+        reject: (err: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        },
       };
       const arr = this.popupWaiters.get(spaceId) ?? [];
-      arr.push(onPopup);
+      arr.push(waiter);
       this.popupWaiters.set(spaceId, arr);
     });
   }
@@ -1751,6 +1825,7 @@ export class AiBrowserEngine {
             if (!sp.pages.some((p) => p.label === sp.activePage)) {
               sp.activePage = sp.pages[0]!.label;
             }
+            await this.flushPendingViewport(sp);
             sp.updatedAt = Date.now();
             this.emitSpaceChanged(sp);
           }
@@ -1781,6 +1856,7 @@ export class AiBrowserEngine {
         const curSess = this.pool.get(pg.portalKey);
         if (curSess && typeof curSess.setCursorOverlay === "function") curSess.setCursorOverlay(null);
       }
+      await this.flushPendingViewport(sp);
       sp.revision += 1;
       sp.updatedAt = Date.now();
       this.emitSpaceChanged(sp);
@@ -1813,6 +1889,7 @@ export class AiBrowserEngine {
         const curSess = this.pool.get(pg.portalKey);
         if (curSess && typeof curSess.setCursorOverlay === "function") curSess.setCursorOverlay(null);
       }
+      await this.flushPendingViewport(sp);
       sp.revision += 1;
       sp.updatedAt = Date.now();
       this.emitSpaceChanged(sp);
@@ -1911,6 +1988,8 @@ export class AiBrowserEngine {
             if (sp.activePage === hit.label) {
               sp.activePage = sp.pages[sp.pages.length - 1]?.label ?? "p1";
               sp.cursor = undefined;
+              sp.lastPreviewDataUrl = undefined;
+              sp.lastPreviewAt = undefined;
             }
             sp.revision += 1;
             sp.updatedAt = Date.now();
@@ -2227,7 +2306,38 @@ export class AiBrowserEngine {
         if (!params.target || !params.files?.length) throw new Error("upload 需要 target 和 files 绝对路径");
         const staleErr = this.checkStaleRef(sp, curPg, curSess, params);
         if (staleErr) return staleErr;
-        await curSess.setFileInputFiles(params.target, params.files);
+        const target = params.target.trim();
+        const needsHelperResolve =
+          isRefTarget(target) ||
+          /^(?:text=|loc=|xpath=|css=)/i.test(target) ||
+          /:(?:has-text|text-is)\(|>>\s*nth=/i.test(target);
+        if (needsHelperResolve && typeof curSess.rawCdp === "function") {
+          const evalRes = await curSess.rawCdp("Runtime.evaluate", {
+            expression: `(${buildPageHelperBootstrap()}).resolveSelector(${JSON.stringify(target)})`,
+            returnByValue: false,
+          });
+          const objectId = typeof evalRes?.result?.objectId === "string" ? evalRes.result.objectId : "";
+          if (!objectId) {
+            throw new Error(`未找到文件上传控件：${params.target}`);
+          }
+          try {
+            const described = await curSess.rawCdp("DOM.describeNode", { objectId }).catch(() => null);
+            const backendNodeId = Number(described?.node?.backendNodeId ?? 0);
+            if (backendNodeId > 0) {
+              await curSess.rawCdp("DOM.setFileInputFiles", { backendNodeId, files: params.files });
+            } else {
+              await curSess.rawCdp("DOM.getDocument", { depth: 0 }).catch(() => {});
+              const requested = await curSess.rawCdp("DOM.requestNode", { objectId });
+              const nodeId = Number(requested?.nodeId ?? 0);
+              if (!nodeId) throw new Error(`未找到文件上传控件：${params.target}`);
+              await curSess.rawCdp("DOM.setFileInputFiles", { nodeId, files: params.files });
+            }
+          } finally {
+            void curSess.rawCdp("Runtime.releaseObject", { objectId }).catch(() => {});
+          }
+        } else {
+          await curSess.setFileInputFiles(params.target, params.files);
+        }
         return {
           ok: true,
           spaceId: sp.id,
@@ -2268,8 +2378,10 @@ export class AiBrowserEngine {
         const expr = params.expression?.trim() || params.value?.trim();
         if (!expr) throw new Error("eval 需要提供 expression");
         const val = await curSess.evalJson(expr, params.timeoutMs ?? 15_000);
-        await curSess.refreshNavState();
-        this.observePageUrl(curPg, curSess.url, curSess.title);
+        if (!params.readOnly) {
+          await curSess.refreshNavState();
+          this.observePageUrl(curPg, curSess.url, curSess.title);
+        }
         return {
           ok: true,
           spaceId: sp.id,
@@ -2398,7 +2510,7 @@ export class AiBrowserEngine {
           const want = params.url || params.filter || params.target || "";
           const deadline = Date.now() + timeoutMs;
           let matched = false;
-          while (Date.now() < deadline) {
+          while (Date.now() < deadline && this.spaces.has(sp.id) && !curSess.closed) {
             await curSess.refreshNavState();
             if (curSess.url.toLowerCase().includes(want.toLowerCase())) {
               matched = true;
@@ -2411,7 +2523,7 @@ export class AiBrowserEngine {
           const sel = params.target || "";
           const deadline = Date.now() + timeoutMs;
           let matched = false;
-          while (Date.now() < deadline) {
+          while (Date.now() < deadline && this.spaces.has(sp.id) && !curSess.closed) {
             const hit = await curSess.evalJson<boolean>(
               `(function(){ var r = (${buildPageHelperBootstrap()}).locateForAction(${JSON.stringify(sel)}, false); return Boolean(r.found || r.ambiguous); })()`,
             );
@@ -2426,7 +2538,7 @@ export class AiBrowserEngine {
           const expr = params.expression || params.value || "false";
           const deadline = Date.now() + timeoutMs;
           let matched = false;
-          while (Date.now() < deadline) {
+          while (Date.now() < deadline && this.spaces.has(sp.id) && !curSess.closed) {
             const ok = await curSess.evalJson<unknown>(expr).catch(() => false);
             if (ok) {
               matched = true;
@@ -2438,7 +2550,7 @@ export class AiBrowserEngine {
         } else if (kind === "human") {
           const deadline = Date.now() + timeoutMs;
           let resolved = false;
-          while (Date.now() < deadline) {
+          while (Date.now() < deadline && this.spaces.has(sp.id) && !curSess.closed) {
             const gate = await curSess.evalJson<string | null>(`(${buildPageHelperBootstrap()}).detectAuthGate()`).catch(() => null);
             const selOk = params.target
               ? await curSess
@@ -2728,6 +2840,7 @@ export class AiBrowserEngine {
         sp.statusText = "需要你协助完成验证/登录";
         sp.cursor = undefined;
         if (typeof curSess.setCursorOverlay === "function") curSess.setCursorOverlay(null);
+        await this.flushPendingViewport(sp, curSess);
         sp.revision += 1;
         sp.updatedAt = Date.now();
         this.emitSpaceChanged(sp);
@@ -2803,7 +2916,11 @@ export class AiBrowserEngine {
       };
     };
 
-    if (isReadOnly) {
+    if (isReadOnly || op === "wait") {
+      if (!isReadOnly) {
+        const revErr = this.checkExpectedRevision(sp, pg.label, params.expectedRevision, pg, sess);
+        if (revErr) return revErr;
+      }
       return runPageOp(pg, sess);
     }
 
@@ -2893,15 +3010,24 @@ export class AiBrowserEngine {
     /** Waits for one CDP page event matching `pred`, bounded by `timeoutMs` and the round lease. */
     const waitPageEvent = <T>(s: CdpSession, timeoutMs: number, pick: (method: string, p: any) => T | undefined): Promise<T> =>
       new Promise<T>((resolve, reject) => {
+        if (leaseAborted) {
+          reject(makeEngineError("LEASE_ABORTED", "浏览器脚本租约已中止（超时或已结束），拒绝继续操作页面"));
+          return;
+        }
+        let settled = false;
         let off = () => {};
         const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
           off();
           reject(makeEngineError("timeout", `等待页面事件超时（${timeoutMs}ms）`));
         }, timeoutMs);
         timer.unref?.();
         off = s.onCdpEvent((method, p) => {
+          if (settled) return;
           const hit = pick(method, p);
           if (hit === undefined) return;
+          settled = true;
           clearTimeout(timer);
           off();
           resolve(hit);
@@ -2909,6 +3035,10 @@ export class AiBrowserEngine {
         roundDisposers.push(() => {
           clearTimeout(timer);
           off();
+          if (!settled) {
+            settled = true;
+            reject(makeEngineError("LEASE_ABORTED", "浏览器脚本租约已中止（超时或已结束），拒绝继续操作页面"));
+          }
         });
       });
 
@@ -2952,15 +3082,19 @@ export class AiBrowserEngine {
       });
       roundDisposers.push(offProgress);
       const begun = await new Promise<{ guid: string; url: string; suggestedFilename: string }>((resolve, reject) => {
+        let settled = false;
         let off = () => {};
         const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
           off();
           reject(makeEngineError("timeout", `等待下载开始超时（${timeoutMs}ms）`));
         }, timeoutMs);
         timer.unref?.();
         off = this.pool.onBrowserEvent((method, p) => {
-          if (method !== "Browser.downloadWillBegin") return;
+          if (settled || method !== "Browser.downloadWillBegin") return;
           if (targetId && typeof p?.frameId === "string" && p.frameId !== targetId && p.frameId.length === targetId.length) return;
+          settled = true;
           clearTimeout(timer);
           off();
           resolve({ guid: String(p.guid), url: String(p.url ?? ""), suggestedFilename: String(p.suggestedFilename ?? "download") });
@@ -2968,6 +3102,10 @@ export class AiBrowserEngine {
         roundDisposers.push(() => {
           clearTimeout(timer);
           off();
+          if (!settled) {
+            settled = true;
+            reject(makeEngineError("LEASE_ABORTED", "浏览器脚本租约已中止（超时或已结束），拒绝继续操作页面"));
+          }
         });
       });
       const stateOf = (): "inProgress" | "completed" | "canceled" => finalStates.get(begun.guid) ?? "inProgress";
@@ -2975,18 +3113,30 @@ export class AiBrowserEngine {
         stateOf() !== "inProgress"
           ? Promise.resolve()
           : new Promise<void>((resolve, reject) => {
+              let done = false;
               const waiter = () => {
-                if (stateOf() === "inProgress") return;
+                if (done || stateOf() === "inProgress") return;
+                done = true;
                 clearTimeout(t);
                 settleWaiters.delete(waiter);
                 resolve();
               };
               const t = setTimeout(() => {
+                if (done) return;
+                done = true;
                 settleWaiters.delete(waiter);
                 reject(makeEngineError("timeout", "等待下载完成超时"));
               }, ms);
               t.unref?.();
               settleWaiters.add(waiter);
+              roundDisposers.push(() => {
+                clearTimeout(t);
+                settleWaiters.delete(waiter);
+                if (!done) {
+                  done = true;
+                  reject(makeEngineError("LEASE_ABORTED", "浏览器脚本租约已中止（超时或已结束），拒绝继续操作页面"));
+                }
+              });
             });
       const filePath = join(dir, begun.guid);
       return {
@@ -3563,7 +3713,7 @@ export class AiBrowserEngine {
             if (sp.browserContextId) void this.pool.disposeBrowserContext(sp.browserContextId);
             this.spaces.delete(sp.id);
             this.recentPopupsBySpace.delete(sp.id);
-            this.popupWaiters.delete(sp.id);
+            this.rejectPopupWaiters(sp.id, `浏览器空间 ${sp.id} 已关闭`);
             if (this.activeSpaceId === sp.id) this.activeSpaceId = this.spaces.keys().next().value ?? null;
           }
           throw err;
@@ -3652,6 +3802,7 @@ export class AiBrowserEngine {
         params.script,
       );
       const execPromise = fn(taskSpace, listTaskSpaces, claimTaskSpace, takeOverTaskSpace, fakeConsole, helpOut);
+      execPromise.catch(() => {});
       const result = await Promise.race([
         execPromise,
         new Promise<never>((_, reject) => {
@@ -3710,6 +3861,9 @@ export class AiBrowserEngine {
         if (pgSess && typeof pgSess.setCursorOverlay === "function") pgSess.setCursorOverlay(null);
         pg.unsubNet?.();
       }
+    }
+    for (const spaceId of [...this.popupWaiters.keys()]) {
+      this.rejectPopupWaiters(spaceId, "浏览器引擎已关闭");
     }
     this.spaces.clear();
     this.pageWriteLocks.clear();

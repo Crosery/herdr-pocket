@@ -41,6 +41,7 @@ import {
   openNativeBrowserSpaceTab,
   shellStore,
 } from "../shell/shellStore";
+import { BrowserTabIndexStrip } from "./BrowserTabIndexStrip";
 import {
   BrowserHistoryPopover,
   clearSharedBrowserHistory,
@@ -322,6 +323,7 @@ function inferSourceTag(entry: HubSpaceEntry): { label: string; title: string; i
 }
 
 interface SpacePreviewCardProps {
+  index: number;
   entry: HubSpaceEntry;
   closing: boolean;
   onOpen: (entry: HubSpaceEntry) => void;
@@ -330,7 +332,7 @@ interface SpacePreviewCardProps {
 }
 
 const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardProps) {
-  const { entry, closing, onOpen, onSplitOpen, onCloseSpace } = props;
+  const { index, entry, closing, onOpen, onSplitOpen, onCloseSpace } = props;
   const { space } = entry;
   const portalId = space.portalId || `ptl-aib-${space.id}`;
   // Subscribe only to this card's own screencast frame so live frames never re-render the Hub or sibling cards.
@@ -350,6 +352,8 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
 
   const handlePreviewImageLoad = useCallback(
     (e: React.SyntheticEvent<HTMLImageElement>) => {
+      // Live portal screencast frames stream up to 45fps: skip per-frame <canvas> getImageData churn (B-UI-04).
+      if (liveFrameSrc) return;
       const img = e.currentTarget;
       const nw = img.naturalWidth || img.width || 0;
       const nh = img.naturalHeight || img.height || 0;
@@ -392,7 +396,7 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
         // Ignore cross-origin / unavailable canvas contexts.
       }
     },
-    [space.id],
+    [liveFrameSrc, space.id],
   );
 
   const isHandoff = space.ownership === "agentHandoff";
@@ -466,6 +470,9 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
 
         <div className="bhub-card-foot">
           <div className="bhub-card-foot-left">
+            <span className="bhub-space-idx mono" title={`浏览器空间 #${index + 1}`}>
+              {index + 1}
+            </span>
             {isHandoff ? (
               <span className="bhub-state-pill is-handoff">需要你处理</span>
             ) : isWorking ? (
@@ -488,6 +495,17 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
       </button>
 
       <div className="bhub-card-actions">
+        {space.pages.length > 0 ? (
+          <BrowserTabIndexStrip
+            pages={space.pages}
+            maxVisible={6}
+            aiWorking={isWorking || isHandoff}
+            compact
+            className="bhub-card-page-strip"
+            ariaLabel={`${space.name} 标签页`}
+            onSelectPage={() => onOpen(entry)}
+          />
+        ) : null}
         <button
           type="button"
           className="bhub-quick-btn"
@@ -889,25 +907,35 @@ export function BrowserSpacesHub({
     }
   };
 
+  const creatingRef = useRef(false);
+  const historyNavigatingRef = useRef(false);
+
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (creatingRef.current || creating) return;
+    creatingRef.current = true;
     const label = createName.trim() || "新建浏览器空间";
     const url = normalizeUrlInput(createUrl, homePage || "about:blank");
 
     if (createEngineMode === "native" && canCreateNative) {
-      const created = createUserBrowserSpace(label, url);
-      setCreateOpen(false);
-      openNativeBrowserSpaceTab(created.id, url, created.name, {
-        webId: created.activeTabId,
-        spaceKey: selectedSpace,
-      });
-      closeBrowserHub();
-      toast(`已创建原生浏览器空间「${created.name}」`);
+      try {
+        const created = createUserBrowserSpace(label, url);
+        setCreateOpen(false);
+        openNativeBrowserSpaceTab(created.id, url, created.name, {
+          webId: created.activeTabId,
+          spaceKey: selectedSpace,
+        });
+        closeBrowserHub();
+        toast(`已创建原生浏览器空间「${created.name}」`);
+      } finally {
+        creatingRef.current = false;
+      }
       return;
     }
 
     const targetHost = effectiveCreateHostId;
     if (!targetHost || targetHost === "__local__") {
+      creatingRef.current = false;
       toast("请选择一台在线电脑", true);
       return;
     }
@@ -1015,6 +1043,7 @@ export function BrowserSpacesHub({
     } catch (err) {
       toast((err as Error)?.message || "创建浏览器空间失败", true);
     } finally {
+      creatingRef.current = false;
       setCreating(false);
     }
   };
@@ -1262,11 +1291,12 @@ export function BrowserSpacesHub({
         ) : null}
 
         <div className={gridClass}>
-          {filteredEntries.map((entry) => {
+          {filteredEntries.map((entry, idx) => {
             const entryKey = `${entry.engineKind ?? "ai"}:${entry.hostId}:${entry.space.id}`;
             return (
               <SpacePreviewCard
                 key={entryKey}
+                index={idx}
                 entry={entry}
                 closing={closingKey === `${entry.hostId}:${entry.space.id}`}
                 onOpen={handleOpenSpaceDefault}
@@ -1526,13 +1556,19 @@ export function BrowserSpacesHub({
         anchorPos={historyPos}
         historyState={historyState}
         onNavigate={(url) => {
+          if (historyNavigatingRef.current || !historyPos) return;
+          historyNavigatingRef.current = true;
           setHistoryPos(null);
-          const created = createUserBrowserSpace(shortHostFromUrl(url), url);
-          openNativeBrowserSpaceTab(created.id, url, created.name, {
-            webId: created.activeTabId,
-            spaceKey: selectedSpace,
-          });
-          closeBrowserHub();
+          try {
+            const created = createUserBrowserSpace(shortHostFromUrl(url), url);
+            openNativeBrowserSpaceTab(created.id, url, created.name, {
+              webId: created.activeTabId,
+              spaceKey: selectedSpace,
+            });
+            closeBrowserHub();
+          } finally {
+            historyNavigatingRef.current = false;
+          }
         }}
         onRemoveEntry={removeSharedBrowserHistory}
         onUndoRemove={undoRemoveSharedBrowserHistory}

@@ -189,10 +189,31 @@ export function resolveSessionTrackTransition(
   }
   const prevTrackKey = normalizeSessionKey(prevTrack.sessionKey);
   const prevOwnerKey = normalizeSessionKey(prevOwner.sessionKey);
+  const hadSession = prevTrackKey !== null || prevOwnerKey !== null;
   if (isOtherProgram(prevTrack.program, prog)) {
     const next = withProgram({ agentKey, sessionKey: incoming }, prog);
     // The same conversation carried over (a resumed program): nothing to clear.
     return { nextTrack: next, nextOwner: next, switched: incoming === null || incoming !== prevOwnerKey };
+  }
+  // Explicit `null` signals an explicitly cleared/ended/crashed session (distinct from transient `undefined`).
+  if (agentSessionKey === null) {
+    const next = withProgram({ agentKey, sessionKey: null }, prog ?? prevTrack.program);
+    return { nextTrack: next, nextOwner: next, switched: hadSession };
+  }
+  // Bare shell with no active session (including cold bare-shell transition or crashed-to-shell `exitedToShell`).
+  if (prog === "shell" && !incoming) {
+    const next = withProgram({ agentKey, sessionKey: null }, "shell");
+    return { nextTrack: next, nextOwner: next, switched: hadSession };
+  }
+  // Previously running agent PID (`pid:*`) vanished (`program === null`) and sessionKey is missing (crash/exit).
+  if (
+    !incoming &&
+    program === null &&
+    typeof prevTrack.program === "string" &&
+    prevTrack.program.startsWith("pid:")
+  ) {
+    const next: SessionOwner = { agentKey, sessionKey: null };
+    return { nextTrack: next, nextOwner: next, switched: hadSession };
   }
   const keepProg = prog ?? prevTrack.program;
   if (!incoming) {

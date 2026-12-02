@@ -265,13 +265,22 @@ export class PortalManager {
         const nextUrl = activePg?.url || "about:blank";
         const nextTitle = space.name || activePg?.title || "AI 浏览器";
         const nextNet = space.networkCount ?? 0;
+        const nextAgentKey = agentKey?.trim() || undefined;
+        const nextPages: NonNullable<PortalItem["aiBrowserPages"]> = space.pages.map((p) => ({
+          label: p.label,
+          title: p.title || p.url || "新标签页",
+          url: p.url || "about:blank",
+          active: Boolean(p.active),
+        }));
+        const pagesSig = (pages?: PortalItem["aiBrowserPages"]): string =>
+          (pages ?? []).map((p) => `${p.label}\0${p.title}\0${p.url}\0${p.active ? "1" : "0"}`).join("\n");
 
         const existing = this.items.get(portalId);
         if (!existing) {
           const item: PortalItem = {
             id: portalId,
             hostId: this.deps.hostId(),
-            ...(agentKey ? { agentKey } : {}),
+            ...(nextAgentKey ? { agentKey: nextAgentKey } : {}),
             kind: "browser",
             title: nextTitle,
             subtitle,
@@ -285,6 +294,7 @@ export class PortalManager {
             ...(space.statusText ? { aiBrowserStatusText: space.statusText } : {}),
             aiBrowserNetworkCount: nextNet,
             ...(space.cursor ? { aiBrowserCursor: space.cursor } : {}),
+            aiBrowserPages: nextPages,
           };
           this.items.set(portalId, item);
           this.pruneItems();
@@ -296,8 +306,12 @@ export class PortalManager {
 
         const prevSession = this.aiBrowserSessionByPortal.get(portalId) ?? null;
         const sessionChanged = prevSession !== session;
+        const agentKeyChanged = Boolean(nextAgentKey && existing.agentKey !== nextAgentKey);
+        const pagesChanged = pagesSig(existing.aiBrowserPages) !== pagesSig(nextPages);
         const structuralChanged =
           sessionChanged ||
+          agentKeyChanged ||
+          pagesChanged ||
           existing.title !== nextTitle ||
           existing.url !== nextUrl ||
           existing.aiBrowserPageLabel !== space.activePage ||
@@ -317,12 +331,13 @@ export class PortalManager {
         existing.title = nextTitle;
         existing.subtitle = subtitle;
         existing.url = nextUrl;
-        if (agentKey && !existing.agentKey) existing.agentKey = agentKey;
+        if (nextAgentKey) existing.agentKey = nextAgentKey;
         existing.aiBrowserPageLabel = space.activePage;
         existing.aiBrowserOwnership = space.ownership;
         existing.aiBrowserStatusText = space.statusText;
         existing.aiBrowserNetworkCount = nextNet;
         existing.aiBrowserCursor = space.cursor;
+        existing.aiBrowserPages = nextPages;
         existing.updatedAt = Date.now();
 
         if (sessionChanged) {
@@ -587,6 +602,11 @@ export class PortalManager {
       if (!oldest) break;
       const item = this.items.get(oldest)!;
       this.items.delete(oldest);
+      this.aiBrowserSessionByPortal.delete(oldest);
+      this.aiBrowserNetEmitAt.delete(oldest);
+      this.autoWindowMeta.delete(oldest);
+      this.inputMoveInFlight.delete(oldest);
+      this.inputMoveQueued.delete(oldest);
       this.browser.close(oldest);
       this.deps.onPortalEvent({ kind: "portal_event", action: "closed", item, at: Date.now() });
     }

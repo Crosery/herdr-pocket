@@ -29,13 +29,13 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
-pub const CEF_ENGINE_VERSION: &str = "0.1.0";
+pub const CEF_ENGINE_VERSION: &str = "0.1.1";
 /// File in the install directory naming the engine version that was downloaded there.
 const ENGINE_VERSION_MARKER: &str = ".engine-version";
 /// Installs made before the marker existed are cef-v0.1.0, the first published engine.
@@ -44,11 +44,127 @@ pub const CEF_BRIDGE_FILENAME: &str = "cef-bridge.json";
 pub const EVENT_CEF_PROGRESS: &str = "cef://progress";
 const CEF_SHM_MAGIC: u32 = 0x4850_4346; // "HPCF"
 const CEF_SHM_HEADER_BYTES: usize = 64;
-const MAX_ARCHIVE_BYTES: u64 = 380 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+const BASE_SPAWN_BACKOFF_MS: u64 = 1_500;
+const MAX_SPAWN_BACKOFF_MS: u64 = 60_000;
 
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 static INSTALL_EPOCH: AtomicU64 = AtomicU64::new(0);
 static SPAWNED_PID: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Debug, Default)]
+struct SpawnBackoffState {
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+    last_error: Option<String>,
+}
+
+impl SpawnBackoffState {
+    fn check_cooldown(&self, now: Instant) -> Result<(), String> {
+        if let Some(until) = self.cooldown_until {
+            if now < until {
+                let remain_secs = until
+                    .saturating_duration_since(now)
+                    .as_secs_f32()
+                    .ceil()
+                    .max(1.0) as u64;
+                let detail = self
+                    .last_error
+                    .as_deref()
+                    .unwrap_or("CEF 158 内核连续启动失败");
+                return Err(format!(
+                    "CEF 158 内核处于故障退避冷却期（剩余 {remain_secs} 秒）：{detail}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn record_failure(&mut self, now: Instant, reason: String) -> Duration {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let exp = self.consecutive_failures.saturating_sub(1).min(6);
+        let factor = 1u64.checked_shl(exp).unwrap_or(u64::MAX);
+        let delay_ms = BASE_SPAWN_BACKOFF_MS
+            .saturating_mul(factor)
+            .min(MAX_SPAWN_BACKOFF_MS);
+        let delay = Duration::from_millis(delay_ms);
+        self.cooldown_until = Some(now + delay);
+        self.last_error = Some(reason);
+        delay
+    }
+
+    fn reset_backoff(&mut self) {
+        self.consecutive_failures = 0;
+        self.cooldown_until = None;
+        self.last_error = None;
+    }
+}
+
+fn spawn_backoff_slot() -> &'static Mutex<SpawnBackoffState> {
+    static SLOT: OnceLock<Mutex<SpawnBackoffState>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(SpawnBackoffState::default()))
+}
+
+fn check_spawn_backoff() -> Result<(), String> {
+    let guard = spawn_backoff_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.check_cooldown(Instant::now())
+}
+
+fn record_spawn_failure(reason: String) {
+    let mut guard = spawn_backoff_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let delay = guard.record_failure(Instant::now(), reason.clone());
+    logging::warn(
+        "cef",
+        "CEF engine startup failed; entering crash-loop backoff",
+        json!({
+            "consecutiveFailures": guard.consecutive_failures,
+            "cooldownMs": delay.as_millis() as u64,
+            "reason": reason,
+        }),
+    );
+}
+
+fn reset_spawn_backoff() {
+    let mut guard = spawn_backoff_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.reset_backoff();
+}
+
+fn spawned_child_slot() -> &'static Mutex<Option<Child>> {
+    static SLOT: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn store_spawned_child(child: Child) {
+    if let Ok(mut guard) = spawned_child_slot().lock() {
+        if let Some(mut prev) = guard.take() {
+            let _ = prev.try_wait();
+        }
+        *guard = Some(child);
+    }
+}
+
+fn reap_spawned_child_if_pid(pid: u32) -> Option<bool> {
+    let mut guard = spawned_child_slot().lock().ok()?;
+    let matches = guard.as_ref().is_some_and(|c| c.id() == pid);
+    if !matches {
+        return None;
+    }
+    let exited = guard
+        .as_mut()
+        .is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))));
+    if exited {
+        *guard = None;
+        Some(false)
+    } else {
+        Some(true)
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 struct InstallProgressState {
@@ -130,7 +246,6 @@ struct CefBridgeFile {
     cef_version: Option<String>,
     #[allow(dead_code)]
     chromium_version: Option<String>,
-    #[allow(dead_code)]
     pid: Option<u32>,
     control_port: u16,
     #[allow(dead_code)]
@@ -307,10 +422,50 @@ fn version_older(a: &str, b: &str) -> bool {
     false
 }
 
-/// The downloaded engine is older than this build needs (dev engines are never flagged).
-fn installed_engine_outdated() -> bool {
-    installed_engine_version(&install_root_dir())
-        .is_some_and(|v| version_older(&v, CEF_ENGINE_VERSION))
+/// True when either the live running engine or the downloaded engine on disk is older than `required_version`.
+fn status_needs_update(
+    running_version: Option<&str>,
+    downloaded_version: Option<&str>,
+    required_version: &str,
+) -> bool {
+    let live_outdated = running_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|v| version_older(v, required_version));
+    let disk_outdated = downloaded_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|v| version_older(v, required_version));
+    live_outdated || disk_outdated
+}
+
+/// True when the currently installed (and, if running, live) engine already satisfies `target_version`.
+fn installed_engine_satisfies_version(
+    discovered_source: Option<&str>,
+    downloaded_version: Option<&str>,
+    running_version: Option<&str>,
+    target_version: &str,
+    explicit_version: bool,
+) -> bool {
+    let Some(src) = discovered_source else {
+        return false;
+    };
+    let live_ok = match running_version.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(live) if explicit_version => live == target_version,
+        Some(live) => !version_older(live, target_version),
+        None => true,
+    };
+    if !live_ok {
+        return false;
+    }
+    if src != "installed" {
+        return !explicit_version;
+    }
+    match downloaded_version.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) if explicit_version => v == target_version,
+        Some(v) => !version_older(v, target_version),
+        None => false,
+    }
 }
 
 fn bridge_file_path() -> Option<PathBuf> {
@@ -474,9 +629,6 @@ async fn current_status_inner() -> CefRuntimeInstallStatus {
     let downloaded_version = (source == "installed")
         .then(|| installed_engine_version(&install_root_dir()))
         .flatten();
-    let needs_update = downloaded_version
-        .as_deref()
-        .is_some_and(|v| version_older(v, CEF_ENGINE_VERSION));
 
     CefRuntimeInstallStatus {
         installed,
@@ -509,13 +661,14 @@ async fn current_status_inner() -> CefRuntimeInstallStatus {
         error: progress.error,
         native_surface_supported: cfg!(target_os = "macos"),
         required_engine_version: CEF_ENGINE_VERSION,
-        needs_update,
+        needs_update: status_needs_update(health.as_ref().map(|h| h.version.as_str()), downloaded_version.as_deref(), CEF_ENGINE_VERSION),
     }
 }
 
 async fn ensure_running_bridge() -> Result<CefBridgeFile, String> {
     if let Some(b) = read_bridge_cached() {
         if fetch_health(&b).await.is_some() {
+            reset_spawn_backoff();
             return Ok(b);
         }
         invalidate_bridge_cache();
@@ -525,12 +678,16 @@ async fn ensure_running_bridge() -> Result<CefBridgeFile, String> {
     let _guard = start_lock().lock().await;
     if let Some(b) = read_bridge() {
         if fetch_health(&b).await.is_some() {
+            reset_spawn_backoff();
             if let Ok(mut g) = cached_bridge_slot().lock() {
                 *g = Some((Instant::now(), b.clone()));
             }
             return Ok(b);
         }
     }
+
+    // Enforce exponential crash-loop backoff before spawning a new CEF process.
+    check_spawn_backoff()?;
 
     let (bin, src) = discover_binary()
         .ok_or_else(|| "CEF 158 浏览器内核尚未安装，请先在插件市场下载内核".to_string())?;
@@ -571,9 +728,14 @@ async fn ensure_running_bridge() -> Result<CefBridgeFile, String> {
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
     }
 
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("启动 CEF 158 内核失败：{e}"))?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!("启动 CEF 158 内核失败：{e}");
+            record_spawn_failure(msg.clone());
+            return Err(msg);
+        }
+    };
     let pid = child.id();
     SPAWNED_PID.store(pid, Ordering::SeqCst);
     logging::info(
@@ -587,14 +749,24 @@ async fn ensure_running_bridge() -> Result<CefBridgeFile, String> {
         tokio::time::sleep(Duration::from_millis(160)).await;
         if let Some(b) = read_bridge() {
             if fetch_health(&b).await.is_some() {
+                store_spawned_child(child);
+                reset_spawn_backoff();
                 if let Ok(mut g) = cached_bridge_slot().lock() {
                     *g = Some((Instant::now(), b.clone()));
                 }
                 return Ok(b);
             }
         }
+        if let Ok(Some(status)) = child.try_wait() {
+            let _ = SPAWNED_PID.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
+            let msg = format!("CEF 158 内核启动后立即退出（{status}），请检查 cef-engine.log");
+            record_spawn_failure(msg.clone());
+            return Err(msg);
+        }
     }
-    // Terminate timed-out child process so it does not stay behind as an orphan.
+    // Terminate and reap timed-out child process so it does not stay behind as an orphan.
+    let _ = child.kill();
+    let _ = child.wait();
     if SPAWNED_PID
         .compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
@@ -604,7 +776,9 @@ async fn ensure_running_bridge() -> Result<CefBridgeFile, String> {
             let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
         }
     }
-    Err("CEF 158 内核启动超时（15 秒内未就绪），请检查 cef-engine.log".into())
+    let msg = "CEF 158 内核启动超时（15 秒内未就绪），请检查 cef-engine.log".to_string();
+    record_spawn_failure(msg.clone());
+    Err(msg)
 }
 
 // ---------------------------------------------------------------------------
@@ -1197,6 +1371,9 @@ mod mac_surface {
     }
 
     async fn post_input(client: &reqwest::Client, tab_id: &str, payload: &Value) {
+        let Ok(tab_id) = super::validate_cef_tab_id(tab_id) else {
+            return;
+        };
         let Some(bridge) = read_bridge_cached() else {
             return;
         };
@@ -2153,6 +2330,10 @@ mod mac_surface {
     }
 
     async fn handle_ui_change(app: &AppHandle, tab_id: String, visible: bool) {
+        let Ok(clean_id) = super::validate_cef_tab_id(&tab_id) else {
+            return;
+        };
+        let tab_id = clean_id.to_string();
         // Claim only what the person can see; unclaimed prompts are cancelled by the engine.
         let claim = if visible { "?claim=1" } else { "" };
         let Ok(state) = control_request("GET", &format!("/v1/tabs/{tab_id}/ui{claim}"), None).await
@@ -2490,11 +2671,14 @@ mod mac_surface {
         let _ = rx.await;
 
         // Notify CEF `was_hidden` so hidden background tabs suspend rendering & timers.
-        if let Some(bridge) = read_bridge_cached() {
+        if let (Ok(clean_id), Some(bridge)) = (
+            super::validate_cef_tab_id(&tab_id),
+            read_bridge_cached(),
+        ) {
             if let Ok(client) = super::loopback_client() {
                 let _ = client
                     .post(format!(
-                        "http://127.0.0.1:{}/v1/tabs/{tab_id}/visibility",
+                        "http://127.0.0.1:{}/v1/tabs/{clean_id}/visibility",
                         bridge.control_port
                     ))
                     .bearer_auth(&bridge.token)
@@ -2627,34 +2811,182 @@ pub async fn cef_engine_start() -> Result<CefRuntimeInstallStatus, String> {
     Ok(current_status_inner().await)
 }
 
+fn collect_stop_pids(spawned_pid: u32, bridge_pid: Option<u32>) -> Vec<u32> {
+    let self_pid = std::process::id();
+    let mut pids = Vec::with_capacity(2);
+    for candidate in [Some(spawned_pid), bridge_pid].into_iter().flatten() {
+        if candidate > 1 && candidate != self_pid && !pids.contains(&candidate) {
+            pids.push(candidate);
+        }
+    }
+    pids
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    if let Some(alive) = reap_spawned_child_if_pid(pid) {
+        return alive;
+    }
+    #[cfg(unix)]
+    {
+        unsafe {
+            if libc::kill(pid as libc::pid_t, 0) == 0 {
+                return true;
+            }
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+fn terminate_pid(pid: u32, force: bool) {
+    if pid <= 1 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+        unsafe {
+            let _ = libc::kill(pid as libc::pid_t, sig);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("taskkill");
+        if force {
+            cmd.arg("/F");
+        }
+        let _ = cmd.args(["/PID", &pid.to_string()]).status();
+    }
+}
+
+fn remove_stale_bridge_file(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
+/// Atomically swaps `stage_dir` into `root` by moving any existing `root` to a
+/// sibling backup directory first and rolling it back if the rename fails.
+fn swap_install_dir_atomic(stage_dir: &Path, root: &Path) -> Result<(), String> {
+    if !stage_dir.exists() {
+        return Err("待安装的 CEF 临时目录不存在".into());
+    }
+    if let Some(parent) = root.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建 CEF 安装父目录失败：{e}"))?;
+    }
+    let backup_dir = root.with_file_name(format!(
+        "{}.backup-{}",
+        root.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cef-browser"),
+        std::process::id()
+    ));
+    if backup_dir.exists() {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+
+    let had_existing = root.exists();
+    if had_existing {
+        fs::rename(root, &backup_dir).map_err(|e| format!("备份现有 CEF 目录失败：{e}"))?;
+    }
+
+    if let Err(err) = fs::rename(stage_dir, root) {
+        if had_existing {
+            let _ = fs::rename(&backup_dir, root);
+        }
+        return Err(format!("安装 CEF 目录失败：{err}"));
+    }
+
+    if had_existing {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn cef_engine_stop(app: AppHandle) -> Result<CefRuntimeInstallStatus, String> {
     mac_surface::detach_all_sync(&app);
     invalidate_bridge_cache();
-    if let Some(bridge) = read_bridge() {
+
+    let bridge = read_bridge();
+    let bridge_pid = bridge.as_ref().and_then(|b| b.pid);
+    let spawned_pid = SPAWNED_PID.swap(0, Ordering::SeqCst);
+    let stop_pids = collect_stop_pids(spawned_pid, bridge_pid);
+
+    if let Some(ref b) = bridge {
         if let Ok(client) = loopback_client() {
             let _ = client
                 .post(format!(
                     "http://127.0.0.1:{}/v1/shutdown",
-                    bridge.control_port
+                    b.control_port
                 ))
-                .bearer_auth(&bridge.token)
+                .bearer_auth(&b.token)
                 .json(&json!({}))
                 .timeout(Duration::from_secs(3))
                 .send()
                 .await;
         }
-        tokio::time::sleep(Duration::from_millis(400)).await;
     }
-    let pid = SPAWNED_PID.swap(0, Ordering::SeqCst);
-    #[cfg(unix)]
-    if pid > 1 {
-        unsafe {
-            if libc::kill(pid as libc::pid_t, 0) == 0 {
-                let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+
+    // Actively wait for graceful exit instead of sleeping a fixed duration.
+    let graceful_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < graceful_deadline {
+        let any_pid_alive = stop_pids.iter().any(|&p| is_pid_alive(p));
+        let health_alive = if stop_pids.is_empty() {
+            match bridge.as_ref() {
+                Some(b) => fetch_health(b).await.is_some(),
+                None => false,
             }
+        } else {
+            false
+        };
+        if !any_pid_alive && !health_alive {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Escalate to SIGTERM -> SIGKILL for any surviving spawned or inherited bridge PID.
+    let mut survivors: Vec<u32> = stop_pids
+        .iter()
+        .copied()
+        .filter(|&p| is_pid_alive(p))
+        .collect();
+    if !survivors.is_empty() {
+        for &pid in &survivors {
+            terminate_pid(pid, false);
+        }
+        let term_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < term_deadline {
+            survivors.retain(|&p| is_pid_alive(p));
+            if survivors.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
+    if !survivors.is_empty() {
+        for &pid in &survivors {
+            terminate_pid(pid, true);
+        }
+        let kill_deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < kill_deadline {
+            survivors.retain(|&p| is_pid_alive(p));
+            if survivors.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    if let Some(path) = bridge_file_path() {
+        remove_stale_bridge_file(&path);
+    }
+    invalidate_bridge_cache();
     Ok(current_status_inner().await)
 }
 
@@ -2664,21 +2996,42 @@ pub async fn cef_engine_install(
     version: Option<String>,
     force: Option<bool>,
 ) -> Result<CefRuntimeInstallStatus, String> {
-    if force != Some(true) && discover_binary().is_some() && !installed_engine_outdated() {
-        let _ = ensure_running_bridge().await;
-        return Ok(current_status_inner().await);
-    }
-    if INSTALLING.swap(true, Ordering::SeqCst) {
-        return Err("CEF 158 内核正在下载中".into());
-    }
-    let _guard = InstallGuard;
-    let epoch = INSTALL_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+    let explicit_version = version
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
     let ver = version
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(CEF_ENGINE_VERSION)
         .to_string();
+
+    if force != Some(true) {
+        let discovered_src = discover_binary().map(|(_, src)| src);
+        let downloaded_ver = (discovered_src == Some("installed"))
+            .then(|| installed_engine_version(&install_root_dir()))
+            .flatten();
+        let running_ver = match read_bridge() {
+            Some(b) => fetch_health(&b).await.map(|h| h.version),
+            None => None,
+        };
+        if installed_engine_satisfies_version(
+            discovered_src,
+            downloaded_ver.as_deref(),
+            running_ver.as_deref(),
+            &ver,
+            explicit_version,
+        ) {
+            let _ = ensure_running_bridge().await;
+            return Ok(current_status_inner().await);
+        }
+    }
+    if INSTALLING.swap(true, Ordering::SeqCst) {
+        return Err("CEF 158 内核正在下载中".into());
+    }
+    let _guard = InstallGuard;
+    let epoch = INSTALL_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
     let tag = format!("cef-v{ver}");
     let (platform, ext) = platform_asset_suffix()?;
     let asset_name = format!("herdr-pocket-cef-{ver}-{platform}.{ext}");
@@ -2732,20 +3085,20 @@ pub async fn cef_engine_install(
         return Err(e);
     }
 
+    // Write the version marker inside the staged directory before atomic swap.
+    let _ = fs::write(stage_dir.join(ENGINE_VERSION_MARKER), &ver);
+
     // Stop any running CEF engine cleanly before replacing the install directory.
     let _ = cef_engine_stop(app.clone()).await;
 
-    if let Some(parent) = root.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::remove_dir_all(&root);
-    fs::rename(&stage_dir, &root).map_err(|e| {
-        let msg = format!("安装 CEF 目录失败：{e}");
+    if let Err(msg) = swap_install_dir_atomic(&stage_dir, &root) {
         emit_progress(&app, false, 0.0, None, Some(&msg));
-        msg
-    })?;
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(msg);
+    }
     let _ = fs::remove_dir_all(&tmp_dir);
     let _ = fs::write(root.join(ENGINE_VERSION_MARKER), &ver);
+    reset_spawn_backoff();
 
     emit_progress(&app, true, 0.96, Some("启动 CEF 158 内核"), None);
     if let Err(e) = ensure_running_bridge().await {
@@ -2768,6 +3121,7 @@ pub async fn cef_engine_uninstall(
     clear_profile: Option<bool>,
 ) -> Result<CefRuntimeInstallStatus, String> {
     let _ = cef_engine_stop(app).await;
+    reset_spawn_backoff();
     let root = install_root_dir();
     if root.exists() {
         fs::remove_dir_all(&root).map_err(|e| format!("卸载 CEF 内核目录失败：{e}"))?;
@@ -2805,6 +3159,7 @@ pub async fn cef_tab_navigate(
     tab_id: String,
     op: CefNavigateTabRequest,
 ) -> Result<CefTabSummary, String> {
+    let tab_id = validate_cef_tab_id(&tab_id)?;
     #[derive(Deserialize)]
     struct Reply {
         tab: CefTabSummary,
@@ -2821,6 +3176,7 @@ pub async fn cef_tab_resize(
     height: u32,
     dpr: Option<f32>,
 ) -> Result<CefTabSummary, String> {
+    let tab_id = validate_cef_tab_id(&tab_id)?;
     #[derive(Deserialize)]
     struct Reply {
         tab: CefTabSummary,
@@ -2836,12 +3192,14 @@ pub async fn cef_tab_resize(
 
 #[tauri::command]
 pub async fn cef_tab_input(tab_id: String, event: Value) -> Result<(), String> {
+    let tab_id = validate_cef_tab_id(&tab_id)?;
     let _: Value = cef_post_json(&format!("/v1/tabs/{tab_id}/input"), &event).await?;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn cef_tab_popout(tab_id: String) -> Result<CefTabSummary, String> {
+    let tab_id = validate_cef_tab_id(&tab_id)?;
     #[derive(Deserialize)]
     struct Reply {
         tab: CefTabSummary,
@@ -2852,7 +3210,8 @@ pub async fn cef_tab_popout(tab_id: String) -> Result<CefTabSummary, String> {
 
 #[tauri::command]
 pub async fn cef_tab_close(app: AppHandle, tab_id: String) -> Result<(), String> {
-    let _ = mac_surface::detach(&app, tab_id.clone()).await;
+    let tab_id = validate_cef_tab_id(&tab_id)?;
+    let _ = mac_surface::detach(&app, tab_id.to_string()).await;
     let _: Value = cef_post_json(&format!("/v1/tabs/{tab_id}/close"), &json!({})).await?;
     Ok(())
 }
@@ -2860,6 +3219,7 @@ pub async fn cef_tab_close(app: AppHandle, tab_id: String) -> Result<(), String>
 /// The tab's page UI state: cursor, IME caret, the prompt waiting for the person, downloads.
 #[tauri::command]
 pub async fn cef_tab_ui(tab_id: String, claim: Option<bool>) -> Result<Value, String> {
+    let tab_id = validate_cef_tab_id(&tab_id)?;
     let query = if claim.unwrap_or(false) {
         "?claim=1"
     } else {
@@ -2871,6 +3231,7 @@ pub async fn cef_tab_ui(tab_id: String, claim: Option<bool>) -> Result<Value, St
 /// Answers the tab's open prompt (`{ id, cancel | commandId | paths | accept, text }`).
 #[tauri::command]
 pub async fn cef_tab_ui_resolve(tab_id: String, body: Value) -> Result<(), String> {
+    let tab_id = validate_cef_tab_id(&tab_id)?;
     let _: Value = cef_post_json(&format!("/v1/tabs/{tab_id}/ui/resolve"), &body).await?;
     Ok(())
 }
@@ -2878,6 +3239,7 @@ pub async fn cef_tab_ui_resolve(tab_id: String, body: Value) -> Result<(), Strin
 /// Opens Chromium DevTools for the tab in its own window.
 #[tauri::command]
 pub async fn cef_tab_devtools(tab_id: String) -> Result<(), String> {
+    let tab_id = validate_cef_tab_id(&tab_id)?;
     let _: Value = cef_post_json(&format!("/v1/tabs/{tab_id}/devtools"), &json!({})).await?;
     Ok(())
 }
@@ -2902,6 +3264,9 @@ fn validate_cef_tab_id(raw: &str) -> Result<&str, String> {
         || trimmed.contains('?')
         || trimmed.contains('#')
         || trimmed.contains("..")
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'%')
     {
         return Err("CEF 标签页编号无效".into());
     }
@@ -2964,6 +3329,7 @@ pub async fn cef_tab_set_zoom(
 
 #[tauri::command]
 pub async fn cef_tab_frame_png(tab_id: String) -> Result<String, String> {
+    let tab_id = validate_cef_tab_id(&tab_id)?;
     let bridge = ensure_running_bridge().await?;
     let client = loopback_client()?;
     let resp = client
@@ -2989,6 +3355,7 @@ pub async fn cef_surface_attach(
     shm_path: String,
     rect: browser::Rect,
 ) -> Result<bool, String> {
+    let tab_id = validate_cef_tab_id(&tab_id)?.to_string();
     mac_surface::attach(&app, tab_id, shm_path, rect).await
 }
 
@@ -2998,6 +3365,7 @@ pub async fn cef_surface_set_bounds(
     tab_id: String,
     rect: browser::Rect,
 ) -> Result<(), String> {
+    let tab_id = validate_cef_tab_id(&tab_id)?.to_string();
     mac_surface::set_bounds(&app, tab_id, rect).await
 }
 
@@ -3007,11 +3375,13 @@ pub async fn cef_surface_set_visible(
     tab_id: String,
     visible: bool,
 ) -> Result<(), String> {
+    let tab_id = validate_cef_tab_id(&tab_id)?.to_string();
     mac_surface::set_visible(&app, tab_id, visible).await
 }
 
 #[tauri::command]
 pub async fn cef_surface_detach(app: AppHandle, tab_id: String) -> Result<(), String> {
+    let tab_id = validate_cef_tab_id(&tab_id)?.to_string();
     mac_surface::detach(&app, tab_id).await
 }
 
@@ -3290,5 +3660,200 @@ mod tests {
         assert!(validate_cef_tab_id("../escape").is_err());
         assert!(validate_cef_tab_id("a/b").is_err());
         assert!(validate_cef_tab_id("a?q=1").is_err());
+        assert!(validate_cef_tab_id("a#frag").is_err());
+        assert!(validate_cef_tab_id("a%2fb").is_err());
+        assert!(validate_cef_tab_id("a b").is_err());
+        assert!(validate_cef_tab_id("a\r\nb").is_err());
+    }
+
+    #[test]
+    fn status_needs_update_checks_live_health_version_and_disk_version() {
+        // Stale live running health.version forces needs_update = true even when disk marker is current.
+        assert!(status_needs_update(
+            Some("0.1.0"),
+            Some(CEF_ENGINE_VERSION),
+            CEF_ENGINE_VERSION
+        ));
+        // Unmarked / older disk version forces needs_update = true when engine is stopped.
+        assert!(status_needs_update(
+            None,
+            Some(UNMARKED_ENGINE_VERSION),
+            CEF_ENGINE_VERSION
+        ));
+        // Both disk and live engine match required version -> no update needed.
+        assert!(!status_needs_update(
+            Some(CEF_ENGINE_VERSION),
+            Some(CEF_ENGINE_VERSION),
+            CEF_ENGINE_VERSION
+        ));
+        // Blank live version falls back to disk version without false positive.
+        assert!(!status_needs_update(
+            Some("   "),
+            Some(CEF_ENGINE_VERSION),
+            CEF_ENGINE_VERSION
+        ));
+        // Dev binary (downloaded_version = None) running an older engine still flags needs_update.
+        assert!(status_needs_update(Some("0.1.0"), None, CEF_ENGINE_VERSION));
+        assert!(!status_needs_update(None, None, CEF_ENGINE_VERSION));
+    }
+
+    #[test]
+    fn installed_engine_satisfies_version_honors_explicit_and_live_versions() {
+        // Default target 0.1.1: installed 0.1.1 + stopped -> satisfied.
+        assert!(installed_engine_satisfies_version(
+            Some("installed"),
+            Some("0.1.1"),
+            None,
+            "0.1.1",
+            false
+        ));
+        // Disk is 0.1.1 but live running process is stale 0.1.0 -> NOT satisfied.
+        assert!(!installed_engine_satisfies_version(
+            Some("installed"),
+            Some("0.1.1"),
+            Some("0.1.0"),
+            "0.1.1",
+            false
+        ));
+        // Explicit version request for 0.1.2 when 0.1.1 is installed -> NOT satisfied.
+        assert!(!installed_engine_satisfies_version(
+            Some("installed"),
+            Some("0.1.1"),
+            Some("0.1.1"),
+            "0.1.2",
+            true
+        ));
+        // Explicit version request matching installed & running -> satisfied.
+        assert!(installed_engine_satisfies_version(
+            Some("installed"),
+            Some("0.1.1"),
+            Some("0.1.1"),
+            "0.1.1",
+            true
+        ));
+        // Dev binary does not satisfy an explicit version download request.
+        assert!(!installed_engine_satisfies_version(
+            Some("dev"),
+            None,
+            None,
+            "0.1.1",
+            true
+        ));
+    }
+
+    #[test]
+    fn collect_stop_pids_targets_inherited_bridge_pid_and_removes_stale_bridge_file() {
+        let self_pid = std::process::id();
+        // Inherited engine surviving desktop restart: SPAWNED_PID is 0, bridge.pid is populated.
+        assert_eq!(collect_stop_pids(0, Some(42424)), vec![42424]);
+        // Deduplicates when spawned_pid == bridge.pid and filters invalid/self PIDs.
+        assert_eq!(collect_stop_pids(55555, Some(55555)), vec![55555]);
+        assert_eq!(collect_stop_pids(11111, Some(22222)), vec![11111, 22222]);
+        assert_eq!(collect_stop_pids(0, Some(1)), Vec::<u32>::new());
+        assert_eq!(collect_stop_pids(self_pid, Some(self_pid)), Vec::<u32>::new());
+
+        let dir = std::env::temp_dir().join(format!("hp-cef-bridge-stop-{}", self_pid));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bridge_file = dir.join(CEF_BRIDGE_FILENAME);
+        fs::write(&bridge_file, r#"{"pid":42424,"controlPort":9999,"token":"abc"}"#).unwrap();
+        assert!(bridge_file.exists());
+        remove_stale_bridge_file(&bridge_file);
+        assert!(
+            !bridge_file.exists(),
+            "stale cef-bridge.json must be removed on stop"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_swap_install_dir_replaces_and_rolls_back_on_failure() {
+        let base = std::env::temp_dir().join(format!("hp-cef-swap-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("cef-browser");
+        let stage = base.join("stage");
+
+        // 1. Atomic upgrade replaces existing install and cleans up backup directory.
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(ENGINE_VERSION_MARKER), "0.1.0").unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(stage.join(ENGINE_VERSION_MARKER), "0.1.1").unwrap();
+
+        swap_install_dir_atomic(&stage, &root).expect("atomic swap should succeed");
+        assert_eq!(
+            fs::read_to_string(root.join(ENGINE_VERSION_MARKER)).unwrap(),
+            "0.1.1"
+        );
+        assert!(!stage.exists());
+        let backup = root.with_file_name(format!("cef-browser.backup-{}", std::process::id()));
+        assert!(!backup.exists(), "backup directory should be cleaned after swap");
+
+        // 2. Rollback preserves working install when swap fails (e.g. stage directory removed/unrenameable).
+        let missing_stage = base.join("missing-stage");
+        assert!(swap_install_dir_atomic(&missing_stage, &root).is_err());
+        assert_eq!(
+            fs::read_to_string(root.join(ENGINE_VERSION_MARKER)).unwrap(),
+            "0.1.1",
+            "existing install must remain intact when stage is missing"
+        );
+
+        // Simulate rename failure after backup by staging a non-existent path inside a file-blocked swap:
+        // Replace stage with a directory, make root exist, and verify rollback when destination parent is read-only or stage is missing.
+        // Here we directly verify rollback when `stage_dir == backup_dir` (moves root -> backup, then fails renaming backup? No, test with a broken symlink target or missing subpath).
+        // Better: create a file as `stage_dir` inside a non-empty root? On POSIX rename(file, non-empty-dir) fails, and after moving root -> backup_dir, rename(dir_with_same_path_as_root_parent) fails with EINVAL!
+        let rollback_stage = base.clone(); // Renaming ancestor directory `base` into child `base/cef-browser` always fails with EINVAL!
+        let err = swap_install_dir_atomic(&rollback_stage, &root).unwrap_err();
+        assert!(err.contains("安装 CEF 目录失败"), "unexpected err: {err}");
+        assert!(
+            root.exists(),
+            "working install directory must be rolled back after rename failure"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(ENGINE_VERSION_MARKER)).unwrap(),
+            "0.1.1",
+            "rolled-back install must retain prior files"
+        );
+        assert!(!backup.exists(), "backup directory must be moved back to root");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn spawn_crash_loop_backoff_escalates_enforces_cooldown_and_resets() {
+        let mut backoff = SpawnBackoffState::default();
+        let t0 = Instant::now();
+        assert!(backoff.check_cooldown(t0).is_ok());
+
+        // Consecutive failures escalate exponentially (1.5s, 3s, 6s, 12s, 24s, 48s, 60s cap).
+        let d1 = backoff.record_failure(t0, "exit 1".into());
+        assert_eq!(d1, Duration::from_millis(1_500));
+        assert!(
+            backoff.check_cooldown(t0 + Duration::from_millis(500)).is_err(),
+            "must reject spawn attempts while inside active cooldown"
+        );
+        assert!(
+            backoff.check_cooldown(t0 + Duration::from_millis(1_500)).is_ok(),
+            "must allow retry once cooldown expires"
+        );
+
+        let d2 = backoff.record_failure(t0, "exit 1".into());
+        let d3 = backoff.record_failure(t0, "exit 1".into());
+        assert_eq!(d2, Duration::from_millis(3_000));
+        assert_eq!(d3, Duration::from_millis(6_000));
+
+        let mut last = d3;
+        for _ in 0..8 {
+            last = backoff.record_failure(t0, "crash loop".into());
+        }
+        assert_eq!(
+            last,
+            Duration::from_millis(MAX_SPAWN_BACKOFF_MS),
+            "backoff must cap at MAX_SPAWN_BACKOFF_MS"
+        );
+
+        // Healthy start resets failure count and clears cooldown immediately.
+        backoff.reset_backoff();
+        assert_eq!(backoff.consecutive_failures, 0);
+        assert!(backoff.check_cooldown(t0).is_ok());
     }
 }

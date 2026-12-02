@@ -1,0 +1,210 @@
+/**
+ * Pure TypeScript helpers for Browser Tab Index Badges (`1..6` + `+N` overflow)
+ * and deduplicated desktop topbar browser space/page counts.
+ *
+ * Zero React or DOM globals required at import time so Node unit and fuzz
+ * tests can import this module directly.
+ */
+
+export interface BrowserTabBadgeInput {
+  label?: string;
+  title?: string;
+  url?: string;
+  active?: boolean;
+}
+
+export interface BrowserTabBadgeItem {
+  index: number;
+  label: string;
+  title: string;
+  url: string;
+  active: boolean;
+}
+
+export interface BrowserTabBadgeModel {
+  visible: BrowserTabBadgeItem[];
+  overflowCount: number;
+  activeIndex: number;
+  total: number;
+}
+
+export interface BrowserTopbarSummary {
+  totalSpaces: number;
+  totalPages: number;
+  running: number;
+  handoff: number;
+}
+
+/**
+ * Safely reads the optional `aiBrowserPages` array from a `PortalItem`-like record
+ * without requiring cross-branch protocol edits to already be merged.
+ */
+export function readPortalAiBrowserPages(item: unknown): BrowserTabBadgeInput[] {
+  if (!item || typeof item !== "object") return [];
+  const raw = (item as { aiBrowserPages?: unknown }).aiBrowserPages;
+  if (!Array.isArray(raw)) return [];
+  const out: BrowserTabBadgeInput[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const p = entry as BrowserTabBadgeInput;
+    out.push({
+      label: typeof p.label === "string" ? p.label : undefined,
+      title: typeof p.title === "string" ? p.title : undefined,
+      url: typeof p.url === "string" ? p.url : undefined,
+      active: Boolean(p.active),
+    });
+  }
+  return out;
+}
+
+/**
+ * Maps an ordered page list into 1-based tab badge items (`1..maxVisible`) with
+ * overflow count and 1-based active page index.
+ */
+export function buildBrowserTabBadgeItems(
+  pages: ReadonlyArray<BrowserTabBadgeInput> | null | undefined,
+  maxVisible = 6,
+): BrowserTabBadgeModel {
+  if (!Array.isArray(pages) || pages.length === 0) {
+    return { visible: [], overflowCount: 0, activeIndex: 0, total: 0 };
+  }
+
+  const cap =
+    typeof maxVisible === "number" && Number.isFinite(maxVisible) && maxVisible >= 1
+      ? Math.floor(maxVisible)
+      : 6;
+
+  let activeIndex = 0;
+  const normalized: BrowserTabBadgeItem[] = pages.map((page, idx) => {
+    const oneBased = idx + 1;
+    const isActive = Boolean(page?.active);
+    if (isActive && activeIndex === 0) {
+      activeIndex = oneBased;
+    }
+    const rawLabel = typeof page?.label === "string" ? page.label.trim() : "";
+    return {
+      index: oneBased,
+      label: rawLabel || `p${oneBased}`,
+      title: typeof page?.title === "string" ? page.title : "",
+      url: typeof page?.url === "string" ? page.url : "",
+      active: isActive,
+    };
+  });
+
+  if (activeIndex === 0 && normalized.length > 0) {
+    activeIndex = 1;
+  }
+
+  const visible = normalized.slice(0, cap);
+  const overflowCount = Math.max(0, normalized.length - visible.length);
+
+  return {
+    visible,
+    overflowCount,
+    activeIndex,
+    total: normalized.length,
+  };
+}
+
+/**
+ * Computes deduplicated top-right browser button summary across live remote
+ * AI browser portals, cached Hub spaces, and local native WKWebView spaces.
+ *
+ * Live portal items take ownership precedence over stale Hub cache entries for
+ * the same `${hostId}:${spaceId}` key.
+ */
+export function countBrowserTopbarSummary(
+  portalItems: ReadonlyArray<Record<string, unknown>> | null | undefined,
+  hubSpacesByHost: Record<string, ReadonlyArray<Record<string, unknown>>> | null | undefined,
+  nativeSpaces: ReadonlyArray<Record<string, unknown>> | null | undefined,
+): BrowserTopbarSummary {
+  const remoteByKey = new Map<string, { ownership: string; pageCount: number }>();
+
+  // 1. Seed from Hub cached spaces per host
+  if (hubSpacesByHost && typeof hubSpacesByHost === "object") {
+    for (const [hostId, list] of Object.entries(hubSpacesByHost)) {
+      if (!hostId || !Array.isArray(list)) continue;
+      for (const sp of list) {
+        if (!sp || typeof sp !== "object") continue;
+        const spaceId = typeof sp.id === "string" ? sp.id.trim() : "";
+        if (!spaceId) continue;
+        const ownership = typeof sp.ownership === "string" ? sp.ownership : "user";
+        const pages = Array.isArray(sp.pages)
+          ? sp.pages.length
+          : Array.isArray(sp.tabs)
+            ? sp.tabs.length
+            : 1;
+        remoteByKey.set(`${hostId}:${spaceId}`, {
+          ownership,
+          pageCount: Math.max(0, pages),
+        });
+      }
+    }
+  }
+
+  // 2. Overlay live AI browser portals (live ownership & aiBrowserPages win over stale cache)
+  if (Array.isArray(portalItems)) {
+    for (const item of portalItems) {
+      if (!item || typeof item !== "object") continue;
+      const spaceId =
+        typeof item.aiBrowserSpaceId === "string" ? item.aiBrowserSpaceId.trim() : "";
+      if (!spaceId) continue;
+      const hostId = typeof item.hostId === "string" ? item.hostId.trim() : "";
+      const key = `${hostId}:${spaceId}`;
+      const existing = remoteByKey.get(key);
+      const ownership =
+        typeof item.aiBrowserOwnership === "string"
+          ? item.aiBrowserOwnership
+          : (existing?.ownership ?? "user");
+      const rawPages = item.aiBrowserPages;
+      const pageCount = Array.isArray(rawPages)
+        ? rawPages.length
+        : (existing?.pageCount ?? 1);
+      remoteByKey.set(key, {
+        ownership,
+        pageCount: Math.max(0, pageCount),
+      });
+    }
+  }
+
+  // 3. Deduplicate local native browser spaces
+  const nativeById = new Map<string, { ownership: string; pageCount: number }>();
+  if (Array.isArray(nativeSpaces)) {
+    for (const sp of nativeSpaces) {
+      if (!sp || typeof sp !== "object") continue;
+      const id = typeof sp.id === "string" ? sp.id.trim() : "";
+      if (!id) continue;
+      const ownership = typeof sp.ownership === "string" ? sp.ownership : "user";
+      const pageCount = Array.isArray(sp.tabs)
+        ? sp.tabs.length
+        : Array.isArray(sp.pages)
+          ? sp.pages.length
+          : 0;
+      nativeById.set(id, {
+        ownership,
+        pageCount: Math.max(0, pageCount),
+      });
+    }
+  }
+
+  let totalSpaces = 0;
+  let totalPages = 0;
+  let running = 0;
+  let handoff = 0;
+
+  const tally = (entry: { ownership: string; pageCount: number }) => {
+    totalSpaces += 1;
+    totalPages += entry.pageCount;
+    if (entry.ownership === "agentWorking" || entry.ownership === "agentHandoff") {
+      running += 1;
+    }
+    if (entry.ownership === "agentHandoff") {
+      handoff += 1;
+    }
+  };
+
+  for (const entry of remoteByKey.values()) tally(entry);
+  for (const entry of nativeById.values()) tally(entry);
+
+  return { totalSpaces, totalPages, running, handoff };
+}

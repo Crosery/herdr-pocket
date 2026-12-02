@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Bot, ChevronLeft, Copy, FolderOpen, Keyboard, Laptop, Power, Radio, ScreenShare, Square } from "lucide-react";
 import type { Agent, AgentListeningPort, SubSession } from "@herdr-pocket/protocol";
 import { VendorAvatar, statusTone } from "../components/MascotAndVendor";
@@ -36,7 +36,7 @@ export function MobileAgentDetail({
   const online = device?.online ?? false;
 
   const [seg, setSeg] = useState<DetailSeg>(agent.isShell ? "term" : initialTab);
-  const [padOpen, setPadOpen] = useState(true);
+  const [padOpen, setPadOpen] = useState(false);
   const [subs, setSubs] = useState<SubSession[]>([]);
   const [subsLoading, setSubsLoading] = useState(false);
   const [livePorts, setLivePorts] = useState<AgentListeningPort[] | null>(null);
@@ -46,10 +46,12 @@ export function MobileAgentDetail({
 
   const ports = livePorts ?? agent.listeningPorts ?? [];
 
+  const isShellRef = useRef(agent.isShell);
+  isShellRef.current = agent.isShell;
   useEffect(() => {
-    setSeg(agent.isShell ? "term" : initialTab);
+    setSeg(isShellRef.current ? "term" : initialTab);
     setLivePorts(null);
-  }, [agent.key, agent.isShell, initialTab]);
+  }, [agent.key, initialTab]);
 
   const refreshPorts = async () => {
     setPortsLoading(true);

@@ -24,6 +24,8 @@ export const ANNOTATION_LIMITS = {
   annotationsMaxPerPage: 20,
   markersMaxPerPage: 50,
   screenshotMaxBytes: 2_097_152,
+  imagePathsMaxEntries: 20,
+  imagePathMaxLength: 2048,
 } as const;
 
 export const ANNOTATION_INTENTS = ["change", "question"] as const;
@@ -581,7 +583,11 @@ export function addPageAnnotation(
     ...input.payload,
     screenshot: null,
   };
-  const imagePaths = Array.isArray(input.imagePaths) ? [...input.imagePaths] : [];
+  const imagePaths = boundStringArray(
+    input.imagePaths,
+    ANNOTATION_LIMITS.imagePathsMaxEntries,
+    ANNOTATION_LIMITS.imagePathMaxLength,
+  );
 
   const annotation: BrowserAnnotation = {
     id: input.id,
@@ -629,7 +635,13 @@ export function updatePageAnnotation(
   const nextIntent: AnnotationIntent =
     patch.intent === "change" || patch.intent === "question" ? patch.intent : current.intent;
   const nextImagePaths =
-    patch.imagePaths !== undefined ? [...patch.imagePaths] : [...current.imagePaths];
+    patch.imagePaths !== undefined
+      ? boundStringArray(
+          patch.imagePaths,
+          ANNOTATION_LIMITS.imagePathsMaxEntries,
+          ANNOTATION_LIMITS.imagePathMaxLength,
+        )
+      : [...current.imagePaths];
 
   const updated: BrowserAnnotation = {
     ...current,

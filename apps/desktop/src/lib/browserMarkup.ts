@@ -707,10 +707,16 @@ export function createMarkupSession(): MarkupSessionState {
   };
 }
 
+export const MARKUP_MAX_UNDO_HISTORY = 200;
+
 export function commitShapes(doc: MarkupDocument, nextShapes: MarkupShape[]): MarkupDocument {
+  const nextPast = [...doc.past, doc.shapes.map(cloneShape)];
   return {
     shapes: nextShapes.map(cloneShape),
-    past: [...doc.past, doc.shapes.map(cloneShape)],
+    past:
+      nextPast.length > MARKUP_MAX_UNDO_HISTORY
+        ? nextPast.slice(nextPast.length - MARKUP_MAX_UNDO_HISTORY)
+        : nextPast,
     future: [],
   };
 }
@@ -732,9 +738,13 @@ export function undoDocument(doc: MarkupDocument): MarkupDocument {
 export function redoDocument(doc: MarkupDocument): MarkupDocument {
   if (doc.future.length === 0) return doc;
   const next = doc.future[doc.future.length - 1]!;
+  const nextPast = [...doc.past, doc.shapes.map(cloneShape)];
   return {
     shapes: next.map(cloneShape),
-    past: [...doc.past, doc.shapes.map(cloneShape)],
+    past:
+      nextPast.length > MARKUP_MAX_UNDO_HISTORY
+        ? nextPast.slice(nextPast.length - MARKUP_MAX_UNDO_HISTORY)
+        : nextPast,
     future: doc.future.slice(0, -1),
   };
 }
@@ -760,12 +770,21 @@ export function hasMeaningfulGesture(gesture: MarkupGesture | null): boolean {
   return gesture.erasedIds.size > 0;
 }
 
+function isFiniteDragShape(shape: MarkupDragShape): boolean {
+  if (!Number.isFinite(shape.width) || shape.width <= 0) return false;
+  if (shape.kind === "pen" || shape.kind === "highlight") {
+    return Array.isArray(shape.points) && shape.points.length > 0 && shape.points.every(isFinitePoint);
+  }
+  return isFinitePoint(shape.from) && isFinitePoint(shape.to);
+}
+
 export function startDrawGesture(
   state: MarkupSessionState,
   pointerId: number,
   shape: MarkupDragShape,
 ): MarkupSessionState {
   if (state.gesture !== null) return state;
+  if (!isFiniteDragShape(shape)) return state;
   return {
     ...state,
     gesture: {
@@ -1018,11 +1037,23 @@ export function handleMarkupGlobalKeyDown(
     altKey?: boolean;
     isMac: boolean;
     isEditableTarget?: boolean;
+    isComposing?: boolean;
+    keyCode?: number;
+    nativeEvent?: { isComposing?: boolean; keyCode?: number };
   },
 ): {
   action: "cancel-text" | "exit-markup" | "undo" | "redo" | "ignore";
   nextState: MarkupSessionState;
 } {
+  if (
+    event.isComposing ||
+    event.keyCode === 229 ||
+    event.nativeEvent?.isComposing ||
+    event.nativeEvent?.keyCode === 229
+  ) {
+    return { action: "ignore", nextState: state };
+  }
+
   if (event.key === "Escape") {
     if (state.pendingText !== null) {
       return {
@@ -1113,28 +1144,29 @@ export function computeCanvasDimensions(
 }
 
 export function scaleShape<T extends MarkupShape>(shape: T, factor: number): T {
+  const safeFactor = Number.isFinite(factor) && factor > 0 ? factor : 1;
   switch (shape.kind) {
     case "pen":
     case "highlight":
       return {
         ...shape,
-        width: shape.width * factor,
-        points: shape.points.map((pt) => ({ x: pt.x * factor, y: pt.y * factor })),
+        width: Math.max(1e-6, shape.width * safeFactor),
+        points: shape.points.map((pt) => ({ x: pt.x * safeFactor, y: pt.y * safeFactor })),
       } as T;
     case "arrow":
     case "rect":
     case "ellipse":
       return {
         ...shape,
-        width: shape.width * factor,
-        from: { x: shape.from.x * factor, y: shape.from.y * factor },
-        to: { x: shape.to.x * factor, y: shape.to.y * factor },
+        width: Math.max(1e-6, shape.width * safeFactor),
+        from: { x: shape.from.x * safeFactor, y: shape.from.y * safeFactor },
+        to: { x: shape.to.x * safeFactor, y: shape.to.y * safeFactor },
       } as T;
     case "text":
       return {
         ...shape,
-        fontSize: shape.fontSize * factor,
-        at: { x: shape.at.x * factor, y: shape.at.y * factor },
+        fontSize: Math.max(1e-6, shape.fontSize * safeFactor),
+        at: { x: shape.at.x * safeFactor, y: shape.at.y * safeFactor },
       } as T;
   }
 }

@@ -25,6 +25,7 @@ import {
   type GrabModeState,
   type OverlayViewportState,
 } from "../lib/browserAnnotations";
+import { isImeComposingEvent } from "../lib/browserUx";
 import { native } from "../lib/native";
 import {
   PocketBadge,
@@ -804,6 +805,7 @@ export function BrowserAnnotationOverlay({
               if (formError) setFormError(null);
             }}
             onKeyDown={(e) => {
+              if (isImeComposingEvent(e)) return;
               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                 e.preventDefault();
                 handleSavePopover();

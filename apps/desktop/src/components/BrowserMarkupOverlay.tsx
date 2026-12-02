@@ -68,6 +68,7 @@ import {
   type MarkupShape,
   type MarkupTool,
 } from "../lib/browserMarkup";
+import { isImeComposingEvent } from "../lib/browserUx";
 import {
   PocketBadge,
   PocketButton,
@@ -297,6 +298,11 @@ export function BrowserMarkupOverlay({
   const [session, setSession] = useState<MarkupSessionState>(() => createMarkupSession());
   const [textDraft, setTextDraft] = useState("");
   const [exporting, setExporting] = useState(false);
+  const [imgError, setImgError] = useState(false);
+
+  useEffect(() => {
+    setImgError(false);
+  }, [imageSrc]);
 
   const [stageBox, setStageBox] = useState({ width: initialWidth, height: initialHeight });
   const [naturalSize, setNaturalSize] = useState({ width: initialWidth, height: initialHeight });
@@ -421,6 +427,7 @@ export function BrowserMarkupOverlay({
   // Global keyboard shortcuts: Escape cancels pending text first, then exits; Cmd/Ctrl+Z undo/redo.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposingEvent(e) || composingRef.current) return;
       const result = handleMarkupGlobalKeyDown(sessionRef.current, {
         key: e.key,
         metaKey: e.metaKey,
@@ -429,6 +436,8 @@ export function BrowserMarkupOverlay({
         altKey: e.altKey,
         isMac,
         isEditableTarget: isEditableEventTarget(e.target),
+        isComposing: e.isComposing || composingRef.current,
+        keyCode: e.keyCode,
       });
       if (result.action === "ignore") return;
       e.preventDefault();
@@ -550,6 +559,7 @@ export function BrowserMarkupOverlay({
   };
 
   const handleTextKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (isImeComposingEvent(e) || composingRef.current) return;
     const decision = handleTextInputKeyDown({
       key: e.key,
       isComposing: e.nativeEvent.isComposing || composingRef.current,
@@ -584,8 +594,10 @@ export function BrowserMarkupOverlay({
     const cssWidth = Math.max(1, coordSpace.width);
     const cssHeight = Math.max(1, coordSpace.height);
     const imgEl = imgRef.current;
-    const naturalScale =
-      imgEl && imgEl.naturalWidth > 0 ? imgEl.naturalWidth / cssWidth : dpr;
+    if (imgError || !imgEl || !imgEl.complete || imgEl.naturalWidth <= 0 || imgEl.naturalHeight <= 0) {
+      throw new Error("基础截图加载失败，无法导出标注图像");
+    }
+    const naturalScale = imgEl.naturalWidth / cssWidth;
     const outputScale = clampDpr(Math.max(dpr, naturalScale));
 
     const exportResult = await selectDownscaledExport({
@@ -616,7 +628,7 @@ export function BrowserMarkupOverlay({
       ...exportResult,
       shapeCount: committedShapes.length,
     };
-  }, [coordSpace.height, coordSpace.width, dpr, maxBytes, maxPixels, nextShapeId]);
+  }, [coordSpace.height, coordSpace.width, dpr, imgError, maxBytes, maxPixels, nextShapeId]);
 
   const handleConfirm = async () => {
     if (exporting) return;
@@ -920,20 +932,53 @@ export function BrowserMarkupOverlay({
             onLoad={(e) => {
               const target = e.currentTarget;
               if (target.naturalWidth > 0 && target.naturalHeight > 0) {
+                setImgError(false);
                 setNaturalSize({
                   width: target.naturalWidth,
                   height: target.naturalHeight,
                 });
+              } else {
+                setImgError(true);
               }
             }}
+            onError={() => {
+              setImgError(true);
+            }}
             style={{
-              display: "block",
+              display: imgError ? "none" : "block",
               width: "100%",
               height: "100%",
               objectFit: "contain",
               pointerEvents: "none",
             }}
           />
+
+          {imgError ? (
+            <div
+              role="alert"
+              data-testid="browser-markup-img-error"
+              style={{
+                position: "absolute",
+                inset: 0,
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 10,
+                padding: 20,
+                background: "var(--surface)",
+                color: "var(--muted)",
+                fontSize: fs(13),
+                textAlign: "center",
+                zIndex: 5,
+              }}
+            >
+              <span>截图加载失败或内容为空，请退出后重新截取</span>
+              <PocketButton size="sm" variant="primary" onClick={onClose}>
+                关闭标注
+              </PocketButton>
+            </div>
+          ) : null}
 
           <canvas
             ref={canvasRef}

@@ -249,6 +249,9 @@ class SocketLink implements Link {
       this.ws = null;
       this.clearPongWait();
       this.failPending("offline", "连接断开了");
+      if (!this.closed) {
+        this.notifyRelayStreamsDown("offline", "连接断开了");
+      }
       if (this.closed) return;
       applog(this.welcomed ? "warn" : "info", "link", `socket closed ${ev.code}${ev.reason ? ` ${ev.reason}` : ""}${this.welcomed ? "" : " before welcome"}, retry in ${Math.round(this.backoff / 1000)}s`);
       // The relay closes a revoked device's socket with 4001 (apps/relay/src/server.ts); 4401 accepted too.
@@ -278,13 +281,30 @@ class SocketLink implements Link {
 
   private reconnectNow() {
     if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
     this.clearPongWait();
     this.backoff = 1000;
-    this.ws?.close();
+    const prevWs = this.ws;
     this.ws = null;
+    if (prevWs) {
+      prevWs.onopen = prevWs.onmessage = prevWs.onclose = prevWs.onerror = null;
+      prevWs.close();
+    }
     // Calls sent on the old socket will never be answered: fail them now so they are asked again on the new one.
     this.failPending("offline", "连接断开了");
+    this.notifyRelayStreamsDown("offline", "连接断开了");
     this.open();
+  }
+
+  private notifyRelayStreamsDown(code: RpcError["code"], message: string) {
+    for (const s of [...this.streams.values()]) {
+      if (s.via) continue;
+      try {
+        s.onState?.({ status: "error", code, message });
+      } catch {
+        // ignore listener failure
+      }
+    }
   }
 
   private clearPongWait() {

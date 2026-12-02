@@ -242,10 +242,21 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
       if (isAiBrowser) {
         await syncAiBrowserState(true);
         // Installing the AI browser also downloads (or updates) the engine it runs on.
-        if (native.cefSupported() && cefStatus && (!cefStatus.installed || cefStatus.needsUpdate) && !cefStatus.downloading) {
-          toast(`已安装「${name}」，正在下载内核`);
-          void handleInstallCefRuntime();
-          return;
+        if (native.cefSupported()) {
+          const currentCefStatus =
+            cefStatus ?? (await native.cefEngineStatus().catch(() => null));
+          if (currentCefStatus) {
+            setCefStatus(currentCefStatus);
+          }
+          if (
+            currentCefStatus &&
+            (!currentCefStatus.installed || currentCefStatus.needsUpdate) &&
+            !currentCefStatus.downloading
+          ) {
+            toast(`已安装「${name}」，正在下载内核`);
+            void handleInstallCefRuntime();
+            return;
+          }
         }
       }
       toast(`${item.installed ? "已更新" : "已安装"}「${name}」`);

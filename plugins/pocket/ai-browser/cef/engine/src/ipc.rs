@@ -11,10 +11,14 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const MAX_REQ_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REQ_BYTES: usize = MAX_HEADER_BYTES + MAX_BODY_BYTES;
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 
 pub fn random_hex_token() -> String {
     let mut seed = Vec::with_capacity(64);
@@ -162,26 +166,93 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-pub fn start_server(listener: TcpListener, state: Arc<EngineState>) {
-    std::thread::spawn(move || {
-        for incoming in listener.incoming() {
-            let Ok(stream) = incoming else { continue };
-            let st = state.clone();
-            std::thread::spawn(move || {
-                handle_connection(stream, &st);
-            });
-        }
-    });
+struct ConnectionLimiter {
+    active: AtomicUsize,
+    max: usize,
 }
 
-fn handle_connection(mut stream: TcpStream, state: &EngineState) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+struct ConnectionPermit {
+    limiter: Arc<ConnectionLimiter>,
+}
 
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.limiter.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl ConnectionLimiter {
+    fn with_limit(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            active: AtomicUsize::new(0),
+            max,
+        })
+    }
+
+    fn try_acquire_permit(self: &Arc<Self>) -> Option<ConnectionPermit> {
+        self.active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < self.max).then_some(cur + 1)
+            })
+            .ok()
+            .map(|_| ConnectionPermit {
+                limiter: Arc::clone(self),
+            })
+    }
+
+    #[cfg(test)]
+    fn active_count(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+}
+
+fn parse_content_length_header(head: &str) -> Result<usize, (u16, &'static str, &'static str)> {
+    let mut parsed: Option<usize> = None;
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                let raw = v.trim();
+                if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err((400, "Bad Request", "invalid content-length"));
+                }
+                let val = raw
+                    .parse::<usize>()
+                    .map_err(|_| (413, "Payload Too Large", "request body too large"))?;
+                if let Some(prev) = parsed {
+                    if prev != val {
+                        return Err((400, "Bad Request", "conflicting content-length"));
+                    }
+                }
+                parsed = Some(val);
+            }
+        }
+    }
+    Ok(parsed.unwrap_or(0))
+}
+
+fn validate_content_length(
+    header_end: usize,
+    content_len: usize,
+) -> Result<usize, (u16, &'static str, &'static str)> {
+    if content_len > MAX_BODY_BYTES {
+        return Err((413, "Payload Too Large", "request body too large"));
+    }
+    let total_len = header_end
+        .checked_add(content_len)
+        .ok_or((413, "Payload Too Large", "content-length overflow"))?;
+    if total_len > MAX_REQ_BYTES {
+        return Err((413, "Payload Too Large", "request too large"));
+    }
+    Ok(total_len)
+}
+
+fn read_http_request(
+    stream: &mut TcpStream,
+) -> Result<Option<(Vec<u8>, usize, usize)>, (u16, &'static str, &'static str)> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let mut header_end: Option<usize> = None;
-    let mut content_len: usize = 0;
+    let mut expected_total: Option<usize> = None;
 
     loop {
         match stream.read(&mut chunk) {
@@ -190,37 +261,77 @@ fn handle_connection(mut stream: TcpStream, state: &EngineState) {
                 buf.extend_from_slice(&chunk[..n]);
                 if header_end.is_none() {
                     if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        header_end = Some(pos + 4);
-                        let head = String::from_utf8_lossy(&buf[..pos]);
-                        for line in head.lines().skip(1) {
-                            if let Some((k, v)) = line.split_once(':') {
-                                if k.trim().eq_ignore_ascii_case("content-length") {
-                                    content_len = v.trim().parse().unwrap_or(0);
-                                }
-                            }
+                        let he = pos + 4;
+                        if he > MAX_HEADER_BYTES {
+                            return Err((413, "Payload Too Large", "request headers too large"));
                         }
+                        let head = String::from_utf8_lossy(&buf[..pos]);
+                        let content_len = parse_content_length_header(&head)?;
+                        let total_len = validate_content_length(he, content_len)?;
+                        header_end = Some(he);
+                        expected_total = Some(total_len);
+                    } else if buf.len() > MAX_HEADER_BYTES {
+                        return Err((413, "Payload Too Large", "request headers too large"));
                     }
                 }
-                if let Some(he) = header_end {
-                    if buf.len() >= he + content_len {
+                if let Some(total_len) = expected_total {
+                    if buf.len() >= total_len {
                         break;
                     }
                 }
                 if buf.len() > MAX_REQ_BYTES {
-                    send_json(
-                        &mut stream,
-                        413,
-                        "Payload Too Large",
-                        json!({ "error": "request too large" }),
-                    );
-                    return;
+                    return Err((413, "Payload Too Large", "request too large"));
                 }
             }
-            Err(_) => return,
+            Err(_) => return Ok(None),
         }
     }
 
-    let Some(he) = header_end else { return };
+    match (header_end, expected_total) {
+        (Some(he), Some(total_len)) => Ok(Some((buf, he, total_len))),
+        _ => Ok(None),
+    }
+}
+
+pub fn start_server(listener: TcpListener, state: Arc<EngineState>) {
+    let limiter = ConnectionLimiter::with_limit(MAX_CONCURRENT_CONNECTIONS);
+    std::thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(mut stream) = incoming else { continue };
+            let Some(permit) = limiter.try_acquire_permit() else {
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                send_json(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    json!({ "error": "too many concurrent connections" }),
+                );
+                continue;
+            };
+            let st = state.clone();
+            let _ = std::thread::Builder::new()
+                .name("cef-ipc-conn".into())
+                .spawn(move || {
+                    let _permit = permit;
+                    handle_connection(stream, &st);
+                });
+        }
+    });
+}
+
+fn handle_connection(mut stream: TcpStream, state: &EngineState) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+
+    let (buf, he, total_len) = match read_http_request(&mut stream) {
+        Ok(Some(req)) => req,
+        Ok(None) => return,
+        Err((code, reason, msg)) => {
+            send_json(&mut stream, code, reason, json!({ "error": msg }));
+            return;
+        }
+    };
+
     let head = String::from_utf8_lossy(&buf[..he - 4]);
     let mut lines = head.lines();
     let Some(req_line) = lines.next() else { return };
@@ -251,7 +362,7 @@ fn handle_connection(mut stream: TcpStream, state: &EngineState) {
         return;
     }
 
-    let body = &buf[he..buf.len().min(he + content_len)];
+    let body = &buf[he..buf.len().min(total_len)];
 
     match (method, path) {
         ("GET", "/v1/health") => {
@@ -626,4 +737,117 @@ fn send_bytes(stream: &mut TcpStream, code: u16, reason: &str, content_type: &st
     let _ = stream.write_all(body);
     let _ = stream.flush();
     let _ = stream.shutdown(Shutdown::Both);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_length_validation_rejects_overflow_and_oversized_bodies() {
+        // Overflowing header_end + usize::MAX must never panic or wrap; rejects with 413.
+        assert_eq!(
+            validate_content_length(128, usize::MAX).unwrap_err().0,
+            413
+        );
+        // Body exceeding MAX_BODY_BYTES rejects with 413.
+        assert_eq!(
+            validate_content_length(64, MAX_BODY_BYTES + 1).unwrap_err().0,
+            413
+        );
+        // Total exceeding MAX_REQ_BYTES rejects with 413.
+        assert_eq!(
+            validate_content_length(MAX_HEADER_BYTES + 1, MAX_BODY_BYTES)
+                .unwrap_err()
+                .0,
+            413
+        );
+        // Valid Content-Length succeeds with exact total length.
+        assert_eq!(validate_content_length(120, 42).unwrap(), 162);
+
+        // Header parser rejects malformed, negative, conflicting, and overflowing values.
+        assert_eq!(
+            parse_content_length_header("POST /v1/tabs/create HTTP/1.1\r\nContent-Length: abc")
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(
+            parse_content_length_header("POST /v1/tabs/create HTTP/1.1\r\nContent-Length: -5")
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(
+            parse_content_length_header(
+                "POST /v1/tabs/create HTTP/1.1\r\nContent-Length: 10\r\nContent-Length: 20"
+            )
+            .unwrap_err()
+            .0,
+            400
+        );
+        assert_eq!(
+            parse_content_length_header(
+                "POST /v1/tabs/create HTTP/1.1\r\nContent-Length: 999999999999999999999999999999"
+            )
+            .unwrap_err()
+            .0,
+            413
+        );
+        assert_eq!(
+            parse_content_length_header("POST /v1/tabs/create HTTP/1.1\r\nContent-Length: 128")
+                .unwrap(),
+            128
+        );
+    }
+
+    #[test]
+    fn read_http_request_over_loopback_rejects_usize_max_content_length_with_413() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client_handle = std::thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            let req = format!(
+                "POST /v1/tabs/create HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+                usize::MAX
+            );
+            client.write_all(req.as_bytes()).unwrap();
+            let _ = client.flush();
+        });
+
+        let (mut server_stream, _) = listener.accept().unwrap();
+        let err = read_http_request(&mut server_stream).unwrap_err();
+        assert_eq!(err.0, 413);
+        client_handle.join().unwrap();
+    }
+
+    #[test]
+    fn connection_limiter_enforces_max_concurrent_connections_and_releases_permits() {
+        let limiter = ConnectionLimiter::with_limit(3);
+        assert_eq!(limiter.active_count(), 0);
+
+        let p1 = limiter.try_acquire_permit().expect("permit 1");
+        let p2 = limiter.try_acquire_permit().expect("permit 2");
+        let p3 = limiter.try_acquire_permit().expect("permit 3");
+        assert_eq!(limiter.active_count(), 3);
+        assert!(
+            limiter.try_acquire_permit().is_none(),
+            "connections past MAX_CONCURRENT_CONNECTIONS must be rejected with 503"
+        );
+
+        drop(p2);
+        assert_eq!(limiter.active_count(), 2);
+        let p4 = limiter
+            .try_acquire_permit()
+            .expect("slot freed after drop");
+        assert_eq!(limiter.active_count(), 3);
+        assert!(limiter.try_acquire_permit().is_none());
+
+        drop(p1);
+        drop(p3);
+        drop(p4);
+        assert_eq!(limiter.active_count(), 0);
+        assert!(MAX_CONCURRENT_CONNECTIONS > 0);
+    }
 }

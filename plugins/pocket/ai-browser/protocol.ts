@@ -5,7 +5,7 @@
  */
 
 export const CEF_PLUGIN_ID = "ai-browser" as const;
-export const CEF_ENGINE_VERSION = "0.1.0" as const;
+export const CEF_ENGINE_VERSION = "0.1.1" as const;
 export const CEF_CHROMIUM_MAJOR = 158 as const;
 export const CEF_BRIDGE_FILENAME = "cef-bridge.json" as const;
 export const CEF_SHM_MAGIC = 0x4850_4346; // "HPCF"

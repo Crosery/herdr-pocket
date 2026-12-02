@@ -85,7 +85,7 @@ export default function AgentDetail() {
     );
   }
   if (params.sub) return <SubDetail agent={agent} sub={String(params.sub)} trail={trail} />;
-  return <MainDetail agent={agent} initialTab={params.tab} />;
+  return <MainDetail key={agent.key} agent={agent} initialTab={params.tab} />;
 }
 
 function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
@@ -189,12 +189,12 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
         <View style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
           {chatVisited ? (
             <View style={{ flex: 1, display: tab === "chat" ? "flex" : "none" }}>
-              <ChatView agent={agent} active={tab === "chat"} bottomInset={0} childCount={subs} onSwitchToTerminal={() => setTab("terminal")} />
+              <ChatView key={agent.key} agent={agent} active={tab === "chat"} bottomInset={0} childCount={subs} onSwitchToTerminal={() => setTab("terminal")} />
             </View>
           ) : null}
           {termVisited ? (
             <View style={{ flex: 1, display: tab === "terminal" ? "flex" : "none" }}>
-              <TerminalView agent={agent} active={tab === "terminal"} />
+              <TerminalView key={agent.key} agent={agent} active={tab === "terminal"} />
             </View>
           ) : null}
           {tab === "subs" ? (

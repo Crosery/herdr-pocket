@@ -633,34 +633,45 @@ export async function runBrowserDoctor(opts?: BrowserPluginOptions): Promise<{
   const hostdBridge = !opts?.inHostd ? readBridgeFile(opts?.bridgePath ?? HOSTD_BROWSER_BRIDGE_FILE) : null;
   let resident = Boolean(opts?.inHostd);
   let spacesCount = 0;
+  let statusChromePath: string | null = null;
 
   if (hostdBridge) {
     try {
       const st = await fetchBridge<RpcResult<"browser.status">>(hostdBridge, "/v1/browser/status", undefined, 3_000);
       resident = true;
       spacesCount = Array.isArray(st.spaces) ? st.spaces.length : 0;
+      if (typeof st.chromePath === "string" && st.chromePath.trim()) {
+        statusChromePath = st.chromePath.trim();
+      }
     } catch {
       resident = false;
     }
   } else if (opts?.engine || opts?.inHostd) {
     const st = await getEngineForLocal(opts).getStatus();
     spacesCount = st.spaces.length;
+    if (typeof st.chromePath === "string" && st.chromePath.trim()) {
+      statusChromePath = st.chromePath.trim();
+    }
   }
 
   const headlessBin = await findChromiumBinary(process.platform, process.env, { preferHeadlessShell: true }).catch(() => null);
   const headedBin = await findChromiumBinary(process.platform, process.env, { headedOnly: true }).catch(() => null);
-  const headlessShell = Boolean(headlessBin && /headless.?shell/i.test(headlessBin));
-  const note = headlessBin
-    ? headlessShell
-      ? `已就绪（${headlessBin}，原生无头 Shell，零窗口抢焦）`
-      : `已就绪（${headlessBin}，--headless=new 无窗口抢焦模式）`
+  const chromePath = statusChromePath ?? headlessBin;
+  const isCef = Boolean(chromePath && /^herdr-pocket-cef\b|\bcef\b/i.test(chromePath));
+  const headlessShell = !isCef && Boolean(chromePath && /headless.?shell/i.test(chromePath));
+  const note = chromePath
+    ? isCef
+      ? `已就绪（${chromePath}，独立 CEF 158 渲染引擎，零窗口抢焦）`
+      : headlessShell
+        ? `已就绪（${chromePath}，原生无头 Shell，零窗口抢焦）`
+        : `已就绪（${chromePath}，--headless=new 无窗口抢焦模式）`
     : "未检测到 Chrome / Chromium / Edge / Brave，请安装任意 Chromium 内核浏览器或设置 CHROME_PATH";
 
   return {
     enabled,
     resident,
     platform: process.platform,
-    chromePath: headlessBin,
+    chromePath,
     headlessShell,
     headedPath: headedBin,
     spacesCount,

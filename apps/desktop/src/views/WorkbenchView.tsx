@@ -40,6 +40,7 @@ import {
 } from "../components/FilePreviewRenderers";
 import { BrowserFindBar } from "../components/BrowserFindBar";
 import { BrowserParityMoreMenu, BrowserParityToolbar } from "../components/BrowserParityToolbar";
+import { BrowserTabIndexStrip } from "../components/BrowserTabIndexStrip";
 import {
   BrowserParityAnnotationDock,
   BrowserParityStageOverlays,
@@ -1829,6 +1830,10 @@ export function WebPane({
       const found = browserSpace?.tabs.find((st) => st.id === targetTabId);
       if (found) onSelectSubTab?.(found.id, found.url, found.title);
     },
+    onSelectSubTabIndex: (oneBasedIndex) => {
+      const target = browserSpace?.tabs[oneBasedIndex - 1];
+      if (target) onSelectSubTab?.(target.id, target.url, target.title);
+    },
     onSendToAgent,
     onToast: (msg, isError) => toast(msg, isError),
     rootRef,
@@ -2192,6 +2197,25 @@ export function WebPane({
         onToggleMore={parity.toggleMoreMenu}
         leadingActions={
           <>
+            <BrowserTabIndexStrip
+              pages={
+                browserSpace && browserSpace.tabs.length > 0
+                  ? browserSpace.tabs.map((st, idx) => ({
+                      label: st.label || `p${idx + 1}`,
+                      title: st.title,
+                      url: st.url,
+                      active: st.id === tab.id || st.id === browserSpace.activeTabId,
+                    }))
+                  : [{ label: "p1", title: pageTitle || localTitle || tab.url, url: tab.url, active: true }]
+              }
+              maxVisible={6}
+              aiWorking={browserSpace?.ownership === "agentWorking"}
+              compact
+              onSelectPage={(pg) => {
+                const target = browserSpace?.tabs[pg.index - 1];
+                if (target) onSelectSubTab?.(target.id, target.url, target.title);
+              }}
+            />
             {native.available() ? (
               <button
                 type="button"
@@ -2225,7 +2249,7 @@ export function WebPane({
       {showSubTabs && browserSpace ? (
         <div className="aib-subtabs-row" data-testid="native-browser-subtabs">
           <div className="aib-subtabs-list" role="tablist" aria-label="浏览器空间子标签页">
-            {browserSpace.tabs.map((st) => {
+            {browserSpace.tabs.map((st, idx) => {
               const isCur = st.id === tab.id || st.id === browserSpace.activeTabId;
               const label =
                 st.title && st.title !== "about:blank"
@@ -2251,6 +2275,7 @@ export function WebPane({
                     }
                   }}
                 >
+                  <span className="aib-subtab-idx mono">{idx + 1}</span>
                   <span className="aib-subtab-title">{label}</span>
                   {onCloseSubTab ? (
                     <button

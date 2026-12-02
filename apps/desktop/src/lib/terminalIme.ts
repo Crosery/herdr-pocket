@@ -91,11 +91,15 @@ export function clampCompositionOverlayLayout(m: CompositionOverlayMetrics): {
  */
 export function chunkTerminalInputPayload(
   data: string,
-  bracketedPaste: boolean,
+  bracketedPasteOrMaxBytes: boolean | number,
   maxChunkBytes = 512,
 ): string[] {
   if (!data) return [];
-  const cap = Math.max(64, maxChunkBytes);
+  const bracketedPaste = typeof bracketedPasteOrMaxBytes === "boolean" ? bracketedPasteOrMaxBytes : false;
+  const cap =
+    typeof bracketedPasteOrMaxBytes === "number"
+      ? Math.max(4, Math.floor(bracketedPasteOrMaxBytes))
+      : Math.max(64, maxChunkBytes);
   const dataBytes = utf8Encoder.encode(data).length;
   const shouldBracket =
     bracketedPaste &&
@@ -145,6 +149,7 @@ export function attachTerminalImeBridge(
   let lastCompEnd: { data: string; at: number } | null = null;
   let lastPasteAt = 0;
   let lastActivityAt = Date.now();
+  let lastTextareaValue = textarea?.value ?? "";
   let compactTimer: ReturnType<typeof setTimeout> | null = null;
   const xtermCommits: PendingXtermCommit[] = [];
   const timers = new Set<ReturnType<typeof setTimeout>>();
@@ -224,6 +229,7 @@ export function attachTerminalImeBridge(
       compactTimer = null;
       if (!composing && textarea.value.length > IDLE_COMPACT_MIN_LEN && Date.now() - lastActivityAt >= IDLE_COMPACT_AFTER_MS) {
         textarea.value = "";
+        lastTextareaValue = "";
       }
     }, IDLE_COMPACT_AFTER_MS);
   };
@@ -346,6 +352,7 @@ export function attachTerminalImeBridge(
   const onCompositionStart = () => {
     composing = true;
     lastActivityAt = Date.now();
+    lastTextareaValue = textarea.value;
     beforeInputSeq = null;
     captureSeq = null;
     lastCompEnd = null;
@@ -363,6 +370,7 @@ export function attachTerminalImeBridge(
   const onCompositionEnd = (ev: Event) => {
     composing = false;
     lastActivityAt = Date.now();
+    lastTextareaValue = textarea.value;
     const compData = (ev as CompositionEvent).data ?? "";
     const endedAt = Date.now();
     if (compData) lastCompEnd = { data: compData, at: endedAt };
@@ -385,15 +393,20 @@ export function attachTerminalImeBridge(
     if ((ev as ClipboardEvent).clipboardData) {
       ev.preventDefault?.();
     }
-    scheduleTimer(0, clearStuckCompositionView);
+    scheduleTimer(0, () => {
+      lastTextareaValue = textarea.value;
+      clearStuckCompositionView();
+    });
   };
 
   const onBubbleInput = (ev: Event) => {
     const inputEv = ev as InputEvent;
     lastActivityAt = Date.now();
-    if (composing || inputEv.isComposing || inputEv.inputType === "insertCompositionText") {
+    const curVal = textarea.value;
+    if (composing || inputEv.isComposing) {
       beforeInputSeq = null;
       captureSeq = null;
+      lastTextareaValue = curVal;
       if (composing) scheduleTimer(0, clampCompositionOverlay);
       return;
     }
@@ -402,6 +415,7 @@ export function attachTerminalImeBridge(
     if (inputType === "insertFromPaste" || Date.now() - lastPasteAt < PASTE_SUPPRESS_MS) {
       beforeInputSeq = null;
       captureSeq = null;
+      lastTextareaValue = curVal;
       emitTelemetry("paste_dedup", { inputType: inputType || "recent_paste" });
       scheduleLongIdleCompact();
       return;
@@ -410,14 +424,36 @@ export function attachTerminalImeBridge(
     beforeInputSeq = null;
     captureSeq = null;
 
-    const rawData = typeof inputEv.data === "string" ? inputEv.data : "";
-    if (!rawData || (inputType && !COMMIT_INPUT_TYPES.has(inputType))) {
+    const prevVal = lastTextareaValue;
+    lastTextareaValue = curVal;
+
+    const isAllowedCommitType =
+      !inputType || COMMIT_INPUT_TYPES.has(inputType) || inputType === "insertCompositionText";
+    let rawData = typeof inputEv.data === "string" ? inputEv.data : "";
+    if (!rawData && inputEv.data == null && isAllowedCommitType && curVal.length > prevVal.length) {
+      // Android / HarmonyOS WebViews often fire `input` with `e.data === null` after appending to textarea.value.
+      if (curVal.startsWith(prevVal)) {
+        rawData = curVal.slice(prevVal.length);
+      } else {
+        let prefix = 0;
+        while (prefix < prevVal.length && prefix < curVal.length && prevVal[prefix] === curVal[prefix]) {
+          prefix += 1;
+        }
+        if (prefix === prevVal.length) rawData = curVal.slice(prefix);
+      }
+    }
+    if (!rawData || !isAllowedCommitType) {
       scheduleLongIdleCompact();
       return;
     }
 
     const now = Date.now();
-    if (inputType === "insertFromComposition" && lastCompEnd && lastCompEnd.data === rawData && now - lastCompEnd.at < 25) {
+    if (
+      (inputType === "insertFromComposition" || inputType === "insertCompositionText") &&
+      lastCompEnd &&
+      lastCompEnd.data === rawData &&
+      now - lastCompEnd.at < 25
+    ) {
       scheduleLongIdleCompact();
       return;
     }
@@ -427,7 +463,7 @@ export function attachTerminalImeBridge(
       return;
     }
 
-    // Wait past xterm's 0ms _handleAnyTextareaChanges timer before rescuing dropped WKWebView XPC commits.
+    // Wait past xterm's 0ms _handleAnyTextareaChanges timer before rescuing dropped WKWebView/Android/Harmony commits.
     scheduleTimer(INPUT_SETTLE_MS, () => {
       if (composing) return;
       if (!consumeMatchingXtermCommit(rawData, now)) {

@@ -34,22 +34,36 @@ export interface PortalOverlayCursorInput {
   hasExternalGhostPointer: boolean;
 }
 
+function normalizeZero(n: number): number {
+  return n === 0 ? 0 : n;
+}
+
+function safeFinite(n: number, fallback = 0): number {
+  if (!Number.isFinite(n)) return fallback;
+  return normalizeZero(n);
+}
+
+function safePositive(n: number, fallback = 1): number {
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return n;
+}
+
 /**
  * Computes the rendered image rectangle inside `(stageWidth x stageHeight)` using
  * `object-fit: contain`, scaled around stage center by `zoom` (supporting zoom-out `< 1`
  * cleanly without clamping to `>= 1`) and shifted by `(panX, panY)`.
  */
 export function computePortalFrameRect(m: StageFrameMetrics): ContainedFrameRect {
-  const sw = Number.isFinite(m.stageWidth) && m.stageWidth > 0 ? m.stageWidth : 1;
-  const sh = Number.isFinite(m.stageHeight) && m.stageHeight > 0 ? m.stageHeight : 1;
-  const cw = Number.isFinite(m.contentWidth) && m.contentWidth > 0 ? m.contentWidth : sw;
-  const ch = Number.isFinite(m.contentHeight) && m.contentHeight > 0 ? m.contentHeight : sh;
-  const zoom = Number.isFinite(m.zoom) && (m.zoom as number) > 0 ? (m.zoom as number) : 1;
-  const panX = Number.isFinite(m.panX) ? (m.panX as number) : 0;
-  const panY = Number.isFinite(m.panY) ? (m.panY as number) : 0;
+  const sw = safePositive(m.stageWidth, 1);
+  const sh = safePositive(m.stageHeight, 1);
+  const cw = safePositive(m.contentWidth, sw);
+  const ch = safePositive(m.contentHeight, sh);
+  const zoom = safePositive(m.zoom as number, 1);
+  const panX = safeFinite(m.panX as number, 0);
+  const panY = safeFinite(m.panY as number, 0);
 
-  const contentAspect = cw / ch;
-  const stageAspect = sw / sh;
+  const contentAspect = safePositive(cw / ch, 1);
+  const stageAspect = safePositive(sw / sh, 1);
 
   let baseW = sw;
   let baseH = sh;
@@ -58,26 +72,28 @@ export function computePortalFrameRect(m: StageFrameMetrics): ContainedFrameRect
 
   if (stageAspect > contentAspect) {
     baseH = sh;
-    baseW = sh * contentAspect;
+    baseW = safePositive(sh * contentAspect, sw);
     baseLeft = (sw - baseW) / 2;
   } else {
     baseW = sw;
-    baseH = sw / contentAspect;
+    baseH = safePositive(sw / contentAspect, sh);
     baseTop = (sh - baseH) / 2;
   }
 
-  const left = sw / 2 + panX + (baseLeft - sw / 2) * zoom;
-  const top = sh / 2 + panY + (baseTop - sh / 2) * zoom;
-  const width = baseW * zoom;
-  const height = baseH * zoom;
+  const left = safeFinite(sw / 2 + panX + (baseLeft - sw / 2) * zoom, 0);
+  const top = safeFinite(sh / 2 + panY + (baseTop - sh / 2) * zoom, 0);
+  const width = safePositive(baseW * zoom, 1);
+  const height = safePositive(baseH * zoom, 1);
+  const scaleX = safePositive(width / cw, 1e-9);
+  const scaleY = safePositive(height / ch, 1e-9);
 
   return {
     left,
     top,
     width,
     height,
-    scaleX: width / cw,
-    scaleY: height / ch,
+    scaleX,
+    scaleY,
   };
 }
 
@@ -88,9 +104,11 @@ export function guestPointToStagePoint(
   m: StageFrameMetrics,
 ): { x: number; y: number } {
   const frame = computePortalFrameRect(m);
+  const gx = safeFinite(guestX, 0);
+  const gy = safeFinite(guestY, 0);
   return {
-    x: frame.left + guestX * frame.scaleX,
-    y: frame.top + guestY * frame.scaleY,
+    x: safeFinite(frame.left + gx * frame.scaleX, frame.left),
+    y: safeFinite(frame.top + gy * frame.scaleY, frame.top),
   };
 }
 
@@ -104,14 +122,14 @@ export function stagePointToGuestPoint(
   m: StageFrameMetrics,
 ): { x: number; y: number; inside: boolean } {
   const frame = computePortalFrameRect(m);
-  const cw = Number.isFinite(m.contentWidth) && m.contentWidth > 0 ? m.contentWidth : 1;
-  const ch = Number.isFinite(m.contentHeight) && m.contentHeight > 0 ? m.contentHeight : 1;
-  const rawX = (stageX - frame.left) / Math.max(1e-9, frame.scaleX);
-  const rawY = (stageY - frame.top) / Math.max(1e-9, frame.scaleY);
-  const inside = rawX >= 0 && rawX <= cw && rawY >= 0 && rawY <= ch;
+  const cw = safePositive(m.contentWidth, 1);
+  const ch = safePositive(m.contentHeight, 1);
+  const rawX = Number.isFinite(stageX) ? (stageX - frame.left) / Math.max(1e-9, frame.scaleX) : Number.NaN;
+  const rawY = Number.isFinite(stageY) ? (stageY - frame.top) / Math.max(1e-9, frame.scaleY) : Number.NaN;
+  const inside = Number.isFinite(rawX) && Number.isFinite(rawY) && rawX >= 0 && rawX <= cw && rawY >= 0 && rawY <= ch;
   return {
-    x: Math.min(cw, Math.max(0, rawX)),
-    y: Math.min(ch, Math.max(0, rawY)),
+    x: Number.isFinite(rawX) ? normalizeZero(Math.min(cw, Math.max(0, rawX))) : 0,
+    y: Number.isFinite(rawY) ? normalizeZero(Math.min(ch, Math.max(0, rawY))) : 0,
     inside,
   };
 }
@@ -122,11 +140,15 @@ export function guestRectToStageRect(
   m: StageFrameMetrics,
 ): { x: number; y: number; width: number; height: number } {
   const frame = computePortalFrameRect(m);
+  const rx = safeFinite(rect.x, 0);
+  const ry = safeFinite(rect.y, 0);
+  const rw = Number.isFinite(rect.width) && rect.width > 0 ? rect.width : 0;
+  const rh = Number.isFinite(rect.height) && rect.height > 0 ? rect.height : 0;
   return {
-    x: frame.left + rect.x * frame.scaleX,
-    y: frame.top + rect.y * frame.scaleY,
-    width: rect.width * frame.scaleX,
-    height: rect.height * frame.scaleY,
+    x: safeFinite(frame.left + rx * frame.scaleX, frame.left),
+    y: safeFinite(frame.top + ry * frame.scaleY, frame.top),
+    width: Math.max(0, safeFinite(rw * frame.scaleX, 0)),
+    height: Math.max(0, safeFinite(rh * frame.scaleY, 0)),
   };
 }
 

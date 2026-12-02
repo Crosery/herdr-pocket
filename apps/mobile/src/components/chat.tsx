@@ -1204,15 +1204,29 @@ function ShellChatView({ agent, active, bottomInset }: { agent: Agent; active: b
   });
 
   useEffect(() => {
+    setLiveScreen("");
+  }, [agent.key]);
+
+  useEffect(() => {
     if (!active) return;
-    return subscribe(agent.deviceId, "terminal", { agent: agent.key, history: 180 }, (ev) => {
-      if (ev?.kind === "terminal" && ev.screen) {
-        const s = ev.screen as { text?: string; ansi?: string };
-        if (typeof s.text === "string" || typeof s.ansi === "string") {
-          setLiveScreen(s.text || s.ansi || "");
+    return subscribe(
+      agent.deviceId,
+      "terminal",
+      { agent: agent.key, history: 180 },
+      (ev) => {
+        if (ev?.kind === "terminal" && ev.screen) {
+          const s = ev.screen as { text?: string; ansi?: string };
+          if (typeof s.text === "string" || typeof s.ansi === "string") {
+            setLiveScreen(s.text || s.ansi || "");
+          }
         }
-      }
-    });
+      },
+      (st) => {
+        if (st?.status === "error" || st?.code === "not_found") {
+          setLiveScreen("");
+        }
+      },
+    );
   }, [active, agent.deviceId, agent.key]);
 
   const rawText = liveScreen || q.data?.text || q.data?.ansi || "";
@@ -1337,7 +1351,9 @@ function SessionChatView({
   // positions do not continue the old one's. A moment without a match keeps the last one, but only
   // while the same program runs: when the terminal runs another one (agy quit, codex started; or back
   // at the shell), the chat follows the terminal and never shows the previous program's conversation.
-  const program = agentProgram(agent) ?? undefined;
+  const exitedToShell = Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
+  const program = (exitedToShell ? "shell" : agentProgram(agent)) ?? undefined;
+  const [sessionEnded, setSessionEnded] = useState(false);
   const [sessionState, setSessionState] = useState<{
     agentKey: string;
     propSession: string | undefined;
@@ -1350,16 +1366,33 @@ function SessionChatView({
     program,
   }));
   let session = sessionState.session;
-  if (sessionState.agentKey !== agent.key || isOtherProgram(sessionState.program, program)) {
+  const pidDropped = Boolean(sessionState.program?.startsWith("pid:") && !program && !agent.sessionKey);
+  const shellExited = Boolean(!sub && exitedToShell && !agent.sessionKey);
+  const droppedToEmpty = Boolean(
+    !sub && sessionState.agentKey === agent.key && sessionState.propSession && !agent.sessionKey && (!program || program === "shell"),
+  );
+  if (sessionState.agentKey !== agent.key || isOtherProgram(sessionState.program, program) || pidDropped || shellExited || droppedToEmpty) {
+    const sameAgent = sessionState.agentKey === agent.key;
+    const hadSession = Boolean(sessionState.session);
     session = agent.sessionKey;
     setSessionState({ agentKey: agent.key, propSession: agent.sessionKey, session, program });
+    if (sameAgent && hadSession && !agent.sessionKey && (exitedToShell || pidDropped || program === "shell" || droppedToEmpty)) {
+      if (!sessionEnded) setSessionEnded(true);
+    } else if (agent.sessionKey) {
+      if (sessionEnded) setSessionEnded(false);
+    } else if (!sameAgent) {
+      setSessionEnded(shellExited);
+    }
   } else if (agent.sessionKey && agent.sessionKey !== sessionState.propSession) {
     // Only follow `agent.sessionKey` when the prop itself changes to a new non-empty value:
     // a transient `undefined` keeps the last known session, and a lagging prop won't revert a newer `q.data.sessionKey`.
     session = agent.sessionKey;
     setSessionState({ agentKey: agent.key, propSession: agent.sessionKey, session, program: program ?? sessionState.program });
+    if (sessionEnded) setSessionEnded(false);
   } else if (program && !sessionState.program) {
     setSessionState((prev) => ({ ...prev, program }));
+  } else if (shellExited && !sessionEnded) {
+    setSessionEnded(true);
   }
   const [streamState, setStreamState] = useState<"connecting" | "live" | "stale" | "error">("connecting");
   const [waitingForSession, setWaitingForSession] = useState(() => !sub && !agent.sessionKey);
@@ -1378,6 +1411,8 @@ function SessionChatView({
   // Everything received for this conversation, by id. The newest page slides forward as the agent works;
   // without this, events between the older pages and the current page would silently disappear.
   const [liveEvents, setLiveEvents] = useState<ConvEvent[]>([]);
+  const liveEventsRef = useRef<ConvEvent[]>(liveEvents);
+  liveEventsRef.current = liveEvents;
   // Another conversation starts empty, and each newest page the query brings is merged in. Done while
   // rendering (React's way to adjust state to new props), so a frame never shows the old conversation.
   const resSessionKey = q.data?.sessionKey?.trim() || undefined;
@@ -1482,7 +1517,21 @@ function SessionChatView({
       } else if (event?.kind === "stale") setStreamState("stale");
       else if (event?.kind === "alive") setStreamState("live");
     }, (state) => {
-      const noSession = state.code === "not_found" && !sub && !session;
+      const noSession = state.code === "not_found" && !sub;
+      if (state.code === "not_found" && !sub) {
+        const hadActive = Boolean(session || liveEventsRef.current.length > 0);
+        setSessionState((prev) => ({
+          agentKey: agent.key,
+          propSession: agent.sessionKey,
+          session: undefined,
+          program: program ?? prev.program,
+        }));
+        setLiveEvents([]);
+        setOlder([]);
+        setOlderCursor(undefined);
+        recordMobileSessionEvents(agent.key, []);
+        setSessionEnded(hadActive || exitedToShell);
+      }
       setWaitingForSession(noSession);
       setStreamState(state.status === "open" ? "live" : "error");
       // A stream that reopens after a drop may have missed events; the page query fills them in.
@@ -1490,6 +1539,7 @@ function SessionChatView({
         failures.current = 0;
         clearTimeout(retry);
         retry = undefined;
+        setSessionEnded(false);
         if (opened) void q.refetch();
         opened = true;
       } else if (!noSession) {
@@ -1826,11 +1876,14 @@ function SessionChatView({
     return <EmptyState mood="waiting" title="对话没加载出来" body={(q.error as Error).message} action={<PocketButton variant="text" onPress={() => q.refetch()}>再试一次</PocketButton>} />;
   }
   if (sub && !rows.length) return <EmptyState mood="sleepy" title="还没有对话" />;
+  const showEndedRecovery = !sub && (sessionEnded || (exitedToShell && !agent.sessionKey));
   const connectionNote = !linkOnline && streamState !== "live"
     ? "和服务器断开了，正在重连"
-    : streamState === "stale" || (streamState === "error" && !waitingForSession)
-      ? "实时更新暂时中断，正在重试"
-      : q.isError && streamState !== "live" ? "对话同步失败，正在重试" : null;
+    : showEndedRecovery
+      ? null
+      : streamState === "stale" || (streamState === "error" && !waitingForSession)
+        ? "实时更新暂时中断，正在重试"
+        : q.isError && streamState !== "live" ? "对话同步失败，正在重试" : null;
 
   return (
     <SubCtx.Provider value={subCtx}>
@@ -1889,20 +1942,61 @@ function SessionChatView({
           keyboardDismissMode="interactive"
           extraData={subCtx}
         />
-        {/* A new agent has no conversation until its first turn: say so instead of showing a blank page. */}
+        {/* A new agent has no conversation until its first turn, or previous session exited/crashed. */}
         {!sub && !rows.length && !q.isLoading ? (
-          <View pointerEvents="none" style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: bottomInset, justifyContent: "center" }}>
+          <View
+            pointerEvents={showEndedRecovery && onSwitchToTerminal ? "box-none" : "none"}
+            style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: bottomInset, justifyContent: "center" }}
+          >
             <EmptyState
-              mood={working ? "default" : "waiting"}
-              title={working ? "它开始干活了" : "还没有对话"}
+              mood={showEndedRecovery ? "waiting" : working ? "default" : "waiting"}
+              title={showEndedRecovery ? "终端会话已退出" : working ? "它开始干活了" : "还没有对话"}
               body={
-                working
-                  ? "第一条消息一到，就会出现在这里。"
-                  : waitingForSession
-                    ? "它刚开好，还在等第一句话。在下面说一句，对话就从这里开始。"
-                    : "在下面说一句，对话就会出现在这里。"
+                showEndedRecovery
+                  ? "原会话进程已退出或崩溃，旧对话画面已清空。可切到终端检查，或在下方发消息重新开始。"
+                  : working
+                    ? "第一条消息一到，就会出现在这里。"
+                    : waitingForSession
+                      ? "它刚开好，还在等第一句话。在下面说一句，对话就从这里开始。"
+                      : "在下面说一句，对话就会出现在这里。"
+              }
+              action={
+                showEndedRecovery && onSwitchToTerminal ? (
+                  <PocketButton variant="soft" icon="console" onPress={onSwitchToTerminal}>
+                    查看终端
+                  </PocketButton>
+                ) : undefined
               }
             />
+          </View>
+        ) : null}
+        {showEndedRecovery && rows.length > 0 ? (
+          <View
+            style={{
+              position: "absolute",
+              top: 6,
+              left: space.lg,
+              right: space.lg,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: space.sm,
+              paddingHorizontal: space.md,
+              paddingVertical: space.xs,
+              borderRadius: radius.md,
+              backgroundColor: p.surface2,
+              borderWidth: 1,
+              borderColor: p.divider,
+            }}
+          >
+            <MaterialCommunityIcons name="alert-circle-outline" size={16} color={p.accentText} />
+            <Text style={{ flex: 1, minWidth: 0, color: p.ink, fontSize: 12 }}>
+              终端会话已退出，旧记录已清空
+            </Text>
+            {onSwitchToTerminal ? (
+              <PocketButton variant="soft" onPress={onSwitchToTerminal}>
+                查看终端
+              </PocketButton>
+            ) : null}
           </View>
         ) : null}
         <View pointerEvents="box-none" style={{ position: "absolute", right: 10, bottom: bottomInset + space.md, alignItems: "flex-end", gap: 6 }}>

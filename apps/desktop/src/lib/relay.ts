@@ -370,6 +370,10 @@ interface Sub {
   onState?: StreamCb;
   via?: DirectLink;
   delivered?: number;
+  /** True after offline/error/seq-gap so the next subscribe requests full history instead of history: 0. */
+  needsFullResync?: boolean;
+  /** Last observed `terminal_data` sequence number for gap detection. */
+  lastTermSeq?: number;
 }
 
 interface DirectTryState {
@@ -611,7 +615,11 @@ class SocketClient {
     }
     if (!this.closed) setLink(code === 4001 ? "unauthorized" : "offline", reason);
     for (const s of subs) {
-      if (!s.via) safely(() => s.onState?.({ kind: "stale", error: "连接断开" }));
+      if (!s.via) {
+        s.needsFullResync = true;
+        s.lastTermSeq = undefined;
+        safely(() => s.onState?.({ kind: "stale", error: "连接断开" }));
+      }
     }
     for (const p of pending) {
       clearTimeout(p.timer);
@@ -851,11 +859,16 @@ class SocketClient {
         // Respect backoff for unreachable remote hosts across reconnects; local loopback still dials immediately.
         this.tryDirectAll(false);
         for (const d of f.devices) {
-          if (d.kind === "host" && d.online) this.scheduleSpacesRefresh(d.id, 0);
+          if (d.kind === "host" && d.online) {
+            this.resubscribeHostStreams(d.id, false);
+            this.scheduleSpacesRefresh(d.id, 0);
+          }
         }
         break;
       }
-      case "device":
+      case "device": {
+        const prevDevice = liveStore.get().devices[f.device.id];
+        const wasOffline = prevDevice ? !prevDevice.online : false;
         liveStore.set((prev) => ({
           ...prev,
           devices: { ...prev.devices, [f.device.id]: f.device },
@@ -864,13 +877,21 @@ class SocketClient {
         if (f.device.kind === "host") {
           if (f.device.online) {
             maybeAutoUpgradeLocalHost();
+            this.resubscribeHostStreams(f.device.id, wasOffline);
             this.tryDirect(f.device.id, true);
             this.scheduleSpacesRefresh(f.device.id, 0);
           } else {
+            for (const s of this.subs.values()) {
+              if (s.to === f.device.id) {
+                s.needsFullResync = true;
+                s.lastTermSeq = undefined;
+              }
+            }
             this.closeDirectForOfflineHost(f.device.id);
           }
         }
         break;
+      }
       case "device_removed":
         this.closeDirectFor(f.id);
         this.clearSpaceTimer(f.id);
@@ -916,9 +937,14 @@ class SocketClient {
             f.error.code === "unsupported"
           ) {
             this.subs.delete(f.id);
+          } else {
+            s.needsFullResync = true;
+            s.lastTermSeq = undefined;
           }
           s.onState?.({ kind: "error", code: f.error.code, error: f.error.message });
         } else {
+          s.needsFullResync = false;
+          s.lastTermSeq = undefined;
           s.onState?.({ kind: "live", result: f.result });
         }
         break;
@@ -926,6 +952,15 @@ class SocketClient {
       case "stream_event": {
         const sub = this.subs.get(f.id);
         if (sub) {
+          const ev = f.event as { kind?: string; seq?: number } | null | undefined;
+          if (sub.stream === "terminal" && ev?.kind === "terminal_data" && typeof ev.seq === "number") {
+            if (sub.lastTermSeq !== undefined && ev.seq > sub.lastTermSeq + 1) {
+              logger.warn("stream", `terminal_data seq gap on ${sub.to} (${sub.lastTermSeq} -> ${ev.seq}); triggering full resync`);
+              this.resubscribeSingleStream(sub);
+              break;
+            }
+            sub.lastTermSeq = ev.seq;
+          }
           if (countsAsDeliveredStreamEvent(sub.stream, f.event)) {
             sub.delivered = (sub.delivered ?? 0) + 1;
           }
@@ -989,9 +1024,11 @@ class SocketClient {
   }
 
   private streamParamsFor(s: Sub): unknown {
-    // When re-homing or reconnecting an already-populated terminal stream, request history: 0 so 600 scrollback lines never replay.
+    // Only omit scrollback history when seamlessly re-homing a healthy, unbroken terminal stream.
+    // After offline drops, stream errors, or seq gaps (`needsFullResync`), preserve full history so no bytes are lost.
     if (
       s.stream === "terminal" &&
+      !s.needsFullResync &&
       (s.delivered ?? 0) > 0 &&
       s.params &&
       typeof s.params === "object" &&
@@ -1008,6 +1045,46 @@ class SocketClient {
       ? s.via.subscribe(s.id, s.stream, params)
       : this.send({ type: "stream_subscribe", id: s.id, to: s.to, stream: s.stream, params });
     if (!sent) s.onState?.({ kind: "stale", error: "连接断开" });
+  }
+
+  private resubscribeSingleStream(s: Sub): void {
+    if (this.closed) return;
+    if (this.subs.get(s.id) !== s) return;
+    const link = this.direct.get(s.to);
+    const activeDirect = this.canHostStreamsOnDirect(link) ? link : undefined;
+    const relayReady = this.ws?.readyState === WebSocket.OPEN;
+    if (s.via) s.via.unsubscribe(s.id);
+    else if (relayReady) this.send({ type: "stream_unsubscribe", id: s.id, to: s.to });
+    this.subs.delete(s.id);
+    s.id = `s${++this.seq}`;
+    s.via = activeDirect;
+    s.needsFullResync = true;
+    s.lastTermSeq = undefined;
+    this.subs.set(s.id, s);
+    if (s.via || relayReady) {
+      this.openStream(s);
+    }
+  }
+
+  private resubscribeHostStreams(hostId: string, forceAll: boolean): void {
+    if (this.closed) return;
+    const link = this.direct.get(hostId);
+    const activeDirect = this.canHostStreamsOnDirect(link) ? link : undefined;
+    const relayReady = this.ws?.readyState === WebSocket.OPEN;
+    if (!activeDirect && !relayReady) return;
+    for (const s of [...this.subs.values()]) {
+      if (s.to !== hostId) continue;
+      if (!forceAll && !s.needsFullResync) continue;
+      if (s.via) s.via.unsubscribe(s.id);
+      else if (relayReady) this.send({ type: "stream_unsubscribe", id: s.id, to: hostId });
+      this.subs.delete(s.id);
+      s.id = `s${++this.seq}`;
+      s.via = activeDirect;
+      s.needsFullResync = true;
+      s.lastTermSeq = undefined;
+      this.subs.set(s.id, s);
+      this.openStream(s);
+    }
   }
 
   private canHostStreamsOnDirect(link: DirectLink | undefined): link is DirectLink {
@@ -1374,6 +1451,12 @@ class SocketClient {
       if (t) {
         if (link.connectedDurationMs > 30_000) t.stallEvictions = 0;
         if (t.next !== Infinity) t.next = Date.now() + 3_000;
+      }
+    }
+    for (const s of this.subs.values()) {
+      if (s.to === link.to && s.via === link) {
+        s.needsFullResync = true;
+        s.lastTermSeq = undefined;
       }
     }
     this.rehome(link.to);

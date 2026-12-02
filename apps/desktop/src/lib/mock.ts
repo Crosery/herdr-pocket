@@ -709,6 +709,12 @@ function demoWindowsForHost(hostId: string): RemoteWindowInfo[] {
   ];
 }
 
+type MockAiBrowserPage = { label: string; title: string; url: string; active: boolean };
+
+function withAiBrowserPages(item: PortalItem, pages: MockAiBrowserPage[]): PortalItem {
+  return { ...item, aiBrowserPages: pages } as PortalItem;
+}
+
 const demoPortals: PortalItem[] = [
   {
     id: "ptl-demo-oauth",
@@ -803,52 +809,73 @@ const demoPortals: PortalItem[] = [
     createdAt: now - 5 * min,
     updatedAt: now - 40_000,
   },
-  {
-    id: "ptl-aib-ai-1",
-    hostId: "dev-mac",
-    kind: "browser",
-    title: "AI 调研 · 国际空间站",
-    subtitle: "已点击「最新发布」 · https://search.bilibili.com/all?keyword=国际空间站&order=pubdate",
-    url: "https://search.bilibili.com/all?keyword=%E5%9B%BD%E9%99%85%E7%A9%BA%E9%97%B4%E7%AB%99&order=pubdate",
-    canInteract: true,
-    width: 1280,
-    height: 800,
-    createdAt: now - 2 * min,
-    updatedAt: now - 15_000,
-    aiBrowserSpaceId: "ai-1",
-    aiBrowserPageLabel: "p2",
-    aiBrowserOwnership: "agentWorking",
-    aiBrowserStatusText: "已点击「最新发布」，捕获接口 HTTP 200（42 条结果）",
-    aiBrowserNetworkCount: 3,
-    aiBrowserCursor: {
-      x: 588,
-      y: 192,
-      viewportW: 1280,
-      viewportH: 800,
-      box: { x: 525, y: 168, width: 120, height: 44 },
-      label: "点击 最新发布",
-      op: "click",
-      at: now,
+  withAiBrowserPages(
+    {
+      id: "ptl-aib-ai-1",
+      hostId: "dev-mac",
+      kind: "browser",
+      title: "AI 调研 · 国际空间站",
+      subtitle: "已点击「最新发布」 · https://search.bilibili.com/all?keyword=国际空间站&order=pubdate",
+      url: "https://search.bilibili.com/all?keyword=%E5%9B%BD%E9%99%85%E7%A9%BA%E9%97%B4%E7%AB%99&order=pubdate",
+      canInteract: true,
+      width: 1280,
+      height: 800,
+      createdAt: now - 2 * min,
+      updatedAt: now - 15_000,
+      aiBrowserSpaceId: "ai-1",
+      aiBrowserPageLabel: "p2",
+      aiBrowserOwnership: "agentWorking",
+      aiBrowserStatusText: "已点击「最新发布」，捕获接口 HTTP 200（42 条结果）",
+      aiBrowserNetworkCount: 3,
+      aiBrowserCursor: {
+        x: 588,
+        y: 192,
+        viewportW: 1280,
+        viewportH: 800,
+        box: { x: 525, y: 168, width: 120, height: 44 },
+        label: "点击 最新发布",
+        op: "click",
+        at: now,
+      },
     },
-  },
-  {
-    id: "ptl-aib-ai-2",
-    hostId: "dev-mac",
-    kind: "browser",
-    title: "OAuth 授权确认 · 本地调试",
-    subtitle: "等待你完成登录授权确认 · https://accounts.example.com/oauth/authorize",
-    url: "https://accounts.example.com/oauth/authorize?client_id=demo-pocket",
-    canInteract: true,
-    width: 1280,
-    height: 800,
-    createdAt: now - 4 * min,
-    updatedAt: now - 8_000,
-    aiBrowserSpaceId: "ai-2",
-    aiBrowserPageLabel: "p1",
-    aiBrowserOwnership: "agentHandoff",
-    aiBrowserStatusText: "需要你完成一次二次验证授权后点击交还 AI",
-    aiBrowserNetworkCount: 1,
-  },
+    [
+      { label: "p1", title: "哔哩哔哩 (゜-゜)つロ 干杯~-bilibili", url: "https://www.bilibili.com/", active: false },
+      {
+        label: "p2",
+        title: "国际空间站 - 搜索结果 - 哔哩哔哩",
+        url: "https://search.bilibili.com/all?keyword=%E5%9B%BD%E9%99%85%E7%A9%BA%E9%97%B4%E7%AB%99&order=pubdate",
+        active: true,
+      },
+    ],
+  ),
+  withAiBrowserPages(
+    {
+      id: "ptl-aib-ai-2",
+      hostId: "dev-mac",
+      kind: "browser",
+      title: "OAuth 授权确认 · 本地调试",
+      subtitle: "等待你完成登录授权确认 · https://accounts.example.com/oauth/authorize",
+      url: "https://accounts.example.com/oauth/authorize?client_id=demo-pocket",
+      canInteract: true,
+      width: 1280,
+      height: 800,
+      createdAt: now - 4 * min,
+      updatedAt: now - 8_000,
+      aiBrowserSpaceId: "ai-2",
+      aiBrowserPageLabel: "p1",
+      aiBrowserOwnership: "agentHandoff",
+      aiBrowserStatusText: "需要你完成一次二次验证授权后点击交还 AI",
+      aiBrowserNetworkCount: 1,
+    },
+    [
+      {
+        label: "p1",
+        title: "OAuth 授权确认 · Demo App",
+        url: "https://accounts.example.com/oauth/authorize?client_id=demo-pocket",
+        active: true,
+      },
+    ],
+  ),
 ];
 
 function buildDemoSpacePreviewSvg(opts: {
@@ -2655,24 +2682,32 @@ export const mockApi = {
           net: [],
         };
         demoBrowserSpaces.unshift(created);
-        const portalItem: PortalItem = {
-          id: portalId,
-          hostId: to,
-          kind: "browser",
-          title: label,
-          subtitle: url,
-          url,
-          canInteract: true,
-          width: 1280,
-          height: 800,
-          createdAt: created.createdAt,
-          updatedAt: created.updatedAt,
-          aiBrowserSpaceId: newId,
-          aiBrowserPageLabel: "p1",
-          aiBrowserOwnership: created.ownership,
-          aiBrowserStatusText: created.statusText,
-          aiBrowserNetworkCount: 0,
-        };
+        const portalItem: PortalItem = withAiBrowserPages(
+          {
+            id: portalId,
+            hostId: to,
+            kind: "browser",
+            title: label,
+            subtitle: url,
+            url,
+            canInteract: true,
+            width: 1280,
+            height: 800,
+            createdAt: created.createdAt,
+            updatedAt: created.updatedAt,
+            aiBrowserSpaceId: newId,
+            aiBrowserPageLabel: "p1",
+            aiBrowserOwnership: created.ownership,
+            aiBrowserStatusText: created.statusText,
+            aiBrowserNetworkCount: 0,
+          },
+          created.pages.map((p) => ({
+            label: p.label,
+            title: p.title,
+            url: p.url,
+            active: p.label === created.activePage,
+          })),
+        );
         demoPortals.unshift(portalItem);
         emitMockPortalEvent("opened", portalItem);
         return {
@@ -2766,6 +2801,12 @@ export const mockApi = {
         ptl.aiBrowserOwnership = sp.ownership;
         ptl.aiBrowserStatusText = sp.statusText;
         ptl.aiBrowserPageLabel = sp.activePage;
+        (ptl as PortalItem & { aiBrowserPages?: MockAiBrowserPage[] }).aiBrowserPages = sp.pages.map((p) => ({
+          label: p.label,
+          title: p.title,
+          url: p.url,
+          active: p.label === sp.activePage,
+        }));
         const curPg = sp.pages.find((p) => p.label === sp.activePage);
         if (curPg) ptl.url = curPg.url;
         emitMockPortalEvent("updated", ptl);

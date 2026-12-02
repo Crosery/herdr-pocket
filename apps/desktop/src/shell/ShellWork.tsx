@@ -8,7 +8,9 @@ import { ChatTimelineRows } from "../components/ChatTimeline";
 import { DiffTabView, GitPanel } from "../components/GitPanel";
 import { XiaoyangOrb, VendorIcon, mascotAssetPath, resolveCallMascotMood, resolveVendor } from "../components/MascotAndVendor";
 import { PortalTabPane } from "../components/PortalTabPane";
+import { AiBrowserFloatingPiP } from "../components/AiBrowserFloatingPiP";
 import { AiBrowserTabPane } from "../components/AiBrowserTabPane";
+import { countBrowserTopbarSummary } from "../lib/browserTabBadges";
 import { browserHubCacheStore, countBrowserAgentSpacesFromKey, selectBrowserHandoffKey } from "../components/BrowserSpacesHub";
 import { countTrackedLostFromKey, restoreCacheStore, selectTrackedLostKey } from "../components/SessionRecoveryModal";
 import { PortalViewerModal } from "../components/PortalViewerModal";
@@ -484,6 +486,9 @@ const TabChip = memo(function TabChip({
   const aiHandoff = portalStore.use((s) =>
     aiPortalId ? s.itemsById[aiPortalId]?.aiBrowserOwnership === "agentHandoff" : false,
   );
+  const aiWorking = portalStore.use((s) =>
+    aiPortalId ? s.itemsById[aiPortalId]?.aiBrowserOwnership === "agentWorking" : false,
+  );
   const isGlobalAiBrowser =
     (primaryContent.kind === "ai-browser" || primaryContent.kind === "web") && Boolean(primaryContent.globalPinned);
   const title = contentTitle(primaryContent, agent, waitingInitialSync);
@@ -589,7 +594,7 @@ const TabChip = memo(function TabChip({
       ) : (
         <span className="v3-tab-label truncate">{shownLabel}</span>
       )}
-      {group === "working" ? <span className="v3-spinner small" aria-label="运行中" /> : null}
+      {group === "working" || aiWorking ? <span className="v3-spinner small" aria-label="运行中" /> : null}
       {group === "blocked" || aiHandoff ? <span className="v3-dot blocked" aria-label="需要你" /> : null}
       {group === "done" ? <span className="v3-dot done" aria-label="已完成" /> : null}
       {isGlobalAiBrowser ? (
@@ -683,12 +688,25 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
   const devices = liveStore.use((s) => s.devices);
   const spacesMap = liveStore.use((s) => s.spaces);
   const portalItems = portalStore.use((s) => s.itemsById);
+  const hubSpacesByHost = browserHubCacheStore.use((s) => s.spacesByHost);
   const hubHandoffKey = browserHubCacheStore.use(selectBrowserHandoffKey);
+  const nativeBrowserSpaces = useBrowserSpaces().spaces;
   const restoreLostKey = restoreCacheStore.use(selectTrackedLostKey);
   const browserAgentSpaces = useMemo(
     () => countBrowserAgentSpacesFromKey(portalItems, hubHandoffKey),
     [hubHandoffKey, portalItems],
   );
+  const browserTopbarSummary = useMemo(
+    () =>
+      countBrowserTopbarSummary(
+        Object.values(portalItems) as unknown as Array<Record<string, unknown>>,
+        hubSpacesByHost as unknown as Record<string, ReadonlyArray<Record<string, unknown>>>,
+        nativeBrowserSpaces as unknown as ReadonlyArray<Record<string, unknown>>,
+      ),
+    [hubSpacesByHost, nativeBrowserSpaces, portalItems],
+  );
+  const browserRunningCount = Math.max(browserAgentSpaces.running, browserTopbarSummary.running);
+  const browserHandoffCount = Math.max(browserAgentSpaces.handoff, browserTopbarSummary.handoff);
   const trackedLostCount = useMemo(() => {
     if (!restoreLostKey) return 0;
     const onlineIds = new Set(
@@ -1110,21 +1128,30 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
         >
           <Globe size={14} />
           <span>浏览器</span>
-          {browserAgentSpaces.running > 0 ? (
+          {browserRunningCount > 0 ? (
             <span
-              className={`bhub-nav-badge${browserAgentSpaces.handoff > 0 ? "" : " is-running"}`}
+              className={`bhub-nav-badge${browserHandoffCount > 0 ? "" : " is-running"}`}
               aria-label={
-                browserAgentSpaces.handoff > 0
-                  ? `${browserAgentSpaces.running} 个浏览器空间由 AI 运行，其中 ${browserAgentSpaces.handoff} 个待你处理`
-                  : `${browserAgentSpaces.running} 个浏览器空间由 AI 在后台运行`
+                browserHandoffCount > 0
+                  ? `${browserRunningCount} 个浏览器空间由 AI 运行，其中 ${browserHandoffCount} 个待你处理`
+                  : `${browserRunningCount} 个浏览器空间由 AI 在后台运行`
               }
               title={
-                browserAgentSpaces.handoff > 0
-                  ? `${browserAgentSpaces.handoff} 个浏览器空间待你处理，点击查看`
+                browserHandoffCount > 0
+                  ? `${browserHandoffCount} 个浏览器空间待你处理，点击查看`
                   : "AI 正在后台使用浏览器，点击查看"
               }
             >
-              {browserAgentSpaces.running}
+              <span className="bhub-nav-pulse" aria-hidden="true" />
+              {browserRunningCount}
+            </span>
+          ) : browserTopbarSummary.totalSpaces > 0 ? (
+            <span
+              className="bhub-nav-badge is-neutral"
+              aria-label={`当前已打开 ${browserTopbarSummary.totalSpaces} 个浏览器空间（共 ${browserTopbarSummary.totalPages} 个标签页）`}
+              title={`已打开 ${browserTopbarSummary.totalSpaces} 个浏览器空间 · ${browserTopbarSummary.totalPages} 个标签页`}
+            >
+              {browserTopbarSummary.totalSpaces}
             </span>
           ) : null}
           <SpatialHint text={shortcutText("toggleBrowser")} corner="tr" />
@@ -3211,6 +3238,7 @@ export const ShellMain = memo(function ShellMain({
           />
         </div>
       ))}
+      <AiBrowserFloatingPiP />
     </div>
   );
 });

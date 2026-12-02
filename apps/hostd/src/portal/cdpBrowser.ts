@@ -13,6 +13,7 @@ import type {
 } from "@herdr-pocket/protocol";
 import { CONFIG_DIR } from "../config.ts";
 import { findPrograms } from "../create.ts";
+import { downscaleJpegToFit } from "./thumbResize.ts";
 
 export interface RunningCefEndpoint {
   wsEndpoint: string;
@@ -441,6 +442,7 @@ export class CdpSession {
   readonly browserContextId?: string;
   private readonly isSoftwareRenderer: boolean;
   private managedExternally = false;
+  private externalResizeHandler: ((width: number, height: number, dpr: number) => Promise<void>) | null = null;
   private ws: WebSocket | null = null;
   private nextId = 1;
   private pending = new Map<number, CdpPending>();
@@ -466,7 +468,10 @@ export class CdpSession {
   private docWatermarkSeq = 0;
   private networkEntries: BrowserNetworkEntry[] = [];
   private networkById = new Map<string, BrowserNetworkEntry>();
-  private networkWatchers = new Set<(entry: BrowserNetworkEntry) => void>();
+  private networkWatchers = new Set<{
+    onEntry: (entry: BrowserNetworkEntry) => void;
+    onClose: (err: Error) => void;
+  }>();
   private networkChangeListeners = new Set<() => void>();
   private activeDialog: CdpDialogState | null = null;
   private cursorOverlay: BrowserCursorOverlay | null = null;
@@ -522,11 +527,15 @@ export class CdpSession {
   private async startScreencastNow(): Promise<void> {
     if (this.closed || !this.ws) return;
     this.screencastActive = true;
-    const targetW = Math.min(2560, Math.max(320, Math.round(this.screencastMaxW)));
-    const targetH = Math.max(240, Math.round((targetW * this.viewportH) / Math.max(1, this.viewportW)));
+    const safeMaxW = Number.isFinite(this.screencastMaxW) && this.screencastMaxW > 0 ? this.screencastMaxW : VIEWPORT_W;
+    const safeVpW = Number.isFinite(this.viewportW) && this.viewportW > 0 ? this.viewportW : VIEWPORT_W;
+    const safeVpH = Number.isFinite(this.viewportH) && this.viewportH > 0 ? this.viewportH : VIEWPORT_H;
+    const safeQuality = Number.isFinite(this.screencastQuality) ? Math.min(90, Math.max(40, Math.round(this.screencastQuality))) : 68;
+    const targetW = Math.min(2560, Math.max(320, Math.round(safeMaxW)));
+    const targetH = Math.max(240, Math.round((targetW * safeVpH) / Math.max(1, safeVpW)));
     await this.cdp("Page.startScreencast", {
       format: "jpeg",
-      quality: this.screencastQuality,
+      quality: safeQuality,
       maxWidth: targetW,
       maxHeight: targetH,
       everyNthFrame: 1,
@@ -706,9 +715,16 @@ export class CdpSession {
       }
     }
 
+    if (this.closed) {
+      throw new Error("浏览器已关闭");
+    }
+
     const entry = await new Promise<BrowserNetworkEntry>((resolve, reject) => {
+      let settled = false;
       const timer = setTimeout(() => {
-        this.networkWatchers.delete(onEntry);
+        if (settled) return;
+        settled = true;
+        this.networkWatchers.delete(watcher);
         const cachedHits = this.networkEntries
           .filter((e) => e.fromCache && matchUrlFilter(e.url, filter))
           .slice(-3)
@@ -719,13 +735,23 @@ export class CdpSession {
         reject(new Error(`等待接口响应超时（${timeoutMs}ms）：${filter}${hint}`));
       }, timeoutMs);
       timer.unref?.();
-      const onEntry = (e: BrowserNetworkEntry) => {
-        if (!matches(e)) return;
-        clearTimeout(timer);
-        this.networkWatchers.delete(onEntry);
-        resolve({ ...e });
+      const watcher = {
+        onEntry: (e: BrowserNetworkEntry) => {
+          if (settled || !matches(e)) return;
+          settled = true;
+          clearTimeout(timer);
+          this.networkWatchers.delete(watcher);
+          resolve({ ...e });
+        },
+        onClose: (err: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          this.networkWatchers.delete(watcher);
+          reject(err);
+        },
       };
-      this.networkWatchers.add(onEntry);
+      this.networkWatchers.add(watcher);
     });
 
     const body = opts?.includeBody !== false ? await this.getNetworkBody(entry.requestId).catch(() => undefined) : undefined;
@@ -777,15 +803,20 @@ export class CdpSession {
   }
 
   private notifyNetworkWatchers(entry: BrowserNetworkEntry): void {
-    for (const w of [...this.networkWatchers]) w(entry);
+    for (const w of [...this.networkWatchers]) w.onEntry(entry);
     for (const cb of this.networkChangeListeners) cb();
   }
 
   async connect(
     pageWsUrl: string,
-    opts?: { skipInitialNavigate?: boolean; skipDeviceMetricsOverride?: boolean },
+    opts?: {
+      skipInitialNavigate?: boolean;
+      skipDeviceMetricsOverride?: boolean;
+      externalResize?: (width: number, height: number, dpr: number) => Promise<void>;
+    },
   ): Promise<void> {
     this.managedExternally = Boolean(opts?.skipDeviceMetricsOverride);
+    this.externalResizeHandler = opts?.externalResize ?? null;
     const ws = new WebSocket(pageWsUrl);
     this.ws = ws;
     await new Promise<void>((resolve, reject) => {
@@ -1016,7 +1047,25 @@ export class CdpSession {
   }
 
   async navigateTo(url: string, timeoutMs = 15_000): Promise<{ url: string; title: string }> {
-    const next = /^(?:https?|about|file):/i.test(url) ? url : `https://${url}`;
+    const raw = typeof url === "string" ? url.trim() : "";
+    if (!raw) {
+      throw new Error("导航 URL 不能为空");
+    }
+    let next: string;
+    if (/^about:/i.test(raw)) {
+      if (raw.toLowerCase() !== "about:blank") {
+        throw new Error(`不允许导航到不安全的 about 协议地址：${raw}`);
+      }
+      next = "about:blank";
+    } else if (/^(?:https?|file):\/\//i.test(raw)) {
+      next = raw;
+    } else if (/^(?:javascript|data|vbscript|blob|filesystem|chrome|chrome-extension|devtools|view-source|ws|wss|ftp|mailto|tel):/i.test(raw)) {
+      throw new Error(`不允许导航到不安全的协议地址：${raw}`);
+    } else if (/^[a-z][a-z0-9+.-]*:/i.test(raw) && !/^[a-z0-9.-]+:\d+(?:[/?#]|$)/i.test(raw)) {
+      throw new Error(`不支持的 URL 协议：${raw}`);
+    } else {
+      next = `https://${raw}`;
+    }
     const loadWait = this.waitForLoadSignal(Math.min(timeoutMs, 10_000));
     await this.cdp("Page.navigate", { url: next }, timeoutMs);
     this.url = next;
@@ -1193,10 +1242,12 @@ export class CdpSession {
   }
 
   /** Captures a compact JPEG thumbnail (`data:image/jpeg;base64,...`) suitable for Hub space preview cards. */
-  async captureThumbnail(_maxWidth = 560, quality = 54, timeoutMs = 4_000): Promise<string | null> {
+  async captureThumbnail(maxWidth = 560, quality = 54, timeoutMs = 4_000): Promise<string | null> {
     if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return null;
-    const deadline = Date.now() + Math.max(400, timeoutMs);
-    const q = Math.min(82, Math.max(35, Math.round(quality)));
+    const safeTimeout = Number.isFinite(timeoutMs) ? Math.max(400, timeoutMs) : 4_000;
+    const deadline = Date.now() + safeTimeout;
+    const safeMaxW = Number.isFinite(maxWidth) && maxWidth > 0 ? Math.min(1920, Math.max(64, Math.round(maxWidth))) : 560;
+    const q = Number.isFinite(quality) ? Math.min(82, Math.max(35, Math.round(quality))) : 54;
     return this.enqueueCapture(async () => {
       if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return null;
       const remaining = deadline - Date.now();
@@ -1223,7 +1274,9 @@ export class CdpSession {
           );
         });
         if (typeof r?.data === "string" && r.data) {
-          return `data:image/jpeg;base64,${r.data}`;
+          const rawBuf = Buffer.from(r.data, "base64");
+          const resized = downscaleJpegToFit(rawBuf, safeMaxW, 110_000, q);
+          return `data:image/jpeg;base64,${resized.toString("base64")}`;
         }
       } catch {
         // ignore transient thumbnail errors
@@ -1456,17 +1509,32 @@ export class CdpSession {
       }, timeoutMs);
       timer.unref?.();
       this.pending.set(id, { resolve, reject, timer });
-      this.ws!.send(JSON.stringify({ id, method, params }));
+      try {
+        this.ws!.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
   async setViewport(width: number, height: number, dpr = 1): Promise<void> {
-    if (this.closed || !this.ws || this.managedExternally) return;
+    if (this.closed || !this.ws) return;
+    if (this.managedExternally && !this.externalResizeHandler) return;
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+      return;
+    }
+    const safeDprInput = Number.isFinite(dpr) && dpr > 0 ? dpr : this.viewportDpr || 1;
     const nextW = Math.min(2560, Math.max(320, Math.round(width)));
     const nextH = Math.min(1600, Math.max(240, Math.round(height)));
     // Keep headless CDP screencast at deviceScaleFactor=1 so Chromium `--headless=new` on macOS
     // Retina does not shrink the page into the top-left 1/4 quadrant of the compositor frame.
-    const nextDpr = this.isSoftwareRenderer ? Math.min(1.5, Math.max(1, Math.round(dpr * 2) / 2)) : 1;
+    const nextDpr = this.managedExternally
+      ? Math.min(3, Math.max(1, Math.round(safeDprInput * 2) / 2))
+      : this.isSoftwareRenderer
+        ? Math.min(1.5, Math.max(1, Math.round(safeDprInput * 2) / 2))
+        : 1;
     this.hasExplicitViewport = true;
     if (
       Math.abs(nextW - this.viewportW) <= 4 &&
@@ -1479,12 +1547,16 @@ export class CdpSession {
     this.viewportH = nextH;
     this.viewportDpr = nextDpr;
     this.screencastMaxW = Math.min(2560, Math.max(640, Math.round(nextW * nextDpr)));
-    await this.cdp("Emulation.setDeviceMetricsOverride", {
-      width: nextW,
-      height: nextH,
-      deviceScaleFactor: nextDpr,
-      mobile: false,
-    }).catch(() => {});
+    if (this.managedExternally && this.externalResizeHandler) {
+      await this.externalResizeHandler(nextW, nextH, nextDpr).catch(() => {});
+    } else {
+      await this.cdp("Emulation.setDeviceMetricsOverride", {
+        width: nextW,
+        height: nextH,
+        deviceScaleFactor: nextDpr,
+        mobile: false,
+      }).catch(() => {});
+    }
     if (this.screencastActive) {
       await this.cdp("Page.stopScreencast", {}).catch(() => {});
       await this.startScreencastNow();
@@ -1494,8 +1566,13 @@ export class CdpSession {
 
   async updateScreencastConfig(opts: { maxWidth?: number; quality?: number }): Promise<void> {
     if (this.closed) return;
-    const nextQ = Math.min(90, Math.max(40, Math.round(opts.quality ?? this.screencastQuality)));
-    const nextW = Math.min(2560, Math.max(640, Math.round(opts.maxWidth ?? this.screencastMaxW)));
+    const rawQ = typeof opts.quality === "number" && Number.isFinite(opts.quality) ? opts.quality : this.screencastQuality;
+    const rawW =
+      typeof opts.maxWidth === "number" && Number.isFinite(opts.maxWidth) && opts.maxWidth > 0
+        ? opts.maxWidth
+        : this.screencastMaxW;
+    const nextQ = Math.min(90, Math.max(40, Math.round(rawQ)));
+    const nextW = Math.min(2560, Math.max(640, Math.round(rawW)));
     if (nextQ === this.screencastQuality && nextW === this.screencastMaxW) return;
     this.screencastQuality = nextQ;
     this.screencastMaxW = nextW;
@@ -1594,14 +1671,19 @@ export class CdpSession {
   }
 
   async dispatchInput(input: PortalInputAction): Promise<{ url?: string; title?: string }> {
-    const w = this.hasExplicitViewport ? this.viewportW : (this.latestFrame?.width ?? this.viewportW);
-    const h = this.hasExplicitViewport ? this.viewportH : (this.latestFrame?.height ?? this.viewportH);
+    const rawW = this.hasExplicitViewport ? this.viewportW : (this.latestFrame?.width ?? this.viewportW);
+    const rawH = this.hasExplicitViewport ? this.viewportH : (this.latestFrame?.height ?? this.viewportH);
+    const w = Number.isFinite(rawW) && rawW > 0 ? rawW : VIEWPORT_W;
+    const h = Number.isFinite(rawH) && rawH > 0 ? rawH : VIEWPORT_H;
     const clampXY = (nx: number, ny: number) => ({
       x: Math.round(Math.min(1, Math.max(0, nx)) * w),
       y: Math.round(Math.min(1, Math.max(0, ny)) * h),
     });
 
     if (input.type === "pointer") {
+      if (!Number.isFinite(input.nx) || !Number.isFinite(input.ny)) {
+        return { url: this.url, title: this.title };
+      }
       const { x, y } = clampXY(input.nx, input.ny);
       const button = input.button ?? "left";
       if (input.action === "move" || input.action === "drag") {
@@ -1618,6 +1700,14 @@ export class CdpSession {
         await this.clickPoint(x, y, { button, clickCount: input.action === "dblclick" ? 2 : 1 });
       }
     } else if (input.type === "wheel") {
+      if (
+        !Number.isFinite(input.nx) ||
+        !Number.isFinite(input.ny) ||
+        !Number.isFinite(input.deltaX) ||
+        !Number.isFinite(input.deltaY)
+      ) {
+        return { url: this.url, title: this.title };
+      }
       const { x, y } = clampXY(input.nx, input.ny);
       if (this.pendingWheel) {
         this.pendingWheel.x = x;
@@ -1653,6 +1743,8 @@ export class CdpSession {
     this.closed = true;
     this.cursorOverlay = null;
     this.screencastActive = false;
+    this.pendingMove = null;
+    this.pendingWheel = null;
     if (this.screencastStopTimer) {
       clearTimeout(this.screencastStopTimer);
       this.screencastStopTimer = null;
@@ -1667,14 +1759,20 @@ export class CdpSession {
     }
     for (const fn of this.loadResolvers) fn();
     this.loadResolvers.clear();
+    const closeErr = new Error("浏览器已关闭");
     for (const p of this.pending.values()) {
       clearTimeout(p.timer);
-      p.reject(new Error("浏览器已关闭"));
+      p.reject(closeErr);
     }
     this.pending.clear();
     this.listeners.clear();
+    for (const w of [...this.networkWatchers]) {
+      w.onClose(closeErr);
+    }
     this.networkWatchers.clear();
     this.networkChangeListeners.clear();
+    this.eventTaps.clear();
+    this.externalResizeHandler = null;
     try {
       this.ws?.close();
     } catch {
@@ -1829,7 +1927,13 @@ export class CdpBrowserPool {
       }, 10_000);
       timer.unref?.();
       this.browserPending.set(id, { resolve, reject, timer });
-      this.browserWs!.send(JSON.stringify({ id, method, params }));
+      try {
+        this.browserWs!.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        this.browserPending.delete(id);
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
@@ -2096,7 +2200,10 @@ export class CdpBrowserPool {
     targetId: string,
     url = "about:blank",
     browserContextId?: string,
-    opts?: { skipDeviceMetricsOverride?: boolean },
+    opts?: {
+      skipDeviceMetricsOverride?: boolean;
+      externalResize?: (width: number, height: number, dpr: number) => Promise<void>;
+    },
   ): Promise<CdpSession> {
     const existing = this.get(portalId);
     if (existing) return existing;
@@ -2110,6 +2217,7 @@ export class CdpBrowserPool {
     await session.connect(pageWsUrl, {
       skipInitialNavigate: true,
       skipDeviceMetricsOverride: opts?.skipDeviceMetricsOverride,
+      externalResize: opts?.externalResize,
     });
     this.sessions.set(portalId, session);
     this.sessionsByTargetId.set(targetId, session);
@@ -2228,7 +2336,25 @@ export class CdpBrowserPool {
           shared.targetId,
           url,
           opts?.browserContextId,
-          { skipDeviceMetricsOverride: true },
+          {
+            skipDeviceMetricsOverride: true,
+            externalResize: async (width, height, dpr) => {
+              if (!this.cefControl) return;
+              const { controlPort, token } = this.cefControl;
+              await fetch(
+                `http://127.0.0.1:${controlPort}/v1/tabs/${encodeURIComponent(shared.tabId)}/resize`,
+                {
+                  method: "POST",
+                  headers: {
+                    Authorization: `Bearer ${token}`,
+                    "Content-Type": "application/json",
+                  },
+                  body: JSON.stringify({ width, height, dpr }),
+                  signal: AbortSignal.timeout(4_000),
+                },
+              );
+            },
+          },
         );
         if (shared.reused && url && url !== "about:blank" && session.url !== url) {
           await session.navigateTo(url);

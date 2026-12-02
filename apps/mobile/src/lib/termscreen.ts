@@ -26,12 +26,21 @@ export interface ShownRow {
   blank: boolean;
 }
 
+export interface TermCursor {
+  /** 0-based row index within the visible row array. */
+  row: number;
+  /** 0-based column index in terminal cells. */
+  col: number;
+  visible: boolean;
+}
+
 export interface ScreenView {
   rows: { id: number; row: ShownRow }[];
   /** Widest row, in cells. */
   widest: number;
   cols?: number;
   height?: number;
+  cursor: TermCursor | null;
 }
 
 interface Parsed {
@@ -88,8 +97,23 @@ export class TermScreen {
   /** `lines` are the stream's lines, so its next change applies to them directly. */
   private fromStream = false;
   private cache = new LineCache();
+  private explicitCursor: TermCursor | null = null;
+  cursor: TermCursor | null = null;
   cols?: number;
   height?: number;
+
+  private readCursor(raw: unknown): TermCursor | null {
+    if (!raw || typeof raw !== "object") return null;
+    const c = raw as { row?: unknown; col?: unknown; x?: unknown; y?: unknown; visible?: unknown };
+    const row = typeof c.row === "number" ? c.row : typeof c.y === "number" ? c.y : NaN;
+    const col = typeof c.col === "number" ? c.col : typeof c.x === "number" ? c.x : NaN;
+    if (!Number.isFinite(row) || !Number.isFinite(col)) return null;
+    return {
+      row: Math.max(0, Math.floor(row)),
+      col: Math.max(0, Math.floor(col)),
+      visible: c.visible !== false,
+    };
+  }
 
   /** A `terminal_rows` event. False when one was missed: subscribe again for a whole screen. */
   rows(e: TerminalRowsEvent): boolean {
@@ -100,14 +124,17 @@ export class TermScreen {
     this.change(this.fromStream && !whole ? e : diffRows(this.lines, this.stream));
     this.fromStream = true;
     this.size(e.cols, e.rows);
+    const cur = this.readCursor((e as { cursor?: unknown }).cursor);
+    if (cur) this.explicitCursor = cur;
     return true;
   }
 
   /** A whole screen: an older host's `terminal` event, or a `terminal.read` result. */
-  screen(s: { ansi?: string; text?: string; cols?: number; rows?: number }): void {
+  screen(s: { ansi?: string; text?: string; cols?: number; rows?: number; cursor?: unknown }): void {
     this.restart();
     this.change(diffRows(this.lines, (s.ansi ?? s.text ?? "").split("\n")));
     this.size(s.cols, s.rows);
+    this.explicitCursor = this.readCursor(s.cursor);
   }
 
   /** A new subscription: what it sends starts from a whole screen. */
@@ -115,6 +142,7 @@ export class TermScreen {
     this.stream = null;
     this.seq = 0;
     this.fromStream = false;
+    this.explicitCursor = null;
   }
 
   private size(cols?: number, rows?: number): void {
@@ -145,8 +173,19 @@ export class TermScreen {
       start = p.end;
       startKey = p.endKey;
     }
-    while (rows.length && rows[rows.length - 1]!.row.blank) rows.pop();
-    return { rows, widest, cols: this.cols, height: this.height };
+    const minRowsForCursor = this.explicitCursor?.visible ? Math.min(rows.length, this.explicitCursor.row + 1) : 0;
+    while (rows.length > minRowsForCursor && rows[rows.length - 1]!.row.blank) rows.pop();
+    const cursor: TermCursor = this.explicitCursor
+      ? {
+          row: Math.min(Math.max(0, this.explicitCursor.row), Math.max(0, rows.length - 1)),
+          col: Math.max(0, this.explicitCursor.col),
+          visible: this.explicitCursor.visible,
+        }
+      : rows.length > 0
+        ? { row: rows.length - 1, col: rows[rows.length - 1]!.row.cells, visible: true }
+        : { row: 0, col: 0, visible: true };
+    this.cursor = cursor;
+    return { rows, widest, cols: this.cols, height: this.height, cursor };
   }
 
   /** The screen as plain text, for copying. */

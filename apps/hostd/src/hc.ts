@@ -1324,11 +1324,12 @@ export class HcAdapter extends EventEmitter {
     const metaApp = !t.status && SHELL_HARNESSES.has(harness.toLowerCase()) ? meta?.app?.trim() : undefined;
     const restoredApp = metaApp && !SHELL_HARNESSES.has(metaApp.toLowerCase()) ? metaApp : undefined;
     if (restoredApp) harness = restoredApp;
+    const exitedToShell = Boolean(restoredApp);
     const name = t.name?.trim() || meta?.name?.trim() || undefined;
     // Only a program that reports its state is an agent with a conversation; a command run from the
     // shell changes the foreground too, and must not read as the terminal switching programs.
     const programPid = t.status && typeof t.foreground?.pid === "number" ? t.foreground.pid : undefined;
-    return {
+    const agent: Agent & { exitedToShell?: boolean } = {
       key: `${deviceId}/hc:${t.address}`,
       ...(programPid !== undefined ? { programPid } : {}),
       deviceId,
@@ -1346,8 +1347,10 @@ export class HcAdapter extends EventEmitter {
       errored: HcAdapter.errored(t) || undefined,
       turn: t.turn,
       isShell: !t.status && !restoredApp && SHELL_HARNESSES.has(harness.toLowerCase()),
+      ...(exitedToShell ? { exitedToShell: true } : {}),
       updatedAt: t.status_ms ?? t.created_ms ?? Date.now(),
     };
+    return agent;
   }
 
   /** Lists all terminals including `finished` ones (does not mutate live `this.terminals`). */
@@ -1461,7 +1464,7 @@ export class HcAdapter extends EventEmitter {
     }
     const t = this.terminals.get(address);
     try {
-      await this.screens.paste(address, text, t?.cols || 80, t?.rows || 24, enter);
+      await this.screens.paste(address, text, t?.cols, t?.rows, enter);
       return;
     } catch {
       /* remote / non-attachable fallback below */
@@ -1511,7 +1514,7 @@ export class HcAdapter extends EventEmitter {
       let sentRaw = false;
       if (t) {
         try {
-          await this.screens.input(address, det.dismissKey, t.cols || 80, t.rows || 24, false);
+          await this.screens.input(address, det.dismissKey, t.cols, t.rows, false);
           sentRaw = true;
           await new Promise((r) => setTimeout(r, 90));
         } catch {
@@ -1600,7 +1603,7 @@ export class HcAdapter extends EventEmitter {
   /** Types raw text at once (see HcScreens.input); the terminal keeps its size. */
   async input(address: string, data: string, auto = false): Promise<void> {
     const t = this.terminals.get(address);
-    await this.screens.input(address, data, t?.cols || 80, t?.rows || 24, auto);
+    await this.screens.input(address, data, t?.cols, t?.rows, auto);
   }
 
   async keys(address: string, keys: string[]): Promise<void> {

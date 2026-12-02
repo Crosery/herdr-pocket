@@ -949,6 +949,7 @@ export function SessionPortalPiP({
   agentKeys,
   visible = true,
   mode = "chat",
+  excludeAiBrowser = false,
   onExpandPortal,
 }: {
   agent?: Agent | null;
@@ -956,6 +957,8 @@ export function SessionPortalPiP({
   agentKeys?: string[];
   visible?: boolean;
   mode?: "chat" | "term";
+  /** Excludes AI browser portals already surfaced by the workspace-level `AiBrowserFloatingPiP`. */
+  excludeAiBrowser?: boolean;
   onExpandPortal: (portalId: string, hostId: string) => void;
 }) {
   const itemsById = portalStore.use((s) => s.itemsById);
@@ -998,16 +1001,21 @@ export function SessionPortalPiP({
           a.id.localeCompare(b.id),
       );
 
+    const maybeExcludeAi = (arr: PortalItem[]) =>
+      excludeAiBrowser ? arr.filter((it) => !it.aiBrowserSpaceId) : arr;
+
     if (effectiveHostIds.length === 1 && effectiveAgentKeys.length <= 1 && agent) {
-      return filterVisiblePortalItems({
-        itemsById,
-        dismissedIds,
-        manualIds,
-        openedAtById,
-        agent,
-        isTauriApp,
-        localHostId,
-      });
+      return maybeExcludeAi(
+        filterVisiblePortalItems({
+          itemsById,
+          dismissedIds,
+          manualIds,
+          openedAtById,
+          agent,
+          isTauriApp,
+          localHostId,
+        }),
+      );
     }
 
     if (effectiveAgentKeys.length === 0) return [];
@@ -1027,8 +1035,8 @@ export function SessionPortalPiP({
         }
       }
     }
-    return sortStable([...matched.values()]);
-  }, [agent, dismissedIds, effectiveAgentKeys, effectiveHostIds, isTauriApp, itemsById, localHostId, manualIds, openedAtById]);
+    return sortStable(maybeExcludeAi([...matched.values()]));
+  }, [agent, dismissedIds, effectiveAgentKeys, effectiveHostIds, excludeAiBrowser, isTauriApp, itemsById, localHostId, manualIds, openedAtById]);
 
   const preferredMode = settingsStore.use((s) => s.portalDisplayMode);
   const initialLayout: "fan" | "tile" | "cascade" = preferredMode === "collapsed" ? "fan" : preferredMode;

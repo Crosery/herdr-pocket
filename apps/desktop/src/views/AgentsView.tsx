@@ -770,9 +770,20 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   }, [activeMode, agent.status, outgoing.length, sending, visible]);
 
   const sessionStreamPaused = !chatVisited || streamHibernated;
+  const [sessionEnded, setSessionEnded] = useState(false);
+  const cachedFoldedRef = useRef<ChatRow[]>([]);
+  const cachedSegmentsRef = useRef<
+    Array<
+      | { kind: "rows"; id: string; rows: ChatRow[] }
+      | { kind: "outgoing"; send: OutgoingSend }
+      | { kind: "captured"; cap: CapturedCommandEntry }
+    >
+  >([]);
 
   const resetSessionViewState = useCallback((opts?: { resetShellAndSlash?: boolean }) => {
     eventsLenRef.current = 0;
+    cachedFoldedRef.current = [];
+    cachedSegmentsRef.current = [];
     setEvents([]);
     setOlderCursor(null);
     setLoadingOlder(false);
@@ -845,8 +856,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   );
 
   // What runs in the terminal: when it changes, the chat shows the new program's conversation only.
-  const program = agentProgram(agent);
+  const exitedToShell = Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
+  const rawProgram = agentProgram(agent);
+  const program = exitedToShell ? "shell" : rawProgram;
   useEffect(() => {
+    const sameAgent = sessionTrackRef.current.agentKey === agent.key;
+    const prevSessionBefore = sessionTrackRef.current.sessionKey ?? eventsOwnerRef.current.sessionKey;
     const transition = resolveSessionTrackTransition(
       sessionTrackRef.current,
       eventsOwnerRef.current,
@@ -860,6 +875,17 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     if (sessionSwitched) {
       sessionEpochRef.current += 1;
       resetSessionViewState();
+      if (sameAgent && prevSessionBefore && !agent.sessionKey && (exitedToShell || program === "shell" || program === null)) {
+        setSessionEnded(true);
+      } else if (agent.sessionKey) {
+        setSessionEnded(false);
+      } else if (!sameAgent) {
+        setSessionEnded(exitedToShell && !agent.sessionKey);
+      }
+    } else if (agent.sessionKey) {
+      setSessionEnded(false);
+    } else if (exitedToShell) {
+      setSessionEnded(true);
     }
     if (sessionStreamPaused) return;
     let alive = true;
@@ -904,10 +930,20 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       },
       (st) => {
         if (!alive) return;
+        if (st?.code === "not_found") {
+          streamLiveRef.current = false;
+          sessionTrackRef.current = { agentKey: agent.key, sessionKey: null, ...(program ? { program } : {}) };
+          eventsOwnerRef.current = { agentKey: agent.key, sessionKey: null, ...(program ? { program } : {}) };
+          sessionEpochRef.current += 1;
+          resetSessionViewState({ resetShellAndSlash: false });
+          setSessionEnded(true);
+          return;
+        }
         if (st?.kind === "live") {
           const reopened = hadOpenRef.current && !streamLiveRef.current;
           hadOpenRef.current = true;
           streamLiveRef.current = true;
+          setSessionEnded(false);
           const openedSessionKey =
             typeof st.result?.sessionKey === "string" && st.result.sessionKey.trim()
               ? st.result.sessionKey.trim()
@@ -969,7 +1005,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       window.clearInterval(pollTimer);
       unsubSession();
     };
-  }, [agent.deviceId, agent.key, agent.sessionKey, program, applySessionEventsResponse, resetSessionViewState, sessionStreamPaused]);
+  }, [agent.deviceId, agent.key, agent.sessionKey, exitedToShell, program, applySessionEventsResponse, resetSessionViewState, sessionStreamPaused]);
 
   const lastSeenMarkRef = useRef<string | null>(null);
   const wasVisibleForSeenRef = useRef(false);
@@ -1273,7 +1309,6 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     [activeMode, activeSub, agent.interaction, agent.status, choiceLines, choices, dismissedAskCallId, displayedEvents],
   );
   const shellChat = useMemo(() => (isPlainShellChat ? parseTerminalChatTranscript(shellRaw) : null), [isPlainShellChat, shellRaw]);
-  const cachedFoldedRef = useRef<ChatRow[]>([]);
   const foldedRows = useMemo(() => {
     if (isPlainShellChat) return [];
     if (activeMode !== "chat") return cachedFoldedRef.current;
@@ -1388,13 +1423,6 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     return { unmatched, matchedIds, expiredIds, awaitingReply: false };
   }, [convReconciled, isPlainShellChat, nowTick, outgoing, shellChat]);
 
-  const cachedSegmentsRef = useRef<
-    Array<
-      | { kind: "rows"; id: string; rows: ChatRow[] }
-      | { kind: "outgoing"; send: OutgoingSend }
-      | { kind: "captured"; cap: CapturedCommandEntry }
-    >
-  >([]);
   const timelineSegments = useMemo(() => {
     if (activeMode !== "chat") return cachedSegmentsRef.current;
     const items = interleaveOptimisticSends(foldedRows, reconciled.unmatched);
@@ -2808,8 +2836,30 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             </div>
           ) : null}
 
+          {!activeSub && (sessionEnded || (exitedToShell && !agent.sessionKey)) && !showEmptyState ? (
+            <div className="t3-blocked-bar" role="status" aria-live="polite" style={{ marginBottom: 10 }}>
+              <span className="truncate">终端会话已退出或崩溃，旧对话记录已清空</span>
+              <button type="button" className="t3-blocked-btn" onClick={() => selectMode("term")}>
+                切到终端检查
+              </button>
+            </div>
+          ) : null}
+
           {chatDomHibernated && !visible && stickRef.current ? null : showEmptyState ? (
-            <EmptyState mood="sleepy" title="还没有对话记录" body="在下方发一条消息，或点右上角切换到“终端”直接操作。" />
+            !activeSub && (sessionEnded || (exitedToShell && !agent.sessionKey)) ? (
+              <EmptyState
+                mood="waiting"
+                title="终端会话已退出"
+                body="原会话进程已退出或崩溃，旧对话画面已清空。你可以切换到终端检查现场，或直接在下方发消息恢复会话。"
+                action={
+                  <PocketButton size="sm" variant="soft" onClick={() => selectMode("term")}>
+                    切到终端检查
+                  </PocketButton>
+                }
+              />
+            ) : (
+              <EmptyState mood="sleepy" title="还没有对话记录" body="在下方发一条消息，或点右上角切换到“终端”直接操作。" />
+            )
           ) : (
             <>
               {isPlainShellChat && shellChat ? (
@@ -3856,6 +3906,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           agent={agent}
           visible={visible && !portalModalOpen}
           mode={activeMode}
+          {...({ excludeAiBrowser: true } as object)}
           onExpandPortal={(pid) => {
             setActivePortalId(pid);
             setPortalModalOpen(true);

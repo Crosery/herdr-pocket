@@ -5,6 +5,7 @@ import {
   clearHistoryRange,
   createBrowserHistoryState,
   groupHistoryEntriesByDay,
+  isImeComposingEvent,
   recordHistoryVisit,
   removeHistoryEntry,
   searchHistoryEntries,
@@ -173,6 +174,7 @@ export function BrowserHistoryPopover({
       onClose();
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposingEvent(e)) return;
       if (e.key === "Escape") {
         e.preventDefault();
         onClose();

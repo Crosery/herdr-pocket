@@ -529,6 +529,9 @@ export function PortalRemoteStage({
     });
   }, [hasLiveFrame, imgH, imgW, item.aiBrowserSpaceId, item.height, item.width, stageSize.height, stageSize.width, zoom]);
 
+  const resolvedRemoteCursorRef = useRef(resolvedRemoteCursor);
+  resolvedRemoteCursorRef.current = resolvedRemoteCursor;
+
   useEffect(() => {
     if (!hasLiveFrame) return;
     const overlayCount = (showOverlayCursor ? 1 : 0) + (hasExternalGhostPointer ? 1 : 0);
@@ -538,7 +541,7 @@ export function PortalRemoteStage({
         : hovering || controlMode === "trackpad"
           ? "user"
           : "none";
-    const key = `${owner}:${overlayCount}:${hovering}:${resolvedRemoteCursor}`;
+    const key = `${owner}:${overlayCount}:${hovering}`;
     if (lastCursorDiagKeyRef.current === key) return;
     lastCursorDiagKeyRef.current = key;
     trackBrowserCursorState({
@@ -546,7 +549,7 @@ export function PortalRemoteStage({
       owner,
       overlayCount,
       hovering,
-      cursorKind: resolvedRemoteCursor,
+      cursorKind: resolvedRemoteCursorRef.current,
     });
   }, [
     controlMode,
@@ -555,7 +558,6 @@ export function PortalRemoteStage({
     hovering,
     item.aiBrowserSpaceId,
     resolvedAgentCursorActive,
-    resolvedRemoteCursor,
     showOverlayCursor,
   ]);
 

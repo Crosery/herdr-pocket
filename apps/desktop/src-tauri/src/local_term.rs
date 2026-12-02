@@ -195,6 +195,37 @@ struct EarlyBuffer {
     frames: Vec<(u8, Vec<u8>)>,
 }
 
+fn push_early_frame(buf: &mut EarlyBuffer, kind: u8, payload: Vec<u8>, raw_len: usize) {
+    if kind == KIND_DATA {
+        buf.raw_bytes += raw_len;
+    }
+    if kind == KIND_CLOSE
+        || (buf.frames.len() < MAX_EARLY_FRAMES
+            && buf.bytes.saturating_add(payload.len()) <= MAX_EARLY_BYTES)
+    {
+        if kind == KIND_CLOSE && buf.frames.iter().any(|(k, _)| *k == KIND_CLOSE) {
+            return;
+        }
+        buf.bytes = buf.bytes.saturating_add(payload.len());
+        buf.frames.push((kind, payload));
+    }
+}
+
+fn handle_events_channel_close(
+    events_channel: &mut Option<u32>,
+    channel: u32,
+    events_buf: &mut Vec<u8>,
+    events_consumed: &mut usize,
+) -> bool {
+    if *events_channel != Some(channel) {
+        return false;
+    }
+    *events_channel = None;
+    events_buf.clear();
+    *events_consumed = 0;
+    true
+}
+
 struct SharedState {
     writer: mpsc::Sender<Vec<u8>>,
     child: Child,
@@ -314,6 +345,71 @@ fn global_client() -> &'static Mutex<Option<Arc<ClientHandle>>> {
     CLIENT.get_or_init(|| Mutex::new(None))
 }
 
+fn spawn_events_subscriber(sub_handle: Arc<ClientHandle>, delay: Option<Duration>) {
+    let _ = thread::Builder::new()
+        .name("hc-events-sub".into())
+        .spawn(move || {
+            if let Some(wait) = delay {
+                thread::sleep(wait);
+            }
+            let should_subscribe = sub_handle
+                .state
+                .lock()
+                .ok()
+                .is_some_and(|s| s.alive && s.events_channel.is_none());
+            if !should_subscribe {
+                return;
+            }
+            let Ok(res) = call_channel0(&sub_handle, "events.subscribe", json!({})) else {
+                return;
+            };
+            let Some(ch) = res
+                .get("channel")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+            else {
+                return;
+            };
+            let early = if let Ok(mut s) = sub_handle.state.lock() {
+                if !s.alive {
+                    return;
+                }
+                s.events_channel = Some(ch);
+                let drained = s.early.remove(&ch).map(|b| b.frames).unwrap_or_default();
+                let _ = s.write_frame(ch, KIND_CREDIT, &(1024u32 * 1024u32).to_le_bytes());
+                drained
+            } else {
+                Vec::new()
+            };
+            if !early.is_empty() {
+                let mut early_buf = Vec::new();
+                let mut early_closed = false;
+                for (k, bytes) in early {
+                    if k == KIND_DATA {
+                        process_event_lines(&mut early_buf, &bytes, &sub_handle.app);
+                    } else if k == KIND_CLOSE {
+                        early_closed = true;
+                    }
+                }
+                if early_closed {
+                    if let Ok(mut s) = sub_handle.state.lock() {
+                        let mut dummy_consumed = 0usize;
+                        let _ = handle_events_channel_close(
+                            &mut s.events_channel,
+                            ch,
+                            &mut early_buf,
+                            &mut dummy_consumed,
+                        );
+                    }
+                    let _ = sub_handle.app.emit("local-term://doc-changed", json!({}));
+                    let _ = sub_handle
+                        .app
+                        .emit("local-term://terminals-changed", json!({}));
+                }
+            }
+        });
+}
+
 fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
     let hc_bin = crate::find_program_path("hc")
         .ok_or_else(|| "这台电脑没有安装 hc（herdr-core）".to_string())?;
@@ -368,26 +464,6 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
         });
 
     let (writer_tx, writer_rx) = mpsc::channel::<Vec<u8>>();
-    thread::Builder::new()
-        .name("hc-framed-writer".into())
-        .spawn(move || {
-            let mut stdin = stdin;
-            while let Ok(first) = writer_rx.recv() {
-                if stdin.write_all(&first).is_err() {
-                    break;
-                }
-                while let Ok(more) = writer_rx.try_recv() {
-                    if stdin.write_all(&more).is_err() {
-                        return;
-                    }
-                }
-                if stdin.flush().is_err() {
-                    break;
-                }
-            }
-        })
-        .map_err(|e| format!("无法创建 hc 写入线程: {e}"))?;
-
     let state = Arc::new(Mutex::new(SharedState {
         writer: writer_tx,
         child,
@@ -401,6 +477,36 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
         supports_automatic_input,
         alive: true,
     }));
+
+    let writer_state = Arc::clone(&state);
+    thread::Builder::new()
+        .name("hc-framed-writer".into())
+        .spawn(move || {
+            let mut stdin = stdin;
+            let write_res: std::io::Result<()> = (|| {
+                while let Ok(first) = writer_rx.recv() {
+                    stdin.write_all(&first)?;
+                    while let Ok(more) = writer_rx.try_recv() {
+                        stdin.write_all(&more)?;
+                    }
+                    stdin.flush()?;
+                }
+                Ok(())
+            })();
+            if write_res.is_err() {
+                if let Ok(mut s) = writer_state.lock() {
+                    s.alive = false;
+                    let _ = s.child.kill();
+                }
+            }
+        })
+        .map_err(|e| {
+            if let Ok(mut s) = state.lock() {
+                s.alive = false;
+                let _ = s.child.kill();
+            }
+            format!("无法创建 hc 写入线程: {e}")
+        })?;
     let handle = Arc::new(ClientHandle {
         state: Arc::clone(&state),
         app: app.clone(),
@@ -481,7 +587,23 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                     .ok()
                     .is_some_and(|s| s.events_channel == Some(channel));
                 if is_events {
-                    if kind == KIND_DATA {
+                    if kind == KIND_CLOSE {
+                        let closed = state.lock().ok().is_some_and(|mut s| {
+                            handle_events_channel_close(
+                                &mut s.events_channel,
+                                channel,
+                                &mut events_buf,
+                                &mut events_consumed,
+                            )
+                        });
+                        if closed {
+                            let _ = app_clone.emit("local-term://doc-changed", json!({}));
+                            let _ = app_clone.emit("local-term://terminals-changed", json!({}));
+                            if let Some(strong) = weak_handle.upgrade() {
+                                spawn_events_subscriber(strong, Some(Duration::from_millis(250)));
+                            }
+                        }
+                    } else if kind == KIND_DATA {
                         events_consumed += payload.len();
                         if events_consumed >= 256 * 1024 {
                             let ack = events_consumed as u32;
@@ -564,15 +686,7 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                         }
                     } else {
                         let buf = s.early.entry(channel).or_default();
-                        if kind == KIND_DATA {
-                            buf.raw_bytes += raw_len;
-                        }
-                        if buf.frames.len() < MAX_EARLY_FRAMES
-                            && buf.bytes.saturating_add(out_payload.len()) <= MAX_EARLY_BYTES
-                        {
-                            buf.bytes += out_payload.len();
-                            buf.frames.push((kind, out_payload));
-                        }
+                        push_early_frame(buf, kind, out_payload, raw_len);
                         Action::None
                     }
                 };
@@ -644,37 +758,7 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
         })
         .map_err(|e| format!("无法创建 hc 读取线程: {e}"))?;
 
-    let sub_handle = Arc::clone(&handle);
-    let _ = thread::Builder::new()
-        .name("hc-events-sub".into())
-        .spawn(move || {
-            let Ok(res) = call_channel0(&sub_handle, "events.subscribe", json!({})) else {
-                return;
-            };
-            let Some(ch) = res
-                .get("channel")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-            else {
-                return;
-            };
-            let early = if let Ok(mut s) = sub_handle.state.lock() {
-                s.events_channel = Some(ch);
-                let drained = s.early.remove(&ch).map(|b| b.frames).unwrap_or_default();
-                let _ = s.write_frame(ch, KIND_CREDIT, &(1024u32 * 1024u32).to_le_bytes());
-                drained
-            } else {
-                Vec::new()
-            };
-            if !early.is_empty() {
-                let mut early_buf = Vec::new();
-                for (k, bytes) in early {
-                    if k == KIND_DATA {
-                        process_event_lines(&mut early_buf, &bytes, &sub_handle.app);
-                    }
-                }
-            }
-        });
+    spawn_events_subscriber(Arc::clone(&handle), None);
 
     Ok(handle)
 }
@@ -3651,5 +3735,71 @@ mod tests {
         assert_eq!(encode_key_alias_bytes("shift+tab").as_deref(), Some(&b"\x1b[Z"[..]));
         assert_eq!(encode_key_alias_bytes("ctrl+c").as_deref(), Some(&b"\x03"[..]));
         assert_eq!(encode_key_alias_bytes("5").as_deref(), Some(&b"5"[..]));
+    }
+
+    #[test]
+    fn early_buffer_preserves_close_frame_at_frame_and_byte_caps() {
+        use super::{
+            push_early_frame, EarlyBuffer, KIND_CLOSE, KIND_DATA, MAX_EARLY_BYTES,
+            MAX_EARLY_FRAMES,
+        };
+        // 1. Saturate by byte cap (4 MiB): extra DATA is dropped, KIND_CLOSE is preserved.
+        let mut by_bytes = EarlyBuffer::default();
+        push_early_frame(&mut by_bytes, KIND_DATA, vec![b'a'; MAX_EARLY_BYTES], MAX_EARLY_BYTES);
+        assert_eq!(by_bytes.frames.len(), 1);
+        push_early_frame(&mut by_bytes, KIND_DATA, vec![b'b'; 64], 64);
+        assert_eq!(by_bytes.frames.len(), 1, "DATA past MAX_EARLY_BYTES must be dropped");
+        push_early_frame(&mut by_bytes, KIND_CLOSE, Vec::new(), 0);
+        push_early_frame(&mut by_bytes, KIND_CLOSE, Vec::new(), 0);
+        assert_eq!(by_bytes.frames.len(), 2, "KIND_CLOSE must be preserved once past byte cap");
+        assert_eq!(by_bytes.frames.last().map(|(k, _)| *k), Some(KIND_CLOSE));
+
+        // 2. Saturate by frame count cap (MAX_EARLY_FRAMES): extra DATA is dropped, KIND_CLOSE is preserved.
+        let mut by_frames = EarlyBuffer::default();
+        for _ in 0..MAX_EARLY_FRAMES {
+            push_early_frame(&mut by_frames, KIND_DATA, vec![b'x'], 1);
+        }
+        assert_eq!(by_frames.frames.len(), MAX_EARLY_FRAMES);
+        push_early_frame(&mut by_frames, KIND_DATA, vec![b'y'], 1);
+        assert_eq!(
+            by_frames.frames.len(),
+            MAX_EARLY_FRAMES,
+            "DATA past MAX_EARLY_FRAMES must be dropped"
+        );
+        push_early_frame(&mut by_frames, KIND_CLOSE, Vec::new(), 0);
+        assert_eq!(
+            by_frames.frames.len(),
+            MAX_EARLY_FRAMES + 1,
+            "KIND_CLOSE must be preserved even when MAX_EARLY_FRAMES is reached"
+        );
+        assert_eq!(by_frames.frames.last().map(|(k, _)| *k), Some(KIND_CLOSE));
+    }
+
+    #[test]
+    fn events_channel_close_clears_channel_and_resets_buffers() {
+        use super::handle_events_channel_close;
+        let mut events_channel = Some(7u32);
+        let mut events_buf = b"partial-line".to_vec();
+        let mut events_consumed = 12_345usize;
+
+        assert!(!handle_events_channel_close(
+            &mut events_channel,
+            99,
+            &mut events_buf,
+            &mut events_consumed
+        ));
+        assert_eq!(events_channel, Some(7));
+        assert_eq!(events_buf, b"partial-line");
+        assert_eq!(events_consumed, 12_345);
+
+        assert!(handle_events_channel_close(
+            &mut events_channel,
+            7,
+            &mut events_buf,
+            &mut events_consumed
+        ));
+        assert_eq!(events_channel, None);
+        assert!(events_buf.is_empty());
+        assert_eq!(events_consumed, 0);
     }
 }

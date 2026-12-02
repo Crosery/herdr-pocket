@@ -12,6 +12,11 @@ const RESIZE = 3;
 const FACTS = 5;
 const AUTOMATIC_INPUT = 6;
 const HEADER = 9;
+const MAX_FRAME_BYTES = 64 * 1024 * 1024;
+const MAX_HELLO_BYTES = 1 * 1024 * 1024;
+const MAX_EARLY_BYTES_PER_CHANNEL = 4 * 1024 * 1024;
+const MAX_EARLY_CHANNELS = 64;
+const CREDIT_REPLENISH_THRESHOLD = 4 * 1024 * 1024;
 
 const BRACKETED_PASTE_ON_BUF = Buffer.from("\x1b[?2004h", "ascii");
 const BRACKETED_PASTE_OFF_BUF = Buffer.from("\x1b[?2004l", "ascii");
@@ -68,6 +73,7 @@ export interface ScreenSnapshot {
   rows: number;
   altScreen?: boolean;
   bracketedPaste?: boolean;
+  cursor?: { x: number; y: number; visible: boolean };
 }
 
 /** One paint of a watched terminal: the `ansi` of a snapshot as its lines. */
@@ -77,6 +83,16 @@ export interface ScreenLines {
   text?: string;
   cols: number;
   rows: number;
+  cursor?: { x: number; y: number; visible: boolean };
+}
+
+interface InputEntry {
+  channel: Promise<number>;
+  firstPaint: Promise<void>;
+  bracketedPaste: boolean;
+  automaticInput: boolean;
+  closed: boolean;
+  timer?: NodeJS.Timeout;
 }
 
 /**
@@ -90,83 +106,271 @@ export class HcScreens {
   private hcBin: string;
   private child: ChildProcess | null = null;
   private ready: Promise<void> | null = null;
-  private buf = Buffer.alloc(0);
+  private pendingConnectReject: ((err: Error) => void) | null = null;
+  private chunks: Buffer[] = [];
+  private chunkHead = 0;
+  private chunkOffset = 0;
+  private bufferedBytes = 0;
+  private readonly headerBuf = Buffer.allocUnsafe(HEADER);
   private nextId = 1;
   private replies = new Map<number, (msg: any) => void>();
   private streams = new Map<number, (kind: number, payload: Buffer) => void>();
   private early = new Map<number, Array<[number, Buffer]>>();
+  private earlyBytes = new Map<number, number>();
   private supportsAutoInput = false;
 
   constructor(hcBin = defaultHcBin()) {
     this.hcBin = hcBin;
   }
 
+  private appendChunk(d: Buffer): void {
+    if (!d.length) return;
+    this.chunks.push(d);
+    this.bufferedBytes += d.length;
+  }
+
+  private clearBuffer(): void {
+    this.chunks = [];
+    this.chunkHead = 0;
+    this.chunkOffset = 0;
+    this.bufferedBytes = 0;
+  }
+
+  private compactChunks(): void {
+    if (this.chunkHead >= this.chunks.length) {
+      this.chunks = [];
+      this.chunkHead = 0;
+      this.chunkOffset = 0;
+    } else if (this.chunkHead >= 32) {
+      this.chunks = this.chunks.slice(this.chunkHead);
+      this.chunkHead = 0;
+    }
+  }
+
+  private indexOfByte(target: number): number {
+    let scanned = 0;
+    for (let i = this.chunkHead; i < this.chunks.length; i++) {
+      const c = this.chunks[i]!;
+      const start = i === this.chunkHead ? this.chunkOffset : 0;
+      const idx = c.indexOf(target, start);
+      if (idx >= 0) return scanned + (idx - start);
+      scanned += c.length - start;
+    }
+    return -1;
+  }
+
+  private peekBytes(n: number, out: Buffer): void {
+    let written = 0;
+    let idx = this.chunkHead;
+    let off = this.chunkOffset;
+    while (written < n && idx < this.chunks.length) {
+      const c = this.chunks[idx]!;
+      const take = Math.min(c.length - off, n - written);
+      c.copy(out, written, off, off + take);
+      written += take;
+      idx += 1;
+      off = 0;
+    }
+  }
+
+  private skipBytes(n: number): void {
+    let left = n;
+    while (left > 0 && this.chunkHead < this.chunks.length) {
+      const c = this.chunks[this.chunkHead]!;
+      const avail = c.length - this.chunkOffset;
+      if (left < avail) {
+        this.chunkOffset += left;
+        this.bufferedBytes -= left;
+        return;
+      }
+      left -= avail;
+      this.bufferedBytes -= avail;
+      this.chunkHead += 1;
+      this.chunkOffset = 0;
+    }
+    this.compactChunks();
+  }
+
+  private takeBytesCopy(n: number): Buffer {
+    if (n <= 0) return Buffer.alloc(0);
+    const head = this.chunks[this.chunkHead]!;
+    const avail = head.length - this.chunkOffset;
+    if (avail >= n) {
+      if (this.chunkOffset === 0 && head.length === n) {
+        this.chunkHead += 1;
+        this.chunkOffset = 0;
+        this.bufferedBytes -= n;
+        this.compactChunks();
+        return head;
+      }
+      const out = Buffer.allocUnsafe(n);
+      head.copy(out, 0, this.chunkOffset, this.chunkOffset + n);
+      this.chunkOffset += n;
+      this.bufferedBytes -= n;
+      if (this.chunkOffset >= head.length) {
+        this.chunkHead += 1;
+        this.chunkOffset = 0;
+        this.compactChunks();
+      }
+      return out;
+    }
+    const out = Buffer.allocUnsafe(n);
+    let written = 0;
+    while (written < n && this.chunkHead < this.chunks.length) {
+      const c = this.chunks[this.chunkHead]!;
+      const chunkAvail = c.length - this.chunkOffset;
+      const take = Math.min(chunkAvail, n - written);
+      c.copy(out, written, this.chunkOffset, this.chunkOffset + take);
+      written += take;
+      this.chunkOffset += take;
+      this.bufferedBytes -= take;
+      if (this.chunkOffset >= c.length) {
+        this.chunkHead += 1;
+        this.chunkOffset = 0;
+      }
+    }
+    this.compactChunks();
+    return out;
+  }
+
+  private takeEarly(channel: number): Array<[number, Buffer]> {
+    const list = this.early.get(channel) ?? [];
+    this.early.delete(channel);
+    this.earlyBytes.delete(channel);
+    return list;
+  }
+
+  private dropEarly(channel: number): void {
+    this.early.delete(channel);
+    this.earlyBytes.delete(channel);
+  }
+
+  private lost(child: ChildProcess | null, reason = "lost hc"): void {
+    if (!child || this.child !== child) return;
+    this.child = null;
+    this.ready = null;
+    this.supportsAutoInput = false;
+    this.clearBuffer();
+    const rejectConnect = this.pendingConnectReject;
+    this.pendingConnectReject = null;
+    const replies = [...this.replies.values()];
+    this.replies.clear();
+    for (const r of replies) r({ error: { message: reason } });
+    const streams = [...this.streams.values()];
+    this.streams.clear();
+    this.early.clear();
+    this.earlyBytes.clear();
+    for (const s of streams) {
+      try {
+        s(CLOSE, Buffer.alloc(0));
+      } catch {
+        // isolate stream listener failures during teardown
+      }
+    }
+    for (const entry of this.inputs.values()) {
+      entry.closed = true;
+      clearTimeout(entry.timer);
+    }
+    this.inputs.clear();
+    this.activeRaw.clear();
+    try {
+      child.kill();
+    } catch {
+      // ignore already-exited child
+    }
+    if (rejectConnect) rejectConnect(new Error(reason));
+  }
+
   private connect(): Promise<void> {
-    if (this.ready) return this.ready;
+    if (this.ready) {
+      const stdin = this.child?.stdin;
+      if (this.child && !this.child.killed && this.child.exitCode === null && stdin && !stdin.destroyed && stdin.writable) {
+        return this.ready;
+      }
+      this.lost(this.child, "hc stdin closed");
+    }
     this.ready = new Promise((resolve, reject) => {
       const child = spawn(this.hcBin, ["connect"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
       this.child = child;
+      this.pendingConnectReject = reject;
       let framed = false;
       child.stdout!.on("data", (d: Buffer) => {
-        this.buf = Buffer.concat([this.buf, d]);
+        if (this.child !== child) return;
+        this.appendChunk(d);
         if (!framed) {
-          const nl = this.buf.indexOf(10);
-          if (nl < 0) return;
-          const hello = JSON.parse(this.buf.subarray(0, nl).toString());
-          this.buf = this.buf.subarray(nl + 1);
-          if (hello.error) {
-            reject(new Error(hello.error.message ?? "hc refused hello"));
-            child.kill();
+          const nl = this.indexOfByte(10);
+          if (nl < 0) {
+            if (this.bufferedBytes > MAX_HELLO_BYTES) {
+              this.lost(child, "hc hello banner exceeded limit");
+            }
+            return;
+          }
+          const lineBuf = this.takeBytesCopy(nl);
+          this.skipBytes(1);
+          let hello: any;
+          try {
+            hello = JSON.parse(lineBuf.toString("utf8"));
+          } catch (err) {
+            this.lost(child, `invalid hc hello banner: ${(err as Error).message}`);
+            return;
+          }
+          if (!hello || typeof hello !== "object" || hello.error) {
+            this.lost(child, hello?.error?.message ?? "hc refused hello");
             return;
           }
           const features = hello.result?.features;
           this.supportsAutoInput = Array.isArray(features) && features.includes("automatic_input");
           framed = true;
+          this.pendingConnectReject = null;
           resolve();
         }
-        this.drain();
+        this.drain(child);
       });
-      const lost = () => {
-        if (this.child !== child) return;
-        this.child = null;
-        this.ready = null;
-        this.supportsAutoInput = false;
-        this.buf = Buffer.alloc(0);
-        for (const r of this.replies.values()) r({ error: { message: "lost hc" } });
-        this.replies.clear();
-        for (const s of this.streams.values()) s(CLOSE, Buffer.alloc(0));
-        this.streams.clear();
-        this.early.clear();
-        if (!framed) reject(new Error("hc connect exited"));
-      };
-      child.stdin?.on("error", () => lost());
-      child.on("exit", lost);
-      child.on("error", lost);
+      child.stdin?.on("error", (err) => this.lost(child, `hc stdin error: ${err.message}`));
+      child.on("exit", () => this.lost(child, "hc connect exited"));
+      child.on("error", (err) => this.lost(child, `hc connect error: ${err.message}`));
       if (child.stdin && !child.stdin.destroyed && child.stdin.writable) {
         try {
           child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 0, method: "hello", params: { framed: true } })}\n`, (err) => {
-            if (err) lost();
+            if (err) this.lost(child, `hc hello write failed: ${err.message}`);
           });
-        } catch {
-          lost();
+        } catch (err) {
+          this.lost(child, `hc hello write failed: ${(err as Error).message}`);
         }
+      } else {
+        this.lost(child, "hc stdin not writable");
       }
     });
     return this.ready;
   }
 
-  private drain(): void {
-    while (this.buf.length >= HEADER) {
-      const channel = this.buf.readUInt32LE(0);
-      const kind = this.buf[4]!;
-      const len = this.buf.readUInt32LE(5);
-      if (this.buf.length < HEADER + len) return;
-      const payload = this.buf.subarray(HEADER, HEADER + len);
-      this.buf = this.buf.subarray(HEADER + len);
+  private drain(child: ChildProcess): void {
+    while (this.child === child && this.bufferedBytes >= HEADER) {
+      const head = this.chunks[this.chunkHead]!;
+      let channel: number;
+      let kind: number;
+      let len: number;
+      if (head.length - this.chunkOffset >= HEADER) {
+        channel = head.readUInt32LE(this.chunkOffset);
+        kind = head[this.chunkOffset + 4]!;
+        len = head.readUInt32LE(this.chunkOffset + 5);
+      } else {
+        this.peekBytes(HEADER, this.headerBuf);
+        channel = this.headerBuf.readUInt32LE(0);
+        kind = this.headerBuf[4]!;
+        len = this.headerBuf.readUInt32LE(5);
+      }
+      if (len > MAX_FRAME_BYTES) {
+        this.lost(child, `oversized hc frame: ${len} bytes`);
+        return;
+      }
+      if (this.bufferedBytes < HEADER + len) return;
+      this.skipBytes(HEADER);
+      const payload = len === 0 ? Buffer.alloc(0) : this.takeBytesCopy(len);
       if (channel === 0) {
         let msg: any;
         try {
-          msg = JSON.parse(payload.toString());
+          msg = JSON.parse(payload.toString("utf8"));
         } catch {
           continue;
         }
@@ -178,35 +382,47 @@ export class HcScreens {
         continue;
       }
       const s = this.streams.get(channel);
-      if (s) s(kind, Buffer.from(payload));
-      else this.early.set(channel, [...(this.early.get(channel) ?? []), [kind, Buffer.from(payload)]]);
+      if (s) {
+        s(kind, payload);
+      } else {
+        let list = this.early.get(channel);
+        const bytes = this.earlyBytes.get(channel) ?? 0;
+        if (!list) {
+          if (this.early.size >= MAX_EARLY_CHANNELS) {
+            const oldest = this.early.keys().next().value;
+            if (oldest !== undefined) this.dropEarly(oldest);
+          }
+          list = [];
+          this.early.set(channel, list);
+        }
+        if (kind === CLOSE) {
+          if (!list.some(([k]) => k === CLOSE)) {
+            list.push([CLOSE, Buffer.alloc(0)]);
+          }
+        } else if (kind === RESIZE) {
+          const idx = list.findIndex(([k]) => k === RESIZE);
+          if (idx >= 0) list[idx] = [RESIZE, payload];
+          else list.push([RESIZE, payload]);
+        } else if (bytes + payload.length <= MAX_EARLY_BYTES_PER_CHANNEL) {
+          list.push([kind, payload]);
+          this.earlyBytes.set(channel, bytes + payload.length);
+        }
+      }
     }
   }
 
-  private send(channel: number, kind: number, payload: Buffer): void {
+  private send(channel: number, kind: number, payload: Buffer): boolean {
     const child = this.child;
     const stdin = child?.stdin;
-    if (!child || !stdin || stdin.destroyed || !stdin.writable) return;
+    if (!child || !stdin || stdin.destroyed || !stdin.writable) return false;
     try {
       stdin.write(encode(channel, kind, payload), (err) => {
-        if (err && this.child === child) {
-          this.child = null;
-          this.ready = null;
-          this.supportsAutoInput = false;
-          this.buf = Buffer.alloc(0);
-          for (const r of this.replies.values()) r({ error: { message: "lost hc" } });
-          this.replies.clear();
-          for (const s of this.streams.values()) s(CLOSE, Buffer.alloc(0));
-          this.streams.clear();
-          this.early.clear();
-        }
+        if (err) this.lost(child, `hc stdin write failed: ${err.message}`);
       });
-    } catch {
-      if (this.child === child) {
-        this.child = null;
-        this.ready = null;
-        this.supportsAutoInput = false;
-      }
+      return true;
+    } catch (err) {
+      this.lost(child, `hc stdin write failed: ${(err as Error).message}`);
+      return false;
     }
   }
 
@@ -223,7 +439,17 @@ export class HcScreens {
         if (msg.error) reject(new Error(msg.error.message ?? `${method} failed`));
         else resolve(msg.result);
       });
-      this.send(0, DATA, Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, method, params })));
+      const sent = this.send(0, DATA, Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, method, params })));
+      if (!sent) {
+        if (this.child) {
+          this.lost(this.child, "hc stdin closed");
+        }
+        const pending = this.replies.get(id);
+        if (pending) {
+          this.replies.delete(id);
+          pending({ error: { message: "hc stdin closed" } });
+        }
+      }
     });
   }
 
@@ -235,14 +461,18 @@ export class HcScreens {
     // Observers see the terminal at its own size; cols/rows here are only required fields.
     const r = await this.call("terminal.attach", { terminal, cols: 80, rows: 24, history, observe: true });
     const channel: number = r.channel;
-    const cols: number = r.terminal?.cols ?? 80;
-    const rows: number = r.terminal?.rows ?? 24;
+    let cols: number = clampInt(r.terminal?.cols, 20, 500, 80);
+    let rows: number = clampInt(r.terminal?.rows, 5, 200, 24);
+    this.knownSizes.set(terminal, { cols, rows });
     const screen = new Screen(cols, rows, history);
     const decoder = new TextDecoder("utf-8");
 
     await new Promise<void>((resolve) => {
       let quiet: NodeJS.Timeout | undefined;
+      let settled = false;
       const done = () => {
+        if (settled) return;
+        settled = true;
         clearTimeout(quiet);
         clearTimeout(cap);
         this.streams.delete(channel);
@@ -250,19 +480,28 @@ export class HcScreens {
       };
       const cap = setTimeout(done, maxMs);
       const onFrame = (kind: number, payload: Buffer) => {
+        if (settled) return;
         if (kind === CLOSE) return done();
+        if (kind === RESIZE && payload.length >= 4) {
+          cols = clampInt(payload.readUInt16LE(0), 20, 500, cols);
+          rows = clampInt(payload.readUInt16LE(2), 5, 200, rows);
+          this.knownSizes.set(terminal, { cols, rows });
+          screen.resize(cols, rows);
+          return;
+        }
         if (kind !== DATA) return;
         screen.write(decoder.decode(payload, { stream: true }));
         clearTimeout(quiet);
         quiet = setTimeout(done, quietMs);
       };
       this.streams.set(channel, onFrame);
-      for (const [kind, p] of this.early.get(channel) ?? []) onFrame(kind, p);
-      this.early.delete(channel);
-      const credit = Buffer.alloc(4);
-      credit.writeUInt32LE(8 * 1024 * 1024);
-      this.send(channel, CREDIT, credit);
-      quiet = setTimeout(done, Math.max(quietMs, 600)); // first paint may take a moment
+      for (const [kind, p] of this.takeEarly(channel)) onFrame(kind, p);
+      if (!settled) {
+        const credit = Buffer.alloc(4);
+        credit.writeUInt32LE(8 * 1024 * 1024);
+        this.send(channel, CREDIT, credit);
+        quiet = setTimeout(done, Math.max(quietMs, 600)); // first paint may take a moment
+      }
     });
     this.send(channel, CLOSE, Buffer.alloc(0));
     this.knownBracketedPaste.set(terminal, Boolean(screen.bracketedPaste));
@@ -273,6 +512,7 @@ export class HcScreens {
       rows,
       altScreen: screen.isAltScreen,
       bracketedPaste: screen.bracketedPaste,
+      cursor: screen.cursor,
     };
   }
 
@@ -289,57 +529,102 @@ export class HcScreens {
   ): Promise<() => void> {
     const r = await this.call("terminal.attach", { terminal, cols: 80, rows: 24, history, observe: true });
     const channel: number = r.channel;
-    const cols: number = r.terminal?.cols ?? 80;
-    const rows: number = r.terminal?.rows ?? 24;
+    let cols: number = clampInt(r.terminal?.cols, 20, 500, 80);
+    let rows: number = clampInt(r.terminal?.rows, 5, 200, 24);
+    this.knownSizes.set(terminal, { cols, rows });
     const screen = new Screen(cols, rows, history);
     const decoder = new TextDecoder("utf-8");
     let stopped = false;
     let timer: NodeJS.Timeout | undefined;
     let lastAt = 0;
     let last: string[] | undefined;
+    let lastCols = cols;
+    let lastRows = rows;
+    let consumedBytes = 0;
     const emit = () => {
       timer = undefined;
       if (stopped) return;
       const lines = screen.ansiLines(history);
       // Spinners and cursor blinks repaint without changing what is shown.
-      if (last && last.length === lines.length && lines.every((l, i) => l === last![i])) return;
+      if (
+        last &&
+        lastCols === cols &&
+        lastRows === rows &&
+        last.length === lines.length &&
+        lines.every((l, i) => l === last![i])
+      ) {
+        return;
+      }
       last = lines;
+      lastCols = cols;
+      lastRows = rows;
       lastAt = Date.now();
-      onUpdate({ lines, text: opts.text === false ? undefined : screen.toText(history), cols, rows });
+      onUpdate({
+        lines,
+        text: opts.text === false ? undefined : screen.toText(history),
+        cols,
+        rows,
+        cursor: screen.cursor,
+      });
     };
-    const finish = () => {
+    const finish = (sendClose = true) => {
       if (stopped) return;
       stopped = true;
-      if (timer) clearTimeout(timer);
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
       this.streams.delete(channel);
-      this.send(channel, CLOSE, Buffer.alloc(0));
+      if (sendClose) this.send(channel, CLOSE, Buffer.alloc(0));
     };
     const onFrame = (kind: number, payload: Buffer) => {
       if (stopped) return;
       if (kind === CLOSE) {
-        finish();
+        if (timer) {
+          clearTimeout(timer);
+          emit();
+        }
+        finish(false);
+        onError(new Error("hc terminal stream closed"));
+        return;
+      }
+      if (kind === RESIZE && payload.length >= 4) {
+        cols = clampInt(payload.readUInt16LE(0), 20, 500, cols);
+        rows = clampInt(payload.readUInt16LE(2), 5, 200, rows);
+        this.knownSizes.set(terminal, { cols, rows });
+        screen.resize(cols, rows);
+        last = undefined;
+        if (!timer) timer = setTimeout(emit, Math.max(40, WATCH_MIN_INTERVAL_MS - (Date.now() - lastAt)));
         return;
       }
       if (kind !== DATA) return;
-      screen.write(decoder.decode(payload, { stream: true }));
+      if (payload.length) {
+        consumedBytes += payload.length;
+        if (consumedBytes >= CREDIT_REPLENISH_THRESHOLD) {
+          const ack = Buffer.alloc(4);
+          ack.writeUInt32LE(consumedBytes);
+          consumedBytes = 0;
+          this.send(channel, CREDIT, ack);
+        }
+        screen.write(decoder.decode(payload, { stream: true }));
+      }
       // First paint goes out at once; after that at most ~10 frames a second.
       if (!timer) timer = setTimeout(emit, Math.max(40, WATCH_MIN_INTERVAL_MS - (Date.now() - lastAt)));
     };
     this.streams.set(channel, onFrame);
-    for (const [kind, p] of this.early.get(channel) ?? []) onFrame(kind, p);
-    this.early.delete(channel);
-    const credit = Buffer.alloc(4);
-    credit.writeUInt32LE(32 * 1024 * 1024);
-    this.send(channel, CREDIT, credit);
+    for (const [kind, p] of this.takeEarly(channel)) onFrame(kind, p);
+    if (!stopped) {
+      const credit = Buffer.alloc(4);
+      credit.writeUInt32LE(32 * 1024 * 1024);
+      this.send(channel, CREDIT, credit);
+    }
     // Caller can stop synchronously even while the initial frame is arriving.
-    return finish;
+    return () => finish(true);
   }
 
   private readonly knownBracketedPaste = new Map<string, boolean>();
-  private inputs = new Map<
-    string,
-    { channel: Promise<number>; firstPaint: Promise<void>; bracketedPaste: boolean; automaticInput: boolean; timer?: NodeJS.Timeout }
-  >();
+  private readonly knownSizes = new Map<string, { cols: number; rows: number }>();
+  private inputs = new Map<string, InputEntry>();
   private activeRaw = new Map<
     string,
     Set<{ channel: number; cols: number; rows: number; bracketedPaste: boolean; automaticInput: boolean }>
@@ -354,7 +639,7 @@ export class HcScreens {
     terminal: string,
     opts: { cols?: number; rows?: number; history?: number; display?: TerminalDisplay },
     onData: (chunk: Buffer, cols: number, rows: number) => void,
-    _onError: (error: Error) => void,
+    onError: (error: Error) => void,
   ): Promise<() => void> {
     const reqCols = clampInt(opts.cols, 20, 500, 80);
     const reqRows = clampInt(opts.rows, 5, 200, 24);
@@ -372,6 +657,7 @@ export class HcScreens {
     const automaticInput = this.supportsAutoInput && Boolean(r.automatic_input);
     let curCols: number = clampInt(r.terminal?.cols, 20, 500, reqCols);
     let curRows: number = clampInt(r.terminal?.rows, 5, 200, reqRows);
+    this.knownSizes.set(terminal, { cols: curCols, rows: curRows });
     const rawEntry = { channel, cols: curCols, rows: curRows, bracketedPaste: false, automaticInput };
     let set = this.activeRaw.get(terminal);
     if (!set) {
@@ -412,7 +698,7 @@ export class HcScreens {
       }
     };
 
-    const finish = () => {
+    const finish = (sendClose = true) => {
       if (stopped) return;
       stopped = true;
       if (timer) {
@@ -427,14 +713,15 @@ export class HcScreens {
         if (!curSet.size) this.activeRaw.delete(terminal);
       }
       this.streams.delete(channel);
-      this.send(channel, CLOSE, Buffer.alloc(0));
+      if (sendClose) this.send(channel, CLOSE, Buffer.alloc(0));
     };
 
     const onFrame = (kind: number, payload: Buffer) => {
       if (stopped) return;
       if (kind === CLOSE) {
         if (pending.length) flush();
-        finish();
+        finish(false);
+        onError(new Error("hc terminal stream closed"));
         return;
       }
       if (kind === RESIZE && payload.length >= 4) {
@@ -442,12 +729,13 @@ export class HcScreens {
         curRows = clampInt(payload.readUInt16LE(2), 5, 200, curRows);
         rawEntry.cols = curCols;
         rawEntry.rows = curRows;
+        this.knownSizes.set(terminal, { cols: curCols, rows: curRows });
         return;
       }
       if (kind !== DATA) return;
       if (payload.length) {
         consumedBytes += payload.length;
-        if (consumedBytes >= 4 * 1024 * 1024) {
+        if (consumedBytes >= CREDIT_REPLENISH_THRESHOLD) {
           const ack = Buffer.alloc(4);
           ack.writeUInt32LE(consumedBytes);
           consumedBytes = 0;
@@ -489,12 +777,13 @@ export class HcScreens {
     };
 
     this.streams.set(channel, onFrame);
-    for (const [kind, p] of this.early.get(channel) ?? []) onFrame(kind, p);
-    this.early.delete(channel);
-    const credit = Buffer.alloc(4);
-    credit.writeUInt32LE(16 * 1024 * 1024);
-    this.send(channel, CREDIT, credit);
-    return finish;
+    for (const [kind, p] of this.takeEarly(channel)) onFrame(kind, p);
+    if (!stopped) {
+      const credit = Buffer.alloc(4);
+      credit.writeUInt32LE(16 * 1024 * 1024);
+      this.send(channel, CREDIT, credit);
+    }
+    return () => finish(true);
   }
 
   /** Resizes active raw attachments (or opens a brief attach) and updates display facts. */
@@ -505,6 +794,7 @@ export class HcScreens {
     const sizeBuf = Buffer.alloc(4);
     sizeBuf.writeUInt16LE(c, 0);
     sizeBuf.writeUInt16LE(r, 2);
+    this.knownSizes.set(terminal, { cols: c, rows: r });
 
     const active = this.activeRaw.get(terminal);
     if (active?.size) {
@@ -534,34 +824,38 @@ export class HcScreens {
       ...(d ? { display: d } : {}),
     });
     const ch: number = res.channel;
-    this.early.delete(ch);
+    this.dropEarly(ch);
     this.streams.delete(ch);
     if (d) this.send(ch, FACTS, Buffer.from(JSON.stringify(d)));
     this.send(ch, CLOSE, Buffer.alloc(0));
   }
 
-  private refreshInputIdleTimer(
-    terminal: string,
-    entry: { channel: Promise<number>; firstPaint: Promise<void>; bracketedPaste: boolean; automaticInput: boolean; timer?: NodeJS.Timeout },
-    ch: number,
-  ): void {
+  private closeInputEntry(terminal: string, entry: InputEntry, ch?: number): void {
+    entry.closed = true;
+    clearTimeout(entry.timer);
+    if (typeof ch === "number") this.streams.delete(ch);
+    if (this.inputs.get(terminal) === entry) this.inputs.delete(terminal);
+  }
+
+  private refreshInputIdleTimer(terminal: string, entry: InputEntry, ch: number): void {
     clearTimeout(entry.timer);
     entry.timer = setTimeout(() => {
       if (this.inputs.get(terminal) !== entry) return;
-      this.inputs.delete(terminal);
-      this.streams.delete(ch);
+      this.closeInputEntry(terminal, entry, ch);
       this.send(ch, CLOSE, Buffer.alloc(0));
     }, 20_000);
     entry.timer.unref?.();
   }
 
-  private openInputEntry(
-    terminal: string,
-    cols: number,
-    rows: number,
-  ): { channel: Promise<number>; firstPaint: Promise<void>; bracketedPaste: boolean; automaticInput: boolean; timer?: NodeJS.Timeout } {
+  private openInputEntry(terminal: string, cols?: number, rows?: number): InputEntry {
     const existing = this.inputs.get(terminal);
-    if (existing) return existing;
+    if (existing && !existing.closed) return existing;
+
+    const known = this.knownSizes.get(terminal);
+    const hasExplicit = typeof cols === "number" && cols > 0 && typeof rows === "number" && rows > 0;
+    const isDefaultFallback = hasExplicit && cols === 80 && rows === 24;
+    const attachCols = hasExplicit && (!isDefaultFallback || !known) ? clampInt(cols, 20, 500, 80) : (known?.cols ?? 80);
+    const attachRows = hasExplicit && (!isDefaultFallback || !known) ? clampInt(rows, 5, 200, 24) : (known?.rows ?? 24);
 
     let resolveFirstPaint!: () => void;
     let paintDone = false;
@@ -576,25 +870,44 @@ export class HcScreens {
       resolveFirstPaint = resolve;
     });
 
-    const entry: {
-      channel: Promise<number>;
-      firstPaint: Promise<void>;
-      bracketedPaste: boolean;
-      automaticInput: boolean;
-      timer?: NodeJS.Timeout;
-    } = {
+    const entry: InputEntry = {
       channel: Promise.resolve(0),
       firstPaint,
       bracketedPaste: this.knownBracketedPaste.get(terminal) ?? false,
       automaticInput: false,
+      closed: false,
     };
 
-    const channel = this.call("terminal.attach", { terminal, cols, rows, observe: false, resumed: true }).then((r) => {
+    let consumedBytes = 0;
+    const channel = this.call("terminal.attach", {
+      terminal,
+      cols: attachCols,
+      rows: attachRows,
+      observe: false,
+      resumed: true,
+    }).then((r) => {
       const ch: number = r.channel;
       entry.automaticInput = this.supportsAutoInput && Boolean(r.automatic_input);
+      const actualCols = clampInt(r.terminal?.cols, 20, 500, attachCols);
+      const actualRows = clampInt(r.terminal?.rows, 5, 200, attachRows);
+      this.knownSizes.set(terminal, { cols: actualCols, rows: actualRows });
       const onFrame = (kind: number, payload: Buffer) => {
+        if (kind === RESIZE && payload.length >= 4) {
+          this.knownSizes.set(terminal, {
+            cols: clampInt(payload.readUInt16LE(0), 20, 500, actualCols),
+            rows: clampInt(payload.readUInt16LE(2), 5, 200, actualRows),
+          });
+          return;
+        }
         if (kind === DATA) {
           if (payload.length) {
+            consumedBytes += payload.length;
+            if (consumedBytes >= CREDIT_REPLENISH_THRESHOLD) {
+              const ack = Buffer.alloc(4);
+              ack.writeUInt32LE(consumedBytes);
+              consumedBytes = 0;
+              this.send(ch, CREDIT, ack);
+            }
             entry.bracketedPaste = scanBracketedPaste(payload, entry.bracketedPaste);
             this.knownBracketedPaste.set(terminal, entry.bracketedPaste);
           }
@@ -603,19 +916,18 @@ export class HcScreens {
         }
         if (kind !== CLOSE) return;
         donePaint();
-        this.streams.delete(ch);
-        clearTimeout(entry.timer);
-        if (this.inputs.get(terminal) === entry) this.inputs.delete(terminal);
+        this.closeInputEntry(terminal, entry, ch);
       };
       this.streams.set(ch, onFrame);
-      for (const [k, p] of this.early.get(ch) ?? []) onFrame(k, p);
-      this.early.delete(ch);
-      const credit = Buffer.alloc(4);
-      credit.writeUInt32LE(64 * 1024 * 1024);
-      this.send(ch, CREDIT, credit);
-      if (!paintDone) {
-        paintTimer = setTimeout(donePaint, 100);
-        paintTimer.unref?.();
+      for (const [k, p] of this.takeEarly(ch)) onFrame(k, p);
+      if (!entry.closed) {
+        const credit = Buffer.alloc(4);
+        credit.writeUInt32LE(64 * 1024 * 1024);
+        this.send(ch, CREDIT, credit);
+        if (!paintDone) {
+          paintTimer = setTimeout(donePaint, 100);
+          paintTimer.unref?.();
+        }
       }
       return ch;
     });
@@ -623,8 +935,7 @@ export class HcScreens {
     this.inputs.set(terminal, entry);
     channel.catch(() => {
       donePaint();
-      clearTimeout(entry.timer);
-      if (this.inputs.get(terminal) === entry) this.inputs.delete(terminal);
+      this.closeInputEntry(terminal, entry);
     });
     return entry;
   }
@@ -634,12 +945,10 @@ export class HcScreens {
    * opted into `?2004h`) and presses Enter directly on the human input stream, so delivery
    * never blocks on draft quiet timers or `"blocked"` (`需要你`) refusals.
    */
-  async paste(terminal: string, text: string, cols: number, rows: number, enter = true): Promise<void> {
+  async paste(terminal: string, text: string, cols?: number, rows?: number, enter = true): Promise<void> {
     let ch: number;
     let bracketedPaste = false;
-    let sharedEntry:
-      | { channel: Promise<number>; firstPaint: Promise<void>; bracketedPaste: boolean; automaticInput: boolean; timer?: NodeJS.Timeout }
-      | undefined;
+    let sharedEntry: InputEntry | undefined;
 
     const active = this.activeRaw.get(terminal);
     let latest: { channel: number; cols: number; rows: number; bracketedPaste: boolean; automaticInput?: boolean } | undefined;
@@ -652,6 +961,9 @@ export class HcScreens {
     } else {
       sharedEntry = this.openInputEntry(terminal, cols, rows);
       [ch] = await Promise.all([sharedEntry.channel, sharedEntry.firstPaint]);
+      if (sharedEntry.closed || this.inputs.get(terminal) !== sharedEntry) {
+        throw new Error("terminal input channel closed");
+      }
       bracketedPaste = sharedEntry.bracketedPaste;
     }
 
@@ -670,13 +982,22 @@ export class HcScreens {
         bracketedPaste && !isSingleLineSlashCmd
           ? `\x1b[200~${clean.replace(/\r?\n/g, "\r")}\x1b[201~`
           : clean.replace(/\r\n/g, "\n");
-      this.send(ch, DATA, Buffer.from(payload, "utf8"));
+      if (!this.send(ch, DATA, Buffer.from(payload, "utf8"))) {
+        if (sharedEntry) this.closeInputEntry(terminal, sharedEntry, ch);
+        throw new Error("terminal paste pipe is closed or not writable");
+      }
     }
     if (enter) {
       if (clean.length > 0) {
         await new Promise((r) => setTimeout(r, 140));
       }
-      this.send(ch, DATA, Buffer.from("\r", "utf8"));
+      if (sharedEntry && (sharedEntry.closed || this.inputs.get(terminal) !== sharedEntry)) {
+        throw new Error("terminal input channel closed");
+      }
+      if (!this.send(ch, DATA, Buffer.from("\r", "utf8"))) {
+        if (sharedEntry) this.closeInputEntry(terminal, sharedEntry, ch);
+        throw new Error("terminal paste pipe is closed or not writable");
+      }
     }
     if (sharedEntry) {
       this.refreshInputIdleTimer(terminal, sharedEntry, ch);
@@ -690,28 +1011,57 @@ export class HcScreens {
    * When `auto` is true and `hc` supports `AUTOMATIC_INPUT` on this channel,
    * terminal protocol responses travel via `AUTOMATIC_INPUT (6)`.
    */
-  async input(terminal: string, data: string, cols: number, rows: number, auto = false): Promise<void> {
+  async input(terminal: string, data: string, cols?: number, rows?: number, auto = false): Promise<void> {
     const active = this.activeRaw.get(terminal);
     if (active?.size) {
       let latest: { channel: number; cols: number; rows: number; bracketedPaste: boolean; automaticInput: boolean } | undefined;
       for (const entry of active) latest = entry;
       if (latest) {
         const kind = auto && latest.automaticInput ? AUTOMATIC_INPUT : DATA;
-        this.send(latest.channel, kind, Buffer.from(data, "utf8"));
+        if (!this.send(latest.channel, kind, Buffer.from(data, "utf8"))) {
+          throw new Error("terminal input pipe is closed or not writable");
+        }
         return;
       }
     }
     const entry = this.openInputEntry(terminal, cols, rows);
     const ch = await entry.channel;
+    if (entry.closed || this.inputs.get(terminal) !== entry) {
+      throw new Error("terminal input channel closed");
+    }
     const kind = auto && entry.automaticInput ? AUTOMATIC_INPUT : DATA;
-    this.send(ch, kind, Buffer.from(data, "utf8"));
+    if (!this.send(ch, kind, Buffer.from(data, "utf8"))) {
+      this.closeInputEntry(terminal, entry, ch);
+      throw new Error("terminal input pipe is closed or not writable");
+    }
     this.refreshInputIdleTimer(terminal, entry, ch);
   }
 
   stop(): void {
-    for (const s of this.inputs.values()) clearTimeout(s.timer);
+    const child = this.child;
+    this.child = null;
+    this.ready = null;
+    this.supportsAutoInput = false;
+    this.clearBuffer();
+    const rejectConnect = this.pendingConnectReject;
+    this.pendingConnectReject = null;
+    const replies = [...this.replies.values()];
+    this.replies.clear();
+    this.streams.clear();
+    this.early.clear();
+    this.earlyBytes.clear();
+    for (const s of this.inputs.values()) {
+      s.closed = true;
+      clearTimeout(s.timer);
+    }
     this.inputs.clear();
     this.activeRaw.clear();
-    this.child?.kill();
+    for (const r of replies) r({ error: { message: "hc screens stopped" } });
+    if (rejectConnect) rejectConnect(new Error("hc screens stopped"));
+    try {
+      child?.kill();
+    } catch {
+      // ignore already-exited child
+    }
   }
 }

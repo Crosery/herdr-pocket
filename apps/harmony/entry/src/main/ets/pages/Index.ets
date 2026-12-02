@@ -97,6 +97,36 @@ struct Index {
   private controller: webview.WebviewController = new webview.WebviewController();
   private bridge: PocketHarmonyBridge = PocketHarmonyBridge.getInstance();
   private pageReady: boolean = false;
+  private recoveryTimer: number = -1;
+  private recoveryAttempts: number = 0;
+
+  private clearRecoveryTimer(): void {
+    if (this.recoveryTimer >= 0) {
+      clearTimeout(this.recoveryTimer);
+      this.recoveryTimer = -1;
+    }
+  }
+
+  private scheduleWebRecovery(): void {
+    this.pageReady = false;
+    if (this.recoveryTimer >= 0 || this.recoveryAttempts >= 5) {
+      return;
+    }
+    this.recoveryAttempts += 1;
+    const delayMs: number = Math.min(4000, 400 * this.recoveryAttempts);
+    this.recoveryTimer = setTimeout(() => {
+      this.recoveryTimer = -1;
+      try {
+        this.controller.loadUrl(`${LOCAL_ORIGIN}/index.html`);
+      } catch (_err) {
+        try {
+          this.controller.refresh();
+        } catch (_refreshErr) {
+          // ignore recovery retry errors
+        }
+      }
+    }, delayMs);
+  }
 
   private pushSafeArea(top: number, bottom: number): void {
     if (!this.pageReady) {
@@ -122,6 +152,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.clearRecoveryTimer();
     this.bridge.setSafeAreaListener(null);
     this.bridge.setOpenUrlListener(null);
     try {
@@ -205,12 +236,22 @@ struct Index {
         })
         .onPageEnd(() => {
           this.pageReady = true;
+          this.recoveryAttempts = 0;
+          this.clearRecoveryTimer();
           this.bridge.setSafeAreaListener((top: number, bottom: number) => {
             this.pushSafeArea(top, bottom);
           });
           this.bridge.setOpenUrlListener((url: string) => {
             this.pushOpenUrl(url);
           });
+        })
+        .onRenderProcessExited((_event) => {
+          this.scheduleWebRecovery();
+        })
+        .onErrorReceive((event) => {
+          if (event && event.request && event.request.isMainFrame()) {
+            this.scheduleWebRecovery();
+          }
         })
         .onPermissionRequest((event) => {
           if (event) {

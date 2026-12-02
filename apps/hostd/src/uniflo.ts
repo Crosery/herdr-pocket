@@ -1555,6 +1555,8 @@ export class UnifloAdapter {
     statusMsgs: Map<string, string> = new Map(),
   ): Agent[] {
     if (!this.sessions.length) return agents;
+    const isShellOrExited = (a: Agent): boolean =>
+      Boolean(a.isShell || (a as Agent & { exitedToShell?: boolean }).exitedToShell);
     const fits = (a: Agent, s: UnifloSession): boolean => {
       const born = created.get(a.key);
       if (!born) return true;
@@ -1591,6 +1593,7 @@ export class UnifloAdapter {
     const wanted = new Set(hints.values());
     for (const k of this.named.keys()) if (!wanted.has(k)) this.named.delete(k);
     for (const a of agents) {
+      if (isShellOrExited(a)) continue;
       const key = hints.get(a.key);
       const s = key ? this.namedSession(key) : undefined;
       if (s && !used.has(s.key)) {
@@ -1602,7 +1605,7 @@ export class UnifloAdapter {
     const antigravitySiblingFitsBetter = (a: Agent, s: UnifloSession, born: number, h: string | undefined): boolean => {
       if (h !== "antigravity" || !a.cwd || !s.started_at) return false;
       return agents.some((b) => {
-        if (b === a || matched.has(b.key)) return false;
+        if (b === a || isShellOrExited(b) || matched.has(b.key)) return false;
         if (harnessId(b.harness) !== h || b.cwd !== a.cwd) return false;
         const bBorn = created.get(b.key);
         if (!bBorn) return false;
@@ -1615,7 +1618,7 @@ export class UnifloAdapter {
 
     // Pass 1a: Exact PID match for sessions started near or after terminal creation.
     for (const a of agents) {
-      if (matched.has(a.key)) continue;
+      if (isShellOrExited(a) || matched.has(a.key)) continue;
       const pid = pids.get(a.key);
       const s = pid ? byPid.get(pid) : undefined;
       if (!s || used.has(s.key)) continue;
@@ -1632,7 +1635,7 @@ export class UnifloAdapter {
     // Pass 1b: Exact PID match for interactive resume (session started earlier than terminal,
     // updated after terminal creation, and best root session for this PID), keeping sibling guards.
     for (const a of agents) {
-      if (matched.has(a.key)) continue;
+      if (isShellOrExited(a) || matched.has(a.key)) continue;
       const pid = pids.get(a.key);
       const s = pid ? byPid.get(pid) : undefined;
       if (!s || used.has(s.key) || s.pid !== pid) continue;
@@ -1644,6 +1647,7 @@ export class UnifloAdapter {
         !agents.some(
           (b) =>
             b !== a &&
+            !isShellOrExited(b) &&
             !matched.has(b.key) &&
             harnessId(b.harness) === h &&
             b.cwd === a.cwd &&
@@ -1658,7 +1662,7 @@ export class UnifloAdapter {
     const weekAgo = Date.now() - 7 * 86400_000;
 
     // Step 1.5a: Disambiguate same-(harness, cwd) agents by live status message snippet against title/preview.
-    const msgLeft = agents.filter((a) => !a.isShell && !matched.has(a.key) && a.cwd && harnessId(a.harness));
+    const msgLeft = agents.filter((a) => !isShellOrExited(a) && !matched.has(a.key) && a.cwd && harnessId(a.harness));
     for (const a of msgLeft) {
       const h = harnessId(a.harness);
       const snip = normStatusMsg(statusMsgs.get(a.key));
@@ -1681,7 +1685,7 @@ export class UnifloAdapter {
     // Step 1.5b: 1:1 creation-time window pairing for concurrent agents in the same (harness, cwd).
     const timeGroups = new Map<string, Agent[]>();
     for (const a of agents) {
-      if (a.isShell || matched.has(a.key) || !a.cwd || !created.get(a.key)) continue;
+      if (isShellOrExited(a) || matched.has(a.key) || !a.cwd || !created.get(a.key)) continue;
       const h = harnessId(a.harness);
       if (!h) continue;
       const k = `${h}\u0000${a.cwd}`;
@@ -1746,7 +1750,7 @@ export class UnifloAdapter {
 
     const groups = new Map<string, Agent[]>();
     for (const a of agents) {
-      if (a.isShell || matched.has(a.key) || !a.cwd) continue;
+      if (isShellOrExited(a) || matched.has(a.key) || !a.cwd) continue;
       const h = harnessId(a.harness);
       if (!h) continue;
       const k = `${h}\u0000${a.cwd}`;
@@ -1764,7 +1768,7 @@ export class UnifloAdapter {
     }
 
     const sameTitle = (a?: string, b?: string) => !!a && !!b && a.length >= 6 && b.length >= 6 && (a === b || a.startsWith(b) || b.startsWith(a));
-    const left = agents.filter((a) => !a.isShell && !matched.has(a.key) && a.cwd && a.title && harnessId(a.harness));
+    const left = agents.filter((a) => !isShellOrExited(a) && !matched.has(a.key) && a.cwd && a.title && harnessId(a.harness));
     for (const a of left) {
       const h = harnessId(a.harness);
       if (left.some((b) => b !== a && harnessId(b.harness) === h && b.cwd === a.cwd && sameTitle(b.title, a.title))) continue;

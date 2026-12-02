@@ -651,6 +651,15 @@ export function TerminalSurface({
   }, []);
 
   const dispatchRelayBatchRef = useRef<() => void>(() => {});
+  const lastInputErrToastAtRef = useRef(0);
+  const toastRef = useRef(toast);
+  toastRef.current = toast;
+  const notifyInputError = useCallback((msg: string) => {
+    const now = Date.now();
+    if (now - lastInputErrToastAtRef.current < 2_500) return;
+    lastInputErrToastAtRef.current = now;
+    toastRef.current(msg, true);
+  }, []);
   const scheduleRelayCoalesceTimer = useCallback(() => {
     clearRelayPipelineTimer();
     if (relayPendingRef.current.length === 0) return;
@@ -739,10 +748,24 @@ export function TerminalSurface({
       .catch(async (err) => {
         if (isAuto) return;
         const errCode = (err as { code?: string } | null)?.code;
+        const errMsg = (err as { message?: string } | null)?.message || "终端输入发送失败";
         const uncertain = (err as { uncertain?: boolean } | null)?.uncertain;
+        if (errCode === "not_found") {
+          logger.warn("term.input", `terminal.input failed (not_found): ${errMsg}`);
+          notifyInputError("终端已退出或不可用，输入未送达");
+          return;
+        }
         // Never double-send on an uncertain timeout (reliable SCTP/TCP may still deliver the original batch).
         if (errCode === "unsupported" || uncertain === false) {
-          await rpcCall(agent.deviceId, "terminal.send", { agent: agent.key, text: batch, enter: false }, 6_000).catch(() => {});
+          try {
+            await rpcCall(agent.deviceId, "terminal.send", { agent: agent.key, text: batch, enter: false }, 6_000);
+          } catch (fallbackErr) {
+            logger.warn("term.input", `terminal.send fallback failed: ${String(fallbackErr)}`);
+            notifyInputError((fallbackErr as Error)?.message || errMsg);
+          }
+        } else {
+          logger.warn("term.input", `terminal.input failed (${errCode ?? "timeout"}): ${errMsg}`);
+          notifyInputError(errCode === "timeout" ? "终端输入响应超时，请检查连接" : errMsg);
         }
       })
       .finally(() => {
@@ -760,7 +783,7 @@ export function TerminalSurface({
           }
         }
       });
-  }, [agent.deviceId, agent.key, clearRelayPipelineTimer, scheduleRelayCoalesceTimer]);
+  }, [agent.deviceId, agent.key, clearRelayPipelineTimer, notifyInputError, scheduleRelayCoalesceTimer]);
   dispatchRelayBatchRef.current = dispatchRelayBatch;
 
   const enqueueRelayInput = useCallback(
@@ -3500,8 +3523,10 @@ export function TerminalSurface({
       centerScreenVerticalGap(hostEl, term);
     };
 
+    let lastRawSeq: number | null = null;
     const startRelayStream = () => {
       if (!alive || unsubRelay) return;
+      lastRawSeq = null;
       if (!initialReadyDone) {
         initialAttachPending = true;
       }
@@ -3543,6 +3568,24 @@ export function TerminalSurface({
         (ev) => {
           if (!alive || !ev) return;
           if (ev.kind === "terminal_data" && typeof ev.data === "string") {
+            if (typeof ev.seq === "number") {
+              if (lastRawSeq !== null && ev.seq > lastRawSeq + 1) {
+                logger.warn("term", `terminal_data seq gap (${lastRawSeq} -> ${ev.seq}); triggering full resync`);
+                if (unsubRelay) {
+                  const oldUnsub = unsubRelay;
+                  unsubRelay = null;
+                  oldUnsub();
+                }
+                sawRaw = false;
+                lastRawSeq = null;
+                pendingBytes = [];
+                pendingByteCount = 0;
+                pendingResetBeforeRawFlush = true;
+                startRelayStream();
+                return;
+              }
+              lastRawSeq = ev.seq;
+            }
             let decoded: Uint8Array;
             try {
               decoded = decodeBase64Bytes(ev.data);
@@ -3596,6 +3639,7 @@ export function TerminalSurface({
           }
         },
         (state: { kind?: string; result?: { raw?: boolean } } | undefined) => {
+          if (state?.kind === "live") lastRawSeq = null;
           relayFallback?.onStreamState(state);
         },
       );
@@ -4379,23 +4423,28 @@ export function TerminalSurface({
     };
   }, [active, focused, flushPtyResize, paintOverlays, syncResize, windowOwnsActivePane]);
 
-  // Accept dictated text or virtual mobile pad keys when this terminal pane is active and focused.
+  // Accept dictated text or virtual mobile pad keys whenever this terminal pane is active.
   useEffect(() => {
     const onVoiceInput = (ev: Event) => {
       const detail = (ev as CustomEvent<{ text?: string; noFocus?: boolean }>).detail;
       const text = detail?.text;
-      if (!text || !activeRef.current || !focusedRef.current) return;
+      if (!text || !activeRef.current) return;
       const hostEl = hostRef.current;
-      if (!hostEl || hostEl.offsetParent === null) return;
+      if (!hostEl) return;
+      if (!focusedRef.current && !detail?.noFocus) {
+        const hasOtherFocused = typeof document !== "undefined" && Boolean(document.querySelector(".tp-term-host.focused"));
+        if (hasOtherFocused) return;
+      }
+      if (hostEl.offsetParent === null && !detail?.noFocus) return;
       void sendInput(text);
       if (!detail?.noFocus) {
         requestAnimationFrame(() => termRef.current?.focus());
       }
     };
     const onFocusTerminal = () => {
-      if (!activeRef.current || !focusedRef.current) return;
+      if (!activeRef.current) return;
       const hostEl = hostRef.current;
-      if (!hostEl || hostEl.offsetParent === null) return;
+      if (!hostEl) return;
       termRef.current?.focus();
     };
     window.addEventListener("pocket:voice-term-input", onVoiceInput);
