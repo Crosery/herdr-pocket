@@ -702,11 +702,21 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
         Object.values(portalItems) as unknown as Array<Record<string, unknown>>,
         hubSpacesByHost as unknown as Record<string, ReadonlyArray<Record<string, unknown>>>,
         nativeBrowserSpaces as unknown as ReadonlyArray<Record<string, unknown>>,
+        tabs,
       ),
-    [hubSpacesByHost, nativeBrowserSpaces, portalItems],
+    [hubSpacesByHost, nativeBrowserSpaces, portalItems, tabs],
   );
   const browserRunningCount = Math.max(browserAgentSpaces.running, browserTopbarSummary.running);
   const browserHandoffCount = Math.max(browserAgentSpaces.handoff, browserTopbarSummary.handoff);
+  const browserTotalCount = Math.max(browserTopbarSummary.totalSpaces, browserRunningCount);
+  const browserRunningAriaLabel =
+    browserHandoffCount > 0
+      ? `共 ${browserTotalCount} 个浏览器空间，其中 ${browserRunningCount} 个由 AI 运行、${browserHandoffCount} 个待你处理`
+      : `共 ${browserTotalCount} 个浏览器空间，其中 ${browserRunningCount} 个由 AI 在后台运行`;
+  const browserRunningTitle =
+    browserHandoffCount > 0
+      ? `共 ${browserTotalCount} 个浏览器空间 · ${browserHandoffCount} 个待你处理，点击查看`
+      : `共 ${browserTotalCount} 个浏览器空间 · ${browserRunningCount} 个由 AI 在后台运行，点击查看`;
   const trackedLostCount = useMemo(() => {
     if (!restoreLostKey) return 0;
     const onlineIds = new Set(
@@ -1131,27 +1141,19 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
           {browserRunningCount > 0 ? (
             <span
               className={`bhub-nav-badge${browserHandoffCount > 0 ? "" : " is-running"}`}
-              aria-label={
-                browserHandoffCount > 0
-                  ? `${browserRunningCount} 个浏览器空间由 AI 运行，其中 ${browserHandoffCount} 个待你处理`
-                  : `${browserRunningCount} 个浏览器空间由 AI 在后台运行`
-              }
-              title={
-                browserHandoffCount > 0
-                  ? `${browserHandoffCount} 个浏览器空间待你处理，点击查看`
-                  : "AI 正在后台使用浏览器，点击查看"
-              }
+              aria-label={browserRunningAriaLabel}
+              title={browserRunningTitle}
             >
               <span className="bhub-nav-pulse" aria-hidden="true" />
-              {browserRunningCount}
+              {browserTotalCount}
             </span>
-          ) : browserTopbarSummary.totalSpaces > 0 ? (
+          ) : browserTotalCount > 0 ? (
             <span
               className="bhub-nav-badge is-neutral"
-              aria-label={`当前已打开 ${browserTopbarSummary.totalSpaces} 个浏览器空间（共 ${browserTopbarSummary.totalPages} 个标签页）`}
-              title={`已打开 ${browserTopbarSummary.totalSpaces} 个浏览器空间 · ${browserTopbarSummary.totalPages} 个标签页`}
+              aria-label={`当前已打开 ${browserTotalCount} 个浏览器空间（共 ${browserTopbarSummary.totalPages} 个标签页）`}
+              title={`已打开 ${browserTotalCount} 个浏览器空间 · ${browserTopbarSummary.totalPages} 个标签页`}
             >
-              {browserTopbarSummary.totalSpaces}
+              {browserTotalCount}
             </span>
           ) : null}
           <SpatialHint text={shortcutText("toggleBrowser")} corner="tr" />

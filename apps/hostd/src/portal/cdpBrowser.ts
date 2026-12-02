@@ -23,6 +23,7 @@ export interface RunningCefEndpoint {
   token: string;
   profileDir: string;
   cefVersion?: string;
+  proprietaryCodecs?: boolean;
 }
 
 export interface CefTabRef {
@@ -73,6 +74,7 @@ export async function discoverRunningCefCdpEndpoint(
       cdpWsUrl?: string;
       profileDir?: string;
       cefVersion?: string;
+      proprietaryCodecs?: boolean;
     };
     const ws = typeof health.cdpWsUrl === "string" && health.cdpWsUrl.startsWith("ws://")
       ? health.cdpWsUrl
@@ -88,10 +90,336 @@ export async function discoverRunningCefCdpEndpoint(
       token,
       profileDir: health.profileDir || (typeof raw.profileDir === "string" ? raw.profileDir : ""),
       cefVersion: health.cefVersion,
+      ...(typeof health.proprietaryCodecs === "boolean"
+        ? { proprietaryCodecs: health.proprietaryCodecs }
+        : {}),
     };
   } catch {
     return null;
   }
+}
+
+export interface BrowserMediaCapabilities {
+  proprietaryCodecs: boolean;
+  h264: boolean;
+  aac: boolean;
+  hevc: boolean;
+  vp9: boolean;
+  av1: boolean;
+  engine: "system-chromium" | "cef" | "headless-shell" | "chromium" | "unknown";
+}
+
+export type BrowserMediaTargetInput =
+  | string
+  | {
+      bin?: string | null;
+      engine?: string | null;
+      cefVersion?: string;
+      proprietaryCodecs?: boolean;
+    }
+  | null
+  | undefined;
+
+export function classifyBrowserMediaCapabilities(
+  binOrEngine: BrowserMediaTargetInput,
+): BrowserMediaCapabilities {
+  if (!binOrEngine) {
+    return {
+      proprietaryCodecs: false,
+      h264: false,
+      aac: false,
+      hevc: false,
+      vp9: false,
+      av1: false,
+      engine: "unknown",
+    };
+  }
+
+  let bin = "";
+  let engineHint = "";
+  let hasCefVersion = false;
+  let explicitProprietary: boolean | undefined;
+
+  if (typeof binOrEngine === "string") {
+    bin = binOrEngine.trim();
+  } else if (typeof binOrEngine === "object") {
+    bin = typeof binOrEngine.bin === "string" ? binOrEngine.bin.trim() : "";
+    engineHint = typeof binOrEngine.engine === "string" ? binOrEngine.engine.trim().toLowerCase() : "";
+    hasCefVersion = typeof binOrEngine.cefVersion === "string" && binOrEngine.cefVersion.trim().length > 0;
+    if (typeof binOrEngine.proprietaryCodecs === "boolean") {
+      explicitProprietary = binOrEngine.proprietaryCodecs;
+    }
+  }
+
+  const normalized = bin.replace(/\\/g, "/");
+  const lower = normalized.toLowerCase();
+
+  if (engineHint === "headless-shell" || /headless[_-]?shell/.test(lower)) {
+    const prop = explicitProprietary === true;
+    return {
+      proprietaryCodecs: prop,
+      h264: prop,
+      aac: prop,
+      hevc: prop,
+      vp9: true,
+      av1: true,
+      engine: "headless-shell",
+    };
+  }
+
+  if (
+    engineHint === "cef" ||
+    hasCefVersion ||
+    /\bherdr-pocket-cef\b/.test(lower) ||
+    /(?:^|\/|\s)cef(?:\b|$)/.test(lower)
+  ) {
+    const prop = explicitProprietary === true;
+    return {
+      proprietaryCodecs: prop,
+      h264: prop,
+      aac: prop,
+      hevc: prop,
+      vp9: true,
+      av1: true,
+      engine: "cef",
+    };
+  }
+
+  const isPlaywrightOrTesting =
+    lower.includes("ms-playwright") ||
+    lower.includes("chrome for testing") ||
+    lower.includes("chromium_headless_shell");
+
+  const isSystemBrandedChromium =
+    !isPlaywrightOrTesting &&
+    (engineHint === "system-chromium" ||
+      /google\s+chrome/.test(lower) ||
+      /(?:^|\/)google-chrome(?:-(?:stable|beta|unstable))?$/.test(lower) ||
+      /\/google\/chrome\/application\/chrome\.exe$/.test(lower) ||
+      /microsoft\s+edge/.test(lower) ||
+      /(?:^|\/)microsoft-edge(?:-(?:stable|beta|dev))?$/.test(lower) ||
+      /(?:^|\/)msedge(?:\.exe)?$/.test(lower) ||
+      /brave\s+browser/.test(lower) ||
+      /brave-browser/.test(lower) ||
+      /(?:^|\/)brave(?:\.exe)?$/.test(lower) ||
+      /\/arc\.app\//.test(lower) ||
+      /(?:^|\/)arc(?:\.exe)?$/.test(lower));
+
+  if (isSystemBrandedChromium) {
+    const prop = explicitProprietary !== false;
+    return {
+      proprietaryCodecs: prop,
+      h264: prop,
+      aac: prop,
+      hevc: prop,
+      vp9: true,
+      av1: true,
+      engine: "system-chromium",
+    };
+  }
+
+  if (
+    engineHint === "chromium" ||
+    isPlaywrightOrTesting ||
+    /chromium/.test(lower) ||
+    /(?:^|\/)chrome(?:\.exe)?$/.test(lower)
+  ) {
+    const prop = explicitProprietary === true;
+    return {
+      proprietaryCodecs: prop,
+      h264: prop,
+      aac: prop,
+      hevc: prop,
+      vp9: true,
+      av1: true,
+      engine: "chromium",
+    };
+  }
+
+  const prop = explicitProprietary === true;
+  return {
+    proprietaryCodecs: prop,
+    h264: prop,
+    aac: prop,
+    hevc: prop,
+    vp9: false,
+    av1: false,
+    engine: "unknown",
+  };
+}
+
+export type CdpBrowserEnginePreference = "auto" | "system" | "cef";
+
+export type SelectedCdpBrowserBackend =
+  | { kind: "system"; bin: string }
+  | { kind: "cef"; endpoint: RunningCefEndpoint & { proprietaryCodecs?: boolean } }
+  | { kind: "fallback"; bin: string }
+  | null;
+
+export function selectCdpBrowserBackend(input: {
+  explicitChromeBin?: string | null;
+  enginePreference?: CdpBrowserEnginePreference | string | null;
+  cefEndpoint?: (RunningCefEndpoint & { proprietaryCodecs?: boolean }) | null;
+  fullCodecSystemBin?: string | null;
+  fallbackChromiumBin?: string | null;
+}): SelectedCdpBrowserBackend {
+  const explicit = typeof input.explicitChromeBin === "string" ? input.explicitChromeBin.trim() : "";
+  if (explicit) {
+    return { kind: "system", bin: explicit };
+  }
+
+  const pref = typeof input.enginePreference === "string" ? input.enginePreference.trim().toLowerCase() : "auto";
+  const cef = input.cefEndpoint ?? null;
+  const sysBin = typeof input.fullCodecSystemBin === "string" ? input.fullCodecSystemBin.trim() : "";
+  const fallbackBin = typeof input.fallbackChromiumBin === "string" ? input.fallbackChromiumBin.trim() : "";
+
+  if (pref === "cef") {
+    if (cef) return { kind: "cef", endpoint: cef };
+    if (sysBin) return { kind: "system", bin: sysBin };
+    if (fallbackBin) return { kind: "fallback", bin: fallbackBin };
+    return null;
+  }
+
+  if (pref === "system") {
+    if (sysBin) return { kind: "system", bin: sysBin };
+    if (fallbackBin) return { kind: "fallback", bin: fallbackBin };
+    if (cef) return { kind: "cef", endpoint: cef };
+    return null;
+  }
+
+  // Default / "auto": prefer full-codec CEF when available, otherwise full-codec system Chrome/Edge/Brave/Arc,
+  // falling back cleanly to stock CEF or any fallback Chromium binary.
+  if (cef?.proprietaryCodecs === true) {
+    return { kind: "cef", endpoint: cef };
+  }
+  if (sysBin) {
+    return { kind: "system", bin: sysBin };
+  }
+  if (cef) {
+    return { kind: "cef", endpoint: cef };
+  }
+  if (fallbackBin) {
+    return { kind: "fallback", bin: fallbackBin };
+  }
+  return null;
+}
+
+const DEFAULT_CLEAN_CHROME_VERSION = "134.0.6998.166";
+
+function defaultPlatformUa(platform: NodeJS.Platform): string {
+  if (platform === "darwin") {
+    return `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${DEFAULT_CLEAN_CHROME_VERSION} Safari/537.36`;
+  }
+  if (platform === "win32") {
+    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${DEFAULT_CLEAN_CHROME_VERSION} Safari/537.36`;
+  }
+  return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${DEFAULT_CLEAN_CHROME_VERSION} Safari/537.36`;
+}
+
+export function buildCleanChromiumUserAgent(
+  rawUa?: string | null,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const trimmed = typeof rawUa === "string" ? rawUa.trim() : "";
+  if (!trimmed) {
+    return defaultPlatformUa(platform);
+  }
+  const cleaned = trimmed
+    .replace(/HeadlessChrome\//gi, "Chrome/")
+    .replace(/HeadlessChrome\b/gi, "Chrome")
+    .replace(/\bHeadless(?:\/\S+)?\s*/gi, "")
+    .replace(/headless/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  if (!cleaned || !/\bChrome\/\d+\./.test(cleaned)) {
+    return defaultPlatformUa(platform);
+  }
+  return cleaned;
+}
+
+export interface ChromiumClientHintsMetadata {
+  brands: Array<{ brand: string; version: string }>;
+  fullVersionList: Array<{ brand: string; version: string }>;
+  fullVersion: string;
+  platform: string;
+  platformVersion: string;
+  architecture: string;
+  model: "";
+  mobile: false;
+  bitness: "64";
+  wow64: false;
+}
+
+export function buildChromiumClientHintsMetadata(
+  cleanUa: string,
+  platform: NodeJS.Platform = process.platform,
+): ChromiumClientHintsMetadata {
+  const safeUa = buildCleanChromiumUserAgent(cleanUa, platform);
+  const verMatch = /\bChrome\/(\d+)(?:\.(\d+\.\d+\.\d+))?/.exec(safeUa);
+  const major = verMatch?.[1] ?? DEFAULT_CLEAN_CHROME_VERSION.split(".")[0]!;
+  const fullVersion = verMatch?.[2] ? `${major}.${verMatch[2]}` : `${major}.0.0.0`;
+
+  const hintsPlatform =
+    platform === "darwin" ? "macOS" : platform === "win32" ? "Windows" : "Linux";
+  const platformVersion =
+    platform === "darwin" ? "15.0.0" : platform === "win32" ? "15.0.0" : "6.6.0";
+  const architecture =
+    platform === "win32" ? "x86" : process.arch === "arm64" ? "arm" : "x86";
+
+  return {
+    brands: [
+      { brand: "Chromium", version: major },
+      { brand: "Google Chrome", version: major },
+      { brand: "Not:A-Brand", version: "24" },
+    ],
+    fullVersionList: [
+      { brand: "Chromium", version: fullVersion },
+      { brand: "Google Chrome", version: fullVersion },
+      { brand: "Not:A-Brand", version: "24.0.0.0" },
+    ],
+    fullVersion,
+    platform: hintsPlatform,
+    platformVersion,
+    architecture,
+    model: "",
+    mobile: false,
+    bitness: "64",
+    wow64: false,
+  };
+}
+
+export function buildChromiumLaunchArgs(opts: {
+  isHeadlessShell: boolean;
+  runtimeDir: string;
+  viewportW: number;
+  viewportH: number;
+  needsNoSandbox: boolean;
+  userAgent: string;
+  headed?: boolean;
+  muteAudio?: boolean;
+}): string[] {
+  const headed = Boolean(opts.headed);
+  const cleanUa = buildCleanChromiumUserAgent(opts.userAgent);
+  const shouldMute = !headed && opts.muteAudio === true;
+  return [
+    ...(!headed && !opts.isHeadlessShell ? ["--headless=new", "--no-startup-window"] : []),
+    "--remote-debugging-port=0",
+    `--user-data-dir=${opts.runtimeDir}`,
+    `--user-agent=${cleanUa}`,
+    "--lang=zh-CN",
+    "--autoplay-policy=no-user-gesture-required",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-background-timer-throttling",
+    "--disable-renderer-backgrounding",
+    "--disable-blink-features=AutomationControlled",
+    "--disable-features=PasswordManager,AutofillServerCommunication,Translate",
+    "--hide-scrollbars",
+    ...(shouldMute ? ["--mute-audio"] : []),
+    `--window-size=${opts.viewportW},${opts.viewportH}`,
+    ...(opts.needsNoSandbox ? ["--no-sandbox", "--disable-dev-shm-usage"] : []),
+    ...(opts.isHeadlessShell && !headed ? ["about:blank"] : []),
+  ];
 }
 
 const VIEWPORT_W = 1280;
@@ -236,6 +564,111 @@ function findPlaywrightBinary(roots: string[], prefix: string, relCandidates: st
         if (existsSync(candidate)) return candidate;
       }
     }
+  }
+  return null;
+}
+
+function findBinaryInEnvPath(names: string[], env: NodeJS.ProcessEnv, delimiter: string): string | null {
+  const rawPath = env.PATH || env.Path || "";
+  if (!rawPath) return null;
+  for (const dir of rawPath.split(delimiter).filter(Boolean)) {
+    for (const name of names) {
+      const candidate = join(dir, name);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * Locates a full-codec system Chromium browser (Google Chrome, Microsoft Edge, Brave Browser, Arc)
+ * that ships with proprietary H.264 / HEVC / AAC codecs. Respects an existing
+ * `HERDR_POCKET_CHROME_BIN` override and strictly skips codec-less `chrome-headless-shell`.
+ */
+export async function findFullCodecChromiumBinary(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string | null> {
+  if (env.HERDR_POCKET_CHROME_BIN && existsSync(env.HERDR_POCKET_CHROME_BIN)) {
+    return env.HERDR_POCKET_CHROME_BIN;
+  }
+  const home = env.HOME || homedir();
+
+  if (platform === "darwin") {
+    const candidates = [
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+      "/Applications/Arc.app/Contents/MacOS/Arc",
+      "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+      join(home, "Applications", "Google Chrome.app", "Contents", "MacOS", "Google Chrome"),
+      join(home, "Applications", "Microsoft Edge.app", "Contents", "MacOS", "Microsoft Edge"),
+      join(home, "Applications", "Brave Browser.app", "Contents", "MacOS", "Brave Browser"),
+      join(home, "Applications", "Arc.app", "Contents", "MacOS", "Arc"),
+      join(home, "Applications", "Google Chrome Canary.app", "Contents", "MacOS", "Google Chrome Canary"),
+    ];
+    for (const c of candidates) {
+      if (existsSync(c) && !/headless[_-]?shell/i.test(c)) return c;
+    }
+    return null;
+  }
+
+  if (platform === "win32") {
+    const pf = env.ProgramFiles || "C:\\Program Files";
+    const pf86 = env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+    const local = env.LOCALAPPDATA || join(home, "AppData", "Local");
+    const candidates = [
+      join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+      join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+      join(local, "Google", "Chrome", "Application", "chrome.exe"),
+      join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+      join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+      join(local, "Microsoft", "Edge", "Application", "msedge.exe"),
+      join(pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+      join(pf86, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+      join(local, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+    ];
+    for (const c of candidates) {
+      if (existsSync(c) && !/headless[_-]?shell/i.test(c)) return c;
+    }
+    const fromPath = findBinaryInEnvPath(["chrome.exe", "msedge.exe", "brave.exe"], env, ";");
+    if (fromPath && !/headless[_-]?shell/i.test(fromPath) && classifyBrowserMediaCapabilities(fromPath).proprietaryCodecs) {
+      return fromPath;
+    }
+    return null;
+  }
+
+  const linuxNames = [
+    "google-chrome-stable",
+    "google-chrome",
+    "microsoft-edge-stable",
+    "microsoft-edge",
+    "brave-browser",
+  ];
+  const fromPath = findBinaryInEnvPath(linuxNames, env, ":");
+  if (fromPath && !/headless[_-]?shell/i.test(fromPath) && classifyBrowserMediaCapabilities(fromPath).proprietaryCodecs) {
+    return fromPath;
+  }
+  if (env === process.env) {
+    const bins = await findPrograms(linuxNames);
+    for (const name of linuxNames) {
+      const p = bins.get(name);
+      if (p && !/headless[_-]?shell/i.test(p) && classifyBrowserMediaCapabilities(p).proprietaryCodecs) {
+        return p;
+      }
+    }
+  }
+  for (const p of [
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/google-chrome",
+    "/usr/bin/microsoft-edge-stable",
+    "/usr/bin/microsoft-edge",
+    "/usr/bin/brave-browser",
+    "/opt/google/chrome/google-chrome",
+    "/opt/microsoft/msedge/msedge",
+    "/opt/brave.com/brave/brave-browser",
+  ]) {
+    if (existsSync(p) && !/headless[_-]?shell/i.test(p)) return p;
   }
   return null;
 }
@@ -1003,6 +1436,27 @@ export class CdpSession {
       maxResourceBufferSize: 8 * 1024 * 1024,
     }).catch(() => {});
     await this.cdp("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
+
+    // Apply clean non-HeadlessChrome User-Agent + Sec-CH-UA Client Hints before initial navigation.
+    let rawUa = "";
+    try {
+      const ver = await this.cdp("Browser.getVersion", {}, 2_000);
+      if (typeof ver?.userAgent === "string") rawUa = ver.userAgent;
+    } catch {
+      // Fall back to default platform Chrome UA below.
+    }
+    const cleanUa = buildCleanChromiumUserAgent(rawUa, process.platform);
+    const userAgentMetadata = buildChromiumClientHintsMetadata(cleanUa, process.platform);
+    await this.cdp("Emulation.setUserAgentOverride", {
+      userAgent: cleanUa,
+      userAgentMetadata,
+      acceptLanguage: "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+    }).catch(() => {});
+    await this.cdp("Page.addScriptToEvaluateOnNewDocument", {
+      source:
+        "try{Object.defineProperty(navigator,'webdriver',{get:()=>false,configurable:true});if(!window.chrome){window.chrome={};}if(!window.chrome.runtime){window.chrome.runtime={};}}catch(_e){}",
+    }).catch(() => {});
+
     if (!this.managedExternally) {
       this.hasExplicitViewport = true;
       await this.cdp("Emulation.setDeviceMetricsOverride", {
@@ -1845,21 +2299,46 @@ export class CdpBrowserPool {
 
   async hasBrowser(): Promise<boolean> {
     if (!this.hasExplicitChromeOverride() && (await discoverRunningCefCdpEndpoint())) return true;
+    if (await findFullCodecChromiumBinary(process.platform, process.env)) return true;
     return Boolean(await findChromiumBinary(process.platform, process.env, { preferHeadlessShell: this.preferHeadlessShell }));
   }
 
   async resolveBinaryInfo(): Promise<{ bin: string | null; isHeadlessShell: boolean; profileDir: string }> {
-    const cef = this.hasExplicitChromeOverride() ? null : await discoverRunningCefCdpEndpoint();
-    if (cef) {
+    const explicitChromeBin = this.hasExplicitChromeOverride() ? process.env.HERDR_POCKET_CHROME_BIN! : null;
+    const enginePreference = process.env.HERDR_POCKET_BROWSER_ENGINE ?? "auto";
+    const cefEndpoint = explicitChromeBin ? null : await discoverRunningCefCdpEndpoint();
+    const fullCodecSystemBin = explicitChromeBin
+      ? null
+      : await findFullCodecChromiumBinary(process.platform, process.env);
+    let backend = selectCdpBrowserBackend({
+      explicitChromeBin,
+      enginePreference,
+      cefEndpoint,
+      fullCodecSystemBin,
+      fallbackChromiumBin: this.browserBinPath && !/herdr-pocket-cef/i.test(this.browserBinPath)
+        ? this.browserBinPath
+        : null,
+    });
+    if (!backend || (enginePreference.trim().toLowerCase() === "system" && backend.kind === "cef")) {
+      const fallbackChromiumBin = await findChromiumBinary(process.platform, process.env, {
+        preferHeadlessShell: this.preferHeadlessShell,
+      });
+      backend = selectCdpBrowserBackend({
+        explicitChromeBin,
+        enginePreference,
+        cefEndpoint,
+        fullCodecSystemBin,
+        fallbackChromiumBin,
+      });
+    }
+    if (backend?.kind === "cef") {
       return {
-        bin: `herdr-pocket-cef (${cef.cefVersion ?? "158"})`,
+        bin: `herdr-pocket-cef (${backend.endpoint.cefVersion ?? "158"})`,
         isHeadlessShell: false,
-        profileDir: cef.profileDir || this.runtimeDir,
+        profileDir: backend.endpoint.profileDir || this.runtimeDir,
       };
     }
-    const bin =
-      this.browserBinPath ??
-      (await findChromiumBinary(process.platform, process.env, { preferHeadlessShell: this.preferHeadlessShell }));
+    const bin = backend?.bin ?? this.browserBinPath ?? null;
     return {
       bin,
       isHeadlessShell: Boolean(bin && /headless[_-]?shell/i.test(bin)),
@@ -1990,23 +2469,48 @@ export class CdpBrowserPool {
     const startPromise = (async () => {
       this.cleanupSharedBrowser(true);
 
-      // Prefer the standalone CEF 158 native browser engine plugin when installed & running,
-      // unless an explicit HERDR_POCKET_CHROME_BIN override is configured.
-      const cef = this.hasExplicitChromeOverride() ? null : await discoverRunningCefCdpEndpoint();
+      // Codec-aware backend selection: prefer full-codec system Chrome/Edge/Brave/Arc over
+      // codec-less stock CEF in "auto" mode, while honoring HERDR_POCKET_CHROME_BIN,
+      // HERDR_POCKET_BROWSER_ENGINE, full-codec CEF, and fallback Chromium binaries.
+      const explicitChromeBin = this.hasExplicitChromeOverride() ? process.env.HERDR_POCKET_CHROME_BIN! : null;
+      const enginePreference = process.env.HERDR_POCKET_BROWSER_ENGINE ?? "auto";
+      const cefEndpoint = explicitChromeBin ? null : await discoverRunningCefCdpEndpoint();
+      const fullCodecSystemBin = explicitChromeBin
+        ? null
+        : await findFullCodecChromiumBinary(process.platform, process.env);
+      let backend = selectCdpBrowserBackend({
+        explicitChromeBin,
+        enginePreference,
+        cefEndpoint,
+        fullCodecSystemBin,
+        fallbackChromiumBin: null,
+      });
+      if (!backend || (enginePreference.trim().toLowerCase() === "system" && backend.kind === "cef")) {
+        const fallbackChromiumBin = await findChromiumBinary(process.platform, process.env, {
+          preferHeadlessShell: this.preferHeadlessShell,
+        });
+        backend = selectCdpBrowserBackend({
+          explicitChromeBin,
+          enginePreference,
+          cefEndpoint,
+          fullCodecSystemBin,
+          fallbackChromiumBin,
+        });
+      }
+      if (!backend) {
+        throw new Error("未检测到 CEF 浏览器插件或本机 Chrome / Chromium / Edge");
+      }
+
       let wsEndpoint: string;
-      if (cef) {
+      if (backend.kind === "cef") {
+        const cef = backend.endpoint;
         this.attachedExternalCef = true;
         this.cefControl = { controlPort: cef.controlPort, token: cef.token };
         this.browserProc = null;
         this.browserBinPath = `herdr-pocket-cef (${cef.cefVersion ?? "158"})`;
         wsEndpoint = cef.wsEndpoint;
       } else {
-        const bin = await findChromiumBinary(process.platform, process.env, {
-          preferHeadlessShell: this.preferHeadlessShell,
-        });
-        if (!bin) {
-          throw new Error("未检测到 CEF 浏览器插件或本机 Chrome / Chromium / Edge");
-        }
+        const bin = backend.bin;
         this.browserBinPath = bin;
         const isHeadlessShell = /headless[_-]?shell/i.test(bin);
         const needsNoSandbox =
@@ -2016,22 +2520,17 @@ export class CdpBrowserPool {
 
         this.pruneStaleRuntimeDirs();
         mkdirSync(this.runtimeDir, { recursive: true });
-        const args = [
-          ...(isHeadlessShell ? [] : ["--headless=new", "--no-startup-window"]),
-          "--remote-debugging-port=0",
-          `--user-data-dir=${this.runtimeDir}`,
-          "--no-first-run",
-          "--no-default-browser-check",
-          "--disable-background-timer-throttling",
-          "--disable-renderer-backgrounding",
-          "--disable-blink-features=AutomationControlled",
-          "--disable-features=PasswordManager,AutofillServerCommunication,Translate",
-          "--hide-scrollbars",
-          "--mute-audio",
-          `--window-size=${VIEWPORT_W},${VIEWPORT_H}`,
-          ...(needsNoSandbox ? ["--no-sandbox", "--disable-dev-shm-usage"] : []),
-          ...(isHeadlessShell ? ["about:blank"] : []),
-        ];
+        const userAgent = buildCleanChromiumUserAgent(null, process.platform);
+        const args = buildChromiumLaunchArgs({
+          isHeadlessShell,
+          runtimeDir: this.runtimeDir,
+          viewportW: VIEWPORT_W,
+          viewportH: VIEWPORT_H,
+          needsNoSandbox,
+          userAgent,
+          headed: false,
+          muteAudio: false,
+        });
         const proc = /\.[mc]?js$/i.test(bin)
           ? spawn(process.execPath, [bin, ...args], { stdio: ["ignore", "ignore", "pipe"], windowsHide: true })
           : spawn(bin, args, { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
@@ -2311,11 +2810,22 @@ export class CdpBrowserPool {
       return { url: existing.url, title: existing.title, targetId: existing.targetId };
     }
 
-    // If we previously fell back to Chrome and have 0 open sessions, seamlessly upgrade to CEF if it started.
+    // Only upgrade from an idle fallback browser to CEF when selectCdpBrowserBackend prefers CEF
+    // (never downgrade a running full-codec System Chrome/Edge/Brave into codec-less stock CEF).
     if (!this.attachedExternalCef && !this.hasExplicitChromeOverride() && this.sessions.size === 0 && this.browserProc) {
       const cefNow = await discoverRunningCefCdpEndpoint();
       if (cefNow) {
-        this.cleanupSharedBrowser(true);
+        const currentCaps = classifyBrowserMediaCapabilities(this.browserBinPath);
+        const nextBackend = selectCdpBrowserBackend({
+          explicitChromeBin: null,
+          enginePreference: process.env.HERDR_POCKET_BROWSER_ENGINE ?? "auto",
+          cefEndpoint: cefNow,
+          fullCodecSystemBin: currentCaps.proprietaryCodecs ? this.browserBinPath : null,
+          fallbackChromiumBin: currentCaps.proprietaryCodecs ? null : this.browserBinPath,
+        });
+        if (nextBackend?.kind === "cef") {
+          this.cleanupSharedBrowser(true);
+        }
       }
     }
 

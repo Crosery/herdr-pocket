@@ -106,17 +106,59 @@ export function buildBrowserTabBadgeItems(
   };
 }
 
+function collectOpenBrowserRecords(
+  node: unknown,
+  fallbackId: string,
+  out: Array<{ record: Record<string, unknown>; fallbackId: string }>,
+): void {
+  if (!node || typeof node !== "object") return;
+  const obj = node as Record<string, unknown>;
+  const ownId = typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : fallbackId;
+
+  // ShellTab with nested split tree -> walk split.root exclusively (matches tabLeaves semantics).
+  const split = obj.split;
+  if (split && typeof split === "object" && "root" in split && (split as { root?: unknown }).root) {
+    collectOpenBrowserRecords((split as { root: unknown }).root, ownId, out);
+    return;
+  }
+
+  // SplitBranchNode -> recurse into children.
+  if (obj.type === "split" && Array.isArray(obj.children)) {
+    for (const child of obj.children) {
+      collectOpenBrowserRecords(child, ownId, out);
+    }
+    return;
+  }
+
+  // SplitLeafNode -> inspect leaf.content.
+  if (obj.type === "leaf" && obj.content && typeof obj.content === "object") {
+    const content = obj.content as Record<string, unknown>;
+    const contentWebId = typeof content.webId === "string" && content.webId.trim() ? content.webId.trim() : "";
+    out.push({ record: content, fallbackId: contentWebId || ownId });
+    return;
+  }
+
+  // Flat ShellTab or PaneContent leaf object.
+  if (obj.kind === "ai-browser" || obj.kind === "web") {
+    const webId = typeof obj.webId === "string" && obj.webId.trim() ? obj.webId.trim() : "";
+    out.push({ record: obj, fallbackId: ownId || webId });
+  }
+}
+
 /**
  * Computes deduplicated top-right browser button summary across live remote
- * AI browser portals, cached Hub spaces, and local native WKWebView spaces.
+ * AI browser portals, cached Hub spaces, local native WKWebView spaces, and
+ * optionally open workbench shell tabs / split leaves.
  *
  * Live portal items take ownership precedence over stale Hub cache entries for
- * the same `${hostId}:${spaceId}` key.
+ * the same `${hostId}:${spaceId}` key. Displaying the same browser space across
+ * multiple workspaces or split panes deduplicates strictly to 1 space.
  */
 export function countBrowserTopbarSummary(
   portalItems: ReadonlyArray<Record<string, unknown>> | null | undefined,
   hubSpacesByHost: Record<string, ReadonlyArray<Record<string, unknown>>> | null | undefined,
   nativeSpaces: ReadonlyArray<Record<string, unknown>> | null | undefined,
+  openShellTabs?: ReadonlyArray<unknown> | null,
 ): BrowserTopbarSummary {
   const remoteByKey = new Map<string, { ownership: string; pageCount: number }>();
 
@@ -184,6 +226,39 @@ export function countBrowserTopbarSummary(
         ownership,
         pageCount: Math.max(0, pageCount),
       });
+    }
+  }
+
+  // 4. Fold open workbench browser tabs & split leaves (strict 1:1 canonical dedup)
+  if (Array.isArray(openShellTabs)) {
+    const leaves: Array<{ record: Record<string, unknown>; fallbackId: string }> = [];
+    for (const tab of openShellTabs) {
+      collectOpenBrowserRecords(tab, "", leaves);
+    }
+    for (const { record, fallbackId } of leaves) {
+      if (record.kind === "ai-browser") {
+        const spaceId = typeof record.spaceId === "string" ? record.spaceId.trim() : "";
+        if (!spaceId) continue;
+        const hostId = typeof record.hostId === "string" ? record.hostId.trim() : "";
+        const key = `${hostId}:${spaceId}`;
+        if (!remoteByKey.has(key)) {
+          remoteByKey.set(key, { ownership: "user", pageCount: 1 });
+        }
+      } else if (record.kind === "web") {
+        const browserSpaceId =
+          typeof record.browserSpaceId === "string" ? record.browserSpaceId.trim() : "";
+        const fallbackKey =
+          browserSpaceId ||
+          (fallbackId
+            ? `web:${fallbackId}`
+            : typeof record.url === "string" && record.url.trim()
+              ? `web:${record.url.trim()}`
+              : "");
+        if (!fallbackKey) continue;
+        if (!nativeById.has(fallbackKey)) {
+          nativeById.set(fallbackKey, { ownership: "user", pageCount: 1 });
+        }
+      }
     }
   }
 

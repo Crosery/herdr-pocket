@@ -109,7 +109,13 @@ import {
 import { registerNativeBrowserSurface } from "../lib/aiBrowserPip";
 import { readPortalAiBrowserPages } from "../lib/browserTabBadges";
 import { createUserBrowserSpace } from "../lib/browserSpaces";
+import {
+  detectUnsupportedHtml5PlayerText,
+  isProprietaryMediaUrl,
+  selectLocalAiBrowserMode,
+} from "../lib/browserMediaCompat";
 import { autoCookieSync, isBlankEphemeralSpace } from "../lib/autoCookieSync";
+import { clientConfigStore, setConfig } from "../lib/config";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import {
   native,
@@ -648,6 +654,9 @@ export function AiBrowserTabPane({
       if (!alive || !st) return;
       setCefStatus(st);
       if (st.running) {
+        if (!clientConfigStore.get().config.plugins.aiBrowser) {
+          void setConfig("plugins.aiBrowser", true).catch(() => undefined);
+        }
         const tabs = await native.cefTabList().catch(() => []);
         if (!alive) return;
         const existing = pickSpaceCefTab(tabs, spaceId, livePageLabelRef.current);
@@ -1472,6 +1481,9 @@ export function AiBrowserTabPane({
     try {
       const st = await native.cefEngineInstall();
       setCefStatus(st);
+      if ((st.installed || st.running) && !clientConfigStore.get().config.plugins.aiBrowser) {
+        void setConfig("plugins.aiBrowser", true).catch(() => undefined);
+      }
       toast(st.running ? "CEF 158 内核已就绪" : "CEF 158 内核已安装");
     } catch (err) {
       toast((err as Error)?.message || "下载 CEF 158 内核失败", true);
@@ -1971,6 +1983,65 @@ export function AiBrowserTabPane({
     pageAnnotations,
   ]);
 
+  const hostdAiBrowserEnabled = clientConfigStore.use((s) => s.config.plugins.aiBrowser);
+  const cachedHostEnabled = browserHubCacheStore.use((s) => s.enabledByHost[hostId]);
+  const cefProprietaryCodecs = Boolean(
+    (cefStatus as (CefRuntimeInstallStatus & { proprietaryCodecs?: boolean }) | null)?.proprietaryCodecs,
+  );
+  const hasHostdSession = Boolean(space?.pages.length || portalItem);
+  const hostdEnabled = Boolean(hostdAiBrowserEnabled || cachedHostEnabled === true || hasHostdSession);
+  const [cefHtml5Unsupported, setCefHtml5Unsupported] = useState(false);
+  const [dismissedMediaCompatUrl, setDismissedMediaCompatUrl] = useState<string | null>(null);
+
+  const openCurrentUrlInNative60fps = useCallback(() => {
+    const targetUrl = currentUrl && currentUrl !== "about:blank" ? currentUrl : "about:blank";
+    const created = createUserBrowserSpace(space?.name || title || "原生视图", targetUrl);
+    openNativeBrowserSpaceTab(created.id, targetUrl, created.name, {
+      webId: created.activeTabId,
+    });
+    toast("已在本机原生 60fps 视图中打开");
+  }, [currentUrl, space?.name, title, toast]);
+
+  // Probe active codec-less CEF tabs for unsupported HTML5 player banners (e.g. H.264/AAC missing).
+  useEffect(() => {
+    setCefHtml5Unsupported(false);
+    if (!cefTab || cefProprietaryCodecs || !active || docHidden || !currentUrl || currentUrl === "about:blank") {
+      return;
+    }
+    let alive = true;
+    const probeUnsupportedPlayer = async () => {
+      if (!alive || !cefTabRef.current) return;
+      try {
+        const snippet = await evalActiveGuest<string>(
+          "(() => ((document.body && document.body.innerText) || '').slice(0, 2400))()",
+          { readOnly: true },
+        );
+        if (!alive) return;
+        if (detectUnsupportedHtml5PlayerText(snippet)) {
+          setCefHtml5Unsupported(true);
+        }
+      } catch {
+        // ignore transient eval errors while page is loading
+      }
+    };
+    const initialTimer = window.setTimeout(() => void probeUnsupportedPlayer(), 1200);
+    const retryTimer = window.setTimeout(() => void probeUnsupportedPlayer(), 3500);
+    return () => {
+      alive = false;
+      window.clearTimeout(initialTimer);
+      window.clearTimeout(retryTimer);
+    };
+  }, [active, cefProprietaryCodecs, cefTab?.tabId, currentUrl, docHidden, evalActiveGuest, navSeq]);
+
+  const cefNeedsVideoRecovery = Boolean(
+    cefTab &&
+      !cefProprietaryCodecs &&
+      currentUrl &&
+      currentUrl !== "about:blank" &&
+      dismissedMediaCompatUrl !== currentUrl &&
+      (cefHtml5Unsupported || isProprietaryMediaUrl(currentUrl)),
+  );
+
   const navigateToUrl = useCallback(
     async (rawInput: string, attempt = 0) => {
       const normalized = normalizeBrowserAddress(rawInput, "bing");
@@ -1980,7 +2051,26 @@ export function AiBrowserTabPane({
       setUrlDraft(target);
       setLoadFailure(null);
 
-      if (cefReady && cefStatus?.nativeSurfaceSupported && (cefTab || !isAiAssociated)) {
+      const localMode =
+        isLocalHost && cefReady && cefStatus?.nativeSurfaceSupported
+          ? selectLocalAiBrowserMode({
+              cefReady,
+              cefProprietaryCodecs,
+              hostdEnabled,
+              hasHostdSession,
+              url: target,
+            })
+          : "hostd-cdp";
+
+      const shouldUseCef = Boolean(
+        cefReady &&
+          cefStatus?.nativeSurfaceSupported &&
+          !isAiAssociated &&
+          localMode !== "hostd-cdp" &&
+          (cefTab || localMode === "cef" || localMode === "native-webview-recommended"),
+      );
+
+      if (shouldUseCef) {
         try {
           await openOrNavigateCef(target);
           setNavSeq((n) => n + 1);
@@ -1993,6 +2083,13 @@ export function AiBrowserTabPane({
           });
         }
         return;
+      }
+
+      if (cefTab && !cefProprietaryCodecs && localMode === "hostd-cdp") {
+        await native.cefSurfaceDetach(cefTab.tabId).catch(() => {});
+        await native.cefTabClose(cefTab.tabId).catch(() => {});
+        setCefSurfaceAttached(false);
+        setCefTab(null);
       }
 
       const hasPages = Boolean(space?.pages.length);
@@ -2014,12 +2111,15 @@ export function AiBrowserTabPane({
     },
     [
       activePage?.label,
+      cefProprietaryCodecs,
       cefReady,
       cefStatus?.nativeSurfaceSupported,
       cefTab,
+      hasHostdSession,
+      hostdEnabled,
       isAiAssociated,
+      isLocalHost,
       openOrNavigateCef,
-      portalItem,
       runAct,
       space?.pages.length,
     ],
@@ -3109,7 +3209,7 @@ export function AiBrowserTabPane({
                 <Shield size={11} />
                 <span className="aib-ephemeral-text">临时隔离</span>
               </span>
-            ) : cefTab || (cefReady && cefStatus?.nativeSurfaceSupported && !isAiAssociated) ? (
+            ) : cefTab ? (
               <span className="aib-engine-pill is-cef mono" title="原生 CEF 158 Chromium 内核 · 零拷贝 Retina 渲染">
                 CEF 158
               </span>
@@ -3502,6 +3602,41 @@ export function AiBrowserTabPane({
         </div>
       ) : null}
 
+      {/* Row 3b (conditional): Inline HTML5 video compatibility bar for codec-less CEF tabs */}
+      {cefNeedsVideoRecovery ? (
+        <div
+          className="aib-handoff-banner inline-alert"
+          role="status"
+          data-testid="ai-browser-media-compat-banner"
+        >
+          <div className="aib-handoff-copy">
+            <AlertTriangle size={14} style={{ color: "var(--warn-text)", flex: "none" }} />
+            <span className="aib-handoff-text truncate">
+              {cefHtml5Unsupported
+                ? "检测到当前内核不支持此站点的 HTML5 播放器（缺少 H.264/AAC 解码），建议切换原生 60fps 视图播放"
+                : "当前内核未内置 H.264/HEVC/AAC 视频解码，如视频无法播放可一键切换原生 60fps 视图"}
+            </span>
+          </div>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flex: "none" }}>
+            <PocketButton
+              size="sm"
+              variant="primary"
+              onClick={openCurrentUrlInNative60fps}
+            >
+              <Play size={12} />
+              <span>切换原生 60fps 全视频播放</span>
+            </PocketButton>
+            <PocketIconButton
+              size="sm"
+              aria-label="暂时忽略视频兼容提示"
+              onClick={() => setDismissedMediaCompatUrl(currentUrl)}
+            >
+              <X size={12} />
+            </PocketIconButton>
+          </div>
+        </div>
+      ) : null}
+
       {/* Docked Find-in-page strip outside stageWrapRef so CEF NSView resizes cleanly without blanking */}
       {findState.open ? (
         <div className="web-docked-find" data-testid="aib-docked-find">
@@ -3693,11 +3828,7 @@ export function AiBrowserTabPane({
                       variant="soft"
                       disabled={busyOp !== null}
                       onClick={() => {
-                        if (cefReady && cefStatus?.nativeSurfaceSupported) {
-                          void openOrNavigateCef(p.url);
-                        } else {
-                          void runAct("open", { op: "open", url: p.url, page: "p1", label: `打开 ${p.label}` });
-                        }
+                        void navigateToUrl(p.url);
                       }}
                     >
                       <Globe size={12} />
@@ -4382,18 +4513,13 @@ export function AiBrowserTabPane({
                   className="aib-menu-item"
                   onClick={() => {
                     setMorePos(null);
-                    const targetUrl = currentUrl && currentUrl !== "about:blank" ? currentUrl : "about:blank";
-                    const created = createUserBrowserSpace(space?.name || title || "原生视图", targetUrl);
-                    openNativeBrowserSpaceTab(created.id, targetUrl, created.name, {
-                      webId: created.activeTabId,
-                    });
-                    toast("已在本机原生 60fps 视图中打开");
+                    openCurrentUrlInNative60fps();
                   }}
                 >
                   <span className="aib-menu-icon is-window">
                     <Globe size={13} />
                   </span>
-                  <span className="aib-menu-label">切到原生 60fps 视图</span>
+                  <span className="aib-menu-label">用原生 60fps 打开当前页</span>
                 </button>
               ) : null}
               <button

@@ -1,4 +1,5 @@
 import type { HerdrDoc, SpaceInfo, SubSession } from "@herdr-pocket/protocol";
+import { browserSpacesStore, ensureUserBrowserSpaceForWebTab } from "../lib/browserSpaces";
 import { logAction } from "../lib/log";
 import { allAgents, createStore, liveStore } from "../lib/store";
 import { registerWorkspaceSection, scheduleWorkspacePersist } from "../lib/workspacePersist";
@@ -1697,12 +1698,23 @@ export function openWebTab(url: string, title?: string, opts?: { spaceKey?: stri
   const spacesMap = liveStore.get().spaces;
   const id = `w:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
   const spaceKey = opts?.spaceKey !== undefined ? opts.spaceKey : s.selectedSpace;
+  const requestedSpaceId = opts?.browserSpaceId?.trim();
+  const existingSpace = requestedSpaceId
+    ? browserSpacesStore.get().spaces.find((sp) => sp.id === requestedSpaceId)
+    : undefined;
+  const boundSpace = ensureUserBrowserSpaceForWebTab(
+    id,
+    url || "about:blank",
+    title,
+    existingSpace?.id ?? requestedSpaceId,
+  );
   const nextTab: WebTab = {
     id,
     kind: "web",
+    webId: boundSpace.activeTabId,
     url,
     title: title || url || "新网页",
-    ...(opts?.browserSpaceId ? { browserSpaceId: opts.browserSpaceId } : {}),
+    browserSpaceId: boundSpace.id,
     ...(spaceKey ? { spaceKey } : {}),
   };
   let tabs = [...s.tabs, nextTab];

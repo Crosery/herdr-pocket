@@ -37,7 +37,7 @@ import {
   type PluginMarketplaceItem,
 } from "../../lib/extensions";
 import { localHostIdStore } from "../../lib/fonts";
-import { setConfig, useClientConfig } from "../../lib/config";
+import { clientConfigStore, setConfig, useClientConfig } from "../../lib/config";
 import { native, type CefRuntimeInstallStatus } from "../../lib/native";
 import { liveStore, settingsStore } from "../../lib/store";
 import { refreshAllThemeSources, themeStore } from "../../lib/themes";
@@ -313,6 +313,9 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
     try {
       const st = await native.cefEngineInstall();
       setCefStatus(st);
+      if (!clientConfigStore.get().config.plugins.aiBrowser) {
+        await syncAiBrowserState(true).catch(() => undefined);
+      }
       toast(st.running ? "CEF 158 内核已就绪" : "CEF 158 内核已安装");
     } catch (e) {
       toast((e as Error).message || "下载 CEF 内核失败", true);
@@ -328,6 +331,9 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
     try {
       const st = await native.cefEngineStart();
       setCefStatus(st);
+      if (!clientConfigStore.get().config.plugins.aiBrowser) {
+        await syncAiBrowserState(true).catch(() => undefined);
+      }
       toast("CEF 158 内核已启动");
     } catch (e) {
       toast((e as Error).message || "启动 CEF 内核失败", true);
@@ -347,6 +353,9 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
     if (!hostId) {
       toast("请先连接主机", true);
       return;
+    }
+    if (!clientConfigStore.get().config.plugins.aiBrowser) {
+      void syncAiBrowserState(true).catch(() => undefined);
     }
     closeSettingsFrame();
     openAiBrowserTab(hostId, "ai-1", "AI 浏览器", { focus: true });

@@ -258,6 +258,79 @@ export function createUserBrowserSpace(name?: string, initialUrl = "about:blank"
   return space;
 }
 
+function inferUserSpaceName(title: string | undefined, url: string, existingUserSpaceCount: number): string {
+  const trimmedTitle = title?.trim();
+  if (trimmedTitle) return trimmedTitle;
+  if (url && url !== "about:blank") {
+    try {
+      const host = new URL(url).host;
+      if (host) return host;
+    } catch {
+      // fall through
+    }
+  }
+  return `空间 ${existingUserSpaceCount + 1}`;
+}
+
+/**
+ * Guarantees a persistent user `BrowserSpace` in `browserSpacesStore` for an opened
+ * workbench `WebTab` (1:1 parity, zero orphan `WebTab`). Reuses `existingSpaceId`
+ * when already registered in `browserSpacesStore` (adding `tabId` if absent).
+ */
+export function ensureUserBrowserSpaceForWebTab(
+  tabId: string,
+  url: string,
+  title?: string,
+  existingSpaceId?: string,
+): BrowserSpace {
+  const cur = browserSpacesStore.get();
+  const normalizedUrl = url?.trim() || "about:blank";
+  const resolvedTitle = title?.trim() || (normalizedUrl === "about:blank" ? "新标签页" : normalizedUrl);
+  const requestedId = existingSpaceId?.trim();
+
+  if (requestedId) {
+    const existing = cur.spaces.find((sp) => sp.id === requestedId);
+    if (existing) {
+      deletedSpaceIds.delete(existing.id);
+      const hasTab = existing.tabs.some((t) => t.id === tabId);
+      const nextTabs: BrowserSpaceTab[] = hasTab
+        ? existing.tabs
+        : [
+            ...existing.tabs,
+            {
+              id: tabId,
+              label: `p${existing.tabs.length + 1}`,
+              title: resolvedTitle,
+              url: normalizedUrl,
+              openedBy: "user",
+            },
+          ];
+      const updated: BrowserSpace = {
+        ...existing,
+        activeTabId: tabId,
+        tabs: nextTabs,
+      };
+      const spaces = cur.spaces.map((sp) => (sp.id === existing.id ? updated : sp));
+      commit({ ...cur, spaces, activeSpaceId: existing.id });
+      return updated;
+    }
+  }
+
+  const id = requestedId || `bs-${++spaceCounter}-${Date.now().toString(36).slice(-4)}`;
+  deletedSpaceIds.delete(id);
+  const spName = inferUserSpaceName(title, normalizedUrl, cur.spaces.filter((s) => s.kind === "user").length);
+  const space: BrowserSpace = {
+    id,
+    name: spName,
+    kind: "user",
+    ownership: "user",
+    activeTabId: tabId,
+    tabs: [defaultTab(tabId, normalizedUrl, resolvedTitle)],
+  };
+  commit({ ...cur, spaces: [...cur.spaces, space], activeSpaceId: id });
+  return space;
+}
+
 export function deleteBrowserSpace(spaceId: string): void {
   const cur = browserSpacesStore.get();
   const victim = cur.spaces.find((s) => s.id === spaceId);

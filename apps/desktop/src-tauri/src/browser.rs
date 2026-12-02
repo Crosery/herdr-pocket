@@ -1243,6 +1243,41 @@ fn parse_target(app: &AppHandle, input: &str) -> Result<Url, String> {
     Ok(target)
 }
 
+fn configure_macos_media_and_fullscreen(w: &Webview) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = w.with_webview(|platform| {
+            use objc2::runtime::NSObjectProtocol;
+            use objc2::sel;
+            let p = platform.inner();
+            if p.is_null() {
+                return;
+            }
+            // SAFETY: wry's WKWebView on the main thread (with_webview dispatches there).
+            let wk = unsafe { &*(p as *const objc2_web_kit::WKWebView) };
+            let cfg = unsafe { wk.configuration() };
+            let prefs = unsafe { cfg.preferences() };
+            unsafe {
+                if prefs.respondsToSelector(sel!(setElementFullscreenEnabled:)) {
+                    prefs.setElementFullscreenEnabled(true);
+                }
+                if cfg.respondsToSelector(sel!(setAllowsAirPlayForMediaPlayback:)) {
+                    cfg.setAllowsAirPlayForMediaPlayback(true);
+                }
+                if cfg.respondsToSelector(sel!(setMediaTypesRequiringUserActionForPlayback:)) {
+                    cfg.setMediaTypesRequiringUserActionForPlayback(
+                        objc2_web_kit::WKAudiovisualMediaTypes::None,
+                    );
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = w;
+    }
+}
+
 fn open(app: &AppHandle, id: &str, url: &str, rect: Rect) -> Result<(), String> {
     let label = label_for(id)?;
     // A second open for the same id: the UI came back to the page. Show it where it is now, no reload.
@@ -1295,6 +1330,7 @@ fn open(app: &AppHandle, id: &str, url: &str, rect: Rect) -> Result<(), String> 
             logging::warn("browser", "panel failed", json!({ "error": e.to_string() }));
             format!("无法打开内置浏览器：{e}")
         })?;
+    configure_macos_media_and_fullscreen(&w);
     attach_guest_handler(app, &w, id, &guest_token);
     if clear_first {
         clear_all_browsing_data_then_load(app, &w, target.clone());

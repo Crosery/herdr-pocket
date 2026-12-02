@@ -22,6 +22,7 @@ import {
 } from "../lib/browserSpaces";
 import { trackBrowserThumbQuality } from "../lib/browserDiagTelemetry";
 import { analyzePreviewPixels, isValidPreviewDimensions } from "../lib/browserPreviewGuard";
+import { readPortalAiBrowserPages } from "../lib/browserTabBadges";
 import { normalizeBrowserAddress } from "../lib/browserUx";
 import {
   autoCookieSync,
@@ -30,16 +31,20 @@ import {
 } from "../lib/autoCookieSync";
 import { setConfig, useClientConfig } from "../lib/config";
 import { useLocalHostDeviceId } from "../lib/fonts";
-import { native, type CookieSource } from "../lib/native";
+import { native, type CefTabSummary, type CookieSource } from "../lib/native";
 import { portalStore } from "../lib/portalClient";
 import { rpcCall } from "../lib/relay";
 import { createStore, liveStore } from "../lib/store";
 import {
   closeBrowserHub,
   closeBrowserSpaceTabs,
+  closeTab,
+  closeTabPane,
   openAiBrowserTab,
   openNativeBrowserSpaceTab,
+  setActiveTab,
   shellStore,
+  tabLeaves,
 } from "../shell/shellStore";
 import { BrowserTabIndexStrip } from "./BrowserTabIndexStrip";
 import {
@@ -235,6 +240,14 @@ function shortHostFromUrl(rawUrl?: string): string {
   } catch {
     return rawUrl;
   }
+}
+
+function canonicalCefSpaceId(tab: CefTabSummary): string {
+  const rawSpace = (tab.spaceId || "").trim();
+  const rawTab = (tab.tabId || "").trim();
+  const match = /^ai-(.+)-p\d+$/.exec(rawSpace || rawTab);
+  if (match?.[1]) return match[1];
+  return rawSpace || rawTab;
 }
 
 function isBlankOrLocalPreviewUrl(rawUrl?: string): boolean {
@@ -545,7 +558,10 @@ export function BrowserSpacesHub({
   const devices = liveStore.use((s) => s.devices);
   const localHostId = useLocalHostDeviceId();
   const selectedSpace = shellStore.use((s) => s.selectedSpace);
-  const clientBrowserCfg = useClientConfig().browser;
+  const shellTabs = shellStore.use((s) => s.tabs);
+  const clientCfg = useClientConfig();
+  const clientBrowserCfg = clientCfg.browser;
+  const localAiBrowserCfgEnabled = Boolean(clientCfg.plugins.aiBrowser);
   const homePage = clientBrowserCfg.homePage;
   const autoCookieCfg = readBrowserAutoCookieConfig(clientBrowserCfg);
   const defaultInheritCookies = autoCookieCfg.cookieImport !== "off" && autoCookieCfg.autoImportCookies;
@@ -553,6 +569,14 @@ export function BrowserSpacesHub({
   const portalItems = portalStore.use((s) => s.itemsById);
   const localNativeState = useBrowserSpaces();
   const nativeSupported = native.browserSupported();
+  const cefSupported = native.cefSupported();
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [filter, setFilter] = useState<HubFilter>("all");
   const [hostFilter, setHostFilter] = useState<string>("__all__");
@@ -560,6 +584,8 @@ export function BrowserSpacesHub({
   const [refreshing, setRefreshing] = useState(false);
   const [enablingEngine, setEnablingEngine] = useState(false);
   const [closingKey, setClosingKey] = useState<string | null>(null);
+  const [liveCefRunning, setLiveCefRunning] = useState(false);
+  const [liveCefTabs, setLiveCefTabs] = useState<CefTabSummary[]>([]);
 
   // Create new space modal, history popover & close confirmation modal state
   const historyState = sharedBrowserHistoryStore.use((s) => s);
@@ -630,12 +656,32 @@ export function BrowserSpacesHub({
             }
           }
         }
+        if (cefSupported) {
+          tasks.push(
+            native
+              .cefEngineStatus()
+              .then(async (st) => {
+                if (!mountedRef.current) return;
+                const running = Boolean(st?.running);
+                setLiveCefRunning(running);
+                if (!running) {
+                  setLiveCefTabs([]);
+                  return;
+                }
+                const list = await native.cefTabList().catch(() => null);
+                if (mountedRef.current && Array.isArray(list)) {
+                  setLiveCefTabs(list);
+                }
+              })
+              .catch(() => undefined),
+          );
+        }
         await Promise.all(tasks);
       } finally {
-        if (!silent) setRefreshing(false);
+        if (!silent && mountedRef.current) setRefreshing(false);
       }
     },
-    [nativeSupported, onlineHostIdsKey, previewSpaces],
+    [cefSupported, nativeSupported, onlineHostIdsKey, previewSpaces],
   );
 
   useEffect(() => {
@@ -671,7 +717,53 @@ export function BrowserSpacesHub({
   const allEntries = useMemo<HubSpaceEntry[]>(() => {
     if (previewSpaces) return previewSpaces;
     const out: HubSpaceEntry[] = [];
+    const seenRemoteKeys = new Set<string>();
     const seenHostdIds = new Set<string>();
+    const seenNativeIds = new Set<string>();
+
+    const localDev = localHostId ? devices[localHostId] : undefined;
+    const localHostName = localDev?.name || "本机";
+    const localHostKey = localHostId || "__local__";
+
+    // Index non-popup local CEF tabs by canonical space ID.
+    const cefTabsBySpaceId = new Map<string, CefTabSummary[]>();
+    for (const ct of liveCefTabs) {
+      if (ct.openerTabId) continue;
+      const sid = canonicalCefSpaceId(ct);
+      if (!sid) continue;
+      const bucket = cefTabsBySpaceId.get(sid);
+      if (bucket) bucket.push(ct);
+      else cefTabsBySpaceId.set(sid, [ct]);
+    }
+
+    const pushNativeSpace = (sp: BrowserSpace) => {
+      if (seenNativeIds.has(sp.id)) return;
+      seenNativeIds.add(sp.id);
+      const activeTab = sp.tabs.find((t) => t.id === sp.activeTabId) ?? sp.tabs[0];
+      out.push({
+        hostId: localHostKey,
+        hostName: localHostName,
+        isLocalHost: true,
+        engineKind: "native",
+        nativeSpace: sp,
+        space: {
+          id: sp.id,
+          name: sp.name,
+          kind: sp.kind,
+          ownership: sp.ownership,
+          statusText: sp.statusText,
+          handoffReason: sp.handoffReason,
+          ...(sp.previewDataUrl ? { previewDataUrl: sp.previewDataUrl } : {}),
+          activePage: activeTab?.label ?? "p1",
+          pages: sp.tabs.map((t, idx) => ({
+            label: t.label || `p${idx + 1}`,
+            title: t.title || "新标签页",
+            url: t.url || "about:blank",
+            active: t.id === sp.activeTabId,
+          })),
+        },
+      });
+    };
 
     // 1. Hostd AI / Remote browser spaces
     for (const host of onlineHosts) {
@@ -679,6 +771,9 @@ export function BrowserSpacesHub({
       const isLocal = Boolean(localHostId && host.id === localHostId);
       for (const rawSpace of list) {
         if (isHubSpaceDeleted(host.id, rawSpace.id)) continue;
+        const remoteKey = `${host.id}:${rawSpace.id}`;
+        if (seenRemoteKeys.has(remoteKey)) continue;
+        seenRemoteKeys.add(remoteKey);
         seenHostdIds.add(rawSpace.id);
         const portalId = rawSpace.portalId || `ptl-aib-${rawSpace.id}`;
         const livePortal = portalItems[portalId];
@@ -707,37 +802,143 @@ export function BrowserSpacesHub({
       localNativeState.spaces.some(
         (sp) => sp.id !== "default" || sp.tabs.some((t) => Boolean(t.url && t.url !== "about:blank")),
       );
+    const nativeSpaceById = new Map(localNativeState.spaces.map((sp) => [sp.id, sp] as const));
     if (includeNative) {
-      const localDev = localHostId ? devices[localHostId] : undefined;
-      const localHostName = localDev?.name || "本机";
-      const nativeHostKey = localHostId || "__local__";
       for (const sp of localNativeState.spaces) {
         if (sp.kind === "ai" && seenHostdIds.has(sp.id)) continue;
-        const activeTab = sp.tabs.find((t) => t.id === sp.activeTabId) ?? sp.tabs[0];
-        out.push({
-          hostId: nativeHostKey,
-          hostName: localHostName,
-          isLocalHost: true,
-          engineKind: "native",
-          nativeSpace: sp,
-          space: {
-            id: sp.id,
-            name: sp.name,
-            kind: sp.kind,
-            ownership: sp.ownership,
-            statusText: sp.statusText,
-            handoffReason: sp.handoffReason,
-            ...(sp.previewDataUrl ? { previewDataUrl: sp.previewDataUrl } : {}),
-            activePage: activeTab?.label ?? "p1",
-            pages: sp.tabs.map((t, idx) => ({
-              label: t.label || `p${idx + 1}`,
-              title: t.title || "新标签页",
-              url: t.url || "about:blank",
-              active: t.id === sp.activeTabId,
-            })),
-          },
-        });
+        pushNativeSpace(sp);
       }
+    }
+
+    // 3. Open workbench browser tabs & split leaves (strict 1:1 canonical dedup; never '0 个浏览器空间' while open)
+    for (const tab of shellTabs) {
+      for (const leaf of tabLeaves(tab)) {
+        const c = leaf.content;
+        if (c.kind === "ai-browser") {
+          const spaceId = c.spaceId?.trim();
+          if (!spaceId) continue;
+          const hostId = c.hostId?.trim() || localHostKey;
+          const remoteKey = `${hostId}:${spaceId}`;
+          if (seenRemoteKeys.has(remoteKey)) continue;
+          seenRemoteKeys.add(remoteKey);
+          seenHostdIds.add(spaceId);
+
+          const dev = devices[hostId];
+          const isLocal = Boolean(hostId === "__local__" || (localHostId && hostId === localHostId));
+          const hostName = dev?.name || (isLocal ? "本机" : hostId);
+          const portalId = c.portalId || `ptl-aib-${spaceId}`;
+          const livePortal = portalItems[portalId];
+          const portalPages = readPortalAiBrowserPages(livePortal);
+          const localCefList = isLocal ? cefTabsBySpaceId.get(spaceId) : undefined;
+          const pages =
+            portalPages.length > 0
+              ? portalPages.map((p, idx) => ({
+                  label: p.label || `p${idx + 1}`,
+                  title: p.title || c.title || "AI 浏览器",
+                  url: p.url || "about:blank",
+                  active: Boolean(p.active),
+                }))
+              : localCefList && localCefList.length > 0
+                ? localCefList.map((ct, idx) => ({
+                    label: `p${idx + 1}`,
+                    title: ct.title || c.title || shortHostFromUrl(ct.url),
+                    url: ct.url || "about:blank",
+                    active: idx === 0,
+                  }))
+                : [
+                    {
+                      label: "p1",
+                      title: c.title || "AI 浏览器",
+                      url: livePortal?.url || "about:blank",
+                      active: true,
+                    },
+                  ];
+
+          out.push({
+            hostId,
+            hostName,
+            isLocalHost: isLocal,
+            engineKind: isLocal ? "ai" : "remote",
+            space: {
+              id: spaceId,
+              name: c.title || livePortal?.title || spaceId,
+              kind: "ai",
+              ownership: livePortal?.aiBrowserOwnership ?? "user",
+              ...(livePortal?.aiBrowserStatusText ? { statusText: livePortal.aiBrowserStatusText } : {}),
+              portalId,
+              activePage: livePortal?.aiBrowserPageLabel ?? pages[0]?.label ?? "p1",
+              pages,
+            },
+          });
+        } else if (c.kind === "web") {
+          const boundId = c.browserSpaceId?.trim() || "";
+          const canonicalId = boundId || `web:${c.webId?.trim() || tab.id}`;
+          if (seenNativeIds.has(canonicalId)) continue;
+          const matchedNative = boundId ? nativeSpaceById.get(boundId) : undefined;
+          if (matchedNative) {
+            pushNativeSpace(matchedNative);
+            continue;
+          }
+          seenNativeIds.add(canonicalId);
+          const pageUrl = c.url || "about:blank";
+          const pageTitle = c.title || (pageUrl === "about:blank" ? "新标签页" : shortHostFromUrl(pageUrl));
+          out.push({
+            hostId: localHostKey,
+            hostName: localHostName,
+            isLocalHost: true,
+            engineKind: "native",
+            space: {
+              id: canonicalId,
+              name: c.title || shortHostFromUrl(pageUrl),
+              kind: "user",
+              ownership: "user",
+              activePage: "p1",
+              pages: [
+                {
+                  label: "p1",
+                  title: pageTitle,
+                  url: pageUrl,
+                  active: true,
+                },
+              ],
+            },
+          });
+        }
+      }
+    }
+
+    // 4. Live non-popup local CEF tabs not yet represented by hostd cache or open workbench tabs
+    for (const [spaceId, cefTabs] of cefTabsBySpaceId) {
+      if (isHubSpaceDeleted(localHostKey, spaceId)) continue;
+      const remoteKey = `${localHostKey}:${spaceId}`;
+      if (seenRemoteKeys.has(remoteKey)) continue;
+      seenRemoteKeys.add(remoteKey);
+      seenHostdIds.add(spaceId);
+      const primary = cefTabs[0]!;
+      const portalId = `ptl-aib-${spaceId}`;
+      const livePortal = portalItems[portalId];
+      out.push({
+        hostId: localHostKey,
+        hostName: localHostName,
+        isLocalHost: true,
+        engineKind: "ai",
+        space: {
+          id: spaceId,
+          name: livePortal?.title || primary.title || shortHostFromUrl(primary.url) || spaceId,
+          kind: "ai",
+          ownership: livePortal?.aiBrowserOwnership ?? "user",
+          ...(livePortal?.aiBrowserStatusText ? { statusText: livePortal.aiBrowserStatusText } : {}),
+          ...(primary.ephemeral ? { profileId: `ephemeral-${spaceId}`, profileLabel: "临时隔离" } : {}),
+          portalId,
+          activePage: livePortal?.aiBrowserPageLabel ?? "p1",
+          pages: cefTabs.map((ct, idx) => ({
+            label: `p${idx + 1}`,
+            title: ct.title || shortHostFromUrl(ct.url),
+            url: ct.url || "about:blank",
+            active: idx === 0,
+          })),
+        },
+      });
     }
 
     // Sort attention-needed spaces first, then AI working, then native/user spaces.
@@ -752,14 +953,52 @@ export function BrowserSpacesHub({
         rank(a) - rank(b) ||
         (b.space.updatedAt ?? 0) - (a.space.updatedAt ?? 0),
     );
-  }, [cache.spacesByHost, devices, localHostId, localNativeState.spaces, nativeSupported, onlineHosts, portalItems, previewSpaces]);
+  }, [
+    cache.spacesByHost,
+    devices,
+    liveCefTabs,
+    localHostId,
+    localNativeState.spaces,
+    nativeSupported,
+    onlineHosts,
+    portalItems,
+    previewSpaces,
+    shellTabs,
+  ]);
+
+  const hostsWithOpenAiTab = useMemo(() => {
+    const ids = new Set<string>();
+    for (const tab of shellTabs) {
+      for (const leaf of tabLeaves(tab)) {
+        if (leaf.content.kind === "ai-browser") {
+          const hid = leaf.content.hostId?.trim();
+          if (hid) ids.add(hid);
+        }
+      }
+    }
+    return ids;
+  }, [shellTabs]);
 
   const disabledHosts = useMemo(() => {
     if (disabledHostNames) return disabledHostNames;
     return onlineHosts
-      .filter((h) => cache.enabledByHost[h.id] === false)
+      .filter((h) => {
+        if (cache.enabledByHost[h.id] !== false) return false;
+        if (hostsWithOpenAiTab.has(h.id)) return false;
+        const isLocal = Boolean(localHostId && h.id === localHostId);
+        if (isLocal && (localAiBrowserCfgEnabled || liveCefRunning)) return false;
+        return true;
+      })
       .map((h) => h.name);
-  }, [cache.enabledByHost, disabledHostNames, onlineHosts]);
+  }, [
+    cache.enabledByHost,
+    disabledHostNames,
+    hostsWithOpenAiTab,
+    liveCefRunning,
+    localAiBrowserCfgEnabled,
+    localHostId,
+    onlineHosts,
+  ]);
 
   const handoffCount = useMemo(
     () => allEntries.filter((e) => e.space.ownership === "agentHandoff").length,
@@ -832,6 +1071,19 @@ export function BrowserSpacesHub({
   const handleOpenSpace = useCallback(
     (entry: HubSpaceEntry, splitBesideActive = false) => {
       if (entry.engineKind === "native") {
+        if (entry.space.id.startsWith("web:") && !entry.nativeSpace && !splitBesideActive) {
+          const legacyKey = entry.space.id.slice("web:".length);
+          const existingTab = shellStore.get().tabs.find(
+            (t) =>
+              t.id === legacyKey ||
+              tabLeaves(t).some((l) => l.content.kind === "web" && l.content.webId === legacyKey),
+          );
+          if (existingTab) {
+            setActiveTab(existingTab.id);
+            closeBrowserHub();
+            return;
+          }
+        }
         const sp = entry.nativeSpace;
         const activeTab = sp ? (sp.tabs.find((t) => t.id === sp.activeTabId) ?? sp.tabs[0]) : undefined;
         openNativeBrowserSpaceTab(
@@ -862,26 +1114,91 @@ export function BrowserSpacesHub({
 
   const handleCloseSpace = async (entry: HubSpaceEntry) => {
     if (entry.engineKind === "native") {
-      deleteBrowserSpace(entry.space.id);
-      closeBrowserSpaceTabs({ kind: "native", browserSpaceId: entry.space.id });
+      if (entry.space.id.startsWith("web:") && !entry.nativeSpace) {
+        const legacyKey = entry.space.id.slice("web:".length);
+        const hits: Array<{ tabId: string; paneId: string }> = [];
+        for (const tab of shellStore.get().tabs) {
+          for (const leaf of tabLeaves(tab)) {
+            if (
+              leaf.content.kind === "web" &&
+              !leaf.content.browserSpaceId &&
+              (tab.id === legacyKey || leaf.content.webId === legacyKey)
+            ) {
+              hits.push({ tabId: tab.id, paneId: leaf.id });
+            }
+          }
+        }
+        const closedTabs = new Set<string>();
+        for (const h of hits) {
+          if (closedTabs.has(h.tabId)) continue;
+          const latest = shellStore.get().tabs.find((t) => t.id === h.tabId);
+          if (!latest) continue;
+          if (tabLeaves(latest).length <= 1) {
+            closedTabs.add(h.tabId);
+            closeTab(h.tabId);
+          } else {
+            closeTabPane(h.tabId, h.paneId);
+          }
+        }
+        void native.browserClose(legacyKey).catch(() => undefined);
+      } else {
+        deleteBrowserSpace(entry.space.id);
+        closeBrowserSpaceTabs({ kind: "native", browserSpaceId: entry.space.id });
+      }
       setCloseConfirmTarget(null);
       toast(`已删除浏览器空间「${entry.space.name}」`);
       return;
     }
     const key = `${entry.hostId}:${entry.space.id}`;
+    const inHostdCache = (cache.spacesByHost[entry.hostId] ?? []).some((sp) => sp.id === entry.space.id);
     setClosingKey(key);
     try {
-      await rpcCall(
-        entry.hostId,
-        "browser.act",
-        {
-          op: "finish",
-          actor: "user",
-          spaceId: entry.space.id,
-          keep: [],
-        },
-        12_000,
-      );
+      if (inHostdCache) {
+        await rpcCall(
+          entry.hostId,
+          "browser.act",
+          {
+            op: "finish",
+            actor: "user",
+            spaceId: entry.space.id,
+            keep: [],
+          },
+          12_000,
+        );
+      } else if (entry.hostId && entry.hostId !== "__local__") {
+        await rpcCall(
+          entry.hostId,
+          "browser.act",
+          {
+            op: "finish",
+            actor: "user",
+            spaceId: entry.space.id,
+            keep: [],
+          },
+          12_000,
+        ).catch(() => undefined);
+      }
+      if (entry.isLocalHost && cefSupported) {
+        const primaryIds = new Set(
+          liveCefTabs
+            .filter((ct) => !ct.openerTabId && canonicalCefSpaceId(ct) === entry.space.id)
+            .map((ct) => ct.tabId),
+        );
+        const matchingCef = liveCefTabs.filter(
+          (ct) =>
+            primaryIds.has(ct.tabId) ||
+            (Boolean(ct.openerTabId) && primaryIds.has(ct.openerTabId!)),
+        );
+        if (matchingCef.length > 0) {
+          await Promise.all(
+            matchingCef.map((ct) => native.cefTabClose(ct.tabId).catch(() => undefined)),
+          );
+          const closedCefIds = new Set(matchingCef.map((ct) => ct.tabId));
+          if (mountedRef.current) {
+            setLiveCefTabs((prev) => prev.filter((ct) => !closedCefIds.has(ct.tabId)));
+          }
+        }
+      }
       markHubSpaceDeleted(entry.hostId, entry.space.id);
       closeBrowserSpaceTabs({ kind: "ai", hostId: entry.hostId, spaceId: entry.space.id });
       setCloseConfirmTarget(null);
@@ -890,7 +1207,7 @@ export function BrowserSpacesHub({
     } catch (err) {
       toast((err as Error)?.message || "删除浏览器空间失败", true);
     } finally {
-      setClosingKey(null);
+      if (mountedRef.current) setClosingKey(null);
     }
   };
 
@@ -1579,7 +1896,7 @@ export function BrowserSpacesHub({
   );
 
   // In Node SSR unit tests (no DOM for Radix Portal), render the dialog surface directly.
-  if (previewSpaces !== undefined && typeof document === "undefined") {
+  if (typeof document === "undefined") {
     return (
       <div
         className="pk-dialog bhub-dialog"
