@@ -27,9 +27,11 @@ import { notifyReleaseAvailable } from "./update";
 
 export class RelayError extends Error {
   code: RpcError["code"];
-  constructor(code: RpcError["code"], message: string, readonly uncertain = false) {
+  readonly uncertain: boolean;
+  constructor(code: RpcError["code"], message: string, uncertain = false) {
     super(message);
     this.code = code;
+    this.uncertain = uncertain;
   }
 }
 
@@ -182,7 +184,12 @@ class SocketLink implements Link {
   private direct = new Map<string, DirectLink>();
   private directTry = new Map<string, { busy: boolean; next: number; fails: number }>();
 
-  constructor(private server: string, private token: string) {
+  private server: string;
+  private token: string;
+
+  constructor(server: string, token: string) {
+    this.server = server;
+    this.token = token;
     this.open();
     this.pingTimer = setInterval(() => {
       this.ping();

@@ -61,9 +61,11 @@ export function classifyDirectAddr(addr: string): { kind: "local" | "lan-p2p" | 
 
 export class DirectError extends Error {
   code: RpcError["code"];
-  constructor(code: RpcError["code"], message: string, readonly uncertain = false) {
+  readonly uncertain: boolean;
+  constructor(code: RpcError["code"], message: string, uncertain = false) {
     super(message);
     this.code = code;
+    this.uncertain = uncertain;
   }
 }
 
