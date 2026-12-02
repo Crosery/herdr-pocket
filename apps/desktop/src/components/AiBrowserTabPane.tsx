@@ -97,6 +97,7 @@ import {
   buildGuestPinsSyncScript,
 } from "../lib/browserEngineAdapter";
 import { createUserBrowserSpace } from "../lib/browserSpaces";
+import { autoCookieSync, isBlankEphemeralSpace } from "../lib/autoCookieSync";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import {
   native,
@@ -2117,6 +2118,30 @@ export function AiBrowserTabPane({
   const pages = space?.pages ?? [];
   const showMultiTabs = pages.length >= 2;
 
+  // Auto-hydrate local AI/CEF browser spaces on mount while strictly skipping remote hosts
+  // and isolating ephemeral CEF contexts via `spaceId`.
+  useEffect(() => {
+    if (!isLocalHost || !native.cookieImportSupported() || isBlankEphemeralSpace(spaceId)) return;
+    if (cefTab) {
+      const ephemeral = Boolean(cefTab.ephemeral || isEphemeralProfile);
+      void autoCookieSync.syncTarget({
+        target: "cef",
+        ...(ephemeral ? { spaceId } : {}),
+        isLocalHost,
+        trigger: "space-open",
+        reloadPanels: false,
+      });
+      return;
+    }
+    void autoCookieSync.syncTarget({
+      target: "cdp",
+      spaceId,
+      isLocalHost,
+      trigger: "space-open",
+      reloadPanels: false,
+    });
+  }, [cefTab, isEphemeralProfile, isLocalHost, spaceId]);
+
   const handleOpenDevTools = useCallback(async () => {
     const currentCef = cefTabRef.current;
     if (currentCef && native.cefSupported()) {
@@ -2564,6 +2589,7 @@ export function AiBrowserTabPane({
                 hostId,
                 spaceId,
                 useCefDirect: Boolean(cefTab),
+                ephemeral: Boolean(cefTab?.ephemeral || isEphemeralProfile),
                 onImported: () => {
                   if (cefTab) {
                     void handleCefNav("reload", { reload: true });

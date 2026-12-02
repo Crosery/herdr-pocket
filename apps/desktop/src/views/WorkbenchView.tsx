@@ -83,6 +83,7 @@ import {
   revealLocalFile,
 } from "../lib/localFileActions";
 import { native } from "../lib/native";
+import { autoCookieSync } from "../lib/autoCookieSync";
 import { useClientConfig } from "../lib/config";
 import { openAgentFileTarget } from "../lib/openFileTarget";
 import { buildPortalP2pUrl, fetchPortalFileP2p } from "../lib/portalClient";
@@ -1951,7 +1952,19 @@ export function WebPane({
     if (supported && !localPath && !isBlankStart && !opened.current) {
       opened.current = true;
       const openUrl = recoverLegacyUaDowngradeUrl(tab.url) ?? tab.url;
-      void native.browserOpen(tab.id, openUrl, computeBounds()).catch((e: Error) => logger.warn("browser", e.message));
+      void native
+        .browserOpen(tab.id, openUrl, computeBounds())
+        .then(() => {
+          if (native.cookieImportSupported()) {
+            void autoCookieSync.syncTarget({
+              target: "native",
+              isLocalHost: true,
+              trigger: "first-panel",
+              reloadPanels: false,
+            });
+          }
+        })
+        .catch((e: Error) => logger.warn("browser", e.message));
     }
     let frame = 0;
     const sync = () => {
@@ -2023,6 +2036,25 @@ export function WebPane({
   ]);
 
   useEffect(() => () => void native.browserSetVisible(tab.id, false), [tab.id]);
+
+  useEffect(() => {
+    if (!supported || !active || hidden || localPath || isBlankStart || !native.cookieImportSupported()) return;
+    const onFocusRefresh = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void autoCookieSync.syncTarget({
+        target: "native",
+        isLocalHost: true,
+        trigger: "focus",
+        reloadPanels: false,
+      });
+    };
+    window.addEventListener("focus", onFocusRefresh);
+    document.addEventListener("visibilitychange", onFocusRefresh);
+    return () => {
+      window.removeEventListener("focus", onFocusRefresh);
+      document.removeEventListener("visibilitychange", onFocusRefresh);
+    };
+  }, [active, hidden, isBlankStart, localPath, supported]);
 
   const toolsDisabled = !supported || Boolean(localPath) || isBlankStart;
   const canCopyOrOpenUrl = !isBlankStart || Boolean(parity.address.trim());

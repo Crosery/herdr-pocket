@@ -295,6 +295,8 @@ fn handle_connection(mut stream: TcpStream, state: &EngineState) {
             #[derive(serde::Deserialize)]
             struct Req {
                 cookies: Vec<CookieInput>,
+                #[serde(default, alias = "spaceId")]
+                space_id: Option<String>,
             }
             let req: Req = match serde_json::from_slice(body) {
                 Ok(r) => r,
@@ -308,7 +310,7 @@ fn handle_connection(mut stream: TcpStream, state: &EngineState) {
                     return;
                 }
             };
-            match engine::import_cookies(req.cookies) {
+            match engine::import_cookies(req.cookies, req.space_id) {
                 Ok((imported, rejected)) => send_json(
                     &mut stream,
                     200,

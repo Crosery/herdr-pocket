@@ -218,6 +218,7 @@ fn main() {
     settings.remote_debugging_port = cdp_port as i32;
     settings.root_cache_path = CefString::from(profile_str.as_str());
     settings.cache_path = CefString::from(profile_str.as_str());
+    settings.persist_session_cookies = 1;
     settings.log_severity = LogSeverity::WARNING;
 
     let init_ok = initialize(

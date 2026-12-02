@@ -3610,6 +3610,8 @@ export interface ClientConfig {
     homePage: string;
     searchEngine: "bing" | "google" | "baidu" | "duckduckgo";
     cookieImport: "ask" | "off";
+    autoImportCookies: boolean;
+    autoImportSource: string;
     clearOnExit: boolean;
   };
   files: {
@@ -3711,6 +3713,8 @@ export const CLIENT_CONFIG_KEYS: readonly ConfigKeySpec[] = [
   { key: "browser.homePage", type: "string", format: "url", default: "", usedBy: D, label: "内置浏览器主页", doc: "Page a new browser tab opens; empty for a blank tab." },
   { key: "browser.searchEngine", type: "enum", values: ["bing", "google", "baidu", "duckduckgo"], default: "bing", usedBy: D, label: "搜索引擎", doc: "Used for words typed into the address bar." },
   { key: "browser.cookieImport", type: "enum", values: ["ask", "off"], default: "ask", usedBy: D, label: "从其他浏览器导入 Cookie", doc: "ask: offer it (each import asks first). off: never read other browsers' cookies." },
+  { key: "browser.autoImportCookies", type: "boolean", default: true, usedBy: D, label: "自动同步本机浏览器登录态", doc: "Automatically sync cookies from the selected local browser into built-in and local AI browser stores (requires browser.cookieImport != off)." },
+  { key: "browser.autoImportSource", type: "string", default: "auto", usedBy: D, label: "自动同步来源浏览器", doc: "Preferred cookie source for automatic sync: auto (prefer active Google Chrome profile), chrome, or <browserId>:<profileId>." },
   { key: "browser.clearOnExit", type: "boolean", default: false, usedBy: D, label: "退出时清除浏览数据", doc: "Drop the built-in browser's cookies and cache on quit." },
   { key: "files.showHidden", type: "boolean", default: false, usedBy: D, label: "显示隐藏文件", doc: "List dot files in the file view." },
   { key: "files.showIgnored", type: "boolean", default: false, usedBy: D, label: "显示 node_modules 等目录", doc: "List heavy generated folders (node_modules, .git, dist, …)." },

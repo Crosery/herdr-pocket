@@ -20,8 +20,9 @@ mod sqlite;
 use crate::logging;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,6 +66,187 @@ pub struct ImportResult {
     pub domains: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CookieSourceFingerprint {
+    pub source_id: String,
+    pub browser: String,
+    pub profile: String,
+    pub label: String,
+    pub fingerprint: String,
+    pub latest_mtime_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CookieAutoSyncRequest {
+    pub target: String,
+    #[serde(default, alias = "space_id")]
+    pub space_id: Option<String>,
+    #[serde(default, alias = "preferred_source", alias = "preferred")]
+    pub preferred_source: Option<String>,
+    #[serde(default, alias = "last_fingerprint")]
+    pub last_fingerprint: Option<String>,
+    #[serde(default)]
+    pub interactive: Option<bool>,
+    #[serde(default, alias = "reload_panels")]
+    pub reload_panels: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CookieAutoSyncResult {
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imported: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domains: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl CookieAutoSyncResult {
+    fn status_only(status: &'static str, reason: Option<String>) -> Self {
+        Self {
+            status,
+            source_id: None,
+            source_label: None,
+            fingerprint: None,
+            imported: None,
+            domains: None,
+            skipped: None,
+            reason: reason.map(|r| crate::redact::line(&r, 240)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CookieReadError {
+    PermissionDenied(String),
+    SourceLocked(String),
+    NoSource(String),
+    Other(String),
+}
+
+impl CookieReadError {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::PermissionDenied(m)
+            | Self::SourceLocked(m)
+            | Self::NoSource(m)
+            | Self::Other(m) => m,
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::PermissionDenied(m)
+            | Self::SourceLocked(m)
+            | Self::NoSource(m)
+            | Self::Other(m) => m,
+        }
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows, test)), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CachedKeyState {
+    Derived(Vec<u8>),
+    Denied {
+        #[allow(dead_code)]
+        code: i32,
+        reason: String,
+    },
+    Missing {
+        reason: String,
+    },
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows, test)), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CachedKeyFetchErr {
+    Denied { code: i32, reason: String },
+    Missing { reason: String },
+    Other(String),
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+fn key_cache() -> &'static Mutex<HashMap<&'static str, CachedKeyState>> {
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, CachedKeyState>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows, test)), allow(dead_code))]
+fn resolve_cached_key_in(
+    cache: &Mutex<HashMap<&'static str, CachedKeyState>>,
+    cache_key: &'static str,
+    interactive: bool,
+    fetch: impl FnOnce() -> Result<Vec<u8>, CachedKeyFetchErr>,
+) -> Result<Vec<u8>, CookieReadError> {
+    if let Ok(mut map) = cache.lock() {
+        if let Some(entry) = map.get(cache_key) {
+            match entry {
+                CachedKeyState::Derived(bytes) => return Ok(bytes.clone()),
+                CachedKeyState::Denied { reason, .. } => {
+                    if !interactive {
+                        return Err(CookieReadError::PermissionDenied(reason.clone()));
+                    }
+                    // Explicit interactive retry clears the session denial latch and re-attempts once.
+                    map.remove(cache_key);
+                }
+                CachedKeyState::Missing { reason } => {
+                    if !interactive {
+                        return Err(CookieReadError::NoSource(reason.clone()));
+                    }
+                    map.remove(cache_key);
+                }
+            }
+        }
+    }
+
+    match fetch() {
+        Ok(bytes) => {
+            if let Ok(mut map) = cache.lock() {
+                map.insert(cache_key, CachedKeyState::Derived(bytes.clone()));
+            }
+            Ok(bytes)
+        }
+        Err(CachedKeyFetchErr::Denied { code, reason }) => {
+            if let Ok(mut map) = cache.lock() {
+                map.insert(
+                    cache_key,
+                    CachedKeyState::Denied {
+                        code,
+                        reason: reason.clone(),
+                    },
+                );
+            }
+            Err(CookieReadError::PermissionDenied(reason))
+        }
+        Err(CachedKeyFetchErr::Missing { reason }) => {
+            if let Ok(mut map) = cache.lock() {
+                map.insert(
+                    cache_key,
+                    CachedKeyState::Missing {
+                        reason: reason.clone(),
+                    },
+                );
+            }
+            Err(CookieReadError::NoSource(reason))
+        }
+        Err(CachedKeyFetchErr::Other(reason)) => Err(CookieReadError::Other(reason)),
+    }
 }
 
 struct Browser {
@@ -291,6 +473,251 @@ fn profiles(user_data: &Path) -> Vec<Profile> {
         .unwrap_or_default();
     out.sort_by(|a, b| (a.id != "Default", &a.id).cmp(&(b.id != "Default", &b.id)));
     out
+}
+
+fn file_len_and_mtime_ns(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime_ns))
+}
+
+/// Cheap 3-`stat()` fingerprint over `Cookies`, `Cookies-wal`, and `Cookies-journal`.
+/// Never copies the database, never opens SQLite, and never touches OS Keychain/DPAPI.
+fn compute_db_fingerprint(db_path: &Path) -> Option<(String, u64)> {
+    let (db_len, db_ns) = file_len_and_mtime_ns(db_path)?;
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    let journal_path = PathBuf::from(format!("{}-journal", db_path.display()));
+    let (wal_len, wal_ns) = file_len_and_mtime_ns(&wal_path).unwrap_or((0, 0));
+    let (journal_len, journal_ns) = file_len_and_mtime_ns(&journal_path).unwrap_or((0, 0));
+    let latest_ns = db_ns.max(wal_ns).max(journal_ns);
+    let latest_mtime_ms = (latest_ns / 1_000_000) as u64;
+    let fingerprint = format!("{db_len}:{db_ns}|{wal_len}:{wal_ns}|{journal_len}:{journal_ns}");
+    Some((fingerprint, latest_mtime_ms))
+}
+
+/// Reads Chromium `<user_data_dir>/Local State` `/profile/last_used`, rejecting traversal names.
+fn local_state_last_used(user_data: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(user_data.join("Local State")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let last_used = val
+        .pointer("/profile/last_used")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(['/', '\\']) && !s.contains(".."))?;
+    Some(last_used.to_string())
+}
+
+fn db_and_wal_latest_mtime_ns(db_path: &Path) -> u128 {
+    let db_ns = file_len_and_mtime_ns(db_path).map(|(_, ns)| ns).unwrap_or(0);
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    let wal_ns = file_len_and_mtime_ns(&wal_path).map(|(_, ns)| ns).unwrap_or(0);
+    db_ns.max(wal_ns)
+}
+
+/// Ranks a Chromium browser's profiles for auto-sync:
+/// 1. `Local State` `/profile/last_used`
+/// 2. Newest `max(Cookies.mtime, Cookies-wal.mtime)`
+/// 3. Tie-break `Default`
+/// 4. Deterministic profile id order
+fn rank_chromium_profiles(user_data: &Path) -> Vec<(Profile, PathBuf)> {
+    let last_used = local_state_last_used(user_data);
+    let mut ranked: Vec<(bool, u128, bool, Profile, PathBuf)> = profiles(user_data)
+        .into_iter()
+        .filter_map(|profile| {
+            let db_path = cookies_file(&user_data.join(&profile.id))?;
+            let is_last_used = last_used.as_deref() == Some(profile.id.as_str());
+            let latest_ns = db_and_wal_latest_mtime_ns(&db_path);
+            let is_default = profile.id == "Default";
+            Some((is_last_used, latest_ns, is_default, profile, db_path))
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.id.cmp(&b.3.id))
+    });
+    ranked
+        .into_iter()
+        .map(|(_, _, _, profile, db_path)| (profile, db_path))
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedCookieSource {
+    source_id: String,
+    browser: String,
+    profile: String,
+    label: String,
+    db_path: PathBuf,
+}
+
+fn format_source_label(browser_name: &str, profile_name: &str, total_profiles: usize) -> String {
+    if total_profiles > 1 {
+        format!("{browser_name} · {profile_name}")
+    } else {
+        browser_name.to_string()
+    }
+}
+
+fn resolve_chromium_browser(b: &Browser, exact_profile: Option<&str>) -> Option<ResolvedCookieSource> {
+    let ud = user_data_dir(b)?;
+    let ranked = rank_chromium_profiles(&ud);
+    if ranked.is_empty() {
+        return None;
+    }
+    let total = ranked.len();
+    let (profile, db_path) = match exact_profile {
+        Some(target_id) => {
+            if target_id.is_empty() || target_id.contains(['/', '\\']) || target_id.contains("..") {
+                return None;
+            }
+            ranked
+                .into_iter()
+                .find(|(p, _)| p.id == target_id)
+                .or_else(|| {
+                    let db = cookies_file(&ud.join(target_id))?;
+                    Some((
+                        Profile {
+                            id: target_id.to_string(),
+                            name: target_id.to_string(),
+                        },
+                        db,
+                    ))
+                })?
+        }
+        None => ranked.into_iter().next()?,
+    };
+    Some(ResolvedCookieSource {
+        source_id: format!("{}:{}", b.id, profile.id),
+        browser: b.id.to_string(),
+        profile: profile.id,
+        label: format_source_label(b.name, &profile.name, total),
+        db_path,
+    })
+}
+
+fn resolve_firefox_source(exact_profile: Option<&str>) -> Option<ResolvedCookieSource> {
+    let mut ff = firefox_profiles();
+    if ff.is_empty() {
+        return None;
+    }
+    let total = ff.len();
+    let (profile, db_path) = match exact_profile {
+        Some(target_id) => {
+            if target_id.is_empty() || target_id.contains(['/', '\\']) || target_id.contains("..") {
+                return None;
+            }
+            ff.into_iter().find(|(p, _)| p.id == target_id)?
+        }
+        None => {
+            ff.sort_by(|a, b| {
+                db_and_wal_latest_mtime_ns(&b.1)
+                    .cmp(&db_and_wal_latest_mtime_ns(&a.1))
+                    .then_with(|| a.0.id.cmp(&b.0.id))
+            });
+            ff.into_iter().next()?
+        }
+    };
+    Some(ResolvedCookieSource {
+        source_id: format!("firefox:{}", profile.id),
+        browser: "firefox".to_string(),
+        profile: profile.id,
+        label: format_source_label("Firefox", &profile.name, total),
+        db_path,
+    })
+}
+
+fn resolve_safari_source() -> Option<ResolvedCookieSource> {
+    #[cfg(target_os = "macos")]
+    {
+        let path = safari_cookies_path()?;
+        if std::fs::File::open(&path).is_ok() {
+            return Some(ResolvedCookieSource {
+                source_id: "safari:Default".to_string(),
+                browser: "safari".to_string(),
+                profile: "Default".to_string(),
+                label: "Safari".to_string(),
+                db_path: path,
+            });
+        }
+    }
+    None
+}
+
+fn resolve_auto_source(preferred: Option<&str>) -> Option<ResolvedCookieSource> {
+    if !cfg!(any(target_os = "macos", windows)) {
+        return None;
+    }
+    let pref = preferred
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto");
+
+    if let Some((browser_id, profile_id)) = pref.split_once(':') {
+        let browser_id = browser_id.trim();
+        let profile_id = profile_id.trim();
+        if browser_id == "firefox" {
+            return resolve_firefox_source(Some(profile_id));
+        }
+        if browser_id == "safari" {
+            return (profile_id.is_empty() || profile_id == "Default")
+                .then(resolve_safari_source)
+                .flatten();
+        }
+        let b = BROWSERS.iter().find(|b| b.id == browser_id)?;
+        return resolve_chromium_browser(b, Some(profile_id));
+    }
+
+    if pref == "chrome" {
+        let chrome = BROWSERS.iter().find(|b| b.id == "chrome")?;
+        return resolve_chromium_browser(chrome, None);
+    }
+
+    if pref == "firefox" {
+        return resolve_firefox_source(None);
+    }
+
+    if pref == "safari" {
+        return resolve_safari_source();
+    }
+
+    if pref != "auto" {
+        if let Some(b) = BROWSERS.iter().find(|b| b.id == pref) {
+            return resolve_chromium_browser(b, None);
+        }
+        return None;
+    }
+
+    // "auto": Chrome first (Local State last_used -> newest Cookies/WAL mtime -> Default),
+    // then remaining Chromium-family browsers, then Firefox, then readable Safari.
+    for b in BROWSERS {
+        if let Some(found) = resolve_chromium_browser(b, None) {
+            return Some(found);
+        }
+    }
+    if let Some(found) = resolve_firefox_source(None) {
+        return Some(found);
+    }
+    resolve_safari_source()
+}
+
+pub fn source_fingerprint(preferred: Option<&str>) -> Option<CookieSourceFingerprint> {
+    let resolved = resolve_auto_source(preferred)?;
+    let (fingerprint, latest_mtime_ms) = compute_db_fingerprint(&resolved.db_path)?;
+    Some(CookieSourceFingerprint {
+        source_id: resolved.source_id,
+        browser: resolved.browser,
+        profile: resolved.profile,
+        label: resolved.label,
+        fingerprint,
+        latest_mtime_ms,
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -856,7 +1283,7 @@ mod read {
         Some((meta.len(), modified))
     }
 
-    pub fn copy_db(src: &Path, browser_name: &str) -> Result<Copy, String> {
+    pub fn copy_db(src: &Path, browser_name: &str) -> Result<Copy, CookieReadError> {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -865,7 +1292,7 @@ mod read {
             "herdr-pocket-cookies-{}-{nanos}",
             std::process::id()
         ));
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir).map_err(|e| CookieReadError::Other(e.to_string()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -890,9 +1317,11 @@ mod read {
             if let Err(e) = std::fs::copy(src, &copy.db) {
                 // Windows: ERROR_SHARING_VIOLATION while the browser has the file open.
                 return Err(if e.raw_os_error() == Some(32) {
-                    format!("{browser_name} 正在运行，请先完全退出它（包括后台），再导入")
+                    CookieReadError::SourceLocked(format!(
+                        "{browser_name} 正在运行，请先完全退出它（包括后台），再导入"
+                    ))
                 } else {
-                    format!("无法读取 {browser_name} 的 Cookie：{e}")
+                    CookieReadError::Other(format!("无法读取 {browser_name} 的 Cookie：{e}"))
                 });
             }
             for ext in ["-wal", "-shm", "-journal"] {
@@ -915,14 +1344,14 @@ mod read {
         Ok(copy)
     }
 
-    pub fn open_firefox(profile: &str) -> Result<Copy, String> {
+    pub fn open_firefox(profile: &str) -> Result<Copy, CookieReadError> {
         if profile.contains(['/', '\\']) || profile.contains("..") {
-            return Err("配置文件名称不对".into());
+            return Err(CookieReadError::Other("配置文件名称不对".into()));
         }
         let (_, db_path) = firefox_profiles()
             .into_iter()
             .find(|(p, _)| p.id == profile)
-            .ok_or_else(|| format!("Firefox 的「{profile}」里没有 Cookie"))?;
+            .ok_or_else(|| CookieReadError::NoSource(format!("Firefox 的「{profile}」里没有 Cookie")))?;
         copy_db(&db_path, "Firefox")
     }
 
@@ -969,14 +1398,17 @@ mod read {
     }
 
     #[cfg(target_os = "macos")]
-    fn read_safari_bytes() -> Result<Vec<u8>, String> {
-        let path = safari_cookies_path()
-            .ok_or_else(|| "没有找到 Safari 的 Cookies.binarycookies 文件".to_string())?;
+    fn read_safari_bytes() -> Result<Vec<u8>, CookieReadError> {
+        let path = safari_cookies_path().ok_or_else(|| {
+            CookieReadError::NoSource("没有找到 Safari 的 Cookies.binarycookies 文件".to_string())
+        })?;
         std::fs::read(&path).map_err(|e| {
             if is_permission_denied(&e) {
-                "无法读取 Safari 的 Cookies.binarycookies：请先在「系统设置 › 隐私与安全性 › 完全磁盘访问权限」中允许 Herdr Pocket 后重试".to_string()
+                CookieReadError::PermissionDenied("无法读取 Safari 的 Cookies.binarycookies：请先在「系统设置 › 隐私与安全性 › 完全磁盘访问权限」中允许 Herdr Pocket 后重试".to_string())
+            } else if e.kind() == std::io::ErrorKind::NotFound {
+                CookieReadError::NoSource("没有找到 Safari 的 Cookies.binarycookies 文件".to_string())
             } else {
-                format!("无法读取 Safari 的 Cookies.binarycookies：{e}")
+                CookieReadError::Other(format!("无法读取 Safari 的 Cookies.binarycookies：{e}"))
             }
         })
     }
@@ -984,14 +1416,16 @@ mod read {
     pub fn open(
         browser_id: &str,
         profile: &str,
-    ) -> Result<(&'static Browser, PathBuf, Copy), String> {
-        let b = browser(browser_id)?;
-        let ud = user_data_dir(b).ok_or_else(|| format!("没有找到 {}", b.name))?;
+    ) -> Result<(&'static Browser, PathBuf, Copy), CookieReadError> {
+        let b = browser(browser_id).map_err(CookieReadError::NoSource)?;
+        let ud = user_data_dir(b)
+            .ok_or_else(|| CookieReadError::NoSource(format!("没有找到 {}", b.name)))?;
         if profile.contains(['/', '\\']) || profile.contains("..") {
-            return Err("配置文件名称不对".into());
+            return Err(CookieReadError::Other("配置文件名称不对".into()));
         }
-        let file = cookies_file(&ud.join(profile))
-            .ok_or_else(|| format!("{} 的「{profile}」里没有 Cookie", b.name))?;
+        let file = cookies_file(&ud.join(profile)).ok_or_else(|| {
+            CookieReadError::NoSource(format!("{} 的「{profile}」里没有 Cookie", b.name))
+        })?;
         let copy = copy_db(&file, b.name)?;
         Ok((b, ud, copy))
     }
@@ -999,11 +1433,11 @@ mod read {
     pub fn domains(browser_id: &str, profile: &str) -> Result<Vec<DomainCount>, String> {
         #[cfg(target_os = "macos")]
         if browser_id == "safari" {
-            let bytes = read_safari_bytes()?;
+            let bytes = read_safari_bytes().map_err(CookieReadError::into_message)?;
             return safari_domains_from_bytes(&bytes);
         }
         if browser_id == "firefox" {
-            let copy = open_firefox(profile)?;
+            let copy = open_firefox(profile).map_err(CookieReadError::into_message)?;
             let db = sqlite::Db::open(&copy.db)?;
             let mut counts: BTreeMap<String, usize> = BTreeMap::new();
             db.prepare("SELECT host FROM moz_cookies")?.each(|r| {
@@ -1016,7 +1450,7 @@ mod read {
             out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.domain.cmp(&b.domain)));
             return Ok(out);
         }
-        let (_, _, copy) = open(browser_id, profile)?;
+        let (_, _, copy) = open(browser_id, profile).map_err(CookieReadError::into_message)?;
         let db = sqlite::Db::open(&copy.db)?;
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         db.prepare("SELECT host_key FROM cookies")?.each(|r| {
@@ -1039,37 +1473,67 @@ mod read {
     }
 
     #[cfg(target_os = "macos")]
-    fn key_for(b: &Browser, _user_data: &Path) -> Result<Key, String> {
-        match security_framework::passwords::get_generic_password(b.keychain.0, b.keychain.1) {
-            Ok(pw) => Ok(Key::Cbc(mac_key(&pw))),
-            Err(e) => Err(match e.code() {
-                -128 | -25293 => "你在钥匙串弹窗里没有允许访问，导入已取消".to_string(),
-                -25300 => format!(
-                    "钥匙串里没有「{}」，请先打开一次 {} 再试",
-                    b.keychain.0, b.name
-                ),
-                code => format!("无法读取钥匙串（{code}）"),
-            }),
-        }
+    fn key_for(b: &Browser, _user_data: &Path, interactive: bool) -> Result<Key, CookieReadError> {
+        let bytes = resolve_cached_key_in(key_cache(), b.keychain.0, interactive, || {
+            match security_framework::passwords::get_generic_password(b.keychain.0, b.keychain.1) {
+                Ok(pw) => Ok(mac_key(&pw).to_vec()),
+                Err(e) => match e.code() {
+                    -128 | -25293 | -25308 => Err(CachedKeyFetchErr::Denied {
+                        code: e.code(),
+                        reason: if e.code() == -25308 {
+                            "系统钥匙串当前已锁定或不允许后台访问，请手动授权后重试".to_string()
+                        } else {
+                            "你在钥匙串弹窗里没有允许访问，导入已取消".to_string()
+                        },
+                    }),
+                    -25300 => Err(CachedKeyFetchErr::Missing {
+                        reason: format!(
+                            "钥匙串里没有「{}」，请先打开一次 {} 再试",
+                            b.keychain.0, b.name
+                        ),
+                    }),
+                    code => Err(CachedKeyFetchErr::Other(format!("无法读取钥匙串（{code}）"))),
+                },
+            }
+        })?;
+        let arr: [u8; 16] = bytes
+            .try_into()
+            .map_err(|_| CookieReadError::Other("密钥长度不对".to_string()))?;
+        Ok(Key::Cbc(arr))
     }
 
     #[cfg(windows)]
-    fn key_for(b: &Browser, user_data: &Path) -> Result<Key, String> {
-        let state = std::fs::read_to_string(user_data.join("Local State"))
-            .map_err(|e| format!("无法读取 {} 的 Local State：{e}", b.name))?;
-        let v: serde_json::Value =
-            serde_json::from_str(&state).map_err(|_| "Local State 格式不对".to_string())?;
-        let enc = v
-            .pointer("/os_crypt/encrypted_key")
-            .and_then(|k| k.as_str())
-            .ok_or_else(|| "Local State 里没有密钥".to_string())?;
-        let raw = base64_decode(enc).ok_or_else(|| "密钥格式不对".to_string())?;
-        let body = raw
-            .strip_prefix(b"DPAPI")
-            .ok_or_else(|| "密钥格式不对".to_string())?;
-        let key = dpapi_unprotect(body).ok_or_else(|| "Windows 无法解开浏览器密钥".to_string())?;
-        let key: [u8; 32] = key.try_into().map_err(|_| "密钥长度不对".to_string())?;
-        Ok(Key::Gcm(key))
+    fn key_for(b: &Browser, user_data: &Path, interactive: bool) -> Result<Key, CookieReadError> {
+        let bytes = resolve_cached_key_in(key_cache(), b.id, interactive, || {
+            let state = std::fs::read_to_string(user_data.join("Local State")).map_err(|e| {
+                CachedKeyFetchErr::Other(format!("无法读取 {} 的 Local State：{e}", b.name))
+            })?;
+            let v: serde_json::Value = serde_json::from_str(&state)
+                .map_err(|_| CachedKeyFetchErr::Other("Local State 格式不对".to_string()))?;
+            let enc = v
+                .pointer("/os_crypt/encrypted_key")
+                .and_then(|k| k.as_str())
+                .ok_or_else(|| CachedKeyFetchErr::Missing {
+                    reason: "Local State 里没有密钥".to_string(),
+                })?;
+            let raw = base64_decode(enc)
+                .ok_or_else(|| CachedKeyFetchErr::Other("密钥格式不对".to_string()))?;
+            let body = raw
+                .strip_prefix(b"DPAPI")
+                .ok_or_else(|| CachedKeyFetchErr::Other("密钥格式不对".to_string()))?;
+            let key = dpapi_unprotect(body).ok_or_else(|| CachedKeyFetchErr::Denied {
+                code: -1,
+                reason: "Windows 无法解开浏览器密钥".to_string(),
+            })?;
+            if key.len() != 32 {
+                return Err(CachedKeyFetchErr::Other("密钥长度不对".to_string()));
+            }
+            Ok(key)
+        })?;
+        let arr: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| CookieReadError::Other("密钥长度不对".to_string()))?;
+        Ok(Key::Gcm(arr))
     }
 
     #[cfg(windows)]
@@ -1179,7 +1643,45 @@ mod read {
         Ok((version, rows))
     }
 
-    /// Reads and decrypts the profile's cookies for `wanted` domains.
+    /// Reads and decrypts the profile's cookies for `wanted` domains with structured errors
+    /// and interactive/non-interactive Keychain denial latch control.
+    pub fn read_structured(
+        browser_id: &str,
+        profile: &str,
+        wanted: &[String],
+        include_session: bool,
+        interactive: bool,
+        result: &mut ImportResult,
+    ) -> Result<Vec<Plain>, CookieReadError> {
+        #[cfg(target_os = "macos")]
+        if browser_id == "safari" {
+            let bytes = read_safari_bytes()?;
+            let now = chrono::Utc::now().timestamp();
+            return parse_safari_binary_cookies(&bytes, wanted, include_session, now, result)
+                .map_err(CookieReadError::Other);
+        }
+        if browser_id == "firefox" {
+            let copy = open_firefox(profile)?;
+            let now = chrono::Utc::now().timestamp();
+            return query_firefox(&copy.db, wanted, include_session, now, result)
+                .map_err(CookieReadError::Other);
+        }
+        let (b, user_data, copy) = open(browser_id, profile)?;
+        let (version, rows) = query(&copy.db, wanted).map_err(CookieReadError::Other)?;
+        // The copy goes before the Keychain prompt, which can wait on the person.
+        drop(copy);
+        let now = chrono::Utc::now().timestamp();
+        decrypt_with_err(
+            rows,
+            version,
+            include_session,
+            now,
+            || key_for(b, &user_data, interactive),
+            result,
+        )
+    }
+
+    /// Reads and decrypts the profile's cookies for `wanted` domains (manual/interactive).
     pub fn read(
         browser_id: &str,
         profile: &str,
@@ -1187,34 +1689,13 @@ mod read {
         include_session: bool,
         result: &mut ImportResult,
     ) -> Result<Vec<Plain>, String> {
-        #[cfg(target_os = "macos")]
-        if browser_id == "safari" {
-            let bytes = read_safari_bytes()?;
-            let now = chrono::Utc::now().timestamp();
-            return parse_safari_binary_cookies(&bytes, wanted, include_session, now, result);
-        }
-        if browser_id == "firefox" {
-            let copy = open_firefox(profile)?;
-            let now = chrono::Utc::now().timestamp();
-            return query_firefox(&copy.db, wanted, include_session, now, result);
-        }
-        let (b, user_data, copy) = open(browser_id, profile)?;
-        let (version, rows) = query(&copy.db, wanted)?;
-        // The copy goes before the Keychain prompt, which can wait on the person.
-        drop(copy);
-        let now = chrono::Utc::now().timestamp();
-        decrypt(
-            rows,
-            version,
-            include_session,
-            now,
-            || key_for(b, &user_data),
-            result,
-        )
+        read_structured(browser_id, profile, wanted, include_session, true, result)
+            .map_err(CookieReadError::into_message)
     }
 
     /// Skips expired (and, unless asked, session) cookies, then decrypts the rest.
     /// `key` is only called when some value is encrypted.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn decrypt(
         rows: Vec<Raw>,
         version: i64,
@@ -1223,6 +1704,17 @@ mod read {
         key: impl FnOnce() -> Result<Key, String>,
         result: &mut ImportResult,
     ) -> Result<Vec<Plain>, String> {
+        decrypt_with_err(rows, version, include_session, now, key, result)
+    }
+
+    fn decrypt_with_err<E>(
+        rows: Vec<Raw>,
+        version: i64,
+        include_session: bool,
+        now: i64,
+        key: impl FnOnce() -> Result<Key, E>,
+        result: &mut ImportResult,
+    ) -> Result<Vec<Plain>, E> {
         let mut keep = Vec::new();
         for r in rows {
             if is_tls_bound_cookie(&r.name) {
@@ -1478,7 +1970,12 @@ fn write_macos_persistent_cookies(
         if cookie_store.respondsToSelector(sel!(setCookies:completionHandler:)) {
             let arr = NSArray::from_retained_slice(&built);
             let tx_done = std::sync::Mutex::new(Some(tx));
+            let keep_data_store = data_store.clone();
+            let keep_cookie_store = cookie_store.clone();
             let done = block2::RcBlock::new(move || {
+                // Retain WKWebsiteDataStore and WKHTTPCookieStore until WebKit finishes flushing
+                // even when no WKWebView panel is open yet (startup sync on macOS 14+).
+                let _keep = (&keep_data_store, &keep_cookie_store);
                 if let Some(tx) = tx_done.lock().ok().and_then(|mut g| g.take()) {
                     let _ = tx.send(Ok((imported, failed)));
                 }
@@ -1489,10 +1986,13 @@ fn write_macos_persistent_cookies(
         } else {
             let remaining = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(imported));
             let tx_done = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+            let keep_data_store = data_store.clone();
+            let keep_cookie_store = cookie_store.clone();
             let done = block2::RcBlock::new({
                 let remaining = remaining.clone();
                 let tx_done = tx_done.clone();
                 move || {
+                    let _keep = (&keep_data_store, &keep_cookie_store);
                     if remaining.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
                         if let Some(tx) = tx_done.lock().ok().and_then(|mut g| g.take()) {
                             let _ = tx.send(Ok((imported, failed)));
@@ -1518,6 +2018,7 @@ fn write_plains_to_webview(
     plains: Vec<Plain>,
     wanted: &[String],
     result: &mut ImportResult,
+    reload_panels: bool,
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let use_persistent_mac_store = crate::browser::macos_major() >= 14;
@@ -1563,7 +2064,7 @@ fn write_plains_to_webview(
             }
         }
     }
-    if result.imported > 0 {
+    if reload_panels && result.imported > 0 {
         crate::browser::reload_matching_panels(app, wanted);
     }
     Ok(())
@@ -1630,7 +2131,7 @@ pub fn import(
             return Err(e);
         }
     };
-    write_plains_to_webview(app, plains, &wanted, &mut result)?;
+    write_plains_to_webview(app, plains, &wanted, &mut result, true)?;
     if result.app_bound > 0 {
         result.note = Some(format!("有 {} 个 Cookie 使用了浏览器的应用绑定加密，无法导入；这些网站请在内置浏览器里重新登录", result.app_bound));
     } else if result.imported == 0 && result.failed == 0 {
@@ -1927,6 +2428,9 @@ pub async fn cookie_inject_cdp(
     space_id: String,
     source_label: Option<String>,
 ) -> Result<ImportResult, String> {
+    if crate::config::native().browser_cookie_import == "off" {
+        return Err("设置里关闭了从其他浏览器导入 Cookie".into());
+    }
     let space_id = space_id.trim().to_string();
     if space_id.is_empty() {
         return Err("缺少目标浏览器空间 ID".into());
@@ -2010,7 +2514,8 @@ pub async fn cookie_import_file(
 
     if use_cef_direct == Some(true) {
         let payloads = build_cdp_payloads_from_plains(plains, &mut result);
-        return crate::cef_host::import_cdp_payloads_to_cef(payloads, result).await;
+        return crate::cef_host::import_cdp_payloads_to_cef(payloads, result, space_id.as_deref())
+            .await;
     }
     if let Some(sid) = space_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
         let payloads = build_cdp_payloads_from_plains(plains, &mut result);
@@ -2030,7 +2535,7 @@ pub async fn cookie_import_file(
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let all = vec!["*".to_string()];
-        write_plains_to_webview(&app_clone, plains, &all, &mut result)?;
+        write_plains_to_webview(&app_clone, plains, &all, &mut result, true)?;
         if result.imported == 0 && result.failed == 0 && result.note.is_none() {
             result.note = Some("文件里没有有效的 Cookie".into());
         }
@@ -2050,12 +2555,351 @@ pub async fn cookie_import(
     domains: Vec<String>,
     include_session: Option<bool>,
 ) -> Result<ImportResult, String> {
+    if crate::config::native().browser_cookie_import == "off" {
+        return Err("设置里关闭了从其他浏览器导入 Cookie".into());
+    }
     let include_session = include_session.unwrap_or(true);
     tauri::async_runtime::spawn_blocking(move || {
         import(&app, &browser, &profile, domains, include_session)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Cheap 3-file metadata fingerprint (`Cookies`, `-wal`, `-journal`) for the auto-sync source.
+/// Performs zero database copies and zero OS Keychain / DPAPI access.
+#[tauri::command]
+pub async fn cookie_source_fingerprint(
+    preferred: Option<String>,
+    preferred_source: Option<String>,
+) -> Result<Option<CookieSourceFingerprint>, String> {
+    if crate::config::native().browser_cookie_import == "off" {
+        return Ok(None);
+    }
+    let pref = preferred.or(preferred_source);
+    tauri::async_runtime::spawn_blocking(move || Ok(source_fingerprint(pref.as_deref())))
+        .await
+        .map_err(|e| crate::redact::line(&e.to_string(), 240))?
+}
+
+/// Unified automatic full-profile cookie sync across Native (`WKWebView`/WebView2),
+/// standalone CEF (`herdr-pocket-cef`, persistent or ephemeral `space_id`), and local hostd CDP.
+/// Enforces `browser.cookieImport == "off"`, skips unchanged fingerprints with 0 DB copies and
+/// 0 Keychain reads, defaults `reload_panels = false` for non-disruptive background sync, and
+/// scrubs all error reasons through `crate::redact`.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn cookie_auto_sync(
+    app: tauri::AppHandle,
+    req: Option<CookieAutoSyncRequest>,
+    target: Option<String>,
+    space_id: Option<String>,
+    preferred_source: Option<String>,
+    last_fingerprint: Option<String>,
+    interactive: Option<bool>,
+    reload_panels: Option<bool>,
+) -> Result<CookieAutoSyncResult, String> {
+    let (target, space_id, preferred_source, last_fingerprint, interactive, reload_panels) =
+        if let Some(r) = req {
+            (
+                r.target,
+                r.space_id,
+                r.preferred_source,
+                r.last_fingerprint,
+                r.interactive.unwrap_or(false),
+                r.reload_panels.unwrap_or(false),
+            )
+        } else {
+            (
+                target.unwrap_or_else(|| "native".to_string()),
+                space_id,
+                preferred_source,
+                last_fingerprint,
+                interactive.unwrap_or(false),
+                reload_panels.unwrap_or(false),
+            )
+        };
+
+    let cfg = crate::config::native();
+    if cfg.browser_cookie_import == "off" {
+        return Ok(CookieAutoSyncResult::status_only(
+            "disabled",
+            Some("设置里关闭了从其他浏览器导入 Cookie".into()),
+        ));
+    }
+    if !interactive && !cfg.browser_auto_import_cookies {
+        return Ok(CookieAutoSyncResult::status_only(
+            "disabled",
+            Some("已关闭自动同步本机浏览器登录态".into()),
+        ));
+    }
+
+    let target = target.trim().to_ascii_lowercase();
+    if !matches!(target.as_str(), "native" | "cef" | "cdp") {
+        return Ok(CookieAutoSyncResult::status_only(
+            "error",
+            Some(format!("不支持的自动同步目标：{target}")),
+        ));
+    }
+    let space_id = space_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if target == "cdp" && space_id.is_none() {
+        return Ok(CookieAutoSyncResult::status_only(
+            "error",
+            Some("缺少目标浏览器空间 ID".into()),
+        ));
+    }
+
+    let effective_preferred = preferred_source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cfg.browser_auto_import_source.as_str())
+        .to_string();
+
+    let resolved = tauri::async_runtime::spawn_blocking(move || {
+        let src = resolve_auto_source(Some(&effective_preferred))?;
+        let (fp, _latest_mtime_ms) = compute_db_fingerprint(&src.db_path)?;
+        Some((src, fp))
+    })
+    .await
+    .map_err(|e| crate::redact::line(&e.to_string(), 240))?;
+
+    let Some((src, fingerprint)) = resolved else {
+        return Ok(CookieAutoSyncResult::status_only(
+            "no_source",
+            Some("未检测到可导入的本机浏览器配置".into()),
+        ));
+    };
+
+    if last_fingerprint
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|prev| !prev.is_empty() && prev == fingerprint)
+    {
+        return Ok(CookieAutoSyncResult {
+            status: "unchanged",
+            source_id: Some(src.source_id),
+            source_label: Some(src.label),
+            fingerprint: Some(fingerprint),
+            imported: None,
+            domains: None,
+            skipped: None,
+            reason: None,
+        });
+    }
+
+    if target == "native" {
+        #[cfg(target_os = "macos")]
+        let use_persistent_mac_store = crate::browser::macos_major() >= 14;
+        #[cfg(not(target_os = "macos"))]
+        let use_persistent_mac_store = false;
+
+        if !use_persistent_mac_store && crate::browser::webview(&app).is_none() {
+            return Ok(CookieAutoSyncResult {
+                status: "needs_panel",
+                source_id: Some(src.source_id),
+                source_label: Some(src.label),
+                fingerprint: Some(fingerprint),
+                imported: None,
+                domains: None,
+                skipped: None,
+                reason: Some("请先打开内置浏览器".into()),
+            });
+        }
+    }
+
+    let browser_id = src.browser.clone();
+    let profile_id = src.profile.clone();
+    logging::info(
+        "cookie",
+        "auto cookie sync started",
+        json!({
+            "target": target,
+            "browser": browser_id,
+            "interactive": interactive,
+            "reloadPanels": reload_panels,
+            "hasSpaceId": space_id.is_some(),
+        }),
+    );
+
+    let read_outcome = tauri::async_runtime::spawn_blocking(move || {
+        let wanted = vec!["*".to_string()];
+        let mut result = ImportResult::default();
+        #[cfg(any(target_os = "macos", windows))]
+        let res = read::read_structured(
+            &browser_id,
+            &profile_id,
+            &wanted,
+            true,
+            interactive,
+            &mut result,
+        );
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let res: Result<Vec<Plain>, CookieReadError> = {
+            let _ = (&browser_id, &profile_id, &wanted, interactive);
+            Err(CookieReadError::NoSource(
+                "这个系统暂不支持导入 Cookie".into(),
+            ))
+        };
+        res.map(|plains| (plains, result))
+    })
+    .await
+    .map_err(|e| crate::redact::line(&e.to_string(), 240))?;
+
+    let (plains, mut result) = match read_outcome {
+        Ok(pair) => pair,
+        Err(err) => {
+            let status = match &err {
+                CookieReadError::PermissionDenied(_) => "permission_denied",
+                CookieReadError::SourceLocked(_) => "source_locked",
+                CookieReadError::NoSource(_) => "no_source",
+                CookieReadError::Other(_) => "error",
+            };
+            let safe_reason = crate::redact::line(err.message(), 240);
+            logging::warn(
+                "cookie",
+                "auto cookie sync stopped",
+                json!({
+                    "target": target,
+                    "browser": src.browser,
+                    "status": status,
+                    "reason": safe_reason,
+                }),
+            );
+            return Ok(CookieAutoSyncResult {
+                status,
+                source_id: Some(src.source_id),
+                source_label: Some(src.label),
+                fingerprint: Some(fingerprint),
+                imported: None,
+                domains: None,
+                skipped: None,
+                reason: Some(safe_reason),
+            });
+        }
+    };
+
+    match target.as_str() {
+        "native" => {
+            let app_clone = app.clone();
+            let write_res = tauri::async_runtime::spawn_blocking(move || {
+                let all = vec!["*".to_string()];
+                write_plains_to_webview(&app_clone, plains, &all, &mut result, reload_panels)?;
+                Ok::<ImportResult, String>(result)
+            })
+            .await
+            .map_err(|e| crate::redact::line(&e.to_string(), 240))?;
+            match write_res {
+                Ok(r) => result = r,
+                Err(e) => {
+                    let status = if e.contains("请先打开内置浏览器") {
+                        "needs_panel"
+                    } else {
+                        "error"
+                    };
+                    let safe_reason = crate::redact::line(&e, 240);
+                    logging::warn(
+                        "cookie",
+                        "auto cookie sync native write failed",
+                        json!({ "browser": src.browser, "status": status, "reason": safe_reason }),
+                    );
+                    return Ok(CookieAutoSyncResult {
+                        status,
+                        source_id: Some(src.source_id),
+                        source_label: Some(src.label),
+                        fingerprint: Some(fingerprint),
+                        imported: None,
+                        domains: None,
+                        skipped: None,
+                        reason: Some(safe_reason),
+                    });
+                }
+            }
+        }
+        "cef" => {
+            let payloads = build_cdp_payloads_from_plains(plains, &mut result);
+            match crate::cef_host::import_cdp_payloads_to_cef(payloads, result, space_id.as_deref())
+                .await
+            {
+                Ok(r) => result = r,
+                Err(e) => {
+                    let safe_reason = crate::redact::line(&e, 240);
+                    logging::warn(
+                        "cookie",
+                        "auto cookie sync cef write failed",
+                        json!({ "browser": src.browser, "reason": safe_reason }),
+                    );
+                    return Ok(CookieAutoSyncResult {
+                        status: "error",
+                        source_id: Some(src.source_id),
+                        source_label: Some(src.label),
+                        fingerprint: Some(fingerprint),
+                        imported: None,
+                        domains: None,
+                        skipped: None,
+                        reason: Some(safe_reason),
+                    });
+                }
+            }
+        }
+        "cdp" => {
+            let sid = space_id.as_deref().unwrap_or("");
+            let payloads = build_cdp_payloads_from_plains(plains, &mut result);
+            if !payloads.is_empty() {
+                match post_cdp_cookie_batches(sid, Some(&src.label), &payloads).await {
+                    Ok((applied, rejected)) => {
+                        result.imported = applied;
+                        result.failed += rejected;
+                    }
+                    Err(e) => {
+                        let safe_reason = crate::redact::line(&e, 240);
+                        logging::warn(
+                            "cookie",
+                            "auto cookie sync cdp write failed",
+                            json!({ "browser": src.browser, "reason": safe_reason }),
+                        );
+                        return Ok(CookieAutoSyncResult {
+                            status: "error",
+                            source_id: Some(src.source_id),
+                            source_label: Some(src.label),
+                            fingerprint: Some(fingerprint),
+                            imported: None,
+                            domains: None,
+                            skipped: None,
+                            reason: Some(safe_reason),
+                        });
+                    }
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    let skipped = result.expired + result.session + result.app_bound + result.failed;
+    logging::info(
+        "cookie",
+        "auto cookie sync done",
+        json!({
+            "target": target,
+            "browser": src.browser,
+            "imported": result.imported,
+            "domains": result.domains,
+            "skipped": skipped,
+        }),
+    );
+
+    Ok(CookieAutoSyncResult {
+        status: "synced",
+        source_id: Some(src.source_id),
+        source_label: Some(src.label),
+        fingerprint: Some(fingerprint),
+        imported: Some(result.imported),
+        domains: Some(result.domains),
+        skipped: Some(skipped),
+        reason: result.note.map(|n| crate::redact::line(&n, 240)),
+    })
 }
 
 #[cfg(test)]
@@ -2633,6 +3477,176 @@ mod tests {
                 ("WorkSpace".into(), "Work Profile".into())
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_cache_hit_denial_latch_and_interactive_recovery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache: Mutex<HashMap<&'static str, CachedKeyState>> = Mutex::new(HashMap::new());
+        let fetches = AtomicUsize::new(0);
+
+        // 1. Initial fetch derives and caches key; repeated reads never re-fetch.
+        let k1 = resolve_cached_key_in(&cache, "Chrome Safe Storage", false, || {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![1u8; 16])
+        })
+        .unwrap();
+        let k2 = resolve_cached_key_in(&cache, "Chrome Safe Storage", false, || {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![2u8; 16])
+        })
+        .unwrap();
+        let k3 = resolve_cached_key_in(&cache, "Chrome Safe Storage", true, || {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![3u8; 16])
+        })
+        .unwrap();
+        assert_eq!(k1, vec![1u8; 16]);
+        assert_eq!(k2, vec![1u8; 16]);
+        assert_eq!(k3, vec![1u8; 16]);
+        assert_eq!(fetches.load(Ordering::SeqCst), 1, "cached key must avoid repeated Keychain calls");
+
+        // 2. Denied (-128 / -25293 / -25308) latches non-interactive retries (0 extra fetches).
+        let deny_fetches = AtomicUsize::new(0);
+        let err1 = resolve_cached_key_in(&cache, "Arc Safe Storage", false, || {
+            deny_fetches.fetch_add(1, Ordering::SeqCst);
+            Err(CachedKeyFetchErr::Denied {
+                code: -25308,
+                reason: "denied".into(),
+            })
+        })
+        .unwrap_err();
+        assert_eq!(err1, CookieReadError::PermissionDenied("denied".into()));
+        assert_eq!(deny_fetches.load(Ordering::SeqCst), 1);
+
+        for _ in 0..3 {
+            let latched = resolve_cached_key_in(&cache, "Arc Safe Storage", false, || {
+                deny_fetches.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![9u8; 16])
+            })
+            .unwrap_err();
+            assert_eq!(latched, CookieReadError::PermissionDenied("denied".into()));
+        }
+        assert_eq!(
+            deny_fetches.load(Ordering::SeqCst),
+            1,
+            "non-interactive retries after denial must never re-prompt Keychain"
+        );
+
+        // 3. Explicit interactive retry clears denial latch, re-attempts once, and caches derived key.
+        let recovered = resolve_cached_key_in(&cache, "Arc Safe Storage", true, || {
+            deny_fetches.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![7u8; 16])
+        })
+        .unwrap();
+        assert_eq!(recovered, vec![7u8; 16]);
+        assert_eq!(deny_fetches.load(Ordering::SeqCst), 2);
+
+        let after_recovery = resolve_cached_key_in(&cache, "Arc Safe Storage", false, || {
+            deny_fetches.fetch_add(1, Ordering::SeqCst);
+            Err(CachedKeyFetchErr::Other("should hit cache".into()))
+        })
+        .unwrap();
+        assert_eq!(after_recovery, vec![7u8; 16]);
+        assert_eq!(deny_fetches.load(Ordering::SeqCst), 2);
+
+        // 4. Missing (-25300) caches until explicit interactive retry.
+        let miss_fetches = AtomicUsize::new(0);
+        let m1 = resolve_cached_key_in(&cache, "Brave Safe Storage", false, || {
+            miss_fetches.fetch_add(1, Ordering::SeqCst);
+            Err(CachedKeyFetchErr::Missing {
+                reason: "missing".into(),
+            })
+        })
+        .unwrap_err();
+        assert_eq!(m1, CookieReadError::NoSource("missing".into()));
+        let m2 = resolve_cached_key_in(&cache, "Brave Safe Storage", false, || {
+            miss_fetches.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![5u8; 16])
+        })
+        .unwrap_err();
+        assert_eq!(m2, CookieReadError::NoSource("missing".into()));
+        assert_eq!(miss_fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn three_file_wal_fingerprint_detects_wal_and_journal_writes() {
+        let dir = std::env::temp_dir().join(format!("hp-cookie-fp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db = dir.join("Cookies");
+        let wal = dir.join("Cookies-wal");
+        let journal = dir.join("Cookies-journal");
+        assert!(compute_db_fingerprint(&db).is_none());
+
+        std::fs::write(&db, b"sqlite-main").unwrap();
+        let (fp1, ms1) = compute_db_fingerprint(&db).unwrap();
+        assert!(fp1.ends_with("|0:0|0:0"));
+        assert!(ms1 > 0);
+        // Unchanged database produces the exact same fingerprint.
+        assert_eq!(compute_db_fingerprint(&db).unwrap().0, fp1);
+
+        // WAL-only write (main Cookies file untouched) must change fingerprint!
+        std::fs::write(&wal, b"wal-frame-1").unwrap();
+        let (fp2, ms2) = compute_db_fingerprint(&db).unwrap();
+        assert_ne!(fp2, fp1, "WAL-only write must invalidate fingerprint");
+        assert!(ms2 >= ms1);
+
+        // Journal write must also change fingerprint.
+        std::fs::write(&journal, b"journal-1").unwrap();
+        let (fp3, _) = compute_db_fingerprint(&db).unwrap();
+        assert_ne!(fp3, fp2, "journal write must invalidate fingerprint");
+
+        // Removing WAL sidecar changes fingerprint again.
+        std::fs::remove_file(&wal).unwrap();
+        let (fp4, _) = compute_db_fingerprint(&db).unwrap();
+        assert_ne!(fp4, fp3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chrome_profile_ranking_uses_local_state_last_used_wal_mtime_and_default_tiebreak() {
+        let dir = std::env::temp_dir().join(format!("hp-profile-rank-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Default/Network")).unwrap();
+        std::fs::create_dir_all(dir.join("Profile 1/Network")).unwrap();
+        std::fs::create_dir_all(dir.join("Profile 2/Network")).unwrap();
+        std::fs::write(dir.join("Default/Network/Cookies"), b"db0").unwrap();
+        std::fs::write(dir.join("Profile 1/Network/Cookies"), b"db1").unwrap();
+        std::fs::write(dir.join("Profile 2/Network/Cookies"), b"db2").unwrap();
+
+        // 1. Explicit Local State /profile/last_used wins over Default and other profiles.
+        std::fs::write(
+            dir.join("Local State"),
+            r#"{"profile":{"last_used":"Profile 2","info_cache":{"Default":{"name":"Personal"},"Profile 1":{"name":"Work"},"Profile 2":{"name":"Active"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(local_state_last_used(&dir).as_deref(), Some("Profile 2"));
+        let ranked = rank_chromium_profiles(&dir);
+        assert_eq!(ranked[0].0.id, "Profile 2");
+        assert_eq!(ranked[0].0.name, "Active");
+
+        // 2. Traversal/missing last_used is ignored; newest Cookies-wal mtime ranks first.
+        std::fs::write(
+            dir.join("Local State"),
+            r#"{"profile":{"last_used":"../evil","info_cache":{"Default":{"name":"Personal"},"Profile 1":{"name":"Work"}}}}"#,
+        )
+        .unwrap();
+        assert!(local_state_last_used(&dir).is_none());
+
+        // Advance Profile 1's Cookies-wal mtime strictly past Default's Cookies mtime.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(dir.join("Profile 1/Network/Cookies-wal"), b"newer-wal-write").unwrap();
+        let ranked_wal = rank_chromium_profiles(&dir);
+        assert_eq!(
+            ranked_wal[0].0.id, "Profile 1",
+            "profile with newest Cookies-wal mtime must rank first when last_used is absent"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

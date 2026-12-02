@@ -348,6 +348,8 @@ Who reads it: CLI = `herdr-pocket` commands, daemon = `herdr-pocket run`, app = 
 | `browser.homePage` | `""` | empty or an http(s) address | app | what a new tab of the built-in browser opens |
 | `browser.searchEngine` | `"bing"` | `bing`, `google`, `baidu`, `duckduckgo` | app | for words typed into the address bar |
 | `browser.cookieImport` | `"ask"` | `ask`, `off` | app | `ask`: offer to import cookies from another installed browser (each import asks first). `off`: never read other browsers' cookies |
+| `browser.autoImportCookies` | `true` | boolean | app | automatically sync cookies from the selected local browser into built-in and local AI browser stores on startup and window focus (disabled whenever `browser.cookieImport` is `off`) |
+| `browser.autoImportSource` | `"auto"` | `auto`, `chrome`, or `<browserId>:<profileId>` | app | preferred local browser source for automatic cookie sync (`auto` picks the most recently active Google Chrome profile, then other installed browsers) |
 | `browser.clearOnExit` | `false` | boolean | app | drop the built-in browser's cookies and cache on quit |
 | `files.showHidden` | `false` | boolean | app | list dot files in the file view |
 | `files.showIgnored` | `false` | boolean | app | list heavy generated folders (`node_modules`, `.git`, `dist`, `target`, …) |

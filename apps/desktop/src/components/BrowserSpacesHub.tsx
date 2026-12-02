@@ -21,6 +21,11 @@ import {
   type BrowserSpace,
 } from "../lib/browserSpaces";
 import { normalizeBrowserAddress } from "../lib/browserUx";
+import {
+  autoCookieSync,
+  markBlankEphemeralSpace,
+  readBrowserAutoCookieConfig,
+} from "../lib/autoCookieSync";
 import { setConfig, useClientConfig } from "../lib/config";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { native, type CookieSource } from "../lib/native";
@@ -234,24 +239,6 @@ function isBlankOrLocalPreviewUrl(rawUrl?: string): boolean {
   if (!trimmed) return true;
   const lower = trimmed.toLowerCase();
   return lower === "about:blank" || lower.startsWith("about:") || lower.startsWith("file://");
-}
-
-function extractRegistrableDomain(rawUrl: string): string | null {
-  try {
-    const u = new URL(rawUrl);
-    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
-    const host = u.hostname.trim().toLowerCase().replace(/^\.+|\.+$/g, "");
-    if (!host || host === "localhost" || /^[\d.]+$/.test(host) || host.includes(":")) return null;
-    const parts = host.split(".");
-    if (parts.length <= 2) return host;
-    const lastTwo = parts.slice(-2).join(".");
-    if (/^(?:co|com|org|net|gov|edu|ac)\.[a-z]{2}$/.test(lastTwo) && parts.length >= 3) {
-      return parts.slice(-3).join(".");
-    }
-    return lastTwo;
-  } catch {
-    return null;
-  }
 }
 
 /** Short-lived deletion tombstones (`hostId:spaceId -> expiresAt`) so in-flight 15s polls cannot resurrect deleted cards. */
@@ -493,7 +480,10 @@ export function BrowserSpacesHub({
   const devices = liveStore.use((s) => s.devices);
   const localHostId = useLocalHostDeviceId();
   const selectedSpace = shellStore.use((s) => s.selectedSpace);
-  const homePage = useClientConfig().browser.homePage;
+  const clientBrowserCfg = useClientConfig().browser;
+  const homePage = clientBrowserCfg.homePage;
+  const autoCookieCfg = readBrowserAutoCookieConfig(clientBrowserCfg);
+  const defaultInheritCookies = autoCookieCfg.cookieImport !== "off" && autoCookieCfg.autoImportCookies;
   const cache = browserHubCacheStore.use((s) => s);
   const portalItems = portalStore.use((s) => s.itemsById);
   const localNativeState = useBrowserSpaces();
@@ -519,14 +509,26 @@ export function BrowserSpacesHub({
     nativeSupported ? "native" : "persistent",
   );
   const [cookieSources, setCookieSources] = useState<CookieSource[]>([]);
-  const [inheritCookies, setInheritCookies] = useState(false);
-  const [inheritCookieSourceId, setInheritCookieSourceId] = useState("");
+  const [inheritCookies, setInheritCookies] = useState<boolean>(defaultInheritCookies);
+  const [ephemeralInheritCookies, setEphemeralInheritCookies] = useState<boolean>(defaultInheritCookies);
+  const [inheritCookieSourceId, setInheritCookieSourceId] = useState<string>(autoCookieCfg.autoImportSource || "auto");
   const [creating, setCreating] = useState(false);
 
   const importableCookieSources = useMemo(
     () => cookieSources.filter((s) => s.importable),
     [cookieSources],
   );
+  const inheritCookieSourceOptions = useMemo(() => {
+    const opts = [
+      { value: "auto", label: "自动（最近使用的本机浏览器）" },
+      { value: "chrome", label: "优先 Google Chrome" },
+      ...importableCookieSources.map((s) => ({ value: s.id, label: s.label })),
+    ];
+    if (inheritCookieSourceId && !opts.some((o) => o.value === inheritCookieSourceId)) {
+      opts.push({ value: inheritCookieSourceId, label: inheritCookieSourceId });
+    }
+    return opts;
+  }, [importableCookieSources, inheritCookieSourceId]);
 
   const subModalOpenRef = useRef(false);
   subModalOpenRef.current = createOpen || closeConfirmTarget !== null || historyPos !== null;
@@ -733,10 +735,6 @@ export function BrowserSpacesHub({
     Boolean(localHostId && effectiveCreateHostId === localHostId);
   const createTargetIsStrictLocalHost = Boolean(localHostId && effectiveCreateHostId === localHostId);
   const canCreateNative = nativeSupported && createTargetIsLocal;
-  const createUrlTargetDomain = useMemo(() => {
-    const resolved = normalizeUrlInput(createUrl, homePage || "about:blank");
-    return extractRegistrableDomain(resolved);
-  }, [createUrl, homePage]);
 
   useEffect(() => {
     if (!canCreateNative && createEngineMode === "native") {
@@ -755,15 +753,13 @@ export function BrowserSpacesHub({
     setCreateUrl(homePage && homePage !== "about:blank" ? homePage : "");
     setCreateHostId(targetHost);
     setCreateEngineMode(nativeSupported && isLocal ? "native" : "persistent");
+    setInheritCookies(defaultInheritCookies);
+    setEphemeralInheritCookies(defaultInheritCookies);
+    setInheritCookieSourceId(autoCookieCfg.autoImportSource || "auto");
     setCreateOpen(true);
-    if (native.cookieImportSupported()) {
+    if (native.cookieImportSupported() && autoCookieCfg.cookieImport !== "off") {
       void native.listCookieSources().then((list) => {
         setCookieSources(list);
-        const importable = list.filter((s) => s.importable);
-        const preferred = importable.find((s) => s.browser === "chrome") ?? importable[0];
-        if (preferred) {
-          setInheritCookieSourceId((prev) => (prev && importable.some((s) => s.id === prev) ? prev : preferred.id));
-        }
       }).catch(() => {});
     }
   };
@@ -870,14 +866,22 @@ export function BrowserSpacesHub({
     }
     setCreating(true);
     try {
-      const targetDomain = extractRegistrableDomain(url);
-      const selectedCookieSource =
-        createEngineMode === "persistent" && createTargetIsStrictLocalHost && inheritCookies && targetDomain
-          ? importableCookieSources.find((s) => s.id === inheritCookieSourceId) ?? importableCookieSources[0] ?? null
+      const isEphemeral = createEngineMode === "ephemeral";
+      const shouldInherit =
+        createTargetIsStrictLocalHost &&
+        autoCookieCfg.cookieImport !== "off" &&
+        native.cookieImportSupported() &&
+        (isEphemeral ? ephemeralInheritCookies : inheritCookies);
+      const explicitCookieSource =
+        shouldInherit &&
+        inheritCookieSourceId &&
+        inheritCookieSourceId !== "auto" &&
+        inheritCookieSourceId !== "chrome"
+          ? importableCookieSources.find((s) => s.id === inheritCookieSourceId) ?? null
           : null;
-      // When inheriting Chrome/Edge/Arc cookies for the target site, open at about:blank first,
-      // inject scoped cookies strictly over local loopback from Rust, then navigate.
-      const initialOpenUrl = selectedCookieSource && url !== "about:blank" ? "about:blank" : url;
+      // When syncing local browser cookies into a fresh local space, open at about:blank first,
+      // hydrate full ["*"] cookies strictly over local loopback from Rust, then navigate.
+      const initialOpenUrl = shouldInherit && url !== "about:blank" ? "about:blank" : url;
       const res = await rpcCall(
         targetHost,
         "browser.act",
@@ -887,28 +891,44 @@ export function BrowserSpacesHub({
           actor: "user",
           label,
           url: initialOpenUrl,
-          profileMode: createEngineMode === "ephemeral" ? "ephemeral" : "persistent",
+          profileMode: isEphemeral ? "ephemeral" : "persistent",
         },
         20_000,
       );
+      if (isEphemeral && !ephemeralInheritCookies && res?.spaceId) {
+        markBlankEphemeralSpace(res.spaceId);
+      }
       let importedNote = "";
-      if (selectedCookieSource && targetDomain && res?.spaceId) {
+      if (shouldInherit && res?.spaceId) {
         try {
-          const imported = await native.injectCookiesToLocalCdpSpace({
-            sourceId: selectedCookieSource.id,
-            domains: [targetDomain],
-            includeSession: true,
-            spaceId: res.spaceId,
-            sourceLabel: selectedCookieSource.label,
-          });
-          if (imported.imported > 0) {
-            importedNote = `（已从 ${selectedCookieSource.label} 继承 ${targetDomain} 的 ${imported.imported} 个 Cookie）`;
-          } else if (imported.note) {
-            toast(imported.note);
+          if (explicitCookieSource) {
+            const imported = await native.injectCookiesToLocalCdpSpace({
+              sourceId: explicitCookieSource.id,
+              domains: ["*"],
+              includeSession: true,
+              spaceId: res.spaceId,
+              sourceLabel: explicitCookieSource.label,
+            });
+            if (imported.imported > 0) {
+              importedNote = `（已从 ${explicitCookieSource.label} 同步 ${imported.imported} 个 Cookie）`;
+            } else if (imported.note) {
+              toast(imported.note);
+            }
+          } else {
+            const synced = await autoCookieSync.syncTarget({
+              target: "cdp",
+              spaceId: res.spaceId,
+              isLocalHost: createTargetIsStrictLocalHost,
+              trigger: "space-open",
+              reloadPanels: false,
+            });
+            if (synced.status === "synced" && (synced.imported ?? 0) > 0) {
+              importedNote = `（已从 ${synced.sourceLabel || "本机浏览器"} 自动同步 ${synced.imported} 个 Cookie）`;
+            }
           }
         } catch (cookieErr) {
           toast(
-            `空间已创建，但导入 ${selectedCookieSource.label} 的 ${targetDomain} 登录态失败：${(cookieErr as Error)?.message || "请检查钥匙串授权"}`,
+            `空间已创建，但同步本机浏览器登录态失败：${(cookieErr as Error)?.message || "请检查钥匙串授权"}`,
             true,
           );
         }
@@ -1315,27 +1335,28 @@ export function BrowserSpacesHub({
                 </div>
               </button>
 
-              {createEngineMode === "persistent" && createTargetIsStrictLocalHost && importableCookieSources.length > 0 ? (
+              {createEngineMode === "persistent" &&
+              createTargetIsStrictLocalHost &&
+              autoCookieCfg.cookieImport !== "off" &&
+              native.cookieImportSupported() ? (
                 <div className="bhub-cookie-inherit" data-testid="bhub-cookie-inherit">
                   <label className="bhub-cookie-inherit-row">
                     <PocketCheckbox
                       checked={inheritCookies}
                       onCheckedChange={setInheritCookies}
-                      ariaLabel="仅继承目标站点的本机浏览器登录态"
+                      ariaLabel="自动同步本机浏览器全部登录态"
                     />
                     <span className="bhub-cookie-inherit-label">
-                      {createUrlTargetDomain
-                        ? `仅继承 ${createUrlTargetDomain} 的本机登录态（本机回环直注，不经过中继）`
-                        : "填入起始网址后，可勾选仅继承该站点的本机登录态（也可打开后按站点导入）"}
+                      自动同步本机浏览器全部登录态（仅本机回环写入，不经过中继）
                     </span>
                   </label>
                   {inheritCookies ? (
                     <PocketSelect
                       size="sm"
-                      value={inheritCookieSourceId || importableCookieSources[0]!.id}
+                      value={inheritCookieSourceId || "auto"}
                       onValueChange={setInheritCookieSourceId}
-                      options={importableCookieSources.map((s) => ({ value: s.id, label: s.label }))}
-                      ariaLabel="选择要继承登录态的本机浏览器"
+                      options={inheritCookieSourceOptions}
+                      ariaLabel="选择要同步登录态的本机浏览器"
                     />
                   ) : null}
                 </div>
@@ -1350,12 +1371,39 @@ export function BrowserSpacesHub({
               >
                 <span className="bhub-engine-radio" aria-hidden="true" />
                 <div className="bhub-engine-copy">
-                  <div className="bhub-engine-title">独立临时无痕空间（空白隔离 · 关闭即焚）</div>
+                  <div className="bhub-engine-title">独立临时无痕空间（独立上下文 · 关闭即焚）</div>
                   <div className="bhub-engine-desc">
-                    明确为空白无痕上下文（不读取任何日常账号 Cookie），关闭空间即自动清理，适合隔离测试或一次性任务。
+                    仅写入当前空间的独立隔离上下文，关闭空间即自动清理；取消下方登录态同步即可保持空白无痕。
                   </div>
                 </div>
               </button>
+
+              {createEngineMode === "ephemeral" &&
+              createTargetIsStrictLocalHost &&
+              autoCookieCfg.cookieImport !== "off" &&
+              native.cookieImportSupported() ? (
+                <div className="bhub-cookie-inherit" data-testid="bhub-ephemeral-cookie-inherit">
+                  <label className="bhub-cookie-inherit-row">
+                    <PocketCheckbox
+                      checked={ephemeralInheritCookies}
+                      onCheckedChange={setEphemeralInheritCookies}
+                      ariaLabel="同步本机浏览器登录态到此独立隔离上下文"
+                    />
+                    <span className="bhub-cookie-inherit-label">
+                      同步本机浏览器全部登录态到此独立隔离上下文（不污染持久空间；取消勾选即空白无痕）
+                    </span>
+                  </label>
+                  {ephemeralInheritCookies ? (
+                    <PocketSelect
+                      size="sm"
+                      value={inheritCookieSourceId || "auto"}
+                      onValueChange={setInheritCookieSourceId}
+                      options={inheritCookieSourceOptions}
+                      ariaLabel="选择要同步到此隔离空间的本机浏览器"
+                    />
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           </div>
 

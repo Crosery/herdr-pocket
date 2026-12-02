@@ -63,6 +63,7 @@ import {
 import { allAgents, applyThemeAttribute, liveStore, settingsStore, spacedTitle, updateSettings } from "./lib/store";
 import { useEnergyAttributes, useViewportTier } from "./lib/layout";
 import { clientConfigStore, startClientConfig } from "./lib/config";
+import { autoCookieSync } from "./lib/autoCookieSync";
 import { logger } from "./lib/log";
 import { installGlobalActionTelemetry } from "./lib/actionTelemetry";
 import { startDesktopPerfTelemetry } from "./lib/perfTelemetry";
@@ -312,11 +313,37 @@ function PocketAppShell() {
   // logged-in herdr-pocket on this computer is tried once with a deadline.
   useEffect(() => {
     let alive = true;
+    let cleanupAutoCookieListeners: (() => void) | null = null;
     ensureChatQueueWatcher();
     void hydrateWorkspaceState();
     void refreshLocalHostIdFast();
     void (async () => {
       await startClientConfig();
+      if (!alive) return;
+
+      if (isTauri() && native.cookieImportSupported()) {
+        void autoCookieSync.syncTarget({
+          target: "native",
+          isLocalHost: true,
+          trigger: "startup",
+          reloadPanels: false,
+        });
+        const onAutoCookieRefresh = () => {
+          if (typeof document !== "undefined" && document.hidden) return;
+          void autoCookieSync.syncTarget({
+            target: "native",
+            isLocalHost: true,
+            trigger: "focus",
+            reloadPanels: false,
+          });
+        };
+        window.addEventListener("focus", onAutoCookieRefresh);
+        document.addEventListener("visibilitychange", onAutoCookieRefresh);
+        cleanupAutoCookieListeners = () => {
+          window.removeEventListener("focus", onAutoCookieRefresh);
+          document.removeEventListener("visibilitychange", onAutoCookieRefresh);
+        };
+      }
 
       if (isH5Web() && typeof window !== "undefined") {
         const url = new URL(window.location.href);
@@ -404,6 +431,7 @@ function PocketAppShell() {
     })();
     return () => {
       alive = false;
+      cleanupAutoCookieListeners?.();
       stopRelayLink();
     };
   }, [toast]);

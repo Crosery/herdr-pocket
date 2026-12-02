@@ -1,9 +1,16 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { ChevronLeft, Cookie, Search, ShieldCheck } from "lucide-react";
-import { PocketButton, PocketCheckbox, PocketInput, PocketModal, useToast } from "./PocketUI";
+import * as PocketUI from "./PocketUI";
 import { importCookies as importCookiesViaBridge } from "../lib/bridge";
+import {
+  autoCookieSync,
+  makeAutoCookieTargetKey,
+  readBrowserAutoCookieConfig,
+  type AutoCookieSyncController,
+  type AutoCookieTarget,
+} from "../lib/autoCookieSync";
 import { native, type CookieImportResult, type CookieSource } from "../lib/native";
-import { useClientConfig } from "../lib/config";
+import * as clientConfig from "../lib/config";
 import { logger } from "../lib/log";
 import { rpcCall } from "../lib/relay";
 
@@ -12,6 +19,8 @@ export interface CookieCdpTarget {
   spaceId: string;
   /** Inject directly into standalone CEF 158 CookieManager without requiring hostd bridge. */
   useCefDirect?: boolean;
+  /** True when targeting an ephemeral CEF context that must stay isolated from global CEF cookies. */
+  ephemeral?: boolean;
   onImported?: (count: number, sourceLabel: string) => void;
 }
 
@@ -54,14 +63,25 @@ export function CookieImportDialog({
   onOpenChange,
   currentHost,
   cdpTarget,
+  autoSyncController,
 }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
   currentHost?: string;
   cdpTarget?: CookieCdpTarget;
+  autoSyncController?: AutoCookieSyncController;
 }) {
+  const { PocketButton, PocketCheckbox, PocketInput, PocketModal, PocketSelect, PocketSwitch, useToast } = PocketUI;
   const toast = useToast();
   const supported = native.cookieImportSupported();
+  const ctrl = autoSyncController ?? autoCookieSync;
+  const autoSyncState = useSyncExternalStore(
+    ctrl.subscribe,
+    () => ctrl.getState(),
+    () => ctrl.getState(),
+  );
+  const browserCfg = clientConfig.useClientConfig().browser;
+  const autoCookieCfg = readBrowserAutoCookieConfig(browserCfg);
   const [sources, setSources] = useState<CookieSource[] | null>(null);
   const [source, setSource] = useState<CookieSource | null>(null);
   const [domains, setDomains] = useState<Domain[] | null>(null);
@@ -69,11 +89,64 @@ export function CookieImportDialog({
   const [filter, setFilter] = useState("");
   const [includeSession, setIncludeSession] = useState(true);
   const [busySourceId, setBusySourceId] = useState<string | null>(null);
+  const [reauthBusy, setReauthBusy] = useState(false);
   const [result, setResult] = useState<{ summary: string; notes: string[] } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [storeKind, setStoreKind] = useState<"persistent" | "session" | null>(null);
 
   const busy = busySourceId !== null;
+  const syncTargetKind: AutoCookieTarget = cdpTarget ? (cdpTarget.useCefDirect ? "cef" : "cdp") : "native";
+  const syncSpaceId = cdpTarget
+    ? cdpTarget.useCefDirect && !cdpTarget.ephemeral
+      ? undefined
+      : cdpTarget.spaceId
+    : undefined;
+  const currentTargetKey = makeAutoCookieTargetKey(syncTargetKind, syncSpaceId);
+  const lastAutoRecord = autoSyncState.records[currentTargetKey] ?? autoSyncState.records["native"] ?? null;
+
+  const autoSourceOptions = useMemo(() => {
+    const opts: Array<{ value: string; label: string }> = [
+      { value: "auto", label: "自动（最近使用的本机浏览器）" },
+      { value: "chrome", label: "优先 Google Chrome" },
+    ];
+    for (const s of sources ?? []) {
+      if (!s.importable) continue;
+      if (!opts.some((o) => o.value === s.id)) {
+        opts.push({ value: s.id, label: s.label });
+      }
+    }
+    if (!opts.some((o) => o.value === autoCookieCfg.autoImportSource)) {
+      opts.push({ value: autoCookieCfg.autoImportSource, label: autoCookieCfg.autoImportSource });
+    }
+    return opts;
+  }, [autoCookieCfg.autoImportSource, sources]);
+
+  const handleReauthSync = async () => {
+    setReauthBusy(true);
+    setError(null);
+    try {
+      const outcome = await ctrl.syncTarget({
+        target: syncTargetKind,
+        ...(syncSpaceId ? { spaceId: syncSpaceId } : {}),
+        isLocalHost: true,
+        trigger: "manual",
+        interactive: true,
+        force: true,
+        reloadPanels: false,
+      });
+      if (outcome.status === "synced") {
+        toast(`已从 ${outcome.sourceLabel || "本机浏览器"} 同步 ${outcome.imported ?? 0} 个 Cookie`);
+      } else if (outcome.status === "unchanged") {
+        toast("本机浏览器登录态已是最新");
+      } else if (outcome.status === "permission_denied") {
+        setError(outcome.reason || "钥匙串仍未授权，请在系统弹窗中允许访问后重试");
+      } else if (outcome.status === "error" && outcome.reason) {
+        setError(outcome.reason);
+      }
+    } finally {
+      setReauthBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -145,6 +218,7 @@ export function CookieImportDialog({
         sourceId: s.id,
         domains: targetDomains,
         includeSession: withSession,
+        ...(cdpTarget.ephemeral ? { spaceId: cdpTarget.spaceId } : {}),
       });
       if (res.imported > 0) {
         cdpTarget.onImported?.(res.imported, s.label);
@@ -271,6 +345,79 @@ export function CookieImportDialog({
         </div>
         {storeKind === "session" ? (
           <div className="inline-alert">这台 Mac 的系统版本较旧：导入的 Cookie 只保留到关闭内置浏览器为止。</div>
+        ) : null}
+
+        {supported ? (
+          <div className="choice-card column" style={{ gap: 10 }}>
+            <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+              <div className="grow" style={{ minWidth: 0 }}>
+                <div style={{ fontWeight: 700 }}>自动同步本机浏览器登录态</div>
+                <div className="faint">启动与切回应用时自动检测变更并静默同步，不强制刷新已打开页面</div>
+              </div>
+              <PocketSwitch
+                checked={autoCookieCfg.autoImportCookies}
+                label="自动同步本机浏览器登录态"
+                onCheckedChange={(next) => {
+                  void clientConfig.setConfig("browser.autoImportCookies", next).then(
+                    () => {
+                      if (next) {
+                        void ctrl.syncTarget({
+                          target: syncTargetKind,
+                          ...(syncSpaceId ? { spaceId: syncSpaceId } : {}),
+                          isLocalHost: true,
+                          trigger: "manual",
+                          interactive: false,
+                          reloadPanels: false,
+                        });
+                      }
+                    },
+                    (e: Error) => toast(e.message, true),
+                  );
+                }}
+              />
+            </div>
+            <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+              <span className="faint" style={{ flexShrink: 0 }}>
+                自动同步来源
+              </span>
+              <div style={{ minWidth: 200, maxWidth: 280, flex: "0 1 260px" }}>
+                <PocketSelect
+                  size="sm"
+                  ariaLabel="自动同步来源"
+                  value={autoCookieCfg.autoImportSource}
+                  disabled={!autoCookieCfg.autoImportCookies}
+                  options={autoSourceOptions}
+                  onValueChange={(next) => {
+                    void clientConfig.setConfig("browser.autoImportSource", next).catch((e: Error) =>
+                      toast(e.message, true),
+                    );
+                  }}
+                />
+              </div>
+            </div>
+            {autoSyncState.permissionDenied ? (
+              <div
+                className="inline-alert"
+                role="status"
+                style={{ justifyContent: "space-between", alignItems: "center", gap: 10 }}
+              >
+                <span style={{ minWidth: 0 }}>钥匙串未授权，本会话已暂停自动同步</span>
+                <PocketButton
+                  size="sm"
+                  variant="primary"
+                  disabled={busy || reauthBusy}
+                  onClick={() => void handleReauthSync()}
+                >
+                  {reauthBusy ? "同步中…" : "重新授权并同步"}
+                </PocketButton>
+              </div>
+            ) : lastAutoRecord ? (
+              <div className="faint" role="status">
+                最近自动同步：{lastAutoRecord.sourceLabel || lastAutoRecord.sourceId}（{lastAutoRecord.imported} 个 Cookie，
+                {lastAutoRecord.domains} 个站点）
+              </div>
+            ) : null}
+          </div>
         ) : null}
 
         {!supported ? (
@@ -465,8 +612,9 @@ export function CookieImportButton({
   currentHost?: string;
   cdpTarget?: CookieCdpTarget;
 }) {
+  const { PocketButton } = PocketUI;
   const [open, setOpen] = useState(false);
-  const mode = useClientConfig().browser.cookieImport;
+  const mode = clientConfig.useClientConfig().browser.cookieImport;
   if (mode === "off") return null;
   const label = cdpTarget ? "导入 Chrome / 本机浏览器登录态" : "导入其他浏览器 Cookie";
   return (

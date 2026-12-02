@@ -54,6 +54,8 @@ pub struct Native {
     pub voice_max_seconds: u32,
     pub voice_sounds: bool,
     pub browser_cookie_import: String,
+    pub browser_auto_import_cookies: bool,
+    pub browser_auto_import_source: String,
     pub browser_clear_on_exit: bool,
     pub plugin_ai_browser: bool,
     pub low_power: String,
@@ -81,6 +83,8 @@ impl Default for Native {
             voice_max_seconds: 60,
             voice_sounds: true,
             browser_cookie_import: "ask".into(),
+            browser_auto_import_cookies: true,
+            browser_auto_import_source: "auto".into(),
             browser_clear_on_exit: false,
             plugin_ai_browser: false,
             low_power: "auto".into(),
@@ -155,6 +159,16 @@ impl Native {
                 "browser.cookieImport",
                 &["ask", "off"],
                 &d.browser_cookie_import,
+            ),
+            browser_auto_import_cookies: get_bool(
+                raw,
+                "browser.autoImportCookies",
+                d.browser_auto_import_cookies,
+            ),
+            browser_auto_import_source: get_str(
+                raw,
+                "browser.autoImportSource",
+                &d.browser_auto_import_source,
             ),
             browser_clear_on_exit: get_bool(raw, "browser.clearOnExit", d.browser_clear_on_exit),
             plugin_ai_browser: get_bool(raw, "plugins.aiBrowser", d.plugin_ai_browser),
@@ -580,7 +594,21 @@ mod tests {
         assert_eq!(n.voice_mode, "toggle");
         assert_eq!(n.voice_hotkey, "RightOption");
         assert_eq!(n.log_level, Level::Warn);
+        assert_eq!(n.browser_cookie_import, "ask");
+        assert!(n.browser_auto_import_cookies);
+        assert_eq!(n.browser_auto_import_source, "auto");
         assert_eq!(Native::from_raw(&json!({})), Native::default());
+
+        let auto_custom = Native::from_raw(&json!({
+            "browser": {
+                "cookieImport": "off",
+                "autoImportCookies": false,
+                "autoImportSource": "chrome:Profile 1"
+            }
+        }));
+        assert_eq!(auto_custom.browser_cookie_import, "off");
+        assert!(!auto_custom.browser_auto_import_cookies);
+        assert_eq!(auto_custom.browser_auto_import_source, "chrome:Profile 1");
     }
 
     #[test]

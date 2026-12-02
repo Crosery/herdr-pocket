@@ -21,7 +21,8 @@ import { NotificationSoundGallery } from "../../components/NotificationSoundGall
 import { serverLabel } from "../../components/Sidebar";
 import { appVersion, copyToClipboard, detectPlatform, getHostdStatus, isH5Web, isTauri, openExternalUrl, type HostdLocalStatus } from "../../lib/bridge";
 import { isPasskeySupported, recognizeWebDevice, registerDevicePasskey } from "../../lib/h5Identity";
-import { native, type NotificationStatus, type ResourceUsage, type SoundCatalog } from "../../lib/native";
+import { readBrowserAutoCookieConfig } from "../../lib/autoCookieSync";
+import { native, type CookieSource, type NotificationStatus, type ResourceUsage, type SoundCatalog } from "../../lib/native";
 import {
   getCachedSoundCatalog,
   loadSoundCatalog,
@@ -636,8 +637,33 @@ export function NotificationsPane() {
 export function BrowserPane() {
   const toast = useToast();
   const cfg = useClientConfig();
+  const autoCookieCfg = readBrowserAutoCookieConfig(cfg.browser);
   const [home, setHome] = useState(cfg.browser.homePage);
+  const [cookieSources, setCookieSources] = useState<CookieSource[]>([]);
   useEffect(() => setHome(cfg.browser.homePage), [cfg.browser.homePage]);
+  useEffect(() => {
+    if (cfg.browser.cookieImport === "off" || !native.cookieImportSupported()) return;
+    let alive = true;
+    void native.listCookieSources().then(
+      (list) => {
+        if (alive) setCookieSources(list.filter((s) => s.importable));
+      },
+      () => {},
+    );
+    return () => {
+      alive = false;
+    };
+  }, [cfg.browser.cookieImport]);
+
+  const autoSourceOptions: SelectOption[] = [
+    { value: "auto", label: "自动（最近使用的本机浏览器）" },
+    { value: "chrome", label: "优先 Google Chrome" },
+    ...cookieSources.map((s) => ({ value: s.id, label: s.label })),
+  ];
+  if (!autoSourceOptions.some((o) => o.value === autoCookieCfg.autoImportSource)) {
+    autoSourceOptions.push({ value: autoCookieCfg.autoImportSource, label: autoCookieCfg.autoImportSource });
+  }
+
   return (
     <div className="pane">
       <PaneTitle title="浏览器与文件" />
@@ -676,9 +702,32 @@ export function BrowserPane() {
         ]}
       />
       {cfg.browser.cookieImport !== "off" ? (
-        <SetRow title="现在导入">
-          <CookieImportButton />
-        </SetRow>
+        <>
+          <ConfigSwitch
+            k="browser.autoImportCookies"
+            about="启动与切回应用时自动同步本机 Chrome 等浏览器登录态（仅本机写入，不上传）"
+          />
+          <SetRow
+            title="自动同步来源"
+            about="默认自动选择最近活跃的本机浏览器配置，也可固定指定浏览器配置"
+          >
+            <PocketSelect
+              ariaLabel="自动同步来源"
+              value={autoCookieCfg.autoImportSource}
+              disabled={!autoCookieCfg.autoImportCookies}
+              options={autoSourceOptions}
+              onValueChange={(v) => {
+                void setConfig("browser.autoImportSource", v).then(
+                  () => toast("自动同步来源已更新"),
+                  (e: Error) => toast(e.message, true),
+                );
+              }}
+            />
+          </SetRow>
+          <SetRow title="现在导入">
+            <CookieImportButton />
+          </SetRow>
+        </>
       ) : null}
       <SetHeading>文件查看</SetHeading>
       <ConfigSwitch k="files.showHidden" />

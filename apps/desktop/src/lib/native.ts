@@ -103,6 +103,7 @@ export interface Rect {
 
 // Browser, cookie and voice wake shapes are in ./bridge.
 export type {
+  AutoCookieTarget,
   BrowserAiBridgePage,
   BrowserAiBridgeSpace,
   BrowserAiBridgeState,
@@ -114,6 +115,7 @@ export type {
   BrowserGuestPin,
   BrowserGuestPinRect,
   CdpCookieInjectRequest,
+  CefCookieImportRequest,
   CefCreateTabRequest,
   CefNavigateTabRequest,
   CefProgressEvent,
@@ -121,9 +123,13 @@ export type {
   CefJsDialogPrompt,
   CefRuntimeInstallStatus,
   CefTabSummary,
+  CookieAutoSyncBackendStatus,
+  CookieAutoSyncRequest,
+  CookieAutoSyncResponse,
   CookieBrowser as BrowserFamily,
   CookieImportResult,
   CookieSource,
+  CookieSourceFingerprint,
   HotkeyCheck,
   VoiceCallCommand,
   VoiceCallMicEvent,
@@ -608,6 +614,12 @@ export const native = {
     if (!inTauri()) return Promise.reject(new Error("导入 Cookie 需要 Herdr Pocket 桌面版"));
     return bridge.injectCookiesToLocalCdpSpace(req);
   },
+  cookieSourceFingerprint: (preferred?: string): Promise<bridge.CookieSourceFingerprint | null> =>
+    inTauri() ? bridge.cookieSourceFingerprint(preferred) : Promise.resolve(null),
+  cookieAutoSync: (req: bridge.CookieAutoSyncRequest): Promise<bridge.CookieAutoSyncResponse> =>
+    inTauri()
+      ? bridge.cookieAutoSync(req)
+      : Promise.resolve({ status: "disabled", reason: "仅桌面端支持自动同步本机浏览器登录态" }),
 
   // Xiaoyang wake hotkey & live call HUD (lib/bridge.ts; settings live in config.json) -
   voiceSupported: (): boolean => inTauri(),
@@ -1340,9 +1352,8 @@ export const native = {
   cefSurfaceSetVisible: (tabId: string, visible: boolean): Promise<void> =>
     bridge.cefSurfaceSetVisible(tabId, visible),
   cefSurfaceDetach: (tabId: string): Promise<void> => bridge.cefSurfaceDetach(tabId),
-  importCookiesToCef: (req: {
-    sourceId: string;
-    domains?: string[];
-    includeSession?: boolean;
-  }): Promise<CookieImportResult> => bridge.importCookiesToCef(req),
+  importCookiesToCef: (req: bridge.CefCookieImportRequest): Promise<CookieImportResult> =>
+    inTauri()
+      ? bridge.importCookiesToCef(req)
+      : Promise.reject(new Error("导入 Cookie 需要 Herdr Pocket 桌面版")),
 };

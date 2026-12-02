@@ -832,6 +832,8 @@ pub fn run() {
             cookies::cookie_import,
             cookies::cookie_import_file,
             cookies::cookie_inject_cdp,
+            cookies::cookie_source_fingerprint,
+            cookies::cookie_auto_sync,
             local_term::local_term_create_shell,
             local_term::local_term_attach,
             local_term::local_term_input,

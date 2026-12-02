@@ -2938,10 +2938,15 @@ pub async fn cef_surface_detach(app: AppHandle, tab_id: String) -> Result<(), St
 pub(crate) async fn import_cdp_payloads_to_cef(
     plain_cookies: Vec<cookies::CdpCookiePayload>,
     mut result: cookies::ImportResult,
+    space_id: Option<&str>,
 ) -> Result<cookies::ImportResult, String> {
+    if crate::config::native().browser_cookie_import == "off" {
+        return Err("设置里关闭了从其他浏览器导入 Cookie".into());
+    }
     if plain_cookies.is_empty() {
         return Ok(result);
     }
+    let space_id = space_id.map(str::trim).filter(|s| !s.is_empty());
 
     let cef_cookies: Vec<Value> = plain_cookies
         .into_iter()
@@ -2996,8 +3001,11 @@ pub(crate) async fn import_cdp_payloads_to_cef(
         CEF_COOKIE_BATCH_SIZE,
         CEF_COOKIE_BATCH_MAX_BYTES,
     ) {
-        let reply: Reply =
-            cef_post_json("/v1/cookies/import", &json!({ "cookies": batch })).await?;
+        let mut body = json!({ "cookies": batch });
+        if let Some(sid) = space_id {
+            body["spaceId"] = json!(sid);
+        }
+        let reply: Reply = cef_post_json("/v1/cookies/import", &body).await?;
         total_imported += reply.imported;
         total_rejected += reply.rejected;
     }
@@ -3015,7 +3023,11 @@ pub async fn cef_cookies_import(
     profile: String,
     domains: Vec<String>,
     include_session: Option<bool>,
+    space_id: Option<String>,
 ) -> Result<cookies::ImportResult, String> {
+    if crate::config::native().browser_cookie_import == "off" {
+        return Err("设置里关闭了从其他浏览器导入 Cookie".into());
+    }
     let include_session = include_session.unwrap_or(true);
     let (plain_cookies, result) = tauri::async_runtime::spawn_blocking(move || {
         cookies::build_cdp_cookies_for_injection(&browser, &profile, domains, include_session)
@@ -3024,7 +3036,7 @@ pub async fn cef_cookies_import(
     .map_err(|e| e.to_string())??;
 
     // Push chunked cookie batches over loopback `/v1/cookies/import` so large jars stay well under CEF limits.
-    import_cdp_payloads_to_cef(plain_cookies, result).await
+    import_cdp_payloads_to_cef(plain_cookies, result, space_id.as_deref()).await
 }
 
 fn encode_base64(input: &[u8]) -> String {

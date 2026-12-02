@@ -1857,15 +1857,22 @@ export function cefSurfaceDetach(tabId: string): Promise<void> {
   return isTauri() ? call<void>("cef_surface_detach", { tabId }).catch(() => {}) : Promise.resolve();
 }
 
-export async function importCookiesToCef(req: CookieImportRequest): Promise<CookieImportResult> {
+export interface CefCookieImportRequest extends CookieImportRequest {
+  /** Optional ephemeral CEF space ID so cookies stay isolated inside its RequestContext. */
+  spaceId?: string;
+}
+
+export async function importCookiesToCef(req: CefCookieImportRequest): Promise<CookieImportResult> {
   const { browser, profile } = splitSource(req.sourceId);
   const normalized = (req.domains ?? []).map((d) => d.trim()).filter(Boolean);
   const domains = normalized.length > 0 ? normalized : ["*"];
+  const spaceId = req.spaceId?.trim() || undefined;
   const r = await call<RawImportResult>("cef_cookies_import", {
     browser,
     profile,
     domains,
     includeSession: req.includeSession ?? true,
+    ...(spaceId ? { spaceId } : {}),
   });
   return toCookieImportResult(r, domains);
 }
@@ -2062,6 +2069,82 @@ export async function injectCookiesToLocalCdpSpace(
     sourceLabel: req.sourceLabel?.trim() || undefined,
   });
   return toCookieImportResult(r, domains);
+}
+
+export type AutoCookieTarget = "native" | "cef" | "cdp";
+
+export type CookieAutoSyncBackendStatus =
+  | "synced"
+  | "unchanged"
+  | "disabled"
+  | "no_source"
+  | "needs_panel"
+  | "permission_denied"
+  | "source_locked"
+  | "error";
+
+export interface CookieSourceFingerprint {
+  sourceId: string;
+  browser: string;
+  profile: string;
+  label: string;
+  fingerprint: string;
+  latestMtimeMs: number;
+}
+
+export interface CookieAutoSyncRequest {
+  target: AutoCookieTarget;
+  spaceId?: string;
+  preferredSource?: string;
+  lastFingerprint?: string | null;
+  interactive?: boolean;
+  reloadPanels?: boolean;
+}
+
+export interface CookieAutoSyncResponse {
+  status: CookieAutoSyncBackendStatus;
+  sourceId?: string;
+  sourceLabel?: string;
+  fingerprint?: string;
+  imported?: number;
+  domains?: number;
+  skipped?: number;
+  reason?: string;
+}
+
+/**
+ * Cheap metadata-only fingerprint over Chrome/browser Cookies, Cookies-wal, and Cookies-journal.
+ * Never copies SQLite databases and never touches OS Keychain / DPAPI.
+ */
+export async function cookieSourceFingerprint(
+  preferred?: string,
+): Promise<CookieSourceFingerprint | null> {
+  if (!isTauri()) return null;
+  const pref = preferred?.trim() || undefined;
+  const res = await call<CookieSourceFingerprint | null>("cookie_source_fingerprint", {
+    preferred: pref ?? null,
+  });
+  return res ?? null;
+}
+
+/**
+ * Runs a full automatic cookie sync strictly inside Rust against the chosen local engine target.
+ * Plaintext cookie values never enter JS.
+ */
+export async function cookieAutoSync(req: CookieAutoSyncRequest): Promise<CookieAutoSyncResponse> {
+  if (!isTauri()) {
+    return { status: "disabled", reason: "仅桌面端支持自动同步本机浏览器登录态" };
+  }
+  const spaceId = req.target === "native" ? undefined : req.spaceId?.trim() || undefined;
+  const preferredSource = req.preferredSource?.trim() || "auto";
+  return call<CookieAutoSyncResponse>("cookie_auto_sync", {
+    target: req.target,
+    spaceId: spaceId ?? null,
+    preferredSource,
+    lastFingerprint: req.lastFingerprint ?? null,
+    interactive: Boolean(req.interactive),
+    reloadPanels: Boolean(req.reloadPanels),
+  });
 }
 
 // Xiaoyang wake hotkey & live call HUD ---------------------------------------------------------------

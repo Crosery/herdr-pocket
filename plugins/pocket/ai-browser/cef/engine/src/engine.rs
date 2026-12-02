@@ -1186,10 +1186,17 @@ wrap_completion_callback! {
     }
 }
 
-pub fn import_cookies(cookies: Vec<CookieInput>) -> Result<(usize, usize), String> {
+pub fn import_cookies(
+    cookies: Vec<CookieInput>,
+    space_id: Option<String>,
+) -> Result<(usize, usize), String> {
     if cookies.is_empty() {
         return Ok((0, 0));
     }
+
+    let space_id = space_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1205,10 +1212,22 @@ pub fn import_cookies(cookies: Vec<CookieInput>) -> Result<(usize, usize), Strin
         done_tx: Mutex::new(Some(sets_tx)),
     });
     let state_ui = state.clone();
+    let space_id_ui = space_id.clone();
 
     run_on_ui(move || {
-        let Some(mgr) = cookie_manager_get_global_manager(None::<&mut CompletionCallback>) else {
-            let _ = init_tx.send(Err("CEF global CookieManager unavailable".into()));
+        let mgr = if let Some(ref sid) = space_id_ui {
+            let ephemeral_ctx =
+                EPHEMERAL_CONTEXTS.with(|cell| cell.borrow().get(sid).cloned());
+            if let Some(req_ctx) = ephemeral_ctx {
+                req_ctx.cookie_manager(None::<&mut CompletionCallback>)
+            } else {
+                cookie_manager_get_global_manager(None::<&mut CompletionCallback>)
+            }
+        } else {
+            cookie_manager_get_global_manager(None::<&mut CompletionCallback>)
+        };
+        let Some(mgr) = mgr else {
+            let _ = init_tx.send(Err("CEF CookieManager unavailable".into()));
             return;
         };
 
@@ -1320,8 +1339,20 @@ pub fn import_cookies(cookies: Vec<CookieInput>) -> Result<(usize, usize), Strin
         let _ = sets_rx.recv_timeout(Duration::from_secs(25));
         // Flush the CEF CookieManager backing store so imported cookies persist durably before reload.
         let (flush_tx, flush_rx) = mpsc::sync_channel::<()>(1);
+        let space_id_flush = space_id.clone();
         run_on_ui(move || {
-            if let Some(mgr) = cookie_manager_get_global_manager(None::<&mut CompletionCallback>) {
+            let mgr = if let Some(ref sid) = space_id_flush {
+                let ephemeral_ctx =
+                    EPHEMERAL_CONTEXTS.with(|cell| cell.borrow().get(sid).cloned());
+                if let Some(req_ctx) = ephemeral_ctx {
+                    req_ctx.cookie_manager(None::<&mut CompletionCallback>)
+                } else {
+                    cookie_manager_get_global_manager(None::<&mut CompletionCallback>)
+                }
+            } else {
+                cookie_manager_get_global_manager(None::<&mut CompletionCallback>)
+            };
+            if let Some(mgr) = mgr {
                 let done = Arc::new(Mutex::new(Some(flush_tx)));
                 let mut flush_cb = CookieFlushCallback::new(done.clone());
                 if mgr.flush_store(Some(&mut flush_cb)) == 0 {
