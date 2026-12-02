@@ -94,7 +94,9 @@ jobs:
           node --test tests/bugs/protocol-update-bugs.test.ts tests/bugs/relay-hostd-bugs.test.ts
           node --test tests/bugs/upgrade-coupling-bugs.test.ts
           node --test tests/bugs/browser-cookie-import-bugs.test.ts tests/bugs/browser-markup-bugs.test.ts tests/bugs/browser-annotations-ux-bugs.test.ts
-          node --test tests/simulation/browser-scenarios-50k.test.ts tests/simulation/browser-auto-cookie-sync-12k.test.ts
+          node --test tests/bugs/hostd-browser-dogfood-bugs.test.ts tests/bugs/rust-cef-browser-edge-bugs.test.ts tests/bugs/mobile-terminal-chat-lifecycle-bugs.test.ts tests/bugs/file-viewer-full-load-bugs.test.ts
+          node --test tests/e2e/browser-live-resilience.test.ts tests/e2e/terminal-chat-crash-lifecycle.test.ts
+          node --test tests/simulation/browser-scenarios-50k.test.ts tests/simulation/browser-auto-cookie-sync-12k.test.ts tests/simulation/browser-extreme-fuzz-20k.test.ts tests/simulation/terminal-chat-lifecycle-10k.test.ts
           node scripts/verify/hygiene.mjs
           shellcheck -S warning scripts/*.sh
       - name: Preflight checks (mobile)
@@ -110,10 +112,10 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm typecheck
           pnpm test
-      - name: Preflight checks (desktop bug regressions, browser parity, assistant card layout, auto cookie sync, yellow thumb & AI browser stage/cursor parity)
+      - name: Preflight checks (desktop bug regressions, browser parity, assistant card layout, auto cookie sync, yellow thumb, AI browser stage/cursor parity & tab badges/PiP)
         run: |
           node --import ./apps/desktop/test/_loader.mjs --test tests/bugs/desktop-bugs.test.ts
-          node --test tests/bugs/browser-native-workbench-parity-bugs.test.ts tests/bugs/browser-spaces-hub-layout-bugs.test.ts tests/bugs/assistant-card-header-overlap-bugs.test.ts tests/bugs/browser-auto-cookie-sync-bugs.test.ts tests/bugs/browser-space-yellow-thumb-bugs.test.ts tests/bugs/ai-browser-stage-cursor-parity-bugs.test.ts
+          node --test tests/bugs/browser-native-workbench-parity-bugs.test.ts tests/bugs/browser-spaces-hub-layout-bugs.test.ts tests/bugs/assistant-card-header-overlap-bugs.test.ts tests/bugs/browser-auto-cookie-sync-bugs.test.ts tests/bugs/browser-space-yellow-thumb-bugs.test.ts tests/bugs/ai-browser-stage-cursor-parity-bugs.test.ts tests/bugs/desktop-browser-edge-and-pip-bugs.test.ts
       - name: Prepare version and release notes
         id: prep
         env:

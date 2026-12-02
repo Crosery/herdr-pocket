@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import type { Agent, EgoSpacePhase, PortalItem } from "@herdr-pocket/protocol";
 import { detectPlatform, isTauri } from "../lib/bridge";
+import { decodeBase64Fast } from "../lib/filePreview";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { native } from "../lib/native";
 import { rpcCall } from "../lib/relay";
@@ -262,6 +263,14 @@ function PortalMiniCard({
     item.kind === "file" && Boolean(item.targetPath && (PIP_IMAGE_EXT_RE.test(item.targetPath) || item.mime?.startsWith("image/")));
 
   useEffect(() => {
+    const uri = imgPreview?.dataUri;
+    if (!uri?.startsWith("blob:")) return;
+    return () => {
+      URL.revokeObjectURL(uri);
+    };
+  }, [imgPreview?.dataUri]);
+
+  useEffect(() => {
     if (!isInlineImageFile) {
       setImgPreview(null);
       return;
@@ -269,23 +278,68 @@ function PortalMiniCard({
     if (!visible || collapsed || !item.targetPath) return;
     if (imgPreview?.portalId === item.id && imgPreview.dataUri) return;
     let alive = true;
-    void rpcCall(item.hostId, "files.readChunk", {
-      ...(resolvedAgentKey ? { agent: resolvedAgentKey } : {}),
-      path: item.targetPath,
-      offset: 0,
-      length: 1536 * 1024,
-    })
-      .then((c) => {
-        if (!alive || !c?.base64) return;
-        setImgPreview({ portalId: item.id, dataUri: `data:${c.mime || "image/png"};base64,${c.base64}` });
-      })
-      .catch(() => {
+    const targetPath = item.targetPath;
+    const maxImageBytes = 32 * 1024 * 1024;
+    const chunkBytes = 1024 * 1024;
+    void (async () => {
+      try {
+        const first = await rpcCall(item.hostId, "files.readChunk", {
+          ...(resolvedAgentKey ? { agent: resolvedAgentKey } : {}),
+          path: targetPath,
+          offset: 0,
+          length: chunkBytes,
+        });
+        if (!alive || !first?.base64) return;
+        const mime = first.mime || item.mime || "image/png";
+        if (first.eof) {
+          setImgPreview({ portalId: item.id, dataUri: `data:${mime};base64,${first.base64}` });
+          return;
+        }
+        const parts: BlobPart[] = [];
+        const firstBytes = decodeBase64Fast(first.base64);
+        const firstCopy = new Uint8Array(firstBytes.byteLength);
+        firstCopy.set(firstBytes);
+        parts.push(firstCopy.buffer);
+        let chunkOff = first.offset + first.bytes;
+        let eof: boolean = first.eof;
+        while (!eof && chunkOff < maxImageBytes) {
+          if (!alive) return;
+          const next = await rpcCall(item.hostId, "files.readChunk", {
+            ...(resolvedAgentKey ? { agent: resolvedAgentKey } : {}),
+            path: targetPath,
+            offset: chunkOff,
+            length: chunkBytes,
+          });
+          if (!alive) return;
+          if (!next?.bytes || !next.base64) break;
+          const nextOff = next.offset + next.bytes;
+          if (nextOff <= chunkOff) break;
+          const bytes = decodeBase64Fast(next.base64);
+          const copy = new Uint8Array(bytes.byteLength);
+          copy.set(bytes);
+          parts.push(copy.buffer);
+          chunkOff = nextOff;
+          eof = next.eof;
+        }
+        if (!alive) return;
+        if (!eof) {
+          setImgPreview(null);
+          return;
+        }
+        const blobUrl = URL.createObjectURL(new Blob(parts, { type: mime }));
+        if (!alive) {
+          URL.revokeObjectURL(blobUrl);
+          return;
+        }
+        setImgPreview({ portalId: item.id, dataUri: blobUrl });
+      } catch {
         if (alive) setImgPreview(null);
-      });
+      }
+    })();
     return () => {
       alive = false;
     };
-  }, [collapsed, imgPreview?.dataUri, imgPreview?.portalId, isInlineImageFile, item.hostId, item.id, item.targetPath, resolvedAgentKey, visible]);
+  }, [collapsed, imgPreview?.dataUri, imgPreview?.portalId, isInlineImageFile, item.hostId, item.id, item.mime, item.targetPath, resolvedAgentKey, visible]);
 
   const isInlineTextFile = item.kind === "file" && !isInlineImageFile;
 
@@ -300,6 +354,7 @@ function PortalMiniCard({
     void rpcCall(item.hostId, "files.read", {
       agent: resolvedAgentKey ?? "",
       path: item.targetPath,
+      maxBytes: 4096,
     })
       .then((res) => {
         if (!alive || !res?.text) return;

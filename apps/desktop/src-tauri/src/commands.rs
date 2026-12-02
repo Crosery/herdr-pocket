@@ -722,7 +722,7 @@ const MAX_LOCAL_IMAGE_READ_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_LOCAL_MEDIA_READ_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_LOCAL_OFFICE_READ_BYTES: u64 = 32 * 1024 * 1024;
 const DEFAULT_LOCAL_READ_BYTES: usize = 512 * 1024;
-const MAX_LOCAL_READ_BYTES: usize = 2 * 1024 * 1024;
+const MAX_LOCAL_READ_BYTES: usize = 32 * 1024 * 1024;
 const SNIFF_LOCAL_BYTES: usize = 8192;
 
 pub(crate) struct ResolvedLocalFile {
@@ -1268,7 +1268,7 @@ pub fn register_local_preview_token(cwd: Option<String>, path: String) -> Result
 }
 
 const MEM_HTML_CAP_MAX: usize = 32;
-const MEM_HTML_MAX_BYTES: usize = 8 * 1024 * 1024;
+const MEM_HTML_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 struct MemHtmlPreviewRegistry {
     order: VecDeque<String>,
@@ -1289,7 +1289,7 @@ fn mem_html_registry() -> &'static Mutex<MemHtmlPreviewRegistry> {
 pub(crate) fn issue_mem_html_preview_url(file_name: &str, html: &str) -> Result<String, String> {
     let raw_bytes = html.as_bytes();
     if raw_bytes.len() > MEM_HTML_MAX_BYTES {
-        return Err("HTML 预览内容超过 8 MB 上限".into());
+        return Err("HTML 预览内容超过 32 MB 上限".into());
     }
     let trimmed = file_name.trim().replace('\\', "/");
     let base_name = Path::new(&trimmed)
@@ -1590,12 +1590,48 @@ fn utf8_prefix_len(buf: &[u8]) -> usize {
     }
 }
 
+/// Trims a trailing incomplete UTF-8 multi-byte sequence at `end` without truncating
+/// earlier valid text if an arbitrary byte occurs mid-file.
+fn utf8_cut_end(buf: &[u8], end: usize) -> usize {
+    let end = end.min(buf.len());
+    let floor = end.saturating_sub(4);
+    let mut i = end;
+    while i > floor {
+        i -= 1;
+        let b = buf[i];
+        if (b & 0xc0) == 0x80 {
+            continue;
+        }
+        let char_len = if b >= 0xf0 {
+            4
+        } else if b >= 0xe0 {
+            3
+        } else if b >= 0xc0 {
+            2
+        } else {
+            1
+        };
+        return if i + char_len > end { i } else { end };
+    }
+    end
+}
+
+#[cfg(test)]
 pub(crate) fn read_local_file_sync(
     cwd: Option<&str>,
     path: &str,
     max_bytes: Option<usize>,
 ) -> Result<LocalFileSlice, String> {
-    use std::io::Read;
+    read_local_file_slice_sync(cwd, path, max_bytes, None)
+}
+
+pub(crate) fn read_local_file_slice_sync(
+    cwd: Option<&str>,
+    path: &str,
+    max_bytes: Option<usize>,
+    offset: Option<u64>,
+) -> Result<LocalFileSlice, String> {
+    use std::io::{Read, Seek, SeekFrom};
 
     let resolved = resolve_safe_local_file(cwd, path)?;
     let canon = resolved.canon;
@@ -1730,7 +1766,7 @@ pub(crate) fn read_local_file_sync(
     }
 
     let mut file = fs::File::open(&canon).map_err(|e| format!("打不开文件：{e}"))?;
-    let want_sniff = (size as usize).min(SNIFF_LOCAL_BYTES);
+    let want_sniff = (size.min(SNIFF_LOCAL_BYTES as u64)) as usize;
     let mut sniff_buf = vec![0u8; want_sniff];
     if want_sniff > 0 {
         let mut read_total = 0;
@@ -1766,9 +1802,35 @@ pub(crate) fn read_local_file_sync(
     let limit = max_bytes
         .unwrap_or(DEFAULT_LOCAL_READ_BYTES)
         .clamp(4, MAX_LOCAL_READ_BYTES);
-    let want = ((size as usize).min(limit.saturating_add(4))).max(sniff_buf.len());
+    let mut start_offset = offset.unwrap_or(0).min(size);
+    if start_offset >= size {
+        return Ok(LocalFileSlice {
+            path: display_path,
+            size,
+            mtime,
+            binary: false,
+            kind: Some("text".into()),
+            truncated: false,
+            offset: start_offset,
+            bytes: 0,
+            text: Some(String::new()),
+            base64: None,
+            mime: None,
+            preview_html: None,
+            language,
+        });
+    }
+
+    let want = ((size - start_offset).min((limit.saturating_add(4)) as u64)) as usize;
     let mut buf = Vec::with_capacity(want);
-    buf.extend_from_slice(&sniff_buf);
+    if start_offset > 0 {
+        file.seek(SeekFrom::Start(start_offset))
+            .map_err(|e| format!("定位文件偏移失败：{e}"))?;
+    } else if !sniff_buf.is_empty() {
+        let take = sniff_buf.len().min(want);
+        buf.extend_from_slice(&sniff_buf[..take]);
+    }
+
     while buf.len() < want {
         let prev = buf.len();
         let remaining = want - prev;
@@ -1782,14 +1844,24 @@ pub(crate) fn read_local_file_sync(
         }
     }
 
-    let capped = buf.len().min(limit);
-    let valid_len = if (buf.len() as u64) < size || capped < buf.len() {
-        utf8_prefix_len(&buf[..capped])
+    // If `offset > 0` landed in the middle of a multi-byte UTF-8 sequence, skip up to 3 continuation bytes.
+    let mut skip = 0usize;
+    if start_offset > 0 {
+        while skip < 3 && skip < buf.len() && (buf[skip] & 0xc0) == 0x80 {
+            skip += 1;
+        }
+        start_offset += skip as u64;
+    }
+
+    let body = &buf[skip..];
+    let capped = body.len().min(limit);
+    let valid_len = if start_offset + (capped as u64) < size {
+        utf8_cut_end(body, capped)
     } else {
         capped
     };
-    let text = String::from_utf8_lossy(&buf[..valid_len]).into_owned();
-    let truncated = (valid_len as u64) < size;
+    let text = String::from_utf8_lossy(&body[..valid_len]).into_owned();
+    let truncated = start_offset + (valid_len as u64) < size;
 
     Ok(LocalFileSlice {
         path: display_path,
@@ -1798,7 +1870,7 @@ pub(crate) fn read_local_file_sync(
         binary: false,
         kind: Some("text".into()),
         truncated,
-        offset: 0,
+        offset: start_offset,
         bytes: valid_len,
         text: Some(text),
         base64: None,
@@ -1813,10 +1885,13 @@ pub async fn local_read_file(
     cwd: Option<String>,
     path: String,
     max_bytes: Option<usize>,
+    offset: Option<u64>,
 ) -> Result<LocalFileSlice, String> {
-    tauri::async_runtime::spawn_blocking(move || read_local_file_sync(cwd.as_deref(), &path, max_bytes))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        read_local_file_slice_sync(cwd.as_deref(), &path, max_bytes, offset)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn opener_path_string(path: &std::path::Path) -> String {
@@ -2677,11 +2752,11 @@ pub fn local_direct_bootstrap() -> Option<LocalDirectBootstrap> {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_local_direct_bootstrap, read_local_direct_bootstrap,
-        is_sums_url, issue_local_preview_url, open_direct_tunnel_blocking,
-        process_pcm_bytes_with_processor, query_os_modifiers, read_local_file_sync,
-        resolve_safe_local_file, resolve_safe_local_reveal_target,
-        resolve_safe_local_reveal_target_with_cfg_dir,
+        is_sums_url, issue_local_preview_url, issue_mem_html_preview_url,
+        open_direct_tunnel_blocking, parse_local_direct_bootstrap,
+        process_pcm_bytes_with_processor, query_os_modifiers, read_local_direct_bootstrap,
+        read_local_file_slice_sync, read_local_file_sync, resolve_safe_local_file,
+        resolve_safe_local_reveal_target, resolve_safe_local_reveal_target_with_cfg_dir,
     };
 
     #[test]
@@ -3048,6 +3123,101 @@ mod tests {
         }
         let b = read_local_direct_bootstrap(&dir).expect("0600 bootstrap readable");
         assert_eq!(b.port, 7421);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_local_file_slice_supports_multi_mb_and_utf8_safe_offsets() {
+        let dir = std::env::temp_dir().join(format!("hp-cmd-full-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let one_mib: usize = 1024 * 1024;
+        let target_bytes: usize = 3429 * 1024;
+        let mut content = String::with_capacity(target_bytes + 64);
+        content.push_str("<!doctype html><html><body><!--");
+        while content.len() < one_mib - 1 {
+            content.push('a');
+        }
+        content.push_str("汉边界一");
+        while content.len() < 2 * one_mib - 2 {
+            content.push('b');
+        }
+        content.push_str("字边界二");
+        while content.len() < 3 * one_mib - 4 {
+            content.push('c');
+        }
+        content.push_str("\u{20000}界三");
+        let tail = "--><script>window.__FULL__=1;</script></body></html>";
+        while content.len() + tail.len() < target_bytes {
+            content.push('d');
+        }
+        content.push_str(tail);
+        assert_eq!(content.len(), target_bytes);
+
+        let html_path = dir.join("design-preview-v5.html");
+        std::fs::write(&html_path, &content).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        // 1. Single full read up to 32 MiB succeeds without truncation
+        let single = read_local_file_slice_sync(
+            Some(&cwd),
+            "design-preview-v5.html",
+            Some(32 * one_mib),
+            Some(0),
+        )
+        .unwrap();
+        assert!(!single.binary);
+        assert!(!single.truncated);
+        assert_eq!(single.offset, 0);
+        assert_eq!(single.bytes, target_bytes);
+        assert_eq!(single.text.as_deref(), Some(content.as_str()));
+
+        // 2. Chunked 1 MiB reads via `offset` reassemble byte-for-byte with zero U+FFFD
+        let mut assembled = String::with_capacity(target_bytes);
+        let mut cursor = 0u64;
+        let mut chunks = 0usize;
+        loop {
+            let slice = read_local_file_slice_sync(
+                Some(&cwd),
+                "design-preview-v5.html",
+                Some(one_mib),
+                Some(cursor),
+            )
+            .unwrap();
+            assert_eq!(slice.offset, cursor);
+            assert!(slice.bytes > 0);
+            let txt = slice.text.as_deref().unwrap_or("");
+            assert!(!txt.contains('\u{FFFD}'));
+            assembled.push_str(txt);
+            cursor = slice.offset + slice.bytes as u64;
+            chunks += 1;
+            if !slice.truncated {
+                break;
+            }
+        }
+        assert_eq!(chunks, 4);
+        assert_eq!(cursor as usize, target_bytes);
+        assert_eq!(assembled, content);
+
+        // 3. Seeking directly onto a UTF-8 continuation byte skips cleanly to next char boundary
+        let mid_char = read_local_file_slice_sync(
+            Some(&cwd),
+            "design-preview-v5.html",
+            Some(64),
+            Some(one_mib as u64), // byte 1 of 3-byte `汉` starting at `one_mib - 1`
+        )
+        .unwrap();
+        assert_eq!(mid_char.offset, (one_mib + 2) as u64);
+        assert!(mid_char.truncated);
+        let mid_txt = mid_char.text.as_deref().unwrap_or("");
+        assert!(!mid_txt.contains('\u{FFFD}'));
+        assert!(mid_txt.starts_with("边界一"));
+
+        // 4. In-memory HTML preview accepts > 8 MiB documents (up to 32 MiB)
+        let nine_mb_html = format!("<!doctype html><html><body>{}</body></html>", "x".repeat(9 * one_mib));
+        assert!(issue_mem_html_preview_url("large-preview.html", &nine_mb_html).is_ok());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

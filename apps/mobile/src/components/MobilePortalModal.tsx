@@ -17,6 +17,7 @@ import {
   type PortalStreamEvent,
   type RemoteWindowInfo,
 } from "@herdr-pocket/protocol";
+import { isAbortError, loadFileFull } from "../lib/fileFullLoad";
 import { call, ensureDirectLinkNow, getDirectEndpoint, getDirectTransportInfo, subscribe } from "../lib/relay";
 import { friendlyError } from "../lib/session";
 import { useLive, useSettings } from "../lib/store";
@@ -325,6 +326,18 @@ export function MobilePortalModal({
   const [previewText, setPreviewText] = useState<string | null>(null);
   const [previewImg, setPreviewImg] = useState<string | null>(null);
   const [p2pUrl, setP2pUrl] = useState<string | null>(null);
+  const previewLoadAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (!visible) {
+      previewLoadAbortRef.current?.abort();
+      previewLoadAbortRef.current = null;
+    }
+    return () => {
+      previewLoadAbortRef.current?.abort();
+      previewLoadAbortRef.current = null;
+    };
+  }, [visible]);
 
   useEffect(() => {
     if (!visible) return;
@@ -485,6 +498,9 @@ export function MobilePortalModal({
 
   const loadPreviewFile = useCallback(
     async (relOrAbs: string) => {
+      previewLoadAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      previewLoadAbortRef.current = ctrl;
       setPreviewTitle(relOrAbs.split(/[\\/]/).pop() || relOrAbs);
       setPreviewText(null);
       setPreviewImg(null);
@@ -493,24 +509,44 @@ export function MobilePortalModal({
         const ep = getDirectEndpoint(agent.deviceId);
         if (ep) {
           const ticket = await call(agent.deviceId, "portal.fileTicket", { agent: agent.key, path: relOrAbs });
+          if (ctrl.signal.aborted) return;
           const host = ep.addr.includes(":") ? `[${ep.addr}]` : ep.addr;
           const entry = ticket.entryPath ? `/${encodeURIComponent(ticket.entryPath)}` : "";
           setP2pUrl(`http://${host}:${ep.port}${DIRECT_PORTAL_FS_PREFIX}/${encodeURIComponent(ticket.token)}${entry}`);
         }
         if (/\.html?$/i.test(relOrAbs)) {
           const b = await call(agent.deviceId, "portal.bundleHtml", { agent: agent.key, path: relOrAbs });
+          if (ctrl.signal.aborted) return;
           setPreviewText(b.html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 4000));
           return;
         }
-        const f = await call(agent.deviceId, "files.read", { agent: agent.key, path: relOrAbs });
+        const full = await loadFileFull(
+          ({ offset, maxBytes }) =>
+            call(agent.deviceId, "files.read", {
+              agent: agent.key,
+              path: relOrAbs,
+              offset,
+              maxBytes,
+            }),
+          { signal: ctrl.signal },
+        );
+        if (ctrl.signal.aborted) return;
+        const f = full.slice;
         if (f.kind === "image" && f.base64 && f.mime) {
           setPreviewImg(`data:${f.mime};base64,${f.base64}`);
-        } else if (f.text !== undefined) {
-          setPreviewText(f.text);
+        } else if (!f.binary && f.text !== undefined) {
+          setPreviewText(
+            full.cappedBySafetyCeiling
+              ? `${full.text}\n\n[已截断：仅显示前 ${Math.round(full.loadedBytes / 1024)} KB]`
+              : full.partialError
+                ? `${full.text}\n\n[读取中断：${full.partialError.message}]`
+                : full.text,
+          );
         } else {
           setPreviewText(`(${f.mime ?? "binary"}, ${f.size} bytes)`);
         }
       } catch (e) {
+        if (ctrl.signal.aborted || isAbortError(e)) return;
         setPreviewText(friendlyError(e));
       }
     },

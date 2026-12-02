@@ -1195,12 +1195,14 @@ export const native = {
     cwd?: string;
     path: string;
     maxBytes?: number;
+    offset?: number;
   }): Promise<RpcResult<"files.read"> | null> =>
     inTauri()
       ? invoke<RpcResult<"files.read">>("local_read_file", {
           cwd: params.cwd?.trim() || null,
           path: params.path,
           maxBytes: params.maxBytes ?? null,
+          offset: params.offset ?? null,
         })
       : null,
   localRevealInFolder: (params: { path: string; cwd?: string }): Promise<void> =>

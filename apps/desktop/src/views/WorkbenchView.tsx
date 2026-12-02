@@ -62,6 +62,16 @@ import { RichMarkdown } from "../lib/markdown";
 import { detectCodeLanguage, renderSyntaxTokens, tokenizeCodeLines } from "../lib/syntaxHighlight";
 import { copyToClipboard, detectPlatform, openExternalUrl } from "../lib/bridge";
 import {
+  FILE_FULL_LOAD_CHUNK_BYTES,
+  FILE_FULL_LOAD_MAX_BYTES,
+  isAbortError,
+  loadFileFull,
+  resolveHtmlSrcDoc,
+  shouldComputeSourceView,
+  shouldShowTextTruncationNotice,
+  shouldUseRichCodeLines,
+} from "../lib/fileFullLoad";
+import {
   decodeBase64Fast,
   estimatePdfPages,
   parseDelimitedTable,
@@ -635,8 +645,17 @@ export function FileViewer({
   const toast = useToast();
   const [data, setData] = useState<ReadResult | null>(null);
   const [text, setText] = useState("");
+  const [textComplete, setTextComplete] = useState(false);
+  const [loadWarning, setLoadWarning] = useState<{
+    cappedBySafetyCeiling: boolean;
+    stalled: boolean;
+    partialErrorMessage: string | null;
+  } | null>(null);
+  const [loadProgress, setLoadProgress] = useState<{
+    loadedBytes: number;
+    totalBytes: number;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [loadingMore, setLoadingMore] = useState(false);
   const [streamError, setStreamError] = useState(false);
   const [fetchedBytes, setFetchedBytes] = useState<Uint8Array | null>(null);
   const [fetchedSize, setFetchedSize] = useState<number | null>(null);
@@ -863,7 +882,18 @@ export function FileViewer({
     };
   }, [agentCwd, agentDeviceId, agentKey, isHtml, isLocalOwner, tab.absPath, tab.path]);
 
-  const rawRemoteHtml = !isLocalOwner && isHtml ? (remoteBundledHtml || text || "") : "";
+  const resolvedHtmlSrcDoc = useMemo(
+    () =>
+      isHtml
+        ? resolveHtmlSrcDoc({
+            bundledHtml: remoteBundledHtml,
+            text,
+            textComplete,
+          })
+        : null,
+    [isHtml, remoteBundledHtml, text, textComplete],
+  );
+  const rawRemoteHtml = !isLocalOwner && isHtml ? (resolvedHtmlSrcDoc ?? "") : "";
   useEffect(() => {
     if (!rawRemoteHtml) {
       setRemoteMemHtmlUrl(null);
@@ -1083,78 +1113,133 @@ export function FileViewer({
   }, [isPdfExt, rawBinaryBytes]);
 
   const read = useCallback(
-    async (offset: number) => {
+    async (signal?: AbortSignal) => {
       const curAgent = agentRef.current;
       const isRelWorkspace = !/^(\/|~\/|~|[A-Za-z]:[\\/])/.test(tab.path);
       const localPathTarget = curAgent?.cwd && isRelWorkspace ? tab.path : tab.absPath || tab.path;
-      const wantBytes = isCsv || isJsonLines || isJson || isHtml ? (isHtml ? 1024 * 1024 : 2 * 1024 * 1024) : undefined;
-      let res: ReadResult | null = null;
-      if (offset === 0 && native.available()) {
+      const nativeReady = native.available();
+      let isLocalDevice = false;
+      if (nativeReady) {
         if (!curAgent && tab.absPath) {
-          res = await native.localReadFile({ path: tab.absPath, maxBytes: wantBytes }).catch(() => null);
+          isLocalDevice = true;
         } else if (curAgent) {
-          const localId = localHostIdStore.get() ?? (await ensureLocalHostDeviceId());
-          if (localId && localId === curAgent.deviceId) {
-            res = await native.localReadFile({ cwd: curAgent.cwd, path: localPathTarget, maxBytes: wantBytes }).catch(() => null);
-          }
+          const localHostId = localHostIdStore.get() ?? (await ensureLocalHostDeviceId());
+          if (signal?.aborted) return null;
+          isLocalDevice = Boolean(localHostId && localHostId === curAgent.deviceId);
         }
       }
-      if (!res) {
-        if (!curAgent) throw new Error("这个文件所在的 Agent 已经不在了。");
-        res = await rpcCall(curAgent.deviceId, "files.read", {
-          agent: curAgent.key,
-          path: tab.path,
-          offset,
-          ...(wantBytes ? { maxBytes: wantBytes } : {}),
-        });
-        if (res.truncated && res.binary && offset === 0 && (res.size ?? 0) > 0 && res.size <= 32 * 1024 * 1024) {
-          // Stream large remote PDF/Office files via chunked RPC when P2P HTTP is unavailable.
-          const chunks: Uint8Array[] = [];
-          let chunkOff = 0;
-          let totalGot = 0;
-          let eof = false;
-          while (!eof && chunkOff < res.size) {
-            const c = await rpcCall(curAgent.deviceId, "files.readChunk", {
-              agent: curAgent.key,
-              path: tab.path,
-              offset: chunkOff,
-              length: 1024 * 1024,
-            });
-            if (!c.bytes) break;
-            const part = decodeBase64Fast(c.base64);
-            chunks.push(part);
-            totalGot += part.byteLength;
-            chunkOff = c.offset + c.bytes;
-            eof = c.eof;
-          }
-          if (chunks.length > 0) {
-            const merged = new Uint8Array(totalGot);
-            let pos = 0;
-            for (const ch of chunks) {
-              merged.set(ch, pos);
-              pos += ch.byteLength;
+
+      const full = await loadFileFull(
+        async ({ offset, maxBytes }) => {
+          if (isLocalDevice) {
+            if (!curAgent && tab.absPath) {
+              const localRes = await native.localReadFile({
+                path: tab.absPath,
+                offset,
+                maxBytes,
+              });
+              if (localRes) return localRes;
+            } else if (curAgent) {
+              const localRes = await native
+                .localReadFile({
+                  cwd: curAgent.cwd,
+                  path: localPathTarget,
+                  offset,
+                  maxBytes,
+                })
+                .catch(() => null);
+              if (localRes) return localRes;
             }
-            setFetchedSize(res.size);
-            setFetchedBytes(merged);
           }
+          if (!curAgent) throw new Error("这个文件所在的 Agent 已经不在了。");
+          return rpcCall(curAgent.deviceId, "files.read", {
+            agent: curAgent.key,
+            path: tab.path,
+            offset,
+            maxBytes,
+          });
+        },
+        {
+          chunkBytes: FILE_FULL_LOAD_CHUNK_BYTES,
+          maxTotalBytes: FILE_FULL_LOAD_MAX_BYTES,
+          signal,
+          onProgress: (p) => {
+            if (!signal?.aborted && p.chunksLoaded >= 1 && p.loadedBytes < p.totalBytes) {
+              setLoadProgress({ loadedBytes: p.loadedBytes, totalBytes: p.totalBytes });
+            }
+          },
+        },
+      );
+      if (signal?.aborted) return null;
+
+      const res = full.slice;
+      if (
+        res.truncated &&
+        res.binary &&
+        curAgent &&
+        (res.size ?? 0) > 0 &&
+        res.size <= FILE_FULL_LOAD_MAX_BYTES
+      ) {
+        // Stream large remote PDF/Office files via chunked RPC when P2P HTTP is unavailable.
+        const chunks: Uint8Array[] = [];
+        let chunkOff = 0;
+        let totalGot = 0;
+        let eof = false;
+        while (!eof && chunkOff < res.size) {
+          if (signal?.aborted) return null;
+          const c = await rpcCall(curAgent.deviceId, "files.readChunk", {
+            agent: curAgent.key,
+            path: tab.path,
+            offset: chunkOff,
+            length: 1024 * 1024,
+          });
+          if (signal?.aborted) return null;
+          if (!c.bytes) break;
+          const part = decodeBase64Fast(c.base64);
+          chunks.push(part);
+          totalGot += part.byteLength;
+          chunkOff = c.offset + c.bytes;
+          eof = c.eof;
+        }
+        if (signal?.aborted) return null;
+        if (chunks.length > 0) {
+          const merged = new Uint8Array(totalGot);
+          let pos = 0;
+          for (const ch of chunks) {
+            merged.set(ch, pos);
+            pos += ch.byteLength;
+          }
+          setFetchedSize(res.size);
+          setFetchedBytes(merged);
         }
       }
-      if (offset === 0) {
-        loadedInfoRef.current = {
-          agentKey: curAgent?.key ?? "",
-          reqPath: tab.path,
-          resolvedPath: res.path,
-          streamUrl: localStreamUrl ?? null,
-        };
-      }
-      if (offset === 0 && curAgent && res.path && res.path !== tab.path && isRelWorkspace) {
+      if (signal?.aborted) return null;
+
+      loadedInfoRef.current = {
+        agentKey: curAgent?.key ?? "",
+        reqPath: tab.path,
+        resolvedPath: res.path,
+        streamUrl: localStreamUrl ?? null,
+      };
+      if (curAgent && res.path && res.path !== tab.path && isRelWorkspace) {
         updateResolvedFilePanePath(curAgent.key, tab.path, res.path, curAgent.cwd);
       }
       setData(res);
-      setText((prev) => (offset ? prev + (res.text ?? "") : (res.text ?? "")));
+      setText(full.text);
+      setTextComplete(!res.binary && full.complete);
+      setLoadProgress(null);
+      setLoadWarning(
+        !res.binary && (full.cappedBySafetyCeiling || full.stalled || Boolean(full.partialError))
+          ? {
+              cappedBySafetyCeiling: full.cappedBySafetyCeiling,
+              stalled: full.stalled,
+              partialErrorMessage: full.partialError?.message ?? null,
+            }
+          : null,
+      );
       return res;
     },
-    [agentCwd, agentDeviceId, agentKey, isCsv, isJson, isJsonLines, localStreamUrl, tab.absPath, tab.path],
+    [agentCwd, agentDeviceId, agentKey, localStreamUrl, tab.absPath, tab.path],
   );
 
   useEffect(() => {
@@ -1171,38 +1256,47 @@ export function FileViewer({
     setData(null);
     setError(null);
     setText("");
+    setTextComplete(false);
+    setLoadWarning(null);
+    setLoadProgress(null);
     const activeDirectUrl = localStreamUrl || p2pStreamUrl;
     if (activeDirectUrl && isDirectStreamMedia) return;
     if (remoteP2pKey && (isDirectStreamMedia || isDirectFetchBinary) && p2pResolvedFor !== remoteP2pKey) {
       return;
     }
     if (isDirectFetchBinary && fetchedBytes) return;
+
+    const ctrl = new AbortController();
     if (activeDirectUrl && isDirectFetchBinary && !activeDirectUrl.startsWith("blob:")) {
-      let alive = true;
-      fetch(activeDirectUrl)
+      fetch(activeDirectUrl, { signal: ctrl.signal })
         .then(async (r) => {
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
           const lenHdr = r.headers.get("content-length");
           const buf = await r.arrayBuffer();
-          if (!alive) return;
+          if (ctrl.signal.aborted) return;
           setFetchedSize(lenHdr ? Number.parseInt(lenHdr, 10) || buf.byteLength : buf.byteLength);
           setFetchedBytes(new Uint8Array(buf));
         })
-        .catch(() => {
-          if (!alive) return;
-          read(0).catch((e) => {
-            if (alive) setError(fileError(e));
+        .catch((fetchErr) => {
+          if (ctrl.signal.aborted || isAbortError(fetchErr)) return;
+          read(ctrl.signal).catch((e) => {
+            if (!ctrl.signal.aborted && !isAbortError(e)) setError(fileError(e));
           });
         });
       return () => {
-        alive = false;
+        ctrl.abort();
       };
     }
     if (!agentKey && !(tab.absPath && native.available())) {
       setError("这个文件所在的 Agent 已经不在了。");
       return;
     }
-    read(0).catch((e) => setError(fileError(e)));
+    read(ctrl.signal).catch((e) => {
+      if (!ctrl.signal.aborted && !isAbortError(e)) setError(fileError(e));
+    });
+    return () => {
+      ctrl.abort();
+    };
   }, [agentDeviceId, agentKey, fetchedBytes, isDirectFetchBinary, isDirectStreamMedia, localStreamUrl, p2pResolvedFor, p2pStreamUrl, read, remoteP2pKey, tab.absPath, tab.path]);
 
   useEffect(() => {
@@ -1218,20 +1312,6 @@ export function FileViewer({
     });
   }, [activeHtmlUrl, canPreviewText, data?.binary, data?.size, data?.text, fetchedBytes, fetchedSize, isDirectFetchBinary, isHtml, isMd, preview, previewLabel]);
 
-  const shownText = preview && prettyJson !== null ? prettyJson : text;
-  const codeLines = useMemo(() => (shownText ? shownText.split("\n") : []), [shownText]);
-  const codeLang = useMemo(() => detectCodeLanguage(data?.language, tab.path || tab.title), [data?.language, tab.path, tab.title]);
-  const tokenizedCodeLines = useMemo(
-    () => (codeLines.length > 0 ? tokenizeCodeLines(codeLines, codeLang) : []),
-    [codeLines, codeLang],
-  );
-  const lines = useMemo(() => codeLines.map((_, i) => i + 1).join("\n"), [codeLines]);
-
-  useLayoutEffect(() => {
-    if (!tab.line || preview || !text) return;
-    targetLineRef.current?.scrollIntoView({ block: "center" });
-  }, [preview, tab.line, text]);
-
   const hlStart = tab.line;
   const hlEnd = tab.endLine ?? tab.line;
   const isPdf = data?.mime === "application/pdf" || isPdfExt;
@@ -1241,6 +1321,49 @@ export function FileViewer({
   const isSpreadsheet = data?.kind === "spreadsheet" || isXlsxExt || isXlsExt || isOdsExt;
   const isRichDoc = data?.kind === "document" || isDocxExt || isDocExt || isOdtExt || isRtfExt;
   const isPresentation = data?.kind === "presentation" || isPptxExt;
+  const isRichDocPreview = Boolean(
+    isRichDoc && (preview || !data?.text) && (parsedDoc || (isRtfExt && rtfDocData) || data?.previewHtml),
+  );
+
+  const shownText = preview && prettyJson !== null ? prettyJson : text;
+  const computeSourceView = shouldComputeSourceView({
+    preview,
+    isHtml,
+    isMd,
+    isSvg,
+    isTextTable,
+    isRichDocPreview,
+  });
+  const codeLines = useMemo(
+    () => (computeSourceView && shownText ? shownText.split("\n") : []),
+    [computeSourceView, shownText],
+  );
+  const codeLang = useMemo(
+    () => detectCodeLanguage(data?.language, tab.path || tab.title),
+    [data?.language, tab.path, tab.title],
+  );
+  const useRichCodeLines = shouldUseRichCodeLines({
+    textLength: shownText.length,
+    lineCount: codeLines.length,
+    hasLineHighlight: hlStart !== undefined,
+  });
+  const renderRichCodeLines = useRichCodeLines && (hlStart !== undefined || codeLang !== "plain");
+  const tokenizedCodeLines = useMemo(
+    () =>
+      computeSourceView && renderRichCodeLines && codeLines.length > 0
+        ? tokenizeCodeLines(codeLines, codeLang)
+        : [],
+    [codeLang, codeLines, computeSourceView, renderRichCodeLines],
+  );
+  const lines = useMemo(
+    () => (computeSourceView && !renderRichCodeLines ? codeLines.map((_, i) => i + 1).join("\n") : ""),
+    [codeLines, computeSourceView, renderRichCodeLines],
+  );
+
+  useLayoutEffect(() => {
+    if (!tab.line || preview || !text) return;
+    targetLineRef.current?.scrollIntoView({ block: "center" });
+  }, [preview, tab.line, text]);
 
   const handleDownloadRemote = () => {
     const filename = tab.title || tab.path.split("/").pop() || "download";
@@ -1268,7 +1391,7 @@ export function FileViewer({
         .catch(() => triggerUrl(p2pStreamUrl));
       return;
     }
-    if (text || data?.text !== undefined) {
+    if (textComplete && !data?.truncated && (text || data?.text !== undefined)) {
       const obj = URL.createObjectURL(new Blob([text || data?.text || ""], { type: "text/plain;charset=utf-8" }));
       triggerUrl(obj);
       setTimeout(() => URL.revokeObjectURL(obj), 10_000);
@@ -1399,8 +1522,16 @@ export function FileViewer({
     ((preview &&
       isHtml &&
       (htmlTargetKey === null || capHtmlResolvedFor === htmlTargetKey) &&
-      (remoteP2pKey === null || p2pResolvedFor === remoteP2pKey)) ||
+      (remoteP2pKey === null || p2pResolvedFor === remoteP2pKey) &&
+      Boolean(activeHtmlUrl || resolvedHtmlSrcDoc)) ||
       Boolean(blobUrl && isPdf));
+  const showTextTruncationNotice = shouldShowTextTruncationNotice({
+    isBinary: Boolean(data?.binary),
+    isHtmlPreviewWithUrl: Boolean(preview && isHtml && activeHtmlUrl),
+    cappedBySafetyCeiling: Boolean(loadWarning?.cappedBySafetyCeiling),
+    stalled: Boolean(loadWarning?.stalled),
+    partialError: Boolean(loadWarning?.partialErrorMessage),
+  });
 
   return (
     <div className="viewer">
@@ -1515,7 +1646,11 @@ export function FileViewer({
             actions={compactExternalAction}
           />
         ) : !data && !fetchedBytes && !(preview && isHtml && activeHtmlUrl) ? (
-          <div className="faint" style={{ padding: 16 }}>读取中…</div>
+          <div className="faint" style={{ padding: 16 }}>
+            {loadProgress && loadProgress.totalBytes > 0
+              ? `读取中… ${Math.round(loadProgress.loadedBytes / 1024)} / ${Math.round(loadProgress.totalBytes / 1024)} KB`
+              : "读取中…"}
+          </div>
         ) : blobUrl && isPdf ? (
           <PocketPdfViewer
             url={blobUrl}
@@ -1584,17 +1719,21 @@ export function FileViewer({
               title={tab.title}
               onError={p2pStreamUrl && activeHtmlUrl === p2pStreamUrl ? () => setStreamError(true) : undefined}
             />
-          ) : (
+          ) : resolvedHtmlSrcDoc ? (
             <iframe
               sandbox="allow-scripts"
-              srcDoc={remoteBundledHtml || text}
+              srcDoc={resolvedHtmlSrcDoc}
               className="viewer-html-frame"
               title={tab.title}
             />
+          ) : (
+            <div className="faint" style={{ padding: 16 }}>
+              {loadWarning ? "HTML 内容超过内联预览上限或未完整加载，请改用内置浏览器或下载查看。" : "读取中…"}
+            </div>
           )
         ) : preview && isTextTable && textTableData ? (
           <PocketDataGrid data={textTableData} actions={compactExternalAction} />
-        ) : hlStart !== undefined && codeLines.length <= 5000 ? (
+        ) : hlStart !== undefined && useRichCodeLines ? (
           <div className="code-lines" data-lang={codeLang}>
             {codeLines.map((lineText, idx) => {
               const ln = idx + 1;
@@ -1612,7 +1751,7 @@ export function FileViewer({
               );
             })}
           </div>
-        ) : codeLines.length <= 5000 && codeLang !== "plain" ? (
+        ) : useRichCodeLines && codeLang !== "plain" ? (
           <div className="code-lines" data-lang={codeLang}>
             {codeLines.map((lineText, idx) => {
               const ln = idx + 1;
@@ -1631,26 +1770,16 @@ export function FileViewer({
             <pre className="code-text">{shownText}</pre>
           </div>
         )}
-        {data?.truncated && !data.binary ? (
+        {showTextTruncationNotice ? (
           <div className="viewer-more">
-            <span className="faint">只显示了前 {Math.round((data.offset + data.bytes) / 1024)} KB</span>
-            <PocketButton
-              size="sm"
-              variant="soft"
-              disabled={loadingMore}
-              onClick={async () => {
-                setLoadingMore(true);
-                try {
-                  await read(data.offset + data.bytes);
-                } catch (e) {
-                  toast(fileError(e), true);
-                } finally {
-                  setLoadingMore(false);
-                }
-              }}
-            >
-              {loadingMore ? "加载中…" : "继续加载"}
-            </PocketButton>
+            <span className="faint">
+              {loadWarning?.cappedBySafetyCeiling
+                ? `文件超过 ${Math.round(FILE_FULL_LOAD_MAX_BYTES / (1024 * 1024))} MB 内联上限，已展示前 ${Math.round((data?.bytes ?? 0) / 1024)} KB`
+                : loadWarning?.partialErrorMessage
+                  ? `读取中断（${loadWarning.partialErrorMessage}），已展示前 ${Math.round((data?.bytes ?? 0) / 1024)} KB`
+                  : `读取未完整结束，已展示前 ${Math.round((data?.bytes ?? 0) / 1024)} KB`}
+            </span>
+            {compactExternalAction}
           </div>
         ) : null}
       </div>
