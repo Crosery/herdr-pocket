@@ -822,6 +822,8 @@ pub fn run() {
             cef_host::cef_tab_ui,
             cef_host::cef_tab_ui_resolve,
             cef_host::cef_tab_devtools,
+            cef_host::cef_tab_eval,
+            cef_host::cef_tab_set_zoom,
             cef_host::cef_surface_attach,
             cef_host::cef_surface_set_bounds,
             cef_host::cef_surface_set_visible,

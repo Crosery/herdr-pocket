@@ -1342,6 +1342,10 @@ export const native = {
   cefTabUi: (tabId: string, claim = false): Promise<bridge.CefTabUiState | null> => bridge.cefTabUi(tabId, claim),
   cefTabUiResolve: (tabId: string, body: bridge.CefResolvePrompt): Promise<void> => bridge.cefTabUiResolve(tabId, body),
   cefTabDevtools: (tabId: string): Promise<void> => bridge.cefTabDevtools(tabId),
+  cefTabEval: <T = unknown>(id: string, js: string): Promise<T> =>
+    inTauri() ? bridge.cefTabEval<T>(id, js) : Promise.resolve(null as T),
+  cefTabSetZoom: (id: string, factor: number): Promise<void> =>
+    inTauri() ? bridge.cefTabSetZoom(id, factor) : noop(),
   onCefDialog: (cb: (ev: { tabId: string; prompt: bridge.CefJsDialogPrompt | null }) => void): (() => void) =>
     bridge.onCefDialog(cb),
   onCefDownloads: (cb: (ev: { tabId: string; downloads: bridge.CefDownload[] }) => void): (() => void) =>

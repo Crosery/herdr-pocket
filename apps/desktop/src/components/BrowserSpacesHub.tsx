@@ -20,6 +20,8 @@ import {
   useBrowserSpaces,
   type BrowserSpace,
 } from "../lib/browserSpaces";
+import { trackBrowserThumbQuality } from "../lib/browserDiagTelemetry";
+import { analyzePreviewPixels, isValidPreviewDimensions } from "../lib/browserPreviewGuard";
 import { normalizeBrowserAddress } from "../lib/browserUx";
 import {
   autoCookieSync,
@@ -319,19 +321,16 @@ function inferSourceTag(entry: HubSpaceEntry): { label: string; title: string; i
   };
 }
 
-const SpacePreviewCard = memo(function SpacePreviewCard({
-  entry,
-  closing,
-  onOpen,
-  onSplitOpen,
-  onCloseSpace,
-}: {
+interface SpacePreviewCardProps {
   entry: HubSpaceEntry;
   closing: boolean;
   onOpen: (entry: HubSpaceEntry) => void;
   onSplitOpen: (entry: HubSpaceEntry) => void;
   onCloseSpace: (entry: HubSpaceEntry) => void;
-}) {
+}
+
+const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardProps) {
+  const { entry, closing, onOpen, onSplitOpen, onCloseSpace } = props;
   const { space } = entry;
   const portalId = space.portalId || `ptl-aib-${space.id}`;
   // Subscribe only to this card's own screencast frame so live frames never re-render the Hub or sibling cards.
@@ -348,6 +347,53 @@ const SpacePreviewCard = memo(function SpacePreviewCard({
   useEffect(() => {
     setImgFailed(false);
   }, [liveFrameSrc, space.previewDataUrl]);
+
+  const handlePreviewImageLoad = useCallback(
+    (e: React.SyntheticEvent<HTMLImageElement>) => {
+      const img = e.currentTarget;
+      const nw = img.naturalWidth || img.width || 0;
+      const nh = img.naturalHeight || img.height || 0;
+      if (nw > 0 && nh > 0 && !isValidPreviewDimensions(nw, nh)) {
+        trackBrowserThumbQuality({
+          spaceId: space.id,
+          width: nw,
+          height: nh,
+          maxChannelStd: 0,
+          dominantRatio: 1,
+          accepted: false,
+          reason: "invalid_dimensions",
+        });
+        setImgFailed(true);
+        return;
+      }
+      if (typeof document === "undefined") return;
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = 32;
+        canvas.height = 20;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        ctx.drawImage(img, 0, 0, 32, 20);
+        const { data } = ctx.getImageData(0, 0, 32, 20);
+        const quality = analyzePreviewPixels(data, 32, 20);
+        trackBrowserThumbQuality({
+          spaceId: space.id,
+          width: nw || 32,
+          height: nh || 20,
+          maxChannelStd: quality.maxChannelStd,
+          dominantRatio: quality.dominantRatio,
+          accepted: quality.valid,
+          ...(quality.reason ? { reason: quality.reason } : {}),
+        });
+        if (!quality.valid) {
+          setImgFailed(true);
+        }
+      } catch {
+        // Ignore cross-origin / unavailable canvas contexts.
+      }
+    },
+    [space.id],
+  );
 
   const isHandoff = space.ownership === "agentHandoff";
   const isWorking = space.ownership === "agentWorking";
@@ -381,6 +427,7 @@ const SpacePreviewCard = memo(function SpacePreviewCard({
                 src={imgSrc}
                 alt={space.name}
                 draggable={false}
+                onLoad={handlePreviewImageLoad}
                 onError={() => setImgFailed(true)}
               />
             ) : (
@@ -879,6 +926,18 @@ export function BrowserSpacesHub({
         inheritCookieSourceId !== "chrome"
           ? importableCookieSources.find((s) => s.id === inheritCookieSourceId) ?? null
           : null;
+      // Ensure installed standalone CEF 158 is running before hostd opens a local AI space,
+      // so new local spaces attach to native CEF instead of stranding on headless CDP.
+      if (createTargetIsStrictLocalHost && native.cefSupported()) {
+        try {
+          const cefSt = await native.cefEngineStatus();
+          if (cefSt?.installed && !cefSt.running) {
+            await native.cefEngineStart();
+          }
+        } catch {
+          // Non-fatal: fall back to hostd headless Chromium if CEF fails to start.
+        }
+      }
       // When syncing local browser cookies into a fresh local space, open at about:blank first,
       // hydrate full ["*"] cookies strictly over local loopback from Rust, then navigate.
       const initialOpenUrl = shouldInherit && url !== "about:blank" ? "about:blank" : url;

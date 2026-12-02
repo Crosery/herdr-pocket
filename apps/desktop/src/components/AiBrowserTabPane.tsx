@@ -15,6 +15,7 @@ import {
   Crosshair,
   Download,
   ExternalLink,
+  FileText,
   Gauge,
   Globe,
   Hand,
@@ -56,6 +57,7 @@ import {
   getPageAnnotations,
   isPageAnnotationLimitReached,
   removeDeliveredAnnotations,
+  resolveTargetViewportRect,
   sanitizeAnnotationUrl,
   sanitizeElementGrabPayload,
   transitionGrabMode,
@@ -92,10 +94,17 @@ import {
   type SiteColorScheme,
 } from "../lib/browserUx";
 import {
+  buildClearFindScript,
   buildColorSchemeScript,
   buildGuestPinsFromAnnotations,
   buildGuestPinsSyncScript,
 } from "../lib/browserEngineAdapter";
+import {
+  formatScenarioReproReport,
+  trackBrowserCursorState,
+  trackBrowserStageGeometry,
+  trackBrowserToolAction,
+} from "../lib/browserDiagTelemetry";
 import { createUserBrowserSpace } from "../lib/browserSpaces";
 import { autoCookieSync, isBlankEphemeralSpace } from "../lib/autoCookieSync";
 import { useLocalHostDeviceId } from "../lib/fonts";
@@ -107,11 +116,17 @@ import {
   type CefTabSummary,
 } from "../lib/native";
 import {
-  computeContainedRect,
   portalStore,
   subscribeHostPortals,
   subscribePortalFrames,
 } from "../lib/portalClient";
+import {
+  computePortalFrameRect,
+  guestPointToStagePoint,
+  guestRectToStageRect,
+  stagePointToGuestPoint,
+  type StageFrameMetrics,
+} from "../lib/portalStageCoords";
 import { ensureDirectLinkNow, rpcCall } from "../lib/relay";
 import { liveStore } from "../lib/store";
 import { openBrowserHub, openNativeBrowserSpaceTab } from "../shell/shellStore";
@@ -291,6 +306,71 @@ function triggerPngDownload(dataUrl: string): void {
   document.body.removeChild(link);
 }
 
+function computeCenteredCefBounds(
+  rect: { x: number; y: number; width: number; height: number },
+  preset: { width: number; height: number } | null,
+): { x: number; y: number; width: number; height: number } {
+  if (!preset) return rect;
+  const w = Math.max(120, Math.min(Math.round(rect.width), preset.width));
+  const h = Math.max(120, Math.min(Math.round(rect.height), preset.height));
+  const x = Math.round(rect.x + Math.max(0, (rect.width - w) / 2));
+  const y = Math.round(rect.y + Math.max(0, (rect.height - h) / 2));
+  return { x, y, width: w, height: h };
+}
+
+async function cropElementPngDataUrl(
+  baseDataUrl: string,
+  rectViewport: { x: number; y: number; width: number; height: number } | null | undefined,
+  viewportWidth: number,
+  viewportHeight: number,
+): Promise<string> {
+  if (
+    !rectViewport ||
+    rectViewport.width < 2 ||
+    rectViewport.height < 2 ||
+    typeof document === "undefined" ||
+    typeof Image === "undefined"
+  ) {
+    return baseDataUrl;
+  }
+  const canvas = document.createElement("canvas");
+  if (!canvas || typeof canvas.getContext !== "function") return baseDataUrl;
+  return new Promise<string>((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const iw = img.naturalWidth || img.width;
+        const ih = img.naturalHeight || img.height;
+        if (iw < 4 || ih < 4) {
+          resolve(baseDataUrl);
+          return;
+        }
+        const scaleX = viewportWidth > 0 ? iw / viewportWidth : 1;
+        const scaleY = viewportHeight > 0 ? ih / viewportHeight : 1;
+        const pad = 8;
+        const sx = Math.max(0, Math.floor((rectViewport.x - pad) * scaleX));
+        const sy = Math.max(0, Math.floor((rectViewport.y - pad) * scaleY));
+        const sw = Math.min(iw - sx, Math.max(4, Math.ceil((rectViewport.width + pad * 2) * scaleX)));
+        const sh = Math.min(ih - sy, Math.max(4, Math.ceil((rectViewport.height + pad * 2) * scaleY)));
+        canvas.width = sw;
+        canvas.height = sh;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(baseDataUrl);
+          return;
+        }
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+        const cropped = canvas.toDataURL("image/png");
+        resolve(cropped.startsWith("data:image/png;base64,") ? cropped : baseDataUrl);
+      } catch {
+        resolve(baseDataUrl);
+      }
+    };
+    img.onerror = () => resolve(baseDataUrl);
+    img.src = baseDataUrl;
+  });
+}
+
 function buildElementProbeScript(px: number, py: number): string {
   return `(() => {
     const el = document.elementFromPoint(${Math.round(px)}, ${Math.round(py)});
@@ -451,6 +531,7 @@ export function AiBrowserTabPane({
   spaceId,
   portalId,
   title,
+  active = true,
   onSplitBeside,
   onClosedSpace,
   onSendToAgent,
@@ -463,6 +544,8 @@ export function AiBrowserTabPane({
   spaceId: string;
   portalId?: string;
   title: string;
+  /** Whether this pane's tab is currently visible & active (gates native CEF NSView occlusion). */
+  active?: boolean;
   onSplitBeside?: () => void;
   onClosedSpace?: () => void;
   /** Optional callback delivering formatted annotation Markdown or markup directly to the paired agent composer. */
@@ -496,11 +579,19 @@ export function AiBrowserTabPane({
   const [cefTab, setCefTab] = useState<CefTabSummary | null>(null);
   const [cefSurfaceAttached, setCefSurfaceAttached] = useState(false);
   const [cefInstalling, setCefInstalling] = useState(false);
+  const [cefBackdropSrc, setCefBackdropSrc] = useState<string | null>(null);
+  const cefBackdropBusyRef = useRef(false);
   const [docHidden, setDocHidden] = useState(() => (typeof document !== "undefined" ? document.hidden : false));
   const cefTabIdRef = useRef<string | null>(null);
   cefTabIdRef.current = cefTab?.tabId ?? null;
   const cefTabRef = useRef<CefTabSummary | null>(null);
   cefTabRef.current = cefTab;
+  const lastCefGeomDiagRef = useRef("");
+  const lastAibCursorDiagRef = useRef("");
+  const [navSeq, setNavSeq] = useState(0);
+  const [remoteCursorStyle, setRemoteCursorStyle] = useState<string>("default");
+  const lastCursorProbeAtRef = useRef(0);
+  const cursorProbeInFlightRef = useRef(false);
   // A page dialog (alert/confirm/prompt/leave page) waiting for the person, and the tab's downloads.
   const [cefDialog, setCefDialog] = useState<CefJsDialogPrompt | null>(null);
   const [cefDialogText, setCefDialogText] = useState("");
@@ -611,6 +702,9 @@ export function AiBrowserTabPane({
   // Element Grab & DOM Design-Feedback Annotations state
   const [annotationStore, setAnnotationStore] = useState(createAnnotationStoreState);
   const [grabState, setGrabState] = useState<GrabModeState>(createGrabModeState);
+  const [hoveredPayload, setHoveredPayload] = useState<ElementGrabPayload | null>(null);
+  const hoverProbeSeqRef = useRef(0);
+  const lastHoverProbeAtRef = useRef(0);
   const [editingAnnotationId, setEditingAnnotationId] = useState<string | null>(null);
   const [overlayViewport, setOverlayViewport] = useState<OverlayViewportState>({
     scrollX: 0,
@@ -763,10 +857,10 @@ export function AiBrowserTabPane({
   const cefReady = Boolean(isLocalHost && native.cefSupported() && cefStatus?.installed && cefStatus?.running);
   const cefNativeActive = Boolean(cefReady && cefStatus?.nativeSurfaceSupported && cefTab && !cefTab.windowed);
 
-  // Follow the CEF tab hostd shares with the agent: it can appear after this pane mounted, and the agent can
-  // switch the space to another page. Only the shown tab keeps a native surface.
+  // Follow the CEF tab hostd shares with the agent (or a locally created CEF tab): it can appear after this pane
+  // mounted, and the agent can switch the space to another page. Only the shown tab keeps a native surface.
   useEffect(() => {
-    if (!cefReady || !portalItem) return;
+    if (!cefReady) return;
     let alive = true;
     void native
       .cefTabList()
@@ -788,23 +882,37 @@ export function AiBrowserTabPane({
   hasLiveSessionRef.current = hasLiveSession;
 
   // Subscribe live CDP frames — skipped when local native CEF 158 SHM surface is presenting directly.
-  // Local loopback uses 45fps for near-native smoothness; remote P2P uses 24fps; remote relay caps at 10fps.
+  // Local loopback allows full QHD/Retina width (>= 1920) at 45fps; remote P2P uses 24fps; remote relay caps at 10fps.
   useEffect(() => {
     if (cefTab) return;
     if (!portalItem && !space?.pages.length) return;
     const opts = isLocalHost
-      ? { fps: 45, maxWidth: 1440, quality: 75, showCursor: true }
+      ? { fps: 45, maxWidth: 2560, quality: 82, showCursor: true }
       : isDirectLink
-        ? { fps: 24, maxWidth: 1600, quality: 68, showCursor: true }
-        : { fps: 10, maxWidth: 1280, quality: 55, showCursor: true };
+        ? { fps: 24, maxWidth: 1920, quality: 72, showCursor: true }
+        : { fps: 10, maxWidth: 1280, quality: 58, showCursor: true };
     return subscribePortalFrames(hostId, resolvedPortalId, opts);
   }, [cefTab, hostId, isDirectLink, isLocalHost, portalItem?.id, resolvedPortalId, space?.pages.length]);
 
   const syncViewportToHost = useCallback(
     (vp: { width: number; height: number; dpr: number }) => {
-      const clamped = isDirectLink || isLocalHost
-        ? { width: Math.min(1600, vp.width), height: Math.min(1100, vp.height), dpr: Math.min(1.5, vp.dpr || 1) }
-        : { width: Math.min(1280, vp.width), height: Math.min(900, vp.height), dpr: 1 };
+      const clamped = isLocalHost
+        ? {
+            width: Math.max(320, Math.min(3840, Math.round(vp.width))),
+            height: Math.max(240, Math.min(2160, Math.round(vp.height))),
+            dpr: Math.min(2, Math.max(1, vp.dpr || 1)),
+          }
+        : isDirectLink
+          ? {
+              width: Math.max(320, Math.min(2560, Math.round(vp.width))),
+              height: Math.max(240, Math.min(1600, Math.round(vp.height))),
+              dpr: Math.min(1.5, Math.max(1, vp.dpr || 1)),
+            }
+          : {
+              width: Math.max(320, Math.min(1280, Math.round(vp.width))),
+              height: Math.max(240, Math.min(900, Math.round(vp.height))),
+              dpr: 1,
+            };
       lastViewportRef.current = clamped;
       if (!hasLiveSessionRef.current) return;
       if (Date.now() < viewportBackoffUntilRef.current) return;
@@ -960,6 +1068,9 @@ export function AiBrowserTabPane({
         } else if (res && !res.ok) {
           toast(res.note || "浏览器操作未成功", true);
         }
+        if (res?.ok && (params.op === "reload" || params.op === "back" || params.op === "forward" || params.op === "navigate" || params.op === "open")) {
+          setNavSeq((n) => n + 1);
+        }
         await refreshStatus();
         return res;
       } catch (err) {
@@ -1022,22 +1133,38 @@ export function AiBrowserTabPane({
   }, [historyState.entries, space?.pages, urlDraft, urlFocused]);
   const urlSuggestionsOpen = urlFocused && omniboxSuggestions.length > 0;
 
-  // Keep native CEF NSView strictly hidden only when a blocking modal/popover/card covers the stage
-  // (never blank the live CEF page merely because grab mode is armed or annotations exist).
+  const captureCefFrozenBackdrop = useCallback(async () => {
+    const currentCef = cefTabRef.current;
+    if (!currentCef || !native.cefSupported() || cefBackdropBusyRef.current) return;
+    cefBackdropBusyRef.current = true;
+    try {
+      const png = await native.cefTabFramePng(currentCef.tabId);
+      const normalized = normalizeImageDataUrl(png, "image/png");
+      if (normalized) setCefBackdropSrc(normalized);
+    } catch {
+      // ignore transient capture errors
+    } finally {
+      cefBackdropBusyRef.current = false;
+    }
+  }, []);
+
+  // Keep native CEF NSView hidden when a blocking modal/popover/card or armed element-pick shield
+  // covers the stage (backed by a frozen PNG frame from cefTabFramePng so hiding never flashes blank).
   const annotationBlockingOverlay = Boolean(
-    grabState.pendingAnnotation ||
+    grabState.status === "armed" ||
+      grabState.pendingAnnotation ||
       editingAnnotationId ||
       grabState.contextMenuOpen ||
       (grabState.status === "confirming" && grabState.intent === "copy" && grabState.selectedPayload),
   );
   const cefSurfaceVisible = Boolean(
-    cefNativeActive &&
+    active &&
+      cefNativeActive &&
       cefSurfaceAttached &&
       !cefDialogOpen &&
       overlays === 0 &&
       !morePos &&
       !historyPos &&
-      !findState.open &&
       !urlSuggestionsOpen &&
       !effectiveMarkupActive &&
       !hasCustomMarkupSlot &&
@@ -1049,19 +1176,44 @@ export function AiBrowserTabPane({
       stageRect.width >= 20 &&
       stageRect.height >= 20,
   );
+  const showCefFrozenBackdrop = Boolean(
+    active && cefNativeActive && cefSurfaceAttached && !cefSurfaceVisible && !docHidden && cefBackdropSrc,
+  );
 
+  const prevCefSurfaceVisibleRef = useRef(cefSurfaceVisible);
   useEffect(() => {
+    const wasVisible = prevCefSurfaceVisibleRef.current;
+    prevCefSurfaceVisibleRef.current = cefSurfaceVisible;
     if (!cefTab || !cefSurfaceAttached) return;
+    if (!cefSurfaceVisible && (wasVisible || !cefBackdropSrc) && active && !docHidden) {
+      void captureCefFrozenBackdrop();
+    }
     void native.cefSurfaceSetVisible(cefTab.tabId, cefSurfaceVisible);
-  }, [cefSurfaceAttached, cefSurfaceVisible, cefTab?.tabId]);
+  }, [active, captureCefFrozenBackdrop, cefBackdropSrc, cefSurfaceAttached, cefSurfaceVisible, cefTab?.tabId, docHidden]);
 
-  // Sync NSView frame immediately and debounce CEF off-screen browser resize (respecting active viewport preset).
+  // Sync NSView frame immediately (centering active viewport presets) and debounce CEF off-screen resize.
   useEffect(() => {
     if (!cefTab || !cefSurfaceVisible || !stageRect) return;
-    void native.cefSurfaceSetBounds(cefTab.tabId, stageRect);
-    const w = activeViewportPreset ? activeViewportPreset.width : Math.max(240, Math.round(stageRect.width));
-    const h = activeViewportPreset ? activeViewportPreset.height : Math.max(180, Math.round(stageRect.height));
+    const targetBounds = computeCenteredCefBounds(stageRect, activeViewportPreset);
+    void native.cefSurfaceSetBounds(cefTab.tabId, targetBounds);
+    const w = activeViewportPreset ? activeViewportPreset.width : Math.max(240, Math.round(targetBounds.width));
+    const h = activeViewportPreset ? activeViewportPreset.height : Math.max(180, Math.round(targetBounds.height));
     const dpr = typeof window !== "undefined" ? Math.max(1, window.devicePixelRatio || 2) : 2;
+    const geomKey = `${Math.round(stageRect.width)}x${Math.round(stageRect.height)}:${targetBounds.width}x${targetBounds.height}:${w}x${h}:${zoom.toFixed(2)}`;
+    if (lastCefGeomDiagRef.current !== geomKey) {
+      lastCefGeomDiagRef.current = geomKey;
+      trackBrowserStageGeometry({
+        engine: "cef",
+        stageWidth: Math.round(stageRect.width),
+        stageHeight: Math.round(stageRect.height),
+        frameWidth: targetBounds.width,
+        frameHeight: targetBounds.height,
+        viewportWidth: w,
+        viewportHeight: h,
+        dpr,
+        zoom,
+      });
+    }
     const t = setTimeout(() => {
       void native
         .cefTabResize(cefTab.tabId, w, h, dpr)
@@ -1077,7 +1229,14 @@ export function AiBrowserTabPane({
     stageRect?.y,
     stageRect?.width,
     stageRect?.height,
+    zoom,
   ]);
+
+  // Apply zoom factor directly to standalone CEF tabs via native.cefTabSetZoom.
+  useEffect(() => {
+    if (!cefTab || !native.cefSupported()) return;
+    void native.cefTabSetZoom(cefTab.tabId, zoom);
+  }, [cefTab?.tabId, zoom]);
 
   // Lightweight loopback status sync while CEF tab is active (keeps URL, title, back/forward fresh).
   useEffect(() => {
@@ -1212,6 +1371,7 @@ export function AiBrowserTabPane({
       try {
         const next = await native.cefTabNavigate(cefTab.tabId, op);
         setCefTab(next);
+        setNavSeq((n) => n + 1);
       } catch (err) {
         toast((err as Error)?.message || "浏览器操作失败", true);
       } finally {
@@ -1282,23 +1442,47 @@ export function AiBrowserTabPane({
     recordSharedBrowserHistory({ url: currentUrl, title: pageTitle });
   }, [activePage?.title, cefTab?.title, currentUrl, portalItem?.title, stageBox.width]);
 
-  // Apply viewport preset dimensions to remote CDP stage when preset changes
+  // Apply viewport preset dimensions to remote CDP stage, and restore live stageBox when reset to "default".
+  const hadViewportPresetRef = useRef(false);
   useEffect(() => {
-    if (!activeViewportPreset) return;
-    syncViewportToHost({
-      width: activeViewportPreset.width,
-      height: activeViewportPreset.height,
-      dpr: activeViewportPreset.mobile ? 2 : 1,
-    });
-  }, [activeViewportPreset, syncViewportToHost]);
+    if (activeViewportPreset) {
+      hadViewportPresetRef.current = true;
+      syncViewportToHost({
+        width: activeViewportPreset.width,
+        height: activeViewportPreset.height,
+        dpr: activeViewportPreset.mobile ? 2 : 1,
+      });
+      trackBrowserToolAction({
+        engine: cefTab ? "cef" : "cdp",
+        tool: "viewport",
+        phase: "ok",
+        detail: `${activeViewportPreset.width}x${activeViewportPreset.height}`,
+      });
+      return;
+    }
+    if (hadViewportPresetRef.current) {
+      hadViewportPresetRef.current = false;
+      const dpr = typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1;
+      syncViewportToHost({
+        width: Math.max(320, Math.round(stageBox.width)),
+        height: Math.max(240, Math.round(stageBox.height)),
+        dpr,
+      });
+      trackBrowserToolAction({
+        engine: cefTab ? "cef" : "cdp",
+        tool: "viewport",
+        phase: "ok",
+        detail: "default",
+      });
+    }
+  }, [activeViewportPreset, cefTab, stageBox.height, stageBox.width, syncViewportToHost]);
 
   const evalActiveGuest = useCallback(
     async <T = unknown,>(expression: string): Promise<T | null> => {
       const currentCef = cefTabRef.current;
-      const cefEval = (native as unknown as { cefTabEval?: <R = unknown>(id: string, js: string) => Promise<R> }).cefTabEval;
-      if (currentCef && typeof cefEval === "function") {
+      if (currentCef && native.cefSupported()) {
         try {
-          return await cefEval<T>(currentCef.tabId, expression);
+          return await native.cefTabEval<T>(currentCef.tabId, expression);
         } catch {
           // fall through to hostd browser.act eval when available
         }
@@ -1324,400 +1508,6 @@ export function AiBrowserTabPane({
     },
     [activePage?.label, hasLiveSession, hostId, spaceId],
   );
-
-  // Apply per-site prefers-color-scheme override over CDP and CEF when site origin or scheme changes
-  useEffect(() => {
-    if (!currentOrigin || !hasLiveSession) return;
-    const features =
-      activeSiteColorScheme === "match"
-        ? []
-        : [{ name: "prefers-color-scheme", value: activeSiteColorScheme }];
-    if (!cefTab) {
-      void rpcCall(
-        hostId,
-        "browser.act",
-        {
-          spaceId,
-          actor: "user",
-          op: "cdp",
-          page: activePage?.label ?? "p1",
-          cdpMethod: "Emulation.setEmulatedMedia",
-          cdpParams: { features },
-        },
-        4_000,
-      ).catch(() => {});
-    }
-    void evalActiveGuest(buildColorSchemeScript(activeSiteColorScheme));
-  }, [activePage?.label, activeSiteColorScheme, cefTab, currentOrigin, evalActiveGuest, hasLiveSession, hostId, spaceId]);
-
-  // Keep annotation marker bridge payload actively synced to guest page pins (both CDP and CEF)
-  const annotationBridgePayload = useMemo(
-    () =>
-      buildAnnotationMarkerBridgePayload({
-        annotations: pageAnnotations,
-        currentDocumentUrl: currentUrl || null,
-        pendingPayload: grabState.pendingAnnotation,
-        surfaceActive: hasLiveSession && !docHidden,
-        token: annotationBridgeTokenRef.current,
-      }),
-    [currentUrl, docHidden, grabState.pendingAnnotation, hasLiveSession, pageAnnotations],
-  );
-
-  useEffect(() => {
-    if (!hasLiveSession) return;
-    const guestPins = buildGuestPinsFromAnnotations(
-      pageAnnotations,
-      currentUrl || null,
-      editingAnnotationId,
-    );
-    if (!annotationBridgePayload.enabled && guestPins.length === 0) return;
-    void evalActiveGuest(buildGuestPinsSyncScript(guestPins, annotationBridgePayload.token));
-  }, [
-    annotationBridgePayload.enabled,
-    annotationBridgePayload.token,
-    currentUrl,
-    editingAnnotationId,
-    evalActiveGuest,
-    hasLiveSession,
-    pageAnnotations,
-  ]);
-
-  const navigateToUrl = useCallback(
-    async (rawInput: string, attempt = 0) => {
-      const normalized = normalizeBrowserAddress(rawInput, "bing");
-      if (!normalized) return;
-      const target = normalized.url;
-      setUrlFocused(false);
-      setUrlDraft(target);
-      setLoadFailure(null);
-
-      if (cefReady && cefStatus?.nativeSurfaceSupported && (cefTab || (!isAiAssociated && !portalItem))) {
-        try {
-          await openOrNavigateCef(target);
-        } catch (err) {
-          const msg = (err as Error)?.message || "";
-          setLoadFailure({
-            info: classifyBrowserLoadFailure({ errorDescription: msg, url: target }),
-            url: target,
-            attempt,
-          });
-        }
-        return;
-      }
-
-      const hasPages = Boolean(space?.pages.length);
-      const res = await runAct("navigate", {
-        op: hasPages ? "navigate" : "open",
-        url: target,
-        page: activePage?.label ?? "p1",
-      });
-      if (res && !res.ok && res.note) {
-        setLoadFailure({
-          info: classifyBrowserLoadFailure({ errorDescription: res.note, url: target }),
-          url: target,
-          attempt,
-        });
-      }
-    },
-    [
-      activePage?.label,
-      cefReady,
-      cefStatus?.nativeSurfaceSupported,
-      cefTab,
-      isAiAssociated,
-      openOrNavigateCef,
-      portalItem,
-      runAct,
-      space?.pages.length,
-    ],
-  );
-
-  // Automatic exponential backoff retry for auto-retryable load failures (e.g. local dev server starting)
-  useEffect(() => {
-    if (!loadFailure || !loadFailure.info.autoRetryable || loadFailure.attempt >= 5) return;
-    const delayMs = nextLoadRetryDelayMs(loadFailure.attempt);
-    const timer = window.setTimeout(() => {
-      void navigateToUrl(loadFailure.url, loadFailure.attempt + 1);
-    }, delayMs);
-    return () => window.clearTimeout(timer);
-  }, [loadFailure, navigateToUrl]);
-
-  const handleNavigateSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    await navigateToUrl(urlDraft);
-  };
-
-  // Zoom controls using browserUx zoom ladder
-  const applyZoomDirection = useCallback((direction: "in" | "out" | "reset") => {
-    setZoom((prev) => stepZoomFactor(prev, direction));
-    if (direction === "reset") {
-      setPan({ x: 0, y: 0 });
-    }
-  }, []);
-
-  // Per-site color scheme setter
-  const handleSiteColorSchemeChange = useCallback(
-    (scheme: SiteColorScheme) => {
-      if (!currentOrigin) return;
-      setSiteColorSchemes((prev) => {
-        const next = setSiteColorScheme(prev, currentOrigin, scheme);
-        saveSiteColorSchemes(next);
-        return next;
-      });
-    },
-    [currentOrigin],
-  );
-
-  // History popover toggle
-  const toggleHistoryPopover = useCallback(() => {
-    if (historyPos) {
-      setHistoryPos(null);
-      return;
-    }
-    setMorePos(null);
-    const btn = historyBtnRef.current ?? moreBtnRef.current;
-    const r = btn?.getBoundingClientRect();
-    const popW = 360;
-    const left = r
-      ? Math.max(10, Math.min(window.innerWidth - popW - 10, r.right - popW))
-      : Math.max(10, window.innerWidth - popW - 14);
-    const top = r ? Math.min(window.innerHeight - 480, r.bottom + 6) : 52;
-    setHistoryPos({ left, top });
-  }, [historyPos]);
-
-  // Find in page execution (supports both CDP and CEF tabs via live guest evaluation)
-  const runFindInPage = useCallback(
-    async (query: string, stepOffset: number) => {
-      const trimmed = query.trim();
-      if (!trimmed) return;
-      const reqId = ++findRequestSeqRef.current;
-      const gen = findState.guestGeneration;
-      setFindState((prev) => commitDebouncedFindQuery(prev, reqId));
-
-      if (!hasLiveSession) {
-        setFindState((prev) =>
-          applyFindInPageResult(prev, {
-            requestId: reqId,
-            activeMatch: 0,
-            totalMatches: 0,
-            guestGeneration: gen,
-          }),
-        );
-        return;
-      }
-
-      try {
-        const val = await evalActiveGuest<{ activeMatch?: number; totalMatches?: number }>(
-          buildFindScript(trimmed, stepOffset),
-        );
-        setFindState((prev) =>
-          applyFindInPageResult(prev, {
-            requestId: reqId,
-            activeMatch: typeof val?.activeMatch === "number" ? val.activeMatch : 0,
-            totalMatches: typeof val?.totalMatches === "number" ? val.totalMatches : 0,
-            guestGeneration: gen,
-          }),
-        );
-      } catch {
-        setFindState((prev) =>
-          applyFindInPageResult(prev, {
-            requestId: reqId,
-            activeMatch: 0,
-            totalMatches: 0,
-            guestGeneration: gen,
-          }),
-        );
-      }
-    },
-    [evalActiveGuest, findState.guestGeneration, hasLiveSession],
-  );
-
-  // Element Grab & Annotation handlers
-  const handleCopyGrabContext = useCallback(
-    (payload: ElementGrabPayload) => {
-      const text = formatGrabContext(payload);
-      void copyToClipboard(text);
-      toast("已复制元素上下文");
-    },
-    [toast],
-  );
-
-  const handleCopyGrabScreenshot = useCallback(
-    (payload: ElementGrabPayload) => {
-      if (payload.screenshot?.dataUrl) {
-        void copyToClipboard(payload.screenshot.dataUrl);
-        toast("已复制元素截图数据");
-      } else {
-        void copyToClipboard(formatGrabContext(payload));
-        toast("当前模式无独立元素截图，已复制元素上下文");
-      }
-    },
-    [toast],
-  );
-
-  const handleToggleGrabIntent = useCallback(
-    (intent: "copy" | "annotate") => {
-      setGrabState((prev) => {
-        const tr = transitionGrabMode(prev, { type: "toggle", intent });
-        return tr.state;
-      });
-    },
-    [],
-  );
-
-  const handlePickAtPoint = useCallback(
-    async ({ x, y, viaContextMenu }: { x: number; y: number; viaContextMenu: boolean }) => {
-      const vw = Math.max(1, stageBox.width);
-      const vh = Math.max(1, stageBox.height);
-      const safeUrl = sanitizeAnnotationUrl(currentUrl || "about:blank") || "about:blank";
-      let probed: ElementGrabPayload | null = null;
-
-      if (hasLiveSession) {
-        try {
-          const rawVal = await evalActiveGuest<unknown>(buildElementProbeScript(x, y));
-          if (rawVal) {
-            probed = sanitizeElementGrabPayload(rawVal);
-          }
-        } catch {
-          // fall back to coordinate payload below
-        }
-      }
-
-      const payload =
-        probed ??
-        sanitizeElementGrabPayload({
-          page: {
-            sanitizedUrl: safeUrl,
-            title: cefTab?.title || activePage?.title || title || "Browser",
-            viewportWidth: vw,
-            viewportHeight: vh,
-            scrollX: overlayViewport.scrollX,
-            scrollY: overlayViewport.scrollY,
-            capturedAt: new Date().toISOString(),
-          },
-          target: {
-            tagName: "element",
-            selector: `point(${x}, ${y})`,
-            elementPath: `viewport > point(${x}, ${y})`,
-            fullPath: `viewport > point(${x}, ${y})`,
-            cssClasses: "",
-            textSnippet: "",
-            selectedText: "",
-            htmlSnippet: "",
-            sourceFile: "",
-            reactComponents: "",
-            nearbyElements: [],
-            isFixed: false,
-            attributes: {},
-            accessibility: { role: "", accessibleName: "" },
-            rectViewport: { x: Math.max(0, x - 24), y: Math.max(0, y - 16), width: 48, height: 32 },
-            rectPage: {
-              x: Math.max(0, x - 24) + overlayViewport.scrollX,
-              y: Math.max(0, y - 16) + overlayViewport.scrollY,
-              width: 48,
-              height: 32,
-            },
-            computedStyles: {},
-          },
-          nearbyText: [],
-          ancestorPath: [],
-          screenshot: null,
-        });
-
-      if (!payload) return;
-
-      setGrabState((prev) => {
-        const tr = transitionGrabMode(prev, { type: "picked", payload, viaContextMenu });
-        if (tr.effect === "copy-context" && tr.effectPayload) {
-          handleCopyGrabContext(tr.effectPayload);
-        }
-        return tr.state;
-      });
-    },
-    [
-      activePage?.label,
-      activePage?.title,
-      cefTab,
-      currentUrl,
-      handleCopyGrabContext,
-      hasLiveSession,
-      hostId,
-      overlayViewport.scrollX,
-      overlayViewport.scrollY,
-      spaceId,
-      stageBox.height,
-      stageBox.width,
-      title,
-    ],
-  );
-
-  const handleAddAnnotation = useCallback(
-    (input: {
-      comment: string;
-      intent: AnnotationIntent;
-      payload: ElementGrabPayload;
-      imagePaths?: string[];
-    }) => {
-      const id = `ann-${Date.now()}-${++annotationIdSeqRef.current}`;
-      const res = addPageAnnotation(annotationStore, {
-        id,
-        browserPageId: activeBrowserPageId,
-        comment: input.comment,
-        intent: input.intent,
-        createdAt: new Date().toISOString(),
-        payload: input.payload,
-        imagePaths: input.imagePaths,
-      });
-      if (res.ok) {
-        setAnnotationStore(res.state);
-        setGrabState((prev) => transitionGrabMode(prev, { type: "commit-annotation" }).state);
-        toast("已添加页面批注");
-      }
-      return { ok: res.ok, reason: res.reason };
-    },
-    [activeBrowserPageId, annotationStore, toast],
-  );
-
-  const handleSendAnnotationsToAgent = useCallback(
-    async (markdown: string, deliveredIds: string[]): Promise<boolean> => {
-      if (!markdown.trim()) return false;
-      if (deliveredIds.length === 0) {
-        void copyToClipboard(markdown);
-        toast("已复制批注 Markdown");
-        return true;
-      }
-      if (onSendToAgent) {
-        const ok = await onSendToAgent(markdown);
-        if (ok) {
-          setAnnotationStore((prev) =>
-            removeDeliveredAnnotations(prev, activeBrowserPageId, deliveredIds),
-          );
-          toast(`已发送 ${deliveredIds.length} 条批注给 Agent`);
-        }
-        return ok;
-      }
-      void copyToClipboard(markdown);
-      setAnnotationStore((prev) =>
-        removeDeliveredAnnotations(prev, activeBrowserPageId, deliveredIds),
-      );
-      toast(`已复制并整理 ${deliveredIds.length} 条批注 Markdown，可直接粘贴给 Agent`);
-      return true;
-    },
-    [activeBrowserPageId, onSendToAgent, toast],
-  );
-
-  // Screenshot Markup capture, lifecycle & Send-to-Agent handlers
-  useEffect(() => {
-    markupClosingRef.current = false;
-  }, [effectiveMarkupActive]);
-
-  useEffect(() => {
-    markupCaptureSeqRef.current += 1;
-    setInternalMarkupOpen(false);
-    setMarkupImageSrc(null);
-    setMarkupCapturing(false);
-    setMarkupCaptureError(null);
-  }, [spaceId]);
 
   const captureMarkupBaseImage = useCallback(async (): Promise<string | null> => {
     const currentCefTab = cefTabRef.current;
@@ -1782,8 +1572,791 @@ export function AiBrowserTabPane({
     return null;
   }, [hostId, resolvedPortalId, spaceId]);
 
+  const cdpStageMetrics: StageFrameMetrics = useMemo(
+    () => ({
+      stageWidth: Math.max(1, stageBox.width),
+      stageHeight: Math.max(1, stageBox.height),
+      contentWidth: Math.max(
+        1,
+        portalItem?.width ?? activeViewportPreset?.width ?? Math.round(stageBox.width),
+      ),
+      contentHeight: Math.max(
+        1,
+        portalItem?.height ?? activeViewportPreset?.height ?? Math.round(stageBox.height),
+      ),
+      zoom,
+      panX: pan.x,
+      panY: pan.y,
+    }),
+    [
+      activeViewportPreset?.height,
+      activeViewportPreset?.width,
+      pan.x,
+      pan.y,
+      portalItem?.height,
+      portalItem?.width,
+      stageBox.height,
+      stageBox.width,
+      zoom,
+    ],
+  );
+
+  const mapStagePointToGuest = useCallback(
+    (stageX: number, stageY: number): { x: number; y: number; inside: boolean } => {
+      if (cefTabRef.current) {
+        if (activeViewportPreset && stageRect) {
+          const bounds = computeCenteredCefBounds(stageRect, activeViewportPreset);
+          const ox = bounds.x - stageRect.x;
+          const oy = bounds.y - stageRect.y;
+          const inside =
+            stageX >= ox && stageX <= ox + bounds.width && stageY >= oy && stageY <= oy + bounds.height;
+          const sx = activeViewportPreset.width / Math.max(1, bounds.width);
+          const sy = activeViewportPreset.height / Math.max(1, bounds.height);
+          return {
+            x: Math.max(0, Math.min(activeViewportPreset.width, (stageX - ox) * sx)),
+            y: Math.max(0, Math.min(activeViewportPreset.height, (stageY - oy) * sy)),
+            inside,
+          };
+        }
+        const inside =
+          stageX >= 0 && stageY >= 0 && stageX <= stageBox.width && stageY <= stageBox.height;
+        return { x: stageX, y: stageY, inside };
+      }
+      return stagePointToGuestPoint(stageX, stageY, cdpStageMetrics);
+    },
+    [activeViewportPreset, cdpStageMetrics, stageBox.height, stageBox.width, stageRect],
+  );
+
+  const mapGuestRectToStage = useCallback(
+    (rect: { x: number; y: number; width: number; height: number }) => {
+      if (cefTabRef.current) {
+        if (activeViewportPreset && stageRect) {
+          const bounds = computeCenteredCefBounds(stageRect, activeViewportPreset);
+          const ox = bounds.x - stageRect.x;
+          const oy = bounds.y - stageRect.y;
+          const sx = bounds.width / Math.max(1, activeViewportPreset.width);
+          const sy = bounds.height / Math.max(1, activeViewportPreset.height);
+          return {
+            x: ox + rect.x * sx,
+            y: oy + rect.y * sy,
+            width: rect.width * sx,
+            height: rect.height * sy,
+          };
+        }
+        return rect;
+      }
+      return guestRectToStageRect(rect, cdpStageMetrics);
+    },
+    [activeViewportPreset, cdpStageMetrics, stageRect],
+  );
+
+  const projectPayloadToStage = useCallback(
+    (payload: ElementGrabPayload): ElementGrabPayload => {
+      const guestRect = resolveTargetViewportRect(payload, overlayViewport);
+      const stageTargetRect = mapGuestRectToStage(guestRect);
+      return {
+        ...payload,
+        target: {
+          ...payload.target,
+          rectViewport: stageTargetRect,
+          rectPage: stageTargetRect,
+        },
+      };
+    },
+    [mapGuestRectToStage, overlayViewport],
+  );
+
+  const resolveCanonicalPayload = useCallback(
+    (candidate: ElementGrabPayload): ElementGrabPayload => {
+      const matches = (p: ElementGrabPayload | null | undefined) =>
+        Boolean(
+          p &&
+            p.target.selector === candidate.target.selector &&
+            p.page.capturedAt === candidate.page.capturedAt,
+        );
+      if (matches(grabState.pendingAnnotation)) return grabState.pendingAnnotation!;
+      if (matches(grabState.selectedPayload)) return grabState.selectedPayload!;
+      const ann = pageAnnotations.find((a) => matches(a.payload));
+      return ann ? ann.payload : candidate;
+    },
+    [grabState.pendingAnnotation, grabState.selectedPayload, pageAnnotations],
+  );
+
+  const projectedOverlayViewport = useMemo(
+    () => ({
+      scrollX: 0,
+      scrollY: 0,
+      viewportWidth: stageBox.width,
+      version: overlayViewport.version,
+    }),
+    [overlayViewport.version, stageBox.width],
+  );
+
+  const projectedPageAnnotations = useMemo(
+    () =>
+      pageAnnotations.map((ann) => ({
+        ...ann,
+        payload: projectPayloadToStage(ann.payload),
+      })),
+    [pageAnnotations, projectPayloadToStage],
+  );
+
+  const projectedGrabState = useMemo(
+    () => ({
+      ...grabState,
+      selectedPayload: grabState.selectedPayload ? projectPayloadToStage(grabState.selectedPayload) : null,
+      pendingAnnotation: grabState.pendingAnnotation
+        ? projectPayloadToStage(grabState.pendingAnnotation)
+        : null,
+    }),
+    [grabState, projectPayloadToStage],
+  );
+
+  const projectedHoveredPayload = useMemo(
+    () => (hoveredPayload ? projectPayloadToStage(hoveredPayload) : null),
+    [hoveredPayload, projectPayloadToStage],
+  );
+
+  // Track live guest scrollX/scrollY so annotation pins & highlights follow page scrolling accurately.
+  useEffect(() => {
+    if (!hasLiveSession || !active || docHidden) return;
+    if (pageAnnotations.length === 0 && grabState.status === "idle") return;
+    let alive = true;
+    const pollScroll = async () => {
+      try {
+        const res = await evalActiveGuest<{
+          scrollX?: number;
+          scrollY?: number;
+          viewportWidth?: number;
+        }>(
+          "(() => ({ scrollX: Math.round(window.scrollX || document.documentElement.scrollLeft || 0), scrollY: Math.round(window.scrollY || document.documentElement.scrollTop || 0), viewportWidth: Math.round(window.innerWidth || 0) }))()",
+        );
+        if (!alive || !res) return;
+        const nextScrollX = typeof res.scrollX === "number" && Number.isFinite(res.scrollX) ? res.scrollX : 0;
+        const nextScrollY = typeof res.scrollY === "number" && Number.isFinite(res.scrollY) ? res.scrollY : 0;
+        const nextVw =
+          typeof res.viewportWidth === "number" && res.viewportWidth > 0 ? res.viewportWidth : stageBox.width;
+        setOverlayViewport((prev) =>
+          prev.scrollX === nextScrollX && prev.scrollY === nextScrollY && prev.viewportWidth === nextVw
+            ? prev
+            : { scrollX: nextScrollX, scrollY: nextScrollY, viewportWidth: nextVw, version: prev.version + 1 },
+        );
+      } catch {
+        // ignore transient scroll probe failures
+      }
+    };
+    void pollScroll();
+    const timer = window.setInterval(() => void pollScroll(), 450);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [active, docHidden, evalActiveGuest, grabState.status, hasLiveSession, pageAnnotations.length, stageBox.width]);
+
+  // Live hover element highlight while element-grab / annotate mode is armed.
+  useEffect(() => {
+    if (grabState.status !== "armed" || !hasLiveSession || !active || docHidden) {
+      setHoveredPayload(null);
+      return;
+    }
+    const el = stageWrapRef.current;
+    if (!el) return;
+    let alive = true;
+    const onPointerMove = (e: PointerEvent) => {
+      const now = Date.now();
+      if (now - lastHoverProbeAtRef.current < 140) return;
+      lastHoverProbeAtRef.current = now;
+      const r = el.getBoundingClientRect();
+      const guestPt = mapStagePointToGuest(e.clientX - r.left, e.clientY - r.top);
+      if (!guestPt.inside) {
+        setHoveredPayload(null);
+        return;
+      }
+      const seq = ++hoverProbeSeqRef.current;
+      void evalActiveGuest<unknown>(buildElementProbeScript(guestPt.x, guestPt.y))
+        .then((raw) => {
+          if (!alive || seq !== hoverProbeSeqRef.current) return;
+          setHoveredPayload(raw ? sanitizeElementGrabPayload(raw) : null);
+        })
+        .catch(() => {});
+    };
+    const onPointerLeave = () => {
+      hoverProbeSeqRef.current += 1;
+      setHoveredPayload(null);
+    };
+    el.addEventListener("pointermove", onPointerMove);
+    el.addEventListener("pointerleave", onPointerLeave);
+    return () => {
+      alive = false;
+      el.removeEventListener("pointermove", onPointerMove);
+      el.removeEventListener("pointerleave", onPointerLeave);
+    };
+  }, [active, docHidden, evalActiveGuest, grabState.status, hasLiveSession, mapStagePointToGuest]);
+
+  // Resolve remote CSS hover cursor (pointer/text/grab/default) while hovering the CDP stage.
+  const handleStagePointerHover = useCallback(
+    (pt: { guestX: number; guestY: number; inside: boolean } | null) => {
+      if (!pt || !pt.inside) {
+        setRemoteCursorStyle("default");
+        return;
+      }
+      if (!hasLiveSessionRef.current || cefTabRef.current) return;
+      const now = Date.now();
+      if (cursorProbeInFlightRef.current || now - lastCursorProbeAtRef.current < 160) return;
+      lastCursorProbeAtRef.current = now;
+      cursorProbeInFlightRef.current = true;
+      const gx = Math.round(pt.guestX);
+      const gy = Math.round(pt.guestY);
+      void evalActiveGuest<string>(
+        `(() => { const el = document.elementFromPoint(${gx}, ${gy}); if (!el) return "default"; const c = window.getComputedStyle(el).cursor || "auto"; if (c === "auto") { const tag = el.tagName; if (tag === "A" || tag === "BUTTON" || el.closest("a,button,[role=button]")) return "pointer"; if (tag === "INPUT" || tag === "TEXTAREA" || el.isContentEditable) return "text"; return "default"; } return c; })()`,
+      )
+        .then((cur) => {
+          if (typeof cur === "string" && cur.trim()) {
+            setRemoteCursorStyle(cur.trim());
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          cursorProbeInFlightRef.current = false;
+        });
+    },
+    [evalActiveGuest],
+  );
+
+  // Apply per-site prefers-color-scheme override over CDP and CEF on origin/URL/reload/scheme changes.
+  useEffect(() => {
+    if (!currentOrigin || !hasLiveSession) return;
+    const features =
+      activeSiteColorScheme === "match"
+        ? []
+        : [{ name: "prefers-color-scheme", value: activeSiteColorScheme }];
+    if (!cefTab) {
+      void rpcCall(
+        hostId,
+        "browser.act",
+        {
+          spaceId,
+          actor: "user",
+          op: "cdp",
+          page: activePage?.label ?? "p1",
+          cdpMethod: "Emulation.setEmulatedMedia",
+          cdpParams: { features },
+        },
+        4_000,
+      ).catch(() => {});
+    }
+    void evalActiveGuest(buildColorSchemeScript(activeSiteColorScheme));
+  }, [activePage?.label, activeSiteColorScheme, cefTab, currentOrigin, currentUrl, evalActiveGuest, hasLiveSession, hostId, navSeq, spaceId]);
+
+  // Keep annotation marker bridge payload actively synced to guest page pins (both CDP and CEF)
+  const annotationBridgePayload = useMemo(
+    () =>
+      buildAnnotationMarkerBridgePayload({
+        annotations: pageAnnotations,
+        currentDocumentUrl: currentUrl || null,
+        pendingPayload: grabState.pendingAnnotation,
+        surfaceActive: hasLiveSession && !docHidden,
+        token: annotationBridgeTokenRef.current,
+      }),
+    [currentUrl, docHidden, grabState.pendingAnnotation, hasLiveSession, pageAnnotations],
+  );
+
+  useEffect(() => {
+    if (!hasLiveSession) return;
+    const guestPins = buildGuestPinsFromAnnotations(
+      pageAnnotations,
+      currentUrl || null,
+      editingAnnotationId,
+    );
+    if (!annotationBridgePayload.enabled && guestPins.length === 0) return;
+    void evalActiveGuest(buildGuestPinsSyncScript(guestPins, annotationBridgePayload.token));
+  }, [
+    annotationBridgePayload.enabled,
+    annotationBridgePayload.token,
+    currentUrl,
+    editingAnnotationId,
+    evalActiveGuest,
+    hasLiveSession,
+    pageAnnotations,
+  ]);
+
+  const navigateToUrl = useCallback(
+    async (rawInput: string, attempt = 0) => {
+      const normalized = normalizeBrowserAddress(rawInput, "bing");
+      if (!normalized) return;
+      const target = normalized.url;
+      setUrlFocused(false);
+      setUrlDraft(target);
+      setLoadFailure(null);
+
+      if (cefReady && cefStatus?.nativeSurfaceSupported && (cefTab || !isAiAssociated)) {
+        try {
+          await openOrNavigateCef(target);
+          setNavSeq((n) => n + 1);
+        } catch (err) {
+          const msg = (err as Error)?.message || "";
+          setLoadFailure({
+            info: classifyBrowserLoadFailure({ errorDescription: msg, url: target }),
+            url: target,
+            attempt,
+          });
+        }
+        return;
+      }
+
+      const hasPages = Boolean(space?.pages.length);
+      const res = await runAct("navigate", {
+        op: hasPages ? "navigate" : "open",
+        url: target,
+        page: activePage?.label ?? "p1",
+      });
+      if (res?.ok) {
+        setNavSeq((n) => n + 1);
+      }
+      if (res && !res.ok && res.note) {
+        setLoadFailure({
+          info: classifyBrowserLoadFailure({ errorDescription: res.note, url: target }),
+          url: target,
+          attempt,
+        });
+      }
+    },
+    [
+      activePage?.label,
+      cefReady,
+      cefStatus?.nativeSurfaceSupported,
+      cefTab,
+      isAiAssociated,
+      openOrNavigateCef,
+      portalItem,
+      runAct,
+      space?.pages.length,
+    ],
+  );
+
+  // Automatic exponential backoff retry for auto-retryable load failures (e.g. local dev server starting)
+  useEffect(() => {
+    if (!loadFailure || !loadFailure.info.autoRetryable || loadFailure.attempt >= 5) return;
+    const delayMs = nextLoadRetryDelayMs(loadFailure.attempt);
+    const timer = window.setTimeout(() => {
+      void navigateToUrl(loadFailure.url, loadFailure.attempt + 1);
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [loadFailure, navigateToUrl]);
+
+  const handleNavigateSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await navigateToUrl(urlDraft);
+  };
+
+  // Zoom controls using browserUx zoom ladder
+  const applyZoomDirection = useCallback((direction: "in" | "out" | "reset") => {
+    setZoom((prev) => {
+      const next = stepZoomFactor(prev, direction);
+      trackBrowserToolAction({
+        engine: cefTabRef.current ? "cef" : "cdp",
+        tool: "zoom",
+        phase: "ok",
+        detail: `${direction}:${Math.round(next * 100)}%`,
+      });
+      return next;
+    });
+    if (direction === "reset") {
+      setPan({ x: 0, y: 0 });
+    }
+  }, []);
+
+  // Per-site color scheme setter
+  const handleSiteColorSchemeChange = useCallback(
+    (scheme: SiteColorScheme) => {
+      if (!currentOrigin) return;
+      setSiteColorSchemes((prev) => {
+        const next = setSiteColorScheme(prev, currentOrigin, scheme);
+        saveSiteColorSchemes(next);
+        return next;
+      });
+      trackBrowserToolAction({
+        engine: cefTabRef.current ? "cef" : "cdp",
+        tool: "color-scheme",
+        phase: "ok",
+        detail: scheme,
+      });
+    },
+    [currentOrigin],
+  );
+
+  // History popover toggle
+  const toggleHistoryPopover = useCallback(() => {
+    if (historyPos) {
+      setHistoryPos(null);
+      return;
+    }
+    if (cefTabRef.current) void captureCefFrozenBackdrop();
+    setMorePos(null);
+    const btn = historyBtnRef.current ?? moreBtnRef.current;
+    const r = btn?.getBoundingClientRect();
+    const popW = 360;
+    const left = r
+      ? Math.max(10, Math.min(window.innerWidth - popW - 10, r.right - popW))
+      : Math.max(10, window.innerWidth - popW - 14);
+    const top = r ? Math.min(window.innerHeight - 480, r.bottom + 6) : 52;
+    setHistoryPos({ left, top });
+  }, [captureCefFrozenBackdrop, historyPos]);
+
+  const handleCloseFind = useCallback(() => {
+    setFindState((prev) => closeFindInPage(prev));
+    if (hasLiveSessionRef.current) {
+      void evalActiveGuest(buildClearFindScript());
+    }
+    trackBrowserToolAction({
+      engine: cefTabRef.current ? "cef" : "cdp",
+      tool: "find",
+      phase: "ok",
+      detail: "close",
+    });
+  }, [evalActiveGuest]);
+
+  // Find in page execution (supports both CDP and CEF tabs via live guest evaluation)
+  const runFindInPage = useCallback(
+    async (query: string, stepOffset: number) => {
+      const trimmed = query.trim();
+      if (!trimmed) {
+        if (hasLiveSessionRef.current) {
+          void evalActiveGuest(buildClearFindScript());
+        }
+        return;
+      }
+      const reqId = ++findRequestSeqRef.current;
+      const gen = findState.guestGeneration;
+      const startedAt = Date.now();
+      setFindState((prev) => commitDebouncedFindQuery(prev, reqId));
+
+      if (!hasLiveSession) {
+        setFindState((prev) =>
+          applyFindInPageResult(prev, {
+            requestId: reqId,
+            activeMatch: 0,
+            totalMatches: 0,
+            guestGeneration: gen,
+          }),
+        );
+        return;
+      }
+
+      try {
+        const val = await evalActiveGuest<{ activeMatch?: number; totalMatches?: number }>(
+          buildFindScript(trimmed, stepOffset),
+        );
+        const total = typeof val?.totalMatches === "number" ? val.totalMatches : 0;
+        const activeMatch = typeof val?.activeMatch === "number" ? val.activeMatch : 0;
+        setFindState((prev) =>
+          applyFindInPageResult(prev, {
+            requestId: reqId,
+            activeMatch,
+            totalMatches: total,
+            guestGeneration: gen,
+          }),
+        );
+        trackBrowserToolAction({
+          engine: cefTabRef.current ? "cef" : "cdp",
+          tool: "find",
+          phase: "ok",
+          detail: `${activeMatch}/${total}`,
+          durationMs: Date.now() - startedAt,
+        });
+      } catch {
+        setFindState((prev) =>
+          applyFindInPageResult(prev, {
+            requestId: reqId,
+            activeMatch: 0,
+            totalMatches: 0,
+            guestGeneration: gen,
+          }),
+        );
+        trackBrowserToolAction({
+          engine: cefTabRef.current ? "cef" : "cdp",
+          tool: "find",
+          phase: "error",
+          detail: "eval_failed",
+          durationMs: Date.now() - startedAt,
+        });
+      }
+    },
+    [evalActiveGuest, findState.guestGeneration, hasLiveSession],
+  );
+
+  // Element Grab & Annotation handlers
+  const handleCopyGrabContext = useCallback(
+    (payload: ElementGrabPayload) => {
+      const canonical = resolveCanonicalPayload(payload);
+      const text = formatGrabContext(canonical);
+      void copyToClipboard(text);
+      toast("已复制元素上下文");
+      trackBrowserToolAction({
+        engine: cefTabRef.current ? "cef" : "cdp",
+        tool: "grab",
+        phase: "ok",
+        detail: "copy_context",
+      });
+    },
+    [resolveCanonicalPayload, toast],
+  );
+
+  const handleCopyGrabScreenshot = useCallback(
+    async (payload: ElementGrabPayload) => {
+      const canonical = resolveCanonicalPayload(payload);
+      const engine = cefTabRef.current ? "cef" : "cdp";
+      const startedAt = Date.now();
+      trackBrowserToolAction({ engine, tool: "grab", phase: "start", detail: "copy_screenshot" });
+      let pngDataUrl: string | null = canonical.screenshot?.dataUrl ?? null;
+      if (!pngDataUrl) {
+        const baseImg = await captureMarkupBaseImage();
+        if (baseImg) {
+          const guestRect = resolveTargetViewportRect(canonical, overlayViewport);
+          const vpW = canonical.page.viewportWidth || cdpStageMetrics.contentWidth || stageBox.width;
+          const vpH = canonical.page.viewportHeight || cdpStageMetrics.contentHeight || stageBox.height;
+          pngDataUrl = await cropElementPngDataUrl(baseImg, guestRect, vpW, vpH);
+        }
+      }
+      if (pngDataUrl) {
+        const copied = await copyDataUrlPngToClipboard(pngDataUrl);
+        if (copied) {
+          toast("已复制元素截图 PNG");
+        } else {
+          triggerPngDownload(pngDataUrl);
+          toast("已保存元素截图 PNG");
+        }
+        trackBrowserToolAction({
+          engine,
+          tool: "grab",
+          phase: "ok",
+          detail: copied ? "clipboard_png" : "download_png",
+          durationMs: Date.now() - startedAt,
+        });
+        return;
+      }
+      void copyToClipboard(formatGrabContext(canonical));
+      toast("未能截取元素画面，已复制元素结构上下文", true);
+      trackBrowserToolAction({
+        engine,
+        tool: "grab",
+        phase: "error",
+        detail: "capture_unavailable",
+        durationMs: Date.now() - startedAt,
+      });
+    },
+    [
+      captureMarkupBaseImage,
+      cdpStageMetrics.contentHeight,
+      cdpStageMetrics.contentWidth,
+      overlayViewport,
+      resolveCanonicalPayload,
+      stageBox.height,
+      stageBox.width,
+      toast,
+    ],
+  );
+
+  const handleToggleGrabIntent = useCallback(
+    (intent: "copy" | "annotate") => {
+      if (cefTabRef.current) void captureCefFrozenBackdrop();
+      setGrabState((prev) => {
+        const tr = transitionGrabMode(prev, { type: "toggle", intent });
+        trackBrowserToolAction({
+          engine: cefTabRef.current ? "cef" : "cdp",
+          tool: intent === "annotate" ? "annotate" : "grab",
+          phase: "start",
+          detail: tr.state.status,
+        });
+        return tr.state;
+      });
+    },
+    [captureCefFrozenBackdrop],
+  );
+
+  const handlePickAtPoint = useCallback(
+    async ({ x, y, viaContextMenu }: { x: number; y: number; viaContextMenu: boolean }) => {
+      const guestPt = mapStagePointToGuest(x, y);
+      if (!guestPt.inside) return;
+      const gx = Math.round(guestPt.x);
+      const gy = Math.round(guestPt.y);
+      const vw = cefTab
+        ? Math.max(1, activeViewportPreset?.width ?? Math.round(stageBox.width))
+        : Math.max(1, Math.round(cdpStageMetrics.contentWidth));
+      const vh = cefTab
+        ? Math.max(1, activeViewportPreset?.height ?? Math.round(stageBox.height))
+        : Math.max(1, Math.round(cdpStageMetrics.contentHeight));
+      const safeUrl = sanitizeAnnotationUrl(currentUrl || "about:blank") || "about:blank";
+      let probed: ElementGrabPayload | null = null;
+
+      if (hasLiveSession) {
+        try {
+          const rawVal = await evalActiveGuest<unknown>(buildElementProbeScript(gx, gy));
+          if (rawVal) {
+            probed = sanitizeElementGrabPayload(rawVal);
+          }
+        } catch {
+          // fall back to coordinate payload below
+        }
+      }
+
+      const payload =
+        probed ??
+        sanitizeElementGrabPayload({
+          page: {
+            sanitizedUrl: safeUrl,
+            title: cefTab?.title || activePage?.title || title || "Browser",
+            viewportWidth: vw,
+            viewportHeight: vh,
+            scrollX: overlayViewport.scrollX,
+            scrollY: overlayViewport.scrollY,
+            capturedAt: new Date().toISOString(),
+          },
+          target: {
+            tagName: "element",
+            selector: `point(${gx}, ${gy})`,
+            elementPath: `viewport > point(${gx}, ${gy})`,
+            fullPath: `viewport > point(${gx}, ${gy})`,
+            cssClasses: "",
+            textSnippet: "",
+            selectedText: "",
+            htmlSnippet: "",
+            sourceFile: "",
+            reactComponents: "",
+            nearbyElements: [],
+            isFixed: false,
+            attributes: {},
+            accessibility: { role: "", accessibleName: "" },
+            rectViewport: { x: Math.max(0, gx - 24), y: Math.max(0, gy - 16), width: 48, height: 32 },
+            rectPage: {
+              x: Math.max(0, gx - 24) + overlayViewport.scrollX,
+              y: Math.max(0, gy - 16) + overlayViewport.scrollY,
+              width: 48,
+              height: 32,
+            },
+            computedStyles: {},
+          },
+          nearbyText: [],
+          ancestorPath: [],
+          screenshot: null,
+        });
+
+      if (!payload) return;
+      setHoveredPayload(null);
+
+      setGrabState((prev) => {
+        const tr = transitionGrabMode(prev, { type: "picked", payload, viaContextMenu });
+        if (tr.effect === "copy-context" && tr.effectPayload) {
+          handleCopyGrabContext(tr.effectPayload);
+        }
+        return tr.state;
+      });
+      trackBrowserToolAction({
+        engine: cefTab ? "cef" : "cdp",
+        tool: grabState.intent === "annotate" ? "annotate" : "grab",
+        phase: "ok",
+        detail: payload.target.selector,
+      });
+    },
+    [
+      activePage?.title,
+      activeViewportPreset?.height,
+      activeViewportPreset?.width,
+      cdpStageMetrics.contentHeight,
+      cdpStageMetrics.contentWidth,
+      cefTab,
+      currentUrl,
+      evalActiveGuest,
+      grabState.intent,
+      handleCopyGrabContext,
+      hasLiveSession,
+      mapStagePointToGuest,
+      overlayViewport.scrollX,
+      overlayViewport.scrollY,
+      stageBox.height,
+      stageBox.width,
+      title,
+    ],
+  );
+
+  const handleAddAnnotation = useCallback(
+    (input: {
+      comment: string;
+      intent: AnnotationIntent;
+      payload: ElementGrabPayload;
+      imagePaths?: string[];
+    }) => {
+      const canonicalPayload = resolveCanonicalPayload(input.payload);
+      const id = `ann-${Date.now()}-${++annotationIdSeqRef.current}`;
+      const res = addPageAnnotation(annotationStore, {
+        id,
+        browserPageId: activeBrowserPageId,
+        comment: input.comment,
+        intent: input.intent,
+        createdAt: new Date().toISOString(),
+        payload: canonicalPayload,
+        imagePaths: input.imagePaths,
+      });
+      if (res.ok) {
+        setAnnotationStore(res.state);
+        setGrabState((prev) => transitionGrabMode(prev, { type: "commit-annotation" }).state);
+        toast("已添加页面批注");
+        trackBrowserToolAction({
+          engine: cefTabRef.current ? "cef" : "cdp",
+          tool: "annotate",
+          phase: "ok",
+          detail: "commit",
+        });
+      }
+      return { ok: res.ok, reason: res.reason };
+    },
+    [activeBrowserPageId, annotationStore, resolveCanonicalPayload, toast],
+  );
+
+  const handleSendAnnotationsToAgent = useCallback(
+    async (markdown: string, deliveredIds: string[]): Promise<boolean> => {
+      if (!markdown.trim()) return false;
+      if (deliveredIds.length === 0) {
+        void copyToClipboard(markdown);
+        toast("已复制批注 Markdown");
+        return true;
+      }
+      if (onSendToAgent) {
+        const ok = await onSendToAgent(markdown);
+        if (ok) {
+          setAnnotationStore((prev) =>
+            removeDeliveredAnnotations(prev, activeBrowserPageId, deliveredIds),
+          );
+          toast(`已发送 ${deliveredIds.length} 条批注给 Agent`);
+        }
+        return ok;
+      }
+      void copyToClipboard(markdown);
+      setAnnotationStore((prev) =>
+        removeDeliveredAnnotations(prev, activeBrowserPageId, deliveredIds),
+      );
+      toast(`已复制并整理 ${deliveredIds.length} 条批注 Markdown，可直接粘贴给 Agent`);
+      return true;
+    },
+    [activeBrowserPageId, onSendToAgent, toast],
+  );
+
+  // Screenshot Markup capture, lifecycle & Send-to-Agent handlers
+  useEffect(() => {
+    markupClosingRef.current = false;
+  }, [effectiveMarkupActive]);
+
+  useEffect(() => {
+    markupCaptureSeqRef.current += 1;
+    setInternalMarkupOpen(false);
+    setMarkupImageSrc(null);
+    setMarkupCapturing(false);
+    setMarkupCaptureError(null);
+  }, [spaceId]);
+
   const startMarkupCapture = useCallback(async () => {
     const seq = ++markupCaptureSeqRef.current;
+    const startedAt = Date.now();
     setMarkupCapturing(true);
     setMarkupCaptureError(null);
     setMarkupImageSrc(null);
@@ -1792,8 +2365,22 @@ export function AiBrowserTabPane({
     setMarkupCapturing(false);
     if (captured) {
       setMarkupImageSrc(captured);
+      trackBrowserToolAction({
+        engine: cefTabRef.current ? "cef" : "cdp",
+        tool: "markup",
+        phase: "ok",
+        detail: "capture",
+        durationMs: Date.now() - startedAt,
+      });
     } else {
       setMarkupCaptureError("未能截取当前浏览器画面，请确认页面已加载后重试");
+      trackBrowserToolAction({
+        engine: cefTabRef.current ? "cef" : "cdp",
+        tool: "markup",
+        phase: "error",
+        detail: "capture_failed",
+        durationMs: Date.now() - startedAt,
+      });
     }
   }, [captureMarkupBaseImage]);
 
@@ -1807,10 +2394,15 @@ export function AiBrowserTabPane({
     }
     setMorePos(null);
     setHistoryPos(null);
-    setFindState((prev) => (prev.open ? closeFindInPage(prev) : prev));
+    setFindState((prev) => {
+      if (prev.open && hasLiveSessionRef.current) {
+        void evalActiveGuest(buildClearFindScript());
+      }
+      return prev.open ? closeFindInPage(prev) : prev;
+    });
     setGrabState((prev) => (prev.status !== "idle" ? transitionGrabMode(prev, { type: "reset" }).state : prev));
     void startMarkupCapture();
-  }, [shouldRenderDefaultMarkup, startMarkupCapture]);
+  }, [evalActiveGuest, shouldRenderDefaultMarkup, startMarkupCapture]);
 
   const handleCloseMarkup = useCallback(() => {
     markupCaptureSeqRef.current += 1;
@@ -2066,30 +2658,34 @@ export function AiBrowserTabPane({
     if (!showGhostCursor || !activeCursor) return null;
     const imgW = syntheticItem.width ?? 1280;
     const imgH = syntheticItem.height ?? 820;
-    const { drawLeft, drawTop, drawW, drawH } = computeContainedRect(
-      stageBox.width,
-      stageBox.height,
-      imgW,
-      imgH,
-    );
-    const z = Math.max(1, zoom);
-    const destX = stageBox.width / 2 + pan.x + (drawLeft - stageBox.width / 2) * z;
-    const destY = stageBox.height / 2 + pan.y + (drawTop - stageBox.height / 2) * z;
-    const destW = drawW * z;
-    const destH = drawH * z;
     const vw = Math.max(1, activeCursor.viewportW || imgW);
     const vh = Math.max(1, activeCursor.viewportH || imgH);
-    const nx = Math.min(1, Math.max(0, activeCursor.x / vw));
-    const ny = Math.min(1, Math.max(0, activeCursor.y / vh));
+    const metrics: StageFrameMetrics = {
+      stageWidth: Math.max(1, stageBox.width),
+      stageHeight: Math.max(1, stageBox.height),
+      contentWidth: vw,
+      contentHeight: vh,
+      zoom,
+      panX: pan.x,
+      panY: pan.y,
+    };
+    const frame = computePortalFrameRect(metrics);
+    if (frame.width <= 0 || frame.height <= 0) return null;
+    const pt = guestPointToStagePoint(
+      Math.min(vw, Math.max(0, activeCursor.x)),
+      Math.min(vh, Math.max(0, activeCursor.y)),
+      metrics,
+    );
+    const boxRect = activeCursor.box ? guestRectToStageRect(activeCursor.box, metrics) : null;
     return {
-      x: destX + nx * destW,
-      y: destY + ny * destH,
-      box: activeCursor.box
+      x: pt.x,
+      y: pt.y,
+      box: boxRect
         ? {
-            left: destX + (activeCursor.box.x / vw) * destW,
-            top: destY + (activeCursor.box.y / vh) * destH,
-            width: Math.max(8, (activeCursor.box.width / vw) * destW),
-            height: Math.max(8, (activeCursor.box.height / vh) * destH),
+            left: boxRect.x,
+            top: boxRect.y,
+            width: Math.max(8, boxRect.width),
+            height: Math.max(8, boxRect.height),
           }
         : null,
       label: activeCursor.label,
@@ -2105,6 +2701,27 @@ export function AiBrowserTabPane({
     syntheticItem.width,
     zoom,
   ]);
+
+  useEffect(() => {
+    if (!hasLiveSession || cefNativeActive) return;
+    const owner: "agent" | "user" | "none" = ghostOverlayGeometry
+      ? "agent"
+      : ownership === "agentWorking"
+        ? "agent"
+        : "user";
+    const overlayCount = ghostOverlayGeometry ? 1 : 0;
+    const key = `${owner}:${overlayCount}:${Math.round(ghostOverlayGeometry?.x ?? -1)}:${Math.round(ghostOverlayGeometry?.y ?? -1)}`;
+    if (lastAibCursorDiagRef.current === key) return;
+    lastAibCursorDiagRef.current = key;
+    trackBrowserCursorState({
+      engine: cefTab ? "cef" : "cdp",
+      owner,
+      overlayCount,
+      hovering: false,
+      x: ghostOverlayGeometry ? Math.round(ghostOverlayGeometry.x) : undefined,
+      y: ghostOverlayGeometry ? Math.round(ghostOverlayGeometry.y) : undefined,
+    });
+  }, [cefNativeActive, cefTab, ghostOverlayGeometry, hasLiveSession, ownership]);
 
   const selectedEntry = useMemo(
     () => netEntries.find((e) => e.requestId === selectedReqId) ?? null,
@@ -2144,23 +2761,32 @@ export function AiBrowserTabPane({
 
   const handleOpenDevTools = useCallback(async () => {
     const currentCef = cefTabRef.current;
+    trackBrowserToolAction({
+      engine: currentCef ? "cef" : "cdp",
+      tool: "devtools",
+      phase: "start",
+    });
     if (currentCef && native.cefSupported()) {
       try {
         await native.cefTabDevtools(currentCef.tabId);
+        trackBrowserToolAction({ engine: "cef", tool: "devtools", phase: "ok" });
       } catch (err) {
+        trackBrowserToolAction({ engine: "cef", tool: "devtools", phase: "error", detail: String(err) });
         toast((err as Error)?.message || "打开开发者工具失败", true);
       }
       return;
     }
     setNetOpen((v) => !v);
+    trackBrowserToolAction({ engine: "cdp", tool: "devtools", phase: "ok" });
   }, [toast]);
 
   const handleAttachGrabToAgent = useCallback(
     async (payload: ElementGrabPayload) => {
-      const text = formatGrabContext(payload);
+      const canonical = resolveCanonicalPayload(payload);
+      const text = formatGrabContext(canonical);
       if (onSendToAgent) {
         const ok = await onSendToAgent(text, {
-          imageDataUrl: payload.screenshot?.dataUrl,
+          imageDataUrl: canonical.screenshot?.dataUrl,
         });
         if (ok) {
           setGrabState((prev) => transitionGrabMode(prev, { type: "reset" }).state);
@@ -2171,14 +2797,56 @@ export function AiBrowserTabPane({
       toast("已复制元素上下文，可直接粘贴给 Agent");
       setGrabState((prev) => transitionGrabMode(prev, { type: "reset" }).state);
     },
-    [onSendToAgent, toast],
+    [onSendToAgent, resolveCanonicalPayload, toast],
   );
+
+  const handleCopyReproReport = useCallback(() => {
+    const activeTool = effectiveMarkupActive
+      ? "markup"
+      : grabState.status !== "idle"
+        ? grabState.intent === "annotate"
+          ? "annotate"
+          : "grab"
+        : findState.open
+          ? "find"
+          : "none";
+    const report = formatScenarioReproReport({
+      engine: cefTab ? "cef" : "cdp",
+      url: currentUrl || undefined,
+      stageRect: { width: Math.round(stageBox.width), height: Math.round(stageBox.height) },
+      viewport: activeViewportPreset
+        ? { width: activeViewportPreset.width, height: activeViewportPreset.height }
+        : { width: Math.round(cdpStageMetrics.contentWidth), height: Math.round(cdpStageMetrics.contentHeight) },
+      cursorOwner: ghostOverlayGeometry ? "agent" : ownership === "agentWorking" ? "agent" : "user",
+      annotationCount: pageAnnotations.length,
+      activeTool,
+    });
+    void copyToClipboard(report);
+    toast("已复制场景复现报告");
+  }, [
+    activeViewportPreset,
+    cdpStageMetrics.contentHeight,
+    cdpStageMetrics.contentWidth,
+    cefTab,
+    currentUrl,
+    effectiveMarkupActive,
+    findState.open,
+    ghostOverlayGeometry,
+    grabState.intent,
+    grabState.status,
+    ownership,
+    pageAnnotations.length,
+    stageBox.height,
+    stageBox.width,
+    toast,
+  ]);
 
   const toggleMoreMenu = () => {
     if (morePos) {
       setMorePos(null);
       return;
     }
+    if (cefTabRef.current) void captureCefFrozenBackdrop();
     const btn = moreBtnRef.current;
     if (!btn) return;
     const r = btn.getBoundingClientRect();
@@ -2271,6 +2939,7 @@ export function AiBrowserTabPane({
             placeholder="输入网址或搜索词并按 Enter"
             aria-label="AI 浏览器地址栏"
             onFocus={() => {
+              if (cefTabRef.current) void captureCefFrozenBackdrop();
               setUrlFocused(true);
               setOmniboxActiveIdx(0);
             }}
@@ -2334,7 +3003,7 @@ export function AiBrowserTabPane({
                 <Shield size={11} />
                 <span className="aib-ephemeral-text">临时隔离</span>
               </span>
-            ) : cefTab || (cefReady && cefStatus?.nativeSurfaceSupported && !isAiAssociated && !portalItem) ? (
+            ) : cefTab || (cefReady && cefStatus?.nativeSurfaceSupported && !isAiAssociated) ? (
               <span className="aib-engine-pill is-cef mono" title="原生 CEF 158 Chromium 内核 · 零拷贝 Retina 渲染">
                 CEF 158
               </span>
@@ -2480,9 +3149,13 @@ export function AiBrowserTabPane({
             disabled={!hasLiveSession}
             tooltip="页面内查找"
             aria-label="页面内查找"
-            onClick={() =>
-              setFindState((prev) => (prev.open ? closeFindInPage(prev) : openFindInPage(prev)))
-            }
+            onClick={() => {
+              if (findState.open) {
+                handleCloseFind();
+              } else {
+                setFindState((prev) => openFindInPage(prev));
+              }
+            }}
           >
             <Search size={14} />
           </PocketIconButton>
@@ -2709,6 +3382,25 @@ export function AiBrowserTabPane({
         </div>
       ) : null}
 
+      {/* Docked Find-in-page strip outside stageWrapRef so CEF NSView resizes cleanly without blanking */}
+      {findState.open ? (
+        <div className="web-docked-find" data-testid="aib-docked-find">
+          <BrowserFindBar
+            state={findState}
+            onQueryChange={(q) => {
+              setFindState((prev) => setFindQuery(prev, q));
+              if (!q.trim() && hasLiveSessionRef.current) {
+                void evalActiveGuest(buildClearFindScript());
+              }
+            }}
+            onCommitQuery={(q) => void runFindInPage(q, 0)}
+            onFindNext={() => void runFindInPage(findState.query, 1)}
+            onFindPrev={() => void runFindInPage(findState.query, -1)}
+            onClose={handleCloseFind}
+          />
+        </div>
+      ) : null}
+
       {/* Main Stage + Optional Network Inspector */}
       <div className="aib-body">
         <div className="aib-stage-wrap" ref={stageWrapRef}>
@@ -2748,6 +3440,23 @@ export function AiBrowserTabPane({
               aria-label="CEF 158 原生渲染视口"
               data-testid="ai-browser-cef-stage"
             >
+              {showCefFrozenBackdrop && cefBackdropSrc ? (
+                <img
+                  src={cefBackdropSrc}
+                  alt="CEF 冻结背景帧"
+                  className="bp-frozen-backdrop"
+                  data-testid="ai-browser-cef-backdrop"
+                  style={{
+                    position: "absolute",
+                    inset: 0,
+                    width: "100%",
+                    height: "100%",
+                    objectFit: "contain",
+                    pointerEvents: "none",
+                    userSelect: "none",
+                  }}
+                />
+              ) : null}
               {!cefSurfaceAttached ? (
                 <div className="aib-empty-card">
                   <div className="aib-empty-head">
@@ -2767,6 +3476,9 @@ export function AiBrowserTabPane({
                 item={syntheticItem}
                 controlMode="pointer"
                 showRemoteCursor
+                hasExternalGhostPointer={Boolean(ghostOverlayGeometry)}
+                agentCursorActive={showGhostCursor}
+                remoteCursorStyle={remoteCursorStyle}
                 zoom={zoom}
                 pan={pan}
                 onPanChange={setPan}
@@ -2776,6 +3488,7 @@ export function AiBrowserTabPane({
                 onSendInput={handleSendInput}
                 onViewportChange={syncViewportToHost}
                 onMetricsChange={showStreamStats ? setStreamMetrics : undefined}
+                onStagePointerHover={handleStagePointerHover}
                 placeholder={
                   <div className="aib-empty">
                     <div className="aib-empty-card">
@@ -2876,24 +3589,15 @@ export function AiBrowserTabPane({
             </div>
           )}
 
-          {/* Find-in-page floating bar */}
-          <BrowserFindBar
-            state={findState}
-            onQueryChange={(q) => setFindState((prev) => setFindQuery(prev, q))}
-            onCommitQuery={(q) => void runFindInPage(q, 0)}
-            onFindNext={() => void runFindInPage(findState.query, 1)}
-            onFindPrev={() => void runFindInPage(findState.query, -1)}
-            onClose={() => setFindState((prev) => closeFindInPage(prev))}
-          />
-
           {/* Element Grab & DOM Design-Feedback Annotations overlay */}
           <BrowserAnnotationOverlay
             browserPageId={activeBrowserPageId}
             currentUrl={currentUrl}
             stageRect={stageRect}
-            viewport={overlayViewport}
-            grabState={grabState}
-            annotations={pageAnnotations}
+            viewport={projectedOverlayViewport}
+            grabState={projectedGrabState}
+            hoveredPayload={projectedHoveredPayload}
+            annotations={projectedPageAnnotations}
             limitReached={annotationLimitReached}
             selectedAnnotationId={editingAnnotationId}
             onSelectedAnnotationChange={setEditingAnnotationId}
@@ -2917,7 +3621,7 @@ export function AiBrowserTabPane({
               setGrabState((prev) => transitionGrabMode(prev, { type: "cancel-annotation" }).state)
             }
             onCopyGrabContext={handleCopyGrabContext}
-            onCopyGrabScreenshot={handleCopyGrabScreenshot}
+            onCopyGrabScreenshot={(p) => void handleCopyGrabScreenshot(p)}
             onAttachGrabToAgent={(p) => void handleAttachGrabToAgent(p)}
             onSendToAgent={handleSendAnnotationsToAgent}
             onDisarm={() => setGrabState((prev) => transitionGrabMode(prev, { type: "reset" }).state)}
@@ -3625,6 +4329,20 @@ export function AiBrowserTabPane({
                 </span>
                 <span className="aib-menu-label">显示串流帧率</span>
                 {showStreamStats ? <Check size={13} className="aib-menu-check" /> : null}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="aib-menu-item"
+                onClick={() => {
+                  setMorePos(null);
+                  handleCopyReproReport();
+                }}
+              >
+                <span className="aib-menu-icon is-debug">
+                  <FileText size={13} />
+                </span>
+                <span className="aib-menu-label">复制场景复现报告</span>
               </button>
 
               {hasLiveSession ? (

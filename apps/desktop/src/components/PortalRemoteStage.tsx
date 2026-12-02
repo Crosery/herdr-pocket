@@ -2,12 +2,19 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Lock, RotateCcw, Unlock } from "lucide-react";
 import type { PortalFramePayload, PortalInputAction, PortalItem } from "@herdr-pocket/protocol";
 import {
-  computeContainedRect,
-  mapZoomedStagePointer,
+  trackBrowserCursorState,
+  trackBrowserStageGeometry,
+} from "../lib/browserDiagTelemetry";
+import {
   resolvePortalTransport,
   stepTrackpadCursor,
   subscribePortalFrameDirect,
 } from "../lib/portalClient";
+import {
+  computePortalFrameRect,
+  shouldShowPortalOverlayCursor,
+  stagePointToGuestPoint,
+} from "../lib/portalStageCoords";
 import { PocketButton } from "./PocketUI";
 
 export type RemoteControlMode = "pointer" | "trackpad" | "view";
@@ -22,6 +29,9 @@ export function PortalRemoteStage({
   frame,
   controlMode,
   showRemoteCursor,
+  hasExternalGhostPointer = false,
+  agentCursorActive,
+  remoteCursorStyle,
   zoom,
   pan,
   onPanChange,
@@ -31,12 +41,19 @@ export function PortalRemoteStage({
   onSendInput,
   onMetricsChange,
   onViewportChange,
+  onStagePointerHover,
   placeholder,
 }: {
   item: PortalItem;
   frame?: PortalFramePayload;
   controlMode: RemoteControlMode;
   showRemoteCursor: boolean;
+  /** Suppresses `.portal-remote-cursor` when an external `.aib-ghost-pointer` is rendered by parent. */
+  hasExternalGhostPointer?: boolean;
+  /** Explicit override indicating an Agent cursor is currently active on this stage. */
+  agentCursorActive?: boolean;
+  /** Live CSS cursor resolved from the remote page under the pointer (e.g. `pointer`, `text`, `grab`). */
+  remoteCursorStyle?: string;
   zoom: number;
   pan: { x: number; y: number };
   onPanChange: (next: { x: number; y: number }) => void;
@@ -46,6 +63,7 @@ export function PortalRemoteStage({
   onSendInput: (input: PortalInputAction) => Promise<unknown> | void;
   onMetricsChange?: (metrics: StageStreamMetrics) => void;
   onViewportChange?: (vp: { width: number; height: number; dpr: number }) => void;
+  onStagePointerHover?: (pt: { guestX: number; guestY: number; inside: boolean } | null) => void;
   placeholder: React.ReactNode;
 }) {
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -54,10 +72,13 @@ export function PortalRemoteStage({
   const latestSourceRef = useRef<ImageBitmap | HTMLImageElement | null>(null);
   const liveFrameRef = useRef<PortalFramePayload | undefined>(frame);
   const [hasLiveFrame, setHasLiveFrame] = useState(Boolean(frame));
+  const [frameCursorVisible, setFrameCursorVisible] = useState(Boolean(frame?.cursorVisible));
   const [liveDims, setLiveDims] = useState<{ w: number; h: number }>({
     w: frame?.width ?? item.width ?? 1280,
     h: frame?.height ?? item.height ?? 820,
   });
+  const lastGeomDiagKeyRef = useRef("");
+  const lastCursorDiagKeyRef = useRef("");
   const decodeSeqRef = useRef(0);
   const [stageSize, setStageSize] = useState({ width: 960, height: 540 });
   const [cursorNxNy, setCursorNxNy] = useState<{ nx: number; ny: number }>({ nx: 0.5, ny: 0.5 });
@@ -115,15 +136,18 @@ export function PortalRemoteStage({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    const { drawLeft, drawTop, drawW, drawH } = computeContainedRect(w, h, imgW, imgH);
-    const z = Math.max(1, zoom);
-    const destX = w / 2 + pan.x + (drawLeft - w / 2) * z;
-    const destY = h / 2 + pan.y + (drawTop - h / 2) * z;
-    const destW = drawW * z;
-    const destH = drawH * z;
+    const frameRect = computePortalFrameRect({
+      stageWidth: w,
+      stageHeight: h,
+      contentWidth: imgW,
+      contentHeight: imgH,
+      zoom,
+      panX: pan.x,
+      panY: pan.y,
+    });
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(src, destX, destY, destW, destH);
+    ctx.drawImage(src, frameRect.left, frameRect.top, frameRect.width, frameRect.height);
   }, [imgH, imgW, pan.x, pan.y, stageSize.height, stageSize.width, zoom]);
 
   const drawCurrentFrameRef = useRef(drawCurrentFrame);
@@ -225,8 +249,10 @@ export function PortalRemoteStage({
         emitRollingMetrics();
       }
 
+      const nextCursorVisible = Boolean(incoming.cursorVisible);
+      setFrameCursorVisible((prev) => (prev === nextCursorVisible ? prev : nextCursorVisible));
       if (
-        incoming.cursorVisible &&
+        nextCursorVisible &&
         incoming.cursorX !== undefined &&
         incoming.cursorY !== undefined &&
         controlModeRef.current === "pointer" &&
@@ -299,6 +325,7 @@ export function PortalRemoteStage({
     statSamplesRef.current = [];
     lastSeqRef.current = -1;
     setHasLiveFrame(Boolean(frame));
+    setFrameCursorVisible(Boolean(frame?.cursorVisible));
     if (item.width && item.height) {
       setLiveDims({ w: item.width, h: item.height });
     }
@@ -427,33 +454,49 @@ export function PortalRemoteStage({
 
   const clientToNormalized = (clientX: number, clientY: number) => {
     const el = stageRef.current;
-    if (!el) return { nx: 0.5, ny: 0.5, inside: true };
+    if (!el) return { nx: 0.5, ny: 0.5, guestX: imgW / 2, guestY: imgH / 2, inside: true };
     const r = el.getBoundingClientRect();
-    return mapZoomedStagePointer({
-      clientX,
-      clientY,
-      rectLeft: r.left,
-      rectTop: r.top,
-      rectWidth: r.width,
-      rectHeight: r.height,
-      imageWidth: imgW,
-      imageHeight: imgH,
+    const mapped = stagePointToGuestPoint(clientX - r.left, clientY - r.top, {
+      stageWidth: r.width,
+      stageHeight: r.height,
+      contentWidth: imgW,
+      contentHeight: imgH,
       zoom,
       panX: pan.x,
       panY: pan.y,
     });
+    return {
+      nx: Math.min(1, Math.max(0, mapped.x / Math.max(1, imgW))),
+      ny: Math.min(1, Math.max(0, mapped.y / Math.max(1, imgH))),
+      guestX: mapped.x,
+      guestY: mapped.y,
+      inside: mapped.inside,
+    };
   };
 
-  // Screen overlay coordinate `(x%, y%)` corresponding to remote `(nx, ny)` so cursor stays crisp at any zoom/pan.
-  const { drawLeft, drawTop, drawW, drawH } = computeContainedRect(stageSize.width, stageSize.height, imgW, imgH);
-  const z = Math.max(1, zoom);
-  const cursorCssX = stageSize.width / 2 + pan.x + (drawLeft + cursorNxNy.nx * drawW - stageSize.width / 2) * z;
-  const cursorCssY = stageSize.height / 2 + pan.y + (drawTop + cursorNxNy.ny * drawH - stageSize.height / 2) * z;
-  const showOverlayCursor =
-    hasLiveFrame &&
-    controlMode !== "view" &&
-    (controlMode === "trackpad" || !showRemoteCursor || !hovering);
+  // Screen overlay coordinate corresponding to remote `(nx, ny)` so cursor stays crisp at any zoom (including < 100%) / pan.
+  const stageFrameRect = computePortalFrameRect({
+    stageWidth: stageSize.width,
+    stageHeight: stageSize.height,
+    contentWidth: imgW,
+    contentHeight: imgH,
+    zoom,
+    panX: pan.x,
+    panY: pan.y,
+  });
+  const cursorCssX = stageFrameRect.left + cursorNxNy.nx * stageFrameRect.width;
+  const cursorCssY = stageFrameRect.top + cursorNxNy.ny * stageFrameRect.height;
+  const resolvedAgentCursorActive = Boolean(agentCursorActive ?? frameCursorVisible);
+  const showOverlayCursor = shouldShowPortalOverlayCursor({
+    hasLiveFrame,
+    controlMode,
+    showRemoteCursor,
+    hovering,
+    agentCursorActive: resolvedAgentCursorActive,
+    hasExternalGhostPointer,
+  });
 
+  const resolvedRemoteCursor = remoteCursorStyle?.trim() || "default";
   const stageCursorStyle =
     controlMode === "view"
       ? zoom > 1
@@ -462,8 +505,59 @@ export function PortalRemoteStage({
       : controlMode === "trackpad"
         ? "grab"
         : showRemoteCursor
-          ? "default"
+          ? resolvedRemoteCursor
           : "none";
+
+  // Report stage geometry and cursor ownership telemetry (deduplicated so high-FPS frames never spam logs).
+  useEffect(() => {
+    if (!hasLiveFrame || stageSize.width <= 0 || stageSize.height <= 0) return;
+    const viewportW = item.width || imgW;
+    const viewportH = item.height || imgH;
+    const key = `${stageSize.width}x${stageSize.height}:${imgW}x${imgH}:${viewportW}x${viewportH}:${zoom.toFixed(2)}`;
+    if (lastGeomDiagKeyRef.current === key) return;
+    lastGeomDiagKeyRef.current = key;
+    trackBrowserStageGeometry({
+      engine: item.aiBrowserSpaceId ? "cdp" : "portal",
+      stageWidth: stageSize.width,
+      stageHeight: stageSize.height,
+      frameWidth: imgW,
+      frameHeight: imgH,
+      viewportWidth: viewportW,
+      viewportHeight: viewportH,
+      dpr: typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1,
+      zoom,
+    });
+  }, [hasLiveFrame, imgH, imgW, item.aiBrowserSpaceId, item.height, item.width, stageSize.height, stageSize.width, zoom]);
+
+  useEffect(() => {
+    if (!hasLiveFrame) return;
+    const overlayCount = (showOverlayCursor ? 1 : 0) + (hasExternalGhostPointer ? 1 : 0);
+    const owner: "agent" | "user" | "none" =
+      hasExternalGhostPointer || resolvedAgentCursorActive
+        ? "agent"
+        : hovering || controlMode === "trackpad"
+          ? "user"
+          : "none";
+    const key = `${owner}:${overlayCount}:${hovering}:${resolvedRemoteCursor}`;
+    if (lastCursorDiagKeyRef.current === key) return;
+    lastCursorDiagKeyRef.current = key;
+    trackBrowserCursorState({
+      engine: item.aiBrowserSpaceId ? "cdp" : "portal",
+      owner,
+      overlayCount,
+      hovering,
+      cursorKind: resolvedRemoteCursor,
+    });
+  }, [
+    controlMode,
+    hasExternalGhostPointer,
+    hasLiveFrame,
+    hovering,
+    item.aiBrowserSpaceId,
+    resolvedAgentCursorActive,
+    resolvedRemoteCursor,
+    showOverlayCursor,
+  ]);
 
   return (
     <div
@@ -479,6 +573,7 @@ export function PortalRemoteStage({
       onPointerLeave={() => {
         hoveringRef.current = false;
         setHovering(false);
+        onStagePointerHover?.(null);
         if (dragBtnRef.current) {
           onSendInput({
             type: "pointer",
@@ -579,7 +674,7 @@ export function PortalRemoteStage({
             const ratio = dist / tf.startDist;
             if (Math.abs(ratio - 1) > 0.12) {
               tf.moved = true;
-              onZoomChange(Math.min(4, Math.max(1, Math.round(tf.startZoom * ratio * 10) / 10)));
+              onZoomChange(Math.min(4, Math.max(0.25, Math.round(tf.startZoom * ratio * 10) / 10)));
             } else {
               const sdx = midX - tf.prevMidX;
               const sdy = midY - tf.prevMidY;
@@ -602,7 +697,7 @@ export function PortalRemoteStage({
               }
             }
           }
-          const next = stepTrackpadCursor(cursorNxNy, dx, dy, drawW, drawH);
+          const next = stepTrackpadCursor(cursorNxNy, dx, dy, stageFrameRect.width, stageFrameRect.height);
           setCursorNxNy(next);
           const mods = mergeMods(e);
           queuePointerMove(next.nx, next.ny, dragLocked || tpDragActiveRef.current ? "drag" : "move", "left", mods);
@@ -610,9 +705,11 @@ export function PortalRemoteStage({
         }
 
         if (!item.canInteract) return;
-        const { nx, ny } = clientToNormalized(e.clientX, e.clientY);
+        const pt = clientToNormalized(e.clientX, e.clientY);
+        const { nx, ny } = pt;
         cursorPosRef.current = { nx, ny };
         if (showOverlayCursor) setCursorNxNy({ nx, ny });
+        onStagePointerHover?.({ guestX: pt.guestX, guestY: pt.guestY, inside: pt.inside });
         const mods = mergeMods(e);
         queuePointerMove(
           nx,
@@ -699,7 +796,7 @@ export function PortalRemoteStage({
         if (e.ctrlKey || e.metaKey) {
           e.preventDefault();
           const step = e.deltaY < 0 ? 0.2 : -0.2;
-          const next = Math.min(4, Math.max(1, Math.round((zoom + step) * 10) / 10));
+          const next = Math.min(4, Math.max(0.25, Math.round((zoom + step) * 10) / 10));
           onZoomChange(next);
           return;
         }
@@ -804,8 +901,8 @@ export function PortalRemoteStage({
           key={ripple.id}
           className={`portal-click-ripple${ripple.right ? " is-right" : ""}`}
           style={{
-            left: `${stageSize.width / 2 + pan.x + (drawLeft + ripple.nx * drawW - stageSize.width / 2) * z}px`,
-            top: `${stageSize.height / 2 + pan.y + (drawTop + ripple.ny * drawH - stageSize.height / 2) * z}px`,
+            left: `${stageFrameRect.left + ripple.nx * stageFrameRect.width}px`,
+            top: `${stageFrameRect.top + ripple.ny * stageFrameRect.height}px`,
           }}
           aria-hidden
         />
@@ -887,7 +984,7 @@ export function PortalRemoteStage({
             {dragLocked ? <Lock size={12} /> : <Unlock size={12} />}
             <span>{dragLocked ? "松开拖拽" : "拖拽锁定"}</span>
           </PocketButton>
-          {zoom > 1 ? (
+          {Math.abs(zoom - 1) > 0.01 ? (
             <PocketButton
               size="sm"
               variant="ghost"

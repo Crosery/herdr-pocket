@@ -1,0 +1,301 @@
+/**
+ * Browser diagnostic telemetry and secret-redacted Chinese scenario reproduction report
+ * builder (`BUG-AIB-DIAG-001`).
+ *
+ * Tracks stage geometry fill ratios, cursor ownership / double-cursor / stuck-cursor
+ * states, thumbnail quality decisions, and browser toolbar tool actions in a bounded
+ * ring buffer while forwarding entries into the desktop structured log pipeline.
+ */
+import { log, redact } from "./log";
+
+export type BrowserDiagKind =
+  | "stage.geometry"
+  | "cursor.state"
+  | "tool.action"
+  | "thumb.quality";
+
+export interface BrowserDiagEvent {
+  ts: number;
+  kind: BrowserDiagKind;
+  level: "info" | "warn" | "error";
+  summary: string;
+  data: Record<string, unknown>;
+}
+
+export interface StageGeometrySample {
+  engine: string;
+  stageWidth: number;
+  stageHeight: number;
+  frameWidth: number;
+  frameHeight: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  dpr: number;
+  zoom: number;
+}
+
+export interface CursorStateSample {
+  engine: string;
+  owner: "agent" | "user" | "none";
+  overlayCount: number;
+  hovering: boolean;
+  cursorKind?: string;
+  x?: number;
+  y?: number;
+}
+
+export interface ToolActionSample {
+  engine: string;
+  tool:
+    | "grab"
+    | "annotate"
+    | "markup"
+    | "find"
+    | "zoom"
+    | "viewport"
+    | "color-scheme"
+    | "devtools"
+    | "cookie";
+  phase: "start" | "ok" | "error";
+  detail?: string;
+  durationMs?: number;
+}
+
+export interface ThumbQualitySample {
+  spaceId: string;
+  width: number;
+  height: number;
+  maxChannelStd: number;
+  dominantRatio: number;
+  accepted: boolean;
+  reason?: string;
+}
+
+export interface ScenarioReproSnapshot {
+  engine: string;
+  url?: string;
+  stageRect?: { width: number; height: number };
+  viewport?: { width: number; height: number };
+  cursorOwner?: string;
+  annotationCount?: number;
+  activeTool?: string;
+}
+
+const MAX_DIAG_EVENTS = 80;
+const FILL_RATIO_WARN_THRESHOLD = 0.75;
+const events: BrowserDiagEvent[] = [];
+
+const EXTRA_REDACTIONS: Array<[RegExp, string]> = [
+  [/\b(Bearer|Basic)\s+[^\s;,"']+/gi, "$1 ***"],
+  [/\b((?:set-)?cookie\s*:\s*)[^\r\n]+/gim, "$1***"],
+  [
+    /([?&#](?:token|access_token|auth_token|refresh_token|session|session_id|sessionid|sid|sess|jwt|key|api_key|apikey|secret|password|passwd|code|sig|signature|auth|cookie)=)[^&#\s"']+/gi,
+    "$1***",
+  ],
+  [
+    /(\b(?:sessionid|sessdata|session_id|session|access_token|refresh_token|token|cookie|secret|password|authorization)\s*[:=]\s*)[^;\s,"'&]+/gi,
+    "$1***",
+  ],
+];
+
+function redactDiagText(raw: string): string {
+  let out = redact(raw);
+  for (const [re, rep] of EXTRA_REDACTIONS) {
+    out = out.replace(re, rep);
+  }
+  return out;
+}
+
+function sanitizeDiagData(data: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(data)) {
+    if (v === undefined) continue;
+    if (typeof v === "string") {
+      out[k] = redactDiagText(v).slice(0, 320);
+    } else if (typeof v === "number" || typeof v === "boolean" || v === null) {
+      out[k] = v;
+    } else {
+      try {
+        out[k] = redactDiagText(JSON.stringify(v)).slice(0, 320);
+      } catch {
+        out[k] = redactDiagText(String(v)).slice(0, 160);
+      }
+    }
+  }
+  return out;
+}
+
+function pushDiagEvent(
+  kind: BrowserDiagKind,
+  level: "info" | "warn" | "error",
+  summary: string,
+  data: Record<string, unknown>,
+): void {
+  const cleanSummary = redactDiagText(summary);
+  const cleanData = sanitizeDiagData(data);
+  const entry: BrowserDiagEvent = {
+    ts: Date.now(),
+    kind,
+    level,
+    summary: cleanSummary,
+    data: cleanData,
+  };
+  events.push(entry);
+  if (events.length > MAX_DIAG_EVENTS) {
+    events.splice(0, events.length - MAX_DIAG_EVENTS);
+  }
+  log(level, `browser.${kind}`, cleanSummary, cleanData);
+}
+
+/** Tracks browser stage/frame/viewport geometry and flags shrunken or mismatched frames (`fillRatio < 0.75`). */
+export function trackBrowserStageGeometry(
+  data: StageGeometrySample,
+): { anomalous: boolean; fillRatio: number; reason?: string } {
+  const vpFillW = data.viewportWidth > 0 ? data.frameWidth / data.viewportWidth : 1;
+  const vpFillH = data.viewportHeight > 0 ? data.frameHeight / data.viewportHeight : 1;
+  const vpFill = Math.min(vpFillW, vpFillH);
+
+  const stageFillMax =
+    data.stageWidth > 0 && data.stageHeight > 0
+      ? Math.max(data.frameWidth / data.stageWidth, data.frameHeight / data.stageHeight)
+      : 1;
+
+  const effectiveFill = data.zoom < 0.99 ? vpFill : Math.min(vpFill, stageFillMax);
+  const fillRatio = Number(Math.max(0, Math.min(1, effectiveFill)).toFixed(3));
+
+  const anomalous =
+    data.frameWidth <= 0 ||
+    data.frameHeight <= 0 ||
+    fillRatio < FILL_RATIO_WARN_THRESHOLD;
+
+  const reason = anomalous
+    ? `画面填充率异常 (${Math.round(fillRatio * 100)}%，帧 ${Math.round(data.frameWidth)}×${Math.round(data.frameHeight)} / 视口 ${Math.round(data.viewportWidth)}×${Math.round(data.viewportHeight)} / 舞台 ${Math.round(data.stageWidth)}×${Math.round(data.stageHeight)})`
+    : undefined;
+
+  const summary = anomalous
+    ? `[${data.engine}] ${reason}`
+    : `[${data.engine}] 舞台几何正常 (${Math.round(data.frameWidth)}×${Math.round(data.frameHeight)}, fill=${Math.round(fillRatio * 100)}%)`;
+
+  pushDiagEvent("stage.geometry", anomalous ? "warn" : "info", summary, {
+    ...data,
+    fillRatio,
+    anomalous,
+    ...(reason ? { reason } : {}),
+  });
+
+  return anomalous ? { anomalous: true, fillRatio, reason } : { anomalous: false, fillRatio };
+}
+
+/** Tracks cursor ownership and overlay count, flagging double cursors (`overlayCount > 1`) and stuck idle cursors (`owner === "none" && overlayCount > 0`). */
+export function trackBrowserCursorState(
+  data: CursorStateSample,
+): { anomalous: boolean; reason?: string } {
+  let reason: string | undefined;
+  if (data.overlayCount > 1) {
+    reason = `检测到重复光标叠加 (overlayCount=${data.overlayCount}, owner=${data.owner})`;
+  } else if (data.owner === "none" && data.overlayCount > 0) {
+    reason = `空闲态残留伪光标 (owner=none, overlayCount=${data.overlayCount})`;
+  }
+
+  const anomalous = Boolean(reason);
+  const summary = anomalous
+    ? `[${data.engine}] ${reason}`
+    : `[${data.engine}] 光标状态正常 (owner=${data.owner}, overlays=${data.overlayCount}, hovering=${data.hovering})`;
+
+  pushDiagEvent("cursor.state", anomalous ? "warn" : "info", summary, {
+    ...data,
+    anomalous,
+    ...(reason ? { reason } : {}),
+  });
+
+  return anomalous ? { anomalous: true, reason } : { anomalous: false };
+}
+
+/** Records browser parity toolbar actions (`grab`, `annotate`, `markup`, `find`, `zoom`, `viewport`, `color-scheme`, `devtools`, `cookie`). */
+export function trackBrowserToolAction(data: ToolActionSample): void {
+  const level: "info" | "error" = data.phase === "error" ? "error" : "info";
+  const cleanDetail = data.detail ? redactDiagText(data.detail) : "";
+  const dur = typeof data.durationMs === "number" ? ` (${Math.round(data.durationMs)}ms)` : "";
+  const summary = `[${data.engine}] 工具 ${data.tool} · ${data.phase}${dur}${cleanDetail ? `：${cleanDetail}` : ""}`;
+  pushDiagEvent("tool.action", level, summary, {
+    engine: data.engine,
+    tool: data.tool,
+    phase: data.phase,
+    ...(cleanDetail ? { detail: cleanDetail } : {}),
+    ...(typeof data.durationMs === "number" ? { durationMs: data.durationMs } : {}),
+  });
+}
+
+/** Records thumbnail pixel-quality guard outcomes (accepted vs rejected solid/collapsed frames). */
+export function trackBrowserThumbQuality(data: ThumbQualitySample): void {
+  const level: "info" | "warn" = data.accepted ? "info" : "warn";
+  const summary = data.accepted
+    ? `缩略图校验通过 (${data.spaceId}, ${data.width}×${data.height}, std=${data.maxChannelStd.toFixed(1)})`
+    : `拦截异常缩略图 (${data.spaceId}, ${data.width}×${data.height}, std=${data.maxChannelStd.toFixed(1)}, dom=${(data.dominantRatio * 100).toFixed(1)}%, reason=${data.reason ?? "invalid"})`;
+  pushDiagEvent("thumb.quality", level, summary, { ...data });
+}
+
+/** Returns recent diagnostic events (oldest-to-newest, optionally capped to the latest `limit`). */
+export function getRecentBrowserDiagEvents(limit?: number): BrowserDiagEvent[] {
+  if (limit === undefined) return events.slice();
+  const n = Math.max(0, Math.floor(limit));
+  return n === 0 ? [] : events.slice(-n);
+}
+
+/** Clears the in-memory diagnostic ring buffer. */
+export function clearBrowserDiagEvents(): void {
+  events.length = 0;
+}
+
+function formatDiagTime(ts: number): string {
+  const d = new Date(ts);
+  const pad = (n: number, w = 2) => String(n).padStart(w, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+}
+
+/** Formats a structured, secret-redacted Chinese scenario reproduction report for 1-click issue sharing. */
+export function formatScenarioReproReport(snapshot: ScenarioReproSnapshot): string {
+  const recent = getRecentBrowserDiagEvents(25);
+  const anomalies = recent.filter((e) => e.level === "warn" || e.level === "error");
+  const safeUrl = snapshot.url ? redactDiagText(snapshot.url) : "(未打开页面)";
+  const stageText = snapshot.stageRect
+    ? `${Math.round(snapshot.stageRect.width)}×${Math.round(snapshot.stageRect.height)}`
+    : "未知";
+  const viewportText = snapshot.viewport
+    ? `${Math.round(snapshot.viewport.width)}×${Math.round(snapshot.viewport.height)}`
+    : "未知";
+
+  const lines: string[] = [
+    "# Herdr Pocket 浏览器场景复现报告",
+    "",
+    "## 当前状态快照",
+    `- 引擎：${snapshot.engine}`,
+    `- 页面：${safeUrl}`,
+    `- 舞台尺寸：${stageText}`,
+    `- 视口尺寸：${viewportText}`,
+    `- 光标归属：${snapshot.cursorOwner || "未知"}`,
+    `- 当前工具：${snapshot.activeTool || "无"}`,
+    `- 批注数量：${snapshot.annotationCount ?? 0}`,
+    "",
+    `## 异常告警 (${anomalies.length})`,
+  ];
+
+  if (anomalies.length === 0) {
+    lines.push("- 未检测到明显异常告警");
+  } else {
+    for (const item of anomalies.slice(-10)) {
+      lines.push(`- [${item.level.toUpperCase()}] ${formatDiagTime(item.ts)} (${item.kind}) ${item.summary}`);
+    }
+  }
+
+  lines.push("", `## 诊断事件时间线 (最近 ${recent.length} 条)`);
+  if (recent.length === 0) {
+    lines.push("- 暂无诊断事件记录");
+  } else {
+    for (const item of recent) {
+      lines.push(`- ${formatDiagTime(item.ts)} [${item.level.toUpperCase()}] [${item.kind}] ${item.summary}`);
+    }
+  }
+
+  return redactDiagText(lines.join("\n"));
+}

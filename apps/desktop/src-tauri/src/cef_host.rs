@@ -2882,6 +2882,86 @@ pub async fn cef_tab_devtools(tab_id: String) -> Result<(), String> {
     Ok(())
 }
 
+const CEF_MIN_ZOOM_FACTOR: f64 = 0.25;
+const CEF_MAX_ZOOM_FACTOR: f64 = 3.0;
+
+fn clamp_cef_zoom_factor(factor: f64) -> f64 {
+    if factor.is_finite() {
+        factor.clamp(CEF_MIN_ZOOM_FACTOR, CEF_MAX_ZOOM_FACTOR)
+    } else {
+        1.0
+    }
+}
+
+fn validate_cef_tab_id(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains("..")
+    {
+        return Err("CEF 标签页编号无效".into());
+    }
+    Ok(trimmed)
+}
+
+/// Evaluates JavaScript inside a CEF tab via DevTools `Runtime.evaluate` and returns the JSON value.
+/// Accepts either `id` or `tabId` (and `js` or `expr`) from the Tauri frontend bridge.
+#[tauri::command]
+pub async fn cef_tab_eval(
+    id: Option<String>,
+    tab_id: Option<String>,
+    js: Option<String>,
+    expr: Option<String>,
+) -> Result<Value, String> {
+    let resolved_id = id
+        .or(tab_id)
+        .ok_or_else(|| "缺少 CEF 标签页编号".to_string())?;
+    let clean_id = validate_cef_tab_id(&resolved_id)?;
+    let script = js.or(expr).unwrap_or_default();
+    #[derive(Deserialize)]
+    struct Reply {
+        #[serde(default)]
+        ok: Option<bool>,
+        #[serde(default)]
+        result: Value,
+        #[serde(default)]
+        error: Option<String>,
+    }
+    let reply: Reply = cef_post_json(
+        &format!("/v1/tabs/{clean_id}/eval"),
+        &json!({ "js": script, "expr": script }),
+    )
+    .await?;
+    if reply.ok == Some(false) {
+        return Err(reply.error.unwrap_or_else(|| "CEF 脚本执行失败".into()));
+    }
+    Ok(reply.result)
+}
+
+/// Sets page zoom factor for a CEF tab, clamped to `[0.25, 3.0]`.
+#[tauri::command]
+pub async fn cef_tab_set_zoom(
+    id: Option<String>,
+    tab_id: Option<String>,
+    factor: f64,
+) -> Result<(), String> {
+    let resolved_id = id
+        .or(tab_id)
+        .ok_or_else(|| "缺少 CEF 标签页编号".to_string())?;
+    let clean_id = validate_cef_tab_id(&resolved_id)?;
+    let clamped = clamp_cef_zoom_factor(factor);
+    let _: Value = cef_post_json(
+        &format!("/v1/tabs/{clean_id}/zoom"),
+        &json!({ "factor": clamped }),
+    )
+    .await?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn cef_tab_frame_png(tab_id: String) -> Result<String, String> {
     let bridge = ensure_running_bridge().await?;
@@ -3193,5 +3273,22 @@ mod tests {
         assert_eq!((seq2, w2, h2), (2, 128, 128));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cef_zoom_clamping_and_tab_id_validation() {
+        assert_eq!(clamp_cef_zoom_factor(0.1), 0.25);
+        assert_eq!(clamp_cef_zoom_factor(0.5), 0.5);
+        assert_eq!(clamp_cef_zoom_factor(1.5), 1.5);
+        assert_eq!(clamp_cef_zoom_factor(5.0), 3.0);
+        assert_eq!(clamp_cef_zoom_factor(f64::NAN), 1.0);
+        assert_eq!(clamp_cef_zoom_factor(f64::INFINITY), 1.0);
+
+        assert_eq!(validate_cef_tab_id("cef-1").unwrap(), "cef-1");
+        assert_eq!(validate_cef_tab_id(" ai-sp-1-p1 ").unwrap(), "ai-sp-1-p1");
+        assert!(validate_cef_tab_id("").is_err());
+        assert!(validate_cef_tab_id("../escape").is_err());
+        assert!(validate_cef_tab_id("a/b").is_err());
+        assert!(validate_cef_tab_id("a?q=1").is_err());
     }
 }

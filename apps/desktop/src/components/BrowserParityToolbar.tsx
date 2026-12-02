@@ -10,6 +10,7 @@ import {
   Copy,
   Crosshair,
   ExternalLink,
+  FileText,
   Globe,
   LayoutGrid,
   MessageSquarePlus,
@@ -499,6 +500,7 @@ export interface BrowserParityMoreMenuProps {
   onViewportPresetChange: (presetId: string) => void;
   onSiteColorSchemeChange: (scheme: SiteColorScheme) => void;
   onOpenDevTools: () => void;
+  onCopyReproReport?: () => void;
   onSplitBeside?: () => void;
   onOpenExternal: () => void;
   onRequestDeleteSpace?: () => void;
@@ -531,6 +533,7 @@ export function BrowserParityMoreMenu({
   onViewportPresetChange,
   onSiteColorSchemeChange,
   onOpenDevTools,
+  onCopyReproReport,
   onSplitBeside,
   onOpenExternal,
   onRequestDeleteSpace,
@@ -791,6 +794,22 @@ export function BrowserParityMoreMenu({
         </span>
         <span className="aib-menu-label">开发者工具</span>
       </button>
+      {onCopyReproReport ? (
+        <button
+          type="button"
+          role="menuitem"
+          className="aib-menu-item"
+          onClick={() => {
+            onClose();
+            onCopyReproReport();
+          }}
+        >
+          <span className="aib-menu-icon is-debug">
+            <FileText size={13} />
+          </span>
+          <span className="aib-menu-label">复制场景复现报告</span>
+        </button>
+      ) : null}
       {onSplitBeside ? (
         <button
           type="button"

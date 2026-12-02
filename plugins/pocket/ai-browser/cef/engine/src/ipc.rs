@@ -1,9 +1,9 @@
 //! Authenticated loopback HTTP/1.1 control server & `cef-bridge.json` management.
 
 use crate::engine::{
-    self, CookieInput, CreateTabRequest, DevToolsRequest, EngineConfig, EngineState, InputEvent,
-    NavigateTabRequest, ResizeTabRequest, ResolvePromptRequest, VisibilityRequest, CEF_VERSION_STR,
-    CHROMIUM_VERSION_STR, ENGINE_VERSION,
+    self, CookieInput, CreateTabRequest, DevToolsRequest, EngineConfig, EngineState,
+    EvalTabRequest, InputEvent, NavigateTabRequest, ResizeTabRequest, ResolvePromptRequest,
+    VisibilityRequest, ZoomTabRequest, CEF_VERSION_STR, CHROMIUM_VERSION_STR, ENGINE_VERSION,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -521,6 +521,64 @@ fn handle_connection(mut stream: TcpStream, state: &EngineState) {
                                     400,
                                     "Bad Request",
                                     json!({ "error": e }),
+                                ),
+                            }
+                            return;
+                        }
+                        ("POST", "eval") => {
+                            let req: EvalTabRequest = match serde_json::from_slice(body) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    send_json(
+                                        &mut stream,
+                                        400,
+                                        "Bad Request",
+                                        json!({ "ok": false, "error": format!("invalid json: {e}") }),
+                                    );
+                                    return;
+                                }
+                            };
+                            match engine::eval_tab(tab_id, req) {
+                                Ok(result) => send_json(
+                                    &mut stream,
+                                    200,
+                                    "OK",
+                                    json!({ "ok": true, "result": result }),
+                                ),
+                                Err(e) => send_json(
+                                    &mut stream,
+                                    400,
+                                    "Bad Request",
+                                    json!({ "ok": false, "error": e }),
+                                ),
+                            }
+                            return;
+                        }
+                        ("POST", "zoom") => {
+                            let req: ZoomTabRequest = match serde_json::from_slice(body) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    send_json(
+                                        &mut stream,
+                                        400,
+                                        "Bad Request",
+                                        json!({ "ok": false, "error": format!("invalid json: {e}") }),
+                                    );
+                                    return;
+                                }
+                            };
+                            match engine::set_tab_zoom(tab_id, req.factor) {
+                                Ok(level) => send_json(
+                                    &mut stream,
+                                    200,
+                                    "OK",
+                                    json!({ "ok": true, "level": level }),
+                                ),
+                                Err(e) => send_json(
+                                    &mut stream,
+                                    400,
+                                    "Bad Request",
+                                    json!({ "ok": false, "error": e }),
                                 ),
                             }
                             return;

@@ -1829,6 +1829,16 @@ export function cefTabDevtools(tabId: string): Promise<void> {
   return call<void>("cef_tab_devtools", { tabId });
 }
 
+/** Evaluates JavaScript in standalone CEF tab `id` and resolves to the JSON-serialized result. */
+export function cefTabEval<T = unknown>(id: string, js: string): Promise<T> {
+  return call<T>("cef_tab_eval", { id, js });
+}
+
+/** Sets zoom scale factor for standalone CEF tab `id` (clamped in Rust to `[0.25, 3.0]`). */
+export function cefTabSetZoom(id: string, factor: number): Promise<void> {
+  return isTauri() ? call<void>("cef_tab_set_zoom", { id, factor }).catch(() => {}) : Promise.resolve();
+}
+
 export function onCefDialog(cb: (ev: { tabId: string; prompt: CefJsDialogPrompt | null }) => void): () => void {
   return listenTauri("cef://dialog", cb);
 }

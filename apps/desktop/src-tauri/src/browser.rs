@@ -46,6 +46,25 @@ const MAX_DOWNGRADE_RETRIES: u32 = 1;
 const MIN_ZOOM_FACTOR: f64 = 0.25;
 const MAX_ZOOM_FACTOR: f64 = 3.0;
 const MAX_SCREENSHOT_WIDTH_PT: f64 = 2560.0;
+const MIN_PANEL_BOUND_PT: f64 = 64.0;
+const DEFAULT_OPEN_WIDTH_PT: f64 = 1024.0;
+const DEFAULT_OPEN_HEIGHT_PT: f64 = 680.0;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MIN_SNAPSHOT_WIDTH_PT: f64 = 120.0;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MIN_SNAPSHOT_HEIGHT_PT: f64 = 80.0;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MIN_SNAPSHOT_ASPECT: f64 = 0.25;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MAX_SNAPSHOT_ASPECT: f64 = 5.0;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MIN_SNAPSHOT_PIXEL_WIDTH: usize = 64;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MIN_SNAPSHOT_PIXEL_HEIGHT: usize = 40;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const SNAPSHOT_FLAT_STD_THRESHOLD: f64 = 4.5;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const SNAPSHOT_FLAT_DOMINANT_THRESHOLD: f64 = 0.97;
 static GUEST_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 /// The panels' own WKWebsiteDataStore (macOS 14+); any fixed UUID works, it only has to stay the same.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -921,12 +940,277 @@ fn builder(app: &AppHandle, id: &str, label: &str, url: Url) -> WebviewBuilder<t
     b
 }
 
+pub(crate) fn should_apply_bounds(width: f64, height: f64) -> bool {
+    width.is_finite()
+        && height.is_finite()
+        && width >= MIN_PANEL_BOUND_PT
+        && height >= MIN_PANEL_BOUND_PT
+}
+
+pub(crate) fn normalize_open_rect(
+    rect: Rect,
+    window_fallback: Option<(f64, f64)>,
+) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+    let fin = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let pos = LogicalPosition::new(fin(rect.x).max(0.0), fin(rect.y).max(0.0));
+    let (w, h) = if should_apply_bounds(rect.width, rect.height) {
+        (rect.width, rect.height)
+    } else if let Some((fw, fh)) = window_fallback.filter(|&(w, h)| should_apply_bounds(w, h)) {
+        (fw, fh)
+    } else {
+        (DEFAULT_OPEN_WIDTH_PT, DEFAULT_OPEN_HEIGHT_PT)
+    };
+    (pos, LogicalSize::new(w, h))
+}
+
 fn clamp(rect: Rect) -> (LogicalPosition<f64>, LogicalSize<f64>) {
     let fin = |v: f64| if v.is_finite() { v } else { 0.0 };
     (
         LogicalPosition::new(fin(rect.x).max(0.0), fin(rect.y).max(0.0)),
         LogicalSize::new(fin(rect.width).max(1.0), fin(rect.height).max(1.0)),
     )
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn is_valid_snapshot_view_size(width: f64, height: f64) -> bool {
+    if !width.is_finite() || !height.is_finite() {
+        return false;
+    }
+    if width < MIN_SNAPSHOT_WIDTH_PT || height < MIN_SNAPSHOT_HEIGHT_PT {
+        return false;
+    }
+    let aspect = width / height;
+    aspect.is_finite() && (MIN_SNAPSHOT_ASPECT..=MAX_SNAPSHOT_ASPECT).contains(&aspect)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) struct SnapshotQualityStats {
+    pub max_channel_std: f64,
+    pub dominant_ratio: f64,
+    pub width: usize,
+    pub height: usize,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn validate_snapshot_rgba(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    bytes_per_row: usize,
+    samples_per_pixel: usize,
+) -> Result<SnapshotQualityStats, &'static str> {
+    if width < MIN_SNAPSHOT_PIXEL_WIDTH || height < MIN_SNAPSHOT_PIXEL_HEIGHT {
+        return Err("snapshot dimensions below minimum threshold");
+    }
+    let aspect = (width as f64) / (height as f64);
+    if !aspect.is_finite() || !(MIN_SNAPSHOT_ASPECT..=MAX_SNAPSHOT_ASPECT).contains(&aspect) {
+        return Err("snapshot aspect ratio out of range");
+    }
+    if samples_per_pixel < 3 {
+        return Err("snapshot samples_per_pixel must be at least 3");
+    }
+    let row_bytes = width
+        .checked_mul(samples_per_pixel)
+        .ok_or("snapshot row byte overflow")?;
+    if bytes_per_row < row_bytes {
+        return Err("snapshot bytes_per_row smaller than row width");
+    }
+    let required_bytes = height
+        .checked_sub(1)
+        .and_then(|h| h.checked_mul(bytes_per_row))
+        .and_then(|off| off.checked_add(row_bytes))
+        .ok_or("snapshot buffer size overflow")?;
+    if pixels.len() < required_bytes {
+        return Err("snapshot pixel buffer truncated");
+    }
+
+    let total_px = width.saturating_mul(height);
+    let step = if total_px > 524_288 {
+        ((total_px as f64) / 262_144.0).sqrt().ceil().max(1.0) as usize
+    } else {
+        1
+    };
+
+    let mut sum_r = 0.0_f64;
+    let mut sum_g = 0.0_f64;
+    let mut sum_b = 0.0_f64;
+    let mut sum_r2 = 0.0_f64;
+    let mut sum_g2 = 0.0_f64;
+    let mut sum_b2 = 0.0_f64;
+    let mut count: u64 = 0;
+    let mut bins = vec![0u32; 4096];
+
+    let sample_rgb = |row: &[u8], x: usize| -> (u8, u8, u8) {
+        let off = x * samples_per_pixel;
+        let r = row[off];
+        let g = row[off + 1];
+        let b = row[off + 2];
+        if samples_per_pixel >= 4 {
+            let a = row[off + 3];
+            if a == 255 {
+                (r, g, b)
+            } else if a == 0 {
+                (255, 255, 255)
+            } else {
+                let a16 = a as u16;
+                let inv = 255 - a16;
+                (
+                    ((r as u16 * a16 + 255 * inv + 127) / 255) as u8,
+                    ((g as u16 * a16 + 255 * inv + 127) / 255) as u8,
+                    ((b as u16 * a16 + 255 * inv + 127) / 255) as u8,
+                )
+            }
+        } else {
+            (r, g, b)
+        }
+    };
+
+    for y in (0..height).step_by(step) {
+        let row = &pixels[y * bytes_per_row..y * bytes_per_row + row_bytes];
+        for x in (0..width).step_by(step) {
+            let (r, g, b) = sample_rgb(row, x);
+            let rf = r as f64;
+            let gf = g as f64;
+            let bf = b as f64;
+            sum_r += rf;
+            sum_g += gf;
+            sum_b += bf;
+            sum_r2 += rf * rf;
+            sum_g2 += gf * gf;
+            sum_b2 += bf * bf;
+            let bin = (((r >> 4) as usize) << 8)
+                | (((g >> 4) as usize) << 4)
+                | ((b >> 4) as usize);
+            bins[bin] += 1;
+            count += 1;
+        }
+    }
+
+    if count == 0 {
+        return Err("snapshot contained no sampled pixels");
+    }
+    let n = count as f64;
+    let mean_r = sum_r / n;
+    let mean_g = sum_g / n;
+    let mean_b = sum_b / n;
+    let std_r = (sum_r2 / n - mean_r * mean_r).max(0.0).sqrt();
+    let std_g = (sum_g2 / n - mean_g * mean_g).max(0.0).sqrt();
+    let std_b = (sum_b2 / n - mean_b * mean_b).max(0.0).sqrt();
+    let max_channel_std = std_r.max(std_g).max(std_b);
+
+    let max_bin = bins.into_iter().max().unwrap_or(0) as f64;
+    let mut dominant_ratio = max_bin / n;
+
+    if max_channel_std < SNAPSHOT_FLAT_STD_THRESHOLD
+        && dominant_ratio < SNAPSHOT_FLAT_DOMINANT_THRESHOLD
+    {
+        let mut near_mean: u64 = 0;
+        for y in (0..height).step_by(step) {
+            let row = &pixels[y * bytes_per_row..y * bytes_per_row + row_bytes];
+            for x in (0..width).step_by(step) {
+                let (r, g, b) = sample_rgb(row, x);
+                if (r as f64 - mean_r).abs() <= 12.0
+                    && (g as f64 - mean_g).abs() <= 12.0
+                    && (b as f64 - mean_b).abs() <= 12.0
+                {
+                    near_mean += 1;
+                }
+            }
+        }
+        dominant_ratio = dominant_ratio.max((near_mean as f64) / n);
+    }
+
+    if max_channel_std < SNAPSHOT_FLAT_STD_THRESHOLD
+        && dominant_ratio >= SNAPSHOT_FLAT_DOMINANT_THRESHOLD
+    {
+        return Err("snapshot rejected: flat or monochrome frame");
+    }
+
+    Ok(SnapshotQualityStats {
+        max_channel_std,
+        dominant_ratio,
+        width,
+        height,
+    })
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn flatten_bitmap_to_opaque_white_rgb(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    bytes_per_row: usize,
+    samples_per_pixel: usize,
+    has_alpha: bool,
+    alpha_first: bool,
+    non_premultiplied: bool,
+) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || samples_per_pixel < 3 {
+        return None;
+    }
+    let src_row_bytes = width.checked_mul(samples_per_pixel)?;
+    if bytes_per_row < src_row_bytes {
+        return None;
+    }
+    let required = height
+        .checked_sub(1)?
+        .checked_mul(bytes_per_row)?
+        .checked_add(src_row_bytes)?;
+    if src.len() < required {
+        return None;
+    }
+    let dst_row_bytes = width.checked_mul(3)?;
+    let mut out = vec![255u8; dst_row_bytes.checked_mul(height)?];
+    for y in 0..height {
+        let srow = &src[y * bytes_per_row..y * bytes_per_row + src_row_bytes];
+        let drow = &mut out[y * dst_row_bytes..(y + 1) * dst_row_bytes];
+        for x in 0..width {
+            let soff = x * samples_per_pixel;
+            let doff = x * 3;
+            let (r, g, b) = if has_alpha && samples_per_pixel >= 4 {
+                let (cr, cg, cb, a) = if alpha_first {
+                    (srow[soff + 1], srow[soff + 2], srow[soff + 3], srow[soff])
+                } else {
+                    (srow[soff], srow[soff + 1], srow[soff + 2], srow[soff + 3])
+                };
+                if a == 255 {
+                    (cr, cg, cb)
+                } else if a == 0 {
+                    (255, 255, 255)
+                } else if non_premultiplied {
+                    let a16 = a as u16;
+                    let inv = 255 - a16;
+                    (
+                        ((cr as u16 * a16 + 255 * inv + 127) / 255) as u8,
+                        ((cg as u16 * a16 + 255 * inv + 127) / 255) as u8,
+                        ((cb as u16 * a16 + 255 * inv + 127) / 255) as u8,
+                    )
+                } else {
+                    let inv = 255 - a;
+                    (
+                        cr.saturating_add(inv),
+                        cg.saturating_add(inv),
+                        cb.saturating_add(inv),
+                    )
+                }
+            } else if alpha_first && samples_per_pixel >= 4 {
+                (srow[soff + 1], srow[soff + 2], srow[soff + 3])
+            } else {
+                (srow[soff], srow[soff + 1], srow[soff + 2])
+            };
+            drow[doff] = r;
+            drow[doff + 1] = g;
+            drow[doff + 2] = b;
+        }
+    }
+    Some(out)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_snapshot_url(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
 }
 
 fn parse_target(app: &AppHandle, input: &str) -> Result<Url, String> {
@@ -952,9 +1236,13 @@ fn parse_target(app: &AppHandle, input: &str) -> Result<Url, String> {
 
 fn open(app: &AppHandle, id: &str, url: &str, rect: Rect) -> Result<(), String> {
     let label = label_for(id)?;
-    let (pos, size) = clamp(rect);
     // A second open for the same id: the UI came back to the page. Show it where it is now, no reload.
+    // Never shrink or flash an existing panel when the caller reports collapsed (< 64x64) layout bounds.
     if let Some(w) = app.get_webview(&label) {
+        if !should_apply_bounds(rect.width, rect.height) {
+            return Ok(());
+        }
+        let (pos, size) = clamp(rect);
         w.set_position(pos).map_err(|e| e.to_string())?;
         w.set_size(size).map_err(|e| e.to_string())?;
         return w.show().map_err(|e| e.to_string());
@@ -972,6 +1260,17 @@ fn open(app: &AppHandle, id: &str, url: &str, rect: Rect) -> Result<(), String> 
     let window = app
         .get_window("main")
         .ok_or_else(|| "找不到主窗口".to_string())?;
+    let window_fallback = window.inner_size().ok().and_then(|phys| {
+        let scale = window
+            .scale_factor()
+            .ok()
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0);
+        let w = (phys.width as f64) / scale;
+        let h = (phys.height as f64) / scale;
+        should_apply_bounds(w, h).then_some((w, h))
+    });
+    let (pos, size) = normalize_open_rect(rect, window_fallback);
     let clear_first = pending_marker(app).is_some_and(|p| p.exists());
     let reset_cache = !clear_first && http_cache_needs_reset(app);
     let first_url = if clear_first || reset_cache {
@@ -1128,6 +1427,9 @@ pub async fn browser_open(
 
 #[tauri::command]
 pub async fn browser_set_bounds(app: AppHandle, id: String, rect: Rect) -> Result<(), String> {
+    if !should_apply_bounds(rect.width, rect.height) {
+        return Ok(());
+    }
     let w = panel(&app, &id)?;
     let (pos, size) = clamp(rect);
     w.set_position(pos).map_err(|e| e.to_string())?;
@@ -1218,12 +1520,18 @@ fn encode_base64(input: &[u8]) -> String {
 }
 
 /// Captures a compact JPEG thumbnail (`data:image/jpeg;base64,...`) of an open native browser panel
-/// for Browser Spaces Hub preview cards. TIFF->JPEG encoding runs off the main AppKit thread.
+/// for Browser Spaces Hub preview cards. TIFF->opaque RGB validation & JPEG encoding run off the main AppKit thread.
 #[tauri::command]
 pub async fn browser_snapshot(app: AppHandle, id: String) -> Result<Option<String>, String> {
     let Ok(w) = panel(&app, &id) else {
         return Ok(None);
     };
+    let Ok(url) = w.url() else {
+        return Ok(None);
+    };
+    if !is_snapshot_url(&url) {
+        return Ok(None);
+    }
     #[cfg(target_os = "macos")]
     {
         let (tx, rx) = tokio::sync::oneshot::channel::<Option<Vec<u8>>>();
@@ -1236,7 +1544,15 @@ pub async fn browser_snapshot(app: AppHandle, id: String) -> Result<Option<Strin
                 }
                 return;
             };
-            let wk: &objc2_web_kit::WKWebView = unsafe { &*(platform.inner() as *const objc2_web_kit::WKWebView) };
+            let wk: &objc2_web_kit::WKWebView =
+                unsafe { &*(platform.inner() as *const objc2_web_kit::WKWebView) };
+            let view_size = wk.bounds().size;
+            if !is_valid_snapshot_view_size(view_size.width, view_size.height) {
+                if let Some(t) = tx_cell.lock().ok().and_then(|mut g| g.take()) {
+                    let _ = t.send(None);
+                }
+                return;
+            }
             let cfg = unsafe { objc2_web_kit::WKSnapshotConfiguration::new(mtm) };
             // 320pt = 640px on 2x Retina: sharp in Hub cards while cutting TIFF size ~3x.
             let width = objc2_foundation::NSNumber::new_f64(320.0);
@@ -1271,16 +1587,99 @@ pub async fn browser_snapshot(app: AppHandle, id: String) -> Result<Option<Strin
             }
             return Ok(None);
         }
-        let Some(tiff_bytes) = (match tokio::time::timeout(std::time::Duration::from_secs(3), rx).await {
-            Ok(Ok(val)) => val,
-            _ => None,
-        }) else {
+        let Some(tiff_bytes) =
+            (match tokio::time::timeout(std::time::Duration::from_secs(3), rx).await {
+                Ok(Ok(val)) => val,
+                _ => None,
+            })
+        else {
             return Ok(None);
         };
         let encoded = tokio::task::spawn_blocking(move || -> Option<String> {
             unsafe {
+                use objc2::AnyThread;
                 let data = objc2_foundation::NSData::with_bytes(&tiff_bytes);
                 let rep = objc2_app_kit::NSBitmapImageRep::imageRepWithData(&data)?;
+                let width = usize::try_from(rep.pixelsWide()).ok()?;
+                let height = usize::try_from(rep.pixelsHigh()).ok()?;
+                let bytes_per_row = usize::try_from(rep.bytesPerRow()).ok()?;
+                let samples_per_pixel = usize::try_from(rep.samplesPerPixel()).ok()?;
+                let bits_per_sample = rep.bitsPerSample();
+                let raw_ptr = rep.bitmapData();
+                if width == 0
+                    || height == 0
+                    || bytes_per_row == 0
+                    || samples_per_pixel < 3
+                    || bits_per_sample != 8
+                    || rep.isPlanar()
+                    || raw_ptr.is_null()
+                {
+                    return None;
+                }
+                let total_bytes = bytes_per_row.checked_mul(height)?;
+                let raw_pixels = std::slice::from_raw_parts(raw_ptr, total_bytes);
+                let fmt = rep.bitmapFormat();
+                let has_alpha = rep.hasAlpha();
+                let alpha_first = fmt.contains(objc2_app_kit::NSBitmapFormat::AlphaFirst);
+                let non_premultiplied =
+                    fmt.contains(objc2_app_kit::NSBitmapFormat::AlphaNonpremultiplied);
+
+                let opaque_rgb = flatten_bitmap_to_opaque_white_rgb(
+                    raw_pixels,
+                    width,
+                    height,
+                    bytes_per_row,
+                    samples_per_pixel,
+                    has_alpha,
+                    alpha_first,
+                    non_premultiplied,
+                )?;
+                let rgb_row_bytes = width.checked_mul(3)?;
+                let stats = match validate_snapshot_rgba(&opaque_rgb, width, height, rgb_row_bytes, 3)
+                {
+                    Ok(s) => s,
+                    Err(reason) => {
+                        logging::debug(
+                            "browser",
+                            "dropped degenerate browser snapshot",
+                            json!({ "reason": reason, "width": width, "height": height }),
+                        );
+                        return None;
+                    }
+                };
+                let _ = (
+                    stats.max_channel_std,
+                    stats.dominant_ratio,
+                    stats.width,
+                    stats.height,
+                );
+
+                let opaque_rep = objc2_app_kit::NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                    objc2_app_kit::NSBitmapImageRep::alloc(),
+                    std::ptr::null_mut(),
+                    width as objc2_foundation::NSInteger,
+                    height as objc2_foundation::NSInteger,
+                    8,
+                    3,
+                    false,
+                    false,
+                    objc2_app_kit::NSCalibratedRGBColorSpace,
+                    rgb_row_bytes as objc2_foundation::NSInteger,
+                    24,
+                )?;
+                let dst_ptr = opaque_rep.bitmapData();
+                let dst_bpr = usize::try_from(opaque_rep.bytesPerRow()).ok()?;
+                if dst_ptr.is_null() || dst_bpr < rgb_row_bytes {
+                    return None;
+                }
+                let dst_total = dst_bpr.checked_mul(height)?;
+                let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, dst_total);
+                for y in 0..height {
+                    let src_row = &opaque_rgb[y * rgb_row_bytes..(y + 1) * rgb_row_bytes];
+                    let dst_row = &mut dst_slice[y * dst_bpr..y * dst_bpr + rgb_row_bytes];
+                    dst_row.copy_from_slice(src_row);
+                }
+
                 let key = objc2_app_kit::NSImageCompressionFactor;
                 for quality in [0.60_f64, 0.40_f64] {
                     let val = objc2_foundation::NSNumber::new_f64(quality);
@@ -1291,7 +1690,7 @@ pub async fn browser_snapshot(app: AppHandle, id: String) -> Result<Option<Strin
                         &[key],
                         &[val.as_ref() as &objc2::runtime::AnyObject],
                     );
-                    if let Some(jpeg) = rep.representationUsingType_properties(
+                    if let Some(jpeg) = opaque_rep.representationUsingType_properties(
                         objc2_app_kit::NSBitmapImageFileType::JPEG,
                         &props,
                     ) {
@@ -2567,9 +2966,15 @@ pub async fn browser_capture_screenshot(
             };
             let wk: &objc2_web_kit::WKWebView =
                 unsafe { &*(platform.inner() as *const objc2_web_kit::WKWebView) };
+            let view_size = wk.bounds().size;
+            if !is_valid_snapshot_view_size(view_size.width, view_size.height) {
+                if let Some(t) = tx_cell.lock().ok().and_then(|mut g| g.take()) {
+                    let _ = t.send(None);
+                }
+                return;
+            }
             let cfg = unsafe { objc2_web_kit::WKSnapshotConfiguration::new(mtm) };
-            let view_width = wk.bounds().size.width;
-            if view_width > MAX_SCREENSHOT_WIDTH_PT {
+            if view_size.width > MAX_SCREENSHOT_WIDTH_PT {
                 let capped = objc2_foundation::NSNumber::new_f64(MAX_SCREENSHOT_WIDTH_PT);
                 unsafe {
                     cfg.setSnapshotWidth(Some(&capped));
@@ -3052,5 +3457,209 @@ mod tests {
         assert_eq!(clamp_zoom_factor(5.0), 3.0);
         assert_eq!(clamp_zoom_factor(f64::NAN), 1.0);
         assert_eq!(clamp_zoom_factor(f64::INFINITY), 1.0);
+    }
+
+    #[test]
+    fn bounds_and_open_rect_reject_collapsed_sizes() {
+        assert!(!should_apply_bounds(0.0, 0.0));
+        assert!(!should_apply_bounds(1.0, 1.0));
+        assert!(!should_apply_bounds(63.9, 64.0));
+        assert!(!should_apply_bounds(64.0, 63.9));
+        assert!(!should_apply_bounds(f64::NAN, 400.0));
+        assert!(!should_apply_bounds(800.0, f64::INFINITY));
+        assert!(!should_apply_bounds(-100.0, 400.0));
+        assert!(should_apply_bounds(64.0, 64.0));
+        assert!(should_apply_bounds(1200.0, 800.0));
+
+        // Valid rect is preserved verbatim (with negative origin clamped to 0.0).
+        let (pos, size) = normalize_open_rect(
+            Rect {
+                x: -12.0,
+                y: 48.0,
+                width: 960.0,
+                height: 640.0,
+            },
+            Some((1440.0, 900.0)),
+        );
+        assert_eq!((pos.x, pos.y), (0.0, 48.0));
+        assert_eq!((size.width, size.height), (960.0, 640.0));
+
+        // Collapsed 0x0 rect falls back to valid window size.
+        let (pos2, size2) = normalize_open_rect(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            },
+            Some((1280.0, 820.0)),
+        );
+        assert_eq!((pos2.x, pos2.y), (0.0, 0.0));
+        assert_eq!((size2.width, size2.height), (1280.0, 820.0));
+
+        // Collapsed 0x0 rect with missing/collapsed window fallback uses 1024x680.
+        let (_, size3) = normalize_open_rect(
+            Rect {
+                x: f64::NAN,
+                y: f64::NAN,
+                width: 1.0,
+                height: 1.0,
+            },
+            None,
+        );
+        assert_eq!((size3.width, size3.height), (1024.0, 680.0));
+        let (_, size4) = normalize_open_rect(
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            },
+            Some((32.0, 32.0)),
+        );
+        assert_eq!((size4.width, size4.height), (1024.0, 680.0));
+    }
+
+    #[test]
+    fn snapshot_view_size_and_url_guards() {
+        assert!(!is_valid_snapshot_view_size(0.0, 0.0));
+        assert!(!is_valid_snapshot_view_size(1.0, 1.0));
+        assert!(!is_valid_snapshot_view_size(119.0, 80.0));
+        assert!(!is_valid_snapshot_view_size(120.0, 79.0));
+        assert!(!is_valid_snapshot_view_size(640.0, 100.0)); // aspect 6.4 > 5.0
+        assert!(!is_valid_snapshot_view_size(120.0, 500.0)); // aspect 0.24 < 0.25
+        assert!(!is_valid_snapshot_view_size(f64::NAN, 400.0));
+        assert!(is_valid_snapshot_view_size(120.0, 80.0));
+        assert!(is_valid_snapshot_view_size(120.0, 480.0)); // aspect 0.25
+        assert!(is_valid_snapshot_view_size(400.0, 80.0)); // aspect 5.0
+        assert!(is_valid_snapshot_view_size(1200.0, 800.0));
+
+        assert!(is_snapshot_url(&u("https://example.com/")));
+        assert!(is_snapshot_url(&u("http://localhost:3000/")));
+        assert!(!is_snapshot_url(&u("about:blank")));
+        assert!(!is_snapshot_url(&u("file:///tmp/index.html")));
+    }
+
+    #[test]
+    fn validate_snapshot_rgba_rejects_mustard_yellow_and_flat_frames_and_accepts_real_pages() {
+        // 1. Forensically reproduced 640x640 mustard-yellow (#8e6403) with +/-2 JPEG block noise.
+        let (w, h) = (640usize, 640usize);
+        let mut mustard_rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                let noise = ((((x >> 3) * 31 + (y >> 3) * 17 + (x & 7) * 3 + (y & 7)) % 5) as i16) - 2;
+                mustard_rgba[idx] = (141 + noise) as u8;
+                mustard_rgba[idx + 1] = (99 + noise) as u8;
+                mustard_rgba[idx + 2] = (4 + noise) as u8;
+                mustard_rgba[idx + 3] = 255;
+            }
+        }
+        assert!(
+            validate_snapshot_rgba(&mustard_rgba, w, h, w * 4, 4).is_err(),
+            "640x640 solid mustard-yellow (#8e6403 +/- JPEG noise) must be rejected"
+        );
+        let flattened_mustard =
+            flatten_bitmap_to_opaque_white_rgb(&mustard_rgba, w, h, w * 4, 4, true, false, false)
+                .unwrap();
+        assert!(
+            validate_snapshot_rgba(&flattened_mustard, w, h, w * 3, 3).is_err(),
+            "flattened RGB mustard-yellow frame must also be rejected"
+        );
+
+        // 2. Boundary-straddling solid gray (128, 120, 112) +/-2 noise.
+        let mut boundary_gray = vec![0u8; 320 * 200 * 4];
+        for y in 0..200usize {
+            for x in 0..320usize {
+                let idx = (y * 320 + x) * 4;
+                let noise = (((x + y) % 5) as i16) - 2;
+                boundary_gray[idx] = (128 + noise) as u8;
+                boundary_gray[idx + 1] = (120 + noise) as u8;
+                boundary_gray[idx + 2] = (112 + noise) as u8;
+                boundary_gray[idx + 3] = 255;
+            }
+        }
+        assert!(validate_snapshot_rgba(&boundary_gray, 320, 200, 320 * 4, 4).is_err());
+
+        // 3. Pure white, pure black, fully transparent, 1x1, and 640x10 strip.
+        let white = vec![255u8; 320 * 200 * 4];
+        assert!(validate_snapshot_rgba(&white, 320, 200, 320 * 4, 4).is_err());
+
+        let mut black = vec![0u8; 320 * 200 * 4];
+        for px in black.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        assert!(validate_snapshot_rgba(&black, 320, 200, 320 * 4, 4).is_err());
+
+        let transparent = vec![0u8; 320 * 200 * 4];
+        assert!(validate_snapshot_rgba(&transparent, 320, 200, 320 * 4, 4).is_err());
+        assert!(validate_snapshot_rgba(&[142, 99, 4, 255], 1, 1, 4, 4).is_err());
+
+        let mut strip = vec![255u8; 640 * 10 * 4];
+        for (i, px) in strip.chunks_exact_mut(4).enumerate() {
+            px[0] = ((i * 53) % 255) as u8;
+            px[1] = ((i * 97) % 255) as u8;
+            px[2] = ((i * 19) % 255) as u8;
+        }
+        assert!(validate_snapshot_rgba(&strip, 640, 10, 640 * 4, 4).is_err());
+
+        // 4. Minimal real webpage (320x200: ~97.5% white + ~2.5% dark charcoal text bands).
+        let (mw, mh) = (320usize, 200usize);
+        let mut minimal = vec![255u8; mw * mh * 4];
+        let paint_rect = |buf: &mut [u8], bw: usize, x0: usize, y0: usize, rw: usize, rh: usize, rgb: [u8; 3]| {
+            for y in y0..(y0 + rh) {
+                for x in x0..(x0 + rw) {
+                    let idx = (y * bw + x) * 4;
+                    buf[idx] = rgb[0];
+                    buf[idx + 1] = rgb[1];
+                    buf[idx + 2] = rgb[2];
+                    buf[idx + 3] = 255;
+                }
+            }
+        };
+        paint_rect(&mut minimal, mw, 16, 0, 200, 6, [24, 24, 28]);
+        paint_rect(&mut minimal, mw, 16, 100, 66, 6, [24, 24, 28]);
+        let min_res = validate_snapshot_rgba(&minimal, mw, mh, mw * 4, 4);
+        assert!(
+            min_res.is_ok(),
+            "minimal real page with ~2.5% dark text must be accepted"
+        );
+        let min_stats = min_res.unwrap();
+        assert!(min_stats.max_channel_std >= 4.5);
+        assert_eq!((min_stats.width, min_stats.height), (mw, mh));
+
+        // 5. Rich multi-color webpage (640x400: nav bar, hero banner, cards).
+        let (rw, rh) = (640usize, 400usize);
+        let mut rich = vec![248u8; rw * rh * 4];
+        for px in rich.chunks_exact_mut(4) {
+            px[0] = 248;
+            px[1] = 249;
+            px[2] = 251;
+            px[3] = 255;
+        }
+        paint_rect(&mut rich, rw, 0, 0, rw, 56, [24, 24, 32]);
+        paint_rect(&mut rich, rw, 0, 56, rw, 96, [255, 143, 179]);
+        paint_rect(&mut rich, rw, 24, 184, 172, 176, [30, 41, 59]);
+        paint_rect(&mut rich, rw, 224, 184, 172, 176, [16, 185, 129]);
+        paint_rect(&mut rich, rw, 424, 184, 172, 176, [245, 158, 11]);
+        let rich_res = validate_snapshot_rgba(&rich, rw, rh, rw * 4, 4);
+        assert!(rich_res.is_ok(), "rich multi-color page must be accepted");
+        let rich_stats = rich_res.unwrap();
+        assert!(rich_stats.max_channel_std >= 20.0);
+        assert!(rich_stats.dominant_ratio < 0.9);
+
+        // 6. Opaque white alpha flattening check (premultiplied & non-premultiplied).
+        let rgba_sample = [
+            0u8, 0, 0, 0,       // fully transparent -> white (255, 255, 255)
+            100, 50, 25, 255,   // fully opaque -> preserved (100, 50, 25)
+        ];
+        let flat_premul =
+            flatten_bitmap_to_opaque_white_rgb(&rgba_sample, 2, 1, 8, 4, true, false, false)
+                .unwrap();
+        assert_eq!(flat_premul, vec![255, 255, 255, 100, 50, 25]);
+        let rgba_half = [0u8, 0, 0, 128]; // 50% black over white -> ~127 gray
+        let flat_straight =
+            flatten_bitmap_to_opaque_white_rgb(&rgba_half, 1, 1, 4, 4, true, false, true).unwrap();
+        assert_eq!(flat_straight, vec![127, 127, 127]);
     }
 }

@@ -450,12 +450,14 @@ export class CdpSession {
   private loadResolvers = new Set<() => void>();
   private postLoadTimer: NodeJS.Timeout | null = null;
   private captureInflight: Promise<PortalFramePayload | null> | null = null;
+  private captureQueue: Promise<void> = Promise.resolve();
   private screencastMaxW = VIEWPORT_W;
   private screencastQuality = 68;
   private screencastActive = false;
   private screencastStopTimer: NodeJS.Timeout | null = null;
   private settleSharpTimer: NodeJS.Timeout | null = null;
   private viewportDpr = 1;
+  private hasExplicitViewport = false;
   private moveInFlight = false;
   private pendingMove: { x: number; y: number; button: string } | null = null;
   private wheelInFlight = false;
@@ -601,6 +603,14 @@ export class CdpSession {
 
   setCursorOverlay(cursor: BrowserCursorOverlay | null): void {
     this.cursorOverlay = cursor;
+    if (
+      cursor === null &&
+      this.latestFrame &&
+      (this.latestFrame.cursorVisible || this.latestFrame.cursorX !== undefined || this.latestFrame.cursorY !== undefined)
+    ) {
+      const { cursorX: _cx, cursorY: _cy, cursorVisible: _cv, ...rest } = this.latestFrame;
+      this.latestFrame = rest;
+    }
   }
 
   getCursorOverlay(): BrowserCursorOverlay | null {
@@ -821,10 +831,14 @@ export class CdpSession {
         const meta = msg.params.metadata ?? {};
         const dataStr = String(msg.params.data);
         const rawBytes = Buffer.from(dataStr, "base64");
-        const fw = Number(meta.deviceWidth ?? this.viewportW);
-        const fh = Number(meta.deviceHeight ?? this.viewportH);
-        if (Number.isFinite(fw) && fw > 0) this.viewportW = fw;
-        if (Number.isFinite(fh) && fh > 0) this.viewportH = fh;
+        if (!this.hasExplicitViewport && this.managedExternally) {
+          const fw = Number(meta.deviceWidth);
+          const fh = Number(meta.deviceHeight);
+          if (Number.isFinite(fw) && fw > 0 && Number.isFinite(fh) && fh > 0) {
+            this.viewportW = fw;
+            this.viewportH = fh;
+          }
+        }
         this.emitFrame({
           portalId: this.portalId,
           seq: ++this.seq,
@@ -959,6 +973,7 @@ export class CdpSession {
     }).catch(() => {});
     await this.cdp("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
     if (!this.managedExternally) {
+      this.hasExplicitViewport = true;
       await this.cdp("Emulation.setDeviceMetricsOverride", {
         width: this.viewportW,
         height: this.viewportH,
@@ -1129,19 +1144,42 @@ export class CdpSession {
     this.activeDialog = null;
   }
 
-  async capturePng(opts?: { fullPage?: boolean; clip?: { x: number; y: number; width: number; height: number; scale?: number } }): Promise<string> {
-    const r = await this.cdp(
-      "Page.captureScreenshot",
-      {
-        format: "png",
-        fromSurface: true,
-        ...(opts?.fullPage ? { captureBeyondViewport: true } : {}),
-        ...(opts?.clip ? { clip: { ...opts.clip, scale: opts.clip.scale ?? 1 } } : {}),
-      },
-      20_000,
+  private enqueueCapture<T>(task: () => Promise<T>): Promise<T> {
+    const prev = this.captureQueue;
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.captureQueue = prev.then(
+      () => next,
+      () => next,
     );
-    if (typeof r?.data !== "string" || !r.data) throw new Error("截图失败：未返回图像数据");
-    return r.data;
+    return prev
+      .catch(() => {})
+      .then(async () => {
+        try {
+          return await task();
+        } finally {
+          release();
+        }
+      });
+  }
+
+  async capturePng(opts?: { fullPage?: boolean; clip?: { x: number; y: number; width: number; height: number; scale?: number } }): Promise<string> {
+    return this.enqueueCapture(async () => {
+      const r = await this.cdp(
+        "Page.captureScreenshot",
+        {
+          format: "png",
+          fromSurface: true,
+          ...(opts?.fullPage ? { captureBeyondViewport: true } : {}),
+          ...(opts?.clip ? { clip: { ...opts.clip, scale: Math.max(1, opts.clip.scale ?? 1) } } : {}),
+        },
+        20_000,
+      );
+      if (typeof r?.data !== "string" || !r.data) throw new Error("截图失败：未返回图像数据");
+      return r.data;
+    });
   }
 
   async setFileInputFiles(selector: string, files: string[]): Promise<void> {
@@ -1154,59 +1192,44 @@ export class CdpSession {
     await this.cdp("DOM.setFileInputFiles", { nodeId, files });
   }
 
-  /** Captures a compact scaled JPEG thumbnail (`data:image/jpeg;base64,...`) suitable for Hub space preview cards. */
-  async captureThumbnail(maxWidth = 560, quality = 54, timeoutMs = 4_000): Promise<string | null> {
+  /** Captures a compact JPEG thumbnail (`data:image/jpeg;base64,...`) suitable for Hub space preview cards. */
+  async captureThumbnail(_maxWidth = 560, quality = 54, timeoutMs = 4_000): Promise<string | null> {
     if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return null;
     const deadline = Date.now() + Math.max(400, timeoutMs);
-    const vw = Math.max(320, this.viewportW);
-    const vh = Math.max(240, this.viewportH);
-    const scale = Math.min(1, Math.max(0.25, maxWidth / vw));
     const q = Math.min(82, Math.max(35, Math.round(quality)));
-    let scrollX = 0;
-    let scrollY = 0;
-    try {
-      const metrics = await this.cdp("Page.getLayoutMetrics", {}, Math.min(350, Math.max(150, deadline - Date.now()))).catch(
-        () => null,
-      );
-      const vv = metrics?.cssVisualViewport ?? metrics?.visualViewport;
-      if (vv && typeof vv.pageX === "number" && Number.isFinite(vv.pageX) && vv.pageX >= 0) scrollX = vv.pageX;
-      if (vv && typeof vv.pageY === "number" && Number.isFinite(vv.pageY) && vv.pageY >= 0) scrollY = vv.pageY;
-    } catch {
-      // ignore scroll offset fallback
-    }
-    const remaining = deadline - Date.now();
-    if (remaining < 150) return null;
-    try {
-      const clip = { x: scrollX, y: scrollY, width: vw, height: vh, scale };
-      const r = await this.cdp(
-        "Page.captureScreenshot",
-        {
-          format: "jpeg",
-          quality: q,
-          fromSurface: true,
-          clip,
-        },
-        remaining,
-      ).catch(() => {
-        const left = deadline - Date.now();
-        if (left < 200) return null;
-        return this.cdp(
+    return this.enqueueCapture(async () => {
+      if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return null;
+      const remaining = deadline - Date.now();
+      if (remaining < 150) return null;
+      try {
+        const r = await this.cdp(
           "Page.captureScreenshot",
           {
             format: "jpeg",
             quality: q,
-            clip,
+            fromSurface: true,
           },
-          left,
-        );
-      });
-      if (typeof r?.data === "string" && r.data) {
-        return `data:image/jpeg;base64,${r.data}`;
+          remaining,
+        ).catch(() => {
+          const left = deadline - Date.now();
+          if (left < 200) return null;
+          return this.cdp(
+            "Page.captureScreenshot",
+            {
+              format: "jpeg",
+              quality: q,
+            },
+            left,
+          );
+        });
+        if (typeof r?.data === "string" && r.data) {
+          return `data:image/jpeg;base64,${r.data}`;
+        }
+      } catch {
+        // ignore transient thumbnail errors
       }
-    } catch {
-      // ignore transient thumbnail errors
-    }
-    return null;
+      return null;
+    });
   }
 
   async setCookies(
@@ -1444,6 +1467,7 @@ export class CdpSession {
     // Keep headless CDP screencast at deviceScaleFactor=1 so Chromium `--headless=new` on macOS
     // Retina does not shrink the page into the top-left 1/4 quadrant of the compositor frame.
     const nextDpr = this.isSoftwareRenderer ? Math.min(1.5, Math.max(1, Math.round(dpr * 2) / 2)) : 1;
+    this.hasExplicitViewport = true;
     if (
       Math.abs(nextW - this.viewportW) <= 4 &&
       Math.abs(nextH - this.viewportH) <= 4 &&
@@ -1488,7 +1512,8 @@ export class CdpSession {
     }
     if (this.captureInflight) return this.captureInflight;
     const q = Math.min(92, Math.max(40, Math.round(qualityOverride ?? this.screencastQuality)));
-    const run = (async () => {
+    const run = this.enqueueCapture(async () => {
+      if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return this.latestFrame;
       try {
         const r = await this.cdp("Page.captureScreenshot", { format: "jpeg", quality: q, fromSurface: true }).catch(() =>
           this.cdp("Page.captureScreenshot", { format: "jpeg", quality: q }),
@@ -1524,7 +1549,7 @@ export class CdpSession {
         // ignore
       }
       return this.latestFrame;
-    })().finally(() => {
+    }).finally(() => {
       if (this.captureInflight === run) this.captureInflight = null;
     });
     this.captureInflight = run;
@@ -1569,8 +1594,8 @@ export class CdpSession {
   }
 
   async dispatchInput(input: PortalInputAction): Promise<{ url?: string; title?: string }> {
-    const w = this.latestFrame?.width ?? this.viewportW;
-    const h = this.latestFrame?.height ?? this.viewportH;
+    const w = this.hasExplicitViewport ? this.viewportW : (this.latestFrame?.width ?? this.viewportW);
+    const h = this.hasExplicitViewport ? this.viewportH : (this.latestFrame?.height ?? this.viewportH);
     const clampXY = (nx: number, ny: number) => ({
       x: Math.round(Math.min(1, Math.max(0, nx)) * w),
       y: Math.round(Math.min(1, Math.max(0, ny)) * h),
@@ -1626,6 +1651,7 @@ export class CdpSession {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.cursorOverlay = null;
     this.screencastActive = false;
     if (this.screencastStopTimer) {
       clearTimeout(this.screencastStopTimer);
@@ -1715,13 +1741,17 @@ export class CdpBrowserPool {
     return () => this.destroyedListeners.delete(cb);
   }
 
+  private hasExplicitChromeOverride(): boolean {
+    return Boolean(process.env.HERDR_POCKET_CHROME_BIN && existsSync(process.env.HERDR_POCKET_CHROME_BIN));
+  }
+
   async hasBrowser(): Promise<boolean> {
-    if (await discoverRunningCefCdpEndpoint()) return true;
+    if (!this.hasExplicitChromeOverride() && (await discoverRunningCefCdpEndpoint())) return true;
     return Boolean(await findChromiumBinary(process.platform, process.env, { preferHeadlessShell: this.preferHeadlessShell }));
   }
 
   async resolveBinaryInfo(): Promise<{ bin: string | null; isHeadlessShell: boolean; profileDir: string }> {
-    const cef = await discoverRunningCefCdpEndpoint();
+    const cef = this.hasExplicitChromeOverride() ? null : await discoverRunningCefCdpEndpoint();
     if (cef) {
       return {
         bin: `herdr-pocket-cef (${cef.cefVersion ?? "158"})`,
@@ -1856,8 +1886,9 @@ export class CdpBrowserPool {
     const startPromise = (async () => {
       this.cleanupSharedBrowser(true);
 
-      // Prefer the standalone CEF 158 native browser engine plugin when installed & running.
-      const cef = await discoverRunningCefCdpEndpoint();
+      // Prefer the standalone CEF 158 native browser engine plugin when installed & running,
+      // unless an explicit HERDR_POCKET_CHROME_BIN override is configured.
+      const cef = this.hasExplicitChromeOverride() ? null : await discoverRunningCefCdpEndpoint();
       let wsEndpoint: string;
       if (cef) {
         this.attachedExternalCef = true;
@@ -2173,7 +2204,7 @@ export class CdpBrowserPool {
     }
 
     // If we previously fell back to Chrome and have 0 open sessions, seamlessly upgrade to CEF if it started.
-    if (!this.attachedExternalCef && this.sessions.size === 0 && this.browserProc) {
+    if (!this.attachedExternalCef && !this.hasExplicitChromeOverride() && this.sessions.size === 0 && this.browserProc) {
       const cefNow = await discoverRunningCefCdpEndpoint();
       if (cefNow) {
         this.cleanupSharedBrowser(true);

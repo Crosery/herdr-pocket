@@ -2589,6 +2589,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
                 spaceId={content.spaceId}
                 portalId={content.portalId}
                 title={content.title}
+                active={visible && tabActive}
                 onSendToAgent={handleSendBrowserToAgent}
                 onSplitBeside={() => {
                   const s = shellStore.get();

@@ -930,6 +930,56 @@ export class AiBrowserEngine {
     return null;
   }
 
+  private checkFinishGuard(
+    sp: ManagedSpace,
+    label: string,
+    isUserActor: boolean,
+    actor?: "agent" | "user",
+    reqAgentKey?: string,
+  ): RpcResult<"browser.act"> | null {
+    if (isUserActor) return null;
+    const leaseErr = this.checkLeaseConflict(sp, label, actor, reqAgentKey);
+    if (leaseErr) return leaseErr;
+    if (sp.ownership !== "agentWorking") {
+      return {
+        ok: false,
+        code: "TAKEN_OVER",
+        spaceId: sp.id,
+        page: label,
+        portalId: sp.portalId,
+        ownership: sp.ownership,
+        revision: sp.revision,
+        ...(sp.handoffReason ? { handoffReason: sp.handoffReason } : {}),
+        note: "用户正在操作该空间，AI 不能在接管或交接期间关闭页面",
+      };
+    }
+    return null;
+  }
+
+  private closeSpacePages(sp: ManagedSpace, pages: ManagedPage[]): void {
+    for (const pg of pages) {
+      const pgSess = this.pool.get(pg.portalKey);
+      if (pgSess && typeof pgSess.setCursorOverlay === "function") pgSess.setCursorOverlay(null);
+      pg.unsubNet?.();
+      this.pool.close(pg.portalKey);
+    }
+    if (pages === sp.pages) {
+      sp.pages = [];
+    }
+  }
+
+  private teardownSpace(sp: ManagedSpace): void {
+    sp.cursor = undefined;
+    sp.lastPreviewDataUrl = undefined;
+    sp.revision += 1;
+    if (sp.browserContextId) void this.pool.disposeBrowserContext(sp.browserContextId);
+    this.spaces.delete(sp.id);
+    this.recentPopupsBySpace.delete(sp.id);
+    this.popupWaiters.delete(sp.id);
+    if (this.activeSpaceId === sp.id) this.activeSpaceId = this.spaces.keys().next().value ?? null;
+    this.hooks.onSpaceClosed?.(sp.id);
+  }
+
   private checkStaleRef(
     sp: ManagedSpace,
     pg: ManagedPage,
@@ -1028,6 +1078,7 @@ export class AiBrowserEngine {
       removed?.unsubNet?.();
       if (sp.activePage === removed?.label) {
         sp.activePage = sp.pages[sp.pages.length - 1]?.label ?? "p1";
+        sp.cursor = undefined;
       }
       sp.revision += 1;
       sp.updatedAt = Date.now();
@@ -1140,7 +1191,19 @@ export class AiBrowserEngine {
       sp.ownership = "user";
       sp.statusText = "你已接管";
       sp.handoffReason = undefined;
+      sp.cursor = undefined;
+      if (typeof sess.setCursorOverlay === "function") sess.setCursorOverlay(null);
+      for (const pg of sp.pages) {
+        const pgSess = this.pool.get(pg.portalKey);
+        if (pgSess && pgSess !== sess && typeof pgSess.setCursorOverlay === "function") {
+          pgSess.setCursorOverlay(null);
+        }
+      }
       sp.revision += 1;
+      ownershipChanged = true;
+    } else if (sp && isActiveHumanEdit && sp.cursor) {
+      sp.cursor = undefined;
+      if (typeof sess.setCursorOverlay === "function") sess.setCursorOverlay(null);
       ownershipChanged = true;
     }
     const prevUrl = sess.url;
@@ -1640,23 +1703,8 @@ export class AiBrowserEngine {
     if (initialRevErr) return initialRevErr;
 
     if (op === "finish") {
-      if (!isUserActor) {
-        const leaseErr = this.checkLeaseConflict(sp, label, params.actor, reqAgentKey);
-        if (leaseErr) return leaseErr;
-        if (sp.ownership !== "agentWorking") {
-          return {
-            ok: false,
-            code: "TAKEN_OVER",
-            spaceId: sp.id,
-            page: label,
-            portalId: sp.portalId,
-            ownership: sp.ownership,
-            revision: sp.revision,
-            ...(sp.handoffReason ? { handoffReason: sp.handoffReason } : {}),
-            note: "用户正在操作该空间，AI 不能在接管或交接期间关闭页面",
-          };
-        }
-      }
+      const preErr = this.checkFinishGuard(sp, label, isUserActor, params.actor, reqAgentKey);
+      if (preErr) return preErr;
 
       return this.withSpaceLocks(
         sp.id,
@@ -1667,38 +1715,12 @@ export class AiBrowserEngine {
           }
           const revErr = this.checkExpectedRevision(sp, label, params.expectedRevision);
           if (revErr) return revErr;
-          if (!isUserActor) {
-            const leaseErr = this.checkLeaseConflict(sp, label, params.actor, reqAgentKey);
-            if (leaseErr) return leaseErr;
-            if (sp.ownership !== "agentWorking") {
-              return {
-                ok: false,
-                code: "TAKEN_OVER",
-                spaceId: sp.id,
-                page: label,
-                portalId: sp.portalId,
-                ownership: sp.ownership,
-                revision: sp.revision,
-                ...(sp.handoffReason ? { handoffReason: sp.handoffReason } : {}),
-                note: "用户正在操作该空间，AI 不能在接管或交接期间关闭页面",
-              };
-            }
-          }
+          const guardErr = this.checkFinishGuard(sp, label, isUserActor, params.actor, reqAgentKey);
+          if (guardErr) return guardErr;
 
           if (isUserActor) {
-            for (const pg of sp.pages) {
-              pg.unsubNet?.();
-              this.pool.close(pg.portalKey);
-            }
-            sp.pages = [];
-            sp.lastPreviewDataUrl = undefined;
-            sp.revision += 1;
-            if (sp.browserContextId) void this.pool.disposeBrowserContext(sp.browserContextId);
-            this.spaces.delete(sp.id);
-            this.recentPopupsBySpace.delete(sp.id);
-            this.popupWaiters.delete(sp.id);
-            if (this.activeSpaceId === sp.id) this.activeSpaceId = this.spaces.keys().next().value ?? null;
-            this.hooks.onSpaceClosed?.(sp.id);
+            this.closeSpacePages(sp, sp.pages);
+            this.teardownSpace(sp);
             return {
               ok: true,
               spaceId: sp.id,
@@ -1710,28 +1732,21 @@ export class AiBrowserEngine {
           }
 
           const keep = new Set(params.keep ?? []);
-          for (const pg of sp.pages) {
-            if (pg.openedBy !== "user" && !keep.has(pg.label)) {
-              pg.unsubNet?.();
-              this.pool.close(pg.portalKey);
-            }
-          }
+          const toClose = sp.pages.filter((p) => p.openedBy !== "user" && !keep.has(p.label));
+          this.closeSpacePages(sp, toClose);
           sp.pages = sp.pages.filter((p) => p.openedBy === "user" || keep.has(p.label));
+          sp.cursor = undefined;
           if (sp.pages.length === 0) {
-            sp.lastPreviewDataUrl = undefined;
-            sp.revision += 1;
-            if (sp.browserContextId) void this.pool.disposeBrowserContext(sp.browserContextId);
-            this.spaces.delete(sp.id);
-            this.recentPopupsBySpace.delete(sp.id);
-            this.popupWaiters.delete(sp.id);
-            if (this.activeSpaceId === sp.id) this.activeSpaceId = this.spaces.keys().next().value ?? null;
-            this.hooks.onSpaceClosed?.(sp.id);
+            this.teardownSpace(sp);
           } else {
             sp.ownership = "user";
             sp.ownerAgentId = undefined;
             sp.statusText = undefined;
             sp.handoffReason = undefined;
-            sp.cursor = undefined;
+            for (const pg of sp.pages) {
+              const curSess = this.pool.get(pg.portalKey);
+              if (curSess && typeof curSess.setCursorOverlay === "function") curSess.setCursorOverlay(null);
+            }
             sp.revision += 1;
             if (!sp.pages.some((p) => p.label === sp.activePage)) {
               sp.activePage = sp.pages[0]!.label;
@@ -1761,6 +1776,11 @@ export class AiBrowserEngine {
       sp.ownership = "agentHandoff";
       sp.handoffReason = params.reason || "需要用户手动完成当前操作";
       sp.statusText = "等待你的操作";
+      sp.cursor = undefined;
+      for (const pg of sp.pages) {
+        const curSess = this.pool.get(pg.portalKey);
+        if (curSess && typeof curSess.setCursorOverlay === "function") curSess.setCursorOverlay(null);
+      }
       sp.revision += 1;
       sp.updatedAt = Date.now();
       this.emitSpaceChanged(sp);
@@ -1789,6 +1809,10 @@ export class AiBrowserEngine {
       sp.handoffReason = undefined;
       sp.statusText = "已由你接管";
       sp.cursor = undefined;
+      for (const pg of sp.pages) {
+        const curSess = this.pool.get(pg.portalKey);
+        if (curSess && typeof curSess.setCursorOverlay === "function") curSess.setCursorOverlay(null);
+      }
       sp.revision += 1;
       sp.updatedAt = Date.now();
       this.emitSpaceChanged(sp);
@@ -1879,11 +1903,14 @@ export class AiBrowserEngine {
           }
           const hit = sp.pages.find((p) => p.label === want || p.targetId === want);
           if (hit) {
+            const hitSess = this.pool.get(hit.portalKey);
+            if (hitSess && typeof hitSess.setCursorOverlay === "function") hitSess.setCursorOverlay(null);
             hit.unsubNet?.();
             this.pool.close(hit.portalKey);
             sp.pages = sp.pages.filter((p) => p !== hit);
             if (sp.activePage === hit.label) {
               sp.activePage = sp.pages[sp.pages.length - 1]?.label ?? "p1";
+              sp.cursor = undefined;
             }
             sp.revision += 1;
             sp.updatedAt = Date.now();
@@ -2699,6 +2726,8 @@ export class AiBrowserEngine {
         sp.ownership = "agentHandoff";
         sp.handoffReason = loc.handoff;
         sp.statusText = "需要你协助完成验证/登录";
+        sp.cursor = undefined;
+        if (typeof curSess.setCursorOverlay === "function") curSess.setCursorOverlay(null);
         sp.revision += 1;
         sp.updatedAt = Date.now();
         this.emitSpaceChanged(sp);
@@ -3675,7 +3704,12 @@ export class AiBrowserEngine {
     this.unsubPopup();
     this.unsubDestroyed();
     for (const sp of this.spaces.values()) {
-      for (const pg of sp.pages) pg.unsubNet?.();
+      sp.cursor = undefined;
+      for (const pg of sp.pages) {
+        const pgSess = this.pool.get(pg.portalKey);
+        if (pgSess && typeof pgSess.setCursorOverlay === "function") pgSess.setCursorOverlay(null);
+        pg.unsubNet?.();
+      }
     }
     this.spaces.clear();
     this.pageWriteLocks.clear();

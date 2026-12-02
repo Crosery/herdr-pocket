@@ -110,10 +110,10 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm typecheck
           pnpm test
-      - name: Preflight checks (desktop bug regressions, browser parity, assistant card layout & auto cookie sync)
+      - name: Preflight checks (desktop bug regressions, browser parity, assistant card layout, auto cookie sync, yellow thumb & AI browser stage/cursor parity)
         run: |
           node --import ./apps/desktop/test/_loader.mjs --test tests/bugs/desktop-bugs.test.ts
-          node --test tests/bugs/browser-native-workbench-parity-bugs.test.ts tests/bugs/browser-spaces-hub-layout-bugs.test.ts tests/bugs/assistant-card-header-overlap-bugs.test.ts tests/bugs/browser-auto-cookie-sync-bugs.test.ts
+          node --test tests/bugs/browser-native-workbench-parity-bugs.test.ts tests/bugs/browser-spaces-hub-layout-bugs.test.ts tests/bugs/assistant-card-header-overlap-bugs.test.ts tests/bugs/browser-auto-cookie-sync-bugs.test.ts tests/bugs/browser-space-yellow-thumb-bugs.test.ts tests/bugs/ai-browser-stage-cursor-parity-bugs.test.ts
       - name: Prepare version and release notes
         id: prep
         env:

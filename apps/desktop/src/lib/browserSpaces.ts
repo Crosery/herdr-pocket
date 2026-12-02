@@ -1,4 +1,6 @@
 import type { BrowserSpaceOwnership } from "@herdr-pocket/protocol";
+import { trackBrowserThumbQuality } from "./browserDiagTelemetry";
+import { validatePreviewDataUrlInBrowser } from "./browserPreviewGuard";
 import { isLegacyUaDowngradeUrl, recoverLegacyUaDowngradeUrl } from "./browserUx";
 import { clientConfigStore } from "./config";
 import { native } from "./native";
@@ -118,7 +120,7 @@ function loadInitial(): BrowserSpacesState {
       ? parsed.spaces!
           .filter((s): s is BrowserSpace => Boolean(s && typeof s.id === "string" && Array.isArray(s.tabs) && s.tabs.length > 0))
           .filter((s) => s.kind === "user") // Transient AI task spaces start fresh per session.
-          .map((s) => ({
+          .map(({ previewDataUrl: _dropLegacyPreview, ...s }) => ({
             ...s,
             tabs: s.tabs.map(sanitizeSavedTab),
           }))
@@ -256,10 +258,9 @@ export function updateBrowserSpacePreview(panelIdOrSpaceId: string, previewDataU
 /** Captures a live JPEG thumbnail from an open native WKWebView panel and caches it in memory for the Hub. */
 export async function captureNativeSpacePreview(panelId: string): Promise<string | null> {
   if (!native.browserSupported() || !panelId) return null;
-  const tab = browserSpacesStore
-    .get()
-    .spaces.flatMap((sp) => sp.tabs)
-    .find((t) => t.id === panelId);
+  const spaces = browserSpacesStore.get().spaces;
+  const ownerSpace = spaces.find((sp) => sp.tabs.some((t) => t.id === panelId));
+  const tab = ownerSpace?.tabs.find((t) => t.id === panelId);
   if (tab) {
     const u = (tab.url ?? "").trim().toLowerCase();
     if (!u || u === "about:blank" || u.startsWith("about:") || u.startsWith("file://")) {
@@ -269,6 +270,21 @@ export async function captureNativeSpacePreview(panelId: string): Promise<string
   try {
     const dataUrl = await native.browserSnapshot(panelId);
     if (dataUrl && dataUrl.startsWith("data:image/")) {
+      const quality = await validatePreviewDataUrlInBrowser(dataUrl);
+      if (quality) {
+        trackBrowserThumbQuality({
+          spaceId: ownerSpace?.id ?? panelId,
+          width: quality.width,
+          height: quality.height,
+          maxChannelStd: quality.maxChannelStd,
+          dominantRatio: quality.dominantRatio,
+          accepted: quality.valid,
+          ...(quality.reason ? { reason: quality.reason } : {}),
+        });
+        if (quality.valid === false) {
+          return null;
+        }
+      }
       updateBrowserSpacePreview(panelId, dataUrl);
       return dataUrl;
     }

@@ -45,6 +45,11 @@ import {
   BrowserParityStageOverlays,
 } from "../components/BrowserParityStageOverlays";
 import { createNativeWebviewAdapter } from "../lib/browserEngineAdapter";
+import {
+  formatScenarioReproReport,
+  trackBrowserStageGeometry,
+  trackBrowserToolAction,
+} from "../lib/browserDiagTelemetry";
 import { useBrowserParityController } from "../lib/useBrowserParityController";
 import {
   isLegacyUaDowngradeUrl,
@@ -1767,6 +1772,9 @@ export function WebPane({
   const showSubTabs = Boolean(browserSpace && browserSpace.tabs.length >= 2 && onSelectSubTab);
   const currentUrlRef = useRef(tab.url);
   currentUrlRef.current = tab.url;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const lastGeomKeyRef = useRef("");
 
   const openTabsForOmnibox = useMemo(
     () =>
@@ -1855,6 +1863,11 @@ export function WebPane({
     else if (tab.url) parityRef.current.setAddress(tab.url);
   }, [tab.url]);
 
+  const canCapture = useCallback(() => {
+    const r = hostRef.current?.getBoundingClientRect();
+    return activeRef.current && Boolean(r && r.width >= 64 && r.height >= 64);
+  }, []);
+
   useEffect(
     () =>
       native.onBrowserEvent((e) => {
@@ -1897,12 +1910,12 @@ export function WebPane({
           parityRef.current.resyncGuestOverlays();
         }
         if (e.kind === "loaded" && supported) {
-          const urlNow = (e.url || currentUrlRef.current || "").trim();
-          if (urlNow && urlNow !== "about:blank" && /^https?:\/\//i.test(urlNow)) {
-            if (loadedSnapTimerRef.current) clearTimeout(loadedSnapTimerRef.current);
+          const u = (e.url || currentUrlRef.current || "").trim();
+          if (activeRef.current && canCapture() && u !== "about:blank" && /^https?:\/\//i.test(u)) {
+            clearTimeout(loadedSnapTimerRef.current ?? undefined);
             loadedSnapTimerRef.current = setTimeout(() => {
               loadedSnapTimerRef.current = null;
-              void captureNativeSpacePreview(tab.id);
+              if (canCapture()) void captureNativeSpacePreview(tab.id);
             }, 450);
           }
         }
@@ -1914,7 +1927,7 @@ export function WebPane({
           });
         }
       }),
-    [supported, tab.id, tab.url, update],
+    [canCapture, supported, tab.id, tab.url, update],
   );
 
   useEffect(() => {
@@ -1928,19 +1941,22 @@ export function WebPane({
 
   // The native webview follows its placeholder (respecting centered viewport presets) and shrinks automatically when docked Find/Annotation bars mount.
   useLayoutEffect(() => {
+    if (!active) return;
     const el = hostRef.current;
     if (!el) return;
     const computeBounds = () => {
       const r = el.getBoundingClientRect();
       const stageW = Math.round(r.width);
       const stageH = Math.round(r.height);
-      setStageRect((prev) =>
-        prev && prev.width === stageW && prev.height === stageH
-          ? prev
-          : { x: 0, y: 0, width: stageW, height: stageH },
-      );
+      if (stageW >= 64 && stageH >= 64) {
+        setStageRect((prev) =>
+          prev && prev.width === stageW && prev.height === stageH
+            ? prev
+            : { x: 0, y: 0, width: stageW, height: stageH },
+        );
+      }
       const preset = activeViewportPresetRef.current;
-      if (preset) {
+      if (preset && stageW >= 64 && stageH >= 64) {
         const w = Math.max(120, Math.min(stageW, preset.width));
         const h = Math.max(120, Math.min(stageH, preset.height));
         const x = Math.round(r.left + Math.max(0, (r.width - w) / 2));
@@ -1949,11 +1965,12 @@ export function WebPane({
       }
       return { x: Math.round(r.left), y: Math.round(r.top), width: stageW, height: stageH };
     };
-    if (supported && !localPath && !isBlankStart && !opened.current) {
+    const openNativeWithBounds = (bounds: { x: number; y: number; width: number; height: number }) => {
+      if (!activeRef.current || bounds.width < 64 || bounds.height < 64) return;
       opened.current = true;
       const openUrl = recoverLegacyUaDowngradeUrl(tab.url) ?? tab.url;
       void native
-        .browserOpen(tab.id, openUrl, computeBounds())
+        .browserOpen(tab.id, openUrl, bounds)
         .then(() => {
           if (native.cookieImportSupported()) {
             void autoCookieSync.syncTarget({
@@ -1965,14 +1982,47 @@ export function WebPane({
           }
         })
         .catch((e: Error) => logger.warn("browser", e.message));
+    };
+    const initialBounds = computeBounds();
+    if (
+      active &&
+      supported &&
+      !localPath &&
+      !isBlankStart &&
+      !opened.current &&
+      initialBounds.width >= 64 &&
+      initialBounds.height >= 64
+    ) {
+      openNativeWithBounds(initialBounds);
     }
     let frame = 0;
     const sync = () => {
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
+        if (!activeRef.current) return;
         const bounds = computeBounds();
+        if (bounds.width < 64 || bounds.height < 64) return;
         if (supported && !localPath && !isBlankStart) {
-          void native.browserSetBounds(tab.id, bounds);
+          if (!opened.current) {
+            openNativeWithBounds(bounds);
+          } else if (bounds.width >= 64 && bounds.height >= 64) {
+            void native.browserSetBounds(tab.id, bounds);
+          }
+          const geomKey = `${bounds.width}x${bounds.height}:${parityRef.current.zoom}`;
+          if (lastGeomKeyRef.current !== geomKey) {
+            lastGeomKeyRef.current = geomKey;
+            trackBrowserStageGeometry({
+              engine: "native",
+              stageWidth: bounds.width,
+              stageHeight: bounds.height,
+              frameWidth: bounds.width,
+              frameHeight: bounds.height,
+              viewportWidth: bounds.width,
+              viewportHeight: bounds.height,
+              dpr: typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
+              zoom: parityRef.current.zoom,
+            });
+          }
         }
       });
     };
@@ -1985,7 +2035,7 @@ export function WebPane({
       window.removeEventListener("resize", sync);
       cancelAnimationFrame(frame);
     };
-  }, [isBlankStart, layoutKey, localPath, parity.viewportPresetId, supported, tab.id, tab.url]);
+  }, [active, isBlankStart, layoutKey, localPath, parity.viewportPresetId, supported, tab.id, tab.url]);
 
   useEffect(() => {
     if (!supported) return;
@@ -2484,7 +2534,36 @@ export function WebPane({
         onZoomChange={parity.applyZoom}
         onViewportPresetChange={parity.setViewportPresetId}
         onSiteColorSchemeChange={parity.setSiteColorSchemeMode}
-        onOpenDevTools={() => void parity.openDevTools()}
+        onOpenDevTools={() => {
+          trackBrowserToolAction({ engine: "native", tool: "devtools", phase: "start" });
+          void parity.openDevTools();
+        }}
+        onCopyReproReport={() => {
+          const activeTool = parity.markupOpen
+            ? "markup"
+            : parity.grabState.status !== "idle"
+              ? parity.grabState.intent === "annotate"
+                ? "annotate"
+                : "grab"
+              : parity.findState.open
+                ? "find"
+                : "none";
+          const report = formatScenarioReproReport({
+            engine: "native",
+            url: tab.url,
+            stageRect: stageRect ? { width: stageRect.width, height: stageRect.height } : undefined,
+            viewport: parity.activeViewportPreset
+              ? { width: parity.activeViewportPreset.width, height: parity.activeViewportPreset.height }
+              : stageRect
+                ? { width: stageRect.width, height: stageRect.height }
+                : undefined,
+            cursorOwner: "user",
+            annotationCount: parity.pageAnnotations.length,
+            activeTool,
+          });
+          void copyToClipboard(report);
+          toast("已复制场景复现报告");
+        }}
         onSplitBeside={onSplitBeside}
         onOpenExternal={openCurrentExternal}
         onRequestDeleteSpace={onCloseSpace ? () => setDeleteSpaceConfirmOpen(true) : undefined}

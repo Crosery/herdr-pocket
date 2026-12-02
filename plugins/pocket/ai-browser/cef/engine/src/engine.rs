@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,6 +21,8 @@ pub const CEF_VERSION_STR: &str = "158.0.6";
 pub const CHROMIUM_VERSION_STR: &str = "158";
 const MIN_VIEWPORT_W: u32 = 160;
 const MIN_VIEWPORT_H: u32 = 120;
+const MIN_ZOOM_FACTOR: f64 = 0.25;
+const MAX_ZOOM_FACTOR: f64 = 3.0;
 /// A menu, file chooser or JS dialog nobody at the desktop has picked up by then is answered
 /// with "cancel" (for example a tab only an agent drives), so the page never waits forever.
 const PROMPT_CLAIM_TIMEOUT: Duration = Duration::from_secs(10);
@@ -30,14 +32,15 @@ const MAX_DOWNLOADS: usize = 20;
 static ENGINE: OnceLock<Arc<EngineState>> = OnceLock::new();
 static NEXT_TAB_NUM: AtomicU64 = AtomicU64::new(1);
 static NEXT_PROMPT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_DEVTOOLS_MSG_ID: AtomicI32 = AtomicI32::new(100);
 /// Open DevTools windows (they keep the engine a regular app with a Dock icon while open).
 static DEVTOOLS_OPEN: AtomicU32 = AtomicU32::new(0);
 
-// Ephemeral incognito RequestContexts live strictly on the CEF UI thread,
-// scoped per `space_id` so multiple tabs & popouts in the same ephemeral space
-// share session state while staying isolated from other spaces and the persistent profile.
+// Ephemeral incognito RequestContexts and transient DevTools observer registrations live
+// strictly on the CEF UI thread.
 thread_local! {
     static EPHEMERAL_CONTEXTS: RefCell<HashMap<String, RequestContext>> = RefCell::new(HashMap::new());
+    static PENDING_EVAL_REGS: RefCell<HashMap<i32, Registration>> = RefCell::new(HashMap::new());
 }
 
 fn clamp_viewport(width: u32, height: u32, dpr: f32) -> (u32, u32, f32) {
@@ -165,6 +168,32 @@ pub struct DevToolsRequest {
     /// Element to inspect, in view coordinates (DIP); omitted = just open DevTools.
     pub x: Option<i32>,
     pub y: Option<i32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvalTabRequest {
+    #[serde(default)]
+    pub js: Option<String>,
+    #[serde(default)]
+    pub expr: Option<String>,
+    #[serde(default)]
+    pub expression: Option<String>,
+}
+
+impl EvalTabRequest {
+    pub fn script(&self) -> Option<&str> {
+        self.js
+            .as_deref()
+            .or(self.expr.as_deref())
+            .or(self.expression.as_deref())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZoomTabRequest {
+    pub factor: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1064,6 +1093,187 @@ pub fn show_devtools(tab_id: &str, req: DevToolsRequest) -> Result<(), String> {
     })
 }
 
+fn next_devtools_msg_id() -> i32 {
+    loop {
+        let cur = NEXT_DEVTOOLS_MSG_ID.load(Ordering::Relaxed);
+        let next = if cur >= 1_000_000_000 { 100 } else { cur + 1 };
+        if NEXT_DEVTOOLS_MSG_ID
+            .compare_exchange(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return cur;
+        }
+    }
+}
+
+pub(crate) fn zoom_factor_to_cef_level(factor: f64) -> f64 {
+    let clamped = if factor.is_finite() {
+        factor.clamp(MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR)
+    } else {
+        1.0
+    };
+    clamped.ln() / 1.2_f64.ln()
+}
+
+pub(crate) fn parse_runtime_evaluate_result(
+    success: bool,
+    result: Option<&[u8]>,
+) -> Result<Value, String> {
+    let parsed = result.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+    if !success {
+        let msg = parsed
+            .as_ref()
+            .and_then(|v| {
+                v.get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| v.pointer("/error/message").and_then(Value::as_str))
+            })
+            .unwrap_or("DevTools Runtime.evaluate failed");
+        return Err(msg.to_string());
+    }
+    let Some(val) = parsed else {
+        return Ok(Value::Null);
+    };
+    if let Some(exc) = val.get("exceptionDetails").filter(|v| !v.is_null()) {
+        let msg = exc
+            .pointer("/exception/description")
+            .and_then(Value::as_str)
+            .or_else(|| exc.get("text").and_then(Value::as_str))
+            .unwrap_or("JavaScript evaluation threw an exception");
+        return Err(msg.to_string());
+    }
+    if let Some(value) = val.pointer("/result/value") {
+        return Ok(value.clone());
+    }
+    Ok(Value::Null)
+}
+
+struct PendingEval {
+    expected_id: AtomicI32,
+    tx: Mutex<Option<mpsc::SyncSender<Result<Value, String>>>>,
+}
+
+wrap_dev_tools_message_observer! {
+    struct EvalDevToolsObserver {
+        pending: Arc<PendingEval>,
+    }
+
+    impl DevToolsMessageObserver {
+        fn on_dev_tools_method_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            message_id: ::std::os::raw::c_int,
+            success: ::std::os::raw::c_int,
+            result: Option<&[u8]>,
+        ) {
+            if message_id != self.pending.expected_id.load(Ordering::Acquire) {
+                return;
+            }
+            let outcome = parse_runtime_evaluate_result(success != 0, result);
+            if let Some(tx) = self.pending.tx.lock().ok().and_then(|mut g| g.take()) {
+                let _ = tx.send(outcome);
+            }
+        }
+
+        fn on_dev_tools_agent_detached(&self, _browser: Option<&mut Browser>) {
+            if let Some(tx) = self.pending.tx.lock().ok().and_then(|mut g| g.take()) {
+                let _ = tx.send(Err("DevTools agent detached during eval".to_string()));
+            }
+        }
+    }
+}
+
+/// Evaluates JavaScript inside the tab via CEF DevTools `Runtime.evaluate` (`returnByValue` + `awaitPromise`).
+pub fn eval_tab(tab_id: &str, req: EvalTabRequest) -> Result<Value, String> {
+    let state = EngineState::global().ok_or("engine not initialized")?;
+    let tab = state.tab(tab_id)?;
+    let script = req.script().unwrap_or("").trim().to_string();
+    if script.is_empty() {
+        return Ok(Value::Null);
+    }
+
+    let msg_id = next_devtools_msg_id();
+    let (tx, rx) = mpsc::sync_channel::<Result<Value, String>>(1);
+    let pending = Arc::new(PendingEval {
+        expected_id: AtomicI32::new(msg_id),
+        tx: Mutex::new(Some(tx)),
+    });
+    let pending_ui = pending.clone();
+
+    call_on_ui(move || {
+        let browser = tab
+            .lock()
+            .unwrap()
+            .browser
+            .clone()
+            .ok_or_else(|| "browser instance not created yet".to_string())?;
+        let host = browser.host().ok_or("browser host unavailable")?;
+        let mut obs = EvalDevToolsObserver::new(pending_ui.clone());
+        let reg = host
+            .add_dev_tools_message_observer(Some(&mut obs))
+            .ok_or_else(|| "failed to register DevTools observer".to_string())?;
+        PENDING_EVAL_REGS.with(|cell| {
+            cell.borrow_mut().insert(msg_id, reg);
+        });
+
+        let Some(mut params) = dictionary_value_create() else {
+            PENDING_EVAL_REGS.with(|cell| {
+                cell.borrow_mut().remove(&msg_id);
+            });
+            return Err("failed to allocate DevTools params dictionary".into());
+        };
+        let expr_key = CefString::from("expression");
+        let expr_val = CefString::from(script.as_str());
+        params.set_string(Some(&expr_key), Some(&expr_val));
+        let rbv_key = CefString::from("returnByValue");
+        params.set_bool(Some(&rbv_key), 1);
+        let ap_key = CefString::from("awaitPromise");
+        params.set_bool(Some(&ap_key), 1);
+        let ug_key = CefString::from("userGesture");
+        params.set_bool(Some(&ug_key), 1);
+
+        let method = CefString::from("Runtime.evaluate");
+        let assigned = host.execute_dev_tools_method(msg_id, Some(&method), Some(&mut params));
+        if assigned == 0 {
+            PENDING_EVAL_REGS.with(|cell| {
+                cell.borrow_mut().remove(&msg_id);
+            });
+            return Err("execute_dev_tools_method(Runtime.evaluate) failed".into());
+        }
+        pending_ui.expected_id.store(assigned, Ordering::Release);
+        Ok(())
+    })?;
+
+    let recv = rx.recv_timeout(Duration::from_secs(10));
+    run_on_ui(move || {
+        PENDING_EVAL_REGS.with(|cell| {
+            cell.borrow_mut().remove(&msg_id);
+        });
+    });
+    match recv {
+        Ok(res) => res,
+        Err(_) => Err("CEF Runtime.evaluate timed out".to_string()),
+    }
+}
+
+/// Applies page zoom factor (`[0.25, 3.0]`) to the tab via CEF `host.set_zoom_level`.
+pub fn set_tab_zoom(tab_id: &str, factor: f64) -> Result<f64, String> {
+    let state = EngineState::global().ok_or("engine not initialized")?;
+    let tab = state.tab(tab_id)?;
+    let level = zoom_factor_to_cef_level(factor);
+    call_on_ui(move || {
+        let browser = tab
+            .lock()
+            .unwrap()
+            .browser
+            .clone()
+            .ok_or_else(|| "browser instance not created yet".to_string())?;
+        let host = browser.host().ok_or("browser host unavailable")?;
+        host.set_zoom_level(level);
+        Ok(level)
+    })
+}
+
 pub fn close_tab(tab_id: &str) -> Result<(), String> {
     let state = EngineState::global().ok_or("engine not initialized")?;
     let tab = state
@@ -1389,6 +1599,7 @@ pub fn request_graceful_shutdown() {
     });
     run_on_ui(move || {
         EPHEMERAL_CONTEXTS.with(|cell| cell.borrow_mut().clear());
+        PENDING_EVAL_REGS.with(|cell| cell.borrow_mut().clear());
         let browsers: Vec<Browser> = state
             .tabs
             .lock()
@@ -2776,5 +2987,39 @@ mod download_tests {
         assert_eq!(unique_download_path(&dir, "report.pdf"), dir.join("report (2).pdf"));
         assert_eq!(unique_download_path(&dir, "new.pdf"), dir.join("new.pdf"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zoom_factor_conversion_and_eval_result_parsing() {
+        use super::{parse_runtime_evaluate_result, zoom_factor_to_cef_level};
+        use serde_json::json;
+
+        assert!((zoom_factor_to_cef_level(1.0) - 0.0).abs() < 1e-9);
+        assert!((zoom_factor_to_cef_level(1.2) - 1.0).abs() < 1e-9);
+        assert!((1.2_f64.powf(zoom_factor_to_cef_level(0.5)) - 0.5).abs() < 1e-9);
+        assert!((1.2_f64.powf(zoom_factor_to_cef_level(0.1)) - 0.25).abs() < 1e-9);
+        assert!((1.2_f64.powf(zoom_factor_to_cef_level(9.0)) - 3.0).abs() < 1e-9);
+        assert!((zoom_factor_to_cef_level(f64::NAN) - 0.0).abs() < 1e-9);
+
+        let ok_bytes = br#"{"result":{"type":"object","value":{"ok":true,"count":3}}}"#;
+        assert_eq!(
+            parse_runtime_evaluate_result(true, Some(ok_bytes)).unwrap(),
+            json!({ "ok": true, "count": 3 })
+        );
+        let undef_bytes = br#"{"result":{"type":"undefined"}}"#;
+        assert_eq!(
+            parse_runtime_evaluate_result(true, Some(undef_bytes)).unwrap(),
+            serde_json::Value::Null
+        );
+        let exc_bytes = br#"{"result":{"type":"object"},"exceptionDetails":{"text":"Uncaught","exception":{"description":"ReferenceError: nope is not defined"}}}"#;
+        assert_eq!(
+            parse_runtime_evaluate_result(true, Some(exc_bytes)).unwrap_err(),
+            "ReferenceError: nope is not defined"
+        );
+        let err_bytes = br#"{"code":-32000,"message":"Context destroyed"}"#;
+        assert_eq!(
+            parse_runtime_evaluate_result(false, Some(err_bytes)).unwrap_err(),
+            "Context destroyed"
+        );
     }
 }
