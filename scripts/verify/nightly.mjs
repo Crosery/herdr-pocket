@@ -448,7 +448,7 @@ export function buildNightlySteps(options = {}) {
       id: "tests:simulation",
       name: `Root simulation tests (${simFiles.length} file${simFiles.length === 1 ? "" : "s"})`,
       command: process.execPath,
-      args: ["--test", ...simFiles],
+      args: ["--import", join(VERIFY_DIR, "workspace-resolve-hook.mjs"), "--test", ...simFiles],
       cwd: REPO_ROOT,
       minExecutedTests: 1,
     });
