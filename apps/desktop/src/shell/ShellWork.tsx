@@ -691,6 +691,16 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
   const hubSpacesByHost = browserHubCacheStore.use((s) => s.spacesByHost);
   const hubHandoffKey = browserHubCacheStore.use(selectBrowserHandoffKey);
   const nativeBrowserSpaces = useBrowserSpaces().spaces;
+  const visibleNativeBrowserSpaces = useMemo(
+    () =>
+      native.browserSupported() ||
+      nativeBrowserSpaces.some(
+        (sp) => sp.id !== "default" || sp.tabs.some((t) => Boolean(t.url && t.url !== "about:blank")),
+      )
+        ? nativeBrowserSpaces
+        : [],
+    [nativeBrowserSpaces],
+  );
   const restoreLostKey = restoreCacheStore.use(selectTrackedLostKey);
   const browserAgentSpaces = useMemo(
     () => countBrowserAgentSpacesFromKey(portalItems, hubHandoffKey),
@@ -701,10 +711,10 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
       countBrowserTopbarSummary(
         Object.values(portalItems) as unknown as Array<Record<string, unknown>>,
         hubSpacesByHost as unknown as Record<string, ReadonlyArray<Record<string, unknown>>>,
-        nativeBrowserSpaces as unknown as ReadonlyArray<Record<string, unknown>>,
+        visibleNativeBrowserSpaces as unknown as ReadonlyArray<Record<string, unknown>>,
         tabs,
       ),
-    [hubSpacesByHost, nativeBrowserSpaces, portalItems, tabs],
+    [hubSpacesByHost, portalItems, tabs, visibleNativeBrowserSpaces],
   );
   const browserRunningCount = Math.max(browserAgentSpaces.running, browserTopbarSummary.running);
   const browserHandoffCount = Math.max(browserAgentSpaces.handoff, browserTopbarSummary.handoff);

@@ -340,7 +340,7 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
                   {subWorking ? (
                     <span className="v3-subagent-chip" title={subagentTip} aria-label={subagentTip}>
                       <Bot size={9.5} aria-hidden />
-                      <span>子任务 {workingSubCount} 运行中</span>
+                      <span>子任务 {workingSubCount}</span>
                     </span>
                   ) : null}
                   {ports.length > 0 ? (
