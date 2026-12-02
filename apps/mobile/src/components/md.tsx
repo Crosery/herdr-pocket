@@ -9,15 +9,17 @@ import { memo } from "react";
 import { StyleSheet, Text } from "react-native";
 import * as MarkdownDisplay from "react-native-markdown-display";
 import { AstRenderer, MarkdownIt, parser, renderRules } from "react-native-markdown-display";
+import { isSafeMarkdownLink, preprocessMarkdownFileLinks } from "../lib/fileLinks";
 
 type StyleMap = Record<string, object>;
+export type MdLinkPressHandler = (url: string) => boolean | void;
 
 // Exported by the library but missing from its type declarations.
 const lib = MarkdownDisplay as unknown as { styles: StyleMap; removeTextStyleProps: (s: object) => object };
 const Renderer = AstRenderer as unknown as new (
   rules: typeof renderRules,
   style: StyleMap,
-  onLinkPress: undefined,
+  onLinkPress: MdLinkPressHandler | undefined,
   maxTopLevelChildren: null,
   topLevelMaxExceededItem: React.ReactNode,
   allowedImageHandlers: string[],
@@ -25,23 +27,49 @@ const Renderer = AstRenderer as unknown as new (
   debugPrintTree: boolean,
 ) => AstRenderer;
 
-/** The parser <Markdown> uses by default. */
+/** The parser <Markdown> uses by default, extended to permit safe `file://` links. */
 const PARSER = MarkdownIt({ typographer: true });
+PARSER.validateLink = isSafeMarkdownLink;
+const RULES = { ...renderRules };
 const IMAGE_HANDLERS = ["data:image/png;base64", "data:image/gif;base64", "data:image/jpeg;base64", "https://", "http://"];
 const TOO_LONG = <Text key="dotdotdot">...</Text>;
 
-const renderers = new WeakMap<object, AstRenderer>();
+const compiledStyles = new WeakMap<object, StyleMap>();
+const defaultRenderers = new WeakMap<object, AstRenderer>();
+const handlerRenderers = new WeakMap<object, WeakMap<MdLinkPressHandler, AstRenderer>>();
 
-/** <Markdown>'s renderer for a style (its getStyle with mergeStyle on), made once per style object. */
-function rendererFor(style: StyleMap): AstRenderer {
-  let r = renderers.get(style);
-  if (r) return r;
+function compiledStyleFor(style: StyleMap): StyleMap {
+  let compiled = compiledStyles.get(style);
+  if (compiled) return compiled;
   const merged: StyleMap = {};
   for (const k of Object.keys(style)) merged[k] = { ...StyleSheet.flatten(style[k]) };
   for (const k of Object.keys(lib.styles)) merged[k] = { ...lib.styles[k], ...StyleSheet.flatten(style[k]) };
   for (const k of Object.keys(merged)) merged[`_VIEW_SAFE_${k}`] = lib.removeTextStyleProps(merged[k]!);
-  r = new Renderer({ ...renderRules }, StyleSheet.create(merged), undefined, null, TOO_LONG, IMAGE_HANDLERS, "https://", false);
-  renderers.set(style, r);
+  compiled = StyleSheet.create(merged);
+  compiledStyles.set(style, compiled);
+  return compiled;
+}
+
+/** <Markdown>'s renderer for a style + optional link handler, cached so messages share one instance. */
+function rendererFor(style: StyleMap, onLinkPress?: MdLinkPressHandler): AstRenderer {
+  if (!onLinkPress) {
+    let r = defaultRenderers.get(style);
+    if (!r) {
+      r = new Renderer(RULES, compiledStyleFor(style), onLinkPress, null, TOO_LONG, IMAGE_HANDLERS, "https://", false);
+      defaultRenderers.set(style, r);
+    }
+    return r;
+  }
+  let byHandler = handlerRenderers.get(style);
+  if (!byHandler) {
+    byHandler = new WeakMap<MdLinkPressHandler, AstRenderer>();
+    handlerRenderers.set(style, byHandler);
+  }
+  let r = byHandler.get(onLinkPress);
+  if (!r) {
+    r = new Renderer(RULES, compiledStyleFor(style), onLinkPress, null, TOO_LONG, IMAGE_HANDLERS, "https://", false);
+    byHandler.set(onLinkPress, r);
+  }
   return r;
 }
 
@@ -67,8 +95,17 @@ function normalizeTruncatedMarkers(raw: string): string {
 }
 
 /** Markdown text; pass the same `style` object for the same look (see `mdStyles`) so the renderer is shared. */
-export const Md = memo(function Md({ children, style }: { children: string; style: StyleMap }): React.ReactNode {
+export const Md = memo(function Md({
+  children,
+  style,
+  onLinkPress,
+}: {
+  children: string;
+  style: StyleMap;
+  onLinkPress?: MdLinkPressHandler;
+}): React.ReactNode {
   // The library's declarations type the render callback as taking one node; it gets the node list, as <Markdown> passes it.
-  const render = rendererFor(style).render as unknown as Parameters<typeof parser>[1];
-  return parser(normalizeTruncatedMarkers(children), render, PARSER);
+  const render = rendererFor(style, onLinkPress).render as unknown as Parameters<typeof parser>[1];
+  const prepared = preprocessMarkdownFileLinks(normalizeTruncatedMarkers(children));
+  return parser(prepared, render, PARSER);
 });

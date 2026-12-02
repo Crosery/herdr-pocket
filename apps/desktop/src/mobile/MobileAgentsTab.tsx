@@ -15,6 +15,7 @@ import {
   spacedTitle,
   updateSettings,
 } from "../lib/store";
+import { hasWorkingSubagents, listGroup } from "../shell/agentInfo";
 import { SpaceTileIcon } from "../shell/spaceIcon";
 import { AgentRow, CreateAgentModal } from "../views/AgentsView";
 import { MobileSidebarDrawer } from "./MobileSidebarDrawer";
@@ -118,15 +119,16 @@ export function MobileAgentsTab({
 
   const counts = useMemo(() => {
     const c: Record<AgentStatus, number> = { blocked: 0, working: 0, done: 0, idle: 0, unknown: 0 };
-    for (const a of inScope) if (isOnline(a)) c[a.status]++;
+    for (const a of inScope) {
+      if (!isOnline(a)) continue;
+      const effective: AgentStatus =
+        a.status === "blocked" ? "blocked" : a.status === "working" || hasWorkingSubagents(a) ? "working" : a.status;
+      c[effective]++;
+    }
     return c;
   }, [inScope, isOnline]);
 
-  const groupOf = useCallback(
-    (a: Agent): GroupKey =>
-      !isOnline(a) ? "offline" : a.status === "blocked" || a.status === "working" || a.status === "done" ? a.status : "idle",
-    [isOnline],
-  );
+  const groupOf = useCallback((a: Agent): GroupKey => listGroup(a, devices), [devices]);
 
   const q = query.trim().toLowerCase();
 

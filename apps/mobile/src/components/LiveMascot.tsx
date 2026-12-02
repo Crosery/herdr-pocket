@@ -110,7 +110,7 @@ export function LiveMascot({ counts, mood, size = 64, onLongPress }: { counts: M
             paddingHorizontal: space.md,
             paddingVertical: 8,
             borderWidth: 1,
-            borderColor: p.dark ? p.surface3 : "#FBDDE8",
+            borderColor: p.divider,
             elevation: p.dark ? 0 : 4,
             shadowColor: p.shadow,
             shadowOpacity: 0.18,

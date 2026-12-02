@@ -481,7 +481,7 @@ export default function VoiceprintScreen() {
   }
 
   const sensitivity = SENSITIVITY.find((x) => Math.abs(x.value - voiceThreshold) < 0.02) ?? SENSITIVITY[1];
-  const good = statusColors("working", p.dark);
+  const good = statusColors("working", p);
   const busy = dlDownloading || phase !== "idle";
   const activeRoute = testResult?.route ?? testRoute;
 

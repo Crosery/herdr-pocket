@@ -46,14 +46,14 @@ function buttonLook(p: Palette, v: ButtonVariant, danger: boolean): { bg: string
   switch (v) {
     case "primary":
       return danger
-        ? { bg: p.dark ? "#E2687E" : "#E0566F", pressed: p.dark ? "#EE7E92" : "#C9445E", fg: "#FFFFFF" }
+        ? { bg: p.dark ? "#DC2626" : p.error, pressed: p.dark ? "#EF4444" : p.errorPressed, fg: "#FFFFFF" }
         : { bg: p.primary, pressed: p.primaryPressed, fg: p.onPrimary };
     case "soft":
-      return { bg: p.accentContainer, pressed: p.dark ? "#5A3447" : "#FFD3E2", fg: p.dark ? p.accentText : p.accentText, border: p.dark ? undefined : "#FFD3E2" };
+      return { bg: p.accentContainer, pressed: p.accentPressed, fg: p.accentText, border: p.dark ? undefined : p.accentBorder };
     case "ghost":
       return { bg: p.surface, pressed: p.surface3, fg: p.ink, border: p.divider };
     case "danger":
-      return { bg: p.errorContainer, pressed: p.dark ? "#5A2F37" : "#FFD5DB", fg: p.error, border: p.dark ? undefined : "#F6C5D2" };
+      return { bg: p.errorContainer, pressed: p.errorPressed, fg: p.error, border: p.dark ? undefined : p.errorBorder };
     default:
       return { bg: "transparent", pressed: p.surface3, fg: p.accentText };
   }
@@ -239,7 +239,7 @@ export function PocketSegmented<T extends string>({
   return (
     <View
       accessibilityRole="tablist"
-      style={[{ flexDirection: "row", padding: 3, gap: 3, borderRadius: radius.pill, backgroundColor: p.dark ? p.surface2 : "#FBE7EF" }, style]}
+      style={[{ flexDirection: "row", padding: 3, gap: 3, borderRadius: radius.pill, backgroundColor: p.segmentedTrack }, style]}
     >
       {segments.map((s) => {
         const on = s.value === value;
@@ -261,8 +261,8 @@ export function PocketSegmented<T extends string>({
               minHeight: compact ? 34 : 38,
               paddingHorizontal: space.sm,
               borderRadius: radius.pill,
-              backgroundColor: on ? p.surface : pressed ? (p.dark ? p.surface3 : "#F7D9E5") : "transparent",
-              ...(on && !p.dark ? { shadowColor: p.shadow, shadowOpacity: 0.18, shadowRadius: 6, shadowOffset: { width: 0, height: 2 }, elevation: 2 } : {}),
+              backgroundColor: on ? p.surface : pressed ? (p.dark ? p.surface2 : p.divider) : "transparent",
+              ...(on && !p.dark ? { shadowColor: p.shadow, shadowOpacity: 0.14, shadowRadius: 6, shadowOffset: { width: 0, height: 2 }, elevation: 2 } : {}),
             })}
           >
             {s.icon ? <MaterialCommunityIcons name={s.icon} size={16} color={on ? p.accentText : p.muted} /> : null}
@@ -275,8 +275,6 @@ export function PocketSegmented<T extends string>({
     </View>
   );
 }
-
-const SCRIM = "rgba(30,26,38,0.38)";
 
 /**
  * Bottom sheet: a scrim, a grab handle, a cute title with a close button, the
@@ -312,10 +310,10 @@ export function PocketSheet({
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onDismiss} statusBarTranslucent navigationBarTranslucent>
       <PocketKeyboardAvoidingView insideModal style={{ flex: 1, justifyContent: "flex-end" }}>
-        <Pressable accessibilityLabel="关闭" onPress={onDismiss} style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: SCRIM }} />
+        <Pressable accessibilityLabel="关闭" onPress={onDismiss} style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: p.scrim }} />
         <View accessibilityViewIsModal style={{ maxHeight, backgroundColor: p.page, borderTopLeftRadius: radius.xl, borderTopRightRadius: radius.xl, overflow: "hidden" }}>
           <View style={{ alignItems: "center", paddingTop: space.sm }}>
-            <View style={{ width: 40, height: 5, borderRadius: 3, backgroundColor: p.dark ? p.surface3 : "#EBD9E3" }} />
+            <View style={{ width: 40, height: 5, borderRadius: 3, backgroundColor: p.sheetHandle }} />
           </View>
           <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, paddingLeft: padLeft, paddingRight: horizontalPad(space.md, insets.right), paddingTop: space.sm, paddingBottom: space.xs }}>
             {lead}
@@ -385,7 +383,7 @@ export function PocketDialog({
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onDismiss} statusBarTranslucent navigationBarTranslucent>
       <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: space.xl }}>
-        <Pressable accessibilityLabel="关闭" onPress={onDismiss} style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: SCRIM }} />
+        <Pressable accessibilityLabel="关闭" onPress={onDismiss} style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: p.scrim }} />
         <View
           accessibilityViewIsModal
           style={{
@@ -661,9 +659,9 @@ export function RowAction({ icon, onPress, a11y, disabled, danger }: { icon: Poc
         borderRadius: 20,
         alignItems: "center",
         justifyContent: "center",
-        backgroundColor: pressed ? (danger ? p.errorContainer : p.accentContainer) : danger ? (p.dark ? p.errorContainer : "#FFF1F3") : p.surface2,
+        backgroundColor: pressed ? (danger ? p.errorPressed : p.accentPressed) : danger ? p.errorContainer : p.surface2,
         borderWidth: 1,
-        borderColor: danger ? (p.dark ? p.errorContainer : "#F6C5D2") : p.divider,
+        borderColor: danger ? p.errorBorder : p.divider,
         opacity: disabled ? 0.35 : 1,
       })}
     >

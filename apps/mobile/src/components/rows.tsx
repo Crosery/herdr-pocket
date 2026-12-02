@@ -74,7 +74,7 @@ export function Row({
 export function Toggle({ value, onChange, disabled, label }: { value: boolean; onChange: (v: boolean) => void; disabled?: boolean; label: string }) {
   const p = usePalette();
   const t = useDerivedValue(() => withTiming(value ? 1 : 0, { duration: motion.quick, easing: motion.glide }), [value]);
-  const off = p.dark ? "#4A4158" : "#E4DCEC";
+  const off = p.dark ? p.surface3 : p.divider;
   const track = useAnimatedStyle(() => ({ backgroundColor: interpolateColor(t.value, [0, 1], [off, p.primary]) }), [off, p.primary]);
   const knob = useAnimatedStyle(() => ({ transform: [{ translateX: t.value * 22 }] }));
   return (
@@ -88,7 +88,7 @@ export function Toggle({ value, onChange, disabled, label }: { value: boolean; o
       style={{ opacity: disabled ? 0.5 : 1 }}
     >
       <Animated.View style={[{ width: 52, height: 30, borderRadius: 15, padding: 3 }, track]}>
-        <Animated.View style={[{ width: 24, height: 24, borderRadius: 12, backgroundColor: "#FFFFFF", elevation: 2, shadowColor: "#000", shadowOpacity: 0.15, shadowRadius: 2, shadowOffset: { width: 0, height: 1 } }, knob]} />
+        <Animated.View style={[{ width: 24, height: 24, borderRadius: 12, backgroundColor: value ? p.onPrimary : p.dark ? p.ink : "#FFFFFF", elevation: 2, shadowColor: "#000", shadowOpacity: 0.15, shadowRadius: 2, shadowOffset: { width: 0, height: 1 } }, knob]} />
       </Animated.View>
     </Pressable>
   );

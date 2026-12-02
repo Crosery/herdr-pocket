@@ -569,6 +569,123 @@ const DEMO_SPACES = [
   { id: "w4", name: "notes-cli", folder: "~/code/notes-cli", tabs: 2, terminals: 2 },
 ];
 
+interface DemoFileRecord {
+  dir: string;
+  name: string;
+  kind: "file" | "dir";
+  hidden?: boolean;
+  ignored?: boolean;
+  private?: boolean;
+  gitStatus?: FileEntry["gitStatus"];
+  language?: string;
+  body?: string;
+}
+
+const DEMO_FILES: DemoFileRecord[] = [
+  { dir: "", name: "src", kind: "dir", gitStatus: "M" },
+  { dir: "", name: "docs", kind: "dir" },
+  { dir: "", name: ".github", kind: "dir", hidden: true },
+  {
+    dir: "",
+    name: "README.md",
+    kind: "file",
+    language: "md",
+    body: [
+      "# Chord Book",
+      "",
+      "移动端与桌面端共享的和弦图组件库示例项目。",
+      "",
+      "- 入口文件：[src/index.ts](src/index.ts)",
+      "- 样式表：[src/kit-pub.css](src/kit-pub.css#L1-L12)",
+      "- 和弦图组件：[src/components/ChordDiagram.tsx](src/components/ChordDiagram.tsx#L5)",
+      "",
+      "```ts",
+      "export const version = \"1.0.0\";",
+      "```",
+      "",
+    ].join("\n"),
+  },
+  {
+    dir: "",
+    name: "package.json",
+    kind: "file",
+    language: "json",
+    body: JSON.stringify(
+      {
+        name: "chord-book-demo",
+        version: "1.0.0",
+        private: true,
+        scripts: { dev: "vite", test: "node --test" },
+      },
+      null,
+      2,
+    ),
+  },
+  { dir: "", name: ".env", kind: "file", hidden: true, private: true, body: "DEMO_SECRET=placeholder\n" },
+  { dir: "src", name: "components", kind: "dir", gitStatus: "M" },
+  {
+    dir: "src",
+    name: "index.ts",
+    kind: "file",
+    language: "ts",
+    body: [
+      "export interface ChordSpec {",
+      "  name: string;",
+      "  frets: number[];",
+      "}",
+      "",
+      "export function formatChord(spec: ChordSpec): string {",
+      "  return `${spec.name}: ${spec.frets.join(\"-\")}`;",
+      "}",
+      "",
+    ].join("\n"),
+  },
+  {
+    dir: "src",
+    name: "kit-pub.css",
+    kind: "file",
+    gitStatus: "M",
+    language: "css",
+    body: [
+      "/* Demo stylesheet */",
+      ".card {",
+      "  color: #18181B;",
+      "  background: #FFFFFF;",
+      "  border: 1px solid #E5E7EB;",
+      "  border-radius: 12px;",
+      "  padding: 12px 16px;",
+      "}",
+      "",
+    ].join("\n"),
+  },
+  {
+    dir: "src/components",
+    name: "ChordDiagram.tsx",
+    kind: "file",
+    gitStatus: "M",
+    language: "tsx",
+    body: [
+      "export interface ChordDiagramProps {",
+      "  chords: string[];",
+      "  initialIndex?: number;",
+      "}",
+      "",
+      "export function ChordDiagram({ chords, initialIndex = 0 }: ChordDiagramProps) {",
+      "  const current = chords[initialIndex] ?? \"C\";",
+      "  return current;",
+      "}",
+      "",
+    ].join("\n"),
+  },
+  {
+    dir: "docs",
+    name: "architecture.md",
+    kind: "file",
+    language: "md",
+    body: "# Architecture\n\nRead-only workspace file browser and syntax-highlighted preview.\n",
+  },
+];
+
 function publish() {
   const byHost: Record<string, Agent[]> = {};
   for (const a of agents) (byHost[a.deviceId] ??= []).push(a);
@@ -928,6 +1045,66 @@ export function mockLink(): Link {
           return demoToolJobs[_to] ?? null;
         case "webrtc.offer":
           throw new Error("演示模式不支持 WebRTC 直连");
+        case "files.list": {
+          const fp = (params ?? {}) as { agent?: string; path?: string; hidden?: boolean; all?: boolean };
+          const root = agents.find((a) => a.key === fp.agent)?.cwd ?? "/Users/me/code/chord-book";
+          const cleanRoot = root.replace(/\\/g, "/").replace(/\/+$/, "");
+          let rel = String(fp.path ?? "").replace(/\\/g, "/");
+          if (rel === cleanRoot) rel = "";
+          else if (rel.startsWith(`${cleanRoot}/`)) rel = rel.slice(cleanRoot.length + 1);
+          rel = rel.replace(/^\/+|\/+$/g, "");
+          const matched = DEMO_FILES.filter(
+            (f) => f.dir === rel && (fp.hidden || !f.hidden) && (fp.all || !f.ignored),
+          );
+          const entries: FileEntry[] = matched
+            .sort((a, b) => Number(b.kind === "dir") - Number(a.kind === "dir") || a.name.localeCompare(b.name))
+            .map((f) => ({
+              name: f.name,
+              path: rel ? `${rel}/${f.name}` : f.name,
+              kind: f.kind,
+              ...(f.kind === "file" ? { size: (f.body ?? "").length } : {}),
+              mtime: now() - 10 * MIN,
+              ...(f.hidden ? { hidden: true } : {}),
+              ...(f.ignored ? { ignored: true } : {}),
+              ...(f.private ? { private: true } : {}),
+              ...(f.gitStatus ? { gitStatus: f.gitStatus } : {}),
+            }));
+          return { root, path: rel, entries, truncated: false };
+        }
+        case "files.read": {
+          const fp = (params ?? {}) as { agent?: string; path?: string; offset?: number; maxBytes?: number };
+          const root = agents.find((a) => a.key === fp.agent)?.cwd ?? "/Users/me/code/chord-book";
+          const cleanRoot = root.replace(/\\/g, "/").replace(/\/+$/, "");
+          let req = String(fp.path ?? "").replace(/\\/g, "/");
+          if (req.startsWith(`${cleanRoot}/`)) req = req.slice(cleanRoot.length + 1);
+          req = req.replace(/^\.\//, "").replace(/^\/+/, "");
+          const fullOf = (f: DemoFileRecord) => (f.dir ? `${f.dir}/${f.name}` : f.name);
+          let hit = DEMO_FILES.find((f) => f.kind === "file" && fullOf(f) === req);
+          if (!hit && req) {
+            const suffix = `/${req}`;
+            hit = DEMO_FILES.find((f) => f.kind === "file" && !f.private && fullOf(f).endsWith(suffix));
+          }
+          if (!hit) throw new Error("没有这个文件");
+          if (hit.private) throw new Error("这个文件可能含有密钥，不能查看");
+          const body = hit.body ?? "";
+          const totalSize = body.length;
+          const offset = Math.max(0, Math.min(totalSize, typeof fp.offset === "number" ? Math.floor(fp.offset) : 0));
+          const maxBytes = typeof fp.maxBytes === "number" && fp.maxBytes > 0 ? Math.floor(fp.maxBytes) : totalSize;
+          const sliceText = body.slice(offset, offset + maxBytes);
+          const bytes = sliceText.length;
+          return {
+            path: fullOf(hit),
+            size: totalSize,
+            mtime: now() - 10 * MIN,
+            binary: false,
+            kind: "text" as const,
+            truncated: offset + bytes < totalSize,
+            offset,
+            bytes,
+            text: sliceText,
+            language: hit.language ?? hit.name.split(".").pop(),
+          };
+        }
         case "files.readChunk": {
           const text = "export const demo = true;\n";
           return {

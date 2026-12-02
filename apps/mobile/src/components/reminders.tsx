@@ -76,7 +76,7 @@ function Sheet({ reminders, name, onDismiss }: { reminders: Reminder[]; name: st
   return (
     <Modal visible transparent animationType="none" onRequestClose={close} statusBarTranslucent navigationBarTranslucent>
       <View style={{ flex: 1, justifyContent: "flex-end" }}>
-        <Animated.View style={[{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "rgba(30,26,38,0.38)" }, scrimStyle]}>
+        <Animated.View style={[{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: p.scrim }, scrimStyle]}>
           <Pressable accessibilityRole="button" accessibilityLabel="关闭提醒" onPress={close} style={{ flex: 1 }} />
         </Animated.View>
         <Animated.View
@@ -97,7 +97,7 @@ function Sheet({ reminders, name, onDismiss }: { reminders: Reminder[]; name: st
           ]}
         >
           <View style={{ alignItems: "center", paddingTop: space.sm }}>
-            <View style={{ width: 40, height: 5, borderRadius: 3, backgroundColor: p.divider }} />
+            <View style={{ width: 40, height: 5, borderRadius: 3, backgroundColor: p.sheetHandle }} />
           </View>
           <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingLeft: space.xl, paddingRight: space.md, paddingTop: space.xs }}>
             <Text accessibilityRole="header" style={{ fontFamily: fonts.cute, fontSize: 22, lineHeight: 30, color: p.ink }}>

@@ -119,9 +119,9 @@ export function CallScreen({ name, onMinimize }: { name: string; onMinimize: () 
         <View style={{ flex: 1, minWidth: 0, alignItems: "center", paddingHorizontal: space.xs }}>
           <View
             accessibilityLabel={phase === "connecting" ? "正在接通" : `通话中 ${clock}`}
-            style={{ flexDirection: "row", alignItems: "center", gap: 7, backgroundColor: phase === "connecting" ? p.lavenderContainer : p.dark ? "#1F3A33" : "#DDF5EE", borderRadius: radius.pill, paddingHorizontal: 14, paddingVertical: 7 }}
+            style={{ flexDirection: "row", alignItems: "center", gap: 7, backgroundColor: phase === "connecting" ? p.lavenderContainer : p.mintContainer, borderRadius: radius.pill, paddingHorizontal: 14, paddingVertical: 7 }}
           >
-            <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: phase === "connecting" ? p.lavender : "#3FB68B" }} />
+            <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: phase === "connecting" ? p.lavender : p.mint }} />
             <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink, fontVariant: ["tabular-nums"] }}>{phase === "connecting" ? "正在接通" : `通话中 ${clock}`}</Text>
           </View>
         </View>
@@ -270,9 +270,9 @@ function RoundButton({ icon, label, onPress, active }: { icon: CuteIconName; lab
 function CallButton({ icon, label, onPress, big, active }: { icon: CuteIconName; label: string; onPress: () => void; big?: boolean; active?: boolean }) {
   const p = usePalette();
   const d = big ? 76 : 62;
-  const bg = big ? (p.dark ? "#E2687E" : "#F2647F") : active ? p.primary : p.dark ? p.lavenderContainer : "#FFFFFF";
+  const bg = big ? (p.dark ? "#DC2626" : p.error) : active ? p.primary : p.dark ? p.lavenderContainer : p.surface;
   const fg = big ? "#FFFFFF" : active ? p.onPrimary : p.ink;
-  const fill = big ? "#FFFFFF" : active ? "#FFFFFF" : p.dark ? p.surface3 : p.accentContainer;
+  const fill = big ? "#FFFFFF" : active ? p.onPrimary : p.dark ? p.surface3 : p.accentContainer;
   return (
     <View style={{ alignItems: "center", gap: 6, width: 84 }}>
       <Pressable
@@ -289,18 +289,18 @@ function CallButton({ icon, label, onPress, big, active }: { icon: CuteIconName;
           backgroundColor: bg,
           borderWidth: big ? 4 : 1,
           overflow: "hidden",
-          borderColor: big ? (p.dark ? "#5A2F3B" : "#FFD3DC") : p.dark ? p.surface3 : "#F6DDE8",
+          borderColor: big ? p.errorBorder : p.divider,
           transform: [{ scale: pressed ? 0.93 : 1 }],
           elevation: p.dark ? 0 : big ? 6 : 2,
-          shadowColor: big ? "#F2647F" : p.shadow,
-          shadowOpacity: big ? 0.35 : 0.14,
+          shadowColor: big ? p.error : p.shadow,
+          shadowOpacity: big ? 0.32 : 0.12,
           shadowRadius: big ? 14 : 8,
           shadowOffset: { width: 0, height: big ? 6 : 3 },
         })}
       >
         {big ? (
           <LinearGradient
-            colors={p.dark ? ["#F58AA6", "#D9566F"] : ["#FFA3C2", "#F2647F"]}
+            colors={p.dark ? ["#EF4444", "#B91C1C"] : ["#EF4444", "#DC2626"]}
             start={{ x: 0.2, y: 0 }}
             end={{ x: 0.8, y: 1 }}
             style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, borderRadius: d / 2 }}

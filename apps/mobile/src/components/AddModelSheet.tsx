@@ -91,7 +91,7 @@ export function AddModelSheet({ visible, onDismiss, config, onAdded }: { visible
                 }}
                 label={providerName(x)}
                 a11y={`服务商 ${providerName(x)}，${PROTOCOL_LABEL[x.protocol]}，${ok ? "密钥已设" : "还没有密钥"}`}
-                lead={<View style={{ width: 8, height: 8, borderRadius: 4, marginLeft: 6, backgroundColor: ok ? statusColors("working", p.dark).fg : p.error }} />}
+                lead={<View style={{ width: 8, height: 8, borderRadius: 4, marginLeft: 6, backgroundColor: ok ? statusColors("working", p).fg : p.error }} />}
               />
             );
           })}

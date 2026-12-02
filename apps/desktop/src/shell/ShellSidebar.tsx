@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown, ChevronRight, Columns2, Laptop, PanelLeft, Pencil, Plus, QrCode, Radio, Rows2, Search, Server, Settings, SquareArrowOutUpRight, Terminal, Trash2 } from "lucide-react";
+import { Bot, ChevronDown, ChevronRight, Columns2, Laptop, PanelLeft, Pencil, Plus, QrCode, Radio, Rows2, Search, Server, Settings, SquareArrowOutUpRight, Terminal, Trash2 } from "lucide-react";
 import type { Agent } from "@herdr-pocket/protocol";
 import { VendorIcon } from "../components/MascotAndVendor";
 import { PocketButton, PocketInput, PocketModal, overlayStore, useToast } from "../components/PocketUI";
@@ -25,7 +25,7 @@ import { setInteractiveResizeActive } from "./splitMotion";
 import { updateStore } from "../lib/updates";
 import { useVisibleTick } from "../lib/layout";
 import { endPanelDrag, endTabDrag, hasTabDrag, readTabDrag, startPanelDrag } from "../lib/fileDrag";
-import { lastChange, listGroup, shortAgo, type ListGroup } from "./agentInfo";
+import { hasWorkingSubagents, isOnlySubagentsWorking, lastChange, listGroup, shortAgo, type ListGroup } from "./agentInfo";
 import { pullHostDocNow } from "./herdrDocSync";
 import { formatSidebarAgentRow } from "./sidebarAgentRow";
 import {
@@ -205,8 +205,19 @@ export function SplitMatrixGlyph({ placement }: { placement: AgentTopologyPlacem
 }
 
 /** Status mark at the right of a row: spinner, 需要你 chip, done dot or idle ring. */
-export function StatusMark({ group, compact = false }: { group: ListGroup; compact?: boolean }) {
-  if (group === "working") return <span className="v3-spinner" aria-label="运行中" />;
+export function StatusMark({
+  group,
+  compact = false,
+  subagentOnly = false,
+}: {
+  group: ListGroup;
+  compact?: boolean;
+  subagentOnly?: boolean;
+}) {
+  if (group === "working") {
+    const label = subagentOnly ? "子 Agent 运行中" : "运行中";
+    return <span className="v3-spinner" aria-label={label} title={label} />;
+  }
   if (group === "blocked") return compact ? <span className="v3-need small" aria-label="需要你">!</span> : <span className="v3-need">需要你</span>;
   if (group === "done") return <span className="v3-dot done" aria-label="已完成" />;
   return <span className={`v3-ring${group === "offline" ? " off" : ""}`} aria-label={group === "offline" ? "离线" : "空闲"} />;
@@ -262,7 +273,15 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
   const subLabel = inCluster && showTopology && placement?.isSplit ? `分屏格 ${placement.paneIndex}/${placement.paneCount}` : secondary;
   const showDeviceChip = !inCluster && Boolean(deviceChip);
   const ports = agent.listeningPorts ?? [];
-  const hasSubLine = Boolean(subLabel || showDeviceChip || badge || showGlyph || ports.length > 0);
+  const online = group !== "offline";
+  const subWorking = online && hasWorkingSubagents(agent);
+  const subagentOnly = online && isOnlySubagentsWorking(agent);
+  const workingSubCount = agent.subagentsWorking ?? 0;
+  const totalSubCount = Math.max(agent.subagents ?? 0, workingSubCount);
+  const subagentTip = subagentOnly
+    ? `主 Agent 当前${agent.status === "done" ? "已完成" : agent.status === "idle" ? "空闲" : "非运行中"}，${workingSubCount}${totalSubCount > workingSubCount ? `/${totalSubCount}` : ""} 个子 Agent 运行中`
+    : `${workingSubCount}${totalSubCount > workingSubCount ? `/${totalSubCount}` : ""} 个子 Agent 运行中`;
+  const hasSubLine = Boolean(subLabel || showDeviceChip || badge || showGlyph || ports.length > 0 || subWorking);
   const joinClass = showTopology && joinRole !== "single" ? ` ${joinRole}` : "";
   const splitPeerClass = showTopology && splitPeerHover ? " is-split-peer-hover" : "";
   return (
@@ -299,7 +318,7 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
           <div className="v3-agent-top">
             <span className="v3-agent-title v3-row-label truncate">{primary}</span>
             <span className="v3-time">{ageLabel}</span>
-            <StatusMark group={group} compact={compactBlocked} />
+            <StatusMark group={group} compact={compactBlocked} subagentOnly={subagentOnly} />
           </div>
           {hasSubLine ? (
             <div className="v3-agent-sub">
@@ -316,8 +335,14 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
                   </>
                 ) : null}
               </span>
-              {ports.length > 0 || (showGlyph && placement) || badge ? (
+              {subWorking || ports.length > 0 || (showGlyph && placement) || badge ? (
                 <span className="v3-agent-sub-end">
+                  {subWorking ? (
+                    <span className="v3-subagent-chip" title={subagentTip} aria-label={subagentTip}>
+                      <Bot size={9.5} aria-hidden />
+                      <span>子任务 {workingSubCount} 运行中</span>
+                    </span>
+                  ) : null}
                   {ports.length > 0 ? (
                     <span
                       className="v3-port-chip"
@@ -882,14 +907,15 @@ export const ShellSidebar = memo(function ShellSidebar({
             ? ` · ${badge.label} (${badge.slot})`
             : ` · ${badge.label}`
         : "";
+      const subNote = g !== "offline" && hasWorkingSubagents(a) ? ` · 子 Agent ${a.subagentsWorking} 运行中` : "";
       const fullWhere = [devBadge.fullLabel, spaceSecondary].filter(Boolean).join(" · ");
       out.set(a.key, {
         group: g,
         primary,
         spaceSecondary,
         deviceBadge: devBadge,
-        collapsedTip: `${devBadge.fullLabel} · ${label}${topoNote}`,
-        expandedTip: `${primary}${fullWhere ? ` — ${fullWhere}` : ""}${topoNote}`,
+        collapsedTip: `${devBadge.fullLabel} · ${label}${subNote}${topoNote}`,
+        expandedTip: `${primary}${fullWhere ? ` — ${fullWhere}` : ""}${subNote}${topoNote}`,
       });
     }
     return out;

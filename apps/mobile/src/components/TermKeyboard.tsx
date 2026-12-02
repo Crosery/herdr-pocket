@@ -91,7 +91,7 @@ export function TermKeyboard({ onSend, onSystem, onClose }: { onSend: (data: str
   }
 
   const font = Math.round(Math.min(17, Math.max(12.5, size * 0.44)));
-  const keyBorder = p.dark ? p.surface3 : "#F6DDE8";
+  const keyBorder = p.divider;
 
   function renderKey(k: PadKey, i: number) {
     let label: string;
@@ -173,7 +173,7 @@ export function TermKeyboard({ onSend, onSystem, onClose }: { onSend: (data: str
         gap: GAP,
         borderTopLeftRadius: radius.md,
         borderTopRightRadius: radius.md,
-        backgroundColor: p.dark ? p.surface2 : "#FFF4F8",
+        backgroundColor: p.surface2,
         borderTopWidth: 1,
         borderColor: keyBorder,
       }}

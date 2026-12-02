@@ -164,6 +164,7 @@ import { endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasTabDrag, hasWorkspaceDr
 import { collectDroppedFilesSafe, readOsDraggedPaths, snapshotDroppedDataTransfer, stageOsDraggedItems } from "../lib/finderDrop";
 import { localHostIdStore, useLocalHostDeviceId } from "../lib/fonts";
 import { updateAgentRoleModel, useAutoAgentModelMeta } from "../lib/modelCatalogClient";
+import { hasWorkingSubagents, isOnlySubagentsWorking, listGroup } from "../shell/agentInfo";
 import { SpaceTileIcon } from "../shell/spaceIcon";
 import { openFileTab, openSubagentAside, shellStore } from "../shell/shellStore";
 import { shortcutText } from "../shell/shortcuts";
@@ -303,6 +304,11 @@ export function AgentRow({
     if (press.current) window.clearTimeout(press.current.timer);
   };
   const title = agentTitle(agent);
+  const subWorkingCount = !offline ? (agent.subagentsWorking ?? 0) : 0;
+  const subWorking = !offline && hasWorkingSubagents(agent);
+  const subagentOnly = !offline && isOnlySubagentsWorking(agent);
+  const effectiveStatus: AgentStatus = subagentOnly ? "working" : agent.status;
+  const totalSubs = Math.max(agent.subagents ?? 0, subWorkingCount);
   return (
     <button
       className={`agent-row${selected ? " selected" : ""}${agent.status === "blocked" && !offline ? " needs-you" : ""}`}
@@ -353,25 +359,42 @@ export function AgentRow({
               <span>:{agent.listeningPorts[0]?.port}{agent.listeningPorts.length > 1 ? ` +${agent.listeningPorts.length - 1}` : ""}</span>
             </span>
           ) : null}
-          {agent.subagents ? (
+          {totalSubs > 0 ? (
             <span
-              className="v3-port-chip"
-              style={{
-                background: "var(--lav-soft)",
-                borderColor: "color-mix(in srgb, var(--lavender) 35%, transparent)",
-                color: "var(--ink)",
-              }}
-              title={`${agent.subagents} 个子 Agent`}
+              className={subWorking ? "v3-subagent-chip" : "v3-port-chip"}
+              style={
+                subWorking
+                  ? undefined
+                  : {
+                      background: "var(--lav-soft)",
+                      borderColor: "color-mix(in srgb, var(--lavender) 35%, transparent)",
+                      color: "var(--ink)",
+                    }
+              }
+              title={
+                subWorking
+                  ? `${subWorkingCount}/${totalSubs} 个子 Agent 运行中`
+                  : `${totalSubs} 个子 Agent`
+              }
             >
               <Bot size={9.5} aria-hidden />
-              <span className="num">{agent.subagents}</span>
+              <span className="num">
+                {subWorking
+                  ? totalSubs > subWorkingCount
+                    ? `子任务 ${subWorkingCount}/${totalSubs} 运行中`
+                    : `子任务 ${subWorkingCount} 运行中`
+                  : totalSubs}
+              </span>
             </span>
           ) : null}
         </div>
       </div>
       <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
-        <PocketBadge tone={offline ? "neutral" : statusTone(agent.status)} pulse={!offline && (agent.status === "working" || agent.status === "blocked")}>
-          {offline ? "离线" : STATUS_LABEL[agent.status]}
+        <PocketBadge
+          tone={offline ? "neutral" : statusTone(effectiveStatus)}
+          pulse={!offline && (effectiveStatus === "working" || effectiveStatus === "blocked")}
+        >
+          {offline ? "离线" : subagentOnly ? "子 Agent 运行中" : STATUS_LABEL[agent.status]}
         </PocketBadge>
         <span className="faint num" style={{ fontSize: fs(11.5) }}>{relTime(agent.statusSince ?? agent.updatedAt)}</span>
       </div>
@@ -3983,7 +4006,12 @@ export function AgentsView({
 
   const counts = useMemo(() => {
     const c: Record<AgentStatus, number> = { blocked: 0, working: 0, done: 0, idle: 0, unknown: 0 };
-    for (const a of inScope) if (isOnline(a)) c[a.status]++;
+    for (const a of inScope) {
+      if (!isOnline(a)) continue;
+      const effective: AgentStatus =
+        a.status === "blocked" ? "blocked" : a.status === "working" || hasWorkingSubagents(a) ? "working" : a.status;
+      c[effective]++;
+    }
     return c;
   }, [inScope, isOnline]);
 
@@ -3994,18 +4022,13 @@ export function AgentsView({
       if (q && ![spacedTitle(a), a.harness, a.where, a.cwd, a.preview].some((s) => s?.toLowerCase().includes(q))) {
         continue;
       }
-      const g: GroupKey = !isOnline(a)
-        ? "offline"
-        : a.status === "blocked" || a.status === "working" || a.status === "done"
-          ? a.status
-          : "idle";
-      by[g].push(a);
+      by[listGroup(a, devices)].push(a);
     }
     return GROUPS.filter((g) => by[g.key].length && (!statusFilter || g.key === statusFilter)).map((g) => {
       const folded = !q && !statusFilter && foldedGroups.includes(g.key);
       return { key: g.key, title: g.title, count: by[g.key].length, folded, data: folded ? [] : by[g.key].sort(byRecent) };
     });
-  }, [foldedGroups, inScope, isOnline, q, statusFilter]);
+  }, [devices, foldedGroups, inScope, q, statusFilter]);
 
   const toggleGroup = (k: GroupKey) => {
     updateSettings({
@@ -4025,11 +4048,7 @@ export function AgentsView({
     setFoldedSpaces(next);
     writePref(FOLDED_SPACES_KEY, next);
   };
-  const groupOf = useCallback(
-    (a: Agent): GroupKey =>
-      !isOnline(a) ? "offline" : a.status === "blocked" || a.status === "working" || a.status === "done" ? a.status : "idle",
-    [isOnline],
-  );
+  const groupOf = useCallback((a: Agent): GroupKey => listGroup(a, devices), [devices]);
   const spaceGroups = useMemo(() => {
     const byDevice = new Map<string, Map<string, Agent[]>>();
     for (const a of inScope) {

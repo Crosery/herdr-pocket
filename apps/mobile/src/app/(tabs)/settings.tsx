@@ -25,7 +25,7 @@ import { useMobileVoiceModelDownload } from "../../lib/voiceModelDownload";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { PocketNative } from "../../../modules/pocket-native";
 import { usePalette } from "../../theme/theme";
-import { fonts, radius, space } from "../../theme/tokens";
+import { fonts, makePalette, radius, space } from "../../theme/tokens";
 
 const LINK_TEXT = { idle: "未连接", connecting: "连接中…", online: "已连接", offline: "断开了，重连中", unauthorized: "授权失效" } as const;
 const SCALE_LABEL: Record<number, string> = { 0.85: "小", 1: "标准", 1.15: "大", 1.3: "特大" };
@@ -67,7 +67,7 @@ export default function SettingsScreen() {
   }, []);
 
   const demo = isMockServer(server);
-  const linkColor = link === "online" ? "#3FB68B" : link === "connecting" ? p.lavender : p.error;
+  const linkColor = link === "online" ? p.mint : link === "connecting" ? p.lavender : p.error;
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
 
@@ -301,7 +301,7 @@ function ColorThemePickerRow() {
       />
       <Modal visible={open} transparent animationType="fade" onRequestClose={() => setOpen(false)}>
         <Pressable
-          style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.45)", justifyContent: "flex-end" }}
+          style={{ flex: 1, backgroundColor: p.scrim, justifyContent: "flex-end" }}
           onPress={() => setOpen(false)}
         >
           <Pressable
@@ -634,11 +634,16 @@ function VoiceLocalCard({ demo }: { demo: boolean }) {
   );
 }
 
-/** A tiny phone showing what the theme looks like. */
+/** A tiny phone showing what the active color theme looks like in light and dark mode. */
 function ThemeTile({ mode, label, selected, onPress }: { mode: ThemeMode; label: string; selected: boolean; onPress: () => void }) {
   const p = usePalette();
-  const light = { bg: "#FFF6F9", bar: "#FFC2D6", line: "#F1E4EC", icon: "#B8336A" };
-  const dark = { bg: "#27212F", bar: "#FF7EA8", line: "#3A3246", icon: "#C9B6F7" };
+  const activeThemeId = useExtensions((s) => s.activeThemeId);
+  const installedThemes = useExtensions((s) => s.installedThemes);
+  const activePack = getActiveMobileThemePack({ ...useExtensions.getState(), activeThemeId, installedThemes });
+  const lp = makePalette(false, activePack);
+  const dp = makePalette(true, activePack);
+  const light = { bg: lp.page, bar: lp.primary, line: lp.divider, icon: lp.accentText };
+  const dark = { bg: dp.page, bar: dp.primary, line: dp.divider, icon: dp.accentText };
   const half = (c: typeof light, icon: IconName | null) => (
     <View style={{ flex: 1, backgroundColor: c.bg, padding: 5, gap: 4, alignItems: "center" }}>
       <View style={{ alignSelf: "stretch", height: 5, borderRadius: 3, backgroundColor: c.bar }} />

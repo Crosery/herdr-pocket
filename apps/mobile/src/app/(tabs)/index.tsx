@@ -133,7 +133,7 @@ export default function AssistantScreen() {
         <View style={{ flex: 1, minWidth: 0 }}>
           <Text style={{ fontFamily: fonts.cute, fontSize: 24, lineHeight: 32, color: p.ink }}>{NAME}</Text>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <BreathingDot color={busy || inCall ? p.primary : link === "online" || isMockServer(server) ? "#3FB68B" : p.faint} active={busy || inCall} size={7} />
+            <BreathingDot color={busy || inCall ? p.primary : link === "online" || isMockServer(server) ? p.mint : p.faint} active={busy || inCall} size={7} />
             <Text numberOfLines={1} style={{ flexShrink: 1, color: p.muted, fontSize: 13 }}>{status}</Text>
           </View>
         </View>
@@ -355,7 +355,7 @@ function ActionCard({ item, onError }: { item: AssistantItem; onError: (m: strin
     }
   }
   const icon = ACTION_ICONS[a.kind] ?? "send-outline";
-  const tone = a.state === "failed" ? p.error : a.state === "done" ? "#3FB68B" : pending ? p.accentText : p.faint;
+  const tone = a.state === "failed" ? p.error : a.state === "done" ? p.mint : pending ? p.accentText : p.faint;
   // A message says who got it, by the name the answer uses, and on which computer; the text itself is
   // shown once, in full, below (the summary repeats its first 80 characters). Older relays: the summary.
   const send = a.kind === "send" && !!a.text;

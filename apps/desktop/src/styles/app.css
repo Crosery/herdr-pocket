@@ -8622,3 +8622,20 @@ html[data-client="h5"] .mobile-shell {
     width: 100%;
   }
 }
+
+.v3-subagent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent-text) 24%, transparent);
+  color: var(--accent-text);
+  font-size: calc(9.5px * var(--ts, 1));
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}

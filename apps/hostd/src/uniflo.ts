@@ -1194,9 +1194,10 @@ export class UnifloAdapter {
     this.onLiveToolCall = onLiveToolCall;
     void this.refresh();
     this.timer = setInterval(() => {
-      if (this.live && Date.now() - this.lastRefresh < 20_000) return;
+      const refreshIntervalMs = this.hasWorkingSubagents() ? 5_000 : 20_000;
+      if (this.live && Date.now() - this.lastRefresh < refreshIntervalMs) return;
       void this.refresh();
-    }, 8000);
+    }, 5_000);
     this.liveAbort = new AbortController();
     void this.watch(this.liveAbort.signal);
   }
@@ -1204,9 +1205,11 @@ export class UnifloAdapter {
   /** Resolves a subagent/child session key to its root parent session key without cycles. */
   rootSessionKey(sessionKey: string): string {
     let cur = sessionKey;
-    for (let depth = 0; depth < 8; depth += 1) {
+    const visited = new Set<string>([cur]);
+    for (let depth = 0; depth < 32; depth += 1) {
       const parent = this.parentBySession.get(cur);
-      if (!parent || parent === cur) break;
+      if (!parent || visited.has(parent)) break;
+      visited.add(parent);
       cur = parent;
     }
     return cur;
@@ -1299,6 +1302,12 @@ export class UnifloAdapter {
       if ((kind === "user_message" || kind === "assistant_message" || kind === "turn_end") && !this.known.has(eventSession)) {
         this.refreshSoon();
       }
+      if (
+        (kind === "tool_call" || kind === "user_message" || kind === "assistant_message") &&
+        this.parentBySession.has(eventSession)
+      ) {
+        this.markChildActive(eventSession);
+      }
       const needsToolHook = Boolean(
         this.onLiveToolCall && (kind === "tool_call" || kind === "tool_result" || kind === "turn_end"),
       );
@@ -1317,21 +1326,69 @@ export class UnifloAdapter {
     }
   }
 
-  private recomputeParentCount(parentKey: string): void {
-    const kids = this.childByParent.get(parentKey);
-    if (!kids || kids.size === 0) {
+  private hasWorkingSubagents(): boolean {
+    for (const [, working] of this.childCounts.values()) {
+      if (working > 0) return true;
+    }
+    return false;
+  }
+
+  private recomputeSubtreeCount(parentKey: string): void {
+    const direct = this.childByParent.get(parentKey);
+    if (!direct || direct.size === 0) {
       this.childCounts.delete(parentKey);
       return;
     }
+    let total = 0;
     let working = 0;
-    for (const status of kids.values()) {
-      if (status === "work") working += 1;
+    const visited = new Set<string>([parentKey]);
+    const queue: string[] = [parentKey];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      const kids = this.childByParent.get(cur);
+      if (!kids) continue;
+      for (const [childKey, status] of kids) {
+        if (visited.has(childKey)) continue;
+        visited.add(childKey);
+        total += 1;
+        if (status === "work") working += 1;
+        queue.push(childKey);
+      }
     }
-    this.childCounts.set(parentKey, [kids.size, working]);
+    if (total === 0) {
+      this.childCounts.delete(parentKey);
+    } else {
+      this.childCounts.set(parentKey, [total, working]);
+    }
   }
 
-  private recordChildSession(s: UnifloSession): void {
-    if (!s.parent) return;
+  private recomputeAncestors(startParentKey: string): void {
+    let cur: string | undefined = startParentKey;
+    const visited = new Set<string>();
+    while (cur && !visited.has(cur)) {
+      visited.add(cur);
+      this.recomputeSubtreeCount(cur);
+      cur = this.parentBySession.get(cur);
+    }
+  }
+
+  private markChildActive(childKey: string): void {
+    const parentKey = this.parentBySession.get(childKey);
+    if (!parentKey) return;
+    let kids = this.childByParent.get(parentKey);
+    if (!kids) {
+      kids = new Map();
+      this.childByParent.set(parentKey, kids);
+    }
+    if (kids.get(childKey) === "work") return;
+    const before = this.sig();
+    kids.set(childKey, "work");
+    this.recomputeAncestors(parentKey);
+    if (this.sig() !== before) this.onChange();
+  }
+
+  private recordChildSession(s: UnifloSession, deferRecompute = false): void {
+    if (!s.parent || s.parent === s.key) return;
     const prevParent = this.parentBySession.get(s.key);
     if (prevParent && prevParent !== s.parent) {
       const prevKids = this.childByParent.get(prevParent);
@@ -1339,7 +1396,7 @@ export class UnifloAdapter {
         prevKids.delete(s.key);
         if (prevKids.size === 0) this.childByParent.delete(prevParent);
       }
-      this.recomputeParentCount(prevParent);
+      if (!deferRecompute) this.recomputeAncestors(prevParent);
     }
     this.parentBySession.set(s.key, s.parent);
     let kids = this.childByParent.get(s.parent);
@@ -1348,13 +1405,23 @@ export class UnifloAdapter {
       this.childByParent.set(s.parent, kids);
     }
     kids.set(s.key, s.status === "work" ? "work" : "idle");
-    this.recomputeParentCount(s.parent);
+    if (!deferRecompute) this.recomputeAncestors(s.parent);
   }
 
   private applyLiveSession(s: UnifloSession): void {
     const before = this.sig();
     this.known.set(s.key, sessionSig(s));
     if (!s.parent) {
+      const prevParent = this.parentBySession.get(s.key);
+      if (prevParent) {
+        this.parentBySession.delete(s.key);
+        const prevKids = this.childByParent.get(prevParent);
+        if (prevKids) {
+          prevKids.delete(s.key);
+          if (prevKids.size === 0) this.childByParent.delete(prevParent);
+        }
+        this.recomputeAncestors(prevParent);
+      }
       const next = this.sessions.filter((x) => x.key !== s.key);
       let idx = next.findIndex((x) => s.updated_at >= x.updated_at);
       if (idx < 0) idx = next.length;
@@ -1404,7 +1471,8 @@ export class UnifloAdapter {
   private async refreshOnce(): Promise<void> {
     try {
       const now = Date.now();
-      const shouldRefreshSubs = this.lastSubRefreshAt === 0 || now - this.lastSubRefreshAt >= 20_000;
+      const subRefreshIntervalMs = this.hasWorkingSubagents() ? 5_000 : 20_000;
+      const shouldRefreshSubs = this.lastSubRefreshAt === 0 || now - this.lastSubRefreshAt >= subRefreshIntervalMs;
       // Fetch root sessions separately so subagent bursts cannot evict active root sessions.
       const [rawRoots, rawSubs] = await Promise.all([
         this.get("/v1/sessions?limit=300&q=is:root") as Promise<UnifloSession[]>,
@@ -1433,8 +1501,11 @@ export class UnifloAdapter {
         this.parentBySession = new Map();
         this.childByParent = new Map();
         for (const s of subsSource) {
-          this.recordChildSession(s);
+          this.recordChildSession(s, true);
           nextKnown.set(s.key, sessionSig(s));
+        }
+        for (const parentKey of this.childByParent.keys()) {
+          this.recomputeSubtreeCount(parentKey);
         }
       } else {
         for (const key of this.parentBySession.keys()) {

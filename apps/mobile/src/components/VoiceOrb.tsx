@@ -138,11 +138,16 @@ export const VoiceOrb = memo(function VoiceOrb({ phase, size = 260 }: { phase: C
   const blobSize = size * 0.9;
   const bodySize = size * 0.6;
   const colors = useMemo(
-    () =>
-      p.dark
-        ? { a: ["#FF7EA8", "#B8336A"], b: ["#C9B6F7", "#6E51D2"], c: ["#FF9DBD", "#C9B6F7"], glow: "#FF7EA8", ring: "#FF9DBD", wave: "#27212F", body: ["#4A2B3A", "#352C4A"] }
-        : { a: ["#FFC2D6", "#FF8FB3"], b: ["#E2D7FD", "#C9B6F7"], c: ["#FFE3EC", "#F1EBFF"], glow: "#FF8FB3", ring: "#FF8FB3", wave: "#FFFFFF", body: ["#FFE3EC", "#F1EBFF"] },
-    [p.dark],
+    () => ({
+      a: [p.accentText, p.primary] as const,
+      b: [p.lavender, p.dusk] as const,
+      c: [p.accentContainer, p.lavenderContainer] as const,
+      glow: p.accentText,
+      ring: p.lavender,
+      wave: p.surface,
+      body: [p.accentContainer, p.lavenderContainer] as const,
+    }),
+    [p.accentText, p.primary, p.lavender, p.dusk, p.accentContainer, p.lavenderContainer, p.surface],
   );
 
   const quiet = useAnimatedStyle(() => ({ opacity: 1 - 0.45 * mute.value - 0.25 * connect.value }));

@@ -15,7 +15,7 @@ import { Card } from "../components/ui";
 import { PocketButton, PocketProgress, PocketSpinner } from "../components/pocket";
 import { Mascot, Sparkle } from "../components/Mascot";
 import { usePalette } from "../theme/theme";
-import { brand, fonts, radius, space } from "../theme/tokens";
+import { fonts, radius, space } from "../theme/tokens";
 
 const TTL_FALLBACK = 10 * 60_000;
 
@@ -107,22 +107,22 @@ export default function InviteScreen() {
         ) : m.data ? (
           <>
             <Text style={{ color: p.muted, textAlign: "center", lineHeight: 21 }}>让另一台手机用相机或 Herdr Pocket 扫这个码，它就连上了</Text>
-            <View style={{ padding: space.md, backgroundColor: "#FFFFFF", borderRadius: radius.card, opacity: expired ? 0.3 : 1 }}>
-              <QRCode value={m.data.link} size={196} color={brand.plum} backgroundColor="#FFFFFF" />
+            <View style={{ padding: space.md, backgroundColor: "#FFFFFF", borderRadius: radius.card, borderWidth: 1, borderColor: p.divider, opacity: expired ? 0.3 : 1 }}>
+              <QRCode value={m.data.link} size={196} color={p.dark ? "#111827" : p.ink} backgroundColor="#FFFFFF" />
             </View>
             <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-              <Sparkle size={12} />
+              <Sparkle size={12} color={p.primary} />
               <Text selectable style={{ fontFamily: fonts.cute, fontSize: 26, lineHeight: 34, letterSpacing: 2, color: expired ? p.faint : p.ink }}>
                 {m.data.code}
               </Text>
-              <Sparkle size={12} color={brand.lavender} />
+              <Sparkle size={12} color={p.lavender} />
             </View>
             <View style={{ alignSelf: "stretch", gap: space.sm }}>
               <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
                 <Text style={{ color: expired ? p.error : p.muted, fontSize: 13.5 }}>{expired ? "已过期" : "有效期，只能用一次"}</Text>
                 <Text style={{ fontFamily: fonts.cute, fontSize: 16, color: expired ? p.error : p.ink }}>{cd?.text}</Text>
               </View>
-              <PocketProgress progress={cd ? cd.ms / total : 0} color={brand.pink} />
+              <PocketProgress progress={cd ? cd.ms / total : 0} color={p.primary} />
             </View>
             {expired ? (
               <PocketButton icon="refresh" onPress={() => m.mutate()}>

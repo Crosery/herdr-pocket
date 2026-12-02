@@ -4,10 +4,10 @@ import { useColorScheme } from "react-native";
 import { MD3DarkTheme, MD3LightTheme, PaperProvider, type MD3Theme } from "react-native-paper";
 import type { MD3Type } from "react-native-paper/lib/typescript/types";
 import { useSettings } from "../lib/store";
-import { getActiveMobileThemePack, useExtensions } from "../lib/extensions";
+import { getActiveMobileThemePack, MOBILE_BUILTIN_THEMES, useExtensions } from "../lib/extensions";
 import { fonts, makePalette, type Palette } from "./tokens";
 
-const PaletteContext = createContext<Palette>(makePalette(false));
+const PaletteContext = createContext<Palette>(makePalette(false, MOBILE_BUILTIN_THEMES[0] ?? null));
 
 export function usePalette(): Palette {
   return useContext(PaletteContext);

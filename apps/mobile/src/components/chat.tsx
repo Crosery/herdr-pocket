@@ -1,5 +1,5 @@
 import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { Image, Pressable, ScrollView, View, type NativeScrollEvent, type NativeSyntheticEvent, type ViewProps } from "react-native";
+import { Image, Linking, Pressable, ScrollView, View, type NativeScrollEvent, type NativeSyntheticEvent, type ViewProps } from "react-native";
 import { FlashList, type FlashListRef, type ListRenderItem } from "@shopify/flash-list";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -29,11 +29,12 @@ import { splitPictures } from "../lib/attach";
 import { followSends, forget, useCapturedCommands } from "../lib/outbox";
 import { recordMobileSessionEvents } from "../lib/chatQueue";
 import { useLive, usePending, useSettings, type PendingSend } from "../lib/store";
+import { parseClickableFileTarget, type ParsedFileTarget } from "../lib/fileLinks";
 import { fixCjkEmphasis, hasList } from "../lib/markdown";
 import { openSub, SUB_STATUS, type Crumb } from "../lib/subnav";
 import { parseTerminalChatTranscript, shellTurnMatchesCommand } from "../lib/terminalChat";
 import { usePalette } from "../theme/theme";
-import { brand, fonts, radius, space, statusColors, type Palette } from "../theme/tokens";
+import { fonts, radius, space, statusColors, type Palette } from "../theme/tokens";
 import { EmptyState, PocketToast } from "./ui";
 import { PocketButton, PocketSpinner } from "./pocket";
 import { Md } from "./md";
@@ -411,7 +412,7 @@ function friendlyToolMeta(
 ): { label: string; icon: "console-line" | "file-edit-outline" | "file-document-outline" | "magnify" | "web" | "robot-outline" | "format-list-checks" | "wrench-outline"; bg: string; fg: string } {
   const n = name.trim().toLowerCase();
   if (/^(bash|shell|exec|run_command|command|command_status|send_command_input|terminal)$/.test(n)) {
-    const c = statusColors("working", p.dark);
+    const c = statusColors("working", p);
     return { label: "执行命令", icon: "console-line", bg: c.bg, fg: c.fg };
   }
   if (/^(read|read_file|view_file|view_file_outline|view_code_item|list_dir|files\.read|files\.list|cat)$/.test(n)) {
@@ -430,13 +431,13 @@ function friendlyToolMeta(
     return { label: "浏览网页", icon: "web", bg: p.dark ? "#22394D" : "#E5F3FF", fg: p.dark ? "#9CD0FA" : "#2D6A9E" };
   }
   if (/^(task|agent|invoke_subagent|send_message|spawn_agent|subagent)$/.test(n)) {
-    return { label: "子任务", icon: "robot-outline", bg: p.dark ? "#3B2433" : "#FFEAF2", fg: p.primary };
+    return { label: "子任务", icon: "robot-outline", bg: p.accentContainer, fg: p.primary };
   }
   if (/^todo_?write$/.test(n)) {
     return { label: "更新清单", icon: "format-list-checks", bg: p.lavenderContainer, fg: p.dusk };
   }
   if (isQuestionToolName(n)) {
-    return { label: "向你确认", icon: "format-list-checks", bg: p.dark ? "#3B2433" : "#FFEAF2", fg: p.primary };
+    return { label: "向你确认", icon: "format-list-checks", bg: p.accentContainer, fg: p.primary };
   }
   return { label: name, icon: "wrench-outline", bg: p.lavenderContainer, fg: p.dusk };
 }
@@ -596,6 +597,8 @@ const SubCtx = createContext<{
   open: (s: SubSession) => void;
   agent?: Agent;
   onSwitchToTerminal?: () => void;
+  onOpenFile?: (target: ParsedFileTarget) => void;
+  onLinkPress?: (url: string) => boolean;
 } | null>(null);
 
 /** The agent's reply, always in full on the canvas surface matching t3code prose rhythm. */
@@ -603,6 +606,7 @@ const AssistantBlock = memo(function AssistantBlock({ text, ts }: { text: string
   const p = usePalette();
   const scale = useSettings((s) => s.textScale);
   const styles = mdStyles(p, scale);
+  const subs = useContext(SubCtx);
   const md = useMemo(() => fixCjkEmphasis(text), [text]);
   return (
     <View style={{ alignItems: "flex-start", gap: 4 }}>
@@ -613,7 +617,7 @@ const AssistantBlock = memo(function AssistantBlock({ text, ts }: { text: string
           paddingVertical: space.xxs,
         }}
       >
-        <Md style={styles}>{md}</Md>
+        <Md style={styles} onLinkPress={subs?.onLinkPress}>{md}</Md>
       </View>
       {ts ? <Text style={{ color: p.faint, fontSize: 11, paddingLeft: 2 }}>{clock(ts)}</Text> : null}
     </View>
@@ -627,7 +631,7 @@ function ThinkingPill({ text, defaultOpen }: { text: string; defaultOpen?: boole
     setOpen(Boolean(defaultOpen));
   }, [defaultOpen]);
   const preview = useMemo(() => text.trim().split("\n").map((l) => l.trim()).find(Boolean) ?? "", [text]);
-  const guideColor = p.dark ? "rgba(255,143,179,0.28)" : "#F7C8DC";
+  const guideColor = p.divider;
   return (
     <View style={{ alignSelf: "stretch", paddingRight: 14 }}>
       <Pressable
@@ -650,7 +654,7 @@ function ThinkingPill({ text, defaultOpen }: { text: string; defaultOpen?: boole
             width: 22,
             height: 22,
             borderRadius: 7,
-            backgroundColor: p.dark ? "#3B2433" : "#FFEAF2",
+            backgroundColor: p.accentContainer,
             alignItems: "center",
             justifyContent: "center",
             flexShrink: 0,
@@ -707,7 +711,7 @@ function ToolCard({ call: c, result, bare }: { call: ToolCall; result?: ToolResu
   const state = failed ? "失败" : pending ? "进行中" : "完成";
   const subs = useContext(SubCtx);
   const child = subs?.byCall.get(c.call_id);
-  const guideColor = p.dark ? "rgba(255,143,179,0.28)" : "#F7C8DC";
+  const guideColor = p.divider;
   return (
     <View
       style={{
@@ -760,8 +764,8 @@ function ToolCard({ call: c, result, bare }: { call: ToolCall; result?: ToolResu
           <CuteIcon
             name="done"
             size={13}
-            color={statusColors("working", p.dark).fg}
-            fill={p.dark ? "transparent" : statusColors("working", p.dark).bg}
+            color={statusColors("working", p).fg}
+            fill={p.dark ? "transparent" : statusColors("working", p).bg}
             strokeWidth={2.4}
           />
         )}
@@ -815,7 +819,7 @@ function ToolGroup({
   const current = running[running.length - 1];
   const children = tools.map((t) => subs?.byCall.get(t.call.call_id)).filter((s): s is SubSession => !!s);
   const thoughtText = latestThought || (thoughts?.length ? thoughts[thoughts.length - 1] : undefined);
-  const guideColor = p.dark ? "rgba(255,143,179,0.28)" : "#F7C8DC";
+  const guideColor = p.divider;
   const currentMeta = current ? friendlyToolMeta(current.call.name, p) : null;
   const currentSummary = current ? toolSummary(current.call.input) : "";
   return (
@@ -841,7 +845,7 @@ function ToolGroup({
             width: 22,
             height: 22,
             borderRadius: 7,
-            backgroundColor: failed ? p.errorContainer : running.length ? (p.dark ? "#3B2433" : "#FFEAF2") : p.lavenderContainer,
+            backgroundColor: failed ? p.errorContainer : running.length ? p.accentContainer : p.lavenderContainer,
             alignItems: "center",
             justifyContent: "center",
             flexShrink: 0,
@@ -909,7 +913,7 @@ function ToolGroup({
 
 function SubLink({ s, onPress }: { s: SubSession; onPress: () => void }) {
   const p = usePalette();
-  const c = statusColors(s.status === "working" ? "working" : "idle", p.dark);
+  const c = statusColors(s.status === "working" ? "working" : "idle", p);
   return (
     <Pressable
       accessibilityRole="button"
@@ -943,9 +947,9 @@ function TurnEnd({ ts }: { ts?: number }) {
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: space.xs }}>
       <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
-      <Sparkle size={10} color={p.dark ? p.lavender : brand.blush} />
+      <Sparkle size={10} color={p.lavender} />
       <Text style={{ color: p.faint, fontSize: 11.5, fontFamily: fonts.cute }}>这一轮结束{ts ? ` · ${clock(ts)}` : ""}</Text>
-      <Sparkle size={10} color={p.dark ? p.lavender : brand.blush} />
+      <Sparkle size={10} color={p.lavender} />
       <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
     </View>
   );
@@ -1162,6 +1166,7 @@ export function ChatView({
   childCount,
   trail = [],
   onSwitchToTerminal,
+  onOpenFile,
 }: {
   agent: Agent;
   active: boolean;
@@ -1172,6 +1177,7 @@ export function ChatView({
   childCount?: number;
   trail?: Crumb[];
   onSwitchToTerminal?: () => void;
+  onOpenFile?: (target: ParsedFileTarget) => void;
 }) {
   if (agent.isShell && !agent.sessionKey && !sub) {
     return <ShellChatView agent={agent} active={active} bottomInset={bottomInset} />;
@@ -1185,6 +1191,7 @@ export function ChatView({
       childCount={childCount}
       trail={trail}
       onSwitchToTerminal={onSwitchToTerminal}
+      onOpenFile={onOpenFile}
     />
   );
 }
@@ -1296,7 +1303,7 @@ function ShellChatView({ agent, active, bottomInset }: { agent: Agent; active: b
             </View>
           ) : turn.completedEmpty ? (
             <View style={{ alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: p.surface2, borderRadius: radius.pill, paddingHorizontal: space.md, paddingVertical: 6, borderWidth: 1, borderColor: p.divider }}>
-              <CuteIcon name="done" size={14} color={statusColors("working", p.dark).fg} fill={p.dark ? "transparent" : statusColors("working", p.dark).bg} strokeWidth={2.4} />
+              <CuteIcon name="done" size={14} color={statusColors("working", p).fg} fill={p.dark ? "transparent" : statusColors("working", p).bg} strokeWidth={2.4} />
               <Text style={{ color: p.muted, fontSize: 12, fontFamily: fonts.bodySemi }}>已执行（无输出）</Text>
             </View>
           ) : (
@@ -1333,6 +1340,7 @@ function SessionChatView({
   childCount,
   trail = [],
   onSwitchToTerminal,
+  onOpenFile,
 }: {
   agent: Agent;
   active: boolean;
@@ -1341,6 +1349,7 @@ function SessionChatView({
   childCount?: number;
   trail?: Crumb[];
   onSwitchToTerminal?: () => void;
+  onOpenFile?: (target: ParsedFileTarget) => void;
 }) {
   const p = usePalette();
   const [older, setOlder] = useState<ConvEvent[]>([]);
@@ -1578,6 +1587,20 @@ function SessionChatView({
     refetchInterval: active && (sub || agent.status === "working") ? 3000 : active ? 10_000 : false,
     retry: false,
   });
+  const handleLinkPress = useCallback(
+    (url: string): boolean => {
+      const target = parseClickableFileTarget(url);
+      if (target && onOpenFile) {
+        onOpenFile(target);
+        return false;
+      }
+      if (/^(?:https?|mailto|tel):/i.test(url.trim())) {
+        void Linking.openURL(url).catch(() => {});
+      }
+      return false;
+    },
+    [onOpenFile],
+  );
   const subCtx = useMemo(() => {
     const byCall = new Map<string, SubSession>();
     for (const s of kids.data?.sessions ?? []) if (s.parentCall) byCall.set(s.parentCall, s);
@@ -1586,8 +1609,10 @@ function SessionChatView({
       open: (s: SubSession) => openSub(agent.key, trail, s),
       agent,
       onSwitchToTerminal,
+      onOpenFile,
+      onLinkPress: handleLinkPress,
     };
-  }, [kids.data, agent, trail, onSwitchToTerminal]);
+  }, [kids.data, agent, trail, onSwitchToTerminal, onOpenFile, handleLinkPress]);
 
   const events = useMemo(() => {
     const seen = new Set(liveEvents.map((e) => e.id));
@@ -2085,7 +2110,7 @@ function WorkingBadge({
           width: 22,
           height: 22,
           borderRadius: 7,
-          backgroundColor: p.dark ? "#3B2433" : "#FFEAF2",
+          backgroundColor: p.accentContainer,
           alignItems: "center",
           justifyContent: "center",
         }}

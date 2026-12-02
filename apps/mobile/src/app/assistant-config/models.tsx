@@ -195,7 +195,7 @@ export default function ModelsScreen() {
         {suggest ? (
           <Card style={{ marginTop: space.md, padding: space.lg, gap: space.md, borderWidth: 1.5, borderColor: p.primary }}>
             <View style={{ flexDirection: "row", gap: space.sm, alignItems: "flex-start" }}>
-              <MaterialCommunityIcons name="lightning-bolt" size={20} color={statusColors("working", p.dark).fg} />
+              <MaterialCommunityIcons name="lightning-bolt" size={20} color={statusColors("working", p).fg} />
               <Text style={{ flex: 1, color: p.ink, fontSize: 14, lineHeight: 21 }}>
                 {mainDone?.ok && mainDone.firstMs != null
                   ? `「${suggest.m.model}」开口最快，首字 ${(suggest.t.firstMs! / 1000).toFixed(1)} 秒；主模型要 ${(mainDone.firstMs / 1000).toFixed(1)} 秒。`
@@ -317,7 +317,7 @@ function ModelItem({
   const p = usePalette();
   const isMain = i === 0;
   const from = provider ? `${providerName(provider)} · ${PROTOCOL_LABEL[provider.protocol]}` : `${m.provider} 不在了`;
-  const good = statusColors("working", p.dark);
+  const good = statusColors("working", p);
   const msVal = test && !test.running && test.ok ? (test.firstMs ?? test.totalMs ?? null) : null;
   const failed = test && !test.running && !test.ok ? modelErrorText(test.error) : null;
 
@@ -456,7 +456,7 @@ function ModelItem({
 /** A provider: its name, how it is reached, whether its key is there, and how many models use it. */
 function ProviderRow({ x, used }: { x: ProviderView; used: number }) {
   const p = usePalette();
-  const good = statusColors("working", p.dark);
+  const good = statusColors("working", p);
   const keyOk = x.key.set || x.auth === "none";
   const keyText = x.auth === "none" && !x.key.set ? "不用密钥" : x.key.set ? `密钥 ··${x.key.hint ?? ""}` : "缺密钥";
   return (

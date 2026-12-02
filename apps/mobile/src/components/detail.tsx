@@ -56,7 +56,6 @@ import { chunks, typingDiff } from "../lib/typing";
 import { useLive, usePending, useSettings } from "../lib/store";
 import { normalizeTermKeyLayout, TERM_KEYS, visibleTermKeys } from "../lib/termkeys";
 import { compactNum, money, relTime, shortPath } from "../lib/format";
-import { TERM_BG, TERM_FG } from "../lib/ansi";
 import { TermScreen, type ScreenView, type ShownRow } from "../lib/termscreen";
 import { harnessLook } from "../lib/harness";
 import {
@@ -300,12 +299,14 @@ const TermRows = memo(function TermRows({
   wideGap,
   cellW,
   lineHeight,
+  cursorColor,
 }: {
   view: ScreenView;
   style: TextStyle;
   wideGap: number;
   cellW: number;
   lineHeight: number;
+  cursorColor: string;
 }) {
   const cursor = view.cursor;
   return (
@@ -322,7 +323,7 @@ const TermRows = memo(function TermRows({
             top: Math.max(0, cursor.row) * lineHeight,
             width: Math.max(2, Math.round(cellW)),
             height: Math.max(4, lineHeight),
-            backgroundColor: "rgba(233, 129, 158, 0.55)",
+            backgroundColor: cursorColor,
             borderRadius: 1,
           }}
         />
@@ -364,14 +365,20 @@ export function TerminalView({ agent, active }: { agent: Agent; active: boolean 
   const [screen] = useState(() => new TermScreen());
   const [view, setView] = useState<ScreenView | null>(null);
   const frame = useRef<number | null>(null);
+  const termTheme = useMemo(() => ({ bg: p.termBg, fg: p.termFg }), [p.termBg, p.termFg]);
+  const termThemeRef = useRef(termTheme);
+  termThemeRef.current = termTheme;
   // However many paints arrive, the view renders at most once per display frame, with the latest.
   const show = useCallback(() => {
     if (frame.current !== null) return;
     frame.current = requestAnimationFrame(() => {
       frame.current = null;
-      setView(screen.view());
+      setView(screen.view(termThemeRef.current));
     });
   }, [screen]);
+  useEffect(() => {
+    setView((prev) => (prev ? screen.view({ bg: p.termBg, fg: p.termFg }) : prev));
+  }, [screen, p.termBg, p.termFg]);
   useEffect(
     () => () => {
       if (frame.current !== null) cancelAnimationFrame(frame.current);
@@ -467,7 +474,10 @@ export function TerminalView({ agent, active }: { agent: Agent; active: boolean 
   // Wide chars render in the system CJK font; pad each to exactly two mono cells.
   const wideGap = 2 * cellW - fontSize * cjkRatio;
   const lineHeight = Math.round(fontSize * 1.38);
-  const rowStyle = useMemo<TextStyle>(() => ({ fontFamily: fonts.mono, fontSize, lineHeight, height: lineHeight, color: TERM_FG }), [fontSize, lineHeight]);
+  const rowStyle = useMemo<TextStyle>(
+    () => ({ fontFamily: fonts.mono, fontSize, lineHeight, height: lineHeight, color: p.termFg }),
+    [fontSize, lineHeight, p.termFg],
+  );
 
   const cursorCol = view?.cursor?.col ?? 0;
   useEffect(() => {
@@ -497,7 +507,18 @@ export function TerminalView({ agent, active }: { agent: Agent; active: boolean 
   const termMarginR = horizontalPad(termBaseMargin, insets.right);
   return (
     <View
-      style={{ flex: 1, marginLeft: termMarginL, marginRight: termMarginR, marginTop: space.md, marginBottom: space.sm, borderRadius: radius.card, backgroundColor: TERM_BG, overflow: "hidden" }}
+      style={{
+        flex: 1,
+        marginLeft: termMarginL,
+        marginRight: termMarginR,
+        marginTop: space.md,
+        marginBottom: space.sm,
+        borderRadius: radius.card,
+        backgroundColor: p.termBg,
+        borderWidth: 1,
+        borderColor: p.termChromeBorder,
+        overflow: "hidden",
+      }}
       onTouchStart={(e) => {
         const t = e.nativeEvent.touches;
         if (t.length === 2) pinch.current = { d: Math.hypot(t[0]!.pageX - t[1]!.pageX, t[0]!.pageY - t[1]!.pageY), size: fontSize };
@@ -517,17 +538,29 @@ export function TerminalView({ agent, active }: { agent: Agent; active: boolean 
       }}
     >
       {probe}
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: winWidth < 360 ? space.md : space.lg, paddingRight: space.xs, minHeight: 44, backgroundColor: "#211B2C" }}>
-        <Text style={{ flex: 1, minWidth: 0, fontFamily: fonts.mono, fontSize: 12, color: "#CFC5DA" }} numberOfLines={1}>
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          paddingLeft: winWidth < 360 ? space.md : space.lg,
+          paddingRight: space.xs,
+          minHeight: 44,
+          backgroundColor: p.termChrome,
+          borderBottomWidth: 1,
+          borderBottomColor: p.termChromeBorder,
+        }}
+      >
+        <Text style={{ flex: 1, minWidth: 0, fontFamily: fonts.mono, fontSize: 12, color: p.termChromeMuted }} numberOfLines={1}>
           {agent.localId} · {agent.where ?? agent.harness}
           {view.cols ? `  ${view.cols}×${view.height ?? view.rows.length}` : ""}
         </Text>
         <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center" }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4, marginRight: 4 }}>
-            <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: shown === "live" ? "#5ED6A7" : shown === "stale" ? "#F0B85A" : "#E9819E" }} />
-            <Text style={{ color: "#CFC5DA", fontSize: 10 }}>{shown === "live" ? "实时" : shown === "stale" ? "重连中" : shown === "connecting" ? "连接中" : "轮询"}</Text>
+            <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: shown === "live" ? p.mint : shown === "stale" ? p.warn : p.error }} />
+            <Text style={{ color: p.termChromeMuted, fontSize: 10 }}>{shown === "live" ? "实时" : shown === "stale" ? "重连中" : shown === "connecting" ? "连接中" : "轮询"}</Text>
           </View>
-          {q.isFetching ? <PocketSpinner size={12} color="#CFC5DA" style={{ marginRight: 8 }} /> : null}
+          {q.isFetching ? <PocketSpinner size={12} color={p.termChromeMuted} style={{ marginRight: 8 }} /> : null}
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={mode === "fit" ? "切换到正常字号，可以左右滑动" : "切换到适应宽度"}
@@ -537,10 +570,20 @@ export function TerminalView({ agent, active }: { agent: Agent; active: boolean 
                 setMode("read");
               } else setMode("fit");
             }}
-            style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 4, minHeight: 36, paddingHorizontal: 10, borderRadius: radius.pill, backgroundColor: pressed ? "#3A3148" : "#2C2439" })}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              minHeight: 36,
+              paddingHorizontal: 10,
+              borderRadius: radius.pill,
+              borderWidth: 1,
+              borderColor: p.termChromeBorder,
+              backgroundColor: pressed ? p.surface3 : p.surface,
+            })}
           >
-            <MaterialCommunityIcons name={mode === "fit" ? "arrow-expand-horizontal" : "format-size"} size={15} color="#EDE6F3" />
-            <Text style={{ color: "#EDE6F3", fontSize: 12, fontFamily: fonts.bodySemi }}>{mode === "fit" ? "适应宽度" : `${fontSize} 号字`}</Text>
+            <MaterialCommunityIcons name={mode === "fit" ? "arrow-expand-horizontal" : "format-size"} size={15} color={p.termChromeInk} />
+            <Text style={{ color: p.termChromeInk, fontSize: 12, fontFamily: fonts.bodySemi }}>{mode === "fit" ? "适应宽度" : `${fontSize} 号字`}</Text>
           </Pressable>
           <Pressable
             accessibilityRole="button"
@@ -550,9 +593,9 @@ export function TerminalView({ agent, active }: { agent: Agent; active: boolean 
               setCopied(true);
               setTimeout(() => setCopied(false), 1500);
             }}
-            style={({ pressed }) => ({ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? "#3A3148" : "transparent" })}
+            style={({ pressed }) => ({ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : "transparent" })}
           >
-            <MaterialCommunityIcons name={copied ? "check" : "content-copy"} size={18} color="#EDE6F3" />
+            <MaterialCommunityIcons name={copied ? "check" : "content-copy"} size={18} color={p.termChromeInk} />
           </Pressable>
         </View>
       </View>
@@ -579,7 +622,7 @@ export function TerminalView({ agent, active }: { agent: Agent; active: boolean 
         contentContainerStyle={{ paddingVertical: TERM_PAD }}
       >
         <ScrollView horizontal ref={hScroller} showsHorizontalScrollIndicator={mode !== "fit"} contentContainerStyle={{ paddingHorizontal: TERM_PAD }}>
-          {empty ? <Text style={rowStyle}>（屏幕是空的）</Text> : <TermRows view={view} style={rowStyle} wideGap={wideGap} cellW={cellW} lineHeight={lineHeight} />}
+          {empty ? <Text style={rowStyle}>（屏幕是空的）</Text> : <TermRows view={view} style={rowStyle} wideGap={wideGap} cellW={cellW} lineHeight={lineHeight} cursorColor={p.accentBorder} />}
         </ScrollView>
       </ScrollView>
       {!follow ? (
@@ -659,7 +702,7 @@ function WaitingCard({
   marginRight?: number;
 }) {
   const p = usePalette();
-  const c = statusColors("blocked", p.dark);
+  const c = statusColors("blocked", p);
   const [writeInEntry, setWriteInEntry] = useState<MobileQuestionEntry | null>(null);
   const [writeInText, setWriteInText] = useState("");
   const writeInInputRef = useRef<ComponentRef<typeof RNTextInput>>(null);
@@ -900,9 +943,9 @@ function WaitingCard({
         </Text>
       ) : null}
       {!compact && tail.length && !entries.length ? (
-        <Pressable accessibilityLabel="它屏幕上最后几行，点按去终端" onPress={onOpenTerminal} style={{ backgroundColor: TERM_BG, borderRadius: radius.sm, paddingHorizontal: space.md, paddingVertical: space.sm }}>
+        <Pressable accessibilityLabel="它屏幕上最后几行，点按去终端" onPress={onOpenTerminal} style={{ backgroundColor: p.termBg, borderWidth: 1, borderColor: p.termChromeBorder, borderRadius: radius.sm, paddingHorizontal: space.md, paddingVertical: space.sm }}>
           {tail.map((l, i) => (
-            <Text key={i} numberOfLines={1} style={{ fontFamily: fonts.mono, fontSize: 11, lineHeight: 16, color: TERM_FG }}>
+            <Text key={i} numberOfLines={1} style={{ fontFamily: fonts.mono, fontSize: 11, lineHeight: 16, color: p.termFg }}>
               {l || " "}
             </Text>
           ))}
@@ -1487,7 +1530,7 @@ export function Composer({
       alive = false;
     };
   }, [online, agent.deviceId, agent.key, agent.harness, agent.model, agent.thinkingLevel, agent.isShell, agent.source, loadModelsWithTerminalFallback]);
-  const coral = statusColors("blocked", p.dark).fg;
+  const coral = statusColors("blocked", p).fg;
   const slashQuery = mode === "chat" && !agent.isShell ? extractSlashQuery(text) : null;
   const cmdQ = useQuery({
     queryKey: ["agent.commands", agent.key],
@@ -2259,7 +2302,7 @@ export function Composer({
             onPress={() => press(k.key)}
             accessibilityRole="button"
             accessibilityLabel={k.a11y}
-            style={({ pressed }) => [keyStyle, { backgroundColor: pressed ? p.accentContainer : p.surface, borderWidth: 1, borderColor: p.dark ? p.surface3 : "#F6DDE8", opacity: online ? 1 : 0.5, transform: [{ scale: pressed ? 0.94 : 1 }] }]}
+            style={({ pressed }) => [keyStyle, { backgroundColor: pressed ? p.accentContainer : p.surface, borderWidth: 1, borderColor: p.divider, opacity: online ? 1 : 0.5, transform: [{ scale: pressed ? 0.94 : 1 }] }]}
           >
             <Text style={{ fontFamily: k.mono ? fonts.mono : fonts.bodySemi, fontSize: 13.5, color: p.ink }}>{k.label}</Text>
           </Pressable>
@@ -2274,7 +2317,7 @@ export function Composer({
             onPress={() => setToast("长按 0.5 秒发送 Ctrl+C，会打断它正在做的事")}
             accessibilityRole="button"
             accessibilityLabel="Ctrl+C，长按发送中断"
-            style={({ pressed }) => [keyStyle, { borderWidth: 1.5, borderColor: coral, backgroundColor: pressed ? statusColors("blocked", p.dark).bg : p.surface, opacity: online ? 1 : 0.5 }]}
+            style={({ pressed }) => [keyStyle, { borderWidth: 1.5, borderColor: coral, backgroundColor: pressed ? statusColors("blocked", p).bg : p.surface, opacity: online ? 1 : 0.5 }]}
           >
             <Text style={{ fontFamily: fonts.monoBold, fontSize: 13, color: coral }}>Ctrl+C</Text>
           </Pressable>
@@ -2294,7 +2337,7 @@ export function Composer({
             borderRadius: radius.card,
             backgroundColor: p.surface,
             borderWidth: 1,
-            borderColor: p.dark ? p.surface3 : "#FBE3EC",
+            borderColor: p.divider,
             flexDirection: "row",
             alignItems: "center",
             gap: 8,
@@ -2339,7 +2382,7 @@ export function Composer({
             borderRadius: radius.card,
             backgroundColor: p.surface,
             borderWidth: 1,
-            borderColor: p.dark ? p.surface3 : "#FBE3EC",
+            borderColor: p.divider,
             gap: 6,
           }}
         >
@@ -2579,7 +2622,7 @@ export function Composer({
                 <Image
                   source={{ uri: `data:${x.mime};base64,${x.data}` }}
                   accessibilityLabel={`要发送的第 ${i + 1} 张图片`}
-                  style={{ width: 60, height: 60, borderRadius: radius.sm, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.dark ? p.surface3 : "#FBE3EC" }}
+                  style={{ width: 60, height: 60, borderRadius: radius.sm, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}
                 />
                 <Pressable
                   onPress={() => setPictures((cur) => cur.filter((y) => y.id !== x.id))}
@@ -2615,7 +2658,7 @@ export function Composer({
               borderRadius: radius.card,
               backgroundColor: p.surface,
               borderWidth: 1,
-              borderColor: p.dark ? p.surface3 : "#FBE3EC",
+              borderColor: p.divider,
               gap: space.sm,
             }}
           >
@@ -2782,7 +2825,7 @@ export function Composer({
             borderRadius: radius.card,
             backgroundColor: p.surface,
             borderWidth: 1,
-            borderColor: p.dark ? p.surface3 : "#FBE3EC",
+            borderColor: p.divider,
             maxHeight: popupMaxHeight,
             overflow: "hidden",
             gap: space.sm,
@@ -2845,7 +2888,7 @@ export function Composer({
                       {usedPct !== undefined ? (
                         <PocketProgress
                           progress={usedPct / 100}
-                          color={usedPct >= 85 ? p.error : usedPct >= 65 ? "#f59e0b" : p.primary}
+                          color={usedPct >= 85 ? p.error : usedPct >= 65 ? p.warn : p.primary}
                           height={6}
                         />
                       ) : null}
@@ -2950,7 +2993,7 @@ export function Composer({
                   const current = list.find(([k]) => k === quotaTab)?.[1] ?? list[0]![1];
                   const minRemain = current.bars.reduce((acc, b) => Math.min(acc, b.remain), 100);
                   const health = minRemain >= 50 ? "充裕" : minRemain >= 20 ? "适中" : "紧张";
-                  const healthColor = minRemain >= 50 ? "#10b981" : minRemain >= 20 ? "#f59e0b" : p.error;
+                  const healthColor = minRemain >= 50 ? p.mint : minRemain >= 20 ? p.warn : p.error;
                   return (
                     <View style={{ gap: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: p.divider }}>
                       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -2989,7 +3032,7 @@ export function Composer({
                           <View style={{ flex: 1 }}>
                             <PocketProgress
                               progress={b.remain / 100}
-                              color={b.remain < 20 ? p.error : b.remain < 50 ? "#f59e0b" : "#3898ff"}
+                              color={b.remain < 20 ? p.error : b.remain < 50 ? p.warn : p.sky}
                               height={5}
                             />
                           </View>
@@ -3075,7 +3118,7 @@ export function Composer({
             borderRadius: radius.card,
             backgroundColor: p.surface,
             borderWidth: 1,
-            borderColor: p.dark ? p.surface3 : "#FBE3EC",
+            borderColor: p.divider,
             maxHeight: Math.min(210, popupMaxHeight),
             overflow: "hidden",
           }}
@@ -3176,7 +3219,7 @@ export function Composer({
                 borderRadius: radius.card,
                 backgroundColor: p.surface,
                 borderWidth: 1,
-                borderColor: p.dark ? p.surface3 : "#FBE3EC",
+                borderColor: p.divider,
                 maxHeight: Math.min(236, popupMaxHeight),
                 overflow: "hidden",
               }}
@@ -3252,7 +3295,7 @@ export function Composer({
               borderRadius: radius.card,
               backgroundColor: p.surface,
               borderWidth: 1,
-              borderColor: p.dark ? p.surface3 : "#FBE3EC",
+              borderColor: p.divider,
               maxHeight: popupMaxHeight,
               overflow: "hidden",
             }}
@@ -3672,7 +3715,7 @@ export function Composer({
           paddingTop: mode === "chat" ? 2 : 6,
           paddingBottom: 6,
           borderWidth: 1,
-          borderColor: p.dark ? p.surface3 : "#FBE3EC",
+          borderColor: p.divider,
           shadowColor: p.shadow,
           shadowOpacity: p.dark ? 0 : 0.12,
           shadowRadius: 12,

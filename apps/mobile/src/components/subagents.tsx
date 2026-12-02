@@ -117,7 +117,7 @@ export function SubagentList({
   });
 
   const list = q.data?.sessions ?? [];
-  const good = statusColors("working", p.dark);
+  const good = statusColors("working", p);
 
   const header = !sub ? (
     <View style={{ gap: space.md, marginBottom: space.md }}>
@@ -291,7 +291,7 @@ export function SubagentList({
 
 function SubRow({ s, onPress }: { s: SubSession; onPress: () => void }) {
   const p = usePalette();
-  const c = statusColors(s.status === "working" ? "working" : "idle", p.dark);
+  const c = statusColors(s.status === "working" ? "working" : "idle", p);
   const label = subLabel(s);
   const preview = s.preview?.trim().split("\n")[0];
   const metaParts = [

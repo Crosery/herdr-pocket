@@ -43,7 +43,7 @@ function DeviceRow({ d, isSelf, agentCount, onMore }: { d: Device; isSelf: boole
     >
       <View style={{ width: 42, height: 42, borderRadius: 21, backgroundColor: d.kind === "host" ? p.lavenderContainer : p.accentContainer, alignItems: "center", justifyContent: "center", opacity: d.online ? 1 : 0.55 }}>
         <MaterialCommunityIcons name={icon} size={21} color={p.ink} />
-        <View style={{ position: "absolute", right: -1, bottom: -1, width: 12, height: 12, borderRadius: 6, borderWidth: 2, borderColor: p.surface, backgroundColor: d.online ? "#3FB68B" : p.faint }} />
+        <View style={{ position: "absolute", right: -1, bottom: -1, width: 12, height: 12, borderRadius: 6, borderWidth: 2, borderColor: p.surface, backgroundColor: d.online ? p.mint : p.faint }} />
       </View>
       <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>

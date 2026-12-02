@@ -86,16 +86,16 @@ export function IconTile({
 }
 
 function tileLook(p: ReturnType<typeof usePalette>, tone: TileTone, disabled?: boolean): { bg: string; pressed: string; ink: string; fill: string; border?: string } {
-  if (disabled) return { bg: p.dark ? p.surface2 : "#F6EFF4", pressed: p.surface3, ink: p.faint, fill: "none" };
+  if (disabled) return { bg: p.surface2, pressed: p.surface3, ink: p.faint, fill: "none" };
   switch (tone) {
     case "primary":
-      return { bg: p.primary, pressed: p.primaryPressed, ink: p.onPrimary, fill: p.dark ? "#FFD3E2" : "#FFFFFF" };
+      return { bg: p.primary, pressed: p.primaryPressed, ink: p.onPrimary, fill: p.onPrimary };
     case "danger":
-      return { bg: p.dark ? "#E2687E" : "#F2647F", pressed: p.dark ? "#EE7E92" : "#DF4D6A", ink: "#FFFFFF", fill: "#FFFFFF" };
+      return { bg: p.dark ? "#DC2626" : p.error, pressed: p.dark ? "#EF4444" : p.errorPressed, ink: "#FFFFFF", fill: "#FFFFFF" };
     case "plain":
-      return { bg: p.dark ? p.surface : "#FFFFFFB3", pressed: p.accentContainer, ink: p.ink, fill: p.accentContainer, border: p.divider };
+      return { bg: p.dark ? p.surface : p.surface, pressed: p.accentContainer, ink: p.ink, fill: p.accentContainer, border: p.divider };
     default:
-      return { bg: p.accentContainer, pressed: p.dark ? "#5A3447" : "#FFD3E2", ink: p.dark ? p.accentText : p.ink, fill: p.dark ? p.surface : "#FFFFFF" };
+      return { bg: p.accentContainer, pressed: p.accentPressed, ink: p.accentText, fill: p.surface };
   }
 }
 
@@ -130,11 +130,11 @@ export function SendPill({
         borderRadius: Math.round(height / 2),
         alignItems: "center",
         justifyContent: "center",
-        backgroundColor: disabled ? (p.dark ? p.surface2 : "#F6EFF4") : pressed ? p.primaryPressed : p.primary,
+        backgroundColor: disabled ? p.surface2 : pressed ? p.primaryPressed : p.primary,
         transform: [{ scale: pressed ? 0.94 : 1 }],
       })}
     >
-      <CuteIcon name="plane" size={iconSize} color={disabled ? p.faint : p.onPrimary} fill={disabled ? "none" : p.dark ? "#FFD3E2" : "#FFFFFF"} strokeWidth={2} />
+      <CuteIcon name="plane" size={iconSize} color={disabled ? p.faint : p.onPrimary} fill={disabled ? "none" : p.onPrimary} strokeWidth={2} />
     </Pressable>
   );
 }
@@ -165,14 +165,15 @@ export function Card({
   const base: ViewStyle = {
     backgroundColor: p.surface,
     borderRadius: radius.card,
+    ...(!p.dark ? { borderWidth: 1, borderColor: p.divider } : {}),
     ...(flat
       ? {}
       : {
           shadowColor: p.shadow,
-          shadowOpacity: p.dark ? 0.3 : 0.14,
-          shadowRadius: 16,
-          shadowOffset: { width: 0, height: 6 },
-          elevation: p.dark ? 0 : 3,
+          shadowOpacity: p.dark ? 0.3 : 0.08,
+          shadowRadius: 14,
+          shadowOffset: { width: 0, height: 4 },
+          elevation: p.dark ? 0 : 2,
         }),
   };
   if (!onPress && !onLongPress) return <View style={[base, style]}>{children}</View>;
@@ -240,7 +241,7 @@ const STATUS_ICON: Record<AgentStatus, CuteIconName> = { working: "working", blo
 /** Status chip: a little icon in the status colour, the word, a tinted pill. Working and waiting breathe. */
 export function StatusPill({ status, compact, label = statusLabel[status] }: { status: AgentStatus; compact?: boolean; label?: string }) {
   const p = usePalette();
-  const c = statusColors(status, p.dark);
+  const c = statusColors(status, p);
   const live = status === "working" || status === "blocked";
   const v = useSharedValue(1);
   useEffect(() => {
@@ -282,7 +283,7 @@ export function HarnessAvatar({ harness, isShell, size = 42, dim }: { harness: s
   const look = harnessLook(harness, isShell);
   const remote = useRemoteIcon(look.remoteId);
   const bg = p.dark ? look.darkBg : look.bg;
-  const fg = p.dark ? "#F3EDF7" : "#4A3B5C";
+  const fg = p.ink;
   const mark = size * 0.52;
   const letter = look.icon ? (
     <MaterialCommunityIcons name={look.icon} size={size * 0.46} color={fg} />
@@ -419,7 +420,7 @@ export function PocketToast({
             borderRadius: radius.pill,
             backgroundColor: p.surface,
             borderWidth: 1,
-            borderColor: tone === "error" ? (p.dark ? "#6B3042" : "#F6C5D2") : p.divider,
+            borderColor: tone === "error" ? p.errorBorder : p.divider,
             shadowColor: p.shadow,
             shadowOpacity: p.dark ? 0.34 : 0.16,
             shadowRadius: 14,

@@ -5,7 +5,7 @@
  * row does not render again).
  */
 import { applyRows, diffRows, type RowsChange, type TerminalRowsEvent } from "@herdr-pocket/protocol";
-import { parseAnsiLine, runColors, sgrKey, type Sgr } from "./ansi";
+import { parseAnsiLine, runColors, sgrKey, type Sgr, type TermColorTheme } from "./ansi";
 
 export interface ShownRun {
   text: string;
@@ -49,10 +49,10 @@ interface Parsed {
   endKey: string;
 }
 
-function parse(line: string, start: Sgr): Parsed {
+function parse(line: string, start: Sgr, theme?: TermColorTheme): Parsed {
   const { line: l, end } = parseAnsiLine(line, start);
   const runs = l.runs.map((r): ShownRun => {
-    const c = runColors(r);
+    const c = runColors(r, theme);
     return { text: r.text, fg: c.fg, bg: c.bg, bold: r.bold || undefined, italic: r.italic || undefined, underline: r.underline || undefined, wide: r.wide };
   });
   return {
@@ -65,16 +65,17 @@ function parse(line: string, start: Sgr): Parsed {
 /** Distinct lines kept parsed: several screens' worth (history is at most 600 lines). */
 const CACHE_LINES = 3000;
 
-/** Parsed lines by start style and text. Two generations, so lines still on screen survive a turnover. */
+/** Parsed lines by theme, start style, and text. Two generations, so lines still on screen survive a turnover. */
 class LineCache {
   private cur = new Map<string, Parsed>();
   private old = new Map<string, Parsed>();
 
-  get(line: string, start: Sgr, startKey: string): Parsed {
-    const key = startKey ? `${startKey}\u0000${line}` : line;
+  get(line: string, start: Sgr, startKey: string, theme?: TermColorTheme, themeKey = ""): Parsed {
+    const prefix = themeKey ? (startKey ? `${themeKey}\u0001${startKey}` : themeKey) : startKey;
+    const key = prefix ? `${prefix}\u0000${line}` : line;
     let hit = this.cur.get(key);
     if (hit) return hit;
-    hit = this.old.get(key) ?? parse(line, start);
+    hit = this.old.get(key) ?? parse(line, start, theme);
     this.cur.set(key, hit);
     if (this.cur.size > CACHE_LINES) {
       this.old = this.cur;
@@ -161,13 +162,14 @@ export class TermScreen {
   }
 
   /** Rows to draw; trailing blank lines are left out, as before. */
-  view(): ScreenView {
+  view(theme?: TermColorTheme): ScreenView {
+    const themeKey = theme && (theme.bg || theme.fg) ? `${theme.bg ?? ""}/${theme.fg ?? ""}` : "";
     const rows: ScreenView["rows"] = [];
     let start: Sgr = {};
     let startKey = "";
     let widest = 0;
     for (let i = 0; i < this.lines.length; i++) {
-      const p = this.cache.get(this.lines[i]!, start, startKey);
+      const p = this.cache.get(this.lines[i]!, start, startKey, theme, themeKey);
       rows.push({ id: this.ids[i]!, row: p.row });
       if (p.row.cells > widest) widest = p.row.cells;
       start = p.end;

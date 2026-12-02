@@ -295,14 +295,23 @@ export function ensureReadable(fg: string, bg: string): string {
   return out;
 }
 
-/** Resolve a run's colours on the dark terminal background (inverse swaps them; text kept ≥4.5:1). */
-export function runColors(r: Sgr): { fg: string; bg?: string } {
-  let fg = r.fg ?? TERM_FG;
+export interface TermColorTheme {
+  bg?: string;
+  fg?: string;
+}
+
+const HEX6_RE = /^#[0-9a-fA-F]{6}$/;
+
+/** Resolve a run's colours on the terminal background (inverse swaps them; text kept ≥4.5:1). */
+export function runColors(r: Sgr, theme?: TermColorTheme): { fg: string; bg?: string } {
+  const defaultBg = theme?.bg && HEX6_RE.test(theme.bg) ? theme.bg : TERM_BG;
+  const defaultFg = theme?.fg && HEX6_RE.test(theme.fg) ? theme.fg : TERM_FG;
+  let fg = r.fg ?? defaultFg;
   let bg = r.bg;
-  if (r.inverse) [fg, bg] = [bg ?? TERM_BG, fg];
-  const fgN = /^#[0-9a-fA-F]{6}$/.test(fg) ? fg : TERM_FG;
-  const bgN = bg && /^#[0-9a-fA-F]{6}$/.test(bg) ? bg : undefined;
-  const base = bgN ?? TERM_BG;
+  if (r.inverse) [fg, bg] = [bg ?? defaultBg, fg];
+  const fgN = HEX6_RE.test(fg) ? fg : defaultFg;
+  const bgN = bg && HEX6_RE.test(bg) ? bg : undefined;
+  const base = bgN ?? defaultBg;
   // Dim: fade toward the background, but never below the 4.5:1 floor.
   const shown = r.dim ? `#${rgb(fgN).map((v, i) => hex(Math.round(v + (rgb(base)[i]! - v) * 0.35))).join("")}` : fgN;
   return { fg: ensureReadable(shown, base), bg: bgN };

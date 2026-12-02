@@ -21,7 +21,7 @@ export function noticeLook(n: Pick<Notice, "kind" | "verdict">, p: Palette): { i
   const verdict = n.verdict ?? (n.kind === "blocked" ? "decide" : n.kind === "done" ? "ok" : undefined);
   switch (verdict) {
     case "ok":
-      return { icon: "done", ...statusColors("working", p.dark) };
+      return { icon: "done", ...statusColors("working", p) };
     case "running":
       return { icon: "working", fg: p.sky, bg: p.skyContainer };
     case "progress":
@@ -31,7 +31,7 @@ export function noticeLook(n: Pick<Notice, "kind" | "verdict">, p: Palette): { i
     case "paused":
       return { icon: "idle", fg: p.dusk, bg: p.duskContainer };
     case "stopped":
-      return { icon: "pause", ...statusColors("idle", p.dark) };
+      return { icon: "pause", ...statusColors("idle", p) };
     case "failed":
       return { icon: "alert", fg: p.error, bg: p.errorContainer };
     default:
@@ -53,7 +53,7 @@ export function AgentLink({ agentKey }: { agentKey: string }) {
       accessibilityRole="button"
       onPress={() => router.push({ pathname: "/agent/[key]", params: { key: agentKey } })}
       hitSlop={8}
-      style={({ pressed }) => ({ alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 2, minHeight: 32, paddingLeft: 12, paddingRight: 8, borderRadius: radius.pill, backgroundColor: pressed ? p.accentContainer : p.dark ? p.surface2 : "#FFF1F6" })}
+      style={({ pressed }) => ({ alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 2, minHeight: 32, paddingLeft: 12, paddingRight: 8, borderRadius: radius.pill, backgroundColor: pressed ? p.accentPressed : p.accentContainer })}
     >
       <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 13.5 }}>去看看</Text>
       <CuteIcon name="chevronRight" size={15} color={p.accentText} strokeWidth={2.6} />

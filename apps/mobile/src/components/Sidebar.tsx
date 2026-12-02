@@ -178,7 +178,7 @@ export function Sidebar({ s, d }: { s: ReturnType<typeof useSidebar>; d: Sidebar
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const scrim = s.x.interpolate({ inputRange: [-s.panelW, 0], outputRange: [0, 1], extrapolate: "clamp" });
-  const dot = (online: boolean) => <View style={{ width: 9, height: 9, borderRadius: 5, backgroundColor: online ? "#3FB68B" : p.faint }} />;
+  const dot = (online: boolean) => <View style={{ width: 9, height: 9, borderRadius: 5, backgroundColor: online ? p.mint : p.faint }} />;
   const go = (fn: () => void) => {
     s.hide();
     fn();
@@ -187,7 +187,7 @@ export function Sidebar({ s, d }: { s: ReturnType<typeof useSidebar>; d: Sidebar
     <>
       {/* Edge strip for the open swipe (only while closed). */}
       {!s.open ? <View {...s.edge.panHandlers} style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: 22 }} /> : null}
-      <Animated.View pointerEvents={s.open ? "auto" : "none"} style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: "rgba(30,26,38,0.38)", opacity: scrim }}>
+      <Animated.View pointerEvents={s.open ? "auto" : "none"} style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, backgroundColor: p.scrim, opacity: scrim }}>
         <Pressable accessibilityLabel="关闭侧栏" style={{ flex: 1 }} onPress={s.hide} />
       </Animated.View>
       <Animated.View

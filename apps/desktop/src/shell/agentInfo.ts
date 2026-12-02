@@ -13,9 +13,19 @@ export const LIST_GROUPS: Array<{ key: ListGroup; title: string }> = [
 
 export const GROUP_RANK: Record<ListGroup, number> = { blocked: 0, working: 1, done: 2, idle: 3, offline: 4 };
 
+export function hasWorkingSubagents(a: Pick<Agent, "subagentsWorking">): boolean {
+  return (a.subagentsWorking ?? 0) > 0;
+}
+
+export function isOnlySubagentsWorking(a: Pick<Agent, "status" | "subagentsWorking">): boolean {
+  return a.status !== "working" && a.status !== "blocked" && hasWorkingSubagents(a);
+}
+
 export function listGroup(a: Agent, devices: Record<string, Device>): ListGroup {
   if (!devices[a.deviceId]?.online) return "offline";
-  return a.status === "blocked" || a.status === "working" || a.status === "done" ? a.status : "idle";
+  if (a.status === "blocked") return "blocked";
+  if (a.status === "working" || hasWorkingSubagents(a)) return "working";
+  return a.status === "done" ? "done" : "idle";
 }
 
 export const lastChange = (a: Agent): number => a.statusSince ?? a.updatedAt;

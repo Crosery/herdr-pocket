@@ -82,7 +82,7 @@ export type PillTone = "primary" | "soft" | "lavender" | "plain" | "good";
 /** A small label: 主模型, 备用 1, 改过, 服务器上的… */
 export function Pill({ text, tone = "soft" }: { text: string; tone?: PillTone }) {
   const p = usePalette();
-  const good = statusColors("working", p.dark);
+  const good = statusColors("working", p);
   const look =
     tone === "primary"
       ? { bg: p.primary, fg: p.onPrimary }
@@ -146,7 +146,7 @@ export function KeyField({
     <Field title={label}>
       {current ? (
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <MaterialCommunityIcons name={set ? "key-variant" : "key-remove"} size={16} color={set ? statusColors("working", p.dark).fg : p.error} />
+          <MaterialCommunityIcons name={set ? "key-variant" : "key-remove"} size={16} color={set ? statusColors("working", p).fg : p.error} />
           <Text style={{ flex: 1, color: set ? p.ink : p.error, fontSize: 13.5 }}>{keyLine(current)}</Text>
         </View>
       ) : null}

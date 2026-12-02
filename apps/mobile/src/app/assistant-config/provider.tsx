@@ -362,7 +362,7 @@ function ProviderForm({ config, current, editId, title }: { config: AssistantCon
     }
   }
 
-  const good = statusColors("working", p.dark).fg;
+  const good = statusColors("working", p).fg;
   const filteredModels = (scanned ?? []).filter((m) => !filterText.trim() || m.toLowerCase().includes(filterText.trim().toLowerCase()));
   const canTestNow = complete && !!(testWith.trim() || chosenModels[0]) && test !== "running";
 

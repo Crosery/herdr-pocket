@@ -9,22 +9,24 @@ import { useQuery } from "@tanstack/react-query";
 import type { Agent, PortalItem } from "@herdr-pocket/protocol";
 import { ChatView } from "../../components/chat";
 import { Composer, InfoView, TerminalView } from "../../components/detail";
+import { MobileFileBrowser, MobileFileViewerModal } from "../../components/MobileFileViewer";
 import { MobilePortalBanner, MobilePortalModal, useAgentPortals } from "../../components/MobilePortalModal";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
 import { Breadcrumb, SubagentList } from "../../components/subagents";
 import { EmptyState, HarnessAvatar, PageBackground, StatusPill } from "../../components/ui";
-import { PocketSegmented, PocketSpinner, type PocketIcon } from "../../components/pocket";
+import { PocketSegmented, PocketSpinner } from "../../components/pocket";
 import { useLive } from "../../lib/store";
 import { call, pingNow } from "../../lib/relay";
 import { Mascot } from "../../components/Mascot";
 import { CuteIcon } from "../../components/icons";
+import type { ParsedFileTarget } from "../../lib/fileLinks";
 import { agentTitle, basename, money, relTime } from "../../lib/format";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { parseTrail, SUB_STATUS, type Crumb } from "../../lib/subnav";
 import { usePalette } from "../../theme/theme";
-import { agentStatusLabel, fonts, radius, space, statusColors } from "../../theme/tokens";
+import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, statusColors } from "../../theme/tokens";
 
-type Tab = "chat" | "terminal" | "subs" | "info";
+type Tab = "chat" | "terminal" | "files" | "subs" | "info";
 
 /** Finished turns already reported as looked at (agent key + turn), so each is sent once. */
 const seenSent = new Set<string>();
@@ -33,13 +35,14 @@ function DeviceLine({ agent }: { agent: Agent }) {
   const p = usePalette();
   const device = useLive((s) => s.devices[agent.deviceId]);
   const online = device?.online ?? false;
+  const workingColor = statusColors("working", p).fg;
   return (
     <View accessibilityLabel={`所在电脑 ${device?.name ?? agent.deviceId}，${online ? "在线" : "离线"}`} style={{ flexDirection: "row", alignItems: "center", gap: 5, minWidth: 0 }}>
       <CuteIcon name="laptop" size={15} color={p.muted} strokeWidth={2.4} />
       <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, color: p.ink, fontFamily: fonts.bodySemi, fontSize: 13 }}>
         {device?.name ?? agent.deviceId}
       </Text>
-      <View style={{ width: 7, height: 7, borderRadius: 4, flexShrink: 0, backgroundColor: online ? "#3FB68B" : p.faint }} />
+      <View style={{ width: 7, height: 7, borderRadius: 4, flexShrink: 0, backgroundColor: online ? workingColor : p.faint }} />
     </View>
   );
 }
@@ -95,12 +98,16 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   const [tab, setTab] = useState<Tab>(initialTab ?? (agent.isShell ? "terminal" : "chat"));
   const [chatVisited, setChatVisited] = useState(tab === "chat");
   const [termVisited, setTermVisited] = useState(tab === "terminal");
+  const [filesVisited, setFilesVisited] = useState(tab === "files");
+  const [fileTarget, setFileTarget] = useState<ParsedFileTarget | null>(null);
+  const [jumpDir, setJumpDir] = useState<{ path: string; seq: number } | null>(null);
   const { items: portalItems, refresh: refreshPortals } = useAgentPortals(agent.deviceId, agent.key);
   const [portalOpen, setPortalOpen] = useState(false);
   const [portalFocus, setPortalFocus] = useState<PortalItem | null>(null);
   useEffect(() => {
     if (tab === "chat") setChatVisited(true);
     else if (tab === "terminal") setTermVisited(true);
+    else if (tab === "files") setFilesVisited(true);
   }, [tab]);
   const subs = agent.subagents ?? 0;
   const ports = agent.listeningPorts ?? [];
@@ -123,15 +130,15 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   }, [agent.key, agent.deviceId, agent.status, agent.turn]);
 
   const meta = [agent.where, money(agent.costUsd)].filter(Boolean).join(" · ");
-  const good = statusColors("working", p.dark);
-  const icons: Partial<Record<Tab, PocketIcon>> = { chat: "chat-processing-outline", terminal: "console", info: "information-outline" };
-  // Four tabs don't fit with icons on a phone; icons only when there are three.
-  const buttons = ([
+  const good = statusColors("working", p);
+  // Four or five tabs stay compact without icons so every label fits cleanly on a phone.
+  const buttons: { value: Tab; label: string }[] = [
     { value: "chat", label: "对话" },
     { value: "terminal", label: "终端" },
+    { value: "files", label: "文件" },
     ...(showRuntimeTab ? [{ value: "subs" as const, label: `实例(${runtimeTotal})` }] : []),
     { value: "info", label: "信息" },
-  ] as { value: Tab; label: string }[]).map((b) => ({ ...b, icon: showRuntimeTab ? undefined : icons[b.value] }));
+  ];
 
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
@@ -174,9 +181,9 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
             <Text numberOfLines={1} style={{ flex: 1, minWidth: 32, color: p.muted, fontSize: 12.5 }}>
               {meta}
             </Text>
-            <StatusPill status={agent.status} label={agentStatusLabel(agent)} compact />
+            <StatusPill status={effectiveAgentStatus(agent)} label={agentStatusLabel(agent)} compact />
           </View>
-          <PocketSegmented value={tab} onChange={setTab} segments={buttons} compact={showRuntimeTab} />
+          <PocketSegmented value={tab} onChange={setTab} segments={buttons} compact />
         </View>
         <MobilePortalBanner
           agent={agent}
@@ -189,12 +196,32 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
         <View style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
           {chatVisited ? (
             <View style={{ flex: 1, display: tab === "chat" ? "flex" : "none" }}>
-              <ChatView key={agent.key} agent={agent} active={tab === "chat"} bottomInset={0} childCount={subs} onSwitchToTerminal={() => setTab("terminal")} />
+              <ChatView
+                key={agent.key}
+                agent={agent}
+                active={tab === "chat"}
+                bottomInset={0}
+                childCount={subs}
+                onSwitchToTerminal={() => setTab("terminal")}
+                onOpenFile={setFileTarget}
+              />
             </View>
           ) : null}
           {termVisited ? (
             <View style={{ flex: 1, display: tab === "terminal" ? "flex" : "none" }}>
               <TerminalView key={agent.key} agent={agent} active={tab === "terminal"} />
+            </View>
+          ) : null}
+          {filesVisited ? (
+            <View style={{ flex: 1, display: tab === "files" ? "flex" : "none" }}>
+              <MobileFileBrowser
+                key={agent.key}
+                agent={agent}
+                active={tab === "files"}
+                jumpDir={jumpDir}
+                bottomInset={insets.bottom}
+                onOpenFile={setFileTarget}
+              />
             </View>
           ) : null}
           {tab === "subs" ? (
@@ -226,6 +253,18 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
         onDismiss={() => setPortalOpen(false)}
         onChanged={refreshPortals}
       />
+      <MobileFileViewerModal
+        visible={fileTarget !== null}
+        agent={agent}
+        target={fileTarget}
+        onDismiss={() => setFileTarget(null)}
+        onOpenFolder={(dirPath) => {
+          setFileTarget(null);
+          setJumpDir((prev) => ({ path: dirPath, seq: (prev?.seq ?? 0) + 1 }));
+          setFilesVisited(true);
+          setTab("files");
+        }}
+      />
     </PageBackground>
   );
 }
@@ -237,6 +276,7 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
   const [tab, setTab] = useState<"chat" | "subs">("chat");
+  const [fileTarget, setFileTarget] = useState<ParsedFileTarget | null>(null);
   const parentSub = trail.length > 1 ? trail[trail.length - 2]?.k : undefined;
   // Fresh status/details of this subagent come from its parent's children list.
   const siblings = useQuery({
@@ -248,7 +288,7 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
   const me = siblings.data?.sessions.find((s) => s.key === sub);
   const title = trail[trail.length - 1]?.t ?? "子 agent";
   const kids = me?.children ?? 0;
-  const c = statusColors(me?.status === "working" ? "working" : "idle", p.dark);
+  const c = statusColors(me?.status === "working" ? "working" : "idle", p);
   const meta = [me?.model, money(me?.costUsd), me ? relTime(me.statusSince ?? me.updatedAt) : null].filter(Boolean).join(" · ");
 
   return (
@@ -287,12 +327,18 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
         ) : null}
       </View>
       <View style={{ flex: 1 }}>
-        {tab === "chat" ? <ChatView agent={agent} sub={sub} childCount={kids} trail={trail} active bottomInset={0} /> : null}
+        {tab === "chat" ? <ChatView agent={agent} sub={sub} childCount={kids} trail={trail} active bottomInset={0} onOpenFile={setFileTarget} /> : null}
         {tab === "subs" ? <SubagentList agent={agent} sub={sub} trail={trail} active bottomInset={insets.bottom} /> : null}
       </View>
       <View style={{ alignItems: "center", paddingTop: space.sm, paddingBottom: insets.bottom + space.sm }}>
         <Text style={{ color: p.faint, fontSize: 12.5 }}>子 agent 只能查看，不能直接发消息</Text>
       </View>
+      <MobileFileViewerModal
+        visible={fileTarget !== null}
+        agent={agent}
+        target={fileTarget}
+        onDismiss={() => setFileTarget(null)}
+      />
     </PageBackground>
   );
 }

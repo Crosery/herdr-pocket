@@ -21,7 +21,7 @@ import { agentSpace, agentTitle, greeting } from "../../lib/format";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { call, pingNow } from "../../lib/relay";
 import { usePalette } from "../../theme/theme";
-import { agentStatusLabel, fonts, radius, space, statusColors } from "../../theme/tokens";
+import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, statusColors } from "../../theme/tokens";
 
 /** "新建" button height; the list leaves this much room (plus margins) at its end. */
 const FAB = 56;
@@ -88,7 +88,7 @@ function StatRow({ counts, active, onPick }: { counts: Record<AgentStatus, numbe
   return (
     <View style={{ flexDirection: "row", gap: width < 360 ? 6 : space.sm }}>
       {items.map(({ s, label }) => {
-        const c = statusColors(s, p.dark);
+        const c = statusColors(s, p);
         const on = active === s;
         return (
           <Pressable
@@ -156,7 +156,7 @@ function StatusDots({ counts }: { counts: Record<AgentStatus, number> }) {
   return (
     <View style={{ flexDirection: "row", gap: 4 }}>
       {shown.map((s) => {
-        const c = statusColors(s, p.dark);
+        const c = statusColors(s, p);
         return (
           <View key={s} style={{ flexDirection: "row", alignItems: "center", gap: 3, backgroundColor: c.bg, borderRadius: radius.pill, paddingHorizontal: 7, paddingVertical: 1 }}>
             <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: c.fg }} />
@@ -247,7 +247,7 @@ export default function AgentsHub() {
 
   const counts = useMemo(() => {
     const c: Record<AgentStatus, number> = { blocked: 0, working: 0, done: 0, idle: 0, unknown: 0 };
-    for (const a of inScope) if (isOnline(a)) c[a.status]++;
+    for (const a of inScope) if (isOnline(a)) c[effectiveAgentStatus(a)]++;
     return c;
   }, [inScope, isOnline]);
 
@@ -256,7 +256,13 @@ export default function AgentsHub() {
   // A search or a picked status always shows what it found; folding is for browsing.
   const canFold = !q && !filter;
   const shown = useCallback(
-    (a: Agent) => match(a) && (!filter || (isOnline(a) && (filter === "idle" ? a.status === "idle" || a.status === "unknown" : a.status === filter))),
+    (a: Agent) => {
+      if (!match(a)) return false;
+      if (!filter) return true;
+      if (!isOnline(a)) return false;
+      const st = effectiveAgentStatus(a);
+      return filter === "idle" ? st === "idle" || st === "unknown" : st === filter;
+    },
     [filter, isOnline, match],
   );
 
@@ -265,7 +271,8 @@ export default function AgentsHub() {
     const by: Record<GroupKey, Agent[]> = { blocked: [], working: [], done: [], idle: [], offline: [] };
     for (const a of inScope) {
       if (!shown(a)) continue;
-      const g: GroupKey = !isOnline(a) ? "offline" : a.status === "blocked" || a.status === "working" || a.status === "done" ? a.status : "idle";
+      const st = effectiveAgentStatus(a);
+      const g: GroupKey = !isOnline(a) ? "offline" : st === "blocked" || st === "working" || st === "done" ? st : "idle";
       by[g].push(a);
     }
     return GROUPS.filter((g) => by[g.key].length).map((g) => {
@@ -293,8 +300,8 @@ export default function AgentsHub() {
       let count = 0;
       for (const [sp, list] of m) {
         const c: Record<AgentStatus, number> = { blocked: 0, working: 0, done: 0, idle: 0, unknown: 0 };
-        for (const a of list) if (h.online) c[a.status]++;
-        list.sort((x, y) => (h.online ? RANK[x.status] - RANK[y.status] : 0) || byRecent(x, y));
+        for (const a of list) if (h.online) c[effectiveAgentStatus(a)]++;
+        list.sort((x, y) => (h.online ? RANK[effectiveAgentStatus(x)] - RANK[effectiveAgentStatus(y)] : 0) || byRecent(x, y));
         const fold = `space:${h.id}:${sp}`;
         const folded = canFold && foldedGroups.includes(fold);
         count += list.length;
@@ -393,7 +400,7 @@ export default function AgentsHub() {
             <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.cute, fontSize: 17, lineHeight: 24, color: p.ink }}>
               {h.name}
             </Text>
-            <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: h.online ? "#3FB68B" : p.faint }} />
+            <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: h.online ? p.mint : p.faint }} />
             <Text style={{ flex: 1, color: p.faint, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>{h.online ? `${item.count} 个` : "离线"}</Text>
           </View>
         );

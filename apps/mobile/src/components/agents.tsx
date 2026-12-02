@@ -6,7 +6,7 @@ import { router } from "expo-router";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { Agent, AgentStatus } from "@herdr-pocket/protocol";
 import { usePalette } from "../theme/theme";
-import { agentStatusLabel, fonts, radius, space, spaceColors, statusColors } from "../theme/tokens";
+import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, spaceColors, statusColors } from "../theme/tokens";
 import { agentSpace, agentTitle, relTime, stableHash } from "../lib/format";
 import { harnessLook } from "../lib/harness";
 import { horizontalPad } from "../lib/layoutMetrics";
@@ -28,7 +28,7 @@ export function spacedTitle(a: Agent): string {
 /** Coloured square with the first character of a space name. */
 export function SpaceBadge({ name, size = 22 }: { name: string; size?: number }) {
   const p = usePalette();
-  const c = spaceColors(name, p.dark, stableHash);
+  const c = spaceColors(name, p, stableHash);
   return (
     <View style={{ width: size, height: size, borderRadius: Math.round(size * 0.3), backgroundColor: c.bg, alignItems: "center", justifyContent: "center" }}>
       <Text style={{ color: c.fg, fontFamily: fonts.bodyBold, fontSize: size * 0.55, lineHeight: size * 0.8 }}>{Array.from(name)[0] ?? "?"}</Text>
@@ -84,8 +84,9 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
   const sub = [harnessLook(agent.harness, agent.isShell).label, deviceName, agent.turn ? `第 ${agent.turn} 轮` : null]
     .filter(Boolean)
     .join(" · ");
-  const needsYou = agent.status === "blocked" && !offline;
-  const c = statusColors("blocked", p.dark);
+  const effStatus = effectiveAgentStatus(agent);
+  const needsYou = effStatus === "blocked" && !offline;
+  const workingColors = statusColors("working", p);
   const title = plainTitle ? agentTitle(agent) : spacedTitle(agent);
   return (
     <Card
@@ -99,9 +100,8 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
         paddingHorizontal: space.lg,
         gap: space.md,
         minHeight: 72,
-        backgroundColor: needsYou ? (p.dark ? "#33242C" : "#FFF7F8") : offline ? p.surface2 : p.surface,
-        borderWidth: needsYou ? 1.5 : 0,
-        borderColor: needsYou ? c.bg : "transparent",
+        backgroundColor: needsYou ? p.errorContainer : offline ? p.surface2 : p.surface,
+        ...(needsYou ? { borderWidth: 1.5, borderColor: p.errorBorder } : {}),
       }}
     >
       <HarnessAvatar harness={agent.harness} isShell={agent.isShell} dim={offline} size={48} />
@@ -121,14 +121,14 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
                 flexDirection: "row",
                 alignItems: "center",
                 gap: 3,
-                backgroundColor: statusColors("working", p.dark).bg,
+                backgroundColor: workingColors.bg,
                 borderRadius: radius.pill,
                 paddingHorizontal: 6,
                 paddingVertical: 1,
               }}
             >
-              <MaterialCommunityIcons name="access-point" size={11} color={statusColors("working", p.dark).fg} />
-              <Text style={{ color: statusColors("working", p.dark).fg, fontFamily: fonts.monoBold, fontSize: 11 }}>
+              <MaterialCommunityIcons name="access-point" size={11} color={workingColors.fg} />
+              <Text style={{ color: workingColors.fg, fontFamily: fonts.monoBold, fontSize: 11 }}>
                 :{agent.listeningPorts[0]?.port}
                 {agent.listeningPorts.length > 1 ? ` +${agent.listeningPorts.length - 1}` : ""}
               </Text>
@@ -136,12 +136,23 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
           ) : null}
           {agent.subagents ? (
             <View
-              accessibilityLabel={`${agent.subagents} 个子 agent${agent.subagentsWorking ? `，${agent.subagentsWorking} 个在忙` : ""}`}
-              style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 4, backgroundColor: p.lavenderContainer, borderRadius: radius.pill, paddingHorizontal: 7, paddingVertical: 1 }}
+              accessibilityLabel={`${agent.subagents} 个子 agent${agent.subagentsWorking ? `，${agent.subagentsWorking} 个运行中` : ""}`}
+              style={{
+                flexShrink: 0,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                backgroundColor: agent.subagentsWorking ? workingColors.bg : p.lavenderContainer,
+                borderRadius: radius.pill,
+                paddingHorizontal: 7,
+                paddingVertical: 1,
+              }}
             >
-              <MaterialCommunityIcons name="robot-outline" size={12} color={p.ink} />
-              {agent.subagentsWorking ? <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: statusColors("working", p.dark).fg }} /> : null}
-              <Text style={{ color: p.ink, fontFamily: fonts.bodySemi, fontSize: 11.5 }}>子 agent {agent.subagents}</Text>
+              <MaterialCommunityIcons name="robot-outline" size={12} color={agent.subagentsWorking ? workingColors.fg : p.dusk} />
+              {agent.subagentsWorking ? <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: workingColors.fg }} /> : null}
+              <Text style={{ color: agent.subagentsWorking ? workingColors.fg : p.dusk, fontFamily: fonts.bodySemi, fontSize: 11.5 }}>
+                {agent.subagentsWorking ? `子任务 ${agent.subagentsWorking}/${agent.subagents} 运行中` : `子 agent ${agent.subagents}`}
+              </Text>
             </View>
           ) : null}
           {offline ? null : <QueuedChip agent={agent} />}
@@ -153,7 +164,7 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
             <Text style={{ color: p.muted, fontFamily: fonts.bodyBold, fontSize: 12 }}>离线</Text>
           </View>
         ) : (
-          <StatusPill status={agent.status} label={agentStatusLabel(agent)} compact />
+          <StatusPill status={effStatus} label={agentStatusLabel(agent)} compact />
         )}
         <Text style={{ fontSize: 12, color: p.faint }}>{relTime(agent.statusSince ?? agent.updatedAt)}</Text>
       </View>
@@ -173,7 +184,7 @@ export function OverviewCard({ counts, onPick, active }: { counts: Record<AgentS
   return (
     <View style={{ flexDirection: "row", gap: space.sm }}>
       {TILES.map(({ s, label, icon }) => {
-        const c = statusColors(s, p.dark);
+        const c = statusColors(s, p);
         const on = active === s;
         return (
           <Card

@@ -1,5 +1,6 @@
 import { Easing } from "react-native-reanimated";
 import type { AgentStatus } from "@herdr-pocket/protocol";
+import { ensureReadable } from "../lib/ansi";
 import type { MobileThemePackV1 } from "../lib/extensions";
 
 /** Spacing scale (dp). */
@@ -25,7 +26,7 @@ export const fonts = {
   monoBold: "MapleMono-Bold",
 } as const;
 
-/** Brand colours shared by light and dark (decorative fills, never small text on white). */
+/** Brand colours shared by light and dark (decorative illustration fills for Mascot only). */
 export const brand = {
   pink: "#FF7EA8",
   pinkPressed: "#EE5F8E",
@@ -36,6 +37,29 @@ export const brand = {
   plum: "#4A3B5C",
   white: "#FFFFFF",
 } as const;
+
+export interface ColorPair {
+  fg: string;
+  bg: string;
+}
+
+export type SyntaxPalette = {
+  comment: string;
+  keyword: string;
+  string: string;
+  number: string;
+  boolean: string;
+  type: string;
+  fn: string;
+  prop: string;
+  property: string;
+  operator: string;
+  tag: string;
+  attr: string;
+  var: string;
+  punct: string;
+  punctuation: string;
+};
 
 export interface Palette {
   dark: boolean;
@@ -49,27 +73,87 @@ export interface Palette {
   muted: string;
   faint: string;
   divider: string;
+  lineSoft: string;
   /** Primary button fill + its label colour (AA). */
   primary: string;
   primaryPressed: string;
   onPrimary: string;
-  /** Pink used for text/icons on light surfaces (AA). */
+  /** Accent colour used for text/icons on surface containers (AA). */
   accentText: string;
   accentContainer: string;
+  accentBorder: string;
+  accentPressed: string;
   lavender: string;
   lavenderContainer: string;
   onLavender: string;
+  mint: string;
+  mintContainer: string;
+  idle: string;
+  idleContainer: string;
   bubble: string;
   glass: string;
   shadow: string;
   error: string;
   errorContainer: string;
+  errorPressed: string;
+  errorBorder: string;
   sky: string;
   skyContainer: string;
   warn: string;
   warnContainer: string;
   dusk: string; // reasoning / planning
   duskContainer: string;
+  segmentedTrack: string;
+  sheetHandle: string;
+  scrim: string;
+  termBg: string;
+  termFg: string;
+  termChrome: string;
+  termChromeBorder: string;
+  termChromeInk: string;
+  termChromeMuted: string;
+  status: Record<AgentStatus, ColorPair>;
+  spaceSwatches: readonly ColorPair[];
+  syntax: SyntaxPalette;
+}
+
+const HEX6_RE = /^#[0-9a-fA-F]{6}$/;
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/;
+const RGB_OR_RGBA_RE =
+  /^rgba?\(\s*(?:25[0-5]|2[0-4]\d|1?\d?\d)\s*,\s*(?:25[0-5]|2[0-4]\d|1?\d?\d)\s*,\s*(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\s*,\s*(?:0(?:\.\d+)?|1(?:\.0+)?|\.\d+))?\s*\)$/;
+
+function isHexColor(v: unknown): v is string {
+  return typeof v === "string" && HEX_COLOR_RE.test(v.trim());
+}
+
+function isCssColor(v: unknown): v is string {
+  if (typeof v !== "string") return false;
+  const s = v.trim();
+  return HEX_COLOR_RE.test(s) || RGB_OR_RGBA_RE.test(s);
+}
+
+function toHex6(color: string, fallback: string): string {
+  const s = color.trim();
+  if (HEX6_RE.test(s)) return s;
+  if (HEX_COLOR_RE.test(s)) return s.slice(0, 7);
+  return fallback;
+}
+
+function mixHex(a: string, b: string, weightB: number): string {
+  const ha = toHex6(a, "#000000");
+  const hb = toHex6(b, "#FFFFFF");
+  const t = Math.max(0, Math.min(1, weightB));
+  const r = Math.round(parseInt(ha.slice(1, 3), 16) * (1 - t) + parseInt(hb.slice(1, 3), 16) * t);
+  const g = Math.round(parseInt(ha.slice(3, 5), 16) * (1 - t) + parseInt(hb.slice(3, 5), 16) * t);
+  const bl = Math.round(parseInt(ha.slice(5, 7), 16) * (1 - t) + parseInt(hb.slice(5, 7), 16) * t);
+  const h = (n: number) => Math.max(0, Math.min(255, n)).toString(16).padStart(2, "0").toUpperCase();
+  return `#${h(r)}${h(g)}${h(bl)}`;
+}
+
+function guardedPair(fg: string, bg: string, effectiveDark: boolean): ColorPair {
+  const bg6 = toHex6(bg, effectiveDark ? "#1E2027" : "#F4F4F5");
+  const fg6 = toHex6(fg, effectiveDark ? "#F4F4F5" : "#18181B");
+  return { fg: ensureReadable(fg6, bg6), bg: bg6 };
 }
 
 export function makePalette(dark: boolean, pack?: MobileThemePackV1 | null): Palette {
@@ -87,129 +171,171 @@ export function makePalette(dark: boolean, pack?: MobileThemePackV1 | null): Pal
       ? "dark"
       : "light";
   const effectiveDark = mode === "dark";
-  const base: Palette = effectiveDark
-    ? {
-        dark: true,
-        pageTop: "#111216",
-        pageBottom: "#0B0C0F",
-        page: "#0E0F12",
-        surface: "#16171C",
-        surface2: "#1E2027",
-        surface3: "#272A33",
-        ink: "#F4F5F7",
-        muted: "#A6ADBB",
-        faint: "#788091",
-        divider: "#2A2D36",
-        primary: "#E4E4E7",
-        primaryPressed: "#FFFFFF",
-        onPrimary: "#0E0F12",
-        accentText: "#93C5FD",
-        accentContainer: "#1B283C",
-        lavender: "#A78BFA",
-        lavenderContainer: "#27223B",
-        onLavender: "#F4F5F7",
-        bubble: "#1B283C",
-        glass: "#16171C",
-        shadow: "#000000",
-        error: "#FDA4AF",
-        errorContainer: "#3E1F27",
-        sky: "#7DD3FC",
-        skyContainer: "#152D3B",
-        warn: "#FCD34D",
-        warnContainer: "#382C16",
-        dusk: "#C4B5FD",
-        duskContainer: "#27223B",
-      }
-    : {
-        dark: false,
-        pageTop: "#FFFFFF",
-        pageBottom: "#F8F9FB",
-        page: "#FFFFFF",
-        surface: "#FFFFFF",
-        surface2: "#F6F7F9",
-        surface3: "#ECEEF2",
-        ink: "#111827",
-        muted: "#4B5563",
-        faint: "#6B7280",
-        divider: "#E5E7EB",
-        primary: "#18181B",
-        primaryPressed: "#27272A",
-        onPrimary: "#FFFFFF",
-        accentText: "#1D4ED8",
-        accentContainer: "#EFF6FF",
-        lavender: "#7C3AED",
-        lavenderContainer: "#F3E8FF",
-        onLavender: "#111827",
-        bubble: "#EFF6FF",
-        glass: "#FFFFFF",
-        shadow: "#0F172A",
-        error: "#DC2626",
-        errorContainer: "#FEF2F2",
-        sky: "#0369A1",
-        skyContainer: "#F0F9FF",
-        warn: "#B45309",
-        warnContainer: "#FFFBEB",
-        dusk: "#6D28D9",
-        duskContainer: "#F5F3FF",
-      };
-
   const t = pack?.variants[mode]?.tokens;
-  if (!t) return base;
-  const pick = (key: string, fallback: string) => {
-    const v = t[key];
-    return typeof v === "string" && /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(v.trim()) ? v.trim() : fallback;
+
+  const pickHex = (key: string, fallback: string): string => {
+    const v = t?.[key];
+    return isHexColor(v) ? v.trim() : fallback;
   };
+  const pickCss = (key: string, fallback: string): string => {
+    const v = t?.[key];
+    return isCssColor(v) ? v.trim() : fallback;
+  };
+
+  // Base fallback defaults match PC `minimal-white` 1:1 in both light and dark modes.
+  const page = pickHex("page", effectiveDark ? "#0E0F12" : "#FFFFFF");
+  const pageTop = pickHex("page-top", pickHex("page", effectiveDark ? "#111216" : "#FFFFFF"));
+  const pageBottom = pickHex("page-bottom", pickHex("page", effectiveDark ? "#0E0F12" : "#FFFFFF"));
+  const surface = pickHex("surface", effectiveDark ? "#16171C" : "#FFFFFF");
+  const surface2 = pickHex("surface-2", effectiveDark ? "#1E2027" : "#F8F9FA");
+  const surface3 = pickHex("surface-3", effectiveDark ? "#272932" : "#F1F3F5");
+  const ink = pickHex("ink", effectiveDark ? "#F4F4F5" : "#111827");
+  const muted = pickHex("muted", effectiveDark ? "#A1A1AA" : "#52525B");
+  const faint = pickHex("faint", "#71717A");
+  const divider = pickHex("divider", effectiveDark ? "#2A2D37" : "#E5E7EB");
+  const lineSoft = pickCss("line-soft", effectiveDark ? "rgba(244, 244, 245, 0.09)" : "rgba(15, 23, 42, 0.08)");
+  const primary = pickHex("primary", effectiveDark ? "#E4E4E7" : "#18181B");
+  const primaryPressed = pickHex("primary-hover", pickHex("primary", effectiveDark ? "#FFFFFF" : "#27272A"));
+  const onPrimary = pickHex("on-primary", effectiveDark ? "#0E0F12" : "#FFFFFF");
+  const accentText = pickHex("accent-text", effectiveDark ? "#93C5FD" : "#1D4ED8");
+  const accentContainer = pickHex("accent-soft", effectiveDark ? "#1E293B" : "#EFF6FF");
+  const accentBorder = pickCss("line-pink", effectiveDark ? "rgba(96, 165, 250, 0.28)" : "rgba(37, 99, 235, 0.24)");
+  const accentPressed = mixHex(accentContainer, accentText, effectiveDark ? 0.22 : 0.14);
+  const lavender = pickHex("lav", effectiveDark ? "#818CF8" : "#6366F1");
+  const lavenderContainer = pickHex("lav-soft", effectiveDark ? "#1E1B4B" : "#EEF2FF");
+  const onLavender = ink;
+  const mint = pickHex("mint-text", effectiveDark ? "#7DDBC0" : "#15803D");
+  const mintContainer = pickHex("mint-soft", effectiveDark ? "#1B352F" : "#DCFCE7");
+  const idle = pickHex("idle-text", effectiveDark ? "#A1A1AA" : "#52525B");
+  const idleContainer = pickHex("idle-soft", effectiveDark ? "#1E2027" : "#F4F4F5");
+  const bubble = accentContainer;
+  const glass = surface;
+  const shadow = effectiveDark ? "#000000" : ink;
+  const error = pickHex("blush-text", effectiveDark ? "#FFA3AF" : "#B91C1C");
+  const errorContainer = pickHex("blush-soft", effectiveDark ? "#402329" : "#FEE2E2");
+  const errorPressed = mixHex(errorContainer, error, effectiveDark ? 0.22 : 0.14);
+  const errorBorder = mixHex(errorContainer, error, effectiveDark ? 0.34 : 0.28);
+  const sky = pickHex("sky-text", effectiveDark ? "#8AD4F5" : "#0369A1");
+  const skyContainer = pickHex("sky-soft", effectiveDark ? "#1C3240" : "#E0F2FE");
+  const warn = pickHex("warn-text", effectiveDark ? "#FFD089" : "#A16207");
+  const warnContainer = pickHex("warn-soft", effectiveDark ? "#3B2D14" : "#FEF9C3");
+  const dusk = pickHex("lav-text", effectiveDark ? "#A5B4FC" : "#4338CA");
+  const duskContainer = lavenderContainer;
+
+  const segmentedTrack = surface3;
+  const sheetHandle = divider;
+  const scrim = effectiveDark ? "rgba(0, 0, 0, 0.56)" : "rgba(15, 23, 42, 0.36)";
+
+  const termBg = pickHex("tp-term-bg", effectiveDark ? "#0B0C0F" : "#FFFFFF");
+  const termFg = pickHex("tp-term-fg", effectiveDark ? "#F4F4F5" : "#18181B");
+  const termChrome = surface2;
+  const termChromeBorder = divider;
+  const termChromeInk = ensureReadable(toHex6(termFg, effectiveDark ? "#F4F4F5" : "#18181B"), toHex6(termChrome, effectiveDark ? "#1E2027" : "#F8F9FA"));
+  const termChromeMuted = ensureReadable(toHex6(muted, effectiveDark ? "#A1A1AA" : "#52525B"), toHex6(termChrome, effectiveDark ? "#1E2027" : "#F8F9FA"));
+
+  const status: Record<AgentStatus, ColorPair> = {
+    blocked: guardedPair(error, errorContainer, effectiveDark),
+    working: guardedPair(mint, mintContainer, effectiveDark),
+    done: guardedPair(dusk, lavenderContainer, effectiveDark),
+    idle: guardedPair(idle, idleContainer, effectiveDark),
+    unknown: guardedPair(idle, idleContainer, effectiveDark),
+  };
+
+  const spaceSwatches: readonly ColorPair[] = [
+    guardedPair(accentText, accentContainer, effectiveDark),
+    guardedPair(dusk, lavenderContainer, effectiveDark),
+    guardedPair(mint, mintContainer, effectiveDark),
+    guardedPair(error, errorContainer, effectiveDark),
+    guardedPair(idle, idleContainer, effectiveDark),
+  ];
+
+  const synNumber = pickHex("syn-number", effectiveDark ? "#F8C078" : "#A65200");
+  const synProp = pickHex("syn-prop", effectiveDark ? "#7CE0E8" : "#0E6B74");
+  const synPunct = pickHex("syn-punct", effectiveDark ? "#A1A1AA" : "#52525B");
+  const syntax: SyntaxPalette = {
+    comment: pickHex("syn-comment", "#71717A"),
+    keyword: pickHex("syn-keyword", effectiveDark ? "#93C5FD" : "#1D4ED8"),
+    string: pickHex("syn-string", effectiveDark ? "#7EE2B8" : "#157347"),
+    number: synNumber,
+    boolean: synNumber,
+    type: pickHex("syn-type", effectiveDark ? "#A5B4FC" : "#4338CA"),
+    fn: pickHex("syn-fn", effectiveDark ? "#82CFFF" : "#1A5FB4"),
+    prop: synProp,
+    property: synProp,
+    operator: pickHex("syn-operator", effectiveDark ? "#93C5FD" : "#1D4ED8"),
+    tag: pickHex("syn-tag", effectiveDark ? "#FF8FB3" : "#B42352"),
+    attr: pickHex("syn-attr", effectiveDark ? "#A5B4FC" : "#4338CA"),
+    var: pickHex("syn-var", effectiveDark ? "#FFCA80" : "#9A4D00"),
+    punct: synPunct,
+    punctuation: synPunct,
+  };
+
   return {
     dark: effectiveDark,
-    pageTop: pick("page-top", pick("page", base.pageTop)),
-    pageBottom: pick("page-bottom", pick("page", base.pageBottom)),
-    page: pick("page", base.page),
-    surface: pick("surface", base.surface),
-    surface2: pick("surface-2", base.surface2),
-    surface3: pick("surface-3", base.surface3),
-    ink: pick("ink", base.ink),
-    muted: pick("muted", base.muted),
-    faint: pick("faint", base.faint),
-    divider: pick("divider", base.divider),
-    primary: pick("primary", base.primary),
-    primaryPressed: pick("primary-hover", pick("primary", base.primaryPressed)),
-    onPrimary: pick("on-primary", base.onPrimary),
-    accentText: pick("accent-text", base.accentText),
-    accentContainer: pick("accent-soft", base.accentContainer),
-    lavender: pick("lav", base.lavender),
-    lavenderContainer: pick("lav-soft", base.lavenderContainer),
-    onLavender: pick("ink", base.onLavender),
-    bubble: pick("accent-soft", base.bubble),
-    glass: pick("surface", base.glass),
-    shadow: effectiveDark ? "#000000" : pick("ink", base.shadow),
-    error: pick("blush-text", base.error),
-    errorContainer: pick("blush-soft", base.errorContainer),
-    sky: pick("sky-text", base.sky),
-    skyContainer: pick("sky-soft", base.skyContainer),
-    warn: pick("warn-text", base.warn),
-    warnContainer: pick("warn-soft", base.warnContainer),
-    dusk: pick("lav-text", base.dusk),
-    duskContainer: pick("lav-soft", base.duskContainer),
+    pageTop,
+    pageBottom,
+    page,
+    surface,
+    surface2,
+    surface3,
+    ink,
+    muted,
+    faint,
+    divider,
+    lineSoft,
+    primary,
+    primaryPressed,
+    onPrimary,
+    accentText,
+    accentContainer,
+    accentBorder,
+    accentPressed,
+    lavender,
+    lavenderContainer,
+    onLavender,
+    mint,
+    mintContainer,
+    idle,
+    idleContainer,
+    bubble,
+    glass,
+    shadow,
+    error,
+    errorContainer,
+    errorPressed,
+    errorBorder,
+    sky,
+    skyContainer,
+    warn,
+    warnContainer,
+    dusk,
+    duskContainer,
+    segmentedTrack,
+    sheetHandle,
+    scrim,
+    termBg,
+    termFg,
+    termChrome,
+    termChromeBorder,
+    termChromeInk,
+    termChromeMuted,
+    status,
+    spaceSwatches,
+    syntax,
   };
 }
 
-/** Status: always colour + text + tinted background. Light shades darkened for ≥4.5:1. */
-export function statusColors(status: AgentStatus, dark: boolean): { fg: string; bg: string } {
-  const light: Record<AgentStatus, { fg: string; bg: string }> = {
-    blocked: { fg: "#B83A52", bg: "#FFE6E9" },
-    working: { fg: "#177861", bg: "#DDF5EE" },
-    done: { fg: "#6E51D2", bg: "#EEE8FF" },
-    idle: { fg: "#716782", bg: "#F2EFF5" },
-    unknown: { fg: "#716782", bg: "#F2EFF5" },
-  };
-  const night: Record<AgentStatus, { fg: string; bg: string }> = {
-    blocked: { fg: "#FFA3AF", bg: "#45262C" },
-    working: { fg: "#7DDBC0", bg: "#1F3A33" },
-    done: { fg: "#C7B6FF", bg: "#332B4D" },
-    idle: { fg: "#BDB3CC", bg: "#2E2936" },
-    unknown: { fg: "#BDB3CC", bg: "#2E2936" },
-  };
-  return (dark ? night : light)[status];
+let cachedLightBase: Palette | null = null;
+let cachedDarkBase: Palette | null = null;
+function fallbackPalette(dark: boolean): Palette {
+  if (dark) return (cachedDarkBase ??= makePalette(true));
+  return (cachedLightBase ??= makePalette(false));
+}
+
+/** Status: always colour + text + tinted background (WCAG >= 4.5:1 guaranteed by Palette). */
+export function statusColors(status: AgentStatus, theme: boolean | Palette): ColorPair {
+  const pal = typeof theme === "boolean" ? fallbackPalette(theme) : theme;
+  return pal.status[status];
 }
 
 export const statusLabel: Record<AgentStatus, string> = {
@@ -220,27 +346,32 @@ export const statusLabel: Record<AgentStatus, string> = {
   unknown: "未知",
 };
 
-/** The word on an agent's status chip: an error says so, though its status is `blocked`. */
-export function agentStatusLabel(a: { status: AgentStatus; errored?: boolean }): string {
-  return a.errored ? "出错了" : statusLabel[a.status];
+/** Effective status taking active child subagents into account (`blocked` always takes priority). */
+export function effectiveAgentStatus(a: { status: AgentStatus; subagentsWorking?: number }): AgentStatus {
+  if (a.status === "blocked") return "blocked";
+  if (a.status === "working" || (a.subagentsWorking ?? 0) > 0) return "working";
+  return a.status;
 }
 
-/** Space swatches, reusing the status/accent pairs (all fg/bg pairs already ≥4.5:1). */
-export function spaceColors(name: string, dark: boolean, hash: (s: string) => number): { fg: string; bg: string } {
-  const light = [
-    { fg: "#B8336A", bg: "#FFE3EC" },
-    { fg: "#6E51D2", bg: "#EEE8FF" },
-    { fg: "#177861", bg: "#DDF5EE" },
-    { fg: "#B83A52", bg: "#FFE6E9" },
-    { fg: "#716782", bg: "#F2EFF5" },
-  ];
-  const night = [
-    { fg: "#FF9DBD", bg: "#4A2B3A" },
-    { fg: "#C7B6FF", bg: "#332B4D" },
-    { fg: "#7DDBC0", bg: "#1F3A33" },
-    { fg: "#FFA3AF", bg: "#45262C" },
-    { fg: "#BDB3CC", bg: "#2E2936" },
-  ];
-  const set = dark ? night : light;
-  return set[hash(name) % set.length]!;
+/** The word on an agent's status chip: an error says so, then active subagents on an idle/done parent. */
+export function agentStatusLabel(a: { status: AgentStatus; errored?: boolean; subagentsWorking?: number }): string {
+  if (a.errored) return "出错了";
+  if (
+    (a.status === "done" || a.status === "idle" || a.status === "unknown") &&
+    (a.subagentsWorking ?? 0) > 0
+  ) {
+    return "子任务中";
+  }
+  return statusLabel[a.status];
+}
+
+/** Space swatches derived from the active theme Palette (all fg/bg pairs >= 4.5:1). */
+export function spaceColors(
+  name: string,
+  theme: boolean | Palette,
+  hash: (s: string) => number,
+): ColorPair {
+  const pal = typeof theme === "boolean" ? fallbackPalette(theme) : theme;
+  const set = pal.spaceSwatches;
+  return set[Math.abs(hash(name)) % set.length]!;
 }
