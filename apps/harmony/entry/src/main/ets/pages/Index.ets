@@ -107,6 +107,10 @@ struct Index {
     }
   }
 
+  private onRenderProcessExited(): void {
+    this.scheduleWebRecovery();
+  }
+
   private scheduleWebRecovery(): void {
     this.pageReady = false;
     if (this.recoveryTimer >= 0 || this.recoveryAttempts >= 5) {
@@ -245,8 +249,8 @@ struct Index {
             this.pushOpenUrl(url);
           });
         })
-        .onRenderProcessExited((_event) => {
-          this.scheduleWebRecovery();
+        .onRenderExited(() => {
+          this.onRenderProcessExited();
         })
         .onErrorReceive((event) => {
           if (event && event.request && event.request.isMainFrame()) {
