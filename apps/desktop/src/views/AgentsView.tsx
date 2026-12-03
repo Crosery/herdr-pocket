@@ -87,6 +87,7 @@ import {
   buildChoiceSelectKeys,
   findOpenQuestionToolCallWithId,
   isQuestionToolName,
+  shouldMarkAskCallSubmitted,
   summarizeAskQuestionInput,
 } from "../lib/askQuestion";
 import { computeTurnTelemetry, fmtLatencyClean, fmtPctClean } from "../lib/turnTelemetry";
@@ -596,6 +597,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const [choiceLines, setChoiceLines] = useState<string[]>([]);
   const [choiceRefreshNonce, setChoiceRefreshNonce] = useState(0);
   const [dismissedAskCallId, setDismissedAskCallId] = useState<string | null>(null);
+  const [seenLiveMenuCallId, setSeenLiveMenuCallId] = useState<string | null>(null);
+  const [submittedAskCallId, setSubmittedAskCallId] = useState<string | null>(null);
   const [subs, setSubs] = useState<SubSession[]>([]);
   const [subTrail, setSubTrail] = useState<SubSession[]>([]);
   const [activeChildSubs, setActiveChildSubs] = useState<SubSession[]>([]);
@@ -1278,19 +1281,45 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
   useEffect(() => {
     setDismissedAskCallId(null);
+    setSeenLiveMenuCallId(null);
+    setSubmittedAskCallId(null);
   }, [agent.key]);
 
   useEffect(() => {
+    const curCallId = openQuestionCall?.callId ?? null;
     if (!shouldPollAskChoices) {
       setDismissedAskCallId(null);
+      setSeenLiveMenuCallId(null);
+      setSubmittedAskCallId(null);
+      return;
     }
-  }, [shouldPollAskChoices]);
+    if (curCallId) {
+      setSeenLiveMenuCallId((prev) => (prev && prev !== curCallId ? null : prev));
+      setSubmittedAskCallId((prev) => (prev && prev !== curCallId ? null : prev));
+    }
+  }, [openQuestionCall?.callId, shouldPollAskChoices]);
 
   const refreshChoicesSoon = useCallback(() => {
-    setChoiceRefreshNonce((n) => n + 1);
-    window.setTimeout(() => setChoiceRefreshNonce((n) => n + 1), 180);
-    window.setTimeout(() => setChoiceRefreshNonce((n) => n + 1), 560);
+    window.setTimeout(() => setChoiceRefreshNonce((n) => n + 1), 160);
+    window.setTimeout(() => setChoiceRefreshNonce((n) => n + 1), 420);
+    window.setTimeout(() => setChoiceRefreshNonce((n) => n + 1), 860);
   }, []);
+
+  const refreshChoicesNow = useCallback(
+    async (settleMs = 150) => {
+      if (settleMs > 0) {
+        await new Promise((r) => window.setTimeout(r, settleMs));
+      }
+      try {
+        const res = await rpcCall(agent.deviceId, "terminal.read", { agent: agent.key, lines: 50 });
+        setChoiceLines((res.ansi || res.text || "").split("\n"));
+      } catch {
+        // fallback to scheduled poll
+      }
+      refreshChoicesSoon();
+    },
+    [agent.deviceId, agent.key, refreshChoicesSoon],
+  );
 
   useEffect(() => {
     if (!visible || activeMode !== "chat" || activeSub || !shouldPollAskChoices || askDismissed) {
@@ -1327,10 +1356,28 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             agentStatus: agent.status,
             interaction: agent.interaction,
             dismissedCallId: dismissedAskCallId,
+            submittedCallId: submittedAskCallId,
+            seenLiveMenuCallId,
           })
         : null,
-    [activeMode, activeSub, agent.interaction, agent.status, choiceLines, choices, dismissedAskCallId, displayedEvents],
+    [
+      activeMode,
+      activeSub,
+      agent.interaction,
+      agent.status,
+      choiceLines,
+      choices,
+      dismissedAskCallId,
+      displayedEvents,
+      seenLiveMenuCallId,
+      submittedAskCallId,
+    ],
   );
+  useEffect(() => {
+    if (questionDeck?.terminalMenuSynced && questionDeck.callId) {
+      setSeenLiveMenuCallId(questionDeck.callId);
+    }
+  }, [questionDeck?.terminalMenuSynced, questionDeck?.callId]);
   const shellChat = useMemo(() => (isPlainShellChat ? parseTerminalChatTranscript(shellRaw) : null), [isPlainShellChat, shellRaw]);
   const foldedRows = useMemo(() => {
     if (isPlainShellChat) return [];
@@ -3219,8 +3266,22 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 isShell: agent.isShell,
                 confirm: true,
               });
+              const submitted = shouldMarkAskCallSubmitted("select", questionDeck);
+              logAction("ask", "ask.select", {
+                callId: questionDeck.callId ?? null,
+                qIdx: questionDeck.currentQuestionIndex,
+                totalQ: questionDeck.totalQuestions,
+                synced: questionDeck.terminalMenuSynced,
+                multi: questionDeck.multiSelect,
+                isSubmit: Boolean(questionDeck.isSubmitStep),
+                submitted,
+                keysCount: keys.length,
+              });
+              if (submitted) {
+                setSubmittedAskCallId(questionDeck.callId || "__submitted__");
+              }
               await sendKeySequence(keys);
-              refreshChoicesSoon();
+              await refreshChoicesNow(150);
             }}
             onSubmitWriteIn={async (k, customAnswer) => {
               const navKeys = buildChoiceSelectKeys({
@@ -3231,6 +3292,18 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 isShell: agent.isShell,
                 confirm: true,
               });
+              const submitted = shouldMarkAskCallSubmitted("writein", questionDeck);
+              logAction("ask", "ask.writein", {
+                callId: questionDeck.callId ?? null,
+                qIdx: questionDeck.currentQuestionIndex,
+                totalQ: questionDeck.totalQuestions,
+                synced: questionDeck.terminalMenuSynced,
+                submitted,
+                chars: customAnswer.length,
+              });
+              if (submitted) {
+                setSubmittedAskCallId(questionDeck.callId || "__submitted__");
+              }
               await sendKeySequence(navKeys);
               await new Promise((r) => window.setTimeout(r, 120));
               await rpcCall(agent.deviceId, "terminal.input", {
@@ -3239,13 +3312,33 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               }).catch((e) => toast((e as Error).message, true));
               await new Promise((r) => window.setTimeout(r, 70));
               await sendKeys(["enter"]);
-              refreshChoicesSoon();
+              await refreshChoicesNow(150);
             }}
             onSendRawKey={async (rawKey) => {
+              const actionKind =
+                rawKey === "esc" || rawKey === "enter" || rawKey === "left" || rawKey === "right" ? rawKey : null;
+              const submitted = actionKind ? shouldMarkAskCallSubmitted(actionKind, questionDeck) : false;
+              logAction("ask", "ask.raw_key", {
+                callId: questionDeck.callId ?? null,
+                rawKey,
+                qIdx: questionDeck.currentQuestionIndex,
+                totalQ: questionDeck.totalQuestions,
+                synced: questionDeck.terminalMenuSynced,
+                submitted,
+              });
+              if (submitted) {
+                setSubmittedAskCallId(questionDeck.callId || "__submitted__");
+              }
               await sendKeys([rawKey]);
-              refreshChoicesSoon();
+              await refreshChoicesNow(150);
             }}
             onDismiss={() => {
+              logAction("ask", "ask.dismiss", {
+                callId: questionDeck.callId ?? null,
+                qIdx: questionDeck.currentQuestionIndex,
+                totalQ: questionDeck.totalQuestions,
+                synced: questionDeck.terminalMenuSynced,
+              });
               setDismissedAskCallId(questionDeck.callId || "__dismissed__");
               setChoiceLines([]);
             }}

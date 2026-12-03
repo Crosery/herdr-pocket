@@ -1,10 +1,12 @@
 import {
   compareConvEvents,
   formatModelSwitchSummary,
+  isAskQuestionResultOutput,
   isCommandErrorOutput,
   isDismissedCommandOutput,
   isOtherProgram,
   isQuestionToolName,
+  parseAskQuestionInput,
   parseLocalCommandOutputTag,
   parseModelSwitchEvent,
   parseSlashCommandTag,
@@ -1065,7 +1067,21 @@ export function foldConvEvents(events: ConvEvent[], mode: ChatDisplayMode = "sta
         break;
       }
       case "tool_result": {
-        const existing = stepByCallId.get(e.call_id);
+        let existing = stepByCallId.get(e.call_id);
+        // Handle upstream transcript FIFO call_id drift: if an ask_question tool call is still
+        // running and this tool_result carries its A1:/A2: answers under an older call_id,
+        // pair it with the open ask_question step so it stops spinning immediately.
+        if (!existing || !existing.running || !isQuestionToolName(existing.name)) {
+          for (let j = openSteps.length - 1; j >= 0; j -= 1) {
+            const openCandidate = openSteps[j]!;
+            if (!openCandidate.running || !isQuestionToolName(openCandidate.name)) continue;
+            const parsedQ = parseAskQuestionInput(openCandidate.input).questions;
+            if (isAskQuestionResultOutput(e.output, parsedQ)) {
+              existing = openCandidate;
+              break;
+            }
+          }
+        }
         if (existing) {
           existing.result = e;
           existing.running = false;

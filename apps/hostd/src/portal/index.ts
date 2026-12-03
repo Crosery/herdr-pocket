@@ -343,9 +343,11 @@ export class PortalManager {
         if (sessionChanged) {
           this.aiBrowserSessionByPortal.set(portalId, session);
           this.attachBrowserWatchersForPortal(portalId);
+          prevSession?.pauseScreencastIfIdle?.();
           if (session) {
             void session.captureOnce().then((frame) => {
               if (!frame) return;
+              if (this.aiBrowserSessionByPortal.get(portalId) !== session) return;
               const bound = frame.portalId === portalId ? frame : { ...frame, portalId };
               this.emitPortalFrame(existing, bound);
             }).catch(() => {});
@@ -699,6 +701,7 @@ export class PortalManager {
         }
         const deliver = () => {
           if (this.streamWatchers.get(wId) !== w) return;
+          if (this.resolveBrowserSession(portalId) !== sess) return;
           this.sendFrameToWatcher(w, boundFrame, false);
         };
         if (initialSync) setImmediate(deliver);

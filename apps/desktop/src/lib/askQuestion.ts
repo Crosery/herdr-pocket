@@ -1,11 +1,16 @@
 import {
   buildChoiceSelectKeys,
+  isAskQuestionResultOutput,
   isQuestionToolName,
   normalizeChoiceLabel,
   parseAskQuestionInput,
+  shouldMarkAskCallSubmitted,
+  shouldSuppressAskFallback,
   summarizeAskQuestionInput,
+  terminalScreenShowsInteractivePrompt,
   type AgentInteraction,
   type AgentStatus,
+  type AskDeckActionKind,
   type ConvEvent,
   type ParsedQuestionItem,
 } from "@herdr-pocket/protocol";
@@ -13,10 +18,15 @@ import type { ChoiceOption } from "./markdown";
 
 export {
   buildChoiceSelectKeys,
+  isAskQuestionResultOutput,
   isQuestionToolName,
   normalizeChoiceLabel,
   parseAskQuestionInput,
+  shouldMarkAskCallSubmitted,
+  shouldSuppressAskFallback,
   summarizeAskQuestionInput,
+  terminalScreenShowsInteractivePrompt,
+  type AskDeckActionKind,
   type ParsedQuestionItem,
 };
 
@@ -118,7 +128,12 @@ export function findOpenQuestionToolCallWithId(events: ConvEvent[]): OpenQuestio
         open = { callId: ev.call_id || ev.id, questions: parsed.questions };
       }
     } else if (ev.kind === "tool_result") {
-      if (open && ev.call_id && ev.call_id === open.callId) {
+      if (
+        open &&
+        ((ev.call_id && ev.call_id === open.callId) ||
+          (ev.name && isQuestionToolName(ev.name)) ||
+          isAskQuestionResultOutput(ev.output, open.questions))
+      ) {
         open = null;
       }
     } else if (
@@ -151,8 +166,10 @@ export function buildAskQuestionDeck(params: {
   agentStatus?: AgentStatus;
   interaction?: AgentInteraction | null;
   dismissedCallId?: string | null;
+  submittedCallId?: string | null;
+  seenLiveMenuCallId?: string | null;
 }): AskQuestionDeckState | null {
-  const { events, choiceLines, choices, agentStatus, interaction, dismissedCallId } = params;
+  const { events, choiceLines, choices, agentStatus, interaction, dismissedCallId, submittedCallId, seenLiveMenuCallId } = params;
   const openCall = findOpenQuestionToolCallWithId(events);
   const openQuestions = openCall?.questions ?? [];
   const callId = openCall?.callId;
@@ -184,8 +201,21 @@ export function buildAskQuestionDeck(params: {
 
   const interactionPrompt = hasQuestionInteraction ? interaction?.prompt?.trim() || undefined : undefined;
 
-  // If neither live terminal nor hostd interaction provides choices, fall back to the open structured tool call.
+  // If neither live terminal nor hostd interaction provides choices, fall back to the open structured tool call
+  // ONLY when lifecycle & live-screen guards confirm the menu hasn't already been submitted or closed.
   if (effectiveChoices.length === 0) {
+    if (
+      shouldSuppressAskFallback({
+        callId,
+        agentStatus,
+        hasQuestionInteraction,
+        choiceLines,
+        submittedCallId,
+        seenLiveMenuCallId,
+      })
+    ) {
+      return null;
+    }
     const fallbackQ = openQuestions[0];
     if (!fallbackQ || fallbackQ.options.length === 0) return null;
     const entries: DeckChoiceEntry[] = fallbackQ.options.map((opt, idx) => ({
@@ -225,15 +255,34 @@ export function buildAskQuestionDeck(params: {
       const q = openQuestions[i]!;
       let score = 0;
       const qNorm = normMatchText(q.question || q.header || "");
-      if (normPrompt && qNorm && (qNorm.includes(normPrompt.slice(0, 12)) || normPrompt.includes(qNorm.slice(0, 12)))) {
-        score += 4;
+      if (normPrompt && qNorm) {
+        if (qNorm === normPrompt) {
+          score += 20;
+        } else if (
+          Math.min(qNorm.length, normPrompt.length) >= 6 &&
+          (qNorm.includes(normPrompt) || normPrompt.includes(qNorm))
+        ) {
+          score += 12;
+        } else if (qNorm.includes(normPrompt.slice(0, 12)) || normPrompt.includes(qNorm.slice(0, 12))) {
+          score += 4;
+        }
       }
       for (const opt of q.options) {
         const optNorm = normMatchText(opt.title);
         if (!optNorm) continue;
-        const probe = optNorm.slice(0, Math.min(10, optNorm.length));
-        if (firstLabels.some((tl) => tl && (tl.includes(probe) || optNorm.includes(tl.slice(0, Math.min(10, tl.length)))))) {
-          score += 2;
+        if (firstLabels.some((tl) => tl === optNorm)) {
+          score += 8;
+        } else if (
+          firstLabels.some(
+            (tl) => tl && Math.min(tl.length, optNorm.length) >= 4 && (tl.includes(optNorm) || optNorm.includes(tl)),
+          )
+        ) {
+          score += 5;
+        } else {
+          const probe = optNorm.slice(0, Math.min(10, optNorm.length));
+          if (firstLabels.some((tl) => tl && (tl.includes(probe) || optNorm.includes(tl.slice(0, Math.min(10, tl.length)))))) {
+            score += 2;
+          }
         }
       }
       if (score > bestScore) {

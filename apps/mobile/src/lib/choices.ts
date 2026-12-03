@@ -1,13 +1,18 @@
 import {
+  isAskQuestionResultOutput,
   isQuestionToolName,
   normalizeChoiceLabel,
   parseAskQuestionInput,
   parseTerminalChoices,
+  shouldMarkAskCallSubmitted,
+  shouldSuppressAskFallback,
   type Agent,
   type ConvEvent,
   type ParsedQuestionItem,
   type TerminalChoiceOption,
 } from "@herdr-pocket/protocol";
+
+export { shouldMarkAskCallSubmitted };
 
 /**
  * Interactive choice options parsed off the bottom of an agent's terminal screen
@@ -120,7 +125,12 @@ export function findOpenMobileQuestionToolCall(events: readonly ConvEvent[]): Op
         open = { callId: ev.call_id || ev.id, questions: parsed.questions };
       }
     } else if (ev.kind === "tool_result") {
-      if (open && ev.call_id && ev.call_id === open.callId) {
+      if (
+        open &&
+        ((ev.call_id && ev.call_id === open.callId) ||
+          (ev.name && isQuestionToolName(ev.name)) ||
+          isAskQuestionResultOutput(ev.output, open.questions))
+      ) {
         open = null;
       }
     } else if (
@@ -144,8 +154,10 @@ export function buildMobileAskState(params: {
   events: readonly ConvEvent[];
   tailLines: readonly string[];
   liveChoices: readonly Choice[];
+  submittedCallId?: string | null;
+  seenLiveMenuCallId?: string | null;
 }): MobileQuestionState | null {
-  const { agent, events, tailLines, liveChoices } = params;
+  const { agent, events, tailLines, liveChoices, submittedCallId, seenLiveMenuCallId } = params;
   const openCall = findOpenMobileQuestionToolCall(events);
   const openQuestions = openCall?.questions ?? [];
   const callId = openCall?.callId;
@@ -165,6 +177,18 @@ export function buildMobileAskState(params: {
   const interactionPrompt = hasQuestionInteraction ? interaction?.prompt?.trim() || undefined : undefined;
 
   if (effectiveChoices.length === 0) {
+    if (
+      shouldSuppressAskFallback({
+        callId,
+        agentStatus: agent.status,
+        hasQuestionInteraction,
+        choiceLines: tailLines,
+        submittedCallId,
+        seenLiveMenuCallId,
+      })
+    ) {
+      return null;
+    }
     const fallbackQ = openQuestions[0];
     if (!fallbackQ || fallbackQ.options.length === 0) return null;
     const entries: MobileQuestionEntry[] = fallbackQ.options.map((opt, idx) => ({
@@ -202,15 +226,34 @@ export function buildMobileAskState(params: {
       const q = openQuestions[i]!;
       let score = 0;
       const qNorm = normMatchText(q.question || q.header || "");
-      if (normPrompt && qNorm && (qNorm.includes(normPrompt.slice(0, 12)) || normPrompt.includes(qNorm.slice(0, 12)))) {
-        score += 4;
+      if (normPrompt && qNorm) {
+        if (qNorm === normPrompt) {
+          score += 20;
+        } else if (
+          Math.min(qNorm.length, normPrompt.length) >= 6 &&
+          (qNorm.includes(normPrompt) || normPrompt.includes(qNorm))
+        ) {
+          score += 12;
+        } else if (qNorm.includes(normPrompt.slice(0, 12)) || normPrompt.includes(qNorm.slice(0, 12))) {
+          score += 4;
+        }
       }
       for (const opt of q.options) {
         const optNorm = normMatchText(opt.title);
         if (!optNorm) continue;
-        const probe = optNorm.slice(0, Math.min(10, optNorm.length));
-        if (firstLabels.some((tl) => tl && (tl.includes(probe) || optNorm.includes(tl.slice(0, Math.min(10, tl.length)))))) {
-          score += 2;
+        if (firstLabels.some((tl) => tl === optNorm)) {
+          score += 8;
+        } else if (
+          firstLabels.some(
+            (tl) => tl && Math.min(tl.length, optNorm.length) >= 4 && (tl.includes(optNorm) || optNorm.includes(tl)),
+          )
+        ) {
+          score += 5;
+        } else {
+          const probe = optNorm.slice(0, Math.min(10, optNorm.length));
+          if (firstLabels.some((tl) => tl && (tl.includes(probe) || optNorm.includes(tl.slice(0, Math.min(10, tl.length)))))) {
+            score += 2;
+          }
         }
       }
       if (score > bestScore) {

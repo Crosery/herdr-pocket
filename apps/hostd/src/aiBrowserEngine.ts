@@ -109,6 +109,7 @@ interface ManagedSpace {
   revision: number;
   lastPreviewDataUrl?: string;
   lastPreviewAt?: number;
+  lastViewport?: { width: number; height: number; dpr?: number };
   pendingViewport?: { width: number; height: number; dpr?: number };
   portalId?: string;
   cursor?: BrowserCursorOverlay;
@@ -162,6 +163,18 @@ const STRICT_READ_ONLY_OPS = new Set<RpcMethods["browser.act"]["params"]["op"]>(
   "screenshot",
   "verify",
   "popout",
+]);
+
+/**
+ * Auxiliary/passive ops that execute on a targeted page (under its write lock)
+ * without silently stealing `sp.activePage` away from the user's current tab or
+ * a newly opened `target="_blank"` popup.
+ */
+const PASSIVE_PAGE_OPS = new Set<RpcMethods["browser.act"]["params"]["op"]>([
+  "cdp",
+  "eval",
+  "fetch",
+  "import_cookies",
 ]);
 
 function isReadOnlyBrowserAct(params: RpcMethods["browser.act"]["params"]): boolean {
@@ -659,6 +672,7 @@ export class AiBrowserEngine {
   private recentPopupsBySpace = new Map<string, Array<{ label: string; targetId: string; url: string }>>();
   private pageWriteLocks = new Map<string, Promise<void>>();
   private creatingByKey = new Map<string, Promise<ManagedSpace>>();
+  private attachingPopupTargets = new Set<string>();
   private unsubPopup: () => void;
   private unsubDestroyed: () => void;
 
@@ -1047,6 +1061,29 @@ export class AiBrowserEngine {
     return null;
   }
 
+  private async applySpaceViewportToSession(
+    sp: ManagedSpace,
+    sess: CdpSession | null | undefined,
+    openerSess?: CdpSession | null,
+  ): Promise<void> {
+    if (!sess || sess.closed) return;
+    let vp = sp.lastViewport ?? sp.pendingViewport;
+    if (!vp && openerSess && !openerSess.closed && openerSess.viewportW > 0 && openerSess.viewportH > 0) {
+      vp = { width: openerSess.viewportW, height: openerSess.viewportH, dpr: 1 };
+    }
+    if (!vp || !Number.isFinite(vp.width) || !Number.isFinite(vp.height) || vp.width <= 0 || vp.height <= 0) {
+      return;
+    }
+    if (sess.viewportW === vp.width && sess.viewportH === vp.height) return;
+    if (typeof sess.setViewport === "function") {
+      await sess.setViewport(vp.width, vp.height, vp.dpr ?? 1).catch(() => {});
+    } else if (typeof sess.dispatchInput === "function") {
+      await sess
+        .dispatchInput({ type: "viewport", width: vp.width, height: vp.height, dpr: vp.dpr ?? 1 })
+        .catch(() => {});
+    }
+  }
+
   private async handlePopupTarget(info: PopupTargetInfo): Promise<void> {
     let ownerSpace: ManagedSpace | undefined;
     for (const sp of this.spaces.values()) {
@@ -1061,11 +1098,21 @@ export class AiBrowserEngine {
     }
     if (!ownerSpace) return;
     if (ownerSpace.pages.some((p) => p.targetId === info.targetId)) return;
+    if (this.attachingPopupTargets.has(info.targetId)) return;
+    this.attachingPopupTargets.add(info.targetId);
+
+    const openerPg =
+      (info.openerId ? ownerSpace.pages.find((p) => p.targetId === info.openerId) : undefined) ??
+      ownerSpace.pages.find((p) => p.label === ownerSpace!.activePage) ??
+      ownerSpace.pages[0];
+    const openerSess = openerPg ? this.pool.get(openerPg.portalKey) ?? null : null;
 
     const label = `p${ownerSpace.nextPageNum++}`;
     const portalKey = `ai-${ownerSpace.id}-${label}`;
     try {
       const sess = await this.pool.attachExistingTarget(portalKey, info.targetId, info.url, ownerSpace.browserContextId);
+      if (ownerSpace.pages.some((p) => p.targetId === info.targetId)) return;
+      await this.applySpaceViewportToSession(ownerSpace, sess, openerSess);
       const pgUrl = sess.url || info.url || "about:blank";
       const pg: ManagedPage = {
         label,
@@ -1089,18 +1136,20 @@ export class AiBrowserEngine {
       ownerSpace.updatedAt = Date.now();
 
       const popupMeta = { label, targetId: info.targetId, url: pg.url };
-      const list = this.recentPopupsBySpace.get(ownerSpace.id) ?? [];
-      list.push(popupMeta);
-      this.recentPopupsBySpace.set(ownerSpace.id, list);
-
       const waiters = this.popupWaiters.get(ownerSpace.id);
       if (waiters?.length) {
         this.popupWaiters.delete(ownerSpace.id);
         for (const w of waiters) w.resolve(popupMeta);
+      } else {
+        const list = this.recentPopupsBySpace.get(ownerSpace.id) ?? [];
+        list.push(popupMeta);
+        this.recentPopupsBySpace.set(ownerSpace.id, list);
       }
       this.emitSpaceChanged(ownerSpace);
     } catch {
       // popup closed before attach
+    } finally {
+      this.attachingPopupTargets.delete(info.targetId);
     }
   }
 
@@ -1228,6 +1277,13 @@ export class AiBrowserEngine {
       return { url: sess.url, title: sess.title };
     }
     if (input.type === "viewport" && sp) {
+      if (Number.isFinite(input.width) && Number.isFinite(input.height) && input.width > 0 && input.height > 0) {
+        sp.lastViewport = {
+          width: input.width,
+          height: input.height,
+          ...(typeof input.dpr === "number" && Number.isFinite(input.dpr) ? { dpr: input.dpr } : {}),
+        };
+      }
       sp.pendingViewport = undefined;
     }
     // High-frequency pointer/wheel/viewport events skip redundant space broadcasts; active clicks/keys
@@ -2029,6 +2085,7 @@ export class AiBrowserEngine {
             targetUrl,
             isUserActor ? "user" : "agent",
           );
+          await this.applySpaceViewportToSession(sp, sess);
           sp.revision += 1;
           sp.updatedAt = Date.now();
           this.captureThumbnailAsync(sp, sess);
@@ -2055,7 +2112,10 @@ export class AiBrowserEngine {
           sp.revision += 1;
           sp.updatedAt = Date.now();
           const sess = this.pool.get(hit.portalKey);
-          if (sess) this.captureThumbnailAsync(sp, sess);
+          if (sess) {
+            await this.applySpaceViewportToSession(sp, sess);
+            this.captureThumbnailAsync(sp, sess);
+          }
           this.emitSpaceChanged(sp);
           return {
             ok: true,
@@ -2940,7 +3000,9 @@ export class AiBrowserEngine {
       const freezeErr = this.checkTakeoverFreeze(sp, curPg.label, params.actor, curPg, curSess);
       if (freezeErr) return freezeErr;
 
-      sp.activePage = curPg.label;
+      if (!PASSIVE_PAGE_OPS.has(op)) {
+        sp.activePage = curPg.label;
+      }
       return runPageOp(curPg, curSess);
     });
   }

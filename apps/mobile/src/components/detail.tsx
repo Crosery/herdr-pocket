@@ -62,6 +62,7 @@ import {
   buildMobileAskState,
   findOpenMobileQuestionToolCall,
   parseChoices,
+  shouldMarkAskCallSubmitted,
   type Choice,
   type MobileQuestionEntry,
 } from "../lib/choices";
@@ -705,14 +706,40 @@ function WaitingCard({
   const c = statusColors("blocked", p);
   const [writeInEntry, setWriteInEntry] = useState<MobileQuestionEntry | null>(null);
   const [writeInText, setWriteInText] = useState("");
+  const [seenLiveMenuCallId, setSeenLiveMenuCallId] = useState<string | null>(null);
+  const [submittedCallId, setSubmittedCallId] = useState<string | null>(null);
   const writeInInputRef = useRef<ComponentRef<typeof RNTextInput>>(null);
 
   // Read even beside the terminal: the options decide which keys the buttons press.
   const { tail, allLines, choices } = useScreenTail(agent, !agent.errored);
   const askState = useMemo(
-    () => (agent.errored ? null : buildMobileAskState({ agent, events, tailLines: allLines, liveChoices: choices })),
-    [agent, allLines, choices, events],
+    () =>
+      agent.errored
+        ? null
+        : buildMobileAskState({
+            agent,
+            events,
+            tailLines: allLines,
+            liveChoices: choices,
+            submittedCallId,
+            seenLiveMenuCallId,
+          }),
+    [agent, allLines, choices, events, seenLiveMenuCallId, submittedCallId],
   );
+
+  useEffect(() => {
+    setSeenLiveMenuCallId(null);
+    setSubmittedCallId(null);
+  }, [agent.key]);
+
+  useEffect(() => {
+    const curCallId = askState?.callId ?? null;
+    if (curCallId) {
+      setSeenLiveMenuCallId((prev) => (prev && prev !== curCallId ? null : prev));
+      setSubmittedCallId((prev) => (prev && prev !== curCallId ? null : prev));
+      if (choices.length > 0) setSeenLiveMenuCallId(curCallId);
+    }
+  }, [askState?.callId, choices.length]);
 
   useEffect(() => {
     setWriteInEntry(null);
@@ -762,6 +789,12 @@ function WaitingCard({
     );
   }
 
+  // When the agent is actively working (not blocked / no hostd question) and askState suppressed
+  // the fallback (post-submit or live menu closed), hide WaitingCard cleanly instead of showing y/n fallback.
+  if (!askState && agent.status !== "blocked" && agent.interaction?.kind !== "question") {
+    return null;
+  }
+
   const entries = askState?.entries ?? [];
   const isMulti = Boolean(askState?.multiSelect);
   const isSubmitStep = Boolean(askState?.isSubmitStep);
@@ -771,9 +804,17 @@ function WaitingCard({
     (agent.interaction?.kind === "question" ? agent.interaction.prompt?.trim() : undefined) ||
     agent.statusNote?.trim();
 
+  const markIfSubmitted = (action: "select" | "writein" | "enter" | "esc" | "left" | "right") => {
+    if (!askState) return;
+    if (shouldMarkAskCallSubmitted(action, askState)) {
+      setSubmittedCallId(askState.callId || "__submitted__");
+    }
+  };
+
   const submitCustom = async () => {
     const clean = writeInText.trim();
     if (!writeInEntry || !clean || busy || !onSubmitWriteIn) return;
+    markIfSubmitted("writein");
     const ok = await onSubmitWriteIn(writeInEntry, clean, entries);
     if (ok !== false) {
       setWriteInEntry(null);
@@ -795,6 +836,7 @@ function WaitingCard({
             setWriteInEntry(o);
             return;
           }
+          markIfSubmitted("select");
           if (onPickChoice) onPickChoice(o, entries, isMulti);
           else onKey(o.key);
         }}
@@ -882,7 +924,12 @@ function WaitingCard({
     <Pressable
       key={key}
       disabled={busy}
-      onPress={() => onKey(key)}
+      onPress={() => {
+        if (key === "esc" || key === "enter" || key === "left" || key === "right") {
+          markIfSubmitted(key);
+        }
+        onKey(key);
+      }}
       accessibilityRole="button"
       accessibilityLabel={a11y}
       style={({ pressed }) => ({

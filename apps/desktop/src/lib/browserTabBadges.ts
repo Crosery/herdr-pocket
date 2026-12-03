@@ -283,3 +283,110 @@ export function countBrowserTopbarSummary(
 
   return { totalSpaces, totalPages, running, handoff };
 }
+
+export interface NormalizedBrowserPage {
+  label: string;
+  title: string;
+  url: string;
+  active: boolean;
+}
+
+/**
+ * Resolves the authoritative page list and active page for an AI Browser pane.
+ *
+ * Live `portalPages` / `portalActiveLabel` pushed synchronously over the portal
+ * stream MUST take precedence over stale polled `space.pages` (`browser.status`),
+ * so clicking a `target="_blank"` popup never leaves desktop effects targeting
+ * the previous opener tab (`p1`) while `portalItem.url` already switched to `p2`.
+ */
+export function resolveActiveBrowserPages(input: {
+  portalPages?: ReadonlyArray<BrowserTabBadgeInput> | null;
+  portalActiveLabel?: string | null;
+  spacePages?: ReadonlyArray<BrowserTabBadgeInput> | null;
+  cachedPages?: ReadonlyArray<BrowserTabBadgeInput> | null;
+}): {
+  pages: NormalizedBrowserPage[];
+  activePage: NormalizedBrowserPage | null;
+} {
+  const cleanLiveLabel =
+    typeof input.portalActiveLabel === "string" && input.portalActiveLabel.trim()
+      ? input.portalActiveLabel.trim()
+      : null;
+
+  const normalize = (list: ReadonlyArray<BrowserTabBadgeInput>): NormalizedBrowserPage[] =>
+    list.map((p, idx) => ({
+      label: typeof p.label === "string" && p.label.trim() ? p.label.trim() : `p${idx + 1}`,
+      title: typeof p.title === "string" ? p.title : "",
+      url: typeof p.url === "string" ? p.url : "",
+      active: Boolean(p.active),
+    }));
+
+  let base: NormalizedBrowserPage[] = [];
+  if (Array.isArray(input.portalPages) && input.portalPages.length > 0) {
+    base = normalize(input.portalPages);
+  } else if (Array.isArray(input.spacePages) && input.spacePages.length > 0) {
+    base = normalize(input.spacePages);
+  } else if (Array.isArray(input.cachedPages) && input.cachedPages.length > 0) {
+    base = normalize(input.cachedPages);
+  }
+
+  if (base.length === 0) {
+    return { pages: [], activePage: null };
+  }
+
+  if (cleanLiveLabel && base.some((p) => p.label === cleanLiveLabel)) {
+    base = base.map((p) => ({ ...p, active: p.label === cleanLiveLabel }));
+  }
+
+  const activePage = base.find((p) => p.active) ?? base[0] ?? null;
+  return { pages: base, activePage };
+}
+
+/**
+ * Decides whether the desktop pane should dispatch a per-site `prefers-color-scheme`
+ * override (`Emulation.setEmulatedMedia` + guest script).
+ *
+ * Skips default no-op `"match"` unless reverting a previously applied explicit
+ * `"light"` / `"dark"` override, and deduplicates identical `(page, url, scheme, navSeq)`
+ * dispatches to eliminate `browser.act` storms during navigation/popup bursts.
+ */
+export function shouldDispatchSiteColorSchemeSync(input: {
+  scheme: "match" | "light" | "dark";
+  pageLabel: string;
+  url: string;
+  navSeq: number;
+  hadOverride: boolean;
+  lastDispatchedKey: string;
+}): {
+  shouldDispatch: boolean;
+  nextHadOverride: boolean;
+  nextDispatchedKey: string;
+} {
+  const key = `${input.pageLabel}\0${input.url}\0${input.scheme}\0${input.navSeq}`;
+  if (input.scheme === "match") {
+    if (!input.hadOverride) {
+      return {
+        shouldDispatch: false,
+        nextHadOverride: false,
+        nextDispatchedKey: input.lastDispatchedKey,
+      };
+    }
+    return {
+      shouldDispatch: true,
+      nextHadOverride: false,
+      nextDispatchedKey: key,
+    };
+  }
+  if (input.lastDispatchedKey === key && input.hadOverride) {
+    return {
+      shouldDispatch: false,
+      nextHadOverride: true,
+      nextDispatchedKey: key,
+    };
+  }
+  return {
+    shouldDispatch: true,
+    nextHadOverride: true,
+    nextDispatchedKey: key,
+  };
+}

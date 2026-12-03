@@ -876,6 +876,7 @@ export class CdpSession {
   private readonly isSoftwareRenderer: boolean;
   private managedExternally = false;
   private externalResizeHandler: ((width: number, height: number, dpr: number) => Promise<void>) | null = null;
+  private windowBoundsHandler: ((width: number, height: number) => Promise<void>) | null = null;
   private ws: WebSocket | null = null;
   private nextId = 1;
   private pending = new Map<number, CdpPending>();
@@ -944,6 +945,17 @@ export class CdpSession {
         this.scheduleScreencastStop();
       }
     };
+  }
+
+  /** Immediately stops screencast when no active frame listeners remain (e.g. on tab switch). */
+  pauseScreencastIfIdle(): void {
+    if (this.screencastStopTimer) {
+      clearTimeout(this.screencastStopTimer);
+      this.screencastStopTimer = null;
+    }
+    if (this.listeners.size > 0 || this.closed || !this.screencastActive) return;
+    this.screencastActive = false;
+    void this.cdp("Page.stopScreencast", {}).catch(() => {});
   }
 
   private scheduleScreencastStop(): void {
@@ -1246,10 +1258,12 @@ export class CdpSession {
       skipInitialNavigate?: boolean;
       skipDeviceMetricsOverride?: boolean;
       externalResize?: (width: number, height: number, dpr: number) => Promise<void>;
+      windowBoundsResize?: (width: number, height: number) => Promise<void>;
     },
   ): Promise<void> {
     this.managedExternally = Boolean(opts?.skipDeviceMetricsOverride);
     this.externalResizeHandler = opts?.externalResize ?? null;
+    this.windowBoundsHandler = opts?.windowBoundsResize ?? null;
     const ws = new WebSocket(pageWsUrl);
     this.ws = ws;
     await new Promise<void>((resolve, reject) => {
@@ -1477,7 +1491,9 @@ export class CdpSession {
       await loadWait;
     }
     await this.refreshNavState();
-    await this.captureOnce(true);
+    if (!opts?.skipInitialNavigate) {
+      await this.captureOnce(true);
+    }
   }
 
   async rawCdp(method: string, params: Record<string, unknown> = {}, timeoutMs = 15_000): Promise<any> {
@@ -2001,16 +2017,22 @@ export class CdpSession {
     this.viewportH = nextH;
     this.viewportDpr = nextDpr;
     this.screencastMaxW = Math.min(2560, Math.max(640, Math.round(nextW * nextDpr)));
-    if (this.managedExternally && this.externalResizeHandler) {
-      await this.externalResizeHandler(nextW, nextH, nextDpr).catch(() => {});
-    } else {
-      await this.cdp("Emulation.setDeviceMetricsOverride", {
-        width: nextW,
-        height: nextH,
-        deviceScaleFactor: nextDpr,
-        mobile: false,
-      }).catch(() => {});
-    }
+    await this.enqueueCapture(async () => {
+      if (this.closed || !this.ws) return;
+      if (this.managedExternally && this.externalResizeHandler) {
+        await this.externalResizeHandler(nextW, nextH, nextDpr).catch(() => {});
+      } else {
+        if (this.windowBoundsHandler) {
+          await this.windowBoundsHandler(nextW, nextH).catch(() => {});
+        }
+        await this.cdp("Emulation.setDeviceMetricsOverride", {
+          width: nextW,
+          height: nextH,
+          deviceScaleFactor: nextDpr,
+          mobile: false,
+        }).catch(() => {});
+      }
+    });
     if (this.screencastActive) {
       await this.cdp("Page.stopScreencast", {}).catch(() => {});
       await this.startScreencastNow();
@@ -2694,6 +2716,18 @@ export class CdpBrowserPool {
     await this.browserCdpRaw("Target.disposeBrowserContext", { browserContextId }).catch(() => {});
   }
 
+  private async syncTargetWindowBounds(targetId: string, width: number, height: number): Promise<void> {
+    if (!this.browserWs || this.browserWs.readyState !== WebSocket.OPEN) return;
+    const win = (await this.browserCdpRaw("Browser.getWindowForTarget", { targetId }).catch(() => null)) as
+      | { windowId?: number }
+      | null;
+    if (typeof win?.windowId !== "number") return;
+    await this.browserCdpRaw("Browser.setWindowBounds", {
+      windowId: win.windowId,
+      bounds: { width, height, windowState: "normal" },
+    }).catch(() => {});
+  }
+
   async attachExistingTarget(
     portalId: string,
     targetId: string,
@@ -2717,6 +2751,9 @@ export class CdpBrowserPool {
       skipInitialNavigate: true,
       skipDeviceMetricsOverride: opts?.skipDeviceMetricsOverride,
       externalResize: opts?.externalResize,
+      ...(!opts?.skipDeviceMetricsOverride
+        ? { windowBoundsResize: (w, h) => this.syncTargetWindowBounds(targetId, w, h) }
+        : {}),
     });
     this.sessions.set(portalId, session);
     this.sessionsByTargetId.set(targetId, session);
@@ -2884,7 +2921,9 @@ export class CdpBrowserPool {
     const session = new CdpSession(portalId, targetId, url, opts?.browserContextId, isSoftware);
     try {
       const pageWsUrl = await this.resolvePageWsUrl(targetId);
-      await session.connect(pageWsUrl);
+      await session.connect(pageWsUrl, {
+        windowBoundsResize: (w, h) => this.syncTargetWindowBounds(targetId, w, h),
+      });
       this.sessions.set(portalId, session);
       this.sessionsByTargetId.set(targetId, session);
       return { url: session.url, title: session.title, targetId };

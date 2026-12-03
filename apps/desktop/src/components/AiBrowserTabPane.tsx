@@ -107,7 +107,11 @@ import {
   trackBrowserToolAction,
 } from "../lib/browserDiagTelemetry";
 import { registerNativeBrowserSurface } from "../lib/aiBrowserPip";
-import { readPortalAiBrowserPages } from "../lib/browserTabBadges";
+import {
+  readPortalAiBrowserPages,
+  resolveActiveBrowserPages,
+  shouldDispatchSiteColorSchemeSync,
+} from "../lib/browserTabBadges";
 import { createUserBrowserSpace } from "../lib/browserSpaces";
 import {
   detectUnsupportedHtml5PlayerText,
@@ -915,18 +919,20 @@ export function AiBrowserTabPane({
   const hasLiveSessionRef = useRef(hasLiveSession);
   hasLiveSessionRef.current = hasLiveSession;
 
+  const hasSpacePages = Boolean(space?.pages.length);
+
   // Subscribe live CDP frames — skipped when local native CEF 158 SHM surface is presenting directly.
   // Local loopback allows full QHD/Retina width (>= 1920) at 45fps; remote P2P uses 24fps; remote relay caps at 10fps.
   useEffect(() => {
     if (cefTab) return;
-    if (!portalItem && !space?.pages.length) return;
+    if (!portalItem && !hasSpacePages) return;
     const opts = isLocalHost
       ? { fps: 45, maxWidth: 2560, quality: 82, showCursor: true }
       : isDirectLink
         ? { fps: 24, maxWidth: 1920, quality: 72, showCursor: true }
         : { fps: 10, maxWidth: 1280, quality: 58, showCursor: true };
     return subscribePortalFrames(hostId, resolvedPortalId, opts);
-  }, [cefTab, hostId, isDirectLink, isLocalHost, portalItem?.id, resolvedPortalId, space?.pages.length]);
+  }, [cefTab, hasSpacePages, hostId, isDirectLink, isLocalHost, portalItem?.id, resolvedPortalId]);
 
   const syncViewportToHost = useCallback(
     (vp: { width: number; height: number; dpr: number }) => {
@@ -964,7 +970,7 @@ export function AiBrowserTabPane({
     [hostId, isDirectLink, isLocalHost, resolvedPortalId],
   );
 
-  // Sync stage viewport when a space becomes live or ownership transitions (takeover/handoff).
+  // Sync stage viewport when a space becomes live, active page switches, or ownership transitions.
   useEffect(() => {
     if (!hasLiveSession || !lastViewportRef.current) return;
     const vp = lastViewportRef.current;
@@ -977,31 +983,22 @@ export function AiBrowserTabPane({
       },
       4_000,
     ).catch(() => {});
-  }, [hasLiveSession, hostId, portalItem?.aiBrowserOwnership, portalItem?.id, resolvedPortalId, space?.ownership]);
+  }, [hasLiveSession, hostId, livePageLabel, portalItem?.aiBrowserOwnership, portalItem?.id, resolvedPortalId, space?.ownership]);
 
   const cachedHubSpace = browserHubCacheStore.use(
     (s) => (s.spacesByHost[hostId] ?? []).find((sp) => sp.id === spaceId) ?? null,
   );
   const portalPages = useMemo(() => readPortalAiBrowserPages(portalItem), [portalItem]);
-  const pages = useMemo(() => {
-    if (space?.pages.length) return space.pages;
-    if (portalPages.length) {
-      return portalPages.map((p, idx) => ({
-        label: p.label || `p${idx + 1}`,
-        title: p.title || "",
-        url: p.url || "",
-        active: Boolean(p.active),
-      }));
-    }
-    if (cachedHubSpace?.pages.length) return cachedHubSpace.pages;
-    return [];
-  }, [cachedHubSpace?.pages, portalPages, space?.pages]);
-
-  // Sync address bar with live URL
-  const activePage = useMemo(() => {
-    if (!pages.length) return null;
-    return pages.find((p) => p.active) ?? pages[0] ?? null;
-  }, [pages]);
+  const { pages, activePage } = useMemo(
+    () =>
+      resolveActiveBrowserPages({
+        portalPages,
+        portalActiveLabel: portalItem?.aiBrowserPageLabel,
+        spacePages: space?.pages,
+        cachedPages: cachedHubSpace?.pages,
+      }),
+    [cachedHubSpace?.pages, portalItem?.aiBrowserPageLabel, portalPages, space?.pages],
+  );
   const activePageLabelRef = useRef<string | undefined>(undefined);
   activePageLabelRef.current = activePage?.label;
 
@@ -1926,9 +1923,24 @@ export function AiBrowserTabPane({
     [evalActiveGuest],
   );
 
-  // Apply per-site prefers-color-scheme override over CDP and CEF on origin/URL/reload/scheme changes.
+  // Apply per-site prefers-color-scheme override over CDP and CEF only when explicitly configured
+  // (or reverting back to "match"), deduplicated per (page, url, scheme, navSeq).
+  const hadSiteColorOverrideRef = useRef(false);
+  const lastSiteColorSyncKeyRef = useRef("");
   useEffect(() => {
     if (!currentOrigin || !hasLiveSession) return;
+    const targetPage = activePage?.label ?? "p1";
+    const decision = shouldDispatchSiteColorSchemeSync({
+      scheme: activeSiteColorScheme,
+      pageLabel: targetPage,
+      url: currentUrl,
+      navSeq,
+      hadOverride: hadSiteColorOverrideRef.current,
+      lastDispatchedKey: lastSiteColorSyncKeyRef.current,
+    });
+    hadSiteColorOverrideRef.current = decision.nextHadOverride;
+    lastSiteColorSyncKeyRef.current = decision.nextDispatchedKey;
+    if (!decision.shouldDispatch) return;
     const features =
       activeSiteColorScheme === "match"
         ? []
@@ -1941,7 +1953,7 @@ export function AiBrowserTabPane({
           spaceId,
           actor: "user",
           op: "cdp",
-          page: activePage?.label ?? "p1",
+          page: targetPage,
           cdpMethod: "Emulation.setEmulatedMedia",
           cdpParams: { features },
         },

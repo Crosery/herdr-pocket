@@ -1927,11 +1927,18 @@ export {
 
 export {
   buildChoiceSelectKeys,
+  isAskQuestionResultOutput,
   isQuestionToolName,
   normalizeChoiceLabel,
   parseAskQuestionInput,
   parseTerminalChoices,
+  shouldMarkAskCallSubmitted,
+  shouldSuppressAskFallback,
   summarizeAskQuestionInput,
+  terminalScreenShowsInteractivePrompt,
+  type AskDeckActionKind,
+  type AskFallbackGuardParams,
+  type AskSubmissionDeckLike,
   type ParsedAskQuestionPayload,
   type ParsedQuestionItem,
   type ParsedQuestionOption,

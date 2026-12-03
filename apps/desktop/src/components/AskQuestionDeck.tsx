@@ -122,7 +122,12 @@ export function AskQuestionDeck({
         </div>
       ) : null}
 
-      <div className="ask-deck-options" role="listbox" aria-multiselectable={deck.multiSelect || undefined} aria-label="可选项">
+      <div
+        className={`ask-deck-options${deck.entries.some((e) => e.title.length + (e.description?.length ?? 0) >= 24) ? " is-stacked" : ""}`}
+        role="listbox"
+        aria-multiselectable={deck.multiSelect || undefined}
+        aria-label="可选项"
+      >
         {deck.entries.map((entry) => {
           const isEditingWriteIn = writeInEntry?.key === entry.key;
           const isBusy = busyKey === entry.key;

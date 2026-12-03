@@ -2626,6 +2626,8 @@
 .chat-q-rec {
   color: var(--accent-text);
   font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* Centered interactive AskQuestionDeck docked cleanly inside .t3-composer-shell */
@@ -2721,6 +2723,10 @@
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
   gap: 6px;
+}
+
+.ask-deck-options.is-stacked {
+  grid-template-columns: 1fr;
 }
 
 .ask-deck-opt {

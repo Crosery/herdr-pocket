@@ -365,7 +365,7 @@ export function parseTerminalChoices(lines: readonly string[], lookback = 36): T
         items.push({ key: String(items.length + 1), label, selected: true });
         continue;
       }
-      const indentMatch = /^(\s+)(\S.+?)\s*$/.exec(line);
+      const indentMatch = /^(\s+)(\S.*?)\s*$/.exec(line);
       if (indentMatch && (pointerIndent === null || indentMatch[1]!.length <= pointerIndent + 4)) {
         const label = indentMatch[2]!.replace(CLEAN_TRAILING_HINT_RE, "").trim();
         if (label) items.push({ key: String(items.length + 1), label, selected: false });
@@ -435,4 +435,203 @@ export function buildChoiceSelectKeys(params: {
   }
 
   return confirm ? [targetKey, "enter"] : [targetKey];
+}
+
+// ---------------------------------------------------------------------------
+// Ask-question lifecycle guards (drifted tool_result detection + anti-zombie fallback)
+// ---------------------------------------------------------------------------
+
+export type AskDeckActionKind = "select" | "writein" | "enter" | "esc" | "left" | "right";
+
+export interface AskSubmissionDeckLike {
+  currentQuestionIndex: number;
+  totalQuestions: number;
+  multiSelect: boolean;
+  isSubmitStep?: boolean;
+}
+
+export interface AskFallbackGuardParams {
+  callId?: string;
+  agentStatus?: string;
+  hasQuestionInteraction: boolean;
+  choiceLines: readonly string[];
+  submittedCallId?: string | null;
+  seenLiveMenuCallId?: string | null;
+}
+
+const NON_ASK_TOOL_OUTPUT_RE =
+  /(?:^|\n)\s*(?:Command exited with code\s+-?\d+|Command output:|Showing lines\s+\d+|Showing binary file\b|Made \d+ replacement|Created file\.|No matches found)/i;
+const TRANSCRIPT_TS_LINE_RE = /^(?:Created At|Completed At):\s+\S+/i;
+const ASK_ANSWER_LINE_RE = /^A(\d+):\s*(.+)$/;
+const ASK_EXPLICIT_RESULT_RE =
+  /^(?:User has answered your questions:|User answered\b|User cancelled\b|User declined\b|Cancelled by user\b|Question cancelled\b|Ask cancelled\b)/i;
+
+const ACTIVE_SPINNER_LINE_RE = /^\s*[⣾⣽⣻⢿⡿⣟⣯⣷⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✢✶✳✻✽]\s+\S/;
+const INTERACTIVE_PROMPT_CHROME_RE =
+  /\b(?:enter to (?:select|submit|confirm)|space to toggle|use arrow(?: keys)?|press (?:a )?number to choose|type your(?: own)? answer|submit answers?|question\s+\d+\s*(?:of|\/)\s*\d+|do you want to (?:proceed|continue|run|edit|allow)|allow (?:once|always|execution|this tool|this command)|permission required)\b|↑\/↓|←\/→|\[\s*y\s*\/\s*n\s*\]|\(\s*y\s*\/\s*n\s*\)|按数字选择|输入.{0,8}回答|确认提交/i;
+
+function normAskMatch(s: string): string {
+  return s.toLowerCase().replace(/[\s「」『』"'`()（）【】[\]—–\-:：,，.。?？!！]/g, "");
+}
+
+function answerMatchesOptions(answerText: string, options: readonly ParsedQuestionOption[]): boolean {
+  const normAns = normAskMatch(normalizeChoiceLabel(answerText).title || answerText);
+  if (!normAns) return false;
+  for (const opt of options) {
+    const normTitle = normAskMatch(opt.title);
+    const normRaw = normAskMatch(opt.rawLabel);
+    for (const candidate of [normTitle, normRaw]) {
+      if (!candidate) continue;
+      if (normAns === candidate) return true;
+      const probeLen = Math.min(8, normAns.length, candidate.length);
+      if (probeLen >= 4 && (normAns.includes(candidate.slice(0, probeLen)) || candidate.includes(normAns.slice(0, probeLen)))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true when a `tool_result` output unambiguously carries answers (or explicit
+ * cancellation) for an open `ask_question` tool call — even if an upstream transcript
+ * adapter drifted `call_id` / `name` by one slot.
+ */
+export function isAskQuestionResultOutput(output: unknown, questions: readonly ParsedQuestionItem[]): boolean {
+  if (output == null) return false;
+
+  if (typeof output === "object" && !Array.isArray(output)) {
+    const o = output as Record<string, unknown>;
+    const ans = o.answers;
+    if (ans && typeof ans === "object") {
+      if (Array.isArray(ans) ? ans.length > 0 : Object.keys(ans as Record<string, unknown>).length > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (typeof output !== "string") return false;
+  const trimmed = output.trim();
+  if (!trimmed) return false;
+  if (NON_ASK_TOOL_OUTPUT_RE.test(trimmed)) return false;
+
+  if (trimmed.startsWith("{")) {
+    const parsed = tryJsonParse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return isAskQuestionResultOutput(parsed, questions);
+    }
+  }
+
+  const bodyLines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !TRANSCRIPT_TS_LINE_RE.test(l));
+  if (bodyLines.length === 0) return false;
+
+  const joinedBody = bodyLines.join("\n");
+  if (ASK_EXPLICIT_RESULT_RE.test(joinedBody)) return true;
+
+  const answerLines: Array<{ num: number; text: string }> = [];
+  let allStructuredLines = true;
+  for (const line of bodyLines) {
+    const m = ASK_ANSWER_LINE_RE.exec(line);
+    if (m) {
+      answerLines.push({ num: Number(m[1]), text: m[2]!.trim() });
+    } else if (!/^Q\d+:\s*\S/.test(line)) {
+      allStructuredLines = false;
+    }
+  }
+
+  if (answerLines.length === 0 || answerLines[0]!.num !== 1) return false;
+
+  if (questions.length > 0) {
+    for (const a of answerLines) {
+      const targetQ = questions[a.num - 1];
+      if (targetQ && answerMatchesOptions(a.text, targetQ.options)) return true;
+      if (questions.some((q) => answerMatchesOptions(a.text, q.options))) return true;
+    }
+  }
+
+  // Custom write-in answers may not match predefined option labels, but a clean A1:/A2: block
+  // matching the expected question count is unmistakably an ask_question result.
+  return allStructuredLines && answerLines.length >= Math.min(2, Math.max(1, questions.length));
+}
+
+/**
+ * Returns true when captured terminal screen lines still show an active interactive
+ * choice or approval prompt (excluding active working spinners with `(esc to cancel)`).
+ */
+export function terminalScreenShowsInteractivePrompt(lines: readonly string[]): boolean {
+  if (parseTerminalChoices(lines).length >= 2) return true;
+  const cleaned = lines
+    .map((l) => l.replace(ANSI_ESCAPE_RE, "").replace(/[│┃║─━═┌┐└┘├┤┬┴┼╭╮╰╯]/g, " ").trim())
+    .filter((l) => l.length > 0)
+    .slice(-24);
+  if (cleaned.length === 0) return false;
+
+  for (const line of cleaned) {
+    if (ACTIVE_SPINNER_LINE_RE.test(line)) continue;
+    if (INTERACTIVE_PROMPT_CHROME_RE.test(line)) return true;
+  }
+
+  // An Inquirer / Antigravity `? <question>` prompt near the bottom counts only if no active
+  // working spinner or bare idle composer prompt appears below it.
+  const tail = cleaned.slice(-10);
+  let lastQuestionIdx = -1;
+  for (let i = tail.length - 1; i >= 0; i -= 1) {
+    if (/^[?？]\s+\S/.test(tail[i]!)) {
+      lastQuestionIdx = i;
+      break;
+    }
+  }
+  if (lastQuestionIdx >= 0) {
+    const below = tail.slice(lastQuestionIdx + 1);
+    const resumedBelow = below.some((l) => ACTIVE_SPINNER_LINE_RE.test(l) || /^>\s*$/.test(l));
+    if (!resumedBelow) return true;
+  }
+  return false;
+}
+
+/**
+ * Decides whether a user action on the Ask deck completes or cancels the active call
+ * (so once the live terminal menu closes, the UI must never fall back to Question 1).
+ */
+export function shouldMarkAskCallSubmitted(action: AskDeckActionKind, deck: AskSubmissionDeckLike): boolean {
+  if (action === "esc") return true;
+  if (action === "left" || action === "right") return false;
+  const lastIndex = Math.max(0, deck.totalQuestions - 1);
+  if (deck.isSubmitStep) return true;
+  if (action === "select") {
+    return !deck.multiSelect && deck.currentQuestionIndex >= lastIndex;
+  }
+  return deck.currentQuestionIndex >= lastIndex;
+}
+
+/**
+ * Decides whether the unsynced `openQuestions[0]` fallback (`effectiveChoices.length === 0`)
+ * MUST be suppressed to prevent zombie cards or bouncing back to Question 1.
+ */
+export function shouldSuppressAskFallback(params: AskFallbackGuardParams): boolean {
+  const { callId, agentStatus, hasQuestionInteraction, choiceLines, submittedCallId, seenLiveMenuCallId } = params;
+
+  // 1. User already submitted the final question / submit step / Esc for this call.
+  if (submittedCallId) {
+    if (callId && submittedCallId === callId) return true;
+    if (!callId && submittedCallId === "__submitted__") return true;
+  }
+
+  // 2. A live synced terminal choice menu was already seen for this call and is now gone.
+  if (seenLiveMenuCallId && callId && seenLiveMenuCallId === callId && !hasQuestionInteraction) {
+    return true;
+  }
+
+  // 3. We have live terminal output while the agent is working, no question interaction is
+  //    reported by hostd, and the screen shows no interactive prompt chrome.
+  const hasTerminalText = choiceLines.some((l) => l.trim().length > 0);
+  if (hasTerminalText && agentStatus === "working" && !hasQuestionInteraction && !terminalScreenShowsInteractivePrompt(choiceLines)) {
+    return true;
+  }
+
+  return false;
 }

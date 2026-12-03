@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { Stack, useLocalSearchParams } from "expo-router";
+import { router, Stack, useLocalSearchParams, type ErrorBoundaryProps } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useHeaderHeight } from "expo-router/react-navigation";
 import { useQuery } from "@tanstack/react-query";
@@ -14,9 +14,10 @@ import { MobilePortalBanner, MobilePortalModal, useAgentPortals } from "../../co
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
 import { Breadcrumb, SubagentList } from "../../components/subagents";
 import { EmptyState, HarnessAvatar, PageBackground, StatusPill } from "../../components/ui";
-import { PocketSegmented, PocketSpinner } from "../../components/pocket";
+import { PocketButton, PocketSegmented, PocketSpinner } from "../../components/pocket";
 import { useLive } from "../../lib/store";
 import { call, pingNow } from "../../lib/relay";
+import { safeDecodeAgentKey } from "../../lib/chatSessionState";
 import { Mascot } from "../../components/Mascot";
 import { CuteIcon } from "../../components/icons";
 import type { ParsedFileTarget } from "../../lib/fileLinks";
@@ -47,10 +48,41 @@ function DeviceLine({ agent }: { agent: Agent }) {
   );
 }
 
+export function ErrorBoundary({ error, retry }: ErrorBoundaryProps) {
+  return (
+    <PageBackground>
+      <Stack.Screen options={{ title: "会话详情" }} />
+      <View style={{ flex: 1, justifyContent: "center" }}>
+        <EmptyState
+          mood="waiting"
+          title="页面加载出错"
+          body={error?.message?.trim() || "打开这个会话时遇到异常，可以重试或返回列表。"}
+          action={
+            <View style={{ flexDirection: "row", gap: space.sm }}>
+              <PocketButton variant="primary" onPress={() => void retry()}>
+                重试
+              </PocketButton>
+              <PocketButton
+                variant="soft"
+                onPress={() => {
+                  if (router.canGoBack()) router.back();
+                  else router.replace("/");
+                }}
+              >
+                返回
+              </PocketButton>
+            </View>
+          }
+        />
+      </View>
+    </PageBackground>
+  );
+}
+
 export default function AgentDetail() {
   const p = usePalette();
   const params = useLocalSearchParams<{ key: string; tab?: Tab; sub?: string; trail?: string; fresh?: string }>();
-  const key = decodeURIComponent(String(params.key));
+  const key = safeDecodeAgentKey(params.key);
   const agent = useLive((s) => s.agents[key.split("/")[0] ?? ""]?.find((a) => a.key === key));
   const trail = useMemo(() => parseTrail(params.trail), [params.trail]);
 

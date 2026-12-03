@@ -1,6 +1,6 @@
 import { useEffect } from "react";
-import { Platform } from "react-native";
-import { Stack } from "expo-router";
+import { Platform, View } from "react-native";
+import { Stack, type ErrorBoundaryProps } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as SplashScreen from "expo-splash-screen";
@@ -17,7 +17,8 @@ import { startAppLog } from "../lib/applog";
 import { startMobilePerfTelemetry } from "../lib/perfTelemetry";
 import { fonts } from "../theme/tokens";
 import { useAlertSync } from "../lib/alerts";
-import { PocketStackHeader, PocketToast } from "../components/ui";
+import { EmptyState, PageBackground, PocketStackHeader, PocketToast } from "../components/ui";
+import { PocketButton } from "../components/pocket";
 import { useHarnessIconSync } from "../lib/harnessRemote";
 import { syncNativeVoice } from "../lib/voice";
 import { ensureMobileQueueWatcher } from "../lib/chatQueue";
@@ -101,6 +102,27 @@ function Navigator() {
         onDismiss={dismissToast}
       />
     </>
+  );
+}
+
+export function ErrorBoundary({ error, retry }: ErrorBoundaryProps) {
+  return (
+    <ThemeRoot>
+      <PageBackground>
+        <View style={{ flex: 1, justifyContent: "center" }}>
+          <EmptyState
+            mood="waiting"
+            title="页面遇到了意外错误"
+            body={error?.message?.trim() || "请点击重试恢复界面。"}
+            action={
+              <PocketButton variant="primary" onPress={() => void retry()}>
+                重试
+              </PocketButton>
+            }
+          />
+        </View>
+      </PageBackground>
+    </ThemeRoot>
   );
 }
 

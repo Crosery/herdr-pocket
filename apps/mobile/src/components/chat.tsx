@@ -7,9 +7,11 @@ import { useQuery } from "@tanstack/react-query";
 import {
   compareConvEvents,
   formatModelSwitchSummary,
+  isAskQuestionResultOutput,
   isCommandErrorOutput,
   isDismissedCommandOutput,
   isQuestionToolName,
+  parseAskQuestionInput,
   parseLocalCommandOutputTag,
   parseModelSwitchEvent,
   parseSlashCommandTag,
@@ -17,7 +19,6 @@ import {
   summarizeAskQuestionInput,
   unwrapPastedContent,
   agentProgram,
-  isOtherProgram,
   type Agent,
   type ChatDisplayMode,
   type ConvEvent,
@@ -28,6 +29,12 @@ import { planStreamRetry } from "../lib/streamRetry";
 import { splitPictures } from "../lib/attach";
 import { followSends, forget, useCapturedCommands } from "../lib/outbox";
 import { recordMobileSessionEvents } from "../lib/chatQueue";
+import {
+  createInitialMobileSessionState,
+  resolveMobileQuerySessionSync,
+  resolveMobileSessionTransition,
+  type MobileSessionState,
+} from "../lib/chatSessionState";
 import { useLive, usePending, useSettings, type PendingSend } from "../lib/store";
 import { parseClickableFileTarget, type ParsedFileTarget } from "../lib/fileLinks";
 import { fixCjkEmphasis, hasList } from "../lib/markdown";
@@ -201,7 +208,19 @@ function isMobileHiddenNoise(text: string, subtype?: string): boolean {
         break;
       case "tool_result": {
         const iIdx = toolIndex.get(e.call_id);
-        const row = iIdx == null ? undefined : rows[iIdx];
+        let row = iIdx == null ? undefined : rows[iIdx];
+        if (!row || row.type !== "tool" || row.result || !isQuestionToolName(row.call.name)) {
+          for (let j = rows.length - 1; j >= 0; j -= 1) {
+            const candidate = rows[j];
+            if (candidate?.type === "tool" && !candidate.result && isQuestionToolName(candidate.call.name)) {
+              const parsedQ = parseAskQuestionInput(candidate.call.input).questions;
+              if (isAskQuestionResultOutput(e.output, parsedQ)) {
+                row = candidate;
+                break;
+              }
+            }
+          }
+        }
         if (row && row.type === "tool") row.result = e;
         break;
       }
@@ -1362,47 +1381,25 @@ function SessionChatView({
   // at the shell), the chat follows the terminal and never shows the previous program's conversation.
   const exitedToShell = Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
   const program = (exitedToShell ? "shell" : agentProgram(agent)) ?? undefined;
-  const [sessionEnded, setSessionEnded] = useState(false);
-  const [sessionState, setSessionState] = useState<{
-    agentKey: string;
-    propSession: string | undefined;
-    session: string | undefined;
-    program: string | undefined;
-  }>(() => ({
+  const initialSessionTrack = createInitialMobileSessionState({
     agentKey: agent.key,
-    propSession: agent.sessionKey,
-    session: agent.sessionKey,
+    agentSessionKey: agent.sessionKey,
     program,
-  }));
-  let session = sessionState.session;
-  const pidDropped = Boolean(sessionState.program?.startsWith("pid:") && !program && !agent.sessionKey);
-  const shellExited = Boolean(!sub && exitedToShell && !agent.sessionKey);
-  const droppedToEmpty = Boolean(
-    !sub && sessionState.agentKey === agent.key && sessionState.propSession && !agent.sessionKey && (!program || program === "shell"),
-  );
-  if (sessionState.agentKey !== agent.key || isOtherProgram(sessionState.program, program) || pidDropped || shellExited || droppedToEmpty) {
-    const sameAgent = sessionState.agentKey === agent.key;
-    const hadSession = Boolean(sessionState.session);
-    session = agent.sessionKey;
-    setSessionState({ agentKey: agent.key, propSession: agent.sessionKey, session, program });
-    if (sameAgent && hadSession && !agent.sessionKey && (exitedToShell || pidDropped || program === "shell" || droppedToEmpty)) {
-      if (!sessionEnded) setSessionEnded(true);
-    } else if (agent.sessionKey) {
-      if (sessionEnded) setSessionEnded(false);
-    } else if (!sameAgent) {
-      setSessionEnded(shellExited);
-    }
-  } else if (agent.sessionKey && agent.sessionKey !== sessionState.propSession) {
-    // Only follow `agent.sessionKey` when the prop itself changes to a new non-empty value:
-    // a transient `undefined` keeps the last known session, and a lagging prop won't revert a newer `q.data.sessionKey`.
-    session = agent.sessionKey;
-    setSessionState({ agentKey: agent.key, propSession: agent.sessionKey, session, program: program ?? sessionState.program });
-    if (sessionEnded) setSessionEnded(false);
-  } else if (program && !sessionState.program) {
-    setSessionState((prev) => ({ ...prev, program }));
-  } else if (shellExited && !sessionEnded) {
-    setSessionEnded(true);
-  }
+    exitedToShell,
+    sub,
+  });
+  const [sessionEnded, setSessionEnded] = useState(() => initialSessionTrack.sessionEnded);
+  const [sessionState, setSessionState] = useState<MobileSessionState>(() => initialSessionTrack.sessionState);
+  const transition = resolveMobileSessionTransition(sessionState, sessionEnded, {
+    agentKey: agent.key,
+    agentSessionKey: agent.sessionKey,
+    program,
+    exitedToShell,
+    sub,
+  });
+  let session = transition.session;
+  if (transition.stateChanged) setSessionState(transition.nextState);
+  if (transition.endedChanged) setSessionEnded(transition.nextEnded);
   const [streamState, setStreamState] = useState<"connecting" | "live" | "stale" | "error">("connecting");
   const [waitingForSession, setWaitingForSession] = useState(() => !sub && !agent.sessionKey);
   const linkOnline = useLive((s) => s.link === "online");
@@ -1424,12 +1421,17 @@ function SessionChatView({
   liveEventsRef.current = liveEvents;
   // Another conversation starts empty, and each newest page the query brings is merged in. Done while
   // rendering (React's way to adjust state to new props), so a frame never shows the old conversation.
-  const resSessionKey = q.data?.sessionKey?.trim() || undefined;
-  const sessionSwitchedByPage = Boolean(!sub && resSessionKey && resSessionKey !== session);
-  const effectiveSession = sessionSwitchedByPage ? resSessionKey : session;
-  const conv = `${agent.key}\n${sub ?? ""}\n${effectiveSession ?? ""}`;
+  const qSync = resolveMobileQuerySessionSync({
+    agentKey: agent.key,
+    sub,
+    session,
+    hasSession,
+    shellExited: transition.shellExited,
+    queryData: q.data,
+  });
+  const { resSessionKey, sessionSwitchedByPage, effectiveSession, effectivePageData, conv } = qSync;
   const [synced, setSynced] = useState<{ conv: string; page: typeof q.data }>({ conv, page: undefined });
-  if (sessionSwitchedByPage || synced.conv !== conv || synced.page !== q.data) {
+  if (sessionSwitchedByPage || synced.conv !== conv || synced.page !== effectivePageData) {
     const fresh = sessionSwitchedByPage || synced.conv !== conv;
     if (sessionSwitchedByPage) {
       session = resSessionKey;
@@ -1440,15 +1442,14 @@ function SessionChatView({
         program: prev.program,
       }));
     }
-    setSynced({ conv, page: q.data });
-    let next = fresh ? [] : liveEvents;
+    setSynced({ conv, page: effectivePageData });
+    let next = fresh ? (liveEvents.length ? [] : liveEvents) : liveEvents;
     if (fresh) {
       setOlder([]);
       setOlderCursor(undefined);
       setStreamState("connecting");
     }
-    const subMismatched = Boolean(sub && resSessionKey && resSessionKey !== sub);
-    const page = subMismatched ? undefined : q.data?.events;
+    const page = qSync.pageEvents;
     if (page?.length) {
       if (fresh) {
         next = mergeEvents([], page);
