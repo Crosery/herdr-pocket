@@ -343,3 +343,31 @@
   color: var(--ink);
   text-align: left;
 }
+
+.pk-audio-card {
+  outline: none;
+  contain: layout style;
+}
+
+.pk-audio-status {
+  padding: 8px 12px;
+  border-radius: 10px;
+  font-size: calc(12px * var(--ts, 1));
+  color: var(--muted);
+  background: var(--surface-2);
+}
+
+.pk-audio-status.err {
+  color: var(--blush-text, #c2395a);
+  background: color-mix(in srgb, var(--blush-text, #c2395a) 10%, var(--surface-2));
+  border: 1px solid color-mix(in srgb, var(--blush-text, #c2395a) 24%, var(--divider));
+}
+
+.pk-scrub-fill,
+.pk-scrub-buf {
+  will-change: width;
+}
+
+.pk-scrub-thumb {
+  will-change: left, transform;
+}

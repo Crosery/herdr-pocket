@@ -1296,67 +1296,77 @@ export function BrowserSpacesHub({
           label,
           url: initialOpenUrl,
           profileMode: isEphemeral ? "ephemeral" : "persistent",
+          fastOpen: true,
         },
         20_000,
       );
       if (isEphemeral && !ephemeralInheritCookies && res?.spaceId) {
         markBlankEphemeralSpace(res.spaceId);
       }
-      let importedNote = "";
-      if (shouldInherit && res?.spaceId) {
-        try {
-          if (explicitCookieSource) {
-            const imported = await native.injectCookiesToLocalCdpSpace({
-              sourceId: explicitCookieSource.id,
-              domains: ["*"],
-              includeSession: true,
-              spaceId: res.spaceId,
-              sourceLabel: explicitCookieSource.label,
-            });
-            if (imported.imported > 0) {
-              importedNote = `（已从 ${explicitCookieSource.label} 同步 ${imported.imported} 个 Cookie）`;
-            } else if (imported.note) {
-              toast(imported.note);
-            }
-          } else {
-            const synced = await autoCookieSync.syncTarget({
-              target: "cdp",
-              spaceId: res.spaceId,
-              isLocalHost: createTargetIsStrictLocalHost,
-              trigger: "space-open",
-              reloadPanels: false,
-            });
-            if (synced.status === "synced" && (synced.imported ?? 0) > 0) {
-              importedNote = `（已从 ${synced.sourceLabel || "本机浏览器"} 自动同步 ${synced.imported} 个 Cookie）`;
-            }
-          }
-        } catch (cookieErr) {
-          toast(
-            `空间已创建，但同步本机浏览器登录态失败：${(cookieErr as Error)?.message || "请检查钥匙串授权"}`,
-            true,
-          );
-        }
-        if (url !== "about:blank") {
-          try {
-            await rpcCall(
-              targetHost,
-              "browser.act",
-              { op: "navigate", actor: "user", spaceId: res.spaceId, url },
-              15_000,
-            );
-          } catch (navErr) {
-            toast(`空间已创建，但自动打开网址失败：${(navErr as Error)?.message || url}`, true);
-          }
-        }
-      }
+      // Close modal and open the live tab immediately after spaceId allocation so creation feels instant,
+      // then run cookie injection strictly before initial navigation in the background.
       setCreateOpen(false);
-      void doRefresh(true);
       openAiBrowserTab(targetHost, res.spaceId, label, {
         portalId: res.portalId,
         spaceKey: selectedSpace,
       });
       closeBrowserHub();
-      toast(`已创建浏览器空间「${label}」${importedNote}`);
+      void doRefresh(true);
+
+      if (shouldInherit && res?.spaceId) {
+        const spaceId = res.spaceId;
+        const targetIsStrictLocal = createTargetIsStrictLocalHost;
+        void (async () => {
+          let importedNote = "";
+          try {
+            if (explicitCookieSource) {
+              const imported = await native.injectCookiesToLocalCdpSpace({
+                sourceId: explicitCookieSource.id,
+                domains: ["*"],
+                includeSession: true,
+                spaceId,
+                sourceLabel: explicitCookieSource.label,
+              });
+              if (imported.imported > 0) {
+                importedNote = `（已从 ${explicitCookieSource.label} 同步 ${imported.imported} 个 Cookie）`;
+              } else if (imported.note) {
+                toast(imported.note);
+              }
+            } else {
+              const synced = await autoCookieSync.syncTarget({
+                target: "cdp",
+                spaceId,
+                isLocalHost: targetIsStrictLocal,
+                trigger: "space-open",
+                reloadPanels: false,
+              });
+              if (synced.status === "synced" && (synced.imported ?? 0) > 0) {
+                importedNote = `（已从 ${synced.sourceLabel || "本机浏览器"} 自动同步 ${synced.imported} 个 Cookie）`;
+              }
+            }
+          } catch (cookieErr) {
+            toast(
+              `空间已创建，但同步本机浏览器登录态失败：${(cookieErr as Error)?.message || "请检查钥匙串授权"}`,
+              true,
+            );
+          }
+          if (url !== "about:blank") {
+            try {
+              await rpcCall(
+                targetHost,
+                "browser.act",
+                { op: "navigate", actor: "user", spaceId, url },
+                15_000,
+              );
+            } catch (navErr) {
+              toast(`空间已创建，但自动打开网址失败：${(navErr as Error)?.message || url}`, true);
+            }
+          }
+          toast(`已创建浏览器空间「${label}」${importedNote}`);
+        })();
+      } else {
+        toast(`已创建浏览器空间「${label}」`);
+      }
     } catch (err) {
       toast((err as Error)?.message || "创建浏览器空间失败", true);
     } finally {

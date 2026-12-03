@@ -31,6 +31,7 @@ import {
 import type { Agent, FileEntry, RpcResult } from "@herdr-pocket/protocol";
 import { EmptyState, PocketButton, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
 import { PocketAudioPlayer, PocketVideoPlayer } from "../components/PocketMediaPlayer";
+import { shouldFallbackFromLocalMediaError } from "../lib/mediaPlayerController";
 import {
   PocketDataGrid,
   PocketDocViewer,
@@ -1626,7 +1627,13 @@ export function FileViewer({
           <PocketVideoPlayer
             src={effectiveMediaSrc}
             title={tab.title}
-            onError={(localStreamUrl || remoteDirectMedia) && isDirectStreamMedia ? () => setStreamError(true) : undefined}
+            onError={
+              (localStreamUrl || remoteDirectMedia) && isDirectStreamMedia
+                ? (code) => {
+                    if (shouldFallbackFromLocalMediaError(code)) setStreamError(true);
+                  }
+                : undefined
+            }
             extraActions={compactExternalAction}
           />
         ) : effectiveMediaSrc && (isAudio || isAudioExt) ? (
@@ -1634,7 +1641,13 @@ export function FileViewer({
             <PocketAudioPlayer
               src={effectiveMediaSrc}
               title={tab.title}
-              onError={(localStreamUrl || remoteDirectMedia) && isDirectStreamMedia ? () => setStreamError(true) : undefined}
+              onError={
+                (localStreamUrl || remoteDirectMedia) && isDirectStreamMedia
+                  ? (code) => {
+                      if (shouldFallbackFromLocalMediaError(code)) setStreamError(true);
+                    }
+                  : undefined
+              }
               extraActions={compactExternalAction}
             />
           </div>

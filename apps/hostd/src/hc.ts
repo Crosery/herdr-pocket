@@ -1212,6 +1212,8 @@ export class HcAdapter extends EventEmitter {
     const next = new Map<string, HcTerminal>();
     for (const t of list) {
       if (t.state === "finished") continue;
+      // Hide pre-warmed idle standby shells managed by the desktop Warm PTY Pool until claimed.
+      if (t.labels?.["pocket.standby"] === "1") continue;
       const prev = this.terminals.get(t.address);
       const isRecreated =
         prev !== undefined &&
@@ -1371,6 +1373,24 @@ export class HcAdapter extends EventEmitter {
    * returns its address. Passes `--keep` so crash/reboot revives the terminal instead of losing it.
    */
   async spawnTerminal(argv: string[], cwd: string, env?: Record<string, string>): Promise<string> {
+    // Fast path: reuse persistent `hc connect` channel0 RPC instead of spawning a new `hc` OS process.
+    try {
+      const rpcParams: Record<string, unknown> = {
+        argv,
+        cwd,
+        keep: true,
+        no_parent: true,
+        no_notify: true,
+        ...(env ? { env } : {}),
+      };
+      const rpcRes = await this.oneShot("terminal.run", rpcParams, 15_000);
+      const rpcAddr = rpcRes?.result?.address;
+      if (typeof rpcAddr === "string" && rpcAddr.trim()) {
+        return rpcAddr.trim();
+      }
+    } catch {
+      // Fall through cleanly to CLI `hc run` below.
+    }
     const execOpts = {
       timeoutMs: 30_000,
       ...(env ? { env: { ...process.env, ...env } } : {}),
@@ -1597,6 +1617,12 @@ export class HcAdapter extends EventEmitter {
 
   /** Sets labels on a terminal; herdr keeps what every client shares (seen, pin) there. */
   async label(address: string, labels: Record<string, string>): Promise<void> {
+    try {
+      const r = await this.oneShot("terminal.label", { terminal: address, labels }, 8_000);
+      if (r && !r.error) return;
+    } catch {
+      // Fall through to CLI fallback.
+    }
     await run(this.hcBin, ["label", address, ...Object.entries(labels).map(([k, v]) => `${k}=${v}`)], { timeoutMs: 10_000 });
   }
 

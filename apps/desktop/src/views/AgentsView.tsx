@@ -107,15 +107,17 @@ import {
 } from "../lib/chatImages";
 import {
   createBufferedEventMerger,
-  foldConvEvents,
+  foldConvEventsIncremental,
   mergeConvEvents,
   reconcileSessionEventsBatch,
   resolveSessionTrackTransition,
   type BufferedEventMerger,
   type ChatRow,
+  type IncrementalFoldCache,
   type SessionEventsBatchKind,
   type SessionOwner,
 } from "../lib/chatFold";
+import { resolveLocalDirectLauncherArgv } from "../lib/fastLocalCreate";
 import {
   BUILTIN_SLASH,
   builtinSlashCommands,
@@ -578,8 +580,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       return;
     }
     if (!termVisited && visible && agent.source === "hc" && localHostId === agent.deviceId) {
-      // Idle pre-warm for local terminals makes Chat <-> Terminal switches instantaneous without mount flicker.
-      const timer = window.setTimeout(() => setTermVisited(true), 180);
+      // Fast idle pre-warm for local terminals makes Chat <-> Terminal switches instantaneous without mount flicker.
+      const timer = window.setTimeout(() => setTermVisited(true), 40);
       return () => window.clearTimeout(timer);
     }
   }, [activeMode, agent.deviceId, agent.source, localHostId, termVisited, visible]);
@@ -744,7 +746,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       if (visibleRef.current) return;
       setChatDomHibernated(true);
       setEvents((prev) => (prev.length > 160 && stickRef.current ? prev.slice(-120) : prev));
-    }, 2500);
+    }, 60_000);
     const streamTimer =
       agent.status !== "working"
         ? window.setTimeout(() => {
@@ -798,6 +800,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const sessionStreamPaused = !chatVisited || streamHibernated;
   const [sessionEnded, setSessionEnded] = useState(false);
   const cachedFoldedRef = useRef<ChatRow[]>([]);
+  const foldCacheRef = useRef<IncrementalFoldCache | null>(null);
   const cachedSegmentsRef = useRef<
     Array<
       | { kind: "rows"; id: string; rows: ChatRow[] }
@@ -809,6 +812,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const resetSessionViewState = useCallback((opts?: { resetShellAndSlash?: boolean }) => {
     eventsLenRef.current = 0;
     cachedFoldedRef.current = [];
+    foldCacheRef.current = null;
     cachedSegmentsRef.current = [];
     setEvents([]);
     setOlderCursor(null);
@@ -1382,9 +1386,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const foldedRows = useMemo(() => {
     if (isPlainShellChat) return [];
     if (activeMode !== "chat") return cachedFoldedRef.current;
-    const next = foldConvEvents(displayedEvents, chatDisplayMode);
-    cachedFoldedRef.current = next;
-    return next;
+    const res = foldConvEventsIncremental(foldCacheRef.current, displayedEvents, chatDisplayMode);
+    foldCacheRef.current = res.cache;
+    cachedFoldedRef.current = res.rows;
+    return res.rows;
   }, [activeMode, chatDisplayMode, displayedEvents, isPlainShellChat]);
   const hasRecentOutgoing = useMemo(
     () => outgoing.some((s) => s.state !== "failed" && nowTick - s.ts < 15_000),
@@ -2877,8 +2882,38 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         </div>
       ) : null}
 
+      {termVisited ? (
+        <div
+          aria-hidden={activeMode !== "term"}
+          inert={activeMode !== "term" || !visible ? true : undefined}
+          style={
+            activeMode === "term"
+              ? { flex: 1, minHeight: 0, display: "flex" }
+              : {
+                  position: "absolute",
+                  inset: 0,
+                  display: "flex",
+                  visibility: "hidden",
+                  pointerEvents: "none",
+                  userSelect: "none",
+                  WebkitUserSelect: "none",
+                  zIndex: -1,
+                }
+          }
+        >
+          <PocketErrorBoundary resetKey={agent.key} title="终端视图加载出错">
+            <TerminalSurface agent={agent} active={visible && activeMode === "term"} focused={focused && visible} />
+          </PocketErrorBoundary>
+        </div>
+      ) : null}
+
       {chatVisited ? (
-      <div className="chat-scroll-wrap" style={{ display: activeMode === "chat" ? undefined : "none" }}>
+      <div
+        className={`chat-pane-layer${activeMode === "chat" ? " is-active" : " is-hidden"}`}
+        aria-hidden={activeMode !== "chat"}
+        inert={activeMode !== "chat" || !visible ? true : undefined}
+      >
+      <div className="chat-scroll-wrap">
         <div
           ref={chatScrollRef}
           className="chat-scroll agent-chat"
@@ -3180,35 +3215,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           </button>
         ) : null}
       </div>
-      ) : null}
 
-      {termVisited ? (
-        <div
-          aria-hidden={activeMode !== "term"}
-          inert={activeMode !== "term" || !visible ? true : undefined}
-          style={
-            activeMode === "term"
-              ? { flex: 1, minHeight: 0, display: "flex" }
-              : {
-                  position: "absolute",
-                  inset: 0,
-                  display: "flex",
-                  visibility: "hidden",
-                  pointerEvents: "none",
-                  userSelect: "none",
-                  WebkitUserSelect: "none",
-                  zIndex: -1,
-                }
-          }
-        >
-          <PocketErrorBoundary resetKey={agent.key} title="终端视图加载出错">
-            <TerminalSurface agent={agent} active={visible && activeMode === "term"} focused={focused && visible} />
-          </PocketErrorBoundary>
-        </div>
-      ) : null}
-
-      {/* Composer or Subagent Read-Only Footer */}
-      {activeMode === "chat" && activeSub ? (
+      {/* Composer or Subagent Read-Only Footer (kept mounted inside .chat-pane-layer for zero-reflow switching) */}
+      {activeSub ? (
         <SubagentReadOnlyBar
           current={activeSub}
           onOpenAside={() => {
@@ -3217,7 +3226,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           }}
           onBackMain={goRootSub}
         />
-      ) : activeMode === "chat" ? (
+      ) : (
         <div className="t3-composer-shell">
         {btwTurns.length > 0 ? (
           <BtwSideDrawer
@@ -3973,6 +3982,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           </div>
         </div>
         </div>
+      )}
+      </div>
       ) : null}
 
       <ModelSwitchDropdown
@@ -4801,12 +4812,49 @@ export function CreateAgentModal({
       } catch {
         // ignore storage restrictions
       }
+      const trimmedTask = launcher !== "shell" && task.trim() ? task.trim() : undefined;
+      const directArgv = resolveLocalDirectLauncherArgv({
+        launcher,
+        isLocalDesktop: isLocalHost,
+        useWorktree: !spaceId && useWorktree && Boolean(worktreeBranch.trim()),
+        hasTask: Boolean(trimmedTask),
+      });
+      if (directArgv !== null && spaceId) {
+        try {
+          const localTabId = `tb${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+          const targetDir = cleanFolder || matchedSpaceObj?.folder || undefined;
+          const created = await native.localTermCreateShell({
+            cwd: targetDir,
+            cols: 120,
+            rows: 36,
+            spaceName: resolvedSpaceName || undefined,
+            spaceId,
+            tabId: localTabId,
+            ...(directArgv.length > 0 ? { argv: directArgv } : {}),
+          });
+          onOpenChange(false);
+          setTask("");
+          onCreated({
+            agentKey: `${hostId}/hc:${created.terminal}`,
+            terminalId: created.terminal,
+            hostId,
+            spaceId,
+            tabId: localTabId,
+            spaceName: resolvedSpaceName,
+            folder: created.cwd || targetDir,
+            launcher,
+          });
+          return;
+        } catch {
+          // Fall through seamlessly to hostd `agent.create` RPC (e.g. if launcher binary needs shell PATH resolution).
+        }
+      }
       const res = await rpcCall(hostId, "agent.create", {
         space: spaceId || undefined,
         spaceName: spaceId ? undefined : resolvedSpaceName,
         folder: cleanFolder || undefined,
         launcher,
-        task: launcher !== "shell" && task.trim() ? task.trim() : undefined,
+        task: trimmedTask,
         ...(!spaceId && useWorktree && worktreeBranch.trim() ? { worktreeBranch: worktreeBranch.trim() } : {}),
       }, 30_000);
       onOpenChange(false);

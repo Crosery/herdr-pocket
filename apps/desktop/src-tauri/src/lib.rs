@@ -31,6 +31,7 @@ mod resources;
 mod updater;
 mod voice;
 mod voice_ai;
+pub mod warm_pool;
 mod webdiag;
 mod workspace_state;
 
@@ -701,12 +702,17 @@ pub fn run() {
                 .get("range")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
+            let is_head = req.method() == tauri::http::Method::HEAD;
             if is_mem_term_img {
-                responder.respond(serve_pocket_local(&uri_str, range_hdr.as_deref()));
+                responder.respond(serve_pocket_local_for_method(
+                    &uri_str,
+                    range_hdr.as_deref(),
+                    is_head,
+                ));
                 return;
             }
             tauri::async_runtime::spawn_blocking(move || {
-                let res = serve_pocket_local(&uri_str, range_hdr.as_deref());
+                let res = serve_pocket_local_for_method(&uri_str, range_hdr.as_deref(), is_head);
                 responder.respond(res);
             });
         },
@@ -899,6 +905,10 @@ pub fn run() {
 
 const MAX_LOCAL_RANGE_CHUNK: u64 = 2 * 1024 * 1024;
 
+pub fn parse_byte_range_clamped(header: &str, total: u64) -> Option<Result<(u64, u64), ()>> {
+    parse_byte_range(header, total)
+}
+
 fn parse_byte_range(header: &str, total: u64) -> Option<Result<(u64, u64), ()>> {
     let spec = header.trim().strip_prefix("bytes=")?;
     if spec.contains(',') || total == 0 {
@@ -912,26 +922,39 @@ fn parse_byte_range(header: &str, total: u64) -> Option<Result<(u64, u64), ()>> 
         if suffix == 0 {
             return Some(Err(()));
         }
-        let start = total.saturating_sub(suffix);
+        let clamped_suffix = suffix.min(MAX_LOCAL_RANGE_CHUNK);
+        let start = total.saturating_sub(clamped_suffix);
         return Some(Ok((start, total - 1)));
     }
     let start: u64 = start_s.parse().ok()?;
     if start >= total {
         return Some(Err(()));
     }
+    let max_end = start.saturating_add(MAX_LOCAL_RANGE_CHUNK - 1).min(total - 1);
     let end = if end_s.is_empty() {
-        (start + MAX_LOCAL_RANGE_CHUNK - 1).min(total - 1)
+        max_end
     } else {
         let parsed: u64 = end_s.parse().ok()?;
         if parsed < start {
             return Some(Err(()));
         }
-        parsed.min(total - 1)
+        // Bound explicit wide ranges (e.g. `bytes=0-524288000` on 500MB videos) to MAX_LOCAL_RANGE_CHUNK
+        // while returning exact small probes like `bytes=0-1` unmodified.
+        parsed.min(max_end)
     };
     Some(Ok((start, end)))
 }
 
+#[allow(dead_code)]
 fn serve_pocket_local(uri_str: &str, range_hdr: Option<&str>) -> tauri::http::Response<Vec<u8>> {
+    serve_pocket_local_for_method(uri_str, range_hdr, false)
+}
+
+pub fn serve_pocket_local_for_method(
+    uri_str: &str,
+    range_hdr: Option<&str>,
+    is_head: bool,
+) -> tauri::http::Response<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
 
     let empty_err = |status: u16| {
@@ -1037,6 +1060,47 @@ fn serve_pocket_local(uri_str: &str, range_hdr: Option<&str>) -> tauri::http::Re
 
     let mime = commands::local_stream_mime(&resolved.ext);
     let total = resolved.size;
+    if is_head {
+        if let Some(rh) = range_hdr {
+            if let Some(range_res) = parse_byte_range(rh, total) {
+                return match range_res {
+                    Ok((start, end)) => tauri::http::Response::builder()
+                        .status(206)
+                        .header("content-type", mime)
+                        .header("accept-ranges", "bytes")
+                        .header("content-range", format!("bytes {start}-{end}/{total}"))
+                        .header("content-length", (end - start + 1).to_string())
+                        .header("cache-control", "private, max-age=60")
+                        .header("access-control-allow-origin", "*")
+                        .header(
+                            "access-control-expose-headers",
+                            "content-length, content-range, accept-ranges, content-type",
+                        )
+                        .body(Vec::new())
+                        .unwrap(),
+                    Err(()) => tauri::http::Response::builder()
+                        .status(416)
+                        .header("content-range", format!("bytes */{total}"))
+                        .header("access-control-allow-origin", "*")
+                        .body(Vec::new())
+                        .unwrap(),
+                };
+            }
+        }
+        return tauri::http::Response::builder()
+            .status(200)
+            .header("content-type", mime)
+            .header("accept-ranges", "bytes")
+            .header("content-length", total.to_string())
+            .header("cache-control", "private, max-age=60")
+            .header("access-control-allow-origin", "*")
+            .header(
+                "access-control-expose-headers",
+                "content-length, content-range, accept-ranges, content-type",
+            )
+            .body(Vec::new())
+            .unwrap();
+    }
     if total == 0 {
         return tauri::http::Response::builder()
             .status(200)

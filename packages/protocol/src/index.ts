@@ -1222,6 +1222,8 @@ export interface RpcMethods {
       expression?: string;
       /** When true on `op: "eval"`, runs as a non-blocking read-only probe without acquiring `withPageWriteLock`. */
       readOnly?: boolean;
+      /** When true on `op: "open"`, returns as soon as the target is allocated and navigation starts without blocking on full load/screenshot. */
+      fastOpen?: boolean;
       method?: string;
       headers?: Record<string, string>;
       body?: string;

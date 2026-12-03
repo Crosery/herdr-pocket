@@ -285,6 +285,8 @@ export class Host {
   private scannedIdleSigByAgent = new Map<string, string>();
   /** Native `herdr` TUI agents whose current `"done"` state has been marked seen via `agent.seen`. */
   private herdrSeenDoneKeys = new Set<string>();
+  /** Short-lived cache when desktop Herdr window is closed so repeated creates skip redundant IPC failures. */
+  private herdrWindowClosedUntil = 0;
   private stopped = false;
   private backoff = 1000;
   /** How often the relay link is pinged; a ping still unanswered at the next one drops the link. */
@@ -2145,32 +2147,48 @@ export class Host {
     folder: string | undefined,
     docFallbackOpts?: { space?: string; spaceName?: string; tabName?: string },
   ): Promise<{ space: string; tab: string; terminal: string; direct: boolean }> {
-    let closedDoc: { value: unknown; version: number } | null = null;
-    try {
-      return { ...(await viaApp()), direct: false };
-    } catch (e) {
-      if (e instanceof NoDesktopApp) {
-        // Standalone herdr-core (Windows / servers) without a desktop app.
-      } else if (isHerdrWindowClosedError(e)) {
-        const doc = (await this.hc.docGet("herdr-app").catch(() => null)) ?? this.app.readHerdrDocFromDisk();
-        const val = doc?.value;
-        if (
-          val &&
-          typeof val === "object" &&
-          !Array.isArray(val) &&
-          Array.isArray((val as { spaces?: unknown }).spaces) &&
-          typeof this.hc.docSet === "function"
-        ) {
-          closedDoc = doc;
+    let closedWindowFallback = false;
+    if (Date.now() < this.herdrWindowClosedUntil) {
+      closedWindowFallback = true;
+    } else {
+      try {
+        const res = await viaApp();
+        this.herdrWindowClosedUntil = 0;
+        return { ...res, direct: false };
+      } catch (e) {
+        if (e instanceof NoDesktopApp) {
+          // Standalone herdr-core (Windows / servers) without a desktop app.
+        } else if (isHerdrWindowClosedError(e)) {
+          this.herdrWindowClosedUntil = Date.now() + 3_000;
+          closedWindowFallback = true;
+        } else {
+          throw new RpcFailure("unsupported", (e as Error).message);
         }
-      } else {
-        throw new RpcFailure("unsupported", (e as Error).message);
       }
     }
     try {
       const resolvedCwd = folder ?? checkFolder("~");
       const portalEnv = this.portal.isHookRunning() ? this.portal.childEnv() : undefined;
-      const terminal = portalEnv ? await this.hc.spawnTerminal(argv, resolvedCwd, portalEnv) : await this.hc.spawnTerminal(argv, resolvedCwd);
+      const spawnPromise = portalEnv
+        ? this.hc.spawnTerminal(argv, resolvedCwd, portalEnv)
+        : this.hc.spawnTerminal(argv, resolvedCwd);
+      const docPromise = closedWindowFallback
+        ? this.hc
+            .docGet("herdr-app")
+            .catch(() => null)
+            .then((doc) => doc ?? this.app.readHerdrDocFromDisk())
+        : Promise.resolve(null);
+      const [terminal, rawDoc] = await Promise.all([spawnPromise, docPromise]);
+      const val = rawDoc?.value;
+      const closedDoc =
+        rawDoc &&
+        val &&
+        typeof val === "object" &&
+        !Array.isArray(val) &&
+        Array.isArray((val as { spaces?: unknown }).spaces) &&
+        typeof this.hc.docSet === "function"
+          ? rawDoc
+          : null;
       if (closedDoc) {
         try {
           const placed = await this.app.createInDocWhenWindowClosed(

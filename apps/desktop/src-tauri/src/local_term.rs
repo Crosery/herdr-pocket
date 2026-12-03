@@ -4,6 +4,10 @@
 //! through `hc connect` (same binary frame wire protocol as `apps/hostd/src/hcscreen.ts`)
 //! eliminates the round-trip through the remote relay and keeps keystrokes & PTY paints local.
 
+use crate::warm_pool::{
+    build_claim_labels, build_standby_cd_command, should_use_warm_pool, WarmShellEntry,
+    WarmShellPool, STANDBY_LABEL_KEY, STANDBY_LABEL_VAL, WARM_POOL_TARGET,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -236,6 +240,8 @@ struct SharedState {
     by_id: HashMap<String, Attachment>,
     preattached: HashMap<String, PreattachedChannel>,
     early: HashMap<u32, EarlyBuffer>,
+    warm_pool: WarmShellPool,
+    warm_refilling: bool,
     supports_automatic_input: bool,
     alive: bool,
 }
@@ -474,6 +480,8 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
         by_id: HashMap::new(),
         preattached: HashMap::new(),
         early: HashMap::new(),
+        warm_pool: WarmShellPool::default(),
+        warm_refilling: false,
         supports_automatic_input,
         alive: true,
     }));
@@ -685,9 +693,14 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                             _ => Action::None,
                         }
                     } else {
-                        let buf = s.early.entry(channel).or_default();
-                        push_early_frame(buf, kind, out_payload, raw_len);
-                        Action::None
+                        if kind == KIND_CLOSE && s.warm_pool.remove_by_channel(channel).is_some() {
+                            s.early.remove(&channel);
+                            Action::None
+                        } else {
+                            let buf = s.early.entry(channel).or_default();
+                            push_early_frame(buf, kind, out_payload, raw_len);
+                            Action::None
+                        }
                     }
                 };
 
@@ -736,6 +749,8 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                     s.by_channel.clear();
                     s.preattached.clear();
                     s.early.clear();
+                    let _ = s.warm_pool.drain_all();
+                    s.warm_refilling = false;
                     s.by_id.drain().map(|(id, att)| (id, att.sink)).collect()
                 } else {
                     Vec::new()
@@ -779,12 +794,170 @@ fn ensure_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
     Ok(created)
 }
 
+fn kill_standby_entry(client: &ClientHandle, entry: WarmShellEntry) {
+    if let Ok(mut s) = client.state.lock() {
+        s.early.remove(&entry.channel);
+        let _ = s.write_frame(entry.channel, KIND_CLOSE, &[]);
+    }
+    let _ = call_channel0(
+        client,
+        "terminal.kill",
+        json!({ "terminal": entry.terminal }),
+    );
+}
+
+fn spawn_one_warm_shell(client: &ClientHandle) -> Option<WarmShellEntry> {
+    let cwd = expand_local_cwd(None).ok()?;
+    let cols: u16 = 120;
+    let rows: u16 = 36;
+    let mut labels = serde_json::Map::new();
+    labels.insert(STANDBY_LABEL_KEY.into(), json!(STANDBY_LABEL_VAL));
+    let params = json!({
+        "cwd": cwd,
+        "size": { "cols": cols, "rows": rows },
+        "keep": false,
+        "no_parent": true,
+        "no_notify": true,
+        "labels": labels,
+    });
+    let res = call_channel0(client, "terminal.run", params).ok()?;
+    let terminal = res
+        .get("address")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let ret_cwd = res
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or(cwd);
+    let ret_cols = res
+        .get("cols")
+        .and_then(Value::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+        .unwrap_or(cols);
+    let ret_rows = res
+        .get("rows")
+        .and_then(Value::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+        .unwrap_or(rows);
+
+    let att_res = match call_channel0(
+        client,
+        "terminal.attach",
+        json!({
+            "terminal": terminal,
+            "cols": ret_cols,
+            "rows": ret_rows,
+            "history": 1000,
+            "observe": false,
+        }),
+    ) {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = call_channel0(client, "terminal.kill", json!({ "terminal": terminal }));
+            return None;
+        }
+    };
+    let Some(channel) = att_res
+        .get("channel")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+    else {
+        let _ = call_channel0(client, "terminal.kill", json!({ "terminal": terminal }));
+        return None;
+    };
+    let att_auto_input = att_res
+        .get("automatic_input")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let automatic_input = {
+        let Ok(s) = client.state.lock() else {
+            let _ = call_channel0(client, "terminal.kill", json!({ "terminal": terminal }));
+            return None;
+        };
+        if !s.alive {
+            return None;
+        }
+        let _ = s.write_frame(channel, KIND_CREDIT, &INITIAL_CREDIT_BYTES.to_le_bytes());
+        s.supports_automatic_input && att_auto_input
+    };
+    Some(WarmShellEntry {
+        terminal,
+        channel,
+        cwd: ret_cwd,
+        cols: ret_cols,
+        rows: ret_rows,
+        automatic_input,
+        created_at: Instant::now(),
+    })
+}
+
+fn spawn_warm_pool_refill(client: Arc<ClientHandle>) {
+    let should_start = {
+        let Ok(mut s) = client.state.lock() else {
+            return;
+        };
+        if !s.alive || s.warm_refilling || !s.warm_pool.needs_refill(Instant::now()) {
+            return;
+        }
+        s.warm_refilling = true;
+        true
+    };
+    if !should_start {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("hc-warm-pool".into())
+        .spawn(move || {
+            for _ in 0..WARM_POOL_TARGET {
+                let (alive, expired, need_more) = {
+                    let Ok(mut s) = client.state.lock() else {
+                        break;
+                    };
+                    let expired = s.warm_pool.prune_expired(Instant::now());
+                    let need = s.alive && s.warm_pool.needs_refill(Instant::now());
+                    (s.alive, expired, need)
+                };
+                for old in expired {
+                    kill_standby_entry(&client, old);
+                }
+                if !alive || !need_more {
+                    break;
+                }
+                let Some(entry) = spawn_one_warm_shell(&client) else {
+                    break;
+                };
+                let overflow = {
+                    let Ok(mut s) = client.state.lock() else {
+                        kill_standby_entry(&client, entry);
+                        break;
+                    };
+                    if !s.alive {
+                        Some(entry)
+                    } else {
+                        s.warm_pool.push(entry)
+                    }
+                };
+                if let Some(evicted) = overflow {
+                    kill_standby_entry(&client, evicted);
+                }
+            }
+            if let Ok(mut s) = client.state.lock() {
+                s.warm_refilling = false;
+            }
+        });
+}
+
 pub fn warmup(app: &AppHandle) {
     let app = app.clone();
     let _ = thread::Builder::new()
         .name("hc-warmup".into())
         .spawn(move || {
-            let _ = ensure_client(&app);
+            if let Ok(client) = ensure_client(&app) {
+                spawn_warm_pool_refill(client);
+            }
         });
 }
 
@@ -888,6 +1061,105 @@ pub async fn local_term_create_shell(
     tauri::async_runtime::spawn_blocking(move || {
         let resolved_cwd = expand_local_cwd(cwd.as_deref())?;
         let client = ensure_client(&app)?;
+
+        // Fast path: claim a pre-warmed idle shell from the Warm Standby PTY Pool (<10ms).
+        if should_use_warm_pool(argv.as_deref()) {
+            let (claimed_opt, expired) = {
+                let mut s = client
+                    .state
+                    .lock()
+                    .map_err(|_| "hc state lock poisoned".to_string())?;
+                s.warm_pool.claim_with_expired(Instant::now())
+            };
+            if !expired.is_empty() {
+                let cleanup_client = Arc::clone(&client);
+                let _ = thread::Builder::new()
+                    .name("hc-warm-prune".into())
+                    .spawn(move || {
+                        for old in expired {
+                            kill_standby_entry(&cleanup_client, old);
+                        }
+                    });
+            }
+            if let Some(warm) = claimed_opt {
+                let needs_cd = warm.cwd != resolved_cwd;
+                let cd_cmd = if needs_cd {
+                    build_standby_cd_command(&warm.cwd, &resolved_cwd)
+                } else {
+                    None
+                };
+                if !needs_cd || cd_cmd.is_some() {
+                    let claim_labels = build_claim_labels(
+                        space_name.as_deref(),
+                        space_id.as_deref(),
+                        tab_id.as_deref(),
+                    );
+                    if call_channel0(
+                        &client,
+                        "terminal.label",
+                        json!({
+                            "terminal": warm.terminal,
+                            "labels": claim_labels,
+                        }),
+                    )
+                    .is_ok()
+                    {
+                        let _ = call_channel0(
+                            &client,
+                            "terminal.keep",
+                            json!({ "terminal": warm.terminal, "keep": true }),
+                        );
+                        if let Ok(mut s) = client.state.lock() {
+                            if let Some(ref d) = sanitized_display {
+                                if let Ok(bytes) = serde_json::to_vec(d) {
+                                    let _ = s.write_frame(warm.channel, KIND_FACTS, &bytes);
+                                }
+                            }
+                            if (c, r) != (warm.cols, warm.rows) {
+                                let size = encode_resize_payload(c, r);
+                                let _ = s.write_frame(warm.channel, KIND_RESIZE, &size);
+                            }
+                            if let Some(ref cmd) = cd_cmd {
+                                // Drop stale home-dir prompt frames buffered before cd && clear.
+                                s.early.remove(&warm.channel);
+                                let _ = s.write_frame(warm.channel, KIND_DATA, cmd.as_bytes());
+                            }
+                            s.preattached.insert(
+                                warm.terminal.clone(),
+                                PreattachedChannel {
+                                    channel: warm.channel,
+                                    cols: c,
+                                    rows: r,
+                                    automatic_input: warm.automatic_input,
+                                    created_at: Instant::now(),
+                                },
+                            );
+                        }
+                        spawn_warm_pool_refill(Arc::clone(&client));
+                        return Ok(LocalCreateShellResult {
+                            terminal: warm.terminal,
+                            cwd: resolved_cwd,
+                            cols: c,
+                            rows: r,
+                        });
+                    }
+                    // Label claim failed (standby shell may have exited): clean it up and fall through to cold spawn.
+                    kill_standby_entry(&client, warm);
+                } else {
+                    // Unsafe control chars in cwd prevented standby cd; return entry to pool and cold-spawn.
+                    let overflow = client
+                        .state
+                        .lock()
+                        .ok()
+                        .and_then(|mut s| s.warm_pool.push(warm));
+                    if let Some(evicted) = overflow {
+                        kill_standby_entry(&client, evicted);
+                    }
+                }
+            }
+            // Refill pool in background after miss or fallback so subsequent Cmd+T/Cmd+D hits fast path.
+            spawn_warm_pool_refill(Arc::clone(&client));
+        }
 
         let mut params = serde_json::Map::new();
         params.insert("cwd".into(), json!(resolved_cwd));
@@ -1564,6 +1836,26 @@ pub fn shutdown() {
         .ok()
         .and_then(|mut g| g.take());
     if let Some(client) = client {
+        let standby = client
+            .state
+            .lock()
+            .ok()
+            .map(|mut s| {
+                let drained = s.warm_pool.drain_all();
+                for entry in &drained {
+                    s.early.remove(&entry.channel);
+                    let _ = s.write_frame(entry.channel, KIND_CLOSE, &[]);
+                }
+                drained
+            })
+            .unwrap_or_default();
+        for entry in standby {
+            let _ = call_channel0(
+                &client,
+                "terminal.kill",
+                json!({ "terminal": entry.terminal }),
+            );
+        }
         if let Ok(mut s) = client.state.lock() {
             s.alive = false;
             let _ = s.child.kill();

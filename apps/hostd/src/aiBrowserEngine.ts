@@ -1417,6 +1417,7 @@ export class AiBrowserEngine {
     reqPage?: string,
     url = "about:blank",
     openedBy: "agent" | "user" | "popup" = "agent",
+    opts?: { fastOpen?: boolean },
   ): Promise<{ page: ManagedPage; sess: CdpSession; created: boolean }> {
     const label = reqPage?.trim() || sp.activePage || "p1";
     const existing = sp.pages.find((p) => p.label === label);
@@ -1434,6 +1435,7 @@ export class AiBrowserEngine {
     const opened = await this.pool.open(portalKey, url, {
       ...(sp.browserContextId ? { browserContextId: sp.browserContextId } : {}),
       spaceId: sp.id,
+      ...(opts?.fastOpen ? { fastOpen: true } : {}),
     });
     const sess = this.pool.get(portalKey);
     if (!sess) throw new Error("创建浏览器会话失败");
@@ -1758,14 +1760,16 @@ export class AiBrowserEngine {
             if (freezeErr) return freezeErr;
           }
 
+          const fastOpen = params.fastOpen === true;
           const { page: pg, sess, created } = await this.ensurePage(
             spaceRef,
             params.page,
             url,
             isUserActor ? "user" : "agent",
+            { fastOpen },
           );
           if (!created && pg.url !== url && url !== "about:blank") {
-            const nav = await sess.navigateTo(url, params.timeoutMs ?? 15_000);
+            const nav = await sess.navigateTo(url, params.timeoutMs ?? 15_000, { fastOpen });
             this.bumpPageGeneration(pg, nav.url, nav.title || nav.url);
           } else {
             await sess.refreshNavState();

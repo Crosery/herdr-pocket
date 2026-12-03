@@ -427,6 +427,22 @@ const VIEWPORT_H = 820;
 const IDLE_SHUTDOWN_MS = 180_000;
 const MAX_NETWORK_ENTRIES = 300;
 const MAX_BODY_CHARS = 256 * 1024;
+const BINARY_DISCOVERY_TTL_MS = 15_000;
+
+interface CachedBinaryDiscovery {
+  key: string;
+  expiresAt: number;
+  cefEndpoint: RunningCefEndpoint | null;
+  fullCodecSystemBin: string | null;
+  fallbackChromiumBin: string | null;
+}
+
+let binaryDiscoveryCache: CachedBinaryDiscovery | null = null;
+
+/** Invalidates the short-lived Chromium/CEF binary discovery cache (e.g. on launch failure or tests). */
+export function clearBinaryDiscoveryCache(): void {
+  binaryDiscoveryCache = null;
+}
 
 export interface FindChromiumOptions {
   /** Prefer headless-shell binary first (zero Dock icon / zero focus steal on macOS/Windows/Linux). */
@@ -870,7 +886,7 @@ export function formatConsoleArgs(args: unknown): string {
 }
 
 export class CdpSession {
-  readonly portalId: string;
+  portalId: string;
   readonly targetId: string;
   readonly browserContextId?: string;
   private readonly isSoftwareRenderer: boolean;
@@ -1252,11 +1268,22 @@ export class CdpSession {
     for (const cb of this.networkChangeListeners) cb();
   }
 
+  /** Rebinds a pre-warmed standby session to its claimed `portalId` in O(1) without reconnecting WS. */
+  rebindPortalId(nextPortalId: string): void {
+    this.portalId = nextPortalId;
+    if (this.latestFrame) {
+      this.latestFrame = { ...this.latestFrame, portalId: nextPortalId };
+    }
+  }
+
   async connect(
     pageWsUrl: string,
     opts?: {
       skipInitialNavigate?: boolean;
       skipDeviceMetricsOverride?: boolean;
+      fastOpen?: boolean;
+      precomputedUa?: { cleanUa: string; userAgentMetadata: ChromiumClientHintsMetadata } | null;
+      onResolvedUa?: (ua: { cleanUa: string; userAgentMetadata: ChromiumClientHintsMetadata }) => void;
       externalResize?: (width: number, height: number, dpr: number) => Promise<void>;
       windowBoundsResize?: (width: number, height: number) => Promise<void>;
     },
@@ -1442,57 +1469,82 @@ export class CdpSession {
       this.close();
     });
 
-    await this.cdp("Page.enable", {});
-    await this.cdp("Runtime.enable", {});
-    await this.cdp("DOM.enable", {}).catch(() => {});
-    await this.cdp("Network.enable", {
-      maxTotalBufferSize: 32 * 1024 * 1024,
-      maxResourceBufferSize: 8 * 1024 * 1024,
-    }).catch(() => {});
-    await this.cdp("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
-
-    // Apply clean non-HeadlessChrome User-Agent + Sec-CH-UA Client Hints before initial navigation.
-    let rawUa = "";
-    try {
-      const ver = await this.cdp("Browser.getVersion", {}, 2_000);
-      if (typeof ver?.userAgent === "string") rawUa = ver.userAgent;
-    } catch {
-      // Fall back to default platform Chrome UA below.
-    }
-    const cleanUa = buildCleanChromiumUserAgent(rawUa, process.platform);
-    const userAgentMetadata = buildChromiumClientHintsMetadata(cleanUa, process.platform);
-    await this.cdp("Emulation.setUserAgentOverride", {
-      userAgent: cleanUa,
-      userAgentMetadata,
-      acceptLanguage: "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
-    }).catch(() => {});
-    await this.cdp("Page.addScriptToEvaluateOnNewDocument", {
-      source:
-        "try{Object.defineProperty(navigator,'webdriver',{get:()=>false,configurable:true});if(!window.chrome){window.chrome={};}if(!window.chrome.runtime){window.chrome.runtime={};}}catch(_e){}",
-    }).catch(() => {});
+    // Parallelize all independent CDP setup round-trips instead of awaiting 9 serial calls.
+    const uaPromise = opts?.precomputedUa
+      ? Promise.resolve(opts.precomputedUa)
+      : this.cdp("Browser.getVersion", {}, 2_000)
+          .then((ver) => {
+            const rawUa = typeof ver?.userAgent === "string" ? ver.userAgent : "";
+            const cleanUa = buildCleanChromiumUserAgent(rawUa, process.platform);
+            const userAgentMetadata = buildChromiumClientHintsMetadata(cleanUa, process.platform);
+            const resolved = { cleanUa, userAgentMetadata };
+            opts?.onResolvedUa?.(resolved);
+            return resolved;
+          })
+          .catch(() => {
+            const cleanUa = buildCleanChromiumUserAgent("", process.platform);
+            const userAgentMetadata = buildChromiumClientHintsMetadata(cleanUa, process.platform);
+            const resolved = { cleanUa, userAgentMetadata };
+            opts?.onResolvedUa?.(resolved);
+            return resolved;
+          });
 
     if (!this.managedExternally) {
       this.hasExplicitViewport = true;
-      await this.cdp("Emulation.setDeviceMetricsOverride", {
-        width: this.viewportW,
-        height: this.viewportH,
-        deviceScaleFactor: this.viewportDpr,
-        mobile: false,
-      }).catch(() => {});
     }
+
+    await Promise.all([
+      this.cdp("Page.enable", {}),
+      this.cdp("Runtime.enable", {}),
+      this.cdp("DOM.enable", {}).catch(() => {}),
+      this.cdp("Network.enable", {
+        maxTotalBufferSize: 32 * 1024 * 1024,
+        maxResourceBufferSize: 8 * 1024 * 1024,
+      }).catch(() => {}),
+      this.cdp("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {}),
+      this.cdp("Page.addScriptToEvaluateOnNewDocument", {
+        source:
+          "try{Object.defineProperty(navigator,'webdriver',{get:()=>false,configurable:true});if(!window.chrome){window.chrome={};}if(!window.chrome.runtime){window.chrome.runtime={};}}catch(_e){}",
+      }).catch(() => {}),
+      uaPromise.then((ua) =>
+        this.cdp("Emulation.setUserAgentOverride", {
+          userAgent: ua.cleanUa,
+          userAgentMetadata: ua.userAgentMetadata,
+          acceptLanguage: "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+        }).catch(() => {}),
+      ),
+      ...(!this.managedExternally
+        ? [
+            this.cdp("Emulation.setDeviceMetricsOverride", {
+              width: this.viewportW,
+              height: this.viewportH,
+              deviceScaleFactor: this.viewportDpr,
+              mobile: false,
+            }).catch(() => {}),
+          ]
+        : []),
+    ]);
+
     // Demand-driven screencast: only stream frames while an active viewer is attached (saves CPU/battery when idle).
     if (this.listeners.size > 0) {
       await this.startScreencastNow();
     }
 
-    if (!opts?.skipInitialNavigate && this.url && this.url !== "about:blank") {
+    const isBlankTarget = !this.url || this.url === "about:blank";
+    if (!opts?.skipInitialNavigate && !isBlankTarget) {
+      if (opts?.fastOpen) {
+        void this.cdp("Page.navigate", { url: this.url }).catch(() => {});
+        return;
+      }
       const loadWait = this.waitForLoadSignal(4_000);
       await this.cdp("Page.navigate", { url: this.url }).catch(() => {});
       await loadWait;
     }
-    await this.refreshNavState();
-    if (!opts?.skipInitialNavigate) {
-      await this.captureOnce(true);
+    if (!isBlankTarget) {
+      await this.refreshNavState();
+      if (!opts?.skipInitialNavigate && !opts?.fastOpen) {
+        await this.captureOnce(true);
+      }
     }
   }
 
@@ -1516,7 +1568,11 @@ export class CdpSession {
     return res?.result?.value as T;
   }
 
-  async navigateTo(url: string, timeoutMs = 15_000): Promise<{ url: string; title: string }> {
+  async navigateTo(
+    url: string,
+    timeoutMs = 15_000,
+    opts?: { fastOpen?: boolean },
+  ): Promise<{ url: string; title: string }> {
     const raw = typeof url === "string" ? url.trim() : "";
     if (!raw) {
       throw new Error("导航 URL 不能为空");
@@ -1535,6 +1591,11 @@ export class CdpSession {
       throw new Error(`不支持的 URL 协议：${raw}`);
     } else {
       next = `https://${raw}`;
+    }
+    if (opts?.fastOpen) {
+      this.url = next;
+      void this.cdp("Page.navigate", { url: next }, timeoutMs).catch(() => {});
+      return { url: this.url, title: this.title };
     }
     const loadWait = this.waitForLoadSignal(Math.min(timeoutMs, 10_000));
     await this.cdp("Page.navigate", { url: next }, timeoutMs);
@@ -2291,6 +2352,12 @@ export class CdpBrowserPool {
   private browserStarting: Promise<void> | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
   private prunedStale = false;
+  private cachedBrowserUa: { cleanUa: string; userAgentMetadata: ChromiumClientHintsMetadata } | null = null;
+  private standbySessions: CdpSession[] = [];
+  private standbyTargetIds = new Set<string>();
+  private creatingStandbyCount = 0;
+  private standbyWarming: Promise<void> | null = null;
+  private standbyRefillTimer: NodeJS.Timeout | null = null;
   private popupListeners = new Set<(info: PopupTargetInfo) => void>();
   private destroyedListeners = new Set<(targetId: string) => void>();
 
@@ -2325,34 +2392,82 @@ export class CdpBrowserPool {
     return Boolean(await findChromiumBinary(process.platform, process.env, { preferHeadlessShell: this.preferHeadlessShell }));
   }
 
-  async resolveBinaryInfo(): Promise<{ bin: string | null; isHeadlessShell: boolean; profileDir: string }> {
+  private async discoverBackendsCached(opts?: { needFallback?: boolean }): Promise<{
+    explicitChromeBin: string | null;
+    enginePreference: string;
+    cefEndpoint: RunningCefEndpoint | null;
+    fullCodecSystemBin: string | null;
+    fallbackChromiumBin: string | null;
+  }> {
     const explicitChromeBin = this.hasExplicitChromeOverride() ? process.env.HERDR_POCKET_CHROME_BIN! : null;
     const enginePreference = process.env.HERDR_POCKET_BROWSER_ENGINE ?? "auto";
-    const cefEndpoint = explicitChromeBin ? null : await discoverRunningCefCdpEndpoint();
-    const fullCodecSystemBin = explicitChromeBin
-      ? null
-      : await findFullCodecChromiumBinary(process.platform, process.env);
-    let backend = selectCdpBrowserBackend({
+    const key = `${process.platform}|${explicitChromeBin ?? ""}|${enginePreference}|${this.preferHeadlessShell ? "1" : "0"}`;
+    const now = Date.now();
+    if (
+      binaryDiscoveryCache &&
+      binaryDiscoveryCache.key === key &&
+      binaryDiscoveryCache.expiresAt > now &&
+      (!opts?.needFallback || binaryDiscoveryCache.fallbackChromiumBin !== null || binaryDiscoveryCache.fullCodecSystemBin !== null)
+    ) {
+      return {
+        explicitChromeBin,
+        enginePreference,
+        cefEndpoint: binaryDiscoveryCache.cefEndpoint,
+        fullCodecSystemBin: binaryDiscoveryCache.fullCodecSystemBin,
+        fallbackChromiumBin: binaryDiscoveryCache.fallbackChromiumBin,
+      };
+    }
+
+    const [cefEndpoint, fullCodecSystemBin] = explicitChromeBin
+      ? [null, null]
+      : await Promise.all([
+          discoverRunningCefCdpEndpoint(),
+          findFullCodecChromiumBinary(process.platform, process.env),
+        ]);
+    let fallbackChromiumBin: string | null = null;
+    const preliminary = selectCdpBrowserBackend({
       explicitChromeBin,
       enginePreference,
       cefEndpoint,
       fullCodecSystemBin,
-      fallbackChromiumBin: this.browserBinPath && !/herdr-pocket-cef/i.test(this.browserBinPath)
-        ? this.browserBinPath
-        : null,
+      fallbackChromiumBin: null,
     });
-    if (!backend || (enginePreference.trim().toLowerCase() === "system" && backend.kind === "cef")) {
-      const fallbackChromiumBin = await findChromiumBinary(process.platform, process.env, {
+    if (
+      opts?.needFallback ||
+      !preliminary ||
+      (enginePreference.trim().toLowerCase() === "system" && preliminary.kind === "cef")
+    ) {
+      fallbackChromiumBin = await findChromiumBinary(process.platform, process.env, {
         preferHeadlessShell: this.preferHeadlessShell,
       });
-      backend = selectCdpBrowserBackend({
-        explicitChromeBin,
-        enginePreference,
-        cefEndpoint,
-        fullCodecSystemBin,
-        fallbackChromiumBin,
-      });
     }
+    binaryDiscoveryCache = {
+      key,
+      expiresAt: now + BINARY_DISCOVERY_TTL_MS,
+      cefEndpoint,
+      fullCodecSystemBin,
+      fallbackChromiumBin,
+    };
+    return {
+      explicitChromeBin,
+      enginePreference,
+      cefEndpoint,
+      fullCodecSystemBin,
+      fallbackChromiumBin,
+    };
+  }
+
+  async resolveBinaryInfo(): Promise<{ bin: string | null; isHeadlessShell: boolean; profileDir: string }> {
+    const disc = await this.discoverBackendsCached();
+    const backend = selectCdpBrowserBackend({
+      explicitChromeBin: disc.explicitChromeBin,
+      enginePreference: disc.enginePreference,
+      cefEndpoint: disc.cefEndpoint,
+      fullCodecSystemBin: disc.fullCodecSystemBin,
+      fallbackChromiumBin:
+        disc.fallbackChromiumBin ??
+        (this.browserBinPath && !/herdr-pocket-cef/i.test(this.browserBinPath) ? this.browserBinPath : null),
+    });
     if (backend?.kind === "cef") {
       return {
         bin: `herdr-pocket-cef (${backend.endpoint.cefVersion ?? "158"})`,
@@ -2438,11 +2553,29 @@ export class CdpBrowserPool {
     });
   }
 
+  private disposeStandbySessions(closeRemoteTargets = true): void {
+    if (this.standbyRefillTimer) {
+      clearTimeout(this.standbyRefillTimer);
+      this.standbyRefillTimer = null;
+    }
+    const list = this.standbySessions.splice(0);
+    for (const s of list) {
+      this.standbyTargetIds.delete(s.targetId);
+      s.close();
+      if (closeRemoteTargets) {
+        void this.browserCdpRaw("Target.closeTarget", { targetId: s.targetId }).catch(() => {});
+      }
+    }
+    this.standbyTargetIds.clear();
+  }
+
   private cleanupSharedBrowser(killProc = true): void {
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
     }
+    this.disposeStandbySessions(false);
+    this.cachedBrowserUa = null;
     for (const p of this.browserPending.values()) {
       clearTimeout(p.timer);
       p.reject(new Error("浏览器已关闭"));
@@ -2491,35 +2624,55 @@ export class CdpBrowserPool {
     const startPromise = (async () => {
       this.cleanupSharedBrowser(true);
 
-      // Codec-aware backend selection: prefer full-codec system Chrome/Edge/Brave/Arc over
-      // codec-less stock CEF in "auto" mode, while honoring HERDR_POCKET_CHROME_BIN,
-      // HERDR_POCKET_BROWSER_ENGINE, full-codec CEF, and fallback Chromium binaries.
+      // Codec-aware backend selection (cached with short TTL to eliminate repeated 700ms probes).
       const explicitChromeBin = this.hasExplicitChromeOverride() ? process.env.HERDR_POCKET_CHROME_BIN! : null;
       const enginePreference = process.env.HERDR_POCKET_BROWSER_ENGINE ?? "auto";
-      const cefEndpoint = explicitChromeBin ? null : await discoverRunningCefCdpEndpoint();
-      const fullCodecSystemBin = explicitChromeBin
-        ? null
-        : await findFullCodecChromiumBinary(process.platform, process.env);
-      let backend = selectCdpBrowserBackend({
-        explicitChromeBin,
-        enginePreference,
-        cefEndpoint,
-        fullCodecSystemBin,
-        fallbackChromiumBin: null,
-      });
-      if (!backend || (enginePreference.trim().toLowerCase() === "system" && backend.kind === "cef")) {
-        const fallbackChromiumBin = await findChromiumBinary(process.platform, process.env, {
-          preferHeadlessShell: this.preferHeadlessShell,
-        });
-        backend = selectCdpBrowserBackend({
+      const cacheKey = `${process.platform}|${explicitChromeBin ?? ""}|${enginePreference}|${this.preferHeadlessShell ? "1" : "0"}`;
+      const now = Date.now();
+      let cefEndpoint: RunningCefEndpoint | null;
+      let fullCodecSystemBin: string | null;
+      let fallbackChromiumBin: string | null;
+      if (binaryDiscoveryCache && binaryDiscoveryCache.key === cacheKey && binaryDiscoveryCache.expiresAt > now) {
+        cefEndpoint = binaryDiscoveryCache.cefEndpoint;
+        fullCodecSystemBin = binaryDiscoveryCache.fullCodecSystemBin;
+        fallbackChromiumBin = binaryDiscoveryCache.fallbackChromiumBin;
+      } else {
+        [cefEndpoint, fullCodecSystemBin] = explicitChromeBin
+          ? [null, null]
+          : await Promise.all([
+              discoverRunningCefCdpEndpoint(),
+              findFullCodecChromiumBinary(process.platform, process.env),
+            ]);
+        fallbackChromiumBin = null;
+        const preliminary = selectCdpBrowserBackend({
           explicitChromeBin,
           enginePreference,
           cefEndpoint,
           fullCodecSystemBin,
-          fallbackChromiumBin,
+          fallbackChromiumBin: null,
         });
+        if (!preliminary || (enginePreference.trim().toLowerCase() === "system" && preliminary.kind === "cef")) {
+          fallbackChromiumBin = await findChromiumBinary(process.platform, process.env, {
+            preferHeadlessShell: this.preferHeadlessShell,
+          });
+        }
+        binaryDiscoveryCache = {
+          key: cacheKey,
+          expiresAt: now + BINARY_DISCOVERY_TTL_MS,
+          cefEndpoint,
+          fullCodecSystemBin,
+          fallbackChromiumBin,
+        };
       }
+      const backend = selectCdpBrowserBackend({
+        explicitChromeBin,
+        enginePreference,
+        cefEndpoint,
+        fullCodecSystemBin,
+        fallbackChromiumBin,
+      });
       if (!backend) {
+        clearBinaryDiscoveryCache();
         throw new Error("未检测到 CEF 浏览器插件或本机 Chrome / Chromium / Edge");
       }
 
@@ -2609,56 +2762,7 @@ export class CdpBrowserPool {
       });
 
       bws.on("message", (raw) => {
-        let msg: any;
-        try {
-          msg = JSON.parse(String(raw));
-        } catch {
-          return;
-        }
-        if (typeof msg.id === "number") {
-          const p = this.browserPending.get(msg.id);
-          if (!p) return;
-          this.browserPending.delete(msg.id);
-          clearTimeout(p.timer);
-          if (msg.error) p.reject(new Error(msg.error.message || "Browser CDP error"));
-          else p.resolve(msg.result);
-          return;
-        }
-        if (typeof msg.method === "string") {
-          for (const tap of this.browserEventTaps) {
-            try {
-              tap(msg.method, msg.params);
-            } catch {
-              // listeners must never break the shared browser channel
-            }
-          }
-        }
-        if (msg.method === "Target.targetCreated") {
-          const ti = msg.params?.targetInfo;
-          if (ti?.type === "page" && typeof ti.targetId === "string" && !this.sessionsByTargetId.has(ti.targetId)) {
-            if (ti.openerId || ti.browserContextId) {
-              const popup: PopupTargetInfo = {
-                targetId: ti.targetId,
-                ...(typeof ti.openerId === "string" ? { openerId: ti.openerId } : {}),
-                ...(typeof ti.browserContextId === "string" ? { browserContextId: ti.browserContextId } : {}),
-                url: typeof ti.url === "string" ? ti.url : "about:blank",
-                title: typeof ti.title === "string" ? ti.title : "",
-              };
-              for (const cb of this.popupListeners) cb(popup);
-            }
-          }
-        } else if (msg.method === "Target.targetDestroyed") {
-          const tid = typeof msg.params?.targetId === "string" ? msg.params.targetId : "";
-          if (tid) {
-            const s = this.sessionsByTargetId.get(tid);
-            if (s) {
-              this.sessionsByTargetId.delete(tid);
-              this.sessions.delete(s.portalId);
-              s.close();
-            }
-            for (const cb of this.destroyedListeners) cb(tid);
-          }
-        }
+        this.handleBrowserWsMessage(raw);
       });
 
       bws.on("close", () => {
@@ -2670,6 +2774,7 @@ export class CdpBrowserPool {
       await this.browserCdpRaw("Target.setDiscoverTargets", { discover: true }).catch(() => {});
     })()
       .catch((err) => {
+        clearBinaryDiscoveryCache();
         this.cleanupSharedBrowser(true);
         throw err;
       })
@@ -2681,6 +2786,78 @@ export class CdpBrowserPool {
 
     this.browserStarting = startPromise;
     return startPromise;
+  }
+
+  private handleBrowserWsMessage(raw: unknown): void {
+    let msg: any;
+    try {
+      msg = JSON.parse(String(raw));
+    } catch {
+      return;
+    }
+    if (typeof msg.id === "number") {
+      const p = this.browserPending.get(msg.id);
+      if (!p) return;
+      this.browserPending.delete(msg.id);
+      clearTimeout(p.timer);
+      if (msg.error) p.reject(new Error(msg.error.message || "Browser CDP error"));
+      else p.resolve(msg.result);
+      return;
+    }
+    if (typeof msg.method === "string") {
+      for (const tap of this.browserEventTaps) {
+        try {
+          tap(msg.method, msg.params);
+        } catch {
+          // listeners must never break the shared browser channel
+        }
+      }
+    }
+    if (msg.method === "Target.targetCreated") {
+      const ti = msg.params?.targetInfo;
+      if (
+        ti?.type === "page" &&
+        typeof ti.targetId === "string" &&
+        !this.sessionsByTargetId.has(ti.targetId) &&
+        !this.standbyTargetIds.has(ti.targetId)
+      ) {
+        // Suppress popup notifications for internal warm standby `about:blank` targets created by this pool.
+        if (this.creatingStandbyCount > 0 && !ti.openerId && (!ti.url || ti.url === "about:blank")) {
+          this.standbyTargetIds.add(ti.targetId);
+          return;
+        }
+        if (ti.openerId || ti.browserContextId) {
+          const popup: PopupTargetInfo = {
+            targetId: ti.targetId,
+            ...(typeof ti.openerId === "string" ? { openerId: ti.openerId } : {}),
+            ...(typeof ti.browserContextId === "string" ? { browserContextId: ti.browserContextId } : {}),
+            url: typeof ti.url === "string" ? ti.url : "about:blank",
+            title: typeof ti.title === "string" ? ti.title : "",
+          };
+          for (const cb of this.popupListeners) cb(popup);
+        }
+      }
+    } else if (msg.method === "Target.targetDestroyed") {
+      const tid = typeof msg.params?.targetId === "string" ? msg.params.targetId : "";
+      if (tid) {
+        if (this.standbyTargetIds.delete(tid)) {
+          this.standbySessions = this.standbySessions.filter((s) => {
+            if (s.targetId === tid) {
+              s.close();
+              return false;
+            }
+            return true;
+          });
+        }
+        const s = this.sessionsByTargetId.get(tid);
+        if (s) {
+          this.sessionsByTargetId.delete(tid);
+          this.sessions.delete(s.portalId);
+          s.close();
+        }
+        for (const cb of this.destroyedListeners) cb(tid);
+      }
+    }
   }
 
   private async resolvePageWsUrl(targetId: string): Promise<string> {
@@ -2728,6 +2905,107 @@ export class CdpBrowserPool {
     }).catch(() => {});
   }
 
+  private async connectSessionFast(
+    session: CdpSession,
+    targetId: string,
+    opts: Parameters<CdpSession["connect"]>[1],
+  ): Promise<void> {
+    const connectOpts = {
+      ...opts,
+      precomputedUa: this.cachedBrowserUa,
+      onResolvedUa: (ua: { cleanUa: string; userAgentMetadata: ChromiumClientHintsMetadata }) => {
+        this.cachedBrowserUa = ua;
+      },
+    };
+    // Direct page WS eliminates the 80–640ms HTTP `/json/list` polling loop on standard Chromium targets.
+    if (this.browserHost && !this.attachedExternalCef) {
+      const directUrl = `ws://${this.browserHost}/devtools/page/${targetId}`;
+      try {
+        await session.connect(directUrl, connectOpts);
+        return;
+      } catch {
+        // Fall back to `/json/list` lookup only if direct WS was rejected.
+      }
+    }
+    const pageWsUrl = await this.resolvePageWsUrl(targetId);
+    await session.connect(pageWsUrl, connectOpts);
+  }
+
+  /**
+   * Pre-warms 1 connected `about:blank` page session in the persistent default context so the
+   * next `open()` claims it in milliseconds without paying target creation + CDP init latency.
+   * Standby targets are tracked in `standbyTargetIds` and never leak into popups or space lists.
+   */
+  async warmupStandbyPage(): Promise<void> {
+    if (this.attachedExternalCef) return;
+    if (this.standbySessions.some((s) => !s.closed)) return;
+    if (this.standbyWarming) return this.standbyWarming;
+    if (!this.browserWs || this.browserWs.readyState !== WebSocket.OPEN || !this.browserHost) {
+      return;
+    }
+    const task = (async () => {
+      this.creatingStandbyCount += 1;
+      let targetId: string | undefined;
+      try {
+        const created = (await this.browserCdpRaw("Target.createTarget", {
+          url: "about:blank",
+        })) as { targetId?: string };
+        targetId = created?.targetId;
+        if (!targetId) return;
+        this.standbyTargetIds.add(targetId);
+        const isSoftware = Boolean(this.browserBinPath && /headless[_-]?shell/i.test(this.browserBinPath));
+        const session = new CdpSession(`__standby__-${targetId}`, targetId, "about:blank", undefined, isSoftware);
+        try {
+          await this.connectSessionFast(session, targetId, {
+            skipInitialNavigate: true,
+            windowBoundsResize: (w, h) => this.syncTargetWindowBounds(targetId!, w, h),
+          });
+          if (!this.browserWs || this.browserWs.readyState !== WebSocket.OPEN || session.closed) {
+            this.standbyTargetIds.delete(targetId);
+            session.close();
+            void this.browserCdpRaw("Target.closeTarget", { targetId }).catch(() => {});
+            return;
+          }
+          this.standbySessions.push(session);
+        } catch {
+          this.standbyTargetIds.delete(targetId);
+          session.close();
+          void this.browserCdpRaw("Target.closeTarget", { targetId }).catch(() => {});
+        }
+      } catch {
+        if (targetId) this.standbyTargetIds.delete(targetId);
+      } finally {
+        this.creatingStandbyCount = Math.max(0, this.creatingStandbyCount - 1);
+      }
+    })().finally(() => {
+      if (this.standbyWarming === task) this.standbyWarming = null;
+    });
+    this.standbyWarming = task;
+    return task;
+  }
+
+  /** Schedules a debounced background refill of the 1-page warm standby pool. */
+  scheduleStandbyRefill(delayMs = 200): void {
+    if (this.attachedExternalCef || this.standbyRefillTimer) return;
+    if (this.standbySessions.some((s) => !s.closed)) return;
+    this.standbyRefillTimer = setTimeout(() => {
+      this.standbyRefillTimer = null;
+      void this.warmupStandbyPage().catch(() => {});
+    }, delayMs);
+    this.standbyRefillTimer.unref?.();
+  }
+
+  private claimStandbySession(portalId: string): CdpSession | null {
+    while (this.standbySessions.length > 0) {
+      const s = this.standbySessions.shift()!;
+      this.standbyTargetIds.delete(s.targetId);
+      if (s.closed) continue;
+      s.rebindPortalId(portalId);
+      return s;
+    }
+    return null;
+  }
+
   async attachExistingTarget(
     portalId: string,
     targetId: string,
@@ -2746,8 +3024,7 @@ export class CdpBrowserPool {
     await this.ensureSharedBrowser();
     const isSoftware = Boolean(this.browserBinPath && /headless[_-]?shell/i.test(this.browserBinPath));
     const session = new CdpSession(portalId, targetId, url, browserContextId, isSoftware);
-    const pageWsUrl = await this.resolvePageWsUrl(targetId);
-    await session.connect(pageWsUrl, {
+    await this.connectSessionFast(session, targetId, {
       skipInitialNavigate: true,
       skipDeviceMetricsOverride: opts?.skipDeviceMetricsOverride,
       externalResize: opts?.externalResize,
@@ -2839,11 +3116,11 @@ export class CdpBrowserPool {
   async open(
     portalId: string,
     url: string,
-    opts?: { browserContextId?: string; spaceId?: string },
+    opts?: { browserContextId?: string; spaceId?: string; fastOpen?: boolean },
   ): Promise<{ url: string; title: string; targetId: string }> {
     const existing = this.get(portalId);
     if (existing) {
-      await existing.navigateTo(url);
+      await existing.navigateTo(url, 15_000, { fastOpen: opts?.fastOpen });
       return { url: existing.url, title: existing.title, targetId: existing.targetId };
     }
 
@@ -2910,6 +3187,20 @@ export class CdpBrowserPool {
       }
     }
 
+    // Fast path: claim a pre-warmed connected `about:blank` page for the persistent default context (<10ms).
+    if (!opts?.browserContextId && !this.attachedExternalCef) {
+      const standby = this.claimStandbySession(portalId);
+      if (standby) {
+        this.sessions.set(portalId, standby);
+        this.sessionsByTargetId.set(standby.targetId, standby);
+        if (url && url !== "about:blank") {
+          await standby.navigateTo(url, 15_000, { fastOpen: opts?.fastOpen });
+        }
+        this.scheduleStandbyRefill();
+        return { url: standby.url, title: standby.title, targetId: standby.targetId };
+      }
+    }
+
     const created = (await this.browserCdpRaw("Target.createTarget", {
       url: "about:blank",
       ...(opts?.browserContextId ? { browserContextId: opts.browserContextId } : {}),
@@ -2920,12 +3211,15 @@ export class CdpBrowserPool {
     const isSoftware = Boolean(this.browserBinPath && /headless[_-]?shell/i.test(this.browserBinPath));
     const session = new CdpSession(portalId, targetId, url, opts?.browserContextId, isSoftware);
     try {
-      const pageWsUrl = await this.resolvePageWsUrl(targetId);
-      await session.connect(pageWsUrl, {
+      await this.connectSessionFast(session, targetId, {
+        fastOpen: opts?.fastOpen,
         windowBoundsResize: (w, h) => this.syncTargetWindowBounds(targetId, w, h),
       });
       this.sessions.set(portalId, session);
       this.sessionsByTargetId.set(targetId, session);
+      if (!opts?.browserContextId) {
+        this.scheduleStandbyRefill();
+      }
       return { url: session.url, title: session.title, targetId };
     } catch (err) {
       session.close();
@@ -2996,6 +3290,7 @@ export class CdpBrowserPool {
   }
 
   closeAll(): void {
+    this.disposeStandbySessions(true);
     for (const id of [...this.sessions.keys()]) {
       const s = this.sessions.get(id);
       if (s) {

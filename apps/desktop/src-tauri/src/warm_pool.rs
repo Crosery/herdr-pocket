@@ -1,0 +1,173 @@
+//! Bounded Warm Standby PTY Pool policy and POSIX-safe shell helpers.
+//!
+//! Pre-warms idle bare shells (`pocket.standby=1`) so `Cmd+T` / `Cmd+D` can claim a ready
+//! interactive shell in milliseconds instead of waiting 0.5–3s for shell rc startup.
+
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+pub const WARM_POOL_TARGET: usize = 2;
+pub const WARM_POOL_MAX_AGE: Duration = Duration::from_secs(600);
+pub const STANDBY_LABEL_KEY: &str = "pocket.standby";
+pub const STANDBY_LABEL_VAL: &str = "1";
+
+#[derive(Debug, Clone)]
+pub struct WarmShellEntry {
+    pub terminal: String,
+    pub channel: u32,
+    pub cwd: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub automatic_input: bool,
+    pub created_at: Instant,
+}
+
+#[derive(Debug)]
+pub struct WarmShellPool {
+    target: usize,
+    max_age: Duration,
+    entries: VecDeque<WarmShellEntry>,
+}
+
+impl Default for WarmShellPool {
+    fn default() -> Self {
+        Self::new(WARM_POOL_TARGET, WARM_POOL_MAX_AGE)
+    }
+}
+
+impl WarmShellPool {
+    pub fn new(target: usize, max_age: Duration) -> Self {
+        Self {
+            target,
+            max_age,
+            entries: VecDeque::with_capacity(target + 1),
+        }
+    }
+
+    pub fn target(&self) -> usize {
+        self.target
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn needs_refill(&self, now: Instant) -> bool {
+        let fresh = self
+            .entries
+            .iter()
+            .filter(|e| now.saturating_duration_since(e.created_at) < self.max_age)
+            .count();
+        fresh < self.target
+    }
+
+    /// Inserts a newly warmed shell. If capacity (`target`) is exceeded, evicts and returns
+    /// the oldest standby entry so the caller can close/kill it without leaking terminals.
+    pub fn push(&mut self, entry: WarmShellEntry) -> Option<WarmShellEntry> {
+        if self.target == 0 {
+            return Some(entry);
+        }
+        self.entries.push_back(entry);
+        if self.entries.len() > self.target {
+            self.entries.pop_front()
+        } else {
+            None
+        }
+    }
+
+    /// Removes and returns any expired standby entries for deterministic cleanup.
+    pub fn prune_expired(&mut self, now: Instant) -> Vec<WarmShellEntry> {
+        let mut expired = Vec::new();
+        let mut kept = VecDeque::with_capacity(self.entries.len());
+        while let Some(entry) = self.entries.pop_front() {
+            if now.saturating_duration_since(entry.created_at) >= self.max_age {
+                expired.push(entry);
+            } else {
+                kept.push_back(entry);
+            }
+        }
+        self.entries = kept;
+        expired
+    }
+
+    /// Claims the oldest still-fresh warm shell (so the shell that has had the most time to finish
+    /// `.zshrc` / prompt initialization is handed out first).
+    pub fn claim(&mut self, now: Instant) -> Option<WarmShellEntry> {
+        while let Some(entry) = self.entries.pop_front() {
+            if now.saturating_duration_since(entry.created_at) < self.max_age {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    /// Claims a fresh warm shell AND returns any expired entries skipped along the way.
+    pub fn claim_with_expired(&mut self, now: Instant) -> (Option<WarmShellEntry>, Vec<WarmShellEntry>) {
+        let expired = self.prune_expired(now);
+        let claimed = self.entries.pop_front();
+        (claimed, expired)
+    }
+
+    /// Removes an entry whose backing channel closed unexpectedly while idle.
+    pub fn remove_by_channel(&mut self, channel: u32) -> Option<WarmShellEntry> {
+        let idx = self.entries.iter().position(|e| e.channel == channel)?;
+        self.entries.remove(idx)
+    }
+
+    pub fn has_channel(&self, channel: u32) -> bool {
+        self.entries.iter().any(|e| e.channel == channel)
+    }
+
+    /// Drains all unclaimed entries (called on app shutdown / hc disconnect).
+    pub fn drain_all(&mut self) -> Vec<WarmShellEntry> {
+        self.entries.drain(..).collect()
+    }
+}
+
+/// Only bare interactive shells (no custom `argv`) can claim from the warm standby pool.
+pub fn should_use_warm_pool(argv: Option<&[String]>) -> bool {
+    match argv {
+        None => true,
+        Some(args) => args.is_empty(),
+    }
+}
+
+/// Builds a POSIX single-quoted `cd` + `clear` command for transitioning a warm standby shell
+/// to `target_cwd`. Returns `None` when already in `target_cwd` OR when `target_cwd` contains
+/// unsafe control characters (newlines/NUL), signaling caller to skip warm claim and cold-spawn.
+pub fn build_standby_cd_command(standby_cwd: &str, target_cwd: &str) -> Option<String> {
+    if target_cwd.is_empty() || standby_cwd == target_cwd {
+        return None;
+    }
+    if target_cwd.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let escaped = target_cwd.replace('\'', "'\\''");
+    // Leading space prevents polluting zsh/bash history under HIST_IGNORE_SPACE / ignorespace.
+    Some(format!(" cd '{escaped}' && clear\r"))
+}
+
+/// Builds the `terminal.label` map applied when claiming a standby shell:
+/// always clears `pocket.standby` (`""`) and attaches optional space/tab metadata.
+pub fn build_claim_labels(
+    space_name: Option<&str>,
+    space_id: Option<&str>,
+    tab_id: Option<&str>,
+) -> HashMap<String, String> {
+    let mut labels = HashMap::new();
+    labels.insert(STANDBY_LABEL_KEY.to_string(), String::new());
+    if let Some(sp) = space_name.map(str::trim).filter(|s| !s.is_empty()) {
+        labels.insert("where".to_string(), sp.to_string());
+    }
+    if let Some(sid) = space_id.map(str::trim).filter(|s| !s.is_empty()) {
+        labels.insert("herdr.space".to_string(), sid.to_string());
+    }
+    if let Some(tid) = tab_id.map(str::trim).filter(|s| !s.is_empty()) {
+        labels.insert("herdr.tab".to_string(), tid.to_string());
+    }
+    labels
+}

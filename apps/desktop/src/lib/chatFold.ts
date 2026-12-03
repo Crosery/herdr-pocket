@@ -738,12 +738,58 @@ type Intermediate =
  *   into a single cohesive `activity_group`.
  * - `"expanded"`: keeps every thinking block, system note, and tool group separate & open.
  */
-export function foldConvEvents(events: ConvEvent[], mode: ChatDisplayMode = "standard"): ChatRow[] {
+export interface IncrementalFoldCache {
+  mode: ChatDisplayMode;
+  prefixEventCount: number;
+  prefixEvents: ConvEvent[];
+  prefixRows: ChatRow[];
+  prefixCallIds: Set<string>;
+}
+
+export interface IncrementalFoldResult {
+  rows: ChatRow[];
+  cache: IncrementalFoldCache;
+  reusedPrefixRows: number;
+}
+
+interface InternalFoldResult {
+  rows: ChatRow[];
+  lastBarrierEventIdx: number;
+  lastBarrierRowCount: number;
+  barrierCallIds: Set<string>;
+}
+
+function finalizeRowsPass(rows: ChatRow[]): void {
+  let sawAssistantAfter = false;
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const r = rows[i]!;
+    if (r.kind === "assistant") {
+      sawAssistantAfter = true;
+    } else if (r.kind === "activity_group") {
+      const actualRunning = r.tools.some((t) => t.running);
+      const actualFailed = r.tools.filter((t) => t.isError).length;
+      if (r.running || actualRunning !== r.running || actualFailed !== r.failedCount) {
+        Object.assign(r, buildGroupMeta(r.tools, r.thoughts, r.notes));
+      }
+      r.hasFollowingAssistant = sawAssistantAfter && !r.running;
+    }
+  }
+}
+
+function foldConvEventsInternal(
+  events: ConvEvent[],
+  mode: ChatDisplayMode,
+  hasPriorNonTurnEndRow: boolean,
+): InternalFoldResult {
   const rows: ChatRow[] = [];
   const stepByCallId = new Map<string, ToolStep>();
   const openSteps: ToolStep[] = [];
   let sawResultSinceLastCall = false;
   let pending: Intermediate[] = [];
+  let lastBarrierEventIdx = -1;
+  let lastBarrierRowCount = 0;
+  let barrierCallIds = new Set<string>();
+  const seenCallIds = new Set<string>();
 
   const finalizeOpenSteps = () => {
     if (openSteps.length) {
@@ -967,6 +1013,11 @@ export function foldConvEvents(events: ConvEvent[], mode: ChatDisplayMode = "sta
           partial: e.partial,
           ...(e.model ? { model: e.model } : {}),
         });
+        // A non-empty assistant message closes open steps, flushes pending items, and stops
+        // `lookaheadCommandOutcome`, forming a mathematically safe incremental checkpoint.
+        lastBarrierEventIdx = i;
+        lastBarrierRowCount = rows.length;
+        barrierCallIds = new Set(seenCallIds);
         break;
       }
       case "reasoning": {
@@ -1062,11 +1113,13 @@ export function foldConvEvents(events: ConvEvent[], mode: ChatDisplayMode = "sta
           isError: false,
         };
         stepByCallId.set(e.call_id, step);
+        seenCallIds.add(e.call_id);
         openSteps.push(step);
         pending.push({ kind: "tool", id: e.id, ts: e.ts, pos: e.pos, step });
         break;
       }
       case "tool_result": {
+        seenCallIds.add(e.call_id);
         let existing = stepByCallId.get(e.call_id);
         // Handle upstream transcript FIFO call_id drift: if an ask_question tool call is still
         // running and this tool_result carries its A1:/A2: answers under an older call_id,
@@ -1112,7 +1165,8 @@ export function foldConvEvents(events: ConvEvent[], mode: ChatDisplayMode = "sta
       case "turn_end": {
         finalizeOpenSteps();
         flushPending();
-        if (rows.length && rows[rows.length - 1]?.kind !== "turn_end") {
+        const prevIsNonTurnEnd = rows.length > 0 ? rows[rows.length - 1]?.kind !== "turn_end" : hasPriorNonTurnEndRow;
+        if (prevIsNonTurnEnd) {
           rows.push({ kind: "turn_end", id: e.id, ts: e.ts, pos: e.pos });
         }
         break;
@@ -1123,19 +1177,103 @@ export function foldConvEvents(events: ConvEvent[], mode: ChatDisplayMode = "sta
   }
 
   flushPending();
-  let sawAssistantAfter = false;
-  for (let i = rows.length - 1; i >= 0; i -= 1) {
-    const r = rows[i]!;
-    if (r.kind === "assistant") {
-      sawAssistantAfter = true;
-    } else if (r.kind === "activity_group") {
-      const actualRunning = r.tools.some((t) => t.running);
-      const actualFailed = r.tools.filter((t) => t.isError).length;
-      if (r.running || actualRunning !== r.running || actualFailed !== r.failedCount) {
-        Object.assign(r, buildGroupMeta(r.tools, r.thoughts, r.notes));
+  finalizeRowsPass(rows);
+  return { rows, lastBarrierEventIdx, lastBarrierRowCount, barrierCallIds };
+}
+
+/**
+ * Pairs `tool_call` and `tool_result` by `call_id` and formats non-message activity
+ * according to the selected `ChatDisplayMode`:
+ * - `"standard"` (default): keeps each thinking block standalone (collapsed by default) and
+ *   folds contiguous tool runs or repeated retry/system notices.
+ * - `"compact"`: folds contiguous thinking, visible system notes, and tool runs chronologically
+ *   into a single cohesive `activity_group`.
+ * - `"expanded"`: keeps every thinking block, system note, and tool group separate & open.
+ */
+export function foldConvEvents(events: ConvEvent[], mode: ChatDisplayMode = "standard"): ChatRow[] {
+  return foldConvEventsInternal(events, mode, false).rows;
+}
+
+/**
+ * Incrementally folds `events` by reusing finalized, immutable prefix `ChatRow`s before the
+ * latest clean assistant-message barrier whenever no prefix event changed and no appended
+ * `tool_call`/`tool_result` collides with an earlier `call_id`.
+ * Preserves referential equality (`===`) on historical rows for React.memo and guarantees
+ * bit-for-bit structural equivalence with `foldConvEvents(events, mode)`.
+ */
+export function foldConvEventsIncremental(
+  prevCache: IncrementalFoldCache | null,
+  events: ConvEvent[],
+  mode: ChatDisplayMode = "standard",
+): IncrementalFoldResult {
+  if (
+    prevCache &&
+    prevCache.mode === mode &&
+    prevCache.prefixEventCount > 0 &&
+    events.length >= prevCache.prefixEventCount
+  ) {
+    let canReuse = true;
+    for (let k = 0; k < prevCache.prefixEventCount; k += 1) {
+      if (events[k] !== prevCache.prefixEvents[k]) {
+        canReuse = false;
+        break;
       }
-      r.hasFollowingAssistant = sawAssistantAfter && !r.running;
+    }
+    if (canReuse) {
+      for (let k = prevCache.prefixEventCount; k < events.length; k += 1) {
+        const ev = events[k]!;
+        if ((ev.kind === "tool_result" || ev.kind === "tool_call") && prevCache.prefixCallIds.has(ev.call_id)) {
+          canReuse = false;
+          break;
+        }
+      }
+    }
+    if (canReuse) {
+      const tailEvents = events.slice(prevCache.prefixEventCount);
+      const tailRes = foldConvEventsInternal(tailEvents, mode, true);
+      const combinedRows = tailRes.rows.length
+        ? [...prevCache.prefixRows, ...tailRes.rows]
+        : prevCache.prefixRows;
+
+      let nextCache: IncrementalFoldCache;
+      if (tailRes.lastBarrierEventIdx >= 0) {
+        const newPrefixEventCount = prevCache.prefixEventCount + tailRes.lastBarrierEventIdx + 1;
+        const newPrefixRows = [
+          ...prevCache.prefixRows,
+          ...tailRes.rows.slice(0, tailRes.lastBarrierRowCount),
+        ];
+        const mergedCallIds = new Set(prevCache.prefixCallIds);
+        for (const cid of tailRes.barrierCallIds) mergedCallIds.add(cid);
+        nextCache = {
+          mode,
+          prefixEventCount: newPrefixEventCount,
+          prefixEvents: events.slice(0, newPrefixEventCount),
+          prefixRows: newPrefixRows,
+          prefixCallIds: mergedCallIds,
+        };
+      } else {
+        nextCache = prevCache;
+      }
+      return {
+        rows: combinedRows,
+        cache: nextCache,
+        reusedPrefixRows: prevCache.prefixRows.length,
+      };
     }
   }
-  return rows;
+
+  const full = foldConvEventsInternal(events, mode, false);
+  const prefixEventCount = full.lastBarrierEventIdx >= 0 ? full.lastBarrierEventIdx + 1 : 0;
+  const cache: IncrementalFoldCache = {
+    mode,
+    prefixEventCount,
+    prefixEvents: prefixEventCount > 0 ? events.slice(0, prefixEventCount) : [],
+    prefixRows: prefixEventCount > 0 ? full.rows.slice(0, full.lastBarrierRowCount) : [],
+    prefixCallIds: prefixEventCount > 0 ? full.barrierCallIds : new Set(),
+  };
+  return {
+    rows: full.rows,
+    cache,
+    reusedPrefixRows: 0,
+  };
 }

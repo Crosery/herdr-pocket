@@ -17,6 +17,13 @@ import {
   VolumeX,
 } from "lucide-react";
 import { formatMediaTimecode } from "../lib/filePreview";
+import {
+  createMediaScrubController,
+  createSingleFrameLoop,
+  releaseMediaElement,
+  resolveLiveMediaDuration,
+  type MediaScrubController,
+} from "../lib/mediaPlayerController";
 import { PocketSelect, type SelectOption } from "./PocketUI";
 import "../styles/media-player.css";
 
@@ -31,6 +38,7 @@ const SPEED_OPTIONS: SelectOption[] = [
 ];
 
 const FRAME_STEP_SEC = 1 / 30;
+const SCRUB_SEEK_THROTTLE_MS = 65;
 
 function readBufferedPct(el: HTMLMediaElement, duration: number): number {
   if (!Number.isFinite(duration) || duration <= 0 || el.buffered.length === 0) return 0;
@@ -48,7 +56,20 @@ function clampRatio(clientX: number, rect: DOMRect): number {
   return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
 }
 
-/** Custom non-occluding studio video player with 60/120fps scrubber, frame-step, speed, PiP & keyboard shortcuts. */
+function fastSeekIfAvailable(el: HTMLMediaElement, targetSec: number): void {
+  const fast = (el as HTMLMediaElement & { fastSeek?: (t: number) => void }).fastSeek;
+  if (typeof fast === "function") {
+    try {
+      fast.call(el, targetSec);
+      return;
+    } catch {
+      // Fall back to standard currentTime assignment when fastSeek is rejected.
+    }
+  }
+  el.currentTime = targetSec;
+}
+
+/** Custom non-occluding studio video player with 120fps coalesced scrubber, frame-step, speed, PiP & keyboard shortcuts. */
 export function PocketVideoPlayer({
   src,
   title,
@@ -59,7 +80,7 @@ export function PocketVideoPlayer({
   src: string;
   title?: string;
   autoPlay?: boolean;
-  onError?: () => void;
+  onError?: (mediaErrorCode?: number) => void;
   extraActions?: ReactNode;
 }) {
   const shellRef = useRef<HTMLDivElement>(null);
@@ -81,9 +102,13 @@ export function PocketVideoPlayer({
   const [pulseIcon, setPulseIcon] = useState<"play" | "pause" | null>(null);
   const [hasError, setHasError] = useState(false);
 
-  const draggingRef = useRef(false);
+  const rateRef = useRef(rate);
+  rateRef.current = rate;
+  const durationRef = useRef(duration);
+  durationRef.current = duration;
   const idleTimerRef = useRef(0);
   const pulseTimerRef = useRef(0);
+  const scrubCtrlRef = useRef<MediaScrubController | null>(null);
 
   const paintScrub = useCallback((curTime: number, dur: number, bufferedPct?: number) => {
     const el = scrubRef.current;
@@ -100,6 +125,24 @@ export function PocketVideoPlayer({
     }
   }, []);
 
+  if (!scrubCtrlRef.current) {
+    scrubCtrlRef.current = createMediaScrubController({
+      throttleMs: SCRUB_SEEK_THROTTLE_MS,
+      onPaint: (target) => {
+        const dur = resolveLiveMediaDuration(videoRef.current, durationRef.current);
+        paintScrub(target, dur);
+      },
+      onFastSeek: (target) => {
+        const v = videoRef.current;
+        if (v && Number.isFinite(target)) fastSeekIfAvailable(v, target);
+      },
+      onExactSeek: (target) => {
+        const v = videoRef.current;
+        if (v && Number.isFinite(target)) v.currentTime = target;
+      },
+    });
+  }
+
   const flashPulse = useCallback((kind: "play" | "pause") => {
     setPulseIcon(kind);
     window.clearTimeout(pulseTimerRef.current);
@@ -110,13 +153,14 @@ export function PocketVideoPlayer({
     setHudIdle(false);
     window.clearTimeout(idleTimerRef.current);
     idleTimerRef.current = window.setTimeout(() => {
-      if (videoRef.current && !videoRef.current.paused && !draggingRef.current) {
+      if (videoRef.current && !videoRef.current.paused && !scrubCtrlRef.current?.isDragging()) {
         setHudIdle(true);
       }
     }, 2200);
   }, []);
 
   useEffect(() => {
+    scrubCtrlRef.current?.cancel();
     setHasError(false);
     setPlaying(false);
     setWaiting(false);
@@ -125,13 +169,25 @@ export function PocketVideoPlayer({
     paintScrub(0, 0, 0);
   }, [paintScrub, src]);
 
-  // 60/120fps direct CSS variable sync without React re-renders during playback
+  // Apply playbackRate independently without tearing down media event listeners.
+  useEffect(() => {
+    const v = videoRef.current;
+    if (v) v.playbackRate = Number(rate) || 1;
+  }, [rate]);
+
+  // Release hardware video decoder and Range stream cleanly on unmount.
+  useEffect(() => {
+    const v = videoRef.current;
+    return () => {
+      releaseMediaElement(v);
+    };
+  }, []);
+
+  // 60/120fps direct CSS variable sync with strict single active frame-loop invariant.
   useEffect(() => {
     const v = videoRef.current;
     if (!v) return;
     let alive = true;
-    let rafId = 0;
-    let rvfcId = 0;
     const anyV = v as HTMLVideoElement & {
       requestVideoFrameCallback?: (cb: () => void) => number;
       cancelVideoFrameCallback?: (id: number) => void;
@@ -139,53 +195,62 @@ export function PocketVideoPlayer({
 
     const syncNow = () => {
       if (!alive) return;
-      const dur = Number.isFinite(v.duration) ? v.duration : 0;
-      if (!draggingRef.current) {
+      const dur = resolveLiveMediaDuration(v, durationRef.current);
+      if (!scrubCtrlRef.current?.isDragging()) {
         paintScrub(v.currentTime, dur, readBufferedPct(v, dur));
       }
     };
 
-    const tickFrame = () => {
-      syncNow();
-      if (!alive || v.paused || v.ended) return;
-      if (typeof anyV.requestVideoFrameCallback === "function") {
-        rvfcId = anyV.requestVideoFrameCallback(() => {
-          rafId = requestAnimationFrame(tickFrame);
-        });
-      } else {
-        rafId = requestAnimationFrame(tickFrame);
-      }
-    };
+    const useRvfc = typeof anyV.requestVideoFrameCallback === "function" && typeof anyV.cancelVideoFrameCallback === "function";
+    const frameLoop = createSingleFrameLoop<number>({
+      schedule: (cb) => (useRvfc ? anyV.requestVideoFrameCallback!(cb) : requestAnimationFrame(cb)),
+      cancel: (id) => {
+        if (useRvfc) anyV.cancelVideoFrameCallback!(id);
+        else cancelAnimationFrame(id);
+      },
+      onTick: syncNow,
+      shouldContinue: () => alive && !v.paused && !v.ended,
+    });
 
     const onPlay = () => {
       setPlaying(true);
       setWaiting(false);
       pokeHud();
-      tickFrame();
+      frameLoop.start();
     };
     const onPause = () => {
       setPlaying(false);
       setWaiting(false);
       setHudIdle(false);
       window.clearTimeout(idleTimerRef.current);
+      frameLoop.stop();
       syncNow();
     };
     const onEnded = () => {
       setPlaying(false);
+      setWaiting(false);
       setHudIdle(false);
+      frameLoop.stop();
       syncNow();
     };
     const onLoadedMeta = () => {
-      const dur = Number.isFinite(v.duration) ? v.duration : 0;
+      const dur = resolveLiveMediaDuration(v, 0);
       setDuration(dur);
       if (v.videoWidth > 0 && v.videoHeight > 0) {
         setResolution(`${v.videoWidth}×${v.videoHeight}`);
       }
-      v.playbackRate = Number(rate) || 1;
+      v.playbackRate = Number(rateRef.current) || 1;
       syncNow();
     };
     const onProgress = () => syncNow();
-    const onSeeked = () => syncNow();
+    const onTimeUpdate = () => syncNow();
+    const onSeeked = () => {
+      setWaiting(false);
+      syncNow();
+      if (!v.paused && !v.ended && !frameLoop.isRunning()) {
+        frameLoop.start();
+      }
+    };
     const onWaiting = () => setWaiting(true);
     const onCanPlay = () => {
       setWaiting(false);
@@ -197,37 +262,38 @@ export function PocketVideoPlayer({
     };
 
     v.addEventListener("play", onPlay);
+    v.addEventListener("playing", onPlay);
     v.addEventListener("pause", onPause);
     v.addEventListener("ended", onEnded);
     v.addEventListener("loadedmetadata", onLoadedMeta);
     v.addEventListener("durationchange", onLoadedMeta);
     v.addEventListener("progress", onProgress);
+    v.addEventListener("timeupdate", onTimeUpdate);
     v.addEventListener("seeked", onSeeked);
     v.addEventListener("waiting", onWaiting);
     v.addEventListener("canplay", onCanPlay);
     v.addEventListener("volumechange", onVolumeChange);
 
     if (v.readyState >= 1) onLoadedMeta();
-    if (!v.paused) onPlay();
+    if (!v.paused && !v.ended) onPlay();
 
     return () => {
       alive = false;
-      cancelAnimationFrame(rafId);
-      if (rvfcId && typeof anyV.cancelVideoFrameCallback === "function") {
-        anyV.cancelVideoFrameCallback(rvfcId);
-      }
+      frameLoop.stop();
       v.removeEventListener("play", onPlay);
+      v.removeEventListener("playing", onPlay);
       v.removeEventListener("pause", onPause);
       v.removeEventListener("ended", onEnded);
       v.removeEventListener("loadedmetadata", onLoadedMeta);
       v.removeEventListener("durationchange", onLoadedMeta);
       v.removeEventListener("progress", onProgress);
+      v.removeEventListener("timeupdate", onTimeUpdate);
       v.removeEventListener("seeked", onSeeked);
       v.removeEventListener("waiting", onWaiting);
       v.removeEventListener("canplay", onCanPlay);
       v.removeEventListener("volumechange", onVolumeChange);
     };
-  }, [paintScrub, pokeHud, rate]);
+  }, [paintScrub, pokeHud]);
 
   useEffect(() => {
     const onFs = () => setFullscreen(document.fullscreenElement === shellRef.current);
@@ -252,22 +318,28 @@ export function PocketVideoPlayer({
     pokeHud();
   }, [flashPulse, pokeHud]);
 
-  const seekBy = useCallback((deltaSec: number) => {
-    const v = videoRef.current;
-    if (!v) return;
-    const dur = Number.isFinite(v.duration) ? v.duration : duration;
-    const next = Math.min(dur || Infinity, Math.max(0, v.currentTime + deltaSec));
-    v.currentTime = next;
-    paintScrub(next, dur);
-    pokeHud();
-  }, [duration, paintScrub, pokeHud]);
+  const seekBy = useCallback(
+    (deltaSec: number) => {
+      const v = videoRef.current;
+      if (!v) return;
+      const dur = resolveLiveMediaDuration(v, durationRef.current);
+      const next = Math.min(dur || Infinity, Math.max(0, v.currentTime + deltaSec));
+      v.currentTime = next;
+      paintScrub(next, dur);
+      pokeHud();
+    },
+    [paintScrub, pokeHud],
+  );
 
-  const stepFrame = useCallback((dir: -1 | 1) => {
-    const v = videoRef.current;
-    if (!v) return;
-    if (!v.paused) v.pause();
-    seekBy(dir * FRAME_STEP_SEC);
-  }, [seekBy]);
+  const stepFrame = useCallback(
+    (dir: -1 | 1) => {
+      const v = videoRef.current;
+      if (!v) return;
+      if (!v.paused) v.pause();
+      seekBy(dir * FRAME_STEP_SEC);
+    },
+    [seekBy],
+  );
 
   const toggleMute = useCallback(() => {
     const v = videoRef.current;
@@ -320,13 +392,14 @@ export function PocketVideoPlayer({
 
   const updateTipAt = useCallback((clientX: number, rect: DOMRect) => {
     const ratio = clampRatio(clientX, rect);
+    const dur = resolveLiveMediaDuration(videoRef.current, durationRef.current);
     const tip = tipRef.current;
     if (tip) {
       tip.style.left = `${(ratio * 100).toFixed(2)}%`;
-      tip.textContent = formatMediaTimecode(ratio * duration);
+      tip.textContent = formatMediaTimecode(ratio * dur);
     }
-    return ratio;
-  }, [duration]);
+    return { ratio, dur };
+  }, []);
 
   const VolumeIcon = muted || volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
 
@@ -340,6 +413,7 @@ export function PocketVideoPlayer({
       onKeyDown={(e) => {
         if (e.metaKey || e.ctrlKey || e.altKey) return;
         const k = e.key.toLowerCase();
+        const dur = resolveLiveMediaDuration(videoRef.current, durationRef.current);
         if (k === " " || k === "k") {
           e.preventDefault();
           togglePlay();
@@ -373,11 +447,11 @@ export function PocketVideoPlayer({
         } else if (e.key === "Home" && videoRef.current) {
           e.preventDefault();
           videoRef.current.currentTime = 0;
-          paintScrub(0, duration);
-        } else if (e.key === "End" && videoRef.current && duration > 0) {
+          paintScrub(0, dur);
+        } else if (e.key === "End" && videoRef.current && dur > 0) {
           e.preventDefault();
-          videoRef.current.currentTime = duration;
-          paintScrub(duration, duration);
+          videoRef.current.currentTime = dur;
+          paintScrub(dur, dur);
         }
       }}
     >
@@ -397,9 +471,10 @@ export function PocketVideoPlayer({
           loop={loop}
           playsInline
           preload="metadata"
-          onError={() => {
+          onError={(e) => {
             setHasError(true);
-            onError?.();
+            setWaiting(false);
+            onError?.(e.currentTarget.error?.code);
           }}
         />
         {hasError ? (
@@ -428,32 +503,29 @@ export function PocketVideoPlayer({
           onPointerDown={(e) => {
             const bar = e.currentTarget;
             bar.setPointerCapture(e.pointerId);
-            draggingRef.current = true;
-            const rect = bar.getBoundingClientRect();
-            const ratio = updateTipAt(e.clientX, rect);
-            const target = ratio * duration;
-            paintScrub(target, duration);
-            if (videoRef.current && Number.isFinite(target)) videoRef.current.currentTime = target;
+            const { ratio, dur } = updateTipAt(e.clientX, bar.getBoundingClientRect());
+            scrubCtrlRef.current?.start(ratio * dur);
           }}
           onPointerMove={(e) => {
             const bar = e.currentTarget;
-            const rect = bar.getBoundingClientRect();
-            const ratio = updateTipAt(e.clientX, rect);
-            if (!draggingRef.current) return;
-            const target = ratio * duration;
-            paintScrub(target, duration);
-            if (videoRef.current && Number.isFinite(target)) videoRef.current.currentTime = target;
+            const { ratio, dur } = updateTipAt(e.clientX, bar.getBoundingClientRect());
+            if (!scrubCtrlRef.current?.isDragging()) return;
+            scrubCtrlRef.current.move(ratio * dur);
           }}
           onPointerUp={(e) => {
-            draggingRef.current = false;
+            const bar = e.currentTarget;
+            const { ratio, dur } = updateTipAt(e.clientX, bar.getBoundingClientRect());
+            if (scrubCtrlRef.current?.isDragging()) {
+              scrubCtrlRef.current.commit(ratio * dur);
+            }
             try {
-              e.currentTarget.releasePointerCapture(e.pointerId);
+              bar.releasePointerCapture(e.pointerId);
             } catch {
               // ignore
             }
           }}
           onPointerCancel={() => {
-            draggingRef.current = false;
+            scrubCtrlRef.current?.cancel();
           }}
         >
           <div className="pk-scrub-track">
@@ -600,7 +672,7 @@ export function PocketVideoPlayer({
   );
 }
 
-/** Styled Pocket studio audio player matching desktop visual design rules. */
+/** Styled Pocket studio audio player with full lifecycle parity, 120fps coalesced scrubbing & zero seeked->pause regressions. */
 export function PocketAudioPlayer({
   src,
   title,
@@ -611,25 +683,36 @@ export function PocketAudioPlayer({
   src: string;
   title?: string;
   autoPlay?: boolean;
-  onError?: () => void;
+  onError?: (mediaErrorCode?: number) => void;
   extraActions?: ReactNode;
 }) {
   const audioRef = useRef<HTMLAudioElement>(null);
   const scrubRef = useRef<HTMLDivElement>(null);
+  const tipRef = useRef<HTMLDivElement>(null);
   const timeRef = useRef<HTMLSpanElement>(null);
-  const draggingRef = useRef(false);
 
   const [playing, setPlaying] = useState(false);
+  const [waiting, setWaiting] = useState(false);
   const [duration, setDuration] = useState(0);
   const [muted, setMuted] = useState(false);
   const [volume, setVolume] = useState(1);
   const [rate, setRate] = useState("1");
   const [loop, setLoop] = useState(false);
+  const [hasError, setHasError] = useState(false);
 
-  const paintScrub = useCallback((cur: number, dur: number) => {
+  const rateRef = useRef(rate);
+  rateRef.current = rate;
+  const durationRef = useRef(duration);
+  durationRef.current = duration;
+  const scrubCtrlRef = useRef<MediaScrubController | null>(null);
+
+  const paintScrub = useCallback((cur: number, dur: number, bufferedPct?: number) => {
     const pct = dur > 0 ? Math.min(100, Math.max(0, (cur / dur) * 100)) : 0;
     if (scrubRef.current) {
       scrubRef.current.style.setProperty("--pk-pct", `${pct.toFixed(3)}%`);
+      if (bufferedPct !== undefined) {
+        scrubRef.current.style.setProperty("--pk-buf", `${bufferedPct.toFixed(2)}%`);
+      }
       scrubRef.current.setAttribute("aria-valuenow", String(Math.round(cur * 100) / 100));
     }
     if (timeRef.current) {
@@ -637,32 +720,101 @@ export function PocketAudioPlayer({
     }
   }, []);
 
+  if (!scrubCtrlRef.current) {
+    scrubCtrlRef.current = createMediaScrubController({
+      throttleMs: SCRUB_SEEK_THROTTLE_MS,
+      onPaint: (target) => {
+        const dur = resolveLiveMediaDuration(audioRef.current, durationRef.current);
+        paintScrub(target, dur);
+      },
+      onExactSeek: (target) => {
+        const a = audioRef.current;
+        if (a && Number.isFinite(target)) a.currentTime = target;
+      },
+    });
+  }
+
+  // Reset UI & scrubber cleanly whenever track `src` changes.
+  useEffect(() => {
+    scrubCtrlRef.current?.cancel();
+    setHasError(false);
+    setPlaying(false);
+    setWaiting(false);
+    setDuration(0);
+    paintScrub(0, 0, 0);
+  }, [paintScrub, src]);
+
+  // Apply playbackRate independently without tearing down event listeners.
+  useEffect(() => {
+    const a = audioRef.current;
+    if (a) a.playbackRate = Number(rate) || 1;
+  }, [rate]);
+
+  // Stop audio and release underlying stream on unmount so ghost music never persists.
+  useEffect(() => {
+    const a = audioRef.current;
+    return () => {
+      releaseMediaElement(a);
+    };
+  }, []);
+
   useEffect(() => {
     const a = audioRef.current;
     if (!a) return;
     let alive = true;
-    let rafId = 0;
 
-    const tick = () => {
+    const syncNow = () => {
       if (!alive) return;
-      const dur = Number.isFinite(a.duration) ? a.duration : 0;
-      if (!draggingRef.current) paintScrub(a.currentTime, dur);
-      if (!a.paused && !a.ended) rafId = requestAnimationFrame(tick);
+      const dur = resolveLiveMediaDuration(a, durationRef.current);
+      if (!scrubCtrlRef.current?.isDragging()) {
+        paintScrub(a.currentTime, dur, readBufferedPct(a, dur));
+      }
     };
+
+    const frameLoop = createSingleFrameLoop<number>({
+      schedule: (cb) => requestAnimationFrame(cb),
+      cancel: (id) => cancelAnimationFrame(id),
+      onTick: syncNow,
+      shouldContinue: () => alive && !a.paused && !a.ended,
+    });
 
     const onPlay = () => {
       setPlaying(true);
-      tick();
+      setWaiting(false);
+      frameLoop.start();
     };
     const onPause = () => {
       setPlaying(false);
-      paintScrub(a.currentTime, Number.isFinite(a.duration) ? a.duration : 0);
+      setWaiting(false);
+      frameLoop.stop();
+      syncNow();
     };
-    const onMeta = () => {
-      const dur = Number.isFinite(a.duration) ? a.duration : 0;
+    const onEnded = () => {
+      setPlaying(false);
+      setWaiting(false);
+      frameLoop.stop();
+      syncNow();
+    };
+    const onLoadedMeta = () => {
+      const dur = resolveLiveMediaDuration(a, 0);
       setDuration(dur);
-      a.playbackRate = Number(rate) || 1;
-      paintScrub(a.currentTime, dur);
+      a.playbackRate = Number(rateRef.current) || 1;
+      syncNow();
+    };
+    const onProgress = () => syncNow();
+    const onTimeUpdate = () => syncNow();
+    // Dedicated seeked handler: never wire seeked to onPause (which falsely flipped playing=false!).
+    const onSeeked = () => {
+      setWaiting(false);
+      syncNow();
+      if (!a.paused && !a.ended && !frameLoop.isRunning()) {
+        frameLoop.start();
+      }
+    };
+    const onWaiting = () => setWaiting(true);
+    const onCanPlay = () => {
+      setWaiting(false);
+      syncNow();
     };
     const onVol = () => {
       setMuted(a.muted);
@@ -670,75 +822,196 @@ export function PocketAudioPlayer({
     };
 
     a.addEventListener("play", onPlay);
+    a.addEventListener("playing", onPlay);
     a.addEventListener("pause", onPause);
-    a.addEventListener("ended", onPause);
-    a.addEventListener("loadedmetadata", onMeta);
-    a.addEventListener("durationchange", onMeta);
-    a.addEventListener("seeked", onPause);
+    a.addEventListener("ended", onEnded);
+    a.addEventListener("loadedmetadata", onLoadedMeta);
+    a.addEventListener("durationchange", onLoadedMeta);
+    a.addEventListener("progress", onProgress);
+    a.addEventListener("timeupdate", onTimeUpdate);
+    a.addEventListener("seeked", onSeeked);
+    a.addEventListener("waiting", onWaiting);
+    a.addEventListener("canplay", onCanPlay);
     a.addEventListener("volumechange", onVol);
+
+    if (a.readyState >= 1) onLoadedMeta();
+    if (!a.paused && !a.ended) onPlay();
 
     return () => {
       alive = false;
-      cancelAnimationFrame(rafId);
+      frameLoop.stop();
       a.removeEventListener("play", onPlay);
+      a.removeEventListener("playing", onPlay);
       a.removeEventListener("pause", onPause);
-      a.removeEventListener("ended", onPause);
-      a.removeEventListener("loadedmetadata", onMeta);
-      a.removeEventListener("durationchange", onMeta);
-      a.removeEventListener("seeked", onPause);
+      a.removeEventListener("ended", onEnded);
+      a.removeEventListener("loadedmetadata", onLoadedMeta);
+      a.removeEventListener("durationchange", onLoadedMeta);
+      a.removeEventListener("progress", onProgress);
+      a.removeEventListener("timeupdate", onTimeUpdate);
+      a.removeEventListener("seeked", onSeeked);
+      a.removeEventListener("waiting", onWaiting);
+      a.removeEventListener("canplay", onCanPlay);
       a.removeEventListener("volumechange", onVol);
     };
-  }, [paintScrub, rate]);
+  }, [paintScrub]);
+
+  const togglePlay = useCallback(() => {
+    const a = audioRef.current;
+    if (!a) return;
+    if (a.paused || a.ended) void a.play().catch(() => {});
+    else a.pause();
+  }, []);
+
+  const seekBy = useCallback(
+    (deltaSec: number) => {
+      const a = audioRef.current;
+      if (!a) return;
+      const dur = resolveLiveMediaDuration(a, durationRef.current);
+      const next = Math.min(dur || Infinity, Math.max(0, a.currentTime + deltaSec));
+      a.currentTime = next;
+      paintScrub(next, dur);
+    },
+    [paintScrub],
+  );
+
+  const toggleMute = useCallback(() => {
+    const a = audioRef.current;
+    if (!a) return;
+    a.muted = !a.muted;
+    if (!a.muted && a.volume === 0) a.volume = 0.7;
+  }, []);
+
+  const toggleLoop = useCallback(() => {
+    setLoop((prev) => {
+      const next = !prev;
+      if (audioRef.current) audioRef.current.loop = next;
+      return next;
+    });
+  }, []);
+
+  const updateTipAt = useCallback((clientX: number, rect: DOMRect) => {
+    const ratio = clampRatio(clientX, rect);
+    const dur = resolveLiveMediaDuration(audioRef.current, durationRef.current);
+    const tip = tipRef.current;
+    if (tip) {
+      tip.style.left = `${(ratio * 100).toFixed(2)}%`;
+      tip.textContent = formatMediaTimecode(ratio * dur);
+    }
+    return { ratio, dur };
+  }, []);
 
   const VolumeIcon = muted || volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
 
   return (
-    <div className="pk-audio-card">
-      <audio ref={audioRef} src={src} autoPlay={autoPlay} loop={loop} onError={onError} />
+    <div
+      className="pk-audio-card"
+      tabIndex={0}
+      aria-label={title || "音频播放器"}
+      onKeyDown={(e) => {
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
+        const k = e.key.toLowerCase();
+        const dur = resolveLiveMediaDuration(audioRef.current, durationRef.current);
+        if (k === " " || k === "k") {
+          e.preventDefault();
+          togglePlay();
+        } else if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          seekBy(-5);
+        } else if (e.key === "ArrowRight") {
+          e.preventDefault();
+          seekBy(5);
+        } else if (k === "j") {
+          e.preventDefault();
+          seekBy(-10);
+        } else if (k === "l") {
+          e.preventDefault();
+          seekBy(10);
+        } else if (k === "m") {
+          e.preventDefault();
+          toggleMute();
+        } else if (k === "r") {
+          e.preventDefault();
+          toggleLoop();
+        } else if (e.key === "Home" && audioRef.current) {
+          e.preventDefault();
+          audioRef.current.currentTime = 0;
+          paintScrub(0, dur);
+        } else if (e.key === "End" && audioRef.current && dur > 0) {
+          e.preventDefault();
+          audioRef.current.currentTime = dur;
+          paintScrub(dur, dur);
+        }
+      }}
+    >
+      <audio
+        ref={audioRef}
+        src={src}
+        autoPlay={autoPlay}
+        loop={loop}
+        preload="metadata"
+        onError={(e) => {
+          setHasError(true);
+          setWaiting(false);
+          onError?.(e.currentTarget.error?.code);
+        }}
+      />
       <div className="pk-audio-top">
-        <span className="pk-audio-icon" aria-hidden>
-          <Music size={18} />
-        </span>
+        <div className="pk-audio-icon" aria-hidden="true">
+          {waiting ? <Loader2 size={16} className="pk-spin" /> : <Music size={18} />}
+        </div>
         <div className="pk-audio-title truncate" title={title}>{title || "音频文件"}</div>
         <span ref={timeRef} className="pk-vc-time num">00:00.00 / 00:00.00</span>
       </div>
+
+      {hasError ? (
+        <div className="pk-audio-status err" role="alert">
+          无法解码此音频流，可尝试用系统默认播放器打开
+        </div>
+      ) : null}
 
       <div
         ref={scrubRef}
         className="pk-scrub"
         role="slider"
         tabIndex={0}
-        aria-label="音频进度"
+        aria-label="播放进度"
         aria-valuemin={0}
         aria-valuemax={Math.max(1, Math.round(duration * 100) / 100)}
         aria-valuenow={0}
         onPointerDown={(e) => {
           const bar = e.currentTarget;
           bar.setPointerCapture(e.pointerId);
-          draggingRef.current = true;
-          const next = clampRatio(e.clientX, bar.getBoundingClientRect()) * duration;
-          paintScrub(next, duration);
-          if (audioRef.current && Number.isFinite(next)) audioRef.current.currentTime = next;
+          const { ratio, dur } = updateTipAt(e.clientX, bar.getBoundingClientRect());
+          scrubCtrlRef.current?.start(ratio * dur);
         }}
         onPointerMove={(e) => {
-          if (!draggingRef.current) return;
-          const next = clampRatio(e.clientX, e.currentTarget.getBoundingClientRect()) * duration;
-          paintScrub(next, duration);
-          if (audioRef.current && Number.isFinite(next)) audioRef.current.currentTime = next;
+          const bar = e.currentTarget;
+          const { ratio, dur } = updateTipAt(e.clientX, bar.getBoundingClientRect());
+          if (!scrubCtrlRef.current?.isDragging()) return;
+          scrubCtrlRef.current.move(ratio * dur);
         }}
         onPointerUp={(e) => {
-          draggingRef.current = false;
+          const bar = e.currentTarget;
+          const { ratio, dur } = updateTipAt(e.clientX, bar.getBoundingClientRect());
+          if (scrubCtrlRef.current?.isDragging()) {
+            scrubCtrlRef.current.commit(ratio * dur);
+          }
           try {
-            e.currentTarget.releasePointerCapture(e.pointerId);
+            bar.releasePointerCapture(e.pointerId);
           } catch {
             // ignore
           }
         }}
+        onPointerCancel={() => {
+          scrubCtrlRef.current?.cancel();
+        }}
       >
         <div className="pk-scrub-track">
+          <div className="pk-scrub-buf" />
           <div className="pk-scrub-fill" />
         </div>
         <div className="pk-scrub-thumb" />
+        <div ref={tipRef} className="pk-scrub-tip num">00:00.00</div>
       </div>
 
       <div className="pk-video-controls">
@@ -747,12 +1020,8 @@ export function PocketAudioPlayer({
             type="button"
             className="pk-vc-btn primary"
             aria-label={playing ? "暂停" : "播放"}
-            onClick={() => {
-              const a = audioRef.current;
-              if (!a) return;
-              if (a.paused || a.ended) void a.play().catch(() => {});
-              else a.pause();
-            }}
+            title={playing ? "暂停 (Space)" : "播放 (Space)"}
+            onClick={togglePlay}
           >
             {playing ? <Pause size={14} /> : <Play size={14} />}
           </button>
@@ -760,9 +1029,8 @@ export function PocketAudioPlayer({
             type="button"
             className="pk-vc-btn"
             aria-label="后退 5 秒"
-            onClick={() => {
-              if (audioRef.current) audioRef.current.currentTime = Math.max(0, audioRef.current.currentTime - 5);
-            }}
+            title="后退 5 秒 (←)"
+            onClick={() => seekBy(-5)}
           >
             <RotateCcw size={13} />
           </button>
@@ -770,9 +1038,8 @@ export function PocketAudioPlayer({
             type="button"
             className="pk-vc-btn"
             aria-label="前进 5 秒"
-            onClick={() => {
-              if (audioRef.current) audioRef.current.currentTime = Math.min(duration || Infinity, audioRef.current.currentTime + 5);
-            }}
+            title="前进 5 秒 (→)"
+            onClick={() => seekBy(5)}
           >
             <RotateCw size={13} />
           </button>
@@ -784,9 +1051,8 @@ export function PocketAudioPlayer({
               type="button"
               className="pk-vc-btn"
               aria-label={muted ? "取消静音" : "静音"}
-              onClick={() => {
-                if (audioRef.current) audioRef.current.muted = !audioRef.current.muted;
-              }}
+              title="静音 (M)"
+              onClick={toggleMute}
             >
               <VolumeIcon size={14} />
             </button>
@@ -837,13 +1103,8 @@ export function PocketAudioPlayer({
             className={`pk-vc-btn${loop ? " on" : ""}`}
             aria-label="循环播放"
             aria-pressed={loop}
-            onClick={() => {
-              setLoop((prev) => {
-                const next = !prev;
-                if (audioRef.current) audioRef.current.loop = next;
-                return next;
-              });
-            }}
+            title="循环播放 (R)"
+            onClick={toggleLoop}
           >
             <Repeat size={13} />
           </button>
