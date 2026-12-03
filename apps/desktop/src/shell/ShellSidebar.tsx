@@ -59,6 +59,15 @@ import {
 import { shortcutText } from "./shortcuts";
 import { SpatialHint } from "./useModifierHoldHints";
 import { buildHostSpaces, spaceColorVars, type SidebarSpace } from "./spaceSync";
+import { createSessionPrefetcher } from "../lib/sessionEventsCache";
+
+const sidebarSessionPrefetcher = createSessionPrefetcher((deviceId, agentKey, limit) =>
+  rpcCall(deviceId, "session.events", { agent: agentKey, limit }, 6_000),
+);
+
+function scheduleSessionPrefetch(deviceId: string, agentKey: string, sessionKey: string | null | undefined): void {
+  sidebarSessionPrefetcher.scheduleHover(deviceId, agentKey, sessionKey, 65);
+}
 
 const FOLD_KEY = "herdr-pocket-v3-folded";
 const SPACES_RATIO_KEY = "herdr-pocket-v3-spaces-ratio";
@@ -294,9 +303,13 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
       title={tooltipText}
       onMouseEnter={() => {
         if (showTopology && placement?.isSplit && placement.tabId) onHoverSplit(placement.tabId);
+        if (online && !agent.isShell && agent.sessionKey) {
+          scheduleSessionPrefetch(agent.deviceId, agent.key, agent.sessionKey);
+        }
       }}
       onMouseLeave={() => {
         if (showTopology && placement?.isSplit && placement.tabId) onHoverSplit(null);
+        sidebarSessionPrefetcher.cancelHover();
       }}
       onDragStart={(e) => startPanelDrag(e, { kind: "agent", agentKey: agent.key })}
       onDragEnd={() => endPanelDrag()}

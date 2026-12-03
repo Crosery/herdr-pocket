@@ -151,6 +151,24 @@ export function inferFallbackContextLimit(model?: string, harness?: string, cont
   if (/(?:gpt-5|gpt-6|codex)/.test(m) || h === "codex") {
     return contextTokens > 272_000 ? 1_000_000 : 272_000;
   }
+  if (/minimax-m3/.test(m) || h === "minimax" || h === "mcode" || h === "minimax-code") {
+    return contextTokens > 204_800 || /minimax-m3/.test(m) ? 1_000_000 : 204_800;
+  }
+  if (/deepseek-v4/.test(m)) {
+    return 1_048_576;
+  }
+  if (m.includes("deepseek") || h === "dsh") {
+    return contextTokens > 131_072 ? 1_048_576 : 131_072;
+  }
+  if (m.includes("mimo") || h === "mimocode" || h === "mimo") {
+    return contextTokens > 262_144 ? 1_000_000 : 262_144;
+  }
+  if (m.includes("kimi") || h === "kimi" || h === "kimi-code" || m.includes("qwen3") || h === "qwen" || h === "qoder") {
+    return contextTokens > 262_144 ? 1_000_000 : 262_144;
+  }
+  if (m.includes("grok") || h === "grok") {
+    return contextTokens > 256_000 ? 1_000_000 : 256_000;
+  }
   return 0;
 }
 

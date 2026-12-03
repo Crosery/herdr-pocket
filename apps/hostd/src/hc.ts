@@ -2,6 +2,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
   SHELL_HARNESSES,
+  inferHarnessFromArgv,
+  isKnownAgentHarness,
   normalizeStatus,
   parseTerminalChoices,
   type Agent,
@@ -1255,17 +1257,24 @@ export class HcAdapter extends EventEmitter {
     if (HcAdapter.terminalsSig(next) !== before) this.emit("change");
   }
 
-  /** Program running in the terminal, e.g. claude-code, omp, sh (on Windows without `.exe`). */
+  /** Program running in the terminal, e.g. claude-code, omp, minimax, sh (on Windows without `.exe`). */
   static harness(t: HcTerminal): string {
     if (t.status?.app) return t.status.app;
     const fg = programName(base(t.foreground?.argv?.[0]));
     const launched = programName(base(t.argv?.[0]));
+    const plain = (p: string) => RUNTIMES.has(p.toLowerCase()) || SHELL_HARNESSES.has(p.toLowerCase());
+    // Detect runtime-wrapped or dot-launcher CLIs (e.g. `node .../@minimax-ai/code/cli.js`,
+    // `.mcode-launcher`, `bun .../@deepseek-ai/dsh`, `sh .../mcode`) even when started inside a shell.
+    if (!fg || plain(fg) || fg.startsWith(".")) {
+      const inferredFg = inferHarnessFromArgv(t.foreground?.argv);
+      if (inferredFg) return inferredFg;
+    }
     // An agent installed by npm on Windows (claude.cmd) runs as node.exe, which is what the
     // foreground shows; the program is the one the terminal was started with. A runtime
     // started from a shell stays what it is.
-    const plain = (p: string) => RUNTIMES.has(p.toLowerCase()) || SHELL_HARNESSES.has(p.toLowerCase());
     if (launched && fg && RUNTIMES.has(fg.toLowerCase()) && !plain(launched)) return launched;
-    return fg || launched || "terminal";
+    if (fg) return fg;
+    return inferHarnessFromArgv(t.argv) || launched || "terminal";
   }
 
   /**
@@ -1328,9 +1337,13 @@ export class HcAdapter extends EventEmitter {
     if (restoredApp) harness = restoredApp;
     const exitedToShell = Boolean(restoredApp);
     const name = t.name?.trim() || meta?.name?.trim() || undefined;
-    // Only a program that reports its state is an agent with a conversation; a command run from the
-    // shell changes the foreground too, and must not read as the terminal switching programs.
-    const programPid = t.status && typeof t.foreground?.pid === "number" ? t.foreground.pid : undefined;
+    // Publish foreground PID for agents reporting status OR recognized coding-agent harnesses
+    // (e.g. mcode/minimax, mimo/mimocode, zcode, reasonix) whose CLI lacks a built-in hc status hook,
+    // while never tagging shells or generic foreground shell commands like `git status`.
+    const programPid =
+      (t.status || isKnownAgentHarness(harness)) && typeof t.foreground?.pid === "number"
+        ? t.foreground.pid
+        : undefined;
     const agent: Agent & { exitedToShell?: boolean } = {
       key: `${deviceId}/hc:${t.address}`,
       ...(programPid !== undefined ? { programPid } : {}),

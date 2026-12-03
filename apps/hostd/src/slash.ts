@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
-import type { SlashCommandItem } from "@herdr-pocket/protocol";
+import { canonicalUnifloHarnessId, type SlashCommandItem } from "@herdr-pocket/protocol";
 
 const CACHE_TTL_MS = 15_000;
 const cache = new Map<string, { at: number; commands: SlashCommandItem[] }>();
@@ -16,38 +16,9 @@ interface ScanDirSpec {
 }
 
 function normalizeHarness(harness: string): string {
-  const h = harness.trim().toLowerCase();
-  if (h.includes("claude")) return "claude";
-  if (h.includes("codex")) return "codex";
-  if (h.includes("antigravity") || h === "agy") return "antigravity";
-  if (h.includes("gemini")) return "gemini";
-  if (h.includes("deepseek") || h === "dsh") return "dsh";
-  if (h === "omp" || h.includes("oh-my-pi")) return "omp";
-  if (h === "pi" || h.includes("pi-mono")) return "pi";
-  if (h.includes("opencode")) return "opencode";
-  if (h.includes("kilo")) return "kilo";
-  if (h.includes("qoder")) return "qoder";
-  if (h.includes("qwen")) return "qwen";
-  if (h.includes("cursor")) return "cursor";
-  if (h.includes("cline")) return "cline";
-  if (h.includes("roo")) return "roo";
-  if (h.includes("kodu")) return "kodu";
-  if (h.includes("kiro")) return "kiro";
-  if (h.includes("kimi")) return "kimi";
-  if (h.includes("hermes")) return "hermes";
-  if (h.includes("grok")) return "grok";
-  if (h.includes("mimocode") || h === "mimo") return "mimocode";
-  if (h.includes("minimax")) return "minimax";
-  if (h.includes("codebuddy") || h === "cbc") return "codebuddy";
-  if (h.includes("workbuddy")) return "workbuddy";
-  if (h.includes("zcode")) return "zcode";
-  if (h.includes("reasonix")) return "reasonix";
-  if (h.includes("commandcode")) return "commandcode";
-  if (h.includes("copilot")) return "copilot";
-  if (h.includes("prime")) return "prime";
-  if (h.includes("crosery")) return "crosery";
-  if (h.includes("factory") || h === "droid") return "factory";
-  return h;
+  const canonical = canonicalUnifloHarnessId(harness);
+  if (canonical) return canonical;
+  return harness.trim().toLowerCase();
 }
 
 function parseMarkdownDescription(raw: string): { description: string; argHint?: string } {

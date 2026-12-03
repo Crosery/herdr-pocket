@@ -3,6 +3,7 @@ import { lstat, open as openAsync, realpath as realpathAsync } from "node:fs/pro
 import { homedir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import {
+  canonicalUnifloHarnessId,
   extractModelExplicitEffort,
   formatModelSwitchSummary,
   isCommandErrorOutput,
@@ -127,6 +128,7 @@ function isLeakedHarnessNoise(raw: string, subtype?: string): boolean {
     return true;
   }
   if (/^\[Image:\s*original\b[^\]]*\]$/i.test(trimmed)) return true;
+  if (/^\[desktop-send\]$/i.test(trimmed)) return true;
   if (/^Base directory for this skill:\s+\S+$/i.test(trimmed)) return true;
   return false;
 }
@@ -916,12 +918,9 @@ export function safeIconSvg(raw: string): string | undefined {
   return svg;
 }
 
-/** herdr/hc program names that Uniflo calls differently; any other name is its own harness id. */
-const HARNESS_ALIAS: Record<string, string> = { "claude-code": "claude" };
-
-/** herdr/hc program name -> Uniflo harness id. */
+/** herdr/hc program name -> canonical Uniflo harness id (covers all 33 Uniflo harnesses + CLI wrappers like mcode -> minimax). */
 export function harnessId(name: string | undefined): string | undefined {
-  return name ? (HARNESS_ALIAS[name] ?? name) : undefined;
+  return canonicalUnifloHarnessId(name);
 }
 
 const DEFAULT_TRANSCRIPT_TAIL_BYTES = 64 * 1024;
@@ -1174,6 +1173,10 @@ export class UnifloAdapter {
   private transcriptMetaCache = new Map<string, { updatedAt: number; mtimeMs?: number; size?: number; model?: string; thinkingLevel?: string; queuedItems?: string[] }>();
   private recentModelsCache = new Map<string, { at: number; models: string[] }>();
   private recentModelsInflight = new Map<string, Promise<string[]>>();
+  /** Bounded short-TTL hot-read cache + single-flight map + epoch guard for `events()` (invalidated instantly on SSE). */
+  private eventsCache = new Map<string, { at: number; result: { events: ConvEvent[]; more: boolean; nextBefore: string | null } }>();
+  private eventsInflight = new Map<string, Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }>>();
+  private eventsEpoch = new Map<string, number>();
 
   constructor(base = process.env.UNIFLO_URL ?? "http://127.0.0.1:7311", token = process.env.UNIFLO_TOKEN) {
     this.base = base.replace(/\/+$/, "");
@@ -1223,6 +1226,26 @@ export class UnifloAdapter {
     this.liveAbort?.abort();
     this.liveAbort = null;
     this.live = false;
+    this.eventsCache.clear();
+    this.eventsInflight.clear();
+    this.eventsEpoch.clear();
+  }
+
+  /** Invalidates any cached hot pages and in-flight writes for `sessionKey` (called on live SSE events). */
+  invalidateSessionEventsCache(sessionKey: string): void {
+    if (!sessionKey) return;
+    this.eventsEpoch.set(sessionKey, (this.eventsEpoch.get(sessionKey) ?? 0) + 1);
+    if (this.eventsEpoch.size > 256) {
+      const oldest = this.eventsEpoch.keys().next().value;
+      if (oldest !== undefined) this.eventsEpoch.delete(oldest);
+    }
+    const prefix = `${sessionKey}\0`;
+    for (const k of [...this.eventsCache.keys()]) {
+      if (k.startsWith(prefix)) this.eventsCache.delete(k);
+    }
+    for (const k of [...this.eventsInflight.keys()]) {
+      if (k.startsWith(prefix)) this.eventsInflight.delete(k);
+    }
   }
 
   /** Calls `fn` with each new event of `sessionKey` while the live stream is up; returns the way to stop. */
@@ -1292,6 +1315,7 @@ export class UnifloAdapter {
       this.wakeAll();
     } else if (j.type === "event" && j.event && typeof j.event.session === "string") {
       const eventSession = j.event.session;
+      this.invalidateSessionEventsCache(eventSession);
       const targets = new Set<LiveListener>();
       for (const [k, s] of this.liveListeners.entries()) {
         if (k === eventSession || (k.length < eventSession.length && eventSession.startsWith(k))) {
@@ -1624,6 +1648,7 @@ export class UnifloAdapter {
     hints: Map<string, string> = new Map(),
     created: Map<string, number> = new Map(),
     statusMsgs: Map<string, string> = new Map(),
+    noNativeStatus?: Set<string>,
   ): Agent[] {
     if (!this.sessions.length) return agents;
     const isShellOrExited = (a: Agent): boolean =>
@@ -1892,10 +1917,15 @@ export class UnifloAdapter {
       const thinkingLevel = meta?.thinkingLevel ?? (model ? extractModelExplicitEffort(model) : undefined);
       const queuedItems = (a.status === "working" || a.status === "blocked") && meta?.queuedItems?.length ? meta.queuedItems : undefined;
       const cacheHitPct = computeSessionCacheHitPct(s.usage);
-      // Status stays exactly what herdr shows (the phone must match the desktop
-      // app); the transcript only adds title, preview, model, cost, and transcript queue items.
+      // Native herdr/hc status always wins when reported; for harnesses without a native hc status
+      // hook (e.g. mcode/minimax, mimo/mimocode, zcode, reasonix), surface Uniflo's live `work` state.
+      const status =
+        noNativeStatus?.has(a.key) && a.status === "idle" && s.status === "work"
+          ? ("working" as const)
+          : a.status;
       return {
         ...a,
+        status,
         statusSince: a.statusSince ?? s.status_since,
         sessionKey: s.key,
         // A name given in herdr wins over the session title.
@@ -2409,21 +2439,57 @@ export class UnifloAdapter {
     limit = 80,
     before?: string,
   ): Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }> {
-    const q = new URLSearchParams({ limit: String(Math.min(Math.max(limit, 1), 300)), max_text: String(PAGE_TEXT_MAX) });
-    if (before) q.set("before", before);
-    const r = await this.get(`/v1/sessions/${encodeURIComponent(sessionKey)}/events?${q}`);
-    let events = (r.events ?? []) as Array<ConvEvent & Record<string, unknown>>;
-    if (
-      sessionKey.startsWith("antigravity:") &&
-      events.some((e) => typeof e.text === "string" && ANTIGRAVITY_TRUNCATED_RE.test(e.text))
-    ) {
-      const sourcePath = await this.sessionSourcePath(sessionKey);
-      events = await hydrateAntigravityEventsAsync(sessionKey, events, sourcePath);
+    const clampedLimit = Math.min(Math.max(limit, 1), 300);
+    const cacheable = !before;
+    const cacheKey = `${sessionKey}\0${clampedLimit}`;
+    if (cacheable) {
+      const cached = this.eventsCache.get(cacheKey);
+      if (cached && Date.now() - cached.at < 2_000) {
+        return cached.result;
+      }
+      const inflight = this.eventsInflight.get(cacheKey);
+      if (inflight) return inflight;
     }
-    return {
-      events: coalesceLocalCommandEvents(events.map(toConvEvent).filter((e): e is ConvEvent => e !== null)),
-      more: r.next_before !== null && r.next_before !== undefined,
-      nextBefore: r.next_before === null || r.next_before === undefined ? null : String(r.next_before),
+
+    const startEpoch = this.eventsEpoch.get(sessionKey) ?? 0;
+    const fetchPage = async (): Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }> => {
+      const q = new URLSearchParams({ limit: String(clampedLimit), max_text: String(PAGE_TEXT_MAX) });
+      if (before) q.set("before", before);
+      const r = await this.get(`/v1/sessions/${encodeURIComponent(sessionKey)}/events?${q}`);
+      let events = (r.events ?? []) as Array<ConvEvent & Record<string, unknown>>;
+      if (
+        sessionKey.startsWith("antigravity:") &&
+        events.some((e) => typeof e.text === "string" && ANTIGRAVITY_TRUNCATED_RE.test(e.text))
+      ) {
+        const sourcePath = await this.sessionSourcePath(sessionKey);
+        events = await hydrateAntigravityEventsAsync(sessionKey, events, sourcePath);
+      }
+      const result = {
+        events: coalesceLocalCommandEvents(events.map(toConvEvent).filter((e): e is ConvEvent => e !== null)),
+        more: r.next_before !== null && r.next_before !== undefined,
+        nextBefore: r.next_before === null || r.next_before === undefined ? null : String(r.next_before),
+      };
+      if (cacheable && (this.eventsEpoch.get(sessionKey) ?? 0) === startEpoch) {
+        this.eventsCache.delete(cacheKey);
+        this.eventsCache.set(cacheKey, { at: Date.now(), result });
+        while (this.eventsCache.size > 32) {
+          const oldest = this.eventsCache.keys().next().value;
+          if (oldest === undefined) break;
+          this.eventsCache.delete(oldest);
+        }
+      }
+      return result;
     };
+
+    if (!cacheable) {
+      return fetchPage();
+    }
+    const p = fetchPage().finally(() => {
+      if (this.eventsInflight.get(cacheKey) === p) {
+        this.eventsInflight.delete(cacheKey);
+      }
+    });
+    this.eventsInflight.set(cacheKey, p);
+    return p;
   }
 }

@@ -32,7 +32,7 @@ import {
 import { setConfig, useClientConfig } from "../lib/config";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { native, type CefTabSummary, type CookieSource } from "../lib/native";
-import { portalStore } from "../lib/portalClient";
+import { portalStore, reconcileHostAiBrowserPortals, removeAiBrowserSpacePortals } from "../lib/portalClient";
 import { rpcCall } from "../lib/relay";
 import { createStore, liveStore } from "../lib/store";
 import {
@@ -81,12 +81,16 @@ export interface HubSpaceEntry {
 export interface BrowserHubCacheState {
   spacesByHost: Record<string, BrowserSpaceSummary[]>;
   enabledByHost: Record<string, boolean>;
+  polledHosts?: Record<string, true>;
+  deletedVersion?: number;
   updatedAt: number;
 }
 
 export const browserHubCacheStore = createStore<BrowserHubCacheState>({
   spacesByHost: {},
   enabledByHost: {},
+  polledHosts: {},
+  deletedVersion: 0,
   updatedAt: 0,
 });
 
@@ -199,30 +203,40 @@ export async function pollBrowserHubHosts(
     browserHubCacheStore.set((prev) => {
       const spacesByHost = { ...prev.spacesByHost };
       const enabledByHost = { ...prev.enabledByHost };
+      const polledHosts = { ...(prev.polledHosts ?? {}) };
       for (const r of results) {
         if (!r.ok) continue;
+        polledHosts[r.hostId] = true;
         enabledByHost[r.hostId] = r.enabled;
+        const liveSpaces = r.spaces.filter((sp) => !isHubSpaceDeleted(r.hostId, sp.id));
         if (!includePreviews) {
           const prevPreviewById = new Map(
             (prev.spacesByHost[r.hostId] ?? [])
               .filter((sp) => Boolean(sp.previewDataUrl))
               .map((sp) => [sp.id, sp.previewDataUrl!] as const),
           );
-          spacesByHost[r.hostId] = r.spaces.map((sp) => {
+          spacesByHost[r.hostId] = liveSpaces.map((sp) => {
             if (sp.previewDataUrl) return sp;
             const cached = prevPreviewById.get(sp.id);
             return cached ? { ...sp, previewDataUrl: cached } : sp;
           });
         } else {
-          spacesByHost[r.hostId] = r.spaces;
+          spacesByHost[r.hostId] = liveSpaces;
         }
       }
       return {
+        ...prev,
         spacesByHost,
         enabledByHost,
+        polledHosts,
         updatedAt: Date.now(),
       };
     });
+    for (const r of results) {
+      if (!r.ok) continue;
+      const liveIds = new Set(r.spaces.filter((sp) => !isHubSpaceDeleted(r.hostId, sp.id)).map((sp) => sp.id));
+      reconcileHostAiBrowserPortals(r.hostId, liveIds);
+    }
   })().finally(() => {
     if (pollInFlightByKey.get(inflightKey) === run) {
       pollInFlightByKey.delete(inflightKey);
@@ -264,17 +278,36 @@ const DELETED_TOMBSTONE_TTL_MS = 60_000;
 function markHubSpaceDeleted(hostId: string, spaceId: string): void {
   const key = `${hostId}:${spaceId}`;
   deletedHubSpaceTombstones.set(key, Date.now() + DELETED_TOMBSTONE_TTL_MS);
+  removeAiBrowserSpacePortals(hostId, spaceId);
   browserHubCacheStore.set((prev) => {
     const existing = prev.spacesByHost[hostId];
-    if (!existing) return prev;
     return {
       ...prev,
-      spacesByHost: {
-        ...prev.spacesByHost,
-        [hostId]: existing.filter((sp) => sp.id !== spaceId),
-      },
+      deletedVersion: (prev.deletedVersion ?? 0) + 1,
+      ...(existing
+        ? {
+            spacesByHost: {
+              ...prev.spacesByHost,
+              [hostId]: existing.filter((sp) => sp.id !== spaceId),
+            },
+          }
+        : {}),
     };
   });
+}
+
+/** Returns all active `${hostId}:${spaceId}` deletion tombstones (pruning expired entries). */
+export function getDeletedHubSpaceKeys(): Set<string> {
+  const now = Date.now();
+  const out = new Set<string>();
+  for (const [k, exp] of deletedHubSpaceTombstones.entries()) {
+    if (now > exp) {
+      deletedHubSpaceTombstones.delete(k);
+    } else {
+      out.add(k);
+    }
+  }
+  return out;
 }
 
 function isHubSpaceDeleted(hostId: string, spaceId: string): boolean {

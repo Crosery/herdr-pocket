@@ -1,4 +1,4 @@
-import type { SlashCommandItem } from "@herdr-pocket/protocol";
+import { canonicalUnifloHarnessId, type SlashCommandItem } from "@herdr-pocket/protocol";
 
 export type SlashCategory = NonNullable<SlashCommandItem["category"]>;
 
@@ -654,49 +654,11 @@ const GENERIC_AGENT_COMMANDS: SlashCommandItem[] = [
   c("/exit", "退出当前会话", "session"),
 ];
 
-/** Canonicalize any harness identifier (e.g. `claude-code`, `oh-my-pi`, `agy`) across Uniflo + Herdr. */
+/** Canonicalize any harness identifier (e.g. `claude-code`, `mcode`, `mimo`, `oh-my-pi`, `agy`) across Uniflo + Herdr. */
 export function canonicalHarnessId(harness: string): string {
-  const h = harness.trim().toLowerCase();
-  if (!h) return "generic";
-  if (h.includes("claude")) return "claude";
-  if (h.includes("codex")) return "codex";
-  if (h.includes("antigravity") || h === "agy") return "antigravity";
-  if (h.includes("gemini")) return "gemini";
-  if (h.includes("deepseek") || h === "dsh") return "dsh";
-  if (h === "omp" || h.includes("oh-my-pi")) return "omp";
-  if (h === "pi" || h.includes("pi-mono")) return "pi";
-  if (h.includes("opencode")) return "opencode";
-  if (h.includes("kilo")) return "kilo";
-  if (h.includes("cursor")) return "cursor";
-  if (h.includes("qoder")) return "qoder";
-  if (h.includes("qwen")) return "qwen";
-  if (h.includes("cline")) return "cline";
-  if (h.includes("roo")) return "roo";
-  if (h.includes("kodu")) return "kodu";
-  if (h.includes("kiro")) return "kiro";
-  if (h.includes("kimi")) return "kimi";
-  if (h.includes("grok")) return "grok";
-  if (h.includes("minimax")) return "minimax";
-  if (h.includes("zcode")) return "zcode";
-  if (h.includes("mimocode") || h === "mimo") return "mimocode";
-  if (h.includes("workbuddy")) return "workbuddy";
-  if (h.includes("codebuddy") || h === "cbc") return "codebuddy";
-  if (h.includes("copilot")) return "copilot";
-  if (h.includes("devin")) return "devin";
-  if (h.includes("craft")) return "craft";
-  if (h.includes("openclaw")) return "openclaw";
-  if (h.includes("hermes")) return "hermes";
-  if (h.includes("factory") || h === "droid") return "factory";
-  if (h.includes("reasonix")) return "reasonix";
-  if (h.includes("commandcode")) return "commandcode";
-  if (h.includes("prime")) return "prime";
-  if (h.includes("crosery")) return "crosery";
-  if (h.includes("aider")) return "aider";
-  if (h.includes("goose")) return "goose";
-  if (h === "amp" || h.includes("ampcode")) return "amp";
-  if (h.includes("crush")) return "crush";
-  if (h.includes("iflow")) return "iflow";
-  return h;
+  const canonical = canonicalUnifloHarnessId(harness);
+  if (!canonical) return "generic";
+  return canonical;
 }
 
 const CATALOG_BY_HARNESS: Record<string, SlashCommandItem[]> = {

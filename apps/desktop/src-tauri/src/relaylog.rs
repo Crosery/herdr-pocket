@@ -114,6 +114,7 @@ pub(crate) fn run_bounded<T: Send + 'static>(
     std::thread::Builder::new()
         .name(name.to_string())
         .spawn(move || {
+            let _ = crate::qos::set_current_thread_qos(crate::qos::QosClass::Background);
             let _ = tx.send(job());
         })
         .ok()?;

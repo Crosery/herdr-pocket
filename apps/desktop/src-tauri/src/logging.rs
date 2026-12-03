@@ -327,7 +327,10 @@ pub fn init(dir: PathBuf, keep_days: u32) {
     let (tx, rx) = mpsc::channel::<Cmd>();
     let spawned = std::thread::Builder::new()
         .name("pocket-log".into())
-        .spawn(move || writer_loop(dir, rx));
+        .spawn(move || {
+            let _ = crate::qos::set_current_thread_qos(crate::qos::QosClass::Background);
+            writer_loop(dir, rx);
+        });
     if spawned.is_err() {
         return;
     }

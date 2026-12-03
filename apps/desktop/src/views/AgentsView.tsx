@@ -119,6 +119,11 @@ import {
 } from "../lib/chatFold";
 import { resolveLocalDirectLauncherArgv } from "../lib/fastLocalCreate";
 import {
+  getCachedSessionEvents,
+  invalidateCachedSession,
+  setCachedSessionEvents,
+} from "../lib/sessionEventsCache";
+import {
   BUILTIN_SLASH,
   builtinSlashCommands,
   extractSlashQuery,
@@ -586,10 +591,14 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
   }, [activeMode, agent.deviceId, agent.source, localHostId, termVisited, visible]);
 
-  const [events, setEvents] = useState<ConvEvent[]>([]);
+  const [events, setEvents] = useState<ConvEvent[]>(
+    () => getCachedSessionEvents(agent.key, agent.sessionKey)?.events ?? [],
+  );
   const eventsLenRef = useRef(0);
   eventsLenRef.current = events.length;
-  const [olderCursor, setOlderCursor] = useState<string | null>(null);
+  const [olderCursor, setOlderCursor] = useState<string | null>(
+    () => getCachedSessionEvents(agent.key, agent.sessionKey)?.olderCursor ?? null,
+  );
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [loadOlderError, setLoadOlderError] = useState(false);
   const [hasLoadedOlder, setHasLoadedOlder] = useState(false);
@@ -905,6 +914,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     if (sessionSwitched) {
       sessionEpochRef.current += 1;
       resetSessionViewState();
+      const swrHit = getCachedSessionEvents(agent.key, agent.sessionKey);
+      if (swrHit && swrHit.events.length > 0) {
+        eventsLenRef.current = swrHit.events.length;
+        setEvents(swrHit.events);
+        setOlderCursor(swrHit.olderCursor);
+      }
       if (sameAgent && prevSessionBefore && !agent.sessionKey && (exitedToShell || program === "shell" || program === null)) {
         setSessionEnded(true);
       } else if (agent.sessionKey) {
@@ -962,6 +977,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         if (!alive) return;
         if (st?.code === "not_found") {
           streamLiveRef.current = false;
+          invalidateCachedSession(agent.key, agent.sessionKey);
           sessionTrackRef.current = { agentKey: agent.key, sessionKey: null, ...(program ? { program } : {}) };
           eventsOwnerRef.current = { agentKey: agent.key, sessionKey: null, ...(program ? { program } : {}) };
           sessionEpochRef.current += 1;
@@ -1036,6 +1052,14 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       unsubSession();
     };
   }, [agent.deviceId, agent.key, agent.sessionKey, exitedToShell, program, applySessionEventsResponse, resetSessionViewState, sessionStreamPaused]);
+
+  // Keep bounded LRU SWR cache hot so reopening or switching back to this ChatUI renders on Frame 0.
+  useEffect(() => {
+    const ownerSession = eventsOwnerRef.current.sessionKey ?? agent.sessionKey;
+    if (!ownerSession || events.length === 0) return;
+    if (eventsOwnerRef.current.agentKey !== agent.key) return;
+    setCachedSessionEvents(agent.key, ownerSession, events, olderCursor);
+  }, [agent.key, agent.sessionKey, events, olderCursor]);
 
   const lastSeenMarkRef = useRef<string | null>(null);
   const wasVisibleForSeenRef = useRef(false);

@@ -443,25 +443,25 @@ export function createBufferedEventMerger(
   return { onInitialPage, onInitialReady, onStreamEvent, dispose };
 }
 
-/** Classifies a tool name from any harness (Claude Code, Codex, Gemini, Uniflo, Pocket). */
-export function toolCategory(name: string): ToolCategory {
-  const n = name.trim().toLowerCase();
-  if (/^(read|read_file|view_file|view_file_outline|view_code_item|list_dir|find_by_name|files\.read|files\.list|cat)$/.test(n)) {
+/** Classifies a tool name from any harness (all 33 Uniflo harnesses, Claude Code, Codex, Gemini, MiniMax/mcode, MiMo, DSH, OMP, Pocket). */
+export function toolCategory(name: string | undefined | null): ToolCategory {
+  const n = (typeof name === "string" ? name : "").trim().toLowerCase();
+  if (/^(read|readfile|read_file|read_files|view_file|view_file_outline|view_code_item|list_dir|list_files|ls|find_by_name|files\.read|files\.list|cat|get_skill|get_skill_file)$/.test(n)) {
     return "read";
   }
-  if (/^(edit|edit_file|write|write_file|multiedit|apply_patch|replace_file_content|multi_replace_file_content|create_file)$/.test(n)) {
+  if (/^(edit|edit_file|edit_files|write|writefile|write_file|multiedit|multi_edit|apply_patch|apply_diff|patch_file|replace_file_content|multi_replace_file_content|create_file|notebook_edit)$/.test(n)) {
     return "edit";
   }
-  if (/^(bash|shell|exec|run_command|command|command_status|send_command_input|terminal)$/.test(n)) {
+  if (/^(bash|ops_bash|shell|shell_command|run_shell|exec|exec_command|execute_command|run_command|command|command_status|send_command_input|terminal|python_repl|eval|task_output|taskoutput|job_output)$/.test(n)) {
     return "run";
   }
-  if (/^(grep|glob|search|grep_search|ripgrep|rg|find)$/.test(n)) {
+  if (/^(grep|grep_files|glob|glob_files|search|search_files|search_tools|codebase_search|grep_search|ripgrep|rg|find|find_files)$/.test(n)) {
     return "search";
   }
-  if (/^(webfetch|websearch|search_web|read_url_content|fetch)$/.test(n)) {
+  if (/^(webfetch|web_fetch|websearch|web_search|search_web|read_url_content|fetch|mcp_browser|browser_use|open_url)$/.test(n)) {
     return "web";
   }
-  if (/^(task|agent|invoke_subagent|send_message|spawn_agent|subagent)$/.test(n)) {
+  if (/^(task|agent|invoke_subagent|send_message|spawn_agent|subagent|taskcreate|task_create|taskupdate|task_update|taskget|task_get|tasklist|task_list|taskstop|task_stop|todowrite|todo_write|todo|update_steps|manage_task|workflow|team_task_list|team_task_update|team_task_get)$/.test(n)) {
     return "agent";
   }
   return "other";
@@ -572,7 +572,7 @@ export function toolInputSummary(input: unknown, toolName?: string): string {
   }
   if (typeof input !== "object") return clipChars(String(input), 96);
   const o = input as Record<string, unknown>;
-  if ("questions" in o || ("question" in o && ("options" in o || "choices" in o))) {
+  if ("questions" in o || ("question" in o && ("options" in o || "choices" in o || "follow_up" in o || "suggestions" in o)) || typeof o.html === "string") {
     return summarizeAskQuestionInput(o, 96);
   }
   for (const k of [
@@ -780,6 +780,7 @@ function foldConvEventsInternal(
   events: ConvEvent[],
   mode: ChatDisplayMode,
   hasPriorNonTurnEndRow: boolean,
+  collectBarrierCallIds = true,
 ): InternalFoldResult {
   const rows: ChatRow[] = [];
   const stepByCallId = new Map<string, ToolStep>();
@@ -788,8 +789,8 @@ function foldConvEventsInternal(
   let pending: Intermediate[] = [];
   let lastBarrierEventIdx = -1;
   let lastBarrierRowCount = 0;
-  let barrierCallIds = new Set<string>();
-  const seenCallIds = new Set<string>();
+  const seenCallIdsList: string[] = [];
+  let lastBarrierCallIdCount = 0;
 
   const finalizeOpenSteps = () => {
     if (openSteps.length) {
@@ -1017,7 +1018,7 @@ function foldConvEventsInternal(
         // `lookaheadCommandOutcome`, forming a mathematically safe incremental checkpoint.
         lastBarrierEventIdx = i;
         lastBarrierRowCount = rows.length;
-        barrierCallIds = new Set(seenCallIds);
+        lastBarrierCallIdCount = seenCallIdsList.length;
         break;
       }
       case "reasoning": {
@@ -1113,13 +1114,13 @@ function foldConvEventsInternal(
           isError: false,
         };
         stepByCallId.set(e.call_id, step);
-        seenCallIds.add(e.call_id);
+        if (collectBarrierCallIds) seenCallIdsList.push(e.call_id);
         openSteps.push(step);
         pending.push({ kind: "tool", id: e.id, ts: e.ts, pos: e.pos, step });
         break;
       }
       case "tool_result": {
-        seenCallIds.add(e.call_id);
+        if (collectBarrierCallIds) seenCallIdsList.push(e.call_id);
         let existing = stepByCallId.get(e.call_id);
         // Handle upstream transcript FIFO call_id drift: if an ask_question tool call is still
         // running and this tool_result carries its A1:/A2: answers under an older call_id,
@@ -1178,6 +1179,10 @@ function foldConvEventsInternal(
 
   flushPending();
   finalizeRowsPass(rows);
+  const barrierCallIds =
+    collectBarrierCallIds && lastBarrierEventIdx >= 0
+      ? new Set(seenCallIdsList.slice(0, lastBarrierCallIdCount))
+      : new Set<string>();
   return { rows, lastBarrierEventIdx, lastBarrierRowCount, barrierCallIds };
 }
 
@@ -1191,7 +1196,7 @@ function foldConvEventsInternal(
  * - `"expanded"`: keeps every thinking block, system note, and tool group separate & open.
  */
 export function foldConvEvents(events: ConvEvent[], mode: ChatDisplayMode = "standard"): ChatRow[] {
-  return foldConvEventsInternal(events, mode, false).rows;
+  return foldConvEventsInternal(events, mode, false, false).rows;
 }
 
 /**
@@ -1242,8 +1247,11 @@ export function foldConvEventsIncremental(
           ...prevCache.prefixRows,
           ...tailRes.rows.slice(0, tailRes.lastBarrierRowCount),
         ];
-        const mergedCallIds = new Set(prevCache.prefixCallIds);
-        for (const cid of tailRes.barrierCallIds) mergedCallIds.add(cid);
+        let mergedCallIds = prevCache.prefixCallIds;
+        if (tailRes.barrierCallIds.size > 0) {
+          mergedCallIds = new Set(prevCache.prefixCallIds);
+          for (const cid of tailRes.barrierCallIds) mergedCallIds.add(cid);
+        }
         nextCache = {
           mode,
           prefixEventCount: newPrefixEventCount,

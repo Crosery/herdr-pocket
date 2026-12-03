@@ -23,6 +23,14 @@ import { loadAssistant, onAssistantFrame } from "./assistant";
 import { onLinkBack } from "./assistantConfig";
 import { applog } from "./applog";
 import { DirectError, DirectLink, classifyDirectAddr } from "./direct";
+import {
+  computeMobileBackoffMs,
+  createMobileHeartbeatPolicy,
+  createMobileReadCoalescer,
+  isTransientRetryableRpc,
+  orderDirectOfferAddrs,
+  type MobileHeartbeatController,
+} from "./netResilience";
 import { notifyReleaseAvailable } from "./update";
 
 export class RelayError extends Error {
@@ -171,17 +179,18 @@ class SocketLink implements Link {
   private pending = new Map<string, Pending>();
   private streams = new Map<string, Stream>();
   private seq = 0;
-  private backoff = 1000;
+  private reconnectAttempt = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
-  /** Set while a ping waits for its pong; firing means the socket is dead even if it still says open. */
-  private pongTimer: ReturnType<typeof setTimeout> | null = null;
+  private hb: MobileHeartbeatController;
+  private readCoalescer = createMobileReadCoalescer();
   private appSub: NativeEventSubscription | null = null;
   private closed = false;
   /** Set once the relay greets this socket; a close before that may mean a rejected token. */
   private welcomed = false;
-  /** Direct links by computer id (lib/direct), and when to try one again. */
+  /** Direct links by computer id (lib/direct), last winning address, and when to try again. */
   private direct = new Map<string, DirectLink>();
+  private lastGoodDirectAddr = new Map<string, string>();
   private directTry = new Map<string, { busy: boolean; next: number; fails: number }>();
 
   private server: string;
@@ -190,6 +199,15 @@ class SocketLink implements Link {
   constructor(server: string, token: string) {
     this.server = server;
     this.token = token;
+    this.hb = createMobileHeartbeatPolicy({
+      pongWaitMs: PONG_WAIT_MS,
+      maxMissedPongs: 2,
+      sendPing: () => this.send({ type: "ping", t: Date.now() }),
+      onDead: () => {
+        applog("warn", "link", `no pong after 2 probes (${PONG_WAIT_MS / 1000}s each), reconnecting`);
+        this.reconnectNow();
+      },
+    });
     this.open();
     this.pingTimer = setInterval(() => {
       this.ping();
@@ -225,7 +243,8 @@ class SocketLink implements Link {
     this.ws = ws;
     ws.onopen = () => {
       applog("info", "link", "socket open");
-      this.backoff = 1000;
+      this.reconnectAttempt = 0;
+      this.hb.reset();
       // appVersion lets the relay / logs show the real installed version instead of "?".
       this.send({ type: "hello", version: PROTOCOL_VERSION, platform: "mobile", appVersion: currentVersion() });
       // Under new ids: an older relay or computer may still hold the old ones and refuse them as duplicates.
@@ -240,6 +259,7 @@ class SocketLink implements Link {
       this.ping();
     };
     ws.onmessage = (ev) => {
+      this.hb.onInboundActivity();
       let frame: ServerFrame;
       try {
         frame = JSON.parse(String(ev.data)) as ServerFrame;
@@ -260,15 +280,16 @@ class SocketLink implements Link {
         this.notifyRelayStreamsDown("offline", "连接断开了");
       }
       if (this.closed) return;
-      applog(this.welcomed ? "warn" : "info", "link", `socket closed ${ev.code}${ev.reason ? ` ${ev.reason}` : ""}${this.welcomed ? "" : " before welcome"}, retry in ${Math.round(this.backoff / 1000)}s`);
+      const delayMs = computeMobileBackoffMs(this.reconnectAttempt);
+      this.reconnectAttempt += 1;
+      applog(this.welcomed ? "warn" : "info", "link", `socket closed ${ev.code}${ev.reason ? ` ${ev.reason}` : ""}${this.welcomed ? "" : " before welcome"}, retry in ${(delayMs / 1000).toFixed(1)}s`);
       // The relay closes a revoked device's socket with 4001 (apps/relay/src/server.ts); 4401 accepted too.
       if (ev.code === REVOKED_CLOSE_CODE || ev.code === 4401) {
         this.revoked();
         return;
       }
       useLive.setState({ link: "offline" });
-      this.retryTimer = setTimeout(() => this.open(), this.backoff);
-      this.backoff = Math.min(this.backoff * 2, 30_000);
+      this.retryTimer = setTimeout(() => this.open(), delayMs);
       // A token revoked while this phone was away is refused at the HTTP upgrade (401),
       // which a WebSocket only reports as a plain close. Ask the relay so we stop retrying forever.
       if (!this.welcomed) {
@@ -290,7 +311,7 @@ class SocketLink implements Link {
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
     this.clearPongWait();
-    this.backoff = 1000;
+    this.reconnectAttempt = 0;
     const prevWs = this.ws;
     this.ws = null;
     if (prevWs) {
@@ -315,8 +336,7 @@ class SocketLink implements Link {
   }
 
   private clearPongWait() {
-    if (this.pongTimer) clearTimeout(this.pongTimer);
-    this.pongTimer = null;
+    this.hb.reset();
   }
 
   private onFrame(f: ServerFrame) {
@@ -440,12 +460,7 @@ class SocketLink implements Link {
   }
 
   ping() {
-    if (!this.send({ type: "ping", t: Date.now() }) || this.pongTimer) return;
-    this.pongTimer = setTimeout(() => {
-      this.pongTimer = null;
-      applog("warn", "link", `no pong in ${PONG_WAIT_MS / 1000}s, reconnecting`);
-      this.reconnectNow();
-    }, PONG_WAIT_MS);
+    this.hb.ping();
   }
 
   private streamId() {
@@ -524,12 +539,17 @@ class SocketLink implements Link {
     void (async () => {
       try {
         const offer = (await this.relayCall(to, "direct.offer", {}, 8000)) as DirectOffer;
-        const link = await DirectLink.open(to, offer, {
+        const prioritizedOffer: DirectOffer = {
+          ...offer,
+          addrs: orderDirectOfferAddrs(offer.addrs, this.lastGoodDirectAddr.get(to)),
+        };
+        const link = await DirectLink.open(to, prioritizedOffer, {
           onStream: (frame) => this.onFrame(frame as ServerFrame),
           onClose: (l) => this.directGone(l),
         });
         if (this.closed) return link.close();
         t.fails = 0;
+        this.lastGoodDirectAddr.set(to, link.addr);
         this.direct.set(to, link);
         useLive.setState((s) => ({ direct: { ...s.direct, [to]: link.addr } }));
         applog("info", "link", `direct link to ${useLive.getState().devices[to]?.name ?? to} via ${link.addr}`);
@@ -562,6 +582,17 @@ class SocketLink implements Link {
   }
 
   call(to: string, method: RpcMethod, params: unknown, timeoutMs: number): Promise<unknown> {
+    return this.readCoalescer.run(to, method, params, () => this.callOnce(to, method, params, timeoutMs).catch((err: unknown) => {
+      if (this.closed || !isTransientRetryableRpc(method, err as { code?: string })) throw err;
+      // One fast retry after brief cellular handoff if a socket is already open or reconnecting.
+      if (this.ws?.readyState === WebSocket.OPEN || this.direct.get(to)?.open) {
+        return this.callOnce(to, method, params, timeoutMs);
+      }
+      throw err;
+    }));
+  }
+
+  private callOnce(to: string, method: RpcMethod, params: unknown, timeoutMs: number): Promise<unknown> {
     const link = this.direct.get(to);
     if (!link?.open || method === "direct.offer" || method === "webrtc.offer") return this.relayCall(to, method, params, timeoutMs);
     return link.call(method, params, timeoutMs).catch((e: unknown) => {
@@ -604,8 +635,8 @@ class SocketLink implements Link {
   }
 }
 
-/** How long a ping may wait for its pong before the socket counts as dead. */
-const PONG_WAIT_MS = 6000;
+/** How long one heartbeat probe waits for its pong (with 2-probe tolerance under weak mobile links). */
+const PONG_WAIT_MS = 9000;
 
 /** Close code the relay uses when a device token is revoked. */
 export const REVOKED_CLOSE_CODE = 4001;

@@ -25,6 +25,7 @@ mod notifications;
 mod perm_companion;
 mod perms;
 mod portal_bridge;
+pub mod qos;
 mod redact;
 mod relaylog;
 mod resources;
@@ -843,6 +844,7 @@ pub fn run() {
             cookies::cookie_source_fingerprint,
             cookies::cookie_auto_sync,
             local_term::local_term_create_shell,
+            local_term::local_term_set_warm_hint,
             local_term::local_term_attach,
             local_term::local_term_input,
             local_term::local_term_auto_input,
@@ -903,7 +905,7 @@ pub fn run() {
     });
 }
 
-const MAX_LOCAL_RANGE_CHUNK: u64 = 2 * 1024 * 1024;
+pub const MAX_LOCAL_RANGE_CHUNK: u64 = 2 * 1024 * 1024;
 
 pub fn parse_byte_range_clamped(header: &str, total: u64) -> Option<Result<(u64, u64), ()>> {
     parse_byte_range(header, total)

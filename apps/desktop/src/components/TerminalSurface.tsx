@@ -17,6 +17,7 @@ import { LARGE_PUT_LIMITS, PUT_LIMITS, applyRows, configKeySpec, type Agent, typ
 import { copyToClipboard, detectPlatform, openExternalUrl } from "../lib/bridge";
 import { hasFileJumpModifier, openAgentFileTarget } from "../lib/openFileTarget";
 import { setConfig, useClientConfig } from "../lib/config";
+import { recordMeasuredTerminalCellCss } from "../lib/terminalGrid";
 import { attachTerminalImeBridge, chunkTerminalInputPayload, isImeKeyEvent } from "../lib/terminalIme";
 import {
   computeVerticalCenterMarginPx,
@@ -150,9 +151,10 @@ export function getActiveWebglTerminalCount(): number {
 
 const RELAY_INPUT_COALESCE_MAX_BYTES = 512;
 const RELAY_INPUT_MAX_IN_FLIGHT = 2;
-const RELAY_INPUT_BURST_DETECT_MS = 32;
-const RELAY_INPUT_BURST_MAX_WAIT_MS = 105;
-const RELAY_INPUT_PIPELINE_IDLE_MS = 12;
+// Frame-anchored pacing (~39ms) + idle flush (16ms) while pipelining on a single ordered TCP socket:
+// coalesces rapid bursts without accumulating setTimeout drift while flushing short pauses quickly.
+const RELAY_INPUT_PIPELINE_PACE_MS = 39;
+const RELAY_INPUT_PIPELINE_IDLE_MS = 16;
 const relayInputUtf8Encoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
 
 /** Pipelining is permitted ONLY on a single ordered TCP WebSocket route (`relay:*` or `ws:*`), never on WebRTC. */
@@ -473,8 +475,8 @@ export function TerminalSurface({
   const relayInFlightRef = useRef(0);
   const relayInFlightRouteRef = useRef<string | null>(null);
   const relayPipelineTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const relayFirstQueuedAtRef = useRef(0);
-  const relayLastEnqueueAtRef = useRef(0);
+  const relayPipelineAnchorAtRef = useRef(0);
+  const relayPipelineStepRef = useRef(0);
   const inputSeqRef = useRef(0);
   const resizeSeqRef = useRef(0);
   const kittyKeysRef = useRef(new KittyKeyboardState());
@@ -625,9 +627,13 @@ export function TerminalSurface({
   const fontSizeRef = useRef(termCfg.fontSize);
   fontSizeRef.current = termCfg.fontSize;
 
+  const lineHeightRef = useRef(lineHeight);
+  lineHeightRef.current = lineHeight;
+
   const refreshCachedCellSize = useCallback((term: XTerm): [number, number] => {
     const next = measureCellCss(hostRef.current, term);
     cellSizeRef.current = next;
+    recordMeasuredTerminalCellCss(fontSizeRef.current, lineHeightRef.current, next[0], next[1]);
     return next;
   }, []);
 
@@ -661,8 +667,10 @@ export function TerminalSurface({
     toastRef.current(msg, true);
   }, []);
   const scheduleRelayCoalesceTimer = useCallback(() => {
-    clearRelayPipelineTimer();
-    if (relayPendingRef.current.length === 0) return;
+    if (relayPendingRef.current.length === 0) {
+      clearRelayPipelineTimer();
+      return;
+    }
     const curRoute = getInteractiveRpcRoute(agent.deviceId);
     // Strict FIFO barrier: never pipeline on WebRTC or across any route/socket transition;
     // only allow a 2nd in-flight RPC on the exact same open TCP WebSocket (`relay:<gen>` or `ws:<id>`).
@@ -672,14 +680,17 @@ export function TerminalSurface({
         !canPipelineOnTcpRoute(curRoute) ||
         relayInFlightRouteRef.current !== curRoute
       ) {
+        clearRelayPipelineTimer();
         return;
       }
     }
 
+    clearRelayPipelineTimer();
     const now = performance.now();
-    const firstAt = relayFirstQueuedAtRef.current || now;
-    const remainingBatchCap = Math.max(0, RELAY_INPUT_BURST_MAX_WAIT_MS - (now - firstAt));
-    const delayMs = Math.min(RELAY_INPUT_PIPELINE_IDLE_MS, remainingBatchCap);
+    const nextSlotAt =
+      relayPipelineAnchorAtRef.current + (relayPipelineStepRef.current + 1) * RELAY_INPUT_PIPELINE_PACE_MS;
+    const remainingSlotMs = Math.max(0, nextSlotAt - now);
+    const delayMs = relayInFlightRef.current === 0 ? 0 : Math.min(remainingSlotMs, RELAY_INPUT_PIPELINE_IDLE_MS);
     if (delayMs <= 0) {
       dispatchRelayBatchRef.current();
       return;
@@ -695,7 +706,6 @@ export function TerminalSurface({
     clearRelayPipelineTimer();
     const queue = relayPendingRef.current;
     if (queue.length === 0) {
-      relayFirstQueuedAtRef.current = 0;
       return;
     }
     const curRoute = getInteractiveRpcRoute(agent.deviceId);
@@ -725,14 +735,21 @@ export function TerminalSurface({
       batchBytes += nextBytes;
       if (next.resolve) resolvers.push(next.resolve);
     }
-    relayFirstQueuedAtRef.current = queue.length > 0 ? performance.now() : 0;
-
     const directBefore = curRoute.startsWith("ws:") || curRoute.startsWith("webrtc:");
+    const wasIdle = relayInFlightRef.current === 0;
     relayInFlightRef.current += 1;
-    if (relayInFlightRef.current === 1) relayInFlightRouteRef.current = curRoute;
+    if (wasIdle) relayInFlightRouteRef.current = curRoute;
 
     const inputId = `${Date.now().toString(36)}-${++inputSeqRef.current}`;
     const inputT0 = performance.now();
+    const expectedSlotAt =
+      relayPipelineAnchorAtRef.current + (relayPipelineStepRef.current + 1) * RELAY_INPUT_PIPELINE_PACE_MS;
+    if (wasIdle || relayPipelineAnchorAtRef.current === 0 || inputT0 >= expectedSlotAt + RELAY_INPUT_PIPELINE_PACE_MS) {
+      relayPipelineAnchorAtRef.current = inputT0;
+      relayPipelineStepRef.current = 0;
+    } else {
+      relayPipelineStepRef.current += 1;
+    }
     void rpcCall(
       agent.deviceId,
       "terminal.input",
@@ -772,11 +789,10 @@ export function TerminalSurface({
         relayInFlightRef.current = Math.max(0, relayInFlightRef.current - 1);
         if (relayInFlightRef.current === 0) relayInFlightRouteRef.current = null;
         for (const done of resolvers) done();
-        // Zero artificial setTimeout(4) pacing: drain queued chunks immediately unless mid-burst coalescing.
+        // Zero artificial setTimeout(4) pacing: when the channel is idle (`inFlight === 0`),
+        // immediately drain any keystrokes that already coalesced during the previous RTT.
         if (relayPendingRef.current.length > 0) {
-          const now = performance.now();
-          const activeBurst = now - relayLastEnqueueAtRef.current < RELAY_INPUT_PIPELINE_IDLE_MS;
-          if (relayInFlightRef.current === 0 && !activeBurst) {
+          if (relayInFlightRef.current === 0) {
             dispatchRelayBatchRef.current();
           } else {
             scheduleRelayCoalesceTimer();
@@ -789,18 +805,10 @@ export function TerminalSurface({
   const enqueueRelayInput = useCallback(
     (items: Array<{ data: string; auto?: boolean }>): Promise<void> => {
       if (items.length === 0) return Promise.resolve();
-      const now = performance.now();
-      const wasEmpty = relayPendingRef.current.length === 0;
-      const inRapidBurst =
-        relayLastEnqueueAtRef.current > 0 && now - relayLastEnqueueAtRef.current <= RELAY_INPUT_BURST_DETECT_MS;
-      relayLastEnqueueAtRef.current = now;
-      if (wasEmpty) relayFirstQueuedAtRef.current = now;
 
-      let queuedBytes = 0;
       const donePromise = new Promise<void>((resolve) => {
         for (let i = 0; i < items.length; i += 1) {
           const item = items[i]!;
-          queuedBytes += relayInputByteLen(item.data);
           relayPendingRef.current.push({
             data: item.data,
             ...(item.auto ? { auto: true } : {}),
@@ -809,8 +817,9 @@ export function TerminalSurface({
         }
       });
 
-      // Single isolated keystrokes always dispatch at 0ms latency; rapid typing bursts coalesce cleanly.
-      if (relayInFlightRef.current === 0 && (!inRapidBurst || queuedBytes >= RELAY_INPUT_COALESCE_MAX_BYTES)) {
+      // When no terminal.input RPC is in flight, dispatch at 0ms latency; while an RPC is
+      // in flight, rapid keystrokes coalesce cleanly and pipeline on the same ordered TCP socket.
+      if (relayInFlightRef.current === 0) {
         dispatchRelayBatch();
       } else {
         scheduleRelayCoalesceTimer();
@@ -3409,8 +3418,8 @@ export function TerminalSurface({
             : chunksHaveOpenSyncOutput(pendingBytes)
               ? 24
               : activeLocalConnId
-                ? 12
-                : 20;
+                ? 4
+                : 18;
           flushTimer = window.setTimeout(
             flushPendingBytes,
             Math.min(quietMs, Math.max(4, Math.ceil(maxRemain))),
@@ -3804,7 +3813,7 @@ export function TerminalSurface({
           }
           if (buffered.length === 0 && !initialReadyDone) {
             window.clearTimeout(hostReadyFallback);
-            hostReadyFallback = window.setTimeout(() => markHostReady("local"), 48);
+            hostReadyFallback = window.setTimeout(() => markHostReady("local"), 16);
           }
           if (alive) {
             void localTermFocus(connId, activeRef.current && focusedRef.current);
@@ -4178,8 +4187,8 @@ export function TerminalSurface({
       }
       relayInFlightRef.current = 0;
       relayInFlightRouteRef.current = null;
-      relayFirstQueuedAtRef.current = 0;
-      relayLastEnqueueAtRef.current = 0;
+      relayPipelineAnchorAtRef.current = 0;
+      relayPipelineStepRef.current = 0;
       dispScroll.dispose();
       dispRender.dispose();
       dispResize.dispose();

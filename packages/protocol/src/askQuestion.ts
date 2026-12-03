@@ -1,3 +1,5 @@
+import { isKnownAgentHarness } from "./harnessRegistry.ts";
+
 export interface ParsedQuestionOption {
   title: string;
   description?: string;
@@ -30,6 +32,13 @@ const QUESTION_TOOL_NAMES = new Set([
   "question",
   "request_user_input",
   "ask_followup_question",
+  "user_question",
+  "ask_user_confirmation",
+  "request_confirmation",
+  "prompt_user",
+  "inquire",
+  "confirm_action",
+  "confirm",
 ]);
 
 export function isQuestionToolName(name?: string | null): boolean {
@@ -110,7 +119,7 @@ function coerceQuestionRecord(item: unknown): ParsedQuestionItem | null {
   const header = typeof o.header === "string" && o.header.trim() ? o.header.trim() : undefined;
   const question = rawQ.replace(/\s+/g, " ").trim() || header || "";
 
-  let rawOptions: unknown = o.options ?? o.choices;
+  let rawOptions: unknown = o.options ?? o.choices ?? o.follow_up ?? o.suggestions;
   if (typeof rawOptions === "string") {
     const parsedOpts = tryJsonParse(rawOptions);
     if (Array.isArray(parsedOpts)) rawOptions = parsedOpts;
@@ -145,9 +154,74 @@ function coerceQuestionRecord(item: unknown): ParsedQuestionItem | null {
   };
 }
 
+function stripHtmlToPlain(raw: string): string {
+  return raw
+    .replace(/<(?:script|style)\b[^>]*>[\s\S]*?<\/(?:script|style)>/gi, " ")
+    .replace(/<br\s*\/?>/gi, " ")
+    .replace(/<\/?(?:p|div|li|h[1-6]|legend|label|option|button|tr|td|th)\b[^>]*>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/[ \t]+/g, " ")
+    .trim();
+}
+
+/** Extracts a clean structured question from HTML form ask payloads (e.g. `omp:ask` `{ i, html }`). */
+function parseHtmlFormAskRecord(o: Record<string, unknown>): ParsedQuestionItem | null {
+  const html = typeof o.html === "string" ? o.html.trim() : "";
+  if (!html) return null;
+  const header = typeof o.i === "string" && o.i.trim() ? o.i.trim() : undefined;
+  const multiSelect = /type\s*=\s*["']?checkbox["']?/i.test(html);
+
+  const options: ParsedQuestionOption[] = [];
+  const seenOpt = new Set<string>();
+  const pushOpt = (raw: string) => {
+    const clean = stripHtmlToPlain(raw).replace(/\s+/g, " ").trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seenOpt.has(key)) return;
+    seenOpt.add(key);
+    options.push(normalizeChoiceLabel(clean));
+  };
+
+  for (const m of html.matchAll(/<label\b[^>]*>([\s\S]*?)<\/label>/gi)) {
+    pushOpt(m[1] ?? "");
+  }
+  if (options.length === 0) {
+    for (const m of html.matchAll(/<option\b[^>]*>([\s\S]*?)<\/option>/gi)) {
+      pushOpt(m[1] ?? "");
+    }
+  }
+  if (options.length === 0) {
+    for (const m of html.matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/gi)) {
+      pushOpt(m[1] ?? "");
+    }
+  }
+
+  let question = "";
+  const legendMatch = /<(?:legend|h[1-4]|p)\b[^>]*>([\s\S]*?)<\/(?:legend|h[1-4]|p)>/i.exec(html);
+  if (legendMatch?.[1]) {
+    question = stripHtmlToPlain(legendMatch[1]).replace(/\s+/g, " ").trim();
+  }
+  if (!question) {
+    question = header || stripHtmlToPlain(html).split("\n").find((l) => l.trim().length > 0)?.trim() || "";
+  }
+  if (!question && options.length === 0) return null;
+  return {
+    ...(header ? { header } : {}),
+    question: clipQuestionText(question || header || "请确认表单选项", 180),
+    multiSelect,
+    options,
+  };
+}
+
 /**
  * Parses `ask_question` / `AskUserQuestion` payloads including doubly-encoded
- * JSON-string `questions` arrays and streaming partial JSON inputs.
+ * JSON-string `questions` arrays, HTML form ask cards (`omp:ask`), and streaming partial JSON inputs.
  */
 export function parseAskQuestionInput(input: unknown): ParsedAskQuestionPayload {
   if (input == null) return { questions: [] };
@@ -160,7 +234,7 @@ export function parseAskQuestionInput(input: unknown): ParsedAskQuestionPayload 
       value = parsed;
     } else {
       // Partial streaming JSON fallback: pull readable question or first option snippet.
-      const qMatch = /"(?:question|prompt|header)"\s*:\s*(?:\\?")((?:\\.|[^"\\])*)/.exec(trimmed);
+      const qMatch = /"(?:question|prompt|header|i)"\s*:\s*(?:\\?")((?:\\.|[^"\\])*)/.exec(trimmed);
       if (qMatch?.[1]) {
         return {
           questions: [],
@@ -204,7 +278,7 @@ export function parseAskQuestionInput(input: unknown): ParsedAskQuestionPayload 
         if (q) out.push(q);
       }
     } else {
-      const single = coerceQuestionRecord(o);
+      const single = coerceQuestionRecord(o) ?? parseHtmlFormAskRecord(o);
       if (single) out.push(single);
     }
   }
@@ -421,7 +495,7 @@ export function buildChoiceSelectKeys(params: {
   const selectedIdx = entries.findIndex((e) => Boolean(e.selected));
   const hasCursor = selectedIdx >= 0;
   const normHarness = (harness ?? "").trim().toLowerCase();
-  const isArrowTui = hasCursor || (!isShell && ARROW_NAV_HARNESSES.has(normHarness));
+  const isArrowTui = hasCursor || (!isShell && (ARROW_NAV_HARNESSES.has(normHarness) || isKnownAgentHarness(normHarness)));
 
   if (isArrowTui && targetIdx >= 0) {
     const fromIdx = hasCursor ? selectedIdx : 0;
@@ -464,7 +538,7 @@ const NON_ASK_TOOL_OUTPUT_RE =
 const TRANSCRIPT_TS_LINE_RE = /^(?:Created At|Completed At):\s+\S+/i;
 const ASK_ANSWER_LINE_RE = /^A(\d+):\s*(.+)$/;
 const ASK_EXPLICIT_RESULT_RE =
-  /^(?:User has answered your questions:|User answered\b|User cancelled\b|User declined\b|Cancelled by user\b|Question cancelled\b|Ask cancelled\b)/i;
+  /^(?:User has answered your questions:|User answered\b|User selected:|User confirmed\b|User approved\b|User rejected\b|User denied\b|User cancelled\b|User declined\b|Cancelled by user\b|Question cancelled\b|Ask cancelled\b)/i;
 
 const ACTIVE_SPINNER_LINE_RE = /^\s*[⣾⣽⣻⢿⡿⣟⣯⣷⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✢✶✳✻✽]\s+\S/;
 const INTERACTIVE_PROMPT_CHROME_RE =

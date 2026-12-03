@@ -1,6 +1,7 @@
 import type { ComponentProps } from "react";
 import type { ImageSourcePropType } from "react-native";
 import type { MaterialCommunityIcons } from "@expo/vector-icons";
+import { canonicalUnifloHarnessId } from "@herdr-pocket/protocol";
 import { HARNESS_GLYPHS, type GlyphPath } from "./harnessIcons";
 
 type IconName = ComponentProps<typeof MaterialCommunityIcons>["name"];
@@ -111,13 +112,13 @@ const LOOKS: Record<string, HarnessLook> = {
   roo: { label: "Roo Code", ...PEACH, glyph: "R", svg: G.roo, image: IMG.roo },
   zcode: { label: "ZCode", ...GREY, glyph: "Z", svg: G.zcode, image: IMG.zcode },
 
-  // No bundled brand mark (see scripts/harness-icons.mjs); the sticker stands in for it.
-  workbuddy: { label: "WorkBuddy", ...SKY, glyph: "W", image: IMG.workbuddy },
-  factory: { label: "Factory Droid", ...PEACH, glyph: "D", image: IMG.factory },
-  craft: { label: "Craft Agents", ...LAVENDER, glyph: "C", image: IMG.craft },
-  crosery: { label: "Crosery Agent", ...ROSE, glyph: "C", image: IMG.crosery },
-  prime: { label: "Prime Agent", ...GREY, glyph: "P", image: IMG.prime },
-  kodu: { label: "Kodu", ...MINT, glyph: "K", image: IMG.kodu },
+  // All 33 Uniflo harnesses ship both sticker avatars and monochrome vector glyphs.
+  workbuddy: { label: "WorkBuddy", ...SKY, glyph: "W", svg: G.workbuddy, image: IMG.workbuddy },
+  factory: { label: "Factory Droid", ...PEACH, glyph: "D", svg: G.factory, image: IMG.factory },
+  craft: { label: "Craft Agents", ...LAVENDER, glyph: "C", svg: G.craft, image: IMG.craft },
+  crosery: { label: "Crosery Agent", ...ROSE, glyph: "C", svg: G.crosery, image: IMG.crosery },
+  prime: { label: "Prime Agent", ...GREY, glyph: "P", svg: G.prime, image: IMG.prime },
+  kodu: { label: "Kodu", ...MINT, glyph: "K", svg: G.kodu, image: IMG.kodu },
   // Launchers the computer offers that Uniflo doesn't track.
   amp: { label: "Amp", ...PEACH, glyph: "A", image: IMG.amp },
   crush: { label: "Crush", ...ROSE, glyph: "C", image: IMG.crush },
@@ -154,8 +155,10 @@ const ALIASES: Record<string, string> = {
 const SHELL: HarnessLook = { label: "终端", ...GREY, glyph: ">_", mono: true, image: IMG.shell };
 const FALLBACKS = [ROSE, SKY, MINT, PEACH];
 
-/** Uniflo harness id for a herdr/hc program name or a Uniflo id (claude-code -> claude, droid -> factory). */
+/** Uniflo harness id for a herdr/hc program name or a Uniflo id (claude-code -> claude, mcode -> minimax, mimo -> mimocode, droid -> factory). */
 export function unifloHarnessId(harness: string): string {
+  const canonical = canonicalUnifloHarnessId(harness);
+  if (canonical) return canonical;
   const name = harness.toLowerCase();
   return ALIASES[name] ?? name;
 }

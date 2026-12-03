@@ -325,6 +325,9 @@ export class DirectServer {
   private upgrade(wss: WebSocketServer, req: IncomingMessage, socket: Duplex, head: Buffer): void {
     // A peer that resets mid-handshake must not take the daemon down (an unhandled socket error would).
     socket.on("error", () => socket.destroy());
+    const tcp = socket as import("node:net").Socket;
+    if (typeof tcp.setNoDelay === "function") tcp.setNoDelay(true);
+    if (typeof tcp.setKeepAlive === "function") tcp.setKeepAlive(true, 15_000);
     const url = new URL(req.url ?? "/", "http://x");
     if (url.pathname === DIRECT_PATH && url.searchParams.get("local") === "1") {
       const local = this.verifyLocal(url, req.socket.remoteAddress);

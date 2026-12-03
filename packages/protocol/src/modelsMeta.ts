@@ -1,4 +1,5 @@
 import type { Agent, AgentModelOption, AgentModelsResult } from "./index.ts";
+import { canonicalUnifloHarnessId } from "./harnessRegistry.ts";
 
 /** Canonical thinking/reasoning effort level identifiers across supported harnesses. */
 export type AgentThinkingLevel =
@@ -38,6 +39,7 @@ const MODEL_FAMILY_THINKING_RULES: ReadonlyArray<readonly [RegExp, readonly stri
   [/^claude-(?:(?:opus|sonnet|haiku|fable)-)?4[-.]6(?:$|[-_@[])/i, ["low", "medium", "high", "max"]],
   [/^claude-(?:(?:(?:opus|sonnet|haiku|fable)-)?4[-.]5|3[-.]7)(?:$|[-_@[])/i, ["low", "medium", "high"]],
   [/^(?:gpt-(?:5\.[2-9]\d*|6(?:\.\d+)?)|(?:.*-)?codex|mimo-v2\.6)(?:$|[-_.@])/i, ["low", "medium", "high", "xhigh"]],
+  [/^(?:minimax-m[23](?:\.\d+)?|deepseek-(?:r1|v[34](?:\.\d+)?)|grok-[34](?:\.\d+)?|qwen3(?:\.\d+)?)(?:$|[-_.@])/i, ["low", "medium", "high"]],
   [/^(?:o1|o3|o4-mini|gpt-5(?:\.[01]|-(?:mini|nano))?)(?:$|[-_@])/i, ["low", "medium", "high"]],
 ];
 
@@ -86,6 +88,7 @@ export const HARNESS_DEFAULT_THINKING_LEVELS: Record<string, readonly string[]> 
   antigravity: ["low", "medium", "high", "xhigh", "max"],
   gemini: ["low", "medium", "high"],
   opencode: ["low", "medium", "high", "max"],
+  kilo: ["low", "medium", "high", "max"],
   dsh: ["low", "medium", "high"],
   hermes: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
   grok: ["low", "medium", "high", "xhigh"],
@@ -97,6 +100,24 @@ export const HARNESS_DEFAULT_THINKING_LEVELS: Record<string, readonly string[]> 
   qwen: ["low", "medium", "high"],
   qoder: ["low", "medium", "high"],
   codebuddy: ["low", "medium", "high"],
+  workbuddy: ["low", "medium", "high"],
+  minimax: ["low", "medium", "high"],
+  mimocode: ["low", "medium", "high", "xhigh"],
+  zcode: ["low", "medium", "high"],
+  cline: ["low", "medium", "high"],
+  roo: ["low", "medium", "high"],
+  kodu: ["low", "medium", "high"],
+  kiro: ["low", "medium", "high"],
+  copilot: ["low", "medium", "high"],
+  devin: ["low", "medium", "high"],
+  craft: ["low", "medium", "high"],
+  openclaw: ["low", "medium", "high"],
+  crosery: ["low", "medium", "high", "xhigh", "max", "auto"],
+  prime: ["low", "medium", "high", "xhigh", "max", "auto"],
+  commandcode: ["low", "medium", "high", "xhigh", "max", "auto"],
+  reasonix: ["low", "medium", "high", "xhigh", "max", "auto"],
+  crush: ["low", "medium", "high", "max"],
+  iflow: ["low", "medium", "high"],
   goose: ["low", "medium", "high"],
 };
 
@@ -107,8 +128,9 @@ export function stripModelEffortSuffix(modelId?: string | null): string {
 
 /** Normalizes any harness identifier into its canonical CLI/family key for model & effort switching. */
 export function normalizeSwitchHarness(raw?: string | null): string {
-  const h = (raw ?? "").trim().toLowerCase();
-  if (!h) return "generic";
+  const canonical = canonicalUnifloHarnessId(raw);
+  if (!canonical) return "generic";
+  const h = canonical;
   if (h.includes("claude") || h === "crosery" || h === "prime" || h === "commandcode" || h === "reasonix") return "claude";
   if (h === "omp" || h.includes("oh-my-pi")) return "omp";
   if (h === "pi" || h.includes("pi-mono")) return "pi";
@@ -126,6 +148,10 @@ export function normalizeSwitchHarness(raw?: string | null): string {
   if (h.includes("qwen")) return "qwen";
   if (h.includes("qoder")) return "qoder";
   if (h.includes("codebuddy")) return "codebuddy";
+  if (h.includes("workbuddy")) return "workbuddy";
+  if (h.includes("minimax") || h === "mcode") return "minimax";
+  if (h.includes("mimocode") || h === "mimo") return "mimocode";
+  if (h.includes("zcode")) return "zcode";
   if (h.includes("goose")) return "goose";
   if (h === "amp") return "amp";
   return h;
@@ -477,6 +503,32 @@ const FALLBACK_MODEL_PRESETS: Record<string, readonly AgentModelOption[]> = {
     { id: "gpt-6.2-astra", label: "GPT-6.2 Astra", provider: "openai", source: "catalog" },
     { id: "gemini-4-neon", label: "Gemini 4 Neon", provider: "google", source: "catalog" },
   ],
+  minimax: [
+    { id: "minimax/MiniMax-M3.1-Flash-Preview", label: "MiniMax M3.1 Flash Preview", provider: "minimax", reasoning: true, source: "catalog" },
+    { id: "minimax/MiniMax-M3", label: "MiniMax M3", provider: "minimax", reasoning: true, source: "catalog" },
+    { id: "minimax/MiniMax-M2.5", label: "MiniMax M2.5", provider: "minimax", reasoning: true, source: "catalog" },
+  ],
+  mimocode: [
+    { id: "mimo-v2.6-pro", label: "MiMo v2.6 Pro", provider: "xiaomi", reasoning: true, source: "catalog" },
+    { id: "deepseek-v4.1-flash", label: "DeepSeek v4.1 Flash", provider: "deepseek", reasoning: true, source: "catalog" },
+  ],
+  kimi: [
+    { id: "kimi-for-coding", label: "Kimi for Coding", provider: "moonshot", reasoning: true, source: "catalog" },
+    { id: "kimi-k2-thinking", label: "Kimi K2 Thinking", provider: "moonshot", reasoning: true, source: "catalog" },
+  ],
+  grok: [
+    { id: "grok-4", label: "Grok 4", provider: "xai", reasoning: true, source: "catalog" },
+    { id: "grok-3", label: "Grok 3", provider: "xai", reasoning: true, source: "catalog" },
+  ],
+  qwen: [
+    { id: "qwen3-coder-plus", label: "Qwen3 Coder Plus", provider: "qwen", reasoning: true, source: "catalog" },
+  ],
+  qoder: [
+    { id: "qwen3-coder-plus", label: "Qwen3 Coder Plus", provider: "qwen", reasoning: true, source: "catalog" },
+  ],
+  zcode: [
+    { id: "glm-4.5", label: "GLM-4.5", provider: "zhipu", reasoning: true, source: "catalog" },
+  ],
 };
 
 /**
@@ -681,7 +733,7 @@ function looksLikeModelDisplayOrId(seg: string): boolean {
   const s = seg.trim();
   if (!s || isNonModelStatusSegment(s)) return false;
   if (s.includes("/")) return /^[a-z0-9._-]+(?:\/[a-z0-9._:-]+)+$/i.test(s);
-  return /(?:gpt|claude|opus|sonnet|haiku|gemini|gemma|deepseek|mimo|kimi|qwen|grok|llama|mistral|codex|orchestrator|worker|o[134](?:\b|-)|k3\b)/i.test(
+  return /(?:gpt|claude|opus|sonnet|haiku|gemini|gemma|deepseek|minimax|mimo|kimi|qwen|grok|glm|llama|mistral|codex|orchestrator|worker|o[134](?:\b|-)|k3\b)/i.test(
     s,
   );
 }

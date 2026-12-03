@@ -1,7 +1,8 @@
-//! Bounded Warm Standby PTY Pool policy and POSIX-safe shell helpers.
+//! Bounded Warm Standby PTY Pool policy, preattach alignment plan, and POSIX-safe shell helpers.
 //!
-//! Pre-warms idle bare shells (`pocket.standby=1`) so `Cmd+T` / `Cmd+D` can claim a ready
-//! interactive shell in milliseconds instead of waiting 0.5–3s for shell rc startup.
+//! Pre-warms idle bare shells (`pocket.standby=1`) targeted at the active workspace `(cwd, cols, rows)`
+//! so `Cmd+T` / `Cmd+D` can claim a ready interactive shell in milliseconds with zero `cd`, zero
+//! `clear`, zero Starship/p10k re-execution, and zero `PROMPT_SP` `%` wrap artifacts.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -10,6 +11,67 @@ pub const WARM_POOL_TARGET: usize = 2;
 pub const WARM_POOL_MAX_AGE: Duration = Duration::from_secs(600);
 pub const STANDBY_LABEL_KEY: &str = "pocket.standby";
 pub const STANDBY_LABEL_VAL: &str = "1";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreattachAdoptPlan {
+    pub ret_cols: u16,
+    pub ret_rows: u16,
+    pub send_resize_now: bool,
+}
+
+/// Decides what `(cols, rows)` `local_term_attach` should report to xterm.js and whether to
+/// transmit `KIND_RESIZE` immediately when adopting a pre-attached channel.
+///
+/// When `has_early_frames` is true, `early_frames` were produced at `(pre_cols, pre_rows)` —
+/// including zsh's `PROMPT_SP` (`%` + `pre_cols - 1` spaces + `\r \r`). Reporting a smaller
+/// `req_cols` causes xterm.js to wrap `pre_cols - 1` spaces onto Row 1, stranding `%` on Row 0.
+/// Returning `(pre_cols, pre_rows)` with `send_resize_now = false` lets `TerminalSurface` replay
+/// the initial bytes cleanly at recorded width first and then reclaim viewport dimensions.
+pub fn resolve_preattached_adopt_plan(
+    pre_cols: u16,
+    pre_rows: u16,
+    req_cols: u16,
+    req_rows: u16,
+    has_early_frames: bool,
+) -> PreattachAdoptPlan {
+    if has_early_frames {
+        return PreattachAdoptPlan {
+            ret_cols: pre_cols,
+            ret_rows: pre_rows,
+            send_resize_now: false,
+        };
+    }
+    if (req_cols, req_rows) != (pre_cols, pre_rows) {
+        PreattachAdoptPlan {
+            ret_cols: req_cols,
+            ret_rows: req_rows,
+            send_resize_now: true,
+        }
+    } else {
+        PreattachAdoptPlan {
+            ret_cols: pre_cols,
+            ret_rows: pre_rows,
+            send_resize_now: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmHint {
+    pub cwd: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl WarmHint {
+    pub fn new(cwd: String, cols: u16, rows: u16) -> Self {
+        Self {
+            cwd,
+            cols: cols.clamp(20, 500),
+            rows: rows.clamp(5, 200),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct WarmShellEntry {
@@ -65,6 +127,15 @@ impl WarmShellPool {
         fresh < self.target
     }
 
+    /// True when at least one non-expired standby shell is already sitting in `cwd`.
+    pub fn has_fresh_for_cwd(&self, cwd: &str, now: Instant) -> bool {
+        !cwd.is_empty()
+            && self
+                .entries
+                .iter()
+                .any(|e| e.cwd == cwd && now.saturating_duration_since(e.created_at) < self.max_age)
+    }
+
     /// Inserts a newly warmed shell. If capacity (`target`) is exceeded, evicts and returns
     /// the oldest standby entry so the caller can close/kill it without leaking terminals.
     pub fn push(&mut self, entry: WarmShellEntry) -> Option<WarmShellEntry> {
@@ -108,6 +179,23 @@ impl WarmShellPool {
     /// Claims a fresh warm shell AND returns any expired entries skipped along the way.
     pub fn claim_with_expired(&mut self, now: Instant) -> (Option<WarmShellEntry>, Vec<WarmShellEntry>) {
         let expired = self.prune_expired(now);
+        let claimed = self.entries.pop_front();
+        (claimed, expired)
+    }
+
+    /// Claims a fresh warm shell prioritizing an exact `target_cwd` match (zero `cd`, zero `clear`,
+    /// zero prompt re-evaluation), falling back to the oldest fresh standby entry.
+    pub fn claim_for_cwd(
+        &mut self,
+        target_cwd: &str,
+        now: Instant,
+    ) -> (Option<WarmShellEntry>, Vec<WarmShellEntry>) {
+        let expired = self.prune_expired(now);
+        if !target_cwd.is_empty() {
+            if let Some(idx) = self.entries.iter().position(|e| e.cwd == target_cwd) {
+                return (self.entries.remove(idx), expired);
+            }
+        }
         let claimed = self.entries.pop_front();
         (claimed, expired)
     }

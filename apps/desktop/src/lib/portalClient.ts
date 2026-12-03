@@ -659,6 +659,99 @@ function dispatchDirectFrame(hostId: string | undefined, frame: PortalFramePaylo
   }
 }
 
+/**
+ * Pure snapshot reconciliation for one host's portal map: removes any portals belonging to `hostId`
+ * that disappeared from the authoritative `liveItems` list and upserts all live entries.
+ */
+export function reconcilePortalItemsForHost(
+  prevItemsById: Record<string, PortalItem>,
+  hostId: string,
+  liveItems: readonly PortalItem[],
+): Record<string, PortalItem> {
+  const liveIds = new Set(liveItems.map((it) => it.id));
+  const next: Record<string, PortalItem> = {};
+  for (const [id, it] of Object.entries(prevItemsById)) {
+    if (it.hostId === hostId && !liveIds.has(id)) continue;
+    next[id] = it;
+  }
+  for (const item of liveItems) {
+    const prevItem = prevItemsById[item.id];
+    next[item.id] = prevItem ? { ...item, updatedAt: prevItem.updatedAt } : item;
+  }
+  return next;
+}
+
+/**
+ * Pure pruning of zombie AI-browser portals on `hostId` contradicted by an authoritative
+ * `browser.status` response (`liveSpaceIds`). Non-AI-browser portals & other hosts stay untouched.
+ */
+export function pruneAiBrowserPortalsNotInSpaces(
+  prevItemsById: Record<string, PortalItem>,
+  hostId: string,
+  liveSpaceIds: ReadonlySet<string>,
+): Record<string, PortalItem> {
+  let changed = false;
+  const next: Record<string, PortalItem> = {};
+  for (const [id, it] of Object.entries(prevItemsById)) {
+    if (it.hostId === hostId && it.aiBrowserSpaceId && !liveSpaceIds.has(it.aiBrowserSpaceId)) {
+      changed = true;
+      continue;
+    }
+    next[id] = it;
+  }
+  return changed ? next : prevItemsById;
+}
+
+/** Evicts stale AI-browser portals for `hostId` absent from `liveSpaceIds` from `portalStore`. */
+export function reconcileHostAiBrowserPortals(hostId: string, liveSpaceIds: ReadonlySet<string>): void {
+  if (!hostId) return;
+  setState((prev) => {
+    const nextItems = pruneAiBrowserPortalsNotInSpaces(prev.itemsById, hostId, liveSpaceIds);
+    if (nextItems === prev.itemsById) return prev;
+    const framesById = { ...prev.framesById };
+    const heartbeatsById = { ...prev.heartbeatsById };
+    const ticketsById = { ...prev.ticketsById };
+    const openedAtById = { ...prev.openedAtById };
+    for (const id of Object.keys(prev.itemsById)) {
+      if (!nextItems[id]) {
+        delete framesById[id];
+        delete heartbeatsById[id];
+        delete ticketsById[id];
+        delete openedAtById[id];
+      }
+    }
+    return { ...prev, itemsById: nextItems, framesById, heartbeatsById, ticketsById, openedAtById };
+  });
+}
+
+/** Immediately removes all portals bound to `(hostId, spaceId)` when a browser space is deleted. */
+export function removeAiBrowserSpacePortals(hostId: string, spaceId: string): void {
+  if (!hostId || !spaceId) return;
+  const canonicalId = `ptl-aib-${spaceId}`;
+  setState((prev) => {
+    const doomedIds: string[] = [];
+    for (const [id, it] of Object.entries(prev.itemsById)) {
+      if (it.hostId === hostId && (it.aiBrowserSpaceId === spaceId || id === canonicalId)) {
+        doomedIds.push(id);
+      }
+    }
+    if (!doomedIds.length) return prev;
+    const itemsById = { ...prev.itemsById };
+    const framesById = { ...prev.framesById };
+    const heartbeatsById = { ...prev.heartbeatsById };
+    const ticketsById = { ...prev.ticketsById };
+    const openedAtById = { ...prev.openedAtById };
+    for (const id of doomedIds) {
+      delete itemsById[id];
+      delete framesById[id];
+      delete heartbeatsById[id];
+      delete ticketsById[id];
+      delete openedAtById[id];
+    }
+    return { ...prev, itemsById, framesById, heartbeatsById, ticketsById, openedAtById };
+  });
+}
+
 export function dismissPortalInUi(portalId: string): void {
   setState((prev) => ({
     ...prev,
@@ -1015,9 +1108,36 @@ export function subscribeAgentPortalUpdates(hostId: string, _agentKey: string): 
         stopRecoveryTimer();
         unsupportedHostVersions.delete(hostId);
         if (Array.isArray(st.result?.items)) {
-          for (const item of st.result.items as PortalItem[]) {
-            ingestPortalStreamEvent({ kind: "portal_event", action: "updated", item, at: Date.now() });
-          }
+          const liveItems = st.result.items as PortalItem[];
+          setState((prev) => {
+            const nextItems = reconcilePortalItemsForHost(prev.itemsById, hostId, liveItems);
+            const nextOpenedAt = { ...prev.openedAtById };
+            const nextFrames = { ...prev.framesById };
+            const nextHeartbeats = { ...prev.heartbeatsById };
+            const nextTickets = { ...prev.ticketsById };
+            for (const id of Object.keys(prev.itemsById)) {
+              if (!nextItems[id]) {
+                delete nextOpenedAt[id];
+                delete nextFrames[id];
+                delete nextHeartbeats[id];
+                delete nextTickets[id];
+              }
+            }
+            for (const item of liveItems) {
+              closedPortals.delete(closedKey(hostId, item.id));
+              if (nextOpenedAt[item.id] === undefined) {
+                nextOpenedAt[item.id] = prev.itemsById[item.id]?.updatedAt ?? item.updatedAt ?? item.createdAt;
+              }
+            }
+            return {
+              ...prev,
+              itemsById: nextItems,
+              openedAtById: nextOpenedAt,
+              framesById: nextFrames,
+              heartbeatsById: nextHeartbeats,
+              ticketsById: nextTickets,
+            };
+          });
         }
       }
     },

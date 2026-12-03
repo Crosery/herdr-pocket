@@ -1,0 +1,279 @@
+/**
+ * Bounded LRU Stale-While-Revalidate (SWR) cache & hover prefetcher for Agent ChatUI `session.events`.
+ *
+ * Eliminates the blank loading wait when clicking an Agent's ChatUI tab or sidebar item:
+ * - Hydrates `AgentDetailPanel` synchronously on Frame 0 (0ms blank spinner) while live stream + RPC revalidate.
+ * - Strictly bounded memory footprint: <= 24 sessions, <= 160 recent events per session, trims to <= 12 when hidden.
+ * - Hover-intent prefetcher deduplicates concurrent requests and caps background concurrency to <= 2.
+ */
+
+import type { ConvEvent } from "@herdr-pocket/protocol";
+
+export const MAX_CACHED_SESSIONS = 24;
+export const MAX_CACHED_EVENTS_PER_SESSION = 160;
+export const MAX_BACKGROUND_CACHED_SESSIONS = 12;
+export const PREFETCH_CONCURRENCY = 2;
+export const PREFETCH_TTL_MS = 20_000;
+
+export interface CachedSessionEntry {
+  agentKey: string;
+  sessionKey: string;
+  events: ConvEvent[];
+  olderCursor: string | null;
+  updatedAt: number;
+}
+
+const cache = new Map<string, CachedSessionEntry>();
+const sessionEpochs = new Map<string, number>();
+let globalEpoch = 0;
+
+function getKeyEpoch(key: string): number {
+  return sessionEpochs.get(key) ?? 0;
+}
+
+function bumpKeyEpoch(key: string): void {
+  sessionEpochs.set(key, (sessionEpochs.get(key) ?? 0) + 1);
+  if (sessionEpochs.size > 256) {
+    const oldest = sessionEpochs.keys().next().value;
+    if (oldest !== undefined) sessionEpochs.delete(oldest);
+  }
+}
+
+function cacheKey(agentKey: string, sessionKey: string | null | undefined): string | null {
+  const ak = agentKey.trim();
+  const sk = typeof sessionKey === "string" ? sessionKey.trim() : "";
+  if (!ak || !sk) return null;
+  return `${ak}\u0000${sk}`;
+}
+
+function clampEvents(events: readonly ConvEvent[]): ConvEvent[] {
+  if (events.length <= MAX_CACHED_EVENTS_PER_SESSION) {
+    return events.slice();
+  }
+  return events.slice(events.length - MAX_CACHED_EVENTS_PER_SESSION);
+}
+
+function enforceCap(limit: number): void {
+  while (cache.size > limit) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+/** Synchronously reads cached events for `(agentKey, sessionKey)` and refreshes its LRU position. */
+export function getCachedSessionEvents(
+  agentKey: string,
+  sessionKey: string | null | undefined,
+): CachedSessionEntry | null {
+  const key = cacheKey(agentKey, sessionKey);
+  if (!key) return null;
+  const hit = cache.get(key);
+  if (!hit) return null;
+  // Touch LRU recency in O(1)
+  cache.delete(key);
+  cache.set(key, hit);
+  return hit;
+}
+
+/** Writes or updates cached events for `(agentKey, sessionKey)`, capping tail size and LRU capacity. */
+export function setCachedSessionEvents(
+  agentKey: string,
+  sessionKey: string | null | undefined,
+  events: readonly ConvEvent[],
+  olderCursor?: string | null,
+  now = Date.now(),
+): void {
+  const key = cacheKey(agentKey, sessionKey);
+  if (!key) return;
+  const prev = cache.get(key);
+  const entry: CachedSessionEntry = {
+    agentKey: agentKey.trim(),
+    sessionKey: (sessionKey ?? "").trim(),
+    events: clampEvents(events),
+    olderCursor: olderCursor !== undefined ? olderCursor : (prev?.olderCursor ?? null),
+    updatedAt: now,
+  };
+  cache.delete(key);
+  cache.set(key, entry);
+  bumpKeyEpoch(key);
+  enforceCap(MAX_CACHED_SESSIONS);
+}
+
+/** Removes one session entry (or all entries for `agentKey` when `sessionKey` is omitted). */
+export function invalidateCachedSession(agentKey: string, sessionKey?: string | null): void {
+  const ak = agentKey.trim();
+  if (!ak) return;
+  if (sessionKey) {
+    const key = cacheKey(ak, sessionKey);
+    if (key) {
+      cache.delete(key);
+      bumpKeyEpoch(key);
+    }
+    return;
+  }
+  const prefix = `${ak}\u0000`;
+  for (const k of [...cache.keys()]) {
+    if (k.startsWith(prefix)) {
+      cache.delete(k);
+      bumpKeyEpoch(k);
+    }
+  }
+  for (const k of [...sessionEpochs.keys()]) {
+    if (k.startsWith(prefix)) bumpKeyEpoch(k);
+  }
+}
+
+/** Trims older LRU entries when the desktop window is hidden/minimized to minimize RAM footprint. */
+export function trimSessionEventsCacheForBackground(maxKeep = MAX_BACKGROUND_CACHED_SESSIONS): number {
+  const before = cache.size;
+  enforceCap(Math.max(0, maxKeep));
+  return Math.max(0, before - cache.size);
+}
+
+export function clearSessionEventsCache(): void {
+  cache.clear();
+  sessionEpochs.clear();
+  globalEpoch += 1;
+}
+
+export function getSessionEventsCacheStats(): { sessions: number; totalEvents: number } {
+  let totalEvents = 0;
+  for (const entry of cache.values()) {
+    totalEvents += entry.events.length;
+  }
+  return { sessions: cache.size, totalEvents };
+}
+
+export type SessionEventsFetcher = (
+  deviceId: string,
+  agentKey: string,
+  limit: number,
+) => Promise<{
+  sessionKey?: string | null;
+  events: ConvEvent[];
+  more?: boolean;
+  nextBefore?: string | null;
+}>;
+
+export interface SessionPrefetcher {
+  prefetch: (deviceId: string, agentKey: string, sessionKey: string | null | undefined) => Promise<void>;
+  scheduleHover: (deviceId: string, agentKey: string, sessionKey: string | null | undefined, delayMs?: number) => void;
+  cancelHover: () => void;
+}
+
+/**
+ * Creates a bounded, deduplicated session prefetcher (`max 2` concurrent requests, 20s freshness TTL).
+ */
+export function createSessionPrefetcher(
+  fetcher: SessionEventsFetcher,
+  opts?: {
+    concurrency?: number;
+    ttlMs?: number;
+    limit?: number;
+    now?: () => number;
+  },
+): SessionPrefetcher {
+  const concurrency = Math.max(1, opts?.concurrency ?? PREFETCH_CONCURRENCY);
+  const ttlMs = Math.max(1_000, opts?.ttlMs ?? PREFETCH_TTL_MS);
+  const limit = Math.max(20, opts?.limit ?? 120);
+  const nowFn = opts?.now ?? Date.now;
+
+  const inflight = new Map<string, Promise<void>>();
+  const queue: Array<() => void> = [];
+  let active = 0;
+  let hoverTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const drain = () => {
+    while (active < concurrency && queue.length > 0) {
+      const next = queue.shift();
+      next?.();
+    }
+  };
+
+  const prefetch = (
+    deviceId: string,
+    agentKey: string,
+    sessionKey: string | null | undefined,
+  ): Promise<void> => {
+    const key = cacheKey(agentKey, sessionKey);
+    if (!deviceId || !key) return Promise.resolve();
+    const existing = cache.get(key);
+    if (existing && nowFn() - existing.updatedAt < ttlMs && existing.events.length > 0) {
+      return Promise.resolve();
+    }
+    const pending = inflight.get(key);
+    if (pending) return pending;
+
+    const startGlobalEpoch = globalEpoch;
+    const startKeyEpoch = getKeyEpoch(key);
+
+    const task = new Promise<void>((resolve) => {
+      const run = () => {
+        active += 1;
+        void fetcher(deviceId, agentKey, limit)
+          .then((res) => {
+            if (globalEpoch !== startGlobalEpoch || getKeyEpoch(key) !== startKeyEpoch) {
+              // Live stream updated, invalidated, or cleared this session while prefetch was in-flight: never clobber!
+              return;
+            }
+            if (!res || !Array.isArray(res.events)) return;
+            const resolvedSession =
+              typeof res.sessionKey === "string" && res.sessionKey.trim()
+                ? res.sessionKey.trim()
+                : (sessionKey ?? "").trim();
+            if (!resolvedSession) return;
+            const resolvedKey = cacheKey(agentKey, resolvedSession);
+            if (resolvedKey && resolvedKey !== key && getKeyEpoch(resolvedKey) !== 0) {
+              return;
+            }
+            const olderCursor =
+              res.more && typeof res.nextBefore === "string" && res.nextBefore.trim()
+                ? res.nextBefore.trim()
+                : null;
+            setCachedSessionEvents(agentKey, resolvedSession, res.events, olderCursor, nowFn());
+          })
+          .catch(() => {
+            // Best-effort speculative prefetch: failures are silently ignored.
+          })
+          .finally(() => {
+            active = Math.max(0, active - 1);
+            if (inflight.get(key) === task) inflight.delete(key);
+            resolve();
+            drain();
+          });
+      };
+      if (active < concurrency) {
+        run();
+      } else {
+        queue.push(run);
+      }
+    });
+
+    inflight.set(key, task);
+    return task;
+  };
+
+  const cancelHover = () => {
+    if (hoverTimer !== null) {
+      clearTimeout(hoverTimer);
+      hoverTimer = null;
+    }
+  };
+
+  const scheduleHover = (
+    deviceId: string,
+    agentKey: string,
+    sessionKey: string | null | undefined,
+    delayMs = 65,
+  ) => {
+    cancelHover();
+    if (!deviceId || !sessionKey) return;
+    hoverTimer = setTimeout(() => {
+      hoverTimer = null;
+      void prefetch(deviceId, agentKey, sessionKey);
+    }, delayMs);
+  };
+
+  return { prefetch, scheduleHover, cancelHover };
+}

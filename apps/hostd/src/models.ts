@@ -1090,6 +1090,38 @@ function readLocalConfiguredDetails(homeDir = homedir()): {
     }
   }
 
+  // MiniMax Code (`mcode`): read ONLY non-secret defaultModel / defaultModelThinking scalars.
+  const minimaxConf = join(homeDir, ".minimax", "config.yaml");
+  if (existsSync(minimaxConf)) {
+    try {
+      const raw = readFileSync(minimaxConf, "utf8");
+      const m = /^\s*defaultModel\s*:\s*["']?([^\s"'#]+)["']?/m.exec(raw);
+      if (m?.[1]?.trim()) {
+        out.push({ id: m[1].trim(), label: m[1].trim(), provider: "minimax", reasoning: true, source: "catalog" });
+      }
+      const t = /^\s*defaultModelThinking\s*:\s*["']?([A-Za-z0-9_-]+)["']?/m.exec(raw);
+      if (t?.[1]?.trim() && t[1].trim().toLowerCase() !== "null") {
+        thinkingByHarness.minimax = t[1].trim().toLowerCase();
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  // MiMo Code (`mimo`): read ONLY non-secret top-level model string.
+  const mimoConf = join(homeDir, ".config", "mimocode", "mimocode.jsonc");
+  if (existsSync(mimoConf)) {
+    try {
+      const raw = readFileSync(mimoConf, "utf8");
+      const m = /"model"\s*:\s*"([^"\s]+)"/.exec(raw);
+      if (m?.[1]?.trim()) {
+        out.push({ id: m[1].trim(), label: m[1].trim(), provider: "xiaomi", reasoning: true, source: "catalog" });
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
   const value = { models: out, thinkingByHarness, claudeCapabilities };
   localConfiguredCache.set(cacheKey, { at: Date.now(), value });
   return value;
@@ -1123,6 +1155,32 @@ const FALLBACK_PRESETS: Record<string, AgentModelOption[]> = {
   dsh: [
     { id: "deepseek-chat", label: "DeepSeek Chat", provider: "deepseek", source: "catalog" },
     { id: "deepseek-reasoner", label: "DeepSeek Reasoner", provider: "deepseek", reasoning: true, source: "catalog" },
+  ],
+  minimax: [
+    { id: "minimax/MiniMax-M3.1-Flash-Preview", label: "MiniMax M3.1 Flash Preview", provider: "minimax", reasoning: true, source: "catalog" },
+    { id: "minimax/MiniMax-M3", label: "MiniMax M3", provider: "minimax", reasoning: true, source: "catalog" },
+    { id: "minimax/MiniMax-M2.5", label: "MiniMax M2.5", provider: "minimax", reasoning: true, source: "catalog" },
+  ],
+  mimocode: [
+    { id: "mimo-v2.6-pro", label: "MiMo v2.6 Pro", provider: "xiaomi", reasoning: true, source: "catalog" },
+    { id: "deepseek-v4.1-flash", label: "DeepSeek v4.1 Flash", provider: "deepseek", reasoning: true, source: "catalog" },
+  ],
+  kimi: [
+    { id: "kimi-for-coding", label: "Kimi for Coding", provider: "moonshot", reasoning: true, source: "catalog" },
+    { id: "kimi-k2-thinking", label: "Kimi K2 Thinking", provider: "moonshot", reasoning: true, source: "catalog" },
+  ],
+  grok: [
+    { id: "grok-4", label: "Grok 4", provider: "xai", reasoning: true, source: "catalog" },
+    { id: "grok-3", label: "Grok 3", provider: "xai", reasoning: true, source: "catalog" },
+  ],
+  qwen: [
+    { id: "qwen3-coder-plus", label: "Qwen3 Coder Plus", provider: "qwen", reasoning: true, source: "catalog" },
+  ],
+  qoder: [
+    { id: "qwen3-coder-plus", label: "Qwen3 Coder Plus", provider: "qwen", reasoning: true, source: "catalog" },
+  ],
+  zcode: [
+    { id: "glm-4.5", label: "GLM-4.5", provider: "zhipu", reasoning: true, source: "catalog" },
   ],
 };
 

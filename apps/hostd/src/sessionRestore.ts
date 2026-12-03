@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import {
   SHELL_HARNESSES,
   agentKey,
+  canonicalUnifloHarnessId,
   type Agent,
   type AgentStatus,
   type RestorableSession,
@@ -281,24 +282,66 @@ export function buildFallbackResumeArgv(
 ): string[] | null {
   const sid = entry.sessionId ?? sessionIdFromKey(entry.sessionKey);
   if (!sid || !SAFE_SESSION_ID_RE.test(sid)) return null;
-  const h = entry.harness.toLowerCase();
-  if (h === "claude" || h === "claude-code") {
+  const h = canonicalUnifloHarnessId(entry.harness) ?? entry.harness.toLowerCase();
+  if (h === "claude") {
     return ["claude", ...(entry.safeFlags ?? []), "--resume", sid];
   }
   if (h === "omp") {
     return ["omp", "--resume", sid];
   }
+  if (h === "pi") {
+    return ["pi", "--session", sid];
+  }
   if (h === "codex") {
     return ["codex", "resume", sid];
   }
-  if (h === "antigravity" || h === "agy") {
+  if (h === "antigravity") {
     return ["agy", `--conversation=${sid}`];
   }
   if (h === "opencode") {
     return ["opencode", "--session", sid];
   }
+  if (h === "kilo") {
+    return ["kilo", "--session", sid];
+  }
   if (h === "gemini") {
     return ["gemini", "--resume", sid];
+  }
+  if (h === "minimax") {
+    return ["mcode", "--session", sid];
+  }
+  if (h === "mimocode") {
+    return ["mimo", "--session", sid];
+  }
+  if (h === "qoder") {
+    return ["qodercli", "--resume", sid];
+  }
+  if (h === "qwen") {
+    return ["qwen", "--resume", sid];
+  }
+  if (h === "workbuddy") {
+    return ["workbuddy", "--resume", sid];
+  }
+  if (h === "codebuddy") {
+    return ["codebuddy", "--resume", sid];
+  }
+  if (h === "hermes") {
+    return ["hermes", "--resume", sid];
+  }
+  if (h === "factory") {
+    return ["droid", "--resume", sid];
+  }
+  if (h === "cursor") {
+    return ["cursor-agent", "--resume", sid];
+  }
+  if (h === "grok") {
+    return ["grok", "--resume", sid];
+  }
+  if (h === "kimi") {
+    return ["kimi", "--session", sid];
+  }
+  if (h === "prime") {
+    return ["prime", "--resume", sid];
   }
   return null;
 }

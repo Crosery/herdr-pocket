@@ -1092,6 +1092,14 @@ export const native = {
           argv: params.argv ?? null,
         })
       : Promise.reject(new Error("仅桌面端支持本地直连")),
+  localTermSetWarmHint: (params: { cwd?: string; cols: number; rows: number }): Promise<void> =>
+    inTauri()
+      ? invoke<void>("local_term_set_warm_hint", {
+          cwd: params.cwd ?? null,
+          cols: params.cols,
+          rows: params.rows,
+        }).catch(() => undefined)
+      : noop(),
   localTermAttach: async (params: {
     id: string;
     terminal: string;

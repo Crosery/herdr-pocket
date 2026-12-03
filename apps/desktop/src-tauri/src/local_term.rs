@@ -4,9 +4,11 @@
 //! through `hc connect` (same binary frame wire protocol as `apps/hostd/src/hcscreen.ts`)
 //! eliminates the round-trip through the remote relay and keeps keystrokes & PTY paints local.
 
+use crate::qos::{set_current_thread_qos, QosClass};
 use crate::warm_pool::{
-    build_claim_labels, build_standby_cd_command, should_use_warm_pool, WarmShellEntry,
-    WarmShellPool, STANDBY_LABEL_KEY, STANDBY_LABEL_VAL, WARM_POOL_TARGET,
+    build_claim_labels, build_standby_cd_command, resolve_preattached_adopt_plan,
+    should_use_warm_pool, WarmHint, WarmShellEntry, WarmShellPool, STANDBY_LABEL_KEY,
+    STANDBY_LABEL_VAL, WARM_POOL_TARGET,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -241,6 +243,7 @@ struct SharedState {
     preattached: HashMap<String, PreattachedChannel>,
     early: HashMap<u32, EarlyBuffer>,
     warm_pool: WarmShellPool,
+    warm_hint: Option<WarmHint>,
     warm_refilling: bool,
     supports_automatic_input: bool,
     alive: bool,
@@ -355,6 +358,7 @@ fn spawn_events_subscriber(sub_handle: Arc<ClientHandle>, delay: Option<Duration
     let _ = thread::Builder::new()
         .name("hc-events-sub".into())
         .spawn(move || {
+            let _ = set_current_thread_qos(QosClass::Utility);
             if let Some(wait) = delay {
                 thread::sleep(wait);
             }
@@ -481,6 +485,7 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
         preattached: HashMap::new(),
         early: HashMap::new(),
         warm_pool: WarmShellPool::default(),
+        warm_hint: None,
         warm_refilling: false,
         supports_automatic_input,
         alive: true,
@@ -490,6 +495,7 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
     thread::Builder::new()
         .name("hc-framed-writer".into())
         .spawn(move || {
+            let _ = set_current_thread_qos(QosClass::UserInteractive);
             let mut stdin = stdin;
             let write_res: std::io::Result<()> = (|| {
                 while let Ok(first) = writer_rx.recv() {
@@ -525,6 +531,7 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
     thread::Builder::new()
         .name("hc-framed-reader".into())
         .spawn(move || {
+            let _ = set_current_thread_qos(QosClass::UserInteractive);
             let mut hdr = [0u8; HEADER_LEN];
             let mut apc_parsers: HashMap<u32, ChannelApcStream> = HashMap::new();
             let mut events_buf: Vec<u8> = Vec::new();
@@ -807,9 +814,11 @@ fn kill_standby_entry(client: &ClientHandle, entry: WarmShellEntry) {
 }
 
 fn spawn_one_warm_shell(client: &ClientHandle) -> Option<WarmShellEntry> {
-    let cwd = expand_local_cwd(None).ok()?;
-    let cols: u16 = 120;
-    let rows: u16 = 36;
+    let hint = client.state.lock().ok().and_then(|s| s.warm_hint.clone());
+    let (cwd, cols, rows) = match hint {
+        Some(h) if !h.cwd.is_empty() && Path::new(&h.cwd).is_dir() => (h.cwd, h.cols, h.rows),
+        _ => (expand_local_cwd(None).ok()?, 120u16, 36u16),
+    };
     let mut labels = serde_json::Map::new();
     labels.insert(STANDBY_LABEL_KEY.into(), json!(STANDBY_LABEL_VAL));
     let params = json!({
@@ -899,7 +908,12 @@ fn spawn_warm_pool_refill(client: Arc<ClientHandle>) {
         let Ok(mut s) = client.state.lock() else {
             return;
         };
-        if !s.alive || s.warm_refilling || !s.warm_pool.needs_refill(Instant::now()) {
+        let now = Instant::now();
+        let needs_hint_cwd = s
+            .warm_hint
+            .as_ref()
+            .is_some_and(|h| !h.cwd.is_empty() && !s.warm_pool.has_fresh_for_cwd(&h.cwd, now));
+        if !s.alive || s.warm_refilling || (!s.warm_pool.needs_refill(now) && !needs_hint_cwd) {
             return;
         }
         s.warm_refilling = true;
@@ -911,13 +925,19 @@ fn spawn_warm_pool_refill(client: Arc<ClientHandle>) {
     let _ = thread::Builder::new()
         .name("hc-warm-pool".into())
         .spawn(move || {
+            let _ = set_current_thread_qos(QosClass::Background);
             for _ in 0..WARM_POOL_TARGET {
                 let (alive, expired, need_more) = {
                     let Ok(mut s) = client.state.lock() else {
                         break;
                     };
-                    let expired = s.warm_pool.prune_expired(Instant::now());
-                    let need = s.alive && s.warm_pool.needs_refill(Instant::now());
+                    let now = Instant::now();
+                    let expired = s.warm_pool.prune_expired(now);
+                    let needs_hint_cwd = s
+                        .warm_hint
+                        .as_ref()
+                        .is_some_and(|h| !h.cwd.is_empty() && !s.warm_pool.has_fresh_for_cwd(&h.cwd, now));
+                    let need = s.alive && (s.warm_pool.needs_refill(now) || needs_hint_cwd);
                     (s.alive, expired, need)
                 };
                 for old in expired {
@@ -955,10 +975,44 @@ pub fn warmup(app: &AppHandle) {
     let _ = thread::Builder::new()
         .name("hc-warmup".into())
         .spawn(move || {
+            let _ = set_current_thread_qos(QosClass::Utility);
             if let Ok(client) = ensure_client(&app) {
                 spawn_warm_pool_refill(client);
             }
         });
+}
+
+#[tauri::command]
+pub async fn local_term_set_warm_hint(
+    app: AppHandle,
+    cwd: Option<String>,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    let c = clamp_cols(cols);
+    let r = clamp_rows(rows);
+    tauri::async_runtime::spawn_blocking(move || {
+        let Ok(resolved_cwd) = expand_local_cwd(cwd.as_deref()) else {
+            return Ok(());
+        };
+        let Ok(client) = ensure_client(&app) else {
+            return Ok(());
+        };
+        let next_hint = WarmHint::new(resolved_cwd, c, r);
+        let should_refill = if let Ok(mut s) = client.state.lock() {
+            let changed = s.warm_hint.as_ref() != Some(&next_hint);
+            s.warm_hint = Some(next_hint.clone());
+            changed || !s.warm_pool.has_fresh_for_cwd(&next_hint.cwd, Instant::now())
+        } else {
+            false
+        };
+        if should_refill {
+            spawn_warm_pool_refill(client);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn expand_local_cwd(raw: Option<&str>) -> Result<String, String> {
@@ -1062,20 +1116,22 @@ pub async fn local_term_create_shell(
         let resolved_cwd = expand_local_cwd(cwd.as_deref())?;
         let client = ensure_client(&app)?;
 
-        // Fast path: claim a pre-warmed idle shell from the Warm Standby PTY Pool (<10ms).
+        // Fast path: claim a pre-warmed idle shell from the Warm Standby PTY Pool (<5ms).
         if should_use_warm_pool(argv.as_deref()) {
             let (claimed_opt, expired) = {
                 let mut s = client
                     .state
                     .lock()
                     .map_err(|_| "hc state lock poisoned".to_string())?;
-                s.warm_pool.claim_with_expired(Instant::now())
+                s.warm_hint = Some(WarmHint::new(resolved_cwd.clone(), c, r));
+                s.warm_pool.claim_for_cwd(&resolved_cwd, Instant::now())
             };
             if !expired.is_empty() {
                 let cleanup_client = Arc::clone(&client);
                 let _ = thread::Builder::new()
                     .name("hc-warm-prune".into())
                     .spawn(move || {
+                        let _ = set_current_thread_qos(QosClass::Background);
                         for old in expired {
                             kill_standby_entry(&cleanup_client, old);
                         }
@@ -1104,32 +1160,52 @@ pub async fn local_term_create_shell(
                     )
                     .is_ok()
                     {
-                        let _ = call_channel0(
-                            &client,
-                            "terminal.keep",
-                            json!({ "terminal": warm.terminal, "keep": true }),
-                        );
+                        // Enable crash/reboot recovery asynchronously so Cmd+T returns after 1 single local RTT.
+                        let keep_client = Arc::clone(&client);
+                        let keep_term = warm.terminal.clone();
+                        let _ = thread::Builder::new()
+                            .name("hc-warm-keep".into())
+                            .spawn(move || {
+                                let _ = set_current_thread_qos(QosClass::Background);
+                                let _ = call_channel0(
+                                    &keep_client,
+                                    "terminal.keep",
+                                    json!({ "terminal": keep_term, "keep": true }),
+                                );
+                            });
+                        let mut pre_cols = warm.cols;
+                        let mut pre_rows = warm.rows;
                         if let Ok(mut s) = client.state.lock() {
                             if let Some(ref d) = sanitized_display {
                                 if let Ok(bytes) = serde_json::to_vec(d) {
                                     let _ = s.write_frame(warm.channel, KIND_FACTS, &bytes);
                                 }
                             }
-                            if (c, r) != (warm.cols, warm.rows) {
+                            if let Some(ref cmd) = cd_cmd {
+                                // Drop stale home-dir prompt frames buffered before cd && clear,
+                                // and resize BEFORE running cd && clear so the fresh prompt renders at (c, r).
+                                s.early.remove(&warm.channel);
+                                if (c, r) != (warm.cols, warm.rows) {
+                                    let size = encode_resize_payload(c, r);
+                                    let _ = s.write_frame(warm.channel, KIND_RESIZE, &size);
+                                    pre_cols = c;
+                                    pre_rows = r;
+                                }
+                                let _ = s.write_frame(warm.channel, KIND_DATA, cmd.as_bytes());
+                            } else if (c, r) != (warm.cols, warm.rows)
+                                && s.early.get(&warm.channel).is_none_or(|b| b.frames.is_empty())
+                            {
                                 let size = encode_resize_payload(c, r);
                                 let _ = s.write_frame(warm.channel, KIND_RESIZE, &size);
-                            }
-                            if let Some(ref cmd) = cd_cmd {
-                                // Drop stale home-dir prompt frames buffered before cd && clear.
-                                s.early.remove(&warm.channel);
-                                let _ = s.write_frame(warm.channel, KIND_DATA, cmd.as_bytes());
+                                pre_cols = c;
+                                pre_rows = r;
                             }
                             s.preattached.insert(
                                 warm.terminal.clone(),
                                 PreattachedChannel {
                                     channel: warm.channel,
-                                    cols: c,
-                                    rows: r,
+                                    cols: pre_cols,
+                                    rows: pre_rows,
                                     automatic_input: warm.automatic_input,
                                     created_at: Instant::now(),
                                 },
@@ -1139,8 +1215,8 @@ pub async fn local_term_create_shell(
                         return Ok(LocalCreateShellResult {
                             terminal: warm.terminal,
                             cwd: resolved_cwd,
-                            cols: c,
-                            rows: r,
+                            cols: pre_cols,
+                            rows: pre_rows,
                         });
                     }
                     // Label claim failed (standby shell may have exited): clean it up and fall through to cold spawn.
@@ -1341,13 +1417,18 @@ pub async fn local_term_attach(
                             let _ = s.write_frame(pre.channel, KIND_FACTS, &bytes);
                         }
                     }
-                    let (ret_cols, ret_rows) = if (c, r) != (pre.cols, pre.rows) {
-                        let size = encode_resize_payload(c, r);
+                    let plan = resolve_preattached_adopt_plan(
+                        pre.cols,
+                        pre.rows,
+                        c,
+                        r,
+                        !drained.is_empty(),
+                    );
+                    if plan.send_resize_now {
+                        let size = encode_resize_payload(plan.ret_cols, plan.ret_rows);
                         let _ = s.write_frame(pre.channel, KIND_RESIZE, &size);
-                        (c, r)
-                    } else {
-                        (pre.cols, pre.rows)
-                    };
+                    }
+                    let (ret_cols, ret_rows) = (plan.ret_cols, plan.ret_rows);
                     let _ = s.write_frame(pre.channel, KIND_FOCUS, &[initial_focus]);
                     Some((pre.channel, ret_cols, ret_rows, drained))
                 } else {

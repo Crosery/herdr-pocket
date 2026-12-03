@@ -103,9 +103,30 @@ export interface RelayOptions {
 interface Conn {
   ws: WebSocket;
   device: Device;
-  alive: boolean;
+  /** Consecutive unanswered heartbeat sweeps; reset to 0 on pong or any inbound frame. */
+  missedPongs: number;
   /** Stream frames not sent because this socket was too far behind (since the last one sent). */
   dropped?: number;
+}
+
+/** Number of consecutive missed heartbeats before the relay terminates a silent socket (tolerates 1 cellular hiccup). */
+export const RELAY_MAX_MISSED_PONGS = 2;
+
+/** Pure heartbeat sweep policy: tolerates transient cellular/load stalls and terminates genuinely dead sockets. */
+export function nextSweepVerdict(missedPongs: number): { action: "ping" | "terminate"; nextMissed: number } {
+  if (missedPongs >= RELAY_MAX_MISSED_PONGS) {
+    return { action: "terminate", nextMissed: missedPongs };
+  }
+  return { action: "ping", nextMissed: missedPongs + 1 };
+}
+
+/**
+ * Returns true for already-compressed image payloads (`portal_frame` JPEG/WebP/PNG/AVIF) where
+ * WebSocket `perMessageDeflate` burns server CPU without shrinking bytes.
+ */
+export function shouldBypassWsCompression(frameType: string, payload: string): boolean {
+  if (frameType !== "stream_event" || payload.length < 1024) return false;
+  return payload.includes('"kind":"portal_frame"') || payload.includes('"kind": "portal_frame"');
 }
 
 /** Default for `RelayOptions.connBufferBytes` (`POCKET_CONN_BUFFER_MB`). */
@@ -214,7 +235,7 @@ export class Relay {
   private log: (msg: string) => void;
   readonly events: EventLog;
   private notifyWss: WebSocketServer;
-  private notifySubs = new Set<{ ws: WebSocket; alive: boolean }>();
+  private notifySubs = new Set<{ ws: WebSocket; missedPongs: number }>();
   readonly assistant: Assistant;
   /** Models, keys, voice and prompt edits as phones set them, over the server's own settings. */
   readonly config: ConfigStore;
@@ -1603,6 +1624,9 @@ export class Relay {
       socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
       return;
     }
+    const tcp = socket as import("node:net").Socket;
+    if (typeof tcp.setNoDelay === "function") tcp.setNoDelay(true);
+    if (typeof tcp.setKeepAlive === "function") tcp.setKeepAlive(true, 15_000);
     if (path === "/v1/ws") {
       this.wss.handleUpgrade(req, socket, head, (ws) => this.onConnection(ws, auth));
       return;
@@ -1629,10 +1653,10 @@ export class Relay {
 
   /** A phone's background push channel: notices only, never replaces the main socket. */
   private onNotifyConnection(ws: WebSocket, since: number): void {
-    const sub = { ws, alive: true };
+    const sub = { ws, missedPongs: 0 };
     this.notifySubs.add(sub);
-    ws.on("pong", () => (sub.alive = true));
-    ws.on("message", () => (sub.alive = true));
+    ws.on("pong", () => (sub.missedPongs = 0));
+    ws.on("message", () => (sub.missedPongs = 0));
     ws.on("close", () => this.notifySubs.delete(sub));
     ws.on("error", () => this.notifySubs.delete(sub));
     const send = (f: NotifyFrame) => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify(f));
@@ -1641,7 +1665,7 @@ export class Relay {
   }
 
   private onConnection(ws: WebSocket, device: Device): void {
-    const conn: Conn = { ws, device: { ...device }, alive: true };
+    const conn: Conn = { ws, device: { ...device }, missedPongs: 0 };
     let announceOnline = true;
     if (device.kind === "host") {
       const prev = this.hostConns.get(device.id);
@@ -1678,9 +1702,9 @@ export class Relay {
       }
     }
 
-    ws.on("pong", () => (conn.alive = true));
+    ws.on("pong", () => (conn.missedPongs = 0));
     ws.on("message", (data, isBinary) => {
-      conn.alive = true;
+      conn.missedPongs = 0;
       if (isBinary) return;
       let raw: unknown;
       try {
@@ -1969,20 +1993,22 @@ export class Relay {
 
   private sweep(): void {
     for (const c of this.allConns()) {
-      if (!c.alive) {
+      const verdict = nextSweepVerdict(c.missedPongs);
+      if (verdict.action === "terminate") {
         c.ws.terminate();
         continue;
       }
-      c.alive = false;
+      c.missedPongs = verdict.nextMissed;
       c.ws.ping();
     }
     for (const s of this.notifySubs) {
-      if (!s.alive) {
+      const verdict = nextSweepVerdict(s.missedPongs);
+      if (verdict.action === "terminate") {
         s.ws.terminate();
         this.notifySubs.delete(s);
         continue;
       }
-      s.alive = false;
+      s.missedPongs = verdict.nextMissed;
       s.ws.ping();
     }
   }
@@ -2031,7 +2057,11 @@ export class Relay {
         this.log(`${conn.device.name} (${conn.device.id}) caught up; ${conn.dropped} stream events were dropped while it was behind`);
         conn.dropped = 0;
       }
-      conn.ws.send(data);
+      if (shouldBypassWsCompression(frameType, data)) {
+        conn.ws.send(data, { compress: false });
+      } else {
+        conn.ws.send(data);
+      }
       return;
     }
     if (verdict === "drop") {

@@ -157,6 +157,29 @@ export function releaseWebglSlot(key: symbol): void {
   pool.delete(key);
 }
 
+/**
+ * Releases all inactive warm WebGL2 contexts when the desktop window is hidden/minimized,
+ * freeing GPU VRAM and allowing macOS/laptop GPUs to drop into low-power idle states.
+ * Active visible terminals remain intact; hidden terminals re-acquire WebGL in O(1) on return.
+ */
+export function releaseInactiveWebglOnHide(): number {
+  const victims: WebglPoolEntry[] = [];
+  for (const entry of pool.values()) {
+    if (!entry.active) victims.push(entry);
+  }
+  for (const victim of victims) {
+    pool.delete(victim.key);
+    cancelIdleDecay(victim.key);
+    const pending = pendingEvictTimers.get(victim.key);
+    if (pending !== undefined) {
+      clearTimeout(pending);
+      pendingEvictTimers.delete(victim.key);
+    }
+    victim.evict();
+  }
+  return victims.length;
+}
+
 /** Clears pool state for deterministic unit tests. */
 export function resetWebglPoolForTest(): void {
   for (const timer of idleDecayTimers.values()) {

@@ -1,4 +1,4 @@
-import type { Agent } from "@herdr-pocket/protocol";
+import { isKnownAgentHarness, type Agent } from "@herdr-pocket/protocol";
 import { agentSpace, agentTitle } from "../lib/store";
 
 const GENERIC_TITLES = new Set([
@@ -34,7 +34,7 @@ const GENERIC_TITLES = new Set([
 
 function isGenericAgentTitle(title: string, harness: string, isShell?: boolean): boolean {
   const low = title.trim().toLowerCase();
-  if (GENERIC_TITLES.has(low)) return true;
+  if (GENERIC_TITLES.has(low) || isKnownAgentHarness(low)) return true;
   const h = (harness || "").trim().toLowerCase();
   if (h && low === h) return true;
   if (isShell && /^(zsh|bash|fish|sh|pwsh|cmd)(?:\s|$)/i.test(low)) return true;

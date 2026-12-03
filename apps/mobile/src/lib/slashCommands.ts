@@ -354,8 +354,9 @@ export function canonicalHarnessId(harness: string): string {
   if (h.includes("grok")) return "grok";
   if (h.includes("codebuddy") || h.includes("workbuddy") || h === "cbc") return "codebuddy";
   if (h.includes("aider")) return "aider";
-  if (h.includes("qoder") || h.includes("qwen") || h.includes("mimocode") || h.includes("minimax") || h.includes("zcode")) return "claude";
+  if (h.includes("qoder") || h.includes("qwen") || h.includes("mimocode") || h === "mimo" || h.includes("minimax") || h === "mcode" || h === ".mcode-launcher" || h.includes("zcode")) return "claude";
   if (h.includes("crosery") || h.includes("prime") || h.includes("commandcode") || h.includes("reasonix")) return "claude";
+  if (h.includes("cursor") || h.includes("kimi") || h.includes("kiro") || h.includes("copilot") || h.includes("factory") || h === "droid" || h.includes("cline") || h.includes("roo") || h.includes("kodu") || h.includes("devin") || h.includes("craft") || h.includes("openclaw")) return "claude";
   return h;
 }
 

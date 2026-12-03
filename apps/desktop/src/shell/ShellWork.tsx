@@ -11,7 +11,12 @@ import { PortalTabPane } from "../components/PortalTabPane";
 import { AiBrowserFloatingPiP } from "../components/AiBrowserFloatingPiP";
 import { AiBrowserTabPane } from "../components/AiBrowserTabPane";
 import { countBrowserTopbarSummary } from "../lib/browserTabBadges";
-import { browserHubCacheStore, countBrowserAgentSpacesFromKey, selectBrowserHandoffKey } from "../components/BrowserSpacesHub";
+import {
+  browserHubCacheStore,
+  countBrowserAgentSpacesFromKey,
+  getDeletedHubSpaceKeys,
+  selectBrowserHandoffKey,
+} from "../components/BrowserSpacesHub";
 import { countTrackedLostFromKey, restoreCacheStore, selectTrackedLostKey } from "../components/SessionRecoveryModal";
 import { PortalViewerModal } from "../components/PortalViewerModal";
 import { serverLabel } from "../components/Sidebar";
@@ -689,8 +694,58 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
   const spacesMap = liveStore.use((s) => s.spaces);
   const portalItems = portalStore.use((s) => s.itemsById);
   const hubSpacesByHost = browserHubCacheStore.use((s) => s.spacesByHost);
+  const hubPolledHosts = browserHubCacheStore.use((s) => s.polledHosts);
+  const hubDeletedVersion = browserHubCacheStore.use((s) => s.deletedVersion ?? 0);
   const hubHandoffKey = browserHubCacheStore.use(selectBrowserHandoffKey);
   const nativeBrowserSpaces = useBrowserSpaces().spaces;
+  const restoreLostKey = restoreCacheStore.use(selectTrackedLostKey);
+  const onlineHostIds = useMemo(
+    () =>
+      new Set(
+        Object.values(devices)
+          .filter((d) => d.kind === "host" && d.online)
+          .map((d) => d.id),
+      ),
+    [devices],
+  );
+  const polledHostIds = useMemo(
+    () => new Set(Object.keys(hubPolledHosts ?? {})),
+    [hubPolledHosts],
+  );
+  const deletedSpaceKeys = useMemo(() => {
+    void hubDeletedVersion;
+    return getDeletedHubSpaceKeys();
+  }, [hubDeletedVersion]);
+  const livePortalItemsMap = useMemo(() => {
+    const out: Record<string, (typeof portalItems)[string]> = {};
+    for (const [id, item] of Object.entries(portalItems)) {
+      if (item.hostId && !onlineHostIds.has(item.hostId)) continue;
+      if (item.aiBrowserSpaceId) {
+        const key = `${item.hostId}:${item.aiBrowserSpaceId}`;
+        if (deletedSpaceKeys.has(key)) continue;
+        const known = item.hostId ? (hubSpacesByHost[item.hostId] ?? []) : [];
+        if (!known.some((sp) => sp.id === item.aiBrowserSpaceId)) continue;
+      }
+      out[id] = item;
+    }
+    return out;
+  }, [deletedSpaceKeys, hubSpacesByHost, onlineHostIds, polledHostIds, portalItems]);
+  const filteredHandoffKey = useMemo(() => {
+    if (!hubHandoffKey) return "";
+    return hubHandoffKey
+      .split("\u0001")
+      .filter((k) => {
+        if (!k || deletedSpaceKeys.has(k)) return false;
+        const idx = k.indexOf(":");
+        const hid = idx > 0 ? k.slice(0, idx) : "";
+        return !hid || onlineHostIds.has(hid);
+      })
+      .join("\u0001");
+  }, [deletedSpaceKeys, hubHandoffKey, onlineHostIds]);
+  const browserAgentSpaces = useMemo(
+    () => countBrowserAgentSpacesFromKey(livePortalItemsMap, filteredHandoffKey),
+    [filteredHandoffKey, livePortalItemsMap],
+  );
   const visibleNativeBrowserSpaces = useMemo(
     () =>
       native.browserSupported() ||
@@ -701,11 +756,6 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
         : [],
     [nativeBrowserSpaces],
   );
-  const restoreLostKey = restoreCacheStore.use(selectTrackedLostKey);
-  const browserAgentSpaces = useMemo(
-    () => countBrowserAgentSpacesFromKey(portalItems, hubHandoffKey),
-    [hubHandoffKey, portalItems],
-  );
   const browserTopbarSummary = useMemo(
     () =>
       countBrowserTopbarSummary(
@@ -713,8 +763,9 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
         hubSpacesByHost as unknown as Record<string, ReadonlyArray<Record<string, unknown>>>,
         visibleNativeBrowserSpaces as unknown as ReadonlyArray<Record<string, unknown>>,
         tabs,
+        { onlineHostIds, deletedSpaceKeys, polledHostIds },
       ),
-    [hubSpacesByHost, portalItems, tabs, visibleNativeBrowserSpaces],
+    [deletedSpaceKeys, hubSpacesByHost, onlineHostIds, polledHostIds, portalItems, tabs, visibleNativeBrowserSpaces],
   );
   const browserRunningCount = Math.max(browserAgentSpaces.running, browserTopbarSummary.running);
   const browserHandoffCount = Math.max(browserAgentSpaces.handoff, browserTopbarSummary.handoff);

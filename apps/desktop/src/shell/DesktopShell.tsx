@@ -47,7 +47,7 @@ import {
 import type { Agent } from "@herdr-pocket/protocol";
 import { VendorIcon } from "../components/MascotAndVendor";
 import { AiBrowserPluginNotice } from "../components/AiBrowserPluginNotice";
-import { BrowserSpacesHub, pollBrowserHubHosts } from "../components/BrowserSpacesHub";
+import { BrowserSpacesHub, browserHubCacheStore, getDeletedHubSpaceKeys, pollBrowserHubHosts } from "../components/BrowserSpacesHub";
 import {
   SessionRecoveryModal,
   countTrackedLostSessions,
@@ -62,7 +62,7 @@ import { openInteractiveTutorialReplay } from "../components/TutorialSandboxStag
 import { useClientConfig, clientConfigStore } from "../lib/config";
 import { overlayStore, useToast } from "../components/PocketUI";
 import { browserSpacesStore, installBrowserAiBridgeListeners } from "../lib/browserSpaces";
-import { subscribeHostPortals } from "../lib/portalClient";
+import { portalStore, subscribeHostPortals } from "../lib/portalClient";
 import { isH5Web, isTauri } from "../lib/bridge";
 import { refreshH5Bundle } from "../lib/pwa";
 import { logAction } from "../lib/log";
@@ -73,6 +73,9 @@ import { refreshHostSpaces, rpcCall } from "../lib/relay";
 import { checkForUpdate } from "../lib/updates";
 import { agentSpace, allAgents, liveStore, settingsStore, spacedTitle, updateSettings, agentTitle } from "../lib/store";
 import { terminalOwnsCtrlK } from "../lib/termKeys";
+import { computeExactTerminalGrid } from "../lib/terminalGrid";
+import { trimSessionEventsCacheForBackground } from "../lib/sessionEventsCache";
+import { releaseInactiveWebglOnHide } from "../lib/terminalWebglPool";
 import { getTerminalThemeSpec, resolveTerminalAppearance } from "../lib/terminalTheme";
 import { GROUP_RANK, lastChange, listGroup } from "./agentInfo";
 import { buildPaletteAgentEntries, PALETTE_TAB_GROUP } from "./paletteAgents";
@@ -149,19 +152,22 @@ function measureTerminalGrid(splitDirection?: SplitDirection): {
   const termCfg = clientConfigStore.get().config.terminal;
   const fs = Math.max(9, Number(termCfg.fontSize) || 14);
   const lh = Math.max(1.0, (Number(termCfg.lineHeight) || 115) / 100);
-  const cellW = Math.max(5, Math.round(fs * 0.6));
-  const cellH = Math.max(10, Math.round(fs * lh));
   const pane =
     (document.querySelector(".v3-pane.is-focused .tp-term-host") as HTMLElement | null) ??
     (document.querySelector(".v3-main .tp-term-host") as HTMLElement | null) ??
     (document.querySelector(".v3-main") as HTMLElement | null);
   const rect = pane?.getBoundingClientRect();
-  const rawW = Math.max(320, (rect?.width ?? window.innerWidth - 300) - 36);
-  const rawH = Math.max(180, (rect?.height ?? window.innerHeight - 100) - 70);
+  const isHost = Boolean(pane?.classList.contains("tp-term-host"));
+  const rawW = Math.max(320, isHost && rect ? rect.width - 14 : (rect?.width ?? window.innerWidth - 300) - 36);
+  const rawH = Math.max(180, isHost && rect ? rect.height : (rect?.height ?? window.innerHeight - 100) - 70);
   const availW = splitDirection === "left" || splitDirection === "right" ? Math.max(200, rawW * 0.5) : rawW;
   const availH = splitDirection === "up" || splitDirection === "down" ? Math.max(110, rawH * 0.5) : rawH;
-  const cols = Math.min(500, Math.max(30, Math.floor(availW / cellW)));
-  const rows = Math.min(200, Math.max(10, Math.floor(availH / cellH)));
+  const { cols, rows, cellW, cellH } = computeExactTerminalGrid({
+    availWidthPx: availW,
+    availHeightPx: availH,
+    fontSize: fs,
+    lineHeightRatio: lh,
+  });
   const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
   const systemDark =
     typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-color-scheme: dark)")?.matches);
@@ -205,6 +211,7 @@ export function DesktopShell({
   const agentsMap = liveStore.use((s) => s.agents);
   const devices = liveStore.use((s) => s.devices);
   const spacesMap = liveStore.use((s) => s.spaces);
+  const selectedSpace = shellStore.use((s) => s.selectedSpace);
   const showShells = settingsStore.use((s) => s.showShells);
   const sidebarWidth = settingsStore.use((s) => s.sidebarWidth);
   const theme = settingsStore.use((s) => s.theme);
@@ -217,6 +224,32 @@ export function DesktopShell({
   useHerdrDocSync();
   useEffect(() => startAttentionCenter(), []);
   useEffect(() => installWindowFocusTelemetry(), []);
+  // Keep a warm standby shell pre-positioned in the active local workspace's cwd & exact grid so Cmd+T is instant (0ms cd/Starship).
+  useEffect(() => {
+    if (!isTauri() || !native.available()) return;
+    const localId = localHostIdStore.get();
+    if (!localId) return;
+    let targetFolder: string | undefined;
+    if (selectedSpace) {
+      const sep = selectedSpace.indexOf("\u0000");
+      const selHost = sep >= 0 ? selectedSpace.slice(0, sep) : "";
+      const selName = sep >= 0 ? selectedSpace.slice(sep + 1) : selectedSpace;
+      if (selHost === localId) {
+        const sp = (spacesMap[localId] ?? []).find((x) => x.name === selName);
+        targetFolder = sp?.folder || (agentsMap[localId] ?? []).find((a) => (agentSpace(a) ?? "") === selName && a.cwd)?.cwd;
+      }
+    }
+    if (!targetFolder) {
+      const localSpaces = spacesMap[localId] ?? [];
+      targetFolder = localSpaces.find((x) => x.active)?.folder ?? localSpaces[0]?.folder;
+    }
+    if (!targetFolder) return;
+    const timer = window.setTimeout(() => {
+      const grid = measureTerminalGrid();
+      void native.localTermSetWarmHint({ cwd: targetFolder, cols: grid.cols, rows: grid.rows });
+    }, 160);
+    return () => window.clearTimeout(timer);
+  }, [agentsMap, selectedSpace, spacesMap]);
   useEffect(
     () =>
       installBrowserAiBridgeListeners(() => {
@@ -265,6 +298,38 @@ export function DesktopShell({
       for (const fn of unsubs) fn();
     };
   }, [onlineHostIdsKey]);
+
+  // Whenever a live AI-browser portal appears on an online host whose Hub cache doesn't know about it yet,
+  // re-poll `browser.status` immediately so real background agent spaces sync in ~20ms while zombies are pruned.
+  const portalAiSyncKey = portalStore.use((s) =>
+    Object.values(s.itemsById)
+      .filter((it) => Boolean(it.aiBrowserSpaceId))
+      .map((it) => `${it.hostId}:${it.aiBrowserSpaceId}`)
+      .sort()
+      .join(","),
+  );
+  useEffect(() => {
+    if (!portalAiSyncKey) return;
+    const onlineSet = new Set(onlineHostIdsKey ? onlineHostIdsKey.split(",") : []);
+    if (!onlineSet.size) return;
+    const cachedByHost = browserHubCacheStore.get().spacesByHost;
+    const deleted = getDeletedHubSpaceKeys();
+    const hostsToPoll = new Set<string>();
+    for (const pair of portalAiSyncKey.split(",")) {
+      const idx = pair.indexOf(":");
+      if (idx <= 0) continue;
+      const hostId = pair.slice(0, idx);
+      const spaceId = pair.slice(idx + 1);
+      if (!onlineSet.has(hostId) || deleted.has(pair)) continue;
+      const known = cachedByHost[hostId] ?? [];
+      if (!known.some((sp) => sp.id === spaceId)) {
+        hostsToPoll.add(hostId);
+      }
+    }
+    if (hostsToPoll.size > 0) {
+      void pollBrowserHubHosts([...hostsToPoll]);
+    }
+  }, [onlineHostIdsKey, portalAiSyncKey]);
 
   // AI browser spaces an agent opens run in the background: the topbar 浏览器 button counts them, and a space
   // becomes a tab only when the user picks it in the Browser Hub (never auto-opened, never steals focus).
@@ -319,12 +384,28 @@ export function DesktopShell({
   const seenUnknownSpacesRef = useRef<Map<string, number>>(new Map());
 
   // Track window focus & visibility to pause background GPU animations cleanly,
-  // and keep spaces synced gently without spamming slow spaces.list RPCs.
+  // release idle WebGL VRAM / trim session caches after 30s hidden, and keep spaces synced gently.
   useEffect(() => {
+    let hiddenCleanupTimer: number | null = null;
     const syncFocusAttr = () => {
       if (typeof document === "undefined") return;
+      const isHidden = document.hidden;
       document.documentElement.dataset.appFocused =
-        !document.hidden && document.hasFocus() ? "true" : "false";
+        !isHidden && document.hasFocus() ? "true" : "false";
+      if (isHidden) {
+        if (hiddenCleanupTimer === null) {
+          hiddenCleanupTimer = window.setTimeout(() => {
+            hiddenCleanupTimer = null;
+            if (typeof document !== "undefined" && document.hidden) {
+              releaseInactiveWebglOnHide();
+              trimSessionEventsCacheForBackground();
+            }
+          }, 30_000);
+        }
+      } else if (hiddenCleanupTimer !== null) {
+        window.clearTimeout(hiddenCleanupTimer);
+        hiddenCleanupTimer = null;
+      }
     };
     const syncSpaces = () => {
       if (typeof document !== "undefined" && (document.hidden || !document.hasFocus())) return;
@@ -340,6 +421,7 @@ export function DesktopShell({
     window.addEventListener("blur", syncFocusAttr);
     document.addEventListener("visibilitychange", onVisOrFocus);
     return () => {
+      if (hiddenCleanupTimer !== null) window.clearTimeout(hiddenCleanupTimer);
       window.clearInterval(timer);
       window.removeEventListener("focus", onVisOrFocus);
       window.removeEventListener("blur", syncFocusAttr);

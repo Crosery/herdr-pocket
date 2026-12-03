@@ -126,6 +126,22 @@ const MUTATING = new Set([
   "browser.run",
 ]);
 
+/** Equal-jitter exponential reconnect backoff preventing thundering-herd storms after relay restarts. */
+export function computeJitteredBackoff(
+  baseMs: number,
+  attempt: number,
+  maxMs: number,
+  rng: () => number = Math.random,
+): number {
+  const base = Math.max(50, baseMs);
+  const cap = Math.max(base, maxMs);
+  const exp = Math.min(cap, base * 2 ** Math.max(0, Math.min(16, Math.floor(attempt))));
+  const half = exp / 2;
+  const r = rng();
+  const clamped = Number.isFinite(r) ? Math.min(1, Math.max(0, r)) : 0.5;
+  return Math.round(half + clamped * half);
+}
+
 const QUIET_READ_RPCS = new Set(["portal.frame", "terminal.read", "session.events", "terminal.putChunk"]);
 
 /**
@@ -288,8 +304,8 @@ export class Host {
   /** Short-lived cache when desktop Herdr window is closed so repeated creates skip redundant IPC failures. */
   private herdrWindowClosedUntil = 0;
   private stopped = false;
-  private backoff = 1000;
-  /** How often the relay link is pinged; a ping still unanswered at the next one drops the link. */
+  private reconnectAttempt = 0;
+  /** How often the relay link is pinged; 2 consecutive unanswered pings drop the link cleanly. */
   heartbeatMs = 30_000;
   private lastPublished = "";
   private log: (msg: string) => void;
@@ -797,6 +813,7 @@ export class Host {
     const created = new Map<string, number>();
     const statusMsgs = new Map<string, string>();
     const argvByAgent = new Map<string, string[]>();
+    const noNativeStatus = new Set<string>();
     const live = new Set<number>();
     const agents: Agent[] = [];
     const appTerms = this.names?.terminals;
@@ -827,6 +844,7 @@ export class Host {
       if (pid) live.add(pid);
       const argv = t.foreground?.argv;
       const isBareShell = a.isShell || isExitedToShell(a);
+      if (!t.status && !isBareShell) noNativeStatus.add(a.key);
       const hint = isBareShell ? undefined : this.sessionHints.key(harnessId(a.harness), argv, pid);
       if (hint) hints.set(a.key, hint);
       if (!isBareShell && Array.isArray(argv) && argv.length > 1) {
@@ -847,12 +865,12 @@ export class Host {
       }
       agents.push(HerdrAdapter.toAgent(info, id, herdrLabels));
     }
-    const unifloEnriched = this.uniflo.enrich(agents, pids, hints, created, statusMsgs).map((a) => {
+    const unifloEnriched = this.uniflo.enrich(agents, pids, hints, created, statusMsgs, noNativeStatus).map((a) => {
       // Startup argv `--model` is lowest-precedence fallback: only fill when Uniflo did not report a model.
       if (a.model || a.isShell || isExitedToShell(a)) return a;
       const argv = argvByAgent.get(a.key);
       if (!argv) return a;
-      const allowShortM = /^(?:codex|gemini|claude|claude-code)$/i.test(a.harness ?? "");
+      const allowShortM = /^(?:codex|gemini|claude|claude-code|minimax|mcode|mimocode|mimo)$/i.test(a.harness ?? "");
       for (let i = 1; i < argv.length; i += 1) {
         const arg = argv[i]!;
         if (arg === "--model" || (allowShortM && arg === "-m")) {
@@ -1233,23 +1251,26 @@ export class Host {
     const ws = new WebSocket(url, { headers: { Authorization: `Bearer ${token}` }, handshakeTimeout: 15_000 });
     this.ws = ws;
     // The relay can vanish without a close (server restart behind a proxy, sleep, network
-    // switch): a ping that goes unanswered for a whole interval drops the socket so it reconnects.
-    let alive = true;
+    // switch): tolerate 1 transient missed ping on weak uplinks, drop on 2nd consecutive miss.
+    let missedPongs = 0;
     const beat = setInterval(() => {
       if (ws.readyState !== WebSocket.OPEN) return;
-      if (!alive) {
+      if (missedPongs >= 2) {
         this.log("relay stopped answering, reconnecting");
         ws.terminate();
         return;
       }
-      alive = false;
+      missedPongs += 1;
       ws.ping();
     }, this.heartbeatMs);
     ws.on("pong", () => {
-      alive = true;
+      missedPongs = 0;
     });
     ws.on("open", () => {
-      this.backoff = 1000;
+      this.reconnectAttempt = 0;
+      const rawSock = (ws as unknown as { _socket?: { setNoDelay?: (b: boolean) => void; setKeepAlive?: (b: boolean, ms: number) => void } })._socket;
+      if (rawSock && typeof rawSock.setNoDelay === "function") rawSock.setNoDelay(true);
+      if (rawSock && typeof rawSock.setKeepAlive === "function") rawSock.setKeepAlive(true, 15_000);
       this.log(`connected to ${server}`);
       this.hello();
       this.lastPublished = "";
@@ -1258,7 +1279,7 @@ export class Host {
       this.flushLogs();
     });
     ws.on("message", (data) => {
-      alive = true;
+      missedPongs = 0;
       let f: ServerFrame;
       try {
         f = JSON.parse(data.toString()) as ServerFrame;
@@ -1318,9 +1339,10 @@ export class Host {
         this.stopped = true;
       }
       if (this.stopped) return;
-      this.log(`disconnected, retrying in ${Math.round(this.backoff / 1000)}s`);
-      setTimeout(() => this.connect(), this.backoff);
-      this.backoff = Math.min(this.backoff * 2, 30_000);
+      const delayMs = computeJitteredBackoff(500, this.reconnectAttempt, 30_000);
+      this.reconnectAttempt += 1;
+      this.log(`disconnected, retrying in ${(delayMs / 1000).toFixed(1)}s`);
+      setTimeout(() => this.connect(), delayMs);
     });
     ws.on("error", () => {});
   }

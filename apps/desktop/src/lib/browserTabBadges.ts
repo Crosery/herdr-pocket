@@ -35,6 +35,19 @@ export interface BrowserTopbarSummary {
   handoff: number;
 }
 
+export interface BrowserTopbarSummaryOptions {
+  /** Online host IDs: remote spaces/portals on offline hosts are excluded unless held open in an active tab. */
+  onlineHostIds?: ReadonlySet<string> | null;
+  /** Canonical `${hostId}:${spaceId}` tombstones for recently deleted spaces. */
+  deletedSpaceKeys?: ReadonlySet<string> | null;
+  /**
+   * Hosts whose `browser.status` (`hubSpacesByHost[hostId]`) has already responded authoritatively.
+   * Standalone `portalItems` on a polled host that are absent from `hubSpacesByHost[hostId]` are
+   * stale/zombie portals and are excluded so the topbar badge never diverges from BrowserSpacesHub.
+   */
+  polledHostIds?: ReadonlySet<string> | null;
+}
+
 /**
  * Safely reads the optional `aiBrowserPages` array from a `PortalItem`-like record
  * without requiring cross-branch protocol edits to already be merged.
@@ -159,24 +172,31 @@ export function countBrowserTopbarSummary(
   hubSpacesByHost: Record<string, ReadonlyArray<Record<string, unknown>>> | null | undefined,
   nativeSpaces: ReadonlyArray<Record<string, unknown>> | null | undefined,
   openShellTabs?: ReadonlyArray<unknown> | null,
+  options?: BrowserTopbarSummaryOptions | null,
 ): BrowserTopbarSummary {
+  const onlineHostIds = options?.onlineHostIds ?? null;
+  const deletedSpaceKeys = options?.deletedSpaceKeys ?? null;
+  const polledHostIds = options?.polledHostIds ?? null;
   const remoteByKey = new Map<string, { ownership: string; pageCount: number }>();
 
   // 1. Seed from Hub cached spaces per host
   if (hubSpacesByHost && typeof hubSpacesByHost === "object") {
     for (const [hostId, list] of Object.entries(hubSpacesByHost)) {
       if (!hostId || !Array.isArray(list)) continue;
+      if (onlineHostIds && !onlineHostIds.has(hostId)) continue;
       for (const sp of list) {
         if (!sp || typeof sp !== "object") continue;
         const spaceId = typeof sp.id === "string" ? sp.id.trim() : "";
         if (!spaceId) continue;
+        const key = `${hostId}:${spaceId}`;
+        if (deletedSpaceKeys?.has(key)) continue;
         const ownership = typeof sp.ownership === "string" ? sp.ownership : "user";
         const pages = Array.isArray(sp.pages)
           ? sp.pages.length
           : Array.isArray(sp.tabs)
             ? sp.tabs.length
             : 1;
-        remoteByKey.set(`${hostId}:${spaceId}`, {
+        remoteByKey.set(key, {
           ownership,
           pageCount: Math.max(0, pages),
         });
@@ -192,8 +212,13 @@ export function countBrowserTopbarSummary(
         typeof item.aiBrowserSpaceId === "string" ? item.aiBrowserSpaceId.trim() : "";
       if (!spaceId) continue;
       const hostId = typeof item.hostId === "string" ? item.hostId.trim() : "";
+      if (onlineHostIds && hostId && !onlineHostIds.has(hostId)) continue;
       const key = `${hostId}:${spaceId}`;
+      if (deletedSpaceKeys?.has(key)) continue;
       const existing = remoteByKey.get(key);
+      // When Hub authority tracking (`polledHostIds`) is active, standalone portals absent from
+      // `hubSpacesByHost` cannot fabricate phantom topbar counts that BrowserSpacesHub does not show.
+      if (polledHostIds && !existing) continue;
       const ownership =
         typeof item.aiBrowserOwnership === "string"
           ? item.aiBrowserOwnership
@@ -241,6 +266,7 @@ export function countBrowserTopbarSummary(
         if (!spaceId) continue;
         const hostId = typeof record.hostId === "string" ? record.hostId.trim() : "";
         const key = `${hostId}:${spaceId}`;
+        if (deletedSpaceKeys?.has(key)) continue;
         if (!remoteByKey.has(key)) {
           remoteByKey.set(key, { ownership: "user", pageCount: 1 });
         }

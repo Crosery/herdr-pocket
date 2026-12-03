@@ -441,7 +441,7 @@ class SocketClient {
   private spaceSig = new Map<string, string>();
   private spaceTopoSig = new Map<string, string>();
   private seq = 0;
-  private backoff = 1000;
+  private backoff = 500;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private directAgentsTimer: ReturnType<typeof setInterval> | null = null;
@@ -598,7 +598,7 @@ class SocketClient {
         logger.info("relay", `${reason}; pausing reconnect while tab is hidden`);
       } else {
         this.pausedHiddenReplace = false;
-        const delay = retryNow ? 0 : this.backoff;
+        const delay = retryNow ? 0 : Math.round(this.backoff * (0.5 + Math.random() * 0.5));
         if (this.retryTimer) clearTimeout(this.retryTimer);
         this.retryTimer = setTimeout(() => this.open(), delay);
         if (!retryNow) this.backoff = Math.min(this.backoff * 2, MAX_BACKOFF_MS);

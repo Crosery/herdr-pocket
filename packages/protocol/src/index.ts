@@ -1917,6 +1917,21 @@ export {
 };
 
 export {
+  ALL_KNOWN_HARNESS_IDS,
+  EXTRA_LAUNCHER_HARNESS_IDS,
+  HARNESS_ALIAS_MAP,
+  HARNESS_REGISTRY,
+  UNIFLO_HARNESS_IDS,
+  canonicalUnifloHarnessId,
+  inferHarnessFromArgv,
+  isKnownAgentHarness,
+  isUnifloHarness,
+  type HarnessRegistryEntry,
+  type KnownHarnessId,
+  type UnifloHarnessId,
+} from "./harnessRegistry.ts";
+
+export {
   MODEL_BRAND_ICONS,
   resolveModelBrand,
   type ModelBrandId,
