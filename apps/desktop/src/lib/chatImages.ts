@@ -4,6 +4,14 @@ const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|avif|svg)$/i;
 const MAYBE_IMAGE_RE = /\.(?:png|jpe?g|gif|webp|bmp|avif|svg)(?:[^a-z0-9]|$)/i;
 export const VIDEO_EXT_RE = /\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg)$/i;
 const MAYBE_VIDEO_RE = /\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg)(?:[^a-z0-9]|$)/i;
+
+function hasPotentialImageExt(text: string): boolean {
+  return text.indexOf(".") !== -1 && MAYBE_IMAGE_RE.test(text);
+}
+
+function hasPotentialVideoExt(text: string): boolean {
+  return text.indexOf(".") !== -1 && MAYBE_VIDEO_RE.test(text);
+}
 const ESCAPED_VIDEO_PATH_RE =
   /(?:^|[\s"'`(<@])((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)(?:\\ |[^\s"'`<>|(){}[\]])+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg))(?=[?#\s"'`<>|(){}[\]),.;:]|$)/gi;
 const MD_VIDEO_LINK_RE = /!?\[[^\]]*\]\(([^)\s]+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg)(?:[?#][^)\s]*)?)\)/gi;
@@ -419,7 +427,7 @@ function extractOrderedVideoMatchesFromLine(line: string): Array<{ index: number
 
 function inspectLineVideos(line: string): { targets: string[]; standalone: boolean } {
   const trimmed = line.trim();
-  if (!trimmed || !MAYBE_VIDEO_RE.test(trimmed)) return { targets: [], standalone: false };
+  if (!trimmed || !hasPotentialVideoExt(trimmed)) return { targets: [], standalone: false };
 
   const withoutPrefix = trimmed.replace(VIDEO_PREFIX_TAG_RE, "").trim();
   const unwrapped = withoutPrefix
@@ -460,7 +468,7 @@ export function extractVideoTargets(inputs: string | readonly string[], limit = 
   const out: string[] = [];
   const seen = new Set<string>();
   for (const raw of list) {
-    if (!raw || !MAYBE_VIDEO_RE.test(raw)) continue;
+    if (!raw || !hasPotentialVideoExt(raw)) continue;
     let inFence = false;
     for (const line of raw.replace(/\r\n?/g, "\n").split("\n")) {
       const trimmed = line.trim();
@@ -487,7 +495,7 @@ export function parseMessageVideoSegments(
   opts?: { respectCodeFences?: boolean; splitInlinePaths?: boolean; limit?: number },
 ): ParsedMessageVideoSegments {
   if (!rawText) return { segments: [], targets: [], hasInlineVideos: false };
-  if (!MAYBE_VIDEO_RE.test(rawText)) {
+  if (!hasPotentialVideoExt(rawText)) {
     const trimmed = trimBlankBoundaryLinesFast(rawText);
     return {
       segments: trimmed ? [{ kind: "text", text: trimmed }] : [],
@@ -837,10 +845,10 @@ export function extractImageTargets(sources: Array<string | undefined>): string[
     out.push(target);
   };
   for (const src of sources) {
-    if (!src || !MAYBE_IMAGE_RE.test(src)) continue;
-    const lines = src.replace(/\r\n?/g, "\n").split("\n");
+    if (!src || !hasPotentialImageExt(src)) continue;
+    const lines = src.indexOf("\r") === -1 ? src.split("\n") : src.replace(/\r\n?/g, "\n").split("\n");
     for (const line of lines) {
-      if (!MAYBE_IMAGE_RE.test(line)) continue;
+      if (!hasPotentialImageExt(line)) continue;
       const { targets } = inspectLineImages(line);
       for (const t of targets) {
         add(t);
@@ -861,7 +869,7 @@ export function parseMessageImageSegments(
   opts: { respectCodeFences?: boolean; splitInlinePaths?: boolean; limit?: number } = {},
 ): ParsedMessageImageSegments {
   if (!rawText) return { segments: [], targets: [], hasInlineImages: false };
-  if (!MAYBE_IMAGE_RE.test(rawText)) {
+  if (!hasPotentialImageExt(rawText)) {
     const trimmed = trimBlankBoundaryLinesFast(rawText);
     return {
       segments: trimmed ? [{ kind: "text", text: trimmed }] : [],

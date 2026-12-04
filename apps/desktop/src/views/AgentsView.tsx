@@ -1908,6 +1908,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     cachedSegmentsRef.current = segs;
     return segs;
   }, [activeMode, dedupedCaptured, foldedRows, reconciled.unmatched]);
+  const lastRowsSegIdx = useMemo(() => {
+    for (let i = timelineSegments.length - 1; i >= 0; i -= 1) {
+      if (timelineSegments[i]?.kind === "rows") return i;
+    }
+    return -1;
+  }, [timelineSegments]);
 
   const installedPlugins = pluginStore.use((s) => s);
   const allSlashCommands = useMemo(() => {
@@ -3665,12 +3671,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                   ))}
                 </>
               ) : (
-                timelineSegments.map((seg) =>
+                timelineSegments.map((seg, segIdx) =>
                   seg.kind === "rows" ? (
                     <ChatTimelineRows
                       key={seg.id}
                       rows={seg.rows}
                       subs={activeSub ? activeChildSubs : subs}
+                      isWorking={(activeSub ? activeSub.status === "working" : isTurnBusy) && segIdx === lastRowsSegIdx}
                       agentKey={agent.key}
                       deviceId={agent.deviceId}
                       cwd={agent.cwd}

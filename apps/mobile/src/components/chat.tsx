@@ -1,5 +1,5 @@
 import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { Image, Linking, Pressable, ScrollView, View, type NativeScrollEvent, type NativeSyntheticEvent, type ViewProps } from "react-native";
+import { AccessibilityInfo, Animated, AppState, Image, Linking, Pressable, ScrollView, View, type NativeScrollEvent, type NativeSyntheticEvent, type ViewProps } from "react-native";
 import { FlashList, type FlashListRef, type ListRenderItem } from "@shopify/flash-list";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -31,6 +31,7 @@ import {
   combineOlderAndLiveEvents,
   foldEvents,
   interleaveMobileRows,
+  markMobileTailStreaming,
   mergeEvents,
   prependOlderEvents,
   prettyMaybeJson,
@@ -43,6 +44,14 @@ import {
   type ToolCall,
   type ToolResult,
 } from "../lib/chatFold";
+import {
+  extractThinkingPreview,
+  splitStableMarkdownPrefix,
+  syncCollapsibleDefaultOpen,
+  toggleCollapsibleOpen,
+  useSmoothStreamText,
+  type CollapsibleToggleState,
+} from "../lib/smoothStream";
 import {
   createInitialMobileSessionState,
   resolveMobileQuerySessionSync,
@@ -340,52 +349,280 @@ const SubCtx = createContext<{
   onLinkPress?: (url: string) => boolean;
 } | null>(null);
 
+/** Lightweight native-driven GPU pulse dot for live streaming thinking headers. */
+const StreamingPulseDot = memo(function StreamingPulseDot() {
+  const p = usePalette();
+  const opacity = useRef(new Animated.Value(0.95)).current;
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(opacity, { toValue: 0.35, duration: 680, useNativeDriver: true }),
+        Animated.timing(opacity, { toValue: 1, duration: 680, useNativeDriver: true }),
+      ]),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [opacity]);
+  return (
+    <Animated.View
+      style={{
+        width: 6,
+        height: 6,
+        borderRadius: 3,
+        backgroundColor: p.primary,
+        opacity,
+      }}
+    />
+  );
+});
+
+/** Lightweight native-driven streaming caret for active SSE output. */
+const StreamingCaret = memo(function StreamingCaret() {
+  const p = usePalette();
+  const opacity = useRef(new Animated.Value(1)).current;
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(opacity, { toValue: 0.18, duration: 420, useNativeDriver: true }),
+        Animated.timing(opacity, { toValue: 1, duration: 420, useNativeDriver: true }),
+      ]),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [opacity]);
+  return (
+    <Animated.View
+      style={{
+        width: 2.5,
+        height: 14,
+        borderRadius: 1.5,
+        backgroundColor: p.primary,
+        opacity,
+        marginTop: 2,
+      }}
+    />
+  );
+});
+
+function useMobileStreamInstant(): boolean {
+  const [instant, setInstant] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    let reduced = false;
+    let backgrounded = AppState.currentState !== "active";
+    const sync = () => {
+      if (alive) setInstant(reduced || backgrounded);
+    };
+    void AccessibilityInfo.isReduceMotionEnabled?.()
+      .then((v) => {
+        reduced = Boolean(v);
+        sync();
+      })
+      .catch(() => {});
+    const reduceSub = AccessibilityInfo.addEventListener?.("reduceMotionChanged", (v) => {
+      reduced = Boolean(v);
+      sync();
+    });
+    const appSub = AppState.addEventListener?.("change", (nextState) => {
+      backgrounded = nextState !== "active";
+      sync();
+    });
+    return () => {
+      alive = false;
+      reduceSub?.remove?.();
+      appSub?.remove?.();
+    };
+  }, []);
+  return instant;
+}
+
+/** Isolated 60-120fps leaf for streaming assistant replies with memoized stable Markdown prefix. */
+const StreamingMobileAssistantBody = memo(function StreamingMobileAssistantBody({
+  text,
+  streaming,
+  explicitPartial,
+  styles,
+  onLinkPress,
+}: {
+  text: string;
+  streaming: boolean;
+  explicitPartial: boolean;
+  styles: ReturnType<typeof mdStyles>;
+  onLinkPress?: (url: string) => boolean;
+}) {
+  const instant = useMobileStreamInstant();
+  const { displayedText, isAnimating } = useSmoothStreamText(text, streaming, { instant });
+  const splitCacheRef = useRef<{ text: string; splitIndex: number; stable: string; tail: string }>({
+    text: "",
+    splitIndex: 0,
+    stable: "",
+    tail: "",
+  });
+
+  const split = useMemo(() => {
+    const prev = splitCacheRef.current;
+    if (prev.text === displayedText) return prev;
+    let next: { splitIndex: number; stable: string; tail: string };
+    if (
+      prev.splitIndex > 0 &&
+      displayedText.length > prev.splitIndex &&
+      displayedText.charCodeAt(prev.splitIndex) === 10 &&
+      displayedText.startsWith(prev.stable)
+    ) {
+      const sub = splitStableMarkdownPrefix(displayedText, prev.splitIndex + 1);
+      if (sub.splitIndex > prev.splitIndex) {
+        next = sub;
+      } else {
+        next = {
+          splitIndex: prev.splitIndex,
+          stable: prev.stable,
+          tail: displayedText.slice(prev.splitIndex + 1),
+        };
+      }
+    } else {
+      next = splitStableMarkdownPrefix(displayedText, 0);
+    }
+    const cached = { text: displayedText, ...next };
+    splitCacheRef.current = cached;
+    return cached;
+  }, [displayedText]);
+
+  const stableMd = useMemo(() => (split.stable ? fixCjkEmphasis(split.stable) : ""), [split.stable]);
+  const tailMd = useMemo(() => fixCjkEmphasis(split.tail), [split.tail]);
+  const showCaret = explicitPartial || isAnimating;
+
+  return (
+    <View style={{ alignSelf: "stretch", paddingHorizontal: 2, paddingVertical: space.xxs }}>
+      {stableMd ? <Md style={styles} onLinkPress={onLinkPress}>{stableMd}</Md> : null}
+      <Md style={styles} onLinkPress={onLinkPress}>{tailMd}</Md>
+      {showCaret ? <StreamingCaret /> : null}
+    </View>
+  );
+});
+
 /** The agent's reply, always in full on the canvas surface matching t3code prose rhythm. */
-const AssistantBlock = memo(function AssistantBlock({ text, ts }: { text: string; ts?: number }) {
+const AssistantBlock = memo(function AssistantBlock({
+  text,
+  ts,
+  streaming,
+  liveTail,
+}: {
+  text: string;
+  ts?: number;
+  streaming?: boolean;
+  liveTail?: boolean;
+}) {
   const p = usePalette();
   const scale = useSettings((s) => s.textScale);
   const styles = mdStyles(p, scale);
   const subs = useContext(SubCtx);
-  const md = useMemo(() => fixCjkEmphasis(text), [text]);
+  const explicitPartial = Boolean(streaming);
+  const useLiveStream = explicitPartial || Boolean(liveTail);
+  const md = useMemo(() => (useLiveStream ? "" : fixCjkEmphasis(text)), [text, useLiveStream]);
   return (
     <View style={{ alignItems: "flex-start", gap: 4 }}>
-      <View
-        style={{
-          alignSelf: "stretch",
-          paddingHorizontal: 2,
-          paddingVertical: space.xxs,
-        }}
-      >
-        <Md style={styles} onLinkPress={subs?.onLinkPress}>{md}</Md>
-      </View>
+      {useLiveStream ? (
+        <StreamingMobileAssistantBody
+          text={text}
+          streaming={useLiveStream}
+          explicitPartial={explicitPartial}
+          styles={styles}
+          onLinkPress={subs?.onLinkPress}
+        />
+      ) : (
+        <View
+          style={{
+            alignSelf: "stretch",
+            paddingHorizontal: 2,
+            paddingVertical: space.xxs,
+          }}
+        >
+          <Md style={styles} onLinkPress={subs?.onLinkPress}>{md}</Md>
+        </View>
+      )}
       {ts ? <Text style={{ color: p.faint, fontSize: 11, paddingLeft: 2 }}>{clock(ts)}</Text> : null}
     </View>
   );
 });
 
-const ThinkingPill = memo(function ThinkingPill({ text, defaultOpen }: { text: string; defaultOpen?: boolean }) {
+/** Isolated 60-120fps leaf for expanded live thinking text on Mobile. */
+const StreamingMobileThinkingBody = memo(function StreamingMobileThinkingBody({
+  text,
+  streaming,
+}: {
+  text: string;
+  streaming: boolean;
+}) {
   const p = usePalette();
-  const [open, setOpen] = useState(Boolean(defaultOpen));
+  const instant = useMobileStreamInstant();
+  const { displayedText, isAnimating } = useSmoothStreamText(text, streaming, { instant });
+  const showCaret = streaming || isAnimating;
+  return (
+    <View
+      style={{
+        marginLeft: 14,
+        paddingLeft: 11,
+        paddingVertical: showCaret ? 4 : 0,
+        paddingRight: showCaret ? 8 : 0,
+        marginTop: 3,
+        marginBottom: 4,
+        borderLeftWidth: 2,
+        borderLeftColor: showCaret ? p.primary : p.divider,
+        borderTopRightRadius: showCaret ? radius.xs : 0,
+        borderBottomRightRadius: showCaret ? radius.xs : 0,
+        backgroundColor: showCaret ? p.surface2 : "transparent",
+      }}
+    >
+      <Text selectable style={{ color: p.muted, fontSize: 12.5, lineHeight: 18.5 }}>
+        {displayedText}
+      </Text>
+      {showCaret ? <StreamingCaret /> : null}
+    </View>
+  );
+});
+
+const ThinkingPill = memo(function ThinkingPill({
+  text,
+  defaultOpen,
+  streaming,
+}: {
+  text: string;
+  defaultOpen?: boolean;
+  streaming?: boolean;
+}) {
+  const p = usePalette();
+  const isStreaming = Boolean(streaming);
+  const [toggleState, setToggleState] = useState<CollapsibleToggleState>(() => ({
+    open: Boolean(defaultOpen),
+    userToggled: false,
+  }));
+  const userToggledRef = useRef(false);
   useEffect(() => {
-    setOpen(Boolean(defaultOpen));
+    if (userToggledRef.current) return;
+    setToggleState((prev) => syncCollapsibleDefaultOpen(prev, Boolean(defaultOpen)));
   }, [defaultOpen]);
-  const preview = useMemo(() => text.trim().split("\n").map((l) => l.trim()).find(Boolean) ?? "", [text]);
-  const guideColor = p.divider;
+  const handleToggle = useCallback(() => {
+    userToggledRef.current = true;
+    setToggleState((prev) => toggleCollapsibleOpen(prev));
+  }, []);
+  const open = toggleState.open;
+  const preview = useMemo(() => extractThinkingPreview(text, isStreaming), [isStreaming, text]);
   return (
     <View style={{ alignSelf: "stretch", paddingRight: 14 }}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={open ? "收起思考过程" : "展开思考过程"}
-        onPress={() => setOpen((v) => !v)}
+        accessibilityState={{ expanded: open }}
+        accessibilityLabel={open ? "收起思考过程" : isStreaming ? "展开实时思考过程" : "展开思考过程"}
+        onPress={handleToggle}
         style={({ pressed }) => ({
           flexDirection: "row",
           alignItems: "center",
           gap: 7,
           minHeight: 30,
-          paddingHorizontal: 4,
+          paddingHorizontal: 5,
           paddingVertical: 3,
           borderRadius: 9,
-          backgroundColor: pressed ? p.surface2 : "transparent",
+          backgroundColor: pressed ? p.surface3 : isStreaming ? p.accentContainer : "transparent",
         })}
       >
         <View
@@ -401,9 +638,12 @@ const ThinkingPill = memo(function ThinkingPill({ text, defaultOpen }: { text: s
         >
           <MaterialCommunityIcons name="brain" size={13} color={p.primary} />
         </View>
-        <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.muted, flexShrink: 0 }}>思考</Text>
+        <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: isStreaming ? p.accentText : p.muted, flexShrink: 0 }}>
+          {isStreaming ? "思考中…" : "思考过程"}
+        </Text>
+        {isStreaming ? <StreamingPulseDot /> : null}
         {!open && preview ? (
-          <Text numberOfLines={1} style={{ flex: 1, fontSize: 12, color: p.faint }}>
+          <Text numberOfLines={1} style={{ flex: 1, fontSize: 12, color: isStreaming ? p.muted : p.faint }}>
             {preview}
           </Text>
         ) : (
@@ -411,11 +651,7 @@ const ThinkingPill = memo(function ThinkingPill({ text, defaultOpen }: { text: s
         )}
         <MaterialCommunityIcons name={open ? "chevron-down" : "chevron-right"} size={14} color={p.faint} />
       </Pressable>
-      {open ? (
-        <View style={{ marginLeft: 14, paddingLeft: 11, marginTop: 3, marginBottom: 4, borderLeftWidth: 2, borderLeftColor: guideColor }}>
-          <Text selectable style={{ color: p.muted, fontSize: 12.5, lineHeight: 18.5 }}>{text}</Text>
-        </View>
-      ) : null}
+      {open ? <StreamingMobileThinkingBody text={text} streaming={isStreaming} /> : null}
     </View>
   );
 });
@@ -536,6 +772,7 @@ const ToolGroup = memo(function ToolGroup({
   notes,
   entries,
   latestThought,
+  streamingThinking,
   defaultOpen,
 }: {
   items: Extract<Row, { type: "tool" }>[];
@@ -543,16 +780,25 @@ const ToolGroup = memo(function ToolGroup({
   notes?: Array<{ summary: string; text: string }>;
   entries?: MobileTurnEntry[];
   latestThought?: string;
+  streamingThinking?: boolean;
   defaultOpen?: boolean;
 }) {
   const p = usePalette();
-  const [open, setOpen] = useState(Boolean(defaultOpen));
+  const [toggleState, setToggleState] = useState<CollapsibleToggleState>(() => ({
+    open: Boolean(defaultOpen),
+    userToggled: false,
+  }));
+  const userToggledRef = useRef(false);
   useEffect(() => {
-    setOpen(Boolean(defaultOpen));
+    if (userToggledRef.current) return;
+    setToggleState((prev) => syncCollapsibleDefaultOpen(prev, Boolean(defaultOpen)));
   }, [defaultOpen]);
+  const open = toggleState.open;
   const subs = useContext(SubCtx);
   const failed = tools.filter((t) => t.result?.is_error).length;
   const running = tools.filter((t) => !t.result && !t.orphaned);
+  const isThinkingLive = Boolean(streamingThinking && running.length === 0);
+  const activeGroup = running.length > 0 || isThinkingLive;
   const counts = new Map<string, number>();
   for (const t of tools) {
     const lbl = friendlyToolMeta(t.call.name, p).label;
@@ -561,7 +807,8 @@ const ToolGroup = memo(function ToolGroup({
   const names = [...counts].map(([n, c]) => (c > 1 ? `${n} ×${c}` : n)).join(" · ");
   const current = running[running.length - 1];
   const children = tools.map((t) => subs?.byCall.get(t.call.call_id)).filter((s): s is SubSession => !!s);
-  const thoughtText = latestThought || (thoughts?.length ? thoughts[thoughts.length - 1] : undefined);
+  const rawThoughtText = latestThought || (thoughts?.length ? thoughts[thoughts.length - 1] : undefined);
+  const thoughtText = rawThoughtText ? extractThinkingPreview(rawThoughtText, isThinkingLive) : undefined;
   const guideColor = p.divider;
   const currentMeta = current ? friendlyToolMeta(current.call.name, p) : null;
   const currentSummary = current ? toolSummary(current.call.input) : "";
@@ -570,8 +817,11 @@ const ToolGroup = memo(function ToolGroup({
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded: open }}
-        accessibilityLabel={`${tools.length ? `用了 ${tools.length} 个工具` : `思考与记录（${entries?.length ?? thoughts?.length ?? 0}）`}${failed ? `，${failed} 个失败` : ""}${running.length ? "，还在运行" : ""}，${open ? "点按收起" : "点按展开"}`}
-        onPress={() => setOpen((v) => !v)}
+        accessibilityLabel={`${tools.length ? `用了 ${tools.length} 个工具` : `思考与记录（${entries?.length ?? thoughts?.length ?? 0}）`}${failed ? `，${failed} 个失败` : ""}${activeGroup ? "，还在运行" : ""}，${open ? "点按收起" : "点按展开"}`}
+        onPress={() => {
+          userToggledRef.current = true;
+          setToggleState((prev) => toggleCollapsibleOpen(prev));
+        }}
         style={({ pressed }) => ({
           flexDirection: "row",
           alignItems: "center",
@@ -588,13 +838,13 @@ const ToolGroup = memo(function ToolGroup({
             width: 22,
             height: 22,
             borderRadius: 7,
-            backgroundColor: failed ? p.errorContainer : running.length ? p.accentContainer : p.lavenderContainer,
+            backgroundColor: failed ? p.errorContainer : activeGroup ? p.accentContainer : p.lavenderContainer,
             alignItems: "center",
             justifyContent: "center",
             flexShrink: 0,
           }}
         >
-          {running.length ? (
+          {activeGroup ? (
             <PocketSpinner size={12} color={p.primary} />
           ) : (
             <MaterialCommunityIcons
@@ -604,8 +854,16 @@ const ToolGroup = memo(function ToolGroup({
             />
           )}
         </View>
-        <Text style={{ fontFamily: fonts.bodySemi, color: failed ? p.error : p.ink, fontSize: 12.5, flexShrink: 0 }}>
-          {tools.length ? (running.length ? `执行中 · ${tools.length} 步` : `${tools.length} 个步骤`) : `思考与分析（${thoughts?.length ?? 0}）`}
+        <Text style={{ fontFamily: fonts.bodySemi, color: failed ? p.error : isThinkingLive ? p.accentText : p.ink, fontSize: 12.5, flexShrink: 0 }}>
+          {running.length
+            ? `执行中 · ${tools.length} 步`
+            : isThinkingLive
+              ? tools.length
+                ? `思考中… · ${tools.length} 步`
+                : "思考中…"
+              : tools.length
+                ? `${tools.length} 个步骤`
+                : `思考与分析（${thoughts?.length ?? 0}）`}
         </Text>
         <Text numberOfLines={1} style={{ flex: 1, fontSize: 12, color: p.faint }}>
           {names}
@@ -617,7 +875,7 @@ const ToolGroup = memo(function ToolGroup({
         <Text numberOfLines={1} style={{ paddingLeft: 33, paddingBottom: 3, fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
           {currentMeta.label}{currentSummary ? ` · ${currentSummary}` : ""}
         </Text>
-      ) : !open && running.length > 0 && thoughtText ? (
+      ) : !open && activeGroup && thoughtText ? (
         <Text numberOfLines={1} style={{ paddingLeft: 33, paddingBottom: 3, fontSize: 11.5, color: p.muted }}>
           {thoughtText}
         </Text>
@@ -628,7 +886,7 @@ const ToolGroup = memo(function ToolGroup({
           {entries?.length ? (
             entries.map((entry, idx) =>
               entry.kind === "thinking" ? (
-                <ThinkingPill key={`${entry.id}-${idx}`} text={entry.text} />
+                <ThinkingPill key={`${entry.id}-${idx}`} text={entry.text} streaming={entry.streaming} />
               ) : entry.kind === "note" ? (
                 <FoldChip key={`${entry.id}-${idx}`} label={entry.summary} icon="information-outline" body={entry.text} a11y={`系统提醒：${entry.summary}`} />
               ) : (
@@ -638,7 +896,7 @@ const ToolGroup = memo(function ToolGroup({
           ) : (
             <>
               {thoughts?.map((t, i) => (
-                <ThinkingPill key={`th-${i}`} text={t} />
+                <ThinkingPill key={`th-${i}`} text={t} streaming={isThinkingLive && i === thoughts.length - 1} />
               ))}
               {tools.map((r) => (
                 <ToolCard key={r.id} call={r.call} result={r.result} orphaned={r.orphaned} bare />
@@ -921,13 +1179,14 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
           notes={item.notes}
           entries={item.entries}
           latestThought={item.latestThought}
+          streamingThinking={item.streamingThinking}
           defaultOpen={item.defaultOpen}
         />
       );
     case "assistant":
-      return <AssistantBlock text={item.text} ts={item.ts} />;
+      return <AssistantBlock text={item.text} ts={item.ts} streaming={item.streaming} liveTail={item.liveTail} />;
     case "thinking":
-      return <ThinkingPill text={item.text} defaultOpen={item.defaultOpen} />;
+      return <ThinkingPill text={item.text} defaultOpen={item.defaultOpen} streaming={item.streaming} />;
     case "tool":
       return <ToolCard call={item.call} result={item.result} orphaned={item.orphaned} />;
     case "command_result":
@@ -1608,6 +1867,7 @@ function SessionChatView({
     [folded, sends, agent.key, capturedCommands, terminalQueuedItems, sub, clearedNotice],
   );
   const working = !sub && agent.status === "working";
+  const streamRows = useMemo(() => markMobileTailStreaming(rows, working), [rows, working]);
   const [stopping, setStopping] = useState(false);
   const stopTurn = useCallback(() => {
     if (stopping) return;
@@ -1739,7 +1999,7 @@ function SessionChatView({
   // Away from the newest message, rows that arrive wait below until the reader comes back (the jump button
   // counts them): FlashList keeps row sizes by position, so a row inserted under a reader would shift the
   // rows on screen for a frame or two. Rows already shown still grow in place, and keepReading holds the view.
-  const data = useMemo((): ListRow[] => [end, ...(unread ? rows.slice(unread) : rows)], [end, rows, unread]);
+  const data = useMemo((): ListRow[] => [end, ...(unread ? streamRows.slice(unread) : streamRows)], [end, streamRows, unread]);
 
   const mountedRef = useRef(true);
   const jumpTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);

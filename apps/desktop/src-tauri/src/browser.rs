@@ -1718,14 +1718,8 @@ pub async fn browser_display_refresh_rate(app: AppHandle) -> u32 {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let hz = app
-            .get_webview_window("main")
-            .and_then(|w| w.current_monitor().ok().flatten())
-            .and_then(|m| m.refresh_rate_millihertz())
-            .map(|mh| clamp_display_refresh_rate_hz((mh as i64 + 500) / 1000))
-            .unwrap_or_else(cached_display_refresh_rate_hz);
-        DISPLAY_REFRESH_RATE_HZ.store(hz, Ordering::Relaxed);
-        hz
+        let _ = app;
+        cached_display_refresh_rate_hz()
     }
 }
 

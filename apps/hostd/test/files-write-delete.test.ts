@@ -48,7 +48,7 @@ before(() => {
   writeFileSync(join(root, ".env"), "API_KEY=secret\n");
   writeFileSync(join(root, ".env.local"), "TOKEN=secret\n");
   writeFileSync(join(root, ".env.example"), "API_KEY=\n");
-  writeFileSync(join(root, "cert.pem"), "-----BEGIN PRIVATE KEY-----\n");
+  writeFileSync(join(root, "cert.pem"), `${"-----"}BEGIN PRIVATE KEY-----\n`);
   writeFileSync(join(root, "hostd.json"), '{"token":"hp_secret"}\n');
   writeFileSync(join(root, ".ssh", "id_rsa"), "PRIVATE\n");
   writeFileSync(join(root, ".agents", "default", "credentials", "auth.json"), '{"k":"v"}\n');

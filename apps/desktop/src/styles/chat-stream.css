@@ -1,0 +1,258 @@
+/* 60-120fps SSE streaming styles: live thinking pulse, expandable detail, and GPU-composited caret.
+ * Strictly uses Pocket design tokens (light + dark contrast) and transform/opacity-only animations. */
+
+.t3-thinking-block.is-streaming > .t3-work-row {
+  background: color-mix(in srgb, var(--accent-soft) 52%, transparent);
+}
+
+.t3-thinking-block.is-streaming > .t3-work-row:hover {
+  background: color-mix(in srgb, var(--accent-soft) 78%, transparent);
+}
+
+.t3-work-ic.thinking.is-streaming {
+  position: relative;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.t3-work-ic.thinking.is-streaming::after {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  border-radius: 8px;
+  border: 1.5px solid var(--primary);
+  opacity: 0;
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+
+.t3-work-title.is-streaming {
+  color: var(--accent-text);
+}
+
+.t3-work-preview.is-streaming {
+  color: var(--muted);
+}
+
+.chat-stream-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 999px;
+  background: var(--primary);
+  opacity: 0.9;
+  will-change: transform, opacity;
+}
+
+.t3-thought-detail.is-streaming {
+  border-left-color: color-mix(in srgb, var(--primary) 62%, var(--divider));
+  background: color-mix(in srgb, var(--surface-2) 68%, transparent);
+  border-radius: 0 8px 8px 0;
+  padding: 5px 10px 6px 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  contain: layout style;
+}
+
+/* Inline thinking entries inside an expanded ActivityGroup */
+.t3-inline-think-block {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.t3-inline-think-row {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 26px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: calc(12.5px * var(--ts, 1));
+  line-height: 1.45;
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+}
+
+.t3-inline-think-row:hover {
+  background: color-mix(in srgb, var(--primary) 6%, transparent);
+  color: var(--ink);
+}
+
+.t3-inline-think-row.is-streaming {
+  background: color-mix(in srgb, var(--accent-soft) 48%, transparent);
+}
+
+.t3-inline-think-ic {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  border-radius: 5px;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+}
+
+.t3-inline-think-ic.is-streaming {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.t3-inline-think-title {
+  flex: none;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.t3-inline-think-title.is-streaming {
+  color: var(--accent-text);
+}
+
+/* Streaming Markdown split-prefix container matching .md-root rhythm pixel-for-pixel */
+.chat-stream-md {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.chat-stream-tail {
+  min-width: 0;
+}
+
+.t3-assistant-body.is-streaming {
+  contain: layout style;
+}
+
+/* Crisp GPU-composited streaming caret (opacity-only animation, zero layout shift) */
+.chat-stream-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-left: 2px;
+  border-radius: 1.5px;
+  background: var(--primary);
+  vertical-align: -0.16em;
+  pointer-events: none;
+  will-change: opacity;
+}
+
+.chat-stream-caret-block {
+  margin-top: 3px;
+  margin-left: 0;
+  height: 13px;
+  width: 2.5px;
+}
+
+/* Inline caret directly after streaming paragraph or list text without touching RichMarkdown */
+.chat-stream-tail.is-streaming .md-root > .md-p:last-child::after,
+.chat-stream-tail.is-streaming .md-root > .md-li:last-child > span:last-child::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-left: 2px;
+  border-radius: 1.5px;
+  background: var(--primary);
+  vertical-align: -0.16em;
+  pointer-events: none;
+  will-change: opacity;
+}
+
+/* Hide fallback block caret whenever the inline paragraph/list caret is already displayed */
+@supports selector(:has(*)) {
+  .t3-assistant-body.is-streaming:has(.chat-stream-tail.is-streaming .md-root > .md-p:last-child) > .chat-stream-caret-block,
+  .t3-assistant-body.is-streaming:has(.chat-stream-tail.is-streaming .md-root > .md-li:last-child) > .chat-stream-caret-block {
+    display: none;
+  }
+}
+
+@keyframes chatStreamPulseRing {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.55;
+  }
+  70% {
+    transform: scale(1.22);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.22);
+    opacity: 0;
+  }
+}
+
+@keyframes chatStreamDotPulse {
+  0%,
+  100% {
+    transform: scale(0.86);
+    opacity: 0.45;
+  }
+  50% {
+    transform: scale(1.12);
+    opacity: 1;
+  }
+}
+
+@keyframes chatStreamCaretBlink {
+  0%,
+  45% {
+    opacity: 1;
+  }
+  55%,
+  95% {
+    opacity: 0.18;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .t3-work-ic.thinking.is-streaming::after {
+    animation: chatStreamPulseRing 1.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  }
+
+  .chat-stream-dot {
+    animation: chatStreamDotPulse 1.4s ease-in-out infinite;
+  }
+
+  .chat-stream-caret,
+  .chat-stream-tail.is-streaming .md-root > .md-p:last-child::after,
+  .chat-stream-tail.is-streaming .md-root > .md-li:last-child > span:last-child::after {
+    animation: chatStreamCaretBlink 0.9s ease-in-out infinite;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .t3-work-ic.thinking.is-streaming::after {
+    animation: none;
+    opacity: 0.35;
+  }
+
+  .chat-stream-dot,
+  .chat-stream-caret,
+  .chat-stream-tail.is-streaming .md-root > .md-p:last-child::after,
+  .chat-stream-tail.is-streaming .md-root > .md-li:last-child > span:last-child::after {
+    animation: none;
+    opacity: 0.9;
+  }
+}
+
+/* Dark theme contrast tuning */
+:root[data-theme="dark"] .t3-thinking-block.is-streaming > .t3-work-row,
+:root[data-theme="dark"] .t3-inline-think-row.is-streaming {
+  background: color-mix(in srgb, var(--accent-soft) 68%, transparent);
+}
+
+:root[data-theme="dark"] .t3-thought-detail.is-streaming {
+  border-left-color: color-mix(in srgb, var(--primary) 72%, var(--divider));
+  background: color-mix(in srgb, var(--surface-2) 82%, transparent);
+}

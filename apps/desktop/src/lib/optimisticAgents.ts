@@ -9,6 +9,43 @@ interface OptimisticAgentEntry {
 }
 
 const optimisticAgents = new Map<string, OptimisticAgentEntry>();
+let optimisticVersion = 0;
+const optimisticListeners = new Set<() => void>();
+
+function notifyOptimisticChange(): void {
+  optimisticVersion += 1;
+  for (const listener of optimisticListeners) {
+    listener();
+  }
+}
+
+/** Monotonic revision bumped whenever an optimistic agent is registered, cleared, or reconciled. */
+export function getOptimisticAgentsVersion(): number {
+  return optimisticVersion;
+}
+
+/** Subscribes to optimistic-agent registry mutations (compatible with `useSyncExternalStore`). */
+export function subscribeOptimisticAgents(listener: () => void): () => void {
+  optimisticListeners.add(listener);
+  return () => {
+    optimisticListeners.delete(listener);
+  };
+}
+
+/**
+ * Returns true while `agentKey` is still an unconfirmed optimistic agent (registered locally
+ * before `hostd` has published it in an authoritative `agents`/`snapshot` frame) and unexpired.
+ */
+export function isOptimisticAgentKey(agentKey: string, now = Date.now()): boolean {
+  if (!agentKey) return false;
+  const entry = optimisticAgents.get(agentKey);
+  if (!entry) return false;
+  if (entry.expiresAt <= now) {
+    optimisticAgents.delete(agentKey);
+    return false;
+  }
+  return true;
+}
 
 /**
  * Registers a freshly created local/remote terminal or agent so an in-flight stale
@@ -36,16 +73,21 @@ export function registerOptimisticAgent(
       optimisticAgents.delete(oldest);
     }
   }
+  notifyOptimisticChange();
 }
 
 /** Immediately removes an optimistic agent (e.g. when the user explicitly kills the terminal). */
 export function clearOptimisticAgent(agentKey: string): void {
   if (!agentKey) return;
-  optimisticAgents.delete(agentKey);
+  if (optimisticAgents.delete(agentKey)) {
+    notifyOptimisticChange();
+  }
 }
 
 export function clearOptimisticAgentsForTest(): void {
+  const hadAny = optimisticAgents.size > 0;
   optimisticAgents.clear();
+  if (hadAny) notifyOptimisticChange();
 }
 
 /**
@@ -64,18 +106,22 @@ export function mergeOptimisticAgents(
     incomingKeys.add(incoming[i]!.key);
   }
   const preserved: Agent[] = [];
+  let mutated = false;
   for (const [key, entry] of optimisticAgents) {
     if (entry.expiresAt <= now) {
       optimisticAgents.delete(key);
+      mutated = true;
       continue;
     }
     if (entry.agent.deviceId !== deviceId) continue;
     if (incomingKeys.has(key)) {
       optimisticAgents.delete(key);
+      mutated = true;
       continue;
     }
     preserved.push(entry.agent);
   }
+  if (mutated) notifyOptimisticChange();
   if (preserved.length === 0) return incoming as Agent[];
   return [...preserved, ...incoming];
 }

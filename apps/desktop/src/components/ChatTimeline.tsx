@@ -52,6 +52,14 @@ import {
   type ToolCategory,
   type ToolStep,
 } from "../lib/chatFold";
+import {
+  extractThinkingPreview,
+  splitStableMarkdownPrefix,
+  syncCollapsibleDefaultOpen,
+  toggleCollapsibleOpen,
+  useSmoothStreamText,
+  type CollapsibleToggleState,
+} from "../lib/smoothStream";
 import { rpcCall } from "../lib/relay";
 import { PocketLightbox, type LightboxItem } from "./PocketLightbox";
 import { PocketVideoPlayer } from "./PocketMediaPlayer";
@@ -59,9 +67,36 @@ import { PocketCheckbox } from "./PocketUI";
 import { subLabel } from "./SubagentNav";
 import "../styles/chat-tools.css";
 import "../styles/chat-video.css";
+import "../styles/chat-stream.css";
 
 const STEP_WINDOW = 50;
 const IO_PREVIEW_LIMIT = 4000;
+
+/**
+ * Bounded per-agent/row toggle memory so a user-expanded standalone `ThinkingRowItem` preserves
+ * its open state even if compact mode later promotes it into an `ActivityGroupItem` on first `tool_call`.
+ */
+const MAX_THINKING_TOGGLE_CACHE = 200;
+const userThinkingToggleCache = new Map<string, boolean>();
+
+function thinkingToggleKey(agentKey: string | undefined, id: string): string {
+  return `${agentKey ?? ""}\u0000${id}`;
+}
+
+function readThinkingToggleChoice(agentKey: string | undefined, id: string): boolean | undefined {
+  return userThinkingToggleCache.get(thinkingToggleKey(agentKey, id));
+}
+
+function writeThinkingToggleChoice(agentKey: string | undefined, id: string, open: boolean): void {
+  const key = thinkingToggleKey(agentKey, id);
+  if (userThinkingToggleCache.has(key)) {
+    userThinkingToggleCache.delete(key);
+  } else if (userThinkingToggleCache.size >= MAX_THINKING_TOGGLE_CACHE) {
+    const oldest = userThinkingToggleCache.keys().next().value;
+    if (oldest !== undefined) userThinkingToggleCache.delete(oldest);
+  }
+  userThinkingToggleCache.set(key, open);
+}
 
 export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
   target,
@@ -635,36 +670,174 @@ function SubLinkCard({
   );
 }
 
-/** Standalone thinking block matching t3code borderless WorkLog style. */
+/** Isolated 60-120fps leaf for expanded live thinking text (zero parent/sibling re-renders). */
+const StreamingThinkingDetail = memo(function StreamingThinkingDetail({
+  text,
+  streaming,
+}: {
+  text: string;
+  streaming: boolean;
+}) {
+  const { displayedText, isAnimating } = useSmoothStreamText(text, streaming);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const pinnedBottomRef = useRef(true);
+  const prevLenRef = useRef(displayedText.length);
+
+  const handleScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    pinnedBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 28;
+  }, []);
+
+  useEffect(() => {
+    const prevLen = prevLenRef.current;
+    prevLenRef.current = displayedText.length;
+    if (!streaming || !pinnedBottomRef.current || displayedText.length <= prevLen) return;
+    const el = scrollRef.current;
+    if (el && el.scrollHeight > el.clientHeight) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [displayedText.length, streaming]);
+
+  const showCaret = streaming || isAnimating;
+  return (
+    <div
+      ref={scrollRef}
+      className={`t3-thought-detail${showCaret ? " is-streaming" : ""}`}
+      data-streaming={showCaret ? "true" : undefined}
+      onScroll={handleScroll}
+    >
+      {displayedText}
+      {showCaret ? <span className="chat-stream-caret" aria-hidden="true" /> : null}
+    </div>
+  );
+});
+
+/** Isolated leaf for single-line live streaming thinking preview when collapsed. */
+const StreamingThinkingPreview = memo(function StreamingThinkingPreview({
+  text,
+  streaming,
+}: {
+  text: string;
+  streaming: boolean;
+}) {
+  const rawPreview = useMemo(() => extractThinkingPreview(text, streaming), [streaming, text]);
+  const { displayedText } = useSmoothStreamText(rawPreview, streaming);
+  if (!displayedText) return <span className="t3-work-preview" />;
+  return (
+    <span className={`t3-work-preview truncate${streaming ? " is-streaming" : ""}`}>
+      {displayedText}
+    </span>
+  );
+});
+
+/** Standalone thinking block matching t3code borderless WorkLog style with live SSE streaming & sticky toggle state. */
 const ThinkingRowItem = memo(function ThinkingRowItem({
   row,
+  isLive = false,
+  agentKey,
 }: {
   row: Extract<ChatRow, { kind: "thinking" }>;
+  isLive?: boolean;
+  agentKey?: string;
 }) {
-  const [open, setOpen] = useState(Boolean(row.defaultOpen));
+  const streaming = Boolean(row.streaming || isLive);
+  const [toggleState, setToggleState] = useState<CollapsibleToggleState>(() => {
+    const saved = readThinkingToggleChoice(agentKey, row.id);
+    if (saved !== undefined) return { open: saved, userToggled: true };
+    return { open: Boolean(row.defaultOpen), userToggled: false };
+  });
+  const userToggledRef = useRef(toggleState.userToggled);
   useEffect(() => {
-    setOpen(Boolean(row.defaultOpen));
+    if (userToggledRef.current) return;
+    setToggleState((prev) => syncCollapsibleDefaultOpen(prev, Boolean(row.defaultOpen)));
   }, [row.defaultOpen]);
-  const preview = useMemo(
-    () => row.text.trim().split("\n").map((l) => l.trim()).find(Boolean) ?? "",
-    [row.text],
-  );
+  const handleToggle = useCallback(() => {
+    userToggledRef.current = true;
+    setToggleState((prev) => {
+      const next = toggleCollapsibleOpen(prev);
+      writeThinkingToggleChoice(agentKey, row.id, next.open);
+      return next;
+    });
+  }, [agentKey, row.id]);
+  const open = toggleState.open;
   return (
-    <div className={`t3-work-block${open ? " open" : ""}`}>
+    <div
+      className={`t3-work-block t3-thinking-block${open ? " open" : ""}${streaming ? " is-streaming" : ""}`}
+      data-thinking-streaming={streaming ? "true" : undefined}
+    >
       <button
         type="button"
-        className="t3-work-row"
+        className={`t3-work-row${streaming ? " is-streaming" : ""}`}
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        onClick={handleToggle}
       >
-        <span className="t3-work-ic thinking">
+        <span className={`t3-work-ic thinking${streaming ? " is-streaming" : ""}`}>
           <Brain size={12} />
         </span>
-        <span className="t3-work-title">思考过程</span>
-        {!open && preview ? <span className="t3-work-preview truncate">{preview}</span> : null}
+        <span className={`t3-work-title${streaming ? " is-streaming" : ""}`}>
+          {streaming ? "思考中…" : "思考过程"}
+        </span>
+        {streaming ? <span className="chat-stream-dot" aria-hidden="true" /> : null}
+        {!open ? <StreamingThinkingPreview text={row.text} streaming={streaming} /> : <span className="t3-work-preview" />}
         <ChevronRight size={13} className={`act-chev t3-work-chev${open ? " open" : ""}`} />
       </button>
-      {open ? <div className="t3-thought-detail">{row.text}</div> : null}
+      {open ? <StreamingThinkingDetail text={row.text} streaming={streaming} /> : null}
+    </div>
+  );
+});
+
+/** Expandable thinking entry inside an ActivityGroup with live 60-120fps streaming & sticky user expand state. */
+const InlineThinkingEntry = memo(function InlineThinkingEntry({
+  entryId,
+  agentKey,
+  text,
+  streaming = false,
+  labelSuffix,
+}: {
+  entryId?: string;
+  agentKey?: string;
+  text: string;
+  streaming?: boolean;
+  labelSuffix?: string;
+}) {
+  const [toggleState, setToggleState] = useState<CollapsibleToggleState>(() => {
+    const saved = entryId ? readThinkingToggleChoice(agentKey, entryId) : undefined;
+    if (saved !== undefined) return { open: saved, userToggled: true };
+    return { open: false, userToggled: false };
+  });
+  const userToggledRef = useRef(toggleState.userToggled);
+  const handleToggle = useCallback(() => {
+    userToggledRef.current = true;
+    setToggleState((prev) => {
+      const next = toggleCollapsibleOpen(prev);
+      if (entryId) writeThinkingToggleChoice(agentKey, entryId, next.open);
+      return next;
+    });
+  }, [agentKey, entryId]);
+  const open = toggleState.open;
+  return (
+    <div
+      className={`t3-inline-think-block${open ? " open" : ""}${streaming ? " is-streaming" : ""}`}
+      data-thinking-streaming={streaming ? "true" : undefined}
+    >
+      <button
+        type="button"
+        className={`t3-inline-think-row${streaming ? " is-streaming" : ""}`}
+        aria-expanded={open}
+        onClick={handleToggle}
+      >
+        <span className={`t3-inline-think-ic${streaming ? " is-streaming" : ""}`}>
+          <Brain size={12} />
+        </span>
+        <span className={`t3-inline-think-title${streaming ? " is-streaming" : ""}`}>
+          {streaming ? "思考中…" : `思考过程${labelSuffix ?? ""}`}
+        </span>
+        {streaming ? <span className="chat-stream-dot" aria-hidden="true" /> : null}
+        {!open ? <StreamingThinkingPreview text={text} streaming={streaming} /> : <span className="t3-work-preview" />}
+        <ChevronRight size={12} className={`act-chev t3-work-chev${open ? " open" : ""}`} />
+      </button>
+      {open ? <StreamingThinkingDetail text={text} streaming={streaming} /> : null}
     </div>
   );
 });
@@ -840,6 +1013,7 @@ const ToolStepItem = memo(function ToolStepItem({
 /** Borderless flat WorkLog activity group modeled after t3code WorkLogSection / WorkGroupHeader. */
 const ActivityGroupItem = memo(function ActivityGroupItem({
   row,
+  isWorking = false,
   subsByCall,
   agentKey,
   deviceId,
@@ -849,6 +1023,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
   onOpenFile,
 }: {
   row: Extract<ChatRow, { kind: "activity_group" }>;
+  isWorking?: boolean;
   subsByCall: Map<string, SubSession>;
   agentKey?: string;
   deviceId?: string;
@@ -857,16 +1032,20 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
   onOpenSubAside?: (sub: SubSession) => void;
   onOpenFile?: (target: string) => void;
 }) {
-  const [open, setOpen] = useState(Boolean(row.defaultOpen));
-  const userToggledRef = useRef(false);
+  const hasPromotedOpenThought = row.entries.some(
+    (en) => en.kind === "thinking" && readThinkingToggleChoice(agentKey, en.id) === true,
+  );
+  const [open, setOpen] = useState(() => Boolean(row.defaultOpen || hasPromotedOpenThought));
+  const userToggledRef = useRef(hasPromotedOpenThought);
   useEffect(() => {
+    if (userToggledRef.current) return;
     if (row.defaultOpen) {
       setOpen(true);
       return;
     }
-    if (row.hasFollowingAssistant && !row.running && !userToggledRef.current) {
+    if (row.hasFollowingAssistant && !row.running) {
       setOpen(false);
-    } else if (!userToggledRef.current) {
+    } else {
       setOpen(Boolean(row.defaultOpen));
     }
   }, [row.defaultOpen, row.hasFollowingAssistant, row.running]);
@@ -894,20 +1073,39 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
     }
     return [];
   }, [row.tools]);
+  const groupStreamingThinking = Boolean(
+    row.streamingThinking ||
+      (isWorking &&
+        !row.activeStep &&
+        row.entries.length > 0 &&
+        row.entries[row.entries.length - 1]?.kind === "thinking"),
+  );
+  const groupActive = Boolean(row.running || groupStreamingThinking);
+  const lastEntryId = row.entries.length > 0 ? row.entries[row.entries.length - 1]!.id : null;
   const livePreview = row.activeStep
     ? row.activeStep.summary
       ? `${friendlyStepLabel(row.activeStep.name)} · ${row.activeStep.summary}`
       : friendlyStepLabel(row.activeStep.name)
-    : row.latestThought || (row.thoughts.length ? row.thoughts[row.thoughts.length - 1] : undefined);
+    : row.latestThought
+      ? extractThinkingPreview(row.latestThought, groupStreamingThinking)
+      : row.thoughts.length
+        ? extractThinkingPreview(row.thoughts[row.thoughts.length - 1]!, groupStreamingThinking)
+        : undefined;
   const compactSeries = row.series
     .map((s) => {
       const lbl = friendlyStepLabel(s.name);
       return s.count > 1 ? `${lbl} ×${s.count}` : lbl;
     })
     .join(" · ");
+  const headerTitle =
+    groupStreamingThinking && !row.activeStep
+      ? row.tools.length > 0
+        ? `思考中… · 已调用 ${row.tools.length} 个工具`
+        : "思考中…"
+      : row.headline;
 
   return (
-    <div className={`t3-work-block${row.running ? " running" : row.failedCount > 0 ? " error" : ""}`}>
+    <div className={`t3-work-block${groupActive ? " running" : row.failedCount > 0 ? " error" : ""}`}>
       <div className="t3-work-row-wrap">
         <button
           type="button"
@@ -918,10 +1116,12 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
             setOpen((v) => !v);
           }}
         >
-          <span className={`t3-work-ic${row.running ? " running" : row.failedCount > 0 ? " error" : ""}`}>
-            {row.running ? <span className="act-spin" aria-label="运行中" /> : row.failedCount > 0 ? <AlertCircle size={13} /> : <Wrench size={13} />}
+          <span className={`t3-work-ic${groupActive ? " running" : row.failedCount > 0 ? " error" : ""}`}>
+            {groupActive ? <span className="act-spin" aria-label="运行中" /> : row.failedCount > 0 ? <AlertCircle size={13} /> : <Wrench size={13} />}
           </span>
-          <span className={`t3-work-title${row.running ? " t3-live-shine" : ""}`}>{row.headline}</span>
+          <span className={`t3-work-title${groupActive ? " t3-live-shine" : ""}${groupStreamingThinking && !row.activeStep ? " is-streaming" : ""}`}>
+            {headerTitle}
+          </span>
           {compactSeries ? (
             <span className="t3-work-summary truncate" title={row.detailLine || compactSeries}>
               {compactSeries}
@@ -940,7 +1140,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
         </button>
       </div>
 
-      {!open && row.running && livePreview ? (
+      {!open && groupActive && livePreview ? (
         <div className="t3-work-live" title={livePreview}>
           <span className="t3-live-shine truncate">{livePreview}</span>
         </div>
@@ -973,14 +1173,17 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
           {visibleEntries.length > 0 ? (
             visibleEntries.map((entry) => {
               if (entry.kind === "thinking") {
+                const entryStreaming = Boolean(
+                  entry.streaming || (groupStreamingThinking && entry.id === lastEntryId),
+                );
                 return (
-                  <details key={entry.id} className="t3-inline-thought">
-                    <summary>
-                      <Brain size={12} />
-                      <span>思考过程</span>
-                    </summary>
-                    <div className="t3-thought-detail">{entry.text}</div>
-                  </details>
+                  <InlineThinkingEntry
+                    key={entry.id}
+                    entryId={entry.id}
+                    agentKey={agentKey}
+                    text={entry.text}
+                    streaming={entryStreaming}
+                  />
                 );
               }
               if (entry.kind === "note") {
@@ -1011,13 +1214,12 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
           ) : (
             <>
               {row.thoughts.map((t, i) => (
-                <details key={i} className="t3-inline-thought">
-                  <summary>
-                    <Brain size={12} />
-                    <span>思考过程{row.thoughts.length > 1 ? ` #${i + 1}` : ""}</span>
-                  </summary>
-                  <div className="t3-thought-detail">{t}</div>
-                </details>
+                <InlineThinkingEntry
+                  key={i}
+                  text={t}
+                  streaming={groupStreamingThinking && i === row.thoughts.length - 1}
+                  labelSuffix={row.thoughts.length > 1 ? ` #${i + 1}` : undefined}
+                />
               ))}
               {row.tools.map((step) => (
                 <ToolStepItem
@@ -1241,31 +1443,75 @@ const UserRowItem = memo(function UserRowItem({
   );
 });
 
-const AssistantRowItem = memo(function AssistantRowItem({
-  row,
+/** Isolated 60-120fps leaf for streaming assistant Markdown (stable prefix stays memoized; only tail re-parses). */
+const StreamingAssistantBody = memo(function StreamingAssistantBody({
+  targetText,
+  streaming,
+  explicitPartial,
   agentKey,
   deviceId,
   cwd,
   onOpenFile,
 }: {
-  row: Extract<ChatRow, { kind: "assistant" }>;
+  targetText: string;
+  streaming: boolean;
+  explicitPartial: boolean;
   agentKey?: string;
   deviceId?: string;
   cwd?: string;
   onOpenFile?: (target: string) => void;
 }) {
-  const [copied, setCopied] = useState(false);
+  const { displayedText, isAnimating } = useSmoothStreamText(targetText, streaming);
+  const splitCacheRef = useRef<{ text: string; splitIndex: number; stable: string; tail: string }>({
+    text: "",
+    splitIndex: 0,
+    stable: "",
+    tail: "",
+  });
+
+  const split = useMemo(() => {
+    const prev = splitCacheRef.current;
+    if (prev.text === displayedText) return prev;
+    let next: { splitIndex: number; stable: string; tail: string };
+    if (
+      prev.splitIndex > 0 &&
+      displayedText.length > prev.splitIndex &&
+      displayedText.charCodeAt(prev.splitIndex) === 10 &&
+      displayedText.startsWith(prev.stable)
+    ) {
+      const sub = splitStableMarkdownPrefix(displayedText, prev.splitIndex + 1);
+      if (sub.splitIndex > prev.splitIndex) {
+        next = sub;
+      } else {
+        next = {
+          splitIndex: prev.splitIndex,
+          stable: prev.stable,
+          tail: displayedText.slice(prev.splitIndex + 1),
+        };
+      }
+    } else {
+      next = splitStableMarkdownPrefix(displayedText, 0);
+    }
+    const cached = { text: displayedText, ...next };
+    splitCacheRef.current = cached;
+    return cached;
+  }, [displayedText]);
+
   const parsedInline = useMemo(
-    () => parseMessageImageSegments(row.text, { respectCodeFences: true }),
-    [row.text],
+    () => parseMessageImageSegments(displayedText, { respectCodeFences: true }),
+    [displayedText],
   );
-  const assistantVideoTargets = useMemo(() => extractVideoTargets(row.text), [row.text]);
-  const shortModel = row.model ? shortModelLabel(row.model) : undefined;
-  return (
-    <div className="bubble-row assistant t3-assistant-row">
-      <div className="t3-assistant-body">
-        {parsedInline.hasInlineImages ? (
-          parsedInline.segments.map((seg, idx) =>
+
+  const showCaret = explicitPartial || isAnimating;
+
+  if (parsedInline.hasInlineImages) {
+    return (
+      <div
+        className={`t3-assistant-body${showCaret ? " is-streaming" : ""}`}
+        data-streaming={showCaret ? "true" : undefined}
+      >
+        <div className={`chat-stream-tail${showCaret ? " is-streaming" : ""}`}>
+          {parsedInline.segments.map((seg, idx) =>
             seg.kind === "text" ? (
               <RichMarkdown key={`t-${idx}`} text={seg.text} onOpenFile={onOpenFile} />
             ) : (
@@ -1280,11 +1526,90 @@ const AssistantRowItem = memo(function AssistantRowItem({
                 onOpenFile={onOpenFile}
               />
             ),
-          )
-        ) : (
-          <RichMarkdown text={row.text} onOpenFile={onOpenFile} />
-        )}
+          )}
+        </div>
+        {showCaret ? <span className="chat-stream-caret chat-stream-caret-block" aria-hidden="true" /> : null}
       </div>
+    );
+  }
+
+  return (
+    <div
+      className={`t3-assistant-body${showCaret ? " is-streaming" : ""}`}
+      data-streaming={showCaret ? "true" : undefined}
+    >
+      <div className="chat-stream-md">
+        {split.stable ? <RichMarkdown text={split.stable} onOpenFile={onOpenFile} /> : null}
+        <div className={`chat-stream-tail${showCaret ? " is-streaming" : ""}`}>
+          <RichMarkdown text={split.tail} onOpenFile={onOpenFile} />
+        </div>
+      </div>
+      {showCaret ? <span className="chat-stream-caret chat-stream-caret-block" aria-hidden="true" /> : null}
+    </div>
+  );
+});
+
+const AssistantRowItem = memo(function AssistantRowItem({
+  row,
+  isLiveTail = false,
+  agentKey,
+  deviceId,
+  cwd,
+  onOpenFile,
+}: {
+  row: Extract<ChatRow, { kind: "assistant" }>;
+  isLiveTail?: boolean;
+  agentKey?: string;
+  deviceId?: string;
+  cwd?: string;
+  onOpenFile?: (target: string) => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  const explicitlyFinalized = row.partial === false;
+  const explicitPartial = Boolean(row.streaming || row.partial === true);
+  const useLiveStream = !explicitlyFinalized && (explicitPartial || isLiveTail);
+  const parsedInline = useMemo(
+    () => (useLiveStream ? null : parseMessageImageSegments(row.text, { respectCodeFences: true })),
+    [row.text, useLiveStream],
+  );
+  const assistantVideoTargets = useMemo(() => extractVideoTargets(row.text), [row.text]);
+  const shortModel = row.model ? shortModelLabel(row.model) : undefined;
+  return (
+    <div className={`bubble-row assistant t3-assistant-row${explicitPartial ? " is-streaming" : ""}`}>
+      {useLiveStream ? (
+        <StreamingAssistantBody
+          targetText={row.text}
+          streaming={useLiveStream}
+          explicitPartial={explicitPartial}
+          agentKey={agentKey}
+          deviceId={deviceId}
+          cwd={cwd}
+          onOpenFile={onOpenFile}
+        />
+      ) : (
+        <div className="t3-assistant-body">
+          {parsedInline?.hasInlineImages ? (
+            parsedInline.segments.map((seg, idx) =>
+              seg.kind === "text" ? (
+                <RichMarkdown key={`t-${idx}`} text={seg.text} onOpenFile={onOpenFile} />
+              ) : (
+                <InlineImageStrip
+                  key={`img-${idx}`}
+                  inline
+                  fallbackPath={seg.replacedLine}
+                  targets={seg.targets}
+                  agentKey={agentKey}
+                  deviceId={deviceId}
+                  cwd={cwd}
+                  onOpenFile={onOpenFile}
+                />
+              ),
+            )
+          ) : (
+            <RichMarkdown text={row.text} onOpenFile={onOpenFile} />
+          )}
+        </div>
+      )}
       <InlineVideoStrip
         targets={assistantVideoTargets}
         agentKey={agentKey}
@@ -1438,6 +1763,7 @@ export const CommandResultCard = memo(function CommandResultCard({
 export const ChatTimelineRows = memo(function ChatTimelineRows({
   rows,
   subs,
+  isWorking = false,
   agentKey,
   deviceId,
   cwd,
@@ -1449,6 +1775,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
 }: {
   rows: ChatRow[];
   subs: SubSession[];
+  isWorking?: boolean;
   agentKey?: string;
   deviceId?: string;
   cwd?: string;
@@ -1466,9 +1793,22 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
     return m;
   }, [subs]);
 
+  let liveTailIdx = -1;
+  if (isWorking) {
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const k = rows[i]!.kind;
+      if (k === "command_result") continue;
+      if (k === "thinking" || k === "assistant" || k === "activity_group") {
+        liveTailIdx = i;
+      }
+      break;
+    }
+  }
+
   return (
     <>
-      {rows.map((row) => {
+      {rows.map((row, idx) => {
+        const isTail = idx === liveTailIdx;
         switch (row.kind) {
           case "user":
             return (
@@ -1486,6 +1826,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
               <AssistantRowItem
                 key={row.id}
                 row={row}
+                isLiveTail={isTail}
                 agentKey={agentKey}
                 deviceId={deviceId}
                 cwd={cwd}
@@ -1512,6 +1853,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
               <ActivityGroupItem
                 key={row.id}
                 row={row}
+                isWorking={isTail}
                 subsByCall={subsByCall}
                 agentKey={agentKey}
                 deviceId={deviceId}
@@ -1522,7 +1864,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
               />
             );
           case "thinking":
-            return <ThinkingRowItem key={row.id} row={row} />;
+            return <ThinkingRowItem key={row.id} row={row} isLive={isTail} agentKey={agentKey} />;
           case "system":
             return (
               <details key={row.id} className="t3-inline-thought">

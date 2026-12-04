@@ -30,13 +30,13 @@ export type ToolResult = Extract<ConvEvent, { kind: "tool_result" }>;
 
 export type MobileTurnEntry =
   | { kind: "tool"; item: Extract<Row, { type: "tool" }> }
-  | { kind: "thinking"; id: string; text: string }
+  | { kind: "thinking"; id: string; text: string; streaming?: boolean }
   | { kind: "note"; id: string; summary: string; text: string };
 
 export type Row =
   | { type: "user"; id: string; text: string; ts: number; injected?: string; pictures?: string[] }
-  | { type: "assistant"; id: string; text: string; ts: number }
-  | { type: "thinking"; id: string; text: string; defaultOpen?: boolean }
+  | { type: "assistant"; id: string; text: string; ts: number; partial?: boolean; streaming?: boolean; liveTail?: boolean }
+  | { type: "thinking"; id: string; text: string; defaultOpen?: boolean; streaming?: boolean }
   | { type: "tool"; id: string; call: ToolCall; result?: ToolResult; orphaned?: boolean }
   /** A run of tool calls folded into one cohesive progressive block in standard/compact mode. */
   | {
@@ -47,6 +47,7 @@ export type Row =
       notes?: Array<{ summary: string; text: string }>;
       entries?: MobileTurnEntry[];
       latestThought?: string;
+      streamingThinking?: boolean;
       defaultOpen?: boolean;
       ts?: number;
     }
@@ -279,16 +280,20 @@ function hasMobileClosingFenceAhead(text: string, from: number, fenceChar: strin
  * unclosed `<think>`) in strictly O(n) time while ignoring Markdown fenced code blocks and inline
  * code spans both outside and inside reasoning blocks.
  */
-export function splitMobileInlineThinking(
+interface MobileInlineThinkingSplitInternal extends MobileInlineThinkingSplit {
+  unclosedThinking: boolean;
+}
+
+function splitMobileInlineThinkingInternal(
   text: string,
   opts?: { partial?: boolean },
-): MobileInlineThinkingSplit {
+): MobileInlineThinkingSplitInternal {
   if (!text || !text.includes("<")) {
-    return { thoughts: [], answer: text };
+    return { thoughts: [], answer: text, unclosedThinking: false };
   }
   const lower = text.toLowerCase();
   if (!lower.includes("<think") && !lower.includes("</think")) {
-    return { thoughts: [], answer: text };
+    return { thoughts: [], answer: text, unclosedThinking: false };
   }
 
   const len = text.length;
@@ -489,24 +494,36 @@ export function splitMobileInlineThinking(
     i += 1;
   }
 
+  let unclosedThinking = false;
   if (activeDepth > 0) {
     if (!hasVisibleAnswerBefore || opts?.partial) {
       if (thinkTagPos > answerSegStart) {
         answerParts.push(text.slice(answerSegStart, thinkTagPos));
       }
       const inner = text.slice(thinkStart).trim();
-      if (inner) thoughts.push(inner);
+      if (inner) {
+        thoughts.push(inner);
+        unclosedThinking = true;
+      }
       answerSegStart = len;
     }
   }
 
   if (thoughts.length === 0 && answerParts.length === 0 && answerSegStart === 0) {
-    return { thoughts: [], answer: text };
+    return { thoughts: [], answer: text, unclosedThinking: false };
   }
   if (answerSegStart < len) {
     answerParts.push(text.slice(answerSegStart));
   }
   const answer = answerParts.join("").replace(/^\s+/, "").trimEnd();
+  return { thoughts, answer, unclosedThinking };
+}
+
+export function splitMobileInlineThinking(
+  text: string,
+  opts?: { partial?: boolean },
+): MobileInlineThinkingSplit {
+  const { thoughts, answer } = splitMobileInlineThinkingInternal(text, opts);
   return { thoughts, answer };
 }
 
@@ -525,6 +542,19 @@ export function foldEventsWithStats(
   let fallbackSteps = 0;
   const defaultOpen = mode === "expanded";
   let pendingCommandLabel: { name: string; ts: number } | null = null;
+  let activeStreamingRowIdx = -1;
+
+  const clearPriorStreaming = () => {
+    if (activeStreamingRowIdx < 0) return;
+    const prev = rows[activeStreamingRowIdx];
+    if (prev && prev.type === "thinking" && prev.streaming) {
+      delete prev.streaming;
+    } else if (prev && prev.type === "assistant" && (prev.streaming || prev.partial)) {
+      delete prev.streaming;
+      if (prev.partial) prev.partial = false;
+    }
+    activeStreamingRowIdx = -1;
+  };
 
   const pushOpenToolIdx = (callId: string, idx: number) => {
     let q = openToolIdxByCallId.get(callId);
@@ -625,6 +655,7 @@ export function foldEventsWithStats(
             rows.push({ type: "system", id: e.id, text: e.text, summary: systemSummary(e.text), ts: e.ts });
           }
         } else if (e.text.trim() || e.injected?.trim()) {
+          clearPriorStreaming();
           finalizeOpenTools();
           pendingCommandLabel = null;
           rows.push({ type: "user", id: e.id, text: e.text, ts: e.ts, injected: e.injected?.trim() || undefined });
@@ -633,30 +664,51 @@ export function foldEventsWithStats(
       }
       case "assistant_message": {
         if (!e.text.trim()) break;
-        const { thoughts, answer } = splitMobileInlineThinking(e.text, { partial: e.partial });
+        const { thoughts, answer, unclosedThinking } = splitMobileInlineThinkingInternal(e.text, { partial: e.partial });
         if (thoughts.length === 0 && !answer.trim()) break;
+        clearPriorStreaming();
         finalizeOpenTools();
         for (let tIdx = 0; tIdx < thoughts.length; tIdx += 1) {
+          const isStreamingThought = Boolean(e.partial && unclosedThinking && tIdx === thoughts.length - 1);
           rows.push({
             type: "thinking",
             id: `${e.id}:think:${tIdx}`,
             text: thoughts[tIdx]!,
             ...(defaultOpen ? { defaultOpen: true } : {}),
+            ...(isStreamingThought ? { streaming: true } : {}),
           });
+          if (isStreamingThought) activeStreamingRowIdx = rows.length - 1;
         }
         if (answer.trim()) {
           pendingCommandLabel = null;
-          rows.push({ type: "assistant", id: e.id, text: answer, ts: e.ts });
+          rows.push({
+            type: "assistant",
+            id: e.id,
+            text: answer,
+            ts: e.ts,
+            ...(e.partial !== undefined ? { partial: e.partial } : {}),
+            ...(e.partial ? { streaming: true } : {}),
+          });
+          if (e.partial) activeStreamingRowIdx = rows.length - 1;
         }
         break;
       }
       case "reasoning":
         if (e.text.trim()) {
+          clearPriorStreaming();
           finalizeOpenTools();
-          rows.push({ type: "thinking", id: e.id, text: e.text, ...(defaultOpen ? { defaultOpen: true } : {}) });
+          rows.push({
+            type: "thinking",
+            id: e.id,
+            text: e.text,
+            ...(defaultOpen ? { defaultOpen: true } : {}),
+            ...(e.partial ? { streaming: true } : {}),
+          });
+          if (e.partial) activeStreamingRowIdx = rows.length - 1;
         }
         break;
       case "tool_call": {
+        clearPriorStreaming();
         const rowIdx = rows.length;
         pushOpenToolIdx(e.call_id, rowIdx);
         openToolIndices.push(rowIdx);
@@ -665,6 +717,7 @@ export function foldEventsWithStats(
         break;
       }
       case "tool_result": {
+        clearPriorStreaming();
         let matchedIdx = shiftOpenToolIdx(e.call_id);
         let row = matchedIdx == null ? undefined : rows[matchedIdx];
         const matchedOpenById = Boolean(row && row.type === "tool" && !row.result);
@@ -731,6 +784,7 @@ export function foldEventsWithStats(
         break;
       }
       case "turn_end":
+        clearPriorStreaming();
         finalizeOpenTools();
         pendingCommandLabel = null;
         if (rows.length && rows[rows.length - 1]?.type !== "turn_end") {
@@ -743,11 +797,13 @@ export function foldEventsWithStats(
         if (!cleanBody || isDismissedCommandOutput(cleanBody)) break;
         const subLower = e.subtype?.trim().toLowerCase();
         if (subLower === "compact" || subLower === "checkpoint" || subLower === "compact_boundary") {
+          clearPriorStreaming();
           finalizeOpenTools();
           rows.push({ type: "compact_notice", id: e.id, summary: e.summary?.trim() || "上下文已压缩", ts: e.ts });
           break;
         }
         if (e.subtype === "command_output" || e.subtype === "command_error" || parsedOut) {
+          clearPriorStreaming();
           finalizeOpenTools();
           const isError = e.subtype === "command_error" || Boolean(parsedOut?.isError) || isCommandErrorOutput(cleanBody);
           const rawSummary = e.summary?.trim() || "";
@@ -823,9 +879,10 @@ function groupTools(rows: Row[], mode: ChatDisplayMode): Row[] {
       r.type === "tool"
         ? { kind: "tool", item: r }
         : r.type === "thinking"
-          ? { kind: "thinking", id: r.id, text: r.text }
+          ? { kind: "thinking", id: r.id, text: r.text, ...(r.streaming ? { streaming: true } : {}) }
           : { kind: "note", id: r.id, summary: r.summary, text: r.text },
     );
+    const streamingThinking = entries.some((en) => en.kind === "thinking" && en.streaming);
     const latestThought = thoughts.length ? thoughts[thoughts.length - 1] : undefined;
     let groupTs: number | undefined;
     for (let i = pending.length - 1; i >= 0; i -= 1) {
@@ -851,6 +908,7 @@ function groupTools(rows: Row[], mode: ChatDisplayMode): Row[] {
         ...(notes.length ? { notes } : {}),
         entries,
         ...(latestThought ? { latestThought } : {}),
+        ...(streamingThinking ? { streamingThinking: true } : {}),
         ...(mode === "expanded" ? { defaultOpen: true } : {}),
         ...(groupTs !== undefined ? { ts: groupTs } : {}),
       });
@@ -1167,6 +1225,55 @@ export function interleaveMobileRows(args: {
   }
 
   return interleaved.reverse();
+}
+
+/**
+ * Annotates the newest live-turn row in Mobile's inverted FlashList when `working` is true,
+ * scanning past trailing queued outgoing user/pending/command overlay rows so queueing a
+ * follow-up message never kills active streaming on the row beneath it, while preserving exact
+ * `===` references on all historical rows.
+ */
+export function markMobileTailStreaming(invertedRows: Row[], working: boolean): Row[] {
+  if (!working || invertedRows.length === 0) return invertedRows;
+  let targetIdx = -1;
+  for (let i = 0; i < invertedRows.length; i += 1) {
+    const r = invertedRows[i]!;
+    if (
+      r.type === "pending" ||
+      r.type === "terminal_queued" ||
+      r.type === "command_result"
+    ) {
+      continue;
+    }
+    targetIdx = i;
+    break;
+  }
+  if (targetIdx < 0) return invertedRows;
+  const head = invertedRows[targetIdx]!;
+  if (head.type === "thinking") {
+    if (head.streaming) return invertedRows;
+    const next = invertedRows.slice();
+    next[targetIdx] = { ...head, streaming: true };
+    return next;
+  }
+  if (head.type === "assistant") {
+    if (head.partial === false || head.streaming || head.liveTail) return invertedRows;
+    const next = invertedRows.slice();
+    next[targetIdx] = { ...head, liveTail: true };
+    return next;
+  }
+  if (head.type === "tools" && head.entries?.length) {
+    const lastEntry = head.entries[head.entries.length - 1];
+    const hasRunningTool = head.items.some((t) => !t.result && !t.orphaned);
+    if (lastEntry?.kind === "thinking" && !hasRunningTool && (!head.streamingThinking || !lastEntry.streaming)) {
+      const nextEntries = head.entries.slice();
+      nextEntries[nextEntries.length - 1] = { ...lastEntry, streaming: true };
+      const next = invertedRows.slice();
+      next[targetIdx] = { ...head, entries: nextEntries, streamingThinking: true };
+      return next;
+    }
+  }
+  return invertedRows;
 }
 
 /**

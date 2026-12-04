@@ -1,7 +1,7 @@
-import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, Bell, Check, ChevronDown, ChevronRight, Columns2, Copy, Equal, ExternalLink, EyeOff, File, FileText, FolderInput, FolderOpen, FolderTree, GitBranch, Globe, GripHorizontal, HelpCircle, Keyboard, Laptop, Layers, LayoutGrid, Maximize2, MessageSquare, Minimize2, MoreHorizontal, PanelTop, Pencil, Pin, PinOff, Plus, RotateCcw, Rows2, Save, ScreenShare, Search, ShieldAlert, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, X } from "lucide-react";
-import type { Agent, ConvEvent, SubSession } from "@herdr-pocket/protocol";
+import type { Agent, ConvEvent, SpaceInfo, SubSession } from "@herdr-pocket/protocol";
 import { PocketButton, PocketErrorBoundary, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
 import { InstanceRuntimePopover } from "../components/InstanceRuntimePopover";
 import { ChatTimelineRows } from "../components/ChatTimeline";
@@ -67,7 +67,12 @@ import { registerMountedTabsCounter, reportSplitTransitionPerf } from "../lib/pe
 import { resizeSplitPair, type CssRect, type SplitNode, type UnitRect } from "./splitTree";
 import { native } from "../lib/native";
 import { openAgentFileTarget } from "../lib/openFileTarget";
-import { clearOptimisticAgent } from "../lib/optimisticAgents";
+import {
+  clearOptimisticAgent,
+  getOptimisticAgentsVersion,
+  isOptimisticAgentKey,
+  subscribeOptimisticAgents,
+} from "../lib/optimisticAgents";
 import { portalStore } from "../lib/portalClient";
 import { pingRelay, refreshHostSpaces, rpcCall, subscribeStream } from "../lib/relay";
 import { agentSpace, agentTitle, allAgents, createStore, findAgent, liveStore, lookupAgentByKey, settingsStore, spacedTitle } from "../lib/store";
@@ -3031,8 +3036,9 @@ const TabStage = memo(function TabStage({
 
   const handleSashStart = useCallback(() => {
     liveRootRef.current = tabRootNode(tab);
+    applyDirectSplitCss(liveRootRef.current);
     setInteractiveResizeActive(true);
-  }, [tab]);
+  }, [applyDirectSplitCss, tab]);
 
   const handleSashMove = useCallback(
     (branchId: string, index: number, deltaFraction: number) => {
@@ -3069,10 +3075,26 @@ const TabStage = memo(function TabStage({
     const stageEl = stageRef.current;
     if (stageEl) delete stageEl.dataset.splitAnimating;
 
+    const applyRect = (el: HTMLDivElement, css: CssRect) => {
+      el.style.left = css.left;
+      el.style.top = css.top;
+      el.style.width = css.width;
+      el.style.height = css.height;
+    };
+
+    const syncAuthoritativeCss = () => {
+      for (const item of splitLayout.leaves) {
+        const el = slotElsRef.current.get(item.leaf.id);
+        if (!el) continue;
+        applyRect(el, item.css);
+      }
+    };
+
     const reducedMotion =
       typeof window !== "undefined" &&
       Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
     if (!stageEl || !prevUnits || sashDragging || zoomedId || reducedMotion || prevUnits.size === nextUnits.size) {
+      if (!sashDragging) syncAuthoritativeCss();
       return;
     }
 
@@ -3085,17 +3107,13 @@ const TabStage = memo(function TabStage({
       const from = prevUnits.get(item.leaf.id) ?? collapsedEntryUnitRect(item.unit, prevFocusedUnit);
       tracks.push({ el, from, to: item.unit, finalCss: item.css });
     }
-    if (!tracks.length) return;
+    if (!tracks.length) {
+      syncAuthoritativeCss();
+      return;
+    }
 
     beginSplitMotion(SPLIT_MOTION_MS + 25);
     reportSplitTransitionPerf(nextUnits.size > prevUnits.size ? "open" : "close", nextUnits.size);
-
-    const applyRect = (el: HTMLDivElement, css: CssRect) => {
-      el.style.left = css.left;
-      el.style.top = css.top;
-      el.style.width = css.width;
-      el.style.height = css.height;
-    };
 
     stageEl.dataset.splitAnimating = "true";
     // Paint t=0 synchronously before browser composite so there is zero 1-frame snap.
@@ -3127,9 +3145,6 @@ const TabStage = memo(function TabStage({
       if (motionRafRef.current) {
         cancelAnimationFrame(motionRafRef.current);
         motionRafRef.current = 0;
-      }
-      for (const tr of tracks) {
-        applyRect(tr.el, tr.finalCss);
       }
       delete stageEl.dataset.splitAnimating;
     };
@@ -3397,132 +3412,379 @@ export const ShellMain = memo(function ShellMain({
 
 const PANEL_TITLE: Record<PanelId, string> = { files: "文件", git: "Git 管理", assistant: "小羊", subagent: "子 Agent" };
 
+function normalizeWorkspaceCwd(cwd: string | undefined): string {
+  if (!cwd) return "";
+  const trimmed = cwd.trim();
+  if (!trimmed) return "";
+  return trimmed.replace(/[\\/]+$/, "") || "/";
+}
+
+export interface ResolveFilesTargetInput {
+  allAgents: readonly Agent[];
+  devices: Record<string, { online?: boolean } | undefined>;
+  selectedSpace: string | null;
+  tabAgentKey: string | null;
+  /** Optional sibling agent keys from other leaves in the active split tab. */
+  tabSiblingAgentKeys?: readonly string[];
+  lastAgentKey?: string | null;
+  isOptimistic?: (agentKey: string) => boolean;
+}
+
+export interface FilesTargetResult {
+  agent: Agent | undefined;
+  spaceName: string;
+  spaceKey: string | null;
+  fromSelectedSpace: boolean;
+}
+
+/**
+ * Pure resolver for the right-hand Files panel backing Agent.
+ * Never selects an unconfirmed optimistic (or offline / cwd-less) agent while a confirmed
+ * live sibling exists in the same `deviceId:cwd` or same Space.
+ */
+export function resolveFilesTarget({
+  allAgents: all,
+  devices,
+  selectedSpace,
+  tabAgentKey,
+  tabSiblingAgentKeys = [],
+  lastAgentKey = null,
+  isOptimistic = isOptimisticAgentKey,
+}: ResolveFilesTargetInput): FilesTargetResult {
+  const hasCwd = (a: Agent | undefined): a is Agent => Boolean(a && normalizeWorkspaceCwd(a.cwd));
+  const withFolder = [
+    ...all.filter((a) => hasCwd(a) && !a.isShell),
+    ...all.filter((a) => hasCwd(a) && a.isShell),
+  ];
+
+  const isConfirmedLive = (a: Agent): boolean =>
+    !isOptimistic(a.key) && devices[a.deviceId]?.online !== false;
+
+  const pickConfirmedLive = (pool: readonly Agent[]): Agent | undefined =>
+    pool.find((a) => !isOptimistic(a.key) && devices[a.deviceId]?.online === true) ??
+    pool.find((a) => !isOptimistic(a.key) && devices[a.deviceId]?.online !== false);
+
+  const pickBest = (pool: readonly Agent[]): Agent | undefined =>
+    pickConfirmedLive(pool) ??
+    pool.find((a) => devices[a.deviceId]?.online === true) ??
+    pool.find((a) => !isOptimistic(a.key)) ??
+    pool[0];
+
+  const findPreferredKey = (
+    pool: readonly Agent[],
+    keys: readonly (string | null | undefined)[],
+  ): Agent | undefined => {
+    for (const k of keys) {
+      if (!k) continue;
+      const hit = pool.find((a) => a.key === k && isConfirmedLive(a));
+      if (hit) return hit;
+    }
+    return undefined;
+  };
+
+  const tabAgentAll = tabAgentKey ? all.find((a) => a.key === tabAgentKey) : undefined;
+
+  let spaceExists = false;
+  let selDevId = "";
+  let selSpName = "";
+  if (selectedSpace) {
+    const [devId, spName] = selectedSpace.split("\u0000");
+    selDevId = devId ?? "";
+    selSpName = spName ?? "";
+    spaceExists = all.some((a) => a.deviceId === selDevId && (agentSpace(a) ?? "") === selSpName);
+  }
+
+  if (selectedSpace && spaceExists) {
+    const matches = withFolder.filter((a) => a.deviceId === selDevId && (agentSpace(a) ?? "") === selSpName);
+    const tabInSpace = tabAgentKey ? matches.find((a) => a.key === tabAgentKey) : undefined;
+    const tabAllInSpace =
+      tabAgentAll && tabAgentAll.deviceId === selDevId && (agentSpace(tabAgentAll) ?? "") === selSpName
+        ? tabAgentAll
+        : undefined;
+
+    let picked: Agent | undefined;
+    if (tabInSpace && isConfirmedLive(tabInSpace)) {
+      picked = tabInSpace;
+    } else if (tabAllInSpace) {
+      const desiredCwd = normalizeWorkspaceCwd(tabAllInSpace.cwd);
+      const sameSpaceSameCwd = desiredCwd
+        ? matches.filter((a) => normalizeWorkspaceCwd(a.cwd) === desiredCwd)
+        : [];
+      const sameDeviceSameCwd = desiredCwd
+        ? withFolder.filter((a) => a.deviceId === selDevId && normalizeWorkspaceCwd(a.cwd) === desiredCwd)
+        : [];
+      picked =
+        (sameSpaceSameCwd.length
+          ? findPreferredKey(sameSpaceSameCwd, [lastAgentKey, ...tabSiblingAgentKeys]) ??
+            pickConfirmedLive(sameSpaceSameCwd)
+          : undefined) ??
+        findPreferredKey(matches, [lastAgentKey, ...tabSiblingAgentKeys]) ??
+        pickConfirmedLive(matches) ??
+        (sameDeviceSameCwd.length
+          ? findPreferredKey(sameDeviceSameCwd, [lastAgentKey, ...tabSiblingAgentKeys]) ??
+            pickConfirmedLive(sameDeviceSameCwd)
+          : undefined) ??
+        (tabInSpace && (devices[tabInSpace.deviceId]?.online !== false || !isOptimistic(tabInSpace.key))
+          ? tabInSpace
+          : undefined) ??
+        pickBest(matches);
+    } else {
+      picked =
+        findPreferredKey(matches, [lastAgentKey, ...tabSiblingAgentKeys]) ??
+        pickBest(matches);
+    }
+
+    return {
+      agent: picked,
+      spaceName: selSpName || "未分空间",
+      spaceKey: selectedSpace,
+      fromSelectedSpace: true,
+    };
+  }
+
+  const fromTab = tabAgentKey ? withFolder.find((a) => a.key === tabAgentKey) : undefined;
+  let picked: Agent | undefined;
+  if (fromTab && isConfirmedLive(fromTab)) {
+    picked = fromTab;
+  } else if (tabAgentKey) {
+    const desiredDevId = tabAgentAll?.deviceId ?? (tabAgentKey.includes("/") ? tabAgentKey.split("/")[0] : undefined);
+    const desiredCwd = normalizeWorkspaceCwd(tabAgentAll?.cwd);
+    const desiredSp = tabAgentAll ? (agentSpace(tabAgentAll) ?? "") : undefined;
+    const sameDevicePool = desiredDevId ? withFolder.filter((a) => a.deviceId === desiredDevId) : [];
+    const sameDeviceCwd =
+      desiredDevId && desiredCwd
+        ? sameDevicePool.filter((a) => normalizeWorkspaceCwd(a.cwd) === desiredCwd)
+        : [];
+    const sameDeviceSpace =
+      desiredDevId && desiredSp
+        ? sameDevicePool.filter((a) => (agentSpace(a) ?? "") === desiredSp)
+        : [];
+    const fromTabOnline = Boolean(fromTab && devices[fromTab.deviceId]?.online !== false);
+    if (fromTabOnline && fromTab) {
+      // Focused tab is an online agent with valid cwd (e.g. brand-new optimistic terminal on Device B):
+      // prefer a confirmed live sibling in the same deviceId+cwd (or same non-empty space on the same device),
+      // else keep `fromTab` itself — NEVER cross-device hijack to another machine!
+      picked =
+        (sameDeviceCwd.length
+          ? findPreferredKey(sameDeviceCwd, [lastAgentKey, ...tabSiblingAgentKeys]) ??
+            pickConfirmedLive(sameDeviceCwd)
+          : undefined) ??
+        (sameDeviceSpace.length
+          ? findPreferredKey(sameDeviceSpace, [lastAgentKey, ...tabSiblingAgentKeys]) ??
+            pickConfirmedLive(sameDeviceSpace)
+          : undefined) ??
+        fromTab;
+    } else {
+      const tabOnlineNoCwd = Boolean(tabAgentAll && devices[tabAgentAll.deviceId]?.online !== false);
+      picked =
+        (sameDeviceCwd.length
+          ? findPreferredKey(sameDeviceCwd, [lastAgentKey, ...tabSiblingAgentKeys]) ??
+            pickConfirmedLive(sameDeviceCwd)
+          : undefined) ??
+        (sameDeviceSpace.length
+          ? findPreferredKey(sameDeviceSpace, [lastAgentKey, ...tabSiblingAgentKeys]) ??
+            pickConfirmedLive(sameDeviceSpace)
+          : undefined) ??
+        (tabOnlineNoCwd && sameDevicePool.length
+          ? findPreferredKey(sameDevicePool, [lastAgentKey, ...tabSiblingAgentKeys]) ??
+            pickConfirmedLive(sameDevicePool)
+          : undefined) ??
+        findPreferredKey(withFolder, [...tabSiblingAgentKeys, lastAgentKey]) ??
+        pickBest(withFolder);
+    }
+  } else {
+    picked =
+      findPreferredKey(withFolder, [...tabSiblingAgentKeys, lastAgentKey]) ??
+      pickBest(withFolder);
+  }
+
+  return {
+    agent: picked,
+    spaceName: picked ? (agentSpace(picked) || homeFolder(picked.cwd) || "") : "",
+    spaceKey: selectedSpace,
+    fromSelectedSpace: false,
+  };
+}
+
+export interface ResolveGitTargetInput {
+  filesTarget: FilesTargetResult;
+  focusedContent: PaneContent | null;
+  selectedSpace: string | null;
+  spacesMap: Record<string, readonly SpaceInfo[] | undefined>;
+  devices: Record<string, { online?: boolean } | undefined>;
+  isOptimistic?: (agentKey: string) => boolean;
+}
+
+export interface GitTargetResult {
+  deviceId: string | undefined;
+  agent: Agent | undefined;
+  cwd: string | undefined;
+  spaceName: string;
+  spaceKey: string | null;
+}
+
+/**
+ * Pure resolver for the right-hand Git panel target.
+ * Keeps `cwd` immediately usable during split/optimistic creation while avoiding binding
+ * `agent` to an unconfirmed optimistic agent key.
+ */
+export function resolveGitTarget({
+  filesTarget,
+  focusedContent,
+  selectedSpace,
+  spacesMap,
+  devices,
+  isOptimistic = isOptimisticAgentKey,
+}: ResolveGitTargetInput): GitTargetResult {
+  const confirmedAgent =
+    filesTarget.agent && !isOptimistic(filesTarget.agent.key) ? filesTarget.agent : undefined;
+
+  if (focusedContent?.kind === "diff") {
+    return {
+      deviceId: focusedContent.deviceId,
+      agent: confirmedAgent,
+      cwd: focusedContent.cwd,
+      spaceName: focusedContent.cwd.split(/[\\/]/).filter(Boolean).pop() || "",
+      spaceKey: focusedContent.spaceKey ?? selectedSpace,
+    };
+  }
+  if (selectedSpace) {
+    const [devId, spName] = selectedSpace.split("\u0000") as [string, string];
+    const spInfo = (spacesMap[devId] ?? []).find((s) => s.name === spName);
+    if (filesTarget.fromSelectedSpace && filesTarget.agent?.cwd) {
+      return {
+        deviceId: filesTarget.agent.deviceId,
+        agent: confirmedAgent,
+        cwd: filesTarget.agent.cwd,
+        spaceName: spName || filesTarget.spaceName,
+        spaceKey: selectedSpace,
+      };
+    }
+    if (spInfo?.folder) {
+      return {
+        deviceId: devId,
+        agent: undefined,
+        cwd: spInfo.folder,
+        spaceName: spInfo.name,
+        spaceKey: selectedSpace,
+      };
+    }
+  }
+  if (filesTarget.agent?.cwd) {
+    return {
+      deviceId: filesTarget.agent.deviceId,
+      agent: confirmedAgent,
+      cwd: filesTarget.agent.cwd,
+      spaceName: filesTarget.spaceName,
+      spaceKey: selectedSpace,
+    };
+  }
+  for (const [devId, list] of Object.entries(spacesMap)) {
+    if (devices[devId]?.online === false) continue;
+    const hit = list?.find((s) => s.folder);
+    if (hit) {
+      return {
+        deviceId: devId,
+        agent: undefined,
+        cwd: hit.folder,
+        spaceName: hit.name,
+        spaceKey: `${devId}\u0000${hit.name}`,
+      };
+    }
+  }
+  return { deviceId: undefined, agent: undefined, cwd: undefined, spaceName: "", spaceKey: selectedSpace };
+}
+
 /** Resolves the Space and backing Agent for the right-hand Files panel without any Agent dropdown. */
-function useFilesTarget() {
+function useFilesTarget(): FilesTargetResult {
   const tabs = shellStore.use((s) => s.tabs);
   const activeId = shellStore.use((s) => s.active);
   const selectedSpace = shellStore.use((s) => s.selectedSpace);
   const agentsMap = liveStore.use((s) => s.agents);
   const devices = liveStore.use((s) => s.devices);
-  const withFolder = useMemo(
-    () => [...allAgents(agentsMap).filter((a) => a.cwd && !a.isShell), ...allAgents(agentsMap).filter((a) => a.cwd && a.isShell)],
-    [agentsMap],
+  const optimisticVersion = useSyncExternalStore(
+    subscribeOptimisticAgents,
+    getOptimisticAgentsVersion,
+    getOptimisticAgentsVersion,
   );
   const all = useMemo(() => allAgents(agentsMap), [agentsMap]);
   const active = tabs.find((t) => t.id === activeId);
-  const focusedContent = active ? focusedLeafOfTab(active).content : null;
+  const focusedLeaf = active ? focusedLeafOfTab(active) : null;
+  const focusedContent = focusedLeaf?.content ?? null;
   const tabAgentKey =
-    focusedContent?.kind === "agent" || focusedContent?.kind === "file"
+    focusedContent?.kind === "agent" || focusedContent?.kind === "file" || focusedContent?.kind === "portal"
       ? focusedContent.agentKey
       : focusedContent?.kind === "diff"
         ? focusedContent.agentKey ?? null
         : null;
+  const tabSiblingAgentKeys = useMemo(() => {
+    if (!active || !focusedLeaf) return [];
+    const keys: string[] = [];
+    for (const leaf of tabLeaves(active)) {
+      if (leaf.id === focusedLeaf.id) continue;
+      const c = leaf.content;
+      const k =
+        c.kind === "agent" || c.kind === "file" || c.kind === "portal"
+          ? c.agentKey
+          : c.kind === "diff"
+            ? c.agentKey ?? null
+            : null;
+      if (k && !keys.includes(k)) keys.push(k);
+    }
+    return keys;
+  }, [active, focusedLeaf]);
   const lastKeyRef = useRef<string | null>(null);
 
-  const spaceExists = useMemo(() => {
-    if (!selectedSpace) return false;
-    const [devId, spName] = selectedSpace.split("\u0000");
-    return all.some((a) => a.deviceId === devId && (agentSpace(a) ?? "") === (spName ?? ""));
-  }, [all, selectedSpace]);
-
-  const resolved = useMemo(() => {
-    if (selectedSpace && spaceExists) {
-      const [devId, spName] = selectedSpace.split("\u0000") as [string, string];
-      const matches = withFolder.filter((a) => a.deviceId === devId && (agentSpace(a) ?? "") === spName);
-      const picked =
-        (tabAgentKey ? matches.find((a) => a.key === tabAgentKey) : undefined) ??
-        matches.find((a) => devices[a.deviceId]?.online) ??
-        matches[0];
-      return {
-        agent: picked,
-        spaceName: spName || "未分空间",
-        spaceKey: selectedSpace,
-        fromSelectedSpace: true,
-      };
-    }
-    const fromTab = tabAgentKey ? withFolder.find((a) => a.key === tabAgentKey) : undefined;
-    const fromLast = !tabAgentKey && lastKeyRef.current ? withFolder.find((a) => a.key === lastKeyRef.current) : undefined;
-    const picked = fromTab ?? fromLast ?? withFolder[0];
-    return {
-      agent: picked,
-      spaceName: picked ? (agentSpace(picked) || homeFolder(picked.cwd) || "") : "",
-      spaceKey: selectedSpace,
-      fromSelectedSpace: false,
-    };
-  }, [devices, selectedSpace, spaceExists, tabAgentKey, withFolder]);
+  const resolved = useMemo(
+    () => {
+      void optimisticVersion;
+      return resolveFilesTarget({
+        allAgents: all,
+        devices,
+        selectedSpace,
+        tabAgentKey,
+        tabSiblingAgentKeys,
+        lastAgentKey: lastKeyRef.current,
+        isOptimistic: isOptimisticAgentKey,
+      });
+    },
+    [all, devices, optimisticVersion, selectedSpace, tabAgentKey, tabSiblingAgentKeys],
+  );
 
   useEffect(() => {
-    if (resolved.agent) lastKeyRef.current = resolved.agent.key;
+    if (resolved.agent && !isOptimisticAgentKey(resolved.agent.key)) {
+      lastKeyRef.current = resolved.agent.key;
+    }
   }, [resolved.agent]);
 
   return resolved;
 }
 
-function useGitTarget(filesTarget: ReturnType<typeof useFilesTarget>) {
+function useGitTarget(filesTarget: ReturnType<typeof useFilesTarget>): GitTargetResult {
   const tabs = shellStore.use((s) => s.tabs);
   const activeId = shellStore.use((s) => s.active);
   const selectedSpace = shellStore.use((s) => s.selectedSpace);
   const spacesMap = liveStore.use((s) => s.spaces);
   const devices = liveStore.use((s) => s.devices);
+  const optimisticVersion = useSyncExternalStore(
+    subscribeOptimisticAgents,
+    getOptimisticAgentsVersion,
+    getOptimisticAgentsVersion,
+  );
   const active = tabs.find((t) => t.id === activeId);
   const focusedContent = active ? focusedLeafOfTab(active).content : null;
 
   return useMemo(() => {
-    if (focusedContent?.kind === "diff") {
-      return {
-        deviceId: focusedContent.deviceId,
-        agent: filesTarget.agent,
-        cwd: focusedContent.cwd,
-        spaceName: focusedContent.cwd.split(/[\\/]/).filter(Boolean).pop() || "",
-        spaceKey: focusedContent.spaceKey ?? selectedSpace,
-      };
-    }
-    if (selectedSpace) {
-      const [devId, spName] = selectedSpace.split("\u0000") as [string, string];
-      const spInfo = (spacesMap[devId] ?? []).find((s) => s.name === spName);
-      if (filesTarget.fromSelectedSpace && filesTarget.agent?.cwd) {
-        return {
-          deviceId: filesTarget.agent.deviceId,
-          agent: filesTarget.agent,
-          cwd: filesTarget.agent.cwd,
-          spaceName: spName || filesTarget.spaceName,
-          spaceKey: selectedSpace,
-        };
-      }
-      if (spInfo?.folder) {
-        return {
-          deviceId: devId,
-          agent: undefined,
-          cwd: spInfo.folder,
-          spaceName: spInfo.name,
-          spaceKey: selectedSpace,
-        };
-      }
-    }
-    if (filesTarget.agent?.cwd) {
-      return {
-        deviceId: filesTarget.agent.deviceId,
-        agent: filesTarget.agent,
-        cwd: filesTarget.agent.cwd,
-        spaceName: filesTarget.spaceName,
-        spaceKey: selectedSpace,
-      };
-    }
-    for (const [devId, list] of Object.entries(spacesMap)) {
-      if (devices[devId]?.online === false) continue;
-      const hit = list.find((s) => s.folder);
-      if (hit) {
-        return {
-          deviceId: devId,
-          agent: undefined,
-          cwd: hit.folder,
-          spaceName: hit.name,
-          spaceKey: `${devId}\u0000${hit.name}`,
-        };
-      }
-    }
-    return { deviceId: undefined, agent: undefined, cwd: undefined, spaceName: "", spaceKey: selectedSpace };
-  }, [devices, filesTarget, focusedContent, selectedSpace, spacesMap]);
+    void optimisticVersion;
+    return resolveGitTarget({
+      filesTarget,
+      focusedContent,
+      selectedSpace,
+      spacesMap,
+      devices,
+      isOptimistic: isOptimisticAgentKey,
+    });
+  }, [devices, filesTarget, focusedContent, optimisticVersion, selectedSpace, spacesMap]);
 }
 
 function joinAgentAbsPath(cwd: string | undefined, relPath: string): string | undefined {
@@ -3545,10 +3807,11 @@ function FilesPanel({ agent, spaceName, spaceKey, fromSelectedSpace }: ReturnTyp
       </div>
     );
   }
+  const normalizedCwd = normalizeWorkspaceCwd(agent.cwd);
   return (
     <div className="v3-files">
       <FileTree
-        key={`${agent.deviceId}:${agent.cwd}`}
+        key={`${agent.deviceId}:${normalizedCwd}`}
         agent={agent}
         onOpen={(path, name, absPath) =>
           openFileTab(agent.key, path, name, {

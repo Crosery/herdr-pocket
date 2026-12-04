@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
@@ -115,6 +115,11 @@ import { useClientConfig } from "../lib/config";
 import { openAgentFileTarget } from "../lib/openFileTarget";
 import { buildPortalP2pUrl, fetchPortalFileP2p } from "../lib/portalClient";
 import { getDirectEndpoint, getDirectLink, rpcCall, RelayError } from "../lib/relay";
+import {
+  getOptimisticAgentsVersion,
+  isOptimisticAgentKey,
+  subscribeOptimisticAgents,
+} from "../lib/optimisticAgents";
 import { allAgents, createStore, liveStore, spacedTitle } from "../lib/store";
 import {
   captureNativeSpacePreview,
@@ -444,6 +449,352 @@ export function newWebTab(url: string): void {
 // File tree ---------------------------------------------------------------------
 
 type Listing = RpcResult<"files.list">;
+export type FileTreeSlot = Listing | { error: string } | "loading";
+
+export interface FileTreeStateSnapshot {
+  lists: Record<string, FileTreeSlot>;
+  open: Set<string>;
+}
+
+export interface FileTreeLoadOptions {
+  silent?: boolean;
+  retryAttempt?: number;
+}
+
+export interface FileTreeLoadControllerDeps {
+  callFilesList: (
+    deviceId: string,
+    params: { agent: string; path: string; hidden: boolean; all: boolean },
+  ) => Promise<Listing>;
+  isOptimistic?: (agentKey: string) => boolean;
+  onStateChange: (snapshot: FileTreeStateSnapshot) => void;
+  onWarn?: (message: string) => void;
+  scheduleTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  cancelTimer?: (handle: ReturnType<typeof setTimeout>) => void;
+  now?: () => number;
+  retryDelaysMs?: readonly number[];
+  freshSwitchGraceMs?: number;
+}
+
+const FILE_TREE_RETRY_DELAYS_MS = [250, 600] as const;
+const FILE_TREE_FRESH_SWITCH_GRACE_MS = 2_000;
+const AGENT_MISSING_ERR_RE = /找不到这个\s*agent|不在这台电脑上/i;
+const FS_MISSING_ERR_RE =
+  /\bENOENT\b|没有这个文件或目录|没有这个目录|工作目录已经不在了|没有工作目录|no such file or directory/i;
+
+function normalizeFileTreeCwd(cwd: string | undefined): string {
+  if (!cwd) return "";
+  const trimmed = cwd.trim();
+  if (!trimmed) return "";
+  return trimmed.replace(/[\\/]+$/, "") || "/";
+}
+
+function makeFileTreeWorkspaceKey(agent: Pick<Agent, "deviceId" | "cwd">, showHidden: boolean, showIgnored: boolean): string {
+  return `${agent.deviceId}\u0000${normalizeFileTreeCwd(agent.cwd)}\u0000${showHidden ? 1 : 0}\u0000${showIgnored ? 1 : 0}`;
+}
+
+function isLoadedFileTreeListing(slot: FileTreeSlot | undefined): slot is Listing {
+  return Boolean(slot && slot !== "loading" && !("error" in slot));
+}
+
+export interface FileTreeLoadController {
+  getState: () => FileTreeStateSnapshot;
+  getWorkspaceGen: () => number;
+  getPathReqGen: (path: string) => number;
+  getPendingRetryCount: () => number;
+  activate: () => void;
+  deactivate: () => void;
+  syncTarget: (nextAgent: Agent, showHidden: boolean, showIgnored: boolean) => void;
+  load: (path: string, opts?: FileTreeLoadOptions) => Promise<void>;
+  toggleDir: (path: string) => void;
+  pruneDeletedDir: (dirPath: string) => void;
+  refreshAll: () => void;
+}
+
+/**
+ * Stateful request-generation, workspace-keyed reset, and optimistic-race retry controller
+ * powering `FileTree`. Guarantees:
+ *  - Switching `agent.key` inside the same `deviceId:cwd` never wipes `lists` or collapses `open`.
+ *  - Stale / out-of-order responses and errors are fenced by monotonic `workspaceGen` + per-path `pathReqGen`.
+ *  - `not_found` during a live split / optimistic race never replaces an already-loaded listing
+ *    with a red error, and retries unloaded paths with short bounded backoff or instant recovery
+ *    when a confirmed agent arrives.
+ */
+export function createFileTreeLoadController(
+  initialAgent: Agent,
+  initialShowHidden: boolean,
+  initialShowIgnored: boolean,
+  deps: FileTreeLoadControllerDeps,
+): FileTreeLoadController {
+  const isOptimistic = deps.isOptimistic ?? isOptimisticAgentKey;
+  const scheduleTimer = deps.scheduleTimer ?? ((fn, ms) => setTimeout(fn, ms));
+  const cancelTimer = deps.cancelTimer ?? ((handle) => clearTimeout(handle));
+  const now = deps.now ?? (() => Date.now());
+  const retryDelaysMs = deps.retryDelaysMs ?? FILE_TREE_RETRY_DELAYS_MS;
+  const freshSwitchGraceMs = deps.freshSwitchGraceMs ?? FILE_TREE_FRESH_SWITCH_GRACE_MS;
+
+  let agent = initialAgent;
+  let showHidden = initialShowHidden;
+  let showIgnored = initialShowIgnored;
+  let workspaceKey = makeFileTreeWorkspaceKey(initialAgent, initialShowHidden, initialShowIgnored);
+  let workspaceGen = 0;
+  let nextReqSeq = 0;
+  const pathReqGen = new Map<string, number>();
+  const activeReqWsGen = new Map<string, number>();
+  const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  let agentSwitchedAt = now();
+  let wasAgentOptimistic = isOptimistic(initialAgent.key);
+  let started = false;
+  let disposed = false;
+
+  let lists: Record<string, FileTreeSlot> = {};
+  let open = new Set<string>([""]);
+
+  const emit = () => {
+    if (disposed) return;
+    deps.onStateChange({ lists, open });
+  };
+
+  const cancelRetry = (path: string) => {
+    const t = retryTimers.get(path);
+    if (t !== undefined) {
+      cancelTimer(t);
+      retryTimers.delete(path);
+    }
+  };
+
+  const cancelAllRetries = () => {
+    for (const t of retryTimers.values()) cancelTimer(t);
+    retryTimers.clear();
+  };
+
+  const load = async (path: string, opts?: FileTreeLoadOptions): Promise<void> => {
+    if (disposed) return;
+    const wsGen = workspaceGen;
+    const reqGen = ++nextReqSeq;
+    pathReqGen.set(path, reqGen);
+    activeReqWsGen.set(path, wsGen);
+    cancelRetry(path);
+
+    const reqAgent = agent;
+    const reqShowHidden = showHidden;
+    const reqShowIgnored = showIgnored;
+    const attempt = opts?.retryAttempt ?? 0;
+    const wasOptimisticAtReq = isOptimistic(reqAgent.key);
+
+    if (!opts?.silent && !isLoadedFileTreeListing(lists[path])) {
+      lists = { ...lists, [path]: "loading" };
+      emit();
+    }
+
+    try {
+      const res = await deps.callFilesList(reqAgent.deviceId, {
+        agent: reqAgent.key,
+        path,
+        hidden: reqShowHidden,
+        all: reqShowIgnored,
+      });
+      if (pathReqGen.get(path) === reqGen) activeReqWsGen.delete(path);
+      if (disposed || workspaceGen !== wsGen || pathReqGen.get(path) !== reqGen) return;
+      lists = { ...lists, [path]: res };
+      emit();
+    } catch (e) {
+      if (pathReqGen.get(path) === reqGen) activeReqWsGen.delete(path);
+      if (disposed || workspaceGen !== wsGen || pathReqGen.get(path) !== reqGen) return;
+      const errCode = (e as RelayError)?.code;
+      const errMsg = (e as Error)?.message ?? "";
+      const isNotFound = errCode === "not_found";
+      const existing = lists[path];
+      const currentAgent = agent;
+      const agentSwitchedDuringFlight = currentAgent.key !== reqAgent.key;
+      const isAgentMissingErr = isNotFound && AGENT_MISSING_ERR_RE.test(errMsg);
+      const isFsMissingErr = isNotFound && FS_MISSING_ERR_RE.test(errMsg);
+      const isAgentOptimistic =
+        wasOptimisticAtReq || isOptimistic(reqAgent.key) || isOptimistic(currentAgent.key);
+      // Only treat `not_found` as a transient split/optimistic agent race when it is NOT a filesystem ENOENT
+      // and either the error explicitly says agent-missing, an optimistic agent is involved, the agent switched
+      // mid-flight, or root `""` failed inside the fresh-switch grace window.
+      const isOptimisticOrSplitRace =
+        isNotFound &&
+        !isFsMissingErr &&
+        (isAgentMissingErr ||
+          isAgentOptimistic ||
+          agentSwitchedDuringFlight ||
+          (path === "" && now() - agentSwitchedAt <= freshSwitchGraceMs));
+
+      if (isLoadedFileTreeListing(existing) && isOptimisticOrSplitRace) {
+        if (agentSwitchedDuringFlight && !isOptimistic(currentAgent.key) && attempt < retryDelaysMs.length) {
+          void load(path, { silent: true, retryAttempt: attempt + 1 });
+        }
+        return;
+      }
+
+      if (!isLoadedFileTreeListing(existing) && isOptimisticOrSplitRace) {
+        if (agentSwitchedDuringFlight && !isOptimistic(currentAgent.key) && attempt < retryDelaysMs.length) {
+          if (lists[path] !== "loading") {
+            lists = { ...lists, [path]: "loading" };
+            emit();
+          }
+          void load(path, { silent: false, retryAttempt: attempt + 1 });
+          return;
+        }
+        if (attempt < retryDelaysMs.length) {
+          if (lists[path] !== "loading") {
+            lists = { ...lists, [path]: "loading" };
+            emit();
+          }
+          const delayMs = retryDelaysMs[attempt]!;
+          const timer = scheduleTimer(() => {
+            retryTimers.delete(path);
+            if (disposed || workspaceGen !== wsGen || pathReqGen.get(path) !== reqGen) return;
+            void load(path, { silent: false, retryAttempt: attempt + 1 });
+          }, delayMs);
+          retryTimers.set(path, timer);
+          return;
+        }
+      }
+
+      lists = { ...lists, [path]: { error: fileError(e) } };
+      emit();
+      deps.onWarn?.(`files.list ${path || "/"} on ${reqAgent.deviceId}: ${errMsg}`);
+    }
+  };
+
+  const recoverUnloadedOpenPaths = () => {
+    for (const p of open) {
+      const slot = lists[p];
+      if (!isLoadedFileTreeListing(slot)) {
+        void load(p, { silent: slot === "loading", retryAttempt: 0 });
+      }
+    }
+  };
+
+  const syncTarget = (nextAgent: Agent, nextShowHidden: boolean, nextShowIgnored: boolean) => {
+    const nextWsKey = makeFileTreeWorkspaceKey(nextAgent, nextShowHidden, nextShowIgnored);
+    const prevAgentKey = agent.key;
+    const prevWasOptimistic = wasAgentOptimistic;
+    const nextIsOptimistic = isOptimistic(nextAgent.key);
+
+    agent = nextAgent;
+    showHidden = nextShowHidden;
+    showIgnored = nextShowIgnored;
+    wasAgentOptimistic = nextIsOptimistic;
+
+    if (!started) {
+      started = true;
+      workspaceKey = nextWsKey;
+      agentSwitchedAt = now();
+      if (!disposed) void load("");
+      return;
+    }
+
+    if (nextWsKey !== workspaceKey) {
+      workspaceKey = nextWsKey;
+      workspaceGen += 1;
+      cancelAllRetries();
+      pathReqGen.clear();
+      activeReqWsGen.clear();
+      agentSwitchedAt = now();
+      lists = {};
+      open = new Set([""]);
+      emit();
+      if (!disposed) void load("");
+      return;
+    }
+
+    const agentKeyChanged = nextAgent.key !== prevAgentKey;
+    const promotedToConfirmed = prevWasOptimistic && !nextIsOptimistic;
+    if (agentKeyChanged) {
+      agentSwitchedAt = now();
+    }
+
+    if (!disposed && (promotedToConfirmed || (agentKeyChanged && !nextIsOptimistic))) {
+      recoverUnloadedOpenPaths();
+    } else if (!disposed && agentKeyChanged && nextIsOptimistic) {
+      for (const p of open) {
+        const slot = lists[p];
+        if (slot && slot !== "loading" && "error" in slot) {
+          void load(p, { silent: false, retryAttempt: 0 });
+        }
+      }
+    }
+  };
+
+  const activate = () => {
+    disposed = false;
+    if (!started) return;
+    // Recover EVERY open path (root "" AND any expanded subdirs) whose prior in-flight load
+    // was fenced by deactivate()'s workspaceGen bump, preventing permanent "loading" deadlocks.
+    for (const p of open) {
+      const slot = lists[p];
+      if (!isLoadedFileTreeListing(slot) && activeReqWsGen.get(p) !== workspaceGen && !retryTimers.has(p)) {
+        void load(p, { silent: slot === "loading", retryAttempt: 0 });
+      }
+    }
+  };
+
+  const deactivate = () => {
+    disposed = true;
+    workspaceGen += 1;
+    activeReqWsGen.clear();
+    cancelAllRetries();
+  };
+
+  const toggleDir = (dirPath: string) => {
+    const nextOpen = new Set(open);
+    if (nextOpen.has(dirPath)) {
+      nextOpen.delete(dirPath);
+      open = nextOpen;
+      emit();
+      return;
+    }
+    nextOpen.add(dirPath);
+    open = nextOpen;
+    emit();
+    const slot = lists[dirPath];
+    const hasLiveInFlight = activeReqWsGen.get(dirPath) === workspaceGen;
+    if (!isLoadedFileTreeListing(slot) && !hasLiveInFlight && !retryTimers.has(dirPath)) {
+      void load(dirPath);
+    }
+  };
+
+  const pruneDeletedDir = (dirPath: string) => {
+    const prefix = `${dirPath}/`;
+    const nextOpen = new Set<string>();
+    for (const item of open) {
+      if (item !== dirPath && !item.startsWith(prefix)) nextOpen.add(item);
+    }
+    const nextLists: Record<string, FileTreeSlot> = {};
+    for (const [k, v] of Object.entries(lists)) {
+      if (k !== dirPath && !k.startsWith(prefix)) nextLists[k] = v;
+      else cancelRetry(k);
+    }
+    open = nextOpen;
+    lists = nextLists;
+    emit();
+  };
+
+  const refreshAll = () => {
+    void load("", { silent: isLoadedFileTreeListing(lists[""]) });
+    for (const p of open) {
+      if (p) void load(p, { silent: isLoadedFileTreeListing(lists[p]) });
+    }
+  };
+
+  return {
+    getState: () => ({ lists, open }),
+    getWorkspaceGen: () => workspaceGen,
+    getPathReqGen: (path) => pathReqGen.get(path) ?? 0,
+    getPendingRetryCount: () => retryTimers.size,
+    activate,
+    deactivate,
+    syncTarget,
+    load,
+    toggleDir,
+    pruneDeletedDir,
+    refreshAll,
+  };
+}
 
 export function FileTree({
   agent,
@@ -461,11 +812,44 @@ export function FileTree({
   const localHostId = useLocalHostDeviceId();
   const platform = detectPlatform();
   const revealLabel = revealInFolderLabel(platform);
-  const [lists, setLists] = useState<Record<string, Listing | { error: string } | "loading">>({});
-  const [open, setOpen] = useState<Set<string>>(new Set([""]));
+  const optimisticVersion = useSyncExternalStore(
+    subscribeOptimisticAgents,
+    getOptimisticAgentsVersion,
+    getOptimisticAgentsVersion,
+  );
+  const agentRef = useRef(agent);
+  agentRef.current = agent;
+  const [lists, setLists] = useState<Record<string, FileTreeSlot>>({});
+  const [open, setOpen] = useState<Set<string>>(() => new Set([""]));
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; path: string; name: string; absPath?: string; isDir: boolean } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ path: string; name: string; isDir: boolean } | null>(null);
   const [deleting, setDeleting] = useState(false);
+
+  const controllerRef = useRef<FileTreeLoadController | null>(null);
+  if (!controllerRef.current) {
+    controllerRef.current = createFileTreeLoadController(agent, files.showHidden, files.showIgnored, {
+      callFilesList: (deviceId, params) => rpcCall(deviceId, "files.list", params),
+      isOptimistic: isOptimisticAgentKey,
+      onStateChange: (snapshot) => {
+        setLists(snapshot.lists);
+        setOpen(snapshot.open);
+      },
+      onWarn: (msg) => logger.warn("files", msg),
+    });
+  }
+
+  useEffect(() => {
+    const ctrl = controllerRef.current!;
+    ctrl.activate();
+    return () => {
+      ctrl.deactivate();
+    };
+  }, []);
+
+  useEffect(() => {
+    void optimisticVersion;
+    controllerRef.current!.syncTarget(agent, files.showHidden, files.showIgnored);
+  }, [agent, files.showHidden, files.showIgnored, optimisticVersion]);
 
   useEffect(() => {
     if (!ctxMenu) return;
@@ -485,49 +869,24 @@ export function FileTree({
     };
   }, [ctxMenu]);
 
-  const load = useCallback(
-    async (path: string, opts?: { silent?: boolean }) => {
-      if (!opts?.silent) {
-        setLists((p) => ({ ...p, [path]: "loading" }));
-      }
-      try {
-        const res = await rpcCall(agent.deviceId, "files.list", { agent: agent.key, path, hidden: files.showHidden, all: files.showIgnored });
-        setLists((p) => ({ ...p, [path]: res }));
-      } catch (e) {
-        setLists((p) => ({ ...p, [path]: { error: fileError(e) } }));
-        logger.warn("files", `files.list ${path || "/"} on ${agent.deviceId}: ${(e as Error).message}`);
-      }
-    },
-    [agent.deviceId, agent.key, files.showHidden, files.showIgnored],
-  );
+  const load = useCallback(async (path: string, opts?: FileTreeLoadOptions) => {
+    await controllerRef.current!.load(path, opts);
+  }, []);
 
   const confirmDelete = useCallback(async () => {
     if (!deleteTarget || deleting) return;
     const target = deleteTarget;
+    const curAgent = agentRef.current;
     setDeleting(true);
     try {
-      await rpcCall(agent.deviceId, "files.delete", {
-        agent: agent.key,
+      await rpcCall(curAgent.deviceId, "files.delete", {
+        agent: curAgent.key,
         path: target.path,
         recursive: target.isDir,
       });
       setDeleteTarget(null);
       if (target.isDir) {
-        const prefix = `${target.path}/`;
-        setOpen((prev) => {
-          const next = new Set<string>();
-          for (const item of prev) {
-            if (item !== target.path && !item.startsWith(prefix)) next.add(item);
-          }
-          return next;
-        });
-        setLists((prev) => {
-          const next: Record<string, Listing | { error: string } | "loading"> = {};
-          for (const [k, v] of Object.entries(prev)) {
-            if (k !== target.path && !k.startsWith(prefix)) next[k] = v;
-          }
-          return next;
-        });
+        controllerRef.current!.pruneDeletedDir(target.path);
       }
       const parentDir = parentDirOfPath(target.path);
       await load(parentDir, { silent: true });
@@ -539,8 +898,8 @@ export function FileTree({
         .tabs.filter(
           (t) =>
             t.kind === "file" &&
-            t.agent === agent.key &&
-            matchesDeletedFilePath(t.path, target.path, target.isDir, agent.cwd),
+            t.agent === curAgent.key &&
+            matchesDeletedFilePath(t.path, target.path, target.isDir, curAgent.cwd),
         )
         .map((t) => t.id);
       if (staleWbIds.length > 0) closeTabs(staleWbIds);
@@ -555,13 +914,7 @@ export function FileTree({
     } finally {
       setDeleting(false);
     }
-  }, [agent.cwd, agent.deviceId, agent.key, deleteTarget, deleting, load, onDeleted, toast]);
-
-  useEffect(() => {
-    setLists({});
-    setOpen(new Set([""]));
-    void load("");
-  }, [load]);
+  }, [deleteTarget, deleting, load, onDeleted, toast]);
 
   const root = lists[""];
   const rootPath = root && root !== "loading" && !("error" in root) ? root.root : agent.cwd;
@@ -570,15 +923,7 @@ export function FileTree({
     if (e.private) return toast("这个文件可能含有密钥（如 .env、私钥），为了安全不能查看", true);
     if (e.kind === "link") return toast("这是指向文件夹外的链接，不会跟过去", true);
     if (e.kind === "dir") {
-      setOpen((p) => {
-        const n = new Set(p);
-        if (n.has(e.path)) n.delete(e.path);
-        else {
-          n.add(e.path);
-          if (!lists[e.path]) void load(e.path);
-        }
-        return n;
-      });
+      controllerRef.current!.toggleDir(e.path);
     } else {
       const absPath = rootPath ? `${rootPath.replace(/[\\/]+$/, "")}/${e.path}` : undefined;
       onOpen(e.path, e.name, absPath);
@@ -673,11 +1018,8 @@ export function FileTree({
   };
 
   const refreshAll = useCallback(() => {
-    void load("");
-    for (const p of open) {
-      if (p) void load(p);
-    }
-  }, [load, open]);
+    controllerRef.current!.refreshAll();
+  }, []);
 
   return (
     <div className="tree">

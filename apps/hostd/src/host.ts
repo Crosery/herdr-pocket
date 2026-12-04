@@ -398,6 +398,8 @@ export class Host {
   private coUpgradedVersions = new Set<string>();
   /** Serializes managed co-upgrade runs so strictly newer releases execute cleanly after prior ones. */
   private coUpgradeChain: Promise<void> = Promise.resolve();
+  /** Single-flight hc terminal refresh used when `files.list` races a freshly split local terminal. */
+  private filesListHcRefreshInFlight: Promise<void> | null = null;
 
   constructor(opts: HostOptions) {
     this.opts = opts;
@@ -2540,6 +2542,31 @@ export class Host {
   }
 
   /**
+   * Single-flight `hc.list()` + `collect()` refresh so a `files.list` arriving milliseconds
+   * after a split pane creates a new local `hc` terminal resolves it cleanly instead of flashing `not_found`.
+   */
+  private refreshHcAgentsOnce(): Promise<void> {
+    if (this.stopped || !this.sources.includes("hc")) return Promise.resolve();
+    if (this.filesListHcRefreshInFlight) return this.filesListHcRefreshInFlight;
+    let pass: Promise<void> | null = null;
+    pass = (async () => {
+      try {
+        await this.hc.list();
+        this.agents = this.collect();
+        this.publish();
+      } catch {
+        // Ignore transient hc.list errors; the caller's retry resolve() surfaces not_found cleanly.
+      } finally {
+        if (this.filesListHcRefreshInFlight === pass) {
+          this.filesListHcRefreshInFlight = null;
+        }
+      }
+    })();
+    this.filesListHcRefreshInFlight = pass;
+    return pass;
+  }
+
+  /**
    * Session to read for an agent: its own, or `sub` when that subagent session
    * really descends from it, so a viewer cannot read arbitrary sessions.
    */
@@ -3413,7 +3440,31 @@ export class Host {
       files: true,
     }),
     "files.list": async (p) => {
-      const a = this.resolve(p.agent);
+      let a: Agent;
+      try {
+        a = this.resolve(p.agent);
+      } catch (e) {
+        const parsed = typeof p.agent === "string" ? parseAgentKey(p.agent) : null;
+        const isLocalHc = Boolean(parsed && parsed.deviceId === this.deviceId && parsed.source === "hc");
+        if (e instanceof RpcFailure && e.code === "not_found" && isLocalHc && this.sources.includes("hc")) {
+          const joinedExisting = this.filesListHcRefreshInFlight !== null;
+          await this.refreshHcAgentsOnce();
+          try {
+            a = this.resolve(p.agent);
+          } catch (retryErr) {
+            // If we coalesced onto an already-in-flight snapshot that predated a back-to-back split,
+            // run one fresh trailing refresh pass before surfacing `not_found`.
+            if (joinedExisting && retryErr instanceof RpcFailure && retryErr.code === "not_found") {
+              await this.refreshHcAgentsOnce();
+              a = this.resolve(p.agent);
+            } else {
+              throw retryErr;
+            }
+          }
+        } else {
+          throw e;
+        }
+      }
       const t0 = Date.now();
       const r = await this.files(() => listFiles(a.cwd, p, { privateDirs: this.privateDirs }));
       this.note("debug", "files", `files.list ${a.localId} "${r.path || "."}" ${r.entries.length}${r.truncated ? "+" : ""} entries ${Date.now() - t0}ms`, { agent: a.key });

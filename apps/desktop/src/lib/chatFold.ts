@@ -44,7 +44,7 @@ export interface ToolSeriesChip {
 }
 
 export type TurnEntry =
-  | { kind: "thinking"; id: string; text: string; ts: number }
+  | { kind: "thinking"; id: string; text: string; ts: number; streaming?: boolean }
   | { kind: "tool"; id: string; step: ToolStep; ts: number }
   | { kind: "note"; id: string; summary: string; text: string; ts: number };
 
@@ -62,8 +62,8 @@ export type ChatRow =
       /** The transcript copy as the agent got it, when it differs from `text`: matching optimistic sends needs the paste boundaries. */
       matchText?: string;
     }
-  | { kind: "assistant"; id: string; text: string; ts: number; pos?: string; partial?: boolean; model?: string }
-  | { kind: "thinking"; id: string; text: string; ts: number; pos?: string; defaultOpen?: boolean }
+  | { kind: "assistant"; id: string; text: string; ts: number; pos?: string; partial?: boolean; streaming?: boolean; model?: string }
+  | { kind: "thinking"; id: string; text: string; ts: number; pos?: string; defaultOpen?: boolean; streaming?: boolean }
   | { kind: "system"; id: string; summary: string; text: string; ts: number; pos?: string }
   | {
       kind: "command_result";
@@ -91,6 +91,7 @@ export type ChatRow =
       entries: TurnEntry[];
       latestThought?: string;
       running: boolean;
+      streamingThinking?: boolean;
       failedCount: number;
       headline: string;
       detailLine: string;
@@ -778,14 +779,15 @@ function buildGroupMeta(
   tools: ToolStep[],
   thoughts: string[],
   notes: Array<{ summary: string; text: string }>,
+  streamingThinking = false,
 ): Pick<
   Extract<ChatRow, { kind: "activity_group" }>,
-  "running" | "failedCount" | "headline" | "detailLine" | "activeStep" | "series" | "latestThought"
+  "running" | "streamingThinking" | "failedCount" | "headline" | "detailLine" | "activeStep" | "series" | "latestThought"
 > {
   const runningSteps = tools.filter((t) => t.running);
   const failedCount = tools.filter((t) => t.isError).length;
   const activeStep = runningSteps[runningSteps.length - 1];
-  const running = runningSteps.length > 0;
+  const running = runningSteps.length > 0 || streamingThinking;
   const latestThought = thoughts.length > 0 ? thoughts[thoughts.length - 1] : undefined;
 
   const seriesMap = new Map<string, ToolSeriesChip>();
@@ -803,9 +805,11 @@ function buildGroupMeta(
 
   const catSummary = summarizeCategoryCounts(tools);
   let headline: string;
-  if (running) {
+  if (runningSteps.length > 0) {
     const verb = activeStep ? VERB_BY_CATEGORY[activeStep.category] : "执行";
     headline = tools.length > 1 ? `正在${verb} · 已调用 ${tools.length} 个工具` : `正在${verb}`;
+  } else if (streamingThinking) {
+    headline = tools.length > 0 ? `思考中… · 已调用 ${tools.length} 个工具` : "思考中…";
   } else if (tools.length > 0) {
     headline = `已调用 ${tools.length} 个工具`;
   } else if (thoughts.length > 0 && notes.length === 0) {
@@ -819,6 +823,8 @@ function buildGroupMeta(
   let detailLine = "";
   if (activeStep) {
     detailLine = activeStep.summary ? `${activeStep.name} · ${activeStep.summary}` : activeStep.name;
+  } else if (streamingThinking && latestThought) {
+    detailLine = clipChars(latestThought, 48);
   } else if (failedCount > 0) {
     detailLine = catSummary ? `${catSummary} · ${failedCount} 个失败` : `${failedCount} 个失败`;
   } else if (catSummary) {
@@ -829,7 +835,16 @@ function buildGroupMeta(
     detailLine = notes[notes.length - 1]!.summary;
   }
 
-  return { running, failedCount, headline, detailLine, activeStep, series, ...(latestThought ? { latestThought } : {}) };
+  return {
+    running,
+    ...(streamingThinking ? { streamingThinking: true } : {}),
+    failedCount,
+    headline,
+    detailLine,
+    activeStep,
+    series,
+    ...(latestThought ? { latestThought } : {}),
+  };
 }
 
 const NOISY_SYSTEM_SUBTYPES = new Set(["reminder", "自动插入", "system_message", "developer"]);
@@ -845,7 +860,7 @@ function isHiddenSystemNoise(text: string, subtype?: string): boolean {
 
 type Intermediate =
   | { kind: "tool"; id: string; ts: number; pos?: string; step: ToolStep }
-  | { kind: "thinking"; id: string; text: string; ts: number; pos?: string }
+  | { kind: "thinking"; id: string; text: string; ts: number; pos?: string; streaming?: boolean }
   | { kind: "system"; id: string; summary: string; text: string; ts: number; pos?: string };
 
 /**
@@ -946,16 +961,20 @@ function hasClosingFenceAhead(text: string, from: number, fenceChar: string, fen
  * unclosed `<think>`) in strictly O(n) time while ignoring Markdown fenced code blocks and inline
  * code spans both outside and inside reasoning blocks.
  */
-export function splitInlineThinking(
+interface InlineThinkingSplitInternal extends InlineThinkingSplit {
+  unclosedThinking: boolean;
+}
+
+function splitInlineThinkingInternal(
   text: string,
   opts?: { partial?: boolean },
-): InlineThinkingSplit {
+): InlineThinkingSplitInternal {
   if (!text || !text.includes("<")) {
-    return { thoughts: [], answer: text };
+    return { thoughts: [], answer: text, unclosedThinking: false };
   }
   const lower = text.toLowerCase();
   if (!lower.includes("<think") && !lower.includes("</think")) {
-    return { thoughts: [], answer: text };
+    return { thoughts: [], answer: text, unclosedThinking: false };
   }
 
   const len = text.length;
@@ -1159,24 +1178,36 @@ export function splitInlineThinking(
     i += 1;
   }
 
+  let unclosedThinking = false;
   if (activeDepth > 0) {
     if (!hasVisibleAnswerBefore || opts?.partial) {
       if (thinkTagPos > answerSegStart) {
         answerParts.push(text.slice(answerSegStart, thinkTagPos));
       }
       const inner = text.slice(thinkStart).trim();
-      if (inner) thoughts.push(inner);
+      if (inner) {
+        thoughts.push(inner);
+        unclosedThinking = true;
+      }
       answerSegStart = len;
     }
   }
 
   if (thoughts.length === 0 && answerParts.length === 0 && answerSegStart === 0) {
-    return { thoughts: [], answer: text };
+    return { thoughts: [], answer: text, unclosedThinking: false };
   }
   if (answerSegStart < len) {
     answerParts.push(text.slice(answerSegStart));
   }
   const answer = answerParts.join("").replace(/^\s+/, "").trimEnd();
+  return { thoughts, answer, unclosedThinking };
+}
+
+export function splitInlineThinking(
+  text: string,
+  opts?: { partial?: boolean },
+): InlineThinkingSplit {
+  const { thoughts, answer } = splitInlineThinkingInternal(text, opts);
   return { thoughts, answer };
 }
 
@@ -1289,10 +1320,11 @@ function finalizeRowsPass(rows: ChatRow[]): void {
     if (r.kind === "assistant") {
       sawAssistantAfter = true;
     } else if (r.kind === "activity_group") {
-      const actualRunning = r.tools.some((t) => t.running);
+      const streamingThinking = Boolean(r.streamingThinking);
+      const actualRunning = r.tools.some((t) => t.running) || streamingThinking;
       const actualFailed = r.tools.filter((t) => t.isError).length;
       if (r.running || actualRunning !== r.running || actualFailed !== r.failedCount) {
-        Object.assign(r, buildGroupMeta(r.tools, r.thoughts, r.notes));
+        Object.assign(r, buildGroupMeta(r.tools, r.thoughts, r.notes, streamingThinking));
       }
       r.hasFollowingAssistant = sawAssistantAfter && !r.running;
     }
@@ -1318,6 +1350,39 @@ function foldConvEventsInternal(
   let lastBarrierCallIdCount = 0;
   const seenResultIdsList: string[] = [];
   let lastBarrierResultIdCount = 0;
+  let activeStreamingRowIdx = -1;
+  let pendingHasStreamingThinking = false;
+
+  const clearPriorStreaming = () => {
+    if (pendingHasStreamingThinking) {
+      for (let pIdx = 0; pIdx < pending.length; pIdx += 1) {
+        const pItem = pending[pIdx]!;
+        if (pItem.kind === "thinking" && pItem.streaming) {
+          delete pItem.streaming;
+        }
+      }
+      pendingHasStreamingThinking = false;
+    }
+    if (activeStreamingRowIdx >= 0) {
+      const r = rows[activeStreamingRowIdx];
+      if (r) {
+        if (r.kind === "thinking" && r.streaming) {
+          delete r.streaming;
+        } else if (r.kind === "assistant" && (r.streaming || r.partial)) {
+          delete r.streaming;
+          if (r.partial) r.partial = false;
+        } else if (r.kind === "activity_group" && r.streamingThinking) {
+          delete r.streamingThinking;
+          for (let eIdx = 0; eIdx < r.entries.length; eIdx += 1) {
+            const en = r.entries[eIdx]!;
+            if (en.kind === "thinking" && en.streaming) delete en.streaming;
+          }
+          Object.assign(r, buildGroupMeta(r.tools, r.thoughts, r.notes, false));
+        }
+      }
+      activeStreamingRowIdx = -1;
+    }
+  };
 
   const pushOpenCall = (callId: string, step: ToolStep) => {
     let q = openByCallId.get(callId);
@@ -1362,13 +1427,21 @@ function foldConvEventsInternal(
     const thoughts: string[] = [];
     const notes: Array<{ summary: string; text: string }> = [];
     const entries: TurnEntry[] = [];
+    let streamingThinking = false;
     for (const item of pending) {
       if (item.kind === "tool") {
         tools.push(item.step);
         entries.push({ kind: "tool", id: item.id, step: item.step, ts: item.ts });
       } else if (item.kind === "thinking") {
         thoughts.push(item.text);
-        entries.push({ kind: "thinking", id: item.id, text: item.text, ts: item.ts });
+        if (item.streaming) streamingThinking = true;
+        entries.push({
+          kind: "thinking",
+          id: item.id,
+          text: item.text,
+          ts: item.ts,
+          ...(item.streaming ? { streaming: true } : {}),
+        });
       } else {
         notes.push({ summary: item.summary, text: item.text });
         entries.push({ kind: "note", id: item.id, summary: item.summary, text: item.text, ts: item.ts });
@@ -1381,12 +1454,14 @@ function foldConvEventsInternal(
       const only = pending[0]!;
       if (only.kind === "thinking") {
         rows.push({ ...only, ...(mode === "expanded" ? { defaultOpen: true } : {}) });
+        if (only.streaming) activeStreamingRowIdx = rows.length - 1;
       }
     } else if (tools.length === 0 && thoughts.length === 0 && (notes.length <= 1 || mode === "expanded")) {
       for (const item of pending) rows.push(item);
     } else if (mode === "expanded" && tools.length === 0) {
       for (const item of pending) {
         rows.push(item.kind === "thinking" ? { ...item, defaultOpen: true } : item);
+        if (item.kind === "thinking" && item.streaming) activeStreamingRowIdx = rows.length - 1;
       }
     } else if (tools.length === 1 && thoughts.length === 0 && notes.length === 0) {
       rows.push({ kind: "tool", id: firstId, ts: first.ts, pos: first.pos, step: tools[0]! });
@@ -1402,10 +1477,12 @@ function foldConvEventsInternal(
         notes,
         entries,
         ...(mode === "expanded" ? { defaultOpen: true } : {}),
-        ...buildGroupMeta(tools, thoughts, notes),
+        ...buildGroupMeta(tools, thoughts, notes, streamingThinking),
       });
+      if (streamingThinking) activeStreamingRowIdx = rows.length - 1;
     }
     pending = [];
+    pendingHasStreamingThinking = false;
   };
 
   const lookaheadCommandOutcome = (idx: number): "error" | "dismissed" | "output" | "model_switch" | null => {
@@ -1519,6 +1596,7 @@ function foldConvEventsInternal(
           break;
         }
         if (!e.text.trim() && !e.injected?.trim()) break;
+        clearPriorStreaming();
         finalizeOpenSteps();
         flushPending();
         const unwrapped = unwrapPastedContent(e.text);
@@ -1559,14 +1637,24 @@ function foldConvEventsInternal(
       }
       case "assistant_message": {
         if (!e.text.trim()) break;
-        const { thoughts, answer } = splitInlineThinking(e.text, { partial: e.partial });
+        const { thoughts, answer, unclosedThinking } = splitInlineThinkingInternal(e.text, { partial: e.partial });
         if (thoughts.length === 0 && !answer.trim()) break;
+        clearPriorStreaming();
         finalizeOpenSteps();
         for (let tIdx = 0; tIdx < thoughts.length; tIdx += 1) {
           const thought = thoughts[tIdx]!;
           const tid = `${e.id}:think:${tIdx}`;
+          const isStreamingThought = Boolean(e.partial && unclosedThinking && tIdx === thoughts.length - 1);
           if (mode === "compact") {
-            pending.push({ kind: "thinking", id: tid, text: thought, ts: e.ts, pos: e.pos });
+            pending.push({
+              kind: "thinking",
+              id: tid,
+              text: thought,
+              ts: e.ts,
+              pos: e.pos,
+              ...(isStreamingThought ? { streaming: true } : {}),
+            });
+            if (isStreamingThought) pendingHasStreamingThinking = true;
           } else {
             flushPending();
             rows.push({
@@ -1576,7 +1664,9 @@ function foldConvEventsInternal(
               ts: e.ts,
               pos: e.pos,
               defaultOpen: mode === "expanded",
+              ...(isStreamingThought ? { streaming: true } : {}),
             });
+            if (isStreamingThought) activeStreamingRowIdx = rows.length - 1;
           }
         }
         if (!answer.trim()) break;
@@ -1588,8 +1678,10 @@ function foldConvEventsInternal(
           ts: e.ts,
           pos: e.pos,
           partial: e.partial,
+          ...(e.partial ? { streaming: true } : {}),
           ...(e.model ? { model: e.model } : {}),
         });
+        if (e.partial) activeStreamingRowIdx = rows.length - 1;
         // Only promote a finalized non-tail assistant message as the incremental barrier so streaming
         // updates to `events[events.length - 1]` (or `partial: true`) keep reusing the prior prefix cache.
         if (!e.partial && i < events.length - 1) {
@@ -1603,9 +1695,18 @@ function foldConvEventsInternal(
       case "reasoning": {
         if (!e.text.trim()) break;
         const text = e.text.trim();
+        clearPriorStreaming();
         finalizeOpenSteps();
         if (mode === "compact") {
-          pending.push({ kind: "thinking", id: e.id, text, ts: e.ts, pos: e.pos });
+          pending.push({
+            kind: "thinking",
+            id: e.id,
+            text,
+            ts: e.ts,
+            pos: e.pos,
+            ...(e.partial ? { streaming: true } : {}),
+          });
+          if (e.partial) pendingHasStreamingThinking = true;
         } else {
           flushPending();
           rows.push({
@@ -1615,7 +1716,9 @@ function foldConvEventsInternal(
             ts: e.ts,
             pos: e.pos,
             defaultOpen: mode === "expanded",
+            ...(e.partial ? { streaming: true } : {}),
           });
+          if (e.partial) activeStreamingRowIdx = rows.length - 1;
         }
         break;
       }
@@ -1626,6 +1729,7 @@ function foldConvEventsInternal(
         if (!cleanBody || isDismissedCommandOutput(cleanBody)) break;
         const subLower = e.subtype?.trim().toLowerCase();
         if (subLower === "session_reset" || subLower === "session_cleared") {
+          clearPriorStreaming();
           finalizeOpenSteps();
           flushPending();
           rows.push({
@@ -1639,6 +1743,7 @@ function foldConvEventsInternal(
           break;
         }
         if (subLower === "compact" || subLower === "checkpoint" || subLower === "compact_boundary") {
+          clearPriorStreaming();
           finalizeOpenSteps();
           flushPending();
           rows.push({
@@ -1652,6 +1757,7 @@ function foldConvEventsInternal(
           break;
         }
         if (e.subtype === "command_output" || e.subtype === "command_error" || parsedOut) {
+          clearPriorStreaming();
           finalizeOpenSteps();
           flushPending();
           const isError = e.subtype === "command_error" || Boolean(parsedOut?.isError) || isCommandErrorOutput(cleanBody);
@@ -1683,6 +1789,7 @@ function foldConvEventsInternal(
         break;
       }
       case "tool_call": {
+        clearPriorStreaming();
         if (sawResultSinceLastCall) {
           // Earlier tool batch already returned results and the model has moved on to a new tool call;
           // finalize any unreturned orphan calls from that earlier batch while keeping parallel calls in the new batch intact.
@@ -1707,6 +1814,7 @@ function foldConvEventsInternal(
         break;
       }
       case "tool_result": {
+        clearPriorStreaming();
         if (collectBarrierCallIds) {
           seenCallIdsList.push(e.call_id);
           seenResultIdsList.push(e.id);
@@ -1773,6 +1881,7 @@ function foldConvEventsInternal(
         break;
       }
       case "turn_end": {
+        clearPriorStreaming();
         finalizeOpenSteps();
         flushPending();
         const prevIsNonTurnEnd = rows.length > 0 ? rows[rows.length - 1]?.kind !== "turn_end" : hasPriorNonTurnEndRow;
