@@ -411,7 +411,10 @@ export function buildChromiumLaunchArgs(opts: {
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
     "--disable-renderer-backgrounding",
+    "--disable-ipc-flooding-protection",
+    "--enable-gpu-rasterization",
     "--disable-blink-features=AutomationControlled",
     "--disable-features=PasswordManager,AutofillServerCommunication,Translate",
     "--hide-scrollbars",
@@ -428,6 +431,51 @@ const IDLE_SHUTDOWN_MS = 180_000;
 const MAX_NETWORK_ENTRIES = 300;
 const MAX_BODY_CHARS = 256 * 1024;
 const BINARY_DISCOVERY_TTL_MS = 15_000;
+const BLANK_TRANSITION_MAX_MS = 8_000;
+const BLANK_JPEG_BYTES_PER_PIXEL_THRESHOLD = 0.014;
+
+/**
+ * Pure blank-frame transition gate: detects degenerate pure-white / solid-color JPEG frames
+ * emitted by Chromium during navigation or `target="_blank"` popup startup while a prior frame
+ * is already visible on screen, preventing multi-second white-screen flashes.
+ */
+export function shouldSuppressBlankTransitionFrame(input: {
+  url: string;
+  byteLength: number;
+  width: number;
+  height: number;
+  loading: boolean;
+  hadPriorFrame: boolean;
+  transitionAgeMs: number;
+}): boolean {
+  if (!input.hadPriorFrame) return false;
+  if (!Number.isFinite(input.transitionAgeMs) || input.transitionAgeMs < 0 || input.transitionAgeMs >= BLANK_TRANSITION_MAX_MS) {
+    return false;
+  }
+  const isAboutBlank = !input.url || input.url === "about:blank";
+  if (!input.loading && !isAboutBlank) return false;
+  const pixels = Math.max(1, input.width) * Math.max(1, input.height);
+  if (pixels < 64 * 64) return false;
+  const bpp = input.byteLength / pixels;
+  return bpp < BLANK_JPEG_BYTES_PER_PIXEL_THRESHOLD;
+}
+
+/** Normalizes an optional caller-supplied stage viewport before opening a Chromium/CEF tab. */
+export function normalizeInitialViewport(
+  vp?: { width?: number; height?: number; dpr?: number } | null,
+): { width: number; height: number; dpr: number } | null {
+  if (!vp) return null;
+  if (!Number.isFinite(vp.width) || !Number.isFinite(vp.height)) return null;
+  const w = Math.round(vp.width!);
+  const h = Math.round(vp.height!);
+  if (w < 160 || h < 120) return null;
+  const dpr = Number.isFinite(vp.dpr) && (vp.dpr ?? 0) > 0 ? Math.min(3, Math.max(1, vp.dpr!)) : 1;
+  return {
+    width: Math.min(3840, Math.max(320, w)),
+    height: Math.min(2160, Math.max(240, h)),
+    dpr,
+  };
+}
 
 interface CachedBinaryDiscovery {
   key: string;
@@ -928,6 +976,10 @@ export class CdpSession {
   private pageEvents: CdpPageEvent[] = [];
   private pageEventSeq = 0;
   private eventTaps = new Set<(method: string, params: any) => void>();
+  private isLoading = false;
+  private transitionStartedAt = 0;
+  private priorFramePresent = false;
+  suppressedBlankFrames = 0;
   viewportW = VIEWPORT_W;
   viewportH = VIEWPORT_H;
   url: string;
@@ -936,13 +988,68 @@ export class CdpSession {
   canGoForward = false;
   closed = false;
 
-  constructor(portalId: string, targetId: string, url: string, browserContextId?: string, isSoftwareRenderer = false) {
+  constructor(
+    portalId: string,
+    targetId: string,
+    url: string,
+    browserContextId?: string,
+    isSoftwareRenderer = false,
+    initialViewport?: { width?: number; height?: number; dpr?: number } | null,
+  ) {
     this.portalId = portalId;
     this.targetId = targetId;
     this.url = url;
     this.title = url;
     this.browserContextId = browserContextId;
     this.isSoftwareRenderer = isSoftwareRenderer;
+    const norm = normalizeInitialViewport(initialViewport);
+    if (norm) {
+      this.viewportW = norm.width;
+      this.viewportH = norm.height;
+      this.viewportDpr = norm.dpr;
+      this.screencastMaxW = Math.min(3840, Math.max(640, norm.width));
+      this.hasExplicitViewport = true;
+    }
+  }
+
+  /** Marks the start of a navigation or popup transition so pure-white initial frames do not blank the stage. */
+  markTransitionStart(hadPriorFrame = false): void {
+    this.isLoading = true;
+    this.transitionStartedAt = Date.now();
+    if (hadPriorFrame || this.latestFrame) {
+      this.priorFramePresent = true;
+    }
+  }
+
+  private dropBlankFrame(byteLength: number, now: number, sessionId: number): boolean {
+    if (
+      this.transitionStartedAt > 0 &&
+      shouldSuppressBlankTransitionFrame({
+        url: this.url,
+        byteLength,
+        width: this.viewportW,
+        height: this.viewportH,
+        loading: this.isLoading,
+        hadPriorFrame: this.priorFramePresent || Boolean(this.latestFrame),
+        transitionAgeMs: now - this.transitionStartedAt,
+      })
+    ) {
+      this.suppressedBlankFrames += 1;
+      void this.cdp("Page.screencastFrameAck", { sessionId }).catch(() => {});
+      return true;
+    }
+    // Keep the blank-frame gate armed while navigation is still loading (or on about:blank) so a
+    // pre-commit painted frame of the previous page cannot disarm suppression before the new
+    // document commits its initial white frame. Still disarm once loading finishes or the safety
+    // valve expires.
+    const transitionTimedOut =
+      this.transitionStartedAt > 0 && now - this.transitionStartedAt >= BLANK_TRANSITION_MAX_MS;
+    const isAboutBlank = !this.url || this.url === "about:blank";
+    if ((!this.isLoading && !isAboutBlank) || transitionTimedOut) {
+      this.transitionStartedAt = 0;
+    }
+    this.priorFramePresent = true;
+    return false;
   }
 
   onFrame(cb: (frame: PortalFramePayload) => void): () => void {
@@ -992,7 +1099,7 @@ export class CdpSession {
     const safeVpW = Number.isFinite(this.viewportW) && this.viewportW > 0 ? this.viewportW : VIEWPORT_W;
     const safeVpH = Number.isFinite(this.viewportH) && this.viewportH > 0 ? this.viewportH : VIEWPORT_H;
     const safeQuality = Number.isFinite(this.screencastQuality) ? Math.min(90, Math.max(40, Math.round(this.screencastQuality))) : 68;
-    const targetW = Math.min(2560, Math.max(320, Math.round(safeMaxW)));
+    const targetW = Math.min(3840, Math.max(320, Math.round(safeMaxW)));
     const targetH = Math.max(240, Math.round((targetW * safeVpH) / Math.max(1, safeVpW)));
     await this.cdp("Page.startScreencast", {
       format: "jpeg",
@@ -1282,12 +1389,33 @@ export class CdpSession {
       skipInitialNavigate?: boolean;
       skipDeviceMetricsOverride?: boolean;
       fastOpen?: boolean;
+      initialViewport?: { width?: number; height?: number; dpr?: number } | null;
+      viewport?: { width?: number; height?: number; dpr?: number } | null;
+      viewportW?: number;
+      viewportH?: number;
+      dpr?: number;
       precomputedUa?: { cleanUa: string; userAgentMetadata: ChromiumClientHintsMetadata } | null;
       onResolvedUa?: (ua: { cleanUa: string; userAgentMetadata: ChromiumClientHintsMetadata }) => void;
       externalResize?: (width: number, height: number, dpr: number) => Promise<void>;
       windowBoundsResize?: (width: number, height: number) => Promise<void>;
     },
   ): Promise<void> {
+    const requestedVp =
+      opts?.initialViewport ??
+      opts?.viewport ??
+      (typeof opts?.viewportW === "number" && typeof opts?.viewportH === "number"
+        ? { width: opts.viewportW, height: opts.viewportH, dpr: opts.dpr }
+        : null);
+    if (requestedVp) {
+      const vp = normalizeInitialViewport(requestedVp);
+      if (vp) {
+        this.viewportW = vp.width;
+        this.viewportH = vp.height;
+        this.viewportDpr = vp.dpr;
+        this.screencastMaxW = Math.min(3840, Math.max(640, vp.width));
+        this.hasExplicitViewport = true;
+      }
+    }
     this.managedExternally = Boolean(opts?.skipDeviceMetricsOverride);
     this.externalResizeHandler = opts?.externalResize ?? null;
     this.windowBoundsHandler = opts?.windowBoundsResize ?? null;
@@ -1344,6 +1472,8 @@ export class CdpSession {
             this.viewportH = fh;
           }
         }
+        const now = Date.now();
+        if (this.dropBlankFrame(rawBytes.byteLength, now, sessionId)) return;
         this.emitFrame({
           portalId: this.portalId,
           seq: ++this.seq,
@@ -1361,21 +1491,30 @@ export class CdpSession {
             ? {
                 cursorX: Math.min(1, Math.max(0, this.cursorOverlay.x / Math.max(1, this.viewportW))),
                 cursorY: Math.min(1, Math.max(0, this.cursorOverlay.y / Math.max(1, this.viewportH))),
-                cursorVisible: Date.now() - this.cursorOverlay.at < 5000,
+                cursorVisible: now - this.cursorOverlay.at < 5000,
               }
             : {}),
-          at: Date.now(),
+          at: now,
         });
         // ACK after handing frame to downstream listeners so Chromium paces to our actual consumer.
         void this.cdp("Page.screencastFrameAck", { sessionId }).catch(() => {});
         this.scheduleIdleSharpFrame();
+      } else if (msg.method === "Page.frameStartedLoading") {
+        this.isLoading = true;
+        if (this.latestFrame || this.priorFramePresent) {
+          this.transitionStartedAt = Date.now();
+        }
       } else if (msg.method === "Page.frameNavigated" && !msg.params?.frame?.parentId) {
         const nextUrl = msg.params?.frame?.url;
         if (typeof nextUrl === "string" && nextUrl && !nextUrl.startsWith("chrome-error://") && nextUrl !== "about:blank") {
           this.url = nextUrl;
         }
+        if (this.latestFrame || this.priorFramePresent) {
+          this.transitionStartedAt = Date.now();
+        }
         void this.refreshNavState();
       } else if (msg.method === "Page.loadEventFired" || msg.method === "Page.frameStoppedLoading") {
+        this.isLoading = false;
         void this.refreshNavState();
         this.signalLoaded();
       } else if (msg.method === "Runtime.executionContextCreated") {
@@ -1592,6 +1731,7 @@ export class CdpSession {
     } else {
       next = `https://${raw}`;
     }
+    this.markTransitionStart(Boolean(this.latestFrame));
     if (opts?.fastOpen) {
       this.url = next;
       void this.cdp("Page.navigate", { url: next }, timeoutMs).catch(() => {});
@@ -1606,7 +1746,12 @@ export class CdpSession {
     return { url: this.url, title: this.title };
   }
 
-  async reload(timeoutMs = 15_000): Promise<{ url: string; title: string }> {
+  async reload(timeoutMs = 15_000, opts?: { fastOpen?: boolean }): Promise<{ url: string; title: string }> {
+    this.markTransitionStart(Boolean(this.latestFrame));
+    if (opts?.fastOpen) {
+      void this.cdp("Page.reload", {}, timeoutMs).catch(() => {});
+      return { url: this.url, title: this.title };
+    }
     const loadWait = this.waitForLoadSignal(Math.min(timeoutMs, 10_000));
     await this.cdp("Page.reload", {}, timeoutMs);
     await loadWait;
@@ -1615,12 +1760,23 @@ export class CdpSession {
     return { url: this.url, title: this.title };
   }
 
-  async goBackOrForward(dir: "back" | "forward", timeoutMs = 10_000): Promise<{ url: string; title: string; moved: boolean }> {
+  async goBackOrForward(
+    dir: "back" | "forward",
+    timeoutMs = 10_000,
+    opts?: { fastOpen?: boolean },
+  ): Promise<{ url: string; title: string; moved: boolean }> {
     const hist = await this.cdp("Page.getNavigationHistory", {});
     const idx = Number(hist?.currentIndex ?? 0);
     const entries = Array.isArray(hist?.entries) ? hist.entries : [];
     const target = entries[dir === "back" ? idx - 1 : idx + 1];
     if (target?.id === undefined) return { url: this.url, title: this.title, moved: false };
+    this.markTransitionStart(Boolean(this.latestFrame));
+    if (opts?.fastOpen) {
+      if (typeof target.url === "string" && target.url) this.url = target.url;
+      if (typeof target.title === "string" && target.title) this.title = target.title;
+      void this.cdp("Page.navigateToHistoryEntry", { entryId: target.id }).catch(() => {});
+      return { url: this.url, title: this.title, moved: true };
+    }
     const loadWait = this.waitForLoadSignal(Math.min(timeoutMs, 6_000));
     await this.cdp("Page.navigateToHistoryEntry", { entryId: target.id });
     await loadWait;
@@ -2057,8 +2213,8 @@ export class CdpSession {
       return;
     }
     const safeDprInput = Number.isFinite(dpr) && dpr > 0 ? dpr : this.viewportDpr || 1;
-    const nextW = Math.min(2560, Math.max(320, Math.round(width)));
-    const nextH = Math.min(1600, Math.max(240, Math.round(height)));
+    const nextW = Math.min(3840, Math.max(320, Math.round(width)));
+    const nextH = Math.min(2160, Math.max(240, Math.round(height)));
     // Keep headless CDP screencast at deviceScaleFactor=1 so Chromium `--headless=new` on macOS
     // Retina does not shrink the page into the top-left 1/4 quadrant of the compositor frame.
     const nextDpr = this.managedExternally
@@ -2077,7 +2233,7 @@ export class CdpSession {
     this.viewportW = nextW;
     this.viewportH = nextH;
     this.viewportDpr = nextDpr;
-    this.screencastMaxW = Math.min(2560, Math.max(640, Math.round(nextW * nextDpr)));
+    this.screencastMaxW = Math.min(3840, Math.max(640, Math.round(nextW * nextDpr)));
     await this.enqueueCapture(async () => {
       if (this.closed || !this.ws) return;
       if (this.managedExternally && this.externalResizeHandler) {
@@ -2109,7 +2265,7 @@ export class CdpSession {
         ? opts.maxWidth
         : this.screencastMaxW;
     const nextQ = Math.min(90, Math.max(40, Math.round(rawQ)));
-    const nextW = Math.min(2560, Math.max(640, Math.round(rawW)));
+    const nextW = Math.min(3840, Math.max(640, Math.round(rawW)));
     if (nextQ === this.screencastQuality && nextW === this.screencastMaxW) return;
     this.screencastQuality = nextQ;
     this.screencastMaxW = nextW;
@@ -2134,6 +2290,29 @@ export class CdpSession {
         );
         if (typeof r?.data === "string" && r.data) {
           const rawBytes = Buffer.from(r.data, "base64");
+          const now = Date.now();
+          if (
+            this.transitionStartedAt > 0 &&
+            shouldSuppressBlankTransitionFrame({
+              url: this.url,
+              byteLength: rawBytes.byteLength,
+              width: this.viewportW,
+              height: this.viewportH,
+              loading: this.isLoading,
+              hadPriorFrame: this.priorFramePresent || Boolean(this.latestFrame),
+              transitionAgeMs: now - this.transitionStartedAt,
+            })
+          ) {
+            this.suppressedBlankFrames += 1;
+            return this.latestFrame;
+          }
+          const transitionTimedOut =
+            this.transitionStartedAt > 0 && now - this.transitionStartedAt >= BLANK_TRANSITION_MAX_MS;
+          const isAboutBlank = !this.url || this.url === "about:blank";
+          if (this.transitionStartedAt > 0 && ((!this.isLoading && !isAboutBlank) || transitionTimedOut)) {
+            this.transitionStartedAt = 0;
+          }
+          this.priorFramePresent = true;
           const frame: PortalFramePayload = {
             portalId: this.portalId,
             seq: ++this.seq,
@@ -2151,10 +2330,10 @@ export class CdpSession {
               ? {
                   cursorX: Math.min(1, Math.max(0, this.cursorOverlay.x / Math.max(1, this.viewportW))),
                   cursorY: Math.min(1, Math.max(0, this.cursorOverlay.y / Math.max(1, this.viewportH))),
-                  cursorVisible: Date.now() - this.cursorOverlay.at < 5000,
+                  cursorVisible: now - this.cursorOverlay.at < 5000,
                 }
               : {}),
-            at: Date.now(),
+            at: now,
           };
           this.emitFrame(frame);
           return frame;
@@ -3047,6 +3226,7 @@ export class CdpBrowserPool {
     url: string,
     ephemeral: boolean,
     ownerSpaceId?: string,
+    initialViewport?: { width?: number; height?: number; dpr?: number } | null,
   ): Promise<{ tabId: string; targetId: string; reused: boolean } | null> {
     if (!this.cefControl) return null;
     const { controlPort, token } = this.cefControl;
@@ -3055,6 +3235,7 @@ export class CdpBrowserPool {
       "Content-Type": "application/json",
     };
     const spaceId = portalId.replace(/^ptl-aib-/, "") || portalId;
+    const normVp = normalizeInitialViewport(initialViewport);
 
     const findMatching = async (): Promise<{ tabId: string; targetId?: string } | null> => {
       try {
@@ -3085,9 +3266,10 @@ export class CdpBrowserPool {
             // The browser space the page belongs to, so the desktop pane of that space finds this tab.
             spaceId: ownerSpaceId || spaceId,
             url: url || "about:blank",
-            width: VIEWPORT_W,
-            height: VIEWPORT_H,
-            dpr: 2,
+            width: normVp?.width ?? VIEWPORT_W,
+            height: normVp?.height ?? VIEWPORT_H,
+            dpr: normVp?.dpr ?? 2,
+            frameRate: 120,
             ephemeral,
           }),
           signal: AbortSignal.timeout(8000),
@@ -3116,10 +3298,19 @@ export class CdpBrowserPool {
   async open(
     portalId: string,
     url: string,
-    opts?: { browserContextId?: string; spaceId?: string; fastOpen?: boolean },
+    opts?: {
+      browserContextId?: string;
+      spaceId?: string;
+      fastOpen?: boolean;
+      viewport?: { width?: number; height?: number; dpr?: number } | null;
+    },
   ): Promise<{ url: string; title: string; targetId: string }> {
+    const initialVp = normalizeInitialViewport(opts?.viewport);
     const existing = this.get(portalId);
     if (existing) {
+      if (initialVp) {
+        await existing.setViewport(initialVp.width, initialVp.height, initialVp.dpr).catch(() => {});
+      }
       await existing.navigateTo(url, 15_000, { fastOpen: opts?.fastOpen });
       return { url: existing.url, title: existing.title, targetId: existing.targetId };
     }
@@ -3152,6 +3343,7 @@ export class CdpBrowserPool {
         url,
         Boolean(opts?.browserContextId),
         opts?.spaceId,
+        initialVp,
       );
       if (shared) {
         this.cefTabByPortal.set(portalId, { tabId: shared.tabId, ownedByHostd: !shared.reused });
@@ -3181,7 +3373,7 @@ export class CdpBrowserPool {
           },
         );
         if (shared.reused && url && url !== "about:blank" && session.url !== url) {
-          await session.navigateTo(url);
+          await session.navigateTo(url, 15_000, { fastOpen: opts?.fastOpen });
         }
         return { url: session.url, title: session.title, targetId: session.targetId };
       }
@@ -3193,6 +3385,10 @@ export class CdpBrowserPool {
       if (standby) {
         this.sessions.set(portalId, standby);
         this.sessionsByTargetId.set(standby.targetId, standby);
+        // Pre-size standby tab to exact stage viewport BEFORE first frame or navigation (zero 1280×820 62% flash!).
+        if (initialVp) {
+          await standby.setViewport(initialVp.width, initialVp.height, initialVp.dpr).catch(() => {});
+        }
         if (url && url !== "about:blank") {
           await standby.navigateTo(url, 15_000, { fastOpen: opts?.fastOpen });
         }
@@ -3203,14 +3399,18 @@ export class CdpBrowserPool {
 
     const created = (await this.browserCdpRaw("Target.createTarget", {
       url: "about:blank",
+      ...(initialVp ? { width: initialVp.width, height: initialVp.height } : {}),
       ...(opts?.browserContextId ? { browserContextId: opts.browserContextId } : {}),
     })) as { targetId?: string };
     const targetId = created?.targetId;
     if (!targetId) throw new Error("无法创建远端浏览器标签页");
 
     const isSoftware = Boolean(this.browserBinPath && /headless[_-]?shell/i.test(this.browserBinPath));
-    const session = new CdpSession(portalId, targetId, url, opts?.browserContextId, isSoftware);
+    const session = new CdpSession(portalId, targetId, url, opts?.browserContextId, isSoftware, initialVp);
     try {
+      if (initialVp) {
+        await this.syncTargetWindowBounds(targetId, initialVp.width, initialVp.height).catch(() => {});
+      }
       await this.connectSessionFast(session, targetId, {
         fastOpen: opts?.fastOpen,
         windowBoundsResize: (w, h) => this.syncTargetWindowBounds(targetId, w, h),

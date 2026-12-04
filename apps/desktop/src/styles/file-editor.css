@@ -1,0 +1,291 @@
+/* File tree context danger items, delete modal, and inline code editor */
+
+.menu-item.danger {
+  color: var(--blush-text);
+}
+
+.menu-item.danger:hover:not(:disabled) {
+  background: var(--blush-soft);
+  color: var(--blush-text);
+}
+
+.file-delete-target {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+  min-width: 0;
+}
+
+.file-delete-target-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--blush-soft);
+  color: var(--blush-text);
+}
+
+.file-delete-target-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.file-delete-target-name {
+  font-size: calc(13.5px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.file-delete-target-path {
+  font-size: calc(12px * var(--ts, 1));
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.file-delete-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--r-xs);
+  border: 1px solid color-mix(in srgb, var(--blush-text) 24%, transparent);
+  background: var(--blush-soft);
+  color: var(--blush-text);
+  font-size: calc(12.5px * var(--ts, 1));
+  line-height: 1.5;
+}
+
+.file-delete-warn > svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.file-modal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+/* Embedded / standalone FileViewer edit header buttons */
+
+.file-head-dirty-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--r-pill);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  border: 1px solid color-mix(in srgb, var(--warn-text) 24%, transparent);
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.file-head-dirty-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warn-text);
+}
+
+.file-head-btn {
+  height: 24px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.file-head-btn:hover:not(:disabled) {
+  background: var(--surface-3);
+  border-color: var(--line-pink);
+}
+
+.file-head-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+.file-head-btn.primary {
+  background: var(--primary);
+  color: var(--on-primary);
+  border-color: transparent;
+}
+
+.file-head-btn.primary:hover:not(:disabled) {
+  background: var(--primary-hover);
+  border-color: transparent;
+}
+
+.file-head-btn.soft {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: color-mix(in srgb, var(--accent-text) 24%, transparent);
+}
+
+.file-head-btn.soft:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface-3));
+  border-color: var(--line-pink);
+}
+
+.file-head-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Inline Code Editor */
+
+.viewer-body.is-editing {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.viewer-editor-shell {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+}
+
+.viewer-editor-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: calc(11.5px * var(--ts, 1));
+  min-width: 0;
+}
+
+.viewer-editor-meta {
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.viewer-editor-hint {
+  margin-left: auto;
+  color: var(--faint);
+  white-space: nowrap;
+}
+
+.viewer-editor-clean-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--r-pill);
+  background: var(--mint-soft);
+  color: var(--mint-text);
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.viewer-editor-wrap {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+  background: var(--surface);
+  position: relative;
+}
+
+.viewer-editor-gutter {
+  flex: none;
+  width: 54px;
+  margin: 0;
+  padding: 12px 10px 28px 8px;
+  overflow: hidden;
+  text-align: right;
+  user-select: none;
+  background: var(--surface-2);
+  color: var(--faint);
+  border-right: 1px solid var(--divider);
+  font-family: var(--font-mono);
+  font-size: calc(12.5px * var(--ts, 1));
+  line-height: 1.6;
+  white-space: pre;
+}
+
+.viewer-editor {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 12px 16px 28px 14px;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: var(--surface);
+  color: var(--ink);
+  caret-color: var(--accent-text);
+  font-family: var(--font-mono);
+  font-size: calc(12.5px * var(--ts, 1));
+  line-height: 1.6;
+  tab-size: 2;
+  white-space: pre;
+  overflow: auto;
+}
+
+.viewer-editor:focus {
+  box-shadow: inset 0 0 0 1px var(--line-pink);
+}
+
+.viewer-editor::selection {
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+
+@container fileviewer (max-width: 480px) {
+  .viewer-editor-hint {
+    display: none;
+  }
+}

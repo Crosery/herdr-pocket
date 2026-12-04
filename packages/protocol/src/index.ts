@@ -1034,6 +1034,26 @@ export interface RpcMethods {
       language?: string;
     };
   };
+  /**
+   * Atomically writes UTF-8 text content to a file inside the agent's working folder.
+   * Refuses paths outside the folder, symlinks escaping the folder, private/credential files,
+   * directories, and payloads over `FILES_LIMITS.writeMax`. When `expectedMtime` is supplied
+   * and `force` is not true, rejects with `conflict` if the file's mtime changed on disk.
+   */
+  "files.write": {
+    params: { agent: string; path: string; content: string; expectedMtime?: number; force?: boolean };
+    result: { path: string; size: number; mtime: number };
+  };
+  /**
+   * Deletes a file, symlink, or directory inside the agent's working folder.
+   * Refuses the workspace root, `.git`, paths outside the folder, and private/credential paths.
+   * Symlinks are unlinked directly without following their target.
+   * Non-empty directories require `recursive: true`.
+   */
+  "files.delete": {
+    params: { agent: string; path: string; recursive?: boolean };
+    result: { path: string; kind: "file" | "dir" };
+  };
   /** List subdirectories inside `path` (default user home) for selecting a working directory when creating an agent. */
   "folders.list": {
     params: { path?: string; hidden?: boolean };
@@ -1231,8 +1251,10 @@ export interface RpcMethods {
       expression?: string;
       /** When true on `op: "eval"`, runs as a non-blocking read-only probe without acquiring `withPageWriteLock`. */
       readOnly?: boolean;
-      /** When true on `op: "open"`, returns as soon as the target is allocated and navigation starts without blocking on full load/screenshot. */
+      /** When true on `open`/`navigate`/`reload`/`back`/`forward`, returns as soon as the action starts without blocking on full page load/screenshot. */
       fastOpen?: boolean;
+      /** Optional exact stage viewport (`width × height × dpr`) applied BEFORE first frame so opening a space never flashes at 1280×820. */
+      viewport?: { width: number; height: number; dpr?: number };
       method?: string;
       headers?: Record<string, string>;
       body?: string;
@@ -2158,7 +2180,7 @@ export const FILES_IGNORED: readonly string[] = [
 ];
 
 /** Sizes in entries and bytes. */
-export const FILES_LIMITS = { list: 500, listMax: 2000, read: 256 * 1024, readMax: 1024 * 1024, image: 64 * 1024 * 1024 } as const;
+export const FILES_LIMITS = { list: 500, listMax: 2000, read: 256 * 1024, readMax: 1024 * 1024, writeMax: 5 * 1024 * 1024, image: 64 * 1024 * 1024 } as const;
 
 export const HARNESS_ICON_MAX = 40;
 
@@ -2790,6 +2812,8 @@ export type SessionStreamEvent =
       sessionKey: string;
       events: ConvEvent[];
       reason?: "clear" | "rewind" | "truncate" | "rotate";
+      more?: boolean;
+      nextBefore?: string | null;
       boundaryTs?: number;
       at?: number;
     }

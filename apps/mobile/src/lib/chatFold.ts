@@ -143,6 +143,373 @@ export interface FoldEventsOptions {
   isAskResult?: typeof isAskQuestionResultOutput;
 }
 
+export interface MobileInlineThinkingSplit {
+  thoughts: string[];
+  answer: string;
+}
+
+/**
+ * Infers a conservative fallback context window limit when upstream reporting leaves
+ * `context_limit` unset/null. Matches explicit model families BEFORE harness defaults
+ * so third-party models running under Claude Code (e.g. `deepseek-chat`, `deepseek-v4.1-flash`)
+ * never get overridden by Claude's 200K fallback.
+ */
+export function inferMobileFallbackContextLimit(model?: string, harness?: string, contextTokens = 0): number {
+  const m = (model ?? "").trim().toLowerCase();
+  const h = (harness ?? "").trim().toLowerCase();
+  if (m.includes("gemini")) {
+    return contextTokens > 1_048_576 ? 2_097_152 : 1_048_576;
+  }
+  if (/deepseek-v4/.test(m)) {
+    return 1_048_576;
+  }
+  if (/\b(?:1m|1000k)\b/.test(m) || /claude[- ]?(?:opus|sonnet)[- ]?(?:4[.-]6|5)/.test(m)) {
+    return 1_000_000;
+  }
+  if (m.includes("claude")) {
+    return contextTokens > 200_000 ? 1_000_000 : 200_000;
+  }
+  if (/(?:gpt-5|gpt-6|codex)/.test(m)) {
+    return contextTokens > 272_000 ? 1_000_000 : 272_000;
+  }
+  if (/minimax-m3/.test(m)) {
+    return 1_000_000;
+  }
+  if (m.includes("minimax")) {
+    return contextTokens > 204_800 ? 1_000_000 : 204_800;
+  }
+  if (m.includes("deepseek")) {
+    return contextTokens > 131_072 ? 1_048_576 : 131_072;
+  }
+  if (m.includes("mimo")) {
+    return contextTokens > 262_144 ? 1_000_000 : 262_144;
+  }
+  if (m.includes("kimi") || m.includes("qwen3")) {
+    return contextTokens > 262_144 ? 1_000_000 : 262_144;
+  }
+  if (m.includes("grok")) {
+    return contextTokens > 256_000 ? 1_000_000 : 256_000;
+  }
+
+  if (h === "antigravity" || h === "gemini" || h === "gemini-cli") {
+    return contextTokens > 1_048_576 ? 2_097_152 : 1_048_576;
+  }
+  if (h === "claude" || h === "claude-code") {
+    return contextTokens > 200_000 ? 1_000_000 : 200_000;
+  }
+  if (h === "codex") {
+    return contextTokens > 272_000 ? 1_000_000 : 272_000;
+  }
+  if (h === "minimax" || h === "mcode" || h === "minimax-code") {
+    return contextTokens > 204_800 ? 1_000_000 : 204_800;
+  }
+  if (h === "dsh") {
+    return contextTokens > 131_072 ? 1_048_576 : 131_072;
+  }
+  if (h === "mimocode" || h === "mimo") {
+    return contextTokens > 262_144 ? 1_000_000 : 262_144;
+  }
+  if (h === "kimi" || h === "kimi-code" || h === "qwen" || h === "qoder") {
+    return contextTokens > 262_144 ? 1_000_000 : 262_144;
+  }
+  if (h === "grok") {
+    return contextTokens > 256_000 ? 1_000_000 : 256_000;
+  }
+  return 0;
+}
+
+interface MobileParsedThinkTag {
+  isClose: boolean;
+  name: "think" | "thinking";
+  end: number;
+}
+
+function matchMobileThinkTag(lower: string, text: string, i: number): MobileParsedThinkTag | null {
+  const len = text.length;
+  let isClose = false;
+  let name: "think" | "thinking" | "" = "";
+  let afterName = -1;
+  if (lower.startsWith("</thinking", i)) {
+    isClose = true;
+    name = "thinking";
+    afterName = i + 10;
+  } else if (lower.startsWith("</think", i)) {
+    isClose = true;
+    name = "think";
+    afterName = i + 7;
+  } else if (lower.startsWith("<thinking", i)) {
+    name = "thinking";
+    afterName = i + 9;
+  } else if (lower.startsWith("<think", i)) {
+    name = "think";
+    afterName = i + 6;
+  }
+  if (!name) return null;
+  let gt = afterName;
+  while (gt < len && (text[gt] === " " || text[gt] === "\t")) gt += 1;
+  if (gt >= len || text[gt] !== ">") return null;
+  return { isClose, name, end: gt + 1 };
+}
+
+function hasMobileClosingFenceAhead(text: string, from: number, fenceChar: string, fenceLen: number): boolean {
+  const len = text.length;
+  let pos = from;
+  while (pos < len) {
+    let j = pos;
+    while (j < len && j - pos < 3 && text[j] === " ") j += 1;
+    let run = 0;
+    while (j + run < len && text[j + run] === fenceChar) run += 1;
+    if (run >= fenceLen) {
+      let tail = j + run;
+      while (tail < len && (text[tail] === " " || text[tail] === "\t")) tail += 1;
+      if (tail >= len || text[tail] === "\n" || text[tail] === "\r") {
+        return true;
+      }
+    }
+    const nl = text.indexOf("\n", pos);
+    if (nl < 0) break;
+    pos = nl + 1;
+  }
+  return false;
+}
+
+/**
+ * Extracts inline `<think>...</think>` / `<thinking>...</thinking>` reasoning blocks (including
+ * DeepSeek R1 prompt-prefilled orphan leading `</think>`, nested `<think>` tags, and streaming
+ * unclosed `<think>`) in strictly O(n) time while ignoring Markdown fenced code blocks and inline
+ * code spans both outside and inside reasoning blocks.
+ */
+export function splitMobileInlineThinking(
+  text: string,
+  opts?: { partial?: boolean },
+): MobileInlineThinkingSplit {
+  if (!text || !text.includes("<")) {
+    return { thoughts: [], answer: text };
+  }
+  const lower = text.toLowerCase();
+  if (!lower.includes("<think") && !lower.includes("</think")) {
+    return { thoughts: [], answer: text };
+  }
+
+  const len = text.length;
+  const thoughts: string[] = [];
+  const answerParts: string[] = [];
+  let answerSegStart = 0;
+  let hasVisibleAnswerBefore = false;
+  let sawAnyOpenThink = false;
+
+  let activeTag: "" | "think" | "thinking" = "";
+  let activeDepth = 0;
+  let thinkTagPos = -1;
+  let thinkStart = -1;
+
+  let i = 0;
+  let atLineStart = true;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let inlineTickLen = 0;
+  let minUnclosedBacktickFence = Infinity;
+  let minUnclosedTildeFence = Infinity;
+
+  const markVisible = (from: number, to: number) => {
+    if (hasVisibleAnswerBefore || to <= from) return;
+    for (let k = from; k < to; k += 1) {
+      const c = text.charCodeAt(k);
+      if (c !== 32 && c !== 9 && c !== 10 && c !== 13) {
+        hasVisibleAnswerBefore = true;
+        return;
+      }
+    }
+  };
+
+  while (i < len) {
+    const ch = text[i]!;
+
+    if (fenceLen > 0) {
+      if (atLineStart) {
+        let j = i;
+        while (j < len && j - i < 3 && text[j] === " ") j += 1;
+        let run = 0;
+        while (j + run < len && text[j + run] === fenceChar) run += 1;
+        if (run >= fenceLen) {
+          let tail = j + run;
+          while (tail < len && (text[tail] === " " || text[tail] === "\t")) tail += 1;
+          if (tail >= len || text[tail] === "\n" || text[tail] === "\r") {
+            fenceChar = "";
+            fenceLen = 0;
+            i = tail < len ? (text[tail] === "\r" && text[tail + 1] === "\n" ? tail + 2 : tail + 1) : len;
+            atLineStart = true;
+            continue;
+          }
+        }
+      }
+      const nl = text.indexOf("\n", i);
+      if (nl < 0) {
+        i = len;
+      } else {
+        i = nl + 1;
+        atLineStart = true;
+      }
+      continue;
+    }
+
+    if (inlineTickLen > 0) {
+      if (ch === "`") {
+        let run = 1;
+        while (i + run < len && text[i + run] === "`") run += 1;
+        if (run === inlineTickLen) {
+          inlineTickLen = 0;
+        }
+        i += run;
+        atLineStart = false;
+        continue;
+      }
+      atLineStart = ch === "\n";
+      i += 1;
+      continue;
+    }
+
+    if (atLineStart) {
+      let j = i;
+      while (j < len && j - i < 3 && text[j] === " ") j += 1;
+      const fc = text[j];
+      if (fc === "`" || fc === "~") {
+        let run = 0;
+        while (j + run < len && text[j + run] === fc) run += 1;
+        if (run >= 3) {
+          const nl = text.indexOf("\n", j + run);
+          const infoEnd = nl < 0 ? len : nl;
+          const backtickInInfo = fc === "`" ? text.indexOf("`", j + run) : -1;
+          const validFence = fc === "~" || backtickInInfo === -1 || backtickInInfo >= infoEnd;
+          if (validFence) {
+            const afterNl = nl < 0 ? len : nl + 1;
+            let enterFence = true;
+            if (activeDepth > 0) {
+              const minUnclosed = fc === "`" ? minUnclosedBacktickFence : minUnclosedTildeFence;
+              if (run >= minUnclosed) {
+                enterFence = false;
+              } else if (!hasMobileClosingFenceAhead(text, afterNl, fc, run)) {
+                enterFence = false;
+                if (fc === "`") minUnclosedBacktickFence = Math.min(minUnclosedBacktickFence, run);
+                else minUnclosedTildeFence = Math.min(minUnclosedTildeFence, run);
+              }
+            }
+            if (enterFence) {
+              fenceChar = fc;
+              fenceLen = run;
+              i = afterNl;
+              atLineStart = true;
+              continue;
+            }
+          }
+        }
+      }
+    }
+
+    if (ch === "`") {
+      let run = 1;
+      while (i + run < len && text[i + run] === "`") run += 1;
+      const paraBreak = text.indexOf("\n\n", i + run);
+      const searchLimit = Math.min(len, paraBreak >= 0 ? paraBreak : len, i + run + 4096);
+      let search = i + run;
+      let matched = false;
+      while (search < searchLimit) {
+        const nextTick = text.indexOf("`", search);
+        if (nextTick < 0 || nextTick >= searchLimit) break;
+        let closeRun = 1;
+        while (nextTick + closeRun < len && text[nextTick + closeRun] === "`") closeRun += 1;
+        if (closeRun === run) {
+          matched = true;
+          break;
+        }
+        search = nextTick + closeRun;
+      }
+      if (matched) {
+        inlineTickLen = run;
+      }
+      i += run;
+      atLineStart = false;
+      continue;
+    }
+
+    if (ch === "<") {
+      const tag = matchMobileThinkTag(lower, text, i);
+      if (tag) {
+        if (activeDepth > 0) {
+          if (!tag.isClose && tag.name === activeTag) {
+            activeDepth += 1;
+            i = tag.end;
+            atLineStart = false;
+            continue;
+          }
+          if (tag.isClose && tag.name === activeTag) {
+            activeDepth -= 1;
+            if (activeDepth === 0) {
+              if (thinkTagPos > answerSegStart) {
+                answerParts.push(text.slice(answerSegStart, thinkTagPos));
+              }
+              const inner = text.slice(thinkStart, i).trim();
+              if (inner) thoughts.push(inner);
+              activeTag = "";
+              thinkTagPos = -1;
+              thinkStart = -1;
+              answerSegStart = tag.end;
+            }
+            i = tag.end;
+            atLineStart = false;
+            continue;
+          }
+        } else if (!tag.isClose) {
+          sawAnyOpenThink = true;
+          markVisible(answerSegStart, i);
+          activeTag = tag.name;
+          activeDepth = 1;
+          thinkTagPos = i;
+          thinkStart = tag.end;
+          i = tag.end;
+          atLineStart = false;
+          continue;
+        } else if (!sawAnyOpenThink && thoughts.length === 0 && answerParts.length === 0) {
+          const inner = text.slice(answerSegStart, i).trim();
+          if (inner) thoughts.push(inner);
+          answerSegStart = tag.end;
+          hasVisibleAnswerBefore = false;
+          i = tag.end;
+          atLineStart = false;
+          continue;
+        }
+      }
+    }
+
+    if (ch === "\n") {
+      atLineStart = true;
+    } else if (ch !== "\r") {
+      atLineStart = false;
+    }
+    i += 1;
+  }
+
+  if (activeDepth > 0) {
+    if (!hasVisibleAnswerBefore || opts?.partial) {
+      if (thinkTagPos > answerSegStart) {
+        answerParts.push(text.slice(answerSegStart, thinkTagPos));
+      }
+      const inner = text.slice(thinkStart).trim();
+      if (inner) thoughts.push(inner);
+      answerSegStart = len;
+    }
+  }
+
+  if (thoughts.length === 0 && answerParts.length === 0 && answerSegStart === 0) {
+    return { thoughts: [], answer: text };
+  }
+  if (answerSegStart < len) {
+    answerParts.push(text.slice(answerSegStart));
+  }
+  const answer = answerParts.join("").replace(/^\s+/, "").trimEnd();
+  return { thoughts, answer };
+}
+
 export function foldEventsWithStats(
   events: readonly ConvEvent[],
   mode: ChatDisplayMode = "standard",
@@ -150,13 +517,41 @@ export function foldEventsWithStats(
 ): FoldEventsStats {
   const matchAskResult = opts?.isAskResult ?? isAskQuestionResultOutput;
   const rows: Row[] = [];
-  const toolIndex = new Map<string, number>();
+  const openToolIdxByCallId = new Map<string, number[]>();
+  const lastCompletedToolIdxByCallId = new Map<string, number>();
   const openToolIndices: number[] = [];
   let openQuestionCount = 0;
   let fallbackScans = 0;
   let fallbackSteps = 0;
   const defaultOpen = mode === "expanded";
   let pendingCommandLabel: { name: string; ts: number } | null = null;
+
+  const pushOpenToolIdx = (callId: string, idx: number) => {
+    let q = openToolIdxByCallId.get(callId);
+    if (!q) {
+      q = [];
+      openToolIdxByCallId.set(callId, q);
+    }
+    q.push(idx);
+  };
+
+  const shiftOpenToolIdx = (callId: string): number | undefined => {
+    const q = openToolIdxByCallId.get(callId);
+    if (!q || q.length === 0) return undefined;
+    const idx = q.length === 1 ? q.pop()! : q.shift()!;
+    if (q.length === 0) openToolIdxByCallId.delete(callId);
+    return idx;
+  };
+
+  const removeOpenToolIdx = (callId: string, rowIdx: number) => {
+    const q = openToolIdxByCallId.get(callId);
+    if (!q) return;
+    const pos = q.indexOf(rowIdx);
+    if (pos >= 0) {
+      q.splice(pos, 1);
+      if (q.length === 0) openToolIdxByCallId.delete(callId);
+    }
+  };
 
   const finalizeOpenTools = () => {
     if (openToolIndices.length === 0) return;
@@ -170,6 +565,7 @@ export function foldEventsWithStats(
       }
     }
     openToolIndices.length = 0;
+    openToolIdxByCallId.clear();
   };
 
   const lookaheadOutcome = (idx: number): "error" | "dismissed" | "output" | "model_switch" | null => {
@@ -235,13 +631,25 @@ export function foldEventsWithStats(
         }
         break;
       }
-      case "assistant_message":
-        if (e.text.trim()) {
-          finalizeOpenTools();
+      case "assistant_message": {
+        if (!e.text.trim()) break;
+        const { thoughts, answer } = splitMobileInlineThinking(e.text, { partial: e.partial });
+        if (thoughts.length === 0 && !answer.trim()) break;
+        finalizeOpenTools();
+        for (let tIdx = 0; tIdx < thoughts.length; tIdx += 1) {
+          rows.push({
+            type: "thinking",
+            id: `${e.id}:think:${tIdx}`,
+            text: thoughts[tIdx]!,
+            ...(defaultOpen ? { defaultOpen: true } : {}),
+          });
+        }
+        if (answer.trim()) {
           pendingCommandLabel = null;
-          rows.push({ type: "assistant", id: e.id, text: e.text, ts: e.ts });
+          rows.push({ type: "assistant", id: e.id, text: answer, ts: e.ts });
         }
         break;
+      }
       case "reasoning":
         if (e.text.trim()) {
           finalizeOpenTools();
@@ -250,38 +658,64 @@ export function foldEventsWithStats(
         break;
       case "tool_call": {
         const rowIdx = rows.length;
-        toolIndex.set(e.call_id, rowIdx);
+        pushOpenToolIdx(e.call_id, rowIdx);
         openToolIndices.push(rowIdx);
         if (isQuestionToolName(e.name)) openQuestionCount += 1;
         rows.push({ type: "tool", id: e.id, call: e });
         break;
       }
       case "tool_result": {
-        const iIdx = toolIndex.get(e.call_id);
-        let row = iIdx == null ? undefined : rows[iIdx];
+        let matchedIdx = shiftOpenToolIdx(e.call_id);
+        let row = matchedIdx == null ? undefined : rows[matchedIdx];
         const matchedOpenById = Boolean(row && row.type === "tool" && !row.result);
         if (!matchedOpenById) {
-          // Only scan backward for drifted ask_question results when unmatched AND an open question call exists (M1: O(N^2) -> O(N)).
-          if (openQuestionCount > 0) {
-            let recovered: Extract<Row, { type: "tool" }> | undefined;
-            fallbackScans += 1;
-            for (let j = rows.length - 1; j >= 0; j -= 1) {
-              fallbackSteps += 1;
-              const candidate = rows[j];
-              if (
-                candidate?.type === "tool" &&
-                !candidate.result &&
-                !candidate.orphaned &&
-                isQuestionToolName(candidate.call.name)
-              ) {
-                const parsedQ = parseAskQuestionInput(candidate.call.input).questions;
-                if (matchAskResult(e.output, parsedQ)) {
-                  recovered = candidate;
-                  break;
-                }
+          // Allow streaming updates to the exact same tool_result event ID without letting a reused
+          // `call_id` (e.g. DeepSeek `call_0` in a later turn) overwrite a historical completed step.
+          const completedIdx = lastCompletedToolIdxByCallId.get(e.call_id);
+          const completedRow = completedIdx == null ? undefined : rows[completedIdx];
+          if (completedRow && completedRow.type === "tool" && completedRow.result?.id === e.id) {
+            matchedIdx = completedIdx;
+            row = completedRow;
+          } else {
+            matchedIdx = undefined;
+            row = undefined;
+          }
+        }
+        // Only scan backward for drifted ask_question results when an open question call exists
+        // and the direct call_id did not match an open question call (M1: O(N^2) -> O(N)).
+        if (openQuestionCount > 0 && (!matchedOpenById || !row || row.type !== "tool" || !isQuestionToolName(row.call.name))) {
+          let recovered: Extract<Row, { type: "tool" }> | undefined;
+          let recoveredIdx: number | undefined;
+          fallbackScans += 1;
+          for (let j = rows.length - 1; j >= 0; j -= 1) {
+            fallbackSteps += 1;
+            const candidate = rows[j];
+            if (
+              candidate?.type === "tool" &&
+              !candidate.result &&
+              !candidate.orphaned &&
+              isQuestionToolName(candidate.call.name)
+            ) {
+              const parsedQ = parseAskQuestionInput(candidate.call.input).questions;
+              if (matchAskResult(e.output, parsedQ)) {
+                recovered = candidate;
+                recoveredIdx = j;
+                break;
               }
             }
-            if (recovered) row = recovered;
+          }
+          if (recovered && recoveredIdx !== undefined) {
+            if (matchedOpenById && matchedIdx !== undefined && matchedIdx !== recoveredIdx) {
+              let q = openToolIdxByCallId.get(e.call_id);
+              if (!q) {
+                q = [];
+                openToolIdxByCallId.set(e.call_id, q);
+              }
+              q.unshift(matchedIdx);
+            }
+            row = recovered;
+            matchedIdx = recoveredIdx;
+            removeOpenToolIdx(recovered.call.call_id, recoveredIdx);
           }
         }
         if (row && row.type === "tool") {
@@ -290,6 +724,9 @@ export function foldEventsWithStats(
           }
           row.result = e;
           row.orphaned = false;
+          if (matchedIdx !== undefined) {
+            lastCompletedToolIdxByCallId.set(e.call_id, matchedIdx);
+          }
         }
         break;
       }

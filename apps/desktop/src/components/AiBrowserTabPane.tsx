@@ -102,10 +102,13 @@ import {
 } from "../lib/browserEngineAdapter";
 import {
   formatScenarioReproReport,
+  trackBrowserActBreakdown,
   trackBrowserCursorState,
+  trackBrowserEngineSelection,
   trackBrowserStageGeometry,
   trackBrowserToolAction,
 } from "../lib/browserDiagTelemetry";
+import { useDisplayRefreshRate } from "../lib/displayRefreshRate";
 import { registerNativeBrowserSurface } from "../lib/aiBrowserPip";
 import {
   readPortalAiBrowserPages,
@@ -609,6 +612,8 @@ export function AiBrowserTabPane({
   // Standalone CEF 158 native engine state (Desktop local host only)
   const [cefStatus, setCefStatus] = useState<CefRuntimeInstallStatus | null>(null);
   const [cefTab, setCefTab] = useState<CefTabSummary | null>(null);
+  const displayHz = useDisplayRefreshRate();
+  const lastEngineSelectDiagRef = useRef("");
   const [cefSurfaceAttached, setCefSurfaceAttached] = useState(false);
   const [cefInstalling, setCefInstalling] = useState(false);
   const [cefBackdropSrc, setCefBackdropSrc] = useState<string | null>(null);
@@ -652,7 +657,10 @@ export function AiBrowserTabPane({
     const boot = async () => {
       let st = await native.cefEngineStatus().catch(() => null);
       if (!alive || !st) return;
-      if (st.installed && !st.running) {
+      // Avoid spawning a codec-less standalone CEF process when hostd System Chrome (with H.264/AAC)
+      // is already enabled; keep auto-start when CEF ships proprietary codecs or hostd AI browser is off.
+      const hostdAiEnabled = Boolean(clientConfigStore.get().config.plugins.aiBrowser);
+      if (st.installed && !st.running && (st.proprietaryCodecs !== false || !hostdAiEnabled)) {
         st = await native.cefEngineStart().catch(() => st);
       }
       if (!alive || !st) return;
@@ -922,17 +930,18 @@ export function AiBrowserTabPane({
   const hasSpacePages = Boolean(space?.pages.length);
 
   // Subscribe live CDP frames — skipped when local native CEF 158 SHM surface is presenting directly.
-  // Local loopback allows full QHD/Retina width (>= 1920) at 45fps; remote P2P uses 24fps; remote relay caps at 10fps.
+  // Local loopback targets native display cadence (up to 120fps @ 4K); remote P2P uses 24fps; remote relay caps at 10fps.
   useEffect(() => {
     if (cefTab) return;
     if (!portalItem && !hasSpacePages) return;
+    const localFps = Math.min(120, Math.max(60, displayHz));
     const opts = isLocalHost
-      ? { fps: 45, maxWidth: 2560, quality: 82, showCursor: true }
+      ? { fps: localFps, maxWidth: 3840, quality: 84, showCursor: true }
       : isDirectLink
         ? { fps: 24, maxWidth: 1920, quality: 72, showCursor: true }
         : { fps: 10, maxWidth: 1280, quality: 58, showCursor: true };
     return subscribePortalFrames(hostId, resolvedPortalId, opts);
-  }, [cefTab, hasSpacePages, hostId, isDirectLink, isLocalHost, portalItem?.id, resolvedPortalId]);
+  }, [cefTab, displayHz, hasSpacePages, hostId, isDirectLink, isLocalHost, portalItem?.id, resolvedPortalId]);
 
   const syncViewportToHost = useCallback(
     (vp: { width: number; height: number; dpr: number }) => {
@@ -1115,8 +1124,18 @@ export function AiBrowserTabPane({
     ) => {
       busyOpCountRef.current += 1;
       setBusyOp(opLabel);
+      const startedAt = Date.now();
       try {
         const res = await rpcCall(hostId, "browser.act", { spaceId, actor: "user", ...params }, 30_000);
+        trackBrowserActBreakdown({
+          engine: cefTabRef.current ? "cef" : "cdp",
+          op: params.op,
+          ms: Date.now() - startedAt,
+          ok: Boolean(res?.ok),
+          fastOpen: Boolean(params.fastOpen),
+          direct: isDirectLink || isLocalHost,
+          spaceId,
+        });
         if (res?.ok && successMsg) {
           toast(successMsg);
         } else if (res && !res.ok) {
@@ -1128,6 +1147,15 @@ export function AiBrowserTabPane({
         await refreshStatus();
         return res;
       } catch (err) {
+        trackBrowserActBreakdown({
+          engine: cefTabRef.current ? "cef" : "cdp",
+          op: params.op,
+          ms: Date.now() - startedAt,
+          ok: false,
+          fastOpen: Boolean(params.fastOpen),
+          direct: isDirectLink || isLocalHost,
+          spaceId,
+        });
         toast((err as Error)?.message || "浏览器操作失败", true);
         return null;
       } finally {
@@ -1137,7 +1165,7 @@ export function AiBrowserTabPane({
         }
       }
     },
-    [hostId, refreshStatus, spaceId, toast],
+    [hostId, isDirectLink, isLocalHost, refreshStatus, spaceId, toast],
   );
 
   // Attach native macOS Retina 2x CEF surface when tab has SHM path and stage rect is known.
@@ -1407,6 +1435,7 @@ export function AiBrowserTabPane({
           width: w,
           height: h,
           dpr,
+          frameRate: Math.min(120, Math.max(60, displayHz)),
           ephemeral: Boolean(space?.profileId?.startsWith("ephemeral")),
         });
         setCefTab(created);
@@ -1425,7 +1454,7 @@ export function AiBrowserTabPane({
         setBusyOp(null);
       }
     },
-    [cefStatus?.nativeSurfaceSupported, cefTab, space?.profileId, space?.profileLabel, spaceId, stageBox.height, stageBox.width, toast],
+    [cefStatus?.nativeSurfaceSupported, cefTab, displayHz, space?.profileId, space?.profileLabel, spaceId, stageBox.height, stageBox.width, toast],
   );
 
   const handleCefNav = useCallback(
@@ -2011,8 +2040,8 @@ export function AiBrowserTabPane({
     openNativeBrowserSpaceTab(created.id, targetUrl, created.name, {
       webId: created.activeTabId,
     });
-    toast("已在本机原生 60fps 视图中打开");
-  }, [currentUrl, space?.name, title, toast]);
+    toast(`已在本机原生 ${displayHz}fps 视图中打开`);
+  }, [currentUrl, displayHz, space?.name, title, toast]);
 
   // Probe active codec-less CEF tabs for unsupported HTML5 player banners (e.g. H.264/AAC missing).
   useEffect(() => {
@@ -2082,6 +2111,29 @@ export function AiBrowserTabPane({
           (cefTab || localMode === "cef" || localMode === "native-webview-recommended"),
       );
 
+      const selectionEngine = shouldUseCef ? "cef" : "cdp";
+      const selectionReason = shouldUseCef
+        ? cefProprietaryCodecs
+          ? "local-cef-full-codecs"
+          : "local-cef-hostd-unavailable"
+        : !cefProprietaryCodecs && isLocalHost
+          ? "local-system-chrome-codecs"
+          : isLocalHost
+            ? "local-hostd-cdp"
+            : "remote-hostd-cdp";
+      const selectionKey = `${selectionEngine}:${selectionReason}:${displayHz}`;
+      if (lastEngineSelectDiagRef.current !== selectionKey) {
+        lastEngineSelectDiagRef.current = selectionKey;
+        trackBrowserEngineSelection({
+          engine: selectionEngine,
+          reason: selectionReason,
+          spaceId,
+          hostId,
+          proprietaryCodecs: cefProprietaryCodecs,
+          displayHz,
+        });
+      }
+
       if (shouldUseCef) {
         try {
           await openOrNavigateCef(target);
@@ -2105,10 +2157,16 @@ export function AiBrowserTabPane({
       }
 
       const hasPages = Boolean(space?.pages.length);
+      const rect = stageWrapRef.current?.getBoundingClientRect();
+      const stageW = Math.max(320, Math.round(rect?.width || stageBox.width || 0));
+      const stageH = Math.max(240, Math.round(rect?.height || stageBox.height || 0));
+      const dpr = isLocalHost && typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1;
       const res = await runAct("navigate", {
         op: hasPages ? "navigate" : "open",
         url: target,
         page: activePage?.label ?? "p1",
+        fastOpen: true,
+        ...(!hasPages && stageW >= 320 && stageH >= 240 ? { viewport: { width: stageW, height: stageH, dpr } } : {}),
       });
       if (res?.ok) {
         setNavSeq((n) => n + 1);
@@ -2127,13 +2185,18 @@ export function AiBrowserTabPane({
       cefReady,
       cefStatus?.nativeSurfaceSupported,
       cefTab,
+      displayHz,
       hasHostdSession,
+      hostId,
       hostdEnabled,
       isAiAssociated,
       isLocalHost,
       openOrNavigateCef,
       runAct,
       space?.pages.length,
+      spaceId,
+      stageBox.height,
+      stageBox.width,
     ],
   );
 
@@ -2763,15 +2826,15 @@ export function AiBrowserTabPane({
         case "browser.reload":
         case "browser.hardReload":
           if (cefTab) void handleCefNav("reload", { reload: true });
-          else void runAct("reload", { op: "reload", page: activePage?.label });
+          else void runAct("reload", { op: "reload", page: activePage?.label, fastOpen: true });
           break;
         case "browser.back":
           if (cefTab) void handleCefNav("back", { back: true });
-          else void runAct("back", { op: "back", page: activePage?.label });
+          else void runAct("back", { op: "back", page: activePage?.label, fastOpen: true });
           break;
         case "browser.forward":
           if (cefTab) void handleCefNav("forward", { forward: true });
-          else void runAct("forward", { op: "forward", page: activePage?.label });
+          else void runAct("forward", { op: "forward", page: activePage?.label, fastOpen: true });
           break;
         case "browser.showHistory":
           toggleHistoryPopover();
@@ -2921,7 +2984,10 @@ export function AiBrowserTabPane({
   ]);
 
   useEffect(() => {
-    if (!hasLiveSession || cefNativeActive) return;
+    // Only emit cursor ownership telemetry from AiBrowserTabPane for CEF tabs — CDP tabs
+    // mount PortalRemoteStage which already owns cursor telemetry with real hover state,
+    // avoiding duplicate conflicting owner=user <-> owner=none oscillations.
+    if (!hasLiveSession || cefNativeActive || !cefTab) return;
     const owner: "agent" | "user" | "none" = ghostOverlayGeometry
       ? "agent"
       : ownership === "agentWorking"
@@ -2932,7 +2998,7 @@ export function AiBrowserTabPane({
     if (lastAibCursorDiagRef.current === key) return;
     lastAibCursorDiagRef.current = key;
     trackBrowserCursorState({
-      engine: cefTab ? "cef" : "cdp",
+      engine: "cef",
       owner,
       overlayCount,
       hovering: false,
@@ -2950,7 +3016,8 @@ export function AiBrowserTabPane({
   const isEphemeralProfile = Boolean(
     space?.profileId?.startsWith("ephemeral") || profileLabel.includes("临时") || profileLabel.includes("无痕"),
   );
-  const showMultiTabs = pages.length >= 2;
+  // Keep the 30px tab strip stable from the first page so opening a 2nd tab never shifts stage height (1314 <-> 1284 jitter).
+  const showMultiTabs = pages.length >= 1;
 
   // Auto-hydrate local AI/CEF browser spaces on mount while strictly skipping remote hosts
   // and isolating ephemeral CEF contexts via `spaceId`.
@@ -3097,7 +3164,7 @@ export function AiBrowserTabPane({
               if (cefTab) {
                 void handleCefNav("back", { back: true });
               } else {
-                void runAct("back", { op: "back", page: activePage?.label });
+                void runAct("back", { op: "back", page: activePage?.label, fastOpen: true });
               }
             }}
           >
@@ -3113,7 +3180,7 @@ export function AiBrowserTabPane({
               if (cefTab) {
                 void handleCefNav("forward", { forward: true });
               } else {
-                void runAct("forward", { op: "forward", page: activePage?.label });
+                void runAct("forward", { op: "forward", page: activePage?.label, fastOpen: true });
               }
             }}
           >
@@ -3129,7 +3196,7 @@ export function AiBrowserTabPane({
               if (cefTab) {
                 void handleCefNav("reload", { reload: true });
               } else {
-                void runAct("reload", { op: "reload", page: activePage?.label });
+                void runAct("reload", { op: "reload", page: activePage?.label, fastOpen: true });
               }
             }}
           >
@@ -3625,8 +3692,8 @@ export function AiBrowserTabPane({
             <AlertTriangle size={14} style={{ color: "var(--warn-text)", flex: "none" }} />
             <span className="aib-handoff-text truncate">
               {cefHtml5Unsupported
-                ? "检测到当前内核不支持此站点的 HTML5 播放器（缺少 H.264/AAC 解码），建议切换原生 60fps 视图播放"
-                : "当前内核未内置 H.264/HEVC/AAC 视频解码，如视频无法播放可一键切换原生 60fps 视图"}
+                ? `检测到当前内核不支持此站点的 HTML5 播放器（缺少 H.264/AAC 解码），建议切换原生 ${displayHz}fps 视图播放`
+                : `当前内核未内置 H.264/HEVC/AAC 视频解码，如视频无法播放可一键切换原生 ${displayHz}fps 视图`}
             </span>
           </div>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flex: "none" }}>
@@ -3636,7 +3703,7 @@ export function AiBrowserTabPane({
               onClick={openCurrentUrlInNative60fps}
             >
               <Play size={12} />
-              <span>切换原生 60fps 全视频播放</span>
+              <span>切换原生 {displayHz}fps 全视频播放</span>
             </PocketButton>
             <PocketIconButton
               size="sm"
@@ -4531,7 +4598,7 @@ export function AiBrowserTabPane({
                   <span className="aib-menu-icon is-window">
                     <Globe size={13} />
                   </span>
-                  <span className="aib-menu-label">用原生 60fps 打开当前页</span>
+                  <span className="aib-menu-label">用原生 {displayHz}fps 打开当前页</span>
                 </button>
               ) : null}
               <button

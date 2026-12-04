@@ -296,6 +296,8 @@ struct CefHealthPayload {
     cdp_port: u16,
     #[serde(default)]
     cdp_ws_url: String,
+    #[serde(default)]
+    proprietary_codecs: bool,
     #[allow(dead_code)]
     #[serde(default)]
     tabs: Vec<CefTabSummary>,
@@ -327,10 +329,34 @@ pub struct CefRuntimeInstallStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub native_surface_supported: bool,
+    /// True only when the running CEF build explicitly reports proprietary H.264/HEVC/AAC codecs.
+    pub proprietary_codecs: bool,
+    /// Live target refresh rate (Hz) of the main display (e.g. 120 on ProMotion, 75 on 75Hz external).
+    pub max_frame_rate: u32,
     /// Engine version this desktop build needs.
     pub required_engine_version: &'static str,
     /// The downloaded engine is older than `required_engine_version` and must be downloaded again.
     pub needs_update: bool,
+}
+
+/// Computes the adaptive SHM presenter poll interval (ms) for a target display refresh rate (Hz).
+/// - Active motion (`idle_ticks < 24`): paces directly to the display (120Hz -> 8ms, 75Hz -> 13ms, 60Hz -> 16ms).
+/// - Short idle (`24..90`): relaxes gently to 20ms to save energy without visible wake latency.
+/// - Deep static page (`>= 90`): relaxes to 36ms and snaps immediately back to 8ms/13ms/16ms on the first new frame.
+pub fn compute_cef_poll_interval_ms(display_hz: u32, idle_ticks: u32) -> u64 {
+    let hz = if display_hz == 0 {
+        60
+    } else {
+        display_hz.clamp(30, 240)
+    } as u64;
+    let active_ms = (1000 / hz).clamp(4, 33);
+    if idle_ticks < 24 {
+        active_ms
+    } else if idle_ticks < 90 {
+        active_ms.max(20)
+    } else {
+        active_ms.max(36)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -355,6 +381,7 @@ pub struct CefCreateTabRequest {
     pub dpr: Option<f32>,
     pub windowed: Option<bool>,
     pub ephemeral: Option<bool>,
+    pub frame_rate: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -660,6 +687,8 @@ async fn current_status_inner() -> CefRuntimeInstallStatus {
         stage: progress.stage,
         error: progress.error,
         native_surface_supported: cfg!(target_os = "macos"),
+        proprietary_codecs: health.as_ref().is_some_and(|h| h.proprietary_codecs),
+        max_frame_rate: browser::cached_display_refresh_rate_hz(),
         required_engine_version: CEF_ENGINE_VERSION,
         needs_update: status_needs_update(health.as_ref().map(|h| h.version.as_str()), downloaded_version.as_deref(), CEF_ENGINE_VERSION),
     }
@@ -1264,13 +1293,15 @@ mod mac_surface {
                     }
                     continue;
                 }
-                let mut pixels = vec![0u8; byte_len];
+                // Skip redundant zero-initialization of 12-48 MB frame buffer before immediate copy.
+                let mut pixels: Vec<u8> = Vec::with_capacity(byte_len);
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         self.ptr.add(slot_off),
                         pixels.as_mut_ptr(),
                         byte_len,
                     );
+                    pixels.set_len(byte_len);
                 }
                 // Acquire fence prevents ARM64 reordering of the pixel loads past `seq_after`.
                 fence(Ordering::Acquire);
@@ -1862,13 +1893,21 @@ mod mac_surface {
             });
             let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
             view.setWantsLayer(true);
-            // Set `kCAGravityTopLeft` so frames never stretch/distort during resize transitions.
+            // Set `kCAGravityTopLeft`, opaque backing, async draw, and window-matched background
+            // so attach/resize transitions never flash white or stretch frames.
             unsafe {
                 let layer: *mut AnyObject = msg_send![&*view, layer];
                 if !layer.is_null() {
                     let gravity = NSString::from_str("topLeft");
                     let _: () = msg_send![layer, setContentsGravity: &*gravity];
                     let _: () = msg_send![layer, setMasksToBounds: true];
+                    let _: () = msg_send![layer, setOpaque: true];
+                    let _: () = msg_send![layer, setDrawsAsynchronously: true];
+                    let bg = objc2_app_kit::NSColor::windowBackgroundColor();
+                    let cg_bg: *mut AnyObject = msg_send![&*bg, CGColor];
+                    if !cg_bg.is_null() {
+                        let _: () = msg_send![layer, setBackgroundColor: cg_bg];
+                    }
                 }
             }
             // Install NSTrackingArea so CSS `:hover` and `mouseExited` work without clicking first.
@@ -2445,8 +2484,11 @@ mod mac_surface {
             return;
         }
         tauri::async_runtime::spawn(async move {
+            let mut idle_ticks: u32 = 0;
             loop {
-                tokio::time::sleep(Duration::from_millis(16)).await;
+                let display_hz = crate::browser::cached_display_refresh_rate_hz();
+                let sleep_ms = super::compute_cef_poll_interval_ms(display_hz, idle_ticks);
+                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
                 let mut updates: Vec<(String, f64, SendCgImage)> = Vec::new();
                 let mut cursors: Vec<(String, u32)> = Vec::new();
                 let mut ui_changes: Vec<(String, bool)> = Vec::new();
@@ -2492,6 +2534,7 @@ mod mac_surface {
                     }
                 };
                 if !has_any {
+                    idle_ticks = idle_ticks.saturating_add(10);
                     tokio::time::sleep(Duration::from_millis(80)).await;
                     continue;
                 }
@@ -2499,8 +2542,10 @@ mod mac_surface {
                     let _ = ui_tx(&app).send(change);
                 }
                 if updates.is_empty() && cursors.is_empty() {
+                    idle_ticks = idle_ticks.saturating_add(1);
                     continue;
                 }
+                idle_ticks = 0;
                 let _ = app.run_on_main_thread(move || {
                     SURFACE_VIEWS.with(|cell| {
                         let views = cell.borrow();
@@ -2634,7 +2679,16 @@ mod mac_surface {
                 let frame = css_rect_to_appkit_frame(&content_view, rect);
                 SURFACE_VIEWS.with(|cell| {
                     if let Some(view) = cell.borrow().get(&tab_id) {
-                        view.setFrame(frame);
+                        unsafe {
+                            if let Some(tx_cls) = AnyClass::get(c"CATransaction") {
+                                let _: () = msg_send![tx_cls, begin];
+                                let _: () = msg_send![tx_cls, setDisableActions: true];
+                                view.setFrame(frame);
+                                let _: () = msg_send![tx_cls, commit];
+                            } else {
+                                view.setFrame(frame);
+                            }
+                        }
                     }
                 });
                 Ok(())
@@ -3144,10 +3198,13 @@ pub async fn cef_tab_list() -> Result<Vec<CefTabSummary>, String> {
 }
 
 #[tauri::command]
-pub async fn cef_tab_create(req: CefCreateTabRequest) -> Result<CefTabSummary, String> {
+pub async fn cef_tab_create(mut req: CefCreateTabRequest) -> Result<CefTabSummary, String> {
     #[derive(Deserialize)]
     struct Reply {
         tab: CefTabSummary,
+    }
+    if req.frame_rate.is_none() {
+        req.frame_rate = Some(browser::cached_display_refresh_rate_hz().clamp(30, 120));
     }
     let body = serde_json::to_value(&req).map_err(|e| e.to_string())?;
     let reply: Reply = cef_post_json("/v1/tabs/create", &body).await?;

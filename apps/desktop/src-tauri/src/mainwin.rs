@@ -760,66 +760,82 @@ fn set_main_inactive_policy(
 }
 
 #[cfg(target_os = "macos")]
-pub fn apply_frame_rate_policy(app: &AppHandle) {
-    use objc2::runtime::{AnyObject, Bool};
-    use objc2::{msg_send, sel, ClassType};
-    use objc2_foundation::{NSArray, NSObjectProtocol, NSProcessInfo, NSString};
-
-    let is_low_power = match config::native().low_power.as_str() {
+pub(crate) fn is_low_power_mode() -> bool {
+    use objc2_foundation::NSProcessInfo;
+    match config::native().low_power.as_str() {
         "on" => true,
         "off" => false,
         _ => NSProcessInfo::processInfo().isLowPowerModeEnabled(),
+    }
+}
+
+/// Applies the ProMotion / 120Hz frame-rate policy (`PreferPageRenderingUpdatesNear60FPSEnabled`)
+/// to any `WKWebView` (both the main app shell AND child native browser panels).
+/// Must be called on the main AppKit thread (e.g. inside `with_webview`).
+#[cfg(target_os = "macos")]
+pub(crate) fn apply_wkwebview_frame_rate_policy(
+    wk: &objc2_web_kit::WKWebView,
+    is_low_power: bool,
+) -> bool {
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{msg_send, sel, ClassType};
+    use objc2_foundation::{NSArray, NSObjectProtocol, NSString};
+
+    let prefs = unsafe { wk.configuration().preferences() };
+    let prefs_cls = objc2_web_kit::WKPreferences::class();
+    let has_features: Bool =
+        unsafe { msg_send![prefs_cls, respondsToSelector: sel!(_features)] };
+    if !has_features.as_bool() {
+        return false;
+    }
+    let features: Option<objc2::rc::Retained<NSArray<AnyObject>>> =
+        unsafe { msg_send![prefs_cls, _features] };
+    let Some(features) = features else {
+        return false;
     };
-    let Some(webview) = app.get_webview("main") else {
-        return;
-    };
-    let _ = webview.with_webview(move |pw| {
-        let p = pw.inner();
-        if p.is_null() {
-            return;
+    if !prefs.respondsToSelector(sel!(_setEnabled:forFeature:)) {
+        return false;
+    }
+    let target_key = "PreferPageRenderingUpdatesNear60FPSEnabled";
+    for feat in features.iter() {
+        let has_key: Bool = unsafe { msg_send![&*feat, respondsToSelector: sel!(key)] };
+        if !has_key.as_bool() {
+            continue;
         }
-        // SAFETY: wry's WKWebView on the main thread (with_webview dispatches there).
-        let wk = unsafe { &*(p as *const objc2_web_kit::WKWebView) };
-        let prefs = unsafe { wk.configuration().preferences() };
-        let prefs_cls = objc2_web_kit::WKPreferences::class();
-        let has_features: Bool =
-            unsafe { msg_send![prefs_cls, respondsToSelector: sel!(_features)] };
-        if !has_features.as_bool() {
-            return;
+        let key: Option<objc2::rc::Retained<NSString>> = unsafe { msg_send![&*feat, key] };
+        if key.as_ref().is_some_and(|k| k.to_string() == target_key) {
+            let enable_60 = Bool::new(is_low_power);
+            let _: () = unsafe { msg_send![&*prefs, _setEnabled: enable_60, forFeature: &*feat] };
+            return true;
         }
-        let features: Option<objc2::rc::Retained<NSArray<AnyObject>>> =
-            unsafe { msg_send![prefs_cls, _features] };
-        let Some(features) = features else {
-            return;
-        };
-        if !prefs.respondsToSelector(sel!(_setEnabled:forFeature:)) {
-            return;
-        }
-        let target_key = "PreferPageRenderingUpdatesNear60FPSEnabled";
-        let mut applied = false;
-        for feat in features.iter() {
-            let has_key: Bool = unsafe { msg_send![&*feat, respondsToSelector: sel!(key)] };
-            if !has_key.as_bool() {
-                continue;
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+pub fn apply_frame_rate_policy(app: &AppHandle) {
+    let is_low_power = is_low_power_mode();
+    if let Some(webview) = app.get_webview("main") {
+        let _ = webview.with_webview(move |pw| {
+            let p = pw.inner();
+            if p.is_null() {
+                return;
             }
-            let key: Option<objc2::rc::Retained<NSString>> = unsafe { msg_send![&*feat, key] };
-            if key.as_ref().is_some_and(|k| k.to_string() == target_key) {
-                let enable_60 = Bool::new(is_low_power);
-                let _: () = unsafe { msg_send![&*prefs, _setEnabled: enable_60, forFeature: &*feat] };
-                applied = true;
-                break;
-            }
-        }
-        logging::info(
-            "app.window",
-            "frame rate policy set",
-            json!({
-                "lowPower": is_low_power,
-                "capNear60Fps": applied && is_low_power,
-                "featureFound": applied
-            }),
-        );
-    });
+            // SAFETY: wry's WKWebView on the main thread (with_webview dispatches there).
+            let wk = unsafe { &*(p as *const objc2_web_kit::WKWebView) };
+            let applied = apply_wkwebview_frame_rate_policy(wk, is_low_power);
+            logging::info(
+                "app.window",
+                "frame rate policy set",
+                json!({
+                    "lowPower": is_low_power,
+                    "capNear60Fps": applied && is_low_power,
+                    "featureFound": applied
+                }),
+            );
+        });
+    }
+    crate::browser::apply_frame_rate_policy_to_all_panels(app, is_low_power);
 }
 
 #[cfg(target_os = "macos")]

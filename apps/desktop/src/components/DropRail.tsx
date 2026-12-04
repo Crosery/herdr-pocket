@@ -99,8 +99,14 @@ function DropPreviewContent({ item }: { item: StagedAttachment }) {
 
 /** True when clicking the attachment opens the in-page lightbox (not a host file tab). */
 export function previewsInLightbox(item: StagedAttachment, canOpenHostFile: boolean): boolean {
-  if (item.hostRef && !item.isDir && canOpenHostFile) return false;
-  return Boolean(item.file);
+  if (item.hostRef && !item.isDir && canOpenHostFile) {
+    return Boolean(
+      item.previewUrl &&
+        !item.openPath &&
+        (item.kind === "image" || item.kind === "video" || item.kind === "audio" || item.kind === "pdf"),
+    );
+  }
+  return Boolean(item.file || item.previewUrl);
 }
 
 function toLightboxItem(item: StagedAttachment): LightboxItem {
@@ -161,28 +167,33 @@ export function DropRail({
           const placeholderNo = placeholderTag?.index ?? null;
           // The thumbnail tag repeats the inline token (视频 #n for a video), never a fixed 图片.
           const placeholderLabel = placeholderTag?.label ?? (item.kind === "video" ? "视频" : "图片");
-          const canOpen = Boolean((item.hostRef && !item.isDir && onOpenFile) || item.file);
+          const opensInLightbox = previewsInLightbox(item, canOpenHostFile);
+          const canOpen = Boolean(opensInLightbox || (item.hostRef && !item.isDir && onOpenFile));
+          const sizeText = item.isDir ? "" : formatDropBytes(item.size);
           const metaParts = [
             placeholderNo ? `#${placeholderNo}` : "",
-            item.isDir ? "文件夹" : formatDropBytes(item.size) || KIND_TEXT_ZH[item.kind],
+            item.isDir ? "文件夹" : sizeText || KIND_TEXT_ZH[item.kind],
           ].filter(Boolean);
           const meta = metaParts.join(" · ");
           const openItem = () => {
-            if (item.hostRef && !item.isDir && onOpenFile) {
-              onOpenFile(item);
+            if (opensInLightbox) {
+              setOpenId(item.id);
               return;
             }
-            if (item.file) setOpenId(item.id);
+            if (item.hostRef && !item.isDir && onOpenFile) {
+              onOpenFile(item);
+            }
           };
           if (isVisual) {
+            const visualTitle = [item.placeholder, item.name, sizeText].filter(Boolean).join(" · ");
             return (
               <div key={item.id} className="hp-drop-item is-visual">
                 <button
                   type="button"
-                  className="hp-drop-thumb"
+                  className={`hp-drop-thumb${item.kind === "video" ? " is-video" : ""}`}
                   disabled={!canOpen}
-                  title={item.placeholder ? `${item.placeholder} · ${item.hostRef || item.name}` : item.hostRef || item.name}
-                  aria-label={`预览 ${item.name}`}
+                  title={visualTitle || item.hostRef || item.name}
+                  aria-label={`预览 ${item.name}${sizeText ? ` (${sizeText})` : ""}`}
                   onClick={openItem}
                 >
                   {item.kind === "image" ? (
@@ -194,6 +205,11 @@ export function DropRail({
                     <span className="hp-drop-index num" aria-hidden="true">
                       {placeholderLabel} <span className="hp-drop-index-hash">#</span>
                       {placeholderNo}
+                    </span>
+                  ) : null}
+                  {item.kind === "video" && sizeText ? (
+                    <span className="hp-drop-size num" aria-hidden="true">
+                      {sizeText}
                     </span>
                   ) : null}
                   {item.kind === "video" ? (

@@ -1,6 +1,6 @@
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, Bell, Check, ChevronDown, ChevronRight, Columns2, Copy, Equal, ExternalLink, EyeOff, File, FileText, FolderInput, FolderOpen, FolderTree, GitBranch, Globe, GripHorizontal, HelpCircle, Keyboard, Laptop, Layers, LayoutGrid, Maximize2, MessageSquare, Minimize2, MoreHorizontal, PanelTop, Pencil, Pin, PinOff, Plus, RotateCcw, Rows2, ScreenShare, Search, ShieldAlert, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, X } from "lucide-react";
+import { AlertTriangle, Bell, Check, ChevronDown, ChevronRight, Columns2, Copy, Equal, ExternalLink, EyeOff, File, FileText, FolderInput, FolderOpen, FolderTree, GitBranch, Globe, GripHorizontal, HelpCircle, Keyboard, Laptop, Layers, LayoutGrid, Maximize2, MessageSquare, Minimize2, MoreHorizontal, PanelTop, Pencil, Pin, PinOff, Plus, RotateCcw, Rows2, Save, ScreenShare, Search, ShieldAlert, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, X } from "lucide-react";
 import type { Agent, ConvEvent, SubSession } from "@herdr-pocket/protocol";
 import { PocketButton, PocketErrorBoundary, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
 import { InstanceRuntimePopover } from "../components/InstanceRuntimePopover";
@@ -23,7 +23,7 @@ import { serverLabel } from "../components/Sidebar";
 import { SubagentHeaderLineage, SubagentReadOnlyBar, subLabel } from "../components/SubagentNav";
 import { prettyHotkey } from "../components/VoiceInput";
 import { AgentDetailPanel, type SubagentHeadInfo } from "../views/AgentsView";
-import { FileTree, FileViewer, WebPane, type FileViewerHeadState } from "../views/WorkbenchView";
+import { FileTree, FileViewer, WebPane, matchesDeletedFilePath, type FileViewerHeadState } from "../views/WorkbenchView";
 import { assistantStore, loadAssistant } from "../lib/assistant";
 import {
   browserSpacesStore,
@@ -155,6 +155,39 @@ export function closeShellTab(tab: ShellTab): void {
     }
   }
   closeTab(tab.id);
+}
+
+/** Closes any open file tabs/panes belonging to `agentKey` whose path matches a deleted file or folder. */
+export function closeDeletedFileTabsInShell(
+  agentKey: string,
+  deletedPath: string,
+  isDir: boolean,
+  agentCwd?: string,
+): number {
+  const tabs = shellStore.get().tabs;
+  let closed = 0;
+  for (const tab of tabs) {
+    const leaves = tabLeaves(tab);
+    const matchingLeafIds = leaves
+      .filter(
+        (leaf) =>
+          leaf.content.kind === "file" &&
+          leaf.content.agentKey === agentKey &&
+          matchesDeletedFilePath(leaf.content.path, deletedPath, isDir, agentCwd),
+      )
+      .map((leaf) => leaf.id);
+    if (matchingLeafIds.length === 0) continue;
+    if (matchingLeafIds.length >= leaves.length) {
+      closeShellTab(tab);
+      closed += matchingLeafIds.length;
+    } else {
+      for (const paneId of matchingLeafIds) {
+        closeTabPane(tab.id, paneId);
+        closed += 1;
+      }
+    }
+  }
+  return closed;
 }
 
 type CloseConfirmState =
@@ -1848,6 +1881,12 @@ function PaneHead({
       )}
       <div className="v3-pane-right" data-tour="pane-actions" data-tour-focused={isFocused ? "true" : undefined}>
         {lineBadge ? <span className="v3-pane-pill accent">{lineBadge}</span> : null}
+        {content.kind === "file" && fileHead?.editing && fileHead.dirty ? (
+          <span className="file-head-dirty-pill">
+            <span className="file-head-dirty-dot" aria-hidden="true" />
+            <span>未保存</span>
+          </span>
+        ) : null}
         {sizeText ? <span className="v3-pane-pill num">{sizeText}</span> : null}
         {content.kind === "agent" && group === "offline" ? <span className="v3-pane-off">电脑离线</span> : null}
         {content.kind === "agent" && agent && !inSubView ? (
@@ -1857,21 +1896,67 @@ function PaneHead({
           <div className="v3-mode-switch" role="group" aria-label="视图">
             <button
               type="button"
-              className={`v3-mode-btn v3-pane-mode-text${fileHead.preview ? " on" : ""}`}
-              aria-pressed={fileHead.preview}
+              className={`v3-mode-btn v3-pane-mode-text${!fileHead.editing && fileHead.preview ? " on" : ""}`}
+              aria-pressed={!fileHead.editing && fileHead.preview}
               onClick={() => fileHead.setPreview(true)}
             >
               {fileHead.previewLabel || "预览"}
             </button>
             <button
               type="button"
-              className={`v3-mode-btn v3-pane-mode-text${!fileHead.preview ? " on" : ""}`}
-              aria-pressed={!fileHead.preview}
+              className={`v3-mode-btn v3-pane-mode-text${!fileHead.editing && !fileHead.preview ? " on" : ""}`}
+              aria-pressed={!fileHead.editing && !fileHead.preview}
               onClick={() => fileHead.setPreview(false)}
             >
               源码
             </button>
+            {fileHead.canEdit && fileHead.startEdit ? (
+              <button
+                type="button"
+                className={`v3-mode-btn v3-pane-mode-text${fileHead.editing ? " on" : ""}`}
+                aria-pressed={Boolean(fileHead.editing)}
+                onClick={() => {
+                  if (!fileHead.editing) fileHead.startEdit?.();
+                }}
+              >
+                编辑
+              </button>
+            ) : null}
           </div>
+        ) : content.kind === "file" && fileHead?.canEdit && !fileHead.editing && fileHead.startEdit ? (
+          <button
+            type="button"
+            className="file-head-btn soft"
+            title="在线编辑该文件"
+            onClick={() => fileHead.startEdit?.()}
+          >
+            <Pencil size={12} />
+            <span>编辑</span>
+          </button>
+        ) : null}
+        {content.kind === "file" && fileHead?.editing ? (
+          <>
+            <button
+              type="button"
+              className="file-head-btn"
+              disabled={Boolean(fileHead.saving)}
+              title={fileHead.dirty ? "放弃未保存的修改" : "退出编辑模式"}
+              onClick={() => fileHead.cancelEdit?.()}
+            >
+              <X size={12} />
+              <span>{fileHead.dirty ? "放弃修改" : "退出编辑"}</span>
+            </button>
+            <button
+              type="button"
+              className="file-head-btn primary"
+              disabled={Boolean(fileHead.saving) || !fileHead.dirty}
+              title={`保存（${platform === "macos" ? "⌘S" : "Ctrl+S"}）`}
+              onClick={() => fileHead.saveEdit?.()}
+            >
+              <Save size={12} />
+              <span>{fileHead.saving ? "保存中…" : "保存"}</span>
+            </button>
+          </>
         ) : null}
         {canRevealLocal && content.kind === "file" ? (
           <>
@@ -3483,6 +3568,9 @@ function FilesPanel({ agent, spaceName, spaceKey, fromSelectedSpace }: ReturnTyp
             spaceKey: spaceKey ?? shellStore.get().selectedSpace,
           })
         }
+        onDeleted={(deletedPath, isDir) => {
+          closeDeletedFileTabsInShell(agent.key, deletedPath, isDir, agent.cwd);
+        }}
       />
     </div>
   );

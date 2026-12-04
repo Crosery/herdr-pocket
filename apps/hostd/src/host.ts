@@ -58,15 +58,16 @@ import { UnifloAdapter, harnessId } from "./uniflo.ts";
 import { SessionHints } from "./sessionhint.ts";
 import { ProcessStarts } from "./procstart.ts";
 import { AgentSessionRestorer } from "./sessionRestore.ts";
+import { buildSessionPageSnapshot, detectSessionPageRewind, type SessionPageSnapshot } from "./sessionRewind.ts";
 import { base, debounce } from "./util.ts";
 import { InputWaits } from "./waiting.ts";
 import { typeFirstTask, type TypeTaskOptions } from "./firsttask.ts";
-import { ChunkedPutManager, FILES_DIR, checkFiles, putLocal, putThrough, type CheckedFile } from "./put.ts";
+import { ChunkedPutManager, FILES_DIR, HC_PUT_MAX_BYTES, checkFiles, isHcPutSizeLimitError, putLocal, putThrough, type CheckedFile } from "./put.ts";
 import { LogBuffer, clipChars, levelOf } from "./logbuf.ts";
 import { startHostTelemetry } from "./sysTelemetry.ts";
 import { CONFIG_DIR, type HostConfig } from "./config.ts";
 import { defaultHcBin } from "./platform.ts";
-import { FilesError, listFiles, listFolders, readFileSlice } from "./files.ts";
+import { FilesError, deleteFileEntry, listFiles, listFolders, readFileSlice, writeFileContent } from "./files.ts";
 import { getGitDiff, getGitLog, getGitStatus, gitCheckout, gitCommit, gitDiscard, gitPull, gitPush, gitStage, gitUnstage } from "./git.ts";
 import { scanAgentSlashCommands } from "./slash.ts";
 import { askAgentBtw } from "./btw.ts";
@@ -121,6 +122,8 @@ const MUTATING = new Set([
   "git.pull",
   "git.push",
   "tools.update",
+  "files.write",
+  "files.delete",
   "portal.open",
   "portal.input",
   "portal.close",
@@ -331,6 +334,7 @@ export class Host {
   heartbeatMs = 30_000;
   private lastPublished = "";
   private log: (msg: string) => void;
+  private logOut: (msg: string) => void;
   private opts: HostOptions;
   private publish = debounce(() => this.publishNow(), 100);
   /** Space and tab names from the desktop app; the last good copy is kept while its window is closed. */
@@ -400,6 +404,7 @@ export class Host {
     // H1: never block Host's 100ms publishNow() event loop with synchronous JSONL tail reads.
     this.uniflo.asyncTranscriptMeta = true;
     const out = opts.log ?? ((m: string) => console.log(`[hostd] ${m}`));
+    this.logOut = out;
     // Every plain line also goes to the relay's log, so trouble here can be seen from there.
     this.log = (m) => {
       out(m);
@@ -584,9 +589,20 @@ export class Host {
     for (const id of [...this.streamStops.keys(), ...this.streamMeta.keys()]) if (which(id)) this.stopStream(id);
   }
 
-  /** A structured line for the relay's log (not printed). */
+  /** A structured line for the relay's log; warnings, errors, file-put, browser diagnostics and slow RPCs (>=1s) also mirror to stdout/file log. */
   note(level: LogLevel, kind: string, msg: string, data?: Record<string, unknown>): void {
     this.keep(level, kind, msg, data);
+    const ms = typeof data?.ms === "number" ? data.ms : 0;
+    const shouldMirror =
+      level === "warn" ||
+      level === "error" ||
+      kind === "files" ||
+      kind === "browser" ||
+      ((kind === "rpc" || kind === "rpc.read") && ms >= 1000);
+    if (shouldMirror) {
+      const suffix = data && Object.keys(data).length > 0 ? ` ${JSON.stringify(data)}` : "";
+      this.logOut(`[${kind}.${level}] ${msg}${suffix}`);
+    }
   }
 
   /** Into the ring, unless below `logging.level` in config.json. */
@@ -1509,8 +1525,10 @@ export class Host {
           this.note("info", "rpc", `${f.method} from ${this.who(f.from)} ok`, { ...(callSummary(f.params, result) ?? {}), ms });
         }
       } else if (!QUIET_READ_RPCS.has(f.method)) {
-        const level: LogLevel = ms >= 200 ? "info" : "debug";
+        const level: LogLevel = ms >= 1000 ? "warn" : ms >= 200 ? "info" : "debug";
         this.note(level, "rpc.read", `${f.method} from ${this.who(f.from)} ok (${ms}ms)`, { ...(callSummary(f.params) ?? {}), ms });
+      } else if (ms >= 1000) {
+        this.note("warn", "rpc.read", `${f.method} from ${this.who(f.from)} slow (${ms}ms)`, { ...(callSummary(f.params) ?? {}), ms });
       }
     } catch (e) {
       const error: RpcError = classifyRpcHandlerError(e);
@@ -1798,8 +1816,7 @@ export class Host {
       const seen = new Map<string, string>();
       /** Event id -> `clock` when the live stream last sent it, so an older page read cannot undo it. */
       const liveAt = new Map<string, number>();
-      let lastPageIds: string[] = [];
-      let lastPageTailTs = 0;
+      let lastPageSnap: SessionPageSnapshot | null = null;
       let clock = 0;
       const forward = (e: ConvEvent, fromLive: boolean) => {
         const sig = this.eventFastSig(e);
@@ -1831,8 +1848,9 @@ export class Host {
         busy = true;
         const at = clock;
         try {
-          // The viewer loads the page itself; the stream only has to carry what is new.
-          const r = await this.uniflo.events(curKey, 40);
+          // The viewer loads the initial 200-event page itself; steady-state stream polling only
+          // needs a 40-event tail, while a full session rotation fetches a full 200-event page.
+          const r = await this.uniflo.events(curKey, pendingReplaceReason ? 200 : 40);
           if (stopped || activeSessionKey !== curKey) return;
           if (failing) {
             failing = false;
@@ -1845,13 +1863,14 @@ export class Host {
             seen.clear();
             liveAt.clear();
             for (const e of r.events) seen.set(e.id, this.eventFastSig(e));
-            lastPageIds = r.events.map((e) => e.id);
-            lastPageTailTs = r.events.length ? (r.events[r.events.length - 1]!.ts ?? 0) : 0;
+            lastPageSnap = buildSessionPageSnapshot(r.events, r.more);
             initialLoaded = true;
             this.sendStream(f.id, {
               kind: "session_replace",
               sessionKey: curKey,
               events: r.events,
+              more: r.more,
+              nextBefore: r.nextBefore,
               reason,
               boundaryTs: Date.now(),
               at: Date.now(),
@@ -1859,40 +1878,34 @@ export class Host {
             return;
           }
 
-          // RC-5: detect in-place transcript truncation / rewind when previously seen event IDs disappear.
-          if (initialLoaded && lastPageIds.length > 0) {
-            const curIds = new Set(r.events.map((e) => e.id));
-            const truncatedToEmpty = r.events.length === 0;
-            let rewound = false;
-            if (!truncatedToEmpty) {
-              if (r.events.length < 40) {
-                rewound = lastPageIds.some((prevId) => !curIds.has(prevId));
-              } else {
-                const firstStillIdx = lastPageIds.findIndex((prevId) => curIds.has(prevId));
-                if (firstStillIdx >= 0) {
-                  for (let j = firstStillIdx + 1; j < lastPageIds.length; j += 1) {
-                    if (!curIds.has(lastPageIds[j]!)) {
-                      rewound = true;
-                      break;
-                    }
-                  }
-                } else {
-                  const newestTs = r.events[r.events.length - 1]?.ts ?? 0;
-                  if (newestTs <= lastPageTailTs) rewound = true;
-                }
-              }
+          // RC-5: detect genuine in-place transcript truncation/rewind via `r.more` + monotonic `pos`
+          // (NEVER `r.events.length < 40`, because `cleanEvent` strips ~25% `usage` events from raw 40-event pages!).
+          if (initialLoaded && lastPageSnap && lastPageSnap.ids.length > 0) {
+            const rewindVerdict = detectSessionPageRewind(lastPageSnap, { events: r.events, more: r.more });
+            if (rewindVerdict === "empty_filtered") {
+              // All 40 raw tail events were stripped (`usage`/system noise) while `r.more === true`:
+              // keep prior snapshot intact and never falsely clear/wipe ChatUI.
+              return;
             }
-            if (truncatedToEmpty || rewound) {
+            if (rewindVerdict === "clear" || rewindVerdict === "rewind") {
+              // On a genuine long-session rewind (`r.more === true`), fetch a full 200-event page
+              // so Desktop/Mobile receive enough history to fill the viewport + valid `nextBefore`.
+              let replacePage = r;
+              if (rewindVerdict === "rewind" && r.more) {
+                replacePage = await this.uniflo.events(curKey, 200);
+                if (stopped || activeSessionKey !== curKey) return;
+              }
               seen.clear();
               liveAt.clear();
-              for (const e of r.events) seen.set(e.id, this.eventFastSig(e));
-              lastPageIds = r.events.map((e) => e.id);
-              lastPageTailTs = r.events.length ? (r.events[r.events.length - 1]!.ts ?? 0) : 0;
+              for (const e of replacePage.events) seen.set(e.id, this.eventFastSig(e));
+              lastPageSnap = buildSessionPageSnapshot(replacePage.events, replacePage.more);
               this.sendStream(f.id, {
                 kind: "session_replace",
                 sessionKey: curKey,
-                events: r.events,
-                reason: truncatedToEmpty ? "clear" : "rewind",
+                events: replacePage.events,
+                more: replacePage.more,
+                nextBefore: replacePage.nextBefore,
+                reason: rewindVerdict === "clear" ? "clear" : "rewind",
                 boundaryTs: Date.now(),
                 at: Date.now(),
               });
@@ -1909,8 +1922,9 @@ export class Host {
               }
             }
           }
-          lastPageIds = r.events.map((e) => e.id);
-          lastPageTailTs = r.events.length ? (r.events[r.events.length - 1]!.ts ?? 0) : 0;
+          if (r.events.length > 0 || !r.more) {
+            lastPageSnap = buildSessionPageSnapshot(r.events, r.more);
+          }
           initialLoaded = true;
         } catch (e) {
           if (stopped || activeSessionKey !== curKey) return;
@@ -1942,8 +1956,7 @@ export class Host {
         offLive = null;
         seen.clear();
         liveAt.clear();
-        lastPageIds = [];
-        lastPageTailTs = 0;
+        lastPageSnap = null;
         initialLoaded = false;
         pendingReplaceReason = null;
       };
@@ -1954,8 +1967,7 @@ export class Host {
         meta.agentSessionKey = nextKey;
         seen.clear();
         liveAt.clear();
-        lastPageIds = [];
-        lastPageTailTs = 0;
+        lastPageSnap = null;
         initialLoaded = false;
         pendingReplaceReason = "rotate";
         attachLive(nextKey);
@@ -2973,6 +2985,7 @@ export class Host {
     },
     "terminal.put": async (p) => {
       this.writable();
+      const startedAt = Date.now();
       const a = this.resolve(p.agent);
       let files: CheckedFile[];
       try {
@@ -2980,12 +2993,48 @@ export class Host {
       } catch (e) {
         throw new RpcFailure("bad_request", (e as Error).message);
       }
+      const totalBytes = files.reduce((sum, f) => sum + f.bytes.length, 0);
       try {
-        // hc keeps its own copy beside the terminal; the herdr terminal app has no such place, so this computer keeps one.
-        const paths = a.source === "hc" ? await putThrough(files, (file) => this.hc.put(a.localId, file)) : await putLocal(files, a.localId, this.filesDir);
+        // hc keeps its own copy beside the terminal (up to HC_PUT_MAX_BYTES); larger files or size-limit rejections fall back to filesDir.
+        let paths: string[];
+        let fallbackReason: string | undefined;
+        if (a.source === "hc") {
+          const allFitHc = files.every((f) => f.bytes.length <= HC_PUT_MAX_BYTES);
+          if (allFitHc) {
+            try {
+              paths = await putThrough(files, (file) => this.hc.put(a.localId, file));
+            } catch (e) {
+              if (!isHcPutSizeLimitError(e)) throw e;
+              fallbackReason = "hc_put_size_limit";
+              paths = await putLocal(files, a.localId, this.filesDir);
+            }
+          } else {
+            fallbackReason = "exceeds_hc_8mb_limit";
+            paths = await putLocal(files, a.localId, this.filesDir);
+          }
+        } else {
+          paths = await putLocal(files, a.localId, this.filesDir);
+        }
+        const meta = {
+          transport: "rpc-base64",
+          via: a.source === "hc" && !fallbackReason ? "hc" : "local-files-dir",
+          files: files.length,
+          bytes: totalBytes,
+          ms: Date.now() - startedAt,
+          ...(fallbackReason ? { fallbackReason } : {}),
+        };
+        this.note("info", "files", "files.put.done", meta);
         return { paths };
       } catch (e) {
         const msg = (e as Error).message;
+        const meta = {
+          transport: "rpc-base64",
+          files: files.length,
+          bytes: totalBytes,
+          ms: Date.now() - startedAt,
+          error: msg,
+        };
+        this.note("warn", "files", "files.put.error", meta);
         if (/unrecognized subcommand|unknown command/i.test(msg)) throw new RpcFailure("unsupported", "这台电脑的 herdr 太旧，还不能收图片（没有 hc put），更新 herdr 后再试");
         throw new RpcFailure("internal", `图片没能放到这台电脑上：${msg}`);
       }
@@ -3381,6 +3430,41 @@ export class Host {
       ];
       const r = await this.files(() => readFileSlice(a.cwd, p, { privateDirs, extraRoots }));
       this.note("debug", "files", `files.read ${a.localId} "${r.path}" ${r.bytes}/${r.size} bytes${r.binary ? " binary" : ""} ${Date.now() - t0}ms`, { agent: a.key });
+      return r;
+    },
+    "files.write": async (p) => {
+      this.writable();
+      const a = this.resolve(p.agent);
+      const t0 = Date.now();
+      const privateDirs = [
+        ...this.privateDirs,
+        join(homedir(), ".agents", "credentials"),
+        join(homedir(), "Library", "Keychains"),
+      ];
+      const r = await this.files(() => writeFileContent(a.cwd, p, { privateDirs }));
+      this.note("info", "files", `files.write ${a.localId} "${r.path}" ${r.size} bytes ${Date.now() - t0}ms`, {
+        agent: a.key,
+        path: r.path,
+        size: r.size,
+      });
+      return r;
+    },
+    "files.delete": async (p) => {
+      this.writable();
+      const a = this.resolve(p.agent);
+      const t0 = Date.now();
+      const privateDirs = [
+        ...this.privateDirs,
+        join(homedir(), ".agents", "credentials"),
+        join(homedir(), "Library", "Keychains"),
+      ];
+      const r = await this.files(() => deleteFileEntry(a.cwd, p, { privateDirs }));
+      this.note("info", "files", `files.delete ${a.localId} "${r.path}" (${r.kind}) ${Date.now() - t0}ms`, {
+        agent: a.key,
+        path: r.path,
+        kind: r.kind,
+        recursive: Boolean(p.recursive),
+      });
       return r;
     },
     "folders.list": async (p) => {

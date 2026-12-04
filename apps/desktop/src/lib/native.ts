@@ -584,6 +584,8 @@ export const native = {
     inTauri() ? bridge.browserSetColorScheme(id, scheme) : noop(),
   browserOpenDevtools: (id: string): Promise<void> =>
     inTauri() ? bridge.browserOpenDevtools(id) : noop(),
+  browserDisplayRefreshRate: (): Promise<number> =>
+    inTauri() ? bridge.browserDisplayRefreshRate() : Promise.resolve(60),
   onBrowserGuestEvent: (cb: (ev: bridge.BrowserGuestEvent) => void): (() => void) =>
     inTauri() ? bridge.onBrowserGuestEvent(cb) : () => {},
   onBrowserEvent: (cb: (e: BrowserEvent) => void): (() => void) => bridge.onBrowserEvent(cb),
@@ -1198,6 +1200,33 @@ export const native = {
     inTauri() ? invoke<string | null>("pick_folder", { initialDir: initialDir?.trim() || null }) : null,
   pickFile: async (initialDir?: string): Promise<string | null> =>
     inTauri() ? invoke<string | null>("pick_file", { initialDir: initialDir?.trim() || null }) : null,
+  pickFiles: async (initialDir?: string, maxFiles?: number): Promise<DraggedOsItemNative[]> =>
+    inTauri()
+      ? invoke<DraggedOsItemNative[]>("pick_files", {
+          initialDir: initialDir?.trim() || null,
+          maxFiles: maxFiles ?? null,
+        })
+      : [],
+  stageLocalAttachment: async (params: {
+    name: string;
+    mime?: string;
+    bytes: Uint8Array | ArrayBuffer;
+  }): Promise<DraggedOsItemNative> => {
+    if (!inTauri()) throw new Error("仅桌面端支持本地附件直存");
+    const mod = await import("@tauri-apps/api/core");
+    const raw = params.bytes instanceof Uint8Array ? params.bytes : new Uint8Array(params.bytes);
+    const headers: Record<string, string> = {
+      "x-file-name": encodeURIComponent(params.name || "attachment"),
+    };
+    if (params.mime?.trim()) {
+      headers["x-file-mime"] = params.mime.trim();
+    }
+    try {
+      return await mod.invoke<DraggedOsItemNative>("stage_local_attachment", raw, { headers });
+    } catch (err) {
+      throw new Error(typeof err === "string" ? err : (err as Error)?.message || String(err));
+    }
+  },
   localReadFile: async (params: {
     cwd?: string;
     path: string;

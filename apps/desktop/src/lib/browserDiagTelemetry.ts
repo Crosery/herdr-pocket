@@ -12,7 +12,12 @@ export type BrowserDiagKind =
   | "stage.geometry"
   | "cursor.state"
   | "tool.action"
-  | "thumb.quality";
+  | "thumb.quality"
+  | "blank.stage"
+  | "frame.cadence"
+  | "engine.select"
+  | "act.timing"
+  | "cookie.diff";
 
 export interface BrowserDiagEvent {
   ts: number;
@@ -71,6 +76,57 @@ export interface ThumbQualitySample {
   reason?: string;
 }
 
+export interface BlankStageSample {
+  engine: string;
+  spaceId?: string;
+  portalId?: string;
+  blankMs: number;
+  recovered: boolean;
+  reason?: string;
+}
+
+export interface FrameCadenceSample {
+  engine: string;
+  fpsAvg: number;
+  frameP95Ms: number;
+  frameMaxMs: number;
+  displayHz: number;
+  droppedFrames: number;
+  sampleCount: number;
+}
+
+export interface EngineSelectionSample {
+  engine: string;
+  reason: string;
+  spaceId?: string;
+  hostId?: string;
+  proprietaryCodecs?: boolean;
+  displayHz?: number;
+}
+
+export interface BrowserActTimingSample {
+  engine: string;
+  op: string;
+  ms: number;
+  ok: boolean;
+  fastOpen?: boolean;
+  direct?: boolean;
+  spaceId?: string;
+}
+
+export interface CookieSyncDiffSample {
+  target: string;
+  status: string;
+  totalRead?: number;
+  changed?: number;
+  unchanged?: number;
+  imported?: number;
+  domains?: number;
+  skipped?: number;
+  chunks?: number;
+  durationMs?: number;
+}
+
 export interface ScenarioReproSnapshot {
   engine: string;
   url?: string;
@@ -84,6 +140,7 @@ export interface ScenarioReproSnapshot {
 const MAX_DIAG_EVENTS = 80;
 const FILL_RATIO_WARN_THRESHOLD = 0.75;
 const events: BrowserDiagEvent[] = [];
+const lastThumbDiagSigBySpace = new Map<string, string>();
 
 const EXTRA_REDACTIONS: Array<[RegExp, string]> = [
   [/\b(Bearer|Basic)\s+[^\s;,"']+/gi, "$1 ***"],
@@ -251,13 +308,71 @@ export function trackBrowserToolAction(data: ToolActionSample): void {
   });
 }
 
-/** Records thumbnail pixel-quality guard outcomes (accepted vs rejected solid/collapsed frames). */
+/** Records thumbnail pixel-quality guard outcomes (accepted vs rejected solid/collapsed frames), deduplicating identical consecutive verdicts per space. */
 export function trackBrowserThumbQuality(data: ThumbQualitySample): void {
+  const sig = `${data.width}x${data.height}:${data.maxChannelStd.toFixed(2)}:${data.dominantRatio.toFixed(3)}:${data.accepted ? 1 : 0}:${data.reason ?? ""}`;
+  if (lastThumbDiagSigBySpace.get(data.spaceId) === sig) {
+    return;
+  }
+  lastThumbDiagSigBySpace.set(data.spaceId, sig);
+  if (lastThumbDiagSigBySpace.size > 64) {
+    const oldest = lastThumbDiagSigBySpace.keys().next().value;
+    if (oldest !== undefined) lastThumbDiagSigBySpace.delete(oldest);
+  }
   const level: "info" | "warn" = data.accepted ? "info" : "warn";
   const summary = data.accepted
     ? `缩略图校验通过 (${data.spaceId}, ${data.width}×${data.height}, std=${data.maxChannelStd.toFixed(1)})`
     : `拦截异常缩略图 (${data.spaceId}, ${data.width}×${data.height}, std=${data.maxChannelStd.toFixed(1)}, dom=${(data.dominantRatio * 100).toFixed(1)}%, reason=${data.reason ?? "invalid"})`;
   pushDiagEvent("thumb.quality", level, summary, { ...data });
+}
+
+/** Records blank/white-stage wait duration before first valid painted frame commits. */
+export function trackBrowserBlankStage(data: BlankStageSample): void {
+  const blankMs = Math.max(0, Math.round(data.blankMs));
+  const level: "info" | "warn" = !data.recovered || blankMs >= 500 ? "warn" : "info";
+  const summary = `[${data.engine}] 舞台白屏等待 ${blankMs}ms${data.recovered ? "（已恢复首帧）" : "（尚未出帧）"}${data.reason ? ` · ${data.reason}` : ""}`;
+  pushDiagEvent("blank.stage", level, summary, { ...data, blankMs });
+}
+
+/** Records rolling frame cadence (avg fps, p95/max frame interval, display Hz, dropped frames). */
+export function trackBrowserFrameCadence(data: FrameCadenceSample): void {
+  const fpsAvg = Number(Math.max(0, data.fpsAvg).toFixed(1));
+  const frameP95Ms = Number(Math.max(0, data.frameP95Ms).toFixed(1));
+  const frameMaxMs = Number(Math.max(0, data.frameMaxMs).toFixed(1));
+  const anomalous = frameMaxMs >= 100 || (data.displayHz >= 90 && fpsAvg > 0 && fpsAvg < 30);
+  const level: "info" | "warn" = anomalous ? "warn" : "info";
+  const summary = `[${data.engine}] 帧率采样 avg=${fpsAvg}fps (屏幕 ${data.displayHz}Hz, p95=${frameP95Ms}ms, max=${frameMaxMs}ms, 丢帧=${data.droppedFrames})`;
+  pushDiagEvent("frame.cadence", level, summary, {
+    ...data,
+    fpsAvg,
+    frameP95Ms,
+    frameMaxMs,
+  });
+}
+
+/** Records why a specific browser rendering engine (`cef`, `cdp`, `native`) was chosen for a space. */
+export function trackBrowserEngineSelection(data: EngineSelectionSample): void {
+  const summary = `[${data.engine}] 引擎选择：${data.reason}${typeof data.displayHz === "number" ? ` (${data.displayHz}Hz)` : ""}`;
+  pushDiagEvent("engine.select", "info", summary, { ...data });
+}
+
+/** Records `browser.act` timing breakdown so slow local browser actions are immediately visible. */
+export function trackBrowserActBreakdown(data: BrowserActTimingSample): void {
+  const ms = Math.max(0, Math.round(data.ms));
+  const level: "info" | "warn" = !data.ok || ms >= 800 ? "warn" : "info";
+  const summary = `[${data.engine}] browser.act(${data.op}) ${ms}ms · ${data.ok ? "ok" : "fail"}${data.fastOpen ? " [fastOpen]" : ""}`;
+  pushDiagEvent("act.timing", level, summary, { ...data, ms });
+}
+
+/** Records incremental cookie sync diff statistics (counts & duration only, zero secret values). */
+export function trackBrowserCookieSyncDiff(data: CookieSyncDiffSample): void {
+  const durationMs = typeof data.durationMs === "number" ? Math.max(0, Math.round(data.durationMs)) : undefined;
+  const level: "info" | "warn" = typeof durationMs === "number" && durationMs >= 200 ? "warn" : "info";
+  const summary = `[cookie:${data.target}] ${data.status} (changed=${data.changed ?? data.imported ?? 0}, unchanged=${data.unchanged ?? 0}, chunks=${data.chunks ?? 0}${durationMs !== undefined ? `, ${durationMs}ms` : ""})`;
+  pushDiagEvent("cookie.diff", level, summary, {
+    ...data,
+    ...(durationMs !== undefined ? { durationMs } : {}),
+  });
 }
 
 /** Returns recent diagnostic events (oldest-to-newest, optionally capped to the latest `limit`). */
@@ -270,6 +385,7 @@ export function getRecentBrowserDiagEvents(limit?: number): BrowserDiagEvent[] {
 /** Clears the in-memory diagnostic ring buffer. */
 export function clearBrowserDiagEvents(): void {
   events.length = 0;
+  lastThumbDiagSigBySpace.clear();
 }
 
 function formatDiagTime(ts: number): string {

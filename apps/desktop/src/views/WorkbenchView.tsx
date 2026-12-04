@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import {
+  AlertTriangle,
   ArrowLeft,
   Blocks,
+  Check,
   ChevronDown,
   ChevronRight,
   Columns2,
@@ -19,16 +21,19 @@ import {
   Lock,
   PanelLeftClose,
   PanelLeftOpen,
+  Pencil,
   Pin,
   Plus,
   RotateCw,
   Rows2,
+  Save,
   Search,
   Sparkles,
   Trash2,
   X,
 } from "lucide-react";
-import type { Agent, FileEntry, RpcResult } from "@herdr-pocket/protocol";
+import { FILES_LIMITS, type Agent, type FileEntry, type RpcResult } from "@herdr-pocket/protocol";
+import "../styles/file-editor.css";
 import { EmptyState, PocketButton, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
 import { PocketAudioPlayer, PocketVideoPlayer } from "../components/PocketMediaPlayer";
 import { shouldFallbackFromLocalMediaError } from "../lib/mediaPlayerController";
@@ -101,6 +106,11 @@ import {
 } from "../lib/localFileActions";
 import { native } from "../lib/native";
 import { autoCookieSync } from "../lib/autoCookieSync";
+import {
+  formatNativeEngineBadge,
+  formatNativeEngineTitle,
+  useDisplayRefreshRate,
+} from "../lib/displayRefreshRate";
 import { useClientConfig } from "../lib/config";
 import { openAgentFileTarget } from "../lib/openFileTarget";
 import { buildPortalP2pUrl, fetchPortalFileP2p } from "../lib/portalClient";
@@ -186,12 +196,181 @@ function toFileUrl(filePath: string): string {
 
 function fileError(e: unknown): string {
   const err = e as RelayError;
-  if (err?.code === "unsupported") return "这台电脑的 herdr-pocket 版本太旧，还不能看文件：在那台电脑上运行 herdr-pocket update。";
-  if (err?.code === "forbidden") return err.message || "这个文件可能含有密钥（如 .env、私钥），为了安全不能查看。";
+  if (err?.code === "unsupported") return "这台电脑的 herdr-pocket 版本太旧，暂不支持该文件操作：在那台电脑上运行 herdr-pocket update。";
+  if (err?.code === "forbidden") return err.message || "这个文件可能含有密钥（如 .env、私钥），为了安全禁止操作。";
   if (err?.code === "not_found") return "找不到了：可能已被删除或改名，刷新文件树再试。";
-  if (err?.code === "bad_request") return err.message || "这个路径不能这样打开。";
+  if (err?.code === "conflict") return err.message || "文件已被外部修改，请先重新加载或选择覆盖保存。";
+  if (err?.code === "bad_request") return err.message || "这个路径不能这样操作。";
   if (err?.code === "offline" || err?.code === "timeout") return `${err.message}：那台电脑可能离线了。`;
-  return (e as Error)?.message || "读取失败";
+  return (e as Error)?.message || "操作失败";
+}
+
+const UTF8_ENCODER = new TextEncoder();
+
+export function utf8ByteLength(text: string): number {
+  return UTF8_ENCODER.encode(text).byteLength;
+}
+
+function formatFileBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  return `${bytes} B`;
+}
+
+export function normalizeRelWorkspacePath(p: string): string {
+  return p
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/^\/+|\/+$/g, "");
+}
+
+export function parentDirOfPath(relPath: string): string {
+  const clean = normalizeRelWorkspacePath(relPath);
+  const slash = clean.lastIndexOf("/");
+  return slash > 0 ? clean.slice(0, slash) : "";
+}
+
+export function matchesDeletedFilePath(
+  openPath: string,
+  deletedPath: string,
+  isDir: boolean,
+  agentCwd?: string,
+): boolean {
+  const del = normalizeRelWorkspacePath(deletedPath);
+  if (!del) return false;
+  const openNorm = openPath.replace(/\\/g, "/");
+  const isAbsLike = /^(\/|~\/|~|[A-Za-z]:[\\/])/.test(openNorm);
+  let openRel: string;
+  if (isAbsLike) {
+    if (!agentCwd) return false;
+    const cwdNorm = agentCwd.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (!cwdNorm || !openNorm.startsWith(`${cwdNorm}/`)) return false;
+    openRel = normalizeRelWorkspacePath(openNorm.slice(cwdNorm.length + 1));
+  } else {
+    openRel = normalizeRelWorkspacePath(openNorm);
+  }
+  if (!openRel) return false;
+  if (openRel === del) return true;
+  if (isDir && openRel.startsWith(`${del}/`)) return true;
+  return false;
+}
+
+export function resolveWorkspaceWritePath(
+  tabPath: string,
+  resolvedPath: string | undefined,
+  agentCwd?: string,
+): string | null {
+  const isAbsLike = (p: string) => /^(\/|~\/|~|[A-Za-z]:[\\/])/.test(p);
+  const rawTab = tabPath.replace(/\\/g, "/");
+  if (!isAbsLike(rawTab)) {
+    const candidate = normalizeRelWorkspacePath(resolvedPath && !isAbsLike(resolvedPath) ? resolvedPath : rawTab);
+    if (!candidate || candidate.split("/").includes("..")) return null;
+    return candidate;
+  }
+  if (agentCwd) {
+    const cwdNorm = agentCwd.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (cwdNorm && rawTab.startsWith(`${cwdNorm}/`)) {
+      const rel = normalizeRelWorkspacePath(rawTab.slice(cwdNorm.length + 1));
+      if (rel && !rel.split("/").includes("..")) return rel;
+    }
+  }
+  return null;
+}
+
+export interface FileEditEligibility {
+  canEdit: boolean;
+  reason?: string;
+  writePath: string | null;
+}
+
+export function evaluateFileEditability(input: {
+  hasAgent: boolean;
+  data: Pick<RpcResult<"files.read">, "path" | "binary" | "kind" | "truncated" | "text"> | null;
+  text: string;
+  textComplete: boolean;
+  loadWarning: { cappedBySafetyCeiling: boolean; stalled: boolean; partialErrorMessage: string | null } | null;
+  tabPath: string;
+  agentCwd?: string;
+}): FileEditEligibility {
+  if (!input.hasAgent) {
+    return { canEdit: false, reason: "当前文件没有关联在线 Agent", writePath: null };
+  }
+  if (!input.data) {
+    return { canEdit: false, reason: "文件尚未加载完成", writePath: null };
+  }
+  const isNonTextKind = Boolean(input.data.kind && input.data.kind !== "text");
+  if (input.data.binary || isNonTextKind || input.data.text === undefined) {
+    return { canEdit: false, reason: "仅支持编辑纯文本或代码文件", writePath: null };
+  }
+  if (
+    !input.textComplete ||
+    input.data.truncated ||
+    input.loadWarning?.cappedBySafetyCeiling ||
+    input.loadWarning?.stalled ||
+    Boolean(input.loadWarning?.partialErrorMessage)
+  ) {
+    return { canEdit: false, reason: "文件未完整加载或已截断，禁止在线编辑", writePath: null };
+  }
+  if (utf8ByteLength(input.text) > FILES_LIMITS.writeMax) {
+    return {
+      canEdit: false,
+      reason: `文件超过 ${Math.round(FILES_LIMITS.writeMax / (1024 * 1024))} MB 在线编辑上限`,
+      writePath: null,
+    };
+  }
+  const writePath = resolveWorkspaceWritePath(input.tabPath, input.data.path, input.agentCwd);
+  if (!writePath) {
+    return { canEdit: false, reason: "仅支持编辑 Agent 工作目录内的文件", writePath: null };
+  }
+  return { canEdit: true, writePath };
+}
+
+export function applyEditorTabIndent(
+  value: string,
+  selectionStart: number,
+  selectionEnd: number,
+  shiftKey: boolean,
+): { value: string; selectionStart: number; selectionEnd: number } {
+  const start = Math.max(0, Math.min(value.length, selectionStart));
+  const end = Math.max(start, Math.min(value.length, selectionEnd));
+  if (!shiftKey) {
+    const selected = value.slice(start, end);
+    if (start === end || !selected.includes("\n")) {
+      const next = `${value.slice(0, start)}  ${value.slice(end)}`;
+      return { value: next, selectionStart: start + 2, selectionEnd: start + 2 };
+    }
+    const lineStart = value.lastIndexOf("\n", start - 1) + 1;
+    const block = value.slice(lineStart, end);
+    const lines = block.split("\n");
+    const indented = lines.map((line) => `  ${line}`).join("\n");
+    const next = `${value.slice(0, lineStart)}${indented}${value.slice(end)}`;
+    return {
+      value: next,
+      selectionStart: start + 2,
+      selectionEnd: end + lines.length * 2,
+    };
+  }
+  const lineStart = value.lastIndexOf("\n", start - 1) + 1;
+  const block = value.slice(lineStart, end);
+  const lines = block.split("\n");
+  let removedFirst = 0;
+  let removedTotal = 0;
+  const outdented = lines
+    .map((line, idx) => {
+      let remove = 0;
+      if (line.startsWith("  ")) remove = 2;
+      else if (line.startsWith("\t") || line.startsWith(" ")) remove = 1;
+      if (idx === 0) removedFirst = remove;
+      removedTotal += remove;
+      return line.slice(remove);
+    })
+    .join("\n");
+  const next = `${value.slice(0, lineStart)}${outdented}${value.slice(end)}`;
+  return {
+    value: next,
+    selectionStart: Math.max(lineStart, start - removedFirst),
+    selectionEnd: Math.max(lineStart, end - removedTotal),
+  };
 }
 
 function openTab(tab: WbTab, opts?: { fromAgentKey?: string }): void {
@@ -270,10 +449,12 @@ export function FileTree({
   agent,
   onOpen,
   onOpenSplit,
+  onDeleted,
 }: {
   agent: Agent;
   onOpen: (path: string, name: string, absPath?: string) => void;
   onOpenSplit?: (path: string, name: string, direction: "right" | "down", absPath?: string) => void;
+  onDeleted?: (path: string, isDir: boolean) => void;
 }) {
   const toast = useToast();
   const files = useClientConfig().files;
@@ -283,6 +464,8 @@ export function FileTree({
   const [lists, setLists] = useState<Record<string, Listing | { error: string } | "loading">>({});
   const [open, setOpen] = useState<Set<string>>(new Set([""]));
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; path: string; name: string; absPath?: string; isDir: boolean } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ path: string; name: string; isDir: boolean } | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
     if (!ctxMenu) return;
@@ -303,8 +486,10 @@ export function FileTree({
   }, [ctxMenu]);
 
   const load = useCallback(
-    async (path: string) => {
-      setLists((p) => ({ ...p, [path]: "loading" }));
+    async (path: string, opts?: { silent?: boolean }) => {
+      if (!opts?.silent) {
+        setLists((p) => ({ ...p, [path]: "loading" }));
+      }
       try {
         const res = await rpcCall(agent.deviceId, "files.list", { agent: agent.key, path, hidden: files.showHidden, all: files.showIgnored });
         setLists((p) => ({ ...p, [path]: res }));
@@ -315,6 +500,62 @@ export function FileTree({
     },
     [agent.deviceId, agent.key, files.showHidden, files.showIgnored],
   );
+
+  const confirmDelete = useCallback(async () => {
+    if (!deleteTarget || deleting) return;
+    const target = deleteTarget;
+    setDeleting(true);
+    try {
+      await rpcCall(agent.deviceId, "files.delete", {
+        agent: agent.key,
+        path: target.path,
+        recursive: target.isDir,
+      });
+      setDeleteTarget(null);
+      if (target.isDir) {
+        const prefix = `${target.path}/`;
+        setOpen((prev) => {
+          const next = new Set<string>();
+          for (const item of prev) {
+            if (item !== target.path && !item.startsWith(prefix)) next.add(item);
+          }
+          return next;
+        });
+        setLists((prev) => {
+          const next: Record<string, Listing | { error: string } | "loading"> = {};
+          for (const [k, v] of Object.entries(prev)) {
+            if (k !== target.path && !k.startsWith(prefix)) next[k] = v;
+          }
+          return next;
+        });
+      }
+      const parentDir = parentDirOfPath(target.path);
+      await load(parentDir, { silent: true });
+      if (parentDir !== "") {
+        void load("", { silent: true });
+      }
+      const staleWbIds = wb
+        .get()
+        .tabs.filter(
+          (t) =>
+            t.kind === "file" &&
+            t.agent === agent.key &&
+            matchesDeletedFilePath(t.path, target.path, target.isDir, agent.cwd),
+        )
+        .map((t) => t.id);
+      if (staleWbIds.length > 0) closeTabs(staleWbIds);
+      onDeleted?.(target.path, target.isDir);
+      toast(target.isDir ? `已删除文件夹 ${target.name}` : `已删除 ${target.name}`);
+    } catch (e) {
+      toast(fileError(e), true);
+      if ((e as RelayError)?.code === "not_found") {
+        setDeleteTarget(null);
+        void load(parentDirOfPath(target.path), { silent: true });
+      }
+    } finally {
+      setDeleting(false);
+    }
+  }, [agent.cwd, agent.deviceId, agent.key, deleteTarget, deleting, load, onDeleted, toast]);
 
   useEffect(() => {
     setLists({});
@@ -466,7 +707,7 @@ export function FileTree({
                 style={{
                   position: "fixed",
                   left: Math.max(8, Math.min(ctxMenu.x, window.innerWidth - 220 - 8)),
-                  top: Math.max(8, Math.min(ctxMenu.y, window.innerHeight - 260)),
+                  top: Math.max(8, Math.min(ctxMenu.y, window.innerHeight - 310)),
                   width: 220,
                 }}
                 onPointerDown={(ev) => ev.stopPropagation()}
@@ -599,11 +840,83 @@ export function FileTree({
                     </button>
                   </>
                 ) : null}
+                {(!ctxMenu.isDir || canLocalItem) ? <div className="menu-sep" /> : null}
+                <button
+                  type="button"
+                  className="menu-item v3-menu-item"
+                  role="menuitem"
+                  onClick={() => {
+                    const t = ctxMenu;
+                    setCtxMenu(null);
+                    void copyToClipboard(t.absPath || t.path).then((ok) => toast(ok ? "路径已复制" : "复制失败", !ok));
+                  }}
+                >
+                  <Copy size={14} />
+                  <span className="grow">复制路径</span>
+                </button>
+                <div className="menu-sep" />
+                <button
+                  type="button"
+                  className="menu-item v3-menu-item danger"
+                  role="menuitem"
+                  disabled={normalizeRelWorkspacePath(ctxMenu.path).split("/").some((seg) => seg.toLowerCase() === ".git")}
+                  title={normalizeRelWorkspacePath(ctxMenu.path).split("/").some((seg) => seg.toLowerCase() === ".git") ? "为防止仓库损坏，不能直接删除 .git 目录及其内容" : undefined}
+                  onClick={() => {
+                    const t = ctxMenu;
+                    setCtxMenu(null);
+                    setDeleteTarget({ path: t.path, name: t.name, isDir: t.isDir });
+                  }}
+                >
+                  <Trash2 size={14} />
+                  <span className="grow">{ctxMenu.isDir ? "删除文件夹" : "删除文件"}</span>
+                </button>
               </div>,
               document.body,
             );
           })()
         : null}
+      <PocketModal
+        open={deleteTarget !== null}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && !deleting) setDeleteTarget(null);
+        }}
+        title={deleteTarget?.isDir ? "删除文件夹" : "删除文件"}
+        subtitle={
+          deleteTarget?.isDir
+            ? "确认后将永久移除该文件夹及其中所有文件与子目录。"
+            : "确认后将永久删除该文件，操作无法撤销。"
+        }
+        width={440}
+      >
+        {deleteTarget ? (
+          <>
+            <div className="file-delete-target">
+              <span className="file-delete-target-icon">
+                {deleteTarget.isDir ? <Folder size={16} /> : <FileText size={16} />}
+              </span>
+              <div className="file-delete-target-meta">
+                <div className="file-delete-target-name truncate">{deleteTarget.name}</div>
+                <div className="file-delete-target-path mono">{deleteTarget.path}</div>
+              </div>
+            </div>
+            {deleteTarget.isDir ? (
+              <div className="file-delete-warn" role="alert">
+                <AlertTriangle size={15} />
+                <span>将递归删除该文件夹及其内全部内容，此操作不可撤销。</span>
+              </div>
+            ) : null}
+            <div className="file-modal-actions">
+              <PocketButton variant="ghost" disabled={deleting} onClick={() => setDeleteTarget(null)}>
+                取消
+              </PocketButton>
+              <PocketButton variant="danger" disabled={deleting} onClick={() => void confirmDelete()}>
+                <Trash2 size={14} />
+                <span>{deleting ? "正在删除…" : deleteTarget.isDir ? "确认删除文件夹" : "确认删除"}</span>
+              </PocketButton>
+            </div>
+          </>
+        ) : null}
+      </PocketModal>
     </div>
   );
 }
@@ -621,6 +934,14 @@ export interface FileViewerHeadState {
   preview: boolean;
   setPreview: (v: boolean) => void;
   openInBrowserUrl?: string | null;
+  canEdit?: boolean;
+  editDisabledReason?: string;
+  editing?: boolean;
+  dirty?: boolean;
+  saving?: boolean;
+  startEdit?: () => void;
+  saveEdit?: () => void;
+  cancelEdit?: () => void;
 }
 
 export function FileViewer({
@@ -647,6 +968,19 @@ export function FileViewer({
   const [data, setData] = useState<ReadResult | null>(null);
   const [text, setText] = useState("");
   const [textComplete, setTextComplete] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [saveRev, setSaveRev] = useState(0);
+  const [conflictOpen, setConflictOpen] = useState(false);
+  const [discardOpen, setDiscardOpen] = useState(false);
+  const [reloadingConflict, setReloadingConflict] = useState(false);
+  const mtimeSourceRef = useRef<"rpc" | "local">("rpc");
+  const lastFullTextRef = useRef("");
+  const savingRef = useRef(false);
+  const editorRef = useRef<HTMLTextAreaElement | null>(null);
+  const editorGutterRef = useRef<HTMLPreElement | null>(null);
+  const pendingExitPreviewRef = useRef<boolean | null>(null);
   const [loadWarning, setLoadWarning] = useState<{
     cappedBySafetyCeiling: boolean;
     stalled: boolean;
@@ -881,7 +1215,7 @@ export function FileViewer({
     return () => {
       alive = false;
     };
-  }, [agentCwd, agentDeviceId, agentKey, isHtml, isLocalOwner, tab.absPath, tab.path]);
+  }, [agentCwd, agentDeviceId, agentKey, isHtml, isLocalOwner, saveRev, tab.absPath, tab.path]);
 
   const resolvedHtmlSrcDoc = useMemo(
     () =>
@@ -1130,6 +1464,7 @@ export function FileViewer({
         }
       }
 
+      let usedLocalRead = false;
       const full = await loadFileFull(
         async ({ offset, maxBytes }) => {
           if (isLocalDevice) {
@@ -1139,7 +1474,10 @@ export function FileViewer({
                 offset,
                 maxBytes,
               });
-              if (localRes) return localRes;
+              if (localRes) {
+                usedLocalRead = true;
+                return localRes;
+              }
             } else if (curAgent) {
               const localRes = await native
                 .localReadFile({
@@ -1149,7 +1487,10 @@ export function FileViewer({
                   maxBytes,
                 })
                 .catch(() => null);
-              if (localRes) return localRes;
+              if (localRes) {
+                usedLocalRead = true;
+                return localRes;
+              }
             }
           }
           if (!curAgent) throw new Error("这个文件所在的 Agent 已经不在了。");
@@ -1225,6 +1566,8 @@ export function FileViewer({
       if (curAgent && res.path && res.path !== tab.path && isRelWorkspace) {
         updateResolvedFilePanePath(curAgent.key, tab.path, res.path, curAgent.cwd);
       }
+      mtimeSourceRef.current = usedLocalRead ? "local" : "rpc";
+      lastFullTextRef.current = full.text;
       setData(res);
       setText(full.text);
       setTextComplete(!res.binary && full.complete);
@@ -1258,6 +1601,13 @@ export function FileViewer({
     setError(null);
     setText("");
     setTextComplete(false);
+    setEditing(false);
+    setDraft("");
+    setSaving(false);
+    savingRef.current = false;
+    setConflictOpen(false);
+    setDiscardOpen(false);
+    pendingExitPreviewRef.current = null;
     setLoadWarning(null);
     setLoadProgress(null);
     const activeDirectUrl = localStreamUrl || p2pStreamUrl;
@@ -1300,6 +1650,211 @@ export function FileViewer({
     };
   }, [agentDeviceId, agentKey, fetchedBytes, isDirectFetchBinary, isDirectStreamMedia, localStreamUrl, p2pResolvedFor, p2pStreamUrl, read, remoteP2pKey, tab.absPath, tab.path]);
 
+  const editability = useMemo(
+    () =>
+      evaluateFileEditability({
+        hasAgent: Boolean(agentKey && agentDeviceId),
+        data,
+        text,
+        textComplete,
+        loadWarning,
+        tabPath: tab.path,
+        agentCwd,
+      }),
+    [agentCwd, agentDeviceId, agentKey, data, loadWarning, tab.path, text, textComplete],
+  );
+  const dirty = editing && draft !== text;
+
+  const startEdit = useCallback(() => {
+    if (!editability.canEdit) {
+      if (editability.reason) toast(editability.reason, true);
+      return;
+    }
+    setDraft(text);
+    setEditing(true);
+    setConflictOpen(false);
+    setDiscardOpen(false);
+    pendingExitPreviewRef.current = null;
+    requestAnimationFrame(() => {
+      editorRef.current?.focus();
+    });
+  }, [editability.canEdit, editability.reason, text, toast]);
+
+  const commitDiscardExit = useCallback(() => {
+    setDiscardOpen(false);
+    setEditing(false);
+    setDraft(text);
+    const pendingPreview = pendingExitPreviewRef.current;
+    pendingExitPreviewRef.current = null;
+    if (pendingPreview !== null) setPreview(pendingPreview);
+  }, [text]);
+
+  const cancelEdit = useCallback(() => {
+    if (!editing) return;
+    if (dirty) {
+      pendingExitPreviewRef.current = null;
+      setDiscardOpen(true);
+      return;
+    }
+    setEditing(false);
+    setDraft(text);
+  }, [dirty, editing, text]);
+
+  const requestPreviewMode = useCallback(
+    (nextPreview: boolean) => {
+      if (editing) {
+        if (dirty) {
+          pendingExitPreviewRef.current = nextPreview;
+          setDiscardOpen(true);
+          return;
+        }
+        setEditing(false);
+        setDraft(text);
+      }
+      setPreview(nextPreview);
+    },
+    [dirty, editing, text],
+  );
+
+  const saveEdit = useCallback(
+    async (force = false) => {
+      if (savingRef.current) return;
+      const curAgent = agentRef.current;
+      const writePath = editability.writePath;
+      if (!curAgent || !writePath) {
+        toast(editability.reason || "当前文件不支持在线保存", true);
+        return;
+      }
+      const bytes = utf8ByteLength(draft);
+      if (bytes > FILES_LIMITS.writeMax) {
+        toast(`文件内容超过 ${Math.round(FILES_LIMITS.writeMax / (1024 * 1024))} MB 保存上限`, true);
+        return;
+      }
+      savingRef.current = true;
+      setSaving(true);
+      try {
+        const curData = dataRef.current;
+        let expectedMtime = !force ? curData?.mtime : undefined;
+        // Reconcile Rust floor(mtimeMs) vs Node Math.round(mtimeMs) for files opened via local fast-path.
+        if (!force && expectedMtime !== undefined && mtimeSourceRef.current === "local") {
+          const probe = await rpcCall(curAgent.deviceId, "files.read", {
+            agent: curAgent.key,
+            path: writePath,
+            maxBytes: 4,
+            offset: 0,
+          }).catch(() => null);
+          if (
+            probe &&
+            curData &&
+            probe.size === curData.size &&
+            (probe.mtime === expectedMtime || probe.mtime === expectedMtime + 1)
+          ) {
+            expectedMtime = probe.mtime;
+            mtimeSourceRef.current = "rpc";
+          }
+        }
+        const saved = await rpcCall(curAgent.deviceId, "files.write", {
+          agent: curAgent.key,
+          path: writePath,
+          content: draft,
+          ...(force ? { force: true } : expectedMtime !== undefined ? { expectedMtime } : {}),
+        });
+        mtimeSourceRef.current = "rpc";
+        setText(draft);
+        setTextComplete(true);
+        setLoadWarning(null);
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                path: saved.path,
+                size: saved.size,
+                mtime: saved.mtime,
+                bytes: saved.size,
+                truncated: false,
+                text: draft,
+              }
+            : {
+                path: saved.path,
+                size: saved.size,
+                mtime: saved.mtime,
+                binary: false,
+                kind: "text",
+                truncated: false,
+                offset: 0,
+                bytes: saved.size,
+                text: draft,
+              },
+        );
+        if (isHtml && !isLocalOwner) setRemoteBundledHtml(null);
+        setSaveRev((v) => v + 1);
+        setConflictOpen(false);
+        toast("已保存");
+      } catch (e) {
+        const err = e as RelayError;
+        if (err?.code === "conflict") {
+          setConflictOpen(true);
+        } else {
+          toast(fileError(e), true);
+        }
+      } finally {
+        savingRef.current = false;
+        setSaving(false);
+      }
+    },
+    [draft, editability.reason, editability.writePath, isHtml, isLocalOwner, toast],
+  );
+
+  const reloadLatestFromConflict = useCallback(async () => {
+    if (reloadingConflict) return;
+    setReloadingConflict(true);
+    try {
+      const fresh = await read();
+      if (fresh) {
+        setDraft(lastFullTextRef.current);
+        setConflictOpen(false);
+        toast("已重新加载最新内容");
+      }
+    } catch (e) {
+      toast(fileError(e), true);
+    } finally {
+      setReloadingConflict(false);
+    }
+  }, [read, reloadingConflict, toast]);
+
+  const handleEditorKeyDown = useCallback(
+    (ev: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "s") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (dirty && !saving) void saveEdit(false);
+        return;
+      }
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        cancelEdit();
+        return;
+      }
+      if (ev.key === "Tab") {
+        ev.preventDefault();
+        const el = ev.currentTarget;
+        const applied = applyEditorTabIndent(el.value, el.selectionStart, el.selectionEnd, ev.shiftKey);
+        setDraft(applied.value);
+        requestAnimationFrame(() => {
+          if (editorRef.current) {
+            editorRef.current.setSelectionRange(applied.selectionStart, applied.selectionEnd);
+          }
+        });
+      }
+    },
+    [cancelEdit, dirty, saveEdit, saving],
+  );
+
+  const saveEditNoForce = useCallback(() => {
+    void saveEdit(false);
+  }, [saveEdit]);
+
   useEffect(() => {
     headStateCbRef.current?.({
       size: data?.size ?? fetchedSize ?? null,
@@ -1308,10 +1863,40 @@ export function FileViewer({
       canPreview: canPreviewText,
       previewLabel,
       preview,
-      setPreview,
+      setPreview: requestPreviewMode,
       openInBrowserUrl: isHtml ? activeHtmlUrl : undefined,
+      canEdit: editability.canEdit,
+      editDisabledReason: editability.reason,
+      editing,
+      dirty,
+      saving,
+      startEdit,
+      saveEdit: saveEditNoForce,
+      cancelEdit,
     });
-  }, [activeHtmlUrl, canPreviewText, data?.binary, data?.size, data?.text, fetchedBytes, fetchedSize, isDirectFetchBinary, isHtml, isMd, preview, previewLabel]);
+  }, [
+    activeHtmlUrl,
+    canPreviewText,
+    cancelEdit,
+    data?.binary,
+    data?.size,
+    data?.text,
+    dirty,
+    editability.canEdit,
+    editability.reason,
+    editing,
+    fetchedBytes,
+    fetchedSize,
+    isDirectFetchBinary,
+    isHtml,
+    isMd,
+    preview,
+    previewLabel,
+    requestPreviewMode,
+    saveEditNoForce,
+    saving,
+    startEdit,
+  ]);
 
   const hlStart = tab.line;
   const hlEnd = tab.endLine ?? tab.line;
@@ -1514,10 +2099,20 @@ export function FileViewer({
     </PocketButton>
   ) : null;
 
+  const draftLineCount = useMemo(() => (editing ? draft.split("\n").length : 0), [draft, editing]);
+  const draftByteSize = useMemo(() => (editing ? utf8ByteLength(draft) : 0), [draft, editing]);
+  const editorLineNumbers = useMemo(() => {
+    if (!editing) return "";
+    const out: string[] = [];
+    for (let i = 1; i <= draftLineCount; i += 1) out.push(String(i));
+    return out.join("\n");
+  }, [draftLineCount, editing]);
+
   const remoteDirectMedia = !isLocalOwner && isDirectStreamMedia ? p2pStreamUrl : null;
   const effectiveMediaSrc =
     (localStreamUrl || remoteDirectMedia) && isDirectStreamMedia ? (localStreamUrl || remoteDirectMedia) : blobUrl;
   const isFullFrameBody =
+    !editing &&
     !error &&
     Boolean(data || fetchedBytes || effectiveMediaSrc || activeHtmlUrl) &&
     ((preview &&
@@ -1526,31 +2121,63 @@ export function FileViewer({
       (remoteP2pKey === null || p2pResolvedFor === remoteP2pKey) &&
       Boolean(activeHtmlUrl || resolvedHtmlSrcDoc)) ||
       Boolean(blobUrl && isPdf));
-  const showTextTruncationNotice = shouldShowTextTruncationNotice({
-    isBinary: Boolean(data?.binary),
-    isHtmlPreviewWithUrl: Boolean(preview && isHtml && activeHtmlUrl),
-    cappedBySafetyCeiling: Boolean(loadWarning?.cappedBySafetyCeiling),
-    stalled: Boolean(loadWarning?.stalled),
-    partialError: Boolean(loadWarning?.partialErrorMessage),
-  });
+  const showTextTruncationNotice =
+    !editing &&
+    shouldShowTextTruncationNotice({
+      isBinary: Boolean(data?.binary),
+      isHtmlPreviewWithUrl: Boolean(preview && isHtml && activeHtmlUrl),
+      cappedBySafetyCeiling: Boolean(loadWarning?.cappedBySafetyCeiling),
+      stalled: Boolean(loadWarning?.stalled),
+      partialError: Boolean(loadWarning?.partialErrorMessage),
+    });
 
   return (
     <div className="viewer">
       {!embedded ? (
         <div className="viewer-head">
           <span className="mono truncate grow" title={tab.absPath || tab.path}>{tab.path}</span>
+          {editing && dirty ? (
+            <span className="file-head-dirty-pill">
+              <span className="file-head-dirty-dot" aria-hidden="true" />
+              <span>未保存</span>
+            </span>
+          ) : null}
           {(data?.size ?? fetchedSize) !== null && (data?.size ?? fetchedSize) !== undefined ? (
             <span className="faint num">
-              {(data?.size ?? fetchedSize)! >= 1024
-                ? `${Math.round((data?.size ?? fetchedSize)! / 1024)} KB`
-                : `${data?.size ?? fetchedSize} B`}
+              {formatFileBytes(editing ? draftByteSize : (data?.size ?? fetchedSize)!)}
             </span>
           ) : null}
           {canPreviewText ? (
             <div className="segmented">
-              <button className={preview ? "active" : ""} onClick={() => setPreview(true)}>{previewLabel}</button>
-              <button className={!preview ? "active" : ""} onClick={() => setPreview(false)}>源码</button>
+              <button type="button" className={!editing && preview ? "active" : ""} onClick={() => requestPreviewMode(true)}>{previewLabel}</button>
+              <button type="button" className={!editing && !preview ? "active" : ""} onClick={() => requestPreviewMode(false)}>源码</button>
+              {editability.canEdit ? (
+                <button type="button" className={editing ? "active" : ""} onClick={() => { if (!editing) startEdit(); }}>编辑</button>
+              ) : null}
             </div>
+          ) : editability.canEdit && !editing ? (
+            <PocketButton size="sm" variant="soft" onClick={startEdit} title="在线编辑该文件">
+              <Pencil size={12} />
+              <span>编辑</span>
+            </PocketButton>
+          ) : null}
+          {editing ? (
+            <>
+              <PocketButton size="sm" variant="ghost" disabled={saving} onClick={cancelEdit}>
+                <X size={12} />
+                <span>{dirty ? "放弃修改" : "退出编辑"}</span>
+              </PocketButton>
+              <PocketButton
+                size="sm"
+                variant="primary"
+                disabled={saving || !dirty}
+                onClick={() => void saveEdit(false)}
+                title={`保存（${platform === "macos" ? "⌘S" : "Ctrl+S"}）`}
+              >
+                <Save size={12} />
+                <span>{saving ? "保存中…" : "保存"}</span>
+              </PocketButton>
+            </>
           ) : null}
           {canRevealLocal ? (
             <>
@@ -1620,9 +2247,62 @@ export function FileViewer({
           </button>
         </div>
       ) : null}
-      <div className={`viewer-body${isFullFrameBody ? " is-frame" : ""}`}>
+      <div className={`viewer-body${editing ? " is-editing" : isFullFrameBody ? " is-frame" : ""}`}>
         {error ? (
           <div className="inline-alert" style={{ margin: 16 }}>{error}</div>
+        ) : editing ? (
+          <div
+            className="viewer-editor-shell"
+            onKeyDown={(ev) => {
+              if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "s") {
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (dirty && !saving) void saveEdit(false);
+              }
+            }}
+          >
+            <div className="viewer-editor-bar">
+              <span className="viewer-editor-meta mono">
+                {codeLang.toUpperCase()} · {draftLineCount} 行 · {formatFileBytes(draftByteSize)}
+              </span>
+              <span className="viewer-editor-hint">
+                {platform === "macos" ? "⌘S" : "Ctrl+S"} 保存 · Tab 缩进 · Esc 退出
+              </span>
+              {dirty ? (
+                <span className="file-head-dirty-pill">
+                  <span className="file-head-dirty-dot" aria-hidden="true" />
+                  <span>未保存</span>
+                </span>
+              ) : (
+                <span className="viewer-editor-clean-pill">
+                  <Check size={11} />
+                  <span>已同步</span>
+                </span>
+              )}
+            </div>
+            <div className="viewer-editor-wrap">
+              <pre ref={editorGutterRef} className="viewer-editor-gutter mono" aria-hidden="true">
+                {editorLineNumbers}
+              </pre>
+              <textarea
+                ref={editorRef}
+                className="viewer-editor mono"
+                value={draft}
+                spellCheck={false}
+                autoCapitalize="off"
+                autoComplete="off"
+                autoCorrect="off"
+                aria-label={`编辑 ${tab.title || tab.path}`}
+                onChange={(ev) => setDraft(ev.target.value)}
+                onScroll={(ev) => {
+                  if (editorGutterRef.current) {
+                    editorGutterRef.current.scrollTop = ev.currentTarget.scrollTop;
+                  }
+                }}
+                onKeyDown={handleEditorKeyDown}
+              />
+            </div>
+          </div>
         ) : effectiveMediaSrc && (isVideo || isVideoExt) ? (
           <PocketVideoPlayer
             src={effectiveMediaSrc}
@@ -1725,7 +2405,7 @@ export function FileViewer({
             <div className="faint" style={{ padding: 16 }}>读取中…</div>
           ) : activeHtmlUrl ? (
             <iframe
-              key={activeHtmlUrl}
+              key={`${activeHtmlUrl}#r${saveRev}`}
               sandbox="allow-scripts allow-same-origin"
               src={activeHtmlUrl}
               className="viewer-html-frame"
@@ -1796,6 +2476,65 @@ export function FileViewer({
           </div>
         ) : null}
       </div>
+      <PocketModal
+        open={conflictOpen}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && !saving && !reloadingConflict) setConflictOpen(false);
+        }}
+        title="文件已被外部修改"
+        subtitle="在你编辑期间，磁盘上的文件已被 Agent 或其他程序更新。请选择重新加载最新内容，或使用当前内容强制覆盖保存。"
+        width={460}
+      >
+        <div className="file-delete-target">
+          <span className="file-delete-target-icon">
+            <AlertTriangle size={16} />
+          </span>
+          <div className="file-delete-target-meta">
+            <div className="file-delete-target-name truncate">{tab.title || tab.path}</div>
+            <div className="file-delete-target-path mono">{editability.writePath || tab.path}</div>
+          </div>
+        </div>
+        <div className="file-modal-actions">
+          <PocketButton variant="ghost" disabled={saving || reloadingConflict} onClick={() => setConflictOpen(false)}>
+            取消
+          </PocketButton>
+          <PocketButton variant="soft" disabled={saving || reloadingConflict} onClick={() => void reloadLatestFromConflict()}>
+            <RotateCw size={13} />
+            <span>{reloadingConflict ? "重新加载中…" : "重新加载最新内容"}</span>
+          </PocketButton>
+          <PocketButton variant="danger" disabled={saving || reloadingConflict} onClick={() => void saveEdit(true)}>
+            <Save size={13} />
+            <span>{saving ? "覆盖保存中…" : "强制覆盖保存"}</span>
+          </PocketButton>
+        </div>
+      </PocketModal>
+      <PocketModal
+        open={discardOpen}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) {
+            pendingExitPreviewRef.current = null;
+            setDiscardOpen(false);
+          }
+        }}
+        title="放弃未保存的修改？"
+        subtitle="当前文件包含尚未保存的改动，退出编辑模式将丢失这些更改。"
+        width={420}
+      >
+        <div className="file-modal-actions">
+          <PocketButton
+            variant="ghost"
+            onClick={() => {
+              pendingExitPreviewRef.current = null;
+              setDiscardOpen(false);
+            }}
+          >
+            继续编辑
+          </PocketButton>
+          <PocketButton variant="danger" onClick={commitDiscardExit}>
+            放弃修改
+          </PocketButton>
+        </div>
+      </PocketModal>
     </div>
   );
 }
@@ -1918,6 +2657,7 @@ export function WebPane({
   const activeRef = useRef(active);
   activeRef.current = active;
   const lastGeomKeyRef = useRef("");
+  const displayHz = useDisplayRefreshRate();
 
   const openTabsForOmnibox = useMemo(
     () =>
@@ -2278,7 +3018,8 @@ export function WebPane({
         zoom={parity.zoom}
         viewportPreset={parity.activeViewportPreset}
         annotationCount={parity.pageAnnotations.length}
-        engineLabel={supported && !localPath && !isBlankStart ? "原生 60fps" : undefined}
+        engineLabel={supported && !localPath && !isBlankStart ? formatNativeEngineBadge(displayHz) : undefined}
+        engineTitle={formatNativeEngineTitle(displayHz)}
         engineTone="native"
         grabActive={parity.grabState.status !== "idle" && parity.grabState.intent === "copy"}
         annotateActive={parity.grabState.status !== "idle" && parity.grabState.intent === "annotate"}

@@ -977,6 +977,29 @@ function parseClaudeModelCapabilities(
   return map;
 }
 
+function lookupClaudeCapability(
+  caps: Record<string, string[]>,
+  modelId: string,
+): string[] | undefined {
+  const capKey = stripModelEffortSuffix(modelId).replace(/\[(?:\d+(?:\.\d+)?[kmg])\]$/i, "").toLowerCase();
+  if (!capKey) return undefined;
+  if (Object.hasOwn(caps, capKey)) return caps[capKey];
+  const leaf = capKey.includes("/") ? capKey.slice(capKey.lastIndexOf("/") + 1) : capKey;
+  if (!leaf) return undefined;
+  if (leaf !== capKey && Object.hasOwn(caps, leaf)) return caps[leaf];
+  let matched: string[] | undefined;
+  for (const [k, v] of Object.entries(caps)) {
+    const kLeaf = k.includes("/") ? k.slice(k.lastIndexOf("/") + 1) : k;
+    if (kLeaf !== leaf) continue;
+    if (!matched) {
+      matched = v;
+    } else if (matched.length !== v.length || matched.some((lvl, idx) => lvl !== v[idx])) {
+      return undefined;
+    }
+  }
+  return matched;
+}
+
 function readLocalConfiguredDetails(homeDir = homedir()): {
   models: AgentModelOption[];
   thinkingByHarness: Record<string, string>;
@@ -1003,26 +1026,43 @@ function readLocalConfiguredDetails(homeDir = homedir()): {
       if (typeof json.effortLevel === "string" && json.effortLevel.trim()) {
         thinkingByHarness.claude = json.effortLevel.trim().toLowerCase();
       }
+      const seenClaudeIds = new Set<string>();
+      const pushClaudeModel = (rawId: unknown, rawLabel?: unknown) => {
+        if (typeof rawId !== "string") return;
+        const id = rawId.trim();
+        if (!id || /^sk-|^https?:\/\//i.test(id)) return;
+        const low = id.toLowerCase();
+        if (seenClaudeIds.has(low)) return;
+        seenClaudeIds.add(low);
+        const capLevels = lookupClaudeCapability(claudeCapabilities, id);
+        const label = typeof rawLabel === "string" && rawLabel.trim() ? rawLabel.trim() : id;
+        out.push({
+          id,
+          label,
+          provider: "claude",
+          ...(capLevels?.length ? { reasoning: true, thinkingLevels: capLevels } : {}),
+          source: "catalog",
+        });
+      };
       const keys = [
         json.model,
         env.ANTHROPIC_MODEL,
+        env.ANTHROPIC_SMALL_FAST_MODEL,
         env.ANTHROPIC_DEFAULT_OPUS_MODEL,
         env.ANTHROPIC_DEFAULT_SONNET_MODEL,
         env.ANTHROPIC_DEFAULT_HAIKU_MODEL,
+        env.ANTHROPIC_DEFAULT_FABLE_MODEL,
       ];
-      for (const v of keys) {
-        if (typeof v !== "string") continue;
-        const id = v.trim();
-        if (id && !/^sk-|^https?:\/\//i.test(id)) {
-          const capKey = stripModelEffortSuffix(id).replace(/\[(?:\d+(?:\.\d+)?[kmg])\]$/i, "").toLowerCase();
-          const capLevels = claudeCapabilities[capKey];
-          out.push({
-            id,
-            label: id,
-            provider: "claude",
-            ...(capLevels?.length ? { reasoning: true, thinkingLevels: capLevels } : {}),
-            source: "catalog",
-          });
+      for (const v of keys) pushClaudeModel(v);
+      const picker = json.modelPicker && typeof json.modelPicker === "object" ? (json.modelPicker as Record<string, unknown>) : null;
+      if (Array.isArray(picker?.options)) {
+        for (const item of picker.options) {
+          if (typeof item === "string") {
+            pushClaudeModel(item);
+          } else if (item && typeof item === "object") {
+            const rec = item as Record<string, unknown>;
+            pushClaudeModel(rec.model ?? rec.id, rec.label);
+          }
         }
       }
     } catch {
@@ -1857,8 +1897,7 @@ export async function getAgentModels(
     });
   let mergedThinkingLevels = [...resolvedThinkingLevels];
   if (hNorm === "claude" && finalModel) {
-    const capKey = stripModelEffortSuffix(finalModel).replace(/\[(?:\d+(?:\.\d+)?[kmg])\]$/i, "").toLowerCase();
-    const declared = localCfg.claudeCapabilities[capKey];
+    const declared = lookupClaudeCapability(localCfg.claudeCapabilities, finalModel);
     if (declared?.length) {
       for (const lvl of declared) {
         if (!mergedThinkingLevels.includes(lvl)) mergedThinkingLevels.push(lvl);

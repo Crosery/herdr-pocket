@@ -62,7 +62,8 @@ import {
 import { allAgents, applyThemeAttribute, liveStore, settingsStore, spacedTitle, updateSettings } from "./lib/store";
 import { useEnergyAttributes, useViewportTier } from "./lib/layout";
 import { clientConfigStore, startClientConfig } from "./lib/config";
-import { autoCookieSync } from "./lib/autoCookieSync";
+import { autoCookieSync, installAutoCookieUserActivityTracker } from "./lib/autoCookieSync";
+import { shellStore, tabLeaves } from "./shell/shellStore";
 import { logger } from "./lib/log";
 import { installGlobalActionTelemetry } from "./lib/actionTelemetry";
 import { startDesktopPerfTelemetry } from "./lib/perfTelemetry";
@@ -325,6 +326,7 @@ function PocketAppShell() {
       if (!alive) return;
 
       if (isTauri() && native.cookieImportSupported()) {
+        const offUserActivity = installAutoCookieUserActivityTracker();
         void autoCookieSync.syncTarget({
           target: "native",
           isLocalHost: true,
@@ -333,6 +335,9 @@ function PocketAppShell() {
         });
         const onAutoCookieRefresh = () => {
           if (typeof document !== "undefined" && document.hidden) return;
+          // Only refresh native WKWebView cookies on window focus when at least one native browser
+          // pane (top-level or split-pane leaf) is open — avoids background cookie work while chatting/coding.
+          if (!shellStore.get().tabs.some((t) => tabLeaves(t).some((leaf) => leaf.content.kind === "web"))) return;
           void autoCookieSync.syncTarget({
             target: "native",
             isLocalHost: true,
@@ -343,6 +348,7 @@ function PocketAppShell() {
         window.addEventListener("focus", onAutoCookieRefresh);
         document.addEventListener("visibilitychange", onAutoCookieRefresh);
         cleanupAutoCookieListeners = () => {
+          offUserActivity();
           window.removeEventListener("focus", onAutoCookieRefresh);
           document.removeEventListener("visibilitychange", onAutoCookieRefresh);
         };

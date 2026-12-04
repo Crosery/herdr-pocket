@@ -312,6 +312,13 @@ export function isHttpsOrigin(): boolean {
   return typeof window !== "undefined" && window.location?.protocol === "https:";
 }
 
+/** True when an address refers strictly to this machine's loopback interface (never remote P2P). */
+export function isLoopbackAddr(addr: string): boolean {
+  const trimmed = addr.trim().toLowerCase();
+  const bare = trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+  return bare === "127.0.0.1" || bare === "localhost" || bare === "::1";
+}
+
 function decodeBase64(b64: string): Uint8Array {
   if (typeof Buffer !== "undefined") {
     return new Uint8Array(Buffer.from(b64, "base64"));
@@ -1329,7 +1336,11 @@ export class DirectLink {
     const signalWebRtc = typeof opts === "object" && opts !== null ? opts.signalWebRtc : undefined;
     const httpsBrowser = !native.available() && isHttpsOrigin();
 
-    if (preferLoopback && offer) {
+    if (preferLoopback) {
+      // Local hostd MUST strictly use 127.0.0.1 loopback — never fall through to WebRTC STUN or LAN P2P probing.
+      if (!offer) {
+        throw new DirectError("offline", "本机直连引导不可用");
+      }
       const key = decodeBase64(offer.key);
       const candidates = ["127.0.0.1", ...offer.addrs.filter((a) => a !== "127.0.0.1")];
       if (!candidates.length) throw new DirectError("offline", "没有可直连的本地地址");

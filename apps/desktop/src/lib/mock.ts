@@ -1,4 +1,5 @@
 import {
+  FILES_LIMITS,
   OPENAI_REALTIME_VOICES,
   clampThinkingLevel,
   extractModelExplicitEffort,
@@ -298,7 +299,7 @@ const DEMO_TERMINALS: Record<string, string[]> = {
   ],
 };
 
-const DEMO_FILES: Array<{ dir: string; name: string; kind: "file" | "dir"; size?: number; private?: boolean; ignored?: boolean; hidden?: boolean; gitStatus?: "M" | "A" | "D" | "R" | "U" | "?"; body?: string }> = [
+const DEMO_FILES: Array<{ dir: string; name: string; kind: "file" | "dir"; size?: number; mtime?: number; private?: boolean; ignored?: boolean; hidden?: boolean; gitStatus?: "M" | "A" | "D" | "R" | "U" | "?"; body?: string }> = [
   { dir: "", name: "src", kind: "dir", gitStatus: "M" },
   { dir: "", name: "docs", kind: "dir" },
   { dir: "", name: "node_modules", kind: "dir", ignored: true },
@@ -1578,7 +1579,7 @@ export const mockApi = {
         path,
         entries: all
           .sort((a, b) => Number(b.kind === "dir") - Number(a.kind === "dir") || a.name.localeCompare(b.name))
-          .map(({ dir: _d, body: _b, ...e }) => ({ ...e, path: path ? `${path}/${e.name}` : e.name, mtime: now - 30 * min })),
+          .map(({ dir: _d, body: _b, mtime, ...e }) => ({ ...e, path: path ? `${path}/${e.name}` : e.name, mtime: mtime ?? now - 30 * min })),
         truncated: false,
       };
     }
@@ -1592,21 +1593,120 @@ export const mockApi = {
           (f) => f.kind === "file" && !f.ignored && !f.private && (fullPath(f) === req || fullPath(f).endsWith(suffix)),
         );
       }
-      if (!hit || hit.kind !== "file") throw new Error("没有这个文件");
-      if (hit.private) throw new Error("这个文件可能含有密钥，不能查看");
+      if (!hit || hit.kind !== "file") throw Object.assign(new Error("没有这个文件"), { code: "not_found" });
+      if (hit.private) throw Object.assign(new Error("这个文件可能含有密钥，不能查看"), { code: "forbidden" });
       const text = hit.body ?? "";
+      const byteSize = new TextEncoder().encode(text).byteLength;
       const resolvedPath = fullPath(hit);
       return {
         path: resolvedPath,
-        size: text.length,
-        mtime: now - 30 * min,
+        size: byteSize,
+        mtime: hit.mtime ?? now - 30 * min,
         binary: false,
+        kind: "text" as const,
         truncated: false,
         offset: 0,
-        bytes: text.length,
+        bytes: byteSize,
         text,
         language: hit.name.split(".").pop(),
       };
+    }
+    if (method === "files.write") {
+      const fullPath = (f: (typeof DEMO_FILES)[number]) => (f.dir ? `${f.dir}/${f.name}` : f.name);
+      const raw = String(params.path ?? "").replace(/\\/g, "/");
+      if (!raw || raw.includes("\0") || /^(\/|~\/|~|[A-Za-z]:)/.test(raw)) {
+        throw Object.assign(new Error("路径要相对于 agent 的工作目录"), { code: "bad_request" });
+      }
+      const parts = raw.split("/").filter((seg) => seg && seg !== ".");
+      if (parts.length === 0) throw Object.assign(new Error("需要有效的文件路径"), { code: "bad_request" });
+      if (parts.includes("..")) throw Object.assign(new Error("不能访问工作目录以外的文件"), { code: "forbidden" });
+      if (parts.some((seg) => seg.toLowerCase() === ".git")) {
+        throw Object.assign(new Error("为防止仓库损坏与安全风险，禁止写入 .git 目录及其内容"), { code: "forbidden" });
+      }
+      if (parts.some((seg) => /^(\.env(\.(?!example$|sample$|template$|dist$).+)?|\.ssh|hostd\.json|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|.+\.(pem|key|p12|pfx|keystore|jks|kdbx))$/i.test(seg))) {
+        throw Object.assign(new Error("这个文件可能存有密钥或敏感配置，禁止写入"), { code: "forbidden" });
+      }
+      if (typeof params.content !== "string") {
+        throw Object.assign(new Error("content 必须是文字内容"), { code: "bad_request" });
+      }
+      const byteSize = new TextEncoder().encode(params.content).byteLength;
+      if (byteSize > FILES_LIMITS.writeMax) {
+        throw Object.assign(new Error("文件内容超过 5 MB 写入上限"), { code: "bad_request" });
+      }
+      const rel = parts.join("/");
+      const hit = DEMO_FILES.find((f) => fullPath(f) === rel);
+      if (hit?.kind === "dir") {
+        throw Object.assign(new Error("这是一个目录，不能按文件写入"), { code: "bad_request" });
+      }
+      if (hit?.private) {
+        throw Object.assign(new Error("这个文件可能存有密钥或敏感配置，禁止写入"), { code: "forbidden" });
+      }
+      const curMtime = hit ? (hit.mtime ?? now - 30 * min) : undefined;
+      if (typeof params.expectedMtime === "number" && Number.isFinite(params.expectedMtime) && !params.force) {
+        if (curMtime === undefined || Math.round(curMtime) !== Math.round(params.expectedMtime)) {
+          throw Object.assign(new Error("文件已被外部修改，请先重新加载或选择覆盖保存"), { code: "conflict" });
+        }
+      }
+      const nextMtime = Math.max(Date.now(), (curMtime ?? 0) + 1);
+      if (hit) {
+        hit.body = params.content;
+        hit.size = byteSize;
+        hit.mtime = nextMtime;
+        hit.gitStatus = "M";
+      } else {
+        const dir = parts.slice(0, -1).join("/");
+        const name = parts[parts.length - 1]!;
+        if (dir && !DEMO_FILES.some((f) => f.kind === "dir" && fullPath(f) === dir)) {
+          throw Object.assign(new Error("目标父目录不存在"), { code: "not_found" });
+        }
+        DEMO_FILES.push({ dir, name, kind: "file", size: byteSize, mtime: nextMtime, gitStatus: "?", body: params.content });
+      }
+      return { path: rel, size: byteSize, mtime: nextMtime };
+    }
+    if (method === "files.delete") {
+      const fullPath = (f: (typeof DEMO_FILES)[number]) => (f.dir ? `${f.dir}/${f.name}` : f.name);
+      const raw = String(params.path ?? "").replace(/\\/g, "/");
+      if (raw.includes("\0") || /^(\/|~\/|~|[A-Za-z]:)/.test(raw)) {
+        throw Object.assign(new Error("路径要相对于 agent 的工作目录"), { code: "bad_request" });
+      }
+      const parts = raw.split("/").filter((seg) => seg && seg !== ".");
+      if (parts.length === 0) throw Object.assign(new Error("不能删除工作区根目录"), { code: "forbidden" });
+      if (parts.includes("..")) throw Object.assign(new Error("不能删除工作目录以外的文件"), { code: "forbidden" });
+      if (parts.some((seg) => seg.toLowerCase() === ".git")) {
+        throw Object.assign(new Error("为防止仓库损坏，不能直接删除 .git 目录及其内容"), { code: "forbidden" });
+      }
+      const isMockProtectedSeg = (seg: string) =>
+        /^(\.git|\.env(\.(?!example$|sample$|template$|dist$).+)?|\.ssh|hostd\.json|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|.+\.(pem|key|p12|pfx|keystore|jks|kdbx))$/i.test(seg);
+      if (parts.some(isMockProtectedSeg)) {
+        throw Object.assign(new Error("这个路径可能存有密钥或敏感配置，禁止删除"), { code: "forbidden" });
+      }
+      const rel = parts.join("/");
+      const idx = DEMO_FILES.findIndex((f) => fullPath(f) === rel);
+      if (idx < 0) throw Object.assign(new Error("没有这个文件或目录"), { code: "not_found" });
+      const target = DEMO_FILES[idx]!;
+      if (target.private) throw Object.assign(new Error("这个路径可能存有密钥或敏感配置，禁止删除"), { code: "forbidden" });
+      if (target.kind === "dir") {
+        const descendants = DEMO_FILES.filter((f) => f.dir === rel || f.dir.startsWith(`${rel}/`));
+        if (descendants.length > 0 && !params.recursive) {
+          throw Object.assign(new Error("目录非空，需要确认递归删除"), { code: "bad_request" });
+        }
+        for (const desc of descendants) {
+          const descSegs = fullPath(desc).split("/").filter(Boolean);
+          if (desc.private || descSegs.some(isMockProtectedSeg)) {
+            throw Object.assign(new Error(`目录内包含受保护的敏感文件或配置（${desc.name}），禁止递归删除`), { code: "forbidden" });
+          }
+        }
+        for (let i = DEMO_FILES.length - 1; i >= 0; i -= 1) {
+          const item = DEMO_FILES[i]!;
+          const fp = fullPath(item);
+          if (fp === rel || item.dir === rel || item.dir.startsWith(`${rel}/`)) {
+            DEMO_FILES.splice(i, 1);
+          }
+        }
+        return { path: rel, kind: "dir" as const };
+      }
+      DEMO_FILES.splice(idx, 1);
+      return { path: rel, kind: "file" as const };
     }
     if (method === "herdr.doc.get") {
       const entry = demoHerdrDocs[to];

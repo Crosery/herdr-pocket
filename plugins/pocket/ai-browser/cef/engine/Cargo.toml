@@ -26,6 +26,7 @@ path = "src/bin/bundle-cef.rs"
 default = ["sandbox"]
 sandbox = ["cef/sandbox"]
 accelerated_osr = ["cef/accelerated_osr"]
+proprietary_codecs = []
 
 [dependencies]
 # Chromium 158 bindings maintained by Tauri team (Apache-2.0 OR MIT, AGPL-3.0 compatible).

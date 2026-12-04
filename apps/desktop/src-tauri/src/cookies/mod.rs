@@ -91,6 +91,8 @@ pub struct CookieAutoSyncRequest {
     pub last_fingerprint: Option<String>,
     #[serde(default)]
     pub interactive: Option<bool>,
+    #[serde(default)]
+    pub force: Option<bool>,
     #[serde(default, alias = "reload_panels")]
     pub reload_panels: Option<bool>,
 }
@@ -112,6 +114,12 @@ pub struct CookieAutoSyncResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub unchanged: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunks: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
@@ -125,8 +133,148 @@ impl CookieAutoSyncResult {
             imported: None,
             domains: None,
             skipped: None,
+            unchanged: None,
+            duration_ms: None,
+            chunks: None,
             reason: reason.map(|r| crate::redact::line(&r, 240)),
         }
+    }
+}
+
+/// Maximum number of `NSHTTPCookie` writes dispatched in a single AppKit main-thread slice.
+/// Keeping each slice <= 32 cookies caps main-thread work to ~1-2ms so 120Hz rendering never stalls.
+pub const MAC_COOKIE_WRITE_CHUNK_SIZE: usize = 32;
+/// Off-main-thread pacing yield between consecutive `WKHTTPCookieStore` chunks (ms).
+pub const MAC_COOKIE_WRITE_CHUNK_YIELD_MS: u64 = 10;
+
+/// Partitions `total` cookie writes into bounded `[start..end)` chunk ranges.
+pub fn plan_cookie_write_chunks(total: usize, chunk_size: usize) -> Vec<std::ops::Range<usize>> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let step = chunk_size.max(1);
+    let mut out = Vec::with_capacity(total.div_ceil(step));
+    let mut start = 0;
+    while start < total {
+        let end = (start + step).min(total);
+        out.push(start..end);
+        start = end;
+    }
+    out
+}
+
+/// Content-hash incremental diff cache keyed by `(target_key, source_id)`.
+/// Stores ONLY SHA-256 digests of cookie payloads — never plaintext cookie values.
+#[derive(Debug, Default)]
+pub struct CookieSyncDiffCache {
+    by_target: HashMap<String, (String, HashMap<(String, String, String), [u8; 32]>)>,
+}
+
+pub struct CookieDiffPlan {
+    pub changed: Vec<Plain>,
+    pub unchanged_count: usize,
+    pub next_hashes: HashMap<(String, String, String), [u8; 32]>,
+}
+
+impl CookieSyncDiffCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cookie_identity(p: &Plain) -> (String, String, String) {
+        (
+            p.host_key.to_ascii_lowercase(),
+            p.path.clone(),
+            p.name.clone(),
+        )
+    }
+
+    pub fn cookie_content_hash(p: &Plain) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(p.host_key.as_bytes());
+        h.update(b"\0");
+        h.update(p.path.as_bytes());
+        h.update(b"\0");
+        h.update(p.name.as_bytes());
+        h.update(b"\0");
+        h.update(p.value.as_bytes());
+        h.update(b"\0");
+        h.update(p.expires.unwrap_or(-1).to_le_bytes());
+        h.update([u8::from(p.secure), u8::from(p.http_only)]);
+        h.update(p.same_site.to_le_bytes());
+        if let Some(pk) = &p.partition_key {
+            h.update(pk.top_level_site.as_bytes());
+            h.update([u8::from(pk.has_cross_site_ancestor)]);
+        }
+        h.finalize().into()
+    }
+
+    /// Filters `plains` to ONLY cookies whose content digest changed since the last committed sync
+    /// for `(target_key, source_id)`. Never mutates the cache until `commit()` is called after a
+    /// successful write.
+    pub fn diff_for_target(
+        &self,
+        target_key: &str,
+        source_id: &str,
+        plains: Vec<Plain>,
+        force_full: bool,
+    ) -> CookieDiffPlan {
+        let prev_map = if force_full {
+            None
+        } else {
+            self.by_target
+                .get(target_key)
+                .filter(|(sid, _)| sid == source_id)
+                .map(|(_, m)| m)
+        };
+        let mut next_hashes = HashMap::with_capacity(plains.len());
+        let mut changed = Vec::new();
+        let mut unchanged_count = 0usize;
+        for p in plains {
+            let key = Self::cookie_identity(&p);
+            let digest = Self::cookie_content_hash(&p);
+            let same = prev_map
+                .and_then(|m| m.get(&key))
+                .is_some_and(|prev| prev == &digest);
+            next_hashes.insert(key, digest);
+            if same {
+                unchanged_count += 1;
+            } else {
+                changed.push(p);
+            }
+        }
+        CookieDiffPlan {
+            changed,
+            unchanged_count,
+            next_hashes,
+        }
+    }
+
+    pub fn commit(
+        &mut self,
+        target_key: &str,
+        source_id: &str,
+        hashes: HashMap<(String, String, String), [u8; 32]>,
+    ) {
+        self.by_target
+            .insert(target_key.to_string(), (source_id.to_string(), hashes));
+    }
+
+    pub fn invalidate_prefix(&mut self, prefix: &str) {
+        self.by_target
+            .retain(|k, _| k != prefix && !k.starts_with(&format!("{prefix}:")));
+    }
+}
+
+fn sync_diff_cache() -> &'static Mutex<CookieSyncDiffCache> {
+    static CACHE: OnceLock<Mutex<CookieSyncDiffCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(CookieSyncDiffCache::new()))
+}
+
+pub fn invalidate_sync_cache(target_prefix: &str) {
+    if let Ok(mut guard) = sync_diff_cache().lock() {
+        guard.invalidate_prefix(target_prefix);
     }
 }
 
@@ -1932,93 +2080,118 @@ fn build_ns_http_cookie(p: Plain) -> Option<objc2::rc::Retained<objc2_foundation
     unsafe { NSHTTPCookie::cookieWithProperties(&props) }
 }
 
+/// Writes cookies to the macOS persistent `WKWebsiteDataStore` in paced small chunks
+/// (`MAC_COOKIE_WRITE_CHUNK_SIZE`) with off-main-thread yields between chunks so high-Hz
+/// rendering and user typing NEVER experience a 200-570ms main-thread freeze.
 #[cfg(target_os = "macos")]
 fn write_macos_persistent_cookies(
     app: &tauri::AppHandle,
     plains: Vec<Plain>,
-) -> Result<(usize, usize), String> {
+) -> Result<(usize, usize, usize), String> {
     use objc2::rc::Retained;
     use objc2::sel;
     use objc2_foundation::{NSArray, NSHTTPCookie, NSObjectProtocol, NSUUID};
 
     if plains.is_empty() {
-        return Ok((0, 0));
+        return Ok((0, 0, 0));
     }
+    let ranges = plan_cookie_write_chunks(plains.len(), MAC_COOKIE_WRITE_CHUNK_SIZE);
+    let chunk_count = ranges.len();
+    let mut iter = plains.into_iter();
+    let mut total_imported = 0usize;
+    let mut total_failed = 0usize;
 
-    let (tx, rx) = std::sync::mpsc::channel::<Result<(usize, usize), String>>();
-    app.run_on_main_thread(move || {
-        let Some(mtm) = objc2::MainThreadMarker::new() else {
-            let _ = tx.send(Err("无法切换到主线程写入 Cookie".into()));
-            return;
-        };
-        let store_id = NSUUID::from_bytes(crate::browser::DATA_STORE_ID);
-        let data_store = unsafe {
-            objc2_web_kit::WKWebsiteDataStore::dataStoreForIdentifier(&store_id, mtm)
-        };
-        let cookie_store = unsafe { data_store.httpCookieStore() };
-
-        let mut built: Vec<Retained<NSHTTPCookie>> = Vec::with_capacity(plains.len());
-        let mut failed = 0usize;
-
-        for p in plains {
-            if let Some(cookie) = build_ns_http_cookie(p) {
-                built.push(cookie);
-            } else {
-                failed += 1;
-            }
+    for (idx, range) in ranges.into_iter().enumerate() {
+        let len = range.end - range.start;
+        let chunk: Vec<Plain> = iter.by_ref().take(len).collect();
+        if chunk.is_empty() {
+            continue;
         }
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(usize, usize), String>>();
+        app.run_on_main_thread(move || {
+            let Some(mtm) = objc2::MainThreadMarker::new() else {
+                let _ = tx.send(Err("无法切换到主线程写入 Cookie".into()));
+                return;
+            };
+            let store_id = NSUUID::from_bytes(crate::browser::DATA_STORE_ID);
+            let data_store = unsafe {
+                objc2_web_kit::WKWebsiteDataStore::dataStoreForIdentifier(&store_id, mtm)
+            };
+            let cookie_store = unsafe { data_store.httpCookieStore() };
 
-        if built.is_empty() {
-            let _ = tx.send(Ok((0, failed)));
-            return;
-        }
-        let imported = built.len();
-        // `setCookies:completionHandler:` was added on macOS 26 WebKit; macOS 14/15 only expose
-        // singular `setCookie:completionHandler:`, so probe before sending the plural selector.
-        if cookie_store.respondsToSelector(sel!(setCookies:completionHandler:)) {
-            let arr = NSArray::from_retained_slice(&built);
-            let tx_done = std::sync::Mutex::new(Some(tx));
-            let keep_data_store = data_store.clone();
-            let keep_cookie_store = cookie_store.clone();
-            let done = block2::RcBlock::new(move || {
-                // Retain WKWebsiteDataStore and WKHTTPCookieStore until WebKit finishes flushing
-                // even when no WKWebView panel is open yet (startup sync on macOS 14+).
-                let _keep = (&keep_data_store, &keep_cookie_store);
-                if let Some(tx) = tx_done.lock().ok().and_then(|mut g| g.take()) {
-                    let _ = tx.send(Ok((imported, failed)));
+            let mut built: Vec<Retained<NSHTTPCookie>> = Vec::with_capacity(chunk.len());
+            let mut failed = 0usize;
+
+            for p in chunk {
+                if let Some(cookie) = build_ns_http_cookie(p) {
+                    built.push(cookie);
+                } else {
+                    failed += 1;
                 }
-            });
-            unsafe {
-                cookie_store.setCookies_completionHandler(&arr, Some(&done));
             }
-        } else {
-            let remaining = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(imported));
-            let tx_done = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
-            let keep_data_store = data_store.clone();
-            let keep_cookie_store = cookie_store.clone();
-            let done = block2::RcBlock::new({
-                let remaining = remaining.clone();
-                let tx_done = tx_done.clone();
-                move || {
+
+            if built.is_empty() {
+                let _ = tx.send(Ok((0, failed)));
+                return;
+            }
+            let imported = built.len();
+            // `setCookies:completionHandler:` was added on macOS 26 WebKit; macOS 14/15 only expose
+            // singular `setCookie:completionHandler:`, so probe before sending the plural selector.
+            if cookie_store.respondsToSelector(sel!(setCookies:completionHandler:)) {
+                let arr = NSArray::from_retained_slice(&built);
+                let tx_done = std::sync::Mutex::new(Some(tx));
+                let keep_data_store = data_store.clone();
+                let keep_cookie_store = cookie_store.clone();
+                let done = block2::RcBlock::new(move || {
+                    // Retain WKWebsiteDataStore and WKHTTPCookieStore until WebKit finishes flushing
+                    // even when no WKWebView panel is open yet (startup sync on macOS 14+).
                     let _keep = (&keep_data_store, &keep_cookie_store);
-                    if remaining.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
-                        if let Some(tx) = tx_done.lock().ok().and_then(|mut g| g.take()) {
-                            let _ = tx.send(Ok((imported, failed)));
+                    if let Some(tx) = tx_done.lock().ok().and_then(|mut g| g.take()) {
+                        let _ = tx.send(Ok((imported, failed)));
+                    }
+                });
+                unsafe {
+                    cookie_store.setCookies_completionHandler(&arr, Some(&done));
+                }
+            } else {
+                let remaining = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(imported));
+                let tx_done = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+                let keep_data_store = data_store.clone();
+                let keep_cookie_store = cookie_store.clone();
+                let done = block2::RcBlock::new({
+                    let remaining = remaining.clone();
+                    let tx_done = tx_done.clone();
+                    move || {
+                        let _keep = (&keep_data_store, &keep_cookie_store);
+                        if remaining.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                            if let Some(tx) = tx_done.lock().ok().and_then(|mut g| g.take()) {
+                                let _ = tx.send(Ok((imported, failed)));
+                            }
                         }
                     }
-                }
-            });
-            for cookie in &built {
-                unsafe {
-                    cookie_store.setCookie_completionHandler(cookie, Some(&done));
+                });
+                for cookie in &built {
+                    unsafe {
+                        cookie_store.setCookie_completionHandler(cookie, Some(&done));
+                    }
                 }
             }
-        }
-    })
-    .map_err(|e| e.to_string())?;
+        })
+        .map_err(|e| e.to_string())?;
 
-    rx.recv_timeout(std::time::Duration::from_secs(30))
-        .map_err(|_| "写入内置浏览器 Cookie 超时".to_string())?
+        let (imp, fail) = rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .map_err(|_| "写入内置浏览器 Cookie 超时".to_string())??;
+        total_imported += imp;
+        total_failed += fail;
+
+        if idx + 1 < chunk_count {
+            std::thread::sleep(std::time::Duration::from_millis(
+                MAC_COOKIE_WRITE_CHUNK_YIELD_MS,
+            ));
+        }
+    }
+    Ok((total_imported, total_failed, chunk_count))
 }
 
 fn write_plains_to_webview(
@@ -2027,7 +2200,7 @@ fn write_plains_to_webview(
     wanted: &[String],
     result: &mut ImportResult,
     reload_panels: bool,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     #[cfg(target_os = "macos")]
     let use_persistent_mac_store = crate::browser::macos_major() >= 14;
     #[cfg(not(target_os = "macos"))]
@@ -2050,12 +2223,15 @@ fn write_plains_to_webview(
         result.domains = distinct_domains.len();
     }
 
+    let mut chunks_written = 0usize;
     #[cfg(target_os = "macos")]
     if use_persistent_mac_store {
-        let (imported, failed) = write_macos_persistent_cookies(app, plains)?;
+        let (imported, failed, chunks) = write_macos_persistent_cookies(app, plains)?;
         result.imported += imported;
         result.failed += failed;
+        chunks_written = chunks;
     } else if let Some(wv) = webview {
+        chunks_written = usize::from(!plains.is_empty());
         for p in plains {
             match wv.set_cookie(to_cookie(p)) {
                 Ok(()) => result.imported += 1,
@@ -2065,6 +2241,7 @@ fn write_plains_to_webview(
     }
     #[cfg(not(target_os = "macos"))]
     if let Some(wv) = webview {
+        chunks_written = usize::from(!plains.is_empty());
         for p in plains {
             match wv.set_cookie(to_cookie(p)) {
                 Ok(()) => result.imported += 1,
@@ -2075,7 +2252,7 @@ fn write_plains_to_webview(
     if reload_panels && result.imported > 0 {
         crate::browser::reload_matching_panels(app, wanted);
     }
-    Ok(())
+    Ok(chunks_written)
 }
 
 /// Reads, decrypts and puts the cookies into the browser panel. Blocking: run off the main thread.
@@ -2605,9 +2782,10 @@ pub async fn cookie_auto_sync(
     preferred_source: Option<String>,
     last_fingerprint: Option<String>,
     interactive: Option<bool>,
+    force: Option<bool>,
     reload_panels: Option<bool>,
 ) -> Result<CookieAutoSyncResult, String> {
-    let (target, space_id, preferred_source, last_fingerprint, interactive, reload_panels) =
+    let (target, space_id, preferred_source, last_fingerprint, interactive, force, reload_panels) =
         if let Some(r) = req {
             (
                 r.target,
@@ -2615,6 +2793,7 @@ pub async fn cookie_auto_sync(
                 r.preferred_source,
                 r.last_fingerprint,
                 r.interactive.unwrap_or(false),
+                r.force.unwrap_or(false),
                 r.reload_panels.unwrap_or(false),
             )
         } else {
@@ -2624,6 +2803,7 @@ pub async fn cookie_auto_sync(
                 preferred_source,
                 last_fingerprint,
                 interactive.unwrap_or(false),
+                force.unwrap_or(false),
                 reload_panels.unwrap_or(false),
             )
         };
@@ -2681,6 +2861,13 @@ pub async fn cookie_auto_sync(
         ));
     };
 
+    let sync_started_at = std::time::Instant::now();
+    let target_key = match (target.as_str(), space_id.as_deref()) {
+        ("native", _) => "native".to_string(),
+        (t, Some(sid)) => format!("{t}:{sid}"),
+        (t, None) => t.to_string(),
+    };
+
     if last_fingerprint
         .as_deref()
         .map(str::trim)
@@ -2694,6 +2881,9 @@ pub async fn cookie_auto_sync(
             imported: None,
             domains: None,
             skipped: None,
+            unchanged: Some(0),
+            duration_ms: Some(sync_started_at.elapsed().as_millis() as u64),
+            chunks: Some(0),
             reason: None,
         });
     }
@@ -2713,6 +2903,9 @@ pub async fn cookie_auto_sync(
                 imported: None,
                 domains: None,
                 skipped: None,
+                unchanged: None,
+                duration_ms: Some(sync_started_at.elapsed().as_millis() as u64),
+                chunks: None,
                 reason: Some("请先打开内置浏览器".into()),
             });
         }
@@ -2725,6 +2918,7 @@ pub async fn cookie_auto_sync(
         "auto cookie sync started",
         json!({
             "target": target,
+            "targetKey": target_key,
             "browser": browser_id,
             "interactive": interactive,
             "reloadPanels": reload_panels,
@@ -2732,6 +2926,14 @@ pub async fn cookie_auto_sync(
         }),
     );
 
+    let has_prev_fingerprint = last_fingerprint
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|prev| !prev.is_empty());
+    let force_full = interactive || force || !has_prev_fingerprint;
+
+    let diff_target_key = target_key.clone();
+    let diff_source_id = src.source_id.clone();
     let read_outcome = tauri::async_runtime::spawn_blocking(move || {
         let wanted = vec!["*".to_string()];
         let mut result = ImportResult::default();
@@ -2751,13 +2953,20 @@ pub async fn cookie_auto_sync(
                 "这个系统暂不支持导入 Cookie".into(),
             ))
         };
-        res.map(|plains| (plains, result))
+        res.map(|plains| {
+            let total_read = plains.len();
+            let diff_plan = sync_diff_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .diff_for_target(&diff_target_key, &diff_source_id, plains, force_full);
+            (total_read, diff_plan, result)
+        })
     })
     .await
     .map_err(|e| crate::redact::line(&e.to_string(), 240))?;
 
-    let (plains, mut result) = match read_outcome {
-        Ok(pair) => pair,
+    let (total_read, diff_plan, mut result) = match read_outcome {
+        Ok(triple) => triple,
         Err(err) => {
             let status = match &err {
                 CookieReadError::PermissionDenied(_) => "permission_denied",
@@ -2774,6 +2983,7 @@ pub async fn cookie_auto_sync(
                     "browser": src.browser,
                     "status": status,
                     "reason": safe_reason,
+                    "durationMs": sync_started_at.elapsed().as_millis() as u64,
                 }),
             );
             return Ok(CookieAutoSyncResult {
@@ -2784,23 +2994,75 @@ pub async fn cookie_auto_sync(
                 imported: None,
                 domains: None,
                 skipped: None,
+                unchanged: None,
+                duration_ms: Some(sync_started_at.elapsed().as_millis() as u64),
+                chunks: None,
                 reason: Some(safe_reason),
             });
         }
     };
 
+    let unchanged_count = diff_plan.unchanged_count;
+    let changed_count = diff_plan.changed.len();
+    let next_hashes = diff_plan.next_hashes;
+    let plains = diff_plan.changed;
+
+    // Content-hash diff short-circuit: Chrome WAL mtime changed, yet 0 actual cookie values changed.
+    // Still commit `next_hashes` so any deleted cookies are pruned from the diff cache, while
+    // performing ZERO WKHTTPCookieStore / CEF / CDP writes and ZERO main-thread dispatches!
+    if plains.is_empty() && total_read > 0 && !force_full {
+        if let Ok(mut guard) = sync_diff_cache().lock() {
+            guard.commit(&target_key, &src.source_id, next_hashes);
+        }
+        let elapsed_ms = sync_started_at.elapsed().as_millis() as u64;
+        let skipped = result.expired + result.session + result.app_bound + result.failed;
+        logging::info(
+            "cookie",
+            "auto cookie sync unchanged (content diff)",
+            json!({
+                "target": target,
+                "targetKey": target_key,
+                "browser": src.browser,
+                "totalRead": total_read,
+                "changed": 0,
+                "unchanged": unchanged_count,
+                "skipped": skipped,
+                "chunks": 0,
+                "durationMs": elapsed_ms,
+            }),
+        );
+        return Ok(CookieAutoSyncResult {
+            status: "unchanged",
+            source_id: Some(src.source_id),
+            source_label: Some(src.label),
+            fingerprint: Some(fingerprint),
+            imported: Some(0),
+            domains: Some(0),
+            skipped: Some(skipped),
+            unchanged: Some(unchanged_count),
+            duration_ms: Some(elapsed_ms),
+            chunks: Some(0),
+            reason: None,
+        });
+    }
+
+    let mut chunks_written = 0usize;
     match target.as_str() {
         "native" => {
             let app_clone = app.clone();
             let write_res = tauri::async_runtime::spawn_blocking(move || {
                 let all = vec!["*".to_string()];
-                write_plains_to_webview(&app_clone, plains, &all, &mut result, reload_panels)?;
-                Ok::<ImportResult, String>(result)
+                let chunks =
+                    write_plains_to_webview(&app_clone, plains, &all, &mut result, reload_panels)?;
+                Ok::<(ImportResult, usize), String>((result, chunks))
             })
             .await
             .map_err(|e| crate::redact::line(&e.to_string(), 240))?;
             match write_res {
-                Ok(r) => result = r,
+                Ok((r, chunks)) => {
+                    result = r;
+                    chunks_written = chunks;
+                }
                 Err(e) => {
                     let status = if e.contains("请先打开内置浏览器") {
                         "needs_panel"
@@ -2811,7 +3073,12 @@ pub async fn cookie_auto_sync(
                     logging::warn(
                         "cookie",
                         "auto cookie sync native write failed",
-                        json!({ "browser": src.browser, "status": status, "reason": safe_reason }),
+                        json!({
+                            "browser": src.browser,
+                            "status": status,
+                            "reason": safe_reason,
+                            "durationMs": sync_started_at.elapsed().as_millis() as u64,
+                        }),
                     );
                     return Ok(CookieAutoSyncResult {
                         status,
@@ -2821,6 +3088,9 @@ pub async fn cookie_auto_sync(
                         imported: None,
                         domains: None,
                         skipped: None,
+                        unchanged: Some(unchanged_count),
+                        duration_ms: Some(sync_started_at.elapsed().as_millis() as u64),
+                        chunks: Some(0),
                         reason: Some(safe_reason),
                     });
                 }
@@ -2828,6 +3098,7 @@ pub async fn cookie_auto_sync(
         }
         "cef" => {
             let payloads = build_cdp_payloads_from_plains(plains, &mut result);
+            chunks_written = usize::from(!payloads.is_empty());
             match crate::cef_host::import_cdp_payloads_to_cef(payloads, result, space_id.as_deref())
                 .await
             {
@@ -2837,7 +3108,11 @@ pub async fn cookie_auto_sync(
                     logging::warn(
                         "cookie",
                         "auto cookie sync cef write failed",
-                        json!({ "browser": src.browser, "reason": safe_reason }),
+                        json!({
+                            "browser": src.browser,
+                            "reason": safe_reason,
+                            "durationMs": sync_started_at.elapsed().as_millis() as u64,
+                        }),
                     );
                     return Ok(CookieAutoSyncResult {
                         status: "error",
@@ -2847,6 +3122,9 @@ pub async fn cookie_auto_sync(
                         imported: None,
                         domains: None,
                         skipped: None,
+                        unchanged: Some(unchanged_count),
+                        duration_ms: Some(sync_started_at.elapsed().as_millis() as u64),
+                        chunks: Some(0),
                         reason: Some(safe_reason),
                     });
                 }
@@ -2856,6 +3134,7 @@ pub async fn cookie_auto_sync(
             let sid = space_id.as_deref().unwrap_or("");
             let payloads = build_cdp_payloads_from_plains(plains, &mut result);
             if !payloads.is_empty() {
+                chunks_written = payloads.len().div_ceil(200);
                 match post_cdp_cookie_batches(sid, Some(&src.label), &payloads).await {
                     Ok((applied, rejected)) => {
                         result.imported = applied;
@@ -2866,7 +3145,11 @@ pub async fn cookie_auto_sync(
                         logging::warn(
                             "cookie",
                             "auto cookie sync cdp write failed",
-                            json!({ "browser": src.browser, "reason": safe_reason }),
+                            json!({
+                                "browser": src.browser,
+                                "reason": safe_reason,
+                                "durationMs": sync_started_at.elapsed().as_millis() as u64,
+                            }),
                         );
                         return Ok(CookieAutoSyncResult {
                             status: "error",
@@ -2876,6 +3159,9 @@ pub async fn cookie_auto_sync(
                             imported: None,
                             domains: None,
                             skipped: None,
+                            unchanged: Some(unchanged_count),
+                            duration_ms: Some(sync_started_at.elapsed().as_millis() as u64),
+                            chunks: Some(0),
                             reason: Some(safe_reason),
                         });
                     }
@@ -2885,16 +3171,28 @@ pub async fn cookie_auto_sync(
         _ => unreachable!(),
     }
 
+    // Commit per-cookie content hashes ONLY after the target write succeeded.
+    if let Ok(mut guard) = sync_diff_cache().lock() {
+        guard.commit(&target_key, &src.source_id, next_hashes);
+    }
+
+    let elapsed_ms = sync_started_at.elapsed().as_millis() as u64;
     let skipped = result.expired + result.session + result.app_bound + result.failed;
     logging::info(
         "cookie",
         "auto cookie sync done",
         json!({
             "target": target,
+            "targetKey": target_key,
             "browser": src.browser,
+            "totalRead": total_read,
+            "changed": changed_count,
+            "unchanged": unchanged_count,
             "imported": result.imported,
             "domains": result.domains,
             "skipped": skipped,
+            "chunks": chunks_written,
+            "durationMs": elapsed_ms,
         }),
     );
 
@@ -2906,6 +3204,9 @@ pub async fn cookie_auto_sync(
         imported: Some(result.imported),
         domains: Some(result.domains),
         skipped: Some(skipped),
+        unchanged: Some(unchanged_count),
+        duration_ms: Some(elapsed_ms),
+        chunks: Some(chunks_written),
         reason: result.note.map(|n| crate::redact::line(&n, 240)),
     })
 }

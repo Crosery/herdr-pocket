@@ -348,7 +348,7 @@ export function DesktopShell({
         setCreate(null);
         setAddComputer(false);
         setHelpOpen(false);
-        closeBrowserHub();
+        closeBrowserHub("explicit");
         closeSettingsFrame();
         window.dispatchEvent(new CustomEvent("pocket:close-popovers", { detail: "tour" }));
       } else if (cmd === "openMachinesSettings") {

@@ -4,7 +4,8 @@
 // may hold keys are listed but never read, and so is this computer's own herdr-pocket folder.
 
 import { execFile, spawn } from "node:child_process";
-import { open, readdir, realpath, stat, type FileHandle } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { chmod, lstat, open, readdir, realpath, rename, rm, rmdir, stat, unlink, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
@@ -13,7 +14,7 @@ import { annotateEntriesGitStatus } from "./git.ts";
 
 const execFileAsync = promisify(execFile);
 
-export type FilesErrorCode = "bad_request" | "forbidden" | "not_found";
+export type FilesErrorCode = "bad_request" | "forbidden" | "not_found" | "conflict";
 
 export class FilesError extends Error {
   code: FilesErrorCode;
@@ -767,6 +768,385 @@ export function looksBinary(head: Uint8Array): boolean {
   } catch {
     return true;
   }
+}
+
+function isGitSegment(name: string): boolean {
+  return name.toLowerCase() === ".git";
+}
+
+function isMutationProtectedName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return isPrivateName(name) || lower === "hostd.json" || lower === ".git";
+}
+
+async function assertSubtreeSafeToDelete(rootDir: string, realPrivates: string[]): Promise<void> {
+  const queue: string[] = [rootDir];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    let dirents;
+    try {
+      dirents = await readdir(cur, { withFileTypes: true });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") continue;
+      throw new FilesError("forbidden", "目录内包含无权限检查或受保护的条目，禁止递归删除");
+    }
+    for (const d of dirents) {
+      const full = join(cur, d.name);
+      if (isGitSegment(d.name)) {
+        throw new FilesError("forbidden", "目录内包含 .git 仓库目录，禁止直接递归删除");
+      }
+      if (
+        isMutationProtectedName(d.name) ||
+        isPrivateAgentCredentialsPath(full) ||
+        realPrivates.some((dir) => inside(dir, full) || inside(full, dir))
+      ) {
+        throw new FilesError("forbidden", `目录内包含受保护的敏感文件或配置（${d.name}），禁止递归删除`);
+      }
+      // Never follow symlinks when scanning descendants; rm() unlinks symlinks without traversing them.
+      if (d.isSymbolicLink()) continue;
+      if (d.isDirectory()) {
+        queue.push(full);
+      }
+    }
+  }
+}
+
+function invalidateSmartResolveCache(realRoot: string, targetPath?: string): void {
+  for (const [key, entry] of smartResolveCache.entries()) {
+    if (
+      entry.hit.realRoot === realRoot ||
+      (targetPath && (entry.hit.real === targetPath || inside(targetPath, entry.hit.real)))
+    ) {
+      smartResolveCache.delete(key);
+    }
+  }
+}
+
+async function resolveMutationWorkspaceRoot(root: string | undefined): Promise<string> {
+  if (!root || !isAbsolute(root)) throw new FilesError("not_found", "这个 agent 没有工作目录");
+  const realRoot = await realpath(root).catch(() => null);
+  if (!realRoot) throw new FilesError("not_found", "agent 的工作目录已经不在了");
+  return realRoot;
+}
+
+function parseMutationRelPath(
+  rel: unknown,
+  opts: { onEmpty: () => never },
+): { raw: string; parts: string[]; rel: string } {
+  if (typeof rel !== "string") throw new FilesError("bad_request", "path 要是文字");
+  const raw = rel.replace(/\\/g, "/");
+  if (raw.length > 4096 || raw.includes("\0")) throw new FilesError("bad_request", "路径不对");
+  const looksAbsOrHome = raw.startsWith("/") || raw === "~" || raw.startsWith("~/") || /^[A-Za-z]:/.test(raw);
+  if (looksAbsOrHome) {
+    throw new FilesError("bad_request", "路径要相对于 agent 的工作目录");
+  }
+  const parts = raw.split("/").filter((seg) => seg && seg !== ".");
+  if (parts.includes("..")) {
+    throw new FilesError("forbidden", "不能访问工作目录以外的文件");
+  }
+  if (parts.length === 0) {
+    opts.onEmpty();
+  }
+  return { raw, parts, rel: parts.join("/") };
+}
+
+/**
+ * Atomically writes UTF-8 text content to a file inside `root`.
+ * Strictly confined to `realRoot`: rejects path traversal, external/dangling symlinks,
+ * private/credential files (`PRIVATE_NAME`, `.agents/.../credentials`, `hostd.json`, `privateDirs`),
+ * directories, payloads > `FILES_LIMITS.writeMax`, and mtime conflicts unless `force: true`.
+ */
+export async function writeFileContent(
+  root: string | undefined,
+  p: { path?: string; content?: string; expectedMtime?: number; force?: boolean },
+  o: FilesOptions = {},
+): Promise<RpcResult<"files.write">> {
+  if (typeof p.content !== "string") {
+    throw new FilesError("bad_request", "content 必须是文字内容");
+  }
+  const buf = Buffer.from(p.content, "utf8");
+  if (buf.byteLength > FILES_LIMITS.writeMax) {
+    throw new FilesError(
+      "bad_request",
+      `文件内容超过 ${Math.round(FILES_LIMITS.writeMax / (1024 * 1024))} MB 写入上限`,
+    );
+  }
+
+  const realRoot = await resolveMutationWorkspaceRoot(root);
+  const { parts, rel } = parseMutationRelPath(p.path, {
+    onEmpty: () => {
+      throw new FilesError("bad_request", "需要有效的文件路径");
+    },
+  });
+
+  if (parts.some(isGitSegment)) {
+    throw new FilesError("forbidden", "为防止仓库损坏与安全风险，禁止写入 .git 目录及其内容");
+  }
+  if (parts.some(isMutationProtectedName) || isPrivateAgentCredentialsPath(rel)) {
+    throw new FilesError("forbidden", "这个文件可能存有密钥或敏感配置，禁止写入");
+  }
+
+  const parentParts = parts.slice(0, -1);
+  const fileName = parts[parts.length - 1]!;
+  let realParent: string;
+  try {
+    realParent = await realpath(join(realRoot, ...parentParts));
+  } catch {
+    throw new FilesError("not_found", "目标父目录不存在");
+  }
+  if (!inside(realRoot, realParent)) {
+    throw new FilesError("forbidden", "目标路径指向工作目录以外，禁止写入");
+  }
+
+  const realParentParts = relative(realRoot, realParent).split(sep).filter(Boolean);
+  const realPrivates = await Promise.all((o.privateDirs ?? []).map((dir) => realpath(dir).catch(() => dir)));
+  if (realParentParts.some(isGitSegment)) {
+    throw new FilesError("forbidden", "为防止仓库损坏与安全风险，禁止写入 .git 目录及其内容");
+  }
+  if (
+    realParentParts.some(isMutationProtectedName) ||
+    isPrivateAgentCredentialsPath(realParent) ||
+    realPrivates.some((dir) => inside(dir, realParent))
+  ) {
+    throw new FilesError("forbidden", "这是受保护的敏感目录，禁止写入");
+  }
+
+  const candidate = join(realParent, fileName);
+  if (isPrivateAgentCredentialsPath(candidate) || realPrivates.some((dir) => inside(dir, candidate))) {
+    throw new FilesError("forbidden", "这是受保护的敏感文件，禁止写入");
+  }
+
+  let realTarget = candidate;
+  let existingMode: number | undefined;
+  let existingSt: Awaited<ReturnType<typeof stat>> | null = null;
+
+  let lst: Awaited<ReturnType<typeof lstat>> | null = null;
+  try {
+    lst = await lstat(candidate);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT") {
+      if (code === "EACCES" || code === "EPERM") throw new FilesError("forbidden", "没有权限访问目标文件");
+      throw err;
+    }
+  }
+
+  if (lst) {
+    if (lst.isSymbolicLink()) {
+      const resolvedLink = await realpath(candidate).catch(() => null);
+      if (!resolvedLink) {
+        throw new FilesError("forbidden", "不能通过无效符号链接写入文件");
+      }
+      if (!inside(realRoot, resolvedLink)) {
+        throw new FilesError("forbidden", "这个链接指向工作目录以外，禁止写入");
+      }
+      const linkParts = relative(realRoot, resolvedLink).split(sep).filter(Boolean);
+      if (
+        linkParts.some(isMutationProtectedName) ||
+        isMutationProtectedName(basename(resolvedLink)) ||
+        isPrivateAgentCredentialsPath(resolvedLink) ||
+        realPrivates.some((dir) => inside(dir, resolvedLink))
+      ) {
+        throw new FilesError("forbidden", "这个链接指向受保护的敏感文件，禁止写入");
+      }
+      const linkSt = await stat(resolvedLink);
+      if (linkSt.isDirectory()) throw new FilesError("bad_request", "这是一个目录，不能按文件写入");
+      if (!linkSt.isFile()) throw new FilesError("bad_request", "这不是普通文件，无法写入");
+      realTarget = resolvedLink;
+      existingSt = linkSt;
+    } else if (lst.isDirectory()) {
+      throw new FilesError("bad_request", "这是一个目录，不能按文件写入");
+    } else if (!lst.isFile()) {
+      throw new FilesError("bad_request", "这不是普通文件，无法写入");
+    } else {
+      existingSt = lst;
+    }
+    existingMode = existingSt.mode & 0o777;
+  }
+
+  const hasExpectedMtime = typeof p.expectedMtime === "number" && Number.isFinite(p.expectedMtime);
+  if (hasExpectedMtime && !p.force) {
+    if (!existingSt) {
+      throw new FilesError("conflict", "文件已被外部删除或修改，请先重新加载或选择覆盖保存");
+    }
+    if (Math.round(existingSt.mtimeMs) !== Math.round(p.expectedMtime!)) {
+      throw new FilesError("conflict", "文件已被外部修改，请先重新加载或选择覆盖保存");
+    }
+  }
+
+  const targetDir = dirname(realTarget);
+  const tmpPath = join(
+    targetDir,
+    `.herdr-pocket-tmp-${process.pid}-${Date.now()}-${randomBytes(6).toString("hex")}`,
+  );
+  let fh: FileHandle | null = null;
+  try {
+    fh = await open(tmpPath, "wx", existingMode ?? 0o644);
+    await fh.writeFile(buf);
+    await fh.sync().catch(() => {});
+    await fh.close();
+    fh = null;
+    if (existingMode !== undefined && process.platform !== "win32") {
+      await chmod(tmpPath, existingMode).catch(() => {});
+    }
+    await rename(tmpPath, realTarget);
+  } catch (err) {
+    if (fh) await fh.close().catch(() => {});
+    await unlink(tmpPath).catch(() => {});
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "EACCES" || code === "EPERM" || code === "EROFS") {
+      throw new FilesError("forbidden", "没有权限写入这个文件");
+    }
+    throw err;
+  }
+
+  const afterSt = await stat(realTarget);
+  invalidateSmartResolveCache(realRoot, realTarget);
+  return {
+    path: rel,
+    size: afterSt.size,
+    mtime: Math.round(afterSt.mtimeMs),
+  };
+}
+
+/**
+ * Deletes a file, symlink, or directory inside `root`.
+ * Refuses the workspace root, `.git`, paths outside `realRoot`, private/credential paths,
+ * and non-empty directories unless `recursive: true`.
+ * Symlinks inside `realRoot` are unlinked directly via `lstat` + `unlink` without following targets.
+ */
+export async function deleteFileEntry(
+  root: string | undefined,
+  p: { path?: string; recursive?: boolean },
+  o: FilesOptions = {},
+): Promise<RpcResult<"files.delete">> {
+  const realRoot = await resolveMutationWorkspaceRoot(root);
+  const { parts, rel } = parseMutationRelPath(p.path, {
+    onEmpty: () => {
+      throw new FilesError("forbidden", "不能删除工作区根目录");
+    },
+  });
+
+  if (parts.some(isGitSegment)) {
+    throw new FilesError("forbidden", "为防止仓库损坏，不能直接删除 .git 目录及其内容");
+  }
+  if (parts.some(isMutationProtectedName) || isPrivateAgentCredentialsPath(rel)) {
+    throw new FilesError("forbidden", "这个路径可能存有密钥或敏感配置，禁止删除");
+  }
+
+  const parentParts = parts.slice(0, -1);
+  const entryName = parts[parts.length - 1]!;
+  let realParent: string;
+  try {
+    realParent = await realpath(join(realRoot, ...parentParts));
+  } catch {
+    throw new FilesError("not_found", "没有这个文件或目录");
+  }
+  if (!inside(realRoot, realParent)) {
+    throw new FilesError("forbidden", "不能删除工作目录以外的文件");
+  }
+
+  const realParentParts = relative(realRoot, realParent).split(sep).filter(Boolean);
+  const realRelParts = [...realParentParts, entryName];
+  if (realRelParts.some(isGitSegment)) {
+    throw new FilesError("forbidden", "为防止仓库损坏，不能直接删除 .git 目录及其内容");
+  }
+  const target = join(realParent, entryName);
+  if (target === realRoot || !inside(realRoot, target)) {
+    throw new FilesError("forbidden", "不能删除工作区根目录或目录外的文件");
+  }
+  if (realRelParts.some(isMutationProtectedName) || isPrivateAgentCredentialsPath(target)) {
+    throw new FilesError("forbidden", "这个路径可能存有密钥或敏感配置，禁止删除");
+  }
+
+  const realPrivates = await Promise.all((o.privateDirs ?? []).map((dir) => realpath(dir).catch(() => dir)));
+  if (realPrivates.some((dir) => inside(dir, target) || inside(target, dir))) {
+    throw new FilesError("forbidden", "这是受保护的私有目录，禁止删除");
+  }
+
+  let lst;
+  try {
+    lst = await lstat(target);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") throw new FilesError("not_found", "没有这个文件或目录");
+    if (code === "EACCES" || code === "EPERM") throw new FilesError("forbidden", "没有权限删除这个条目");
+    throw err;
+  }
+
+  // Symlinks are unlinked directly; never follow a symlink to delete external targets.
+  if (lst.isSymbolicLink()) {
+    try {
+      await unlink(target);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") throw new FilesError("not_found", "没有这个文件或目录");
+      if (code === "EACCES" || code === "EPERM" || code === "EROFS") {
+        throw new FilesError("forbidden", "没有权限删除这个符号链接");
+      }
+      throw err;
+    }
+    invalidateSmartResolveCache(realRoot, target);
+    return { path: rel, kind: "file" };
+  }
+
+  const isDir = lst.isDirectory();
+  if (isDir) {
+    if (!p.recursive) {
+      let children: string[];
+      try {
+        children = await readdir(target);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "EACCES" || code === "EPERM") throw new FilesError("forbidden", "没有权限读取或删除该目录");
+        throw err;
+      }
+      if (children.length > 0) {
+        throw new FilesError("bad_request", "目录非空，需要确认递归删除");
+      }
+      try {
+        await rmdir(target);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") throw new FilesError("not_found", "没有这个文件或目录");
+        if (code === "ENOTEMPTY" || code === "EEXIST") {
+          throw new FilesError("bad_request", "目录非空，需要确认递归删除");
+        }
+        if (code === "EACCES" || code === "EPERM" || code === "EROFS") {
+          throw new FilesError("forbidden", "没有权限删除该目录");
+        }
+        throw err;
+      }
+    } else {
+      await assertSubtreeSafeToDelete(target, realPrivates);
+      try {
+        await rm(target, { recursive: true, force: false });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") throw new FilesError("not_found", "没有这个文件或目录");
+        if (code === "EACCES" || code === "EPERM" || code === "EROFS") {
+          throw new FilesError("forbidden", "没有权限删除该目录");
+        }
+        throw err;
+      }
+    }
+    invalidateSmartResolveCache(realRoot, target);
+    return { path: rel, kind: "dir" };
+  }
+
+  try {
+    await rm(target, { recursive: false, force: false });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") throw new FilesError("not_found", "没有这个文件或目录");
+    if (code === "EACCES" || code === "EPERM" || code === "EROFS") {
+      throw new FilesError("forbidden", "没有权限删除该文件");
+    }
+    throw err;
+  }
+  invalidateSmartResolveCache(realRoot, target);
+  return { path: rel, kind: "file" };
 }
 
 const FOLDER_LIMIT = 200;

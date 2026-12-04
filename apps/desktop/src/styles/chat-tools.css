@@ -62,20 +62,20 @@
 }
 
 /* Skip off-screen bubble layout/paint on long conversations for sub-16ms mode/tab switches.
- * Exclude the active viewport tail (:nth-last-child(-n+24)) so newly streamed rows and initial
- * bottom-pinned views always measure at exact intrinsic layout height instead of accumulating
- * phantom contain-intrinsic-size gaps in WebKit/WKWebView. */
-.t3-chat-column > .bubble-row:not(:nth-last-child(-n+24)),
-.t3-chat-column > .act-group:not(:nth-last-child(-n+24)),
-.t3-chat-column > .t3-inline-thought:not(:nth-last-child(-n+24)),
-.t3-chat-column > .chat-cmd-card:not(:nth-last-child(-n+24)) {
+ * Exclude the active viewport tail (:nth-last-child(-n+48), covering even 1440p/4K tall viewports
+ * filled with compact 28-32px thinking/tool rows) so visible rows always measure at exact intrinsic
+ * layout height instead of accumulating phantom contain-intrinsic-size gaps in WebKit/WKWebView. */
+.t3-chat-column > .bubble-row:not(:nth-last-child(-n+48)),
+.t3-chat-column > .act-group:not(:nth-last-child(-n+48)),
+.t3-chat-column > .t3-inline-thought:not(:nth-last-child(-n+48)),
+.t3-chat-column > .chat-cmd-card:not(:nth-last-child(-n+48)) {
   content-visibility: auto;
   contain-intrinsic-size: auto 44px;
   contain: layout style;
 }
 
-.t3-chat-column > .t3-inline-thought:not(:nth-last-child(-n+24)),
-.t3-chat-column > .act-group:not(:nth-last-child(-n+24)) {
+.t3-chat-column > .t3-inline-thought:not(:nth-last-child(-n+48)),
+.t3-chat-column > .act-group:not(:nth-last-child(-n+48)) {
   contain-intrinsic-size: auto 28px;
 }
 

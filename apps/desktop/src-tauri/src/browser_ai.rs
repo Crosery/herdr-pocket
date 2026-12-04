@@ -1099,6 +1099,15 @@ const AI_HELPER_JS: &str = r###"
 })()
 "###;
 
+fn invalidate_space_cookie_cache(space_id: &str) {
+    let trimmed = space_id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    crate::cookies::invalidate_sync_cache(&format!("cdp:{trimmed}"));
+    crate::cookies::invalidate_sync_cache(&format!("cef:{trimmed}"));
+}
+
 fn sanitize_panel_id(space_id: &str, page_label: &str) -> String {
     let sp: String = space_id
         .chars()
@@ -1214,9 +1223,10 @@ pub async fn execute_browser_act(app: &AppHandle, req: BrowserActRequest) -> Res
     )?;
 
     if op == "finish" {
-        let doomed_panels: Vec<String> = {
+        let (doomed_panels, removed_space): (Vec<String>, bool) = {
             let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
             let mut close_ids = Vec::new();
+            let mut removed = false;
             let keep_set: Vec<String> = req.keep.clone().unwrap_or_default();
             if let Some(pos) = guard.spaces.iter().position(|s| s.id == space_id) {
                 let sp = &guard.spaces[pos];
@@ -1227,6 +1237,7 @@ pub async fn execute_browser_act(app: &AppHandle, req: BrowserActRequest) -> Res
                 }
                 if sp.kind == "ai" && keep_set.is_empty() {
                     guard.spaces.remove(pos);
+                    removed = true;
                     if guard.active_space_id.as_deref() == Some(&space_id) {
                         guard.active_space_id = Some("default".into());
                     }
@@ -1237,8 +1248,11 @@ pub async fn execute_browser_act(app: &AppHandle, req: BrowserActRequest) -> Res
                     sp_mut.pages.retain(|pg| keep_set.contains(&pg.label));
                 }
             }
-            close_ids
+            (close_ids, removed)
         };
+        if removed_space {
+            invalidate_space_cookie_cache(&space_id);
+        }
         for pid in doomed_panels {
             let _ = browser::eval_panel_js(app, &pid, "window.__hpAi?.cleanup?.();");
             let _ = browser::close_panel_sync(app, &pid);
@@ -1507,7 +1521,7 @@ pub fn browser_ai_state() -> AiBrowserSnapshot {
 
 #[tauri::command]
 pub fn browser_sync_spaces(app: AppHandle, spaces: Vec<BrowserSpaceInfo>, active_space_id: Option<String>) {
-    {
+    let removed_space_ids: Vec<String> = {
         let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
         // Preserve authoritative AI ownership/status for active AI spaces while accepting React user spaces.
         let ai_prev: HashMap<String, BrowserSpaceInfo> = guard
@@ -1527,12 +1541,22 @@ pub fn browser_sync_spaces(app: AppHandle, spaces: Vec<BrowserSpaceInfo>, active
             }
             merged.push(sp);
         }
+        let mut removed = Vec::new();
         if !merged.is_empty() {
+            for old in &guard.spaces {
+                if !merged.iter().any(|s| s.id == old.id) {
+                    removed.push(old.id.clone());
+                }
+            }
             guard.spaces = merged;
         }
         if let Some(id) = active_space_id {
             guard.active_space_id = Some(id);
         }
+        removed
+    };
+    for id in removed_space_ids {
+        invalidate_space_cookie_cache(&id);
     }
     emit_ai_state(&app);
 }
@@ -1581,6 +1605,9 @@ pub fn browser_ai_control(
     };
     for pid in cleanup_panels {
         let _ = browser::eval_panel_js(&app, &pid, "window.__hpAi?.cleanup?.();");
+    }
+    if action == "close_space" {
+        invalidate_space_cookie_cache(&space_id);
     }
     emit_ai_state(&app);
     current_snapshot()

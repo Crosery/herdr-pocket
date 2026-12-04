@@ -19,7 +19,12 @@ const RASTER_MIMES = new Set(["image/jpeg", "image/png", "image/webp", "image/gi
 const LOSSLESS_RASTER_LIMIT = Math.floor(1.5 * 1024 * 1024);
 export const MAX_INLINE_VIDEO_PREVIEW_BYTES = 32 * 1024 * 1024;
 
-export function shouldSkipVideoPreview(kind: DropKind, sizeBytes: number): boolean {
+export function shouldSkipVideoPreview(
+  kind: DropKind,
+  sizeBytes: number,
+  opts?: { streamable?: boolean },
+): boolean {
+  if (opts?.streamable) return false;
   return kind === "video" && sizeBytes > MAX_INLINE_VIDEO_PREVIEW_BYTES;
 }
 
@@ -208,7 +213,7 @@ export function hydrateAttachment(s: SerializedAttachment): StagedAttachment {
       previewUrl = undefined;
     }
   }
-  if (!previewUrl && s.kind === "image" && !s.isDir && s.hostRef?.startsWith("/")) {
+  if (!previewUrl && (s.kind === "image" || s.kind === "video") && !s.isDir && s.hostRef?.startsWith("/")) {
     previewUrl =
       native.localFileStreamUrl(s.hostRef) ??
       `pocket-local://localhost/file?${new URLSearchParams({ path: s.hostRef }).toString()}`;
@@ -360,7 +365,7 @@ export async function prepareDroppedFiles(
     }
 
     let previewUrl: string | undefined;
-    if (needsObjectUrl(kind) && !shouldSkipVideoPreview(kind, file.size)) {
+    if (needsObjectUrl(kind) && !shouldSkipVideoPreview(kind, file.size, { streamable: true })) {
       const blob = kind === "pdf" && file.type !== "application/pdf"
         ? new Blob([file], { type: "application/pdf" })
         : file;

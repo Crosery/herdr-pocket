@@ -39,7 +39,7 @@ const MODEL_FAMILY_THINKING_RULES: ReadonlyArray<readonly [RegExp, readonly stri
   [/^claude-(?:(?:opus|sonnet|haiku|fable)-)?4[-.]6(?:$|[-_@[])/i, ["low", "medium", "high", "max"]],
   [/^claude-(?:(?:(?:opus|sonnet|haiku|fable)-)?4[-.]5|3[-.]7)(?:$|[-_@[])/i, ["low", "medium", "high"]],
   [/^(?:gpt-(?:5\.[2-9]\d*|6(?:\.\d+)?)|(?:.*-)?codex|mimo-v2\.6)(?:$|[-_.@])/i, ["low", "medium", "high", "xhigh"]],
-  [/^(?:minimax-m[23](?:\.\d+)?|deepseek-(?:r1|v[34](?:\.\d+)?)|grok-[34](?:\.\d+)?|qwen3(?:\.\d+)?)(?:$|[-_.@])/i, ["low", "medium", "high"]],
+  [/^(?:minimax-m[23](?:\.\d+)?|deepseek-(?:deepseek-)?(?:r1|reasoner|chat|flash|v[34](?:\.\d+)?)|grok-[34](?:\.\d+)?|qwen3(?:\.\d+)?)(?:$|[-_.@])/i, ["low", "medium", "high"]],
   [/^(?:o1|o3|o4-mini|gpt-5(?:\.[01]|-(?:mini|nano))?)(?:$|[-_@])/i, ["low", "medium", "high"]],
 ];
 
@@ -986,9 +986,15 @@ function parseOmpStatusLine(
   return null;
 }
 
+const KNOWN_NON_CLAUDE_MODEL_RE =
+  /^(?:[a-z0-9._-]+\/){0,3}(?:deepseek|gpt|o[134](?=-|$)|codex|gemini|gemma|qwen\d*|kimi|glm|minimax|mimo|grok|doubao|hunyuan|mistral|llama)(?:[-._/][a-z0-9._-]+)+$/i;
+const DEEPSEEK_DISPLAY_LABEL_RE =
+  /^deepseek[\s_-]+(chat|reasoner|r1|flash|coder|pro|v\d+(?:\.\d+)?(?:[\s_-]+[a-z0-9._-]+)*)$/i;
+
 function normalizeClaudeBracketModel(
   inner: string,
   catalog?: readonly AgentModelOption[],
+  opts?: { allowVendorModel?: boolean },
 ): { model?: string; effort?: string } {
   let clean = inner
     .replace(/\([^)]*(?:context|ctx|token|\d+(?:\.\d+)?\s*[kmg]\b)[^)]*\)/gi, "")
@@ -1026,6 +1032,16 @@ function normalizeClaudeBracketModel(
   }
   if (/^claude-(?:[a-z]|\d+[-.]\d+-[a-z])[a-z0-9._-]*$/i.test(clean) && !/^claude-\d+$/i.test(clean)) {
     return { model: clean.toLowerCase(), ...(effort ? { effort } : {}) };
+  }
+  if (opts?.allowVendorModel) {
+    if (KNOWN_NON_CLAUDE_MODEL_RE.test(clean)) {
+      return { model: clean.toLowerCase(), ...(effort ? { effort } : {}) };
+    }
+    const dsLabel = DEEPSEEK_DISPLAY_LABEL_RE.exec(clean);
+    if (dsLabel?.[1]) {
+      const normalized = `deepseek-${dsLabel[1].trim().toLowerCase().replace(/[\s_]+/g, "-")}`;
+      return { model: normalized, ...(effort ? { effort } : {}) };
+    }
   }
   return {};
 }
@@ -1070,7 +1086,7 @@ function parseClaudeStatusLine(
   };
 
   for (const m of strippedLine.matchAll(/\[([^\[\]]{2,64})\]/g)) {
-    const parsed = normalizeClaudeBracketModel(m[1]!, catalog);
+    const parsed = normalizeClaudeBracketModel(m[1]!, catalog, { allowVendorModel: true });
     if (parsed.model) {
       const eff = parsed.effort ?? extractLineEffort();
       return {
@@ -1096,7 +1112,7 @@ function parseClaudeStatusLine(
         };
       }
       if (segs.length >= 2) {
-        const parsed = normalizeClaudeBracketModel(seg, catalog);
+        const parsed = normalizeClaudeBracketModel(seg, catalog, { allowVendorModel: idx === 0 });
         if (parsed.model) {
           const eff = parsed.effort ?? extractLineEffort();
           return {
@@ -1104,17 +1120,19 @@ function parseClaudeStatusLine(
             ...(eff ? { currentThinking: eff } : {}),
           };
         }
-        // Custom gateway / proxy model on Claude Code's status bar (e.g. `gemini-4-argon[1m] · ctx 24%`).
-        // Require a catalog match, a `[1m]`/`[200k]` context tag, or a digit-bearing version token so
-        // repo/directory names like `herdr-pocket · main · ctx 24%` are never misread as models.
+        // Custom gateway / proxy model on Claude Code's status bar (e.g. `gemini-4-argon[1m] · ctx 24%`,
+        // `deepseek-chat · ctx 18%`, `deepseek-reasoner · ctx 42%`).
+        // Require a catalog match, a `[1m]`/`[200k]` context tag, a known vendor model prefix, or a
+        // digit-bearing version token so repo/directory names like `herdr-pocket · main · ctx 24%` are never misread.
         if (
           hasCtxStatusBar &&
           idx === 0 &&
-          /^(?:[a-z0-9._-]+\/)?[a-z][a-z0-9._:-]{2,80}$/i.test(segNoCtx) &&
+          /^(?:[a-z0-9._-]+\/){0,3}[a-z][a-z0-9._:-]{2,80}$/i.test(segNoCtx) &&
           !/^(?:ctx|tokens?|mcp|bypass|shift|esc|tab|ctrl|alt)$/i.test(segNoCtx)
         ) {
           const hit = matchCatalogOption(catalog, segNoCtx);
-          const looksLikeVersionedModel = hasContextTag || /[-._/]\d/.test(segNoCtx);
+          const looksLikeVersionedModel =
+            hasContextTag || /[-._/]\d/.test(segNoCtx) || KNOWN_NON_CLAUDE_MODEL_RE.test(segNoCtx);
           if (hit || looksLikeVersionedModel) {
             const eff = extractLineEffort() ?? extractModelExplicitEffort(hit?.id ?? segNoCtx);
             return {

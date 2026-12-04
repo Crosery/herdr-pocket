@@ -12,13 +12,12 @@
  */
 .pk-overlay.bhub-overlay {
   z-index: 150;
-  background: color-mix(in srgb, var(--page) 56%, rgba(28, 18, 38, 0.36));
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  /* Crisp translucent scrim without full-viewport backdrop-filter blur, avoiding 80-120ms WKWebView compositor stalls on 2560x1440+ displays. */
+  background: color-mix(in srgb, var(--page) 72%, rgba(28, 18, 38, 0.44));
 }
 
 :root[data-theme="dark"] .pk-overlay.bhub-overlay {
-  background: color-mix(in srgb, var(--page) 52%, rgba(8, 6, 14, 0.56));
+  background: color-mix(in srgb, var(--page) 68%, rgba(8, 6, 14, 0.64));
 }
 
 .pk-overlay.bhub-sub-overlay {

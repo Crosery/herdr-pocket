@@ -915,6 +915,32 @@ export function TerminalSurface({
       const list = Array.from(files);
       if (!list.length) return;
       const toSend = list.slice(0, PUT_LIMITS.files);
+      if (native.available()) {
+        const localId = localHostIdStore.get() ?? (await ensureLocalHostDeviceId());
+        if (localId && localId === agent.deviceId) {
+          try {
+            const landedPaths: string[] = [];
+            for (const f of toSend) {
+              if (f.size === 0) continue;
+              const staged = await native.stageLocalAttachment({
+                name: f.name || "file",
+                mime: f.type || "application/octet-stream",
+                bytes: new Uint8Array(await f.arrayBuffer()),
+              });
+              if (staged?.path) {
+                landedPaths.push(staged.path);
+              }
+            }
+            if (landedPaths.length) {
+              await sendInput(`${landedPaths.map(shellQuotePath).join(" ")} `);
+              return;
+            }
+          } catch (e) {
+            toast((e as Error).message, true);
+            return;
+          }
+        }
+      }
       const smallFiles: File[] = [];
       const largeFiles: File[] = [];
       for (const f of toSend) {

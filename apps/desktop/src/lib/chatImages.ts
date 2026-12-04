@@ -1,6 +1,19 @@
 const INLINE_IMAGE_LIMIT = 24;
+const INLINE_VIDEO_LIMIT = 12;
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|avif|svg)$/i;
 const MAYBE_IMAGE_RE = /\.(?:png|jpe?g|gif|webp|bmp|avif|svg)(?:[^a-z0-9]|$)/i;
+export const VIDEO_EXT_RE = /\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg)$/i;
+const MAYBE_VIDEO_RE = /\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg)(?:[^a-z0-9]|$)/i;
+const ESCAPED_VIDEO_PATH_RE =
+  /(?:^|[\s"'`(<@])((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)(?:\\ |[^\s"'`<>|(){}[\]])+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg))(?=[?#\s"'`<>|(){}[\]),.;:]|$)/gi;
+const MD_VIDEO_LINK_RE = /!?\[[^\]]*\]\(([^)\s]+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg)(?:[?#][^)\s]*)?)\)/gi;
+const PATH_VIDEO_RE =
+  /(?:^|[\s"'`(<@，。！？；：、（）【】《》“”‘’])((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)[^\s"'`<>|(){}[\]，。！？；：、（）【】《》“”‘’]+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg))(?![a-zA-Z0-9_-])|(?:^|[\s"'`(<@，。！？；：、（）【】《》“”‘’])([a-zA-Z0-9._-]+\/[^\s"'`<>|(){}[\]，。！？；：、（）【】《》“”‘’]+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg))(?![a-zA-Z0-9_-])|(?<=[\u4e00-\u9fff])((?:file:\/\/|\/(?:Users|home|tmp|var|opt|etc|private|Volumes|content|mnt|srv|data|app|workspace|root)\/|~\/|[a-zA-Z]:\\)[^\s"'`<>|(){}[\]，。！？；：、（）【】《》“”‘’]+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg))(?![a-zA-Z0-9_-])/gi;
+const QUOTED_VIDEO_RE =
+  /["']((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)[^"'\r\n<>|;`]+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg))["']/gi;
+const STANDALONE_SPACED_VIDEO_PATH_RE =
+  /^(?:file:\/\/)?(?:~\/|\/[^\s/]+\/|[A-Za-z]:\\)[^\r\n|;&<>`，。！？；：、]+\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg)$/i;
+const VIDEO_PREFIX_TAG_RE = /^(?:\[(?:Video|视频|File|Attachment)\s*#?\d*\]\s*)+/i;
 const ESCAPED_PATH_RE =
   /(?:^|[\s"'`(<@])((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)(?:\\ |[^\s"'`<>|(){}[\]])+\.(?:png|jpe?g|gif|webp|bmp|avif|svg))(?=[?#\s"'`<>|(){}[\]),.;:]|$)/gi;
 const MD_IMAGE_RE = /!\[[^\]]*\]\(([^)\s]+)\)/g;
@@ -274,6 +287,7 @@ export interface OutgoingAttachmentLike {
   id: string;
   name: string;
   kind: string;
+  size?: number;
   previewUrl?: string;
   placeholder?: string;
   hostRef?: string;
@@ -283,15 +297,35 @@ export type OutgoingVisualItem =
   | { kind: "preview"; id: string; url: string; name: string }
   | { kind: "path"; target: string };
 
+export type OutgoingVideoItem =
+  | { kind: "preview"; id: string; url: string; name: string; target?: string; size?: number }
+  | { kind: "path"; target: string; name?: string; size?: number };
+
 export type OutgoingDisplaySegment =
   | { kind: "text"; text: string }
-  | { kind: "images"; items: OutgoingVisualItem[]; replacedLine?: boolean };
+  | { kind: "images"; items: OutgoingVisualItem[]; replacedLine?: boolean }
+  | { kind: "videos"; items: OutgoingVideoItem[]; replacedLine?: boolean };
 
 export interface ParsedOutgoingDisplay {
   segments: OutgoingDisplaySegment[];
   hasInlineImages: boolean;
+  hasInlineVideos?: boolean;
   consumedAttachmentIds: Set<string>;
   consumedPaths: Set<string>;
+}
+
+export interface MessageVideosSegment {
+  kind: "videos";
+  targets: string[];
+  replacedLine?: boolean;
+}
+
+export type MessageVideoSegment = MessageTextSegment | MessageVideosSegment;
+
+export interface ParsedMessageVideoSegments {
+  segments: MessageVideoSegment[];
+  targets: string[];
+  hasInlineVideos: boolean;
 }
 
 /** A path segment elided by an agent (`.../x.png`, `a/.../b.png`, `wxacode/...png`, `…/x.png`). */
@@ -300,6 +334,283 @@ const ELLIPSIS_SEGMENT_RE = /(?:^|[\\/])(?:\.{3,}|…)/;
 const DEVICE_PATH_RE = /^\/(?:data\/local\/tmp|data\/data|data\/user|sdcard|storage\/emulated|storage\/self|mnt\/sdcard)(?:\/|$)/i;
 /** HTTP API routes quoted in prose (`/v1/public/...png`, `/api/x.png`): not files on disk. */
 const API_ROUTE_RE = /^\/(?:v\d+|api)\//i;
+
+/** Whether a cleaned target could plausibly be a local video file on the agent's computer. */
+export function isRenderableVideoTarget(target: string): boolean {
+  const t = target.replace(/^file:\/\//i, "");
+  if (!VIDEO_EXT_RE.test(t)) return false;
+  if (ELLIPSIS_SEGMENT_RE.test(t)) return false;
+  if (DEVICE_PATH_RE.test(t)) return false;
+  if (API_ROUTE_RE.test(t)) return false;
+  return true;
+}
+
+const URL_SCHEME_RE = /^(?:https?:\/\/|blob:|data:|pocket-local:\/\/)/i;
+const MEDIA_EXT_ANY_RE = /\.(?:png|jpe?g|gif|webp|avif|bmp|ico|svg|heic|heif|mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg)$/i;
+
+function stripUrlQueryOrHash(raw: string): string {
+  if (URL_SCHEME_RE.test(raw)) return raw.replace(/[?#].*$/, "");
+  if (/^file:\/\//i.test(raw)) {
+    // Preserve `#` in legal macOS/Linux filenames like `file:///.../Screen Recording #1.mp4`,
+    // while still stripping trailing `?query#fragment` on `file:///.../demo.mp4?t=12#chapter1`.
+    if (MEDIA_EXT_ANY_RE.test(raw)) return raw;
+    const stripped = raw.replace(/[?#].*$/, "");
+    return MEDIA_EXT_ANY_RE.test(stripped) ? stripped : raw;
+  }
+  return raw;
+}
+
+function cleanVideoTarget(raw: string): string | null {
+  const unescaped = raw.trim().replace(/\\ /g, " ");
+  const trimmed = unescaped.replace(/^["'`<(@]+|["'`>),.;:]+$/g, "");
+  const cleaned = stripUrlQueryOrHash(trimmed);
+  if (!cleaned || /^https?:\/\//i.test(cleaned) || cleaned.startsWith("//")) return null;
+  if (!isRenderableVideoTarget(cleaned)) return null;
+  return cleaned;
+}
+
+function extractOrderedVideoMatchesFromLine(line: string): Array<{ index: number; end: number; target: string }> {
+  const hits: Array<{ index: number; end: number; target: string }> = [];
+
+  for (const m of line.matchAll(MD_VIDEO_LINK_RE)) {
+    const target = m[1] ? cleanVideoTarget(m[1]) : null;
+    if (target && m.index !== undefined) {
+      hits.push({ index: m.index, end: m.index + m[0].length, target });
+    }
+  }
+
+  for (const m of line.matchAll(QUOTED_VIDEO_RE)) {
+    const raw = m[1];
+    const target = raw ? cleanVideoTarget(raw) : null;
+    if (target && m.index !== undefined) {
+      hits.push({ index: m.index, end: m.index + m[0].length, target });
+    }
+  }
+
+  for (const m of line.matchAll(ESCAPED_VIDEO_PATH_RE)) {
+    const raw = m[1];
+    if (!raw || !raw.includes("\\ ")) continue;
+    const target = cleanVideoTarget(unescapeShellSpaces(raw));
+    if (target && m.index !== undefined) {
+      const start = m.index + m[0].indexOf(raw);
+      hits.push({ index: start, end: start + raw.length, target });
+    }
+  }
+
+  for (const m of line.matchAll(PATH_VIDEO_RE)) {
+    const raw = m[1] || m[2] || m[3];
+    const target = raw ? cleanVideoTarget(raw) : null;
+    if (raw && target && m.index !== undefined) {
+      const start = m.index + m[0].indexOf(raw);
+      hits.push({ index: start, end: start + raw.length, target });
+    }
+  }
+
+  hits.sort((a, b) => a.index - b.index || b.end - a.end);
+  const nonOverlapping: Array<{ index: number; end: number; target: string }> = [];
+  let cursor = -1;
+  for (const h of hits) {
+    if (h.index < cursor) continue;
+    nonOverlapping.push(h);
+    cursor = h.end;
+  }
+  return nonOverlapping;
+}
+
+function inspectLineVideos(line: string): { targets: string[]; standalone: boolean } {
+  const trimmed = line.trim();
+  if (!trimmed || !MAYBE_VIDEO_RE.test(trimmed)) return { targets: [], standalone: false };
+
+  const withoutPrefix = trimmed.replace(VIDEO_PREFIX_TAG_RE, "").trim();
+  const unwrapped = withoutPrefix
+    .replace(/^@/, "")
+    .replace(/^["'`<]+|["'`>]+$/g, "")
+    .trim();
+
+  if (
+    STANDALONE_SPACED_VIDEO_PATH_RE.test(unwrapped) &&
+    !/^https?:\/\//i.test(unwrapped) &&
+    !unwrapped.startsWith("//")
+  ) {
+    const target = cleanVideoTarget(unescapeShellSpaces(unwrapped));
+    if (target) {
+      const multiHits = extractOrderedVideoMatchesFromLine(withoutPrefix);
+      if (multiHits.length > 1) {
+        const residual = stripMatchedSpans(withoutPrefix, multiHits);
+        if (!residual) {
+          return { targets: multiHits.map((h) => h.target), standalone: true };
+        }
+      }
+      return { targets: [target], standalone: true };
+    }
+  }
+
+  const hits = extractOrderedVideoMatchesFromLine(line);
+  if (hits.length === 0) return { targets: [], standalone: false };
+  const residual = stripMatchedSpans(withoutPrefix, extractOrderedVideoMatchesFromLine(withoutPrefix));
+  return {
+    targets: hits.map((h) => h.target),
+    standalone: residual.length === 0,
+  };
+}
+
+/** Extracts local video file paths referenced in message lines or attachment arrays in document order. */
+export function extractVideoTargets(inputs: string | readonly string[], limit = INLINE_VIDEO_LIMIT): string[] {
+  const list = typeof inputs === "string" ? [inputs] : inputs;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of list) {
+    if (!raw || !MAYBE_VIDEO_RE.test(raw)) continue;
+    let inFence = false;
+    for (const line of raw.replace(/\r\n?/g, "\n").split("\n")) {
+      const trimmed = line.trim();
+      if (/^```/.test(trimmed)) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence) continue;
+      const { targets } = inspectLineVideos(line);
+      for (const t of targets) {
+        if (seen.has(t)) continue;
+        seen.add(t);
+        out.push(t);
+        if (out.length >= limit) return out;
+      }
+    }
+  }
+  return out;
+}
+
+/** Splits a message into ordered text and inline video card segments while respecting fenced code blocks. */
+export function parseMessageVideoSegments(
+  rawText: string,
+  opts?: { respectCodeFences?: boolean; splitInlinePaths?: boolean; limit?: number },
+): ParsedMessageVideoSegments {
+  if (!rawText) return { segments: [], targets: [], hasInlineVideos: false };
+  if (!MAYBE_VIDEO_RE.test(rawText)) {
+    const trimmed = trimBlankBoundaryLinesFast(rawText);
+    return {
+      segments: trimmed ? [{ kind: "text", text: trimmed }] : [],
+      targets: [],
+      hasInlineVideos: false,
+    };
+  }
+  const respectFences = opts?.respectCodeFences ?? true;
+  const splitInlinePaths = opts?.splitInlinePaths ?? false;
+  const limit = opts?.limit ?? INLINE_VIDEO_LIMIT;
+  const lines = rawText.replace(/\r\n?/g, "\n").split("\n");
+  const segments: MessageVideoSegment[] = [];
+  const allTargets: string[] = [];
+  const seenAll = new Set<string>();
+  let textBuf: string[] = [];
+  let inFence = false;
+
+  const flushText = () => {
+    if (!textBuf.length) return;
+    let start = 0;
+    let end = textBuf.length;
+    while (start < end && !textBuf[start]!.trim()) start += 1;
+    while (end > start && !textBuf[end - 1]!.trim()) end -= 1;
+    if (start < end) {
+      const joined = textBuf.slice(start, end).join("\n");
+      const prev = segments[segments.length - 1];
+      if (prev?.kind === "text") prev.text = `${prev.text}\n${joined}`;
+      else segments.push({ kind: "text", text: joined });
+    }
+    textBuf = [];
+  };
+
+  const pushVideos = (targets: string[], replacedLine: boolean) => {
+    const fresh: string[] = [];
+    for (const t of targets) {
+      if (seenAll.has(t) || allTargets.length >= limit) continue;
+      seenAll.add(t);
+      allTargets.push(t);
+      fresh.push(t);
+    }
+    if (!fresh.length) return;
+    const prev = segments[segments.length - 1];
+    if (prev?.kind === "videos" && Boolean(prev.replacedLine) === replacedLine) {
+      prev.targets.push(...fresh);
+    } else {
+      segments.push({ kind: "videos", targets: fresh, replacedLine });
+    }
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (respectFences && /^```/.test(trimmed)) {
+      inFence = !inFence;
+      textBuf.push(line);
+      continue;
+    }
+    if (inFence) {
+      textBuf.push(line);
+      continue;
+    }
+    const { targets, standalone } = inspectLineVideos(line);
+    if (!targets.length) {
+      textBuf.push(line);
+      continue;
+    }
+    if (standalone) {
+      const hasRoom = targets.some((t) => !seenAll.has(t)) && allTargets.length < limit;
+      if (hasRoom) {
+        flushText();
+        pushVideos(targets, true);
+      } else {
+        textBuf.push(line);
+      }
+    } else if (splitInlinePaths) {
+      const hits = extractOrderedVideoMatchesFromLine(line);
+      if (hits.length > 0) {
+        let cursor = 0;
+        for (const h of hits) {
+          let spanStart = h.index;
+          let spanEnd = h.end;
+          const openCh = spanStart > cursor ? line[spanStart - 1] : "";
+          const closeCh = spanEnd < line.length ? line[spanEnd] : "";
+          if (
+            (openCh === "`" && closeCh === "`") ||
+            (openCh === '"' && closeCh === '"') ||
+            (openCh === "'" && closeCh === "'") ||
+            (openCh === "<" && closeCh === ">")
+          ) {
+            spanStart -= 1;
+            spanEnd += 1;
+          }
+          const prefix = line.slice(cursor, spanStart).trim();
+          if (prefix) textBuf.push(prefix);
+          const hasRoom = !seenAll.has(h.target) && allTargets.length < limit;
+          if (hasRoom) {
+            flushText();
+            pushVideos([h.target], true);
+          } else {
+            textBuf.push(line.slice(spanStart, spanEnd));
+          }
+          cursor = spanEnd;
+        }
+        const tail = line.slice(cursor).trim();
+        if (tail) textBuf.push(tail);
+      } else {
+        textBuf.push(line);
+        flushText();
+        pushVideos(targets, false);
+      }
+    } else {
+      textBuf.push(line);
+      flushText();
+      pushVideos(targets, false);
+    }
+  }
+
+  flushText();
+  return {
+    segments,
+    targets: allTargets,
+    hasInlineVideos: allTargets.length > 0,
+  };
+}
 
 /** Whether a cleaned target could plausibly be an image file on the agent's computer. */
 export function isRenderableImageTarget(target: string): boolean {
@@ -312,9 +623,8 @@ export function isRenderableImageTarget(target: string): boolean {
 
 function cleanImageTarget(raw: string): string | null {
   const unescaped = raw.trim().replace(/\\ /g, " ");
-  const cleaned = unescaped
-    .replace(/^["'`<(@]+|["'`>),.;:]+$/g, "")
-    .replace(/[?#].*$/, "");
+  const trimmed = unescaped.replace(/^["'`<(@]+|["'`>),.;:]+$/g, "");
+  const cleaned = stripUrlQueryOrHash(trimmed);
   if (!cleaned || /^https?:\/\//i.test(cleaned) || cleaned.startsWith("//")) return null;
   if (!IMAGE_EXT_RE.test(cleaned)) return null;
   if (!isRenderableImageTarget(cleaned)) return null;
@@ -858,6 +1168,7 @@ export function parseOutgoingMessageSegments(
   const segments: OutgoingDisplaySegment[] = [];
   let textBuf: string[] = [];
   let hasInlineImages = false;
+  let hasInlineVideos = false;
 
   const flushText = () => {
     if (!textBuf.length) return;
@@ -885,12 +1196,24 @@ export function parseOutgoingMessageSegments(
     }
   };
 
+  const pushVideoItems = (items: OutgoingVideoItem[], replacedLine: boolean) => {
+    if (!items.length) return;
+    hasInlineVideos = true;
+    const prev = segments[segments.length - 1];
+    if (prev?.kind === "videos" && Boolean(prev.replacedLine) === replacedLine) {
+      prev.items.push(...items);
+    } else {
+      segments.push({ kind: "videos", items: [...items], replacedLine });
+    }
+  };
+
   for (const line of lines) {
     const trimmed = line.trim();
     const exactPlaceholder = byPlaceholder.get(trimmed);
     if (exactPlaceholder) {
       const { att, path } = exactPlaceholder;
       const isImg = att ? att.kind === "image" : Boolean(path && IMAGE_EXT_RE.test(path));
+      const isVid = att ? att.kind === "video" : Boolean(path && VIDEO_EXT_RE.test(path));
       if (isImg) {
         flushText();
         if (att?.previewUrl) {
@@ -904,7 +1227,23 @@ export function parseOutgoingMessageSegments(
         }
         continue;
       }
-      // Non-image file placeholder: show clean filename/path in text while waiting for echo.
+      if (isVid) {
+        flushText();
+        if (att?.previewUrl) {
+          consumedAttachmentIds.add(att.id);
+          if (path) consumedPaths.add(path);
+          pushVideoItems(
+            [{ kind: "preview", id: att.id, url: att.previewUrl, name: att.name, ...(path ? { target: path } : {}), ...(att.size ? { size: att.size } : {}) }],
+            true,
+          );
+        } else if (path) {
+          if (att) consumedAttachmentIds.add(att.id);
+          consumedPaths.add(path);
+          pushVideoItems([{ kind: "path", target: path, ...(att?.name ? { name: att.name } : {}), ...(att?.size ? { size: att.size } : {}) }], true);
+        }
+        continue;
+      }
+      // Non-media file placeholder: show clean filename/path in text while waiting for echo.
       textBuf.push(path || att?.name || trimmed);
       continue;
     }
@@ -935,6 +1274,7 @@ export function parseOutgoingMessageSegments(
         if (prefix) textBuf.push(prefix);
         const { att, path } = h;
         const isImg = att ? att.kind === "image" : Boolean(path && IMAGE_EXT_RE.test(path));
+        const isVid = att ? att.kind === "video" : Boolean(path && VIDEO_EXT_RE.test(path));
         if (isImg) {
           flushText();
           if (att?.previewUrl) {
@@ -946,6 +1286,20 @@ export function parseOutgoingMessageSegments(
             consumedPaths.add(path);
             pushItems([{ kind: "path", target: path }], true);
           }
+        } else if (isVid) {
+          flushText();
+          if (att?.previewUrl) {
+            consumedAttachmentIds.add(att.id);
+            if (path) consumedPaths.add(path);
+            pushVideoItems(
+              [{ kind: "preview", id: att.id, url: att.previewUrl, name: att.name, ...(path ? { target: path } : {}), ...(att.size ? { size: att.size } : {}) }],
+              true,
+            );
+          } else if (path) {
+            if (att) consumedAttachmentIds.add(att.id);
+            consumedPaths.add(path);
+            pushVideoItems([{ kind: "path", target: path, ...(att?.name ? { name: att.name } : {}), ...(att?.size ? { size: att.size } : {}) }], true);
+          }
         } else {
           textBuf.push(path || att?.name || h.token);
         }
@@ -953,6 +1307,43 @@ export function parseOutgoingMessageSegments(
       }
       const tail = line.slice(cursor).trim();
       if (tail) textBuf.push(tail);
+      continue;
+    }
+
+    // Raw local video paths pasted directly into composer text
+    const vidLine = inspectLineVideos(line);
+    if (vidLine.targets.length > 0 && inspectLineImages(line).targets.length === 0) {
+      if (vidLine.standalone) {
+        const items: OutgoingVideoItem[] = vidLine.targets.map((t) => {
+          consumedPaths.add(t);
+          return { kind: "path", target: t };
+        });
+        flushText();
+        pushVideoItems(items, true);
+      } else {
+        const hits = extractOrderedVideoMatchesFromLine(line);
+        if (hits.length > 0) {
+          let cursor = 0;
+          for (const h of hits) {
+            const prefix = line.slice(cursor, h.index).trim();
+            if (prefix) textBuf.push(prefix);
+            consumedPaths.add(h.target);
+            flushText();
+            pushVideoItems([{ kind: "path", target: h.target }], true);
+            cursor = h.end;
+          }
+          const tail = line.slice(cursor).trim();
+          if (tail) textBuf.push(tail);
+        } else {
+          const items: OutgoingVideoItem[] = vidLine.targets.map((t) => {
+            consumedPaths.add(t);
+            return { kind: "path", target: t };
+          });
+          textBuf.push(line);
+          flushText();
+          pushVideoItems(items, false);
+        }
+      }
       continue;
     }
 
@@ -997,5 +1388,11 @@ export function parseOutgoingMessageSegments(
   }
 
   flushText();
-  return { segments, hasInlineImages, consumedAttachmentIds, consumedPaths };
+  return {
+    segments,
+    hasInlineImages,
+    ...(hasInlineVideos ? { hasInlineVideos: true } : {}),
+    consumedAttachmentIds,
+    consumedPaths,
+  };
 }

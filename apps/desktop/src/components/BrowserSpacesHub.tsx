@@ -17,10 +17,13 @@ import {
   captureNativeSpacePreview,
   createUserBrowserSpace,
   deleteBrowserSpace,
+  getCachedPreviewQuality,
+  setCachedPreviewQuality,
   useBrowserSpaces,
   type BrowserSpace,
 } from "../lib/browserSpaces";
 import { trackBrowserThumbQuality } from "../lib/browserDiagTelemetry";
+import { displayRefreshRateStore, useDisplayRefreshRate } from "../lib/displayRefreshRate";
 import { analyzePreviewPixels, isValidPreviewDimensions } from "../lib/browserPreviewGuard";
 import { readPortalAiBrowserPages } from "../lib/browserTabBadges";
 import { normalizeBrowserAddress } from "../lib/browserUx";
@@ -334,9 +337,10 @@ function inferSourceTag(entry: HubSpaceEntry): { label: string; title: string; i
     space.profileId?.startsWith("ephemeral") || profileLabel.includes("临时") || profileLabel.includes("无痕"),
   );
   if (engineKind === "native") {
+    const hz = displayRefreshRateStore.get().hz;
     return {
       label: "原生",
-      title: "本机原生 WebView（60fps 零回传 · 保留已登录态）",
+      title: `本机原生 WebView（${hz}fps 零回传 · 保留已登录态）`,
       isEphemeral: false,
     };
   }
@@ -398,12 +402,30 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
 
   const handlePreviewImageLoad = useCallback(
     (e: React.SyntheticEvent<HTMLImageElement>) => {
-      // Live portal screencast frames stream up to 45fps: skip per-frame <canvas> getImageData churn (B-UI-04).
+      // Live portal screencast frames stream up to 120fps: skip per-frame <canvas> getImageData churn (B-UI-04).
       if (liveFrameSrc) return;
+      const srcKey = space.previewDataUrl || "";
+      if (srcKey) {
+        const cached = getCachedPreviewQuality(srcKey);
+        if (cached) {
+          if (!cached.valid) setImgFailed(true);
+          return;
+        }
+      }
       const img = e.currentTarget;
       const nw = img.naturalWidth || img.width || 0;
       const nh = img.naturalHeight || img.height || 0;
       if (nw > 0 && nh > 0 && !isValidPreviewDimensions(nw, nh)) {
+        if (srcKey) {
+          setCachedPreviewQuality(srcKey, {
+            valid: false,
+            width: nw,
+            height: nh,
+            maxChannelStd: 0,
+            dominantRatio: 1,
+            reason: "invalid_dimensions",
+          });
+        }
         trackBrowserThumbQuality({
           spaceId: space.id,
           width: nw,
@@ -426,6 +448,16 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
         ctx.drawImage(img, 0, 0, 32, 20);
         const { data } = ctx.getImageData(0, 0, 32, 20);
         const quality = analyzePreviewPixels(data, 32, 20);
+        if (srcKey) {
+          setCachedPreviewQuality(srcKey, {
+            valid: quality.valid,
+            width: nw || 32,
+            height: nh || 20,
+            maxChannelStd: quality.maxChannelStd,
+            dominantRatio: quality.dominantRatio,
+            ...(quality.reason ? { reason: quality.reason } : {}),
+          });
+        }
         trackBrowserThumbQuality({
           spaceId: space.id,
           width: nw || 32,
@@ -442,7 +474,7 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
         // Ignore cross-origin / unavailable canvas contexts.
       }
     },
-    [liveFrameSrc, space.id],
+    [liveFrameSrc, space.id, space.previewDataUrl],
   );
 
   const isHandoff = space.ownership === "agentHandoff";
@@ -497,7 +529,7 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
                   ) : (
                     <div className="bhub-preview-url truncate">
                       {entry.engineKind === "native"
-                        ? "本机原生 60fps · 保留已登录态"
+                        ? `本机原生 ${displayRefreshRateStore.get().hz}fps · 保留已登录态`
                         : !entry.isLocalHost
                           ? `远端内网预览 · ${entry.hostName}`
                           : "输入网址或交给 AI 浏览"}
@@ -603,6 +635,7 @@ export function BrowserSpacesHub({
   const localNativeState = useBrowserSpaces();
   const nativeSupported = native.browserSupported();
   const cefSupported = native.cefSupported();
+  const displayHz = useDisplayRefreshRate();
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -719,7 +752,16 @@ export function BrowserSpacesHub({
 
   useEffect(() => {
     if (previewSpaces) return;
-    void doRefresh(false);
+    // Defer heavy IPC / thumbnail capture by one animation frame so the Hub modal paints on frame 1 (<16ms).
+    let rafId: number | null = null;
+    if (typeof requestAnimationFrame === "function") {
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        if (mountedRef.current) void doRefresh(false);
+      });
+    } else {
+      void doRefresh(false);
+    }
     const timer = window.setInterval(() => {
       if (
         typeof document !== "undefined" &&
@@ -738,6 +780,9 @@ export function BrowserSpacesHub({
       document.addEventListener("visibilitychange", onVisible);
     }
     return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+      }
       window.clearInterval(timer);
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisible);
@@ -1113,7 +1158,7 @@ export function BrowserSpacesHub({
           );
           if (existingTab) {
             setActiveTab(existingTab.id);
-            closeBrowserHub();
+            closeBrowserHub("explicit");
             return;
           }
         }
@@ -1129,7 +1174,7 @@ export function BrowserSpacesHub({
             ...(splitBesideActive ? { splitBesideActive: true } : {}),
           },
         );
-        closeBrowserHub();
+        closeBrowserHub("explicit");
         return;
       }
       openAiBrowserTab(entry.hostId, entry.space.id, entry.space.name, {
@@ -1137,7 +1182,7 @@ export function BrowserSpacesHub({
         spaceKey: selectedSpace,
         ...(splitBesideActive ? { splitBesideActive: true } : {}),
       });
-      closeBrowserHub();
+      closeBrowserHub("explicit");
     },
     [selectedSpace],
   );
@@ -1275,7 +1320,7 @@ export function BrowserSpacesHub({
           webId: created.activeTabId,
           spaceKey: selectedSpace,
         });
-        closeBrowserHub();
+        closeBrowserHub("explicit");
         toast(`已创建原生浏览器空间「${created.name}」`);
       } finally {
         creatingRef.current = false;
@@ -1304,18 +1349,28 @@ export function BrowserSpacesHub({
         inheritCookieSourceId !== "chrome"
           ? importableCookieSources.find((s) => s.id === inheritCookieSourceId) ?? null
           : null;
-      // Ensure installed standalone CEF 158 is running before hostd opens a local AI space,
-      // so new local spaces attach to native CEF instead of stranding on headless CDP.
+      // Ensure installed standalone CEF 158 (when shipped with proprietary codecs) is running before
+      // hostd opens a local AI space; skip spawning codec-less CEF when System Chrome serves H.264/AAC.
       if (createTargetIsStrictLocalHost && native.cefSupported()) {
         try {
           const cefSt = await native.cefEngineStatus();
-          if (cefSt?.installed && !cefSt.running) {
+          if (cefSt?.installed && !cefSt.running && cefSt.proprietaryCodecs !== false) {
             await native.cefEngineStart();
           }
         } catch {
           // Non-fatal: fall back to hostd headless Chromium if CEF fails to start.
         }
       }
+      // Pre-size the new browser tab to match the live desktop stage dimensions so the first frame
+      // never lands at a mismatched 1280x820 viewport (eliminating the 62% fill-ratio flash/jump).
+      const initialViewport =
+        typeof window !== "undefined" && window.innerWidth >= 480 && window.innerHeight >= 360
+          ? {
+              width: Math.max(640, Math.min(3840, Math.round(window.innerWidth - 260))),
+              height: Math.max(420, Math.min(2160, Math.round(window.innerHeight - 130))),
+              dpr: createTargetIsStrictLocalHost ? Math.min(2, Math.max(1, window.devicePixelRatio || 1)) : 1,
+            }
+          : undefined;
       // When syncing local browser cookies into a fresh local space, open at about:blank first,
       // hydrate full ["*"] cookies strictly over local loopback from Rust, then navigate.
       const initialOpenUrl = shouldInherit && url !== "about:blank" ? "about:blank" : url;
@@ -1330,6 +1385,7 @@ export function BrowserSpacesHub({
           url: initialOpenUrl,
           profileMode: isEphemeral ? "ephemeral" : "persistent",
           fastOpen: true,
+          ...(initialViewport ? { viewport: initialViewport } : {}),
         },
         20_000,
       );
@@ -1343,7 +1399,7 @@ export function BrowserSpacesHub({
         portalId: res.portalId,
         spaceKey: selectedSpace,
       });
-      closeBrowserHub();
+      closeBrowserHub("explicit");
       void doRefresh(true);
 
       if (shouldInherit && res?.spaceId) {
@@ -1388,7 +1444,7 @@ export function BrowserSpacesHub({
               await rpcCall(
                 targetHost,
                 "browser.act",
-                { op: "navigate", actor: "user", spaceId, url },
+                { op: "navigate", actor: "user", spaceId, url, fastOpen: true },
                 15_000,
               );
             } catch (navErr) {
@@ -1598,7 +1654,7 @@ export function BrowserSpacesHub({
             className="bhub-toolbar-icon"
             tooltip="关闭（Esc）"
             aria-label="关闭浏览器空间总览"
-            onClick={() => closeBrowserHub()}
+            onClick={() => closeBrowserHub("explicit")}
           >
             <X size={15} />
           </PocketIconButton>
@@ -1616,7 +1672,7 @@ export function BrowserSpacesHub({
                 {disabledHosts.join("、")} 尚未开启 AI 浏览器引擎
               </div>
               <div className="bhub-enable-sub">
-                本机原生 60fps 浏览可直接使用；开启 AI 引擎后可支持 AI 自动操控、网络抓包与跨机预览。
+                本机原生 {displayHz}fps 浏览可直接使用；开启 AI 引擎后可支持 AI 自动操控、网络抓包与跨机预览。
               </div>
             </div>
           </div>
@@ -1754,7 +1810,7 @@ export function BrowserSpacesHub({
                 >
                   <span className="bhub-engine-radio" aria-hidden="true" />
                   <div className="bhub-engine-copy">
-                    <div className="bhub-engine-title">本机原生浏览器（默认 · 60fps · 保留已登录态）</div>
+                    <div className="bhub-engine-title">本机原生浏览器（默认 · {displayHz}fps · 保留已登录态）</div>
                     <div className="bhub-engine-desc">
                       直走原生 WebView（零回传不卡顿），复用当前已登录网站与地址栏 Cookie 一键导入，完整保留本地文件查看器。
                     </div>
@@ -1925,7 +1981,7 @@ export function BrowserSpacesHub({
               webId: created.activeTabId,
               spaceKey: selectedSpace,
             });
-            closeBrowserHub();
+            closeBrowserHub("explicit");
           } finally {
             historyNavigatingRef.current = false;
           }
@@ -1957,7 +2013,7 @@ export function BrowserSpacesHub({
     <PocketModal
       open
       onOpenChange={(next) => {
-        if (!next && !subModalOpenRef.current) closeBrowserHub();
+        if (!next && !subModalOpenRef.current) closeBrowserHub("dismiss");
       }}
       title="全局浏览器空间"
       subtitle="查看、分屏和创建浏览器空间"

@@ -718,6 +718,523 @@ pub async fn pick_file(
     pick_os_path(app, initial_dir, false).await
 }
 
+/// Opens the OS-native multi-file selection dialog returning real OS paths (`DraggedOsItem`)
+/// so local-Mac chat attachments attach instantaneously with zero HTTP/P2P copy and zero size cap.
+#[tauri::command]
+pub async fn pick_files(
+    app: AppHandle,
+    initial_dir: Option<String>,
+    max_files: Option<usize>,
+) -> Result<Vec<crate::drag_paths::DraggedOsItem>, String> {
+    let limit = max_files.unwrap_or(20).clamp(1, 50);
+    let start_dir = expand_initial_folder(initial_dir);
+
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.run_on_main_thread(move || {
+            let res = (|| -> Result<Vec<crate::drag_paths::DraggedOsItem>, String> {
+                let Some(mtm) = objc2::MainThreadMarker::new() else {
+                    return Err("不在主线程上，无法打开选择器".into());
+                };
+                use objc2_app_kit::NSOpenPanel;
+                use objc2_foundation::{NSString, NSURL};
+
+                let panel = NSOpenPanel::openPanel(mtm);
+                panel.setCanChooseDirectories(false);
+                panel.setCanChooseFiles(true);
+                panel.setAllowsMultipleSelection(true);
+                panel.setCanCreateDirectories(false);
+                if let Some(dir) = &start_dir {
+                    let s = NSString::from_str(&dir.to_string_lossy());
+                    let url = NSURL::fileURLWithPath(&s);
+                    panel.setDirectoryURL(Some(&url));
+                }
+                let resp = panel.runModal();
+                if resp != 1 {
+                    return Ok(Vec::new());
+                }
+                let urls = panel.URLs();
+                let mut paths = Vec::new();
+                for url in urls.iter() {
+                    if let Some(ns) = url.path() {
+                        paths.push(PathBuf::from(ns.to_string()));
+                    }
+                }
+                let mut items = crate::drag_paths::collect_unique_dragged_items(paths);
+                items.truncate(limit);
+                Ok(items)
+            })();
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("无法弹出选择框：{e}"))?;
+
+        return tauri::async_runtime::spawn_blocking(move || {
+            rx.recv().map_err(|_| "选择框已关闭".to_string())?
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = app;
+        return tauri::async_runtime::spawn_blocking(
+            move || -> Result<Vec<crate::drag_paths::DraggedOsItem>, String> {
+                use std::ffi::c_void;
+                use std::os::windows::ffi::OsStrExt;
+                use std::ptr::{null, null_mut};
+                use windows_sys::core::{GUID, HRESULT, PWSTR};
+                use windows_sys::Win32::System::Com::{
+                    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+                    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+                };
+                use windows_sys::Win32::UI::Shell::{
+                    FileOpenDialog, SHCreateItemFromParsingName, FOS_ALLOWMULTISELECT,
+                    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+                };
+
+                const IID_IFILEOPENDIALOG: GUID =
+                    GUID::from_u128(0xd57c7288_d4ad_4768_be02_9d969532d960);
+                const IID_ISHELLITEM: GUID =
+                    GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
+                const HRESULT_CANCELLED: HRESULT = 0x800704C7u32 as i32;
+
+                unsafe {
+                    let hr_init = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+                    let uninit = hr_init >= 0;
+                    struct Uninit(bool);
+                    impl Drop for Uninit {
+                        fn drop(&mut self) {
+                            if self.0 {
+                                unsafe { CoUninitialize() };
+                            }
+                        }
+                    }
+                    let _guard = Uninit(uninit);
+
+                    let mut dlg: *mut c_void = null_mut();
+                    let hr = CoCreateInstance(
+                        &FileOpenDialog,
+                        null_mut(),
+                        CLSCTX_INPROC_SERVER,
+                        &IID_IFILEOPENDIALOG,
+                        &mut dlg,
+                    );
+                    if hr < 0 || dlg.is_null() {
+                        return Err(format!("打不开选择框 (0x{hr:08x})"));
+                    }
+                    let vtbl = *(dlg as *const *const *const c_void);
+                    let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                        std::mem::transmute(*vtbl.add(2));
+                    let show: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT =
+                        std::mem::transmute(*vtbl.add(3));
+                    let set_options: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT =
+                        std::mem::transmute(*vtbl.add(9));
+                    let get_options: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT =
+                        std::mem::transmute(*vtbl.add(10));
+                    let set_folder: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT =
+                        std::mem::transmute(*vtbl.add(12));
+                    let get_results: unsafe extern "system" fn(
+                        *mut c_void,
+                        *mut *mut c_void,
+                    ) -> HRESULT = std::mem::transmute(*vtbl.add(27));
+
+                    let mut opts: u32 = 0;
+                    if get_options(dlg, &mut opts) >= 0 {
+                        let flags =
+                            (opts & !FOS_PICKFOLDERS) | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT;
+                        let _ = set_options(dlg, flags);
+                    }
+
+                    if let Some(dir) = start_dir {
+                        let wide: Vec<u16> = dir
+                            .as_os_str()
+                            .encode_wide()
+                            .chain(std::iter::once(0))
+                            .collect();
+                        let mut folder_item: *mut c_void = null_mut();
+                        if SHCreateItemFromParsingName(
+                            wide.as_ptr(),
+                            null_mut(),
+                            &IID_ISHELLITEM,
+                            &mut folder_item,
+                        ) >= 0
+                            && !folder_item.is_null()
+                        {
+                            let _ = set_folder(dlg, folder_item);
+                            let ivtbl = *(folder_item as *const *const *const c_void);
+                            let irel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                                std::mem::transmute(*ivtbl.add(2));
+                            irel(folder_item);
+                        }
+                    }
+
+                    let hr_show = show(dlg, null_mut());
+                    if hr_show == HRESULT_CANCELLED || hr_show < 0 {
+                        release(dlg);
+                        return Ok(Vec::new());
+                    }
+
+                    let mut arr: *mut c_void = null_mut();
+                    let hr_arr = get_results(dlg, &mut arr);
+                    release(dlg);
+                    if hr_arr < 0 || arr.is_null() {
+                        return Ok(Vec::new());
+                    }
+
+                    let avtbl = *(arr as *const *const *const c_void);
+                    let arel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                        std::mem::transmute(*avtbl.add(2));
+                    let get_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT =
+                        std::mem::transmute(*avtbl.add(7));
+                    let get_item_at: unsafe extern "system" fn(
+                        *mut c_void,
+                        u32,
+                        *mut *mut c_void,
+                    ) -> HRESULT = std::mem::transmute(*avtbl.add(8));
+
+                    let mut count: u32 = 0;
+                    let mut paths = Vec::new();
+                    if get_count(arr, &mut count) >= 0 {
+                        for idx in 0..count.min(limit as u32) {
+                            let mut item: *mut c_void = null_mut();
+                            if get_item_at(arr, idx, &mut item) >= 0 && !item.is_null() {
+                                let ivtbl = *(item as *const *const *const c_void);
+                                let irel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                                    std::mem::transmute(*ivtbl.add(2));
+                                let get_display_name: unsafe extern "system" fn(
+                                    *mut c_void,
+                                    i32,
+                                    *mut PWSTR,
+                                ) -> HRESULT = std::mem::transmute(*ivtbl.add(5));
+                                let mut psz: PWSTR = null_mut();
+                                if get_display_name(item, SIGDN_FILESYSPATH, &mut psz) >= 0
+                                    && !psz.is_null()
+                                {
+                                    let mut len = 0usize;
+                                    while *psz.add(len) != 0 {
+                                        len += 1;
+                                    }
+                                    let s = String::from_utf16_lossy(std::slice::from_raw_parts(
+                                        psz, len,
+                                    ));
+                                    CoTaskMemFree(psz as *const c_void);
+                                    if !s.is_empty() {
+                                        paths.push(PathBuf::from(s));
+                                    }
+                                }
+                                irel(item);
+                            }
+                        }
+                    }
+                    arel(arr);
+                    let mut items = crate::drag_paths::collect_unique_dragged_items(paths);
+                    items.truncate(limit);
+                    Ok(items)
+                }
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let _ = app;
+        return tauri::async_runtime::spawn_blocking(
+            move || -> Result<Vec<crate::drag_paths::DraggedOsItem>, String> {
+                let start = start_dir
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "/".to_string());
+                let filename_arg = format!("{}/", start.trim_end_matches('/'));
+                if let Ok(out) = std::process::Command::new("zenity")
+                    .args([
+                        "--file-selection",
+                        "--multiple",
+                        "--separator=\n",
+                        "--filename",
+                        &filename_arg,
+                    ])
+                    .output()
+                {
+                    if out.status.success() {
+                        let paths = String::from_utf8_lossy(&out.stdout)
+                            .lines()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(PathBuf::from)
+                            .collect::<Vec<_>>();
+                        let mut items = crate::drag_paths::collect_unique_dragged_items(paths);
+                        items.truncate(limit);
+                        return Ok(items);
+                    }
+                    return Ok(Vec::new());
+                }
+                if let Ok(out) = std::process::Command::new("kdialog")
+                    .args(["--multiple", "--separate-output", "--getopenfilename", &start])
+                    .output()
+                {
+                    if out.status.success() {
+                        let paths = String::from_utf8_lossy(&out.stdout)
+                            .lines()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(PathBuf::from)
+                            .collect::<Vec<_>>();
+                        let mut items = crate::drag_paths::collect_unique_dragged_items(paths);
+                        items.truncate(limit);
+                        return Ok(items);
+                    }
+                    return Ok(Vec::new());
+                }
+                Err("当前 Linux 环境未安装 zenity / kdialog".into())
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+}
+
+const LOCAL_ATTACHMENT_KEEP_SECS: u64 = 7 * 24 * 3600;
+const MAX_LOCAL_STAGE_BYTES: usize = 512 * 1024 * 1024;
+
+fn local_attachments_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("HERDR_POCKET_STATE").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join("attachments");
+    }
+    #[cfg(windows)]
+    {
+        if let Some(base) = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| crate::home_dir().map(|h| h.join("AppData").join("Local")))
+        {
+            return base.join("herdr-pocket").join("attachments");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = crate::home_dir() {
+            return home.join(".local/state/herdr-pocket/attachments");
+        }
+    }
+    std::env::temp_dir().join("herdr-pocket-attachments")
+}
+
+fn safe_attachment_ext(raw_name: &str, mime: Option<&str>) -> String {
+    let base = raw_name.rsplit(['/', '\\']).next().unwrap_or("");
+    if let Some((_, ext)) = base.rsplit_once('.') {
+        if !ext.is_empty() && ext.len() <= 10 && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return ext.to_ascii_lowercase();
+        }
+    }
+    match mime.map(|m| m.split(';').next().unwrap_or("").trim().to_ascii_lowercase()).as_deref() {
+        Some("image/png") => "png",
+        Some("image/jpeg") => "jpg",
+        Some("image/webp") => "webp",
+        Some("image/gif") => "gif",
+        Some("image/svg+xml") => "svg",
+        Some("video/mp4") => "mp4",
+        Some("video/quicktime") => "mov",
+        Some("video/webm") => "webm",
+        Some("video/x-matroska") => "mkv",
+        Some("audio/mpeg") => "mp3",
+        Some("audio/wav") => "wav",
+        Some("application/pdf") => "pdf",
+        Some("text/markdown") => "md",
+        Some("text/plain") => "txt",
+        Some("application/json") => "json",
+        Some("application/zip") => "zip",
+        _ => "bin",
+    }
+    .to_string()
+}
+
+fn safe_staged_filename(raw_name: &str, mime: Option<&str>) -> (String, String) {
+    let base = raw_name.rsplit(['/', '\\']).next().unwrap_or("");
+    let ext = safe_attachment_ext(base, mime);
+    let raw_stem = base
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(base);
+    let mut stem = String::with_capacity(raw_stem.len().min(55));
+    let mut prev_dash = false;
+    for ch in raw_stem.chars() {
+        if stem.len() >= 55 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            stem.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !stem.is_empty() {
+            stem.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = stem.trim_matches(['.', '-']).to_string();
+    let final_stem = if trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+        trimmed
+    } else if mime.unwrap_or("").starts_with("image/") {
+        "clipboard-image".to_string()
+    } else if mime.unwrap_or("").starts_with("video/") {
+        "clipboard-video".to_string()
+    } else {
+        "clipboard-file".to_string()
+    };
+    (final_stem, ext)
+}
+
+fn prune_old_staged_attachments(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(LOCAL_ATTACHMENT_KEEP_SECS));
+    let Some(cutoff) = cutoff else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if let Ok(mtime) = meta.modified() {
+            if mtime < cutoff {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+/// Writes an in-memory clipboard/pasted blob directly to a local owner-only attachment directory
+/// without touching HTTP, P2P, or relay transports. Returns a real local OS path (`DraggedOsItem`).
+pub fn stage_local_attachment_to_dir(
+    dir: &Path,
+    name: &str,
+    mime: Option<&str>,
+    data: &[u8],
+) -> Result<crate::drag_paths::DraggedOsItem, String> {
+    use std::io::Write;
+    if data.is_empty() {
+        return Err("附件内容为空".into());
+    }
+    if data.len() > MAX_LOCAL_STAGE_BYTES {
+        return Err("粘贴的附件超过 512 MB 上限".into());
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("无法创建本地附件目录：{e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    prune_old_staged_attachments(dir);
+
+    let (stem, ext) = safe_staged_filename(name, mime);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    for n in 1u32..=999 {
+        let candidate_name = if n == 1 {
+            format!("{stem}-{stamp}.{ext}")
+        } else {
+            format!("{stem}-{stamp}-{n}.{ext}")
+        };
+        let dest = dir.join(&candidate_name);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&dest) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(data) {
+                    let _ = fs::remove_file(&dest);
+                    return Err(format!("写入本地附件失败：{e}"));
+                }
+                let display_name = name
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or(candidate_name);
+                return Ok(crate::drag_paths::DraggedOsItem {
+                    path: dest.to_string_lossy().into_owned(),
+                    name: display_name,
+                    is_dir: false,
+                    size: data.len() as u64,
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建本地附件失败：{e}")),
+        }
+    }
+    Err("无法生成唯一本地附件文件名".into())
+}
+
+/// Stages a pasted/in-memory attachment directly to local disk (zero HTTP, zero P2P, zero relay).
+/// Accepts either raw binary IPC body (with `x-file-name` / `x-file-mime` headers) or JSON `{ name, mime, base64 }`.
+#[tauri::command]
+pub async fn stage_local_attachment(
+    request: tauri::ipc::Request<'_>,
+) -> Result<crate::drag_paths::DraggedOsItem, String> {
+    let header_name = request
+        .headers()
+        .get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| decode_uri_segment(s).ok());
+    let header_mime = request
+        .headers()
+        .get("x-file-mime")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let (name, mime, bytes): (String, Option<String>, Vec<u8>) = match request.body() {
+        tauri::ipc::InvokeBody::Raw(raw) => (
+            header_name.unwrap_or_else(|| "attachment".to_string()),
+            header_mime,
+            raw.clone(),
+        ),
+        tauri::ipc::InvokeBody::Json(val) => {
+            let obj = val
+                .as_object()
+                .ok_or_else(|| "附件参数格式不正确".to_string())?;
+            let n = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .or(header_name)
+                .unwrap_or_else(|| "attachment".to_string());
+            let m = obj
+                .get("mime")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string)
+                .or(header_mime);
+            let b64 = obj
+                .get("base64")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "缺少附件数据".to_string())?;
+            let decoded = crate::local_term::base64_decode(b64.as_bytes())
+                .ok_or_else(|| "附件数据编码无效".to_string())?;
+            (n, m, decoded)
+        }
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = local_attachments_dir();
+        stage_local_attachment_to_dir(&dir, &name, mime.as_deref(), &bytes)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 const MAX_LOCAL_IMAGE_READ_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_LOCAL_MEDIA_READ_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_LOCAL_OFFICE_READ_BYTES: u64 = 32 * 1024 * 1024;
@@ -1466,10 +1983,9 @@ fn local_media_mime(ext: &str) -> Option<(&'static str, &'static str)> {
         "weba" => Some(("audio/webm", "audio")),
         "aiff" | "aif" => Some(("audio/aiff", "audio")),
         "caf" => Some(("audio/x-caf", "audio")),
-        "mp4" => Some(("video/mp4", "video")),
+        "mp4" | "m4v" => Some(("video/mp4", "video")),
         "webm" => Some(("video/webm", "video")),
         "mov" => Some(("video/quicktime", "video")),
-        "m4v" => Some(("video/x-m4v", "video")),
         "mkv" => Some(("video/x-matroska", "video")),
         "avi" => Some(("video/x-msvideo", "video")),
         "ogv" => Some(("video/ogg", "video")),

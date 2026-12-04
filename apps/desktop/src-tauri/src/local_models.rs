@@ -322,6 +322,8 @@ fn match_explicit_model_family_levels(base_model: &str) -> Option<Vec<String>> {
     if is_gpt_5_2_plus {
         return Some(to_vec(&["low", "medium", "high", "xhigh"]));
     }
+    let ds_leaf = leaf.strip_prefix("deepseek-deepseek-").map(|rest| format!("deepseek-{rest}"));
+    let ds_check = ds_leaf.as_deref().unwrap_or(&leaf);
     if starts_with_bound(&leaf, "o1", false)
         || starts_with_bound(&leaf, "o3", false)
         || starts_with_bound(&leaf, "o4-mini", false)
@@ -330,6 +332,17 @@ fn match_explicit_model_family_levels(base_model: &str) -> Option<Vec<String>> {
         || starts_with_bound(&leaf, "gpt-5.1", false)
         || starts_with_bound(&leaf, "gpt-5-mini", false)
         || starts_with_bound(&leaf, "gpt-5-nano", false)
+        || starts_with_bound(ds_check, "deepseek-r1", true)
+        || starts_with_bound(ds_check, "deepseek-reasoner", true)
+        || starts_with_bound(ds_check, "deepseek-chat", true)
+        || starts_with_bound(ds_check, "deepseek-flash", true)
+        || starts_with_bound(ds_check, "deepseek-v3", true)
+        || starts_with_bound(ds_check, "deepseek-v4", true)
+        || starts_with_bound(&leaf, "minimax-m2", true)
+        || starts_with_bound(&leaf, "minimax-m3", true)
+        || starts_with_bound(&leaf, "grok-3", true)
+        || starts_with_bound(&leaf, "grok-4", true)
+        || starts_with_bound(&leaf, "qwen3", true)
     {
         return Some(to_vec(&["low", "medium", "high"]));
     }
@@ -2198,23 +2211,23 @@ fn read_local_configured(home: &Path) -> LocalConfigured {
             {
                 thinking_by_harness.insert("claude".into(), eff.to_ascii_lowercase());
             }
-            let candidates = [
-                json.get("model"),
-                json.pointer("/env/ANTHROPIC_MODEL"),
-                json.pointer("/env/ANTHROPIC_DEFAULT_OPUS_MODEL"),
-                json.pointer("/env/ANTHROPIC_DEFAULT_SONNET_MODEL"),
-                json.pointer("/env/ANTHROPIC_DEFAULT_HAIKU_MODEL"),
-            ];
-            for cand in candidates.into_iter().flatten() {
-                if let Some(s) = cand.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            let mut seen_claude: HashSet<String> = HashSet::new();
+            let mut push_claude_model = |raw_id: Option<&str>, raw_label: Option<&str>| {
+                if let Some(s) = raw_id.map(str::trim).filter(|s| !s.is_empty()) {
                     let low = s.to_ascii_lowercase();
                     if !low.starts_with("sk-")
                         && !low.starts_with("http://")
                         && !low.starts_with("https://")
+                        && seen_claude.insert(low)
                     {
+                        let label = raw_label
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .unwrap_or(s)
+                            .to_string();
                         out.push(ModelOption {
                             id: s.to_string(),
-                            label: s.to_string(),
+                            label,
                             provider: Some("claude".into()),
                             context_window: None,
                             reasoning: None,
@@ -2222,6 +2235,32 @@ fn read_local_configured(home: &Path) -> LocalConfigured {
                             effort_model_map: None,
                             source: "catalog",
                         });
+                    }
+                }
+            };
+            let candidates = [
+                json.get("model"),
+                json.pointer("/env/ANTHROPIC_MODEL"),
+                json.pointer("/env/ANTHROPIC_SMALL_FAST_MODEL"),
+                json.pointer("/env/ANTHROPIC_DEFAULT_OPUS_MODEL"),
+                json.pointer("/env/ANTHROPIC_DEFAULT_SONNET_MODEL"),
+                json.pointer("/env/ANTHROPIC_DEFAULT_HAIKU_MODEL"),
+                json.pointer("/env/ANTHROPIC_DEFAULT_FABLE_MODEL"),
+            ];
+            for cand in candidates.into_iter().flatten() {
+                push_claude_model(cand.as_str(), None);
+            }
+            if let Some(opts) = json.pointer("/modelPicker/options").and_then(Value::as_array) {
+                for item in opts {
+                    if let Some(s) = item.as_str() {
+                        push_claude_model(Some(s), None);
+                    } else if let Some(obj) = item.as_object() {
+                        let id = obj
+                            .get("model")
+                            .or_else(|| obj.get("id"))
+                            .and_then(Value::as_str);
+                        let label = obj.get("label").and_then(Value::as_str);
+                        push_claude_model(id, label);
                     }
                 }
             }
@@ -3625,6 +3664,62 @@ claude-3-5-sonnet\tClaude 3.5 Sonnet\n";
             infer_model_thinking_levels("custom-cli", Some("custom-private-model"), None, true),
             vec!["low".to_string(), "medium".to_string(), "high".to_string()],
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_deepseek_thinking_levels_and_settings_parity() {
+        for model in [
+            "deepseek-chat",
+            "deepseek-reasoner",
+            "deepseek-flash",
+            "deepseek-r1",
+            "deepseek-v3.2",
+            "deepseek-v4-pro",
+            "deepseek-v4.1-flash",
+            "auto/deepseek-v4.1-flash",
+            "gateway/deepseek-deepseek-v4.1-flash",
+        ] {
+            assert_eq!(
+                infer_model_thinking_levels("claude-code", Some(model), None, false),
+                vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+                "expected 3-level thinking for claude-code + {model}",
+            );
+        }
+
+        let dir = make_temp_dir("claude-deepseek-settings");
+        fs::create_dir_all(dir.join(".claude")).unwrap();
+        fs::write(
+            dir.join(".claude").join("settings.json"),
+            r#"{
+              "model": "deepseek-reasoner",
+              "effortLevel": "high",
+              "env": {
+                "ANTHROPIC_BASE_URL": "https://api.deepseek.example/anthropic",
+                "ANTHROPIC_API_KEY": "sk-secret-do-not-expose",
+                "ANTHROPIC_MODEL": "deepseek-reasoner",
+                "ANTHROPIC_SMALL_FAST_MODEL": "deepseek-chat",
+                "ANTHROPIC_DEFAULT_FABLE_MODEL": "auto/deepseek-v4-pro"
+              },
+              "modelPicker": {
+                "options": [
+                  {"model": "auto/deepseek-v4.1-flash", "label": "DeepSeek V4.1 Flash"},
+                  {"model": "deepseek-chat", "label": "Duplicate"}
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let cfg = read_local_configured(&dir);
+        let ids: Vec<&str> = cfg.models.iter().map(|m| m.id.as_str()).collect();
+        assert!(ids.contains(&"deepseek-reasoner"));
+        assert!(ids.contains(&"deepseek-chat"));
+        assert!(ids.contains(&"auto/deepseek-v4-pro"));
+        assert!(ids.contains(&"auto/deepseek-v4.1-flash"));
+        assert_eq!(ids.iter().filter(|&&id| id == "deepseek-chat").count(), 1);
+        assert!(!ids.iter().any(|id| id.starts_with("sk-") || id.starts_with("http")));
 
         let _ = fs::remove_dir_all(&dir);
     }

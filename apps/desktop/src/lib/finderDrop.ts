@@ -108,7 +108,7 @@ export function stageOsDraggedItems(
       : mediaTypeFor(name) || "application/octet-stream";
     const kind: DropKind = item.isDir ? "file" : dropKindOf(name, mime);
     const previewUrl =
-      !item.isDir && isVisualDropKind(kind) && !shouldSkipVideoPreview(kind, Math.max(0, item.size))
+      !item.isDir && isVisualDropKind(kind) && !shouldSkipVideoPreview(kind, Math.max(0, item.size), { streamable: true })
         ? pocketLocalUrl(cleanPath)
         : undefined;
 

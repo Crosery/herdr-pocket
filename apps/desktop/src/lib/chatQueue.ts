@@ -23,11 +23,11 @@ import {
   type StagedAttachment,
 } from "./dropPreview";
 import { logger } from "./log";
-import { localHostIdStore } from "./fonts";
+import { ensureLocalHostDeviceId, localHostIdStore } from "./fonts";
 import { native } from "./native";
 import { getDirectLink, isDirectConnected, rpcCall } from "./relay";
 import { allAgents, createStore, liveStore } from "./store";
-import { uploadRemoteFile } from "./uploadLargeFile";
+import { formatUploadProgressLabel, uploadRemoteFile } from "./uploadLargeFile";
 import { registerWorkspaceSection, scheduleWorkspacePersist } from "./workspacePersist";
 
 export {
@@ -532,69 +532,143 @@ async function deliverOutgoing(send: OutgoingSend, delivery: DeliveryMode = "aut
     if (uploadedPaths?.length) {
       body = composeWithPaths(uploadedPaths);
     } else if (send.attachments.length > 0) {
-      const direct = getDirectLink(send.deviceId);
-      const isWebRtcDirect = Boolean(direct?.open && direct.transportKind === "webrtc");
-      const preferStream = (att: StagedAttachment) =>
-        Boolean(
-          !att.hostRef &&
-            att.file &&
-            (!att.put ||
-              (isWebRtcDirect && att.file.size > 64 * 1024) ||
-              (att.kind !== "image" &&
-                att.file.size > 512 * 1024 &&
-                (!native.available() || isDirectConnected(send.deviceId)))),
-        );
-      const toUpload = send.attachments.filter((s) => !s.hostRef && s.put && !preferStream(s));
-      const uploaded = toUpload.length
-        ? await rpcCall(
-            send.deviceId,
-            "terminal.put",
-            { agent: send.agentKey, files: toUpload.map((s) => s.put!) },
-            30_000,
-          )
-        : { paths: [] as string[] };
-      if (!isOutgoingStillActive(send.agentKey, send.id)) return false;
-      let uploadIdx = 0;
-      const paths: string[] = [];
-      for (const att of send.attachments) {
-        if (!isOutgoingStillActive(send.agentKey, send.id)) return false;
-        if (att.hostRef) {
-          paths.push(att.hostRef);
-        } else if (att.put && !preferStream(att)) {
-          if (uploadIdx < uploaded.paths.length) {
-            paths.push(uploaded.paths[uploadIdx++]!);
-          }
-        } else if (att.file) {
-          const uploadedPath = await uploadRemoteFile(
-            send.deviceId,
-            send.agentKey,
-            att.file,
-            (pct, viaDirect) => {
-              if (!isOutgoingStillActive(send.agentKey, send.id)) return;
-              const label = `正在上传 ${att.name} · ${pct}%${viaDirect ? " (P2P直连)" : ""}`;
-              updateOutgoing(send.agentKey, (list) =>
-                list.map((x) => (x.id === send.id ? { ...x, progressText: label } : x)),
-              );
-            },
-          );
+      const localId = native.available() ? (localHostIdStore.get() ?? (await ensureLocalHostDeviceId())) : null;
+      const isLocalTarget = Boolean(native.available() && localId && send.deviceId === localId);
+      if (isLocalTarget) {
+        // Local Mac fastpath: ZERO HTTP upload, ZERO P2P, ZERO relay, ZERO 8 MB / 256 MB cap.
+        // Attachments with real OS paths pass straight through; raw pasted/hydrated blobs stage directly to local disk.
+        const paths: string[] = [];
+        for (const att of send.attachments) {
           if (!isOutgoingStillActive(send.agentKey, send.id)) return false;
-          paths.push(uploadedPath);
+          if (att.hostRef) {
+            paths.push(att.hostRef);
+            continue;
+          }
+          let bytes: Uint8Array | null = null;
+          if (att.file) {
+            bytes = new Uint8Array(await att.file.arrayBuffer());
+          } else if (att.put?.data) {
+            const bin = atob(att.put.data);
+            bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+          }
+          if (bytes) {
+            const staged = await native.stageLocalAttachment({
+              name: att.name || "attachment",
+              mime: att.mime || att.put?.mime,
+              bytes,
+            });
+            if (!isOutgoingStillActive(send.agentKey, send.id)) return false;
+            if (staged?.path) {
+              paths.push(staged.path);
+              continue;
+            }
+          }
+          // Fallback only if native staging unexpectedly returned null (e.g., older binary)
+          if (att.put) {
+            const uploaded = await rpcCall(
+              send.deviceId,
+              "terminal.put",
+              { agent: send.agentKey, files: [att.put] },
+              30_000,
+            );
+            if (uploaded.paths[0]) paths.push(uploaded.paths[0]);
+          } else if (att.file) {
+            const uploadedPath = await uploadRemoteFile(
+              send.deviceId,
+              send.agentKey,
+              att.file,
+              (pct, _viaDirect, mode) => {
+                if (!isOutgoingStillActive(send.agentKey, send.id)) return;
+                const label = formatUploadProgressLabel(att.name, pct, mode);
+                updateOutgoing(send.agentKey, (list) =>
+                  list.map((x) => (x.id === send.id ? { ...x, progressText: label } : x)),
+                );
+              },
+            );
+            if (!isOutgoingStillActive(send.agentKey, send.id)) return false;
+            paths.push(uploadedPath);
+          }
         }
+        uploadedPaths = paths;
+        body = composeWithPaths(paths);
+        updateOutgoing(send.agentKey, (list) =>
+          list.map((x) =>
+            x.id === send.id
+              ? {
+                  ...x,
+                  ...(x.progressText ? { progressText: undefined } : {}),
+                  ...(uploadedPaths?.length ? { uploadedPaths } : {}),
+                  deliveredText: body,
+                }
+              : x,
+          ),
+        );
+      } else {
+        const direct = getDirectLink(send.deviceId);
+        const isWebRtcDirect = Boolean(direct?.open && direct.transportKind === "webrtc");
+        const preferStream = (att: StagedAttachment) =>
+          Boolean(
+            !att.hostRef &&
+              att.file &&
+              (!att.put ||
+                (isWebRtcDirect && att.file.size > 64 * 1024) ||
+                (att.kind !== "image" &&
+                  att.file.size > 512 * 1024 &&
+                  (!native.available() || isDirectConnected(send.deviceId)))),
+          );
+        const toUpload = send.attachments.filter((s) => !s.hostRef && s.put && !preferStream(s));
+        const uploaded = toUpload.length
+          ? await rpcCall(
+              send.deviceId,
+              "terminal.put",
+              { agent: send.agentKey, files: toUpload.map((s) => s.put!) },
+              30_000,
+            )
+          : { paths: [] as string[] };
+        if (!isOutgoingStillActive(send.agentKey, send.id)) return false;
+        let uploadIdx = 0;
+        const paths: string[] = [];
+        for (const att of send.attachments) {
+          if (!isOutgoingStillActive(send.agentKey, send.id)) return false;
+          if (att.hostRef) {
+            paths.push(att.hostRef);
+          } else if (att.put && !preferStream(att)) {
+            if (uploadIdx < uploaded.paths.length) {
+              paths.push(uploaded.paths[uploadIdx++]!);
+            }
+          } else if (att.file) {
+            const uploadedPath = await uploadRemoteFile(
+              send.deviceId,
+              send.agentKey,
+              att.file,
+              (pct, _viaDirect, mode) => {
+                if (!isOutgoingStillActive(send.agentKey, send.id)) return;
+                const label = formatUploadProgressLabel(att.name, pct, mode);
+                updateOutgoing(send.agentKey, (list) =>
+                  list.map((x) => (x.id === send.id ? { ...x, progressText: label } : x)),
+                );
+              },
+            );
+            if (!isOutgoingStillActive(send.agentKey, send.id)) return false;
+            paths.push(uploadedPath);
+          }
+        }
+        uploadedPaths = paths;
+        body = composeWithPaths(paths);
+        updateOutgoing(send.agentKey, (list) =>
+          list.map((x) =>
+            x.id === send.id
+              ? {
+                  ...x,
+                  ...(x.progressText ? { progressText: undefined } : {}),
+                  ...(uploadedPaths?.length ? { uploadedPaths } : {}),
+                  deliveredText: body,
+                }
+              : x,
+          ),
+        );
       }
-      uploadedPaths = paths;
-      body = composeWithPaths(paths);
-      updateOutgoing(send.agentKey, (list) =>
-        list.map((x) =>
-          x.id === send.id
-            ? {
-                ...x,
-                ...(x.progressText ? { progressText: undefined } : {}),
-                ...(uploadedPaths?.length ? { uploadedPaths } : {}),
-                deliveredText: body,
-              }
-            : x,
-        ),
-      );
     }
     if (!isOutgoingStillActive(send.agentKey, send.id)) return false;
     const sendRes = await rpcCall(send.deviceId, "terminal.send", {

@@ -2629,21 +2629,53 @@ export function setPeek(agentKey: string | null): void {
   set({ peek: agentKey });
 }
 
+const BROWSER_HUB_DISMISS_DEBOUNCE_MS = 260;
+let lastBrowserHubDismissAt = 0;
+
 export function openBrowserHub(): void {
+  lastBrowserHubDismissAt = 0;
   logAction("ui", "ui.browserHub", { open: true });
   set({ browserHubOpen: true, palette: false });
 }
 
-export function closeBrowserHub(): void {
-  set((s) => (s.browserHubOpen ? { ...s, browserHubOpen: false } : s));
+export function closeBrowserHub(reason: "explicit" | "dismiss" = "dismiss"): void {
+  let closed = false;
+  set((s) => {
+    if (!s.browserHubOpen) return s;
+    closed = true;
+    return { ...s, browserHubOpen: false };
+  });
+  if (closed) {
+    lastBrowserHubDismissAt = reason === "dismiss" ? Date.now() : 0;
+    logAction("ui", "ui.browserHub", { open: false, reason });
+  } else if (reason === "explicit") {
+    lastBrowserHubDismissAt = 0;
+  }
 }
 
 export function toggleBrowserHub(): void {
+  const now = Date.now();
+  // When the Hub modal just closed via Radix pointerdown-outside (e.g. clicking the topbar
+  // "浏览器" button while the Hub was open), absorb the trailing click so 1 click cleanly
+  // closes the Hub instead of immediately re-opening it.
+  if (
+    !shellStore.get().browserHubOpen &&
+    lastBrowserHubDismissAt > 0 &&
+    now - lastBrowserHubDismissAt < BROWSER_HUB_DISMISS_DEBOUNCE_MS
+  ) {
+    lastBrowserHubDismissAt = 0;
+    return;
+  }
   set((s) => {
     const next = !s.browserHubOpen;
+    if (next) lastBrowserHubDismissAt = 0;
     logAction("ui", "ui.browserHub", { open: next });
     return { ...s, browserHubOpen: next, ...(next ? { palette: false } : {}) };
   });
+}
+
+export function resetBrowserHubDismissGuardForTest(): void {
+  lastBrowserHubDismissAt = 0;
 }
 
 export function openRecoveryModal(): void {

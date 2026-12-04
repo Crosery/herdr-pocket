@@ -1112,6 +1112,11 @@ export class AiBrowserEngine {
     try {
       const sess = await this.pool.attachExistingTarget(portalKey, info.targetId, info.url, ownerSpace.browserContextId);
       if (ownerSpace.pages.some((p) => p.targetId === info.targetId)) return;
+      // Hold previous page's rendered frame during popup startup so clicking target="_blank" (e.g. Bilibili video)
+      // never flashes 5-7 seconds of pure white while the new document loads.
+      if (typeof sess.markTransitionStart === "function") {
+        sess.markTransitionStart(Boolean(openerSess?.getLatestFrame?.()));
+      }
       await this.applySpaceViewportToSession(ownerSpace, sess, openerSess);
       const pgUrl = sess.url || info.url || "about:blank";
       const pg: ManagedPage = {
@@ -1417,7 +1422,7 @@ export class AiBrowserEngine {
     reqPage?: string,
     url = "about:blank",
     openedBy: "agent" | "user" | "popup" = "agent",
-    opts?: { fastOpen?: boolean },
+    opts?: { fastOpen?: boolean; viewport?: { width: number; height: number; dpr?: number } },
   ): Promise<{ page: ManagedPage; sess: CdpSession; created: boolean }> {
     const label = reqPage?.trim() || sp.activePage || "p1";
     const existing = sp.pages.find((p) => p.label === label);
@@ -1432,10 +1437,12 @@ export class AiBrowserEngine {
     }
 
     const portalKey = `ai-${sp.id}-${label}`;
+    const effectiveViewport = opts?.viewport ?? sp.lastViewport ?? sp.pendingViewport;
     const opened = await this.pool.open(portalKey, url, {
       ...(sp.browserContextId ? { browserContextId: sp.browserContextId } : {}),
       spaceId: sp.id,
       ...(opts?.fastOpen ? { fastOpen: true } : {}),
+      ...(effectiveViewport ? { viewport: effectiveViewport } : {}),
     });
     const sess = this.pool.get(portalKey);
     if (!sess) throw new Error("创建浏览器会话失败");
@@ -1761,18 +1768,38 @@ export class AiBrowserEngine {
           }
 
           const fastOpen = params.fastOpen === true;
+          const reqVp =
+            params.viewport &&
+            Number.isFinite(params.viewport.width) &&
+            Number.isFinite(params.viewport.height) &&
+            params.viewport.width > 0 &&
+            params.viewport.height > 0
+              ? {
+                  width: Math.round(params.viewport.width),
+                  height: Math.round(params.viewport.height),
+                  ...(Number.isFinite(params.viewport.dpr) ? { dpr: params.viewport.dpr } : {}),
+                }
+              : undefined;
+          if (reqVp) {
+            spaceRef.lastViewport = reqVp;
+            spaceRef.pendingViewport = reqVp;
+          }
           const { page: pg, sess, created } = await this.ensurePage(
             spaceRef,
             params.page,
             url,
             isUserActor ? "user" : "agent",
-            { fastOpen },
+            { fastOpen, ...(reqVp ? { viewport: reqVp } : {}) },
           );
           if (!created && pg.url !== url && url !== "about:blank") {
             const nav = await sess.navigateTo(url, params.timeoutMs ?? 15_000, { fastOpen });
             this.bumpPageGeneration(pg, nav.url, nav.title || nav.url);
           } else {
-            await sess.refreshNavState();
+            if (!fastOpen) {
+              await sess.refreshNavState();
+            } else {
+              void sess.refreshNavState().catch(() => {});
+            }
             if (created) {
               pg.url = sess.url || pg.url;
               pg.origin = extractOrigin(pg.url);
@@ -2233,11 +2260,12 @@ export class AiBrowserEngine {
       if (op === "navigate") {
         const targetUrl = params.url?.trim();
         if (!targetUrl) throw new Error("navigate 需要提供 url");
-        const nav = await curSess.navigateTo(targetUrl, params.timeoutMs ?? 15_000);
+        const fastNav = params.fastOpen === true;
+        const nav = await curSess.navigateTo(targetUrl, params.timeoutMs ?? 15_000, { fastOpen: fastNav });
         this.bumpPageGeneration(curPg, nav.url, nav.title || nav.url);
         sp.statusText = params.label || `导航到 ${curPg.title || curPg.url}`;
         sp.updatedAt = Date.now();
-        this.captureThumbnailAsync(sp, curSess);
+        if (!fastNav) this.captureThumbnailAsync(sp, curSess);
         this.emitSpaceChanged(sp);
         return {
           ok: true,
@@ -2254,10 +2282,11 @@ export class AiBrowserEngine {
       }
 
       if (op === "reload") {
-        const nav = await curSess.reload(params.timeoutMs ?? 15_000);
+        const fastNav = params.fastOpen === true;
+        const nav = await curSess.reload(params.timeoutMs ?? 15_000, { fastOpen: fastNav });
         this.bumpPageGeneration(curPg, nav.url, nav.title || nav.url);
         sp.updatedAt = Date.now();
-        this.captureThumbnailAsync(sp, curSess);
+        if (!fastNav) this.captureThumbnailAsync(sp, curSess);
         this.emitSpaceChanged(sp);
         return {
           ok: true,
@@ -2273,10 +2302,11 @@ export class AiBrowserEngine {
       }
 
       if (op === "back" || op === "forward") {
-        const nav = await curSess.goBackOrForward(op);
+        const fastNav = params.fastOpen === true;
+        const nav = await curSess.goBackOrForward(op, 10_000, { fastOpen: fastNav });
         this.bumpPageGeneration(curPg, nav.url, nav.title || nav.url);
         sp.updatedAt = Date.now();
-        this.captureThumbnailAsync(sp, curSess);
+        if (!fastNav) this.captureThumbnailAsync(sp, curSess);
         this.emitSpaceChanged(sp);
         return {
           ok: true,

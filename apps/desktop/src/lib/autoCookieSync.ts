@@ -20,6 +20,7 @@ import type {
   CookieAutoSyncBackendStatus,
   CookieSourceFingerprint,
 } from "./bridge";
+import { trackBrowserCookieSyncDiff } from "./browserDiagTelemetry";
 import { clientConfigStore } from "./config";
 import { native } from "./native";
 
@@ -56,6 +57,9 @@ export interface AutoCookieBackendRunRes {
   imported?: number;
   domains?: number;
   skipped?: number;
+  unchanged?: number;
+  durationMs?: number;
+  chunks?: number;
   reason?: string;
 }
 
@@ -95,6 +99,9 @@ export interface AutoCookieSyncOutcome {
   imported?: number;
   domains?: number;
   skipped?: number;
+  unchanged?: number;
+  durationMs?: number;
+  chunks?: number;
   reason?: string;
   syncedAt?: number;
 }
@@ -132,10 +139,14 @@ export interface CreateAutoCookieSyncControllerOptions {
   now?: () => number;
   throttleMs?: number;
   backoffScheduleMs?: readonly number[];
+  /** Optional activity guard: background `focus` syncs defer while the user is actively typing/scrolling. */
+  isUserActive?: () => boolean;
 }
 
 export const AUTO_COOKIE_SYNC_STORAGE_KEY = "hp-auto-cookie-sync-v1";
-export const DEFAULT_AUTO_COOKIE_THROTTLE_MS = 60_000;
+// Calm 5-minute default focus-refresh cooldown prevents repeated full cookie syncs when
+// Chrome's Cookies-wal ticks every few seconds while the user is working in ChatUI.
+export const DEFAULT_AUTO_COOKIE_THROTTLE_MS = 5 * 60_000;
 export const DEFAULT_AUTO_COOKIE_BACKOFF_MS: readonly number[] = [
   5 * 60_000,
   15 * 60_000,
@@ -406,8 +417,15 @@ export function createAutoCookieSyncController(
       }
     }
 
-    // 6. Focus throttle window (startup, first-panel, space-open, manual, and force bypass).
+    // 6. Focus throttle window & active-input guard (startup, first-panel, space-open, manual, and force bypass).
     if (req.trigger === "focus" && !force) {
+      if (opts.isUserActive?.()) {
+        return finishImmediate({
+          status: "throttled",
+          target: req.target,
+          targetKey,
+        });
+      }
       const lastCheck = lastCheckAtByTarget.get(targetKey);
       if (lastCheck !== undefined && currentNow - lastCheck < throttleMs) {
         return finishImmediate({
@@ -588,6 +606,31 @@ export function createAutoCookieSyncController(
         clearPermissionFields();
         lockBackoffByTarget.delete(targetKey);
         lastCheckAtByTarget.set(targetKey, finishedAt);
+        // Persist updated WAL fingerprint when Rust content-diff proved zero cookie mutations
+        // so subsequent focus checks short-circuit at the cheap metadata stat layer.
+        if (resolvedFingerprint && (!prevRecord || prevRecord.fingerprint !== resolvedFingerprint || prevRecord.sourceId !== resolvedSourceId)) {
+          const nextRecord: AutoCookieSyncRecord = {
+            sourceId: resolvedSourceId,
+            ...(resolvedSourceLabel ? { sourceLabel: resolvedSourceLabel } : {}),
+            fingerprint: resolvedFingerprint,
+            syncedAt: prevRecord?.syncedAt ?? finishedAt,
+            imported: prevRecord?.imported ?? res.imported ?? 0,
+            domains: prevRecord?.domains ?? res.domains ?? 0,
+          };
+          records = { ...records, [targetKey]: nextRecord };
+          savePersistedRecords(opts.storage, records);
+        }
+        trackBrowserCookieSyncDiff({
+          target: req.target,
+          status: "unchanged",
+          changed: 0,
+          unchanged: res.unchanged ?? prevRecord?.imported ?? 0,
+          imported: 0,
+          domains: res.domains ?? prevRecord?.domains ?? 0,
+          skipped: res.skipped ?? 0,
+          chunks: res.chunks ?? 0,
+          ...(typeof res.durationMs === "number" ? { durationMs: res.durationMs } : {}),
+        });
         return {
           status: "unchanged",
           target: req.target,
@@ -598,6 +641,9 @@ export function createAutoCookieSyncController(
           imported: res.imported ?? prevRecord?.imported ?? 0,
           domains: res.domains ?? prevRecord?.domains ?? 0,
           skipped: res.skipped ?? 0,
+          ...(typeof res.unchanged === "number" ? { unchanged: res.unchanged } : {}),
+          ...(typeof res.durationMs === "number" ? { durationMs: res.durationMs } : {}),
+          ...(typeof res.chunks === "number" ? { chunks: res.chunks } : {}),
           syncedAt: prevRecord?.syncedAt ?? finishedAt,
           ...(safeReason ? { reason: safeReason } : {}),
         };
@@ -623,6 +669,17 @@ export function createAutoCookieSyncController(
       };
       records = { ...records, [targetKey]: nextRecord };
       savePersistedRecords(opts.storage, records);
+      trackBrowserCookieSyncDiff({
+        target: req.target,
+        status: "synced",
+        changed: nextRecord.imported,
+        unchanged: res.unchanged ?? 0,
+        imported: nextRecord.imported,
+        domains: nextRecord.domains,
+        skipped: res.skipped ?? 0,
+        chunks: res.chunks ?? 0,
+        ...(typeof res.durationMs === "number" ? { durationMs: res.durationMs } : {}),
+      });
       return {
         status: "synced",
         target: req.target,
@@ -633,6 +690,9 @@ export function createAutoCookieSyncController(
         imported: nextRecord.imported,
         domains: nextRecord.domains,
         skipped: res.skipped ?? 0,
+        ...(typeof res.unchanged === "number" ? { unchanged: res.unchanged } : {}),
+        ...(typeof res.durationMs === "number" ? { durationMs: res.durationMs } : {}),
+        ...(typeof res.chunks === "number" ? { chunks: res.chunks } : {}),
         syncedAt: finishedAt,
         ...(safeReason ? { reason: safeReason } : {}),
       };
@@ -704,6 +764,43 @@ function getDefaultBrowserStorage(): AutoCookieSyncStorage | null {
   return null;
 }
 
+const USER_ACTIVITY_GUARD_WINDOW_MS = 3_500;
+let lastUserActivityAtMs = 0;
+
+/** Marks recent keyboard/pointer/wheel interaction so background cookie focus syncs never hitch input. */
+export function markAutoCookieUserActivity(nowMs = Date.now()): void {
+  if (Number.isFinite(nowMs) && nowMs > lastUserActivityAtMs) {
+    lastUserActivityAtMs = nowMs;
+  }
+}
+
+/** Returns true when the user interacted within the recent `windowMs` quiet window. */
+export function isAutoCookieUserActive(windowMs = USER_ACTIVITY_GUARD_WINDOW_MS, nowMs = Date.now()): boolean {
+  return lastUserActivityAtMs > 0 && nowMs - lastUserActivityAtMs < windowMs;
+}
+
+/** Resets the user activity timestamp (tests only). */
+export function resetAutoCookieUserActivityForTest(): void {
+  lastUserActivityAtMs = 0;
+}
+
+/** Installs passive capture listeners tracking active typing/scrolling for background cookie sync deferral. */
+export function installAutoCookieUserActivityTracker(): () => void {
+  if (typeof window === "undefined") return () => {};
+  const bump = () => {
+    lastUserActivityAtMs = Date.now();
+  };
+  const opts: AddEventListenerOptions = { capture: true, passive: true };
+  window.addEventListener("keydown", bump, opts);
+  window.addEventListener("pointerdown", bump, opts);
+  window.addEventListener("wheel", bump, opts);
+  return () => {
+    window.removeEventListener("keydown", bump, opts);
+    window.removeEventListener("pointerdown", bump, opts);
+    window.removeEventListener("wheel", bump, opts);
+  };
+}
+
 /** Default desktop singleton wired to Tauri native commands, clientConfig, and localStorage. */
 export const autoCookieSync: AutoCookieSyncController = createAutoCookieSyncController({
   backend: {
@@ -712,4 +809,5 @@ export const autoCookieSync: AutoCookieSyncController = createAutoCookieSyncCont
   },
   getConfig: () => readBrowserAutoCookieConfig(clientConfigStore.get().config.browser),
   storage: getDefaultBrowserStorage(),
+  isUserActive: () => isAutoCookieUserActive(),
 });

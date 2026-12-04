@@ -2,10 +2,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Lock, RotateCcw, Unlock } from "lucide-react";
 import type { PortalFramePayload, PortalInputAction, PortalItem } from "@herdr-pocket/protocol";
 import {
+  trackBrowserBlankStage,
   trackBrowserCursorState,
+  trackBrowserFrameCadence,
   trackBrowserStageGeometry,
 } from "../lib/browserDiagTelemetry";
+import { displayRefreshRateStore } from "../lib/displayRefreshRate";
+import { localHostIdStore } from "../lib/fonts";
 import {
+  portalStore,
   resolvePortalTransport,
   stepTrackpadCursor,
   subscribePortalFrameDirect,
@@ -85,8 +90,18 @@ export function PortalRemoteStage({
   const cursorPosRef = useRef<{ nx: number; ny: number }>({ nx: 0.5, ny: 0.5 });
   const [hovering, setHovering] = useState(false);
   const hoveringRef = useRef(false);
+  const leaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [dragLocked, setDragLocked] = useState(false);
   const [ripple, setRipple] = useState<{ id: number; nx: number; ny: number; right: boolean } | null>(null);
+  const itemIdRef = useRef(item.id);
+  itemIdRef.current = item.id;
+  const activePortalKeyRef = useRef(`${item.hostId}\u0000${item.id}`);
+  const itemAiSpaceIdRef = useRef(item.aiBrowserSpaceId);
+  itemAiSpaceIdRef.current = item.aiBrowserSpaceId;
+  const blankStartedAtRef = useRef<number | null>(frame ? null : Date.now());
+  const lastFrameArrivalAtRef = useRef<number>(0);
+  const frameDeltasRef = useRef<number[]>([]);
+  const lastCadenceReportAtRef = useRef<number>(Date.now());
 
   const dragBtnRef = useRef<"left" | "right" | "middle" | null>(null);
   const lastMoveSentAtRef = useRef(0);
@@ -131,10 +146,9 @@ export function PortalRemoteStage({
       canvas.width = cw;
       canvas.height = ch;
     }
-    const ctx = canvas.getContext("2d");
+    const ctx = canvas.getContext("2d", { alpha: false });
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, w, h);
 
     const frameRect = computePortalFrameRect({
       stageWidth: w,
@@ -145,6 +159,19 @@ export function PortalRemoteStage({
       panX: pan.x,
       panY: pan.y,
     });
+    const coversFullStage =
+      Math.abs(frameRect.left) < 0.75 &&
+      Math.abs(frameRect.top) < 0.75 &&
+      Math.abs(frameRect.width - w) < 1.5 &&
+      Math.abs(frameRect.height - h) < 1.5;
+    if (!coversFullStage) {
+      const pageBg =
+        typeof window !== "undefined" && stageRef.current
+          ? getComputedStyle(stageRef.current).backgroundColor
+          : "";
+      ctx.fillStyle = pageBg && pageBg !== "rgba(0, 0, 0, 0)" ? pageBg : "rgb(24, 18, 30)";
+      ctx.fillRect(0, 0, w, h);
+    }
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
     ctx.drawImage(src, frameRect.left, frameRect.top, frameRect.width, frameRect.height);
@@ -165,12 +192,18 @@ export function PortalRemoteStage({
         setStageSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
         if (onViewportChangeRef.current) {
           if (vpTimer) clearTimeout(vpTimer);
+          const localId = localHostIdStore.get();
+          const transport = resolvePortalTransport(item.hostId, localId, liveFrameRef.current);
+          const isLocal = Boolean((localId && localId === item.hostId) || transport.kind === "local");
           vpTimer = setTimeout(() => {
             vpTimer = null;
-            const isDirect = resolvePortalTransport(item.hostId, null, liveFrameRef.current).isDirect;
-            const dpr = isDirect && typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1;
+            const liveTransport = resolvePortalTransport(item.hostId, localHostIdStore.get(), liveFrameRef.current);
+            const dpr =
+              (isLocal || liveTransport.isDirect) && typeof window !== "undefined"
+                ? Math.min(2, window.devicePixelRatio || 1)
+                : 1;
             onViewportChangeRef.current?.({ width: w, height: h, dpr });
-          }, 140);
+          }, isLocal ? 40 : 140);
         }
       }
     };
@@ -219,18 +252,52 @@ export function PortalRemoteStage({
 
   const decodeIncomingFrame = useCallback(
     (incoming: PortalFramePayload | undefined) => {
-      liveFrameRef.current = incoming;
       const hasBinary = Boolean(incoming?.rawBytes && incoming.rawBytes.byteLength > 0);
       const hasBase64 = Boolean(incoming?.data);
+      // Preserve the last valid bitmap across transient empty payloads so tab/navigation
+      // transitions never clear the stage to a white/blank screen.
       if (!incoming || (!hasBinary && !hasBase64)) {
-        const prev = latestSourceRef.current;
-        latestSourceRef.current = null;
-        if (prev && "close" in prev && typeof prev.close === "function") prev.close();
         return;
       }
+      if (incoming.portalId && incoming.portalId !== itemIdRef.current) {
+        return;
+      }
+      liveFrameRef.current = incoming;
 
       if (incoming.seq === lastSeqRef.current) return;
       lastSeqRef.current = incoming.seq;
+      const nowMs = Date.now();
+      if (lastFrameArrivalAtRef.current > 0) {
+        const dt = nowMs - lastFrameArrivalAtRef.current;
+        if (dt > 0 && dt < 2000) {
+          frameDeltasRef.current.push(dt);
+          if (frameDeltasRef.current.length > 240) {
+            frameDeltasRef.current.splice(0, frameDeltasRef.current.length - 240);
+          }
+        }
+      }
+      lastFrameArrivalAtRef.current = nowMs;
+      if (frameDeltasRef.current.length >= 15 && nowMs - lastCadenceReportAtRef.current >= 10_000) {
+        const samples = frameDeltasRef.current.slice().sort((a, b) => a - b);
+        const total = samples.reduce((acc, v) => acc + v, 0);
+        const avgMs = total / samples.length;
+        const p95 = samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.95))] ?? avgMs;
+        const maxMs = samples[samples.length - 1] ?? avgMs;
+        const displayHz = displayRefreshRateStore.get().hz;
+        const targetFrameMs = 1000 / Math.max(30, displayHz);
+        const droppedFrames = samples.filter((d) => d > targetFrameMs * 2.2).length;
+        trackBrowserFrameCadence({
+          engine: itemAiSpaceIdRef.current ? "cdp" : "portal",
+          fpsAvg: avgMs > 0 ? 1000 / avgMs : 0,
+          frameP95Ms: p95,
+          frameMaxMs: maxMs,
+          displayHz,
+          droppedFrames,
+          sampleCount: samples.length,
+        });
+        frameDeltasRef.current = [];
+        lastCadenceReportAtRef.current = nowMs;
+      }
       setHasLiveFrame((prev) => (prev ? prev : true));
       if (incoming.width > 0 && incoming.height > 0) {
         setLiveDims((prev) =>
@@ -274,6 +341,17 @@ export function PortalRemoteStage({
         const prev = latestSourceRef.current;
         latestSourceRef.current = next;
         if (prev && "close" in prev && typeof prev.close === "function") prev.close();
+        if (blankStartedAtRef.current !== null) {
+          const blankMs = Date.now() - blankStartedAtRef.current;
+          blankStartedAtRef.current = null;
+          trackBrowserBlankStage({
+            engine: itemAiSpaceIdRef.current ? "cdp" : "portal",
+            spaceId: itemAiSpaceIdRef.current,
+            portalId: itemIdRef.current,
+            blankMs,
+            recovered: true,
+          });
+        }
         drawCurrentFrameRef.current();
       };
 
@@ -322,11 +400,54 @@ export function PortalRemoteStage({
   );
 
   useEffect(() => {
+    const portalKey = `${item.hostId}\u0000${item.id}`;
+    const switchedPortal = activePortalKeyRef.current !== portalKey;
+    activePortalKeyRef.current = portalKey;
+
     statSamplesRef.current = [];
+    frameDeltasRef.current = [];
+    lastFrameArrivalAtRef.current = 0;
+    lastCadenceReportAtRef.current = Date.now();
     lastSeqRef.current = -1;
-    setHasLiveFrame(Boolean(frame));
-    setFrameCursorVisible(Boolean(frame?.cursorVisible));
-    if (item.width && item.height) {
+
+    if (switchedPortal) {
+      // Cancel any in-flight decode from the previous space/tab and drop its bitmap + canvas pixels
+      // so a previous tab's frame NEVER leaks onto a blank or loading destination space.
+      decodeSeqRef.current += 1;
+      const prevSrc = latestSourceRef.current;
+      latestSourceRef.current = null;
+      if (prevSrc && "close" in prevSrc && typeof prevSrc.close === "function") {
+        prevSrc.close();
+      }
+      liveFrameRef.current = undefined;
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const ctx = canvas.getContext("2d", { alpha: false });
+        if (ctx) {
+          const pageBg =
+            typeof window !== "undefined" && stageRef.current
+              ? getComputedStyle(stageRef.current).backgroundColor
+              : "";
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.fillStyle = pageBg && pageBg !== "rgba(0, 0, 0, 0)" ? pageBg : "rgb(24, 18, 30)";
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
+      }
+    }
+
+    const propFrame = frame && (!frame.portalId || frame.portalId === item.id) ? frame : undefined;
+    const cachedFrame = propFrame ?? portalStore.get().framesById[item.id];
+    const hasInitial = Boolean(cachedFrame || (!switchedPortal && latestSourceRef.current));
+    setHasLiveFrame(hasInitial);
+    if (!hasInitial) {
+      blankStartedAtRef.current = Date.now();
+    } else if (switchedPortal) {
+      blankStartedAtRef.current = null;
+    }
+    setFrameCursorVisible(Boolean(cachedFrame?.cursorVisible));
+    if (cachedFrame) {
+      decodeIncomingFrame(cachedFrame);
+    } else if (item.width && item.height) {
       setLiveDims({ w: item.width, h: item.height });
     }
     if (onMetricsChangeRef.current) emitRollingMetrics();
@@ -339,6 +460,7 @@ export function PortalRemoteStage({
 
   useEffect(() => {
     return () => {
+      if (leaveTimerRef.current !== null) clearTimeout(leaveTimerRef.current);
       if (moveRafRef.current !== null) cancelAnimationFrame(moveRafRef.current);
       if (wheelRafRef.current !== null) cancelAnimationFrame(wheelRafRef.current);
       const prev = latestSourceRef.current;
@@ -368,9 +490,11 @@ export function PortalRemoteStage({
       const pend = pendingMoveRef.current;
       if (!pend) return;
       const now = Date.now();
-      const isDirect = resolvePortalTransport(item.hostId, null, liveFrameRef.current).isDirect;
-      const minInterval = isDirect ? 14 : 24;
-      if (now - lastMoveSentAtRef.current < minInterval) {
+      const localId = localHostIdStore.get();
+      const transport = resolvePortalTransport(item.hostId, localId, liveFrameRef.current);
+      const isLocal = Boolean((localId && localId === item.hostId) || transport.kind === "local");
+      const minInterval = isLocal ? 0 : transport.isDirect ? 8 : 24;
+      if (minInterval > 0 && now - lastMoveSentAtRef.current < minInterval) {
         scheduleMoveFlush();
         return;
       }
@@ -417,9 +541,11 @@ export function PortalRemoteStage({
         return;
       }
       const now = Date.now();
-      const isDirect = resolvePortalTransport(item.hostId, null, liveFrameRef.current).isDirect;
-      const minInterval = isDirect ? 16 : 28;
-      if (now - lastWheelSentAtRef.current < minInterval) {
+      const localId = localHostIdStore.get();
+      const transport = resolvePortalTransport(item.hostId, localId, liveFrameRef.current);
+      const isLocal = Boolean((localId && localId === item.hostId) || transport.kind === "local");
+      const minInterval = isLocal ? 0 : transport.isDirect ? 8 : 28;
+      if (minInterval > 0 && now - lastWheelSentAtRef.current < minInterval) {
         scheduleWheelFlush();
         return;
       }
@@ -569,13 +695,25 @@ export function PortalRemoteStage({
       tabIndex={0}
       aria-label="远程桌面与窗口交互舞台"
       onPointerEnter={() => {
-        hoveringRef.current = true;
-        setHovering(true);
+        if (leaveTimerRef.current !== null) {
+          clearTimeout(leaveTimerRef.current);
+          leaveTimerRef.current = null;
+        }
+        if (!hoveringRef.current) {
+          hoveringRef.current = true;
+          setHovering(true);
+        }
       }}
       onPointerLeave={() => {
-        hoveringRef.current = false;
-        setHovering(false);
-        onStagePointerHover?.(null);
+        // Debounce transient pointerleave events (e.g. cursor crossing overlays/toolbars)
+        // so cursor ownership never flaps owner=none <-> owner=user across adjacent frames.
+        if (leaveTimerRef.current !== null) clearTimeout(leaveTimerRef.current);
+        leaveTimerRef.current = setTimeout(() => {
+          leaveTimerRef.current = null;
+          hoveringRef.current = false;
+          setHovering(false);
+          onStagePointerHover?.(null);
+        }, 80);
         if (dragBtnRef.current) {
           onSendInput({
             type: "pointer",

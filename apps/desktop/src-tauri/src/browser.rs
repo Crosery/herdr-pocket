@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent};
@@ -66,6 +66,48 @@ const SNAPSHOT_FLAT_STD_THRESHOLD: f64 = 4.5;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const SNAPSHOT_FLAT_DOMINANT_THRESHOLD: f64 = 0.97;
 static GUEST_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+static DISPLAY_REFRESH_RATE_HZ: AtomicU32 = AtomicU32::new(60);
+
+/// Clamps raw display refresh rate (Hz) from `NSScreen.maximumFramesPerSecond` or monitor APIs
+/// into a sane `[30, 240]` range, falling back to `60` on invalid/non-positive values.
+pub fn clamp_display_refresh_rate_hz(raw_hz: i64) -> u32 {
+    if raw_hz <= 0 {
+        return 60;
+    }
+    raw_hz.clamp(30, 240) as u32
+}
+
+/// Returns the most recently probed display refresh rate (Hz) of the main window's screen.
+pub fn cached_display_refresh_rate_hz() -> u32 {
+    DISPLAY_REFRESH_RATE_HZ.load(Ordering::Relaxed).clamp(30, 240)
+}
+
+/// Returns true only when `next` differs from `prev` by more than `0.5pt` on any axis,
+/// preventing redundant AppKit relayouts and white-flash frame churn during steady-state renders.
+pub fn bounds_changed_significantly(prev: Option<(f64, f64, f64, f64)>, next: Rect) -> bool {
+    let Some((px, py, pw, ph)) = prev else {
+        return true;
+    };
+    (px - next.x).abs() > 0.5
+        || (py - next.y).abs() > 0.5
+        || (pw - next.width).abs() > 0.5
+        || (ph - next.height).abs() > 0.5
+}
+
+/// Extends `bounds_changed_significantly` with the AppKit superview height (`parent_h`),
+/// because a vertical window resize shifts `appkit_y = parent_h - y - height` even when
+/// CSS `(x, y, width, height)` did not change.
+pub fn bounds_or_parent_changed_significantly(
+    prev: Option<(f64, f64, f64, f64, f64)>,
+    next: Rect,
+    parent_h: f64,
+) -> bool {
+    let Some((px, py, pw, ph, p_parent_h)) = prev else {
+        return true;
+    };
+    bounds_changed_significantly(Some((px, py, pw, ph)), next)
+        || (p_parent_h - parent_h).abs() > 0.5
+}
 /// The panels' own WKWebsiteDataStore (macOS 14+); any fixed UUID works, it only has to stay the same.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const DATA_STORE_ID: [u8; 16] = [
@@ -170,6 +212,7 @@ struct PanelState {
     color_scheme: String,
     last_non_downgrade_url: Option<Url>,
     downgrade_retry_count: u32,
+    last_bounds: Option<(f64, f64, f64, f64, f64)>,
 }
 
 impl PanelState {
@@ -181,6 +224,7 @@ impl PanelState {
             color_scheme: "match".to_string(),
             last_non_downgrade_url: None,
             downgrade_retry_count: 0,
+            last_bounds: None,
         }
     }
 }
@@ -1246,9 +1290,10 @@ fn parse_target(app: &AppHandle, input: &str) -> Result<Url, String> {
 fn configure_macos_media_and_fullscreen(w: &Webview) {
     #[cfg(target_os = "macos")]
     {
-        let _ = w.with_webview(|platform| {
-            use objc2::runtime::NSObjectProtocol;
-            use objc2::sel;
+        let is_low_power = crate::mainwin::is_low_power_mode();
+        let _ = w.with_webview(move |platform| {
+            use objc2::runtime::{AnyObject, NSObjectProtocol};
+            use objc2::{msg_send, sel};
             let p = platform.inner();
             if p.is_null() {
                 return;
@@ -1269,6 +1314,26 @@ fn configure_macos_media_and_fullscreen(w: &Webview) {
                         objc2_web_kit::WKAudiovisualMediaTypes::None,
                     );
                 }
+                // Unlock ProMotion 120Hz on child WKWebView panels by clearing WebKit's 60Hz cap
+                // (unless the user/OS enabled low-power mode).
+                let unlocked = crate::mainwin::apply_wkwebview_frame_rate_policy(wk, is_low_power);
+                // Prevent pure-white initial-paint / overscroll flash by matching window background.
+                if wk.respondsToSelector(sel!(setUnderPageBackgroundColor:)) {
+                    let bg = objc2_app_kit::NSColor::windowBackgroundColor();
+                    let _: () = msg_send![wk, setUnderPageBackgroundColor: &*bg];
+                }
+                let layer: *mut AnyObject = msg_send![wk, layer];
+                if !layer.is_null() {
+                    let _: () = msg_send![layer, setDrawsAsynchronously: true];
+                }
+                logging::debug(
+                    "browser",
+                    "configured child WKWebView high-fps and surface policy",
+                    json!({
+                        "lowPower": is_low_power,
+                        "unlockedHighFps": unlocked && !is_low_power,
+                    }),
+                );
             }
         });
     }
@@ -1276,6 +1341,132 @@ fn configure_macos_media_and_fullscreen(w: &Webview) {
     {
         let _ = w;
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn apply_frame_rate_policy_to_all_panels(app: &AppHandle, is_low_power: bool) {
+    for w in panels(app) {
+        let _ = w.with_webview(move |platform| {
+            let p = platform.inner();
+            if p.is_null() {
+                return;
+            }
+            let wk = unsafe { &*(p as *const objc2_web_kit::WKWebView) };
+            let _ = crate::mainwin::apply_wkwebview_frame_rate_policy(wk, is_low_power);
+        });
+    }
+}
+
+/// Applies `(pos, size)` atomically on macOS inside a disabled-actions `CATransaction` so
+/// AppKit never animates/stretches or white-flashes the child `WKWebView` during resize/switch.
+fn apply_panel_bounds_atomic(
+    _app: &AppHandle,
+    id: &str,
+    w: &Webview,
+    rect: Rect,
+) -> Result<(), String> {
+    let (pos, size) = clamp(rect);
+    #[cfg(target_os = "macos")]
+    {
+        let x = pos.x;
+        let y = pos.y;
+        let width = size.width;
+        let height = size.height;
+        let id_owned = id.to_string();
+        let applied_via_appkit = w
+            .with_webview(move |platform| {
+                use objc2::msg_send;
+                use objc2::runtime::{AnyClass, AnyObject};
+                use objc2_app_kit::NSView;
+                use objc2_foundation::{NSPoint, NSRect, NSSize};
+                let p = platform.inner();
+                if p.is_null() {
+                    if let Ok(mut guard) = panel_states().lock() {
+                        if let Some(st) = guard.get_mut(&id_owned) {
+                            st.last_bounds = None;
+                        }
+                    }
+                    return;
+                }
+                let view = unsafe { &*(p as *const NSView) };
+                let Some(superview) = (unsafe { view.superview() }) else {
+                    // View is not attached to a superview yet; never cache unapplied bounds.
+                    if let Ok(mut guard) = panel_states().lock() {
+                        if let Some(st) = guard.get_mut(&id_owned) {
+                            st.last_bounds = None;
+                        }
+                    }
+                    return;
+                };
+                let is_flipped = superview.isFlipped();
+                let parent_h = if is_flipped {
+                    0.0
+                } else {
+                    superview.bounds().size.height
+                };
+                let prev = panel_states()
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&id_owned).and_then(|s| s.last_bounds));
+                if !bounds_or_parent_changed_significantly(prev, rect, parent_h) {
+                    return;
+                }
+                let appkit_y = if is_flipped {
+                    y
+                } else {
+                    parent_h - y - height
+                };
+                let frame = NSRect::new(NSPoint::new(x, appkit_y), NSSize::new(width, height));
+                unsafe {
+                    if let Some(tx_cls) = AnyClass::get(c"CATransaction") {
+                        let _: () = msg_send![tx_cls, begin];
+                        let _: () = msg_send![tx_cls, setDisableActions: true];
+                        view.setFrame(frame);
+                        let _: () = msg_send![tx_cls, commit];
+                    } else {
+                        view.setFrame(frame);
+                    }
+                    let layer: *mut AnyObject = msg_send![view, layer];
+                    if !layer.is_null() {
+                        let _: () = msg_send![layer, removeAllAnimations];
+                    }
+                }
+                if let Ok(mut guard) = panel_states().lock() {
+                    if let Some(st) = guard.get_mut(&id_owned) {
+                        st.last_bounds = Some((rect.x, rect.y, rect.width, rect.height, parent_h));
+                    }
+                }
+            })
+            .is_ok();
+        if !applied_via_appkit {
+            w.set_position(pos).map_err(|e| e.to_string())?;
+            w.set_size(size).map_err(|e| e.to_string())?;
+            if let Ok(mut guard) = panel_states().lock() {
+                if let Some(st) = guard.get_mut(id) {
+                    st.last_bounds = Some((rect.x, rect.y, rect.width, rect.height, 0.0));
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let prev = panel_states()
+            .lock()
+            .ok()
+            .and_then(|g| g.get(id).and_then(|s| s.last_bounds))
+            .map(|(px, py, pw, ph, _)| (px, py, pw, ph));
+        if !bounds_changed_significantly(prev, rect) {
+            return Ok(());
+        }
+        w.set_position(pos).map_err(|e| e.to_string())?;
+        w.set_size(size).map_err(|e| e.to_string())?;
+        if let Ok(mut guard) = panel_states().lock() {
+            if let Some(st) = guard.get_mut(id) {
+                st.last_bounds = Some((rect.x, rect.y, rect.width, rect.height, 0.0));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn open(app: &AppHandle, id: &str, url: &str, rect: Rect) -> Result<(), String> {
@@ -1286,9 +1477,7 @@ fn open(app: &AppHandle, id: &str, url: &str, rect: Rect) -> Result<(), String> 
         if !should_apply_bounds(rect.width, rect.height) {
             return Ok(());
         }
-        let (pos, size) = clamp(rect);
-        w.set_position(pos).map_err(|e| e.to_string())?;
-        w.set_size(size).map_err(|e| e.to_string())?;
+        apply_panel_bounds_atomic(app, id, &w, rect)?;
         return w.show().map_err(|e| e.to_string());
     }
     // A new tab (empty or about:blank) starts on `browser.homePage` when one is set.
@@ -1379,6 +1568,7 @@ fn mark_pending(app: &AppHandle) {
 
 /// The panels' cookies, cache and storage. Returns the bytes they took.
 pub async fn clear_data(app: &AppHandle) -> Result<u64, String> {
+    crate::cookies::invalidate_sync_cache("native");
     let dir = data_dir(app);
     let bytes = dir
         .as_deref()
@@ -1476,9 +1666,67 @@ pub async fn browser_set_bounds(app: AppHandle, id: String, rect: Rect) -> Resul
         return Ok(());
     }
     let w = panel(&app, &id)?;
-    let (pos, size) = clamp(rect);
-    w.set_position(pos).map_err(|e| e.to_string())?;
-    w.set_size(size).map_err(|e| e.to_string())
+    apply_panel_bounds_atomic(&app, &id, &w, rect)
+}
+
+/// Queries the real hardware refresh rate (Hz) of the display currently hosting the main window.
+/// On macOS ProMotion MacBook Pro displays this returns 120; on 75Hz external monitors 75; etc.
+#[tauri::command]
+pub async fn browser_display_refresh_rate(app: AppHandle) -> u32 {
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
+        let handle = app.clone();
+        if app
+            .run_on_main_thread(move || {
+                use objc2::MainThreadMarker;
+                use objc2_app_kit::{NSScreen, NSWindow};
+                let hz = (|| -> Option<u32> {
+                    let mtm = MainThreadMarker::new()?;
+                    let screen = handle
+                        .get_webview_window("main")
+                        .and_then(|win| win.ns_window().ok())
+                        .filter(|ptr| !ptr.is_null())
+                        .and_then(|ptr| {
+                            let ns_win = unsafe { &*(ptr as *const NSWindow) };
+                            ns_win.screen()
+                        })
+                        .or_else(|| NSScreen::mainScreen(mtm))?;
+                    let raw = screen.maximumFramesPerSecond() as i64;
+                    Some(clamp_display_refresh_rate_hz(raw))
+                })()
+                .unwrap_or_else(cached_display_refresh_rate_hz);
+                let _ = tx.send(hz);
+            })
+            .is_ok()
+        {
+            if let Ok(Ok(hz)) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), rx).await
+            {
+                let prev = DISPLAY_REFRESH_RATE_HZ.swap(hz, Ordering::Relaxed);
+                if prev != hz {
+                    logging::info(
+                        "browser",
+                        "display refresh rate updated",
+                        json!({ "prevHz": prev, "hz": hz }),
+                    );
+                }
+                return hz;
+            }
+        }
+        return cached_display_refresh_rate_hz();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let hz = app
+            .get_webview_window("main")
+            .and_then(|w| w.current_monitor().ok().flatten())
+            .and_then(|m| m.refresh_rate_millihertz())
+            .map(|mh| clamp_display_refresh_rate_hz((mh as i64 + 500) / 1000))
+            .unwrap_or_else(cached_display_refresh_rate_hz);
+        DISPLAY_REFRESH_RATE_HZ.store(hz, Ordering::Relaxed);
+        hz
+    }
 }
 
 #[tauri::command]

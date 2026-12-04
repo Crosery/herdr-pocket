@@ -21,6 +21,8 @@ interface RpcSample {
   ms: number;
   direct: boolean;
   ok: boolean;
+  local?: boolean;
+  linkKind?: string;
 }
 
 const RPC_SAMPLE_CAP = 2000;
@@ -147,9 +149,22 @@ export function recordKeyPaintSample(paintMs: number, keyLabel: string): void {
 }
 
 /** Records a client RPC completion for periodic summary stats and immediate slow-RPC warnings. */
-export function recordClientRpcSample(method: string, ms: number, viaDirect: boolean, ok: boolean): void {
+export function recordClientRpcSample(
+  method: string,
+  ms: number,
+  viaDirect: boolean,
+  ok: boolean,
+  meta?: { local?: boolean; linkKind?: string },
+): void {
   if (!Number.isFinite(ms) || ms < 0) return;
-  rpcSamples.push({ method, ms, direct: viaDirect, ok });
+  rpcSamples.push({
+    method,
+    ms,
+    direct: viaDirect,
+    ok,
+    ...(meta?.local !== undefined ? { local: meta.local } : {}),
+    ...(meta?.linkKind ? { linkKind: meta.linkKind } : {}),
+  });
   if (rpcSamples.length > RPC_SAMPLE_CAP) {
     rpcSamples.splice(0, rpcSamples.length - RPC_SAMPLE_CAP);
   }
@@ -159,6 +174,8 @@ export function recordClientRpcSample(method: string, ms: number, viaDirect: boo
       ms: Math.round(ms),
       direct: viaDirect,
       ok,
+      ...(meta?.local !== undefined ? { local: meta.local } : {}),
+      ...(meta?.linkKind ? { linkKind: meta.linkKind } : {}),
     });
   }
 }

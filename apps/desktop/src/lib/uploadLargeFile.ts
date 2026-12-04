@@ -1,7 +1,33 @@
 import { DIRECT_PUT_PREFIX } from "@herdr-pocket/protocol";
-import { isHttpsOrigin, type DirectLink } from "./direct";
+import { isHttpsOrigin, isLoopbackAddr, type DirectLink } from "./direct";
+import { ensureLocalHostDeviceId, localHostIdStore } from "./fonts";
 import { logger } from "./log";
 import { ensureDirectLinkNow, getDirectEndpoint, getDirectLink, isDirectConnected, rpcCall } from "./relay";
+
+export type UploadTransportKind = "local-http" | "http-p2p" | "webrtc" | "direct-rpc" | "relay";
+export type UploadProgressMode = "local" | "p2p" | "relay";
+
+/** Classifies upload transport mode so loopback / local host NEVER displays as remote P2P. */
+export function classifyUploadMode(opts: {
+  isLocalHost: boolean;
+  isLoopbackEndpoint?: boolean;
+  viaDirect: boolean;
+}): UploadProgressMode {
+  if (opts.isLocalHost || opts.isLoopbackEndpoint) return "local";
+  return opts.viaDirect ? "p2p" : "relay";
+}
+
+/** Formats user-facing attachment upload progress label with honest transport wording. */
+export function formatUploadProgressLabel(
+  name: string,
+  pct: number,
+  mode: UploadProgressMode,
+): string {
+  const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+  if (mode === "local") return `正在发送 ${name} · ${clamped}% (本机直传)`;
+  if (mode === "p2p") return `正在上传 ${name} · ${clamped}% (P2P直连)`;
+  return `正在上传 ${name} · ${clamped}% (中继上传)`;
+}
 
 function bytesToBase64(bytes: Uint8Array): string {
   const chunk = 0x8000;
@@ -101,12 +127,15 @@ export async function uploadRemoteFile(
   deviceId: string,
   agentKey: string,
   file: File,
-  onProgress?: (pct: number, viaDirect: boolean) => void,
+  onProgress?: (pct: number, viaDirect: boolean, mode: UploadProgressMode) => void,
 ): Promise<string> {
   const startedAt = Date.now();
+  const localHostId = localHostIdStore.get() ?? (await ensureLocalHostDeviceId().catch(() => null));
+  const isLocalHost = localHostId !== null && localHostId === deviceId;
   logger.info("files", "files.upload.start", {
     bytes: file.size,
     mime: file.type || "application/octet-stream",
+    local: isLocalHost,
   });
   const begin = await rpcCall(
     deviceId,
@@ -121,37 +150,42 @@ export async function uploadRemoteFile(
   );
 
   let uploadedDirect = false;
-  let transport: "webrtc" | "http-p2p" | "direct-rpc" | "relay" = "relay";
+  let transport: UploadTransportKind = "relay";
+  let mode: UploadProgressMode = isLocalHost ? "local" : "relay";
   try {
     if (begin.directToken) {
       const link = await waitDirectLink(deviceId, 1200);
       if (link?.open) {
-        if (link.transportKind === "webrtc") {
-          onProgress?.(0, true);
-          uploadedDirect = await link.putFile(begin.directToken, file, (pct) => onProgress?.(pct, true));
+        if (link.transportKind === "webrtc" && !isLocalHost) {
+          mode = "p2p";
+          onProgress?.(0, true, mode);
+          uploadedDirect = await link.putFile(begin.directToken, file, (pct) => onProgress?.(pct, true, "p2p"));
           if (uploadedDirect) transport = "webrtc";
         }
         if (!uploadedDirect) {
           const ep = getDirectEndpoint(deviceId);
-          const bareAddr = ep
-            ? ep.addr.startsWith("[") && ep.addr.endsWith("]")
-              ? ep.addr.slice(1, -1)
-              : ep.addr
-            : "";
-          const isLoopback = bareAddr === "127.0.0.1" || bareAddr === "localhost" || bareAddr === "::1";
+          const isLoopback = Boolean(ep && isLoopbackAddr(ep.addr));
           if (ep && ep.port > 0 && (!isHttpsOrigin() || isLoopback)) {
             const host = formatDirectHttpHost(ep.addr);
             const url = `http://${host}:${ep.port}${DIRECT_PUT_PREFIX}/${encodeURIComponent(begin.directToken)}`;
-            onProgress?.(0, true);
-            uploadedDirect = await postRawDirectPut(url, file, (pct) => onProgress?.(pct, true));
-            if (uploadedDirect) transport = "http-p2p";
+            const httpMode = classifyUploadMode({
+              isLocalHost,
+              isLoopbackEndpoint: isLoopback,
+              viaDirect: true,
+            });
+            mode = httpMode;
+            onProgress?.(0, true, httpMode);
+            uploadedDirect = await postRawDirectPut(url, file, (pct) => onProgress?.(pct, true, httpMode));
+            if (uploadedDirect) transport = httpMode === "local" ? "local-http" : "http-p2p";
           }
         }
       }
     }
 
     if (!uploadedDirect) {
-      if (isDirectConnected(deviceId)) transport = "direct-rpc";
+      const directNow = isDirectConnected(deviceId);
+      if (directNow) transport = "direct-rpc";
+      mode = classifyUploadMode({ isLocalHost, viaDirect: directNow });
       const chunkBytes = Math.max(256 * 1024, begin.chunkBytes || 2 * 1024 * 1024);
       const total = Math.max(1, file.size);
       for (let offset = 0, index = 0; offset < file.size; offset += chunkBytes, index += 1) {
@@ -167,18 +201,28 @@ export async function uploadRemoteFile(
           },
           60_000,
         );
+        const directChunk = isDirectConnected(deviceId);
+        const chunkMode = classifyUploadMode({ isLocalHost, viaDirect: directChunk });
+        mode = chunkMode;
         onProgress?.(
           Math.min(99, Math.round((Math.min(file.size, offset + buf.byteLength) / total) * 100)),
-          isDirectConnected(deviceId),
+          directChunk,
+          chunkMode,
         );
       }
     }
 
     const fin = await rpcCall(deviceId, "terminal.putFinish", { uploadId: begin.uploadId }, 60_000);
     const viaDirect = uploadedDirect || isDirectConnected(deviceId);
-    onProgress?.(100, viaDirect);
+    const finalMode = classifyUploadMode({
+      isLocalHost,
+      isLoopbackEndpoint: transport === "local-http",
+      viaDirect,
+    });
+    onProgress?.(100, viaDirect, finalMode);
     logger.info("files", "files.upload.done", {
       viaDirect,
+      local: finalMode === "local",
       transport,
       bytes: file.size,
       ms: Date.now() - startedAt,
@@ -187,6 +231,7 @@ export async function uploadRemoteFile(
   } catch (err) {
     logger.error("files", `files.upload.error: ${(err as Error)?.message ?? String(err)}`, {
       viaDirect: uploadedDirect || isDirectConnected(deviceId),
+      local: isLocalHost || transport === "local-http",
       transport,
       bytes: file.size,
       ms: Date.now() - startedAt,

@@ -1319,8 +1319,8 @@ export class PortalManager {
     params: { portalId?: string; agent?: string; fps?: number; maxWidth?: number; quality?: number; showCursor?: boolean; binaryFrames?: boolean },
     send: (ev: PortalStreamEvent) => void,
   ): () => void {
-    const fps = Math.min(60, Math.max(1, Number(params.fps ?? (params.portalId ? 30 : 0)) || (params.portalId ? 30 : 0)));
-    const maxWidth = Math.min(2560, Math.max(480, Number(params.maxWidth ?? 1600) || 1600));
+    const fps = Math.min(120, Math.max(1, Number(params.fps ?? (params.portalId ? 30 : 0)) || (params.portalId ? 30 : 0)));
+    const maxWidth = Math.min(3840, Math.max(480, Number(params.maxWidth ?? 1600) || 1600));
     const quality = Math.min(92, Math.max(40, Number(params.quality ?? 72) || 72));
     const showCursor = typeof params.showCursor === "boolean" ? params.showCursor : true;
     const entry: PortalWatcher = {

@@ -406,6 +406,16 @@ export function webrtcStallBackoffMs(evictions: number): number {
   return WEBRTC_STALL_BACKOFF_STEPS_MS[idx]!;
 }
 
+/** Backoff between failed direct-link attempts: local loopback retries rapidly (200ms..5s), remote peers back off gently (5s..60s). */
+export function directRetryBackoffMs(fails: number, isLocal: boolean): number {
+  const step = Math.max(0, Math.min(5, Math.floor(fails) - 1));
+  const baseMs = isLocal ? 200 : 5_000;
+  const capMs = isLocal ? 5_000 : 60_000;
+  return Math.min(capMs, baseMs * 2 ** step);
+}
+
+const LOCAL_DIRECT_WAIT_MS = 350;
+
 export interface PongDeadlineInput {
   /** When the ping went out. */
   sentAt: number;
@@ -438,6 +448,8 @@ class SocketClient {
   private subs = new Map<string, Sub>();
   private direct = new Map<string, DirectLink>();
   private directTry = new Map<string, DirectTryState>();
+  private directInflight = new Map<string, Promise<DirectLink | null>>();
+  private localRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private spaceInflight = new Map<string, Promise<void>>();
   private spaceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private spaceSig = new Map<string, string>();
@@ -480,6 +492,8 @@ class SocketClient {
   constructor(server: string, token: string) {
     this.server = server;
     this.token = token;
+    // Dial local loopback hostd immediately on boot in parallel with the relay handshake (0 relay dependency).
+    this.tryLocalDirect();
     this.open();
     this.openNotify();
     this.tickTimer = setInterval(() => this.tick(), TICK_MS);
@@ -495,7 +509,9 @@ class SocketClient {
     // The desktop app also tells us about Dock reopen and network changes the page cannot see.
     this.offWake = onNativeEvent<AppWake>(WAKE_EVENT, (p) => this.onAppWake(p ?? {}));
     this.offLocalHostId = localHostIdStore.subscribe(() => {
-      if (!this.closed && this.welcomed) {
+      if (this.closed) return;
+      this.tryLocalDirect();
+      if (this.welcomed) {
         maybeAutoUpgradeLocalHost();
       }
     });
@@ -1207,6 +1223,9 @@ class SocketClient {
 
   refreshHostSpaces(hostId: string): Promise<void> {
     if (this.closed) return Promise.resolve();
+    const dev = liveStore.get().devices[hostId];
+    const hasOpenDirect = Boolean(this.direct.get(hostId)?.open);
+    if (dev && !dev.online && !hasOpenDirect) return Promise.resolve();
     const inflight = this.spaceInflight.get(hostId);
     if (inflight) return inflight;
     const job = (this.call(hostId, "spaces.list", {}, 10_000) as Promise<RpcResult<"spaces.list">>)
@@ -1244,11 +1263,12 @@ class SocketClient {
    */
   private closeDirectForOfflineHost(to: string): void {
     const link = this.direct.get(to);
+    if (!link) return;
     if (!shouldCloseDirectOnRelayHostOffline(link)) {
       logger.info("link", `relay reports ${to} offline; keeping the healthy loopback direct link`);
       return;
     }
-    link?.close();
+    link.close();
   }
 
   /** Replaces the agents of one host (an `agents` frame from the relay, or a list read over a direct link). */
@@ -1299,7 +1319,13 @@ class SocketClient {
   private tryLocalDirect(): void {
     if (this.closed || !native.available()) return;
     const localId = localHostIdStore.get();
-    if (localId) this.tryDirect(localId, false);
+    if (localId) {
+      void this.tryDirect(localId, false);
+      return;
+    }
+    void refreshLocalHostIdFast().then((id) => {
+      if (id && !this.closed) void this.tryDirect(id, false);
+    });
   }
 
   private tryDirectAll(now: boolean): void {
@@ -1360,17 +1386,21 @@ class SocketClient {
     });
   }
 
-  private tryDirect(to: string, now: boolean): void {
-    if (this.closed) return;
+  private tryDirect(to: string, now: boolean): Promise<DirectLink | null> {
+    if (this.closed) return Promise.resolve(null);
+    const existing = this.direct.get(to);
+    if (existing?.open) return Promise.resolve(existing);
     const relayUp = this.ws?.readyState === WebSocket.OPEN;
+    const knownLocal = native.available() && localHostIdStore.get() === to;
     // Without the relay only this computer's own hostd is reachable (loopback bootstrap).
-    if (!relayUp && !(native.available() && localHostIdStore.get() === to)) return;
-    if (this.direct.get(to)?.open) return;
+    if (!relayUp && !knownLocal) return Promise.resolve(null);
     const t = this.directTry.get(to) ?? { busy: false, next: 0, fails: 0, stallEvictions: 0, lastFailAt: 0, lastError: null };
     this.directTry.set(to, t);
-    if (t.busy || t.next === Infinity || (!now && Date.now() < t.next)) return;
+    if (t.busy) return this.directInflight.get(to) ?? Promise.resolve(null);
+    if (t.next === Infinity || (!now && Date.now() < t.next)) return Promise.resolve(null);
     t.busy = true;
-    void (async () => {
+    let job: Promise<DirectLink | null> | null = null;
+    job = (async (): Promise<DirectLink | null> => {
       try {
         const localId = localHostIdStore.get() ?? (await refreshLocalHostIdFast());
         const preferLoopback = localId !== null && localId === to;
@@ -1398,14 +1428,17 @@ class SocketClient {
           }
           const skipDirectOffer = !preferLoopback && !native.available() && isHttpsOrigin();
           const offer = skipDirectOffer ? null : ((await this.relayCall(to, "direct.offer", {}, 8_000)) as DirectOffer);
-          if (this.closed) return;
-          const signalWebRtc = (webrtcOffer: WebRtcOfferParams) =>
-            this.relayCall(to, "webrtc.offer", webrtcOffer, 12_000) as Promise<WebRtcAnswerResult>;
+          if (this.closed) return null;
+          // Local host MUST strictly stay on 127.0.0.1 loopback — never signal WebRTC STUN/ICE for localhost.
+          const signalWebRtc = preferLoopback
+            ? undefined
+            : (webrtcOffer: WebRtcOfferParams) =>
+                this.relayCall(to, "webrtc.offer", webrtcOffer, 12_000) as Promise<WebRtcAnswerResult>;
           link = await DirectLink.open(to, offer, handlers, { preferLoopback, signalWebRtc });
         }
         if (this.closed) {
           link.close();
-          return;
+          return null;
         }
         t.fails = 0;
         t.next = 0;
@@ -1435,20 +1468,22 @@ class SocketClient {
         } else {
           this.rehome(to);
         }
+        return link;
       } catch (e) {
         t.fails += 1;
         t.lastFailAt = Date.now();
         const errMsg = (e as Error)?.message ?? String(e);
         const level = directFailureLogLevel(t.fails, errMsg, t.lastError);
         t.lastError = errMsg;
+        const isLocal = localHostIdStore.get() === to;
         logger[level]("link.direct", `direct attempt #${t.fails} to ${liveStore.get().devices[to]?.name ?? to} failed: ${errMsg}`);
         liveStore.set((prev) => ({
           ...prev,
           directMeta: {
             ...prev.directMeta,
             [to]: {
-              addr: prev.directMeta[to]?.addr ?? "",
-              linkKind: prev.directMeta[to]?.linkKind ?? "webrtc-p2p",
+              addr: prev.directMeta[to]?.addr ?? (isLocal ? "127.0.0.1" : ""),
+              linkKind: prev.directMeta[to]?.linkKind ?? (isLocal ? "local" : "webrtc-p2p"),
               rttMs: null,
               lastError: errMsg,
               lastAttemptAt: t.lastFailAt,
@@ -1458,15 +1493,18 @@ class SocketClient {
         if (e instanceof RelayError && (e.code === "unsupported" || e.code === "forbidden")) {
           t.next = Infinity;
         } else {
-          const isLocal = localHostIdStore.get() === to;
-          const capMs = isLocal ? 15_000 : 60_000;
-          const baseMs = isLocal ? 2_000 : 5_000;
-          t.next = Date.now() + Math.min(capMs, baseMs * 2 ** Math.min(t.fails - 1, 5));
+          t.next = Date.now() + directRetryBackoffMs(t.fails, isLocal);
         }
+        return null;
       } finally {
         t.busy = false;
+        if (this.directInflight.get(to) === job) {
+          this.directInflight.delete(to);
+        }
       }
     })();
+    this.directInflight.set(to, job);
+    return job;
   }
 
   private directGone(link: DirectLink): void {
@@ -1487,6 +1525,7 @@ class SocketClient {
     });
     if (this.closed) return;
     const t = this.directTry.get(link.to);
+    const isLocal = link.linkKind === "local" || localHostIdStore.get() === link.to;
     if (link.wasEvictedForStall && link.transportKind === "webrtc" && !link.wasSleepGap) {
       const prevEvictions = link.connectedDurationMs > 10 * 60_000 ? 0 : (t?.stallEvictions ?? 0);
       const nextEvictions = prevEvictions + 1;
@@ -1496,6 +1535,14 @@ class SocketClient {
         t.stallEvictions = nextEvictions;
         if (t.next !== Infinity) t.next = Date.now() + backoffMs;
       }
+    } else if (isLocal) {
+      logger.info("link", `local loopback link closed (${link.to}), redialing 127.0.0.1`);
+      if (t && t.next !== Infinity) t.next = Date.now() + 250;
+      if (this.localRetryTimer) clearTimeout(this.localRetryTimer);
+      this.localRetryTimer = setTimeout(() => {
+        this.localRetryTimer = null;
+        this.tryLocalDirect();
+      }, 300);
     } else {
       logger.info("link", `direct link closed (${link.to}), using relay`);
       if (t) {
@@ -1535,6 +1582,22 @@ class SocketClient {
     const nowMs = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
     const t0 = nowMs();
     const elapsed = (since = t0) => nowMs() - since;
+    const signalingMethod = method === "direct.offer" || method === "webrtc.offer";
+    const localId = localHostIdStore.get();
+    const isLocalTarget = localId !== null && localId === to;
+    if (isLocalTarget && native.available() && !signalingMethod && !this.direct.get(to)?.open) {
+      // Wait briefly (typically 2-8ms) for the 127.0.0.1 loopback link so startup local RPCs never race onto remote relay.
+      const waitCap = Math.min(LOCAL_DIRECT_WAIT_MS, Math.max(50, Math.floor(timeoutMs / 4)));
+      const dial = this.tryDirect(to, true);
+      let waitTimer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        dial.catch(() => null),
+        new Promise<null>((resolve) => {
+          waitTimer = setTimeout(() => resolve(null), waitCap);
+        }),
+      ]);
+      if (waitTimer) clearTimeout(waitTimer);
+    }
     const link = this.direct.get(to);
     const relayReady = this.ws?.readyState === WebSocket.OPEN;
     const avoidWebRtcBulkOnRpc =
@@ -1556,25 +1619,25 @@ class SocketClient {
     const route = chooseRpcRoute({
       linkOpen: Boolean(link?.open),
       relayReady,
-      signalingMethod: method === "direct.offer" || method === "webrtc.offer",
+      signalingMethod,
       preferRelay: avoidWebRtcBulkOnRpc || bypassCongestedDirect || bypassDegradedWebRtc,
     });
     if (route === "relay" || !link) {
       try {
         const out = await this.relayCall(to, method, params, timeoutMs);
-        recordClientRpcSample(method, elapsed(), false, true);
+        recordClientRpcSample(method, elapsed(), false, true, { local: isLocalTarget, linkKind: "relay" });
         return out;
       } catch (err) {
-        recordClientRpcSample(method, elapsed(), false, false);
+        recordClientRpcSample(method, elapsed(), false, false, { local: isLocalTarget, linkKind: "relay" });
         throw err;
       }
     }
     try {
       const out = await link.call(method, params, timeoutMs);
-      recordClientRpcSample(method, elapsed(), true, true);
+      recordClientRpcSample(method, elapsed(), true, true, { local: isLocalTarget, linkKind: link.linkKind });
       return out;
     } catch (err: unknown) {
-      recordClientRpcSample(method, elapsed(), true, false);
+      recordClientRpcSample(method, elapsed(), true, false, { local: isLocalTarget, linkKind: link.linkKind });
       if (!(err instanceof DirectError)) {
         throw err;
       }
@@ -1582,10 +1645,10 @@ class SocketClient {
         const fallbackT0 = nowMs();
         try {
           const fallback = await this.relayCall(to, method, params, timeoutMs);
-          recordClientRpcSample(method, elapsed(fallbackT0), false, true);
+          recordClientRpcSample(method, elapsed(fallbackT0), false, true, { local: isLocalTarget, linkKind: "relay" });
           return fallback;
         } catch (err2) {
-          recordClientRpcSample(method, elapsed(fallbackT0), false, false);
+          recordClientRpcSample(method, elapsed(fallbackT0), false, false, { local: isLocalTarget, linkKind: "relay" });
           throw err2;
         }
       }
@@ -1684,6 +1747,9 @@ class SocketClient {
     const id = `s${++this.seq}`;
     const link = this.direct.get(to);
     const via = this.canHostStreamsOnDirect(link) ? link : undefined;
+    if (!via && native.available() && localHostIdStore.get() === to) {
+      this.tryLocalDirect();
+    }
     const sub: Sub = { id, to, stream, params, onEvent, onState, via };
     this.subs.set(id, sub);
     if (sub.via || this.ws?.readyState === WebSocket.OPEN) {
@@ -1730,6 +1796,11 @@ class SocketClient {
     this.spaceSig.clear();
     this.spaceTopoSig.clear();
     if (this.retryTimer) clearTimeout(this.retryTimer);
+    if (this.localRetryTimer) {
+      clearTimeout(this.localRetryTimer);
+      this.localRetryTimer = null;
+    }
+    this.directInflight.clear();
     if (this.tickTimer) clearInterval(this.tickTimer);
     if (this.directAgentsTimer) clearInterval(this.directAgentsTimer);
     this.offWake();

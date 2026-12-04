@@ -78,43 +78,8 @@ import {
   type SlashIconKind,
 } from "../lib/slashCommands";
 import { getMobilePluginSlashCommands, useExtensions } from "../lib/extensions";
+import { inferMobileFallbackContextLimit } from "../lib/chatFold";
 import { ModelBrandIcon } from "./ModelBrandIcon";
-
-function inferMobileFallbackContextLimit(model?: string, harness?: string, contextTokens = 0): number {
-  const m = (model ?? "").trim().toLowerCase();
-  const h = (harness ?? "").trim().toLowerCase();
-  if (m.includes("gemini") || h === "antigravity" || h === "gemini" || h === "gemini-cli") {
-    return contextTokens > 1_048_576 ? 2_097_152 : 1_048_576;
-  }
-  if (/\b(?:1m|1000k)\b/.test(m) || /claude[- ]?(?:opus|sonnet)[- ]?(?:4[.-]6|5)/.test(m)) {
-    return 1_000_000;
-  }
-  if (m.includes("claude") || h === "claude" || h === "claude-code") {
-    return contextTokens > 200_000 ? 1_000_000 : 200_000;
-  }
-  if (/(?:gpt-5|gpt-6|codex)/.test(m) || h === "codex") {
-    return contextTokens > 272_000 ? 1_000_000 : 272_000;
-  }
-  if (/minimax-m3/.test(m) || h === "minimax" || h === "mcode" || h === "minimax-code") {
-    return contextTokens > 204_800 || /minimax-m3/.test(m) ? 1_000_000 : 204_800;
-  }
-  if (/deepseek-v4/.test(m)) {
-    return 1_048_576;
-  }
-  if (m.includes("deepseek") || h === "dsh") {
-    return contextTokens > 131_072 ? 1_048_576 : 131_072;
-  }
-  if (m.includes("mimo") || h === "mimocode" || h === "mimo") {
-    return contextTokens > 262_144 ? 1_000_000 : 262_144;
-  }
-  if (m.includes("kimi") || h === "kimi" || h === "kimi-code" || m.includes("qwen3") || h === "qwen" || h === "qoder") {
-    return contextTokens > 262_144 ? 1_000_000 : 262_144;
-  }
-  if (m.includes("grok") || h === "grok") {
-    return contextTokens > 256_000 ? 1_000_000 : 256_000;
-  }
-  return 0;
-}
 
 function mobileSlashGlyph(kind: SlashIconKind): keyof typeof MaterialCommunityIcons.glyphMap {
   switch (kind) {

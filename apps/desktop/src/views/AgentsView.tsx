@@ -69,7 +69,15 @@ import {
 } from "../components/PocketUI";
 import { AgentUsageCard } from "../components/AgentUsageCard";
 import { BtwSideDrawer, executeAgentBtw, type BtwTurn } from "../components/BtwSideDrawer";
-import { ChatInlineImageThumb, ChatTimelineRows, CommandResultCard, InlineImageStrip, clockStr } from "../components/ChatTimeline";
+import {
+  ChatInlineImageThumb,
+  ChatInlineVideoCard,
+  ChatTimelineRows,
+  CommandResultCard,
+  InlineImageStrip,
+  InlineVideoStrip,
+  clockStr,
+} from "../components/ChatTimeline";
 import { COMPOSER_SLASH_CHIP_PLACEHOLDER, ComposerSlashChip } from "../components/ComposerSlashChip";
 import { DropRail } from "../components/DropRail";
 import { ComposerAttBackdrop } from "../components/ComposerAttBackdrop";
@@ -96,6 +104,7 @@ import { computeTurnTelemetry, fmtLatencyClean, fmtPctClean } from "../lib/turnT
 import { copyToClipboard } from "../lib/bridge";
 import {
   extractImageTargets,
+  extractVideoTargets,
   computeArrowStepAcrossTokens,
   findAdjacentAttachmentToken,
   findStagedAttachmentTokens,
@@ -109,6 +118,7 @@ import {
 } from "../lib/chatImages";
 import {
   createBufferedEventMerger,
+  foldConvEvents,
   foldConvEventsIncremental,
   mergeConvEvents,
   reconcileSessionEventsBatch,
@@ -119,11 +129,18 @@ import {
   type SessionEventsBatchKind,
   type SessionOwner,
 } from "../lib/chatFold";
+import {
+  CHAT_AUTO_FILL_BUFFER_PX,
+  computeSessionReplacePagination,
+  createChatLayoutGapReporter,
+  shouldAutoFillOlderHistory,
+} from "../lib/chatLayoutTelemetry";
 import { resolveLocalDirectLauncherArgv } from "../lib/fastLocalCreate";
 import {
   getCachedSessionEvents,
   invalidateCachedSession,
   setCachedSessionEvents,
+  sliceTailAtPosBoundary,
 } from "../lib/sessionEventsCache";
 import {
   BUILTIN_SLASH,
@@ -181,7 +198,7 @@ import {
 } from "../lib/composerDrafts";
 import { endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasTabDrag, hasWorkspaceDrag, readWorkspaceDrag } from "../lib/fileDrag";
 import { collectDroppedFilesSafe, readOsDraggedPaths, snapshotDroppedDataTransfer, stageOsDraggedItems } from "../lib/finderDrop";
-import { localHostIdStore, useLocalHostDeviceId } from "../lib/fonts";
+import { ensureLocalHostDeviceId, localHostIdStore, useLocalHostDeviceId } from "../lib/fonts";
 import { updateAgentRoleModel, useAutoAgentModelMeta } from "../lib/modelCatalogClient";
 import { hasWorkingSubagents, isOnlySubagentsWorking, listGroup } from "../shell/agentInfo";
 import { SpaceTileIcon } from "../shell/spaceIcon";
@@ -621,14 +638,25 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     ts: number;
     text: string;
   } | null>(null);
+  const eventsStateRef = useRef(eventsState);
+  eventsStateRef.current = eventsState;
   const eventsLenRef = useRef(0);
   eventsLenRef.current = events.length;
   const [olderCursor, setOlderCursor] = useState<string | null>(
     () => getCachedSessionEvents(agent.key, agent.sessionKey)?.olderCursor ?? null,
   );
+  const olderCursorRef = useRef(olderCursor);
+  olderCursorRef.current = olderCursor;
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const loadingOlderRef = useRef(loadingOlder);
+  loadingOlderRef.current = loadingOlder;
   const [loadOlderError, setLoadOlderError] = useState(false);
+  const loadOlderErrorRef = useRef(loadOlderError);
+  loadOlderErrorRef.current = loadOlderError;
   const [hasLoadedOlder, setHasLoadedOlder] = useState(false);
+  const chatGapReporterRef = useRef<ReturnType<typeof createChatLayoutGapReporter> | null>(null);
+  if (!chatGapReporterRef.current) chatGapReporterRef.current = createChatLayoutGapReporter();
+  const lastObservedClientHeightRef = useRef(0);
   const prevModeRef = useRef(activeMode);
   const prevVisibleRef = useRef(visible);
   const [atBottom, setAtBottom] = useState(true);
@@ -786,6 +814,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     if (visible) {
       setChatDomHibernated(false);
       setStreamHibernated(false);
+      autoFillCountRef.current = 0;
     }
   }, [visible]);
 
@@ -800,14 +829,19 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const domTimer = window.setTimeout(() => {
       if (visibleRef.current) return;
       setChatDomHibernated(true);
+      const cur = eventsStateRef.current;
+      const sid = cur.sessionKey;
+      if (cur.events.length <= 160 || !stickRef.current || !sid || eventsOwnerRef.current.sessionKey !== sid) return;
+      const trimmed = sliceTailAtPosBoundary(cur.events, 120);
+      const nextOlderPos = typeof trimmed[0]?.pos === "string" ? trimmed[0].pos.trim() : "";
+      if (trimmed.length >= cur.events.length || !nextOlderPos) return;
       setEventsState((prev) => {
-        if (prev.events.length <= 160 || !stickRef.current) return prev;
-        const sliced = prev.events.slice(-120);
-        const nextOlderPos = sliced[0]?.pos ?? null;
-        if (!nextOlderPos) return prev;
-        setOlderCursor(nextOlderPos);
+        if (prev.sessionKey !== sid || prev.events.length <= 160) return prev;
+        const sliced = sliceTailAtPosBoundary(prev.events, 120);
+        if (sliced.length >= prev.events.length || !(typeof sliced[0]?.pos === "string" && sliced[0].pos.trim())) return prev;
         return { sessionKey: prev.sessionKey, events: sliced };
       });
+      setOlderCursor((prev) => (eventsOwnerRef.current.sessionKey === sid ? nextOlderPos : prev));
     }, 60_000);
     const streamTimer =
       agent.status !== "working"
@@ -962,13 +996,15 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       targetAgentKey: string,
       nextSessionKey: string | null,
       nextEvents: ConvEvent[],
-      reason?: "clear" | "rotate" | "reset",
+      reason?: "clear" | "rotate" | "reset" | "rewind" | "truncate",
       programHint?: string | null,
+      pagination?: { more?: boolean; nextBefore?: string | null },
     ) => {
       if (targetAgentKey !== activeAgentKeyRef.current) return;
       activeMergerRef.current?.reset();
       invalidateCachedSession(targetAgentKey);
       sessionEpochRef.current += 1;
+      const replaceEpoch = sessionEpochRef.current;
       hydratedFromSwrRef.current = false;
       clearBoundaryTsRef.current = 0;
       const prog = programHint !== undefined ? programHint : sessionTrackRef.current.program;
@@ -980,6 +1016,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       sessionTrackRef.current = nextOwner;
       eventsOwnerRef.current = nextOwner;
       const merged = nextEvents.length ? mergeConvEvents([], nextEvents) : [];
+      const pagePlan = computeSessionReplacePagination({
+        reason,
+        events: merged,
+        more: pagination?.more,
+        nextBefore: pagination?.nextBefore,
+      });
       resetSessionViewState({
         resetShellAndSlash: false,
         clearAgentTransientState: reason === "clear" || reason === "reset" || reason === "rotate",
@@ -987,6 +1029,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       if (merged.length > 0) {
         eventsLenRef.current = merged.length;
         setEventsState({ sessionKey: nextSessionKey, events: merged });
+      }
+      if (pagePlan.olderCursor) {
+        setOlderCursor(pagePlan.olderCursor);
       }
       setSessionEnded(false);
       if (reason === "clear" || reason === "reset") {
@@ -997,8 +1042,39 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       } else if (merged.length > 0) {
         setSessionClearedNotice(null);
       }
+      if (pagePlan.shouldBackfill && nextSessionKey) {
+        void rpcCall(agent.deviceId, "session.events", { agent: targetAgentKey, limit: 200 })
+          .then((res) => {
+            if (replaceEpoch !== sessionEpochRef.current) return;
+            const verdict = reconcileSessionEventsBatch({
+              kind: "initial",
+              prevEvents: [],
+              owner: eventsOwnerRef.current,
+              track: sessionTrackRef.current,
+              requestAgentKey: targetAgentKey,
+              requestSessionKey: nextSessionKey,
+              responseSessionKey: res.sessionKey,
+              responseEvents: res.events,
+              more: res.more,
+              nextBefore: res.nextBefore,
+            });
+            if (verdict.action === "discard") return;
+            eventsOwnerRef.current = verdict.nextOwner;
+            if (verdict.olderCursor !== undefined) {
+              setOlderCursor(verdict.olderCursor);
+            }
+            const filtered = filterByClearBoundary(res.events);
+            if (filtered.length > 0) {
+              setEventsState((prev) => ({
+                sessionKey: verdict.nextOwner.sessionKey,
+                events: mergeConvEvents(prev.sessionKey === verdict.nextOwner.sessionKey ? prev.events : [], filtered),
+              }));
+            }
+          })
+          .catch(() => {});
+      }
     },
-    [resetSessionViewState],
+    [agent.deviceId, filterByClearBoundary, resetSessionViewState],
   );
 
   const applySessionEventsResponse = useCallback(
@@ -1172,7 +1248,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           return;
         }
         if (ev.kind === "session_replace") {
-          handleSessionReplace(agent.key, ev.sessionKey ?? null, (ev.events ?? []) as ConvEvent[], ev.reason, program);
+          handleSessionReplace(agent.key, ev.sessionKey ?? null, (ev.events ?? []) as ConvEvent[], ev.reason, program, {
+            more: ev.more,
+            nextBefore: ev.nextBefore,
+          });
           return;
         }
         if ((ev.kind === "session" || ev.kind === "session_event") && ev.event) {
@@ -1995,6 +2074,14 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     captured.length > 0 ||
     terminalQueuedItems.length > 0 ||
     Boolean(shellChat && (shellChat.turns.length > 0 || shellChat.preambleLines.length > 0));
+  const hasAnyRenderedRowsRef = useRef(hasAnyRenderedRows);
+  hasAnyRenderedRowsRef.current = hasAnyRenderedRows;
+  const foldedRowsLenRef = useRef(foldedRows.length);
+  foldedRowsLenRef.current = foldedRows.length;
+  const activeSubRef = useRef(Boolean(activeSub));
+  activeSubRef.current = Boolean(activeSub);
+  const isPlainShellChatRef = useRef(isPlainShellChat);
+  isPlainShellChatRef.current = isPlainShellChat;
 
   const scrollToBottom = useCallback((smooth = false) => {
     stickRef.current = true;
@@ -2006,10 +2093,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     else el.scrollTop = hasAnyRenderedRows ? el.scrollHeight : 0;
   }, [hasAnyRenderedRows]);
 
-  const loadOlderEvents = useCallback(async () => {
-    const cursor = olderCursor;
-    if (!cursor || inFlightCursorRef.current === cursor) return;
-    inFlightCursorRef.current = cursor;
+  const loadOlderEvents = useCallback(async (opts?: { autoFill?: boolean }) => {
+    const startCursor = olderCursorRef.current;
+    if (!startCursor || inFlightCursorRef.current === startCursor) return;
+    inFlightCursorRef.current = startCursor;
+    const isAutoFill = Boolean(opts?.autoFill);
     const reqEpoch = sessionEpochRef.current;
     const reqAgentKey = agent.key;
     const reqSessionKey =
@@ -2017,36 +2105,68 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     setLoadingOlder(true);
     setLoadOlderError(false);
     try {
-      const res = await rpcCall(agent.deviceId, "session.events", { agent: agent.key, before: cursor, limit: 200 });
-      if (reqEpoch !== sessionEpochRef.current) return;
-      const verdict = reconcileSessionEventsBatch({
-        kind: "older",
-        prevEvents: [],
-        owner: eventsOwnerRef.current,
-        track: sessionTrackRef.current,
-        requestAgentKey: reqAgentKey,
-        requestSessionKey: reqSessionKey,
-        responseSessionKey: res.sessionKey,
-        responseEvents: res.events,
-        more: res.more,
-        nextBefore: res.nextBefore,
-        beforeCursor: cursor,
-      });
-      if (verdict.action === "discard") return;
-      eventsOwnerRef.current = verdict.nextOwner;
+      const pageLimit = isAutoFill ? 300 : 200;
+      const maxBurstPages = isAutoFill ? 4 : 1;
+      let curCursor: string | null = startCursor;
+      let latestOwner = eventsOwnerRef.current;
+      let accumulated: ConvEvent[] = [];
+
+      for (let page = 0; page < maxBurstPages && curCursor; page += 1) {
+        const res = await rpcCall(agent.deviceId, "session.events", {
+          agent: agent.key,
+          before: curCursor,
+          limit: pageLimit,
+        });
+        if (reqEpoch !== sessionEpochRef.current) return;
+        const verdict = reconcileSessionEventsBatch({
+          kind: "older",
+          prevEvents: [],
+          owner: latestOwner,
+          track: sessionTrackRef.current,
+          requestAgentKey: reqAgentKey,
+          requestSessionKey: reqSessionKey,
+          responseSessionKey: res.sessionKey,
+          responseEvents: res.events,
+          more: res.more,
+          nextBefore: res.nextBefore,
+          beforeCursor: curCursor,
+        });
+        if (verdict.action === "discard") return;
+        latestOwner = verdict.nextOwner;
+        curCursor = verdict.olderCursor ?? null;
+        if (res.events.length > 0) {
+          accumulated = accumulated.length
+            ? mergeConvEvents(accumulated, res.events, { maxEvents: Math.max(4000, accumulated.length + res.events.length) })
+            : res.events;
+        }
+        // Stop on the first page for normal conversations; only burst extra pages inside autoFill
+        // when an ultra-dense tool streak folds 300 raw events into < 10 compact rows.
+        if (!isAutoFill || !curCursor || foldConvEvents(accumulated, chatDisplayMode).length >= 10) {
+          break;
+        }
+      }
+
+      eventsOwnerRef.current = latestOwner;
       const el = chatScrollRef.current;
-      prependAnchorRef.current = el ? { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop } : null;
-      stickRef.current = false;
-      setAtBottom(false);
+      const keepPinnedBottom = Boolean(isAutoFill && stickRef.current);
+      if (keepPinnedBottom) {
+        prependAnchorRef.current = null;
+      } else {
+        prependAnchorRef.current = el ? { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop } : null;
+        stickRef.current = false;
+        setAtBottom(false);
+      }
       setHasLoadedOlder(true);
-      setEventsState((prev) => {
-        const base = prev.sessionKey === verdict.nextOwner.sessionKey ? prev.events : [];
-        return {
-          sessionKey: verdict.nextOwner.sessionKey,
-          events: mergeConvEvents(base, res.events, { maxEvents: Math.max(4000, base.length + res.events.length) }),
-        };
-      });
-      setOlderCursor(verdict.olderCursor ?? null);
+      if (accumulated.length > 0) {
+        setEventsState((prev) => {
+          const base = prev.sessionKey === latestOwner.sessionKey ? prev.events : [];
+          return {
+            sessionKey: latestOwner.sessionKey,
+            events: mergeConvEvents(base, accumulated, { maxEvents: Math.max(4000, base.length + accumulated.length) }),
+          };
+        });
+      }
+      setOlderCursor(curCursor);
     } catch (e) {
       if (
         reqEpoch === sessionEpochRef.current &&
@@ -2057,12 +2177,45 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         toast((e as Error).message, true);
       }
     } finally {
-      if (inFlightCursorRef.current === cursor) {
+      if (reqEpoch === sessionEpochRef.current && inFlightCursorRef.current === startCursor) {
         inFlightCursorRef.current = null;
         setLoadingOlder(false);
       }
     }
-  }, [agent.deviceId, agent.key, agent.sessionKey, olderCursor, toast]);
+  }, [agent.deviceId, agent.key, agent.sessionKey, chatDisplayMode, toast]);
+  const loadOlderEventsRef = useRef(loadOlderEvents);
+  loadOlderEventsRef.current = loadOlderEvents;
+
+  const measureAndReportChatLayoutGap = useCallback(() => {
+    if (!visibleRef.current || activeMode !== "chat" || !initialPositionedRef.current) return;
+    if (activeSubRef.current || isPlainShellChatRef.current) return;
+    const scrollEl = chatScrollRef.current;
+    const colEl = chatColumnRef.current;
+    if (!scrollEl || !colEl || scrollEl.clientHeight <= 0) return;
+    const scrollRect = scrollEl.getBoundingClientRect();
+    const colRect = colEl.getBoundingClientRect();
+    const gap = chatGapReporterRef.current?.report(
+      { agentKey: activeAgentKeyRef.current, sessionKey: eventsOwnerRef.current.sessionKey ?? null },
+      {
+        clientHeight: scrollEl.clientHeight,
+        scrollHeight: scrollEl.scrollHeight,
+        scrollTop: scrollEl.scrollTop,
+        viewportBottom: scrollRect.bottom,
+        contentBottom: colRect.bottom,
+        hasMore: Boolean(olderCursorRef.current),
+        loadingOlder: loadingOlderRef.current,
+        stickToBottom: stickRef.current,
+        rowCount: foldedRowsLenRef.current,
+        eventCount: eventsLenRef.current,
+      },
+    );
+    if (gap?.anomaly === "pinned_bottom_drift" && stickRef.current && !prependAnchorRef.current) {
+      scrollEl.scrollTop = scrollEl.scrollHeight;
+      prevScrollTopRef.current = scrollEl.scrollTop;
+    }
+  }, [activeMode]);
+  const measureAndReportChatLayoutGapRef = useRef(measureAndReportChatLayoutGap);
+  measureAndReportChatLayoutGapRef.current = measureAndReportChatLayoutGap;
 
   useEffect(() => {
     const tail = captured.length ? `cap:${captured[captured.length - 1]!.id}` : foldedRows.length ? `row:${foldedRows[foldedRows.length - 1]!.id}` : null;
@@ -2089,7 +2242,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     prevVisibleRef.current = visible;
     if (!visible || activeMode !== "chat") return;
     const el = chatScrollRef.current;
-    if (!el) return;
+    if (!el || el.clientHeight <= 0) return;
+    lastObservedClientHeightRef.current = el.clientHeight;
     const hasSelectionInside = () => {
       if (typeof window === "undefined") return false;
       const sel = window.getSelection();
@@ -2102,13 +2256,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       prependAnchorRef.current = null;
       el.scrollTop = anchor.scrollTop + Math.max(0, el.scrollHeight - anchor.scrollHeight);
       prevScrollTopRef.current = el.scrollTop;
-      return;
-    }
-    if ((justEnteredChat || justBecameVisible) && initialPositionedRef.current && !stickRef.current) {
+    } else if ((justEnteredChat || justBecameVisible) && initialPositionedRef.current && !stickRef.current) {
       el.scrollTop = prevScrollTopRef.current;
-      return;
-    }
-    if (!initialPositionedRef.current && hasAnyRows) {
+    } else if (!initialPositionedRef.current && hasAnyRows) {
       el.scrollTop = el.scrollHeight;
       prevScrollTopRef.current = el.scrollTop;
       initialPositionedRef.current = true;
@@ -2126,11 +2276,16 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       olderCursor &&
       !loadingOlder &&
       !loadOlderError &&
-      el.scrollHeight <= el.clientHeight + 24 &&
+      el.scrollHeight <= el.clientHeight + CHAT_AUTO_FILL_BUFFER_PX &&
       autoFillCountRef.current < 3
     ) {
       autoFillCountRef.current += 1;
-      void loadOlderEvents();
+      void loadOlderEvents({ autoFill: true });
+    } else if (initialPositionedRef.current && hasAnyRows && !loadingOlder) {
+      const gapRaf = requestAnimationFrame(() => {
+        measureAndReportChatLayoutGapRef.current();
+      });
+      return () => cancelAnimationFrame(gapRaf);
     }
   }, [
     activeMode,
@@ -2187,25 +2342,63 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
   useEffect(() => {
     const colEl = chatColumnRef.current;
-    if (!colEl || typeof ResizeObserver === "undefined" || !chatVisited) return;
+    const scrollEl = chatScrollRef.current;
+    if (!colEl || !scrollEl || typeof ResizeObserver === "undefined" || !chatVisited) return;
     let rafId = 0;
     const ro = new ResizeObserver(() => {
       if (rafId) return;
       rafId = requestAnimationFrame(() => {
         rafId = 0;
         if (!visibleRef.current || activeMode !== "chat") return;
-        if (!stickRef.current || prependAnchorRef.current) return;
         const el = chatScrollRef.current;
         if (!el || el.clientHeight <= 0) return;
-        if (typeof window !== "undefined") {
-          const sel = window.getSelection();
-          if (sel && !sel.isCollapsed && (el.contains(sel.anchorNode) || el.contains(sel.focusNode))) return;
+        if (el.clientHeight > lastObservedClientHeightRef.current + 24) {
+          // Viewport grew taller (e.g. window maximized or split pane closed): allow autoFill to refill.
+          autoFillCountRef.current = 0;
         }
-        el.scrollTop = el.scrollHeight;
-        prevScrollTopRef.current = el.scrollTop;
+        lastObservedClientHeightRef.current = el.clientHeight;
+        if (!initialPositionedRef.current && hasAnyRenderedRowsRef.current) {
+          el.scrollTop = el.scrollHeight;
+          prevScrollTopRef.current = el.scrollTop;
+          initialPositionedRef.current = true;
+          stickRef.current = true;
+          setAtBottom(true);
+          setUnreadCount(0);
+        } else if (stickRef.current && !prependAnchorRef.current) {
+          let hasSelection = false;
+          if (typeof window !== "undefined") {
+            const sel = window.getSelection();
+            hasSelection = Boolean(sel && !sel.isCollapsed && (el.contains(sel.anchorNode) || el.contains(sel.focusNode)));
+          }
+          if (!hasSelection) {
+            el.scrollTop = el.scrollHeight;
+            prevScrollTopRef.current = el.scrollTop;
+          }
+        }
+        if (
+          shouldAutoFillOlderHistory({
+            visible: visibleRef.current,
+            activeMode,
+            hasActiveSub: activeSubRef.current,
+            isPlainShellChat: isPlainShellChatRef.current,
+            initialPositioned: initialPositionedRef.current,
+            olderCursor: olderCursorRef.current,
+            loadingOlder: loadingOlderRef.current,
+            loadOlderError: loadOlderErrorRef.current,
+            clientHeight: el.clientHeight,
+            scrollHeight: el.scrollHeight,
+            autoFillCount: autoFillCountRef.current,
+          })
+        ) {
+          autoFillCountRef.current += 1;
+          void loadOlderEventsRef.current({ autoFill: true });
+          return;
+        }
+        measureAndReportChatLayoutGapRef.current();
       });
     });
     ro.observe(colEl);
+    ro.observe(scrollEl);
     return () => {
       ro.disconnect();
       if (rafId) cancelAnimationFrame(rafId);
@@ -2917,6 +3110,48 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       const list = files ? Array.from(files) : [];
       if (!list.length) return;
       try {
+        if (native.available()) {
+          const localId = localHostIdStore.get() ?? (await ensureLocalHostDeviceId());
+          if (localId && localId === agent.deviceId) {
+            const room = Math.max(0, PUT_LIMITS.files - attachmentsRef.current.length);
+            if (room <= 0) {
+              toast(`一次最多附带 ${PUT_LIMITS.files} 个文件`, true);
+              return;
+            }
+            const stagedOsItems: Array<{ path: string; name: string; isDir: boolean; size: number }> = [];
+            let emptyNotice: string | undefined;
+            let nativeSupported = true;
+            for (const f of list.slice(0, room)) {
+              if (f.size === 0) {
+                emptyNotice = `已跳过空文件「${f.name}」`;
+                continue;
+              }
+              const staged = await native.stageLocalAttachment({
+                name: f.name || "attachment",
+                mime: f.type || undefined,
+                bytes: new Uint8Array(await f.arrayBuffer()),
+              });
+              if (!staged) {
+                nativeSupported = false;
+                break;
+              }
+              stagedOsItems.push(staged);
+            }
+            if (nativeSupported) {
+              if (stagedOsItems.length > 0) {
+                const res = stageOsDraggedItems(attachmentsRef.current, stagedOsItems, PUT_LIMITS.files);
+                if (res.added.length > 0) stageAttachmentsAtCursor(res.added, insertRange);
+                if (res.notice) toast(res.notice, true);
+              }
+              if (list.length > room) {
+                toast(`一次最多附带 ${PUT_LIMITS.files} 个文件`, true);
+              } else if (emptyNotice) {
+                toast(emptyNotice, true);
+              }
+              return;
+            }
+          }
+        }
         const res = await prepareDroppedFiles(
           attachmentsRef.current,
           list,
@@ -2932,8 +3167,41 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         toast((e as Error).message, true);
       }
     },
-    [stageAttachmentsAtCursor, toast],
+    [agent.deviceId, stageAttachmentsAtCursor, toast],
   );
+
+  const openAttachmentPicker = useCallback(async () => {
+    if (native.available()) {
+      const localId = localHostIdStore.get() ?? (await ensureLocalHostDeviceId());
+      if (localId && localId === agent.deviceId) {
+        const room = Math.max(0, PUT_LIMITS.files - attachmentsRef.current.length);
+        if (room <= 0) {
+          toast(`一次最多附带 ${PUT_LIMITS.files} 个文件`, true);
+          return;
+        }
+        const ta = composer.textareaRef.current;
+        const pickRange =
+          ta && document.activeElement === ta
+            ? {
+                start: ta.selectionStart ?? ta.value.length,
+                end: ta.selectionEnd ?? ta.value.length,
+                snapshotValue: ta.value,
+              }
+            : undefined;
+        const picked = await native.pickFiles(agent.cwd, room);
+        if (picked !== null) {
+          if (picked.length > 0) {
+            const res = stageOsDraggedItems(attachmentsRef.current, picked, PUT_LIMITS.files);
+            if (res.added.length > 0) stageAttachmentsAtCursor(res.added, pickRange);
+            if (res.notice) toast(res.notice, true);
+            requestAnimationFrame(() => composer.textareaRef.current?.focus());
+          }
+          return;
+        }
+      }
+    }
+    fileInputRef.current?.click();
+  }, [agent.cwd, agent.deviceId, composer.textareaRef, stageAttachmentsAtCursor, toast]);
 
   const removeAttachment = useCallback(
     (id: string) => {
@@ -3093,16 +3361,19 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     e.stopPropagation();
 
     void (async () => {
-      if (native.available() && localHostIdStore.get() && localHostIdStore.get() === agent.deviceId) {
-        const osItems = await readOsDraggedPaths();
-        if (osItems.length > 0) {
-          const res = stageOsDraggedItems(attachmentsRef.current, osItems, PUT_LIMITS.files);
-          if (res.added.length > 0) {
-            stageAttachmentsAtCursor(res.added, dropRange);
+      if (native.available()) {
+        const localId = localHostIdStore.get() ?? (await ensureLocalHostDeviceId());
+        if (localId && localId === agent.deviceId) {
+          const osItems = await readOsDraggedPaths();
+          if (osItems.length > 0) {
+            const res = stageOsDraggedItems(attachmentsRef.current, osItems, PUT_LIMITS.files);
+            if (res.added.length > 0) {
+              stageAttachmentsAtCursor(res.added, dropRange);
+            }
+            if (res.notice) toast(res.notice, true);
+            requestAnimationFrame(() => composer.textareaRef.current?.focus());
+            return;
           }
-          if (res.notice) toast(res.notice, true);
-          requestAnimationFrame(() => composer.textareaRef.current?.focus());
-          return;
         }
       }
 
@@ -3429,19 +3700,37 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       seg.send.attachmentPlaceholders,
                     );
                     const hasTextSegment = parsedOut.segments.some((s) => s.kind === "text");
+                    const hasInlineMedia = parsedOut.hasInlineImages || Boolean(parsedOut.hasInlineVideos);
                     const remainingImgAtts = seg.send.attachments.filter(
                       (a) => a.kind === "image" && a.previewUrl && !parsedOut.consumedAttachmentIds.has(a.id),
                     );
+                    const remainingVidAtts = seg.send.attachments.filter(
+                      (a) =>
+                        a.kind === "video" &&
+                        (a.previewUrl || a.hostRef) &&
+                        !parsedOut.consumedAttachmentIds.has(a.id),
+                    );
                     const fileAtts = seg.send.attachments.filter(
-                      (a) => !(a.kind === "image" && (a.previewUrl || parsedOut.consumedAttachmentIds.has(a.id))),
+                      (a) =>
+                        !(a.kind === "image" && (a.previewUrl || parsedOut.consumedAttachmentIds.has(a.id))) &&
+                        !(a.kind === "video" && (a.previewUrl || a.hostRef || parsedOut.consumedAttachmentIds.has(a.id))),
                     );
                     const trailingOutImgs = !remainingImgAtts.length
                       ? extractImageTargets(seg.send.uploadedPaths ?? []).filter(
                           (t) => !parsedOut.consumedPaths.has(t),
                         )
                       : [];
-                    const hasAnyRenderedImages =
-                      parsedOut.hasInlineImages || remainingImgAtts.length > 0 || trailingOutImgs.length > 0;
+                    const trailingOutVids = !remainingVidAtts.length
+                      ? extractVideoTargets(seg.send.uploadedPaths ?? []).filter(
+                          (t) => !parsedOut.consumedPaths.has(t),
+                        )
+                      : [];
+                    const hasAnyRenderedMedia =
+                      hasInlineMedia ||
+                      remainingImgAtts.length > 0 ||
+                      remainingVidAtts.length > 0 ||
+                      trailingOutImgs.length > 0 ||
+                      trailingOutVids.length > 0;
                     const syncedPastSend =
                       seg.send.state === "sent" &&
                       displayedEvents.some((ev) => ev.kind !== "system" && ev.ts >= seg.send.ts - 1000);
@@ -3479,16 +3768,53 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                         )}
                       </div>
                     );
+                    const renderOutgoingVideos = (
+                      items: Extract<(typeof parsedOut.segments)[number], { kind: "videos" }>["items"],
+                      inline: boolean,
+                    ) => (
+                      <div className={`chat-video-strip${inline ? " is-inline" : ""}`}>
+                        {items.map((item, itemIdx) =>
+                          item.kind === "preview" ? (
+                            <ChatInlineVideoCard
+                              key={item.id}
+                              target={item.target || item.name}
+                              name={item.name}
+                              previewUrl={item.url}
+                              sizeBytes={item.size}
+                              agentKey={agent.key}
+                              deviceId={agent.deviceId}
+                              cwd={agent.cwd}
+                              onOpenFile={(target) => openAgentFileTarget(agent, target)}
+                            />
+                          ) : (
+                            <ChatInlineVideoCard
+                              key={`${item.target}-${itemIdx}`}
+                              target={item.target}
+                              name={item.name}
+                              sizeBytes={item.size}
+                              agentKey={agent.key}
+                              deviceId={agent.deviceId}
+                              cwd={agent.cwd}
+                              onOpenFile={(target) => openAgentFileTarget(agent, target)}
+                            />
+                          ),
+                        )}
+                      </div>
+                    );
                     return (
                       <div key={seg.send.id} className="bubble-row user">
                         {hasTextSegment ? (
                           <div className="bubble user">
                             <div className="user-msg-body">
-                              {parsedOut.hasInlineImages
+                              {hasInlineMedia
                                 ? parsedOut.segments.map((part, partIdx) =>
                                     part.kind === "text" ? (
                                       <div key={`ot-${partIdx}`} className="user-msg-text">
                                         {part.text}
+                                      </div>
+                                    ) : part.kind === "videos" ? (
+                                      <div key={`ov-${partIdx}`}>
+                                        {renderOutgoingVideos(part.items, true)}
                                       </div>
                                     ) : (
                                       <div key={`oi-${partIdx}`}>
@@ -3499,11 +3825,15 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                                 : seg.send.text}
                             </div>
                           </div>
-                        ) : parsedOut.hasInlineImages ? (
+                        ) : hasInlineMedia ? (
                           parsedOut.segments.map((part, partIdx) =>
                             part.kind === "images" ? (
                               <div key={`oi-${partIdx}`}>
                                 {renderOutgoingItems(part.items, false, part.replacedLine)}
+                              </div>
+                            ) : part.kind === "videos" ? (
+                              <div key={`ov-${partIdx}`}>
+                                {renderOutgoingVideos(part.items, false)}
                               </div>
                             ) : null,
                           )
@@ -3525,6 +3855,31 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                             ))}
                           </div>
                         ) : null}
+                        {trailingOutVids.length > 0 ? (
+                          <InlineVideoStrip
+                            targets={trailingOutVids}
+                            agentKey={agent.key}
+                            deviceId={agent.deviceId}
+                            cwd={agent.cwd}
+                            onOpenFile={(target) => openAgentFileTarget(agent, target)}
+                          />
+                        ) : remainingVidAtts.length > 0 ? (
+                          <div className="chat-video-strip">
+                            {remainingVidAtts.map((att) => (
+                              <ChatInlineVideoCard
+                                key={att.id}
+                                target={att.hostRef || att.name}
+                                name={att.name}
+                                previewUrl={att.previewUrl}
+                                sizeBytes={att.size}
+                                agentKey={agent.key}
+                                deviceId={agent.deviceId}
+                                cwd={agent.cwd}
+                                onOpenFile={(target) => openAgentFileTarget(agent, target)}
+                              />
+                            ))}
+                          </div>
+                        ) : null}
                         {fileAtts.length > 0 ? (
                           <div className="chat-att-list" title={fileAtts.map((a) => a.name).join("\n")}>
                             {fileAtts.map((att) => (
@@ -3534,7 +3889,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                               </span>
                             ))}
                           </div>
-                        ) : seg.send.attachedCount > 0 && !hasAnyRenderedImages && !(seg.send.uploadedPaths?.length) ? (
+                        ) : seg.send.attachedCount > 0 && !hasAnyRenderedMedia && !(seg.send.uploadedPaths?.length) ? (
                           <div className="chat-attach-note row" style={{ gap: 5 }} title={seg.send.attachedNames.join("\n")}>
                             <Paperclip size={12} />
                             <span>已附带 {seg.send.attachedCount} 个文件/图片</span>
@@ -3954,10 +4309,15 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             items={attachments}
             onRemove={removeAttachment}
             onOpenFile={(item) => {
-              if (!item.openPath) return;
-              openFileTab(item.openAgentKey || agent.key, item.openPath, item.name, {
-                absPath: item.hostRef && item.hostRef.startsWith("/") ? item.hostRef : undefined,
-              });
+              if (item.openPath) {
+                openFileTab(item.openAgentKey || agent.key, item.openPath, item.name, {
+                  absPath: item.hostRef && item.hostRef.startsWith("/") ? item.hostRef : undefined,
+                });
+                return;
+              }
+              if (item.hostRef) {
+                openAgentFileTarget(agent, item.hostRef);
+              }
             }}
           />
           <div className="composer-input-wrap">
@@ -4168,7 +4528,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 className="composer-tool-btn"
                 aria-label="添加文件或图片"
                 title="添加文件或图片"
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() => void openAttachmentPicker()}
               >
                 <Paperclip size={16} />
               </button>

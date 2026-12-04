@@ -19,18 +19,19 @@ import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Clipboard from "expo-clipboard";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import type { Agent, FileEntry, GitFileStatusCode, RpcResult } from "@herdr-pocket/protocol";
+import { DIRECT_PORTAL_FS_PREFIX, FILES_LIMITS, type Agent, type FileEntry, type GitFileStatusCode, type RpcResult } from "@herdr-pocket/protocol";
 import { detectCodeLanguage, tokenizeCodeLine, type SyntaxTokenKind } from "../lib/codeHighlight";
 import { isAbortError, loadFileFull, type FileFullLoadProgress } from "../lib/fileFullLoad";
 import { parseClickableFileTarget, type ParsedFileTarget } from "../lib/fileLinks";
 import { horizontalPad } from "../lib/layoutMetrics";
-import { call } from "../lib/relay";
+import { call, getDirectEndpoint } from "../lib/relay";
+import { buildMobileDirectStreamUrl, isMobileVideoPath } from "../lib/videoAttachments";
 import { friendlyError } from "../lib/session";
 import { useSettings } from "../lib/store";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
 import { Md } from "./md";
-import { PocketButton, PocketSpinner, type PocketIcon } from "./pocket";
+import { PocketActionSheet, PocketButton, PocketDialog, PocketSpinner, type PocketIcon } from "./pocket";
 import { EmptyState, PocketToast } from "./ui";
 
 type FileReadSlice = RpcResult<"files.read">;
@@ -54,12 +55,66 @@ function parentDirOf(filePath: string): string {
 }
 
 function normalizeRelPath(p: string): string {
-  return p.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  return p.replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+|\/+$/g, "");
+}
+
+function utf8ByteCount(text: string): number {
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(text).byteLength;
+  }
+  return unescape(encodeURIComponent(text)).length;
+}
+
+function hasGitPathSegment(p: string): boolean {
+  return normalizeRelPath(p)
+    .split("/")
+    .some((seg) => seg.toLowerCase() === ".git");
+}
+
+function isAbsOrHomeLike(p: string): boolean {
+  return /^(\/|~\/|~|[A-Za-z]:[\\/])/.test(p);
+}
+
+export function resolveMobileWorkspaceRelPath(
+  rawPath: string,
+  slicePath: string | undefined,
+  workspaceRoot?: string | null,
+): string | null {
+  const normRaw = rawPath.replace(/\\/g, "/");
+  if (isAbsOrHomeLike(normRaw)) {
+    const fromAbs = toWorkspaceRelative(normRaw, workspaceRoot);
+    if (!fromAbs || fromAbs.split("/").includes("..")) return null;
+    return fromAbs;
+  }
+  const fromTarget = toWorkspaceRelative(normRaw, workspaceRoot);
+  if (fromTarget && !fromTarget.split("/").includes("..")) {
+    return fromTarget;
+  }
+  if (slicePath && !isAbsOrHomeLike(slicePath.replace(/\\/g, "/"))) {
+    const clean = normalizeRelPath(slicePath);
+    if (clean && !clean.split("/").includes("..")) return clean;
+  }
+  return null;
+}
+
+export function canEditMobileFile(input: {
+  slice: FileReadSlice | null;
+  fullText: string;
+  loadNotice: string | null;
+  isImage: boolean;
+  isVideo: boolean;
+  writePath: string | null;
+}): boolean {
+  if (!input.slice || input.isImage || input.isVideo) return false;
+  if (input.slice.binary || (input.slice.kind && input.slice.kind !== "text")) return false;
+  if (input.slice.truncated || Boolean(input.loadNotice)) return false;
+  if (!input.writePath) return false;
+  return utf8ByteCount(input.fullText) <= FILES_LIMITS.writeMax;
 }
 
 function toWorkspaceRelative(absOrRel: string, root?: string | null): string | null {
   const norm = absOrRel.replace(/\\/g, "/");
-  if (!norm.startsWith("/") && !/^[A-Za-z]:\//.test(norm)) {
+  if (!norm.startsWith("/") && norm !== "~" && !norm.startsWith("~/") && !/^[A-Za-z]:\//.test(norm)) {
     return normalizeRelPath(norm);
   }
   if (!root) return null;
@@ -126,6 +181,16 @@ function fileEntryIcon(entry: FileEntry): { name: PocketIcon; tone: "accent" | "
     case "bmp":
     case "avif":
       return { name: "file-image-outline", tone: "dusk" };
+    case "mp4":
+    case "mov":
+    case "webm":
+    case "m4v":
+    case "mkv":
+    case "avi":
+    case "ogv":
+    case "mpg":
+    case "mpeg":
+      return { name: "file-video-outline", tone: "accent" };
     case "pdf":
       return { name: "file-pdf-box", tone: "warn" };
     case "yaml":
@@ -305,6 +370,10 @@ export function MobileFileBrowser({
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [actionEntry, setActionEntry] = useState<FileEntry | null>(null);
+  const [deleteEntry, setDeleteEntry] = useState<FileEntry | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
   const reqSeqRef = useRef(0);
   const lastJumpSeqRef = useRef(0);
 
@@ -490,18 +559,45 @@ export function MobileFileBrowser({
     [externalDir, navigateTo, onOpenFile, resolveEntryPath],
   );
 
+  const handleConfirmDelete = useCallback(async () => {
+    if (!deleteEntry || deleting) return;
+    const target = deleteEntry;
+    const relPath = normalizeRelPath(resolveEntryPath(target));
+    if (!relPath) return;
+    setDeleting(true);
+    try {
+      await call(agent.deviceId, "files.delete", {
+        agent: agent.key,
+        path: relPath,
+        recursive: target.kind === "dir",
+      });
+      setDeleteEntry(null);
+      setToastMsg(target.kind === "dir" ? `已删除文件夹 ${target.name}` : `已删除 ${target.name}`);
+      await loadDirectory(externalDir ?? dirPath, {
+        hidden: showHidden,
+        forcePortal: Boolean(externalDir),
+      });
+    } catch (e) {
+      setToastMsg(friendlyError(e));
+    } finally {
+      setDeleting(false);
+    }
+  }, [agent.deviceId, agent.key, deleteEntry, deleting, dirPath, externalDir, loadDirectory, resolveEntryPath, showHidden]);
+
   const renderEntry: ListRenderItem<FileEntry> = useCallback(
     ({ item }) => {
       const iconMeta = fileEntryIcon(item);
       const iconColor = item.private ? p.faint : toneColor(p, iconMeta.tone);
       const gitBadge = item.gitStatus ? gitBadgeColors(item.gitStatus, p) : null;
       const metaText = item.kind === "file" ? humanBytes(item.size) : item.kind === "link" ? "外部链接" : "";
+      const canActOnRow = !externalDir && !item.private && item.kind !== "link";
 
       return (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`${item.kind === "dir" ? "文件夹" : "文件"} ${item.name}`}
           onPress={() => handlePressEntry(item)}
+          onLongPress={canActOnRow ? () => setActionEntry(item) : undefined}
           style={({ pressed }) => ({
             flexDirection: "row",
             alignItems: "center",
@@ -566,13 +662,31 @@ export function MobileFileBrowser({
               </Text>
             </View>
           ) : null}
+          {canActOnRow ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`更多操作 ${item.name}`}
+              hitSlop={6}
+              onPress={() => setActionEntry(item)}
+              style={({ pressed }) => ({
+                width: 30,
+                height: 30,
+                borderRadius: radius.pill,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: pressed ? p.surface3 : "transparent",
+              })}
+            >
+              <MaterialCommunityIcons name="dots-vertical" size={17} color={p.faint} />
+            </Pressable>
+          ) : null}
           {item.kind === "dir" ? (
             <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
           ) : null}
         </Pressable>
       );
     },
-    [handlePressEntry, p],
+    [externalDir, handlePressEntry, p],
   );
 
   const canGoUp = Boolean(externalDir ? externalParentDir : dirPath);
@@ -819,6 +933,75 @@ export function MobileFileBrowser({
           />
         </View>
       )}
+      <PocketActionSheet
+        visible={actionEntry !== null}
+        onDismiss={() => setActionEntry(null)}
+        title={actionEntry?.name ?? ""}
+        sub={actionEntry ? resolveEntryPath(actionEntry) : undefined}
+        actions={
+          actionEntry
+            ? [
+                {
+                  key: "copy",
+                  label: "复制路径",
+                  icon: "content-copy",
+                  onPress: () => {
+                    const targetPath = resolveEntryPath(actionEntry);
+                    void Clipboard.setStringAsync(targetPath).then(() => {
+                      setToastMsg("已复制路径");
+                    });
+                  },
+                },
+                {
+                  key: "delete",
+                  label: actionEntry.kind === "dir" ? "删除文件夹" : "删除文件",
+                  sub: actionEntry.kind === "dir" ? "递归删除文件夹及内部全部内容" : "永久删除该文件，不可撤销",
+                  icon: "trash-can-outline",
+                  danger: true,
+                  disabled: hasGitPathSegment(resolveEntryPath(actionEntry)),
+                  onPress: () => setDeleteEntry(actionEntry),
+                },
+              ]
+            : []
+        }
+      />
+      <PocketDialog
+        visible={deleteEntry !== null}
+        onDismiss={() => {
+          if (!deleting) setDeleteEntry(null);
+        }}
+        title={deleteEntry?.kind === "dir" ? "删除文件夹" : "删除文件"}
+        body={
+          deleteEntry
+            ? deleteEntry.kind === "dir"
+              ? `确定删除「${resolveEntryPath(deleteEntry)}」？将递归删除该文件夹及其内全部内容，此操作不可撤销。`
+              : `确定删除「${resolveEntryPath(deleteEntry)}」？删除后无法撤销。`
+            : undefined
+        }
+        actions={[
+          {
+            label: "取消",
+            tone: "ghost",
+            disabled: deleting,
+            onPress: () => setDeleteEntry(null),
+          },
+          {
+            label: deleting ? "删除中…" : "确认删除",
+            tone: "danger",
+            loading: deleting,
+            disabled: deleting,
+            onPress: () => void handleConfirmDelete(),
+          },
+        ]}
+      />
+      <PocketToast
+        visible={Boolean(toastMsg)}
+        message={toastMsg}
+        tone="info"
+        duration={1800}
+        bottom={bottomInset + 20}
+        onDismiss={() => setToastMsg(null)}
+      />
     </View>
   );
 }
@@ -963,6 +1146,7 @@ export interface MobileFileViewerModalProps {
   target: ParsedFileTarget | null;
   onDismiss: () => void;
   onOpenFolder?: (dirPath: string) => void;
+  onDeleted?: (path: string) => void;
 }
 
 export function MobileFileViewerModal({
@@ -971,6 +1155,7 @@ export function MobileFileViewerModal({
   target,
   onDismiss,
   onOpenFolder,
+  onDeleted,
 }: MobileFileViewerModalProps) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
@@ -980,6 +1165,7 @@ export function MobileFileViewerModal({
   const [activeTarget, setActiveTarget] = useState<ParsedFileTarget | null>(target);
   const [slice, setSlice] = useState<FileReadSlice | null>(null);
   const [fullText, setFullText] = useState<string>("");
+  const [videoMeta, setVideoMeta] = useState<{ streamUrl: string | null; size: number; mime: string } | null>(null);
   const [loadNotice, setLoadNotice] = useState<string | null>(null);
   const [progress, setProgress] = useState<FileFullLoadProgress | null>(null);
   const [loading, setLoading] = useState(false);
@@ -991,6 +1177,16 @@ export function MobileFileViewerModal({
   const [searchQuery, setSearchQuery] = useState("");
   const [searchMatchIdx, setSearchMatchIdx] = useState(0);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [conflictOpen, setConflictOpen] = useState(false);
+  const [discardOpen, setDiscardOpen] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [reloadingConflict, setReloadingConflict] = useState(false);
+  const pendingDismissAfterDiscardRef = useRef(false);
 
   const listRef = useRef<FlashListRef<CodeLineItem>>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -1013,6 +1209,7 @@ export function MobileFileViewerModal({
 
     setSlice(null);
     setFullText("");
+    setVideoMeta(null);
     setLoadNotice(null);
     setProgress(null);
     setError(null);
@@ -1020,8 +1217,40 @@ export function MobileFileViewerModal({
     setSearchQuery("");
     setSearchMatchIdx(0);
     setSearchOpen(false);
+    setEditing(false);
+    setDraft("");
+    setSaving(false);
+    setConflictOpen(false);
+    setDiscardOpen(false);
+    setDeleteOpen(false);
+    setDeleting(false);
+    pendingDismissAfterDiscardRef.current = false;
     setMdMode(activeTarget.lineStart ? "source" : "preview");
     scrolledKeyRef.current = null;
+
+    if (isMobileVideoPath(activeTarget.path)) {
+      void call(agent.deviceId, "portal.fileTicket", { agent: agent.key, path: activeTarget.path })
+        .then((ticket) => {
+          if (ctrl.signal.aborted) return;
+          const ep = getDirectEndpoint(agent.deviceId);
+          const streamUrl = buildMobileDirectStreamUrl(ep, ticket, DIRECT_PORTAL_FS_PREFIX);
+          setVideoMeta({
+            streamUrl,
+            size: ticket.size,
+            mime: ticket.mime || "video/mp4",
+          });
+        })
+        .catch((e) => {
+          if (ctrl.signal.aborted || isAbortError(e)) return;
+          setError(friendlyError(e));
+        })
+        .finally(() => {
+          if (!ctrl.signal.aborted) setLoading(false);
+        });
+      return () => {
+        ctrl.abort();
+      };
+    }
 
     void loadFileFull(
       ({ offset, maxBytes }) =>
@@ -1070,6 +1299,132 @@ export function MobileFileViewerModal({
     [activeTarget, slice?.binary, slice?.language],
   );
   const isImage = Boolean(slice?.kind === "image" && slice.base64 && slice.mime);
+  const isVideo = Boolean(activeTarget && isMobileVideoPath(activeTarget.path));
+  const writePath = useMemo(
+    () => (activeTarget ? resolveMobileWorkspaceRelPath(activeTarget.path, slice?.path, agent.cwd) : null),
+    [activeTarget, agent.cwd, slice?.path],
+  );
+  const canEdit = useMemo(
+    () => canEditMobileFile({ slice, fullText, loadNotice, isImage, isVideo, writePath }),
+    [fullText, isImage, isVideo, loadNotice, slice, writePath],
+  );
+  const canDelete = Boolean(writePath && !hasGitPathSegment(writePath));
+  const dirty = editing && draft !== fullText;
+
+  const handleStartEdit = useCallback(() => {
+    if (!canEdit) return;
+    setDraft(fullText);
+    setEditing(true);
+    setSearchOpen(false);
+  }, [canEdit, fullText]);
+
+  const handleRequestCancelEdit = useCallback(() => {
+    if (!editing) return;
+    if (dirty) {
+      pendingDismissAfterDiscardRef.current = false;
+      setDiscardOpen(true);
+      return;
+    }
+    setEditing(false);
+    setDraft(fullText);
+  }, [dirty, editing, fullText]);
+
+  const handleRequestDismiss = useCallback(() => {
+    if (editing && dirty) {
+      pendingDismissAfterDiscardRef.current = true;
+      setDiscardOpen(true);
+      return;
+    }
+    onDismiss();
+  }, [dirty, editing, onDismiss]);
+
+  const handleSaveEdit = useCallback(
+    async (force = false) => {
+      if (saving || !writePath) return;
+      if (utf8ByteCount(draft) > FILES_LIMITS.writeMax) {
+        setToastMsg(`文件内容超过 ${Math.round(FILES_LIMITS.writeMax / (1024 * 1024))} MB 保存上限`);
+        return;
+      }
+      setSaving(true);
+      try {
+        const res = await call(agent.deviceId, "files.write", {
+          agent: agent.key,
+          path: writePath,
+          content: draft,
+          ...(force ? { force: true } : slice?.mtime !== undefined ? { expectedMtime: slice.mtime } : {}),
+        });
+        setFullText(draft);
+        setSlice((prev) =>
+          prev
+            ? {
+                ...prev,
+                path: res.path,
+                size: res.size,
+                mtime: res.mtime,
+                bytes: res.size,
+                truncated: false,
+                text: draft,
+              }
+            : prev,
+        );
+        setConflictOpen(false);
+        setToastMsg("已保存");
+      } catch (e) {
+        if ((e as { code?: string })?.code === "conflict") {
+          setConflictOpen(true);
+        } else {
+          setToastMsg(friendlyError(e));
+        }
+      } finally {
+        setSaving(false);
+      }
+    },
+    [agent.deviceId, agent.key, draft, saving, slice?.mtime, writePath],
+  );
+
+  const handleReloadFromConflict = useCallback(async () => {
+    if (reloadingConflict || !activeTarget) return;
+    setReloadingConflict(true);
+    try {
+      const res = await loadFileFull(({ offset, maxBytes }) =>
+        call(agent.deviceId, "files.read", {
+          agent: agent.key,
+          path: activeTarget.path,
+          offset,
+          maxBytes,
+        }),
+      );
+      setSlice(res.slice);
+      setFullText(res.text);
+      setDraft(res.text);
+      setConflictOpen(false);
+      setToastMsg("已重新加载最新内容");
+    } catch (e) {
+      setToastMsg(friendlyError(e));
+    } finally {
+      setReloadingConflict(false);
+    }
+  }, [activeTarget, agent.deviceId, agent.key, reloadingConflict]);
+
+  const handleConfirmDeleteFile = useCallback(async () => {
+    if (deleting || !writePath) return;
+    setDeleting(true);
+    try {
+      await call(agent.deviceId, "files.delete", {
+        agent: agent.key,
+        path: writePath,
+        recursive: false,
+      });
+      setDeleteOpen(false);
+      setEditing(false);
+      onDeleted?.(writePath);
+      onDismiss();
+    } catch (e) {
+      setToastMsg(friendlyError(e));
+    } finally {
+      setDeleting(false);
+    }
+  }, [agent.deviceId, agent.key, deleting, onDeleted, onDismiss, writePath]);
 
   const lines = useMemo<CodeLineItem[]>(() => {
     if (!slice || slice.binary) return [];
@@ -1223,7 +1578,7 @@ export function MobileFileViewerModal({
       : null;
 
   return (
-    <Modal visible={visible} animationType="slide" presentationStyle="fullScreen" onRequestClose={onDismiss}>
+    <Modal visible={visible} animationType="slide" presentationStyle="fullScreen" onRequestClose={handleRequestDismiss}>
       <View
         style={{
           flex: 1,
@@ -1249,7 +1604,7 @@ export function MobileFileViewerModal({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="关闭文件查看器"
-            onPress={onDismiss}
+            onPress={handleRequestDismiss}
             hitSlop={6}
             style={({ pressed }) => ({
               width: 36,
@@ -1268,7 +1623,21 @@ export function MobileFileViewerModal({
               <Text numberOfLines={1} style={{ flexShrink: 1, color: p.ink, fontFamily: fonts.bodyBold, fontSize: 15 }}>
                 {activeTarget?.displayName || "文件预览"}
               </Text>
-              {lineRangeTag ? (
+              {editing && dirty ? (
+                <View
+                  style={{
+                    paddingHorizontal: 6,
+                    paddingVertical: 1,
+                    borderRadius: radius.xs,
+                    backgroundColor: p.warnContainer,
+                  }}
+                >
+                  <Text style={{ color: p.warn, fontFamily: fonts.bodyBold, fontSize: 11 }}>
+                    未保存
+                  </Text>
+                </View>
+              ) : null}
+              {lineRangeTag && !editing ? (
                 <View
                   style={{
                     paddingHorizontal: 6,
@@ -1288,7 +1657,7 @@ export function MobileFileViewerModal({
             </Text>
           </View>
 
-          {!isImage && !slice?.binary ? (
+          {!editing && !isImage && !isVideo && !slice?.binary ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={searchOpen ? "关闭文内搜索" : "文内搜索"}
@@ -1341,44 +1710,80 @@ export function MobileFileViewerModal({
               }}
             >
               <Text style={{ color: p.muted, fontFamily: fonts.mono, fontSize: 11 }}>
-                {[lang.toUpperCase(), lines.length > 0 ? `${lines.length} 行` : null, humanBytes(slice.size)]
+                {[
+                  lang.toUpperCase(),
+                  editing
+                    ? `${draft.split(/\r?\n/).length} 行`
+                    : lines.length > 0
+                      ? `${lines.length} 行`
+                      : null,
+                  humanBytes(editing ? utf8ByteCount(draft) : slice.size),
+                ]
                   .filter(Boolean)
                   .join(" · ")}
               </Text>
             </View>
           ) : null}
 
-          {isMarkdown ? (
-            <ToolbarChip
-              icon={mdMode === "preview" ? "code-tags" : "file-eye-outline"}
-              label={mdMode === "preview" ? "源码" : "预览"}
-              active={mdMode === "preview"}
-              onPress={() => setMdMode((m) => (m === "preview" ? "source" : "preview"))}
-            />
-          ) : null}
+          {editing ? (
+            <>
+              <ToolbarChip
+                icon="content-save-outline"
+                label={saving ? "保存中…" : "保存"}
+                active={dirty}
+                disabled={saving || !dirty}
+                onPress={() => void handleSaveEdit(false)}
+              />
+              <ToolbarChip
+                icon="close"
+                label={dirty ? "放弃修改" : "退出编辑"}
+                disabled={saving}
+                onPress={handleRequestCancelEdit}
+              />
+            </>
+          ) : (
+            <>
+              {canEdit ? (
+                <ToolbarChip icon="pencil-outline" label="编辑" active={false} onPress={handleStartEdit} />
+              ) : null}
 
-          {!isImage && !slice?.binary && (!isMarkdown || mdMode === "source") ? (
-            <ToolbarChip
-              icon={softWrap ? "wrap" : "wrap-disabled"}
-              label={softWrap ? "换行" : "横向滚动"}
-              active={softWrap}
-              onPress={() => setSoftWrap((v) => !v)}
-            />
-          ) : null}
+              {isMarkdown ? (
+                <ToolbarChip
+                  icon={mdMode === "preview" ? "code-tags" : "file-eye-outline"}
+                  label={mdMode === "preview" ? "源码" : "预览"}
+                  active={mdMode === "preview"}
+                  onPress={() => setMdMode((m) => (m === "preview" ? "source" : "preview"))}
+                />
+              ) : null}
 
-          <ToolbarChip icon="content-copy" label="复制路径" onPress={handleCopyPath} />
+              {!isImage && !isVideo && !slice?.binary && (!isMarkdown || mdMode === "source") ? (
+                <ToolbarChip
+                  icon={softWrap ? "wrap" : "wrap-disabled"}
+                  label={softWrap ? "换行" : "横向滚动"}
+                  active={softWrap}
+                  onPress={() => setSoftWrap((v) => !v)}
+                />
+              ) : null}
 
-          {!isImage && !slice?.binary && fullText.length > 0 ? (
-            <ToolbarChip icon="file-document-multiple-outline" label="复制全文" onPress={handleCopyContent} />
-          ) : null}
+              <ToolbarChip icon="content-copy" label="复制路径" onPress={handleCopyPath} />
 
-          {onOpenFolder && activeTarget ? (
-            <ToolbarChip icon="folder-open-outline" label="所在目录" onPress={handleOpenParentFolder} />
-          ) : null}
+              {!isImage && !isVideo && !slice?.binary && fullText.length > 0 ? (
+                <ToolbarChip icon="file-document-multiple-outline" label="复制全文" onPress={handleCopyContent} />
+              ) : null}
+
+              {onOpenFolder && activeTarget ? (
+                <ToolbarChip icon="folder-open-outline" label="所在目录" onPress={handleOpenParentFolder} />
+              ) : null}
+
+              {canDelete ? (
+                <ToolbarChip icon="trash-can-outline" label="删除" danger onPress={() => setDeleteOpen(true)} />
+              ) : null}
+            </>
+          )}
         </ScrollView>
 
         {/* In-file search bar */}
-        {searchOpen && !isImage && !slice?.binary ? (
+        {!editing && searchOpen && !isImage && !isVideo && !slice?.binary ? (
           <View
             style={{
               flexDirection: "row",
@@ -1515,6 +1920,53 @@ export function MobileFileViewerModal({
                 }
               />
             </View>
+          ) : isVideo && videoMeta ? (
+            <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: space.lg, gap: space.md }}>
+              <View
+                style={{
+                  width: 72,
+                  height: 72,
+                  borderRadius: radius.card,
+                  backgroundColor: p.accentContainer,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <MaterialCommunityIcons name="play-circle-outline" size={40} color={p.accentText} />
+              </View>
+              <Text style={{ color: p.ink, fontFamily: fonts.bodyBold, fontSize: 16, textAlign: "center" }}>
+                {activeTarget?.displayName || "视频文件"}
+              </Text>
+              <Text style={{ color: p.muted, fontFamily: fonts.mono, fontSize: 12, textAlign: "center" }}>
+                {[videoMeta.mime, humanBytes(videoMeta.size)].filter(Boolean).join(" · ")}
+              </Text>
+              <Text style={{ color: p.muted, fontSize: 12.5, textAlign: "center", maxWidth: 300 }}>
+                {videoMeta.streamUrl
+                  ? "已建立直连流式地址，可直接调用系统播放器按 Range 分段播放，无需整包下载。"
+                  : "当前未建立局域网 HTTP 直连通道，暂无法直接流式播放；可复制路径或稍后在局域网直连下打开。"}
+              </Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: space.sm }}>
+                {videoMeta.streamUrl ? (
+                  <PocketButton
+                    variant="primary"
+                    size="sm"
+                    icon="play"
+                    onPress={() => {
+                      void Linking.openURL(videoMeta.streamUrl!).catch(() => {
+                        setToastMsg("无法调起系统播放器");
+                      });
+                    }}
+                  >
+                    播放视频
+                  </PocketButton>
+                ) : null}
+                {onOpenFolder && activeTarget ? (
+                  <PocketButton variant="soft" size="sm" icon="folder-open-outline" onPress={handleOpenParentFolder}>
+                    查看所在目录
+                  </PocketButton>
+                ) : null}
+              </View>
+            </View>
           ) : isImage && slice?.base64 && slice.mime ? (
             <ScrollView
               contentContainerStyle={{
@@ -1555,6 +2007,31 @@ export function MobileFileViewerModal({
                 }
               />
             </View>
+          ) : editing ? (
+            <View style={{ flex: 1, backgroundColor: p.surface }}>
+              <TextInput
+                value={draft}
+                onChangeText={setDraft}
+                multiline
+                autoCapitalize="none"
+                autoCorrect={false}
+                spellCheck={false}
+                textAlignVertical="top"
+                scrollEnabled
+                accessibilityLabel={`编辑 ${activeTarget?.displayName || "文件"}`}
+                style={{
+                  flex: 1,
+                  paddingLeft: padLeft,
+                  paddingRight: padRight,
+                  paddingVertical: space.md,
+                  color: p.ink,
+                  backgroundColor: p.surface,
+                  fontFamily: fonts.mono,
+                  fontSize: codeFontSize,
+                  lineHeight: codeLineHeight,
+                }}
+              />
+            </View>
           ) : isMarkdown && mdMode === "preview" ? (
             <ScrollView
               contentContainerStyle={{
@@ -1580,6 +2057,93 @@ export function MobileFileViewerModal({
           )}
         </View>
 
+        <PocketDialog
+          visible={conflictOpen}
+          onDismiss={() => {
+            if (!saving && !reloadingConflict) setConflictOpen(false);
+          }}
+          title="文件已被外部修改"
+          body="在你编辑期间，该文件已被其他程序或 Agent 修改。请选择重新加载最新内容或强制覆盖保存。"
+          actions={[
+            {
+              label: "取消",
+              tone: "ghost",
+              disabled: saving || reloadingConflict,
+              onPress: () => setConflictOpen(false),
+            },
+            {
+              label: reloadingConflict ? "重新加载中…" : "重新加载最新内容",
+              tone: "primary",
+              loading: reloadingConflict,
+              disabled: saving || reloadingConflict,
+              onPress: () => void handleReloadFromConflict(),
+            },
+            {
+              label: saving ? "覆盖中…" : "强制覆盖保存",
+              tone: "danger",
+              loading: saving,
+              disabled: saving || reloadingConflict,
+              onPress: () => void handleSaveEdit(true),
+            },
+          ]}
+        />
+
+        <PocketDialog
+          visible={discardOpen}
+          onDismiss={() => {
+            pendingDismissAfterDiscardRef.current = false;
+            setDiscardOpen(false);
+          }}
+          title="放弃未保存的修改？"
+          body="当前文件包含尚未保存的改动，离开编辑模式将丢失这些更改。"
+          actions={[
+            {
+              label: "继续编辑",
+              tone: "ghost",
+              onPress: () => {
+                pendingDismissAfterDiscardRef.current = false;
+                setDiscardOpen(false);
+              },
+            },
+            {
+              label: "放弃修改",
+              tone: "danger",
+              onPress: () => {
+                const shouldDismiss = pendingDismissAfterDiscardRef.current;
+                pendingDismissAfterDiscardRef.current = false;
+                setDiscardOpen(false);
+                setEditing(false);
+                setDraft(fullText);
+                if (shouldDismiss) onDismiss();
+              },
+            },
+          ]}
+        />
+
+        <PocketDialog
+          visible={deleteOpen}
+          onDismiss={() => {
+            if (!deleting) setDeleteOpen(false);
+          }}
+          title="删除文件"
+          body={writePath ? `确定永久删除「${writePath}」？此操作不可撤销。` : "确定删除该文件？此操作不可撤销。"}
+          actions={[
+            {
+              label: "取消",
+              tone: "ghost",
+              disabled: deleting,
+              onPress: () => setDeleteOpen(false),
+            },
+            {
+              label: deleting ? "删除中…" : "确认删除",
+              tone: "danger",
+              loading: deleting,
+              disabled: deleting,
+              onPress: () => void handleConfirmDeleteFile(),
+            },
+          ]}
+        />
+
         <PocketToast
           visible={Boolean(toastMsg)}
           message={toastMsg}
@@ -1597,18 +2161,27 @@ function ToolbarChip({
   icon,
   label,
   active,
+  danger,
+  disabled,
   onPress,
 }: {
   icon: PocketIcon;
   label: string;
   active?: boolean;
+  danger?: boolean;
+  disabled?: boolean;
   onPress: () => void;
 }) {
   const p = usePalette();
+  const fg = danger ? p.error : active ? p.accentText : p.ink;
+  const bg = danger ? p.errorContainer : active ? p.accentContainer : p.surface;
+  const borderColor = danger ? p.error : active ? p.accentText : p.divider;
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={label}
+      accessibilityState={{ disabled: !!disabled, selected: active }}
+      disabled={disabled}
       onPress={onPress}
       style={({ pressed }) => ({
         flexDirection: "row",
@@ -1617,16 +2190,17 @@ function ToolbarChip({
         height: 30,
         paddingHorizontal: 10,
         borderRadius: radius.pill,
-        backgroundColor: active ? p.accentContainer : pressed ? p.surface3 : p.surface,
+        backgroundColor: pressed && !disabled ? p.surface3 : bg,
         borderWidth: 1,
-        borderColor: active ? p.accentText : p.divider,
+        borderColor,
+        opacity: disabled ? 0.45 : 1,
       })}
     >
-      <MaterialCommunityIcons name={icon} size={14} color={active ? p.accentText : p.ink} />
+      <MaterialCommunityIcons name={icon} size={14} color={fg} />
       <Text
         style={{
-          color: active ? p.accentText : p.ink,
-          fontFamily: active ? fonts.bodyBold : fonts.bodySemi,
+          color: fg,
+          fontFamily: active || danger ? fonts.bodyBold : fonts.bodySemi,
           fontSize: 12,
         }}
       >

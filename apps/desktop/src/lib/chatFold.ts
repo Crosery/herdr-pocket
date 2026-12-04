@@ -141,8 +141,9 @@ function sameEvent(a: ConvEvent, b: ConvEvent): boolean {
     case "user_message":
       return b.kind === "user_message" && a.text === b.text && a.injected === b.injected && a.synthetic === b.synthetic;
     case "assistant_message":
+      return b.kind === "assistant_message" && a.text === b.text && a.model === b.model;
     case "reasoning":
-      return b.kind === a.kind && a.text === b.text;
+      return b.kind === "reasoning" && a.text === b.text;
     case "system":
       return b.kind === "system" && a.subtype === b.subtype && a.text === b.text && a.summary === b.summary;
     case "tool_call":
@@ -862,6 +863,7 @@ export interface IncrementalFoldCache {
   prefixEvents: ConvEvent[];
   prefixRows: ChatRow[];
   prefixCallIds: Set<string>;
+  prefixResultIds: Set<string>;
 }
 
 export interface IncrementalFoldResult {
@@ -875,6 +877,409 @@ interface InternalFoldResult {
   lastBarrierEventIdx: number;
   lastBarrierRowCount: number;
   barrierCallIds: Set<string>;
+  barrierResultIds: Set<string>;
+}
+
+export interface InlineThinkingSplit {
+  thoughts: string[];
+  answer: string;
+}
+
+interface ParsedThinkTag {
+  isClose: boolean;
+  name: "think" | "thinking";
+  end: number;
+}
+
+function matchThinkTag(lower: string, text: string, i: number): ParsedThinkTag | null {
+  const len = text.length;
+  let isClose = false;
+  let name: "think" | "thinking" | "" = "";
+  let afterName = -1;
+  if (lower.startsWith("</thinking", i)) {
+    isClose = true;
+    name = "thinking";
+    afterName = i + 10;
+  } else if (lower.startsWith("</think", i)) {
+    isClose = true;
+    name = "think";
+    afterName = i + 7;
+  } else if (lower.startsWith("<thinking", i)) {
+    name = "thinking";
+    afterName = i + 9;
+  } else if (lower.startsWith("<think", i)) {
+    name = "think";
+    afterName = i + 6;
+  }
+  if (!name) return null;
+  let gt = afterName;
+  while (gt < len && (text[gt] === " " || text[gt] === "\t")) gt += 1;
+  if (gt >= len || text[gt] !== ">") return null;
+  return { isClose, name, end: gt + 1 };
+}
+
+function hasClosingFenceAhead(text: string, from: number, fenceChar: string, fenceLen: number): boolean {
+  const len = text.length;
+  let pos = from;
+  while (pos < len) {
+    let j = pos;
+    while (j < len && j - pos < 3 && text[j] === " ") j += 1;
+    let run = 0;
+    while (j + run < len && text[j + run] === fenceChar) run += 1;
+    if (run >= fenceLen) {
+      let tail = j + run;
+      while (tail < len && (text[tail] === " " || text[tail] === "\t")) tail += 1;
+      if (tail >= len || text[tail] === "\n" || text[tail] === "\r") {
+        return true;
+      }
+    }
+    const nl = text.indexOf("\n", pos);
+    if (nl < 0) break;
+    pos = nl + 1;
+  }
+  return false;
+}
+
+/**
+ * Extracts inline `<think>...</think>` / `<thinking>...</thinking>` reasoning blocks (including
+ * DeepSeek R1 prompt-prefilled orphan leading `</think>`, nested `<think>` tags, and streaming
+ * unclosed `<think>`) in strictly O(n) time while ignoring Markdown fenced code blocks and inline
+ * code spans both outside and inside reasoning blocks.
+ */
+export function splitInlineThinking(
+  text: string,
+  opts?: { partial?: boolean },
+): InlineThinkingSplit {
+  if (!text || !text.includes("<")) {
+    return { thoughts: [], answer: text };
+  }
+  const lower = text.toLowerCase();
+  if (!lower.includes("<think") && !lower.includes("</think")) {
+    return { thoughts: [], answer: text };
+  }
+
+  const len = text.length;
+  const thoughts: string[] = [];
+  const answerParts: string[] = [];
+  let answerSegStart = 0;
+  let hasVisibleAnswerBefore = false;
+  let sawAnyOpenThink = false;
+
+  let activeTag: "" | "think" | "thinking" = "";
+  let activeDepth = 0;
+  let thinkTagPos = -1;
+  let thinkStart = -1;
+
+  let i = 0;
+  let atLineStart = true;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let inlineTickLen = 0;
+  // Minimum fence run length known to have no closing fence ahead per char (` or ~), keeping worst-case O(n).
+  let minUnclosedBacktickFence = Infinity;
+  let minUnclosedTildeFence = Infinity;
+
+  const markVisible = (from: number, to: number) => {
+    if (hasVisibleAnswerBefore || to <= from) return;
+    for (let k = from; k < to; k += 1) {
+      const c = text.charCodeAt(k);
+      if (c !== 32 && c !== 9 && c !== 10 && c !== 13) {
+        hasVisibleAnswerBefore = true;
+        return;
+      }
+    }
+  };
+
+  while (i < len) {
+    const ch = text[i]!;
+
+    if (fenceLen > 0) {
+      if (atLineStart) {
+        let j = i;
+        while (j < len && j - i < 3 && text[j] === " ") j += 1;
+        let run = 0;
+        while (j + run < len && text[j + run] === fenceChar) run += 1;
+        if (run >= fenceLen) {
+          let tail = j + run;
+          while (tail < len && (text[tail] === " " || text[tail] === "\t")) tail += 1;
+          if (tail >= len || text[tail] === "\n" || text[tail] === "\r") {
+            fenceChar = "";
+            fenceLen = 0;
+            i = tail < len ? (text[tail] === "\r" && text[tail + 1] === "\n" ? tail + 2 : tail + 1) : len;
+            atLineStart = true;
+            continue;
+          }
+        }
+      }
+      const nl = text.indexOf("\n", i);
+      if (nl < 0) {
+        i = len;
+      } else {
+        i = nl + 1;
+        atLineStart = true;
+      }
+      continue;
+    }
+
+    if (inlineTickLen > 0) {
+      if (ch === "`") {
+        let run = 1;
+        while (i + run < len && text[i + run] === "`") run += 1;
+        if (run === inlineTickLen) {
+          inlineTickLen = 0;
+        }
+        i += run;
+        atLineStart = false;
+        continue;
+      }
+      atLineStart = ch === "\n";
+      i += 1;
+      continue;
+    }
+
+    if (atLineStart) {
+      let j = i;
+      while (j < len && j - i < 3 && text[j] === " ") j += 1;
+      const fc = text[j];
+      if (fc === "`" || fc === "~") {
+        let run = 0;
+        while (j + run < len && text[j + run] === fc) run += 1;
+        if (run >= 3) {
+          const nl = text.indexOf("\n", j + run);
+          const infoEnd = nl < 0 ? len : nl;
+          const backtickInInfo = fc === "`" ? text.indexOf("`", j + run) : -1;
+          const validFence = fc === "~" || backtickInInfo === -1 || backtickInInfo >= infoEnd;
+          if (validFence) {
+            const afterNl = nl < 0 ? len : nl + 1;
+            let enterFence = true;
+            if (activeDepth > 0) {
+              const minUnclosed = fc === "`" ? minUnclosedBacktickFence : minUnclosedTildeFence;
+              if (run >= minUnclosed) {
+                enterFence = false;
+              } else if (!hasClosingFenceAhead(text, afterNl, fc, run)) {
+                enterFence = false;
+                if (fc === "`") minUnclosedBacktickFence = Math.min(minUnclosedBacktickFence, run);
+                else minUnclosedTildeFence = Math.min(minUnclosedTildeFence, run);
+              }
+            }
+            if (enterFence) {
+              fenceChar = fc;
+              fenceLen = run;
+              i = afterNl;
+              atLineStart = true;
+              continue;
+            }
+          }
+        }
+      }
+    }
+
+    if (ch === "`") {
+      let run = 1;
+      while (i + run < len && text[i + run] === "`") run += 1;
+      const paraBreak = text.indexOf("\n\n", i + run);
+      const searchLimit = Math.min(len, paraBreak >= 0 ? paraBreak : len, i + run + 4096);
+      let search = i + run;
+      let matched = false;
+      while (search < searchLimit) {
+        const nextTick = text.indexOf("`", search);
+        if (nextTick < 0 || nextTick >= searchLimit) break;
+        let closeRun = 1;
+        while (nextTick + closeRun < len && text[nextTick + closeRun] === "`") closeRun += 1;
+        if (closeRun === run) {
+          matched = true;
+          break;
+        }
+        search = nextTick + closeRun;
+      }
+      if (matched) {
+        inlineTickLen = run;
+      }
+      i += run;
+      atLineStart = false;
+      continue;
+    }
+
+    if (ch === "<") {
+      const tag = matchThinkTag(lower, text, i);
+      if (tag) {
+        if (activeDepth > 0) {
+          if (!tag.isClose && tag.name === activeTag) {
+            activeDepth += 1;
+            i = tag.end;
+            atLineStart = false;
+            continue;
+          }
+          if (tag.isClose && tag.name === activeTag) {
+            activeDepth -= 1;
+            if (activeDepth === 0) {
+              if (thinkTagPos > answerSegStart) {
+                answerParts.push(text.slice(answerSegStart, thinkTagPos));
+              }
+              const inner = text.slice(thinkStart, i).trim();
+              if (inner) thoughts.push(inner);
+              activeTag = "";
+              thinkTagPos = -1;
+              thinkStart = -1;
+              answerSegStart = tag.end;
+            }
+            i = tag.end;
+            atLineStart = false;
+            continue;
+          }
+        } else if (!tag.isClose) {
+          sawAnyOpenThink = true;
+          markVisible(answerSegStart, i);
+          activeTag = tag.name;
+          activeDepth = 1;
+          thinkTagPos = i;
+          thinkStart = tag.end;
+          i = tag.end;
+          atLineStart = false;
+          continue;
+        } else if (!sawAnyOpenThink && thoughts.length === 0 && answerParts.length === 0) {
+          // DeepSeek R1 prompt-prefilled completion: `<think>\n` was in the prompt, so the assistant
+          // output begins directly with reasoning and ends with an orphan `</think>` / `</thinking>`.
+          const inner = text.slice(answerSegStart, i).trim();
+          if (inner) thoughts.push(inner);
+          answerSegStart = tag.end;
+          hasVisibleAnswerBefore = false;
+          i = tag.end;
+          atLineStart = false;
+          continue;
+        }
+      }
+    }
+
+    if (ch === "\n") {
+      atLineStart = true;
+    } else if (ch !== "\r") {
+      atLineStart = false;
+    }
+    i += 1;
+  }
+
+  if (activeDepth > 0) {
+    if (!hasVisibleAnswerBefore || opts?.partial) {
+      if (thinkTagPos > answerSegStart) {
+        answerParts.push(text.slice(answerSegStart, thinkTagPos));
+      }
+      const inner = text.slice(thinkStart).trim();
+      if (inner) thoughts.push(inner);
+      answerSegStart = len;
+    }
+  }
+
+  if (thoughts.length === 0 && answerParts.length === 0 && answerSegStart === 0) {
+    return { thoughts: [], answer: text };
+  }
+  if (answerSegStart < len) {
+    answerParts.push(text.slice(answerSegStart));
+  }
+  const answer = answerParts.join("").replace(/^\s+/, "").trimEnd();
+  return { thoughts, answer };
+}
+
+export interface EditDiffLine {
+  kind: "del" | "add";
+  text: string;
+}
+
+export interface ParsedTodoEntry {
+  text: string;
+  done: boolean;
+  active: boolean;
+}
+
+function parseToolInputObject(input: unknown): Record<string, unknown> | null {
+  let cur: unknown = input;
+  for (let depth = 0; depth < 3 && typeof cur === "string"; depth += 1) {
+    const t = cur.trim();
+    if (!t || (t[0] !== "{" && t[0] !== '"')) return null;
+    try {
+      cur = JSON.parse(t) as unknown;
+    } catch {
+      return null;
+    }
+  }
+  return cur && typeof cur === "object" && !Array.isArray(cur) ? (cur as Record<string, unknown>) : null;
+}
+
+function parseToolInputArray(val: unknown): unknown[] | null {
+  let cur: unknown = val;
+  for (let depth = 0; depth < 3 && typeof cur === "string"; depth += 1) {
+    const t = cur.trim();
+    if (!t || (t[0] !== "[" && t[0] !== '"')) return null;
+    try {
+      cur = JSON.parse(t) as unknown;
+    } catch {
+      return null;
+    }
+  }
+  return Array.isArray(cur) ? cur : null;
+}
+
+export function extractInlineEditDiff(step: Pick<ToolStep, "name" | "input">): EditDiffLine[] {
+  const n = step.name.trim().toLowerCase();
+  if (!/^(edit|edit_file|multiedit|replace_file_content|multi_replace_file_content)$/.test(n)) return [];
+  const inp = parseToolInputObject(step.input);
+  if (!inp) return [];
+  const out: EditDiffLine[] = [];
+  const pushPair = (oldStr: unknown, newStr: unknown) => {
+    if (typeof oldStr === "string" && oldStr) {
+      for (const line of oldStr.split("\n").slice(0, 6)) {
+        out.push({ kind: "del", text: line });
+      }
+    }
+    if (typeof newStr === "string" && newStr) {
+      for (const line of newStr.split("\n").slice(0, 6)) {
+        out.push({ kind: "add", text: line });
+      }
+    }
+  };
+  const editsArr = parseToolInputArray(inp.edits);
+  const chunksArr = parseToolInputArray(inp.ReplacementChunks);
+  if (typeof inp.old_string === "string" || typeof inp.new_string === "string") {
+    pushPair(inp.old_string, inp.new_string);
+  } else if (typeof inp.TargetContent === "string" || typeof inp.ReplacementContent === "string") {
+    pushPair(inp.TargetContent, inp.ReplacementContent);
+  } else if (editsArr) {
+    for (const chunk of editsArr.slice(0, 2)) {
+      const rec = parseToolInputObject(chunk);
+      if (rec) {
+        pushPair(rec.old_string, rec.new_string);
+      }
+    }
+  } else if (chunksArr) {
+    for (const chunk of chunksArr.slice(0, 2)) {
+      const rec = parseToolInputObject(chunk);
+      if (rec) {
+        pushPair(rec.TargetContent, rec.ReplacementContent);
+      }
+    }
+  }
+  return out.slice(0, 10);
+}
+
+export function extractTodoEntries(input: unknown): ParsedTodoEntry[] {
+  const inp = parseToolInputObject(input);
+  if (!inp) return [];
+  const todos = parseToolInputArray(inp.todos);
+  if (!todos) return [];
+  const out: ParsedTodoEntry[] = [];
+  for (const raw of todos) {
+    const rec = parseToolInputObject(raw);
+    if (!rec) continue;
+    const text = String(rec.content ?? rec.subject ?? rec.task ?? rec.title ?? "").trim();
+    if (!text) continue;
+    const status = String(rec.status ?? "").toLowerCase();
+    out.push({
+      text,
+      done: status === "completed" || status === "done" || rec.completed === true,
+      active: status === "in_progress" || status === "active",
+    });
+  }
+  return out;
 }
 
 function finalizeRowsPass(rows: ChatRow[]): void {
@@ -901,7 +1306,8 @@ function foldConvEventsInternal(
   collectBarrierCallIds = true,
 ): InternalFoldResult {
   const rows: ChatRow[] = [];
-  const stepByCallId = new Map<string, ToolStep>();
+  const openByCallId = new Map<string, ToolStep[]>();
+  const lastCompletedByCallId = new Map<string, ToolStep>();
   const openSteps = new Set<ToolStep>();
   let openQuestions = 0;
   let sawResultSinceLastCall = false;
@@ -910,11 +1316,41 @@ function foldConvEventsInternal(
   let lastBarrierRowCount = 0;
   const seenCallIdsList: string[] = [];
   let lastBarrierCallIdCount = 0;
+  const seenResultIdsList: string[] = [];
+  let lastBarrierResultIdCount = 0;
+
+  const pushOpenCall = (callId: string, step: ToolStep) => {
+    let q = openByCallId.get(callId);
+    if (!q) {
+      q = [];
+      openByCallId.set(callId, q);
+    }
+    q.push(step);
+  };
+
+  const shiftOpenCall = (callId: string): ToolStep | undefined => {
+    const q = openByCallId.get(callId);
+    if (!q || q.length === 0) return undefined;
+    const step = q.length === 1 ? q.pop()! : q.shift()!;
+    if (q.length === 0) openByCallId.delete(callId);
+    return step;
+  };
+
+  const removeOpenCall = (step: ToolStep) => {
+    const q = openByCallId.get(step.callId);
+    if (!q) return;
+    const idx = q.indexOf(step);
+    if (idx >= 0) {
+      q.splice(idx, 1);
+      if (q.length === 0) openByCallId.delete(step.callId);
+    }
+  };
 
   const finalizeOpenSteps = () => {
     if (openSteps.size) {
       for (const s of openSteps) s.running = false;
       openSteps.clear();
+      openByCallId.clear();
       openQuestions = 0;
     }
     sawResultSinceLastCall = false;
@@ -1123,12 +1559,32 @@ function foldConvEventsInternal(
       }
       case "assistant_message": {
         if (!e.text.trim()) break;
+        const { thoughts, answer } = splitInlineThinking(e.text, { partial: e.partial });
+        if (thoughts.length === 0 && !answer.trim()) break;
         finalizeOpenSteps();
+        for (let tIdx = 0; tIdx < thoughts.length; tIdx += 1) {
+          const thought = thoughts[tIdx]!;
+          const tid = `${e.id}:think:${tIdx}`;
+          if (mode === "compact") {
+            pending.push({ kind: "thinking", id: tid, text: thought, ts: e.ts, pos: e.pos });
+          } else {
+            flushPending();
+            rows.push({
+              kind: "thinking",
+              id: tid,
+              text: thought,
+              ts: e.ts,
+              pos: e.pos,
+              defaultOpen: mode === "expanded",
+            });
+          }
+        }
+        if (!answer.trim()) break;
         flushPending();
         rows.push({
           kind: "assistant",
           id: e.id,
-          text: e.text,
+          text: answer,
           ts: e.ts,
           pos: e.pos,
           partial: e.partial,
@@ -1140,6 +1596,7 @@ function foldConvEventsInternal(
           lastBarrierEventIdx = i;
           lastBarrierRowCount = rows.length;
           lastBarrierCallIdCount = seenCallIdsList.length;
+          lastBarrierResultIdCount = seenResultIdsList.length;
         }
         break;
       }
@@ -1231,11 +1688,6 @@ function foldConvEventsInternal(
           // finalize any unreturned orphan calls from that earlier batch while keeping parallel calls in the new batch intact.
           finalizeOpenSteps();
         }
-        const prevSameCall = stepByCallId.get(e.call_id);
-        if (prevSameCall && prevSameCall.running) {
-          prevSameCall.running = false;
-          if (openSteps.delete(prevSameCall) && isQuestionToolName(prevSameCall.name)) openQuestions--;
-        }
         const step: ToolStep = {
           id: e.id,
           callId: e.call_id,
@@ -1247,7 +1699,7 @@ function foldConvEventsInternal(
           running: true,
           isError: false,
         };
-        stepByCallId.set(e.call_id, step);
+        pushOpenCall(e.call_id, step);
         if (collectBarrierCallIds) seenCallIdsList.push(e.call_id);
         openSteps.add(step);
         if (isQuestionToolName(step.name)) openQuestions++;
@@ -1255,8 +1707,20 @@ function foldConvEventsInternal(
         break;
       }
       case "tool_result": {
-        if (collectBarrierCallIds) seenCallIdsList.push(e.call_id);
-        let existing = stepByCallId.get(e.call_id);
+        if (collectBarrierCallIds) {
+          seenCallIdsList.push(e.call_id);
+          seenResultIdsList.push(e.id);
+        }
+        let existing: ToolStep | undefined = shiftOpenCall(e.call_id);
+        const matchedOpen = Boolean(existing);
+        if (!existing) {
+          // Allow idempotent streaming updates to the exact same tool_result event ID without
+          // letting a reused call_id (e.g. DeepSeek `call_0` across turns) overwrite historical results.
+          const prevCompleted = lastCompletedByCallId.get(e.call_id);
+          if (prevCompleted && prevCompleted.result?.id === e.id) {
+            existing = prevCompleted;
+          }
+        }
         // Handle upstream transcript FIFO call_id drift: if an ask_question tool call is still
         // running and this tool_result carries its A1:/A2: answers under an older call_id,
         // pair it with the open ask_question step so it stops spinning immediately.
@@ -1267,7 +1731,16 @@ function foldConvEventsInternal(
             if (!openCandidate.running || !isQuestionToolName(openCandidate.name)) continue;
             const parsedQ = parseAskQuestionInput(openCandidate.input).questions;
             if (isAskQuestionResultOutput(e.output, parsedQ)) {
+              if (matchedOpen && existing && existing !== openCandidate) {
+                let q = openByCallId.get(existing.callId);
+                if (!q) {
+                  q = [];
+                  openByCallId.set(existing.callId, q);
+                }
+                q.unshift(existing);
+              }
               existing = openCandidate;
+              removeOpenCall(openCandidate);
               break;
             }
           }
@@ -1277,9 +1750,10 @@ function foldConvEventsInternal(
           existing.running = false;
           existing.isError = Boolean(e.is_error);
           if (openSteps.delete(existing) && isQuestionToolName(existing.name)) openQuestions--;
+          lastCompletedByCallId.set(e.call_id, existing);
         } else {
           // Orphan result whose tool_call sat before the loaded page: synthesize one paired step
-          // instead of rendering a broken standalone result card.
+          // instead of rendering a broken standalone result card or clobbering an earlier completed call.
           const step: ToolStep = {
             id: e.id,
             callId: e.call_id,
@@ -1292,7 +1766,7 @@ function foldConvEventsInternal(
             running: false,
             isError: Boolean(e.is_error),
           };
-          stepByCallId.set(e.call_id, step);
+          lastCompletedByCallId.set(e.call_id, step);
           pending.push({ kind: "tool", id: e.id, ts: e.ts, pos: e.pos, step });
         }
         sawResultSinceLastCall = true;
@@ -1318,12 +1792,17 @@ function foldConvEventsInternal(
     collectBarrierCallIds && lastBarrierEventIdx >= 0
       ? new Set(seenCallIdsList.slice(0, lastBarrierCallIdCount))
       : new Set<string>();
-  // A late result can mutate an already emitted tool row. Such a prefix is not a
-  // snapshot of its own events and cannot be reused if the tail changes or rewinds.
-  if (barrierCallIds.size && seenCallIdsList.slice(lastBarrierCallIdCount).some(id => barrierCallIds.has(id))) {
+  const barrierResultIds =
+    collectBarrierCallIds && lastBarrierEventIdx >= 0
+      ? new Set(seenResultIdsList.slice(0, lastBarrierResultIdCount))
+      : new Set<string>();
+  // Because `finalizeOpenSteps()` closes all open calls before an assistant barrier, a later turn
+  // reusing `call_0` (common on DeepSeek) can NEVER mutate a finalized prefix ToolStep; ONLY a
+  // tail `tool_result` sharing an already-completed prefix `result.id` can mutate a prefix row.
+  if (barrierResultIds.size && seenResultIdsList.slice(lastBarrierResultIdCount).some((id) => barrierResultIds.has(id))) {
     lastBarrierEventIdx = -1;
   }
-  return { rows, lastBarrierEventIdx, lastBarrierRowCount, barrierCallIds };
+  return { rows, lastBarrierEventIdx, lastBarrierRowCount, barrierCallIds, barrierResultIds };
 }
 
 /**
@@ -1342,9 +1821,9 @@ export function foldConvEvents(events: ConvEvent[], mode: ChatDisplayMode = "sta
 /**
  * Incrementally folds `events` by reusing finalized, immutable prefix `ChatRow`s before the
  * latest clean assistant-message barrier whenever no prefix event changed and no appended
- * `tool_call`/`tool_result` collides with an earlier `call_id`.
- * Preserves referential equality (`===`) on historical rows for React.memo and guarantees
- * bit-for-bit structural equivalence with `foldConvEvents(events, mode)`.
+ * `tool_result` shares an already-completed prefix `result.id`.
+ * Preserves referential equality (`===`) on historical rows for React.memo (even when DeepSeek
+ * reuses `call_0` across turns) and guarantees bit-for-bit structural equivalence with `foldConvEvents`.
  */
 export function foldConvEventsIncremental(
   prevCache: IncrementalFoldCache | null,
@@ -1364,10 +1843,10 @@ export function foldConvEventsIncremental(
         break;
       }
     }
-    if (canReuse) {
+    if (canReuse && prevCache.prefixResultIds.size > 0) {
       for (let k = prevCache.prefixEventCount; k < events.length; k += 1) {
         const ev = events[k]!;
-        if ((ev.kind === "tool_result" || ev.kind === "tool_call") && prevCache.prefixCallIds.has(ev.call_id)) {
+        if (ev.kind === "tool_result" && prevCache.prefixResultIds.has(ev.id)) {
           canReuse = false;
           break;
         }
@@ -1392,12 +1871,18 @@ export function foldConvEventsIncremental(
           mergedCallIds = new Set(prevCache.prefixCallIds);
           for (const cid of tailRes.barrierCallIds) mergedCallIds.add(cid);
         }
+        let mergedResultIds = prevCache.prefixResultIds;
+        if (tailRes.barrierResultIds.size > 0) {
+          mergedResultIds = new Set(prevCache.prefixResultIds);
+          for (const rid of tailRes.barrierResultIds) mergedResultIds.add(rid);
+        }
         nextCache = {
           mode,
           prefixEventCount: newPrefixEventCount,
           prefixEvents: events.slice(0, newPrefixEventCount),
           prefixRows: newPrefixRows,
           prefixCallIds: mergedCallIds,
+          prefixResultIds: mergedResultIds,
         };
       } else {
         nextCache = prevCache;
@@ -1418,6 +1903,7 @@ export function foldConvEventsIncremental(
     prefixEvents: prefixEventCount > 0 ? events.slice(0, prefixEventCount) : [],
     prefixRows: prefixEventCount > 0 ? full.rows.slice(0, full.lastBarrierRowCount) : [],
     prefixCallIds: prefixEventCount > 0 ? full.barrierCallIds : new Set(),
+    prefixResultIds: prefixEventCount > 0 ? full.barrierResultIds : new Set(),
   };
   return {
     rows: full.rows,

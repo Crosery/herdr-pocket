@@ -131,6 +131,17 @@ export async function putThrough(files: CheckedFile[], put: (file: string) => Pr
 /** Where pictures for agents of the herdr terminal app are kept (it has no `hc put`). */
 export const FILES_DIR = process.env.HERDR_POCKET_FILES ?? join(stateDir(), "files");
 
+/** Hard per-file ceiling enforced by `hc put --json` (`at most 8 MB per put`). */
+export const HC_PUT_MAX_BYTES = 8 * 1024 * 1024;
+
+/** True when `hc put` rejected a payload for exceeding its built-in size ceiling. */
+export function isHcPutSizeLimitError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /at most\s+\d+\s*[kmgt]?i?b|exceeds?\b.*(?:limit|max|size)|too large|invalid_params.*(?:\bmb\b|\bbytes?\b|\bput\b)/i.test(
+    msg,
+  );
+}
+
 /** Kept files older than this are removed the next time a picture arrives. */
 export const KEEP_MS = 7 * 24 * 3600_000;
 
@@ -202,7 +213,9 @@ interface ChunkUploadSession {
   dir: string;
   partPath: string;
   receivedBytes: number;
+  startedAt: number;
   lastAt: number;
+  transport: "loopback-http" | "http-direct" | "webrtc" | "chunk-rpc" | "unknown";
 }
 
 export interface DirectUploadWriter {
@@ -214,6 +227,14 @@ export interface DirectUploadWriter {
 }
 
 const CHUNK_UPLOAD_IDLE_MS = 5 * 60_000;
+
+function isLoopbackRemote(addr: string | undefined | null): boolean {
+  if (!addr) return false;
+  const a = addr.trim().toLowerCase();
+  if (a === "::1") return true;
+  const v4 = a.startsWith("::ffff:") ? a.slice(7) : a;
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(v4);
+}
 
 async function moveFileAcrossFs(src: string, dst: string): Promise<void> {
   try {
@@ -277,6 +298,7 @@ export class ChunkedPutManager {
 
     const uploadId = randomUUID();
     const directToken = randomBytes(24).toString("hex");
+    const now = Date.now();
     const session: ChunkUploadSession = {
       uploadId,
       directToken,
@@ -290,10 +312,18 @@ export class ChunkedPutManager {
       dir,
       partPath,
       receivedBytes: 0,
-      lastAt: Date.now(),
+      startedAt: now,
+      lastAt: now,
+      transport: "unknown",
     };
     this.sessions.set(uploadId, session);
     this.byToken.set(directToken, session);
+    this.opts.onLog?.("info", "chunkedPut.begin", {
+      name: cleanName,
+      mime,
+      bytes: totalBytes,
+      source: params.source,
+    });
     return { uploadId, chunkBytes: session.chunkBytes, directToken };
   }
 
@@ -317,6 +347,7 @@ export class ChunkedPutManager {
     } finally {
       await fh.close();
     }
+    session.transport = "chunk-rpc";
     session.receivedBytes = Math.max(session.receivedBytes, offset + buf.length);
     session.lastAt = Date.now();
     return { receivedBytes: session.receivedBytes };
@@ -325,6 +356,7 @@ export class ChunkedPutManager {
   openDirectStream(token: string): DirectUploadWriter | null {
     const session = token ? this.byToken.get(token) : undefined;
     if (!session) return null;
+    session.transport = "webrtc";
     const ws = createWriteStream(session.partPath, { flags: "w", mode: 0o600 });
     let written = 0;
     let settled = false;
@@ -427,11 +459,17 @@ export class ChunkedPutManager {
     }
     const session = token ? this.byToken.get(token) : undefined;
     if (!session) {
+      this.opts.onLog?.("warn", "direct-put HTTP 404: upload session not found", {
+        transport: isLoopbackRemote(req.socket?.remoteAddress) ? "loopback-http" : "http-direct",
+      });
       res.writeHead(404, { ...cors, "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "upload session not found" }));
       return true;
     }
 
+    const httpTransport = isLoopbackRemote(req.socket?.remoteAddress) ? "loopback-http" : "http-direct";
+    session.transport = httpTransport;
+    const httpStartedAt = Date.now();
     const ws = createWriteStream(session.partPath, { flags: "w", mode: 0o600 });
     let written = 0;
     let aborted = false;
@@ -441,7 +479,13 @@ export class ChunkedPutManager {
         if (aborted) return;
         aborted = true;
         ws.destroy();
-        this.opts.onLog?.("warn", `direct-put HTTP ${status}: ${msg}`, { name: session.name, written, total: session.totalBytes });
+        this.opts.onLog?.("warn", `direct-put HTTP ${status}: ${msg}`, {
+          transport: httpTransport,
+          name: session.name,
+          bytes: written,
+          total: session.totalBytes,
+          ms: Date.now() - httpStartedAt,
+        });
         if (!res.headersSent) {
           res.writeHead(status, { ...cors, "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: msg }));
@@ -472,7 +516,13 @@ export class ChunkedPutManager {
         if (aborted) return;
         session.receivedBytes = written;
         session.lastAt = Date.now();
-        this.opts.onLog?.("info", `direct-put received ${written} bytes`, { name: session.name, total: session.totalBytes });
+        this.opts.onLog?.("info", `direct-put received ${written} bytes`, {
+          transport: httpTransport,
+          name: session.name,
+          bytes: written,
+          total: session.totalBytes,
+          ms: Date.now() - httpStartedAt,
+        });
         res.writeHead(200, { ...cors, "Content-Type": "application/json" });
         res.end(JSON.stringify({ receivedBytes: written }));
         resolve();
@@ -487,14 +537,40 @@ export class ChunkedPutManager {
     if (!session) throw new Error("上传会话不存在或已过期");
     this.sessions.delete(uploadId);
     this.byToken.delete(session.directToken);
+    const finishStartedAt = Date.now();
     try {
       const info = await stat(session.partPath).catch(() => null);
       if (!info || info.size === 0 || session.receivedBytes === 0) {
         throw new Error("未收到有效文件内容");
       }
+      let fallbackReason: string | undefined;
       if (session.source === "hc") {
-        const dest = await this.opts.putThroughHc(session.localId, session.partPath);
-        return { path: dest };
+        if (info.size <= HC_PUT_MAX_BYTES) {
+          try {
+            const dest = await this.opts.putThroughHc(session.localId, session.partPath);
+            this.opts.onLog?.("info", "chunkedPut.finish", {
+              transport: session.transport,
+              via: "hc",
+              name: session.name,
+              bytes: info.size,
+              ms: Date.now() - session.startedAt,
+              finishMs: Date.now() - finishStartedAt,
+            });
+            return { path: dest };
+          } catch (err) {
+            const reason = isHcPutSizeLimitError(err) ? "hc_put_size_limit" : "hc_put_error";
+            fallbackReason = reason;
+            this.opts.onLog?.("warn", `chunkedPut hc put fallback (${reason})`, {
+              transport: session.transport,
+              name: session.name,
+              bytes: info.size,
+              fallbackReason: reason,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        } else {
+          fallbackReason = "exceeds_hc_8mb_limit";
+        }
       }
       const root = this.opts.filesDir();
       await pruneOld(root, Date.now() - KEEP_MS);
@@ -509,12 +585,36 @@ export class ChunkedPutManager {
         try {
           const fh = await open(dest, "wx", 0o600);
           await fh.close();
-          await moveFileAcrossFs(session.partPath, dest);
+          try {
+            await moveFileAcrossFs(session.partPath, dest);
+          } catch (moveErr) {
+            await rm(dest, { force: true }).catch(() => {});
+            throw moveErr;
+          }
+          this.opts.onLog?.("info", "chunkedPut.finish", {
+            transport: session.transport,
+            via: "local-files-dir",
+            name: session.name,
+            bytes: info.size,
+            ms: Date.now() - session.startedAt,
+            finishMs: Date.now() - finishStartedAt,
+            ...(fallbackReason ? { fallbackReason } : {}),
+          });
           return { path: dest };
         } catch (e) {
           if ((e as NodeJS.ErrnoException).code !== "EEXIST" || n >= 999) throw e;
         }
       }
+    } catch (err) {
+      this.opts.onLog?.("warn", "chunkedPut.error", {
+        transport: session.transport,
+        name: session.name,
+        bytes: session.receivedBytes,
+        total: session.totalBytes,
+        ms: Date.now() - session.startedAt,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
     } finally {
       await rm(session.dir, { recursive: true, force: true }).catch(() => {});
     }

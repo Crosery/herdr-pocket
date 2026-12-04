@@ -10,11 +10,13 @@ import {
   Eraser,
   FileEdit,
   FileText,
+  Film,
   GitBranch,
   Globe,
   Image as ImageIcon,
   Info,
   ListChecks,
+  Maximize2,
   MessageSquareMore,
   PanelRightOpen,
   Paperclip,
@@ -27,20 +29,36 @@ import { isAttachedPathLine, isQuestionToolName, parseAskQuestionInput, type Sub
 import { copyToClipboard } from "../lib/bridge";
 import {
   extractImageTargets,
+  extractVideoTargets,
   isChatImageKnownMissing,
   markChatImageMissing,
   OPTIONAL_IMAGE_ATTR,
   parseMessageImageSegments,
+  parseMessageVideoSegments,
 } from "../lib/chatImages";
+import { formatDropBytes, kindBadge } from "../lib/dropPreview";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { native } from "../lib/native";
 import { RichMarkdown } from "../lib/markdown";
 import { looksLikeClickableFilePath } from "../lib/openFileTarget";
-import { prettyMaybeJson, toolInputFilePath, type ChatRow, type ToolCategory, type ToolStep } from "../lib/chatFold";
+import { buildPortalP2pUrl, fetchPortalFileP2p } from "../lib/portalClient";
+import {
+  extractInlineEditDiff,
+  extractTodoEntries,
+  prettyMaybeJson,
+  toolInputFilePath,
+  type ChatRow,
+  type ParsedTodoEntry,
+  type ToolCategory,
+  type ToolStep,
+} from "../lib/chatFold";
 import { rpcCall } from "../lib/relay";
+import { PocketLightbox, type LightboxItem } from "./PocketLightbox";
+import { PocketVideoPlayer } from "./PocketMediaPlayer";
 import { PocketCheckbox } from "./PocketUI";
 import { subLabel } from "./SubagentNav";
 import "../styles/chat-tools.css";
+import "../styles/chat-video.css";
 
 const STEP_WINDOW = 50;
 const IO_PREVIEW_LIMIT = 4000;
@@ -233,6 +251,274 @@ export function InlineImageStrip({
   );
 }
 
+const MAX_WEBRTC_INLINE_VIDEO_BYTES = 32 * 1024 * 1024;
+
+function formatVideoDuration(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return "";
+  const total = Math.round(sec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function resolveLocalVideoUrl(target: string, cwd?: string): string | null {
+  const viaNative = native.localFileStreamUrl(target, cwd);
+  if (viaNative) return viaNative;
+  const clean = target.trim().replace(/^file:\/\//i, "");
+  if (!clean) return null;
+  const params = new URLSearchParams({ path: clean });
+  if (cwd?.trim()) params.set("cwd", cwd.trim());
+  return `pocket-local://localhost/file?${params.toString()}`;
+}
+
+export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
+  target,
+  name: nameProp,
+  previewUrl,
+  sizeBytes,
+  agentKey,
+  deviceId,
+  cwd,
+  onOpenFile,
+}: {
+  target: string;
+  name?: string;
+  previewUrl?: string;
+  sizeBytes?: number;
+  agentKey?: string;
+  deviceId?: string;
+  cwd?: string;
+  onOpenFile?: (target: string) => void;
+}) {
+  const localId = useLocalHostDeviceId();
+  const isLocal = Boolean(deviceId && localId && deviceId === localId);
+  const localUrl = useMemo(
+    () => (previewUrl ? previewUrl : isLocal ? resolveLocalVideoUrl(target, cwd) : null),
+    [cwd, isLocal, previewUrl, target],
+  );
+  const [remoteUrl, setRemoteUrl] = useState<string | null>(null);
+  const [remoteBlobUrl, setRemoteBlobUrl] = useState<string | null>(null);
+  const [ticketSize, setTicketSize] = useState<number | undefined>(sizeBytes);
+  const [durationSec, setDurationSec] = useState<number | null>(null);
+  const [status, setStatus] = useState<"idle" | "loading" | "ready" | "gone">(() =>
+    localUrl ? "ready" : "idle",
+  );
+  const [visible, setVisible] = useState(Boolean(localUrl));
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    setRemoteUrl(null);
+    setRemoteBlobUrl(null);
+    setTicketSize(sizeBytes);
+    setDurationSec(null);
+    setStatus(localUrl ? "ready" : "idle");
+    setVisible(Boolean(localUrl));
+  }, [cwd, localUrl, sizeBytes, target]);
+
+  useEffect(() => {
+    if (localUrl || visible || !cardRef.current || typeof IntersectionObserver === "undefined") return;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisible(true);
+          obs.disconnect();
+        }
+      },
+      { rootMargin: "160px" },
+    );
+    obs.observe(cardRef.current);
+    return () => obs.disconnect();
+  }, [localUrl, visible]);
+
+  useEffect(() => {
+    if (localUrl || !visible || !deviceId || !agentKey) return;
+    let dead = false;
+    setStatus("loading");
+    void rpcCall(deviceId, "portal.fileTicket", { agent: agentKey, path: target }, 20_000)
+      .then(async (ticket) => {
+        if (dead) return;
+        if (ticket.size > 0) setTicketSize(ticket.size);
+        const directHttp = buildPortalP2pUrl(deviceId, ticket);
+        if (directHttp) {
+          setRemoteUrl(directHttp);
+          setStatus("ready");
+          return;
+        }
+        if (ticket.size <= MAX_WEBRTC_INLINE_VIDEO_BYTES) {
+          const got = await fetchPortalFileP2p(deviceId, ticket);
+          if (dead) return;
+          if (got?.blob) {
+            const url = URL.createObjectURL(got.blob);
+            setRemoteBlobUrl(url);
+            setStatus("ready");
+            return;
+          }
+        }
+        setStatus("gone");
+      })
+      .catch(() => {
+        if (!dead) setStatus("gone");
+      });
+    return () => {
+      dead = true;
+    };
+  }, [agentKey, deviceId, localUrl, target, visible]);
+
+  useEffect(() => {
+    return () => {
+      if (remoteBlobUrl) URL.revokeObjectURL(remoteBlobUrl);
+    };
+  }, [remoteBlobUrl]);
+
+  const src = localUrl ?? remoteUrl ?? remoteBlobUrl;
+  const displayName = nameProp || target.split(/[\\/]/).filter(Boolean).pop() || target;
+  const extBadge = kindBadge(displayName) || "VIDEO";
+  const effectiveSize = ticketSize ?? sizeBytes ?? 0;
+  const sizeLabel = formatDropBytes(effectiveSize);
+  const durLabel = durationSec !== null ? formatVideoDuration(durationSec) : "";
+  const metaBadge = [extBadge, durLabel, sizeLabel].filter(Boolean).join(" · ");
+
+  const lightboxItems = useMemo<LightboxItem[]>(
+    () =>
+      src
+        ? [
+            {
+              id: `chat-vid:${target}`,
+              name: displayName,
+              sizeLabel: [durLabel, sizeLabel].filter(Boolean).join(" · ") || undefined,
+              icon: <Film size={14} />,
+              content: (
+                <div className="chat-video-lightbox-stage">
+                  <PocketVideoPlayer src={src} title={displayName} autoPlay />
+                </div>
+              ),
+            },
+          ]
+        : [],
+    [displayName, durLabel, sizeLabel, src, target],
+  );
+
+  if (status === "gone" || (!localUrl && !agentKey)) {
+    return onOpenFile ? (
+      <button
+        type="button"
+        className="chat-video-fallback"
+        title={`打开视频 ${target}`}
+        onClick={() => onOpenFile(target)}
+      >
+        <span className="chat-video-icon" aria-hidden="true">
+          <Film size={14} />
+        </span>
+        <span className="chat-video-name truncate">{displayName}</span>
+        {metaBadge ? <span className="chat-video-badge num">{metaBadge}</span> : null}
+      </button>
+    ) : (
+      <span className="chat-video-fallback" title={target}>
+        <span className="chat-video-icon" aria-hidden="true">
+          <Film size={14} />
+        </span>
+        <span className="chat-video-name truncate">{displayName}</span>
+        {metaBadge ? <span className="chat-video-badge num">{metaBadge}</span> : null}
+      </span>
+    );
+  }
+
+  return (
+    <div ref={cardRef} className="chat-video-card" data-video-target={target}>
+      <div className="chat-video-stage">
+        {src ? (
+          <video
+            ref={videoRef}
+            className="chat-video-el"
+            src={src}
+            controls
+            playsInline
+            preload="metadata"
+            aria-label={displayName}
+            onLoadedMetadata={(e) => {
+              const dur = e.currentTarget.duration;
+              if (Number.isFinite(dur) && dur > 0) setDurationSec(dur);
+            }}
+            onError={() => setStatus("gone")}
+          />
+        ) : (
+          <div className="chat-video-loading">
+            <Film size={18} />
+            <span className="truncate">正在准备视频预览…</span>
+          </div>
+        )}
+      </div>
+      <div className="chat-video-bar">
+        <span className="chat-video-icon" aria-hidden="true">
+          <Film size={13} />
+        </span>
+        <span className="chat-video-name truncate" title={target}>
+          {displayName}
+        </span>
+        {metaBadge ? <span className="chat-video-badge num">{metaBadge}</span> : null}
+        {src ? (
+          <button
+            type="button"
+            className="chat-video-expand"
+            aria-label={`放大播放 ${displayName}`}
+            title="全屏预览"
+            onClick={() => {
+              videoRef.current?.pause();
+              setLightboxOpen(true);
+            }}
+          >
+            <Maximize2 size={13} />
+          </button>
+        ) : null}
+      </div>
+      {lightboxOpen && lightboxItems.length > 0 ? (
+        <PocketLightbox
+          items={lightboxItems}
+          index={0}
+          onIndexChange={() => {}}
+          onClose={() => setLightboxOpen(false)}
+        />
+      ) : null}
+    </div>
+  );
+});
+
+export function InlineVideoStrip({
+  targets,
+  agentKey,
+  deviceId,
+  cwd,
+  onOpenFile,
+  inline = false,
+}: {
+  targets: string[];
+  agentKey?: string;
+  deviceId?: string;
+  cwd?: string;
+  onOpenFile?: (target: string) => void;
+  inline?: boolean;
+}) {
+  if (targets.length === 0) return null;
+  return (
+    <div className={`chat-video-strip${inline ? " is-inline" : ""}`}>
+      {targets.map((target, idx) => (
+        <ChatInlineVideoCard
+          key={`${target}-${idx}`}
+          target={target}
+          agentKey={agentKey}
+          deviceId={deviceId}
+          cwd={cwd}
+          onOpenFile={onOpenFile}
+        />
+      ))}
+    </div>
+  );
+}
+
 function friendlyStepLabel(name: string): string {
   const n = name.trim().toLowerCase();
   if (/^(bash|shell|exec|run_command|command|command_status|send_command_input|terminal)$/.test(n)) return "执行命令";
@@ -384,77 +670,6 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
 });
 
 /** Single paired tool call + result row; lazily parses & mounts JSON/output only when clicked open. */
-interface EditDiffLine {
-  kind: "del" | "add";
-  text: string;
-}
-
-function extractInlineEditDiff(step: ToolStep): EditDiffLine[] {
-  const n = step.name.trim().toLowerCase();
-  if (!/^(edit|edit_file|multiedit|replace_file_content|multi_replace_file_content)$/.test(n)) return [];
-  const inp = step.input as Record<string, unknown> | undefined;
-  if (!inp || typeof inp !== "object") return [];
-  const out: EditDiffLine[] = [];
-  const pushPair = (oldStr: unknown, newStr: unknown) => {
-    if (typeof oldStr === "string" && oldStr) {
-      for (const line of oldStr.split("\n").slice(0, 6)) {
-        out.push({ kind: "del", text: line });
-      }
-    }
-    if (typeof newStr === "string" && newStr) {
-      for (const line of newStr.split("\n").slice(0, 6)) {
-        out.push({ kind: "add", text: line });
-      }
-    }
-  };
-  if (typeof inp.old_string === "string" || typeof inp.new_string === "string") {
-    pushPair(inp.old_string, inp.new_string);
-  } else if (typeof inp.TargetContent === "string" || typeof inp.ReplacementContent === "string") {
-    pushPair(inp.TargetContent, inp.ReplacementContent);
-  } else if (Array.isArray(inp.edits)) {
-    for (const chunk of inp.edits.slice(0, 2)) {
-      if (chunk && typeof chunk === "object") {
-        const rec = chunk as Record<string, unknown>;
-        pushPair(rec.old_string, rec.new_string);
-      }
-    }
-  } else if (Array.isArray(inp.ReplacementChunks)) {
-    for (const chunk of inp.ReplacementChunks.slice(0, 2)) {
-      if (chunk && typeof chunk === "object") {
-        const rec = chunk as Record<string, unknown>;
-        pushPair(rec.TargetContent, rec.ReplacementContent);
-      }
-    }
-  }
-  return out.slice(0, 10);
-}
-
-interface ParsedTodoEntry {
-  text: string;
-  done: boolean;
-  active: boolean;
-}
-
-function extractTodoEntries(input: unknown): ParsedTodoEntry[] {
-  if (!input || typeof input !== "object") return [];
-  const todos = (input as { todos?: unknown }).todos;
-  if (!Array.isArray(todos)) return [];
-  const out: ParsedTodoEntry[] = [];
-  for (const raw of todos) {
-    if (!raw || typeof raw !== "object") continue;
-    const rec = raw as Record<string, unknown>;
-    const text = String(rec.content ?? rec.subject ?? rec.task ?? rec.title ?? "").trim();
-    if (!text) continue;
-    const status = String(rec.status ?? "").toLowerCase();
-    out.push({
-      text,
-      done: status === "completed" || status === "done" || rec.completed === true,
-      active: status === "in_progress" || status === "active",
-    });
-  }
-  return out;
-}
-
 const TodoChecklistCard = memo(function TodoChecklistCard({ items }: { items: ParsedTodoEntry[] }) {
   if (!items.length) return null;
   const doneCount = items.filter((i) => i.done).length;
@@ -857,18 +1072,31 @@ const UserRowItem = memo(function UserRowItem({
     () => parseMessageImageSegments(row.text, { respectCodeFences: true, splitInlinePaths: true }),
     [row.text],
   );
+  const inlineVideoTargets = useMemo(() => {
+    if (!row.text) return [];
+    return parseMessageVideoSegments(row.text, { respectCodeFences: true, splitInlinePaths: true }).targets;
+  }, [row.text]);
   const trailingImageTargets = useMemo(() => {
     if (!row.attachedLines.length) return [];
     const inlineSet = new Set(parsedInline.targets.map((t) => t.trim()));
     return extractImageTargets(row.attachedLines).filter((t) => !inlineSet.has(t.trim()));
   }, [parsedInline.targets, row.attachedLines]);
+  const trailingVideoTargets = useMemo(() => {
+    if (!row.attachedLines.length) return [];
+    const inlineSet = new Set(inlineVideoTargets.map((t) => t.trim()));
+    return extractVideoTargets(row.attachedLines).filter((t) => !inlineSet.has(t.trim()));
+  }, [inlineVideoTargets, row.attachedLines]);
   const allImageTargets = useMemo(
     () => [...parsedInline.targets, ...trailingImageTargets],
     [parsedInline.targets, trailingImageTargets],
   );
+  const allVideoTargets = useMemo(
+    () => [...inlineVideoTargets, ...trailingVideoTargets],
+    [inlineVideoTargets, trailingVideoTargets],
+  );
   const attachTargets = useMemo(() => {
     if (!row.attachedLines.length) return [];
-    const imageSet = new Set(allImageTargets.map((t) => t.trim()));
+    const mediaSet = new Set([...allImageTargets, ...allVideoTargets].map((t) => t.trim()));
     return row.attachedLines
       .map((line) => {
         const target = extractTargetFromLine(line);
@@ -876,11 +1104,40 @@ const UserRowItem = memo(function UserRowItem({
         return { raw: line, target, label };
       })
       .filter((att) => {
-        if (att.target && imageSet.has(att.target.trim())) return false;
+        if (att.target && mediaSet.has(att.target.trim())) return false;
         if (allImageTargets.length > 0 && /^\[(?:Image|图片)\s*#?\d*\]$/i.test(att.raw.trim())) return false;
+        if (allVideoTargets.length > 0 && /^\[(?:Video|视频)\s*#?\d*\]$/i.test(att.raw.trim())) return false;
         return true;
       });
-  }, [allImageTargets, row.attachedLines]);
+  }, [allImageTargets, allVideoTargets, row.attachedLines]);
+
+  const renderTextWithInlineVideos = (textChunk: string, keyPrefix: string) => {
+    const vidParsed = parseMessageVideoSegments(textChunk, { respectCodeFences: true, splitInlinePaths: true });
+    if (!vidParsed.hasInlineVideos) {
+      return (
+        <div key={keyPrefix} className="user-msg-text">
+          {textChunk}
+        </div>
+      );
+    }
+    return vidParsed.segments.map((vseg, vIdx) =>
+      vseg.kind === "text" ? (
+        <div key={`${keyPrefix}-t-${vIdx}`} className="user-msg-text">
+          {vseg.text}
+        </div>
+      ) : (
+        <InlineVideoStrip
+          key={`${keyPrefix}-v-${vIdx}`}
+          inline
+          targets={vseg.targets}
+          agentKey={agentKey}
+          deviceId={deviceId}
+          cwd={cwd}
+          onOpenFile={onOpenFile}
+        />
+      ),
+    );
+  };
 
   return (
     <div className="bubble-row user">
@@ -890,9 +1147,7 @@ const UserRowItem = memo(function UserRowItem({
             {parsedInline.hasInlineImages ? (
               parsedInline.segments.map((seg, idx) =>
                 seg.kind === "text" ? (
-                  <div key={`t-${idx}`} className="user-msg-text">
-                    {seg.text}
-                  </div>
+                  renderTextWithInlineVideos(seg.text, `t-${idx}`)
                 ) : (
                   <InlineImageStrip
                     key={`img-${idx}`}
@@ -906,6 +1161,8 @@ const UserRowItem = memo(function UserRowItem({
                   />
                 ),
               )
+            ) : inlineVideoTargets.length > 0 ? (
+              renderTextWithInlineVideos(row.text, "u")
             ) : (
               row.text
             )}
@@ -923,6 +1180,13 @@ const UserRowItem = memo(function UserRowItem({
       ) : null}
       <InlineImageStrip
         targets={trailingImageTargets}
+        agentKey={agentKey}
+        deviceId={deviceId}
+        cwd={cwd}
+        onOpenFile={onOpenFile}
+      />
+      <InlineVideoStrip
+        targets={trailingVideoTargets}
         agentKey={agentKey}
         deviceId={deviceId}
         cwd={cwd}
@@ -957,7 +1221,7 @@ const UserRowItem = memo(function UserRowItem({
             <span>已附带 {attachTargets.length} 个文件</span>
           </div>
         )
-      ) : row.attachedCount > 0 && allImageTargets.length === 0 ? (
+      ) : row.attachedCount > 0 && allImageTargets.length === 0 && allVideoTargets.length === 0 ? (
         <div className="chat-attach-note row" style={{ gap: 5 }} title={row.attachedLines.join("\n")}>
           <Paperclip size={12} />
           <span>已附带 {row.attachedCount} 个文件/图片</span>
@@ -995,6 +1259,7 @@ const AssistantRowItem = memo(function AssistantRowItem({
     () => parseMessageImageSegments(row.text, { respectCodeFences: true }),
     [row.text],
   );
+  const assistantVideoTargets = useMemo(() => extractVideoTargets(row.text), [row.text]);
   const shortModel = row.model ? shortModelLabel(row.model) : undefined;
   return (
     <div className="bubble-row assistant t3-assistant-row">
@@ -1020,6 +1285,13 @@ const AssistantRowItem = memo(function AssistantRowItem({
           <RichMarkdown text={row.text} onOpenFile={onOpenFile} />
         )}
       </div>
+      <InlineVideoStrip
+        targets={assistantVideoTargets}
+        agentKey={agentKey}
+        deviceId={deviceId}
+        cwd={cwd}
+        onOpenFile={onOpenFile}
+      />
       {row.ts > 0 || shortModel || row.text ? (
         <div className="bubble-time-meta t3-hover-meta assistant" title={fullTimeTitle(row.ts, row.pos)}>
           {row.ts > 0 ? <span>{clockStr(row.ts)}</span> : null}

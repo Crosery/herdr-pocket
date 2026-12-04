@@ -296,7 +296,7 @@ export function BrowserParityToolbar({
             {engineLabel ? (
               <span
                 className={engineClass}
-                title={engineTitle ?? "本机原生 WKWebView 渲染（60fps 零回传 · 保留已登录态）"}
+                title={engineTitle ?? "本机原生 WKWebView 渲染（原生高刷零回传 · 保留已登录态）"}
               >
                 {engineLabel}
               </span>

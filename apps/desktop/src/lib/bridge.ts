@@ -1561,6 +1561,17 @@ export function browserOpenDevtools(id: string): Promise<void> {
   return isTauri() ? call<void>("browser_open_devtools", { id }) : Promise.resolve();
 }
 
+/** Queries the real refresh rate (Hz) of the display hosting the desktop window (e.g. 60, 75, 120). */
+export async function browserDisplayRefreshRate(): Promise<number> {
+  if (!isTauri()) return 60;
+  try {
+    const hz = await call<number>("browser_display_refresh_rate");
+    return typeof hz === "number" && Number.isFinite(hz) && hz >= 30 && hz <= 240 ? Math.round(hz) : 60;
+  } catch {
+    return 60;
+  }
+}
+
 /** Subscribes to isolated guest push events (`grab-hover`, `grab-pick`, `grab-cancel`, `pin-click`). */
 export function onBrowserGuestEvent(cb: (ev: BrowserGuestEvent) => void): () => void {
   return listenTauri<BrowserGuestEvent>("browser://guest-event", cb);
@@ -1656,6 +1667,10 @@ export interface CefRuntimeInstallStatus {
   requiredEngineVersion?: string;
   /** The downloaded engine is older than this build needs; downloading again updates it. */
   needsUpdate?: boolean;
+  /** True only when the CEF engine binary was built with proprietary H.264/HEVC/AAC codecs. */
+  proprietaryCodecs?: boolean;
+  /** Maximum offscreen frame rate supported by the CEF engine (e.g. 120). */
+  maxFrameRate?: number;
 }
 
 export interface CefProgressEvent {
@@ -1751,6 +1766,7 @@ export interface CefCreateTabRequest {
   width?: number;
   height?: number;
   dpr?: number;
+  frameRate?: number;
   windowed?: boolean;
   ephemeral?: boolean;
 }
@@ -2122,6 +2138,9 @@ export interface CookieAutoSyncResponse {
   imported?: number;
   domains?: number;
   skipped?: number;
+  unchanged?: number;
+  durationMs?: number;
+  chunks?: number;
   reason?: string;
 }
 

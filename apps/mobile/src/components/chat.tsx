@@ -17,6 +17,7 @@ import {
 import { call, subscribe } from "../lib/relay";
 import { planStreamRetry } from "../lib/streamRetry";
 import { splitPictures } from "../lib/attach";
+import { classifyMobileAttachmentLines } from "../lib/videoAttachments";
 import { followSends, forget, forgetAllForAgent, useCapturedCommands } from "../lib/outbox";
 import { clearMobileQueueForAgent, recordMobileSessionEvents } from "../lib/chatQueue";
 import {
@@ -215,8 +216,11 @@ const FoldChip = memo(function FoldChip({ label, icon, body, align = "center", a
 const UserBubble = memo(function UserBubble({ text, injected, ts, send, agentKey, pictures, badge }: { text: string; injected?: string; ts?: number; send?: PendingSend; agentKey?: string; pictures?: string[]; badge?: string }) {
   const p = usePalette();
   const scale = useSettings((s) => s.textScale);
-  // Picture paths sent with a message (and Claude Code's [Image #n] marks) fold into a chip.
+  const subs = useContext(SubCtx);
+  // Picture/video paths sent with a message (and Claude Code's [Image #n] marks) fold cleanly.
   const shown = useMemo(() => splitPictures(text), [text]);
+  const classified = useMemo(() => classifyMobileAttachmentLines(shown.lines), [shown.lines]);
+  const nonVideoLines = useMemo(() => [...classified.images, ...classified.others], [classified.images, classified.others]);
   return (
     <View style={{ alignItems: "flex-end", paddingLeft: 48, gap: space.xs }}>
       {shown.text ? (
@@ -226,26 +230,93 @@ const UserBubble = memo(function UserBubble({ text, injected, ts, send, agentKey
           </Text>
         </View>
       ) : null}
+      {classified.videos.length > 0 ? (
+        <View style={{ alignItems: "flex-end", gap: space.xs, maxWidth: "100%" }}>
+          {classified.videos.map((v) => (
+            <Pressable
+              key={v.path}
+              accessibilityRole="button"
+              accessibilityLabel={`预览视频 ${v.name}`}
+              onPress={() => {
+                const cut = Math.max(v.path.lastIndexOf("/"), v.path.lastIndexOf("\\"));
+                const parsed = parseClickableFileTarget(v.path) ?? {
+                  raw: v.raw,
+                  path: v.path,
+                  displayName: v.name,
+                  dirPath: cut > 0 ? v.path.slice(0, cut) : cut === 0 ? "/" : "",
+                  isAbsolute: v.path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(v.path),
+                };
+                subs?.onOpenFile?.(parsed);
+              }}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: space.sm,
+                maxWidth: "100%",
+                paddingVertical: space.sm,
+                paddingHorizontal: space.md,
+                borderRadius: radius.card,
+                backgroundColor: pressed ? p.surface3 : p.surface2,
+                borderWidth: 1,
+                borderColor: p.divider,
+              })}
+            >
+              <View
+                style={{
+                  width: 38,
+                  height: 38,
+                  borderRadius: radius.sm,
+                  backgroundColor: p.accentContainer,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <MaterialCommunityIcons name="play-circle-outline" size={22} color={p.accentText} />
+              </View>
+              <View style={{ flexShrink: 1, minWidth: 0, gap: 2 }}>
+                <Text numberOfLines={1} style={{ color: p.ink, fontFamily: fonts.bodySemi, fontSize: 13.5 }}>
+                  {v.name}
+                </Text>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <MaterialCommunityIcons name="video-outline" size={12} color={p.accentText} />
+                  <Text style={{ color: p.accentText, fontFamily: fonts.monoBold, fontSize: 11 }}>
+                    {v.ext}
+                  </Text>
+                  <Text style={{ color: p.muted, fontSize: 11 }}>点按预览视频</Text>
+                </View>
+              </View>
+            </Pressable>
+          ))}
+        </View>
+      ) : null}
       {pictures?.length ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: space.xs }}>
           {pictures.map((uri, i) => (
             <Image key={i} source={{ uri }} accessibilityLabel={`发送的第 ${i + 1} 张图片`} style={{ width: 64, height: 64, borderRadius: radius.sm, backgroundColor: p.surface2 }} />
           ))}
         </View>
-      ) : shown.count ? (() => {
-        const allImg = shown.lines.length > 0 && shown.lines.every((l) => /\.(?:jpe?g|png|webp|gif)$/i.test(l) || /^\[(?:Image|image)/i.test(l.trim()));
-        const singleName = shown.lines.length === 1 ? (shown.lines[0]!.split(/[\\/]/).filter(Boolean).pop() || "") : "";
-        const label = allImg ? `图片 ×${shown.count}` : shown.count === 1 && singleName ? singleName : `附件 ×${shown.count}`;
+      ) : nonVideoLines.length > 0 ? (() => {
+        const allImg = classified.images.length > 0 && classified.others.length === 0;
+        const singleName = nonVideoLines.length === 1 ? (nonVideoLines[0]!.split(/[\\/]/).filter(Boolean).pop() || "") : "";
+        const label = allImg ? `图片 ×${nonVideoLines.length}` : nonVideoLines.length === 1 && singleName ? singleName : `附件 ×${nonVideoLines.length}`;
         return (
           <FoldChip
             label={label}
             icon={allImg ? "image-outline" : "paperclip"}
-            body={shown.lines.join("\n")}
+            body={nonVideoLines.join("\n")}
             align="flex-end"
-            a11y={allImg ? `这条消息带了 ${shown.count} 张图片` : `这条消息带了 ${shown.count} 个附件`}
+            a11y={allImg ? `这条消息带了 ${nonVideoLines.length} 张图片` : `这条消息带了 ${nonVideoLines.length} 个附件`}
           />
         );
-      })() : null}
+      })() : shown.count > 0 && classified.videos.length === 0 ? (
+        <FoldChip
+          label={`附件 ×${shown.count}`}
+          icon="paperclip"
+          body={shown.lines.join("\n")}
+          align="flex-end"
+          a11y={`这条消息带了 ${shown.count} 个附件`}
+        />
+      ) : null}
       {injected ? <FoldChip label="附加内容" icon="paperclip" body={injected} align="flex-end" a11y="这条消息的附加内容" /> : null}
       {send && agentKey ? (
         <SendMark send={send} agentKey={agentKey} time={clock(send.ts)} />
@@ -1332,9 +1403,18 @@ function SessionChatView({
         const nextEvents = Array.isArray(event.events) ? mergeEvents([], event.events as ConvEvent[]) : [];
         const isClear = event.reason === "clear";
         const bTs = typeof event.boundaryTs === "number" && event.boundaryTs > 0 ? event.boundaryTs : (event.at || Date.now());
+        const nextReplaceCursor = isClear
+          ? null
+          : event.more === true
+            ? (typeof event.nextBefore === "string" && event.nextBefore.trim()
+                ? event.nextBefore.trim()
+                : nextEvents[0]?.pos ?? null)
+            : event.more === false
+              ? null
+              : nextEvents[0]?.pos ?? undefined;
         setLiveEvents(nextEvents);
         setOlder([]);
-        setOlderCursor(undefined);
+        setOlderCursor(nextReplaceCursor);
         setSessionEnded(false);
         if (isClear) {
           lastClearedAtRef.current = bTs;

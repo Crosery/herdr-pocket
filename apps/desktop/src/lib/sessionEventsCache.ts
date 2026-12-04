@@ -70,11 +70,47 @@ function cacheKey(agentKey: string, sessionKey: string | null | undefined): stri
   return `${ak}\u0000${sk}`;
 }
 
-function clampEvents(events: readonly ConvEvent[]): ConvEvent[] {
-  if (events.length <= MAX_CACHED_EVENTS_PER_SESSION) {
+function eventPosKey(ev: ConvEvent | undefined): string {
+  return typeof ev?.pos === "string" ? ev.pos.trim() : "";
+}
+
+/**
+ * Slices the tail of `events` to at most `maxCount` items (unless a single shared-`pos` Uniflo step
+ * fills the entire suffix) WITHOUT cutting inside a multi-event step sharing the same `pos`.
+ *
+ * Uniflo `/events?before=<pos>` uses strict `<`, so cutting mid-step and setting
+ * `olderCursor = clamped[0].pos` permanently loses trimmed siblings sharing that `pos`.
+ */
+export function sliceTailAtPosBoundary(events: readonly ConvEvent[], maxCount: number): ConvEvent[] {
+  const limit = Math.max(1, Math.floor(maxCount));
+  if (events.length <= limit) {
     return events.slice();
   }
-  return events.slice(events.length - MAX_CACHED_EVENTS_PER_SESSION);
+  let start = events.length - limit;
+  const boundaryPos = eventPosKey(events[start]);
+  if (boundaryPos && eventPosKey(events[start - 1]) === boundaryPos) {
+    // Prefer advancing past the partial shared-`pos` step so all its siblings stay on the
+    // dropped side and remain strictly `< newFirst.pos` when scrolling up.
+    let forward = start;
+    while (forward < events.length && eventPosKey(events[forward]) === boundaryPos) {
+      forward += 1;
+    }
+    if (forward < events.length) {
+      start = forward;
+    } else {
+      // Entire suffix shares one `pos` — step backward to include the full step without loss.
+      let backward = start;
+      while (backward > 0 && eventPosKey(events[backward - 1]) === boundaryPos) {
+        backward -= 1;
+      }
+      start = backward;
+    }
+  }
+  return events.slice(start);
+}
+
+function clampEvents(events: readonly ConvEvent[]): ConvEvent[] {
+  return sliceTailAtPosBoundary(events, MAX_CACHED_EVENTS_PER_SESSION);
 }
 
 function enforceCap(limit: number): void {
@@ -111,11 +147,21 @@ export function setCachedSessionEvents(
   const key = cacheKey(agentKey, sessionKey);
   if (!key) return;
   const prev = cache.get(key);
+  const clamped = clampEvents(events);
+  let resolvedCursor: string | null = olderCursor !== undefined ? olderCursor : (prev?.olderCursor ?? null);
+  if (events.length > clamped.length) {
+    // When tail-clamping drops the oldest events, advance olderCursor to the oldest retained
+    // event's `pos` so SWR hydration never loses the trimmed prefix or stays stuck at `null`.
+    const firstPos = typeof clamped[0]?.pos === "string" ? clamped[0].pos.trim() : "";
+    if (firstPos) {
+      resolvedCursor = firstPos;
+    }
+  }
   const entry: CachedSessionEntry = {
     agentKey: agentKey.trim(),
     sessionKey: (sessionKey ?? "").trim(),
-    events: clampEvents(events),
-    olderCursor: olderCursor !== undefined ? olderCursor : (prev?.olderCursor ?? null),
+    events: clamped,
+    olderCursor: resolvedCursor,
     updatedAt: now,
   };
   cache.delete(key);

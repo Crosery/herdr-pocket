@@ -6,12 +6,12 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tauri::Manager;
 
-mod browser;
+pub mod browser;
 pub mod browser_ai;
-mod cef_host;
+pub mod cef_host;
 mod commands;
 mod config;
-mod cookies;
+pub mod cookies;
 mod diagnostics;
 mod drag_paths;
 mod fonts;
@@ -809,6 +809,7 @@ pub fn run() {
             browser::browser_find,
             browser::browser_set_color_scheme,
             browser::browser_open_devtools,
+            browser::browser_display_refresh_rate,
             browser_ai::browser_ai_state,
             browser_ai::browser_sync_spaces,
             browser_ai::browser_ai_control,
@@ -866,6 +867,8 @@ pub fn run() {
             fonts::terminal_font_bytes,
             commands::pick_folder,
             commands::pick_file,
+            commands::pick_files,
+            commands::stage_local_attachment,
             commands::local_read_file,
             commands::register_local_preview_token,
             commands::register_mem_html_preview,
@@ -905,6 +908,9 @@ pub fn run() {
     });
 }
 
+pub use commands::stage_local_attachment_to_dir;
+pub use drag_paths::DraggedOsItem;
+
 pub const MAX_LOCAL_RANGE_CHUNK: u64 = 2 * 1024 * 1024;
 
 pub fn parse_byte_range_clamped(header: &str, total: u64) -> Option<Result<(u64, u64), ()>> {
@@ -912,7 +918,11 @@ pub fn parse_byte_range_clamped(header: &str, total: u64) -> Option<Result<(u64,
 }
 
 fn parse_byte_range(header: &str, total: u64) -> Option<Result<(u64, u64), ()>> {
-    let spec = header.trim().strip_prefix("bytes=")?;
+    let (unit, spec) = header.trim().split_once('=')?;
+    if !unit.trim().eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let spec = spec.trim();
     if spec.contains(',') || total == 0 {
         return Some(Err(()));
     }
@@ -1103,22 +1113,6 @@ pub fn serve_pocket_local_for_method(
             .body(Vec::new())
             .unwrap();
     }
-    if total == 0 {
-        return tauri::http::Response::builder()
-            .status(200)
-            .header("content-type", mime)
-            .header("accept-ranges", "bytes")
-            .header("content-length", "0")
-            .header("cache-control", "private, max-age=60")
-            .header("access-control-allow-origin", "*")
-            .header(
-                "access-control-expose-headers",
-                "content-length, content-range, accept-ranges, content-type",
-            )
-            .body(Vec::new())
-            .unwrap();
-    }
-
     if let Some(rh) = range_hdr {
         if let Some(range_res) = parse_byte_range(rh, total) {
             match range_res {
@@ -1162,30 +1156,37 @@ pub fn serve_pocket_local_for_method(
         }
     }
 
-    if total > 8 * 1024 * 1024 {
-        let file = match fs::File::open(&resolved.canon) {
-            Ok(f) => f,
-            Err(_) => return empty_err(404),
-        };
-        let end = (MAX_LOCAL_RANGE_CHUNK - 1).min(total - 1);
-        let want = end + 1;
-        let mut buf = Vec::with_capacity(want as usize);
-        if file.take(want).read_to_end(&mut buf).is_err() {
-            return empty_err(500);
-        }
+    if total == 0 {
         return tauri::http::Response::builder()
-            .status(206)
+            .status(200)
             .header("content-type", mime)
             .header("accept-ranges", "bytes")
-            .header("content-range", format!("bytes 0-{end}/{total}"))
-            .header("content-length", buf.len().to_string())
+            .header("content-length", "0")
             .header("cache-control", "private, max-age=60")
             .header("access-control-allow-origin", "*")
             .header(
                 "access-control-expose-headers",
                 "content-length, content-range, accept-ranges, content-type",
             )
-            .body(buf)
+            .body(Vec::new())
+            .unwrap();
+    }
+
+    // Cap unranged full-file reads so multi-GB local files without a `Range:` header
+    // cannot OOM the desktop process, while PDF/Office documents up to 128 MB still
+    // load intact as `200 OK` (larger files must use `Range:` / `206 Partial Content`).
+    const MAX_UNRANGED_LOCAL_GET_BYTES: u64 = 128 * 1024 * 1024;
+    if total > MAX_UNRANGED_LOCAL_GET_BYTES {
+        return tauri::http::Response::builder()
+            .status(413)
+            .header("accept-ranges", "bytes")
+            .header("content-length", "0")
+            .header("access-control-allow-origin", "*")
+            .header(
+                "access-control-expose-headers",
+                "content-length, content-range, accept-ranges, content-type",
+            )
+            .body(Vec::new())
             .unwrap();
     }
 

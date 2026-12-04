@@ -105,6 +105,8 @@ pub struct EngineHealth {
     pub cdp_port: u16,
     pub cdp_ws_url: String,
     pub gpu_accelerated: bool,
+    pub proprietary_codecs: bool,
+    pub max_frame_rate: u32,
     pub transport: &'static str,
     pub profile_dir: String,
     pub tab_count: usize,
@@ -122,6 +124,7 @@ pub struct CreateTabRequest {
     pub dpr: Option<f32>,
     pub windowed: Option<bool>,
     pub ephemeral: Option<bool>,
+    pub frame_rate: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -531,6 +534,8 @@ impl EngineState {
             cdp_port: self.config.cdp_port,
             cdp_ws_url: ws,
             gpu_accelerated: cfg!(feature = "accelerated_osr"),
+            proprietary_codecs: cfg!(feature = "proprietary_codecs"),
+            max_frame_rate: 120,
             transport: "shm-bgra",
             profile_dir: self.config.profile_dir.to_string_lossy().into_owned(),
             tab_count: tabs.len(),
@@ -677,6 +682,7 @@ pub fn create_tab(req: CreateTabRequest) -> Result<TabSummary, String> {
     );
     let windowed = req.windowed.unwrap_or(false);
     let ephemeral = req.ephemeral.unwrap_or(false);
+    let target_fps = req.frame_rate.unwrap_or(120).clamp(30, 120) as i32;
 
     // Atomic check-and-insert under a single lock so concurrent create calls never race.
     let tab = {
@@ -709,7 +715,7 @@ pub fn create_tab(req: CreateTabRequest) -> Result<TabSummary, String> {
     let create_res = call_on_ui(move || {
         let mut client = TabClient::new(tab_for_ui.clone());
         let mut browser_settings = BrowserSettings::default();
-        browser_settings.windowless_frame_rate = 60;
+        browser_settings.windowless_frame_rate = target_fps;
 
         let mut req_ctx = if ephemeral {
             get_or_create_ephemeral_context(&space_for_ui)
@@ -1349,6 +1355,7 @@ pub fn popout_tab(tab_id: &str) -> Result<TabSummary, String> {
         dpr: None,
         windowed: Some(true),
         ephemeral: Some(ephemeral),
+        frame_rate: None,
     })
 }
 
