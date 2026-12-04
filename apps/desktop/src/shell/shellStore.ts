@@ -574,24 +574,59 @@ function normalizePersistedTab(t: ShellTab): ShellTab {
   };
 }
 
+function isValidPersistedTab(rawTab: unknown): rawTab is ShellTab {
+  if (!rawTab || typeof rawTab !== "object" || Array.isArray(rawTab)) return false;
+  const t = rawTab as Record<string, unknown>;
+  if (typeof t.id !== "string" || !t.id) return false;
+  switch (t.kind) {
+    case "agent":
+      return typeof t.agentKey === "string" && t.agentKey.length > 0;
+    case "file":
+      return (
+        typeof t.agentKey === "string" &&
+        t.agentKey.length > 0 &&
+        typeof t.path === "string" &&
+        t.path.length > 0 &&
+        typeof t.title === "string"
+      );
+    case "web":
+      return typeof t.url === "string" && t.url.length > 0 && typeof t.title === "string";
+    case "portal":
+      return (
+        typeof t.hostId === "string" &&
+        t.hostId.length > 0 &&
+        typeof t.agentKey === "string" &&
+        t.agentKey.length > 0 &&
+        typeof t.title === "string"
+      );
+    case "ai-browser":
+      return (
+        typeof t.hostId === "string" &&
+        t.hostId.length > 0 &&
+        typeof t.spaceId === "string" &&
+        t.spaceId.length > 0 &&
+        typeof t.title === "string"
+      );
+    case "diff":
+      return (
+        typeof t.deviceId === "string" &&
+        t.deviceId.length > 0 &&
+        typeof t.cwd === "string" &&
+        typeof t.path === "string" &&
+        t.path.length > 0 &&
+        typeof t.staged === "boolean" &&
+        typeof t.title === "string"
+      );
+    default:
+      return false;
+  }
+}
+
 function normalizePersistedShellState(rawInput: unknown): PersistedShellState | null {
   if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return null;
   const raw = rawInput as Partial<ShellState>;
   if (!Array.isArray(raw.tabs)) return null;
-  const tabs = raw.tabs
-    .filter((t): t is ShellTab =>
-      Boolean(
-        t &&
-          typeof t.id === "string" &&
-          (t.kind === "agent" ||
-            t.kind === "file" ||
-            t.kind === "web" ||
-            t.kind === "diff" ||
-            t.kind === "portal" ||
-            t.kind === "ai-browser"),
-      ),
-    )
-    .map(normalizePersistedTab);
+  const tabs = raw.tabs.filter(isValidPersistedTab).map(normalizePersistedTab);
   const activeBySpace =
     raw.activeBySpace && typeof raw.activeBySpace === "object" && !Array.isArray(raw.activeBySpace)
       ? raw.activeBySpace

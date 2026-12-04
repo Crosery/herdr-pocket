@@ -33,7 +33,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
@@ -90,6 +90,32 @@ export const SERVICES = {
 
 export type Service = "host" | "relay";
 
+const SAFE_RELEASE_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+/** Strict release version validation: prevents path separators, traversal (`..`), and null bytes. */
+export function isValidReleaseVersion(version: unknown): version is string {
+  if (typeof version !== "string" || version.length === 0 || version.length > 128) return false;
+  if (version.includes("..") || version.includes("/") || version.includes("\\") || version.includes("\0")) return false;
+  return SAFE_RELEASE_VERSION_RE.test(version);
+}
+
+function assertValidReleaseVersion(version: unknown, context = "release version"): string {
+  if (!isValidReleaseVersion(version)) {
+    throw new Error(`invalid ${context}: ${JSON.stringify(version)}`);
+  }
+  return version;
+}
+
+function resolveReleaseDir(root: string, name: string): string {
+  assertValidReleaseVersion(name, "release directory name");
+  const releasesRoot = resolve(root, "releases");
+  const target = resolve(releasesRoot, name);
+  if (dirname(target) !== releasesRoot || !target.startsWith(releasesRoot + sep) || basename(target) !== name) {
+    throw new Error(`unsafe release directory path: ${JSON.stringify(name)}`);
+  }
+  return target;
+}
+
 export function readVersion(root: string): string {
   try {
     const v = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version;
@@ -97,6 +123,16 @@ export function readVersion(root: string): string {
   } catch {
     return "0.0.0";
   }
+}
+
+function readStrictPackageVersion(root: string): string {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version;
+  } catch {
+    throw new Error(`missing or unreadable package.json version in ${root}`);
+  }
+  return assertValidReleaseVersion(raw, "package.json version");
 }
 
 export const repo = (): string => process.env.HERDR_POCKET_REPO || DEFAULT_REPO;
@@ -218,10 +254,11 @@ async function latestFromManifest(url: string, signal?: AbortSignal): Promise<Re
   if (!manifest) throw new Error(`${url} is not a release manifest`);
   const entry = resolveChannelFromManifest(manifest, "bundle");
   if (!entry) throw new Error(`${url} has no bundle channel entry`);
-  const tag = entry.tag || `v${entry.version}`;
+  const version = assertValidReleaseVersion(entry.version, "manifest bundle version");
+  const tag = entry.tag || `v${version}`;
   const file = (t: string, name: string) => `https://github.com/${repo()}/releases/download/${t}/${name}`;
   return {
-    version: entry.version,
+    version,
     tag,
     page: `https://github.com/${repo()}/releases/tag/${tag}`,
     assets: {
@@ -237,10 +274,11 @@ async function latestFromManifest(url: string, signal?: AbortSignal): Promise<Re
 async function latestFromSums(url: string, signal?: AbortSignal): Promise<Release> {
   const found = releaseFromSums(await fetchText(url, [url], signal));
   if (!found) throw new Error(`${url} is not a release checksum list`);
-  const tag = `v${found.version}`;
+  const version = assertValidReleaseVersion(found.version, "checksums release version");
+  const tag = `v${version}`;
   const file = (name: string) => `https://github.com/${repo()}/releases/download/${tag}/${name}`;
   return {
-    version: found.version,
+    version,
     tag,
     page: `https://github.com/${repo()}/releases/tag/${tag}`,
     assets: Object.fromEntries(Object.keys(found.sums).concat(ASSETS.checksums).map((name) => [name, file(name)])),
@@ -266,8 +304,9 @@ async function latestFromApi(): Promise<Release> {
     assets?: { name: string; browser_download_url: string }[];
   };
   if (!j.tag_name) throw new Error("GitHub returned a release without a tag");
+  const version = assertValidReleaseVersion(j.tag_name.replace(/^v/i, ""), "release tag version");
   return {
-    version: j.tag_name.replace(/^v/i, ""),
+    version,
     tag: j.tag_name,
     page: j.html_url ?? `https://github.com/${repo()}/releases`,
     assets: Object.fromEntries((j.assets ?? []).map((a) => [a.name, a.browser_download_url])),
@@ -426,8 +465,8 @@ export async function update(o: UpdateOptions): Promise<UpdateResult> {
     let version: string;
     if (WINDOWS) {
       // Junctions hold absolute paths, so the copy is unpacked where it will stay.
-      version = src.version ?? tarVersion(file);
-      dir = join(root, "releases", freeReleaseName(root, version));
+      version = assertValidReleaseVersion(src.version ?? tarVersion(file));
+      dir = resolveReleaseDir(root, freeReleaseName(root, version));
       rmSync(dir, { recursive: true, force: true });
       partial = dir;
       extractTarGz(file, dir, { strip: 1, exclude: ["apps/mobile", "docs"] });
@@ -436,7 +475,7 @@ export async function update(o: UpdateOptions): Promise<UpdateResult> {
       mkdirSync(dir);
       // --no-same-owner: files belong to whoever updates (root for the relay), never to the CI runner's uid.
       run("tar", ["-xzf", file, "-C", dir, "--strip-components=1", "--no-same-owner", "--exclude=*/apps/mobile", "--exclude=*/docs"]);
-      version = src.version ?? readVersion(dir);
+      version = src.version ? assertValidReleaseVersion(src.version) : readStrictPackageVersion(dir);
     }
     if (src.kind === "source") {
       stampVersion(dir, version);
@@ -451,7 +490,7 @@ export async function update(o: UpdateOptions): Promise<UpdateResult> {
       name = basename(dir);
     } else {
       name = freeReleaseName(root, version);
-      const target = join(root, "releases", name);
+      const target = resolveReleaseDir(root, name);
       rmSync(target, { recursive: true, force: true });
       renameSync(dir, target);
     }
@@ -689,8 +728,11 @@ function removeLink(p: string): void {
 }
 
 function freeReleaseName(root: string, version: string): string {
+  assertValidReleaseVersion(version);
   const inUse = new Set([readLink(join(root, "current")), readLink(join(root, "previous"))].map((l) => l && basename(l)));
-  return inUse.has(version) ? `${version}+${Date.now().toString(36)}` : version;
+  if (!inUse.has(version)) return version;
+  const suffix = Date.now().toString(36);
+  return version.includes("+") ? `${version}.${suffix}` : `${version}+${suffix}`;
 }
 
 /** Keep only the current and previous copies; drop leftovers of interrupted updates. */

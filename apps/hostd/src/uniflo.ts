@@ -1,5 +1,5 @@
 import { closeSync, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
-import { lstat, open as openAsync, realpath as realpathAsync } from "node:fs/promises";
+import { lstat, open as openAsync, realpath as realpathAsync, stat as statAsync } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import {
@@ -254,7 +254,9 @@ export function coalesceLocalCommandEvents(events: ConvEvent[]): ConvEvent[] {
       (next.subtype === "command_output" || next.subtype === "command_error")
     ) {
       const tag = parseSlashCommandTag(cur.text);
-      const isModelCmd = cur.subtype === "model_switch" || (tag && /^\/(?:model|models|switch|effort|thinking)$/i.test(tag.name));
+      const isModelCmd =
+        cur.subtype === "model_switch" ||
+        (tag && /^\/(?:model|models|switch|effort|thinking|reasoning|reasoning-effort)$/i.test(tag.name));
       if (tag || isModelCmd) {
         const cleanBody = next.text.replace(ANSI_CLEAN_RE, "").trim();
         const label = tag?.full ?? cur.summary?.replace(/^命令\s+/, "") ?? "命令";
@@ -342,6 +344,7 @@ const MAX_FULL_TRANSCRIPT_INDEX_CACHE = 8;
 interface FullTranscriptIndexEntry {
   size: number;
   mtimeMs: number;
+  ino: number;
   indexedOffset: number;
   offsets: Map<number, { offset: number; length: number }>;
 }
@@ -490,15 +493,16 @@ function getOrCreateTranscriptCacheEntry(
   fullPath: string,
   size: number,
   mtimeMs: number,
+  ino: number,
 ): FullTranscriptIndexEntry {
   let entry = fullTranscriptIndexCache.get(fullPath);
   if (entry) {
     fullTranscriptIndexCache.delete(fullPath);
     fullTranscriptIndexCache.set(fullPath, entry);
-    if (entry.size === size && entry.mtimeMs === mtimeMs) {
+    if (entry.ino === ino && entry.size === size && entry.mtimeMs === mtimeMs) {
       return entry;
     }
-    if (size < entry.size) {
+    if (entry.ino !== ino || size < entry.size) {
       entry = undefined;
     } else {
       entry.size = size;
@@ -506,7 +510,7 @@ function getOrCreateTranscriptCacheEntry(
     }
   }
   if (!entry) {
-    entry = { size, mtimeMs, indexedOffset: 0, offsets: new Map() };
+    entry = { size, mtimeMs, ino, indexedOffset: 0, offsets: new Map() };
     if (fullTranscriptIndexCache.size >= MAX_FULL_TRANSCRIPT_INDEX_CACHE) {
       const oldest = fullTranscriptIndexCache.keys().next().value;
       if (oldest !== undefined) fullTranscriptIndexCache.delete(oldest);
@@ -514,6 +518,124 @@ function getOrCreateTranscriptCacheEntry(
     fullTranscriptIndexCache.set(fullPath, entry);
   }
   return entry;
+}
+
+const ENCLOSING_SCAN_CHUNK_BYTES = 64 * 1024;
+
+function probeEnclosingLineSync(
+  fd: number,
+  fileSize: number,
+  anchor: number,
+  offsets: Map<number, { offset: number; length: number }>,
+): { step: number; lineStart: number; consumedEnd: number } {
+  const chunkBuf = Buffer.allocUnsafe(ENCLOSING_SCAN_CHUNK_BYTES);
+  let lineStart = 0;
+  let backPos = Math.min(anchor, fileSize);
+  let backScanned = 0;
+  while (backPos > 0 && backScanned < MAX_FULL_TRANSCRIPT_LINE_BYTES) {
+    const readLen = Math.min(ENCLOSING_SCAN_CHUNK_BYTES, backPos);
+    const readOff = backPos - readLen;
+    const n = readSync(fd, chunkBuf, 0, readLen, readOff);
+    if (n <= 0) break;
+    const nl = chunkBuf.lastIndexOf(0x0a, n - 1);
+    if (nl >= 0) {
+      lineStart = readOff + nl + 1;
+      break;
+    }
+    backPos = readOff;
+    backScanned += n;
+  }
+
+  let lineEnd = fileSize;
+  let fwdPos = Math.min(anchor, fileSize);
+  let fwdScanned = 0;
+  while (fwdPos < fileSize && fwdScanned < MAX_FULL_TRANSCRIPT_LINE_BYTES) {
+    const readLen = Math.min(ENCLOSING_SCAN_CHUNK_BYTES, fileSize - fwdPos);
+    const n = readSync(fd, chunkBuf, 0, readLen, fwdPos);
+    if (n <= 0) break;
+    const nl = chunkBuf.indexOf(0x0a, 0);
+    if (nl >= 0 && nl < n) {
+      lineEnd = fwdPos + nl;
+      break;
+    }
+    fwdPos += n;
+    fwdScanned += n;
+  }
+
+  const lineLen = lineEnd - lineStart;
+  let step = -1;
+  if (lineLen > 0 && lineLen <= MAX_FULL_TRANSCRIPT_LINE_BYTES) {
+    const headLen = Math.min(lineLen, 1024);
+    const headN = readSync(fd, chunkBuf, 0, headLen, lineStart);
+    if (headN > 0) step = extractStepIndexFromBytes(chunkBuf, 0, headN);
+    if (step < 0 && lineLen > headLen) {
+      const tailLen = Math.min(lineLen, 1024);
+      const tailN = readSync(fd, chunkBuf, 0, tailLen, lineEnd - tailLen);
+      if (tailN > 0) step = extractStepIndexFromBytes(chunkBuf, 0, tailN);
+    }
+    if (step >= 0) {
+      offsets.set(step, { offset: lineStart, length: lineLen });
+    }
+  }
+  return { step, lineStart, consumedEnd: Math.min(fileSize, lineEnd + 1) };
+}
+
+async function probeEnclosingLineAsync(
+  fh: Awaited<ReturnType<typeof openAsync>>,
+  fileSize: number,
+  anchor: number,
+  offsets: Map<number, { offset: number; length: number }>,
+): Promise<{ step: number; lineStart: number; consumedEnd: number }> {
+  const chunkBuf = Buffer.allocUnsafe(ENCLOSING_SCAN_CHUNK_BYTES);
+  let lineStart = 0;
+  let backPos = Math.min(anchor, fileSize);
+  let backScanned = 0;
+  while (backPos > 0 && backScanned < MAX_FULL_TRANSCRIPT_LINE_BYTES) {
+    const readLen = Math.min(ENCLOSING_SCAN_CHUNK_BYTES, backPos);
+    const readOff = backPos - readLen;
+    const { bytesRead: n } = await fh.read(chunkBuf, 0, readLen, readOff);
+    if (n <= 0) break;
+    const nl = chunkBuf.lastIndexOf(0x0a, n - 1);
+    if (nl >= 0) {
+      lineStart = readOff + nl + 1;
+      break;
+    }
+    backPos = readOff;
+    backScanned += n;
+  }
+
+  let lineEnd = fileSize;
+  let fwdPos = Math.min(anchor, fileSize);
+  let fwdScanned = 0;
+  while (fwdPos < fileSize && fwdScanned < MAX_FULL_TRANSCRIPT_LINE_BYTES) {
+    const readLen = Math.min(ENCLOSING_SCAN_CHUNK_BYTES, fileSize - fwdPos);
+    const { bytesRead: n } = await fh.read(chunkBuf, 0, readLen, fwdPos);
+    if (n <= 0) break;
+    const nl = chunkBuf.indexOf(0x0a, 0);
+    if (nl >= 0 && nl < n) {
+      lineEnd = fwdPos + nl;
+      break;
+    }
+    fwdPos += n;
+    fwdScanned += n;
+  }
+
+  const lineLen = lineEnd - lineStart;
+  let step = -1;
+  if (lineLen > 0 && lineLen <= MAX_FULL_TRANSCRIPT_LINE_BYTES) {
+    const headLen = Math.min(lineLen, 1024);
+    const { bytesRead: headN } = await fh.read(chunkBuf, 0, headLen, lineStart);
+    if (headN > 0) step = extractStepIndexFromBytes(chunkBuf, 0, headN);
+    if (step < 0 && lineLen > headLen) {
+      const tailLen = Math.min(lineLen, 1024);
+      const { bytesRead: tailN } = await fh.read(chunkBuf, 0, tailLen, lineEnd - tailLen);
+      if (tailN > 0) step = extractStepIndexFromBytes(chunkBuf, 0, tailN);
+    }
+    if (step >= 0) {
+      offsets.set(step, { offset: lineStart, length: lineLen });
+    }
+  }
+  return { step, lineStart, consumedEnd: Math.min(fileSize, lineEnd + 1) };
 }
 
 function locateWantedStepsSync(
@@ -550,39 +672,70 @@ function locateWantedStepsSync(
   }
   if (hasAll()) return;
 
-  // Monotonic binary search in [0, tailStart] for any older step_index.
+  // Monotonic binary search across [0, fileSize] with >32 KiB enclosing-line expansion (EB-10).
   const probeBuf = Buffer.allocUnsafe(BSEARCH_WINDOW_BYTES);
   for (const target of wantedSteps) {
     if (entry.offsets.has(target)) continue;
-    let lo = 0;
-    let hi = tailStart;
-    for (let iter = 0; iter < 24 && lo < hi; iter++) {
-      const mid = Math.floor((lo + hi) / 2);
-      const toRead = Math.min(BSEARCH_WINDOW_BYTES, fileSize - mid);
-      const n = readSync(fd, probeBuf, 0, toRead, mid);
-      if (n <= 0) break;
-      const { firstStep, lastStep, consumedEnd } = indexCompleteLinesInBuffer(
-        probeBuf,
-        n,
-        mid,
-        mid > 0,
-        mid + n >= fileSize,
-        entry.offsets,
-      );
-      if (entry.offsets.has(target)) break;
-      if (firstStep < 0 || lastStep < 0) {
-        lo = Math.max(lo + BSEARCH_WINDOW_BYTES, mid + n);
-        continue;
-      }
-      if (target < firstStep) {
-        if (mid === hi) break;
-        hi = mid;
-      } else if (target > lastStep) {
-        const nextLo = Math.max(mid + 1, consumedEnd);
-        if (nextLo <= lo) break;
-        lo = nextLo;
-      } else {
-        break;
+    const ranges: Array<[number, number]> = [[0, fileSize]];
+    let budget = 32;
+    while (ranges.length > 0 && budget-- > 0 && !entry.offsets.has(target)) {
+      let [lo, hi] = ranges.pop()!;
+      while (lo < hi && budget > 0) {
+        budget -= 1;
+        const mid = Math.floor((lo + hi) / 2);
+        const toRead = Math.min(BSEARCH_WINDOW_BYTES, fileSize - mid);
+        const n = readSync(fd, probeBuf, 0, toRead, mid);
+        if (n <= 0) break;
+        const { firstStep, lastStep, consumedEnd } = indexCompleteLinesInBuffer(
+          probeBuf,
+          n,
+          mid,
+          mid > 0,
+          mid + n >= fileSize,
+          entry.offsets,
+        );
+        if (entry.offsets.has(target)) break;
+        if (firstStep < 0 || lastStep < 0) {
+          // EB-10: probe landed inside an oversized >32 KiB line — locate its exact boundaries without discarding [lo, lineStart).
+          const enc = probeEnclosingLineSync(fd, fileSize, mid, entry.offsets);
+          if (entry.offsets.has(target)) break;
+          if (enc.step >= 0) {
+            if (target < enc.step) {
+              if (enc.lineStart <= lo) break;
+              hi = enc.lineStart;
+            } else if (target > enc.step) {
+              if (enc.consumedEnd <= lo || enc.consumedEnd >= hi) break;
+              lo = enc.consumedEnd;
+            } else {
+              break;
+            }
+            continue;
+          }
+          if (enc.consumedEnd < hi && enc.consumedEnd > lo) ranges.push([enc.consumedEnd, hi]);
+          if (enc.lineStart > lo && enc.lineStart < hi) {
+            hi = enc.lineStart;
+            continue;
+          }
+          break;
+        }
+        if (target < firstStep) {
+          if (mid <= lo) {
+            // Check enclosing line at `lo` in case `lo` landed right before/inside the target oversized line.
+            const enc = probeEnclosingLineSync(fd, fileSize, lo, entry.offsets);
+            if (enc.step >= 0 && target < enc.step && enc.lineStart > lo) {
+              hi = enc.lineStart;
+              continue;
+            }
+            break;
+          }
+          hi = mid;
+        } else if (target > lastStep) {
+          const nextLo = Math.max(mid + 1, consumedEnd);
+          if (nextLo <= lo) break;
+          lo = nextLo;
+        } else {
+          break;
+        }
       }
     }
   }
@@ -661,7 +814,7 @@ export function hydrateAntigravityEvents(
   } catch {
     return events;
   }
-  const entry = getOrCreateTranscriptCacheEntry(fullPath, st.size, st.mtimeMs);
+  const entry = getOrCreateTranscriptCacheEntry(fullPath, st.size, st.mtimeMs, st.ino);
   let fd: number;
   try {
     fd = openSync(fullPath, "r");
@@ -748,7 +901,7 @@ export async function hydrateAntigravityEventsAsync(
   } catch {
     return events;
   }
-  const entry = getOrCreateTranscriptCacheEntry(fullPath, st.size, st.mtimeMs);
+  const entry = getOrCreateTranscriptCacheEntry(fullPath, st.size, st.mtimeMs, st.ino);
   let fh: Awaited<ReturnType<typeof openAsync>>;
   try {
     fh = await openAsync(fullPath, "r");
@@ -782,35 +935,65 @@ export async function hydrateAntigravityEventsAsync(
           const probeBuf = Buffer.allocUnsafe(BSEARCH_WINDOW_BYTES);
           for (const target of wantedSteps) {
             if (entry.offsets.has(target)) continue;
-            let lo = 0;
-            let hi = tailStart;
-            for (let iter = 0; iter < 24 && lo < hi; iter++) {
-              const mid = Math.floor((lo + hi) / 2);
-              const toRead = Math.min(BSEARCH_WINDOW_BYTES, st.size - mid);
-              const res = await fh.read(probeBuf, 0, toRead, mid);
-              if (res.bytesRead <= 0) break;
-              const { firstStep, lastStep, consumedEnd } = indexCompleteLinesInBuffer(
-                probeBuf,
-                res.bytesRead,
-                mid,
-                mid > 0,
-                mid + res.bytesRead >= st.size,
-                entry.offsets,
-              );
-              if (entry.offsets.has(target)) break;
-              if (firstStep < 0 || lastStep < 0) {
-                lo = Math.max(lo + BSEARCH_WINDOW_BYTES, mid + res.bytesRead);
-                continue;
-              }
-              if (target < firstStep) {
-                if (mid === hi) break;
-                hi = mid;
-              } else if (target > lastStep) {
-                const nextLo = Math.max(mid + 1, consumedEnd);
-                if (nextLo <= lo) break;
-                lo = nextLo;
-              } else {
-                break;
+            const ranges: Array<[number, number]> = [[0, st.size]];
+            let budget = 32;
+            while (ranges.length > 0 && budget-- > 0 && !entry.offsets.has(target)) {
+              let [lo, hi] = ranges.pop()!;
+              while (lo < hi && budget > 0) {
+                budget -= 1;
+                const mid = Math.floor((lo + hi) / 2);
+                const toRead = Math.min(BSEARCH_WINDOW_BYTES, st.size - mid);
+                const res = await fh.read(probeBuf, 0, toRead, mid);
+                if (res.bytesRead <= 0) break;
+                const { firstStep, lastStep, consumedEnd } = indexCompleteLinesInBuffer(
+                  probeBuf,
+                  res.bytesRead,
+                  mid,
+                  mid > 0,
+                  mid + res.bytesRead >= st.size,
+                  entry.offsets,
+                );
+                if (entry.offsets.has(target)) break;
+                if (firstStep < 0 || lastStep < 0) {
+                  // EB-10: probe landed inside an oversized >32 KiB line — locate its exact boundaries without discarding [lo, lineStart).
+                  const enc = await probeEnclosingLineAsync(fh, st.size, mid, entry.offsets);
+                  if (entry.offsets.has(target)) break;
+                  if (enc.step >= 0) {
+                    if (target < enc.step) {
+                      if (enc.lineStart <= lo) break;
+                      hi = enc.lineStart;
+                    } else if (target > enc.step) {
+                      if (enc.consumedEnd <= lo || enc.consumedEnd >= hi) break;
+                      lo = enc.consumedEnd;
+                    } else {
+                      break;
+                    }
+                    continue;
+                  }
+                  if (enc.consumedEnd < hi && enc.consumedEnd > lo) ranges.push([enc.consumedEnd, hi]);
+                  if (enc.lineStart > lo && enc.lineStart < hi) {
+                    hi = enc.lineStart;
+                    continue;
+                  }
+                  break;
+                }
+                if (target < firstStep) {
+                  if (mid <= lo) {
+                    const enc = await probeEnclosingLineAsync(fh, st.size, lo, entry.offsets);
+                    if (enc.step >= 0 && target < enc.step && enc.lineStart > lo) {
+                      hi = enc.lineStart;
+                      continue;
+                    }
+                    break;
+                  }
+                  hi = mid;
+                } else if (target > lastStep) {
+                  const nextLo = Math.max(mid + 1, consumedEnd);
+                  if (nextLo <= lo) break;
+                  lo = nextLo;
+                } else {
+                  break;
+                }
               }
             }
           }
@@ -954,144 +1137,152 @@ function isSyntheticQueueText(text: string): boolean {
   return false;
 }
 
-/**
- * Reads the trailing slice of a session JSONL file (`model`, `thinkingLevel`,
- * and any still-pending `queue-operation` entries not yet dequeued/committed).
- */
-export function readJsonlModelAndThinkingTail(
-  rawPath: string,
-  maxBytes = DEFAULT_TRANSCRIPT_TAIL_BYTES,
-): { model?: string; thinkingLevel?: string; queuedItems?: string[] } {
-  const filePath = resolveTranscriptPath(rawPath);
-  if (!filePath) return {};
+function lineMayContainMeta(raw: string): boolean {
+  return (
+    raw.includes('"model"') ||
+    raw.includes('"modelId"') ||
+    raw.includes('"requestedModel"') ||
+    raw.includes('"thinking') ||
+    raw.includes('"effort"') ||
+    raw.includes('"perTurnEffort"') ||
+    raw.includes('"reasoning_effort"')
+  );
+}
 
-  let text = "";
-  try {
-    if (!existsSync(filePath) || !statSync(filePath).isFile()) return {};
-    const fd = openSync(filePath, "r");
-    try {
-      const size = fstatSync(fd).size;
-      if (size <= 0) return {};
-      const start = Math.max(0, size - maxBytes);
-      const len = size - start;
-      const buf = Buffer.allocUnsafe(len);
-      const bytesRead = readSync(fd, buf, 0, len, start);
-      text = buf.subarray(0, bytesRead).toString("utf8");
-      if (start > 0) {
-        const nl = text.indexOf("\n");
-        text = nl >= 0 ? text.slice(nl + 1) : "";
+function extractMetaFromParsedJsonlObject(
+  obj: Record<string, any>,
+  needModel: boolean,
+  needThinking: boolean,
+): { model?: string; thinkingLevel?: string } {
+  const isMainApiRequest =
+    obj.type === "api-request" &&
+    (obj.querySource === undefined || obj.querySource === "repl_main_thread") &&
+    obj.params &&
+    typeof obj.params === "object";
+
+  let thinkingLevel: string | undefined;
+  if (needThinking) {
+    let t: string | undefined;
+    if (obj.type === "thinking_level_change") {
+      t = typeof obj.thinkingLevel === "string" ? obj.thinkingLevel : typeof obj.level === "string" ? obj.level : undefined;
+    } else if (isMainApiRequest && typeof obj.params.output_config?.effort === "string") {
+      t = obj.params.output_config.effort;
+    } else if (obj.thinkingMetadata && typeof obj.thinkingMetadata === "object") {
+      if (obj.thinkingMetadata.disabled === true) {
+        t = "off";
+      } else if (typeof obj.thinkingMetadata.level === "string") {
+        t = obj.thinkingMetadata.level;
+      } else if (typeof obj.thinkingMetadata.effort === "string") {
+        t = obj.thinkingMetadata.effort;
       }
-    } finally {
-      closeSync(fd);
+    } else if (typeof obj.perTurnEffort === "string") {
+      t = obj.perTurnEffort;
+    } else if (typeof obj.effort === "string") {
+      t = obj.effort;
+    } else if ((obj.type === "turn_context" || obj.type === "turn_start") && obj.payload && typeof obj.payload === "object") {
+      t =
+        (typeof obj.payload.reasoning_effort === "string" && obj.payload.reasoning_effort) ||
+        (typeof obj.payload.effort === "string" && obj.payload.effort) ||
+        (typeof obj.payload.collaboration_mode?.settings?.reasoning_effort === "string" &&
+          obj.payload.collaboration_mode.settings.reasoning_effort) ||
+        undefined;
+    } else if (typeof obj.reasoning_effort === "string") {
+      t = obj.reasoning_effort;
+    } else if (typeof obj.payload?.reasoning_effort === "string") {
+      t = obj.payload.reasoning_effort;
     }
-  } catch {
-    return {};
+    if (t && t.trim()) thinkingLevel = t.trim().toLowerCase();
   }
-  if (!text) return {};
 
   let model: string | undefined;
-  let thinkingLevel: string | undefined;
-  const lines = text.split(/\r?\n/);
-
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const raw = lines[i]?.trim();
-    if (!raw || !raw.startsWith("{")) continue;
-    let obj: Record<string, any>;
-    try {
-      obj = JSON.parse(raw) as Record<string, any>;
-    } catch {
-      continue;
-    }
-
-    const isMainApiRequest =
-      obj.type === "api-request" &&
-      (obj.querySource === undefined || obj.querySource === "repl_main_thread") &&
-      obj.params &&
-      typeof obj.params === "object";
-
-    if (thinkingLevel === undefined) {
-      let t: string | undefined;
-      if (obj.type === "thinking_level_change") {
-        t = typeof obj.thinkingLevel === "string" ? obj.thinkingLevel : typeof obj.level === "string" ? obj.level : undefined;
-      } else if (isMainApiRequest && typeof obj.params.output_config?.effort === "string") {
-        t = obj.params.output_config.effort;
-      } else if (obj.thinkingMetadata && typeof obj.thinkingMetadata === "object") {
-        if (obj.thinkingMetadata.disabled === true) {
-          t = "off";
-        } else if (typeof obj.thinkingMetadata.level === "string") {
-          t = obj.thinkingMetadata.level;
-        } else if (typeof obj.thinkingMetadata.effort === "string") {
-          t = obj.thinkingMetadata.effort;
-        }
-      } else if (typeof obj.perTurnEffort === "string") {
-        t = obj.perTurnEffort;
-      } else if (typeof obj.effort === "string") {
-        t = obj.effort;
-      } else if ((obj.type === "turn_context" || obj.type === "turn_start") && obj.payload && typeof obj.payload === "object") {
-        t =
-          (typeof obj.payload.reasoning_effort === "string" && obj.payload.reasoning_effort) ||
-          (typeof obj.payload.effort === "string" && obj.payload.effort) ||
-          (typeof obj.payload.collaboration_mode?.settings?.reasoning_effort === "string" &&
-            obj.payload.collaboration_mode.settings.reasoning_effort) ||
-          undefined;
-      } else if (typeof obj.reasoning_effort === "string") {
-        t = obj.reasoning_effort;
-      } else if (typeof obj.payload?.reasoning_effort === "string") {
-        t = obj.payload.reasoning_effort;
-      }
-      if (t && t.trim()) thinkingLevel = t.trim().toLowerCase();
-    }
-
-    if (model === undefined) {
-      let m: string | undefined;
-      if (obj.type === "model_change") {
-        if (typeof obj.model === "string" && obj.model.trim() && obj.model.trim() !== "<synthetic>") {
-          m = obj.model.trim();
-        } else if (typeof obj.modelId === "string" && obj.modelId.trim() && obj.modelId.trim() !== "<synthetic>") {
-          const mid = obj.modelId.trim();
-          const prov = typeof obj.provider === "string" ? obj.provider.trim() : "";
-          m = prov && !mid.startsWith(`${prov}/`) ? `${prov}/${mid}` : mid;
-        }
-      } else if (isMainApiRequest && typeof obj.params.model === "string" && obj.params.model.trim() && obj.params.model.trim() !== "<synthetic>") {
-        m = obj.params.model.trim();
-      } else if (typeof obj.requestedModel === "string" && obj.requestedModel.trim() && obj.requestedModel.trim() !== "<synthetic>") {
-        m = obj.requestedModel.trim();
-      } else if (typeof obj.message?.model === "string" && obj.message.model.trim() && obj.message.model.trim() !== "<synthetic>") {
-        m = obj.message.model.trim();
-      } else if ((obj.type === "turn_context" || obj.type === "turn_start") && obj.payload && typeof obj.payload === "object") {
-        const pm =
-          (typeof obj.payload.model === "string" && obj.payload.model) ||
-          (typeof obj.payload.collaboration_mode?.settings?.model === "string" && obj.payload.collaboration_mode.settings.model) ||
-          "";
-        if (pm.trim() && pm.trim() !== "<synthetic>") m = pm.trim();
-      } else if (typeof obj.model === "string" && obj.model.trim() && obj.model.trim() !== "<synthetic>") {
+  if (needModel) {
+    let m: string | undefined;
+    if (obj.type === "model_change") {
+      if (typeof obj.model === "string" && obj.model.trim() && obj.model.trim() !== "<synthetic>") {
         m = obj.model.trim();
+      } else if (typeof obj.modelId === "string" && obj.modelId.trim() && obj.modelId.trim() !== "<synthetic>") {
+        const mid = obj.modelId.trim();
+        const prov = typeof obj.provider === "string" ? obj.provider.trim() : "";
+        m = prov && !mid.startsWith(`${prov}/`) ? `${prov}/${mid}` : mid;
       }
-      if (m) {
-        const clean = stripModelEffortSuffix(m);
-        const explicitEffort = extractModelExplicitEffort(m);
-        if (clean) {
-          model = clean;
-          if (thinkingLevel === undefined && explicitEffort) thinkingLevel = explicitEffort;
-        }
+    } else if (isMainApiRequest && typeof obj.params.model === "string" && obj.params.model.trim() && obj.params.model.trim() !== "<synthetic>") {
+      m = obj.params.model.trim();
+    } else if (typeof obj.requestedModel === "string" && obj.requestedModel.trim() && obj.requestedModel.trim() !== "<synthetic>") {
+      m = obj.requestedModel.trim();
+    } else if (typeof obj.message?.model === "string" && obj.message.model.trim() && obj.message.model.trim() !== "<synthetic>") {
+      m = obj.message.model.trim();
+    } else if ((obj.type === "turn_context" || obj.type === "turn_start") && obj.payload && typeof obj.payload === "object") {
+      const pm =
+        (typeof obj.payload.model === "string" && obj.payload.model) ||
+        (typeof obj.payload.collaboration_mode?.settings?.model === "string" && obj.payload.collaboration_mode.settings.model) ||
+        "";
+      if (pm.trim() && pm.trim() !== "<synthetic>") m = pm.trim();
+    } else if (typeof obj.model === "string" && obj.model.trim() && obj.model.trim() !== "<synthetic>") {
+      m = obj.model.trim();
+    }
+    if (m) {
+      const clean = stripModelEffortSuffix(m);
+      const explicitEffort = extractModelExplicitEffort(m);
+      if (clean) {
+        model = clean;
+        if (thinkingLevel === undefined && needThinking && explicitEffort) thinkingLevel = explicitEffort;
       }
     }
-
-    if (model !== undefined && thinkingLevel !== undefined) break;
   }
 
+  return { model, thinkingLevel };
+}
+
+function parseJsonlTailText(text: string): {
+  model?: string;
+  thinkingLevel?: string;
+  queuedItems?: string[];
+  hasQueueOp: boolean;
+} {
+  if (!text) return { hasQueueOp: false };
+  const hasQueueOp = text.includes('"queue-operation"');
+  const lines = text.split(/\r?\n/);
+  let model: string | undefined;
+  let thinkingLevel: string | undefined;
   let queuedItems: string[] | undefined;
-  if (text.includes('"queue-operation"')) {
-    const queue: string[] = [];
-    for (let i = 0; i < lines.length; i += 1) {
+
+  if (!hasQueueOp) {
+    // Fast backward pass: skip JSON.parse on lines that cannot carry model or thinking fields.
+    for (let i = lines.length - 1; i >= 0; i--) {
       const raw = lines[i]?.trim();
-      if (!raw || !raw.startsWith("{")) continue;
-      if (queue.length === 0 && !raw.includes('"queue-operation"')) continue;
+      if (!raw || !raw.startsWith("{") || !lineMayContainMeta(raw)) continue;
       let obj: Record<string, any>;
       try {
         obj = JSON.parse(raw) as Record<string, any>;
       } catch {
         continue;
+      }
+      if (!obj || typeof obj !== "object") continue;
+      const got = extractMetaFromParsedJsonlObject(obj, model === undefined, thinkingLevel === undefined);
+      if (model === undefined && got.model !== undefined) model = got.model;
+      if (thinkingLevel === undefined && got.thinkingLevel !== undefined) thinkingLevel = got.thinkingLevel;
+      if (model !== undefined && thinkingLevel !== undefined) break;
+    }
+  } else {
+    // Single forward pass for both queue-operation reconstruction and latest model/thinking extraction.
+    const queue: string[] = [];
+    for (let i = 0; i < lines.length; i += 1) {
+      const raw = lines[i]?.trim();
+      if (!raw || !raw.startsWith("{")) continue;
+      const mayMeta = lineMayContainMeta(raw);
+      const mayQueue = raw.includes('"queue-operation"') || (queue.length > 0 && raw.includes('"user"'));
+      if (!mayMeta && !mayQueue) continue;
+      let obj: Record<string, any>;
+      try {
+        obj = JSON.parse(raw) as Record<string, any>;
+      } catch {
+        continue;
+      }
+      if (!obj || typeof obj !== "object") continue;
+      if (mayMeta) {
+        const got = extractMetaFromParsedJsonlObject(obj, true, true);
+        if (got.model !== undefined) model = got.model;
+        if (got.thinkingLevel !== undefined) thinkingLevel = got.thinkingLevel;
       }
       if (obj.type === "queue-operation") {
         const op = typeof obj.operation === "string" ? obj.operation : "";
@@ -1127,6 +1318,121 @@ export function readJsonlModelAndThinkingTail(
     if (queue.length > 0) queuedItems = queue.slice(-20);
   }
 
+  return {
+    ...(model ? { model } : {}),
+    ...(thinkingLevel ? { thinkingLevel } : {}),
+    ...(queuedItems ? { queuedItems } : {}),
+    hasQueueOp,
+  };
+}
+
+const MAX_OVERSIZED_TAIL_LOOKBACK_STEPS = 16;
+
+function readCompleteTailTextSync(fd: number, size: number, maxBytes: number): string {
+  const start = Math.max(0, size - maxBytes);
+  const len = size - start;
+  const buf = Buffer.allocUnsafe(len);
+  const bytesRead = readSync(fd, buf, 0, len, start);
+  let text = buf.subarray(0, bytesRead).toString("utf8");
+  if (start === 0) return text;
+  const nl = text.indexOf("\n");
+  if (nl >= 0) return text.slice(nl + 1);
+
+  // EB-20: final line exceeds `maxBytes` (>64 KiB) — walk backward to find the previous newline
+  // and read a complete preceding slice so model, thinkingLevel, and queuedItems are preserved.
+  let scanEnd = start;
+  for (let step = 0; step < MAX_OVERSIZED_TAIL_LOOKBACK_STEPS && scanEnd > 0; step += 1) {
+    const chunkStart = Math.max(0, scanEnd - maxBytes);
+    const chunkLen = scanEnd - chunkStart;
+    const chunkBuf = Buffer.allocUnsafe(chunkLen);
+    const got = readSync(fd, chunkBuf, 0, chunkLen, chunkStart);
+    if (got <= 0) break;
+    const lastNl = chunkBuf.lastIndexOf(0x0a, got - 1);
+    if (lastNl >= 0) {
+      const prevEnd = chunkStart + lastNl + 1;
+      const winStart = Math.max(0, prevEnd - maxBytes);
+      const winLen = prevEnd - winStart;
+      const winBuf = Buffer.allocUnsafe(winLen);
+      const winRead = readSync(fd, winBuf, 0, winLen, winStart);
+      let prevText = winBuf.subarray(0, winRead).toString("utf8");
+      if (winStart > 0) {
+        const firstNl = prevText.indexOf("\n");
+        prevText = firstNl >= 0 ? prevText.slice(firstNl + 1) : "";
+      }
+      return prevText;
+    }
+    scanEnd = chunkStart;
+  }
+  return "";
+}
+
+async function readCompleteTailTextAsync(
+  fh: Awaited<ReturnType<typeof openAsync>>,
+  size: number,
+  maxBytes: number,
+): Promise<string> {
+  const start = Math.max(0, size - maxBytes);
+  const len = size - start;
+  const buf = Buffer.allocUnsafe(len);
+  const { bytesRead } = await fh.read(buf, 0, len, start);
+  let text = buf.subarray(0, bytesRead).toString("utf8");
+  if (start === 0) return text;
+  const nl = text.indexOf("\n");
+  if (nl >= 0) return text.slice(nl + 1);
+
+  // EB-20 async equivalent: step back past an oversized (>64 KiB) final line.
+  let scanEnd = start;
+  for (let step = 0; step < MAX_OVERSIZED_TAIL_LOOKBACK_STEPS && scanEnd > 0; step += 1) {
+    const chunkStart = Math.max(0, scanEnd - maxBytes);
+    const chunkLen = scanEnd - chunkStart;
+    const chunkBuf = Buffer.allocUnsafe(chunkLen);
+    const { bytesRead: got } = await fh.read(chunkBuf, 0, chunkLen, chunkStart);
+    if (got <= 0) break;
+    const lastNl = chunkBuf.lastIndexOf(0x0a, got - 1);
+    if (lastNl >= 0) {
+      const prevEnd = chunkStart + lastNl + 1;
+      const winStart = Math.max(0, prevEnd - maxBytes);
+      const winLen = prevEnd - winStart;
+      const winBuf = Buffer.allocUnsafe(winLen);
+      const { bytesRead: winRead } = await fh.read(winBuf, 0, winLen, winStart);
+      let prevText = winBuf.subarray(0, winRead).toString("utf8");
+      if (winStart > 0) {
+        const firstNl = prevText.indexOf("\n");
+        prevText = firstNl >= 0 ? prevText.slice(firstNl + 1) : "";
+      }
+      return prevText;
+    }
+    scanEnd = chunkStart;
+  }
+  return "";
+}
+
+/**
+ * Reads the trailing slice of a session JSONL file (`model`, `thinkingLevel`,
+ * and any still-pending `queue-operation` entries not yet dequeued/committed).
+ */
+export function readJsonlModelAndThinkingTail(
+  rawPath: string,
+  maxBytes = DEFAULT_TRANSCRIPT_TAIL_BYTES,
+): { model?: string; thinkingLevel?: string; queuedItems?: string[] } {
+  const filePath = resolveTranscriptPath(rawPath);
+  if (!filePath) return {};
+
+  let text = "";
+  try {
+    if (!existsSync(filePath) || !statSync(filePath).isFile()) return {};
+    const fd = openSync(filePath, "r");
+    try {
+      const size = fstatSync(fd).size;
+      if (size <= 0) return {};
+      text = readCompleteTailTextSync(fd, size, maxBytes);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return {};
+  }
+  const { model, thinkingLevel, queuedItems } = parseJsonlTailText(text);
   return {
     ...(model ? { model } : {}),
     ...(thinkingLevel ? { thinkingLevel } : {}),
@@ -1170,7 +1476,29 @@ export class UnifloAdapter {
   private lastRefresh = 0;
   private refreshing = false;
   private refreshAgain = false;
-  private transcriptMetaCache = new Map<string, { updatedAt: number; mtimeMs?: number; size?: number; model?: string; thinkingLevel?: string; queuedItems?: string[] }>();
+  /**
+   * When true (enabled automatically by `start()` and by `Host`), `enrich()` stays pure in-memory
+   * and schedules throttled async incremental tail reads instead of blocking the event loop with sync FS I/O.
+   */
+  asyncTranscriptMeta = false;
+  private transcriptMetaCache = new Map<
+    string,
+    {
+      updatedAt: number;
+      mtimeMs?: number;
+      size?: number;
+      ino?: number;
+      lastReadOffset?: number;
+      lastAsyncCheckAt?: number;
+      hasQueueOp?: boolean;
+      model?: string;
+      thinkingLevel?: string;
+      queuedItems?: string[];
+    }
+  >();
+  private transcriptMetaInflight = new Set<string>();
+  /** Recent per-session command echo for live SSE `<local-command-stdout>` title coalescing (bounded LRU). */
+  private recentCommandBySession = new Map<string, { label: string; ts: number; isModelCmd: boolean; id: string }>();
   private recentModelsCache = new Map<string, { at: number; models: string[] }>();
   private recentModelsInflight = new Map<string, Promise<string[]>>();
   /** Bounded short-TTL hot-read cache + single-flight map + epoch guard for `events()` (invalidated instantly on SSE). */
@@ -1193,6 +1521,7 @@ export class UnifloAdapter {
   }
 
   start(onChange: () => void, onLiveToolCall?: (sessionKey: string, ev: ConvEvent) => void): void {
+    this.asyncTranscriptMeta = true;
     this.onChange = onChange;
     this.onLiveToolCall = onLiveToolCall;
     void this.refresh();
@@ -1203,6 +1532,37 @@ export class UnifloAdapter {
     }, 5_000);
     this.liveAbort = new AbortController();
     void this.watch(this.liveAbort.signal);
+  }
+
+  /** Clears the 60s negative-lookup lockout (`namedWait`) after `/clear`, `/new`, or `/resume` so rotated sessions bind promptly. */
+  clearNamedNegativeCache(key?: string): void {
+    if (key) {
+      this.namedWait.delete(key);
+      this.named.delete(key);
+    } else {
+      this.namedWait.clear();
+    }
+  }
+
+  /** Public trigger for a prompt session-list refresh (e.g. immediately after `/clear`, `/new`, or `/resume`). */
+  triggerRefreshSoon(force = false): void {
+    if (force) {
+      if (this.soonTimer) {
+        clearTimeout(this.soonTimer);
+        this.soonTimer = null;
+      }
+      if (!this.timer) {
+        void this.refresh();
+        return;
+      }
+      this.soonTimer = setTimeout(() => {
+        this.soonTimer = null;
+        void this.refresh();
+      }, 150);
+      this.soonTimer.unref?.();
+      return;
+    }
+    this.refreshSoon();
   }
 
   /** Resolves a subagent/child session key to its root parent session key without cycles. */
@@ -1275,9 +1635,16 @@ export class UnifloAdapter {
         for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
           // JSON escapes a carriage return inside a string, so a raw one only ends a line.
           buf += text.decode(chunk, { stream: true }).replace(/\r/g, "");
-          for (let i = buf.indexOf("\n\n"); i >= 0; i = buf.indexOf("\n\n")) {
-            this.onLiveFrame(buf.slice(0, i));
-            buf = buf.slice(i + 2);
+          // H4: cursor-based scanner eliminates O(K^2) buf.slice() copying on multi-event chunks.
+          let cursor = 0;
+          let sep = buf.indexOf("\n\n", cursor);
+          while (sep >= 0) {
+            this.onLiveFrame(buf.slice(cursor, sep));
+            cursor = sep + 2;
+            sep = buf.indexOf("\n\n", cursor);
+          }
+          if (cursor > 0) {
+            buf = cursor >= buf.length ? "" : buf.slice(cursor);
           }
         }
       } catch {
@@ -1290,9 +1657,17 @@ export class UnifloAdapter {
       }
       if (signal.aborted) return;
       await new Promise<void>((done) => {
-        const t = setTimeout(done, this.liveBackoff);
+        // EB-21: always remove abort listener when timer completes to prevent MaxListeners leak across backoff cycles.
+        const onAbort = () => {
+          clearTimeout(t);
+          done();
+        };
+        const t = setTimeout(() => {
+          signal.removeEventListener("abort", onAbort);
+          done();
+        }, this.liveBackoff);
         t.unref?.();
-        signal.addEventListener("abort", () => (clearTimeout(t), done()), { once: true });
+        signal.addEventListener("abort", onAbort, { once: true });
       });
       this.liveBackoff = Math.min(this.liveBackoff * 2, 300_000);
     }
@@ -1304,7 +1679,9 @@ export class UnifloAdapter {
     if (!data) return;
     let j: { type?: string; event?: ConvEvent & Record<string, unknown>; session?: UnifloSession };
     try {
-      j = JSON.parse(data);
+      const parsed = JSON.parse(data) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      j = parsed as typeof j;
     } catch {
       return;
     }
@@ -1317,9 +1694,17 @@ export class UnifloAdapter {
       const eventSession = j.event.session;
       this.invalidateSessionEventsCache(eventSession);
       const targets = new Set<LiveListener>();
-      for (const [k, s] of this.liveListeners.entries()) {
-        if (k === eventSession || (k.length < eventSession.length && eventSession.startsWith(k))) {
-          for (const fn of s) targets.add(fn);
+      // EB-11: route strictly to exact key match or explicitly resolved short-ID aliases (never arbitrary prefix match!).
+      const exactSet = this.liveListeners.get(eventSession);
+      if (exactSet) {
+        for (const fn of exactSet) targets.add(fn);
+      }
+      for (const [aliasKey, resolved] of this.named.entries()) {
+        if (aliasKey !== eventSession && resolved.key === eventSession) {
+          const aliasSet = this.liveListeners.get(aliasKey);
+          if (aliasSet) {
+            for (const fn of aliasSet) targets.add(fn);
+          }
         }
       }
       const kind = j.event.kind;
@@ -1336,8 +1721,42 @@ export class UnifloAdapter {
         this.onLiveToolCall && (kind === "tool_call" || kind === "tool_result" || kind === "turn_end"),
       );
       if (!targets.size && !needsToolHook) return;
-      const e = sameAsPage(j.event) ? toConvEvent(j.event) : undefined;
+      let e = sameAsPage(j.event) ? toConvEvent(j.event) : undefined;
       if (e === null) return; // a usage tick or an empty notice: nothing to show
+      // Live SSE local-command coalescing: preserve real command name (e.g. "/cost") on `<local-command-stdout>` events.
+      if (e && e.kind === "system") {
+        const tag = parseSlashCommandTag(e.text);
+        const isModelCmd =
+          e.subtype === "model_switch" ||
+          Boolean(tag && /^\/(?:model|models|switch|effort|thinking|reasoning|reasoning-effort)$/i.test(tag.name));
+        if (tag || e.subtype === "model_switch") {
+          const label = tag?.full ?? e.summary?.replace(/^命令\s+/, "") ?? "命令";
+          if (this.recentCommandBySession.size >= 128 && !this.recentCommandBySession.has(eventSession)) {
+            const oldest = this.recentCommandBySession.keys().next().value;
+            if (oldest !== undefined) this.recentCommandBySession.delete(oldest);
+          }
+          this.recentCommandBySession.set(eventSession, {
+            label,
+            ts: e.ts ?? Date.now(),
+            isModelCmd,
+            id: e.id,
+          });
+        } else if (e.subtype === "command_output" || e.subtype === "command_error") {
+          const recent = this.recentCommandBySession.get(eventSession);
+          if (recent && Math.abs((e.ts ?? Date.now()) - recent.ts) <= 15_000) {
+            this.recentCommandBySession.delete(eventSession);
+            const cleanBody = e.text.replace(ANSI_CLEAN_RE, "").trim();
+            if (isDismissedCommandOutput(cleanBody)) return;
+            const isErr = e.subtype === "command_error" || isCommandErrorOutput(cleanBody);
+            e = {
+              ...e,
+              subtype: isErr ? "command_error" : "command_output",
+              summary: recent.label,
+              text: cleanBody,
+            };
+          }
+        }
+      }
       if (e && (e.kind === "tool_call" || e.kind === "tool_result" || e.kind === "turn_end") && this.onLiveToolCall) {
         this.onLiveToolCall(eventSession, e);
       }
@@ -1432,9 +1851,14 @@ export class UnifloAdapter {
     if (!deferRecompute) this.recomputeAncestors(s.parent);
   }
 
+  private liveSessionSig(s: UnifloSession): string {
+    return `${s.key}:${s.updated_at}:${s.status}:${s.pid ?? ""}:${s.title ?? ""}:${s.usage?.last_context_tokens ?? ""}:${s.usage?.cache_read ?? ""}`;
+  }
+
   private applyLiveSession(s: UnifloSession): void {
-    const before = this.sig();
+    // H4: compare only the affected session/ancestor counters instead of building two 30KB `sig()` strings.
     this.known.set(s.key, sessionSig(s));
+    let changed = false;
     if (!s.parent) {
       const prevParent = this.parentBySession.get(s.key);
       if (prevParent) {
@@ -1445,20 +1869,41 @@ export class UnifloAdapter {
           if (prevKids.size === 0) this.childByParent.delete(prevParent);
         }
         this.recomputeAncestors(prevParent);
+        changed = true;
       }
+      const existingIdx = this.sessions.findIndex((x) => x.key === s.key);
+      const prevEntrySig = existingIdx >= 0 ? this.liveSessionSig(this.sessions[existingIdx]!) : null;
+      const nextEntrySig = this.liveSessionSig(s);
+      if (prevEntrySig !== nextEntrySig) changed = true;
+
       const next = this.sessions.filter((x) => x.key !== s.key);
       let idx = next.findIndex((x) => s.updated_at >= x.updated_at);
       if (idx < 0) idx = next.length;
-      next.splice(idx, 0, s);
-      if (next.length > 300) next.length = 300;
+      if (idx < 300) {
+        next.splice(idx, 0, s);
+        if (next.length > 300) next.length = 300;
+        if (idx !== existingIdx) changed = true;
+      }
       this.sessions = next;
       for (const [k, old] of [...this.named]) {
         if (k === s.key || old.key === s.key) this.named.delete(k);
       }
     } else {
+      const prevParent = this.parentBySession.get(s.key);
+      const prevCount = this.childCounts.get(s.parent);
+      const prevTuple = prevCount ? `${prevCount[0]}/${prevCount[1]}` : "";
+      const prevOldCount = prevParent && prevParent !== s.parent ? this.childCounts.get(prevParent) : undefined;
+      const prevOldTuple = prevOldCount ? `${prevOldCount[0]}/${prevOldCount[1]}` : "";
       this.recordChildSession(s);
+      const nextCount = this.childCounts.get(s.parent);
+      const nextTuple = nextCount ? `${nextCount[0]}/${nextCount[1]}` : "";
+      const nextOldCount = prevParent && prevParent !== s.parent ? this.childCounts.get(prevParent) : undefined;
+      const nextOldTuple = nextOldCount ? `${nextOldCount[0]}/${nextOldCount[1]}` : "";
+      if (prevParent !== s.parent || prevTuple !== nextTuple || prevOldTuple !== nextOldTuple) {
+        changed = true;
+      }
     }
-    if (this.sig() !== before) this.onChange();
+    if (changed) this.onChange();
   }
 
   private wakeAll(): void {
@@ -1594,12 +2039,37 @@ export class UnifloAdapter {
     return res.json();
   }
 
+  /** Exact key lookup first, falling back to short-ID prefix match (never crossing `:` subagent boundaries). */
+  private findSessionExactOrShort(key: string): UnifloSession | undefined {
+    const trimmed = key.trim();
+    if (!trimmed) return undefined;
+    const exactSession = this.sessions.find((x) => x.key === trimmed);
+    if (exactSession) return exactSession;
+    const directNamed = this.named.get(trimmed);
+    if (directNamed && directNamed.key === trimmed) return directNamed;
+    for (const v of this.named.values()) {
+      if (v.key === trimmed) return v;
+    }
+    const colon = trimmed.indexOf(":");
+    const short = colon >= 0 ? trimmed.length - colon - 1 < 32 : trimmed.length < 32;
+    if (!short) return directNamed;
+    const isShortPrefix = (x: UnifloSession) =>
+      x.key.startsWith(trimmed) && x.key.length > trimmed.length && x.key[trimmed.length] !== ":";
+    return (
+      this.sessions.find(isShortPrefix) ??
+      (directNamed && isShortPrefix(directNamed) ? directNamed : undefined) ??
+      [...this.named.values()].find(isShortPrefix)
+    );
+  }
+
   /** A session named by an agent: from the recent list, the named cache, or fetched now for next time. */
   private namedSession(key: string): UnifloSession | undefined {
     // `claude attach <id>` names a short prefix of the id.
-    const short = key.length - key.indexOf(":") - 1 < 32;
-    const hit = (x: UnifloSession) => x.key === key || (short && x.key.startsWith(key));
-    const s = this.sessions.find(hit) ?? this.named.get(key);
+    const colon = key.indexOf(":");
+    const short = colon >= 0 ? key.length - colon - 1 < 32 : key.length < 32;
+    const isPrefixHit = (x: UnifloSession) =>
+      x.key === key || (short && x.key.startsWith(key) && x.key.length > key.length && x.key[key.length] !== ":");
+    const s = this.findSessionExactOrShort(key);
     if (s) return s;
     const wait = this.namedWait.get(key);
     if (wait !== undefined && wait > Date.now()) return undefined;
@@ -1611,19 +2081,104 @@ export class UnifloAdapter {
       } catch (e) {
         if (!short) throw e;
       }
-      const q = new URLSearchParams({ q: key.slice(key.indexOf(":") + 1), limit: "10" });
-      const found = ((await this.get(`/v1/sessions?${q}`)) as UnifloSession[]).filter(hit);
+      const q = new URLSearchParams({ q: key.slice(colon + 1), limit: "10" });
+      const found = ((await this.get(`/v1/sessions?${q}`)) as UnifloSession[]).filter(isPrefixHit);
+      const exact = found.find((x) => x.key === key);
+      if (exact) return exact;
       return found.length === 1 ? found[0] : undefined;
     };
     void lookup()
       .then((found) => {
-        if (!found || !hit(found)) return;
+        if (!found || !isPrefixHit(found)) return;
         this.named.set(key, found);
         this.namedWait.delete(key);
         this.onChange();
       })
       .catch(() => {});
     return undefined;
+  }
+
+  private scheduleAsyncTranscriptMetaRefresh(sessionKey: string, rawSource: string, updatedAt: number): void {
+    if (this.transcriptMetaInflight.has(sessionKey)) return;
+    const resolvedSource = resolveTranscriptPath(rawSource);
+    if (!resolvedSource) return;
+    this.transcriptMetaInflight.add(sessionKey);
+
+    void (async () => {
+      try {
+        const now = Date.now();
+        const st = await statAsync(resolvedSource).catch(() => null);
+        if (!st || !st.isFile()) return;
+        const prev = this.transcriptMetaCache.get(sessionKey);
+        if (prev && prev.ino === st.ino && prev.size === st.size && prev.mtimeMs === st.mtimeMs) {
+          prev.updatedAt = updatedAt;
+          prev.lastAsyncCheckAt = now;
+          return;
+        }
+        let parsed: { model?: string; thinkingLevel?: string; queuedItems?: string[]; hasQueueOp: boolean };
+        const fh = await openAsync(resolvedSource, "r");
+        try {
+          const canIncremental =
+            Boolean(prev) &&
+            prev!.ino === st.ino &&
+            typeof prev!.lastReadOffset === "number" &&
+            st.size > prev!.lastReadOffset &&
+            st.size - prev!.lastReadOffset <= 128 * 1024 &&
+            !prev!.hasQueueOp;
+          if (canIncremental) {
+            const deltaLen = st.size - prev!.lastReadOffset!;
+            const deltaBuf = Buffer.allocUnsafe(deltaLen);
+            const { bytesRead } = await fh.read(deltaBuf, 0, deltaLen, prev!.lastReadOffset!);
+            const deltaText = deltaBuf.subarray(0, bytesRead).toString("utf8");
+            if (deltaText.includes('"queue-operation"')) {
+              const fullText = await readCompleteTailTextAsync(fh, st.size, DEFAULT_TRANSCRIPT_TAIL_BYTES);
+              parsed = parseJsonlTailText(fullText);
+            } else {
+              const deltaParsed = parseJsonlTailText(deltaText);
+              parsed = {
+                model: deltaParsed.model ?? prev!.model,
+                thinkingLevel: deltaParsed.thinkingLevel ?? prev!.thinkingLevel,
+                hasQueueOp: false,
+              };
+            }
+          } else {
+            const fullText = await readCompleteTailTextAsync(fh, st.size, DEFAULT_TRANSCRIPT_TAIL_BYTES);
+            parsed = parseJsonlTailText(fullText);
+          }
+        } finally {
+          await fh.close();
+        }
+
+        const nextMeta = {
+          updatedAt,
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          ino: st.ino,
+          lastReadOffset: st.size,
+          lastAsyncCheckAt: now,
+          hasQueueOp: parsed.hasQueueOp,
+          ...(parsed.model ? { model: parsed.model } : {}),
+          ...(parsed.thinkingLevel ? { thinkingLevel: parsed.thinkingLevel } : {}),
+          ...(parsed.queuedItems ? { queuedItems: parsed.queuedItems } : {}),
+        };
+        const changed =
+          prev?.model !== nextMeta.model ||
+          prev?.thinkingLevel !== nextMeta.thinkingLevel ||
+          JSON.stringify(prev?.queuedItems ?? null) !== JSON.stringify(nextMeta.queuedItems ?? null);
+        if (this.transcriptMetaCache.has(sessionKey)) {
+          this.transcriptMetaCache.delete(sessionKey);
+        } else if (this.transcriptMetaCache.size >= MAX_TRANSCRIPT_META_CACHE) {
+          const oldestKey = this.transcriptMetaCache.keys().next().value;
+          if (oldestKey !== undefined) this.transcriptMetaCache.delete(oldestKey);
+        }
+        this.transcriptMetaCache.set(sessionKey, nextMeta);
+        if (changed) this.onChange();
+      } catch {
+        /* ignore transient file read races */
+      } finally {
+        this.transcriptMetaInflight.delete(sessionKey);
+      }
+    })();
   }
 
   /**
@@ -1649,17 +2204,37 @@ export class UnifloAdapter {
     created: Map<string, number> = new Map(),
     statusMsgs: Map<string, string> = new Map(),
     noNativeStatus?: Set<string>,
+    clearedSessions?: Map<string, { at: number; prevSessionKey?: string }>,
   ): Agent[] {
     if (!this.sessions.length) return agents;
     const isShellOrExited = (a: Agent): boolean =>
       Boolean(a.isShell || (a as Agent & { exitedToShell?: boolean }).exitedToShell);
-    const fits = (a: Agent, s: UnifloSession): boolean => {
+    const isBlockedByClear = (a: Agent, s: UnifloSession): boolean => {
+      const cleared = clearedSessions?.get(a.key);
+      if (!cleared) return false;
+      if (cleared.prevSessionKey && s.key === cleared.prevSessionKey && s.updated_at <= cleared.at + 500) {
+        return true;
+      }
+      if (s.updated_at <= cleared.at && (s.started_at ?? 0) < cleared.at - 2000) {
+        return true;
+      }
+      return false;
+    };
+    const effectiveBorn = (a: Agent): number | undefined => {
       const born = created.get(a.key);
+      const cleared = clearedSessions?.get(a.key)?.at;
+      if (born && cleared) return Math.max(born, cleared);
+      return cleared ?? born;
+    };
+    const fits = (a: Agent, s: UnifloSession): boolean => {
+      if (isBlockedByClear(a, s)) return false;
+      const born = effectiveBorn(a);
       if (!born) return true;
       return (s.started_at ?? 0) >= born - BORN_SLACK_MS || s.updated_at > born;
     };
     const startedNearOrAfterBorn = (a: Agent, s: UnifloSession): boolean => {
-      const born = created.get(a.key);
+      if (isBlockedByClear(a, s)) return false;
+      const born = effectiveBorn(a);
       if (!born || !s.started_at) return true;
       return s.started_at >= born - 120_000;
     };
@@ -1685,23 +2260,33 @@ export class UnifloAdapter {
     }
     const used = new Set<string>();
     const matched = new Map<string, UnifloSession>();
+    const explicitHintMiss = new Set<string>();
 
     const wanted = new Set(hints.values());
     for (const k of this.named.keys()) if (!wanted.has(k)) this.named.delete(k);
     for (const a of agents) {
       if (isShellOrExited(a)) continue;
       const key = hints.get(a.key);
-      const s = key ? this.namedSession(key) : undefined;
+      if (!key) continue;
+      const s = this.namedSession(key);
       if (s && !used.has(s.key)) {
-        matched.set(a.key, s);
-        used.add(s.key);
+        if (!isBlockedByClear(a, s)) {
+          matched.set(a.key, s);
+          used.add(s.key);
+        } else {
+          explicitHintMiss.add(a.key);
+        }
+      } else if (!s) {
+        // Explicit session hint not yet in Uniflo (e.g. rotated after /clear): FORBID falling through
+        // to Pass 1a/1b/2/3 so the old pre-/clear session is NEVER re-bound!
+        explicitHintMiss.add(a.key);
       }
     }
 
     const antigravitySiblingFitsBetter = (a: Agent, s: UnifloSession, born: number, h: string | undefined): boolean => {
       if (h !== "antigravity" || !a.cwd || !s.started_at) return false;
       return agents.some((b) => {
-        if (b === a || isShellOrExited(b) || matched.has(b.key)) return false;
+        if (b === a || isShellOrExited(b) || matched.has(b.key) || explicitHintMiss.has(b.key)) return false;
         if (harnessId(b.harness) !== h || b.cwd !== a.cwd) return false;
         const bBorn = created.get(b.key);
         if (!bBorn) return false;
@@ -1714,11 +2299,11 @@ export class UnifloAdapter {
 
     // Pass 1a: Exact PID match for sessions started near or after terminal creation.
     for (const a of agents) {
-      if (isShellOrExited(a) || matched.has(a.key)) continue;
+      if (isShellOrExited(a) || matched.has(a.key) || explicitHintMiss.has(a.key)) continue;
       const pid = pids.get(a.key);
       const s = pid ? byPid.get(pid) : undefined;
-      if (!s || used.has(s.key)) continue;
-      const born = created.get(a.key);
+      if (!s || used.has(s.key) || isBlockedByClear(a, s)) continue;
+      const born = effectiveBorn(a);
       const h = harnessId(a.harness);
       if (born && s.started_at) {
         if (!startedNearOrAfterBorn(a, s)) continue;
@@ -1731,11 +2316,11 @@ export class UnifloAdapter {
     // Pass 1b: Exact PID match for interactive resume (session started earlier than terminal,
     // updated after terminal creation, and best root session for this PID), keeping sibling guards.
     for (const a of agents) {
-      if (isShellOrExited(a) || matched.has(a.key)) continue;
+      if (isShellOrExited(a) || matched.has(a.key) || explicitHintMiss.has(a.key)) continue;
       const pid = pids.get(a.key);
       const s = pid ? byPid.get(pid) : undefined;
-      if (!s || used.has(s.key) || s.pid !== pid) continue;
-      const born = created.get(a.key);
+      if (!s || used.has(s.key) || s.pid !== pid || isBlockedByClear(a, s)) continue;
+      const born = effectiveBorn(a);
       if (!born || !s.started_at || startedNearOrAfterBorn(a, s)) continue;
       const h = harnessId(a.harness);
       const allowInteractiveResume =
@@ -1745,6 +2330,7 @@ export class UnifloAdapter {
             b !== a &&
             !isShellOrExited(b) &&
             !matched.has(b.key) &&
+            !explicitHintMiss.has(b.key) &&
             harnessId(b.harness) === h &&
             b.cwd === a.cwd &&
             (created.get(b.key) ?? Infinity) <= s.started_at! + 120_000,
@@ -1758,7 +2344,9 @@ export class UnifloAdapter {
     const weekAgo = Date.now() - 7 * 86400_000;
 
     // Step 1.5a: Disambiguate same-(harness, cwd) agents by live status message snippet against title/preview.
-    const msgLeft = agents.filter((a) => !isShellOrExited(a) && !matched.has(a.key) && a.cwd && harnessId(a.harness));
+    const msgLeft = agents.filter(
+      (a) => !isShellOrExited(a) && !matched.has(a.key) && !explicitHintMiss.has(a.key) && a.cwd && harnessId(a.harness),
+    );
     for (const a of msgLeft) {
       const h = harnessId(a.harness);
       const snip = normStatusMsg(statusMsgs.get(a.key));
@@ -1781,22 +2369,28 @@ export class UnifloAdapter {
     // Step 1.5b: 1:1 creation-time window pairing for concurrent agents in the same (harness, cwd).
     const timeGroups = new Map<string, Agent[]>();
     for (const a of agents) {
-      if (isShellOrExited(a) || matched.has(a.key) || !a.cwd || !created.get(a.key)) continue;
+      if (isShellOrExited(a) || matched.has(a.key) || explicitHintMiss.has(a.key) || !a.cwd || !effectiveBorn(a)) continue;
       const h = harnessId(a.harness);
       if (!h) continue;
       const k = `${h}\u0000${a.cwd}`;
-      timeGroups.set(k, [...(timeGroups.get(k) ?? []), a]);
+      let list = timeGroups.get(k);
+      if (!list) {
+        list = [];
+        timeGroups.set(k, list);
+      }
+      list.push(a);
     }
     for (const [k, rawGroup] of timeGroups) {
       const [h, cwd] = k.split("\u0000");
-      const group = [...rawGroup].sort((x, y) => created.get(x.key)! - created.get(y.key)!);
+      const group = [...rawGroup].sort((x, y) => effectiveBorn(x)! - effectiveBorn(y)!);
       const pool = this.sessions
         .filter((s) => s.harness === h && s.cwd === cwd && !used.has(s.key) && s.updated_at > weekAgo && typeof s.started_at === "number" && s.started_at > 0)
         .sort((x, y) => x.started_at! - y.started_at!);
       if (!pool.length) continue;
 
       const inWindow = (a: Agent, s: UnifloSession) => {
-        const born = created.get(a.key)!;
+        if (isBlockedByClear(a, s)) return false;
+        const born = effectiveBorn(a)!;
         const st = s.started_at!;
         return st >= born - 15_000 && st <= born + 180_000;
       };
@@ -1828,10 +2422,10 @@ export class UnifloAdapter {
         remAgents.length === remSessions.length &&
         remAgents.every((a, idx) => inWindow(a, remSessions[idx]!))
       ) {
-        const baseOffset = remSessions[0]!.started_at! - created.get(remAgents[0]!.key)!;
+        const baseOffset = remSessions[0]!.started_at! - effectiveBorn(remAgents[0]!)!;
         const monotonicConsistent = remAgents.every((a, idx) => {
           const s = remSessions[idx]!;
-          const deltaDiff = Math.abs(s.started_at! - created.get(a.key)! - baseOffset);
+          const deltaDiff = Math.abs(s.started_at! - effectiveBorn(a)! - baseOffset);
           return deltaDiff <= 30_000;
         });
         if (monotonicConsistent) {
@@ -1846,11 +2440,16 @@ export class UnifloAdapter {
 
     const groups = new Map<string, Agent[]>();
     for (const a of agents) {
-      if (isShellOrExited(a) || matched.has(a.key) || !a.cwd) continue;
+      if (isShellOrExited(a) || matched.has(a.key) || explicitHintMiss.has(a.key) || !a.cwd) continue;
       const h = harnessId(a.harness);
       if (!h) continue;
       const k = `${h}\u0000${a.cwd}`;
-      groups.set(k, [...(groups.get(k) ?? []), a]);
+      let list = groups.get(k);
+      if (!list) {
+        list = [];
+        groups.set(k, list);
+      }
+      list.push(a);
     }
     for (const [k, group] of groups) {
       if (group.length !== 1) continue;
@@ -1864,7 +2463,9 @@ export class UnifloAdapter {
     }
 
     const sameTitle = (a?: string, b?: string) => !!a && !!b && a.length >= 6 && b.length >= 6 && (a === b || a.startsWith(b) || b.startsWith(a));
-    const left = agents.filter((a) => !isShellOrExited(a) && !matched.has(a.key) && a.cwd && a.title && harnessId(a.harness));
+    const left = agents.filter(
+      (a) => !isShellOrExited(a) && !matched.has(a.key) && !explicitHintMiss.has(a.key) && a.cwd && a.title && harnessId(a.harness),
+    );
     for (const a of left) {
       const h = harnessId(a.harness);
       if (left.some((b) => b !== a && harnessId(b.harness) === h && b.cwd === a.cwd && sameTitle(b.title, a.title))) continue;
@@ -1877,38 +2478,51 @@ export class UnifloAdapter {
       used.add(cands[0]!.key);
     }
 
+    const nowMs = Date.now();
     return agents.map((a) => {
       const s = matched.get(a.key);
       if (!s) return a;
       const kids = this.childCounts.get(s.key);
       let meta = this.transcriptMetaCache.get(s.key);
       if (s.source?.trim()) {
-        let mtimeMs: number | undefined;
-        let size: number | undefined;
-        if (a.status === "working" || a.status === "blocked") {
-          const resolvedSource = resolveTranscriptPath(s.source);
-          if (resolvedSource) {
-            try {
-              const st = statSync(resolvedSource);
-              mtimeMs = st.mtimeMs;
-              size = st.size;
-            } catch {
-              /* ignore stat race */
+        if (this.asyncTranscriptMeta) {
+          // H1: pure in-memory read on 100ms publishNow(); trigger throttled async incremental tail refresh off the main loop.
+          const isActive = a.status === "working" || a.status === "blocked";
+          const needsRefresh =
+            !meta ||
+            meta.updatedAt !== s.updated_at ||
+            (isActive && nowMs - (meta.lastAsyncCheckAt ?? 0) >= 1_200);
+          if (needsRefresh) {
+            this.scheduleAsyncTranscriptMetaRefresh(s.key, s.source, s.updated_at);
+          }
+        } else {
+          let mtimeMs: number | undefined;
+          let size: number | undefined;
+          if (a.status === "working" || a.status === "blocked") {
+            const resolvedSource = resolveTranscriptPath(s.source);
+            if (resolvedSource) {
+              try {
+                const st = statSync(resolvedSource);
+                mtimeMs = st.mtimeMs;
+                size = st.size;
+              } catch {
+                /* ignore stat race */
+              }
             }
           }
-        }
-        const statChanged =
-          mtimeMs !== undefined && size !== undefined && meta !== undefined && (meta.mtimeMs !== mtimeMs || meta.size !== size);
-        if (!meta || meta.updatedAt !== s.updated_at || statChanged) {
-          const read = readJsonlModelAndThinkingTail(s.source);
-          meta = { updatedAt: s.updated_at, mtimeMs, size, ...read };
-          if (this.transcriptMetaCache.has(s.key)) {
-            this.transcriptMetaCache.delete(s.key);
-          } else if (this.transcriptMetaCache.size >= MAX_TRANSCRIPT_META_CACHE) {
-            const oldestKey = this.transcriptMetaCache.keys().next().value;
-            if (oldestKey !== undefined) this.transcriptMetaCache.delete(oldestKey);
+          const statChanged =
+            mtimeMs !== undefined && size !== undefined && meta !== undefined && (meta.mtimeMs !== mtimeMs || meta.size !== size);
+          if (!meta || meta.updatedAt !== s.updated_at || statChanged) {
+            const read = readJsonlModelAndThinkingTail(s.source);
+            meta = { updatedAt: s.updated_at, mtimeMs, size, ...read };
+            if (this.transcriptMetaCache.has(s.key)) {
+              this.transcriptMetaCache.delete(s.key);
+            } else if (this.transcriptMetaCache.size >= MAX_TRANSCRIPT_META_CACHE) {
+              const oldestKey = this.transcriptMetaCache.keys().next().value;
+              if (oldestKey !== undefined) this.transcriptMetaCache.delete(oldestKey);
+            }
+            this.transcriptMetaCache.set(s.key, meta);
           }
-          this.transcriptMetaCache.set(s.key, meta);
         }
       } else {
         meta = undefined;
@@ -1999,9 +2613,10 @@ export class UnifloAdapter {
     if (!trimmed) return null;
     const colon = trimmed.indexOf(":");
     const short = colon >= 0 ? trimmed.length - colon - 1 < 32 : trimmed.length < 32;
-    const hit = (x: UnifloSession) => x.key === trimmed || (short && x.key.startsWith(trimmed));
+    const hit = (x: UnifloSession) =>
+      x.key === trimmed || (short && x.key.startsWith(trimmed) && x.key.length > trimmed.length && x.key[trimmed.length] !== ":");
 
-    const cached = this.sessions.find(hit) ?? this.named.get(trimmed) ?? [...this.named.values()].find(hit);
+    const cached = this.findSessionExactOrShort(trimmed);
     if (cached) return cached;
 
     try {
@@ -2129,10 +2744,7 @@ export class UnifloAdapter {
   } | null {
     const trimmed = sessionKey.trim();
     if (!trimmed) return null;
-    const colon = trimmed.indexOf(":");
-    const short = colon >= 0 ? trimmed.length - colon - 1 < 32 : trimmed.length < 32;
-    const hit = (x: UnifloSession) => x.key === trimmed || (short && x.key.startsWith(trimmed));
-    const s = this.sessions.find(hit) ?? this.named.get(trimmed) ?? [...this.named.values()].find(hit);
+    const s = this.findSessionExactOrShort(trimmed);
     const u = s?.usage;
     if (!s || !u) return null;
     const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowRight, Check, ChevronLeft, ChevronRight, CornerDownLeft, HelpCircle, PencilLine, Terminal, X } from "lucide-react";
 import type { AskQuestionDeckState, DeckChoiceEntry } from "../lib/askQuestion";
+import { useImeKeyGuard } from "../lib/composerKeys";
 import { PocketBadge } from "./PocketUI";
 
 export function AskQuestionDeck({
@@ -22,6 +23,7 @@ export function AskQuestionDeck({
   const [writeInText, setWriteInText] = useState("");
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const writeInIme = useImeKeyGuard();
 
   useEffect(() => {
     setWriteInEntry(null);
@@ -177,8 +179,10 @@ export function AskQuestionDeck({
             value={writeInText}
             onChange={(e) => setWriteInText(e.target.value)}
             placeholder="输入你的自定义回答，按 Enter 直接发往终端…"
+            {...writeInIme.compositionProps}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+              if (writeInIme.isBlocked(e)) return;
+              if (e.key === "Enter") {
                 e.preventDefault();
                 void submitCustom();
               } else if (e.key === "Escape") {

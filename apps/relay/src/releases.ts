@@ -26,6 +26,7 @@ const ASSET_RE = /^[A-Za-z0-9._-]+$/;
 const METADATA_ASSETS = new Set(["SHA256SUMS", "RELEASE-MANIFEST.json", "RELEASE-NOTES.md"]);
 const ALLOWED_EXT_RE = /\.(?:dmg|apk|ipa|hap|msi|exe|deb|AppImage|tar\.gz|zip)$/i;
 const MAX_ASSET_BYTES = 500 * 1024 * 1024;
+export const MAX_UI_BUNDLE_UNCOMPRESSED_BYTES = 256 * 1024 * 1024;
 const MAX_CACHED_VERSIONS = 3;
 const HEAD_TIMEOUT_MS = 12_000;
 const STALL_TIMEOUT_MS = 20_000;
@@ -47,6 +48,8 @@ export interface ReleaseCacheOptions {
   onUiBundleSynced?: (info: { version: string; webDir: string; adminDir: string }) => void;
   /** Invoked whenever a strictly newer release version than prior known state is observed. */
   onNewRelease?: (version: string) => void;
+  /** Maximum uncompressed tar size allowed during UI bundle gunzip (default 256 MiB). */
+  maxUiBundleUncompressedBytes?: number;
   log?: (msg: string) => void;
 }
 
@@ -127,7 +130,10 @@ export class ReleaseCache {
   private readonly onUiBundleSynced?: (info: { version: string; webDir: string; adminDir: string }) => void;
   private readonly autoSyncUiBundles: boolean;
   private readonly serverVer: string | null;
+  private readonly maxUiBundleUncompressedBytes: number;
   private inflight = new Map<string, Promise<string>>();
+  private activeDownloads = new Map<string, number>();
+  private pruneDeferred = false;
   private uiSyncInflight = new Map<string, Promise<boolean>>();
   private failedUiSync404 = new Set<string>();
   private latestKnown: string | null;
@@ -155,6 +161,10 @@ export class ReleaseCache {
     this.onNewRelease = opts.onNewRelease;
     this.onUiBundleSynced = opts.onUiBundleSynced;
     this.autoSyncUiBundles = opts.autoSyncUiBundles ?? (!this.ephemeral && !this.upstreamBases?.length);
+    this.maxUiBundleUncompressedBytes =
+      typeof opts.maxUiBundleUncompressedBytes === "number" && opts.maxUiBundleUncompressedBytes > 0
+        ? Math.floor(opts.maxUiBundleUncompressedBytes)
+        : MAX_UI_BUNDLE_UNCOMPRESSED_BYTES;
     const baseVer = opts.serverVersion?.trim().replace(/^v/i, "") ?? "";
     this.serverVer = SEMVER_RE.test(baseVer) ? baseVer : null;
     this.latestKnown = this.serverVer;
@@ -222,16 +232,25 @@ export class ReleaseCache {
 
     const job = (async (): Promise<boolean> => {
       const verTag = `v${version}`;
-      let tarPath: string;
+      const releaseTag = this.acquireTag(tag);
+      let entries;
       try {
-        tarPath = await this.ensureCached(tag, asset, source?.sha256);
-      } catch (err) {
-        if (err instanceof ReleaseHttpError && err.status === 404) {
-          this.failedUiSync404.add(assetKey);
+        let tarPath: string;
+        try {
+          tarPath = await this.ensureCached(tag, asset, source?.sha256);
+        } catch (err) {
+          if (err instanceof ReleaseHttpError && err.status === 404) {
+            this.failedUiSync404.add(assetKey);
+          }
+          throw err;
         }
-        throw err;
+        const tarBuf = gunzipSync(readFileSync(tarPath), {
+          maxOutputLength: this.maxUiBundleUncompressedBytes,
+        });
+        entries = readTar(tarBuf);
+      } finally {
+        releaseTag();
       }
-      const entries = readTar(gunzipSync(readFileSync(tarPath)));
       mkdirSync(this.uiBundlesDir, { recursive: true });
       const stageDir = join(this.uiBundlesDir, `.stage-${verTag}-${randomBytes(4).toString("hex")}`);
       const stageWeb = join(stageDir, "web");
@@ -554,69 +573,84 @@ export class ReleaseCache {
       return;
     }
 
-    let filePath: string;
+    const releaseTag = this.acquireTag(tag);
     try {
-      filePath = await this.ensureCached(tag, asset);
-    } catch (err) {
-      const status = err instanceof ReleaseHttpError ? err.status : 502;
-      const msg = err instanceof Error ? err.message : String(err);
-      this.log(`releases: ${tag}/${asset} failed (${status}): ${msg}`);
-      if (!res.headersSent) {
-        this.sendJsonError(res, status, status === 404 ? "not_found" : "upstream_error", msg);
+      let filePath: string;
+      let st: ReturnType<typeof statSync>;
+      try {
+        filePath = await this.ensureCached(tag, asset);
+        try {
+          st = statSync(filePath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+            filePath = await this.ensureCached(tag, asset);
+            st = statSync(filePath);
+          } else {
+            throw err;
+          }
+        }
+      } catch (err) {
+        const status = err instanceof ReleaseHttpError ? err.status : 502;
+        const msg = err instanceof Error ? err.message : String(err);
+        this.log(`releases: ${tag}/${asset} failed (${status}): ${msg}`);
+        if (!res.headersSent) {
+          this.sendJsonError(res, status, status === 404 ? "not_found" : "upstream_error", msg);
+        }
+        return;
       }
-      return;
-    }
 
-    const st = statSync(filePath);
-    const total = st.size;
-    const etag = `"${total.toString(16)}-${Math.trunc(st.mtimeMs).toString(16)}"`;
-    const range = parseByteRange(req.headers.range, total);
-    if (range === "invalid") {
-      res.writeHead(416, {
-        "Content-Range": `bytes */${total}`,
+      const total = st.size;
+      const etag = `"${total.toString(16)}-${Math.trunc(st.mtimeMs).toString(16)}"`;
+      const range = parseByteRange(req.headers.range, total);
+      if (range === "invalid") {
+        res.writeHead(416, {
+          "Content-Range": `bytes */${total}`,
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "no-store",
+        });
+        res.end();
+        return;
+      }
+
+      const commonHeaders: Record<string, string | number> = {
+        "Content-Type": contentTypeFor(asset),
         "Accept-Ranges": "bytes",
-        "Cache-Control": "no-store",
-      });
-      res.end();
-      return;
-    }
+        ETag: etag,
+        "Cache-Control": METADATA_ASSETS.has(asset) ? "public, max-age=300" : "public, max-age=86400",
+        "X-Content-Type-Options": "nosniff",
+      };
 
-    const commonHeaders: Record<string, string | number> = {
-      "Content-Type": contentTypeFor(asset),
-      "Accept-Ranges": "bytes",
-      ETag: etag,
-      "Cache-Control": METADATA_ASSETS.has(asset) ? "public, max-age=300" : "public, max-age=86400",
-      "X-Content-Type-Options": "nosniff",
-    };
+      if (range) {
+        const len = range.end - range.start + 1;
+        res.writeHead(206, {
+          ...commonHeaders,
+          "Content-Length": len,
+          "Content-Range": `bytes ${range.start}-${range.end}/${total}`,
+        });
+        if (req.method === "HEAD") {
+          res.end();
+          return;
+        }
+        await this.streamRange(res, filePath, range.start, range.end);
+        return;
+      }
 
-    if (range) {
-      const len = range.end - range.start + 1;
-      res.writeHead(206, {
+      res.writeHead(200, {
         ...commonHeaders,
-        "Content-Length": len,
-        "Content-Range": `bytes ${range.start}-${range.end}/${total}`,
+        "Content-Length": total,
       });
       if (req.method === "HEAD") {
         res.end();
         return;
       }
-      await this.streamRange(res, filePath, range.start, range.end);
-      return;
+      if (total === 0) {
+        res.end();
+        return;
+      }
+      await this.streamRange(res, filePath, 0, total - 1);
+    } finally {
+      releaseTag();
     }
-
-    res.writeHead(200, {
-      ...commonHeaders,
-      "Content-Length": total,
-    });
-    if (req.method === "HEAD") {
-      res.end();
-      return;
-    }
-    if (total === 0) {
-      res.end();
-      return;
-    }
-    await this.streamRange(res, filePath, 0, total - 1);
   }
 
   private streamRange(res: ServerResponse, filePath: string, start: number, end: number): Promise<void> {
@@ -645,19 +679,79 @@ export class ReleaseCache {
     res.end(JSON.stringify({ error: { code, message } }));
   }
 
+  private acquireTag(tag: string): () => void {
+    this.activeDownloads.set(tag, (this.activeDownloads.get(tag) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = (this.activeDownloads.get(tag) ?? 1) - 1;
+      if (next <= 0) {
+        this.activeDownloads.delete(tag);
+        if (this.pruneDeferred) {
+          this.pruneDeferred = false;
+          this.pruneOldVersions();
+        }
+      } else {
+        this.activeDownloads.set(tag, next);
+      }
+    };
+  }
+
+  private sha256File(filePath: string): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const h = createHash("sha256");
+      const rs = createReadStream(filePath);
+      rs.on("error", reject);
+      rs.on("data", (chunk: Buffer | string) => h.update(chunk));
+      rs.on("end", () => resolve(h.digest("hex").toLowerCase()));
+    });
+  }
+
+  private async cachedFileMatches(dest: string, overrideSha: string | null): Promise<boolean> {
+    if (!existsSync(dest)) return false;
+    try {
+      if (!statSync(dest).isFile()) return false;
+    } catch {
+      return false;
+    }
+    if (!overrideSha) return true;
+    try {
+      const actual = await this.sha256File(dest);
+      if (actual === overrideSha) return true;
+      try {
+        unlinkSync(dest);
+      } catch {
+        // ignore cleanup failure
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
   async ensureCached(tag: string, asset: string, expectedShaOverride?: string): Promise<string> {
     const tagDir = join(this.dir, tag);
     const dest = join(tagDir, asset);
-    if (existsSync(dest)) {
-      const st = statSync(dest);
-      if (st.isFile()) return dest;
+    const overrideSha =
+      expectedShaOverride && /^[0-9a-f]{64}$/i.test(expectedShaOverride)
+        ? expectedShaOverride.toLowerCase()
+        : null;
+    if (await this.cachedFileMatches(dest, overrideSha)) {
+      return dest;
     }
 
     const key = `${tag}/${asset}`;
     const existing = this.inflight.get(key);
-    if (existing) return existing;
+    if (existing) {
+      const path = await existing;
+      if (overrideSha && !(await this.cachedFileMatches(path, overrideSha))) {
+        throw new ReleaseHttpError(502, `安装包 SHA-256 校验不一致（期望 ${overrideSha.slice(0, 12)}）`);
+      }
+      return path;
+    }
 
-    const job = this.fetchAndCache(tag, asset, tagDir, dest, expectedShaOverride).finally(() => {
+    const job = this.fetchAndCache(tag, asset, tagDir, dest, overrideSha ?? undefined).finally(() => {
       if (this.inflight.get(key) === job) this.inflight.delete(key);
     });
     this.inflight.set(key, job);
@@ -674,13 +768,20 @@ export class ReleaseCache {
 
   private async fetchExpectedSha(tag: string, asset: string): Promise<string | null> {
     if (METADATA_ASSETS.has(asset)) return null;
+    let sumsPath: string;
     try {
-      const sumsPath = await this.ensureCached(tag, "SHA256SUMS");
-      const sums = parseSha256Sums(readFileSync(sumsPath, "utf8"));
-      return sums[asset] ?? null;
-    } catch {
-      return null;
+      sumsPath = await this.ensureCached(tag, "SHA256SUMS");
+    } catch (err) {
+      const status = err instanceof ReleaseHttpError ? err.status : 502;
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new ReleaseHttpError(status, `无法获取校验清单 SHA256SUMS：${detail}`);
     }
+    const sums = parseSha256Sums(readFileSync(sumsPath, "utf8"));
+    const expected = sums[asset];
+    if (!expected) {
+      throw new ReleaseHttpError(502, `校验清单 SHA256SUMS 缺少 ${asset} 的校验和`);
+    }
+    return expected;
   }
 
   private async fetchAndCache(
@@ -690,14 +791,17 @@ export class ReleaseCache {
     dest: string,
     expectedShaOverride?: string,
   ): Promise<string> {
-    if (existsSync(dest)) {
-      const st = statSync(dest);
-      if (st.isFile()) return dest;
-    }
-    const expectedSha =
+    const overrideSha =
       expectedShaOverride && /^[0-9a-f]{64}$/i.test(expectedShaOverride)
         ? expectedShaOverride.toLowerCase()
-        : await this.fetchExpectedSha(tag, asset);
+        : null;
+    if (await this.cachedFileMatches(dest, overrideSha)) {
+      return dest;
+    }
+    const expectedSha = overrideSha ?? (await this.fetchExpectedSha(tag, asset));
+    if (!METADATA_ASSETS.has(asset) && !expectedSha) {
+      throw new ReleaseHttpError(502, `安装包缺少可用的 SHA-256 校验和：${asset}`);
+    }
     mkdirSync(tagDir, { recursive: true });
 
     const candidates = this.upstreamCandidates(tag, asset);
@@ -813,6 +917,9 @@ export class ReleaseCache {
         const slash = k.indexOf("/");
         if (slash > 0) activeTags.add(k.slice(0, slash));
       }
+      for (const [tag, count] of this.activeDownloads) {
+        if (count > 0) activeTags.add(tag);
+      }
       const dirs = readdirSync(this.dir, { withFileTypes: true })
         .filter((d) => d.isDirectory() && TAG_RE.test(d.name))
         .map((d) => {
@@ -823,8 +930,12 @@ export class ReleaseCache {
 
       let kept = 0;
       for (const d of dirs) {
-        if (kept < MAX_CACHED_VERSIONS || activeTags.has(d.name)) {
+        if (kept < MAX_CACHED_VERSIONS) {
           kept += 1;
+          continue;
+        }
+        if (activeTags.has(d.name)) {
+          this.pruneDeferred = true;
           continue;
         }
         rmSync(d.full, { recursive: true, force: true });

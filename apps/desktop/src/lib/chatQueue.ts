@@ -1,8 +1,16 @@
 import { useEffect, useMemo } from "react";
-import { buildHarnessSwitchCommands, sameMessage, stripModelEffortSuffix, type Agent } from "@herdr-pocket/protocol";
+import {
+  buildHarnessSwitchCommands,
+  sameMessage,
+  stripModelEffortSuffix,
+  type Agent,
+  type SlashCommandEffect,
+} from "@herdr-pocket/protocol";
 import { composeTextWithAttachments } from "./chatImages";
 import {
+  dedupeCapturedAgainstRows,
   filterTerminalQueuedItems,
+  reconcileOutgoingGated,
   reconcileOutgoingSends,
   shouldAutoDrainQueue,
   type OutgoingSendLike,
@@ -22,7 +30,19 @@ import { allAgents, createStore, liveStore } from "./store";
 import { uploadRemoteFile } from "./uploadLargeFile";
 import { registerWorkspaceSection, scheduleWorkspacePersist } from "./workspacePersist";
 
-export { filterTerminalQueuedItems, reconcileOutgoingSends, shouldAutoDrainQueue, type OutgoingSendLike };
+export {
+  dedupeCapturedAgainstRows,
+  filterTerminalQueuedItems,
+  reconcileOutgoingGated,
+  reconcileOutgoingSends,
+  shouldAutoDrainQueue,
+  type OutgoingSendLike,
+};
+
+export interface SendPromptOptions {
+  harness?: string;
+  seenUserRowIds?: readonly string[];
+}
 
 export type DeliveryMode = "auto" | "steer" | "interrupt";
 
@@ -68,6 +88,48 @@ export interface CapturedCommandEntry {
 interface InjectedTerminalRecord {
   text: string;
   at: number;
+}
+
+/** Returns only terminal-injected entries still within the 15s TTL window (`CLI-P1-10`). */
+export function getFreshInjectedTerminalTexts(
+  records: readonly InjectedTerminalRecord[],
+  now = Date.now(),
+): Set<string> {
+  const out = new Set<string>();
+  for (const r of records) {
+    if (now - r.at < INJECTED_TERMINAL_TTL_MS) {
+      out.add(r.text);
+    }
+  }
+  return out;
+}
+
+type CommandEffectListener = (agentKey: string, effect: SlashCommandEffect) => void;
+const commandEffectListeners = new Set<CommandEffectListener>();
+const cancelledSendIds = new Set<string>();
+const injectedPruneTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+export function subscribeCommandEffect(fn: CommandEffectListener): () => void {
+  commandEffectListeners.add(fn);
+  return () => {
+    commandEffectListeners.delete(fn);
+  };
+}
+
+function emitCommandEffect(agentKey: string, effect: SlashCommandEffect): void {
+  for (const fn of commandEffectListeners) {
+    try {
+      fn(agentKey, effect);
+    } catch {
+      // isolate listener errors
+    }
+  }
+}
+
+function isOutgoingStillActive(agentKey: string, sendId: string): boolean {
+  if (cancelledSendIds.has(sendId)) return false;
+  const list = chatQueueStore.get().outgoingByAgent[agentKey];
+  return Boolean(list?.some((x) => x.id === sendId));
 }
 
 interface ChatQueueState {
@@ -323,6 +385,9 @@ export function resetChatQueueForTest(): void {
   }
   inFlightAgents.clear();
   dispatchState.clear();
+  cancelledSendIds.clear();
+  for (const t of injectedPruneTimers.values()) clearTimeout(t);
+  injectedPruneTimers.clear();
   chatQueueStore.set({
     queuedByAgent: {},
     outgoingByAgent: {},
@@ -330,6 +395,58 @@ export function resetChatQueueForTest(): void {
     capturedByAgent: {},
     injectedTerminalByAgent: {},
   });
+}
+
+/** Clears all transient per-agent queue, outgoing, captured, pending-switch, and injected records on session reset/clear/exit. */
+export function clearAgentChatQueueState(agentKey: string): void {
+  const cur = chatQueueStore.get();
+  const prevOutgoing = cur.outgoingByAgent[agentKey];
+  const prevQueued = cur.queuedByAgent[agentKey];
+  const prevCaptured = cur.capturedByAgent[agentKey];
+  const prevSwitch = cur.pendingSwitchByAgent[agentKey];
+  const prevInjected = cur.injectedTerminalByAgent[agentKey];
+
+  if (!prevOutgoing?.length && !prevQueued?.length && !prevCaptured?.length && !prevSwitch && !prevInjected?.length) {
+    return;
+  }
+  if (prevOutgoing) {
+    for (const item of prevOutgoing) {
+      cancelledSendIds.add(item.id);
+      for (const a of item.attachments) revokeAttachment(a);
+    }
+  }
+  if (prevQueued) {
+    for (const item of prevQueued) {
+      for (const a of item.attachments) revokeAttachment(a);
+    }
+  }
+  const timer = injectedPruneTimers.get(agentKey);
+  if (timer) {
+    clearTimeout(timer);
+    injectedPruneTimers.delete(agentKey);
+  }
+  dispatchState.delete(agentKey);
+  chatQueueStore.set((state) => {
+    const nextOutgoing = { ...state.outgoingByAgent };
+    const nextQueued = { ...state.queuedByAgent };
+    const nextCaptured = { ...state.capturedByAgent };
+    const nextSwitch = { ...state.pendingSwitchByAgent };
+    const nextInjected = { ...state.injectedTerminalByAgent };
+    delete nextOutgoing[agentKey];
+    delete nextQueued[agentKey];
+    delete nextCaptured[agentKey];
+    delete nextSwitch[agentKey];
+    delete nextInjected[agentKey];
+    return {
+      ...state,
+      outgoingByAgent: nextOutgoing,
+      queuedByAgent: nextQueued,
+      capturedByAgent: nextCaptured,
+      pendingSwitchByAgent: nextSwitch,
+      injectedTerminalByAgent: nextInjected,
+    };
+  });
+  scheduleWorkspacePersist();
 }
 
 export function dismissCapturedCommand(agentKey: string, id: string): void {
@@ -401,6 +518,7 @@ function updateQueued(
 
 async function deliverOutgoing(send: OutgoingSend, delivery: DeliveryMode = "auto"): Promise<boolean> {
   try {
+    if (!isOutgoingStillActive(send.agentKey, send.id)) return false;
     let body = send.text;
     let uploadedPaths = send.uploadedPaths;
     const composeWithPaths = (paths: string[]): string =>
@@ -435,9 +553,11 @@ async function deliverOutgoing(send: OutgoingSend, delivery: DeliveryMode = "aut
             30_000,
           )
         : { paths: [] as string[] };
+      if (!isOutgoingStillActive(send.agentKey, send.id)) return false;
       let uploadIdx = 0;
       const paths: string[] = [];
       for (const att of send.attachments) {
+        if (!isOutgoingStillActive(send.agentKey, send.id)) return false;
         if (att.hostRef) {
           paths.push(att.hostRef);
         } else if (att.put && !preferStream(att)) {
@@ -450,12 +570,14 @@ async function deliverOutgoing(send: OutgoingSend, delivery: DeliveryMode = "aut
             send.agentKey,
             att.file,
             (pct, viaDirect) => {
+              if (!isOutgoingStillActive(send.agentKey, send.id)) return;
               const label = `正在上传 ${att.name} · ${pct}%${viaDirect ? " (P2P直连)" : ""}`;
               updateOutgoing(send.agentKey, (list) =>
                 list.map((x) => (x.id === send.id ? { ...x, progressText: label } : x)),
               );
             },
           );
+          if (!isOutgoingStillActive(send.agentKey, send.id)) return false;
           paths.push(uploadedPath);
         }
       }
@@ -474,12 +596,27 @@ async function deliverOutgoing(send: OutgoingSend, delivery: DeliveryMode = "aut
         ),
       );
     }
+    if (!isOutgoingStillActive(send.agentKey, send.id)) return false;
     const sendRes = await rpcCall(send.deviceId, "terminal.send", {
       agent: send.agentKey,
       text: body,
       enter: true,
       ...(delivery === "steer" ? { delivery: "steer" } : {}),
     });
+    const effect = sendRes?.commandEffect;
+    if (effect) {
+      if (
+        effect.kind === "session_cleared" ||
+        effect.kind === "session_rotated" ||
+        effect.kind === "exited"
+      ) {
+        for (const a of send.attachments) revokeAttachment(a);
+        updateOutgoing(send.agentKey, (list) => list.filter((x) => x.id !== send.id));
+        emitCommandEffect(send.agentKey, effect);
+        return true;
+      }
+      emitCommandEffect(send.agentKey, effect);
+    }
     const cap = sendRes?.commandCapture;
     if (cap && (cap.output || cap.panelState === "interactive_open")) {
       for (const a of send.attachments) revokeAttachment(a);
@@ -534,6 +671,7 @@ async function deliverOutgoing(send: OutgoingSend, delivery: DeliveryMode = "aut
     );
     return true;
   } catch (e) {
+    if (!isOutgoingStillActive(send.agentKey, send.id)) return false;
     const message = (e as Error).message || "发送失败";
     logger.error("chat", `deliver.failed: ${message}`, {
       delivery,
@@ -544,18 +682,22 @@ async function deliverOutgoing(send: OutgoingSend, delivery: DeliveryMode = "aut
       list.map((x) => (x.id === send.id ? { ...x, state: "failed", error: message } : x)),
     );
     return false;
+  } finally {
+    cancelledSendIds.delete(send.id);
   }
 }
 
 function createOutgoingEntry(
-  agent: Pick<Agent, "key" | "deviceId">,
+  agent: Pick<Agent, "key" | "deviceId"> & Partial<Pick<Agent, "harness">>,
   cleanText: string,
   attachments: StagedAttachment[],
   state: OutgoingSend["state"] = "sending",
+  opts?: SendPromptOptions,
 ): OutgoingSend {
   const placeholders = attachments.some((a) => a.placeholder)
     ? attachments.map((a) => a.placeholder)
     : undefined;
+  const harness = opts?.harness ?? agent.harness;
   return {
     id: nextId("out"),
     agentKey: agent.key,
@@ -563,6 +705,8 @@ function createOutgoingEntry(
     text: cleanText,
     attachments,
     ...(placeholders ? { attachmentPlaceholders: placeholders } : {}),
+    ...(harness ? { harness } : {}),
+    ...(opts?.seenUserRowIds?.length ? { seenUserRowIds: opts.seenUserRowIds } : {}),
     attachedCount: attachments.length,
     attachedNames: attachments.map((a) => a.name),
     ts: Date.now(),
@@ -571,10 +715,11 @@ function createOutgoingEntry(
 }
 
 export async function sendPromptNow(
-  agent: Pick<Agent, "key" | "deviceId">,
+  agent: Pick<Agent, "key" | "deviceId"> & Partial<Pick<Agent, "harness">>,
   rawText: string,
   attachments: StagedAttachment[],
   delivery: DeliveryMode = "auto",
+  opts?: SendPromptOptions,
 ): Promise<boolean> {
   const clean = rawText.trim();
   if (!clean && attachments.length === 0) return false;
@@ -589,7 +734,7 @@ export async function sendPromptNow(
       sameMessage(x.text, clean, attachments.length > 0),
   );
   if (dupRecent) return true;
-  const entry = createOutgoingEntry(agent, clean, attachments, "sending");
+  const entry = createOutgoingEntry(agent, clean, attachments, "sending", opts);
   updateOutgoing(agent.key, (list) => [...list, entry]);
   return deliverOutgoing(entry, delivery);
 }
@@ -599,12 +744,14 @@ export async function retryFailedSend(sendId: string, agentKey: string): Promise
     (s) => s.id === sendId && s.state === "failed",
   );
   if (!target) return false;
+  cancelledSendIds.delete(sendId);
   const refreshed: OutgoingSend = { ...target, ts: Date.now(), state: "sending", error: undefined };
   updateOutgoing(agentKey, (list) => list.map((s) => (s.id === sendId ? refreshed : s)));
   return deliverOutgoing(refreshed);
 }
 
 export function dismissOutgoingSend(agentKey: string, sendId: string): void {
+  cancelledSendIds.add(sendId);
   const cur = chatQueueStore.get().outgoingByAgent[agentKey] ?? EMPTY_OUTGOING;
   const target = cur.find((s) => s.id === sendId);
   if (!target) return;
@@ -729,9 +876,10 @@ export async function interruptAndSendQueuedPrompt(
 
 /** Interrupt the running turn from the composer and immediately insert/send the prompt once. */
 export async function interruptComposerNow(
-  agent: Pick<Agent, "key" | "deviceId" | "status"> & Partial<Pick<Agent, "source" | "localId">>,
+  agent: Pick<Agent, "key" | "deviceId" | "status"> & Partial<Pick<Agent, "source" | "localId" | "harness">>,
   rawText: string,
   attachments: StagedAttachment[],
+  opts?: SendPromptOptions,
 ): Promise<boolean> {
   if (inFlightAgents.has(agent.key)) return false;
   const clean = rawText.trim();
@@ -740,7 +888,7 @@ export async function interruptComposerNow(
   dispatchState.delete(agent.key);
   inFlightAgents.add(agent.key);
   try {
-    const entry = createOutgoingEntry(agent, clean, attachments, "sending");
+    const entry = createOutgoingEntry(agent, clean, attachments, "sending", opts);
     updateOutgoing(agent.key, (list) => [...list, entry]);
     if (agent.status === "working") {
       await fastInterruptAgent(agent);
@@ -752,6 +900,29 @@ export async function interruptComposerNow(
   }
 }
 
+function scheduleInjectedPrune(agentKey: string): void {
+  const existing = injectedPruneTimers.get(agentKey);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    injectedPruneTimers.delete(agentKey);
+    const now = Date.now();
+    chatQueueStore.set((state) => {
+      const cur = state.injectedTerminalByAgent[agentKey];
+      if (!cur?.length) return state;
+      const fresh = cur.filter((x) => now - x.at < INJECTED_TERMINAL_TTL_MS);
+      if (fresh.length === cur.length) return state;
+      const nextMap = { ...state.injectedTerminalByAgent };
+      if (fresh.length) nextMap[agentKey] = fresh;
+      else delete nextMap[agentKey];
+      return { ...state, injectedTerminalByAgent: nextMap };
+    });
+  }, INJECTED_TERMINAL_TTL_MS + 50);
+  if (typeof (timer as { unref?: () => void }).unref === "function") {
+    (timer as { unref: () => void }).unref();
+  }
+  injectedPruneTimers.set(agentKey, timer);
+}
+
 /** Injects a terminal-queued message immediately into the active turn without creating duplicate bubbles. */
 export async function injectTerminalQueuedNow(
   agent: Pick<Agent, "key" | "deviceId">,
@@ -759,6 +930,8 @@ export async function injectTerminalQueuedNow(
 ): Promise<void> {
   const clean = rawText.trim();
   logger.info("chat", "terminal_queued.inject", { chars: clean.length });
+  // Only commit injected state after the RPC succeeds so failed `alt+m` never corrupts queue visibility.
+  await rpcCall(agent.deviceId, "terminal.keys", { agent: agent.key, keys: ["alt+m"] });
   const now = Date.now();
   chatQueueStore.set((state) => {
     const nextInjectedMap = { ...state.injectedTerminalByAgent };
@@ -793,14 +966,15 @@ export async function injectTerminalQueuedNow(
       outgoingByAgent: nextOutgoingMap,
     };
   });
-  await rpcCall(agent.deviceId, "terminal.keys", { agent: agent.key, keys: ["alt+m"] });
+  if (clean) scheduleInjectedPrune(agent.key);
 }
 
 /** Non-destructive soft steer from the composer ("插队发送"): submits without interrupting the running turn. */
 export async function steerComposerNow(
-  agent: Pick<Agent, "key" | "deviceId" | "status">,
+  agent: Pick<Agent, "key" | "deviceId" | "status"> & Partial<Pick<Agent, "harness">>,
   rawText: string,
   attachments: StagedAttachment[],
+  opts?: SendPromptOptions,
 ): Promise<void> {
   if (inFlightAgents.has(agent.key)) return;
   const clean = rawText.trim();
@@ -809,7 +983,7 @@ export async function steerComposerNow(
   dispatchState.delete(agent.key);
   inFlightAgents.add(agent.key);
   try {
-    await sendPromptNow(agent, clean, attachments, "steer");
+    await sendPromptNow(agent, clean, attachments, "steer", opts);
   } finally {
     inFlightAgents.delete(agent.key);
   }
@@ -979,10 +1153,27 @@ export function drainAgentQueueIfReady(agent: Pick<Agent, "key" | "deviceId" | "
   if (inFlightAgents.has(agent.key)) return;
   const live = liveStore.get();
   if (!live.devices[agent.deviceId]?.online) return;
-  const queue = chatQueueStore.get().queuedByAgent[agent.key] ?? EMPTY_QUEUED;
-  if (!queue.length) return;
+  const state = chatQueueStore.get();
   const track = dispatchState.get(agent.key);
   if (track && now - track.lastDispatchedAt < DRAIN_COOLDOWN_MS) return;
+
+  // Always deliver any pending model/thinking switch BEFORE draining queued prompts (`CLI-P1-10`).
+  const pendingSw = state.pendingSwitchByAgent[agent.key];
+  if (pendingSw) {
+    cancelPendingModelSwitch(agent.key);
+    inFlightAgents.add(agent.key);
+    dispatchState.set(agent.key, { lastDispatchedAt: now, sawWorking: false });
+    void deliverPendingModelSwitch(pendingSw).finally(() => {
+      inFlightAgents.delete(agent.key);
+      if ((chatQueueStore.get().queuedByAgent[agent.key]?.length ?? 0) > 0) {
+        dispatchState.set(agent.key, { lastDispatchedAt: Date.now() - DRAIN_COOLDOWN_MS + 300, sawWorking: false });
+      }
+    });
+    return;
+  }
+
+  const queue = state.queuedByAgent[agent.key] ?? EMPTY_QUEUED;
+  if (!queue.length) return;
   const nextItem = queue[0]!;
   updateQueued(agent.key, (list) => list.slice(1));
   inFlightAgents.add(agent.key);
@@ -1015,7 +1206,7 @@ export function useAgentChatQueue(agentKey: string): {
   const captured = chatQueueStore.use((s) => s.capturedByAgent[agentKey] ?? EMPTY_CAPTURED);
   const injectedRecords = chatQueueStore.use((s) => s.injectedTerminalByAgent[agentKey] ?? EMPTY_INJECTED);
   const injectedTerminalTexts = useMemo(
-    () => new Set(injectedRecords.map((r) => r.text)),
+    () => getFreshInjectedTerminalTexts(injectedRecords),
     [injectedRecords],
   );
   return { queued, outgoing, pendingSwitch, captured, injectedTerminalTexts };

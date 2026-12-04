@@ -116,6 +116,8 @@ export function registerWorkspaceSection(
     applyingHydration = true;
     try {
       adapter.hydrate(loadedSnapshot[name]);
+    } catch {
+      // Isolate corrupt section hydration so registration never aborts boot.
     } finally {
       applyingHydration = false;
     }
@@ -148,7 +150,11 @@ export async function hydrateWorkspaceState(): Promise<void> {
       try {
         for (const [name, adapter] of adapters) {
           if (Object.hasOwn(snapshot, name)) {
-            adapter.hydrate(snapshot[name]);
+            try {
+              adapter.hydrate(snapshot[name]);
+            } catch {
+              // Isolate corrupt section hydration so subsequent sections still hydrate cleanly.
+            }
           }
         }
       } finally {

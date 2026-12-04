@@ -154,7 +154,7 @@ export const useSettings = create<SettingsState>()(
     }),
     {
       name: "herdr-pocket.settings",
-      storage: createJSONStorage(() => AsyncStorage),
+      storage: createJSONStorage(() => safeAsyncStorage),
       partialize: ({ hydrated: _h, set: _s, signOut: _o, ...rest }) => rest,
       onRehydrateStorage: () => () => {
         useSettings.setState({ hydrated: true });
@@ -249,14 +249,17 @@ export interface PendingSend {
   error?: string;
   /** Id of the conversation's own copy, once it showed up: the bubble is that message from then on. */
   echo?: string;
+  /** Snapshot of pre-existing conversation event IDs at send time (prevents false-matching earlier turns, CLI-P1-02). */
+  baselineIds?: string[];
 }
 
 interface PendingState {
   byAgent: Record<string, PendingSend[]>;
   /** Adds a message in the `sending` state; returns its id. */
-  add: (agentKey: string, text: string, pictures?: string[]) => string;
+  add: (agentKey: string, text: string, pictures?: string[], baselineIds?: string[]) => string;
   update: (agentKey: string, id: string, patch: Partial<Omit<PendingSend, "id">>) => void;
   drop: (agentKey: string, ids: string[]) => void;
+  clearAgent: (agentKey: string) => void;
 }
 
 const PENDING_PERSIST_MAX_CHARS = 1_500_000;
@@ -269,7 +272,14 @@ function compactPendingByAgent(byAgent: Record<string, PendingSend[]>): Record<s
     const keep = list
       .filter((item) => item && item.state !== "sent" && !item.echo)
       .slice(-20)
-      .map((item) => ({ ...item }));
+      .map((item) => {
+        const copy: PendingSend = { ...item };
+        // Keep baselineIds bounded in persistence so storage stays lean.
+        if (copy.baselineIds && copy.baselineIds.length > 64) {
+          copy.baselineIds = copy.baselineIds.slice(-64);
+        }
+        return copy;
+      });
     if (keep.length) out[agentKey] = keep;
   }
   if (JSON.stringify({ byAgent: out }).length <= PENDING_PERSIST_MAX_CHARS) {
@@ -311,7 +321,7 @@ function compactPendingByAgent(byAgent: Record<string, PendingSend[]>): Record<s
   return out;
 }
 
-function rehydratePendingByAgent(byAgent: unknown): Record<string, PendingSend[]> {
+export function rehydratePendingByAgent(byAgent: unknown): Record<string, PendingSend[]> {
   if (!byAgent || typeof byAgent !== "object" || Array.isArray(byAgent)) return {};
   const out: Record<string, PendingSend[]> = {};
   for (const [agentKey, list] of Object.entries(byAgent as Record<string, unknown>)) {
@@ -322,13 +332,43 @@ function rehydratePendingByAgent(byAgent: unknown): Record<string, PendingSend[]
       const item = raw as PendingSend;
       if (typeof item.id !== "string" || typeof item.text !== "string") continue;
       if (item.state === "sent" || item.echo) continue;
+      const validTs = typeof item.ts === "number" && Number.isFinite(item.ts) ? item.ts : Date.now();
+      const base: PendingSend = {
+        ...item,
+        ts: validTs,
+        ...(Array.isArray(item.pictures) ? { pictures: item.pictures.filter((u): u is string => typeof u === "string") } : { pictures: undefined }),
+        ...(Array.isArray(item.baselineIds) ? { baselineIds: item.baselineIds.filter((b): b is string => typeof b === "string") } : { baselineIds: undefined }),
+      };
       restored.push(
-        item.state === "sending"
-          ? { ...item, state: "uncertain", error: INTERRUPTED_PENDING_ERROR }
-          : item,
+        base.state === "sending"
+          ? { ...base, state: "uncertain", error: INTERRUPTED_PENDING_ERROR }
+          : base,
       );
     }
     if (restored.length) out[agentKey] = restored.slice(-20);
+  }
+  return out;
+}
+
+/**
+ * Merges sanitized persisted pending sends with any sends created before AsyncStorage
+ * finished hydrating (CLI-P1-11: immutable merge, current wins on ID conflict).
+ */
+export function mergePendingByAgent(
+  persisted: Record<string, PendingSend[]>,
+  current: Record<string, PendingSend[]>,
+): Record<string, PendingSend[]> {
+  const out: Record<string, PendingSend[]> = {};
+  const allKeys = new Set([...Object.keys(persisted), ...Object.keys(current)]);
+  for (const key of allKeys) {
+    const pList = persisted[key] ?? [];
+    const cList = current[key] ?? [];
+    if (!pList.length && !cList.length) continue;
+    const byId = new Map<string, PendingSend>();
+    for (const item of pList) byId.set(item.id, item);
+    for (const item of cList) byId.set(item.id, item);
+    const combined = [...byId.values()].sort((a, b) => a.ts - b.ts).slice(-20);
+    if (combined.length) out[key] = combined;
   }
   return out;
 }
@@ -337,7 +377,7 @@ export const usePending = create<PendingState>()(
   persist(
     (set) => ({
       byAgent: {},
-      add: (agentKey, text, pictures) => {
+      add: (agentKey, text, pictures, baselineIds) => {
         const id = `pending-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         set((s) => ({
           byAgent: {
@@ -349,6 +389,7 @@ export const usePending = create<PendingState>()(
                 text,
                 ts: Date.now(),
                 pictures: pictures?.length ? pictures : undefined,
+                ...(baselineIds?.length ? { baselineIds: baselineIds.slice(-64) } : {}),
                 state: "sending" as const,
               },
             ].slice(-20),
@@ -375,14 +416,28 @@ export const usePending = create<PendingState>()(
           else delete next[agentKey];
           return { byAgent: next };
         }),
+      clearAgent: (agentKey) =>
+        set((s) => {
+          if (!s.byAgent[agentKey]) return s;
+          const next = { ...s.byAgent };
+          delete next[agentKey];
+          return { byAgent: next };
+        }),
     }),
     {
       name: "hp.mobile.pending.v1",
       storage: createJSONStorage(() => safeAsyncStorage),
       partialize: (s) => ({ byAgent: compactPendingByAgent(s.byAgent) }),
-      onRehydrateStorage: () => (state) => {
-        if (!state) return;
-        state.byAgent = rehydratePendingByAgent(state.byAgent);
+      merge: (persistedState, currentState) => {
+        const rawByAgent =
+          persistedState && typeof persistedState === "object" && !Array.isArray(persistedState)
+            ? (persistedState as { byAgent?: unknown }).byAgent
+            : undefined;
+        const restored = rehydratePendingByAgent(rawByAgent);
+        return {
+          ...currentState,
+          byAgent: mergePendingByAgent(restored, currentState.byAgent),
+        };
       },
     },
   ),

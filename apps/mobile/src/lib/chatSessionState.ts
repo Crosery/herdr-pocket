@@ -5,6 +5,7 @@ export interface MobileSessionState {
   propSession: string | undefined;
   session: string | undefined;
   program: string | undefined;
+  clearedAt?: number;
 }
 
 export interface MobileSessionTransitionInput {
@@ -13,15 +14,19 @@ export interface MobileSessionTransitionInput {
   program: string | undefined;
   exitedToShell: boolean;
   sub?: string;
+  sessionClearedAt?: number;
 }
 
 export interface MobileSessionTransitionResult {
   nextState: MobileSessionState;
   nextEnded: boolean;
+  nextCleared: boolean;
   session: string | undefined;
   shellExited: boolean;
   stateChanged: boolean;
   endedChanged: boolean;
+  clearedChanged: boolean;
+  clearedTransition: boolean;
 }
 
 export interface MobileQuerySyncData {
@@ -38,24 +43,33 @@ export interface MobileQuerySyncResult<TData extends MobileQuerySyncData> {
   conv: string;
 }
 
+function normalizeClearedAt(ts: number | undefined): number | undefined {
+  return typeof ts === "number" && Number.isFinite(ts) && ts > 0 ? ts : undefined;
+}
+
 /**
  * Initial render-safe state for `SessionChatView`.
- * Starts already converged when opening a stopped / exited-to-shell agent so
- * mounting performs zero render-time `setState` calls.
+ * Starts already converged when opening a stopped / exited-to-shell agent or a
+ * freshly cleared agent so mounting performs zero render-time `setState` calls.
  */
 export function createInitialMobileSessionState(input: MobileSessionTransitionInput): {
   sessionState: MobileSessionState;
   sessionEnded: boolean;
+  sessionCleared: boolean;
 } {
   const shellExited = Boolean(!input.sub && input.exitedToShell && !input.agentSessionKey);
+  const clearedAt = normalizeClearedAt(input.sessionClearedAt);
+  const sessionCleared = Boolean(!input.sub && !shellExited && !input.agentSessionKey && clearedAt !== undefined);
   return {
     sessionState: {
       agentKey: input.agentKey,
       propSession: input.agentSessionKey,
       session: input.agentSessionKey,
       program: input.program,
+      ...(clearedAt !== undefined ? { clearedAt } : {}),
     },
     sessionEnded: shellExited,
+    sessionCleared,
   };
 }
 
@@ -63,22 +77,37 @@ export function createInitialMobileSessionState(input: MobileSessionTransitionIn
  * Pure, strictly idempotent render-phase state transition for `SessionChatView`.
  *
  * Guarantees:
+ * - Distinguishes a clean slash reset (`sessionClearedAt` advancing while the same
+ *   program keeps running -> `nextEnded = false`, `nextCleared = true`, `clearedTransition = true`)
+ *   from a real process exit/crash (`exitedToShell` / `pidDropped` / `droppedToEmpty` -> `nextEnded = true`).
  * - `stateChanged` is true ONLY when at least one field of `MobileSessionState`
  *   actually differs from `prevState` (preventing unconditional `setSessionState`
  *   loops on `shellExited`).
- * - Calling this again with `(result.nextState, result.nextEnded, input)` ALWAYS
- *   yields `stateChanged === false && endedChanged === false`.
+ * - Calling this again with `(result.nextState, result.nextEnded, input, result.nextCleared)` ALWAYS
+ *   yields `stateChanged === false && endedChanged === false && clearedChanged === false && clearedTransition === false`.
  */
 export function resolveMobileSessionTransition(
   prevState: MobileSessionState,
   prevEnded: boolean,
   input: MobileSessionTransitionInput,
+  prevCleared = false,
 ): MobileSessionTransitionResult {
   const sameAgent = prevState.agentKey === input.agentKey;
+  const incomingClearedAt = normalizeClearedAt(input.sessionClearedAt);
   const pidDropped = Boolean(prevState.program?.startsWith("pid:") && !input.program && !input.agentSessionKey);
   const shellExited = Boolean(!input.sub && input.exitedToShell && !input.agentSessionKey);
+  const sessionWasCleared = Boolean(
+    !input.sub &&
+      sameAgent &&
+      !shellExited &&
+      !input.exitedToShell &&
+      incomingClearedAt !== undefined &&
+      incomingClearedAt !== prevState.clearedAt &&
+      (prevState.clearedAt === undefined || incomingClearedAt > prevState.clearedAt),
+  );
   const droppedToEmpty = Boolean(
     !input.sub &&
+      !sessionWasCleared &&
       sameAgent &&
       prevState.propSession &&
       !input.agentSessionKey &&
@@ -87,14 +116,18 @@ export function resolveMobileSessionTransition(
 
   let nextState: MobileSessionState = prevState;
   let nextEnded = prevEnded;
+  let nextCleared = prevCleared;
+  let clearedTransition = false;
 
   if (!sameAgent || isOtherProgram(prevState.program, input.program) || pidDropped || shellExited || droppedToEmpty) {
     const hadSession = Boolean(prevState.session);
+    const keepClearedAt = sameAgent ? (incomingClearedAt ?? prevState.clearedAt) : incomingClearedAt;
     nextState = {
       agentKey: input.agentKey,
       propSession: input.agentSessionKey,
       session: input.agentSessionKey,
       program: input.program,
+      ...(keepClearedAt !== undefined ? { clearedAt: keepClearedAt } : {}),
     };
     if (
       sameAgent &&
@@ -103,21 +136,38 @@ export function resolveMobileSessionTransition(
       (input.exitedToShell || pidDropped || input.program === "shell" || droppedToEmpty)
     ) {
       nextEnded = true;
+      nextCleared = false;
     } else if (input.agentSessionKey) {
       nextEnded = false;
+      nextCleared = false;
     } else if (!sameAgent || shellExited) {
       nextEnded = shellExited;
+      nextCleared = Boolean(!input.sub && !shellExited && !input.agentSessionKey && keepClearedAt !== undefined);
     }
-  } else if (input.agentSessionKey && input.agentSessionKey !== prevState.propSession) {
-    // Only follow `agent.sessionKey` when the prop itself changes to a new non-empty value:
-    // a transient `undefined` keeps the last known session, and a lagging prop won't revert a newer `q.data.sessionKey`.
+  } else if (sessionWasCleared) {
     nextState = {
       agentKey: input.agentKey,
       propSession: input.agentSessionKey,
       session: input.agentSessionKey,
       program: input.program ?? prevState.program,
+      clearedAt: incomingClearedAt,
     };
     nextEnded = false;
+    nextCleared = true;
+    clearedTransition = true;
+  } else if (input.agentSessionKey && input.agentSessionKey !== prevState.propSession) {
+    // Only follow `agent.sessionKey` when the prop itself changes to a new non-empty value:
+    // a transient `undefined` keeps the last known session, and a lagging prop won't revert a newer `q.data.sessionKey`.
+    const keepClearedAt = incomingClearedAt ?? prevState.clearedAt;
+    nextState = {
+      agentKey: input.agentKey,
+      propSession: input.agentSessionKey,
+      session: input.agentSessionKey,
+      program: input.program ?? prevState.program,
+      ...(keepClearedAt !== undefined ? { clearedAt: keepClearedAt } : {}),
+    };
+    nextEnded = false;
+    nextCleared = false;
   } else if (input.program && !prevState.program) {
     nextState = { ...prevState, program: input.program };
   }
@@ -126,16 +176,21 @@ export function resolveMobileSessionTransition(
     nextState.agentKey !== prevState.agentKey ||
     nextState.propSession !== prevState.propSession ||
     nextState.session !== prevState.session ||
-    nextState.program !== prevState.program;
+    nextState.program !== prevState.program ||
+    nextState.clearedAt !== prevState.clearedAt;
   const endedChanged = nextEnded !== prevEnded;
+  const clearedChanged = nextCleared !== prevCleared;
 
   return {
     nextState: stateChanged ? nextState : prevState,
     nextEnded,
+    nextCleared,
     session: nextState.session,
     shellExited,
     stateChanged,
     endedChanged,
+    clearedChanged,
+    clearedTransition,
   };
 }
 

@@ -1,6 +1,8 @@
 import {
+  classifySlashAction,
   isStaleWorkingAfterTurnEnd,
   matchesOptimisticCommand,
+  matchesOptimisticCommandInNotes,
   sameMessage,
   textWithFiles,
   type AgentStatus,
@@ -17,6 +19,9 @@ export interface OutgoingSendLike {
   attachmentPlaceholders?: Array<string | undefined>;
   deliveredText?: string;
   attachedNames?: string[];
+  harness?: string;
+  /** Snapshot of persisted user row IDs already present before this send was created (prevents historical false-matches). */
+  seenUserRowIds?: readonly string[];
   ts: number;
   state: "sending" | "sent" | "queued_terminal" | "failed";
 }
@@ -69,7 +74,8 @@ export function isAgentTurnBusy(
   return false;
 }
 
-const ECHO_SLACK_MS = 60_000;
+const ECHO_PRE_SLACK_MS = 5_000;
+const SLASH_PRE_SLACK_MS = 10_000;
 const SENT_TTL_MS = 3 * 60_000;
 const SLASH_SENT_TTL_MS = 8_000;
 const AWAIT_REPLY_MS = 60_000;
@@ -84,6 +90,7 @@ function rowTs(row: ChatRow): number {
     case "system":
     case "command_result":
     case "compact_notice":
+    case "session_reset":
     case "model_switch":
     case "tool":
       return row.ts;
@@ -194,6 +201,59 @@ function outgoingMatchesUserText(said: string, send: OutgoingSendLike): boolean 
   return false;
 }
 
+export interface ReconcileOutgoingResult<T extends OutgoingSendLike> {
+  unmatched: T[];
+  matchedIds: string[];
+  expiredIds: string[];
+  awaitingReply: boolean;
+}
+
+const EMPTY_RECONCILED: ReconcileOutgoingResult<never> = {
+  unmatched: [],
+  matchedIds: [],
+  expiredIds: [],
+  awaitingReply: false,
+};
+
+/**
+ * Perf fast-path wrapper around `reconcileOutgoingSends`: returns a stable module-constant
+ * `EMPTY_RECONCILED` when `sends.length === 0` so 1s `nowTick` updates preserve strict `===` identity.
+ */
+export function reconcileOutgoingGated<T extends OutgoingSendLike>(
+  sends: T[],
+  rows: ChatRow[],
+  agentStatus: AgentStatus,
+  now: number,
+  busyOverride?: boolean,
+): ReconcileOutgoingResult<T> {
+  if (sends.length === 0) return EMPTY_RECONCILED as ReconcileOutgoingResult<T>;
+  return reconcileOutgoingSends(sends, rows, agentStatus, now, busyOverride);
+}
+
+/** True when a persisted user row at `userIdx` already has a completed reply strictly before `sendTs`. */
+function isHistoricalCompletedUserRow(rows: readonly ChatRow[], userIdx: number, sendTs: number): boolean {
+  for (let j = userIdx + 1; j < rows.length; j += 1) {
+    const next = rows[j]!;
+    if (next.kind === "user") {
+      const nextTs = rowTs(next);
+      return nextTs > 0 && nextTs < sendTs - 2_000;
+    }
+    if (next.kind === "assistant" || next.kind === "turn_end") {
+      const nextTs = rowTs(next);
+      if (nextTs > 0 && nextTs < sendTs - 2_000) return true;
+    }
+  }
+  return false;
+}
+
+function attachmentOnlyCanMatchRow(row: Extract<ChatRow, { kind: "user" }>, send: OutgoingSendLike): boolean {
+  if (row.text.trim()) return false;
+  if (send.uploadedPaths?.length && row.attachedLines.length > 0) {
+    return rowHasUploadedPath(row, send.uploadedPaths);
+  }
+  return true;
+}
+
 /**
  * Reconciles optimistic outgoing messages against folded timeline rows so
  * confirmed user turns drop without duplicate bubbles and recent replies clear awaiting state.
@@ -204,12 +264,7 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
   agentStatus: AgentStatus,
   now: number,
   busyOverride?: boolean,
-): {
-  unmatched: T[];
-  matchedIds: string[];
-  expiredIds: string[];
-  awaitingReply: boolean;
-} {
+): ReconcileOutgoingResult<T> {
   const claimed = new Set<number>();
   const matchedIds: string[] = [];
   const expiredIds: string[] = [];
@@ -226,16 +281,18 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
       continue;
     }
 
+    const seenWatermark = send.seenUserRowIds?.length ? new Set(send.seenUserRowIds) : null;
     const isSlash = send.text.trim().startsWith("/");
     const isAttachmentOnly = !send.text.trim() && send.attachedCount > 0;
     let hitIdx = -1;
-    const userHit = users.find(
-      ({ r, i }) =>
-        !claimed.has(i) &&
-        ((r.ts ?? 0) === 0 || (r.ts ?? 0) >= send.ts - ECHO_SLACK_MS) &&
-        (outgoingMatchesUserRow(r, send) ||
-          (isAttachmentOnly && !r.text.trim())),
-    );
+    const userHit = users.find(({ r, i }) => {
+      if (claimed.has(i)) return false;
+      if (seenWatermark?.has(r.id)) return false;
+      const rTs = r.ts ?? 0;
+      if (rTs > 0 && rTs < send.ts - ECHO_PRE_SLACK_MS) return false;
+      if (isHistoricalCompletedUserRow(rows, i, send.ts)) return false;
+      return outgoingMatchesUserRow(r, send) || (isAttachmentOnly && attachmentOnlyCanMatchRow(r, send));
+    });
     if (userHit) {
       hitIdx = userHit.i;
     } else if (send.state === "sent" || send.state === "queued_terminal") {
@@ -244,6 +301,7 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
       const dupClaimed = users.find(
         ({ r, i }) =>
           claimed.has(i) &&
+          !seenWatermark?.has(r.id) &&
           ((r.ts ?? 0) === 0 || Math.abs((r.ts ?? 0) - send.ts) <= 15_000) &&
           outgoingMatchesUserRow(r, send),
       );
@@ -257,14 +315,24 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
       hitIdx = rows.findIndex((r, i) => {
         if (claimed.has(i)) return false;
         const ts = rowTs(r);
-        if (ts > 0 && ts < send.ts - ECHO_SLACK_MS) return false;
+        if (ts > 0 && ts < send.ts - SLASH_PRE_SLACK_MS) return false;
+        if (r.kind === "activity_group") {
+          return matchesOptimisticCommandInNotes(send.text, r.notes);
+        }
         return matchesOptimisticCommand(send.text, {
           kind: r.kind,
-          summary: r.kind === "system" ? r.summary : r.kind === "command_result" ? r.command : undefined,
+          summary:
+            r.kind === "system" || r.kind === "compact_notice" || r.kind === "session_reset"
+              ? r.summary
+              : r.kind === "command_result"
+                ? r.command
+                : undefined,
           text:
             r.kind === "user" || r.kind === "system" || r.kind === "command_result" || r.kind === "compact_notice"
               ? r.text
-              : undefined,
+              : r.kind === "session_reset"
+                ? r.command
+                : undefined,
           label: r.kind === "model_switch" ? r.label : undefined,
         });
       });
@@ -301,19 +369,75 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
     (agentStatus !== "blocked" || now - lastSend.ts < 15_000)
   ) {
     const matchedAt = matchedRowIdx.get(lastSend.id);
+    const parsedSlash = classifySlashAction(lastSend.text, lastSend.harness, {
+      hasAttachments: lastSend.attachedCount > 0,
+    });
     const isSlashLast = lastSend.text.trim().startsWith("/");
-    if (isSlashLast && matchedAt !== undefined) {
+    if ((parsedSlash && !parsedSlash.expectsAssistantReply) || (isSlashLast && matchedAt !== undefined)) {
       awaitingReply = false;
     } else {
       const hasReplyAfter =
         matchedAt !== undefined
-          ? rows.some((r, i) => i > matchedAt && r.kind !== "user" && r.kind !== "system" && r.kind !== "model_switch")
-          : rows.some((r) => r.kind !== "user" && r.kind !== "system" && r.kind !== "model_switch" && rowTs(r) >= lastSend.ts);
+          ? rows.some(
+              (r, i) =>
+                i > matchedAt &&
+                r.kind !== "user" &&
+                r.kind !== "system" &&
+                r.kind !== "model_switch" &&
+                r.kind !== "compact_notice" &&
+                r.kind !== "session_reset",
+            )
+          : rows.some(
+              (r) =>
+                r.kind !== "user" &&
+                r.kind !== "system" &&
+                r.kind !== "model_switch" &&
+                r.kind !== "compact_notice" &&
+                r.kind !== "session_reset" &&
+                rowTs(r) >= lastSend.ts,
+            );
       awaitingReply = !hasReplyAfter;
     }
   }
 
   return { unmatched, matchedIds, expiredIds, awaitingReply };
+}
+
+/**
+ * Deduplicates ephemeral TUI-captured command cards (`capturedByAgent`) against persisted
+ * transcript `command_result` rows (preventing Claude `/cost` & `/context` double cards).
+ */
+export function dedupeCapturedAgainstRows<
+  C extends { id: string; command: string; output: string; ts: number },
+>(captured: readonly C[], rows: readonly ChatRow[]): C[] {
+  if (captured.length === 0) return [];
+  const cmdRows = rows.filter((r): r is Extract<ChatRow, { kind: "command_result" }> => r.kind === "command_result");
+  if (cmdRows.length === 0) return [...captured];
+
+  const cmdToken = (raw: string): string => {
+    const m = /^\s*(\/[A-Za-z0-9_.:-]+)/.exec(raw);
+    return m ? m[1]!.toLowerCase() : "";
+  };
+  const compact = (raw: string): string => raw.replace(/\s+/g, "").toLowerCase();
+
+  return captured.filter((cap) => {
+    const capTok = cmdToken(cap.command);
+    const capBody = compact(cap.output);
+    return !cmdRows.some((row) => {
+      if (row.ts > 0 && cap.ts > 0 && Math.abs(row.ts - cap.ts) > 30_000) return false;
+      const rowTok = cmdToken(row.command);
+      if (capTok && rowTok && capTok === rowTok) return true;
+      if (capBody.length >= 12) {
+        const rowBody = compact(row.text);
+        if (rowBody.length >= 12) {
+          const probe = capBody.slice(0, Math.min(36, capBody.length));
+          const rowProbe = rowBody.slice(0, Math.min(36, rowBody.length));
+          if (rowBody.includes(probe) || capBody.includes(rowProbe)) return true;
+        }
+      }
+      return false;
+    });
+  });
 }
 
 export type TimelineItem<T extends OutgoingSendLike> =
@@ -350,10 +474,38 @@ export function interleaveOptimisticSends<T extends OutgoingSendLike>(
 
   const firstSendTs = activeSends[0]!.ts;
 
+  // Helper: whether an assistant row at `idx` replies to a persisted `user` row in the same turn
+  // (no `turn_end` between them), so a follow-up send must stay BELOW it instead of jumping above it.
+  const assistantRepliesToPersistedUser = (idx: number): boolean => {
+    for (let j = idx - 1; j >= 0; j -= 1) {
+      const prev = rows[j]!;
+      if (prev.kind === "turn_end") return false;
+      if (prev.kind === "user") return true;
+    }
+    return false;
+  };
+
   let anchorIdx = -1;
   for (let i = rows.length - 1; i >= 0; i -= 1) {
     const r = rows[i]!;
-    if ((r.kind === "user" || r.kind === "turn_end" || r.kind === "command_result") && rowTs(r) <= firstSendTs) {
+    const rTs = rowTs(r);
+    if (
+      (r.kind === "user" ||
+        r.kind === "turn_end" ||
+        r.kind === "command_result" ||
+        r.kind === "compact_notice" ||
+        r.kind === "session_reset") &&
+      rTs <= firstSendTs
+    ) {
+      anchorIdx = i;
+      break;
+    }
+    if (
+      r.kind === "assistant" &&
+      !r.partial &&
+      (rTs === 0 || rTs < firstSendTs) &&
+      assistantRepliesToPersistedUser(i)
+    ) {
       anchorIdx = i;
       break;
     }

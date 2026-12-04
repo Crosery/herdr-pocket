@@ -1,3 +1,4 @@
+import { Permissions } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
 import { PocketHarmonyBridge } from '../bridge/PocketHarmonyBridge';
 
@@ -87,9 +88,10 @@ const PROXY_SYNC_METHODS: Array<string> = [
   'notify',
   'openExternal',
   'getSafeArea',
+  'consumePendingOpenUrl',
 ];
 
-const PROXY_ASYNC_METHODS: Array<string> = ['requestMicrophone'];
+const PROXY_ASYNC_METHODS: Array<string> = ['requestMicrophone', 'requestCamera'];
 
 @Entry
 @Component
@@ -149,7 +151,9 @@ struct Index {
     }
     try {
       const encoded: string = JSON.stringify(url);
-      this.controller.runJavaScript(`window.__POCKET_OPEN_URL__&&window.__POCKET_OPEN_URL__(${encoded})`);
+      this.controller.runJavaScript(
+        `(function(u){if(typeof window.__POCKET_OPEN_URL__==='function'){window.__POCKET_OPEN_URL__(u);}else{window.__POCKET_PENDING_OPEN_URL__=u;}})(${encoded})`
+      );
     } catch (_err) {
       // ignore script bridge errors
     }
@@ -258,15 +262,36 @@ struct Index {
           }
         })
         .onPermissionRequest((event) => {
-          if (event) {
-            this.bridge.requestMicrophone().then((ok: boolean) => {
+          if (!event) {
+            return;
+          }
+          const resources: Array<string> = event.request.getAccessibleResource();
+          const needed: Array<Permissions> = [];
+          for (let i = 0; i < resources.length; i += 1) {
+            const res: string = resources[i] ?? '';
+            if (res.includes('VIDEO_CAPTURE') && !needed.includes('ohos.permission.CAMERA')) {
+              needed.push('ohos.permission.CAMERA');
+            }
+            if (res.includes('AUDIO_CAPTURE') && !needed.includes('ohos.permission.MICROPHONE')) {
+              needed.push('ohos.permission.MICROPHONE');
+            }
+          }
+          if (needed.length === 0) {
+            event.request.deny();
+            return;
+          }
+          this.bridge
+            .requestPermissions(needed)
+            .then((ok: boolean) => {
               if (ok) {
-                event.request.grant(event.request.getAccessibleResource());
+                event.request.grant(resources);
               } else {
                 event.request.deny();
               }
+            })
+            .catch(() => {
+              event.request.deny();
             });
-          }
         })
         .width('100%')
         .height('100%')

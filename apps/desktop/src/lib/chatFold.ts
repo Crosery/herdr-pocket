@@ -76,6 +76,7 @@ export type ChatRow =
       pos?: string;
     }
   | { kind: "compact_notice"; id: string; summary: string; text: string; ts: number; pos?: string }
+  | { kind: "session_reset"; id: string; summary: string; command?: string; ts: number; pos?: string }
   | { kind: "model_switch"; id: string; label: string; model?: string; thinking?: string; ts: number; pos?: string }
   | { kind: "tool"; id: string; ts: number; pos?: string; step: ToolStep }
   | {
@@ -101,6 +102,35 @@ export type ChatRow =
   | { kind: "turn_end"; id: string; ts: number; pos?: string };
 
 const KEEP_EVENTS = 4000;
+const MAX_PAGINATED_EVENTS = 20_000;
+
+function sameToolInput(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) return JSON.stringify(a) === JSON.stringify(b);
+    }
+    return true;
+  }
+  const oa = a as Record<string, unknown>;
+  const ob = b as Record<string, unknown>;
+  const keysA = Object.keys(oa);
+  const keysB = Object.keys(ob);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i += 1) {
+    const k = keysA[i]!;
+    if (!Object.prototype.hasOwnProperty.call(ob, k)) return false;
+    const va = oa[k];
+    const vb = ob[k];
+    if (va !== vb) {
+      if (typeof va !== "object" || typeof vb !== "object" || va === null || vb === null) return false;
+      return JSON.stringify(a) === JSON.stringify(b);
+    }
+  }
+  return true;
+}
 
 function sameEvent(a: ConvEvent, b: ConvEvent): boolean {
   if (a === b) return true;
@@ -112,11 +142,11 @@ function sameEvent(a: ConvEvent, b: ConvEvent): boolean {
       return b.kind === "user_message" && a.text === b.text && a.injected === b.injected && a.synthetic === b.synthetic;
     case "assistant_message":
     case "reasoning":
-      return (b.kind === a.kind) && a.text === b.text;
+      return b.kind === a.kind && a.text === b.text;
     case "system":
       return b.kind === "system" && a.subtype === b.subtype && a.text === b.text && a.summary === b.summary;
     case "tool_call":
-      return b.kind === "tool_call" && a.name === b.name && a.call_id === b.call_id && JSON.stringify(a.input) === JSON.stringify(b.input);
+      return b.kind === "tool_call" && a.name === b.name && a.call_id === b.call_id && sameToolInput(a.input, b.input);
     case "tool_result":
       return b.kind === "tool_result" && a.call_id === b.call_id && a.is_error === b.is_error && a.output === b.output;
     default:
@@ -124,12 +154,80 @@ function sameEvent(a: ConvEvent, b: ConvEvent): boolean {
   }
 }
 
+function compareConvEventsSafe(a: ConvEvent, b: ConvEvent): number {
+  const aPos = a.pos as unknown;
+  const bPos = b.pos as unknown;
+  if ((aPos !== undefined && typeof aPos !== "string") || (bPos !== undefined && typeof bPos !== "string")) {
+    const na = aPos !== undefined && typeof aPos !== "string" ? ({ ...a, pos: String(aPos) } as ConvEvent) : a;
+    const nb = bPos !== undefined && typeof bPos !== "string" ? ({ ...b, pos: String(bPos) } as ConvEvent) : b;
+    return compareConvEvents(na, nb);
+  }
+  return compareConvEvents(a, b);
+}
+
 /**
  * Merges incoming events into `prev` by `id` in conversation order.
  * Returns `prev` unchanged when nothing was added or modified to avoid redundant React re-renders.
+ * Uses an O(1) tail-update / fast-append path for small streaming batches and preserves explicitly
+ * paginated history beyond `KEEP_EVENTS` up to `MAX_PAGINATED_EVENTS`.
  */
-export function mergeConvEvents(prev: ConvEvent[], add: ConvEvent[]): ConvEvent[] {
+export function mergeConvEvents(
+  prev: ConvEvent[],
+  add: ConvEvent[],
+  opts?: { maxEvents?: number },
+): ConvEvent[] {
   if (!add.length) return prev;
+  const effectiveCap =
+    opts?.maxEvents !== undefined
+      ? Math.min(MAX_PAGINATED_EVENTS, Math.max(KEEP_EVENTS, opts.maxEvents))
+      : prev.length > KEEP_EVENTS
+        ? Math.min(MAX_PAGINATED_EVENTS, prev.length + add.length)
+        : KEEP_EVENTS;
+
+  // O(1) tail-update & fast-append path for streaming batches (avoids O(N log N) Map + sort every 16ms).
+  if (prev.length > 0 && add.length <= 16) {
+    let out: ConvEvent[] | null = null;
+    let fastOk = true;
+    for (let aIdx = 0; aIdx < add.length; aIdx += 1) {
+      const e = add[aIdx]!;
+      const arr = out ?? prev;
+      const tailLen = arr.length;
+      // Search backward from tail: hits in 1 step for streaming updates to the latest event.
+      let foundIdx = -1;
+      for (let i = tailLen - 1; i >= 0; i -= 1) {
+        if (arr[i]!.id === e.id) {
+          foundIdx = i;
+          break;
+        }
+      }
+      if (foundIdx >= 0) {
+        const cur = arr[foundIdx]!;
+        if (sameEvent(cur, e)) continue;
+        const okBefore = foundIdx === 0 || compareConvEventsSafe(arr[foundIdx - 1]!, e) <= 0;
+        const okAfter = foundIdx === tailLen - 1 || compareConvEventsSafe(e, arr[foundIdx + 1]!) <= 0;
+        if (!okBefore || !okAfter) {
+          fastOk = false;
+          break;
+        }
+        if (!out) out = prev.slice();
+        out[foundIdx] = e;
+      } else {
+        const last = arr[tailLen - 1]!;
+        if (compareConvEventsSafe(last, e) <= 0) {
+          if (!out) out = prev.slice();
+          out.push(e);
+        } else {
+          fastOk = false;
+          break;
+        }
+      }
+    }
+    if (fastOk) {
+      if (!out) return prev;
+      return out.length > effectiveCap ? out.slice(out.length - effectiveCap) : out;
+    }
+  }
+
   const byId = new Map<string, ConvEvent>();
   for (const e of prev) byId.set(e.id, e);
   let changed = false;
@@ -141,7 +239,8 @@ export function mergeConvEvents(prev: ConvEvent[], add: ConvEvent[]): ConvEvent[
     }
   }
   if (!changed) return prev;
-  return [...byId.values()].sort(compareConvEvents).slice(-KEEP_EVENTS);
+  const sorted = [...byId.values()].sort(compareConvEventsSafe);
+  return sorted.length > effectiveCap ? sorted.slice(sorted.length - effectiveCap) : sorted;
 }
 
 export interface SessionOwner {
@@ -294,30 +393,42 @@ export function reconcileSessionEventsBatch(
 
   if (kind === "older") {
     if (
-      (reqKey !== null && trackKey !== null && trackKey !== reqKey) ||
-      (reqKey !== null && ownerKey !== null && ownerKey !== reqKey) ||
-      (resKey !== null && ownerKey !== null && resKey !== ownerKey) ||
+      ownerKey === null ||
+      trackKey === null ||
+      (reqKey !== null && (reqKey !== ownerKey || reqKey !== trackKey)) ||
+      (resKey !== null && resKey !== ownerKey) ||
       (resKey !== null && reqKey !== null && resKey !== reqKey)
     ) {
       return { action: "discard", events: prevEvents, nextOwner: owner, sessionChanged: false };
     }
     const nextOwner: SessionOwner = { agentKey: owner.agentKey, sessionKey: resKey ?? ownerKey };
+    const merged = mergeConvEvents(prevEvents, responseEvents, {
+      maxEvents: Math.min(MAX_PAGINATED_EVENTS, Math.max(KEEP_EVENTS, prevEvents.length + responseEvents.length)),
+    });
+    const hitCap = merged.length >= MAX_PAGINATED_EVENTS;
     const nextCursor =
-      !more || !nextBefore || nextBefore === beforeCursor || responseEvents.length === 0
+      hitCap || !more || !nextBefore || nextBefore === beforeCursor || responseEvents.length === 0
         ? null
         : nextBefore;
     return {
       action: "merge",
-      events: mergeConvEvents(prevEvents, responseEvents),
+      events: merged,
       nextOwner,
       sessionChanged: false,
       olderCursor: nextCursor,
     };
   }
 
-  // If the current owner already moved to a newer session than what this request asked for,
-  // and this late response still carries that stale requested session, discard it instead of reverting.
-  if (reqKey !== null && ownerKey !== null && reqKey !== ownerKey && resKey !== null && resKey === reqKey) {
+  // 1. Session was cleared/ended (`ownerKey === null`) while a request for a specific prior session was in flight:
+  //    never let that stale response (or an unkeyed response) resurrect the cleared session.
+  if (ownerKey === null && reqKey !== null && (resKey === null || resKey === reqKey)) {
+    return { action: "discard", events: prevEvents, nextOwner: owner, sessionChanged: false };
+  }
+
+  // 2. Owner already moved to a known session (`ownerKey !== null`) different from what this request asked for
+  //    (cold `reqKey === null`, old `S1`, multi-hop `S1 -> S2` vs `S3`, or unkeyed `resKey === null`):
+  //    discard unless the response actually matches the current `ownerKey`.
+  if (ownerKey !== null && reqKey !== ownerKey && resKey !== ownerKey) {
     return { action: "discard", events: prevEvents, nextOwner: owner, sessionChanged: false };
   }
 
@@ -350,6 +461,7 @@ export interface BufferedEventMerger {
   onInitialPage: (events: ConvEvent[], options?: { replace?: boolean }) => void;
   onInitialReady: () => void;
   onStreamEvent: (ev: ConvEvent) => void;
+  reset: () => void;
   dispose: () => void;
 }
 
@@ -380,19 +492,30 @@ export function createBufferedEventMerger(
     }
   };
 
+  const reset = () => {
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    prePageBuffer = [];
+    liveBatch = [];
+  };
+
   const onInitialPage = (events: ConvEvent[], options?: { replace?: boolean }) => {
     if (disposed) return;
     clearFallback();
-    const wasReady = pageReady;
     pageReady = true;
     const buffered = prePageBuffer;
     prePageBuffer = [];
-    if (options?.replace && wasReady) {
+    if (options?.replace) {
       if (flushTimer !== null) {
         clearTimeout(flushTimer);
         flushTimer = null;
       }
       liveBatch = [];
+      // Never concatenate pre-switch buffered frames onto a session replacement snapshot.
+      applyMerge(events, options);
+      return;
     }
     const combined = buffered.length ? [...events, ...buffered] : events;
     applyMerge(combined, options);
@@ -432,15 +555,10 @@ export function createBufferedEventMerger(
   const dispose = () => {
     disposed = true;
     clearFallback();
-    if (flushTimer !== null) {
-      clearTimeout(flushTimer);
-      flushTimer = null;
-    }
-    prePageBuffer = [];
-    liveBatch = [];
+    reset();
   };
 
-  return { onInitialPage, onInitialReady, onStreamEvent, dispose };
+  return { onInitialPage, onInitialReady, onStreamEvent, reset, dispose };
 }
 
 /** Classifies a tool name from any harness (all 33 Uniflo harnesses, Claude Code, Codex, Gemini, MiniMax/mcode, MiMo, DSH, OMP, Pocket). */
@@ -1014,11 +1132,13 @@ function foldConvEventsInternal(
           partial: e.partial,
           ...(e.model ? { model: e.model } : {}),
         });
-        // A non-empty assistant message closes open steps, flushes pending items, and stops
-        // `lookaheadCommandOutcome`, forming a mathematically safe incremental checkpoint.
-        lastBarrierEventIdx = i;
-        lastBarrierRowCount = rows.length;
-        lastBarrierCallIdCount = seenCallIdsList.length;
+        // Only promote a finalized non-tail assistant message as the incremental barrier so streaming
+        // updates to `events[events.length - 1]` (or `partial: true`) keep reusing the prior prefix cache.
+        if (!e.partial && i < events.length - 1) {
+          lastBarrierEventIdx = i;
+          lastBarrierRowCount = rows.length;
+          lastBarrierCallIdCount = seenCallIdsList.length;
+        }
         break;
       }
       case "reasoning": {
@@ -1046,6 +1166,19 @@ function foldConvEventsInternal(
         const cleanBody = (parsedOut?.body ?? e.text).trim();
         if (!cleanBody || isDismissedCommandOutput(cleanBody)) break;
         const subLower = e.subtype?.trim().toLowerCase();
+        if (subLower === "session_reset" || subLower === "session_cleared") {
+          finalizeOpenSteps();
+          flushPending();
+          rows.push({
+            kind: "session_reset",
+            id: e.id,
+            summary: e.summary?.trim() || "已清空上下文，开启新对话",
+            command: cleanBody.startsWith("/") ? cleanBody : undefined,
+            ts: e.ts,
+            pos: e.pos,
+          });
+          break;
+        }
         if (subLower === "compact" || subLower === "checkpoint" || subLower === "compact_boundary") {
           finalizeOpenSteps();
           flushPending();

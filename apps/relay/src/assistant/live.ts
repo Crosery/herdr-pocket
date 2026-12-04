@@ -191,13 +191,14 @@ export class LiveCall {
         if (phone.readyState === WebSocket.OPEN) phone.send(data, { binary: true });
         return;
       }
-      let msg: { action?: string; data?: any };
+      let raw: unknown;
       try {
-        msg = JSON.parse(data.toString());
+        raw = JSON.parse(data.toString());
       } catch {
         return;
       }
-      this.onUpstream(msg);
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+      this.onUpstream(raw as { action?: string; data?: any });
     });
     this.upstream.on("unexpected-response", (_req, res) => {
       this.fail(res.statusCode === 401 || res.statusCode === 403 ? "语音服务的密钥无效" : res.statusCode === 429 ? "语音服务现在太忙，稍后再试" : `语音服务拒绝了连接（${res.statusCode}）`);
@@ -216,12 +217,14 @@ export class LiveCall {
         this.upstream.send(data, { binary: true });
         return;
       }
-      let msg: Record<string, unknown>;
+      let raw: unknown;
       try {
-        msg = JSON.parse(data.toString());
+        raw = JSON.parse(data.toString());
       } catch {
         return;
       }
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+      const msg = raw as Record<string, unknown>;
       if (msg.action === "client.ai_telemetry") {
         this.telemetry.onClientTelemetry(msg);
         return;
@@ -369,7 +372,7 @@ export class LiveCall {
   }
 
   private onUpstream(msg: { action?: string; data?: any }): void {
-    const d = msg.data ?? {};
+    const d = msg.data && typeof msg.data === "object" && !Array.isArray(msg.data) ? msg.data : {};
     switch (msg.action) {
       case "session_attached":
         clearTimeout(this.attachTimer);

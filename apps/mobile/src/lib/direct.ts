@@ -37,6 +37,13 @@ export function fromBase64(s: string): Uint8Array {
   return out.subarray(0, o);
 }
 
+/** Formats an IPv4/IPv6 host for a WebSocket URL without double-bracketing IPv6 literals (CLI-P2-01). */
+export function formatDirectWsHost(addr: string): string {
+  const trimmed = addr.trim();
+  const unbracketed = trimmed.replace(/^\[+|\]+$/g, "");
+  return unbracketed.includes(":") ? `[${unbracketed}]` : unbracketed;
+}
+
 /** How long one address may take to open and greet. */
 const DIAL_MS = 2500;
 /** Pings keep a link honest: 2 missed checks drop a dead link cleanly without background-wake false drops. */
@@ -107,7 +114,14 @@ export class DirectLink {
     this.cipher = cipher;
     this.handlers = handlers;
     ws.onmessage = (ev) => {
-      const text = this.cipher.open(new Uint8Array(ev.data as ArrayBuffer));
+      if (typeof ev.data === "string" || !ev.data) return this.close();
+      const bytes =
+        ev.data instanceof Uint8Array
+          ? ev.data
+          : ArrayBuffer.isView(ev.data)
+            ? new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength)
+            : new Uint8Array(ev.data as ArrayBuffer);
+      const text = this.cipher.open(bytes);
       if (text === null) return this.close();
       let f: Frame;
       try {
@@ -144,21 +158,37 @@ export class DirectLink {
       let left = offer.addrs.length;
       let done = false;
       const tries: WebSocket[] = [];
-      const give = (why: string) => {
-        if (--left > 0 || done) return;
-        done = true;
-        reject(new DirectError("offline", why));
+      const closeSilently = (w: WebSocket) => {
+        w.onopen = w.onmessage = w.onerror = w.onclose = null;
+        try {
+          w.close();
+        } catch {
+          /* ignore */
+        }
       };
       if (!left) return reject(new DirectError("offline", "这台电脑没有可用的地址"));
       const timer = setTimeout(() => {
         if (done) return;
         done = true;
-        for (const w of tries) w.close();
+        for (const w of tries) closeSilently(w);
         reject(new DirectError("timeout", "直连没有接通"));
       }, DIAL_MS);
+      const give = (why: string) => {
+        if (--left > 0 || done) return;
+        done = true;
+        clearTimeout(timer);
+        reject(new DirectError("offline", why));
+      };
       for (const addr of offer.addrs) {
-        const host = addr.includes(":") ? `[${addr}]` : addr;
-        const ws = new WebSocket(`ws://${host}:${offer.port}${DIRECT_PATH}?ticket=${encodeURIComponent(offer.ticket)}`);
+        const host = formatDirectWsHost(addr);
+        let ws: WebSocket;
+        try {
+          ws = new WebSocket(`ws://${host}:${offer.port}${DIRECT_PATH}?ticket=${encodeURIComponent(offer.ticket)}`);
+        } catch {
+          // Guard invalid/scoped IPv6 addresses so remaining valid IPs still dial (CLI-P2-01).
+          give("直连地址无效");
+          continue;
+        }
         ws.binaryType = "arraybuffer";
         tries.push(ws);
         const cipher = new DirectCipher(aead, key, DIRECT_FROM_PHONE);
@@ -169,7 +199,7 @@ export class DirectLink {
           give(why);
         };
         ws.onmessage = (ev) => {
-          const text = typeof ev.data === "string" ? null : cipher.open(new Uint8Array(ev.data as ArrayBuffer));
+          const text = typeof ev.data === "string" || !ev.data ? null : cipher.open(new Uint8Array(ev.data as ArrayBuffer));
           let f: Frame | null = null;
           try {
             f = text === null ? null : (JSON.parse(text) as Frame);
@@ -178,12 +208,12 @@ export class DirectLink {
           }
           // Only the computer the ticket came from can seal this greeting.
           if (!f || f.type !== "welcome" || f.device !== to || done) {
-            ws.close();
+            closeSilently(ws);
             return fail("对方不是这台电脑");
           }
           done = true;
           clearTimeout(timer);
-          for (const w of tries) if (w !== ws) w.close();
+          for (const w of tries) if (w !== ws) closeSilently(w);
           resolve(new DirectLink(to, addr, offer.port, ws, cipher, handlers));
         };
         ws.onerror = () => fail("连不上");
@@ -305,12 +335,16 @@ export class DirectLink {
       clearTimeout(this.initPingTimer);
       this.initPingTimer = null;
     }
-    if (this.pongTimer) clearTimeout(this.pongTimer);
+    if (this.pongTimer) {
+      clearTimeout(this.pongTimer);
+      this.pongTimer = null;
+    }
     for (const [, p] of this.pending) {
       clearTimeout(p.timer);
       p.reject(new DirectError("offline", "直连断开了", true));
     }
     this.pending.clear();
+    this.ws.onopen = this.ws.onmessage = this.ws.onerror = this.ws.onclose = null;
     try {
       this.ws.close();
     } catch {

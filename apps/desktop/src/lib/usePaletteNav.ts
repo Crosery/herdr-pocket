@@ -1,4 +1,5 @@
 import { useEffect, useState, type KeyboardEvent } from "react";
+import { useImeKeyGuard } from "./composerKeys";
 
 /**
  * Keyboard navigation for a command palette list (R31): one highlighted item, ArrowUp/ArrowDown
@@ -10,6 +11,7 @@ import { useEffect, useState, type KeyboardEvent } from "react";
  */
 export function usePaletteNav<T extends { run: () => void }>(items: T[], open: boolean, listId = "cmdk-list") {
   const [index, setIndex] = useState(0);
+  const imeGuard = useImeKeyGuard();
   const active = Math.min(index, Math.max(0, items.length - 1));
   const optionId = (i: number) => `${listId}-${i}`;
 
@@ -22,7 +24,7 @@ export function usePaletteNav<T extends { run: () => void }>(items: T[], open: b
   }, [open, active, listId]);
 
   const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
-    if (e.nativeEvent.isComposing) return;
+    if (imeGuard.isBlocked(e)) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       if (!items.length) return;
@@ -43,6 +45,7 @@ export function usePaletteNav<T extends { run: () => void }>(items: T[], open: b
       "aria-expanded": true,
       "aria-controls": listId,
       "aria-activedescendant": items[active] ? optionId(active) : undefined,
+      ...imeGuard.compositionProps,
       onKeyDown,
     },
     optionProps: (i: number) => ({

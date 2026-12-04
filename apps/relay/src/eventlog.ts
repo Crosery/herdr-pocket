@@ -48,6 +48,7 @@ export function redact(s: string): string {
 }
 
 export function clipText(s: string, n: number): string {
+  if (s.length <= n) return s;
   const chars = Array.from(s);
   return chars.length > n ? `${chars.slice(0, n).join("")}…` : s;
 }

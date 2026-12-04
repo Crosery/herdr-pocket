@@ -3604,11 +3604,14 @@ function SubagentAsidePanel() {
   }, [aside]);
 
   const current = trail[trail.length - 1] ?? aside?.sub ?? null;
+  const asideAgentKey = aside?.agentKey ?? null;
+  const parentDeviceId = parentAgent?.deviceId ?? null;
+  const currentSubKey = current?.key ?? null;
 
   useEffect(() => {
-    if (!parentAgent || !aside) return;
+    if (!parentDeviceId || !asideAgentKey) return;
     let alive = true;
-    void rpcCall(parentAgent.deviceId, "session.children", { agent: aside.agentKey })
+    void rpcCall(parentDeviceId, "session.children", { agent: asideAgentKey })
       .then((res) => {
         if (alive) setRootSubs(res.sessions);
       })
@@ -3616,10 +3619,10 @@ function SubagentAsidePanel() {
     return () => {
       alive = false;
     };
-  }, [aside, parentAgent]);
+  }, [asideAgentKey, parentDeviceId]);
 
   useEffect(() => {
-    if (!parentAgent || !aside || !current) {
+    if (!parentDeviceId || !asideAgentKey || !currentSubKey) {
       setEvents([]);
       setChildSubs([]);
       return;
@@ -3632,7 +3635,7 @@ function SubagentAsidePanel() {
       if (alive) setEvents((prev) => mergeConvEvents(prev, batch));
     });
 
-    void rpcCall(parentAgent.deviceId, "session.events", { agent: aside.agentKey, sub: current.key, limit: 200 })
+    void rpcCall(parentDeviceId, "session.events", { agent: asideAgentKey, sub: currentSubKey, limit: 200 })
       .then((res) => {
         if (alive) merger.onInitialPage(res.events);
       })
@@ -3640,16 +3643,16 @@ function SubagentAsidePanel() {
         if (alive) merger.onInitialReady();
       });
 
-    void rpcCall(parentAgent.deviceId, "session.children", { agent: aside.agentKey, sub: current.key })
+    void rpcCall(parentDeviceId, "session.children", { agent: asideAgentKey, sub: currentSubKey })
       .then((res) => {
         if (alive) setChildSubs(res.sessions);
       })
       .catch(() => {});
 
     const unsub = subscribeStream(
-      parentAgent.deviceId,
+      parentDeviceId,
       "session",
-      { agent: aside.agentKey, sub: current.key },
+      { agent: asideAgentKey, sub: currentSubKey },
       (ev) => {
         if (!alive || !ev) return;
         if ((ev.kind === "session" || ev.kind === "session_event") && ev.event) {
@@ -3663,7 +3666,7 @@ function SubagentAsidePanel() {
 
     const timer = window.setInterval(() => {
       if (!alive || live) return;
-      void rpcCall(parentAgent.deviceId, "session.events", { agent: aside.agentKey, sub: current.key, limit: 120 })
+      void rpcCall(parentDeviceId, "session.events", { agent: asideAgentKey, sub: currentSubKey, limit: 120 })
         .then((res) => {
           if (alive) setEvents((prev) => mergeConvEvents(prev, res.events));
         })
@@ -3676,7 +3679,7 @@ function SubagentAsidePanel() {
       window.clearInterval(timer);
       unsub();
     };
-  }, [aside, current, parentAgent]);
+  }, [asideAgentKey, currentSubKey, parentDeviceId]);
 
   const foldedRows = useMemo(() => foldConvEvents(events, chatDisplayMode), [chatDisplayMode, events]);
 

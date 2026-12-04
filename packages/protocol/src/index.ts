@@ -14,6 +14,7 @@
  */
 
 import type { TerminalChoiceOption } from "./askQuestion.ts";
+import type { SlashCommandEffect, SlashCommandItem } from "./slash.ts";
 
 export const PROTOCOL_VERSION = 1;
 
@@ -118,6 +119,8 @@ export interface Agent {
   exitedToShell?: boolean;
   /** Matching Uniflo session key, when found (enables the chat view). */
   sessionKey?: string;
+  /** Epoch ms when the agent's active session was last cleared/reset via slash command (e.g. `/clear`, `/new`). */
+  sessionClearedAt?: number;
   /**
    * Process id of the agent program in the terminal's foreground, when the host knows it (agents
    * that report their state; not plain shells). A new id means the terminal runs another program:
@@ -800,6 +803,22 @@ export interface RestorableSession {
   canResume: boolean;
 }
 
+export interface TerminalSendResult {
+  ok: true;
+  queueId?: string;
+  position?: number;
+  agentStatus?: AgentStatus;
+  waiting?: boolean;
+  commandCapture?: {
+    command: string;
+    output?: string;
+    isError?: boolean;
+    panelState?: "none" | "closed" | "interactive_open";
+  };
+  /** Structured session/UI lifecycle effect produced by a slash command (e.g. `/clear`, `/new`, `/compact`, `/resume`, `/exit`). */
+  commandEffect?: SlashCommandEffect;
+}
+
 // ---------------------------------------------------------------------------
 // RPC methods a host serves (callable by viewers and by other hosts)
 // ---------------------------------------------------------------------------
@@ -827,20 +846,9 @@ export interface RpcMethods {
      * `queued` counts these). Older hosts send neither.
      * `commandCapture`: present when a TUI-local slash command (e.g. `/status`, `/help`)
      * rendered directly onto the terminal screen rather than writing to the transcript.
+     * `commandEffect`: present when a slash command triggers a session/mode/lifecycle transition.
      */
-    result: {
-      ok: true;
-      queueId?: string;
-      position?: number;
-      agentStatus?: AgentStatus;
-      waiting?: boolean;
-      commandCapture?: {
-        command: string;
-        output?: string;
-        isError?: boolean;
-        panelState?: "none" | "closed" | "interactive_open";
-      };
-    };
+    result: TerminalSendResult;
   };
   /** Press keys: enter, esc, up, down, tab, ctrl+c, y, n ... */
   "terminal.keys": { params: { agent: string; keys: string[] }; result: { ok: true } };
@@ -1769,14 +1777,6 @@ export interface GitDiffResult {
   truncated?: boolean;
 }
 
-export interface SlashCommandItem {
-  name: string;
-  description: string;
-  argHint?: string;
-  category?: "session" | "model" | "code" | "skill" | "custom";
-  source?: "builtin" | "project" | "user";
-}
-
 export interface AgentUsageModelRow {
   model: string;
   steps: number;
@@ -1962,6 +1962,24 @@ export {
   type SelectableChoiceLike,
   type TerminalChoiceOption,
 } from "./askQuestion.ts";
+
+export {
+  ALL_BUILTIN_SLASH_COMMANDS,
+  BUILTIN_SLASH_CATALOGS,
+  classifySlashAction,
+  getBuiltinSlashCommands,
+  isDestructiveSlashCommand,
+  isPathLikeSlashToken,
+  isSlashCommandAutoSendSafe,
+  normalizeLeadingBackslashCommand,
+  normalizeSlashHarnessId,
+  type ClassifySlashActionOptions,
+  type ParsedSlashCommand,
+  type SlashCommandActionKind,
+  type SlashCommandCategory,
+  type SlashCommandEffect,
+  type SlashCommandItem,
+} from "./slash.ts";
 
 /** Builds per-harness slash commands / keys to switch model and/or thinking effort cleanly. */
 export function buildHarnessSwitchCommands(
@@ -2753,6 +2771,37 @@ export function applyRows(prev: readonly string[], change: RowsChange): string[]
 // ---------------------------------------------------------------------------
 
 export type StreamKind = "terminal" | "session" | "portal";
+
+/** Events emitted over a `"session"` stream subscription. */
+export type SessionStreamEvent =
+  | { kind: "session"; event: ConvEvent; at: number }
+  | { kind: "alive"; at: number }
+  | { kind: "stale"; message?: string; at: number }
+  | {
+      kind: "session_replace";
+      sessionKey: string;
+      events: ConvEvent[];
+      reason?: "clear" | "rewind" | "truncate" | "rotate";
+      boundaryTs?: number;
+      at?: number;
+    }
+  | {
+      kind: "session_cleared";
+      prevSessionKey?: string;
+      nextSessionKey?: string | null;
+      command?: string;
+      boundaryTs: number;
+      at?: number;
+    };
+
+/** Unified stream event payloads emitted inside `stream_event` frames across terminal, session, and portal streams. */
+export type StreamEvent =
+  | SessionStreamEvent
+  | PortalStreamEvent
+  | TerminalRowsEvent
+  | TerminalDataEvent
+  | { kind: "terminal"; screen: RpcResult<"terminal.read">; at: number }
+  | { kind: "queue"; items: unknown[]; at?: number };
 
 /** Client (host or viewer) -> relay. */
 export type ClientFrame =
@@ -3907,14 +3956,49 @@ export function parseConfigText(key: string, text: string): { value: ConfigValue
 }
 
 const SECRET_NAME = /token|secret|password|passwd|api[-_]?key|private[-_]?key|credential/i;
+const MAX_SECRET_SCAN_DEPTH = 64;
+const MAX_SECRET_SCAN_NODES = 10_000;
 
-/** Keys anywhere in the file that look like they hold a secret. */
-function secretKeys(v: unknown, at: string, out: string[]): string[] {
-  if (!v || typeof v !== "object" || out.length > 20) return out;
-  for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
-    const key = at ? `${at}.${k}` : k;
-    if (SECRET_NAME.test(k)) out.push(key);
-    else secretKeys(x, key, out);
+/** Keys anywhere in the file that look like they hold a secret (iterative, cycle-safe, depth-bounded). */
+function secretKeys(root: unknown, at: string, out: string[]): string[] {
+  if (!root || typeof root !== "object" || out.length > 20) return out;
+  const visited = new WeakSet<object>();
+  const stack: Array<{ val: object; path: string; depth: number }> = [{ val: root, path: at, depth: 0 }];
+  let scannedNodes = 0;
+
+  while (stack.length > 0 && out.length <= 20 && scannedNodes < MAX_SECRET_SCAN_NODES) {
+    const item = stack.pop()!;
+    const { val, path, depth } = item;
+    if (visited.has(val)) continue;
+    visited.add(val);
+    scannedNodes += 1;
+
+    if (Array.isArray(val)) {
+      if (depth >= MAX_SECRET_SCAN_DEPTH) continue;
+      for (let i = val.length - 1; i >= 0 && out.length <= 20; i -= 1) {
+        const el = val[i];
+        if (el && typeof el === "object") {
+          stack.push({ val: el, path: path ? `${path}.${i}` : String(i), depth: depth + 1 });
+        }
+      }
+      continue;
+    }
+
+    const keys = Object.keys(val as Record<string, unknown>);
+    const rec = val as Record<string, unknown>;
+    for (let i = keys.length - 1; i >= 0 && out.length <= 20; i -= 1) {
+      const k = keys[i]!;
+      const key = path ? `${path}.${k}` : k;
+      if (SECRET_NAME.test(k)) {
+        out.push(key);
+        if (out.length > 20) break;
+      } else if (depth < MAX_SECRET_SCAN_DEPTH) {
+        const child = rec[k];
+        if (child && typeof child === "object") {
+          stack.push({ val: child, path: key, depth: depth + 1 });
+        }
+      }
+    }
   }
   return out;
 }
@@ -4171,229 +4255,512 @@ function writeU32le(b: Uint8Array, o: number, v: number): void {
   b[o + 3] = (v >>> 24) & 0xff;
 }
 
-function rotl32(v: number, c: number): number {
-  return ((v << c) | (v >>> (32 - c))) >>> 0;
-}
+const CHACHA_SCRATCH = new Uint8Array(64);
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+const POLY_INV13 = 1 / 8192;
+const POLY_INV26 = 1 / 67108864;
 
-function qr(x: Uint32Array, a: number, b: number, c: number, d: number): void {
-  let xa = x[a]!;
-  let xb = x[b]!;
-  let xc = x[c]!;
-  let xd = x[d]!;
-  xa = (xa + xb) >>> 0; xd = rotl32(xd ^ xa, 16);
-  xc = (xc + xd) >>> 0; xb = rotl32(xb ^ xc, 12);
-  xa = (xa + xb) >>> 0; xd = rotl32(xd ^ xa, 8);
-  xc = (xc + xd) >>> 0; xb = rotl32(xb ^ xc, 7);
-  x[a] = xa; x[b] = xb; x[c] = xc; x[d] = xd;
-}
+function chacha20BlockWords(
+  k0: number,
+  k1: number,
+  k2: number,
+  k3: number,
+  k4: number,
+  k5: number,
+  k6: number,
+  k7: number,
+  counter: number,
+  n0: number,
+  n1: number,
+  n2: number,
+  out: Uint8Array,
+): void {
+  const c0 = 0x61707865;
+  const c1 = 0x3320646e;
+  const c2 = 0x79622d32;
+  const c3 = 0x6b206574;
 
-function chacha20Block(key: Uint8Array, counter: number, nonce: Uint8Array, out: Uint8Array): void {
-  const init = new Uint32Array(16);
-  init[0] = 0x61707865;
-  init[1] = 0x3320646e;
-  init[2] = 0x79622d32;
-  init[3] = 0x6b206574;
-  for (let i = 0; i < 8; i++) init[4 + i] = u32le(key, i * 4);
-  init[12] = counter >>> 0;
-  init[13] = u32le(nonce, 0);
-  init[14] = u32le(nonce, 4);
-  init[15] = u32le(nonce, 8);
+  let x0 = c0, x1 = c1, x2 = c2, x3 = c3;
+  let x4 = k0, x5 = k1, x6 = k2, x7 = k3;
+  let x8 = k4, x9 = k5, x10 = k6, x11 = k7;
+  let x12 = counter | 0, x13 = n0, x14 = n1, x15 = n2;
 
-  const w = new Uint32Array(init);
   for (let i = 0; i < 10; i++) {
-    qr(w, 0, 4, 8, 12);
-    qr(w, 1, 5, 9, 13);
-    qr(w, 2, 6, 10, 14);
-    qr(w, 3, 7, 11, 15);
-    qr(w, 0, 5, 10, 15);
-    qr(w, 1, 6, 11, 12);
-    qr(w, 2, 7, 8, 13);
-    qr(w, 3, 4, 9, 14);
+    x0 = (x0 + x4) | 0; x12 ^= x0; x12 = (x12 << 16) | (x12 >>> 16);
+    x8 = (x8 + x12) | 0; x4 ^= x8; x4 = (x4 << 12) | (x4 >>> 20);
+    x0 = (x0 + x4) | 0; x12 ^= x0; x12 = (x12 << 8) | (x12 >>> 24);
+    x8 = (x8 + x12) | 0; x4 ^= x8; x4 = (x4 << 7) | (x4 >>> 25);
+
+    x1 = (x1 + x5) | 0; x13 ^= x1; x13 = (x13 << 16) | (x13 >>> 16);
+    x9 = (x9 + x13) | 0; x5 ^= x9; x5 = (x5 << 12) | (x5 >>> 20);
+    x1 = (x1 + x5) | 0; x13 ^= x1; x13 = (x13 << 8) | (x13 >>> 24);
+    x9 = (x9 + x13) | 0; x5 ^= x9; x5 = (x5 << 7) | (x5 >>> 25);
+
+    x2 = (x2 + x6) | 0; x14 ^= x2; x14 = (x14 << 16) | (x14 >>> 16);
+    x10 = (x10 + x14) | 0; x6 ^= x10; x6 = (x6 << 12) | (x6 >>> 20);
+    x2 = (x2 + x6) | 0; x14 ^= x2; x14 = (x14 << 8) | (x14 >>> 24);
+    x10 = (x10 + x14) | 0; x6 ^= x10; x6 = (x6 << 7) | (x6 >>> 25);
+
+    x3 = (x3 + x7) | 0; x15 ^= x3; x15 = (x15 << 16) | (x15 >>> 16);
+    x11 = (x11 + x15) | 0; x7 ^= x11; x7 = (x7 << 12) | (x7 >>> 20);
+    x3 = (x3 + x7) | 0; x15 ^= x3; x15 = (x15 << 8) | (x15 >>> 24);
+    x11 = (x11 + x15) | 0; x7 ^= x11; x7 = (x7 << 7) | (x7 >>> 25);
+
+    x0 = (x0 + x5) | 0; x15 ^= x0; x15 = (x15 << 16) | (x15 >>> 16);
+    x10 = (x10 + x15) | 0; x5 ^= x10; x5 = (x5 << 12) | (x5 >>> 20);
+    x0 = (x0 + x5) | 0; x15 ^= x0; x15 = (x15 << 8) | (x15 >>> 24);
+    x10 = (x10 + x15) | 0; x5 ^= x10; x5 = (x5 << 7) | (x5 >>> 25);
+
+    x1 = (x1 + x6) | 0; x12 ^= x1; x12 = (x12 << 16) | (x12 >>> 16);
+    x11 = (x11 + x12) | 0; x6 ^= x11; x6 = (x6 << 12) | (x6 >>> 20);
+    x1 = (x1 + x6) | 0; x12 ^= x1; x12 = (x12 << 8) | (x12 >>> 24);
+    x11 = (x11 + x12) | 0; x6 ^= x11; x6 = (x6 << 7) | (x6 >>> 25);
+
+    x2 = (x2 + x7) | 0; x13 ^= x2; x13 = (x13 << 16) | (x13 >>> 16);
+    x8 = (x8 + x13) | 0; x7 ^= x8; x7 = (x7 << 12) | (x7 >>> 20);
+    x2 = (x2 + x7) | 0; x13 ^= x2; x13 = (x13 << 8) | (x13 >>> 24);
+    x8 = (x8 + x13) | 0; x7 ^= x8; x7 = (x7 << 7) | (x7 >>> 25);
+
+    x3 = (x3 + x4) | 0; x14 ^= x3; x14 = (x14 << 16) | (x14 >>> 16);
+    x9 = (x9 + x14) | 0; x4 ^= x9; x4 = (x4 << 12) | (x4 >>> 20);
+    x3 = (x3 + x4) | 0; x14 ^= x3; x14 = (x14 << 8) | (x14 >>> 24);
+    x9 = (x9 + x14) | 0; x4 ^= x9; x4 = (x4 << 7) | (x4 >>> 25);
   }
-  for (let i = 0; i < 16; i++) writeU32le(out, i * 4, (w[i]! + init[i]!) >>> 0);
+
+  writeU32le(out, 0, (x0 + c0) | 0);
+  writeU32le(out, 4, (x1 + c1) | 0);
+  writeU32le(out, 8, (x2 + c2) | 0);
+  writeU32le(out, 12, (x3 + c3) | 0);
+  writeU32le(out, 16, (x4 + k0) | 0);
+  writeU32le(out, 20, (x5 + k1) | 0);
+  writeU32le(out, 24, (x6 + k2) | 0);
+  writeU32le(out, 28, (x7 + k3) | 0);
+  writeU32le(out, 32, (x8 + k4) | 0);
+  writeU32le(out, 36, (x9 + k5) | 0);
+  writeU32le(out, 40, (x10 + k6) | 0);
+  writeU32le(out, 44, (x11 + k7) | 0);
+  writeU32le(out, 48, (x12 + counter) | 0);
+  writeU32le(out, 52, (x13 + n0) | 0);
+  writeU32le(out, 56, (x14 + n1) | 0);
+  writeU32le(out, 60, (x15 + n2) | 0);
 }
 
-function chacha20Xor(key: Uint8Array, nonce: Uint8Array, input: Uint8Array, out: Uint8Array): void {
-  const block = new Uint8Array(64);
+function chacha20XorWords(
+  k0: number,
+  k1: number,
+  k2: number,
+  k3: number,
+  k4: number,
+  k5: number,
+  k6: number,
+  k7: number,
+  n0: number,
+  n1: number,
+  n2: number,
+  input: Uint8Array,
+  out: Uint8Array,
+): void {
+  const c0 = 0x61707865;
+  const c1 = 0x3320646e;
+  const c2 = 0x79622d32;
+  const c3 = 0x6b206574;
+  const len = input.length;
+  const fullEnd = len & ~63;
   let counter = 1;
-  for (let offset = 0; offset < input.length; offset += 64) {
-    chacha20Block(key, counter, nonce, block);
-    counter = (counter + 1) >>> 0;
-    const end = Math.min(64, input.length - offset);
-    for (let i = 0; i < end; i++) {
-      out[offset + i] = input[offset + i]! ^ block[i]!;
-    }
-  }
-}
+  let offset = 0;
 
-function poly1305ToLimbs13(bytes: Uint8Array, offset: number, len: number, out: Uint32Array | Float64Array, addHibit: boolean): void {
-  // Pack up to 16 little-endian bytes (0..127 bits) + optional 2^128 bit into 10 x 13-bit limbs.
-  let b0 = 0;
-  let b1 = 0;
-  let b2 = 0;
-  let b3 = 0;
-  if (len >= 16) {
-    b0 = u32le(bytes, offset);
-    b1 = u32le(bytes, offset + 4);
-    b2 = u32le(bytes, offset + 8);
-    b3 = u32le(bytes, offset + 12);
+  if (IS_LITTLE_ENDIAN && fullEnd > 0 && (input.byteOffset & 3) === 0 && (out.byteOffset & 3) === 0) {
+    const wordCount = fullEnd >>> 2;
+    const in32 = new Uint32Array(input.buffer, input.byteOffset, wordCount);
+    const out32 = new Uint32Array(out.buffer, out.byteOffset, wordCount);
+    for (let wOff = 0; wOff < wordCount; wOff += 16) {
+      let x0 = c0, x1 = c1, x2 = c2, x3 = c3;
+      let x4 = k0, x5 = k1, x6 = k2, x7 = k3;
+      let x8 = k4, x9 = k5, x10 = k6, x11 = k7;
+      let x12 = counter, x13 = n0, x14 = n1, x15 = n2;
+
+      for (let i = 0; i < 10; i++) {
+        x0 = (x0 + x4) | 0; x12 ^= x0; x12 = (x12 << 16) | (x12 >>> 16);
+        x8 = (x8 + x12) | 0; x4 ^= x8; x4 = (x4 << 12) | (x4 >>> 20);
+        x0 = (x0 + x4) | 0; x12 ^= x0; x12 = (x12 << 8) | (x12 >>> 24);
+        x8 = (x8 + x12) | 0; x4 ^= x8; x4 = (x4 << 7) | (x4 >>> 25);
+
+        x1 = (x1 + x5) | 0; x13 ^= x1; x13 = (x13 << 16) | (x13 >>> 16);
+        x9 = (x9 + x13) | 0; x5 ^= x9; x5 = (x5 << 12) | (x5 >>> 20);
+        x1 = (x1 + x5) | 0; x13 ^= x1; x13 = (x13 << 8) | (x13 >>> 24);
+        x9 = (x9 + x13) | 0; x5 ^= x9; x5 = (x5 << 7) | (x5 >>> 25);
+
+        x2 = (x2 + x6) | 0; x14 ^= x2; x14 = (x14 << 16) | (x14 >>> 16);
+        x10 = (x10 + x14) | 0; x6 ^= x10; x6 = (x6 << 12) | (x6 >>> 20);
+        x2 = (x2 + x6) | 0; x14 ^= x2; x14 = (x14 << 8) | (x14 >>> 24);
+        x10 = (x10 + x14) | 0; x6 ^= x10; x6 = (x6 << 7) | (x6 >>> 25);
+
+        x3 = (x3 + x7) | 0; x15 ^= x3; x15 = (x15 << 16) | (x15 >>> 16);
+        x11 = (x11 + x15) | 0; x7 ^= x11; x7 = (x7 << 12) | (x7 >>> 20);
+        x3 = (x3 + x7) | 0; x15 ^= x3; x15 = (x15 << 8) | (x15 >>> 24);
+        x11 = (x11 + x15) | 0; x7 ^= x11; x7 = (x7 << 7) | (x7 >>> 25);
+
+        x0 = (x0 + x5) | 0; x15 ^= x0; x15 = (x15 << 16) | (x15 >>> 16);
+        x10 = (x10 + x15) | 0; x5 ^= x10; x5 = (x5 << 12) | (x5 >>> 20);
+        x0 = (x0 + x5) | 0; x15 ^= x0; x15 = (x15 << 8) | (x15 >>> 24);
+        x10 = (x10 + x15) | 0; x5 ^= x10; x5 = (x5 << 7) | (x5 >>> 25);
+
+        x1 = (x1 + x6) | 0; x12 ^= x1; x12 = (x12 << 16) | (x12 >>> 16);
+        x11 = (x11 + x12) | 0; x6 ^= x11; x6 = (x6 << 12) | (x6 >>> 20);
+        x1 = (x1 + x6) | 0; x12 ^= x1; x12 = (x12 << 8) | (x12 >>> 24);
+        x11 = (x11 + x12) | 0; x6 ^= x11; x6 = (x6 << 7) | (x6 >>> 25);
+
+        x2 = (x2 + x7) | 0; x13 ^= x2; x13 = (x13 << 16) | (x13 >>> 16);
+        x8 = (x8 + x13) | 0; x7 ^= x8; x7 = (x7 << 12) | (x7 >>> 20);
+        x2 = (x2 + x7) | 0; x13 ^= x2; x13 = (x13 << 8) | (x13 >>> 24);
+        x8 = (x8 + x13) | 0; x7 ^= x8; x7 = (x7 << 7) | (x7 >>> 25);
+
+        x3 = (x3 + x4) | 0; x14 ^= x3; x14 = (x14 << 16) | (x14 >>> 16);
+        x9 = (x9 + x14) | 0; x4 ^= x9; x4 = (x4 << 12) | (x4 >>> 20);
+        x3 = (x3 + x4) | 0; x14 ^= x3; x14 = (x14 << 8) | (x14 >>> 24);
+        x9 = (x9 + x14) | 0; x4 ^= x9; x4 = (x4 << 7) | (x4 >>> 25);
+      }
+
+      out32[wOff] = in32[wOff]! ^ ((x0 + c0) | 0);
+      out32[wOff + 1] = in32[wOff + 1]! ^ ((x1 + c1) | 0);
+      out32[wOff + 2] = in32[wOff + 2]! ^ ((x2 + c2) | 0);
+      out32[wOff + 3] = in32[wOff + 3]! ^ ((x3 + c3) | 0);
+      out32[wOff + 4] = in32[wOff + 4]! ^ ((x4 + k0) | 0);
+      out32[wOff + 5] = in32[wOff + 5]! ^ ((x5 + k1) | 0);
+      out32[wOff + 6] = in32[wOff + 6]! ^ ((x6 + k2) | 0);
+      out32[wOff + 7] = in32[wOff + 7]! ^ ((x7 + k3) | 0);
+      out32[wOff + 8] = in32[wOff + 8]! ^ ((x8 + k4) | 0);
+      out32[wOff + 9] = in32[wOff + 9]! ^ ((x9 + k5) | 0);
+      out32[wOff + 10] = in32[wOff + 10]! ^ ((x10 + k6) | 0);
+      out32[wOff + 11] = in32[wOff + 11]! ^ ((x11 + k7) | 0);
+      out32[wOff + 12] = in32[wOff + 12]! ^ ((x12 + counter) | 0);
+      out32[wOff + 13] = in32[wOff + 13]! ^ ((x13 + n0) | 0);
+      out32[wOff + 14] = in32[wOff + 14]! ^ ((x14 + n1) | 0);
+      out32[wOff + 15] = in32[wOff + 15]! ^ ((x15 + n2) | 0);
+      counter = (counter + 1) | 0;
+    }
+    offset = fullEnd;
   } else {
-    if (len > 0) {
-      const end0 = Math.min(4, len);
-      for (let i = 0; i < end0; i++) b0 |= bytes[offset + i]! << (i * 8);
+    for (; offset < fullEnd; offset += 64) {
+      chacha20BlockWords(k0, k1, k2, k3, k4, k5, k6, k7, counter, n0, n1, n2, CHACHA_SCRATCH);
+      counter = (counter + 1) | 0;
+      for (let i = 0; i < 64; i++) {
+        out[offset + i] = input[offset + i]! ^ CHACHA_SCRATCH[i]!;
+      }
     }
-    if (len > 4) {
-      const end1 = Math.min(8, len);
-      for (let i = 4; i < end1; i++) b1 |= bytes[offset + i]! << ((i - 4) * 8);
-    }
-    if (len > 8) {
-      const end2 = Math.min(12, len);
-      for (let i = 8; i < end2; i++) b2 |= bytes[offset + i]! << ((i - 8) * 8);
-    }
-    if (len > 12) {
-      const end3 = Math.min(16, len);
-      for (let i = 12; i < end3; i++) b3 |= bytes[offset + i]! << ((i - 12) * 8);
-    }
-    b0 >>>= 0;
-    b1 >>>= 0;
-    b2 >>>= 0;
-    b3 >>>= 0;
   }
 
-  out[0] = b0 & 0x1fff;
-  out[1] = (b0 >>> 13) & 0x1fff;
-  out[2] = ((b0 >>> 26) | (b1 << 6)) & 0x1fff;
-  out[3] = (b1 >>> 7) & 0x1fff;
-  out[4] = ((b1 >>> 20) | (b2 << 12)) & 0x1fff;
-  out[5] = (b2 >>> 1) & 0x1fff;
-  out[6] = (b2 >>> 14) & 0x1fff;
-  out[7] = ((b2 >>> 27) | (b3 << 5)) & 0x1fff;
-  out[8] = (b3 >>> 8) & 0x1fff;
-  out[9] = ((b3 >>> 21) & 0x07ff) | (addHibit ? 0x0800 : 0);
+  if (offset < len) {
+    chacha20BlockWords(k0, k1, k2, k3, k4, k5, k6, k7, counter, n0, n1, n2, CHACHA_SCRATCH);
+    const rem = len - offset;
+    for (let i = 0; i < rem; i++) {
+      out[offset + i] = input[offset + i]! ^ CHACHA_SCRATCH[i]!;
+    }
+  }
 }
 
-function poly1305AeadTag(otk: Uint8Array, ciphertext: Uint8Array, ctLen: number): Uint8Array {
-  const rBytes = new Uint8Array(16);
-  for (let i = 0; i < 16; i++) rBytes[i] = otk[i]!;
-  rBytes[3]! &= 15;
-  rBytes[7]! &= 15;
-  rBytes[11]! &= 15;
-  rBytes[15]! &= 15;
-  rBytes[4]! &= 252;
-  rBytes[8]! &= 252;
-  rBytes[12]! &= 252;
+function polyMul5x26(
+  a0: number,
+  a1: number,
+  a2: number,
+  a3: number,
+  a4: number,
+  b0: number,
+  b1: number,
+  b2: number,
+  b3: number,
+  b4: number,
+  out: Uint32Array,
+): void {
+  const b0l = b0 & 8191, b0h = b0 >>> 13;
+  const b1l = b1 & 8191, b1h = b1 >>> 13;
+  const b2l = b2 & 8191, b2h = b2 >>> 13;
+  const b3l = b3 & 8191, b3h = b3 >>> 13;
+  const b4l = b4 & 8191, b4h = b4 >>> 13;
+  const s1l = b1l * 5, s1h = b1h * 5;
+  const s2l = b2l * 5, s2h = b2h * 5;
+  const s3l = b3l * 5, s3h = b3h * 5;
+  const s4l = b4l * 5, s4h = b4h * 5;
 
-  const r = new Float64Array(10);
-  poly1305ToLimbs13(rBytes, 0, 16, r, false);
-  const r0 = r[0]!, r1 = r[1]!, r2 = r[2]!, r3 = r[3]!, r4 = r[4]!;
-  const r5 = r[5]!, r6 = r[6]!, r7 = r[7]!, r8 = r[8]!, r9 = r[9]!;
-  const s1 = r1 * 5, s2 = r2 * 5, s3 = r3 * 5, s4 = r4 * 5;
-  const s5 = r5 * 5, s6 = r6 * 5, s7 = r7 * 5, s8 = r8 * 5, s9 = r9 * 5;
+  const l0 = a0 * b0l + a1 * s4l + a2 * s3l + a3 * s2l + a4 * s1l;
+  const u0 = a0 * b0h + a1 * s4h + a2 * s3h + a3 * s2h + a4 * s1h;
+  const l1 = a0 * b1l + a1 * b0l + a2 * s4l + a3 * s3l + a4 * s2l;
+  const u1 = a0 * b1h + a1 * b0h + a2 * s4h + a3 * s3h + a4 * s2h;
+  const l2 = a0 * b2l + a1 * b1l + a2 * b0l + a3 * s4l + a4 * s3l;
+  const u2 = a0 * b2h + a1 * b1h + a2 * b0h + a3 * s4h + a4 * s3h;
+  const l3 = a0 * b3l + a1 * b2l + a2 * b1l + a3 * b0l + a4 * s4l;
+  const u3 = a0 * b3h + a1 * b2h + a2 * b1h + a3 * b0h + a4 * s4h;
+  const l4 = a0 * b4l + a1 * b3l + a2 * b2l + a3 * b1l + a4 * b0l;
+  const u4 = a0 * b4h + a1 * b3h + a2 * b2h + a3 * b1h + a4 * b0h;
 
-  let h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0, h8 = 0, h9 = 0;
-  const block = new Uint32Array(10);
+  let ql = Math.floor(l0 * POLY_INV13); let lo = l0 - ql * 8192; let m = u0 + ql; let c = Math.floor(m * POLY_INV13); let h0 = lo + ((m - c * 8192) << 13);
+  let lc = l1 + c; ql = Math.floor(lc * POLY_INV13); lo = lc - ql * 8192; m = u1 + ql; c = Math.floor(m * POLY_INV13); let h1 = lo + ((m - c * 8192) << 13);
+  lc = l2 + c; ql = Math.floor(lc * POLY_INV13); lo = lc - ql * 8192; m = u2 + ql; c = Math.floor(m * POLY_INV13); let h2 = lo + ((m - c * 8192) << 13);
+  lc = l3 + c; ql = Math.floor(lc * POLY_INV13); lo = lc - ql * 8192; m = u3 + ql; c = Math.floor(m * POLY_INV13); let h3 = lo + ((m - c * 8192) << 13);
+  lc = l4 + c; ql = Math.floor(lc * POLY_INV13); lo = lc - ql * 8192; m = u4 + ql; c = Math.floor(m * POLY_INV13); let h4 = lo + ((m - c * 8192) << 13);
 
-  const mulBlock = () => {
-    const t0 = h0 + block[0]!;
-    const t1 = h1 + block[1]!;
-    const t2 = h2 + block[2]!;
-    const t3 = h3 + block[3]!;
-    const t4 = h4 + block[4]!;
-    const t5 = h5 + block[5]!;
-    const t6 = h6 + block[6]!;
-    const t7 = h7 + block[7]!;
-    const t8 = h8 + block[8]!;
-    const t9 = h9 + block[9]!;
+  h0 += c * 5;
+  c = Math.floor(h0 * POLY_INV26); h0 -= c * 67108864; h1 += c;
+  c = Math.floor(h1 * POLY_INV26); h1 -= c * 67108864; h2 += c;
+  c = h2 >>> 26; h2 &= 0x3ffffff; h3 += c;
+  c = h3 >>> 26; h3 &= 0x3ffffff; h4 += c;
+  c = h4 >>> 26; h4 &= 0x3ffffff; h0 += c * 5;
+  c = h0 >>> 26; h0 &= 0x3ffffff; h1 += c;
+  c = h1 >>> 26; h1 &= 0x3ffffff; h2 += c;
 
-    const d0 = t0 * r0 + t1 * s9 + t2 * s8 + t3 * s7 + t4 * s6 + t5 * s5 + t6 * s4 + t7 * s3 + t8 * s2 + t9 * s1;
-    const d1 = t0 * r1 + t1 * r0 + t2 * s9 + t3 * s8 + t4 * s7 + t5 * s6 + t6 * s5 + t7 * s4 + t8 * s3 + t9 * s2;
-    const d2 = t0 * r2 + t1 * r1 + t2 * r0 + t3 * s9 + t4 * s8 + t5 * s7 + t6 * s6 + t7 * s5 + t8 * s4 + t9 * s3;
-    const d3 = t0 * r3 + t1 * r2 + t2 * r1 + t3 * r0 + t4 * s9 + t5 * s8 + t6 * s7 + t7 * s6 + t8 * s5 + t9 * s4;
-    const d4 = t0 * r4 + t1 * r3 + t2 * r2 + t3 * r1 + t4 * r0 + t5 * s9 + t6 * s8 + t7 * s7 + t8 * s6 + t9 * s5;
-    const d5 = t0 * r5 + t1 * r4 + t2 * r3 + t3 * r2 + t4 * r1 + t5 * r0 + t6 * s9 + t7 * s8 + t8 * s7 + t9 * s6;
-    const d6 = t0 * r6 + t1 * r5 + t2 * r4 + t3 * r3 + t4 * r2 + t5 * r1 + t6 * r0 + t7 * s9 + t8 * s8 + t9 * s7;
-    const d7 = t0 * r7 + t1 * r6 + t2 * r5 + t3 * r4 + t4 * r3 + t5 * r2 + t6 * r1 + t7 * r0 + t8 * s9 + t9 * s8;
-    const d8 = t0 * r8 + t1 * r7 + t2 * r6 + t3 * r5 + t4 * r4 + t5 * r3 + t6 * r2 + t7 * r1 + t8 * r0 + t9 * s9;
-    const d9 = t0 * r9 + t1 * r8 + t2 * r7 + t3 * r6 + t4 * r5 + t5 * r4 + t6 * r3 + t7 * r2 + t8 * r1 + t9 * r0;
+  out[0] = h0; out[1] = h1; out[2] = h2; out[3] = h3; out[4] = h4;
+}
 
-    let c: number;
-    let v = d0; c = Math.floor(v / 8192); h0 = v - c * 8192;
-    v = d1 + c; c = Math.floor(v / 8192); h1 = v - c * 8192;
-    v = d2 + c; c = Math.floor(v / 8192); h2 = v - c * 8192;
-    v = d3 + c; c = Math.floor(v / 8192); h3 = v - c * 8192;
-    v = d4 + c; c = Math.floor(v / 8192); h4 = v - c * 8192;
-    v = d5 + c; c = Math.floor(v / 8192); h5 = v - c * 8192;
-    v = d6 + c; c = Math.floor(v / 8192); h6 = v - c * 8192;
-    v = d7 + c; c = Math.floor(v / 8192); h7 = v - c * 8192;
-    v = d8 + c; c = Math.floor(v / 8192); h8 = v - c * 8192;
-    v = d9 + c; c = Math.floor(v / 8192); h9 = v - c * 8192;
-    h0 += c * 5; c = h0 >>> 13; h0 &= 8191; h1 += c;
+const POLY_POW_SCRATCH = new Uint32Array(5);
+
+function poly1305AeadTag(otk: Uint8Array, ciphertext: Uint8Array, ctLen: number, tagOut: Uint8Array, tagOffset: number): void {
+  // Clamp r = otk[0..16] into five 26-bit limbs mod (2^130 - 5).
+  const rb0 = u32le(otk, 0) & 0x0fff_ffff;
+  const rb1 = u32le(otk, 4) & 0x0fff_fffc;
+  const rb2 = u32le(otk, 8) & 0x0fff_fffc;
+  const rb3 = u32le(otk, 12) & 0x0fff_fffc;
+
+  const r0 = rb0 & 0x3ffffff;
+  const r1 = ((rb0 >>> 26) | (rb1 << 6)) & 0x3ffffff;
+  const r2 = ((rb1 >>> 20) | (rb2 << 12)) & 0x3ffffff;
+  const r3 = ((rb2 >>> 14) | (rb3 << 18)) & 0x3ffffff;
+  const r4 = (rb3 >>> 8) & 0x3ffffff;
+
+  const a0l = r0 & 8191, a0h = r0 >>> 13;
+  const a1l = r1 & 8191, a1h = r1 >>> 13;
+  const a2l = r2 & 8191, a2h = r2 >>> 13;
+  const a3l = r3 & 8191, a3h = r3 >>> 13;
+  const a4l = r4 & 8191, a4h = r4 >>> 13;
+  const as1l = a1l * 5, as1h = a1h * 5;
+  const as2l = a2l * 5, as2h = a2h * 5;
+  const as3l = a3l * 5, as3h = a3h * 5;
+  const as4l = a4l * 5, as4h = a4h * 5;
+
+  let h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0;
+  let offset = 0;
+
+  // 4-block (64-byte) vectorized polynomial step: H = (H + m0)*r^4 + m1*r^3 + m2*r^2 + m3*r.
+  // Max intermediate limb sum is <= 6.88e13 (< 2^46), leaving >7 bits of exact IEEE-754 integer headroom.
+  const quadEnd = ctLen & ~63;
+  if (quadEnd > 0) {
+    polyMul5x26(r0, r1, r2, r3, r4, r0, r1, r2, r3, r4, POLY_POW_SCRATCH);
+    const p20 = POLY_POW_SCRATCH[0]!, p21 = POLY_POW_SCRATCH[1]!, p22 = POLY_POW_SCRATCH[2]!, p23 = POLY_POW_SCRATCH[3]!, p24 = POLY_POW_SCRATCH[4]!;
+    polyMul5x26(p20, p21, p22, p23, p24, r0, r1, r2, r3, r4, POLY_POW_SCRATCH);
+    const p30 = POLY_POW_SCRATCH[0]!, p31 = POLY_POW_SCRATCH[1]!, p32 = POLY_POW_SCRATCH[2]!, p33 = POLY_POW_SCRATCH[3]!, p34 = POLY_POW_SCRATCH[4]!;
+    polyMul5x26(p20, p21, p22, p23, p24, p20, p21, p22, p23, p24, POLY_POW_SCRATCH);
+    const p40 = POLY_POW_SCRATCH[0]!, p41 = POLY_POW_SCRATCH[1]!, p42 = POLY_POW_SCRATCH[2]!, p43 = POLY_POW_SCRATCH[3]!, p44 = POLY_POW_SCRATCH[4]!;
+
+    const b0l = p20 & 8191, b0h = p20 >>> 13, b1l = p21 & 8191, b1h = p21 >>> 13, b2l = p22 & 8191, b2h = p22 >>> 13, b3l = p23 & 8191, b3h = p23 >>> 13, b4l = p24 & 8191, b4h = p24 >>> 13;
+    const bs1l = b1l * 5, bs1h = b1h * 5, bs2l = b2l * 5, bs2h = b2h * 5, bs3l = b3l * 5, bs3h = b3h * 5, bs4l = b4l * 5, bs4h = b4h * 5;
+    const c0l = p30 & 8191, c0h = p30 >>> 13, c1l = p31 & 8191, c1h = p31 >>> 13, c2l = p32 & 8191, c2h = p32 >>> 13, c3l = p33 & 8191, c3h = p33 >>> 13, c4l = p34 & 8191, c4h = p34 >>> 13;
+    const cs1l = c1l * 5, cs1h = c1h * 5, cs2l = c2l * 5, cs2h = c2h * 5, cs3l = c3l * 5, cs3h = c3h * 5, cs4l = c4l * 5, cs4h = c4h * 5;
+    const d0l = p40 & 8191, d0h = p40 >>> 13, d1l = p41 & 8191, d1h = p41 >>> 13, d2l = p42 & 8191, d2h = p42 >>> 13, d3l = p43 & 8191, d3h = p43 >>> 13, d4l = p44 & 8191, d4h = p44 >>> 13;
+    const ds1l = d1l * 5, ds1h = d1h * 5, ds2l = d2l * 5, ds2h = d2h * 5, ds3l = d3l * 5, ds3h = d3h * 5, ds4l = d4l * 5, ds4h = d4h * 5;
+
+    const aligned = IS_LITTLE_ENDIAN && (ciphertext.byteOffset & 3) === 0;
+    const u32 = aligned ? new Uint32Array(ciphertext.buffer, ciphertext.byteOffset, quadEnd >>> 2) : null;
+
+    for (; offset < quadEnd; offset += 64) {
+      let w0: number, w1: number, w2: number, w3: number;
+      if (u32) {
+        const idx = offset >>> 2;
+        w0 = u32[idx]!; w1 = u32[idx + 1]!; w2 = u32[idx + 2]!; w3 = u32[idx + 3]!;
+      } else {
+        w0 = u32le(ciphertext, offset); w1 = u32le(ciphertext, offset + 4); w2 = u32le(ciphertext, offset + 8); w3 = u32le(ciphertext, offset + 12);
+      }
+      const t0 = h0 + (w0 & 0x3ffffff);
+      const t1 = h1 + (((w0 >>> 26) | (w1 << 6)) & 0x3ffffff);
+      const t2 = h2 + (((w1 >>> 20) | (w2 << 12)) & 0x3ffffff);
+      const t3 = h3 + (((w2 >>> 14) | (w3 << 18)) & 0x3ffffff);
+      const t4 = h4 + ((w3 >>> 8) | 0x01000000);
+
+      let l0 = t0 * d0l + t1 * ds4l + t2 * ds3l + t3 * ds2l + t4 * ds1l;
+      let u0 = t0 * d0h + t1 * ds4h + t2 * ds3h + t3 * ds2h + t4 * ds1h;
+      let l1 = t0 * d1l + t1 * d0l + t2 * ds4l + t3 * ds3l + t4 * ds2l;
+      let u1 = t0 * d1h + t1 * d0h + t2 * ds4h + t3 * ds3h + t4 * ds2h;
+      let l2 = t0 * d2l + t1 * d1l + t2 * d0l + t3 * ds4l + t4 * ds3l;
+      let u2 = t0 * d2h + t1 * d1h + t2 * d0h + t3 * ds4h + t4 * ds3h;
+      let l3 = t0 * d3l + t1 * d2l + t2 * d1l + t3 * d0l + t4 * ds4l;
+      let u3 = t0 * d3h + t1 * d2h + t2 * d1h + t3 * d0h + t4 * ds4h;
+      let l4 = t0 * d4l + t1 * d3l + t2 * d2l + t3 * d1l + t4 * d0l;
+      let u4 = t0 * d4h + t1 * d3h + t2 * d2h + t3 * d1h + t4 * d0h;
+
+      if (u32) {
+        const idx = (offset >>> 2) + 4;
+        w0 = u32[idx]!; w1 = u32[idx + 1]!; w2 = u32[idx + 2]!; w3 = u32[idx + 3]!;
+      } else {
+        w0 = u32le(ciphertext, offset + 16); w1 = u32le(ciphertext, offset + 20); w2 = u32le(ciphertext, offset + 24); w3 = u32le(ciphertext, offset + 28);
+      }
+      let m0 = w0 & 0x3ffffff, m1 = ((w0 >>> 26) | (w1 << 6)) & 0x3ffffff, m2 = ((w1 >>> 20) | (w2 << 12)) & 0x3ffffff, m3 = ((w2 >>> 14) | (w3 << 18)) & 0x3ffffff, m4 = (w3 >>> 8) | 0x01000000;
+      l0 += m0 * c0l + m1 * cs4l + m2 * cs3l + m3 * cs2l + m4 * cs1l;
+      u0 += m0 * c0h + m1 * cs4h + m2 * cs3h + m3 * cs2h + m4 * cs1h;
+      l1 += m0 * c1l + m1 * c0l + m2 * cs4l + m3 * cs3l + m4 * cs2l;
+      u1 += m0 * c1h + m1 * c0h + m2 * cs4h + m3 * cs3h + m4 * cs2h;
+      l2 += m0 * c2l + m1 * c1l + m2 * c0l + m3 * cs4l + m4 * cs3l;
+      u2 += m0 * c2h + m1 * c1h + m2 * c0h + m3 * cs4h + m4 * cs3h;
+      l3 += m0 * c3l + m1 * c2l + m2 * c1l + m3 * c0l + m4 * cs4l;
+      u3 += m0 * c3h + m1 * c2h + m2 * c1h + m3 * c0h + m4 * cs4h;
+      l4 += m0 * c4l + m1 * c3l + m2 * c2l + m3 * c1l + m4 * c0l;
+      u4 += m0 * c4h + m1 * c3h + m2 * c2h + m3 * c1h + m4 * c0h;
+
+      if (u32) {
+        const idx = (offset >>> 2) + 8;
+        w0 = u32[idx]!; w1 = u32[idx + 1]!; w2 = u32[idx + 2]!; w3 = u32[idx + 3]!;
+      } else {
+        w0 = u32le(ciphertext, offset + 32); w1 = u32le(ciphertext, offset + 36); w2 = u32le(ciphertext, offset + 40); w3 = u32le(ciphertext, offset + 44);
+      }
+      m0 = w0 & 0x3ffffff; m1 = ((w0 >>> 26) | (w1 << 6)) & 0x3ffffff; m2 = ((w1 >>> 20) | (w2 << 12)) & 0x3ffffff; m3 = ((w2 >>> 14) | (w3 << 18)) & 0x3ffffff; m4 = (w3 >>> 8) | 0x01000000;
+      l0 += m0 * b0l + m1 * bs4l + m2 * bs3l + m3 * bs2l + m4 * bs1l;
+      u0 += m0 * b0h + m1 * bs4h + m2 * bs3h + m3 * bs2h + m4 * bs1h;
+      l1 += m0 * b1l + m1 * b0l + m2 * bs4l + m3 * bs3l + m4 * bs2l;
+      u1 += m0 * b1h + m1 * b0h + m2 * bs4h + m3 * bs3h + m4 * bs2h;
+      l2 += m0 * b2l + m1 * b1l + m2 * b0l + m3 * bs4l + m4 * bs3l;
+      u2 += m0 * b2h + m1 * b1h + m2 * b0h + m3 * bs4h + m4 * bs3h;
+      l3 += m0 * b3l + m1 * b2l + m2 * b1l + m3 * b0l + m4 * bs4l;
+      u3 += m0 * b3h + m1 * b2h + m2 * b1h + m3 * b0h + m4 * bs4h;
+      l4 += m0 * b4l + m1 * b3l + m2 * b2l + m3 * b1l + m4 * b0l;
+      u4 += m0 * b4h + m1 * b3h + m2 * b2h + m3 * b1h + m4 * b0h;
+
+      if (u32) {
+        const idx = (offset >>> 2) + 12;
+        w0 = u32[idx]!; w1 = u32[idx + 1]!; w2 = u32[idx + 2]!; w3 = u32[idx + 3]!;
+      } else {
+        w0 = u32le(ciphertext, offset + 48); w1 = u32le(ciphertext, offset + 52); w2 = u32le(ciphertext, offset + 56); w3 = u32le(ciphertext, offset + 60);
+      }
+      m0 = w0 & 0x3ffffff; m1 = ((w0 >>> 26) | (w1 << 6)) & 0x3ffffff; m2 = ((w1 >>> 20) | (w2 << 12)) & 0x3ffffff; m3 = ((w2 >>> 14) | (w3 << 18)) & 0x3ffffff; m4 = (w3 >>> 8) | 0x01000000;
+      l0 += m0 * a0l + m1 * as4l + m2 * as3l + m3 * as2l + m4 * as1l;
+      u0 += m0 * a0h + m1 * as4h + m2 * as3h + m3 * as2h + m4 * as1h;
+      l1 += m0 * a1l + m1 * a0l + m2 * as4l + m3 * as3l + m4 * as2l;
+      u1 += m0 * a1h + m1 * a0h + m2 * as4h + m3 * as3h + m4 * as2h;
+      l2 += m0 * a2l + m1 * a1l + m2 * a0l + m3 * as4l + m4 * as3l;
+      u2 += m0 * a2h + m1 * a1h + m2 * a0h + m3 * as4h + m4 * as3h;
+      l3 += m0 * a3l + m1 * a2l + m2 * a1l + m3 * a0l + m4 * as4l;
+      u3 += m0 * a3h + m1 * a2h + m2 * a1h + m3 * a0h + m4 * as4h;
+      l4 += m0 * a4l + m1 * a3l + m2 * a2l + m3 * a1l + m4 * a0l;
+      u4 += m0 * a4h + m1 * a3h + m2 * a2h + m3 * a1h + m4 * a0h;
+
+      const ql0 = Math.floor(l0 * POLY_INV13), m_0 = u0 + ql0, qu0 = Math.floor(m_0 * POLY_INV13);
+      const ql1 = Math.floor(l1 * POLY_INV13), m_1 = u1 + ql1, qu1 = Math.floor(m_1 * POLY_INV13);
+      const ql2 = Math.floor(l2 * POLY_INV13), m_2 = u2 + ql2, qu2 = Math.floor(m_2 * POLY_INV13);
+      const ql3 = Math.floor(l3 * POLY_INV13), m_3 = u3 + ql3, qu3 = Math.floor(m_3 * POLY_INV13);
+      const ql4 = Math.floor(l4 * POLY_INV13), m_4 = u4 + ql4, qu4 = Math.floor(m_4 * POLY_INV13);
+
+      const x0 = (l0 - ql0 * 8192) + ((m_0 - qu0 * 8192) << 13) + qu4 * 5;
+      const x1 = (l1 - ql1 * 8192) + ((m_1 - qu1 * 8192) << 13) + qu0;
+      const x2 = (l2 - ql2 * 8192) + ((m_2 - qu2 * 8192) << 13) + qu1;
+      const x3 = (l3 - ql3 * 8192) + ((m_3 - qu3 * 8192) << 13) + qu2;
+      const x4 = (l4 - ql4 * 8192) + ((m_4 - qu4 * 8192) << 13) + qu3;
+
+      const c0 = Math.floor(x0 * POLY_INV26), c1 = Math.floor(x1 * POLY_INV26), c2 = Math.floor(x2 * POLY_INV26), c3 = Math.floor(x3 * POLY_INV26), c4 = Math.floor(x4 * POLY_INV26);
+      h0 = (x0 - c0 * 67108864) + c4 * 5;
+      h1 = (x1 - c1 * 67108864) + c0;
+      h2 = (x2 - c2 * 67108864) + c1;
+      h3 = (x3 - c3 * 67108864) + c2;
+      h4 = (x4 - c4 * 67108864) + c3;
+    }
+  }
+
+  const mulSingleBlock = (w0: number, w1: number, w2: number, w3: number) => {
+    const t0 = h0 + (w0 & 0x3ffffff);
+    const t1 = h1 + (((w0 >>> 26) | (w1 << 6)) & 0x3ffffff);
+    const t2 = h2 + (((w1 >>> 20) | (w2 << 12)) & 0x3ffffff);
+    const t3 = h3 + (((w2 >>> 14) | (w3 << 18)) & 0x3ffffff);
+    const t4 = h4 + ((w3 >>> 8) | 0x01000000);
+
+    const l0 = t0 * a0l + t1 * as4l + t2 * as3l + t3 * as2l + t4 * as1l;
+    const u0 = t0 * a0h + t1 * as4h + t2 * as3h + t3 * as2h + t4 * as1h;
+    const l1 = t0 * a1l + t1 * a0l + t2 * as4l + t3 * as3l + t4 * as2l;
+    const u1 = t0 * a1h + t1 * a0h + t2 * as4h + t3 * as3h + t4 * as2h;
+    const l2 = t0 * a2l + t1 * a1l + t2 * a0l + t3 * as4l + t4 * as3l;
+    const u2 = t0 * a2h + t1 * a1h + t2 * a0h + t3 * as4h + t4 * as3h;
+    const l3 = t0 * a3l + t1 * a2l + t2 * a1l + t3 * a0l + t4 * as4l;
+    const u3 = t0 * a3h + t1 * a2h + t2 * a1h + t3 * a0h + t4 * as4h;
+    const l4 = t0 * a4l + t1 * a3l + t2 * a2l + t3 * a1l + t4 * a0l;
+    const u4 = t0 * a4h + t1 * a3h + t2 * a2h + t3 * a1h + t4 * a0h;
+
+    const ql0 = Math.floor(l0 * POLY_INV13), m_0 = u0 + ql0, qu0 = Math.floor(m_0 * POLY_INV13);
+    const ql1 = Math.floor(l1 * POLY_INV13), m_1 = u1 + ql1, qu1 = Math.floor(m_1 * POLY_INV13);
+    const ql2 = Math.floor(l2 * POLY_INV13), m_2 = u2 + ql2, qu2 = Math.floor(m_2 * POLY_INV13);
+    const ql3 = Math.floor(l3 * POLY_INV13), m_3 = u3 + ql3, qu3 = Math.floor(m_3 * POLY_INV13);
+    const ql4 = Math.floor(l4 * POLY_INV13), m_4 = u4 + ql4, qu4 = Math.floor(m_4 * POLY_INV13);
+
+    const x0 = (l0 - ql0 * 8192) + ((m_0 - qu0 * 8192) << 13) + qu4 * 5;
+    const x1 = (l1 - ql1 * 8192) + ((m_1 - qu1 * 8192) << 13) + qu0;
+    const x2 = (l2 - ql2 * 8192) + ((m_2 - qu2 * 8192) << 13) + qu1;
+    const x3 = (l3 - ql3 * 8192) + ((m_3 - qu3 * 8192) << 13) + qu2;
+    const x4 = (l4 - ql4 * 8192) + ((m_4 - qu4 * 8192) << 13) + qu3;
+
+    const c0 = Math.floor(x0 * POLY_INV26), c1 = Math.floor(x1 * POLY_INV26), c2 = Math.floor(x2 * POLY_INV26), c3 = Math.floor(x3 * POLY_INV26), c4 = Math.floor(x4 * POLY_INV26);
+    h0 = (x0 - c0 * 67108864) + c4 * 5;
+    h1 = (x1 - c1 * 67108864) + c0;
+    h2 = (x2 - c2 * 67108864) + c1;
+    h3 = (x3 - c3 * 67108864) + c2;
+    h4 = (x4 - c4 * 67108864) + c3;
   };
 
-  for (let offset = 0; offset < ctLen; offset += 16) {
-    poly1305ToLimbs13(ciphertext, offset, Math.min(16, ctLen - offset), block, true);
-    mulBlock();
+  const full16End = ctLen & ~15;
+  for (; offset < full16End; offset += 16) {
+    mulSingleBlock(
+      u32le(ciphertext, offset),
+      u32le(ciphertext, offset + 4),
+      u32le(ciphertext, offset + 8),
+      u32le(ciphertext, offset + 12),
+    );
+  }
+
+  if (offset < ctLen) {
+    const rem = ctLen - offset;
+    let w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+    const end0 = rem < 4 ? rem : 4;
+    for (let i = 0; i < end0; i++) w0 |= ciphertext[offset + i]! << (i * 8);
+    if (rem > 4) {
+      const end1 = rem < 8 ? rem : 8;
+      for (let i = 4; i < end1; i++) w1 |= ciphertext[offset + i]! << ((i - 4) * 8);
+    }
+    if (rem > 8) {
+      const end2 = rem < 12 ? rem : 12;
+      for (let i = 8; i < end2; i++) w2 |= ciphertext[offset + i]! << ((i - 8) * 8);
+    }
+    if (rem > 12) {
+      for (let i = 12; i < rem; i++) w3 |= ciphertext[offset + i]! << ((i - 12) * 8);
+    }
+    mulSingleBlock(w0 >>> 0, w1 >>> 0, w2 >>> 0, w3 >>> 0);
   }
 
   // AEAD footer: le64(aadLen = 0) || le64(ctLen) as one 16-byte block.
-  const footer = new Uint8Array(16);
-  writeU32le(footer, 8, ctLen >>> 0);
-  writeU32le(footer, 12, Math.floor(ctLen / 0x1_0000_0000) >>> 0);
-  poly1305ToLimbs13(footer, 0, 16, block, true);
-  mulBlock();
+  mulSingleBlock(0, 0, ctLen >>> 0, Math.floor(ctLen / 0x1_0000_0000) >>> 0);
 
   // Final full carry & freeze mod (2^130 - 5).
-  let c = h0 >>> 13; h0 &= 8191; h1 += c;
-  c = h1 >>> 13; h1 &= 8191; h2 += c;
-  c = h2 >>> 13; h2 &= 8191; h3 += c;
-  c = h3 >>> 13; h3 &= 8191; h4 += c;
-  c = h4 >>> 13; h4 &= 8191; h5 += c;
-  c = h5 >>> 13; h5 &= 8191; h6 += c;
-  c = h6 >>> 13; h6 &= 8191; h7 += c;
-  c = h7 >>> 13; h7 &= 8191; h8 += c;
-  c = h8 >>> 13; h8 &= 8191; h9 += c;
-  c = h9 >>> 13; h9 &= 8191; h0 += c * 5;
-  c = h0 >>> 13; h0 &= 8191; h1 += c;
-  c = h1 >>> 13; h1 &= 8191; h2 += c;
-  c = h2 >>> 13; h2 &= 8191; h3 += c;
-  c = h3 >>> 13; h3 &= 8191; h4 += c;
-  c = h4 >>> 13; h4 &= 8191; h5 += c;
-  c = h5 >>> 13; h5 &= 8191; h6 += c;
-  c = h6 >>> 13; h6 &= 8191; h7 += c;
-  c = h7 >>> 13; h7 &= 8191; h8 += c;
-  c = h8 >>> 13; h8 &= 8191; h9 += c;
-  c = h9 >>> 13; h9 &= 8191; h0 += c * 5;
-  c = h0 >>> 13; h0 &= 8191; h1 += c;
+  let c = Math.floor(h0 * POLY_INV26); h0 -= c * 67108864; h1 += c;
+  c = Math.floor(h1 * POLY_INV26); h1 -= c * 67108864; h2 += c;
+  c = Math.floor(h2 * POLY_INV26); h2 -= c * 67108864; h3 += c;
+  c = Math.floor(h3 * POLY_INV26); h3 -= c * 67108864; h4 += c;
+  c = Math.floor(h4 * POLY_INV26); h4 -= c * 67108864; h0 += c * 5;
+  c = h0 >>> 26; h0 &= 0x3ffffff; h1 += c;
+  c = h1 >>> 26; h1 &= 0x3ffffff; h2 += c;
+  c = h2 >>> 26; h2 &= 0x3ffffff; h3 += c;
+  c = h3 >>> 26; h3 &= 0x3ffffff; h4 += c;
+  c = h4 >>> 26; h4 &= 0x3ffffff; h0 += c * 5;
+  c = h0 >>> 26; h0 &= 0x3ffffff; h1 += c;
 
-  let gc = 5;
-  const g0 = (h0 + gc) & 8191; gc = (h0 + gc) >>> 13;
-  const g1 = (h1 + gc) & 8191; gc = (h1 + gc) >>> 13;
-  const g2 = (h2 + gc) & 8191; gc = (h2 + gc) >>> 13;
-  const g3 = (h3 + gc) & 8191; gc = (h3 + gc) >>> 13;
-  const g4 = (h4 + gc) & 8191; gc = (h4 + gc) >>> 13;
-  const g5 = (h5 + gc) & 8191; gc = (h5 + gc) >>> 13;
-  const g6 = (h6 + gc) & 8191; gc = (h6 + gc) >>> 13;
-  const g7 = (h7 + gc) & 8191; gc = (h7 + gc) >>> 13;
-  const g8 = (h8 + gc) & 8191; gc = (h8 + gc) >>> 13;
-  const g9 = (h9 + gc) & 8191; gc = (h9 + gc) >>> 13;
+  let g0 = h0 + 5; c = g0 >>> 26; g0 &= 0x3ffffff;
+  let g1 = h1 + c; c = g1 >>> 26; g1 &= 0x3ffffff;
+  let g2 = h2 + c; c = g2 >>> 26; g2 &= 0x3ffffff;
+  let g3 = h3 + c; c = g3 >>> 26; g3 &= 0x3ffffff;
+  const g4 = h4 + c - 0x4000000;
+  const mask = (g4 >>> 31) - 1;
 
-  const mask = -gc;
   h0 = (h0 & ~mask) | (g0 & mask);
   h1 = (h1 & ~mask) | (g1 & mask);
   h2 = (h2 & ~mask) | (g2 & mask);
   h3 = (h3 & ~mask) | (g3 & mask);
-  h4 = (h4 & ~mask) | (g4 & mask);
-  h5 = (h5 & ~mask) | (g5 & mask);
-  h6 = (h6 & ~mask) | (g6 & mask);
-  h7 = (h7 & ~mask) | (g7 & mask);
-  h8 = (h8 & ~mask) | (g8 & mask);
-  h9 = (h9 & ~mask) | (g9 & mask);
+  h4 = (h4 & ~mask) | ((g4 & 0x3ffffff) & mask);
 
   // Convert lowest 128 bits into 4 little-endian 32-bit words and add s = otk[16..32].
-  const f0 = (h0 | (h1 << 13) | (h2 << 26)) >>> 0;
-  const f1 = ((h2 >>> 6) | (h3 << 7) | (h4 << 20)) >>> 0;
-  const f2 = ((h4 >>> 12) | (h5 << 1) | (h6 << 14) | (h7 << 27)) >>> 0;
-  const f3 = ((h7 >>> 5) | (h8 << 8) | (h9 << 21)) >>> 0;
+  const f0 = (h0 | (h1 << 26)) >>> 0;
+  const f1 = ((h1 >>> 6) | (h2 << 20)) >>> 0;
+  const f2 = ((h2 >>> 12) | (h3 << 14)) >>> 0;
+  const f3 = ((h3 >>> 18) | (h4 << 8)) >>> 0;
 
   let carry = 0;
   const sum0 = f0 + u32le(otk, 16) + carry; carry = sum0 >= 0x1_0000_0000 ? 1 : 0;
@@ -4401,13 +4768,14 @@ function poly1305AeadTag(otk: Uint8Array, ciphertext: Uint8Array, ctLen: number)
   const sum2 = f2 + u32le(otk, 24) + carry; carry = sum2 >= 0x1_0000_0000 ? 1 : 0;
   const sum3 = f3 + u32le(otk, 28) + carry;
 
-  const tag = new Uint8Array(16);
-  writeU32le(tag, 0, sum0 >>> 0);
-  writeU32le(tag, 4, sum1 >>> 0);
-  writeU32le(tag, 8, sum2 >>> 0);
-  writeU32le(tag, 12, sum3 >>> 0);
-  return tag;
+  writeU32le(tagOut, tagOffset, sum0 >>> 0);
+  writeU32le(tagOut, tagOffset + 4, sum1 >>> 0);
+  writeU32le(tagOut, tagOffset + 8, sum2 >>> 0);
+  writeU32le(tagOut, tagOffset + 12, sum3 >>> 0);
 }
+
+const POLY_TAG_SCRATCH = new Uint8Array(16);
+const POLY_OTK_SCRATCH = new Uint8Array(64);
 
 /**
  * Pure TypeScript RFC 8439 ChaCha20-Poly1305 (empty AAD) for runtimes that omit native ChaCha20
@@ -4418,25 +4786,30 @@ export const jsChaCha20Poly1305: DirectAead = {
     if (key.length !== 32 || nonce.length !== 12) {
       throw new Error("ChaCha20-Poly1305 requires a 32-byte key and 12-byte nonce");
     }
-    const otkBlock = new Uint8Array(64);
-    chacha20Block(key, 0, nonce, otkBlock);
+    const k0 = u32le(key, 0) | 0, k1 = u32le(key, 4) | 0, k2 = u32le(key, 8) | 0, k3 = u32le(key, 12) | 0;
+    const k4 = u32le(key, 16) | 0, k5 = u32le(key, 20) | 0, k6 = u32le(key, 24) | 0, k7 = u32le(key, 28) | 0;
+    const n0 = u32le(nonce, 0) | 0, n1 = u32le(nonce, 4) | 0, n2 = u32le(nonce, 8) | 0;
+
+    chacha20BlockWords(k0, k1, k2, k3, k4, k5, k6, k7, 0, n0, n1, n2, POLY_OTK_SCRATCH);
     const out = new Uint8Array(plain.length + 16);
-    chacha20Xor(key, nonce, plain, out);
-    const tag = poly1305AeadTag(otkBlock, out, plain.length);
-    out.set(tag, plain.length);
+    chacha20XorWords(k0, k1, k2, k3, k4, k5, k6, k7, n0, n1, n2, plain, out);
+    poly1305AeadTag(POLY_OTK_SCRATCH, out, plain.length, out, plain.length);
     return out;
   },
   open(key, nonce, sealed) {
     if (key.length !== 32 || nonce.length !== 12 || sealed.length < 16) return null;
+    const k0 = u32le(key, 0) | 0, k1 = u32le(key, 4) | 0, k2 = u32le(key, 8) | 0, k3 = u32le(key, 12) | 0;
+    const k4 = u32le(key, 16) | 0, k5 = u32le(key, 20) | 0, k6 = u32le(key, 24) | 0, k7 = u32le(key, 28) | 0;
+    const n0 = u32le(nonce, 0) | 0, n1 = u32le(nonce, 4) | 0, n2 = u32le(nonce, 8) | 0;
+
     const ctLen = sealed.length - 16;
-    const otkBlock = new Uint8Array(64);
-    chacha20Block(key, 0, nonce, otkBlock);
-    const expected = poly1305AeadTag(otkBlock, sealed, ctLen);
+    chacha20BlockWords(k0, k1, k2, k3, k4, k5, k6, k7, 0, n0, n1, n2, POLY_OTK_SCRATCH);
+    poly1305AeadTag(POLY_OTK_SCRATCH, sealed, ctLen, POLY_TAG_SCRATCH, 0);
     let diff = 0;
-    for (let i = 0; i < 16; i++) diff |= expected[i]! ^ sealed[ctLen + i]!;
+    for (let i = 0; i < 16; i++) diff |= POLY_TAG_SCRATCH[i]! ^ sealed[ctLen + i]!;
     if (diff !== 0) return null;
     const plain = new Uint8Array(ctLen);
-    chacha20Xor(key, nonce, sealed.subarray(0, ctLen), plain);
+    chacha20XorWords(k0, k1, k2, k3, k4, k5, k6, k7, n0, n1, n2, sealed.subarray(0, ctLen), plain);
     return plain;
   },
 };
@@ -4548,9 +4921,21 @@ export class DirectCipher {
 type TextCodecs = { TextEncoder?: new () => { encode(s: string): Uint8Array }; TextDecoder?: new () => { decode(b: Uint8Array): string } };
 const codecs = globalThis as unknown as TextCodecs;
 
-/** UTF-8 bytes of a string (the platform's encoder when there is one). */
+let cachedTextEncoderCtor: TextCodecs["TextEncoder"];
+let cachedTextEncoder: { encode(s: string): Uint8Array } | undefined;
+let cachedTextDecoderCtor: TextCodecs["TextDecoder"];
+let cachedTextDecoder: { decode(b: Uint8Array): string } | undefined;
+
+/** UTF-8 bytes of a string (reuses a cached platform `TextEncoder` when available). */
 export function utf8Encode(s: string): Uint8Array {
-  if (codecs.TextEncoder) return new codecs.TextEncoder().encode(s);
+  const Ctor = codecs.TextEncoder;
+  if (Ctor) {
+    if (Ctor !== cachedTextEncoderCtor || !cachedTextEncoder) {
+      cachedTextEncoderCtor = Ctor;
+      cachedTextEncoder = new Ctor();
+    }
+    return cachedTextEncoder.encode(s);
+  }
   const out: number[] = [];
   for (let i = 0; i < s.length; i++) {
     let c = s.charCodeAt(i);
@@ -4569,26 +4954,94 @@ export function utf8Encode(s: string): Uint8Array {
   return Uint8Array.from(out);
 }
 
-/** The string in UTF-8 bytes (the platform's decoder when there is one). */
+/** The string in UTF-8 bytes (reuses a cached platform `TextDecoder`, with WHATWG-safe fallback). */
 export function utf8Decode(b: Uint8Array): string {
-  if (codecs.TextDecoder) return new codecs.TextDecoder().decode(b);
+  const Ctor = codecs.TextDecoder;
+  if (Ctor) {
+    if (Ctor !== cachedTextDecoderCtor || !cachedTextDecoder) {
+      cachedTextDecoderCtor = Ctor;
+      cachedTextDecoder = new Ctor();
+    }
+    return cachedTextDecoder.decode(b);
+  }
   let s = "";
   const chunk: number[] = [];
   const flush = () => {
+    if (chunk.length === 0) return;
     s += String.fromCharCode(...chunk);
     chunk.length = 0;
   };
-  for (let i = 0; i < b.length; ) {
+  const len = b.length;
+  for (let i = 0; i < len; ) {
     const x = b[i]!;
-    let c: number;
-    if (x < 0x80) (c = x), (i += 1);
-    else if (x < 0xe0) (c = ((x & 31) << 6) | (b[i + 1]! & 63)), (i += 2);
-    else if (x < 0xf0) (c = ((x & 15) << 12) | ((b[i + 1]! & 63) << 6) | (b[i + 2]! & 63)), (i += 3);
-    else (c = ((x & 7) << 18) | ((b[i + 1]! & 63) << 12) | ((b[i + 2]! & 63) << 6) | (b[i + 3]! & 63)), (i += 4);
-    if (c >= 0x10000) {
-      c -= 0x10000;
-      chunk.push(0xd800 + (c >> 10), 0xdc00 + (c & 1023));
-    } else chunk.push(c);
+    if (x < 0x80) {
+      chunk.push(x);
+      i += 1;
+    } else if (x < 0xc2) {
+      chunk.push(0xfffd);
+      i += 1;
+    } else if (x < 0xe0) {
+      if (i + 1 < len && (b[i + 1]! & 0xc0) === 0x80) {
+        chunk.push(((x & 0x1f) << 6) | (b[i + 1]! & 0x3f));
+        i += 2;
+      } else {
+        chunk.push(0xfffd);
+        i += 1;
+      }
+    } else if (x < 0xf0) {
+      const b1Min = x === 0xe0 ? 0xa0 : 0x80;
+      const b1Max = x === 0xed ? 0x9f : 0xbf;
+      if (i + 1 < len) {
+        const b1 = b[i + 1]!;
+        if (b1 >= b1Min && b1 <= b1Max) {
+          if (i + 2 < len && (b[i + 2]! & 0xc0) === 0x80) {
+            chunk.push(((x & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b[i + 2]! & 0x3f));
+            i += 3;
+          } else {
+            chunk.push(0xfffd);
+            i += 2;
+          }
+        } else {
+          chunk.push(0xfffd);
+          i += 1;
+        }
+      } else {
+        chunk.push(0xfffd);
+        i += 1;
+      }
+    } else if (x <= 0xf4) {
+      const b1Min = x === 0xf0 ? 0x90 : 0x80;
+      const b1Max = x === 0xf4 ? 0x8f : 0xbf;
+      if (i + 1 < len) {
+        const b1 = b[i + 1]!;
+        if (b1 >= b1Min && b1 <= b1Max) {
+          if (i + 2 < len && (b[i + 2]! & 0xc0) === 0x80) {
+            if (i + 3 < len && (b[i + 3]! & 0xc0) === 0x80) {
+              const cp =
+                (((x & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b[i + 2]! & 0x3f) << 6) | (b[i + 3]! & 0x3f)) -
+                0x10000;
+              chunk.push(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+              i += 4;
+            } else {
+              chunk.push(0xfffd);
+              i += 3;
+            }
+          } else {
+            chunk.push(0xfffd);
+            i += 2;
+          }
+        } else {
+          chunk.push(0xfffd);
+          i += 1;
+        }
+      } else {
+        chunk.push(0xfffd);
+        i += 1;
+      }
+    } else {
+      chunk.push(0xfffd);
+      i += 1;
+    }
     if (chunk.length > 8000) flush();
   }
   flush();
@@ -4611,17 +5064,99 @@ const CONV_KIND_RANK: Record<string, number> = {
   turn_end: 8,
 };
 
-function parseConvPos(pos?: string): bigint | null {
-  if (!pos) return null;
-  const m = /^\s*(\d+)/.exec(pos);
-  return m ? BigInt(m[1]!) : null;
+function parseConvPos(pos?: string | number | bigint): number | bigint | null {
+  if (pos === undefined || pos === null || pos === "") return null;
+  if (typeof pos === "number") {
+    if (!Number.isFinite(pos) || pos < 0) return null;
+    if (Number.isSafeInteger(pos)) return pos;
+    pos = String(pos);
+  } else if (typeof pos === "bigint") {
+    return pos >= 0n ? pos : null;
+  } else if (typeof pos !== "string") {
+    return null;
+  }
+  const len = pos.length;
+  let i = 0;
+  while (i < len) {
+    const ch = pos.charCodeAt(i);
+    if (ch === 32 || (ch >= 9 && ch <= 13)) {
+      i += 1;
+      continue;
+    }
+    if (ch > 127 && /\s/.test(pos[i]!)) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  if (i >= len) return null;
+  const firstCode = pos.charCodeAt(i);
+  if (firstCode < 48 || firstCode > 57) return null;
+
+  const digitStart = i;
+  while (i < len) {
+    const code = pos.charCodeAt(i);
+    if (code < 48 || code > 57) break;
+    i += 1;
+  }
+  const digitEnd = i;
+  let sigStart = digitStart;
+  while (sigStart < digitEnd - 1 && pos.charCodeAt(sigStart) === 48) {
+    sigStart += 1;
+  }
+  const sigLen = digitEnd - sigStart;
+  if (sigLen <= 15) {
+    let n = 0;
+    for (let k = sigStart; k < digitEnd; k += 1) {
+      n = n * 10 + (pos.charCodeAt(k) - 48);
+    }
+    return n;
+  }
+  return BigInt(pos.slice(sigStart, digitEnd));
 }
 
 function parseConvEventStemAndSub(id: string): { stem: string; sub: number } | null {
-  const m = /^(.*?)(?::c|#)(\d+)$/i.exec(id);
-  if (!m) return null;
-  const sub = Number(m[2]);
-  return Number.isSafeInteger(sub) ? { stem: m[1]!, sub } : null;
+  if (typeof id !== "string") return null;
+  const len = id.length;
+  if (len < 2) return null;
+  let digitStart = len;
+  while (digitStart > 0) {
+    const code = id.charCodeAt(digitStart - 1);
+    if (code < 48 || code > 57) break;
+    digitStart -= 1;
+  }
+  if (digitStart === len || digitStart === 0) return null;
+
+  let stemEnd = -1;
+  const prev = id.charCodeAt(digitStart - 1);
+  if (prev === 35 /* '#' */) {
+    stemEnd = digitStart - 1;
+  } else if (
+    (prev === 99 /* 'c' */ || prev === 67 /* 'C' */) &&
+    digitStart >= 2 &&
+    id.charCodeAt(digitStart - 2) === 58 /* ':' */
+  ) {
+    stemEnd = digitStart - 2;
+  } else {
+    return null;
+  }
+
+  let sigStart = digitStart;
+  while (sigStart < len - 1 && id.charCodeAt(sigStart) === 48) {
+    sigStart += 1;
+  }
+  const sigLen = len - sigStart;
+  let sub: number;
+  if (sigLen <= 15) {
+    sub = 0;
+    for (let k = sigStart; k < len; k += 1) {
+      sub = sub * 10 + (id.charCodeAt(k) - 48);
+    }
+  } else {
+    sub = Number(id.slice(sigStart));
+    if (!Number.isSafeInteger(sub)) return null;
+  }
+  return { stem: id.slice(0, stemEnd), sub };
 }
 
 /**
@@ -4631,6 +5166,7 @@ function parseConvEventStemAndSub(id: string): { stem: string; sub: number } | n
  * Bucket 1: events without numeric `pos`, ordered by finite numeric `ts` and raw `id`.
  */
 export function compareConvEvents(a: ConvEvent, b: ConvEvent): number {
+  if (a === b) return 0;
   const ap = parseConvPos(a.pos);
   const bp = parseConvPos(b.pos);
 
@@ -4639,7 +5175,13 @@ export function compareConvEvents(a: ConvEvent, b: ConvEvent): number {
   if (aBucket !== bBucket) return aBucket - bBucket;
 
   if (ap !== null && bp !== null) {
-    if (ap !== bp) return ap < bp ? -1 : 1;
+    if (typeof ap === "number" && typeof bp === "number") {
+      if (ap !== bp) return ap < bp ? -1 : 1;
+    } else {
+      const ab = typeof ap === "bigint" ? ap : BigInt(ap);
+      const bb = typeof bp === "bigint" ? bp : BigInt(bp);
+      if (ab !== bb) return ab < bb ? -1 : 1;
+    }
 
     const aRank = Object.hasOwn(CONV_KIND_RANK, a.kind) ? CONV_KIND_RANK[a.kind]! : 99;
     const bRank = Object.hasOwn(CONV_KIND_RANK, b.kind) ? CONV_KIND_RANK[b.kind]! : 99;
@@ -4674,23 +5216,94 @@ export interface ParsedModelSwitch {
   ackOnly?: boolean;
 }
 
-const COMMAND_NAME_RE = /<command-name>\s*\/?(model|models|switch|effort|thinking)\s*<\/command-name>/i;
+const COMMAND_NAME_RE = /<command-name>\s*\/?(model|models|switch|effort|thinking|reasoning|reasoning-effort)\s*<\/command-name>/i;
 const ANY_COMMAND_NAME_RE = /<command-name>\s*(\/?[^\s<]+)\s*<\/command-name>/i;
 const COMMAND_ARGS_RE = /<command-args>([\s\S]*?)<\/command-args>/i;
-const LOCAL_STDOUT_RE = /^\s*(?:<local-command-stdout>[\s\S]*?<\/local-command-stdout>\s*)+$/i;
-const LOCAL_STDERR_RE = /^\s*(?:<local-command-stderr>[\s\S]*?<\/local-command-stderr>\s*)+$/i;
-const INLINE_LOCAL_STDOUT_RE = /<local-command-stdout>([\s\S]*?)<\/local-command-stdout>/gi;
-const INLINE_LOCAL_STDERR_RE = /<local-command-stderr>([\s\S]*?)<\/local-command-stderr>/gi;
-const HAS_INLINE_LOCAL_STDERR_RE = /<local-command-stderr>[\s\S]*?<\/local-command-stderr>/i;
 
-function extractLocalTagBodies(rawText: string, re: RegExp): string[] {
+const OPEN_LOCAL_STDOUT_TAG = "<local-command-stdout>";
+const CLOSE_LOCAL_STDOUT_TAG = "</local-command-stdout>";
+const OPEN_LOCAL_STDERR_TAG = "<local-command-stderr>";
+const CLOSE_LOCAL_STDERR_TAG = "</local-command-stderr>";
+const STICKY_WS_RE = /\s*/y;
+
+function stripAnsiFast(raw: string): string {
+  return raw.includes("\x1b") ? raw.replace(ANSI_ESCAPE_RE, "") : raw;
+}
+
+/**
+ * Linear-time O(n) non-backtracking parser for strings composed solely of
+ * `<local-command-stdout>` and/or `<local-command-stderr>` XML blocks (including mixed blocks).
+ */
+function scanLocalCommandOutputBlocks(
+  rawText: string,
+): { body: string; hasStdout: boolean; hasStderr: boolean } | null {
+  if (typeof rawText !== "string") return null;
+  const trimmed = rawText.trim();
+  if (!trimmed || trimmed.charCodeAt(0) !== 60 /* '<' */) return null;
+  const low = trimmed.toLowerCase();
+  if (!low.startsWith(OPEN_LOCAL_STDOUT_TAG) && !low.startsWith(OPEN_LOCAL_STDERR_TAG)) return null;
+
   const bodies: string[] = [];
-  for (const m of rawText.matchAll(re)) {
-    const clean = m[1]!.replace(ANSI_ESCAPE_RE, "").trim();
+  let hasStdout = false;
+  let hasStderr = false;
+  let pos = 0;
+  const len = trimmed.length;
+
+  while (pos < len) {
+    let bodyStart: number;
+    let closeTag: string;
+    if (low.startsWith(OPEN_LOCAL_STDOUT_TAG, pos)) {
+      bodyStart = pos + OPEN_LOCAL_STDOUT_TAG.length;
+      closeTag = CLOSE_LOCAL_STDOUT_TAG;
+      hasStdout = true;
+    } else if (low.startsWith(OPEN_LOCAL_STDERR_TAG, pos)) {
+      bodyStart = pos + OPEN_LOCAL_STDERR_TAG.length;
+      closeTag = CLOSE_LOCAL_STDERR_TAG;
+      hasStderr = true;
+    } else {
+      return null;
+    }
+
+    const closeIdx = low.indexOf(closeTag, bodyStart);
+    if (closeIdx < 0) return null;
+    const clean = stripAnsiFast(trimmed.slice(bodyStart, closeIdx)).trim();
     if (clean) bodies.push(clean);
+
+    pos = closeIdx + closeTag.length;
+    if (pos < len) {
+      STICKY_WS_RE.lastIndex = pos;
+      STICKY_WS_RE.exec(trimmed);
+      pos = STICKY_WS_RE.lastIndex;
+    }
+  }
+
+  return hasStdout || hasStderr ? { body: bodies.join("\n"), hasStdout, hasStderr } : null;
+}
+
+/** Linear-time O(n) extractor for inline `<local-command-stdout>` or `<local-command-stderr>` blocks. */
+function extractInlineLocalTagBodies(rawText: string, openTag: string, closeTag: string): string[] {
+  const low = rawText.toLowerCase();
+  const bodies: string[] = [];
+  let pos = 0;
+  while (pos < low.length) {
+    const openIdx = low.indexOf(openTag, pos);
+    if (openIdx < 0) break;
+    const bodyStart = openIdx + openTag.length;
+    const closeIdx = low.indexOf(closeTag, bodyStart);
+    if (closeIdx < 0) break;
+    const clean = stripAnsiFast(rawText.slice(bodyStart, closeIdx)).trim();
+    if (clean) bodies.push(clean);
+    pos = closeIdx + closeTag.length;
   }
   return bodies;
 }
+
+function hasInlineLocalStderr(rawText: string): boolean {
+  const low = rawText.toLowerCase();
+  const openIdx = low.indexOf(OPEN_LOCAL_STDERR_TAG);
+  return openIdx >= 0 && low.indexOf(CLOSE_LOCAL_STDERR_TAG, openIdx + OPEN_LOCAL_STDERR_TAG.length) >= 0;
+}
+
 const KNOWN_EFFORT_WORD_RE =
   /^(?:off|none|minimal|min|low|medium|med|high|xhigh|max|ultra|auto|default|normal|fast|smart|rush)$/i;
 const COMMAND_ERROR_RE =
@@ -4699,22 +5312,36 @@ const COMMAND_DISMISSED_RE =
   /^(?:cancelled|canceled|(?:status|help|model|config|usage|effort)\s+dialog\s+dismissed\.?|no change\.?)$/i;
 const MODEL_ACK_ONLY_RE = /^(?:kept model as\b|model unchanged\b|already using\b)/i;
 
+const OPTIMISTIC_MODEL_COMMANDS = new Set([
+  "/model",
+  "/models",
+  "/switch",
+  "/effort",
+  "/thinking",
+  "/reasoning",
+  "/reasoning-effort",
+]);
+const OPTIMISTIC_EFFORT_COMMANDS = new Set(["/effort", "/thinking", "/reasoning", "/reasoning-effort"]);
+const OPTIMISTIC_COMPACT_COMMANDS = new Set(["/compact", "/compress", "/smol", "/shake", "/handoff"]);
+const OPTIMISTIC_SESSION_RESET_COMMANDS = new Set(["/clear", "/new", "/reset", "/fresh", "/newtask"]);
+
 /** Returns true when local command or TUI output reports a model/effort/command failure. */
 export function isCommandErrorOutput(body: string): boolean {
-  const clean = body.replace(ANSI_ESCAPE_RE, "").trim();
+  const clean = stripAnsiFast(body).trim();
   if (!clean) return false;
   return COMMAND_ERROR_RE.test(clean);
 }
 
 /** Returns true when a TUI modal/command output only acknowledges cancellation or dismissal. */
 export function isDismissedCommandOutput(body: string): boolean {
-  const clean = body.replace(ANSI_ESCAPE_RE, "").trim();
+  const clean = stripAnsiFast(body).trim();
   if (!clean) return false;
   return COMMAND_DISMISSED_RE.test(clean);
 }
 
 /** Extracts `<command-name>` and `<command-args>` from an injected command echo block. */
 export function parseSlashCommandTag(rawText: string): { name: string; args: string; full: string } | null {
+  if (typeof rawText !== "string" || !rawText.includes("<")) return null;
   const m = ANY_COMMAND_NAME_RE.exec(rawText);
   if (!m?.[1]) return null;
   const rawName = m[1].trim();
@@ -4723,24 +5350,31 @@ export function parseSlashCommandTag(rawText: string): { name: string; args: str
   return { name, args, full: args ? `${name} ${args}` : name };
 }
 
-/** Extracts clean text and error flag from `<local-command-stdout>` / `<local-command-stderr>` XML blocks. */
+/**
+ * Extracts clean text and error flag from `<local-command-stdout>` / `<local-command-stderr>` XML blocks
+ * in linear O(n) time, including mixed stdout + stderr payloads (`isError: true` whenever stderr is present).
+ */
 export function parseLocalCommandOutputTag(rawText: string): { body: string; isError: boolean } | null {
-  const trimmed = rawText.trim();
-  if (LOCAL_STDERR_RE.test(trimmed)) {
-    const body = extractLocalTagBodies(trimmed, INLINE_LOCAL_STDERR_RE).join("\n");
-    return { body, isError: true };
-  }
-  if (LOCAL_STDOUT_RE.test(trimmed)) {
-    const body = extractLocalTagBodies(trimmed, INLINE_LOCAL_STDOUT_RE).join("\n");
-    return { body, isError: isCommandErrorOutput(body) };
-  }
-  return null;
+  const scanned = scanLocalCommandOutputBlocks(rawText);
+  if (!scanned) return null;
+  return {
+    body: scanned.body,
+    isError: scanned.hasStderr || isCommandErrorOutput(scanned.body),
+  };
 }
 
-/** Whether an optimistic slash send matches an incoming timeline row (`user`, `system` command, `model_switch`, or `command_result`). */
+export interface OptimisticCommandCandidate {
+  kind: string;
+  subtype?: string;
+  summary?: string;
+  text?: string;
+  label?: string;
+}
+
+/** Whether an optimistic slash send matches an incoming timeline row (`user`, `system`, `command_result`, `model_switch`, `compact_notice`, or `session_reset`). */
 export function matchesOptimisticCommand(
   sentText: string,
-  candidate: { kind: string; subtype?: string; summary?: string; text?: string; label?: string },
+  candidate: OptimisticCommandCandidate,
 ): boolean {
   const trimmed = sentText.trim();
   if (!trimmed.startsWith("/")) return false;
@@ -4751,12 +5385,12 @@ export function matchesOptimisticCommand(
   const targetFull = norm(trimmed);
 
   if (candidate.kind === "model_switch" || candidate.subtype === "model_switch") {
-    if (cmdName === "/model" || cmdName === "/models" || cmdName === "/switch" || cmdName === "/effort" || cmdName === "/thinking") {
+    if (OPTIMISTIC_MODEL_COMMANDS.has(cmdName)) {
       if (!cmdArgs) return true;
       const hay = norm(`${candidate.label ?? ""} ${candidate.summary ?? ""} ${candidate.text ?? ""}`);
       if (hay.includes(cmdArgs.toLowerCase())) return true;
       // Effort words translate in UI summary (e.g. `high` -> `高`, `xhigh` -> `超高`).
-      if (cmdName === "/effort" || cmdName === "/thinking") {
+      if (OPTIMISTIC_EFFORT_COMMANDS.has(cmdName)) {
         const effortKey = cmdArgs.toLowerCase();
         const cn = Object.hasOwn(SWITCH_EFFORT_LABELS, effortKey) ? SWITCH_EFFORT_LABELS[effortKey] : undefined;
         if (cn && hay.includes(cn.toLowerCase())) return true;
@@ -4764,6 +5398,20 @@ export function matchesOptimisticCommand(
       return true;
     }
     return false;
+  }
+
+  if (
+    candidate.kind === "compact_notice" ||
+    candidate.subtype === "compact_notice" ||
+    candidate.subtype === "compact_boundary" ||
+    candidate.subtype === "compact" ||
+    candidate.subtype === "checkpoint"
+  ) {
+    return OPTIMISTIC_COMPACT_COMMANDS.has(cmdName);
+  }
+
+  if (candidate.kind === "session_reset" || candidate.subtype === "session_reset") {
+    return OPTIMISTIC_SESSION_RESET_COMMANDS.has(cmdName);
   }
 
   if (candidate.kind === "system" || candidate.kind === "command_result") {
@@ -4778,6 +5426,29 @@ export function matchesOptimisticCommand(
     if (candidate.subtype === "command_error" || candidate.subtype === "command_output" || candidate.subtype === "command") {
       if (sum.startsWith(cmdName)) return true;
     }
+  }
+  return false;
+}
+
+/**
+ * Checks whether an optimistic slash send matches any folded note inside an
+ * `activity_group` or `tools` timeline row.
+ */
+export function matchesOptimisticCommandInNotes(
+  sentText: string,
+  notes: readonly Partial<OptimisticCommandCandidate>[] | null | undefined,
+): boolean {
+  if (!Array.isArray(notes) || notes.length === 0) return false;
+  for (const note of notes) {
+    if (!note) continue;
+    const candidate: OptimisticCommandCandidate = {
+      kind: note.kind ?? "system",
+      ...(note.subtype !== undefined ? { subtype: note.subtype } : {}),
+      ...(note.summary !== undefined ? { summary: note.summary } : {}),
+      ...(note.text !== undefined ? { text: note.text } : {}),
+      ...(note.label !== undefined ? { label: note.label } : {}),
+    };
+    if (matchesOptimisticCommand(sentText, candidate)) return true;
   }
   return false;
 }
@@ -4814,7 +5485,7 @@ function splitModelSelector(raw: string): { model?: string; thinking?: string } 
 }
 
 function parseStdoutModelSwitch(stdoutBody: string): { model?: string; thinking?: string } {
-  const clean = stdoutBody.replace(ANSI_ESCAPE_RE, "").trim();
+  const clean = stripAnsiFast(stdoutBody).trim();
   if (!clean) return {};
   let model: string | undefined;
   let thinking: string | undefined;
@@ -4826,7 +5497,7 @@ function parseStdoutModelSwitch(stdoutBody: string): { model?: string; thinking?
     thinking = parsed.thinking;
   }
 
-  const effortMatch = /(?:Set\s+)?(?:effort|thinking)(?:\s+level)?(?:\s+set)?\s+to\s+([a-z0-9_-]+)/i.exec(clean);
+  const effortMatch = /(?:Set\s+)?(?:effort|thinking|reasoning)(?:\s+level)?(?:\s+set)?\s+to\s+([a-z0-9_-]+)/i.exec(clean);
   if (effortMatch?.[1] && KNOWN_EFFORT_WORD_RE.test(effortMatch[1])) {
     thinking = effortMatch[1].toLowerCase();
   }
@@ -4842,49 +5513,67 @@ function parseStdoutModelSwitch(stdoutBody: string): { model?: string; thinking?
  * command blocks, or host-emitted `model_switch` system events. Returns `null` for ordinary prose.
  */
 export function parseModelSwitchText(rawText: string, subtype?: string): ParsedModelSwitch | null {
-  const clean = rawText.replace(ANSI_ESCAPE_RE, "").trim();
+  if (typeof rawText !== "string" || !rawText) return null;
+  const hasEsc = rawText.includes("\x1b");
+  if (!hasEsc && !subtype) {
+    let i = 0;
+    const len = rawText.length;
+    while (i < len && rawText.charCodeAt(i) <= 32) i += 1;
+    if (i >= len) return null;
+    const first = rawText.charCodeAt(i);
+    if (first <= 127 && first !== 47 /* '/' */ && !rawText.includes("<")) return null;
+  }
+
+  const clean = (hasEsc ? rawText.replace(ANSI_ESCAPE_RE, "") : rawText).trim();
   if (!clean) return null;
 
-  const cmdMatch = COMMAND_NAME_RE.exec(clean);
-  if (cmdMatch) {
-    const cmd = cmdMatch[1]!.toLowerCase();
-    const argsRaw = COMMAND_ARGS_RE.exec(clean)?.[1]?.trim() ?? "";
-    const stdoutRaw = extractLocalTagBodies(clean, INLINE_LOCAL_STDOUT_RE).join("\n");
-    const hasErr = HAS_INLINE_LOCAL_STDERR_RE.test(clean) || isCommandErrorOutput(stdoutRaw) || isDismissedCommandOutput(stdoutRaw);
-    if (hasErr) return null;
-    const fromStdout = stdoutRaw ? parseStdoutModelSwitch(stdoutRaw) : {};
+  const hasAngle = clean.includes("<");
+  if (!subtype && clean.charCodeAt(0) !== 47 /* '/' */ && !hasAngle) return null;
 
-    if (cmd === "effort" || cmd === "thinking") {
-      const argEffort = argsRaw && !/[<>]/.test(argsRaw) ? argsRaw.toLowerCase() : undefined;
-      const thinking = argEffort ?? fromStdout.thinking;
-      if (thinking) return { ...(fromStdout.model ? { model: fromStdout.model } : {}), thinking };
+  if (hasAngle) {
+    const cmdMatch = COMMAND_NAME_RE.exec(clean);
+    if (cmdMatch) {
+      const cmd = cmdMatch[1]!.toLowerCase();
+      const argsRaw = COMMAND_ARGS_RE.exec(clean)?.[1]?.trim() ?? "";
+      const stdoutRaw = extractInlineLocalTagBodies(clean, OPEN_LOCAL_STDOUT_TAG, CLOSE_LOCAL_STDOUT_TAG).join("\n");
+      const hasErr =
+        hasInlineLocalStderr(clean) || isCommandErrorOutput(stdoutRaw) || isDismissedCommandOutput(stdoutRaw);
+      if (hasErr) return null;
+      const fromStdout = stdoutRaw ? parseStdoutModelSwitch(stdoutRaw) : {};
+
+      if (cmd === "effort" || cmd === "thinking" || cmd === "reasoning" || cmd === "reasoning-effort") {
+        const argEffort = argsRaw && !/[<>]/.test(argsRaw) ? argsRaw.toLowerCase() : undefined;
+        const thinking = argEffort ?? fromStdout.thinking;
+        if (thinking) return { ...(fromStdout.model ? { model: fromStdout.model } : {}), thinking };
+        return { ackOnly: true };
+      }
+
+      if (argsRaw) {
+        const split = splitModelSelector(argsRaw);
+        if (split.model || split.thinking) {
+          return {
+            ...(split.model ? { model: split.model } : fromStdout.model ? { model: fromStdout.model } : {}),
+            ...(split.thinking ? { thinking: split.thinking } : fromStdout.thinking ? { thinking: fromStdout.thinking } : {}),
+          };
+        }
+      }
+      if (fromStdout.model || fromStdout.thinking) {
+        return fromStdout;
+      }
       return { ackOnly: true };
     }
 
-    if (argsRaw) {
-      const split = splitModelSelector(argsRaw);
-      if (split.model || split.thinking) {
-        return {
-          ...(split.model ? { model: split.model } : fromStdout.model ? { model: fromStdout.model } : {}),
-          ...(split.thinking ? { thinking: split.thinking } : fromStdout.thinking ? { thinking: fromStdout.thinking } : {}),
-        };
+    const localBlocks = scanLocalCommandOutputBlocks(clean);
+    if (localBlocks && localBlocks.hasStdout && !localBlocks.hasStderr) {
+      const inner = localBlocks.body;
+      if (!inner || isCommandErrorOutput(inner)) return null;
+      if (isDismissedCommandOutput(inner)) return { ackOnly: true };
+      const parsed = parseStdoutModelSwitch(inner);
+      if (parsed.model || parsed.thinking || MODEL_ACK_ONLY_RE.test(inner)) {
+        return { ...parsed, ackOnly: true };
       }
+      return null;
     }
-    if (fromStdout.model || fromStdout.thinking) {
-      return fromStdout;
-    }
-    return { ackOnly: true };
-  }
-
-  if (LOCAL_STDOUT_RE.test(clean)) {
-    const inner = extractLocalTagBodies(clean, INLINE_LOCAL_STDOUT_RE).join("\n");
-    if (!inner || isCommandErrorOutput(inner)) return null;
-    if (isDismissedCommandOutput(inner)) return { ackOnly: true };
-    const parsed = parseStdoutModelSwitch(inner);
-    if (parsed.model || parsed.thinking || MODEL_ACK_ONLY_RE.test(inner)) {
-      return { ...parsed, ackOnly: true };
-    }
-    return null;
   }
 
   if (subtype === "model_switch" || subtype === "model_change" || subtype === "thinking_level_change") {
@@ -4903,7 +5592,7 @@ export function parseModelSwitchText(rawText: string, subtype?: string): ParsedM
     return { ackOnly: true };
   }
 
-  if (clean.startsWith("/") && !/[\r\n]/.test(clean)) {
+  if (clean.charCodeAt(0) === 47 /* '/' */ && !/[\r\n]/.test(clean)) {
     const modelCmd = /^\/(?:model(?:\s+set)?|models|switch)\s+(\S[^\r\n]*)$/i.exec(clean);
     if (modelCmd?.[1]) {
       const arg = modelCmd[1].trim();

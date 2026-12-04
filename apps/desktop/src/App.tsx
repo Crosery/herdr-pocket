@@ -295,7 +295,7 @@ function PocketAppShell() {
         // ignore
       }
     }
-    window.__POCKET_OPEN_URL__ = (url: string) => {
+    const handleOpenUrl = (url: string) => {
       const hit = parsePairLink(url);
       if (hit) {
         void completePairing(hit.server, hit.code, undefined, "link").then(
@@ -307,6 +307,12 @@ function PocketAppShell() {
         );
       }
     };
+    window.__POCKET_OPEN_URL__ = handleOpenUrl;
+    const pendingUrl = window.__POCKET_PENDING_OPEN_URL__ || window.PocketHarmony?.consumePendingOpenUrl?.() || "";
+    if (pendingUrl) {
+      window.__POCKET_PENDING_OPEN_URL__ = undefined;
+      handleOpenUrl(pendingUrl);
+    }
   }, [maybePromptH5Passkey, toast]);
 
   // Startup never waits on the network: a saved session connects in the background, and a

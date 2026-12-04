@@ -28,6 +28,8 @@ function loadWerift(): Promise<typeof import("werift")> {
 
 const RPC_MAX_UTF8_BYTES = 44 * 1024;
 const RPC_MAX_PARTIAL_BYTES = 32 * 1024 * 1024;
+const RPC_MAX_TOTAL_PARTIAL_BYTES = 32 * 1024 * 1024;
+const RPC_MAX_PARTIAL_ENTRIES = 16;
 const RPC_PARTIAL_TTL_MS = 30_000;
 const PEER_IDLE_TIMEOUT_MS = 90_000;
 const ICE_GATHER_WAIT_MS = 700;
@@ -1219,6 +1221,14 @@ export class WebRtcDirectServer {
     onDone: () => void,
   ): void {
     const partials = new Map<string, PartialRpcChunk>();
+    let partialsTotalBytes = 0;
+    const dropPartial = (key: string) => {
+      const old = partials.get(key);
+      if (old) {
+        partialsTotalBytes = Math.max(0, partialsTotalBytes - old.bytes);
+        partials.delete(key);
+      }
+    };
     const peer = this.ensureControlPeer(active, onDone);
     if (lane === "rpc") active.rpcDc = dc;
     else if (lane === "fast") active.fastDc = dc;
@@ -1246,6 +1256,7 @@ export class WebRtcDirectServer {
 
     const handleClosed = () => {
       partials.clear();
+      partialsTotalBytes = 0;
       if (lane === "rpc" && active.rpcDc === dc) {
         active.rpcDc = null;
         onDone();
@@ -1270,14 +1281,16 @@ export class WebRtcDirectServer {
       const raw = typeof msg === "string" ? msg : msg.toString("utf8");
       let frame: Record<string, unknown>;
       try {
-        frame = JSON.parse(raw) as Record<string, unknown>;
+        const parsed = JSON.parse(raw) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+        frame = parsed as Record<string, unknown>;
       } catch {
         return;
       }
       if (frame.type === "__chunk") {
         const now = Date.now();
-        for (const [k, v] of partials) {
-          if (v.expiresAt < now) partials.delete(k);
+        for (const [k, v] of [...partials.entries()]) {
+          if (v.expiresAt < now) dropPartial(k);
         }
         const id = typeof frame.id === "string" ? frame.id : "";
         const idx = typeof frame.idx === "number" ? frame.idx : -1;
@@ -1288,24 +1301,30 @@ export class WebRtcDirectServer {
         }
         let entry = partials.get(id);
         if (!entry) {
+          // EB-19: cap concurrent partial chunk streams to bound memory under flood.
+          if (partials.size >= RPC_MAX_PARTIAL_ENTRIES) return;
           entry = { total, parts: new Array(total), received: 0, bytes: 0, expiresAt: now + RPC_PARTIAL_TTL_MS };
           partials.set(id, entry);
         }
         if (entry.total !== total) return;
         if (entry.parts[idx] === undefined) {
-          entry.bytes += part.length * 2;
-          if (entry.bytes > RPC_MAX_PARTIAL_BYTES) {
-            partials.delete(id);
+          const partBytes = part.length * 2;
+          if (entry.bytes + partBytes > RPC_MAX_PARTIAL_BYTES || partialsTotalBytes + partBytes > RPC_MAX_TOTAL_PARTIAL_BYTES) {
+            dropPartial(id);
             return;
           }
+          entry.bytes += partBytes;
+          partialsTotalBytes += partBytes;
           entry.parts[idx] = part;
           entry.received += 1;
         }
         entry.expiresAt = now + RPC_PARTIAL_TTL_MS;
         if (entry.received < entry.total) return;
-        partials.delete(id);
+        dropPartial(id);
         try {
-          frame = JSON.parse(entry.parts.join("")) as Record<string, unknown>;
+          const reassembled = JSON.parse(entry.parts.join("")) as unknown;
+          if (!reassembled || typeof reassembled !== "object" || Array.isArray(reassembled)) return;
+          frame = reassembled as Record<string, unknown>;
         } catch {
           return;
         }
@@ -1359,7 +1378,9 @@ export class WebRtcDirectServer {
         if (failed) return;
         try {
           if (typeof raw === "string") {
-            const msg = JSON.parse(raw) as { type?: string; token?: string };
+            const parsed = JSON.parse(raw) as unknown;
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+            const msg = parsed as { type?: string; token?: string };
             if (msg.type === "put") {
               if (writer) throw new Error("upload already initialized");
               const w = this.opts.chunkedPut.openDirectStream(typeof msg.token === "string" ? msg.token : "");
@@ -1408,7 +1429,9 @@ export class WebRtcDirectServer {
       if (started || typeof raw !== "string") return;
       let msg: { type?: string; token?: string; path?: string; start?: number; end?: number };
       try {
-        msg = JSON.parse(raw) as typeof msg;
+        const parsed = JSON.parse(raw) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+        msg = parsed as typeof msg;
       } catch {
         return;
       }

@@ -1,11 +1,33 @@
-import { existsSync } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
+import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
 import { canonicalUnifloHarnessId, type SlashCommandItem } from "@herdr-pocket/protocol";
 
 const CACHE_TTL_MS = 15_000;
+const MAX_CACHE_ENTRIES = 128;
+const MAX_FRONTMATTER_READ_BYTES = 4096;
+const SAFE_HARNESS_DIR_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const cache = new Map<string, { at: number; commands: SlashCommandItem[] }>();
+const inflight = new Map<string, Promise<SlashCommandItem[]>>();
+
+async function readTextPrefix(filePath: string, maxBytes = MAX_FRONTMATTER_READ_BYTES): Promise<string> {
+  try {
+    // EB-22: reject non-regular files (FIFOs, sockets, devices) before open() and cap reads at 4 KiB.
+    const st = await stat(filePath);
+    if (!st.isFile() || st.size <= 0) return "";
+    const toRead = Math.min(st.size, maxBytes);
+    const fh = await open(filePath, "r");
+    try {
+      const buf = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await fh.read(buf, 0, toRead, 0);
+      return buf.subarray(0, bytesRead).toString("utf8");
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    return "";
+  }
+}
 
 interface ScanDirSpec {
   dir: string;
@@ -102,7 +124,8 @@ async function walkSkillFolders(
     if (d.name.startsWith(".")) continue;
     const sub = join(dir, d.name);
     const directSkill = join(sub, "SKILL.md");
-    if (existsSync(directSkill)) {
+    const skillStat = await stat(directSkill).catch(() => null);
+    if (skillStat?.isFile()) {
       out.push({ name: d.name, skillFile: directSkill });
       continue;
     }
@@ -115,56 +138,62 @@ async function walkSkillFolders(
 }
 
 async function scanSpec(spec: ScanDirSpec): Promise<SlashCommandItem[]> {
-  if (!existsSync(spec.dir)) return [];
-  const out: SlashCommandItem[] = [];
+  const dirStat = await stat(spec.dir).catch(() => null);
+  if (!dirStat?.isDirectory()) return [];
   if (spec.mode === "markdown-cmd") {
     const files = await walkMarkdownFiles(spec.dir);
-    for (const f of files) {
-      const content = await readFile(f.full, "utf8").catch(() => "");
-      const meta = parseMarkdownDescription(content);
-      const name = `/${spec.prefix ? `${spec.prefix}:` : ""}${f.rel}`;
-      out.push({
-        name,
-        description: meta.description,
-        ...(meta.argHint ? { argHint: meta.argHint } : {}),
-        category: spec.category,
-        source: spec.source,
-      });
-    }
+    return Promise.all(
+      files.map(async (f) => {
+        const content = await readTextPrefix(f.full);
+        const meta = parseMarkdownDescription(content);
+        const name = `/${spec.prefix ? `${spec.prefix}:` : ""}${f.rel}`;
+        return {
+          name,
+          description: meta.description,
+          ...(meta.argHint ? { argHint: meta.argHint } : {}),
+          category: spec.category,
+          source: spec.source,
+        } satisfies SlashCommandItem;
+      }),
+    );
   } else if (spec.mode === "skill-folder") {
     const skills = await walkSkillFolders(spec.dir);
-    for (const s of skills) {
-      const content = await readFile(s.skillFile, "utf8").catch(() => "");
-      const meta = parseMarkdownDescription(content);
-      out.push({
-        name: `/${s.name}`,
-        description: meta.description,
-        ...(meta.argHint ? { argHint: meta.argHint } : {}),
-        category: "skill",
-        source: spec.source,
-      });
-    }
+    return Promise.all(
+      skills.map(async (s) => {
+        const content = await readTextPrefix(s.skillFile);
+        const meta = parseMarkdownDescription(content);
+        return {
+          name: `/${s.name}`,
+          description: meta.description,
+          ...(meta.argHint ? { argHint: meta.argHint } : {}),
+          category: "skill" as const,
+          source: spec.source,
+        } satisfies SlashCommandItem;
+      }),
+    );
   } else if (spec.mode === "toml-cmd") {
     let dirents;
     try {
       dirents = await readdir(spec.dir, { withFileTypes: true });
     } catch {
-      return out;
+      return [];
     }
-    for (const d of dirents.slice(0, 60)) {
-      if (!d.isFile() || !d.name.endsWith(".toml")) continue;
-      const full = join(spec.dir, d.name);
-      const content = await readFile(full, "utf8").catch(() => "");
-      const stem = basename(d.name, ".toml");
-      out.push({
-        name: `/${stem}`,
-        description: parseTomlDescription(content),
-        category: spec.category,
-        source: spec.source,
-      });
-    }
+    const tomlFiles = dirents.slice(0, 60).filter((d) => d.isFile() && d.name.endsWith(".toml"));
+    return Promise.all(
+      tomlFiles.map(async (d) => {
+        const full = join(spec.dir, d.name);
+        const content = await readTextPrefix(full);
+        const stem = basename(d.name, ".toml");
+        return {
+          name: `/${stem}`,
+          description: parseTomlDescription(content),
+          category: spec.category,
+          source: spec.source,
+        } satisfies SlashCommandItem;
+      }),
+    );
   }
-  return out;
+  return [];
 }
 
 /**
@@ -174,16 +203,25 @@ async function scanSpec(spec: ScanDirSpec): Promise<SlashCommandItem[]> {
 export async function scanAgentSlashCommands(harness: string, cwd?: string, homeDir = homedir()): Promise<SlashCommandItem[]> {
   const norm = normalizeHarness(harness);
   const cacheKey = `${norm}\0${cwd ?? ""}\0${homeDir}`;
+  const now = Date.now();
   const hit = cache.get(cacheKey);
-  if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.commands;
+  if (hit && now - hit.at < CACHE_TTL_MS) {
+    // Refresh LRU position.
+    cache.delete(cacheKey);
+    cache.set(cacheKey, hit);
+    return hit.commands;
+  }
+  const existing = inflight.get(cacheKey);
+  if (existing) return existing;
 
-  const specs: ScanDirSpec[] = [];
-  const addProj = (relDir: string, mode: ScanDirSpec["mode"], category: ScanDirSpec["category"]) => {
-    if (cwd) specs.push({ dir: join(cwd, relDir), source: "project", mode, category });
-  };
-  const addHome = (relDir: string, mode: ScanDirSpec["mode"], category: ScanDirSpec["category"]) => {
-    specs.push({ dir: join(homeDir, relDir), source: "user", mode, category });
-  };
+  const task = (async (): Promise<SlashCommandItem[]> => {
+    const specs: ScanDirSpec[] = [];
+    const addProj = (relDir: string, mode: ScanDirSpec["mode"], category: ScanDirSpec["category"]) => {
+      if (cwd) specs.push({ dir: join(cwd, relDir), source: "project", mode, category });
+    };
+    const addHome = (relDir: string, mode: ScanDirSpec["mode"], category: ScanDirSpec["category"]) => {
+      specs.push({ dir: join(homeDir, relDir), source: "user", mode, category });
+    };
 
   if (norm === "claude") {
     addProj(".claude/commands", "markdown-cmd", "custom");
@@ -318,26 +356,45 @@ export async function scanAgentSlashCommands(harness: string, cwd?: string, home
     addProj(".zcode/skills", "skill-folder", "skill");
     addProj(".agents/skills", "skill-folder", "skill");
     addHome(".zcode/skills", "skill-folder", "skill");
-  } else {
-    addProj(".agents/skills", "skill-folder", "skill");
-    addProj(`.${norm}/commands`, "markdown-cmd", "custom");
-    addProj(`.${norm}/skills`, "skill-folder", "skill");
-    addHome(`.${norm}/commands`, "markdown-cmd", "custom");
-    addHome(`.${norm}/skills`, "skill-folder", "skill");
-    addHome(".agents/skills", "skill-folder", "skill");
-  }
-
-  const results = await Promise.all(specs.map(scanSpec));
-  const merged: SlashCommandItem[] = [];
-  const seen = new Set<string>();
-  for (const list of results) {
-    for (const cmd of list) {
-      const k = cmd.name.toLowerCase();
-      if (seen.has(k)) continue;
-      seen.add(k);
-      merged.push(cmd);
+    } else {
+      addProj(".agents/skills", "skill-folder", "skill");
+      // EB-22: only construct fallback `.${norm}/...` directories for strictly sanitized harness identifiers.
+      if (SAFE_HARNESS_DIR_RE.test(norm)) {
+        addProj(`.${norm}/commands`, "markdown-cmd", "custom");
+        addProj(`.${norm}/skills`, "skill-folder", "skill");
+        addHome(`.${norm}/commands`, "markdown-cmd", "custom");
+        addHome(`.${norm}/skills`, "skill-folder", "skill");
+      }
+      addHome(".agents/skills", "skill-folder", "skill");
     }
-  }
-  cache.set(cacheKey, { at: Date.now(), commands: merged });
-  return merged;
+
+    const results = await Promise.all(specs.map(scanSpec));
+    const merged: SlashCommandItem[] = [];
+    const seen = new Set<string>();
+    for (const list of results) {
+      for (const cmd of list) {
+        const k = cmd.name.toLowerCase();
+        if (seen.has(k)) continue;
+        seen.add(k);
+        merged.push(cmd);
+      }
+    }
+    const ts = Date.now();
+    for (const [k, v] of cache) {
+      if (ts - v.at >= CACHE_TTL_MS) cache.delete(k);
+    }
+    if (cache.has(cacheKey)) {
+      cache.delete(cacheKey);
+    } else if (cache.size >= MAX_CACHE_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(cacheKey, { at: ts, commands: merged });
+    return merged;
+  })().finally(() => {
+    if (inflight.get(cacheKey) === task) inflight.delete(cacheKey);
+  });
+
+  inflight.set(cacheKey, task);
+  return task;
 }

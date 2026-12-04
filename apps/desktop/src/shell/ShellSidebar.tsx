@@ -80,10 +80,18 @@ function clampSpacesRatio(r: unknown): number | null {
 function readJson<T>(key: string, fallback: T): T {
   try {
     const raw = localStorage.getItem(key);
-    return raw ? (JSON.parse(raw) as T) : fallback;
+    if (!raw) return fallback;
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed === null || parsed === undefined) return fallback;
+    return parsed as T;
   } catch {
     return fallback;
   }
+}
+
+function readStringArray(key: string): string[] {
+  const parsed = readJson<unknown>(key, []);
+  return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
 }
 
 function writeJson(key: string, value: unknown): void {
@@ -622,7 +630,7 @@ export const ShellSidebar = memo(function ShellSidebar({
   useVisibleTick(30_000); // re-render so the ages move
   const now = Date.now();
 
-  const [folded, setFolded] = useState<string[]>(() => readJson<string[]>(FOLD_KEY, []));
+  const [folded, setFolded] = useState<string[]>(() => readStringArray(FOLD_KEY));
   const grouping = settingsStore.use((s) => s.sidebarAgentGrouping);
   const styleScheme = settingsStore.use((s) => s.sidebarStyleScheme);
   const showTopology = settingsStore.use((s) => s.showSidebarTopology);

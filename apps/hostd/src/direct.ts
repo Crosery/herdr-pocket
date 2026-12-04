@@ -328,7 +328,13 @@ export class DirectServer {
     const tcp = socket as import("node:net").Socket;
     if (typeof tcp.setNoDelay === "function") tcp.setNoDelay(true);
     if (typeof tcp.setKeepAlive === "function") tcp.setKeepAlive(true, 15_000);
-    const url = new URL(req.url ?? "/", "http://x");
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", "http://x");
+    } catch {
+      socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      return;
+    }
     if (url.pathname === DIRECT_PATH && url.searchParams.get("local") === "1") {
       const local = this.verifyLocal(url, req.socket.remoteAddress);
       if (!local) {
@@ -391,7 +397,9 @@ export class DirectServer {
       }
       let frame: Record<string, unknown>;
       try {
-        frame = JSON.parse(text) as Record<string, unknown>;
+        const parsed = JSON.parse(text) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+        frame = parsed as Record<string, unknown>;
       } catch {
         return;
       }

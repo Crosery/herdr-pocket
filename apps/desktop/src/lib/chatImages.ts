@@ -1,5 +1,8 @@
 const INLINE_IMAGE_LIMIT = 24;
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|avif|svg)$/i;
+const MAYBE_IMAGE_RE = /\.(?:png|jpe?g|gif|webp|bmp|avif|svg)(?:[^a-z0-9]|$)/i;
+const ESCAPED_PATH_RE =
+  /(?:^|[\s"'`(<@])((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)(?:\\ |[^\s"'`<>|(){}[\]])+\.(?:png|jpe?g|gif|webp|bmp|avif|svg))(?=[?#\s"'`<>|(){}[\]),.;:]|$)/gi;
 const MD_IMAGE_RE = /!\[[^\]]*\]\(([^)\s]+)\)/g;
 const PATH_IMAGE_RE =
   /(?:^|[\s"'`(<@，。！？；：、（）【】《》“”‘’])((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)[^\s"'`<>|(){}[\]，。！？；：、（）【】《》“”‘’]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg))(?![a-zA-Z0-9_-])|(?:^|[\s"'`(<@，。！？；：、（）【】《》“”‘’])([a-zA-Z0-9._-]+\/[^\s"'`<>|(){}[\]，。！？；：、（）【】《》“”‘’]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg))(?![a-zA-Z0-9_-])|(?<=[\u4e00-\u9fff])((?:file:\/\/|\/(?:Users|home|tmp|var|opt|etc|private|Volumes|content|mnt|srv|data|app|workspace|root)\/|~\/|[a-zA-Z]:\\)[^\s"'`<>|(){}[\]，。！？；：、（）【】《》“”‘’]+\.(?:png|jpe?g|gif|webp|bmp|avif|svg))(?![a-zA-Z0-9_-])/gi;
@@ -387,9 +390,7 @@ function extractOrderedMatchesFromLine(line: string): Array<{ index: number; end
   }
 
   // Handle shell-escaped paths with spaces (e.g. `/Users/me/Screen\ Shot.png`)
-  const escapedPathRe =
-    /(?:^|[\s"'`(<@])((?:file:\/\/)?(?:~\/|\/(?!\/)|\.\.?\/|[a-zA-Z]:\\)(?:\\ |[^\s"'`<>|(){}[\]])+\.(?:png|jpe?g|gif|webp|bmp|avif|svg))(?=[?#\s"'`<>|(){}[\]),.;:]|$)/gi;
-  for (const m of line.matchAll(escapedPathRe)) {
+  for (const m of line.matchAll(ESCAPED_PATH_RE)) {
     const raw = m[1];
     if (!raw || !raw.includes("\\ ")) continue;
     const target = cleanImageTarget(unescapeShellSpaces(raw));
@@ -479,6 +480,44 @@ function stripMatchedSpans(text: string, spans: Array<{ index: number; end: numb
     .trim();
 }
 
+function trimBlankBoundaryLinesFast(raw: string): string {
+  const text = raw.includes("\r") ? raw.replace(/\r\n?/g, "\n") : raw;
+  const len = text.length;
+  let start = 0;
+  while (start < len) {
+    const nl = text.indexOf("\n", start);
+    const lineEnd = nl < 0 ? len : nl;
+    let nonWs = false;
+    for (let i = start; i < lineEnd; i += 1) {
+      const code = text.charCodeAt(i);
+      if (code !== 32 && code !== 9 && code !== 12 && code !== 11 && code !== 0xfeff) {
+        nonWs = true;
+        break;
+      }
+    }
+    if (nonWs) break;
+    if (nl < 0) return "";
+    start = nl + 1;
+  }
+  let end = len;
+  while (end > start) {
+    const nl = text.lastIndexOf("\n", end - 1);
+    const lineStart = nl < 0 ? start : nl + 1;
+    let nonWs = false;
+    for (let i = lineStart; i < end; i += 1) {
+      const code = text.charCodeAt(i);
+      if (code !== 32 && code !== 9 && code !== 12 && code !== 11 && code !== 0xfeff) {
+        nonWs = true;
+        break;
+      }
+    }
+    if (nonWs) break;
+    if (nl < 0) return "";
+    end = nl;
+  }
+  return start === 0 && end === len ? text : text.slice(start, end);
+}
+
 export function extractImageTargets(sources: Array<string | undefined>): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
@@ -488,9 +527,10 @@ export function extractImageTargets(sources: Array<string | undefined>): string[
     out.push(target);
   };
   for (const src of sources) {
-    if (!src) continue;
+    if (!src || !MAYBE_IMAGE_RE.test(src)) continue;
     const lines = src.replace(/\r\n?/g, "\n").split("\n");
     for (const line of lines) {
+      if (!MAYBE_IMAGE_RE.test(line)) continue;
       const { targets } = inspectLineImages(line);
       for (const t of targets) {
         add(t);
@@ -511,6 +551,14 @@ export function parseMessageImageSegments(
   opts: { respectCodeFences?: boolean; splitInlinePaths?: boolean; limit?: number } = {},
 ): ParsedMessageImageSegments {
   if (!rawText) return { segments: [], targets: [], hasInlineImages: false };
+  if (!MAYBE_IMAGE_RE.test(rawText)) {
+    const trimmed = trimBlankBoundaryLinesFast(rawText);
+    return {
+      segments: trimmed ? [{ kind: "text", text: trimmed }] : [],
+      targets: [],
+      hasInlineImages: false,
+    };
+  }
   const limit = opts.limit ?? INLINE_IMAGE_LIMIT;
   const respectCodeFences = Boolean(opts.respectCodeFences);
   const splitInlinePaths = Boolean(opts.splitInlinePaths);

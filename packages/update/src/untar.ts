@@ -127,9 +127,18 @@ function inside(name: string, strip: number): string | undefined {
   return rest.length ? rest.join("/") : undefined;
 }
 
+const MAX_UNCOMPRESSED_TAR_BYTES = 512 * 1024 * 1024;
+const SAFE_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+function isSafeTarVersion(v: string): boolean {
+  if (!v || v.length > 128) return false;
+  if (v.includes("..") || v.includes("/") || v.includes("\\") || v.includes("\0")) return false;
+  return SAFE_SEMVER_RE.test(v);
+}
+
 /** Unpacks a .tar.gz into `dest` (created if missing). */
 export function extractTarGz(file: string, dest: string, o: ExtractOptions = {}): void {
-  extractTar(gunzipSync(readFileSync(file)), dest, o);
+  extractTar(gunzipSync(readFileSync(file), { maxOutputLength: MAX_UNCOMPRESSED_TAR_BYTES }), dest, o);
 }
 
 export function extractTar(tar: Buffer, dest: string, o: ExtractOptions = {}): void {
@@ -317,11 +326,14 @@ export function extractTar(tar: Buffer, dest: string, o: ExtractOptions = {}): v
 
 /** The version in the archive's top-level package.json. */
 export function tarVersion(file: string): string {
-  for (const e of readTar(gunzipSync(readFileSync(file)))) {
+  for (const e of readTar(gunzipSync(readFileSync(file), { maxOutputLength: MAX_UNCOMPRESSED_TAR_BYTES }))) {
     const parts = e.name.replace(/\\/g, "/").split("/").filter((p) => p && p !== ".");
     if (e.type === "file" && parts.length === 2 && parts[0] !== ".." && parts[1] === "package.json") {
       const v = JSON.parse(e.data.toString("utf8")).version;
-      if (typeof v === "string" && v) return v;
+      if (typeof v === "string" && v) {
+        if (!isSafeTarVersion(v)) throw new Error(`unsafe release version in ${file}: ${JSON.stringify(v)}`);
+        return v;
+      }
     }
   }
   throw new Error(`${file} has no package.json with a version`);

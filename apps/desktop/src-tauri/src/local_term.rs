@@ -13,29 +13,35 @@ use crate::warm_pool::{
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Emitter};
 
-const KIND_DATA: u8 = 0;
-const KIND_CREDIT: u8 = 1;
-const KIND_CLOSE: u8 = 2;
-const KIND_RESIZE: u8 = 3;
-const KIND_FOCUS: u8 = 4;
-const KIND_FACTS: u8 = 5;
-const KIND_AUTOMATIC_INPUT: u8 = 6;
-const HEADER_LEN: usize = 9;
+pub const KIND_DATA: u8 = 0;
+pub const KIND_CREDIT: u8 = 1;
+pub const KIND_CLOSE: u8 = 2;
+pub const KIND_RESIZE: u8 = 3;
+pub const KIND_FOCUS: u8 = 4;
+pub const KIND_FACTS: u8 = 5;
+pub const KIND_AUTOMATIC_INPUT: u8 = 6;
+pub const HEADER_LEN: usize = 9;
 
 const INITIAL_CREDIT_BYTES: u32 = 16 * 1024 * 1024;
 const CREDIT_ACK_STEP: usize = 4 * 1024 * 1024;
 const MAX_EARLY_FRAMES: usize = 4096;
 const MAX_EARLY_BYTES: usize = 4 * 1024 * 1024;
+
+pub const PTY_READER_BUF_CAPACITY: usize = 256 * 1024;
+pub const PTY_WRITER_BUF_CAPACITY: usize = 64 * 1024;
+pub const PTY_COALESCE_CAP_BYTES: usize = 256 * 1024;
+pub const MAX_HELLO_LINE_BYTES: usize = 64 * 1024;
+pub const HELLO_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -139,34 +145,34 @@ fn sanitize_display(d: Option<&Value>) -> Option<Value> {
 
 pub fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
     let mut i = 0;
     while i + 3 <= input.len() {
         let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(TABLE[((n >> 6) & 63) as usize] as char);
-        out.push(TABLE[(n & 63) as usize] as char);
+        out.push(TABLE[((n >> 18) & 63) as usize]);
+        out.push(TABLE[((n >> 12) & 63) as usize]);
+        out.push(TABLE[((n >> 6) & 63) as usize]);
+        out.push(TABLE[(n & 63) as usize]);
         i += 3;
     }
     match input.len() - i {
         1 => {
             let n = (input[i] as u32) << 16;
-            out.push(TABLE[((n >> 18) & 63) as usize] as char);
-            out.push(TABLE[((n >> 12) & 63) as usize] as char);
-            out.push('=');
-            out.push('=');
+            out.push(TABLE[((n >> 18) & 63) as usize]);
+            out.push(TABLE[((n >> 12) & 63) as usize]);
+            out.push(b'=');
+            out.push(b'=');
         }
         2 => {
             let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
-            out.push(TABLE[((n >> 18) & 63) as usize] as char);
-            out.push(TABLE[((n >> 12) & 63) as usize] as char);
-            out.push(TABLE[((n >> 6) & 63) as usize] as char);
-            out.push('=');
+            out.push(TABLE[((n >> 18) & 63) as usize]);
+            out.push(TABLE[((n >> 12) & 63) as usize]);
+            out.push(TABLE[((n >> 6) & 63) as usize]);
+            out.push(b'=');
         }
         _ => {}
     }
-    out
+    String::from_utf8(out).expect("base64 output is ASCII")
 }
 
 struct RpcErr {
@@ -178,12 +184,135 @@ enum ReplyTarget {
     Channel0(mpsc::Sender<Result<Value, RpcErr>>),
 }
 
-struct Attachment {
-    terminal: String,
-    channel: u32,
-    consumed: usize,
-    automatic_input: bool,
-    sink: Option<Channel<InvokeResponseBody>>,
+pub struct AttachmentEntry<S> {
+    pub terminal: String,
+    pub channel: u32,
+    pub consumed: usize,
+    pub automatic_input: bool,
+    pub sink: S,
+}
+
+type Attachment = AttachmentEntry<Option<Channel<InvokeResponseBody>>>;
+
+pub struct AttachmentBook<S> {
+    pub by_channel: HashMap<u32, String>,
+    pub by_id: HashMap<String, AttachmentEntry<S>>,
+}
+
+impl<S> Default for AttachmentBook<S> {
+    fn default() -> Self {
+        Self {
+            by_channel: HashMap::new(),
+            by_id: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct RegisteredAttachment {
+    pub early_frames: Vec<(u8, Vec<u8>)>,
+    pub early_raw_bytes: usize,
+    pub replaced_channel: Option<u32>,
+}
+
+impl<S> AttachmentBook<S> {
+    /// Registers `id -> entry` ONLY after `before_commit` (e.g., initial `KIND_CREDIT` write)
+    /// succeeds, preventing leaked map entries on write failure. If `id` already owned an older
+    /// channel, removes the stale `by_channel` & `early` mappings and returns `Some(old_channel)`
+    /// so the caller can send `KIND_CLOSE`.
+    pub fn register_with_credit<F>(
+        &mut self,
+        id: String,
+        entry: AttachmentEntry<S>,
+        early: &mut HashMap<u32, EarlyBuffer>,
+        before_commit: F,
+    ) -> Result<RegisteredAttachment, String>
+    where
+        F: FnOnce(u32) -> Result<(), String>,
+    {
+        let channel = entry.channel;
+        if let Err(err) = before_commit(channel) {
+            early.remove(&channel);
+            return Err(err);
+        }
+
+        let replaced_channel = if let Some(prev) = self.by_id.remove(&id) {
+            if prev.channel != channel {
+                self.by_channel.remove(&prev.channel);
+                early.remove(&prev.channel);
+                Some(prev.channel)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(prev_id) = self.by_channel.insert(channel, id.clone()) {
+            if prev_id != id
+                && self
+                    .by_id
+                    .get(&prev_id)
+                    .is_some_and(|a| a.channel == channel)
+            {
+                self.by_id.remove(&prev_id);
+            }
+        }
+
+        self.by_id.insert(id, entry);
+        let (early_frames, early_raw_bytes) = early
+            .remove(&channel)
+            .map(|b| (b.frames, b.raw_bytes))
+            .unwrap_or_default();
+        Ok(RegisteredAttachment {
+            early_frames,
+            early_raw_bytes,
+            replaced_channel,
+        })
+    }
+
+    /// Removes `channel` from `by_channel` and removes the matching `by_id` entry ONLY if
+    /// `by_id[id].channel == channel`, preventing a late close on a superseded channel from
+    /// tearing down a newer attachment that reused `id`.
+    pub fn close_channel(&mut self, channel: u32) -> Option<(String, AttachmentEntry<S>)> {
+        let att_id = self.by_channel.remove(&channel)?;
+        if self
+            .by_id
+            .get(&att_id)
+            .is_some_and(|a| a.channel == channel)
+        {
+            self.by_id.remove(&att_id).map(|att| (att_id, att))
+        } else {
+            None
+        }
+    }
+
+    pub fn remove_if_channel(&mut self, id: &str, channel: u32) -> Option<AttachmentEntry<S>> {
+        if self.by_channel.get(&channel).is_some_and(|cur| cur == id) {
+            self.by_channel.remove(&channel);
+        }
+        if self.by_id.get(id).is_some_and(|a| a.channel == channel) {
+            self.by_id.remove(id)
+        } else {
+            None
+        }
+    }
+
+    pub fn detach_by_id(&mut self, id: &str) -> Option<AttachmentEntry<S>> {
+        let att = self.by_id.remove(id)?;
+        if self.by_channel.get(&att.channel).is_some_and(|cur| cur == id) {
+            self.by_channel.remove(&att.channel);
+        }
+        Some(att)
+    }
+
+    pub fn clear_and_drain(&mut self) -> Vec<(String, S)> {
+        self.by_channel.clear();
+        self.by_id
+            .drain()
+            .map(|(id, att)| (id, att.sink))
+            .collect()
+    }
 }
 
 struct PreattachedChannel {
@@ -195,10 +324,10 @@ struct PreattachedChannel {
 }
 
 #[derive(Default)]
-struct EarlyBuffer {
-    bytes: usize,
-    raw_bytes: usize,
-    frames: Vec<(u8, Vec<u8>)>,
+pub struct EarlyBuffer {
+    pub bytes: usize,
+    pub raw_bytes: usize,
+    pub frames: Vec<(u8, Vec<u8>)>,
 }
 
 fn push_early_frame(buf: &mut EarlyBuffer, kind: u8, payload: Vec<u8>, raw_len: usize) {
@@ -215,6 +344,228 @@ fn push_early_frame(buf: &mut EarlyBuffer, kind: u8, payload: Vec<u8>, raw_len: 
         buf.bytes = buf.bytes.saturating_add(payload.len());
         buf.frames.push((kind, payload));
     }
+}
+
+/// Coalesces consecutive early `KIND_DATA` frames into bounded chunks (<= `max_chunk_bytes`)
+/// while preserving exact byte order and any `KIND_CLOSE` signal.
+pub fn coalesce_early_frames(
+    frames: Vec<(u8, Vec<u8>)>,
+    max_chunk_bytes: usize,
+) -> (Vec<Vec<u8>>, bool) {
+    let cap = max_chunk_bytes.max(1);
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut acc: Vec<u8> = Vec::new();
+    let mut closed = false;
+
+    for (kind, payload) in frames {
+        match kind {
+            KIND_DATA if !payload.is_empty() => {
+                if acc.is_empty() {
+                    if payload.len() >= cap {
+                        chunks.push(payload);
+                    } else {
+                        acc = payload;
+                    }
+                } else if acc.len().saturating_add(payload.len()) <= cap {
+                    acc.extend_from_slice(&payload);
+                } else {
+                    chunks.push(std::mem::take(&mut acc));
+                    if payload.len() >= cap {
+                        chunks.push(payload);
+                    } else {
+                        acc = payload;
+                    }
+                }
+            }
+            KIND_CLOSE => {
+                closed = true;
+            }
+            _ => {}
+        }
+    }
+    if !acc.is_empty() {
+        chunks.push(acc);
+    }
+    (chunks, closed)
+}
+
+/// Coalesces consecutive complete `KIND_DATA` frames already buffered in `reader` on `channel`
+/// without blocking, up to `cap_bytes`. Returns the number of extra frames merged.
+pub fn coalesce_buffered_data_frames<R: Read>(
+    reader: &mut BufReader<R>,
+    channel: u32,
+    payload: &mut Vec<u8>,
+    cap_bytes: usize,
+) -> usize {
+    let mut merged = 0usize;
+    while payload.len() < cap_bytes {
+        let buf = reader.buffer();
+        if buf.len() < HEADER_LEN {
+            break;
+        }
+        let next_hdr: [u8; HEADER_LEN] = buf[..HEADER_LEN].try_into().unwrap();
+        let (next_ch, next_kind, next_len) = decode_header(&next_hdr);
+        let Some(new_total) = payload.len().checked_add(next_len) else {
+            break;
+        };
+        let Some(frame_total) = HEADER_LEN.checked_add(next_len) else {
+            break;
+        };
+        if next_ch != channel
+            || next_kind != KIND_DATA
+            || next_len > cap_bytes
+            || new_total > cap_bytes
+            || buf.len() < frame_total
+        {
+            break;
+        }
+        payload.extend_from_slice(&buf[HEADER_LEN..frame_total]);
+        reader.consume(frame_total);
+        merged += 1;
+    }
+    merged
+}
+
+/// Kills a child process and reaps its exit status without holding any locks,
+/// preventing `<defunct>` zombie accumulation across reconnects and teardown.
+pub fn kill_and_reap_child(mut child: Child) {
+    let _ = child.kill();
+    for _ in 0..20 {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    let pending = Arc::new(Mutex::new(Some(child)));
+    let thread_pending = Arc::clone(&pending);
+    if thread::Builder::new()
+        .name("hc-child-reap".into())
+        .spawn(move || {
+            if let Some(mut c) = thread_pending.lock().ok().and_then(|mut g| g.take()) {
+                let _ = c.wait();
+            }
+        })
+        .is_err()
+    {
+        if let Some(mut c) = pending.lock().ok().and_then(|mut g| g.take()) {
+            let _ = c.wait();
+        }
+    }
+}
+
+struct SpawnChildGuard(Option<Child>);
+
+impl SpawnChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(child) = self.0.take() {
+            kill_and_reap_child(child);
+        }
+    }
+
+    fn disarm(&mut self) -> Child {
+        self.0.take().expect("spawn child already disarmed")
+    }
+}
+
+impl Drop for SpawnChildGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+/// Reads a single `\n`-terminated UTF-8 line from `reader` with a hard byte cap,
+/// preserving any subsequent bytes already buffered in `reader`.
+pub fn read_line_bounded<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(256);
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|e| format!("hc hello 读取失败: {e}"))?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Err("hc hello 连接提前关闭（EOF）".into());
+            }
+            break;
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(format!("hc hello 响应行超过最大长度限制 ({max_bytes} bytes)"));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        if buf.len().saturating_add(available.len()) > max_bytes {
+            return Err(format!("hc hello 响应行超过最大长度限制 ({max_bytes} bytes)"));
+        }
+        let len = available.len();
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+    String::from_utf8(buf).map_err(|e| format!("hc hello 返回非 UTF-8: {e}"))
+}
+
+/// Runs the framed `hc connect` hello handshake with a strict timeout, bounded line length,
+/// 256 KiB `BufReader` capacity, and guaranteed child kill+reap on any error or timeout.
+pub fn perform_hello_handshake<W: Write, R: Read + Send + 'static>(
+    mut stdin: W,
+    stdout: R,
+    child: Child,
+    timeout: Duration,
+    max_line_bytes: usize,
+) -> Result<(W, BufReader<R>, Child, Value), String> {
+    let mut guard = SpawnChildGuard::new(child);
+    let hello = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true}}\n";
+    stdin
+        .write_all(hello.as_bytes())
+        .map_err(|e| format!("hc hello 写入失败: {e}"))?;
+    stdin
+        .flush()
+        .map_err(|e| format!("hc hello flush 失败: {e}"))?;
+
+    let mut reader = BufReader::with_capacity(PTY_READER_BUF_CAPACITY, stdout);
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("hc-hello-read".into())
+        .spawn(move || {
+            let res = read_line_bounded(&mut reader, max_line_bytes);
+            let _ = tx.send((reader, res));
+        })
+        .map_err(|e| format!("无法创建 hc hello 读取线程: {e}"))?;
+
+    let (reader, line) = match rx.recv_timeout(timeout) {
+        Ok((reader, Ok(line))) => (reader, line),
+        Ok((_reader, Err(e))) => {
+            drop(stdin);
+            guard.kill_now();
+            return Err(e);
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            drop(stdin);
+            guard.kill_now();
+            return Err("hc hello 握手超时".into());
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            drop(stdin);
+            guard.kill_now();
+            return Err("hc hello 读取线程意外退出".into());
+        }
+    };
+
+    let parsed: Value =
+        serde_json::from_str(&line).map_err(|e| format!("hc hello 返回无效 JSON: {e}"))?;
+    if let Some(err_msg) = parsed.pointer("/error/message").and_then(Value::as_str) {
+        drop(stdin);
+        guard.kill_now();
+        return Err(err_msg.to_string());
+    }
+
+    Ok((stdin, reader, guard.disarm(), parsed))
 }
 
 fn handle_events_channel_close(
@@ -234,12 +585,12 @@ fn handle_events_channel_close(
 
 struct SharedState {
     writer: mpsc::Sender<Vec<u8>>,
-    child: Child,
+    child: Option<Child>,
     next_id: u64,
     replies: HashMap<u64, ReplyTarget>,
     events_channel: Option<u32>,
-    by_channel: HashMap<u32, String>,
-    by_id: HashMap<String, Attachment>,
+    events_channel_atomic: Arc<AtomicU32>,
+    attachments: AttachmentBook<Option<Channel<InvokeResponseBody>>>,
     preattached: HashMap<String, PreattachedChannel>,
     early: HashMap<u32, EarlyBuffer>,
     warm_pool: WarmShellPool,
@@ -247,6 +598,14 @@ struct SharedState {
     warm_refilling: bool,
     supports_automatic_input: bool,
     alive: bool,
+}
+
+impl Drop for SharedState {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() {
+            kill_and_reap_child(child);
+        }
+    }
 }
 
 impl SharedState {
@@ -349,9 +708,95 @@ struct ClientHandle {
     app: AppHandle,
 }
 
+static SHUTDOWN_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 fn global_client() -> &'static Mutex<Option<Arc<ClientHandle>>> {
     static CLIENT: OnceLock<Mutex<Option<Arc<ClientHandle>>>> = OnceLock::new();
     CLIENT.get_or_init(|| Mutex::new(None))
+}
+
+fn spawn_mutex() -> &'static Mutex<()> {
+    static SPAWN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    SPAWN_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn teardown_client_state(state: &Mutex<SharedState>) {
+    let child = state.lock().ok().and_then(|mut s| {
+        s.alive = false;
+        s.events_channel = None;
+        s.events_channel_atomic.store(0, Ordering::Release);
+        s.child.take()
+    });
+    if let Some(c) = child {
+        kill_and_reap_child(c);
+    }
+}
+
+/// Ensures a live client exists in `slot` without EVER holding `slot`'s mutex across
+/// `create_fn` (which spawns a subprocess and runs a handshake). Concurrent cold starts
+/// serialize on `spawn_lock`, while readers/writers of `slot` never deadlock.
+pub fn ensure_slot_without_holding_lock<T, F, A, D>(
+    slot: &Mutex<Option<Arc<T>>>,
+    spawn_lock: &Mutex<()>,
+    shutdown_epoch: &AtomicU64,
+    is_alive: A,
+    create_fn: F,
+    on_discard: D,
+) -> Result<Arc<T>, String>
+where
+    A: Fn(&T) -> bool,
+    F: FnOnce() -> Result<Arc<T>, String>,
+    D: Fn(&T),
+{
+    {
+        let mut guard = slot
+            .lock()
+            .map_err(|_| "local_term lock poisoned".to_string())?;
+        if let Some(existing) = guard.as_ref() {
+            if is_alive(existing) {
+                return Ok(Arc::clone(existing));
+            }
+            *guard = None;
+        }
+    }
+
+    let _spawn_guard = spawn_lock
+        .lock()
+        .map_err(|_| "local_term spawn lock poisoned".to_string())?;
+
+    {
+        let mut guard = slot
+            .lock()
+            .map_err(|_| "local_term lock poisoned".to_string())?;
+        if let Some(existing) = guard.as_ref() {
+            if is_alive(existing) {
+                return Ok(Arc::clone(existing));
+            }
+            *guard = None;
+        }
+    }
+
+    let epoch_before = shutdown_epoch.load(Ordering::Acquire);
+    let created = create_fn()?;
+
+    let mut guard = slot
+        .lock()
+        .map_err(|_| "local_term lock poisoned".to_string())?;
+    if shutdown_epoch.load(Ordering::Acquire) != epoch_before {
+        drop(guard);
+        on_discard(&created);
+        return Err("local_term 已关闭".into());
+    }
+    if let Some(existing) = guard.as_ref() {
+        if is_alive(existing) {
+            let winner = Arc::clone(existing);
+            drop(guard);
+            on_discard(&created);
+            return Ok(winner);
+        }
+    }
+    *guard = Some(Arc::clone(&created));
+    Ok(created)
 }
 
 fn spawn_events_subscriber(sub_handle: Arc<ClientHandle>, delay: Option<Duration>) {
@@ -377,6 +822,7 @@ fn spawn_events_subscriber(sub_handle: Arc<ClientHandle>, delay: Option<Duration
                 .get("channel")
                 .and_then(Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok())
+                .filter(|&c| c != 0)
             else {
                 return;
             };
@@ -385,6 +831,7 @@ fn spawn_events_subscriber(sub_handle: Arc<ClientHandle>, delay: Option<Duration
                     return;
                 }
                 s.events_channel = Some(ch);
+                s.events_channel_atomic.store(ch, Ordering::Release);
                 let drained = s.early.remove(&ch).map(|b| b.frames).unwrap_or_default();
                 let _ = s.write_frame(ch, KIND_CREDIT, &(1024u32 * 1024u32).to_le_bytes());
                 drained
@@ -404,12 +851,14 @@ fn spawn_events_subscriber(sub_handle: Arc<ClientHandle>, delay: Option<Duration
                 if early_closed {
                     if let Ok(mut s) = sub_handle.state.lock() {
                         let mut dummy_consumed = 0usize;
-                        let _ = handle_events_channel_close(
+                        if handle_events_channel_close(
                             &mut s.events_channel,
                             ch,
                             &mut early_buf,
                             &mut dummy_consumed,
-                        );
+                        ) {
+                            s.events_channel_atomic.store(0, Ordering::Release);
+                        }
                     }
                     let _ = sub_handle.app.emit("local-term://doc-changed", json!({}));
                     let _ = sub_handle
@@ -438,32 +887,30 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
         .spawn()
         .map_err(|e| format!("无法启动 {} connect: {e}", hc_bin.display()))?;
 
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "hc connect 没有 stdin".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "hc connect 没有 stdout".to_string())?;
+    let stdin = match child.stdin.take() {
+        Some(s) => s,
+        None => {
+            kill_and_reap_child(child);
+            return Err("hc connect 没有 stdin".to_string());
+        }
+    };
+    let stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            drop(stdin);
+            kill_and_reap_child(child);
+            return Err("hc connect 没有 stdout".to_string());
+        }
+    };
 
-    let hello = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true}}\n";
-    stdin
-        .write_all(hello.as_bytes())
-        .map_err(|e| format!("hc hello 写入失败: {e}"))?;
-    stdin.flush().map_err(|e| format!("hc hello flush 失败: {e}"))?;
+    let (stdin, mut reader, child, parsed) = perform_hello_handshake(
+        stdin,
+        stdout,
+        child,
+        HELLO_HANDSHAKE_TIMEOUT,
+        MAX_HELLO_LINE_BYTES,
+    )?;
 
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .map_err(|e| format!("hc hello 读取失败: {e}"))?;
-    let parsed: Value =
-        serde_json::from_str(&line).map_err(|e| format!("hc hello 返回无效 JSON: {e}"))?;
-    if let Some(err_msg) = parsed.pointer("/error/message").and_then(Value::as_str) {
-        let _ = child.kill();
-        return Err(err_msg.to_string());
-    }
     let supports_automatic_input = parsed
         .pointer("/result/features")
         .and_then(Value::as_array)
@@ -473,15 +920,16 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                 .any(|f| f.as_str() == Some("automatic_input"))
         });
 
+    let events_channel_atomic = Arc::new(AtomicU32::new(0));
     let (writer_tx, writer_rx) = mpsc::channel::<Vec<u8>>();
     let state = Arc::new(Mutex::new(SharedState {
         writer: writer_tx,
-        child,
+        child: Some(child),
         next_id: 1,
         replies: HashMap::new(),
         events_channel: None,
-        by_channel: HashMap::new(),
-        by_id: HashMap::new(),
+        events_channel_atomic: Arc::clone(&events_channel_atomic),
+        attachments: AttachmentBook::default(),
         preattached: HashMap::new(),
         early: HashMap::new(),
         warm_pool: WarmShellPool::default(),
@@ -496,29 +944,22 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
         .name("hc-framed-writer".into())
         .spawn(move || {
             let _ = set_current_thread_qos(QosClass::UserInteractive);
-            let mut stdin = stdin;
-            let write_res: std::io::Result<()> = (|| {
-                while let Ok(first) = writer_rx.recv() {
-                    stdin.write_all(&first)?;
-                    while let Ok(more) = writer_rx.try_recv() {
-                        stdin.write_all(&more)?;
+            let mut stdin = BufWriter::with_capacity(PTY_WRITER_BUF_CAPACITY, stdin);
+            while let Ok(first) = writer_rx.recv() {
+                if stdin.write_all(&first).is_err()
+                    || writer_rx.try_iter().any(|more| stdin.write_all(&more).is_err())
+                    || stdin.flush().is_err()
+                {
+                    if let Ok(mut s) = writer_state.lock() {
+                        s.alive = false;
                     }
-                    stdin.flush()?;
-                }
-                Ok(())
-            })();
-            if write_res.is_err() {
-                if let Ok(mut s) = writer_state.lock() {
-                    s.alive = false;
-                    let _ = s.child.kill();
+                    teardown_client_state(&writer_state);
+                    break;
                 }
             }
         })
         .map_err(|e| {
-            if let Ok(mut s) = state.lock() {
-                s.alive = false;
-                let _ = s.child.kill();
-            }
+            teardown_client_state(&state);
             format!("无法创建 hc 写入线程: {e}")
         })?;
     let handle = Arc::new(ClientHandle {
@@ -528,9 +969,11 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
 
     let app_clone = app.clone();
     let weak_handle = Arc::downgrade(&handle);
+    let reader_state = Arc::clone(&state);
     thread::Builder::new()
         .name("hc-framed-reader".into())
         .spawn(move || {
+            let state = reader_state;
             let _ = set_current_thread_qos(QosClass::UserInteractive);
             let mut hdr = [0u8; HEADER_LEN];
             let mut apc_parsers: HashMap<u32, ChannelApcStream> = HashMap::new();
@@ -549,26 +992,14 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                     break;
                 }
                 if kind == KIND_DATA && channel != 0 {
-                    // Coalesce consecutive complete DATA frames already sitting in BufReader
+                    // Coalesce consecutive complete DATA frames already sitting in the 256 KiB BufReader
                     // on the same channel without blocking, reducing Tauri IPC & base64 chatter.
-                    while payload.len() < 256 * 1024 {
-                        let buf = reader.buffer();
-                        if buf.len() < HEADER_LEN {
-                            break;
-                        }
-                        let next_hdr: [u8; HEADER_LEN] = buf[..HEADER_LEN].try_into().unwrap();
-                        let (next_ch, next_kind, next_len) = decode_header(&next_hdr);
-                        if next_ch != channel
-                            || next_kind != KIND_DATA
-                            || next_len > 256 * 1024
-                            || payload.len() + next_len > 256 * 1024
-                            || buf.len() < HEADER_LEN + next_len
-                        {
-                            break;
-                        }
-                        payload.extend_from_slice(&buf[HEADER_LEN..HEADER_LEN + next_len]);
-                        reader.consume(HEADER_LEN + next_len);
-                    }
+                    coalesce_buffered_data_frames(
+                        &mut reader,
+                        channel,
+                        &mut payload,
+                        PTY_COALESCE_CAP_BYTES,
+                    );
                 }
                 if channel == 0 {
                     if kind == KIND_DATA {
@@ -597,19 +1028,21 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                     continue;
                 }
 
-                let is_events = state
-                    .lock()
-                    .ok()
-                    .is_some_and(|s| s.events_channel == Some(channel));
+                // Lock-free events channel check (0 = none; channel != 0 here).
+                let is_events = events_channel_atomic.load(Ordering::Acquire) == channel;
                 if is_events {
                     if kind == KIND_CLOSE {
                         let closed = state.lock().ok().is_some_and(|mut s| {
-                            handle_events_channel_close(
+                            let ok = handle_events_channel_close(
                                 &mut s.events_channel,
                                 channel,
                                 &mut events_buf,
                                 &mut events_consumed,
-                            )
+                            );
+                            if ok {
+                                s.events_channel_atomic.store(0, Ordering::Release);
+                            }
+                            ok
                         });
                         if closed {
                             let _ = app_clone.emit("local-term://doc-changed", json!({}));
@@ -635,7 +1068,7 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                 let raw_len = payload.len();
                 let (out_payload, auto_replies) = if kind == KIND_DATA {
                     let parser = apc_parsers.entry(channel).or_default();
-                    let res = parser.push(&payload);
+                    let res = parser.push_owned(payload);
                     (res.out_bytes, res.auto_replies)
                 } else {
                     if kind == KIND_CLOSE {
@@ -645,17 +1078,20 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                 };
 
                 enum Action {
-                    EmitData(String, Vec<u8>, Option<usize>, Option<Channel<InvokeResponseBody>>),
+                    EmitData(String, Vec<u8>, Option<Channel<InvokeResponseBody>>),
                     EmitClose(String, Option<Channel<InvokeResponseBody>>),
                     None,
                 }
+                // Single mutex acquisition per PTY frame (auto-replies, attachment lookup,
+                // credit ack write, and early buffering all happen under one lock).
                 let action = {
                     let Ok(mut s) = state.lock() else { break };
                     if !auto_replies.is_empty() {
                         let use_auto = s
+                            .attachments
                             .by_channel
                             .get(&channel)
-                            .and_then(|id| s.by_id.get(id))
+                            .and_then(|id| s.attachments.by_id.get(id))
                             .map(|a| a.automatic_input)
                             .unwrap_or_else(|| {
                                 s.preattached
@@ -672,10 +1108,11 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                             let _ = s.write_frame(channel, reply_kind, reply);
                         }
                     }
-                    if let Some(att_id) = s.by_channel.get(&channel).cloned() {
+                    if let Some(att_id) = s.attachments.by_channel.get(&channel).cloned() {
                         match kind {
                             KIND_DATA => {
                                 let (credit_ack, sink) = s
+                                    .attachments
                                     .by_id
                                     .get_mut(&att_id)
                                     .map(|att| {
@@ -690,12 +1127,21 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                                         (ack, att.sink.clone())
                                     })
                                     .unwrap_or((None, None));
-                                Action::EmitData(att_id, out_payload, credit_ack, sink)
+                                if let Some(ack) = credit_ack {
+                                    let _ = s.write_frame(
+                                        channel,
+                                        KIND_CREDIT,
+                                        &(ack as u32).to_le_bytes(),
+                                    );
+                                }
+                                Action::EmitData(att_id, out_payload, sink)
                             }
                             KIND_CLOSE => {
-                                s.by_channel.remove(&channel);
-                                let sink = s.by_id.remove(&att_id).and_then(|att| att.sink);
-                                Action::EmitClose(att_id, sink)
+                                if let Some((closed_id, att)) = s.attachments.close_channel(channel) {
+                                    Action::EmitClose(closed_id, att.sink)
+                                } else {
+                                    Action::None
+                                }
                             }
                             _ => Action::None,
                         }
@@ -712,12 +1158,7 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                 };
 
                 match action {
-                    Action::EmitData(id, bytes, credit_ack, sink) => {
-                        if let Some(ack) = credit_ack {
-                            if let Ok(s) = state.lock() {
-                                let _ = s.write_frame(channel, KIND_CREDIT, &(ack as u32).to_le_bytes());
-                            }
-                        }
+                    Action::EmitData(id, bytes, sink) => {
                         if !bytes.is_empty() {
                             if let Some(ch) = sink {
                                 let _ = ch.send(InvokeResponseBody::Raw(bytes));
@@ -742,7 +1183,7 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                 }
             }
 
-            let closed_entries: Vec<(String, Option<Channel<InvokeResponseBody>>)> = {
+            let (closed_entries, child_to_reap) = {
                 if let Ok(mut s) = state.lock() {
                     s.alive = false;
                     for (_, target) in s.replies.drain() {
@@ -753,14 +1194,14 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                         }));
                     }
                     s.events_channel = None;
-                    s.by_channel.clear();
+                    s.events_channel_atomic.store(0, Ordering::Release);
                     s.preattached.clear();
                     s.early.clear();
                     let _ = s.warm_pool.drain_all();
                     s.warm_refilling = false;
-                    s.by_id.drain().map(|(id, att)| (id, att.sink)).collect()
+                    (s.attachments.clear_and_drain(), s.child.take())
                 } else {
-                    Vec::new()
+                    (Vec::new(), None)
                 }
             };
             for (id, sink) in closed_entries {
@@ -776,9 +1217,14 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                     }
                 }
             }
-            let _ = state.lock().map(|mut s| s.child.kill());
+            if let Some(c) = child_to_reap {
+                kill_and_reap_child(c);
+            }
         })
-        .map_err(|e| format!("无法创建 hc 读取线程: {e}"))?;
+        .map_err(|e| {
+            teardown_client_state(&state);
+            format!("无法创建 hc 读取线程: {e}")
+        })?;
 
     spawn_events_subscriber(Arc::clone(&handle), None);
 
@@ -786,19 +1232,14 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
 }
 
 fn ensure_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
-    let mut guard = global_client()
-        .lock()
-        .map_err(|_| "local_term lock poisoned".to_string())?;
-    if let Some(existing) = guard.as_ref() {
-        let alive = existing.state.lock().map(|s| s.alive).unwrap_or(false);
-        if alive {
-            return Ok(Arc::clone(existing));
-        }
-        *guard = None;
-    }
-    let created = spawn_client(app)?;
-    *guard = Some(Arc::clone(&created));
-    Ok(created)
+    ensure_slot_without_holding_lock(
+        global_client(),
+        spawn_mutex(),
+        &SHUTDOWN_EPOCH,
+        |existing| existing.state.lock().map(|s| s.alive).unwrap_or(false),
+        || spawn_client(app),
+        |discarded| teardown_client_state(&discarded.state),
+    )
 }
 
 fn kill_standby_entry(client: &ClientHandle, entry: WarmShellEntry) {
@@ -1387,22 +1828,32 @@ pub async fn local_term_attach(
                 .map_err(|_| "hc state lock poisoned".to_string())?;
             if let Some(pre) = s.preattached.remove(&terminal) {
                 if pre.created_at.elapsed() < Duration::from_secs(30) {
-                    s.by_channel.insert(pre.channel, id.clone());
-                    let early = s.early.remove(&pre.channel);
-                    let (drained, early_raw_bytes) = early
-                        .map(|b| (b.frames, b.raw_bytes))
-                        .unwrap_or_default();
-                    let consumed = if early_raw_bytes >= CREDIT_ACK_STEP {
-                        let _ = s.write_frame(
-                            pre.channel,
-                            KIND_CREDIT,
-                            &(early_raw_bytes as u32).to_le_bytes(),
-                        );
-                        0
-                    } else {
-                        early_raw_bytes
+                    if !s.alive {
+                        s.early.remove(&pre.channel);
+                        return Err("hc connect 已退出".into());
+                    }
+                    let pre_raw_bytes = s
+                        .early
+                        .get(&pre.channel)
+                        .map(|b| b.raw_bytes)
+                        .unwrap_or(0);
+                    let ack_now = (pre_raw_bytes >= CREDIT_ACK_STEP).then_some(pre_raw_bytes);
+                    let consumed = if ack_now.is_some() { 0 } else { pre_raw_bytes };
+                    let writer = s.writer.clone();
+                    let alive = s.alive;
+                    let write_credit = |ch: u32| -> Result<(), String> {
+                        if !alive {
+                            return Err("hc connect 已退出".into());
+                        }
+                        if let Some(ack) = ack_now {
+                            writer
+                                .send(encode_frame(ch, KIND_CREDIT, &(ack as u32).to_le_bytes()))
+                                .map_err(|_| "hc 写入线程已关闭".to_string())?;
+                        }
+                        Ok(())
                     };
-                    s.by_id.insert(
+                    let state_ref = &mut *s;
+                    let registered = state_ref.attachments.register_with_credit(
                         id.clone(),
                         Attachment {
                             terminal: terminal.clone(),
@@ -1411,7 +1862,13 @@ pub async fn local_term_attach(
                             automatic_input: pre.automatic_input,
                             sink: sink_for_live.clone(),
                         },
-                    );
+                        &mut state_ref.early,
+                        write_credit,
+                    )?;
+                    let drained = registered.early_frames;
+                    if let Some(old_ch) = registered.replaced_channel {
+                        let _ = s.write_frame(old_ch, KIND_CLOSE, &[]);
+                    }
                     if let Some(ref d) = sanitized_display {
                         if let Ok(bytes) = serde_json::to_vec(d) {
                             let _ = s.write_frame(pre.channel, KIND_FACTS, &bytes);
@@ -1481,8 +1938,22 @@ pub async fn local_term_attach(
                     .lock()
                     .map_err(|_| "hc state lock poisoned".to_string())?;
                 let automatic_input = s.supports_automatic_input && att_auto_input;
-                s.by_channel.insert(channel, id.clone());
-                s.by_id.insert(
+                let writer = s.writer.clone();
+                let alive = s.alive;
+                let write_credit = |ch: u32| -> Result<(), String> {
+                    if !alive {
+                        return Err("hc connect 已退出".into());
+                    }
+                    writer
+                        .send(encode_frame(
+                            ch,
+                            KIND_CREDIT,
+                            &INITIAL_CREDIT_BYTES.to_le_bytes(),
+                        ))
+                        .map_err(|_| "hc 写入线程已关闭".to_string())
+                };
+                let state_ref = &mut *s;
+                let registered = state_ref.attachments.register_with_credit(
                     id.clone(),
                     Attachment {
                         terminal: terminal.clone(),
@@ -1491,50 +1962,46 @@ pub async fn local_term_attach(
                         automatic_input,
                         sink: sink_for_live,
                     },
-                );
-                let drained = s
-                    .early
-                    .remove(&channel)
-                    .map(|b| b.frames)
-                    .unwrap_or_default();
-                s.write_frame(channel, KIND_CREDIT, &INITIAL_CREDIT_BYTES.to_le_bytes())?;
+                    &mut state_ref.early,
+                    write_credit,
+                )?;
+                let drained = registered.early_frames;
+                if let Some(old_ch) = registered.replaced_channel {
+                    let _ = s.write_frame(old_ch, KIND_CLOSE, &[]);
+                }
                 let _ = s.write_frame(channel, KIND_FOCUS, &[initial_focus]);
                 drained
             };
             (channel, ret_cols, ret_rows, early_frames)
         };
 
-        let mut closed = false;
-        for (kind, payload) in early_frames {
-            match kind {
-                KIND_DATA if !payload.is_empty() => {
-                    if let Some(ref ch) = sink_for_early {
-                        let _ = ch.send(InvokeResponseBody::Raw(payload));
-                    } else {
-                        let _ = client.app.emit(
-                            "local-term://data",
-                            DataEvent {
-                                id: id.clone(),
-                                data: base64_encode(&payload),
-                            },
-                        );
-                    }
-                }
-                KIND_CLOSE => {
-                    closed = true;
-                }
-                _ => {}
+        let (coalesced_chunks, closed) =
+            coalesce_early_frames(early_frames, PTY_COALESCE_CAP_BYTES);
+        for payload in coalesced_chunks {
+            if let Some(ref ch) = sink_for_early {
+                let _ = ch.send(InvokeResponseBody::Raw(payload));
+            } else {
+                let _ = client.app.emit(
+                    "local-term://data",
+                    DataEvent {
+                        id: id.clone(),
+                        data: base64_encode(&payload),
+                    },
+                );
             }
         }
         if closed {
-            if let Ok(mut s) = client.state.lock() {
-                s.by_channel.remove(&channel);
-                s.by_id.remove(&id);
+            let removed = client
+                .state
+                .lock()
+                .ok()
+                .is_some_and(|mut s| s.attachments.remove_if_channel(&id, channel).is_some());
+            if removed {
+                if let Some(ref ch) = sink_for_early {
+                    let _ = ch.send(InvokeResponseBody::Raw(Vec::new()));
+                }
+                let _ = client.app.emit("local-term://close", CloseEvent { id });
             }
-            if let Some(ref ch) = sink_for_early {
-                let _ = ch.send(InvokeResponseBody::Raw(Vec::new()));
-            }
-            let _ = client.app.emit("local-term://close", CloseEvent { id });
         }
 
         Ok(LocalAttachResult {
@@ -1566,6 +2033,7 @@ pub async fn local_term_input(id: String, data: String) -> Result<(), String> {
         .lock()
         .map_err(|_| "hc state lock poisoned".to_string())?;
     let ch = s
+        .attachments
         .by_id
         .get(&id)
         .map(|a| a.channel)
@@ -1596,7 +2064,7 @@ pub async fn local_term_resize(
         .state
         .lock()
         .map_err(|_| "hc state lock poisoned".to_string())?;
-    let Some(ch) = s.by_id.get(&id).map(|a| a.channel) else {
+    let Some(ch) = s.attachments.by_id.get(&id).map(|a| a.channel) else {
         return Ok(());
     };
     if let Some(d) = sanitized_display {
@@ -1623,7 +2091,7 @@ pub async fn local_term_focus(id: String, focused: bool) -> Result<(), String> {
         .state
         .lock()
         .map_err(|_| "hc state lock poisoned".to_string())?;
-    let Some(ch) = s.by_id.get(&id).map(|a| a.channel) else {
+    let Some(ch) = s.attachments.by_id.get(&id).map(|a| a.channel) else {
         return Ok(());
     };
     s.write_frame(ch, KIND_FOCUS, &[u8::from(focused)])
@@ -1648,6 +2116,7 @@ pub async fn local_term_auto_input(id: String, data: String) -> Result<(), Strin
         .lock()
         .map_err(|_| "hc state lock poisoned".to_string())?;
     let att = s
+        .attachments
         .by_id
         .get(&id)
         .ok_or_else(|| "本地终端通道已关闭".to_string())?;
@@ -1747,7 +2216,7 @@ pub async fn local_term_keys(terminal: String, keys: Vec<String>) -> Result<(), 
         .and_then(|g| g.as_ref().cloned());
     if let Some(client) = client_opt {
         if let Ok(s) = client.state.lock() {
-            if let Some(att) = s.by_id.values().find(|a| a.terminal == target) {
+            if let Some(att) = s.attachments.by_id.values().find(|a| a.terminal == target) {
                 if s.write_frame(att.channel, KIND_DATA, &raw_bytes).is_ok() {
                     return Ok(());
                 }
@@ -1901,8 +2370,7 @@ pub async fn local_term_detach(id: String) -> Result<(), String> {
         };
         let Some(client) = client else { return };
         if let Ok(mut s) = client.state.lock() {
-            if let Some(att) = s.by_id.remove(&id) {
-                s.by_channel.remove(&att.channel);
+            if let Some(att) = s.attachments.detach_by_id(&id) {
                 let _ = s.write_frame(att.channel, KIND_CLOSE, &[]);
             }
         };
@@ -1912,6 +2380,7 @@ pub async fn local_term_detach(id: String) -> Result<(), String> {
 }
 
 pub fn shutdown() {
+    SHUTDOWN_EPOCH.fetch_add(1, Ordering::AcqRel);
     let client = global_client()
         .lock()
         .ok()
@@ -1937,10 +2406,7 @@ pub fn shutdown() {
                 json!({ "terminal": entry.terminal }),
             );
         }
-        if let Ok(mut s) = client.state.lock() {
-            s.alive = false;
-            let _ = s.child.kill();
-        }
+        teardown_client_state(&client.state);
     }
 }
 
@@ -2221,33 +2687,145 @@ fn has_blocked_component(path: &Path) -> bool {
     })
 }
 
-fn is_temp_path(path: &Path) -> bool {
-    if has_blocked_component(path) {
-        return false;
-    }
-    let env_tmp = std::env::temp_dir();
-    let env_tmp_canon = std::fs::canonicalize(&env_tmp).ok();
-    let mut roots: Vec<PathBuf> = vec![env_tmp];
-    if let Some(c) = env_tmp_canon {
-        roots.push(c);
-    }
+fn canonical_temp_roots() -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = vec![std::env::temp_dir()];
     #[cfg(unix)]
     {
-        roots.push(PathBuf::from("/tmp"));
-        roots.push(PathBuf::from("/private/tmp"));
-        roots.push(PathBuf::from("/var/folders"));
-        roots.push(PathBuf::from("/private/var/folders"));
+        candidates.push(PathBuf::from("/tmp"));
+        candidates.push(PathBuf::from("/private/tmp"));
+        candidates.push(PathBuf::from("/var/folders"));
+        candidates.push(PathBuf::from("/private/var/folders"));
     }
-    if roots.iter().any(|r| path.starts_with(r)) {
-        return true;
-    }
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        if has_blocked_component(&canon) {
-            return false;
+    let mut roots: Vec<PathBuf> = Vec::with_capacity(candidates.len());
+    for cand in candidates {
+        let resolved = std::fs::canonicalize(&cand).unwrap_or(cand);
+        if !roots.iter().any(|r| r == &resolved) {
+            roots.push(resolved);
         }
-        return roots.iter().any(|r| canon.starts_with(r));
     }
-    false
+    roots
+}
+
+fn is_inside_or_equal_any_root(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|r| path.starts_with(r))
+}
+
+fn is_strictly_inside_any_root(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|r| path != r && path.starts_with(r))
+}
+
+fn has_kitty_temp_marker(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.contains("tty-graphics-protocol"))
+}
+
+pub fn is_temp_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    if path.as_os_str().to_string_lossy().contains('\0') {
+        return false;
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    if path.file_name().is_none() || has_blocked_component(path) {
+        return false;
+    }
+
+    let roots = canonical_temp_roots();
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return false;
+            }
+            let Some(parent) = path.parent() else {
+                return false;
+            };
+            let Ok(canon_parent) = std::fs::canonicalize(parent) else {
+                return false;
+            };
+            if has_blocked_component(&canon_parent)
+                || !is_inside_or_equal_any_root(&canon_parent, &roots)
+            {
+                return false;
+            }
+            let Ok(canon) = std::fs::canonicalize(path) else {
+                return false;
+            };
+            !has_blocked_component(&canon) && is_strictly_inside_any_root(&canon, &roots)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Walk up to the deepest existing ancestor to ensure no symlinked parent
+            // redirects outside the allowed canonical temp roots.
+            let mut cursor = path.parent();
+            while let Some(ancestor) = cursor {
+                match std::fs::canonicalize(ancestor) {
+                    Ok(canon_ancestor) => {
+                        return !has_blocked_component(&canon_ancestor)
+                            && is_inside_or_equal_any_root(&canon_ancestor, &roots);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        cursor = ancestor.parent();
+                    }
+                    Err(_) => return false,
+                }
+            }
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+enum TempUnlinkTarget {
+    Remove(PathBuf),
+    AlreadyGone,
+    Rejected,
+}
+
+fn resolve_kitty_temp_unlink_target(raw_path: &Path) -> TempUnlinkTarget {
+    if !is_temp_path(raw_path) || !has_kitty_temp_marker(raw_path) {
+        return TempUnlinkTarget::Rejected;
+    }
+    let (Some(parent), Some(file_name)) = (raw_path.parent(), raw_path.file_name()) else {
+        return TempUnlinkTarget::Rejected;
+    };
+    let roots = canonical_temp_roots();
+    let canon_parent = match std::fs::canonicalize(parent) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return TempUnlinkTarget::AlreadyGone;
+        }
+        Err(_) => return TempUnlinkTarget::Rejected,
+    };
+    if has_blocked_component(&canon_parent)
+        || !is_inside_or_equal_any_root(&canon_parent, &roots)
+    {
+        return TempUnlinkTarget::Rejected;
+    }
+    let target = canon_parent.join(file_name);
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+            let Ok(canon_target) = std::fs::canonicalize(&target) else {
+                return TempUnlinkTarget::Rejected;
+            };
+            if canon_target == target
+                && !has_blocked_component(&canon_target)
+                && is_strictly_inside_any_root(&canon_target, &roots)
+            {
+                TempUnlinkTarget::Remove(target)
+            } else {
+                TempUnlinkTarget::Rejected
+            }
+        }
+        Ok(_) => TempUnlinkTarget::Rejected,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => TempUnlinkTarget::AlreadyGone,
+        Err(_) => TempUnlinkTarget::Rejected,
+    }
 }
 
 #[derive(Debug, Default)]
@@ -2681,13 +3259,13 @@ fn try_ingest_kitty_image(
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let bytes = std::fs::read(&canon).ok()?;
-            if med == "t" && is_temp_path(&raw_path) && is_temp_path(&canon) {
-                if let Ok(meta) = std::fs::symlink_metadata(&raw_path) {
-                    if !meta.file_type().is_symlink() && meta.is_file() {
-                        unlink_after = Some(raw_path);
+            if med == "t" {
+                if let TempUnlinkTarget::Remove(safe_target) =
+                    resolve_kitty_temp_unlink_target(&raw_path)
+                {
+                    if safe_target == canon {
+                        unlink_after = Some(safe_target);
                     }
-                } else {
-                    unlink_after = Some(canon);
                 }
             }
             slice_payload_range(bytes, data_offset, data_size)?
@@ -2763,15 +3341,355 @@ fn try_ingest_kitty_image(
     ))
 }
 
+#[inline(always)]
+fn word_has_apc_trigger(word: u64) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const ESC_MASK: u64 = 0x1b1b_1b1b_1b1b_1b1b;
+    const C1_MASK: u64 = 0x9f9f_9f9f_9f9f_9f9f;
+    const C2_MASK: u64 = 0xc2c2_c2c2_c2c2_c2c2;
+
+    let e = word ^ ESC_MASK;
+    let c1 = word ^ C1_MASK;
+    let c2 = word ^ C2_MASK;
+    (((e.wrapping_sub(LO) & !e) | (c1.wrapping_sub(LO) & !c1) | (c2.wrapping_sub(LO) & !c2)) & HI)
+        != 0
+}
+
+#[inline(always)]
+fn word_has_apc_term(word: u64) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const BEL_MASK: u64 = 0x0707_0707_0707_0707;
+    const ESC_MASK: u64 = 0x1b1b_1b1b_1b1b_1b1b;
+    const ST_MASK: u64 = 0x9c9c_9c9c_9c9c_9c9c;
+
+    let b0 = word ^ BEL_MASK;
+    let b1 = word ^ ESC_MASK;
+    let b2 = word ^ ST_MASK;
+    (((b0.wrapping_sub(LO) & !b0) | (b1.wrapping_sub(LO) & !b1) | (b2.wrapping_sub(LO) & !b2)) & HI)
+        != 0
+}
+
+/// SWAR word-at-a-time scan for APC terminator bytes (`0x07`, `0x1b`, `0x9c`).
+#[inline]
+fn find_apc_term_byte(slice: &[u8]) -> Option<usize> {
+    let len = slice.len();
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let word = u64::from_ne_bytes([
+            slice[i],
+            slice[i + 1],
+            slice[i + 2],
+            slice[i + 3],
+            slice[i + 4],
+            slice[i + 5],
+            slice[i + 6],
+            slice[i + 7],
+        ]);
+        if word_has_apc_term(word) {
+            break;
+        }
+        i += 8;
+    }
+    while i < len {
+        let b = slice[i];
+        if b == 0x07 || b == 0x1b || b == 0x9c {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+enum GroundStop {
+    CleanAll,
+    TrailingPrefix {
+        emit_end: usize,
+        prefix_len: usize,
+    },
+    ApcStart {
+        emit_end: usize,
+        apc_prefix: &'static [u8],
+        body_start: usize,
+    },
+}
+
+/// Scans ground-state PTY bytes read-only, fast-skipping non-APC ANSI CSI/OSC/SGR escapes
+/// and valid UTF-8 continuation bytes so normal TUI output avoids per-escape slice splitting.
+fn scan_ground_slice(bytes: &[u8], start: usize, prior_emitted: &[u8]) -> GroundStop {
+    let len = bytes.len();
+    let mut scan = start;
+    while scan < len {
+        let mut b = bytes[scan];
+        if b != 0x1b && b != 0x9f && b != 0xc2 {
+            scan += 1;
+            while scan + 8 <= len {
+                let word = u64::from_ne_bytes([
+                    bytes[scan],
+                    bytes[scan + 1],
+                    bytes[scan + 2],
+                    bytes[scan + 3],
+                    bytes[scan + 4],
+                    bytes[scan + 5],
+                    bytes[scan + 6],
+                    bytes[scan + 7],
+                ]);
+                if word_has_apc_trigger(word) {
+                    break;
+                }
+                scan += 8;
+            }
+            while scan < len {
+                b = bytes[scan];
+                if b == 0x1b || b == 0x9f || b == 0xc2 {
+                    break;
+                }
+                scan += 1;
+            }
+            if scan >= len {
+                return GroundStop::CleanAll;
+            }
+        }
+        let pos = scan;
+        if b == 0x1b {
+            if pos + 1 == len {
+                return GroundStop::TrailingPrefix {
+                    emit_end: pos,
+                    prefix_len: 1,
+                };
+            }
+            let next = bytes[pos + 1];
+            if next == b'[' {
+                // Fast-skip CSI/SGR sequences (`\x1b[38;2;...m`) whose parameter and final
+                // bytes are strictly ASCII `0x20..=0x7e` and can never be `0x1b`/`0x9f`/`0xc2`.
+                let mut k = pos + 2;
+                while k < len && bytes[k] >= 0x20 && bytes[k] <= 0x3f {
+                    k += 1;
+                }
+                if k < len && bytes[k] >= 0x40 && bytes[k] <= 0x7e {
+                    k += 1;
+                }
+                scan = k;
+            } else if next == b'_' {
+                if pos + 2 == len {
+                    return GroundStop::TrailingPrefix {
+                        emit_end: pos,
+                        prefix_len: 2,
+                    };
+                }
+                if bytes[pos + 2] == b'G' {
+                    return GroundStop::ApcStart {
+                        emit_end: pos,
+                        apc_prefix: b"\x1b_G",
+                        body_start: pos + 3,
+                    };
+                }
+                scan = pos + 2;
+            } else if (0x20..=0x7e).contains(&next) {
+                // Non-APC ESC introducers (`\x1b]`, `\x1b(`, `\x1b=`, etc.): `next` is printable ASCII.
+                scan = pos + 2;
+            } else {
+                // Keep `bytes[pos + 1]` visible to the scanner (e.g. `\x1b\x1b_G`, `\x1b\x9fG`).
+                scan = pos + 1;
+            }
+        } else if b == 0xc2 {
+            if pos + 1 == len {
+                return GroundStop::TrailingPrefix {
+                    emit_end: pos,
+                    prefix_len: 1,
+                };
+            }
+            let next = bytes[pos + 1];
+            if next == 0x9f {
+                if pos + 2 == len {
+                    return GroundStop::TrailingPrefix {
+                        emit_end: pos,
+                        prefix_len: 2,
+                    };
+                }
+                if bytes[pos + 2] == b'G' {
+                    return GroundStop::ApcStart {
+                        emit_end: pos,
+                        apc_prefix: b"\xc2\x9fG",
+                        body_start: pos + 3,
+                    };
+                }
+                scan = pos + 2;
+            } else if (0x80..=0xbf).contains(&next) {
+                scan = pos + 2;
+            } else {
+                scan = pos + 1;
+            }
+        } else {
+            // b == 0x9f
+            let is_utf8_cont = if pos >= start + 3 {
+                let p1 = bytes[pos - 1];
+                (0xc3..=0xf4).contains(&p1)
+                    || ((0x80..=0xbf).contains(&p1) && {
+                        let p2 = bytes[pos - 2];
+                        (0xe0..=0xf4).contains(&p2)
+                            || ((0x80..=0xbf).contains(&p2)
+                                && (0xf0..=0xf4).contains(&bytes[pos - 3]))
+                    })
+            } else {
+                is_utf8_continuation_before(bytes, start, pos, prior_emitted)
+            };
+            if is_utf8_cont {
+                scan = pos + 1;
+                continue;
+            }
+            if pos + 1 == len {
+                return GroundStop::TrailingPrefix {
+                    emit_end: pos,
+                    prefix_len: 1,
+                };
+            }
+            if bytes[pos + 1] == b'G' {
+                return GroundStop::ApcStart {
+                    emit_end: pos,
+                    apc_prefix: b"\x9fG",
+                    body_start: pos + 2,
+                };
+            }
+            scan = pos + 1;
+        }
+    }
+    GroundStop::CleanAll
+}
+
 impl ChannelApcStream {
+    /// Zero-copy fast-path entry point for owned PTY frame buffers: moves `bytes` straight
+    /// through without allocating or copying whenever no Kitty APC is present.
+    pub fn push_owned(&mut self, mut bytes: Vec<u8>) -> ApcProcessResult {
+        if bytes.is_empty() {
+            return ApcProcessResult::default();
+        }
+        if !self.in_apc && self.pending_prefix.is_empty() {
+            let mut i = 0usize;
+            while i < bytes.len() && self.utf8_rem > 0 && (0x80..=0xbf).contains(&bytes[i]) {
+                i += 1;
+                self.utf8_rem -= 1;
+            }
+            if i < bytes.len() && self.utf8_rem > 0 {
+                self.utf8_rem = 0;
+            }
+            if i >= bytes.len() {
+                return ApcProcessResult {
+                    out_bytes: bytes,
+                    auto_replies: Vec::new(),
+                };
+            }
+            match scan_ground_slice(&bytes, i, &[]) {
+                GroundStop::CleanAll => {
+                    self.utf8_rem = trailing_utf8_remaining(&bytes[i..]);
+                    return ApcProcessResult {
+                        out_bytes: bytes,
+                        auto_replies: Vec::new(),
+                    };
+                }
+                GroundStop::TrailingPrefix {
+                    emit_end,
+                    prefix_len,
+                } => {
+                    self.pending_prefix
+                        .extend_from_slice(&bytes[emit_end..emit_end + prefix_len]);
+                    bytes.truncate(emit_end);
+                    self.utf8_rem = 0;
+                    return ApcProcessResult {
+                        out_bytes: bytes,
+                        auto_replies: Vec::new(),
+                    };
+                }
+                GroundStop::ApcStart {
+                    emit_end,
+                    apc_prefix,
+                    body_start,
+                } => {
+                    let mut res = ApcProcessResult {
+                        out_bytes: Vec::with_capacity(emit_end + 64),
+                        auto_replies: Vec::new(),
+                    };
+                    res.out_bytes.extend_from_slice(&bytes[..emit_end]);
+                    self.in_apc = true;
+                    self.apc_prefix.clear();
+                    self.apc_prefix.extend_from_slice(apc_prefix);
+                    self.apc_buf.clear();
+                    self.apc_passthrough = false;
+                    self.utf8_rem = 0;
+                    self.push_from(&bytes, body_start, &mut res);
+                    return res;
+                }
+            }
+        }
+        self.push(&bytes)
+    }
+
     pub fn push(&mut self, bytes: &[u8]) -> ApcProcessResult {
+        if bytes.is_empty() {
+            return ApcProcessResult::default();
+        }
+        if !self.in_apc && self.pending_prefix.is_empty() {
+            let mut i = 0usize;
+            while i < bytes.len() && self.utf8_rem > 0 && (0x80..=0xbf).contains(&bytes[i]) {
+                i += 1;
+                self.utf8_rem -= 1;
+            }
+            if i < bytes.len() && self.utf8_rem > 0 {
+                self.utf8_rem = 0;
+            }
+            if i >= bytes.len() {
+                return ApcProcessResult {
+                    out_bytes: bytes.to_vec(),
+                    auto_replies: Vec::new(),
+                };
+            }
+            match scan_ground_slice(bytes, i, &[]) {
+                GroundStop::CleanAll => {
+                    self.utf8_rem = trailing_utf8_remaining(&bytes[i..]);
+                    return ApcProcessResult {
+                        out_bytes: bytes.to_vec(),
+                        auto_replies: Vec::new(),
+                    };
+                }
+                GroundStop::TrailingPrefix {
+                    emit_end,
+                    prefix_len,
+                } => {
+                    self.pending_prefix
+                        .extend_from_slice(&bytes[emit_end..emit_end + prefix_len]);
+                    self.utf8_rem = 0;
+                    return ApcProcessResult {
+                        out_bytes: bytes[..emit_end].to_vec(),
+                        auto_replies: Vec::new(),
+                    };
+                }
+                GroundStop::ApcStart {
+                    emit_end,
+                    apc_prefix,
+                    body_start,
+                } => {
+                    let mut res = ApcProcessResult {
+                        out_bytes: Vec::with_capacity(emit_end + 64),
+                        auto_replies: Vec::new(),
+                    };
+                    res.out_bytes.extend_from_slice(&bytes[..emit_end]);
+                    self.in_apc = true;
+                    self.apc_prefix.clear();
+                    self.apc_prefix.extend_from_slice(apc_prefix);
+                    self.apc_buf.clear();
+                    self.apc_passthrough = false;
+                    self.utf8_rem = 0;
+                    self.push_from(bytes, body_start, &mut res);
+                    return res;
+                }
+            }
+        }
+
         let mut res = ApcProcessResult {
             out_bytes: Vec::with_capacity(bytes.len()),
             auto_replies: Vec::new(),
         };
-        if bytes.is_empty() {
-            return res;
-        }
 
         let mut i = 0usize;
         if !self.in_apc && !self.pending_prefix.is_empty() {
@@ -2816,6 +3734,11 @@ impl ChannelApcStream {
             }
         }
 
+        self.push_from(bytes, i, &mut res);
+        res
+    }
+
+    fn push_from(&mut self, bytes: &[u8], mut i: usize, res: &mut ApcProcessResult) {
         while i < bytes.len() {
             if self.in_apc {
                 if self.apc_passthrough {
@@ -2839,7 +3762,7 @@ impl ChannelApcStream {
                         res.out_bytes.extend_from_slice(&self.apc_buf);
                         self.apc_buf.clear();
                     }
-                    if let Some(rel) = bytes[i..].iter().position(|&b| b == 0x07 || b == 0x1b || b == 0x9c) {
+                    if let Some(rel) = find_apc_term_byte(&bytes[i..]) {
                         let pos = i + rel;
                         let b = bytes[pos];
                         if b == 0x07 || b == 0x9c {
@@ -2877,7 +3800,7 @@ impl ChannelApcStream {
                     let content = std::mem::take(&mut self.apc_buf);
                     let prefix = std::mem::take(&mut self.apc_prefix);
                     self.in_apc = false;
-                    self.finish_apc(&prefix, &content, b"\x1b\\", &mut res);
+                    self.finish_apc(&prefix, &content, b"\x1b\\", res);
                     i += 1;
                     continue;
                 }
@@ -2886,12 +3809,12 @@ impl ChannelApcStream {
                     let content = std::mem::take(&mut self.apc_buf);
                     let prefix = std::mem::take(&mut self.apc_prefix);
                     self.in_apc = false;
-                    self.finish_apc(&prefix, &content, &[0xc2, 0x9c], &mut res);
+                    self.finish_apc(&prefix, &content, &[0xc2, 0x9c], res);
                     i += 1;
                     continue;
                 }
 
-                if let Some(rel) = bytes[i..].iter().position(|&b| b == 0x07 || b == 0x1b || b == 0x9c) {
+                if let Some(rel) = find_apc_term_byte(&bytes[i..]) {
                     let pos = i + rel;
                     let b = bytes[pos];
                     if b == 0x07 {
@@ -2899,7 +3822,7 @@ impl ChannelApcStream {
                         let content = std::mem::take(&mut self.apc_buf);
                         let prefix = std::mem::take(&mut self.apc_prefix);
                         self.in_apc = false;
-                        self.finish_apc(&prefix, &content, b"\x07", &mut res);
+                        self.finish_apc(&prefix, &content, b"\x07", res);
                         i = pos + 1;
                     } else if b == 0x9c {
                         self.apc_buf.extend_from_slice(&bytes[i..pos]);
@@ -2912,14 +3835,14 @@ impl ChannelApcStream {
                         let content = std::mem::take(&mut self.apc_buf);
                         let prefix = std::mem::take(&mut self.apc_prefix);
                         self.in_apc = false;
-                        self.finish_apc(&prefix, &content, suffix, &mut res);
+                        self.finish_apc(&prefix, &content, suffix, res);
                         i = pos + 1;
                     } else if pos + 1 < bytes.len() && bytes[pos + 1] == b'\\' {
                         self.apc_buf.extend_from_slice(&bytes[i..pos]);
                         let content = std::mem::take(&mut self.apc_buf);
                         let prefix = std::mem::take(&mut self.apc_prefix);
                         self.in_apc = false;
-                        self.finish_apc(&prefix, &content, b"\x1b\\", &mut res);
+                        self.finish_apc(&prefix, &content, b"\x1b\\", res);
                         i = pos + 2;
                     } else {
                         self.apc_buf.extend_from_slice(&bytes[i..=pos]);
@@ -2931,7 +3854,7 @@ impl ChannelApcStream {
                 }
 
                 if self.in_apc && self.apc_buf.len() > MAX_SINGLE_APC_BYTES {
-                    self.flush_active_chunked(&mut res);
+                    self.flush_active_chunked(res);
                     res.out_bytes.extend_from_slice(&self.apc_prefix);
                     res.out_bytes.extend_from_slice(&self.apc_buf);
                     self.apc_prefix.clear();
@@ -2941,7 +3864,7 @@ impl ChannelApcStream {
                 continue;
             }
 
-            // Ground state: pass non-APC VT bytes straight through with zero buffering lag.
+            // Ground state: pass non-APC VT bytes straight through in single bulk spans.
             while i < bytes.len() && self.utf8_rem > 0 && (0x80..=0xbf).contains(&bytes[i]) {
                 res.out_bytes.push(bytes[i]);
                 i += 1;
@@ -2954,106 +3877,38 @@ impl ChannelApcStream {
                 break;
             }
 
-            let Some(rel) = bytes[i..]
-                .iter()
-                .position(|&b| b == 0x1b || b == 0x9f || b == 0xc2)
-            else {
-                res.out_bytes.extend_from_slice(&bytes[i..]);
-                self.utf8_rem = trailing_utf8_remaining(&bytes[i..]);
-                break;
-            };
-            let pos = i + rel;
-            let b = bytes[pos];
-            if b == 0x1b {
-                if pos + 1 == bytes.len() {
-                    res.out_bytes.extend_from_slice(&bytes[i..pos]);
-                    self.pending_prefix.push(0x1b);
+            match scan_ground_slice(bytes, i, &res.out_bytes) {
+                GroundStop::CleanAll => {
+                    res.out_bytes.extend_from_slice(&bytes[i..]);
+                    self.utf8_rem = trailing_utf8_remaining(&bytes[i..]);
                     break;
                 }
-                if bytes[pos + 1] == b'_' {
-                    if pos + 2 == bytes.len() {
-                        res.out_bytes.extend_from_slice(&bytes[i..pos]);
-                        self.pending_prefix.extend_from_slice(b"\x1b_");
-                        break;
-                    }
-                    if bytes[pos + 2] == b'G' {
-                        res.out_bytes.extend_from_slice(&bytes[i..pos]);
-                        self.in_apc = true;
-                        self.apc_prefix.clear();
-                        self.apc_prefix.extend_from_slice(b"\x1b_G");
-                        self.apc_buf.clear();
-                        self.apc_passthrough = false;
-                        i = pos + 3;
-                        continue;
-                    }
-                    res.out_bytes.extend_from_slice(&bytes[i..=pos + 1]);
+                GroundStop::TrailingPrefix {
+                    emit_end,
+                    prefix_len,
+                } => {
+                    res.out_bytes.extend_from_slice(&bytes[i..emit_end]);
+                    self.pending_prefix
+                        .extend_from_slice(&bytes[emit_end..emit_end + prefix_len]);
                     self.utf8_rem = 0;
-                    i = pos + 2;
-                    continue;
-                }
-                res.out_bytes.extend_from_slice(&bytes[i..=pos]);
-                self.utf8_rem = 0;
-                i = pos + 1;
-            } else if b == 0xc2 {
-                if pos + 1 == bytes.len() {
-                    res.out_bytes.extend_from_slice(&bytes[i..pos]);
-                    self.pending_prefix.push(0xc2);
                     break;
                 }
-                if bytes[pos + 1] == 0x9f {
-                    if pos + 2 == bytes.len() {
-                        res.out_bytes.extend_from_slice(&bytes[i..pos]);
-                        self.pending_prefix.extend_from_slice(&[0xc2, 0x9f]);
-                        break;
-                    }
-                    if bytes[pos + 2] == b'G' {
-                        res.out_bytes.extend_from_slice(&bytes[i..pos]);
-                        self.in_apc = true;
-                        self.apc_prefix.clear();
-                        self.apc_prefix.extend_from_slice(b"\xc2\x9fG");
-                        self.apc_buf.clear();
-                        self.apc_passthrough = false;
-                        i = pos + 3;
-                        continue;
-                    }
-                    res.out_bytes.extend_from_slice(&bytes[i..=pos + 1]);
-                    self.utf8_rem = 0;
-                    i = pos + 2;
-                    continue;
-                }
-                res.out_bytes.extend_from_slice(&bytes[i..=pos + 1]);
-                self.utf8_rem = 0;
-                i = pos + 2;
-            } else {
-                // b == 0x9f
-                if is_utf8_continuation_before(bytes, i, pos, &res.out_bytes) {
-                    res.out_bytes.extend_from_slice(&bytes[i..=pos]);
-                    self.utf8_rem = trailing_utf8_remaining(&bytes[i..=pos]);
-                    i = pos + 1;
-                    continue;
-                }
-                if pos + 1 == bytes.len() {
-                    res.out_bytes.extend_from_slice(&bytes[i..pos]);
-                    self.pending_prefix.push(0x9f);
-                    break;
-                }
-                if bytes[pos + 1] == b'G' {
-                    res.out_bytes.extend_from_slice(&bytes[i..pos]);
+                GroundStop::ApcStart {
+                    emit_end,
+                    apc_prefix,
+                    body_start,
+                } => {
+                    res.out_bytes.extend_from_slice(&bytes[i..emit_end]);
                     self.in_apc = true;
                     self.apc_prefix.clear();
-                    self.apc_prefix.extend_from_slice(b"\x9fG");
+                    self.apc_prefix.extend_from_slice(apc_prefix);
                     self.apc_buf.clear();
                     self.apc_passthrough = false;
-                    i = pos + 2;
-                    continue;
+                    self.utf8_rem = 0;
+                    i = body_start;
                 }
-                res.out_bytes.extend_from_slice(&bytes[i..=pos]);
-                self.utf8_rem = 0;
-                i = pos + 1;
             }
         }
-
-        res
     }
 
     fn flush_active_chunked(&mut self, res: &mut ApcProcessResult) {
@@ -3195,25 +4050,20 @@ impl ChannelApcStream {
                         })
                         .filter(|s| !s.is_empty())
                         .is_some_and(|trimmed| {
-                            let raw_path = Path::new(&trimmed);
-                            if !is_temp_path(raw_path) {
-                                return false;
-                            }
-                            match std::fs::symlink_metadata(raw_path) {
-                                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
-                                    std::fs::remove_file(raw_path).is_ok()
+                            match resolve_kitty_temp_unlink_target(Path::new(&trimmed)) {
+                                TempUnlinkTarget::Remove(safe_target) => {
+                                    std::fs::remove_file(&safe_target).is_ok()
                                 }
-                                Ok(_) => false,
-                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-                                Err(_) => false,
+                                TempUnlinkTarget::AlreadyGone => true,
+                                TempUnlinkTarget::Rejected => false,
                             }
                         });
                     if unlinked && fmt_ok {
                         Some("OK")
-                    } else if !unlinked {
-                        None
-                    } else {
+                    } else if !fmt_ok {
                         Some("ENOTSUP:unsupported")
+                    } else {
+                        Some("ENOENT:unable to open file")
                     }
                 }
                 #[cfg(unix)]

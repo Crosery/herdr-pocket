@@ -285,26 +285,43 @@ function trailingUtf8Remaining(slice: Buffer): number {
     const b = slice[n - back]!;
     if ((b & 0x80) === 0) return 0;
     if ((b & 0xc0) === 0xc0) {
-      const need = (b & 0xe0) === 0xc0 ? 2 : (b & 0xf0) === 0xe0 ? 3 : (b & 0xf8) === 0xf0 ? 4 : 1;
+      if (b < 0xc2 || b > 0xf4) return 0;
+      const need = b < 0xe0 ? 2 : b < 0xf0 ? 3 : 4;
       return need > back ? need - back : 0;
     }
   }
   return 0;
 }
 
-function isUtf8ContinuationAt(chunk: Buffer, floor: number, pos: number, pendingOut: Buffer[]): boolean {
-  if (pos > floor) {
-    const prev = chunk[pos - 1]!;
-    return prev >= 0xc2 && prev <= 0xf4;
-  }
+function byteBefore(chunk: Buffer, floor: number, pos: number, pendingOut: Buffer[], dist: number): number | undefined {
+  let rem = dist;
+  const inChunk = pos - floor;
+  if (rem <= inChunk) return chunk[pos - rem];
+  rem -= inChunk;
   for (let idx = pendingOut.length - 1; idx >= 0; idx--) {
     const b = pendingOut[idx]!;
-    if (b.length > 0) {
-      const last = b[b.length - 1]!;
-      return last >= 0xc2 && last <= 0xf4;
-    }
+    if (rem <= b.length) return b[b.length - rem];
+    rem -= b.length;
   }
-  return false;
+  return undefined;
+}
+
+/**
+ * EB-02: Checks up to 3 bytes behind `pos` for a valid 2-, 3-, or 4-byte UTF-8 lead byte so
+ * multi-byte UTF-8 characters ending in `0x9F` (e.g. `生`/`统`/`真`/`原` + `G`, or 4-byte emoji + `G`)
+ * are NEVER misparsed as C1 APC `\x9fG`.
+ */
+function isUtf8ContinuationAt(chunk: Buffer, floor: number, pos: number, pendingOut: Buffer[]): boolean {
+  const b1 = byteBefore(chunk, floor, pos, pendingOut, 1);
+  if (b1 === undefined) return false;
+  if (b1 >= 0xc2 && b1 <= 0xf4) return true;
+  if (b1 < 0x80 || b1 > 0xbf) return false;
+  const b2 = byteBefore(chunk, floor, pos, pendingOut, 2);
+  if (b2 === undefined) return false;
+  if (b2 >= 0xe0 && b2 <= 0xf4) return true;
+  if (b2 < 0x80 || b2 > 0xbf) return false;
+  const b3 = byteBefore(chunk, floor, pos, pendingOut, 3);
+  return b3 !== undefined && b3 >= 0xf0 && b3 <= 0xf4;
 }
 
 function inlineFileToDirectApcs(upload: ActiveFileUpload): { out: Buffer; ok: boolean } {
@@ -434,6 +451,7 @@ export class KittyHostStream {
       bytes.indexOf(0x9f) < 0 &&
       bytes.indexOf(0xc2) < 0
     ) {
+      this.utf8Rem = trailingUtf8Remaining(bytes);
       return { outBytes: bytes, autoReplies: [] };
     }
 
@@ -633,17 +651,20 @@ export class KittyHostStream {
         if (pos + 1 === bytes.length) {
           if (pos > i) outParts.push(bytes.subarray(i, pos));
           this.pendingPrefix = Buffer.from([0x1b]);
+          this.utf8Rem = 0;
           break;
         }
         if (bytes[pos + 1] === 0x5f) {
           if (pos + 2 === bytes.length) {
             if (pos > i) outParts.push(bytes.subarray(i, pos));
             this.pendingPrefix = Buffer.from([0x1b, 0x5f]);
+            this.utf8Rem = 0;
             break;
           }
           if (bytes[pos + 2] === 0x47) {
             if (pos > i) outParts.push(bytes.subarray(i, pos));
             this.inApc = true;
+            this.utf8Rem = 0;
             this.apcPrefix = Buffer.from("\x1b_G", "latin1");
             this.apcChunks = [];
             this.apcLen = 0;
@@ -663,17 +684,20 @@ export class KittyHostStream {
         if (pos + 1 === bytes.length) {
           if (pos > i) outParts.push(bytes.subarray(i, pos));
           this.pendingPrefix = Buffer.from([0xc2]);
+          this.utf8Rem = 0;
           break;
         }
         if (bytes[pos + 1] === 0x9f) {
           if (pos + 2 === bytes.length) {
             if (pos > i) outParts.push(bytes.subarray(i, pos));
             this.pendingPrefix = Buffer.from([0xc2, 0x9f]);
+            this.utf8Rem = 0;
             break;
           }
           if (bytes[pos + 2] === 0x47) {
             if (pos > i) outParts.push(bytes.subarray(i, pos));
             this.inApc = true;
+            this.utf8Rem = 0;
             this.apcPrefix = Buffer.from([0xc2, 0x9f, 0x47]);
             this.apcChunks = [];
             this.apcLen = 0;
@@ -686,8 +710,9 @@ export class KittyHostStream {
           i = pos + 2;
           continue;
         }
-        outParts.push(bytes.subarray(i, pos + 2));
-        this.utf8Rem = 0;
+        const seg = bytes.subarray(i, pos + 2);
+        outParts.push(seg);
+        this.utf8Rem = trailingUtf8Remaining(seg);
         i = pos + 2;
       } else {
         // 0x9f
@@ -701,11 +726,13 @@ export class KittyHostStream {
         if (pos + 1 === bytes.length) {
           if (pos > i) outParts.push(bytes.subarray(i, pos));
           this.pendingPrefix = Buffer.from([0x9f]);
+          this.utf8Rem = 0;
           break;
         }
         if (bytes[pos + 1] === 0x47) {
           if (pos > i) outParts.push(bytes.subarray(i, pos));
           this.inApc = true;
+          this.utf8Rem = 0;
           this.apcPrefix = Buffer.from([0x9f, 0x47]);
           this.apcChunks = [];
           this.apcLen = 0;

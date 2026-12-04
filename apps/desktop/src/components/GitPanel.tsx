@@ -20,6 +20,7 @@ import {
 import type { Agent, GitFileChange, GitFileStatusCode, GitStatusResult, RpcResult } from "@herdr-pocket/protocol";
 import { rpcCall } from "../lib/relay";
 import { buildSplitDiffRows, parseUnifiedPatch } from "../lib/gitDiff";
+import { useImeKeyGuard } from "../lib/composerKeys";
 import { detectCodeLanguage, highlightSingleLine } from "../lib/syntaxHighlight";
 import { liveStore } from "../lib/store";
 import { openDiffTab, openFileTab, type DiffTab } from "../shell/shellStore";
@@ -70,6 +71,8 @@ export function GitPanel({
   spaceKey?: string | null;
 }) {
   const toast = useToast();
+  const branchIme = useImeKeyGuard();
+  const commitIme = useImeKeyGuard();
   const spacesMap = liveStore.use((s) => s.spaces);
   const effectiveCwd = initialCwd || agent?.cwd;
   const [selectedRepo, setSelectedRepo] = useState<string | undefined>(undefined);
@@ -306,7 +309,9 @@ export function GitPanel({
               placeholder="输入新分支名，如 feat/login"
               value={newBranchName}
               onChange={(e) => setNewBranchName(e.target.value)}
+              {...branchIme.compositionProps}
               onKeyDown={(e) => {
+                if (branchIme.isBlocked(e)) return;
                 if (e.key === "Enter") void handleCheckout(newBranchName, true);
                 else if (e.key === "Escape") setNewBranchOpen(false);
               }}
@@ -331,7 +336,9 @@ export function GitPanel({
               placeholder="输入提交信息（⌘/Ctrl + Enter 提交）"
               value={commitMsg}
               onChange={(e) => setCommitMsg(e.target.value)}
+              {...commitIme.compositionProps}
               onKeyDown={(e) => {
+                if (commitIme.isBlocked(e)) return;
                 if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                   e.preventDefault();
                   void handleCommit(staged.length === 0);

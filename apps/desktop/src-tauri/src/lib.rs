@@ -7,7 +7,7 @@ use std::time::Duration;
 use tauri::Manager;
 
 mod browser;
-mod browser_ai;
+pub mod browser_ai;
 mod cef_host;
 mod commands;
 mod config;
@@ -17,7 +17,7 @@ mod drag_paths;
 mod fonts;
 mod local_btw;
 mod local_models;
-mod local_term;
+pub mod local_term;
 mod logging;
 mod mainwin;
 mod net;
@@ -1001,7 +1001,7 @@ pub fn serve_pocket_local_for_method(
             .header("content-type", mime)
             .header("content-length", bytes.len().to_string())
             .header("cache-control", "public, max-age=3600, immutable")
-            .body((*bytes).clone())
+            .body(if is_head { Vec::new() } else { (*bytes).clone() })
             .unwrap();
     }
 

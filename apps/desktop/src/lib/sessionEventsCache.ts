@@ -25,17 +25,41 @@ export interface CachedSessionEntry {
 
 const cache = new Map<string, CachedSessionEntry>();
 const sessionEpochs = new Map<string, number>();
+const agentEpochs = new Map<string, number>();
 let globalEpoch = 0;
+let epochSeq = 0;
+let keyEvictedFloor = 0;
+let agentEvictedFloor = 0;
 
 function getKeyEpoch(key: string): number {
-  return sessionEpochs.get(key) ?? 0;
+  return sessionEpochs.get(key) ?? keyEvictedFloor;
 }
 
 function bumpKeyEpoch(key: string): void {
-  sessionEpochs.set(key, (sessionEpochs.get(key) ?? 0) + 1);
+  sessionEpochs.delete(key);
+  sessionEpochs.set(key, ++epochSeq);
   if (sessionEpochs.size > 256) {
-    const oldest = sessionEpochs.keys().next().value;
-    if (oldest !== undefined) sessionEpochs.delete(oldest);
+    const oldest = sessionEpochs.entries().next().value;
+    if (oldest !== undefined) {
+      sessionEpochs.delete(oldest[0]);
+      if (oldest[1] > keyEvictedFloor) keyEvictedFloor = oldest[1];
+    }
+  }
+}
+
+function getAgentEpoch(agentKey: string): number {
+  return agentEpochs.get(agentKey) ?? agentEvictedFloor;
+}
+
+function bumpAgentEpoch(agentKey: string): void {
+  agentEpochs.delete(agentKey);
+  agentEpochs.set(agentKey, ++epochSeq);
+  if (agentEpochs.size > 256) {
+    const oldest = agentEpochs.entries().next().value;
+    if (oldest !== undefined) {
+      agentEpochs.delete(oldest[0]);
+      if (oldest[1] > agentEvictedFloor) agentEvictedFloor = oldest[1];
+    }
   }
 }
 
@@ -112,6 +136,8 @@ export function invalidateCachedSession(agentKey: string, sessionKey?: string | 
     }
     return;
   }
+  // Always bump per-agent epoch even on cold cache so in-flight prefetches for `ak` are invalidated.
+  bumpAgentEpoch(ak);
   const prefix = `${ak}\u0000`;
   for (const k of [...cache.keys()]) {
     if (k.startsWith(prefix)) {
@@ -134,6 +160,9 @@ export function trimSessionEventsCacheForBackground(maxKeep = MAX_BACKGROUND_CAC
 export function clearSessionEventsCache(): void {
   cache.clear();
   sessionEpochs.clear();
+  agentEpochs.clear();
+  keyEvictedFloor = 0;
+  agentEvictedFloor = 0;
   globalEpoch += 1;
 }
 
@@ -205,7 +234,9 @@ export function createSessionPrefetcher(
     const pending = inflight.get(key);
     if (pending) return pending;
 
+    const ak = agentKey.trim();
     const startGlobalEpoch = globalEpoch;
+    const startAgentEpoch = getAgentEpoch(ak);
     const startKeyEpoch = getKeyEpoch(key);
 
     const task = new Promise<void>((resolve) => {
@@ -213,7 +244,11 @@ export function createSessionPrefetcher(
         active += 1;
         void fetcher(deviceId, agentKey, limit)
           .then((res) => {
-            if (globalEpoch !== startGlobalEpoch || getKeyEpoch(key) !== startKeyEpoch) {
+            if (
+              globalEpoch !== startGlobalEpoch ||
+              getAgentEpoch(ak) !== startAgentEpoch ||
+              getKeyEpoch(key) !== startKeyEpoch
+            ) {
               // Live stream updated, invalidated, or cleared this session while prefetch was in-flight: never clobber!
               return;
             }
@@ -224,7 +259,7 @@ export function createSessionPrefetcher(
                 : (sessionKey ?? "").trim();
             if (!resolvedSession) return;
             const resolvedKey = cacheKey(agentKey, resolvedSession);
-            if (resolvedKey && resolvedKey !== key && getKeyEpoch(resolvedKey) !== 0) {
+            if (resolvedKey && resolvedKey !== key && getKeyEpoch(resolvedKey) > startKeyEpoch) {
               return;
             }
             const olderCursor =

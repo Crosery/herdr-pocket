@@ -9,7 +9,7 @@ export class PocketHarmonyBridge {
   private static instance: PocketHarmonyBridge | null = null;
   private context: common.UIAbilityContext | null = null;
   private pref: preferences.Preferences | null = null;
-  private versionName: string = '0.2.85';
+  private versionName: string = '0.2.86';
   private topDip: number = 0;
   private bottomDip: number = 0;
   private pendingUrl: string = '';
@@ -53,6 +53,9 @@ export class PocketHarmonyBridge {
 
   setSafeAreaListener(listener: ((top: number, bottom: number) => void) | null): void {
     this.safeAreaListener = listener;
+    if (listener) {
+      listener(this.topDip, this.bottomDip);
+    }
   }
 
   setPendingOpenUrl(url: string): void {
@@ -74,6 +77,12 @@ export class PocketHarmonyBridge {
       this.pendingUrl = '';
       listener(url);
     }
+  }
+
+  consumePendingOpenUrl(): string {
+    const url: string = this.pendingUrl;
+    this.pendingUrl = '';
+    return url;
   }
 
   platform(): string {
@@ -179,17 +188,25 @@ export class PocketHarmonyBridge {
     this.context.startAbility(want).catch((_err: BusinessError) => {});
   }
 
-  async requestMicrophone(): Promise<boolean> {
-    if (!this.context) {
+  async requestPermissions(permissions: Array<Permissions>): Promise<boolean> {
+    if (!this.context || permissions.length === 0) {
       return false;
     }
     try {
       const atManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
-      const permissions: Array<Permissions> = ['ohos.permission.MICROPHONE'];
       const result = await atManager.requestPermissionsFromUser(this.context, permissions);
-      return result.authResults.length > 0 && result.authResults[0] === 0;
+      return result.authResults.length === permissions.length &&
+        result.authResults.every((code: number) => code === 0);
     } catch (_err) {
       return false;
     }
+  }
+
+  async requestMicrophone(): Promise<boolean> {
+    return this.requestPermissions(['ohos.permission.MICROPHONE']);
+  }
+
+  async requestCamera(): Promise<boolean> {
+    return this.requestPermissions(['ohos.permission.CAMERA']);
   }
 }

@@ -432,6 +432,7 @@ class SocketClient {
   private ws: WebSocket | null = null;
   private wsGen = 0;
   private notifyWs: WebSocket | null = null;
+  private notifyRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private pending = new Map<string, PendingRpc>();
   private subs = new Map<string, Sub>();
   private direct = new Map<string, DirectLink>();
@@ -608,12 +609,19 @@ class SocketClient {
         void tokenStillValid(this.server, this.token).then((ok) => {
           if (!ok && !this.closed) {
             setLink("unauthorized", "token no longer valid");
-            this.closed = true;
+            this.close();
           }
         });
       }
     }
-    if (!this.closed) setLink(code === 4001 ? "unauthorized" : "offline", reason);
+    if (!this.closed) {
+      if (code === 4001) {
+        setLink("unauthorized", reason);
+        this.close();
+      } else {
+        setLink("offline", reason);
+      }
+    }
     for (const s of subs) {
       if (!s.via) {
         s.needsFullResync = true;
@@ -741,20 +749,53 @@ class SocketClient {
     this.openNotify();
   }
 
+  private clearNotifyRetry(): void {
+    if (this.notifyRetryTimer) {
+      clearTimeout(this.notifyRetryTimer);
+      this.notifyRetryTimer = null;
+    }
+  }
+
+  private closeNotifySocket(): void {
+    this.clearNotifyRetry();
+    const old = this.notifyWs;
+    if (!old) return;
+    this.notifyWs = null;
+    old.onmessage = old.onclose = old.onerror = null;
+    try {
+      old.close(1000, "bye");
+    } catch {
+      // already closing
+    }
+  }
+
   private openNotify(): void {
-    if (this.closed || !settingsStore.get().notifications) return;
+    this.clearNotifyRetry();
+    if (this.closed || liveStore.get().link === "unauthorized" || !settingsStore.get().notifications) return;
+    if (this.notifyWs) {
+      const stale = this.notifyWs;
+      this.notifyWs = null;
+      stale.onmessage = stale.onclose = stale.onerror = null;
+      try {
+        stale.close(4000, "replaced");
+      } catch {
+        // already closing
+      }
+    }
     let ws: WebSocket;
     try {
       ws = new WebSocket(wsUrlFor(this.server, `/v1/notify?since=${Date.now()}`, this.token));
     } catch (err) {
       logger.warn("relay", `cannot open the notification socket: ${String(err)}`);
-      setTimeout(() => {
-        if (!this.notifyWs) this.openNotify();
+      this.notifyRetryTimer = setTimeout(() => {
+        this.notifyRetryTimer = null;
+        if (!this.closed && !this.notifyWs && liveStore.get().link !== "unauthorized") this.openNotify();
       }, 5000);
       return;
     }
     this.notifyWs = ws;
     ws.onmessage = (ev) => {
+      if (this.notifyWs !== ws || this.closed) return;
       if (typeof ev.data !== "string") return;
       try {
         const msg = JSON.parse(ev.data) as {
@@ -794,8 +835,12 @@ class SocketClient {
     ws.onclose = () => {
       if (this.notifyWs !== ws) return;
       this.notifyWs = null;
-      if (!this.closed && settingsStore.get().notifications) {
-        setTimeout(() => this.openNotify(), 5000);
+      if (!this.closed && liveStore.get().link !== "unauthorized" && settingsStore.get().notifications) {
+        this.clearNotifyRetry();
+        this.notifyRetryTimer = setTimeout(() => {
+          this.notifyRetryTimer = null;
+          this.openNotify();
+        }, 5000);
       }
     };
   }
@@ -1654,9 +1699,8 @@ class SocketClient {
   refreshNotify(): void {
     if (settingsStore.get().notifications) {
       if (!this.notifyWs) this.openNotify();
-    } else if (this.notifyWs) {
-      this.notifyWs.close();
-      this.notifyWs = null;
+    } else {
+      this.closeNotifySocket();
     }
   }
 
@@ -1693,9 +1737,8 @@ class SocketClient {
     }
     if (this.ws) this.ws.onopen = this.ws.onmessage = this.ws.onclose = this.ws.onerror = null;
     this.ws?.close(1000, "bye");
-    this.notifyWs?.close(1000, "bye");
     this.ws = null;
-    this.notifyWs = null;
+    this.closeNotifySocket();
     for (const p of this.pending.values()) {
       clearTimeout(p.timer);
       p.reject(new RelayError("offline", "已断开连接"));

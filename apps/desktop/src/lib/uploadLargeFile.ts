@@ -12,28 +12,68 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(bin);
 }
 
+export const DIRECT_PUT_TIMEOUT_MS = 120_000;
+const DIRECT_PUT_STALL_MS = 30_000;
+
+/** Formats an IPv4/IPv6/hostname for an HTTP URL without double-bracketing IPv6 addresses (`[::1]`). */
+export function formatDirectHttpHost(rawAddr: string): string {
+  const trimmed = rawAddr.trim();
+  const bare = trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+  return bare.includes(":") ? `[${bare}]` : bare;
+}
+
 function postRawDirectPut(
   url: string,
   file: File,
   onProgress?: (pct: number) => void,
 ): Promise<boolean> {
   if (typeof XMLHttpRequest === "undefined") {
-    return fetch(url, { method: "POST", body: file })
+    const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = ac ? setTimeout(() => ac.abort(), DIRECT_PUT_TIMEOUT_MS) : null;
+    return fetch(url, { method: "POST", body: file, ...(ac ? { signal: ac.signal } : {}) })
       .then((r) => r.ok)
-      .catch(() => false);
+      .catch(() => false)
+      .finally(() => {
+        if (timer) clearTimeout(timer);
+      });
   }
   return new Promise((resolve) => {
+    let settled = false;
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
     const xhr = new XMLHttpRequest();
+    const done = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (stallTimer) {
+        clearTimeout(stallTimer);
+        stallTimer = null;
+      }
+      resolve(ok);
+    };
+    const armStall = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        try {
+          xhr.abort();
+        } catch {
+          // ignore
+        }
+        done(false);
+      }, DIRECT_PUT_STALL_MS);
+    };
     xhr.open("POST", url, true);
-    xhr.timeout = 0;
+    xhr.timeout = DIRECT_PUT_TIMEOUT_MS;
     xhr.upload.onprogress = (ev) => {
+      armStall();
       if (ev.lengthComputable && ev.total > 0) {
         onProgress?.(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
       }
     };
-    xhr.onload = () => resolve(xhr.status >= 200 && xhr.status < 300);
-    xhr.onerror = () => resolve(false);
-    xhr.onabort = () => resolve(false);
+    xhr.onload = () => done(xhr.status >= 200 && xhr.status < 300);
+    xhr.onerror = () => done(false);
+    xhr.ontimeout = () => done(false);
+    xhr.onabort = () => done(false);
+    armStall();
     xhr.send(file);
   });
 }
@@ -93,9 +133,14 @@ export async function uploadRemoteFile(
         }
         if (!uploadedDirect) {
           const ep = getDirectEndpoint(deviceId);
-          const isLoopback = ep ? ep.addr === "127.0.0.1" || ep.addr === "localhost" || ep.addr === "::1" : false;
+          const bareAddr = ep
+            ? ep.addr.startsWith("[") && ep.addr.endsWith("]")
+              ? ep.addr.slice(1, -1)
+              : ep.addr
+            : "";
+          const isLoopback = bareAddr === "127.0.0.1" || bareAddr === "localhost" || bareAddr === "::1";
           if (ep && ep.port > 0 && (!isHttpsOrigin() || isLoopback)) {
-            const host = ep.addr.includes(":") ? `[${ep.addr}]` : ep.addr;
+            const host = formatDirectHttpHost(ep.addr);
             const url = `http://${host}:${ep.port}${DIRECT_PUT_PREFIX}/${encodeURIComponent(begin.directToken)}`;
             onProgress?.(0, true);
             uploadedDirect = await postRawDirectPut(url, file, (pct) => onProgress?.(pct, true));

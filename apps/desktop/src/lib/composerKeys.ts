@@ -30,6 +30,63 @@ export function createImeGate(): ComposerImeGate {
   return { composing: false, compositionEndedAt: 0 };
 }
 
+export interface ImeKeyEventLike {
+  key?: string;
+  isComposing?: boolean;
+  keyCode?: number;
+  nativeEvent?: { isComposing?: boolean; keyCode?: number };
+}
+
+/**
+ * Shared CJK IME composition guard across all inputs/popups/modals:
+ * blocks active composition (`isComposing`, `keyCode === 229`, `key === "Process"`, `gate.composing`)
+ * and the post-`compositionend` WKWebView guard window (`IME_GUARD_MS`).
+ */
+export function isImeComposingKeyEvent(
+  event: ImeKeyEventLike,
+  gate?: ComposerImeGate | null,
+  now = Date.now(),
+): boolean {
+  const native = event.nativeEvent;
+  const isComposing = Boolean(event.isComposing ?? native?.isComposing);
+  const keyCode = event.keyCode ?? native?.keyCode;
+  if (isComposing || keyCode === 229 || event.key === "Process") return true;
+  if (gate) {
+    if (gate.composing) return true;
+    if (gate.compositionEndedAt > 0 && now - gate.compositionEndedAt < IME_GUARD_MS) return true;
+  }
+  return false;
+}
+
+/** Lightweight React hook exposing composition handlers and an `isBlocked(e)` keydown guard for `<input>`/`<textarea>`. */
+export function useImeKeyGuard() {
+  const gateRef = useRef<ComposerImeGate>(createImeGate());
+  const onCompositionStart = useCallback(() => {
+    gateRef.current.composing = true;
+  }, []);
+  const onCompositionEnd = useCallback(() => {
+    gateRef.current.composing = false;
+    gateRef.current.compositionEndedAt = Date.now();
+  }, []);
+  const onBlur = useCallback(() => {
+    gateRef.current.composing = false;
+  }, []);
+  const isBlocked = useCallback((event: ImeKeyEventLike, now = Date.now()): boolean => {
+    return isImeComposingKeyEvent(event, gateRef.current, now);
+  }, []);
+  return {
+    gateRef,
+    isBlocked,
+    compositionProps: {
+      onCompositionStart,
+      onCompositionEnd,
+    },
+    onCompositionStart,
+    onCompositionEnd,
+    onBlur,
+  };
+}
+
 export interface ComposerEnterFacts {
   key: string;
   shiftKey: boolean;
@@ -205,6 +262,12 @@ export function useComposerInput(
    * races from resetting selection back to index 0.
    */
   const applyValue = useCallback((nextValue: string, caretPos?: number, focus = true) => {
+    if (gateRef.current.composing) {
+      gateRef.current.composing = false;
+      setIsComposing(false);
+      setHasComposingText(false);
+      onCompChangeRef.current?.(false);
+    }
     const el = textareaRef.current;
     const pos = typeof caretPos === "number" ? Math.max(0, Math.min(caretPos, nextValue.length)) : nextValue.length;
     pendingCaretRef.current = { value: nextValue, pos };
@@ -353,13 +416,20 @@ export function useComposerInput(
     }
   };
 
+  const isImeGuarded = useCallback(
+    (event: ImeKeyEventLike, now = Date.now()): boolean => isImeComposingKeyEvent(event, gateRef.current, now),
+    [],
+  );
+
   return {
     textareaRef,
     isComposing,
     hasText: Boolean(value.trim()) || (isComposing && hasComposingText),
+    isImeGuarded,
     readValue,
     clearValue,
     applyValue,
+    setValue: applyValue,
     cancelStaleComposition,
     syncSize,
     textareaProps: {

@@ -819,20 +819,47 @@ export function updateOmpRoleModel(
   return parseOmpConfigYmlRaw(next).modelRoles;
 }
 
-/** Reads `~/.omp/agent/config.yml` modelRoles + defaultThinkingLevel and `~/.omp/agent/agent.db` MRU selectors. */
-export async function readOmpLocalConfig(homeDir = homedir()): Promise<{
+interface OmpLocalConfigResult {
   models: AgentModelOption[];
   modelRoles: Record<string, string>;
   defaultModel?: string;
   defaultThinking?: string;
-}> {
+}
+
+const ompLocalConfigCache = new Map<string, { ymlKey: string; dbKey: string; value: OmpLocalConfigResult }>();
+
+function statFileCacheKey(p: string): string {
+  try {
+    const st = statSync(p);
+    return `${st.mtimeMs}:${st.size}:${st.ino}`;
+  } catch {
+    return "missing";
+  }
+}
+
+/** Reads `~/.omp/agent/config.yml` modelRoles + defaultThinkingLevel and `~/.omp/agent/agent.db` MRU selectors. */
+export async function readOmpLocalConfig(homeDir = homedir()): Promise<OmpLocalConfigResult> {
+  const ymlPath = join(homeDir, ".omp", "agent", "config.yml");
+  const dbPath = join(homeDir, ".omp", "agent", "agent.db");
+  const cacheKey = resolve(homeDir);
+  const ymlKey = statFileCacheKey(ymlPath);
+  const dbKey = statFileCacheKey(dbPath);
+  const hit = ompLocalConfigCache.get(cacheKey);
+  if (hit && hit.ymlKey === ymlKey && hit.dbKey === dbKey) {
+    return {
+      models: [...hit.value.models],
+      modelRoles: { ...hit.value.modelRoles },
+      defaultModel: hit.value.defaultModel,
+      defaultThinking: hit.value.defaultThinking,
+    };
+  }
+
   const models: AgentModelOption[] = [];
   let modelRoles: Record<string, string> = {};
   let defaultModel: string | undefined;
   let defaultThinking: string | undefined;
 
-  const ymlPath = join(homeDir, ".omp", "agent", "config.yml");
-  if (existsSync(ymlPath)) {
+  if (ymlKey !== "missing") {
     try {
       const parsed = parseOmpConfigYmlRaw(readFileSync(ymlPath, "utf8"));
       modelRoles = parsed.modelRoles;
@@ -844,8 +871,7 @@ export async function readOmpLocalConfig(homeDir = homedir()): Promise<{
     }
   }
 
-  const dbPath = join(homeDir, ".omp", "agent", "agent.db");
-  if (existsSync(dbPath)) {
+  if (dbKey !== "missing") {
     try {
       const mod = await import("node:sqlite").catch(() => null);
       if (mod?.DatabaseSync) {
@@ -868,7 +894,18 @@ export async function readOmpLocalConfig(homeDir = homedir()): Promise<{
     }
   }
 
-  return { models, modelRoles, defaultModel, defaultThinking };
+  const value: OmpLocalConfigResult = { models, modelRoles, defaultModel, defaultThinking };
+  if (ompLocalConfigCache.size >= 32 && !ompLocalConfigCache.has(cacheKey)) {
+    const oldest = ompLocalConfigCache.keys().next().value;
+    if (oldest !== undefined) ompLocalConfigCache.delete(oldest);
+  }
+  ompLocalConfigCache.set(cacheKey, { ymlKey, dbKey, value });
+  return {
+    models: [...value.models],
+    modelRoles: { ...value.modelRoles },
+    defaultModel: value.defaultModel,
+    defaultThinking: value.defaultThinking,
+  };
 }
 
 /** Reads only non-secret model ID and default thinking-level strings from local harness settings files. */
@@ -1194,6 +1231,8 @@ export function clearModelsCacheForTest(): void {
   cliCatalogInflight.clear();
   cliCatalogFailUntil.clear();
   localConfiguredCache.clear();
+  ompLocalConfigCache.clear();
+  sessionJsonlPathCache.clear();
   brainDirCache = null;
   ompRefreshInflight = null;
 }
@@ -1231,45 +1270,91 @@ function parseModelSpeedMeta(raw: string): ParsedModelSpeedMeta {
   return { clean, baseLeaf, tier, providerBase, providerSegments };
 }
 
+interface CatalogIndex {
+  byExact: Map<string, AgentModelOption>;
+  bySuffix: Map<string, AgentModelOption>;
+  byProvLeafTier: Map<string, AgentModelOption>;
+  byLeafTier: Map<string, AgentModelOption>;
+  byProvLeaf: Map<string, AgentModelOption>;
+  byLeaf: Map<string, AgentModelOption>;
+}
+
+const catalogIndexCache = new WeakMap<readonly AgentModelOption[], { len: number; index: CatalogIndex }>();
+
+function getCatalogIndex(catalog: readonly AgentModelOption[]): CatalogIndex {
+  const cached = catalogIndexCache.get(catalog);
+  if (cached && cached.len === catalog.length) return cached.index;
+
+  const byExact = new Map<string, AgentModelOption>();
+  const bySuffix = new Map<string, AgentModelOption>();
+  const byProvLeafTier = new Map<string, AgentModelOption>();
+  const byLeafTier = new Map<string, AgentModelOption>();
+  const byProvLeaf = new Map<string, AgentModelOption>();
+  const byLeaf = new Map<string, AgentModelOption>();
+
+  for (const item of catalog) {
+    const low = item.id.toLowerCase();
+    if (!byExact.has(low)) byExact.set(low, item);
+
+    let slash = low.indexOf("/");
+    while (slash >= 0) {
+      const sfx = low.slice(slash + 1);
+      if (sfx && !bySuffix.has(sfx)) bySuffix.set(sfx, item);
+      slash = low.indexOf("/", slash + 1);
+    }
+
+    const meta = parseModelSpeedMeta(item.id);
+    const leafTierKey = `${meta.baseLeaf}\0${meta.tier}`;
+    if (!byLeafTier.has(leafTierKey)) byLeafTier.set(leafTierKey, item);
+    if (!byLeaf.has(meta.baseLeaf)) byLeaf.set(meta.baseLeaf, item);
+    for (const provSeg of meta.providerSegments) {
+      const pltKey = `${provSeg}\0${meta.baseLeaf}\0${meta.tier}`;
+      if (!byProvLeafTier.has(pltKey)) byProvLeafTier.set(pltKey, item);
+      const plKey = `${provSeg}\0${meta.baseLeaf}`;
+      if (!byProvLeaf.has(plKey)) byProvLeaf.set(plKey, item);
+    }
+  }
+
+  const index: CatalogIndex = { byExact, bySuffix, byProvLeafTier, byLeafTier, byProvLeaf, byLeaf };
+  catalogIndexCache.set(catalog, { len: catalog.length, index });
+  return index;
+}
+
 export function findCatalogMatch(rawId: string, catalog: readonly AgentModelOption[]): AgentModelOption | undefined {
   const qMeta = parseModelSpeedMeta(rawId);
   const q = qMeta.clean;
-  if (!q) return undefined;
+  if (!q || !catalog.length) return undefined;
 
-  const exact = catalog.find((c) => c.id.toLowerCase() === q);
+  const idx = getCatalogIndex(catalog);
+  const exact = idx.byExact.get(q);
   if (exact) return exact;
 
-  const suffix = catalog.find((c) => c.id.toLowerCase().endsWith(`/${q}`));
+  const suffix = idx.bySuffix.get(q);
   if (suffix) return suffix;
 
-  const parsedCatalog = catalog.map((c) => ({ item: c, meta: parseModelSpeedMeta(c.id) }));
-
   if (qMeta.providerBase) {
-    const provAndTier = parsedCatalog.find(
-      ({ meta }) =>
-        meta.baseLeaf === qMeta.baseLeaf &&
-        meta.tier === qMeta.tier &&
-        meta.providerSegments.includes(qMeta.providerBase),
-    );
-    if (provAndTier) return provAndTier.item;
+    const provAndTier = idx.byProvLeafTier.get(`${qMeta.providerBase}\0${qMeta.baseLeaf}\0${qMeta.tier}`);
+    if (provAndTier) return provAndTier;
   }
 
-  const sameTier = parsedCatalog.find(({ meta }) => meta.baseLeaf === qMeta.baseLeaf && meta.tier === qMeta.tier);
-  if (sameTier) return sameTier.item;
+  const sameTier = idx.byLeafTier.get(`${qMeta.baseLeaf}\0${qMeta.tier}`);
+  if (sameTier) return sameTier;
 
   if (qMeta.tier) {
     if (qMeta.providerBase) {
-      const provBaseLeaf = parsedCatalog.find(
-        ({ meta }) => meta.baseLeaf === qMeta.baseLeaf && meta.providerSegments.includes(qMeta.providerBase),
-      );
-      if (provBaseLeaf) return provBaseLeaf.item;
+      const provBaseLeaf = idx.byProvLeaf.get(`${qMeta.providerBase}\0${qMeta.baseLeaf}`);
+      if (provBaseLeaf) return provBaseLeaf;
     }
-    const anyBaseLeaf = parsedCatalog.find(({ meta }) => meta.baseLeaf === qMeta.baseLeaf);
-    if (anyBaseLeaf) return anyBaseLeaf.item;
+    const anyBaseLeaf = idx.byLeaf.get(qMeta.baseLeaf);
+    if (anyBaseLeaf) return anyBaseLeaf;
   }
 
   return undefined;
 }
+
+const SESSION_JSONL_CACHE_TTL_MS = 5 * 60_000;
+const SESSION_JSONL_CACHE_MAX = 256;
+const sessionJsonlPathCache = new Map<string, { at: number; path: string | undefined }>();
 
 function sessionSearchRoots(homeDir: string, harnessHint: string): string[] {
   const h = normHarnessKey(harnessHint);
@@ -1333,12 +1418,35 @@ function findSessionJsonlPath(sessionKey: string, harnessHint: string, homeDir: 
   const id = (colon >= 0 ? sessionKey.slice(colon + 1) : sessionKey).trim();
   if (!id || id.length < 4) return undefined;
 
+  const cacheKey = `${resolve(homeDir)}\0${harnessHint || prefix}\0${sessionKey}`;
+  const now = Date.now();
+  const cached = sessionJsonlPathCache.get(cacheKey);
+  if (cached && now - cached.at < SESSION_JSONL_CACHE_TTL_MS) {
+    if (!cached.path || existsSync(cached.path)) {
+      sessionJsonlPathCache.delete(cacheKey);
+      sessionJsonlPathCache.set(cacheKey, cached);
+      return cached.path;
+    }
+    sessionJsonlPathCache.delete(cacheKey);
+  }
+
+  const remember = (path: string | undefined): string | undefined => {
+    if (sessionJsonlPathCache.has(cacheKey)) {
+      sessionJsonlPathCache.delete(cacheKey);
+    } else if (sessionJsonlPathCache.size >= SESSION_JSONL_CACHE_MAX) {
+      const oldest = sessionJsonlPathCache.keys().next().value;
+      if (oldest !== undefined) sessionJsonlPathCache.delete(oldest);
+    }
+    sessionJsonlPathCache.set(cacheKey, { at: Date.now(), path });
+    return path;
+  };
+
   let checkedAgy = false;
   const hNorm = normHarnessKey(harnessHint || prefix);
   if (hNorm === "antigravity" || prefix.toLowerCase() === "antigravity" || prefix.toLowerCase() === "agy") {
     checkedAgy = true;
     const agyHit = findAntigravityTranscriptPath(id, homeDir);
-    if (agyHit) return agyHit;
+    if (agyHit) return remember(agyHit);
   }
 
   const exactMatches: Array<{ path: string; mtime: number }> = [];
@@ -1386,9 +1494,9 @@ function findSessionJsonlPath(sessionKey: string, harnessHint: string, homeDir: 
   const pool = exactMatches.length ? exactMatches : prefixMatches;
   if (pool.length) {
     pool.sort((a, b) => b.mtime - a.mtime);
-    return pool[0]!.path;
+    return remember(pool[0]!.path);
   }
-  return !checkedAgy && !hNorm ? findAntigravityTranscriptPath(id, homeDir) : undefined;
+  return remember(!checkedAgy && !hNorm ? findAntigravityTranscriptPath(id, homeDir) : undefined);
 }
 
 /**

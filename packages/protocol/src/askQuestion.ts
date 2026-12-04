@@ -328,11 +328,17 @@ const CLEAN_TRAILING_HINT_RE = /\s+\((?:esc|y|n|a|p|shift\+tab|tab)\)$/i;
  * 3. Unnumbered arrow-cursor lists beneath a `? ` question line (`? ...\n❯ Opt A\n  Opt B`)
  */
 export function parseTerminalChoices(lines: readonly string[], lookback = 36): TerminalChoiceOption[] {
-  const cleaned = lines
-    .map((l) => l.replace(ANSI_ESCAPE_RE, "").replace(/[│┃║]/g, " ").replace(/\s+$/, ""))
-    .filter((l) => l.trim().length > 0)
-    .slice(-lookback);
-  if (cleaned.length === 0) return [];
+  if (!Array.isArray(lines) || lines.length === 0 || lookback <= 0) return [];
+  const rev: string[] = [];
+  for (let i = lines.length - 1; i >= 0 && rev.length < lookback; i -= 1) {
+    const raw = lines[i];
+    if (typeof raw !== "string" || !raw) continue;
+    const noAnsi = raw.includes("\x1b") ? raw.replace(ANSI_ESCAPE_RE, "") : raw;
+    const line = noAnsi.replace(/[│┃║]/g, " ").replace(/\s+$/, "");
+    if (line.trim().length > 0) rev.push(line);
+  }
+  if (rev.length === 0) return [];
+  const cleaned = rev.reverse();
 
   // 1. Numbered cursor option run (1, 2, 3...)
   let bestNum: TerminalChoiceOption[] = [];
@@ -637,12 +643,18 @@ export function isAskQuestionResultOutput(output: unknown, questions: readonly P
  * choice or approval prompt (excluding active working spinners with `(esc to cancel)`).
  */
 export function terminalScreenShowsInteractivePrompt(lines: readonly string[]): boolean {
+  if (!Array.isArray(lines) || lines.length === 0) return false;
   if (parseTerminalChoices(lines).length >= 2) return true;
-  const cleaned = lines
-    .map((l) => l.replace(ANSI_ESCAPE_RE, "").replace(/[│┃║─━═┌┐└┘├┤┬┴┼╭╮╰╯]/g, " ").trim())
-    .filter((l) => l.length > 0)
-    .slice(-24);
-  if (cleaned.length === 0) return false;
+  const rev: string[] = [];
+  for (let i = lines.length - 1; i >= 0 && rev.length < 24; i -= 1) {
+    const raw = lines[i];
+    if (typeof raw !== "string" || !raw) continue;
+    const noAnsi = raw.includes("\x1b") ? raw.replace(ANSI_ESCAPE_RE, "") : raw;
+    const line = noAnsi.replace(/[│┃║─━═┌┐└┘├┤┬┴┼╭╮╰╯]/g, " ").trim();
+    if (line.length > 0) rev.push(line);
+  }
+  if (rev.length === 0) return false;
+  const cleaned = rev.reverse();
 
   for (const line of cleaned) {
     if (ACTIVE_SPINNER_LINE_RE.test(line)) continue;

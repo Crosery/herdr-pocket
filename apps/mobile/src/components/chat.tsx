@@ -3,32 +3,45 @@ import { Image, Linking, Pressable, ScrollView, View, type NativeScrollEvent, ty
 import { FlashList, type FlashListRef, type ListRenderItem } from "@shopify/flash-list";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  compareConvEvents,
-  formatModelSwitchSummary,
   isAskQuestionResultOutput,
-  isCommandErrorOutput,
-  isDismissedCommandOutput,
   isQuestionToolName,
-  parseAskQuestionInput,
-  parseLocalCommandOutputTag,
-  parseModelSwitchEvent,
-  parseSlashCommandTag,
   sameMessage,
-  summarizeAskQuestionInput,
   unwrapPastedContent,
   agentProgram,
   type Agent,
-  type ChatDisplayMode,
   type ConvEvent,
   type SubSession,
 } from "@herdr-pocket/protocol";
 import { call, subscribe } from "../lib/relay";
 import { planStreamRetry } from "../lib/streamRetry";
 import { splitPictures } from "../lib/attach";
-import { followSends, forget, useCapturedCommands } from "../lib/outbox";
-import { recordMobileSessionEvents } from "../lib/chatQueue";
+import { followSends, forget, forgetAllForAgent, useCapturedCommands } from "../lib/outbox";
+import { clearMobileQueueForAgent, recordMobileSessionEvents } from "../lib/chatQueue";
+import {
+  getMobileSessionReset,
+  subscribeMobileSessionReset,
+  triggerMobileSessionReset,
+  type MobileSessionResetNotice,
+} from "../lib/sessionReset";
+import {
+  MOBILE_PARTIAL_JSON_KEY_RE,
+  combineOlderAndLiveEvents,
+  foldEvents,
+  interleaveMobileRows,
+  mergeEvents,
+  prependOlderEvents,
+  prettyMaybeJson,
+  pushModelSwitch,
+  reconcileShellPendingSends,
+  resolveUnreadAnchor,
+  toolSummary,
+  type MobileTurnEntry,
+  type Row,
+  type ToolCall,
+  type ToolResult,
+} from "../lib/chatFold";
 import {
   createInitialMobileSessionState,
   resolveMobileQuerySessionSync,
@@ -39,7 +52,7 @@ import { useLive, usePending, useSettings, type PendingSend } from "../lib/store
 import { parseClickableFileTarget, type ParsedFileTarget } from "../lib/fileLinks";
 import { fixCjkEmphasis, hasList } from "../lib/markdown";
 import { openSub, SUB_STATUS, type Crumb } from "../lib/subnav";
-import { parseTerminalChatTranscript, shellTurnMatchesCommand } from "../lib/terminalChat";
+import { parseTerminalChatTranscript } from "../lib/terminalChat";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, statusColors, type Palette } from "../theme/tokens";
 import { EmptyState, PocketToast } from "./ui";
@@ -50,380 +63,16 @@ import { Sparkle } from "./Mascot";
 import { CuteIcon } from "./icons";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 
+export { MOBILE_PARTIAL_JSON_KEY_RE, foldEvents, mergeEvents, prettyMaybeJson, pushModelSwitch, toolSummary, type Row };
+
 const clock = (ts: number) => {
   const d = new Date(ts);
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 };
 
 // ---------------------------------------------------------------------------
-// Event -> row folding
+// Tool metadata (folding/merging live in `../lib/chatFold`)
 // ---------------------------------------------------------------------------
-
-type ToolCall = Extract<ConvEvent, { kind: "tool_call" }>;
-type ToolResult = Extract<ConvEvent, { kind: "tool_result" }>;
-
-type MobileTurnEntry =
-  | { kind: "tool"; item: Extract<Row, { type: "tool" }> }
-  | { kind: "thinking"; id: string; text: string }
-  | { kind: "note"; id: string; summary: string; text: string };
-
-export type Row =
-  | { type: "user"; id: string; text: string; ts: number; injected?: string; pictures?: string[] }
-  | { type: "assistant"; id: string; text: string; ts: number }
-  | { type: "thinking"; id: string; text: string; defaultOpen?: boolean }
-  | { type: "tool"; id: string; call: ToolCall; result?: ToolResult }
-  /** A run of tool calls folded into one cohesive progressive block in standard/compact mode. */
-  | {
-      type: "tools";
-      id: string;
-      items: Extract<Row, { type: "tool" }>[];
-      thoughts?: string[];
-      notes?: Array<{ summary: string; text: string }>;
-      entries?: MobileTurnEntry[];
-      latestThought?: string;
-      defaultOpen?: boolean;
-    }
-  /** Sent from this phone, not yet echoed by the session. */
-  | { type: "pending"; id: string; text: string; ts: number; pictures?: string[]; send: PendingSend; agentKey: string }
-  | { type: "terminal_queued"; id: string; text: string }
-  | { type: "turn_end"; id: string; ts: number }
-  | { type: "model_switch"; id: string; ts: number; label: string; model?: string; thinking?: string }
-  | {
-      type: "command_result";
-      id: string;
-      command: string;
-      text: string;
-      isError: boolean;
-      panelState?: "none" | "closed" | "interactive_open";
-      ts: number;
-      captureId?: string;
-    }
-  | { type: "compact_notice"; id: string; summary: string; ts: number }
-  | { type: "system"; id: string; text: string; summary: string; ts?: number };
-
-function pushModelSwitch(
-  rows: Row[],
-  id: string,
-  ts: number,
-  sw: { model?: string; thinking?: string; rawLabel?: string },
-): void {
-  const prev = rows[rows.length - 1];
-  if (prev?.type === "model_switch" && Math.abs(ts - prev.ts) <= 60_000) {
-    const model = sw.model ?? prev.model;
-    const thinking = sw.thinking ?? prev.thinking;
-    const label =
-      model || thinking
-        ? formatModelSwitchSummary({ model, thinking })
-        : sw.rawLabel ?? prev.label;
-    rows[rows.length - 1] = { ...prev, model, thinking, label, ts };
-    return;
-  }
-  const label =
-    sw.model || sw.thinking
-      ? formatModelSwitchSummary({ model: sw.model, thinking: sw.thinking })
-      : sw.rawLabel ?? "切换模型";
-  rows.push({ type: "model_switch", id, ts, label, model: sw.model, thinking: sw.thinking });
-}
-
-export function foldEvents(events: ConvEvent[], mode: ChatDisplayMode = "standard"): Row[] {
-  const rows: Row[] = [];
-  const toolIndex = new Map<string, number>();
-  const defaultOpen = mode === "expanded";
-  const lookaheadOutcome = (idx: number): "error" | "dismissed" | "output" | "model_switch" | null => {
-    const cur = events[idx]!;
-    for (let j = idx + 1; j < events.length; j += 1) {
-      const next = events[j]!;
-      if (Math.abs(next.ts - cur.ts) > 15_000) break;
-      if (
-        next.kind === "assistant_message" ||
-        next.kind === "tool_call" ||
-        (next.kind === "user_message" && !next.synthetic)
-      ) {
-        break;
-      }
-      if (next.kind !== "system") continue;
-      const parsedOut = parseLocalCommandOutputTag(next.text);
-      const body = (parsedOut?.body ?? next.text).trim();
-      if (!body) continue;
-      if (isDismissedCommandOutput(body)) return "dismissed";
-      if (next.subtype === "command_error" || parsedOut?.isError || isCommandErrorOutput(body)) return "error";
-      const nextSw = parseModelSwitchEvent(next);
-      if (nextSw && (nextSw.model || nextSw.thinking || nextSw.ackOnly)) return "model_switch";
-      if (next.subtype === "command_output" || parsedOut) return "output";
-    }
-    return null;
-  };
-
-const MOBILE_NOISY_SUBTYPES = new Set(["reminder", "自动插入", "system_message", "developer"]);
-const MOBILE_NOISY_PREFIX_RE =
-  /^\s*(?:<(?:SYSTEM_MESSAGE|ephemeral_message|session_context|INSTRUCTIONS|system-reminder|environment_context)\b|Base directory for this skill:\s+\S|\[Image:\s*original\b[^\]]*\]\s*$)/i;
-
-function isMobileHiddenNoise(text: string, subtype?: string): boolean {
-  const sub = subtype?.trim().toLowerCase();
-  if (sub && MOBILE_NOISY_SUBTYPES.has(sub)) return true;
-  if (subtype === "自动插入") return true;
-  return MOBILE_NOISY_PREFIX_RE.test(text);
-}
-
-  for (let i = 0; i < events.length; i += 1) {
-    const e = events[i]!;
-    if (e.kind === "system") {
-      const parsedOut = parseLocalCommandOutputTag(e.text);
-      const cleanBody = (parsedOut?.body ?? e.text).trim();
-      if (!cleanBody || isDismissedCommandOutput(cleanBody)) continue;
-      if (mode !== "expanded" && isMobileHiddenNoise(cleanBody, e.subtype)) continue;
-      const cmdTag = parseSlashCommandTag(e.text);
-      if (e.subtype === "command" || cmdTag) {
-        const nextOut = lookaheadOutcome(i);
-        if (nextOut === "error" || nextOut === "dismissed" || nextOut === "output") continue;
-        if (nextOut === "model_switch" && !parseModelSwitchEvent(e)) continue;
-      }
-    }
-
-    switch (e.kind) {
-      case "user_message": {
-        const sw = parseModelSwitchEvent(e);
-        if (sw) {
-          const nextOut = lookaheadOutcome(i);
-          if (nextOut === "error" || nextOut === "dismissed") break;
-          if (!sw.ackOnly || sw.model || sw.thinking) pushModelSwitch(rows, e.id, e.ts, sw);
-        } else if (e.synthetic) {
-          if (e.text.trim() && (mode === "expanded" || !isMobileHiddenNoise(e.text, "自动插入"))) {
-            rows.push({ type: "system", id: e.id, text: e.text, summary: systemSummary(e.text), ts: e.ts });
-          }
-        } else if (e.text.trim() || e.injected?.trim()) {
-          rows.push({ type: "user", id: e.id, text: e.text, ts: e.ts, injected: e.injected?.trim() || undefined });
-        }
-        break;
-      }
-      case "assistant_message":
-        if (e.text.trim()) rows.push({ type: "assistant", id: e.id, text: e.text, ts: e.ts });
-        break;
-      case "reasoning":
-        if (e.text.trim()) rows.push({ type: "thinking", id: e.id, text: e.text, ...(defaultOpen ? { defaultOpen: true } : {}) });
-        break;
-      case "tool_call":
-        toolIndex.set(e.call_id, rows.length);
-        rows.push({ type: "tool", id: e.id, call: e });
-        break;
-      case "tool_result": {
-        const iIdx = toolIndex.get(e.call_id);
-        let row = iIdx == null ? undefined : rows[iIdx];
-        if (!row || row.type !== "tool" || row.result || !isQuestionToolName(row.call.name)) {
-          for (let j = rows.length - 1; j >= 0; j -= 1) {
-            const candidate = rows[j];
-            if (candidate?.type === "tool" && !candidate.result && isQuestionToolName(candidate.call.name)) {
-              const parsedQ = parseAskQuestionInput(candidate.call.input).questions;
-              if (isAskQuestionResultOutput(e.output, parsedQ)) {
-                row = candidate;
-                break;
-              }
-            }
-          }
-        }
-        if (row && row.type === "tool") row.result = e;
-        break;
-      }
-      case "turn_end":
-        if (rows.length && rows[rows.length - 1]?.type !== "turn_end") rows.push({ type: "turn_end", id: e.id, ts: e.ts });
-        break;
-      case "system": {
-        const parsedOut = parseLocalCommandOutputTag(e.text);
-        const cleanBody = (parsedOut?.body ?? e.text).trim();
-        if (!cleanBody || isDismissedCommandOutput(cleanBody)) break;
-        const subLower = e.subtype?.trim().toLowerCase();
-        if (subLower === "compact" || subLower === "checkpoint" || subLower === "compact_boundary") {
-          rows.push({ type: "compact_notice", id: e.id, summary: e.summary?.trim() || "上下文已压缩", ts: e.ts });
-          break;
-        }
-        if (e.subtype === "command_output" || e.subtype === "command_error" || parsedOut) {
-          const isError = e.subtype === "command_error" || Boolean(parsedOut?.isError) || isCommandErrorOutput(cleanBody);
-          rows.push({
-            type: "command_result",
-            id: e.id,
-            command: e.summary?.trim() || (isError ? "命令失败" : "命令输出"),
-            text: cleanBody,
-            isError,
-            ts: e.ts,
-          });
-          break;
-        }
-        if (e.subtype === "model_switch") {
-          const sw = parseModelSwitchEvent(e);
-          if (sw) {
-            if (!sw.ackOnly || sw.model || sw.thinking) pushModelSwitch(rows, e.id, e.ts, sw);
-          } else if (e.summary?.trim() || e.text.trim()) {
-            pushModelSwitch(rows, e.id, e.ts, { rawLabel: e.summary?.trim() || e.text.trim() });
-          }
-          break;
-        }
-        const sw = parseModelSwitchEvent(e);
-        if (sw) {
-          const nextOut = lookaheadOutcome(i);
-          if (nextOut === "error" || nextOut === "dismissed") break;
-          if (!sw.ackOnly || sw.model || sw.thinking) pushModelSwitch(rows, e.id, e.ts, sw);
-        } else if (e.text.trim()) {
-          rows.push({ type: "system", id: e.id, text: e.text, summary: e.summary?.trim() || systemSummary(e.text), ts: e.ts });
-        }
-        break;
-      }
-      default:
-        break; // usage, turn_start: not shown
-    }
-  }
-  return groupTools(rows, mode);
-}
-
-/** Fold runs of tool calls + adjacent thinking/system steps chronologically in standard/compact mode. */
-function groupTools(rows: Row[], mode: ChatDisplayMode): Row[] {
-  const out: Row[] = [];
-  let pending: Array<Extract<Row, { type: "tool" | "thinking" | "system" }>> = [];
-  const flush = () => {
-    if (!pending.length) return;
-    const tools = pending.filter((r): r is Extract<Row, { type: "tool" }> => r.type === "tool");
-    const thoughts = pending.filter((r): r is Extract<Row, { type: "thinking" }> => r.type === "thinking").map((r) => r.text);
-    const notes = pending
-      .filter((r): r is Extract<Row, { type: "system" }> => r.type === "system")
-      .map((r) => ({ summary: r.summary, text: r.text }));
-    const entries: MobileTurnEntry[] = pending.map((r) =>
-      r.type === "tool"
-        ? { kind: "tool", item: r }
-        : r.type === "thinking"
-          ? { kind: "thinking", id: r.id, text: r.text }
-          : { kind: "note", id: r.id, summary: r.summary, text: r.text },
-    );
-    const latestThought = thoughts.length ? thoughts[thoughts.length - 1] : undefined;
-    if (tools.length === 0 && thoughts.length <= 1 && notes.length === 0) {
-      out.push(...pending);
-    } else if (tools.length === 0 && (mode === "expanded" || notes.length > 0 && thoughts.length === 0)) {
-      out.push(...pending);
-    } else if (tools.length === 1 && thoughts.length === 0 && notes.length === 0) {
-      out.push(tools[0]!);
-    } else {
-      out.push({
-        type: "tools",
-        id: `g-${pending[0]!.id}`,
-        items: tools,
-        ...(thoughts.length ? { thoughts } : {}),
-        ...(notes.length ? { notes } : {}),
-        entries,
-        ...(latestThought ? { latestThought } : {}),
-        ...(mode === "expanded" ? { defaultOpen: true } : {}),
-      });
-    }
-    pending = [];
-  };
-  for (const r of rows) {
-    if (r.type === "tool" || (mode !== "expanded" && r.type === "system") || (mode === "compact" && r.type === "thinking")) {
-      pending.push(r);
-    } else {
-      flush();
-      out.push(r);
-    }
-  }
-  flush();
-  return out;
-}
-
-/** Fallback one-liner for a system note without a hostd `summary`. */
-function systemSummary(text: string): string {
-  const first = text
-    .replace(/<[^>]+>/g, " ")
-    .split("\n")
-    .map((l) => l.trim())
-    .find(Boolean);
-  if (!first) return "系统提醒";
-  return first.length > 24 ? `${first.slice(0, 23)}…` : first;
-}
-
-/** Pretty-print JSON strings/values; leaves anything else as is. */
-export function prettyMaybeJson(v: unknown): string {
-  if (v == null) return "";
-  if (typeof v !== "string") {
-    try {
-      return JSON.stringify(v, null, 2);
-    } catch {
-      return String(v);
-    }
-  }
-  const t = v.trim();
-  if ((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) {
-    try {
-      return JSON.stringify(JSON.parse(t), null, 2);
-    } catch {
-      /* not JSON */
-    }
-  }
-  return v;
-}
-
-const MOBILE_PARTIAL_JSON_KEY_RE =
-  /"(?:CommandLine|command|cmd|script|Path|file_path|TargetFile|DirectoryPath|path|Pattern|pattern|Query|query|Url|url|toolSummary|description|Summary|Prompt|prompt|Recipient)"\s*:\s*"((?:\\.|[^"])*)/i;
-
-function cleanStepOneLine(raw: string): string {
-  return raw.replace(/\\"/g, '"').replace(/\\n/g, " ").replace(/\\\\/g, "\\").replace(/\s+/g, " ").trim();
-}
-
-/** One-line human summary of a tool input (also unwraps JSON string payloads and streaming partials). */
-export function toolSummary(input: unknown): string {
-  if (input == null) return "";
-  if (typeof input === "string") {
-    const t = input.trim();
-    if (!t) return "";
-    if (t.startsWith("{") || t.startsWith("[")) {
-      try {
-        const parsed = JSON.parse(t) as unknown;
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          return toolSummary(parsed);
-        }
-      } catch {
-        const m = MOBILE_PARTIAL_JSON_KEY_RE.exec(t);
-        if (m?.[1]) {
-          const s = cleanStepOneLine(m[1]).replace(/^["']+/, "");
-          return s.length > 120 ? `${s.slice(0, 117)}…` : s;
-        }
-      }
-    }
-    const clean = cleanStepOneLine(t);
-    return clean.length > 120 ? `${clean.slice(0, 117)}…` : clean;
-  }
-  if (typeof input !== "object") return String(input);
-  const o = input as Record<string, unknown>;
-  if ("questions" in o || ("question" in o && ("options" in o || "choices" in o))) {
-    return summarizeAskQuestionInput(o, 110);
-  }
-  for (const k of [
-    "CommandLine",
-    "command",
-    "cmd",
-    "script",
-    "Path",
-    "file_path",
-    "TargetFile",
-    "DirectoryPath",
-    "path",
-    "Pattern",
-    "pattern",
-    "Query",
-    "query",
-    "Url",
-    "url",
-    "toolSummary",
-    "description",
-    "Summary",
-    "Prompt",
-    "prompt",
-    "Recipient",
-  ]) {
-    const v = o[k];
-    if (typeof v === "string" && v.trim()) {
-      const clean = cleanStepOneLine(v);
-      return clean.length > 120 ? `${clean.slice(0, 117)}…` : clean;
-    }
-  }
-  const s = JSON.stringify(o);
-  return s === "{}" ? "" : s.length > 140 ? `${s.slice(0, 137)}…` : s;
-}
 
 function friendlyToolMeta(
   name: string,
@@ -519,7 +168,7 @@ function makeMdStyles(p: Palette, scale: number) {
 }
 
 /** Small tappable chip that expands into a monospace, height-capped, scrollable block. */
-function FoldChip({ label, icon, body, align = "center", a11y }: { label: string; icon: "information-outline" | "paperclip" | "image-outline"; body: string; align?: "center" | "flex-end"; a11y: string }) {
+const FoldChip = memo(function FoldChip({ label, icon, body, align = "center", a11y }: { label: string; icon: "information-outline" | "paperclip" | "image-outline"; body: string; align?: "center" | "flex-end"; a11y: string }) {
   const p = usePalette();
   const [open, setOpen] = useState(false);
   return (
@@ -561,7 +210,7 @@ function FoldChip({ label, icon, body, align = "center", a11y }: { label: string
       ) : null}
     </View>
   );
-}
+});
 
 /** `send`: sent from this phone and not in the conversation yet; its state shows under the bubble. */
 const UserBubble = memo(function UserBubble({ text, injected, ts, send, agentKey, pictures, badge }: { text: string; injected?: string; ts?: number; send?: PendingSend; agentKey?: string; pictures?: string[]; badge?: string }) {
@@ -614,7 +263,8 @@ const UserBubble = memo(function UserBubble({ text, injected, ts, send, agentKey
 const SubCtx = createContext<{
   byCall: Map<string, SubSession>;
   open: (s: SubSession) => void;
-  agent?: Agent;
+  agentKey?: string;
+  deviceId?: string;
   onSwitchToTerminal?: () => void;
   onOpenFile?: (target: ParsedFileTarget) => void;
   onLinkPress?: (url: string) => boolean;
@@ -643,7 +293,7 @@ const AssistantBlock = memo(function AssistantBlock({ text, ts }: { text: string
   );
 });
 
-function ThinkingPill({ text, defaultOpen }: { text: string; defaultOpen?: boolean }) {
+const ThinkingPill = memo(function ThinkingPill({ text, defaultOpen }: { text: string; defaultOpen?: boolean }) {
   const p = usePalette();
   const [open, setOpen] = useState(Boolean(defaultOpen));
   useEffect(() => {
@@ -698,7 +348,7 @@ function ThinkingPill({ text, defaultOpen }: { text: string; defaultOpen?: boole
       ) : null}
     </View>
   );
-}
+});
 
 function ToolSection({ title, body, error }: { title: string; body: string; error?: boolean }) {
   const p = usePalette();
@@ -718,16 +368,16 @@ function ToolSection({ title, body, error }: { title: string; body: string; erro
   );
 }
 
-function ToolCard({ call: c, result, bare }: { call: ToolCall; result?: ToolResult; bare?: boolean }) {
+const ToolCard = memo(function ToolCard({ call: c, result, orphaned, bare }: { call: ToolCall; result?: ToolResult; orphaned?: boolean; bare?: boolean }) {
   const p = usePalette();
   const [open, setOpen] = useState(false);
   const failed = result?.is_error;
-  const pending = !result;
+  const pending = !result && !orphaned;
   const meta = friendlyToolMeta(c.name, p);
   const summary = toolSummary(c.input);
   const input = useMemo(() => (open ? prettyMaybeJson(c.input) : ""), [open, c.input]);
   const output = useMemo(() => (open ? prettyMaybeJson(result?.output ?? "") : ""), [open, result?.output]);
-  const state = failed ? "失败" : pending ? "进行中" : "完成";
+  const state = failed ? "失败" : pending ? "进行中" : orphaned ? "已结束" : "完成";
   const subs = useContext(SubCtx);
   const child = subs?.byCall.get(c.call_id);
   const guideColor = p.divider;
@@ -779,6 +429,8 @@ function ToolCard({ call: c, result, bare }: { call: ToolCall; result?: ToolResu
           <PocketSpinner size={12} />
         ) : failed ? (
           <MaterialCommunityIcons name="alert-circle" size={14} color={p.error} />
+        ) : orphaned ? (
+          <MaterialCommunityIcons name="minus-circle-outline" size={14} color={p.faint} />
         ) : (
           <CuteIcon
             name="done"
@@ -796,6 +448,8 @@ function ToolCard({ call: c, result, bare }: { call: ToolCall; result?: ToolResu
           {input ? <ToolSection title="输入" body={input} /> : null}
           {result ? (
             <ToolSection title={failed ? "输出（出错）" : "输出"} body={output || "（没有输出）"} error={failed} />
+          ) : orphaned ? (
+            <Text style={{ color: p.faint, fontSize: 12 }}>这一轮已结束，未收到该工具的返回结果</Text>
           ) : (
             <Text style={{ color: p.faint, fontSize: 12 }}>还在运行，结果出来后会显示在这里</Text>
           )}
@@ -803,10 +457,10 @@ function ToolCard({ call: c, result, bare }: { call: ToolCall; result?: ToolResu
       ) : null}
     </View>
   );
-}
+});
 
 /** A run of tool calls on one compact borderless step line matching Desktop t3code × Pocket style. */
-function ToolGroup({
+const ToolGroup = memo(function ToolGroup({
   items: tools,
   thoughts,
   notes,
@@ -828,7 +482,7 @@ function ToolGroup({
   }, [defaultOpen]);
   const subs = useContext(SubCtx);
   const failed = tools.filter((t) => t.result?.is_error).length;
-  const running = tools.filter((t) => !t.result);
+  const running = tools.filter((t) => !t.result && !t.orphaned);
   const counts = new Map<string, number>();
   for (const t of tools) {
     const lbl = friendlyToolMeta(t.call.name, p).label;
@@ -908,7 +562,7 @@ function ToolGroup({
               ) : entry.kind === "note" ? (
                 <FoldChip key={`${entry.id}-${idx}`} label={entry.summary} icon="information-outline" body={entry.text} a11y={`系统提醒：${entry.summary}`} />
               ) : (
-                <ToolCard key={entry.item.id} call={entry.item.call} result={entry.item.result} bare />
+                <ToolCard key={entry.item.id} call={entry.item.call} result={entry.item.result} orphaned={entry.item.orphaned} bare />
               ),
             )
           ) : (
@@ -917,7 +571,7 @@ function ToolGroup({
                 <ThinkingPill key={`th-${i}`} text={t} />
               ))}
               {tools.map((r) => (
-                <ToolCard key={r.id} call={r.call} result={r.result} bare />
+                <ToolCard key={r.id} call={r.call} result={r.result} orphaned={r.orphaned} bare />
               ))}
               {notes?.map((n, i) => (
                 <FoldChip key={`nt-${i}`} label={n.summary} icon="information-outline" body={n.text} a11y={`系统提醒：${n.summary}`} />
@@ -928,7 +582,7 @@ function ToolGroup({
       ) : null}
     </View>
   );
-}
+});
 
 function SubLink({ s, onPress }: { s: SubSession; onPress: () => void }) {
   const p = usePalette();
@@ -974,7 +628,7 @@ function TurnEnd({ ts }: { ts?: number }) {
   );
 }
 
-function ModelSwitchBanner({ label, ts }: { label: string; ts: number }) {
+const ModelSwitchBanner = memo(function ModelSwitchBanner({ label, ts }: { label: string; ts: number }) {
   const p = usePalette();
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: 2 }}>
@@ -1002,7 +656,67 @@ function ModelSwitchBanner({ label, ts }: { label: string; ts: number }) {
       <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
     </View>
   );
-}
+});
+
+const CompactNoticeDivider = memo(function CompactNoticeDivider({ summary, ts }: { summary: string; ts: number }) {
+  const p = usePalette();
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: 2 }}>
+      <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          maxWidth: "82%",
+          backgroundColor: p.surface2,
+          borderWidth: 1,
+          borderColor: p.divider,
+          borderRadius: radius.pill,
+          paddingHorizontal: 10,
+          paddingVertical: 3,
+        }}
+      >
+        <MaterialCommunityIcons name="arrow-collapse-vertical" size={13} color={p.accentText} />
+        <Text numberOfLines={1} style={{ flexShrink: 1, color: p.muted, fontSize: 11.5, fontFamily: fonts.bodySemi }}>
+          {summary || "上下文已压缩"}
+        </Text>
+        {ts > 0 ? <Text style={{ color: p.faint, fontSize: 11, fontFamily: fonts.mono }}>{clock(ts)}</Text> : null}
+      </View>
+      <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
+    </View>
+  );
+});
+
+const SessionClearedDivider = memo(function SessionClearedDivider({ label, ts }: { label: string; ts: number }) {
+  const p = usePalette();
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: 2 }}>
+      <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          maxWidth: "82%",
+          backgroundColor: p.accentContainer,
+          borderWidth: 1,
+          borderColor: p.divider,
+          borderRadius: radius.pill,
+          paddingHorizontal: 10,
+          paddingVertical: 3,
+        }}
+      >
+        <MaterialCommunityIcons name="eraser" size={13} color={p.accentText} />
+        <Text numberOfLines={1} style={{ flexShrink: 1, color: p.accentText, fontSize: 11.5, fontFamily: fonts.bodyBold }}>
+          {label || "已开启新对话"}
+        </Text>
+        {ts > 0 ? <Text style={{ color: p.faint, fontSize: 11, fontFamily: fonts.mono }}>{clock(ts)}</Text> : null}
+      </View>
+      <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
+    </View>
+  );
+});
 
 /**
  * The strip under the newest message: the working badge or the reply dots, then the space above the
@@ -1043,7 +757,7 @@ const NO_MVCP = { disabled: true };
 
 const rowType = (r: ListRow) => r.type;
 
-function MobileCommandCard({
+const MobileCommandCard = memo(function MobileCommandCard({
   row,
 }: {
   row: Extract<Row, { type: "command_result" }>;
@@ -1077,11 +791,11 @@ function MobileCommandCard({
           {row.command}
         </Text>
         {row.ts > 0 ? <Text style={{ color: p.faint, fontSize: 11 }}>{clock(row.ts)}</Text> : null}
-        {row.captureId && ctx?.agent ? (
+        {row.captureId && ctx?.agentKey ? (
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="关闭输出卡片"
-            onPress={() => useCapturedCommands.getState().dismiss(ctx.agent!.key, row.captureId!)}
+            onPress={() => useCapturedCommands.getState().dismiss(ctx.agentKey!, row.captureId!)}
             style={{ padding: 2 }}
           >
             <MaterialCommunityIcons name="close" size={14} color={p.muted} />
@@ -1109,13 +823,13 @@ function MobileCommandCard({
               切到终端继续操作
             </PocketButton>
           ) : null}
-          {interactive && ctx?.agent ? (
+          {interactive && ctx?.agentKey && ctx?.deviceId ? (
             <PocketButton
               size="sm"
               variant="ghost"
               onPress={() => {
-                void call(ctx.agent!.deviceId, "terminal.keys", { agent: ctx.agent!.key, keys: ["esc"] }).catch(() => {});
-                if (row.captureId) useCapturedCommands.getState().markPanelClosed(ctx.agent!.key, row.captureId);
+                void call(ctx.deviceId!, "terminal.keys", { agent: ctx.agentKey!, keys: ["esc"] }).catch(() => {});
+                if (row.captureId) useCapturedCommands.getState().markPanelClosed(ctx.agentKey!, row.captureId);
               }}
             >
               关闭面板 (Esc)
@@ -1125,7 +839,7 @@ function MobileCommandCard({
       ) : null}
     </View>
   );
-}
+});
 
 const renderRow: ListRenderItem<ListRow> = ({ item }) => {
   switch (item.type) {
@@ -1158,11 +872,13 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
     case "thinking":
       return <ThinkingPill text={item.text} defaultOpen={item.defaultOpen} />;
     case "tool":
-      return <ToolCard call={item.call} result={item.result} />;
+      return <ToolCard call={item.call} result={item.result} orphaned={item.orphaned} />;
     case "command_result":
       return <MobileCommandCard row={item} />;
     case "compact_notice":
-      return <ModelSwitchBanner label={item.summary} ts={item.ts} />;
+      return <CompactNoticeDivider summary={item.summary} ts={item.ts} />;
+    case "session_cleared":
+      return <SessionClearedDivider label={item.label} ts={item.ts} />;
     case "turn_end":
       return null;
     case "model_switch":
@@ -1221,6 +937,7 @@ function ShellChatView({ agent, active, bottomInset }: { agent: Agent; active: b
   const sendsAll = usePending((s) => s.byAgent[agent.key]);
   const patchSend = usePending((s) => s.update);
   const hasRecentSend = Boolean(sendsAll?.some((s) => Date.now() - s.ts < 15_000));
+  const shellBaselineTurnCountRef = useRef<Map<string, number>>(new Map());
 
   const q = useQuery({
     queryKey: ["terminal.read", agent.key],
@@ -1231,6 +948,7 @@ function ShellChatView({ agent, active, bottomInset }: { agent: Agent; active: b
 
   useEffect(() => {
     setLiveScreen("");
+    shellBaselineTurnCountRef.current.clear();
   }, [agent.key]);
 
   useEffect(() => {
@@ -1258,29 +976,31 @@ function ShellChatView({ agent, active, bottomInset }: { agent: Agent; active: b
   const rawText = liveScreen || q.data?.text || q.data?.ansi || "";
   const parsed = useMemo(() => parseTerminalChatTranscript(rawText), [rawText]);
 
-  const matchedIds = useMemo(() => {
-    if (!sendsAll?.length || !parsed.turns.length) return [];
-    const hit: string[] = [];
-    for (const s of sendsAll) {
-      if (parsed.turns.some((t) => shellTurnMatchesCommand(t, s.text))) hit.push(s.id);
+  const shellRec = useMemo(() => {
+    const baselines = shellBaselineTurnCountRef.current;
+    const activeIds = new Set<string>();
+    for (const s of sendsAll ?? []) {
+      activeIds.add(s.id);
+      if (!baselines.has(s.id)) {
+        // Only count pre-existing turns when the send is brand new; persisted uncertain sends start at 0.
+        baselines.set(s.id, s.state === "sending" ? parsed.turns.length : 0);
+      }
     }
-    return hit;
+    for (const id of baselines.keys()) {
+      if (!activeIds.has(id)) baselines.delete(id);
+    }
+    return reconcileShellPendingSends(sendsAll ?? [], parsed.turns, baselines);
   }, [parsed.turns, sendsAll]);
 
   useEffect(() => {
-    if (!matchedIds.length) return;
-    const matched = sendsAll?.filter((s) => matchedIds.includes(s.id) && s.state !== "sent") ?? [];
+    if (!shellRec.matchedIds.length) return;
+    const matchedSet = new Set(shellRec.matchedIds);
+    const matched = sendsAll?.filter((s) => matchedSet.has(s.id) && s.state !== "sent") ?? [];
     for (const m of matched) patchSend(agent.key, m.id, { state: "sent", error: undefined });
-    const dropIds = (sendsAll ?? [])
-      .filter((s) => matchedIds.includes(s.id) && parsed.turns.some((t) => shellTurnMatchesCommand(t, s.text) && (t.hasNextPrompt || t.outputLines.length > 0)))
-      .map((s) => s.id);
-    if (dropIds.length) forget(agent.key, dropIds);
-  }, [agent.key, matchedIds, parsed.turns, patchSend, sendsAll]);
+    if (shellRec.dropIds.length) forget(agent.key, shellRec.dropIds);
+  }, [agent.key, shellRec, patchSend, sendsAll]);
 
-  const unmatchedPending = useMemo(
-    () => (sendsAll ?? []).filter((s) => !parsed.turns.some((t) => shellTurnMatchesCommand(t, s.text))),
-    [parsed.turns, sendsAll],
-  );
+  const unmatchedPending = shellRec.unmatched;
 
   if (q.isLoading && !rawText) {
     return (
@@ -1371,15 +1091,16 @@ function SessionChatView({
   onOpenFile?: (target: ParsedFileTarget) => void;
 }) {
   const p = usePalette();
+  const qc = useQueryClient();
   const [older, setOlder] = useState<ConvEvent[]>([]);
   const [olderCursor, setOlderCursor] = useState<string | null | undefined>(undefined);
   const [loadingOlder, setLoadingOlder] = useState(false);
 
   // The session the agent is on. A new one (a fresh start, `/clear`) is another conversation: its file
-  // positions do not continue the old one's. A moment without a match keeps the last one, but only
-  // while the same program runs: when the terminal runs another one (agy quit, codex started; or back
-  // at the shell), the chat follows the terminal and never shows the previous program's conversation.
+  // positions do not continue the old one's. Clean `/clear` resets track `sessionClearedAt` separately
+  // from process crashes (`exitedToShell`) so `/clear` never displays the crash recovery banner.
   const exitedToShell = Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
+  const sessionClearedAt = agent.sessionClearedAt;
   const program = (exitedToShell ? "shell" : agentProgram(agent)) ?? undefined;
   const initialSessionTrack = createInitialMobileSessionState({
     agentKey: agent.key,
@@ -1387,19 +1108,34 @@ function SessionChatView({
     program,
     exitedToShell,
     sub,
+    sessionClearedAt,
   });
   const [sessionEnded, setSessionEnded] = useState(() => initialSessionTrack.sessionEnded);
+  const [sessionCleared, setSessionCleared] = useState(() => initialSessionTrack.sessionCleared);
   const [sessionState, setSessionState] = useState<MobileSessionState>(() => initialSessionTrack.sessionState);
-  const transition = resolveMobileSessionTransition(sessionState, sessionEnded, {
-    agentKey: agent.key,
-    agentSessionKey: agent.sessionKey,
-    program,
-    exitedToShell,
-    sub,
-  });
+  const transition = resolveMobileSessionTransition(
+    sessionState,
+    sessionEnded,
+    {
+      agentKey: agent.key,
+      agentSessionKey: agent.sessionKey,
+      program,
+      exitedToShell,
+      sub,
+      sessionClearedAt,
+    },
+    sessionCleared,
+  );
   let session = transition.session;
   if (transition.stateChanged) setSessionState(transition.nextState);
   if (transition.endedChanged) setSessionEnded(transition.nextEnded);
+  if (transition.clearedChanged) setSessionCleared(transition.nextCleared);
+  const sessionClearedRef = useRef(transition.nextCleared);
+  sessionClearedRef.current = transition.nextCleared;
+  const [clearedNotice, setClearedNotice] = useState<MobileSessionResetNotice | null>(() =>
+    !sub ? (getMobileSessionReset(agent.key) ?? null) : null,
+  );
+  const lastClearedAtRef = useRef<number | undefined>(initialSessionTrack.sessionState.clearedAt);
   const [streamState, setStreamState] = useState<"connecting" | "live" | "stale" | "error">("connecting");
   const [waitingForSession, setWaitingForSession] = useState(() => !sub && !agent.sessionKey);
   const linkOnline = useLive((s) => s.link === "online");
@@ -1440,6 +1176,7 @@ function SessionChatView({
         propSession: prev.agentKey === agent.key ? prev.propSession : agent.sessionKey,
         session: resSessionKey,
         program: prev.program,
+        ...(prev.clearedAt !== undefined ? { clearedAt: prev.clearedAt } : {}),
       }));
     }
     setSynced({ conv, page: effectivePageData });
@@ -1476,6 +1213,54 @@ function SessionChatView({
     sub: sub ?? null,
     session: effectiveSession ?? null,
   };
+  useEffect(() => {
+    setClearedNotice(!sub ? (getMobileSessionReset(agent.key) ?? null) : null);
+    lastClearedAtRef.current = agent.sessionClearedAt;
+  }, [agent.key, sub]);
+  useEffect(() => {
+    if (sub) return;
+    if (typeof sessionClearedAt !== "number" || sessionClearedAt <= 0 || sessionClearedAt === lastClearedAtRef.current) {
+      return;
+    }
+    lastClearedAtRef.current = sessionClearedAt;
+    setLiveEvents([]);
+    setOlder([]);
+    setOlderCursor(undefined);
+    setSessionEnded(false);
+    setSessionCleared(true);
+    qc.removeQueries({ queryKey: ["session.events", agent.key] });
+    forgetAllForAgent(agent.key);
+    useCapturedCommands.getState().clearAgent(agent.key);
+    clearMobileQueueForAgent(agent.key);
+    const existing = getMobileSessionReset(agent.key);
+    setClearedNotice(
+      existing && Math.abs(existing.boundaryTs - sessionClearedAt) < 15_000
+        ? existing
+        : { seq: sessionClearedAt, command: "/clear", boundaryTs: sessionClearedAt, notice: "已开启新对话" },
+    );
+  }, [agent.key, sub, sessionClearedAt, qc]);
+  useEffect(() => {
+    if (sub) return;
+    return subscribeMobileSessionReset(agent.key, (notice) => {
+      lastClearedAtRef.current = notice.boundaryTs;
+      setLiveEvents([]);
+      setOlder([]);
+      setOlderCursor(undefined);
+      setSessionEnded(false);
+      setSessionCleared(true);
+      setClearedNotice(notice);
+      setAnchorId(null);
+      stick.current = true;
+      qc.removeQueries({ queryKey: ["session.events", agent.key] });
+      setSessionState((prev) => ({
+        agentKey: agent.key,
+        propSession: prev.agentKey === agent.key ? prev.propSession : agent.sessionKey,
+        session: notice.nextSessionKey ?? undefined,
+        program: prev.program ?? program,
+        clearedAt: notice.boundaryTs,
+      }));
+    });
+  }, [agent.key, agent.sessionKey, program, sub, qc]);
   const [attempt, setAttempt] = useState(0);
   const failures = useRef(0);
   const hasPageDataRef = useRef(q.data !== undefined);
@@ -1499,6 +1284,16 @@ function SessionChatView({
     let pageSettled = hasPageDataRef.current;
     let buffered: ConvEvent[] = [];
     let bufferTimer: ReturnType<typeof setTimeout> | undefined;
+    let liveBatch: ConvEvent[] = [];
+    let liveFlushTimer: ReturnType<typeof setTimeout> | undefined;
+    const flushLiveBatch = () => {
+      clearTimeout(liveFlushTimer);
+      liveFlushTimer = undefined;
+      if (!liveBatch.length) return;
+      const batch = liveBatch;
+      liveBatch = [];
+      setLiveEvents((old) => mergeEvents(old, batch));
+    };
     const flushBuffer = () => {
       clearTimeout(bufferTimer);
       bufferTimer = undefined;
@@ -1521,8 +1316,52 @@ function SessionChatView({
           buffered.push(e);
           if (hasPageDataRef.current) flushBuffer();
         } else {
-          setLiveEvents((old) => mergeEvents(old, [e]));
+          // M1: coalesce rapid streaming SSE frames into a 16ms frame batch.
+          liveBatch.push(e);
+          if (!liveFlushTimer) liveFlushTimer = setTimeout(flushLiveBatch, 16);
         }
+        setStreamState("live");
+      } else if (event?.kind === "session_cleared" && !sub) {
+        clearTimeout(bufferTimer);
+        clearTimeout(liveFlushTimer);
+        bufferTimer = undefined;
+        liveFlushTimer = undefined;
+        buffered = [];
+        liveBatch = [];
+        const bTs = typeof event.boundaryTs === "number" && event.boundaryTs > 0 ? event.boundaryTs : Date.now();
+        triggerMobileSessionReset(agent.key, {
+          command: event.command || "/clear",
+          boundaryTs: bTs,
+          notice: "已开启新对话",
+          nextSessionKey: event.nextSessionKey ?? null,
+        });
+        setStreamState("live");
+      } else if (event?.kind === "session_replace" && !sub) {
+        clearTimeout(bufferTimer);
+        clearTimeout(liveFlushTimer);
+        bufferTimer = undefined;
+        liveFlushTimer = undefined;
+        buffered = [];
+        liveBatch = [];
+        const nextEvents = Array.isArray(event.events) ? mergeEvents([], event.events as ConvEvent[]) : [];
+        const isClear = event.reason === "clear";
+        const bTs = typeof event.boundaryTs === "number" && event.boundaryTs > 0 ? event.boundaryTs : (event.at || Date.now());
+        setLiveEvents(nextEvents);
+        setOlder([]);
+        setOlderCursor(undefined);
+        setSessionEnded(false);
+        if (isClear) {
+          lastClearedAtRef.current = bTs;
+          setSessionCleared(true);
+          setClearedNotice({ seq: bTs, command: "/clear", boundaryTs: bTs, notice: "已开启新对话", nextSessionKey: event.sessionKey || null });
+        }
+        setSessionState((prev) => ({
+          agentKey: agent.key,
+          propSession: prev.agentKey === agent.key ? prev.propSession : agent.sessionKey,
+          session: event.sessionKey || undefined,
+          program: prev.program ?? program,
+          ...(isClear ? { clearedAt: bTs } : prev.clearedAt !== undefined ? { clearedAt: prev.clearedAt } : {}),
+        }));
         setStreamState("live");
       } else if (event?.kind === "stale") setStreamState("stale");
       else if (event?.kind === "alive") setStreamState("live");
@@ -1530,17 +1369,19 @@ function SessionChatView({
       const noSession = state.code === "not_found" && !sub;
       if (state.code === "not_found" && !sub) {
         const hadActive = Boolean(session || liveEventsRef.current.length > 0);
+        const cleanCleared = sessionClearedRef.current && !exitedToShell;
         setSessionState((prev) => ({
           agentKey: agent.key,
           propSession: agent.sessionKey,
           session: undefined,
           program: program ?? prev.program,
+          ...(prev.clearedAt !== undefined ? { clearedAt: prev.clearedAt } : {}),
         }));
         setLiveEvents([]);
         setOlder([]);
         setOlderCursor(undefined);
         recordMobileSessionEvents(agent.key, []);
-        setSessionEnded(hadActive || exitedToShell);
+        setSessionEnded(cleanCleared ? false : (hadActive || exitedToShell));
       }
       setWaitingForSession(noSession);
       setStreamState(state.status === "open" ? "live" : "error");
@@ -1571,6 +1412,7 @@ function SessionChatView({
     return () => {
       clearTimeout(retry);
       clearTimeout(bufferTimer);
+      clearTimeout(liveFlushTimer);
       if (flushBufferedRef.current === flushBuffer) flushBufferedRef.current = null;
       stop();
     };
@@ -1602,36 +1444,45 @@ function SessionChatView({
     },
     [onOpenFile],
   );
+  const trailRef = useRef(trail);
+  trailRef.current = trail;
+  const openSubCb = useCallback((s: SubSession) => openSub(agent.key, trailRef.current, s), [agent.key]);
   const subCtx = useMemo(() => {
     const byCall = new Map<string, SubSession>();
     for (const s of kids.data?.sessions ?? []) if (s.parentCall) byCall.set(s.parentCall, s);
     return {
       byCall,
-      open: (s: SubSession) => openSub(agent.key, trail, s),
-      agent,
+      open: openSubCb,
+      agentKey: agent.key,
+      deviceId: agent.deviceId,
       onSwitchToTerminal,
       onOpenFile,
       onLinkPress: handleLinkPress,
     };
-  }, [kids.data, agent, trail, onSwitchToTerminal, onOpenFile, handleLinkPress]);
+  }, [kids.data?.sessions, agent.key, agent.deviceId, openSubCb, onSwitchToTerminal, onOpenFile, handleLinkPress]);
 
-  const events = useMemo(() => {
-    const seen = new Set(liveEvents.map((e) => e.id));
-    return [...older.filter((e) => !seen.has(e.id)), ...liveEvents];
-  }, [older, liveEvents]);
+  const events = useMemo(() => combineOlderAndLiveEvents(older, liveEvents), [older, liveEvents]);
 
   // Messages sent from this phone show at once and give way to the session's own copy (lib/outbox).
   const sendsAll = usePending((s) => (sub ? undefined : s.byAgent[agent.key]));
+  const hasSends = Boolean(sendsAll?.length);
   const patchSend = usePending((s) => s.update);
   const [nowTick, setNowTick] = useState(() => Date.now());
   useEffect(() => {
-    if (!sendsAll?.length && agent.status !== "working") return;
-    const t = setInterval(() => setNowTick(Date.now()), 5000);
+    if (!hasSends && agent.status !== "working") return;
+    const intervalMs = hasSends ? 1000 : 5000;
+    const t = setInterval(() => setNowTick(Date.now()), intervalMs);
     return () => clearInterval(t);
-  }, [sendsAll?.length, agent.status]);
+  }, [hasSends, agent.status]);
   const chatDisplayMode = useSettings((s) => s.chatDisplayMode);
   const capturedCommands = useCapturedCommands((s) => s.byAgent[agent.key]);
-  const folded = useMemo(() => foldEvents(events, chatDisplayMode), [events, chatDisplayMode]);
+  const folded = useMemo(
+    () =>
+      foldEvents(events, chatDisplayMode, {
+        isAskResult: (output, questions) => isAskQuestionResultOutput(output, questions),
+      }),
+    [events, chatDisplayMode],
+  );
   const convForFollow = useMemo(
     () =>
       folded.map((r) => ({
@@ -1639,12 +1490,22 @@ function SessionChatView({
         id: r.id,
         ts: "ts" in r ? r.ts : undefined,
         text: "text" in r ? r.text : undefined,
-        summary: r.type === "system" ? r.summary : r.type === "command_result" ? r.command : undefined,
+        summary:
+          r.type === "system" || r.type === "compact_notice"
+            ? r.summary
+            : r.type === "command_result"
+              ? r.command
+              : undefined,
         label: r.type === "model_switch" ? r.label : undefined,
+        notes: r.type === "tools" ? r.notes : undefined,
       })),
     [folded],
   );
-  const sends = useMemo(() => followSends(sendsAll ?? [], convForFollow, { status: agent.status, queued: agent.queued }, nowTick), [sendsAll, convForFollow, agent.status, agent.queued, nowTick]);
+  const followNow = hasSends ? nowTick : 0;
+  const sends = useMemo(
+    () => followSends(sendsAll ?? [], convForFollow, { status: agent.status, queued: agent.queued, harness: agent.harness }, followNow),
+    [sendsAll, convForFollow, agent.status, agent.queued, agent.harness, followNow],
+  );
   useEffect(() => {
     for (const x of sends.patches) patchSend(agent.key, x.id, x.patch);
     if (sends.drop.length) forget(agent.key, sends.drop);
@@ -1666,30 +1527,19 @@ function SessionChatView({
     [rawTerminalQueued, sendsAll],
   );
 
-  // Inverted list: newest first. The session's copy of a message from this phone keeps its bubble's key.
+  // Inverted list: newest first. Reconciles echoes, interleaves captured commands chronologically,
+  // deduplicates Claude /cost double cards, and inserts clean session-reset dividers.
   const rows = useMemo(
     () =>
-      [
-        ...folded.map((r): Row => {
-          const x = r.type === "user" ? sends.echoes.get(r.id) : undefined;
-          return r.type === "user" && x ? { ...r, id: x.id, pictures: x.pictures } : r;
-        }),
-        ...sends.shown.map((x): Row => ({ type: "pending", id: x.id, text: x.text, ts: x.ts, pictures: x.pictures, send: x, agentKey: agent.key })),
-        ...(capturedCommands ?? []).map(
-          (c): Row => ({
-            type: "command_result",
-            id: c.id,
-            captureId: c.id,
-            command: c.command,
-            text: c.output,
-            isError: c.isError,
-            panelState: c.panelState,
-            ts: c.ts,
-          }),
-        ),
-        ...terminalQueuedItems.map((text, idx): Row => ({ type: "terminal_queued", id: `term-q-${idx}-${text.slice(0, 24)}`, text })),
-      ].reverse(),
-    [folded, sends, agent.key, capturedCommands, terminalQueuedItems],
+      interleaveMobileRows({
+        folded,
+        sends,
+        agentKey: agent.key,
+        capturedCommands,
+        terminalQueuedItems,
+        clearedNotice: sub ? null : clearedNotice,
+      }),
+    [folded, sends, agent.key, capturedCommands, terminalQueuedItems, sub, clearedNotice],
   );
   const working = !sub && agent.status === "working";
   const [stopping, setStopping] = useState(false);
@@ -1815,19 +1665,32 @@ function SessionChatView({
   const atBottom = edges.bottom;
   const atTop = !more && edges.top;
   // Unread: the newest row id when the user left the bottom; rows before it (newer) are new.
+  // CLI-P2-04: migrate anchorId if a standalone tool row (`t1`) folds into a `tools` group (`g-t1`).
   const [anchorId, setAnchorId] = useState<string | null>(null);
-  const anchorNow = atBottom ? null : (anchorId ?? rows[0]?.id ?? null);
-  if (anchorNow !== anchorId) setAnchorId(anchorNow);
-  const unread = anchorId ? Math.max(0, rows.findIndex((r) => r.id === anchorId)) : 0;
+  const anchorTarget = atBottom ? null : (anchorId ?? rows[0]?.id ?? null);
+  const { unread, resolvedAnchorId } = resolveUnreadAnchor(rows, anchorTarget);
+  if (resolvedAnchorId !== anchorId) setAnchorId(resolvedAnchorId);
   // Away from the newest message, rows that arrive wait below until the reader comes back (the jump button
   // counts them): FlashList keeps row sizes by position, so a row inserted under a reader would shift the
   // rows on screen for a frame or two. Rows already shown still grow in place, and keepReading holds the view.
   const data = useMemo((): ListRow[] => [end, ...(unread ? rows.slice(unread) : rows)], [end, rows, unread]);
 
+  const mountedRef = useRef(true);
+  const jumpTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      for (const timerId of jumpTimersRef.current) clearTimeout(timerId);
+      jumpTimersRef.current = [];
+    };
+  }, []);
+
   /** Fetch one older page; returns the next cursor (null at the beginning). */
   async function fetchOlder(before: string, limit: number): Promise<{ next: string | null; count: number }> {
     const req = sessionGuardRef.current;
     const res = await call(agent.deviceId, "session.events", { agent: req.agentKey, sub, limit, before });
+    if (!mountedRef.current) return { next: null, count: 0 };
     const cur = sessionGuardRef.current;
     if (cur.agentKey !== req.agentKey || cur.sub !== req.sub || cur.session !== req.session) {
       return { next: null, count: 0 };
@@ -1837,7 +1700,8 @@ function SessionChatView({
     if (resSession && expectedSession && resSession !== expectedSession) {
       return { next: null, count: 0 };
     }
-    setOlder((o) => [...res.events, ...o]);
+    // CLI-P1-07: deduplicate overlapping older pages before prepending to avoid duplicate FlashList keys.
+    setOlder((o) => prependOlderEvents(o, res.events));
     const next = res.more ? res.nextBefore ?? res.events[0]?.pos ?? null : null;
     setOlderCursor(next);
     return { next, count: res.events.length };
@@ -1854,13 +1718,14 @@ function SessionChatView({
       /* next scroll retries */
     } finally {
       busyRef.current = false;
-      setLoadingOlder(false);
+      if (mountedRef.current) setLoadingOlder(false);
     }
   }
 
   /** Load pages (300 each) until the beginning or ~5000 events, then scroll to the very top. */
   async function jumpToStart() {
-    if (busyRef.current) return;
+    if (busyRef.current || !mountedRef.current) return;
+    const req = sessionGuardRef.current;
     busyRef.current = true;
     let cursor: string | null = more ? olderCursor ?? q.data?.nextBefore ?? events[0]?.pos ?? null : null;
     let total = events.length;
@@ -1868,24 +1733,40 @@ function SessionChatView({
     setCapped(false);
     try {
       while (cursor && total < JUMP_CAP) {
+        if (!mountedRef.current) return;
+        const curBefore = sessionGuardRef.current;
+        if (curBefore.agentKey !== req.agentKey || curBefore.sub !== req.sub || curBefore.session !== req.session) {
+          return;
+        }
         const r = await fetchOlder(cursor, 300);
+        if (!mountedRef.current) return;
+        const curAfter = sessionGuardRef.current;
+        if (curAfter.agentKey !== req.agentKey || curAfter.sub !== req.sub || curAfter.session !== req.session) {
+          return;
+        }
         total += r.count;
         cursor = r.count ? r.next : null;
         setJumping({ loaded: total });
       }
-      if (cursor) setCapped(true);
+      if (cursor && mountedRef.current) setCapped(true);
     } catch {
       /* show what we have */
     } finally {
       busyRef.current = false;
+      if (!mountedRef.current) return;
       setJumping(null);
       toTopUntil.current = Date.now() + 4000;
       stick.current = false;
       hold.current = null;
-      setTimeout(() => listRef.current?.scrollToEnd({ animated: false }), 120);
-      setTimeout(() => {
+      const t1 = setTimeout(() => {
+        if (!mountedRef.current) return;
+        listRef.current?.scrollToEnd({ animated: false });
+      }, 120);
+      const t2 = setTimeout(() => {
+        if (!mountedRef.current) return;
         if (!stick.current && !dragging.current) captureHold();
       }, 4100);
+      jumpTimersRef.current.push(t1, t2);
     }
   }
 
@@ -1966,7 +1847,6 @@ function SessionChatView({
             ) : null
           }
           keyboardDismissMode="interactive"
-          extraData={subCtx}
         />
         {/* A new agent has no conversation until its first turn, or previous session exited/crashed. */}
         {!sub && !rows.length && !q.isLoading ? (
@@ -1976,15 +1856,25 @@ function SessionChatView({
           >
             <EmptyState
               mood={showEndedRecovery ? "waiting" : working ? "default" : "waiting"}
-              title={showEndedRecovery ? "终端会话已退出" : working ? "它开始干活了" : "还没有对话"}
+              title={
+                showEndedRecovery
+                  ? "终端会话已退出"
+                  : sessionCleared
+                    ? "已开启新对话"
+                    : working
+                      ? "它开始干活了"
+                      : "还没有对话"
+              }
               body={
                 showEndedRecovery
                   ? "原会话进程已退出或崩溃，旧对话画面已清空。可切到终端检查，或在下方发消息重新开始。"
-                  : working
-                    ? "第一条消息一到，就会出现在这里。"
-                    : waitingForSession
-                      ? "它刚开好，还在等第一句话。在下面说一句，对话就从这里开始。"
-                      : "在下面说一句，对话就会出现在这里。"
+                  : sessionCleared
+                    ? "旧对话记录已清空，在下面发一句即可开始新的会话。"
+                    : working
+                      ? "第一条消息一到，就会出现在这里。"
+                      : waitingForSession
+                        ? "它刚开好，还在等第一句话。在下面说一句，对话就从这里开始。"
+                        : "在下面说一句，对话就会出现在这里。"
               }
               action={
                 showEndedRecovery && onSwitchToTerminal ? (
@@ -2068,17 +1958,9 @@ function SessionChatView({
 }
 
 const JUMP_CAP = 5000;
-const KEEP_EVENTS = 4000;
 
 function posOf(e: ConvEvent): bigint | null {
   return e.pos && /^\d+$/.test(e.pos) ? BigInt(e.pos) : null;
-}
-
-/** Union by id (newer copy wins), in conversation order. */
-function mergeEvents(old: ConvEvent[], add: ConvEvent[]): ConvEvent[] {
-  const byId = new Map(old.map((e) => [e.id, e]));
-  for (const e of add) byId.set(e.id, e);
-  return [...byId.values()].sort(compareConvEvents).slice(-KEEP_EVENTS);
 }
 
 function workedFor(ms: number): string {

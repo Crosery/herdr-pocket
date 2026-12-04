@@ -1,6 +1,7 @@
 import { AppState, type AppStateStatus, type NativeEventSubscription } from "react-native";
 import {
   PROTOCOL_VERSION,
+  type Agent,
   type ClientFrame,
   type Device,
   type DeviceKind,
@@ -32,6 +33,122 @@ import {
   type MobileHeartbeatController,
 } from "./netResilience";
 import { notifyReleaseAvailable } from "./update";
+
+function shallowEqualInteraction(a: Agent["interaction"], b: Agent["interaction"]): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (
+    a.kind !== b.kind ||
+    a.prompt !== b.prompt ||
+    a.multiSelect !== b.multiSelect ||
+    a.source !== b.source
+  ) {
+    return false;
+  }
+  const ac = a.choices;
+  const bc = b.choices;
+  if (ac === bc) return true;
+  if (!ac || !bc || ac.length !== bc.length) return false;
+  for (let i = 0; i < ac.length; i += 1) {
+    const x = ac[i]!;
+    const y = bc[i]!;
+    if (
+      x.key !== y.key ||
+      x.label !== y.label ||
+      x.selected !== y.selected ||
+      x.checked !== y.checked
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function shallowEqualAgent(a: Agent, b: Agent): boolean {
+  if (a === b) return true;
+  if (
+    a.key !== b.key ||
+    a.deviceId !== b.deviceId ||
+    a.source !== b.source ||
+    a.localId !== b.localId ||
+    a.status !== b.status ||
+    a.statusKind !== b.statusKind ||
+    a.statusSince !== b.statusSince ||
+    a.statusNote !== b.statusNote ||
+    a.subscreen !== b.subscreen ||
+    a.errored !== b.errored ||
+    a.turn !== b.turn ||
+    a.title !== b.title ||
+    a.name !== b.name ||
+    a.where !== b.where ||
+    a.cwd !== b.cwd ||
+    a.model !== b.model ||
+    a.thinkingLevel !== b.thinkingLevel ||
+    a.preview !== b.preview ||
+    a.costUsd !== b.costUsd ||
+    a.contextTokens !== b.contextTokens ||
+    a.contextLimit !== b.contextLimit ||
+    a.cacheHitPct !== b.cacheHitPct ||
+    a.subagents !== b.subagents ||
+    a.subagentsWorking !== b.subagentsWorking ||
+    a.queued !== b.queued ||
+    a.queuedText !== b.queuedText ||
+    a.queuedSince !== b.queuedSince ||
+    a.sessionKey !== b.sessionKey ||
+    a.sessionClearedAt !== b.sessionClearedAt ||
+    a.harness !== b.harness ||
+    a.isShell !== b.isShell ||
+    a.exitedToShell !== b.exitedToShell ||
+    a.programPid !== b.programPid ||
+    a.updatedAt !== b.updatedAt
+  ) {
+    return false;
+  }
+  if (!shallowEqualInteraction(a.interaction, b.interaction)) {
+    return false;
+  }
+  const aq = a.queuedItems;
+  const bq = b.queuedItems;
+  if (aq !== bq) {
+    if (!aq || !bq || aq.length !== bq.length) return false;
+    for (let i = 0; i < aq.length; i += 1) {
+      if (aq[i] !== bq[i]) return false;
+    }
+  }
+  const ap = a.listeningPorts;
+  const bp = b.listeningPorts;
+  if (ap === bp) return true;
+  if (!ap || !bp || ap.length !== bp.length) return false;
+  for (let i = 0; i < ap.length; i += 1) {
+    const x = ap[i]!;
+    const y = bp[i]!;
+    if (x.port !== y.port || x.pid !== y.pid || x.protocol !== y.protocol || x.title !== y.title || x.url !== y.url) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Structural-sharing reconciliation for host agent lists (M2):
+ * preserves strict `===` references for unchanged `Agent` objects and returns
+ * `prevList` verbatim when every item is unchanged so FlashList & selectors stay quiet.
+ */
+export function reconcileAgentList(prevList: Agent[] | undefined, nextList: Agent[]): Agent[] {
+  if (!prevList || prevList.length === 0) return nextList;
+  const prevByKey = new Map(prevList.map((a) => [a.key, a] as const));
+  let allSame = prevList.length === nextList.length;
+  const out = nextList.map((nextItem, i) => {
+    const prevItem = prevByKey.get(nextItem.key);
+    if (prevItem && shallowEqualAgent(prevItem, nextItem)) {
+      if (allSame && prevList[i] !== prevItem) allSame = false;
+      return prevItem;
+    }
+    allSame = false;
+    return nextItem;
+  });
+  return allSame ? prevList : out;
+}
 
 export class RelayError extends Error {
   code: RpcError["code"];
@@ -210,10 +327,12 @@ class SocketLink implements Link {
     });
     this.open();
     this.pingTimer = setInterval(() => {
+      if (this.closed) return;
       this.ping();
       this.tryDirectAll(false);
     }, 20_000);
     this.appSub = AppState.addEventListener("change", (s: AppStateStatus) => {
+      if (this.closed) return;
       if (s !== "active") {
         // Timers stop in the background; a pong check started now would only misfire on return.
         this.clearPongWait();
@@ -234,14 +353,37 @@ class SocketLink implements Link {
     return `${this.server.replace(/^http/i, "ws")}/v1/ws`;
   }
 
+  private detachWs(ws: WebSocket | null) {
+    if (!ws) return;
+    ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+    try {
+      ws.close();
+    } catch {
+      /* ignore already-closed socket */
+    }
+  }
+
   private open() {
     if (this.closed) return;
     useLive.setState({ link: "connecting" });
     this.welcomed = false;
-    // The token rides in a header (React Native's third argument): a URL ends up in reverse-proxy access logs.
-    const ws = new (WebSocket as unknown as RNWebSocket)(this.url(), null, { headers: { Authorization: `Bearer ${this.token}` } });
+    // Guard `new WebSocket(...)` against malformed URLs so reconnect chain stays alive (CLI-P1-12).
+    let ws: WebSocket;
+    try {
+      // The token rides in a header (React Native's third argument): a URL ends up in reverse-proxy access logs.
+      ws = new (WebSocket as unknown as RNWebSocket)(this.url(), null, { headers: { Authorization: `Bearer ${this.token}` } });
+    } catch (e) {
+      applog("warn", "link", `WebSocket construction failed: ${(e as Error)?.message ?? String(e)}`);
+      useLive.setState({ link: "offline" });
+      if (!this.closed) {
+        const delayMs = computeMobileBackoffMs(this.reconnectAttempt++);
+        this.retryTimer = setTimeout(() => this.open(), delayMs);
+      }
+      return;
+    }
     this.ws = ws;
     ws.onopen = () => {
+      if (this.closed || this.ws !== ws) return;
       applog("info", "link", "socket open");
       this.reconnectAttempt = 0;
       this.hb.reset();
@@ -259,6 +401,7 @@ class SocketLink implements Link {
       this.ping();
     };
     ws.onmessage = (ev) => {
+      if (this.closed || this.ws !== ws) return;
       this.hb.onInboundActivity();
       let frame: ServerFrame;
       try {
@@ -300,24 +443,41 @@ class SocketLink implements Link {
     };
   }
 
+  /** Permanently tears down socket, timers, AppState listener & direct links on token revocation (CLI-P1-12). */
   private revoked() {
     applog("error", "link", "this phone's token was revoked or refused");
-    if (this.retryTimer) clearTimeout(this.retryTimer);
-    this.retryTimer = null;
-    useLive.setState({ link: "unauthorized", lastError: "这台手机的授权已失效，请重新配对" });
+    this.closed = true;
+    this.clearPongWait();
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    this.appSub?.remove();
+    this.appSub = null;
+    for (const d of [...this.direct.values()]) d.close();
+    this.direct.clear();
+    this.directTry.clear();
+    this.lastGoodDirectAddr.clear();
+    const prevWs = this.ws;
+    this.ws = null;
+    this.detachWs(prevWs);
+    this.failPending("unauthorized", "这台手机的授权已失效，请重新配对");
+    useLive.setState({ link: "unauthorized", direct: {}, lastError: "这台手机的授权已失效，请重新配对" });
   }
 
   private reconnectNow() {
+    if (this.closed) return;
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
     this.clearPongWait();
     this.reconnectAttempt = 0;
     const prevWs = this.ws;
     this.ws = null;
-    if (prevWs) {
-      prevWs.onopen = prevWs.onmessage = prevWs.onclose = prevWs.onerror = null;
-      prevWs.close();
-    }
+    this.detachWs(prevWs);
     // Calls sent on the old socket will never be answered: fail them now so they are asked again on the new one.
     this.failPending("offline", "连接断开了");
     this.notifyRelayStreamsDown("offline", "连接断开了");
@@ -340,6 +500,7 @@ class SocketLink implements Link {
   }
 
   private onFrame(f: ServerFrame) {
+    if (this.closed) return;
     switch (f.type) {
       case "welcome": {
         this.welcomed = true;
@@ -370,8 +531,13 @@ class SocketLink implements Link {
         break;
       case "snapshot": {
         const devices = Object.fromEntries(f.devices.map((d) => [d.id, d]));
-        const agents: Record<string, typeof f.agents> = {};
-        for (const a of f.agents) (agents[a.deviceId] ??= []).push(a);
+        const grouped: Record<string, Agent[]> = {};
+        for (const a of f.agents) (grouped[a.deviceId] ??= []).push(a);
+        const prevAgents = useLive.getState().agents;
+        const agents: Record<string, Agent[]> = {};
+        for (const [devId, list] of Object.entries(grouped)) {
+          agents[devId] = reconcileAgentList(prevAgents[devId], list);
+        }
         useLive.setState({ devices, agents, link: "online" });
         this.tryDirectAll(false);
         break;
@@ -380,17 +546,32 @@ class SocketLink implements Link {
         useLive.setState((s) => ({ devices: { ...s.devices, [f.device.id]: f.device } }));
         if (f.device.kind === "host" && f.device.online) this.tryDirect(f.device.id, true);
         break;
-      case "device_removed":
+      case "device_removed": {
+        const removedDirect = this.direct.get(f.id);
+        if (removedDirect) {
+          this.direct.delete(f.id);
+          removedDirect.close();
+        }
+        this.directTry.delete(f.id);
+        this.lastGoodDirectAddr.delete(f.id);
         useLive.setState((s) => {
           const devices = { ...s.devices };
           const agents = { ...s.agents };
+          const direct = { ...s.direct };
           delete devices[f.id];
           delete agents[f.id];
-          return { devices, agents };
+          delete direct[f.id];
+          return { devices, agents, direct };
         });
         break;
+      }
       case "agents":
-        useLive.setState((s) => ({ agents: { ...s.agents, [f.deviceId]: f.agents } }));
+        useLive.setState((s) => {
+          const prev = s.agents[f.deviceId];
+          const next = reconcileAgentList(prev, f.agents);
+          if (next === prev) return s;
+          return { agents: { ...s.agents, [f.deviceId]: next } };
+        });
         break;
       case "stream_open": {
         const s = this.streams.get(f.id);
@@ -446,7 +627,7 @@ class SocketLink implements Link {
   }
 
   private send(frame: ClientFrame): boolean {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
     this.ws.send(JSON.stringify(frame));
     return true;
   }
@@ -460,6 +641,7 @@ class SocketLink implements Link {
   }
 
   ping() {
+    if (this.closed) return;
     this.hb.ping();
   }
 
@@ -506,11 +688,12 @@ class SocketLink implements Link {
   }
 
   private tryDirectAll(now: boolean) {
-    if (AppState.currentState !== "active") return;
+    if (this.closed || AppState.currentState !== "active") return;
     for (const d of Object.values(useLive.getState().devices)) if (d.kind === "host" && d.online) this.tryDirect(d.id, now);
   }
 
   forceDirectNow(to: string) {
+    if (this.closed) return;
     const existing = this.direct.get(to);
     if (existing?.open) {
       existing.pingNow();
@@ -625,13 +808,24 @@ class SocketLink implements Link {
     this.closed = true;
     this.clearPongWait();
     for (const d of [...this.direct.values()]) d.close();
-    if (this.retryTimer) clearTimeout(this.retryTimer);
-    if (this.pingTimer) clearInterval(this.pingTimer);
+    this.direct.clear();
+    this.directTry.clear();
+    this.lastGoodDirectAddr.clear();
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
     this.appSub?.remove();
+    this.appSub = null;
     this.failPending("offline", "连接已关闭");
     this.streams.clear();
-    this.ws?.close();
+    const prevWs = this.ws;
     this.ws = null;
+    this.detachWs(prevWs);
   }
 }
 

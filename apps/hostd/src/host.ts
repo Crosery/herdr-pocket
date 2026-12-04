@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { homedir, hostname, platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocket } from "ws";
@@ -5,6 +6,7 @@ import {
   HARNESS_ICON_MAX,
   PROTOCOL_VERSION,
   agentKey,
+  classifySlashAction,
   encodeBinaryPortalStreamFrame,
   extractTerminalQueuedMessages,
   isQuestionToolName,
@@ -43,7 +45,7 @@ import {
   isFalseBlockedState,
   type AppNames,
 } from "./hc.ts";
-import { sendAndCaptureSlashCommand } from "./slashCapture.ts";
+import { executeSlashCommand } from "./slashCapture.ts";
 import type { ScreenLines } from "./hcscreen.ts";
 import { HerdrApp, NoDesktopApp, checkFolder, collectTerminalIdsFromRoot, createWorktreeFolder, findPrograms, herdrCommandArgs, installedLaunchers, isHerdrWindowClosedError, launcherArgv, resolveSpaceFolder, resumeArgv, shortHome, withProgramPath } from "./create.ts";
 import { HerdrAdapter } from "./herdr.ts";
@@ -264,7 +266,17 @@ export class Host {
   private streamStops = new Map<string, () => void>();
   private streamMeta = new Map<
     string,
-    { from: string; kind: StreamKind; agent: string; agentSessionKey?: string; sessionKey?: string; programPid?: number }
+    {
+      from: string;
+      kind: StreamKind;
+      agent: string;
+      agentSessionKey?: string;
+      sessionKey?: string;
+      programPid?: number;
+      lastClearedAt?: number;
+      clearSession?: () => void;
+      rebindSession?: (nextSessionKey: string) => void;
+    }
   >();
   /** Streams opened over a direct link answer there, not through the relay. */
   private streamReply = new Map<string, (f: ClientFrame) => void>();
@@ -284,9 +296,19 @@ export class Host {
   chunkedPut: ChunkedPutManager;
   toolUpdater: ToolUpdateManager;
   sessionRestorer: AgentSessionRestorer;
-  private sendQueues = new Map<string, Array<{ id: string; text: string; enter: boolean; delivery?: "auto" | "steer" }>>();
+  private sendQueues = new Map<
+    string,
+    Array<{ id: string; text: string; enter: boolean; delivery?: "auto" | "steer"; run?: () => Promise<void> }>
+  >();
   private queueSeq = 0;
   private subscreenByAgent = new Map<string, "viewer" | "pager">();
+  /** Tracks clean slash-command session clears (`/clear`, `/new`, `/reset`, `/fresh`) per agent. */
+  private sessionClearedByAgent = new Map<string, { at: number; prevSessionKey?: string; command?: string }>();
+  /** Tracks last `terminal.send` / `terminal.input` timestamp per agent so idle screen scans stay quiet. */
+  private lastSendAtByAgent = new Map<string, number>();
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private resetRefreshTimers = new Set<NodeJS.Timeout>();
+  private settingsFileStat: { exists: boolean; mtimeMs: number; size: number; ino: number } | null = null;
   /** Keys whose raw `hc` non-error `"blocked"` state was verified against live screen as idle/finished. */
   private falseReviewBlockedByAgent = new Map<string, string>();
   /** Keys whose raw `hc` `antigravity` "working" state was verified against live screen as idle/finished (background tasks only). */
@@ -333,7 +355,7 @@ export class Host {
   sourceRetryMs = 30_000;
   /** How often a conversation stream reads the page: without Uniflo's push, and as recovery beside it. */
   sessionPollMs = 250;
-  sessionPollLiveMs = 2000;
+  sessionPollLiveMs = 20_000;
   private sourceTimer: NodeJS.Timeout | null = null;
   private findingSources = false;
   private sourcesLogged = false;
@@ -375,6 +397,8 @@ export class Host {
 
   constructor(opts: HostOptions) {
     this.opts = opts;
+    // H1: never block Host's 100ms publishNow() event loop with synchronous JSONL tail reads.
+    this.uniflo.asyncTranscriptMeta = true;
     const out = opts.log ?? ((m: string) => console.log(`[hostd] ${m}`));
     // Every plain line also goes to the relay's log, so trouble here can be seen from there.
     this.log = (m) => {
@@ -383,6 +407,7 @@ export class Host {
     };
     this.settings = readClientConfig();
     this.settingsStamp = this.stampOf(this.settings);
+    this.settingsFileStat = this.statSettingsFile(this.settings.path);
     this.deviceId = opts.config.deviceId;
     this.portal = new PortalManager({
       hostId: () => this.deviceId,
@@ -526,6 +551,7 @@ export class Host {
 
   /** A frame from a phone on a direct link: the same calls and streams as through the relay. */
   private onDirectFrame(peer: DirectPeer, f: Record<string, unknown>): void {
+    if (!f || typeof f !== "object" || Array.isArray(f)) return;
     const id = typeof f.id === "string" ? f.id : "";
     if (f.type === "ping") {
       const hostQueue = peer.queueStats?.();
@@ -581,8 +607,30 @@ export class Host {
     return JSON.stringify([c.exists, c.config, c.problems.map((p) => p.key + p.message)]);
   }
 
+  private statSettingsFile(filePath: string): { exists: boolean; mtimeMs: number; size: number; ino: number } {
+    try {
+      const st = statSync(filePath);
+      return { exists: true, mtimeMs: st.mtimeMs, size: st.size, ino: st.ino };
+    } catch {
+      return { exists: false, mtimeMs: 0, size: 0, ino: 0 };
+    }
+  }
+
   /** Reads config.json again; a change (from the CLI or the desktop app) is logged with the keys it touched. */
   checkSettings(): void {
+    // H2: stat-guard config.json so 5s flushLogs() avoids sync readFileSync + JSON.parse when unchanged.
+    const st = this.statSettingsFile(this.settings.path);
+    const prevStat = this.settingsFileStat;
+    if (
+      prevStat &&
+      prevStat.exists === st.exists &&
+      prevStat.mtimeMs === st.mtimeMs &&
+      prevStat.size === st.size &&
+      prevStat.ino === st.ino
+    ) {
+      return;
+    }
+    this.settingsFileStat = st;
     const next = readClientConfig(this.settings.path);
     const stamp = this.stampOf(next);
     if (stamp === this.settingsStamp) return;
@@ -739,8 +787,22 @@ export class Host {
     });
   }
 
+  private failAllCalls(reason: string): void {
+    for (const [id, c] of [...this.calls.entries()]) {
+      clearTimeout(c.timer);
+      this.calls.delete(id);
+      c.reject(new Error(reason));
+    }
+  }
+
   stop(): void {
     this.stopped = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    for (const t of this.resetRefreshTimers) clearTimeout(t);
+    this.resetRefreshTimers.clear();
     if (this.namesTimer) clearInterval(this.namesTimer);
     if (this.sourceTimer) clearInterval(this.sourceTimer);
     if (this.logTimer) clearInterval(this.logTimer);
@@ -764,6 +826,7 @@ export class Host {
       clearTimeout(this.portsDebounceTimer);
       this.portsDebounceTimer = null;
     }
+    this.failAllCalls("offline: host stopped");
     this.flushLogs();
     this.sessionRestorer.stop();
     this.hc.stop();
@@ -778,6 +841,8 @@ export class Host {
     this.streamStops.clear();
     this.streamMeta.clear();
     this.streamReply.clear();
+    this.streamReplyBinary.clear();
+    this.streamPeerBufferedBytes.clear();
     this.streamSentPortalFrame.clear();
     this.ws?.close();
   }
@@ -845,14 +910,17 @@ export class Host {
       const argv = t.foreground?.argv;
       const isBareShell = a.isShell || isExitedToShell(a);
       if (!t.status && !isBareShell) noNativeStatus.add(a.key);
-      const hint = isBareShell ? undefined : this.sessionHints.key(harnessId(a.harness), argv, pid);
+      const hint = isBareShell
+        ? undefined
+        : this.sessionHints.key(harnessId(a.harness), argv, pid, { agentKey: a.key });
       if (hint) hints.set(a.key, hint);
       if (!isBareShell && Array.isArray(argv) && argv.length > 1) {
         argvByAgent.set(a.key, argv);
       }
       agents.push(a);
     }
-    this.sessionHints.prune(live);
+    const hcAgentKeys = new Set(agents.map((a) => a.key));
+    this.sessionHints.prune(live, hcAgentKeys);
     this.procStarts.observe(live);
     const herdrLabels = {
       workspace: (wsId?: string) => this.herdr.resolveWorkspaceName(wsId),
@@ -865,28 +933,32 @@ export class Host {
       }
       agents.push(HerdrAdapter.toAgent(info, id, herdrLabels));
     }
-    const unifloEnriched = this.uniflo.enrich(agents, pids, hints, created, statusMsgs, noNativeStatus).map((a) => {
-      // Startup argv `--model` is lowest-precedence fallback: only fill when Uniflo did not report a model.
-      if (a.model || a.isShell || isExitedToShell(a)) return a;
-      const argv = argvByAgent.get(a.key);
-      if (!argv) return a;
-      const allowShortM = /^(?:codex|gemini|claude|claude-code|minimax|mcode|mimocode|mimo)$/i.test(a.harness ?? "");
-      for (let i = 1; i < argv.length; i += 1) {
-        const arg = argv[i]!;
-        if (arg === "--model" || (allowShortM && arg === "-m")) {
-          const next = argv[i + 1]?.trim();
-          if (next && !next.startsWith("-")) {
-            return { ...a, model: next };
-          }
-        } else if (arg.startsWith("--model=")) {
-          const val = arg.slice("--model=".length).trim();
-          if (val) {
-            return { ...a, model: val };
+    const unifloEnriched = this.uniflo
+      .enrich(agents, pids, hints, created, statusMsgs, noNativeStatus, this.sessionClearedByAgent)
+      .map((a) => {
+        const cleared = this.sessionClearedByAgent.get(a.key);
+        const withClear = cleared ? { ...a, sessionClearedAt: cleared.at } : a;
+        // Startup argv `--model` is lowest-precedence fallback: only fill when Uniflo did not report a model.
+        if (withClear.model || withClear.isShell || isExitedToShell(withClear)) return withClear;
+        const argv = argvByAgent.get(withClear.key);
+        if (!argv) return withClear;
+        const allowShortM = /^(?:codex|gemini|claude|claude-code|minimax|mcode|mimocode|mimo)$/i.test(withClear.harness ?? "");
+        for (let i = 1; i < argv.length; i += 1) {
+          const arg = argv[i]!;
+          if (arg === "--model" || (allowShortM && arg === "-m")) {
+            const next = argv[i + 1]?.trim();
+            if (next && !next.startsWith("-")) {
+              return { ...withClear, model: next };
+            }
+          } else if (arg.startsWith("--model=")) {
+            const val = arg.slice("--model=".length).trim();
+            if (val) {
+              return { ...withClear, model: val };
+            }
           }
         }
-      }
-      return a;
-    });
+        return withClear;
+      });
     if (
       this.subscreenByAgent.size ||
       this.falseReviewBlockedByAgent.size ||
@@ -895,7 +967,9 @@ export class Host {
       this.liveQuestionToolByAgent.size ||
       this.lastRawStatusByAgent.size ||
       this.scannedIdleSigByAgent.size ||
-      this.herdrSeenDoneKeys.size
+      this.herdrSeenDoneKeys.size ||
+      this.sessionClearedByAgent.size ||
+      this.lastSendAtByAgent.size
     ) {
       const liveKeys = new Set(unifloEnriched.map((a) => a.key));
       for (const k of [...this.subscreenByAgent.keys()]) {
@@ -921,6 +995,12 @@ export class Host {
       }
       for (const k of [...this.herdrSeenDoneKeys]) {
         if (!liveKeys.has(k)) this.herdrSeenDoneKeys.delete(k);
+      }
+      for (const k of [...this.sessionClearedByAgent.keys()]) {
+        if (!liveKeys.has(k)) this.sessionClearedByAgent.delete(k);
+      }
+      for (const k of [...this.lastSendAtByAgent.keys()]) {
+        if (!liveKeys.has(k)) this.lastSendAtByAgent.delete(k);
       }
     }
     const LIVE_QUESTION_TOOL_TTL_MS = 15_000;
@@ -1282,11 +1362,14 @@ export class Host {
       missedPongs = 0;
       let f: ServerFrame;
       try {
-        f = JSON.parse(data.toString()) as ServerFrame;
+        const parsed = JSON.parse(data.toString()) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+        f = parsed as ServerFrame;
       } catch {
         return;
       }
       if (f.type === "welcome") {
+        if (!f.device || typeof f.device.id !== "string") return;
         const changed = this.deviceId !== f.device.id;
         this.deviceId = f.device.id;
         if (changed) this.direct.publishLocalBootstrap();
@@ -1299,11 +1382,22 @@ export class Host {
       else if (f.type === "stream_subscribe") void this.handleStreamSubscribe(f);
       else if (f.type === "stream_unsubscribe") this.stopStream(f.id);
       else if (f.type === "snapshot") {
-        this.devices = new Map(f.devices.map((d) => [d.id, d]));
+        const devs = Array.isArray(f.devices) ? f.devices : [];
+        const ags = Array.isArray(f.agents) ? f.agents : [];
+        this.devices = new Map(devs.map((d) => [d.id, d]));
         this.remoteAgents = new Map();
-        for (const a of f.agents) this.remoteAgents.set(a.deviceId, [...(this.remoteAgents.get(a.deviceId) ?? []), a]);
-      } else if (f.type === "device") this.devices.set(f.device.id, f.device);
-      else if (f.type === "device_removed") {
+        // H2: O(A) ingestion instead of O(A^2) spread-copy per agent.
+        for (const a of ags) {
+          let list = this.remoteAgents.get(a.deviceId);
+          if (!list) {
+            list = [];
+            this.remoteAgents.set(a.deviceId, list);
+          }
+          list.push(a);
+        }
+      } else if (f.type === "device") {
+        if (f.device && typeof f.device.id === "string") this.devices.set(f.device.id, f.device);
+      } else if (f.type === "device_removed") {
         this.devices.delete(f.id);
         this.remoteAgents.delete(f.id);
       } else if (f.type === "agents") this.remoteAgents.set(f.deviceId, f.agents);
@@ -1315,7 +1409,7 @@ export class Host {
         if (f.error) c.reject(new Error(`${f.error.code}: ${f.error.message}`));
         else c.resolve(f.result);
       }
-      else if (f.type === "error") this.log(`relay error: ${f.error.message}`);
+      else if (f.type === "error") this.log(`relay error: ${f.error?.message ?? "unknown"}`);
     });
     ws.on("unexpected-response", (_req, res) => {
       if (res.statusCode === 401) {
@@ -1332,6 +1426,8 @@ export class Host {
       clearInterval(beat);
       if (this.ws !== ws) return;
       this.ws = null;
+      // EB-21: fail pending relay RPC calls immediately rather than stranding callers until timeout.
+      this.failAllCalls("offline: relay connection closed");
       // Streams of direct links do not need the relay.
       this.stopStreams((id) => !this.streamReply.has(id));
       if (code === 4001) {
@@ -1342,7 +1438,12 @@ export class Host {
       const delayMs = computeJitteredBackoff(500, this.reconnectAttempt, 30_000);
       this.reconnectAttempt += 1;
       this.log(`disconnected, retrying in ${(delayMs / 1000).toFixed(1)}s`);
-      setTimeout(() => this.connect(), delayMs);
+      if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this.connect();
+      }, delayMs);
+      this.reconnectTimer.unref?.();
     });
     ws.on("error", () => {});
   }
@@ -1368,8 +1469,10 @@ export class Host {
   private send(f: ClientFrame): void {
     if (this.ws?.readyState !== WebSocket.OPEN) return;
     const json = JSON.stringify(f);
-    const bytes = Buffer.byteLength(json);
-    if (bytes > 28 * 1024 * 1024) {
+    // H2: UTF-8 is at most 3 bytes per UTF-16 code unit, so skip Buffer.byteLength scan on normal frames.
+    const MAX_WS_PAYLOAD_BYTES = 28 * 1024 * 1024;
+    const bytes = json.length * 3 <= MAX_WS_PAYLOAD_BYTES ? json.length : Buffer.byteLength(json);
+    if (bytes > MAX_WS_PAYLOAD_BYTES) {
       this.note("warn", "relay", `outbound ${f.type} frame too large (${bytes} bytes); blocked to prevent 1009`);
       if (f.type === "rpc_result") {
         this.ws.send(
@@ -1472,6 +1575,42 @@ export class Host {
     else this.send(frame);
   }
 
+  /** Combines this host's own local agents with remote hosts' agents (Relay no longer self-echoes `agents`). */
+  stateAgents(): Agent[] {
+    const out: Agent[] = [...this.agents];
+    for (const [devId, list] of this.remoteAgents.entries()) {
+      if (devId === this.deviceId) continue;
+      for (const a of list) out.push(a);
+    }
+    return out;
+  }
+
+  private eventFastSig(e: ConvEvent): string {
+    const base = `${e.kind}|${e.ts ?? ""}|${e.pos ?? ""}`;
+    if (e.kind === "assistant_message" || e.kind === "user_message" || e.kind === "reasoning") {
+      const t = e.text ?? "";
+      const len = t.length;
+      const sample = len <= 160 ? t : `${t.slice(0, 64)}|${t.slice(len >> 1, (len >> 1) + 32)}|${t.slice(-64)}`;
+      const inj = e.kind === "user_message" && e.injected ? e.injected.length : 0;
+      return `${base}|${e.partial ? 1 : 0}|${len}|${inj}|${sample}`;
+    }
+    if (e.kind === "tool_result") {
+      const out = e.output ?? "";
+      const len = out.length;
+      const sample = len <= 128 ? out : `${out.slice(0, 48)}|${out.slice(-48)}`;
+      return `${base}|${e.call_id ?? ""}|${e.name ?? ""}|${e.is_error ? 1 : 0}|${len}|${sample}`;
+    }
+    if (e.kind === "system") {
+      const t = e.text ?? "";
+      return `${base}|${e.subtype ?? ""}|${e.summary ?? ""}|${t.length}|${t.slice(0, 80)}|${t.slice(-40)}`;
+    }
+    if (e.kind === "tool_call") {
+      const inp = typeof e.input === "string" ? e.input : e.input ? JSON.stringify(e.input) : "";
+      return `${base}|${e.call_id ?? ""}|${e.name}|${inp.length}|${inp.slice(0, 120)}`;
+    }
+    return JSON.stringify(e);
+  }
+
   private async handleStreamSubscribe(
     f: Extract<ServerFrame, { type: "stream_subscribe" }>,
     reply?: (x: ClientFrame) => void,
@@ -1486,6 +1625,22 @@ export class Host {
     }
     const p = (f.params ?? {}) as Record<string, unknown>;
     const agentName = p.agent;
+    // EB-13: fence catch-block cleanup strictly by this attempt's owned `meta` token so failed
+    // subscribes (e.g. duplicate stream id from another viewer) NEVER clobber an active stream.
+    let ownedMeta:
+      | {
+          from: string;
+          kind: StreamKind;
+          agent: string;
+          agentSessionKey?: string;
+          sessionKey?: string;
+          programPid?: number;
+          lastClearedAt?: number;
+          clearSession?: () => void;
+          rebindSession?: (nextSessionKey: string) => void;
+        }
+      | null = null;
+    let partialStop: (() => void) | null = null;
     try {
       if (f.stream === "portal") {
         const agentObj = typeof agentName === "string" && agentName ? this.resolve(agentName) : undefined;
@@ -1493,6 +1648,7 @@ export class Host {
         if (prev && prev.from !== f.from) throw new RpcFailure("bad_request", "重复的流 id");
         if (prev) this.stopStream(f.id);
         const meta = { from: f.from, kind: "portal" as StreamKind, agent: agentObj?.key ?? "" };
+        ownedMeta = meta;
         this.streamMeta.set(f.id, meta);
         if (reply) this.streamReply.set(f.id, reply);
         if (bufferedBytes) this.streamPeerBufferedBytes.set(f.id, bufferedBytes);
@@ -1512,7 +1668,9 @@ export class Host {
           },
           (ev) => this.sendStream(f.id, ev),
         );
+        partialStop = stop;
         this.streamStops.set(f.id, stop);
+        partialStop = null;
         this.note("info", "stream", `portal stream open from ${this.who(f.from)}`, { direct: Boolean(reply), binary: Boolean(p.binaryFrames === true && replyBinary), agent: agentObj?.key });
         out({
           type: "stream_open",
@@ -1533,7 +1691,11 @@ export class Host {
         agentSessionKey?: string;
         sessionKey?: string;
         programPid?: number;
+        lastClearedAt?: number;
+        clearSession?: () => void;
+        rebindSession?: (nextSessionKey: string) => void;
       } = { from: f.from, kind: f.stream, agent: a.key, programPid: a.programPid };
+      ownedMeta = meta;
       this.streamMeta.set(f.id, meta);
       if (reply) this.streamReply.set(f.id, reply);
       if (bufferedBytes) this.streamPeerBufferedBytes.set(f.id, bufferedBytes);
@@ -1602,17 +1764,21 @@ export class Host {
               stop = () => clearInterval(timer);
             }
           }
+          partialStop = stop;
         }
         // Unsubscribed (or replaced) while the watch was starting.
         if (this.streamMeta.get(f.id) !== meta) {
           stop();
+          partialStop = null;
           return;
         }
         if (earlyClose.error) {
           stop();
+          partialStop = null;
           throw new RpcFailure("not_found", earlyClose.error.message || "终端流已关闭");
         }
         this.streamStops.set(f.id, stop);
+        partialStop = null;
         opened = true;
         this.note("info", "stream", `terminal stream open ${a.key} from ${this.who(f.from)}`, { direct: Boolean(reply), raw: openedRaw });
         out({ type: "stream_open", id: f.id, result: { kind: "terminal", agent: a.key, ...(openedRaw ? { raw: true } : {}) } });
@@ -1623,13 +1789,16 @@ export class Host {
       if (this.streamMeta.get(f.id) !== meta) return; // unsubscribed while the session was looked up
       meta.agentSessionKey = a.sessionKey;
       meta.sessionKey = sessionKey;
+      let activeSessionKey: string | null = sessionKey;
       let stopped = false;
       const seen = new Map<string, string>();
       /** Event id -> `clock` when the live stream last sent it, so an older page read cannot undo it. */
       const liveAt = new Map<string, number>();
+      let lastPageIds: string[] = [];
+      let lastPageTailTs = 0;
       let clock = 0;
       const forward = (e: ConvEvent, fromLive: boolean) => {
-        const sig = JSON.stringify(e);
+        const sig = this.eventFastSig(e);
         if (fromLive) liveAt.set(e.id, ++clock);
         if (seen.get(e.id) === sig) return;
         seen.set(e.id, sig);
@@ -1647,21 +1816,86 @@ export class Host {
       let again = false;
       let failing = false;
       let initialLoaded = false;
+      let pendingReplaceReason: "rotate" | null = null;
       const tick = async () => {
-        if (stopped) return;
+        if (stopped || !activeSessionKey) return;
         if (busy) {
           again = true;
           return;
         }
+        const curKey = activeSessionKey;
         busy = true;
         const at = clock;
         try {
           // The viewer loads the page itself; the stream only has to carry what is new.
-          const r = await this.uniflo.events(sessionKey, 40);
+          const r = await this.uniflo.events(curKey, 40);
+          if (stopped || activeSessionKey !== curKey) return;
           if (failing) {
             failing = false;
             this.sendStream(f.id, { kind: "alive", at: Date.now() });
           }
+
+          if (pendingReplaceReason) {
+            const reason = pendingReplaceReason;
+            pendingReplaceReason = null;
+            seen.clear();
+            liveAt.clear();
+            for (const e of r.events) seen.set(e.id, this.eventFastSig(e));
+            lastPageIds = r.events.map((e) => e.id);
+            lastPageTailTs = r.events.length ? (r.events[r.events.length - 1]!.ts ?? 0) : 0;
+            initialLoaded = true;
+            this.sendStream(f.id, {
+              kind: "session_replace",
+              sessionKey: curKey,
+              events: r.events,
+              reason,
+              boundaryTs: Date.now(),
+              at: Date.now(),
+            });
+            return;
+          }
+
+          // RC-5: detect in-place transcript truncation / rewind when previously seen event IDs disappear.
+          if (initialLoaded && lastPageIds.length > 0) {
+            const curIds = new Set(r.events.map((e) => e.id));
+            const truncatedToEmpty = r.events.length === 0;
+            let rewound = false;
+            if (!truncatedToEmpty) {
+              if (r.events.length < 40) {
+                rewound = lastPageIds.some((prevId) => !curIds.has(prevId));
+              } else {
+                const firstStillIdx = lastPageIds.findIndex((prevId) => curIds.has(prevId));
+                if (firstStillIdx >= 0) {
+                  for (let j = firstStillIdx + 1; j < lastPageIds.length; j += 1) {
+                    if (!curIds.has(lastPageIds[j]!)) {
+                      rewound = true;
+                      break;
+                    }
+                  }
+                } else {
+                  const newestTs = r.events[r.events.length - 1]?.ts ?? 0;
+                  if (newestTs <= lastPageTailTs) rewound = true;
+                }
+              }
+            }
+            if (truncatedToEmpty || rewound) {
+              seen.clear();
+              liveAt.clear();
+              for (const e of r.events) seen.set(e.id, this.eventFastSig(e));
+              lastPageIds = r.events.map((e) => e.id);
+              lastPageTailTs = r.events.length ? (r.events[r.events.length - 1]!.ts ?? 0) : 0;
+              this.sendStream(f.id, {
+                kind: "session_replace",
+                sessionKey: curKey,
+                events: r.events,
+                reason: truncatedToEmpty ? "clear" : "rewind",
+                boundaryTs: Date.now(),
+                at: Date.now(),
+              });
+              return;
+            }
+          }
+
           for (const e of r.events) {
             if ((liveAt.get(e.id) ?? 0) <= at) {
               const isFresh = initialLoaded && !seen.has(e.id);
@@ -1671,6 +1905,8 @@ export class Host {
               }
             }
           }
+          lastPageIds = r.events.map((e) => e.id);
+          lastPageTailTs = r.events.length ? (r.events[r.events.length - 1]!.ts ?? 0) : 0;
           initialLoaded = true;
         } catch (e) {
           if (!failing) this.sendStream(f.id, { kind: "stale", message: (e as Error).message, at: Date.now() });
@@ -1685,11 +1921,41 @@ export class Host {
       };
       // Uniflo pushes each event as it indexes it; the page is read when it can't (too long to send as is,
       // the push link just came back) and, slowly, to recover. Without the push, the page is read 4 times a second.
-      const offLive = this.uniflo.onEvents(sessionKey, (e) => {
-        if (stopped) return;
-        if (e) forward(e, true);
-        else void tick();
-      });
+      let offLive: (() => void) | null = null;
+      const attachLive = (key: string) => {
+        offLive?.();
+        offLive = this.uniflo.onEvents(key, (e) => {
+          if (stopped || activeSessionKey !== key) return;
+          if (e) forward(e, true);
+          else void tick();
+        });
+      };
+      attachLive(sessionKey);
+      meta.clearSession = () => {
+        activeSessionKey = null;
+        offLive?.();
+        offLive = null;
+        seen.clear();
+        liveAt.clear();
+        lastPageIds = [];
+        lastPageTailTs = 0;
+        initialLoaded = false;
+        pendingReplaceReason = null;
+      };
+      meta.rebindSession = (nextKey: string) => {
+        if (stopped || !nextKey) return;
+        activeSessionKey = nextKey;
+        meta.sessionKey = nextKey;
+        meta.agentSessionKey = nextKey;
+        seen.clear();
+        liveAt.clear();
+        lastPageIds = [];
+        lastPageTailTs = 0;
+        initialLoaded = false;
+        pendingReplaceReason = "rotate";
+        attachLive(nextKey);
+        void tick();
+      };
       let timer: NodeJS.Timeout | undefined;
       const poll = () => {
         timer = setTimeout(() => {
@@ -1697,22 +1963,44 @@ export class Host {
             if (!stopped) poll();
           });
         }, this.uniflo.live ? this.sessionPollLiveMs : this.sessionPollMs);
+        timer.unref?.();
       };
       void tick();
       poll();
       this.streamStops.set(f.id, () => {
         stopped = true;
         clearTimeout(timer);
-        offLive();
+        offLive?.();
+        offLive = null;
       });
       this.note("info", "stream", `session stream open ${a.key} from ${this.who(f.from)}`, { direct: Boolean(reply), sub: typeof p.sub === "string" ? p.sub : undefined });
       out({ type: "stream_open", id: f.id, result: { kind: "session", sessionKey } });
     } catch (e) {
       const error: RpcError = e instanceof RpcFailure ? { code: e.code, message: e.message } : { code: "internal", message: String(e) };
-      this.streamMeta.delete(f.id);
-      this.streamReply.delete(f.id);
-      this.streamReplyBinary?.delete(f.id);
-      this.streamPeerBufferedBytes.delete(f.id);
+      if (partialStop) {
+        try {
+          partialStop();
+        } catch {
+          /* ignore */
+        }
+        partialStop = null;
+      }
+      if (ownedMeta && this.streamMeta.get(f.id) === ownedMeta) {
+        const stopFn = this.streamStops.get(f.id);
+        if (stopFn) {
+          this.streamStops.delete(f.id);
+          try {
+            stopFn();
+          } catch {
+            /* ignore */
+          }
+        }
+        this.streamMeta.delete(f.id);
+        this.streamReply.delete(f.id);
+        this.streamReplyBinary?.delete(f.id);
+        this.streamPeerBufferedBytes.delete(f.id);
+        this.streamSentPortalFrame.delete(f.id);
+      }
       out({ type: "stream_open", id: f.id, error });
       if (error.code !== "not_found") this.note("warn", "stream", `${f.stream} stream for ${String(agentName)} failed: ${error.code}: ${error.message}`);
     }
@@ -1774,6 +2062,56 @@ export class Host {
     }
   }
 
+  private scheduleResetRefresh(pid?: number): void {
+    if (this.stopped) return;
+    for (const delay of [450, 1500]) {
+      const t = setTimeout(() => {
+        this.resetRefreshTimers.delete(t);
+        if (this.stopped) return;
+        if (pid) this.sessionHints.invalidatePid(pid);
+        this.uniflo.clearNamedNegativeCache();
+        this.uniflo.triggerRefreshSoon(true);
+        this.publish();
+      }, delay);
+      t.unref?.();
+      this.resetRefreshTimers.add(t);
+    }
+  }
+
+  private handleSessionReset(a: Agent, command: string, boundaryTs: number): void {
+    const rawTerm = a.source === "hc" ? this.hc.terminals.get(a.localId) : undefined;
+    const pid = rawTerm?.foreground?.pid ?? a.programPid;
+    const argv = rawTerm?.foreground?.argv;
+    this.sessionClearedByAgent.set(a.key, { at: boundaryTs, prevSessionKey: a.sessionKey, command });
+    this.sessionHints.markSessionReset(a.key, pid, argv);
+    if (pid) this.sessionHints.invalidatePid(pid);
+    this.uniflo.clearNamedNegativeCache();
+    this.uniflo.triggerRefreshSoon(true);
+    this.falseWorkingByAgent.delete(a.key);
+    this.liveQuestionToolByAgent.delete(a.key);
+    this.subscreenByAgent.delete(a.key);
+
+    // Emit structured `session_cleared` on active session streams for this agent (NEVER kill with not_found crash!).
+    for (const [id, meta] of [...this.streamMeta.entries()]) {
+      if (meta.kind !== "session" || meta.agent !== a.key) continue;
+      const prevKey = meta.sessionKey ?? meta.agentSessionKey ?? a.sessionKey;
+      meta.lastClearedAt = boundaryTs;
+      meta.agentSessionKey = undefined;
+      meta.sessionKey = undefined;
+      meta.clearSession?.();
+      this.sendStream(id, {
+        kind: "session_cleared",
+        ...(prevKey ? { prevSessionKey: prevKey } : {}),
+        nextSessionKey: null,
+        command,
+        boundaryTs,
+        at: Date.now(),
+      });
+    }
+    this.publish();
+    this.scheduleResetRefresh(pid);
+  }
+
   private reconcileStreams(prevAgents: Agent[], nextAgents: Agent[]): void {
     if (!this.streamMeta.size) return;
     const prevByKey = new Map(prevAgents.map((a) => [a.key, a] as const));
@@ -1796,11 +2134,53 @@ export class Host {
         const sessionDropped = !next.sessionKey;
         const sessionRotated = Boolean(boundSession && next.sessionKey && next.sessionKey !== boundSession);
         const pidChanged = Boolean(typeof boundPid === "number" && boundPid > 0 && next.programPid !== boundPid);
-        if (exited || sessionDropped || sessionRotated || pidChanged) {
+        if (exited || pidChanged) {
           this.closeStreamWithError(id, {
             code: "not_found",
-            message: sessionRotated || pidChanged ? "会话已切换，请重新订阅" : "这个 agent 已退出会话",
+            message: pidChanged ? "会话已切换，请重新订阅" : "这个 agent 已退出会话",
           });
+          continue;
+        }
+        const clearedAt = next.sessionClearedAt;
+        // Clean `/clear` or `/new` drop: keep stream open and emit `session_cleared` instead of crash `not_found`.
+        if (sessionDropped) {
+          if (clearedAt) {
+            if (meta.lastClearedAt !== clearedAt) {
+              meta.lastClearedAt = clearedAt;
+              meta.agentSessionKey = undefined;
+              meta.sessionKey = undefined;
+              meta.clearSession?.();
+              const clearInfo = this.sessionClearedByAgent.get(next.key);
+              this.sendStream(id, {
+                kind: "session_cleared",
+                ...(boundSession ? { prevSessionKey: boundSession } : {}),
+                nextSessionKey: null,
+                ...(clearInfo?.command ? { command: clearInfo.command } : {}),
+                boundaryTs: clearedAt,
+                at: Date.now(),
+              });
+            }
+            continue;
+          }
+          this.closeStreamWithError(id, { code: "not_found", message: "这个 agent 已退出会话" });
+          continue;
+        }
+        // Clean session rotation on the same live process (or post-clear new session arrival): rebind in place!
+        if (next.sessionKey && (sessionRotated || (!meta.sessionKey && meta.lastClearedAt !== undefined))) {
+          const prevKey = boundSession ?? this.sessionClearedByAgent.get(next.key)?.prevSessionKey;
+          const boundaryTs = clearedAt ?? Date.now();
+          meta.agentSessionKey = next.sessionKey;
+          meta.sessionKey = next.sessionKey;
+          const clearInfo = this.sessionClearedByAgent.get(next.key);
+          this.sendStream(id, {
+            kind: "session_cleared",
+            ...(prevKey ? { prevSessionKey: prevKey } : {}),
+            nextSessionKey: next.sessionKey,
+            ...(clearInfo?.command ? { command: clearInfo.command } : {}),
+            boundaryTs,
+            at: Date.now(),
+          });
+          meta.rebindSession?.(next.sessionKey);
         }
       }
     }
@@ -1810,6 +2190,29 @@ export class Host {
     for (const [id, meta] of this.streamMeta) {
       if (meta.kind === "terminal" && meta.agent === agent) this.sendStream(id, { kind: "queue", ...event as Record<string, unknown>, at: Date.now() });
     }
+  }
+
+  /** Serializes a custom terminal operation (e.g. slash execution) through per-agent `sendQueues` so keystrokes never interleave. */
+  private enqueueSerializedTask<T>(a: Agent, text: string, task: () => Promise<T>): Promise<T> {
+    const id = `q${Date.now().toString(36)}${(++this.queueSeq).toString(36)}`;
+    return new Promise<T>((resolve, reject) => {
+      const q = this.sendQueues.get(a.key) ?? [];
+      q.push({
+        id,
+        text,
+        enter: true,
+        delivery: "auto",
+        run: async () => {
+          try {
+            resolve(await task());
+          } catch (err) {
+            reject(err);
+          }
+        },
+      });
+      this.sendQueues.set(a.key, q);
+      if (q.length === 1) void this.drainSendQueue(a);
+    });
   }
 
   private enqueueSend(
@@ -1842,6 +2245,18 @@ export class Host {
     if (!q) return;
     while (q.length) {
       const item = q[0]!;
+      if (item.run) {
+        try {
+          await item.run();
+        } catch {
+          /* surfaced to caller promise */
+        }
+        q.shift();
+        for (let i = 0; i < q.length; i++) {
+          if (!q[i]!.run) this.queueEvent(a.key, { queueId: q[i]!.id, status: "queued", position: i });
+        }
+        continue;
+      }
       this.queueEvent(a.key, { queueId: item.id, status: "sending", position: 0 });
       try {
         if (a.source === "hc") await this.hc.send(a.localId, item.text, item.enter);
@@ -1852,7 +2267,9 @@ export class Host {
         this.queueEvent(a.key, { queueId: item.id, status: "failed", position: 0, message: (e as Error).message });
       }
       q.shift();
-      for (let i = 0; i < q.length; i++) this.queueEvent(a.key, { queueId: q[i]!.id, status: "queued", position: i });
+      for (let i = 0; i < q.length; i++) {
+        if (!q[i]!.run) this.queueEvent(a.key, { queueId: q[i]!.id, status: "queued", position: i });
+      }
     }
     this.sendQueues.delete(a.key);
   }
@@ -1913,17 +2330,13 @@ export class Host {
   private async runRefreshScreenQueues(): Promise<void> {
     if (this.stopped) return;
     if (!this.agents.length) return;
-    const subscribedTermAgents = new Set<string>();
-    for (const meta of this.streamMeta.values()) {
-      if (meta.kind === "terminal") subscribedTermAgents.add(meta.agent);
-    }
     const now = Date.now();
     const inspectable = this.agents.filter((a) => {
       if (a.isShell || isExitedToShell(a) || a.source !== "hc" || this.sendQueues.has(a.key)) return false;
       if (
         a.status === "working" ||
         a.status === "blocked" ||
-        subscribedTermAgents.has(a.key) ||
+        (a.queued ?? 0) > 0 ||
         this.subscreenByAgent.has(a.key) ||
         this.falseReviewBlockedByAgent.has(a.key) ||
         this.falseWorkingByAgent.has(a.key) ||
@@ -1932,11 +2345,16 @@ export class Host {
       ) {
         return true;
       }
+      // H2: skip idle subscribed terminals unless they had recent input or an unscanned recent transition.
       if (a.status === "idle") {
+        const recentSend = now - (this.lastSendAtByAgent.get(a.key) ?? 0) <= 15_000;
+        if (recentSend) return true;
         const lastRaw = this.lastRawStatusByAgent.get(a.key);
         const recentByStatusSince = typeof a.statusSince === "number" && now - a.statusSince <= 15_000;
         const recentByTransition = lastRaw?.status === "idle" && now - lastRaw.changedAt <= 15_000;
-        if (recentByStatusSince || recentByTransition) return true;
+        if ((recentByStatusSince || recentByTransition) && this.scannedIdleSigByAgent.get(a.key) !== this.rawHcSig(a.localId, a)) {
+          return true;
+        }
       }
       return false;
     });
@@ -2385,28 +2803,60 @@ export class Host {
       this.writable();
       const a = this.resolve(p.agent);
       if (typeof p.text !== "string" || p.text.length > 20_000) throw new RpcFailure("bad_request", "text is required");
+      this.lastSendAtByAgent.set(a.key, Date.now());
       const status = a.status;
-      const shouldCaptureSlash =
-        p.enter !== false &&
+      const parsedSlash =
+        p.enter !== false && !a.isShell && p.text.trim().startsWith("/")
+          ? classifySlashAction(p.text, a.harness, { hasThinkingLevels: false })
+          : null;
+      // EB-16: NEVER run slashCapture while `status === "blocked"` (approval/question prompt)
+      // or `status === "working"`, and ALWAYS serialize slash sends through `sendQueues`.
+      const shouldExecuteSlash =
+        Boolean(parsedSlash) &&
+        parsedSlash!.actionKind !== "prompt_turn" &&
         status !== "working" &&
-        a.source === "hc" &&
-        !a.isShell &&
-        p.text.trim().startsWith("/");
-      if (shouldCaptureSlash) {
-        const commandCapture = await sendAndCaptureSlashCommand(this.hc, a.localId, a, p.text);
-        if (commandCapture?.panelState === "interactive_open") {
-          this.subscreenByAgent.set(a.key, "viewer");
-          this.publish();
-        } else if (this.subscreenByAgent.delete(a.key)) {
-          this.publish();
-        }
-        return {
-          ok: true as const,
-          position: 0,
-          agentStatus: status,
-          waiting: false,
-          ...(commandCapture ? { commandCapture } : {}),
-        };
+        status !== "blocked";
+      if (shouldExecuteSlash) {
+        return await this.enqueueSerializedTask(a, p.text, async () => {
+          const transport =
+            a.source === "hc"
+              ? this.hc
+              : {
+                  send: (localId: string, text: string, enter = true) => this.herdr.send(localId, text, enter),
+                  keys: (localId: string, keys: string[]) => this.herdr.keys(localId, keys),
+                };
+          const { commandCapture, commandEffect } = await executeSlashCommand(transport, a.localId, a, p.text, {
+            keepInteractivePickersOpen: true,
+            captureScreen: a.source === "hc",
+            prevSessionKey: a.sessionKey,
+            clearPrompt: a.source === "hc",
+          });
+          this.falseWorkingByAgent.delete(a.key);
+          if (commandCapture?.panelState === "interactive_open" || commandEffect?.kind === "interactive_open") {
+            this.subscreenByAgent.set(a.key, "viewer");
+            this.publish();
+          } else if (this.subscreenByAgent.delete(a.key)) {
+            this.publish();
+          }
+          if (commandEffect?.kind === "session_cleared") {
+            this.handleSessionReset(a, commandEffect.command, commandEffect.boundaryTs);
+          } else if (commandEffect?.kind === "session_switched") {
+            const rawTerm = a.source === "hc" ? this.hc.terminals.get(a.localId) : undefined;
+            const pid = rawTerm?.foreground?.pid ?? a.programPid;
+            if (pid) this.sessionHints.invalidatePid(pid);
+            this.uniflo.clearNamedNegativeCache();
+            this.uniflo.triggerRefreshSoon(true);
+            this.scheduleResetRefresh(pid);
+          }
+          return {
+            ok: true as const,
+            position: 0,
+            agentStatus: status,
+            waiting: false,
+            ...(commandCapture ? { commandCapture } : {}),
+            ...(commandEffect ? { commandEffect } : {}),
+          };
+        });
       }
       const delivery = p.delivery === "steer" ? "steer" : "auto";
       const queued = this.enqueueSend(a, p.text, p.enter !== false, delivery);

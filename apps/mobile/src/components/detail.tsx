@@ -50,7 +50,8 @@ import {
   subscribeMobileSessionEvents,
   useMobileQueue,
 } from "../lib/chatQueue";
-import { onQueueEvent, sendOut } from "../lib/outbox";
+import { onQueueEvent, sendOut, useCapturedCommands } from "../lib/outbox";
+import { subscribeMobileSessionReset, triggerMobileSessionReset } from "../lib/sessionReset";
 import { DIRECT_TYPING_RETRY_MS, resolveDirectTypingFlushError } from "../lib/directTyping";
 import { chunks, typingDiff } from "../lib/typing";
 import { useLive, usePending, useSettings } from "../lib/store";
@@ -66,7 +67,16 @@ import {
   type Choice,
   type MobileQuestionEntry,
 } from "../lib/choices";
-import { BUILTIN_SLASH, builtinSlashCommands, extractSlashQuery, matchSlashCommands, mergeSlashCommands, slashCommandIconKind, type SlashIconKind } from "../lib/slashCommands";
+import {
+  builtinSlashCommands,
+  classifySlashAction,
+  extractSlashQuery,
+  matchSlashCommands,
+  mergeSlashCommands,
+  normalizeLeadingBackslashCommand,
+  slashCommandIconKind,
+  type SlashIconKind,
+} from "../lib/slashCommands";
 import { getMobilePluginSlashCommands, useExtensions } from "../lib/extensions";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 
@@ -1409,7 +1419,8 @@ export function Composer({
   const btwGenRef = useRef<Record<string, string>>({});
   const btwCancelRef = useRef<Record<string, () => void>>({});
   const activeBtwCard = mode === "chat" ? btwCardsByAgent[agent.key] : undefined;
-  const isBtwDraft = mode === "chat" && !pictures.length && /^\/btw(?:\s|$)/i.test(text.trim());
+  const isBtwDraft = mode === "chat" && /^\/btw(?:\s|$)/i.test(text.trim());
+  const [slashDismissedFor, setSlashDismissedFor] = useState<string | null>(null);
 
   useEffect(() => {
     return () => {
@@ -1427,6 +1438,7 @@ export function Composer({
     const d = getMobileDraft(agent.key);
     setTextState(d.text);
     setPicturesState(d.pictures);
+    setSlashDismissedFor(null);
     setUsageOpen(false);
     setUsageData(null);
     setUsageError(null);
@@ -1818,6 +1830,12 @@ export function Composer({
     });
   }, [agent.key]);
 
+  useEffect(() => {
+    return subscribeMobileSessionReset(agent.key, () => {
+      dismissBtwCard(agent.key);
+    });
+  }, [agent.key, dismissBtwCard]);
+
   const runMobileBtw = useCallback(async (question: string) => {
     const targetKey = agent.key;
     const targetDevice = agent.deviceId;
@@ -2076,72 +2094,76 @@ export function Composer({
     let t = text.trim();
     const pics = mode === "chat" ? pictures : [];
     if (!t && !pics.length) return;
-    if (mode === "chat" && !agent.isShell && t.startsWith("\\")) {
-      const head = t.slice(1).split(/\s+/)[0] ?? "";
-      if (head) {
-        const slashHead = `/${head}`.toLowerCase();
-        const matchesKnown =
-          allSlashCommands.some((item) => item.name.toLowerCase() === slashHead) ||
-          BUILTIN_SLASH.some((item) => item.name.toLowerCase() === slashHead) ||
-          /^\/(?:btw|usage|model|models|switch|effort|thinking|reasoning)$/i.test(slashHead);
-        if (matchesKnown) {
-          t = `/${t.slice(1)}`;
-        }
-      }
+    if (mode === "chat" && !agent.isShell) {
+      t = normalizeLeadingBackslashCommand(t, allSlashCommands);
     }
-    const btwMatch = mode === "chat" && !pics.length ? /^\/btw(?:\s+([\s\S]*))?$/i.exec(t) : null;
-    if (btwMatch) {
-      const question = (btwMatch[1] ?? "").trim();
+    const slashAction =
+      mode === "chat" && !agent.isShell
+        ? classifySlashAction(t, agent.harness, {
+            hasAttachments: pics.length > 0,
+            hasThinkingLevels: effectiveThinkingLevels.length > 0,
+            normalizeBackslash: true,
+            knownCommands: allSlashCommands,
+          })
+        : null;
+    if (slashAction) {
+      t = slashAction.raw;
+    }
+
+    // Always intercept /btw, /usage, /model, /effort regardless of staged attachments (preserving photos).
+    if (slashAction?.baseActionKind === "side_channel" || (slashAction && slashAction.command === "/btw")) {
+      const question = slashAction.args.trim();
       if (!question) {
         setText("/btw ");
         setToast("请在 /btw 后输入旁路问题");
         return;
       }
-      clearMobileDraft(agent.key);
-      setTextState("");
+      setText("");
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
       void runMobileBtw(question);
       return;
     }
-    if (mode === "chat" && !pics.length && /^\/usage$/i.test(t)) {
+    if (
+      slashAction &&
+      (slashAction.actionKind === "local_ui" ||
+        (slashAction.suppressedByAttachments && slashAction.baseActionKind === "local_ui"))
+    ) {
       setText("");
-      openUsageCard();
-      return;
+      if (/^\/usage(?:-limits)?$/i.test(slashAction.command)) {
+        openUsageCard();
+        return;
+      }
+      if (/^\/(?:model|models)$/i.test(slashAction.command)) {
+        openModelPicker("model", isOmp ? "roles" : "session");
+        return;
+      }
+      if (isOmp && /^\/switch$/i.test(slashAction.command)) {
+        openModelPicker("model", "session");
+        return;
+      }
+      if (/^\/(?:effort|thinking|reasoning|reasoning-effort)$/i.test(slashAction.command) && effectiveThinkingLevels.length > 0) {
+        openModelPicker("thinking");
+        return;
+      }
     }
-    if (mode === "chat" && !pics.length && /^\/(?:model|models)$/i.test(t)) {
-      setText("");
-      openModelPicker("model", isOmp ? "roles" : "session");
-      return;
-    }
-    if (mode === "chat" && !pics.length && isOmp && /^\/switch$/i.test(t)) {
-      setText("");
-      openModelPicker("model", "session");
-      return;
-    }
-    if (mode === "chat" && !pics.length && /^\/(?:effort|thinking|reasoning)$/i.test(t) && effectiveThinkingLevels.length > 0) {
-      setText("");
-      openModelPicker("thinking");
-      return;
-    }
-    if (mode === "chat" && !pics.length) {
+    if (
+      slashAction &&
+      (slashAction.actionKind === "model_switch" ||
+        (slashAction.suppressedByAttachments && slashAction.baseActionKind === "model_switch"))
+    ) {
       const sw = parseModelSwitchText(t);
-      if (sw) {
-        clearMobileDraft(agent.key);
-        setTextState("");
+      if (sw && (sw.model || sw.thinking)) {
+        setText("");
         applyModelOrThinking({ modelId: sw.model, thinkingLevel: sw.thinking });
         return;
       }
     }
+
     const now = Date.now();
     const sig = `${agent.key}\0${t}\0${pics.map((x) => x.id).join(",")}`;
     if (lastSendRef.current && lastSendRef.current.sig === sig && now - lastSendRef.current.at < 500) return;
     lastSendRef.current = { sig, at: now };
-    clearMobileDraft(agent.key);
-    setTextState("");
-    if (pics.length) {
-      setPictures((cur) => cur.filter((x) => !pics.includes(x)));
-    }
-    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
+
     const cachedEvents =
       getMobileSessionEvents(agent.key) ??
       qc
@@ -2149,6 +2171,106 @@ export function Composer({
         .map(([, d]) => d?.events)
         .find((ev) => Array.isArray(ev) && ev.length > 0);
     const isWorkingNow = isMobileAgentEffectivelyWorking(agent, cachedEvents, now);
+
+    // Clean session_reset (/clear, /new, /reset, /fresh): NEVER emit an optimistic user bubble or ReplyDots.
+    if (mode === "chat" && slashAction?.actionKind === "session_reset") {
+      setText("");
+      dismissBtwCard(agent.key);
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
+      if (isWorkingNow) {
+        enqueueMobilePrompt(agent, t, []);
+        setToast(`运行中，${slashAction.command} 将在本轮结束后执行`);
+        return;
+      }
+      triggerMobileSessionReset(agent.key, {
+        command: slashAction.command,
+        boundaryTs: now,
+        notice: "已开启新对话",
+      });
+      qc.removeQueries({ queryKey: ["session.events", agent.key] });
+      void call(agent.deviceId, "terminal.send", { agent: agent.key, text: t, enter: true })
+        .then((res) => {
+          const capOut = res.commandCapture?.output ?? "";
+          if (res.commandCapture && (capOut.trim() || res.commandCapture.panelState === "interactive_open")) {
+            useCapturedCommands.getState().add({
+              id: `cap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              agentKey: agent.key,
+              command: res.commandCapture.command || t,
+              output: capOut,
+              isError: Boolean(res.commandCapture.isError),
+              panelState: res.commandCapture.panelState ?? "none",
+              ts: Date.now(),
+            });
+          }
+          if (res.commandEffect?.notice) {
+            setToast(res.commandEffect.notice);
+          }
+          refreshSoon();
+        })
+        .catch((e: unknown) => {
+          setToast((e as Error)?.message || `执行 ${slashAction.command} 失败`);
+        });
+      return;
+    }
+
+    // Mode toggles & lifecycle exits: send directly without stuck optimistic bubble / ReplyDots.
+    if (
+      mode === "chat" &&
+      slashAction &&
+      (slashAction.actionKind === "mode_toggle" || slashAction.actionKind === "lifecycle_exit")
+    ) {
+      setText("");
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
+      if (isWorkingNow) {
+        enqueueMobilePrompt(agent, t, []);
+        setToast(`运行中，${slashAction.command} 将在本轮结束后执行`);
+        return;
+      }
+      void call(agent.deviceId, "terminal.send", { agent: agent.key, text: t, enter: true })
+        .then((res) => {
+          if (res.commandEffect?.kind === "session_cleared" || res.commandEffect?.kind === "session_rotated") {
+            triggerMobileSessionReset(agent.key, {
+              command: res.commandEffect.command || slashAction.command,
+              boundaryTs: res.commandEffect.boundaryTs || Date.now(),
+              notice: res.commandEffect.notice || "已开启新对话",
+              nextSessionKey: res.commandEffect.nextSessionKey,
+            });
+            qc.removeQueries({ queryKey: ["session.events", agent.key] });
+          } else if (res.commandEffect?.notice) {
+            setToast(res.commandEffect.notice);
+          }
+          const capOut = res.commandCapture?.output ?? "";
+          if (res.commandCapture && (capOut.trim() || res.commandCapture.panelState === "interactive_open")) {
+            useCapturedCommands.getState().add({
+              id: `cap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              agentKey: agent.key,
+              command: res.commandCapture.command || t,
+              output: capOut,
+              isError: Boolean(res.commandCapture.isError),
+              panelState: res.commandCapture.panelState ?? "none",
+              ts: Date.now(),
+            });
+          }
+          refreshSoon();
+        })
+        .catch((e: unknown) => {
+          setToast((e as Error)?.message || `执行 ${slashAction.command} 失败`);
+        });
+      return;
+    }
+
+    // CLI-P2-04: in terminal mode, only clear text so staged chat photo drafts survive.
+    if (mode === "chat") {
+      clearMobileDraft(agent.key);
+      setTextState("");
+      if (pics.length) {
+        setPictures((cur) => cur.filter((x) => !pics.includes(x)));
+      }
+    } else {
+      setMobileDraftText(agent.key, "");
+      setTextState("");
+    }
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
     if (mode === "chat" && isWorkingNow) {
       enqueueMobilePrompt(agent, t, pics);
       return;
@@ -2169,9 +2291,13 @@ export function Composer({
     try {
       const picked = await pickImages(room);
       if (!picked.length) return;
-      const r = addPictures(pictures, picked);
-      setPictures(r.list);
-      if (r.note) setToast(r.note);
+      let note: string | undefined;
+      setPictures((cur) => {
+        const r = addPictures(cur, picked);
+        note = r.note;
+        return r.list;
+      });
+      if (note) setToast(note);
     } catch (e) {
       setToast(`图片没读出来：${(e as Error).message}`);
     } finally {
@@ -2548,11 +2674,12 @@ export function Composer({
                   accessibilityLabel="编辑这条排队消息"
                   hitSlop={4}
                   onPress={() => {
+                    // CLI-P1-10: pop target item first before queueing draft so missing/drained items never duplicate drafts.
+                    const popped = popMobileQueuedPromptForEdit(agent.key, q.id);
+                    if (!popped) return;
                     if (text.trim() || pictures.length) {
                       enqueueMobilePrompt(agent, text, pictures);
                     }
-                    const popped = popMobileQueuedPromptForEdit(agent.key, q.id);
-                    if (!popped) return;
                     setText(popped.text);
                     setPictures(popped.pictures);
                   }}
@@ -3173,7 +3300,7 @@ export function Composer({
           </ScrollView>
         </View>
       ) : null}
-      {mode === "chat" && slashQuery !== null && slashMatches.length > 0 ? (
+      {mode === "chat" && slashQuery !== null && slashMatches.length > 0 && slashDismissedFor !== text ? (
         <View
           accessibilityLabel="斜杠命令推荐"
           style={{
@@ -3184,12 +3311,38 @@ export function Composer({
             backgroundColor: p.surface,
             borderWidth: 1,
             borderColor: p.divider,
-            maxHeight: Math.min(210, popupMaxHeight),
+            maxHeight: Math.min(248, popupMaxHeight),
             overflow: "hidden",
           }}
         >
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              paddingHorizontal: space.sm,
+              height: 32,
+              borderBottomWidth: 1,
+              borderBottomColor: p.divider,
+              backgroundColor: p.surface2,
+              gap: 6,
+            }}
+          >
+            <MaterialCommunityIcons name="slash-forward" size={14} color={p.accentText} />
+            <Text style={{ flex: 1, fontFamily: fonts.bodyBold, fontSize: 12, color: p.ink }}>
+              {`斜杠命令（${slashMatches.length}）`}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="关闭斜杠命令列表"
+              onPress={() => setSlashDismissedFor(text)}
+              hitSlop={8}
+              style={{ padding: 4 }}
+            >
+              <MaterialCommunityIcons name="close" size={15} color={p.muted} />
+            </Pressable>
+          </View>
           <ScrollView nestedScrollEnabled keyboardShouldPersistTaps="always" contentContainerStyle={{ padding: space.xs, gap: 3 }}>
-            {slashMatches.slice(0, 12).map((cmd) => {
+            {slashMatches.map((cmd) => {
               const glyph = mobileSlashGlyph(slashCommandIconKind(cmd));
               return (
                 <Pressable
@@ -3197,7 +3350,7 @@ export function Composer({
                   accessibilityRole="button"
                   accessibilityLabel={`${cmd.name}，${cmd.description}`}
                   onPress={() => {
-                    if (/^\/usage$/i.test(cmd.name)) {
+                    if (/^\/usage(?:-limits)?$/i.test(cmd.name)) {
                       setText("");
                       openUsageCard();
                       return;
@@ -3212,7 +3365,7 @@ export function Composer({
                       openModelPicker("model", "session");
                       return;
                     }
-                    if (/^\/(?:effort|thinking|reasoning)$/i.test(cmd.name) && effectiveThinkingLevels.length > 0) {
+                    if (/^\/(?:effort|thinking|reasoning|reasoning-effort)$/i.test(cmd.name) && effectiveThinkingLevels.length > 0) {
                       setText("");
                       openModelPicker("thinking");
                       return;
@@ -3220,10 +3373,13 @@ export function Composer({
                     const extCmd = getMobilePluginSlashCommands().find((c) => c.name.toLowerCase() === cmd.name.toLowerCase());
                     if (extCmd) {
                       setText(extCmd.template);
+                      setSlashDismissedFor(extCmd.template);
                       return;
                     }
-                    const needsArgs = Boolean(cmd.argHint) || ["/btw", "/add", "/model", "/ask", "/architect", "/add-dir", "/goal"].includes(cmd.name);
-                    setText(needsArgs ? `${cmd.name} ` : cmd.name);
+                    // CLI-P1-09: always append trailing space & dismiss for inserted value so popup closes cleanly without auto-firing.
+                    const nextText = `${cmd.name} `;
+                    setText(nextText);
+                    setSlashDismissedFor(nextText);
                   }}
                   style={({ pressed }) => ({
                     flexDirection: "row",

@@ -3,6 +3,7 @@ import type { IncomingMessage } from "node:http";
 import type { DeviceIdentityProof, PasskeyAssertionPayload } from "@herdr-pocket/protocol";
 
 export const ANCHOR_COOKIE_NAME = "hp_anchor";
+export const CHALLENGE_MAX_ENTRIES = 1024;
 const PROOF_MAX_SKEW_MS = 5 * 60_000;
 const CHALLENGE_TTL_MS = 120_000;
 
@@ -112,9 +113,23 @@ export function formatAnchorCookieHeader(value: string, secure: boolean): string
 
 export class ChallengeStore {
   private entries = new Map<string, { expiresAt: number; rpId: string }>();
+  private readonly maxEntries: number;
+
+  constructor(maxEntries = CHALLENGE_MAX_ENTRIES) {
+    this.maxEntries = Math.max(1, Math.floor(maxEntries));
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
 
   issue(rpId: string, now = Date.now()): { challenge: string; expiresAt: number; rpId: string } {
     this.sweep(now);
+    while (this.entries.size >= this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
     const challenge = randomBytes(32).toString("base64url");
     const expiresAt = now + CHALLENGE_TTL_MS;
     this.entries.set(challenge, { expiresAt, rpId });

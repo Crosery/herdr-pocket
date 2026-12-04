@@ -124,10 +124,21 @@ type PersistedPrefs = Partial<AppSettings> & {
   modifierHintsExplicit?: boolean;
 };
 
+export function parsePersistedPrefs(raw: string | null | undefined): PersistedPrefs {
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return parsed as PersistedPrefs;
+  } catch {
+    return {};
+  }
+}
+
 function loadPrefs(): PersistedPrefs {
   try {
     const raw = window.PocketHarmony?.getPref?.(PREF_KEY) || localStorage.getItem(PREF_KEY);
-    return raw ? (JSON.parse(raw) as PersistedPrefs) : {};
+    return parsePersistedPrefs(raw);
   } catch {
     return {};
   }
@@ -226,15 +237,22 @@ function readLegacySidebarGrouping(): SidebarAgentGrouping {
 }
 
 const saved = loadPrefs();
+const savedLastServer = typeof saved.lastServer === "string" && saved.lastServer.trim() ? saved.lastServer : null;
+const savedFoldedGroups: string[] = Array.isArray(saved.foldedGroups)
+  ? saved.foldedGroups.filter((g): g is string => typeof g === "string")
+  : [];
 
 export const settingsStore = createStore<AppSettings>({
   server: null,
   deviceId: null,
   deviceName: "",
-  lastServer: saved.lastServer ?? null,
-  theme: saved.theme ?? "system",
-  textScale: saved.textScale ?? 1,
-  chatDisplayMode: saved.chatDisplayMode ?? "standard",
+  lastServer: savedLastServer,
+  theme: saved.theme === "light" || saved.theme === "dark" || saved.theme === "system" ? saved.theme : "system",
+  textScale: typeof saved.textScale === "number" && Number.isFinite(saved.textScale) && saved.textScale > 0 ? saved.textScale : 1,
+  chatDisplayMode:
+    saved.chatDisplayMode === "compact" || saved.chatDisplayMode === "standard" || saved.chatDisplayMode === "expanded"
+      ? saved.chatDisplayMode
+      : "standard",
   portalDisplayMode:
     saved.portalDisplayMode === "collapsed" ||
     saved.portalDisplayMode === "fan" ||
@@ -242,18 +260,21 @@ export const settingsStore = createStore<AppSettings>({
     saved.portalDisplayMode === "cascade"
       ? saved.portalDisplayMode
       : "collapsed",
-  showShells: saved.showShells ?? false,
-  notifications: saved.notifications ?? true,
-  denoise: saved.denoise ?? true,
-  hostFilter: saved.hostFilter ?? null,
-  foldedGroups: saved.foldedGroups ?? [],
-  sidebarCollapsed: saved.sidebarCollapsed ?? false,
+  showShells: typeof saved.showShells === "boolean" ? saved.showShells : false,
+  notifications: typeof saved.notifications === "boolean" ? saved.notifications : true,
+  denoise: typeof saved.denoise === "boolean" ? saved.denoise : true,
+  hostFilter: typeof saved.hostFilter === "string" ? saved.hostFilter : null,
+  foldedGroups: savedFoldedGroups,
+  sidebarCollapsed: typeof saved.sidebarCollapsed === "boolean" ? saved.sidebarCollapsed : false,
   sidebarWidth: resolveInitialSidebarWidth(saved),
   h5LayoutMode: saved.h5LayoutMode === "mobile" || saved.h5LayoutMode === "desktop" ? saved.h5LayoutMode : "auto",
-  showModifierHoldHints: saved.modifierHintsExplicit ? (saved.showModifierHoldHints ?? true) : true,
-  alertSound: saved.alertSound ?? true,
-  alertChimeOnlyLongTasks: saved.alertChimeOnlyLongTasks ?? false,
-  notifySuppressWhenFocused: saved.notifySuppressWhenFocused ?? true,
+  showModifierHoldHints:
+    saved.modifierHintsExplicit && typeof saved.showModifierHoldHints === "boolean"
+      ? saved.showModifierHoldHints
+      : true,
+  alertSound: typeof saved.alertSound === "boolean" ? saved.alertSound : true,
+  alertChimeOnlyLongTasks: typeof saved.alertChimeOnlyLongTasks === "boolean" ? saved.alertChimeOnlyLongTasks : false,
+  notifySuppressWhenFocused: typeof saved.notifySuppressWhenFocused === "boolean" ? saved.notifySuppressWhenFocused : true,
   alertSoundBlocked: typeof saved.alertSoundBlocked === "string" && saved.alertSoundBlocked.trim() ? saved.alertSoundBlocked : "auto",
   alertSoundDone: typeof saved.alertSoundDone === "string" && saved.alertSoundDone.trim() ? saved.alertSoundDone : "auto",
   alertSoundError: typeof saved.alertSoundError === "string" && saved.alertSoundError.trim() ? saved.alertSoundError : "auto",
@@ -265,7 +286,7 @@ export const settingsStore = createStore<AppSettings>({
     typeof saved.alertSoundCustomPath === "string" && saved.alertSoundCustomPath.trim()
       ? saved.alertSoundCustomPath.trim()
       : null,
-  contextVialMode: saved.contextVialMode ?? true,
+  contextVialMode: typeof saved.contextVialMode === "boolean" ? saved.contextVialMode : true,
   sidebarAgentGrouping:
     saved.sidebarAgentGrouping === "status" ||
     saved.sidebarAgentGrouping === "space" ||
@@ -276,9 +297,14 @@ export const settingsStore = createStore<AppSettings>({
     saved.sidebarStyleScheme === "b" || saved.sidebarStyleScheme === "c"
       ? saved.sidebarStyleScheme
       : "a",
-  showSidebarTopology: saved.showSidebarTopology ?? true,
+  showSidebarTopology: typeof saved.showSidebarTopology === "boolean" ? saved.showSidebarTopology : true,
   // Installs from before the guide existed already have a server: don't greet them as new.
-  onboarding: saved.onboarding ?? (saved.lastServer ? "done" : "new"),
+  onboarding:
+    saved.onboarding === "new" || saved.onboarding === "done"
+      ? saved.onboarding
+      : savedLastServer
+        ? "done"
+        : "new",
   tutorialStatus: normalizeTutorialStatus(saved.tutorialStatus),
 });
 

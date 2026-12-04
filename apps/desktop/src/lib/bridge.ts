@@ -92,7 +92,9 @@ export interface HarmonyBridgeApi {
   notify?: (title: string, body: string) => void;
   openExternal?: (url: string) => void;
   requestMicrophone?: () => Promise<boolean> | boolean;
+  requestCamera?: () => Promise<boolean> | boolean;
   getSafeArea?: () => string;
+  consumePendingOpenUrl?: () => string;
 }
 
 declare global {
@@ -105,6 +107,7 @@ declare global {
     PocketHarmony?: HarmonyBridgeApi;
     __POCKET_SET_SAFE_AREA__?: (topPx: number, bottomPx: number) => void;
     __POCKET_OPEN_URL__?: (url: string) => void;
+    __POCKET_PENDING_OPEN_URL__?: string;
   }
 }
 

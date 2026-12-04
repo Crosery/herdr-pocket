@@ -8,6 +8,7 @@ import {
   Brain,
   ChevronDown,
   ChevronRight,
+  Eraser,
   Folder,
   FolderGit2,
   FolderOpen,
@@ -82,6 +83,7 @@ import { ModelSwitchDropdown, formatEffortLabel } from "../components/ModelSwitc
 import { SlashCommandPopup } from "../components/SlashCommandPopup";
 import { SubagentCatalogTrigger, SubagentHeaderLineage, SubagentReadOnlyBar } from "../components/SubagentNav";
 import { TerminalSurface } from "../components/TerminalSurface";
+const MemoTerminalSurface = memo(TerminalSurface);
 import {
   buildAskQuestionDeck,
   buildChoiceSelectKeys,
@@ -126,9 +128,11 @@ import {
 import {
   BUILTIN_SLASH,
   builtinSlashCommands,
+  classifySlashAction,
   extractSlashQuery,
   matchSlashCommands,
   mergeSlashCommands,
+  normalizeLeadingBackslashCommand,
   parseLeadingSlashToken,
   type SlashCategory,
 } from "../lib/slashCommands";
@@ -136,6 +140,7 @@ import { parseTerminalChatTranscript, shellTurnMatchesCommand } from "../lib/ter
 import {
   cancelPendingModelSwitch,
   chatQueueStore,
+  clearAgentChatQueueState,
   closeInteractiveCommandPanel,
   dismissCapturedCommand,
   dismissOutgoingSend,
@@ -147,19 +152,25 @@ import {
   moveQueuedPromptToTop,
   popQueuedPromptForEdit,
   pruneOutgoingSends,
-  reconcileOutgoingSends,
   removeQueuedPrompt,
   retryFailedSend,
   schedulePendingModelSwitch,
   sendPromptNow,
   steerComposerNow,
   steerQueuedPromptNow,
+  subscribeCommandEffect,
   useAgentChatQueue,
   type CapturedCommandEntry,
   type OutgoingSend,
 } from "../lib/chatQueue";
-import { filterTerminalQueuedItems, interleaveOptimisticSends, isAgentTurnBusy } from "../lib/chatQueueLogic";
-import { useComposerInput } from "../lib/composerKeys";
+import {
+  dedupeCapturedAgainstRows,
+  filterTerminalQueuedItems,
+  interleaveOptimisticSends,
+  isAgentTurnBusy,
+  reconcileOutgoingGated,
+} from "../lib/chatQueueLogic";
+import { useComposerInput, useImeKeyGuard } from "../lib/composerKeys";
 import { prepareDroppedFiles, revokeAttachment, stageWorkspaceDragItem, type StagedAttachment } from "../lib/dropPreview";
 import {
   clearComposerDraft,
@@ -266,7 +277,9 @@ const STATUS_RANK: Record<GroupKey, number> = { blocked: 0, working: 1, done: 2,
 function readPref<T>(key: string, fallback: T): T {
   try {
     const raw = localStorage.getItem(key);
-    return raw ? (JSON.parse(raw) as T) : fallback;
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return parsed === null || parsed === undefined ? fallback : (parsed as T);
   } catch {
     return fallback;
   }
@@ -591,9 +604,23 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
   }, [activeMode, agent.deviceId, agent.source, localHostId, termVisited, visible]);
 
-  const [events, setEvents] = useState<ConvEvent[]>(
-    () => getCachedSessionEvents(agent.key, agent.sessionKey)?.events ?? [],
-  );
+  const [eventsState, setEventsState] = useState<{ sessionKey: string | null; events: ConvEvent[] }>(() => {
+    const cached = getCachedSessionEvents(agent.key, agent.sessionKey);
+    return {
+      sessionKey: agent.sessionKey ?? null,
+      events: cached?.events ?? [],
+    };
+  });
+  const events = eventsState.events;
+  const hydratedFromSwrRef = useRef(eventsState.events.length > 0);
+  const activeMergerRef = useRef<BufferedEventMerger | null>(null);
+  const clearBoundaryTsRef = useRef<number>(0);
+  const lastSessionClearedAtRef = useRef<number | undefined>(agent.sessionClearedAt);
+  const [sessionClearedNotice, setSessionClearedNotice] = useState<{
+    command?: string;
+    ts: number;
+    text: string;
+  } | null>(null);
   const eventsLenRef = useRef(0);
   eventsLenRef.current = events.length;
   const [olderCursor, setOlderCursor] = useState<string | null>(
@@ -670,6 +697,24 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const applyModelMetaOverride = modelMeta.applyOverride;
   const clearModelMetaOverride = modelMeta.clearOverride;
   const [btwTurnsByAgent, setBtwTurnsByAgent] = useState<Record<string, BtwTurn[]>>({});
+  const dismissBtwTurn = useCallback((agentKey: string, turnId?: string) => {
+    setBtwTurnsByAgent((prev) => {
+      const list = prev[agentKey];
+      if (!list?.length) return prev;
+      if (!turnId) {
+        const next = { ...prev };
+        delete next[agentKey];
+        return next;
+      }
+      const filtered = list.filter((t) => t.id !== turnId);
+      if (filtered.length === 0) {
+        const next = { ...prev };
+        delete next[agentKey];
+        return next;
+      }
+      return { ...prev, [agentKey]: filtered };
+    });
+  }, []);
   const [chipDismissedPrefix, setChipDismissedPrefix] = useState<string | null>(null);
   const [composerComposing, setComposerComposing] = useState(false);
   const compHadChipRef = useRef<boolean | null>(null);
@@ -754,7 +799,14 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const domTimer = window.setTimeout(() => {
       if (visibleRef.current) return;
       setChatDomHibernated(true);
-      setEvents((prev) => (prev.length > 160 && stickRef.current ? prev.slice(-120) : prev));
+      setEventsState((prev) => {
+        if (prev.events.length <= 160 || !stickRef.current) return prev;
+        const sliced = prev.events.slice(-120);
+        const nextOlderPos = sliced[0]?.pos ?? null;
+        if (!nextOlderPos) return prev;
+        setOlderCursor(nextOlderPos);
+        return { sessionKey: prev.sessionKey, events: sliced };
+      });
     }, 60_000);
     const streamTimer =
       agent.status !== "working"
@@ -818,36 +870,135 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     >
   >([]);
 
-  const resetSessionViewState = useCallback((opts?: { resetShellAndSlash?: boolean }) => {
-    eventsLenRef.current = 0;
-    cachedFoldedRef.current = [];
-    foldCacheRef.current = null;
-    cachedSegmentsRef.current = [];
-    setEvents([]);
-    setOlderCursor(null);
-    setLoadingOlder(false);
-    setLoadOlderError(false);
-    setHasLoadedOlder(false);
-    setChoiceLines([]);
-    setSubs([]);
-    setSubTrail([]);
-    setActiveChildSubs([]);
-    setSubEvents([]);
-    if (opts?.resetShellAndSlash !== false) {
-      setShellRaw("");
-      setDiscoveredSlash([]);
-      setSlashDismissedFor(null);
-    }
-    stickRef.current = true;
-    initialPositionedRef.current = false;
-    prependAnchorRef.current = null;
-    inFlightCursorRef.current = null;
-    prevScrollTopRef.current = 0;
-    autoFillCountRef.current = 0;
-    setAtBottom(true);
-    setUnreadCount(0);
-    lastTrackedRowIdRef.current = null;
+  const resetSessionViewState = useCallback(
+    (opts?: { resetShellAndSlash?: boolean; clearAgentTransientState?: boolean }) => {
+      eventsLenRef.current = 0;
+      cachedFoldedRef.current = [];
+      foldCacheRef.current = null;
+      cachedSegmentsRef.current = [];
+      setEventsState({
+        sessionKey: eventsOwnerRef.current.sessionKey ?? null,
+        events: [],
+      });
+      setOlderCursor(null);
+      setLoadingOlder(false);
+      setLoadOlderError(false);
+      setHasLoadedOlder(false);
+      setChoiceLines([]);
+      setSubs([]);
+      setSubTrail([]);
+      setActiveChildSubs([]);
+      setSubEvents([]);
+      if (opts?.clearAgentTransientState) {
+        clearAgentChatQueueState(activeAgentKeyRef.current);
+        dismissBtwTurn(activeAgentKeyRef.current);
+      }
+      if (opts?.resetShellAndSlash !== false) {
+        setShellRaw("");
+        setDiscoveredSlash([]);
+        setSlashDismissedFor(null);
+      }
+      stickRef.current = true;
+      initialPositionedRef.current = false;
+      prependAnchorRef.current = null;
+      inFlightCursorRef.current = null;
+      prevScrollTopRef.current = 0;
+      autoFillCountRef.current = 0;
+      setAtBottom(true);
+      setUnreadCount(0);
+      lastTrackedRowIdRef.current = null;
+    },
+    [dismissBtwTurn],
+  );
+
+  const filterByClearBoundary = useCallback((list: ConvEvent[]): ConvEvent[] => {
+    const boundary = clearBoundaryTsRef.current;
+    if (!boundary || list.length === 0) return list;
+    return list.filter((ev) => !(ev.ts > 0 && ev.ts <= boundary));
   }, []);
+
+  const performCleanSessionReset = useCallback(
+    (opts: {
+      agentKey?: string;
+      command?: string;
+      boundaryTs?: number;
+      nextSessionKey?: string | null;
+      notice?: string;
+      program?: string | null;
+    }) => {
+      const targetAgentKey = opts.agentKey ?? activeAgentKeyRef.current;
+      if (targetAgentKey !== activeAgentKeyRef.current) return;
+      const boundaryTs = opts.boundaryTs ?? Date.now();
+      const prevSessionKey = eventsOwnerRef.current.sessionKey;
+      const nextSessionKey = opts.nextSessionKey !== undefined ? opts.nextSessionKey : prevSessionKey;
+      const prog = opts.program !== undefined ? opts.program : sessionTrackRef.current.program;
+      activeMergerRef.current?.reset();
+      invalidateCachedSession(targetAgentKey);
+      sessionEpochRef.current += 1;
+      hydratedFromSwrRef.current = false;
+      clearBoundaryTsRef.current =
+        nextSessionKey && nextSessionKey !== prevSessionKey ? 0 : boundaryTs;
+      const nextOwner: SessionOwner = {
+        agentKey: targetAgentKey,
+        sessionKey: nextSessionKey ?? null,
+        ...(prog ? { program: prog } : {}),
+      };
+      sessionTrackRef.current = nextOwner;
+      eventsOwnerRef.current = nextOwner;
+      resetSessionViewState({ resetShellAndSlash: false, clearAgentTransientState: true });
+      setSessionEnded(false);
+      setSessionClearedNotice({
+        command: opts.command,
+        ts: boundaryTs,
+        text: opts.notice || "已清空上下文，开启新对话",
+      });
+    },
+    [resetSessionViewState],
+  );
+
+  const handleSessionReplace = useCallback(
+    (
+      targetAgentKey: string,
+      nextSessionKey: string | null,
+      nextEvents: ConvEvent[],
+      reason?: "clear" | "rotate" | "reset",
+      programHint?: string | null,
+    ) => {
+      if (targetAgentKey !== activeAgentKeyRef.current) return;
+      activeMergerRef.current?.reset();
+      invalidateCachedSession(targetAgentKey);
+      sessionEpochRef.current += 1;
+      hydratedFromSwrRef.current = false;
+      clearBoundaryTsRef.current = 0;
+      const prog = programHint !== undefined ? programHint : sessionTrackRef.current.program;
+      const nextOwner: SessionOwner = {
+        agentKey: targetAgentKey,
+        sessionKey: nextSessionKey,
+        ...(prog ? { program: prog } : {}),
+      };
+      sessionTrackRef.current = nextOwner;
+      eventsOwnerRef.current = nextOwner;
+      const merged = nextEvents.length ? mergeConvEvents([], nextEvents) : [];
+      resetSessionViewState({
+        resetShellAndSlash: false,
+        clearAgentTransientState: reason === "clear" || reason === "reset" || reason === "rotate",
+      });
+      if (merged.length > 0) {
+        eventsLenRef.current = merged.length;
+        setEventsState({ sessionKey: nextSessionKey, events: merged });
+      }
+      setSessionEnded(false);
+      if (reason === "clear" || reason === "reset") {
+        setSessionClearedNotice({
+          ts: Date.now(),
+          text: "已清空上下文，开启新对话",
+        });
+      } else if (merged.length > 0) {
+        setSessionClearedNotice(null);
+      }
+    },
+    [resetSessionViewState],
+  );
 
   const applySessionEventsResponse = useCallback(
     (
@@ -877,21 +1028,40 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         sessionTrackRef.current = verdict.nextOwner;
       }
       if (verdict.sessionChanged) {
+        clearBoundaryTsRef.current = 0;
         sessionEpochRef.current += 1;
-        resetSessionViewState({ resetShellAndSlash: false });
+        activeMergerRef.current?.reset();
+        resetSessionViewState({ resetShellAndSlash: false, clearAgentTransientState: true });
+      }
+      const filteredEvents = verdict.sessionChanged ? res.events : filterByClearBoundary(res.events);
+      if (kind === "initial") {
+        hydratedFromSwrRef.current = false;
+        if (filteredEvents.length === 0 && verdict.nextOwner.sessionKey) {
+          invalidateCachedSession(reqAgentKey, verdict.nextOwner.sessionKey);
+        }
       }
       if (verdict.olderCursor !== undefined) {
         setOlderCursor(verdict.olderCursor);
       }
       if (opts?.merger) {
-        opts.merger.onInitialPage(res.events, { replace: verdict.action === "replace" });
+        opts.merger.onInitialPage(filteredEvents, { replace: verdict.action === "replace" });
       } else if (verdict.action === "replace") {
-        setEvents(verdict.events);
+        activeMergerRef.current?.reset();
+        setEventsState({
+          sessionKey: verdict.nextOwner.sessionKey,
+          events: filteredEvents.length ? mergeConvEvents([], filteredEvents) : [],
+        });
       } else {
-        setEvents((prevList) => mergeConvEvents(prevList, res.events));
+        setEventsState((prev) => ({
+          sessionKey: verdict.nextOwner.sessionKey,
+          events: mergeConvEvents(
+            prev.sessionKey === verdict.nextOwner.sessionKey ? prev.events : [],
+            filteredEvents,
+          ),
+        }));
       }
     },
-    [resetSessionViewState],
+    [filterByClearBoundary, resetSessionViewState],
   );
 
   // What runs in the terminal: when it changes, the chat shows the new program's conversation only.
@@ -913,15 +1083,27 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     eventsOwnerRef.current = transition.nextOwner;
     if (sessionSwitched) {
       sessionEpochRef.current += 1;
-      resetSessionViewState();
+      if (!sameAgent) {
+        clearBoundaryTsRef.current = 0;
+        setSessionClearedNotice(null);
+        lastSessionClearedAtRef.current = agent.sessionClearedAt;
+      } else if (agent.sessionKey && agent.sessionKey !== prevSessionBefore) {
+        clearBoundaryTsRef.current = 0;
+      }
+      resetSessionViewState({ clearAgentTransientState: sameAgent });
       const swrHit = getCachedSessionEvents(agent.key, agent.sessionKey);
       if (swrHit && swrHit.events.length > 0) {
+        hydratedFromSwrRef.current = true;
         eventsLenRef.current = swrHit.events.length;
-        setEvents(swrHit.events);
+        setEventsState({ sessionKey: agent.sessionKey ?? null, events: swrHit.events });
         setOlderCursor(swrHit.olderCursor);
+      } else {
+        hydratedFromSwrRef.current = false;
       }
+      const recentClear =
+        sameAgent && !exitedToShell && clearBoundaryTsRef.current > 0 && Date.now() - clearBoundaryTsRef.current < 15_000;
       if (sameAgent && prevSessionBefore && !agent.sessionKey && (exitedToShell || program === "shell" || program === null)) {
-        setSessionEnded(true);
+        setSessionEnded(!recentClear);
       } else if (agent.sessionKey) {
         setSessionEnded(false);
       } else if (!sameAgent) {
@@ -939,12 +1121,21 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     if (!agent.sessionKey) return;
     const merger = createBufferedEventMerger((batch, options) => {
       if (!alive) return;
+      const filtered = filterByClearBoundary(batch);
+      const ownerSession = eventsOwnerRef.current.sessionKey ?? agent.sessionKey ?? null;
       if (options?.replace) {
-        setEvents(batch.length ? mergeConvEvents([], batch) : []);
-      } else {
-        setEvents((prevList) => mergeConvEvents(prevList, batch));
+        setEventsState({
+          sessionKey: ownerSession,
+          events: filtered.length ? mergeConvEvents([], filtered) : [],
+        });
+      } else if (filtered.length > 0) {
+        setEventsState((prev) => ({
+          sessionKey: ownerSession,
+          events: mergeConvEvents(prev.sessionKey === ownerSession ? prev.events : [], filtered),
+        }));
       }
     });
+    activeMergerRef.current = merger;
     if (!sessionSwitched && eventsLenRef.current > 0) {
       merger.onInitialReady();
     }
@@ -954,7 +1145,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       .then((res) => {
         if (!alive) return;
         applySessionEventsResponse("initial", agent.key, agent.sessionKey, res, {
-          forceReplace: sessionSwitched,
+          forceReplace: sessionSwitched || hydratedFromSwrRef.current,
           merger,
           reqEpoch: initialEpoch,
         });
@@ -969,20 +1160,40 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       { agent: agent.key },
       (ev) => {
         if (!alive || !ev) return;
+        if (ev.kind === "session_cleared") {
+          performCleanSessionReset({
+            agentKey: agent.key,
+            command: ev.command,
+            boundaryTs: ev.ts || Date.now(),
+            nextSessionKey: ev.nextSessionKey ?? null,
+            program,
+          });
+          return;
+        }
+        if (ev.kind === "session_replace") {
+          handleSessionReplace(agent.key, ev.sessionKey ?? null, (ev.events ?? []) as ConvEvent[], ev.reason, program);
+          return;
+        }
         if ((ev.kind === "session" || ev.kind === "session_event") && ev.event) {
-          merger.onStreamEvent(ev.event as ConvEvent);
+          const ce = ev.event as ConvEvent;
+          if (clearBoundaryTsRef.current > 0 && ce.ts > 0 && ce.ts <= clearBoundaryTsRef.current) return;
+          merger.onStreamEvent(ce);
         }
       },
       (st) => {
         if (!alive) return;
         if (st?.code === "not_found") {
           streamLiveRef.current = false;
+          merger.reset();
           invalidateCachedSession(agent.key, agent.sessionKey);
-          sessionTrackRef.current = { agentKey: agent.key, sessionKey: null, ...(program ? { program } : {}) };
-          eventsOwnerRef.current = { agentKey: agent.key, sessionKey: null, ...(program ? { program } : {}) };
+          const nextBlank: SessionOwner = { agentKey: agent.key, sessionKey: null, ...(program ? { program } : {}) };
+          sessionTrackRef.current = nextBlank;
+          eventsOwnerRef.current = nextBlank;
           sessionEpochRef.current += 1;
-          resetSessionViewState({ resetShellAndSlash: false });
-          setSessionEnded(true);
+          resetSessionViewState({ resetShellAndSlash: false, clearAgentTransientState: true });
+          const recentClear =
+            !exitedToShell && clearBoundaryTsRef.current > 0 && Date.now() - clearBoundaryTsRef.current < 15_000;
+          setSessionEnded(!recentClear);
           return;
         }
         if (st?.kind === "live") {
@@ -1047,19 +1258,66 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
     return () => {
       alive = false;
+      if (activeMergerRef.current === merger) activeMergerRef.current = null;
       merger.dispose();
       window.clearInterval(pollTimer);
       unsubSession();
     };
-  }, [agent.deviceId, agent.key, agent.sessionKey, exitedToShell, program, applySessionEventsResponse, resetSessionViewState, sessionStreamPaused]);
+  }, [
+    agent.deviceId,
+    agent.key,
+    agent.sessionClearedAt,
+    agent.sessionKey,
+    applySessionEventsResponse,
+    exitedToShell,
+    filterByClearBoundary,
+    handleSessionReplace,
+    performCleanSessionReset,
+    program,
+    resetSessionViewState,
+    sessionStreamPaused,
+  ]);
+
+  // Sync ChatUI when `/clear` or `/new` runs from Terminal or Mobile and hostd bumps `agent.sessionClearedAt`.
+  useEffect(() => {
+    const prev = lastSessionClearedAtRef.current;
+    const next = agent.sessionClearedAt;
+    lastSessionClearedAtRef.current = next;
+    if (typeof next === "number" && next > 0 && (prev === undefined || next > prev)) {
+      performCleanSessionReset({
+        agentKey: agent.key,
+        boundaryTs: next,
+        nextSessionKey: agent.sessionKey ?? null,
+        program,
+      });
+    }
+  }, [agent.key, agent.sessionClearedAt, agent.sessionKey, performCleanSessionReset, program]);
+
+  // Sync ChatUI immediately when chatQueue's terminal.send returns a commandEffect (e.g. queued `/clear`).
+  useEffect(() => {
+    return subscribeCommandEffect((agentKey, effect) => {
+      if (agentKey !== activeAgentKeyRef.current) return;
+      if (effect.kind === "session_cleared" || effect.kind === "session_rotated") {
+        performCleanSessionReset({
+          agentKey,
+          command: effect.command,
+          boundaryTs: effect.boundaryTs || Date.now(),
+          nextSessionKey: effect.nextSessionKey ?? null,
+          notice: effect.notice,
+          program,
+        });
+      }
+    });
+  }, [performCleanSessionReset, program]);
 
   // Keep bounded LRU SWR cache hot so reopening or switching back to this ChatUI renders on Frame 0.
   useEffect(() => {
     const ownerSession = eventsOwnerRef.current.sessionKey ?? agent.sessionKey;
-    if (!ownerSession || events.length === 0) return;
+    if (!ownerSession || eventsState.events.length === 0) return;
     if (eventsOwnerRef.current.agentKey !== agent.key) return;
-    setCachedSessionEvents(agent.key, ownerSession, events, olderCursor);
-  }, [agent.key, agent.sessionKey, events, olderCursor]);
+    if (eventsState.sessionKey !== ownerSession) return;
+    setCachedSessionEvents(agent.key, ownerSession, eventsState.events, olderCursor);
+  }, [agent.key, agent.sessionKey, eventsState, olderCursor]);
 
   const lastSeenMarkRef = useRef<string | null>(null);
   const wasVisibleForSeenRef = useRef(false);
@@ -1415,9 +1673,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     cachedFoldedRef.current = res.rows;
     return res.rows;
   }, [activeMode, chatDisplayMode, displayedEvents, isPlainShellChat]);
+  const outgoingNowTick = outgoing.length > 0 ? nowTick : 0;
   const hasRecentOutgoing = useMemo(
-    () => outgoing.some((s) => s.state !== "failed" && nowTick - s.ts < 15_000),
-    [nowTick, outgoing],
+    () => outgoing.length > 0 && outgoing.some((s) => s.state !== "failed" && outgoingNowTick - s.ts < 15_000),
+    [outgoing, outgoingNowTick],
   );
   const isTurnBusy = useMemo(
     () =>
@@ -1430,10 +1689,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     [agent.status, agent.statusSince, displayedEvents, foldedRows, hasRecentOutgoing, nowTick],
   );
   useEffect(() => {
-    if (hostOnline && queued.length > 0 && !isTurnBusy && agent.status === "working") {
+    if (hostOnline && (queued.length > 0 || Boolean(pendingSwitch)) && !isTurnBusy && agent.status === "working") {
       drainAgentQueueIfReady(agent);
     }
-  }, [agent, hostOnline, isTurnBusy, queued.length]);
+  }, [agent, hostOnline, isTurnBusy, pendingSwitch, queued.length]);
   const composerTelemetry = useMemo(
     () => computeTurnTelemetry(displayedEvents, usageReport, agent),
     [agent, displayedEvents, usageReport],
@@ -1498,8 +1757,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     usageTimerRef.current = { key: reqKey, id, targetAt };
   }, [agent.cacheHitPct, agent.contextTokens, agent.deviceId, agent.isShell, agent.key, agent.sessionKey, agent.source, agent.status, agent.updatedAt, chatVisited, commitUsageReport, displayedEvents.length, visible]);
   const convReconciled = useMemo(
-    () => reconcileOutgoingSends(outgoing, foldedRows, agent.status, nowTick, isTurnBusy),
-    [agent.status, foldedRows, isTurnBusy, nowTick, outgoing],
+    () => reconcileOutgoingGated(outgoing, foldedRows, agent.status, outgoingNowTick, isTurnBusy),
+    [agent.status, foldedRows, isTurnBusy, outgoing, outgoingNowTick],
   );
   const reconciled = useMemo(() => {
     if (!isPlainShellChat || !shellChat) return convReconciled;
@@ -1522,10 +1781,22 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     return { unmatched, matchedIds, expiredIds, awaitingReply: false };
   }, [convReconciled, isPlainShellChat, nowTick, outgoing, shellChat]);
 
+  const dedupedCaptured = useMemo(
+    () => (!isPlainShellChat && !activeSub ? dedupeCapturedAgainstRows(captured, foldedRows) : []),
+    [activeSub, captured, foldedRows, isPlainShellChat],
+  );
+
   const timelineSegments = useMemo(() => {
     if (activeMode !== "chat") return cachedSegmentsRef.current;
+    if (reconciled.unmatched.length === 0 && dedupedCaptured.length === 0) {
+      const fastSegs = foldedRows.length
+        ? [{ kind: "rows" as const, id: `seg-${foldedRows[0]!.id}`, rows: foldedRows }]
+        : [];
+      cachedSegmentsRef.current = fastSegs;
+      return fastSegs;
+    }
     const items = interleaveOptimisticSends(foldedRows, reconciled.unmatched);
-    const sortedCaps = !isPlainShellChat && !activeSub ? [...captured].sort((a, b) => a.ts - b.ts) : [];
+    const sortedCaps = dedupedCaptured.length > 1 ? [...dedupedCaptured].sort((a, b) => a.ts - b.ts) : dedupedCaptured;
     const segs: Array<
       | { kind: "rows"; id: string; rows: ChatRow[] }
       | { kind: "outgoing"; send: OutgoingSend }
@@ -1556,7 +1827,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
     cachedSegmentsRef.current = segs;
     return segs;
-  }, [activeMode, activeSub, captured, foldedRows, isPlainShellChat, reconciled.unmatched]);
+  }, [activeMode, dedupedCaptured, foldedRows, reconciled.unmatched]);
 
   const installedPlugins = pluginStore.use((s) => s);
   const allSlashCommands = useMemo(() => {
@@ -1738,6 +2009,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const cursor = olderCursor;
     if (!cursor || inFlightCursorRef.current === cursor) return;
     inFlightCursorRef.current = cursor;
+    const reqEpoch = sessionEpochRef.current;
     const reqAgentKey = agent.key;
     const reqSessionKey =
       eventsOwnerRef.current.sessionKey ?? sessionTrackRef.current.sessionKey ?? agent.sessionKey ?? null;
@@ -1745,6 +2017,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     setLoadOlderError(false);
     try {
       const res = await rpcCall(agent.deviceId, "session.events", { agent: agent.key, before: cursor, limit: 200 });
+      if (reqEpoch !== sessionEpochRef.current) return;
       const verdict = reconcileSessionEventsBatch({
         kind: "older",
         prevEvents: [],
@@ -1765,10 +2038,17 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       stickRef.current = false;
       setAtBottom(false);
       setHasLoadedOlder(true);
-      setEvents((prevList) => mergeConvEvents(prevList, res.events));
+      setEventsState((prev) => {
+        const base = prev.sessionKey === verdict.nextOwner.sessionKey ? prev.events : [];
+        return {
+          sessionKey: verdict.nextOwner.sessionKey,
+          events: mergeConvEvents(base, res.events, { maxEvents: Math.max(4000, base.length + res.events.length) }),
+        };
+      });
       setOlderCursor(verdict.olderCursor ?? null);
     } catch (e) {
       if (
+        reqEpoch === sessionEpochRef.current &&
         sessionTrackRef.current.agentKey === reqAgentKey &&
         (reqSessionKey === null || sessionTrackRef.current.sessionKey === reqSessionKey)
       ) {
@@ -1960,7 +2240,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       setAtBottom(true);
 
       const plan = buildHarnessSwitchCommands(agent.harness, { modelId, thinkingLevel });
-      if (agent.status === "working") {
+      if (isTurnBusy) {
         schedulePendingModelSwitch(agent, { modelId, thinkingLevel, label: labelDesc });
         toast(`本轮结束后将自动切换为 ${labelDesc}`);
         return;
@@ -2005,7 +2285,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         setSending(false);
       }
     },
-    [agent, applyModelMetaOverride, clearModelMetaOverride, modelMeta.modelRoles, toast],
+    [agent, applyModelMetaOverride, clearModelMetaOverride, isTurnBusy, modelMeta.modelRoles, toast],
   );
 
   const applyModelSwitch = useCallback(
@@ -2049,25 +2329,6 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       ...(res.modelRoles ? { modelRoles: res.modelRoles } : {}),
     });
   }, [agent.model, agent.thinkingLevel, applyModelMetaOverride]);
-
-  const dismissBtwTurn = useCallback((agentKey: string, turnId?: string) => {
-    setBtwTurnsByAgent((prev) => {
-      const list = prev[agentKey];
-      if (!list?.length) return prev;
-      if (!turnId) {
-        const next = { ...prev };
-        delete next[agentKey];
-        return next;
-      }
-      const filtered = list.filter((t) => t.id !== turnId);
-      if (filtered.length === 0) {
-        const next = { ...prev };
-        delete next[agentKey];
-        return next;
-      }
-      return { ...prev, [agentKey]: filtered };
-    });
-  }, []);
 
   const runBtwQuestion = useCallback(
     async (question: string) => {
@@ -2160,108 +2421,164 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const readComposerFullText = () =>
     leadingSlash ? `${leadingSlash.rawToken} ${composer.readValue()}` : composer.readValue();
 
-  const submitComposer = (overrideText?: string) => {
-    const isOverride = overrideText !== undefined;
-    let raw = (overrideText ?? readComposerFullText()).trim();
-    const staged = isOverride ? [] : attachments;
-    if (!agent.isShell && !activeSub && raw.startsWith("\\")) {
-      const head = raw.slice(1).split(/\s+/)[0] ?? "";
-      if (head) {
-        const slashHead = `/${head}`.toLowerCase();
-        const matchesKnown =
-          allSlashCommands.some((item) => item.name.toLowerCase() === slashHead) ||
-          BUILTIN_SLASH.some((item) => item.name.toLowerCase() === slashHead) ||
-          /^\/(?:btw|usage|model|models|switch|effort|thinking|reasoning)$/i.test(slashHead);
-        if (matchesKnown) {
-          raw = `/${raw.slice(1)}`;
+  const buildSendOptions = () => ({
+    harness: agent.harness,
+    seenUserRowIds: foldedRows.filter((r) => r.kind === "user").map((r) => r.id),
+  });
+
+  const clearComposerInputOnly = (isOverride: boolean) => {
+    if (isOverride) return;
+    setText("");
+    composer.clearValue();
+    setChipDismissedPrefix(null);
+  };
+
+  const clearComposerDraftFull = (isOverride: boolean, revoke = false) => {
+    if (isOverride) return;
+    clearComposerDraft(agent.key, { revoke });
+    setTextState("");
+    composer.clearValue();
+    setAttachmentsState([]);
+    setChipDismissedPrefix(null);
+  };
+
+  const handleClassifiedSlash = (
+    rawInput: string,
+    mode: "submit" | "steer" | "interrupt",
+    staged: StagedAttachment[],
+    isOverride: boolean,
+  ): { handled: boolean; text: string } => {
+    let normalized = rawInput;
+    if (!agent.isShell && !activeSub && normalized.startsWith("\\")) {
+      normalized = normalizeLeadingBackslashCommand(normalized, [...allSlashCommands, ...BUILTIN_SLASH]);
+    }
+
+    if (agent.isShell || activeSub) {
+      return { handled: false, text: normalized };
+    }
+
+    const action = classifySlashAction(normalized, agent.harness, {
+      hasAttachments: staged.length > 0,
+      hasThinkingLevels: effectiveThinkingLevels.length > 0,
+    });
+    if (!action) {
+      return { handled: false, text: normalized };
+    }
+
+    if (action.actionKind === "side_channel" && staged.length === 0) {
+      const question = action.args.trim();
+      if (!question) {
+        toast("请在 /btw 后输入旁路提问内容", true);
+        if (!isOverride && !text.startsWith("/btw ")) {
+          composer.applyValue("/btw ", 5, true);
+          setText("/btw ");
         }
+        requestAnimationFrame(() => composer.textareaRef.current?.focus());
+        return { handled: true, text: normalized };
+      }
+      clearComposerDraftFull(isOverride, false);
+      void runBtwQuestion(question);
+      requestAnimationFrame(() => composer.textareaRef.current?.focus());
+      return { handled: true, text: normalized };
+    }
+
+    if (action.actionKind === "local_ui" && staged.length === 0) {
+      clearComposerInputOnly(isOverride);
+      if (action.command === "/usage" || action.command === "/usage-limits") {
+        openUsageView();
+      } else if (action.command === "/model" || action.command === "/models" || action.command === "/switch") {
+        const isOmpRoleCmd = normalizeSwitchHarness(agent.harness) === "omp" && action.command !== "/switch";
+        setModelMenuOmpTab(isOmpRoleCmd ? "roles" : "session");
+        setModelMenuMode("model");
+      } else {
+        setModelMenuMode("thinking");
+      }
+      return { handled: true, text: normalized };
+    }
+
+    if (action.actionKind === "model_switch" && staged.length === 0) {
+      const sw = parseModelSwitchText(normalized);
+      if (sw && (sw.model || sw.thinking)) {
+        clearComposerDraftFull(isOverride, false);
+        void runModelOrThinkingSwitch({ modelId: sw.model, thinkingLevel: sw.thinking });
+        requestAnimationFrame(() => composer.textareaRef.current?.focus());
+        return { handled: true, text: normalized };
       }
     }
+
+    if (action.actionKind === "session_reset" && staged.length === 0) {
+      clearComposerDraftFull(isOverride, false);
+      stickRef.current = true;
+      setAtBottom(true);
+      logAction("chat", "chat.slash_reset", { command: action.command, mode });
+      if (isTurnBusy && mode !== "interrupt") {
+        enqueuePrompt(agent, normalized, []);
+        toast(
+          mode === "steer"
+            ? "斜杠命令不支持中途注入，已排队待本轮结束后清空上下文"
+            : "本轮结束后将清空上下文",
+        );
+        requestAnimationFrame(() => composer.textareaRef.current?.focus());
+        return { handled: true, text: normalized };
+      }
+      setSending(true);
+      void (async () => {
+        try {
+          if (mode === "interrupt" && isTurnBusy) {
+            await rpcCall(agent.deviceId, "terminal.interrupt", { agent: agent.key }).catch(() => {});
+            await new Promise((r) => window.setTimeout(r, 120));
+          }
+          const res = await rpcCall(agent.deviceId, "terminal.send", {
+            agent: agent.key,
+            text: normalized,
+            enter: true,
+          });
+          performCleanSessionReset({
+            agentKey: agent.key,
+            command: action.command,
+            boundaryTs: res.commandEffect?.boundaryTs || Date.now(),
+            nextSessionKey: res.commandEffect?.nextSessionKey ?? null,
+            notice: res.commandEffect?.notice,
+            program,
+          });
+        } catch (e) {
+          toast((e as Error).message || "清空会话失败", true);
+        } finally {
+          setSending(false);
+        }
+      })();
+      requestAnimationFrame(() => composer.textareaRef.current?.focus());
+      return { handled: true, text: normalized };
+    }
+
+    if (mode === "steer" && isTurnBusy && action.blocksSteer) {
+      clearComposerDraftFull(isOverride, false);
+      stickRef.current = true;
+      setAtBottom(true);
+      enqueuePrompt(agent, normalized, staged);
+      toast("斜杠命令暂不支持中途注入，已加入本轮后排队");
+      requestAnimationFrame(() => composer.textareaRef.current?.focus());
+      return { handled: true, text: normalized };
+    }
+
+    return { handled: false, text: normalized };
+  };
+
+  const submitComposer = (overrideText?: string) => {
+    const isOverride = overrideText !== undefined;
+    const initialRaw = (overrideText ?? readComposerFullText()).trim();
+    const staged = isOverride ? [] : attachments;
     const now = Date.now();
-    const sig = `${agent.key}\0${raw}\0${staged.length}`;
-    if (!raw && staged.length === 0) return;
+    const sig = `${agent.key}\0${initialRaw}\0${staged.length}`;
+    if (!initialRaw && staged.length === 0) return;
     if (lastSendRef.current && lastSendRef.current.sig === sig && now - lastSendRef.current.at < 400) return;
     lastSendRef.current = { sig, at: now };
 
-    const btwMatch = !agent.isShell && !activeSub && !staged.length ? /^\/btw(?:\s+([\s\S]*))?$/i.exec(raw) : null;
-    if (btwMatch) {
-      const question = (btwMatch[1] ?? "").trim();
-      if (!question) {
-        toast("请在 /btw 后输入旁路提问内容", true);
-        if (!isOverride && !text.startsWith("/btw ")) setText("/btw ");
-        requestAnimationFrame(() => composer.textareaRef.current?.focus());
-        return;
-      }
-      if (!isOverride) {
-        clearComposerDraft(agent.key, { revoke: false });
-        setTextState("");
-        composer.clearValue();
-        setAttachmentsState([]);
-        setChipDismissedPrefix(null);
-      }
-      void runBtwQuestion(question);
-      requestAnimationFrame(() => composer.textareaRef.current?.focus());
-      return;
-    }
+    const slashOutcome = handleClassifiedSlash(initialRaw, "submit", staged, isOverride);
+    if (slashOutcome.handled) return;
+    const raw = slashOutcome.text;
 
-    if (!staged.length && /^\/usage$/i.test(raw)) {
-      if (!isOverride) {
-        setText("");
-        composer.clearValue();
-        setChipDismissedPrefix(null);
-      }
-      openUsageView();
-      return;
-    }
-    if (
-      !staged.length &&
-      !agent.isShell &&
-      !activeSub &&
-      (/^\/(?:model|models)$/i.test(raw) ||
-        (normalizeSwitchHarness(agent.harness) === "omp" && /^\/switch$/i.test(raw)))
-    ) {
-      const isOmpRoleCmd = normalizeSwitchHarness(agent.harness) === "omp" && /^\/(?:model|models)$/i.test(raw);
-      if (!isOverride) {
-        setText("");
-        composer.clearValue();
-        setChipDismissedPrefix(null);
-      }
-      setModelMenuOmpTab(isOmpRoleCmd ? "roles" : "session");
-      setModelMenuMode("model");
-      return;
-    }
-    if (!staged.length && /^\/(?:effort|thinking|reasoning)$/i.test(raw) && effectiveThinkingLevels.length > 0) {
-      if (!isOverride) {
-        setText("");
-        composer.clearValue();
-        setChipDismissedPrefix(null);
-      }
-      setModelMenuMode("thinking");
-      return;
-    }
-    if (!staged.length && !agent.isShell && !activeSub) {
-      const sw = parseModelSwitchText(raw);
-      if (sw && (sw.model || sw.thinking)) {
-        if (!isOverride) {
-          clearComposerDraft(agent.key, { revoke: false });
-          setTextState("");
-          composer.clearValue();
-          setAttachmentsState([]);
-          setChipDismissedPrefix(null);
-        }
-        void runModelOrThinkingSwitch({ modelId: sw.model, thinkingLevel: sw.thinking });
-        requestAnimationFrame(() => composer.textareaRef.current?.focus());
-        return;
-      }
-    }
-
-    if (!isOverride) {
-      clearComposerDraft(agent.key, { revoke: false });
-      setTextState("");
-      composer.clearValue();
-      setAttachmentsState([]);
-      setChipDismissedPrefix(null);
-    }
+    clearComposerDraftFull(isOverride, false);
     stickRef.current = true;
     setAtBottom(true);
 
@@ -2278,7 +2595,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
 
     setSending(true);
-    void sendPromptNow(agent, raw, staged)
+    void sendPromptNow(agent, raw, staged, "auto", buildSendOptions())
       .then((ok) => {
         if (!ok) {
           const list = chatQueueStore.get().outgoingByAgent[agent.key] ?? [];
@@ -2295,14 +2612,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   submitComposerRef.current = submitComposer;
 
   const steerComposer = () => {
-    const raw = readComposerFullText().trim();
+    const initialRaw = readComposerFullText().trim();
     const staged = attachments;
-    if (!raw && staged.length === 0) return;
-    clearComposerDraft(agent.key, { revoke: false });
-    setTextState("");
-    composer.clearValue();
-    setAttachmentsState([]);
-    setChipDismissedPrefix(null);
+    if (!initialRaw && staged.length === 0) return;
+    const slashOutcome = handleClassifiedSlash(initialRaw, "steer", staged, false);
+    if (slashOutcome.handled) return;
+    const raw = slashOutcome.text;
+    clearComposerDraftFull(false, false);
     stickRef.current = true;
     setAtBottom(true);
     logAction("chat", "chat.steer", {
@@ -2311,20 +2627,19 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       files: staged.length,
     });
     setSending(true);
-    void steerComposerNow(agent, raw, staged).finally(() => setSending(false));
+    void steerComposerNow(agent, raw, staged, buildSendOptions()).finally(() => setSending(false));
     requestAnimationFrame(() => composer.textareaRef.current?.focus());
   };
   steerComposerRef.current = steerComposer;
 
   const interruptComposer = () => {
-    const raw = readComposerFullText().trim();
+    const initialRaw = readComposerFullText().trim();
     const staged = attachments;
-    if (!raw && staged.length === 0) return;
-    clearComposerDraft(agent.key, { revoke: false });
-    setTextState("");
-    composer.clearValue();
-    setAttachmentsState([]);
-    setChipDismissedPrefix(null);
+    if (!initialRaw && staged.length === 0) return;
+    const slashOutcome = handleClassifiedSlash(initialRaw, "interrupt", staged, false);
+    if (slashOutcome.handled) return;
+    const raw = slashOutcome.text;
+    clearComposerDraftFull(false, false);
     stickRef.current = true;
     setAtBottom(true);
     logAction("chat", "chat.interrupt_send", {
@@ -2333,7 +2648,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       files: staged.length,
     });
     setSending(true);
-    void interruptComposerNow(agent, raw, staged).finally(() => setSending(false));
+    void interruptComposerNow(agent, raw, staged, buildSendOptions()).finally(() => setSending(false));
     requestAnimationFrame(() => composer.textareaRef.current?.focus());
   };
 
@@ -2636,30 +2951,23 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     (cmd: SlashCommandItem, allowAutoSend: boolean) => {
       setSlashDismissedFor(null);
       setChipDismissedPrefix(null);
-      if (allowAutoSend && /^\/usage$/i.test(cmd.name)) {
+      const hasStaged = attachmentsRef.current.length > 0;
+      const action = classifySlashAction(cmd.name, agent.harness, {
+        hasAttachments: hasStaged,
+        hasThinkingLevels: effectiveThinkingLevels.length > 0,
+      });
+      if (allowAutoSend && !hasStaged && action?.actionKind === "local_ui") {
         setText("");
-        setAttachments([]);
-        openUsageView();
-        return;
-      }
-      if (allowAutoSend && /^\/(?:model|models)$/i.test(cmd.name)) {
-        setText("");
-        setAttachments([]);
-        setModelMenuOmpTab(normalizeSwitchHarness(agent.harness) === "omp" ? "roles" : "session");
-        setModelMenuMode("model");
-        return;
-      }
-      if (allowAutoSend && normalizeSwitchHarness(agent.harness) === "omp" && /^\/switch$/i.test(cmd.name)) {
-        setText("");
-        setAttachments([]);
-        setModelMenuOmpTab("session");
-        setModelMenuMode("model");
-        return;
-      }
-      if (allowAutoSend && /^\/(?:effort|thinking|reasoning)$/i.test(cmd.name) && effectiveThinkingLevels.length > 0) {
-        setText("");
-        setAttachments([]);
-        setModelMenuMode("thinking");
+        composer.clearValue();
+        if (action.command === "/usage" || action.command === "/usage-limits") {
+          openUsageView();
+        } else if (action.command === "/model" || action.command === "/models" || action.command === "/switch") {
+          const isOmpRoleCmd = normalizeSwitchHarness(agent.harness) === "omp" && action.command !== "/switch";
+          setModelMenuOmpTab(isOmpRoleCmd ? "roles" : "session");
+          setModelMenuMode("model");
+        } else {
+          setModelMenuMode("thinking");
+        }
         return;
       }
       const extCmd = getInstalledPluginCommands().find((c) => c.name.toLowerCase() === cmd.name.toLowerCase());
@@ -2668,23 +2976,19 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         setText(extCmd.template);
         return;
       }
-      if (allowAutoSend && !cmd.argHint && !/^\/btw$/i.test(cmd.name)) {
-        setText("");
-        setAttachments([]);
-        stickRef.current = true;
-        setAtBottom(true);
-        if (isTurnBusy) {
-          enqueuePrompt(agent, cmd.name, []);
-        } else {
-          setSending(true);
-          void sendPromptNow(agent, cmd.name, []).finally(() => setSending(false));
-        }
+      // Never auto-send destructive or PTY slash commands from popup click/Enter:
+      // insert the command cleanly into the composer so the user explicitly confirms with Enter.
+      if (!cmd.argHint && !/^\/btw$/i.test(cmd.name) && allowAutoSend) {
+        composer.applyValue(cmd.name, cmd.name.length, true);
+        setText(cmd.name);
+        setSlashDismissedFor(cmd.name);
         return;
       }
-      setText(`${cmd.name} `);
-      requestAnimationFrame(() => composer.textareaRef.current?.focus());
+      const next = `${cmd.name} `;
+      composer.applyValue(next, next.length, true);
+      setText(next);
     },
-    [agent, composer.textareaRef, effectiveThinkingLevels.length, isTurnBusy, openUsageView],
+    [agent.harness, composer, effectiveThinkingLevels.length, openUsageView, setText],
   );
 
   useEffect(() => {
@@ -2785,6 +3089,33 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       requestAnimationFrame(() => composer.textareaRef.current?.focus());
     })();
   };
+
+  const agentRef = useRef(agent);
+  agentRef.current = agent;
+  const subTrailRef = useRef(subTrail);
+  subTrailRef.current = subTrail;
+  const selectModeRef = useRef(selectMode);
+  selectModeRef.current = selectMode;
+  const sendKeysRef = useRef(sendKeys);
+  sendKeysRef.current = sendKeys;
+
+  const handleTimelineOpenSub = useCallback(
+    (s: SubSession) => selectSubInPlace(s, subTrailRef.current),
+    [selectSubInPlace],
+  );
+  const handleTimelineOpenSubAside = useCallback(
+    (s: SubSession) => openSubAsideView(s, subTrailRef.current),
+    [openSubAsideView],
+  );
+  const handleTimelineOpenFile = useCallback((target: string) => {
+    openAgentFileTarget(agentRef.current, target);
+  }, []);
+  const handleTimelineSwitchToTerminal = useCallback(() => {
+    selectModeRef.current("term");
+  }, []);
+  const handleTimelineDismissCommandPanel = useCallback(() => {
+    void sendKeysRef.current(["esc"]);
+  }, []);
 
   const hasSending = sending || reconciled.unmatched.some((s) => s.state === "sending");
   const showEmptyState =
@@ -2926,7 +3257,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           }
         >
           <PocketErrorBoundary resetKey={agent.key} title="终端视图加载出错">
-            <TerminalSurface agent={agent} active={visible && activeMode === "term"} focused={focused && visible} />
+            <MemoTerminalSurface agent={agent} active={visible && activeMode === "term"} focused={focused && visible} />
           </PocketErrorBoundary>
         </div>
       ) : null}
@@ -2962,6 +3293,15 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           ) : !activeSub && !isPlainShellChat && !olderCursor && hasLoadedOlder && foldedRows.length > 0 ? (
             <div className="chat-start-sep">
               <span>对话开头</span>
+            </div>
+          ) : null}
+
+          {!activeSub && sessionClearedNotice && !sessionEnded ? (
+            <div className="chat-compact-sep" role="status" aria-live="polite">
+              <span className="chat-compact-pill">
+                <Eraser size={12} />
+                <span>{sessionClearedNotice.text}</span>
+              </span>
             </div>
           ) : null}
 
@@ -3037,13 +3377,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       agentKey={agent.key}
                       deviceId={agent.deviceId}
                       cwd={agent.cwd}
-                      onOpenSub={(s) => selectSubInPlace(s, subTrail)}
-                      onOpenSubAside={(s) => openSubAsideView(s, subTrail)}
-                      onOpenFile={(target) => {
-                        openAgentFileTarget(agent, target);
-                      }}
-                      onSwitchToTerminal={() => selectMode("term")}
-                      onDismissCommandPanel={() => void sendKeys(["esc"])}
+                      onOpenSub={handleTimelineOpenSub}
+                      onOpenSubAside={handleTimelineOpenSubAside}
+                      onOpenFile={handleTimelineOpenFile}
+                      onSwitchToTerminal={handleTimelineSwitchToTerminal}
+                      onDismissCommandPanel={handleTimelineDismissCommandPanel}
                     />
                   ) : seg.kind === "captured" ? (
                     <CommandResultCard
@@ -3081,6 +3419,15 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                     const syncedPastSend =
                       seg.send.state === "sent" &&
                       displayedEvents.some((ev) => ev.kind !== "system" && ev.ts >= seg.send.ts - 1000);
+                    const slashActionForBubble =
+                      seg.send.state === "sent" && seg.send.text.trim().startsWith("/")
+                        ? classifySlashAction(seg.send.text, agent.harness, {
+                            hasAttachments: seg.send.attachedCount > 0,
+                          })
+                        : null;
+                    const isNonTurnSlashSend = Boolean(
+                      slashActionForBubble && !slashActionForBubble.expectsAssistantReply,
+                    );
                     const renderOutgoingItems = (
                       items: Extract<(typeof parsedOut.segments)[number], { kind: "images" }>["items"],
                       inline: boolean,
@@ -3177,7 +3524,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                                   ? `${clockStr(seg.send.ts)} · 终端排队中 · 本轮结束后自动处理`
                                   : syncedPastSend
                                     ? clockStr(seg.send.ts)
-                                    : `${clockStr(seg.send.ts)} · 等待会话同步…`}
+                                    : isNonTurnSlashSend
+                                      ? `${clockStr(seg.send.ts)} · 已发送到终端`
+                                      : `${clockStr(seg.send.ts)} · 等待会话同步…`}
                           </span>
                           {seg.send.state === "failed" ? (
                             <>
@@ -3459,11 +3808,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                         aria-label="编辑这条排队消息"
                         title="放回输入框编辑"
                         onClick={() => {
+                          const popped = popQueuedPromptForEdit(agent.key, q.id);
+                          if (!popped) return;
                           if (text.trim() || attachments.length > 0) {
                             enqueuePrompt(agent, text, attachments);
                           }
-                          const popped = popQueuedPromptForEdit(agent.key, q.id);
-                          if (!popped) return;
+                          composer.applyValue(popped.text, popped.text.length, true);
                           setText(popped.text);
                           setAttachments(popped.attachments);
                           requestAnimationFrame(() => composer.textareaRef.current?.focus());
@@ -3626,7 +3976,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                   snapComposerCaret(e.currentTarget, composerPointerSelectRef.current ? "click" : "nav");
                 }}
                 onKeyDown={(e) => {
-                if (slashOpen && matchedSlash.length > 0 && !e.nativeEvent.isComposing) {
+                if (composer.isImeGuarded(e)) {
+                  composer.textareaProps.onKeyDown(e);
+                  return;
+                }
+                if (slashOpen && matchedSlash.length > 0) {
                   if (e.key === "ArrowDown") {
                     e.preventDefault();
                     setSlashIdx((i) => (i + 1) % matchedSlash.length);
@@ -3658,7 +4012,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                   e.preventDefault();
                   setSlashDismissedFor(text);
                   return;
-                } else if (usageOpen && e.key === "Escape" && !e.nativeEvent.isComposing) {
+                } else if (usageOpen && e.key === "Escape") {
                   e.preventDefault();
                   setUsageOpen(false);
                   return;
@@ -3666,7 +4020,6 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 if (
                   leadingSlash &&
                   e.key === "Backspace" &&
-                  !e.nativeEvent.isComposing &&
                   e.currentTarget.selectionStart === 0 &&
                   e.currentTarget.selectionEnd === 0
                 ) {
@@ -3689,7 +4042,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       : e.ctrlKey && !e.metaKey && !e.altKey && (e.key === "b" || e.key === "B")
                         ? "left"
                         : null;
-                if (navDir && !e.nativeEvent.isComposing && liveAttachmentTokens.size > 0) {
+                if (navDir && liveAttachmentTokens.size > 0) {
                   composer.cancelStaleComposition();
                   const el = e.currentTarget;
                   const tokens = findStagedAttachmentTokens(el.value, liveAttachmentTokens);
@@ -3710,7 +4063,6 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                   }
                 }
                 if (
-                  !e.nativeEvent.isComposing &&
                   (e.key === "Backspace" || e.key === "Delete") &&
                   liveAttachmentTokens.size > 0 &&
                   e.currentTarget.selectionStart === e.currentTarget.selectionEnd
@@ -4165,12 +4517,18 @@ export function AgentsView({
   };
 
   // "按空间": computer, then space, the way the phone app groups them (mobile R25).
-  const [groupMode, setGroupModeState] = useState<GroupMode>(() => readPref<GroupMode>(GROUP_MODE_KEY, "space"));
+  const [groupMode, setGroupModeState] = useState<GroupMode>(() => {
+    const raw = readPref<unknown>(GROUP_MODE_KEY, "space");
+    return raw === "space" || raw === "status" ? raw : "space";
+  });
   const setGroupMode = (m: GroupMode) => {
     setGroupModeState(m);
     writePref(GROUP_MODE_KEY, m);
   };
-  const [foldedSpaces, setFoldedSpaces] = useState<string[]>(() => readPref<string[]>(FOLDED_SPACES_KEY, []));
+  const [foldedSpaces, setFoldedSpaces] = useState<string[]>(() => {
+    const raw = readPref<unknown>(FOLDED_SPACES_KEY, []);
+    return Array.isArray(raw) ? raw.filter((x): x is string => typeof x === "string") : [];
+  });
   const toggleSpace = (id: string) => {
     const next = foldedSpaces.includes(id) ? foldedSpaces.filter((x) => x !== id) : [...foldedSpaces, id];
     setFoldedSpaces(next);
@@ -4664,6 +5022,9 @@ export function CreateAgentModal({
   onOpenExistingSpace?: (hostId: string, space: SpaceInfo) => void;
 }) {
   const toast = useToast();
+  const folderIme = useImeKeyGuard();
+  const spaceNameIme = useImeKeyGuard();
+  const taskIme = useImeKeyGuard();
   const localHostId = useLocalHostDeviceId();
   const onlineHosts = hosts.filter((h) => h.online);
   const [hostId, setHostId] = useState(defaultHost || onlineHosts[0]?.id || "");
@@ -4980,8 +5341,10 @@ export function CreateAgentModal({
                 placeholder="筛选最近项目，或输入路径 ~/work/project…"
                 value={folder}
                 onChange={(e) => applyChosenFolder(e.target.value)}
+                {...folderIme.compositionProps}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.nativeEvent.isComposing && (folder.trim() || spaceName.trim())) {
+                  if (folderIme.isBlocked(e)) return;
+                  if (e.key === "Enter" && (folder.trim() || spaceName.trim())) {
                     e.preventDefault();
                     void submit();
                   }
@@ -5103,8 +5466,10 @@ export function CreateAgentModal({
                         setWorktreeBranch(`feat/${slug}`);
                       }
                     }}
+                    {...spaceNameIme.compositionProps}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                      if (spaceNameIme.isBlocked(e)) return;
+                      if (e.key === "Enter") {
                         e.preventDefault();
                         void submit();
                       }
@@ -5179,8 +5544,10 @@ export function CreateAgentModal({
                 placeholder="要交给它做什么…"
                 value={task}
                 onChange={(e) => setTask(e.target.value)}
+                {...taskIme.compositionProps}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                  if (taskIme.isBlocked(e)) return;
+                  if (e.key === "Enter") {
                     e.preventDefault();
                     void submit();
                   }

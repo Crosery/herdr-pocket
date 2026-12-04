@@ -23,6 +23,7 @@ import {
   patchCachedAgentModelMeta,
   updateAgentRoleModel,
 } from "../lib/modelCatalogClient";
+import { isImeComposingKeyEvent, useImeKeyGuard } from "../lib/composerKeys";
 import { overlayStore } from "./PocketUI";
 
 function fmtContext(tokens?: number): string {
@@ -136,6 +137,7 @@ export function ModelSwitchDropdown({
   const popRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const searchIme = useImeKeyGuard();
 
   useEffect(() => {
     if (!open) return;
@@ -228,7 +230,7 @@ export function ModelSwitchDropdown({
       onOpenChange(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing) return;
+      if (isImeComposingKeyEvent(e, searchIme.gateRef.current)) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -590,8 +592,9 @@ export function ModelSwitchDropdown({
               setQuery(e.target.value);
               setActiveIdx(0);
             }}
+            {...searchIme.compositionProps}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
+              if (searchIme.isBlocked(e)) return;
               if (e.key === "ArrowDown" && entries.length > 0) {
                 e.preventDefault();
                 setActiveIdx((i) => (i + 1) % entries.length);

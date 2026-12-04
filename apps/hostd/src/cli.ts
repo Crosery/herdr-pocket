@@ -351,7 +351,7 @@ async function runDaemon(argv: string[]): Promise<void> {
         let res: unknown;
         try {
           if (req.op === "state") {
-            const agents = [...host.remoteAgents.values()].flat();
+            const agents = host.stateAgents();
             res = {
               ok: true,
               deviceId: host.deviceId,

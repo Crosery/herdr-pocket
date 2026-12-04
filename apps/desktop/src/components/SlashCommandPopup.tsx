@@ -165,10 +165,8 @@ export function SlashCommandPopup({
                 aria-selected={on}
                 data-slash-idx={idx}
                 className={`slash-row${on ? " on" : ""}`}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  onPick(cmd);
-                }}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => onPick(cmd)}
                 onMouseEnter={() => onHoverIndex(idx)}
               >
                 <span className="slash-row-ic" data-cat={cmd.category ?? "session"}>
@@ -187,7 +185,7 @@ export function SlashCommandPopup({
       <div className="slash-pop-foot">
         <span>↑↓ 选择</span>
         <span>·</span>
-        <span>Tab / Enter 填入或发送</span>
+        <span>Tab / Enter 填入命令</span>
         <span>·</span>
         <span>Esc 关闭</span>
       </div>

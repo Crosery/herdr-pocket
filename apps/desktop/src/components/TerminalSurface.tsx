@@ -261,36 +261,35 @@ const IS_WINDOWS = detectPlatform() === "windows";
 const SYNC_OPEN_BYTES = [0x1b, 0x5b, 0x3f, 0x32, 0x30, 0x32, 0x36, 0x68] as const;
 const SYNC_CLOSE_BYTES = [0x1b, 0x5b, 0x3f, 0x32, 0x30, 0x32, 0x36, 0x6c] as const;
 
-function findLastSeqInChunks(chunks: Uint8Array[], seq: readonly number[]): number {
-  let offset = 0;
-  let lastFound = -1;
-  const n = seq.length;
-  for (const chunk of chunks) {
-    if (chunk.length >= n) {
-      for (let i = chunk.length - n; i >= 0; i--) {
-        let match = true;
-        for (let k = 0; k < n; k++) {
-          if (chunk[i + k] !== seq[k]) {
-            match = false;
-            break;
-          }
-        }
-        if (match) {
-          lastFound = offset + i;
-          break;
-        }
+/**
+ * Reverse-scan queued terminal chunks for the newest DEC 2026 synchronized output
+ * marker (`\x1b[?2026h` open vs `\x1b[?2026l` close) in a single pass with immediate
+ * early exit on the latest marker.
+ */
+export function chunksHaveOpenSyncOutput(chunks: Uint8Array[]): boolean {
+  const n = SYNC_OPEN_BYTES.length; // 8; both sequences share the 7-byte prefix `\x1b[?2026`
+  const openTail = SYNC_OPEN_BYTES[n - 1];
+  const closeTail = SYNC_CLOSE_BYTES[n - 1];
+  for (let c = chunks.length - 1; c >= 0; c -= 1) {
+    const chunk = chunks[c]!;
+    if (chunk.length < n) continue;
+    for (let i = chunk.length - n; i >= 0; i -= 1) {
+      const tail = chunk[i + 7];
+      if (tail !== openTail && tail !== closeTail) continue;
+      if (
+        chunk[i] === SYNC_OPEN_BYTES[0] &&
+        chunk[i + 1] === SYNC_OPEN_BYTES[1] &&
+        chunk[i + 2] === SYNC_OPEN_BYTES[2] &&
+        chunk[i + 3] === SYNC_OPEN_BYTES[3] &&
+        chunk[i + 4] === SYNC_OPEN_BYTES[4] &&
+        chunk[i + 5] === SYNC_OPEN_BYTES[5] &&
+        chunk[i + 6] === SYNC_OPEN_BYTES[6]
+      ) {
+        return tail === openTail;
       }
     }
-    offset += chunk.length;
   }
-  return lastFound;
-}
-
-function chunksHaveOpenSyncOutput(chunks: Uint8Array[]): boolean {
-  const openPos = findLastSeqInChunks(chunks, SYNC_OPEN_BYTES);
-  if (openPos < 0) return false;
-  const closePos = findLastSeqInChunks(chunks, SYNC_CLOSE_BYTES);
-  return openPos > closePos;
+  return false;
 }
 
 interface Osc66Run {
@@ -1104,7 +1103,6 @@ export function TerminalSurface({
     if (
       kittyPlacementsRef.current.length === 0 &&
       kittyVirtualDimsRef.current.size === 0 &&
-      kittyAssetsRef.current.size === 0 &&
       osc66Ref.current.length === 0
     ) {
       if (overlayNodesRef.current.size > 0) overlayNodesRef.current.clear();
@@ -1363,7 +1361,7 @@ export function TerminalSurface({
       upsertImgNode(key, asset, left, top, boxW, boxH, zNum, zIndex, p);
     }
 
-    if (kittyAssetsRef.current.size > 0 || kittyVirtualDimsRef.current.size > 0) {
+    if (kittyVirtualDimsRef.current.size > 0) {
       const scratch = buf.getNullCell();
       let cachedAbsY = -1;
       let cachedLine: ReturnType<typeof buf.getLine> | undefined;

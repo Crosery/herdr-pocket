@@ -59,6 +59,13 @@ export function addPictures(current: Attachment[], picked: Attachment[]): { list
   return { list, note };
 }
 
+export class SendCancelledError extends Error {
+  constructor() {
+    super("已取消发送");
+    this.name = "SendCancelledError";
+  }
+}
+
 /**
  * Sends a message with pictures. Nothing is typed into the agent unless every
  * picture has reached its computer. A computer whose herdr-pocket predates
@@ -69,7 +76,9 @@ export async function sendWithPictures(
   text: string,
   pictures: Attachment[],
   delivery: "auto" | "steer" = "auto",
+  opts?: { isCancelled?: () => boolean },
 ): Promise<{ accepted: RpcResult<"terminal.send">; sent: string }> {
+  if (opts?.isCancelled?.()) throw new SendCancelledError();
   let paths: string[] = [];
   if (pictures.length) {
     try {
@@ -85,8 +94,10 @@ export async function sendWithPictures(
       if (err.uncertain) throw new RelayError(err.code, err.message);
       throw err;
     }
+    if (opts?.isCancelled?.()) throw new SendCancelledError();
     if (paths.length !== pictures.length) throw new RelayError("internal", "电脑那边没收全图片，没有发送");
   }
+  if (opts?.isCancelled?.()) throw new SendCancelledError();
   const sent = textWithFiles(text, paths);
   const accepted = await call(agent.deviceId, "terminal.send", {
     agent: agent.key,

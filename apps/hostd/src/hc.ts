@@ -1486,7 +1486,7 @@ export class HcAdapter extends EventEmitter {
     }
   }
 
-  async send(address: string, text: string, enter = true): Promise<void> {
+  async send(address: string, text: string, enter = true, opts?: { clearPrompt?: boolean }): Promise<void> {
     if (enter) {
       // Panels (/status, /config, /usage), full-screen viewers (/swarm board, transcripts),
       // and OS pagers (less/man) swallow pasted text; close up to 3 overlay levels quickly.
@@ -1497,7 +1497,7 @@ export class HcAdapter extends EventEmitter {
     }
     const t = this.terminals.get(address);
     try {
-      await this.screens.paste(address, text, t?.cols, t?.rows, enter);
+      await this.screens.paste(address, text, t?.cols, t?.rows, enter, opts);
       return;
     } catch {
       /* remote / non-attachable fallback below */

@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import QRCode from "qrcode";
 import {
@@ -123,9 +123,12 @@ export function nextSweepVerdict(missedPongs: number): { action: "ping" | "termi
 /**
  * Returns true for already-compressed image payloads (`portal_frame` JPEG/WebP/PNG/AVIF) where
  * WebSocket `perMessageDeflate` burns server CPU without shrinking bytes.
+ * When `parsedEventKind` is provided by a caller that already parsed the frame, decides in O(1)
+ * without scanning the serialized payload string.
  */
-export function shouldBypassWsCompression(frameType: string, payload: string): boolean {
+export function shouldBypassWsCompression(frameType: string, payload: string, parsedEventKind?: string | null): boolean {
   if (frameType !== "stream_event" || payload.length < 1024) return false;
+  if (parsedEventKind !== undefined) return parsedEventKind === "portal_frame";
   return payload.includes('"kind":"portal_frame"') || payload.includes('"kind": "portal_frame"');
 }
 
@@ -152,6 +155,7 @@ interface Pending {
   caller: Conn | { resolve: (v: unknown) => void; reject: (e: Error) => void };
   callerId: string;
   target: string;
+  targetConn: Conn;
   timer: NodeJS.Timeout;
   /** For the log. */
   method: string;
@@ -204,6 +208,7 @@ interface StreamPending {
   caller: Conn;
   callerId: string;
   target: string;
+  targetConn: Conn;
 }
 
 const MAX_BODY = 64 * 1024;
@@ -211,6 +216,9 @@ const MAX_AGENTS = 2000;
 const MAX_VIEWER_CONNS_PER_DEVICE = 8;
 const PAIR_FAIL_LIMIT = 10;
 const PAIR_FAIL_WINDOW_MS = 10 * 60 * 1000;
+const CHALLENGE_IP_LIMIT = 30;
+const CHALLENGE_IP_WINDOW_MS = 60_000;
+const CHALLENGE_IP_MAP_MAX = 4096;
 const JOIN_TTL_MS = 5 * 60 * 1000;
 const JOIN_MAX = 200;
 const JOIN_MAX_PER_IP = 5;
@@ -226,8 +234,10 @@ export class Relay {
   private streams = new Map<string, StreamPending>();
   private callerStreams = new Map<Conn, Map<string, string>>();
   private streamSeq = 0;
+  private rpcSeq = 0;
   private seq = 0;
   private pairFails = new Map<string, { n: number; since: number }>();
+  private challengeRates = new Map<string, { n: number; since: number }>();
   private joins = new Map<string, Join>();
   private challenges = new ChallengeStore();
   private heartbeat: NodeJS.Timeout;
@@ -282,7 +292,18 @@ export class Relay {
       maxPayload: 32 * 1024 * 1024,
       perMessageDeflate: { threshold: 1024, zlibDeflateOptions: { level: 1 }, concurrencyLimit: 16 },
     });
-    this.http.on("upgrade", (req, socket, head) => this.handleUpgrade(req, socket, head));
+    this.http.on("upgrade", (req, socket, head) => {
+      try {
+        this.handleUpgrade(req, socket, head);
+      } catch (err) {
+        this.log(`upgrade error: ${err instanceof Error ? err.stack : String(err)}`);
+        try {
+          if (!socket.destroyed) socket.destroy();
+        } catch {
+          // ignore
+        }
+      }
+    });
     this.notifyWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
     this.heartbeat = setInterval(() => this.sweep(), 30_000);
     // Keys and prompt edits are sealed with a key in a file of its own next to the database.
@@ -408,7 +429,13 @@ export class Relay {
       res.writeHead(204).end();
       return;
     }
-    const url = new URL(req.url ?? "/", "http://relay");
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", "http://relay");
+    } catch {
+      sendError(res, 400, "bad_request", "invalid url");
+      return;
+    }
     const rawPathname = url.pathname;
     const path = rawPathname.replace(/\/+$/, "") || "/";
 
@@ -586,7 +613,7 @@ export class Relay {
 
     if (req.method === "POST" && path === "/v1/identity/challenge") {
       const ip = this.clientIp(req);
-      if (this.pairBlocked(ip)) {
+      if (this.pairBlocked(ip) || this.challengeRateLimited(ip)) {
         sendError(res, 429, "forbidden", "尝试太多次，请稍后再试");
         return;
       }
@@ -1302,14 +1329,14 @@ export class Relay {
         reject(new HostCallError({ code: "offline", message: "这台电脑现在不在线" }));
         return;
       }
-      const id = randomUUID();
+      const id = this.nextRpcId();
       const t0 = Date.now();
       const timer = setTimeout(() => {
         this.pending.delete(id);
         this.rpcEvent({ method, from: "relay", target: to, params, t0 }, { code: "timeout", message: "电脑端没有及时回应" });
         reject(new HostCallError({ code: "timeout", message: "电脑端没有及时回应" }));
       }, timeoutMs ?? this.opts.rpcTimeoutMs ?? 30_000);
-      this.pending.set(id, { caller: { resolve: resolve as (v: unknown) => void, reject }, callerId: id, target: to, timer, method, from: "relay", params, t0 });
+      this.pending.set(id, { caller: { resolve: resolve as (v: unknown) => void, reject }, callerId: id, target: to, targetConn: target, timer, method, from: "relay", params, t0 });
       this.send(target, { type: "rpc", id, from: "relay", method, params });
     });
   }
@@ -1387,10 +1414,12 @@ export class Relay {
     if (!error && !MUTATING.has(p.method)) return;
     const from = p.from === "relay" ? "assistant" : (this.store.getDevice(p.from)?.name ?? p.from);
     const to = this.store.getDevice(p.target)?.name ?? p.target;
+    const errCode = error && typeof error.code === "string" && error.code ? error.code : "internal";
+    const errMsg = error && typeof error.message === "string" ? error.message.slice(0, 200) : "";
     this.events.record({
       kind: "rpc",
-      level: error ? (error.code === "internal" || error.code === "timeout" || error.code === "offline" ? "warn" : "info") : "info",
-      msg: `${p.method} ${from} -> ${to} ${error ? `${error.code}: ${error.message.slice(0, 200)}` : "ok"} ${Date.now() - p.t0}ms`,
+      level: error ? (errCode === "internal" || errCode === "timeout" || errCode === "offline" ? "warn" : "info") : "info",
+      msg: `${p.method} ${from} -> ${to} ${error ? `${errCode}: ${errMsg}` : "ok"} ${Date.now() - p.t0}ms`,
       device: p.target,
       data: rpcSummary(p.method, p.params),
     });
@@ -1501,7 +1530,8 @@ export class Relay {
     const hc = this.hostConns.get(id);
     if (hc) {
       this.hostConns.delete(id);
-      this.failPendingForHost(id);
+      this.failPendingForHost(id, hc);
+      this.failPendingForCaller(hc);
       this.endStreams(hc);
       hc.ws.close(4001, "revoked");
     }
@@ -1608,12 +1638,50 @@ export class Relay {
     else f.n++;
   }
 
+  private challengeRateLimited(ip: string, now = Date.now()): boolean {
+    if (this.challengeRates.size >= CHALLENGE_IP_MAP_MAX) {
+      for (const [k, v] of this.challengeRates) {
+        if (now - v.since > CHALLENGE_IP_WINDOW_MS) this.challengeRates.delete(k);
+      }
+      while (this.challengeRates.size >= CHALLENGE_IP_MAP_MAX) {
+        const oldest = this.challengeRates.keys().next().value;
+        if (oldest === undefined) break;
+        this.challengeRates.delete(oldest);
+      }
+    }
+    const rec = this.challengeRates.get(ip);
+    if (!rec || now - rec.since > CHALLENGE_IP_WINDOW_MS) {
+      this.challengeRates.set(ip, { n: 1, since: now });
+      return false;
+    }
+    if (rec.n >= CHALLENGE_IP_LIMIT) return true;
+    rec.n += 1;
+    return false;
+  }
+
+  private nextRpcId(): string {
+    return `r${++this.rpcSeq}`;
+  }
+
+  private isActiveConn(conn: Conn): boolean {
+    return conn.device.kind === "host"
+      ? this.hostConns.get(conn.device.id) === conn
+      : this.viewerConns.get(conn.device.id)?.has(conn) === true;
+  }
+
   // -------------------------------------------------------------------------
   // WebSocket
   // -------------------------------------------------------------------------
 
   private handleUpgrade(req: IncomingMessage, socket: import("node:stream").Duplex, head: Buffer): void {
-    const url = new URL(req.url ?? "/", "http://relay");
+    socket.on("error", () => {});
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", "http://relay");
+    } catch {
+      if (!socket.destroyed) socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      return;
+    }
     const path = url.pathname.replace(/\/+$/, "");
     if (path !== "/v1/ws" && path !== "/v1/notify" && path !== "/v1/assistant/live") {
       socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
@@ -1672,9 +1740,11 @@ export class Relay {
       if (prev) {
         // A newer connection of the same host wins.
         this.hostConns.delete(device.id);
-        prev.ws.close(4000, "replaced");
-        // Before this connection's frames: end any streams bound to the previous host socket.
+        // Fail in-flight RPCs & end streams tied to the superseded host socket immediately.
+        this.failPendingForHost(device.id, prev);
+        this.failPendingForCaller(prev);
         this.endStreams(prev);
+        prev.ws.close(4000, "replaced");
       }
       this.hostConns.set(device.id, conn);
       this.store.touch(device.id);
@@ -1706,9 +1776,11 @@ export class Relay {
     ws.on("message", (data, isBinary) => {
       conn.missedPongs = 0;
       if (isBinary) return;
+      if (!this.isActiveConn(conn)) return;
+      const rawText = typeof data === "string" ? data : data.toString();
       let raw: unknown;
       try {
-        raw = JSON.parse(data.toString());
+        raw = JSON.parse(rawText);
       } catch {
         this.send(conn, { type: "error", error: { code: "bad_request", message: "invalid json" } });
         return;
@@ -1717,7 +1789,7 @@ export class Relay {
         this.send(conn, { type: "error", error: { code: "bad_request", message: "invalid frame" } });
         return;
       }
-      this.onFrame(conn, raw as ClientFrame);
+      this.onFrame(conn, raw as ClientFrame, rawText);
     });
     ws.on("close", () => {
       if (this.closing) return;
@@ -1725,7 +1797,8 @@ export class Relay {
         if (this.hostConns.get(device.id) !== conn) return; // replaced
         this.hostConns.delete(device.id);
         this.store.touch(device.id);
-        this.failPendingForHost(device.id);
+        this.failPendingForHost(device.id, conn);
+        this.failPendingForCaller(conn);
         this.endStreams(conn);
         this.events.record({ kind: "device", msg: `offline ${device.kind} "${device.name}"`, device: device.id });
         if (this.agents.delete(device.id)) {
@@ -1765,8 +1838,9 @@ export class Relay {
     }
   }
 
-  private onFrame(conn: Conn, frame: ClientFrame): void {
+  private onFrame(conn: Conn, frame: ClientFrame, rawText?: string): void {
     if (!frame || typeof frame !== "object" || Array.isArray(frame)) return;
+    if (!this.isActiveConn(conn)) return;
     switch (frame.type) {
       case "hello": {
         conn.device.platform = str(frame.platform, 32) ?? conn.device.platform;
@@ -1784,12 +1858,16 @@ export class Relay {
         }
         if (!Array.isArray(frame.agents)) return;
         // Never trust the host about whose agents these are.
-        const agents = frame.agents
-          .slice(0, MAX_AGENTS)
-          .filter((a) => a && typeof a.localId === "string" && typeof a.source === "string")
-          .map((a) => ({ ...a, deviceId: conn.device.id, key: `${conn.device.id}/${a.source}:${a.localId}` }));
+        const agents: Agent[] = [];
+        const limit = Math.min(frame.agents.length, MAX_AGENTS);
+        for (let i = 0; i < limit; i++) {
+          const a = frame.agents[i];
+          if (a && typeof a.localId === "string" && typeof a.source === "string") {
+            agents.push({ ...a, deviceId: conn.device.id, key: `${conn.device.id}/${a.source}:${a.localId}` });
+          }
+        }
         this.agents.set(conn.device.id, agents);
-        this.broadcast({ type: "agents", seq: ++this.seq, deviceId: conn.device.id, agents });
+        this.broadcast({ type: "agents", seq: ++this.seq, deviceId: conn.device.id, agents }, conn.device.id);
         this.assistant.onAgents(conn.device.id, agents);
         return;
       }
@@ -1807,7 +1885,7 @@ export class Relay {
       }
       case "stream_open": {
         const s = this.streams.get(frame.id);
-        if (!s || s.target !== conn.device.id) return;
+        if (!s || s.target !== conn.device.id || s.targetConn !== conn) return;
         this.send(s.caller, { ...frame, id: s.callerId });
         if (frame.error) {
           this.streams.delete(frame.id);
@@ -1821,22 +1899,30 @@ export class Relay {
       }
       case "stream_event": {
         const s = this.streams.get(frame.id);
-        if (s?.target === conn.device.id) {
-          this.send(s.caller, { ...frame, id: s.callerId });
+        if (s && s.target === conn.device.id && s.targetConn === conn) {
+          if (s.caller.ws.readyState !== WebSocket.OPEN) return;
+          const ev = frame.event as { kind?: unknown } | null | undefined;
+          const evKind = ev && typeof ev === "object" && typeof ev.kind === "string" ? ev.kind : null;
+          if (rawText !== undefined && s.callerId === frame.id) {
+            this.sendData(s.caller, rawText, "stream_event", evKind);
+          } else {
+            this.sendData(s.caller, JSON.stringify({ ...frame, id: s.callerId }), "stream_event", evKind);
+          }
         }
         return;
       }
       case "rpc_result": {
         const p = this.pending.get(frame.id);
-        // Only the host the call was sent to may answer it.
-        if (!p || p.target !== conn.device.id) return;
+        // Only the active host socket the call was sent to may answer it.
+        if (!p || p.target !== conn.device.id || p.targetConn !== conn) return;
         clearTimeout(p.timer);
         this.pending.delete(frame.id);
-        this.rpcEvent(p, frame.error);
+        const error = normalizeRpcError(frame.error);
+        this.rpcEvent(p, error);
         if ("resolve" in p.caller) {
-          if (frame.error) p.caller.reject(new HostCallError(frame.error));
+          if (error) p.caller.reject(new HostCallError(error));
           else p.caller.resolve(frame.result);
-        } else this.send(p.caller, { type: "rpc_result", id: p.callerId, result: frame.result, error: frame.error });
+        } else this.send(p.caller, { type: "rpc_result", id: p.callerId, result: frame.result, error });
         return;
       }
       case "ping": {
@@ -1884,8 +1970,11 @@ export class Relay {
       byCaller = new Map();
       this.callerStreams.set(caller, byCaller);
     }
-    const relayId = !this.streams.has(frame.id) ? frame.id : `vs${++this.streamSeq}:${frame.id}`;
-    this.streams.set(relayId, { caller, callerId: frame.id, target: frame.to });
+    let relayId = frame.id;
+    while (this.streams.has(relayId)) {
+      relayId = `vs${++this.streamSeq}:${frame.id}`;
+    }
+    this.streams.set(relayId, { caller, callerId: frame.id, target: frame.to, targetConn: target });
     byCaller.set(frame.id, relayId);
     this.send(target, { type: "stream_subscribe", id: relayId, from: caller.device.id, stream: frame.stream, params: frame.params });
   }
@@ -1908,7 +1997,7 @@ export class Relay {
     }
     if (conn.device.kind !== "host") return;
     for (const [relayId, s] of this.streams) {
-      if (s.target === conn.device.id) {
+      if (s.target === conn.device.id && s.targetConn === conn) {
         this.streams.delete(relayId);
         const callerMap = this.callerStreams.get(s.caller);
         if (callerMap?.get(s.callerId) === relayId) {
@@ -1957,7 +2046,7 @@ export class Relay {
       fail({ code: "forbidden", message: "只能调用电脑端（host）" });
       return;
     }
-    const id = randomUUID();
+    const id = this.nextRpcId();
     const t0 = Date.now();
     const slowMs = Object.hasOwn(SLOW_RPC_MS, frame.method) ? (SLOW_RPC_MS[frame.method] ?? 0) : 0;
     const timer = setTimeout(() => {
@@ -1965,13 +2054,13 @@ export class Relay {
       this.rpcEvent({ method: frame.method, from: caller.device.id, target: target.device.id, params: frame.params, t0 }, { code: "timeout", message: "电脑端没有及时回应" });
       fail({ code: "timeout", message: "电脑端没有及时回应" });
     }, Math.max(this.opts.rpcTimeoutMs ?? 30_000, slowMs));
-    this.pending.set(id, { caller, callerId: frame.id, target: target.device.id, timer, method: frame.method, from: caller.device.id, params: frame.params, t0 });
+    this.pending.set(id, { caller, callerId: frame.id, target: target.device.id, targetConn: target, timer, method: frame.method, from: caller.device.id, params: frame.params, t0 });
     this.send(target, { type: "rpc", id, from: caller.device.id, method: frame.method, params: frame.params });
   }
 
-  private failPendingForHost(deviceId: string): void {
+  private failPendingForHost(deviceId: string, targetConn?: Conn): void {
     for (const [id, p] of this.pending) {
-      if (p.target === deviceId) {
+      if (p.target === deviceId && (!targetConn || p.targetConn === targetConn)) {
         clearTimeout(p.timer);
         this.pending.delete(id);
         const error: RpcError = { code: "offline", message: "电脑端断开了连接" };
@@ -2047,7 +2136,7 @@ export class Relay {
   }
 
   /** Sends one encoded frame unless the socket is too far behind (`sendVerdict`). */
-  private sendData(conn: Conn, data: string, frameType: string): void {
+  private sendData(conn: Conn, data: string, frameType: string, parsedEventKind?: string | null): void {
     if (conn.ws.readyState !== WebSocket.OPEN) return;
     const limit = this.opts.connBufferBytes ?? DEFAULT_CONN_BUFFER_BYTES;
     const buffered = conn.ws.bufferedAmount;
@@ -2057,7 +2146,7 @@ export class Relay {
         this.log(`${conn.device.name} (${conn.device.id}) caught up; ${conn.dropped} stream events were dropped while it was behind`);
         conn.dropped = 0;
       }
-      if (shouldBypassWsCompression(frameType, data)) {
+      if (shouldBypassWsCompression(frameType, data, parsedEventKind)) {
         conn.ws.send(data, { compress: false });
       } else {
         conn.ws.send(data);
@@ -2108,11 +2197,22 @@ function rpcSummary(method: string, params: unknown): Record<string, unknown> | 
   const p = params as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   for (const k of ["agent", "launcher", "space", "spaceId", "spaceName", "tabName", "folder", "command", "session", "path", "modelId", "thinkingLevel"]) if (typeof p[k] === "string") out[k] = p[k];
-  if (typeof p.text === "string") out.text = Array.from(p.text).slice(0, 200).join("");
-  if (typeof p.task === "string") out.task = Array.from(p.task).slice(0, 200).join("");
+  if (typeof p.text === "string") out.text = p.text.length <= 200 ? p.text : Array.from(p.text).slice(0, 200).join("");
+  if (typeof p.task === "string") out.task = p.task.length <= 200 ? p.task : Array.from(p.task).slice(0, 200).join("");
   if (Array.isArray(p.keys)) out.keys = p.keys.slice(0, 16).join(" ");
   if (method === "herdr.command" && p.args && typeof p.args === "object") out.args = JSON.stringify(p.args).slice(0, 200);
   return Object.keys(out).length ? out : undefined;
+}
+
+function normalizeRpcError(raw: unknown): RpcError | undefined {
+  if (!raw) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return { code: "internal", message: typeof raw === "string" ? raw : "" };
+  }
+  const obj = raw as { code?: unknown; message?: unknown };
+  const code = (typeof obj.code === "string" && obj.code ? obj.code : "internal") as RpcError["code"];
+  const message = typeof obj.message === "string" ? obj.message : "";
+  return { code, message };
 }
 
 /** The whole body, or null once it passes `max` bytes (the rest is not read). */

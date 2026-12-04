@@ -21,7 +21,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
@@ -31,7 +31,9 @@ pub const EVENT_AI_CMD: &str = "browser://ai-command";
 pub const RPC_TITLE_PREFIX: &str = "\u{200B}__HP_RPC__:";
 
 const BRIDGE_FILE: &str = "browser-bridge.json";
-const MAX_HTTP_REQ_BYTES: usize = 256 * 1024;
+pub const MAX_HTTP_REQ_BYTES: usize = 256 * 1024;
+pub const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+pub const MAX_CONCURRENT_HTTP_CONNS: usize = 32;
 const DEFAULT_EVAL_TIMEOUT_MS: u64 = 12_000;
 
 static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(1);
@@ -290,6 +292,126 @@ pub fn current_snapshot() -> AiBrowserSnapshot {
     }
 }
 
+pub struct HttpConnLimiter {
+    active: AtomicUsize,
+    max: usize,
+}
+
+pub struct HttpConnPermit {
+    limiter: Arc<HttpConnLimiter>,
+}
+
+impl Drop for HttpConnPermit {
+    fn drop(&mut self) {
+        self.limiter.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl HttpConnLimiter {
+    pub fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            active: AtomicUsize::new(0),
+            max,
+        })
+    }
+
+    pub fn try_acquire(self: &Arc<Self>) -> Option<HttpConnPermit> {
+        self.active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < self.max).then_some(cur + 1)
+            })
+            .ok()
+            .map(|_| HttpConnPermit {
+                limiter: Arc::clone(self),
+            })
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+}
+
+pub fn parse_http_content_length(hdr_text: &str) -> Result<usize, (u16, &'static str, &'static str)> {
+    let mut parsed: Option<usize> = None;
+    for line in hdr_text.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                let raw = v.trim();
+                if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err((400, "Bad Request", "invalid content-length"));
+                }
+                let val = raw
+                    .parse::<usize>()
+                    .map_err(|_| (413, "Payload Too Large", "content-length too large"))?;
+                if let Some(prev) = parsed {
+                    if prev != val {
+                        return Err((400, "Bad Request", "conflicting content-length"));
+                    }
+                }
+                parsed = Some(val);
+            }
+        }
+    }
+    Ok(parsed.unwrap_or(0))
+}
+
+pub fn validate_http_request_bounds(
+    header_end: usize,
+    content_length: usize,
+) -> Result<usize, (u16, &'static str, &'static str)> {
+    if header_end > MAX_HTTP_HEADER_BYTES {
+        return Err((413, "Payload Too Large", "request headers too large"));
+    }
+    let total = header_end
+        .checked_add(content_length)
+        .ok_or((413, "Payload Too Large", "content-length overflow"))?;
+    if total > MAX_HTTP_REQ_BYTES {
+        return Err((413, "Payload Too Large", "request too large"));
+    }
+    Ok(total)
+}
+
+pub fn run_http_accept_loop(
+    listener: TcpListener,
+    stop_flag: Arc<AtomicBool>,
+    expected_token: String,
+    limiter: Arc<HttpConnLimiter>,
+) {
+    for stream in listener.incoming() {
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+        let Ok(stream) = stream else { continue };
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+        let Some(permit) = limiter.try_acquire() else {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+            send_http_json(
+                stream,
+                503,
+                "Service Unavailable",
+                json!({ "error": "too many concurrent connections" }),
+            );
+            continue;
+        };
+        let tok = expected_token.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("browser-ai-http".into())
+            .spawn(move || {
+                let _permit = permit;
+                handle_http_client(stream, &tok);
+            })
+        {
+            logging::warn(
+                "browser",
+                "failed to spawn AI browser HTTP worker thread",
+                json!({ "error": err.to_string() }),
+            );
+        }
+    }
+}
+
 fn start_bridge() {
     let mut slot = bridge_slot().lock().unwrap_or_else(|e| e.into_inner());
     if slot.is_some() {
@@ -308,23 +430,11 @@ fn start_bridge() {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
     let expected_token = token.clone();
+    let limiter = HttpConnLimiter::new(MAX_CONCURRENT_HTTP_CONNS);
     write_bridge_file(port, &token);
 
     let handle = std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            if stop_flag.load(Ordering::Acquire) {
-                break;
-            }
-            if let Ok(stream) = stream {
-                if stop_flag.load(Ordering::Acquire) {
-                    break;
-                }
-                let tok = expected_token.clone();
-                std::thread::spawn(move || {
-                    handle_http_client(stream, &tok);
-                });
-            }
-        }
+        run_http_accept_loop(listener, stop_flag, expected_token, limiter);
     });
 
     logging::info("browser", "AI browser loopback bridge started", json!({ "port": port }));
@@ -364,38 +474,64 @@ fn send_http_json(mut stream: TcpStream, status: u16, reason: &str, body: Value)
     let _ = stream.flush();
 }
 
-fn handle_http_client(mut stream: TcpStream, expected_token: &str) {
+pub fn handle_http_client(mut stream: TcpStream, expected_token: &str) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let mut header_end: Option<usize> = None;
-    let mut content_length = 0usize;
+    let mut expected_total: Option<usize> = None;
 
     loop {
         match stream.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => {
-                if buf.len() + n > MAX_HTTP_REQ_BYTES {
+                if buf.len().checked_add(n).is_none_or(|t| t > MAX_HTTP_REQ_BYTES) {
                     send_http_json(stream, 413, "Payload Too Large", json!({ "error": "request too large" }));
                     return;
                 }
                 buf.extend_from_slice(&tmp[..n]);
                 if header_end.is_none() {
                     if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        header_end = Some(pos + 4);
-                        let hdr_text = String::from_utf8_lossy(&buf[..pos]);
-                        for line in hdr_text.lines().skip(1) {
-                            if let Some((k, v)) = line.split_once(':') {
-                                if k.trim().eq_ignore_ascii_case("content-length") {
-                                    content_length = v.trim().parse::<usize>().unwrap_or(0);
-                                }
-                            }
+                        let he = pos + 4;
+                        if he > MAX_HTTP_HEADER_BYTES {
+                            send_http_json(
+                                stream,
+                                413,
+                                "Payload Too Large",
+                                json!({ "error": "request headers too large" }),
+                            );
+                            return;
                         }
+                        let hdr_text = String::from_utf8_lossy(&buf[..pos]);
+                        let content_length = match parse_http_content_length(&hdr_text) {
+                            Ok(v) => v,
+                            Err((code, reason, msg)) => {
+                                send_http_json(stream, code, reason, json!({ "error": msg }));
+                                return;
+                            }
+                        };
+                        let total_len = match validate_http_request_bounds(he, content_length) {
+                            Ok(v) => v,
+                            Err((code, reason, msg)) => {
+                                send_http_json(stream, code, reason, json!({ "error": msg }));
+                                return;
+                            }
+                        };
+                        header_end = Some(he);
+                        expected_total = Some(total_len);
+                    } else if buf.len() > MAX_HTTP_HEADER_BYTES {
+                        send_http_json(
+                            stream,
+                            413,
+                            "Payload Too Large",
+                            json!({ "error": "request headers too large" }),
+                        );
+                        return;
                     }
                 }
-                if let Some(he) = header_end {
-                    if buf.len() >= he + content_length {
+                if let Some(total_len) = expected_total {
+                    if buf.len() >= total_len {
                         break;
                     }
                 }
@@ -404,11 +540,15 @@ fn handle_http_client(mut stream: TcpStream, expected_token: &str) {
         }
     }
 
-    let Some(he) = header_end else {
+    let (Some(he), Some(total_len)) = (header_end, expected_total) else {
         send_http_json(stream, 400, "Bad Request", json!({ "error": "invalid http request" }));
         return;
     };
-    let hdr_text = String::from_utf8_lossy(&buf[..he - 4]);
+    if buf.len() < total_len {
+        send_http_json(stream, 400, "Bad Request", json!({ "error": "incomplete request body" }));
+        return;
+    }
+    let hdr_text = String::from_utf8_lossy(buf.get(..he.saturating_sub(4)).unwrap_or(&[]));
     let mut lines = hdr_text.lines();
     let req_line = lines.next().unwrap_or("");
     let mut parts = req_line.split_whitespace();
@@ -448,7 +588,7 @@ fn handle_http_client(mut stream: TcpStream, expected_token: &str) {
     }
 
     if method == "POST" && path == "/v1/browser/act" {
-        let body_slice = &buf[he..buf.len().min(he + content_length)];
+        let body_slice = buf.get(he..total_len).unwrap_or(&[]);
         let req: BrowserActRequest = match serde_json::from_slice(body_slice) {
             Ok(r) => r,
             Err(e) => {

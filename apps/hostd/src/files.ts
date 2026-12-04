@@ -500,14 +500,6 @@ export async function smartResolveFile(
       throw err;
     }
 
-    const cacheKey = `${root ?? ""}\0${clean}\0${(o.extraRoots ?? []).join("|")}`;
-    const cached = smartResolveCache.get(cacheKey);
-    if (cached && Date.now() - cached.at < SMART_RESOLVE_CACHE_TTL_MS) {
-      const stillThere = await stat(cached.hit.real).catch(() => null);
-      if (stillThere?.isFile()) return cached.hit;
-      smartResolveCache.delete(cacheKey);
-    }
-
     const realRoot = root && isAbsolute(root) ? await realpath(root).catch(() => null) : null;
     const resolvedExtras: string[] = [];
     for (const extra of o.extraRoots ?? []) {
@@ -519,6 +511,32 @@ export async function smartResolveFile(
     }
     const allowedRoots = [...(realRoot ? [realRoot] : []), ...resolvedExtras];
     const realPrivates = await Promise.all((o.privateDirs ?? []).map((dir) => realpath(dir).catch(() => dir)));
+
+    // EB-15: include privateDirs in cacheKey and re-verify realpath/inside/PRIVATE_NAME/privateDirs on every cache hit.
+    const cacheKey = `${root ?? ""}\0${clean}\0${(o.extraRoots ?? []).join("|")}\0${(o.privateDirs ?? []).join("|")}`;
+    const cached = smartResolveCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < SMART_RESOLVE_CACHE_TTL_MS) {
+      const currentReal = await realpath(cached.hit.real).catch(() => null);
+      if (currentReal) {
+        const matchedRoot = allowedRoots.find((base) => inside(base, currentReal));
+        const relParts = matchedRoot ? relative(matchedRoot, currentReal).split(sep).filter(Boolean) : [];
+        const isPrivate =
+          !matchedRoot ||
+          relParts.some(isPrivateName) ||
+          isPrivateName(basename(currentReal)) ||
+          isPrivateAgentCredentialsPath(currentReal) ||
+          realPrivates.some((dir) => inside(dir, currentReal));
+        if (isPrivate) {
+          smartResolveCache.delete(cacheKey);
+          throw new FilesError("forbidden", "不能看工作目录以外或受保护的文件");
+        }
+        const stillThere = await stat(currentReal).catch(() => null);
+        if (stillThere?.isFile()) {
+          return { realRoot: matchedRoot, real: currentReal, rel: cached.hit.rel };
+        }
+      }
+      smartResolveCache.delete(cacheKey);
+    }
 
     const rawNorm = clean.replace(/\\/g, "/");
     const rootNorm = root?.replace(/\\/g, "/").replace(/\/+$/, "") ?? "";
@@ -651,8 +669,12 @@ export async function readFileSlice(
   const maxBytes = clamp(p.maxBytes, 4, FILES_LIMITS.readMax, FILES_LIMITS.read);
   let offset = clamp(p.offset, 0, size, 0);
   const name = rel.split("/").pop() ?? "";
+  const lowerName = name.toLowerCase();
   const ext = extname(name).slice(1).toLowerCase();
-  const language = LANGUAGE[ext] ?? LANGUAGE_BY_NAME[name.toLowerCase()];
+  // EB-15: guard map lookups with Object.hasOwn so extensions like `.constructor` / `.toString` never hit Object.prototype.
+  const language =
+    (Object.hasOwn(LANGUAGE, ext) ? LANGUAGE[ext] : undefined) ??
+    (Object.hasOwn(LANGUAGE_BY_NAME, lowerName) ? LANGUAGE_BY_NAME[lowerName] : undefined);
   const base = { path: rel, size, mtime, ...(language ? { language } : {}) };
   let fh;
   try {
@@ -665,21 +687,21 @@ export async function readFileSlice(
     throw new FilesError("forbidden", `读不了这个文件（${(e as NodeJS.ErrnoException).code ?? "error"}）`);
   }
   try {
-    const mime = IMAGE_MIME[ext];
+    const mime = Object.hasOwn(IMAGE_MIME, ext) ? IMAGE_MIME[ext] : undefined;
     if (mime) {
       if (size > FILES_LIMITS.image) return { ...base, binary: true, kind: "image", truncated: true, offset: 0, bytes: 0, mime };
       const buf = Buffer.alloc(size);
       const bytesRead = await readHandleSlice(fh, real, buf, 0, size, 0);
       return { ...base, binary: true, kind: "image", truncated: false, offset: 0, bytes: bytesRead, mime, base64: buf.subarray(0, bytesRead).toString("base64") };
     }
-    const media = MEDIA_MIME[ext];
+    const media = Object.hasOwn(MEDIA_MIME, ext) ? MEDIA_MIME[ext] : undefined;
     if (media) {
       if (size > MEDIA_MAX_BYTES) return { ...base, binary: true, kind: media.kind, truncated: true, offset: 0, bytes: 0, mime: media.mime };
       const buf = Buffer.alloc(size);
       const bytesRead = await readHandleSlice(fh, real, buf, 0, size, 0);
       return { ...base, binary: true, kind: media.kind, truncated: false, offset: 0, bytes: bytesRead, mime: media.mime, base64: buf.subarray(0, bytesRead).toString("base64") };
     }
-    const office = OFFICE_MIME[ext];
+    const office = Object.hasOwn(OFFICE_MIME, ext) ? OFFICE_MIME[ext] : undefined;
     if (office) {
       if (size > OFFICE_MAX_BYTES) return { ...base, binary: true, kind: office.kind, truncated: true, offset: 0, bytes: 0, mime: office.mime };
       const buf = Buffer.alloc(size);

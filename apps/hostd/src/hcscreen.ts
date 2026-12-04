@@ -945,7 +945,14 @@ export class HcScreens {
    * opted into `?2004h`) and presses Enter directly on the human input stream, so delivery
    * never blocks on draft quiet timers or `"blocked"` (`需要你`) refusals.
    */
-  async paste(terminal: string, text: string, cols?: number, rows?: number, enter = true): Promise<void> {
+  async paste(
+    terminal: string,
+    text: string,
+    cols?: number,
+    rows?: number,
+    enter = true,
+    opts?: { clearPrompt?: boolean },
+  ): Promise<void> {
     let ch: number;
     let bracketedPaste = false;
     let sharedEntry: InputEntry | undefined;
@@ -978,6 +985,18 @@ export class HcScreens {
       // always dispatch them as commands rather than inserting pasted chat text.
       const isSingleLineSlashCmd =
         clean.length <= 240 && /^\/[a-zA-Z0-9._:-]+(?:[ \t][^\r\n]*)?$/.test(clean);
+      if (isSingleLineSlashCmd && opts?.clearPrompt) {
+        // Move to end-of-line (Ctrl+E) and kill back to column 0 (Ctrl+U) when idle so stale
+        // terminal residue never prefixes `/clear`, `/status`, `/model`, etc. (matching models.ts:1909-1922).
+        if (!this.send(ch, DATA, Buffer.from("\x05\x15", "utf8"))) {
+          if (sharedEntry) this.closeInputEntry(terminal, sharedEntry, ch);
+          throw new Error("terminal paste pipe is closed or not writable");
+        }
+        await new Promise((r) => setTimeout(r, 35));
+        if (sharedEntry && (sharedEntry.closed || this.inputs.get(terminal) !== sharedEntry)) {
+          throw new Error("terminal input channel closed");
+        }
+      }
       const payload =
         bracketedPaste && !isSingleLineSlashCmd
           ? `\x1b[200~${clean.replace(/\r?\n/g, "\r")}\x1b[201~`

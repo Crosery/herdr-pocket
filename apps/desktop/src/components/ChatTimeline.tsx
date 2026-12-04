@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Copy,
   Cpu,
+  Eraser,
   FileEdit,
   FileText,
   GitBranch,
@@ -1135,6 +1136,8 @@ export const CommandResultCard = memo(function CommandResultCard({
       </div>
       {text ? (
         <pre className={`chat-cmd-body mono${collapsible && !expanded ? " is-collapsed" : ""}`}>{text}</pre>
+      ) : interactive ? (
+        <div className="chat-cmd-body">已在终端打开交互面板，请切到终端继续操作</div>
       ) : null}
       {collapsible || interactive ? (
         <div className="chat-cmd-foot">
@@ -1276,6 +1279,15 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
             return (
               <div key={row.id} className="chat-compact-sep" title={fullTimeTitle(row.ts, row.pos)}>
                 <span>{row.summary}</span>
+              </div>
+            );
+          case "session_reset":
+            return (
+              <div key={row.id} className="chat-compact-sep" title={fullTimeTitle(row.ts, row.pos)}>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <Eraser size={12} />
+                  <span>{row.summary}</span>
+                </span>
               </div>
             );
           case "model_switch":

@@ -922,7 +922,7 @@ export class RealtimeCall {
         } catch {
           return;
         }
-        if (!msg || typeof msg !== "object") return;
+        if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;
         if (!this.upstream) {
           if (this.ended) return;
           if (msg.type === "error") {
@@ -993,12 +993,14 @@ export class RealtimeCall {
         this.forwardPhonePcm(buf);
         return;
       }
-      let msg: Record<string, unknown>;
+      let raw: unknown;
       try {
-        msg = JSON.parse(data.toString());
+        raw = JSON.parse(data.toString());
       } catch {
         return;
       }
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+      const msg = raw as Record<string, unknown>;
       switch (msg.action) {
         case "client.ai_telemetry":
           this.telemetry.onClientTelemetry(msg);

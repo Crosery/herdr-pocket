@@ -9,15 +9,34 @@ import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import {
   buildHarnessSwitchCommands,
+  classifySlashAction,
   isStaleWorkingAfterTurnEnd,
+  parseModelSwitchText,
   stripModelEffortSuffix,
   type Agent,
   type ConvEvent,
 } from "@herdr-pocket/protocol";
 import type { Attachment } from "./attach";
-import { sendOut, type SendResult } from "./outbox";
+import { forgetAllForAgent, sendOut, useCapturedCommands, type SendResult } from "./outbox";
 import { call } from "./relay";
+import {
+  MAX_MOBILE_SESSION_EVENTS_AGENTS,
+  clearAllMobileSessionEvents,
+  getMobileSessionEvents,
+  recordMobileSessionEvents,
+  registerMobileSessionResetCleanup,
+  subscribeMobileSessionEvents,
+  triggerMobileSessionReset,
+} from "./sessionReset";
 import { safeAsyncStorage, useLive, usePending } from "./store";
+
+export {
+  MAX_MOBILE_SESSION_EVENTS_AGENTS,
+  clearAllMobileSessionEvents,
+  getMobileSessionEvents,
+  recordMobileSessionEvents,
+  subscribeMobileSessionEvents,
+};
 
 export interface MobileQueuedPrompt {
   id: string;
@@ -45,6 +64,7 @@ interface MobileQueueState {
   enqueue: (item: MobileQueuedPrompt) => void;
   setPendingSwitch: (item: MobilePendingSwitch) => void;
   clearPendingSwitch: (agentKey: string) => void;
+  clearAgent: (agentKey: string) => void;
   remove: (agentKey: string, id: string) => void;
   moveToTop: (agentKey: string, id: string) => void;
   pop: (agentKey: string, id: string) => MobileQueuedPrompt | null;
@@ -69,12 +89,18 @@ function bumpSeqFromId(id: string): void {
 
 function compactMobileQueue(byAgent: Record<string, MobileQueuedPrompt[]>): Record<string, MobileQueuedPrompt[]> {
   const out: Record<string, MobileQueuedPrompt[]> = {};
+  if (!byAgent || typeof byAgent !== "object") return out;
   for (const [agentKey, list] of Object.entries(byAgent)) {
     if (!Array.isArray(list) || !list.length) continue;
-    out[agentKey] = list.map((item) => ({
-      ...item,
-      pictures: Array.isArray(item.pictures) ? item.pictures.map((p) => ({ ...p })) : [],
-    }));
+    const cleanList: MobileQueuedPrompt[] = [];
+    for (const item of list) {
+      if (!item || typeof item !== "object" || typeof item.id !== "string") continue;
+      cleanList.push({
+        ...item,
+        pictures: Array.isArray(item.pictures) ? item.pictures.map((p) => ({ ...p })) : [],
+      });
+    }
+    if (cleanList.length) out[agentKey] = cleanList;
   }
   if (JSON.stringify({ byAgent: out }).length <= QUEUE_PERSIST_MAX_CHARS) {
     return out;
@@ -117,6 +143,74 @@ function compactMobileQueue(byAgent: Record<string, MobileQueuedPrompt[]>): Reco
   return out;
 }
 
+export function sanitizeMobileQueueByAgent(raw: unknown): Record<string, MobileQueuedPrompt[]> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, MobileQueuedPrompt[]> = {};
+  for (const [agentKey, list] of Object.entries(raw as Record<string, unknown>)) {
+    if (!Array.isArray(list)) continue;
+    const clean: MobileQueuedPrompt[] = [];
+    for (const entry of list) {
+      if (!entry || typeof entry !== "object") continue;
+      const item = entry as Partial<MobileQueuedPrompt>;
+      if (typeof item.id !== "string" || typeof item.agentKey !== "string" || typeof item.deviceId !== "string" || typeof item.text !== "string") {
+        continue;
+      }
+      bumpSeqFromId(item.id);
+      clean.push({
+        id: item.id,
+        agentKey: item.agentKey,
+        deviceId: item.deviceId,
+        text: item.text,
+        pictures: Array.isArray(item.pictures) ? item.pictures.filter((p): p is Attachment => Boolean(p && typeof p === "object")) : [],
+        createdAt: typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : Date.now(),
+      });
+    }
+    if (clean.length) out[agentKey] = clean;
+  }
+  return out;
+}
+
+function sanitizePendingSwitchByAgent(raw: unknown): Record<string, MobilePendingSwitch> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, MobilePendingSwitch> = {};
+  for (const [agentKey, entry] of Object.entries(raw as Record<string, unknown>)) {
+    if (!entry || typeof entry !== "object") continue;
+    const sw = entry as Partial<MobilePendingSwitch>;
+    if (typeof sw.agentKey !== "string" || typeof sw.deviceId !== "string" || typeof sw.harness !== "string" || typeof sw.label !== "string") {
+      continue;
+    }
+    out[agentKey] = {
+      agentKey: sw.agentKey,
+      deviceId: sw.deviceId,
+      harness: sw.harness,
+      ...(typeof sw.modelId === "string" ? { modelId: sw.modelId } : {}),
+      ...(typeof sw.thinkingLevel === "string" ? { thinkingLevel: sw.thinkingLevel } : {}),
+      label: sw.label,
+      createdAt: typeof sw.createdAt === "number" && Number.isFinite(sw.createdAt) ? sw.createdAt : Date.now(),
+    };
+  }
+  return out;
+}
+
+function mergeMobileQueueByAgent(
+  persisted: Record<string, MobileQueuedPrompt[]>,
+  current: Record<string, MobileQueuedPrompt[]>,
+): Record<string, MobileQueuedPrompt[]> {
+  const out: Record<string, MobileQueuedPrompt[]> = {};
+  const keys = new Set([...Object.keys(persisted), ...Object.keys(current)]);
+  for (const key of keys) {
+    const pList = persisted[key] ?? [];
+    const cList = current[key] ?? [];
+    if (!pList.length && !cList.length) continue;
+    const byId = new Map<string, MobileQueuedPrompt>();
+    for (const item of pList) byId.set(item.id, item);
+    for (const item of cList) byId.set(item.id, item);
+    const merged = [...byId.values()];
+    if (merged.length) out[key] = merged;
+  }
+  return out;
+}
+
 export const useMobileQueue = create<MobileQueueState>()(
   persist(
     (set, get) => ({
@@ -143,6 +237,15 @@ export const useMobileQueue = create<MobileQueueState>()(
           const next = { ...s.pendingSwitchByAgent };
           delete next[agentKey];
           return { pendingSwitchByAgent: next };
+        }),
+      clearAgent: (agentKey) =>
+        set((s) => {
+          if (!s.byAgent[agentKey] && !s.pendingSwitchByAgent[agentKey]) return s;
+          const nextBy = { ...s.byAgent };
+          const nextSw = { ...s.pendingSwitchByAgent };
+          delete nextBy[agentKey];
+          delete nextSw[agentKey];
+          return { byAgent: nextBy, pendingSwitchByAgent: nextSw };
         }),
       remove: (agentKey, id) =>
         set((s) => {
@@ -197,10 +300,26 @@ export const useMobileQueue = create<MobileQueueState>()(
         byAgent: compactMobileQueue(s.byAgent),
         pendingSwitchByAgent: s.pendingSwitchByAgent,
       }),
+      merge: (persistedState, currentState) => {
+        const raw =
+          persistedState && typeof persistedState === "object" && !Array.isArray(persistedState)
+            ? (persistedState as { byAgent?: unknown; pendingSwitchByAgent?: unknown })
+            : undefined;
+        const safeByAgent = sanitizeMobileQueueByAgent(raw?.byAgent);
+        const safePendingSwitch = sanitizePendingSwitchByAgent(raw?.pendingSwitchByAgent);
+        return {
+          ...currentState,
+          byAgent: mergeMobileQueueByAgent(safeByAgent, currentState.byAgent),
+          pendingSwitchByAgent: { ...safePendingSwitch, ...currentState.pendingSwitchByAgent },
+        };
+      },
       onRehydrateStorage: () => (state) => {
-        if (!state) return;
+        if (!state || !state.byAgent || typeof state.byAgent !== "object") return;
         for (const list of Object.values(state.byAgent)) {
-          for (const item of list) bumpSeqFromId(item.id);
+          if (!Array.isArray(list)) continue;
+          for (const item of list) {
+            if (item && typeof item.id === "string") bumpSeqFromId(item.id);
+          }
         }
         if (watcherInstalled) {
           setTimeout(runDrainTick, 0);
@@ -212,48 +331,18 @@ export const useMobileQueue = create<MobileQueueState>()(
 
 const inFlight = new Set<string>();
 const dispatchState = new Map<string, { lastDispatchedAt: number; sawWorking: boolean; idleSince?: number }>();
-const latestEventsByAgent = new Map<string, readonly ConvEvent[]>();
-const eventListenersByAgent = new Map<string, Set<() => void>>();
 let watcherInstalled = false;
 const IDLE_DEBOUNCE_MS = 600;
 const RECENT_OUTGOING_MS = 15_000;
 
-function notifySessionEventListeners(agentKey: string): void {
-  const listeners = eventListenersByAgent.get(agentKey);
-  if (!listeners) return;
-  for (const listener of listeners) {
-    listener();
-  }
+export function clearMobileQueueForAgent(agentKey: string): void {
+  dispatchState.delete(agentKey);
+  useMobileQueue.getState().clearAgent(agentKey);
 }
 
-export function recordMobileSessionEvents(agentKey: string, events: readonly ConvEvent[]): void {
-  const prev = latestEventsByAgent.get(agentKey);
-  if (!events.length) {
-    if (!prev) return;
-    latestEventsByAgent.delete(agentKey);
-  } else {
-    if (prev === events) return;
-    latestEventsByAgent.set(agentKey, events);
-  }
-  notifySessionEventListeners(agentKey);
-}
-
-export function getMobileSessionEvents(agentKey: string): readonly ConvEvent[] | undefined {
-  return latestEventsByAgent.get(agentKey);
-}
-
-export function subscribeMobileSessionEvents(agentKey: string, listener: () => void): () => void {
-  let set = eventListenersByAgent.get(agentKey);
-  if (!set) {
-    set = new Set();
-    eventListenersByAgent.set(agentKey, set);
-  }
-  set.add(listener);
-  return () => {
-    set!.delete(listener);
-    if (set!.size === 0) eventListenersByAgent.delete(agentKey);
-  };
-}
+registerMobileSessionResetCleanup((agentKey) => {
+  clearMobileQueueForAgent(agentKey);
+});
 
 /**
  * True when an agent is genuinely busy executing a turn. Guards against older `hostd` / `hc`
@@ -265,7 +354,7 @@ export function isMobileAgentEffectivelyWorking(
   now = Date.now(),
 ): boolean {
   if (agent.status !== "working") return false;
-  const events = eventsOverride ?? latestEventsByAgent.get(agent.key);
+  const events = eventsOverride ?? getMobileSessionEvents(agent.key);
   if (!events || !events.length) return true;
   const track = dispatchState.get(agent.key);
   const pendingList = usePending.getState().byAgent[agent.key] ?? [];
@@ -359,6 +448,77 @@ async function deliverMobilePendingSwitch(sw: MobilePendingSwitch): Promise<void
   }
 }
 
+/** Sends a non-optimistic control slash command (`session_reset` / `mode_toggle` / `lifecycle_exit`) cleanly. */
+async function deliverControlSlashCommand(agent: Agent, raw: string, actionKind: string): Promise<SendResult> {
+  if (actionKind === "session_reset") {
+    triggerMobileSessionReset(agent.key, {
+      command: raw.split(/\s+/)[0] || "/clear",
+      boundaryTs: Date.now(),
+      notice: "已开启新对话",
+    });
+  }
+  try {
+    const res = await call(agent.deviceId, "terminal.send", { agent: agent.key, text: raw, enter: true });
+    const effect = res.commandEffect;
+    if (effect && (effect.kind === "session_cleared" || effect.kind === "session_rotated")) {
+      triggerMobileSessionReset(agent.key, {
+        command: effect.command || raw.split(/\s+/)[0] || "/clear",
+        boundaryTs: effect.boundaryTs || Date.now(),
+        notice: effect.notice || "已开启新对话",
+        nextSessionKey: effect.nextSessionKey,
+      });
+    } else if (effect && effect.kind === "exited") {
+      forgetAllForAgent(agent.key);
+      useCapturedCommands.getState().clearAgent(agent.key);
+    }
+    const cap = res.commandCapture;
+    if (cap && (cap.output || cap.panelState === "interactive_open")) {
+      useCapturedCommands.getState().add({
+        id: `cap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        agentKey: agent.key,
+        command: cap.command || raw.trim(),
+        output: cap.output ?? "",
+        isError: Boolean(cap.isError),
+        panelState: cap.panelState ?? "none",
+        ts: Date.now(),
+      });
+    }
+    return { ok: true };
+  } catch (e: unknown) {
+    return { ok: false, message: (e as Error)?.message || "命令发送失败" };
+  }
+}
+
+async function deliverQueuedItem(agent: Agent, text: string, pictures: Attachment[]): Promise<SendResult> {
+  const parsed = !agent.isShell
+    ? classifySlashAction(text, agent.harness, {
+        hasAttachments: pictures.length > 0,
+        normalizeBackslash: true,
+      })
+    : null;
+  if (parsed) {
+    if (parsed.actionKind === "model_switch") {
+      const sw = parseModelSwitchText(parsed.raw);
+      if (sw && (sw.model || sw.thinking)) {
+        await deliverMobilePendingSwitch({
+          agentKey: agent.key,
+          deviceId: agent.deviceId,
+          harness: agent.harness,
+          ...(sw.model ? { modelId: sw.model } : {}),
+          ...(sw.thinking ? { thinkingLevel: sw.thinking } : {}),
+          label: sw.model || sw.thinking || parsed.raw,
+          createdAt: Date.now(),
+        });
+        return { ok: true };
+      }
+    }
+    if (parsed.actionKind === "session_reset" || parsed.actionKind === "mode_toggle" || parsed.actionKind === "lifecycle_exit") {
+      return deliverControlSlashCommand(agent, parsed.raw, parsed.actionKind);
+    }
+  }
+  return sendOut(agent, parsed ? parsed.raw : text, pictures);
+}
+
 export function removeMobileQueuedPrompt(agentKey: string, id: string): void {
   useMobileQueue.getState().remove(agentKey, id);
 }
@@ -371,14 +531,29 @@ export function popMobileQueuedPromptForEdit(agentKey: string, id: string): Mobi
   return useMobileQueue.getState().pop(agentKey, id);
 }
 
-/** Non-destructive soft steer ("插队发送") from the mobile queue shelf. */
+/** Non-destructive soft steer ("插队发送") from the mobile queue shelf. Never steers with a slash command! */
 export async function steerMobileQueuedPromptNow(agent: Agent, id: string): Promise<SendResult> {
   const store = useMobileQueue.getState();
   if (store.steering[agent.key] || inFlight.has(agent.key)) {
     return { ok: false, message: "正在插队发送，请稍候" };
   }
+  const target = store.byAgent[agent.key]?.find((x) => x.id === id);
+  if (!target) return { ok: false, message: "这条排队消息已不存在" };
+  const parsed = !agent.isShell
+    ? classifySlashAction(target.text, agent.harness, {
+        hasAttachments: target.pictures.length > 0,
+        normalizeBackslash: true,
+      })
+    : null;
+  if (parsed?.blocksSteer && isMobileAgentEffectivelyWorking(agent)) {
+    store.moveToTop(agent.key, id);
+    return { ok: false, message: "斜杠命令不支持插队，已置顶等待本轮结束后执行" };
+  }
   const popped = store.pop(agent.key, id);
   if (!popped) return { ok: false, message: "这条排队消息已不存在" };
+  if (parsed && (parsed.actionKind === "session_reset" || parsed.actionKind === "mode_toggle" || parsed.actionKind === "lifecycle_exit")) {
+    return deliverControlSlashCommand(agent, parsed.raw, parsed.actionKind);
+  }
   return softSteerSend(agent, popped.text, popped.pictures);
 }
 
@@ -393,7 +568,7 @@ export async function interruptAndSendMobileQueuedPrompt(agent: Agent, id: strin
   return interruptAndSend(agent, popped.text, popped.pictures);
 }
 
-/** Non-destructive soft steer from the mobile composer. */
+/** Non-destructive soft steer from the mobile composer. Downgrades slash commands to queue while busy. */
 export async function steerMobileComposerNow(
   agent: Agent,
   rawText: string,
@@ -403,6 +578,19 @@ export async function steerMobileComposerNow(
   if (!clean && !pictures.length) return { ok: false, message: "内容为空" };
   if (useMobileQueue.getState().steering[agent.key] || inFlight.has(agent.key)) {
     return { ok: false, message: "正在插队发送，请稍候" };
+  }
+  const parsed = !agent.isShell
+    ? classifySlashAction(clean, agent.harness, {
+        hasAttachments: pictures.length > 0,
+        normalizeBackslash: true,
+      })
+    : null;
+  if (parsed?.blocksSteer) {
+    if (isMobileAgentEffectivelyWorking(agent)) {
+      enqueueMobilePrompt(agent, parsed.raw, pictures);
+      return { ok: true };
+    }
+    return deliverQueuedItem(agent, parsed.raw, pictures);
   }
   return softSteerSend(agent, clean, pictures);
 }
@@ -430,7 +618,7 @@ async function interruptAndSend(agent: Agent, text: string, pictures: Attachment
       await call(agent.deviceId, "terminal.interrupt", { agent: agent.key }).catch(() => undefined);
       await sleep(STEER_SETTLE_MS);
     }
-    return await sendOut(agent, text, pictures, "auto");
+    return await deliverQueuedItem(agent, text, pictures);
   } finally {
     inFlight.delete(agent.key);
     store.setSteering(agent.key, false);
@@ -441,6 +629,9 @@ function runDrainTick(): void {
   const now = Date.now();
   const qState = useMobileQueue.getState();
   const live = useLive.getState();
+  if (live.link === "idle" && Object.keys(live.agents).length === 0) {
+    clearAllMobileSessionEvents();
+  }
   const all = Object.values(live.agents).flat();
   const byKey = new Map(all.map((a) => [a.key, a]));
 
@@ -492,7 +683,7 @@ function runDrainTick(): void {
 
   const nextQueueState = useMobileQueue.getState();
   for (const [key, queue] of Object.entries(nextQueueState.byAgent)) {
-    if (!queue.length) continue;
+    if (!Array.isArray(queue) || !queue.length) continue;
     const agent = byKey.get(key);
     if (!agent) continue;
     const online = Boolean(live.devices[agent.deviceId]?.online);
@@ -507,7 +698,7 @@ function runDrainTick(): void {
     if (!next) continue;
     inFlight.add(key);
     dispatchState.set(key, { lastDispatchedAt: now, sawWorking: false });
-    void sendOut(agent, next.text, next.pictures).finally(() => {
+    void deliverQueuedItem(agent, next.text, next.pictures).finally(() => {
       inFlight.delete(key);
     });
   }

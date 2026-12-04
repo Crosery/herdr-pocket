@@ -351,7 +351,13 @@ export class ConfigStore {
       else delete next.name;
       said.push(`name ${name ?? "(server's)"}`);
     }
-    for (const p of change.providers ?? []) said.push(this.applyProvider(next, p));
+    if (change.providers !== undefined) {
+      if (!Array.isArray(change.providers)) throw new ConfigError(400, "bad_request", "服务商列表需要是数组。");
+      for (const p of change.providers) {
+        if (!p || typeof p !== "object" || Array.isArray(p)) throw new ConfigError(400, "bad_request", "服务商配置格式无效。");
+        said.push(this.applyProvider(next, p));
+      }
+    }
     if (change.models !== undefined) {
       if (!Array.isArray(change.models) || !change.models.length) throw new ConfigError(400, "bad_request", "至少要留一个模型。");
       if (change.models.length > MAX_MODELS) throw new ConfigError(400, "bad_request", `最多 ${MAX_MODELS} 个模型。`);
@@ -367,7 +373,12 @@ export class ConfigStore {
       }
       said.push(`models ${next.models.map((m) => `${m.provider}:${m.model}`).join(",")}`);
     }
-    if (change.voice) said.push(this.applyVoice(next, change.voice));
+    if (change.voice !== undefined) {
+      if (!change.voice || typeof change.voice !== "object" || Array.isArray(change.voice)) {
+        throw new ConfigError(400, "bad_request", "语音配置格式无效。");
+      }
+      said.push(this.applyVoice(next, change.voice));
+    }
     // Every model must name a provider that is still there.
     const known = new Set([...this.base.targets.map((t) => t.provider), ...Object.keys(next.providers)]);
     for (const m of next.models ?? this.base.targets.map((t) => ({ provider: t.provider, model: t.model }))) {

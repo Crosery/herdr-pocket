@@ -7,9 +7,20 @@
  * a message with pictures is never overtaken by a quicker one after it.
  */
 import { create } from "zustand";
-import { matchesOptimisticCommand, type Agent } from "@herdr-pocket/protocol";
-import { sameMessage, sendWithPictures, type Attachment } from "./attach";
+import {
+  classifySlashAction,
+  isPathLikeSlashToken,
+  matchesOptimisticCommand,
+  matchesOptimisticCommandInNotes,
+  type Agent,
+} from "@herdr-pocket/protocol";
+import { sameMessage, SendCancelledError, sendWithPictures, type Attachment } from "./attach";
 import { RelayError } from "./relay";
+import {
+  getMobileSessionEvents,
+  registerMobileSessionResetCleanup,
+  triggerMobileSessionReset,
+} from "./sessionReset";
 import { findAgent, usePending, type PendingSend, type SendState } from "./store";
 
 /** A send-queue event from the computer (`queue` on the terminal stream). */
@@ -22,13 +33,22 @@ export interface QueueEvent {
 
 export type SendResult = { ok: true } | { ok: false; message: string };
 
-/** The conversation's copy may carry the computer's clock: allow it to read a little earlier. */
-const ECHO_SLACK_MS = 60_000;
+/** The conversation's copy may carry the computer's clock: allow minor NTP skew without false-matching older turns (CLI-P1-02). */
+const ECHO_SLACK_MS = 10_000;
+/** TTL for optimistic slash sends that do not produce a user turn (`sent` vs `uncertain`). */
+const SLASH_SENT_TTL_MS = 8_000;
+const SLASH_UNCERTAIN_TTL_MS = 15_000;
 /**
  * How long a message not seen in the conversation stays on screen. Sent (typed in) but never shown there,
- * as with another session or a program without one: a few minutes, counted from when the computer took it.
+ * as with another session or a program without one: capped so no state hangs forever.
  */
-const TTL: Record<SendState, number> = { sending: Infinity, sent: 3 * 60_000, queued: 2 * 3_600_000, uncertain: Infinity, failed: 30 * 60_000 };
+const TTL: Record<SendState, number> = {
+  sending: Infinity,
+  sent: 3 * 60_000,
+  queued: 2 * 3_600_000,
+  uncertain: 30 * 60_000,
+  failed: 30 * 60_000,
+};
 /** How long a message keeps its bubble's identity (key, thumbnails) once the conversation shows it. */
 const ECHO_KEEP_MS = 15 * 60_000;
 /** The computer counts text held during a turn (`Agent.queued`) once its agent list goes out. */
@@ -38,6 +58,8 @@ const AWAIT_MS = 60_000;
 
 /** Pictures of messages not delivered yet, kept for a retry, by message id. */
 const keep = new Map<string, Attachment[]>();
+/** Cancelled / forgotten message ids that must abort before calling `terminal.send` (CLI-P1-10). */
+const cancelled = new Set<string>();
 /** Per agent: the send in progress, so the next one waits its turn. */
 const lines = new Map<string, Promise<unknown>>();
 /** Queue events that arrived before the send's own answer, by queue id. */
@@ -59,6 +81,7 @@ export const useCapturedCommands = create<{
   byAgent: Record<string, CapturedMobileCommand[]>;
   add: (entry: CapturedMobileCommand) => void;
   dismiss: (agentKey: string, id: string) => void;
+  clearAgent: (agentKey: string) => void;
   markPanelClosed: (agentKey: string, id: string) => void;
 }>((set) => ({
   byAgent: {},
@@ -79,6 +102,13 @@ export const useCapturedCommands = create<{
       else delete map[agentKey];
       return { byAgent: map };
     }),
+  clearAgent: (agentKey) =>
+    set((s) => {
+      if (!s.byAgent[agentKey]) return s;
+      const map = { ...s.byAgent };
+      delete map[agentKey];
+      return { byAgent: map };
+    }),
   markPanelClosed: (agentKey, id) =>
     set((s) => {
       const cur = s.byAgent[agentKey];
@@ -94,6 +124,32 @@ export const useCapturedCommands = create<{
 
 const patch = (agentKey: string, id: string, p: Partial<Omit<PendingSend, "id">>) => usePending.getState().update(agentKey, id, p);
 const find = (agentKey: string, id: string) => usePending.getState().byAgent[agentKey]?.find((x) => x.id === id);
+
+/** Sweeps `keep` Map so entries evicted by `usePending`'s `.slice(-20)` cap never leak base64 pictures (CLI-P2-04). */
+function sweepOrphanedKeep(): void {
+  if (keep.size === 0) return;
+  const activeIds = new Set<string>();
+  const byAgent = usePending.getState().byAgent;
+  for (const list of Object.values(byAgent)) {
+    for (const item of list) activeIds.add(item.id);
+  }
+  for (const id of keep.keys()) {
+    if (!activeIds.has(id)) keep.delete(id);
+  }
+}
+
+function snapshotBaselineEventIds(agentKey: string): string[] | undefined {
+  const evs = getMobileSessionEvents(agentKey);
+  if (!evs || !evs.length) return undefined;
+  const ids: string[] = [];
+  for (let i = Math.max(0, evs.length - 120); i < evs.length; i += 1) {
+    const e = evs[i]!;
+    if (e.kind === "user_message" || e.kind === "system") {
+      ids.push(e.id);
+    }
+  }
+  return ids.length ? ids.slice(-64) : undefined;
+}
 
 function attachmentsFromDataUris(id: string, uris?: string[]): Attachment[] {
   if (!uris?.length) return [];
@@ -121,8 +177,15 @@ function attachmentsFromDataUris(id: string, uris?: string[]): Attachment[] {
 
 /** Shows the message at once, then sends it after any earlier ones to the same agent. */
 export function sendOut(agent: Agent, text: string, pictures: Attachment[] = [], delivery: "auto" | "steer" = "auto"): Promise<SendResult> {
-  const id = usePending.getState().add(agent.key, text, pictures.map((x) => `data:${x.mime};base64,${x.data}`));
+  const baselineIds = snapshotBaselineEventIds(agent.key);
+  const id = usePending.getState().add(
+    agent.key,
+    text,
+    pictures.map((x) => `data:${x.mime};base64,${x.data}`),
+    baselineIds,
+  );
   if (pictures.length) keep.set(id, pictures);
+  sweepOrphanedKeep();
   return deliver(agent, id, text, delivery);
 }
 
@@ -135,22 +198,65 @@ export function resend(agentKey: string, id: string, allowDuplicate = false): Pr
     patch(agentKey, id, { error: "找不到这个 agent 了" });
     return Promise.resolve({ ok: false, message: "找不到这个 agent 了" });
   }
+  cancelled.delete(id);
   if (!keep.has(id) && x.pictures?.length) {
     const restored = attachmentsFromDataUris(id, x.pictures);
     if (restored.length) keep.set(id, restored);
   }
-  patch(agentKey, id, { state: "sending", ts: Date.now(), error: undefined, queueId: undefined, waiting: undefined, sentAt: undefined });
+  const baselineIds = snapshotBaselineEventIds(agentKey);
+  patch(agentKey, id, {
+    state: "sending",
+    ts: Date.now(),
+    error: undefined,
+    queueId: undefined,
+    waiting: undefined,
+    sentAt: undefined,
+    ...(baselineIds ? { baselineIds } : {}),
+  });
   return deliver(agent, id, x.text, "auto");
 }
 
-/** Takes messages off the screen (and their kept pictures). */
+/** Takes messages off the screen (and their kept pictures), aborting any queued/uploading send (CLI-P1-10). */
 export function forget(agentKey: string, ids: string[]) {
-  for (const id of ids) keep.delete(id);
+  for (const id of ids) {
+    cancelled.add(id);
+    keep.delete(id);
+  }
   usePending.getState().drop(agentKey, ids);
+  if (cancelled.size > 256) {
+    const iter = cancelled.values();
+    while (cancelled.size > 128) {
+      const next = iter.next();
+      if (next.done) break;
+      cancelled.delete(next.value);
+    }
+  }
 }
 
+/** Clears every pending send and cached attachment for an agent (used on clean session reset / exit). */
+export function forgetAllForAgent(agentKey: string): void {
+  const list = usePending.getState().byAgent[agentKey];
+  if (list?.length) {
+    forget(agentKey, list.map((x) => x.id));
+  } else {
+    usePending.getState().clearAgent(agentKey);
+  }
+  sweepOrphanedKeep();
+}
+
+registerMobileSessionResetCleanup((agentKey) => {
+  forgetAllForAgent(agentKey);
+  useCapturedCommands.getState().clearAgent(agentKey);
+});
+
 function deliver(agent: Agent, id: string, text: string, delivery: "auto" | "steer" = "auto"): Promise<SendResult> {
+  const isAborted = () => cancelled.has(id) || !find(agent.key, id);
   const run = (lines.get(agent.key) ?? Promise.resolve()).then(async (): Promise<SendResult> => {
+    if (isAborted()) {
+      cancelled.delete(id);
+      keep.delete(id);
+      return { ok: false, message: "已取消发送" };
+    }
     try {
       let pictures = keep.get(id);
       if (!pictures?.length) {
@@ -160,8 +266,34 @@ function deliver(agent: Agent, id: string, text: string, delivery: "auto" | "ste
           pictures = restored;
         }
       }
-      const { accepted } = await sendWithPictures(agent, text, pictures ?? [], delivery);
+      const { accepted } = await sendWithPictures(agent, text, pictures ?? [], delivery, {
+        isCancelled: isAborted,
+      });
+      if (isAborted()) {
+        cancelled.delete(id);
+        keep.delete(id);
+        return { ok: false, message: "已取消发送" };
+      }
       if (!accepted.queueId) keep.delete(id);
+
+      const effect = accepted.commandEffect;
+      if (effect) {
+        if (effect.kind === "session_cleared" || effect.kind === "session_rotated") {
+          triggerMobileSessionReset(agent.key, {
+            command: effect.command || text.trim(),
+            boundaryTs: effect.boundaryTs || Date.now(),
+            notice: effect.notice || "已开启新对话",
+            nextSessionKey: effect.nextSessionKey,
+          });
+          return { ok: true };
+        }
+        if (effect.kind === "exited") {
+          forgetAllForAgent(agent.key);
+          useCapturedCommands.getState().clearAgent(agent.key);
+          return { ok: true };
+        }
+      }
+
       const cap = accepted.commandCapture;
       if (cap && (cap.output || cap.panelState === "interactive_open")) {
         useCapturedCommands.getState().add({
@@ -176,6 +308,12 @@ function deliver(agent: Agent, id: string, text: string, delivery: "auto" | "ste
         forget(agent.key, [id]);
         return { ok: true };
       }
+
+      if (effect && (effect.kind === "mode_toggled" || effect.kind === "session_switched")) {
+        forget(agent.key, [id]);
+        return { ok: true };
+      }
+
       const waiting = !!accepted.waiting;
       const behind = (accepted.position ?? 0) > 0;
       // Older computers send no queue events: accepted is as far as the phone can follow.
@@ -193,6 +331,11 @@ function deliver(agent: Agent, id: string, text: string, delivery: "auto" | "ste
       }
       return { ok: true };
     } catch (e) {
+      if (e instanceof SendCancelledError || isAborted()) {
+        cancelled.delete(id);
+        keep.delete(id);
+        return { ok: false, message: "已取消发送" };
+      }
       const uncertain = e instanceof RelayError && e.uncertain;
       const message = uncertain ? "发送结果待确认" : (e as Error).message || "没发出去";
       patch(agent.key, id, { state: uncertain ? "uncertain" : "failed", error: message });
@@ -226,7 +369,7 @@ export function onQueueEvent(agentKey: string, ev: QueueEvent) {
   else if (ev.status === "failed") patch(agentKey, x.id, { state: "failed", error: ev.message || "电脑那边没打进去" });
 }
 
-/** The conversation rows `followSends` reads: user messages, and anything that counts as a reply. */
+/** The conversation rows `followSends` reads: user messages, commands, folded tool notes, and replies. */
 export interface ConvRow {
   type: string;
   id: string;
@@ -234,6 +377,7 @@ export interface ConvRow {
   summary?: string;
   label?: string;
   ts?: number;
+  notes?: ReadonlyArray<{ summary: string; text: string }>;
 }
 
 export interface Followed {
@@ -248,12 +392,93 @@ export interface Followed {
   awaiting: boolean;
 }
 
+function isSlashText(text: string): boolean {
+  const t = text.trim();
+  return t.startsWith("/") && !isPathLikeSlashToken(t);
+}
+
+function rowMatchesSlashCommand(sentText: string, row: ConvRow): boolean {
+  if (
+    matchesOptimisticCommand(sentText, {
+      kind: row.type,
+      summary: row.summary,
+      text: row.text,
+      label: row.label,
+    })
+  ) {
+    return true;
+  }
+  if (row.type === "tools" && row.notes?.length) {
+    return matchesOptimisticCommandInNotes(sentText, row.notes);
+  }
+  return false;
+}
+
+function rowMatchesPendingEcho(x: PendingSend, row: ConvRow): boolean {
+  if (row.type === "user") {
+    return sameMessage(row.text ?? "", x.text, !!x.pictures?.length);
+  }
+  if (isSlashText(x.text)) {
+    return rowMatchesSlashCommand(x.text, row);
+  }
+  return false;
+}
+
+/**
+ * Prevents `CLI-P1-02` historical false-matches:
+ * - Never matches a row ID already present when the send started (`x.baselineIds`)
+ * - Enforces a tight clock-skew window (`ECHO_SLACK_MS = 10s`) when row timestamps exist
+ * - Never matches a historical row whose turn already completed (`assistant` / `turn_end` before `x.ts - 1s`,
+ *   or any `ts === 0` row followed by an earlier reply/turn)
+ */
+function canMatchCandidateRow(
+  x: PendingSend,
+  rows: readonly ConvRow[],
+  rowIdx: number,
+  baselineSet: ReadonlySet<string> | undefined,
+): boolean {
+  const r = rows[rowIdx]!;
+  if (baselineSet?.has(r.id)) return false;
+
+  const rTs = r.ts ?? 0;
+  if (rTs > 0 && rTs < x.ts - ECHO_SLACK_MS) return false;
+
+  if (rTs === 0) {
+    // A `ts === 0` row followed by an assistant reply, turn_end, or later user turn is historical, not a fresh send.
+    for (let j = rowIdx + 1; j < rows.length; j += 1) {
+      const later = rows[j]!;
+      if (later.type === "assistant" || later.type === "turn_end" || later.type === "user") {
+        const laterTs = later.ts ?? 0;
+        if (laterTs === 0 || laterTs < x.ts - 1_000) return false;
+      }
+    }
+  } else {
+    // If an assistant reply or turn_end after this row already completed BEFORE `x` was sent, it's a prior turn.
+    for (let j = rowIdx + 1; j < rows.length; j += 1) {
+      const later = rows[j]!;
+      if (later.type === "assistant" || later.type === "turn_end") {
+        const laterTs = later.ts ?? 0;
+        if (laterTs > 0 && laterTs < x.ts - 1_000) return false;
+        break;
+      }
+      if (later.type === "user") break;
+    }
+  }
+
+  return true;
+}
+
 /**
  * Matches messages sent from this phone with the conversation: each user
  * message in it stands for at most one sent message (same words, not much
  * earlier than the send), so its bubble gives way without a duplicate.
  */
-export function followSends(sends: PendingSend[], rows: readonly ConvRow[], agent: Pick<Agent, "status" | "queued">, now: number): Followed {
+export function followSends(
+  sends: PendingSend[],
+  rows: readonly ConvRow[],
+  agent: Pick<Agent, "status" | "queued"> & { harness?: string },
+  now: number,
+): Followed {
   const drop: string[] = [];
   const patches: Followed["patches"] = [];
   const echoes = new Map<string, PendingSend>();
@@ -262,8 +487,8 @@ export function followSends(sends: PendingSend[], rows: readonly ConvRow[], agen
   const claimed = new Set<number>();
   for (const x of sends) {
     const i = x.echo ? index.get(x.echo) : undefined;
-    // A row id met again with other words (a conversation read anew) is not this message's copy.
-    if (i !== undefined && sameMessage(rows[i]!.text ?? "", x.text, !!x.pictures?.length)) {
+    // Preserve already-matched echoes across both user bubbles and non-user slash command rows (CLI-P2-04).
+    if (i !== undefined && rowMatchesPendingEcho(x, rows[i]!)) {
       claimed.add(i);
       echoes.set(x.echo!, x);
       echoAt.set(x.id, i);
@@ -271,22 +496,25 @@ export function followSends(sends: PendingSend[], rows: readonly ConvRow[], agen
   }
   const users = rows.map((r, i) => ({ r, i })).filter(({ r }) => r.type === "user");
   // Confirmed sends claim first. Ambiguous sends can still have a transcript echo.
-  const open = sends.filter((x) => !x.echo && x.state !== "failed").sort((a, b) => Number(a.state === "uncertain") - Number(b.state === "uncertain") || a.ts - b.ts);
+  const open = sends
+    .filter((x) => !x.echo && x.state !== "failed")
+    .sort((a, b) => Number(a.state === "uncertain") - Number(b.state === "uncertain") || a.ts - b.ts);
   for (const x of open) {
-    const isSlash = x.text.trim().startsWith("/");
-    let hitIdx = users.findIndex(({ r, i }) => !claimed.has(i) && ((r.ts ?? 0) === 0 || (r.ts ?? 0) >= x.ts - ECHO_SLACK_MS) && sameMessage(r.text ?? "", x.text, !!x.pictures?.length));
+    const isSlash = isSlashText(x.text);
+    const baselineSet = x.baselineIds?.length ? new Set(x.baselineIds) : undefined;
+    const hitIdx = users.findIndex(
+      ({ r, i }) =>
+        !claimed.has(i) &&
+        canMatchCandidateRow(x, rows, i, baselineSet) &&
+        sameMessage(r.text ?? "", x.text, !!x.pictures?.length),
+    );
     let matchedRowIdx = hitIdx >= 0 ? users[hitIdx]!.i : -1;
     if (matchedRowIdx < 0 && isSlash) {
       matchedRowIdx = rows.findIndex(
         (r, i) =>
           !claimed.has(i) &&
-          ((r.ts ?? 0) === 0 || (r.ts ?? 0) >= x.ts - ECHO_SLACK_MS) &&
-          matchesOptimisticCommand(x.text, {
-            kind: r.type,
-            summary: r.summary,
-            text: r.text,
-            label: r.label,
-          }),
+          canMatchCandidateRow(x, rows, i, baselineSet) &&
+          rowMatchesSlashCommand(x.text, r),
       );
     }
     if (matchedRowIdx < 0) continue;
@@ -309,23 +537,44 @@ export function followSends(sends: PendingSend[], rows: readonly ConvRow[], agen
       shown.push({ ...x, state: "sent", sentAt: now });
       continue;
     }
+    const isSlash = isSlashText(x.text);
     const since = x.state === "sent" ? (x.sentAt ?? x.ts) : x.ts;
-    const ttlMs = x.state === "sent" && x.text.trim().startsWith("/") ? 8_000 : TTL[x.state];
+    const ttlMs =
+      x.state === "sent" && isSlash
+        ? SLASH_SENT_TTL_MS
+        : x.state === "uncertain" && isSlash
+          ? SLASH_UNCERTAIN_TTL_MS
+          : TTL[x.state];
     if (now - since > ttlMs) drop.push(x.id);
     else shown.push(x);
   }
 
   let awaiting = false;
-  const last = sends.reduce<PendingSend | undefined>((a, x) => (!a || x.ts > a.ts ? x : a), undefined);
+  // Ignore failed sends when evaluating awaiting state (CLI-P2-04).
+  const last = sends.reduce<PendingSend | undefined>(
+    (a, x) => (x.state !== "failed" && (!a || x.ts > a.ts) ? x : a),
+    undefined,
+  );
   if (last && !drop.includes(last.id) && agent.status !== "working" && (agent.status !== "blocked" || now - last.ts < 15_000) && now - last.ts < AWAIT_MS) {
     const at = echoAt.get(last.id);
     const state = at !== undefined ? "sent" : shown.find((x) => x.id === last.id)?.state;
     if (state === "sent") {
-      if (last.text.trim().startsWith("/") && at !== undefined) {
+      const parsedSlash = classifySlashAction(last.text, agent.harness, {
+        hasAttachments: Boolean(last.pictures?.length),
+      });
+      if (parsedSlash && (!parsedSlash.expectsAssistantReply || at !== undefined)) {
         awaiting = false;
       } else {
         // A reply is anything the agent wrote or did after the message (or, not matched yet, after it was sent).
-        awaiting = !rows.some((r, i) => r.type !== "user" && r.type !== "system" && r.type !== "model_switch" && (at !== undefined ? i > at : (r.ts ?? 0) >= last.ts));
+        awaiting = !rows.some(
+          (r, i) =>
+            r.type !== "user" &&
+            r.type !== "system" &&
+            r.type !== "model_switch" &&
+            r.type !== "compact_notice" &&
+            r.type !== "session_cleared" &&
+            (at !== undefined ? i > at : (r.ts ?? 0) >= last.ts),
+        );
       }
     }
   }
