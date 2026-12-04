@@ -1,6 +1,6 @@
-import { createFileFullLoader } from "../../../../packages/protocol/src/fileFullLoad.ts";
+import { createFileFullLoader } from "@herdr-pocket/protocol";
 export { FILE_FULL_LOAD_CHUNK_BYTES, isAbortError, type FileReadSlice, type FileFullLoadOptions,
-  type FileFullLoadProgress, type FileFullLoadResult } from "../../../../packages/protocol/src/fileFullLoad.ts";
+  type FileFullLoadProgress, type FileFullLoadResult } from "@herdr-pocket/protocol";
 
 export const FILE_FULL_LOAD_MAX_BYTES = 32 * 1024 * 1024;
 export const loadFileFull = createFileFullLoader(FILE_FULL_LOAD_MAX_BYTES);

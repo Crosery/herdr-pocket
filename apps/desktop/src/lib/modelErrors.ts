@@ -1,1 +1,1 @@
-export * from "../../../../packages/protocol/src/modelErrors.ts";
+export { modelErrorText, type ModelErrorText } from "@herdr-pocket/protocol";

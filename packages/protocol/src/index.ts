@@ -5747,3 +5747,7 @@ export {
 } from "./extensions.ts";
 
 export { clipCodePoints } from "./textPreview.ts";
+export * from "./fileFullLoad.ts";
+export * from "./modelErrors.ts";
+export * from "./terminalChat.ts";
+export * from "./slashPresentation.ts";
