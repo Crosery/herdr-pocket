@@ -67,6 +67,7 @@ import { registerMountedTabsCounter, reportSplitTransitionPerf } from "../lib/pe
 import { resizeSplitPair, type CssRect, type SplitNode, type UnitRect } from "./splitTree";
 import { native } from "../lib/native";
 import { openAgentFileTarget } from "../lib/openFileTarget";
+import { clearOptimisticAgent } from "../lib/optimisticAgents";
 import { portalStore } from "../lib/portalClient";
 import { pingRelay, refreshHostSpaces, rpcCall, subscribeStream } from "../lib/relay";
 import { agentSpace, agentTitle, allAgents, createStore, findAgent, liveStore, lookupAgentByKey, settingsStore, spacedTitle } from "../lib/store";
@@ -226,6 +227,7 @@ function clearAgentOverlays(agentKey: string): void {
 }
 
 function killLiveAgent(agent: Agent, devicesToRefresh: Set<string>): void {
+  clearOptimisticAgent(agent.key);
   removeAgentFromLiveStore(agent);
   clearAgentOverlays(agent.key);
   const localId = localHostIdStore.get();

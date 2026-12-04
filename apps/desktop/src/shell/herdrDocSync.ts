@@ -9,11 +9,13 @@ import { extractHostHerdrDoc } from "./herdrDoc";
 import { isInteractiveResizeActive, onInteractiveResizeSettled } from "./splitMotion";
 import {
   focusedLeafOfTab,
+  openAgentTab,
   reconcileHostHerdrDoc,
   refreshHostDocSpaceNames,
   shellStore,
   splitTabPane,
   tabLeaves,
+  type AgentPaneMode,
   type ShellState,
   type SplitDirection,
 } from "./shellStore";
@@ -66,8 +68,23 @@ interface StoredPendingSplit extends Omit<PendingSplitPlacement, "createdAt"> {
   createdAt: number;
 }
 
+export interface PendingTabPlacement {
+  terminalId: string;
+  agentKey: string;
+  docSpaceId?: string;
+  docSpaceName?: string;
+  docTabId?: string;
+  mode?: AgentPaneMode;
+  createdAt?: number;
+}
+
+interface StoredPendingTab extends Omit<PendingTabPlacement, "createdAt"> {
+  createdAt: number;
+}
+
 const PENDING_SPLIT_TTL_MS = 6_000;
 const pendingSplits = new Map<string, StoredPendingSplit>();
+const pendingTabs = new Map<string, StoredPendingTab>();
 
 /** Records a fallback split about to be created so an immediate CAS conflict/doc pull cannot revert it to a standalone tab. */
 export function registerPendingSplitPlacement(hostId: string, placement: PendingSplitPlacement): void {
@@ -79,6 +96,18 @@ export function registerPendingSplitPlacement(hostId: string, placement: Pending
 
 export function clearPendingSplitPlacements(): void {
   pendingSplits.clear();
+}
+
+/** Records a newly created standalone terminal/agent tab so an immediate in-flight doc pull or CAS conflict cannot yank it away. */
+export function registerPendingTabPlacement(hostId: string, placement: PendingTabPlacement): void {
+  pendingTabs.set(hostId, {
+    ...placement,
+    createdAt: placement.createdAt ?? Date.now(),
+  });
+}
+
+export function clearPendingTabPlacements(): void {
+  pendingTabs.clear();
 }
 
 export interface HerdrDocSyncController {
@@ -231,6 +260,45 @@ export function createHerdrDocSyncController(
       }
     }
 
+    let preservedPendingTab = false;
+    const pendingTab = pendingTabs.get(hostId);
+    if (pendingTab) {
+      if (Date.now() - pendingTab.createdAt > PENDING_SPLIT_TTL_MS) {
+        pendingTabs.delete(hostId);
+      } else {
+        const curTabs = shellStore.get().tabs;
+        const alreadyPresent = curTabs.some((t) =>
+          (pendingTab.docTabId && t.docHostId === hostId && t.docTabId === pendingTab.docTabId) ||
+          tabLeaves(t).some((l) => l.content.kind === "agent" && l.content.agentKey === pendingTab.agentKey),
+        );
+        if (alreadyPresent) {
+          pendingTabs.delete(hostId);
+        } else {
+          reconciling = true;
+          try {
+            openAgentTab(pendingTab.agentKey, pendingTab.mode ?? "term", {
+              followSpace: true,
+              lookupAgent: lookup,
+              spacesMap: transport.getSpaces(),
+              ...(pendingTab.docSpaceId
+                ? {
+                    docMeta: {
+                      docHostId: hostId,
+                      docSpaceId: pendingTab.docSpaceId,
+                      ...(pendingTab.docSpaceName !== undefined ? { docSpaceName: pendingTab.docSpaceName } : {}),
+                      ...(pendingTab.docTabId ? { docTabId: pendingTab.docTabId } : {}),
+                    },
+                  }
+                : {}),
+            });
+            preservedPendingTab = true;
+          } finally {
+            reconciling = false;
+          }
+        }
+      }
+    }
+
     slot.lastSyncedJson = json;
     const postDoc = extractHostHerdrDoc(
       hostId,
@@ -241,8 +309,8 @@ export function createHerdrDocSyncController(
     );
     const postJson = stableDocJson(postDoc);
     slot.lastLocalJson = postJson;
-    slot.dirty = preservedPendingSplit && postJson !== json;
-    return preservedPendingSplit;
+    slot.dirty = (preservedPendingSplit || preservedPendingTab) && postJson !== json;
+    return preservedPendingSplit || preservedPendingTab;
   };
 
   const flushHost = async (hostId: string): Promise<void> => {

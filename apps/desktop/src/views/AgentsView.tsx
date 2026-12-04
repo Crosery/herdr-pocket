@@ -746,6 +746,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const effortBtnRef = useRef<HTMLButtonElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
+  const chatColumnRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const initialPositionedRef = useRef(false);
   const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
@@ -2114,9 +2115,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       stickRef.current = true;
       setAtBottom(true);
       setUnreadCount(0);
-      return;
-    }
-    if (stickRef.current && !hasSelectionInside()) {
+    } else if (stickRef.current && !hasSelectionInside()) {
       el.scrollTop = hasAnyRows || agent.status === "working" || reconciled.awaitingReply || sending ? el.scrollHeight : 0;
       prevScrollTopRef.current = el.scrollTop;
     }
@@ -2185,6 +2184,33 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       runChatScroll();
     });
   }, [runChatScroll]);
+
+  useEffect(() => {
+    const colEl = chatColumnRef.current;
+    if (!colEl || typeof ResizeObserver === "undefined" || !chatVisited) return;
+    let rafId = 0;
+    const ro = new ResizeObserver(() => {
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        if (!visibleRef.current || activeMode !== "chat") return;
+        if (!stickRef.current || prependAnchorRef.current) return;
+        const el = chatScrollRef.current;
+        if (!el || el.clientHeight <= 0) return;
+        if (typeof window !== "undefined") {
+          const sel = window.getSelection();
+          if (sel && !sel.isCollapsed && (el.contains(sel.anchorNode) || el.contains(sel.focusNode))) return;
+        }
+        el.scrollTop = el.scrollHeight;
+        prevScrollTopRef.current = el.scrollTop;
+      });
+    });
+    ro.observe(colEl);
+    return () => {
+      ro.disconnect();
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [activeMode, chatVisited]);
 
   useEffect(() => {
     return () => {
@@ -3280,7 +3306,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             }
           }}
         >
-          <div className="t3-chat-column">
+          <div ref={chatColumnRef} className="t3-chat-column">
           {!activeSub && !isPlainShellChat && loadingOlder ? (
             <div className="chat-top-status" role="status" aria-live="polite">
               <span className="act-spin" aria-hidden />

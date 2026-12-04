@@ -70,6 +70,7 @@ import { localHostIdStore, refreshLocalHostIdFast } from "../lib/fonts";
 import { native } from "../lib/native";
 import { jumpToNextAttentionItem, startAttentionCenter } from "../lib/attentionCenter";
 import { refreshHostSpaces, rpcCall } from "../lib/relay";
+import { registerOptimisticAgent } from "../lib/optimisticAgents";
 import { checkForUpdate } from "../lib/updates";
 import { agentSpace, allAgents, liveStore, settingsStore, spacedTitle, updateSettings, agentTitle } from "../lib/store";
 import { terminalOwnsCtrlK } from "../lib/termKeys";
@@ -80,7 +81,14 @@ import { getTerminalThemeSpec, resolveTerminalAppearance } from "../lib/terminal
 import { GROUP_RANK, lastChange, listGroup } from "./agentInfo";
 import { buildPaletteAgentEntries, PALETTE_TAB_GROUP } from "./paletteAgents";
 import { computeWorkspaceTopology, getAgentPlacement } from "./sidebarTopology";
-import { flushHostNow, pullHostDocNow, registerPendingSplitPlacement, syncHostNow, useHerdrDocSync } from "./herdrDocSync";
+import {
+  flushHostNow,
+  pullHostDocNow,
+  registerPendingSplitPlacement,
+  registerPendingTabPlacement,
+  syncHostNow,
+  useHerdrDocSync,
+} from "./herdrDocSync";
 import { ModifierChordHud } from "./ModifierChordHud";
 import { Palette, type PaletteItem } from "./Palette";
 import { ShortcutHelpModal } from "./ShortcutHelpModal";
@@ -568,6 +576,17 @@ export function DesktopShell({
               setSelectedSpace(targetSpaceKey, lookup, liveStore.get().spaces);
             }
           }
+          const termId = localIdHint || key.slice(`${hostId}/hc:`.length);
+          if (termId) {
+            registerPendingTabPlacement(hostId, {
+              terminalId: termId,
+              agentKey: key,
+              ...(docMeta?.spaceId ? { docSpaceId: docMeta.spaceId } : {}),
+              ...(resolvedSpaceName !== undefined ? { docSpaceName: resolvedSpaceName } : {}),
+              ...(docMeta?.tabId ? { docTabId: docMeta.tabId } : {}),
+              mode: "term",
+            });
+          }
           openAgentTab(key, "term", {
             followSpace: true,
             ...(docMeta?.spaceId
@@ -590,23 +609,24 @@ export function DesktopShell({
         resolvedWhere: string | undefined,
         resolvedCwd: string | undefined,
       ) => {
+        const shellAgent: Agent = {
+          key,
+          deviceId: hostId,
+          source: "hc",
+          localId: terminalId,
+          harness: "zsh",
+          title: "终端",
+          where: resolvedWhere,
+          cwd: resolvedCwd,
+          status: "idle",
+          statusSince: Date.now(),
+          isShell: true,
+          updatedAt: Date.now(),
+        };
+        registerOptimisticAgent(shellAgent);
         liveStore.set((prev) => {
           const list = prev.agents[hostId] ?? [];
           if (list.some((a) => a.key === key)) return prev;
-          const shellAgent: Agent = {
-            key,
-            deviceId: hostId,
-            source: "hc",
-            localId: terminalId,
-            harness: "zsh",
-            title: "终端",
-            where: resolvedWhere,
-            cwd: resolvedCwd,
-            status: "idle",
-            statusSince: Date.now(),
-            isShell: true,
-            updatedAt: Date.now(),
-          };
           return { ...prev, agents: { ...prev.agents, [hostId]: [shellAgent, ...list] }, rev: prev.rev + 1 };
         });
       };
@@ -1538,27 +1558,26 @@ export function DesktopShell({
           const folderBase = (info.folder ?? "").replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() || "";
           const resolvedSpaceName = info.spaceName?.trim() || folderBase || "workspace";
           const localId = info.terminalId || info.agentKey.split("/").pop()?.replace(/^hc:/, "") || info.agentKey;
+          const optimisticCreatedAgent: Agent = {
+            key: info.agentKey,
+            deviceId: info.hostId,
+            source: "hc" as const,
+            localId,
+            harness: isShell ? "zsh" : info.launcher,
+            title: isShell ? "终端" : "新建 Agent",
+            where: resolvedSpaceName,
+            cwd: info.folder,
+            status: isShell ? ("idle" as const) : ("working" as const),
+            statusSince: Date.now(),
+            isShell,
+            updatedAt: Date.now(),
+          };
+          registerOptimisticAgent(optimisticCreatedAgent);
           liveStore.set((prev) => {
             const curAgents = prev.agents[info.hostId] ?? [];
             const nextAgents = curAgents.some((a) => a.key === info.agentKey)
               ? curAgents
-              : [
-                  {
-                    key: info.agentKey,
-                    deviceId: info.hostId,
-                    source: "hc" as const,
-                    localId,
-                    harness: isShell ? "zsh" : info.launcher,
-                    title: isShell ? "终端" : "新建 Agent",
-                    where: resolvedSpaceName,
-                    cwd: info.folder,
-                    status: isShell ? ("idle" as const) : ("working" as const),
-                    statusSince: Date.now(),
-                    isShell,
-                    updatedAt: Date.now(),
-                  },
-                  ...curAgents,
-                ];
+              : [optimisticCreatedAgent, ...curAgents];
             const curSpaces = prev.spaces[info.hostId] ?? [];
             const hasSpace = curSpaces.some(
               (sp) => (info.spaceId && sp.id === info.spaceId) || sp.name === resolvedSpaceName,
@@ -1590,6 +1609,16 @@ export function DesktopShell({
           const lookupNow = (k: string) => liveStore.get().agents[info.hostId]?.find((a) => a.key === k);
           if (shellStore.get().selectedSpace !== targetSpaceKey) {
             setSelectedSpace(targetSpaceKey, lookupNow, liveStore.get().spaces);
+          }
+          if (localId) {
+            registerPendingTabPlacement(info.hostId, {
+              terminalId: localId,
+              agentKey: info.agentKey,
+              ...(info.spaceId ? { docSpaceId: info.spaceId } : {}),
+              docSpaceName: resolvedSpaceName,
+              ...(info.tabId ? { docTabId: info.tabId } : {}),
+              mode: "term",
+            });
           }
           openAgentTab(info.agentKey, "term", {
             followSpace: true,

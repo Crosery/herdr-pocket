@@ -32,6 +32,7 @@ import {
 } from "./direct";
 import { createIdentityProof } from "./h5Identity";
 import { localHostIdStore, refreshLocalHostIdFast } from "./fonts";
+import { mergeOptimisticAgents } from "./optimisticAgents";
 import { liveStore, mergeTutorialStatus, normalizeTutorialStatus, settingsStore, updateSettings } from "./store";
 import { appVersion, clearSession, defaultDeviceName, detectPlatform, getLocalPairCode, isAgentAlertRecentlyNotified, markAgentAlertNotified, saveSession, type LocalPairError } from "./bridge";
 import { notifyWithSelectedSound, relayNoticeSoundCategory } from "./alertSound";
@@ -886,14 +887,18 @@ class SocketClient {
         for (const a of f.agents) (grouped[a.deviceId] ??= []).push(a);
         const agents: Record<string, Agent[]> = {};
         this.spaceTopoSig.clear();
-        for (const [hostId, list] of Object.entries(grouped)) {
-          const reconciled = reconcileAgentList(prev.agents[hostId], list);
-          agents[hostId] = reconciled;
-          this.spaceTopoSig.set(hostId, agentSpaceTopologySig(reconciled));
-        }
+        const snapshotHostIds = new Set<string>(Object.keys(grouped));
         for (const d of f.devices) {
-          if (d.kind === "host" && !this.spaceTopoSig.has(d.id)) {
-            this.spaceTopoSig.set(d.id, agentSpaceTopologySig(agents[d.id] ?? []));
+          if (d.kind === "host") snapshotHostIds.add(d.id);
+        }
+        for (const hostId of snapshotHostIds) {
+          const list = mergeOptimisticAgents(hostId, grouped[hostId] ?? []);
+          if (list.length > 0 || Object.hasOwn(grouped, hostId)) {
+            const reconciled = reconcileAgentList(prev.agents[hostId], list);
+            agents[hostId] = reconciled;
+            this.spaceTopoSig.set(hostId, agentSpaceTopologySig(reconciled));
+          } else {
+            this.spaceTopoSig.set(hostId, agentSpaceTopologySig([]));
           }
         }
         liveStore.set({ hasSnapshot: true, devices, agents, rev: prev.rev + 1 });
@@ -1250,7 +1255,7 @@ class SocketClient {
   private applyHostAgents(deviceId: string, agents: Agent[]): void {
     const prev = liveStore.get();
     const prevList = prev.agents[deviceId];
-    const nextList = reconcileAgentList(prevList, agents);
+    const nextList = reconcileAgentList(prevList, mergeOptimisticAgents(deviceId, agents));
     if (nextList !== prevList) {
       liveStore.set({
         ...prev,

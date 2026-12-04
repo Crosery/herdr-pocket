@@ -1787,10 +1787,14 @@ export function TerminalSurface({
     detachWebglRef.current = detachWebgl;
     markWebglInactiveRef.current = markWebglInactive;
     touchWarmWebglRef.current = touchWarmWebgl;
-    mountWebglRaf = requestAnimationFrame(() => {
-      mountWebglRaf = 0;
-      if (alive) attachWebgl();
-    });
+    if (activeRef.current) {
+      attachWebgl();
+    } else {
+      mountWebglRaf = requestAnimationFrame(() => {
+        mountWebglRaf = 0;
+        if (alive) attachWebgl();
+      });
+    }
 
     // Only clear and rebuild the shared texture atlas when new FontFace bytes were actually registered or CSS font signature changed.
     const fontEpochBefore = getLoadedFontFaceEpoch();
@@ -3811,7 +3815,7 @@ export function TerminalSurface({
           }
           if (buffered.length === 0 && !initialReadyDone) {
             window.clearTimeout(hostReadyFallback);
-            hostReadyFallback = window.setTimeout(() => markHostReady("local"), 16);
+            hostReadyFallback = window.setTimeout(() => markHostReady("local"), 80);
           }
           if (alive) {
             void localTermFocus(connId, activeRef.current && focusedRef.current);
@@ -4649,7 +4653,7 @@ export function TerminalSurface({
       onDragLeave={onDragLeave}
       onDrop={onDrop}
     >
-      <div ref={hostRef} className="tp-term-host" />
+      <div ref={hostRef} className="tp-term-host" data-ready="false" />
       <div ref={underlayRef} className="tp-term-underlay" aria-hidden />
       <div ref={overlayRef} className="tp-term-overlay" aria-hidden />
       {resizeHud ? (
