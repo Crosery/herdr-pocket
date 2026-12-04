@@ -1666,7 +1666,7 @@ export class Host {
             ...(typeof p.showCursor === "boolean" ? { showCursor: p.showCursor } : {}),
             ...(p.binaryFrames === true && replyBinary ? { binaryFrames: true } : {}),
           },
-          (ev) => this.sendStream(f.id, ev),
+          (ev) => { if (this.streamMeta.get(f.id) === meta) this.sendStream(f.id, ev); },
         );
         partialStop = stop;
         this.streamStops.set(f.id, stop);
@@ -1714,7 +1714,9 @@ export class Host {
             }
             this.closeStreamWithError(f.id, { code: "not_found", message: error.message || "终端流已关闭" });
           };
-          const onPollError = (error: Error) => this.sendStream(f.id, { kind: "stale", message: error.message, at: Date.now() });
+          const onPollError = (error: Error) => {
+            if (this.streamMeta.get(f.id) === meta) this.sendStream(f.id, { kind: "stale", message: error.message, at: Date.now() });
+          };
           const hcBacked = a.source === "hc" || (a.source === "herdr" && this.hc.terminals.has(a.localId));
           if (p.raw === true && hcBacked) {
             openedRaw = true;
@@ -1728,6 +1730,7 @@ export class Host {
               a.localId,
               { cols, rows, history, display },
               (chunk, curCols, curRows) => {
+                if (this.streamMeta.get(f.id) !== meta) return;
                 const ev: TerminalDataEvent = {
                   kind: "terminal_data",
                   seq: ++seq,
@@ -1741,7 +1744,8 @@ export class Host {
               onHcError,
             );
           } else {
-            const paint = this.terminalPainter(f.id, p.rows === true);
+            const render = this.terminalPainter(f.id, p.rows === true);
+            const paint = (screen: ScreenLines) => { if (this.streamMeta.get(f.id) === meta) render(screen); };
             if (a.source === "hc") {
               const history = Math.min(Math.max(Number(p.history ?? 120) || 120, 0), 600);
               stop = await this.hc.watch(a.localId, history, paint, onHcError, { text: p.rows !== true });
@@ -1909,6 +1913,7 @@ export class Host {
           lastPageTailTs = r.events.length ? (r.events[r.events.length - 1]!.ts ?? 0) : 0;
           initialLoaded = true;
         } catch (e) {
+          if (stopped || activeSessionKey !== curKey) return;
           if (!failing) this.sendStream(f.id, { kind: "stale", message: (e as Error).message, at: Date.now() });
           failing = true;
         } finally {
