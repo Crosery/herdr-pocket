@@ -5119,24 +5119,21 @@ function parseConvPosSlow(pos?: string | number | bigint): number | bigint | nul
   return null;
 }
 
-function parseConvPosFast(pos?: string | number | bigint): number | bigint | null {
-  if (typeof pos === "string") {
-    const len = pos.length;
-    if (len > 0 && len <= 15) {
-      const c0 = pos.charCodeAt(0);
-      if (c0 >= 49 && c0 <= 57) {
-        let n = c0 - 48;
-        for (let i = 1; i < len; i += 1) {
-          const d = pos.charCodeAt(i) - 48;
-          if (d < 0 || d > 9) break;
-          n = n * 10 + d;
-        }
-        return n;
-      }
-      if (c0 === 48 && len === 1) return 0;
+function parseConvPosFastInt(pos: unknown): number {
+  if (typeof pos !== "string") return -1;
+  const len = pos.length;
+  if (len === 0 || len > 15) return -1;
+  const c0 = pos.charCodeAt(0);
+  if (c0 >= 49 && c0 <= 57) {
+    let n = c0 - 48;
+    for (let i = 1; i < len; i += 1) {
+      const d = pos.charCodeAt(i) - 48;
+      if (d < 0 || d > 9) break;
+      n = n * 10 + d;
     }
+    return n;
   }
-  return parseConvPosSlow(pos);
+  return c0 === 48 && len === 1 ? 0 : -1;
 }
 
 /**
@@ -5229,34 +5226,12 @@ function compareConvSamePos(a: ConvEvent, b: ConvEvent): number {
   return aId < bId ? -1 : aId > bId ? 1 : 0;
 }
 
-/**
- * Total, deterministic strict weak ordering over `ConvEvent` across live SSE frames and paged RPC fetches.
- * Bucket 0: events with numeric byte-offset `pos`, ordered by `pos`, logical phase rank (`kind`),
- * parsed ID stem & numeric sub-index (`#0 < #1 < #10`, `:c0 < :c2 < :c10`), and raw `id`.
- * Bucket 1: events without numeric `pos`, ordered by finite numeric `ts` and raw `id`.
- */
-export function compareConvEvents(a: ConvEvent, b: ConvEvent): number {
-  if (a === b) return 0;
-  const rawA = a.pos;
-  const rawB = b.pos;
-  if (rawA === rawB) {
-    if (typeof rawA === "string" && rawA.length > 0) {
-      const c0 = rawA.charCodeAt(0);
-      if (c0 >= 48 && c0 <= 57) return compareConvSamePos(a, b);
-    }
-    if (parseConvPosFast(rawA) !== null) return compareConvSamePos(a, b);
-    const aTs = Number.isFinite(a.ts) ? a.ts : 0;
-    const bTs = Number.isFinite(b.ts) ? b.ts : 0;
-    if (aTs !== bTs) return aTs - bTs;
-    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-  }
-
-  const ap = parseConvPosFast(rawA);
-  const bp = parseConvPosFast(rawB);
-  if (typeof ap === "number" && typeof bp === "number") {
-    if (ap !== bp) return ap - bp;
-    return compareConvSamePos(a, b);
-  }
+function compareConvEventsSlow(
+  a: ConvEvent,
+  b: ConvEvent,
+  ap: number | bigint | null,
+  bp: number | bigint | null,
+): number {
   if (ap === null || bp === null) {
     if (ap !== null) return -1;
     if (bp !== null) return 1;
@@ -5269,6 +5244,36 @@ export function compareConvEvents(a: ConvEvent, b: ConvEvent): number {
   const bb = typeof bp === "bigint" ? bp : BigInt(bp);
   if (ab !== bb) return ab < bb ? -1 : 1;
   return compareConvSamePos(a, b);
+}
+
+/**
+ * Total, deterministic strict weak ordering over `ConvEvent` across live SSE frames and paged RPC fetches.
+ * Bucket 0: events with numeric byte-offset `pos`, ordered by `pos`, logical phase rank (`kind`),
+ * parsed ID stem & numeric sub-index (`#0 < #1 < #10`, `:c0 < :c2 < :c10`), and raw `id`.
+ * Bucket 1: events without numeric `pos`, ordered by finite numeric `ts` and raw `id`.
+ */
+export function compareConvEvents(a: ConvEvent, b: ConvEvent): number {
+  if (a === b) return 0;
+  const rawA = a.pos;
+  const rawB = b.pos;
+  if (rawA === rawB) {
+    if (typeof rawA === "string" && rawA.length > 0 && rawA.charCodeAt(0) >= 48 && rawA.charCodeAt(0) <= 57) {
+      return compareConvSamePos(a, b);
+    }
+    const p = parseConvPosSlow(rawA);
+    return p !== null ? compareConvSamePos(a, b) : compareConvEventsSlow(a, b, null, null);
+  }
+  const ap = parseConvPosFastInt(rawA);
+  const bp = parseConvPosFastInt(rawB);
+  if (ap >= 0 && bp >= 0) {
+    return ap !== bp ? ap - bp : compareConvSamePos(a, b);
+  }
+  return compareConvEventsSlow(
+    a,
+    b,
+    ap >= 0 ? ap : parseConvPosSlow(rawA),
+    bp >= 0 ? bp : parseConvPosSlow(rawB),
+  );
 }
 
 export interface ParsedModelSwitch {
@@ -5575,21 +5580,24 @@ function parseStdoutModelSwitch(stdoutBody: string): { model?: string; thinking?
  * command blocks, or host-emitted `model_switch` system events. Returns `null` for ordinary prose.
  */
 export function parseModelSwitchText(rawText: string, subtype?: string): ParsedModelSwitch | null {
-  if (typeof rawText !== "string" || !rawText) return null;
-  const hasEsc = rawText.includes("\x1b");
-  if (!hasEsc && !subtype) {
-    let i = 0;
-    const len = rawText.length;
-    while (i < len && rawText.charCodeAt(i) <= 32) i += 1;
-    if (i >= len) return null;
-    const first = rawText.charCodeAt(i);
-    if (first <= 127 && first !== 47 /* '/' */ && !rawText.includes("<")) return null;
+  if (typeof rawText !== "string") return null;
+  const len = rawText.length;
+  if (len === 0) return null;
+  if (!subtype) {
+    const c0 = rawText.charCodeAt(0);
+    if (c0 > 32 && c0 <= 127 && c0 !== 47 /* '/' */ && c0 !== 60 /* '<' */) {
+      if (rawText.indexOf("<") < 0 && rawText.indexOf("\x1b") < 0) return null;
+    }
   }
+  return parseModelSwitchTextSlow(rawText, subtype);
+}
 
+function parseModelSwitchTextSlow(rawText: string, subtype?: string): ParsedModelSwitch | null {
+  const hasEsc = rawText.indexOf("\x1b") >= 0;
   const clean = (hasEsc ? rawText.replace(ANSI_ESCAPE_RE, "") : rawText).trim();
   if (!clean) return null;
 
-  const hasAngle = clean.includes("<");
+  const hasAngle = clean.indexOf("<") >= 0;
   if (!subtype && clean.charCodeAt(0) !== 47 /* '/' */ && !hasAngle) return null;
 
   if (hasAngle) {
