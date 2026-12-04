@@ -98,7 +98,6 @@ export class DirectLink {
   private pingTimer: ReturnType<typeof setInterval>;
   private initPingTimer: ReturnType<typeof setTimeout> | null = null;
   private pongTimer: ReturnType<typeof setTimeout> | null = null;
-  private lastRxAt = Date.now();
   private lastBidirectionalRxAt = Date.now();
   private lastPingSentAt = 0;
   private rttMs: number | null = null;
@@ -235,7 +234,6 @@ export class DirectLink {
 
   private onFrame(f: Frame) {
     const now = Date.now();
-    this.lastRxAt = now;
     if (f.type === "rpc_result" && f.id) {
       this.lastBidirectionalRxAt = now;
       this.missedPongs = 0;

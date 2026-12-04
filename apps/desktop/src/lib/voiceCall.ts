@@ -397,7 +397,6 @@ class WebVoiceSession {
   private sourceRunMap = new Map<AudioBufferSourceNode, string>();
   private lastSpeakerEndedAt: number | null = null;
   private latestMicLevel = 0;
-  private latestOutLevel = 0;
   private speaking = false;
   private lastAnsweredTurn = -1;
   private currentUserTurn: number | undefined;
@@ -450,7 +449,6 @@ class WebVoiceSession {
     this.interruptions = 0;
     this.startedAtMs = null;
     this.latestMicLevel = 0;
-    this.latestOutLevel = 0;
     this.lastSpeakerEndedAt = null;
     this.echoGate.reset();
 
@@ -743,7 +741,6 @@ class WebVoiceSession {
       const nextMic = st.muted ? 0 : Math.max(0, Math.min(1, this.latestMicLevel));
       const outRms = this.sampleOutRms();
       const nextOut = this.playingSources.size > 0 ? Math.max(0, Math.min(1, outRms * 4.0)) : 0;
-      this.latestOutLevel = nextOut;
       if (
         shouldPublishMeterUpdate(
           { micLevel: st.micLevel, outLevel: st.outLevel },
@@ -985,7 +982,6 @@ class WebVoiceSession {
         }
         if (res.allIdle && this.playingSources.size === 0) {
           this.speaking = false;
-          this.latestOutLevel = 0;
           voiceCallStore.set({ assistant: "idle", outLevel: 0 });
         }
         break;
@@ -1022,7 +1018,6 @@ class WebVoiceSession {
         this.echoGate.reset();
         if (stopRes.allIdle && this.playingSources.size === 0) {
           this.speaking = false;
-          this.latestOutLevel = 0;
           this.lastSpeakerEndedAt = Date.now();
           voiceCallStore.set({ assistant: "idle", outLevel: 0 });
         }
@@ -1140,7 +1135,6 @@ class WebVoiceSession {
       }
       if (this.playingSources.size === 0) {
         this.lastSpeakerEndedAt = Date.now();
-        this.latestOutLevel = 0;
         if (!this.ended && (res.runCompleted || (res.allIdle && this.playout.isFinished(ref.runId)))) {
           this.speaking = false;
           voiceCallStore.set({ assistant: "idle", outLevel: 0 });
@@ -1253,7 +1247,6 @@ class WebVoiceSession {
     this.stream = null;
     this.ctx = null;
     this.latestMicLevel = 0;
-    this.latestOutLevel = 0;
 
     if (!this.mock) {
       const durationMs = this.startedAtMs !== null ? Math.max(0, Date.now() - this.startedAtMs) : 0;

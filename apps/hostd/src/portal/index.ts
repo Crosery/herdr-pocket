@@ -63,7 +63,6 @@ const PROCESS_TREE_MAX_HOPS = 14;
 const XSERVER_APP_RE = /\b(?:vcxsrv|x410|xming|xwin|mobaxterm|msrdc|wslg)\b/i;
 const BROWSER_WINDOW_HINTS = ["ego lite", "google chrome", "safari", "tabbit", "arc", "microsoft edge", "brave browser", "firefox", "chromium"];
 const TERMINAL_APP_NAMES = new Set(["herdr", "herdr pocket", "ghostty", "iterm2", "terminal", "终端", "wezterm", "alacritty", "kitty", "warp", "windowsterminal", "conhost", "cmd", "powershell", "pwsh"]);
-const INLINE_FILE_EXT_RE = /\.(?:html?|png|jpe?g|webp|gif|svg|bmp|ico|avif|pdf|mp4|webm|mov|mp3|wav|m4a|ogg|aac|flac|csv|tsv|json|jsonl|docx?|xlsx?|pptx?|odt|ods|rtf|md|txt|ts|tsx|js|jsx|py|rs|go|css|yml|yaml|toml|sh|log)$/i;
 const APP_ALIASES: Record<string, string[]> = {
   "ego lite": ["ego lite", "ego"],
   chrome: ["google chrome", "chrome", "chromium"],

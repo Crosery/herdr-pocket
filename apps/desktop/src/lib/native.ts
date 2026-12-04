@@ -508,7 +508,6 @@ function stopDemoDownloadTimer(): void {
 
 
 const noop = async () => {};
-const unsubscribeNoop = () => () => {};
 
 /** Tauri event subscription that is safe to call anywhere; returns an unsubscribe. */
 export function onNativeEvent<T>(name: string, cb: (payload: T) => void): () => void {
