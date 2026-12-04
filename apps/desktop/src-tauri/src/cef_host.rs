@@ -3489,29 +3489,7 @@ pub async fn cef_cookies_import(
     import_cdp_payloads_to_cef(plain_cookies, result, space_id.as_deref()).await
 }
 
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
+use crate::local_term::base64_encode as encode_base64;
 
 #[cfg(test)]
 mod tests {
@@ -3857,3 +3835,7 @@ mod tests {
         assert!(backoff.check_cooldown(t0).is_ok());
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/cef_versions.rs"]
+mod version_properties;
