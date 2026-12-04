@@ -97,3 +97,45 @@ Each row names an existing `tests/bugs/<name>-bugs.{md,test.ts}` pair. The right
 | subagent-working-status-parity | Offline/blocked precedence over a positive child count. |
 | terminal-percent-badge-chat-net | Snapshot vs live tab focus; cache invalidation/refresh ordering. |
 | upgrade-coupling | Generated shared-source / desktop-asset paths map to their intended release channels. |
+
+## Round 2: matched measurements and additional invariants
+
+### Hot paths
+
+The two tables use different baselines. Times are median milliseconds per operation on the same arm64 Mac with Node v26.7.0; inputs are fixed, timings are not. Kitty uses two warm-ups and seven measured batches. The original column is the pre-optimization result above; the middle column was remeasured on `0e53528`. Comparing against both matters at this time scale.
+
+| Kitty APC placements per chunk | Original `c42c262` | Round 1 remeasured | Round 2 | Original / R2 | R1 rerun / R2 |
+|---|---:|---:|---:|---:|---:|
+| 1 | 0.000112 | 0.000133 | 0.000061 | 1.84× | 2.18× |
+| 256 | 0.041255 | 0.017156 | 0.010336 | 3.99× | 1.66× |
+| 4,096 | 5.324188 | 0.331771 | 0.180917 | 29.43× | 1.83× |
+
+For the new fixtures, four warm-ups precede seven measured batches. `live-paths.mjs` calls the actual store, broadcaster, VT and desktop folder, with an in-memory database and fixed text. The only-publisher case measures the cost *before any network send*, not fan-out throughput; the fold is 2,000 calls followed by their 2,000 results, not an average conversation.
+
+| Operation | Round 1 `0e53528` | Round 2 | R1 / R2 |
+|---|---:|---:|---:|
+| SQLite lookup of one device by ID | 0.006557 | 0.001424 | 4.60× |
+| Broadcast 500-agent snapshot, publisher is the only connection | 0.020314 | 0.000057 | 356.39× |
+| VT paint, 2,000 history lines and one updated visible row | 2.354302 | 0.019573 | 120.28× |
+| Desktop full fold, 4,000 parallel-tool events | 23.777458 | 0.806979 | 29.46× |
+| Tauri JPEG data URI, 256 KiB payload | 0.116439 | 0.115812 | 1.005× |
+
+The Rust change eliminates one full-size temporary string, not the cost of Base64 encoding or JPEG capture. Its wall-time difference is too small to distinguish from noise. None of the tables measures end-to-end application speed, real phones or an arbitrary mix of inputs.
+
+**Reproduction.** Run `node scripts/bench/kitty.mjs` and `node --import ./apps/desktop/test/_loader.mjs scripts/bench/live-paths.mjs` serially on both checkouts (copy the latter script to the same relative path on `0e53528`). For the Rust row use `cargo --config 'profile.dev.package.herdr-pocket-desktop.opt-level=3' run --example bench_preview_uri` in `apps/desktop/src-tauri`. On `0e53528`, copy the same example, import `base64_encode` instead of `prefixed_base64`, and time the original expression `format!("data:image/jpeg;base64,{}", base64_encode(black_box(&bytes)))`. The fixture length, assertions, compiler profile and batch counts stay unchanged.
+
+### What the new models establish
+
+| Counterexample (observed before the fix) | Resolution and permanent regression |
+|---|---|
+| `tool_call(a), assistant, tool_result(a)`: remove the result. The cached prefix still displays it; a fresh fold does not. | A prefix touched by a suffix call ID is not published as reusable. `fold-stream-oracle.test.ts` checks the rewind and compares each edit in 640 seeded, 32-step histories to a fresh fold across three display modes. |
+| Replay the same split placement in the same tab. Normalization gave the extra leaf a fresh ID instead of making the replay a no-op. | Ignore explicit placement IDs already in the **target tree**. `shell-layout-machine.test.ts` checks replay and 64 × 80 transitions against a file-inventory model, including focus/zoom validity, split weight sums and two hosts' documents. |
+| Stop a portal subscription, reopen the same display ID, deliver a callback retained by the former capture. The new view displayed the old frame. | A producer must still own the slot before emitting. `subscription-generation-machine.test.ts` checks 600 operations with retained callbacks, congestion and fresh first frames. The terminal paint/data/error paths use the same ownership check. |
+| During optimization: checking split IDs in *all* tabs suppressed host B's valid `p2` after host A used `p2`; constructing a blank row with `Array(cols)` threw on a fractional width previously accepted. | Dedicated tests preserve host-local block IDs across independent documents and the original row-length coercion. These were caught before shipping; they are not counted as bugs in the baseline. |
+
+* **Delimiter scans.** At offset `i`, each cursor either holds the first occurrence of its delimiter at or after `i`, holds the end-of-chunk sentinel, or is stale (`< i`) and is refreshed. The minimum start in VT state, or minimum terminator in APC state, is therefore exactly the first legal match. For each of the five delimiter strings the scan ranges advance monotonically within a chunk. The bounded standalone fast path accepts only when the *first* terminator ends the entire chunk; otherwise the normal state machine handles it. `kitty-cursor-oracle.test.ts` interleaves false-state delimiters, both introducers and all three terminators in 400 generated inputs; the earlier partition tests cover split deliveries.
+* **VT cache.** For rows mutated by `Screen`, a cached ANSI string is either absent or equals `rowToAnsi` of its current cells. A write, combining mark, character insert/delete or erase invalidates the row before editing. Moving an existing row changes its position, not its cells; new/sliced rows have no cached paint. Thus rendering the requested rows in order returns the same strings; it still allocates the result array. The differential test compares 180 histories of 32 operations with and without intermediate renders. This argument assumes callers do not mutate the screen's cell arrays externally.
+* **Fold and layout.** A completed assistant barrier closes the open tools. In a fixed mode with immutable event objects, prefix reuse requires the same prefix references and no suffix call/result that names a prefix call ID. The additional test at cache creation excludes the converse error: mutations that happened **before** this cache was published. The full and incremental folds share formatting code; differential agreement tests reuse, not the correctness of every presentation rule. Pane lookup and replay are tree-scoped: a second insertion with the same explicit ID in that tree is a no-op. Independent Herdr documents need not have globally unique block IDs. The shell model checks membership after open/close, split/unsplit, merge/detach, swap, zoom/focus, resize and reconcile; it is not a proof about all possible remote documents.
+* **Stream ownership and pressure.** Each host subscription allocates a fresh metadata object. After stop or replacement the old callback's object cannot equal the live slot, even when the string ID is reused. This prevents delayed sends; it does not promise transport delivery. The portal model allows a new subscription's first frame under pressure and drops later frames above the threshold. A separate 900-step relay model uses production dispatch and SQLite with synchronous fixture transports: two connections reuse one local stream ID, unsubscribe/disconnect, drop/recover sends and rotate device tokens. It checks recipient, translated ID and that rotating one token does not affect the other device. The store caches a prepared statement, never its results. Skipping serialization only when there are no eligible recipients cannot suppress a send; ordinary multi-recipient broadcast still serializes once.
+
+**Code removed.** Both clients now use one offline theme table, retaining their old export names and per-client validation. The theme data is not imported by the root protocol entry point. Shared slash search/ranking/catalog merge and public file, terminal, error and preview helpers replace duplicate implementations; platform-specific presentation, loaders and read limits remain separate. This reduces maintained source, not the number of themes shipped. `App.tsx`'s unmounted `activeContent` block is deliberately retained: an existing protected UI regression checks the JSX itself.
