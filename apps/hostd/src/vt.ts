@@ -5,6 +5,9 @@
  * Everything else (modes, OSC, DCS, mouse, kitty keys) is parsed and ignored.
  */
 
+// Row identity survives scrolling. A cached paint dies with its row; cell writes invalidate it.
+type Row = Cell[] & { ansi?: string };
+
 interface Cell {
   ch: string;
   /** SGR parameters active for this cell, "" = default. */
@@ -193,6 +196,7 @@ export class Screen {
       // Combining mark: attach to the previous cell.
       const px = this.x > 0 ? this.x - 1 : 0;
       const cell = this.grid[this.y]![px]!;
+      (this.grid[this.y]! as Row).ansi = undefined;
       this.grid[this.y]![px] = { ...cell, ch: cell.ch + ch };
       return;
     }
@@ -201,7 +205,8 @@ export class Screen {
       this.lineFeed();
       this.wrapNext = false;
     }
-    const row = this.grid[this.y]!;
+    const row: Row = this.grid[this.y]!;
+    row.ansi = undefined;
     row[this.x] = { ch, sgr: this.sgr };
     if (w === 2 && this.x + 1 < this.cols) row[this.x + 1] = { ch: "", sgr: this.sgr };
     this.x += w;
@@ -388,13 +393,15 @@ export class Screen {
         this.wrapNext = false;
         break;
       case "X": {
-        const row = this.grid[this.y]!;
+        const row: Row = this.grid[this.y]!;
+        row.ansi = undefined;
         for (let x = this.x; x < Math.min(this.cols, this.x + n(0)); x++) row[x] = this.blankStyled();
         this.wrapNext = false;
         break;
       }
       case "P": {
-        const row = this.grid[this.y]!;
+        const row: Row = this.grid[this.y]!;
+        row.ansi = undefined;
         const count = Math.min(n(0), Math.max(0, this.cols - this.x));
         if (count > 0) {
           row.splice(this.x, count);
@@ -404,7 +411,8 @@ export class Screen {
         break;
       }
       case "@": {
-        const row = this.grid[this.y]!;
+        const row: Row = this.grid[this.y]!;
+        row.ansi = undefined;
         const count = Math.min(n(0), Math.max(0, this.cols - this.x));
         if (count > 0) {
           const blank = this.blankStyled();
@@ -481,7 +489,8 @@ export class Screen {
   }
 
   private eraseLine(mode: number): void {
-    const row = this.grid[this.y]!;
+    const row: Row = this.grid[this.y]!;
+    row.ansi = undefined;
     const [a, b] = mode === 1 ? [0, this.x + 1] : mode === 2 ? [0, this.cols] : [this.x, this.cols];
     for (let x = a; x < b; x++) row[x] = this.blankStyled();
   }
@@ -492,7 +501,9 @@ export class Screen {
       return;
     }
     const fill = (y: number, a: number, b: number) => {
-      for (let x = a; x < b; x++) this.grid[y]![x] = this.blankStyled();
+      const row: Row = this.grid[y]!;
+      row.ansi = undefined;
+      for (let x = a; x < b; x++) row[x] = this.blankStyled();
     };
     if (mode === 0) {
       fill(this.y, this.x, this.cols);
@@ -611,7 +622,7 @@ export class Screen {
   ansiLines(historyLines = 0): string[] {
     const rows = [...this.scrollback.slice(Math.max(0, this.scrollback.length - historyLines)), ...this.grid];
     while (rows.length && isBlank(rows[rows.length - 1]!)) rows.pop();
-    return rows.map(rowToAnsi);
+    return rows.map((row: Row) => row.ansi ??= rowToAnsi(row));
   }
 
   toText(historyLines = 0): string {

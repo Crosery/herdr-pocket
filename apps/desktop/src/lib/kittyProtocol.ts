@@ -22,6 +22,19 @@ export class KittyApcSplitter {
 
   push(chunk: string): VtOrKittySegment[] {
     if (!chunk) return [];
+    // Short standalone APCs (placements/queries) need no stream buffers or cursor setup.
+    // For longer bodies the native substring searches below are cheaper.
+    if (!this.inApc && !this.pendingPrefix && chunk.length <= 64 && chunk.startsWith("\x1b_G")) {
+      let j = 3;
+      while (j < chunk.length) {
+        const c = chunk.charCodeAt(j);
+        if (c === 7 || c === 156 || (c === 27 && chunk.charCodeAt(j + 1) === 92)) {
+          if (j + (c === 27 ? 2 : 1) === chunk.length) return [{ kind: "kitty", raw: chunk.slice(3, j) }];
+          break;
+        }
+        j++;
+      }
+    }
     const out: VtOrKittySegment[] = [];
     const pushVt = (s: string) => {
       if (!s) return;
@@ -59,10 +72,15 @@ export class KittyApcSplitter {
       }
     }
 
-    while (i < chunk.length) {
+    // Cache each delimiter independently. A miss stays at `length` until this chunk ends.
+    const n = chunk.length;
+    let nextStart = -1, nextC1Start = -1, nextBel = -1, nextC1St = -1, nextEscSt = -1;
+    while (i < n) {
       if (!this.inApc) {
-        const escIdx = findNextApcStart(chunk, i);
-        if (escIdx < 0) {
+        if (nextStart < i) { nextStart = chunk.indexOf("\x1b_G", i); if (nextStart < 0) nextStart = n; }
+        if (nextC1Start < i) { nextC1Start = chunk.indexOf("\x9fG", i); if (nextC1Start < 0) nextC1Start = n; }
+        const escIdx = Math.min(nextStart, nextC1Start);
+        if (escIdx === n) {
           const tailHold = trailingEscPrefix(chunk, i);
           if (tailHold >= i) {
             if (tailHold > i) pushVt(chunk.slice(i, tailHold));
@@ -81,9 +99,6 @@ export class KittyApcSplitter {
           i = escIdx + 3;
         }
         this.inApc = true;
-        this.apcParts = [];
-        this.apcLen = 0;
-        this.apcTrailingEsc = false;
         continue;
       }
 
@@ -103,18 +118,23 @@ export class KittyApcSplitter {
         this.apcLen += 1;
       }
 
-      const end = findApcEnd(chunk, i);
-      if (end) {
-        if (end.contentEnd > i) {
-          this.apcParts.push(chunk.slice(i, end.contentEnd));
+      if (nextBel < i) { nextBel = chunk.indexOf("\x07", i); if (nextBel < 0) nextBel = n; }
+      if (nextC1St < i) { nextC1St = chunk.indexOf("\x9c", i); if (nextC1St < 0) nextC1St = n; }
+      if (nextEscSt < i) { nextEscSt = chunk.indexOf("\x1b\\", i); if (nextEscSt < 0) nextEscSt = n; }
+      const end = Math.min(nextBel, nextC1St, nextEscSt);
+      if (end < n) {
+        const suffix = chunk.slice(i, end);
+        let raw = suffix;
+        if (this.apcParts.length) {
+          this.apcParts.push(suffix);
+          raw = this.apcParts.join("");
+          this.apcParts.length = 0;
         }
-        const raw = this.apcParts.length === 1 ? this.apcParts[0]! : this.apcParts.join("");
         out.push({ kind: "kitty", raw });
         this.inApc = false;
         this.apcPrefix = "";
-        this.apcParts = [];
         this.apcLen = 0;
-        i = end.nextIdx;
+        i = end + (end === nextEscSt ? 2 : 1);
         continue;
       }
 
@@ -153,26 +173,11 @@ export class KittyApcSplitter {
   }
 }
 
-// One forward search per segment, not one scan of the remaining frame per alternative.
-// lastIndex is always reset before use; these searches are synchronous and non-reentrant.
-const APC_START = /\x1b_G|\x9fG/g;
-const APC_END = /[\x07\x9c]|\x1b\\/g;
-function findNextApcStart(s: string, from: number): number {
-  APC_START.lastIndex = from;
-  return APC_START.exec(s)?.index ?? -1;
-}
-
 function trailingEscPrefix(s: string, minIdx: number): number {
   const n = s.length;
   if (n - minIdx >= 2 && s.endsWith("\x1b_")) return n - 2;
   if (n - minIdx >= 1 && (s.endsWith("\x1b") || s.endsWith("\x9f"))) return n - 1;
   return -1;
-}
-
-function findApcEnd(s: string, from: number): { contentEnd: number; nextIdx: number } | null {
-  APC_END.lastIndex = from;
-  const match = APC_END.exec(s);
-  return match ? { contentEnd: match.index, nextIdx: APC_END.lastIndex } : null;
 }
 
 export interface KittyGfxCommand {
