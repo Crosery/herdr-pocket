@@ -3,7 +3,7 @@
  * batches (`log` frames) so the person running the relay can see what went
  * wrong here. Never tokens: lines are redacted before they are kept.
  */
-import type { ClientLogEntry, LogLevel } from "@herdr-pocket/protocol";
+import { clipCodePoints as clipChars, type ClientLogEntry, type LogLevel } from "@herdr-pocket/protocol";
 
 export function redactLine(s: string): string {
   return s
@@ -13,10 +13,7 @@ export function redactLine(s: string): string {
     .replace(/([?&](?:token|key|secret|password)=)[^&\s"']+/gi, "$1***");
 }
 
-export function clipChars(s: string, n: number): string {
-  const c = Array.from(s);
-  return c.length > n ? `${c.slice(0, n).join("")}…` : s;
-}
+export { clipChars };
 
 /** Level of a plain log line, from its words. */
 export function levelOf(line: string): LogLevel {

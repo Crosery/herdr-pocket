@@ -50,7 +50,7 @@ import {
 } from "../lib/chatSessionState";
 import { useLive, usePending, useSettings, type PendingSend } from "../lib/store";
 import { parseClickableFileTarget, type ParsedFileTarget } from "../lib/fileLinks";
-import { fixCjkEmphasis, hasList } from "../lib/markdown";
+import { fixCjkEmphasis } from "../lib/markdown";
 import { openSub, SUB_STATUS, type Crumb } from "../lib/subnav";
 import { parseTerminalChatTranscript } from "../lib/terminalChat";
 import { usePalette } from "../theme/theme";
@@ -59,7 +59,6 @@ import { EmptyState, PocketToast } from "./ui";
 import { PocketButton, PocketSpinner } from "./pocket";
 import { Md } from "./md";
 import { ReplyDots, SendMark } from "./outbox";
-import { Sparkle } from "./Mascot";
 import { CuteIcon } from "./icons";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 
@@ -612,19 +611,6 @@ function SubLink({ s, onPress }: { s: SubSession; onPress: () => void }) {
       </View>
       <MaterialCommunityIcons name="chevron-right" size={18} color={p.muted} />
     </Pressable>
-  );
-}
-
-function TurnEnd({ ts }: { ts?: number }) {
-  const p = usePalette();
-  return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: space.xs }}>
-      <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
-      <Sparkle size={10} color={p.lavender} />
-      <Text style={{ color: p.faint, fontSize: 11.5, fontFamily: fonts.cute }}>这一轮结束{ts ? ` · ${clock(ts)}` : ""}</Text>
-      <Sparkle size={10} color={p.lavender} />
-      <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
-    </View>
   );
 }
 

@@ -420,9 +420,11 @@ const BSEARCH_WINDOW_BYTES = 32 * 1024;
 
 function extractStepIndexFromBytes(buf: Buffer, lineStart: number, lineEnd: number): number {
   const scanEnd = Math.min(lineEnd, lineStart + 512);
-  let pos = buf.indexOf(STEP_INDEX_KEY_BUF, lineStart);
-  if (pos < 0 || pos >= scanEnd) return -1;
-  pos += STEP_INDEX_KEY_BUF.length;
+  // A missing key is common on metadata rows. Never search the rest of the file for it.
+  if (scanEnd - lineStart <= STEP_INDEX_KEY_BUF.length) return -1;
+  let pos = buf.subarray(lineStart, scanEnd).indexOf(STEP_INDEX_KEY_BUF);
+  if (pos < 0) return -1;
+  pos += lineStart + STEP_INDEX_KEY_BUF.length;
   while (pos < scanEnd && (buf[pos] === 0x20 || buf[pos] === 0x09)) pos++;
   if (pos >= scanEnd || buf[pos] !== 0x3a) return -1; // ':'
   pos++;

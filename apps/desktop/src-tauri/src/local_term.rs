@@ -144,27 +144,33 @@ fn sanitize_display(d: Option<&Value>) -> Option<Value> {
 }
 
 pub fn base64_encode(input: &[u8]) -> String {
+    prefixed_base64("", input)
+}
+
+/// Build the URI and its encoded payload in one allocation instead of formatting a second String.
+pub fn prefixed_base64(prefix: &str, input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i + 3 <= input.len() {
-        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
-        out.push(TABLE[((n >> 18) & 63) as usize]);
-        out.push(TABLE[((n >> 12) & 63) as usize]);
-        out.push(TABLE[((n >> 6) & 63) as usize]);
-        out.push(TABLE[(n & 63) as usize]);
-        i += 3;
+    let mut out = Vec::with_capacity(prefix.len() + input.len().div_ceil(3) * 4);
+    out.extend_from_slice(prefix.as_bytes());
+    let mut triples = input.chunks_exact(3);
+    for triple in &mut triples {
+        let n = u32::from_be_bytes([0, triple[0], triple[1], triple[2]]);
+        out.extend_from_slice(&[
+            TABLE[(n >> 18) as usize], TABLE[((n >> 12) & 63) as usize],
+            TABLE[((n >> 6) & 63) as usize], TABLE[(n & 63) as usize],
+        ]);
     }
-    match input.len() - i {
+    let input = triples.remainder();
+    match input.len() {
         1 => {
-            let n = (input[i] as u32) << 16;
+            let n = (input[0] as u32) << 16;
             out.push(TABLE[((n >> 18) & 63) as usize]);
             out.push(TABLE[((n >> 12) & 63) as usize]);
             out.push(b'=');
             out.push(b'=');
         }
         2 => {
-            let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+            let n = ((input[0] as u32) << 16) | ((input[1] as u32) << 8);
             out.push(TABLE[((n >> 18) & 63) as usize]);
             out.push(TABLE[((n >> 12) & 63) as usize]);
             out.push(TABLE[((n >> 6) & 63) as usize]);
@@ -172,7 +178,7 @@ pub fn base64_encode(input: &[u8]) -> String {
         }
         _ => {}
     }
-    String::from_utf8(out).expect("base64 output is ASCII")
+    String::from_utf8(out).expect("prefix and encoded bytes are valid UTF-8")
 }
 
 struct RpcErr {
@@ -360,21 +366,15 @@ pub fn coalesce_early_frames(
     for (kind, payload) in frames {
         match kind {
             KIND_DATA if !payload.is_empty() => {
-                if acc.is_empty() {
-                    if payload.len() >= cap {
-                        chunks.push(payload);
-                    } else {
-                        acc = payload;
-                    }
-                } else if acc.len().saturating_add(payload.len()) <= cap {
-                    acc.extend_from_slice(&payload);
-                } else {
+                if !acc.is_empty() && payload.len() > cap - acc.len() {
                     chunks.push(std::mem::take(&mut acc));
-                    if payload.len() >= cap {
-                        chunks.push(payload);
-                    } else {
-                        acc = payload;
-                    }
+                }
+                if payload.len() > cap {
+                    chunks.extend(payload.chunks(cap).map(<[u8]>::to_vec));
+                } else if acc.is_empty() {
+                    acc = payload;
+                } else {
+                    acc.extend_from_slice(&payload);
                 }
             }
             KIND_CLOSE => {

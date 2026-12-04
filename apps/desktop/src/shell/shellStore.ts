@@ -2095,6 +2095,9 @@ export function splitTabPane(
     if (!tab) return s;
     const root = tabRootNode(tab);
     const leaves = listLeaves(root);
+    // Deduplicate a replay in its target tree, not across independent hosts: their
+    // documents can legitimately use the same block ID.
+    if (opts?.newPaneId && leaves.some((leaf) => leaf.id === newPaneId)) return s;
     const targetId = paneId && leaves.some((l) => l.id === paneId) ? paneId : focusedLeafOfTab(tab).id;
     recordPaneFocus(tabId, targetId);
     recordPaneFocus(tabId, newPaneId);

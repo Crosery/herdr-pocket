@@ -1548,21 +1548,7 @@ pub fn browser_store_kind() -> &'static str {
 }
 
 #[cfg(target_os = "macos")]
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
-    }
-    out
-}
+use crate::local_term::prefixed_base64;
 
 /// Captures a compact JPEG thumbnail (`data:image/jpeg;base64,...`) of an open native browser panel
 /// for Browser Spaces Hub preview cards. TIFF->opaque RGB validation & JPEG encoding run off the main AppKit thread.
@@ -1741,7 +1727,7 @@ pub async fn browser_snapshot(app: AppHandle, id: String) -> Result<Option<Strin
                     ) {
                         let bytes = jpeg.as_bytes_unchecked();
                         if !bytes.is_empty() && bytes.len() <= 260_000 {
-                            return Some(format!("data:image/jpeg;base64,{}", encode_base64(bytes)));
+                            return Some(prefixed_base64("data:image/jpeg;base64,", bytes));
                         }
                     }
                 }
@@ -3118,7 +3104,7 @@ pub async fn browser_capture_screenshot(
                 if bytes.is_empty() {
                     return None;
                 }
-                Some(format!("data:image/png;base64,{}", encode_base64(bytes)))
+                Some(prefixed_base64("data:image/png;base64,", bytes))
             }
         })
         .await

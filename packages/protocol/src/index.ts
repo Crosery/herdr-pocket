@@ -2701,6 +2701,13 @@ export interface TerminalRowsEvent extends RowsChange {
 /** How far the content moved up between two paints: the shift that keeps the most lines in place. */
 function scrolledBy(prev: readonly string[], next: readonly string[]): number {
   if (!prev.length || !next.length) return 0;
+  // A positive shift can retain at most prev.length - 1 rows. Zero wins ties.
+  // Bypass the history index on a stationary paint (cursor, progress row, append).
+  if (prev.length <= next.length) {
+    let misses = 0;
+    for (let i = 0; i < prev.length; i++) if (prev[i] !== next[i] && ++misses > 1) break;
+    if (misses <= 1) return 0;
+  }
   // Where sampled new lines sat before; a scroll moves them all by the same amount.
   const where = new Map<string, number[]>();
   for (let j = 0; j < prev.length; j++) {
@@ -4235,6 +4242,7 @@ export const DIRECT_FROM_HOST = 2;
 
 /** Nonce of the `n`th frame one side sends: its direction byte, then `n` as a 64-bit big-endian count. */
 export function directNonce(from: number, n: number): Uint8Array {
+  if (!Number.isSafeInteger(n) || n < 0) throw new RangeError("direct frame counter exhausted or invalid");
   const nonce = new Uint8Array(12);
   nonce[0] = from;
   let x = n;
@@ -4955,6 +4963,7 @@ export function utf8Encode(s: string): Uint8Array {
         i++;
       }
     }
+    if (c >= 0xd800 && c <= 0xdfff) c = 0xfffd; // A lone surrogate is not a Unicode scalar.
     if (c < 0x80) out.push(c);
     else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63));
     else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
@@ -4981,7 +4990,8 @@ export function utf8Decode(b: Uint8Array): string {
     chunk.length = 0;
   };
   const len = b.length;
-  for (let i = 0; i < len; ) {
+  const start = b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf ? 3 : 0;
+  for (let i = start; i < len; ) {
     const x = b[i]!;
     if (x < 0x80) {
       chunk.push(x);
@@ -5735,3 +5745,9 @@ export {
   type PluginSlashCommand,
   type PluginWebhookPreset,
 } from "./extensions.ts";
+
+export { clipCodePoints } from "./textPreview.ts";
+export * from "./fileFullLoad.ts";
+export * from "./modelErrors.ts";
+export * from "./terminalChat.ts";
+export * from "./slashPresentation.ts";

@@ -199,7 +199,6 @@ export function buildPluginMarketplace(
   ps: PluginStoreState = state,
   ts = themeStore.get(),
 ): PluginMarketplaceItem[] {
-  const installedById = new Map(ps.installed.map((p) => [p.pack.id, p]));
   const remote = storePluginEntries(ts);
   const remoteById = new Map(remote.map((r) => [r.entry.id, r]));
   const items: PluginMarketplaceItem[] = [];

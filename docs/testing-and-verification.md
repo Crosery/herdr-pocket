@@ -4,6 +4,8 @@ This document defines Herdr Pocket's layered verification architecture, director
 
 All verification gates follow the safety and public-repository rules in [AGENTS.md](../AGENTS.md): tests must remain hermetic, never send text or keys to real agents, introduce zero non-AGPL dependencies, and contain no private domains, internal IPs, local machine paths, or secrets.
 
+For the stream hot-path benchmarks, proof sketches and historical regression crosswalk, see [Stream invariants](stream-invariants.md).
+
 ---
 
 ## 1. Five-Layer Verification Architecture

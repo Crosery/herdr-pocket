@@ -947,7 +947,7 @@ fn parse_byte_range(header: &str, total: u64) -> Option<Result<(u64, u64), ()>> 
     Some(Ok((start, end)))
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn serve_pocket_local(uri_str: &str, range_hdr: Option<&str>) -> tauri::http::Response<Vec<u8>> {
     serve_pocket_local_for_method(uri_str, range_hdr, false)
 }

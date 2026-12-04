@@ -5,7 +5,6 @@ import { PocketBadge, PocketButton, PocketErrorBoundary, PocketInput, PocketModa
 import { XiaoyangOrb } from "./components/MascotAndVendor";
 import type { NavItem } from "./components/Sidebar";
 import { DesktopShell } from "./shell/DesktopShell";
-import { FRAME_SECTION_OF, openSettingsFrame } from "./shell/shellStore";
 import { MobileAppShell } from "./mobile/MobileAppShell";
 import "./styles/mobile-parity.css";
 import { PairPhoneModal } from "./components/PairPhoneModal";
@@ -46,7 +45,7 @@ import {
   refreshLocalHostIdFast,
 } from "./lib/fonts";
 import { hydrateWorkspaceState } from "./lib/workspacePersist";
-import { startAutoUpdateChecks, updateStore } from "./lib/updates";
+import { startAutoUpdateChecks } from "./lib/updates";
 import {
   answerJoinRequest,
   applyAuthenticatedPairResponse,
@@ -111,7 +110,6 @@ function PocketAppShell() {
   const unread = assistantStore.use((s) => s.unread);
   const pendingActions = assistantStore.use((s) => s.items.filter((i) => i.action?.state === "pending").length);
   const callMessage = voiceCallStore.use((s) => s.message);
-  const updateReady = updateStore.use((s) => !isH5Web() && Boolean(s.info?.hasUpdate));
 
   useEnergyAttributes();
   const tier = useViewportTier();
@@ -134,7 +132,6 @@ function PocketAppShell() {
   const [cmdIndex, setCmdIndex] = useState(0);
   const [pairOpen, setPairOpen] = useState(false);
   const [relayOpen, setRelayOpen] = useState(false);
-  const [addHostNonce, setAddHostNonce] = useState(0);
   const [guide, setGuide] = useState<{ step: OnboardStep; error: string | null } | null>(null);
   const [autoError, setAutoError] = useState<string | null>(null);
   const [h5Hint, setH5Hint] = useState<IdentityHintResponse | null>(null);
@@ -568,12 +565,6 @@ function PocketAppShell() {
     setTab("agents");
   }, []);
 
-  const openSettings = useCallback((section: SettingsSection) => {
-    if (!mobileRef.current) return openSettingsFrame(FRAME_SECTION_OF[section]);
-    setSettingsSection(section);
-    setTab("settings");
-  }, []);
-
   if (boot === "loading") {
     return (
       <div className="boot-screen">
@@ -678,7 +669,6 @@ function PocketAppShell() {
         ) : null}
         {tab === "devices" ? (
           <DevicesView
-            addHostNonce={addHostNonce}
             onPairPhone={() => setPairOpen(true)}
             onShowHostAgents={(id) => {
               updateSettings({ hostFilter: id });

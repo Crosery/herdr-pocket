@@ -1517,6 +1517,7 @@ export class Relay {
   }
 
   private toViewers(frame: ServerFrame): void {
+    if (!this.viewerConns.size) return;
     const data = JSON.stringify(frame);
     for (const set of this.viewerConns.values()) {
       for (const c of set) this.sendData(c, data, frame.type);
@@ -2129,6 +2130,9 @@ export class Relay {
   }
 
   private broadcast(frame: ServerFrame, exceptId?: string): void {
+    // A lone daemon still publishes agent snapshots while every viewer is offline.
+    if (!this.viewerConns.size && (!this.hostConns.size ||
+      (this.hostConns.size === 1 && exceptId !== undefined && this.hostConns.has(exceptId)))) return;
     const data = JSON.stringify(frame);
     for (const c of this.allConns()) {
       if (c.device.id !== exceptId) this.sendData(c, data, frame.type);

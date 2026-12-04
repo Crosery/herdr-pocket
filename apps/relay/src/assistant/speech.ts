@@ -3,7 +3,7 @@
  * "line / notes" hand-over to the voice and the wake-up verdict. No model, no
  * state. Design: docs/design/assistant-persona-harness.md (4.2, 4.6, 4.7).
  */
-import type { NoticeVerdict } from "@herdr-pocket/protocol";
+import { clipCodePoints as clip, type NoticeVerdict } from "@herdr-pocket/protocol";
 import { timeZone, zonedParts } from "./timezone.ts";
 
 export const MAX_SAY = 90;
@@ -15,10 +15,7 @@ export function oneLine(s: string): string {
   return s.replace(/\s+/g, " ").trim();
 }
 
-export function clip(s: string, n: number): string {
-  const chars = Array.from(s);
-  return chars.length > n ? `${chars.slice(0, n).join("")}…` : s;
-}
+export { clip };
 
 /**
  * The "正在查" chip's text. The voice hands a task over as "我：<my words>。正在说的是：<what we

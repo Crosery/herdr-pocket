@@ -6,7 +6,7 @@
  * wrong on the phone. Never tokens; message text is clipped to 200 characters.
  */
 import { AppState } from "react-native";
-import type { ClientLogEntry, LogLevel } from "@herdr-pocket/protocol";
+import { clipCodePoints as clip, type ClientLogEntry, type LogLevel } from "@herdr-pocket/protocol";
 import { useSettings } from "./store";
 import { loadToken } from "./auth";
 import { isMockServer } from "./mock";
@@ -22,10 +22,6 @@ let drainAgain = false;
 /** An older relay without /v1/logs: stop trying until the app restarts. */
 let unsupported = false;
 
-function clip(s: string, n: number): string {
-  const c = Array.from(s);
-  return c.length > n ? `${c.slice(0, n).join("")}…` : s;
-}
 
 function redact(s: string): string {
   return s

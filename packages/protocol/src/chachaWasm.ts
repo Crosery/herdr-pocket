@@ -45,14 +45,12 @@ const OP_I32_CONST = 0x41;
 const OP_I64_CONST = 0x42;
 const OP_I32_EQZ = 0x45;
 const OP_I32_LT_U = 0x49;
-const OP_I32_GT_U = 0x4b;
 const OP_I32_GE_U = 0x4f;
 const OP_I32_ADD = 0x6a;
 const OP_I32_SUB = 0x6b;
 const OP_I32_AND = 0x71;
 const OP_I32_OR = 0x72;
 const OP_I32_XOR = 0x73;
-const OP_I32_SHR_U = 0x76;
 const OP_I32_ROTL = 0x77;
 const OP_I64_ADD = 0x7c;
 const OP_I64_SUB = 0x7d;
@@ -63,7 +61,6 @@ const OP_I64_XOR = 0x85;
 const OP_I64_SHL = 0x86;
 const OP_I64_SHR_U = 0x88;
 const OP_I32_WRAP_I64 = 0xa7;
-const OP_I64_EXTEND_I32_U = 0xad;
 const VOID_BLOCK = 0x40;
 
 // Fixed linear-memory layout:

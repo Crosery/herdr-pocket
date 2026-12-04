@@ -64,6 +64,7 @@ export interface PasskeyAuthRecord {
 
 export class Store {
   private db: DatabaseSync;
+  private readonly deviceByIdStmt: ReturnType<DatabaseSync["prepare"]>;
   private insertEventStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
 
   constructor(path: string) {
@@ -119,6 +120,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS events_device ON events (device, ts);
     `);
     this.ensureDeviceIdentityColumns();
+    this.deviceByIdStmt = this.db.prepare("SELECT * FROM devices WHERE id = ?");
   }
 
   private ensureDeviceIdentityColumns(): void {
@@ -498,7 +500,7 @@ export class Store {
   }
 
   private getRow(id: string): DeviceRow | undefined {
-    return this.db.prepare("SELECT * FROM devices WHERE id = ?").get(id) as DeviceRow | undefined;
+    return this.deviceByIdStmt.get(id) as DeviceRow | undefined;
   }
 
   private toDevice(r: DeviceRow): Device {
