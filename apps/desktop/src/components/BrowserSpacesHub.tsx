@@ -23,7 +23,6 @@ import {
   type BrowserSpace,
 } from "../lib/browserSpaces";
 import { trackBrowserThumbQuality } from "../lib/browserDiagTelemetry";
-import { displayRefreshRateStore, useDisplayRefreshRate } from "../lib/displayRefreshRate";
 import { analyzePreviewPixels, isValidPreviewDimensions } from "../lib/browserPreviewGuard";
 import { readPortalAiBrowserPages } from "../lib/browserTabBadges";
 import { normalizeBrowserAddress } from "../lib/browserUx";
@@ -337,37 +336,36 @@ function inferSourceTag(entry: HubSpaceEntry): { label: string; title: string; i
     space.profileId?.startsWith("ephemeral") || profileLabel.includes("临时") || profileLabel.includes("无痕"),
   );
   if (engineKind === "native") {
-    const hz = displayRefreshRateStore.get().hz;
     return {
       label: "原生",
-      title: `本机原生 WebView（${hz}fps 零回传 · 保留已登录态）`,
+      title: "原生浏览器",
       isEphemeral: false,
     };
   }
   if (!isLocalHost) {
     return {
       label: hostName,
-      title: `远端电脑「${hostName}」串流预览`,
+      title: `远端电脑「${hostName}」`,
       isEphemeral,
     };
   }
   if (isEphemeral) {
     return {
       label: "无痕",
-      title: "独立临时无痕上下文（关闭即清除）",
+      title: "无痕空间",
       isEphemeral: true,
     };
   }
   if (/chrome/i.test(profileLabel)) {
     return {
       label: "Chrome",
-      title: "已登录 Chrome Profile 直连",
+      title: "Chrome 登录态",
       isEphemeral: false,
     };
   }
   return {
     label: "AI 引擎",
-    title: "本机 AI Chromium 持久空间（支持 AI 操控与抓包）",
+    title: "AI 浏览器",
     isEphemeral: false,
   };
 }
@@ -529,9 +527,9 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
                   ) : (
                     <div className="bhub-preview-url truncate">
                       {entry.engineKind === "native"
-                        ? `本机原生 ${displayRefreshRateStore.get().hz}fps · 保留已登录态`
+                        ? "原生浏览器"
                         : !entry.isLocalHost
-                          ? `远端内网预览 · ${entry.hostName}`
+                          ? `远端 · ${entry.hostName}`
                           : "输入网址或交给 AI 浏览"}
                     </div>
                   )}
@@ -635,7 +633,6 @@ export function BrowserSpacesHub({
   const localNativeState = useBrowserSpaces();
   const nativeSupported = native.browserSupported();
   const cefSupported = native.cefSupported();
-  const displayHz = useDisplayRefreshRate();
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -1672,7 +1669,7 @@ export function BrowserSpacesHub({
                 {disabledHosts.join("、")} 尚未开启 AI 浏览器引擎
               </div>
               <div className="bhub-enable-sub">
-                本机原生 {displayHz}fps 浏览可直接使用；开启 AI 引擎后可支持 AI 自动操控、网络抓包与跨机预览。
+                原生浏览器可直接使用，开启 AI 引擎可支持 AI 操控与抓包。
               </div>
             </div>
           </div>
@@ -1746,8 +1743,7 @@ export function BrowserSpacesHub({
           if (!creating) setCreateOpen(next);
         }}
         title="新建浏览器空间"
-        subtitle="创建后立即在当前工作区顶部标签栏打开，可拖动、分屏或跨工作区移动。"
-        width={520}
+        width={500}
         overlayClassName="bhub-sub-overlay"
         className="bhub-sub-dialog"
       >
@@ -1798,8 +1794,8 @@ export function BrowserSpacesHub({
           </div>
 
           <div className="bhub-field">
-            <span className="bhub-field-label">渲染引擎与登录态来源</span>
-            <div className="bhub-engine-choices" role="radiogroup" aria-label="选择浏览器渲染引擎与登录态来源">
+            <span className="bhub-field-label">模式</span>
+            <div className="bhub-engine-choices" role="radiogroup" aria-label="选择浏览器模式">
               {canCreateNative ? (
                 <button
                   type="button"
@@ -1810,10 +1806,8 @@ export function BrowserSpacesHub({
                 >
                   <span className="bhub-engine-radio" aria-hidden="true" />
                   <div className="bhub-engine-copy">
-                    <div className="bhub-engine-title">本机原生浏览器（默认 · {displayHz}fps · 保留已登录态）</div>
-                    <div className="bhub-engine-desc">
-                      直走原生 WebView（零回传不卡顿），复用当前已登录网站与地址栏 Cookie 一键导入，完整保留本地文件查看器。
-                    </div>
+                    <div className="bhub-engine-title">原生浏览器</div>
+                    <div className="bhub-engine-desc">系统原生渲染，保留登录态</div>
                   </div>
                 </button>
               ) : null}
@@ -1828,14 +1822,12 @@ export function BrowserSpacesHub({
                 <span className="bhub-engine-radio" aria-hidden="true" />
                 <div className="bhub-engine-copy">
                   <div className="bhub-engine-title">
-                    {createTargetIsLocal
-                      ? "AI 可控持久空间（Chromium · 抓包与 AI 协作）"
-                      : "远端电脑持久串流（访问远端 localhost）"}
+                    {createTargetIsLocal ? "AI 浏览器" : "远端浏览器"}
                   </div>
                   <div className="bhub-engine-desc">
                     {createTargetIsLocal
-                      ? "独立持久化 Chromium 引擎（本机 45fps 回环），支持一键继承 Chrome / Edge / Arc 登录态、AI 自动操控与实时抓包。"
-                      : "在远端电脑运行并回传画面（中继限流 10fps / P2P 24fps），可直接预览远端内网端口。"}
+                      ? "支持 AI 操控、抓包与同步登录态"
+                      : "在远端电脑运行并回传画面"}
                   </div>
                 </div>
               </button>
@@ -1849,11 +1841,9 @@ export function BrowserSpacesHub({
                     <PocketCheckbox
                       checked={inheritCookies}
                       onCheckedChange={setInheritCookies}
-                      ariaLabel="自动同步本机浏览器全部登录态"
+                      ariaLabel="同步本机浏览器登录态"
                     />
-                    <span className="bhub-cookie-inherit-label">
-                      自动同步本机浏览器全部登录态（仅本机回环写入，不经过中继）
-                    </span>
+                    <span className="bhub-cookie-inherit-label">同步本机浏览器登录态</span>
                   </label>
                   {inheritCookies ? (
                     <PocketSelect
@@ -1861,7 +1851,7 @@ export function BrowserSpacesHub({
                       value={inheritCookieSourceId || "auto"}
                       onValueChange={setInheritCookieSourceId}
                       options={inheritCookieSourceOptions}
-                      ariaLabel="选择要同步登录态的本机浏览器"
+                      ariaLabel="选择同步登录态的浏览器"
                     />
                   ) : null}
                 </div>
@@ -1876,10 +1866,8 @@ export function BrowserSpacesHub({
               >
                 <span className="bhub-engine-radio" aria-hidden="true" />
                 <div className="bhub-engine-copy">
-                  <div className="bhub-engine-title">独立临时无痕空间（独立上下文 · 关闭即焚）</div>
-                  <div className="bhub-engine-desc">
-                    仅写入当前空间的独立隔离上下文，关闭空间即自动清理；取消下方登录态同步即可保持空白无痕。
-                  </div>
+                  <div className="bhub-engine-title">无痕空间</div>
+                  <div className="bhub-engine-desc">独立隔离，关闭后自动清理</div>
                 </div>
               </button>
 
@@ -1892,11 +1880,9 @@ export function BrowserSpacesHub({
                     <PocketCheckbox
                       checked={ephemeralInheritCookies}
                       onCheckedChange={setEphemeralInheritCookies}
-                      ariaLabel="同步本机浏览器登录态到此独立隔离上下文"
+                      ariaLabel="同步本机登录态到此无痕空间"
                     />
-                    <span className="bhub-cookie-inherit-label">
-                      同步本机浏览器全部登录态到此独立隔离上下文（不污染持久空间；取消勾选即空白无痕）
-                    </span>
+                    <span className="bhub-cookie-inherit-label">同步本机登录态到此无痕空间</span>
                   </label>
                   {ephemeralInheritCookies ? (
                     <PocketSelect
@@ -1904,7 +1890,7 @@ export function BrowserSpacesHub({
                       value={inheritCookieSourceId || "auto"}
                       onValueChange={setInheritCookieSourceId}
                       options={inheritCookieSourceOptions}
-                      ariaLabel="选择要同步到此隔离空间的本机浏览器"
+                      ariaLabel="选择同步登录态的浏览器"
                     />
                   ) : null}
                 </div>

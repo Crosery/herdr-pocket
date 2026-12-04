@@ -11,6 +11,10 @@ export interface SmoothStreamOptions {
   maxFrameDtMs?: number;
   /** Snap immediately to targetText without animating. */
   instant?: boolean;
+  /** Reveal freshly arrived live rows smoothly from char 0 (never used for historical messages). */
+  animateFromStart?: boolean;
+  /** Keep smoothly draining remaining chars to `targetText.length` after `streaming` flips false. */
+  allowDrainAfterStop?: boolean;
 }
 
 export interface SmoothStreamState {
@@ -517,8 +521,117 @@ export function toggleCollapsibleOpen(prev: CollapsibleToggleState): Collapsible
   return { open: !prev.open, userToggled: true };
 }
 
+export interface LiveArrivalItem {
+  id: string;
+  streamable: boolean;
+  ts?: number;
+}
+
+export interface LiveArrivalTracker {
+  scopeKey: string;
+  hydrated: boolean;
+  seenIds: Set<string>;
+  freshIds: Set<string>;
+}
+
+const MAX_SEEN_ARRIVAL_IDS = 4000;
+const MAX_FRESH_ARRIVAL_IDS = 16;
+
+/** Creates a per-chat tracker distinguishing historical hydration from freshly arrived live AI rows. */
+export function createLiveArrivalTracker(scopeKey = ""): LiveArrivalTracker {
+  return {
+    scopeKey,
+    hydrated: false,
+    seenIds: new Set<string>(),
+    freshIds: new Set<string>(),
+  };
+}
+
+function addBoundedId(set: Set<string>, id: string, limit: number): void {
+  if (set.has(id)) return;
+  set.add(id);
+  if (set.size > limit) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+}
+
 /**
- * React hook driving an isolated 60-120fps `requestAnimationFrame` reveal strictly inside the
+ * Classifies which streamable row IDs arrived LIVE after the conversation hydrated on Mobile.
+ * Guarantees zero fake replay on history load, session switches, or prepended older pages while
+ * smoothly streaming freshly arrived JSONL / SSE assistant and thinking blocks from char 0.
+ */
+export function updateLiveArrivalTracker(
+  tracker: LiveArrivalTracker,
+  input: {
+    scopeKey: string;
+    items: readonly LiveArrivalItem[];
+    isWorking?: boolean;
+    emptyReady?: boolean;
+    nowMs?: number;
+  },
+): ReadonlySet<string> {
+  const { scopeKey, items, isWorking = false, emptyReady = false } = input;
+  const nowMs = typeof input.nowMs === "number" && Number.isFinite(input.nowMs) ? input.nowMs : Date.now();
+
+  if (tracker.scopeKey !== scopeKey) {
+    tracker.scopeKey = scopeKey;
+    tracker.hydrated = false;
+    tracker.seenIds.clear();
+    tracker.freshIds.clear();
+  }
+
+  if (items.length === 0) {
+    if (emptyReady) tracker.hydrated = true;
+    return tracker.freshIds;
+  }
+
+  if (!tracker.hydrated) {
+    tracker.hydrated = true;
+    for (const item of items) {
+      addBoundedId(tracker.seenIds, item.id, MAX_SEEN_ARRIVAL_IDS);
+    }
+    if (isWorking && items.length <= 2) {
+      const last = items[items.length - 1]!;
+      const recent = !last.ts || Math.abs(nowMs - last.ts) < 15_000;
+      if (last.streamable && recent) {
+        addBoundedId(tracker.freshIds, last.id, MAX_FRESH_ARRIVAL_IDS);
+      }
+    }
+    return tracker.freshIds;
+  }
+
+  let lastSeenIdx = -1;
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    if (tracker.seenIds.has(items[i]!.id)) {
+      lastSeenIdx = i;
+      break;
+    }
+  }
+
+  if (lastSeenIdx < 0 && items.length > 2 && tracker.seenIds.size > 0) {
+    tracker.seenIds.clear();
+    tracker.freshIds.clear();
+    for (const item of items) {
+      addBoundedId(tracker.seenIds, item.id, MAX_SEEN_ARRIVAL_IDS);
+    }
+    return tracker.freshIds;
+  }
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]!;
+    if (tracker.seenIds.has(item.id)) continue;
+    addBoundedId(tracker.seenIds, item.id, MAX_SEEN_ARRIVAL_IDS);
+    if (i > lastSeenIdx && item.streamable) {
+      addBoundedId(tracker.freshIds, item.id, MAX_FRESH_ARRIVAL_IDS);
+    }
+  }
+
+  return tracker.freshIds;
+}
+
+/**
+ * React hook driving an isolated uncapped-Hz `requestAnimationFrame` reveal strictly inside the
  * active streaming leaf component on Mobile (Hermes/Fabric & Web).
  */
 export function useSmoothStreamText(
@@ -526,21 +639,26 @@ export function useSmoothStreamText(
   streaming: boolean,
   opts?: SmoothStreamOptions,
 ): { displayedText: string; isAnimating: boolean } {
-  const stateRef = useRef<SmoothStreamState>(createSmoothStreamState(targetText.length));
+  const canRaf = typeof requestAnimationFrame === "function" && typeof cancelAnimationFrame === "function";
+  const hardInstant = Boolean(opts?.instant) || !canRaf;
+  const allowDrain = Boolean(opts?.allowDrainAfterStop);
+  const shouldAnimate = !hardInstant && (streaming || allowDrain);
+  const initialLen = Boolean(opts?.animateFromStart) && shouldAnimate ? 0 : targetText.length;
+
+  const stateRef = useRef<SmoothStreamState>(createSmoothStreamState(initialLen));
   const prevTargetRef = useRef<string>(targetText);
   const targetTextRef = useRef<string>(targetText);
   const streamingRef = useRef<boolean>(streaming);
+  const allowDrainRef = useRef<boolean>(allowDrain);
   const optsRef = useRef<SmoothStreamOptions | undefined>(opts);
   const rafIdRef = useRef<number | null>(null);
-  const lastRenderedLenRef = useRef<number>(targetText.length);
-  const [, setDisplayedLen] = useState<number>(() => targetText.length);
+  const lastRenderedLenRef = useRef<number>(initialLen);
+  const [, setDisplayedLen] = useState<number>(() => initialLen);
 
   targetTextRef.current = targetText;
   streamingRef.current = streaming;
+  allowDrainRef.current = allowDrain;
   optsRef.current = opts;
-
-  const canRaf = typeof requestAnimationFrame === "function" && typeof cancelAnimationFrame === "function";
-  const instant = !streaming || Boolean(opts?.instant) || !canRaf;
 
   const compatible = isStreamingPrefixCompatible(
     prevTargetRef.current,
@@ -548,7 +666,7 @@ export function useSmoothStreamText(
     stateRef.current.displayedLen,
   );
 
-  if (instant || !compatible || targetText.length < stateRef.current.displayedLen) {
+  if (!shouldAnimate || !compatible || targetText.length < stateRef.current.displayedLen) {
     stateRef.current = {
       displayedLen: targetText.length,
       carry: 0,
@@ -560,10 +678,10 @@ export function useSmoothStreamText(
   const effectiveLen = Math.min(stateRef.current.displayedLen, targetText.length);
   lastRenderedLenRef.current = effectiveLen;
   const displayedText = effectiveLen >= targetText.length ? targetText : targetText.slice(0, effectiveLen);
-  const isAnimating = streaming && !instant && effectiveLen < targetText.length;
+  const isAnimating = shouldAnimate && effectiveLen < targetText.length;
 
   useEffect(() => {
-    if (!streaming) {
+    if (!streaming && !allowDrain) {
       if (rafIdRef.current !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
@@ -585,10 +703,10 @@ export function useSmoothStreamText(
         rafIdRef.current = null;
       }
     };
-  }, [streaming]);
+  }, [allowDrain, streaming]);
 
   useEffect(() => {
-    if (!streaming || instant || !canRaf) return;
+    if (!shouldAnimate || !canRaf) return;
     if (stateRef.current.displayedLen >= targetText.length) return;
     if (rafIdRef.current !== null) return;
 
@@ -596,9 +714,10 @@ export function useSmoothStreamText(
       rafIdRef.current = null;
       const curTarget = targetTextRef.current;
       const curStreaming = streamingRef.current;
+      const curAllowDrain = allowDrainRef.current;
       const curOpts = optsRef.current;
 
-      if (!curStreaming || Boolean(curOpts?.instant)) {
+      if ((!curStreaming && !curAllowDrain) || Boolean(curOpts?.instant)) {
         stateRef.current = {
           displayedLen: curTarget.length,
           carry: 0,
@@ -628,7 +747,7 @@ export function useSmoothStreamText(
     };
 
     rafIdRef.current = requestAnimationFrame(tick);
-  }, [canRaf, instant, streaming, targetText]);
+  }, [canRaf, shouldAnimate, targetText]);
 
   return { displayedText, isAnimating };
 }

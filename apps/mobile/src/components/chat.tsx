@@ -45,12 +45,15 @@ import {
   type ToolResult,
 } from "../lib/chatFold";
 import {
+  createLiveArrivalTracker,
   extractThinkingPreview,
   splitStableMarkdownPrefix,
   syncCollapsibleDefaultOpen,
   toggleCollapsibleOpen,
+  updateLiveArrivalTracker,
   useSmoothStreamText,
   type CollapsibleToggleState,
+  type LiveArrivalItem,
 } from "../lib/smoothStream";
 import {
   createInitialMobileSessionState,
@@ -444,17 +447,24 @@ const StreamingMobileAssistantBody = memo(function StreamingMobileAssistantBody(
   text,
   streaming,
   explicitPartial,
+  animateFromStart = false,
   styles,
   onLinkPress,
 }: {
   text: string;
   streaming: boolean;
   explicitPartial: boolean;
+  animateFromStart?: boolean;
   styles: ReturnType<typeof mdStyles>;
   onLinkPress?: (url: string) => boolean;
 }) {
   const instant = useMobileStreamInstant();
-  const { displayedText, isAnimating } = useSmoothStreamText(text, streaming, { instant });
+  const { displayedText, isAnimating } = useSmoothStreamText(text, streaming, {
+    instant,
+    animateFromStart,
+    allowDrainAfterStop: animateFromStart,
+    targetLagMs: animateFromStart ? 200 : undefined,
+  });
   const splitCacheRef = useRef<{ text: string; splitIndex: number; stable: string; tail: string }>({
     text: "",
     splitIndex: 0,
@@ -509,26 +519,30 @@ const AssistantBlock = memo(function AssistantBlock({
   ts,
   streaming,
   liveTail,
+  freshLive,
 }: {
   text: string;
   ts?: number;
   streaming?: boolean;
   liveTail?: boolean;
+  freshLive?: boolean;
 }) {
   const p = usePalette();
   const scale = useSettings((s) => s.textScale);
   const styles = mdStyles(p, scale);
   const subs = useContext(SubCtx);
   const explicitPartial = Boolean(streaming);
-  const useLiveStream = explicitPartial || Boolean(liveTail);
+  const activeStreaming = explicitPartial || Boolean(liveTail);
+  const useLiveStream = Boolean(freshLive) || activeStreaming;
   const md = useMemo(() => (useLiveStream ? "" : fixCjkEmphasis(text)), [text, useLiveStream]);
   return (
     <View style={{ alignItems: "flex-start", gap: 4 }}>
       {useLiveStream ? (
         <StreamingMobileAssistantBody
           text={text}
-          streaming={useLiveStream}
+          streaming={activeStreaming}
           explicitPartial={explicitPartial}
+          animateFromStart={Boolean(freshLive)}
           styles={styles}
           onLinkPress={subs?.onLinkPress}
         />
@@ -552,13 +566,20 @@ const AssistantBlock = memo(function AssistantBlock({
 const StreamingMobileThinkingBody = memo(function StreamingMobileThinkingBody({
   text,
   streaming,
+  animateFromStart = false,
 }: {
   text: string;
   streaming: boolean;
+  animateFromStart?: boolean;
 }) {
   const p = usePalette();
   const instant = useMobileStreamInstant();
-  const { displayedText, isAnimating } = useSmoothStreamText(text, streaming, { instant });
+  const { displayedText, isAnimating } = useSmoothStreamText(text, streaming, {
+    instant,
+    animateFromStart,
+    allowDrainAfterStop: animateFromStart,
+    targetLagMs: animateFromStart ? 200 : undefined,
+  });
   const showCaret = streaming || isAnimating;
   return (
     <View
@@ -592,10 +613,12 @@ const ThinkingPill = memo(function ThinkingPill({
   text,
   defaultOpen,
   streaming,
+  freshLive,
 }: {
   text: string;
   defaultOpen?: boolean;
   streaming?: boolean;
+  freshLive?: boolean;
 }) {
   const p = usePalette();
   const isStreaming = Boolean(streaming);
@@ -604,6 +627,7 @@ const ThinkingPill = memo(function ThinkingPill({
     userToggled: false,
   }));
   const userToggledRef = useRef(false);
+  const initialOpenRef = useRef(toggleState.open);
   useEffect(() => {
     if (userToggledRef.current) return;
     setToggleState((prev) => syncCollapsibleDefaultOpen(prev, Boolean(defaultOpen)));
@@ -614,6 +638,7 @@ const ThinkingPill = memo(function ThinkingPill({
   }, []);
   const open = toggleState.open;
   const preview = useMemo(() => extractThinkingPreview(text, isStreaming), [isStreaming, text]);
+  const detailAnimateFromStart = Boolean(freshLive) && (isStreaming || initialOpenRef.current);
   return (
     <View style={{ alignSelf: "stretch", paddingRight: 14 }}>
       <Pressable
@@ -658,7 +683,13 @@ const ThinkingPill = memo(function ThinkingPill({
         )}
         <MaterialCommunityIcons name={open ? "chevron-down" : "chevron-right"} size={14} color={p.faint} />
       </Pressable>
-      {open ? <StreamingMobileThinkingBody text={text} streaming={isStreaming} /> : null}
+      {open ? (
+        <StreamingMobileThinkingBody
+          text={text}
+          streaming={isStreaming}
+          animateFromStart={detailAnimateFromStart}
+        />
+      ) : null}
     </View>
   );
 });
@@ -893,7 +924,12 @@ const ToolGroup = memo(function ToolGroup({
           {entries?.length ? (
             entries.map((entry, idx) =>
               entry.kind === "thinking" ? (
-                <ThinkingPill key={`${entry.id}-${idx}`} text={entry.text} streaming={entry.streaming} />
+                <ThinkingPill
+                  key={`${entry.id}-${idx}`}
+                  text={entry.text}
+                  streaming={entry.streaming}
+                  freshLive={entry.freshLive}
+                />
               ) : entry.kind === "note" ? (
                 <FoldChip key={`${entry.id}-${idx}`} label={entry.summary} icon="information-outline" body={entry.text} a11y={`系统提醒：${entry.summary}`} />
               ) : (
@@ -1191,9 +1227,24 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
         />
       );
     case "assistant":
-      return <AssistantBlock text={item.text} ts={item.ts} streaming={item.streaming} liveTail={item.liveTail} />;
+      return (
+        <AssistantBlock
+          text={item.text}
+          ts={item.ts}
+          streaming={item.streaming}
+          liveTail={item.liveTail}
+          freshLive={item.freshLive}
+        />
+      );
     case "thinking":
-      return <ThinkingPill text={item.text} defaultOpen={item.defaultOpen} streaming={item.streaming} />;
+      return (
+        <ThinkingPill
+          text={item.text}
+          defaultOpen={item.defaultOpen}
+          streaming={item.streaming}
+          freshLive={item.freshLive}
+        />
+      );
     case "tool":
       return <ToolCard call={item.call} result={item.result} orphaned={item.orphaned} />;
     case "command_result":
@@ -1874,7 +1925,55 @@ function SessionChatView({
     [folded, sends, agent.key, capturedCommands, terminalQueuedItems, sub, clearedNotice],
   );
   const working = !sub && agent.status === "working";
-  const streamRows = useMemo(() => markMobileTailStreaming(rows, working), [rows, working]);
+  const arrivalTrackerRef = useRef(createLiveArrivalTracker(conv));
+  const freshLiveIds = useMemo(() => {
+    const items: LiveArrivalItem[] = [];
+    for (const r of folded) {
+      if (r.type === "assistant") {
+        items.push({ id: r.id, streamable: true, ts: r.ts });
+      } else if (r.type === "thinking") {
+        items.push({ id: r.id, streamable: true });
+      } else if (r.type === "tools") {
+        items.push({ id: r.id, streamable: false, ts: r.ts });
+        if (r.entries) {
+          for (const en of r.entries) {
+            if (en.kind === "thinking") items.push({ id: en.id, streamable: true });
+          }
+        }
+      } else {
+        items.push({ id: r.id, streamable: false, ts: "ts" in r ? r.ts : undefined });
+      }
+    }
+    const emptyReady = Boolean(hasSends || clearedNotice || streamState === "live" || !q.isLoading);
+    const set = updateLiveArrivalTracker(arrivalTrackerRef.current, {
+      scopeKey: conv,
+      items,
+      isWorking: working,
+      emptyReady,
+    });
+    return set.size > 0 ? new Set(set) : undefined;
+  }, [clearedNotice, conv, folded, hasSends, q.isLoading, streamState, working]);
+  const streamRows = useMemo(() => {
+    const marked = markMobileTailStreaming(rows, working);
+    if (!freshLiveIds?.size) return marked;
+    return marked.map((r) => {
+      if (r.type === "assistant" && freshLiveIds.has(r.id)) {
+        return { ...r, freshLive: true };
+      }
+      if (r.type === "thinking" && freshLiveIds.has(r.id)) {
+        return { ...r, freshLive: true };
+      }
+      if (r.type === "tools" && r.entries?.some((en) => en.kind === "thinking" && freshLiveIds.has(en.id))) {
+        return {
+          ...r,
+          entries: r.entries.map((en) =>
+            en.kind === "thinking" && freshLiveIds.has(en.id) ? { ...en, freshLive: true } : en,
+          ),
+        };
+      }
+      return r;
+    });
+  }, [freshLiveIds, rows, working]);
   const [stopping, setStopping] = useState(false);
   const stopTurn = useCallback(() => {
     if (stopping) return;

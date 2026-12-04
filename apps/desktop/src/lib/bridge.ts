@@ -1438,7 +1438,7 @@ export interface BrowserNavOp {
 
 export interface BrowserEvent {
   id: string;
-  kind: "url" | "title" | "loading" | "loaded" | "error" | "download";
+  kind: "url" | "title" | "loading" | "loaded" | "error" | "download" | "new_window";
   url?: string;
   title?: string;
   error?: string;

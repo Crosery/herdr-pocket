@@ -922,14 +922,14 @@ fn builder(app: &AppHandle, id: &str, label: &str, url: Url) -> WebviewBuilder<t
             emit(&a3, &i3, "title", json!({ "title": title }));
         })
         .on_new_window(move |u, _features| {
-            // target=_blank and window.open: the system browser, never a second app window.
+            // Route target=_blank and window.open into an in-app browser subtab instead of kicking out to an external app.
             if matches!(u.scheme(), "http" | "https") && allowed(&u, dev2.as_ref()) {
                 logging::info(
                     "browser",
-                    "popup opened in system browser",
+                    "popup routed to in-app subtab",
                     json!({ "origin": crate::net::origin(u.as_str()) }),
                 );
-                let _ = tauri_plugin_opener::open_url(u.as_str(), None::<&str>);
+                emit(&a4, &i4, "new_window", json!({ "url": u.as_str() }));
             } else {
                 emit(&a4, &i4, "error", json!({ "error": REFUSED }));
             }

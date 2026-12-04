@@ -1117,6 +1117,12 @@ export class AiBrowserEngine {
       if (typeof sess.markTransitionStart === "function") {
         sess.markTransitionStart(Boolean(openerSess?.getLatestFrame?.()));
       }
+      if (typeof this.pool.activateTarget === "function") {
+        await this.pool.activateTarget(info.targetId);
+      }
+      if (typeof sess.bringToFront === "function") {
+        await sess.bringToFront();
+      }
       await this.applySpaceViewportToSession(ownerSpace, sess, openerSess);
       const pgUrl = sess.url || info.url || "about:blank";
       const pg: ManagedPage = {
@@ -2116,6 +2122,12 @@ export class AiBrowserEngine {
             targetUrl,
             isUserActor ? "user" : "agent",
           );
+          if (typeof this.pool.activateTarget === "function") {
+            await this.pool.activateTarget(npg.targetId);
+          }
+          if (typeof sess.bringToFront === "function") {
+            await sess.bringToFront();
+          }
           await this.applySpaceViewportToSession(sp, sess);
           sp.revision += 1;
           sp.updatedAt = Date.now();
@@ -2144,10 +2156,19 @@ export class AiBrowserEngine {
           sp.updatedAt = Date.now();
           const sess = this.pool.get(hit.portalKey);
           if (sess) {
+            if (typeof this.pool.activateTarget === "function") {
+              await this.pool.activateTarget(hit.targetId);
+            }
+            if (typeof sess.bringToFront === "function") {
+              await sess.bringToFront();
+            }
             await this.applySpaceViewportToSession(sp, sess);
             this.captureThumbnailAsync(sp, sess);
           }
           this.emitSpaceChanged(sp);
+          if (sess && typeof sess.captureOnce === "function") {
+            void sess.captureOnce(true).catch(() => {});
+          }
           return {
             ok: true,
             spaceId: sp.id,

@@ -108,7 +108,6 @@ import { native } from "../lib/native";
 import { autoCookieSync } from "../lib/autoCookieSync";
 import {
   formatNativeEngineBadge,
-  formatNativeEngineTitle,
   useDisplayRefreshRate,
 } from "../lib/displayRefreshRate";
 import { useClientConfig } from "../lib/config";
@@ -2917,6 +2916,7 @@ export function WebPane({
   onSplitBeside,
   onSelectSubTab,
   onAddSubTab,
+  onOpenSubTabUrl,
   onCloseSubTab,
   onCloseSpace,
   onSendToAgent,
@@ -2936,6 +2936,8 @@ export function WebPane({
   /** Optional native space sub-tab handlers (renders 28px sub-tab strip when space has >= 2 pages). */
   onSelectSubTab?: (tabId: string, url: string, title: string) => void;
   onAddSubTab?: () => void;
+  /** Opens a target=_blank / window.open URL inside a new sub-tab of the owning native browser space. */
+  onOpenSubTabUrl?: (url: string) => void;
   onCloseSubTab?: (tabId: string) => void;
   /** Optional handler to delete/close the owning native browser space. */
   onCloseSpace?: () => void;
@@ -2998,6 +3000,8 @@ export function WebPane({
   currentUrlRef.current = tab.url;
   const activeRef = useRef(active);
   activeRef.current = active;
+  const onOpenSubTabUrlRef = useRef(onOpenSubTabUrl);
+  onOpenSubTabUrlRef.current = onOpenSubTabUrl;
   const lastGeomKeyRef = useRef("");
   const displayHz = useDisplayRefreshRate();
 
@@ -3148,6 +3152,14 @@ export function WebPane({
             }, 450);
           }
         }
+        if (e.kind === "new_window" && e.url) {
+          if (onOpenSubTabUrlRef.current) {
+            onOpenSubTabUrlRef.current(e.url);
+          } else {
+            navigateWeb(e.url);
+          }
+          return;
+        }
         if (e.kind === "error") {
           setLoading(false);
           parityRef.current.reportLoadError({
@@ -3156,7 +3168,7 @@ export function WebPane({
           });
         }
       }),
-    [canCapture, supported, tab.id, tab.url, update],
+    [canCapture, navigateWeb, supported, tab.id, tab.url, update],
   );
 
   useEffect(() => {
@@ -3264,7 +3276,7 @@ export function WebPane({
       window.removeEventListener("resize", sync);
       cancelAnimationFrame(frame);
     };
-  }, [active, isBlankStart, layoutKey, localPath, parity.viewportPresetId, supported, tab.id, tab.url]);
+  }, [active, isBlankStart, layoutKey, localPath, parity.viewportPresetId, showSubTabs, supported, tab.id, tab.url]);
 
   useEffect(() => {
     if (!supported) return;
@@ -3360,8 +3372,8 @@ export function WebPane({
         zoom={parity.zoom}
         viewportPreset={parity.activeViewportPreset}
         annotationCount={parity.pageAnnotations.length}
-        engineLabel={supported && !localPath && !isBlankStart ? formatNativeEngineBadge(displayHz) : undefined}
-        engineTitle={formatNativeEngineTitle(displayHz)}
+        engineLabel={supported && !localPath && !isBlankStart ? "原生" : undefined}
+        engineTitle={formatNativeEngineBadge(displayHz)}
         engineTone="native"
         grabActive={parity.grabState.status !== "idle" && parity.grabState.intent === "copy"}
         annotateActive={parity.grabState.status !== "idle" && parity.grabState.intent === "annotate"}
@@ -3429,7 +3441,7 @@ export function WebPane({
                       label: st.label || `p${idx + 1}`,
                       title: st.title,
                       url: st.url,
-                      active: st.id === tab.id || st.id === browserSpace.activeTabId,
+                      active: st.id === (browserSpace.activeTabId || tab.id),
                     }))
                   : [{ label: "p1", title: pageTitle || localTitle || tab.url, url: tab.url, active: true }]
               }
@@ -3475,7 +3487,8 @@ export function WebPane({
         <div className="aib-subtabs-row" data-testid="native-browser-subtabs">
           <div className="aib-subtabs-list" role="tablist" aria-label="浏览器空间子标签页">
             {browserSpace.tabs.map((st, idx) => {
-              const isCur = st.id === tab.id || st.id === browserSpace.activeTabId;
+              const activeSubId = browserSpace.activeTabId || tab.id;
+              const isCur = st.id === activeSubId;
               const label =
                 st.title && st.title !== "about:blank"
                   ? st.title
@@ -3491,12 +3504,12 @@ export function WebPane({
                   className={`aib-subtab${isCur ? " is-active" : ""}`}
                   title={st.url && st.url !== "about:blank" ? st.url : label}
                   onClick={() => {
-                    if (!isCur) onSelectSubTab?.(st.id, st.url, st.title);
+                    onSelectSubTab?.(st.id, st.url, st.title);
                   }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
-                      if (!isCur) onSelectSubTab?.(st.id, st.url, st.title);
+                      onSelectSubTab?.(st.id, st.url, st.title);
                     }
                   }}
                 >

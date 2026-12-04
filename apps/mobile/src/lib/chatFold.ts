@@ -30,13 +30,13 @@ export type ToolResult = Extract<ConvEvent, { kind: "tool_result" }>;
 
 export type MobileTurnEntry =
   | { kind: "tool"; item: Extract<Row, { type: "tool" }> }
-  | { kind: "thinking"; id: string; text: string; streaming?: boolean }
+  | { kind: "thinking"; id: string; text: string; streaming?: boolean; freshLive?: boolean }
   | { kind: "note"; id: string; summary: string; text: string };
 
 export type Row =
   | { type: "user"; id: string; text: string; ts: number; injected?: string; pictures?: string[] }
-  | { type: "assistant"; id: string; text: string; ts: number; partial?: boolean; streaming?: boolean; liveTail?: boolean }
-  | { type: "thinking"; id: string; text: string; defaultOpen?: boolean; streaming?: boolean }
+  | { type: "assistant"; id: string; text: string; ts: number; partial?: boolean; streaming?: boolean; liveTail?: boolean; freshLive?: boolean }
+  | { type: "thinking"; id: string; text: string; defaultOpen?: boolean; streaming?: boolean; freshLive?: boolean }
   | { type: "tool"; id: string; call: ToolCall; result?: ToolResult; orphaned?: boolean }
   /** A run of tool calls folded into one cohesive progressive block in standard/compact mode. */
   | {

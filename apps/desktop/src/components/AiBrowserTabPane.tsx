@@ -832,7 +832,7 @@ export function AiBrowserTabPane({
       ro.disconnect();
       window.removeEventListener("resize", measure);
     };
-  }, [netOpen]);
+  }, [active, netOpen, portalItem?.aiBrowserPageLabel, space?.pages.length]);
 
   // Dismiss "⋯" popover on outside click, Escape, window resize, or global popover-close signal
   useEffect(() => {
@@ -2041,8 +2041,8 @@ export function AiBrowserTabPane({
     openNativeBrowserSpaceTab(created.id, targetUrl, created.name, {
       webId: created.activeTabId,
     });
-    toast(`已在本机原生 ${displayHz}fps 视图中打开`);
-  }, [currentUrl, displayHz, space?.name, title, toast]);
+    toast("已切到原生浏览器打开");
+  }, [currentUrl, space?.name, title, toast]);
 
   // Probe active codec-less CEF tabs for unsupported HTML5 player banners (e.g. H.264/AAC missing).
   useEffect(() => {
@@ -2874,13 +2874,29 @@ export function AiBrowserTabPane({
     toggleHistoryPopover,
   ]);
 
+  const inputQueueRef = useRef<Promise<void>>(Promise.resolve());
   const handleSendInput = useCallback(
     async (input: PortalInputAction) => {
-      try {
-        await rpcCall(hostId, "portal.input", { portalId: resolvedPortalId, input }, 6_000);
-      } catch {
-        // ignore transient pointer errors
+      const isDiscrete =
+        (input.type === "pointer" &&
+          (input.action === "down" || input.action === "up" || input.action === "click" || input.action === "dblclick")) ||
+        input.type === "key" ||
+        input.type === "text" ||
+        input.type === "navigate";
+      const dispatchNow = async () => {
+        try {
+          await rpcCall(hostId, "portal.input", { portalId: resolvedPortalId, input }, 6_000);
+        } catch {
+          // ignore transient pointer errors
+        }
+      };
+      if (!isDiscrete) {
+        await dispatchNow();
+        return;
       }
+      const next = inputQueueRef.current.then(dispatchNow, dispatchNow);
+      inputQueueRef.current = next.catch(() => {});
+      await next;
     },
     [hostId, resolvedPortalId],
   );
@@ -3285,23 +3301,23 @@ export function AiBrowserTabPane({
               </button>
             ) : null}
             {isEphemeralProfile ? (
-              <span className="aib-ephemeral-pill mono" title="独立临时无痕上下文（关闭即清理）">
+              <span className="aib-ephemeral-pill mono" title="无痕空间">
                 <Shield size={11} />
-                <span className="aib-ephemeral-text">临时隔离</span>
+                <span className="aib-ephemeral-text">无痕</span>
               </span>
             ) : cefTab ? (
-              <span className="aib-engine-pill is-cef mono" title="原生 CEF 158 Chromium 内核 · 零拷贝 Retina 渲染">
-                CEF 158
+              <span className="aib-engine-pill is-cef mono" title="CEF 内核">
+                CEF
               </span>
             ) : isRemoteHost ? (
               <span
                 className="aib-engine-pill is-remote mono"
-                title={isDirectLink ? "跨机 P2P 直连串流" : "跨机中继限流串流，切走自动停流"}
+                title={isDirectLink ? "远端直连" : "远端中继"}
               >
-                远程流 · {isDirectLink ? "24fps" : "10fps"}
+                远程
               </span>
             ) : (
-              <span className="aib-engine-pill is-ai" title="独立持久化 Chromium · 支持 AI 操控与网络抓包">
+              <span className="aib-engine-pill is-ai" title="AI 浏览器">
                 AI 引擎
               </span>
             )}
@@ -3386,7 +3402,7 @@ export function AiBrowserTabPane({
               aiWorking={ownership === "agentWorking" || ownership === "agentHandoff"}
               compact
               onSelectPage={(pg) => {
-                if (!pg.active) {
+                if (!pg.active || pg.label !== livePageLabel || pages.length > 1) {
                   void runAct("switch", { op: "tabs", tabAction: "switch", page: pg.label });
                 }
               }}
@@ -3613,14 +3629,14 @@ export function AiBrowserTabPane({
                 className={`aib-subtab${pg.active ? " is-active" : ""}`}
                 title={`${pg.title || pg.url || "新标签页"} (${pg.label})`}
                 onClick={() => {
-                  if (!pg.active) {
+                  if (!pg.active || pg.label !== livePageLabel || pages.length > 1) {
                     void runAct("switch", { op: "tabs", tabAction: "switch", page: pg.label });
                   }
                 }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
-                    if (!pg.active) {
+                    if (!pg.active || pg.label !== livePageLabel || pages.length > 1) {
                       void runAct("switch", { op: "tabs", tabAction: "switch", page: pg.label });
                     }
                   }
@@ -3693,8 +3709,8 @@ export function AiBrowserTabPane({
             <AlertTriangle size={14} style={{ color: "var(--warn-text)", flex: "none" }} />
             <span className="aib-handoff-text truncate">
               {cefHtml5Unsupported
-                ? `检测到当前内核不支持此站点的 HTML5 播放器（缺少 H.264/AAC 解码），建议切换原生 ${displayHz}fps 视图播放`
-                : `当前内核未内置 H.264/HEVC/AAC 视频解码，如视频无法播放可一键切换原生 ${displayHz}fps 视图`}
+                ? "当前内核不支持此视频播放，可切到原生浏览器"
+                : "当前内核缺少部分视频解码，可切到原生浏览器播放"}
             </span>
           </div>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flex: "none" }}>
@@ -3704,7 +3720,7 @@ export function AiBrowserTabPane({
               onClick={openCurrentUrlInNative60fps}
             >
               <Play size={12} />
-              <span>切换原生 {displayHz}fps 全视频播放</span>
+              <span>切到原生浏览器</span>
             </PocketButton>
             <PocketIconButton
               size="sm"
@@ -4599,7 +4615,7 @@ export function AiBrowserTabPane({
                   <span className="aib-menu-icon is-window">
                     <Globe size={13} />
                   </span>
-                  <span className="aib-menu-label">用原生 {displayHz}fps 打开当前页</span>
+                  <span className="aib-menu-label">用原生浏览器打开当前页</span>
                 </button>
               ) : null}
               <button

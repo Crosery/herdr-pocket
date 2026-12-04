@@ -3904,6 +3904,24 @@ function NativeWebSpaceTabHost({
             }
           : undefined
       }
+      onOpenSubTabUrl={
+        boundSpace
+          ? (targetUrl) => {
+              let fallbackTitle = "新标签页";
+              try {
+                fallbackTitle = new URL(targetUrl).hostname.replace(/^www\./, "") || fallbackTitle;
+              } catch {
+                // keep default label
+              }
+              const newId = openBrowserTab(boundSpace.id, targetUrl, fallbackTitle);
+              updateWebPane(tabId, leafId, {
+                webId: newId,
+                url: targetUrl,
+                title: boundSpace.name || fallbackTitle || "浏览器",
+              });
+            }
+          : undefined
+      }
       onCloseSubTab={
         boundSpace
           ? (subId) => {

@@ -11,6 +11,18 @@ export interface SmoothStreamOptions {
   maxFrameDtMs?: number;
   /** Snap immediately to targetText without animating. */
   instant?: boolean;
+  /**
+   * When true, a newly mounted live message starts revealing smoothly from char 0 instead of
+   * initializing at `targetText.length` (used exclusively for freshly-arrived live messages,
+   * never for historical transcripts).
+   */
+  animateFromStart?: boolean;
+  /**
+   * When true, once revealing has started, finish smoothly gliding the remaining characters to
+   * `targetText.length` even after `streaming` flips false (e.g. JSONL block / turn end), while
+   * still snapping immediately on `instant`, reduced-motion, hidden tab, or shrink/rewrite.
+   */
+  allowDrainAfterStop?: boolean;
 }
 
 export interface SmoothStreamState {
@@ -558,13 +570,135 @@ function isTabHidden(): boolean {
   return typeof document !== "undefined" && Boolean(document.hidden);
 }
 
+export interface LiveArrivalItem {
+  id: string;
+  streamable: boolean;
+  ts?: number;
+}
+
+export interface LiveArrivalTracker {
+  scopeKey: string;
+  hydrated: boolean;
+  seenIds: Set<string>;
+  freshIds: Set<string>;
+}
+
+const MAX_SEEN_ARRIVAL_IDS = 4000;
+const MAX_FRESH_ARRIVAL_IDS = 16;
+
+/** Creates a per-chat tracker distinguishing historical hydration from freshly arrived live AI rows. */
+export function createLiveArrivalTracker(scopeKey = ""): LiveArrivalTracker {
+  return {
+    scopeKey,
+    hydrated: false,
+    seenIds: new Set<string>(),
+    freshIds: new Set<string>(),
+  };
+}
+
+function addBoundedId(set: Set<string>, id: string, limit: number): void {
+  if (set.has(id)) return;
+  set.add(id);
+  if (set.size > limit) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+}
+
 /**
- * React hook that drives an isolated 60-120fps `requestAnimationFrame` reveal strictly inside the
+ * Classifies which streamable row IDs arrived LIVE after the conversation hydrated.
+ *
+ * Guarantees:
+ * - Opening an existing chat, switching agents/subagents, `session_replace` of a full history,
+ *   or prepending older history (`loadOlderEvents`) NEVER marks old messages as fresh (zero fake replay).
+ * - Any brand-new `assistant` / `thinking` row appended at the tail after hydration IS marked fresh
+ *   so JSONL block flushes and streaming chunks alike glide smoothly from char 0 at native display Hz.
+ */
+export function updateLiveArrivalTracker(
+  tracker: LiveArrivalTracker,
+  input: {
+    scopeKey: string;
+    items: readonly LiveArrivalItem[];
+    isWorking?: boolean;
+    /** Set true when the chat is known to be loaded-empty (e.g. fresh session or user just sent a prompt). */
+    emptyReady?: boolean;
+    nowMs?: number;
+  },
+): ReadonlySet<string> {
+  const { scopeKey, items, isWorking = false, emptyReady = false } = input;
+  const nowMs = typeof input.nowMs === "number" && Number.isFinite(input.nowMs) ? input.nowMs : Date.now();
+
+  if (tracker.scopeKey !== scopeKey) {
+    tracker.scopeKey = scopeKey;
+    tracker.hydrated = false;
+    tracker.seenIds.clear();
+    tracker.freshIds.clear();
+  }
+
+  if (items.length === 0) {
+    if (emptyReady) tracker.hydrated = true;
+    return tracker.freshIds;
+  }
+
+  if (!tracker.hydrated) {
+    tracker.hydrated = true;
+    for (const item of items) {
+      addBoundedId(tracker.seenIds, item.id, MAX_SEEN_ARRIVAL_IDS);
+    }
+    // Only if a brand-new 1-2 row live turn arrives while actively working and very recent,
+    // animate its trailing live AI row; otherwise treat initial hydrate as 100% historical.
+    if (isWorking && items.length <= 2) {
+      const last = items[items.length - 1]!;
+      const recent = !last.ts || Math.abs(nowMs - last.ts) < 15_000;
+      if (last.streamable && recent) {
+        addBoundedId(tracker.freshIds, last.id, MAX_FRESH_ARRIVAL_IDS);
+      }
+    }
+    return tracker.freshIds;
+  }
+
+  let lastSeenIdx = -1;
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    if (tracker.seenIds.has(items[i]!.id)) {
+      lastSeenIdx = i;
+      break;
+    }
+  }
+
+  // Full session_replace / rewind of a previously non-empty multi-row transcript (0 overlap with
+  // prior seenIds): re-hydrate cleanly without replaying history.
+  if (lastSeenIdx < 0 && items.length > 2 && tracker.seenIds.size > 0) {
+    tracker.seenIds.clear();
+    tracker.freshIds.clear();
+    for (const item of items) {
+      addBoundedId(tracker.seenIds, item.id, MAX_SEEN_ARRIVAL_IDS);
+    }
+    return tracker.freshIds;
+  }
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]!;
+    if (tracker.seenIds.has(item.id)) continue;
+    addBoundedId(tracker.seenIds, item.id, MAX_SEEN_ARRIVAL_IDS);
+    // Rows inserted BEFORE the last known row are prepended older history — never animate them.
+    if (i > lastSeenIdx && item.streamable) {
+      addBoundedId(tracker.freshIds, item.id, MAX_FRESH_ARRIVAL_IDS);
+    }
+  }
+
+  return tracker.freshIds;
+}
+
+/**
+ * React hook that drives an isolated uncapped-Hz `requestAnimationFrame` reveal strictly inside the
  * active streaming leaf component.
  *
  * Guarantees:
- * - Zero fake replay on mount / history load / session switch (initializes at `targetText.length`).
- * - Instant synchronous snap when `!streaming`, `prefers-reduced-motion: reduce`, `document.hidden`,
+ * - Zero fake replay on history load / session switch (`animateFromStart` defaults to `false`).
+ * - Smooth reveal from char 0 when `animateFromStart` is enabled for freshly arrived live messages,
+ *   with optional `allowDrainAfterStop` so JSONL block arrivals glide cleanly to 100% even if the
+ *   turn completes mid-reveal.
+ * - Instant synchronous snap on `opts.instant`, `prefers-reduced-motion: reduce`, `document.hidden`,
  *   or when `targetText` shrinks / rewrites non-monotonically.
  * - Uninterrupted locked rAF cadence across incoming SSE chunks until fully caught up, then 0% CPU.
  */
@@ -573,26 +707,26 @@ export function useSmoothStreamText(
   streaming: boolean,
   opts?: SmoothStreamOptions,
 ): { displayedText: string; isAnimating: boolean } {
-  const stateRef = useRef<SmoothStreamState>(createSmoothStreamState(targetText.length));
+  const canRaf = typeof requestAnimationFrame === "function" && typeof cancelAnimationFrame === "function";
+  const hardInstant = Boolean(opts?.instant) || !canRaf || prefersReducedMotion() || isTabHidden();
+  const allowDrain = Boolean(opts?.allowDrainAfterStop);
+  const shouldAnimate = !hardInstant && (streaming || allowDrain);
+  const initialLen = Boolean(opts?.animateFromStart) && shouldAnimate ? 0 : targetText.length;
+
+  const stateRef = useRef<SmoothStreamState>(createSmoothStreamState(initialLen));
   const prevTargetRef = useRef<string>(targetText);
   const targetTextRef = useRef<string>(targetText);
   const streamingRef = useRef<boolean>(streaming);
+  const allowDrainRef = useRef<boolean>(allowDrain);
   const optsRef = useRef<SmoothStreamOptions | undefined>(opts);
   const rafIdRef = useRef<number | null>(null);
-  const lastRenderedLenRef = useRef<number>(targetText.length);
-  const [, setDisplayedLen] = useState<number>(() => targetText.length);
+  const lastRenderedLenRef = useRef<number>(initialLen);
+  const [, setDisplayedLen] = useState<number>(() => initialLen);
 
   targetTextRef.current = targetText;
   streamingRef.current = streaming;
+  allowDrainRef.current = allowDrain;
   optsRef.current = opts;
-
-  const canRaf = typeof requestAnimationFrame === "function" && typeof cancelAnimationFrame === "function";
-  const instant =
-    !streaming ||
-    Boolean(opts?.instant) ||
-    !canRaf ||
-    prefersReducedMotion() ||
-    isTabHidden();
 
   const compatible = isStreamingPrefixCompatible(
     prevTargetRef.current,
@@ -600,7 +734,7 @@ export function useSmoothStreamText(
     stateRef.current.displayedLen,
   );
 
-  if (instant || !compatible || targetText.length < stateRef.current.displayedLen) {
+  if (!shouldAnimate || !compatible || targetText.length < stateRef.current.displayedLen) {
     stateRef.current = {
       displayedLen: targetText.length,
       carry: 0,
@@ -612,11 +746,11 @@ export function useSmoothStreamText(
   const effectiveLen = Math.min(stateRef.current.displayedLen, targetText.length);
   lastRenderedLenRef.current = effectiveLen;
   const displayedText = effectiveLen >= targetText.length ? targetText : targetText.slice(0, effectiveLen);
-  const isAnimating = streaming && !instant && effectiveLen < targetText.length;
+  const isAnimating = shouldAnimate && effectiveLen < targetText.length;
 
-  // Effect A: Own cancellation on unmount, finalize, or tab hide.
+  // Effect A: Own cancellation on unmount, finalize (when drain disabled), or tab hide.
   useEffect(() => {
-    if (!streaming) {
+    if (!streaming && !allowDrain) {
       if (rafIdRef.current !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
@@ -658,11 +792,11 @@ export function useSmoothStreamText(
         rafIdRef.current = null;
       }
     };
-  }, [streaming]);
+  }, [allowDrain, streaming]);
 
   // Effect B: Lazily start the rAF loop when new text arrives without cancelling an active loop.
   useEffect(() => {
-    if (!streaming || instant || !canRaf) return;
+    if (!shouldAnimate || !canRaf) return;
     if (stateRef.current.displayedLen >= targetText.length) return;
     if (rafIdRef.current !== null) return;
 
@@ -670,9 +804,10 @@ export function useSmoothStreamText(
       rafIdRef.current = null;
       const curTarget = targetTextRef.current;
       const curStreaming = streamingRef.current;
+      const curAllowDrain = allowDrainRef.current;
       const curOpts = optsRef.current;
 
-      if (!curStreaming || Boolean(curOpts?.instant) || prefersReducedMotion() || isTabHidden()) {
+      if ((!curStreaming && !curAllowDrain) || Boolean(curOpts?.instant) || prefersReducedMotion() || isTabHidden()) {
         stateRef.current = {
           displayedLen: curTarget.length,
           carry: 0,
@@ -702,7 +837,7 @@ export function useSmoothStreamText(
     };
 
     rafIdRef.current = requestAnimationFrame(tick);
-  }, [canRaf, instant, streaming, targetText]);
+  }, [canRaf, shouldAnimate, targetText]);
 
   return { displayedText, isAnimating };
 }

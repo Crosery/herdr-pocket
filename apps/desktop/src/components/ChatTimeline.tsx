@@ -53,12 +53,16 @@ import {
   type ToolStep,
 } from "../lib/chatFold";
 import {
+  createLiveArrivalTracker,
   extractThinkingPreview,
   splitStableMarkdownPrefix,
   syncCollapsibleDefaultOpen,
   toggleCollapsibleOpen,
+  updateLiveArrivalTracker,
   useSmoothStreamText,
   type CollapsibleToggleState,
+  type LiveArrivalItem,
+  type LiveArrivalTracker,
 } from "../lib/smoothStream";
 import { rpcCall } from "../lib/relay";
 import { PocketLightbox, type LightboxItem } from "./PocketLightbox";
@@ -692,11 +696,17 @@ const StreamingElapsed = memo(function StreamingElapsed({ active }: { active: bo
 const StreamingThinkingDetail = memo(function StreamingThinkingDetail({
   text,
   streaming,
+  animateFromStart = false,
 }: {
   text: string;
   streaming: boolean;
+  animateFromStart?: boolean;
 }) {
-  const { displayedText, isAnimating } = useSmoothStreamText(text, streaming);
+  const { displayedText, isAnimating } = useSmoothStreamText(text, streaming, {
+    animateFromStart,
+    allowDrainAfterStop: animateFromStart,
+    targetLagMs: animateFromStart ? 200 : undefined,
+  });
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedBottomRef = useRef(true);
   const prevLenRef = useRef(displayedText.length);
@@ -716,16 +726,17 @@ const StreamingThinkingDetail = memo(function StreamingThinkingDetail({
     syncFadeEdges(el);
   }, [syncFadeEdges]);
 
+  const activeReveal = streaming || isAnimating;
   useEffect(() => {
     const prevLen = prevLenRef.current;
     prevLenRef.current = displayedText.length;
     const el = scrollRef.current;
     if (!el) return;
-    if (streaming && pinnedBottomRef.current && displayedText.length > prevLen && el.scrollHeight > el.clientHeight) {
+    if (activeReveal && pinnedBottomRef.current && displayedText.length > prevLen && el.scrollHeight > el.clientHeight) {
       el.scrollTop = el.scrollHeight;
     }
     syncFadeEdges(el);
-  }, [displayedText.length, streaming, syncFadeEdges]);
+  }, [activeReveal, displayedText.length, syncFadeEdges]);
 
   const showCaret = streaming || isAnimating;
   return (
@@ -745,15 +756,22 @@ const StreamingThinkingDetail = memo(function StreamingThinkingDetail({
 const StreamingThinkingPreview = memo(function StreamingThinkingPreview({
   text,
   streaming,
+  animateFromStart = false,
 }: {
   text: string;
   streaming: boolean;
+  animateFromStart?: boolean;
 }) {
   const rawPreview = useMemo(() => extractThinkingPreview(text, streaming), [streaming, text]);
-  const { displayedText } = useSmoothStreamText(rawPreview, streaming);
+  const { displayedText, isAnimating } = useSmoothStreamText(rawPreview, streaming, {
+    animateFromStart,
+    allowDrainAfterStop: animateFromStart,
+    targetLagMs: animateFromStart ? 180 : undefined,
+  });
   if (!displayedText) return <span className="t3-work-preview" />;
+  const showStreaming = streaming || isAnimating;
   return (
-    <span className={`t3-work-preview truncate${streaming ? " is-streaming" : ""}`}>
+    <span className={`t3-work-preview truncate${showStreaming ? " is-streaming" : ""}`}>
       {displayedText}
     </span>
   );
@@ -763,10 +781,12 @@ const StreamingThinkingPreview = memo(function StreamingThinkingPreview({
 const ThinkingRowItem = memo(function ThinkingRowItem({
   row,
   isLive = false,
+  animateFromStart = false,
   agentKey,
 }: {
   row: Extract<ChatRow, { kind: "thinking" }>;
   isLive?: boolean;
+  animateFromStart?: boolean;
   agentKey?: string;
 }) {
   const streaming = Boolean(row.streaming || isLive);
@@ -776,6 +796,9 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
     return { open: Boolean(row.defaultOpen), userToggled: false };
   });
   const userToggledRef = useRef(toggleState.userToggled);
+  const initialOpenRef = useRef(toggleState.open);
+  const everOpenedRef = useRef(toggleState.open);
+  if (toggleState.open) everOpenedRef.current = true;
   useEffect(() => {
     if (userToggledRef.current) return;
     setToggleState((prev) => syncCollapsibleDefaultOpen(prev, Boolean(row.defaultOpen)));
@@ -789,6 +812,8 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
     });
   }, [agentKey, row.id]);
   const open = toggleState.open;
+  const previewAnimateFromStart = Boolean(animateFromStart) && !everOpenedRef.current;
+  const detailAnimateFromStart = Boolean(animateFromStart) && (streaming || initialOpenRef.current);
   return (
     <div
       className={`t3-work-block t3-thinking-block${open ? " open" : ""}${streaming ? " is-streaming" : ""}`}
@@ -808,10 +833,24 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
         </span>
         {streaming ? <span className="chat-stream-dot" aria-hidden="true" /> : null}
         {streaming ? <StreamingElapsed active={streaming} /> : null}
-        {!open ? <StreamingThinkingPreview text={row.text} streaming={streaming} /> : <span className="t3-work-preview" />}
+        {!open ? (
+          <StreamingThinkingPreview
+            text={row.text}
+            streaming={streaming}
+            animateFromStart={previewAnimateFromStart}
+          />
+        ) : (
+          <span className="t3-work-preview" />
+        )}
         <ChevronRight size={13} className={`act-chev t3-work-chev${open ? " open" : ""}`} />
       </button>
-      {open ? <StreamingThinkingDetail text={row.text} streaming={streaming} /> : null}
+      {open ? (
+        <StreamingThinkingDetail
+          text={row.text}
+          streaming={streaming}
+          animateFromStart={detailAnimateFromStart}
+        />
+      ) : null}
     </div>
   );
 });
@@ -822,12 +861,14 @@ const InlineThinkingEntry = memo(function InlineThinkingEntry({
   agentKey,
   text,
   streaming = false,
+  animateFromStart = false,
   labelSuffix,
 }: {
   entryId?: string;
   agentKey?: string;
   text: string;
   streaming?: boolean;
+  animateFromStart?: boolean;
   labelSuffix?: string;
 }) {
   const [toggleState, setToggleState] = useState<CollapsibleToggleState>(() => {
@@ -836,6 +877,9 @@ const InlineThinkingEntry = memo(function InlineThinkingEntry({
     return { open: false, userToggled: false };
   });
   const userToggledRef = useRef(toggleState.userToggled);
+  const initialOpenRef = useRef(toggleState.open);
+  const everOpenedRef = useRef(toggleState.open);
+  if (toggleState.open) everOpenedRef.current = true;
   const handleToggle = useCallback(() => {
     userToggledRef.current = true;
     setToggleState((prev) => {
@@ -845,6 +889,8 @@ const InlineThinkingEntry = memo(function InlineThinkingEntry({
     });
   }, [agentKey, entryId]);
   const open = toggleState.open;
+  const previewAnimateFromStart = Boolean(animateFromStart) && !everOpenedRef.current;
+  const detailAnimateFromStart = Boolean(animateFromStart) && (streaming || initialOpenRef.current);
   return (
     <div
       className={`t3-inline-think-block${open ? " open" : ""}${streaming ? " is-streaming" : ""}`}
@@ -864,10 +910,24 @@ const InlineThinkingEntry = memo(function InlineThinkingEntry({
         </span>
         {streaming ? <span className="chat-stream-dot" aria-hidden="true" /> : null}
         {streaming ? <StreamingElapsed active={streaming} /> : null}
-        {!open ? <StreamingThinkingPreview text={text} streaming={streaming} /> : <span className="t3-work-preview" />}
+        {!open ? (
+          <StreamingThinkingPreview
+            text={text}
+            streaming={streaming}
+            animateFromStart={previewAnimateFromStart}
+          />
+        ) : (
+          <span className="t3-work-preview" />
+        )}
         <ChevronRight size={12} className={`act-chev t3-work-chev${open ? " open" : ""}`} />
       </button>
-      {open ? <StreamingThinkingDetail text={text} streaming={streaming} /> : null}
+      {open ? (
+        <StreamingThinkingDetail
+          text={text}
+          streaming={streaming}
+          animateFromStart={detailAnimateFromStart}
+        />
+      ) : null}
     </div>
   );
 });
@@ -1044,6 +1104,7 @@ const ToolStepItem = memo(function ToolStepItem({
 const ActivityGroupItem = memo(function ActivityGroupItem({
   row,
   isWorking = false,
+  freshLiveIds,
   subsByCall,
   agentKey,
   deviceId,
@@ -1054,6 +1115,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
 }: {
   row: Extract<ChatRow, { kind: "activity_group" }>;
   isWorking?: boolean;
+  freshLiveIds?: ReadonlySet<string>;
   subsByCall: Map<string, SubSession>;
   agentKey?: string;
   deviceId?: string;
@@ -1173,7 +1235,11 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
       {!open && groupActive && livePreview ? (
         <div className="t3-work-live" title={livePreview}>
           {groupStreamingThinking && !row.activeStep ? (
-            <StreamingThinkingPreview text={row.latestThought ?? row.thoughts[row.thoughts.length - 1] ?? livePreview} streaming />
+            <StreamingThinkingPreview
+              text={row.latestThought ?? row.thoughts[row.thoughts.length - 1] ?? livePreview}
+              streaming
+              animateFromStart={Boolean(lastEntryId && freshLiveIds?.has(lastEntryId))}
+            />
           ) : (
             <span className="t3-live-shine truncate">{livePreview}</span>
           )}
@@ -1217,6 +1283,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
                     agentKey={agentKey}
                     text={entry.text}
                     streaming={entryStreaming}
+                    animateFromStart={Boolean(freshLiveIds?.has(entry.id))}
                   />
                 );
               }
@@ -1482,6 +1549,7 @@ const StreamingAssistantBody = memo(function StreamingAssistantBody({
   targetText,
   streaming,
   explicitPartial,
+  animateFromStart = false,
   agentKey,
   deviceId,
   cwd,
@@ -1490,12 +1558,17 @@ const StreamingAssistantBody = memo(function StreamingAssistantBody({
   targetText: string;
   streaming: boolean;
   explicitPartial: boolean;
+  animateFromStart?: boolean;
   agentKey?: string;
   deviceId?: string;
   cwd?: string;
   onOpenFile?: (target: string) => void;
 }) {
-  const { displayedText, isAnimating } = useSmoothStreamText(targetText, streaming);
+  const { displayedText, isAnimating } = useSmoothStreamText(targetText, streaming, {
+    animateFromStart,
+    allowDrainAfterStop: animateFromStart,
+    targetLagMs: animateFromStart ? 200 : undefined,
+  });
   const splitCacheRef = useRef<{ text: string; splitIndex: number; stable: string; tail: string }>({
     text: "",
     splitIndex: 0,
@@ -1586,6 +1659,7 @@ const StreamingAssistantBody = memo(function StreamingAssistantBody({
 const AssistantRowItem = memo(function AssistantRowItem({
   row,
   isLiveTail = false,
+  animateFromStart = false,
   agentKey,
   deviceId,
   cwd,
@@ -1593,6 +1667,7 @@ const AssistantRowItem = memo(function AssistantRowItem({
 }: {
   row: Extract<ChatRow, { kind: "assistant" }>;
   isLiveTail?: boolean;
+  animateFromStart?: boolean;
   agentKey?: string;
   deviceId?: string;
   cwd?: string;
@@ -1601,7 +1676,8 @@ const AssistantRowItem = memo(function AssistantRowItem({
   const [copied, setCopied] = useState(false);
   const explicitlyFinalized = row.partial === false;
   const explicitPartial = Boolean(row.streaming || row.partial === true);
-  const useLiveStream = !explicitlyFinalized && (explicitPartial || isLiveTail);
+  const activeStreaming = !explicitlyFinalized && (explicitPartial || isLiveTail);
+  const useLiveStream = Boolean(animateFromStart) || activeStreaming;
   const parsedInline = useMemo(
     () => (useLiveStream ? null : parseMessageImageSegments(row.text, { respectCodeFences: true })),
     [row.text, useLiveStream],
@@ -1613,8 +1689,9 @@ const AssistantRowItem = memo(function AssistantRowItem({
       {useLiveStream ? (
         <StreamingAssistantBody
           targetText={row.text}
-          streaming={useLiveStream}
+          streaming={activeStreaming}
           explicitPartial={explicitPartial}
+          animateFromStart={Boolean(animateFromStart)}
           agentKey={agentKey}
           deviceId={deviceId}
           cwd={cwd}
@@ -1794,10 +1871,32 @@ export const CommandResultCard = memo(function CommandResultCard({
   );
 });
 
+/** Extracts ordered row/entry descriptors so live arrival tracking covers standalone and folded thinking blocks. */
+export function collectDesktopLiveArrivalItems(rows: readonly ChatRow[]): LiveArrivalItem[] {
+  const out: LiveArrivalItem[] = [];
+  for (const r of rows) {
+    if (r.kind === "assistant" || r.kind === "thinking") {
+      out.push({ id: r.id, streamable: true, ts: r.ts });
+    } else if (r.kind === "activity_group") {
+      out.push({ id: r.id, streamable: false, ts: r.endTs });
+      for (const en of r.entries) {
+        if (en.kind === "thinking") {
+          out.push({ id: en.id, streamable: true, ts: en.ts });
+        }
+      }
+    } else {
+      out.push({ id: r.id, streamable: false, ts: "ts" in r ? r.ts : undefined });
+    }
+  }
+  return out;
+}
+
 export const ChatTimelineRows = memo(function ChatTimelineRows({
   rows,
   subs,
   isWorking = false,
+  sessionScopeKey,
+  freshLiveIds,
   agentKey,
   deviceId,
   cwd,
@@ -1810,6 +1909,8 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
   rows: ChatRow[];
   subs: SubSession[];
   isWorking?: boolean;
+  sessionScopeKey?: string;
+  freshLiveIds?: ReadonlySet<string>;
   agentKey?: string;
   deviceId?: string;
   cwd?: string;
@@ -1826,6 +1927,20 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
     }
     return m;
   }, [subs]);
+
+  const fallbackTrackerRef = useRef<LiveArrivalTracker | null>(null);
+  const effectiveFreshIds = useMemo(() => {
+    if (freshLiveIds) return freshLiveIds;
+    const scope = sessionScopeKey ?? agentKey ?? "";
+    if (!fallbackTrackerRef.current) {
+      fallbackTrackerRef.current = createLiveArrivalTracker(scope);
+    }
+    return updateLiveArrivalTracker(fallbackTrackerRef.current, {
+      scopeKey: scope,
+      items: collectDesktopLiveArrivalItems(rows),
+      isWorking,
+    });
+  }, [agentKey, freshLiveIds, isWorking, rows, sessionScopeKey]);
 
   let liveTailIdx = -1;
   if (isWorking) {
@@ -1861,6 +1976,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
                 key={row.id}
                 row={row}
                 isLiveTail={isTail}
+                animateFromStart={effectiveFreshIds.has(row.id)}
                 agentKey={agentKey}
                 deviceId={deviceId}
                 cwd={cwd}
@@ -1888,6 +2004,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
                 key={row.id}
                 row={row}
                 isWorking={isTail}
+                freshLiveIds={effectiveFreshIds}
                 subsByCall={subsByCall}
                 agentKey={agentKey}
                 deviceId={deviceId}
@@ -1898,7 +2015,15 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
               />
             );
           case "thinking":
-            return <ThinkingRowItem key={row.id} row={row} isLive={isTail} agentKey={agentKey} />;
+            return (
+              <ThinkingRowItem
+                key={row.id}
+                row={row}
+                isLive={isTail}
+                animateFromStart={effectiveFreshIds.has(row.id)}
+                agentKey={agentKey}
+              />
+            );
           case "system":
             return (
               <details key={row.id} className="t3-inline-thought">

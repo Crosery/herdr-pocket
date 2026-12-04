@@ -77,7 +77,9 @@ import {
   InlineImageStrip,
   InlineVideoStrip,
   clockStr,
+  collectDesktopLiveArrivalItems,
 } from "../components/ChatTimeline";
+import { createLiveArrivalTracker, updateLiveArrivalTracker } from "../lib/smoothStream";
 import { COMPOSER_SLASH_CHIP_PLACEHOLDER, ComposerSlashChip } from "../components/ComposerSlashChip";
 import { DropRail } from "../components/DropRail";
 import { ComposerAttBackdrop } from "../components/ComposerAttBackdrop";
@@ -1768,6 +1770,20 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       }),
     [agent.status, agent.statusSince, displayedEvents, foldedRows, hasRecentOutgoing, nowTick],
   );
+  const liveArrivalScopeKey = `${agent.key}:${activeSub?.key ?? ""}:${eventsState.sessionKey ?? agent.sessionKey ?? ""}`;
+  const liveArrivalTrackerRef = useRef(createLiveArrivalTracker(liveArrivalScopeKey));
+  const freshLiveIds = useMemo(() => {
+    const emptyReady = Boolean(
+      hasRecentOutgoing || outgoing.length > 0 || sessionClearedNotice || streamLiveRef.current,
+    );
+    const set = updateLiveArrivalTracker(liveArrivalTrackerRef.current, {
+      scopeKey: liveArrivalScopeKey,
+      items: collectDesktopLiveArrivalItems(foldedRows),
+      isWorking: activeSub ? activeSub.status === "working" : isTurnBusy,
+      emptyReady,
+    });
+    return set.size > 0 ? new Set(set) : undefined;
+  }, [activeSub, foldedRows, hasRecentOutgoing, isTurnBusy, liveArrivalScopeKey, outgoing.length, sessionClearedNotice]);
   useEffect(() => {
     if (hostOnline && (queued.length > 0 || Boolean(pendingSwitch)) && !isTurnBusy && agent.status === "working") {
       drainAgentQueueIfReady(agent);
@@ -3678,6 +3694,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       rows={seg.rows}
                       subs={activeSub ? activeChildSubs : subs}
                       isWorking={(activeSub ? activeSub.status === "working" : isTurnBusy) && segIdx === lastRowsSegIdx}
+                      sessionScopeKey={liveArrivalScopeKey}
+                      freshLiveIds={freshLiveIds}
                       agentKey={agent.key}
                       deviceId={agent.deviceId}
                       cwd={agent.cwd}

@@ -414,6 +414,7 @@ export function buildChromiumLaunchArgs(opts: {
     "--disable-backgrounding-occluded-windows",
     "--disable-renderer-backgrounding",
     "--disable-ipc-flooding-protection",
+    "--disable-popup-blocking",
     "--enable-gpu-rasterization",
     "--disable-blink-features=AutomationControlled",
     "--disable-features=PasswordManager,AutofillServerCommunication,Translate",
@@ -960,6 +961,8 @@ export class CdpSession {
   private hasExplicitViewport = false;
   private moveInFlight = false;
   private pendingMove: { x: number; y: number; button: string } | null = null;
+  private lastMousePos: { x: number; y: number } | null = null;
+  private discreteInputQueue: Promise<void> = Promise.resolve();
   private wheelInFlight = false;
   private pendingWheel: { x: number; y: number; deltaX: number; deltaY: number } | null = null;
   private networkSeq = 0;
@@ -2354,6 +2357,7 @@ export class CdpSession {
     const next = this.pendingMove;
     this.pendingMove = null;
     this.moveInFlight = true;
+    this.lastMousePos = { x: next.x, y: next.y };
     void this.cdp("Input.dispatchMouseEvent", {
       type: "mouseMoved",
       x: next.x,
@@ -2365,6 +2369,21 @@ export class CdpSession {
         this.moveInFlight = false;
         if (!this.closed && this.pendingMove) this.flushPendingMove();
       });
+  }
+
+  /** Brings this Chromium page target to the foreground so backgrounded tabs accept clicks and render immediately. */
+  async bringToFront(): Promise<void> {
+    if (this.closed) return;
+    await this.cdp("Page.bringToFront", {}).catch(() => {});
+  }
+
+  private enqueueDiscreteInput<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.discreteInputQueue.then(fn, fn);
+    this.discreteInputQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   private flushPendingWheel(): void {
@@ -2405,15 +2424,23 @@ export class CdpSession {
       if (input.action === "move" || input.action === "drag") {
         this.pendingMove = { x, y, button: input.action === "drag" ? button : "none" };
         this.flushPendingMove();
-      } else if (input.action === "down") {
-        this.pendingMove = null;
-        await this.cdp("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, buttons: 1, clickCount: 1 });
-      } else if (input.action === "up") {
-        this.pendingMove = null;
-        await this.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, buttons: 0, clickCount: 1 });
       } else {
-        this.pendingMove = null;
-        await this.clickPoint(x, y, { button, clickCount: input.action === "dblclick" ? 2 : 1 });
+        await this.enqueueDiscreteInput(async () => {
+          this.pendingMove = null;
+          if (input.action === "down") {
+            if (!this.lastMousePos || this.lastMousePos.x !== x || this.lastMousePos.y !== y) {
+              await this.cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none" });
+            }
+            this.lastMousePos = { x, y };
+            await this.cdp("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, buttons: 1, clickCount: 1 });
+          } else if (input.action === "up") {
+            this.lastMousePos = { x, y };
+            await this.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, buttons: 0, clickCount: 1 });
+          } else {
+            this.lastMousePos = { x, y };
+            await this.clickPoint(x, y, { button, clickCount: input.action === "dblclick" ? 2 : 1 });
+          }
+        });
       }
     } else if (input.type === "wheel") {
       if (
@@ -2435,9 +2462,15 @@ export class CdpSession {
       }
       this.flushPendingWheel();
     } else if (input.type === "text") {
-      if (input.text) await this.insertText(input.text);
+      if (input.text) {
+        await this.enqueueDiscreteInput(async () => {
+          await this.insertText(input.text);
+        });
+      }
     } else if (input.type === "key") {
-      await this.pressKey(input.key, input.modifiers ?? []);
+      await this.enqueueDiscreteInput(async () => {
+        await this.pressKey(input.key, input.modifiers ?? []);
+      });
     } else if (input.type === "navigate") {
       if (input.action === "reload") {
         await this.reload();
@@ -3183,6 +3216,11 @@ export class CdpBrowserPool {
       return s;
     }
     return null;
+  }
+
+  async activateTarget(targetId: string): Promise<void> {
+    if (!targetId || !this.browserWs) return;
+    await this.browserCdpRaw("Target.activateTarget", { targetId }).catch(() => {});
   }
 
   async attachExistingTarget(
