@@ -3345,7 +3345,7 @@ pub async fn cef_tab_frame_png(tab_id: String) -> Result<String, String> {
         return Err(format!("读取 CEF 帧返回 HTTP {}", resp.status().as_u16()));
     }
     let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    Ok(format!("data:image/png;base64,{}", encode_base64(&bytes)))
+    Ok(prefixed_base64("data:image/png;base64,", &bytes))
 }
 
 #[tauri::command]
@@ -3489,7 +3489,7 @@ pub async fn cef_cookies_import(
     import_cdp_payloads_to_cef(plain_cookies, result, space_id.as_deref()).await
 }
 
-use crate::local_term::base64_encode as encode_base64;
+use crate::local_term::prefixed_base64;
 
 #[cfg(test)]
 mod tests {

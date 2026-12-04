@@ -1548,7 +1548,7 @@ pub fn browser_store_kind() -> &'static str {
 }
 
 #[cfg(target_os = "macos")]
-use crate::local_term::base64_encode as encode_base64;
+use crate::local_term::prefixed_base64;
 
 /// Captures a compact JPEG thumbnail (`data:image/jpeg;base64,...`) of an open native browser panel
 /// for Browser Spaces Hub preview cards. TIFF->opaque RGB validation & JPEG encoding run off the main AppKit thread.
@@ -1727,7 +1727,7 @@ pub async fn browser_snapshot(app: AppHandle, id: String) -> Result<Option<Strin
                     ) {
                         let bytes = jpeg.as_bytes_unchecked();
                         if !bytes.is_empty() && bytes.len() <= 260_000 {
-                            return Some(format!("data:image/jpeg;base64,{}", encode_base64(bytes)));
+                            return Some(prefixed_base64("data:image/jpeg;base64,", bytes));
                         }
                     }
                 }
@@ -3104,7 +3104,7 @@ pub async fn browser_capture_screenshot(
                 if bytes.is_empty() {
                     return None;
                 }
-                Some(format!("data:image/png;base64,{}", encode_base64(bytes)))
+                Some(prefixed_base64("data:image/png;base64,", bytes))
             }
         })
         .await

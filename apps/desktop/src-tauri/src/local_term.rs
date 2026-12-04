@@ -144,8 +144,14 @@ fn sanitize_display(d: Option<&Value>) -> Option<Value> {
 }
 
 pub fn base64_encode(input: &[u8]) -> String {
+    prefixed_base64("", input)
+}
+
+/// Build the URI and its encoded payload in one allocation instead of formatting a second String.
+pub fn prefixed_base64(prefix: &str, input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
+    let mut out = Vec::with_capacity(prefix.len() + input.len().div_ceil(3) * 4);
+    out.extend_from_slice(prefix.as_bytes());
     let mut triples = input.chunks_exact(3);
     for triple in &mut triples {
         let n = u32::from_be_bytes([0, triple[0], triple[1], triple[2]]);
@@ -172,7 +178,7 @@ pub fn base64_encode(input: &[u8]) -> String {
         }
         _ => {}
     }
-    String::from_utf8(out).expect("base64 output is ASCII")
+    String::from_utf8(out).expect("prefix and encoded bytes are valid UTF-8")
 }
 
 struct RpcErr {
