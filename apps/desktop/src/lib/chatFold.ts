@@ -902,7 +902,8 @@ function foldConvEventsInternal(
 ): InternalFoldResult {
   const rows: ChatRow[] = [];
   const stepByCallId = new Map<string, ToolStep>();
-  const openSteps: ToolStep[] = [];
+  const openSteps = new Set<ToolStep>();
+  let openQuestions = 0;
   let sawResultSinceLastCall = false;
   let pending: Intermediate[] = [];
   let lastBarrierEventIdx = -1;
@@ -911,9 +912,10 @@ function foldConvEventsInternal(
   let lastBarrierCallIdCount = 0;
 
   const finalizeOpenSteps = () => {
-    if (openSteps.length) {
+    if (openSteps.size) {
       for (const s of openSteps) s.running = false;
-      openSteps.length = 0;
+      openSteps.clear();
+      openQuestions = 0;
     }
     sawResultSinceLastCall = false;
   };
@@ -1232,8 +1234,7 @@ function foldConvEventsInternal(
         const prevSameCall = stepByCallId.get(e.call_id);
         if (prevSameCall && prevSameCall.running) {
           prevSameCall.running = false;
-          const prevIdx = openSteps.indexOf(prevSameCall);
-          if (prevIdx >= 0) openSteps.splice(prevIdx, 1);
+          if (openSteps.delete(prevSameCall) && isQuestionToolName(prevSameCall.name)) openQuestions--;
         }
         const step: ToolStep = {
           id: e.id,
@@ -1248,7 +1249,8 @@ function foldConvEventsInternal(
         };
         stepByCallId.set(e.call_id, step);
         if (collectBarrierCallIds) seenCallIdsList.push(e.call_id);
-        openSteps.push(step);
+        openSteps.add(step);
+        if (isQuestionToolName(step.name)) openQuestions++;
         pending.push({ kind: "tool", id: e.id, ts: e.ts, pos: e.pos, step });
         break;
       }
@@ -1258,9 +1260,10 @@ function foldConvEventsInternal(
         // Handle upstream transcript FIFO call_id drift: if an ask_question tool call is still
         // running and this tool_result carries its A1:/A2: answers under an older call_id,
         // pair it with the open ask_question step so it stops spinning immediately.
-        if (!existing || !existing.running || !isQuestionToolName(existing.name)) {
-          for (let j = openSteps.length - 1; j >= 0; j -= 1) {
-            const openCandidate = openSteps[j]!;
+        if (openQuestions && (!existing || !existing.running || !isQuestionToolName(existing.name))) {
+          const candidates = Array.from(openSteps);
+          for (let j = candidates.length - 1; j >= 0; j -= 1) {
+            const openCandidate = candidates[j]!;
             if (!openCandidate.running || !isQuestionToolName(openCandidate.name)) continue;
             const parsedQ = parseAskQuestionInput(openCandidate.input).questions;
             if (isAskQuestionResultOutput(e.output, parsedQ)) {
@@ -1273,8 +1276,7 @@ function foldConvEventsInternal(
           existing.result = e;
           existing.running = false;
           existing.isError = Boolean(e.is_error);
-          const openIdx = openSteps.indexOf(existing);
-          if (openIdx >= 0) openSteps.splice(openIdx, 1);
+          if (openSteps.delete(existing) && isQuestionToolName(existing.name)) openQuestions--;
         } else {
           // Orphan result whose tool_call sat before the loaded page: synthesize one paired step
           // instead of rendering a broken standalone result card.
@@ -1316,6 +1318,11 @@ function foldConvEventsInternal(
     collectBarrierCallIds && lastBarrierEventIdx >= 0
       ? new Set(seenCallIdsList.slice(0, lastBarrierCallIdCount))
       : new Set<string>();
+  // A late result can mutate an already emitted tool row. Such a prefix is not a
+  // snapshot of its own events and cannot be reused if the tail changes or rewinds.
+  if (barrierCallIds.size && seenCallIdsList.slice(lastBarrierCallIdCount).some(id => barrierCallIds.has(id))) {
+    lastBarrierEventIdx = -1;
+  }
   return { rows, lastBarrierEventIdx, lastBarrierRowCount, barrierCallIds };
 }
 
