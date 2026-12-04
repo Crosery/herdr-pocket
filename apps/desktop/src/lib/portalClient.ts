@@ -1164,7 +1164,7 @@ export function subscribePortalFrames(
   fpsOrOpts: number | { fps?: number; maxWidth?: number; quality?: number; showCursor?: boolean } = 30,
 ): () => void {
   const opts = typeof fpsOrOpts === "number" ? { fps: fpsOrOpts } : fpsOrOpts;
-  const fps = Math.max(1, Math.min(120, opts.fps ?? 30));
+  const fps = Math.max(1, Math.min(480, opts.fps ?? 30));
   const isLocalLoopbackHost = Boolean(localHostIdStore.get() && localHostIdStore.get() === hostId);
   let alive = true;
   let stopImpl: (() => void) | null = null;
@@ -1328,7 +1328,7 @@ export function subscribePortalFrames(
 
   if (isLocalMacWindow && item?.windowId) {
     const windowId = item.windowId;
-    const intervalMs = Math.max(8, Math.round(1000 / fps));
+    const intervalMs = Math.max(2, Math.floor(1000 / fps));
     const decoder = typeof TextDecoder !== "undefined" ? new TextDecoder() : null;
     let sinceSeq: string | undefined;
     let localSeq = 0;

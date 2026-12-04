@@ -930,11 +930,12 @@ export function AiBrowserTabPane({
   const hasSpacePages = Boolean(space?.pages.length);
 
   // Subscribe live CDP frames — skipped when local native CEF 158 SHM surface is presenting directly.
-  // Local loopback targets native display cadence (up to 120fps @ 4K); remote P2P uses 24fps; remote relay caps at 10fps.
+  // Local loopback follows the display's full uncapped native refresh rate (60/75/120/144/165/240Hz+ @ 4K);
+  // remote P2P uses 24fps; remote relay caps at 10fps.
   useEffect(() => {
     if (cefTab) return;
     if (!portalItem && !hasSpacePages) return;
-    const localFps = Math.min(120, Math.max(60, displayHz));
+    const localFps = Math.max(60, displayHz);
     const opts = isLocalHost
       ? { fps: localFps, maxWidth: 3840, quality: 84, showCursor: true }
       : isDirectLink
@@ -1435,7 +1436,7 @@ export function AiBrowserTabPane({
           width: w,
           height: h,
           dpr,
-          frameRate: Math.min(120, Math.max(60, displayHz)),
+          frameRate: Math.max(60, displayHz),
           ephemeral: Boolean(space?.profileId?.startsWith("ephemeral")),
         });
         setCefTab(created);

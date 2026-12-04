@@ -1010,7 +1010,7 @@ export class PortalManager {
     const portalId = w.portalId;
     if (!portalId) return;
     let lastErrCapAt = 0;
-    const intervalMs = Math.max(16, Math.round(1000 / Math.max(1, w.fps)));
+    const intervalMs = Math.max(2, Math.floor(1000 / Math.max(1, w.fps)));
     const pump = () => {
       if (this.streamWatchers.get(streamId) !== w) return;
       const curItem = this.items.get(portalId);
@@ -1166,7 +1166,7 @@ export class PortalManager {
       for (const [streamId, w] of this.streamWatchers) {
         if (w.portalId !== portalId) continue;
         if (typeof input.fps === "number" && Number.isFinite(input.fps)) {
-          w.fps = Math.min(60, Math.max(1, Math.round(input.fps)));
+          w.fps = Math.min(480, Math.max(1, Math.round(input.fps)));
         }
         if (typeof input.maxWidth === "number" && Number.isFinite(input.maxWidth)) {
           w.maxWidth = Math.min(2560, Math.max(480, Math.round(input.maxWidth)));
@@ -1319,7 +1319,7 @@ export class PortalManager {
     params: { portalId?: string; agent?: string; fps?: number; maxWidth?: number; quality?: number; showCursor?: boolean; binaryFrames?: boolean },
     send: (ev: PortalStreamEvent) => void,
   ): () => void {
-    const fps = Math.min(120, Math.max(1, Number(params.fps ?? (params.portalId ? 30 : 0)) || (params.portalId ? 30 : 0)));
+    const fps = Math.min(480, Math.max(1, Number(params.fps ?? (params.portalId ? 30 : 0)) || (params.portalId ? 30 : 0)));
     const maxWidth = Math.min(3840, Math.max(480, Number(params.maxWidth ?? 1600) || 1600));
     const quality = Math.min(92, Math.max(40, Number(params.quality ?? 72) || 72));
     const showCursor = typeof params.showCursor === "boolean" ? params.showCursor : true;

@@ -535,7 +535,7 @@ impl EngineState {
             cdp_ws_url: ws,
             gpu_accelerated: cfg!(feature = "accelerated_osr"),
             proprietary_codecs: cfg!(feature = "proprietary_codecs"),
-            max_frame_rate: 120,
+            max_frame_rate: 240,
             transport: "shm-bgra",
             profile_dir: self.config.profile_dir.to_string_lossy().into_owned(),
             tab_count: tabs.len(),
@@ -682,7 +682,7 @@ pub fn create_tab(req: CreateTabRequest) -> Result<TabSummary, String> {
     );
     let windowed = req.windowed.unwrap_or(false);
     let ephemeral = req.ephemeral.unwrap_or(false);
-    let target_fps = req.frame_rate.unwrap_or(120).clamp(30, 120) as i32;
+    let target_fps = req.frame_rate.unwrap_or(240).clamp(30, 480) as i32;
 
     // Atomic check-and-insert under a single lock so concurrent create calls never race.
     let tab = {

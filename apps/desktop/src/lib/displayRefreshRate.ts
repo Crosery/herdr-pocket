@@ -64,7 +64,7 @@ function probeViaRaf(sampleFrames = 18): Promise<number> {
     const step = (ts: number) => {
       if (lastTs > 0) {
         const dt = ts - lastTs;
-        if (dt >= 3 && dt <= 50) {
+        if (dt >= 2 && dt <= 50) {
           deltas.push(dt);
         }
       }

@@ -670,7 +670,25 @@ function SubLinkCard({
   );
 }
 
-/** Isolated 60-120fps leaf for expanded live thinking text (zero parent/sibling re-renders). */
+/** Quiet isolated elapsed-seconds indicator for active streaming thinking rows (0 parent re-renders). */
+const StreamingElapsed = memo(function StreamingElapsed({ active }: { active: boolean }) {
+  const startedAtRef = useRef<number>(Date.now());
+  const [sec, setSec] = useState(0);
+  useEffect(() => {
+    if (!active) return;
+    startedAtRef.current = Date.now();
+    setSec(0);
+    const id = window.setInterval(() => {
+      setSec(Math.max(1, Math.floor((Date.now() - startedAtRef.current) / 1000)));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [active]);
+  if (!active || sec < 1) return null;
+  const label = sec >= 60 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${sec}s`;
+  return <span className="chat-stream-elapsed mono">{label}</span>;
+});
+
+/** Isolated uncapped-Hz leaf for expanded live thinking text (zero parent/sibling re-renders). */
 const StreamingThinkingDetail = memo(function StreamingThinkingDetail({
   text,
   streaming,
@@ -682,28 +700,38 @@ const StreamingThinkingDetail = memo(function StreamingThinkingDetail({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedBottomRef = useRef(true);
   const prevLenRef = useRef(displayedText.length);
+  const [fadeEdges, setFadeEdges] = useState<{ top: boolean; bottom: boolean }>({ top: false, bottom: false });
+
+  const syncFadeEdges = useCallback((el: HTMLDivElement | null) => {
+    if (!el) return;
+    const top = el.scrollTop > 8;
+    const bottom = el.scrollHeight - el.scrollTop - el.clientHeight > 12;
+    setFadeEdges((prev) => (prev.top === top && prev.bottom === bottom ? prev : { top, bottom }));
+  }, []);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     pinnedBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 28;
-  }, []);
+    syncFadeEdges(el);
+  }, [syncFadeEdges]);
 
   useEffect(() => {
     const prevLen = prevLenRef.current;
     prevLenRef.current = displayedText.length;
-    if (!streaming || !pinnedBottomRef.current || displayedText.length <= prevLen) return;
     const el = scrollRef.current;
-    if (el && el.scrollHeight > el.clientHeight) {
+    if (!el) return;
+    if (streaming && pinnedBottomRef.current && displayedText.length > prevLen && el.scrollHeight > el.clientHeight) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [displayedText.length, streaming]);
+    syncFadeEdges(el);
+  }, [displayedText.length, streaming, syncFadeEdges]);
 
   const showCaret = streaming || isAnimating;
   return (
     <div
       ref={scrollRef}
-      className={`t3-thought-detail${showCaret ? " is-streaming" : ""}`}
+      className={`t3-thought-detail${showCaret ? " is-streaming" : ""}${fadeEdges.top ? " has-fade-top" : ""}${fadeEdges.bottom ? " has-fade-bottom" : ""}`}
       data-streaming={showCaret ? "true" : undefined}
       onScroll={handleScroll}
     >
@@ -779,6 +807,7 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
           {streaming ? "思考中…" : "思考过程"}
         </span>
         {streaming ? <span className="chat-stream-dot" aria-hidden="true" /> : null}
+        {streaming ? <StreamingElapsed active={streaming} /> : null}
         {!open ? <StreamingThinkingPreview text={row.text} streaming={streaming} /> : <span className="t3-work-preview" />}
         <ChevronRight size={13} className={`act-chev t3-work-chev${open ? " open" : ""}`} />
       </button>
@@ -787,7 +816,7 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
   );
 });
 
-/** Expandable thinking entry inside an ActivityGroup with live 60-120fps streaming & sticky user expand state. */
+/** Expandable thinking entry inside an ActivityGroup with live uncapped-Hz streaming & sticky user expand state. */
 const InlineThinkingEntry = memo(function InlineThinkingEntry({
   entryId,
   agentKey,
@@ -834,6 +863,7 @@ const InlineThinkingEntry = memo(function InlineThinkingEntry({
           {streaming ? "思考中…" : `思考过程${labelSuffix ?? ""}`}
         </span>
         {streaming ? <span className="chat-stream-dot" aria-hidden="true" /> : null}
+        {streaming ? <StreamingElapsed active={streaming} /> : null}
         {!open ? <StreamingThinkingPreview text={text} streaming={streaming} /> : <span className="t3-work-preview" />}
         <ChevronRight size={12} className={`act-chev t3-work-chev${open ? " open" : ""}`} />
       </button>
@@ -1142,7 +1172,11 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
 
       {!open && groupActive && livePreview ? (
         <div className="t3-work-live" title={livePreview}>
-          <span className="t3-live-shine truncate">{livePreview}</span>
+          {groupStreamingThinking && !row.activeStep ? (
+            <StreamingThinkingPreview text={row.latestThought ?? row.thoughts[row.thoughts.length - 1] ?? livePreview} streaming />
+          ) : (
+            <span className="t3-live-shine truncate">{livePreview}</span>
+          )}
         </div>
       ) : null}
 
@@ -1443,7 +1477,7 @@ const UserRowItem = memo(function UserRowItem({
   );
 });
 
-/** Isolated 60-120fps leaf for streaming assistant Markdown (stable prefix stays memoized; only tail re-parses). */
+/** Isolated uncapped-Hz leaf for streaming assistant Markdown (stable prefix stays memoized; only tail re-parses). */
 const StreamingAssistantBody = memo(function StreamingAssistantBody({
   targetText,
   streaming,

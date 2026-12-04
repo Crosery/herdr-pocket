@@ -3269,7 +3269,7 @@ export class CdpBrowserPool {
             width: normVp?.width ?? VIEWPORT_W,
             height: normVp?.height ?? VIEWPORT_H,
             dpr: normVp?.dpr ?? 2,
-            frameRate: 120,
+            frameRate: 240,
             ephemeral,
           }),
           signal: AbortSignal.timeout(8000),

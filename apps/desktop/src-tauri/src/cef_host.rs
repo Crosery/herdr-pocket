@@ -3204,7 +3204,7 @@ pub async fn cef_tab_create(mut req: CefCreateTabRequest) -> Result<CefTabSummar
         tab: CefTabSummary,
     }
     if req.frame_rate.is_none() {
-        req.frame_rate = Some(browser::cached_display_refresh_rate_hz().clamp(30, 120));
+        req.frame_rate = Some(browser::cached_display_refresh_rate_hz().max(30));
     }
     let body = serde_json::to_value(&req).map_err(|e| e.to_string())?;
     let reply: Reply = cef_post_json("/v1/tabs/create", &body).await?;

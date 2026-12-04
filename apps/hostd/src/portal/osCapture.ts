@@ -1186,7 +1186,7 @@ final class PortalEngine: @unchecked Sendable {
       return (2, Data(), "screen_recording_denied\\n")
     }
     let now = Date()
-    let clampedFps = max(1, min(60, fps))
+    let clampedFps = max(1, min(480, fps))
 
     var content: SCShareableContent
     do {
@@ -2821,11 +2821,11 @@ export class OsCaptureDriver {
     const quality = Math.max(40, Math.min(92, Math.round(opts?.quality ?? 72)));
     const showCursor = opts?.showCursor ?? true;
     const explicitFps = opts?.fps;
-    const fps = Math.max(1, Math.min(60, Math.round(explicitFps ?? 30)));
+    const fps = Math.max(1, Math.min(480, Math.round(explicitFps ?? 30)));
     const sinceNativeSeq = opts?.sinceNativeSeq;
     const skipBase64 = Boolean(opts?.skipBase64);
     const cacheKey = `${windowId}:${maxWidth}:${quality}:${showCursor ? 1 : 0}`;
-    const cacheTtlMs = explicitFps === undefined ? 45 : fps >= 45 ? 3 : fps >= 25 ? 6 : 16;
+    const cacheTtlMs = explicitFps === undefined ? 45 : fps >= 120 ? 1 : fps >= 45 ? 3 : fps >= 25 ? 6 : 16;
 
     const cached = !sinceNativeSeq ? this.lastFrameCache.get(cacheKey) : undefined;
     if (cached && cached.frame && !cached.frame.unchanged && Date.now() - cached.at < cacheTtlMs) {

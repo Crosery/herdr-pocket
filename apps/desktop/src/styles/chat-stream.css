@@ -1,26 +1,30 @@
-/* 60-120fps SSE streaming styles: live thinking pulse, expandable detail, and GPU-composited caret.
- * Strictly uses Pocket design tokens (light + dark contrast) and transform/opacity-only animations. */
+/* Uncapped-Hz SSE streaming styles: liquid-sheen live thinking, zero-jump airy reading card,
+ * and soft breathing orb indicator. Strictly uses Pocket design tokens (light + dark contrast,
+ * zero hardcoded pure hex literals) and GPU-composited animations with zero layout thrash. */
 
 .t3-thinking-block.is-streaming > .t3-work-row {
   background: color-mix(in srgb, var(--accent-soft) 52%, transparent);
+  border-radius: 10px;
+  transition: background-color 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .t3-thinking-block.is-streaming > .t3-work-row:hover {
-  background: color-mix(in srgb, var(--accent-soft) 78%, transparent);
+  background: color-mix(in srgb, var(--accent-soft) 80%, transparent);
 }
 
 .t3-work-ic.thinking.is-streaming {
   position: relative;
-  background: var(--accent-soft);
+  background: color-mix(in srgb, var(--accent-soft) 92%, transparent);
   color: var(--accent-text);
+  border-radius: 7px;
 }
 
 .t3-work-ic.thinking.is-streaming::after {
   content: "";
   position: absolute;
   inset: -2px;
-  border-radius: 8px;
-  border: 1.5px solid var(--primary);
+  border-radius: 9px;
+  border: 1.5px solid color-mix(in srgb, var(--accent-text) 55%, var(--primary));
   opacity: 0;
   pointer-events: none;
   will-change: transform, opacity;
@@ -28,30 +32,77 @@
 
 .t3-work-title.is-streaming {
   color: var(--accent-text);
+  font-weight: 600;
+  letter-spacing: 0.01em;
 }
 
 .t3-work-preview.is-streaming {
   color: var(--muted);
+  font-size: calc(12.25px * var(--ts, 1));
+  -webkit-mask-image: linear-gradient(90deg, rgb(0 0 0 / 1) 0%, rgb(0 0 0 / 1) 84%, transparent 100%);
+  mask-image: linear-gradient(90deg, rgb(0 0 0 / 1) 0%, rgb(0 0 0 / 1) 84%, transparent 100%);
 }
 
 .chat-stream-dot {
-  width: 6px;
-  height: 6px;
+  width: 5.5px;
+  height: 5.5px;
   flex: none;
   border-radius: 999px;
-  background: var(--primary);
+  background: var(--accent-text);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--accent-text) 16%, transparent);
   opacity: 0.9;
   will-change: transform, opacity;
 }
 
-.t3-thought-detail.is-streaming {
-  border-left-color: color-mix(in srgb, var(--primary) 62%, var(--divider));
-  background: color-mix(in srgb, var(--surface-2) 68%, transparent);
-  border-radius: 0 8px 8px 0;
-  padding: 5px 10px 6px 12px;
+.chat-stream-elapsed {
+  flex: none;
+  font-size: calc(11px * var(--ts, 1));
+  font-variant-numeric: tabular-nums;
+  color: var(--faint);
+  letter-spacing: 0.01em;
+}
+
+/* Shared spacious reading-card geometry for BOTH live and settled thinking blocks so
+ * finishing a thinking phase transitions softly in color with ZERO height/padding jump. */
+.t3-thinking-block > .t3-thought-detail,
+.t3-inline-think-block > .t3-thought-detail {
+  margin: 5px 0 6px 15px;
+  max-height: 320px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  border: 1px solid color-mix(in srgb, var(--divider) 84%, transparent);
+  border-left: 2.5px solid color-mix(in srgb, var(--primary) 26%, var(--divider));
+  background: color-mix(in srgb, var(--surface-2) 64%, transparent);
+  border-radius: 4px 10px 10px 4px;
+  padding: 10px 14px 12px 14px;
+  font-size: calc(12.5px * var(--ts, 1));
+  line-height: 1.72;
+  letter-spacing: 0.008em;
   color: var(--muted);
   overflow-wrap: anywhere;
   contain: layout style;
+  transition: border-color 260ms ease, background-color 260ms ease;
+}
+
+.t3-thought-detail.is-streaming {
+  border-color: color-mix(in srgb, var(--accent-text) 18%, var(--divider));
+  border-left-color: color-mix(in srgb, var(--accent-text) 62%, var(--divider));
+  background: color-mix(in srgb, var(--surface-2) 82%, var(--accent-soft));
+}
+
+.t3-thought-detail.has-fade-top {
+  -webkit-mask-image: linear-gradient(180deg, transparent 0%, rgb(0 0 0 / 1) 18px, rgb(0 0 0 / 1) 100%);
+  mask-image: linear-gradient(180deg, transparent 0%, rgb(0 0 0 / 1) 18px, rgb(0 0 0 / 1) 100%);
+}
+
+.t3-thought-detail.has-fade-bottom {
+  -webkit-mask-image: linear-gradient(180deg, rgb(0 0 0 / 1) 0%, rgb(0 0 0 / 1) calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(180deg, rgb(0 0 0 / 1) 0%, rgb(0 0 0 / 1) calc(100% - 18px), transparent 100%);
+}
+
+.t3-thought-detail.has-fade-top.has-fade-bottom {
+  -webkit-mask-image: linear-gradient(180deg, transparent 0%, rgb(0 0 0 / 1) 18px, rgb(0 0 0 / 1) calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(180deg, transparent 0%, rgb(0 0 0 / 1) 18px, rgb(0 0 0 / 1) calc(100% - 18px), transparent 100%);
 }
 
 /* Inline thinking entries inside an expanded ActivityGroup */
@@ -64,20 +115,21 @@
 .t3-inline-think-row {
   flex: 1 1 0;
   min-width: 0;
-  min-height: 26px;
-  padding: 2px 6px;
+  min-height: 28px;
+  padding: 3px 8px;
   border: 0;
-  border-radius: 6px;
+  border-radius: 8px;
   background: transparent;
   color: var(--muted);
   display: flex;
   align-items: center;
   gap: 7px;
   font-size: calc(12.5px * var(--ts, 1));
-  line-height: 1.45;
+  line-height: 1.48;
   text-align: left;
   cursor: pointer;
   user-select: none;
+  transition: background-color 180ms ease, color 180ms ease;
 }
 
 .t3-inline-think-row:hover {
@@ -86,14 +138,14 @@
 }
 
 .t3-inline-think-row.is-streaming {
-  background: color-mix(in srgb, var(--accent-soft) 48%, transparent);
+  background: color-mix(in srgb, var(--accent-soft) 52%, transparent);
 }
 
 .t3-inline-think-ic {
   width: 18px;
   height: 18px;
   flex: none;
-  border-radius: 5px;
+  border-radius: 6px;
   display: grid;
   place-items: center;
   color: var(--muted);
@@ -131,42 +183,44 @@
   contain: layout style;
 }
 
-/* Crisp GPU-composited streaming caret (opacity-only animation, zero layout shift) */
+/* Soft breathing orb indicator (comfortable on the eyes, zero harsh terminal blink) */
 .chat-stream-caret {
   display: inline-block;
-  width: 2px;
-  height: 1.05em;
-  margin-left: 2px;
-  border-radius: 1.5px;
-  background: var(--primary);
-  vertical-align: -0.16em;
+  width: 6px;
+  height: 6px;
+  margin-left: 5px;
+  border-radius: 999px;
+  background: var(--accent-text);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-text) 16%, transparent);
+  vertical-align: 0.08em;
   pointer-events: none;
-  will-change: opacity;
+  will-change: transform, opacity;
 }
 
 .chat-stream-caret-block {
-  margin-top: 3px;
-  margin-left: 0;
-  height: 13px;
-  width: 2.5px;
+  margin-top: 6px;
+  margin-left: 2px;
+  width: 6.5px;
+  height: 6.5px;
 }
 
-/* Inline caret directly after streaming paragraph or list text without touching RichMarkdown */
+/* Inline breathing orb directly after streaming paragraph or list text without touching RichMarkdown */
 .chat-stream-tail.is-streaming .md-root > .md-p:last-child::after,
 .chat-stream-tail.is-streaming .md-root > .md-li:last-child > span:last-child::after {
   content: "";
   display: inline-block;
-  width: 2px;
-  height: 1.05em;
-  margin-left: 2px;
-  border-radius: 1.5px;
-  background: var(--primary);
-  vertical-align: -0.16em;
+  width: 6px;
+  height: 6px;
+  margin-left: 5px;
+  border-radius: 999px;
+  background: var(--accent-text);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-text) 16%, transparent);
+  vertical-align: 0.08em;
   pointer-events: none;
-  will-change: opacity;
+  will-change: transform, opacity;
 }
 
-/* Hide fallback block caret whenever the inline paragraph/list caret is already displayed */
+/* Hide fallback block orb whenever the inline paragraph/list orb is already displayed */
 @supports selector(:has(*)) {
   .t3-assistant-body.is-streaming:has(.chat-stream-tail.is-streaming .md-root > .md-p:last-child) > .chat-stream-caret-block,
   .t3-assistant-body.is-streaming:has(.chat-stream-tail.is-streaming .md-root > .md-li:last-child) > .chat-stream-caret-block {
@@ -176,15 +230,15 @@
 
 @keyframes chatStreamPulseRing {
   0% {
-    transform: scale(0.92);
-    opacity: 0.55;
+    transform: scale(0.94);
+    opacity: 0.45;
   }
-  70% {
-    transform: scale(1.22);
+  75% {
+    transform: scale(1.24);
     opacity: 0;
   }
   100% {
-    transform: scale(1.22);
+    transform: scale(1.24);
     opacity: 0;
   }
 }
@@ -193,48 +247,137 @@
   0%,
   100% {
     transform: scale(0.86);
-    opacity: 0.45;
+    opacity: 0.44;
   }
   50% {
-    transform: scale(1.12);
-    opacity: 1;
+    transform: scale(1.08);
+    opacity: 0.94;
   }
 }
 
-@keyframes chatStreamCaretBlink {
+@keyframes chatStreamOrbBreath {
   0%,
-  45% {
-    opacity: 1;
+  100% {
+    transform: scale(0.86);
+    opacity: 0.38;
   }
-  55%,
-  95% {
-    opacity: 0.18;
+  50% {
+    transform: scale(1.08);
+    opacity: 0.94;
+  }
+}
+
+@keyframes chatStreamSheen {
+  0% {
+    background-position: 120% 0;
   }
   100% {
+    background-position: -120% 0;
+  }
+}
+
+@keyframes chatStreamRevealIn {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
     opacity: 1;
+    transform: translateY(0);
   }
 }
 
 @media (prefers-reduced-motion: no-preference) {
   .t3-work-ic.thinking.is-streaming::after {
-    animation: chatStreamPulseRing 1.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+    animation: chatStreamPulseRing 2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
   }
 
   .chat-stream-dot {
-    animation: chatStreamDotPulse 1.4s ease-in-out infinite;
+    animation: chatStreamDotPulse 1.65s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+  }
+
+  .t3-work-title.is-streaming,
+  .t3-inline-think-title.is-streaming {
+    background-image: linear-gradient(
+      100deg,
+      var(--accent-text) 0%,
+      var(--accent-text) 34%,
+      color-mix(in srgb, var(--accent-text) 34%, var(--surface)) 50%,
+      var(--accent-text) 66%,
+      var(--accent-text) 100%
+    );
+    background-size: 240% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    animation: chatStreamSheen 2.4s linear infinite;
+  }
+
+  .t3-thinking-block > .t3-thought-detail.is-streaming,
+  .t3-inline-think-block > .t3-thought-detail.is-streaming {
+    animation: chatStreamRevealIn 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
   .chat-stream-caret,
   .chat-stream-tail.is-streaming .md-root > .md-p:last-child::after,
   .chat-stream-tail.is-streaming .md-root > .md-li:last-child > span:last-child::after {
-    animation: chatStreamCaretBlink 0.9s ease-in-out infinite;
+    animation: chatStreamOrbBreath 1.45s cubic-bezier(0.45, 0, 0.55, 1) infinite;
   }
+}
+
+/* Pause background compositing when blurred/idle and never freeze finite reveal invisible */
+:root[data-idle] .t3-work-ic.thinking.is-streaming::after,
+:root[data-calm] .t3-work-ic.thinking.is-streaming::after,
+:root[data-blurred] .t3-work-ic.thinking.is-streaming::after,
+:root[data-user-idle] .t3-work-ic.thinking.is-streaming::after,
+:root[data-idle] .chat-stream-dot,
+:root[data-calm] .chat-stream-dot,
+:root[data-blurred] .chat-stream-dot,
+:root[data-user-idle] .chat-stream-dot,
+:root[data-idle] .chat-stream-caret,
+:root[data-calm] .chat-stream-caret,
+:root[data-blurred] .chat-stream-caret,
+:root[data-user-idle] .chat-stream-caret,
+:root[data-idle] .chat-stream-tail.is-streaming .md-root > .md-p:last-child::after,
+:root[data-calm] .chat-stream-tail.is-streaming .md-root > .md-p:last-child::after,
+:root[data-blurred] .chat-stream-tail.is-streaming .md-root > .md-p:last-child::after,
+:root[data-user-idle] .chat-stream-tail.is-streaming .md-root > .md-p:last-child::after,
+:root[data-idle] .chat-stream-tail.is-streaming .md-root > .md-li:last-child > span:last-child::after,
+:root[data-calm] .chat-stream-tail.is-streaming .md-root > .md-li:last-child > span:last-child::after,
+:root[data-blurred] .chat-stream-tail.is-streaming .md-root > .md-li:last-child > span:last-child::after,
+:root[data-user-idle] .chat-stream-tail.is-streaming .md-root > .md-li:last-child > span:last-child::after,
+html[data-app-focused="false"] .t3-thought-detail.is-streaming,
+:root[data-idle] .t3-thought-detail.is-streaming,
+:root[data-calm] .t3-thought-detail.is-streaming,
+:root[data-blurred] .t3-thought-detail.is-streaming,
+:root[data-user-idle] .t3-thought-detail.is-streaming {
+  animation: none !important;
+}
+
+:root[data-idle] .t3-work-title.is-streaming,
+:root[data-calm] .t3-work-title.is-streaming,
+:root[data-blurred] .t3-work-title.is-streaming,
+:root[data-user-idle] .t3-work-title.is-streaming,
+:root[data-idle] .t3-inline-think-title.is-streaming,
+:root[data-calm] .t3-inline-think-title.is-streaming,
+:root[data-blurred] .t3-inline-think-title.is-streaming,
+:root[data-user-idle] .t3-inline-think-title.is-streaming {
+  animation: none !important;
+  background-image: none;
+  -webkit-text-fill-color: unset;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .t3-work-ic.thinking.is-streaming::after {
     animation: none;
-    opacity: 0.35;
+    opacity: 0.32;
+  }
+
+  .t3-work-title.is-streaming,
+  .t3-inline-think-title.is-streaming {
+    animation: none;
+    background-image: none;
+    -webkit-text-fill-color: unset;
   }
 
   .chat-stream-dot,
@@ -242,17 +385,41 @@
   .chat-stream-tail.is-streaming .md-root > .md-p:last-child::after,
   .chat-stream-tail.is-streaming .md-root > .md-li:last-child > span:last-child::after {
     animation: none;
-    opacity: 0.9;
+    opacity: 0.85;
   }
 }
 
 /* Dark theme contrast tuning */
 :root[data-theme="dark"] .t3-thinking-block.is-streaming > .t3-work-row,
 :root[data-theme="dark"] .t3-inline-think-row.is-streaming {
-  background: color-mix(in srgb, var(--accent-soft) 68%, transparent);
+  background: color-mix(in srgb, var(--accent-soft) 64%, transparent);
+}
+
+:root[data-theme="dark"] .t3-thinking-block > .t3-thought-detail,
+:root[data-theme="dark"] .t3-inline-think-block > .t3-thought-detail {
+  background: color-mix(in srgb, var(--surface-2) 74%, transparent);
 }
 
 :root[data-theme="dark"] .t3-thought-detail.is-streaming {
-  border-left-color: color-mix(in srgb, var(--primary) 72%, var(--divider));
-  background: color-mix(in srgb, var(--surface-2) 82%, transparent);
+  border-color: color-mix(in srgb, var(--accent-text) 24%, var(--divider));
+  border-left-color: color-mix(in srgb, var(--accent-text) 72%, var(--divider));
+  background: color-mix(in srgb, var(--surface-2) 86%, var(--accent-soft));
+}
+
+:root[data-theme="dark"] .t3-work-title.is-streaming,
+:root[data-theme="dark"] .t3-inline-think-title.is-streaming {
+  background-image: linear-gradient(
+    100deg,
+    var(--accent-text) 0%,
+    var(--accent-text) 34%,
+    color-mix(in srgb, var(--accent-text) 22%, var(--ink)) 50%,
+    var(--accent-text) 66%,
+    var(--accent-text) 100%
+  );
+}
+
+:root[data-theme="dark"] .chat-stream-caret,
+:root[data-theme="dark"] .chat-stream-tail.is-streaming .md-root > .md-p:last-child::after,
+:root[data-theme="dark"] .chat-stream-tail.is-streaming .md-root > .md-li:last-child > span:last-child::after {
+  box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--accent-text) 24%, transparent);
 }

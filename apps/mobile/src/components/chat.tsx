@@ -376,29 +376,32 @@ const StreamingPulseDot = memo(function StreamingPulseDot() {
   );
 });
 
-/** Lightweight native-driven streaming caret for active SSE output. */
+/** Soft native-driven breathing orb indicator for comfortable active SSE output. */
 const StreamingCaret = memo(function StreamingCaret() {
   const p = usePalette();
-  const opacity = useRef(new Animated.Value(1)).current;
+  const anim = useRef(new Animated.Value(0)).current;
   useEffect(() => {
     const loop = Animated.loop(
       Animated.sequence([
-        Animated.timing(opacity, { toValue: 0.18, duration: 420, useNativeDriver: true }),
-        Animated.timing(opacity, { toValue: 1, duration: 420, useNativeDriver: true }),
+        Animated.timing(anim, { toValue: 1, duration: 680, useNativeDriver: true }),
+        Animated.timing(anim, { toValue: 0, duration: 680, useNativeDriver: true }),
       ]),
     );
     loop.start();
     return () => loop.stop();
-  }, [opacity]);
+  }, [anim]);
+  const opacity = anim.interpolate({ inputRange: [0, 1], outputRange: [0.38, 0.94] });
+  const scale = anim.interpolate({ inputRange: [0, 1], outputRange: [0.86, 1.08] });
   return (
     <Animated.View
       style={{
-        width: 2.5,
-        height: 14,
-        borderRadius: 1.5,
+        width: 6.5,
+        height: 6.5,
+        borderRadius: 999,
         backgroundColor: p.primary,
         opacity,
-        marginTop: 2,
+        transform: [{ scale }],
+        marginTop: 5,
       }}
     />
   );
@@ -436,7 +439,7 @@ function useMobileStreamInstant(): boolean {
   return instant;
 }
 
-/** Isolated 60-120fps leaf for streaming assistant replies with memoized stable Markdown prefix. */
+/** Isolated uncapped-Hz leaf for streaming assistant replies with memoized stable Markdown prefix. */
 const StreamingMobileAssistantBody = memo(function StreamingMobileAssistantBody({
   text,
   streaming,
@@ -545,7 +548,7 @@ const AssistantBlock = memo(function AssistantBlock({
   );
 });
 
-/** Isolated 60-120fps leaf for expanded live thinking text on Mobile. */
+/** Isolated uncapped-Hz leaf for expanded live thinking text on Mobile (zero jump on settle). */
 const StreamingMobileThinkingBody = memo(function StreamingMobileThinkingBody({
   text,
   streaming,
@@ -561,19 +564,23 @@ const StreamingMobileThinkingBody = memo(function StreamingMobileThinkingBody({
     <View
       style={{
         marginLeft: 14,
-        paddingLeft: 11,
-        paddingVertical: showCaret ? 4 : 0,
-        paddingRight: showCaret ? 8 : 0,
-        marginTop: 3,
-        marginBottom: 4,
-        borderLeftWidth: 2,
+        paddingLeft: 12,
+        paddingVertical: 9,
+        paddingRight: 12,
+        marginTop: 5,
+        marginBottom: 6,
+        borderLeftWidth: 2.5,
         borderLeftColor: showCaret ? p.primary : p.divider,
-        borderTopRightRadius: showCaret ? radius.xs : 0,
-        borderBottomRightRadius: showCaret ? radius.xs : 0,
-        backgroundColor: showCaret ? p.surface2 : "transparent",
+        borderWidth: 1,
+        borderColor: p.divider,
+        borderTopRightRadius: radius.sm,
+        borderBottomRightRadius: radius.sm,
+        borderTopLeftRadius: 4,
+        borderBottomLeftRadius: 4,
+        backgroundColor: p.surface2,
       }}
     >
-      <Text selectable style={{ color: p.muted, fontSize: 12.5, lineHeight: 18.5 }}>
+      <Text selectable style={{ color: p.muted, fontSize: 12.5, lineHeight: 21 }}>
         {displayedText}
       </Text>
       {showCaret ? <StreamingCaret /> : null}

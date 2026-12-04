@@ -5,7 +5,7 @@ export interface SmoothStreamOptions {
   targetLagMs?: number;
   /** Minimum steady reveal speed in UTF-16 code units/sec (default: 140). */
   minCharsPerSec?: number;
-  /** Maximum catch-up speed in UTF-16 code units/sec for bursts (default: 8000). */
+  /** Maximum catch-up speed in UTF-16 code units/sec for bursts (default: Infinity / uncapped). */
   maxCharsPerSec?: number;
   /** Maximum single-frame dt clamp (ms) to prevent jumps after suspend (default: 50ms). */
   maxFrameDtMs?: number;
@@ -45,7 +45,7 @@ export interface CollapsibleToggleState {
 
 const DEFAULT_TARGET_LAG_MS = 140;
 const DEFAULT_MIN_CHARS_PER_SEC = 140;
-const DEFAULT_MAX_CHARS_PER_SEC = 8000;
+const DEFAULT_MAX_CHARS_PER_SEC = Number.POSITIVE_INFINITY;
 const DEFAULT_MAX_FRAME_DT_MS = 50;
 const NOMINAL_FIRST_FRAME_DT_MS = 8.333;
 
@@ -324,17 +324,22 @@ export function stepSmoothStream(
 
   const targetLagMs = finiteOption(opts?.targetLagMs, DEFAULT_TARGET_LAG_MS, 24);
   const minCharsPerSec = finiteOption(opts?.minCharsPerSec, DEFAULT_MIN_CHARS_PER_SEC, 10);
-  const maxCharsPerSec = Math.max(
-    minCharsPerSec,
-    finiteOption(opts?.maxCharsPerSec, DEFAULT_MAX_CHARS_PER_SEC, minCharsPerSec),
-  );
+  const maxCharsPerSec =
+    typeof opts?.maxCharsPerSec === "number" && Number.isFinite(opts.maxCharsPerSec)
+      ? Math.max(minCharsPerSec, opts.maxCharsPerSec)
+      : DEFAULT_MAX_CHARS_PER_SEC;
 
   const backlog = targetLen - curLen;
-  const catchupCharsPerSec = (backlog / targetLagMs) * 1000;
-  const charsPerSec = Math.min(maxCharsPerSec, Math.max(minCharsPerSec, catchupCharsPerSec));
+  // Uncapped analytical exponential ease-out: frame-rate independent across 60/90/120/144/240Hz+.
+  const easedFrameChars = dtMs > 0 ? backlog * (1 - Math.exp(-dtMs / targetLagMs)) : 0;
+  const minFrameChars = (minCharsPerSec * dtMs) / 1000;
+  const rawFrameChars = Math.max(minFrameChars, easedFrameChars);
+  const frameChars = Number.isFinite(maxCharsPerSec)
+    ? Math.min((maxCharsPerSec * dtMs) / 1000, rawFrameChars)
+    : rawFrameChars;
 
   const prevCarry = Number.isFinite(state.carry) && state.carry > 0 ? state.carry : 0;
-  const budget = prevCarry + (charsPerSec * dtMs) / 1000;
+  const budget = prevCarry + frameChars;
   const wholeStep = Number.isFinite(budget) ? Math.floor(budget) : 0;
   const nextCarry = Number.isFinite(budget) ? (wholeStep > 0 ? budget - wholeStep : budget) : 0;
 
