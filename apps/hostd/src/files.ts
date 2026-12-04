@@ -851,6 +851,72 @@ function parseMutationRelPath(
   return { raw, parts, rel: parts.join("/") };
 }
 
+const WIN_TRANSIENT_RENAME_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const DEFAULT_WIN_RENAME_DELAYS_MS = [5, 10, 15, 25, 35, 50, 60, 80];
+const writePathLocks = new Map<string, Promise<void>>();
+
+/**
+ * Serializes concurrent in-process mutations targeting the same file path so Windows NTFS
+ * atomic renames (`MoveFileExW`) never collide with sibling writers or `expectedMtime` checks.
+ */
+export async function withWritePathLock<T>(
+  pathKey: string,
+  fn: () => Promise<T>,
+  platform: NodeJS.Platform = process.platform,
+): Promise<T> {
+  const key = platform === "win32" ? pathKey.toLowerCase() : pathKey;
+  const prev = writePathLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => current);
+  writePathLocks.set(key, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (writePathLocks.get(key) === tail) {
+      writePathLocks.delete(key);
+    }
+  }
+}
+
+/**
+ * Replaces `to` with `from` via `rename`, retrying transient Windows NTFS sharing/AV locks
+ * (`EPERM` / `EACCES` / `EBUSY`) with bounded backoff. Non-Windows platforms execute once directly.
+ */
+export async function renameWithTransientRetry(
+  from: string,
+  to: string,
+  opts?: {
+    platform?: NodeJS.Platform;
+    renameFn?: (a: string, b: string) => Promise<void>;
+    delaysMs?: number[];
+  },
+): Promise<void> {
+  const platform = opts?.platform ?? process.platform;
+  const renameFn = opts?.renameFn ?? rename;
+  if (platform !== "win32") {
+    await renameFn(from, to);
+    return;
+  }
+  const delays = opts?.delaysMs ?? DEFAULT_WIN_RENAME_DELAYS_MS;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await renameFn(from, to);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (!code || !WIN_TRANSIENT_RENAME_CODES.has(code) || attempt >= delays.length) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, delays[attempt]!));
+    }
+  }
+}
+
 /**
  * Atomically writes UTF-8 text content to a file inside `root`.
  * Strictly confined to `realRoot`: rejects path traversal, external/dangling symlinks,
@@ -917,97 +983,108 @@ export async function writeFileContent(
     throw new FilesError("forbidden", "这是受保护的敏感文件，禁止写入");
   }
 
-  let realTarget = candidate;
-  let existingMode: number | undefined;
-  let existingSt: Awaited<ReturnType<typeof stat>> | null = null;
+  return withWritePathLock(candidate, async () => {
+    let realTarget = candidate;
+    let existingMode: number | undefined;
+    let existingSt: Awaited<ReturnType<typeof stat>> | null = null;
 
-  let lst: Awaited<ReturnType<typeof lstat>> | null = null;
-  try {
-    lst = await lstat(candidate);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code !== "ENOENT") {
-      if (code === "EACCES" || code === "EPERM") throw new FilesError("forbidden", "没有权限访问目标文件");
-      throw err;
-    }
-  }
-
-  if (lst) {
-    if (lst.isSymbolicLink()) {
-      const resolvedLink = await realpath(candidate).catch(() => null);
-      if (!resolvedLink) {
-        throw new FilesError("forbidden", "不能通过无效符号链接写入文件");
+    let lst: Awaited<ReturnType<typeof lstat>> | null = null;
+    try {
+      lst = await lstat(candidate);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT") {
+        if (code === "EACCES" || code === "EPERM") throw new FilesError("forbidden", "没有权限访问目标文件");
+        throw err;
       }
-      if (!inside(realRoot, resolvedLink)) {
-        throw new FilesError("forbidden", "这个链接指向工作目录以外，禁止写入");
+    }
+
+    if (lst) {
+      if (lst.isSymbolicLink()) {
+        const resolvedLink = await realpath(candidate).catch(() => null);
+        if (!resolvedLink) {
+          throw new FilesError("forbidden", "不能通过无效符号链接写入文件");
+        }
+        if (!inside(realRoot, resolvedLink)) {
+          throw new FilesError("forbidden", "这个链接指向工作目录以外，禁止写入");
+        }
+        const linkParts = relative(realRoot, resolvedLink).split(sep).filter(Boolean);
+        if (
+          linkParts.some(isMutationProtectedName) ||
+          isMutationProtectedName(basename(resolvedLink)) ||
+          isPrivateAgentCredentialsPath(resolvedLink) ||
+          realPrivates.some((dir) => inside(dir, resolvedLink))
+        ) {
+          throw new FilesError("forbidden", "这个链接指向受保护的敏感文件，禁止写入");
+        }
+        const linkSt = await stat(resolvedLink);
+        if (linkSt.isDirectory()) throw new FilesError("bad_request", "这是一个目录，不能按文件写入");
+        if (!linkSt.isFile()) throw new FilesError("bad_request", "这不是普通文件，无法写入");
+        realTarget = resolvedLink;
+        existingSt = linkSt;
+      } else if (lst.isDirectory()) {
+        throw new FilesError("bad_request", "这是一个目录，不能按文件写入");
+      } else if (!lst.isFile()) {
+        throw new FilesError("bad_request", "这不是普通文件，无法写入");
+      } else {
+        existingSt = lst;
       }
-      const linkParts = relative(realRoot, resolvedLink).split(sep).filter(Boolean);
-      if (
-        linkParts.some(isMutationProtectedName) ||
-        isMutationProtectedName(basename(resolvedLink)) ||
-        isPrivateAgentCredentialsPath(resolvedLink) ||
-        realPrivates.some((dir) => inside(dir, resolvedLink))
-      ) {
-        throw new FilesError("forbidden", "这个链接指向受保护的敏感文件，禁止写入");
+      existingMode = existingSt.mode & 0o777;
+    }
+
+    const performWrite = async (): Promise<RpcResult<"files.write">> => {
+      if (realTarget !== candidate) {
+        // Re-read current stat under the target's lock when writing through a symlink.
+        existingSt = await stat(realTarget).catch(() => null);
+        existingMode = existingSt ? existingSt.mode & 0o777 : undefined;
       }
-      const linkSt = await stat(resolvedLink);
-      if (linkSt.isDirectory()) throw new FilesError("bad_request", "这是一个目录，不能按文件写入");
-      if (!linkSt.isFile()) throw new FilesError("bad_request", "这不是普通文件，无法写入");
-      realTarget = resolvedLink;
-      existingSt = linkSt;
-    } else if (lst.isDirectory()) {
-      throw new FilesError("bad_request", "这是一个目录，不能按文件写入");
-    } else if (!lst.isFile()) {
-      throw new FilesError("bad_request", "这不是普通文件，无法写入");
-    } else {
-      existingSt = lst;
-    }
-    existingMode = existingSt.mode & 0o777;
-  }
+      const hasExpectedMtime = typeof p.expectedMtime === "number" && Number.isFinite(p.expectedMtime);
+      if (hasExpectedMtime && !p.force) {
+        if (!existingSt) {
+          throw new FilesError("conflict", "文件已被外部删除或修改，请先重新加载或选择覆盖保存");
+        }
+        if (Math.round(Number(existingSt.mtimeMs)) !== Math.round(p.expectedMtime!)) {
+          throw new FilesError("conflict", "文件已被外部修改，请先重新加载或选择覆盖保存");
+        }
+      }
 
-  const hasExpectedMtime = typeof p.expectedMtime === "number" && Number.isFinite(p.expectedMtime);
-  if (hasExpectedMtime && !p.force) {
-    if (!existingSt) {
-      throw new FilesError("conflict", "文件已被外部删除或修改，请先重新加载或选择覆盖保存");
-    }
-    if (Math.round(existingSt.mtimeMs) !== Math.round(p.expectedMtime!)) {
-      throw new FilesError("conflict", "文件已被外部修改，请先重新加载或选择覆盖保存");
-    }
-  }
+      const targetDir = dirname(realTarget);
+      const tmpPath = join(
+        targetDir,
+        `.herdr-pocket-tmp-${process.pid}-${Date.now()}-${randomBytes(6).toString("hex")}`,
+      );
+      let fh: FileHandle | null = null;
+      try {
+        fh = await open(tmpPath, "wx", existingMode ?? 0o644);
+        await fh.writeFile(buf);
+        await fh.sync().catch(() => {});
+        await fh.close();
+        fh = null;
+        if (existingMode !== undefined && process.platform !== "win32") {
+          await chmod(tmpPath, existingMode).catch(() => {});
+        }
+        await renameWithTransientRetry(tmpPath, realTarget);
+      } catch (err) {
+        if (fh) await fh.close().catch(() => {});
+        await unlink(tmpPath).catch(() => {});
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "EACCES" || code === "EPERM" || code === "EROFS") {
+          throw new FilesError("forbidden", "没有权限写入这个文件");
+        }
+        throw err;
+      }
 
-  const targetDir = dirname(realTarget);
-  const tmpPath = join(
-    targetDir,
-    `.herdr-pocket-tmp-${process.pid}-${Date.now()}-${randomBytes(6).toString("hex")}`,
-  );
-  let fh: FileHandle | null = null;
-  try {
-    fh = await open(tmpPath, "wx", existingMode ?? 0o644);
-    await fh.writeFile(buf);
-    await fh.sync().catch(() => {});
-    await fh.close();
-    fh = null;
-    if (existingMode !== undefined && process.platform !== "win32") {
-      await chmod(tmpPath, existingMode).catch(() => {});
-    }
-    await rename(tmpPath, realTarget);
-  } catch (err) {
-    if (fh) await fh.close().catch(() => {});
-    await unlink(tmpPath).catch(() => {});
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "EACCES" || code === "EPERM" || code === "EROFS") {
-      throw new FilesError("forbidden", "没有权限写入这个文件");
-    }
-    throw err;
-  }
+      const afterSt = await stat(realTarget);
+      invalidateSmartResolveCache(realRoot, realTarget);
+      return {
+        path: rel,
+        size: afterSt.size,
+        mtime: Math.round(afterSt.mtimeMs),
+      };
+    };
 
-  const afterSt = await stat(realTarget);
-  invalidateSmartResolveCache(realRoot, realTarget);
-  return {
-    path: rel,
-    size: afterSt.size,
-    mtime: Math.round(afterSt.mtimeMs),
-  };
+    return realTarget === candidate ? performWrite() : withWritePathLock(realTarget, performWrite);
+  });
 }
 
 /**
