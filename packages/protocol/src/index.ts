@@ -14,6 +14,7 @@
  */
 
 import type { TerminalChoiceOption } from "./askQuestion.ts";
+import { getWasmChaChaKernel } from "./chachaWasm.ts";
 import type { SlashCommandEffect, SlashCommandItem } from "./slash.ts";
 
 export const PROTOCOL_VERSION = 1;
@@ -4786,6 +4787,10 @@ export const jsChaCha20Poly1305: DirectAead = {
     if (key.length !== 32 || nonce.length !== 12) {
       throw new Error("ChaCha20-Poly1305 requires a 32-byte key and 12-byte nonce");
     }
+    const wasm = getWasmChaChaKernel();
+    if (wasm && plain.length <= wasm.maxFrameBytes) {
+      return wasm.seal(key, nonce, plain);
+    }
     const k0 = u32le(key, 0) | 0, k1 = u32le(key, 4) | 0, k2 = u32le(key, 8) | 0, k3 = u32le(key, 12) | 0;
     const k4 = u32le(key, 16) | 0, k5 = u32le(key, 20) | 0, k6 = u32le(key, 24) | 0, k7 = u32le(key, 28) | 0;
     const n0 = u32le(nonce, 0) | 0, n1 = u32le(nonce, 4) | 0, n2 = u32le(nonce, 8) | 0;
@@ -4798,6 +4803,10 @@ export const jsChaCha20Poly1305: DirectAead = {
   },
   open(key, nonce, sealed) {
     if (key.length !== 32 || nonce.length !== 12 || sealed.length < 16) return null;
+    const wasm = getWasmChaChaKernel();
+    if (wasm && sealed.length - 16 <= wasm.maxFrameBytes) {
+      return wasm.open(key, nonce, sealed);
+    }
     const k0 = u32le(key, 0) | 0, k1 = u32le(key, 4) | 0, k2 = u32le(key, 8) | 0, k3 = u32le(key, 12) | 0;
     const k4 = u32le(key, 16) | 0, k5 = u32le(key, 20) | 0, k6 = u32le(key, 24) | 0, k7 = u32le(key, 28) | 0;
     const n0 = u32le(nonce, 0) | 0, n1 = u32le(nonce, 4) | 0, n2 = u32le(nonce, 8) | 0;
@@ -5052,7 +5061,7 @@ export function utf8Decode(b: Uint8Array): string {
 // Conversation Event Ordering & Model-Switch Parsing
 // ---------------------------------------------------------------------------
 
-const CONV_KIND_RANK: Record<string, number> = {
+const CONV_KIND_RANK: Record<string, number> = Object.assign(Object.create(null) as Record<string, number>, {
   turn_start: 0,
   user_message: 1,
   system: 2,
@@ -5062,73 +5071,91 @@ const CONV_KIND_RANK: Record<string, number> = {
   tool_result: 6,
   usage: 7,
   turn_end: 8,
-};
+});
 
-function parseConvPos(pos?: string | number | bigint): number | bigint | null {
-  if (pos === undefined || pos === null || pos === "") return null;
+function parseConvPosSlow(pos?: string | number | bigint): number | bigint | null {
+  if (typeof pos === "string") {
+    const len = pos.length;
+    if (len === 0) return null;
+    let i = 0;
+    while (i < len) {
+      const c = pos.charCodeAt(i);
+      if (c === 32 || (c >= 9 && c <= 13)) {
+        i += 1;
+        continue;
+      }
+      if (c > 127 && /\s/.test(pos[i]!)) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    if (i >= len) return null;
+    const first = pos.charCodeAt(i);
+    if (first < 48 || first > 57) return null;
+    const digitStart = i;
+    i += 1;
+    while (i < len) {
+      const code = pos.charCodeAt(i);
+      if (code < 48 || code > 57) break;
+      i += 1;
+    }
+    let sigStart = digitStart;
+    while (sigStart < i - 1 && pos.charCodeAt(sigStart) === 48) sigStart += 1;
+    if (i - sigStart <= 15) {
+      let n = 0;
+      for (let k = sigStart; k < i; k += 1) n = n * 10 + (pos.charCodeAt(k) - 48);
+      return n;
+    }
+    return BigInt(pos.slice(sigStart, i));
+  }
   if (typeof pos === "number") {
     if (!Number.isFinite(pos) || pos < 0) return null;
-    if (Number.isSafeInteger(pos)) return pos;
-    pos = String(pos);
-  } else if (typeof pos === "bigint") {
+    return Number.isSafeInteger(pos) ? pos : parseConvPosSlow(String(pos));
+  }
+  if (typeof pos === "bigint") {
     return pos >= 0n ? pos : null;
-  } else if (typeof pos !== "string") {
-    return null;
   }
-  const len = pos.length;
-  let i = 0;
-  while (i < len) {
-    const ch = pos.charCodeAt(i);
-    if (ch === 32 || (ch >= 9 && ch <= 13)) {
-      i += 1;
-      continue;
-    }
-    if (ch > 127 && /\s/.test(pos[i]!)) {
-      i += 1;
-      continue;
-    }
-    break;
-  }
-  if (i >= len) return null;
-  const firstCode = pos.charCodeAt(i);
-  if (firstCode < 48 || firstCode > 57) return null;
-
-  const digitStart = i;
-  while (i < len) {
-    const code = pos.charCodeAt(i);
-    if (code < 48 || code > 57) break;
-    i += 1;
-  }
-  const digitEnd = i;
-  let sigStart = digitStart;
-  while (sigStart < digitEnd - 1 && pos.charCodeAt(sigStart) === 48) {
-    sigStart += 1;
-  }
-  const sigLen = digitEnd - sigStart;
-  if (sigLen <= 15) {
-    let n = 0;
-    for (let k = sigStart; k < digitEnd; k += 1) {
-      n = n * 10 + (pos.charCodeAt(k) - 48);
-    }
-    return n;
-  }
-  return BigInt(pos.slice(sigStart, digitEnd));
+  return null;
 }
 
-function parseConvEventStemAndSub(id: string): { stem: string; sub: number } | null {
-  if (typeof id !== "string") return null;
+function parseConvPosFast(pos?: string | number | bigint): number | bigint | null {
+  if (typeof pos === "string") {
+    const len = pos.length;
+    if (len > 0 && len <= 15) {
+      const c0 = pos.charCodeAt(0);
+      if (c0 >= 49 && c0 <= 57) {
+        let n = c0 - 48;
+        for (let i = 1; i < len; i += 1) {
+          const d = pos.charCodeAt(i) - 48;
+          if (d < 0 || d > 9) break;
+          n = n * 10 + d;
+        }
+        return n;
+      }
+      if (c0 === 48 && len === 1) return 0;
+    }
+  }
+  return parseConvPosSlow(pos);
+}
+
+/**
+ * Finds the stem end index (`>= 0`) of a `#<digits>` or `:c<digits>`/`:C<digits>` event ID suffix,
+ * or `-1` if `id` does not carry a valid numeric sub-index (zero allocations).
+ */
+function findConvIdStemEnd(id: string): number {
+  if (typeof id !== "string") return -1;
   const len = id.length;
-  if (len < 2) return null;
+  if (len < 2) return -1;
   let digitStart = len;
   while (digitStart > 0) {
     const code = id.charCodeAt(digitStart - 1);
     if (code < 48 || code > 57) break;
     digitStart -= 1;
   }
-  if (digitStart === len || digitStart === 0) return null;
-
-  let stemEnd = -1;
+  if (digitStart === len || digitStart === 0) return -1;
   const prev = id.charCodeAt(digitStart - 1);
+  let stemEnd = -1;
   if (prev === 35 /* '#' */) {
     stemEnd = digitStart - 1;
   } else if (
@@ -5138,25 +5165,68 @@ function parseConvEventStemAndSub(id: string): { stem: string; sub: number } | n
   ) {
     stemEnd = digitStart - 2;
   } else {
-    return null;
+    return -1;
   }
-
+  // Ensure numeric sub-index is a safe integer (matching legacy parseConvEventStemAndSub)
   let sigStart = digitStart;
-  while (sigStart < len - 1 && id.charCodeAt(sigStart) === 48) {
-    sigStart += 1;
-  }
+  while (sigStart < len - 1 && id.charCodeAt(sigStart) === 48) sigStart += 1;
   const sigLen = len - sigStart;
-  let sub: number;
-  if (sigLen <= 15) {
-    sub = 0;
+  if (sigLen > 15 && !Number.isSafeInteger(Number(id.slice(sigStart)))) return -1;
+  return stemEnd;
+}
+
+function parseConvIdSub(id: string, stemEnd: number): number {
+  const len = id.length;
+  const digitStart = id.charCodeAt(stemEnd) === 35 ? stemEnd + 1 : stemEnd + 2;
+  let sigStart = digitStart;
+  while (sigStart < len - 1 && id.charCodeAt(sigStart) === 48) sigStart += 1;
+  if (len - sigStart <= 15) {
+    let sub = 0;
     for (let k = sigStart; k < len; k += 1) {
       sub = sub * 10 + (id.charCodeAt(k) - 48);
     }
-  } else {
-    sub = Number(id.slice(sigStart));
-    if (!Number.isSafeInteger(sub)) return null;
+    return sub;
   }
-  return { stem: id.slice(0, stemEnd), sub };
+  return Number(id.slice(sigStart));
+}
+
+function compareStringPrefix(a: string, aLen: number, b: string, bLen: number): number {
+  const minLen = aLen < bLen ? aLen : bLen;
+  for (let i = 0; i < minLen; i += 1) {
+    const ca = a.charCodeAt(i);
+    const cb = b.charCodeAt(i);
+    if (ca !== cb) return ca < cb ? -1 : 1;
+  }
+  return aLen < bLen ? -1 : aLen > bLen ? 1 : 0;
+}
+
+function compareConvSamePos(a: ConvEvent, b: ConvEvent): number {
+  const aRank = CONV_KIND_RANK[a.kind] ?? 99;
+  const bRank = CONV_KIND_RANK[b.kind] ?? 99;
+  if (aRank !== bRank) return aRank - bRank;
+
+  const aId = a.id;
+  const bId = b.id;
+  if (aId === bId) return 0;
+
+  const aStemEnd = findConvIdStemEnd(aId);
+  const bStemEnd = findConvIdStemEnd(bId);
+  const aStemLen = aStemEnd >= 0 ? aStemEnd : aId.length;
+  const bStemLen = bStemEnd >= 0 ? bStemEnd : bId.length;
+  const stemCmp = compareStringPrefix(aId, aStemLen, bId, bStemLen);
+  if (stemCmp !== 0) return stemCmp;
+
+  const aHasSub = aStemEnd >= 0 ? 1 : 0;
+  const bHasSub = bStemEnd >= 0 ? 1 : 0;
+  if (aHasSub !== bHasSub) return aHasSub - bHasSub;
+
+  if (aStemEnd >= 0 && bStemEnd >= 0) {
+    const aSub = parseConvIdSub(aId, aStemEnd);
+    const bSub = parseConvIdSub(bId, bStemEnd);
+    if (aSub !== bSub) return aSub - bSub;
+  }
+
+  return aId < bId ? -1 : aId > bId ? 1 : 0;
 }
 
 /**
@@ -5167,46 +5237,38 @@ function parseConvEventStemAndSub(id: string): { stem: string; sub: number } | n
  */
 export function compareConvEvents(a: ConvEvent, b: ConvEvent): number {
   if (a === b) return 0;
-  const ap = parseConvPos(a.pos);
-  const bp = parseConvPos(b.pos);
-
-  const aBucket = ap !== null ? 0 : 1;
-  const bBucket = bp !== null ? 0 : 1;
-  if (aBucket !== bBucket) return aBucket - bBucket;
-
-  if (ap !== null && bp !== null) {
-    if (typeof ap === "number" && typeof bp === "number") {
-      if (ap !== bp) return ap < bp ? -1 : 1;
-    } else {
-      const ab = typeof ap === "bigint" ? ap : BigInt(ap);
-      const bb = typeof bp === "bigint" ? bp : BigInt(bp);
-      if (ab !== bb) return ab < bb ? -1 : 1;
+  const rawA = a.pos;
+  const rawB = b.pos;
+  if (rawA === rawB) {
+    if (typeof rawA === "string" && rawA.length > 0) {
+      const c0 = rawA.charCodeAt(0);
+      if (c0 >= 48 && c0 <= 57) return compareConvSamePos(a, b);
     }
-
-    const aRank = Object.hasOwn(CONV_KIND_RANK, a.kind) ? CONV_KIND_RANK[a.kind]! : 99;
-    const bRank = Object.hasOwn(CONV_KIND_RANK, b.kind) ? CONV_KIND_RANK[b.kind]! : 99;
-    if (aRank !== bRank) return aRank - bRank;
-
-    const aSub = parseConvEventStemAndSub(a.id);
-    const bSub = parseConvEventStemAndSub(b.id);
-    const aStem = aSub ? aSub.stem : a.id;
-    const bStem = bSub ? bSub.stem : b.id;
-    if (aStem !== bStem) return aStem < bStem ? -1 : 1;
-
-    const aHasSub = aSub ? 1 : 0;
-    const bHasSub = bSub ? 1 : 0;
-    if (aHasSub !== bHasSub) return aHasSub - bHasSub;
-
-    if (aSub && bSub && aSub.sub !== bSub.sub) {
-      return aSub.sub - bSub.sub;
-    }
-  } else {
+    if (parseConvPosFast(rawA) !== null) return compareConvSamePos(a, b);
     const aTs = Number.isFinite(a.ts) ? a.ts : 0;
     const bTs = Number.isFinite(b.ts) ? b.ts : 0;
     if (aTs !== bTs) return aTs - bTs;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
   }
 
-  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  const ap = parseConvPosFast(rawA);
+  const bp = parseConvPosFast(rawB);
+  if (typeof ap === "number" && typeof bp === "number") {
+    if (ap !== bp) return ap - bp;
+    return compareConvSamePos(a, b);
+  }
+  if (ap === null || bp === null) {
+    if (ap !== null) return -1;
+    if (bp !== null) return 1;
+    const aTs = Number.isFinite(a.ts) ? a.ts : 0;
+    const bTs = Number.isFinite(b.ts) ? b.ts : 0;
+    if (aTs !== bTs) return aTs - bTs;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  }
+  const ab = typeof ap === "bigint" ? ap : BigInt(ap);
+  const bb = typeof bp === "bigint" ? bp : BigInt(bp);
+  if (ab !== bb) return ab < bb ? -1 : 1;
+  return compareConvSamePos(a, b);
 }
 
 export interface ParsedModelSwitch {
