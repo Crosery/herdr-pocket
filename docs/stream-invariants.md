@@ -139,3 +139,15 @@ The Rust change eliminates one full-size temporary string, not the cost of Base6
 * **Stream ownership and pressure.** Each host subscription allocates a fresh metadata object. After stop or replacement the old callback's object cannot equal the live slot, even when the string ID is reused. This prevents delayed sends; it does not promise transport delivery. The portal model allows a new subscription's first frame under pressure and drops later frames above the threshold. A separate 900-step relay model uses production dispatch and SQLite with synchronous fixture transports: two connections reuse one local stream ID, unsubscribe/disconnect, drop/recover sends and rotate device tokens. It checks recipient, translated ID and that rotating one token does not affect the other device. The store caches a prepared statement, never its results. Skipping serialization only when there are no eligible recipients cannot suppress a send; ordinary multi-recipient broadcast still serializes once.
 
 **Code removed.** Both clients now use one offline theme table, retaining their old export names and per-client validation. The theme data is not imported by the root protocol entry point. Shared slash search/ranking/catalog merge and public file, terminal, error and preview helpers replace duplicate implementations; platform-specific presentation, loaders and read limits remain separate. This reduces maintained source, not the number of themes shipped. `App.tsx`'s unmounted `activeContent` block is deliberately retained: an existing protected UI regression checks the JSX itself.
+
+### Cross-check on the earlier JS benchmarks
+
+To avoid assuming that the untouched hot loops got faster again, `stream-paths.mjs` was also run in five fresh processes per revision, alternating which checkout ran first. The values below are medians of those process medians (ms/op). All five pairs of observed ranges overlapped. Three Round 2 medians were higher; the executions do not establish a systematic regression or universal zero regression. All five remain faster than the original `c42c262` measurements at the top of this document.
+
+| Earlier fixture | `0e53528` | Round 2 |
+|---|---:|---:|
+| One dirty protocol row | 0.014462 | 0.014891 |
+| Log preview | 0.001367 | 0.001550 |
+| Desktop transcript | 1.248625 | 1.165437 |
+| Mobile transcript | 0.902271 | 1.001437 |
+| Cold step lookup | 0.843042 | 0.814791 |
