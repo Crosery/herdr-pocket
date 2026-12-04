@@ -3425,7 +3425,6 @@ export function Composer({
         };
         const effortLabel = (lvl: string) => EFFORT_LABELS[lvl.toLowerCase()] ?? lvl;
         const activeModelData = modelData ?? fallbackModelData;
-        const currentModel = effectiveCurrentModel;
         const currentThinking = effectiveCurrentThinking;
         const thinkingLevels = effectiveThinkingLevels;
 

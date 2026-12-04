@@ -50,7 +50,7 @@ import {
 } from "../lib/chatSessionState";
 import { useLive, usePending, useSettings, type PendingSend } from "../lib/store";
 import { parseClickableFileTarget, type ParsedFileTarget } from "../lib/fileLinks";
-import { fixCjkEmphasis, hasList } from "../lib/markdown";
+import { fixCjkEmphasis } from "../lib/markdown";
 import { openSub, SUB_STATUS, type Crumb } from "../lib/subnav";
 import { parseTerminalChatTranscript } from "../lib/terminalChat";
 import { usePalette } from "../theme/theme";

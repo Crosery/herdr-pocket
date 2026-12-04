@@ -1015,11 +1015,9 @@ export class HerdrApp {
       }
     }
 
-    let closedByApp = false;
     if (targetId) {
       try {
         await this.command("space.close", { id: targetId, confirmed: true });
-        closedByApp = true;
       } catch (e) {
         const msg = (e as Error).message || "";
         if (!(e instanceof NoDesktopApp) && !/没有打开|no herdr window|no window|not running/i.test(msg)) {
@@ -1043,7 +1041,6 @@ export class HerdrApp {
           return s.name === reqName;
         });
         if (idx >= 0) {
-          closedByApp = false;
           const removed = list[idx]!;
           if (!targetId && typeof removed.id === "string") targetId = removed.id;
           const tabs = Array.isArray(removed.tabs) ? removed.tabs : [];
