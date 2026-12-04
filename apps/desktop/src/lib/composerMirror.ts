@@ -50,3 +50,67 @@ export function composerMirrorParts(
   }
   return out;
 }
+
+export interface ComposerMirrorMetrics {
+  textareaClientWidth: number;
+  backdropClientWidth: number;
+  textareaScrollHeight: number;
+  backdropScrollHeight: number;
+  textareaScrollTop: number;
+  backdropScrollTop: number;
+}
+
+export interface ComposerMirrorDriftReport {
+  widthDelta: number;
+  scrollHeightDelta: number;
+  scrollTopDelta: number;
+  drifted: boolean;
+}
+
+/**
+ * Evaluates geometry parity between the real composer `<textarea>` and its mirror backdrop.
+ * Any width mismatch (for example caused by an active vertical scrollbar on `<textarea>` while the
+ * mirror hides overflow) or scroll-height mismatch > 4 px indicates line-wrap divergence that would
+ * detach the caret from the rendered glyphs.
+ */
+export function evaluateComposerMirrorDrift(m: ComposerMirrorMetrics): ComposerMirrorDriftReport {
+  const widthDelta = Math.abs(m.textareaClientWidth - m.backdropClientWidth);
+  const scrollHeightDelta = Math.abs(m.textareaScrollHeight - m.backdropScrollHeight);
+  const scrollTopDelta = Math.abs(m.textareaScrollTop - m.backdropScrollTop);
+  const drifted =
+    m.textareaClientWidth > 0 &&
+    m.backdropClientWidth > 0 &&
+    (widthDelta > 1 || scrollHeightDelta > 4);
+  return { widthDelta, scrollHeightDelta, scrollTopDelta, drifted };
+}
+
+/**
+ * Synchronizes the backdrop's exact inner width (matching `textarea.clientWidth`, excluding any
+ * vertical scrollbar) and scroll offsets, then measures whether line wrapping still matches.
+ */
+export function syncComposerMirrorGeometry(
+  textarea: HTMLTextAreaElement,
+  backdrop: HTMLElement,
+): ComposerMirrorDriftReport {
+  const innerWidth = textarea.clientWidth;
+  if (innerWidth > 0) {
+    const target = `${innerWidth}px`;
+    if (backdrop.style.width !== target) {
+      backdrop.style.width = target;
+    }
+  }
+  if (backdrop.scrollTop !== textarea.scrollTop) {
+    backdrop.scrollTop = textarea.scrollTop;
+  }
+  if (backdrop.scrollLeft !== textarea.scrollLeft) {
+    backdrop.scrollLeft = textarea.scrollLeft;
+  }
+  return evaluateComposerMirrorDrift({
+    textareaClientWidth: textarea.clientWidth,
+    backdropClientWidth: backdrop.clientWidth,
+    textareaScrollHeight: textarea.scrollHeight,
+    backdropScrollHeight: backdrop.scrollHeight,
+    textareaScrollTop: textarea.scrollTop,
+    backdropScrollTop: backdrop.scrollTop,
+  });
+}

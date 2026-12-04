@@ -134,6 +134,7 @@ export default function RootLayout() {
     ZCOOLKuaiLe_400Regular,
     [fonts.mono]: require("../../assets/fonts/MapleMono-Regular.ttf"),
     [fonts.monoBold]: require("../../assets/fonts/MapleMono-Bold.ttf"),
+    [fonts.monoSymbols]: require("../../assets/fonts/PocketTermSymbols.ttf"),
   });
   const hydrated = useSettings((s) => s.hydrated);
   // Neither goes back once true, so this stays true once reached.

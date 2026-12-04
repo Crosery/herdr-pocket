@@ -1,6 +1,6 @@
 import { Redirect, Tabs } from "expo-router";
 import type { BottomTabBarButtonProps } from "expo-router/js-tabs";
-import { Pressable, View } from "react-native";
+import { Platform, Pressable, StyleSheet, View } from "react-native";
 import { CuteIcon, type CuteIconName } from "../../components/icons";
 import { useSettings, useLive, allAgents } from "../../lib/store";
 import { useAssistant } from "../../lib/assistant";
@@ -45,13 +45,14 @@ export default function TabsLayout() {
       <Tabs
         screenOptions={{
           headerShown: false,
-          tabBarHideOnKeyboard: true,
+          tabBarHideOnKeyboard: Platform.OS === "android",
           tabBarButton: (props) => <TabButton {...props} />,
           tabBarActiveTintColor: p.accentText,
           tabBarInactiveTintColor: p.faint,
           tabBarLabelStyle: { fontFamily: fonts.bodyBold, fontSize: 11, marginTop: 2 },
           tabBarStyle: {
-            borderTopWidth: 0,
+            borderTopWidth: StyleSheet.hairlineWidth,
+            borderTopColor: p.divider,
             backgroundColor: p.surface,
             elevation: 0,
           },

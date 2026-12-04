@@ -83,7 +83,7 @@ export const NoticeBubble = memo(function NoticeBubble({ item }: { item: Assista
     // A set width, not maxWidth: sized to its content, the card measured wrapped list
     // lines as one line each and the text ran out under it.
     <View style={{ alignSelf: "flex-start", width: "92%", gap: 4 }}>
-      <View style={{ backgroundColor: p.surface, borderRadius: radius.card, borderBottomLeftRadius: 6, paddingHorizontal: space.md, paddingTop: space.md, paddingBottom: space.sm, gap: 7 }}>
+      <View style={{ backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider, borderRadius: radius.card, borderBottomLeftRadius: 6, paddingHorizontal: space.md, paddingTop: space.md, paddingBottom: space.sm, gap: 7 }}>
         <View style={{ alignSelf: "flex-start", maxWidth: "100%", flexDirection: "row", alignItems: "center", gap: 5, backgroundColor: look.bg, borderRadius: radius.pill, paddingLeft: 7, paddingRight: 10, paddingVertical: 3 }}>
           <NoticeIcon look={look} size={15} />
           <Text numberOfLines={1} style={{ flexShrink: 1, color: look.fg, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>

@@ -23,6 +23,7 @@ import { DIRECT_PORTAL_FS_PREFIX, FILES_LIMITS, type Agent, type FileEntry, type
 import { detectCodeLanguage, tokenizeCodeLine, type SyntaxTokenKind } from "../lib/codeHighlight";
 import { isAbortError, loadFileFull, type FileFullLoadProgress } from "../lib/fileFullLoad";
 import { parseClickableFileTarget, type ParsedFileTarget } from "../lib/fileLinks";
+import { fixCjkEmphasis } from "../lib/markdown";
 import { horizontalPad } from "../lib/layoutMetrics";
 import { call, getDirectEndpoint } from "../lib/relay";
 import { buildMobileDirectStreamUrl, isMobileVideoPath } from "../lib/videoAttachments";
@@ -2041,7 +2042,7 @@ export function MobileFileViewerModal({
               }}
             >
               <Md style={viewerMdStyle} onLinkPress={handleMdLinkPress}>
-                {fullText}
+                {fixCjkEmphasis(fullText)}
               </Md>
             </ScrollView>
           ) : (

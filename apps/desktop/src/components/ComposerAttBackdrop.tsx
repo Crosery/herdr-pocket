@@ -1,6 +1,12 @@
-import { useEffect, useMemo, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { ComposerAttachmentMark } from "./ComposerAttachmentMark";
-import { compositionMarkRange, composerMirrorParts, type CompositionBase } from "../lib/composerMirror";
+import {
+  compositionMarkRange,
+  composerMirrorParts,
+  syncComposerMirrorGeometry,
+  type CompositionBase,
+} from "../lib/composerMirror";
+import { logger } from "../lib/log";
 
 interface LiveComposition {
   value: string;
@@ -22,6 +28,8 @@ export function ComposerAttBackdrop({
   value,
   tokens,
   visible,
+  drifted = false,
+  onDriftChange,
 }: {
   backdropRef: RefObject<HTMLDivElement | null>;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
@@ -30,18 +38,31 @@ export function ComposerAttBackdrop({
   /** Placeholders of the currently staged attachments. */
   tokens: ReadonlySet<string>;
   visible: boolean;
+  /** True while geometry drift fallback is active (hides mirror paint while still keeping geometry measurement alive). */
+  drifted?: boolean;
+  /** Called when geometry verification detects (or clears) a wrapping mismatch so the caller can reveal native textarea text immediately. */
+  onDriftChange?: (drifted: boolean) => void;
 }) {
   const [live, setLive] = useState<LiveComposition | null>(null);
+  const driftLoggedRef = useRef(false);
+  const onDriftRef = useRef(onDriftChange);
+  onDriftRef.current = onDriftChange;
 
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     let base: CompositionBase | null = null;
+    const syncNow = () => {
+      const bd = backdropRef.current;
+      if (bd) syncComposerMirrorGeometry(el, bd);
+    };
     const onStart = () => {
       const start = el.selectionStart ?? el.value.length;
       base = { length: el.value.length, start, end: el.selectionEnd ?? start };
+      syncNow();
     };
     const onInput = (e: Event) => {
+      syncNow();
       if (!base) return;
       if (!(e as InputEvent).isComposing) {
         // A committed edit (or a composition that never reported its end): back to the committed value.
@@ -54,6 +75,7 @@ export function ComposerAttBackdrop({
     const onEnd = () => {
       base = null;
       setLive(null);
+      syncNow();
     };
     el.addEventListener("compositionstart", onStart);
     el.addEventListener("input", onInput);
@@ -65,7 +87,7 @@ export function ComposerAttBackdrop({
       el.removeEventListener("compositionend", onEnd);
       el.removeEventListener("blur", onEnd);
     };
-  }, [textareaRef]);
+  }, [backdropRef, textareaRef]);
 
   const shown = live?.value ?? value;
   const parts = useMemo(
@@ -73,8 +95,44 @@ export function ComposerAttBackdrop({
     [visible, shown, tokens, live],
   );
 
+  // Lock backdrop inner width (excluding textarea's vertical scrollbar) and scroll offsets every
+  // frame that content or layout changes; if any OS font/IME edge case still causes wrap drift,
+  // log structured telemetry and yield back to native textarea rendering so the caret never detaches.
+  useLayoutEffect(() => {
+    const bd = backdropRef.current;
+    const ta = textareaRef.current;
+    if (!visible || !bd || !ta) {
+      if (driftLoggedRef.current) {
+        driftLoggedRef.current = false;
+        onDriftRef.current?.(false);
+      }
+      return;
+    }
+    const verify = () => {
+      const report = syncComposerMirrorGeometry(ta, bd);
+      if (report.drifted) {
+        if (!driftLoggedRef.current) {
+          driftLoggedRef.current = true;
+          logger.warn("ui.composer", "composer.mirror.drift", {
+            widthDelta: report.widthDelta,
+            scrollHeightDelta: report.scrollHeightDelta,
+            scrollTopDelta: report.scrollTopDelta,
+            textLen: shown.length,
+          });
+        }
+        onDriftRef.current?.(true);
+      } else if (driftLoggedRef.current) {
+        driftLoggedRef.current = false;
+        onDriftRef.current?.(false);
+      }
+    };
+    verify();
+    const raf = requestAnimationFrame(verify);
+    return () => cancelAnimationFrame(raf);
+  }, [backdropRef, shown, textareaRef, tokens, visible]);
+
   return (
-    <div ref={backdropRef} className={`composer-att-backdrop${visible ? "" : " is-hidden"}`} aria-hidden="true">
+    <div ref={backdropRef} className={`composer-att-backdrop${visible && !drifted ? "" : " is-hidden"}`} aria-hidden="true">
       {parts
         ? parts.map((part, idx) =>
             part.kind === "token" ? (
@@ -86,7 +144,7 @@ export function ComposerAttBackdrop({
             ),
           )
         : null}
-      {visible && shown.endsWith("\n") ? "​" : null}
+      {visible && shown.endsWith("\n") ? "\u200B" : null}
     </div>
   );
 }

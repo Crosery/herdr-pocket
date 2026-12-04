@@ -1266,6 +1266,41 @@ export const native = {
     if (cwd?.trim()) qs.set("cwd", cwd.trim());
     return `${origin}/file?${qs.toString()}`;
   },
+  /**
+   * Registers a local media file with Tauri's authenticated loopback HTTP/1.1 Range server
+   * (`http://127.0.0.1:<port>/m/<token>/<id>/<name>`), enabling native hardware-accelerated
+   * AVPlayer/CoreMedia decoding for large or QuickTime-branded `.mp4` / `.mov` recordings.
+   */
+  registerLocalMediaUrl: async (path: string, cwd?: string): Promise<string | null> => {
+    if (!inTauri() || !path.trim()) return null;
+    return invoke<string>("register_local_media_url", {
+      cwd: cwd?.trim() || null,
+      path: path.trim(),
+    }).catch(() => null);
+  },
+  /**
+   * Streams a browser `File` object (e.g. picked or dropped for a remote agent) directly into
+   * Tauri's private loopback HTTP Range media server without loading it into base64 memory,
+   * returning a hardware-decodable `http://127.0.0.1:<port>/m/...` preview URL.
+   */
+  stageLocalMediaFile: async (file: File): Promise<string | null> => {
+    if (!inTauri() || !file || file.size <= 0) return null;
+    try {
+      const endpoint = await invoke<string>("local_media_stage_endpoint");
+      if (!endpoint) return null;
+      const name = file.name?.trim() || "video.mp4";
+      const res = await fetch(`${endpoint}?name=${encodeURIComponent(name)}`, {
+        method: "POST",
+        headers: file.type ? { "content-type": file.type } : undefined,
+        body: file,
+      });
+      if (!res.ok) return null;
+      const payload = (await res.json()) as { url?: string };
+      return typeof payload?.url === "string" && payload.url.startsWith("http://127.0.0.1:") ? payload.url : null;
+    } catch {
+      return null;
+    }
+  },
   /** Scoped capability URL (`pocket-local://localhost/cap/<token>/...`) usable inside HTML iframe & built-in browser. */
   registerLocalPreviewUrl: async (path: string, cwd?: string): Promise<string | null> => {
     if (!inTauri() || !path.trim()) return null;

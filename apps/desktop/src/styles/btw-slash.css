@@ -28,23 +28,36 @@
   width: 100%;
   min-width: 0;
   font: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  font-style: inherit;
   font-variant-ligatures: none;
+  font-variant-numeric: normal;
   font-kerning: none;
-  letter-spacing: inherit;
+  letter-spacing: 0;
+  word-spacing: 0;
+  text-indent: 0;
+  text-transform: none;
   tab-size: 4;
   padding: 4px 2px;
+  border: 0;
   margin: 0;
   line-height: calc(22px * var(--ts, 1));
   white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
   word-break: break-word;
+  line-break: auto;
   box-sizing: border-box;
-  scrollbar-gutter: stable;
+  -webkit-font-smoothing: antialiased;
 }
 
 .composer-att-backdrop {
   position: absolute;
-  inset: 0;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  right: auto;
   pointer-events: none;
   user-select: none;
   color: var(--ink);

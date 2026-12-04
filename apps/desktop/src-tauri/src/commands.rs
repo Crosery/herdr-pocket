@@ -1412,6 +1412,136 @@ fn find_workspace_file_by_suffix(
     exact_best.or(ci_best).map(|(_, _, p)| p)
 }
 
+/// Bounded depth-3 lookup inside standard local Agent artifact / uploaded-file roots
+/// (`~/.local/state/herdr-pocket/files`, `~/.local/state/herdr-core`, `~/.gemini/antigravity*/brain`,
+/// `~/.claude`, `~/.codex`) so clicking bare filenames or truncated relative references from ChatUI
+/// resolves cleanly while strictly respecting private-file and config-dir boundaries.
+fn find_artifact_file_by_suffix(
+    raw_target: &std::path::Path,
+    cfg_dir: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    use std::collections::VecDeque;
+
+    let home = crate::home_dir()?;
+    let norm = raw_target
+        .to_string_lossy()
+        .replace('\\', "/");
+    let segs: Vec<&str> = norm
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .collect();
+    if segs.is_empty() || segs.iter().any(|s| is_private_local_component(s)) {
+        return None;
+    }
+    let mut suffixes: Vec<String> = Vec::new();
+    if segs.len() >= 3 {
+        suffixes.push(segs[segs.len() - 3..].join("/").to_ascii_lowercase());
+    }
+    if segs.len() >= 2 {
+        suffixes.push(segs[segs.len() - 2..].join("/").to_ascii_lowercase());
+    }
+    suffixes.push(segs[segs.len() - 1].to_ascii_lowercase());
+
+    let real_cfg = cfg_dir.map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
+    let roots = [
+        home.join(".local/state/herdr-pocket/files"),
+        home.join(".local/state/herdr-core/default/files"),
+        home.join(".local/state/herdr-core"),
+        home.join(".gemini/antigravity-cli/brain"),
+        home.join(".gemini/antigravity/brain"),
+        home.join(".claude"),
+        home.join(".codex"),
+    ];
+
+    let mut best: Option<(usize, u128, std::path::PathBuf)> = None;
+    for base in &roots {
+        let Ok(real_base) = fs::canonicalize(base) else {
+            continue;
+        };
+        let mut queue: VecDeque<(std::path::PathBuf, usize)> = VecDeque::new();
+        queue.push_back((real_base.clone(), 0));
+        let mut visited = 0usize;
+        while let Some((dir, depth)) = queue.pop_front() {
+            if visited >= 4_000 {
+                break;
+            }
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                visited += 1;
+                if visited > 4_000 {
+                    break;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == ".system_generated" || name == "node_modules" || name == ".git" || is_private_local_component(&name) {
+                    continue;
+                }
+                let full = entry.path();
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    if depth < 3 {
+                        queue.push_back((full, depth + 1));
+                    }
+                    continue;
+                }
+                if !ft.is_file() {
+                    continue;
+                }
+                let full_lower = full.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+                let mut matched_priority: Option<usize> = None;
+                for (si, sfx) in suffixes.iter().enumerate() {
+                    if full_lower == *sfx
+                        || (full_lower.len() > sfx.len()
+                            && full_lower.ends_with(sfx)
+                            && full_lower.as_bytes()[full_lower.len() - sfx.len() - 1] == b'/')
+                    {
+                        matched_priority = Some(si);
+                        break;
+                    }
+                }
+                let Some(prio) = matched_priority else {
+                    continue;
+                };
+                let Ok(canon) = fs::canonicalize(&full) else {
+                    continue;
+                };
+                if !canon.starts_with(&real_base) {
+                    continue;
+                }
+                if canon.components().any(|c| match c {
+                    std::path::Component::Normal(s) => is_private_local_component(&s.to_string_lossy()),
+                    _ => false,
+                }) {
+                    continue;
+                }
+                if let Some(ref cfg) = real_cfg {
+                    if canon.starts_with(cfg) {
+                        continue;
+                    }
+                }
+                let mtime_ms = fs::metadata(&canon)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let better = match &best {
+                    None => true,
+                    Some((bp, bm, _)) => prio < *bp || (prio == *bp && mtime_ms > *bm),
+                };
+                if better {
+                    best = Some((prio, mtime_ms, canon));
+                }
+            }
+        }
+    }
+
+    best.map(|(_, _, p)| p)
+}
+
 fn resolve_safe_local_target_inner(
     cwd: Option<&str>,
     path: &str,
@@ -1437,23 +1567,25 @@ fn resolve_safe_local_target_inner(
     let canon = match fs::canonicalize(&candidate) {
         Ok(c) => c,
         Err(_) => {
-            if let Some(ref base_dir) = cwd_expanded {
-                let real_cwd = fs::canonicalize(base_dir)
-                    .map_err(|_| "没有这个文件或目录".to_string())?;
-                let suffix = if !raw_target.is_absolute() {
-                    raw_target.to_string_lossy().into_owned()
-                } else if let Ok(rel) = raw_target.strip_prefix(base_dir) {
-                    rel.to_string_lossy().into_owned()
-                } else if let Ok(rel) = raw_target.strip_prefix(&real_cwd) {
-                    rel.to_string_lossy().into_owned()
-                } else {
-                    return Err("没有这个文件或目录".to_string());
-                };
-                find_workspace_file_by_suffix(&real_cwd, &suffix, cfg_dir)
-                    .ok_or_else(|| "没有这个文件或目录".to_string())?
+            let ws_hit = if let Some(ref base_dir) = cwd_expanded {
+                fs::canonicalize(base_dir).ok().and_then(|real_cwd| {
+                    let suffix = if !raw_target.is_absolute() {
+                        Some(raw_target.to_string_lossy().into_owned())
+                    } else if let Ok(rel) = raw_target.strip_prefix(base_dir) {
+                        Some(rel.to_string_lossy().into_owned())
+                    } else if let Ok(rel) = raw_target.strip_prefix(&real_cwd) {
+                        Some(rel.to_string_lossy().into_owned())
+                    } else {
+                        None
+                    };
+                    suffix.and_then(|sfx| find_workspace_file_by_suffix(&real_cwd, &sfx, cfg_dir))
+                })
             } else {
-                return Err("没有这个文件或目录".to_string());
-            }
+                None
+            };
+            ws_hit
+                .or_else(|| find_artifact_file_by_suffix(&raw_target, cfg_dir))
+                .ok_or_else(|| "没有这个文件或目录".to_string())?
         }
     };
     for comp in canon.components() {
@@ -1865,6 +1997,16 @@ pub(crate) fn get_mem_html_preview(token: &str, rel_path: &str) -> Option<Vec<u8
 #[tauri::command]
 pub fn register_mem_html_preview(file_name: String, html: String) -> Result<String, String> {
     issue_mem_html_preview_url(&file_name, &html)
+}
+
+#[tauri::command]
+pub fn register_local_media_url(cwd: Option<String>, path: String) -> Result<String, String> {
+    crate::local_media::register_local_file_url(cwd.as_deref(), &path)
+}
+
+#[tauri::command]
+pub fn local_media_stage_endpoint() -> Result<String, String> {
+    crate::local_media::stage_endpoint_url()
 }
 
 #[derive(Debug, Clone, Serialize)]

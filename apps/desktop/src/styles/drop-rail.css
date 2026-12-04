@@ -10,6 +10,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  padding: 6px 6px 4px 2px;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;

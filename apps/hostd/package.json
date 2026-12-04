@@ -1,10 +1,11 @@
 {
   "name": "@herdr-pocket/hostd",
-  "version": "0.2.92",
+  "version": "0.2.93",
   "license": "AGPL-3.0-only",
   "private": true,
   "type": "module",
   "bin": {
+    "hrp": "./bin/hrp",
     "herdr-pocket": "./bin/herdr-pocket"
   },
   "scripts": {

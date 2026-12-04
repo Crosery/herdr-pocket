@@ -20,6 +20,7 @@ import {
   MessageSquareMore,
   PanelRightOpen,
   Paperclip,
+  Play,
   Search,
   Terminal,
   Wrench,
@@ -312,6 +313,21 @@ function resolveLocalVideoUrl(target: string, cwd?: string): string | null {
   return `pocket-local://localhost/file?${params.toString()}`;
 }
 
+function parsePocketLocalTarget(raw: string | null | undefined): { path: string; cwd?: string } | null {
+  if (!raw || (!raw.startsWith("pocket-local://") && !raw.startsWith("http://pocket-local.localhost/"))) {
+    return null;
+  }
+  try {
+    const u = new URL(raw);
+    const p = u.searchParams.get("path")?.trim();
+    if (!p) return null;
+    const cwd = u.searchParams.get("cwd")?.trim() || undefined;
+    return { path: p, ...(cwd ? { cwd } : {}) };
+  } catch {
+    return null;
+  }
+}
+
 export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
   target,
   name: nameProp,
@@ -321,6 +337,8 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
   deviceId,
   cwd,
   onOpenFile,
+  uploading = false,
+  uploadPct,
 }: {
   target: string;
   name?: string;
@@ -330,30 +348,59 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
   deviceId?: string;
   cwd?: string;
   onOpenFile?: (target: string) => void;
+  uploading?: boolean;
+  uploadPct?: number;
 }) {
   const localId = useLocalHostDeviceId();
   const isLocal = Boolean(deviceId && localId && deviceId === localId);
-  const localUrl = useMemo(
+  const rawLocalUrl = useMemo(
     () => (previewUrl ? previewUrl : isLocal ? resolveLocalVideoUrl(target, cwd) : null),
     [cwd, isLocal, previewUrl, target],
   );
+  const [loopbackUrl, setLoopbackUrl] = useState<string | null>(null);
   const [remoteUrl, setRemoteUrl] = useState<string | null>(null);
   const [remoteBlobUrl, setRemoteBlobUrl] = useState<string | null>(null);
   const [ticketSize, setTicketSize] = useState<number | undefined>(sizeBytes);
   const [durationSec, setDurationSec] = useState<number | null>(null);
+  const [dimensions, setDimensions] = useState<string | null>(null);
+  const [posterReady, setPosterReady] = useState(false);
   const [status, setStatus] = useState<"idle" | "loading" | "ready" | "gone">(() =>
-    localUrl ? "ready" : "idle",
+    rawLocalUrl ? "ready" : "idle",
   );
-  const [visible, setVisible] = useState(Boolean(localUrl));
+  const [visible, setVisible] = useState(Boolean(rawLocalUrl));
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const cardRef = useRef<HTMLDivElement | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  // Upgrade local `pocket-local://` streams to Tauri's HTTP/1.1 loopback Range server on macOS/desktop
+  // so WKWebView AVPlayer decodes first-frame posters & full playback cleanly without custom-scheme failures.
+  useEffect(() => {
+    setLoopbackUrl(null);
+    if (!native.available()) return;
+    const parsed = parsePocketLocalTarget(rawLocalUrl);
+    const localPath = parsed?.path ?? (isLocal && !previewUrl ? target : null);
+    const localCwd = parsed?.cwd ?? cwd;
+    if (!localPath) return;
+    let alive = true;
+    void native.registerLocalMediaUrl(localPath, localCwd).then((httpUrl) => {
+      if (alive && httpUrl) {
+        setLoopbackUrl(httpUrl);
+        setStatus("ready");
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, [cwd, isLocal, previewUrl, rawLocalUrl, target]);
+
+  const localUrl = loopbackUrl ?? rawLocalUrl;
 
   useEffect(() => {
     setRemoteUrl(null);
     setRemoteBlobUrl(null);
     setTicketSize(sizeBytes);
     setDurationSec(null);
+    setDimensions(null);
+    setPosterReady(false);
     setStatus(localUrl ? "ready" : "idle");
     setVisible(Boolean(localUrl));
   }, [cwd, localUrl, sizeBytes, target]);
@@ -419,7 +466,11 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
   const effectiveSize = ticketSize ?? sizeBytes ?? 0;
   const sizeLabel = formatDropBytes(effectiveSize);
   const durLabel = durationSec !== null ? formatVideoDuration(durationSec) : "";
+  const topPill = [durLabel || extBadge, sizeLabel].filter(Boolean).join(" · ");
   const metaBadge = [extBadge, durLabel, sizeLabel].filter(Boolean).join(" · ");
+  const clampedPct =
+    typeof uploadPct === "number" && Number.isFinite(uploadPct) ? Math.max(0, Math.min(100, Math.round(uploadPct))) : null;
+  const canOpenTab = Boolean(onOpenFile && !uploading && (target.includes("/") || target.includes("\\") || !previewUrl));
 
   const lightboxItems = useMemo<LightboxItem[]>(
     () =>
@@ -428,7 +479,7 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
             {
               id: `chat-vid:${target}`,
               name: displayName,
-              sizeLabel: [durLabel, sizeLabel].filter(Boolean).join(" · ") || undefined,
+              sizeLabel: [durLabel, dimensions, sizeLabel].filter(Boolean).join(" · ") || undefined,
               icon: <Film size={14} />,
               content: (
                 <div className="chat-video-lightbox-stage">
@@ -438,51 +489,86 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
             },
           ]
         : [],
-    [displayName, durLabel, sizeLabel, src, target],
+    [dimensions, displayName, durLabel, sizeLabel, src, target],
   );
 
   if (status === "gone" || (!localUrl && !agentKey)) {
-    return onOpenFile ? (
-      <button
-        type="button"
-        className="chat-video-fallback"
-        title={`打开视频 ${target}`}
-        onClick={() => onOpenFile(target)}
-      >
-        <span className="chat-video-icon" aria-hidden="true">
-          <Film size={14} />
-        </span>
-        <span className="chat-video-name truncate">{displayName}</span>
-        {metaBadge ? <span className="chat-video-badge num">{metaBadge}</span> : null}
-      </button>
-    ) : (
-      <span className="chat-video-fallback" title={target}>
-        <span className="chat-video-icon" aria-hidden="true">
-          <Film size={14} />
-        </span>
-        <span className="chat-video-name truncate">{displayName}</span>
-        {metaBadge ? <span className="chat-video-badge num">{metaBadge}</span> : null}
-      </span>
+    const handleFallbackClick = () => {
+      if (src) {
+        setLightboxOpen(true);
+        return;
+      }
+      if (canOpenTab) onOpenFile?.(target);
+    };
+    return (
+      <>
+        {src || canOpenTab ? (
+          <button
+            type="button"
+            className="chat-video-fallback"
+            title={src ? `预览视频 ${displayName}` : `打开视频 ${target}`}
+            onClick={handleFallbackClick}
+          >
+            <span className="chat-video-icon" aria-hidden="true">
+              <Film size={14} />
+            </span>
+            <span className="chat-video-name truncate">{displayName}</span>
+            {metaBadge ? <span className="chat-video-badge num">{metaBadge}</span> : null}
+          </button>
+        ) : (
+          <span className="chat-video-fallback" title={target}>
+            <span className="chat-video-icon" aria-hidden="true">
+              <Film size={14} />
+            </span>
+            <span className="chat-video-name truncate">{displayName}</span>
+            {metaBadge ? <span className="chat-video-badge num">{metaBadge}</span> : null}
+          </span>
+        )}
+        {lightboxOpen && lightboxItems.length > 0 ? (
+          <PocketLightbox
+            items={lightboxItems}
+            index={0}
+            onIndexChange={() => {}}
+            onClose={() => setLightboxOpen(false)}
+          />
+        ) : null}
+      </>
     );
   }
 
   return (
     <div ref={cardRef} className="chat-video-card" data-video-target={target}>
-      <div className="chat-video-stage">
+      <div className={`chat-video-stage${posterReady ? " is-ready" : ""}`}>
         {src ? (
           <video
-            ref={videoRef}
             className="chat-video-el"
             src={src}
             controls
+            muted
             playsInline
             preload="metadata"
             aria-label={displayName}
             onLoadedMetadata={(e) => {
-              const dur = e.currentTarget.duration;
-              if (Number.isFinite(dur) && dur > 0) setDurationSec(dur);
+              const v = e.currentTarget;
+              if (Number.isFinite(v.duration) && v.duration > 0) {
+                setDurationSec(v.duration);
+                if (v.currentTime === 0 && v.duration > 0.1) {
+                  try {
+                    v.currentTime = Math.min(0.1, v.duration * 0.05);
+                  } catch {
+                    // ignore seek failures on non-seekable streams
+                  }
+                }
+              }
+              if (v.videoWidth > 0 && v.videoHeight > 0) setDimensions(`${v.videoWidth}×${v.videoHeight}`);
             }}
-            onError={() => setStatus("gone")}
+            onLoadedData={() => setPosterReady(true)}
+            onError={() => {
+              // If a raw `pocket-local://` failed before loopback finished registering, wait for loopback;
+              // otherwise keep the card playable via Lightbox rather than losing the preview completely.
+              if (!loopbackUrl && parsePocketLocalTarget(rawLocalUrl) && native.available()) return;
+              if (!previewUrl) setStatus("gone");
+            }}
           />
         ) : (
           <div className="chat-video-loading">
@@ -490,28 +576,37 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
             <span className="truncate">正在准备视频预览…</span>
           </div>
         )}
-      </div>
-      <div className="chat-video-bar">
-        <span className="chat-video-icon" aria-hidden="true">
-          <Film size={13} />
-        </span>
-        <span className="chat-video-name truncate" title={target}>
-          {displayName}
-        </span>
-        {metaBadge ? <span className="chat-video-badge num">{metaBadge}</span> : null}
+        <div className="chat-video-scrim" aria-hidden="true" />
+        {topPill ? <span className="chat-video-pill num">{topPill}</span> : null}
         {src ? (
           <button
             type="button"
-            className="chat-video-expand"
+            className="chat-video-play-hit"
             aria-label={`放大播放 ${displayName}`}
-            title="全屏预览"
-            onClick={() => {
-              videoRef.current?.pause();
-              setLightboxOpen(true);
-            }}
+            title={`点击播放 ${displayName}`}
+            onClick={() => setLightboxOpen(true)}
           >
-            <Maximize2 size={13} />
+            <span className="chat-video-play-btn" aria-hidden="true">
+              <Play size={18} fill="currentColor" />
+            </span>
           </button>
+        ) : null}
+        <div className="chat-video-overlay-foot">
+          <span className="chat-video-overlay-name truncate" title={target}>
+            {displayName}
+          </span>
+          {uploading && clampedPct !== null ? (
+            <span className="chat-video-upload-pill num">{clampedPct}%</span>
+          ) : (
+            <span className="chat-video-overlay-expand" aria-hidden="true">
+              <Maximize2 size={12} />
+            </span>
+          )}
+        </div>
+        {uploading && clampedPct !== null ? (
+          <span className="chat-video-progress" aria-hidden="true">
+            <span className="chat-video-progress-fill" style={{ width: `${clampedPct}%` }} />
+          </span>
         ) : null}
       </div>
       {lightboxOpen && lightboxItems.length > 0 ? (

@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FlatList, Pressable, TextInput, useWindowDimensions, View } from "react-native";
+import { FlatList, Keyboard, Platform, Pressable, TextInput, useWindowDimensions, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -14,7 +14,7 @@ import { AgentLink, NoticeBubble } from "../../components/notice";
 import { RemindersSheet } from "../../components/reminders";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
 import { PocketButton, PocketDialog } from "../../components/pocket";
-import { useFocusEffect } from "expo-router";
+import { useFocusEffect, useIsFocused } from "expo-router";
 import { clearAssistant, decideAction, loadAssistant, sendToAssistant, setAssistantWatching, useAssistant } from "../../lib/assistant";
 import { dismissCallMessage, startCall, useVoice } from "../../lib/voice";
 import { findAgent, useLive, useSettings } from "../../lib/store";
@@ -73,7 +73,10 @@ export default function AssistantScreen() {
   useFocusEffect(
     useCallback(() => {
       setAssistantWatching(true);
-      return () => setAssistantWatching(false);
+      return () => {
+        setAssistantWatching(false);
+        Keyboard.dismiss();
+      };
     }, []),
   );
 
@@ -168,6 +171,7 @@ export default function AssistantScreen() {
             data={data}
             inverted
             keyExtractor={(it) => it.id}
+            keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
             keyboardShouldPersistTaps="handled"
             contentContainerStyle={{ paddingLeft: padLeft, paddingRight: padRight, paddingVertical: space.md, gap: space.md, flexGrow: 1 }}
             renderItem={renderItem}
@@ -223,7 +227,11 @@ export default function AssistantScreen() {
 function Welcome({ onPick, voice }: { onPick: (s: string) => void; voice: boolean }) {
   const p = usePalette();
   return (
-    <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: space.md, paddingVertical: space.xxl, paddingHorizontal: space.lg }}>
+    <Pressable
+      accessible={false}
+      onPress={Keyboard.dismiss}
+      style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: space.md, paddingVertical: space.xxl, paddingHorizontal: space.lg }}
+    >
       <Mascot mood="hello" size={120} />
       <Text style={{ fontFamily: fonts.cute, fontSize: 22, color: p.ink }}>我是{NAME}</Text>
       <Text style={{ color: p.muted, textAlign: "center", lineHeight: 21, paddingHorizontal: space.lg }}>
@@ -241,7 +249,7 @@ function Welcome({ onPick, voice }: { onPick: (s: string) => void; voice: boolea
           </Pressable>
         ))}
       </View>
-    </View>
+    </Pressable>
   );
 }
 
@@ -260,7 +268,9 @@ function Thinking({ label }: { label: string | null }) {
         flexDirection: "row",
         alignItems: "center",
         gap: space.sm,
-        backgroundColor: p.surface,
+        backgroundColor: p.surface2,
+        borderWidth: 1,
+        borderColor: p.divider,
         borderRadius: radius.card,
         borderBottomLeftRadius: 6,
         paddingLeft: space.md + 2,
@@ -288,7 +298,7 @@ const Bubble = memo(function Bubble({ item, onError }: { item: AssistantItem; on
   if (item.role === "user") {
     return (
       <View style={{ alignSelf: "flex-end", maxWidth: "85%", gap: 3, alignItems: "flex-end" }}>
-        <View style={{ backgroundColor: p.bubble, borderRadius: radius.card, borderBottomRightRadius: 6, paddingHorizontal: space.md, paddingVertical: 9 }}>
+        <View style={{ backgroundColor: p.bubble, borderWidth: 1, borderColor: p.accentBorder, borderRadius: radius.card, borderBottomRightRadius: 6, paddingHorizontal: space.md, paddingVertical: 9 }}>
           <Text style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 22 * scale }}>{item.text}</Text>
         </View>
         <Meta item={item} />
@@ -298,7 +308,7 @@ const Bubble = memo(function Bubble({ item, onError }: { item: AssistantItem; on
 
   return (
     <View style={[{ alignSelf: "flex-start", gap: 4 }, item.via !== "voice" && hasList(item.text) ? { width: "92%" } : { maxWidth: "92%" }]}>
-      <View style={{ backgroundColor: item.error ? p.errorContainer : p.surface, borderRadius: radius.card, borderBottomLeftRadius: 6, paddingHorizontal: space.md, paddingVertical: 4 }}>
+      <View style={{ backgroundColor: item.error ? p.errorContainer : p.surface2, borderWidth: 1, borderColor: item.error ? p.errorBorder : p.divider, borderRadius: radius.card, borderBottomLeftRadius: 6, paddingHorizontal: space.md, paddingVertical: 4 }}>
         {item.via === "voice" ? (
           <Text style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 22 * scale, paddingVertical: 5 }}>{item.text}</Text>
         ) : (
@@ -364,7 +374,7 @@ function ActionCard({ item, onError }: { item: AssistantItem; onError: (m: strin
   const where = send ? [a.deviceName, a.agentTitle && a.agentTitle !== who ? a.agentTitle : undefined].filter(Boolean).join(" · ") : "";
   const agent = a.agent ? findAgent(a.agent) : undefined;
   return (
-    <Card style={{ padding: space.md, gap: space.sm, borderWidth: pending ? 1.5 : 0, borderColor: p.primary }}>
+    <Card style={{ padding: space.md, gap: space.sm, backgroundColor: p.surface2, borderWidth: pending ? 1.5 : 1, borderColor: pending ? p.accentBorder : p.divider }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
         <MaterialCommunityIcons name={icon} size={18} color={p.ink} />
         <View style={{ flex: 1, minWidth: 0 }}>
@@ -377,7 +387,7 @@ function ActionCard({ item, onError }: { item: AssistantItem; onError: (m: strin
         </View>
       </View>
       {send ? (
-        <View style={{ backgroundColor: p.surface2, borderRadius: radius.sm, padding: space.sm }}>
+        <View style={{ backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider, borderRadius: radius.sm, padding: space.sm }}>
           <Text selectable style={{ color: p.ink, lineHeight: 21 }}>
             {a.text}
           </Text>
@@ -452,6 +462,7 @@ function Composer({
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const textScale = useSettings((x) => x.textScale);
+  const focused = useIsFocused();
   const { keyboardOpen } = useKeyboardState();
   const [text, setText] = useState("");
   const empty = !text.trim();
@@ -467,14 +478,16 @@ function Composer({
         gap: space.sm,
         marginLeft: padLeft,
         marginRight: padRight,
-        marginBottom: keyboardOpen ? space.xs : space.sm,
+        marginBottom: focused && keyboardOpen ? space.xs : space.sm,
         backgroundColor: p.surface,
+        borderWidth: 1,
+        borderColor: p.divider,
         borderRadius: radius.xl,
         paddingLeft: space.lg,
         paddingRight: 5,
         paddingVertical: 5,
         shadowColor: p.shadow,
-        shadowOpacity: p.dark ? 0 : 0.12,
+        shadowOpacity: p.dark ? 0.2 : 0.06,
         shadowRadius: 12,
         shadowOffset: { width: 0, height: 4 },
         elevation: p.dark ? 0 : 2,

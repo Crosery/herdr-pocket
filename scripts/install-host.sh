@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Herdr Pocket for a computer (macOS or Linux): installs the `herdr-pocket` command, registers this
-# computer with your relay and keeps it online in the background (launchd, or systemd --user).
+# Herdr Pocket for a computer (macOS or Linux): installs the `hrp` command (with `herdr-pocket`
+# compatibility alias), registers this computer with your relay and keeps it online in the
+# background (launchd, or systemd --user).
 # Runs as your user; no sudo.
 #
 #   curl -fsSL https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.sh | bash -s -- --server https://pocket.example.com
@@ -14,7 +15,7 @@
 #   --dir <path>        install folder (default ~/.local/share/herdr-pocket)
 #   --source <path>     install from a local checkout or release bundle instead of GitHub
 #   --with-node         use a private Node in <dir>/node even if one is installed
-#   --no-service        install the command only; then run `herdr-pocket up` yourself
+#   --no-service        install the command only; then run `hrp up` yourself
 #
 # In mainland China (by the time zone) GitHub and nodejs.org are slow or out of reach, so
 # downloads go through mirrors first: ghfast.top / gh-proxy.com for the release, npmmirror.com
@@ -24,7 +25,7 @@
 # From China, the script itself also comes through a mirror:
 #   curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.sh | bash -s -- ...
 #
-# Later: `herdr-pocket update` installs new releases, `herdr-pocket status` shows the state.
+# Later: `hrp update` installs new releases, `hrp status` shows the state (`herdr-pocket` alias also works).
 set -euo pipefail
 # Also stop on errors inside $(...) where bash supports it (4.4+).
 shopt -s inherit_errexit 2>/dev/null || true
@@ -287,18 +288,26 @@ NODE=$(find_node)
 install_bundle
 say "Herdr Pocket $INSTALLED is in $DIR (Node: $NODE)"
 
-# The command: a small script with fixed paths, so it works without Node on PATH.
-CMD="$BIN_DIR/herdr-pocket"
-if [ -e "$CMD" ] && ! grep -q "install-host.sh" "$CMD" 2>/dev/null; then
+# The primary command (`hrp`) and compatibility alias (`herdr-pocket`), with fixed paths
+# so they work without Node on PATH.
+CMD="$BIN_DIR/hrp"
+if [ -e "$CMD" ] && ! [ -L "$CMD" ] && ! grep -q "install-host.sh" "$CMD" 2>/dev/null; then
   mv "$CMD" "$CMD.bak"
   warn "moved the previous $CMD to $CMD.bak"
 fi
 cat >"$CMD" <<EOF
 #!/bin/sh
-# Written by install-host.sh. Update with: herdr-pocket update
+# Written by install-host.sh. Update with: hrp update
 exec "$NODE" --no-warnings "$DIR/current/apps/hostd/src/cli.ts" "\$@"
 EOF
 chmod 755 "$CMD"
+
+LEGACY_CMD="$BIN_DIR/herdr-pocket"
+if [ -e "$LEGACY_CMD" ] && ! [ -L "$LEGACY_CMD" ] && ! grep -q "install-host.sh" "$LEGACY_CMD" 2>/dev/null; then
+  mv "$LEGACY_CMD" "$LEGACY_CMD.bak"
+  warn "moved the previous $LEGACY_CMD to $LEGACY_CMD.bak"
+fi
+ln -sfn "hrp" "$LEGACY_CMD"
 case ":$PATH:" in *":$BIN_DIR:"*) ;; *) warn "$BIN_DIR is not on your PATH: add  export PATH=\"$BIN_DIR:\$PATH\"  to your shell profile" ;; esac
 
 # The agents come from herdr: without it this computer comes online with none.
@@ -341,8 +350,8 @@ if [ "$NO_SERVICE" = 1 ] || [ "$registered" = 0 ]; then
   cat >&2 <<EOF
 
 Next
-  herdr-pocket up${SERVER:+ --server $SERVER}     register (if needed) and keep this computer online
-  herdr-pocket update                  install new releases
+  hrp up${SERVER:+ --server $SERVER}     register (if needed) and keep this computer online
+  hrp update                  install new releases (alias: herdr-pocket)
 EOF
   exit 0
 fi
@@ -424,6 +433,7 @@ cat >&2 <<EOF
 
 Herdr Pocket runs in the background and starts with your session.
   Logs     $logs
-  Update   herdr-pocket update
-  Invite   herdr-pocket pair     (QR code for a phone or another computer)
+  Update   hrp update
+  Invite   hrp pair     (QR code for a phone or another computer)
+  Alias    herdr-pocket (compatibility symlink -> hrp)
 EOF

@@ -366,10 +366,17 @@ export async function prepareDroppedFiles(
 
     let previewUrl: string | undefined;
     if (needsObjectUrl(kind) && !shouldSkipVideoPreview(kind, file.size, { streamable: true })) {
-      const blob = kind === "pdf" && file.type !== "application/pdf"
-        ? new Blob([file], { type: "application/pdf" })
-        : file;
-      previewUrl = URL.createObjectURL(blob);
+      if ((kind === "video" || kind === "audio") && native.available()) {
+        // Stream via Tauri's loopback HTTP/1.1 Range media server so macOS WKWebView AVPlayer
+        // hardware-decodes large or QuickTime-branded recordings instead of failing on `blob:tauri://`.
+        previewUrl = (await native.stageLocalMediaFile(file)) ?? undefined;
+      }
+      if (!previewUrl) {
+        const blob = kind === "pdf" && file.type !== "application/pdf"
+          ? new Blob([file], { type: "application/pdf" })
+          : file;
+        previewUrl = URL.createObjectURL(blob);
+      }
     }
 
     added.push({

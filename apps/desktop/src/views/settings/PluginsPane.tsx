@@ -3,7 +3,9 @@ import {
   Bell,
   Blocks,
   BookOpen,
+  Check,
   Code,
+  Copy,
   Database,
   Download,
   FileText,
@@ -17,10 +19,17 @@ import {
   Terminal,
   Trash2,
   Webhook,
+  X,
 } from "lucide-react";
 import type { AssistantPluginId, AssistantWebhookTool, PluginIconName } from "@herdr-pocket/protocol";
-import { PocketBadge, PocketButton, PocketCard, PocketInput, PocketSwitch, useToast } from "../../components/PocketUI";
+import { PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketInput, PocketModal, PocketSwitch, useToast } from "../../components/PocketUI";
 import { ExtensionSourcesSection, ThemeStorePanel } from "../../components/ThemeStorePanel";
+import {
+  AI_BROWSER_HRP_SNIPPETS,
+  dismissAiBrowserCliHint,
+  isAiBrowserCliHintDismissed,
+  shouldShowAiBrowserCliHelper,
+} from "../../lib/hrpOptional";
 import {
   assistantStore,
   loadAssistantSettings,
@@ -126,6 +135,9 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   const [hookDesc, setHookDesc] = useState("");
   const [hookUrl, setHookUrl] = useState("");
   const [hookSecret, setHookSecret] = useState("");
+  const [cliHintDismissed, setCliHintDismissed] = useState(() => isAiBrowserCliHintDismissed());
+  const [cliModalOpen, setCliModalOpen] = useState(false);
+  const [copiedSnippetId, setCopiedSnippetId] = useState<string | null>(null);
 
   useEffect(() => {
     setTab(initialTab);
@@ -434,6 +446,25 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
     }
   };
 
+  const handleDismissCliHint = () => {
+    dismissAiBrowserCliHint();
+    setCliHintDismissed(true);
+    setCliModalOpen(false);
+  };
+
+  const handleCopySnippet = async (id: string, command: string) => {
+    try {
+      await navigator.clipboard.writeText(command);
+      setCopiedSnippetId(id);
+      toast("已复制命令");
+      window.setTimeout(() => {
+        setCopiedSnippetId((cur) => (cur === id ? null : cur));
+      }, 1600);
+    } catch {
+      toast("无法访问剪贴板，请手动复制", true);
+    }
+  };
+
   const showThemes = tab === "all" || tab === "themes" || tab === "installed";
   const showPlugins = tab === "all" || tab === "plugins" || tab === "installed";
   const showSources = tab === "sources";
@@ -621,6 +652,52 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                         </PocketButton>
                       )}
                     </div>
+                    {item.id === "ai-browser" &&
+                    shouldShowAiBrowserCliHelper({ installed: item.installed, dismissed: cliHintDismissed }) ? (
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          padding: "6px 8px",
+                          borderRadius: 8,
+                          background: "var(--surface-2)",
+                          border: "1px solid var(--divider)",
+                          fontSize: "calc(11.5px * var(--ts, 1))",
+                          color: "var(--muted)",
+                          minWidth: 0,
+                        }}
+                      >
+                        <span
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 6,
+                            minWidth: 0,
+                            overflow: "hidden",
+                          }}
+                        >
+                          <Terminal size={13} style={{ flex: "none", color: "var(--faint)" }} />
+                          <span className="truncate">
+                            可选：配合 <code className="mono">hrp</code> CLI 与极简 Skill 使用
+                          </span>
+                        </span>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flex: "none" }}>
+                          <PocketButton size="sm" variant="ghost" onClick={() => setCliModalOpen(true)}>
+                            查看命令
+                          </PocketButton>
+                          <PocketIconButton
+                            size="sm"
+                            aria-label="不再提示"
+                            tooltip="不再提示"
+                            onClick={handleDismissCliHint}
+                          >
+                            <X size={12} />
+                          </PocketIconButton>
+                        </span>
+                      </div>
+                    ) : null}
                   </article>
                 );
               })}
@@ -759,6 +836,81 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
       ) : null}
 
       {showSources ? <ExtensionSourcesSection /> : null}
+
+      <PocketModal
+        open={cliModalOpen}
+        onOpenChange={setCliModalOpen}
+        title="可选：hrp CLI 与极简 Skill"
+        subtitle="纯按需使用，不安装也不影响桌面端 AI 浏览器"
+        width={480}
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {AI_BROWSER_HRP_SNIPPETS.map((snippet) => {
+            const copied = copiedSnippetId === snippet.id;
+            return (
+              <div
+                key={snippet.id}
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  padding: "9px 10px",
+                  borderRadius: 10,
+                  background: "var(--surface-2)",
+                  border: "1px solid var(--divider)",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <span style={{ fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
+                    {snippet.label}
+                  </span>
+                  <PocketButton
+                    size="sm"
+                    variant="soft"
+                    onClick={() => void handleCopySnippet(snippet.id, snippet.command)}
+                  >
+                    {copied ? <Check size={12} /> : <Copy size={12} />}
+                    {copied ? "已复制" : "复制"}
+                  </PocketButton>
+                </div>
+                <code
+                  className="mono"
+                  style={{
+                    fontSize: "calc(11.5px * var(--ts, 1))",
+                    color: "var(--ink)",
+                    background: "var(--surface)",
+                    border: "1px solid var(--divider)",
+                    borderRadius: 6,
+                    padding: "6px 8px",
+                    overflowWrap: "anywhere",
+                  }}
+                >
+                  {snippet.command}
+                </code>
+                <span style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--muted)" }}>
+                  {snippet.note}
+                </span>
+              </div>
+            );
+          })}
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              paddingTop: 4,
+            }}
+          >
+            <PocketButton size="sm" variant="ghost" onClick={handleDismissCliHint}>
+              不再提示
+            </PocketButton>
+            <PocketButton size="sm" variant="soft" onClick={() => setCliModalOpen(false)}>
+              关闭
+            </PocketButton>
+          </div>
+        </div>
+      </PocketModal>
     </div>
   );
 }

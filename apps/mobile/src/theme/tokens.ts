@@ -24,6 +24,7 @@ export const fonts = {
   bodyBold: "Nunito_700Bold",
   mono: "MapleMono-Regular",
   monoBold: "MapleMono-Bold",
+  monoSymbols: "PocketTermSymbols",
 } as const;
 
 /** Brand colours shared by light and dark (decorative illustration fills for Mascot only). */

@@ -133,3 +133,96 @@ export function computeKeyboardAvoidingPadding(input: KeyboardAvoidingCalcInput)
 
   return Math.round(Math.min(clampedToKeyboard, maxByContainer));
 }
+
+export interface KeyboardFocusGuardState {
+  prevActive: boolean;
+  suppressedShowSeq: number | null;
+}
+
+export interface KeyboardFocusGuardInput {
+  active: boolean;
+  skipStaleGuard: boolean;
+  keyboardOpen: boolean;
+  showSeq: number;
+}
+
+export interface KeyboardFocusGuardResult {
+  next: KeyboardFocusGuardState;
+  /** True when the container may apply avoiding bottom padding for the current keyboard. */
+  allowPadding: boolean;
+  /** True when a previously blurred screen regained focus while a stale keyboard was still open. */
+  shouldDismissStale: boolean;
+}
+
+export function initialKeyboardFocusGuard(input: KeyboardFocusGuardInput): KeyboardFocusGuardState {
+  if (input.skipStaleGuard) {
+    return { prevActive: input.active, suppressedShowSeq: null };
+  }
+  return {
+    prevActive: input.active,
+    suppressedShowSeq: input.active && input.keyboardOpen ? input.showSeq : null,
+  };
+}
+
+/**
+ * Pure focus-transition guard preventing stale-keyboard bounce when navigating back to a screen
+ * (e.g. `/agent/[key]` -> `(tabs)/index.tsx`) while the previous screen's keyboard is still dismissing.
+ */
+export function stepKeyboardFocusGuard(
+  prev: KeyboardFocusGuardState,
+  input: KeyboardFocusGuardInput,
+): KeyboardFocusGuardResult {
+  if (input.skipStaleGuard) {
+    return {
+      next: { prevActive: input.active, suppressedShowSeq: null },
+      allowPadding: input.active && input.keyboardOpen,
+      shouldDismissStale: false,
+    };
+  }
+
+  if (!input.active) {
+    return {
+      next: { prevActive: false, suppressedShowSeq: null },
+      allowPadding: false,
+      shouldDismissStale: false,
+    };
+  }
+
+  const gainedFocus = !prev.prevActive;
+  if (gainedFocus) {
+    if (input.keyboardOpen) {
+      return {
+        next: { prevActive: true, suppressedShowSeq: input.showSeq },
+        allowPadding: false,
+        shouldDismissStale: true,
+      };
+    }
+    return {
+      next: { prevActive: true, suppressedShowSeq: null },
+      allowPadding: false,
+      shouldDismissStale: false,
+    };
+  }
+
+  if (!input.keyboardOpen) {
+    return {
+      next: { prevActive: true, suppressedShowSeq: null },
+      allowPadding: false,
+      shouldDismissStale: false,
+    };
+  }
+
+  if (prev.suppressedShowSeq !== null && input.showSeq === prev.suppressedShowSeq) {
+    return {
+      next: { prevActive: true, suppressedShowSeq: prev.suppressedShowSeq },
+      allowPadding: false,
+      shouldDismissStale: false,
+    };
+  }
+
+  return {
+    next: { prevActive: true, suppressedShowSeq: null },
+    allowPadding: true,
+    shouldDismissStale: false,
+  };
+}

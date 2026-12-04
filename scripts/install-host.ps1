@@ -1,5 +1,6 @@
-# Herdr Pocket for a Windows computer: installs the `herdr-pocket` command, registers this
-# computer with your relay and keeps it online in the background (starts hidden at logon).
+# Herdr Pocket for a Windows computer: installs the `hrp` command (with `herdr-pocket`
+# compatibility alias), registers this computer with your relay and keeps it online in the
+# background (starts hidden at logon).
 # Runs as your user; no administrator rights. Windows 10 1809+ or 11, x64 or ARM64.
 #
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.ps1))) -Server https://pocket.example.com
@@ -14,7 +15,7 @@
 #   -Version <x.y.z>    a given release instead of the latest
 #   -Dir <path>         install folder (default %LOCALAPPDATA%\Programs\herdr-pocket)
 #   -From <file>        install from a local release bundle (herdr-pocket-<x.y.z>.tar.gz) instead of GitHub
-#   -NoService          install the command only; then run `herdr-pocket up` yourself
+#   -NoService          install the command only; then run `hrp up` yourself
 #
 # With `irm ... | iex` (no parameters), set $env:HERDR_POCKET_SERVER first instead.
 #
@@ -25,7 +26,7 @@
 # (docs/config.md). Release sources are raced first and the fastest is used.
 # From China, fetch the script itself through a mirror too:
 #   & ([scriptblock]::Create((irm https://ghfast.top/https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.ps1))) -Server https://pocket.example.com
-# Later: `herdr-pocket update` installs new releases, `herdr-pocket status` shows the state.
+# Later: `hrp update` installs new releases, `hrp status` shows the state (`herdr-pocket` alias also works).
 
 [CmdletBinding()]
 param(
@@ -341,12 +342,16 @@ $Node = PrivateNode
 $Installed = InstallBundle
 Say "Herdr Pocket $Installed is in $Dir"
 
-# The command: a .cmd next to the install, with paths relative to itself (any user name works).
+# The primary command (`hrp.cmd`) and compatibility alias (`herdr-pocket.cmd`), with paths
+# relative to themselves (any user name works).
 $Bin = Join-Path $Dir "bin"
 New-Item -ItemType Directory -Force -Path $Bin | Out-Null
-$Cmd = Join-Path $Bin "herdr-pocket.cmd"
-$shim = "@echo off`r`nrem Written by install-host.ps1. Update with: herdr-pocket update`r`n`"%~dp0..\node\node.exe`" --no-warnings `"%~dp0..\current\apps\hostd\src\cli.ts`" %*`r`n"
+$Cmd = Join-Path $Bin "hrp.cmd"
+$shim = "@echo off`r`nrem Written by install-host.ps1. Update with: hrp update`r`n`"%~dp0..\node\node.exe`" --no-warnings `"%~dp0..\current\apps\hostd\src\cli.ts`" %*`r`n"
 [IO.File]::WriteAllText($Cmd, $shim, [Text.Encoding]::ASCII)
+$LegacyCmd = Join-Path $Bin "herdr-pocket.cmd"
+$legacyShim = "@echo off`r`nrem Written by install-host.ps1 (compatibility alias for hrp). Update with: hrp update`r`n`"%~dp0..\node\node.exe`" --no-warnings `"%~dp0..\current\apps\hostd\src\cli.ts`" %*`r`n"
+[IO.File]::WriteAllText($LegacyCmd, $legacyShim, [Text.Encoding]::ASCII)
 AddToPath $Bin
 
 $hc = Get-Command hc -ErrorAction SilentlyContinue
@@ -387,9 +392,9 @@ if ($NoService -or -not $registered) {
   $s = if ($Server) { " --server $Server" } else { "" }
   Write-Host ""
   Write-Host "Next"
-  Write-Host "  herdr-pocket up$s     register (if needed) and keep this computer online"
-  Write-Host "  herdr-pocket service install   start it hidden at logon"
-  Write-Host "  herdr-pocket update            install new releases"
+  Write-Host "  hrp up$s     register (if needed) and keep this computer online"
+  Write-Host "  hrp service install   start it hidden at logon"
+  Write-Host "  hrp update            install new releases (alias: herdr-pocket)"
   return
 }
 
@@ -411,6 +416,7 @@ $log = Join-Path $env:LOCALAPPDATA "herdr-pocket\hostd.log"
 Write-Host ""
 Write-Host "Herdr Pocket runs in the background and starts when you log on."
 Write-Host "  Logs     $log"
-Write-Host "  Update   herdr-pocket update"
-Write-Host "  Invite   herdr-pocket pair     (QR code for a phone or another computer)"
-Write-Host "  Stop     herdr-pocket service remove"
+Write-Host "  Update   hrp update"
+Write-Host "  Invite   hrp pair     (QR code for a phone or another computer)"
+Write-Host "  Stop     hrp service remove"
+Write-Host "  Alias    herdr-pocket (compatibility shim)"

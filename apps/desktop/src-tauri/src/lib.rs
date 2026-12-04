@@ -16,6 +16,7 @@ mod diagnostics;
 mod drag_paths;
 mod fonts;
 mod local_btw;
+pub mod local_media;
 mod local_models;
 pub mod local_term;
 mod logging;
@@ -629,6 +630,7 @@ pub(crate) fn prepare_relaunch(handle: &tauri::AppHandle) {
     voice::shutdown(handle);
     cef_host::on_exit(handle);
     browser::on_exit(handle);
+    local_media::cleanup_staged_files();
     logging::flush(Duration::from_millis(300));
 }
 
@@ -649,6 +651,7 @@ fn on_quit(handle: &tauri::AppHandle, via: &str) {
     voice::shutdown(handle);
     cef_host::on_exit(handle);
     browser::on_exit(handle);
+    local_media::cleanup_staged_files();
     relaylog::upload_blocking(handle, Duration::from_millis(1500));
     logging::flush(Duration::from_secs(1));
 }
@@ -872,6 +875,8 @@ pub fn run() {
             commands::local_read_file,
             commands::register_local_preview_token,
             commands::register_mem_html_preview,
+            commands::register_local_media_url,
+            commands::local_media_stage_endpoint,
             commands::local_reveal_in_folder,
             commands::local_open_file,
             commands::local_agent_btw,
@@ -917,7 +922,7 @@ pub fn parse_byte_range_clamped(header: &str, total: u64) -> Option<Result<(u64,
     parse_byte_range(header, total)
 }
 
-fn parse_byte_range(header: &str, total: u64) -> Option<Result<(u64, u64), ()>> {
+pub(crate) fn parse_byte_range(header: &str, total: u64) -> Option<Result<(u64, u64), ()>> {
     let (unit, spec) = header.trim().split_once('=')?;
     if !unit.trim().eq_ignore_ascii_case("bytes") {
         return None;

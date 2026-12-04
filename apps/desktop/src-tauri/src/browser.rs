@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent};
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewBuilder,
@@ -41,7 +41,8 @@ const GUEST_TITLE_PREFIX: &str = "\u{200B}__HP_GUEST__:";
 #[cfg(target_os = "macos")]
 const GUEST_HANDLER_NAME: &str = "hpGuest";
 const PREFIX: &str = "browser-";
-const MAX_PANELS: usize = 8;
+const MAX_PANELS: usize = 24;
+const NEW_WINDOW_DEDUPE_MS: u64 = 450;
 const MAX_DOWNGRADE_RETRIES: u32 = 1;
 const MIN_ZOOM_FACTOR: f64 = 0.25;
 const MAX_ZOOM_FACTOR: f64 = 3.0;
@@ -842,6 +843,205 @@ fn unique_download_path(dir: &Path, name: &str) -> PathBuf {
         .unwrap_or(first)
 }
 
+static NEW_WINDOW_DEDUPE: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
+
+fn new_window_dedupe() -> &'static Mutex<HashMap<String, (String, Instant)>> {
+    NEW_WINDOW_DEDUPE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn should_dedupe_new_window(panel_id: &str, url: &str) -> bool {
+    let Ok(mut map) = new_window_dedupe().lock() else {
+        return false;
+    };
+    let now = Instant::now();
+    if let Some((prev_url, at)) = map.get(panel_id) {
+        if prev_url == url && now.duration_since(*at) < Duration::from_millis(NEW_WINDOW_DEDUPE_MS) {
+            return true;
+        }
+    }
+    map.insert(panel_id.to_string(), (url.to_string(), now));
+    if map.len() > 64 {
+        map.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(5));
+    }
+    false
+}
+
+/// Validates, deduplicates, logs, and routes a `target="_blank"` / `window.open` URL to an
+/// in-app browser subtab. `about:blank` is ignored silently so two-step `window.open()` +
+/// `win.location = url` flows never flash a spurious error banner.
+pub(crate) fn route_new_window_url(
+    app: &AppHandle,
+    panel_id: &str,
+    raw_url: &str,
+    dev: Option<&Url>,
+) -> bool {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        return false;
+    }
+    let Ok(u) = Url::parse(trimmed) else {
+        return false;
+    };
+    if matches!(u.scheme(), "http" | "https") && allowed(&u, dev) {
+        if should_dedupe_new_window(panel_id, u.as_str()) {
+            return true;
+        }
+        logging::info(
+            "browser",
+            "popup routed to in-app subtab",
+            json!({ "id": panel_id, "origin": crate::net::origin(u.as_str()) }),
+        );
+        emit(app, panel_id, "new_window", json!({ "url": u.as_str() }));
+        true
+    } else {
+        emit(app, panel_id, "error", json!({ "error": REFUSED }));
+        false
+    }
+}
+
+/// Page-world initialization script injected into every native browser frame.
+/// Keeps `window.chrome` shim and wraps `window.open` (including the two-step `const w = window.open(); w.location = url`
+/// pattern) to dispatch `__hp_open_popup__` for the isolated `defaultClientWorld` listener.
+pub(crate) fn page_world_init_script() -> &'static str {
+    r#"(function(){
+if(!window.chrome){window.chrome={runtime:{}};}
+if(window.__hpPopupOpenHooked)return;
+window.__hpPopupOpenHooked=true;
+var origOpen=typeof window.open==="function"?window.open.bind(window):null;
+var isMac=/Mac/i.test(navigator.platform||"");
+function resolveHttp(raw){
+  if(raw==null)return "";
+  var s=String(raw).trim();
+  if(!s||s==="about:blank"||/^javascript:/i.test(s))return "";
+  try{
+    var u=new URL(s,document.baseURI||location.href);
+    if(u.protocol==="http:"||u.protocol==="https:")return u.href;
+  }catch(_){}
+  return "";
+}
+function notifyPopup(href){
+  try{window.dispatchEvent(new CustomEvent("__hp_open_popup__",{detail:href}));}catch(_){}
+}
+function makeStub(){
+  var closed=false;
+  var curHref="about:blank";
+  var loc={
+    get href(){return curHref;},
+    set href(v){var h=resolveHttp(v);if(h){curHref=h;notifyPopup(h);}},
+    assign:function(v){var h=resolveHttp(v);if(h){curHref=h;notifyPopup(h);}},
+    replace:function(v){var h=resolveHttp(v);if(h){curHref=h;notifyPopup(h);}},
+    reload:function(){},
+    toString:function(){return curHref;}
+  };
+  var stub={
+    get closed(){return closed;},
+    opener:window,
+    focus:function(){},
+    blur:function(){},
+    close:function(){closed=true;},
+    postMessage:function(){},
+    get location(){return loc;},
+    set location(v){var h=resolveHttp(v);if(h){curHref=h;notifyPopup(h);}}
+  };
+  return stub;
+}
+window.open=function(url,target,features){
+  var t=target==null?"":String(target).trim().toLowerCase();
+  if(t==="_self"){
+    var selfHref=resolveHttp(url);
+    if(selfHref){location.href=selfHref;return window;}
+  }
+  var href=resolveHttp(url);
+  if(href){
+    notifyPopup(href);
+    if(!isMac&&origOpen){try{origOpen(href,target,features);}catch(_){}}
+    return makeStub();
+  }
+  if(!url||String(url).trim()===""||String(url).trim().toLowerCase()==="about:blank"){
+    return makeStub();
+  }
+  if(origOpen){try{return origOpen(url,target,features);}catch(_){}}
+  return null;
+};
+})();"#
+}
+
+/// Isolated `WKContentWorld::defaultClientWorld` script that holds the per-panel `token`
+/// (inaccessible to page JS) and reliably routes `<a target="_blank">`, Cmd/Ctrl/middle clicks,
+/// and `window.open` (`__hp_open_popup__`) into in-app browser subtabs via `hpGuest`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn build_isolated_new_window_script(token: &str) -> String {
+    let tok_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r##"(function(){{
+if(window.__hpIsolatedNewWinInstalled)return;
+window.__hpIsolatedNewWinInstalled=true;
+var TOKEN={tok_json};
+function resolveHttp(raw){{
+  if(raw==null)return "";
+  var s=String(raw).trim();
+  if(!s||s.charAt(0)==="#"||/^javascript:/i.test(s)||/^mailto:/i.test(s)||/^tel:/i.test(s))return "";
+  try{{
+    var u=new URL(s,document.baseURI||location.href);
+    if(u.protocol==="http:"||u.protocol==="https:")return u.href;
+  }}catch(_){{}}
+  return "";
+}}
+function postNewWin(href){{
+  if(!href)return;
+  try{{
+    var h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.hpGuest;
+    if(h&&typeof h.postMessage==="function"){{
+      h.postMessage(JSON.stringify({{token:TOKEN,kind:"new-window",url:href}}));
+    }}
+  }}catch(_){{}}
+}}
+function findAnchor(ev){{
+  if(typeof ev.composedPath==="function"){{
+    var path=ev.composedPath();
+    for(var i=0;i<path.length;i++){{
+      var n=path[i];
+      if(n&&n.nodeType===1&&n.tagName==="A"&&n.getAttribute("href")!=null)return n;
+    }}
+  }}
+  var el=ev.target;
+  if(el&&el.nodeType!==1)el=el.parentElement;
+  return el&&typeof el.closest==="function"?el.closest("a[href]"):null;
+}}
+function wantsNewTab(a,ev){{
+  if(ev.button===1||ev.metaKey||ev.ctrlKey)return true;
+  if(ev.button!==0)return false;
+  var tgt=(a.getAttribute("target")||"").trim().toLowerCase();
+  if(!tgt){{
+    var base=document.querySelector("base[target]");
+    if(base)tgt=(base.getAttribute("target")||"").trim().toLowerCase();
+  }}
+  if(!tgt)return false;
+  return tgt!=="_self"&&tgt!=="_parent"&&tgt!=="_top";
+}}
+function onLinkEvent(ev){{
+  if(ev.defaultPrevented)return;
+  var a=findAnchor(ev);
+  if(!a)return;
+  if(a.hasAttribute("download"))return;
+  if(!wantsNewTab(a,ev))return;
+  var href=resolveHttp(a.getAttribute("href")||a.href);
+  if(!href)return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  postNewWin(href);
+}}
+document.addEventListener("click",onLinkEvent,false);
+document.addEventListener("auxclick",onLinkEvent,false);
+window.addEventListener("__hp_open_popup__",function(ev){{
+  var href=resolveHttp(ev&&ev.detail);
+  if(href)postNewWin(href);
+}},false);
+}})();"##,
+        tok_json = tok_json
+    )
+}
+
 fn builder(app: &AppHandle, id: &str, label: &str, url: Url) -> WebviewBuilder<tauri::Wry> {
     let dev = dev_url(app);
     let (a1, a2, a3, a4, a5) = (
@@ -924,13 +1124,15 @@ fn builder(app: &AppHandle, id: &str, label: &str, url: Url) -> WebviewBuilder<t
         .on_new_window(move |u, _features| {
             // Route target=_blank and window.open into an in-app browser subtab instead of kicking out to an external app.
             if matches!(u.scheme(), "http" | "https") && allowed(&u, dev2.as_ref()) {
-                logging::info(
-                    "browser",
-                    "popup routed to in-app subtab",
-                    json!({ "origin": crate::net::origin(u.as_str()) }),
-                );
-                emit(&a4, &i4, "new_window", json!({ "url": u.as_str() }));
-            } else {
+                if !should_dedupe_new_window(&i4, u.as_str()) {
+                    logging::info(
+                        "browser",
+                        "popup routed to in-app subtab",
+                        json!({ "id": &i4, "origin": crate::net::origin(u.as_str()) }),
+                    );
+                    emit(&a4, &i4, "new_window", json!({ "url": u.as_str() }));
+                }
+            } else if !u.as_str().eq_ignore_ascii_case("about:blank") {
                 emit(&a4, &i4, "error", json!({ "error": REFUSED }));
             }
             NewWindowResponse::Deny
@@ -974,7 +1176,7 @@ fn builder(app: &AppHandle, id: &str, label: &str, url: Url) -> WebviewBuilder<t
             _ => true,
         })
         .user_agent(modern_chrome_user_agent())
-        .initialization_script("if(!window.chrome){window.chrome={runtime:{}};}")
+        .initialization_script(page_world_init_script())
         .devtools(true);
     #[cfg(target_os = "macos")]
     {
@@ -1305,6 +1507,9 @@ fn configure_macos_media_and_fullscreen(w: &Webview) {
             unsafe {
                 if prefs.respondsToSelector(sel!(setElementFullscreenEnabled:)) {
                     prefs.setElementFullscreenEnabled(true);
+                }
+                if prefs.respondsToSelector(sel!(setJavaScriptCanOpenWindowsAutomatically:)) {
+                    prefs.setJavaScriptCanOpenWindowsAutomatically(true);
                 }
                 if cfg.respondsToSelector(sel!(setAllowsAirPlayForMediaPlayback:)) {
                     cfg.setAllowsAirPlayForMediaPlayback(true);
@@ -2046,6 +2251,12 @@ fn handle_guest_message_json(app: &AppHandle, panel_id: &str, expected_token: &s
     let Some(kind) = obj.get("kind").and_then(Value::as_str) else {
         return;
     };
+    if kind == "new-window" {
+        if let Some(raw_url) = obj.get("url").and_then(Value::as_str) {
+            route_new_window_url(app, panel_id, raw_url, dev_url(app).as_ref());
+        }
+        return;
+    }
     if !is_allowed_guest_event_kind(kind) {
         return;
     }
@@ -2095,7 +2306,8 @@ mod mac_guest {
     use objc2::{define_class, msg_send, DeclaredClass, MainThreadMarker, MainThreadOnly};
     use objc2_foundation::NSString;
     use objc2_web_kit::{
-        WKContentWorld, WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKWebView,
+        WKContentWorld, WKScriptMessage, WKScriptMessageHandler, WKUserContentController,
+        WKUserScript, WKUserScriptInjectionTime, WKWebView,
     };
 
     pub(super) struct GuestHandlerIvars {
@@ -2162,10 +2374,28 @@ mod mac_guest {
             unsafe {
                 ucc.removeScriptMessageHandlerForName_contentWorld(&name, &world);
             }
-            let handler = HpGuestMessageHandler::new(mtm, app_c, id_c, tok_c);
+            let handler = HpGuestMessageHandler::new(mtm, app_c, id_c, tok_c.clone());
             let proto = ProtocolObject::from_ref(&*handler);
+            let isolated_src = NSString::from_str(&build_isolated_new_window_script(&tok_c));
+            let user_script = unsafe {
+                WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+                    mtm.alloc::<WKUserScript>(),
+                    &isolated_src,
+                    WKUserScriptInjectionTime::AtDocumentStart,
+                    false,
+                    &world,
+                )
+            };
             unsafe {
                 ucc.addScriptMessageHandler_contentWorld_name(proto, &world, &name);
+                ucc.addUserScript(&user_script);
+                // Also evaluate once immediately in defaultClientWorld so an already-loading initial page gets the hook too.
+                wk.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+                    &isolated_src,
+                    None,
+                    &world,
+                    None,
+                );
             }
         });
     }

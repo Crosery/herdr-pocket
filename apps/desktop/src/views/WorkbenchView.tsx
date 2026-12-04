@@ -1426,6 +1426,20 @@ export function FileViewer({
     if (!isLocalOwner || !(isDirectStreamMedia || isDirectFetchBinary) || streamError) return null;
     return native.localFileStreamUrl(localTargetPath, agentCwd);
   }, [agentCwd, isDirectFetchBinary, isDirectStreamMedia, isLocalOwner, localTargetPath, streamError]);
+  const [localHttpMediaUrl, setLocalHttpMediaUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!isLocalOwner || !(isVideoExt || isAudioExt) || streamError || !native.available()) {
+      setLocalHttpMediaUrl(null);
+      return;
+    }
+    let alive = true;
+    void native.registerLocalMediaUrl(localTargetPath, agentCwd).then((u) => {
+      if (alive) setLocalHttpMediaUrl(u);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [agentCwd, isAudioExt, isLocalOwner, isVideoExt, localTargetPath, streamError]);
 
   const htmlTargetKey = isLocalOwner && isHtml ? `${agentCwd ?? ""}\u0000${tab.path}` : null;
   useEffect(() => {
@@ -2450,8 +2464,9 @@ export function FileViewer({
   }, [draftLineCount, editing]);
 
   const remoteDirectMedia = !isLocalOwner && isDirectStreamMedia ? p2pStreamUrl : null;
+  const preferredLocalMedia = (isVideoExt || isAudioExt) ? (localHttpMediaUrl || localStreamUrl) : localStreamUrl;
   const effectiveMediaSrc =
-    (localStreamUrl || remoteDirectMedia) && isDirectStreamMedia ? (localStreamUrl || remoteDirectMedia) : blobUrl;
+    (preferredLocalMedia || remoteDirectMedia) && isDirectStreamMedia ? (preferredLocalMedia || remoteDirectMedia) : blobUrl;
   const isFullFrameBody =
     !editing &&
     !error &&

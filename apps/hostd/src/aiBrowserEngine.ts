@@ -4030,16 +4030,23 @@ export function browserScriptHelp(topic?: string): string {
   return lines.length ? lines.join("\n") : `No help for "${key}". ${SCRIPT_HELP.overview!.split("\n").at(-1)}`;
 }
 
-export const AI_BROWSER_SKILL_GUIDE = `[herdr-pocket:browser:skill] herdr-pocket browser usage guide
+export const AI_BROWSER_SKILL_GUIDE = `[herdr-pocket:browser:skill] hrp plugin browser usage guide
 
-# herdr-pocket browser
+# hrp plugin browser (alias: hrp browser / herdr-pocket browser)
 
-A resident Chromium (CDP) browser on this computer, shared by every agent and visible live in the Herdr Pocket desktop / phone apps. Call \`help()\` or \`help("downloads")\` inside a script to print signatures; it prints by itself, so do not wrap it in \`console.log\`. \`herdr-pocket browser <command> --help\` documents one CLI command.
+Resident Chromium (CDP) browser on this host, visible live in Herdr Pocket desktop & mobile apps.
+Inside \`run\` scripts call \`help()\` or \`help("downloads")\` (prints directly; do not wrap in \`console.log\`). One-command help: \`hrp plugin browser <cmd> --help\`.
 
-## Run browser scripts
+## Practical AI Operation Rules
+1. **Snapshot before click**: call \`snapshot\` on any unfamiliar page; act with \`@eN\` / \`@N\` refs; re-snapshot after navigation or DOM changes.
+2. **Handoff on gates**: on login, 2FA, or CAPTCHA (\`[HANDOFF_RECOMMENDED]\`), call \`handoff\` / \`task.handOff("reason")\` and stop. Never guess credentials or bypass CAPTCHAs.
+3. **Capture network over guessing**: use \`net list|body|wait\` or \`page.waitForResponse()\` / \`page.network.list/body\` to inspect API payloads directly.
+4. **Clean finish**: close finished agent pages with \`finish\` (\`task.finish({ keep: [] })\`); pass \`--keep p1\` / \`{ keep: ["p1"] }\` only when handing a page to the user. Never close \`openedBy: "user"\` tabs; never call \`finish()\` on handoff or error.
+
+## Run Multi-Step Scripts (Recommended)
 
 \`\`\`bash
-herdr-pocket browser run <<'EOF'
+hrp plugin browser run <<'EOF'
 const task = await taskSpace("inspect example page");
 const page = task.page("p1");
 await page.goto("https://example.com");
@@ -4048,125 +4055,41 @@ console.log(await page.snapshot());
 EOF
 \`\`\`
 
-When heredocs are blocked use \`herdr-pocket browser run -e '<code>'\` (single quotes outside, double quotes inside). \`browser nodejs\` is an alias.
+When heredocs are unavailable: \`hrp plugin browser run -e '<code>'\` (\`browser nodejs\` is an alias).
+Scripts run in hostd Node.js (not inside the page): \`window\`/\`document\` exist only inside \`page.evaluate()\`. Use absolute paths and literal inputs (no shell cwd/env). This is a compact custom API (not Playwright — no \`locator()\`, \`getByRole()\`, \`context()\`, \`expect()\`, or \`route()\`); fall back to \`page.evaluate()\` or \`page.cdp()\`.
+Only pointer actions accept \`{ label }\` (3–6 word cursor caption): \`click\`, \`dblclick\`, \`hover\`, \`dragAndDrop\`, \`mouse.click\`, \`mouse.move\`, \`mouse.wheel\`.
 
-The script runs in the host daemon's Node.js, not in the page: \`window\` / \`document\` exist only inside \`page.evaluate()\`. It does not run in your shell's working directory and does not see your shell's environment, so write absolute paths and literal inputs into the script. The API is small and custom. It is not Playwright: there is no \`locator()\`, \`getByRole()\`, \`context()\`, \`expect()\` or \`route()\`. When the listed API does not cover something, use \`page.evaluate()\` or \`page.cdp()\`.
+## Spaces, Rounds & Pages
+- One user goal = one TaskSpace: print \`task.spaceId\` and reuse it across rounds (\`listTaskSpaces()\`, \`taskSpace(ID)\`).
+- Spaces/tabs persist across runs; JS variables do not. Start with \`p1\` and reuse \`goto()\` instead of opening extra tabs per URL.
+- Tab API: \`task.page(label)\`, \`task.newPage(url?)\`, \`task.pages()\`, \`task.tabs()\` (\`label\`, \`targetId\`, \`url\`, \`active\`, \`openedBy\`), \`task.adopt(labelOrTargetId, { as? })\`, \`task.release(label)\` (survives \`finish\`). Times are in ms.
 
-Only pointer actions take \`{ label }\` (the caption shown next to the live agent cursor): \`click\`, \`dblclick\`, \`hover\`, \`dragAndDrop\`, \`mouse.click\`, \`mouse.move\`, \`mouse.wheel\`. Keep it 3-6 words.
+## Page API & Selectors
+- State: \`url()\`, \`title()\`, \`info()\` (includes open JS \`dialog\`), \`snapshot()\`, \`screenshot({ path?, fullPage? })\`.
+- Navigation & waits: \`goto()\`, \`reload()\`, \`goBack()\`, \`goForward()\`, \`waitForURL()\`, \`waitForSelector()\`, \`waitForLoadState()\`, \`waitForFunction()\`, \`waitForTimeout()\`, \`waitForResponse(urlPart)\`, \`waitForEvent()\`, \`waitForFileChooser()\`, \`waitForHuman()\`.
+- Actions: \`click()\`, \`dblclick()\`, \`hover()\`, \`fill()\`, \`type()\`, \`press()\`, \`focus()\`, \`selectOption()\`, \`dragAndDrop()\`, \`setInputFiles()\`, \`acceptDialog(text?)\`, \`dismissDialog()\`.
+- Low-level & protocol: \`mouse.click/move/down/up/wheel/drag\`, \`keyboard.press/down/up/type/insertText/paste\` (\`ControlOrMeta\` is portable; \`paste({ text, html })\` skips OS clipboard), \`evaluate(fn, arg)\`, \`fetch(url, { method, headers, body, timeout, saveAs })\`, \`cdp(method, params)\`, \`network.list/body/wait/clear\`, \`events()\`, \`console({ since })\`, \`verify(expect)\`.
+- Targets (auto-scroll into view; must match one element or fail with \`>> nth=\` candidates): \`@12\` / \`@e12\` / \`ref=12\`, \`text=Sign in\` (substring) / \`text="Sign in"\` (exact), \`loc=css:...\`, \`css=...\` / raw CSS (searches open shadow roots), \`loc=role:button[name='Save']\`, \`loc=role:link[name*="pricing"]\`, \`loc=href:/docs\`, \`xpath=//main//a\`, \`:has-text("...")\`, \`:text-is("...")\`, \`>> nth=N\` (\`-1\` = last).
+- Snapshot options: default viewport (prints \`[more content below the viewport: ...]\` if clipped); use \`{ scope: "full_page" }\`, \`{ scope: "subtree", root: "@12" }\`, or \`{ diff: true }\`.
+- \`selectOption(target, val)\`: matches value/label, accepts \`{ label }\` / \`{ value }\` / \`{ index }\`, array for multiple, \`null\`/\`[]\` to clear.
 
-## Spaces, rounds and pages
+## Events, Files & User Control
+- Arm waits before triggering clicks:
+  \`const popupWait = page.waitForEvent("popup"); await page.click('a[target="_blank"]'); const p2 = await popupWait; await p2.waitForLoadState();\`
+  (Click/press receipts also carry \`popups: [{ label, targetId }]\`.)
+- Files & downloads (absolute paths only; unsaved temp files are removed when script ends):
+  \`setInputFiles("input[type=file]", ["/abs/a.pdf"])\`;
+  \`const fc = page.waitForFileChooser({ timeout: 10_000 }); await page.click("text=Upload"); await (await fc).setFiles("/abs/a.pdf");\`
+  \`const dlWait = page.waitForEvent("download", { timeout: 30_000 }); await page.click("text=Export"); const dl = await dlWait; await dl.saveAs("/abs/out.csv");\` (\`dl.url()\`, \`dl.suggestedFilename()\`, \`dl.path()\`, \`dl.failure()\`, \`dl.cancel()\`, \`dl.delete()\`).
+- User takeover / handoff: \`claimTaskSpace()\` / \`takeOverTaskSpace()\` refuse user-owned spaces; only the user hands control back ("交还 AI"). Resume with:
+  \`const task = await taskSpace(ID); await task.waitForControl({ timeout: 60_000 }); const page = task.userPage(); console.log(await page.snapshot());\`
 
-- One user goal = one TaskSpace across your replies. Print \`task.spaceId\` and reuse it; do not open a new space to escape a stuck page.
-- Every invocation is a new process: spaces, tabs and page labels persist, JavaScript variables do not.
-- A new space starts with page \`p1\`; navigate it with \`goto()\` instead of opening pages per URL.
-- \`task.page(label)\` only refers to an existing page. \`await task.newPage(url?)\` opens another one. \`await task.pages()\` lists managed pages, \`await task.tabs()\` lists every tab with \`label\`, \`targetId\`, \`url\`, \`active\`, \`openedBy\`.
-- \`await task.adopt(labelOrTargetId, { as? })\` returns a handle (optionally renaming the label); \`await task.release(label)\` hands a tab to the user without closing it (finish keeps it). Tabs with \`openedBy: "user"\` are the user's: never close them.
-- All times are milliseconds.
-
-## Page operations
-
-State: \`url()\`, \`title()\`, \`info()\` (includes an open JS \`dialog\`), \`snapshot()\`, \`screenshot()\`. Navigation and waits: \`goto()\`, \`reload()\`, \`goBack()\`, \`goForward()\`, \`waitForURL()\`, \`waitForSelector()\`, \`waitForLoadState()\`, \`waitForFunction()\`, \`waitForTimeout()\`, \`waitForResponse(urlPart)\`, \`waitForEvent()\`, \`waitForFileChooser()\`, \`waitForHuman()\`. Elements: \`click()\`, \`dblclick()\`, \`hover()\`, \`fill()\`, \`type()\`, \`press()\`, \`focus()\`, \`selectOption()\`, \`dragAndDrop()\`, \`setInputFiles()\`. Dialogs: \`acceptDialog(text?)\`, \`dismissDialog()\`. Pointer: \`mouse.click/move/down/up/wheel/drag\`. Keyboard: \`keyboard.press/down/up/type/insertText/paste\`. Code and protocol: \`evaluate(fn, arg)\`, \`fetch(url, opts)\`, \`cdp(method, params)\`, \`network.list/body/wait/clear\`, \`events()\`, \`console()\`, \`verify(expect)\`.
-
-Observe cheaply: a snapshot for structure and refs, a screenshot only for visual confirmation. If an action did not do what you expected, look at the page before retrying. Stop once the page shows the result.
-
-### Semantic pages: snapshot and selectors
-
-Take a snapshot before acting on an unfamiliar page. Plan several actions from one snapshot, run them in one script, wait for the final state, and print a fresh snapshot last so the next round can act on it directly.
-
-Targets:
-- snapshot refs \`@12\`, \`@e12\`, \`ref=12\`
-- \`text=Sign in\` (whitespace-normalised, case-insensitive substring) and \`text="Sign in"\` (exact)
-- \`loc=css:...\`, \`css=...\` or raw CSS (open shadow roots are searched)
-- \`loc=role:button[name='Save']\`, \`loc=role:link[name*="pricing"]\`, \`loc=href:/docs\`
-- \`xpath=//main//a\`
-- terminal \`:has-text("...")\`, \`:text-is("...")\`, and \`>> nth=N\` (\`-1\` = last)
-
-A target must match exactly one element; ambiguous matches fail and list candidates with ready-to-use \`>> nth=\` hints. Targets are scrolled into view automatically: do not pre-scroll. \`page.snapshot()\` covers the viewport and ends with \`[more content below the viewport: ...]\` when nodes were omitted; scroll or use \`{ scope: "full_page" }\` before concluding something is missing. \`{ scope: "subtree", root: "@12" }\` focuses one region; \`{ diff: true }\` prints only what changed.
-
-\`selectOption(target, "October")\` matches value or label; \`{ label }\`, \`{ value }\`, \`{ index }\` are explicit; pass an array for \`<select multiple>\`; \`null\` or \`[]\` clears.
-
-### Visual pages: screenshot, mouse and keyboard
-
-For canvas, maps, spreadsheets and rich editors without DOM semantics:
-
-\`\`\`js
-const shot = await page.screenshot();            // no path: a temp file, absolute path returned
-await page.mouse.move(420, 260, { label: "over the chart" });
-await page.mouse.wheel(0, 600, { label: "scroll the board" });   // wheels where the pointer is
-await page.mouse.down(); await page.mouse.move(520, 300); await page.mouse.up();
-await page.keyboard.down("Shift"); await page.keyboard.press("ArrowRight"); await page.keyboard.up("Shift");
-await page.keyboard.paste({ text: "hello", html: "<b>hello</b>" });
-console.log({ shot });
-\`\`\`
-
-\`screenshot({ path })\` only accepts absolute paths. Coordinates are CSS pixels; key names and \`+\` chords follow Playwright naming, \`ControlOrMeta\` is portable. \`keyboard.paste()\` never touches the user's clipboard: it dispatches a real \`paste\` event with text/plain (+ text/html) and falls back to inserting the text when the page ignores it. Validate one small edit before repeating it.
-
-## Action receipts, popups, dialogs and console
-
-Arm a wait before the action that triggers it:
-
-\`\`\`js
-const popupWait = page.waitForEvent("popup");
-await page.click('a[target="_blank"]');
-const p2 = await popupWait;
-await p2.waitForLoadState();
-\`\`\`
-
-Click / press receipts also carry \`popups: [{ label, targetId }]\`. A JS dialog shows up in \`page.info().dialog\` or via \`page.waitForEvent("dialog")\`; handle it with \`acceptDialog()\` / \`dismissDialog()\` before continuing. \`page.console()\` returns console messages and uncaught page errors (\`{ seq, kind, level, text }\`); pass \`{ since: seq }\` to read only new ones, or \`page.waitForEvent("console" | "pageerror")\`.
-
-## Files and requests
-
-\`\`\`js
-await page.setInputFiles("input[type=file]", ["/abs/report.pdf"]);
-
-const chooserWait = page.waitForFileChooser({ timeout: 10_000 });
-await page.click("text=Upload");
-const res = await (await chooserWait).setFiles("/abs/report.pdf");   // res.dialog if one appeared
-
-const dlWait = page.waitForEvent("download", { timeout: 30_000 });
-await page.click("text=Export CSV");
-const dl = await dlWait;
-console.log(dl.url(), dl.suggestedFilename());
-await dl.saveAs("/abs/out/report.csv");   // waits for completion, creates parent dirs
-\`\`\`
-
-\`download.path()\`, \`failure()\`, \`cancel()\`, \`delete()\` manage the round-local temp file, which is removed when the script ends: call \`saveAs()\` in the same script. \`page.fetch(url, { method, headers, body, timeout })\` runs in the page (its cookies, CORS applies) and returns \`{ ok, status, headers, body }\`; add \`saveAs: "/abs/file.bin"\` to write the raw bytes. Network capture is always on: \`page.waitForResponse("/api/items")\`, \`page.network.list({ filter })\`, \`page.network.body(requestId)\`.
-
-## Starting and ending a reply
-
-\`\`\`js
-const SPACE_ID = null; // or the id your last reply printed for this goal
-const all = await listTaskSpaces();
-const entry = SPACE_ID === null ? undefined : all.find((s) => s.id === SPACE_ID);
-const task = !entry ? await taskSpace("descriptive goal name")
-  : entry.ownership === "agentWorking" ? await taskSpace(SPACE_ID)
-  : null;
-if (!task) { console.log(\`space \${SPACE_ID} is with the user (\${entry.ownership}); ask them to hand it back\`); }
-else {
-  const page = (await task.pages())[0] ?? (await task.newPage());
-  console.log({ taskSpaceId: task.spaceId, page: page.label, tabs: await task.tabs() });
-}
-\`\`\`
-
-End each reply's browser work with one \`finish()\` in a separate last script, after earlier output showed the request is done: \`await (await taskSpace(ID)).finish({ keep: [] })\`. Keep pages (\`{ keep: ["p2"] }\`) only when the user should see or continue there; kept pages pass to the user. Do not operate pages after \`finish()\` in the same script, and do not call \`finish()\` when you stop for the user or an error.
-
-## User control
-
-Stop when the user takes over. Never guess credentials, solve CAPTCHAs or route around a stop. For a login without given credentials, 2FA, CAPTCHA or any manual step: \`await task.handOff("why")\`, end the round, tell the user what to do. Only the user can hand control back (the "交还 AI" button in the app); \`claimTaskSpace()\` / \`takeOverTaskSpace()\` refuse spaces the user controls. After they confirm:
-
-\`\`\`js
-const task = await taskSpace(7);                 // or: await task.waitForControl({ timeout: 60_000 }) to wait in place
-const page = task.userPage();                    // the tab the user was on
-console.log(await page.snapshot());
-\`\`\`
-
-## Recipes for common tasks
-
-1. 登录 / 2FA / CAPTCHA 人工接管与恢复: \`goto\` the login page → \`snapshot()\` shows \`Notice: [HANDOFF_RECOMMENDED]\` on password / OTP / CAPTCHA fields (fills there are refused) → \`task.handOff("请登录")\` → next reply after the user hands back: \`taskSpace(ID)\`, \`userPage()\`, \`snapshot()\`.
-2. 表单 / 下拉 / 上传 / 下载闭环: \`fill("@4", "...")\` → \`selectOption("select[name=plan]", { label: "Pro" })\` → \`setInputFiles\` or \`waitForFileChooser\` → arm \`waitForEvent("download")\` → click export → \`saveAs("/abs/...")\` → \`verify({ textIncludes: "Saved" })\`.
-3. 弹窗 / 多页签 / 实时网络抓包与接口校验: arm \`waitForEvent("popup")\` before the click; arm \`waitForResponse("/api/search")\` before the action; read \`res.status\` / \`res.json\`; \`page.network.list({ filter: "/api/" })\` for everything captured.
-4. Canvas / 富文本视觉操作: \`screenshot()\` → inspect the image → \`mouse.move/down/up\`, \`mouse.wheel\`, \`keyboard.down/up\`, \`keyboard.paste({ text, html })\` → \`screenshot()\` to confirm.
-5. Web 应用 QA 回归验收: per page \`goto\` → \`waitForLoadState()\` → \`snapshot({ diff: true })\` → \`page.console({ since })\` for new errors → \`network.list({ filter })\` for 4xx/5xx → \`verify({...})\`; report findings, keep the space for follow-up.
-6. 单命令快捷模式与跨电脑协同: one-shot CLI commands share the same spaces as scripts: \`herdr-pocket browser open <url>\`, \`snapshot\`, \`click "text=Next"\`, \`mouse wheel 0 600\`, \`keyboard press Enter\`, \`console\`, \`download "text=Export" --save-as /abs/x.csv\`, \`cookies status\`. Every space streams live to the desktop and phone apps, so the user can watch, take over, or import this computer's own login cookies in the desktop app (local trusted channel only).
+## Compact Recipes
+1. **Login / 2FA / CAPTCHA**: \`goto\` → \`snapshot\` (\`[HANDOFF_RECOMMENDED]\`) → \`task.handOff("请登录")\` → after user returns: \`taskSpace(ID)\` → \`task.userPage()\` → \`snapshot()\`.
+2. **Forms & downloads**: \`fill("@e4", "...")\` → \`selectOption(...)\` → \`setInputFiles\` / \`waitForFileChooser\` → arm \`waitForEvent("download")\` → click export → \`saveAs("/abs/...")\` → \`verify({ textIncludes: "Saved" })\`.
+3. **Popups & API capture**: arm \`waitForEvent("popup")\` and \`waitForResponse("/api/...")\` before clicking; inspect \`network.list({ filter })\` & \`network.body(requestId)\`.
+4. **Canvas / visual UI**: \`screenshot()\` → \`mouse.move/down/up/wheel\` & \`keyboard.down/press/paste\` → \`screenshot()\` to verify.
+5. **QA regression**: \`goto\` → \`waitForLoadState()\` → \`snapshot({ diff: true })\` → \`console({ since })\` → \`network.list({ filter })\` → \`verify(...)\`.
+6. **One-shot CLI**: \`hrp plugin browser open <url>\`, \`snapshot\`, \`click "@e3"\`, \`net list --filter /api/\`, \`download "text=Export" --save-as /abs/x.csv\`, \`cookies status\`, \`handoff --reason "..."\`, \`finish\`.
 
 [herdr-pocket:browser:skill] end of guide`;

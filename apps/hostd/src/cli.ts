@@ -1,26 +1,41 @@
 #!/usr/bin/env node
 import { createServer } from "node:net";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, realpathSync, rmSync } from "node:fs";
 import { hostname, platform } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { WebSocket } from "ws";
 import { createInterface } from "node:readline/promises";
 import QRCode from "qrcode";
 import { DIRECT_LOCAL_BOOTSTRAP_FILE, compareVersions, parsePairInput, parsePairLink } from "@herdr-pocket/protocol";
-import type { Agent, Device, JoinClaim, JoinTicket, LogEntry, PairCode, PairResponse, RpcMethod, ServerFrame, ToolUpdateJobSnapshot } from "@herdr-pocket/protocol";
+import type {
+  Agent,
+  Device,
+  JoinClaim,
+  JoinTicket,
+  LogEntry,
+  PairCode,
+  PairResponse,
+  RpcMethod,
+  RpcResult,
+  ServerFrame,
+  SpaceInfo,
+  ToolUpdateJobSnapshot,
+} from "@herdr-pocket/protocol";
 import { CONFIG_DIR, CONFIG_PATH, CONTROL_SOCKET, loadConfig, saveConfig, type HostConfig } from "./config.ts";
 import { Host, HOSTD_VERSION } from "./host.ts";
 import { IS_WINDOWS } from "./platform.ts";
 import { lineSplitter } from "./util.ts";
 import { SERVICE_HELP, control as controlAt, serviceCommand } from "./winservice.ts";
-import { UPDATE_HELP, currentRegion, updateCommand, versionCommand, watchForUpdates } from "@herdr-pocket/update";
+import { UPDATE_HELP, currentRegion, readClientConfig, updateCommand, versionCommand, watchForUpdates } from "@herdr-pocket/update";
 import { CONFIG_HELP, configCommand } from "./configcmd.ts";
 import { readUpstreamCache, upstreamCheckEnabled, upstreamLine, watchUpstream } from "./upstream.ts";
 import { readHookConfig } from "./portal/shims.ts";
 import { AI_BROWSER_SKILL_GUIDE } from "./aiBrowserEngine.ts";
 import {
   getBrowserStatus,
+  isAiBrowserEnabled,
   runBrowserAct,
   runBrowserDoctor,
   runBrowserNet,
@@ -28,120 +43,480 @@ import {
   shutdownBrowserPluginCdp,
   usedStandaloneBrowserEngine,
 } from "./browserPlugin.ts";
+import {
+  EXIT_AUTH,
+  EXIT_CODES_SUMMARY,
+  EXIT_FAIL,
+  EXIT_USAGE,
+  createStyle,
+  extractLeadingOutputFlags,
+  extractOutputFlags,
+  formatMarkdownTable,
+  padEndDisplay,
+  printJsonEnvelope,
+  resolveOutputContext,
+  type OutputContext,
+  type OutputModeFlags,
+} from "./cliStyle.ts";
+import {
+  HRP_SKILL_LINE_COUNT,
+  HRP_SKILL_MD,
+  HRP_SKILL_NAME,
+  getHrpSkillStatus,
+  installHrpSkill,
+  uninstallHrpSkill,
+} from "./hrpSkill.ts";
 
-const HELP = `herdr-pocket ${HOSTD_VERSION} — put this computer's herdr agents in your pocket
+// ---------------------------------------------------------------------------
+// Command & Plugin Registry (self-describing tree for help & capabilities)
+// ---------------------------------------------------------------------------
 
-Setup
-  up [<invite link>] [--server <url>] [--code <CODE>] [--name <name>]
-        One step: register this computer, then keep it online. With an invite link
-        (https://<server>/p/<CODE>) or --server + --code it registers directly;
-        with only --server it shows a QR for an already connected phone to scan and
-        approve. On a new relay, use the setup code the relay printed at startup.
-        Later, plain \`up\` is enough.
-  login [<invite link>] [--server <url>] [--code <CODE>] [--name <name>]
-        Register only (same options). POCKET_ADMIN_TOKEN, when set, also registers directly.
-  run [--read-only] [--allow <deviceId,...>]
-        Keep this computer online: publish agents, answer phones and other computers.
-  pair  (alias: invite)
-        Show a one-time QR + code that adds a phone (scan it) or another computer.
-  status    Show login and connection state.
-${SERVICE_HELP}
+interface CommandMeta {
+  id: string;
+  group: "core" | "manage" | "plugin";
+  usage: string;
+  kind: "read" | "write";
+  summary: string;
+  extra?: string;
+}
 
-Settings (config.json next to hostd.json, shared with the desktop app; docs/config.md)
-${CONFIG_HELP}
+const COMMAND_CATALOG: readonly CommandMeta[] = [
+  { id: "home", group: "core", usage: "hrp", kind: "read", summary: "总览：连接状态、设备/Agent/插件摘要与快捷命令" },
+  { id: "status", group: "core", usage: "hrp status", kind: "read", summary: "查看登录、Relay、Daemon、上游工具与插件状态" },
+  { id: "up", group: "core", usage: "hrp up [<link>] [--server <url>]", kind: "write", summary: "一步注册并保持本机在线" },
+  { id: "login", group: "core", usage: "hrp login [<link>] [--code <C>]", kind: "write", summary: "仅注册本机设备凭据" },
+  { id: "run", group: "core", usage: "hrp run [--read-only]", kind: "write", summary: "前台运行本机守护进程" },
+  { id: "pair", group: "core", usage: "hrp pair [--kind host|viewer]", kind: "write", summary: "生成一次性二维码/邀请码（别名 invite）" },
+  { id: "service", group: "core", usage: "hrp service <subcmd>", kind: "write", summary: "Windows 后台服务管理", extra: "install start stop status remove" },
+  { id: "config", group: "core", usage: "hrp config <subcmd>", kind: "write", summary: "管理共享 config.json", extra: "show get set unset edit keys path" },
+  { id: "update", group: "core", usage: "hrp update [opts]", kind: "write", summary: "更新本机或远程主机", extra: "--check --host --all-hosts" },
+  { id: "version", group: "core", usage: "hrp version [--check]", kind: "read", summary: "打印版本号并可选检查新版本" },
+  { id: "logs", group: "core", usage: "hrp logs [opts]", kind: "read", summary: "查询或实时跟踪日志", extra: "--since --device --level -f" },
+  { id: "devices", group: "manage", usage: "hrp devices [list]", kind: "read", summary: "列出已配对设备与在线状态" },
+  { id: "spaces", group: "manage", usage: "hrp spaces [list|show <id>]", kind: "read", summary: "列出或查看在线主机的工作空间" },
+  { id: "agents", group: "manage", usage: "hrp agents [subcmd]", kind: "write", summary: "查看或操控跨主机 Agent", extra: "list read send keys stop" },
+  { id: "capabilities", group: "manage", usage: "hrp capabilities", kind: "read", summary: "面向 AI 的结构化能力与命令树" },
+  { id: "skill", group: "manage", usage: "hrp skill <subcmd>", kind: "write", summary: "按需管理极简 hrp Skill（默认不安装）", extra: "show status install uninstall" },
+  { id: "plugin.list", group: "plugin", usage: "hrp plugin list", kind: "read", summary: "列出已注册功能插件、状态与前缀" },
+  {
+    id: "plugin.browser",
+    group: "plugin",
+    usage: "hrp plugin browser <cmd>",
+    kind: "write",
+    summary: "AI 浏览器插件（别名 hrp browser）",
+    extra: "skill doctor status open snapshot click net run handoff finish",
+  },
+];
 
-Updates
-${UPDATE_HELP}
-  update --host <name|id> [--no-wait]
-        Upgrade a specific online host over Relay RPC (no SSH required).
-  update --all-hosts [--no-wait]
-        Upgrade all online outdated hosts over Relay RPC (skips offline and source-checkout hosts).
+interface RegisteredPluginSpec {
+  id: string;
+  cliName: string;
+  prefix: string;
+  aliases: string[];
+  configKey: string;
+  summary: string;
+  verbs: string[];
+}
 
-Look and talk (works with any computer on the relay)
-  devices                     List paired devices.
-  agents [--all]              List agents on every online computer (--all: include shells).
-  read <device>/<agent> [--lines N]
-  send <device>/<agent> <text...>
-  keys <device>/<agent> <key...>     e.g. enter, esc, up, ctrl+c, y
+const REGISTERED_PLUGINS: readonly RegisteredPluginSpec[] = [
+  {
+    id: "ai-browser",
+    cliName: "browser",
+    prefix: "hrp plugin browser",
+    aliases: ["hrp browser", "herdr-pocket browser"],
+    configKey: "plugins.aiBrowser",
+    summary: "跨平台内置 Chromium CDP 浏览器，支持快照、操作流、人工接管与接口抓包",
+    verbs: [
+      "skill",
+      "doctor",
+      "status",
+      "open",
+      "navigate",
+      "snapshot",
+      "click",
+      "fill",
+      "type",
+      "select",
+      "press",
+      "wait",
+      "verify",
+      "net",
+      "run",
+      "screenshot",
+      "tabs",
+      "handoff",
+      "finish",
+    ],
+  },
+];
 
-Browser (cross-platform built-in Chromium CDP AI Browser; enable via plugins.aiBrowser)
-  browser skill|doctor|status [--json]
-  browser run [-e <code>] [--space <id>] [--agent <key>] [--create-key <key>] [--profile-mode persistent|ephemeral] [--timeout <ms>]   (reads stdin when -e omitted)
-  browser open|navigate <url> [--space <id>] [--page <label>] [--label <text>] [--agent <key>] [--create-key <key>] [--new-space] [--profile-mode persistent|ephemeral]
-  browser back|forward|reload [--space <id>] [--page <label>]
-  browser snapshot [--full-page] [--diff] [--subtree <@eN>] [--max-chars N]
-  browser click|dblclick|hover <@eN|text=...|css> [--space <id>] [--page <label>]
-  browser fill|type|select <target> <value> [--space <id>] [--page <label>]
-  browser press <key> [<target>] [--space <id>] [--page <label>]
-  browser scroll <deltaY> [<target>] [--space <id>]
-  browser wait [--kind url|selector|response|function|load|human|timeout] <value>
-  browser verify [--url ...] [--title ...] [--selector ...] [--text ...]
-  browser net list|body|wait|clear [--filter <pat>] [--type XHR,Fetch] [--limit N]
-  browser eval <js> | fetch <url> [--method POST] [--body ...] | cdp <Method> [json]
-  browser screenshot [absPath] [--full-page] | tabs list|open|switch|close [arg]
-  browser dialog accept|dismiss [text] | upload <target> <file1,file2>
-  browser handoff|takeover|popout|finish [--keep p1,p2] [--reason <text>]
+interface PluginStatusItem extends RegisteredPluginSpec {
+  enabled: boolean;
+  ready: boolean;
+  backend: string;
+  resident: boolean;
+  spacesCount: number;
+  chromePath?: string;
+}
 
-<device> is a device name or id; <agent> is a local id such as t42.
+async function inspectRegisteredPlugins(): Promise<PluginStatusItem[]> {
+  const out: PluginStatusItem[] = [];
+  for (const spec of REGISTERED_PLUGINS) {
+    if (spec.id === "ai-browser") {
+      const enabled = isAiBrowserEnabled();
+      if (!enabled) {
+        out.push({
+          ...spec,
+          enabled: false,
+          ready: false,
+          backend: "none",
+          resident: false,
+          spacesCount: 0,
+        });
+        continue;
+      }
+      const st: RpcResult<"browser.status"> = await getBrowserStatus().catch(() => ({
+        enabled: true,
+        backend: "none" as const,
+        spaces: [],
+        resident: false,
+      }));
+      out.push({
+        ...spec,
+        enabled: st.enabled,
+        ready: st.enabled && st.backend !== "none",
+        backend: st.backend,
+        resident: Boolean(st.resident),
+        spacesCount: st.spaces.length,
+        ...(st.chromePath ? { chromePath: st.chromePath } : {}),
+      });
+    }
+  }
+  return out;
+}
 
-Logs (what the relay, the computers and the phones recorded)
-  logs [--since 1h] [--device <name|id>] [--kind <kind>] [--level warn|error]
-       [--source relay|host|viewer] [--text <words>] [--limit N] [--follow] [--json]
-        kinds: assistant (turns, tools), action, rpc, guard, live, wake, model,
-        device, settings, pair, transcribe, or what a computer/phone reported
-        (hostd, rpc, link, js, update, config, files, ...).
-`;
+function shortServerHost(server: string | undefined): string {
+  if (!server) return "-";
+  try {
+    return new URL(server).host;
+  } catch {
+    return server;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Entrypoint
+// ---------------------------------------------------------------------------
 
 async function main(): Promise<void> {
-  const [cmd, ...rest] = process.argv.slice(2);
+  const { flags: leadingFlags, rest: args } = extractLeadingOutputFlags(process.argv.slice(2));
+  const [cmd, ...rest] = args;
+
   switch (cmd) {
+    case undefined:
+      return homeOverview(leadingFlags);
+    case "help":
+    case "-h":
+    case "--help":
+      return helpCommand(rest, leadingFlags);
+    case "-V":
+    case "--version": {
+      const { flags } = extractOutputFlags(rest, leadingFlags);
+      if (flags.json) {
+        printJsonEnvelope("version", { version: HOSTD_VERSION, bin: "hrp", aliases: ["herdr-pocket"] });
+      } else {
+        console.log(HOSTD_VERSION);
+      }
+      return;
+    }
     case "login":
       return login(rest);
     case "up":
       return up(rest);
     case "invite":
+    case "pair":
       return pair(rest);
     case "run":
       return runDaemon(rest);
-    case "pair":
-      return pair(rest);
     case "status":
-      return status();
+      return statusCommand(rest, leadingFlags);
     case "service":
       return serviceCommand(rest);
     case "devices":
-      return devices();
+      return devicesCommand(rest, leadingFlags);
+    case "spaces":
+      return spacesCommand(rest, leadingFlags);
     case "agents":
-      return agents(rest);
+      return agentsCommand(rest, leadingFlags);
     case "read":
     case "send":
     case "keys":
-      return talk(cmd, rest);
+      return talk(cmd, rest, leadingFlags);
     case "logs":
-      return logs(rest);
+      return logs(leadingFlags.json && !rest.includes("--json") ? [...rest, "--json"] : rest);
     case "open":
       return openPortalCli(rest);
+    case "plugin":
+    case "plugins":
+      return pluginCli(rest, leadingFlags);
     case "browser":
-      return browserCli(rest);
+      return browserCli(rest, {
+        prefix: "herdr-pocket browser",
+        leadingFlags,
+        viaPluginNamespace: false,
+      });
+    case "capabilities":
+      return capabilitiesCommand(rest, leadingFlags);
+    case "skill":
+      return skillCli(rest, leadingFlags);
     case "config":
-      return configCommand(rest, reportToRelay);
-    case "version":
-      return versionCommand(rest, { service: "host", bin: "herdr-pocket" });
+      return configCommand(leadingFlags.json && !rest.includes("--json") ? [...rest, "--json"] : rest, reportToRelay);
+    case "version": {
+      const { flags, rest: cleanRest } = extractOutputFlags(rest, leadingFlags);
+      if (flags.json && !cleanRest.includes("--check")) {
+        printJsonEnvelope("version", { version: HOSTD_VERSION, bin: "hrp", aliases: ["herdr-pocket"] });
+        return;
+      }
+      return versionCommand(cleanRest, { service: "host", bin: "hrp" });
+    }
     case "update":
       return updateCli(rest);
-    case undefined:
-    case "help":
-    case "-h":
-    case "--help":
-      process.stdout.write(HELP);
-      return;
-    case "-V":
-    case "--version":
-      console.log(HOSTD_VERSION);
-      return;
-    default:
-      fail(`unknown command: ${cmd}\n\n${HELP}`);
+    default: {
+      const ctx = resolveOutputContext(leadingFlags);
+      failCtx(ctx, cmd, "usage", `unknown command: ${cmd}`, EXIT_USAGE, ["hrp --help", "hrp capabilities --json"]);
+    }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Home overview & Help (xcu-inspired TTY + concise AI + strict JSON)
+// ---------------------------------------------------------------------------
+
+async function homeOverview(leadingFlags: OutputModeFlags): Promise<void> {
+  const ctx = resolveOutputContext(leadingFlags);
+  const cfg = loadConfig();
+  const daemon = await control({ op: "state" }, 1200).catch(() => null);
+  const clientCfg = readClientConfig();
+  const aiBrowserOn = Boolean(clientCfg.config.plugins?.aiBrowser);
+  const skillSt = getHrpSkillStatus();
+
+  const devicesList: Device[] = Array.isArray(daemon?.devices) ? (daemon.devices as Device[]) : [];
+  const agentsList: Agent[] = Array.isArray(daemon?.agents) ? (daemon.agents as Agent[]) : [];
+  const onlineDevices = devicesList.filter((d) => d.online).length;
+  const activeAgents = agentsList.filter((a) => !a.isShell).length;
+
+  const data = {
+    version: HOSTD_VERSION,
+    bin: "hrp",
+    aliases: ["herdr-pocket"],
+    configured: Boolean(cfg),
+    device: cfg ? { id: cfg.deviceId, name: cfg.name } : null,
+    server: cfg?.server ?? null,
+    daemon: daemon
+      ? { running: true, connected: Boolean(daemon.connected), localAgents: Number(daemon.local ?? 0), sources: daemon.sources ?? [] }
+      : { running: false, connected: false, localAgents: 0, sources: [] },
+    counts: {
+      devices: devicesList.length,
+      onlineDevices,
+      agents: activeAgents,
+      totalTerminals: agentsList.length,
+    },
+    plugins: [
+      {
+        id: "ai-browser",
+        prefix: "hrp plugin browser",
+        enabled: aiBrowserOn,
+      },
+    ],
+    skill: {
+      name: skillSt.name,
+      lines: skillSt.lines,
+      installedCount: skillSt.installedCount,
+    },
+    exitCodes: { ok: 0, fail: 1, usage: 2, auth: 4 },
+  };
+
+  const next = cfg
+    ? ["hrp status", "hrp devices", "hrp spaces", "hrp agents", "hrp plugin list", "hrp --help"]
+    : ["hrp up --server <relay-url>", "hrp plugin list", "hrp --help"];
+
+  if (ctx.mode === "json") {
+    printJsonEnvelope("home", data, { next });
+    return;
+  }
+
+  if (ctx.mode === "ai") {
+    const conn = !cfg
+      ? "unconfigured"
+      : daemon?.connected
+        ? "connected"
+        : daemon
+          ? "reconnecting"
+          : "daemon-stopped";
+    const lines = [
+      `hrp v${HOSTD_VERSION} · home · ${conn}`,
+      `device=${cfg ? `${cfg.name}(${cfg.deviceId})` : "-"} relay=${shortServerHost(cfg?.server)} daemon=${daemon ? (daemon.connected ? "connected" : "reconnecting") : "stopped"}`,
+      `counts devices=${onlineDevices}/${devicesList.length} agents=${activeAgents} plugins=ai-browser:${aiBrowserOn ? "on" : "off"} skill=${skillSt.installedCount}/${skillSt.targets.length}`,
+      "",
+      formatMarkdownTable(
+        ["command", "purpose"],
+        [
+          ["hrp status", "Relay / daemon / plugin health"],
+          ["hrp devices", "List paired devices"],
+          ["hrp spaces", "List workspaces across online hosts"],
+          ["hrp agents", "List/read/send/keys/stop agents"],
+          ["hrp plugin list", "List functional plugins (hrp plugin browser ...)"],
+          ["hrp capabilities --json", "Machine-readable command tree"],
+          ["hrp skill status", "Inspect optional hrp Agent Skill"],
+        ],
+      ),
+      `exit_codes: ${EXIT_CODES_SUMMARY}`,
+      `next: ${next.slice(0, 4).join(" | ")}`,
+    ];
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return;
+  }
+
+  const st = createStyle(ctx);
+  const sub = cfg
+    ? `${st.bold("Herdr Pocket")} · 多端 Agent 控制台   ${st.dim(`v${HOSTD_VERSION} · ${cfg.name} · ${shortServerHost(cfg.server)}`)}`
+    : `${st.bold("Herdr Pocket")} · 多端 Agent 控制台   ${st.dim(`v${HOSTD_VERSION}`)} · ${st.amber("未登录")}`;
+
+  const daemonLabel = !cfg
+    ? `${st.dot("warn")} 未配置 ${st.dim("(运行 hrp up --server <url>)")}`
+    : daemon?.connected
+      ? `${st.dot("ok")} 运行中 · 已连接 ${st.dim(`(${onlineDevices}/${devicesList.length} 设备在线 · ${activeAgents} Agent)`)}`
+      : daemon
+        ? `${st.dot("warn")} 运行中 · 重连中`
+        : `${st.dot("off")} 未运行 ${st.dim("(运行 hrp run 或 hrp up)")}`;
+
+  const pluginLabel = aiBrowserOn
+    ? `${st.dot("ok")} ai-browser ${st.cyan("hrp plugin browser")} ${st.dim("已启用")}`
+    : `${st.dot("off")} ai-browser ${st.cyan("hrp plugin browser")} ${st.dim("未启用 · hrp config set plugins.aiBrowser true")}`;
+
+  const skillLabel =
+    skillSt.installedCount > 0
+      ? `${st.dot("ok")} 已安装 (${skillSt.installedCount}/${skillSt.targets.length} 端 · ${skillSt.lines} 行)`
+      : `${st.dot("off")} 未安装 ${st.dim("(可选 · hrp skill install)")}`;
+
+  const lines = [
+    st.banner(),
+    sub,
+    "",
+    st.section("状态", "cyan"),
+    st.kvRow("连接", daemonLabel),
+    st.kvRow("插件", pluginLabel),
+    st.kvRow("Skill", skillLabel),
+    "",
+    st.section("常用", "violet", "6 个入口"),
+    st.cmdRow("hrp status", "连接、Relay、Daemon 与插件健康"),
+    st.cmdRow("hrp devices", "查看已配对设备与在线状态"),
+    st.cmdRow("hrp spaces", "查看跨主机工作空间"),
+    st.cmdRow("hrp agents", "查看 / 读取 / 发送 / 停止 Agent"),
+    st.cmdRow("hrp plugin list", "查看已注册插件（如 hrp plugin browser）"),
+    st.cmdRow("hrp --help", "全部命令与参数说明"),
+    "",
+    `${st.dim("模式")}  ${st.cyan("--json")} 机器可读 · ${st.cyan("--ai")} 给 Agent · ${st.cyan("--human")} 彩色   ${st.dim(`退出码 ${EXIT_CODES_SUMMARY}`)}`,
+  ];
+  process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+function helpCommand(argv: string[], leadingFlags: OutputModeFlags): void {
+  const { flags, rest } = extractOutputFlags(argv, leadingFlags);
+  const ctx = resolveOutputContext(flags);
+  const topic = rest[0]?.trim().toLowerCase();
+
+  if (topic === "browser") {
+    console.log(browserSubcommandHelp(rest[1], "hrp plugin browser"));
+    return;
+  }
+  if (topic === "plugin" || topic === "plugins") {
+    printPluginHelp(ctx);
+    return;
+  }
+  if (topic === "skill") {
+    printSkillHelp(ctx);
+    return;
+  }
+  if (topic === "config") {
+    console.log(`hrp config — shared settings file (config.json)\n\n${CONFIG_HELP}`);
+    return;
+  }
+  if (topic === "service") {
+    console.log(`hrp service — Windows background supervisor\n\n${SERVICE_HELP}`);
+    return;
+  }
+  if (topic === "update") {
+    console.log(
+      `hrp update — local & remote host upgrades\n\n${UPDATE_HELP}\n  update --host <name|id> [--no-wait]\n  update --all-hosts [--no-wait]`,
+    );
+    return;
+  }
+
+  const core = COMMAND_CATALOG.filter((c) => c.group === "core");
+  const manage = COMMAND_CATALOG.filter((c) => c.group === "manage");
+  const plugin = COMMAND_CATALOG.filter((c) => c.group === "plugin");
+
+  if (ctx.mode === "json") {
+    printJsonEnvelope(
+      "help",
+      {
+        version: HOSTD_VERSION,
+        bin: "hrp",
+        aliases: ["herdr-pocket"],
+        modes: ["json", "ai", "human"],
+        exitCodes: { ok: 0, fail: 1, usage: 2, auth: 4 },
+        sections: { core, manage, plugin },
+      },
+      { next: ["hrp capabilities --json", "hrp plugin list --json", "hrp status --json"] },
+    );
+    return;
+  }
+
+  if (ctx.mode === "ai") {
+    const cfg = loadConfig();
+    const lines = [
+      `hrp v${HOSTD_VERSION} · help · ${COMMAND_CATALOG.length} commands`,
+      `device=${cfg ? `${cfg.name}(${cfg.deviceId})` : "-"} relay=${shortServerHost(cfg?.server)} alias=herdr-pocket`,
+      `modes: --json envelope | --ai markdown (default non-TTY) | --human color TTY`,
+      `exit_codes: ${EXIT_CODES_SUMMARY}`,
+      "",
+      formatMarkdownTable(
+        ["group", "command", "kind", "summary"],
+        COMMAND_CATALOG.map((c) => [c.group, c.usage, c.kind, c.summary]),
+      ),
+      "",
+      "plugin_prefix: hrp plugin <id> <verb> (e.g. hrp plugin browser open|snapshot|click|net|handoff|finish; alias: hrp browser)",
+      "next: hrp capabilities --json | hrp plugin list | hrp help browser",
+    ];
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return;
+  }
+
+  const st = createStyle(ctx);
+  const cfg = loadConfig();
+  const identity = cfg
+    ? `${st.dim(`v${HOSTD_VERSION} · ${cfg.name} · ${shortServerHost(cfg.server)}`)}`
+    : `${st.dim(`v${HOSTD_VERSION}`)} · ${st.amber("未登录")}`;
+
+  const lines = [
+    st.banner(),
+    `${st.bold("Herdr Pocket")} · 一个命令管多端 Agent 与插件   ${identity}`,
+    "",
+    `${st.dim("用法")}  ${st.cyan("hrp <命令> [参数]")}   ${st.dim("--json 机器可读 · --ai 给 Agent · --human 彩色")}`,
+    "",
+    st.section("核心", "cyan", `${core.length}`),
+    ...core.map((c) => st.cmdRow(c.usage, c.summary, c.extra, 34)),
+    "",
+    st.section("管理", "violet", `${manage.length}`),
+    ...manage.map((c) => st.cmdRow(c.usage, c.summary, c.extra, 34)),
+    "",
+    st.section("插件", "emerald", `${plugin.length} · 统一前缀 hrp plugin <name>`),
+    ...plugin.map((c) => st.cmdRow(c.usage, c.summary, c.extra, 34)),
+    "",
+    `${st.dim("退出码")}  ${EXIT_CODES_SUMMARY}   ${st.dim("兼容别名")} ${st.cyan("herdr-pocket")}   ${st.dim("详细子帮助: hrp help browser|plugin|skill|config")}`,
+  ];
+  process.stdout.write(`${lines.join("\n")}\n`);
 }
 
 // ---------------------------------------------------------------------------
@@ -186,7 +561,7 @@ async function login(argv: string[]): Promise<void> {
     await http(server, `/v1/devices/${encodeURIComponent(previous.deviceId)}`, { token: cfg.token, method: "DELETE" }).catch(() => undefined);
   }
   console.log(`✓ "${cfg.name}" is registered (${cfg.deviceId}). Token saved to ${CONFIG_PATH}`);
-  if (process.argv[2] !== "up") console.log("  Next: `herdr-pocket run` to bring it online, `herdr-pocket pair` to invite a phone or another computer.");
+  if (process.argv[2] !== "up") console.log("  Next: `hrp run` to bring it online, `hrp pair` to invite a phone or another computer.");
 }
 
 /** Accepts "pocket.example.com" as well as a full URL. */
@@ -212,7 +587,7 @@ async function askSetupCode(server: string): Promise<string> {
     "Use the one-time setup code the relay printed when it started",
     "(on the relay machine, `node apps/relay/src/bootstrap.ts` shows it again).",
   ].join("\n");
-  if (!process.stdin.isTTY) fail(`${hint}\n\n  herdr-pocket up --server ${server} --code <CODE>`);
+  if (!process.stdin.isTTY) fail(`${hint}\n\n  hrp up --server ${server} --code <CODE>`);
   console.log(`\n${hint}\n`);
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
@@ -273,7 +648,7 @@ async function up(argv: string[]): Promise<void> {
       ...(values.code ? ["--code", values.code] : []),
     ]);
   } else if (values.code || invite) {
-    console.log(`Already registered as "${cfg.name}" on ${cfg.server}; the invite was not used. \`herdr-pocket login <link>\` registers again.`);
+    console.log(`Already registered as "${cfg.name}" on ${cfg.server}; the invite was not used. \`hrp login <link>\` registers again.`);
   }
   return runDaemon([...(values["read-only"] ? ["--read-only"] : []), ...(values.allow ? ["--allow", values.allow] : [])]);
 }
@@ -291,28 +666,108 @@ async function pair(argv: string[]): Promise<void> {
     console.log(`  Phone: scan it with the camera or the Herdr Pocket app, or open the link on the phone:`);
     console.log(`  ${r.link}\n`);
   }
-  if (kind !== "viewer") console.log(`  Computer:  herdr-pocket up ${r.link}\n`);
+  if (kind !== "viewer") console.log(`  Computer:  hrp up ${r.link}\n`);
 }
 
-async function status(): Promise<void> {
+async function statusCommand(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
+  const { flags } = extractOutputFlags(argv, leadingFlags);
+  const ctx = resolveOutputContext(flags);
   const cfg = loadConfig();
+  const aiBrowserOn = isAiBrowserEnabled();
+
   if (!cfg) {
-    console.log("not set up. Run `herdr-pocket up --server <url>`.");
+    if (ctx.mode === "json") {
+      printJsonEnvelope(
+        "status",
+        { configured: false, plugins: { aiBrowser: aiBrowserOn } },
+        { next: ["hrp up --server <url>"] },
+      );
+      return;
+    }
+    if (ctx.mode === "human") {
+      const st = createStyle(ctx);
+      console.log(`${st.dot("warn")} 未配置本机设备。运行 ${st.cyan("hrp up --server <url>")}`);
+      return;
+    }
+    console.log("not set up. Run `hrp up --server <url>`.");
     return;
   }
-  console.log(`device   ${cfg.name} (${cfg.deviceId})\nserver   ${cfg.server}`);
+
+  let relayInfo: { ok: boolean; version?: string; online?: number; devices?: number; error?: string };
   try {
     const h = await http<{ version: string; online: number; devices: number }>(cfg.server, "/v1/health", {});
-    console.log(`relay    ok · v${h.version} · ${h.online}/${h.devices} devices online`);
+    relayInfo = { ok: true, version: h.version, online: h.online, devices: h.devices };
   } catch (e) {
-    console.log(`relay    unreachable: ${(e as Error).message}`);
+    relayInfo = { ok: false, error: (e as Error).message };
   }
+
   const daemon = await control({ op: "state" }).catch(() => null);
-  console.log(`daemon   ${daemon ? (daemon.connected ? "running, connected" : "running, reconnecting") : "not running"}`);
-  if (daemon) console.log(`sources  ${daemon.sources.join(", ") || "none"} · ${daemon.local} local agents`);
-  // Newer hc / Herdr app / uniflo releases: the daemon's last check, else what it left in the state folder.
   const cached = daemon?.tools ? undefined : readUpstreamCache();
-  console.log(`upstream ${upstreamLine(daemon?.tools ?? (cached ? { ...cached.have, latest: cached.latest } : undefined), upstreamCheckEnabled())}`);
+  const upstreamText = upstreamLine(
+    daemon?.tools ?? (cached ? { ...cached.have, latest: cached.latest } : undefined),
+    upstreamCheckEnabled(),
+  );
+
+  if (ctx.mode === "json") {
+    printJsonEnvelope(
+      "status",
+      {
+        configured: true,
+        version: HOSTD_VERSION,
+        device: { id: cfg.deviceId, name: cfg.name },
+        server: cfg.server,
+        relay: relayInfo,
+        daemon: daemon
+          ? { running: true, connected: Boolean(daemon.connected), sources: daemon.sources ?? [], localAgents: daemon.local ?? 0 }
+          : { running: false, connected: false, sources: [], localAgents: 0 },
+        upstream: upstreamText,
+        plugins: { aiBrowser: aiBrowserOn },
+      },
+      { next: ["hrp devices", "hrp spaces", "hrp agents", "hrp plugin list"] },
+    );
+    return;
+  }
+
+  // Note: AI/plain mode preserves `^daemon\s+running` at column 0 for install-host.sh / install-host.ps1 checks.
+  if (ctx.mode === "ai") {
+    console.log(`device   ${cfg.name} (${cfg.deviceId})`);
+    console.log(`server   ${cfg.server}`);
+    console.log(
+      relayInfo.ok
+        ? `relay    ok · v${relayInfo.version} · ${relayInfo.online}/${relayInfo.devices} devices online`
+        : `relay    unreachable: ${relayInfo.error}`,
+    );
+    console.log(`daemon   ${daemon ? (daemon.connected ? "running, connected" : "running, reconnecting") : "not running"}`);
+    if (daemon) console.log(`sources  ${daemon.sources.join(", ") || "none"} · ${daemon.local} local agents`);
+    console.log(`upstream ${upstreamText}`);
+    console.log(`plugins  ai-browser=${aiBrowserOn ? "on" : "off"}`);
+    return;
+  }
+
+  const st = createStyle(ctx);
+  const relayLine = relayInfo.ok
+    ? `${st.dot("ok")} ${st.green("ok")} ${st.dim(`· v${relayInfo.version} · ${relayInfo.online}/${relayInfo.devices} 设备在线`)}`
+    : `${st.dot("err")} ${st.red("不可达")} ${st.dim(relayInfo.error ?? "")}`;
+  const daemonLine = daemon
+    ? daemon.connected
+      ? `${st.dot("ok")} ${st.green("运行中 · 已连接")}`
+      : `${st.dot("warn")} ${st.amber("运行中 · 重连中")}`
+    : `${st.dot("off")} ${st.dim("未运行")}`;
+  const pluginLine = aiBrowserOn
+    ? `${st.dot("ok")} ai-browser ${st.dim("(hrp plugin browser)")}`
+    : `${st.dot("off")} ai-browser ${st.dim("未启用")}`;
+
+  const lines = [
+    st.section("状态", "cyan", `v${HOSTD_VERSION}`),
+    st.kvRow("设备", `${st.bold(cfg.name)} ${st.dim(`(${cfg.deviceId})`)}`),
+    st.kvRow("Relay", `${cfg.server}`),
+    st.kvRow("连通性", relayLine),
+    st.kvRow("守护进程", daemonLine),
+    ...(daemon ? [st.kvRow("数据来源", `${daemon.sources.join(", ") || "none"} · ${daemon.local} 本地 Agent`)] : []),
+    st.kvRow("上游工具", upstreamText),
+    st.kvRow("插件", pluginLine),
+  ];
+  process.stdout.write(`${lines.join("\n")}\n`);
 }
 
 // ---------------------------------------------------------------------------
@@ -335,7 +790,7 @@ async function runDaemon(argv: string[]): Promise<void> {
   // A Unix socket file outlives a crash; a Windows named pipe goes with its process.
   if (IS_WINDOWS || existsSync(CONTROL_SOCKET)) {
     const alive = await control({ op: "state" }).catch(() => null);
-    if (alive) fail("herdr-pocket is already running on this computer.");
+    if (alive) fail("hrp (herdr-pocket) is already running on this computer.");
     if (!IS_WINDOWS) rmSync(CONTROL_SOCKET, { force: true });
   }
   const server = createServer((sock) => {
@@ -399,7 +854,7 @@ async function runDaemon(argv: string[]): Promise<void> {
     host.note(level ?? "info", "update", m, data);
     const latest = data && typeof data.latest === "string" ? data.latest : undefined;
     if (latest) host.recordRelayRelease(latest);
-  }, "herdr-pocket update");
+  }, "hrp update");
   // Report only: newer hc / Herdr app / uniflo releases, a few minutes after start, then daily.
   watchUpstream(() => host.checkUpstream());
   const shutdown = () => {
@@ -413,7 +868,7 @@ async function runDaemon(argv: string[]): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Look and talk
+// Look and talk: devices, spaces, agents, logs
 // ---------------------------------------------------------------------------
 
 interface State {
@@ -422,31 +877,479 @@ interface State {
   agents: Agent[];
 }
 
-async function devices(): Promise<void> {
-  const cfg = needConfig();
-  const r = await http<{ devices: Device[] }>(cfg.server, "/v1/devices", { token: cfg.token });
-  for (const d of r.devices) {
-    const me = d.id === cfg.deviceId ? " (this computer)" : "";
-    console.log(
-      `${d.online ? "●" : "○"} ${d.name}${me}  ${d.kind} · ${d.platform ?? "?"} · ${d.id}${d.online ? "" : ` · last seen ${ago(d.lastSeenAt)}`}`,
-    );
+async function devicesCommand(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
+  const { flags, rest } = extractOutputFlags(argv, leadingFlags);
+  const ctx = resolveOutputContext(flags);
+  const sub = rest[0];
+  if (sub && sub !== "list") {
+    failCtx(ctx, "devices", "usage", `unknown devices subcommand: ${sub} (expected list)`, EXIT_USAGE, ["hrp devices list"]);
   }
+  const cfg = needConfig(ctx, "devices list");
+  const r = await http<{ devices: Device[] }>(cfg.server, "/v1/devices", { token: cfg.token });
+  const onlineCount = r.devices.filter((d) => d.online).length;
+
+  if (ctx.mode === "json") {
+    printJsonEnvelope(
+      "devices list",
+      {
+        selfDeviceId: cfg.deviceId,
+        count: r.devices.length,
+        online: onlineCount,
+        devices: r.devices,
+      },
+      { next: ["hrp spaces", "hrp agents"] },
+    );
+    return;
+  }
+
+  if (ctx.mode === "ai") {
+    const lines = [
+      `hrp devices · ok · ${onlineCount}/${r.devices.length} online`,
+      formatMarkdownTable(
+        ["state", "name", "kind", "platform", "id", "seen"],
+        r.devices.map((d) => [
+          d.online ? "online" : "offline",
+          `${d.name}${d.id === cfg.deviceId ? " (self)" : ""}`,
+          d.kind,
+          d.platform ?? "?",
+          d.id,
+          d.online ? "now" : ago(d.lastSeenAt),
+        ]),
+      ),
+    ];
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return;
+  }
+
+  const st = createStyle(ctx);
+  const lines = [st.section("设备", "violet", `${onlineCount}/${r.devices.length} 在线`)];
+  for (const d of r.devices) {
+    const me = d.id === cfg.deviceId ? ` ${st.cyan("(本机)")}` : "";
+    const statusDot = d.online ? st.dot("ok") : st.dot("off");
+    const nameCol = padEndDisplay(`${statusDot} ${st.bold(d.name)}${me}`, 28);
+    const meta = st.dim(`${d.kind} · ${d.platform ?? "?"} · ${d.id}${d.online ? "" : ` · ${ago(d.lastSeenAt)}`}`);
+    lines.push(`  ${nameCol} ${meta}`);
+  }
+  if (!r.devices.length) lines.push(`  ${st.dim("暂无设备")}`);
+  process.stdout.write(`${lines.join("\n")}\n`);
 }
 
-async function agents(argv: string[]): Promise<void> {
-  const { values } = parseArgs({ args: argv, options: { all: { type: "boolean", default: false } } });
+interface HostSpaceRecord {
+  deviceId: string;
+  deviceName: string;
+  self: boolean;
+  source: "rpc" | "agents";
+  id: string;
+  name: string;
+  folder?: string;
+  tabs: number;
+  terminals: number;
+  active: boolean;
+  isWorktree?: boolean;
+}
+
+function deriveSpacesFromAgents(device: Device, agentsList: Agent[], selfDeviceId: string): HostSpaceRecord[] {
+  const byKey = new Map<string, { id: string; name: string; folder?: string; tabs: Set<string>; terminals: number }>();
+  for (const a of agentsList) {
+    if (a.deviceId !== device.id) continue;
+    const whereSpace = a.where?.split(" / ")[0]?.trim() || "";
+    const name = whereSpace || (a.cwd ? a.cwd.split(/[\\/]/).filter(Boolean).pop() ?? "default" : "default");
+    const id = whereSpace ? whereSpace.toLowerCase().replace(/\s+/g, "-") : name;
+    const cur = byKey.get(id) ?? { id, name, folder: a.cwd, tabs: new Set<string>(), terminals: 0 };
+    if (!cur.folder && a.cwd) cur.folder = a.cwd;
+    cur.tabs.add(a.where?.split(" / ")[1]?.trim() || a.localId);
+    cur.terminals += 1;
+    byKey.set(id, cur);
+  }
+  return [...byKey.values()].map((g) => ({
+    deviceId: device.id,
+    deviceName: device.name,
+    self: device.id === selfDeviceId,
+    source: "agents" as const,
+    id: g.id,
+    name: g.name,
+    ...(g.folder ? { folder: g.folder } : {}),
+    tabs: g.tabs.size,
+    terminals: g.terminals,
+    active: false,
+  }));
+}
+
+async function fetchSpacesAcrossHosts(
+  s: State,
+  deviceFilter?: string,
+): Promise<{
+  spaces: HostSpaceRecord[];
+  hosts: Array<{
+    deviceId: string;
+    deviceName: string;
+    self: boolean;
+    source: "rpc" | "agents";
+    canCreate?: boolean;
+    standalone?: boolean;
+    launchers?: RpcResult<"spaces.list">["launchers"];
+    folders?: string[];
+    error?: string;
+  }>;
+}> {
+  let hosts = s.devices.filter((d) => d.kind === "host" && d.online);
+  if (deviceFilter) {
+    const q = deviceFilter.trim().toLowerCase();
+    hosts = hosts.filter((d) => d.id.toLowerCase() === q || d.name.toLowerCase() === q);
+  }
+  const allSpaces: HostSpaceRecord[] = [];
+  const hostSummaries: Array<{
+    deviceId: string;
+    deviceName: string;
+    self: boolean;
+    source: "rpc" | "agents";
+    canCreate?: boolean;
+    standalone?: boolean;
+    launchers?: RpcResult<"spaces.list">["launchers"];
+    folders?: string[];
+    error?: string;
+  }> = [];
+
+  await Promise.all(
+    hosts.map(async (d) => {
+      try {
+        const res = (await callRemoteSafe(d.id, "spaces.list", {})) as RpcResult<"spaces.list">;
+        const list: SpaceInfo[] = Array.isArray(res?.spaces) ? res.spaces : [];
+        hostSummaries.push({
+          deviceId: d.id,
+          deviceName: d.name,
+          self: d.id === s.deviceId,
+          source: "rpc",
+          canCreate: res?.canCreate,
+          standalone: res?.standalone,
+          launchers: res?.launchers,
+          folders: res?.folders,
+        });
+        for (const sp of list) {
+          allSpaces.push({
+            deviceId: d.id,
+            deviceName: d.name,
+            self: d.id === s.deviceId,
+            source: "rpc",
+            id: sp.id,
+            name: sp.name,
+            ...(sp.folder ? { folder: sp.folder } : {}),
+            tabs: sp.tabs,
+            terminals: sp.terminals,
+            active: Boolean(sp.active),
+            ...(sp.isWorktree ? { isWorktree: true } : {}),
+          });
+        }
+      } catch (err) {
+        const fallback = deriveSpacesFromAgents(d, s.agents, s.deviceId);
+        hostSummaries.push({
+          deviceId: d.id,
+          deviceName: d.name,
+          self: d.id === s.deviceId,
+          source: "agents",
+          error: err instanceof Error ? err.message : String(err),
+        });
+        allSpaces.push(...fallback);
+      }
+    }),
+  );
+
+  allSpaces.sort((a, b) => a.deviceName.localeCompare(b.deviceName) || Number(b.active) - Number(a.active) || a.name.localeCompare(b.name));
+  return { spaces: allSpaces, hosts: hostSummaries };
+}
+
+async function spacesCommand(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
+  const { flags, rest } = extractOutputFlags(argv, leadingFlags);
+  const ctx = resolveOutputContext(flags);
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: rest,
+      allowPositionals: true,
+      options: {
+        device: { type: "string" },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    });
+  } catch (err) {
+    failCtx(ctx, "spaces", "usage", (err as Error).message, EXIT_USAGE, ["hrp spaces list", "hrp spaces show <id>"]);
+  }
+  const { values, positionals } = parsed;
+  if (values.help) {
+    console.log("usage: hrp spaces [list | show <id>] [--device <name|id>] [--json|--ai|--human]");
+    return;
+  }
+  const sub = positionals[0] || "list";
+  if (sub !== "list" && sub !== "show") {
+    failCtx(ctx, "spaces", "usage", `unknown spaces subcommand: ${sub} (expected list|show)`, EXIT_USAGE, [
+      "hrp spaces list",
+      "hrp spaces show <id>",
+    ]);
+  }
+  const targetId = sub === "show" ? positionals[1] : undefined;
+  if (sub === "show" && !targetId) {
+    failCtx(ctx, "spaces show", "usage", "usage: hrp spaces show <space-id|name> [--device <name|id>]", EXIT_USAGE, [
+      "hrp spaces list",
+    ]);
+  }
+
+  needConfig(ctx, `spaces ${sub}`);
   const s = await state();
-  const byDevice = new Map<string, Agent[]>();
-  for (const a of s.agents) if (values.all || !a.isShell) byDevice.set(a.deviceId, [...(byDevice.get(a.deviceId) ?? []), a]);
-  if (!byDevice.size) console.log("no agents online.");
-  const icon = { working: "◐", blocked: "!", done: "✓", idle: "·", unknown: "?" } as const;
-  for (const [id, list] of byDevice) {
-    const d = s.devices.find((x) => x.id === id);
-    console.log(`\n${d?.name ?? id}${id === s.deviceId ? " (this computer)" : ""}`);
-    for (const a of list) {
-      console.log(`  ${icon[a.status]} ${a.localId.padEnd(5)} ${a.harness.padEnd(12)} ${a.title ?? a.preview ?? ""}`.slice(0, 120));
+  const { spaces, hosts } = await fetchSpacesAcrossHosts(s, values.device);
+
+  if (sub === "show") {
+    const q = targetId!.trim().toLowerCase();
+    const matched = spaces.find(
+      (sp) =>
+        sp.id.toLowerCase() === q ||
+        `${sp.deviceName}/${sp.id}`.toLowerCase() === q ||
+        `${sp.deviceId}/${sp.id}`.toLowerCase() === q ||
+        sp.name.toLowerCase() === q,
+    );
+    if (!matched) {
+      failCtx(ctx, "spaces show", "not_found", `space not found: "${targetId}"`, EXIT_FAIL, ["hrp spaces list"]);
+    }
+    const hostMeta = hosts.find((h) => h.deviceId === matched.deviceId);
+    const spaceAgents = s.agents.filter((a) => {
+      if (a.deviceId !== matched.deviceId) return false;
+      const wherePrefix = a.where?.split(" / ")[0]?.trim().toLowerCase();
+      if (wherePrefix && wherePrefix === matched.name.toLowerCase()) return true;
+      if (matched.folder && a.cwd && a.cwd === matched.folder) return true;
+      return false;
+    });
+
+    if (ctx.mode === "json") {
+      printJsonEnvelope(
+        "spaces show",
+        {
+          space: matched,
+          host: hostMeta ?? null,
+          agents: spaceAgents,
+        },
+        { next: spaceAgents.length ? [`hrp agents read ${matched.deviceName}/${spaceAgents[0]!.localId}`] : ["hrp agents list"] },
+      );
+      return;
+    }
+
+    if (ctx.mode === "ai") {
+      const lines = [
+        `hrp spaces show · ok · ${matched.deviceName}/${matched.id}`,
+        `name=${matched.name} active=${matched.active} tabs=${matched.tabs} terminals=${matched.terminals} folder=${matched.folder ?? "-"} source=${matched.source}`,
+      ];
+      if (spaceAgents.length) {
+        lines.push(
+          "",
+          formatMarkdownTable(
+            ["agent", "status", "harness", "title"],
+            spaceAgents.map((a) => [`${matched.deviceName}/${a.localId}`, a.status, a.harness, a.title ?? a.preview ?? "-"]),
+          ),
+        );
+      } else {
+        lines.push("agents: none");
+      }
+      process.stdout.write(`${lines.join("\n")}\n`);
+      return;
+    }
+
+    const st = createStyle(ctx);
+    const lines = [
+      st.section("工作空间", "violet", `${matched.deviceName} · ${matched.id}`),
+      st.kvRow("名称", `${matched.active ? `${st.dot("ok")} ` : ""}${st.bold(matched.name)}`),
+      st.kvRow("主机", `${matched.deviceName}${matched.self ? ` ${st.cyan("(本机)")}` : ""} ${st.dim(`(${matched.deviceId})`)}`),
+      st.kvRow("目录", matched.folder ?? st.dim("-")),
+      st.kvRow("统计", `${matched.tabs} 页签 · ${matched.terminals} 终端 · 来源 ${matched.source}`),
+    ];
+    if (spaceAgents.length) {
+      lines.push("", st.section("空间内 Agent", "cyan", `${spaceAgents.length}`));
+      for (const a of spaceAgents) {
+        lines.push(`  ${agentStatusDot(st, a.status)} ${st.cyan(a.localId.padEnd(6))} ${a.harness.padEnd(12)} ${a.title ?? a.preview ?? ""}`);
+      }
+    }
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return;
+  }
+
+  if (ctx.mode === "json") {
+    printJsonEnvelope(
+      "spaces list",
+      { count: spaces.length, hosts, spaces },
+      { next: spaces.length ? [`hrp spaces show ${spaces[0]!.id}`] : ["hrp devices"] },
+    );
+    return;
+  }
+
+  if (ctx.mode === "ai") {
+    const lines = [`hrp spaces · ok · ${spaces.length} spaces across ${hosts.length} online host(s)`];
+    if (spaces.length) {
+      lines.push(
+        formatMarkdownTable(
+          ["host", "id", "name", "tabs", "terminals", "active", "folder"],
+          spaces.map((sp) => [sp.deviceName, sp.id, sp.name, sp.tabs, sp.terminals, sp.active ? "yes" : "no", sp.folder ?? "-"]),
+        ),
+      );
+    } else {
+      lines.push("no spaces found.");
+    }
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return;
+  }
+
+  const st = createStyle(ctx);
+  const lines = [st.section("工作空间", "violet", `${spaces.length} 个 · ${hosts.length} 台在线主机`)];
+  if (!spaces.length) {
+    lines.push(`  ${st.dim("暂无在线工作空间")}`);
+  } else {
+    for (const sp of spaces) {
+      const dot = sp.active ? st.dot("ok") : st.dot("off");
+      const left = padEndDisplay(`${dot} ${st.cyan(sp.id)} ${st.bold(sp.name)}`, 34);
+      const meta = st.dim(`${sp.deviceName} · ${sp.tabs}t/${sp.terminals}p${sp.folder ? ` · ${sp.folder}` : ""}`);
+      lines.push(`  ${left} ${meta}`);
     }
   }
+  process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+function agentStatusDot(st: ReturnType<typeof createStyle>, status: Agent["status"]): string {
+  if (status === "working") return st.dot("warn");
+  if (status === "blocked") return st.dot("err");
+  if (status === "done") return st.dot("ok");
+  return st.dot("off");
+}
+
+async function agentsCommand(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
+  const first = argv[0];
+  if (first === "read" || first === "send" || first === "keys" || first === "stop") {
+    return talk(first, argv.slice(1), leadingFlags);
+  }
+  const listArgv = first === "list" ? argv.slice(1) : argv;
+  const { flags, rest } = extractOutputFlags(listArgv, leadingFlags);
+  const ctx = resolveOutputContext(flags);
+
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: rest,
+      allowPositionals: true,
+      options: {
+        all: { type: "boolean", default: false },
+        device: { type: "string" },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    });
+  } catch (err) {
+    failCtx(ctx, "agents", "usage", (err as Error).message, EXIT_USAGE, [
+      "hrp agents list [--all]",
+      "hrp agents read <device>/<agent>",
+    ]);
+  }
+  const { values, positionals } = parsed;
+  if (values.help) {
+    console.log(
+      [
+        "usage:",
+        "  hrp agents [list] [--all] [--device <name|id>] [--json|--ai|--human]",
+        "  hrp agents read <device>/<agent> [--lines N]",
+        "  hrp agents send <device>/<agent> <text...>",
+        "  hrp agents keys <device>/<agent> <key...>",
+        "  hrp agents stop <device>/<agent> [--kill]",
+      ].join("\n"),
+    );
+    return;
+  }
+  if (positionals.length > 0) {
+    failCtx(
+      ctx,
+      "agents",
+      "usage",
+      `unknown agents subcommand: ${positionals[0]} (expected list|read|send|keys|stop)`,
+      EXIT_USAGE,
+      ["hrp agents list", "hrp agents read <device>/<agent>"],
+    );
+  }
+
+  needConfig(ctx, "agents list");
+  const s = await state();
+  const deviceFilter = values.device?.trim().toLowerCase();
+  const filtered = s.agents.filter((a) => {
+    if (!values.all && a.isShell) return false;
+    if (deviceFilter) {
+      const d = s.devices.find((x) => x.id === a.deviceId);
+      if (a.deviceId.toLowerCase() !== deviceFilter && d?.name.toLowerCase() !== deviceFilter) return false;
+    }
+    return true;
+  });
+
+  if (ctx.mode === "json") {
+    printJsonEnvelope(
+      "agents list",
+      {
+        selfDeviceId: s.deviceId,
+        count: filtered.length,
+        includeShells: values.all,
+        agents: filtered.map((a) => {
+          const d = s.devices.find((x) => x.id === a.deviceId);
+          return {
+            target: `${d?.name ?? a.deviceId}/${a.localId}`,
+            deviceId: a.deviceId,
+            deviceName: d?.name ?? a.deviceId,
+            localId: a.localId,
+            harness: a.harness,
+            status: a.status,
+            isShell: a.isShell,
+            where: a.where,
+            title: a.title ?? a.preview ?? "",
+            cwd: a.cwd,
+          };
+        }),
+      },
+      { next: filtered.length ? [`hrp agents read ${s.devices.find((x) => x.id === filtered[0]!.deviceId)?.name ?? filtered[0]!.deviceId}/${filtered[0]!.localId}`] : ["hrp devices"] },
+    );
+    return;
+  }
+
+  if (ctx.mode === "ai") {
+    const lines = [`hrp agents · ok · ${filtered.length} agent(s)`];
+    if (!filtered.length) {
+      lines.push("no agents online.");
+    } else {
+      lines.push(
+        formatMarkdownTable(
+          ["target", "status", "harness", "where", "title"],
+          filtered.map((a) => {
+            const d = s.devices.find((x) => x.id === a.deviceId);
+            return [
+              `${d?.name ?? a.deviceId}/${a.localId}`,
+              a.status,
+              a.harness,
+              a.where ?? "-",
+              (a.title ?? a.preview ?? "-").slice(0, 72),
+            ];
+          }),
+        ),
+      );
+    }
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return;
+  }
+
+  const st = createStyle(ctx);
+  const byDevice = new Map<string, Agent[]>();
+  for (const a of filtered) byDevice.set(a.deviceId, [...(byDevice.get(a.deviceId) ?? []), a]);
+  if (!byDevice.size) {
+    console.log(`${st.dot("off")} 暂无在线 Agent`);
+    return;
+  }
+  const lines: string[] = [st.section("Agent", "violet", `${filtered.length} 个`)];
+  for (const [id, list] of byDevice) {
+    const d = s.devices.find((x) => x.id === id);
+    const selfTag = id === s.deviceId ? ` ${st.cyan("(本机)")}` : "";
+    lines.push(`\n  ${st.bold(d?.name ?? id)}${selfTag} ${st.dim(`(${list.length})`)}`);
+    for (const a of list) {
+      const title = (a.title ?? a.preview ?? "").slice(0, 76);
+      lines.push(`    ${agentStatusDot(st, a.status)} ${st.cyan(a.localId.padEnd(5))} ${a.harness.padEnd(12)} ${title}`);
+    }
+  }
+  process.stdout.write(`${lines.join("\n")}\n`);
 }
 
 async function logs(argv: string[]): Promise<void> {
@@ -508,21 +1411,39 @@ async function logs(argv: string[]): Promise<void> {
   }
 }
 
-async function talk(cmd: "read" | "send" | "keys", argv: string[]): Promise<void> {
+async function talk(cmd: "read" | "send" | "keys" | "stop", argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
+  // For `send`/`keys`, only consume output flags appearing BEFORE the target so message text is never stripped.
+  const extracted =
+    cmd === "read" || cmd === "stop"
+      ? extractOutputFlags(argv, leadingFlags)
+      : (() => {
+          const lead = extractLeadingOutputFlags(argv);
+          return { flags: { ...leadingFlags, ...lead.flags }, rest: lead.rest };
+        })();
+  const ctx = resolveOutputContext(extracted.flags);
+
   const { values, positionals } = parseArgs({
-    args: argv,
+    args: extracted.rest,
     allowPositionals: true,
-    options: { lines: { type: "string" } },
+    options: {
+      lines: { type: "string" },
+      kill: { type: "boolean", default: false },
+    },
   });
   const [target, ...words] = positionals;
-  if (!target || !target.includes("/")) fail(`usage: herdr-pocket ${cmd} <device>/<agent> ...`);
+  if (!target || !target.includes("/")) {
+    failCtx(ctx, `agents ${cmd}`, "usage", `usage: hrp agents ${cmd} <device>/<agent> ...`, EXIT_USAGE, ["hrp agents list"]);
+  }
   const slash = target.lastIndexOf("/");
   const devName = target.slice(0, slash);
   const local = target.slice(slash + 1);
+  needConfig(ctx, `agents ${cmd}`);
   const s = await state();
   const d = s.devices.find((x) => x.id === devName) ?? s.devices.find((x) => x.name === devName);
-  if (!d) fail(`no device "${devName}". Try \`herdr-pocket devices\`.`);
-  if (d.id === s.deviceId) fail("that is this computer: use `hc read/send/keys` directly.");
+  if (!d) failCtx(ctx, `agents ${cmd}`, "not_found", `no device "${devName}". Try \`hrp devices\`.`, EXIT_FAIL, ["hrp devices"]);
+  if (d.id === s.deviceId) {
+    failCtx(ctx, `agents ${cmd}`, "local_target", "that is this computer: use `hc read/send/keys` directly.", EXIT_FAIL);
+  }
   const agent = `${d.id}/${local.includes(":") ? local : `hc:${local}`}`;
   let method: RpcMethod;
   let params: unknown;
@@ -530,18 +1451,417 @@ async function talk(cmd: "read" | "send" | "keys", argv: string[]): Promise<void
     method = "terminal.read";
     params = { agent, lines: Number(values.lines ?? 80) };
   } else if (cmd === "send") {
-    if (!words.length) fail("nothing to send");
+    if (!words.length) failCtx(ctx, "agents send", "usage", "nothing to send", EXIT_USAGE);
     method = "terminal.send";
     params = { agent, text: words.join(" ") };
-  } else {
-    if (!words.length) fail("give at least one key");
+  } else if (cmd === "keys") {
+    if (!words.length) failCtx(ctx, "agents keys", "usage", "give at least one key", EXIT_USAGE);
     method = "terminal.keys";
     params = { agent, keys: words };
+  } else {
+    method = values.kill ? "terminal.kill" : "terminal.interrupt";
+    params = { agent };
   }
-  const result = (await callRemote(d.id, method, params)) as { text?: string };
-  if (cmd === "read") process.stdout.write(`${result.text ?? ""}\n`);
-  else console.log("✓ sent");
+  const result = (await callRemote(d.id, method, params)) as { text?: string; report?: string };
+  if (ctx.mode === "json") {
+    printJsonEnvelope(`agents ${cmd}`, { target, deviceId: d.id, agent, method, result });
+    return;
+  }
+  if (cmd === "read") {
+    process.stdout.write(`${result.text ?? ""}\n`);
+  } else if (cmd === "stop") {
+    console.log(values.kill ? `✓ killed ${target}` : `✓ interrupted ${target}${result?.report ? ` (${result.report})` : ""}`);
+  } else {
+    console.log("✓ sent");
+  }
 }
+
+// ---------------------------------------------------------------------------
+// Capabilities (compact self-describing command tree for AI)
+// ---------------------------------------------------------------------------
+
+async function capabilitiesCommand(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
+  const { flags } = extractOutputFlags(argv, leadingFlags);
+  const ctx = resolveOutputContext(flags);
+  const plugins = await inspectRegisteredPlugins();
+  const skillSt = getHrpSkillStatus();
+
+  const payload = {
+    cli: "hrp",
+    aliases: ["herdr-pocket"],
+    version: HOSTD_VERSION,
+    modes: ["json", "ai", "human"],
+    exitCodes: { ok: 0, fail: 1, usage: 2, auth: 4 },
+    commands: COMMAND_CATALOG,
+    plugins: plugins.map((p) => ({
+      id: p.id,
+      cliName: p.cliName,
+      prefix: p.prefix,
+      aliases: p.aliases,
+      configKey: p.configKey,
+      enabled: p.enabled,
+      ready: p.ready,
+      summary: p.summary,
+      verbs: p.verbs,
+    })),
+    skill: {
+      name: skillSt.name,
+      lines: skillSt.lines,
+      installedCount: skillSt.installedCount,
+    },
+  };
+
+  if (ctx.mode === "json") {
+    printJsonEnvelope("capabilities", payload, { next: ["hrp plugin list --json", "hrp status --json"] });
+    return;
+  }
+
+  if (ctx.mode === "ai") {
+    const lines = [
+      `hrp v${HOSTD_VERSION} · capabilities · ${COMMAND_CATALOG.length} commands · ${plugins.length} plugin(s)`,
+      `exit_codes: ${EXIT_CODES_SUMMARY}`,
+      "",
+      formatMarkdownTable(
+        ["id", "group", "kind", "usage", "summary"],
+        COMMAND_CATALOG.map((c) => [c.id, c.group, c.kind, c.usage, c.summary]),
+      ),
+      "",
+      "## plugins",
+      formatMarkdownTable(
+        ["id", "prefix", "enabled", "ready", "verbs"],
+        plugins.map((p) => [p.id, p.prefix, p.enabled ? "yes" : "no", p.ready ? "yes" : "no", p.verbs.join(" ")]),
+      ),
+    ];
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return;
+  }
+
+  const st = createStyle(ctx);
+  const lines = [
+    st.section("能力树", "cyan", `${COMMAND_CATALOG.length} 命令 · ${plugins.length} 插件`),
+    ...COMMAND_CATALOG.map((c) => st.cmdRow(c.usage, c.summary, c.kind, 40)),
+    "",
+    st.section("已注册插件", "emerald", `${plugins.length}`),
+    ...plugins.map((p) => {
+      const dot = p.ready ? st.dot("ok") : p.enabled ? st.dot("warn") : st.dot("off");
+      return `  ${dot} ${st.cyan(p.prefix)} ${st.dim(`(${p.id})`)}  ${p.summary}`;
+    }),
+    "",
+    st.dim(`提示: 使用 hrp capabilities --json 获取完整机器可读 JSON 树`),
+  ];
+  process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+// ---------------------------------------------------------------------------
+// Unified Plugin Namespace: `hrp plugin <id> ...`
+// ---------------------------------------------------------------------------
+
+function printPluginHelp(ctx: OutputContext): void {
+  const available = REGISTERED_PLUGINS.map((p) => `${p.prefix} <verb>`).join(", ");
+  if (ctx.mode === "json") {
+    printJsonEnvelope("plugin help", {
+      usage: "hrp plugin list | hrp plugin <name> <verb> [args]",
+      plugins: REGISTERED_PLUGINS.map((p) => ({ id: p.id, cliName: p.cliName, prefix: p.prefix, summary: p.summary })),
+    });
+    return;
+  }
+  if (ctx.mode === "ai") {
+    console.log(
+      [
+        "hrp plugin · unified functional plugin namespace",
+        "usage: hrp plugin list [--json] | hrp plugin <name> <verb> [args]",
+        `available: ${available}`,
+        "next: hrp plugin list | hrp plugin browser --help",
+      ].join("\n"),
+    );
+    return;
+  }
+  const st = createStyle(ctx);
+  const lines = [
+    st.section("插件命名空间", "emerald", `${REGISTERED_PLUGINS.length} 个已注册`),
+    st.cmdRow("hrp plugin list", "列出插件、启用/就绪状态与能力摘要", undefined, 32),
+    ...REGISTERED_PLUGINS.map((p) => st.cmdRow(`${p.prefix} <cmd>`, p.summary, p.verbs.slice(0, 6).join(" "), 32)),
+  ];
+  process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+async function pluginCli(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
+  const lead = extractLeadingOutputFlags(argv);
+  const mergedLead: OutputModeFlags = { ...leadingFlags, ...lead.flags };
+  const [sub, ...rest] = lead.rest;
+
+  if (!sub || sub === "list") {
+    const { flags } = extractOutputFlags(rest, mergedLead);
+    const ctx = resolveOutputContext(flags);
+    const plugins = await inspectRegisteredPlugins();
+
+    if (ctx.mode === "json") {
+      printJsonEnvelope(
+        "plugin list",
+        {
+          count: plugins.length,
+          enabled: plugins.filter((p) => p.enabled).length,
+          plugins,
+        },
+        { next: ["hrp plugin browser status", "hrp plugin browser doctor", "hrp plugin browser skill"] },
+      );
+      return;
+    }
+
+    if (ctx.mode === "ai") {
+      const lines = [
+        `hrp plugin list · ok · ${plugins.filter((p) => p.enabled).length}/${plugins.length} enabled`,
+        formatMarkdownTable(
+          ["id", "prefix", "enabled", "ready", "backend", "summary"],
+          plugins.map((p) => [p.id, p.prefix, p.enabled ? "yes" : "no", p.ready ? "yes" : "no", p.backend, p.summary]),
+        ),
+        "next: hrp plugin browser status | hrp plugin browser --help | hrp config set plugins.aiBrowser true",
+      ];
+      process.stdout.write(`${lines.join("\n")}\n`);
+      return;
+    }
+
+    const st = createStyle(ctx);
+    const lines = [st.section("插件", "emerald", `${plugins.filter((p) => p.enabled).length}/${plugins.length} 已启用`)];
+    for (const p of plugins) {
+      const dot = p.ready ? st.dot("ok") : p.enabled ? st.dot("warn") : st.dot("off");
+      const badge = p.ready ? st.green("就绪") : p.enabled ? st.amber("已启用/待检测") : st.dim("未启用");
+      lines.push(`  ${dot} ${st.bold(p.id)}  ${st.cyan(p.prefix)}  ${badge}`);
+      lines.push(`    ${st.dim(p.summary)}`);
+      if (!p.enabled) {
+        lines.push(`    ${st.dim(`启用: hrp config set ${p.configKey} true`)}`);
+      }
+    }
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return;
+  }
+
+  if (sub === "help" || sub === "-h" || sub === "--help") {
+    const { flags } = extractOutputFlags(rest, mergedLead);
+    printPluginHelp(resolveOutputContext(flags));
+    return;
+  }
+
+  if (sub === "browser" || sub === "ai-browser") {
+    return browserCli(rest, {
+      prefix: "hrp plugin browser",
+      leadingFlags: mergedLead,
+      viaPluginNamespace: true,
+    });
+  }
+
+  const { flags } = extractOutputFlags(rest, mergedLead);
+  const ctx = resolveOutputContext(flags);
+  const available = REGISTERED_PLUGINS.map((p) => p.prefix).join(", ");
+  failCtx(
+    ctx,
+    `plugin ${sub}`,
+    "usage",
+    `unknown plugin "${sub}". Available plugins: ${available}`,
+    EXIT_USAGE,
+    ["hrp plugin list", "hrp plugin browser --help"],
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Opt-in Skill Command (`hrp skill show|status|install|uninstall`)
+// ---------------------------------------------------------------------------
+
+function printSkillHelp(ctx: OutputContext): void {
+  if (ctx.mode === "json") {
+    printJsonEnvelope("skill help", {
+      name: HRP_SKILL_NAME,
+      lines: HRP_SKILL_LINE_COUNT,
+      commands: [
+        "hrp skill show [--json]",
+        "hrp skill status [--harness claude|codex|agents|gemini|all] [--json]",
+        "hrp skill install [--harness claude|codex|agents|gemini|all] [--json]",
+        "hrp skill uninstall [--harness claude|codex|agents|gemini|all] [--json]",
+      ],
+    });
+    return;
+  }
+  if (ctx.mode === "ai") {
+    console.log(
+      [
+        `hrp skill · minimal opt-in SKILL.md (${HRP_SKILL_LINE_COUNT} lines, never installed automatically)`,
+        "usage:",
+        "  hrp skill show",
+        "  hrp skill status [--harness claude|codex|agents|gemini|all]",
+        "  hrp skill install [--harness claude|codex|agents|gemini|all]",
+        "  hrp skill uninstall [--harness claude|codex|agents|gemini|all]",
+      ].join("\n"),
+    );
+    return;
+  }
+  const st = createStyle(ctx);
+  const lines = [
+    st.section("极简 Skill", "pink", `${HRP_SKILL_LINE_COUNT} 行 · 默认不自动安装`),
+    st.cmdRow("hrp skill show", "查看极简 SKILL.md 原文（严格负向边界）", undefined, 34),
+    st.cmdRow("hrp skill status", "检查各 Harness 的安装状态与路径", undefined, 34),
+    st.cmdRow("hrp skill install [--harness ...]", "按需安装到指定或本机已有 Harness", "claude|codex|agents|gemini|all", 34),
+    st.cmdRow("hrp skill uninstall [--harness ...]", "干净移除已安装的 hrp Skill", undefined, 34),
+  ];
+  process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+function skillCli(argv: string[], leadingFlags: OutputModeFlags): void {
+  const { flags, rest } = extractOutputFlags(argv, leadingFlags);
+  const ctx = resolveOutputContext(flags);
+
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: rest,
+      allowPositionals: true,
+      options: {
+        harness: { type: "string" },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    });
+  } catch (err) {
+    failCtx(ctx, "skill", "usage", (err as Error).message, EXIT_USAGE, ["hrp skill status", "hrp skill show"]);
+  }
+
+  const { values, positionals } = parsed;
+  const sub = positionals[0] || "status";
+  if (values.help || sub === "help") {
+    printSkillHelp(ctx);
+    return;
+  }
+
+  if (sub === "show") {
+    if (ctx.mode === "json") {
+      printJsonEnvelope(
+        "skill show",
+        { name: HRP_SKILL_NAME, lines: HRP_SKILL_LINE_COUNT, content: HRP_SKILL_MD },
+        { next: ["hrp skill install", "hrp skill status"] },
+      );
+      return;
+    }
+    process.stdout.write(HRP_SKILL_MD);
+    return;
+  }
+
+  if (sub === "status") {
+    let status;
+    try {
+      status = getHrpSkillStatus({ harness: values.harness });
+    } catch (err) {
+      failCtx(ctx, "skill status", "usage", (err as Error).message, EXIT_USAGE, ["hrp skill status"]);
+    }
+    if (ctx.mode === "json") {
+      printJsonEnvelope("skill status", status, {
+        next: status.installedCount > 0 ? ["hrp skill show", "hrp skill uninstall"] : ["hrp skill show", "hrp skill install"],
+      });
+      return;
+    }
+    if (ctx.mode === "ai") {
+      const lines = [
+        `hrp skill status · ok · ${status.installedCount}/${status.targets.length} installed · ${status.lines} lines`,
+        formatMarkdownTable(
+          ["harness", "installed", "state", "path"],
+          status.targets.map((t) => [
+            t.harness,
+            t.installed ? "yes" : "no",
+            t.installed ? (t.upToDate ? "up-to-date" : "outdated") : "-",
+            t.path,
+          ]),
+        ),
+      ];
+      process.stdout.write(`${lines.join("\n")}\n`);
+      return;
+    }
+    const st = createStyle(ctx);
+    const lines = [st.section("hrp Skill 状态", "pink", `${status.installedCount}/${status.targets.length} 已安装 · ${status.lines} 行`)];
+    for (const t of status.targets) {
+      const dot = t.installed ? (t.upToDate ? st.dot("ok") : st.dot("warn")) : st.dot("off");
+      const label = t.installed ? (t.upToDate ? st.green("已安装") : st.amber("需更新")) : st.dim("未安装");
+      lines.push(`  ${dot} ${padEndDisplay(t.harness, 8)} ${padEndDisplay(label, 8)} ${st.dim(t.path)}`);
+    }
+    if (status.installedCount === 0) {
+      lines.push("", st.dim("可选安装: hrp skill install [--harness claude|codex|agents|gemini|all]"));
+    }
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return;
+  }
+
+  if (sub === "install") {
+    let res;
+    try {
+      res = installHrpSkill({ harness: values.harness });
+    } catch (err) {
+      failCtx(ctx, "skill install", "usage", (err as Error).message, EXIT_USAGE, [
+        "hrp skill install --harness agents",
+        "hrp skill install --harness all",
+      ]);
+    }
+    if (ctx.mode === "json") {
+      printJsonEnvelope("skill install", res, { next: ["hrp skill status", "hrp skill uninstall"] });
+      return;
+    }
+    if (ctx.mode === "ai") {
+      const lines = [
+        `hrp skill install · ok · ${res.targets.length} target(s) · ${res.lines} lines`,
+        formatMarkdownTable(
+          ["harness", "status", "path"],
+          res.targets.map((t) => [t.harness, t.status, t.path]),
+        ),
+      ];
+      process.stdout.write(`${lines.join("\n")}\n`);
+      return;
+    }
+    const st = createStyle(ctx);
+    const lines = [st.section("已安装 hrp Skill", "emerald", `${res.targets.length} 处 · ${res.lines} 行`)];
+    for (const t of res.targets) {
+      lines.push(`  ${st.dot("ok")} ${padEndDisplay(t.harness, 8)} ${padEndDisplay(t.status, 10)} ${st.dim(t.path)}`);
+    }
+    lines.push("", st.dim("随时移除: hrp skill uninstall"));
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return;
+  }
+
+  if (sub === "uninstall") {
+    let res;
+    try {
+      res = uninstallHrpSkill({ harness: values.harness });
+    } catch (err) {
+      failCtx(ctx, "skill uninstall", "usage", (err as Error).message, EXIT_USAGE, ["hrp skill uninstall"]);
+    }
+    if (ctx.mode === "json") {
+      printJsonEnvelope("skill uninstall", res, { next: ["hrp skill status"] });
+      return;
+    }
+    if (ctx.mode === "ai") {
+      const lines = [
+        `hrp skill uninstall · ok · removed=${res.removedCount}`,
+        formatMarkdownTable(
+          ["harness", "removed", "path"],
+          res.targets.map((t) => [t.harness, t.removed ? "yes" : "no", t.path]),
+        ),
+      ];
+      process.stdout.write(`${lines.join("\n")}\n`);
+      return;
+    }
+    const st = createStyle(ctx);
+    const lines = [st.section("卸载 hrp Skill", "amber", `已移除 ${res.removedCount} 处`)];
+    for (const t of res.targets) {
+      lines.push(`  ${t.removed ? st.dot("ok") : st.dot("off")} ${padEndDisplay(t.harness, 8)} ${t.removed ? "已移除" : st.dim("未安装")} ${st.dim(t.path)}`);
+    }
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return;
+  }
+
+  failCtx(ctx, `skill ${sub}`, "usage", `unknown skill subcommand: ${sub} (expected show|status|install|uninstall)`, EXIT_USAGE, [
+    "hrp skill show",
+    "hrp skill status",
+    "hrp skill install",
+  ]);
+}
+
+// ---------------------------------------------------------------------------
+// Updates (local & remote hosts over Relay RPC)
+// ---------------------------------------------------------------------------
 
 const CLI_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const SOURCE_CHECKOUT_MSG_RE = /(git checkout|git pull|源码|source checkout|not installed by the install script|非托管)/i;
@@ -715,7 +2035,7 @@ async function withRelayUpdateSession<T>(fn: (s: RemoteUpdateSession) => Promise
 async function updateCli(argv: string[]): Promise<void> {
   const wantsRemote = argv.some((a) => a === "--host" || a.startsWith("--host=") || a === "--all-hosts");
   if (!wantsRemote) {
-    return updateCommand(argv, { service: "host", bin: "herdr-pocket" });
+    return updateCommand(argv, { service: "host", bin: "hrp" });
   }
   const { values } = parseArgs({
     args: argv,
@@ -729,7 +2049,7 @@ async function updateCli(argv: string[]): Promise<void> {
   });
   if (values.help) {
     console.log(
-      "Usage:\n  herdr-pocket update --host <name|id> [--no-wait] [--timeout <ms>]\n  herdr-pocket update --all-hosts [--no-wait] [--timeout <ms>]",
+      "Usage:\n  hrp update --host <name|id> [--no-wait] [--timeout <ms>]\n  hrp update --all-hosts [--no-wait] [--timeout <ms>]",
     );
     return;
   }
@@ -746,10 +2066,10 @@ async function updateCli(argv: string[]): Promise<void> {
         allHosts.find((d) => d.id === q) ??
         allHosts.find((d) => d.name === q) ??
         allHosts.find((d) => d.name.toLowerCase() === q.toLowerCase());
-      if (!found) fail(`no host "${q}". Try \`herdr-pocket devices\`.`);
+      if (!found) fail(`no host "${q}". Try \`hrp devices\`.`);
       if (!found.online) fail(`host "${found.name}" (${found.id}) is offline.`);
       if (found.id === session.selfDeviceId) {
-        return updateCommand([], { service: "host", bin: "herdr-pocket" });
+        return updateCommand([], { service: "host", bin: "hrp" });
       }
       targets = [found];
     } else if (values["all-hosts"]) {
@@ -832,8 +2152,18 @@ async function callRemote(to: string, method: RpcMethod, params: unknown): Promi
   return withDirect((c) => c.call(to, method, params));
 }
 
-function control(req: unknown): Promise<any> {
-  return controlAt(CONTROL_SOCKET, req);
+async function callRemoteSafe(to: string, method: RpcMethod, params: unknown): Promise<unknown> {
+  const viaDaemon = await control({ op: "state" }, 2000).catch(() => null);
+  if (viaDaemon) {
+    const r = await control({ op: "call", to, method, params }, 8000);
+    if (!r.ok) throw new Error(r.error || "rpc failed");
+    return r.result;
+  }
+  return withDirect((c) => c.call(to, method, params));
+}
+
+function control(req: unknown, timeoutMs?: number): Promise<any> {
+  return controlAt(CONTROL_SOCKET, req, timeoutMs);
 }
 
 /** Short-lived relay connection used when the daemon isn't running. */
@@ -949,9 +2279,17 @@ function unreachable(server: string, e: unknown): Error {
   return new Error(`cannot reach the relay at ${server}: ${why}`);
 }
 
-function needConfig(): HostConfig {
+function needConfig(ctx?: OutputContext, command = "hrp"): HostConfig {
   const c = loadConfig();
-  if (!c) fail("not set up. Run `herdr-pocket up --server <url>` first.");
+  if (!c) {
+    if (ctx) {
+      failCtx(ctx, command, "auth_required", "not set up. Run `hrp up --server <url>` first.", EXIT_AUTH, [
+        "hrp up --server <url>",
+        "hrp login --server <url>",
+      ]);
+    }
+    fail("not set up. Run `hrp up --server <url>` first.", EXIT_AUTH);
+  }
   return c;
 }
 
@@ -971,65 +2309,94 @@ async function readAllStdin(): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function browserCli(argv: string[]): Promise<void> {
+// ---------------------------------------------------------------------------
+// AI Browser Plugin CLI (`hrp plugin browser ...` & alias `hrp browser ...`)
+// ---------------------------------------------------------------------------
+
+interface BrowserCliContext {
+  prefix: string;
+  leadingFlags: OutputModeFlags;
+  viaPluginNamespace: boolean;
+}
+
+async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void> {
   let parsed;
   try {
     parsed = parseArgs({
-    args: argv,
-    allowPositionals: true,
-    options: {
-      help: { type: "boolean", short: "h" },
-      button: { type: "string" },
-      as: { type: "string" },
-      html: { type: "string" },
-      since: { type: "string" },
-      "save-as": { type: "string" },
-      space: { type: "string" },
-      page: { type: "string" },
-      label: { type: "string" },
-      reason: { type: "string" },
-      keep: { type: "string" },
-      json: { type: "boolean" },
-      e: { type: "string" },
-      eval: { type: "string" },
-      timeout: { type: "string" },
-      filter: { type: "string" },
-      type: { type: "string" },
-      limit: { type: "string" },
-      kind: { type: "string" },
-      status: { type: "string" },
-      "include-buffered": { type: "boolean" },
-      "include-body": { type: "boolean" },
-      "full-page": { type: "boolean" },
-      diff: { type: "boolean" },
-      subtree: { type: "string" },
-      "max-chars": { type: "string" },
-      url: { type: "string" },
-      title: { type: "string" },
-      selector: { type: "string" },
-      text: { type: "string" },
-      method: { type: "string" },
-      body: { type: "string" },
-      headers: { type: "string" },
-      "snapshot-id": { type: "string" },
-      agent: { type: "string" },
-      "create-key": { type: "string" },
-      "new-space": { type: "boolean" },
-      "profile-mode": { type: "string" },
-      "profile-id": { type: "string" },
-    },
-  });
+      args: argv,
+      allowPositionals: true,
+      options: {
+        help: { type: "boolean", short: "h" },
+        button: { type: "string" },
+        as: { type: "string" },
+        html: { type: "string" },
+        since: { type: "string" },
+        "save-as": { type: "string" },
+        space: { type: "string" },
+        page: { type: "string" },
+        label: { type: "string" },
+        reason: { type: "string" },
+        keep: { type: "string" },
+        json: { type: "boolean" },
+        ai: { type: "boolean" },
+        human: { type: "boolean" },
+        e: { type: "string" },
+        eval: { type: "string" },
+        timeout: { type: "string" },
+        filter: { type: "string" },
+        type: { type: "string" },
+        limit: { type: "string" },
+        kind: { type: "string" },
+        status: { type: "string" },
+        "include-buffered": { type: "boolean" },
+        "include-body": { type: "boolean" },
+        "full-page": { type: "boolean" },
+        diff: { type: "boolean" },
+        subtree: { type: "string" },
+        "max-chars": { type: "string" },
+        url: { type: "string" },
+        title: { type: "string" },
+        selector: { type: "string" },
+        text: { type: "string" },
+        method: { type: "string" },
+        body: { type: "string" },
+        headers: { type: "string" },
+        "snapshot-id": { type: "string" },
+        agent: { type: "string" },
+        "create-key": { type: "string" },
+        "new-space": { type: "boolean" },
+        "profile-mode": { type: "string" },
+        "profile-id": { type: "string" },
+      },
+    });
   } catch (err) {
     const sub0 = argv.find((a) => !a.startsWith("-"));
-    fail(`${(err as Error).message}\n\n${browserSubcommandHelp(sub0)}`);
+    fail(`${(err as Error).message}\n\n${browserSubcommandHelp(sub0, bctx.prefix)}`, EXIT_USAGE);
   }
+
   const { values, positionals } = parsed;
+  const wantJson = Boolean(values.json || bctx.leadingFlags.json);
+  const ctx = resolveOutputContext({
+    json: wantJson,
+    ai: Boolean(values.ai || bctx.leadingFlags.ai),
+    human: Boolean(values.human || bctx.leadingFlags.human),
+  });
+
   if (values.help) {
-    console.log(browserSubcommandHelp(positionals[0]));
+    console.log(browserSubcommandHelp(positionals[0], bctx.prefix));
     return;
   }
+
   const subRaw = positionals[0] || "status";
   const sub = subRaw === "goto" ? "navigate" : subRaw === "nodejs" ? "run" : subRaw;
+  const emitJson = (data: unknown, opts?: { ok?: boolean; error?: { code: string; message: string }; next?: string[] }) => {
+    if (bctx.viaPluginNamespace) {
+      printJsonEnvelope(`plugin browser ${sub}`, data, opts);
+    } else {
+      console.log(JSON.stringify(data, null, 2));
+    }
+  };
+
   const timeoutMs = values.timeout ? Number(values.timeout) : undefined;
   const agentKey =
     values.agent?.trim() ||
@@ -1039,7 +2406,7 @@ async function browserCli(argv: string[]): Promise<void> {
   const createKey = values["create-key"]?.trim() || undefined;
   const profileModeRaw = values["profile-mode"]?.trim();
   if (profileModeRaw && profileModeRaw !== "persistent" && profileModeRaw !== "ephemeral") {
-    fail(`unknown --profile-mode: ${profileModeRaw} (expected persistent|ephemeral)`);
+    fail(`unknown --profile-mode: ${profileModeRaw} (expected persistent|ephemeral)`, EXIT_USAGE);
   }
   const profileMode = profileModeRaw as "persistent" | "ephemeral" | undefined;
   const profileId = values["profile-id"]?.trim() || undefined;
@@ -1049,7 +2416,7 @@ async function browserCli(argv: string[]): Promise<void> {
     if (values.space) return values.space;
     const st = await getBrowserStatus();
     const sp = st.spaces.find((x) => (x as { active?: boolean }).active) ?? st.spaces.at(-1);
-    if (!sp) fail("还没有浏览器空间：先运行 herdr-pocket browser open <url>，或用 --space <id> 指定。");
+    if (!sp) fail(`还没有浏览器空间：先运行 ${bctx.prefix} open <url>，或用 --space <id> 指定。`);
     return sp.id;
   };
   const runScriptCli = async (script: string, opts?: { printResult?: boolean; noSpace?: boolean }) => {
@@ -1059,8 +2426,11 @@ async function browserCli(argv: string[]): Promise<void> {
       ...(timeoutMs && Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
       ...(agentKey ? { agentKey } : {}),
     });
-    if (values.json) {
-      console.log(JSON.stringify(res, null, 2));
+    if (wantJson) {
+      emitJson(res, {
+        ok: res.ok,
+        ...(res.ok ? {} : { error: { code: "browser_error", message: res.error || "browser command failed" } }),
+      });
       if (!res.ok) process.exitCode = 1;
       return;
     }
@@ -1076,14 +2446,18 @@ async function browserCli(argv: string[]): Promise<void> {
   const scriptPrelude = () => `const task = await taskSpace(); const page = task.page(${J(values.page || "p1")});`;
   const num = (v: string | undefined, what: string): number => {
     const n = Number(v);
-    if (!Number.isFinite(n)) fail(`${what} 需要数字（收到 ${v ?? "空"}）`);
+    if (!Number.isFinite(n)) fail(`${what} 需要数字（收到 ${v ?? "空"}）`, EXIT_USAGE);
     return n;
   };
 
   try {
     if (sub === "skill" || sub === "guide" || sub === "help") {
       if (sub === "help" && positionals[1]) {
-        console.log(browserSubcommandHelp(positionals[1]));
+        console.log(browserSubcommandHelp(positionals[1], bctx.prefix));
+        return;
+      }
+      if (wantJson) {
+        emitJson({ guide: AI_BROWSER_SKILL_GUIDE });
         return;
       }
       console.log(AI_BROWSER_SKILL_GUIDE);
@@ -1092,12 +2466,27 @@ async function browserCli(argv: string[]): Promise<void> {
 
     if (sub === "doctor") {
       const doc = await runBrowserDoctor();
-      if (values.json) {
-        console.log(JSON.stringify(doc, null, 2));
+      if (wantJson) {
+        emitJson(doc, { next: doc.enabled ? ["hrp plugin browser status"] : ["hrp config set plugins.aiBrowser true"] });
+        return;
+      }
+      if (ctx.mode === "human") {
+        const st = createStyle(ctx);
+        const lines = [
+          st.section("AI 浏览器诊断", "emerald", doc.platform),
+          st.kvRow("插件开关", doc.enabled ? `${st.dot("ok")} 已启用` : `${st.dot("off")} 未启用 ${st.dim("(hrp config set plugins.aiBrowser true)")}`),
+          st.kvRow("运行模式", doc.resident ? `${st.dot("ok")} 常驻 hostd` : `${st.dot("warn")} 独立进程`),
+          st.kvRow("Chromium", doc.chromePath ?? st.red("(not found)")),
+          st.kvRow("无头内核", doc.headlessShell ? "yes (零抢焦)" : "no (--headless=new)"),
+          st.kvRow("有头弹窗", doc.headedPath ?? st.dim("(not found)")),
+          st.kvRow("活跃空间", String(doc.spacesCount)),
+          st.kvRow("摘要", doc.note),
+        ];
+        process.stdout.write(`${lines.join("\n")}\n`);
         return;
       }
       console.log(`Platform:       ${doc.platform}`);
-      console.log(`Plugin enabled: ${doc.enabled ? "yes" : "no (herdr-pocket config set plugins.aiBrowser true)"}`);
+      console.log(`Plugin enabled: ${doc.enabled ? "yes" : "no (hrp config set plugins.aiBrowser true)"}`);
       console.log(`Resident hostd: ${doc.resident ? "connected" : "standalone"}`);
       console.log(`Chromium:       ${doc.chromePath ?? "(not found)"}`);
       console.log(`Headless shell: ${doc.headlessShell ? "yes (zero focus steal)" : "no (--headless=new)"}`);
@@ -1107,15 +2496,19 @@ async function browserCli(argv: string[]): Promise<void> {
       return;
     }
 
-    if (sub === "status" || sub === "spaces") {
+    if (sub === "status" || (sub === "spaces" && (!positionals[1] || positionals[1] === "list"))) {
       const status = await getBrowserStatus();
-      if (values.json) {
-        console.log(JSON.stringify(status, null, 2));
+      if (wantJson) {
+        emitJson(status, {
+          next: status.enabled
+            ? ["hrp plugin browser open <url>", "hrp plugin browser snapshot"]
+            : ["hrp config set plugins.aiBrowser true"],
+        });
         return;
       }
       if (!status.enabled) {
         console.log("AI Browser plugin: disabled (zero-dependency mode).");
-        console.log("Enable with: herdr-pocket config set plugins.aiBrowser true");
+        console.log("Enable with: hrp config set plugins.aiBrowser true");
         return;
       }
       console.log(
@@ -1140,7 +2533,7 @@ async function browserCli(argv: string[]): Promise<void> {
         values.eval ??
         (positionals.length > 1 ? positionals.slice(1).join(" ") : !process.stdin.isTTY ? await readAllStdin() : "");
       if (!script.trim()) {
-        fail("browser run requires `-e <code>` or script piped via stdin.");
+        fail("browser run requires `-e <code>` or script piped via stdin.", EXIT_USAGE);
       }
       const res = await runBrowserScript({
         script,
@@ -1151,8 +2544,11 @@ async function browserCli(argv: string[]): Promise<void> {
         ...(profileMode ? { profileMode } : {}),
         ...(profileId ? { profileId } : {}),
       });
-      if (values.json) {
-        console.log(JSON.stringify(res, null, 2));
+      if (wantJson) {
+        emitJson(res, {
+          ok: res.ok,
+          ...(res.ok ? {} : { error: { code: "browser_run_failed", message: res.error || "browser run failed" } }),
+        });
         if (!res.ok) process.exitCode = 1;
         return;
       }
@@ -1182,11 +2578,12 @@ async function browserCli(argv: string[]): Promise<void> {
           ...(values.status ? { expect: { status: Number(values.status) } } : {}),
           ...(agentKey ? { agentKey } : {}),
         });
-        console.log(JSON.stringify(values.json ? res : res.response ?? res, null, 2));
+        if (wantJson) emitJson(res);
+        else console.log(JSON.stringify(res.response ?? res, null, 2));
         return;
       }
       if (netAction !== "list" && netAction !== "body" && netAction !== "clear") {
-        fail(`unknown browser net action: ${netAction} (expected list|body|wait|clear)`);
+        fail(`unknown browser net action: ${netAction} (expected list|body|wait|clear)`, EXIT_USAGE);
       }
       const res = await runBrowserNet({
         spaceId: values.space,
@@ -1197,8 +2594,12 @@ async function browserCli(argv: string[]): Promise<void> {
         ...(values.type ? { resourceTypes: values.type.split(",").map((s) => s.trim()).filter(Boolean) } : {}),
         ...(values.limit ? { limit: Number(values.limit) } : {}),
       });
-      if (values.json || netAction === "body") {
-        console.log(JSON.stringify(values.json ? res : res.body ?? res, null, 2));
+      if (wantJson) {
+        emitJson(res);
+        return;
+      }
+      if (netAction === "body") {
+        console.log(JSON.stringify(res.body ?? res, null, 2));
         return;
       }
       if (netAction === "clear") {
@@ -1218,23 +2619,27 @@ async function browserCli(argv: string[]): Promise<void> {
     if (sub === "spaces" && positionals[1] && positionals[1] !== "list") {
       const action = positionals[1];
       const id = positionals[2];
-      if (!id) fail(`browser spaces ${action} 需要空间 id`);
+      if (!id) fail(`browser spaces ${action} 需要空间 id`, EXIT_USAGE);
       if (action === "delete") {
         const res = await runBrowserAct({ op: "finish", spaceId: id, keep: [], ...(agentKey ? { agentKey } : {}) });
-        console.log(values.json ? JSON.stringify(res, null, 2) : `${res.ok ? "ok" : "refused"} ${res.note ?? ""} space=${res.spaceId}`);
+        if (wantJson) emitJson(res, { ok: res.ok });
+        else console.log(`${res.ok ? "ok" : "refused"} ${res.note ?? ""} space=${res.spaceId}`);
         if (!res.ok) process.exitCode = 1;
         return;
       }
       if (action === "claim") {
-        await runScriptCli(`const task = await claimTaskSpace(${J(id)}); return { spaceId: task.spaceId, ownership: task.ownership, tabs: await task.tabs() };`, { noSpace: true });
+        await runScriptCli(
+          `const task = await claimTaskSpace(${J(id)}); return { spaceId: task.spaceId, ownership: task.ownership, tabs: await task.tabs() };`,
+          { noSpace: true },
+        );
         return;
       }
-      fail(`unknown browser spaces action: ${action} (expected list|delete|claim)`);
+      fail(`unknown browser spaces action: ${action} (expected list|delete|claim)`, EXIT_USAGE);
     }
 
     if (sub === "tabs" && (positionals[1] === "adopt" || positionals[1] === "release")) {
       const which = positionals[2];
-      if (!which) fail(`browser tabs ${positionals[1]} 需要页签名或 targetId`);
+      if (!which) fail(`browser tabs ${positionals[1]} 需要页签名或 targetId`, EXIT_USAGE);
       await runScriptCli(
         positionals[1] === "adopt"
           ? `${scriptPrelude()} const p = await task.adopt(${J(which)}${values.as ? `, { as: ${J(values.as)} }` : ""}); return { page: p.label, url: await p.url() };`
@@ -1256,7 +2661,7 @@ async function browserCli(argv: string[]): Promise<void> {
               ? `await page.mouse.wheel(${num(positionals[2] ?? "0", "dx")}, ${num(positionals[3] ?? "480", "dy")}${label});`
               : action === "drag"
                 ? `await page.mouse.drag(${num(positionals[2], "x")}, ${num(positionals[3], "y")}, ${num(positionals[4], "toX")}, ${num(positionals[5], "toY")});`
-                : fail(`unknown browser mouse action: ${action} (expected click|move|down|up|wheel|drag)`);
+                : fail(`unknown browser mouse action: ${action} (expected click|move|down|up|wheel|drag)`, EXIT_USAGE);
       await runScriptCli(`${scriptPrelude()} ${body} return "ok";`);
       return;
     }
@@ -1264,19 +2669,19 @@ async function browserCli(argv: string[]): Promise<void> {
     if (sub === "keyboard") {
       const action = positionals[1] || "";
       const arg = positionals.slice(2).join(" ");
-      if (!arg && action !== "paste") fail(`browser keyboard ${action} 需要按键或文本`);
+      if (!arg && action !== "paste") fail(`browser keyboard ${action} 需要按键或文本`, EXIT_USAGE);
       const body =
         action === "press" || action === "down" || action === "up" || action === "type"
           ? `await page.keyboard.${action}(${J(arg)});`
           : action === "paste"
             ? `await page.keyboard.paste(${values.html ? `{ text: ${J(arg)}, html: ${J(values.html)} }` : J(arg)});`
-            : fail(`unknown browser keyboard action: ${action} (expected press|type|down|up|paste)`);
+            : fail(`unknown browser keyboard action: ${action} (expected press|type|down|up|paste)`, EXIT_USAGE);
       await runScriptCli(`${scriptPrelude()} ${body} return "ok";`);
       return;
     }
 
     if (sub === "focus") {
-      if (!positionals[1]) fail("browser focus 需要目标选择器");
+      if (!positionals[1]) fail("browser focus 需要目标选择器", EXIT_USAGE);
       await runScriptCli(`${scriptPrelude()} await page.focus(${J(positionals[1])}); return "ok";`);
       return;
     }
@@ -1295,7 +2700,7 @@ async function browserCli(argv: string[]): Promise<void> {
     if (sub === "download") {
       const trigger = positionals[1];
       const dest = values["save-as"] || positionals[2];
-      if (!trigger || !dest) fail("用法：herdr-pocket browser download <触发下载的目标> --save-as </绝对路径/文件>");
+      if (!trigger || !dest) fail(`用法：${bctx.prefix} download <触发下载的目标> --save-as </绝对路径/文件>`, EXIT_USAGE);
       await runScriptCli(
         `${scriptPrelude()} const waiting = page.waitForEvent("download", { timeout: ${timeoutMs ?? 30_000} });
          await page.click(${J(trigger)}); const d = await waiting; const saved = await d.saveAs(${J(dest)});
@@ -1307,7 +2712,7 @@ async function browserCli(argv: string[]): Promise<void> {
     if (sub === "cookies") {
       const action = positionals[1] || "status";
       if (action !== "status") {
-        fail("browser cookies 只支持 status。导入本机登录态请在桌面端「浏览器」里操作（只走本机受信任通道）。");
+        fail("browser cookies 只支持 status。导入本机登录态请在桌面端「浏览器」里操作（只走本机受信任通道）。", EXIT_USAGE);
       }
       // Counts and domains only: cookie values never leave the browser through this command.
       await runScriptCli(
@@ -1350,7 +2755,7 @@ async function browserCli(argv: string[]): Promise<void> {
       "finish",
     ]);
     if (!opMap.has(sub)) {
-      fail(`unknown browser subcommand: ${sub}\n\n${HELP}`);
+      fail(`unknown browser subcommand: ${sub}\n\n${browserSubcommandHelp(undefined, bctx.prefix)}`, EXIT_USAGE);
     }
     const op = sub as Parameters<typeof runBrowserAct>[0]["op"];
     const params: Parameters<typeof runBrowserAct>[0] = {
@@ -1431,7 +2836,7 @@ async function browserCli(argv: string[]): Promise<void> {
     } else if (op === "tabs") {
       const ta = positionals[1] || "list";
       if (ta !== "list" && ta !== "open" && ta !== "switch" && ta !== "close") {
-        fail(`unknown tabs action: ${ta} (expected list|open|switch|close)`);
+        fail(`unknown tabs action: ${ta} (expected list|open|switch|close)`, EXIT_USAGE);
       }
       params.tabAction = ta;
       if (ta === "open") params.url = positionals[2] || "about:blank";
@@ -1441,8 +2846,8 @@ async function browserCli(argv: string[]): Promise<void> {
     }
 
     const res = await runBrowserAct(params);
-    if (values.json) {
-      console.log(JSON.stringify(res, null, 2));
+    if (wantJson) {
+      emitJson(res, { ok: res.ok });
       return;
     }
     if (res.snapshot) {
@@ -1479,14 +2884,14 @@ async function browserCli(argv: string[]): Promise<void> {
 
 const BROWSER_SUBCOMMAND_HELP: Record<string, string> = {
   run: "browser run [-e <code>] [--space <id>] [--timeout <ms>]   Run a script (stdin / heredoc / -e). Alias: nodejs. Inside scripts call help() for the API.",
-  skill: "browser skill   Print the full operating guide for AI agents.",
+  skill: "browser skill   Print the concise operating guide for AI agents.",
   doctor: "browser doctor [--json]   Detect Chromium / headless shell and plugin state.",
   status: "browser status|spaces [--json]   List spaces, tabs and network counts.",
   spaces: "browser spaces [list] | spaces delete <id> | spaces claim <id>   (claim only works while the space is under agent control; the user hands control back in the app)",
   open: "browser open <url> [--space <id>] [--new-space] [--label <name>] [--create-key <key>] [--profile-mode persistent|ephemeral]",
   navigate: "browser navigate|goto <url> [--space <id>] [--page <p>]",
   snapshot: "browser snapshot [--full-page] [--diff] [--subtree <@N>] [--max-chars <n>]",
-  click: "browser click|dblclick|hover <target> [--label <text>]   target: @N | text=... | css | loc=role:button[name='Save'] | xpath=...",
+  click: "browser click|dblclick|hover <target> [--label <text>]   target: @eN | @N | text=... | css | loc=role:button[name='Save'] | xpath=...",
   fill: "browser fill|type <target> <value>",
   select: "browser select <target> <value>   (scripts: page.selectOption supports {label|value|index}, arrays and null)",
   press: "browser press <key> [target]   e.g. Enter, Escape, ControlOrMeta+a",
@@ -1520,19 +2925,29 @@ BROWSER_SUBCOMMAND_HELP.goto = BROWSER_SUBCOMMAND_HELP.navigate!;
 for (const k of ["dblclick", "hover"]) BROWSER_SUBCOMMAND_HELP[k] = BROWSER_SUBCOMMAND_HELP.click!;
 BROWSER_SUBCOMMAND_HELP.type = BROWSER_SUBCOMMAND_HELP.fill!;
 
-/** `herdr-pocket browser --help` / `browser <sub> --help`. */
-export function browserSubcommandHelp(sub?: string): string {
+const AI_BROWSER_QUICK_TIPS =
+  "AI tips: snapshot before clicking (@eN refs) · handoff on login/2FA/CAPTCHA · net list|body for API capture · finish when done";
+
+/** `hrp plugin browser --help` / `herdr-pocket browser --help` / `browser <sub> --help`. */
+export function browserSubcommandHelp(sub?: string, prefix = "herdr-pocket browser"): string {
+  const lead = prefix.replace(/\s+browser$/, "");
+  const formatEntry = (entry: string) => (prefix === "herdr-pocket browser" ? entry : entry.replace(/^browser\b/, prefix));
   const one = sub ? BROWSER_SUBCOMMAND_HELP[sub] : undefined;
-  if (one) return `usage: herdr-pocket ${one}\n\nCommon flags: --space <id> --page <label> --json --timeout <ms> --agent <key>`;
+  if (one) {
+    const usageLine = prefix === "herdr-pocket browser" ? `usage: ${lead} ${one}` : `usage: ${formatEntry(one)}`;
+    return `${usageLine}\n\nCommon flags: --space <id> --page <label> --json --timeout <ms> --agent <key>\n${AI_BROWSER_QUICK_TIPS}`;
+  }
   return [
-    "usage: herdr-pocket browser <command> [args] [--space <id>] [--page <p>] [--json]",
+    `usage: ${prefix} <command> [args] [--space <id>] [--page <p>] [--json]`,
+    prefix === "herdr-pocket browser" ? "alias: hrp plugin browser <command> [args]" : "alias: hrp browser <command> [args]",
     "",
     ...Object.entries(BROWSER_SUBCOMMAND_HELP)
       .filter(([k]) => !["nodejs", "goto", "dblclick", "hover", "type"].includes(k))
-      .map(([, v]) => `  ${v}`),
+      .map(([, v]) => `  ${formatEntry(v)}`),
     "",
-    "herdr-pocket browser <command> --help   details for one command",
-    "herdr-pocket browser skill              full guide with recipes",
+    AI_BROWSER_QUICK_TIPS,
+    `${prefix} <command> --help   details for one command`,
+    `${prefix} skill              concise guide with recipes`,
   ].join("\n");
 }
 
@@ -1556,9 +2971,39 @@ async function openPortalCli(argv: string[]): Promise<void> {
   console.log(j.id ?? "ok");
 }
 
-function fail(msg: string): never {
+function fail(msg: string, exitCode = EXIT_FAIL): never {
   console.error(msg);
-  process.exit(1);
+  process.exit(exitCode);
 }
 
-main().catch((e) => fail(e instanceof Error ? e.message : String(e)));
+function failCtx(
+  ctx: OutputContext,
+  command: string,
+  code: string,
+  message: string,
+  exitCode = EXIT_FAIL,
+  next?: string[],
+): never {
+  if (ctx.mode === "json") {
+    printJsonEnvelope(command, null, { ok: false, error: { code, message }, next });
+    process.exit(exitCode);
+  }
+  const hint = next?.length ? `\nHint: ${next.join(" · ")}` : "";
+  console.error(`${message}${hint}`);
+  process.exit(exitCode);
+}
+
+function isDirectEntry(): boolean {
+  const arg1 = process.argv[1];
+  if (!arg1) return false;
+  const norm = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
+  try {
+    return norm(realpathSync(arg1)) === norm(realpathSync(fileURLToPath(import.meta.url)));
+  } catch {
+    return norm(resolve(arg1)) === norm(resolve(fileURLToPath(import.meta.url)));
+  }
+}
+
+if (isDirectEntry()) {
+  main().catch((e) => fail(e instanceof Error ? e.message : String(e)));
+}

@@ -384,9 +384,11 @@ export function sanitizeRequestedFilePath(raw: string): string {
 function defaultAgentArtifactRoots(): string[] {
   const home = homedir();
   const candidates = [
+    join(home, ".local", "state", "herdr-pocket", "files"),
+    join(home, ".local", "state", "herdr-core", "default", "files"),
+    join(home, ".local", "state", "herdr-core"),
     join(home, ".gemini", "antigravity-cli", "brain"),
     join(home, ".gemini", "antigravity", "brain"),
-    join(home, ".local", "state", "herdr-core", "default", "files"),
     join(home, ".claude"),
     join(home, ".codex"),
   ];

@@ -25,7 +25,24 @@ import {
   type MediaScrubController,
 } from "../lib/mediaPlayerController";
 import { PocketSelect, type SelectOption } from "./PocketUI";
+import { native } from "../lib/native";
 import "../styles/media-player.css";
+
+/** Extracts `path` and optional `cwd` from a `pocket-local://localhost/file?...` URL. */
+function parsePocketLocalFileUrl(raw: string): { path: string; cwd?: string } | null {
+  if (!raw || (!raw.startsWith("pocket-local://") && !raw.startsWith("http://pocket-local.localhost/"))) {
+    return null;
+  }
+  try {
+    const u = new URL(raw);
+    const p = u.searchParams.get("path")?.trim();
+    if (!p) return null;
+    const cwd = u.searchParams.get("cwd")?.trim() || undefined;
+    return { path: p, ...(cwd ? { cwd } : {}) };
+  } catch {
+    return null;
+  }
+}
 
 const SPEED_OPTIONS: SelectOption[] = [
   { value: "0.25", label: "0.25x" },
@@ -101,6 +118,28 @@ export function PocketVideoPlayer({
   const [hudIdle, setHudIdle] = useState(false);
   const [pulseIcon, setPulseIcon] = useState<"play" | "pause" | null>(null);
   const [hasError, setHasError] = useState(false);
+  const [resolvedSrc, setResolvedSrc] = useState(src);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const upgradedLoopbackRef = useRef(false);
+
+  // On macOS WKWebView, upgrade `pocket-local://` video URLs to Tauri's loopback HTTP/1.1 Range
+  // server so CoreMedia/AVPlayer hardware-decodes large & QuickTime-branded `.mp4`/`.mov` files reliably.
+  useEffect(() => {
+    upgradedLoopbackRef.current = false;
+    setResolvedSrc(src);
+    const parsed = parsePocketLocalFileUrl(src);
+    if (!parsed || !native.available()) return;
+    let alive = true;
+    void native.registerLocalMediaUrl(parsed.path, parsed.cwd).then((httpUrl) => {
+      if (!alive || !httpUrl) return;
+      upgradedLoopbackRef.current = true;
+      setHasError(false);
+      setResolvedSrc(httpUrl);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [src]);
 
   const rateRef = useRef(rate);
   rateRef.current = rate;
@@ -464,21 +503,50 @@ export function PocketVideoPlayer({
         onDoubleClick={toggleFullscreen}
       >
         <video
+          key={`${resolvedSrc}#${reloadNonce}`}
           ref={videoRef}
           className="pk-video-el"
-          src={src}
+          src={resolvedSrc}
           autoPlay={autoPlay}
           loop={loop}
           playsInline
           preload="metadata"
           onError={(e) => {
+            const parsed = !upgradedLoopbackRef.current ? parsePocketLocalFileUrl(resolvedSrc) : null;
+            if (parsed && native.available()) {
+              upgradedLoopbackRef.current = true;
+              void native.registerLocalMediaUrl(parsed.path, parsed.cwd).then((httpUrl) => {
+                if (httpUrl) {
+                  setHasError(false);
+                  setResolvedSrc(httpUrl);
+                  return;
+                }
+                setHasError(true);
+                setWaiting(false);
+                onError?.(e.currentTarget.error?.code);
+              });
+              return;
+            }
             setHasError(true);
             setWaiting(false);
             onError?.(e.currentTarget.error?.code);
           }}
         />
         {hasError ? (
-          <div className="pk-video-badge-center err">无法解码此视频流，可尝试用系统默认播放器打开</div>
+          <div className="pk-video-badge-center err" onClick={(e) => e.stopPropagation()}>
+            <span>无法解码此视频流，可重试或用系统默认播放器打开</span>
+            <button
+              type="button"
+              className="pk-vc-btn"
+              style={{ marginLeft: 10 }}
+              onClick={() => {
+                setHasError(false);
+                setReloadNonce((n) => n + 1);
+              }}
+            >
+              重试
+            </button>
+          </div>
         ) : waiting ? (
           <div className="pk-video-badge-center">
             <Loader2 size={20} className="pk-spin" />

@@ -58,6 +58,7 @@ import { useLive, usePending, useSettings } from "../lib/store";
 import { normalizeTermKeyLayout, TERM_KEYS, visibleTermKeys } from "../lib/termkeys";
 import { compactNum, money, relTime, shortPath } from "../lib/format";
 import { TermScreen, type ScreenView, type ShownRow } from "../lib/termscreen";
+import { splitTerminalSymbolRuns } from "../lib/termGlyphs";
 import { harnessLook } from "../lib/harness";
 import {
   buildMobileAskState,
@@ -267,21 +268,44 @@ function onQueue(agentKey: string, fn: (event: any) => void): () => void {
 const TermRow = memo(function TermRow({ row, style, wideGap }: { row: ShownRow; style: TextStyle; wideGap: number }) {
   return (
     <Text selectable style={style}>
-      {row.runs.map((r, j) => (
-        <Text
-          key={j}
-          style={{
-            color: r.fg,
-            backgroundColor: r.bg,
-            fontFamily: r.bold ? fonts.monoBold : fonts.mono,
-            fontStyle: r.italic ? "italic" : "normal",
-            textDecorationLine: r.underline ? "underline" : "none",
-            letterSpacing: r.wide ? wideGap : 0,
-          }}
-        >
-          {r.text}
-        </Text>
-      ))}
+      {row.runs.flatMap((r, j) => {
+        const baseFamily = r.bold ? fonts.monoBold : fonts.mono;
+        const parts = splitTerminalSymbolRuns(r.text);
+        if (parts.length === 1 && !parts[0]!.symbol) {
+          return (
+            <Text
+              key={j}
+              style={{
+                color: r.fg,
+                backgroundColor: r.bg,
+                fontFamily: baseFamily,
+                fontStyle: r.italic ? "italic" : "normal",
+                textDecorationLine: r.underline ? "underline" : "none",
+                letterSpacing: r.wide ? wideGap : 0,
+              }}
+            >
+              {parts[0]!.text}
+            </Text>
+          );
+        }
+        return parts.map((part, k) => (
+          <Text
+            key={`${j}:${k}`}
+            style={{
+              color: r.fg,
+              backgroundColor: r.bg,
+              fontFamily: part.symbol ? fonts.monoSymbols : baseFamily,
+              fontSize: style.fontSize,
+              lineHeight: style.lineHeight,
+              fontStyle: !part.symbol && r.italic ? "italic" : "normal",
+              textDecorationLine: r.underline ? "underline" : "none",
+              letterSpacing: !part.symbol && r.wide ? wideGap : 0,
+            }}
+          >
+            {part.text}
+          </Text>
+        ));
+      })}
     </Text>
   );
 });

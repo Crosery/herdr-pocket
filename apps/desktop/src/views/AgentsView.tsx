@@ -83,6 +83,7 @@ import { createLiveArrivalTracker, updateLiveArrivalTracker } from "../lib/smoot
 import { COMPOSER_SLASH_CHIP_PLACEHOLDER, ComposerSlashChip } from "../components/ComposerSlashChip";
 import { DropRail } from "../components/DropRail";
 import { ComposerAttBackdrop } from "../components/ComposerAttBackdrop";
+import { syncComposerMirrorGeometry } from "../lib/composerMirror";
 import { PortalViewerModal } from "../components/PortalViewerModal";
 import { SessionPortalPiP } from "../components/SessionPortalPiP";
 import { FolderExplorerModal, normalizeFolderKey } from "../components/FolderExplorerModal";
@@ -3022,14 +3023,16 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const parts = splitComposerAttachmentTokens(composerInputValue, liveAttachmentTokens);
     return parts.some((p) => p.kind === "token") ? parts : null;
   }, [composerInputValue, liveAttachmentTokens]);
+  const [mirrorDrifted, setMirrorDrifted] = useState(false);
   // Stays on through IME compositions: ComposerAttBackdrop mirrors the live (uncommitted) text.
-  const showAttBackdrop = Boolean(composerAttParts);
+  // Yields immediately if geometry verification ever detects wrapping drift so the caret never detaches.
+  const showAttBackdrop = Boolean(composerAttParts) && !mirrorDrifted;
   useLayoutEffect(() => {
     const bd = attBackdropRef.current;
     const ta = composer.textareaRef.current;
     if (!bd || !ta) return;
     const sync = () => {
-      bd.scrollTop = ta.scrollTop;
+      syncComposerMirrorGeometry(ta, bd);
     };
     sync();
     if (typeof ResizeObserver === "undefined") return;
@@ -3793,6 +3796,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                         )}
                       </div>
                     );
+                    const uploadPctMatch =
+                      seg.send.state === "sending" && seg.send.progressText
+                        ? /(\d{1,3})%/.exec(seg.send.progressText)
+                        : null;
+                    const uploadPct = uploadPctMatch ? Number(uploadPctMatch[1]) : undefined;
                     const renderOutgoingVideos = (
                       items: Extract<(typeof parsedOut.segments)[number], { kind: "videos" }>["items"],
                       inline: boolean,
@@ -3809,7 +3817,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                               agentKey={agent.key}
                               deviceId={agent.deviceId}
                               cwd={agent.cwd}
-                              onOpenFile={(target) => openAgentFileTarget(agent, target)}
+                              uploading={seg.send.state === "sending"}
+                              uploadPct={uploadPct}
+                              onOpenFile={item.target ? (target) => openAgentFileTarget(agent, target) : undefined}
                             />
                           ) : (
                             <ChatInlineVideoCard
@@ -3820,6 +3830,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                               agentKey={agent.key}
                               deviceId={agent.deviceId}
                               cwd={agent.cwd}
+                              uploading={seg.send.state === "sending"}
+                              uploadPct={uploadPct}
                               onOpenFile={(target) => openAgentFileTarget(agent, target)}
                             />
                           ),
@@ -3900,7 +3912,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                                 agentKey={agent.key}
                                 deviceId={agent.deviceId}
                                 cwd={agent.cwd}
-                                onOpenFile={(target) => openAgentFileTarget(agent, target)}
+                                uploading={seg.send.state === "sending"}
+                                uploadPct={uploadPct}
+                                onOpenFile={att.hostRef ? (target) => openAgentFileTarget(agent, target) : undefined}
                               />
                             ))}
                           </div>
@@ -4366,7 +4380,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 spellCheck={false}
                 onScroll={(e) => {
                   if (attBackdropRef.current) {
-                    attBackdropRef.current.scrollTop = e.currentTarget.scrollTop;
+                    syncComposerMirrorGeometry(e.currentTarget, attBackdropRef.current);
                   }
                 }}
                 onMouseDown={() => {
@@ -4542,7 +4556,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 textareaRef={composer.textareaRef}
                 value={composerInputValue}
                 tokens={liveAttachmentTokens}
-                visible={showAttBackdrop}
+                visible={Boolean(composerAttParts)}
+                drifted={mirrorDrifted}
+                onDriftChange={setMirrorDrifted}
               />
             </div>
           </div>

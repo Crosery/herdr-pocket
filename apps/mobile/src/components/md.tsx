@@ -10,6 +10,8 @@ import { StyleSheet, Text } from "react-native";
 import * as MarkdownDisplay from "react-native-markdown-display";
 import { AstRenderer, MarkdownIt, parser, renderRules } from "react-native-markdown-display";
 import { isSafeMarkdownLink, preprocessMarkdownFileLinks } from "../lib/fileLinks";
+import { fixCjkEmphasis } from "../lib/markdown";
+import { normalizeMarkdownHtml, stripStrayHtmlTags } from "../lib/markdownHtml";
 
 type StyleMap = Record<string, object>;
 export type MdLinkPressHandler = (url: string) => boolean | void;
@@ -30,7 +32,27 @@ const Renderer = AstRenderer as unknown as new (
 /** The parser <Markdown> uses by default, extended to permit safe `file://` links. */
 const PARSER = MarkdownIt({ typographer: true });
 PARSER.validateLink = isSafeMarkdownLink;
-const RULES = { ...renderRules };
+const RULES = {
+  ...renderRules,
+  html_inline: (node: { key: string; content?: string }, _children: unknown, _parent: unknown, styles: StyleMap, inheritedStyles: object = {}) => {
+    const clean = stripStrayHtmlTags(node.content ?? "");
+    if (!clean) return null;
+    return (
+      <Text key={node.key} style={[inheritedStyles, styles.text]}>
+        {clean}
+      </Text>
+    );
+  },
+  html_block: (node: { key: string; content?: string }, _children: unknown, _parent: unknown, styles: StyleMap, inheritedStyles: object = {}) => {
+    const clean = stripStrayHtmlTags(node.content ?? "").trim();
+    if (!clean) return null;
+    return (
+      <Text key={node.key} style={[inheritedStyles, styles.text]}>
+        {clean}
+      </Text>
+    );
+  },
+};
 const IMAGE_HANDLERS = ["data:image/png;base64", "data:image/gif;base64", "data:image/jpeg;base64", "https://", "http://"];
 const TOO_LONG = <Text key="dotdotdot">...</Text>;
 
@@ -106,6 +128,8 @@ export const Md = memo(function Md({
 }): React.ReactNode {
   // The library's declarations type the render callback as taking one node; it gets the node list, as <Markdown> passes it.
   const render = rendererFor(style, onLinkPress).render as unknown as Parameters<typeof parser>[1];
-  const prepared = preprocessMarkdownFileLinks(normalizeTruncatedMarkers(children));
+  const prepared = preprocessMarkdownFileLinks(
+    fixCjkEmphasis(normalizeMarkdownHtml(normalizeTruncatedMarkers(children))),
+  );
   return parser(prepared, render, PARSER);
 });

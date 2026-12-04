@@ -1,8 +1,16 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useIsFocused } from "expo-router";
-import { useWindowDimensions, View, type LayoutChangeEvent, type ViewProps } from "react-native";
-import { computeKeyboardAvoidingPadding, type RawKeyboardFrameLayout } from "../lib/keyboardMetrics";
+import { Keyboard, Platform, useWindowDimensions, type LayoutChangeEvent, type ViewProps } from "react-native";
+import Animated, { cancelAnimation, useAnimatedStyle, useSharedValue, withTiming } from "react-native-reanimated";
+import {
+  computeKeyboardAvoidingPadding,
+  initialKeyboardFocusGuard,
+  stepKeyboardFocusGuard,
+  type KeyboardFocusGuardState,
+  type RawKeyboardFrameLayout,
+} from "../lib/keyboardMetrics";
 import { useKeyboardState } from "../lib/useKeyboardState";
+import { motion } from "../theme/tokens";
 
 export interface PocketKeyboardAvoidingViewProps extends ViewProps {
   keyboardVerticalOffset?: number;
@@ -25,14 +33,38 @@ function PocketKeyboardAvoidingInner({
   keyboardVerticalOffset = 0,
   enabled = true,
   active,
+  skipStaleGuard,
   style,
   children,
   onLayout,
   ...rest
-}: Omit<PocketKeyboardAvoidingViewProps, "insideModal"> & { active: boolean }) {
+}: Omit<PocketKeyboardAvoidingViewProps, "insideModal"> & { active: boolean; skipStaleGuard: boolean }) {
   const [frame, setFrame] = useState<RawKeyboardFrameLayout | null>(null);
   const kb = useKeyboardState();
   const { height: windowHeight } = useWindowDimensions();
+
+  const guardRef = useRef<KeyboardFocusGuardState | null>(null);
+  if (guardRef.current === null) {
+    guardRef.current = initialKeyboardFocusGuard({
+      active,
+      skipStaleGuard,
+      keyboardOpen: kb.keyboardOpen,
+      showSeq: kb.showSeq,
+    });
+  }
+  const guardResult = stepKeyboardFocusGuard(guardRef.current, {
+    active,
+    skipStaleGuard,
+    keyboardOpen: kb.keyboardOpen,
+    showSeq: kb.showSeq,
+  });
+
+  useLayoutEffect(() => {
+    guardRef.current = guardResult.next;
+    if (guardResult.shouldDismissStale) {
+      Keyboard.dismiss();
+    }
+  }, [guardResult.next, guardResult.shouldDismissStale]);
 
   const handleLayout = useCallback(
     (e: LayoutChangeEvent) => {
@@ -44,7 +76,7 @@ function PocketKeyboardAvoidingInner({
   );
 
   const bottomPadding =
-    enabled && active
+    enabled && guardResult.allowPadding
       ? computeKeyboardAvoidingPadding({
           frame,
           keyboard:
@@ -56,30 +88,61 @@ function PocketKeyboardAvoidingInner({
         })
       : 0;
 
+  const pad = useSharedValue(bottomPadding);
+  const prevKbRef = useRef(kb);
+  const prevActiveRef = useRef(active);
+
+  useEffect(() => {
+    const kbChanged = prevKbRef.current !== kb;
+    const focusChanged = prevActiveRef.current !== active;
+    prevKbRef.current = kb;
+    prevActiveRef.current = active;
+
+    if (
+      Platform.OS === "ios" &&
+      active &&
+      !focusChanged &&
+      kbChanged &&
+      kb.animationDuration > 16
+    ) {
+      pad.set(withTiming(bottomPadding, { duration: kb.animationDuration, easing: motion.glide }));
+    } else {
+      cancelAnimation(pad);
+      pad.set(bottomPadding);
+    }
+  }, [active, bottomPadding, kb, pad]);
+
+  useEffect(() => () => cancelAnimation(pad), [pad]);
+
+  const animStyle = useAnimatedStyle(() => ({
+    paddingBottom: pad.value,
+  }));
+
   return (
-    <View
+    <Animated.View
       {...rest}
       onLayout={handleLayout}
-      style={[style, bottomPadding > 0 ? { paddingBottom: bottomPadding } : null]}
+      style={[style, animStyle]}
     >
       {children}
-    </View>
+    </Animated.View>
   );
 }
 
 function FocusedPocketKeyboardAvoiding(props: Omit<PocketKeyboardAvoidingViewProps, "insideModal">) {
   const focused = useIsFocused();
-  return <PocketKeyboardAvoidingInner {...props} active={focused} />;
+  return <PocketKeyboardAvoidingInner {...props} active={focused} skipStaleGuard={false} />;
 }
 
 /**
  * Drop-in replacement for React Native's `KeyboardAvoidingView` that validates native
- * keyboard frames against transient zero coordinates on iOS scene foreground transitions
- * and clamps bottom padding to prevent header/composer collisions.
+ * keyboard frames against transient zero coordinates on iOS scene foreground transitions,
+ * suppresses stale keyboards during back-navigation transitions, and smoothly animates
+ * only its own bottom padding without leaking global `LayoutAnimation`.
  */
 export function PocketKeyboardAvoidingView({ insideModal, ...rest }: PocketKeyboardAvoidingViewProps) {
   if (insideModal) {
-    return <PocketKeyboardAvoidingInner {...rest} active />;
+    return <PocketKeyboardAvoidingInner {...rest} active skipStaleGuard />;
   }
   return <FocusedPocketKeyboardAvoiding {...rest} />;
 }
