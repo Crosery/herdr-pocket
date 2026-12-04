@@ -44,7 +44,6 @@ interface HostSlot {
   baseDoc: HerdrDoc | null;
   lastSyncedJson: string;
   lastLocalJson: string;
-  readAttempted: boolean;
   readSucceeded: boolean;
   inflight: boolean;
   dirty: boolean;
@@ -154,7 +153,6 @@ export function createHerdrDocSyncController(
         baseDoc: null,
         lastSyncedJson: "",
         lastLocalJson: "",
-        readAttempted: false,
         readSucceeded: false,
         inflight: false,
         dirty: false,
@@ -270,13 +268,16 @@ export function createHerdrDocSyncController(
           slot.dirty = false;
           break;
         }
+        slot.lastLocalJson = nextJson;
         slot.dirty = false;
         const res = await transport.setDoc(hostId, nextDoc, slot.version);
+        if (slots.get(hostId) !== slot) return; // reset detached this request
         if (res.ok) {
           slot.version = res.version;
           slot.baseDoc = nextDoc;
           slot.lastSyncedJson = nextJson;
-          slot.lastLocalJson = nextJson;
+          // Latest local intent may have moved (even back to the old base) while awaiting ACK.
+          slot.dirty = slot.lastLocalJson !== nextJson;
           continue;
         }
         if (res.conflict) {
@@ -296,6 +297,7 @@ export function createHerdrDocSyncController(
     } catch (err) {
       const code = (err as { code?: string })?.code ?? "";
       if (code === "unsupported") slot.blocked = true;
+      else slot.dirty = true; // retry current shell state on the next flush, not in a tight loop
     } finally {
       slot.inflight = false;
     }
@@ -317,9 +319,9 @@ export function createHerdrDocSyncController(
       return;
     }
     slot.inflight = true;
-    slot.readAttempted = true;
     try {
       const res = await transport.getDoc(hostId);
+      if (slots.get(hostId) !== slot) return;
       if (!res) {
         slot.blocked = true;
         return;
