@@ -4,7 +4,7 @@
  * the relay itself records. Rows are redacted and clipped before they are
  * stored; tokens and keys never reach the table or the journal.
  */
-import type { Device, LogEntry, LogLevel } from "@herdr-pocket/protocol";
+import { clipCodePoints as clipText, type Device, type LogEntry, type LogLevel } from "@herdr-pocket/protocol";
 import type { EventQuery, EventRow, Store } from "./store.ts";
 
 export interface EventInput {
@@ -47,11 +47,7 @@ export function redact(s: string): string {
     .replace(/("?\b(?:token|apiKey|api_key|secret|password|authorization|adminToken)"?\s*[:=]\s*"?)[^"\s,}]{6,}/gi, "$1***");
 }
 
-export function clipText(s: string, n: number): string {
-  if (s.length <= n) return s;
-  const chars = Array.from(s);
-  return chars.length > n ? `${chars.slice(0, n).join("")}…` : s;
-}
+export { clipText };
 
 /** Strings clipped, nesting flattened to JSON, the whole capped; null when empty. */
 function packData(data: Record<string, unknown> | undefined): string | undefined {

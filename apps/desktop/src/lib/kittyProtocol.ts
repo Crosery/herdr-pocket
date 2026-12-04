@@ -153,12 +153,13 @@ export class KittyApcSplitter {
   }
 }
 
+// One forward search per segment, not one scan of the remaining frame per alternative.
+// lastIndex is always reset before use; these searches are synchronous and non-reentrant.
+const APC_START = /\x1b_G|\x9fG/g;
+const APC_END = /[\x07\x9c]|\x1b\\/g;
 function findNextApcStart(s: string, from: number): number {
-  const a = s.indexOf("\x1b_G", from);
-  const b = s.indexOf("\x9fG", from);
-  if (a < 0) return b;
-  if (b < 0) return a;
-  return a < b ? a : b;
+  APC_START.lastIndex = from;
+  return APC_START.exec(s)?.index ?? -1;
 }
 
 function trailingEscPrefix(s: string, minIdx: number): number {
@@ -169,24 +170,9 @@ function trailingEscPrefix(s: string, minIdx: number): number {
 }
 
 function findApcEnd(s: string, from: number): { contentEnd: number; nextIdx: number } | null {
-  const iBel = s.indexOf("\x07", from);
-  const iC1 = s.indexOf("\x9c", from);
-  const iSt = s.indexOf("\x1b\\", from);
-  let best = -1;
-  let nextIdx = -1;
-  if (iBel >= 0) {
-    best = iBel;
-    nextIdx = iBel + 1;
-  }
-  if (iC1 >= 0 && (best < 0 || iC1 < best)) {
-    best = iC1;
-    nextIdx = iC1 + 1;
-  }
-  if (iSt >= 0 && (best < 0 || iSt < best)) {
-    best = iSt;
-    nextIdx = iSt + 2;
-  }
-  return best >= 0 ? { contentEnd: best, nextIdx } : null;
+  APC_END.lastIndex = from;
+  const match = APC_END.exec(s);
+  return match ? { contentEnd: match.index, nextIdx: APC_END.lastIndex } : null;
 }
 
 export interface KittyGfxCommand {
