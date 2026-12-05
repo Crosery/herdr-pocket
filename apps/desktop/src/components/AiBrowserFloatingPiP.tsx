@@ -16,6 +16,7 @@ import type { BrowserSpaceOwnership, PortalInputAction, PortalItem } from "@herd
 import {
   formatComputerUseModeLabel,
   getNativeBrowserSurfaceCount,
+  isPortraitComputerUseFrame,
   selectFloatingAiBrowserItems,
   subscribeNativeBrowserSurface,
 } from "../lib/aiBrowserPip";
@@ -527,7 +528,9 @@ export function AiBrowserFloatingPiP() {
     if (!activeItem || busyAction) return;
     const cu = activeItem.computerUse;
     if (cu) {
+      if (cu.ownership === "stoppedByPerson") return;
       const isAgentOwned = cu.ownership === "agentWorking" || cu.ownership === "agentHandoff";
+      if (!isAgentOwned && cu.ownership !== "user") return;
       const op = isAgentOwned ? "takeover" : "resume";
       emitPipAction(op, activeItem);
       setBusyAction(true);
@@ -799,11 +802,9 @@ export function AiBrowserFloatingPiP() {
   const displayTitle = cu?.targetApp ? `${cu.targetApp}` : formatPortalDisplayTitle(activeItem);
   const hostLabel = formatHostLabel(activeItem.url);
   const liveFrame = framesById[activeItem.id];
-  const frameW = liveFrame?.width ?? activeItem.width ?? 0;
-  const frameH = liveFrame?.height ?? activeItem.height ?? 0;
-  const isPortraitCu = Boolean(
-    cu && (cu.platform === "android" || (frameH > 0 && frameW > 0 && frameH > frameW)),
-  );
+  const frameW = (liveFrame?.width && liveFrame.width > 0 ? liveFrame.width : activeItem.width) ?? 0;
+  const frameH = (liveFrame?.height && liveFrame.height > 0 ? liveFrame.height : activeItem.height) ?? 0;
+  const isPortraitCu = Boolean(cu && isPortraitComputerUseFrame(cu.platform, frameW, frameH));
   isPortraitCuRef.current = isPortraitCu;
 
   const showPipGhostCursor = isAiCursorOverlayVisible({
@@ -850,7 +851,7 @@ export function AiBrowserFloatingPiP() {
     inlineStyle.right = "auto";
   }
 
-  const cuModeLabel = cu ? formatComputerUseModeLabel(cu.platform, cu.mode) : "";
+  const cuModeLabel = cu ? formatComputerUseModeLabel(cu.platform, cu.mode, cu.displayId) : "";
   const stagePlaceholder = (
     <div className="aib-pip-placeholder">
       {cu ? (
@@ -1030,25 +1031,38 @@ export function AiBrowserFloatingPiP() {
                 <span>{cu ? "展开" : "展开标签"}</span>
               </button>
               <div className="aib-pip-actions">
-                <button
-                  type="button"
-                  className="aib-pip-btn"
-                  disabled={busyAction}
-                  onClick={handleToggleOwnership}
-                >
-                  {isWorking || isHandoff ? <Hand size={12} /> : <Play size={12} />}
-                  <span>{isWorking || isHandoff ? "接管" : "交还 AI"}</span>
-                </button>
-                {cu ? (
+                {cu && isStopped ? (
+                  <span
+                    className="aib-pip-stopped-note"
+                    data-testid="aib-pip-stopped-note"
+                    title="会话已由人工急停锁定，不可交还 AI，请重新发起会话"
+                  >
+                    <OctagonX size={11} />
+                    <span>已急停 · 不可交还 AI</span>
+                  </span>
+                ) : (
                   <button
                     type="button"
-                    className="aib-pip-btn is-danger"
-                    disabled={busyAction || isStopped}
-                    onClick={handleStopComputerUse}
+                    className="aib-pip-btn"
+                    disabled={busyAction}
+                    onClick={handleToggleOwnership}
                   >
-                    <OctagonX size={12} />
-                    <span>停止</span>
+                    {isWorking || isHandoff ? <Hand size={12} /> : <Play size={12} />}
+                    <span>{isWorking || isHandoff ? "接管" : "交还 AI"}</span>
                   </button>
+                )}
+                {cu ? (
+                  !isStopped ? (
+                    <button
+                      type="button"
+                      className="aib-pip-btn is-danger"
+                      disabled={busyAction}
+                      onClick={handleStopComputerUse}
+                    >
+                      <OctagonX size={12} />
+                      <span>停止</span>
+                    </button>
+                  ) : null
                 ) : (
                   <>
                     <button

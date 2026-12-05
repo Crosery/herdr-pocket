@@ -44,8 +44,10 @@ import { copyToClipboard, detectPlatform, isTauri, openExternalUrl, readFromClip
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { native } from "../lib/native";
 import {
+  canSendPortalInputForItem,
   capturePortalFrameOnce,
   closePortalSurface,
+  filterHostPortalModalItems,
   formatPortalDisplayTitle,
   isLoopbackPortalUrl,
   openPortalSurface,
@@ -288,6 +290,7 @@ export function PortalViewerModal({
   const needsMacScreenPerm = Boolean(
     isMacDesktop &&
       !isRemoteHost &&
+      item?.computerUse?.platform !== "android" &&
       (permNoteMatch.test(item?.streamError ?? "") ||
         ((!item || (item.kind === "window" && !frame)) && caps?.notes?.some((n) => permNoteMatch.test(n)))),
   );
@@ -318,6 +321,8 @@ export function PortalViewerModal({
   const [cursorTick, setCursorTick] = useState<number>(() => Date.now());
 
   const cu = item?.computerUse;
+  const cuInteractive = !cu || cu.ownership === "user";
+  const effectiveControlMode: RemoteControlMode = cuInteractive ? controlMode : "view";
   const cuCursorOwnership: BrowserSpaceOwnership | undefined = cu
     ? cu.ownership === "stoppedByPerson"
       ? "user"
@@ -338,10 +343,16 @@ export function PortalViewerModal({
   const handleCuAction = useCallback(
     async (action: "takeover" | "resume" | "stop") => {
       if (!item || !cu || cuBusy) return;
+      if (action === "resume" && cu.ownership !== "user") return;
+      if (action === "takeover" && cu.ownership !== "agentWorking" && cu.ownership !== "agentHandoff") return;
+      if (action === "stop" && cu.ownership === "stoppedByPerson") return;
       setCuBusy(true);
       try {
         if (action === "takeover") {
           await rpcCall(item.hostId, "cu.takeover", { sessionId: cu.sessionId, actor: "user" });
+          if (controlMode === "view" && (isRemoteHost || cu.platform === "android" || cu.mode === "agent-desktop")) {
+            setControlMode(typeof window !== "undefined" && window.innerWidth < 720 ? "trackpad" : "pointer");
+          }
         } else if (action === "resume") {
           await rpcCall(item.hostId, "cu.resume", { sessionId: cu.sessionId, actor: "user" });
         } else {
@@ -354,7 +365,7 @@ export function PortalViewerModal({
         setCuBusy(false);
       }
     },
-    [cu, cuBusy, item, toast],
+    [controlMode, cu, cuBusy, isRemoteHost, item, toast],
   );
 
   const showCuGhostCursor = Boolean(
@@ -413,22 +424,22 @@ export function PortalViewerModal({
 
   useEffect(() => {
     if (!open || !item) return;
-    if (!isRemoteHost && item.kind === "window") {
+    if (!isRemoteHost && item.kind === "window" && item.computerUse?.platform !== "android" && item.computerUse?.mode !== "agent-desktop") {
       // Viewing a local OS window inside Pocket on the same computer: default to read-only so pointer moves never warp our own mouse cursor.
       setControlMode("view");
     } else {
       setControlMode(typeof window !== "undefined" && window.innerWidth < 720 ? "trackpad" : "pointer");
     }
-  }, [isRemoteHost, item?.id, item?.kind, open]);
+  }, [isRemoteHost, item?.computerUse?.mode, item?.computerUse?.platform, item?.id, item?.kind, open]);
 
   useEffect(() => {
     if (!open || !hostId) return;
     ensureDirectLinkNow(hostId);
     setLoadingWin(true);
-    void refreshHostPortals(hostId, agent?.key, true)
+    void refreshHostPortals(hostId, undefined, true)
       .catch(() => {})
       .finally(() => setLoadingWin(false));
-  }, [agent?.key, hostId, open]);
+  }, [hostId, open]);
 
   const itemHostId = item?.hostId;
   const itemId = item?.id;
@@ -451,14 +462,14 @@ export function PortalViewerModal({
     const retryAfterGrant = async () => {
       const p = await native.getPermissions();
       if (p?.screenRecording !== "granted" && p?.accessibility !== "granted") return;
-      void refreshHostPortals(hostId, agent?.key, true).catch(() => {});
+      void refreshHostPortals(hostId, undefined, true).catch(() => {});
       if (itemHostId && itemId) {
         void capturePortalFrameOnce(itemHostId, itemId, streamCfgRef.current).catch(() => {});
       }
     };
     const off = native.onPermissionsChanged((p) => {
       if (p.screenRecording !== "granted" && p.accessibility !== "granted") return;
-      void refreshHostPortals(hostId, agent?.key, true).catch(() => {});
+      void refreshHostPortals(hostId, undefined, true).catch(() => {});
       if (itemHostId && itemId) {
         void capturePortalFrameOnce(itemHostId, itemId, streamCfgRef.current).catch(() => {});
       }
@@ -471,14 +482,11 @@ export function PortalViewerModal({
       off();
       window.removeEventListener("focus", onFocus);
     };
-  }, [agent?.key, hostId, itemHostId, itemId, needsMacAccessPerm, needsMacScreenPerm, open]);
+  }, [hostId, itemHostId, itemId, needsMacAccessPerm, needsMacScreenPerm, open]);
 
   const hostSessionItems = useMemo(
-    () =>
-      Object.values(itemsById)
-        .filter((i) => i.hostId === hostId && (!agent?.key || i.agentKey === agent.key))
-        .sort((a, b) => b.updatedAt - a.updatedAt),
-    [agent?.key, hostId, itemsById],
+    () => filterHostPortalModalItems(itemsById, hostId, agent?.key, activePortalId),
+    [activePortalId, agent?.key, hostId, itemsById],
   );
 
   const handleLaunchBrowser = async (urlToOpen = browserUrlInput.trim()) => {
@@ -537,7 +545,7 @@ export function PortalViewerModal({
   };
 
   const handleSendInput = (input: PortalInputAction): Promise<unknown> | void => {
-    if (!item || !item.canInteract) return;
+    if (!item || !canSendPortalInputForItem(item, input)) return;
     return sendPortalInput(item.hostId, item.id, input).catch((e: Error) => {
       if (input.type !== "pointer" || (input.action !== "move" && input.action !== "drag")) {
         toast(e.message || "远控输入失败", true);
@@ -569,7 +577,7 @@ export function PortalViewerModal({
   };
 
   const sendShortcutKey = (key: string, fixedMods: string[] = []) => {
-    if (!item || !item.canInteract) return;
+    if (!item || !canSendPortalInputForItem(item, { type: "key" })) return;
     const mods = Array.from(new Set([...fixedMods, ...latchedMods]));
     handleSendInput({
       type: "key",
@@ -581,7 +589,7 @@ export function PortalViewerModal({
   };
 
   const handlePushClipboard = async () => {
-    if (!item || clipBusy) return;
+    if (!item || clipBusy || !canSendPortalInputForItem(item, { type: "clipboard" })) return;
     setClipBusy(true);
     try {
       const localText = (await readFromClipboard()) ?? keyBuffer;
@@ -599,7 +607,7 @@ export function PortalViewerModal({
   };
 
   const handlePullClipboard = async () => {
-    if (!item || clipBusy) return;
+    if (!item || clipBusy || !canSendPortalInputForItem(item, { type: "clipboard" })) return;
     setClipBusy(true);
     try {
       const remoteText = await syncPortalClipboard(item.hostId, item.id, "get");
@@ -834,7 +842,7 @@ export function PortalViewerModal({
                   disabled={loadingWin}
                   onClick={() => {
                     setLoadingWin(true);
-                    void refreshHostPortals(hostId, agent?.key, true).finally(() => setLoadingWin(false));
+                    void refreshHostPortals(hostId, undefined, true).finally(() => setLoadingWin(false));
                   }}
                 >
                   <RefreshCw size={12} className={loadingWin ? "pk-spin" : undefined} />
@@ -912,32 +920,34 @@ export function PortalViewerModal({
                   <PocketIconButton
                     size="sm"
                     tooltip="后退"
-                    disabled={!frame?.canGoBack}
-                    onClick={() => void sendPortalInput(item.hostId, item.id, { type: "navigate", action: "back" })}
+                    disabled={!frame?.canGoBack || !cuInteractive}
+                    onClick={() => void handleSendInput({ type: "navigate", action: "back" })}
                   >
                     <ArrowLeft size={14} />
                   </PocketIconButton>
                   <PocketIconButton
                     size="sm"
                     tooltip="前进"
-                    disabled={!frame?.canGoForward}
-                    onClick={() => void sendPortalInput(item.hostId, item.id, { type: "navigate", action: "forward" })}
+                    disabled={!frame?.canGoForward || !cuInteractive}
+                    onClick={() => void handleSendInput({ type: "navigate", action: "forward" })}
                   >
                     <ArrowRight size={14} />
                   </PocketIconButton>
                   <PocketIconButton
                     size="sm"
                     tooltip="刷新网页"
-                    onClick={() => void sendPortalInput(item.hostId, item.id, { type: "navigate", action: "reload" })}
+                    disabled={!cuInteractive}
+                    onClick={() => void handleSendInput({ type: "navigate", action: "reload" })}
                   >
                     <RotateCw size={14} />
                   </PocketIconButton>
                   <PocketInput
                     value={navUrlInput}
                     onChange={(e) => setNavUrlInput(e.target.value)}
+                    disabled={!cuInteractive}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") {
-                        void sendPortalInput(item.hostId, item.id, { type: "navigate", action: "goto", url: navUrlInput });
+                        void handleSendInput({ type: "navigate", action: "goto", url: navUrlInput });
                       }
                     }}
                     className="portal-url-input mono"
@@ -1071,7 +1081,7 @@ export function PortalViewerModal({
                           ? "AI 操作中"
                           : "已接管"}
                   </span>
-                  <span className="portal-cu-pill">{formatComputerUseModeLabel(cu.platform, cu.mode)}</span>
+                  <span className="portal-cu-pill">{formatComputerUseModeLabel(cu.platform, cu.mode, cu.displayId)}</span>
                   {cu.targetApp ? <span className="portal-cu-pill mono">{cu.targetApp}</span> : null}
                   {cu.consentPending ? (
                     <span
@@ -1094,7 +1104,7 @@ export function PortalViewerModal({
                       <Hand size={12} />
                       <span>接管</span>
                     </PocketButton>
-                  ) : (
+                  ) : cu.ownership === "user" ? (
                     <PocketButton
                       size="sm"
                       variant="soft"
@@ -1104,16 +1114,23 @@ export function PortalViewerModal({
                       <Play size={12} />
                       <span>交还 AI</span>
                     </PocketButton>
+                  ) : (
+                    <span className="portal-cu-pill is-stopped" data-testid="portal-modal-cu-stopped-note">
+                      <OctagonX size={11} />
+                      <span>会话已人工急停，需重新发起</span>
+                    </span>
                   )}
-                  <PocketButton
-                    size="sm"
-                    variant="danger"
-                    disabled={cuBusy || cu.ownership === "stoppedByPerson"}
-                    onClick={() => void handleCuAction("stop")}
-                  >
-                    <OctagonX size={12} />
-                    <span>停止</span>
-                  </PocketButton>
+                  {cu.ownership !== "stoppedByPerson" ? (
+                    <PocketButton
+                      size="sm"
+                      variant="danger"
+                      disabled={cuBusy}
+                      onClick={() => void handleCuAction("stop")}
+                    >
+                      <OctagonX size={12} />
+                      <span>停止</span>
+                    </PocketButton>
+                  ) : null}
                   <button
                     type="button"
                     className="portal-cu-attribution"
@@ -1214,7 +1231,7 @@ export function PortalViewerModal({
                     <PocketButton
                       size="sm"
                       variant="soft"
-                      disabled={clipBusy}
+                      disabled={clipBusy || !cuInteractive}
                       onClick={() => void handlePushClipboard()}
                     >
                       <ClipboardPaste size={12} />
@@ -1223,7 +1240,7 @@ export function PortalViewerModal({
                     <PocketButton
                       size="sm"
                       variant="soft"
-                      disabled={clipBusy}
+                      disabled={clipBusy || !cuInteractive}
                       onClick={() => void handlePullClipboard()}
                     >
                       <Clipboard size={12} />
@@ -1283,14 +1300,20 @@ export function PortalViewerModal({
                   <PocketInput
                     value={keyBuffer}
                     onChange={(e) => setKeyBuffer(e.target.value)}
-                    placeholder="发送中文或长文本输入到远端焦点窗口（Enter 发送）…"
+                    disabled={!cuInteractive}
+                    placeholder={
+                      cuInteractive
+                        ? "发送中文或长文本输入到远端焦点窗口（Enter 发送）…"
+                        : "请先点击「接管」后再向远端发送键盘或文本输入"
+                    }
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && keyBuffer) {
                         e.preventDefault();
+                        if (!canSendPortalInputForItem(item, { type: "text" })) return;
                         const text = keyBuffer;
                         setKeyBuffer("");
-                        void sendPortalInput(item.hostId, item.id, { type: "text", text }).then(() =>
-                          sendPortalInput(item.hostId, item.id, { type: "key", key: "Enter" }),
+                        void Promise.resolve(handleSendInput({ type: "text", text })).then(() =>
+                          handleSendInput({ type: "key", key: "Enter" }),
                         );
                       }
                     }}
@@ -1298,11 +1321,12 @@ export function PortalViewerModal({
                   <PocketButton
                     size="sm"
                     variant="soft"
-                    disabled={!keyBuffer}
+                    disabled={!keyBuffer || !cuInteractive}
                     onClick={() => {
+                      if (!canSendPortalInputForItem(item, { type: "text" })) return;
                       const text = keyBuffer;
                       setKeyBuffer("");
-                      void sendPortalInput(item.hostId, item.id, { type: "text", text });
+                      void handleSendInput({ type: "text", text });
                     }}
                   >
                     发送文本
@@ -1314,7 +1338,7 @@ export function PortalViewerModal({
             <PortalRemoteStage
               item={item}
               frame={frame}
-              controlMode={controlMode}
+              controlMode={effectiveControlMode}
               showRemoteCursor={showRemoteCursor && !showCuGhostCursor}
               hasExternalGhostPointer={showCuGhostCursor}
               agentCursorActive={showCuGhostCursor}

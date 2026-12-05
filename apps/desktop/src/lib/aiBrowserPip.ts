@@ -33,9 +33,27 @@ export interface FloatingAiBrowserTabLike {
 
 export const COMPUTER_USE_UPSTREAM_REPO = "https://github.com/Daily-AC/opencu";
 
+function parseNumericDisplayId(displayId?: string | number): number | null {
+  if (typeof displayId === "number") return Number.isFinite(displayId) ? displayId : null;
+  if (typeof displayId !== "string") return null;
+  const trimmed = displayId.trim().replace(/^display:/i, "");
+  if (!/^\d+$/.test(trimmed)) return null;
+  return Number.parseInt(trimmed, 10);
+}
+
 /** Human-readable Chinese platform/mode label for OpenCU Computer Use surfaces. */
-export function formatComputerUseModeLabel(platform?: string, mode?: string): string {
-  if (platform === "android") return "Android 虚拟屏";
+export function formatComputerUseModeLabel(
+  platform?: string,
+  mode?: string,
+  displayId?: string | number,
+): string {
+  if (platform === "android") {
+    const parsedDisplay = parseNumericDisplayId(displayId);
+    if (parsedDisplay !== null) {
+      return parsedDisplay > 0 ? "Android 虚拟屏" : "Android 主屏";
+    }
+    return mode === "agent-desktop" ? "Android 虚拟屏" : "Android 主屏";
+  }
   if (platform === "macos") {
     if (mode === "agent-desktop") return "macOS 虚拟桌面";
     if (mode === "foreground") return "macOS 前台";
@@ -43,13 +61,31 @@ export function formatComputerUseModeLabel(platform?: string, mode?: string): st
   }
   if (platform === "windows") {
     if (mode === "agent-desktop") return "Windows 虚拟桌面";
-    if (mode === "foreground") return "Windows 前台";
-    return "Windows 后台";
+    if (mode === "background") return "Windows 后台";
+    return "Windows 前台";
   }
   if (platform === "linux") {
-    return mode === "agent-desktop" ? "Linux 虚拟桌面" : "Linux X11";
+    return "Linux X11";
   }
   return "桌面操作";
+}
+
+/**
+ * Determines whether a Computer Use PiP should use portrait dimensions (`224×400`).
+ * Respects live frame/item aspect ratio whenever dimensions are known (so landscape Android
+ * frames use landscape PiP), falling back to portrait for Android only before dimensions arrive.
+ */
+export function isPortraitComputerUseFrame(
+  platform?: string,
+  frameWidth?: number,
+  frameHeight?: number,
+): boolean {
+  const w = typeof frameWidth === "number" && Number.isFinite(frameWidth) ? frameWidth : 0;
+  const h = typeof frameHeight === "number" && Number.isFinite(frameHeight) ? frameHeight : 0;
+  if (w > 0 && h > 0) {
+    return h > w;
+  }
+  return platform === "android";
 }
 
 export interface SelectFloatingAiBrowserInput<

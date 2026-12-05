@@ -53,7 +53,7 @@ export const MOBILE_BUILTIN_COMPUTER_USE_PACK: PluginPackV1 = {
   version: "1.0.0",
   author: { name: "Herdr Pocket" },
   upstream: OPENCU_UPSTREAM_ATTRIBUTION,
-  license: "MIT",
+  license: "AGPL-3.0-only",
   category: "capability",
   icon: "monitor",
   description: "Cross-platform desktop & Android automation powered by Daily-AC/opencu (MIT).",

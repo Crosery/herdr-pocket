@@ -21,6 +21,7 @@ import type { Agent, BrowserSpaceOwnership, PortalInputAction, PortalItem } from
 import { COMPUTER_USE_UPSTREAM_REPO, formatComputerUseModeLabel } from "../lib/aiBrowserPip";
 import { openExternalUrl } from "../lib/bridge";
 import {
+  canSendPortalInputForItem,
   capturePortalFrameOnce,
   closePortalSurface,
   formatPortalDisplayTitle,
@@ -130,13 +131,16 @@ export function PortalTabPane({
   }, [active?.canInteract, active?.hostId, active?.id]);
 
   const handleSendInput = (input: PortalInputAction) => {
-    if (!active?.canInteract) return;
+    if (!active || !canSendPortalInputForItem(active, input)) return;
     return sendPortalInput(active.hostId, active.id, input).catch(() => {});
   };
 
   const handleCuAction = useCallback(
     async (action: "takeover" | "resume" | "stop") => {
       if (!active || !cu || cuBusy) return;
+      if (action === "resume" && cu.ownership !== "user") return;
+      if (action === "takeover" && cu.ownership !== "agentWorking" && cu.ownership !== "agentHandoff") return;
+      if (action === "stop" && cu.ownership === "stoppedByPerson") return;
       setCuBusy(true);
       try {
         if (action === "takeover") {
@@ -193,7 +197,8 @@ export function PortalTabPane({
     );
   }
 
-  const cuModeLabel = cu ? formatComputerUseModeLabel(cu.platform, cu.mode) : "";
+  const cuModeLabel = cu ? formatComputerUseModeLabel(cu.platform, cu.mode, cu.displayId) : "";
+  const cuInteractive = !cu || cu.ownership === "user";
   const cuStatusLabel = cu
     ? cu.ownership === "stoppedByPerson"
       ? "已紧急停止"
@@ -283,21 +288,28 @@ export function PortalTabPane({
                 <Hand size={12} />
                 <span>接管</span>
               </PocketButton>
-            ) : (
+            ) : cu.ownership === "user" ? (
               <PocketButton size="sm" variant="soft" disabled={cuBusy} onClick={() => void handleCuAction("resume")}>
                 <Play size={12} />
                 <span>交还 AI</span>
               </PocketButton>
+            ) : (
+              <span className="portal-cu-pill is-stopped" data-testid="portal-tab-cu-stopped-note">
+                <OctagonX size={11} />
+                <span>会话已人工急停，需重新发起</span>
+              </span>
             )}
-            <PocketButton
-              size="sm"
-              variant="danger"
-              disabled={cuBusy || cu.ownership === "stoppedByPerson"}
-              onClick={() => void handleCuAction("stop")}
-            >
-              <OctagonX size={12} />
-              <span>停止</span>
-            </PocketButton>
+            {cu.ownership !== "stoppedByPerson" ? (
+              <PocketButton
+                size="sm"
+                variant="danger"
+                disabled={cuBusy}
+                onClick={() => void handleCuAction("stop")}
+              >
+                <OctagonX size={12} />
+                <span>停止</span>
+              </PocketButton>
+            ) : null}
             <button
               type="button"
               className="portal-cu-attribution"
@@ -316,7 +328,7 @@ export function PortalTabPane({
           <PortalRemoteStage
             item={active}
             frame={frame}
-            controlMode={controlMode}
+            controlMode={cuInteractive ? controlMode : "view"}
             showRemoteCursor={!showCuGhostCursor}
             hasExternalGhostPointer={showCuGhostCursor}
             agentCursorActive={showCuGhostCursor}

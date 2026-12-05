@@ -56,16 +56,35 @@ function portalItemIcon(
   return "file-document-outline";
 }
 
-function cuPlatformModeLabel(cu: Pick<PortalComputerUseState, "platform" | "mode">): string {
+function parseMobileNumericDisplayId(displayId?: string | number): number | null {
+  if (typeof displayId === "number") return Number.isFinite(displayId) ? displayId : null;
+  if (typeof displayId !== "string") return null;
+  const trimmed = displayId.trim().replace(/^display:/i, "");
+  if (!/^\d+$/.test(trimmed)) return null;
+  return Number.parseInt(trimmed, 10);
+}
+
+export function cuPlatformModeLabel(
+  cu: Pick<PortalComputerUseState, "platform" | "mode" | "displayId">,
+): string {
   switch (cu.platform) {
     case "macos":
-      return cu.mode === "agent-desktop" ? "macOS 虚拟桌面" : "macOS 后台";
+      if (cu.mode === "agent-desktop") return "macOS 虚拟桌面";
+      if (cu.mode === "foreground") return "macOS 前台";
+      return "macOS 后台";
     case "windows":
-      return cu.mode === "background" ? "Windows 后台" : "Windows 虚拟桌面";
+      if (cu.mode === "agent-desktop") return "Windows 虚拟桌面";
+      if (cu.mode === "background") return "Windows 后台";
+      return "Windows 前台";
     case "linux":
       return "Linux X11";
-    case "android":
-      return "Android 虚拟屏";
+    case "android": {
+      const parsedDisplay = parseMobileNumericDisplayId(cu.displayId);
+      if (parsedDisplay !== null) {
+        return parsedDisplay > 0 ? "Android 虚拟屏" : "Android 主屏";
+      }
+      return cu.mode === "agent-desktop" ? "Android 虚拟屏" : "Android 主屏";
+    }
     default:
       return "桌面操控";
   }
@@ -104,7 +123,7 @@ function cuOwnershipTone(
 
 type MobileCursorOpKind = "click" | "dblclick" | "type" | "scroll" | "drag" | "hover" | "move";
 
-function classifyMobileCursorOp(rawOp?: string): MobileCursorOpKind {
+export function classifyMobileCursorOp(rawOp?: string): MobileCursorOpKind {
   const op = (rawOp ?? "").trim().toLowerCase();
   if (!op) return "move";
   if (op === "dblclick" || op === "double_click" || op === "doubleclick") return "dblclick";
@@ -114,14 +133,29 @@ function classifyMobileCursorOp(rawOp?: string): MobileCursorOpKind {
     op === "tap" ||
     op === "select" ||
     op === "upload" ||
+    op === "perform_secondary_action" ||
     op === "right_click" ||
     op === "secondary"
   ) {
     return "click";
   }
-  if (op === "fill" || op === "type" || op === "inserttext" || op === "press" || op === "focus") return "type";
+  if (
+    op === "fill" ||
+    op === "type" ||
+    op === "type_text" ||
+    op === "input_text" ||
+    op === "paste" ||
+    op === "inserttext" ||
+    op === "press" ||
+    op === "press_key" ||
+    op === "key" ||
+    op === "set_value" ||
+    op === "focus"
+  ) {
+    return "type";
+  }
   if (op === "scroll" || op === "wheel") return "scroll";
-  if (op === "drag" || op === "drag_and_drop" || op === "draganddrop") return "drag";
+  if (op === "drag" || op === "drag_and_drop" || op === "draganddrop" || op === "swipe") return "drag";
   if (op === "hover") return "hover";
   return "move";
 }
@@ -133,7 +167,7 @@ function sanitizeCursorLabel(rawLabel?: string): string {
   return cleaned.length > 18 ? `${cleaned.slice(0, 17)}…` : cleaned;
 }
 
-function isFreshAiCursor(
+export function isFreshAiCursor(
   cursor: BrowserCursorOverlay | undefined,
   ownership: string | undefined,
   nowMs: number,
@@ -144,40 +178,108 @@ function isFreshAiCursor(
   return nowMs - cursor.at <= AI_CURSOR_STALE_MS;
 }
 
-function cursorSignature(c?: BrowserCursorOverlay): string {
-  if (!c) return "";
-  return `${c.at}:${c.x}:${c.y}:${c.op ?? ""}`;
+const MOBILE_CURSOR_CLOCK_SKEW_CLAMP_MS = 500;
+
+export interface MobileCursorClockEntry {
+  sig: string;
+  normalizedAt: number;
 }
 
-function normalizeCursorClock(
-  prevCursor: BrowserCursorOverlay | undefined,
-  nextCursor: BrowserCursorOverlay | undefined,
-  nowMs: number,
+function rawMobileCursorSignature(c: BrowserCursorOverlay): string {
+  return `${c.at}|${c.x}|${c.y}|${c.op ?? ""}|${c.label ?? ""}|${c.fromX ?? ""}|${c.fromY ?? ""}`;
+}
+
+/**
+ * Normalizes a remote host's cursor timestamp against the local mobile viewer clock using
+ * a raw host cursor cache (`lastRawCursorByKey`). Identical raw host cursor signatures reuse
+ * their cached local timestamp so cross-host clock skew (>500ms) never keeps an idle cursor
+ * alive forever.
+ */
+export function normalizeMobilePortalCursorClock(
+  cursor: BrowserCursorOverlay | undefined,
+  cacheKey: string,
+  lastRawCursorByKey: Map<string, MobileCursorClockEntry>,
+  nowMs = Date.now(),
 ): BrowserCursorOverlay | undefined {
-  if (!nextCursor) return undefined;
-  const changed = cursorSignature(prevCursor) !== cursorSignature(nextCursor);
-  if (changed && Math.abs(nowMs - nextCursor.at) > 500) {
-    return { ...nextCursor, at: nowMs };
+  if (!cursor) {
+    lastRawCursorByKey.delete(cacheKey);
+    return undefined;
   }
-  return nextCursor;
+  const sig = rawMobileCursorSignature(cursor);
+  const cached = lastRawCursorByKey.get(cacheKey);
+  if (cached && cached.sig === sig) {
+    return cursor.at === cached.normalizedAt ? cursor : { ...cursor, at: cached.normalizedAt };
+  }
+  const skew = Math.abs(nowMs - cursor.at);
+  const normalizedAt =
+    !Number.isFinite(cursor.at) || skew > MOBILE_CURSOR_CLOCK_SKEW_CLAMP_MS ? nowMs : cursor.at;
+  lastRawCursorByKey.set(cacheKey, { sig, normalizedAt });
+  return normalizedAt === cursor.at ? cursor : { ...cursor, at: normalizedAt };
 }
 
-function normalizeIncomingPortalItemCursor(prev: PortalItem | null | undefined, next: PortalItem): PortalItem {
-  const now = Date.now();
-  let out = next;
-  if (next.computerUse?.cursor) {
-    const norm = normalizeCursorClock(prev?.computerUse?.cursor, next.computerUse.cursor, now);
-    if (norm && norm !== next.computerUse.cursor) {
-      out = { ...out, computerUse: { ...next.computerUse, cursor: norm } };
-    }
+export function normalizeIncomingPortalItemCursor(
+  next: PortalItem,
+  lastRawCursorByKey: Map<string, MobileCursorClockEntry>,
+  nowMs = Date.now(),
+): PortalItem {
+  const nextCuCursor = next.computerUse
+    ? normalizeMobilePortalCursorClock(next.computerUse.cursor, `${next.id}:cu`, lastRawCursorByKey, nowMs)
+    : undefined;
+  if (!next.computerUse) {
+    lastRawCursorByKey.delete(`${next.id}:cu`);
   }
-  if (next.aiBrowserCursor) {
-    const norm = normalizeCursorClock(prev?.aiBrowserCursor, next.aiBrowserCursor, now);
-    if (norm && norm !== next.aiBrowserCursor) {
-      out = { ...out, aiBrowserCursor: norm };
-    }
+  const nextAibCursor = normalizeMobilePortalCursorClock(
+    next.aiBrowserCursor,
+    `${next.id}:aib`,
+    lastRawCursorByKey,
+    nowMs,
+  );
+  const cuChanged = Boolean(next.computerUse && nextCuCursor !== next.computerUse.cursor);
+  const aibChanged = nextAibCursor !== next.aiBrowserCursor;
+  if (!cuChanged && !aibChanged) return next;
+  return {
+    ...next,
+    ...(cuChanged && next.computerUse
+      ? { computerUse: { ...next.computerUse, cursor: nextCuCursor } }
+      : {}),
+    ...(aibChanged ? { aiBrowserCursor: nextAibCursor } : {}),
+  };
+}
+
+const MOBILE_NON_INTERACTIVE_INPUT_TYPES = new Set<PortalInputAction["type"]>([
+  "ack",
+  "config",
+  "promptPermission",
+]);
+
+/**
+ * Returns true if mobile may send `portal.input` for `item`.
+ * Stream control (`ack`/`config`/`promptPermission`) remains permitted while user input on
+ * OpenCU `computerUse` portals strictly requires `ownership === "user"`.
+ */
+export function canSendMobilePortalInput(
+  item: Pick<PortalItem, "canInteract" | "computerUse"> | null | undefined,
+  input?: Pick<PortalInputAction, "type">,
+): boolean {
+  if (!item || !item.canInteract) return false;
+  if (input && MOBILE_NON_INTERACTIVE_INPUT_TYPES.has(input.type)) return true;
+  if (item.computerUse) {
+    return item.computerUse.ownership === "user";
   }
-  return out;
+  return true;
+}
+
+/**
+ * Returns true if `item` should surface under `agentKey` on mobile: strictly scoped by
+ * `agentKey` for regular portals while also including unowned CLI Computer Use sessions.
+ */
+export function isPortalVisibleForMobileAgent(
+  item: Pick<PortalItem, "agentKey" | "computerUse">,
+  agentKey?: string,
+): boolean {
+  if (!agentKey) return true;
+  if (item.agentKey === agentKey) return true;
+  return Boolean(item.computerUse && !item.agentKey);
 }
 
 function MobileAiCursorOverlay({
@@ -582,6 +684,7 @@ export function useAgentPortals(hostId: string, agentKey: string, hostVersion?: 
   const [items, setItems] = useState<PortalItem[]>([]);
   const verKey = hostVersionKey(hostId, hostVersion);
   const [unsupported, setUnsupported] = useState(() => unsupportedPortalHosts.get(hostId) === verKey);
+  const lastRawCursorByKeyRef = useRef<Map<string, MobileCursorClockEntry>>(new Map());
 
   const refresh = useCallback(() => {
     if (unsupportedPortalHosts.get(hostId) === verKey) {
@@ -589,11 +692,12 @@ export function useAgentPortals(hostId: string, agentKey: string, hostVersion?: 
       setItems([]);
       return;
     }
-    void call(hostId, "portal.list", { agent: agentKey })
+    void call(hostId, "portal.list", {})
       .then((res) => {
         unsupportedPortalHosts.delete(hostId);
         setUnsupported(false);
-        setItems(res.items ?? []);
+        const visible = (res.items ?? []).filter((it) => isPortalVisibleForMobileAgent(it, agentKey));
+        setItems(visible.map((it) => normalizeIncomingPortalItemCursor(it, lastRawCursorByKeyRef.current)));
       })
       .catch((e: { code?: string; message?: string }) => {
         if (e?.code === "unsupported" || /unknown method\s+portal\./i.test(String(e?.message ?? ""))) {
@@ -605,19 +709,28 @@ export function useAgentPortals(hostId: string, agentKey: string, hostVersion?: 
   }, [agentKey, hostId, verKey]);
 
   useEffect(() => {
+    lastRawCursorByKeyRef.current.clear();
     refresh();
     if (unsupportedPortalHosts.get(hostId) === verKey) return;
-    const unsub = subscribe(hostId, "portal", { agent: agentKey }, (raw) => {
+    const unsub = subscribe(hostId, "portal", {}, (raw) => {
       const ev = raw as Partial<PortalStreamEvent>;
       if (ev?.kind !== "portal_event" || !ev.item) return;
       const item = ev.item;
-      if (agentKey && item.agentKey !== agentKey) return;
+      const isUnownedComputerUse = Boolean(item.computerUse && !item.agentKey);
+      if (!isUnownedComputerUse) {
+        if (agentKey && item.agentKey !== agentKey) return;
+      }
+      if (ev.action === "closed" || ev.action === "opened") {
+        lastRawCursorByKeyRef.current.delete(`${item.id}:cu`);
+        lastRawCursorByKeyRef.current.delete(`${item.id}:aib`);
+      }
       setItems((prev) => {
         if (ev.action === "closed") return prev.filter((x) => x.id !== item.id);
+        const normalized = normalizeIncomingPortalItemCursor(item, lastRawCursorByKeyRef.current);
         const idx = prev.findIndex((x) => x.id === item.id);
-        if (idx < 0) return [normalizeIncomingPortalItemCursor(null, item), ...prev];
+        if (idx < 0) return [normalized, ...prev];
         const next = [...prev];
-        next[idx] = normalizeIncomingPortalItemCursor(prev[idx], item);
+        next[idx] = normalized;
         return next;
       });
     });
@@ -807,11 +920,13 @@ export function MobilePortalModal({
   const [previewImg, setPreviewImg] = useState<string | null>(null);
   const [p2pUrl, setP2pUrl] = useState<string | null>(null);
   const previewLoadAbortRef = useRef<AbortController | null>(null);
+  const lastRawCursorByKeyRef = useRef<Map<string, MobileCursorClockEntry>>(new Map());
 
   useEffect(() => {
     if (!visible) {
       previewLoadAbortRef.current?.abort();
       previewLoadAbortRef.current = null;
+      lastRawCursorByKeyRef.current.clear();
     }
     return () => {
       previewLoadAbortRef.current?.abort();
@@ -835,7 +950,7 @@ export function MobilePortalModal({
   useEffect(() => {
     if (!visible) return;
     let alive = true;
-    void call(agent.deviceId, "portal.list", { agent: agent.key, includeWindows: true })
+    void call(agent.deviceId, "portal.list", { includeWindows: true })
       .then((res) => {
         if (!alive) return;
         setWindows(res.windows ?? []);
@@ -845,7 +960,7 @@ export function MobilePortalModal({
     return () => {
       alive = false;
     };
-  }, [agent.deviceId, agent.key, visible]);
+  }, [agent.deviceId, visible]);
 
   const baseActive = items.find((x) => x.id === selectedId) ?? items[0] ?? null;
   const active = baseActive && itemPatch && itemPatch.id === baseActive.id ? itemPatch : baseActive;
@@ -864,7 +979,7 @@ export function MobilePortalModal({
         { portalId: active.id, maxWidth: cfg.maxWidth, quality: cfg.quality, showCursor: true },
         12_000,
       );
-      if (res.item) setItemPatch(res.item);
+      if (res.item) setItemPatch(normalizeIncomingPortalItemCursor(res.item, lastRawCursorByKeyRef.current));
       if (res.frame) setFrame(res.frame);
     } catch (e) {
       setErr(friendlyError(e));
@@ -893,6 +1008,7 @@ export function MobilePortalModal({
     setHeartbeat(null);
     statSamplesRef.current = [];
     lastFrameSeqRef.current = -1;
+    lastRawCursorByKeyRef.current.clear();
     setMetrics({ fps: 0, kbps: 0 });
   }, [active?.id]);
 
@@ -938,7 +1054,7 @@ export function MobilePortalModal({
     )
       .then((res) => {
         if (!alive) return;
-        if (res.item) setItemPatch(res.item);
+        if (res.item) setItemPatch(normalizeIncomingPortalItemCursor(res.item, lastRawCursorByKeyRef.current));
         if (res.frame) setFrame(res.frame);
       })
       .catch(() => {});
@@ -950,7 +1066,11 @@ export function MobilePortalModal({
         const ev = raw as Partial<PortalStreamEvent>;
         if (!alive || !ev) return;
         if (ev.kind === "portal_event" && ev.item && ev.item.id === active.id) {
-          setItemPatch((prev) => normalizeIncomingPortalItemCursor(prev ?? active, ev.item!));
+          if (ev.action === "opened" || ev.action === "closed") {
+            lastRawCursorByKeyRef.current.delete(`${ev.item.id}:cu`);
+            lastRawCursorByKeyRef.current.delete(`${ev.item.id}:aib`);
+          }
+          setItemPatch(normalizeIncomingPortalItemCursor(ev.item, lastRawCursorByKeyRef.current));
         } else if (ev.kind === "portal_heartbeat" && ev.portalId === active.id) {
           setHeartbeat(ev as PortalHeartbeatPayload);
         } else if (ev.kind === "portal_frame" && ev.portalId === active.id && ev.data) {
@@ -1052,7 +1172,7 @@ export function MobilePortalModal({
 
   const sendInput = useCallback(
     async (input: PortalInputAction): Promise<{ clipboardText?: string } | null> => {
-      if (!active) return null;
+      if (!active || !canSendMobilePortalInput(active, input)) return null;
       try {
         const res = await call(agent.deviceId, "portal.input", { portalId: active.id, input }, 10_000);
         if (res.url) setUrlInput(res.url);
@@ -1103,6 +1223,7 @@ export function MobilePortalModal({
   const handleCuTakeover = useCallback(async () => {
     const cu = active?.computerUse;
     if (!active || !cu || cuActionBusy) return;
+    if (cu.ownership !== "agentWorking" && cu.ownership !== "agentHandoff") return;
     setCuActionBusy("takeover");
     setErr(null);
     try {
@@ -1129,7 +1250,7 @@ export function MobilePortalModal({
 
   const handleCuResume = useCallback(async () => {
     const cu = active?.computerUse;
-    if (!active || !cu || cuActionBusy) return;
+    if (!active || !cu || cuActionBusy || cu.ownership !== "user") return;
     setCuActionBusy("resume");
     setErr(null);
     try {
@@ -1153,7 +1274,7 @@ export function MobilePortalModal({
 
   const handleCuStop = useCallback(async () => {
     const cu = active?.computerUse;
-    if (!active || !cu || cuActionBusy) return;
+    if (!active || !cu || cuActionBusy || cu.ownership === "stoppedByPerson") return;
     setCuActionBusy("stop");
     setErr(null);
     try {
@@ -1185,6 +1306,7 @@ export function MobilePortalModal({
   };
 
   const sendQuickKey = (key: string, fixedMods: string[] = []) => {
+    if (!canSendMobilePortalInput(active, { type: "key" })) return;
     const mods = Array.from(new Set([...fixedMods, ...latchedMods]));
     void sendInput({
       type: "key",
@@ -1196,6 +1318,7 @@ export function MobilePortalModal({
   };
 
   const handleToggleDragLock = () => {
+    if (!canSendMobilePortalInput(active, { type: "pointer" })) return;
     const next = !dragLocked;
     setDragLocked(next);
     void sendInput({
@@ -1221,6 +1344,7 @@ export function MobilePortalModal({
   };
 
   const handlePushClipboard = async () => {
+    if (!canSendMobilePortalInput(active, { type: "clipboard" })) return;
     try {
       const local = (await Clipboard.getStringAsync()) || textInput;
       if (!local) {
@@ -1235,6 +1359,7 @@ export function MobilePortalModal({
   };
 
   const handlePullClipboard = async () => {
+    if (!canSendMobilePortalInput(active, { type: "clipboard" })) return;
     try {
       const res = await sendInput({ type: "clipboard", action: "get" });
       const txt = res?.clipboardText;
@@ -1250,9 +1375,12 @@ export function MobilePortalModal({
     }
   };
 
+  const cuInteractive = !active?.computerUse || active.computerUse.ownership === "user";
+  const effectiveControlMode: "trackpad" | "touch" | "view" = cuInteractive ? controlMode : "view";
+
   // Refs so PanResponder always accesses fresh coordinates & settings without recreating responder per move.
-  const controlModeRef = useRef(controlMode);
-  controlModeRef.current = controlMode;
+  const controlModeRef = useRef(effectiveControlMode);
+  controlModeRef.current = effectiveControlMode;
   const cursorRef = useRef(cursorNxNy);
   cursorRef.current = cursorNxNy;
   const boxSizeRef = useRef(boxSize);
@@ -1777,7 +1905,7 @@ export function MobilePortalModal({
                   const { width, height } = e.nativeEvent.layout;
                   setBoxSize({ width, height });
                 }}
-                {...(controlMode === "trackpad" ? trackpadResponder.panHandlers : {})}
+                {...(effectiveControlMode === "trackpad" ? trackpadResponder.panHandlers : {})}
                 style={{
                   width: "100%",
                   height: 320,
@@ -1792,9 +1920,9 @@ export function MobilePortalModal({
               >
                 {frame ? (
                   <Pressable
-                    disabled={controlMode !== "touch"}
+                    disabled={effectiveControlMode !== "touch"}
                     onPress={(e) => {
-                      if (controlMode !== "touch") return;
+                      if (effectiveControlMode !== "touch") return;
                       const pt = mapContainedTap({
                         locationX: e.nativeEvent.locationX,
                         locationY: e.nativeEvent.locationY,
@@ -1842,7 +1970,7 @@ export function MobilePortalModal({
                       panOffsetY={panOffsetY}
                       onActiveChange={setAiCursorActive}
                     />
-                    {controlMode === "trackpad" && (!aiCursorActive || stageTouching) ? (
+                    {effectiveControlMode === "trackpad" && (!aiCursorActive || stageTouching) ? (
                       <View
                         pointerEvents="none"
                         style={{
@@ -1891,7 +2019,7 @@ export function MobilePortalModal({
                 )}
               </View>
 
-              {controlMode !== "view" ? (
+              {effectiveControlMode !== "view" ? (
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.xs }}>
                   <PocketButton
                     size="sm"
@@ -2011,7 +2139,8 @@ export function MobilePortalModal({
                 <TextInput
                   value={textInput}
                   onChangeText={setTextInput}
-                  placeholder="向远端窗口输入文字…"
+                  editable={cuInteractive}
+                  placeholder={cuInteractive ? "向远端窗口输入文字…" : "请先点击「接管」后再操作远端画面"}
                   placeholderTextColor={p.faint}
                   style={{
                     flex: 1,
@@ -2027,7 +2156,9 @@ export function MobilePortalModal({
                 />
                 <PocketButton
                   size="sm"
+                  disabled={!cuInteractive || !textInput}
                   onPress={() => {
+                    if (!canSendMobilePortalInput(active, { type: "text" })) return;
                     const txt = textInput;
                     if (!txt) return;
                     setTextInput("");
@@ -2036,7 +2167,7 @@ export function MobilePortalModal({
                 >
                   输入
                 </PocketButton>
-                <PocketButton size="sm" variant="soft" onPress={() => sendQuickKey("Enter")}>
+                <PocketButton size="sm" variant="soft" disabled={!cuInteractive} onPress={() => sendQuickKey("Enter")}>
                   回车
                 </PocketButton>
               </View>

@@ -148,6 +148,102 @@ export function filterVisiblePortalItems(opts: {
 }
 
 /**
+ * Filters host portal items shown inside `PortalViewerModal`: preserves strict agentKey
+ * isolation for regular portals while always including unowned CLI OpenCU `computerUse`
+ * sessions (and any explicitly active portal).
+ */
+export function filterHostPortalModalItems(
+  itemsById: Record<string, PortalItem>,
+  hostId: string,
+  agentKey?: string,
+  activePortalId?: string | null,
+): PortalItem[] {
+  return Object.values(itemsById)
+    .filter((entry) => {
+      if (entry.hostId !== hostId) return false;
+      if (!agentKey) return true;
+      if (entry.agentKey === agentKey) return true;
+      if (activePortalId && entry.id === activePortalId) return true;
+      return Boolean(entry.computerUse && !entry.agentKey);
+    })
+    .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
+}
+
+const NON_INTERACTIVE_PORTAL_INPUT_TYPES = new Set<PortalInputAction["type"]>([
+  "ack",
+  "config",
+  "promptPermission",
+]);
+
+/**
+ * Returns true when sending `portal.input` for `item` is permitted.
+ * Stream control actions (`ack`, `config`, `promptPermission`) remain allowed on any interactive
+ * portal, whereas user input actions on OpenCU `computerUse` portals strictly require
+ * `ownership === "user"` so agent-controlled / handoff / stopped sessions never fire doomed RPCs.
+ */
+export function canSendPortalInputForItem(
+  item: Pick<PortalItem, "canInteract" | "computerUse"> | null | undefined,
+  input?: Pick<PortalInputAction, "type">,
+): boolean {
+  if (!item || !item.canInteract) return false;
+  if (input && NON_INTERACTIVE_PORTAL_INPUT_TYPES.has(input.type)) return true;
+  if (item.computerUse) {
+    return item.computerUse.ownership === "user";
+  }
+  return true;
+}
+
+/**
+ * Guard deciding whether `subscribePortalFrames` may use the local Tauri macOS binary
+ * screen-recording fast path. OpenCU (`item.computerUse`) portals — including macOS OpenCU
+ * and Android ADB sessions — MUST NEVER enter the local Mac window capture fast-path.
+ */
+export function shouldUseLocalMacWindowCapture(opts: {
+  localBinaryCaptureSupported: boolean;
+  isTauriApp: boolean;
+  platform: string;
+  localHostId: string | null | undefined;
+  hostId: string;
+  item?: Pick<PortalItem, "kind" | "windowId" | "computerUse"> | null;
+}): boolean {
+  return Boolean(
+    opts.localBinaryCaptureSupported &&
+      opts.isTauriApp &&
+      opts.platform === "macos" &&
+      opts.localHostId &&
+      opts.localHostId === opts.hostId &&
+      opts.item?.kind === "window" &&
+      opts.item.windowId &&
+      !opts.item.computerUse,
+  );
+}
+
+/**
+ * Merges incoming portal metadata while preserving monotonic `updatedAt` progress so
+ * state / ownership / `agentHandoff` updates re-surface and sort accurately without
+ * regressing on out-of-order snapshots.
+ */
+export function mergePortalItemUpdatedAt(
+  prevItem: PortalItem | undefined,
+  nextItem: PortalItem,
+  eventAt?: number,
+): PortalItem {
+  if (!prevItem) return nextItem;
+  const prevTs = typeof prevItem.updatedAt === "number" && Number.isFinite(prevItem.updatedAt) ? prevItem.updatedAt : 0;
+  const nextTs = typeof nextItem.updatedAt === "number" && Number.isFinite(nextItem.updatedAt) ? nextItem.updatedAt : 0;
+  const stateChanged =
+    prevItem.computerUse?.ownership !== nextItem.computerUse?.ownership ||
+    prevItem.computerUse?.handoffReason !== nextItem.computerUse?.handoffReason ||
+    prevItem.computerUse?.statusText !== nextItem.computerUse?.statusText ||
+    prevItem.computerUse?.mode !== nextItem.computerUse?.mode ||
+    prevItem.aiBrowserOwnership !== nextItem.aiBrowserOwnership;
+  const evTs =
+    stateChanged && typeof eventAt === "number" && Number.isFinite(eventAt) ? eventAt : 0;
+  const mergedUpdatedAt = Math.max(prevTs, nextTs, evTs);
+  return mergedUpdatedAt === nextItem.updatedAt ? nextItem : { ...nextItem, updatedAt: mergedUpdatedAt };
+}
+
+/**
  * Maps viewer client coordinates `(clientX, clientY)` onto `[0, 1]` coordinates of the
  * remote image rendered with `object-fit: contain` inside `(rectWidth x rectHeight)`.
  */
@@ -627,7 +723,7 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
         const storedItem =
           e.action === "opened" || !prevItem
             ? normalizedItem
-            : { ...normalizedItem, updatedAt: prevItem.updatedAt };
+            : mergePortalItemUpdatedAt(prevItem, normalizedItem, e.at);
         return {
           ...prev,
           itemsById: { ...prev.itemsById, [item.id]: storedItem },
@@ -794,7 +890,7 @@ export function reconcilePortalItemsForHost(
   }
   for (const item of liveItems) {
     const prevItem = prevItemsById[item.id];
-    next[item.id] = prevItem ? { ...item, updatedAt: prevItem.updatedAt } : item;
+    next[item.id] = mergePortalItemUpdatedAt(prevItem, item);
   }
   return next;
 }
@@ -942,7 +1038,7 @@ export async function refreshHostPortals(
         }
         clearPortalClosedTombstone(hostId, item.id);
         const prevItem = prev.itemsById[item.id];
-        nextItems[item.id] = prevItem ? { ...item, updatedAt: prevItem.updatedAt } : item;
+        nextItems[item.id] = mergePortalItemUpdatedAt(prevItem, item);
         if (nextOpenedAt[item.id] === undefined) {
           nextOpenedAt[item.id] = prevItem?.updatedAt ?? item.updatedAt ?? item.createdAt;
         }
@@ -1051,7 +1147,10 @@ export function capturePortalFrameOnce(
       if (res.item) {
         setState((prev) => ({
           ...prev,
-          itemsById: { ...prev.itemsById, [res.item!.id]: res.item! },
+          itemsById: {
+            ...prev.itemsById,
+            [res.item!.id]: mergePortalItemUpdatedAt(prev.itemsById[res.item!.id], res.item!),
+          },
         }));
       }
       if (res.frame) {
@@ -1619,14 +1718,14 @@ export function subscribePortalFrames(
   };
 
   const item = state.itemsById[portalId];
-  const isLocalMacWindow = Boolean(
-    localBinaryCaptureSupported &&
-      isTauri() &&
-      detectPlatform() === "macos" &&
-      localHostIdStore.get() === hostId &&
-      item?.kind === "window" &&
-      item.windowId,
-  );
+  const isLocalMacWindow = shouldUseLocalMacWindowCapture({
+    localBinaryCaptureSupported,
+    isTauriApp: isTauri(),
+    platform: detectPlatform(),
+    localHostId: localHostIdStore.get(),
+    hostId,
+    item,
+  });
 
   if (isLocalMacWindow && item?.windowId) {
     const windowId = item.windowId;

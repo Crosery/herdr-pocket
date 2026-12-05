@@ -118,7 +118,14 @@ export const WEBRTC_FAST_CHANNEL = "hp-fast";
 export const WEBRTC_BULK_CHANNEL = "hp-bulk";
 
 /** Server-side long-running operations whose latency reflects host work rather than transport stalls. */
-const WEBRTC_LONG_SERVER_METHODS = new Set<RpcMethod>(["agent.create", "tools.update", "sessions.resume"]);
+export const WEBRTC_LONG_SERVER_METHODS = new Set<RpcMethod>([
+  "agent.create",
+  "tools.update",
+  "sessions.resume",
+  "cu.act",
+  "cu.install",
+  "cu.doctor",
+]);
 
 /** Latency-critical RPC methods routed on `hp-fast` when dual DataChannels are active. */
 const WEBRTC_FAST_RPC_METHODS = new Set<RpcMethod>([
