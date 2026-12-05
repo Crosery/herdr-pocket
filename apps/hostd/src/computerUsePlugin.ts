@@ -18,15 +18,17 @@ import {
   ComputerUseEngine,
   MIN_CU_CALL_TIMEOUT_MS,
   type ComputerUseLogFn,
+  type McpNotificationEvent,
 } from "./computerUseEngine.ts";
 import {
   OPENCU_UPSTREAM,
   installOpenCuRuntime,
   listComputerUseDevices,
+  resolveHostPlatform,
   runComputerUseDoctor,
   type ComputerUseRuntimeDeps,
 } from "./computerUseRuntime.ts";
-import { CONFIG_DIR } from "./config.ts";
+import { CONFIG_DIR, loadConfig } from "./config.ts";
 import { clipChars, redactLine, type LogBuffer } from "./logbuf.ts";
 
 export class ComputerUsePluginError extends Error {
@@ -44,9 +46,15 @@ export interface ComputerUsePluginOptions {
   engine?: ComputerUseEngine;
   inHostd?: boolean;
   runtimeDeps?: ComputerUseRuntimeDeps;
+  /** Test-only override for bridge HTTP timeout in milliseconds. */
+  bridgeTimeoutMs?: number;
+  /** Injectable PID liveness probe (defaults to `process.kill(pid, 0)`). */
+  isPidAliveFn?: (pid: number) => boolean;
+  /** Injectable environment for canonical agent identity resolution. */
+  env?: NodeJS.ProcessEnv;
 }
 
-interface CuBridgeFileInfo {
+export interface CuBridgeFileInfo {
   port: number;
   token: string;
   pid?: number;
@@ -77,6 +85,141 @@ let residentBridgePath: string | null = null;
 let residentBridgePid: number | null = null;
 let residentBridgeLogger: ComputerUseLogFn | null = null;
 let residentBridgeEngineWithAttachedLogger: ComputerUseEngine | null = null;
+const activeSseResponses = new Set<ServerResponse>();
+
+export function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as { code?: unknown })?.code === "EPERM";
+  }
+}
+
+/**
+ * Resolves the canonical caller terminal/agent identity from trusted environment
+ * variables (`HERDR_AGENT_KEY`, `HERDR_TERMINAL`, `HC_TERMINAL`, `HERDR_POCKET_TERMINAL`,
+ * `HC_TERMINAL_ID`). When set, this identity MUST take precedence over CLI `--agent`
+ * so an agent cannot bypass `STOPPED_BY_PERSON` by switching `--agent`.
+ */
+export function resolveCanonicalEnvAgentKey(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const raw =
+    env.HERDR_AGENT_KEY?.trim() ||
+    env.HERDR_TERMINAL?.trim() ||
+    env.HC_TERMINAL?.trim() ||
+    env.HERDR_POCKET_TERMINAL?.trim() ||
+    env.HC_TERMINAL_ID?.trim() ||
+    undefined;
+  if (!raw) return undefined;
+  if (!raw.includes("/") && !raw.includes(":")) {
+    const deviceId = loadConfig()?.deviceId?.trim();
+    if (deviceId) return `${deviceId}/hc:${raw}`;
+  }
+  return raw;
+}
+
+const NON_FALLBACK_BRIDGE_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "EPIPE",
+  "ETIMEDOUT",
+  "ECONNABORTED",
+  "ABORT_ERR",
+  "UND_ERR_SOCKET",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_CLOSED",
+  "UND_ERR_ABORTED",
+]);
+
+function collectErrorMeta(err: unknown): { codes: Set<string>; names: Set<string>; messages: string[] } {
+  const codes = new Set<string>();
+  const names = new Set<string>();
+  const messages: string[] = [];
+  const seen = new Set<unknown>();
+  const stack: unknown[] = [err];
+
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== "object" || seen.has(cur)) continue;
+    seen.add(cur);
+    const rec = cur as { code?: unknown; name?: unknown; message?: unknown; cause?: unknown; errors?: unknown };
+    if (typeof rec.code === "string" && rec.code) codes.add(rec.code);
+    if (typeof rec.name === "string" && rec.name) names.add(rec.name);
+    if (typeof rec.message === "string" && rec.message) messages.push(rec.message);
+    if (rec.cause) stack.push(rec.cause);
+    if (Array.isArray(rec.errors)) {
+      for (const sub of rec.errors) stack.push(sub);
+    }
+  }
+  return { codes, names, messages };
+}
+
+/**
+ * Determines whether a loopback bridge transport error may safely fall back to standalone
+ * execution WITHOUT risking duplicate replay of a potentially delivered action.
+ *
+ * Strictly forbids fallback on `TimeoutError`, `AbortError`, `ECONNRESET`, mid-flight
+ * `fetch failed`, or whenever the recorded `hostd` bridge PID is still alive.
+ * Only permits fallback when connection was explicitly refused (`ECONNREFUSED` / `ENOENT`)
+ * AND the bridge process is confirmed dead (or no PID was recorded).
+ */
+export function canSafelyFallbackFromBridge(
+  err: unknown,
+  bridge: CuBridgeFileInfo,
+  isPidAliveFn: (pid: number) => boolean = defaultIsPidAlive,
+): { allowFallback: boolean; isTimeout: boolean; reason: string } {
+  const { codes, names, messages } = collectErrorMeta(err);
+  const isTimeout =
+    names.has("TimeoutError") ||
+    names.has("AbortError") ||
+    codes.has("ETIMEDOUT") ||
+    codes.has("ABORT_ERR") ||
+    codes.has("UND_ERR_HEADERS_TIMEOUT") ||
+    codes.has("UND_ERR_BODY_TIMEOUT") ||
+    messages.some((m) => /\btimeout\b|timed out|aborted/i.test(m));
+
+  const reason =
+    [...codes][0] ||
+    [...names].find((n) => n !== "TypeError" && n !== "Error") ||
+    messages[0] ||
+    String(err);
+
+  if (isTimeout) {
+    return { allowFallback: false, isTimeout: true, reason };
+  }
+  for (const c of codes) {
+    if (NON_FALLBACK_BRIDGE_ERROR_CODES.has(c)) {
+      return { allowFallback: false, isTimeout: false, reason };
+    }
+  }
+
+  const explicitlyRefused = codes.has("ECONNREFUSED") || codes.has("ENOENT");
+  if (!explicitlyRefused) {
+    return { allowFallback: false, isTimeout: false, reason };
+  }
+
+  if (typeof bridge.pid === "number" && bridge.pid > 0 && isPidAliveFn(bridge.pid)) {
+    return {
+      allowFallback: false,
+      isTimeout: false,
+      reason: `ECONNREFUSED while hostd pid ${bridge.pid} is still alive`,
+    };
+  }
+
+  return { allowFallback: true, isTimeout: false, reason };
+}
+
+export function hasLiveComputerUseBridge(opts?: Pick<ComputerUsePluginOptions, "bridgePath" | "isPidAliveFn">): boolean {
+  const bridgePath = opts?.bridgePath ?? HOSTD_CU_BRIDGE_FILE;
+  const bridge = readBridgeFile(bridgePath);
+  if (!bridge) return false;
+  if (typeof bridge.pid === "number" && bridge.pid > 0) {
+    const checkAlive = opts?.isPidAliveFn ?? defaultIsPidAlive;
+    return checkAlive(bridge.pid);
+  }
+  return true;
+}
 
 export function setComputerUsePluginLogger(fn: ComputerUseLogFn | null): void {
   residentBridgeLogger = fn;
@@ -168,12 +311,14 @@ async function fetchCuBridge<T>(
   path: string,
   body?: unknown,
   timeoutMs = 20_000,
+  extraHeaders?: Record<string, string>,
 ): Promise<T> {
   const res = await fetch(`http://127.0.0.1:${bridge.port}${path}`, {
     method: body === undefined ? "GET" : "POST",
     headers: {
       Authorization: `Bearer ${bridge.token}`,
       ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      ...(extraHeaders ?? {}),
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(timeoutMs),
@@ -330,6 +475,63 @@ export async function startResidentComputerUseBridge(
         return;
       }
 
+      if (req.method === "GET" && urlPath === "/v1/cu/notifications") {
+        if (!enabled) {
+          sendJson(res, 403, { code: "unsupported", error: DISABLED_MSG });
+          return;
+        }
+        const sid = query.get("sessionId")?.trim() || "";
+        if (!sid) {
+          sendJson(res, 400, { code: "bad_request", error: "缺少 sessionId 参数" });
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+        });
+        res.write(": connected\n\n");
+        activeSseResponses.add(res);
+        const unsub = engine.subscribeSessionNotifications(sid, (ev) => {
+          if (!res.writableEnded) {
+            try {
+              res.write(`data: ${JSON.stringify(ev)}\n\n`);
+            } catch {
+              // ignore write errors on closed sockets
+            }
+          }
+        });
+        const cleanup = () => {
+          unsub();
+          activeSseResponses.delete(res);
+        };
+        req.on("close", cleanup);
+        res.on("close", cleanup);
+        return;
+      }
+
+      if (req.method === "POST" && urlPath === "/v1/cu/notify") {
+        if (!enabled) {
+          sendJson(res, 403, { code: "unsupported", error: DISABLED_MSG });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const sid = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+        const method = typeof body.method === "string" ? body.method.trim() : "";
+        const allowedMethods = new Set(["notifications/cancelled", "notifications/initialized", "notifications/progress"]);
+        if (!sid || !allowedMethods.has(method)) {
+          sendJson(res, 400, { code: "bad_request", error: "非法 MCP notification 请求" });
+          return;
+        }
+        const params =
+          body.params && typeof body.params === "object" && !Array.isArray(body.params)
+            ? (body.params as Record<string, unknown>)
+            : undefined;
+        const delivered = engine.forwardMcpNotification(sid, method, params);
+        sendJson(res, 200, { ok: true, delivered });
+        return;
+      }
+
       if (req.method === "POST" && urlPath === "/v1/cu/act") {
         const t0 = Date.now();
         const body = (await readJsonBody(req)) as unknown as RpcMethods["cu.act"]["params"];
@@ -365,9 +567,55 @@ export async function startResidentComputerUseBridge(
           return;
         }
 
+        // Canonical caller identity header overrides body.agentKey so changing `--agent` cannot spoof identity.
+        const canonicalHeader =
+          typeof req.headers["x-herdr-canonical-agent"] === "string"
+            ? req.headers["x-herdr-canonical-agent"].trim()
+            : undefined;
+        const effectiveAgentKey = canonicalHeader || body.agentKey;
+
+        // Stop-latch anti-bypass on the agent loopback bridge: once a target has a latched
+        // `STOPPED_BY_PERSON` / `USER_STOPPED` session, switching `--agent` or `--session`
+        // MUST NOT open a new connection or execute tools on that target until human clears it.
+        const isStatusOnlyDesktop =
+          tool === "agent_desktop" &&
+          body.args &&
+          typeof body.args === "object" &&
+          (body.args as Record<string, unknown>).action === "status";
+        const latchedStop = engine.findStoppedSessionForTarget(body.target, effectiveAgentKey);
+        if (latchedStop && !isStatusOnlyDesktop) {
+          const targetPlatform = latchedStop.target.startsWith("android:")
+            ? "android"
+            : resolveHostPlatform(opts?.runtimeDeps?.platform);
+          const blockedOut: RpcResult<"cu.act"> = {
+            ok: false,
+            sessionId: latchedStop.sessionId,
+            portalId: `ptl-cu-${latchedStop.sessionId}`,
+            platform: targetPlatform,
+            mode: targetPlatform === "macos" ? "background" : "foreground",
+            ownership: "stoppedByPerson",
+            tool,
+            isError: true,
+            errorCode: latchedStop.stopCode,
+            errorMessage: `${latchedStop.stopCode}: 目标 ${latchedStop.target} 已被人工急停，切换 --agent 或 --session 无法绕过急停锁，请等待人工明确授权。`,
+            durationMs: Date.now() - t0,
+          };
+          emitBridgeLog("warn", "cu.bridge.act", `${tool} blocked by target stop-latch (${latchedStop.stopCode})`, {
+            tool,
+            sessionId: latchedStop.sessionId,
+            target: latchedStop.target,
+            ms: Date.now() - t0,
+            ok: false,
+            code: latchedStop.stopCode,
+          });
+          sendJson(res, 200, blockedOut);
+          return;
+        }
+
         // CRITICAL SECURITY INVARIANT: ALWAYS force actor="agent" regardless of request body!
         const out = await engine.act({
           ...body,
+          ...(effectiveAgentKey ? { agentKey: effectiveAgentKey } : {}),
           tool,
           actor: "agent",
         });
@@ -448,6 +696,14 @@ export async function stopResidentComputerUseBridge(): Promise<void> {
   residentBridgeEngineWithAttachedLogger = null;
   if (attached && typeof attached.setLogger === "function") {
     attached.setLogger(null);
+  }
+  for (const sseRes of [...activeSseResponses]) {
+    try {
+      sseRes.end();
+    } catch {
+      // ignore
+    }
+    activeSseResponses.delete(sseRes);
   }
   if (srv) {
     await new Promise<void>((resolvePromise) => srv.close(() => resolvePromise()));
@@ -571,28 +827,51 @@ export async function runComputerUseAct(
     throw new ComputerUsePluginError("unsupported", DISABLED_MSG);
   }
 
+  const canonicalEnvAgent = opts?.inHostd ? undefined : resolveCanonicalEnvAgentKey(opts?.env);
+  const effectiveParams: RpcMethods["cu.act"]["params"] = canonicalEnvAgent
+    ? { ...params, agentKey: canonicalEnvAgent }
+    : params;
+
   if (opts?.engine || opts?.inHostd) {
     try {
-      return await getEngineForLocal(opts).act(params);
+      return await getEngineForLocal(opts).act(effectiveParams);
     } catch (err) {
       throw new ComputerUsePluginError(classifyBridgeErrorCode(err), err instanceof Error ? err.message : String(err));
     }
   }
 
-  const timeoutMs = Math.max(MIN_CU_CALL_TIMEOUT_MS + 10_000, (params.timeoutMs ?? MIN_CU_CALL_TIMEOUT_MS) + 10_000);
+  const timeoutMs =
+    typeof opts?.bridgeTimeoutMs === "number" && opts.bridgeTimeoutMs > 0
+      ? opts.bridgeTimeoutMs
+      : Math.max(MIN_CU_CALL_TIMEOUT_MS + 10_000, (params.timeoutMs ?? MIN_CU_CALL_TIMEOUT_MS) + 10_000);
   const bridgePath = opts?.bridgePath ?? HOSTD_CU_BRIDGE_FILE;
   const bridge = readBridgeFile(bridgePath);
   if (bridge) {
     try {
-      return await fetchCuBridge<RpcResult<"cu.act">>(bridge, "/v1/cu/act", params, timeoutMs);
+      return await fetchCuBridge<RpcResult<"cu.act">>(
+        bridge,
+        "/v1/cu/act",
+        effectiveParams,
+        timeoutMs,
+        canonicalEnvAgent ? { "X-Herdr-Canonical-Agent": canonicalEnvAgent } : undefined,
+      );
     } catch (err) {
       if (err instanceof ComputerUsePluginError) throw err;
-      // Connection refused / hostd stopped -> fall back to standalone local engine
+      // [P0-3] NEVER silently fallback & replay on TimeoutError, ECONNRESET, mid-flight fetch failure,
+      // or while the hostd bridge PID is still alive! Only fall back when connection was explicitly
+      // refused (ECONNREFUSED/ENOENT) AND bridge PID is confirmed exited.
+      const verdict = canSafelyFallbackFromBridge(err, bridge, opts?.isPidAliveFn);
+      if (!verdict.allowFallback) {
+        throw new ComputerUsePluginError(
+          verdict.isTimeout ? "timeout" : "internal",
+          `ACTION_OUTCOME_UNKNOWN: hostd 回环桥通信中断或超时（${verdict.reason}）；动作可能已送达或正在执行，严禁自动重放！请先用 get_app_state 重新观察界面状态。`,
+        );
+      }
     }
   }
 
   try {
-    return await getEngineForLocal(opts).act({ ...params, actor: "agent" });
+    return await getEngineForLocal(opts).act({ ...effectiveParams, actor: "agent" });
   } catch (err) {
     throw new ComputerUsePluginError(classifyBridgeErrorCode(err), err instanceof Error ? err.message : String(err));
   }
@@ -606,8 +885,11 @@ export async function listComputerUseTools(
     throw new ComputerUsePluginError("unsupported", DISABLED_MSG);
   }
 
+  const canonicalEnvAgent = opts?.inHostd ? undefined : resolveCanonicalEnvAgentKey(opts?.env);
+  const effectiveParams = canonicalEnvAgent ? { ...(params ?? {}), agentKey: canonicalEnvAgent } : params;
+
   if (opts?.engine || opts?.inHostd) {
-    return getEngineForLocal(opts).listSessionTools(params);
+    return getEngineForLocal(opts).listSessionTools(effectiveParams);
   }
 
   const bridgePath = opts?.bridgePath ?? HOSTD_CU_BRIDGE_FILE;
@@ -617,15 +899,126 @@ export async function listComputerUseTools(
       return await fetchCuBridge<{ sessionId: string; instructions?: string; tools: Array<Record<string, unknown>> }>(
         bridge,
         "/v1/cu/tools",
-        params ?? {},
+        effectiveParams ?? {},
         30_000,
       );
     } catch (err) {
       if (err instanceof ComputerUsePluginError) throw err;
+      const verdict = canSafelyFallbackFromBridge(err, bridge, opts?.isPidAliveFn);
+      if (!verdict.allowFallback) {
+        throw new ComputerUsePluginError(
+          verdict.isTimeout ? "timeout" : "internal",
+          `hostd 回环桥通信中断或超时（${verdict.reason}）`,
+        );
+      }
     }
   }
 
-  return getEngineForLocal(opts).listSessionTools(params);
+  return getEngineForLocal(opts).listSessionTools(effectiveParams);
+}
+
+/**
+ * Subscribes to out-of-band MCP server notifications (e.g. Android triple-volume-down
+ * `USER_STOPPED`) over either the live `hostd-cu.json` SSE stream or standalone engine.
+ */
+export function subscribeComputerUseNotifications(
+  sessionId: string,
+  cb: (ev: McpNotificationEvent) => void,
+  opts?: ComputerUsePluginOptions,
+): () => void {
+  if (opts?.engine || opts?.inHostd || usedLocalFallback) {
+    return getEngineForLocal(opts).subscribeSessionNotifications(sessionId, cb);
+  }
+
+  const bridgePath = opts?.bridgePath ?? HOSTD_CU_BRIDGE_FILE;
+  const bridge = readBridgeFile(bridgePath);
+  if (!bridge) {
+    return getResidentComputerUseEngine().subscribeSessionNotifications(sessionId, cb);
+  }
+
+  const controller = new AbortController();
+  let stopped = false;
+
+  void (async () => {
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${bridge.port}/v1/cu/notifications?sessionId=${encodeURIComponent(sessionId)}`,
+        {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${bridge.token}`,
+            Accept: "text/event-stream",
+          },
+          signal: controller.signal,
+        },
+      );
+      if (!res.ok || !res.body) return;
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      while (!stopped) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let sep = buf.indexOf("\n\n");
+        while (sep >= 0) {
+          const block = buf.slice(0, sep);
+          buf = buf.slice(sep + 2);
+          for (const rawLine of block.split(/\r?\n/)) {
+            if (!rawLine.startsWith("data:")) continue;
+            const payload = rawLine.slice(5).trim();
+            if (!payload) continue;
+            try {
+              const ev = JSON.parse(payload) as McpNotificationEvent;
+              if (ev && typeof ev.method === "string") cb(ev);
+            } catch {
+              // ignore malformed SSE payloads
+            }
+          }
+          sep = buf.indexOf("\n\n");
+        }
+      }
+    } catch {
+      // Aborted on clean shutdown or bridge closed
+    }
+  })();
+
+  return () => {
+    stopped = true;
+    controller.abort();
+  };
+}
+
+/**
+ * Forwards an out-of-band client MCP notification (e.g. `notifications/cancelled`)
+ * immediately via the resident bridge or standalone engine without stalling behind
+ * in-flight tool calls.
+ */
+export async function sendComputerUseMcpNotification(
+  sessionId: string,
+  method: string,
+  params?: Record<string, unknown>,
+  opts?: ComputerUsePluginOptions,
+): Promise<boolean> {
+  if (opts?.engine || opts?.inHostd || usedLocalFallback) {
+    return getEngineForLocal(opts).forwardMcpNotification(sessionId, method, params);
+  }
+  const bridgePath = opts?.bridgePath ?? HOSTD_CU_BRIDGE_FILE;
+  const bridge = readBridgeFile(bridgePath);
+  if (!bridge) {
+    return getResidentComputerUseEngine().forwardMcpNotification(sessionId, method, params);
+  }
+  try {
+    const res = await fetchCuBridge<{ ok: boolean; delivered?: boolean }>(
+      bridge,
+      "/v1/cu/notify",
+      { sessionId, method, ...(params ? { params } : {}) },
+      3_000,
+    );
+    return Boolean(res?.delivered);
+  } catch {
+    return false;
+  }
 }
 
 export async function runComputerUseTakeover(

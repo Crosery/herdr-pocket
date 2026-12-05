@@ -165,6 +165,8 @@ export function detectPortalSession(deps: OsCaptureDeps = {}): {
   sessionType: PortalDisplaySession;
   desktopEnv?: string;
   env: NodeJS.ProcessEnv;
+  isWslg?: boolean;
+  isXWayland?: boolean;
 } {
   const plat = deps.platform ?? process.platform;
   const rawEnv = deps.env ?? process.env;
@@ -178,7 +180,10 @@ export function detectPortalSession(deps: OsCaptureDeps = {}): {
   const pathExists = deps.pathExists ?? existsSync;
   const env = resolveLinuxGuiEnv(deps);
   const wsl = isWslEnv(env, pathExists);
-  const wslg = wsl && (pathExists("/mnt/wslg/runtime-dir") || Boolean(env.WESTON_RDP_DISABLE));
+  const hasWslgMount = pathExists("/mnt/wslg/runtime-dir") || pathExists("/mnt/wslg");
+  const wslg =
+    (wsl && (hasWslgMount || Boolean(env.WESTON_RDP_DISABLE) || Boolean(env.WAYLAND_DISPLAY))) ||
+    (hasWslgMount && Boolean(env.WAYLAND_DISPLAY));
   const desktop = (env.XDG_CURRENT_DESKTOP || env.DESKTOP_SESSION || "").trim();
   const desktopLower = desktop.toLowerCase();
   const sessType = (env.XDG_SESSION_TYPE || "").toLowerCase();
@@ -191,26 +196,68 @@ export function detectPortalSession(deps: OsCaptureDeps = {}): {
       env.SWAYSOCK ||
       /(?:sway|hyprland|river|wayfire|niri|wlroots|labwc)/.test(desktopLower)
     ) {
-      return { platform: plat, sessionType: "wayland-wlroots", desktopEnv: desktop || "wlroots", env };
+      return {
+        platform: plat,
+        sessionType: "wayland-wlroots",
+        desktopEnv: desktop || "wlroots",
+        env,
+        ...(wslg ? { isWslg: true } : {}),
+        ...(hasX11 ? { isXWayland: true } : {}),
+      };
     }
     if (env.KDE_FULL_SESSION || /kde|plasma|kwin/.test(desktopLower)) {
-      return { platform: plat, sessionType: "wayland-kde", desktopEnv: desktop || "KDE Plasma", env };
+      return {
+        platform: plat,
+        sessionType: "wayland-kde",
+        desktopEnv: desktop || "KDE Plasma",
+        env,
+        ...(wslg ? { isWslg: true } : {}),
+        ...(hasX11 ? { isXWayland: true } : {}),
+      };
     }
     if (/gnome|ubuntu|zorin|pop/.test(desktopLower)) {
-      return { platform: plat, sessionType: "wayland-gnome", desktopEnv: desktop || "GNOME", env };
+      return {
+        platform: plat,
+        sessionType: "wayland-gnome",
+        desktopEnv: desktop || "GNOME",
+        env,
+        ...(wslg ? { isWslg: true } : {}),
+        ...(hasX11 ? { isXWayland: true } : {}),
+      };
     }
-    // WSLg Weston uses RDP backend without wlr-screencopy; route through XWayland DISPLAY when present.
+    // WSLg Weston uses RDP backend without wlr-screencopy; Portal capture routes through XWayland DISPLAY,
+    // while flagging isWslg + isXWayland so OpenCU Linux does not misclassify XWayland as native X11.
     if ((wslg || wsl) && hasX11) {
-      return { platform: plat, sessionType: "x11", desktopEnv: desktop || "WSLg", env };
+      return {
+        platform: plat,
+        sessionType: "x11",
+        desktopEnv: desktop || "WSLg",
+        env,
+        isWslg: true,
+        isXWayland: true,
+      };
     }
-    return { platform: plat, sessionType: "wayland-other", desktopEnv: desktop || (wslg ? "WSLg" : "Wayland"), env };
+    return {
+      platform: plat,
+      sessionType: "wayland-other",
+      desktopEnv: desktop || (wslg ? "WSLg" : "Wayland"),
+      env,
+      ...(wslg ? { isWslg: true } : {}),
+      ...(hasX11 ? { isXWayland: true } : {}),
+    };
   }
 
   if (hasX11) {
-    return { platform: plat, sessionType: "x11", desktopEnv: desktop || (wsl ? "WSL X11" : "X11"), env };
+    return {
+      platform: plat,
+      sessionType: "x11",
+      desktopEnv: desktop || (wslg ? "WSLg" : wsl ? "WSL X11" : "X11"),
+      env,
+      ...(wslg ? { isWslg: true, isXWayland: true } : {}),
+    };
   }
 
-  return { platform: plat, sessionType: "headless", desktopEnv: desktop || undefined, env };
+  return { platform: plat, sessionType: "headless", desktopEnv: desktop || undefined, env, ...(wslg ? { isWslg: true } : {}) };
 }
 
 export function computeCapabilities(opts: {
@@ -974,6 +1021,7 @@ func buildWindowListJson() -> Data {
       "title": title,
       "isScreen": true,
       "displayIndex": d.index,
+      "displayId": Int(d.id),
       "scaleFactor": d.scale,
       "bounds": ["x": Int(d.bounds.origin.x), "y": Int(d.bounds.origin.y), "width": bw, "height": bh]
     ])
@@ -1014,9 +1062,9 @@ func cursorMetaString(w: Int, h: Int, bounds: CGRect, seq: UInt64 = 0) -> String
   let nx = max(0.0, min(1.0, (pt.x - bounds.minX) / max(1.0, bounds.width)))
   let ny = max(0.0, min(1.0, (pt.y - bounds.minY) / max(1.0, bounds.height)))
   return String(
-    format: "dims:%dx%d\\ncursor:%.4f,%.4f,%d\\nseq:%llu\\n",
+    format: "dims:%dx%d\\nbounds:%d,%d,%d,%d\\ncursor:%.4f,%.4f,%d\\nseq:%llu\\n",
     locale: Locale(identifier: "en_US_POSIX"),
-    w, h, nx, ny, inside ? 1 : 0, seq
+    w, h, Int(bounds.origin.x), Int(bounds.origin.y), max(1, Int(bounds.width)), max(1, Int(bounds.height)), nx, ny, inside ? 1 : 0, seq
   )
 }
 
@@ -1534,6 +1582,28 @@ final class PortalEngine: @unchecked Sendable {
       return (0, data, "")
     case "list":
       return (0, buildWindowListJson(), "")
+    case "display-bounds":
+      guard args.count >= 2 else { return (1, Data(), "missing_display_id") }
+      let rawId = args[1].hasPrefix("display:") ? String(args[1].dropFirst(8)) : args[1]
+      guard let did = CGDirectDisplayID(rawId) else { return (1, Data(), "invalid_display_id") }
+      var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+      var count: UInt32 = 0
+      var known = false
+      if CGGetOnlineDisplayList(32, &ids, &count) == .success {
+        for idx in 0..<Int(count) where ids[idx] == did {
+          known = true
+          break
+        }
+      }
+      let b = CGDisplayBounds(did)
+      guard known || (b.width > 0 && b.height > 0) else { return (1, Data(), "display_not_found") }
+      let obj: [String: Any] = [
+        "id": "display:\\(did)",
+        "displayId": Int(did),
+        "bounds": ["x": Int(b.origin.x), "y": Int(b.origin.y), "width": max(1, Int(b.width)), "height": max(1, Int(b.height))]
+      ]
+      let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+      return (0, data, "")
     case "capture":
       guard args.count >= 2 else { return (1, Data(), "missing_target") }
       let target = args[1]
@@ -2123,6 +2193,7 @@ class PersistServeChild {
 function parseCaptureMeta(stderr: string, fallbackW: number, fallbackH: number): {
   width: number;
   height: number;
+  bounds?: { x: number; y: number; width: number; height: number };
   cursorX?: number;
   cursorY?: number;
   cursorVisible?: boolean;
@@ -2130,12 +2201,18 @@ function parseCaptureMeta(stderr: string, fallbackW: number, fallbackH: number):
   unchanged?: boolean;
 } {
   const dims = /dims:(\d+)x(\d+)/.exec(stderr);
+  const bnd = /bounds:(-?\d+),(-?\d+),(\d+),(\d+)/.exec(stderr);
   const cur = /cursor:([0-9.]+),([0-9.]+),([01])/.exec(stderr);
   const seq = /seq:(\d+)/.exec(stderr);
   const unchanged = /(?:^|\n)unchanged\b/.test(stderr);
+  const bounds =
+    bnd && Number(bnd[3]) > 0 && Number(bnd[4]) > 0
+      ? { x: Number(bnd[1]), y: Number(bnd[2]), width: Number(bnd[3]), height: Number(bnd[4]) }
+      : undefined;
   return {
     width: dims ? Number(dims[1]) : fallbackW,
     height: dims ? Number(dims[2]) : fallbackH,
+    ...(bounds ? { bounds } : {}),
     ...(seq && seq[1] !== "0" ? { seq: seq[1] } : {}),
     ...(unchanged ? { unchanged: true } : {}),
     ...(cur
@@ -2159,6 +2236,7 @@ export class OsCaptureDriver {
   private macDirectCaptureDenied = false;
   private jxaTimedOutUntil = 0;
   private windowsCache: { at: number; list: RemoteWindowInfo[] } | null = null;
+  private displayBoundsCache = new Map<string, { at: number; info: RemoteWindowInfo }>();
   private windowsInflight: Promise<RemoteWindowInfo[]> | null = null;
   private captureInflight = new Map<string, Promise<CaptureWindowResult | null>>();
   private lastFrameCache = new Map<string, { at: number; frame: CaptureWindowResult | null }>();
@@ -2924,6 +3002,19 @@ export class OsCaptureDriver {
           if (execOut) {
             const { res: r } = execOut;
             const meta = parseCaptureMeta(r.stderr, bounds?.width ?? 1280, bounds?.height ?? 800);
+            const effectiveBounds = meta.bounds ?? bounds;
+            if (windowId.startsWith("display:") && meta.bounds) {
+              this.displayBoundsCache.set(windowId, {
+                at: Date.now(),
+                info: {
+                  id: windowId,
+                  appName: "macOS 虚拟桌面",
+                  title: windowId,
+                  isScreen: true,
+                  bounds: meta.bounds,
+                },
+              });
+            }
             if (r.code === 0 && r.stdout.length === 0 && meta.unchanged) {
               this.macScreenRecordingCache = {
                 denied: false,
@@ -2939,7 +3030,7 @@ export class OsCaptureDriver {
                 ...(meta.seq ? { nativeSeq: meta.seq } : {}),
                 ...(meta.cursorX !== undefined ? { cursorX: meta.cursorX, cursorY: meta.cursorY, cursorVisible: meta.cursorVisible } : {}),
                 captureMs: Math.max(1, Date.now() - t0),
-                bounds,
+                bounds: effectiveBounds,
                 pid: target?.pid,
               };
             }
@@ -2958,7 +3049,7 @@ export class OsCaptureDriver {
                 ...(meta.seq ? { nativeSeq: meta.seq } : {}),
                 ...(meta.cursorX !== undefined ? { cursorX: meta.cursorX, cursorY: meta.cursorY, cursorVisible: meta.cursorVisible } : {}),
                 captureMs: Math.max(1, Date.now() - t0),
-                bounds,
+                bounds: effectiveBounds,
                 pid: target?.pid,
               };
             }
@@ -3224,17 +3315,100 @@ export class OsCaptureDriver {
     return null;
   }
 
-  private resolveTargetWindowSyncOrCached(windowId: string): Promise<RemoteWindowInfo | undefined> {
+  private matchWindowOrDisplay(list: RemoteWindowInfo[], windowId: string): RemoteWindowInfo | undefined {
+    const exact = list.find((w) => w.id === windowId);
+    if (exact) return exact;
+    if (windowId.startsWith("display:")) {
+      const did = windowId.slice(8).trim();
+      if (did) {
+        const byDisplayId = list.find((w) => {
+          const rawDid = (w as RemoteWindowInfo & { displayId?: number | string }).displayId;
+          return rawDid !== undefined && String(rawDid) === did;
+        });
+        if (byDisplayId && byDisplayId.bounds) {
+          return {
+            ...byDisplayId,
+            id: windowId,
+            isScreen: true,
+          };
+        }
+      }
+    }
+    return undefined;
+  }
+
+  async resolveDisplayBounds(
+    displayId: string,
+  ): Promise<{ x: number; y: number; width: number; height: number } | null> {
+    const clean = displayId.startsWith("display:") ? displayId : `display:${displayId.trim()}`;
+    const resolved = await this.resolveTargetWindowSyncOrCached(clean);
+    return resolved?.bounds ?? null;
+  }
+
+  private async resolveTargetWindowSyncOrCached(windowId: string): Promise<RemoteWindowInfo | undefined> {
+    if (windowId.startsWith("display:")) {
+      const cachedDisplay = this.displayBoundsCache.get(windowId);
+      if (cachedDisplay && Date.now() - cachedDisplay.at < 5_000) {
+        return cachedDisplay.info;
+      }
+    }
     if (this.windowsCache) {
-      const hit = this.windowsCache.list.find((w) => w.id === windowId);
+      const hit = this.matchWindowOrDisplay(this.windowsCache.list, windowId);
       if (Date.now() - this.windowsCache.at > 3_000 && !this.windowsInflight) {
         void this.listWindows().catch(() => {});
       }
-      if (hit) return Promise.resolve(hit);
+      if (hit) return hit;
     }
-    return this.listWindows()
-      .then((list) => list.find((w) => w.id === windowId))
-      .catch(() => undefined);
+    const list = await this.listWindows().catch(() => [] as RemoteWindowInfo[]);
+    const listedHit = this.matchWindowOrDisplay(list, windowId);
+    if (listedHit) {
+      if (windowId.startsWith("display:") && listedHit.bounds) {
+        this.displayBoundsCache.set(windowId, { at: Date.now(), info: listedHit });
+      }
+      return listedHit;
+    }
+    // For macOS virtual displays (`display:<cgDisplayID>`), query CGDisplayBounds directly via mac helper
+    // so remote takeover input lands on the real virtual display instead of falling back to 1280x800 main screen.
+    if (windowId.startsWith("display:")) {
+      const did = windowId.slice(8).trim();
+      const info = detectPortalSession(this.deps);
+      if (info.sessionType === "macos" && /^\d+$/.test(did)) {
+        try {
+          const helper = await this.ensureMacHelper();
+          const execOut = await this.execMacHelper(helper, ["display-bounds", did], 2_000);
+          if (execOut && execOut.res.code === 0 && execOut.res.stdout.length > 0) {
+            const parsed = JSON.parse(execOut.res.stdout.toString("utf8")) as {
+              bounds?: { x?: number; y?: number; width?: number; height?: number };
+            };
+            const b = parsed?.bounds;
+            if (
+              b &&
+              typeof b.x === "number" &&
+              typeof b.y === "number" &&
+              typeof b.width === "number" &&
+              typeof b.height === "number" &&
+              b.width > 0 &&
+              b.height > 0
+            ) {
+              const resolved: RemoteWindowInfo = {
+                id: windowId,
+                appName: "macOS 虚拟桌面",
+                title: windowId,
+                isScreen: true,
+                bounds: { x: b.x, y: b.y, width: b.width, height: b.height },
+              };
+              this.displayBoundsCache.set(windowId, { at: Date.now(), info: resolved });
+              return resolved;
+            }
+          }
+        } catch {
+          // ignore display-bounds lookup errors
+        }
+      }
+      const stale = this.displayBoundsCache.get(windowId);
+      if (stale) return stale.info;
+    }
+    return undefined;
   }
 
   async handleClipboard(action: "get" | "set", text?: string): Promise<string | undefined> {

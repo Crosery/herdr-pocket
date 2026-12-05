@@ -16,7 +16,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
@@ -46,9 +46,11 @@ import {
   type OpenCuInstallation,
   type RuntimeExecFn,
 } from "./computerUseRuntime.ts";
+import { detectPortalSession } from "./portal/osCapture.ts";
 
 export const MIN_CU_CALL_TIMEOUT_MS = 135_000;
 export const DEFAULT_CU_IDLE_GC_MS = 10 * 60 * 1000;
+export const DEFAULT_CU_CLOSE_TIMEOUT_MS = 35_000;
 
 const STOP_ERROR_CODES = new Set(["STOPPED_BY_PERSON", "USER_STOPPED"]);
 const MUTATION_TOOLS = new Set([
@@ -150,6 +152,17 @@ export interface ComputerUseEngineOptions {
   defaultCallTimeoutMs?: number;
   /** Test-only flag permitting short call timeouts below the production 135s floor. */
   allowShortTimeoutForTest?: boolean;
+  /** EOF wait window before SIGTERM on child teardown (default 35,000 ms per OpenCU retire contract). */
+  closeChildTimeoutMs?: number;
+  /** Readiness timeout when waiting for macOS OPENCU_EVENT_SOCK bind() completion (default 2,000 ms). */
+  macEventSockReadyTimeoutMs?: number;
+  /** Optional resolver returning real macOS CGDisplay bounds for `display:<cgDisplayID>` cursor normalization. */
+  resolveDisplayBounds?: (
+    displayId: string,
+  ) =>
+    | Promise<{ x: number; y: number; width: number; height: number } | null>
+    | { x: number; y: number; width: number; height: number }
+    | null;
   idleGcMs?: number;
   enableMacEventSock?: boolean;
   onLog?: ComputerUseLogFn;
@@ -166,6 +179,7 @@ export interface OpenCuCompanionEvent {
   event: string;
   app?: { pid?: number; bundleId?: string; name?: string };
   window?: { id?: number; x: number; y: number; width: number; height: number };
+  display?: { id?: number; x: number; y: number; width: number; height: number };
   action?: {
     kind?: string;
     point?: { x: number; y: number };
@@ -203,8 +217,13 @@ interface CuSession {
   windowId?: string;
   windowBounds?: { x: number; y: number; width: number; height: number };
   displayId?: string;
+  displayBounds?: { x: number; y: number; width: number; height: number };
   androidSerial?: string;
   androidScreen?: { width: number; height: number; imageWidth?: number; imageHeight?: number };
+  androidScreenshotDims?: { width: number; height: number };
+  androidDragStart?: { x: number; y: number; at: number };
+  androidDragSwiped?: boolean;
+  androidLastPointer?: { x: number; y: number };
   androidElements: Map<number, ElementBox>;
   lastObservedImageDims?: { width: number; height: number };
   statusText?: string;
@@ -363,14 +382,69 @@ export function normalizeCuCursor(input: {
   };
 }
 
+const OPENCU_AGENT_COLOR_PALETTE = [
+  "#F472B6", // Herdr pink
+  "#38BDF8", // Sky cyan
+  "#A78BFA", // Soft violet
+  "#34D399", // Emerald
+  "#FBBF24", // Amber
+  "#FB7185", // Rose coral
+  "#818CF8", // Indigo
+  "#2DD4BF", // Teal
+] as const;
+
+/**
+ * Computes a dynamic per-agent `OPENCU_AGENT_NAME` and deterministic distinct
+ * `OPENCU_AGENT_COLOR` so concurrent multi-agent sessions display distinct cursors
+ * in OpenCU v0.9.2 overlays.
+ */
+export function resolveOpenCuAgentIdentity(
+  agentKey: string | undefined,
+  sessionId: string,
+): { agentId: string; agentName: string; agentColor: string } {
+  const cleanKey = agentKey?.trim();
+  const agentId = cleanKey || sessionId;
+  let shortLabel = sessionId.replace(/^cu-/, "").slice(0, 8) || "agent";
+  if (cleanKey) {
+    const afterSlash = cleanKey.includes("/") ? cleanKey.slice(cleanKey.lastIndexOf("/") + 1) : cleanKey;
+    const afterColon = afterSlash.includes(":") ? afterSlash.slice(afterSlash.lastIndexOf(":") + 1) : afterSlash;
+    const cleaned = afterColon.replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 20);
+    if (cleaned) shortLabel = cleaned;
+  }
+  // Deterministic FNV-1a 32-bit hash over agentId
+  let h = 0x811c9dc5;
+  for (let i = 0; i < agentId.length; i += 1) {
+    h ^= agentId.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  const agentColor = OPENCU_AGENT_COLOR_PALETTE[h % OPENCU_AGENT_COLOR_PALETTE.length]!;
+  return {
+    agentId,
+    agentName: `Herdr · ${shortLabel}`,
+    agentColor,
+  };
+}
+
 /**
  * Parses an OpenCU macOS `CompanionEventPayload` (`OPENCU_EVENT_SOCK`) into a
  * normalized `0..1000` cursor overlay (privacy-safe by construction).
+ *
+ * When `referenceBounds` is supplied (e.g. macOS `agent-desktop` full virtual display
+ * `CGDisplayBounds`), coordinates are normalized against the full captured display instead
+ * of the individual window frame so non-maximized windows do not offset the cursor.
  */
-export function parseOpenCuCompanionCursor(ev: OpenCuCompanionEvent): BrowserCursorOverlay | undefined {
-  const win = ev.window;
+export function parseOpenCuCompanionCursor(
+  ev: OpenCuCompanionEvent,
+  referenceBounds?: { x: number; y: number; width: number; height: number },
+): BrowserCursorOverlay | undefined {
+  const ref =
+    referenceBounds && referenceBounds.width > 0 && referenceBounds.height > 0
+      ? referenceBounds
+      : ev.window && ev.window.width > 0 && ev.window.height > 0
+        ? ev.window
+        : undefined;
   const act = ev.action;
-  if (!win || !act || win.width <= 0 || win.height <= 0) return undefined;
+  if (!ref || !act) return undefined;
   const pt = act.point ?? act.to ?? act.from;
   if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return undefined;
   const op = act.kind || "click";
@@ -378,10 +452,10 @@ export function parseOpenCuCompanionCursor(ev: OpenCuCompanionEvent): BrowserCur
     x: pt.x,
     y: pt.y,
     ...(act.from ? { fromX: act.from.x, fromY: act.from.y } : {}),
-    originX: win.x,
-    originY: win.y,
-    refWidth: win.width,
-    refHeight: win.height,
+    originX: ref.x,
+    originY: ref.y,
+    refWidth: ref.width,
+    refHeight: ref.height,
     op,
     label: sanitizeCuActionLabel(op),
     at: typeof ev.ts === "number" && Number.isFinite(ev.ts) ? ev.ts : Date.now(),
@@ -424,11 +498,15 @@ function parseBoundsLike(raw: unknown): ElementBox | null {
 }
 
 /**
- * Extracts Android screen dimensions and indexed element bounds from OpenCU's
- * `_meta["opencu/screen"]` and `_meta["opencu/elements"]` metadata.
+ * Extracts Android physical screen dimensions (`_meta["opencu/screen"]`), scaled screenshot
+ * dimensions (`_meta["opencu/screenshot"]`), and indexed element bounds (`_meta["opencu/elements"]`).
+ *
+ * IMPORTANT: NEVER overwrites physical `screen` dimensions with scaled JPEG `_meta["opencu/screenshot"]`
+ * dimensions — ADB `input tap`/`swipe` requires physical screen coordinates!
  */
 export function extractAndroidMetaGeometry(meta: Record<string, unknown> | undefined): {
   screen?: { width: number; height: number; imageWidth?: number; imageHeight?: number };
+  screenshot?: { width: number; height: number };
   elements: Map<number, ElementBox>;
   displayId?: string;
 } {
@@ -454,6 +532,7 @@ export function extractAndroidMetaGeometry(meta: Record<string, unknown> | undef
   }
 
   let displayId: string | undefined;
+  let screenshot: { width: number; height: number } | undefined;
   const rawShot = meta["opencu/screenshot"];
   if (rawShot && typeof rawShot === "object") {
     const sh = rawShot as Record<string, unknown>;
@@ -463,11 +542,10 @@ export function extractAndroidMetaGeometry(meta: Record<string, unknown> | undef
     const sw = Number(sh.width);
     const shh = Number(sh.height);
     if (Number.isFinite(sw) && sw > 0 && Number.isFinite(shh) && shh > 0) {
+      screenshot = { width: sw, height: shh };
       if (screen) {
         screen.imageWidth = sw;
         screen.imageHeight = shh;
-      } else {
-        screen = { width: sw, height: shh, imageWidth: sw, imageHeight: shh };
       }
     }
   }
@@ -492,7 +570,12 @@ export function extractAndroidMetaGeometry(meta: Record<string, unknown> | undef
     }
   }
 
-  return { screen, elements, ...(displayId ? { displayId } : {}) };
+  return {
+    ...(screen ? { screen } : {}),
+    ...(screenshot ? { screenshot } : {}),
+    elements,
+    ...(displayId ? { displayId } : {}),
+  };
 }
 
 /**
@@ -553,36 +636,234 @@ function detectImageDimensions(buf: Buffer, mime: string): { width: number; heig
   return { width: 1280, height: 800 };
 }
 
-function detectErrorCodeFromContent(
+function extractMetaCodeValue(raw: unknown): string | undefined {
+  if (typeof raw === "string" && raw.trim()) return raw.trim();
+  if (raw === true) return "STOPPED_BY_PERSON";
+  if (raw && typeof raw === "object") {
+    const o = raw as Record<string, unknown>;
+    const candidate = o.code ?? o.stopCode ?? o.error ?? o.reason;
+    if (typeof candidate === "string" && /^[A-Z][A-Z0-9_]+$/.test(candidate.trim())) {
+      return candidate.trim();
+    }
+    if (o.stopped === true) return "STOPPED_BY_PERSON";
+  }
+  return undefined;
+}
+
+/**
+ * Extracts structured OpenCU error/stop codes safely:
+ * - Always respects explicit `_meta["opencu/stop"]` and `_meta["opencu/error"]`.
+ * - ONLY inspects text content when `isError === true`, constrained to line-start `^([A-Z][A-Z0-9_]+):`.
+ * - NEVER scans normal (`isError: false`) tool output text so reading logs/READMEs containing
+ *   `STOPPED_BY_PERSON` or `PERSON_ACTIVE` can never trigger a false kill-switch latch or handoff.
+ */
+export function detectErrorCodeFromContent(
   meta: Record<string, unknown> | undefined,
   content: Array<{ type: string; text?: string }> | undefined,
   isError: boolean,
-): { code?: string; message?: string } {
-  const metaErr = typeof meta?.["opencu/error"] === "string" ? meta["opencu/error"].trim() : undefined;
-  const textCombined = (content ?? [])
+): { code?: string; message?: string; fromMetaStop?: boolean } {
+  const textItems = (content ?? [])
     .filter((c) => c.type === "text" && typeof c.text === "string")
-    .map((c) => c.text!)
-    .join("\n")
-    .trim();
+    .map((c) => c.text!);
+  const textCombined = textItems.join("\n").trim();
 
+  const metaStop = extractMetaCodeValue(meta?.["opencu/stop"]);
+  if (metaStop) {
+    const rawStopObj = meta?.["opencu/stop"];
+    const stopMsg =
+      rawStopObj && typeof rawStopObj === "object" && typeof (rawStopObj as { message?: unknown }).message === "string"
+        ? (rawStopObj as { message: string }).message.trim()
+        : undefined;
+    return { code: metaStop, message: stopMsg || textCombined || metaStop, fromMetaStop: true };
+  }
+
+  const metaErr = extractMetaCodeValue(meta?.["opencu/error"]);
   if (metaErr) {
     return { code: metaErr, message: textCombined || metaErr };
   }
-  const stopMatch = /\b(STOPPED_BY_PERSON|USER_STOPPED|PERSON_ACTIVE|AGENT_DISPLAY_PERSON_ACTIVE|AGENT_DESKTOP_IDLE_STOPPED|SCREEN_LOCKED|OBSERVATION_REQUIRED|DEVICE_UNAVAILABLE|UNSUPPORTED_PLATFORM)\b/.exec(
-    textCombined,
-  );
-  if (stopMatch) {
-    return { code: stopMatch[1]!, message: textCombined };
-  }
+
   if (isError) {
-    const prefixMatch = /^([A-Z][A-Z0-9_]{2,40})\s*:/.exec(textCombined);
+    for (const itemText of textItems) {
+      const m = /^([A-Z][A-Z0-9_]+):/.exec(itemText.trim());
+      if (m?.[1]) {
+        return { code: m[1], message: textCombined };
+      }
+    }
+    const combinedMatch = /^([A-Z][A-Z0-9_]+):/.exec(textCombined);
     return {
-      code: prefixMatch?.[1] || "TOOL_ERROR",
+      code: combinedMatch?.[1] || "TOOL_ERROR",
       message: textCombined || "Computer Use tool returned an error",
     };
   }
+
   return {};
 }
+
+/**
+ * Extracts `displayID` / `displayId` / `agentDisplayID` from `agent_desktop start`
+ * JSON tool responses first, with a quote-aware fallback regex.
+ */
+export function extractDisplayIdFromToolContent(
+  content: Array<{ type: string; text?: string }> | undefined,
+  meta?: Record<string, unknown>,
+): string | undefined {
+  if (meta) {
+    if (meta["opencu/displayId"] !== undefined && meta["opencu/displayId"] !== null) {
+      const s = String(meta["opencu/displayId"]).trim();
+      if (/^\d+$/.test(s)) return s;
+    }
+    if (meta["opencu/display"] && typeof meta["opencu/display"] === "object") {
+      const d = meta["opencu/display"] as Record<string, unknown>;
+      const val = d.id ?? d.displayID ?? d.displayId;
+      if (val !== undefined && val !== null && /^\d+$/.test(String(val).trim())) return String(val).trim();
+    }
+    if (meta["opencu/agentDesktop"] && typeof meta["opencu/agentDesktop"] === "object") {
+      const ad = meta["opencu/agentDesktop"] as Record<string, unknown>;
+      const val = ad.displayID ?? ad.displayId ?? ad.agentDisplayID ?? ad.agentDisplayId;
+      if (val !== undefined && val !== null && /^\d+$/.test(String(val).trim())) return String(val).trim();
+    }
+  }
+
+  const texts = (content ?? [])
+    .filter((c) => c.type === "text" && typeof c.text === "string")
+    .map((c) => c.text!.trim())
+    .filter(Boolean);
+
+  for (const t of texts) {
+    try {
+      const parsed = JSON.parse(t) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const direct =
+          parsed.displayID ??
+          parsed.displayId ??
+          parsed.agentDisplayID ??
+          parsed.agentDisplayId ??
+          parsed.display_id ??
+          (parsed.display && typeof parsed.display === "object"
+            ? (parsed.display as Record<string, unknown>).id ??
+              (parsed.display as Record<string, unknown>).displayID ??
+              (parsed.display as Record<string, unknown>).displayId
+            : undefined);
+        if (direct !== undefined && direct !== null && /^\d+$/.test(String(direct).trim())) {
+          return String(direct).trim();
+        }
+      }
+    } catch {
+      // Fall through to quote-aware regex
+    }
+  }
+
+  const combined = texts.join("\n");
+  const dm = /["']?(?:agent)?display(?:ID|Id|_id|\s+id)?["']?\s*[:=]\s*["']?(\d+)["']?/i.exec(combined);
+  return dm?.[1];
+}
+
+function extractDisplayBoundsFromToolContent(
+  content: Array<{ type: string; text?: string }> | undefined,
+  meta?: Record<string, unknown>,
+): { x: number; y: number; width: number; height: number } | undefined {
+  if (meta) {
+    const fromDisp = meta["opencu/display"];
+    if (fromDisp && typeof fromDisp === "object") {
+      const d = fromDisp as Record<string, unknown>;
+      const b = parseBoundsLike(d.bounds ?? d.frame ?? d);
+      if (b) return b;
+    }
+    const fromAd = meta["opencu/agentDesktop"];
+    if (fromAd && typeof fromAd === "object") {
+      const ad = fromAd as Record<string, unknown>;
+      const b = parseBoundsLike(ad.displayBounds ?? ad.bounds ?? ad.frame);
+      if (b) return b;
+    }
+  }
+  for (const item of content ?? []) {
+    if (item.type !== "text" || typeof item.text !== "string") continue;
+    try {
+      const parsed = JSON.parse(item.text.trim()) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const b = parseBoundsLike(parsed.displayBounds ?? parsed.bounds ?? parsed.frame);
+        if (b) return b;
+      }
+    } catch {
+      // ignore non-JSON
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Extracts `consentPending` from `_meta["opencu/agentDesktop"]`.
+ * Returns:
+ * - `PortalComputerUseState["consentPending"]` when consent is pending
+ * - `null` when explicitly cleared (consent no longer pending / desktop active or stopped)
+ * - `undefined` when `_meta["opencu/agentDesktop"]` is absent or makes no consent assertion
+ */
+export function extractConsentPendingFromMeta(
+  meta: Record<string, unknown> | undefined,
+  fallbackApp?: string,
+): PortalComputerUseState["consentPending"] | null | undefined {
+  if (!meta || typeof meta !== "object") return undefined;
+  const rawAd = meta["opencu/agentDesktop"];
+  if (!rawAd || typeof rawAd !== "object") return undefined;
+  const ad = rawAd as Record<string, unknown>;
+
+  if (ad.consentPending === false || ad.consentPending === null || ad.consent === null) {
+    return null;
+  }
+  const rawConsentObj =
+    ad.consentPending && typeof ad.consentPending === "object"
+      ? (ad.consentPending as Record<string, unknown>)
+      : ad.consent && typeof ad.consent === "object"
+        ? (ad.consent as Record<string, unknown>)
+        : ad.consentPending === true || ad.state === "consent_pending" || ad.status === "consent_pending"
+          ? ad
+          : null;
+
+  if (rawConsentObj) {
+    if (rawConsentObj.pending === false) return null;
+    const now = Date.now();
+    const rawExp = Number(rawConsentObj.expiresAt ?? rawConsentObj.deadline ?? rawConsentObj.deadlineMs);
+    const rawTtl = Number(rawConsentObj.timeoutMs ?? rawConsentObj.ttlMs ?? 60_000);
+    const app =
+      (typeof rawConsentObj.app === "string" && rawConsentObj.app.trim()) ||
+      (typeof ad.app === "string" && ad.app.trim()) ||
+      fallbackApp ||
+      "桌面应用";
+    const windowTitle =
+      (typeof rawConsentObj.windowTitle === "string" && rawConsentObj.windowTitle.trim()) ||
+      (typeof ad.windowTitle === "string" && ad.windowTitle.trim()) ||
+      undefined;
+    return {
+      app,
+      ...(windowTitle ? { windowTitle } : {}),
+      requiresMove: Boolean(rawConsentObj.requiresMove ?? ad.requiresMove ?? true),
+      expiresAt:
+        Number.isFinite(rawExp) && rawExp > 0
+          ? rawExp
+          : now + (Number.isFinite(rawTtl) && rawTtl > 0 ? rawTtl : 60_000),
+    };
+  }
+
+  if (ad.state === "active" || ad.status === "active" || ad.running === false || ad.active === false) {
+    return null;
+  }
+  return undefined;
+}
+
+function parseAdbWmSizeOutput(stdout: string): { width: number; height: number } | null {
+  let override: { width: number; height: number } | null = null;
+  let physical: { width: number; height: number } | null = null;
+  for (const line of stdout.split(/\r?\n/)) {
+    const om = /Override size:\s*(\d+)x(\d+)/i.exec(line);
+    if (om) override = { width: Number(om[1]), height: Number(om[2]) };
+    const pm = /Physical size:\s*(\d+)x(\d+)/i.exec(line);
+    if (pm) physical = { width: Number(pm[1]), height: Number(pm[2]) };
+  }
+  const chosen = override ?? physical;
+  return chosen && chosen.width > 0 && chosen.height > 0 ? chosen : null;
+}
+
+const FATAL_STDERR_LINE_RE = /^(DEVICE_UNAVAILABLE|UNSUPPORTED_PLATFORM|UNSAFE_ENGINE_JAR|ENGINE_START_FAILED)\s*:\s*(.*)$/;
 
 function execRawBuffer(
   cmd: string,
@@ -870,11 +1151,15 @@ export class ComputerUseEngine {
 
   /**
    * Starts a zero-dep macOS AF_UNIX SOCK_DGRAM receiver for OpenCU's `OPENCU_EVENT_SOCK`
-   * using python3 when available. Gracefully degrades to undefined if unavailable.
+   * using python3 when available, awaiting `bind()` readiness before returning `sockPath`
+   * so the initial `connected` datagram is never lost.
    */
-  private startMacEventSockListener(s: CuSession): string | undefined {
+  private async startMacEventSockListener(s: CuSession): Promise<string | undefined> {
     const plat = this.opts.runtimeDeps?.platform ?? process.platform;
-    if (plat !== "darwin" || this.opts.enableMacEventSock === false || this.opts.spawnOpenCu) {
+    if (plat !== "darwin" || this.opts.enableMacEventSock === false) {
+      return undefined;
+    }
+    if (this.opts.spawnOpenCu && this.opts.enableMacEventSock !== true) {
       return undefined;
     }
     try {
@@ -895,6 +1180,8 @@ export class ComputerUseEngine {
         "s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)",
         "s.bind(p)",
         "os.chmod(p, 0o600)",
+        "sys.stdout.write('__OPENCU_SOCK_READY__\\n')",
+        "sys.stdout.flush()",
         "try:",
         "  while True:",
         "    data = s.recv(4096)",
@@ -918,32 +1205,58 @@ export class ComputerUseEngine {
       s.eventSockPath = sockPath;
       s.eventSockHelper = helper;
 
-      if (helper.stdout) {
-        const rl = createInterface({ input: helper.stdout });
-        s.eventSockRl = rl;
-        rl.on("line", (line) => {
-          const trimmed = line.trim();
-          if (!trimmed) return;
-          try {
-            const ev = JSON.parse(trimmed) as OpenCuCompanionEvent;
-            this.ingestCompanionEvent(s.sessionId, ev);
-          } catch {
-            // ignore malformed datagrams
+      const readyTimeoutMs = Math.max(200, this.opts.macEventSockReadyTimeoutMs ?? 2_000);
+      const ready = await new Promise<boolean>((resolveReady) => {
+        let settled = false;
+        const finish = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolveReady(ok);
+        };
+        const timer = setTimeout(() => finish(false), readyTimeoutMs);
+        timer.unref?.();
+
+        if (helper.stdout) {
+          const rl = createInterface({ input: helper.stdout });
+          s.eventSockRl = rl;
+          rl.on("line", (line) => {
+            const trimmed = line.trim();
+            if (!trimmed) return;
+            if (trimmed === "__OPENCU_SOCK_READY__") {
+              finish(true);
+              return;
+            }
+            try {
+              const ev = JSON.parse(trimmed) as OpenCuCompanionEvent;
+              this.ingestCompanionEvent(s.sessionId, ev);
+            } catch {
+              // ignore malformed datagrams
+            }
+          });
+        } else {
+          finish(false);
+        }
+
+        helper.on("error", () => {
+          finish(false);
+          this.teardownMacEventSock(s);
+        });
+        helper.on("exit", () => {
+          finish(false);
+          if (s.eventSockHelper === helper) {
+            s.eventSockHelper = null;
           }
         });
-      }
+      });
 
-      helper.on("error", () => {
+      if (!ready) {
         this.teardownMacEventSock(s);
-      });
-      helper.on("exit", () => {
-        if (s.eventSockHelper === helper) {
-          s.eventSockHelper = null;
-        }
-      });
-
+        return undefined;
+      }
       return sockPath;
     } catch {
+      this.teardownMacEventSock(s);
       return undefined;
     }
   }
@@ -978,6 +1291,15 @@ export class ComputerUseEngine {
     if (!s || !ev || typeof ev.event !== "string") return;
 
     if (ev.app?.name) s.targetApp = ev.app.name;
+    if (ev.display && ev.display.width > 0 && ev.display.height > 0) {
+      if (ev.display.id !== undefined) s.displayId = String(ev.display.id);
+      s.displayBounds = {
+        x: ev.display.x,
+        y: ev.display.y,
+        width: ev.display.width,
+        height: ev.display.height,
+      };
+    }
     if (ev.window && ev.window.width > 0 && ev.window.height > 0) {
       if (ev.window.id) s.windowId = String(ev.window.id);
       s.windowBounds = {
@@ -994,7 +1316,13 @@ export class ComputerUseEngine {
     }
 
     if (s.ownership === "agentWorking") {
-      const cursor = parseOpenCuCompanionCursor(ev);
+      // In macOS `agent-desktop` mode Portal captures the entire virtual display (`display:<id>`),
+      // so normalize global CG points against the virtual display bounds rather than the single window frame.
+      const refBounds =
+        s.platform === "macos" && s.mode === "agent-desktop" && s.displayBounds
+          ? s.displayBounds
+          : undefined;
+      const cursor = parseOpenCuCompanionCursor(ev, refBounds);
       if (cursor) {
         s.cursor = cursor;
         s.statusText = cursor.label;
@@ -1053,6 +1381,7 @@ export class ComputerUseEngine {
     const child = s.child;
     s.child = null;
     s.mcpInitialized = false;
+    s.cachedTools = undefined;
     s.stdoutRl?.close();
     s.stdoutRl = null;
     if (!child) return;
@@ -1062,6 +1391,7 @@ export class ComputerUseEngine {
     } catch {
       // ignore
     }
+    const closeTimeoutMs = Math.max(50, this.opts.closeChildTimeoutMs ?? DEFAULT_CU_CLOSE_TIMEOUT_MS);
     const killTimer = setTimeout(() => {
       try {
         if (!child.killed && child.exitCode === null) {
@@ -1070,8 +1400,11 @@ export class ComputerUseEngine {
       } catch {
         // ignore
       }
-    }, 1500);
+    }, closeTimeoutMs);
     killTimer.unref?.();
+    child.once("exit", () => {
+      clearTimeout(killTimer);
+    });
   }
 
   private async ensureMcpConnected(s: CuSession): Promise<void> {
@@ -1082,14 +1415,34 @@ export class ComputerUseEngine {
     if (s.child && s.mcpInitialized) return;
 
     const installation = discoverOpenCuRuntime(this.opts.runtimeDeps);
+    const identity = resolveOpenCuAgentIdentity(s.agentKey, s.sessionId);
     const baseEnv: NodeJS.ProcessEnv = {
       ...(this.opts.runtimeDeps?.env ?? process.env),
-      OPENCU_AGENT_ID: s.agentKey || s.sessionId,
-      OPENCU_AGENT_NAME: "Herdr Pocket",
-      OPENCU_AGENT_COLOR: "#F472B6",
+      OPENCU_AGENT_ID: identity.agentId,
+      OPENCU_AGENT_NAME: identity.agentName,
+      OPENCU_AGENT_COLOR: identity.agentColor,
     };
 
-    const eventSock = this.startMacEventSockListener(s);
+    // On Linux background services (e.g. systemd without DISPLAY), inject the discovered X11 DISPLAY.
+    if (s.platform === "linux") {
+      const portalSess = detectPortalSession(
+        this.opts.runtimeDeps?.captureDeps ?? {
+          platform: "linux",
+          env: baseEnv,
+        },
+      );
+      if (!baseEnv.DISPLAY && portalSess.env.DISPLAY) {
+        baseEnv.DISPLAY = portalSess.env.DISPLAY;
+      }
+      if (!baseEnv.XAUTHORITY && portalSess.env.XAUTHORITY) {
+        baseEnv.XAUTHORITY = portalSess.env.XAUTHORITY;
+      }
+      if (!baseEnv.DBUS_SESSION_BUS_ADDRESS && portalSess.env.DBUS_SESSION_BUS_ADDRESS) {
+        baseEnv.DBUS_SESSION_BUS_ADDRESS = portalSess.env.DBUS_SESSION_BUS_ADDRESS;
+      }
+    }
+
+    const eventSock = await this.startMacEventSockListener(s);
     if (eventSock) {
       baseEnv.OPENCU_EVENT_SOCK = eventSock;
     }
@@ -1113,7 +1466,21 @@ export class ComputerUseEngine {
       }
       const adbBin = discoverAdbBinary(this.opts.runtimeDeps);
       if (adbBin) baseEnv.ADB = adbBin;
-      const args = [...installation.androidArgs, ...(s.androidSerial ? ["--serial", s.androidSerial] : [])];
+      // Only pass `--elements` when the installed launcher explicitly declares support for it
+      // (upstream v0.9.2 `native-android/launcher.mjs` does not accept `--elements`).
+      let supportsElementsFlag = false;
+      if (installation.androidLauncher && existsSync(installation.androidLauncher)) {
+        try {
+          supportsElementsFlag = /--elements\b/.test(readFileSync(installation.androidLauncher, "utf8"));
+        } catch {
+          supportsElementsFlag = false;
+        }
+      }
+      const args = [
+        ...installation.androidArgs,
+        ...(s.androidSerial ? ["--serial", s.androidSerial] : []),
+        ...(supportsElementsFlag ? ["--elements"] : []),
+      ];
       child = spawn(installation.androidCommand, args, {
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
@@ -1135,11 +1502,33 @@ export class ComputerUseEngine {
 
     s.child = child;
     s.mcpInitialized = false;
+    s.cachedTools = undefined;
+
+    let stderrBuf = "";
+    let fatalStderr: { code: string; message: string } | null = null;
+    const stderrTail: string[] = [];
+
+    const ingestStderrLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line) return;
+      stderrTail.push(line);
+      if (stderrTail.length > 12) stderrTail.shift();
+      const stopHit = /\b(STOPPED_BY_PERSON|USER_STOPPED)\b/.exec(line);
+      if (stopHit) {
+        this.latchPersonStop(s, stopHit[1] as "STOPPED_BY_PERSON" | "USER_STOPPED", line.slice(0, 200));
+        return;
+      }
+      const fatalHit = FATAL_STDERR_LINE_RE.exec(line);
+      if (fatalHit?.[1]) {
+        fatalStderr = { code: fatalHit[1], message: line };
+      }
+    };
 
     const failPending = (reason: string, code = "PROCESS_EXITED") => {
       if (s.child === child) {
         s.child = null;
         s.mcpInitialized = false;
+        s.cachedTools = undefined;
       }
       s.stdoutRl?.close();
       s.stdoutRl = null;
@@ -1158,11 +1547,25 @@ export class ComputerUseEngine {
       }
     });
     child.stderr?.on("data", (chunk: Buffer) => {
-      const txt = chunk.toString("utf8").trim();
-      if (!txt) return;
-      const stopHit = /\b(STOPPED_BY_PERSON|USER_STOPPED)\b/.exec(txt);
-      if (stopHit) {
-        this.latchPersonStop(s, stopHit[1] as "STOPPED_BY_PERSON" | "USER_STOPPED", txt.slice(0, 200));
+      stderrBuf += chunk.toString("utf8");
+      let nl = stderrBuf.indexOf("\n");
+      while (nl >= 0) {
+        ingestStderrLine(stderrBuf.slice(0, nl));
+        stderrBuf = stderrBuf.slice(nl + 1);
+        nl = stderrBuf.indexOf("\n");
+      }
+      // Also inspect buffered partial line immediately for prompt stop/fatal propagation
+      if (stderrBuf.trim()) {
+        const partial = stderrBuf.trim();
+        const stopHit = /\b(STOPPED_BY_PERSON|USER_STOPPED)\b/.exec(partial);
+        if (stopHit) {
+          this.latchPersonStop(s, stopHit[1] as "STOPPED_BY_PERSON" | "USER_STOPPED", partial.slice(0, 200));
+        } else {
+          const fatalHit = FATAL_STDERR_LINE_RE.exec(partial);
+          if (fatalHit?.[1]) {
+            fatalStderr = { code: fatalHit[1], message: partial };
+          }
+        }
       }
     });
     child.on("error", (err) => {
@@ -1171,8 +1574,17 @@ export class ComputerUseEngine {
       }
     });
     child.on("exit", (code, signal) => {
+      if (stderrBuf.trim()) {
+        ingestStderrLine(stderrBuf);
+        stderrBuf = "";
+      }
       if (!s.stoppedPermanent && !s.closing) {
-        failPending(`OpenCU exited (code=${code ?? "null"}, signal=${signal ?? "none"})`, "PROCESS_EXITED");
+        if (fatalStderr) {
+          failPending(fatalStderr.message, fatalStderr.code);
+        } else {
+          const tailMsg = stderrTail.length > 0 ? ` — ${stderrTail.slice(-2).join(" | ").slice(0, 240)}` : "";
+          failPending(`OpenCU exited (code=${code ?? "null"}, signal=${signal ?? "none"})${tailMsg}`, "PROCESS_EXITED");
+        }
       }
     });
 
@@ -1273,10 +1685,77 @@ export class ComputerUseEngine {
     if (rawCode === "AGENT_DESKTOP_IDLE_STOPPED" || /\bAGENT_DESKTOP_IDLE_STOPPED\b/.test(serialized)) {
       s.mode = s.platform === "macos" ? "background" : "foreground";
       s.displayId = undefined;
+      s.displayBounds = undefined;
+      s.consentPending = undefined;
+      s.needsObservation = true;
       s.statusText = "虚拟桌面空闲自动关闭";
-      this.activeDesktopOwners.delete(s.target);
+      if (this.activeDesktopOwners.get(s.target) === s.sessionId) {
+        this.activeDesktopOwners.delete(s.target);
+      }
+      this.emitChanged(s);
+      return;
+    }
+
+    const consentFromNotif = extractConsentPendingFromMeta(
+      data ? { "opencu/agentDesktop": data["opencu/agentDesktop"] ?? data } : undefined,
+      s.targetApp,
+    );
+    if (consentFromNotif !== undefined) {
+      s.consentPending = consentFromNotif ?? undefined;
       this.emitChanged(s);
     }
+  }
+
+  /**
+   * Forwards an out-of-band MCP client notification (e.g. `notifications/cancelled`) directly
+   * to the live child stdin without blocking behind `s.queue`.
+   */
+  forwardMcpNotification(sessionId: string, method: string, params?: Record<string, unknown>): boolean {
+    const s = this.sessionsById.get(sessionId);
+    if (!s || !s.child?.stdin || s.child.stdin.destroyed) return false;
+    this.sendMcpNotification(s, method, params);
+    return true;
+  }
+
+  /**
+   * Finds any permanently stopped (`stoppedByPerson`) session for a target (or matching canonical
+   * agent key), used by the loopback agent bridge to prevent bypassing `STOPPED_BY_PERSON` /
+   * `USER_STOPPED` by switching `--agent` or `--session`.
+   */
+  findStoppedSessionForTarget(
+    rawTarget?: string,
+    canonicalAgentKey?: string,
+  ): { sessionId: string; stopCode: "STOPPED_BY_PERSON" | "USER_STOPPED"; target: string; agentKey?: string } | null {
+    let normTarget = "host";
+    try {
+      normTarget = this.normalizeTarget(rawTarget).target;
+    } catch {
+      normTarget = rawTarget?.trim() || "host";
+    }
+    const cleanCanonical = canonicalAgentKey?.trim();
+    for (const s of this.sessionsById.values()) {
+      if (!s.stoppedPermanent && s.ownership !== "stoppedByPerson") continue;
+      if (s.target !== normTarget) continue;
+      if (cleanCanonical && s.agentKey === cleanCanonical) {
+        return {
+          sessionId: s.sessionId,
+          stopCode: s.stopCode ?? "STOPPED_BY_PERSON",
+          target: s.target,
+          agentKey: s.agentKey,
+        };
+      }
+    }
+    for (const s of this.sessionsById.values()) {
+      if (!s.stoppedPermanent && s.ownership !== "stoppedByPerson") continue;
+      if (s.target !== normTarget) continue;
+      return {
+        sessionId: s.sessionId,
+        stopCode: s.stopCode ?? "STOPPED_BY_PERSON",
+        target: s.target,
+        agentKey: s.agentKey,
+      };
+    }
+    return null;
   }
 
   private sendMcpNotification(s: CuSession, method: string, params?: Record<string, unknown>): void {
@@ -1340,8 +1819,22 @@ export class ComputerUseEngine {
     const label = sanitizeCuActionLabel(tool, args);
 
     // 1. Coordinate-based actions (`x, y` or `from_x, from_y, to_x, to_y`)
-    const refW = s.lastObservedImageDims?.width ?? s.windowBounds?.width ?? s.androidScreen?.imageWidth ?? s.androidScreen?.width ?? 1280;
-    const refH = s.lastObservedImageDims?.height ?? s.windowBounds?.height ?? s.androidScreen?.imageHeight ?? s.androidScreen?.height ?? 800;
+    const refW =
+      s.lastObservedImageDims?.width ??
+      s.androidScreenshotDims?.width ??
+      (s.platform === "macos" && s.mode === "agent-desktop" ? s.displayBounds?.width : undefined) ??
+      s.windowBounds?.width ??
+      s.androidScreen?.imageWidth ??
+      s.androidScreen?.width ??
+      1280;
+    const refH =
+      s.lastObservedImageDims?.height ??
+      s.androidScreenshotDims?.height ??
+      (s.platform === "macos" && s.mode === "agent-desktop" ? s.displayBounds?.height : undefined) ??
+      s.windowBounds?.height ??
+      s.androidScreen?.imageHeight ??
+      s.androidScreen?.height ??
+      800;
 
     if (typeof args.to_x === "number" && typeof args.to_y === "number") {
       const cursor = normalizeCuCursor({
@@ -1497,9 +1990,83 @@ export class ComputerUseEngine {
       };
     }
 
+    const makeStoppedStatusReply = (): RpcResult<"cu.act"> => {
+      const code = s.stopCode ?? "STOPPED_BY_PERSON";
+      return {
+        ok: true,
+        sessionId: s.sessionId,
+        portalId: s.portalId,
+        platform: s.platform,
+        mode: s.mode,
+        ownership: "stoppedByPerson",
+        tool,
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              active: false,
+              running: false,
+              stopped: true,
+              stopCode: code,
+              mode: s.mode,
+              ownership: "stoppedByPerson",
+              displayId: null,
+            }),
+          },
+        ],
+        meta: {
+          "opencu/agentDesktop": { active: false, running: false, stopped: true, stopCode: code },
+        },
+        durationMs: Date.now() - t0,
+      };
+    };
+
+    const makeOwnershipBlockedReply = (): RpcResult<"cu.act"> | null => {
+      if (actor !== "agent") return null;
+      if (s.ownership === "user") {
+        return {
+          ok: false,
+          sessionId: s.sessionId,
+          portalId: s.portalId,
+          platform: s.platform,
+          mode: s.mode,
+          ownership: "user",
+          tool,
+          isError: true,
+          errorCode: "USER_TAKEN_OVER",
+          errorMessage: "USER_TAKEN_OVER: 当前会话正由人工接管，AI 已暂停操作，请等待用户点击「交还 AI」。",
+          durationMs: Date.now() - t0,
+        };
+      }
+      if (s.ownership === "agentHandoff") {
+        const handoffCode =
+          s.handoffReason === "PERSON_ACTIVE" || s.handoffReason === "AGENT_DISPLAY_PERSON_ACTIVE"
+            ? s.handoffReason
+            : "AGENT_HANDOFF_PENDING";
+        return {
+          ok: false,
+          sessionId: s.sessionId,
+          portalId: s.portalId,
+          platform: s.platform,
+          mode: s.mode,
+          ownership: "agentHandoff",
+          tool,
+          isError: true,
+          errorCode: handoffCode,
+          errorMessage: `${handoffCode}: 当前会话已移交人工处理 (agentHandoff)，AI 已暂停操控，请等待用户接管或点击「交还 AI」。`,
+          durationMs: Date.now() - t0,
+        };
+      }
+      return null;
+    };
+
     // 1. Hard Human Kill-Switch Latch check (NEVER bypass or auto-reconnect)
     const isStatusOnlyDesktop = tool === "agent_desktop" && args.action === "status";
-    if ((s.stoppedPermanent || s.ownership === "stoppedByPerson") && !isStatusOnlyDesktop) {
+    const isControlLaneDesktop = tool === "agent_desktop" && (args.action === "status" || args.action === "stop");
+    if (s.stoppedPermanent || s.ownership === "stoppedByPerson") {
+      if (isStatusOnlyDesktop) {
+        return makeStoppedStatusReply();
+      }
       const code = s.stopCode ?? "STOPPED_BY_PERSON";
       return {
         ok: false,
@@ -1516,21 +2083,10 @@ export class ComputerUseEngine {
       };
     }
 
-    // 2. Human Takeover gate: block AI calls while human owns the session
-    if (actor === "agent" && s.ownership === "user") {
-      return {
-        ok: false,
-        sessionId: s.sessionId,
-        portalId: s.portalId,
-        platform: s.platform,
-        mode: s.mode,
-        ownership: "user",
-        tool,
-        isError: true,
-        errorCode: "USER_TAKEN_OVER",
-        errorMessage: "USER_TAKEN_OVER: 当前会话正由人工接管，AI 已暂停操作，请等待用户点击「交还 AI」。",
-        durationMs: Date.now() - t0,
-      };
+    // 2. Human Takeover / Agent Handoff gate: block AI calls while human owns or awaits handoff
+    if (!isStatusOnlyDesktop) {
+      const blocked = makeOwnershipBlockedReply();
+      if (blocked) return blocked;
     }
 
     // 3. Post-resume fresh observation gate: reject coordinate/index mutations until fresh `get_app_state`
@@ -1550,49 +2106,16 @@ export class ComputerUseEngine {
       };
     }
 
-    // 4. Single-owner concurrency locks (app mutation & agent_desktop exclusivity)
     const appArg = typeof args.app === "string" ? args.app.trim() : undefined;
     const appLockKey = appArg && MUTATION_TOOLS.has(tool) ? `${s.target}|${appArg.toLowerCase()}` : null;
-    if (appLockKey) {
-      const owner = this.activeAppOwners.get(appLockKey);
-      if (owner && owner !== s.sessionId) {
-        return {
-          ok: false,
-          sessionId: s.sessionId,
-          portalId: s.portalId,
-          platform: s.platform,
-          mode: s.mode,
-          ownership: s.ownership,
-          tool,
-          isError: true,
-          errorCode: "CONCURRENT_SESSION_CONFLICT",
-          errorMessage: `CONCURRENT_SESSION_CONFLICT: 应用 "${appArg}" 正在被会话 ${owner} 操作，禁止多会话并发修改同一应用。`,
-          durationMs: Date.now() - t0,
-        };
-      }
-    }
-    if (tool === "agent_desktop" && args.action === "start") {
-      const desktopOwner = this.activeDesktopOwners.get(s.target);
-      if (desktopOwner && desktopOwner !== s.sessionId) {
-        return {
-          ok: false,
-          sessionId: s.sessionId,
-          portalId: s.portalId,
-          platform: s.platform,
-          mode: s.mode,
-          ownership: s.ownership,
-          tool,
-          isError: true,
-          errorCode: "CONCURRENT_SESSION_CONFLICT",
-          errorMessage: `CONCURRENT_SESSION_CONFLICT: 目标 ${s.target} 的虚拟桌面已由会话 ${desktopOwner} 占用。`,
-          durationMs: Date.now() - t0,
-        };
-      }
-    }
+    const isDesktopStart = tool === "agent_desktop" && args.action === "start";
 
-    return this.enqueue(s, async () => {
-      // Re-check gates inside serialized queue (in case takeover/stop happened while queued!)
+    const executeToolCall = async (): Promise<RpcResult<"cu.act">> => {
+      // Re-check gates inside serialized critical section (in case takeover/handoff/stop happened while queued!)
       if (s.stoppedPermanent || s.ownership === "stoppedByPerson") {
+        if (isStatusOnlyDesktop) {
+          return makeStoppedStatusReply();
+        }
         const code = s.stopCode ?? "STOPPED_BY_PERSON";
         return {
           ok: false,
@@ -1608,20 +2131,9 @@ export class ComputerUseEngine {
           durationMs: Date.now() - t0,
         };
       }
-      if (actor === "agent" && s.ownership === "user") {
-        return {
-          ok: false,
-          sessionId: s.sessionId,
-          portalId: s.portalId,
-          platform: s.platform,
-          mode: s.mode,
-          ownership: "user",
-          tool,
-          isError: true,
-          errorCode: "USER_TAKEN_OVER",
-          errorMessage: "USER_TAKEN_OVER: 当前会话正由人工接管。",
-          durationMs: Date.now() - t0,
-        };
+      if (!isStatusOnlyDesktop) {
+        const blocked = makeOwnershipBlockedReply();
+        if (blocked) return blocked;
       }
       if (s.needsObservation && MUTATION_TOOLS.has(tool)) {
         return {
@@ -1639,8 +2151,57 @@ export class ComputerUseEngine {
         };
       }
 
+      // 4. Atomic single-owner lock check-and-acquire with ZERO `await` between check and `Map.set()`
+      //    so concurrent sessions cannot race past `activeAppOwners` or `activeDesktopOwners` (TOCTOU fix).
+      let acquiredAppLock = false;
+      let acquiredDesktopLock = false;
+      let hadDesktopLockBefore = false;
+      if (appLockKey) {
+        const owner = this.activeAppOwners.get(appLockKey);
+        if (owner && owner !== s.sessionId) {
+          return {
+            ok: false,
+            sessionId: s.sessionId,
+            portalId: s.portalId,
+            platform: s.platform,
+            mode: s.mode,
+            ownership: s.ownership,
+            tool,
+            isError: true,
+            errorCode: "CONCURRENT_SESSION_CONFLICT",
+            errorMessage: `CONCURRENT_SESSION_CONFLICT: 应用 "${appArg}" 正在被会话 ${owner} 操作，禁止多会话并发修改同一应用。`,
+            durationMs: Date.now() - t0,
+          };
+        }
+        this.activeAppOwners.set(appLockKey, s.sessionId);
+        acquiredAppLock = true;
+      }
+      if (isDesktopStart) {
+        const desktopOwner = this.activeDesktopOwners.get(s.target);
+        if (desktopOwner && desktopOwner !== s.sessionId) {
+          if (acquiredAppLock && appLockKey && this.activeAppOwners.get(appLockKey) === s.sessionId) {
+            this.activeAppOwners.delete(appLockKey);
+          }
+          return {
+            ok: false,
+            sessionId: s.sessionId,
+            portalId: s.portalId,
+            platform: s.platform,
+            mode: s.mode,
+            ownership: s.ownership,
+            tool,
+            isError: true,
+            errorCode: "CONCURRENT_SESSION_CONFLICT",
+            errorMessage: `CONCURRENT_SESSION_CONFLICT: 目标 ${s.target} 的虚拟桌面已由会话 ${desktopOwner} 占用。`,
+            durationMs: Date.now() - t0,
+          };
+        }
+        hadDesktopLockBefore = desktopOwner === s.sessionId;
+        this.activeDesktopOwners.set(s.target, s.sessionId);
+        acquiredDesktopLock = true;
+      }
+
       if (appArg) s.targetApp = appArg;
-      if (appLockKey) this.activeAppOwners.set(appLockKey, s.sessionId);
 
       try {
         await this.ensureMcpConnected(s);
@@ -1666,42 +2227,70 @@ export class ComputerUseEngine {
         const meta = rawRes?._meta && typeof rawRes._meta === "object" ? rawRes._meta : undefined;
         const isError = Boolean(rawRes?.isError);
 
-        // Extract Android geometry & display metadata
+        // Extract Android geometry & display metadata without overwriting physical screen with scaled JPEG dims
         const androidGeo = extractAndroidMetaGeometry(meta);
         if (androidGeo.screen) s.androidScreen = androidGeo.screen;
+        if (androidGeo.screenshot) {
+          s.androidScreenshotDims = androidGeo.screenshot;
+          if (s.androidScreen) {
+            s.androidScreen.imageWidth = androidGeo.screenshot.width;
+            s.androidScreen.imageHeight = androidGeo.screenshot.height;
+          }
+        }
         if (androidGeo.elements.size > 0) s.androidElements = androidGeo.elements;
         if (androidGeo.displayId) s.displayId = androidGeo.displayId;
 
-        // Extract desktop window / display metadata if provided
+        // Extract desktop window / display / consentPending metadata if provided
         if (meta) {
-          if (meta["opencu/displayId"] !== undefined) s.displayId = String(meta["opencu/displayId"]);
-          if (meta["opencu/display"] && typeof meta["opencu/display"] === "object") {
-            const d = meta["opencu/display"] as Record<string, unknown>;
-            if (d.id !== undefined) s.displayId = String(d.id);
-          }
+          const metaDid = extractDisplayIdFromToolContent(undefined, meta);
+          if (metaDid) s.displayId = metaDid;
+          const metaDispBounds = extractDisplayBoundsFromToolContent(undefined, meta);
+          if (metaDispBounds) s.displayBounds = metaDispBounds;
           if (meta["opencu/window"] && typeof meta["opencu/window"] === "object") {
             const w = meta["opencu/window"] as Record<string, unknown>;
             if (w.id !== undefined) s.windowId = String(w.id);
             const box = parseBoundsLike(w);
             if (box) s.windowBounds = box;
           }
+          const consent = extractConsentPendingFromMeta(meta, s.targetApp);
+          if (consent !== undefined) {
+            s.consentPending = consent ?? undefined;
+          }
         }
 
         // Track agent_desktop lifecycle transitions
-        if (tool === "agent_desktop" && !isError) {
-          if (args.action === "start") {
-            s.mode = "agent-desktop";
-            this.activeDesktopOwners.set(s.target, s.sessionId);
-            // Parse displayId from text if not in _meta
-            if (!s.displayId) {
-              const txt = content.map((c) => c.text ?? "").join("\n");
-              const dm = /display(?:Id|_id|\s+id)?[:=\s]+(\d+)/i.exec(txt);
-              if (dm?.[1]) s.displayId = dm[1];
+        if (tool === "agent_desktop") {
+          if (isDesktopStart) {
+            if (isError) {
+              if (acquiredDesktopLock && !hadDesktopLockBefore && this.activeDesktopOwners.get(s.target) === s.sessionId) {
+                this.activeDesktopOwners.delete(s.target);
+              }
+            } else {
+              s.mode = "agent-desktop";
+              this.activeDesktopOwners.set(s.target, s.sessionId);
+              const parsedDid = extractDisplayIdFromToolContent(content, meta);
+              if (parsedDid) s.displayId = parsedDid;
+              const parsedBounds = extractDisplayBoundsFromToolContent(content, meta);
+              if (parsedBounds) s.displayBounds = parsedBounds;
+              if (s.platform === "macos" && s.displayId && !s.displayBounds && this.opts.resolveDisplayBounds) {
+                try {
+                  const resolved = await this.opts.resolveDisplayBounds(s.displayId);
+                  if (resolved && resolved.width > 0 && resolved.height > 0) {
+                    s.displayBounds = resolved;
+                  }
+                } catch {
+                  // ignore display bounds lookup errors
+                }
+              }
             }
-          } else if (args.action === "stop") {
+          } else if (args.action === "stop" && !isError) {
             s.mode = s.platform === "macos" ? "background" : "foreground";
             s.displayId = undefined;
-            this.activeDesktopOwners.delete(s.target);
+            s.displayBounds = undefined;
+            s.consentPending = undefined;
+            if (this.activeDesktopOwners.get(s.target) === s.sessionId) {
+              this.activeDesktopOwners.delete(s.target);
+            }
           }
         }
 
@@ -1733,7 +2322,13 @@ export class ComputerUseEngine {
           }
         }
 
-        // Inspect errors & hard stop codes
+        // Inspect `_meta["opencu/actionOutcome"] === "unknown"` (force re-observation, forbid replay)
+        const outcomeUnknown = meta?.["opencu/actionOutcome"] === "unknown";
+        if (outcomeUnknown) {
+          s.needsObservation = true;
+        }
+
+        // Inspect structured errors & hard stop codes (`_meta["opencu/stop"]`, `_meta["opencu/error"]`, or `isError: true`)
         const detectedErr = detectErrorCodeFromContent(meta, content, isError);
         if (detectedErr.code && STOP_ERROR_CODES.has(detectedErr.code)) {
           this.latchPersonStop(
@@ -1759,6 +2354,36 @@ export class ComputerUseEngine {
           };
         }
 
+        if (detectedErr.code === "AGENT_DESKTOP_IDLE_STOPPED") {
+          s.mode = s.platform === "macos" ? "background" : "foreground";
+          s.displayId = undefined;
+          s.displayBounds = undefined;
+          s.consentPending = undefined;
+          s.needsObservation = true;
+          s.statusText = "虚拟桌面空闲自动关闭";
+          if (this.activeDesktopOwners.get(s.target) === s.sessionId) {
+            this.activeDesktopOwners.delete(s.target);
+          }
+          this.emitChanged(s);
+          return {
+            ok: false,
+            sessionId: s.sessionId,
+            portalId: s.portalId,
+            platform: s.platform,
+            mode: s.mode,
+            ownership: s.ownership,
+            tool,
+            content,
+            ...(meta ? { meta } : {}),
+            isError: true,
+            errorCode: "AGENT_DESKTOP_IDLE_STOPPED",
+            errorMessage: detectedErr.message || "AGENT_DESKTOP_IDLE_STOPPED: 虚拟桌面因空闲已自动关闭",
+            ...(screenshotBase64 ? { screenshotBase64 } : {}),
+            durationMs: Date.now() - t0,
+          };
+        }
+
+        const effectiveIsError = isError || Boolean(detectedErr.fromMetaStop);
         if (detectedErr.code === "PERSON_ACTIVE" || detectedErr.code === "AGENT_DISPLAY_PERSON_ACTIVE") {
           s.ownership = "agentHandoff";
           s.handoffReason = detectedErr.code;
@@ -1767,7 +2392,9 @@ export class ComputerUseEngine {
         } else if (detectedErr.code === "SCREEN_LOCKED") {
           s.handoffReason = "SCREEN_LOCKED";
           s.statusText = "屏幕已锁定";
-        } else if (!isError && OBSERVATION_TOOLS.has(tool)) {
+        } else if (outcomeUnknown) {
+          s.statusText = "操作结果未知（需重新观察界面）";
+        } else if (!effectiveIsError && OBSERVATION_TOOLS.has(tool)) {
           // Fresh get_app_state clears post-resume observation requirement!
           if (tool === "get_app_state" || tool === "get_screen_state" || tool === "observe") {
             s.needsObservation = false;
@@ -1780,7 +2407,7 @@ export class ComputerUseEngine {
         this.emitChanged(s);
 
         return {
-          ok: !isError,
+          ok: !effectiveIsError,
           sessionId: s.sessionId,
           portalId: s.portalId,
           platform: s.platform,
@@ -1789,14 +2416,17 @@ export class ComputerUseEngine {
           tool,
           content,
           ...(meta ? { meta } : {}),
-          ...(isError ? { isError: true } : {}),
+          ...(effectiveIsError ? { isError: true } : {}),
           ...(detectedErr.code ? { errorCode: detectedErr.code } : {}),
-          ...(detectedErr.message && isError ? { errorMessage: detectedErr.message } : {}),
+          ...(detectedErr.message && effectiveIsError ? { errorMessage: detectedErr.message } : {}),
           ...(screenshotBase64 ? { screenshotBase64 } : {}),
           ...(s.cursor ? { cursor: s.cursor } : {}),
           durationMs: Date.now() - t0,
         };
       } catch (err) {
+        if (acquiredDesktopLock && !hadDesktopLockBefore && this.activeDesktopOwners.get(s.target) === s.sessionId) {
+          this.activeDesktopOwners.delete(s.target);
+        }
         const code = typeof (err as { code?: unknown })?.code === "string" ? String((err as { code: string }).code) : "RUNTIME_ERROR";
         const msg = err instanceof Error ? err.message : String(err);
         if (STOP_ERROR_CODES.has(code)) {
@@ -1816,15 +2446,24 @@ export class ComputerUseEngine {
           durationMs: Date.now() - t0,
         };
       } finally {
-        if (appLockKey && this.activeAppOwners.get(appLockKey) === s.sessionId) {
+        if (acquiredAppLock && appLockKey && this.activeAppOwners.get(appLockKey) === s.sessionId) {
           this.activeAppOwners.delete(appLockKey);
         }
       }
-    });
+    };
+
+    // Control-lane multiplexing: if child is already initialized (e.g. blocked on a 60s macOS consent card),
+    // dispatch `agent_desktop status/stop` immediately without head-of-line blocking behind `s.queue`.
+    if (isControlLaneDesktop && s.child && s.mcpInitialized) {
+      return executeToolCall();
+    }
+    return this.enqueue(s, executeToolCall);
   }
 
   /**
    * Lists MCP tools & server instructions for a persistent session (used by `hrp cu mcp`).
+   * Loops on `nextCursor` pagination (required for Android OpenCU's 8-tools-per-page responses)
+   * and resets `s.cachedTools` whenever the child subprocess restarts/reconnects.
    */
   async listSessionTools(params?: {
     sessionId?: string;
@@ -1844,10 +2483,28 @@ export class ComputerUseEngine {
     return this.enqueue(s, async () => {
       await this.ensureMcpConnected(s);
       if (!s.cachedTools) {
-        const res = (await this.sendMcpRequest(s, "tools/list", {}, Math.min(30_000, this.resolveCallTimeoutMs()))) as
-          | { tools?: Array<Record<string, unknown>> }
-          | undefined;
-        s.cachedTools = Array.isArray(res?.tools) ? res.tools : [];
+        const allTools: Array<Record<string, unknown>> = [];
+        const seenCursors = new Set<string>();
+        let cursor: string | undefined;
+        for (let page = 0; page < 50; page += 1) {
+          const reqParams = cursor ? { cursor } : {};
+          const res = (await this.sendMcpRequest(
+            s,
+            "tools/list",
+            reqParams,
+            Math.min(30_000, this.resolveCallTimeoutMs()),
+          )) as
+            | { tools?: Array<Record<string, unknown>>; nextCursor?: string }
+            | undefined;
+          if (Array.isArray(res?.tools)) {
+            allTools.push(...res.tools);
+          }
+          const next = typeof res?.nextCursor === "string" && res.nextCursor.trim() ? res.nextCursor.trim() : undefined;
+          if (!next || seenCursors.has(next)) break;
+          seenCursors.add(next);
+          cursor = next;
+        }
+        s.cachedTools = allTools;
       }
       return {
         sessionId: s.sessionId,
@@ -2027,6 +2684,36 @@ export class ComputerUseEngine {
     const adb = discoverAdbBinary(this.opts.runtimeDeps) ?? "adb";
     const execBin = this.opts.execBin ?? this.opts.runtimeDeps?.execBin ?? defaultRuntimeExec;
     const displayArgs = s.displayId && /^\d+$/.test(s.displayId) ? ["-d", s.displayId] : [];
+
+    // Resolve physical Android display resolution via `_meta["opencu/screen"]` or `adb shell wm size`
+    // (NEVER use scaled JPEG `_meta["opencu/screenshot"]` dimensions for `adb shell input tap/swipe`!)
+    if (!s.androidScreen) {
+      const wmArgs =
+        s.displayId && /^\d+$/.test(s.displayId) && s.displayId !== "0"
+          ? ["-s", s.androidSerial, "shell", "wm", "size", "-d", s.displayId]
+          : ["-s", s.androidSerial, "shell", "wm", "size"];
+      let wmRes = await execBin(adb, wmArgs, 3_000, this.opts.runtimeDeps?.env).catch(() => null);
+      let dims = wmRes?.code === 0 ? parseAdbWmSizeOutput(wmRes.stdout) : null;
+      if (!dims && displayArgs.length > 0) {
+        wmRes = await execBin(
+          adb,
+          ["-s", s.androidSerial, "shell", "wm", "size"],
+          3_000,
+          this.opts.runtimeDeps?.env,
+        ).catch(() => null);
+        dims = wmRes?.code === 0 ? parseAdbWmSizeOutput(wmRes.stdout) : null;
+      }
+      if (dims) {
+        s.androidScreen = {
+          width: dims.width,
+          height: dims.height,
+          ...(s.androidScreenshotDims
+            ? { imageWidth: s.androidScreenshotDims.width, imageHeight: s.androidScreenshotDims.height }
+            : {}),
+        };
+      }
+    }
+
     const screenW = s.androidScreen?.width ?? s.lastFrame?.width ?? 1080;
     const screenH = s.androidScreen?.height ?? s.lastFrame?.height ?? 2400;
     const toPx = (nx: number, ny: number) => ({
@@ -2035,8 +2722,53 @@ export class ComputerUseEngine {
     });
 
     if (input.type === "pointer") {
+      const pt = toPx(input.nx, input.ny);
+      if (input.action === "move") {
+        s.androidLastPointer = pt;
+        return { handled: true };
+      }
+      if (input.action === "down") {
+        s.androidDragStart = { x: pt.x, y: pt.y, at: Date.now() };
+        s.androidDragSwiped = false;
+        s.androidLastPointer = pt;
+        return { handled: true };
+      }
+      if (input.action === "up") {
+        const start = s.androidDragStart;
+        const alreadySwiped = Boolean(s.androidDragSwiped);
+        s.androidDragStart = undefined;
+        s.androidDragSwiped = false;
+        s.androidLastPointer = pt;
+        if (start && !alreadySwiped) {
+          const dist = Math.hypot(pt.x - start.x, pt.y - start.y);
+          if (dist >= 8) {
+            const durMs = Math.max(120, Math.min(600, Date.now() - start.at));
+            await execBin(
+              adb,
+              [
+                "-s",
+                s.androidSerial,
+                "shell",
+                "input",
+                ...displayArgs,
+                "swipe",
+                String(start.x),
+                String(start.y),
+                String(pt.x),
+                String(pt.y),
+                String(durMs),
+              ],
+              5_000,
+              this.opts.runtimeDeps?.env,
+            );
+          }
+        }
+        return { handled: true };
+      }
       if (input.action === "click" || input.action === "dblclick") {
-        const pt = toPx(input.nx, input.ny);
+        s.androidDragStart = undefined;
+        s.androidDragSwiped = false;
+        s.androidLastPointer = pt;
         await execBin(
           adb,
           ["-s", s.androidSerial, "shell", "input", ...displayArgs, "tap", String(pt.x), String(pt.y)],
@@ -2054,13 +2786,40 @@ export class ComputerUseEngine {
         return { handled: true };
       }
       if (input.action === "drag") {
-        const pt = toPx(input.nx, input.ny);
+        const rawInput = input as { fromNx?: number; fromNy?: number; durationMs?: number };
+        const fromPt =
+          typeof rawInput.fromNx === "number" && typeof rawInput.fromNy === "number"
+            ? toPx(rawInput.fromNx, rawInput.fromNy)
+            : s.androidDragStart
+              ? { x: s.androidDragStart.x, y: s.androidDragStart.y }
+              : s.androidLastPointer
+                ? { x: s.androidLastPointer.x, y: s.androidLastPointer.y }
+                : { x: pt.x, y: pt.y };
+        const durMs =
+          typeof rawInput.durationMs === "number" && Number.isFinite(rawInput.durationMs)
+            ? Math.max(80, Math.min(2000, Math.round(rawInput.durationMs)))
+            : 220;
         await execBin(
           adb,
-          ["-s", s.androidSerial, "shell", "input", ...displayArgs, "tap", String(pt.x), String(pt.y)],
+          [
+            "-s",
+            s.androidSerial,
+            "shell",
+            "input",
+            ...displayArgs,
+            "swipe",
+            String(fromPt.x),
+            String(fromPt.y),
+            String(pt.x),
+            String(pt.y),
+            String(durMs),
+          ],
           5_000,
           this.opts.runtimeDeps?.env,
         );
+        s.androidDragSwiped = true;
+        s.androidDragStart = { x: pt.x, y: pt.y, at: Date.now() };
+        s.androidLastPointer = pt;
         return { handled: true };
       }
       return { handled: true };
@@ -2094,14 +2853,57 @@ export class ComputerUseEngine {
     }
 
     if (input.type === "text" && input.text) {
-      const escaped = escapeAndroidInputText(input.text);
-      await execBin(
+      // Android `adb shell input text` ONLY supports printable ASCII; sending UTF-8/CJK directly
+      // silently drops or corrupts characters.
+      if (/^[\x20-\x7e]+$/.test(input.text)) {
+        const escaped = escapeAndroidInputText(input.text);
+        await execBin(
+          adb,
+          ["-s", s.androidSerial, "shell", "input", ...displayArgs, "text", escaped],
+          5_000,
+          this.opts.runtimeDeps?.env,
+        );
+        return { handled: true };
+      }
+
+      // Non-ASCII / Unicode / multiline text: prefer live OpenCU Android `paste` tool (clipboard + KEYCODE_PASTE)
+      if (s.child && s.mcpInitialized) {
+        try {
+          const res = (await this.sendMcpRequest(
+            s,
+            "tools/call",
+            {
+              name: "paste",
+              arguments: {
+                app: s.targetApp || "current",
+                text: input.text,
+                format: "text",
+              },
+            },
+            10_000,
+          )) as { isError?: boolean } | undefined;
+          if (!res?.isError) {
+            return { handled: true };
+          }
+        } catch {
+          // Fall through to ADBKeyboard base64 broadcast check
+        }
+      }
+
+      // Secondary safe fallback: ADBKeyboard base64 broadcast (never silently corrupt via `input text`)
+      const b64 = Buffer.from(input.text, "utf8").toString("base64");
+      const bc = await execBin(
         adb,
-        ["-s", s.androidSerial, "shell", "input", ...displayArgs, "text", escaped],
+        ["-s", s.androidSerial, "shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", b64],
         5_000,
         this.opts.runtimeDeps?.env,
+      ).catch(() => null);
+      if (bc && bc.code === 0 && /result=-1\b/i.test(bc.stdout)) {
+        return { handled: true };
+      }
+      throw new Error(
+        "ANDROID_NON_ASCII_INPUT_UNSUPPORTED: Android `adb shell input text` 仅支持 ASCII，无法直接输入中文/Unicode；请保持 OpenCU 引擎在线以通过剪贴板粘贴，或安装 ADBKeyboard。",
       );
-      return { handled: true };
     }
 
     if (input.type === "key" && input.key) {

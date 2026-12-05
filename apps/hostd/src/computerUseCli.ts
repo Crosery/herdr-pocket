@@ -23,12 +23,15 @@ import {
   ComputerUsePluginError,
   getComputerUseDevices,
   getComputerUseStatus,
-  getResidentComputerUseEngine,
+  hasLiveComputerUseBridge,
   listComputerUseTools,
+  resolveCanonicalEnvAgentKey,
   runComputerUseAct,
   runComputerUseDoctorPlugin,
   runComputerUseInstall,
+  sendComputerUseMcpNotification,
   shutdownComputerUsePlugin,
+  subscribeComputerUseNotifications,
   usedStandaloneComputerUseEngine,
 } from "./computerUsePlugin.ts";
 import { OPENCU_UPSTREAM, OPENCU_VERSION } from "./computerUseRuntime.ts";
@@ -132,24 +135,24 @@ const CU_HELP_GROUPS: readonly CuHelpGroup[] = [
 
 const CU_SUBCOMMAND_HELP: Record<string, string> = {
   status: "cu status [--devices] [--json]   Inspect Computer Use plugin, OpenCU runtime, and active sessions.",
-  doctor: "cu doctor [--target host|android:<serial>] [--json]   Check OS/arch, permissions, virtual desktop, and ADB.",
-  install: "cu install [--version 0.9.2] [--force] [--no-android]   Install pinned Daily-AC/opencu runtime with SHA-256 verification.",
+  doctor: "cu doctor [--target host|android:<serial>] [--serial <serial>] [--json]   Check OS/arch, permissions, virtual desktop, and ADB.",
+  install: "cu install [--version 0.9.2] [--force] [--no-android]   Install pinned Daily-AC/opencu runtime (interactive human TTY only).",
   devices: "cu devices [--json]   List local host desktop and connected Android 14+ (API 34+) ADB devices.",
   sessions: "cu sessions [--json]   List persistent Computer Use sessions.",
   desktop: "cu desktop start|stop|status [--target ...]   Manage isolated Agent Desktop / virtual display.",
   apps: "cu apps [--target ...]   List visible/running applications (`list_apps`).",
   state: "cu state <app> [--screenshot] [--scope <N>] [--wait <text>] [--wait-timeout <ms>] [--no-diff] [--save-as <path>]",
-  click: "cu click <app> [<index> | --x <N> --y <N>] [--button left|right|middle] [--count 1..3] [--key <mod>] [--duration <s>]",
-  drag: "cu drag <app> <fromX> <fromY> <toX> <toY>",
-  type: "cu type <app> <text...>   Type Unicode text (`type_text`).",
-  paste: "cu paste <app> <text...> [--format text|md|html]   Paste text/Markdown/HTML (`paste`).",
-  key: "cu key <app> <key> [--duration <s>]   Press key or chord (`press_key`, e.g. Return, ctrl+a, super+s).",
-  scroll: "cu scroll <app> <up|down|left|right> [<index> | --x <N> --y <N>] [--pages <N>]",
-  "set-value": "cu set-value <app> <index> <value...>   Set value on a settable element (`set_value`).",
-  "select-text": "cu select-text <app> <index> <text> [--prefix <p>] [--suffix <s>] [--type text|cursor_before|cursor_after]",
-  secondary: "cu secondary <app> <index> <action>   Perform secondary accessibility action (`perform_secondary_action`).",
+  click: "cu click <app> [<index> | --x <N> --y <N>] [--button left|right|middle] [--count 1..3] [--key <mod>] [--duration <s>] [--scope <N>]",
+  drag: "cu drag <app> <fromX> <fromY> <toX> <toY> [--scope <N>]",
+  type: "cu type <app> <text...> [--scope <N>]   Type Unicode text (`type_text`).",
+  paste: "cu paste <app> <text...> [--format text|md|html] [--scope <N>]   Paste text/Markdown/HTML (`paste`).",
+  key: "cu key <app> <key> [--duration <s>] [--scope <N>]   Press key or chord (`press_key`, e.g. Return, ctrl+a, super+s).",
+  scroll: "cu scroll <app> <up|down|left|right> [<index> | --x <N> --y <N>] [--pages <N>] [--scope <N>]",
+  "set-value": "cu set-value <app> <index> <value...> [--scope <N>]   Set value on a settable element (`set_value`).",
+  "select-text": "cu select-text <app> <index> <text> [--prefix <p>] [--suffix <s>] [--type text|cursor_before|cursor_after] [--scope <N>]",
+  secondary: "cu secondary <app> <index> <action> [--scope <N>]   Perform secondary accessibility action (`perform_secondary_action`).",
   activate: "cu activate <app> [--screenshot]   Bring an app forward when foreground focus is required.",
-  batch: "cu batch <app> --actions '<json-array>' [--screenshot]   Execute up to 16 sequential actions (`run_actions`).",
+  batch: "cu batch <app> --actions '<json-array>' [--screenshot] [--scope <N>] [--wait <text>] [--wait-timeout <ms>] [--no-diff]   Execute up to 16 sequential actions (`run_actions`).",
   call: "cu call <tool> [--args '<json>']   Invoke any upstream OpenCU MCP tool directly.",
   handoff: "cu handoff [--reason <why>] [--session <id>]   Hand control to human for login/approval.",
   close: "cu close [--session <id>]   Close a Computer Use session (never clears a human stop latch).",
@@ -157,20 +160,120 @@ const CU_SUBCOMMAND_HELP: Record<string, string> = {
   skill: "cu skill   Print concise Computer Use operating rules and routing boundaries.",
 };
 
-function resolveCliAgentKey(explicit?: string): string | undefined {
-  const raw =
-    explicit?.trim() ||
-    process.env.HERDR_AGENT_KEY?.trim() ||
-    process.env.HERDR_TERMINAL?.trim() ||
-    process.env.HERDR_POCKET_TERMINAL?.trim() ||
-    process.env.HC_TERMINAL_ID?.trim() ||
-    undefined;
+const AGENT_INSTALL_DENY_ENV_KEYS = [
+  "HERDR_AGENT_KEY",
+  "HERDR_TERMINAL",
+  "HC_TERMINAL",
+  "HERDR_POCKET_TERMINAL",
+  "HC_TERMINAL_ID",
+  "CLAUDECODE",
+  "CODEX_CI",
+  "OPENCODE",
+] as const;
+
+const STATEFUL_CU_SUBCOMMANDS = new Set([
+  "desktop",
+  "state",
+  "click",
+  "drag",
+  "type",
+  "paste",
+  "key",
+  "scroll",
+  "set-value",
+  "select-text",
+  "secondary",
+  "activate",
+  "batch",
+  "call",
+  "handoff",
+  "close",
+]);
+
+/**
+ * Determines whether `hrp cu install` is being invoked by an interactive human TTY
+ * rather than an AI Agent or non-interactive script.
+ */
+export function isInteractiveHumanInstallAllowed(
+  env: NodeJS.ProcessEnv = process.env,
+  stdinIsTty: boolean = Boolean(process.stdin.isTTY),
+  stdoutIsTty: boolean = Boolean(process.stdout.isTTY),
+): { allowed: boolean; reason?: string } {
+  for (const key of AGENT_INSTALL_DENY_ENV_KEYS) {
+    if (env[key]?.trim()) {
+      return {
+        allowed: false,
+        reason: `检测到 Agent 会话环境 (${key})；安装或更新 OpenCU 运行时仅限人类通过交互式终端或桌面/移动端「设置 › 插件中心」触发`,
+      };
+    }
+  }
+  if (!stdinIsTty || !stdoutIsTty) {
+    return {
+      allowed: false,
+      reason: "非交互式终端禁止直接执行 hrp cu install；请在人类交互式终端确认执行，或在桌面/移动端「设置 › 插件中心」点击安装",
+    };
+  }
+  return { allowed: true };
+}
+
+/**
+ * Strips tool arguments unsupported by OpenCU Android's strict (`additionalProperties: false`)
+ * MCP schemas (`disableDiff`, `scope`, `mouse_button`, and non-text `paste` format).
+ */
+export function sanitizeComputerUseArgsForTarget(
+  tool: string,
+  rawArgs: Record<string, unknown>,
+  target: string,
+): Record<string, unknown> {
+  if (!target.startsWith("android:")) return rawArgs;
+  const out: Record<string, unknown> = { ...rawArgs };
+  delete out.disableDiff;
+  delete out.scope;
+  delete out.mouse_button;
+
+  if (tool === "paste" && out.format !== undefined && out.format !== "text") {
+    delete out.format;
+  }
+
+  if (tool === "run_actions" && Array.isArray(out.actions)) {
+    out.actions = out.actions.map((entry) => {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+      const item = { ...(entry as Record<string, unknown>) };
+      delete item.disableDiff;
+      delete item.scope;
+      delete item.mouse_button;
+      if (item.format !== undefined && item.format !== "text") {
+        delete item.format;
+      }
+      return item;
+    });
+  }
+  return out;
+}
+
+function resolveCliAgentKey(explicit?: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  // Canonical terminal identity from environment ALWAYS takes precedence over CLI `--agent`
+  // so an agent cannot spoof `--agent` to bypass `STOPPED_BY_PERSON`.
+  const canonicalEnv = resolveCanonicalEnvAgentKey(env);
+  if (canonicalEnv) return canonicalEnv;
+  const raw = explicit?.trim();
   if (!raw) return undefined;
   if (!raw.includes("/") && !raw.includes(":")) {
     const deviceId = loadConfig()?.deviceId?.trim();
     if (deviceId) return `${deviceId}/hc:${raw}`;
   }
   return raw;
+}
+
+async function promptInteractiveHumanConfirm(promptText: string): Promise<boolean> {
+  return new Promise((resolveConfirm) => {
+    const rl = createInterface({ input: process.stdin, output: process.stderr });
+    rl.question(promptText, (answer) => {
+      rl.close();
+      const norm = answer.trim().toLowerCase();
+      resolveConfirm(norm === "y" || norm === "yes");
+    });
+  });
 }
 
 function resolveCliTarget(targetFlag?: string, deviceFlag?: string): string {
@@ -325,7 +428,16 @@ function parseJsonArg(raw: string, flagName: string, ctx: OutputContext, cmd: st
 
 /**
  * Runs a stdio JSON-RPC 2.0 MCP server proxying `initialize`, `tools/list`, `tools/call`,
- * and `notifications/message` into hostd's stateful Computer Use session pool.
+ * `notifications/cancelled`, and out-of-band `notifications/message` into hostd's stateful
+ * Computer Use session pool.
+ *
+ * Concurrency model:
+ * - Fast/control-lane frames (`ping`, `notifications/cancelled`, `agent_desktop status/stop`)
+ *   execute immediately without blocking behind long-running tool calls (e.g. 60s macOS consent card).
+ * - Standard session requests (`initialize`, `tools/list`, normal `tools/call`) serialize on
+ *   `workChain` so session creation & pipelined JSON-RPC ordering stay deterministic.
+ * - On `stdin` EOF, waits for in-flight requests, unsubscribes SSE notifications, and closes
+ *   `activeSessionId` cleanly in BOTH standalone and hostd bridge modes.
  */
 async function runStdioMcpProxy(opts: {
   target: string;
@@ -337,12 +449,14 @@ async function runStdioMcpProxy(opts: {
   };
 
   let activeSessionId = opts.sessionId;
+  let subscribedSessionId: string | undefined;
   const notifSub: { unsub: (() => void) | null } = { unsub: null };
 
-  const ensureLocalNotificationHook = (sid: string) => {
-    if (notifSub.unsub || !usedStandaloneComputerUseEngine()) return;
-    const eng = getResidentComputerUseEngine();
-    notifSub.unsub = eng.subscribeSessionNotifications(sid, (ev) => {
+  const ensureNotificationHook = (sid: string) => {
+    if (!sid || (notifSub.unsub && subscribedSessionId === sid)) return;
+    notifSub.unsub?.();
+    subscribedSessionId = sid;
+    notifSub.unsub = subscribeComputerUseNotifications(sid, (ev) => {
       writeFrame({
         jsonrpc: "2.0",
         method: ev.method,
@@ -351,31 +465,36 @@ async function runStdioMcpProxy(opts: {
     });
   };
 
-  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  for await (const rawLine of rl) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-    let req: { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> };
-    try {
-      req = JSON.parse(trimmed) as typeof req;
-    } catch {
-      writeFrame({
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32700, message: "Parse error" },
-      });
-      continue;
-    }
+  if (activeSessionId) {
+    ensureNotificationHook(activeSessionId);
+  }
 
-    const id = req.id;
-    const method = req.method;
-    if (!method) continue;
+  let workChain: Promise<void> = Promise.resolve();
+  let initInflight: Promise<void> | null = null;
+  const inFlight = new Set<Promise<void>>();
 
-    // Notifications (no id) require no response
-    if (id === undefined) {
-      continue;
-    }
+  const trackTask = (p: Promise<void>) => {
+    inFlight.add(p);
+    void p.finally(() => {
+      inFlight.delete(p);
+    });
+  };
 
+  const enqueueWork = (fn: () => Promise<void>): Promise<void> => {
+    const next = workChain.then(fn, fn);
+    workChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    trackTask(next);
+    return next;
+  };
+
+  const handleRequest = async (
+    id: string | number | null,
+    method: string,
+    reqParams: Record<string, unknown> | undefined,
+  ): Promise<void> => {
     try {
       if (method === "initialize") {
         let instructions = `Herdr Pocket Computer Use MCP proxy powered by ${OPENCU_UPSTREAM.name} v${OPENCU_UPSTREAM.version} (${OPENCU_UPSTREAM.license}, ${OPENCU_UPSTREAM.repoUrl}). Read get_app_state before input. Never retry STOPPED_BY_PERSON or USER_STOPPED.`;
@@ -386,7 +505,7 @@ async function runStdioMcpProxy(opts: {
             agentKey: opts.agentKey,
           });
           activeSessionId = info.sessionId;
-          ensureLocalNotificationHook(info.sessionId);
+          ensureNotificationHook(info.sessionId);
           if (info.instructions) {
             instructions = `${info.instructions}\n[Powered by ${OPENCU_UPSTREAM.name} v${OPENCU_UPSTREAM.version}, ${OPENCU_UPSTREAM.license}, ${OPENCU_UPSTREAM.repoUrl}]`;
           }
@@ -406,12 +525,12 @@ async function runStdioMcpProxy(opts: {
             instructions,
           },
         });
-        continue;
+        return;
       }
 
       if (method === "ping") {
         writeFrame({ jsonrpc: "2.0", id, result: {} });
-        continue;
+        return;
       }
 
       if (method === "tools/list") {
@@ -421,19 +540,19 @@ async function runStdioMcpProxy(opts: {
           agentKey: opts.agentKey,
         });
         activeSessionId = list.sessionId;
-        ensureLocalNotificationHook(list.sessionId);
+        ensureNotificationHook(list.sessionId);
         writeFrame({
           jsonrpc: "2.0",
           id,
           result: { tools: list.tools },
         });
-        continue;
+        return;
       }
 
       if (method === "tools/call") {
-        const params = req.params ?? {};
+        const params = reqParams ?? {};
         const name = typeof params.name === "string" ? params.name.trim() : "";
-        const toolArgs =
+        const rawToolArgs =
           params.arguments && typeof params.arguments === "object"
             ? (params.arguments as Record<string, unknown>)
             : {};
@@ -443,8 +562,9 @@ async function runStdioMcpProxy(opts: {
             id,
             error: { code: -32602, message: "Missing tool name" },
           });
-          continue;
+          return;
         }
+        const toolArgs = sanitizeComputerUseArgsForTarget(name, rawToolArgs, opts.target);
         const out = await runComputerUseAct({
           tool: name,
           args: toolArgs,
@@ -454,7 +574,7 @@ async function runStdioMcpProxy(opts: {
           actor: "agent",
         });
         activeSessionId = out.sessionId;
-        ensureLocalNotificationHook(out.sessionId);
+        ensureNotificationHook(out.sessionId);
         const content =
           out.content && out.content.length > 0
             ? out.content
@@ -468,7 +588,7 @@ async function runStdioMcpProxy(opts: {
             ...(out.meta ? { _meta: out.meta } : {}),
           },
         });
-        continue;
+        return;
       }
 
       writeFrame({
@@ -486,11 +606,96 @@ async function runStdioMcpProxy(opts: {
         },
       });
     }
+  };
+
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  await new Promise<void>((resolveClosed) => {
+    rl.on("line", (rawLine) => {
+      const trimmed = rawLine.trim();
+      if (!trimmed) return;
+      let req: { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> };
+      try {
+        req = JSON.parse(trimmed) as typeof req;
+      } catch {
+        writeFrame({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: "Parse error" },
+        });
+        return;
+      }
+
+      const id = req.id;
+      const method = req.method;
+      if (!method) return;
+
+      // Client notifications (no id) — forward `notifications/cancelled` immediately without blocking!
+      if (id === undefined) {
+        if (method === "notifications/cancelled" && activeSessionId) {
+          trackTask(
+            sendComputerUseMcpNotification(activeSessionId, method, req.params)
+              .then(() => undefined)
+              .catch(() => undefined),
+          );
+        }
+        return;
+      }
+
+      // Control lane: `ping` and `agent_desktop status/stop` run concurrently without stalling
+      // behind long-running tools/call requests (e.g. 60s macOS consent prompt).
+      const callName =
+        method === "tools/call" && req.params && typeof req.params.name === "string"
+          ? req.params.name.trim()
+          : "";
+      const callAction =
+        callName === "agent_desktop" &&
+        req.params?.arguments &&
+        typeof req.params.arguments === "object"
+          ? (req.params.arguments as Record<string, unknown>).action
+          : undefined;
+      const isControlLane =
+        method === "ping" ||
+        (callName === "agent_desktop" && (callAction === "status" || callAction === "stop"));
+
+      if (isControlLane) {
+        // Wait only for an in-flight `initialize` handshake (if pipelined right before `ping`),
+        // NEVER waiting behind a long-running `tools/call` (e.g. 60s macOS consent card).
+        const pendingInit = initInflight;
+        trackTask(
+          (pendingInit ? pendingInit.then(() => handleRequest(id, method, req.params)) : handleRequest(id, method, req.params)),
+        );
+        return;
+      }
+
+      const workPromise = enqueueWork(() => handleRequest(id, method, req.params));
+      if (method === "initialize") {
+        initInflight = workPromise.finally(() => {
+          if (initInflight === workPromise) initInflight = null;
+        });
+      }
+    });
+
+    rl.once("close", () => resolveClosed());
+  });
+
+  if (inFlight.size > 0) {
+    await Promise.allSettled([...inFlight]);
   }
 
   notifSub.unsub?.();
   if (usedStandaloneComputerUseEngine()) {
     await shutdownComputerUsePlugin();
+  } else if (activeSessionId) {
+    // Close the bridge-managed session cleanly on stdin EOF so virtual desktops do not linger until idle timeout.
+    await runComputerUseAct({
+      tool: "close_session",
+      args: {},
+      sessionId: activeSessionId,
+      target: opts.target,
+      agentKey: opts.agentKey,
+      actor: "agent",
+      timeoutMs: 10_000,
+    }).catch(() => {});
   }
 }
 
@@ -536,6 +741,7 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
         args: { type: "string" },
         "json-args": { type: "string" },
         reason: { type: "string" },
+        "allow-standalone": { type: "boolean" },
       },
     });
   } catch (err) {
@@ -673,7 +879,8 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
     }
 
     if (sub === "doctor") {
-      const doc = await runComputerUseDoctorPlugin({ target: values.target || (values.device ? target : undefined) });
+      const doctorTarget = values.target || values.device || values.serial ? target : undefined;
+      const doc = await runComputerUseDoctorPlugin({ target: doctorTarget });
       const next = doc.ok
         ? [`${cctx.prefix} devices`, `${cctx.prefix} state <app>`]
         : [!doc.enabled ? "hrp config set plugins.computerUse true" : "", !doc.installed ? `${cctx.prefix} install` : "", `${cctx.prefix} status`].filter(Boolean);
@@ -714,8 +921,28 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
     }
 
     if (sub === "install") {
+      // [P1-7] Never hardcode `actor: "user"` in CLI: require interactive human TTY without agent env markers,
+      // and obtain explicit interactive confirmation before installing/upgrading OpenCU runtime.
+      const installGate = isInteractiveHumanInstallAllowed();
+      if (!installGate.allowed) {
+        exitCliError(
+          ctx,
+          cmdName,
+          "forbidden",
+          installGate.reason || "安装 OpenCU 运行时仅限人类交互确认执行",
+          EXIT_FAIL,
+          ["在桌面/移动端「设置 › 插件中心」点击安装 OpenCU 运行时"],
+        );
+      }
+      const installVer = values.version?.trim() || OPENCU_VERSION;
+      const confirmed = await promptInteractiveHumanConfirm(
+        `确认安装/更新 ${OPENCU_UPSTREAM.name} v${installVer} (${OPENCU_UPSTREAM.license})? [y/N] `,
+      );
+      if (!confirmed) {
+        exitCliError(ctx, cmdName, "cancelled", "已取消安装 OpenCU 运行时", EXIT_FAIL);
+      }
       const res = await runComputerUseInstall({
-        version: values.version?.trim() || OPENCU_VERSION,
+        version: installVer,
         force: Boolean(values.force),
         includeAndroid: !values["no-android"],
         actor: "user",
@@ -788,6 +1015,7 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
     // Action verbs mapped cleanly onto OpenCU MCP tools
     let tool = "";
     let args: Record<string, unknown> = {};
+    const scopeOpt = values.scope !== undefined ? parseOptionalNumber(values.scope, "--scope", ctx, cmdName) : undefined;
 
     if (sub === "desktop") {
       const action = positionals[1] || "status";
@@ -805,7 +1033,7 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
       args = {
         app,
         ...(values.screenshot ? { includeScreenshot: true } : {}),
-        ...(values.scope ? { scope: parseOptionalNumber(values.scope, "--scope", ctx, cmdName) } : {}),
+        ...(scopeOpt !== undefined ? { scope: scopeOpt } : {}),
         ...(values.wait ? { waitForText: values.wait } : {}),
         ...(values["wait-timeout"] ? { waitTimeoutMs: parseOptionalNumber(values["wait-timeout"], "--wait-timeout", ctx, cmdName) } : {}),
         ...(values["no-diff"] ? { disableDiff: true } : {}),
@@ -825,7 +1053,7 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
         ...(values.count ? { click_count: parseOptionalNumber(values.count, "--count", ctx, cmdName) } : {}),
         ...(values.key ? { key: values.key } : {}),
         ...(values.duration ? { duration: parseOptionalNumber(values.duration, "--duration", ctx, cmdName) } : {}),
-        ...(values.scope ? { scope: parseOptionalNumber(values.scope, "--scope", ctx, cmdName) } : {}),
+        ...(scopeOpt !== undefined ? { scope: scopeOpt } : {}),
       };
     } else if (sub === "drag") {
       const app = positionals[1];
@@ -839,20 +1067,21 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
         from_y: parseOptionalNumber(positionals[3], "fromY", ctx, cmdName),
         to_x: parseOptionalNumber(positionals[4], "toX", ctx, cmdName),
         to_y: parseOptionalNumber(positionals[5], "toY", ctx, cmdName),
+        ...(scopeOpt !== undefined ? { scope: scopeOpt } : {}),
       };
     } else if (sub === "type") {
       const app = positionals[1];
       const text = positionals.slice(2).join(" ");
       if (!app || !text) exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} type <app> <text...>`, EXIT_USAGE);
       tool = "type_text";
-      args = { app, text };
+      args = { app, text, ...(scopeOpt !== undefined ? { scope: scopeOpt } : {}) };
     } else if (sub === "paste") {
       const app = positionals[1];
       const text = positionals.slice(2).join(" ");
       if (!app || !text) exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} paste <app> <text...> [--format text|md|html]`, EXIT_USAGE);
       tool = "paste";
       const fmt = values.format || "text";
-      args = { app, text, format: fmt };
+      args = { app, text, format: fmt, ...(scopeOpt !== undefined ? { scope: scopeOpt } : {}) };
     } else if (sub === "key") {
       const app = positionals[1];
       const key = positionals[2];
@@ -862,6 +1091,7 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
         app,
         key,
         ...(values.duration ? { duration: parseOptionalNumber(values.duration, "--duration", ctx, cmdName) } : {}),
+        ...(scopeOpt !== undefined ? { scope: scopeOpt } : {}),
       };
     } else if (sub === "scroll") {
       const app = positionals[1];
@@ -879,6 +1109,7 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
         ...(idxPos !== undefined ? { element_index: idxPos } : {}),
         ...(x !== undefined && y !== undefined ? { x, y } : {}),
         ...(values.pages ? { pages: parseOptionalNumber(values.pages, "--pages", ctx, cmdName) } : {}),
+        ...(scopeOpt !== undefined ? { scope: scopeOpt } : {}),
       };
     } else if (sub === "set-value") {
       const app = positionals[1];
@@ -888,7 +1119,7 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
         exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} set-value <app> <index> <value...>`, EXIT_USAGE);
       }
       tool = "set_value";
-      args = { app, element_index: idx, value };
+      args = { app, element_index: idx, value, ...(scopeOpt !== undefined ? { scope: scopeOpt } : {}) };
     } else if (sub === "select-text") {
       const app = positionals[1];
       const idx = parseOptionalNumber(positionals[2], "index", ctx, cmdName);
@@ -904,6 +1135,7 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
         ...(values.prefix ? { prefix: values.prefix } : {}),
         ...(values.suffix ? { suffix: values.suffix } : {}),
         ...(values.type ? { selection_type: values.type } : {}),
+        ...(scopeOpt !== undefined ? { scope: scopeOpt } : {}),
       };
     } else if (sub === "secondary") {
       const app = positionals[1];
@@ -913,7 +1145,7 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
         exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} secondary <app> <index> <action>`, EXIT_USAGE);
       }
       tool = "perform_secondary_action";
-      args = { app, element_index: idx, action };
+      args = { app, element_index: idx, action, ...(scopeOpt !== undefined ? { scope: scopeOpt } : {}) };
     } else if (sub === "activate") {
       const app = positionals[1];
       if (!app) exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} activate <app> [--screenshot]`, EXIT_USAGE);
@@ -937,6 +1169,10 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
         app,
         actions: parsedActions,
         ...(values.screenshot ? { includeScreenshot: true } : {}),
+        ...(scopeOpt !== undefined ? { scope: scopeOpt } : {}),
+        ...(values.wait ? { waitForText: values.wait } : {}),
+        ...(values["wait-timeout"] ? { waitTimeoutMs: parseOptionalNumber(values["wait-timeout"], "--wait-timeout", ctx, cmdName) } : {}),
+        ...(values["no-diff"] ? { disableDiff: true } : {}),
       };
     } else if (sub === "call") {
       const rawTool = positionals[1];
@@ -966,6 +1202,27 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
         [`${cctx.prefix} --help`, `${cctx.prefix} status`],
       );
     }
+
+    // [P0-3] Warn/error clearly when running stateful CLI commands without a live hostd bridge
+    // (standalone mode destroys the OpenCU subprocess on CLI exit, losing element indices & virtual desktops).
+    if (!hasLiveComputerUseBridge()) {
+      const allowStandalone = Boolean(values["allow-standalone"]) || process.env.HERDR_CU_ALLOW_STANDALONE === "1";
+      if (STATEFUL_CU_SUBCOMMANDS.has(sub) && !allowStandalone) {
+        exitCliError(
+          ctx,
+          cmdName,
+          "bridge_unavailable",
+          `未检测到运行中的 hostd 常驻桥 (hostd-cu.json)。有状态 CLI 命令 "${sub}" 在 standalone 模式下退出即销毁 OpenCU 会话、元素索引与虚拟桌面；请先启动 hostd，或改用 ${cctx.prefix} mcp，或传 --allow-standalone 强制单次运行。`,
+          EXIT_FAIL,
+          ["herdr-pocket hostd (或启动 Herdr Pocket 桌面端)", `${cctx.prefix} mcp`],
+        );
+      }
+      process.stderr.write(
+        `[warning] 未检测到 hostd 常驻桥，当前以一次性 standalone 模式运行 "${sub}"；命令退出后会销毁会话状态与虚拟桌面。\n`,
+      );
+    }
+
+    args = sanitizeComputerUseArgsForTarget(tool, args, target);
 
     const res = await runComputerUseAct({
       tool,
