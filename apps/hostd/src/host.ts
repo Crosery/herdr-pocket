@@ -85,6 +85,22 @@ import {
   shutdownBrowserPluginCdp,
   startResidentBrowserBridge,
 } from "./browserPlugin.ts";
+import {
+  ComputerUsePluginError,
+  getComputerUseDevices,
+  getComputerUseStatus,
+  getResidentComputerUseEngine,
+  isComputerUseEnabled,
+  isResidentComputerUseBridgeRunning,
+  runComputerUseAct,
+  runComputerUseDoctorPlugin,
+  runComputerUseInstall,
+  runComputerUseResume,
+  runComputerUseStop,
+  runComputerUseTakeover,
+  shutdownComputerUsePlugin,
+  startResidentComputerUseBridge,
+} from "./computerUsePlugin.ts";
 import { run } from "./util.ts";
 import { changedKeys } from "./configcmd.ts";
 import { VERSION, clientConfigPath, findLayout, readClientConfig, type LoadedClientConfig } from "@herdr-pocket/update";
@@ -129,6 +145,11 @@ const MUTATING = new Set([
   "portal.close",
   "browser.act",
   "browser.run",
+  "cu.act",
+  "cu.takeover",
+  "cu.resume",
+  "cu.stop",
+  "cu.install",
 ]);
 
 /** Equal-jitter exponential reconnect backoff preventing thundering-herd storms after relay restarts. */
@@ -715,8 +736,21 @@ export class Host {
     void startResidentBrowserBridge(aiBrowserEngine).catch((err) => {
       this.note("warn", "browser", `resident browser bridge failed: ${err instanceof Error ? err.message : String(err)}`);
     });
+    const cuEngine = getResidentComputerUseEngine();
+    this.portal.bindComputerUseEngine(cuEngine);
+    this.ensureResidentComputerUseBridge();
     await this.startDirect();
     this.connect();
+  }
+
+  private ensureResidentComputerUseBridge(): void {
+    if (!isComputerUseEnabled() || isResidentComputerUseBridgeRunning()) return;
+    const cuEngine = getResidentComputerUseEngine();
+    void startResidentComputerUseBridge(cuEngine, {
+      onLog: (level, kind, msg, data) => this.note(level, kind, msg, data),
+    }).catch((err) => {
+      this.note("warn", "cu", `resident computer-use bridge failed: ${err instanceof Error ? err.message : String(err)}`);
+    });
   }
 
   /**
@@ -852,6 +886,7 @@ export class Host {
     this.uniflo.stop();
     this.portal.stop();
     void shutdownBrowserPluginCdp();
+    void shutdownComputerUsePlugin();
     this.chunkedPut.dispose();
     this.direct.stop();
     this.webrtc.stop();
@@ -4119,6 +4154,117 @@ export class Host {
         return await runBrowserScript(p, { inHostd: true });
       } catch (err) {
         if (err instanceof BrowserPluginError) {
+          throw new RpcFailure(err.code, err.message);
+        }
+        throw err;
+      }
+    },
+    "cu.status": async (p) => {
+      this.ensureResidentComputerUseBridge();
+      try {
+        return await getComputerUseStatus({
+          inHostd: true,
+          includeDevices: Boolean((p as { includeDevices?: boolean } | undefined)?.includeDevices),
+        });
+      } catch (err) {
+        if (err instanceof ComputerUsePluginError) {
+          throw new RpcFailure(err.code, err.message);
+        }
+        throw err;
+      }
+    },
+    "cu.doctor": async (p) => {
+      this.ensureResidentComputerUseBridge();
+      try {
+        return await runComputerUseDoctorPlugin(p, { inHostd: true });
+      } catch (err) {
+        if (err instanceof ComputerUsePluginError) {
+          throw new RpcFailure(err.code, err.message);
+        }
+        throw err;
+      }
+    },
+    "cu.install": async (p, from) => {
+      this.writable();
+      const caller = this.devices.get(from);
+      if (caller && caller.kind !== "viewer") {
+        throw new RpcFailure("forbidden", "仅人类操控端 (viewer) 允许安装或更新 OpenCU 运行时");
+      }
+      try {
+        const res = await runComputerUseInstall({ ...p, actor: "user" }, { inHostd: true });
+        this.ensureResidentComputerUseBridge();
+        return res;
+      } catch (err) {
+        if (err instanceof ComputerUsePluginError) {
+          throw new RpcFailure(err.code, err.message);
+        }
+        throw err;
+      }
+    },
+    "cu.devices": async () => {
+      try {
+        return await getComputerUseDevices({ inHostd: true });
+      } catch (err) {
+        if (err instanceof ComputerUsePluginError) {
+          throw new RpcFailure(err.code, err.message);
+        }
+        throw err;
+      }
+    },
+    "cu.act": async (p, from) => {
+      this.writable();
+      this.ensureResidentComputerUseBridge();
+      const caller = this.devices.get(from);
+      const safeParams = caller?.kind === "viewer" ? p : { ...p, actor: "agent" as const };
+      try {
+        return await runComputerUseAct(safeParams, { inHostd: true });
+      } catch (err) {
+        if (err instanceof ComputerUsePluginError) {
+          throw new RpcFailure(err.code, err.message);
+        }
+        throw err;
+      }
+    },
+    "cu.takeover": async (p, from) => {
+      this.writable();
+      const caller = this.devices.get(from);
+      if (caller && caller.kind !== "viewer") {
+        throw new RpcFailure("forbidden", "仅人类操控端 (viewer) 允许接管 Computer Use 会话");
+      }
+      try {
+        return await runComputerUseTakeover({ sessionId: p.sessionId, actor: "user" }, { inHostd: true });
+      } catch (err) {
+        if (err instanceof ComputerUsePluginError) {
+          throw new RpcFailure(err.code, err.message);
+        }
+        throw err;
+      }
+    },
+    "cu.resume": async (p, from) => {
+      this.writable();
+      const caller = this.devices.get(from);
+      if (caller && caller.kind !== "viewer") {
+        throw new RpcFailure("forbidden", "仅人类操控端 (viewer) 允许交还 Computer Use 控制权");
+      }
+      try {
+        return await runComputerUseResume({ sessionId: p.sessionId, actor: "user" }, { inHostd: true });
+      } catch (err) {
+        if (err instanceof ComputerUsePluginError) {
+          throw new RpcFailure(err.code, err.message);
+        }
+        throw err;
+      }
+    },
+    "cu.stop": async (p, from) => {
+      this.writable();
+      const caller = this.devices.get(from);
+      if (caller && caller.kind !== "viewer") {
+        throw new RpcFailure("forbidden", "仅人类操控端 (viewer) 允许执行 Computer Use 人工急停");
+      }
+      try {
+        return await runComputerUseStop({ ...p, actor: "user" }, { inHostd: true });
+      } catch (err) {
+        if (err instanceof ComputerUsePluginError) {
           throw new RpcFailure(err.code, err.message);
         }
         throw err;

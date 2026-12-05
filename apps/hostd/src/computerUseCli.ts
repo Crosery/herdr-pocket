@@ -1,0 +1,1027 @@
+/**
+ * Tri-mode (`--human` / `--ai` / `--json`) CLI and stdio MCP proxy for the
+ * optional `computer-use` plugin (`hrp plugin computer-use` / alias `hrp cu`),
+ * powered by Daily-AC/opencu (v0.9.2, MIT, https://github.com/Daily-AC/opencu).
+ */
+
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { createInterface } from "node:readline";
+import { parseArgs } from "node:util";
+import {
+  EXIT_FAIL,
+  EXIT_USAGE,
+  createStyle,
+  formatMarkdownTable,
+  printJsonEnvelope,
+  resolveOutputContext,
+  type OutputContext,
+  type OutputModeFlags,
+  type PillTone,
+} from "./cliStyle.ts";
+import {
+  ComputerUsePluginError,
+  getComputerUseDevices,
+  getComputerUseStatus,
+  getResidentComputerUseEngine,
+  listComputerUseTools,
+  runComputerUseAct,
+  runComputerUseDoctorPlugin,
+  runComputerUseInstall,
+  shutdownComputerUsePlugin,
+  usedStandaloneComputerUseEngine,
+} from "./computerUsePlugin.ts";
+import { OPENCU_UPSTREAM, OPENCU_VERSION } from "./computerUseRuntime.ts";
+import { loadConfig } from "./config.ts";
+
+export interface ComputerUseCliContext {
+  prefix: string;
+  leadingFlags: OutputModeFlags;
+  viaPluginNamespace: boolean;
+}
+
+export const COMPUTER_USE_VERBS = [
+  "status",
+  "doctor",
+  "install",
+  "devices",
+  "sessions",
+  "desktop",
+  "apps",
+  "state",
+  "click",
+  "drag",
+  "type",
+  "paste",
+  "key",
+  "scroll",
+  "set-value",
+  "select-text",
+  "secondary",
+  "activate",
+  "batch",
+  "call",
+  "handoff",
+  "close",
+  "mcp",
+  "skill",
+] as const;
+
+export const COMPUTER_USE_SKILL_GUIDE = [
+  "# Herdr Pocket Computer Use (`hrp plugin computer-use` / `hrp cu`)",
+  `Powered by ${OPENCU_UPSTREAM.name} v${OPENCU_UPSTREAM.version} (${OPENCU_UPSTREAM.license}, ${OPENCU_UPSTREAM.repoUrl})`,
+  "",
+  "## Routing Boundary",
+  "- Web pages, web apps, DOM, cookies, HTTP APIs -> ALWAYS use `hrp plugin browser` (`ai-browser`).",
+  "- Native OS desktop apps (macOS / Windows / Linux X11) or Android 14+ devices via ADB -> use `hrp plugin computer-use` / `hrp cu`.",
+  "",
+  "## Standard Operating Loop",
+  "1. `hrp cu doctor` / `hrp cu devices` — verify OS support, permissions, or connected Android 14+ ADB serial.",
+  "2. Optional isolation: `hrp cu desktop start` (macOS virtual display / Windows Agent Desktop / Android virtual display).",
+  "3. `hrp cu state <app> [--screenshot]` — observe element indexes (or fresh screenshot for coordinates).",
+  "4. Act: `click`, `drag`, `type`, `paste`, `key`, `scroll`, `set-value`, `select-text`, `secondary`, `batch`, or `call <tool>`.",
+  "5. Cleanup: `hrp cu desktop stop` / `hrp cu close` when finished.",
+  "",
+  "## Hard Human Safety Rules",
+  "- NEVER retry or auto-reconnect after `STOPPED_BY_PERSON` or `USER_STOPPED`; wait for explicit human authorization.",
+  "- On `PERSON_ACTIVE` or `USER_TAKEN_OVER`, stop sending input immediately.",
+  "- After human hand-back (`OBSERVATION_REQUIRED`), ALWAYS run fresh `hrp cu state <app>` before any click/input.",
+  "- For login, 2FA, payment, or consent, run `hrp cu handoff --reason \"<why>\"` and stop.",
+  "",
+  "[herdr-pocket:computer-use:skill] end of guide",
+].join("\n");
+
+interface CuHelpGroup {
+  id: string;
+  label: string;
+  tone: PillTone;
+  purpose: string;
+  verbs: readonly string[];
+}
+
+const CU_HELP_GROUPS: readonly CuHelpGroup[] = [
+  {
+    id: "setup",
+    label: "状态与环境",
+    tone: "emerald",
+    purpose: "查看状态、诊断权限/OS、按需安装 OpenCU、列设备与会话",
+    verbs: ["status", "doctor", "install", "devices", "sessions", "skill"],
+  },
+  {
+    id: "desktop",
+    label: "虚拟桌面与观察",
+    tone: "cyan",
+    purpose: "启停隔离虚拟桌面、列应用、读取控件树与截图",
+    verbs: ["desktop", "apps", "state", "activate"],
+  },
+  {
+    id: "input",
+    label: "控件与键鼠操控",
+    tone: "pink",
+    purpose: "按索引或截图坐标执行点击、拖拽、输入、粘贴、快捷键与批量序列",
+    verbs: ["click", "drag", "type", "paste", "key", "scroll", "set-value", "select-text", "secondary", "batch", "call"],
+  },
+  {
+    id: "handoff",
+    label: "人工协作与 MCP",
+    tone: "violet",
+    purpose: "移交人工接管、关闭会话，或作为 stdio MCP 服务器接入任意 Coding Agent",
+    verbs: ["handoff", "close", "mcp"],
+  },
+];
+
+const CU_SUBCOMMAND_HELP: Record<string, string> = {
+  status: "cu status [--devices] [--json]   Inspect Computer Use plugin, OpenCU runtime, and active sessions.",
+  doctor: "cu doctor [--target host|android:<serial>] [--json]   Check OS/arch, permissions, virtual desktop, and ADB.",
+  install: "cu install [--version 0.9.2] [--force] [--no-android]   Install pinned Daily-AC/opencu runtime with SHA-256 verification.",
+  devices: "cu devices [--json]   List local host desktop and connected Android 14+ (API 34+) ADB devices.",
+  sessions: "cu sessions [--json]   List persistent Computer Use sessions.",
+  desktop: "cu desktop start|stop|status [--target ...]   Manage isolated Agent Desktop / virtual display.",
+  apps: "cu apps [--target ...]   List visible/running applications (`list_apps`).",
+  state: "cu state <app> [--screenshot] [--scope <N>] [--wait <text>] [--wait-timeout <ms>] [--no-diff] [--save-as <path>]",
+  click: "cu click <app> [<index> | --x <N> --y <N>] [--button left|right|middle] [--count 1..3] [--key <mod>] [--duration <s>]",
+  drag: "cu drag <app> <fromX> <fromY> <toX> <toY>",
+  type: "cu type <app> <text...>   Type Unicode text (`type_text`).",
+  paste: "cu paste <app> <text...> [--format text|md|html]   Paste text/Markdown/HTML (`paste`).",
+  key: "cu key <app> <key> [--duration <s>]   Press key or chord (`press_key`, e.g. Return, ctrl+a, super+s).",
+  scroll: "cu scroll <app> <up|down|left|right> [<index> | --x <N> --y <N>] [--pages <N>]",
+  "set-value": "cu set-value <app> <index> <value...>   Set value on a settable element (`set_value`).",
+  "select-text": "cu select-text <app> <index> <text> [--prefix <p>] [--suffix <s>] [--type text|cursor_before|cursor_after]",
+  secondary: "cu secondary <app> <index> <action>   Perform secondary accessibility action (`perform_secondary_action`).",
+  activate: "cu activate <app> [--screenshot]   Bring an app forward when foreground focus is required.",
+  batch: "cu batch <app> --actions '<json-array>' [--screenshot]   Execute up to 16 sequential actions (`run_actions`).",
+  call: "cu call <tool> [--args '<json>']   Invoke any upstream OpenCU MCP tool directly.",
+  handoff: "cu handoff [--reason <why>] [--session <id>]   Hand control to human for login/approval.",
+  close: "cu close [--session <id>]   Close a Computer Use session (never clears a human stop latch).",
+  mcp: "cu mcp [--target host|android:<serial>] [--device <serial>]   Run stdio MCP proxy into hostd's stateful session pool.",
+  skill: "cu skill   Print concise Computer Use operating rules and routing boundaries.",
+};
+
+function resolveCliAgentKey(explicit?: string): string | undefined {
+  const raw =
+    explicit?.trim() ||
+    process.env.HERDR_AGENT_KEY?.trim() ||
+    process.env.HERDR_TERMINAL?.trim() ||
+    process.env.HERDR_POCKET_TERMINAL?.trim() ||
+    process.env.HC_TERMINAL_ID?.trim() ||
+    undefined;
+  if (!raw) return undefined;
+  if (!raw.includes("/") && !raw.includes(":")) {
+    const deviceId = loadConfig()?.deviceId?.trim();
+    if (deviceId) return `${deviceId}/hc:${raw}`;
+  }
+  return raw;
+}
+
+function resolveCliTarget(targetFlag?: string, deviceFlag?: string): string {
+  if (deviceFlag?.trim()) {
+    const clean = deviceFlag.trim();
+    return clean.startsWith("android:") ? clean : `android:${clean}`;
+  }
+  return targetFlag?.trim() || "host";
+}
+
+function exitCliError(ctx: OutputContext, command: string, code: string, message: string, exitCode = EXIT_FAIL, next?: string[]): never {
+  if (ctx.mode === "json") {
+    printJsonEnvelope(command, null, { ok: false, error: { code, message }, ...(next ? { next } : {}) });
+  } else if (ctx.mode === "human") {
+    const st = createStyle(ctx);
+    process.stderr.write(`${st.red("错误")}  ${message}\n`);
+    if (next?.length) process.stderr.write(`${st.dim("建议")}  ${next.map((c) => st.cyan(c)).join("  ·  ")}\n`);
+  } else {
+    process.stderr.write(`error (${code}): ${message}\n`);
+    if (next?.length) process.stderr.write(`next: ${next.join(" | ")}\n`);
+  }
+  process.exit(exitCode);
+}
+
+export async function renderComputerUsePluginHome(
+  ctx: OutputContext,
+  cctx: ComputerUseCliContext,
+  opts?: { isHelp?: boolean; subcommand?: string },
+): Promise<void> {
+  const prefix = cctx.prefix;
+  const sub = opts?.subcommand?.trim();
+  const status = await getComputerUseStatus().catch(() => null);
+  const enabled = Boolean(status?.enabled);
+  const installed = Boolean(status?.installed);
+
+  const next = !enabled
+    ? ["hrp config set plugins.computerUse true", `${prefix} doctor`, `${prefix} install`]
+    : !installed
+      ? [`${prefix} install`, `${prefix} doctor`, `${prefix} devices`]
+      : [`${prefix} devices`, `${prefix} state <app>`, `${prefix} mcp`];
+
+  if (ctx.mode === "json") {
+    const data = {
+      plugin: {
+        id: "computer-use",
+        cliName: "computer-use",
+        prefix,
+        aliases: ["hrp cu", "herdr-pocket cu"],
+        configKey: "plugins.computerUse",
+      },
+      upstream: OPENCU_UPSTREAM,
+      status: status ?? {
+        enabled: false,
+        installed: false,
+        upstream: OPENCU_UPSTREAM,
+        sessions: [],
+      },
+      ...(sub && CU_SUBCOMMAND_HELP[sub] ? { subcommand: { name: sub, usage: CU_SUBCOMMAND_HELP[sub] } } : {}),
+      loop: [
+        `${prefix} doctor`,
+        `${prefix} devices`,
+        `${prefix} state <app> [--screenshot]`,
+        `${prefix} click|type|paste|key|scroll|batch ...`,
+        `${prefix} handoff --reason "<why>"`,
+        `${prefix} close`,
+      ],
+      groups: CU_HELP_GROUPS.map((g) => ({
+        id: g.id,
+        label: g.label,
+        purpose: g.purpose,
+        commands: g.verbs.map((v) => ({ verb: v, usage: CU_SUBCOMMAND_HELP[v] ?? v })),
+      })),
+    };
+    printJsonEnvelope(opts?.isHelp ? "plugin computer-use help" : "plugin computer-use", data, { next });
+    return;
+  }
+
+  if (ctx.mode === "ai") {
+    const lines = [
+      `hrp plugin computer-use · ${enabled ? "enabled" : "disabled"} · ${installed ? `installed v${status?.version || OPENCU_VERSION}` : "not-installed"}`,
+      `upstream: ${OPENCU_UPSTREAM.name} v${OPENCU_UPSTREAM.version} (${OPENCU_UPSTREAM.license}) · ${OPENCU_UPSTREAM.repoUrl}`,
+      `aliases: hrp cu | herdr-pocket cu`,
+      ...(sub && CU_SUBCOMMAND_HELP[sub] ? [`usage: ${CU_SUBCOMMAND_HELP[sub]}`] : []),
+      "",
+      formatMarkdownTable(
+        ["group", "verbs", "purpose"],
+        CU_HELP_GROUPS.map((g) => [g.id, g.verbs.join(" "), g.purpose]),
+      ),
+      "",
+      `loop: doctor -> devices -> state <app> -> click|type|paste|key|batch -> close`,
+      `mcp_proxy: ${prefix} mcp [--target host|android:<serial>]`,
+      `next: ${next.join(" | ")}`,
+    ];
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return;
+  }
+
+  const st = createStyle(ctx);
+  const stateLabel = !enabled
+    ? `${st.dot("off")} 未启用 ${st.dim("(hrp config set plugins.computerUse true)")}`
+    : installed
+      ? `${st.dot("ok")} 已启用 · OpenCU v${status?.version || OPENCU_VERSION} (${status?.source || "managed"})`
+      : `${st.dot("warn")} 已启用 · 尚未安装 OpenCU 运行时 ${st.dim(`(${prefix} install)`)}`;
+
+  const lines = [
+    st.section("跨端桌面操控插件 (Computer Use)", "pink", `${prefix} · 别名 hrp cu`),
+    st.kvRow("状态", stateLabel),
+    st.kvRow(
+      "上游引擎",
+      `${st.bold(OPENCU_UPSTREAM.name)} ${st.dim(`v${OPENCU_UPSTREAM.version} · ${OPENCU_UPSTREAM.license}`)}  ${st.cyan(OPENCU_UPSTREAM.repoUrl)}`,
+    ),
+    ...(sub && CU_SUBCOMMAND_HELP[sub] ? ["", st.kvRow("子命令", CU_SUBCOMMAND_HELP[sub]!)] : []),
+  ];
+  for (const g of CU_HELP_GROUPS) {
+    lines.push("", st.section(g.label, g.tone, g.purpose));
+    for (const v of g.verbs) {
+      const full = CU_SUBCOMMAND_HELP[v] ?? v;
+      const [lhs, ...rhs] = full.split("   ");
+      lines.push(st.cmdRow(`${prefix} ${lhs!.replace(/^cu\s+/, "")}`, rhs.join("   ") || g.purpose, undefined, 42));
+    }
+  }
+  lines.push(
+    "",
+    `${st.dim("许可声明")}  Powered by ${OPENCU_UPSTREAM.name} (${OPENCU_UPSTREAM.license}) · ${OPENCU_UPSTREAM.author} · ${OPENCU_UPSTREAM.repoUrl}`,
+    `${st.dim("下一步")}    ${next.map((c) => st.cyan(c)).join(st.dim("  ·  "))}`,
+  );
+  process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+function parseOptionalNumber(raw: string | undefined, flagName: string, ctx: OutputContext, cmd: string): number | undefined {
+  if (raw === undefined) return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) {
+    exitCliError(ctx, cmd, "usage", `${flagName} 需要合法数字（收到 "${raw}"）`, EXIT_USAGE);
+  }
+  return n;
+}
+
+function parseJsonArg(raw: string, flagName: string, ctx: OutputContext, cmd: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    exitCliError(
+      ctx,
+      cmd,
+      "usage",
+      `${flagName} 不是合法 JSON：${err instanceof Error ? err.message : String(err)}`,
+      EXIT_USAGE,
+    );
+  }
+}
+
+/**
+ * Runs a stdio JSON-RPC 2.0 MCP server proxying `initialize`, `tools/list`, `tools/call`,
+ * and `notifications/message` into hostd's stateful Computer Use session pool.
+ */
+async function runStdioMcpProxy(opts: {
+  target: string;
+  agentKey?: string;
+  sessionId?: string;
+}): Promise<void> {
+  const writeFrame = (obj: Record<string, unknown>) => {
+    process.stdout.write(`${JSON.stringify(obj)}\n`);
+  };
+
+  let activeSessionId = opts.sessionId;
+  const notifSub: { unsub: (() => void) | null } = { unsub: null };
+
+  const ensureLocalNotificationHook = (sid: string) => {
+    if (notifSub.unsub || !usedStandaloneComputerUseEngine()) return;
+    const eng = getResidentComputerUseEngine();
+    notifSub.unsub = eng.subscribeSessionNotifications(sid, (ev) => {
+      writeFrame({
+        jsonrpc: "2.0",
+        method: ev.method,
+        ...(ev.params ? { params: ev.params } : {}),
+      });
+    });
+  };
+
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const rawLine of rl) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    let req: { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> };
+    try {
+      req = JSON.parse(trimmed) as typeof req;
+    } catch {
+      writeFrame({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "Parse error" },
+      });
+      continue;
+    }
+
+    const id = req.id;
+    const method = req.method;
+    if (!method) continue;
+
+    // Notifications (no id) require no response
+    if (id === undefined) {
+      continue;
+    }
+
+    try {
+      if (method === "initialize") {
+        let instructions = `Herdr Pocket Computer Use MCP proxy powered by ${OPENCU_UPSTREAM.name} v${OPENCU_UPSTREAM.version} (${OPENCU_UPSTREAM.license}, ${OPENCU_UPSTREAM.repoUrl}). Read get_app_state before input. Never retry STOPPED_BY_PERSON or USER_STOPPED.`;
+        try {
+          const info = await listComputerUseTools({
+            sessionId: activeSessionId,
+            target: opts.target,
+            agentKey: opts.agentKey,
+          });
+          activeSessionId = info.sessionId;
+          ensureLocalNotificationHook(info.sessionId);
+          if (info.instructions) {
+            instructions = `${info.instructions}\n[Powered by ${OPENCU_UPSTREAM.name} v${OPENCU_UPSTREAM.version}, ${OPENCU_UPSTREAM.license}, ${OPENCU_UPSTREAM.repoUrl}]`;
+          }
+        } catch {
+          // Allow initialize to succeed cleanly even if runtime is not yet started; tools/call surfaces actionable errors.
+        }
+        writeFrame({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            protocolVersion: "2024-11-05",
+            capabilities: { tools: {}, logging: {} },
+            serverInfo: {
+              name: "herdr-pocket-computer-use",
+              version: OPENCU_UPSTREAM.version,
+            },
+            instructions,
+          },
+        });
+        continue;
+      }
+
+      if (method === "ping") {
+        writeFrame({ jsonrpc: "2.0", id, result: {} });
+        continue;
+      }
+
+      if (method === "tools/list") {
+        const list = await listComputerUseTools({
+          sessionId: activeSessionId,
+          target: opts.target,
+          agentKey: opts.agentKey,
+        });
+        activeSessionId = list.sessionId;
+        ensureLocalNotificationHook(list.sessionId);
+        writeFrame({
+          jsonrpc: "2.0",
+          id,
+          result: { tools: list.tools },
+        });
+        continue;
+      }
+
+      if (method === "tools/call") {
+        const params = req.params ?? {};
+        const name = typeof params.name === "string" ? params.name.trim() : "";
+        const toolArgs =
+          params.arguments && typeof params.arguments === "object"
+            ? (params.arguments as Record<string, unknown>)
+            : {};
+        if (!name) {
+          writeFrame({
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: "Missing tool name" },
+          });
+          continue;
+        }
+        const out = await runComputerUseAct({
+          tool: name,
+          args: toolArgs,
+          target: opts.target,
+          sessionId: activeSessionId,
+          agentKey: opts.agentKey,
+          actor: "agent",
+        });
+        activeSessionId = out.sessionId;
+        ensureLocalNotificationHook(out.sessionId);
+        const content =
+          out.content && out.content.length > 0
+            ? out.content
+            : [{ type: "text", text: out.errorMessage || (out.ok ? "ok" : out.errorCode || "error") }];
+        writeFrame({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content,
+            ...(out.isError || !out.ok ? { isError: true } : {}),
+            ...(out.meta ? { _meta: out.meta } : {}),
+          },
+        });
+        continue;
+      }
+
+      writeFrame({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32601, message: `Method not found: ${method}` },
+      });
+    } catch (err) {
+      writeFrame({
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: -32000,
+          message: err instanceof Error ? err.message : String(err),
+        },
+      });
+    }
+  }
+
+  notifSub.unsub?.();
+  if (usedStandaloneComputerUseEngine()) {
+    await shutdownComputerUsePlugin();
+  }
+}
+
+export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext): Promise<void> {
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      options: {
+        help: { type: "boolean", short: "h" },
+        json: { type: "boolean" },
+        ai: { type: "boolean" },
+        human: { type: "boolean" },
+        target: { type: "string" },
+        device: { type: "string" },
+        serial: { type: "string" },
+        session: { type: "string" },
+        agent: { type: "string" },
+        timeout: { type: "string" },
+        version: { type: "string" },
+        force: { type: "boolean" },
+        "no-android": { type: "boolean" },
+        devices: { type: "boolean" },
+        screenshot: { type: "boolean" },
+        scope: { type: "string" },
+        wait: { type: "string" },
+        "wait-timeout": { type: "string" },
+        "no-diff": { type: "boolean" },
+        "save-as": { type: "string" },
+        x: { type: "string" },
+        y: { type: "string" },
+        button: { type: "string" },
+        count: { type: "string" },
+        key: { type: "string" },
+        duration: { type: "string" },
+        format: { type: "string" },
+        pages: { type: "string" },
+        prefix: { type: "string" },
+        suffix: { type: "string" },
+        type: { type: "string" },
+        actions: { type: "string" },
+        args: { type: "string" },
+        "json-args": { type: "string" },
+        reason: { type: "string" },
+      },
+    });
+  } catch (err) {
+    const ctx = resolveOutputContext(cctx.leadingFlags);
+    exitCliError(
+      ctx,
+      "plugin computer-use",
+      "usage",
+      `${(err as Error).message}`,
+      EXIT_USAGE,
+      [`${cctx.prefix} --help`],
+    );
+  }
+
+  const { values, positionals } = parsed;
+  const wantJson = Boolean(values.json || cctx.leadingFlags.json);
+  const ctx = resolveOutputContext({
+    json: wantJson,
+    ai: Boolean(values.ai || cctx.leadingFlags.ai),
+    human: Boolean(values.human || cctx.leadingFlags.human),
+  });
+
+  if (values.help) {
+    await renderComputerUsePluginHome(ctx, cctx, { isHelp: true, subcommand: positionals[0] });
+    return;
+  }
+  if (positionals.length === 0) {
+    await renderComputerUsePluginHome(ctx, cctx, { isHelp: false });
+    return;
+  }
+
+  const sub = positionals[0]!;
+  const cmdName = cctx.viaPluginNamespace ? `plugin computer-use ${sub}` : `cu ${sub}`;
+  const target = resolveCliTarget(values.target, values.device || values.serial);
+  const agentKey = resolveCliAgentKey(values.agent);
+  const sessionId = values.session?.trim() || undefined;
+  const timeoutMs = parseOptionalNumber(values.timeout, "--timeout", ctx, cmdName);
+
+  const emitJson = (data: unknown, opts?: { ok?: boolean; error?: { code: string; message: string }; next?: string[] }) => {
+    if (cctx.viaPluginNamespace) {
+      printJsonEnvelope(cmdName, data, opts);
+    } else {
+      printJsonEnvelope(cmdName, data, opts);
+    }
+  };
+
+  try {
+    if (sub === "help") {
+      await renderComputerUsePluginHome(ctx, cctx, { isHelp: true, subcommand: positionals[1] });
+      return;
+    }
+
+    if (sub === "mcp") {
+      await runStdioMcpProxy({ target, agentKey, sessionId });
+      return;
+    }
+
+    if (sub === "skill" || sub === "guide") {
+      const next = [`${cctx.prefix} doctor`, `${cctx.prefix} devices`, `${cctx.prefix} state <app>`];
+      if (wantJson) {
+        emitJson({ plugin: "computer-use", prefix: cctx.prefix, upstream: OPENCU_UPSTREAM, guide: COMPUTER_USE_SKILL_GUIDE }, { next });
+        return;
+      }
+      if (ctx.mode === "human") {
+        const st = createStyle(ctx);
+        process.stdout.write(`${st.section("跨端桌面操控指南 (OpenCU)", "pink", `${cctx.prefix} skill`)}\n${COMPUTER_USE_SKILL_GUIDE}\n`);
+        return;
+      }
+      console.log(COMPUTER_USE_SKILL_GUIDE);
+      return;
+    }
+
+    if (sub === "status" || sub === "sessions") {
+      const status = await getComputerUseStatus({ includeDevices: Boolean(values.devices) });
+      const next = !status.enabled
+        ? ["hrp config set plugins.computerUse true", `${cctx.prefix} doctor`]
+        : !status.installed
+          ? [`${cctx.prefix} install`, `${cctx.prefix} doctor`]
+          : [`${cctx.prefix} devices`, `${cctx.prefix} state <app>`, `${cctx.prefix} mcp`];
+
+      if (wantJson) {
+        emitJson(sub === "sessions" ? { sessions: status.sessions, upstream: status.upstream } : status, { next });
+        return;
+      }
+
+      if (ctx.mode === "human") {
+        const st = createStyle(ctx);
+        const lines = [
+          st.section(sub === "sessions" ? "Computer Use 活跃会话" : "Computer Use 状态", "emerald", `${status.platform}/${status.arch}`),
+          st.kvRow("插件开关", status.enabled ? `${st.dot("ok")} 已启用` : `${st.dot("off")} 未启用 ${st.dim("(hrp config set plugins.computerUse true)")}`),
+          st.kvRow(
+            "运行时",
+            status.installed
+              ? `${st.dot("ok")} v${status.version || OPENCU_VERSION} (${status.source}) · ${st.dim(status.installPath || "")}`
+              : `${st.dot("warn")} 未安装 ${st.dim(`(${cctx.prefix} install)`)}`,
+          ),
+          st.kvRow(
+            "能力",
+            `桌面=${status.supported ? "支持" : "不支持"} · 后台不抢焦=${status.backgroundControlSupported ? "支持" : "否"} · 虚拟桌面=${status.agentDesktopSupported ? "支持" : "否"} · ADB=${status.androidAdbAvailable ? "可用" : "未检测到"}`,
+          ),
+          st.kvRow("上游项目", `${status.upstream.name} v${status.upstream.version} (${status.upstream.license}) · ${st.cyan(status.upstream.repoUrl)}`),
+        ];
+        if (status.sessions.length > 0) {
+          lines.push("", st.section("会话列表", "cyan", `${status.sessions.length}`));
+          for (const s of status.sessions) {
+            lines.push(
+              `  ${st.dot(s.ownership === "stoppedByPerson" ? "err" : s.ownership === "user" ? "warn" : "ok")} ${st.cyan(s.sessionId)} ${st.bold(s.target)} ${st.dim(`${s.platform}/${s.mode} · ownership=${s.ownership}${s.targetApp ? ` · app=${s.targetApp}` : ""}`)}`,
+            );
+          }
+        } else {
+          lines.push(st.kvRow("会话", st.dim("暂无活跃会话")));
+        }
+        lines.push("", `${st.dim("下一步")}  ${next.map((c) => st.cyan(c)).join(st.dim("  ·  "))}`);
+        process.stdout.write(`${lines.join("\n")}\n`);
+        return;
+      }
+
+      const lines = [
+        `hrp plugin computer-use ${sub} · ${status.enabled ? "enabled" : "disabled"} · installed=${status.installed ? "yes" : "no"} · ${status.platform}/${status.arch} · sessions=${status.sessions.length}`,
+        `upstream: ${status.upstream.name} v${status.upstream.version} (${status.upstream.license}) · ${status.upstream.repoUrl}`,
+      ];
+      if (status.sessions.length > 0) {
+        lines.push(
+          formatMarkdownTable(
+            ["sessionId", "target", "platform", "mode", "ownership", "app"],
+            status.sessions.map((s) => [s.sessionId, s.target, s.platform, s.mode, s.ownership, s.targetApp || "-"]),
+          ),
+        );
+      } else {
+        lines.push("sessions: none");
+      }
+      lines.push(`next: ${next.join(" | ")}`);
+      process.stdout.write(`${lines.join("\n")}\n`);
+      return;
+    }
+
+    if (sub === "doctor") {
+      const doc = await runComputerUseDoctorPlugin({ target: values.target || (values.device ? target : undefined) });
+      const next = doc.ok
+        ? [`${cctx.prefix} devices`, `${cctx.prefix} state <app>`]
+        : [!doc.enabled ? "hrp config set plugins.computerUse true" : "", !doc.installed ? `${cctx.prefix} install` : "", `${cctx.prefix} status`].filter(Boolean);
+
+      if (wantJson) {
+        emitJson(doc, { ok: doc.ok, next });
+        return;
+      }
+
+      if (ctx.mode === "human") {
+        const st = createStyle(ctx);
+        const lines = [
+          st.section("Computer Use 环境诊断", doc.ok ? "emerald" : "amber", `${doc.platform}/${doc.arch}`),
+          st.kvRow("上游项目", `${doc.upstream.name} v${doc.upstream.version} (${doc.upstream.license}) · ${st.cyan(doc.upstream.repoUrl)}`),
+          "",
+        ];
+        for (const c of doc.checks) {
+          const dot = c.status === "ok" ? st.dot("ok") : c.status === "warn" ? st.dot("warn") : st.dot("err");
+          lines.push(`  ${dot} ${st.bold(c.label)}  ${c.detail}`);
+          if (c.fix) lines.push(`      ${st.dim("修复:")} ${st.cyan(c.fix)}`);
+        }
+        lines.push("", `${st.dim("下一步")}  ${next.map((c) => st.cyan(c)).join(st.dim("  ·  "))}`);
+        process.stdout.write(`${lines.join("\n")}\n`);
+        return;
+      }
+
+      const lines = [
+        `hrp plugin computer-use doctor · ${doc.ok ? "ok" : "needs-attention"} · ${doc.platform}/${doc.arch}`,
+        `upstream: ${doc.upstream.name} v${doc.upstream.version} (${doc.upstream.license}) · ${doc.upstream.repoUrl}`,
+        formatMarkdownTable(
+          ["id", "status", "detail", "fix"],
+          doc.checks.map((c) => [c.id, c.status, c.detail, c.fix || "-"]),
+        ),
+        `next: ${next.join(" | ")}`,
+      ];
+      process.stdout.write(`${lines.join("\n")}\n`);
+      return;
+    }
+
+    if (sub === "install") {
+      const res = await runComputerUseInstall({
+        version: values.version?.trim() || OPENCU_VERSION,
+        force: Boolean(values.force),
+        includeAndroid: !values["no-android"],
+        actor: "user",
+      });
+      const next = [`${cctx.prefix} doctor`, "hrp config set plugins.computerUse true", `${cctx.prefix} devices`];
+      if (wantJson) {
+        emitJson(res, { ok: res.ok, next });
+        return;
+      }
+      if (ctx.mode === "human") {
+        const st = createStyle(ctx);
+        const lines = [
+          st.section("OpenCU 运行时安装完成", "emerald", `v${res.version}`),
+          st.kvRow("目录", res.installPath),
+          st.kvRow("SHA-256", res.sha256 || "-"),
+          st.kvRow("镜像源", res.mirror || "-"),
+          st.kvRow("Android", res.androidReady ? `${st.dot("ok")} 已就绪 (ADB JAR + launcher)` : `${st.dot("off")} 未安装`),
+          st.kvRow("上游项目", `${res.upstream.name} v${res.upstream.version} (${res.upstream.license}) · ${st.cyan(res.upstream.repoUrl)}`),
+          ...(res.note ? [st.kvRow("说明", res.note)] : []),
+          "",
+          `${st.dim("下一步")}  ${next.map((c) => st.cyan(c)).join(st.dim("  ·  "))}`,
+        ];
+        process.stdout.write(`${lines.join("\n")}\n`);
+        return;
+      }
+      process.stdout.write(
+        [
+          `hrp plugin computer-use install · ok · v${res.version} · path=${res.installPath} · android=${res.androidReady ? "yes" : "no"}`,
+          `upstream: ${res.upstream.name} v${res.upstream.version} (${res.upstream.license}) · ${res.upstream.repoUrl}`,
+          ...(res.sha256 ? [`sha256: ${res.sha256}`] : []),
+          `next: ${next.join(" | ")}`,
+        ].join("\n") + "\n",
+      );
+      return;
+    }
+
+    if (sub === "devices") {
+      const res = await getComputerUseDevices();
+      const all = [res.host, ...res.android];
+      const next = [`${cctx.prefix} status`, `${cctx.prefix} state <app>`];
+      if (wantJson) {
+        emitJson({ ...res, upstream: OPENCU_UPSTREAM }, { next });
+        return;
+      }
+      if (ctx.mode === "human") {
+        const st = createStyle(ctx);
+        const lines = [st.section("可操控设备列表", "cyan", `${all.length} 台`)];
+        for (const d of all) {
+          const dot = d.supported && d.online ? st.dot("ok") : d.online ? st.dot("warn") : st.dot("off");
+          lines.push(
+            `  ${dot} ${st.cyan(d.id.padEnd(20))} ${st.bold(d.label)}  ${st.dim(`${d.platform}${d.apiLevel ? ` API ${d.apiLevel}` : ""}${d.note ? ` · ${d.note}` : ""}`)}`,
+          );
+        }
+        process.stdout.write(`${lines.join("\n")}\n`);
+        return;
+      }
+      process.stdout.write(
+        [
+          `hrp plugin computer-use devices · ok · host=1 android=${res.android.length}`,
+          formatMarkdownTable(
+            ["id", "platform", "online", "supported", "agentDesktop", "note"],
+            all.map((d) => [d.id, d.platform, d.online ? "yes" : "no", d.supported ? "yes" : "no", d.agentDesktop ? "yes" : "no", d.note || "-"]),
+          ),
+          `next: ${next.join(" | ")}`,
+        ].join("\n") + "\n",
+      );
+      return;
+    }
+
+    // Action verbs mapped cleanly onto OpenCU MCP tools
+    let tool = "";
+    let args: Record<string, unknown> = {};
+
+    if (sub === "desktop") {
+      const action = positionals[1] || "status";
+      if (action !== "start" && action !== "stop" && action !== "status") {
+        exitCliError(ctx, cmdName, "usage", `desktop 仅支持 start|stop|status（收到 "${action}"）`, EXIT_USAGE);
+      }
+      tool = "agent_desktop";
+      args = { action };
+    } else if (sub === "apps") {
+      tool = "list_apps";
+    } else if (sub === "state") {
+      const app = positionals[1];
+      if (!app) exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} state <app> [--screenshot] [--scope <N>]`, EXIT_USAGE);
+      tool = "get_app_state";
+      args = {
+        app,
+        ...(values.screenshot ? { includeScreenshot: true } : {}),
+        ...(values.scope ? { scope: parseOptionalNumber(values.scope, "--scope", ctx, cmdName) } : {}),
+        ...(values.wait ? { waitForText: values.wait } : {}),
+        ...(values["wait-timeout"] ? { waitTimeoutMs: parseOptionalNumber(values["wait-timeout"], "--wait-timeout", ctx, cmdName) } : {}),
+        ...(values["no-diff"] ? { disableDiff: true } : {}),
+      };
+    } else if (sub === "click") {
+      const app = positionals[1];
+      if (!app) exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} click <app> [<index> | --x <N> --y <N>]`, EXIT_USAGE);
+      tool = "click";
+      const idxPos = positionals[2] !== undefined ? parseOptionalNumber(positionals[2], "index", ctx, cmdName) : undefined;
+      const x = parseOptionalNumber(values.x, "--x", ctx, cmdName);
+      const y = parseOptionalNumber(values.y, "--y", ctx, cmdName);
+      args = {
+        app,
+        ...(idxPos !== undefined ? { element_index: idxPos } : {}),
+        ...(x !== undefined && y !== undefined ? { x, y } : {}),
+        ...(values.button ? { mouse_button: values.button } : {}),
+        ...(values.count ? { click_count: parseOptionalNumber(values.count, "--count", ctx, cmdName) } : {}),
+        ...(values.key ? { key: values.key } : {}),
+        ...(values.duration ? { duration: parseOptionalNumber(values.duration, "--duration", ctx, cmdName) } : {}),
+        ...(values.scope ? { scope: parseOptionalNumber(values.scope, "--scope", ctx, cmdName) } : {}),
+      };
+    } else if (sub === "drag") {
+      const app = positionals[1];
+      if (!app || positionals.length < 6) {
+        exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} drag <app> <fromX> <fromY> <toX> <toY>`, EXIT_USAGE);
+      }
+      tool = "drag";
+      args = {
+        app,
+        from_x: parseOptionalNumber(positionals[2], "fromX", ctx, cmdName),
+        from_y: parseOptionalNumber(positionals[3], "fromY", ctx, cmdName),
+        to_x: parseOptionalNumber(positionals[4], "toX", ctx, cmdName),
+        to_y: parseOptionalNumber(positionals[5], "toY", ctx, cmdName),
+      };
+    } else if (sub === "type") {
+      const app = positionals[1];
+      const text = positionals.slice(2).join(" ");
+      if (!app || !text) exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} type <app> <text...>`, EXIT_USAGE);
+      tool = "type_text";
+      args = { app, text };
+    } else if (sub === "paste") {
+      const app = positionals[1];
+      const text = positionals.slice(2).join(" ");
+      if (!app || !text) exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} paste <app> <text...> [--format text|md|html]`, EXIT_USAGE);
+      tool = "paste";
+      const fmt = values.format || "text";
+      args = { app, text, format: fmt };
+    } else if (sub === "key") {
+      const app = positionals[1];
+      const key = positionals[2];
+      if (!app || !key) exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} key <app> <key> [--duration <s>]`, EXIT_USAGE);
+      tool = "press_key";
+      args = {
+        app,
+        key,
+        ...(values.duration ? { duration: parseOptionalNumber(values.duration, "--duration", ctx, cmdName) } : {}),
+      };
+    } else if (sub === "scroll") {
+      const app = positionals[1];
+      const direction = positionals[2];
+      if (!app || !direction) {
+        exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} scroll <app> <up|down|left|right> [<index> | --x <N> --y <N>]`, EXIT_USAGE);
+      }
+      tool = "scroll";
+      const idxPos = positionals[3] !== undefined ? parseOptionalNumber(positionals[3], "index", ctx, cmdName) : undefined;
+      const x = parseOptionalNumber(values.x, "--x", ctx, cmdName);
+      const y = parseOptionalNumber(values.y, "--y", ctx, cmdName);
+      args = {
+        app,
+        direction,
+        ...(idxPos !== undefined ? { element_index: idxPos } : {}),
+        ...(x !== undefined && y !== undefined ? { x, y } : {}),
+        ...(values.pages ? { pages: parseOptionalNumber(values.pages, "--pages", ctx, cmdName) } : {}),
+      };
+    } else if (sub === "set-value") {
+      const app = positionals[1];
+      const idx = parseOptionalNumber(positionals[2], "index", ctx, cmdName);
+      const value = positionals.slice(3).join(" ");
+      if (!app || idx === undefined) {
+        exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} set-value <app> <index> <value...>`, EXIT_USAGE);
+      }
+      tool = "set_value";
+      args = { app, element_index: idx, value };
+    } else if (sub === "select-text") {
+      const app = positionals[1];
+      const idx = parseOptionalNumber(positionals[2], "index", ctx, cmdName);
+      const text = positionals[3];
+      if (!app || idx === undefined || !text) {
+        exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} select-text <app> <index> <text>`, EXIT_USAGE);
+      }
+      tool = "select_text";
+      args = {
+        app,
+        element_index: idx,
+        text,
+        ...(values.prefix ? { prefix: values.prefix } : {}),
+        ...(values.suffix ? { suffix: values.suffix } : {}),
+        ...(values.type ? { selection_type: values.type } : {}),
+      };
+    } else if (sub === "secondary") {
+      const app = positionals[1];
+      const idx = parseOptionalNumber(positionals[2], "index", ctx, cmdName);
+      const action = positionals[3];
+      if (!app || idx === undefined || !action) {
+        exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} secondary <app> <index> <action>`, EXIT_USAGE);
+      }
+      tool = "perform_secondary_action";
+      args = { app, element_index: idx, action };
+    } else if (sub === "activate") {
+      const app = positionals[1];
+      if (!app) exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} activate <app> [--screenshot]`, EXIT_USAGE);
+      tool = "activate_app";
+      args = {
+        app,
+        ...(values.screenshot ? { includeScreenshot: true } : {}),
+      };
+    } else if (sub === "batch") {
+      const app = positionals[1];
+      const rawActions = values.actions || positionals[2];
+      if (!app || !rawActions) {
+        exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} batch <app> --actions '<json-array>'`, EXIT_USAGE);
+      }
+      const parsedActions = parseJsonArg(rawActions, "--actions", ctx, cmdName);
+      if (!Array.isArray(parsedActions)) {
+        exitCliError(ctx, cmdName, "usage", "--actions 必须是 JSON 数组", EXIT_USAGE);
+      }
+      tool = "run_actions";
+      args = {
+        app,
+        actions: parsedActions,
+        ...(values.screenshot ? { includeScreenshot: true } : {}),
+      };
+    } else if (sub === "call") {
+      const rawTool = positionals[1];
+      if (!rawTool) exitCliError(ctx, cmdName, "usage", `用法：${cctx.prefix} call <tool> [--args '<json>']`, EXIT_USAGE);
+      tool = rawTool;
+      const rawArgs = values.args || values["json-args"] || positionals[2];
+      if (rawArgs) {
+        const parsedObj = parseJsonArg(rawArgs, "--args", ctx, cmdName);
+        if (!parsedObj || typeof parsedObj !== "object" || Array.isArray(parsedObj)) {
+          exitCliError(ctx, cmdName, "usage", "--args 必须是 JSON 对象", EXIT_USAGE);
+        }
+        args = parsedObj as Record<string, unknown>;
+      }
+    } else if (sub === "handoff") {
+      tool = "handoff";
+      args = { ...(values.reason ? { reason: values.reason } : {}) };
+    } else if (sub === "close") {
+      tool = "close_session";
+      args = {};
+    } else {
+      exitCliError(
+        ctx,
+        cmdName,
+        "usage",
+        `unknown computer-use subcommand: ${sub}`,
+        EXIT_USAGE,
+        [`${cctx.prefix} --help`, `${cctx.prefix} status`],
+      );
+    }
+
+    const res = await runComputerUseAct({
+      tool,
+      args,
+      target,
+      ...(sessionId ? { sessionId } : {}),
+      ...(agentKey ? { agentKey } : {}),
+      actor: "agent",
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    });
+
+    let savedShotPath: string | undefined;
+    if (values["save-as"] && res.screenshotBase64) {
+      const outPath = values["save-as"];
+      mkdirSync(dirname(outPath), { recursive: true });
+      writeFileSync(outPath, Buffer.from(res.screenshotBase64, "base64"));
+      savedShotPath = outPath;
+    }
+
+    if (wantJson) {
+      emitJson(
+        {
+          ...res,
+          ...(savedShotPath ? { savedScreenshotPath: savedShotPath } : {}),
+          upstream: OPENCU_UPSTREAM,
+        },
+        {
+          ok: res.ok,
+          ...(res.ok ? {} : { error: { code: res.errorCode || "cu_error", message: res.errorMessage || "Computer Use action failed" } }),
+        },
+      );
+      if (!res.ok) process.exitCode = EXIT_FAIL;
+      return;
+    }
+
+    const texts = (res.content ?? [])
+      .filter((c) => c.type === "text" && typeof c.text === "string")
+      .map((c) => c.text!);
+    if (texts.length > 0) {
+      console.log(texts.join("\n"));
+    } else {
+      console.log(
+        `${res.ok ? "ok" : "error"} session=${res.sessionId} platform=${res.platform} mode=${res.mode} ownership=${res.ownership} tool=${res.tool}${res.errorCode ? ` code=${res.errorCode}` : ""}${res.errorMessage ? ` · ${res.errorMessage}` : ""}`,
+      );
+    }
+    if (savedShotPath) {
+      console.log(`saved screenshot: ${savedShotPath}`);
+    }
+    if (!res.ok) process.exitCode = EXIT_FAIL;
+  } catch (err) {
+    const code = err instanceof ComputerUsePluginError ? err.code : "cu_error";
+    const msg = err instanceof Error ? err.message : String(err);
+    exitCliError(ctx, cmdName, code, msg, EXIT_FAIL, [`${cctx.prefix} doctor`, `${cctx.prefix} status`]);
+  } finally {
+    if (usedStandaloneComputerUseEngine() && sub !== "mcp") {
+      await shutdownComputerUsePlugin();
+    }
+  }
+}

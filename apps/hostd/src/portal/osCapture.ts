@@ -1162,6 +1162,26 @@ final class PortalEngine: @unchecked Sendable {
 
   @available(macOS 14.0, *)
   private func resolveFilterAndBounds(target: String, content: SCShareableContent) -> (SCContentFilter, CGRect, Double)? {
+    if target.hasPrefix("display:") {
+      guard let did = CGDirectDisplayID(target.dropFirst(8)),
+            let scDisp = content.displays.first(where: { $0.displayID == did }) else {
+        return nil
+      }
+      // Exclude OpenCU's native overlay/comet windows so Herdr Pocket renders its own smooth virtual cursor cleanly.
+      let excluded = content.windows.filter { w in
+        let appName = (w.owningApplication?.applicationName ?? "").lowercased()
+        let bundleId = (w.owningApplication?.bundleIdentifier ?? "").lowercased()
+        return appName == "opencu" || appName == "opencu-engine" || bundleId.contains("opencu")
+      }
+      let f = SCContentFilter(display: scDisp, excludingWindows: excluded)
+      let bounds = CGDisplayBounds(did)
+      var scale = 2.0
+      for d in activeDisplays() where d.id == did {
+        scale = d.scale
+        break
+      }
+      return (f, bounds, scale)
+    }
     if target.hasPrefix("screen:") {
       let idx = Int(target.dropFirst(7)) ?? 0
       let disps = activeDisplays()
@@ -2881,7 +2901,7 @@ export class OsCaptureDriver {
     let list: RemoteWindowInfo[] = [];
     if (this.windowsCache && Date.now() - this.windowsCache.at < 5_000) {
       list = this.windowsCache.list;
-    } else if (windowId !== "screen:0") {
+    } else if (windowId !== "screen:0" && !windowId.startsWith("display:")) {
       list = await this.listWindows().catch(() => []);
     }
     const target = list.find((w) => w.id === windowId);
@@ -2889,7 +2909,7 @@ export class OsCaptureDriver {
 
     if (info.sessionType === "macos") {
       const helper = await this.ensureMacHelper();
-      if (windowId.startsWith("screen:") || /^\d+$/.test(windowId)) {
+      if (windowId.startsWith("screen:") || windowId.startsWith("display:") || /^\d+$/.test(windowId)) {
         try {
           const macArgs = [
             "capture",
@@ -2954,6 +2974,10 @@ export class OsCaptureDriver {
         } catch {
           // fallback below to screencapture
         }
+      }
+      // Virtual display IDs (`display:<cgDisplayID>`) cannot be captured accurately by generic main-screen `screencapture`.
+      if (windowId.startsWith("display:")) {
+        return null;
       }
       const tmp = join(tmpdir(), `hp-cap-${process.pid}-${Date.now()}.jpg`);
       try {
