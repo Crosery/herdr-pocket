@@ -775,6 +775,63 @@ function summarizeCategoryCounts(tools: ToolStep[]): string {
   return parts.join(" · ");
 }
 
+const CONCAT_THOUGHT_BOLD_RE = /([^\s*])\*\*\*\*(?=[^\s*])/g;
+
+function stripLeadingThoughtSignatures(text: string): string {
+  const len = text.length;
+  if (len < 23 || !text.includes("<")) return text;
+  let pos = 0;
+  let lower: string | null = null;
+  let stripped = false;
+  while (pos < len) {
+    let ws = pos;
+    while (ws < len) {
+      const c = text.charCodeAt(ws);
+      if (c !== 32 && c !== 9 && c !== 10 && c !== 13) break;
+      ws += 1;
+    }
+    if (ws >= len || text.charCodeAt(ws) !== 60) break;
+    if (lower === null) lower = text.toLowerCase();
+    if (!lower.startsWith("<signature>", ws)) break;
+    const closeIdx = lower.indexOf("</signature>", ws + 11);
+    if (closeIdx < 0) break;
+    pos = closeIdx + 12;
+    while (pos < len) {
+      const c = text.charCodeAt(pos);
+      if (c !== 32 && c !== 9 && c !== 10 && c !== 13) break;
+      pos += 1;
+    }
+    stripped = true;
+  }
+  return stripped ? text.slice(pos) : text;
+}
+
+function cleanThoughtLinesForPreview(raw: string): string {
+  const stripped = stripLeadingThoughtSignatures(raw);
+  if (!stripped) return "";
+  const split = stripped.includes("****") ? stripped.replace(CONCAT_THOUGHT_BOLD_RE, "$1**\n\n**") : stripped;
+  const out: string[] = [];
+  for (const line of split.split("\n")) {
+    const t = line.trim();
+    if (!t) continue;
+    const noBold = t.includes("**") ? t.replace(/\*\*/g, "").trim() : t;
+    if (!noBold) continue;
+    const clean = noBold.charCodeAt(0) === 35 ? noBold.replace(/^#+\s+/, "").trim() : noBold;
+    if (clean) out.push(clean);
+  }
+  return out.join("\n");
+}
+
+function pickThoughtPreviewLine(cleanedLines: string, streaming: boolean): string {
+  if (!cleanedLines) return "";
+  if (!streaming) {
+    const nl = cleanedLines.indexOf("\n");
+    return nl < 0 ? cleanedLines : cleanedLines.slice(0, nl);
+  }
+  const nl = cleanedLines.lastIndexOf("\n");
+  return nl < 0 ? cleanedLines : cleanedLines.slice(nl + 1);
+}
+
 function buildGroupMeta(
   tools: ToolStep[],
   thoughts: string[],
@@ -788,7 +845,8 @@ function buildGroupMeta(
   const failedCount = tools.filter((t) => t.isError).length;
   const activeStep = runningSteps[runningSteps.length - 1];
   const running = runningSteps.length > 0 || streamingThinking;
-  const latestThought = thoughts.length > 0 ? thoughts[thoughts.length - 1] : undefined;
+  const rawLatestThought = thoughts.length > 0 ? thoughts[thoughts.length - 1] : undefined;
+  const latestThought = rawLatestThought ? cleanThoughtLinesForPreview(rawLatestThought) || undefined : undefined;
 
   const seriesMap = new Map<string, ToolSeriesChip>();
   for (const t of tools) {
@@ -824,13 +882,13 @@ function buildGroupMeta(
   if (activeStep) {
     detailLine = activeStep.summary ? `${activeStep.name} · ${activeStep.summary}` : activeStep.name;
   } else if (streamingThinking && latestThought) {
-    detailLine = clipChars(latestThought, 48);
+    detailLine = clipChars(pickThoughtPreviewLine(latestThought, true), 48);
   } else if (failedCount > 0) {
     detailLine = catSummary ? `${catSummary} · ${failedCount} 个失败` : `${failedCount} 个失败`;
   } else if (catSummary) {
     detailLine = thoughts.length > 0 ? `${catSummary} · ${thoughts.length} 段思考` : catSummary;
   } else if (latestThought) {
-    detailLine = clipChars(latestThought, 48);
+    detailLine = clipChars(pickThoughtPreviewLine(latestThought, false), 48);
   } else if (notes.length > 0) {
     detailLine = notes[notes.length - 1]!.summary;
   }

@@ -51,6 +51,7 @@ import {
 import {
   createLiveArrivalTracker,
   extractThinkingPreview,
+  normalizeReasoningText,
   splitStableMarkdownPrefix,
   syncCollapsibleDefaultOpen,
   toggleCollapsibleOpen,
@@ -180,6 +181,55 @@ function makeMdStyles(p: Palette, scale: number) {
     table: { borderColor: p.divider, borderRadius: radius.xs },
     th: { padding: 6 },
     td: { padding: 6, borderColor: p.divider },
+  };
+}
+
+const thinkingMdCache = new WeakMap<Palette, Map<number, ReturnType<typeof makeThinkingMdStyles>>>();
+
+/** Compact Markdown styles for expanded thinking bodies (cached per palette & scale). */
+function thinkingMdStyles(p: Palette, scale: number) {
+  let byScale = thinkingMdCache.get(p);
+  if (!byScale) thinkingMdCache.set(p, (byScale = new Map()));
+  let s = byScale.get(scale);
+  if (!s) byScale.set(scale, (s = makeThinkingMdStyles(p, scale)));
+  return s;
+}
+
+function makeThinkingMdStyles(p: Palette, scale: number) {
+  const base = 12.5 * scale;
+  return {
+    body: { color: p.muted, fontFamily: fonts.body, fontSize: base, lineHeight: 21 },
+    paragraph: { marginTop: 0, marginBottom: 4 },
+    strong: { fontFamily: fonts.bodySemi, fontWeight: "600" as const, color: p.ink },
+    em: { fontStyle: "italic" as const },
+    heading1: { fontFamily: fonts.bodySemi, fontSize: base, lineHeight: 21, color: p.ink, marginTop: 4, marginBottom: 2 },
+    heading2: { fontFamily: fonts.bodySemi, fontSize: base, lineHeight: 21, color: p.ink, marginTop: 4, marginBottom: 2 },
+    heading3: { fontFamily: fonts.bodySemi, fontSize: base, lineHeight: 21, color: p.ink, marginTop: 4, marginBottom: 2 },
+    link: { color: p.accentText },
+    bullet_list_icon: { color: p.faint, marginTop: 1 },
+    ordered_list_icon: { color: p.faint },
+    code_inline: {
+      fontFamily: fonts.mono,
+      fontSize: base * 0.92,
+      backgroundColor: p.surface2,
+      color: p.ink,
+      borderRadius: radius.xs,
+      paddingHorizontal: 4,
+    },
+    fence: {
+      fontFamily: fonts.mono,
+      fontSize: 11.5 * scale,
+      lineHeight: 11.5 * scale * 1.5,
+      backgroundColor: p.surface2,
+      color: p.ink,
+      borderRadius: radius.sm,
+      borderWidth: 1,
+      borderColor: p.divider,
+      padding: space.sm,
+    },
+    code_block: { fontFamily: fonts.mono, fontSize: 11.5 * scale, backgroundColor: p.surface2, borderRadius: radius.sm, padding: space.sm, borderWidth: 0 },
+    blockquote: { backgroundColor: "transparent", borderLeftColor: p.divider, borderLeftWidth: 2, paddingHorizontal: space.sm, borderRadius: 0 },
+    hr: { backgroundColor: p.divider },
   };
 }
 
@@ -356,15 +406,15 @@ const SubCtx = createContext<{
   onLinkPress?: (url: string) => boolean;
 } | null>(null);
 
-/** Lightweight native-driven GPU pulse dot for live streaming thinking headers. */
+/** Subtle native-driven neutral indicator for live streaming thinking headers. */
 const StreamingPulseDot = memo(function StreamingPulseDot() {
   const p = usePalette();
-  const opacity = useRef(new Animated.Value(0.95)).current;
+  const opacity = useRef(new Animated.Value(0.85)).current;
   useEffect(() => {
     const loop = Animated.loop(
       Animated.sequence([
-        Animated.timing(opacity, { toValue: 0.35, duration: 680, useNativeDriver: true }),
-        Animated.timing(opacity, { toValue: 1, duration: 680, useNativeDriver: true }),
+        Animated.timing(opacity, { toValue: 0.3, duration: 760, useNativeDriver: true }),
+        Animated.timing(opacity, { toValue: 0.85, duration: 760, useNativeDriver: true }),
       ]),
     );
     loop.start();
@@ -373,42 +423,11 @@ const StreamingPulseDot = memo(function StreamingPulseDot() {
   return (
     <Animated.View
       style={{
-        width: 6,
-        height: 6,
-        borderRadius: 3,
-        backgroundColor: p.primary,
-        opacity,
-      }}
-    />
-  );
-});
-
-/** Soft native-driven breathing orb indicator for comfortable active SSE output. */
-const StreamingCaret = memo(function StreamingCaret() {
-  const p = usePalette();
-  const anim = useRef(new Animated.Value(0)).current;
-  useEffect(() => {
-    const loop = Animated.loop(
-      Animated.sequence([
-        Animated.timing(anim, { toValue: 1, duration: 680, useNativeDriver: true }),
-        Animated.timing(anim, { toValue: 0, duration: 680, useNativeDriver: true }),
-      ]),
-    );
-    loop.start();
-    return () => loop.stop();
-  }, [anim]);
-  const opacity = anim.interpolate({ inputRange: [0, 1], outputRange: [0.38, 0.94] });
-  const scale = anim.interpolate({ inputRange: [0, 1], outputRange: [0.86, 1.08] });
-  return (
-    <Animated.View
-      style={{
-        width: 6.5,
-        height: 6.5,
+        width: 4,
+        height: 4,
         borderRadius: 999,
-        backgroundColor: p.primary,
+        backgroundColor: p.faint,
         opacity,
-        transform: [{ scale }],
-        marginTop: 5,
       }}
     />
   );
@@ -512,10 +531,12 @@ const StreamingMobileAssistantBody = memo(function StreamingMobileAssistantBody(
   const showCaret = explicitPartial || (streaming && isAnimating);
 
   return (
-    <View style={{ alignSelf: "stretch", paddingHorizontal: 2, paddingVertical: space.xxs }}>
+    <View
+      accessibilityLiveRegion={showCaret ? "polite" : "none"}
+      style={{ alignSelf: "stretch", paddingHorizontal: 2, paddingVertical: space.xxs }}
+    >
       {stableMd ? <Md style={styles} onLinkPress={onLinkPress}>{stableMd}</Md> : null}
       <Md style={styles} onLinkPress={onLinkPress}>{tailMd}</Md>
-      {showCaret ? <StreamingCaret /> : null}
     </View>
   );
 });
@@ -572,7 +593,7 @@ const AssistantBlock = memo(function AssistantBlock({
   );
 });
 
-/** Isolated uncapped-Hz leaf for expanded live thinking text on Mobile (zero jump on settle). */
+/** Isolated uncapped-Hz leaf for expanded live thinking text on Mobile (borderless compact Markdown, zero jump). */
 const StreamingMobileThinkingBody = memo(function StreamingMobileThinkingBody({
   text,
   streaming,
@@ -585,6 +606,9 @@ const StreamingMobileThinkingBody = memo(function StreamingMobileThinkingBody({
   streamKey?: string;
 }) {
   const p = usePalette();
+  const scale = useSettings((s) => s.textScale);
+  const subs = useContext(SubCtx);
+  const thinkingStyles = thinkingMdStyles(p, scale);
   const instant = useMobileStreamInstant();
   const { displayedText, isAnimating } = useSmoothStreamText(text, streaming, {
     instant,
@@ -593,31 +617,64 @@ const StreamingMobileThinkingBody = memo(function StreamingMobileThinkingBody({
     targetLagMs: animateFromStart ? 200 : undefined,
     streamKey,
   });
+  const normalizedText = useMemo(() => normalizeReasoningText(displayedText), [displayedText]);
+  const splitCacheRef = useRef<{ text: string; splitIndex: number; stable: string; tail: string }>({
+    text: "",
+    splitIndex: 0,
+    stable: "",
+    tail: "",
+  });
   const showCaret = streaming || isAnimating;
+  const split = useMemo(() => {
+    if (!showCaret) return null;
+    const prev = splitCacheRef.current;
+    if (prev.text === normalizedText) return prev;
+    let next: { splitIndex: number; stable: string; tail: string };
+    if (
+      prev.splitIndex > 0 &&
+      normalizedText.length > prev.splitIndex &&
+      normalizedText.charCodeAt(prev.splitIndex) === 10 &&
+      normalizedText.startsWith(prev.stable)
+    ) {
+      const sub = splitStableMarkdownPrefix(normalizedText, prev.splitIndex + 1);
+      if (sub.splitIndex > prev.splitIndex) {
+        next = sub;
+      } else {
+        next = {
+          splitIndex: prev.splitIndex,
+          stable: prev.stable,
+          tail: normalizedText.slice(prev.splitIndex + 1),
+        };
+      }
+    } else {
+      next = splitStableMarkdownPrefix(normalizedText, 0);
+    }
+    const cached = { text: normalizedText, ...next };
+    splitCacheRef.current = cached;
+    return cached;
+  }, [normalizedText, showCaret]);
+
   return (
     <View
       style={{
         marginLeft: 14,
         paddingLeft: 12,
-        paddingVertical: 9,
-        paddingRight: 12,
-        marginTop: 5,
+        paddingVertical: 4,
+        paddingRight: 8,
+        marginTop: 2,
         marginBottom: 6,
-        borderLeftWidth: 2.5,
-        borderLeftColor: showCaret ? p.primary : p.divider,
-        borderWidth: 1,
-        borderColor: p.divider,
-        borderTopRightRadius: radius.sm,
-        borderBottomRightRadius: radius.sm,
-        borderTopLeftRadius: 4,
-        borderBottomLeftRadius: 4,
-        backgroundColor: p.surface2,
+        borderLeftWidth: 1.5,
+        borderLeftColor: showCaret ? p.faint : p.divider,
       }}
     >
-      <Text selectable style={{ color: p.muted, fontSize: 12.5, lineHeight: 21 }}>
-        {displayedText}
-      </Text>
-      {showCaret ? <StreamingCaret /> : null}
+      {split ? (
+        <>
+          {split.stable ? <Md style={thinkingStyles} onLinkPress={subs?.onLinkPress}>{split.stable}</Md> : null}
+          <Md style={thinkingStyles} onLinkPress={subs?.onLinkPress}>{split.tail}</Md>
+        </>
+      ) : (
+        <Md style={thinkingStyles} onLinkPress={subs?.onLinkPress}>{normalizedText}</Md>
+      )}
     </View>
   );
 });
@@ -669,23 +726,21 @@ const ThinkingPill = memo(function ThinkingPill({
           paddingHorizontal: 5,
           paddingVertical: 3,
           borderRadius: 9,
-          backgroundColor: pressed ? p.surface3 : isStreaming ? p.accentContainer : "transparent",
+          backgroundColor: pressed ? p.surface3 : "transparent",
         })}
       >
         <View
           style={{
-            width: 22,
-            height: 22,
-            borderRadius: 7,
-            backgroundColor: p.accentContainer,
+            width: 20,
+            height: 20,
             alignItems: "center",
             justifyContent: "center",
             flexShrink: 0,
           }}
         >
-          <MaterialCommunityIcons name="brain" size={13} color={p.primary} />
+          <MaterialCommunityIcons name="brain" size={13} color={p.faint} />
         </View>
-        <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: isStreaming ? p.accentText : p.muted, flexShrink: 0 }}>
+        <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: isStreaming ? p.ink : p.muted, flexShrink: 0 }}>
           {isStreaming ? "思考中…" : "思考过程"}
         </Text>
         {isStreaming ? <StreamingPulseDot /> : null}

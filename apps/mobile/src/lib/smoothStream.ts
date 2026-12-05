@@ -475,20 +475,232 @@ export function splitStableMarkdownPrefix(text: string, fromOffset = 0): Markdow
   };
 }
 
+const CONCAT_BOLD_HEADER_RE = /([^\s*])\*\*\*\*(?=[^\s*])/g;
+
+function stripLeadingSignatures(text: string): string {
+  const len = text.length;
+  if (len < 23 || !text.includes("<")) return text;
+  let pos = 0;
+  let lower: string | null = null;
+  let stripped = false;
+  while (pos < len) {
+    let ws = pos;
+    while (ws < len) {
+      const c = text.charCodeAt(ws);
+      if (c !== 32 && c !== 9 && c !== 10 && c !== 13) break;
+      ws += 1;
+    }
+    if (ws >= len || text.charCodeAt(ws) !== 60) break;
+    if (lower === null) lower = text.toLowerCase();
+    if (!lower.startsWith("<signature>", ws)) break;
+    const closeIdx = lower.indexOf("</signature>", ws + 11);
+    if (closeIdx < 0) break;
+    pos = closeIdx + 12;
+    while (pos < len) {
+      const c = text.charCodeAt(pos);
+      if (c !== 32 && c !== 9 && c !== 10 && c !== 13) break;
+      pos += 1;
+    }
+    stripped = true;
+  }
+  return stripped ? text.slice(pos) : text;
+}
+
+function splitConcatenatedBoldLine(line: string, replacement: string): string {
+  if (!line.includes("****")) return line;
+  if (!line.includes("`")) {
+    return line.replace(CONCAT_BOLD_HEADER_RE, replacement);
+  }
+  const len = line.length;
+  let out = "";
+  let segStart = 0;
+  let i = 0;
+  let unclosedRuns: Set<number> | null = null;
+  while (i < len) {
+    if (line.charCodeAt(i) !== 96) {
+      i += 1;
+      continue;
+    }
+    let run = 1;
+    while (i + run < len && line.charCodeAt(i + run) === 96) run += 1;
+    let closeStart = -1;
+    if (!unclosedRuns?.has(run)) {
+      let search = i + run;
+      while (search < len) {
+        const nextTick = line.indexOf("`", search);
+        if (nextTick < 0) break;
+        let closeRun = 1;
+        while (nextTick + closeRun < len && line.charCodeAt(nextTick + closeRun) === 96) closeRun += 1;
+        if (closeRun === run) {
+          closeStart = nextTick;
+          break;
+        }
+        search = nextTick + closeRun;
+      }
+    }
+    if (closeStart >= 0) {
+      if (i > segStart) {
+        out += line.slice(segStart, i).replace(CONCAT_BOLD_HEADER_RE, replacement);
+      }
+      const codeEnd = closeStart + run;
+      out += line.slice(i, codeEnd);
+      segStart = codeEnd;
+      i = codeEnd;
+    } else {
+      if (!unclosedRuns) unclosedRuns = new Set<number>();
+      unclosedRuns.add(run);
+      i += run;
+    }
+  }
+  if (segStart < len) {
+    out += line.slice(segStart).replace(CONCAT_BOLD_HEADER_RE, replacement);
+  }
+  return out;
+}
+
 /**
- * Extracts a single-line preview from thinking text in O(line length): returns the LATEST
- * non-empty line while actively streaming and the FIRST non-empty line once finalized.
+ * Normalizes raw reasoning/thinking text before Markdown rendering:
+ * - Strips leaked leading `<signature>...</signature>` headers in O(n).
+ * - Splits adjacent concatenated Codex summary headers (`**TitleA****TitleB**` -> `**TitleA**\n\n**TitleB**`)
+ *   while preserving fenced code blocks (` ``` ` / ` ~~~ `), inline code spans, horizontal rules, and normal prose.
+ */
+export function normalizeReasoningText(text: string): string {
+  if (!text) return "";
+  const out = stripLeadingSignatures(text);
+  if (!out.includes("****")) return out;
+  if (!out.includes("`") && !out.includes("~")) {
+    return out.replace(CONCAT_BOLD_HEADER_RE, "$1**\n\n**");
+  }
+
+  const len = out.length;
+  let pos = 0;
+  let fenceChar = 0;
+  let fenceLen = 0;
+  let changed = false;
+  const parts: string[] = [];
+
+  while (pos < len) {
+    const nl = out.indexOf("\n", pos);
+    const lineEnd = nl < 0 ? len : nl;
+    const rawLine = out.slice(pos, lineEnd);
+
+    let s = pos;
+    while (s < lineEnd && out.charCodeAt(s) === 32 && s - pos < 4) s += 1;
+    let e = lineEnd;
+    while (e > s) {
+      const c = out.charCodeAt(e - 1);
+      if (c !== 32 && c !== 9 && c !== 13) break;
+      e -= 1;
+    }
+    const validFenceIndent = s - pos <= 3 && (s === lineEnd || (out.charCodeAt(s) !== 32 && out.charCodeAt(s) !== 9));
+
+    if (fenceLen > 0) {
+      if (validFenceIndent && e - s >= fenceLen) {
+        let allMatch = true;
+        for (let k = s; k < e; k += 1) {
+          if (out.charCodeAt(k) !== fenceChar) {
+            allMatch = false;
+            break;
+          }
+        }
+        if (allMatch) {
+          fenceChar = 0;
+          fenceLen = 0;
+        }
+      }
+      parts.push(rawLine);
+    } else {
+      let openedFence = false;
+      if (validFenceIndent && s < e) {
+        const firstCh = out.charCodeAt(s);
+        if (firstCh === 96 || firstCh === 126) {
+          let run = 0;
+          while (s + run < e && out.charCodeAt(s + run) === firstCh) run += 1;
+          if (run >= 3) {
+            let validFence = true;
+            if (firstCh === 96) {
+              for (let k = s + run; k < e; k += 1) {
+                if (out.charCodeAt(k) === 96) {
+                  validFence = false;
+                  break;
+                }
+              }
+            }
+            if (validFence) {
+              fenceChar = firstCh;
+              fenceLen = run;
+              openedFence = true;
+            }
+          }
+        }
+      }
+      if (openedFence || !rawLine.includes("****")) {
+        parts.push(rawLine);
+      } else {
+        const nextLine = splitConcatenatedBoldLine(rawLine, "$1**\n\n**");
+        if (nextLine !== rawLine) changed = true;
+        parts.push(nextLine);
+      }
+    }
+
+    if (nl < 0) break;
+    pos = nl + 1;
+  }
+
+  if (!changed) return out;
+  if (len > 0 && out.charCodeAt(len - 1) === 10) {
+    parts.push("");
+  }
+  return parts.join("\n");
+}
+
+function cleanThinkingPreviewSegment(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const noBold = trimmed.includes("**") ? trimmed.replace(/\*\*/g, "").trim() : trimmed;
+  if (!noBold) return "";
+  return noBold.charCodeAt(0) === 35 ? noBold.replace(/^#+\s+/, "").trim() : noBold;
+}
+
+function extractPreviewFromLine(rawLine: string, streaming: boolean): string {
+  if (!rawLine) return "";
+  if (rawLine.includes("****")) {
+    const split = splitConcatenatedBoldLine(rawLine, "$1**\n**");
+    if (split !== rawLine) {
+      const segs = split.split("\n");
+      if (!streaming) {
+        for (let i = 0; i < segs.length; i += 1) {
+          const clean = cleanThinkingPreviewSegment(segs[i]!);
+          if (clean) return clean;
+        }
+        return "";
+      }
+      for (let i = segs.length - 1; i >= 0; i -= 1) {
+        const clean = cleanThinkingPreviewSegment(segs[i]!);
+        if (clean) return clean;
+      }
+      return "";
+    }
+  }
+  return cleanThinkingPreviewSegment(rawLine);
+}
+
+/**
+ * Extracts a single-line preview from thinking text in O(line length): strips leading `<signature>`,
+ * splits concatenated Codex `****` boundaries, cleans Markdown `#` / `**` tokens, and returns the
+ * LATEST non-empty line while actively streaming or the FIRST non-empty line once finalized.
  */
 export function extractThinkingPreview(text: string, streaming: boolean): string {
-  const len = text.length;
+  const cleaned = stripLeadingSignatures(text);
+  const len = cleaned.length;
   if (len === 0) return "";
 
   if (!streaming) {
     let pos = 0;
     while (pos < len) {
-      const nl = text.indexOf("\n", pos);
+      const nl = cleaned.indexOf("\n", pos);
       const end = nl < 0 ? len : nl;
-      const line = text.slice(pos, end).trim();
+      const line = extractPreviewFromLine(cleaned.slice(pos, end), false);
       if (line) return line;
       if (nl < 0) break;
       pos = nl + 1;
@@ -498,9 +710,9 @@ export function extractThinkingPreview(text: string, streaming: boolean): string
 
   let end = len;
   while (end > 0) {
-    const nl = text.lastIndexOf("\n", end - 1);
+    const nl = cleaned.lastIndexOf("\n", end - 1);
     const start = nl < 0 ? 0 : nl + 1;
-    const line = text.slice(start, end).trim();
+    const line = extractPreviewFromLine(cleaned.slice(start, end), true);
     if (line) return line;
     if (nl < 0) break;
     end = nl;

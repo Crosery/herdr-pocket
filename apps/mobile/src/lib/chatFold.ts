@@ -864,6 +864,53 @@ export function foldEvents(
   return foldEventsWithStats(events, mode, opts).rows;
 }
 
+const MOBILE_CONCAT_THOUGHT_BOLD_RE = /([^\s*])\*\*\*\*(?=[^\s*])/g;
+
+function stripMobileLeadingThoughtSignatures(text: string): string {
+  const len = text.length;
+  if (len < 23 || !text.includes("<")) return text;
+  let pos = 0;
+  let lower: string | null = null;
+  let stripped = false;
+  while (pos < len) {
+    let ws = pos;
+    while (ws < len) {
+      const c = text.charCodeAt(ws);
+      if (c !== 32 && c !== 9 && c !== 10 && c !== 13) break;
+      ws += 1;
+    }
+    if (ws >= len || text.charCodeAt(ws) !== 60) break;
+    if (lower === null) lower = text.toLowerCase();
+    if (!lower.startsWith("<signature>", ws)) break;
+    const closeIdx = lower.indexOf("</signature>", ws + 11);
+    if (closeIdx < 0) break;
+    pos = closeIdx + 12;
+    while (pos < len) {
+      const c = text.charCodeAt(pos);
+      if (c !== 32 && c !== 9 && c !== 10 && c !== 13) break;
+      pos += 1;
+    }
+    stripped = true;
+  }
+  return stripped ? text.slice(pos) : text;
+}
+
+function cleanMobileThoughtLinesForPreview(raw: string): string {
+  const stripped = stripMobileLeadingThoughtSignatures(raw);
+  if (!stripped) return "";
+  const split = stripped.includes("****") ? stripped.replace(MOBILE_CONCAT_THOUGHT_BOLD_RE, "$1**\n\n**") : stripped;
+  const out: string[] = [];
+  for (const line of split.split("\n")) {
+    const t = line.trim();
+    if (!t) continue;
+    const noBold = t.includes("**") ? t.replace(/\*\*/g, "").trim() : t;
+    if (!noBold) continue;
+    const clean = noBold.charCodeAt(0) === 35 ? noBold.replace(/^#+\s+/, "").trim() : noBold;
+    if (clean) out.push(clean);
+  }
+  return out.join("\n");
+}
+
 /** Fold runs of tool calls + adjacent thinking/system steps chronologically in standard/compact mode. */
 function groupTools(rows: Row[], mode: ChatDisplayMode): Row[] {
   const out: Row[] = [];
@@ -883,7 +930,8 @@ function groupTools(rows: Row[], mode: ChatDisplayMode): Row[] {
           : { kind: "note", id: r.id, summary: r.summary, text: r.text },
     );
     const streamingThinking = entries.some((en) => en.kind === "thinking" && en.streaming);
-    const latestThought = thoughts.length ? thoughts[thoughts.length - 1] : undefined;
+    const rawLatestThought = thoughts.length ? thoughts[thoughts.length - 1] : undefined;
+    const latestThought = rawLatestThought ? cleanMobileThoughtLinesForPreview(rawLatestThought) || undefined : undefined;
     let groupTs: number | undefined;
     for (let i = pending.length - 1; i >= 0; i -= 1) {
       const item = pending[i]!;
