@@ -1010,9 +1010,26 @@ pub fn strip_host_hash(plain: Vec<u8>, host_key: &str, db_version: i64) -> Vec<u
     plain
 }
 
-/// Google TLS-bound cookies (`SIDCC`) break or get rejected if copied into a different TLS stack.
+/// Google TLS-bound cookies (`SIDCC`, `__Secure-1PSIDCC`, `__Secure-3PSIDCC`) break or get
+/// rejected when copied into Apple WKWebView (`target == "native"` / Safari/WebKit), which uses a
+/// different TLS stack than Chromium. Chromium targets (`cdp` and `cef`) share the same TLS stack
+/// and require these cookies to maintain Google/Gemini login sessions.
 pub fn is_tls_bound_cookie(name: &str) -> bool {
     matches!(name, "SIDCC" | "__Secure-1PSIDCC" | "__Secure-3PSIDCC")
+}
+
+/// Returns `true` only for non-Chromium native/WebKit targets (`"native"`, `"wkwebview"`,
+/// `"webkit"`, `"safari"`). Chromium targets (`"cdp"`, `"cef"`) preserve TLS-bound Google cookies.
+pub fn target_skips_tls_bound_cookies(target: &str) -> bool {
+    matches!(
+        target.trim().to_ascii_lowercase().as_str(),
+        "native" | "wkwebview" | "webkit" | "safari"
+    )
+}
+
+/// Returns `true` iff `name` is a Google TLS-bound cookie AND `target` is WKWebView/Safari/WebKit.
+pub fn should_skip_tls_bound_cookie(name: &str, target: &str) -> bool {
+    is_tls_bound_cookie(name) && target_skips_tls_bound_cookies(target)
 }
 
 /// macOS: AES-128-CBC, IV of 16 spaces, key = PBKDF2-HMAC-SHA1(password, "saltysalt", 1003).
@@ -1130,6 +1147,17 @@ pub fn parse_safari_binary_cookies(
     now: i64,
     result: &mut ImportResult,
 ) -> Result<Vec<Plain>, String> {
+    parse_safari_binary_cookies_with_policy(bytes, wanted, include_session, now, true, result)
+}
+
+pub fn parse_safari_binary_cookies_with_policy(
+    bytes: &[u8],
+    wanted: &[String],
+    include_session: bool,
+    now: i64,
+    skip_tls_bound: bool,
+    result: &mut ImportResult,
+) -> Result<Vec<Plain>, String> {
     if bytes.len() < 8 || &bytes[0..4] != b"cook" {
         return Err("Safari Cookies.binarycookies 格式无效".into());
     }
@@ -1188,7 +1216,7 @@ pub fn parse_safari_binary_cookies(
             if host.is_empty()
                 || name.is_empty()
                 || !domain_matches(&host, wanted)
-                || is_tls_bound_cookie(&name)
+                || (skip_tls_bound && is_tls_bound_cookie(&name))
             {
                 continue;
             }
@@ -1247,6 +1275,20 @@ pub fn parse_json_cookie_file(
     now: i64,
     result: &mut ImportResult,
 ) -> Result<Vec<Plain>, String> {
+    parse_json_cookie_file_for_target(raw, include_session, now, "cdp", result)
+}
+
+/// Parses a JSON cookie array for a specific sync target (`"native"`, `"cdp"`, `"cef"`).
+/// Google TLS-bound cookies (`SIDCC`, `__Secure-1PSIDCC`, `__Secure-3PSIDCC`) are skipped only for
+/// native WKWebView/WebKit targets and preserved for Chromium (`cdp` / `cef`).
+pub fn parse_json_cookie_file_for_target(
+    raw: &str,
+    include_session: bool,
+    now: i64,
+    target: &str,
+    result: &mut ImportResult,
+) -> Result<Vec<Plain>, String> {
+    let skip_tls_bound = target_skips_tls_bound_cookies(target);
     let parsed: serde_json::Value =
         serde_json::from_str(raw).map_err(|_| "Cookie JSON 文件格式无效".to_string())?;
     let items = parsed
@@ -1270,7 +1312,7 @@ pub fn parse_json_cookie_file(
             result.failed += 1;
             continue;
         }
-        if is_tls_bound_cookie(&name) {
+        if skip_tls_bound && is_tls_bound_cookie(&name) {
             continue;
         }
         let value = obj
@@ -1511,11 +1553,23 @@ mod read {
         copy_db(&db_path, "Firefox")
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn query_firefox(
         db_path: &Path,
         wanted: &[String],
         include_session: bool,
         now: i64,
+        result: &mut ImportResult,
+    ) -> Result<Vec<Plain>, String> {
+        query_firefox_with_policy(db_path, wanted, include_session, now, true, result)
+    }
+
+    pub fn query_firefox_with_policy(
+        db_path: &Path,
+        wanted: &[String],
+        include_session: bool,
+        now: i64,
+        skip_tls_bound: bool,
         result: &mut ImportResult,
     ) -> Result<Vec<Plain>, String> {
         let db = sqlite::Db::open(db_path)?;
@@ -1524,7 +1578,7 @@ mod read {
             .each(|r| {
                 let host = r.text(0);
                 let name = r.text(1);
-                if !domain_matches(&host, wanted) || is_tls_bound_cookie(&name) {
+                if !domain_matches(&host, wanted) || (skip_tls_bound && is_tls_bound_cookie(&name)) {
                     return;
                 }
                 let exp = r.int(4);
@@ -1799,28 +1853,45 @@ mod read {
         Ok((version, rows))
     }
 
-    /// Reads and decrypts the profile's cookies for `wanted` domains with structured errors
-    /// and interactive/non-interactive Keychain denial latch control.
-    pub fn read_structured(
+    /// Reads and decrypts the profile's cookies for `wanted` domains with structured errors,
+    /// interactive/non-interactive Keychain denial latch control, and target-aware TLS-bound
+    /// cookie filtering (`native`/WebKit skips `SIDCC`/`__Secure-*PSIDCC`; `cdp`/`cef` keep them).
+    pub fn read_structured_for_target(
         browser_id: &str,
         profile: &str,
         wanted: &[String],
         include_session: bool,
         interactive: bool,
+        target: &str,
         result: &mut ImportResult,
     ) -> Result<Vec<Plain>, CookieReadError> {
+        let skip_tls_bound = target_skips_tls_bound_cookies(target);
         #[cfg(target_os = "macos")]
         if browser_id == "safari" {
             let bytes = read_safari_bytes()?;
             let now = chrono::Utc::now().timestamp();
-            return parse_safari_binary_cookies(&bytes, wanted, include_session, now, result)
-                .map_err(CookieReadError::Other);
+            return parse_safari_binary_cookies_with_policy(
+                &bytes,
+                wanted,
+                include_session,
+                now,
+                skip_tls_bound,
+                result,
+            )
+            .map_err(CookieReadError::Other);
         }
         if browser_id == "firefox" {
             let copy = open_firefox(profile)?;
             let now = chrono::Utc::now().timestamp();
-            return query_firefox(&copy.db, wanted, include_session, now, result)
-                .map_err(CookieReadError::Other);
+            return query_firefox_with_policy(
+                &copy.db,
+                wanted,
+                include_session,
+                now,
+                skip_tls_bound,
+                result,
+            )
+            .map_err(CookieReadError::Other);
         }
         let (b, user_data, copy) = open(browser_id, profile)?;
         let (version, rows) = query(&copy.db, wanted).map_err(CookieReadError::Other)?;
@@ -1832,12 +1903,56 @@ mod read {
             version,
             include_session,
             now,
+            skip_tls_bound,
             || key_for(b, &user_data, interactive),
             result,
         )
     }
 
-    /// Reads and decrypts the profile's cookies for `wanted` domains (manual/interactive).
+    /// Reads and decrypts the profile's cookies for `wanted` domains (defaults to `"native"` target).
+    #[allow(dead_code)]
+    pub fn read_structured(
+        browser_id: &str,
+        profile: &str,
+        wanted: &[String],
+        include_session: bool,
+        interactive: bool,
+        result: &mut ImportResult,
+    ) -> Result<Vec<Plain>, CookieReadError> {
+        read_structured_for_target(
+            browser_id,
+            profile,
+            wanted,
+            include_session,
+            interactive,
+            "native",
+            result,
+        )
+    }
+
+    /// Reads and decrypts the profile's cookies for a specific target (`"native"`, `"cdp"`, `"cef"`).
+    pub fn read_for_target(
+        browser_id: &str,
+        profile: &str,
+        wanted: &[String],
+        include_session: bool,
+        target: &str,
+        result: &mut ImportResult,
+    ) -> Result<Vec<Plain>, String> {
+        read_structured_for_target(
+            browser_id,
+            profile,
+            wanted,
+            include_session,
+            true,
+            target,
+            result,
+        )
+        .map_err(CookieReadError::into_message)
+    }
+
+    /// Reads and decrypts the profile's cookies for `wanted` domains (manual/interactive, `"native"`).
+    #[allow(dead_code)]
     pub fn read(
         browser_id: &str,
         profile: &str,
@@ -1845,8 +1960,7 @@ mod read {
         include_session: bool,
         result: &mut ImportResult,
     ) -> Result<Vec<Plain>, String> {
-        read_structured(browser_id, profile, wanted, include_session, true, result)
-            .map_err(CookieReadError::into_message)
+        read_for_target(browser_id, profile, wanted, include_session, "native", result)
     }
 
     /// Skips expired (and, unless asked, session) cookies, then decrypts the rest.
@@ -1860,7 +1974,30 @@ mod read {
         key: impl FnOnce() -> Result<Key, String>,
         result: &mut ImportResult,
     ) -> Result<Vec<Plain>, String> {
-        decrypt_with_err(rows, version, include_session, now, key, result)
+        decrypt_for_target(rows, version, include_session, now, "cdp", key, result)
+    }
+
+    /// Target-aware decrypt: skips `SIDCC`/`__Secure-1PSIDCC`/`__Secure-3PSIDCC` only for WKWebView
+    /// (`native`/Safari/WebKit), preserving them for Chromium targets (`cdp` and `cef`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn decrypt_for_target(
+        rows: Vec<Raw>,
+        version: i64,
+        include_session: bool,
+        now: i64,
+        target: &str,
+        key: impl FnOnce() -> Result<Key, String>,
+        result: &mut ImportResult,
+    ) -> Result<Vec<Plain>, String> {
+        decrypt_with_err(
+            rows,
+            version,
+            include_session,
+            now,
+            target_skips_tls_bound_cookies(target),
+            key,
+            result,
+        )
     }
 
     fn decrypt_with_err<E>(
@@ -1868,12 +2005,13 @@ mod read {
         version: i64,
         include_session: bool,
         now: i64,
+        skip_tls_bound: bool,
         key: impl FnOnce() -> Result<Key, E>,
         result: &mut ImportResult,
     ) -> Result<Vec<Plain>, E> {
         let mut keep = Vec::new();
         for r in rows {
-            if is_tls_bound_cookie(&r.name) {
+            if skip_tls_bound && is_tls_bound_cookie(&r.name) {
                 continue;
             }
             match chrome_time_to_unix(r.expires_utc) {
@@ -2201,6 +2339,11 @@ fn write_plains_to_webview(
     result: &mut ImportResult,
     reload_panels: bool,
 ) -> Result<usize, String> {
+    // Defense-in-depth: WKWebView / native WebView never receives Chromium TLS-bound Google cookies.
+    let plains: Vec<Plain> = plains
+        .into_iter()
+        .filter(|p| !is_tls_bound_cookie(&p.name))
+        .collect();
     #[cfg(target_os = "macos")]
     let use_persistent_mac_store = crate::browser::macos_major() >= 14;
     #[cfg(not(target_os = "macos"))]
@@ -2299,7 +2442,14 @@ pub fn import(
         json!({ "browser": browser_id, "domains": wanted.len(), "all": wanted.iter().any(|w| w == "*"), "includeSession": include_session }),
     );
     #[cfg(any(target_os = "macos", windows))]
-    let plains = read::read(browser_id, profile, &wanted, include_session, &mut result);
+    let plains = read::read_for_target(
+        browser_id,
+        profile,
+        &wanted,
+        include_session,
+        "native",
+        &mut result,
+    );
     #[cfg(not(any(target_os = "macos", windows)))]
     let plains: Result<Vec<Plain>, String> = {
         let _ = (profile, include_session);
@@ -2532,7 +2682,8 @@ pub(crate) fn build_cdp_cookies_for_injection(
         "local cdp cookie inject started",
         json!({ "browser": browser_id, "domains": wanted.len(), "all": wanted.iter().any(|w| w == "*"), "includeSession": include_session }),
     );
-    let plains = read::read(browser_id, profile, &wanted, include_session, &mut result)?;
+    let plains =
+        read::read_for_target(browser_id, profile, &wanted, include_session, "cdp", &mut result)?;
     let cookies = build_cdp_payloads_from_plains(plains, &mut result);
     Ok((cookies, result))
 }
@@ -2681,6 +2832,17 @@ pub async fn cookie_import_file(
             .ok_or_else(|| "已取消选择文件".to_string())?,
     };
     let include_session = include_session.unwrap_or(true);
+    let import_target = if use_cef_direct == Some(true) {
+        "cef"
+    } else if space_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        "cdp"
+    } else {
+        "native"
+    };
     let (plains, mut result) = tauri::async_runtime::spawn_blocking(move || {
         const MAX_JSON_FILE_BYTES: u64 = 32 * 1024 * 1024;
         let meta = std::fs::metadata(&chosen).map_err(|e| format!("无法读取 Cookie 文件：{e}"))?;
@@ -2691,7 +2853,8 @@ pub async fn cookie_import_file(
             std::fs::read_to_string(&chosen).map_err(|e| format!("无法读取 Cookie 文件：{e}"))?;
         let mut r = ImportResult::default();
         let now = chrono::Utc::now().timestamp();
-        let plains = parse_json_cookie_file(&raw, include_session, now, &mut r)?;
+        let plains =
+            parse_json_cookie_file_for_target(&raw, include_session, now, import_target, &mut r)?;
         Ok::<(Vec<Plain>, ImportResult), String>((plains, r))
     })
     .await
@@ -2934,21 +3097,23 @@ pub async fn cookie_auto_sync(
 
     let diff_target_key = target_key.clone();
     let diff_source_id = src.source_id.clone();
+    let read_target = target.clone();
     let read_outcome = tauri::async_runtime::spawn_blocking(move || {
         let wanted = vec!["*".to_string()];
         let mut result = ImportResult::default();
         #[cfg(any(target_os = "macos", windows))]
-        let res = read::read_structured(
+        let res = read::read_structured_for_target(
             &browser_id,
             &profile_id,
             &wanted,
             true,
             interactive,
+            &read_target,
             &mut result,
         );
         #[cfg(not(any(target_os = "macos", windows)))]
         let res: Result<Vec<Plain>, CookieReadError> = {
-            let _ = (&browser_id, &profile_id, &wanted, interactive);
+            let _ = (&browser_id, &profile_id, &wanted, interactive, &read_target);
             Err(CookieReadError::NoSource(
                 "这个系统暂不支持导入 Cookie".into(),
             ))
@@ -3985,5 +4150,126 @@ mod tests {
         assert_eq!(plains[1].name, "sec_future");
         assert_eq!(plains[1].expires, Some(now + 7200));
         assert_eq!(plains[1].path, "/keep");
+    }
+
+    #[test]
+    fn google_tls_bound_cookies_preserved_for_cdp_and_cef_skipped_for_native() {
+        for name in ["SIDCC", "__Secure-1PSIDCC", "__Secure-3PSIDCC"] {
+            assert!(is_tls_bound_cookie(name));
+            assert!(
+                should_skip_tls_bound_cookie(name, "native"),
+                "{name} must be skipped for native WKWebView"
+            );
+            assert!(
+                should_skip_tls_bound_cookie(name, "safari"),
+                "{name} must be skipped for safari/WebKit"
+            );
+            assert!(
+                !should_skip_tls_bound_cookie(name, "cdp"),
+                "{name} must be preserved for Chromium CDP target"
+            );
+            assert!(
+                !should_skip_tls_bound_cookie(name, "cef"),
+                "{name} must be preserved for Chromium CEF target"
+            );
+        }
+        assert!(!should_skip_tls_bound_cookie("SAPISID", "native"));
+        assert!(!should_skip_tls_bound_cookie("SAPISID", "cdp"));
+
+        let now = 1_800_000_000i64;
+        let raw = format!(
+            r#"[
+              {{"name":"SIDCC","value":"v1","domain":".google.com","path":"/","secure":true,"expires":{0}}},
+              {{"name":"__Secure-1PSIDCC","value":"v2","domain":".google.com","path":"/","secure":true,"expires":{0}}},
+              {{"name":"__Secure-3PSIDCC","value":"v3","domain":".google.com","path":"/","secure":true,"expires":{0}}},
+              {{"name":"SAPISID","value":"v4","domain":".google.com","path":"/","secure":true,"expires":{0}}}
+            ]"#,
+            now + 7200
+        );
+        for target in ["cdp", "cef"] {
+            let mut r = ImportResult::default();
+            let plains =
+                parse_json_cookie_file_for_target(&raw, true, now, target, &mut r).unwrap();
+            let mut names: Vec<String> = plains.into_iter().map(|p| p.name).collect();
+            names.sort();
+            assert_eq!(
+                names,
+                vec!["SAPISID", "SIDCC", "__Secure-1PSIDCC", "__Secure-3PSIDCC"],
+                "target={target} must preserve Google SIDCC cookies"
+            );
+        }
+        let mut r_native = ImportResult::default();
+        let native_plains =
+            parse_json_cookie_file_for_target(&raw, true, now, "native", &mut r_native).unwrap();
+        let native_names: Vec<String> = native_plains.into_iter().map(|p| p.name).collect();
+        assert_eq!(
+            native_names,
+            vec!["SAPISID"],
+            "target=native must skip Google TLS-bound SIDCC cookies"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn chromium_decrypt_preserves_google_sidcc_for_cdp_and_cef_skips_for_native() {
+        let dir = std::env::temp_dir().join(format!("hp-cookies-sidcc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Cookies");
+        let now = 1_800_000_000i64;
+        let later = (now + 86_400 + 11_644_473_600) * 1_000_000;
+        let sql = format!(
+            "CREATE TABLE meta(key TEXT, value TEXT); INSERT INTO meta VALUES('version','24');
+             CREATE TABLE cookies(host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, path TEXT,
+               expires_utc INTEGER, is_secure INTEGER, is_httponly INTEGER, samesite INTEGER);
+             INSERT INTO cookies VALUES('.google.com','SIDCC','tok1',x'','/',{later},1,1,1);
+             INSERT INTO cookies VALUES('.google.com','__Secure-1PSIDCC','tok2',x'','/',{later},1,1,1);
+             INSERT INTO cookies VALUES('.google.com','__Secure-3PSIDCC','tok3',x'','/',{later},1,1,1);
+             INSERT INTO cookies VALUES('.google.com','SAPISID','tok4',x'','/',{later},1,1,1);"
+        );
+        sqlite::Db::create(&db, &sql).unwrap();
+
+        let wanted = vec!["google.com".to_string()];
+        for target in ["cdp", "cef"] {
+            let (version, rows) = read::query(&db, &wanted).unwrap();
+            let mut r = ImportResult::default();
+            let out = read::decrypt_for_target(
+                rows,
+                version,
+                true,
+                now,
+                target,
+                || Err("no key needed".into()),
+                &mut r,
+            )
+            .unwrap();
+            let mut names: Vec<String> = out.into_iter().map(|p| p.name).collect();
+            names.sort();
+            assert_eq!(
+                names,
+                vec!["SAPISID", "SIDCC", "__Secure-1PSIDCC", "__Secure-3PSIDCC"],
+                "Chromium decrypt for target={target} must preserve SIDCC/__Secure-1PSIDCC/__Secure-3PSIDCC"
+            );
+        }
+
+        let (version, rows) = read::query(&db, &wanted).unwrap();
+        let mut r_native = ImportResult::default();
+        let out_native = read::decrypt_for_target(
+            rows,
+            version,
+            true,
+            now,
+            "native",
+            || Err("no key needed".into()),
+            &mut r_native,
+        )
+        .unwrap();
+        let native_names: Vec<String> = out_native.into_iter().map(|p| p.name).collect();
+        assert_eq!(
+            native_names,
+            vec!["SAPISID"],
+            "Chromium decrypt for target=native (WKWebView) must skip SIDCC/__Secure-*PSIDCC"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

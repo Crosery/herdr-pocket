@@ -1279,13 +1279,6 @@ export function clearModelsCacheForTest(): void {
 
 type SpeedTierCode = 0 | 1 | 2; // 0 = "", 1 = "fast", 2 = "ultrafast"
 
-type TierBucket = [
-  AgentModelOption,
-  AgentModelOption | undefined,
-  AgentModelOption | undefined,
-  AgentModelOption | undefined,
-];
-
 interface ParsedModelSpeedMeta {
   clean: string;
   baseLeaf: string;
@@ -1358,70 +1351,68 @@ function parseModelSpeedMeta(clean: string): ParsedModelSpeedMeta {
   return { clean, baseLeaf, tier, providerBase, parentEnd };
 }
 
+interface ProvTierMaps {
+  any: Map<string, AgentModelOption>;
+  t0: Map<string, AgentModelOption> | null;
+  t1: Map<string, AgentModelOption> | null;
+  t2: Map<string, AgentModelOption> | null;
+}
+
 interface CatalogIndex {
-  byExact: Record<string, AgentModelOption | undefined>;
-  bySuffix: Record<string, AgentModelOption | undefined>;
-  byLeaf: Record<string, TierBucket | undefined>;
-  byProv: Record<string, Record<string, TierBucket | undefined> | undefined>;
+  byExact: Map<string, AgentModelOption>;
+  bySuffix: Map<string, AgentModelOption>;
+  byLeafAny: Map<string, AgentModelOption>;
+  byLeafT0: Map<string, AgentModelOption>;
+  byLeafT1: Map<string, AgentModelOption>;
+  byLeafT2: Map<string, AgentModelOption>;
+  byProv: Map<string, ProvTierMaps>;
 }
 
 const catalogIndexCache = new WeakMap<readonly AgentModelOption[], { len: number; index: CatalogIndex }>();
-
-function insertTierBucket(
-  dict: Record<string, TierBucket | undefined>,
-  key: string,
-  tier: SpeedTierCode,
-  item: AgentModelOption,
-): void {
-  let bucket = dict[key];
-  if (bucket === undefined) {
-    bucket = [item, undefined, undefined, undefined];
-    bucket[tier + 1] = item;
-    dict[key] = bucket;
-  } else if (bucket[tier + 1] === undefined) {
-    bucket[tier + 1] = item;
-  }
-}
 
 function getCatalogIndex(catalog: readonly AgentModelOption[]): CatalogIndex {
   const cached = catalogIndexCache.get(catalog);
   if (cached && cached.len === catalog.length) return cached.index;
 
-  const byExact: Record<string, AgentModelOption | undefined> = Object.create(null);
-  const bySuffix: Record<string, AgentModelOption | undefined> = Object.create(null);
-  const byLeaf: Record<string, TierBucket | undefined> = Object.create(null);
-  const byProv: Record<string, Record<string, TierBucket | undefined> | undefined> = Object.create(null);
+  const byExact = new Map<string, AgentModelOption>();
+  const bySuffix = new Map<string, AgentModelOption>();
+  const byLeafAny = new Map<string, AgentModelOption>();
+  const byLeafT0 = new Map<string, AgentModelOption>();
+  const byLeafT1 = new Map<string, AgentModelOption>();
+  const byLeafT2 = new Map<string, AgentModelOption>();
+  const byProv = new Map<string, ProvTierMaps>();
 
-  const len = catalog.length;
-  for (let i = 0; i < len; i += 1) {
+  // Traverse backwards so unconditional `.set()` always leaves the earliest (lowest-index)
+  // catalog entry in every map with a single hash probe and zero TierBucket array allocations.
+  for (let i = catalog.length - 1; i >= 0; i -= 1) {
     const item = catalog[i]!;
     const rawId = item.id;
     const low = rawId.toLowerCase();
-    if (byExact[low] === undefined) byExact[low] = item;
+    byExact.set(low, item);
 
     const lowLen = low.length;
     const firstSlash = low.indexOf("/");
-    // Hot path: single `<provider>/<model>` without `:effort` or outer whitespace (zero intermediate arrays/concats).
+    // Hot path: single `<provider>/<model>` without `:effort` or outer whitespace.
     if (
       firstSlash > 0 &&
       firstSlash + 1 < lowLen &&
-      low.indexOf("/", firstSlash + 1) < 0 &&
+      low.lastIndexOf("/") === firstSlash &&
       low.indexOf(":") < 0 &&
       low.charCodeAt(0) > 32 &&
       low.charCodeAt(lowLen - 1) > 32
     ) {
       const leaf = low.slice(firstSlash + 1);
-      if (bySuffix[leaf] === undefined) bySuffix[leaf] = item;
+      bySuffix.set(leaf, item);
       const parent = low.slice(0, firstSlash);
 
       let tier: SpeedTierCode = 0;
       let baseLeaf = leaf;
       const leafLen = leaf.length;
       if (leafLen > 5 && leaf.charCodeAt(leafLen - 1) === 116) {
-        if (leafLen > 10 && leaf.endsWith("-ultrafast")) {
+        if (leafLen > 10 && leaf.charCodeAt(leafLen - 10) === 45 && leaf.endsWith("-ultrafast")) {
           tier = 2;
           baseLeaf = leaf.slice(0, leafLen - 10);
-        } else if (leaf.endsWith("-fast")) {
+        } else if (leaf.charCodeAt(leafLen - 5) === 45 && leaf.endsWith("-fast")) {
           tier = 1;
           baseLeaf = leaf.slice(0, leafLen - 5);
         }
@@ -1430,30 +1421,40 @@ function getCatalogIndex(catalog: readonly AgentModelOption[]): CatalogIndex {
       let provBase = parent;
       const parentLen = parent.length;
       if (parentLen > 5 && parent.charCodeAt(parentLen - 1) === 116) {
-        if (parentLen > 10 && parent.endsWith("-ultrafast")) {
+        if (parentLen > 10 && parent.charCodeAt(parentLen - 10) === 45 && parent.endsWith("-ultrafast")) {
           if (tier === 0) tier = 2;
           provBase = parent.slice(0, parentLen - 10);
-        } else if (parent.endsWith("-fast")) {
+        } else if (parent.charCodeAt(parentLen - 5) === 45 && parent.endsWith("-fast")) {
           if (tier === 0) tier = 1;
           provBase = parent.slice(0, parentLen - 5);
         }
       }
 
-      insertTierBucket(byLeaf, baseLeaf, tier, item);
-      let pm = byProv[provBase];
+      byLeafAny.set(baseLeaf, item);
+      if (tier === 0) byLeafT0.set(baseLeaf, item);
+      else if (tier === 1) byLeafT1.set(baseLeaf, item);
+      else byLeafT2.set(baseLeaf, item);
+
+      let pm = byProv.get(provBase);
       if (pm === undefined) {
-        pm = Object.create(null) as Record<string, TierBucket | undefined>;
-        byProv[provBase] = pm;
+        pm = { any: new Map(), t0: null, t1: null, t2: null };
+        byProv.set(provBase, pm);
       }
-      insertTierBucket(pm, baseLeaf, tier, item);
+      pm.any.set(baseLeaf, item);
+      if (tier === 0) {
+        (pm.t0 ??= new Map()).set(baseLeaf, item);
+      } else if (tier === 1) {
+        (pm.t1 ??= new Map()).set(baseLeaf, item);
+      } else {
+        (pm.t2 ??= new Map()).set(baseLeaf, item);
+      }
       continue;
     }
 
     let slash = firstSlash;
     while (slash >= 0) {
       if (slash + 1 < lowLen) {
-        const sfx = low.slice(slash + 1);
-        if (bySuffix[sfx] === undefined) bySuffix[sfx] = item;
+        bySuffix.set(low.slice(slash + 1), item);
       }
       slash = low.indexOf("/", slash + 1);
     }
@@ -1463,7 +1464,10 @@ function getCatalogIndex(catalog: readonly AgentModelOption[]): CatalogIndex {
         ? cleanModelIdLower(rawId)
         : low;
     const meta = parseModelSpeedMeta(clean);
-    insertTierBucket(byLeaf, meta.baseLeaf, meta.tier, item);
+    byLeafAny.set(meta.baseLeaf, item);
+    if (meta.tier === 0) byLeafT0.set(meta.baseLeaf, item);
+    else if (meta.tier === 1) byLeafT1.set(meta.baseLeaf, item);
+    else byLeafT2.set(meta.baseLeaf, item);
 
     if (meta.parentEnd > 0) {
       let segStart = 0;
@@ -1473,54 +1477,71 @@ function getCatalogIndex(catalog: readonly AgentModelOption[]): CatalogIndex {
         if (segEnd < 0 || segEnd > limit) segEnd = limit;
         if (segEnd > segStart) {
           const provSeg = stripSpeedSuffix(clean.slice(segStart, segEnd));
-          let pm = byProv[provSeg];
+          let pm = byProv.get(provSeg);
           if (pm === undefined) {
-            pm = Object.create(null) as Record<string, TierBucket | undefined>;
-            byProv[provSeg] = pm;
+            pm = { any: new Map(), t0: null, t1: null, t2: null };
+            byProv.set(provSeg, pm);
           }
-          insertTierBucket(pm, meta.baseLeaf, meta.tier, item);
+          pm.any.set(meta.baseLeaf, item);
+          if (meta.tier === 0) {
+            (pm.t0 ??= new Map()).set(meta.baseLeaf, item);
+          } else if (meta.tier === 1) {
+            (pm.t1 ??= new Map()).set(meta.baseLeaf, item);
+          } else {
+            (pm.t2 ??= new Map()).set(meta.baseLeaf, item);
+          }
         }
         segStart = segEnd + 1;
       }
     }
   }
 
-  const index: CatalogIndex = { byExact, bySuffix, byLeaf, byProv };
+  const index: CatalogIndex = { byExact, bySuffix, byLeafAny, byLeafT0, byLeafT1, byLeafT2, byProv };
   catalogIndexCache.set(catalog, { len: catalog.length, index });
   return index;
 }
 
 export function findCatalogMatch(rawId: string, catalog: readonly AgentModelOption[]): AgentModelOption | undefined {
   if (!catalog.length) return undefined;
-  const q = cleanModelIdLower(rawId);
+  const rawLen = rawId.length;
+  if (!rawLen) return undefined;
+  const q =
+    rawId.charCodeAt(0) > 32 && rawId.charCodeAt(rawLen - 1) > 32 && rawId.indexOf(":") < 0
+      ? rawId.toLowerCase()
+      : cleanModelIdLower(rawId);
   if (!q) return undefined;
 
   const idx = getCatalogIndex(catalog);
-  const exact = idx.byExact[q];
+  const exact = idx.byExact.get(q);
   if (exact !== undefined) return exact;
 
-  const suffix = idx.bySuffix[q];
+  const suffix = idx.bySuffix.get(q);
   if (suffix !== undefined) return suffix;
 
   const qMeta = parseModelSpeedMeta(q);
-  const tierSlot = qMeta.tier + 1;
-  let provBucket: TierBucket | undefined;
+  const tier = qMeta.tier;
+  const baseLeaf = qMeta.baseLeaf;
+  let pm: ProvTierMaps | undefined;
   if (qMeta.providerBase) {
-    const pm = idx.byProv[qMeta.providerBase];
+    pm = idx.byProv.get(qMeta.providerBase);
     if (pm !== undefined) {
-      provBucket = pm[qMeta.baseLeaf];
-      const provAndTier = provBucket?.[tierSlot];
+      const provTierMap = tier === 0 ? pm.t0 : tier === 1 ? pm.t1 : pm.t2;
+      const provAndTier = provTierMap?.get(baseLeaf);
       if (provAndTier !== undefined) return provAndTier;
     }
   }
 
-  const leafBucket = idx.byLeaf[qMeta.baseLeaf];
-  const sameTier = leafBucket?.[tierSlot];
+  const leafTierMap = tier === 0 ? idx.byLeafT0 : tier === 1 ? idx.byLeafT1 : idx.byLeafT2;
+  const sameTier = leafTierMap.get(baseLeaf);
   if (sameTier !== undefined) return sameTier;
 
-  if (qMeta.tier !== 0) {
-    if (provBucket !== undefined) return provBucket[0];
-    if (leafBucket !== undefined) return leafBucket[0];
+  if (tier !== 0) {
+    if (pm !== undefined) {
+      const provFallback = pm.any.get(baseLeaf);
+      if (provFallback !== undefined) return provFallback;
+    }
+    const leafFallback = idx.byLeafAny.get(baseLeaf);
+    if (leafFallback !== undefined) return leafFallback;
   }
 
   return undefined;

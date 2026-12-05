@@ -1,7 +1,7 @@
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { tmpdir } from "node:os";
-import { format } from "node:util";
+import { formatWithOptions } from "node:util";
 import type {
   BrowserCursorOverlay,
   BrowserNetworkBodyResult,
@@ -17,7 +17,14 @@ import type {
 } from "@herdr-pocket/protocol";
 import { stateDir } from "@herdr-pocket/update";
 import { clipChars, redactLine, type LogBuffer } from "./logbuf.ts";
-import { CdpBrowserPool, CdpSession, findChromiumBinary, type CdpPageEvent, type PopupTargetInfo } from "./portal/cdpBrowser.ts";
+import {
+  CdpBrowserPool,
+  CdpSession,
+  clampMaxBodyBytes,
+  findChromiumBinary,
+  type CdpPageEvent,
+  type PopupTargetInfo,
+} from "./portal/cdpBrowser.ts";
 
 export type AiBrowserLogFn = (
   level: LogLevel,
@@ -152,6 +159,8 @@ interface ElementLocateResult {
   ambiguous?: boolean;
   count?: number;
   candidates?: AmbiguousCandidate[];
+  intercepted?: boolean;
+  interceptedBy?: string;
   x?: number;
   y?: number;
   box?: { x: number; y: number; width: number; height: number };
@@ -163,6 +172,46 @@ interface ElementLocateResult {
   error?: string;
   url?: string;
   title?: string;
+}
+
+interface FetchExtraOptions {
+  credentials?: RequestCredentials;
+  mode?: RequestMode;
+  redirect?: RequestRedirect;
+  cache?: RequestCache;
+  referrer?: string;
+  referrerPolicy?: ReferrerPolicy;
+}
+
+const WAIT_FOR_FUNCTION_OPT_KEYS = new Set(["timeout", "polling"]);
+
+/**
+ * Disambiguates 2-arg `waitForFunction(fn, { timeout, polling })` vs 3-arg
+ * `waitForFunction(fn, arg, opts)` while preserving 100% compatibility with arbitrary `arg` values.
+ */
+export function resolveWaitForFunctionArgs(
+  argOrOpts?: unknown,
+  maybeOpts?: { timeout?: number; polling?: number | "raf" },
+): { arg: unknown; opts: { timeout?: number; polling?: number | "raf" } | undefined } {
+  if (
+    maybeOpts === undefined &&
+    argOrOpts !== null &&
+    typeof argOrOpts === "object" &&
+    !Array.isArray(argOrOpts)
+  ) {
+    const proto = Object.getPrototypeOf(argOrOpts);
+    const isPlain = proto === Object.prototype || proto === null;
+    if (isPlain) {
+      const keys = Object.keys(argOrOpts as Record<string, unknown>);
+      if (keys.length > 0 && keys.every((k) => WAIT_FOR_FUNCTION_OPT_KEYS.has(k))) {
+        return {
+          arg: undefined,
+          opts: argOrOpts as { timeout?: number; polling?: number | "raf" },
+        };
+      }
+    }
+  }
+  return { arg: argOrOpts, opts: maybeOpts };
 }
 
 const STRICT_READ_ONLY_OPS = new Set<RpcMethods["browser.act"]["params"]["op"]>([
@@ -221,41 +270,76 @@ function makeEngineError(code: string, message: string): Error & { code: string 
 /** In-page helper source (selectors, snapshot, select). Exported for tests. */
 export function buildPageHelperBootstrap(): string {
   return `(function(){
-    if (window.__hpCdpHelper && window.__hpCdpHelper.__v === 5) return window.__hpCdpHelper;
+    if (window.__hpCdpHelper && window.__hpCdpHelper.__v === 6) return window.__hpCdpHelper;
     var st = { refs: new Map(), next: 1 };
+
+    function getTopRect(el) {
+      var r = el.getBoundingClientRect();
+      var left = r.left, top = r.top, right = r.right, bottom = r.bottom, width = r.width, height = r.height;
+      try {
+        var doc = el.ownerDocument;
+        while (doc && doc !== document) {
+          var frame = doc.defaultView && doc.defaultView.frameElement;
+          if (!frame || !frame.getBoundingClientRect) break;
+          var fr = frame.getBoundingClientRect();
+          left += fr.left; right += fr.right;
+          top += fr.top; bottom += fr.bottom;
+          doc = frame.ownerDocument;
+        }
+      } catch (_) {}
+      return { left: left, top: top, right: right, bottom: bottom, width: width, height: height };
+    }
 
     function isVisible(el) {
       if (!el || !el.getBoundingClientRect) return false;
-      var cs = getComputedStyle(el);
+      var gcs = (el.ownerDocument && el.ownerDocument.defaultView && el.ownerDocument.defaultView.getComputedStyle) || getComputedStyle;
+      var cs = gcs(el);
       if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
       var r = el.getBoundingClientRect();
       return r.width >= 2 && r.height >= 2;
     }
 
     function inViewport(el) {
-      var r = el.getBoundingClientRect();
+      var r = getTopRect(el);
       return r.bottom >= -20 && r.top <= (window.innerHeight + 80) && r.right >= -20 && r.left <= (window.innerWidth + 80);
     }
 
-    function collectAllElements(root, selector, out) {
+    function collectAllElements(root, selector, out, visited) {
       out = out || [];
-      if (!root || !root.querySelectorAll) return out;
+      visited = visited || new Set();
+      if (!root || !root.querySelectorAll || visited.has(root)) return out;
+      visited.add(root);
       try {
         var matched = root.querySelectorAll(selector);
         for (var i = 0; i < matched.length; i++) out.push(matched[i]);
       } catch (_) {}
-      var all = root.querySelectorAll('*');
+      var all = [];
+      try {
+        all = root.querySelectorAll('*');
+      } catch (_) {}
       for (var j = 0; j < all.length; j++) {
-        if (all[j].shadowRoot) collectAllElements(all[j].shadowRoot, selector, out);
+        var child = all[j];
+        if (!child) continue;
+        if (child.shadowRoot) collectAllElements(child.shadowRoot, selector, out, visited);
+        var ctag = child.tagName ? String(child.tagName).toLowerCase() : '';
+        if (ctag === 'iframe' || ctag === 'frame') {
+          try {
+            var fdoc = child.contentDocument;
+            if (fdoc) collectAllElements(fdoc, selector, out, visited);
+          } catch (_) {
+            // Cross-origin iframe SecurityError: skip cleanly
+          }
+        }
       }
       return out;
     }
 
-    function elemLabel(el) {
+    function elemLabel(el, maxLen) {
       if (!el) return '';
+      var cap = typeof maxLen === 'number' && maxLen > 0 ? maxLen : 84;
       var aria = el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt'));
       var txt = aria || el.innerText || el.textContent || el.value || '';
-      return String(txt).replace(/\\s+/g, ' ').trim().slice(0, 84);
+      return String(txt).replace(/\\s+/g, ' ').trim().slice(0, cap);
     }
 
     function elemRole(el) {
@@ -270,7 +354,68 @@ export function buildPageHelperBootstrap(): string {
       if (t === 'select') return 'combobox';
       if (t === 'input') return el.type || 'input';
       if (/^h[1-6]$/.test(t)) return 'heading';
+      if (t === 'img') return 'img';
+      if (t === 'p') return 'paragraph';
+      if (t === 'main' || t === 'article' || t === 'dialog') return t;
       return t;
+    }
+
+    function describeElement(node) {
+      if (!node) return '(unknown)';
+      var tag = (node.tagName || 'element').toLowerCase();
+      var id = node.id ? '#' + String(node.id).trim() : '';
+      var cls = '';
+      if (typeof node.className === 'string' && node.className.trim()) {
+        cls = '.' + node.className.trim().split(/\\s+/).slice(0, 2).join('.');
+      }
+      var lbl = elemLabel(node, 48);
+      return tag + id + cls + (lbl ? ' (' + JSON.stringify(lbl) + ')' : '');
+    }
+
+    function sharedInteractiveAncestor(a, b) {
+      if (!a || !b || typeof a.closest !== 'function' || typeof b.closest !== 'function') return false;
+      var sel = 'label,button,a[href],[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="option"]';
+      var ancA = a.closest(sel);
+      if (ancA && (ancA === b || (typeof ancA.contains === 'function' && ancA.contains(b)))) return true;
+      var ancB = b.closest(sel);
+      if (ancB && (ancB === a || (typeof ancB.contains === 'function' && ancB.contains(a)))) return true;
+      if (a.id && ancB && ancB.tagName && String(ancB.tagName).toLowerCase() === 'label' && ancB.getAttribute && ancB.getAttribute('for') === a.id) return true;
+      if (b.id && ancA && ancA.tagName && String(ancA.tagName).toLowerCase() === 'label' && ancA.getAttribute && ancA.getAttribute('for') === b.id) return true;
+      return false;
+    }
+
+    function hitTestElement(el, cx, cy) {
+      if (!el || typeof document.elementFromPoint !== 'function') return null;
+      var doc = el.ownerDocument;
+      var topHit = document.elementFromPoint(cx, cy);
+      if (doc && doc !== document) {
+        try {
+          var frame = doc.defaultView && doc.defaultView.frameElement;
+          if (frame && topHit && topHit !== frame && !(typeof frame.contains === 'function' && frame.contains(topHit))) {
+            return topHit;
+          }
+          if (typeof doc.elementFromPoint === 'function') {
+            var lr = el.getBoundingClientRect();
+            var innerHit = doc.elementFromPoint(Math.round(lr.left + lr.width / 2), Math.round(lr.top + lr.height / 2));
+            if (innerHit && innerHit !== el && !(typeof el.contains === 'function' && el.contains(innerHit)) && !sharedInteractiveAncestor(el, innerHit)) {
+              return innerHit;
+            }
+          }
+        } catch (_) {}
+        return null;
+      }
+      var hit = topHit;
+      var guard = 0;
+      while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function' && guard++ < 8) {
+        var deeper = hit.shadowRoot.elementFromPoint(cx, cy);
+        if (!deeper || deeper === hit) break;
+        hit = deeper;
+      }
+      if (!hit) return null;
+      if (hit === el) return null;
+      if (typeof el.contains === 'function' && el.contains(hit)) return null;
+      if (sharedInteractiveAncestor(el, hit)) return null;
+      return hit;
     }
 
     function findRefForEl(el) {
@@ -475,7 +620,8 @@ export function buildPageHelperBootstrap(): string {
 
     function snapshot(opts) {
       opts = opts || {};
-      var scope = opts.scope || 'viewport';
+      var rawScope = opts.scope || 'viewport';
+      var scope = rawScope === 'only_within_viewport' ? 'viewport' : rawScope;
       var maxChars = Number(opts.maxChars || 16000);
       var rootEl = document;
       if (scope === 'subtree' && opts.root) {
@@ -484,32 +630,53 @@ export function buildPageHelperBootstrap(): string {
       }
       st.refs.clear();
       st.next = 1;
-      var sel = 'a[href],button,input:not([type="hidden"]),textarea,select,summary,[role="button"],[role="link"],[role="tab"],[role="checkbox"],[role="switch"],[role="menuitem"],[role="option"],[role="textbox"],[contenteditable="true"],h1,h2,h3';
-      var nodes = collectAllElements(rootEl, sel);
+      var interactiveSel = 'a[href],button,input:not([type="hidden"]),textarea,select,summary,[role="button"],[role="link"],[role="tab"],[role="checkbox"],[role="switch"],[role="menuitem"],[role="option"],[role="textbox"],[contenteditable="true"],h1,h2,h3,h4,h5,h6';
+      var semanticSel = '[role="dialog"],dialog,main,article,p,img[alt]';
+      var nodes = collectAllElements(rootEl, interactiveSel);
       var lines = ['Title: ' + (document.title || '(untitled)'), 'URL: ' + location.href];
       var gate = detectAuthGate();
       if (gate) lines.push('Notice: [HANDOFF_RECOMMENDED] ' + gate);
       var belowFold = 0;
-      var maxItems = scope === 'full_page' ? 240 : 140;
-      for (var i = 0; i < nodes.length && st.next <= maxItems; i++) {
-        var el = nodes[i];
-        if (!isVisible(el)) continue;
+      var maxItems = scope === 'full_page' ? 400 : 220;
+      var seen = new Set();
+      var emitNode = function(el, isSemantic) {
+        if (!el || seen.has(el)) return;
+        seen.add(el);
+        if (!isVisible(el)) return;
         if (scope === 'viewport' && !inViewport(el)) {
           belowFold++;
-          continue;
+          return;
         }
-        var tag = el.tagName.toLowerCase();
-        var lbl = elemLabel(el);
-        if (!lbl && tag !== 'input' && tag !== 'textarea' && tag !== 'select') continue;
+        var tag = (el.tagName || '').toLowerCase();
+        var role = elemRole(el);
+        var lbl = isSemantic
+          ? (tag === 'img'
+              ? String((el.getAttribute && el.getAttribute('alt')) || '').replace(/\\s+/g, ' ').trim().slice(0, 120)
+              : elemLabel(el, tag === 'p' ? 160 : 120))
+          : elemLabel(el);
+        if (isSemantic) {
+          if (!lbl && role !== 'dialog' && tag !== 'dialog') return;
+        } else if (!lbl && tag !== 'input' && tag !== 'textarea' && tag !== 'select') {
+          return;
+        }
         var key = '@e' + (st.next++);
         st.refs.set(key, el);
-        var r = el.getBoundingClientRect();
+        var r = getTopRect(el);
         var extra = '';
         if (tag === 'input' && (el.type || '').toLowerCase() === 'password') extra = ' [password]';
         else if (typeof el.value === 'string' && el.value && tag !== 'button') extra = ' value=' + JSON.stringify(el.value.slice(0, 48));
         if (el.disabled) extra += ' [disabled]';
-        if (el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-current')) extra += ' [active]';
-        lines.push(key + ' [' + elemRole(el) + '] ' + JSON.stringify(lbl) + extra + ' [' + Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2) + ']');
+        if (el.getAttribute && (el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-current'))) extra += ' [active]';
+        lines.push(key + ' [' + role + '] ' + JSON.stringify(lbl) + extra + ' [' + Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2) + ']');
+      };
+      for (var i = 0; i < nodes.length && st.next <= maxItems; i++) {
+        emitNode(nodes[i], false);
+      }
+      if (st.next <= maxItems) {
+        var semNodes = collectAllElements(rootEl, semanticSel);
+        for (var j = 0; j < semNodes.length && st.next <= maxItems; j++) {
+          emitNode(semNodes[j], true);
+        }
       }
       if (belowFold > 0) {
         lines.push('[more content below the viewport: ' + belowFold + ' nodes — scroll or use scope="full_page"]');
@@ -527,7 +694,7 @@ export function buildPageHelperBootstrap(): string {
       };
     }
 
-    function locateForAction(target, checkSensitive) {
+    function locateForAction(target, checkSensitive, checkHitTest) {
       var res = resolveSelectorDetail(target, true);
       if (res.ambiguous) {
         return {
@@ -547,11 +714,34 @@ export function buildPageHelperBootstrap(): string {
         if (gate) return { found: true, handoff: gate, url: location.href, title: document.title || '' };
       }
       if (el.scrollIntoView) el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
-      var r = el.getBoundingClientRect();
+      var r = getTopRect(el);
+      var cx = Math.round(r.left + r.width / 2);
+      var cy = Math.round(r.top + r.height / 2);
+      if (checkHitTest) {
+        var blocker = hitTestElement(el, cx, cy);
+        if (blocker) {
+          var blockerDesc = describeElement(blocker);
+          return {
+            found: true,
+            intercepted: true,
+            interceptedBy: blockerDesc,
+            x: cx,
+            y: cy,
+            box: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
+            viewportW: window.innerWidth || 1280,
+            viewportH: window.innerHeight || 820,
+            label: elemLabel(el),
+            tag: (el.tagName || '').toLowerCase(),
+            error: '目标元素被 ' + blockerDesc + ' 遮挡，无法点击 [INTERCEPTED_BY_ELEMENT]',
+            url: location.href,
+            title: document.title || '',
+          };
+        }
+      }
       return {
         found: true,
-        x: Math.round(r.left + r.width / 2),
-        y: Math.round(r.top + r.height / 2),
+        x: cx,
+        y: cy,
         box: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
         viewportW: window.innerWidth || 1280,
         viewportH: window.innerHeight || 820,
@@ -560,6 +750,60 @@ export function buildPageHelperBootstrap(): string {
         url: location.href,
         title: document.title || '',
       };
+    }
+
+    function ensureInputCleared(target) {
+      try {
+        var el = target ? resolveSelector(target) : null;
+        if (!el) el = document.activeElement || null;
+        if (!el) return { needsClear: false };
+        var tag = (el.tagName || '').toLowerCase();
+        if (tag === 'input' || tag === 'textarea') {
+          var cur = typeof el.value === 'string' ? el.value : '';
+          if (!cur.length) return { needsClear: false };
+          if (typeof el.focus === 'function') el.focus();
+          var selectedFull = false;
+          try {
+            if (typeof el.select === 'function') el.select();
+            if (typeof el.setSelectionRange === 'function') el.setSelectionRange(0, cur.length);
+            selectedFull = el.selectionStart === 0 && el.selectionEnd === cur.length;
+          } catch (_) {}
+          if (selectedFull) return { needsClear: true, kind: 'input' };
+          try {
+            var proto = tag === 'textarea'
+              ? (typeof HTMLTextAreaElement !== 'undefined' && HTMLTextAreaElement.prototype)
+              : (typeof HTMLInputElement !== 'undefined' && HTMLInputElement.prototype);
+            var desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+            if (desc && typeof desc.set === 'function') desc.set.call(el, '');
+            else el.value = '';
+            if (typeof el.dispatchEvent === 'function' && typeof Event === 'function') {
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+          } catch (_) {}
+          return { needsClear: false, clearedViaDom: true };
+        }
+        var ce = Boolean(el.isContentEditable) || (el.getAttribute && (el.getAttribute('contenteditable') === 'true' || el.getAttribute('contenteditable') === ''));
+        if (ce) {
+          var txt = String(el.textContent || '').replace(/\\u200b/g, '');
+          if (!txt.length) return { needsClear: false };
+          if (typeof el.focus === 'function') el.focus();
+          var doc = el.ownerDocument || document;
+          var win = (doc && doc.defaultView) || window;
+          var sel = win && typeof win.getSelection === 'function' ? win.getSelection() : null;
+          if (sel && typeof sel.selectAllChildren === 'function') {
+            sel.selectAllChildren(el);
+            return { needsClear: true, kind: 'contenteditable' };
+          }
+          el.textContent = '';
+          if (typeof el.dispatchEvent === 'function' && typeof Event === 'function') {
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          return { needsClear: false, clearedViaDom: true };
+        }
+        return { needsClear: false };
+      } catch (_) {
+        return { needsClear: false };
+      }
     }
 
     function selectGeo(el) {
@@ -651,9 +895,10 @@ export function buildPageHelperBootstrap(): string {
     }
 
     window.__hpCdpHelper = {
-      __v: 5,
+      __v: 6,
       snapshot: snapshot,
       locateForAction: locateForAction,
+      ensureInputCleared: ensureInputCleared,
       selectOption: selectOption,
       detectAuthGate: detectAuthGate,
       resolveSelector: resolveSelector,
@@ -1776,7 +2021,13 @@ export class AiBrowserEngine {
     }
     if (params.action === "body") {
       if (!params.requestId) throw new Error("需要提供 requestId");
-      const body = await sess.getNetworkBody(params.requestId);
+      if (params.saveAs !== undefined && (!params.saveAs.trim() || !isAbsolute(params.saveAs.trim()))) {
+        throw new Error("net_body saveAs 必须是绝对路径");
+      }
+      const body = await sess.getNetworkBody(params.requestId, {
+        ...(params.maxBytes !== undefined ? { maxBytes: params.maxBytes } : {}),
+        ...(params.saveAs ? { saveAs: params.saveAs.trim() } : {}),
+      });
       return { spaceId: sp.id, page: pg.label, body };
     }
     const rawRequests = sess.listNetwork({
@@ -2592,6 +2843,8 @@ export class AiBrowserEngine {
           filter: params.filter,
           resourceTypes: params.resourceTypes,
           limit: params.limit,
+          ...(params.maxBytes !== undefined ? { maxBytes: params.maxBytes } : {}),
+          ...(params.saveAs !== undefined ? { saveAs: params.saveAs } : {}),
         });
         return {
           ok: true,
@@ -2747,7 +3000,31 @@ export class AiBrowserEngine {
       }
 
       if (op === "screenshot") {
-        const b64 = await curSess.capturePng({ fullPage: params.fullPage });
+        let clip: { x: number; y: number; width: number; height: number; scale?: number } | undefined;
+        if (params.clip) {
+          const { x, y, width, height, scale } = params.clip;
+          if (
+            !Number.isFinite(x) ||
+            !Number.isFinite(y) ||
+            !Number.isFinite(width) ||
+            !Number.isFinite(height) ||
+            width <= 0 ||
+            height <= 0
+          ) {
+            throw new Error("screenshot clip 需要有效的 x, y, width (>0), height (>0)");
+          }
+          clip = {
+            x,
+            y,
+            width,
+            height,
+            ...(typeof scale === "number" && Number.isFinite(scale) && scale > 0 ? { scale } : {}),
+          };
+        }
+        const b64 = await curSess.capturePng({
+          ...(params.fullPage !== undefined ? { fullPage: params.fullPage } : {}),
+          ...(clip ? { clip } : {}),
+        });
         let savedPath: string | undefined;
         if (params.path) {
           if (!isAbsolute(params.path)) throw new Error("screenshot path 必须是绝对路径");
@@ -2794,11 +3071,100 @@ export class AiBrowserEngine {
       if (op === "fetch") {
         const targetUrl = params.url?.trim();
         if (!targetUrl) throw new Error("fetch 需要提供 url");
-        const fetchArgs = JSON.stringify({
-          url: targetUrl,
+        const extraFetch = params as typeof params & FetchExtraOptions;
+        const limit = clampMaxBodyBytes(params.maxBytes);
+        const saveAsRaw = typeof params.saveAs === "string" ? params.saveAs.trim() : "";
+        if (params.saveAs !== undefined && (!saveAsRaw || !isAbsolute(saveAsRaw))) {
+          throw new Error("fetch saveAs 必须是绝对路径");
+        }
+        const fetchInit: Record<string, unknown> = {
           method: params.method || "GET",
           headers: params.headers || {},
-          body: params.body,
+          credentials: extraFetch.credentials ?? "include",
+          ...(params.body !== undefined ? { body: params.body } : {}),
+          ...(extraFetch.mode !== undefined ? { mode: extraFetch.mode } : {}),
+          ...(extraFetch.redirect !== undefined ? { redirect: extraFetch.redirect } : {}),
+          ...(extraFetch.cache !== undefined ? { cache: extraFetch.cache } : {}),
+          ...(extraFetch.referrer !== undefined ? { referrer: extraFetch.referrer } : {}),
+          ...(extraFetch.referrerPolicy !== undefined ? { referrerPolicy: extraFetch.referrerPolicy } : {}),
+        };
+        const timeoutMs = params.timeoutMs ?? (saveAsRaw ? 30_000 : 15_000);
+        if (saveAsRaw) {
+          const fetchArgs = JSON.stringify({ url: targetUrl, init: fetchInit, timeoutMs });
+          const raw = await curSess.evalJson<{
+            ok: boolean;
+            status: number;
+            statusText: string;
+            url: string;
+            headers: Record<string, string>;
+            b64: string;
+            bytes: number;
+          }>(
+            `(async function(cfg){
+              var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+              var t = ctl ? setTimeout(function(){ ctl.abort(); }, Math.max(1000, Math.min(120000, cfg.timeoutMs || 30000))) : null;
+              try {
+                var init = Object.assign({}, cfg.init, ctl ? { signal: ctl.signal } : {});
+                var r = await fetch(cfg.url, init);
+                var hdrs = {};
+                r.headers.forEach(function(v, k){ hdrs[k] = v; });
+                var buf = new Uint8Array(await r.arrayBuffer());
+                var bin = '';
+                var CH = 0x8000;
+                for (var i = 0; i < buf.length; i += CH) {
+                  bin += String.fromCharCode.apply(null, buf.subarray(i, i + CH));
+                }
+                return { ok: r.ok, status: r.status, statusText: r.statusText, url: r.url, headers: hdrs, b64: btoa(bin), bytes: buf.length };
+              } finally {
+                if (t) clearTimeout(t);
+              }
+            })(${fetchArgs})`,
+            timeoutMs + 5_000,
+          );
+          mkdirSync(dirname(saveAsRaw), { recursive: true });
+          const fullBuf = Buffer.from(raw?.b64 ?? "", "base64");
+          writeFileSync(saveAsRaw, fullBuf);
+          const fullText = fullBuf.toString("utf8");
+          const truncated = fullText.length > limit;
+          const body = truncated ? fullText.slice(0, limit) : fullText;
+          let json: unknown = undefined;
+          if (!truncated) {
+            const trimmed = body.trim();
+            if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+              try {
+                json = JSON.parse(trimmed);
+              } catch {
+                // plain text or binary
+              }
+            }
+          }
+          return {
+            ok: Boolean(raw?.ok),
+            spaceId: sp.id,
+            page: curPg.label,
+            portalId: sp.portalId,
+            url: curSess.url,
+            title: curSess.title,
+            ownership: sp.ownership,
+            revision: sp.revision,
+            documentGeneration: curPg.documentGeneration,
+            response: {
+              ok: Boolean(raw?.ok),
+              status: raw?.status ?? 0,
+              statusText: raw?.statusText ?? "",
+              url: raw?.url ?? targetUrl,
+              headers: raw?.headers ?? {},
+              body,
+              ...(truncated ? { truncated: true } : {}),
+              savedPath: saveAsRaw,
+              ...(json !== undefined ? { json } : {}),
+            },
+          };
+        }
+        const fetchArgs = JSON.stringify({
+          url: targetUrl,
+          init: fetchInit,
+          maxChars: limit,
         });
         const res = await curSess.evalJson<{
           ok: boolean;
@@ -2807,23 +3173,38 @@ export class AiBrowserEngine {
           url: string;
           headers: Record<string, string>;
           body: string;
+          truncated?: boolean;
         }>(
           `(async function(cfg){
-            var r = await fetch(cfg.url, { method: cfg.method, headers: cfg.headers, body: cfg.body, credentials: 'include' });
+            var r = await fetch(cfg.url, cfg.init);
             var hdrs = {};
             r.headers.forEach(function(v, k){ hdrs[k] = v; });
             var txt = await r.text();
-            return { ok: r.ok, status: r.status, statusText: r.statusText, url: r.url, headers: hdrs, body: txt.slice(0, 262144) };
+            var truncated = txt.length > cfg.maxChars;
+            return {
+              ok: r.ok,
+              status: r.status,
+              statusText: r.statusText,
+              url: r.url,
+              headers: hdrs,
+              body: truncated ? txt.slice(0, cfg.maxChars) : txt,
+              truncated: truncated
+            };
           })(${fetchArgs})`,
-          params.timeoutMs ?? 15_000,
+          timeoutMs,
         );
+        const rawBody = typeof res?.body === "string" ? res.body : "";
+        const truncated = Boolean(res?.truncated) || rawBody.length > limit;
+        const body = rawBody.length > limit ? rawBody.slice(0, limit) : rawBody;
         let json: unknown = undefined;
-        const trimmed = (res?.body ?? "").trim();
-        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-          try {
-            json = JSON.parse(trimmed);
-          } catch {
-            // plain text
+        if (!truncated) {
+          const trimmed = body.trim();
+          if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+            try {
+              json = JSON.parse(trimmed);
+            } catch {
+              // plain text
+            }
           }
         }
         return {
@@ -2836,7 +3217,16 @@ export class AiBrowserEngine {
           ownership: sp.ownership,
           revision: sp.revision,
           documentGeneration: curPg.documentGeneration,
-          response: { ...res, ...(json !== undefined ? { json } : {}) },
+          response: {
+            ok: Boolean(res?.ok),
+            status: res?.status ?? 0,
+            statusText: res?.statusText ?? "",
+            url: res?.url ?? targetUrl,
+            headers: res?.headers ?? {},
+            body,
+            ...(truncated ? { truncated: true } : {}),
+            ...(json !== undefined ? { json } : {}),
+          },
         };
       }
 
@@ -2931,6 +3321,11 @@ export class AiBrowserEngine {
           if (!matched) throw new Error(`等待元素 "${sel}" 超时`);
         } else if (kind === "function") {
           const expr = params.expression || params.value || "false";
+          const rawPolling = (params as { pollingMs?: number }).pollingMs;
+          const pollMs =
+            typeof rawPolling === "number" && Number.isFinite(rawPolling)
+              ? Math.max(25, Math.min(5_000, Math.round(rawPolling)))
+              : 200;
           const deadline = Date.now() + timeoutMs;
           let matched = false;
           while (Date.now() < deadline && this.spaces.has(sp.id) && !curSess.closed) {
@@ -2939,7 +3334,7 @@ export class AiBrowserEngine {
               matched = true;
               break;
             }
-            await delay(200);
+            await delay(pollMs);
           }
           if (!matched) throw new Error("等待页面条件函数成立超时");
         } else if (kind === "human") {
@@ -3283,8 +3678,9 @@ export class AiBrowserEngine {
 
       // Element-targeted real CDP interactions: click, dblclick, hover, fill, type, press
       const checkSens = op === "click" || op === "fill" || op === "type";
+      const checkHitTest = (op === "click" || op === "dblclick") && params.force !== true;
       const loc = await curSess.evalJson<ElementLocateResult>(
-        `(${buildPageHelperBootstrap()}).locateForAction(${JSON.stringify(params.target ?? "")}, ${checkSens})`,
+        `(${buildPageHelperBootstrap()}).locateForAction(${JSON.stringify(params.target ?? "")}, ${checkSens}, ${checkHitTest})`,
       );
       if (loc?.ambiguous) {
         return {
@@ -3332,6 +3728,21 @@ export class AiBrowserEngine {
           note: loc.handoff,
         };
       }
+      if (loc?.intercepted) {
+        return {
+          ok: false,
+          code: "INTERCEPTED_BY_ELEMENT",
+          spaceId: sp.id,
+          page: curPg.label,
+          portalId: sp.portalId,
+          url: loc.url ?? curSess.url,
+          title: loc.title ?? curSess.title,
+          ownership: sp.ownership,
+          revision: sp.revision,
+          documentGeneration: curPg.documentGeneration,
+          note: loc.error || `目标元素被 ${loc.interceptedBy ?? "其他元素"} 遮挡，无法点击 [INTERCEPTED_BY_ELEMENT]`,
+        };
+      }
       if (!loc?.found || loc.x === undefined || loc.y === undefined) {
         throw new Error(loc?.error || `未找到目标元素：${params.target ?? ""}`);
       }
@@ -3355,6 +3766,17 @@ export class AiBrowserEngine {
         if (op === "fill") {
           await curSess.pressKey("ControlOrMeta+a");
           await curSess.pressKey("Backspace");
+          // Fallback: if selectAll + Backspace did not clear existing text (e.g. non-standard editor or
+          // focus quirk), select all via DOM `el.select()` / `Selection.selectAllChildren(el)` and clear
+          // so replacement text NEVER concatenates into stale content.
+          const clearRes = await curSess
+            .evalJson<{ needsClear?: boolean }>(
+              `(${buildPageHelperBootstrap()}).ensureInputCleared(${JSON.stringify(params.target ?? "")})`,
+            )
+            .catch(() => null);
+          if (clearRes?.needsClear) {
+            await curSess.pressKey("Backspace");
+          }
         }
         if (params.value) {
           await curSess.insertText(params.value);
@@ -3470,11 +3892,13 @@ export class AiBrowserEngine {
       }
     };
 
+    const formatConsole = (...args: unknown[]) =>
+      formatWithOptions({ maxStringLength: Infinity, maxArrayLength: 1000, depth: 6 }, ...args);
     const fakeConsole = {
-      log: (...args: unknown[]) => stdoutLines.push(format(...args)),
-      info: (...args: unknown[]) => stdoutLines.push(format(...args)),
-      warn: (...args: unknown[]) => stderrLines.push(format(...args)),
-      error: (...args: unknown[]) => stderrLines.push(format(...args)),
+      log: (...args: unknown[]) => stdoutLines.push(formatConsole(...args)),
+      info: (...args: unknown[]) => stdoutLines.push(formatConsole(...args)),
+      warn: (...args: unknown[]) => stderrLines.push(formatConsole(...args)),
+      error: (...args: unknown[]) => stderrLines.push(formatConsole(...args)),
     };
 
     // Round-scoped state: mouse positions per page, download temp dir, listeners to drop on exit.
@@ -3740,7 +4164,12 @@ export class AiBrowserEngine {
         return { x: res.x, y: res.y };
       };
 
-      const pickSnapshotOpts = (opts?: { scope?: "viewport" | "full_page" | "subtree"; root?: string; diff?: boolean; maxChars?: number }) => ({
+      const pickSnapshotOpts = (opts?: {
+        scope?: "viewport" | "only_within_viewport" | "full_page" | "subtree";
+        root?: string;
+        diff?: boolean;
+        maxChars?: number;
+      }) => ({
         ...(opts?.scope ? { scope: opts.scope } : {}),
         ...(opts?.root ? { root: opts.root } : {}),
         ...(opts?.diff !== undefined ? { diff: opts.diff } : {}),
@@ -3782,30 +4211,59 @@ export class AiBrowserEngine {
           actOn("reload", { ...(opts?.timeout !== undefined ? { timeoutMs: opts.timeout } : {}) }),
         goBack: async () => actOn("back"),
         goForward: async () => actOn("forward"),
-        snapshot: async (opts?: { scope?: "viewport" | "full_page" | "subtree"; root?: string; diff?: boolean; maxChars?: number }) => {
+        snapshot: async (opts?: {
+          scope?: "viewport" | "only_within_viewport" | "full_page" | "subtree";
+          root?: string;
+          diff?: boolean;
+          maxChars?: number;
+        }) => {
           const r = await actOn("snapshot", pickSnapshotOpts(opts));
           return r.snapshot ?? "";
         },
-        snapshotFull: async (opts?: { scope?: "viewport" | "full_page" | "subtree"; root?: string; diff?: boolean; maxChars?: number }) =>
-          actOn("snapshot", pickSnapshotOpts(opts)),
-        screenshot: async (opts?: { path?: string; fullPage?: boolean }) => {
+        snapshotFull: async (opts?: {
+          scope?: "viewport" | "only_within_viewport" | "full_page" | "subtree";
+          root?: string;
+          diff?: boolean;
+          maxChars?: number;
+        }) => actOn("snapshot", pickSnapshotOpts(opts)),
+        screenshot: async (opts?: {
+          path?: string;
+          fullPage?: boolean;
+          clip?: { x: number; y: number; width: number; height: number; scale?: number };
+        }) => {
           if (opts?.path !== undefined) requireAbsolute(opts.path, "page.screenshot({ path })");
           const outPath = opts?.path ?? join(tmpdir(), `hp-shot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`);
-          const r = await actOn("screenshot", { path: outPath, ...(opts?.fullPage !== undefined ? { fullPage: opts.fullPage } : {}) });
+          const r = await actOn("screenshot", {
+            path: outPath,
+            ...(opts?.fullPage !== undefined ? { fullPage: opts.fullPage } : {}),
+            ...(opts?.clip ? { clip: opts.clip } : {}),
+          });
           return r.screenshotPath ?? outPath;
         },
-        click: async (target: string, opts?: { label?: string; snapshotId?: string }) =>
-          actOn("click", {
+        click: async (target: string, opts?: { label?: string; snapshotId?: string; force?: boolean }) => {
+          const r = await actOn("click", {
             target,
             ...(opts?.label ? { label: opts.label } : {}),
             ...(opts?.snapshotId ? { snapshotId: opts.snapshotId } : {}),
-          }),
-        dblclick: async (target: string, opts?: { label?: string; snapshotId?: string }) =>
-          actOn("dblclick", {
+            ...(opts?.force !== undefined ? { force: opts.force } : {}),
+          });
+          if (!r.ok && r.code === "INTERCEPTED_BY_ELEMENT") {
+            throw makeEngineError("INTERCEPTED_BY_ELEMENT", r.note || "INTERCEPTED_BY_ELEMENT");
+          }
+          return r;
+        },
+        dblclick: async (target: string, opts?: { label?: string; snapshotId?: string; force?: boolean }) => {
+          const r = await actOn("dblclick", {
             target,
             ...(opts?.label ? { label: opts.label } : {}),
             ...(opts?.snapshotId ? { snapshotId: opts.snapshotId } : {}),
-          }),
+            ...(opts?.force !== undefined ? { force: opts.force } : {}),
+          });
+          if (!r.ok && r.code === "INTERCEPTED_BY_ELEMENT") {
+            throw makeEngineError("INTERCEPTED_BY_ELEMENT", r.note || "INTERCEPTED_BY_ELEMENT");
+          }
+          return r;
+        },
         hover: async (target: string, opts?: { label?: string; snapshotId?: string }) =>
           actOn("hover", {
             target,
@@ -3941,12 +4399,23 @@ export class AiBrowserEngine {
           });
           return r.response;
         },
-        waitForFunction: async (fnOrExpr: string | ((arg?: unknown) => unknown), arg?: unknown, opts?: { timeout?: number }) => {
+        waitForFunction: async (
+          fnOrExpr: string | ((arg?: unknown) => unknown),
+          argOrOpts?: unknown,
+          maybeOpts?: { timeout?: number; polling?: number | "raf" },
+        ) => {
+          const { arg, opts } = resolveWaitForFunctionArgs(argOrOpts, maybeOpts);
           const expression =
             typeof fnOrExpr === "function"
               ? `(${fnOrExpr.toString()})(${JSON.stringify(arg)})`
               : fnOrExpr;
-          return actOn("wait", { waitKind: "function", expression, ...(opts?.timeout !== undefined ? { timeoutMs: opts.timeout } : {}) });
+          const pollingMs = typeof opts?.polling === "number" && Number.isFinite(opts.polling) ? opts.polling : undefined;
+          return actOn("wait", {
+            waitKind: "function",
+            expression,
+            ...(opts?.timeout !== undefined ? { timeoutMs: opts.timeout } : {}),
+            ...(pollingMs !== undefined ? ({ pollingMs } as Record<string, unknown>) : {}),
+          });
         },
         waitForLoadState: async (_state?: string, opts?: { timeout?: number }) =>
           actOn("wait", { waitKind: "load", ...(opts?.timeout !== undefined ? { timeoutMs: opts.timeout } : {}) }),
@@ -3995,15 +4464,42 @@ export class AiBrowserEngine {
           const r = await actOn("eval", { expression });
           return r.value;
         },
-        fetch: async (url: string, opts?: { method?: string; headers?: Record<string, string>; body?: string; timeout?: number; saveAs?: string }) => {
+        fetch: async (
+          url: string,
+          opts?: {
+            method?: string;
+            headers?: Record<string, string>;
+            body?: string;
+            timeout?: number;
+            saveAs?: string;
+            maxBytes?: number;
+            credentials?: RequestCredentials;
+            mode?: RequestMode;
+            redirect?: RequestRedirect;
+            cache?: RequestCache;
+            referrer?: string;
+            referrerPolicy?: ReferrerPolicy;
+          },
+        ) => {
           if (opts?.saveAs !== undefined) {
             const dest = requireAbsolute(opts.saveAs, "page.fetch({ saveAs })");
             const timeoutMs = opts.timeout ?? 30_000;
+            const fetchInit: Record<string, unknown> = {
+              method: opts.method ?? "GET",
+              headers: opts.headers ?? {},
+              credentials: opts.credentials ?? "include",
+              ...(opts.body !== undefined ? { body: opts.body } : {}),
+              ...(opts.mode !== undefined ? { mode: opts.mode } : {}),
+              ...(opts.redirect !== undefined ? { redirect: opts.redirect } : {}),
+              ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+              ...(opts.referrer !== undefined ? { referrer: opts.referrer } : {}),
+              ...(opts.referrerPolicy !== undefined ? { referrerPolicy: opts.referrerPolicy } : {}),
+            };
             const expr = `(async function(){
               var ctl = new AbortController(); var t = setTimeout(function(){ ctl.abort(); }, ${Math.max(1000, Math.min(120_000, timeoutMs))});
               try {
-                var res = await fetch(${JSON.stringify(url)}, { method: ${JSON.stringify(opts.method ?? "GET")}, headers: ${JSON.stringify(opts.headers ?? {})},
-                  ${opts.body !== undefined ? `body: ${JSON.stringify(opts.body)},` : ""} credentials: 'include', signal: ctl.signal });
+                var init = Object.assign(${JSON.stringify(fetchInit)}, { signal: ctl.signal });
+                var res = await fetch(${JSON.stringify(url)}, init);
                 var buf = new Uint8Array(await res.arrayBuffer()); var bin = ''; var CH = 0x8000;
                 for (var i = 0; i < buf.length; i += CH) bin += String.fromCharCode.apply(null, buf.subarray(i, i + CH));
                 var headers = {}; res.headers.forEach(function(v, k){ headers[k] = v; });
@@ -4017,15 +4513,23 @@ export class AiBrowserEngine {
             const v = out?.result?.value as { ok: boolean; status: number; statusText: string; url: string; headers: Record<string, string>; b64: string; bytes: number };
             mkdirSync(dirname(dest), { recursive: true });
             writeFileSync(dest, Buffer.from(v.b64, "base64"));
-            return { ok: v.ok, status: v.status, statusText: v.statusText, url: v.url, headers: v.headers, path: dest, bytes: v.bytes };
+            return { ok: v.ok, status: v.status, statusText: v.statusText, url: v.url, headers: v.headers, path: dest, savedPath: dest, bytes: v.bytes };
           }
-          const r = await actOn("fetch", {
+          const extraFetch: Partial<RpcMethods["browser.act"]["params"]> & FetchExtraOptions = {
             url,
             ...(opts?.method ? { method: opts.method } : {}),
             ...(opts?.headers ? { headers: opts.headers } : {}),
             ...(opts?.body !== undefined ? { body: opts.body } : {}),
             ...(opts?.timeout !== undefined ? { timeoutMs: opts.timeout } : {}),
-          });
+            ...(opts?.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
+            ...(opts?.credentials !== undefined ? { credentials: opts.credentials } : {}),
+            ...(opts?.mode !== undefined ? { mode: opts.mode } : {}),
+            ...(opts?.redirect !== undefined ? { redirect: opts.redirect } : {}),
+            ...(opts?.cache !== undefined ? { cache: opts.cache } : {}),
+            ...(opts?.referrer !== undefined ? { referrer: opts.referrer } : {}),
+            ...(opts?.referrerPolicy !== undefined ? { referrerPolicy: opts.referrerPolicy } : {}),
+          };
+          const r = await actOn("fetch", extraFetch);
           return r.response;
         },
         cdp: async (cdpMethod: string, cdpParams: Record<string, unknown> = {}) => {
@@ -4101,8 +4605,19 @@ export class AiBrowserEngine {
                 ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
               })
             ).requests ?? [],
-          body: async (requestId: string) =>
-            (await this.inspectNetwork({ spaceId, page: pageLabel, action: "body", requestId })).body,
+          body: async (requestId: string, opts?: { maxBytes?: number; saveAs?: string }) => {
+            const saveAs = opts?.saveAs !== undefined ? requireAbsolute(opts.saveAs, "page.network.body({ saveAs })") : undefined;
+            return (
+              await this.inspectNetwork({
+                spaceId,
+                page: pageLabel,
+                action: "body",
+                requestId,
+                ...(opts?.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
+                ...(saveAs ? { saveAs } : {}),
+              })
+            ).body;
+          },
           wait: async (filter: string, opts?: { timeout?: number; includeBuffered?: boolean; status?: number; includeBody?: boolean }) => {
             const r = await actOn("net_wait", {
               filter,
