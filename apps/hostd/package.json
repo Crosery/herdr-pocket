@@ -10,7 +10,7 @@
   },
   "scripts": {
     "start": "node src/cli.ts run",
-    "test": "node --test --test-concurrency=4 test/*.test.ts",
+    "test": "node --test --test-concurrency=2 test/*.test.ts",
     "typecheck": "tsc -p ."
   },
   "dependencies": {
