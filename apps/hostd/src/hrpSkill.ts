@@ -14,6 +14,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, unlinkSync
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { readClientConfig } from "@herdr-pocket/update";
+import { OPENCU_UPSTREAM } from "./computerUseRuntime.ts";
 
 export const HRP_SKILL_NAME = "hrp";
 
@@ -60,9 +61,40 @@ const DEFAULT_AI_BROWSER_VERBS = [
   "wait",
   "verify",
   "net",
+  "run",
+  "eval",
+  "cdp",
+  "fetch",
+  "screenshot",
   "tabs",
   "handoff",
   "finish",
+];
+
+const DEFAULT_COMPUTER_USE_VERBS = [
+  "status",
+  "doctor",
+  "install",
+  "devices",
+  "sessions",
+  "desktop",
+  "apps",
+  "state",
+  "click",
+  "drag",
+  "type",
+  "paste",
+  "key",
+  "scroll",
+  "set-value",
+  "select-text",
+  "secondary",
+  "activate",
+  "batch",
+  "call",
+  "handoff",
+  "close",
+  "mcp",
 ];
 
 export function resolveIndexedPlugins(opts?: {
@@ -71,10 +103,14 @@ export function resolveIndexedPlugins(opts?: {
 }): IndexedPluginSkillMeta[] {
   if (opts?.plugins) return opts.plugins;
   let aiBrowserEnabled = false;
+  let computerUseEnabled = false;
   try {
-    aiBrowserEnabled = Boolean(readClientConfig(opts?.configPath).config.plugins?.aiBrowser);
+    const pluginsCfg = readClientConfig(opts?.configPath).config.plugins;
+    aiBrowserEnabled = Boolean(pluginsCfg?.aiBrowser);
+    computerUseEnabled = Boolean(pluginsCfg?.computerUse);
   } catch {
     aiBrowserEnabled = false;
+    computerUseEnabled = false;
   }
   return [
     {
@@ -84,9 +120,20 @@ export function resolveIndexedPlugins(opts?: {
       aliases: ["hrp browser", "herdr-pocket browser"],
       configKey: "plugins.aiBrowser",
       enabled: aiBrowserEnabled,
-      summary: "Built-in Chromium CDP automation: snapshots, @eN actions, net inspection, handoff, cleanup",
+      summary: "Built-in Chromium CDP automation: snapshots, @eN actions, net inspection, run/eval/cdp/fetch, handoff, cleanup",
       referenceFile: "reference/plugin-browser.md",
       verbs: DEFAULT_AI_BROWSER_VERBS,
+    },
+    {
+      id: "computer-use",
+      cliName: "computer-use",
+      prefix: "hrp plugin computer-use",
+      aliases: ["hrp cu", "herdr-pocket cu"],
+      configKey: "plugins.computerUse",
+      enabled: computerUseEnabled,
+      summary: `Cross-platform native OS & Android ADB automation powered by ${OPENCU_UPSTREAM.name} (${OPENCU_UPSTREAM.license})`,
+      referenceFile: "reference/plugin-computer-use.md",
+      verbs: DEFAULT_COMPUTER_USE_VERBS,
     },
   ];
 }
@@ -96,8 +143,10 @@ export function renderSkillIndexMd(plugins: readonly IndexedPluginSkillMeta[]): 
     const status = p.enabled ? "enabled" : "disabled";
     const intent =
       p.id === "ai-browser"
-        ? "AI Browser automation, snapshots, net capture, handoff"
-        : `${p.id} plugin tasks`;
+        ? "Web pages, browser DOM/CSS/API automation, handoff"
+        : p.id === "computer-use"
+          ? "Native OS desktop apps & Android ADB (OpenCU)"
+          : `${p.id} plugin tasks`;
     return `| ${intent} | \`${p.referenceFile}\` | ${status} | \`${p.prefix}\` |`;
   });
 
@@ -181,17 +230,58 @@ function renderBrowserPluginReferenceMd(plugin: IndexedPluginSkillMeta): string 
     "4. `hrp plugin browser verify [--url ...] [--text ...] [--selector ...]` — confirm state changed as expected.",
     "5. `hrp plugin browser finish` — close agent-opened tabs when done (pass `--keep p1` only if the user should keep viewing it).",
     "",
-    "## Diagnostics, Tabs & Network Inspection",
+    "## Diagnostics, Scripts, CDP & Network Inspection",
     "- `hrp plugin browser status --ai` / `hrp plugin browser doctor --ai` — inspect backend, active spaces, and Chromium/CEF runtime.",
     "- `hrp plugin browser tabs list|open <url>|switch <page>|close <page>` — manage tabs in the task space.",
+    "- `hrp plugin browser run -e '<code>'` (or heredoc via stdin) — run multi-step async Playwright-style scripts (`taskSpace()`, `page.evaluate()`, `page.waitForFunction(fn, undefined, { timeout })` — note 3-arg signature with optional arg in position 2!).",
+    "- `hrp plugin browser eval '<js-expression>'` — evaluate a JS expression directly in the active page and print full JSON output.",
+    "- `hrp plugin browser cdp <Method> '<jsonParams>'` — invoke raw Chrome DevTools Protocol methods (e.g. `DOM.getDocument`, `CSS.getMatchedStylesForNode`, `Accessibility.getFullAXTree`).",
+    "- `hrp plugin browser fetch <url> [--method POST] [--headers '{...}'] [--body ...] [--save-as </abs/path>] [--max-bytes <n>]` — fetch using page session/cookies; pass `--save-as` to save large/binary payloads untruncated.",
     "- `hrp plugin browser net list [--filter <url>] [--type XHR,Fetch]` — inspect captured API requests.",
-    "- `hrp plugin browser net body <requestId>` / `net wait <pattern> [--status 200]` — read exact API payloads instead of guessing DOM state.",
+    "- `hrp plugin browser net body <requestId> [--save-as </abs/path>] [--max-bytes <n>]` / `net wait <pattern> [--status 200]` — read or save exact API payloads without truncation.",
+    "- `hrp plugin browser screenshot [/abs/path.png] [--full-page]` — capture viewport or full-page PNG (auto-writes to a temp PNG and prints its path when omitted).",
     "- Full extended recipes on demand: `hrp plugin browser skill`.",
     "",
     "## Human-in-the-Loop Safety",
     "- Always `snapshot` before clicking unfamiliar UI; re-snapshot after navigation or DOM mutations.",
     "- Login, 2FA, CAPTCHA, or human approval: run `hrp plugin browser handoff --reason \"<why>\"` and STOP for the user.",
     "- Never guess credentials, read cookie values, or attempt to bypass CAPTCHAs/anti-bot checks.",
+    "",
+  ].join("\n");
+}
+
+function renderComputerUsePluginReferenceMd(plugin: IndexedPluginSkillMeta): string {
+  const statusLine = plugin.enabled
+    ? "- Live status: **enabled** (`plugins.computerUse = true`)."
+    : "- Live status: **disabled**. Enable once with `hrp config set plugins.computerUse true` (also syncs installed skills).";
+
+  return [
+    "# Computer Use Plugin (`reference/plugin-computer-use.md`)",
+    "",
+    `> Powered by **[${OPENCU_UPSTREAM.name}](${OPENCU_UPSTREAM.repoUrl})** (v${OPENCU_UPSTREAM.version}, **${OPENCU_UPSTREAM.license} License**, ${OPENCU_UPSTREAM.author})`,
+    "",
+    "Unified prefix: `hrp plugin computer-use <verb>` (core alias: `hrp cu`).",
+    statusLine,
+    "",
+    "## Routing Boundary (Mandatory)",
+    "- **Web pages, web apps, DOM, CSS, cookies, or HTTP APIs**: ALWAYS use **`ai-browser`** (`hrp plugin browser`), NOT `computer-use`.",
+    "- **Native OS desktop applications** (macOS arm64 background/virtual desktop, Windows x64 / Agent Desktop, Linux x64 X11) or **Android 14+ (API 34+) devices over ADB**: use **`computer-use`** (`hrp cu`).",
+    "",
+    "## Standard Operating Loop",
+    "1. `hrp cu doctor --ai` / `hrp cu devices --ai` — verify OS support, permissions, OpenCU install, or attached Android serial.",
+    "2. Optional isolated workspace: `hrp cu desktop start [--target host|android:<serial>]`.",
+    "3. `hrp cu state <app> [--screenshot] [--scope <N>] [--wait <text>]` — read fresh element indexes (or fresh screenshot for coordinates).",
+    "4. Act: `click`, `drag`, `type`, `paste`, `key`, `scroll`, `set-value`, `select-text`, `secondary`, `activate`, `batch`, or generic `call <tool> --args '<json>'`.",
+    "5. Cleanup: `hrp cu desktop stop` / `hrp cu close` when the task finishes.",
+    "",
+    "## MCP Proxy for Coding Agents",
+    "- `hrp cu mcp [--target host|android:<serial>] [--device <serial>]` exposes a persistent stdio MCP server backed by hostd's stateful session pool, live floating PiP viewer, smooth virtual cursor, and human takeover/emergency stop.",
+    "",
+    "## Hard Human Safety Rules",
+    "- NEVER retry or auto-reconnect after `STOPPED_BY_PERSON` or `USER_STOPPED`; wait for explicit human authorization.",
+    "- Stop immediately on `USER_TAKEN_OVER` or `PERSON_ACTIVE`.",
+    "- After human hand-back (`OBSERVATION_REQUIRED`), ALWAYS run fresh `hrp cu state <app>` before any click or input.",
+    "- For login, 2FA, payment, or consent dialogs: run `hrp cu handoff --reason \"<why>\"` and STOP.",
     "",
   ].join("\n");
 }
@@ -247,6 +337,8 @@ export function renderHrpSkillBundle(opts?: {
   for (const p of plugins) {
     if (p.id === "ai-browser") {
       references[p.referenceFile] = renderBrowserPluginReferenceMd(p);
+    } else if (p.id === "computer-use") {
+      references[p.referenceFile] = renderComputerUsePluginReferenceMd(p);
     } else {
       references[p.referenceFile] = [
         `# ${p.id} (\`${p.referenceFile}\`)`,

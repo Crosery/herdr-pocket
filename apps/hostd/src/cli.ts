@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createServer } from "node:net";
-import { existsSync, realpathSync, rmSync } from "node:fs";
-import { hostname, platform } from "node:os";
+import { existsSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { hostname, platform, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -47,6 +47,13 @@ import {
   shutdownBrowserPluginCdp,
   usedStandaloneBrowserEngine,
 } from "./browserPlugin.ts";
+import {
+  COMPUTER_USE_VERBS,
+  computerUseCli,
+  renderComputerUsePluginHome,
+} from "./computerUseCli.ts";
+import { getComputerUseStatus, isComputerUseEnabled } from "./computerUsePlugin.ts";
+import { OPENCU_UPSTREAM } from "./computerUseRuntime.ts";
 import {
   EXIT_AUTH,
   EXIT_CODES_SUMMARY,
@@ -123,6 +130,14 @@ const COMMAND_CATALOG: readonly CommandMeta[] = [
     summary: "AI 浏览器插件（别名 hrp browser）",
     extra: "skill doctor status open snapshot click net run handoff finish",
   },
+  {
+    id: "plugin.computer-use",
+    group: "plugin",
+    usage: "hrp plugin computer-use <cmd>",
+    kind: "write",
+    summary: "跨端桌面与 Android 操控插件（OpenCU · 别名 hrp cu）",
+    extra: "doctor install devices desktop state click type paste key batch mcp",
+  },
 ];
 
 interface RegisteredPluginSpec {
@@ -133,6 +148,7 @@ interface RegisteredPluginSpec {
   configKey: string;
   summary: string;
   verbs: string[];
+  upstream?: typeof OPENCU_UPSTREAM;
 }
 
 const REGISTERED_PLUGINS: readonly RegisteredPluginSpec[] = [
@@ -164,6 +180,16 @@ const REGISTERED_PLUGINS: readonly RegisteredPluginSpec[] = [
       "handoff",
       "finish",
     ],
+  },
+  {
+    id: "computer-use",
+    cliName: "computer-use",
+    prefix: "hrp plugin computer-use",
+    aliases: ["hrp cu", "herdr-pocket cu"],
+    configKey: "plugins.computerUse",
+    summary: "基于 Daily-AC/opencu (MIT) 的跨平台桌面与 Android 应用操控插件，支持后台控制、虚拟桌面与 MCP 代理",
+    verbs: [...COMPUTER_USE_VERBS],
+    upstream: OPENCU_UPSTREAM,
   },
 ];
 
@@ -206,6 +232,17 @@ async function inspectRegisteredPlugins(): Promise<PluginStatusItem[]> {
         resident: Boolean(st.resident),
         spacesCount: st.spaces.length,
         ...(st.chromePath ? { chromePath: st.chromePath } : {}),
+      });
+    } else if (spec.id === "computer-use") {
+      const enabled = isComputerUseEnabled();
+      const st = await getComputerUseStatus().catch(() => null);
+      out.push({
+        ...spec,
+        enabled,
+        ready: Boolean(enabled && st?.installed),
+        backend: st?.installed ? `opencu/${st.source ?? "managed"}` : "none",
+        resident: Boolean(st?.installed),
+        spacesCount: st?.sessions.length ?? 0,
       });
     }
   }
@@ -282,6 +319,12 @@ async function main(): Promise<void> {
         leadingFlags,
         viaPluginNamespace: false,
       });
+    case "cu":
+      return computerUseCli(rest, {
+        prefix: "hrp cu",
+        leadingFlags,
+        viaPluginNamespace: false,
+      });
     case "capabilities":
       return capabilitiesCommand(rest, leadingFlags);
     case "skill":
@@ -315,6 +358,7 @@ async function homeOverview(leadingFlags: OutputModeFlags): Promise<void> {
   const daemon = await control({ op: "state" }, 1200).catch(() => null);
   const clientCfg = readClientConfig();
   const aiBrowserOn = Boolean(clientCfg.config.plugins?.aiBrowser);
+  const computerUseOn = Boolean(clientCfg.config.plugins?.computerUse);
   const skillSt = getHrpSkillStatus();
 
   const devicesList: Device[] = Array.isArray(daemon?.devices) ? (daemon.devices as Device[]) : [];
@@ -343,6 +387,12 @@ async function homeOverview(leadingFlags: OutputModeFlags): Promise<void> {
         id: "ai-browser",
         prefix: "hrp plugin browser",
         enabled: aiBrowserOn,
+      },
+      {
+        id: "computer-use",
+        prefix: "hrp plugin computer-use",
+        enabled: computerUseOn,
+        upstream: OPENCU_UPSTREAM,
       },
     ],
     skill: {
@@ -375,7 +425,7 @@ async function homeOverview(leadingFlags: OutputModeFlags): Promise<void> {
     const lines = [
       `hrp v${HOSTD_VERSION} · home · ${conn}`,
       `device=${cfg ? `${cfg.name}(${cfg.deviceId})` : "-"} relay=${shortServerHost(cfg?.server)} daemon=${daemon ? (daemon.connected ? "connected" : "reconnecting") : "stopped"}`,
-      `counts devices=${onlineDevices}/${devicesList.length} agents=${activeAgents} plugins=ai-browser:${aiBrowserOn ? "on" : "off"} skill=${skillSt.installedCount}/${skillSt.targets.length}`,
+      `counts devices=${onlineDevices}/${devicesList.length} agents=${activeAgents} plugins=ai-browser:${aiBrowserOn ? "on" : "off"},computer-use:${computerUseOn ? "on" : "off"} skill=${skillSt.installedCount}/${skillSt.targets.length}`,
       "",
       formatMarkdownTable(
         ["command", "purpose"],
@@ -409,9 +459,13 @@ async function homeOverview(leadingFlags: OutputModeFlags): Promise<void> {
         ? `${st.dot("warn")} 运行中 · 重连中`
         : `${st.dot("off")} 未运行 ${st.dim("(运行 hrp run 或 hrp up)")}`;
 
-  const pluginLabel = aiBrowserOn
+  const aiBrowserLabel = aiBrowserOn
     ? `${st.dot("ok")} ai-browser ${st.cyan("hrp plugin browser")} ${st.dim("已启用")}`
-    : `${st.dot("off")} ai-browser ${st.cyan("hrp plugin browser")} ${st.dim("未启用 · hrp config set plugins.aiBrowser true")}`;
+    : `${st.dot("off")} ai-browser ${st.cyan("hrp plugin browser")} ${st.dim("未启用")}`;
+  const cuLabel = computerUseOn
+    ? `${st.dot("ok")} computer-use ${st.cyan("hrp cu")} ${st.dim("已启用")}`
+    : `${st.dot("off")} computer-use ${st.cyan("hrp cu")} ${st.dim("未启用")}`;
+  const pluginLabel = `${aiBrowserLabel}   ${cuLabel}`;
 
   const skillLabel =
     skillSt.installedCount > 0
@@ -449,6 +503,14 @@ async function helpCommand(argv: string[], leadingFlags: OutputModeFlags): Promi
     await renderBrowserPluginHome(
       ctx,
       { prefix: "hrp plugin browser", leadingFlags: flags, viaPluginNamespace: true },
+      { isHelp: true, subcommand: rest[1] },
+    );
+    return;
+  }
+  if (topic === "computer-use" || topic === "cu") {
+    await renderComputerUsePluginHome(
+      ctx,
+      { prefix: "hrp plugin computer-use", leadingFlags: flags, viaPluginNamespace: true },
       { isHelp: true, subcommand: rest[1] },
     );
     return;
@@ -701,12 +763,13 @@ async function statusCommand(argv: string[], leadingFlags: OutputModeFlags): Pro
   const ctx = resolveOutputContext(flags);
   const cfg = loadConfig();
   const aiBrowserOn = isAiBrowserEnabled();
+  const computerUseOn = isComputerUseEnabled();
 
   if (!cfg) {
     if (ctx.mode === "json") {
       printJsonEnvelope(
         "status",
-        { configured: false, plugins: { aiBrowser: aiBrowserOn } },
+        { configured: false, plugins: { aiBrowser: aiBrowserOn, computerUse: computerUseOn } },
         { next: ["hrp up --server <url>"] },
       );
       return;
@@ -748,7 +811,7 @@ async function statusCommand(argv: string[], leadingFlags: OutputModeFlags): Pro
           ? { running: true, connected: Boolean(daemon.connected), sources: daemon.sources ?? [], localAgents: daemon.local ?? 0 }
           : { running: false, connected: false, sources: [], localAgents: 0 },
         upstream: upstreamText,
-        plugins: { aiBrowser: aiBrowserOn },
+        plugins: { aiBrowser: aiBrowserOn, computerUse: computerUseOn },
       },
       { next: ["hrp devices", "hrp spaces", "hrp agents", "hrp plugin list"] },
     );
@@ -767,7 +830,7 @@ async function statusCommand(argv: string[], leadingFlags: OutputModeFlags): Pro
     console.log(`daemon   ${daemon ? (daemon.connected ? "running, connected" : "running, reconnecting") : "not running"}`);
     if (daemon) console.log(`sources  ${daemon.sources.join(", ") || "none"} · ${daemon.local} local agents`);
     console.log(`upstream ${upstreamText}`);
-    console.log(`plugins  ai-browser=${aiBrowserOn ? "on" : "off"}`);
+    console.log(`plugins  ai-browser=${aiBrowserOn ? "on" : "off"} computer-use=${computerUseOn ? "on" : "off"}`);
     return;
   }
 
@@ -780,9 +843,10 @@ async function statusCommand(argv: string[], leadingFlags: OutputModeFlags): Pro
       ? `${st.dot("ok")} ${st.green("运行中 · 已连接")}`
       : `${st.dot("warn")} ${st.amber("运行中 · 重连中")}`
     : `${st.dot("off")} ${st.dim("未运行")}`;
-  const pluginLine = aiBrowserOn
-    ? `${st.dot("ok")} ai-browser ${st.dim("(hrp plugin browser)")}`
-    : `${st.dot("off")} ai-browser ${st.dim("未启用")}`;
+  const pluginLine = [
+    aiBrowserOn ? `${st.dot("ok")} ai-browser ${st.dim("(hrp plugin browser)")}` : `${st.dot("off")} ai-browser ${st.dim("未启用")}`,
+    computerUseOn ? `${st.dot("ok")} computer-use ${st.dim("(hrp cu)")}` : `${st.dot("off")} computer-use ${st.dim("未启用")}`,
+  ].join("   ");
 
   const lines = [
     st.section("状态", "cyan", `v${HOSTD_VERSION}`),
@@ -1747,6 +1811,7 @@ async function capabilitiesCommand(argv: string[], leadingFlags: OutputModeFlags
       ready: p.ready,
       summary: p.summary,
       verbs: p.verbs,
+      ...(p.upstream ? { upstream: p.upstream } : {}),
     })),
     skill: {
       name: skillSt.name,
@@ -1891,6 +1956,14 @@ async function pluginCli(argv: string[], leadingFlags: OutputModeFlags): Promise
   if (sub === "browser" || sub === "ai-browser") {
     return browserCli(rest, {
       prefix: "hrp plugin browser",
+      leadingFlags: mergedLead,
+      viaPluginNamespace: true,
+    });
+  }
+
+  if (sub === "computer-use" || sub === "cu") {
+    return computerUseCli(rest, {
+      prefix: "hrp plugin computer-use",
       leadingFlags: mergedLead,
       viaPluginNamespace: true,
     });
@@ -2663,6 +2736,7 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
         html: { type: "string" },
         since: { type: "string" },
         "save-as": { type: "string" },
+        "max-bytes": { type: "string" },
         space: { type: "string" },
         page: { type: "string" },
         label: { type: "string" },
@@ -3012,6 +3086,8 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
         page: values.page,
         action: netAction,
         ...(netAction === "body" ? { requestId: positionals[2] } : {}),
+        ...(netAction === "body" && values["save-as"] ? { saveAs: values["save-as"] } : {}),
+        ...(netAction === "body" && values["max-bytes"] ? { maxBytes: num(values["max-bytes"], "--max-bytes") } : {}),
         ...(values.filter ? { filter: values.filter } : positionals[2] && netAction === "list" ? { filter: positionals[2] } : {}),
         ...(values.type ? { resourceTypes: values.type.split(",").map((s) => s.trim()).filter(Boolean) } : {}),
         ...(values.limit ? { limit: Number(values.limit) } : {}),
@@ -3249,11 +3325,16 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
       if (values.method) params.method = values.method;
       if (values.body) params.body = values.body;
       if (values.headers) params.headers = JSON.parse(values.headers) as Record<string, string>;
+      if (values["save-as"]) params.saveAs = values["save-as"];
+      if (values["max-bytes"]) params.maxBytes = num(values["max-bytes"], "--max-bytes");
     } else if (op === "cdp") {
       params.cdpMethod = positionals[1];
       if (positionals[2]) params.cdpParams = JSON.parse(positionals[2]) as Record<string, unknown>;
     } else if (op === "screenshot") {
-      if (positionals[1]) params.path = positionals[1];
+      params.path =
+        positionals[1] ||
+        values["save-as"] ||
+        join(tmpdir(), `herdr-pocket-screenshot-${Date.now()}-${process.pid}.png`);
       if (values["full-page"]) params.fullPage = true;
     } else if (op === "tabs") {
       const ta = positionals[1] || "list";
@@ -3317,6 +3398,12 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
       console.log(`saved screenshot: ${res.screenshotPath}`);
       return;
     }
+    if (op === "screenshot" && res.screenshotBase64) {
+      const tmpShot = join(tmpdir(), `herdr-pocket-screenshot-${Date.now()}-${process.pid}.png`);
+      writeFileSync(tmpShot, Buffer.from(res.screenshotBase64, "base64"));
+      console.log(`saved screenshot: ${tmpShot}`);
+      return;
+    }
     console.log(
       `${res.ok ? "ok" : "paused"} space=${res.spaceId} page=${res.page} ownership=${res.ownership}${res.url ? ` url=${res.url}` : ""}${res.note ? ` · ${res.note}` : ""}`,
     );
@@ -3352,11 +3439,11 @@ const BROWSER_SUBCOMMAND_HELP: Record<string, string> = {
   events: "browser events [--kind console,pageerror,dialog,popup] [--since <seq>] [--limit <n>]",
   wait: "browser wait --kind url|selector|response|function|load|human|timeout <value> [--timeout <ms>]",
   verify: "browser verify [--url ..] [--title ..] [--selector ..] [--text ..]",
-  net: "browser net list [--filter <url>] [--type XHR,Fetch] | net body <requestId> | net wait <pattern> [--status 200] | net clear",
+  net: "browser net list [--filter <url>] [--type XHR,Fetch] | net body <requestId> [--save-as <path>] [--max-bytes <n>] | net wait <pattern> [--status 200] | net clear",
   eval: "browser eval <js-expression>",
-  fetch: "browser fetch <url> [--method POST] [--headers '{\"k\":\"v\"}'] [--body ...]",
+  fetch: "browser fetch <url> [--method POST] [--headers '{\"k\":\"v\"}'] [--body ...] [--save-as <path>] [--max-bytes <n>]",
   cdp: "browser cdp <Method> [jsonParams]",
-  screenshot: "browser screenshot [/abs/path.png] [--full-page]",
+  screenshot: "browser screenshot [/abs/path.png] [--full-page]   (writes to a temp PNG and prints its path if omitted)",
   tabs: "browser tabs list | open <url> | switch <page> | close <page> | adopt <page|targetId> [--as <label>] | release <page>",
   cookies: "browser cookies status   Cookie counts per domain for the page (never values).",
   handoff: "browser handoff [--reason <text>]   Give control to the user (login, 2FA, CAPTCHA).",

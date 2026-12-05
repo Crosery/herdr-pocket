@@ -6,6 +6,7 @@ import { basename, dirname, resolve } from "node:path";
 import type {
   Agent,
   HostPortalCapabilities,
+  PortalComputerUseState,
   PortalEgoSpaceState,
   PortalFileTicket,
   PortalFramePayload,
@@ -17,6 +18,7 @@ import type {
 } from "@herdr-pocket/protocol";
 import { stateDir } from "@herdr-pocket/update";
 import type { AiBrowserEngine } from "../aiBrowserEngine.ts";
+import type { ComputerUseEngine } from "../computerUseEngine.ts";
 import { CdpBrowserPool, type CdpSession } from "./cdpBrowser.ts";
 import {
   defaultQueryEgoTaskSpaces,
@@ -231,6 +233,8 @@ export class PortalManager {
   private aiBrowserEngine: AiBrowserEngine | null = null;
   private aiBrowserSessionByPortal = new Map<string, CdpSession | null>();
   private aiBrowserNetEmitAt = new Map<string, number>();
+  private computerUseEngine: ComputerUseEngine | null = null;
+  private cuLastFrames = new Map<string, PortalFramePayload>();
 
   constructor(deps: PortalManagerDeps) {
     this.deps = deps;
@@ -402,6 +406,127 @@ export class PortalManager {
         const portalId = `ptl-aib-${spaceId}`;
         this.aiBrowserSessionByPortal.delete(portalId);
         this.aiBrowserNetEmitAt.delete(portalId);
+        if (this.items.has(portalId)) {
+          this.closePortal(portalId);
+        }
+      },
+    });
+  }
+
+  bindComputerUseEngine(engine: ComputerUseEngine): void {
+    this.computerUseEngine = engine;
+    engine.setHooks({
+      onSessionChanged: (snap) => {
+        const portalId = snap.portalId;
+        const nextAgentKey = this.canonicalizeAgentKey(snap.agentKey);
+        const modeLabel =
+          snap.platform === "android"
+            ? snap.mode === "agent-desktop"
+              ? "Android 虚拟屏"
+              : "Android 设备"
+            : snap.platform === "macos"
+              ? snap.mode === "agent-desktop"
+                ? "macOS 虚拟桌面"
+                : "macOS 后台"
+              : snap.platform === "windows"
+                ? snap.mode === "agent-desktop"
+                  ? "Windows 虚拟桌面"
+                  : "Windows 桌面"
+                : "Linux X11";
+        const phaseLabel =
+          snap.ownership === "stoppedByPerson"
+            ? "已人工急停"
+            : snap.ownership === "agentHandoff"
+              ? "等你接管"
+              : snap.ownership === "user"
+                ? "已接管"
+                : "AI 操作中";
+        const nextTitle = snap.targetApp
+          ? `${snap.targetApp} · ${modeLabel}`
+          : snap.androidSerial
+            ? `Android ${snap.androidSerial} · ${modeLabel}`
+            : `桌面操控 · ${modeLabel}`;
+        const nextSubtitle = [snap.statusText || phaseLabel, snap.handoffReason].filter(Boolean).join(" · ");
+
+        const nextWindowId =
+          snap.platform === "android"
+            ? `android:${snap.androidSerial || snap.sessionId}`
+            : snap.platform === "macos" && snap.mode === "agent-desktop" && snap.displayId
+              ? `display:${snap.displayId.replace(/^display:/, "")}`
+              : snap.windowId || "screen:0";
+
+        const cuState: PortalComputerUseState = {
+          sessionId: snap.sessionId,
+          platform: snap.platform,
+          mode: snap.mode,
+          ownership: snap.ownership,
+          ...(snap.targetApp ? { targetApp: snap.targetApp } : {}),
+          ...(snap.windowId ? { windowId: snap.windowId } : {}),
+          ...(snap.displayId ? { displayId: snap.displayId } : {}),
+          ...(snap.androidSerial ? { androidSerial: snap.androidSerial } : {}),
+          ...(snap.statusText ? { statusText: snap.statusText } : {}),
+          ...(snap.handoffReason ? { handoffReason: snap.handoffReason } : {}),
+          ...(snap.stopCode ? { stopCode: snap.stopCode } : {}),
+          ...(snap.consentPending ? { consentPending: snap.consentPending } : {}),
+          ...(snap.cursor ? { cursor: snap.cursor } : {}),
+          upstreamVersion: snap.upstreamVersion,
+          upstreamRepoUrl: snap.upstreamRepoUrl,
+        };
+
+        const existing = this.items.get(portalId);
+        if (!existing) {
+          const item: PortalItem = {
+            id: portalId,
+            hostId: this.deps.hostId(),
+            ...(nextAgentKey ? { agentKey: nextAgentKey } : {}),
+            kind: "window",
+            title: nextTitle,
+            subtitle: nextSubtitle,
+            windowId: nextWindowId,
+            canInteract: true,
+            createdAt: snap.createdAt,
+            updatedAt: Date.now(),
+            computerUse: cuState,
+          };
+          this.items.set(portalId, item);
+          this.pruneItems();
+          this.emitEvent("opened", item);
+          return;
+        }
+
+        existing.title = nextTitle;
+        existing.subtitle = nextSubtitle;
+        existing.windowId = nextWindowId;
+        if (nextAgentKey) existing.agentKey = nextAgentKey;
+        existing.computerUse = cuState;
+        existing.updatedAt = Date.now();
+        this.emitEvent("updated", existing);
+      },
+      onSessionFrame: (sessionId, rawFrame) => {
+        const portalId = `ptl-cu-${sessionId}`;
+        const item = this.items.get(portalId);
+        if (!item) return;
+        const frame: PortalFramePayload = {
+          portalId,
+          seq: ++this.windowSeq,
+          mime: rawFrame.mime,
+          data: rawFrame.data,
+          ...(rawFrame.rawBytes ? { rawBytes: rawFrame.rawBytes, byteLength: rawFrame.rawBytes.byteLength } : {}),
+          width: rawFrame.width,
+          height: rawFrame.height,
+          title: item.title,
+          at: rawFrame.at,
+        };
+        this.cuLastFrames.set(portalId, frame);
+        item.width = frame.width;
+        item.height = frame.height;
+        item.updatedAt = frame.at;
+        this.syncItemStreamError(item, undefined);
+        this.emitPortalFrame(item, frame);
+      },
+      onSessionClosed: (sessionId) => {
+        const portalId = `ptl-cu-${sessionId}`;
+        this.cuLastFrames.delete(portalId);
         if (this.items.has(portalId)) {
           this.closePortal(portalId);
         }
@@ -649,6 +774,7 @@ export class PortalManager {
       this.items.delete(oldest);
       this.aiBrowserSessionByPortal.delete(oldest);
       this.aiBrowserNetEmitAt.delete(oldest);
+      this.cuLastFrames.delete(oldest);
       this.autoWindowMeta.delete(oldest);
       this.inputMoveInFlight.delete(oldest);
       this.inputMoveQueued.delete(oldest);
@@ -933,6 +1059,7 @@ export class PortalManager {
     this.inputMoveQueued.delete(portalId);
     this.aiBrowserSessionByPortal.delete(portalId);
     this.aiBrowserNetEmitAt.delete(portalId);
+    this.cuLastFrames.delete(portalId);
     const existing = this.items.get(portalId);
     this.browser.close(portalId);
     if (!existing) return;
@@ -996,8 +1123,40 @@ export class PortalManager {
       if (item.egoSpace && !item.windowId) {
         return { frame: null, item };
       }
+      if (item.computerUse?.platform === "android") {
+        const androidCap = await this.computerUseEngine?.captureAndroidFrame(item.computerUse.sessionId).catch(() => null);
+        if (androidCap) {
+          const frame: PortalFramePayload = {
+            portalId,
+            seq: ++this.windowSeq,
+            mime: androidCap.mime,
+            data: opts?.skipBase64 ? "" : androidCap.data,
+            ...(androidCap.rawBytes ? { rawBytes: androidCap.rawBytes, byteLength: androidCap.rawBytes.byteLength } : {}),
+            width: androidCap.width,
+            height: androidCap.height,
+            title: item.title,
+            at: androidCap.at,
+          };
+          this.cuLastFrames.set(portalId, frame);
+          item.width = frame.width;
+          item.height = frame.height;
+          item.updatedAt = frame.at;
+          this.syncItemStreamError(item, undefined);
+          return { frame, item };
+        }
+        const cached = this.cuLastFrames.get(portalId) ?? null;
+        if (cached) return { frame: cached, item };
+        return { frame: null, item };
+      }
       const cap = await this.capture.captureWindow(item.windowId || "screen:0", opts);
       if (!cap) {
+        if (item.computerUse) {
+          const cached = this.cuLastFrames.get(portalId);
+          if (cached) {
+            this.syncItemStreamError(item, undefined);
+            return { frame: cached, item };
+          }
+        }
         const permNote = await this.capture.checkPermissionNote().catch(() => null);
         this.syncItemStreamError(item, permNote ?? "当前无法捕获该系统窗口画面（窗口可能已最小化、关闭，或系统未授予抓屏权限）");
         return { frame: null, item };
@@ -1297,7 +1456,23 @@ export class PortalManager {
       if (item.egoSpace && !item.windowId) {
         throw new Error("当前 EG 浏览器空间暂未关联可操控的独立窗口");
       }
-      const targetWin = item.windowId || "screen:0";
+      let targetWin = item.windowId || "screen:0";
+      if (item.computerUse) {
+        if (item.computerUse.ownership !== "user") {
+          throw new Error("当前桌面操控会话未处于人工接管状态，请先点击「接管」后再操作画面");
+        }
+        if (this.computerUseEngine) {
+          const routed = await this.computerUseEngine.dispatchPortalInput(item.computerUse.sessionId, input);
+          if (routed.handled) {
+            item.updatedAt = Date.now();
+            this.scheduleInputPoke(portalId);
+            return { title: item.title };
+          }
+          if (routed.targetWindowId) {
+            targetWin = routed.targetWindowId;
+          }
+        }
+      }
       if (input.type === "pointer" && (input.action === "move" || input.action === "drag")) {
         if (this.inputMoveInFlight.has(portalId)) {
           this.inputMoveQueued.set(portalId, input);
