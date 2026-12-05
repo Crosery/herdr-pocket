@@ -19,6 +19,7 @@ import {
   computePortalFrameRect,
   shouldShowPortalOverlayCursor,
   stagePointToGuestPoint,
+  type ContainedFrameRect,
 } from "../lib/portalStageCoords";
 import { PocketButton } from "./PocketUI";
 
@@ -47,6 +48,8 @@ export function PortalRemoteStage({
   onMetricsChange,
   onViewportChange,
   onStagePointerHover,
+  renderStageOverlay,
+  targetFps,
   placeholder,
 }: {
   item: PortalItem;
@@ -69,6 +72,10 @@ export function PortalRemoteStage({
   onMetricsChange?: (metrics: StageStreamMetrics) => void;
   onViewportChange?: (vp: { width: number; height: number; dpr: number }) => void;
   onStagePointerHover?: (pt: { guestX: number; guestY: number; inside: boolean } | null) => void;
+  /** Optional stage-coordinate overlay (e.g. `<AiBrowserCursorOverlay />`) strictly pixel-locked to `stageFrameRect`. */
+  renderStageOverlay?: (rect: ContainedFrameRect) => React.ReactNode;
+  /** Optional target stream FPS (e.g. 15 for PiP) so frame cadence telemetry does not flag intentional low-FPS streams. */
+  targetFps?: number;
   placeholder: React.ReactNode;
 }) {
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -115,6 +122,8 @@ export function PortalRemoteStage({
   const lastPasteAtRef = useRef(0);
   const onViewportChangeRef = useRef(onViewportChange);
   onViewportChangeRef.current = onViewportChange;
+  const targetFpsRef = useRef(targetFps);
+  targetFpsRef.current = targetFps;
 
   // Trackpad touch/pointer state
   const pointersRef = useRef<Map<number, { x: number; y: number; downX: number; downY: number; downAt: number }>>(new Map());
@@ -294,6 +303,9 @@ export function PortalRemoteStage({
           displayHz,
           droppedFrames,
           sampleCount: samples.length,
+          ...(typeof targetFpsRef.current === "number" && targetFpsRef.current > 0
+            ? { targetFps: targetFpsRef.current }
+            : {}),
         });
         frameDeltasRef.current = [];
         lastCadenceReportAtRef.current = nowMs;
@@ -1017,6 +1029,8 @@ export function PortalRemoteStage({
       ) : (
         placeholder
       )}
+
+      {renderStageOverlay ? renderStageOverlay(stageFrameRect) : null}
 
       {showOverlayCursor ? (
         <div

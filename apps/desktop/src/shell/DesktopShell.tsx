@@ -62,7 +62,8 @@ import { openInteractiveTutorialReplay } from "../components/TutorialSandboxStag
 import { useClientConfig, clientConfigStore } from "../lib/config";
 import { overlayStore, useToast } from "../components/PocketUI";
 import { browserSpacesStore, installBrowserAiBridgeListeners } from "../lib/browserSpaces";
-import { portalStore, subscribeHostPortals } from "../lib/portalClient";
+import { evictBrowserHubSpace, findStaleActiveHubHosts } from "../lib/browserHubEvict";
+import { portalStore, subscribeHostPortals, subscribePortalClosed } from "../lib/portalClient";
 import { isH5Web, isTauri } from "../lib/bridge";
 import { refreshH5Bundle } from "../lib/pwa";
 import { logAction } from "../lib/log";
@@ -307,8 +308,43 @@ export function DesktopShell({
     };
   }, [onlineHostIdsKey]);
 
-  // Whenever a live AI-browser portal appears on an online host whose Hub cache doesn't know about it yet,
-  // re-poll `browser.status` immediately so real background agent spaces sync in ~20ms while zombies are pruned.
+  // Immediately evict destroyed AI browser spaces from `browserHubCacheStore` on the exact tick
+  // `portal_event(action === "closed")` arrives, then trigger a debounced `browser.status` reconcile.
+  useEffect(() => {
+    const pendingPolls = new Map<string, ReturnType<typeof setTimeout>>();
+    const scheduleHostPoll = (hostId: string) => {
+      const existing = pendingPolls.get(hostId);
+      if (existing) clearTimeout(existing);
+      pendingPolls.set(
+        hostId,
+        setTimeout(() => {
+          pendingPolls.delete(hostId);
+          void pollBrowserHubHosts([hostId]);
+        }, 250),
+      );
+    };
+    const unsub = subscribePortalClosed((closedItem) => {
+      const spaceId =
+        typeof closedItem.aiBrowserSpaceId === "string" ? closedItem.aiBrowserSpaceId.trim() : "";
+      const hostId = typeof closedItem.hostId === "string" ? closedItem.hostId.trim() : "";
+      if (!spaceId || !hostId) return;
+      evictBrowserHubSpace(browserHubCacheStore, hostId, spaceId, {
+        portalId: closedItem.id,
+        reason: "portal_closed",
+      });
+      scheduleHostPoll(hostId);
+    });
+    return () => {
+      unsub();
+      for (const timer of pendingPolls.values()) clearTimeout(timer);
+      pendingPolls.clear();
+    };
+  }, []);
+
+  // Reconcile Hub cache in both directions:
+  // - New live AI-browser portal absent from Hub cache -> poll immediately (~20ms hydration).
+  // - Disappeared portal or cached `agentWorking`/`agentHandoff` space absent from `portalStore` -> re-poll host cleanly.
+  const prevPortalAiPairsRef = useRef<Set<string>>(new Set());
   const portalAiSyncKey = portalStore.use((s) =>
     Object.values(s.itemsById)
       .filter((it) => Boolean(it.aiBrowserSpaceId))
@@ -317,13 +353,17 @@ export function DesktopShell({
       .join(","),
   );
   useEffect(() => {
-    if (!portalAiSyncKey) return;
     const onlineSet = new Set(onlineHostIdsKey ? onlineHostIdsKey.split(",") : []);
+    const livePairs = new Set(portalAiSyncKey ? portalAiSyncKey.split(",") : []);
+    const prevPairs = prevPortalAiPairsRef.current;
+    prevPortalAiPairsRef.current = livePairs;
     if (!onlineSet.size) return;
+
     const cachedByHost = browserHubCacheStore.get().spacesByHost;
     const deleted = getDeletedHubSpaceKeys();
     const hostsToPoll = new Set<string>();
-    for (const pair of portalAiSyncKey.split(",")) {
+
+    for (const pair of livePairs) {
       const idx = pair.indexOf(":");
       if (idx <= 0) continue;
       const hostId = pair.slice(0, idx);
@@ -334,6 +374,24 @@ export function DesktopShell({
         hostsToPoll.add(hostId);
       }
     }
+
+    for (const pair of prevPairs) {
+      if (livePairs.has(pair)) continue;
+      const idx = pair.indexOf(":");
+      if (idx <= 0) continue;
+      const hostId = pair.slice(0, idx);
+      const spaceId = pair.slice(idx + 1);
+      if (!onlineSet.has(hostId) || deleted.has(pair)) continue;
+      const known = cachedByHost[hostId] ?? [];
+      if (known.some((sp) => sp.id === spaceId)) {
+        hostsToPoll.add(hostId);
+      }
+    }
+
+    for (const hostId of findStaleActiveHubHosts(cachedByHost, livePairs, onlineSet, deleted)) {
+      hostsToPoll.add(hostId);
+    }
+
     if (hostsToPoll.size > 0) {
       void pollBrowserHubHosts([...hostsToPoll]);
     }

@@ -2138,7 +2138,63 @@ html[data-app-focused="false"] *::after {
 :root[data-idle] .call-mini-wave span,
 :root[data-calm] .call-mini-wave span,
 :root[data-blurred] .call-mini-wave span,
-:root[data-user-idle] .call-mini-wave span {
+:root[data-user-idle] .call-mini-wave span,
+:root[data-idle] .aib-pip-status-dot,
+:root[data-calm] .aib-pip-status-dot,
+:root[data-blurred] .aib-pip-status-dot,
+:root[data-user-idle] .aib-pip-status-dot,
+:root[data-idle] .btab-strip-ai-dot,
+:root[data-calm] .btab-strip-ai-dot,
+:root[data-blurred] .btab-strip-ai-dot,
+:root[data-user-idle] .btab-strip-ai-dot,
+:root[data-idle] .bhub-nav-pulse,
+:root[data-calm] .bhub-nav-pulse,
+:root[data-blurred] .bhub-nav-pulse,
+:root[data-user-idle] .bhub-nav-pulse,
+:root[data-idle] .aib-url-status-dot,
+:root[data-calm] .aib-url-status-dot,
+:root[data-blurred] .aib-url-status-dot,
+:root[data-user-idle] .aib-url-status-dot,
+:root[data-idle] .aib-pip.is-working::before,
+:root[data-calm] .aib-pip.is-working::before,
+:root[data-blurred] .aib-pip.is-working::before,
+:root[data-user-idle] .aib-pip.is-working::before,
+:root[data-idle] .aib-pip.is-handoff,
+:root[data-calm] .aib-pip.is-handoff,
+:root[data-blurred] .aib-pip.is-handoff,
+:root[data-user-idle] .aib-pip.is-handoff,
+:root[data-idle] .aib-stage-aura::before,
+:root[data-calm] .aib-stage-aura::before,
+:root[data-blurred] .aib-stage-aura::before,
+:root[data-user-idle] .aib-stage-aura::before,
+:root[data-idle] .aib-stage-wrap.is-handoff::after,
+:root[data-calm] .aib-stage-wrap.is-handoff::after,
+:root[data-blurred] .aib-stage-wrap.is-handoff::after,
+:root[data-user-idle] .aib-stage-wrap.is-handoff::after,
+:root[data-idle] .bhub-card.is-working .ego-hub-card-ring::before,
+:root[data-calm] .bhub-card.is-working .ego-hub-card-ring::before,
+:root[data-blurred] .bhub-card.is-working .ego-hub-card-ring::before,
+:root[data-user-idle] .bhub-card.is-working .ego-hub-card-ring::before,
+:root[data-idle] .bhub-card.is-handoff .ego-hub-card-ring,
+:root[data-calm] .bhub-card.is-handoff .ego-hub-card-ring,
+:root[data-blurred] .bhub-card.is-handoff .ego-hub-card-ring,
+:root[data-user-idle] .bhub-card.is-handoff .ego-hub-card-ring,
+:root[data-idle] .aib-ghost-ripple,
+:root[data-calm] .aib-ghost-ripple,
+:root[data-blurred] .aib-ghost-ripple,
+:root[data-user-idle] .aib-ghost-ripple,
+:root[data-idle] .aib-ghost-typing span,
+:root[data-calm] .aib-ghost-typing span,
+:root[data-blurred] .aib-ghost-typing span,
+:root[data-user-idle] .aib-ghost-typing span,
+:root[data-idle] .aib-ghost-scroll,
+:root[data-calm] .aib-ghost-scroll,
+:root[data-blurred] .aib-ghost-scroll,
+:root[data-user-idle] .aib-ghost-scroll,
+:root[data-idle] .aib-ghost-drag-line,
+:root[data-calm] .aib-ghost-drag-line,
+:root[data-blurred] .aib-ghost-drag-line,
+:root[data-user-idle] .aib-ghost-drag-line {
   animation: none !important;
 }
 
@@ -2173,6 +2229,23 @@ html[data-app-focused="false"] .update-toast-card,
     animation: none !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+
+  .aib-pip.is-working::before,
+  .aib-pip.is-handoff,
+  .aib-stage-aura::before,
+  .aib-stage-wrap.is-handoff::after,
+  .bhub-card.is-working .ego-hub-card-ring::before,
+  .bhub-card.is-handoff .ego-hub-card-ring,
+  .aib-ghost-ripple,
+  .aib-ghost-typing span,
+  .aib-ghost-scroll,
+  .aib-ghost-drag-line,
+  .aib-pip-status-dot,
+  .btab-strip-ai-dot,
+  .bhub-nav-pulse,
+  .aib-url-status-dot {
+    animation: none !important;
   }
 }
 
@@ -8082,7 +8155,7 @@ html[data-app-focused="false"] .usage-vial-bubble,
 }
 
 .portal-click-ripple.is-right {
-  border-color: #38bdf8;
+  border-color: var(--sky-text);
 }
 
 @keyframes portalRippleOut {

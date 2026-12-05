@@ -1474,6 +1474,8 @@ export type BrowserActOp =
 export interface BrowserCursorOverlay {
   x: number;
   y: number;
+  fromX?: number;
+  fromY?: number;
   viewportW: number;
   viewportH: number;
   box?: { x: number; y: number; width: number; height: number };

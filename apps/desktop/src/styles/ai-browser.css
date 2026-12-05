@@ -495,7 +495,7 @@
 
 /* Page dialogs keep the page's own line breaks and stay readable for long text. */
 .aib-dialog-message {
-  color: var(--text);
+  color: var(--ink);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   max-height: 50vh;
@@ -537,6 +537,7 @@
   background: var(--page);
   overflow: hidden;
   display: flex;
+  isolation: isolate;
 }
 
 .aib-stage-wrap > .portal-stage {
@@ -549,7 +550,90 @@
   background: var(--page);
 }
 
-/* AI Ghost Cursor + Spotlight Overlay */
+/* State-specific stage edge wave / aura (agentWorking / agentHandoff / user) */
+.aib-stage-aura {
+  position: absolute;
+  inset: 0;
+  z-index: 7;
+  pointer-events: none;
+  overflow: hidden;
+  padding: 3px;
+  -webkit-mask: linear-gradient(var(--ink) 0 0) content-box, linear-gradient(var(--ink) 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(var(--ink) 0 0) content-box, linear-gradient(var(--ink) 0 0);
+  mask-composite: exclude;
+}
+
+.aib-stage-aura::before {
+  content: "";
+  position: absolute;
+  inset: -120%;
+  background: conic-gradient(
+    from 0deg,
+    var(--syn-tag),
+    var(--lav),
+    var(--sky-text),
+    var(--mint-text),
+    var(--syn-tag)
+  );
+  opacity: 0.92;
+  will-change: transform;
+  animation: aibStageAuraSpin 4.4s linear infinite;
+}
+
+.aib-stage-wrap.is-working::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
+  box-shadow:
+    inset 0 0 28px color-mix(in srgb, var(--lav) 20%, transparent),
+    inset 0 0 12px color-mix(in srgb, var(--syn-tag) 18%, transparent);
+}
+
+.aib-stage-wrap.is-handoff::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
+  box-shadow:
+    inset 0 0 0 2.5px var(--warn-text),
+    inset 0 0 24px color-mix(in srgb, var(--warn-text) 24%, transparent);
+  animation: aibStageHandoffBreathe 1.8s ease-in-out infinite;
+}
+
+.aib-stage-wrap.is-user::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
+  box-shadow:
+    inset 0 0 0 1.5px color-mix(in srgb, var(--mint-text) 48%, transparent),
+    inset 0 0 12px color-mix(in srgb, var(--mint-soft) 32%, transparent);
+}
+
+@keyframes aibStageAuraSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes aibStageHandoffBreathe {
+  0%, 100% {
+    opacity: 0.68;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+/* Unified Virtual AI Cursor + Motion Trail + Spotlight + Operation Feedback */
 .aib-ghost-layer {
   position: absolute;
   inset: 0;
@@ -558,21 +642,64 @@
   overflow: hidden;
 }
 
+.aib-ghost-trail {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.aib-ghost-drag-line {
+  animation: aibGhostDash 0.8s linear infinite;
+}
+
+@keyframes aibGhostDash {
+  from {
+    stroke-dashoffset: 18;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
 .aib-ghost-box {
   position: absolute;
-  border: 2px solid var(--primary);
-  background: color-mix(in srgb, var(--primary) 12%, transparent);
+  border: 1.5px solid color-mix(in srgb, var(--lav) 68%, var(--syn-tag));
+  background: color-mix(in srgb, var(--lav) 10%, transparent);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--lav) 20%, transparent);
   border-radius: 6px;
-  transition: left 0.18s ease, top 0.18s ease, width 0.18s ease, height 0.18s ease;
+  transition: left 0.16s var(--ease-out), top 0.16s var(--ease-out), width 0.16s var(--ease-out), height 0.16s var(--ease-out);
+}
+
+.aib-ghost-layer.is-surface-hub .aib-ghost-box {
+  border-width: 1.5px;
+  border-radius: 4px;
 }
 
 .aib-ghost-pointer {
   position: absolute;
   transform: translate(-2px, -2px);
-  transition: left 0.2s cubic-bezier(0.22, 1, 0.36, 1), top 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: left 0.18s var(--ease-out), top 0.18s var(--ease-out);
   display: inline-flex;
   align-items: flex-start;
   gap: 4px;
+  will-change: left, top;
+}
+
+.aib-ghost-pointer.is-pill-left {
+  flex-direction: row-reverse;
+}
+
+.aib-ghost-pointer.is-pill-left .aib-ghost-pill {
+  transform: translateX(-100%);
+  margin-left: 0;
+}
+
+.aib-ghost-svg {
+  flex: none;
+  filter: drop-shadow(0 1px 3px color-mix(in srgb, var(--ink) 28%, transparent));
 }
 
 .aib-ghost-pill {
@@ -580,11 +707,143 @@
   border-radius: 999px;
   background: var(--primary);
   color: var(--on-primary);
-  font-size: 11px;
+  border: 1px solid color-mix(in srgb, var(--surface) 24%, transparent);
+  font-size: calc(11px * var(--ts, 1));
   font-weight: 600;
   white-space: nowrap;
   box-shadow: var(--shadow-sm);
   margin-top: 10px;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.aib-ghost-layer.is-surface-pip .aib-ghost-pill {
+  padding: 1px 6px;
+  font-size: calc(10px * var(--ts, 1));
+  margin-top: 8px;
+  max-width: 112px;
+}
+
+/* Click & double-click concentric ripple bursts */
+.aib-ghost-ripple {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: 2px solid var(--syn-tag);
+  background: color-mix(in srgb, var(--syn-tag) 14%, transparent);
+  transform: translate(-50%, -50%) scale(0.4);
+  pointer-events: none;
+  animation: aibGhostRipple 0.56s var(--ease-out) forwards;
+}
+
+.aib-ghost-layer.is-surface-pip .aib-ghost-ripple {
+  width: 18px;
+  height: 18px;
+}
+
+.aib-ghost-layer.is-surface-hub .aib-ghost-ripple {
+  width: 14px;
+  height: 14px;
+  border-width: 1.5px;
+}
+
+.aib-ghost-dbl-wrap {
+  position: absolute;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.aib-ghost-ripple.is-dbl-1 {
+  border-color: var(--syn-tag);
+}
+
+.aib-ghost-ripple.is-dbl-2 {
+  border-color: var(--lav);
+  animation-delay: 110ms;
+}
+
+@keyframes aibGhostRipple {
+  0% {
+    opacity: 0.95;
+    transform: translate(-50%, -50%) scale(0.35);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(1.85);
+  }
+}
+
+/* Fill / type animated typing pulse bars */
+.aib-ghost-typing {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 14px;
+  padding: 2px 5px;
+  margin-top: 10px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--primary) 40%, var(--divider));
+  box-shadow: var(--shadow-sm);
+}
+
+.aib-ghost-typing span {
+  width: 2.5px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--primary);
+  animation: aibGhostTypePulse 0.72s ease-in-out infinite;
+}
+
+.aib-ghost-typing span:nth-child(2) {
+  background: var(--lav);
+  animation-delay: 140ms;
+}
+
+.aib-ghost-typing span:nth-child(3) {
+  background: var(--syn-tag);
+  animation-delay: 280ms;
+}
+
+@keyframes aibGhostTypePulse {
+  0%, 100% {
+    transform: scaleY(0.45);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+/* Scroll vertical chevron pulse */
+.aib-ghost-scroll {
+  position: absolute;
+  transform: translate(10px, -6px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 22px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  border: 1px solid color-mix(in srgb, var(--lav) 45%, var(--divider));
+  box-shadow: var(--shadow-sm);
+  animation: aibGhostScrollBob 0.75s ease-in-out infinite;
+}
+
+@keyframes aibGhostScrollBob {
+  0%, 100% {
+    transform: translate(10px, -8px);
+    opacity: 0.92;
+  }
+  50% {
+    transform: translate(10px, -3px);
+    opacity: 0.62;
+  }
 }
 
 /* Quick start empty state inside stage */
@@ -871,5 +1130,16 @@
 
   .aib-net-row > :nth-child(4) {
     display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aib-stage-aura::before,
+  .aib-stage-wrap.is-handoff::after,
+  .aib-ghost-drag-line,
+  .aib-ghost-ripple,
+  .aib-ghost-typing span,
+  .aib-ghost-scroll {
+    animation: none;
   }
 }

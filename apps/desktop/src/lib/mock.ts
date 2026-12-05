@@ -2901,6 +2901,20 @@ export const mockApi = {
         ptl.aiBrowserOwnership = sp.ownership;
         ptl.aiBrowserStatusText = sp.statusText;
         ptl.aiBrowserPageLabel = sp.activePage;
+        if (op === "takeover" || op === "handoff" || op === "tabs" || op === "open" || op === "navigate") {
+          ptl.aiBrowserCursor = undefined;
+        } else if (op === "resume") {
+          ptl.aiBrowserCursor = {
+            x: 588,
+            y: 192,
+            viewportW: 1280,
+            viewportH: 800,
+            box: { x: 525, y: 168, width: 120, height: 44 },
+            label: "恢复执行中",
+            op: "click",
+            at: Date.now(),
+          };
+        }
         (ptl as PortalItem & { aiBrowserPages?: MockAiBrowserPage[] }).aiBrowserPages = sp.pages.map((p) => ({
           label: p.label,
           title: p.title,
@@ -2974,10 +2988,41 @@ export const mockApi = {
             canGoForward: false,
             at: Date.now(),
           } satisfies PortalStreamEvent);
+          const demoCursorWaypoints = [
+            { x: 360, y: 186, op: "type", label: "输入 国际空间站", box: { x: 240, y: 162, width: 260, height: 44 } },
+            { x: 588, y: 192, op: "click", label: "点击 最新发布", box: { x: 525, y: 168, width: 120, height: 44 } },
+            { x: 760, y: 420, op: "scroll", label: "滚动 检索列表", box: { x: 640, y: 360, width: 240, height: 110 } },
+            { x: 640, y: 310, op: "drag", label: "拖拽 筛选区间", box: { x: 540, y: 274, width: 190, height: 68 } },
+          ] as const;
+          let demoCursorStep = 0;
+          let lastDemoCursorAt = 0;
           timer = setInterval(() => {
             if (meta.fps <= 0) return;
             const liveTarget = demoPortals.find((p) => p.id === portalId);
             if (!liveTarget || (liveTarget.kind !== "browser" && liveTarget.kind !== "window")) return;
+            const nowTs = Date.now();
+            if (
+              liveTarget.aiBrowserOwnership === "agentWorking" &&
+              nowTs - lastDemoCursorAt >= 1200
+            ) {
+              const prevPt = demoCursorWaypoints[demoCursorStep % demoCursorWaypoints.length]!;
+              demoCursorStep += 1;
+              const nextPt = demoCursorWaypoints[demoCursorStep % demoCursorWaypoints.length]!;
+              lastDemoCursorAt = nowTs;
+              liveTarget.aiBrowserCursor = {
+                x: nextPt.x,
+                y: nextPt.y,
+                fromX: prevPt.x,
+                fromY: prevPt.y,
+                viewportW: 1280,
+                viewportH: 800,
+                box: { ...nextPt.box },
+                label: nextPt.label,
+                op: nextPt.op,
+                at: nowTs,
+              };
+              emitMockPortalEvent("updated", liveTarget);
+            }
             const liveRendered = renderDemoFramePngBase64(liveTarget);
             onEvent({
               kind: "portal_frame",

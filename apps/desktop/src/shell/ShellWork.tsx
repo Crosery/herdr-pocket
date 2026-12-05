@@ -11,6 +11,7 @@ import { PortalTabPane } from "../components/PortalTabPane";
 import { AiBrowserFloatingPiP } from "../components/AiBrowserFloatingPiP";
 import { AiBrowserTabPane } from "../components/AiBrowserTabPane";
 import { countBrowserTopbarSummary } from "../lib/browserTabBadges";
+import { logBadgeReconcile } from "../lib/browserDiagTelemetry";
 import {
   browserHubCacheStore,
   countBrowserAgentSpacesFromKey,
@@ -766,8 +767,13 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
       if (item.aiBrowserSpaceId) {
         const key = `${item.hostId}:${item.aiBrowserSpaceId}`;
         if (deletedSpaceKeys.has(key)) continue;
+        const hostAuthoritative = Boolean(
+          !item.hostId ||
+            polledHostIds.has(item.hostId) ||
+            Object.prototype.hasOwnProperty.call(hubSpacesByHost, item.hostId),
+        );
         const known = item.hostId ? (hubSpacesByHost[item.hostId] ?? []) : [];
-        if (!known.some((sp) => sp.id === item.aiBrowserSpaceId)) continue;
+        if (hostAuthoritative && !known.some((sp) => sp.id === item.aiBrowserSpaceId)) continue;
       }
       out[id] = item;
     }
@@ -813,6 +819,38 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
   const browserRunningCount = Math.max(browserAgentSpaces.running, browserTopbarSummary.running);
   const browserHandoffCount = Math.max(browserAgentSpaces.handoff, browserTopbarSummary.handoff);
   const browserTotalCount = Math.max(browserTopbarSummary.totalSpaces, browserRunningCount);
+  useEffect(() => {
+    let portalSpaces = 0;
+    for (const item of Object.values(livePortalItemsMap)) {
+      if (item.aiBrowserSpaceId) portalSpaces += 1;
+    }
+    let hubCachedSpaces = 0;
+    for (const [hid, list] of Object.entries(hubSpacesByHost)) {
+      if (!onlineHostIds.has(hid)) continue;
+      for (const sp of list) {
+        if (!deletedSpaceKeys.has(`${hid}:${sp.id}`)) hubCachedSpaces += 1;
+      }
+    }
+    logBadgeReconcile({
+      totalSpaces: browserTotalCount,
+      running: browserRunningCount,
+      handoff: browserHandoffCount,
+      totalPages: browserTopbarSummary.totalPages,
+      portalSpaces,
+      hubCachedSpaces,
+      nativeSpaces: visibleNativeBrowserSpaces.length,
+    });
+  }, [
+    browserHandoffCount,
+    browserRunningCount,
+    browserTopbarSummary.totalPages,
+    browserTotalCount,
+    deletedSpaceKeys,
+    hubSpacesByHost,
+    livePortalItemsMap,
+    onlineHostIds,
+    visibleNativeBrowserSpaces.length,
+  ]);
   const browserRunningAriaLabel =
     browserHandoffCount > 0
       ? `共 ${browserTotalCount} 个浏览器空间，其中 ${browserRunningCount} 个由 AI 运行、${browserHandoffCount} 个待你处理`
@@ -1208,7 +1246,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
           }}
         >
           <Plus size={16} />
-          <SpatialHint text={shortcutText("newAgent")} corner="bottom" />
+          <SpatialHint text={shortcutText("newAgent")} corner="center" />
         </button>
         <button
           className="v3-icon-btn small"
@@ -2036,7 +2074,7 @@ function PaneHead({
               {oppositeMode === "term" && (Boolean(agent.subscreen) || agent.status === "blocked") ? (
                 <span className="term-attn-dot" aria-hidden />
               ) : null}
-              {isFocused ? <SpatialHint text={shortcutText("togglePaneMode")} corner="bottom" className="hide-on-bare-mod" /> : null}
+              {isFocused ? <SpatialHint text={shortcutText("togglePaneMode")} corner="center" className="hide-on-bare-mod" /> : null}
             </button>
           ) : null}
           {content.kind === "agent" && agent ? (
@@ -2094,7 +2132,7 @@ function PaneHead({
             onClick={() => onSplitNewTerminal(tabId, paneId, "right")}
           >
             <Columns2 size={13} />
-            {isFocused ? <SpatialHint text={shortcutText("splitRight")} corner="bottom" /> : null}
+            {isFocused ? <SpatialHint text={shortcutText("splitRight")} corner="center" /> : null}
           </button>
           <button
             type="button"
@@ -2104,7 +2142,7 @@ function PaneHead({
             onClick={() => onSplitNewTerminal(tabId, paneId, "down")}
           >
             <Rows2 size={13} />
-            {isFocused ? <SpatialHint text={shortcutText("splitDown")} corner="bottom" className="hide-on-bare-mod" /> : null}
+            {isFocused ? <SpatialHint text={shortcutText("splitDown")} corner="center" className="hide-on-bare-mod" /> : null}
           </button>
           {isSplit || isZoomed ? (
             <button
@@ -2115,7 +2153,7 @@ function PaneHead({
               onClick={onToggleZoom}
             >
               {isZoomed ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-              {isFocused ? <SpatialHint shortcut="zoomPane" corner="bottom" className="hide-on-bare-mod" /> : null}
+              {isFocused ? <SpatialHint shortcut="zoomPane" corner="center" className="hide-on-bare-mod" /> : null}
             </button>
           ) : null}
           <button

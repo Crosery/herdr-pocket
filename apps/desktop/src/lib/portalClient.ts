@@ -395,6 +395,7 @@ export function getPortalWatcherSnapshotForTest(
 export function resetPortalClientStateForTest(): void {
   unsupportedHostVersions.clear();
   closedPortals.clear();
+  closedPortalTombstones.clear();
   for (const w of hostPortalWatchers.values()) {
     if (w.disposeTimer !== undefined) {
       clearTimeout(w.disposeTimer);
@@ -482,7 +483,15 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
   const e = ev as Partial<PortalStreamEvent>;
   if (e.kind === "portal_event" && e.item) {
     const item = e.item;
+    const resolvedHostId = item.hostId || hostId || "";
     if (e.action === "closed") {
+      const prevItem = state.itemsById[item.id];
+      const closedItem: PortalItem = prevItem
+        ? { ...prevItem, ...item, ...(resolvedHostId ? { hostId: resolvedHostId } : {}) }
+        : resolvedHostId && !item.hostId
+          ? { ...item, hostId: resolvedHostId }
+          : item;
+      recordPortalClosedTombstone(resolvedHostId, item.id);
       setState((prev) => {
         if (!prev.itemsById[item.id] && !prev.framesById[item.id] && !prev.heartbeatsById[item.id]) return prev;
         const itemsById = { ...prev.itemsById };
@@ -497,7 +506,14 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
         delete openedAtById[item.id];
         return { ...prev, itemsById, framesById, heartbeatsById, ticketsById, openedAtById };
       });
+      notifyPortalClosed(closedItem);
     } else {
+      if (e.action === "opened") {
+        clearPortalClosedTombstone(resolvedHostId, item.id);
+      } else if (isPortalMarkedClosed(resolvedHostId, item.id)) {
+        // Ignore stale post-close `updated` events so closed portals are never resurrected.
+        return;
+      }
       setState((prev) => {
         const dismissedIds = { ...prev.dismissedIds };
         const openSeqById = { ...prev.openSeqById };
@@ -527,6 +543,8 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
   }
   if (e.kind === "portal_heartbeat" && e.portalId) {
     const hb = e as PortalHeartbeatPayload;
+    const hbHostId = hostId || state.itemsById[hb.portalId]?.hostId || "";
+    if (hbHostId && isPortalMarkedClosed(hbHostId, hb.portalId)) return;
     setState((prev) => ({
       ...prev,
       heartbeatsById: { ...prev.heartbeatsById, [hb.portalId]: hb },
@@ -535,6 +553,8 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
   }
   if (e.kind === "portal_frame" && e.portalId && (e.data || e.rawBytes)) {
     const raw = e as PortalFramePayload;
+    const frameHostId = hostId || state.itemsById[raw.portalId]?.hostId || "";
+    if (frameHostId && isPortalMarkedClosed(frameHostId, raw.portalId)) return;
     const resolvedTransport =
       raw.transport ??
       (hostId ? (getDirectLink(hostId)?.linkKind ?? "relay") : undefined);
@@ -780,6 +800,7 @@ export async function refreshHostPortals(
       };
     }
     let res: { items: PortalItem[]; windows?: RemoteWindowInfo[]; capabilities: HostPortalCapabilities };
+    const startedAt = Date.now();
     try {
       res = await rpcCall(hostId, "portal.list", {
         ...(agentKey ? { agent: agentKey } : {}),
@@ -818,7 +839,10 @@ export async function refreshHostPortals(
         }
       }
       for (const item of res.items) {
-        closedPortals.delete(closedKey(hostId, item.id));
+        if ((closedPortalTombstones.get(closedKey(hostId, item.id)) ?? 0) >= startedAt) {
+          continue;
+        }
+        clearPortalClosedTombstone(hostId, item.id);
         const prevItem = prev.itemsById[item.id];
         nextItems[item.id] = prevItem ? { ...item, updatedAt: prevItem.updatedAt } : item;
         if (nextOpenedAt[item.id] === undefined) {
@@ -850,6 +874,7 @@ export async function openPortalSurface(
     logger.warn("portal", `portal.open failed: ${(err as Error)?.message ?? String(err)}`, { kind: params.kind });
     throw err;
   });
+  clearPortalClosedTombstone(hostId, res.item.id);
   setState((prev) => {
     const dismissedIds = { ...prev.dismissedIds };
     delete dismissedIds[res.item.id];
@@ -868,6 +893,8 @@ export async function openPortalSurface(
 
 export async function closePortalSurface(hostId: string, portalId: string): Promise<void> {
   logger.info("portal", "portal.close", { portalId });
+  const prevItem = state.itemsById[portalId];
+  recordPortalClosedTombstone(hostId, portalId);
   await rpcCall(hostId, "portal.close", { portalId }).catch(() => {});
   setState((prev) => {
     const itemsById = { ...prev.itemsById };
@@ -882,6 +909,9 @@ export async function closePortalSurface(hostId: string, portalId: string): Prom
     delete openedAtById[portalId];
     return { ...prev, itemsById, framesById, heartbeatsById, ticketsById, openedAtById };
   });
+  if (prevItem) {
+    notifyPortalClosed(prevItem);
+  }
 }
 
 const inflightFrames = new Map<string, Promise<PortalFramePayload | null>>();
@@ -891,9 +921,13 @@ export function capturePortalFrameOnce(
   portalId: string,
   opts?: { maxWidth?: number; quality?: number; showCursor?: boolean },
 ): Promise<PortalFramePayload | null> {
+  if (isPortalMarkedClosed(hostId, portalId)) {
+    return Promise.resolve(null);
+  }
   const key = `${hostId}\0${portalId}`;
   const pending = inflightFrames.get(key);
   if (pending) return pending;
+  const startedAt = Date.now();
   const p = (async () => {
     try {
       const res = await rpcCall(
@@ -907,6 +941,14 @@ export function capturePortalFrameOnce(
         },
         12_000,
       );
+      const resItemId = res.item?.id ?? portalId;
+      const resHostId = res.item?.hostId || hostId;
+      if (
+        wasPortalClosedSince(hostId, portalId, startedAt) ||
+        wasPortalClosedSince(resHostId, resItemId, startedAt)
+      ) {
+        return null;
+      }
       if (res.item) {
         setState((prev) => ({
           ...prev,
@@ -918,6 +960,9 @@ export function capturePortalFrameOnce(
       }
       return res.frame;
     } catch (err) {
+      if (isPortalClosedError(err)) {
+        markPortalClosed(hostId, portalId);
+      }
       logger.warn("portal", `portal.frame error: ${(err as Error)?.message ?? String(err)}`, { portalId });
       throw err;
     }
@@ -936,7 +981,60 @@ export function capturePortalFrameOnce(
 // and the host's portal list is refreshed once. A portal id that reappears in a list is usable again.
 
 const PORTAL_CLOSED_RE = /回传窗口不存在或已关闭|portal (?:window )?(?:not found|closed)/i;
+const CLOSED_PORTAL_TOMBSTONE_TTL_MS = 60_000;
 const closedPortals = new Set<string>();
+const closedPortalTombstones = new Map<string, number>();
+const portalClosedListeners = new Set<(item: PortalItem) => void>();
+
+/** Subscribes synchronously to `portal_event(action === "closed")` and local close transitions. */
+export function subscribePortalClosed(fn: (item: PortalItem) => void): () => void {
+  portalClosedListeners.add(fn);
+  return () => {
+    portalClosedListeners.delete(fn);
+  };
+}
+
+export const registerPortalClosedListener = subscribePortalClosed;
+
+function notifyPortalClosed(item: PortalItem): void {
+  for (const fn of [...portalClosedListeners]) {
+    try {
+      fn(item);
+    } catch {
+      // keep portal event dispatch isolated from listener errors
+    }
+  }
+}
+
+function recordPortalClosedTombstone(hostId: string, portalId: string, now = Date.now()): void {
+  const key = closedKey(hostId, portalId);
+  closedPortals.add(key);
+  closedPortalTombstones.set(key, now);
+  if (closedPortalTombstones.size > 256) {
+    const cutoff = now - CLOSED_PORTAL_TOMBSTONE_TTL_MS;
+    for (const [k, ts] of closedPortalTombstones) {
+      if (ts < cutoff) closedPortalTombstones.delete(k);
+    }
+    while (closedPortalTombstones.size > 256) {
+      const oldest = closedPortalTombstones.keys().next().value;
+      if (oldest === undefined) break;
+      closedPortalTombstones.delete(oldest);
+    }
+  }
+}
+
+function clearPortalClosedTombstone(hostId: string, portalId: string): void {
+  const key = closedKey(hostId, portalId);
+  closedPortals.delete(key);
+  closedPortalTombstones.delete(key);
+}
+
+function wasPortalClosedSince(hostId: string, portalId: string, sinceMs: number): boolean {
+  const key = closedKey(hostId, portalId);
+  if (closedPortals.has(key)) return true;
+  const closedAt = closedPortalTombstones.get(key);
+  return closedAt !== undefined && closedAt >= sinceMs;
+}
 
 export class PortalClosedError extends Error {
   constructor() {
@@ -963,13 +1061,25 @@ export function isPortalMarkedClosed(hostId: string, portalId: string): boolean 
 export function markPortalClosed(hostId: string, portalId: string): void {
   const key = closedKey(hostId, portalId);
   if (closedPortals.has(key)) return;
-  closedPortals.add(key);
+  const prevItem = state.itemsById[portalId];
+  recordPortalClosedTombstone(hostId, portalId);
   setState((prev) => {
-    if (!prev.itemsById[portalId]) return prev;
+    if (!prev.itemsById[portalId] && !prev.framesById[portalId] && !prev.heartbeatsById[portalId]) return prev;
     const itemsById = { ...prev.itemsById };
     delete itemsById[portalId];
-    return { ...prev, itemsById };
+    const framesById = { ...prev.framesById };
+    delete framesById[portalId];
+    const heartbeatsById = { ...prev.heartbeatsById };
+    delete heartbeatsById[portalId];
+    const ticketsById = { ...prev.ticketsById };
+    delete ticketsById[portalId];
+    const openedAtById = { ...prev.openedAtById };
+    delete openedAtById[portalId];
+    return { ...prev, itemsById, framesById, heartbeatsById, ticketsById, openedAtById };
   });
+  if (prevItem) {
+    notifyPortalClosed(prevItem);
+  }
   void refreshHostPortals(hostId).catch(() => {});
 }
 
@@ -1109,14 +1219,16 @@ export function subscribeAgentPortalUpdates(hostId: string, _agentKey: string): 
         unsupportedHostVersions.delete(hostId);
         if (Array.isArray(st.result?.items)) {
           const liveItems = st.result.items as PortalItem[];
+          const droppedItems: PortalItem[] = [];
           setState((prev) => {
             const nextItems = reconcilePortalItemsForHost(prev.itemsById, hostId, liveItems);
             const nextOpenedAt = { ...prev.openedAtById };
             const nextFrames = { ...prev.framesById };
             const nextHeartbeats = { ...prev.heartbeatsById };
             const nextTickets = { ...prev.ticketsById };
-            for (const id of Object.keys(prev.itemsById)) {
+            for (const [id, prevItem] of Object.entries(prev.itemsById)) {
               if (!nextItems[id]) {
+                droppedItems.push(prevItem);
                 delete nextOpenedAt[id];
                 delete nextFrames[id];
                 delete nextHeartbeats[id];
@@ -1124,7 +1236,7 @@ export function subscribeAgentPortalUpdates(hostId: string, _agentKey: string): 
               }
             }
             for (const item of liveItems) {
-              closedPortals.delete(closedKey(hostId, item.id));
+              clearPortalClosedTombstone(hostId, item.id);
               if (nextOpenedAt[item.id] === undefined) {
                 nextOpenedAt[item.id] = prev.itemsById[item.id]?.updatedAt ?? item.updatedAt ?? item.createdAt;
               }
@@ -1138,6 +1250,9 @@ export function subscribeAgentPortalUpdates(hostId: string, _agentKey: string): 
               ticketsById: nextTickets,
             };
           });
+          for (const dropped of droppedItems) {
+            notifyPortalClosed(dropped);
+          }
         }
       }
     },
@@ -1170,7 +1285,7 @@ export function subscribePortalFrames(
   let stopImpl: (() => void) | null = null;
 
   const startRemoteSubscription = () => {
-    if (!alive) return;
+    if (!alive || isPortalMarkedClosed(hostId, portalId)) return;
     let streamLive = false;
     let lastStreamActivityAt = 0;
     let busy = false;
@@ -1179,11 +1294,50 @@ export function subscribePortalFrames(
     let ackTimer: ReturnType<typeof setTimeout> | null = null;
     let pendingAckSeq = 0;
     let lastAckedSeq = 0;
+    let consecutiveAckTimeouts = 0;
+    let lastAckDegradedLogAt = 0;
+    let unsubStream: (() => void) | null = null;
+    let unsubClosed: (() => void) | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+    const stopSubscription = () => {
+      alive = false;
+      pendingAckSeq = lastAckedSeq;
+      if (ackTimer !== null) {
+        clearTimeout(ackTimer);
+        ackTimer = null;
+      }
+      if (pollTimer !== null) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (unsubStream) {
+        const fn = unsubStream;
+        unsubStream = null;
+        fn();
+      }
+      if (unsubClosed) {
+        const fn = unsubClosed;
+        unsubClosed = null;
+        fn();
+      }
+    };
+
+    unsubClosed = subscribePortalClosed((closedItem) => {
+      if (closedItem.id === portalId && (!closedItem.hostId || closedItem.hostId === hostId)) {
+        stopSubscription();
+      }
+    });
 
     // Kick P2P probe / RTT measurement immediately on viewer open so video doesn't stall on relay backoff.
     ensureDirectLinkNow(hostId);
     void capturePortalFrameOnce(hostId, portalId, opts).catch((err) => {
       if (!alive) return;
+      if (isPortalClosedError(err)) {
+        markPortalClosed(hostId, portalId);
+        stopSubscription();
+        return;
+      }
       consecutivePollErrors += 1;
       const curItem = state.itemsById[portalId];
       if (curItem && !curItem.streamError && !state.framesById[portalId] && consecutivePollErrors >= 2) {
@@ -1205,20 +1359,53 @@ export function subscribePortalFrames(
         ackTimer = null;
       }
       if (!alive || ackInFlight || pendingAckSeq <= lastAckedSeq) return;
+      if (isPortalMarkedClosed(hostId, portalId)) {
+        stopSubscription();
+        return;
+      }
       const seq = pendingAckSeq;
       ackInFlight = true;
       lastAckedSeq = seq;
       void rpcCall(hostId, "portal.input", { portalId, input: { type: "ack", seq } }, 4000)
+        .then(() => {
+          consecutiveAckTimeouts = 0;
+        })
         .catch((err) => {
-          // The window is gone: stop acking instead of hammering the host every frame.
+          // The window is gone: stop acking immediately instead of hammering the host every frame.
           if (isPortalClosedError(err)) {
-            alive = false;
             markPortalClosed(hostId, portalId);
+            stopSubscription();
+            return;
+          }
+          if (!alive || isPortalMarkedClosed(hostId, portalId)) {
+            stopSubscription();
+            return;
+          }
+          const code = (err as { code?: unknown } | null)?.code;
+          const msg = (err as Error | null)?.message ?? String(err ?? "");
+          if (code === "timeout" || /timeout|timed out|超时|没有及时回应/i.test(msg)) {
+            consecutiveAckTimeouts += 1;
+            const now = Date.now();
+            if (consecutiveAckTimeouts >= 2 && now - lastAckDegradedLogAt >= 15_000) {
+              lastAckDegradedLogAt = now;
+              logger.warn("portal", "portal.ack.degraded", {
+                hostId,
+                portalId,
+                consecutiveTimeouts: consecutiveAckTimeouts,
+                seq,
+                error: msg,
+              });
+            }
           }
         })
         .finally(() => {
           ackInFlight = false;
-          if (!alive || pendingAckSeq <= lastAckedSeq) return;
+          if (!alive || isPortalMarkedClosed(hostId, portalId) || pendingAckSeq <= lastAckedSeq) return;
+          if (consecutiveAckTimeouts >= 2) {
+            const backoffMs = Math.min(2_000, 150 * consecutiveAckTimeouts);
+            ackTimer = setTimeout(flushAck, backoffMs);
+            return;
+          }
           if (isLocalLoopbackHost || pendingAckSeq - lastAckedSeq >= 2) {
             flushAck();
           } else {
@@ -1227,7 +1414,7 @@ export function subscribePortalFrames(
         });
     };
 
-    const unsub = subscribeStream(
+    unsubStream = subscribeStream(
       hostId,
       "portal",
       {
@@ -1240,6 +1427,15 @@ export function subscribePortalFrames(
       },
       (ev) => {
         if (!alive) return;
+        if (ev?.kind === "portal_event" && ev.action === "closed" && ev.item?.id === portalId) {
+          ingestPortalStreamEvent(ev, hostId);
+          stopSubscription();
+          return;
+        }
+        if (isPortalMarkedClosed(hostId, portalId)) {
+          stopSubscription();
+          return;
+        }
         const hasFrameYet = Boolean(state.framesById[portalId]);
         if (
           ev?.portalId === portalId &&
@@ -1251,7 +1447,12 @@ export function subscribePortalFrames(
         if (ev?.kind === "portal_frame" && ev.portalId === portalId && typeof ev.seq === "number") {
           if (ev.seq > pendingAckSeq) {
             pendingAckSeq = ev.seq;
-            if (isLocalLoopbackHost || ev.transport === "local" || pendingAckSeq - lastAckedSeq >= 2) {
+            if (consecutiveAckTimeouts >= 2) {
+              if (ackTimer === null && !ackInFlight) {
+                const backoffMs = Math.min(2_000, 150 * consecutiveAckTimeouts);
+                ackTimer = setTimeout(flushAck, backoffMs);
+              }
+            } else if (isLocalLoopbackHost || ev.transport === "local" || pendingAckSeq - lastAckedSeq >= 2) {
               flushAck();
             } else if (ackTimer === null && !ackInFlight) {
               ackTimer = setTimeout(flushAck, 28);
@@ -1274,8 +1475,8 @@ export function subscribePortalFrames(
     // Fallback RPC poll kicks in whenever no first frame has arrived OR push stream goes quiet (>= 2600ms).
     const pollInterval = Math.max(450, Math.round(1000 / Math.max(1, Math.min(4, fps))));
     let lastErrorPollAt = 0;
-    const timer = setInterval(() => {
-      if (!alive || busy) return;
+    pollTimer = setInterval(() => {
+      if (!alive || busy || isPortalMarkedClosed(hostId, portalId)) return;
       const hasFrame = Boolean(state.framesById[portalId]);
       if (hasFrame && streamLive && lastStreamActivityAt > 0 && Date.now() - lastStreamActivityAt < 2600) return;
       if (state.itemsById[portalId]?.streamError) {
@@ -1290,6 +1491,11 @@ export function subscribePortalFrames(
         })
         .catch((err) => {
           if (!alive) return;
+          if (isPortalClosedError(err)) {
+            markPortalClosed(hostId, portalId);
+            stopSubscription();
+            return;
+          }
           consecutivePollErrors += 1;
           const curItem = state.itemsById[portalId];
           if (curItem && !curItem.streamError && !state.framesById[portalId] && consecutivePollErrors >= 3) {
@@ -1309,11 +1515,7 @@ export function subscribePortalFrames(
         });
     }, pollInterval);
 
-    stopImpl = () => {
-      if (ackTimer !== null) clearTimeout(ackTimer);
-      clearInterval(timer);
-      unsub();
-    };
+    stopImpl = stopSubscription;
   };
 
   const item = state.itemsById[portalId];

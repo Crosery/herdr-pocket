@@ -1277,116 +1277,250 @@ export function clearModelsCacheForTest(): void {
   ompRefreshInflight = null;
 }
 
+type SpeedTierCode = 0 | 1 | 2; // 0 = "", 1 = "fast", 2 = "ultrafast"
+
+type TierBucket = [
+  AgentModelOption,
+  AgentModelOption | undefined,
+  AgentModelOption | undefined,
+  AgentModelOption | undefined,
+];
+
 interface ParsedModelSpeedMeta {
   clean: string;
   baseLeaf: string;
-  tier: "" | "fast" | "ultrafast";
+  tier: SpeedTierCode;
   providerBase: string;
-  providerSegments: string[];
+  parentEnd: number;
 }
 
-function parseModelSpeedMeta(raw: string): ParsedModelSpeedMeta {
-  const clean = stripModelEffortSuffix(raw).trim().toLowerCase();
-  const segments = clean.split("/").filter(Boolean);
-  const leaf = segments[segments.length - 1] ?? "";
-  const parentSeg = segments.length >= 2 ? segments[segments.length - 2]! : "";
-  const providerSegments = segments.slice(0, -1).map((s) => s.replace(/-(?:ultra)?fast$/i, ""));
+function cleanModelIdLower(raw: string): string {
+  const trimmed = raw.trim();
+  const base = trimmed.indexOf(":") >= 0 ? stripModelEffortSuffix(trimmed).trim() : trimmed;
+  return base.toLowerCase();
+}
 
-  let tier: "" | "fast" | "ultrafast" = "";
-  let baseLeaf = leaf;
-  if (leaf.endsWith("-ultrafast")) {
-    tier = "ultrafast";
-    baseLeaf = leaf.slice(0, -"-ultrafast".length);
-  } else if (leaf.endsWith("-fast")) {
-    tier = "fast";
-    baseLeaf = leaf.slice(0, -"-fast".length);
-  } else if (parentSeg.endsWith("-ultrafast")) {
-    tier = "ultrafast";
-  } else if (parentSeg.endsWith("-fast")) {
-    tier = "fast";
+function stripSpeedSuffix(seg: string): string {
+  const len = seg.length;
+  if (len > 5 && seg.charCodeAt(len - 1) === 116) {
+    if (len > 10 && seg.endsWith("-ultrafast")) return seg.slice(0, len - 10);
+    if (seg.endsWith("-fast")) return seg.slice(0, len - 5);
+  }
+  return seg;
+}
+
+function parseModelSpeedMeta(clean: string): ParsedModelSpeedMeta {
+  let leafEnd = clean.length;
+  while (leafEnd > 0 && clean.charCodeAt(leafEnd - 1) === 47) leafEnd -= 1;
+
+  let leaf = "";
+  let parentSeg = "";
+  let parentEnd = 0;
+
+  if (leafEnd > 0) {
+    const lastSlash = clean.lastIndexOf("/", leafEnd - 1);
+    leaf = lastSlash >= 0 ? clean.slice(lastSlash + 1, leafEnd) : clean.slice(0, leafEnd);
+    if (lastSlash > 0) {
+      parentEnd = lastSlash;
+      while (parentEnd > 0 && clean.charCodeAt(parentEnd - 1) === 47) parentEnd -= 1;
+      if (parentEnd > 0) {
+        const prevSlash = clean.lastIndexOf("/", parentEnd - 1);
+        parentSeg = prevSlash >= 0 ? clean.slice(prevSlash + 1, parentEnd) : clean.slice(0, parentEnd);
+      }
+    }
   }
 
-  const providerBase = parentSeg.replace(/-(?:ultra)?fast$/i, "");
-  return { clean, baseLeaf, tier, providerBase, providerSegments };
+  let tier: SpeedTierCode = 0;
+  let baseLeaf = leaf;
+  const leafLen = leaf.length;
+  if (leafLen > 5 && leaf.charCodeAt(leafLen - 1) === 116) {
+    if (leafLen > 10 && leaf.endsWith("-ultrafast")) {
+      tier = 2;
+      baseLeaf = leaf.slice(0, leafLen - 10);
+    } else if (leaf.endsWith("-fast")) {
+      tier = 1;
+      baseLeaf = leaf.slice(0, leafLen - 5);
+    }
+  }
+
+  let providerBase = parentSeg;
+  const parentLen = parentSeg.length;
+  if (parentLen > 5 && parentSeg.charCodeAt(parentLen - 1) === 116) {
+    if (parentLen > 10 && parentSeg.endsWith("-ultrafast")) {
+      if (tier === 0) tier = 2;
+      providerBase = parentSeg.slice(0, parentLen - 10);
+    } else if (parentSeg.endsWith("-fast")) {
+      if (tier === 0) tier = 1;
+      providerBase = parentSeg.slice(0, parentLen - 5);
+    }
+  }
+
+  return { clean, baseLeaf, tier, providerBase, parentEnd };
 }
 
 interface CatalogIndex {
-  byExact: Map<string, AgentModelOption>;
-  bySuffix: Map<string, AgentModelOption>;
-  byProvLeafTier: Map<string, AgentModelOption>;
-  byLeafTier: Map<string, AgentModelOption>;
-  byProvLeaf: Map<string, AgentModelOption>;
-  byLeaf: Map<string, AgentModelOption>;
+  byExact: Record<string, AgentModelOption | undefined>;
+  bySuffix: Record<string, AgentModelOption | undefined>;
+  byLeaf: Record<string, TierBucket | undefined>;
+  byProv: Record<string, Record<string, TierBucket | undefined> | undefined>;
 }
 
 const catalogIndexCache = new WeakMap<readonly AgentModelOption[], { len: number; index: CatalogIndex }>();
+
+function insertTierBucket(
+  dict: Record<string, TierBucket | undefined>,
+  key: string,
+  tier: SpeedTierCode,
+  item: AgentModelOption,
+): void {
+  let bucket = dict[key];
+  if (bucket === undefined) {
+    bucket = [item, undefined, undefined, undefined];
+    bucket[tier + 1] = item;
+    dict[key] = bucket;
+  } else if (bucket[tier + 1] === undefined) {
+    bucket[tier + 1] = item;
+  }
+}
 
 function getCatalogIndex(catalog: readonly AgentModelOption[]): CatalogIndex {
   const cached = catalogIndexCache.get(catalog);
   if (cached && cached.len === catalog.length) return cached.index;
 
-  const byExact = new Map<string, AgentModelOption>();
-  const bySuffix = new Map<string, AgentModelOption>();
-  const byProvLeafTier = new Map<string, AgentModelOption>();
-  const byLeafTier = new Map<string, AgentModelOption>();
-  const byProvLeaf = new Map<string, AgentModelOption>();
-  const byLeaf = new Map<string, AgentModelOption>();
+  const byExact: Record<string, AgentModelOption | undefined> = Object.create(null);
+  const bySuffix: Record<string, AgentModelOption | undefined> = Object.create(null);
+  const byLeaf: Record<string, TierBucket | undefined> = Object.create(null);
+  const byProv: Record<string, Record<string, TierBucket | undefined> | undefined> = Object.create(null);
 
-  for (const item of catalog) {
-    const low = item.id.toLowerCase();
-    if (!byExact.has(low)) byExact.set(low, item);
+  const len = catalog.length;
+  for (let i = 0; i < len; i += 1) {
+    const item = catalog[i]!;
+    const rawId = item.id;
+    const low = rawId.toLowerCase();
+    if (byExact[low] === undefined) byExact[low] = item;
 
-    let slash = low.indexOf("/");
+    const lowLen = low.length;
+    const firstSlash = low.indexOf("/");
+    // Hot path: single `<provider>/<model>` without `:effort` or outer whitespace (zero intermediate arrays/concats).
+    if (
+      firstSlash > 0 &&
+      firstSlash + 1 < lowLen &&
+      low.indexOf("/", firstSlash + 1) < 0 &&
+      low.indexOf(":") < 0 &&
+      low.charCodeAt(0) > 32 &&
+      low.charCodeAt(lowLen - 1) > 32
+    ) {
+      const leaf = low.slice(firstSlash + 1);
+      if (bySuffix[leaf] === undefined) bySuffix[leaf] = item;
+      const parent = low.slice(0, firstSlash);
+
+      let tier: SpeedTierCode = 0;
+      let baseLeaf = leaf;
+      const leafLen = leaf.length;
+      if (leafLen > 5 && leaf.charCodeAt(leafLen - 1) === 116) {
+        if (leafLen > 10 && leaf.endsWith("-ultrafast")) {
+          tier = 2;
+          baseLeaf = leaf.slice(0, leafLen - 10);
+        } else if (leaf.endsWith("-fast")) {
+          tier = 1;
+          baseLeaf = leaf.slice(0, leafLen - 5);
+        }
+      }
+
+      let provBase = parent;
+      const parentLen = parent.length;
+      if (parentLen > 5 && parent.charCodeAt(parentLen - 1) === 116) {
+        if (parentLen > 10 && parent.endsWith("-ultrafast")) {
+          if (tier === 0) tier = 2;
+          provBase = parent.slice(0, parentLen - 10);
+        } else if (parent.endsWith("-fast")) {
+          if (tier === 0) tier = 1;
+          provBase = parent.slice(0, parentLen - 5);
+        }
+      }
+
+      insertTierBucket(byLeaf, baseLeaf, tier, item);
+      let pm = byProv[provBase];
+      if (pm === undefined) {
+        pm = Object.create(null) as Record<string, TierBucket | undefined>;
+        byProv[provBase] = pm;
+      }
+      insertTierBucket(pm, baseLeaf, tier, item);
+      continue;
+    }
+
+    let slash = firstSlash;
     while (slash >= 0) {
-      const sfx = low.slice(slash + 1);
-      if (sfx && !bySuffix.has(sfx)) bySuffix.set(sfx, item);
+      if (slash + 1 < lowLen) {
+        const sfx = low.slice(slash + 1);
+        if (bySuffix[sfx] === undefined) bySuffix[sfx] = item;
+      }
       slash = low.indexOf("/", slash + 1);
     }
 
-    const meta = parseModelSpeedMeta(item.id);
-    const leafTierKey = `${meta.baseLeaf}\0${meta.tier}`;
-    if (!byLeafTier.has(leafTierKey)) byLeafTier.set(leafTierKey, item);
-    if (!byLeaf.has(meta.baseLeaf)) byLeaf.set(meta.baseLeaf, item);
-    for (const provSeg of meta.providerSegments) {
-      const pltKey = `${provSeg}\0${meta.baseLeaf}\0${meta.tier}`;
-      if (!byProvLeafTier.has(pltKey)) byProvLeafTier.set(pltKey, item);
-      const plKey = `${provSeg}\0${meta.baseLeaf}`;
-      if (!byProvLeaf.has(plKey)) byProvLeaf.set(plKey, item);
+    const clean =
+      lowLen > 0 && (low.indexOf(":") >= 0 || low.charCodeAt(0) <= 32 || low.charCodeAt(lowLen - 1) <= 32)
+        ? cleanModelIdLower(rawId)
+        : low;
+    const meta = parseModelSpeedMeta(clean);
+    insertTierBucket(byLeaf, meta.baseLeaf, meta.tier, item);
+
+    if (meta.parentEnd > 0) {
+      let segStart = 0;
+      const limit = meta.parentEnd;
+      while (segStart < limit) {
+        let segEnd = clean.indexOf("/", segStart);
+        if (segEnd < 0 || segEnd > limit) segEnd = limit;
+        if (segEnd > segStart) {
+          const provSeg = stripSpeedSuffix(clean.slice(segStart, segEnd));
+          let pm = byProv[provSeg];
+          if (pm === undefined) {
+            pm = Object.create(null) as Record<string, TierBucket | undefined>;
+            byProv[provSeg] = pm;
+          }
+          insertTierBucket(pm, meta.baseLeaf, meta.tier, item);
+        }
+        segStart = segEnd + 1;
+      }
     }
   }
 
-  const index: CatalogIndex = { byExact, bySuffix, byProvLeafTier, byLeafTier, byProvLeaf, byLeaf };
+  const index: CatalogIndex = { byExact, bySuffix, byLeaf, byProv };
   catalogIndexCache.set(catalog, { len: catalog.length, index });
   return index;
 }
 
 export function findCatalogMatch(rawId: string, catalog: readonly AgentModelOption[]): AgentModelOption | undefined {
-  const qMeta = parseModelSpeedMeta(rawId);
-  const q = qMeta.clean;
-  if (!q || !catalog.length) return undefined;
+  if (!catalog.length) return undefined;
+  const q = cleanModelIdLower(rawId);
+  if (!q) return undefined;
 
   const idx = getCatalogIndex(catalog);
-  const exact = idx.byExact.get(q);
-  if (exact) return exact;
+  const exact = idx.byExact[q];
+  if (exact !== undefined) return exact;
 
-  const suffix = idx.bySuffix.get(q);
-  if (suffix) return suffix;
+  const suffix = idx.bySuffix[q];
+  if (suffix !== undefined) return suffix;
 
+  const qMeta = parseModelSpeedMeta(q);
+  const tierSlot = qMeta.tier + 1;
+  let provBucket: TierBucket | undefined;
   if (qMeta.providerBase) {
-    const provAndTier = idx.byProvLeafTier.get(`${qMeta.providerBase}\0${qMeta.baseLeaf}\0${qMeta.tier}`);
-    if (provAndTier) return provAndTier;
+    const pm = idx.byProv[qMeta.providerBase];
+    if (pm !== undefined) {
+      provBucket = pm[qMeta.baseLeaf];
+      const provAndTier = provBucket?.[tierSlot];
+      if (provAndTier !== undefined) return provAndTier;
+    }
   }
 
-  const sameTier = idx.byLeafTier.get(`${qMeta.baseLeaf}\0${qMeta.tier}`);
-  if (sameTier) return sameTier;
+  const leafBucket = idx.byLeaf[qMeta.baseLeaf];
+  const sameTier = leafBucket?.[tierSlot];
+  if (sameTier !== undefined) return sameTier;
 
-  if (qMeta.tier) {
-    if (qMeta.providerBase) {
-      const provBaseLeaf = idx.byProvLeaf.get(`${qMeta.providerBase}\0${qMeta.baseLeaf}`);
-      if (provBaseLeaf) return provBaseLeaf;
-    }
-    const anyBaseLeaf = idx.byLeaf.get(qMeta.baseLeaf);
-    if (anyBaseLeaf) return anyBaseLeaf;
+  if (qMeta.tier !== 0) {
+    if (provBucket !== undefined) return provBucket[0];
+    if (leafBucket !== undefined) return leafBucket[0];
   }
 
   return undefined;

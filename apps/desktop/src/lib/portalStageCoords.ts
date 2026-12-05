@@ -97,6 +97,36 @@ export function computePortalFrameRect(m: StageFrameMetrics): ContainedFrameRect
   };
 }
 
+/**
+ * Computes the rendered image rectangle inside `(stageW x stageH)` for CSS
+ * `object-fit: cover; object-position: top center` (used by Hub preview cards).
+ */
+export function computeCoverFrameRect(
+  stageW: number,
+  stageH: number,
+  contentW: number,
+  contentH: number,
+): ContainedFrameRect {
+  const sw = safePositive(stageW, 1);
+  const sh = safePositive(stageH, 1);
+  const cw = safePositive(contentW, sw);
+  const ch = safePositive(contentH, sh);
+  const scale = safePositive(Math.max(sw / cw, sh / ch), 1e-9);
+  const width = safePositive(cw * scale, 1);
+  const height = safePositive(ch * scale, 1);
+  const left = safeFinite((sw - width) / 2, 0);
+  const top = 0;
+
+  return {
+    left,
+    top,
+    width,
+    height,
+    scaleX: scale,
+    scaleY: scale,
+  };
+}
+
 /** Projects a guest viewport point `(guestX, guestY)` into stage CSS coordinates. */
 export function guestPointToStagePoint(
   guestX: number,

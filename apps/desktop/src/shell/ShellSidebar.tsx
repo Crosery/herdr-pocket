@@ -1222,7 +1222,7 @@ export const ShellSidebar = memo(function ShellSidebar({
         )}
         <button className="v3-icon-btn v3-brand-search has-hint" aria-label="跳到 Agent 或标签" title={`跳到 Agent 或标签（${shortcutText("jumpAgent")}）`} onClick={() => setPalette("jump")}>
           <Search size={15} />
-          <SpatialHint text={shortcutText("jumpAgent")} corner="bottom" />
+          <SpatialHint text={shortcutText("jumpAgent")} corner="center" />
         </button>
         {canToggle ? (
           <button className="v3-icon-btn has-hint" aria-label={collapsed ? "展开侧栏" : "收起侧栏"} title={`${collapsed ? "展开" : "收起"}侧栏（${shortcutText("toggleSidebar")}）`} onClick={onToggle}>

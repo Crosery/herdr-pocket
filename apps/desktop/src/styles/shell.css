@@ -2990,6 +2990,19 @@
   position: relative;
 }
 
+.composer-model-btn.has-hint {
+  overflow: visible;
+}
+
+:root[data-shortcut-hints] .v3-tabs {
+  z-index: 46;
+}
+
+:root[data-shortcut-hints] .v3-brand,
+:root[data-shortcut-hints][data-titlebar="overlay"]:not([data-fullscreen]) .v3.collapsed .v3-brand {
+  z-index: 47;
+}
+
 .v3-spatial-hint {
   position: absolute;
   z-index: 45;
@@ -3241,6 +3254,137 @@
 :root[data-shortcut-hints="Mod+Shift"] .v3-tab.active:has(.v3-spatial-hint[data-chord="Mod+Shift"]) .v3-tab-x {
   opacity: 0;
   pointer-events: none;
+}
+
+/*
+ * Zero-occlusion in-place icon-slot hints:
+ * Place compact (1-2 char) shortcut keycaps directly over each button's icon slot
+ * and fade that icon while held, eliminating clipping (.v3-brand / .composer-model-btn)
+ * and overhang into sibling buttons, portal bars, pane headers, and docked PiP cards.
+ */
+.v3-brand .v3-icon-btn.has-hint > .v3-spatial-hint,
+.v3-tabs-new-group .v3-icon-btn.has-hint > .v3-spatial-hint,
+.v3-pane-actions .v3-icon-btn.has-hint > .v3-spatial-hint,
+.detail-toolbar .has-hint:not(.segmented) > .v3-spatial-hint {
+  top: 50%;
+  left: 50%;
+  right: auto;
+  bottom: auto;
+  transform: translate(-50%, -50%) scale(0.92);
+}
+
+.v3-pane-actions .v3-icon-btn.has-hint > .v3-spatial-hint {
+  font-size: 9px;
+  padding: 0 2.5px;
+  min-width: 16px;
+  height: 16px;
+}
+
+.v3-tabs-right .v3-panel-btn.has-hint > .v3-spatial-hint {
+  top: 50%;
+  left: 14px;
+  right: auto;
+  bottom: auto;
+  font-size: 9px;
+  padding: 0 3px;
+  min-width: 16px;
+  height: 16px;
+  transform: translate(-50%, -50%) scale(0.92);
+}
+
+.composer-model-btn.has-hint > .v3-spatial-hint {
+  top: 50%;
+  left: 14.5px;
+  right: auto;
+  bottom: auto;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 3.5px;
+  transform: translate(-50%, -50%) scale(0.92);
+}
+
+@container composer (max-width: 280px) {
+  .composer-effort-btn.has-hint > .v3-spatial-hint {
+    left: 50%;
+  }
+}
+
+@container composer (max-width: 235px) {
+  .composer-model-btn.has-hint > .v3-spatial-hint {
+    left: 50%;
+  }
+}
+
+:root[data-shortcut-hints="Mod"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint, .composer-model-btn.has-hint, .detail-toolbar .has-hint:not(.segmented)) > .v3-spatial-hint[data-chord^="Mod"],
+:root[data-shortcut-hints="Mod+Shift"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint, .composer-model-btn.has-hint, .detail-toolbar .has-hint:not(.segmented)) > .v3-spatial-hint:is([data-chord="Mod+Shift"], [data-chord="Mod+Alt+Shift"]),
+:root[data-shortcut-hints="Mod+Alt"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint, .composer-model-btn.has-hint, .detail-toolbar .has-hint:not(.segmented)) > .v3-spatial-hint:is([data-chord="Mod+Alt"], [data-chord="Mod+Alt+Shift"]),
+:root[data-shortcut-hints="Mod+Alt+Shift"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint, .composer-model-btn.has-hint, .detail-toolbar .has-hint:not(.segmented)) > .v3-spatial-hint[data-chord="Mod+Alt+Shift"] {
+  opacity: 1;
+  transform: translate(-50%, -50%) scale(1);
+}
+
+/* Non-macOS wide chips (e.g. Shift+G / Alt+B / Alt+W) tuck into the clear channel below the button instead of overflowing into label text. */
+:root[data-shortcut-hints="Mod"] .v3-tabs-right .v3-panel-btn.has-hint > .v3-spatial-hint[data-chord^="Mod"][data-wide-mod="1"],
+:root[data-shortcut-hints="Mod+Shift"] .v3-tabs-right .v3-panel-btn.has-hint > .v3-spatial-hint:is([data-chord="Mod+Shift"], [data-chord="Mod+Alt+Shift"])[data-wide-shift="1"],
+:root[data-shortcut-hints="Mod+Alt"] .v3-tabs-right .v3-panel-btn.has-hint > .v3-spatial-hint:is([data-chord="Mod+Alt"], [data-chord="Mod+Alt+Shift"])[data-wide-alt="1"],
+:root[data-shortcut-hints="Mod+Alt+Shift"] .v3-tabs-right .v3-panel-btn.has-hint > .v3-spatial-hint[data-chord="Mod+Alt+Shift"][data-wide-alt-shift="1"] {
+  top: calc(100% + 1px);
+  bottom: auto;
+  left: 50%;
+  right: auto;
+  height: 15px;
+  padding: 0 4px;
+  transform: translateX(-50%) scale(1);
+}
+
+:root[data-shortcut-hints="Mod"] .v3-tabs-right .v3-panel-btn.has-hint > .v3-spatial-hint.pos-bottom-right[data-chord^="Mod"][data-wide-mod="1"],
+:root[data-shortcut-hints="Mod+Shift"] .v3-tabs-right .v3-panel-btn.has-hint > .v3-spatial-hint.pos-bottom-right:is([data-chord="Mod+Shift"], [data-chord="Mod+Alt+Shift"])[data-wide-shift="1"],
+:root[data-shortcut-hints="Mod+Alt"] .v3-tabs-right .v3-panel-btn.has-hint > .v3-spatial-hint.pos-bottom-right:is([data-chord="Mod+Alt"], [data-chord="Mod+Alt+Shift"])[data-wide-alt="1"],
+:root[data-shortcut-hints="Mod+Alt+Shift"] .v3-tabs-right .v3-panel-btn.has-hint > .v3-spatial-hint.pos-bottom-right[data-chord="Mod+Alt+Shift"][data-wide-alt-shift="1"] {
+  left: auto;
+  right: 0;
+  transform: scale(1);
+}
+
+:root[data-shortcut-hints="Mod"] .v3-pane-actions .v3-icon-btn.has-hint > .v3-spatial-hint[data-chord^="Mod"][data-wide-mod="1"],
+:root[data-shortcut-hints="Mod+Shift"] .v3-pane-actions .v3-icon-btn.has-hint > .v3-spatial-hint:is([data-chord="Mod+Shift"], [data-chord="Mod+Alt+Shift"])[data-wide-shift="1"],
+:root[data-shortcut-hints="Mod+Alt"] .v3-pane-actions .v3-icon-btn.has-hint > .v3-spatial-hint:is([data-chord="Mod+Alt"], [data-chord="Mod+Alt+Shift"])[data-wide-alt="1"],
+:root[data-shortcut-hints="Mod+Alt+Shift"] .v3-pane-actions .v3-icon-btn.has-hint > .v3-spatial-hint[data-chord="Mod+Alt+Shift"][data-wide-alt-shift="1"] {
+  top: calc(100% + 2px);
+  bottom: auto;
+  left: 50%;
+  right: auto;
+  height: 15px;
+  padding: 0 4px;
+  transform: translateX(-50%) scale(1);
+}
+
+:root[data-shortcut-hints="Mod"] .v3-pane-actions .v3-icon-btn.has-hint > .v3-spatial-hint.pos-bottom-right[data-chord^="Mod"][data-wide-mod="1"],
+:root[data-shortcut-hints="Mod+Shift"] .v3-pane-actions .v3-icon-btn.has-hint > .v3-spatial-hint.pos-bottom-right:is([data-chord="Mod+Shift"], [data-chord="Mod+Alt+Shift"])[data-wide-shift="1"],
+:root[data-shortcut-hints="Mod+Alt"] .v3-pane-actions .v3-icon-btn.has-hint > .v3-spatial-hint.pos-bottom-right:is([data-chord="Mod+Alt"], [data-chord="Mod+Alt+Shift"])[data-wide-alt="1"],
+:root[data-shortcut-hints="Mod+Alt+Shift"] .v3-pane-actions .v3-icon-btn.has-hint > .v3-spatial-hint.pos-bottom-right[data-chord="Mod+Alt+Shift"][data-wide-alt-shift="1"] {
+  left: auto;
+  right: 0;
+  transform: scale(1);
+}
+
+/* Fade underlying icon cleanly only when an in-place compact hint is actively shown inside that control. */
+:root[data-shortcut-hints="Mod"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint):has(> .v3-spatial-hint[data-chord^="Mod"]:not(.hide-on-bare-mod):not([data-wide-mod="1"])) > :is(svg, .term-attn-dot),
+:root[data-shortcut-hints="Mod+Shift"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint):has(> .v3-spatial-hint:is([data-chord="Mod+Shift"], [data-chord="Mod+Alt+Shift"]):not([data-wide-shift="1"])) > :is(svg, .term-attn-dot),
+:root[data-shortcut-hints="Mod+Alt"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint):has(> .v3-spatial-hint:is([data-chord="Mod+Alt"], [data-chord="Mod+Alt+Shift"]):not([data-wide-alt="1"])) > :is(svg, .term-attn-dot),
+:root[data-shortcut-hints="Mod+Alt+Shift"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint):has(> .v3-spatial-hint[data-chord="Mod+Alt+Shift"]:not([data-wide-alt-shift="1"])) > :is(svg, .term-attn-dot) {
+  opacity: 0.12;
+  transition: opacity 110ms ease-out;
+}
+
+:root[data-shortcut-hints="Mod+Alt"] .composer-model-btn.has-hint:has(> .v3-spatial-hint[data-chord="Mod+Alt"]:not([data-wide-alt="1"])) > :first-child {
+  opacity: 0.12;
+  transition: opacity 110ms ease-out;
+}
+
+:root[data-shortcut-hints="Mod"] .detail-toolbar .has-hint:not(.segmented):has(> .v3-spatial-hint[data-chord^="Mod"]:not(.hide-on-bare-mod)) svg {
+  opacity: 0.12;
+  transition: opacity 110ms ease-out;
 }
 
 .v3-chord-hud {

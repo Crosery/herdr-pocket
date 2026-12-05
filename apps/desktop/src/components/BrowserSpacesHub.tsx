@@ -23,6 +23,7 @@ import {
   type BrowserSpace,
 } from "../lib/browserSpaces";
 import { trackBrowserThumbQuality } from "../lib/browserDiagTelemetry";
+import { evictBrowserHubSpace as evictBrowserHubSpaceFromStore } from "../lib/browserHubEvict";
 import { analyzePreviewPixels, isValidPreviewDimensions } from "../lib/browserPreviewGuard";
 import { readPortalAiBrowserPages } from "../lib/browserTabBadges";
 import { normalizeBrowserAddress } from "../lib/browserUx";
@@ -34,7 +35,13 @@ import {
 import { setConfig, useClientConfig } from "../lib/config";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { native, type CefTabSummary, type CookieSource } from "../lib/native";
-import { portalStore, reconcileHostAiBrowserPortals, removeAiBrowserSpacePortals } from "../lib/portalClient";
+import {
+  portalStore,
+  reconcileHostAiBrowserPortals,
+  removeAiBrowserSpacePortals,
+  subscribePortalFrames,
+} from "../lib/portalClient";
+import { computeCoverFrameRect } from "../lib/portalStageCoords";
 import { rpcCall } from "../lib/relay";
 import { createStore, liveStore } from "../lib/store";
 import {
@@ -48,6 +55,7 @@ import {
   shellStore,
   tabLeaves,
 } from "../shell/shellStore";
+import { AiBrowserCursorOverlay } from "./AiBrowserCursorOverlay";
 import { BrowserTabIndexStrip } from "./BrowserTabIndexStrip";
 import {
   BrowserHistoryPopover,
@@ -273,6 +281,20 @@ function isBlankOrLocalPreviewUrl(rawUrl?: string): boolean {
   return lower === "about:blank" || lower.startsWith("about:") || lower.startsWith("file://");
 }
 
+/**
+ * Immediately evicts a closed or deleted space from `browserHubCacheStore.spacesByHost`
+ * and emits `browser.hub.cache_evict` telemetry so topbar badges never linger at stale counts.
+ */
+export function evictBrowserHubSpace(
+  hostId: string,
+  spaceId: string,
+  trigger: "portal_closed" | "user_delete" | "host_offline" | "poll_reconcile" = "portal_closed",
+): boolean {
+  return evictBrowserHubSpaceFromStore(browserHubCacheStore, hostId, spaceId, {
+    reason: trigger,
+  }).existed;
+}
+
 /** Short-lived deletion tombstones (`hostId:spaceId -> expiresAt`) so in-flight 15s polls cannot resurrect deleted cards. */
 const deletedHubSpaceTombstones = new Map<string, number>();
 const DELETED_TOMBSTONE_TTL_MS = 60_000;
@@ -374,19 +396,24 @@ interface SpacePreviewCardProps {
   index: number;
   entry: HubSpaceEntry;
   closing: boolean;
+  docHidden: boolean;
+  previewMode: boolean;
   onOpen: (entry: HubSpaceEntry) => void;
   onSplitOpen: (entry: HubSpaceEntry) => void;
   onCloseSpace: (entry: HubSpaceEntry) => void;
 }
 
 const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardProps) {
-  const { index, entry, closing, onOpen, onSplitOpen, onCloseSpace } = props;
+  const { index, entry, closing, docHidden, previewMode, onOpen, onSplitOpen, onCloseSpace } = props;
   const { space } = entry;
   const portalId = space.portalId || `ptl-aib-${space.id}`;
-  // Subscribe only to this card's own screencast frame so live frames never re-render the Hub or sibling cards.
+  // Subscribe only to this card's own screencast frame and live portal state so updates never re-render sibling cards.
   const frame = portalStore.use((s) => (entry.engineKind === "native" ? undefined : s.framesById[portalId]));
+  const livePortal = portalStore.use((s) => (entry.engineKind === "native" ? undefined : s.itemsById[portalId]));
   const liveFrameSrc = frame?.data ? `data:${frame.mime || "image/jpeg"};base64,${frame.data}` : null;
   const [imgFailed, setImgFailed] = useState(false);
+  const previewRef = useRef<HTMLDivElement | null>(null);
+  const [previewDims, setPreviewDims] = useState<{ w: number; h: number }>({ w: 280, h: 175 });
   const activePage = space.pages.find((p) => p.active) ?? space.pages[0];
   const hasNavigatedPreviewPage = !isBlankOrLocalPreviewUrl(activePage?.url);
   const imgSrc =
@@ -394,9 +421,50 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
       ? liveFrameSrc || (space.previewDataUrl && space.previewDataUrl.startsWith("data:image/") ? space.previewDataUrl : null)
       : null;
 
+  const effectiveOwnership = livePortal?.aiBrowserOwnership ?? space.ownership;
+  const effectiveCursor = livePortal !== undefined ? livePortal.aiBrowserCursor : space.cursor;
+
   useEffect(() => {
     setImgFailed(false);
   }, [liveFrameSrc, space.previewDataUrl]);
+
+  // Measure card preview box for exact cover-fit cursor projection
+  useEffect(() => {
+    if (typeof ResizeObserver === "undefined") return;
+    const el = previewRef.current;
+    if (!el) return;
+    const measure = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        const w = Math.round(r.width);
+        const h = Math.round(r.height);
+        setPreviewDims((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+      }
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Stream live frames at modest cadence for active AI cards while Hub is visible
+  useEffect(() => {
+    if (previewMode || entry.engineKind === "native" || docHidden) return;
+    if (effectiveOwnership !== "agentWorking" && effectiveOwnership !== "agentHandoff") return;
+    if (!entry.hostId || entry.hostId === "__local__") return;
+    return subscribePortalFrames(entry.hostId, portalId, {
+      fps: 8,
+      maxWidth: 480,
+      quality: 48,
+    });
+  }, [docHidden, effectiveOwnership, entry.engineKind, entry.hostId, portalId, previewMode]);
+
+  const contentW = frame?.width || effectiveCursor?.viewportW || livePortal?.width || 1280;
+  const contentH = frame?.height || effectiveCursor?.viewportH || livePortal?.height || 820;
+  const coverStageRect = useMemo(
+    () => computeCoverFrameRect(previewDims.w, previewDims.h, contentW, contentH),
+    [contentH, contentW, previewDims.h, previewDims.w],
+  );
 
   const handlePreviewImageLoad = useCallback(
     (e: React.SyntheticEvent<HTMLImageElement>) => {
@@ -475,9 +543,9 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
     [liveFrameSrc, space.id, space.previewDataUrl],
   );
 
-  const isHandoff = space.ownership === "agentHandoff";
-  const isWorking = space.ownership === "agentWorking";
-  const isUserTakenOverAi = space.ownership === "user" && space.kind === "ai";
+  const isHandoff = effectiveOwnership === "agentHandoff";
+  const isWorking = effectiveOwnership === "agentWorking";
+  const isUserTakenOverAi = effectiveOwnership === "user" && space.kind === "ai";
   const domain = shortHostFromUrl(activePage?.url);
   const pageTitle =
     activePage?.title && activePage.title !== "新标签页"
@@ -491,8 +559,11 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
 
   return (
     <article
-      className={`bhub-card${isHandoff ? " is-handoff" : ""}`}
+      className={`bhub-card${isWorking ? " is-working" : ""}${isHandoff ? " is-handoff" : ""}${
+        isUserTakenOverAi ? " is-user" : ""
+      }`}
       data-testid={`browser-space-card-${space.id}`}
+      data-ownership={effectiveOwnership}
     >
       <button
         type="button"
@@ -500,7 +571,7 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
         onClick={() => onOpen(entry)}
       >
         <div className="ego-hub-card-ring">
-          <div className="bhub-preview">
+          <div className="bhub-preview" ref={previewRef}>
             {imgSrc ? (
               <img
                 className="bhub-preview-img"
@@ -541,6 +612,18 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
                 </div>
               </div>
             )}
+            {entry.engineKind !== "native" ? (
+              <AiBrowserCursorOverlay
+                cursor={effectiveCursor}
+                ownership={effectiveOwnership}
+                stageRect={coverStageRect}
+                surface="hub"
+                spaceId={space.id}
+                portalId={portalId}
+                pageKey={activePage?.label ?? space.activePage}
+                hidden={docHidden}
+              />
+            ) : null}
           </div>
         </div>
 
@@ -649,6 +732,9 @@ export function BrowserSpacesHub({
   const [closingKey, setClosingKey] = useState<string | null>(null);
   const [liveCefRunning, setLiveCefRunning] = useState(false);
   const [liveCefTabs, setLiveCefTabs] = useState<CefTabSummary[]>([]);
+  const [docHidden, setDocHidden] = useState<boolean>(
+    typeof document !== "undefined" ? Boolean(document.hidden) : false,
+  );
 
   // Create new space modal, history popover & close confirmation modal state
   const historyState = sharedBrowserHistoryStore.use((s) => s);
@@ -769,8 +855,11 @@ export function BrowserSpacesHub({
       void doRefresh(true);
     }, 30_000);
     const onVisible = () => {
-      if (typeof document !== "undefined" && !document.hidden) {
-        void doRefresh(true);
+      if (typeof document !== "undefined") {
+        setDocHidden(Boolean(document.hidden));
+        if (!document.hidden) {
+          void doRefresh(true);
+        }
       }
     };
     if (typeof document !== "undefined") {
@@ -859,6 +948,7 @@ export function BrowserSpacesHub({
               statusText: livePortal.aiBrowserStatusText ?? rawSpace.statusText,
               activePage: livePortal.aiBrowserPageLabel ?? rawSpace.activePage,
               networkCount: livePortal.aiBrowserNetworkCount ?? rawSpace.networkCount,
+              cursor: livePortal.aiBrowserCursor,
             }
           : rawSpace;
         out.push({
@@ -940,6 +1030,7 @@ export function BrowserSpacesHub({
               kind: "ai",
               ownership: livePortal?.aiBrowserOwnership ?? "user",
               ...(livePortal?.aiBrowserStatusText ? { statusText: livePortal.aiBrowserStatusText } : {}),
+              ...(livePortal?.aiBrowserCursor ? { cursor: livePortal.aiBrowserCursor } : {}),
               portalId,
               activePage: livePortal?.aiBrowserPageLabel ?? pages[0]?.label ?? "p1",
               pages,
@@ -1003,6 +1094,7 @@ export function BrowserSpacesHub({
           kind: "ai",
           ownership: livePortal?.aiBrowserOwnership ?? "user",
           ...(livePortal?.aiBrowserStatusText ? { statusText: livePortal.aiBrowserStatusText } : {}),
+          ...(livePortal?.aiBrowserCursor ? { cursor: livePortal.aiBrowserCursor } : {}),
           ...(primary.ephemeral ? { profileId: `ephemeral-${spaceId}`, profileLabel: "临时隔离" } : {}),
           portalId,
           activePage: livePortal?.aiBrowserPageLabel ?? "p1",
@@ -1712,6 +1804,8 @@ export function BrowserSpacesHub({
                 index={idx}
                 entry={entry}
                 closing={closingKey === `${entry.hostId}:${entry.space.id}`}
+                docHidden={docHidden}
+                previewMode={Boolean(previewSpaces)}
                 onOpen={handleOpenSpaceDefault}
                 onSplitOpen={handleOpenSpaceSplit}
                 onCloseSpace={handleRequestCloseSpace}

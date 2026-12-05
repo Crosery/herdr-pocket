@@ -9,17 +9,27 @@ import type {
   BrowserSpaceOwnership,
   BrowserSpacePageSummary,
   BrowserSpaceSummary,
+  LogLevel,
   PortalFramePayload,
   PortalInputAction,
   RpcMethods,
   RpcResult,
 } from "@herdr-pocket/protocol";
 import { stateDir } from "@herdr-pocket/update";
+import { clipChars, redactLine, type LogBuffer } from "./logbuf.ts";
 import { CdpBrowserPool, CdpSession, findChromiumBinary, type CdpPageEvent, type PopupTargetInfo } from "./portal/cdpBrowser.ts";
+
+export type AiBrowserLogFn = (
+  level: LogLevel,
+  kind: string,
+  msg: string,
+  data?: Record<string, unknown>,
+) => void;
 
 export interface AiBrowserEngineHooks {
   onSpaceChanged?: (space: BrowserSpaceSummary, session: CdpSession | null, agentKey?: string) => void;
   onSpaceClosed?: (spaceId: string) => void;
+  onLog?: AiBrowserLogFn;
 }
 
 /**
@@ -211,7 +221,7 @@ function makeEngineError(code: string, message: string): Error & { code: string 
 /** In-page helper source (selectors, snapshot, select). Exported for tests. */
 export function buildPageHelperBootstrap(): string {
   return `(function(){
-    if (window.__hpCdpHelper && window.__hpCdpHelper.__v === 4) return window.__hpCdpHelper;
+    if (window.__hpCdpHelper && window.__hpCdpHelper.__v === 5) return window.__hpCdpHelper;
     var st = { refs: new Map(), next: 1 };
 
     function isVisible(el) {
@@ -552,6 +562,22 @@ export function buildPageHelperBootstrap(): string {
       };
     }
 
+    function selectGeo(el) {
+      if (el && el.scrollIntoView) {
+        try { el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); } catch (_) {}
+      }
+      var r = el && el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (!r) return {};
+      return {
+        x: Math.round(r.left + r.width / 2),
+        y: Math.round(r.top + r.height / 2),
+        box: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
+        viewportW: window.innerWidth || 1280,
+        viewportH: window.innerHeight || 820,
+        label: elemLabel(el),
+      };
+    }
+
     function selectOptions(el, specs) {
       var opts = el.options || [];
       if (specs.length > 1 && !el.multiple) {
@@ -575,13 +601,14 @@ export function buildPageHelperBootstrap(): string {
         if (hit < 0) return { ok: false, error: '未找到匹配选项：' + JSON.stringify(sp) };
         picks.push(hit);
       }
+      var geo = selectGeo(el);
       for (var j = 0; j < opts.length; j++) opts[j].selected = picks.indexOf(j) >= 0;
       if (!picks.length && !el.multiple) el.selectedIndex = -1;
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
       var values = [];
       for (var k = 0; k < opts.length; k++) if (opts[k].selected) values.push(opts[k].value);
-      return { ok: true, value: el.multiple ? JSON.stringify(values) : (values[0] || ''), values: values, url: location.href, title: document.title || '' };
+      return Object.assign({ ok: true, value: el.multiple ? JSON.stringify(values) : (values[0] || ''), values: values, url: location.href, title: document.title || '' }, geo);
     }
 
     function selectOption(target, val, specs) {
@@ -617,13 +644,14 @@ export function buildPageHelperBootstrap(): string {
         if (opts[idx]) { el.selectedIndex = idx; matched = true; }
       }
       if (!matched) return { ok: false, error: '未找到匹配选项：' + want };
+      var geo = selectGeo(el);
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
-      return { ok: true, value: el.value, url: location.href, title: document.title || '' };
+      return Object.assign({ ok: true, value: el.value, url: location.href, title: document.title || '' }, geo);
     }
 
     window.__hpCdpHelper = {
-      __v: 4,
+      __v: 5,
       snapshot: snapshot,
       locateForAction: locateForAction,
       selectOption: selectOption,
@@ -662,6 +690,8 @@ export class AiBrowserEngine {
   private activeSpaceId: string | null = null;
   private nextSpaceSeq = 1;
   private hooks: AiBrowserEngineHooks;
+  private logFn: AiBrowserLogFn | null = null;
+  private logBuffer: LogBuffer | null = null;
   private popupWaiters = new Map<
     string,
     Array<{
@@ -676,8 +706,16 @@ export class AiBrowserEngine {
   private unsubPopup: () => void;
   private unsubDestroyed: () => void;
 
-  constructor(opts?: { pool?: CdpBrowserPool; profileRoot?: string; hooks?: AiBrowserEngineHooks }) {
+  constructor(opts?: {
+    pool?: CdpBrowserPool;
+    profileRoot?: string;
+    hooks?: AiBrowserEngineHooks;
+    onLog?: AiBrowserLogFn;
+    logBuffer?: LogBuffer;
+  }) {
     this.hooks = opts?.hooks ?? {};
+    this.logFn = opts?.onLog ?? null;
+    this.logBuffer = opts?.logBuffer ?? null;
     this.pool =
       opts?.pool ??
       new CdpBrowserPool(opts?.profileRoot ?? join(stateDir(), "ai-browser"), {
@@ -694,6 +732,191 @@ export class AiBrowserEngine {
 
   setHooks(hooks: AiBrowserEngineHooks): void {
     this.hooks = hooks;
+  }
+
+  setLogger(fn: AiBrowserLogFn | null, logBuffer?: LogBuffer | null): void {
+    this.logFn = fn;
+    if (logBuffer !== undefined) this.logBuffer = logBuffer;
+  }
+
+  hasLogger(): boolean {
+    return Boolean(this.logFn || this.logBuffer || this.hooks.onLog);
+  }
+
+  private emitLog(level: LogLevel, kind: string, msg: string, data?: Record<string, unknown>): void {
+    if (!this.hooks.onLog && !this.logFn && !this.logBuffer) return;
+    const safeMsg = clipChars(redactLine(msg.replace(/\s+/g, " ").trim()), 400);
+    let safeData: Record<string, unknown> | undefined;
+    if (data) {
+      const out: Record<string, unknown> = {};
+      let count = 0;
+      for (const [k, v] of Object.entries(data)) {
+        if (v === undefined) continue;
+        if (/(token|secret|password|authorization|cookie|apikey|api_key)/i.test(k)) {
+          out[k] = "[REDACTED]";
+        } else if (typeof v === "string") {
+          out[k] = clipChars(redactLine(v), 240);
+        } else {
+          out[k] = v;
+        }
+        count += 1;
+      }
+      if (count > 0) safeData = out;
+    }
+    this.hooks.onLog?.(level, kind, safeMsg, safeData);
+    this.logFn?.(level, kind, safeMsg, safeData);
+    this.logBuffer?.push(level, kind, safeMsg, safeData);
+  }
+
+  private emitSpaceLifecycleLog(
+    event: "created" | "finished" | "destroyed",
+    sp: ManagedSpace,
+    extra?: Record<string, unknown>,
+  ): void {
+    const reason = typeof extra?.reason === "string" && extra.reason ? ` (${extra.reason})` : "";
+    this.emitLog("info", "browser.space.lifecycle", `space ${event} ${sp.id}${reason}`, {
+      event,
+      spaceId: sp.id,
+      kind: sp.kind,
+      ownership: sp.ownership,
+      ...(sp.agentKey ? { agentKey: sp.agentKey } : {}),
+      ...extra,
+    });
+  }
+
+  private emitSpaceFinishLogs(
+    sp: ManagedSpace,
+    actor: "user" | "agent",
+    keptPages: number,
+    prevOwnership?: BrowserSpaceOwnership,
+  ): void {
+    this.emitSpaceLifecycleLog("finished", sp, { actor, keptPages });
+    if (keptPages > 0 && prevOwnership && prevOwnership !== "user") {
+      this.emitOwnershipTransitionLog("finished", sp, prevOwnership, "user", { actor });
+    }
+  }
+
+  private emitOwnershipTransitionLog(
+    event: "handoff" | "takeover" | "resume" | "finished",
+    sp: ManagedSpace,
+    from: BrowserSpaceOwnership,
+    to: BrowserSpaceOwnership,
+    extra?: Record<string, unknown>,
+  ): void {
+    this.emitLog("info", "browser.ownership.transition", `${event} ${sp.id} (${from} -> ${to})`, {
+      event,
+      spaceId: sp.id,
+      from,
+      to,
+      ...(sp.agentKey ? { agentKey: sp.agentKey } : {}),
+      ...extra,
+    });
+  }
+
+  private clearSpaceCursors(sp: ManagedSpace): void {
+    sp.cursor = undefined;
+    for (const pg of sp.pages) {
+      const pgSess = this.pool.get(pg.portalKey);
+      if (pgSess && typeof pgSess.setCursorOverlay === "function") {
+        pgSess.setCursorOverlay(null);
+      }
+    }
+  }
+
+  private hasAnySessionCursor(sp: ManagedSpace): boolean {
+    if (sp.cursor) return true;
+    for (const pg of sp.pages) {
+      const pgSess = this.pool.get(pg.portalKey);
+      if (pgSess && typeof pgSess.getCursorOverlay === "function" && pgSess.getCursorOverlay()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private recordCursorOverlay(
+    sp: ManagedSpace,
+    curSess: CdpSession,
+    opts: {
+      x: number;
+      y: number;
+      fromX?: number;
+      fromY?: number;
+      viewportW?: number;
+      viewportH?: number;
+      box?: { x: number; y: number; width: number; height: number };
+      label: string;
+      op: string;
+    },
+  ): BrowserCursorOverlay {
+    const overlay: BrowserCursorOverlay = {
+      x: Math.round(opts.x),
+      y: Math.round(opts.y),
+      ...(opts.fromX !== undefined && Number.isFinite(opts.fromX) ? { fromX: Math.round(opts.fromX) } : {}),
+      ...(opts.fromY !== undefined && Number.isFinite(opts.fromY) ? { fromY: Math.round(opts.fromY) } : {}),
+      viewportW: opts.viewportW ?? curSess.viewportW ?? 1280,
+      viewportH: opts.viewportH ?? curSess.viewportH ?? 820,
+      ...(opts.box ? { box: opts.box } : {}),
+      label: opts.label,
+      op: opts.op,
+      at: Date.now(),
+    };
+    sp.cursor = overlay;
+    sp.statusText = opts.label;
+    if (typeof curSess.setCursorOverlay === "function") {
+      curSess.setCursorOverlay(overlay);
+    }
+    this.emitSpaceChanged(sp);
+    return overlay;
+  }
+
+  private async locateActiveElementGeo(
+    sess: CdpSession,
+  ): Promise<{
+    x: number;
+    y: number;
+    box?: { x: number; y: number; width: number; height: number };
+    viewportW?: number;
+    viewportH?: number;
+  } | null> {
+    if (typeof sess.evalJson !== "function") return null;
+    try {
+      const res = await sess.evalJson<{
+        found?: boolean;
+        x?: number;
+        y?: number;
+        box?: { x: number; y: number; width: number; height: number };
+        viewportW?: number;
+        viewportH?: number;
+      } | null>(
+        `(function(){
+          var el = document.activeElement;
+          if (!el || el === document.body || el === document.documentElement || !el.getBoundingClientRect) return null;
+          var r = el.getBoundingClientRect();
+          if (!(r.width >= 2 && r.height >= 2)) return null;
+          return {
+            found: true,
+            x: Math.round(r.left + r.width / 2),
+            y: Math.round(r.top + r.height / 2),
+            box: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
+            viewportW: window.innerWidth || 1280,
+            viewportH: window.innerHeight || 820,
+          };
+        })()`,
+      );
+      if (res?.found && typeof res.x === "number" && typeof res.y === "number") {
+        return {
+          x: res.x,
+          y: res.y,
+          ...(res.box ? { box: res.box } : {}),
+          ...(typeof res.viewportW === "number" ? { viewportW: res.viewportW } : {}),
+          ...(typeof res.viewportH === "number" ? { viewportH: res.viewportH } : {}),
+        };
+      }
+    } catch {
+      // best effort only
+    }
+    return null;
   }
 
   private async withPageWriteLock<T>(spaceId: string, pageLabel: string, fn: () => Promise<T>): Promise<T> {
@@ -862,6 +1085,7 @@ export class AiBrowserEngine {
     };
     this.spaces.set(sp.id, sp);
     this.activeSpaceId = sp.id;
+    this.emitSpaceLifecycleLog("created", sp, { profileId: sp.profileId });
     return sp;
   }
 
@@ -1014,8 +1238,8 @@ export class AiBrowserEngine {
     }
   }
 
-  private teardownSpace(sp: ManagedSpace): void {
-    sp.cursor = undefined;
+  private teardownSpace(sp: ManagedSpace, reason?: string): void {
+    this.clearSpaceCursors(sp);
     sp.lastPreviewDataUrl = undefined;
     sp.lastPreviewAt = undefined;
     sp.pendingViewport = undefined;
@@ -1025,6 +1249,7 @@ export class AiBrowserEngine {
     this.recentPopupsBySpace.delete(sp.id);
     this.rejectPopupWaiters(sp.id, `浏览器空间 ${sp.id} 已关闭`);
     if (this.activeSpaceId === sp.id) this.activeSpaceId = this.spaces.keys().next().value ?? null;
+    this.emitSpaceLifecycleLog("destroyed", sp, reason ? { reason } : undefined);
     this.hooks.onSpaceClosed?.(sp.id);
   }
 
@@ -1143,6 +1368,7 @@ export class AiBrowserEngine {
       });
       ownerSpace.pages.push(pg);
       ownerSpace.activePage = label;
+      this.clearSpaceCursors(ownerSpace);
       ownerSpace.revision += 1;
       ownerSpace.updatedAt = Date.now();
 
@@ -1171,12 +1397,12 @@ export class AiBrowserEngine {
       const [removed] = sp.pages.splice(idx, 1);
       removed?.unsubNet?.();
       if (sp.pages.length === 0) {
-        this.teardownSpace(sp);
+        this.teardownSpace(sp, "target_destroyed");
         break;
       }
       if (sp.activePage === removed?.label) {
         sp.activePage = sp.pages[sp.pages.length - 1]?.label ?? "p1";
-        sp.cursor = undefined;
+        this.clearSpaceCursors(sp);
         sp.lastPreviewDataUrl = undefined;
         sp.lastPreviewAt = undefined;
       }
@@ -1307,6 +1533,7 @@ export class AiBrowserEngine {
       input.type === "text" ||
       input.type === "navigate";
     if (sp && isActiveHumanEdit && sp.ownership !== "user") {
+      const prevOwnership = sp.ownership;
       sp.ownership = "user";
       sp.statusText = "你已接管";
       sp.handoffReason = undefined;
@@ -1321,9 +1548,11 @@ export class AiBrowserEngine {
       sp.revision += 1;
       ownershipChanged = true;
       transferredToUser = true;
-    } else if (sp && isActiveHumanEdit && sp.cursor) {
+      this.emitOwnershipTransitionLog("takeover", sp, prevOwnership, "user", { actor: "user", trigger: "portal_input" });
+    } else if (sp && isActiveHumanEdit && (sp.cursor || this.hasAnySessionCursor(sp))) {
       sp.cursor = undefined;
       if (typeof sess.setCursorOverlay === "function") sess.setCursorOverlay(null);
+      this.clearSpaceCursors(sp);
       ownershipChanged = true;
     }
     const prevUrl = sess.url;
@@ -1790,6 +2019,7 @@ export class AiBrowserEngine {
             spaceRef.lastViewport = reqVp;
             spaceRef.pendingViewport = reqVp;
           }
+          this.clearSpaceCursors(spaceRef);
           const { page: pg, sess, created } = await this.ensurePage(
             spaceRef,
             params.page,
@@ -1827,6 +2057,7 @@ export class AiBrowserEngine {
             }
           }
 
+          this.clearSpaceCursors(spaceRef);
           spaceRef.statusText = params.label || `已打开 ${pg.title || pg.url}`;
           spaceRef.updatedAt = Date.now();
           this.activeSpaceId = spaceRef.id;
@@ -1856,6 +2087,11 @@ export class AiBrowserEngine {
           if (this.activeSpaceId === spaceRef.id) {
             this.activeSpaceId = this.spaces.keys().next().value ?? null;
           }
+          this.emitSpaceLifecycleLog("destroyed", spaceRef, { reason: "open_failed" });
+        } else if (this.spaces.has(spaceRef.id) && this.hasAnySessionCursor(spaceRef)) {
+          this.clearSpaceCursors(spaceRef);
+          spaceRef.updatedAt = Date.now();
+          this.emitSpaceChanged(spaceRef);
         }
         throw err;
       }
@@ -1872,66 +2108,49 @@ export class AiBrowserEngine {
     if (op === "finish") {
       const preErr = this.checkFinishGuard(sp, label, isUserActor, params.actor, reqAgentKey);
       if (preErr) return preErr;
-
-      return this.withSpaceLocks(
-        sp.id,
-        sp.pages.map((p) => p.label),
-        async () => {
-          if (!this.spaces.has(sp.id)) {
-            throw makeEngineError("not_found", `浏览器空间 ${sp.id} 不存在`);
-          }
-          const revErr = this.checkExpectedRevision(sp, label, params.expectedRevision);
-          if (revErr) return revErr;
-          const guardErr = this.checkFinishGuard(sp, label, isUserActor, params.actor, reqAgentKey);
-          if (guardErr) return guardErr;
-
-          if (isUserActor) {
-            this.closeSpacePages(sp, sp.pages);
-            this.teardownSpace(sp);
-            return {
-              ok: true,
-              spaceId: sp.id,
-              page: label,
-              ownership: "user",
-              revision: sp.revision,
-              note: "已关闭浏览器空间",
-            };
-          }
-
-          const keep = new Set(params.keep ?? []);
-          const toClose = sp.pages.filter((p) => p.openedBy !== "user" && !keep.has(p.label));
-          this.closeSpacePages(sp, toClose);
-          sp.pages = sp.pages.filter((p) => p.openedBy === "user" || keep.has(p.label));
-          sp.cursor = undefined;
-          if (sp.pages.length === 0) {
-            this.teardownSpace(sp);
-          } else {
-            sp.ownership = "user";
-            sp.ownerAgentId = undefined;
-            sp.statusText = undefined;
-            sp.handoffReason = undefined;
-            for (const pg of sp.pages) {
-              const curSess = this.pool.get(pg.portalKey);
-              if (curSess && typeof curSess.setCursorOverlay === "function") curSess.setCursorOverlay(null);
-            }
-            sp.revision += 1;
-            if (!sp.pages.some((p) => p.label === sp.activePage)) {
-              sp.activePage = sp.pages[0]!.label;
-            }
-            await this.flushPendingViewport(sp);
-            sp.updatedAt = Date.now();
-            this.emitSpaceChanged(sp);
-          }
-          return {
-            ok: true,
-            spaceId: sp.id,
-            page: sp.pages.length ? sp.activePage : label,
-            ownership: "user",
-            revision: sp.revision,
-            note: "已结束本次 AI 浏览任务空间",
-          };
-        },
-      );
+      return this.withSpaceLocks(sp.id, sp.pages.map((p) => p.label), async () => {
+        if (!this.spaces.has(sp.id)) throw makeEngineError("not_found", `浏览器空间 ${sp.id} 不存在`);
+        const revErr = this.checkExpectedRevision(sp, label, params.expectedRevision);
+        if (revErr) return revErr;
+        const guardErr = this.checkFinishGuard(sp, label, isUserActor, params.actor, reqAgentKey);
+        if (guardErr) return guardErr;
+        if (isUserActor) {
+          this.closeSpacePages(sp, sp.pages);
+          this.emitSpaceFinishLogs(sp, "user", 0);
+          this.teardownSpace(sp, "user_finish");
+          return { ok: true, spaceId: sp.id, page: label, ownership: "user", revision: sp.revision, note: "已关闭浏览器空间" };
+        }
+        const prevOwnership = sp.ownership;
+        const keep = new Set(params.keep ?? []);
+        const toClose = sp.pages.filter((p) => p.openedBy !== "user" && !keep.has(p.label));
+        this.closeSpacePages(sp, toClose);
+        sp.pages = sp.pages.filter((p) => p.openedBy === "user" || keep.has(p.label));
+        sp.cursor = undefined;
+        if (sp.pages.length === 0) {
+          this.emitSpaceFinishLogs(sp, "agent", 0);
+          this.teardownSpace(sp, "agent_finish");
+        } else {
+          sp.ownership = "user";
+          sp.ownerAgentId = undefined;
+          sp.statusText = undefined;
+          sp.handoffReason = undefined;
+          for (const pg of sp.pages) { const s = this.pool.get(pg.portalKey); if (s?.setCursorOverlay) s.setCursorOverlay(null); }
+          sp.revision += 1;
+          if (!sp.pages.some((p) => p.label === sp.activePage)) sp.activePage = sp.pages[0]!.label;
+          await this.flushPendingViewport(sp);
+          sp.updatedAt = Date.now();
+          this.emitSpaceFinishLogs(sp, "agent", sp.pages.length, prevOwnership);
+          this.emitSpaceChanged(sp);
+        }
+        return {
+          ok: true,
+          spaceId: sp.id,
+          page: sp.pages.length ? sp.activePage : label,
+          ownership: "user",
+          revision: sp.revision,
+          note: "已结束本次 AI 浏览任务空间",
+        };
+      });
     }
 
     if (op === "handoff") {
@@ -1941,17 +2160,18 @@ export class AiBrowserEngine {
         const freezeErr = this.checkTakeoverFreeze(sp, label, params.actor);
         if (freezeErr) return freezeErr;
       }
+      const prevOwnership = sp.ownership;
       sp.ownership = "agentHandoff";
       sp.handoffReason = params.reason || "需要用户手动完成当前操作";
       sp.statusText = "等待你的操作";
-      sp.cursor = undefined;
-      for (const pg of sp.pages) {
-        const curSess = this.pool.get(pg.portalKey);
-        if (curSess && typeof curSess.setCursorOverlay === "function") curSess.setCursorOverlay(null);
-      }
+      this.clearSpaceCursors(sp);
       await this.flushPendingViewport(sp);
       sp.revision += 1;
       sp.updatedAt = Date.now();
+      this.emitOwnershipTransitionLog("handoff", sp, prevOwnership, "agentHandoff", {
+        actor: isUserActor ? "user" : "agent",
+        reason: sp.handoffReason,
+      });
       this.emitSpaceChanged(sp);
       const curPg = sp.pages.find((p) => p.label === sp.activePage);
       return {
@@ -1974,27 +2194,18 @@ export class AiBrowserEngine {
         const leaseErr = this.checkLeaseConflict(sp, label, params.actor, reqAgentKey);
         if (leaseErr) return leaseErr;
       }
+      const prev = sp.ownership;
       sp.ownership = "user";
       sp.handoffReason = undefined;
       sp.statusText = "已由你接管";
       sp.cursor = undefined;
-      for (const pg of sp.pages) {
-        const curSess = this.pool.get(pg.portalKey);
-        if (curSess && typeof curSess.setCursorOverlay === "function") curSess.setCursorOverlay(null);
-      }
+      for (const pg of sp.pages) { const s = this.pool.get(pg.portalKey); if (s?.setCursorOverlay) s.setCursorOverlay(null); }
       await this.flushPendingViewport(sp);
       sp.revision += 1;
       sp.updatedAt = Date.now();
+      this.emitOwnershipTransitionLog("takeover", sp, prev, "user", { actor: isUserActor ? "user" : "agent" });
       this.emitSpaceChanged(sp);
-      return {
-        ok: true,
-        spaceId: sp.id,
-        page: label,
-        portalId: sp.portalId,
-        ownership: "user",
-        revision: sp.revision,
-        note: "已切换到用户手动接管模式",
-      };
+      return { ok: true, spaceId: sp.id, page: label, portalId: sp.portalId, ownership: "user", revision: sp.revision, note: "已切换到用户手动接管模式" };
     }
 
     if (op === "resume") {
@@ -2013,6 +2224,7 @@ export class AiBrowserEngine {
           note: "当前空间由用户接管或等待人工协助，仅可由用户主动交还控制权",
         };
       }
+      const prevOwnership = sp.ownership;
       sp.ownership = "agentWorking";
       sp.handoffReason = undefined;
       if (reqAgentKey && (!sp.ownerAgentId || !isUserActor)) {
@@ -2022,6 +2234,7 @@ export class AiBrowserEngine {
       sp.statusText = params.label || "已交还 AI 继续";
       sp.revision += 1;
       sp.updatedAt = Date.now();
+      this.emitOwnershipTransitionLog("resume", sp, prevOwnership, "agentWorking", { actor: isUserActor ? "user" : "agent" });
       this.emitSpaceChanged(sp);
       return {
         ok: true,
@@ -2078,9 +2291,21 @@ export class AiBrowserEngine {
             hit.unsubNet?.();
             this.pool.close(hit.portalKey);
             sp.pages = sp.pages.filter((p) => p !== hit);
+            if (sp.pages.length === 0) {
+              this.teardownSpace(sp, "last_tab_closed");
+              return {
+                ok: true,
+                spaceId: sp.id,
+                page: hit.label,
+                portalId: sp.portalId,
+                ownership: sp.ownership,
+                revision: sp.revision,
+                tabs: [],
+              };
+            }
             if (sp.activePage === hit.label) {
               sp.activePage = sp.pages[sp.pages.length - 1]?.label ?? "p1";
-              sp.cursor = undefined;
+              this.clearSpaceCursors(sp);
               sp.lastPreviewDataUrl = undefined;
               sp.lastPreviewAt = undefined;
             }
@@ -2113,85 +2338,97 @@ export class AiBrowserEngine {
           if (freezeErr) return freezeErr;
         }
 
-        if (action === "open") {
-          const nextLabel = params.page?.trim() || `p${sp.nextPageNum++}`;
-          const targetUrl = params.url?.trim() || "about:blank";
-          const { page: npg, sess } = await this.ensurePage(
-            sp,
-            nextLabel,
-            targetUrl,
-            isUserActor ? "user" : "agent",
-          );
-          if (typeof this.pool.activateTarget === "function") {
-            await this.pool.activateTarget(npg.targetId);
-          }
-          if (typeof sess.bringToFront === "function") {
-            await sess.bringToFront();
-          }
-          await this.applySpaceViewportToSession(sp, sess);
-          sp.revision += 1;
-          sp.updatedAt = Date.now();
-          this.captureThumbnailAsync(sp, sess);
-          this.emitSpaceChanged(sp);
-          return {
-            ok: true,
-            spaceId: sp.id,
-            page: npg.label,
-            targetId: npg.targetId,
-            portalId: sp.portalId,
-            url: npg.url,
-            title: npg.title,
-            ownership: sp.ownership,
-            revision: sp.revision,
-            documentGeneration: npg.documentGeneration,
-            tabs: this.summarizeSpace(sp).pages,
-          };
-        }
-        if (action === "switch") {
-          const want = params.page?.trim() || params.target?.trim();
-          const hit = sp.pages.find((p) => p.label === want || p.targetId === want);
-          if (!hit) throw makeEngineError("not_found", `未找到页签：${want ?? ""}`);
-          sp.activePage = hit.label;
-          sp.revision += 1;
-          sp.updatedAt = Date.now();
-          const sess = this.pool.get(hit.portalKey);
-          if (sess) {
+        try {
+          if (action === "open") {
+            const nextLabel = params.page?.trim() || `p${sp.nextPageNum++}`;
+            const targetUrl = params.url?.trim() || "about:blank";
+            this.clearSpaceCursors(sp);
+            const { page: npg, sess } = await this.ensurePage(
+              sp,
+              nextLabel,
+              targetUrl,
+              isUserActor ? "user" : "agent",
+            );
             if (typeof this.pool.activateTarget === "function") {
-              await this.pool.activateTarget(hit.targetId);
+              await this.pool.activateTarget(npg.targetId);
             }
             if (typeof sess.bringToFront === "function") {
               await sess.bringToFront();
             }
             await this.applySpaceViewportToSession(sp, sess);
+            this.clearSpaceCursors(sp);
+            sp.revision += 1;
+            sp.updatedAt = Date.now();
             this.captureThumbnailAsync(sp, sess);
+            this.emitSpaceChanged(sp);
+            return {
+              ok: true,
+              spaceId: sp.id,
+              page: npg.label,
+              targetId: npg.targetId,
+              portalId: sp.portalId,
+              url: npg.url,
+              title: npg.title,
+              ownership: sp.ownership,
+              revision: sp.revision,
+              documentGeneration: npg.documentGeneration,
+              tabs: this.summarizeSpace(sp).pages,
+            };
           }
-          this.emitSpaceChanged(sp);
-          if (sess && typeof sess.captureOnce === "function") {
-            void sess.captureOnce(true).catch(() => {});
+          if (action === "switch") {
+            const want = params.page?.trim() || params.target?.trim();
+            const hit = sp.pages.find((p) => p.label === want || p.targetId === want);
+            if (!hit) throw makeEngineError("not_found", `未找到页签：${want ?? ""}`);
+            sp.activePage = hit.label;
+            this.clearSpaceCursors(sp);
+            sp.revision += 1;
+            sp.updatedAt = Date.now();
+            const sess = this.pool.get(hit.portalKey);
+            if (sess) {
+              if (typeof this.pool.activateTarget === "function") {
+                await this.pool.activateTarget(hit.targetId);
+              }
+              if (typeof sess.bringToFront === "function") {
+                await sess.bringToFront();
+              }
+              await this.applySpaceViewportToSession(sp, sess);
+              this.captureThumbnailAsync(sp, sess);
+            }
+            this.emitSpaceChanged(sp);
+            if (sess && typeof sess.captureOnce === "function") {
+              void sess.captureOnce(true).catch(() => {});
+            }
+            return {
+              ok: true,
+              spaceId: sp.id,
+              page: hit.label,
+              targetId: hit.targetId,
+              portalId: sp.portalId,
+              url: sess?.url ?? hit.url,
+              title: sess?.title ?? hit.title,
+              ownership: sp.ownership,
+              revision: sp.revision,
+              documentGeneration: hit.documentGeneration,
+              tabs: this.summarizeSpace(sp).pages,
+            };
           }
           return {
             ok: true,
             spaceId: sp.id,
-            page: hit.label,
-            targetId: hit.targetId,
+            page: sp.activePage,
             portalId: sp.portalId,
-            url: sess?.url ?? hit.url,
-            title: sess?.title ?? hit.title,
             ownership: sp.ownership,
             revision: sp.revision,
-            documentGeneration: hit.documentGeneration,
             tabs: this.summarizeSpace(sp).pages,
           };
+        } catch (err) {
+          if (this.spaces.has(sp.id) && this.hasAnySessionCursor(sp)) {
+            this.clearSpaceCursors(sp);
+            sp.updatedAt = Date.now();
+            this.emitSpaceChanged(sp);
+          }
+          throw err;
         }
-        return {
-          ok: true,
-          spaceId: sp.id,
-          page: sp.activePage,
-          portalId: sp.portalId,
-          ownership: sp.ownership,
-          revision: sp.revision,
-          tabs: this.summarizeSpace(sp).pages,
-        };
       });
     }
 
@@ -2281,6 +2518,7 @@ export class AiBrowserEngine {
       if (op === "navigate") {
         const targetUrl = params.url?.trim();
         if (!targetUrl) throw new Error("navigate 需要提供 url");
+        this.clearSpaceCursors(sp);
         const fastNav = params.fastOpen === true;
         const nav = await curSess.navigateTo(targetUrl, params.timeoutMs ?? 15_000, { fastOpen: fastNav });
         this.bumpPageGeneration(curPg, nav.url, nav.title || nav.url);
@@ -2303,6 +2541,7 @@ export class AiBrowserEngine {
       }
 
       if (op === "reload") {
+        this.clearSpaceCursors(sp);
         const fastNav = params.fastOpen === true;
         const nav = await curSess.reload(params.timeoutMs ?? 15_000, { fastOpen: fastNav });
         this.bumpPageGeneration(curPg, nav.url, nav.title || nav.url);
@@ -2323,6 +2562,7 @@ export class AiBrowserEngine {
       }
 
       if (op === "back" || op === "forward") {
+        this.clearSpaceCursors(sp);
         const fastNav = params.fastOpen === true;
         const nav = await curSess.goBackOrForward(op, 10_000, { fastOpen: fastNav });
         this.bumpPageGeneration(curPg, nav.url, nav.title || nav.url);
@@ -2422,6 +2662,33 @@ export class AiBrowserEngine {
         const staleErr = this.checkStaleRef(sp, curPg, curSess, params);
         if (staleErr) return staleErr;
         const target = params.target.trim();
+        const loc =
+          typeof curSess.evalJson === "function"
+            ? await curSess
+                .evalJson<ElementLocateResult>(
+                  `(${buildPageHelperBootstrap()}).locateForAction(${JSON.stringify(target)}, false)`,
+                )
+                .catch(() => null)
+            : null;
+        let emittedUploadCursor = false;
+        const uploadLabel = params.label || `上传文件 ${loc?.label || target}`.trim();
+        if (
+          loc?.found &&
+          typeof loc.x === "number" &&
+          typeof loc.y === "number" &&
+          (loc.box ? loc.box.width > 0 || loc.box.height > 0 : loc.x > 0 || loc.y > 0)
+        ) {
+          this.recordCursorOverlay(sp, curSess, {
+            x: loc.x,
+            y: loc.y,
+            viewportW: loc.viewportW ?? curSess.viewportW,
+            viewportH: loc.viewportH ?? curSess.viewportH,
+            ...(loc.box ? { box: loc.box } : {}),
+            label: uploadLabel,
+            op: "upload",
+          });
+          emittedUploadCursor = true;
+        }
         const needsHelperResolve =
           isRefTarget(target) ||
           /^(?:text=|loc=|xpath=|css=)/i.test(target) ||
@@ -2453,6 +2720,18 @@ export class AiBrowserEngine {
         } else {
           await curSess.setFileInputFiles(params.target, params.files);
         }
+        if (!emittedUploadCursor) {
+          const fx = sp.cursor?.x ?? Math.round((curSess.viewportW || 1280) / 2);
+          const fy = sp.cursor?.y ?? Math.round((curSess.viewportH || 820) / 2);
+          this.recordCursorOverlay(sp, curSess, {
+            x: fx,
+            y: fy,
+            viewportW: curSess.viewportW,
+            viewportH: curSess.viewportH,
+            label: uploadLabel,
+            op: "upload",
+          });
+        }
         return {
           ok: true,
           spaceId: sp.id,
@@ -2463,6 +2742,7 @@ export class AiBrowserEngine {
           ownership: sp.ownership,
           revision: sp.revision,
           documentGeneration: curPg.documentGeneration,
+          ...(sp.cursor ? { cursor: sp.cursor } : {}),
         };
       }
 
@@ -2770,12 +3050,26 @@ export class AiBrowserEngine {
       // Clear stale recent popups right before action so we only return popups spawned by THIS action
       this.recentPopupsBySpace.delete(sp.id);
 
-      const recordCursor = (x: number, y: number, viewportW: number, viewportH: number, actionLabel: string, box?: { x: number; y: number; width: number; height: number }) => {
-        const overlay: BrowserCursorOverlay = { x, y, viewportW, viewportH, ...(box ? { box } : {}), label: actionLabel, op, at: Date.now() };
-        sp.cursor = overlay;
-        sp.statusText = actionLabel;
-        curSess.setCursorOverlay(overlay);
-        this.emitSpaceChanged(sp);
+      const recordCursor = (
+        x: number,
+        y: number,
+        viewportW: number,
+        viewportH: number,
+        actionLabel: string,
+        box?: { x: number; y: number; width: number; height: number },
+        extra?: { fromX?: number; fromY?: number; op?: string },
+      ) => {
+        this.recordCursorOverlay(sp, curSess, {
+          x,
+          y,
+          ...(extra?.fromX !== undefined ? { fromX: extra.fromX } : {}),
+          ...(extra?.fromY !== undefined ? { fromY: extra.fromY } : {}),
+          viewportW,
+          viewportH,
+          ...(box ? { box } : {}),
+          label: actionLabel,
+          op: extra?.op ?? op,
+        });
       };
 
       if (op === "scroll") {
@@ -2809,7 +3103,11 @@ export class AiBrowserEngine {
 
       if (op === "drag") {
         if (params.x !== undefined && params.y !== undefined && params.toX !== undefined && params.toY !== undefined) {
-          recordCursor(params.toX, params.toY, curSess.viewportW, curSess.viewportH, params.label || "拖拽元素");
+          recordCursor(params.toX, params.toY, curSess.viewportW, curSess.viewportH, params.label || "拖拽元素", undefined, {
+            fromX: params.x,
+            fromY: params.y,
+            op: "drag",
+          });
           await curSess.dragPoints(params.x, params.y, params.toX, params.toY);
         } else {
           throw new Error("drag 需要提供 x, y, toX, toY 坐标");
@@ -2840,6 +3138,12 @@ export class AiBrowserEngine {
           error?: string;
           url?: string;
           title?: string;
+          x?: number;
+          y?: number;
+          box?: { x: number; y: number; width: number; height: number };
+          viewportW?: number;
+          viewportH?: number;
+          label?: string;
         }>(
           `(${buildPageHelperBootstrap()}).selectOption(${JSON.stringify(params.target ?? "")}, ${JSON.stringify(params.value ?? "")}, ${JSON.stringify(params.selectOptions ?? null)})`,
         );
@@ -2860,6 +3164,37 @@ export class AiBrowserEngine {
           };
         }
         if (!res?.ok) throw new Error(res?.error || "选择选项失败");
+        if (typeof res.x === "number" && typeof res.y === "number") {
+          recordCursor(
+            res.x,
+            res.y,
+            res.viewportW ?? curSess.viewportW,
+            res.viewportH ?? curSess.viewportH,
+            params.label || `选择 ${res.label || params.target || ""}`.trim(),
+            res.box,
+            { op: "select" },
+          );
+        } else {
+          const fallbackLoc =
+            typeof curSess.evalJson === "function" && params.target
+              ? await curSess
+                  .evalJson<ElementLocateResult>(
+                    `(${buildPageHelperBootstrap()}).locateForAction(${JSON.stringify(params.target)}, false)`,
+                  )
+                  .catch(() => null)
+              : null;
+          if (fallbackLoc?.found && typeof fallbackLoc.x === "number" && typeof fallbackLoc.y === "number") {
+            recordCursor(
+              fallbackLoc.x,
+              fallbackLoc.y,
+              fallbackLoc.viewportW ?? curSess.viewportW,
+              fallbackLoc.viewportH ?? curSess.viewportH,
+              params.label || `选择 ${fallbackLoc.label || params.target || ""}`.trim(),
+              fallbackLoc.box,
+              { op: "select" },
+            );
+          }
+        }
         void curSess.captureOnce(true).catch(() => {});
         return {
           ok: true,
@@ -2871,14 +3206,31 @@ export class AiBrowserEngine {
           ownership: sp.ownership,
           revision: sp.revision,
           documentGeneration: curPg.documentGeneration,
+          ...(sp.cursor ? { cursor: sp.cursor } : {}),
           value: res.value,
         };
       }
 
       if (op === "press" && !params.target) {
         const key = params.key || "Enter";
-        sp.statusText = params.label || `按键 ${key}`;
-        this.emitSpaceChanged(sp);
+        const actionLabel = params.label || `按键 ${key}`;
+        const activeGeo = await this.locateActiveElementGeo(curSess);
+        const cx = activeGeo?.x ?? sp.cursor?.x;
+        const cy = activeGeo?.y ?? sp.cursor?.y;
+        if (typeof cx === "number" && typeof cy === "number") {
+          recordCursor(
+            cx,
+            cy,
+            activeGeo?.viewportW ?? sp.cursor?.viewportW ?? curSess.viewportW,
+            activeGeo?.viewportH ?? sp.cursor?.viewportH ?? curSess.viewportH,
+            actionLabel,
+            activeGeo?.box ?? sp.cursor?.box,
+            { op: "press" },
+          );
+        } else {
+          sp.statusText = actionLabel;
+          this.emitSpaceChanged(sp);
+        }
         await curSess.pressKey(key);
         await delay(280);
         await curSess.refreshNavState();
@@ -2896,6 +3248,7 @@ export class AiBrowserEngine {
           ownership: sp.ownership,
           revision: sp.revision,
           documentGeneration: curPg.documentGeneration,
+          ...(sp.cursor ? { cursor: sp.cursor } : {}),
           ...(popups ? { popups } : {}),
           ...(curSess.getDialog() ? { dialog: curSess.getDialog()! } : {}),
         };
@@ -2950,14 +3303,20 @@ export class AiBrowserEngine {
         };
       }
       if (loc?.handoff) {
+        const prevOwnership = sp.ownership;
         sp.ownership = "agentHandoff";
         sp.handoffReason = loc.handoff;
         sp.statusText = "需要你协助完成验证/登录";
-        sp.cursor = undefined;
+        this.clearSpaceCursors(sp);
         if (typeof curSess.setCursorOverlay === "function") curSess.setCursorOverlay(null);
         await this.flushPendingViewport(sp, curSess);
         sp.revision += 1;
         sp.updatedAt = Date.now();
+        this.emitOwnershipTransitionLog("handoff", sp, prevOwnership, "agentHandoff", {
+          actor: "agent",
+          trigger: "auth_gate",
+          reason: loc.handoff,
+        });
         this.emitSpaceChanged(sp);
         return {
           ok: false,
@@ -3031,12 +3390,27 @@ export class AiBrowserEngine {
       };
     };
 
+    const runPageOpGuarded = async (curPg: ManagedPage, curSess: CdpSession): Promise<RpcResult<"browser.act">> => {
+      try {
+        return await runPageOp(curPg, curSess);
+      } catch (err) {
+        if (this.hasAnySessionCursor(sp)) {
+          this.clearSpaceCursors(sp);
+          if (this.spaces.has(sp.id)) {
+            sp.updatedAt = Date.now();
+            this.emitSpaceChanged(sp);
+          }
+        }
+        throw err;
+      }
+    };
+
     if (isReadOnly || op === "wait") {
       if (!isReadOnly) {
         const revErr = this.checkExpectedRevision(sp, pg.label, params.expectedRevision, pg, sess);
         if (revErr) return revErr;
       }
-      return runPageOp(pg, sess);
+      return runPageOpGuarded(pg, sess);
     }
 
     return this.withPageWriteLock(sp.id, pg.label, async () => {
@@ -3058,7 +3432,7 @@ export class AiBrowserEngine {
       if (!PASSIVE_PAGE_OPS.has(op)) {
         sp.activePage = curPg.label;
       }
-      return runPageOp(curPg, curSess);
+      return runPageOpGuarded(curPg, curSess);
     });
   }
 
@@ -3072,7 +3446,23 @@ export class AiBrowserEngine {
     const stdoutLines: string[] = [];
     const stderrLines: string[] = [];
     let lastSpaceId = params.spaceId;
+    const touchedSpaceIds = new Set<string>();
+    if (params.spaceId?.trim()) touchedSpaceIds.add(params.spaceId.trim());
+    const scriptAgentKey = params.agentKey?.trim() || undefined;
     let leaseAborted = false;
+
+    const clearTouchedScriptCursors = () => {
+      for (const sid of touchedSpaceIds) {
+        const tsp = this.spaces.get(sid);
+        if (!tsp) continue;
+        if (tsp.ownerAgentId && scriptAgentKey && tsp.ownerAgentId !== scriptAgentKey) continue;
+        if (this.hasAnySessionCursor(tsp)) {
+          this.clearSpaceCursors(tsp);
+          tsp.updatedAt = Date.now();
+          this.emitSpaceChanged(tsp);
+        }
+      }
+    };
 
     const assertLeaseActive = () => {
       if (leaseAborted) {
@@ -3112,9 +3502,19 @@ export class AiBrowserEngine {
         if (leaseErr) throw makeEngineError("SPACE_LEASE_CONFLICT", leaseErr.note || "SPACE_LEASE_CONFLICT");
         const freezeErr = this.checkTakeoverFreeze(curSp, pageLabel, "agent");
         if (freezeErr) throw makeEngineError("TAKEN_OVER", freezeErr.note || "TAKEN_OVER");
+        touchedSpaceIds.add(spaceId);
         const s = this.getActiveSession(spaceId, pageLabel);
         if (!s) throw makeEngineError("not_found", "页面未打开");
-        return fn(s);
+        try {
+          return await fn(s);
+        } catch (err) {
+          if (this.spaces.has(spaceId) && this.hasAnySessionCursor(curSp)) {
+            this.clearSpaceCursors(curSp);
+            curSp.updatedAt = Date.now();
+            this.emitSpaceChanged(curSp);
+          }
+          throw err;
+        }
       });
     };
 
@@ -3294,14 +3694,36 @@ export class AiBrowserEngine {
     const makePageHandle = (spaceId: string, pageLabel: string) => {
       const actOn = (op: RpcMethods["browser.act"]["params"]["op"], extra: Partial<RpcMethods["browser.act"]["params"]> = {}) => {
         assertLeaseActive();
+        touchedSpaceIds.add(spaceId);
         return this.act({ ...extra, op, spaceId, page: pageLabel, agentKey: params.agentKey, actor: "agent" });
       };
       const getSess = () => this.getActiveSession(spaceId, pageLabel);
 
-      const guardedInsertText = (text: string) => guardedSession(spaceId, pageLabel, (s) => s.insertText(text));
       const posKey = `${spaceId}\u0000${pageLabel}`;
       const setPos = (x: number, y: number) => mousePos.set(posKey, { x, y });
       const getPos = () => mousePos.get(posKey) ?? { x: 0, y: 0 };
+      const guardedInsertText = (text: string, opName: "type" | "insertText") =>
+        guardedSession(spaceId, pageLabel, async (s) => {
+          const curSp = this.spaces.get(spaceId);
+          if (curSp) {
+            const activeGeo = await this.locateActiveElementGeo(s);
+            const savedPos = mousePos.get(posKey);
+            const cx = activeGeo?.x ?? curSp.cursor?.x ?? savedPos?.x;
+            const cy = activeGeo?.y ?? curSp.cursor?.y ?? savedPos?.y;
+            if (typeof cx === "number" && typeof cy === "number") {
+              this.recordCursorOverlay(curSp, s, {
+                x: cx,
+                y: cy,
+                viewportW: activeGeo?.viewportW ?? curSp.cursor?.viewportW ?? s.viewportW,
+                viewportH: activeGeo?.viewportH ?? curSp.cursor?.viewportH ?? s.viewportH,
+                ...(activeGeo?.box ? { box: activeGeo.box } : curSp.cursor?.box ? { box: curSp.cursor.box } : {}),
+                label: "输入文本",
+                op: opName,
+              });
+            }
+          }
+          return s.insertText(text);
+        });
 
       /** Resolves a selector to its on-screen centre (scrolled into view) without acting on it. */
       const locateCenter = async (target: string): Promise<{ x: number; y: number }> => {
@@ -3408,13 +3830,50 @@ export class AiBrowserEngine {
         },
         focus: async (target: string) => {
           const r = await actOn("eval", {
-            expression: `(function(){ var el = (${buildPageHelperBootstrap()}).resolveSelector(${JSON.stringify(target)}); if (!el) return false;
+            expression: `(function(){ var el = (${buildPageHelperBootstrap()}).resolveSelector(${JSON.stringify(target)}); if (!el) return { focused: false };
               var f = (el.matches && el.matches('input,textarea,select,button,a[href],[tabindex],[contenteditable="true"]')) ? el
                 : (el.closest && el.closest('input,textarea,select,button,a[href],[tabindex],[contenteditable="true"]')) || (el.querySelector && el.querySelector('input,textarea,select,[contenteditable="true"]')) || el;
-              f.focus(); return document.activeElement === f; })()`,
+              if (f.scrollIntoView) { try { f.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); } catch (_) {} }
+              f.focus();
+              if (document.activeElement !== f) return { focused: false };
+              var rect = f.getBoundingClientRect ? f.getBoundingClientRect() : null;
+              return {
+                focused: true,
+                x: rect ? Math.round(rect.left + rect.width / 2) : undefined,
+                y: rect ? Math.round(rect.top + rect.height / 2) : undefined,
+                box: rect ? { x: Math.round(rect.left), y: Math.round(rect.top), width: Math.round(rect.width), height: Math.round(rect.height) } : undefined,
+                viewportW: window.innerWidth || 1280,
+                viewportH: window.innerHeight || 820,
+              }; })()`,
           });
-          if (r.value !== true) throw makeEngineError("not_found", `无法聚焦目标元素：${target}`);
-          return r;
+          const val = r.value as
+            | boolean
+            | {
+                focused?: boolean;
+                x?: number;
+                y?: number;
+                box?: { x: number; y: number; width: number; height: number };
+                viewportW?: number;
+                viewportH?: number;
+              };
+          const focused = val === true || (typeof val === "object" && val !== null && val.focused === true);
+          if (!focused) throw makeEngineError("not_found", `无法聚焦目标元素：${target}`);
+          const curSp = this.spaces.get(spaceId);
+          const curSess = getSess();
+          if (curSp && curSess && typeof val === "object" && val !== null && typeof val.x === "number" && typeof val.y === "number") {
+            const overlay = this.recordCursorOverlay(curSp, curSess, {
+              x: val.x,
+              y: val.y,
+              viewportW: val.viewportW ?? curSess.viewportW,
+              viewportH: val.viewportH ?? curSess.viewportH,
+              ...(val.box ? { box: val.box } : {}),
+              label: `聚焦 ${target}`,
+              op: "focus",
+            });
+            setPos(val.x, val.y);
+            return { ...r, value: true, cursor: overlay };
+          }
+          return { ...r, value: true };
         },
         dragAndDrop: async (source: string, target: string, opts?: { label?: string }) => {
           const from = await locateCenter(source);
@@ -3607,8 +4066,8 @@ export class AiBrowserEngine {
           press: async (key: string) => actOn("press", { key }),
           down: async (key: string) => guardedSession(spaceId, pageLabel, (s) => s.keyHalf("down", key)),
           up: async (key: string) => guardedSession(spaceId, pageLabel, (s) => s.keyHalf("up", key)),
-          type: async (text: string) => guardedInsertText(text),
-          insertText: async (text: string) => guardedInsertText(text),
+          type: async (text: string) => guardedInsertText(text, "type"),
+          insertText: async (text: string) => guardedInsertText(text, "insertText"),
           /**
            * Pastes into the focused element without touching the user's system clipboard: dispatches a
            * real \`paste\` ClipboardEvent carrying text/plain (+ text/html) so rich editors run their own
@@ -3663,6 +4122,7 @@ export class AiBrowserEngine {
 
     const makeSpaceHandle = (sp: ManagedSpace) => {
       lastSpaceId = sp.id;
+      touchedSpaceIds.add(sp.id);
       return {
         spaceId: sp.id,
         name: sp.name,
@@ -3832,6 +4292,7 @@ export class AiBrowserEngine {
             this.recentPopupsBySpace.delete(sp.id);
             this.rejectPopupWaiters(sp.id, `浏览器空间 ${sp.id} 已关闭`);
             if (this.activeSpaceId === sp.id) this.activeSpaceId = this.spaces.keys().next().value ?? null;
+            this.emitSpaceLifecycleLog("destroyed", sp, { reason: "open_failed" });
           }
           throw err;
         }
@@ -3907,6 +4368,7 @@ export class AiBrowserEngine {
     ) => (...vals: unknown[]) => Promise<unknown>;
 
     let timedOut = false;
+    let scriptFailed = false;
     let timeoutHandle: NodeJS.Timeout | undefined;
     try {
       const fn = new AsyncFunction(
@@ -3926,6 +4388,7 @@ export class AiBrowserEngine {
           timeoutHandle = setTimeout(() => {
             timedOut = true;
             leaseAborted = true;
+            clearTouchedScriptCursors();
             reject(new Error(`浏览器脚本执行超时（${timeoutMs}ms）`));
           }, timeoutMs);
           timeoutHandle.unref?.();
@@ -3942,6 +4405,8 @@ export class AiBrowserEngine {
         durationMs: Date.now() - t0,
       };
     } catch (err) {
+      scriptFailed = true;
+      clearTouchedScriptCursors();
       const sp = lastSpaceId ? this.spaces.get(lastSpaceId) : undefined;
       return {
         ok: false,
@@ -3956,6 +4421,9 @@ export class AiBrowserEngine {
     } finally {
       leaseAborted = true;
       if (timeoutHandle) clearTimeout(timeoutHandle);
+      if (scriptFailed || timedOut) {
+        clearTouchedScriptCursors();
+      }
       for (const d of roundDisposers.splice(0)) {
         try {
           d();

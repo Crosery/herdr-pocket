@@ -150,7 +150,7 @@ export function resolveLocalLogPaths(opts?: {
   }
 
   // 2) Hostd log paths (primary: stateDir/hostd.log, e.g. ~/.local/state/herdr-pocket/hostd.log;
-  //    plus macOS launchd ~/Library/Logs/herdr-pocket/hostd.log if present).
+  //    plus macOS launchd ~/Library/Logs/herdr-pocket/hostd.log and /tmp/herdr-pocket-hostd.log if present).
   const hostdCandidates: string[] = [];
   const envHostd = env.HRP_HOSTD_LOG_PATH?.trim();
   if (envHostd) {
@@ -164,6 +164,7 @@ export function resolveLocalLogPaths(opts?: {
     hostdCandidates.push(primaryHostd);
     if (plat === "darwin") {
       hostdCandidates.push(posix.join(home, "Library", "Logs", "herdr-pocket", "hostd.log"));
+      hostdCandidates.push("/tmp/herdr-pocket-hostd.log");
     }
   }
 

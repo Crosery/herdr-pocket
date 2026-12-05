@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 import type {
   BrowserSpaceSummary,
+  LogLevel,
   RpcError,
   RpcMethods,
   RpcResult,
@@ -12,7 +13,15 @@ import type {
 import { readClientConfig } from "@herdr-pocket/update";
 import { AiBrowserEngine, scrubCookieValuesFromText } from "./aiBrowserEngine.ts";
 import { CONFIG_DIR } from "./config.ts";
+import { clipChars, redactLine, type LogBuffer } from "./logbuf.ts";
 import { CdpBrowserPool, findChromiumBinary } from "./portal/cdpBrowser.ts";
+
+export type BrowserBridgeLogFn = (
+  level: LogLevel,
+  kind: string,
+  msg: string,
+  data?: Record<string, unknown>,
+) => void;
 
 export class BrowserPluginError extends Error {
   code: RpcError["code"];
@@ -49,6 +58,42 @@ let usedLocalFallback = false;
 let residentServer: Server | null = null;
 let residentBridgePath: string | null = null;
 let residentBridgePid: number | null = null;
+let residentBridgeLogger: BrowserBridgeLogFn | null = null;
+let residentBridgeEngineWithAttachedLogger: AiBrowserEngine | null = null;
+
+export function setBrowserPluginLogger(fn: BrowserBridgeLogFn | null): void {
+  residentBridgeLogger = fn;
+}
+
+const SENSITIVE_LOG_KEY_RE = /(token|secret|password|authorization|cookie|apikey|api_key)/i;
+
+function sanitizeBridgeLogData(data?: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (!data) return undefined;
+  const out: Record<string, unknown> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(data)) {
+    if (v === undefined) continue;
+    if (SENSITIVE_LOG_KEY_RE.test(k)) {
+      out[k] = "[REDACTED]";
+    } else if (typeof v === "string") {
+      out[k] = clipChars(redactLine(v), 240);
+    } else {
+      out[k] = v;
+    }
+    count += 1;
+  }
+  return count > 0 ? out : undefined;
+}
+
+function classifyBridgeErrorCode(err: unknown): string {
+  if (err instanceof BrowserPluginError) return err.code;
+  const code = (err as { code?: unknown })?.code;
+  if (typeof code === "string" && code.trim()) return code.trim();
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/不存在|未打开|未找到/.test(msg)) return "not_found";
+  if (/超时/.test(msg)) return "timeout";
+  return "bad_request";
+}
 
 export function getResidentAiBrowserEngine(): AiBrowserEngine {
   sharedEngine ??= new AiBrowserEngine();
@@ -203,7 +248,13 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
  */
 export async function startResidentBrowserBridge(
   engine: AiBrowserEngine,
-  opts?: { configPath?: string; enabledOverride?: boolean; bridgePath?: string },
+  opts?: {
+    configPath?: string;
+    enabledOverride?: boolean;
+    bridgePath?: string;
+    onLog?: BrowserBridgeLogFn;
+    logBuffer?: LogBuffer;
+  },
 ): Promise<{ port: number; path: string }> {
   if (residentServer) {
     const addr = residentServer.address() as AddressInfo | null;
@@ -214,6 +265,40 @@ export async function startResidentBrowserBridge(
 
   const token = randomBytes(24).toString("hex");
   const bridgePath = opts?.bridgePath ?? HOSTD_BROWSER_BRIDGE_FILE;
+
+  const emitBridgeLog: BrowserBridgeLogFn = (level, kind, msg, data) => {
+    const safeMsg = clipChars(redactLine(msg.replace(/\s+/g, " ").trim()), 400);
+    const safeData = sanitizeBridgeLogData(data);
+    let handled = false;
+    if (opts?.onLog) {
+      opts.onLog(level, kind, safeMsg, safeData);
+      handled = true;
+    }
+    if (opts?.logBuffer) {
+      opts.logBuffer.push(level, kind, safeMsg, safeData);
+      handled = true;
+    }
+    if (!handled) {
+      if (residentBridgeLogger) {
+        residentBridgeLogger(level, kind, safeMsg, safeData);
+      } else {
+        console.log(
+          JSON.stringify({
+            ts: Date.now(),
+            level,
+            kind,
+            msg: safeMsg,
+            ...(safeData ? { data: safeData } : {}),
+          }),
+        );
+      }
+    }
+  };
+
+  if (typeof engine.hasLogger === "function" && typeof engine.setLogger === "function" && !engine.hasLogger()) {
+    engine.setLogger(emitBridgeLog);
+    residentBridgeEngineWithAttachedLogger = engine;
+  }
 
   const srv = createServer(async (req, res) => {
     try {
@@ -240,19 +325,63 @@ export async function startResidentBrowserBridge(
       }
 
       if (req.method === "POST" && url === "/v1/browser/act") {
+        const t0 = Date.now();
         const body = (await readJsonBody(req)) as unknown as RpcMethods["browser.act"]["params"];
-        if (!enabled && body?.op !== "doctor") {
+        const op = typeof body?.op === "string" ? body.op : "unknown";
+        const reqSpaceId = typeof body?.spaceId === "string" && body.spaceId.trim() ? body.spaceId.trim() : undefined;
+        const agentKey = typeof body?.agentKey === "string" && body.agentKey.trim() ? body.agentKey.trim() : undefined;
+        if (!enabled && op !== "doctor") {
+          emitBridgeLog("warn", "browser.bridge.act", `${op} rejected (disabled)`, {
+            op,
+            ...(reqSpaceId ? { spaceId: reqSpaceId } : {}),
+            ...(agentKey ? { agentKey } : {}),
+            ms: Date.now() - t0,
+            ok: false,
+            code: "unsupported",
+          });
           sendJson(res, 403, { code: "unsupported", error: DISABLED_MSG });
           return;
         }
-        if (body?.op === "import_cookies") {
+        if (op === "import_cookies") {
+          emitBridgeLog("warn", "browser.bridge.act", "import_cookies rejected", {
+            op,
+            ...(reqSpaceId ? { spaceId: reqSpaceId } : {}),
+            ...(agentKey ? { agentKey } : {}),
+            ms: Date.now() - t0,
+            ok: false,
+            code: "unsupported",
+          });
           sendJson(res, 403, { code: "unsupported", error: "Cookie 导入仅限本机桌面端受信任通道调用" });
           return;
         }
         // Local HTTP bridge is the CLI/Agent channel — force actor="agent" so callers cannot spoof actor="user".
-        const out = await engine.act({ ...body, actor: "agent" });
-        sendJson(res, 200, out);
-        return;
+        try {
+          const out = await engine.act({ ...body, actor: "agent" });
+          const ok = Boolean(out?.ok);
+          const code = typeof out?.code === "string" ? out.code : ok ? "ok" : "error";
+          const spaceId = out?.spaceId ?? reqSpaceId;
+          emitBridgeLog(ok ? "info" : "warn", "browser.bridge.act", `${op} ${ok ? "ok" : code}`, {
+            op,
+            ...(spaceId ? { spaceId } : {}),
+            ...(agentKey ? { agentKey } : {}),
+            ms: Date.now() - t0,
+            ok,
+            code,
+          });
+          sendJson(res, 200, out);
+          return;
+        } catch (err) {
+          const code = classifyBridgeErrorCode(err);
+          emitBridgeLog("warn", "browser.bridge.act", `${op} failed (${code})`, {
+            op,
+            ...(reqSpaceId ? { spaceId: reqSpaceId } : {}),
+            ...(agentKey ? { agentKey } : {}),
+            ms: Date.now() - t0,
+            ok: false,
+            code,
+          });
+          throw err;
+        }
       }
 
       if (req.method === "POST" && url === "/v1/browser/local-import-cookies") {
@@ -313,14 +442,47 @@ export async function startResidentBrowserBridge(
       }
 
       if (req.method === "POST" && url === "/v1/browser/run") {
+        const t0 = Date.now();
         if (!enabled) {
+          emitBridgeLog("warn", "browser.bridge.run", "run rejected (disabled)", {
+            op: "run",
+            ms: Date.now() - t0,
+            ok: false,
+            code: "unsupported",
+          });
           sendJson(res, 403, { code: "unsupported", error: DISABLED_MSG });
           return;
         }
         const body = (await readJsonBody(req)) as unknown as RpcMethods["browser.run"]["params"];
-        const out = await engine.runScript(body);
-        sendJson(res, 200, out);
-        return;
+        const reqSpaceId = typeof body?.spaceId === "string" && body.spaceId.trim() ? body.spaceId.trim() : undefined;
+        const agentKey = typeof body?.agentKey === "string" && body.agentKey.trim() ? body.agentKey.trim() : undefined;
+        try {
+          const out = await engine.runScript(body);
+          const ok = Boolean(out?.ok);
+          const code = ok ? "ok" : out?.timedOut ? "timeout" : "error";
+          const spaceId = out?.spaceId ?? reqSpaceId;
+          emitBridgeLog(ok ? "info" : "warn", "browser.bridge.run", `run ${ok ? "ok" : code}`, {
+            op: "run",
+            ...(spaceId ? { spaceId } : {}),
+            ...(agentKey ? { agentKey } : {}),
+            ms: Date.now() - t0,
+            ok,
+            code,
+          });
+          sendJson(res, 200, out);
+          return;
+        } catch (err) {
+          const code = classifyBridgeErrorCode(err);
+          emitBridgeLog("warn", "browser.bridge.run", `run failed (${code})`, {
+            op: "run",
+            ...(reqSpaceId ? { spaceId: reqSpaceId } : {}),
+            ...(agentKey ? { agentKey } : {}),
+            ms: Date.now() - t0,
+            ok: false,
+            code,
+          });
+          throw err;
+        }
       }
 
       sendJson(res, 404, { code: "not_found", error: `Unknown browser endpoint: ${url}` });
@@ -374,9 +536,14 @@ export async function stopResidentBrowserBridge(): Promise<void> {
   const srv = residentServer;
   const path = residentBridgePath;
   const pid = residentBridgePid;
+  const attachedEngine = residentBridgeEngineWithAttachedLogger;
   residentServer = null;
   residentBridgePath = null;
   residentBridgePid = null;
+  residentBridgeEngineWithAttachedLogger = null;
+  if (attachedEngine && typeof attachedEngine.setLogger === "function") {
+    attachedEngine.setLogger(null);
+  }
 
   if (srv) {
     await new Promise<void>((resolve) => srv.close(() => resolve()));

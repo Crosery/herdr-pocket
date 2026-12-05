@@ -14,6 +14,7 @@ export interface FloatingAiBrowserLeafLike {
     hostId?: string;
     spaceId?: string;
     url?: string;
+    agentKey?: string;
   } | null;
 }
 
@@ -32,6 +33,7 @@ export interface SelectFloatingAiBrowserInput<
   portalItems: ReadonlyArray<T>;
   activeTab?: FloatingAiBrowserTabLike | null;
   visibleLeaves?: ReadonlyArray<FloatingAiBrowserLeafLike>;
+  activeAgentKeys?: ReadonlySet<string> | ReadonlyArray<string>;
   dismissedById?: Record<string, number>;
   openSeqById?: Record<string, number>;
   pinnedIds?: ReadonlySet<string>;
@@ -40,11 +42,87 @@ export interface SelectFloatingAiBrowserInput<
   nativeSurfaceOccluded?: boolean;
 }
 
+export interface SuppressedFloatingAiBrowserItem {
+  id: string;
+  spaceId: string;
+  itemAgentKey?: string;
+}
+
 export interface SelectFloatingAiBrowserResult<
   T extends Record<string, unknown> = Record<string, unknown>,
 > {
   items: T[];
   occludedByNative: boolean;
+  suppressedByScope?: SuppressedFloatingAiBrowserItem[];
+}
+
+interface ParsedAgentScopeKey {
+  hostId: string | null;
+  rest: string;
+  hcBareId: string | null;
+}
+
+function parseAgentScopeKey(raw: string): ParsedAgentScopeKey | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const slash = trimmed.indexOf("/");
+  let hostId: string | null = null;
+  let rest = trimmed;
+  if (slash > 0) {
+    hostId = trimmed.slice(0, slash).trim() || null;
+    rest = trimmed.slice(slash + 1).trim();
+  } else if (slash === 0) {
+    rest = trimmed.slice(1).trim();
+  }
+  if (!rest || rest === "hc:") return null;
+  let hcBareId: string | null = null;
+  if (rest.startsWith("hc:")) {
+    const stripped = rest.slice(3).trim();
+    hcBareId = stripped || null;
+  } else if (!rest.includes(":")) {
+    hcBareId = rest;
+  }
+  return { hostId, rest, hcBareId };
+}
+
+/**
+ * Matches a portal item's agent attribution (`<hostId>/hc:<id>`, `<hostId>/<id>`,
+ * or bare `<id>`) against the currently active agent scope set. Strictly scoped by
+ * `itemHostId` so `host1/hc:t1` never collides with `host2/hc:t1`.
+ */
+export function matchesFloatingAgentScope(
+  itemHostId: string,
+  itemAgentKey: string | undefined,
+  activeAgentKeys: ReadonlySet<string>,
+): boolean {
+  if (typeof itemAgentKey !== "string" || activeAgentKeys.size === 0) return false;
+  const parsedItem = parseAgentScopeKey(itemAgentKey);
+  if (!parsedItem) return false;
+  const trimmedItemHost = typeof itemHostId === "string" ? itemHostId.trim() : "";
+  if (parsedItem.hostId && trimmedItemHost && parsedItem.hostId !== trimmedItemHost) {
+    return false;
+  }
+  const effectiveItemHost = parsedItem.hostId || trimmedItemHost || null;
+
+  for (const rawActive of activeAgentKeys) {
+    if (typeof rawActive !== "string") continue;
+    const parsedActive = parseAgentScopeKey(rawActive);
+    if (!parsedActive) continue;
+
+    if (parsedActive.hostId) {
+      if (!effectiveItemHost || effectiveItemHost !== parsedActive.hostId) {
+        continue;
+      }
+    }
+
+    if (parsedItem.rest === parsedActive.rest) {
+      return true;
+    }
+    if (parsedItem.hcBareId && parsedActive.hcBareId && parsedItem.hcBareId === parsedActive.hcBareId) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isAiActiveOwnership(ownership: unknown): boolean {
@@ -115,11 +193,37 @@ export function selectFloatingAiBrowserItems<
     visibleAiSpaceKeys.add(`${input.activeTab.hostId}:${input.activeTab.spaceId}`);
   }
 
+  const activeAgentKeys = new Set<string>();
+  if (input.activeAgentKeys) {
+    for (const rawKey of input.activeAgentKeys) {
+      if (typeof rawKey === "string" && rawKey.trim()) {
+        activeAgentKeys.add(rawKey.trim());
+      }
+    }
+  }
+  if (typeof input.activeTab?.agentKey === "string" && input.activeTab.agentKey.trim()) {
+    activeAgentKeys.add(input.activeTab.agentKey.trim());
+  }
+  if (Array.isArray(input.visibleLeaves)) {
+    for (const leaf of input.visibleLeaves) {
+      const content = leaf?.content;
+      if (
+        content &&
+        content.kind === "agent" &&
+        typeof content.agentKey === "string" &&
+        content.agentKey.trim()
+      ) {
+        activeAgentKeys.add(content.agentKey.trim());
+      }
+    }
+  }
+
   const dismissedById = input.dismissedById ?? {};
   const openSeqById = input.openSeqById;
   const pinnedIds = input.pinnedIds;
 
   const selected: T[] = [];
+  const suppressedByScope: SuppressedFloatingAiBrowserItem[] = [];
   for (const item of input.portalItems) {
     if (!item || typeof item !== "object") continue;
     const spaceId =
@@ -135,6 +239,25 @@ export function selectFloatingAiBrowserItems<
     const ownership = item.aiBrowserOwnership;
     const isPinned = Boolean(id && pinnedIds?.has(id));
     if (!isAiActiveOwnership(ownership) && !isPinned) {
+      continue;
+    }
+
+    const itemAgentKey =
+      typeof item.agentKey === "string" && item.agentKey.trim()
+        ? item.agentKey.trim()
+        : undefined;
+
+    // Per-instance PiP scoping: when an active agent scope is present, filter attributed
+    // `agentWorking` portals belonging to a different agent instance, while always keeping
+    // matching agents, unattributed CLI (`!itemAgentKey`), urgent `agentHandoff`, and pinned items.
+    if (
+      activeAgentKeys.size > 0 &&
+      !isPinned &&
+      ownership === "agentWorking" &&
+      itemAgentKey !== undefined &&
+      !matchesFloatingAgentScope(hostId, itemAgentKey, activeAgentKeys)
+    ) {
+      suppressedByScope.push({ id, spaceId, itemAgentKey });
       continue;
     }
 
@@ -167,7 +290,9 @@ export function selectFloatingAiBrowserItems<
     return updatedAtOf(b) - updatedAtOf(a);
   });
 
-  return { items: selected, occludedByNative: false };
+  return suppressedByScope.length > 0
+    ? { items: selected, occludedByNative: false, suppressedByScope }
+    : { items: selected, occludedByNative: false };
 }
 
 // ---------------------------------------------------------------------------

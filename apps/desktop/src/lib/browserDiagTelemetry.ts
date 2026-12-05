@@ -17,7 +17,18 @@ export type BrowserDiagKind =
   | "frame.cadence"
   | "engine.select"
   | "act.timing"
-  | "cookie.diff";
+  | "cookie.diff"
+  | "pip.show"
+  | "pip.hide"
+  | "pip.scope_mismatch"
+  | "pip.action"
+  | "cursor.appear"
+  | "cursor.move"
+  | "cursor.click_burst"
+  | "cursor.clear"
+  | "cursor.invariant_violation"
+  | "hub.cache_evict"
+  | "badge.reconcile";
 
 export interface BrowserDiagEvent {
   ts: number;
@@ -102,6 +113,8 @@ export interface FrameCadenceSample {
   displayHz: number;
   droppedFrames: number;
   sampleCount: number;
+  /** Intentional stream target FPS (e.g. 15fps PiP or 8fps Hub preview) so low-FPS streams don't spam warn. */
+  targetFps?: number;
 }
 
 export interface EngineSelectionSample {
@@ -146,26 +159,101 @@ export interface ScenarioReproSnapshot {
   activeTool?: string;
 }
 
+export type PipDiagEventName = "show" | "hide" | "scope_mismatch" | "action";
+
+export interface PipDiagSample {
+  event: PipDiagEventName;
+  portalId?: string;
+  spaceId?: string;
+  hostId?: string;
+  itemAgentKey?: string;
+  activeAgentKeys?: string[];
+  ownership?: string;
+  action?: string;
+  reason?: string;
+  docked?: boolean;
+  collapsed?: boolean;
+  suppressedCount?: number;
+  detail?: string;
+}
+
+export type CursorDiagEventName =
+  | "appear"
+  | "move"
+  | "click_burst"
+  | "clear"
+  | "invariant_violation";
+
+export interface CursorDiagSample {
+  event: CursorDiagEventName;
+  surface: "full" | "pip" | "hub" | string;
+  spaceId?: string;
+  portalId?: string;
+  op?: string;
+  ownership?: string;
+  x?: number;
+  y?: number;
+  count?: number;
+  reason?: string;
+  detail?: string;
+}
+
+export interface HubCacheEvictSample {
+  hostId: string;
+  spaceId: string;
+  portalId?: string;
+  reason: string;
+  existedInCache?: boolean;
+  remainingHostSpaces?: number;
+}
+
+export interface BadgeReconcileSample {
+  totalSpaces: number;
+  running: number;
+  handoff: number;
+  totalPages?: number;
+  portalSpaces?: number;
+  hubCachedSpaces?: number;
+  nativeSpaces?: number;
+  openBrowserTabs?: number;
+  reason?: string;
+}
+
 const MAX_DIAG_EVENTS = 80;
 const FILL_RATIO_WARN_THRESHOLD = 0.75;
 const events: BrowserDiagEvent[] = [];
 const lastThumbDiagSigBySpace = new Map<string, string>();
+let lastBadgeReconcileSig: string | null = null;
+const lastCursorMoveAtByKey = new Map<string, number>();
+
+const SAFE_COOKIE_DIAG_TAG_RE = /\[cookie:(native|cef|cdp)\]/gi;
 
 const EXTRA_REDACTIONS: Array<[RegExp, string]> = [
   [/\b(Bearer|Basic)\s+[^\s;,"']+/gi, "$1 ***"],
-  [/\b((?:set-)?cookie\s*:\s*)[^\r\n]+/gim, "$1***"],
+  [/\b((?:set-)?cookie\s*:\s*)(?!(?:native|cef|cdp)\])[^\r\n]+/gim, "$1***"],
   [
     /([?&#](?:token|access_token|auth_token|refresh_token|session|session_id|sessionid|sid|sess|jwt|key|api_key|apikey|secret|password|passwd|code|sig|signature|auth|cookie)=)[^&#\s"']+/gi,
     "$1***",
   ],
   [
-    /(\b(?:sessionid|sessdata|session_id|session|access_token|refresh_token|token|cookie|secret|password|authorization)\s*[:=]\s*)[^;\s,"'&]+/gi,
+    /(\b(?:sessionid|sessdata|session_id|session|access_token|refresh_token|token|cookie|secret|password|authorization)\s*[:=]\s*)(?!(?:native|cef|cdp)\])[^;\s,"'&]+/gi,
     "$1***",
   ],
 ];
 
 function redactDiagText(raw: string): string {
-  let out = redact(raw);
+  // Shield harmless bracketed diagnostic tags (`[cookie:native]`, `[cookie:cef]`, `[cookie:cdp]`)
+  // across the generic `log.ts` redactor so cookie-sync status lines aren't truncated to `[cookie:***`,
+  // while still redacting all real `Cookie:` / `Set-Cookie:` headers and cookie values.
+  const tags: string[] = [];
+  const shielded = raw.replace(SAFE_COOKIE_DIAG_TAG_RE, (m) => {
+    const idx = tags.push(m) - 1;
+    return `\u0000COOKIEDIAGTAG${idx}\u0000`;
+  });
+  let out = redact(shielded);
+  if (tags.length > 0) {
+    out = out.replace(/\u0000COOKIEDIAGTAG(\d+)\u0000/g, (_m, i) => tags[Number(i)] ?? "");
+  }
   for (const [re, rep] of EXTRA_REDACTIONS) {
     out = out.replace(re, rep);
   }
@@ -210,7 +298,10 @@ function pushDiagEvent(
   if (events.length > MAX_DIAG_EVENTS) {
     events.splice(0, events.length - MAX_DIAG_EVENTS);
   }
-  log(level, `browser.${kind}`, cleanSummary, cleanData);
+  // Rewrite `[cookie:native|cef|cdp]` to `[cookie-sync:...]` when forwarding into `log.ts` /
+  // native `redact.rs` so downstream log redactors keep the full diff line intact.
+  const logSummary = cleanSummary.replace(SAFE_COOKIE_DIAG_TAG_RE, "[cookie-sync:$1]");
+  log(level, `browser.${kind}`, logSummary, cleanData);
 }
 
 function isPositiveFinite(n: unknown): n is number {
@@ -343,16 +434,29 @@ export function trackBrowserBlankStage(data: BlankStageSample): void {
   pushDiagEvent("blank.stage", level, summary, { ...data, blankMs });
 }
 
-/** Records rolling frame cadence (avg fps, p95/max frame interval, display Hz, dropped frames). */
+/** Records rolling frame cadence (avg fps, p95/max frame interval, display Hz, dropped frames, optional targetFps). */
 export function trackBrowserFrameCadence(data: FrameCadenceSample): void {
   const fpsAvg = Number(Math.max(0, data.fpsAvg).toFixed(1));
   const frameP95Ms = Number(Math.max(0, data.frameP95Ms).toFixed(1));
   const frameMaxMs = Number(Math.max(0, data.frameMaxMs).toFixed(1));
-  const anomalous = frameMaxMs >= 100 || (data.displayHz >= 90 && fpsAvg > 0 && fpsAvg < 30);
+  const targetFps =
+    typeof data.targetFps === "number" && Number.isFinite(data.targetFps) && data.targetFps > 0
+      ? Math.max(1, data.targetFps)
+      : undefined;
+  let anomalous: boolean;
+  if (targetFps !== undefined) {
+    const maxIntervalWarnMs = Math.max(100, Math.round((1000 / targetFps) * 3.5));
+    const minHealthyFps = targetFps >= 30 ? Math.min(30, targetFps * 0.5) : targetFps * 0.45;
+    anomalous = frameMaxMs >= maxIntervalWarnMs || (fpsAvg > 0 && fpsAvg < minHealthyFps);
+  } else {
+    anomalous = frameMaxMs >= 100 || (data.displayHz >= 90 && fpsAvg > 0 && fpsAvg < 30);
+  }
   const level: "info" | "warn" = anomalous ? "warn" : "info";
-  const summary = `[${data.engine}] 帧率采样 avg=${fpsAvg}fps (屏幕 ${data.displayHz}Hz, p95=${frameP95Ms}ms, max=${frameMaxMs}ms, 丢帧=${data.droppedFrames})`;
+  const targetLabel = targetFps !== undefined ? `, 目标 ${Math.round(targetFps)}fps` : "";
+  const summary = `[${data.engine}] 帧率采样 avg=${fpsAvg}fps (屏幕 ${data.displayHz}Hz${targetLabel}, p95=${frameP95Ms}ms, max=${frameMaxMs}ms, 丢帧=${data.droppedFrames})`;
   pushDiagEvent("frame.cadence", level, summary, {
     ...data,
+    ...(targetFps !== undefined ? { targetFps } : {}),
     fpsAvg,
     frameP95Ms,
     frameMaxMs,
@@ -384,6 +488,91 @@ export function trackBrowserCookieSyncDiff(data: CookieSyncDiffSample): void {
   });
 }
 
+/** Records Floating AI Browser PiP lifecycle, per-instance scope suppression, and user actions. */
+export function logPipEvent(sample: PipDiagSample): void {
+  const kind: BrowserDiagKind = `pip.${sample.event}`;
+  const target = sample.spaceId || sample.portalId || "pip";
+  const parts: string[] = [];
+  if (sample.ownership) parts.push(`ownership=${sample.ownership}`);
+  if (sample.action) parts.push(`action=${sample.action}`);
+  if (sample.itemAgentKey) parts.push(`agent=${sample.itemAgentKey}`);
+  if (typeof sample.suppressedCount === "number") parts.push(`suppressed=${sample.suppressedCount}`);
+  if (sample.reason) parts.push(sample.reason);
+  if (sample.detail) parts.push(sample.detail);
+  const suffix = parts.length > 0 ? ` (${parts.join(", ")})` : "";
+  const summary = `[pip:${sample.event}] ${target}${suffix}`;
+  pushDiagEvent(kind, "info", summary, {
+    ...sample,
+    ...(sample.activeAgentKeys ? { activeAgentKeys: sample.activeAgentKeys.join(",") } : {}),
+  });
+}
+
+/** Records unified AI virtual cursor lifecycle and invariant violations across `full`, `pip`, and `hub` surfaces. */
+export function logCursorEvent(sample: CursorDiagSample): void {
+  if (sample.event === "move") {
+    const key = `${sample.surface}:${sample.spaceId ?? ""}:${sample.portalId ?? ""}`;
+    const now = Date.now();
+    const last = lastCursorMoveAtByKey.get(key) ?? 0;
+    if (now - last < 250) return;
+    lastCursorMoveAtByKey.set(key, now);
+    if (lastCursorMoveAtByKey.size > 64) {
+      const oldest = lastCursorMoveAtByKey.keys().next().value;
+      if (oldest !== undefined) lastCursorMoveAtByKey.delete(oldest);
+    }
+  }
+  const kind: BrowserDiagKind = `cursor.${sample.event}`;
+  const level: "info" | "warn" = sample.event === "invariant_violation" ? "warn" : "info";
+  const parts: string[] = [];
+  if (sample.spaceId) parts.push(`space=${sample.spaceId}`);
+  if (sample.op) parts.push(`op=${sample.op}`);
+  if (sample.ownership) parts.push(`ownership=${sample.ownership}`);
+  if (typeof sample.x === "number" && typeof sample.y === "number") {
+    parts.push(`pos=${Math.round(sample.x)},${Math.round(sample.y)}`);
+  }
+  if (typeof sample.count === "number") parts.push(`count=${sample.count}`);
+  if (sample.reason) parts.push(sample.reason);
+  if (sample.detail) parts.push(sample.detail);
+  const summary = `[cursor:${sample.surface}] ${sample.event}${parts.length > 0 ? ` (${parts.join(", ")})` : ""}`;
+  pushDiagEvent(kind, level, summary, { ...sample });
+}
+
+/** Records synchronous Browser Hub cache eviction triggered by portal close or reconciliation. */
+export function logHubCacheEvict(sample: HubCacheEvictSample): void {
+  const summary = `[hub] 清理空间缓存 ${sample.hostId}:${sample.spaceId} (${sample.reason}${
+    sample.existedInCache === false ? ", miss" : ""
+  }${typeof sample.remainingHostSpaces === "number" ? `, remaining=${sample.remainingHostSpaces}` : ""})`;
+  pushDiagEvent("hub.cache_evict", "info", summary, { ...sample });
+}
+
+/** Records deduplicated topbar browser badge count reconciliations to expose any stale badge drift. */
+export function logBadgeReconcile(sample: BadgeReconcileSample): void {
+  const sig = [
+    sample.totalSpaces,
+    sample.running,
+    sample.handoff,
+    sample.totalPages ?? "",
+    sample.portalSpaces ?? "",
+    sample.hubCachedSpaces ?? "",
+    sample.nativeSpaces ?? "",
+    sample.openBrowserTabs ?? "",
+    sample.reason ?? "",
+  ].join("|");
+  if (lastBadgeReconcileSig === sig) return;
+  lastBadgeReconcileSig = sig;
+  const parts = [
+    `total=${sample.totalSpaces}`,
+    `running=${sample.running}`,
+    `handoff=${sample.handoff}`,
+  ];
+  if (typeof sample.portalSpaces === "number") parts.push(`portals=${sample.portalSpaces}`);
+  if (typeof sample.hubCachedSpaces === "number") parts.push(`hub=${sample.hubCachedSpaces}`);
+  if (typeof sample.nativeSpaces === "number") parts.push(`native=${sample.nativeSpaces}`);
+  if (typeof sample.openBrowserTabs === "number") parts.push(`tabs=${sample.openBrowserTabs}`);
+  if (sample.reason) parts.push(`reason=${sample.reason}`);
+  const summary = `[badge] 顶栏计数同步 (${parts.join(", ")})`;
+  pushDiagEvent("badge.reconcile", "info", summary, { ...sample });
+}
+
 /** Returns recent diagnostic events (oldest-to-newest, optionally capped to the latest `limit`). */
 export function getRecentBrowserDiagEvents(limit?: number): BrowserDiagEvent[] {
   if (limit === undefined) return events.slice();
@@ -395,6 +584,8 @@ export function getRecentBrowserDiagEvents(limit?: number): BrowserDiagEvent[] {
 export function clearBrowserDiagEvents(): void {
   events.length = 0;
   lastThumbDiagSigBySpace.clear();
+  lastBadgeReconcileSig = null;
+  lastCursorMoveAtByKey.clear();
 }
 
 function formatDiagTime(ts: number): string {

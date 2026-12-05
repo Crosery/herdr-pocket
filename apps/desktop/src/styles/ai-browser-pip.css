@@ -1,4 +1,4 @@
-/* Browser Tab Index Strip (1..6 + +N) & Workspace Top-Right Floating AI Browser PiP
+/* Browser Tab Index Strip (1..6 + +N) & Workspace Top-Right Floating/Docked AI Browser PiP
    Uses Pocket semantic tokens only; verified across light & dark themes. */
 
 .btab-strip {
@@ -69,13 +69,13 @@
   background: var(--surface);
   border-color: var(--line-pink);
   color: var(--accent-text);
-  box-shadow: 0 1px 2px rgba(235, 64, 122, 0.14);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--primary) 16%, transparent);
 }
 
 .btab-pill.is-active.is-working {
   background: var(--primary);
   border-color: var(--primary);
-  color: var(--surface);
+  color: var(--on-primary);
 }
 
 .btab-overflow {
@@ -107,7 +107,7 @@
   }
 }
 
-/* Workspace-level Top-Right Floating AI Browser PiP (.v3-main child) -------- */
+/* Workspace-level Floating / Non-Occluding Docked AI Browser PiP (.v3-main child) -------- */
 
 .aib-pip {
   position: absolute;
@@ -123,14 +123,148 @@
   border-radius: 14px;
   background: var(--surface);
   border: 1px solid var(--line-pink);
-  box-shadow: 0 14px 36px rgba(17, 12, 24, 0.16), 0 2px 8px rgba(235, 64, 122, 0.12);
+  box-shadow: var(--shadow-lg), 0 2px 8px color-mix(in srgb, var(--primary) 12%, transparent);
   overflow: hidden;
   color: var(--ink);
+  isolation: isolate;
 }
 
+/* Non-occluding docked flex sibling beside .v3-tab-layer inside .v3-main */
+.aib-pip.is-docked {
+  position: relative;
+  top: auto;
+  right: auto;
+  flex: 0 0 auto;
+  align-self: flex-start;
+  max-width: min(44%, calc(100% - 24px));
+  max-height: 100%;
+}
+
+/* Narrow (<680px) & collapsed pill float strictly below the 30px .v3-pane-head */
+.aib-pip.is-below-head {
+  top: 38px;
+  right: 12px;
+}
+
+.aib-pip-shell {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  border-radius: inherit;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+/* agentWorking: GPU-composited iridescent flowing colorful edge wave + soft inner stage glow */
+.aib-pip.is-working {
+  padding: 2px;
+  border-color: color-mix(in srgb, var(--lav) 38%, transparent);
+  box-shadow:
+    var(--shadow-lg),
+    0 0 18px color-mix(in srgb, var(--lav) 20%, transparent),
+    0 0 8px color-mix(in srgb, var(--syn-tag) 16%, transparent);
+}
+
+.aib-pip.is-working::before {
+  content: "";
+  position: absolute;
+  inset: -140%;
+  z-index: 0;
+  pointer-events: none;
+  background: conic-gradient(
+    from 0deg,
+    var(--syn-tag),
+    var(--lav),
+    var(--sky-text),
+    var(--mint-text),
+    var(--syn-tag)
+  );
+  opacity: 0.92;
+  will-change: transform;
+  animation: aibPipAuraSpin 3.8s linear infinite;
+}
+
+.aib-pip.is-working .aib-pip-shell {
+  border-radius: 12px;
+}
+
+.aib-pip.is-working.is-collapsed .aib-pip-shell {
+  border-radius: 999px;
+}
+
+.aib-pip.is-working .aib-pip-stage::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+  box-shadow:
+    inset 0 0 18px color-mix(in srgb, var(--lav) 24%, transparent),
+    inset 0 0 0 1.5px color-mix(in srgb, var(--syn-tag) 34%, transparent);
+}
+
+/* agentHandoff: warm amber breathing attention halo */
 .aib-pip.is-handoff {
-  border-color: var(--warn, #d97706);
-  box-shadow: 0 14px 36px rgba(17, 12, 24, 0.18), 0 0 0 1px var(--warn-soft, rgba(217, 119, 6, 0.2));
+  border-color: var(--warn-text);
+  box-shadow:
+    var(--shadow-lg),
+    0 0 0 2px color-mix(in srgb, var(--warn-text) 28%, transparent),
+    0 0 18px color-mix(in srgb, var(--warn-text) 24%, transparent);
+  animation: aibPipHandoffBreathe 1.8s ease-in-out infinite;
+}
+
+.aib-pip.is-handoff .aib-pip-stage::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+  box-shadow:
+    inset 0 0 16px color-mix(in srgb, var(--warn-text) 22%, transparent),
+    inset 0 0 0 1.5px color-mix(in srgb, var(--warn-text) 44%, transparent);
+}
+
+/* user: calm steady mint rim (zero animation) */
+.aib-pip.is-user {
+  border-color: color-mix(in srgb, var(--mint-text) 56%, var(--divider));
+  box-shadow: var(--shadow-lg), 0 0 0 1px var(--mint-soft);
+}
+
+.aib-pip.is-user .aib-pip-stage::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--mint-text) 36%, transparent);
+}
+
+@keyframes aibPipAuraSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes aibPipHandoffBreathe {
+  0%, 100% {
+    box-shadow:
+      var(--shadow-lg),
+      0 0 0 1.5px color-mix(in srgb, var(--warn-text) 24%, transparent),
+      0 0 12px color-mix(in srgb, var(--warn-text) 16%, transparent);
+  }
+  50% {
+    box-shadow:
+      var(--shadow-lg),
+      0 0 0 3px color-mix(in srgb, var(--warn-text) 44%, transparent),
+      0 0 22px color-mix(in srgb, var(--warn-text) 34%, transparent);
+  }
 }
 
 .aib-pip.is-collapsed {
@@ -191,10 +325,22 @@
   flex: none;
 }
 
+.aib-pip-status.is-working {
+  background: color-mix(in srgb, var(--lav-soft) 72%, var(--accent-soft));
+  color: var(--lav-text);
+  border-color: color-mix(in srgb, var(--lav) 40%, var(--line-pink));
+}
+
 .aib-pip-status.is-handoff {
-  background: var(--warn-soft, rgba(217, 119, 6, 0.14));
-  color: var(--warn, #b45309);
-  border-color: var(--warn, #d97706);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  border-color: color-mix(in srgb, var(--warn-text) 56%, transparent);
+}
+
+.aib-pip-status.is-user {
+  background: var(--mint-soft);
+  color: var(--mint-text);
+  border-color: color-mix(in srgb, var(--mint-text) 34%, transparent);
 }
 
 .aib-pip-status-dot {
@@ -204,6 +350,10 @@
   background: currentColor;
   animation: btabPulse 1.4s ease-in-out infinite;
   flex: none;
+}
+
+.aib-pip-status.is-user .aib-pip-status-dot {
+  animation: none;
 }
 
 .aib-pip-title {
@@ -366,3 +516,12 @@
 .aib-pip-resize-nw { top: 0; left: 0; width: 10px; height: 10px; cursor: nwse-resize; }
 .aib-pip-resize-se { bottom: 0; right: 0; width: 10px; height: 10px; cursor: nwse-resize; }
 .aib-pip-resize-sw { bottom: 0; left: 0; width: 10px; height: 10px; cursor: nesw-resize; }
+
+@media (prefers-reduced-motion: reduce) {
+  .aib-pip.is-working::before,
+  .aib-pip.is-handoff,
+  .aib-pip-status-dot,
+  .btab-strip-ai-dot {
+    animation: none;
+  }
+}

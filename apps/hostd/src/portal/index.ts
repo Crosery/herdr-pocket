@@ -247,6 +247,44 @@ export class PortalManager {
     return this.browser.get(portalId);
   }
 
+  private canonicalizeAgentKey(rawAgentKey?: string): string | undefined {
+    const raw = rawAgentKey?.trim();
+    if (!raw) return undefined;
+    if (raw.includes("/")) return raw;
+
+    const hostId = this.deps.hostId()?.trim();
+    if (!hostId) return raw;
+
+    const bare = raw.startsWith("hc:") ? raw.slice(3) : raw;
+    const agents = this.deps.getAgents();
+    const matchedAgent = agents.find(
+      (a) =>
+        a.key === raw ||
+        a.localId === raw ||
+        a.localId === bare ||
+        `${a.source}:${a.localId}` === raw ||
+        a.key === `${hostId}/hc:${bare}` ||
+        a.key === `${hostId}/${raw}`,
+    );
+    if (matchedAgent) {
+      if (matchedAgent.key && matchedAgent.key.includes("/")) return matchedAgent.key;
+      const source = matchedAgent.source || "hc";
+      return `${hostId}/${source}:${matchedAgent.localId}`;
+    }
+
+    const terms = this.deps.getTerminals();
+    if (terms.has(raw) || terms.has(bare)) {
+      return `${hostId}/hc:${bare}`;
+    }
+    for (const t of terms.values()) {
+      if (t.address === raw || t.address === bare) {
+        return `${hostId}/hc:${bare}`;
+      }
+    }
+
+    return raw;
+  }
+
   bindAiBrowserEngine(engine: AiBrowserEngine): void {
     this.aiBrowserEngine = engine;
     engine.setHooks({
@@ -264,7 +302,7 @@ export class PortalManager {
         const nextUrl = activePg?.url || "about:blank";
         const nextTitle = space.name || activePg?.title || "AI 浏览器";
         const nextNet = space.networkCount ?? 0;
-        const nextAgentKey = agentKey?.trim() || undefined;
+        const nextAgentKey = this.canonicalizeAgentKey(agentKey);
         const nextPages: NonNullable<PortalItem["aiBrowserPages"]> = space.pages.map((p) => ({
           label: p.label,
           title: p.title || p.url || "新标签页",
@@ -316,7 +354,13 @@ export class PortalManager {
           existing.aiBrowserPageLabel !== space.activePage ||
           existing.aiBrowserOwnership !== space.ownership ||
           existing.aiBrowserStatusText !== space.statusText ||
-          existing.aiBrowserCursor?.at !== space.cursor?.at;
+          existing.aiBrowserCursor?.at !== space.cursor?.at ||
+          existing.aiBrowserCursor?.x !== space.cursor?.x ||
+          existing.aiBrowserCursor?.y !== space.cursor?.y ||
+          existing.aiBrowserCursor?.fromX !== space.cursor?.fromX ||
+          existing.aiBrowserCursor?.fromY !== space.cursor?.fromY ||
+          existing.aiBrowserCursor?.op !== space.cursor?.op ||
+          existing.aiBrowserCursor?.label !== space.cursor?.label;
 
         if (!structuralChanged) {
           const now = Date.now();

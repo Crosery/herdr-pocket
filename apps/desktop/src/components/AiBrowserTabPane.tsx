@@ -138,14 +138,20 @@ import {
 } from "../lib/portalClient";
 import {
   computePortalFrameRect,
-  guestPointToStagePoint,
   guestRectToStageRect,
   stagePointToGuestPoint,
+  type ContainedFrameRect,
   type StageFrameMetrics,
 } from "../lib/portalStageCoords";
 import { ensureDirectLinkNow, rpcCall } from "../lib/relay";
 import { liveStore } from "../lib/store";
 import { openBrowserHub, openNativeBrowserSpaceTab } from "../shell/shellStore";
+import {
+  AI_CURSOR_STALE_MS,
+  AiBrowserCursorOverlay,
+  isAiCursorOverlayVisible,
+  projectCursorToStage,
+} from "./AiBrowserCursorOverlay";
 import { BrowserAnnotationOverlay } from "./BrowserAnnotationOverlay";
 import { BrowserFindBar } from "./BrowserFindBar";
 import {
@@ -1028,12 +1034,15 @@ export function AiBrowserTabPane({
     }
   }, [currentUrl, urlFocused]);
 
-  // Ghost cursor fade timer
-  const activeCursor = portalItem?.aiBrowserCursor ?? space?.cursor;
+  // Ghost cursor fade timer: never resurrect stale space.cursor once portalItem cleared it
+  const activeCursor = portalItem !== undefined ? portalItem.aiBrowserCursor : space?.cursor;
   useEffect(() => {
     if (!activeCursor) return;
-    setNowTick(Date.now());
-    const t = setTimeout(() => setNowTick(Date.now()), 6500);
+    const now = Date.now();
+    setNowTick(now);
+    const remaining = AI_CURSOR_STALE_MS - Math.max(0, now - activeCursor.at);
+    if (remaining <= 0) return;
+    const t = setTimeout(() => setNowTick(Date.now()), remaining + 32);
     return () => clearTimeout(t);
   }, [activeCursor?.at]);
 
@@ -2945,12 +2954,12 @@ export function AiBrowserTabPane({
     ],
   );
 
-  const showGhostCursor = Boolean(
-    activeCursor &&
-      ownership === "agentWorking" &&
-      nowTick - activeCursor.at < 6_500 &&
-      hasLiveSession,
-  );
+  const showGhostCursor = isAiCursorOverlayVisible({
+    cursor: activeCursor,
+    ownership,
+    hidden: !hasLiveSession || cefNativeActive,
+    nowMs: nowTick,
+  });
 
   const ghostOverlayGeometry = useMemo(() => {
     if (!showGhostCursor || !activeCursor) return null;
@@ -2958,7 +2967,7 @@ export function AiBrowserTabPane({
     const imgH = syntheticItem.height ?? 820;
     const vw = Math.max(1, activeCursor.viewportW || imgW);
     const vh = Math.max(1, activeCursor.viewportH || imgH);
-    const metrics: StageFrameMetrics = {
+    const frame = computePortalFrameRect({
       stageWidth: Math.max(1, stageBox.width),
       stageHeight: Math.max(1, stageBox.height),
       contentWidth: vw,
@@ -2966,28 +2975,8 @@ export function AiBrowserTabPane({
       zoom,
       panX: pan.x,
       panY: pan.y,
-    };
-    const frame = computePortalFrameRect(metrics);
-    if (frame.width <= 0 || frame.height <= 0) return null;
-    const pt = guestPointToStagePoint(
-      Math.min(vw, Math.max(0, activeCursor.x)),
-      Math.min(vh, Math.max(0, activeCursor.y)),
-      metrics,
-    );
-    const boxRect = activeCursor.box ? guestRectToStageRect(activeCursor.box, metrics) : null;
-    return {
-      x: pt.x,
-      y: pt.y,
-      box: boxRect
-        ? {
-            left: boxRect.x,
-            top: boxRect.y,
-            width: Math.max(8, boxRect.width),
-            height: Math.max(8, boxRect.height),
-          }
-        : null,
-      label: activeCursor.label,
-    };
+    });
+    return projectCursorToStage(activeCursor, frame, "full");
   }, [
     activeCursor,
     pan.x,
@@ -2999,6 +2988,32 @@ export function AiBrowserTabPane({
     syntheticItem.width,
     zoom,
   ]);
+
+  const renderStageCursorOverlay = useCallback(
+    (stageRect: ContainedFrameRect) => (
+      <AiBrowserCursorOverlay
+        cursor={activeCursor}
+        ownership={ownership}
+        stageRect={stageRect}
+        surface="full"
+        spaceId={spaceId}
+        portalId={resolvedPortalId}
+        pageKey={activePage?.label ?? livePageLabel}
+        hidden={!hasLiveSession || cefNativeActive || active === false}
+      />
+    ),
+    [
+      active,
+      activeCursor,
+      activePage?.label,
+      cefNativeActive,
+      hasLiveSession,
+      livePageLabel,
+      ownership,
+      resolvedPortalId,
+      spaceId,
+    ],
+  );
 
   useEffect(() => {
     // Only emit cursor ownership telemetry from AiBrowserTabPane for CEF tabs — CDP tabs
@@ -3754,7 +3769,22 @@ export function AiBrowserTabPane({
 
       {/* Main Stage + Optional Network Inspector */}
       <div className="aib-body">
-        <div className="aib-stage-wrap" ref={stageWrapRef}>
+        <div
+          className={`aib-stage-wrap${
+            hasLiveSession && ownership === "agentWorking"
+              ? " is-working"
+              : hasLiveSession && ownership === "agentHandoff"
+                ? " is-handoff"
+                : hasLiveSession && ownership === "user"
+                  ? " is-user"
+                  : ""
+          }`}
+          ref={stageWrapRef}
+          data-ownership={hasLiveSession ? ownership : "idle"}
+        >
+          {hasLiveSession && !cefNativeActive && ownership === "agentWorking" ? (
+            <div className="aib-stage-aura" aria-hidden="true" />
+          ) : null}
           {cefTab?.windowed ? (
             <div className="aib-empty">
               <div className="aib-empty-card">
@@ -3822,80 +3852,44 @@ export function AiBrowserTabPane({
               ) : null}
             </div>
           ) : hasLiveSession ? (
-            <>
-              <PortalRemoteStage
-                item={syntheticItem}
-                controlMode="pointer"
-                showRemoteCursor
-                hasExternalGhostPointer={Boolean(ghostOverlayGeometry)}
-                agentCursorActive={showGhostCursor}
-                remoteCursorStyle={remoteCursorStyle}
-                zoom={zoom}
-                pan={pan}
-                onPanChange={setPan}
-                onZoomChange={(nextZoom) => setZoom(clampZoomFactor(nextZoom))}
-                latchedMods={[]}
-                onConsumeLatchedMods={() => {}}
-                onSendInput={handleSendInput}
-                onViewportChange={syncViewportToHost}
-                onMetricsChange={showStreamStats ? setStreamMetrics : undefined}
-                onStagePointerHover={handleStagePointerHover}
-                placeholder={
-                  <div className="aib-empty">
-                    <div className="aib-empty-card">
-                      <div className="aib-empty-head">
-                        <span className="aib-empty-icon">
-                          <Sparkles size={18} />
-                        </span>
-                        <div>
-                          <div style={{ fontWeight: 700, fontSize: "calc(13.5px * var(--ts, 1))" }}>
-                            正在连接浏览器画面…
-                          </div>
-                          <div style={{ fontSize: "calc(12px * var(--ts, 1))", color: "var(--muted)", marginTop: 2 }}>
-                            支持直接点击、滚轮、中文输入法与 AI 接管协作。
-                          </div>
+            <PortalRemoteStage
+              item={syntheticItem}
+              controlMode="pointer"
+              showRemoteCursor
+              hasExternalGhostPointer={showGhostCursor}
+              agentCursorActive={showGhostCursor}
+              remoteCursorStyle={remoteCursorStyle}
+              zoom={zoom}
+              pan={pan}
+              onPanChange={setPan}
+              onZoomChange={(nextZoom) => setZoom(clampZoomFactor(nextZoom))}
+              latchedMods={[]}
+              onConsumeLatchedMods={() => {}}
+              onSendInput={handleSendInput}
+              onViewportChange={syncViewportToHost}
+              onMetricsChange={showStreamStats ? setStreamMetrics : undefined}
+              onStagePointerHover={handleStagePointerHover}
+              renderStageOverlay={renderStageCursorOverlay}
+              placeholder={
+                <div className="aib-empty">
+                  <div className="aib-empty-card">
+                    <div className="aib-empty-head">
+                      <span className="aib-empty-icon">
+                        <Sparkles size={18} />
+                      </span>
+                      <div>
+                        <div style={{ fontWeight: 700, fontSize: "calc(13.5px * var(--ts, 1))" }}>
+                          正在连接浏览器画面…
+                        </div>
+                        <div style={{ fontSize: "calc(12px * var(--ts, 1))", color: "var(--muted)", marginTop: 2 }}>
+                          支持直接点击、滚轮、中文输入法与 AI 接管协作。
                         </div>
                       </div>
                     </div>
                   </div>
-                }
-              />
-              {ghostOverlayGeometry ? (
-                <div className="aib-ghost-layer" aria-hidden>
-                  {ghostOverlayGeometry.box ? (
-                    <div
-                      className="aib-ghost-box"
-                      style={{
-                        left: ghostOverlayGeometry.box.left,
-                        top: ghostOverlayGeometry.box.top,
-                        width: ghostOverlayGeometry.box.width,
-                        height: ghostOverlayGeometry.box.height,
-                      }}
-                    />
-                  ) : null}
-                  <div
-                    className="aib-ghost-pointer"
-                    style={{
-                      left: ghostOverlayGeometry.x,
-                      top: ghostOverlayGeometry.y,
-                    }}
-                  >
-                    <svg width="20" height="22" viewBox="0 0 20 22" fill="none">
-                      <path
-                        d="M2.5 1.8L17.4 10.6L10.3 12.1L7.3 19.2L2.5 1.8Z"
-                        fill="var(--primary)"
-                        stroke="#FFFFFF"
-                        strokeWidth="1.6"
-                        strokeLinejoin="round"
-                      />
-                    </svg>
-                    {ghostOverlayGeometry.label ? (
-                      <span className="aib-ghost-pill">{ghostOverlayGeometry.label}</span>
-                    ) : null}
-                  </div>
                 </div>
-              ) : null}
-            </>
+              }
+            />
           ) : (
             <div className="aib-empty">
               <div className="aib-empty-card">

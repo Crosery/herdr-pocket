@@ -86,16 +86,24 @@ export function SpatialHint({
   const resolvedKeys = def?.keys ?? parseDisplayKeys(displayText, resolvedChord);
   const chipProps: Record<string, string> = {};
   if (chordIncludesPrefix(resolvedChord, "Mod")) {
-    chipProps["data-chip-mod"] = remainingSuffixChip(resolvedKeys, "Mod");
+    const chip = remainingSuffixChip(resolvedKeys, "Mod");
+    chipProps["data-chip-mod"] = chip;
+    if (chip.length > 2) chipProps["data-wide-mod"] = "1";
   }
   if (chordIncludesPrefix(resolvedChord, "Mod+Shift")) {
-    chipProps["data-chip-mod-shift"] = remainingSuffixChip(resolvedKeys, "Mod+Shift");
+    const chip = remainingSuffixChip(resolvedKeys, "Mod+Shift");
+    chipProps["data-chip-mod-shift"] = chip;
+    if (chip.length > 2) chipProps["data-wide-shift"] = "1";
   }
   if (chordIncludesPrefix(resolvedChord, "Mod+Alt")) {
-    chipProps["data-chip-mod-alt"] = remainingSuffixChip(resolvedKeys, "Mod+Alt");
+    const chip = remainingSuffixChip(resolvedKeys, "Mod+Alt");
+    chipProps["data-chip-mod-alt"] = chip;
+    if (chip.length > 2) chipProps["data-wide-alt"] = "1";
   }
   if (chordIncludesPrefix(resolvedChord, "Mod+Alt+Shift")) {
-    chipProps["data-chip-mod-alt-shift"] = remainingSuffixChip(resolvedKeys, "Mod+Alt+Shift");
+    const chip = remainingSuffixChip(resolvedKeys, "Mod+Alt+Shift");
+    chipProps["data-chip-mod-alt-shift"] = chip;
+    if (chip.length > 2) chipProps["data-wide-alt-shift"] = "1";
   }
   return createElement("kbd", {
     className: `v3-spatial-hint pos-${corner}${className ? ` ${className}` : ""}`,

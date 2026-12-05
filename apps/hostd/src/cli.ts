@@ -15,6 +15,7 @@ import type {
   JoinClaim,
   JoinTicket,
   LogEntry,
+  LogLevel,
   PairCode,
   PairResponse,
   RpcMethod,
@@ -25,6 +26,7 @@ import type {
 } from "@herdr-pocket/protocol";
 import { CONFIG_DIR, CONFIG_PATH, CONTROL_SOCKET, loadConfig, saveConfig, type HostConfig } from "./config.ts";
 import { Host, HOSTD_VERSION } from "./host.ts";
+import { clipChars, redactLine } from "./logbuf.ts";
 import { IS_WINDOWS } from "./platform.ts";
 import { lineSplitter } from "./util.ts";
 import { SERVICE_HELP, control as controlAt, serviceCommand } from "./winservice.ts";
@@ -35,11 +37,13 @@ import { readHookConfig } from "./portal/shims.ts";
 import { AI_BROWSER_SKILL_GUIDE } from "./aiBrowserEngine.ts";
 import {
   getBrowserStatus,
+  getResidentAiBrowserEngine,
   isAiBrowserEnabled,
   runBrowserAct,
   runBrowserDoctor,
   runBrowserNet,
   runBrowserScript,
+  setBrowserPluginLogger,
   shutdownBrowserPluginCdp,
   usedStandaloneBrowserEngine,
 } from "./browserPlugin.ts";
@@ -857,6 +861,27 @@ async function runDaemon(argv: string[]): Promise<void> {
   });
   server.listen(CONTROL_SOCKET);
 
+  const browserLogSink = (
+    level: LogLevel,
+    kind: string,
+    msg: string,
+    data?: Record<string, unknown>,
+  ) => {
+    const safeMsg = clipChars(redactLine(msg.replace(/\s+/g, " ").trim()), 500);
+    host.logs.push(level, kind, safeMsg, data);
+    console.log(
+      JSON.stringify({
+        ts: Date.now(),
+        level,
+        kind,
+        msg: safeMsg,
+        ...(data && Object.keys(data).length > 0 ? { data } : {}),
+      }),
+    );
+  };
+  setBrowserPluginLogger(browserLogSink);
+  getResidentAiBrowserEngine().setLogger(browserLogSink);
+
   await host.start();
   process.on("uncaughtException", (err) => {
     const msg = err instanceof Error ? err.stack || err.message : String(err);
@@ -881,6 +906,8 @@ async function runDaemon(argv: string[]): Promise<void> {
   // Report only: newer hc / Herdr app / uniflo releases, a few minutes after start, then daily.
   watchUpstream(() => host.checkUpstream());
   const shutdown = () => {
+    setBrowserPluginLogger(null);
+    getResidentAiBrowserEngine().setLogger(null);
     host.stop();
     server.close();
     if (!IS_WINDOWS) rmSync(CONTROL_SOCKET, { force: true });
@@ -2707,11 +2734,18 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
   };
 
   const timeoutMs = values.timeout ? Number(values.timeout) : undefined;
-  const agentKey =
+  const rawAgentKey =
     values.agent?.trim() ||
     process.env.HERDR_AGENT_KEY?.trim() ||
     process.env.HERDR_TERMINAL?.trim() ||
+    process.env.HERDR_POCKET_TERMINAL?.trim() ||
+    process.env.HC_TERMINAL_ID?.trim() ||
     undefined;
+  let agentKey = rawAgentKey;
+  if (rawAgentKey && !rawAgentKey.includes("/") && !rawAgentKey.includes(":")) {
+    const deviceId = loadConfig()?.deviceId?.trim();
+    if (deviceId) agentKey = `${deviceId}/hc:${rawAgentKey}`;
+  }
   const createKey = values["create-key"]?.trim() || undefined;
   const profileModeRaw = values["profile-mode"]?.trim();
   if (profileModeRaw && profileModeRaw !== "persistent" && profileModeRaw !== "ephemeral") {

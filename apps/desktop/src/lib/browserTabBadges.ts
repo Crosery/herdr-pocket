@@ -217,8 +217,16 @@ export function countBrowserTopbarSummary(
       if (deletedSpaceKeys?.has(key)) continue;
       const existing = remoteByKey.get(key);
       // When Hub authority tracking (`polledHostIds`) is active, standalone portals absent from
-      // `hubSpacesByHost` cannot fabricate phantom topbar counts that BrowserSpacesHub does not show.
-      if (polledHostIds && !existing) continue;
+      // `hubSpacesByHost` cannot fabricate phantom topbar counts for any host whose `browser.status`
+      // has already been polled (or seeded in `hubSpacesByHost`).
+      const hostAuthoritative = Boolean(
+        polledHostIds &&
+          (!hostId ||
+            polledHostIds.has(hostId) ||
+            (hubSpacesByHost != null &&
+              Object.prototype.hasOwnProperty.call(hubSpacesByHost, hostId))),
+      );
+      if (hostAuthoritative && !existing) continue;
       const ownership =
         typeof item.aiBrowserOwnership === "string"
           ? item.aiBrowserOwnership
