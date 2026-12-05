@@ -165,7 +165,7 @@ interface Pending {
 }
 
 /** Calls that change something on a computer: logged even when they work. Typing keystrokes and "seen" marks are not. */
-const MUTATING = new Set(["terminal.send", "terminal.keys", "agent.create", "agent.setModel", "agent.ports", "spaces.sync", "space.delete", "terminal.interrupt", "terminal.kill", "herdr.command", "herdr.doc.set", "sessions.resume", "restore.resume", "restore.dismiss", "tools.update", "browser.act", "browser.run", "cu.act", "cu.takeover", "cu.resume", "cu.stop", "cu.install"]);
+const MUTATING = new Set(["terminal.send", "terminal.keys", "agent.create", "agent.setModel", "agent.ports", "spaces.sync", "space.delete", "terminal.interrupt", "terminal.kill", "herdr.command", "herdr.doc.set", "sessions.resume", "restore.resume", "restore.dismiss", "subagent.send", "session.rewind", "tools.update", "browser.act", "browser.run", "cu.act", "cu.takeover", "cu.resume", "cu.stop", "cu.install"]);
 /** Calls that may run longer than the usual RPC timeout: a new agent's first task is typed in once its program is up (hostd waits up to 45 s). */
 const SLOW_RPC_MS: Partial<Record<string, number>> = {
   "agent.create": 100_000,

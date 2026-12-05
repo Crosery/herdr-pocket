@@ -517,8 +517,19 @@ export interface ShellState {
   peek: string | null;
   /** Global Ego-style Browser Spaces Hub overlay open state (transient, not persisted). */
   browserHubOpen: boolean;
-  /** Session Recovery modal (Herdr × Uniflo) open state (transient, not persisted). */
+  /** Session Recovery / `/resume` modal open state (transient, not persisted). */
   recoveryOpen: boolean;
+  /** Optional pre-scope seed passed by `/resume [query]` in ChatUI (transient, not persisted). */
+  recoverySeed: RecoveryModalSeed | null;
+}
+
+export interface RecoveryModalSeed {
+  hostId?: string;
+  cwd?: string;
+  harness?: string;
+  initialQuery?: string;
+  agentKey?: string;
+  source?: "slash_resume" | "topbar";
 }
 
 const KEY = "herdr-pocket-shell";
@@ -720,6 +731,7 @@ export const shellStore = createStore<ShellState>({
   peek: null,
   browserHubOpen: false,
   recoveryOpen: false,
+  recoverySeed: null,
 });
 
 const SHELL_PERSIST_DEBOUNCE_MS = 120;
@@ -2718,13 +2730,13 @@ export function resetBrowserHubDismissGuardForTest(): void {
   lastBrowserHubPointerDownAt = 0;
 }
 
-export function openRecoveryModal(): void {
-  logAction("ui", "ui.recoveryModal", { open: true });
-  set({ recoveryOpen: true, palette: false, browserHubOpen: false });
+export function openRecoveryModal(seed?: RecoveryModalSeed): void {
+  logAction("ui", "ui.recoveryModal", { open: true, source: seed?.source ?? "topbar" });
+  set({ recoveryOpen: true, recoverySeed: seed ?? null, palette: false, browserHubOpen: false });
 }
 
 export function closeRecoveryModal(): void {
-  set((s) => (s.recoveryOpen ? { ...s, recoveryOpen: false } : s));
+  set((s) => (s.recoveryOpen || s.recoverySeed ? { ...s, recoveryOpen: false, recoverySeed: null } : s));
 }
 
 /** Renames a tab (empty string clears custom name back to numbered label). */

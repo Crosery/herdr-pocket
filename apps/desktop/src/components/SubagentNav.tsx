@@ -6,16 +6,24 @@ import {
   Check,
   ChevronRight,
   ChevronsUpDown,
+  ExternalLink,
   PanelRightOpen,
   RefreshCw,
   Search,
+  Send,
 } from "lucide-react";
-import type { SubSession } from "@herdr-pocket/protocol";
+import {
+  resolveSubagentRouteTarget,
+  type Agent,
+  type SubSession,
+  type SubagentRouteTarget,
+} from "@herdr-pocket/protocol";
 import { rpcCall } from "../lib/relay";
 import { relTime } from "../lib/store";
-import { shellStore } from "../shell/shellStore";
+import { openAgentTab, shellStore } from "../shell/shellStore";
 import { ModelBrandIcon } from "./ModelBrandIcon";
-import { overlayStore } from "./PocketUI";
+import { PocketButton, overlayStore, useToast } from "./PocketUI";
+import "../styles/subagent-composer.css";
 
 const ROLE_LABELS: Record<string, { label: string; tone: "lav" | "sky" | "mint" | "pink" | "warn" }> = {
   research: { label: "调研", tone: "lav" },
@@ -770,8 +778,212 @@ export function SubagentHeaderLineage({
   );
 }
 
+/** Pure routing helper resolving how a subagent / Swarm worker panel dispatches user messages. */
+export function resolveSubagentTarget(
+  agent: Pick<Agent, "harness" | "key">,
+  activeSub: Pick<SubSession, "key" | "harness" | "title" | "role" | "preview">,
+): SubagentRouteTarget {
+  return resolveSubagentRouteTarget(agent, activeSub);
+}
+
+export interface SubagentOptimisticNotice {
+  id: string;
+  subKey: string;
+  text: string;
+  targetLabel: string;
+  delivery: "direct" | "coordinator_relay";
+  queued?: boolean;
+  ts: number;
+}
+
 /**
- * Replaces the main composer when viewing a subagent session (DeepSeek Harness read-only footer pattern).
+ * Interactive composer replacing `SubagentReadOnlyBar` whenever viewing a subagent or Swarm worker.
+ * Routes Antigravity Swarm workers via `subagent.send` (coordinator board relay or direct watchdog),
+ * provides 1-click standalone session opening (`restore.resume`), and never leaves a dead-end read-only bar.
+ */
+export function SubagentComposerBar({
+  agent,
+  current,
+  onOpenAside,
+  onBackMain,
+  onSentOptimistic,
+  inSidebar = false,
+}: {
+  agent: Agent;
+  current: SubSession;
+  onOpenAside?: () => void;
+  onBackMain: () => void;
+  onSentOptimistic?: (notice: SubagentOptimisticNotice) => void;
+  inSidebar?: boolean;
+}) {
+  const toast = useToast();
+  const target = useMemo(() => resolveSubagentTarget(agent, current), [agent, current]);
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const [openingStandalone, setOpeningStandalone] = useState(false);
+  const [feedback, setFeedback] = useState<{ text: string; isError?: boolean } | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    setFeedback(null);
+  }, [current.key]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(120, Math.max(24, el.scrollHeight))}px`;
+  }, [draft]);
+
+  const handleSend = useCallback(async () => {
+    const clean = draft.trim();
+    if (!clean || sending) return;
+    setSending(true);
+    setFeedback(null);
+    try {
+      const res = await rpcCall(
+        agent.deviceId,
+        "subagent.send",
+        {
+          agent: agent.key,
+          sub: current.key,
+          text: clean,
+          ...(target.rosterName ? { rosterName: target.rosterName } : {}),
+          subLabel: target.subLabel,
+        },
+        15_000,
+      );
+      setDraft("");
+      const msg =
+        res.delivery === "direct"
+          ? `已直达 ${res.targetLabel}`
+          : res.queued
+            ? `已加入主协调者队列 → ${res.targetLabel}`
+            : `已转交主协调者 → ${res.targetLabel}`;
+      setFeedback({ text: msg });
+      onSentOptimistic?.({
+        id: `sub-opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        subKey: current.key,
+        text: clean,
+        targetLabel: res.targetLabel,
+        delivery: res.delivery,
+        queued: res.queued,
+        ts: Date.now(),
+      });
+      requestAnimationFrame(() => textareaRef.current?.focus());
+    } catch (err) {
+      const errMsg = (err as Error)?.message || "发送给子 Agent 失败";
+      setFeedback({ text: errMsg, isError: true });
+      toast(errMsg, true);
+    } finally {
+      setSending(false);
+    }
+  }, [agent.deviceId, agent.key, current.key, draft, onSentOptimistic, sending, target.rosterName, target.subLabel, toast]);
+
+  const handleOpenStandalone = useCallback(async () => {
+    if (!current.key || openingStandalone) return;
+    setOpeningStandalone(true);
+    try {
+      const res = await rpcCall(
+        agent.deviceId,
+        "restore.resume",
+        { sessionKey: current.key },
+        30_000,
+      );
+      if (res.resumed[0]?.agent) {
+        toast(`已独立打开 ${target.subLabel}`);
+        openAgentTab(res.resumed[0].agent, "chat");
+      } else if (res.existingAgent) {
+        toast("该子会话已在独立标签中运行，已跳转");
+        openAgentTab(res.existingAgent, "chat");
+      } else {
+        toast(res.errors[0] || "当前程序暂不支持独立接管该子会话", true);
+      }
+    } catch (err) {
+      toast((err as Error)?.message || "独立打开子会话失败", true);
+    } finally {
+      setOpeningStandalone(false);
+    }
+  }, [agent.deviceId, current.key, openingStandalone, target.subLabel, toast]);
+
+  return (
+    <div className={`sub-comp-shell${inSidebar ? " in-sidebar" : ""}`} data-testid="subagent-composer-bar">
+      <div className="sub-comp-head">
+        <div
+          className={`sub-comp-target${target.kind === "coordinator_context" ? " is-context" : ""}`}
+          title={target.pillLabel}
+        >
+          <span className={`sub-dot ${current.status === "working" ? "working" : "done"}`} />
+          <span className="truncate">{target.pillLabel}</span>
+        </div>
+        <div className="sub-comp-actions">
+          {target.canOpenStandalone ? (
+            <button
+              type="button"
+              className="sub-comp-action-btn"
+              disabled={openingStandalone}
+              title="在新标签页中以独立交互会话打开该子 Agent"
+              onClick={() => void handleOpenStandalone()}
+            >
+              <ExternalLink size={12} />
+              <span>{openingStandalone ? "打开中…" : "独立会话打开"}</span>
+            </button>
+          ) : null}
+          {!inSidebar && onOpenAside ? (
+            <button type="button" className="sub-comp-action-btn" onClick={onOpenAside}>
+              <PanelRightOpen size={12} />
+              <span>侧边栏并排</span>
+            </button>
+          ) : null}
+          <button type="button" className="sub-comp-action-btn" onClick={onBackMain}>
+            <ArrowLeft size={12} />
+            <span>{inSidebar ? "在主窗打开" : "切回主对话"}</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="sub-comp-box">
+        <textarea
+          ref={textareaRef}
+          rows={1}
+          className="sub-comp-input"
+          value={draft}
+          disabled={sending}
+          placeholder={target.placeholder}
+          aria-label={target.pillLabel}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              void handleSend();
+            }
+          }}
+        />
+        <PocketButton
+          size="sm"
+          variant="primary"
+          className="sub-comp-send"
+          disabled={sending || !draft.trim()}
+          onClick={() => void handleSend()}
+          aria-label="发送指令给子 Agent"
+        >
+          <Send size={13} />
+          <span>{sending ? "发送中…" : "发送"}</span>
+        </PocketButton>
+      </div>
+
+      {feedback ? (
+        <div className={`sub-comp-feedback${feedback.isError ? " is-error" : ""}`} role="status" aria-live="polite">
+          <Check size={12} />
+          <span className="truncate">{feedback.text}</span>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Legacy read-only footer kept for compatibility; active views render `SubagentComposerBar`.
  */
 export function SubagentReadOnlyBar({
   current,

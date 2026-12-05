@@ -22,7 +22,12 @@ import {
 import { countTrackedLostFromKey, restoreCacheStore, selectTrackedLostKey } from "../components/SessionRecoveryModal";
 import { PortalViewerModal } from "../components/PortalViewerModal";
 import { serverLabel } from "../components/Sidebar";
-import { SubagentHeaderLineage, SubagentReadOnlyBar, subLabel } from "../components/SubagentNav";
+import {
+  SubagentComposerBar,
+  SubagentHeaderLineage,
+  subLabel,
+  type SubagentOptimisticNotice,
+} from "../components/SubagentNav";
 import { prettyHotkey } from "../components/VoiceInput";
 import { AgentDetailPanel, type SubagentHeadInfo } from "../views/AgentsView";
 import { FileTree, FileViewer, WebPane, matchesDeletedFilePath, type FileViewerHeadState } from "../views/WorkbenchView";
@@ -4036,6 +4041,7 @@ function SubagentAsidePanel() {
   const [events, setEvents] = useState<ConvEvent[]>([]);
   const [rootSubs, setRootSubs] = useState<SubSession[]>([]);
   const [childSubs, setChildSubs] = useState<SubSession[]>([]);
+  const [optimisticNotices, setOptimisticNotices] = useState<SubagentOptimisticNotice[]>([]);
 
   useEffect(() => {
     setTrail(aside?.trail ?? (aside?.sub ? [aside.sub] : []));
@@ -4120,6 +4126,16 @@ function SubagentAsidePanel() {
   }, [asideAgentKey, currentSubKey, parentDeviceId]);
 
   const foldedRows = useMemo(() => foldConvEvents(events, chatDisplayMode), [chatDisplayMode, events]);
+  const visibleOptimistic = useMemo(
+    () => (currentSubKey ? optimisticNotices.filter((n) => n.subKey === currentSubKey) : []),
+    [currentSubKey, optimisticNotices],
+  );
+  useEffect(() => {
+    if (!currentSubKey || optimisticNotices.length === 0) return;
+    const latestTs = events.reduce((max, ev) => (ev.ts > max ? ev.ts : max), 0);
+    if (!latestTs) return;
+    setOptimisticNotices((prev) => prev.filter((n) => n.subKey !== currentSubKey || n.ts >= latestTs));
+  }, [currentSubKey, events, optimisticNotices.length]);
 
   if (!aside || !parentAgent || !current) {
     return <div className="v3-empty-line">从对话里的子 Agent 树或工具卡片右上角点开后，可在这里并排查看运行记录。</div>;
@@ -4161,13 +4177,31 @@ function SubagentAsidePanel() {
             }}
           />
         )}
+        {visibleOptimistic.map((item) => (
+          <div key={item.id} className="sub-optimistic-pill" role="status">
+            <div className="sub-optimistic-meta">
+              <span>
+                {item.delivery === "direct"
+                  ? `已直达 ${item.targetLabel}`
+                  : item.queued
+                    ? `已排队等待主协调者转达 → ${item.targetLabel}`
+                    : `已转交主协调者 → ${item.targetLabel}`}
+              </span>
+            </div>
+            <div className="sub-optimistic-body">{item.text}</div>
+          </div>
+        ))}
       </div>
-      <SubagentReadOnlyBar
+      <SubagentComposerBar
+        agent={parentAgent}
         current={current}
         inSidebar
         onBackMain={() => {
           openAgentTab(aside.agentKey, "chat");
           showPanel(null);
+        }}
+        onSentOptimistic={(notice) => {
+          setOptimisticNotices((prev) => [...prev.slice(-9), notice]);
         }}
       />
     </div>

@@ -92,7 +92,13 @@ import { AskQuestionDeck } from "../components/AskQuestionDeck";
 import { ModelBrandIcon } from "../components/ModelBrandIcon";
 import { ModelSwitchDropdown, formatEffortLabel } from "../components/ModelSwitchDropdown";
 import { SlashCommandPopup } from "../components/SlashCommandPopup";
-import { SubagentCatalogTrigger, SubagentHeaderLineage, SubagentReadOnlyBar } from "../components/SubagentNav";
+import { RewindModal, extractRewindTurnsFromEvents } from "../components/RewindModal";
+import {
+  SubagentCatalogTrigger,
+  SubagentComposerBar,
+  SubagentHeaderLineage,
+  type SubagentOptimisticNotice,
+} from "../components/SubagentNav";
 import { TerminalSurface } from "../components/TerminalSurface";
 const MemoTerminalSurface = memo(TerminalSurface);
 import {
@@ -154,6 +160,9 @@ import {
   mergeSlashCommands,
   normalizeLeadingBackslashCommand,
   parseLeadingSlashToken,
+  parseQuickResumeCommand,
+  parseQuickRewindCommand,
+  restoreComposerDraftWithRewind,
   type SlashCategory,
 } from "../lib/slashCommands";
 import { parseTerminalChatTranscript, shellTurnMatchesCommand } from "../lib/terminalChat";
@@ -205,7 +214,7 @@ import { ensureLocalHostDeviceId, localHostIdStore, useLocalHostDeviceId } from 
 import { updateAgentRoleModel, useAutoAgentModelMeta } from "../lib/modelCatalogClient";
 import { hasWorkingSubagents, isOnlySubagentsWorking, listGroup } from "../shell/agentInfo";
 import { SpaceTileIcon } from "../shell/spaceIcon";
-import { openFileTab, openSubagentAside, shellStore } from "../shell/shellStore";
+import { openFileTab, openRecoveryModal, openSubagentAside, shellStore } from "../shell/shellStore";
 import { shortcutText } from "../shell/shortcuts";
 import { SpatialHint } from "../shell/useModifierHoldHints";
 import { logAction } from "../lib/log";
@@ -705,6 +714,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const [killConfirmOpen, setKillConfirmOpen] = useState(false);
   const [portalModalOpen, setPortalModalOpen] = useState(false);
   const [activePortalId, setActivePortalId] = useState<string | null>(null);
+  const [rewindOpen, setRewindOpen] = useState(false);
+  const [rewindTargetEventId, setRewindTargetEventId] = useState<string | null>(null);
+  const [dismissingSubscreen, setDismissingSubscreen] = useState(false);
+  const [subOptimisticNotices, setSubOptimisticNotices] = useState<SubagentOptimisticNotice[]>([]);
   const [usageOpen, setUsageOpen] = useState(false);
   const [usageLoading, setUsageLoading] = useState(false);
   const [usageReport, setUsageReport] = useState<AgentUsageReport | null>(() => getCachedUsageReport(agent.key));
@@ -1780,6 +1793,34 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       }),
     [agent.status, agent.statusSince, displayedEvents, foldedRows, hasRecentOutgoing, nowTick],
   );
+  const rewindTurns = useMemo(
+    () => (activeSub || agent.isShell ? [] : extractRewindTurnsFromEvents(displayedEvents)),
+    [activeSub, agent.isShell, displayedEvents],
+  );
+  const activeSubOptimistic = useMemo(
+    () => (activeSub ? subOptimisticNotices.filter((n) => n.subKey === activeSub.key) : []),
+    [activeSub, subOptimisticNotices],
+  );
+  useEffect(() => {
+    if (!activeSub || subOptimisticNotices.length === 0) return;
+    const latestTs = displayedEvents.reduce((max, ev) => (ev.ts > max ? ev.ts : max), 0);
+    if (!latestTs) return;
+    setSubOptimisticNotices((prev) =>
+      prev.filter((n) => n.subKey !== activeSub.key || n.ts >= latestTs),
+    );
+  }, [activeSub, displayedEvents, subOptimisticNotices.length]);
+  const handleRewindToMessage = useCallback(
+    (eventId?: string) => {
+      if (agent.isShell || activeSub) return;
+      if (isTurnBusy) {
+        toast("Agent 正在运行当前轮，请等待完成或先停止后再回退", true);
+        return;
+      }
+      setRewindTargetEventId(eventId ?? null);
+      setRewindOpen(true);
+    },
+    [activeSub, agent.isShell, isTurnBusy, toast],
+  );
   const isChatVisible = Boolean(visible && activeMode === "chat" && !chatDomHibernated);
   const liveArrivalScopeKey = `${agent.key}:${activeSub?.key ?? ""}:${eventsState.sessionKey ?? agent.sessionKey ?? ""}`;
   const liveArrivalTrackerRef = useRef(createLiveArrivalTracker(liveArrivalScopeKey));
@@ -2708,6 +2749,34 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       return { handled: false, text: normalized };
     }
 
+    // Client-side `/resume [query]` fast page resume (Orca pattern): never forwards raw `/resume` to PTY.
+    if (staged.length === 0) {
+      const quickResume = parseQuickResumeCommand(normalized);
+      if (quickResume) {
+        clearComposerInputOnly(isOverride);
+        openRecoveryModal({
+          hostId: agent.deviceId,
+          cwd: agent.cwd,
+          harness: agent.harness,
+          initialQuery: quickResume.query,
+          agentKey: agent.key,
+          source: "slash_resume",
+        });
+        return { handled: true, text: normalized };
+      }
+
+      const quickRewind = parseQuickRewindCommand(normalized);
+      if (quickRewind && !quickRewind.args) {
+        if (isTurnBusy) {
+          toast("Agent 正在运行当前轮，请等待完成或先停止后再回退", true);
+          return { handled: true, text: normalized };
+        }
+        clearComposerInputOnly(isOverride);
+        handleRewindToMessage();
+        return { handled: true, text: normalized };
+      }
+    }
+
     const action = classifySlashAction(normalized, agent.harness, {
       hasAttachments: staged.length > 0,
       hasThinkingLevels: effectiveThinkingLevels.length > 0,
@@ -3284,6 +3353,28 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         hasAttachments: hasStaged,
         hasThinkingLevels: effectiveThinkingLevels.length > 0,
       });
+      if (allowAutoSend && !hasStaged && /^\/resume$/i.test(cmd.name)) {
+        setText("");
+        composer.clearValue();
+        openRecoveryModal({
+          hostId: agent.deviceId,
+          cwd: agent.cwd,
+          harness: agent.harness,
+          agentKey: agent.key,
+          source: "slash_resume",
+        });
+        return;
+      }
+      if (allowAutoSend && !hasStaged && /^\/rewind$/i.test(cmd.name)) {
+        if (isTurnBusy) {
+          toast("Agent 正在运行当前轮，请等待完成或先停止后再回退", true);
+          return;
+        }
+        setText("");
+        composer.clearValue();
+        handleRewindToMessage();
+        return;
+      }
       if (allowAutoSend && !hasStaged && action?.actionKind === "local_ui") {
         setText("");
         composer.clearValue();
@@ -3316,7 +3407,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       composer.applyValue(next, next.length, true);
       setText(next);
     },
-    [agent.harness, composer, effectiveThinkingLevels.length, openUsageView, setText],
+    [agent.cwd, agent.deviceId, agent.harness, agent.key, composer, effectiveThinkingLevels.length, handleRewindToMessage, isTurnBusy, openUsageView, setText, toast],
   );
 
   useEffect(() => {
@@ -4049,6 +4140,25 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               </div>
             </div>
           ) : null}
+          {activeSub && activeSubOptimistic.length > 0 ? (
+            <>
+              {activeSubOptimistic.map((item) => (
+                <div key={item.id} className="sub-optimistic-pill" role="status">
+                  <div className="sub-optimistic-meta">
+                    <Send size={11} />
+                    <span>
+                      {item.delivery === "direct"
+                        ? `已直达 ${item.targetLabel}`
+                        : item.queued
+                          ? `已排队等待主协调者转达 → ${item.targetLabel}`
+                          : `已转交主协调者 → ${item.targetLabel}`}
+                    </span>
+                  </div>
+                  <div className="sub-optimistic-body">{item.text}</div>
+                </div>
+              ))}
+            </>
+          ) : null}
           </div>
         </div>
 
@@ -4060,18 +4170,50 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         ) : null}
       </div>
 
-      {/* Composer or Subagent Read-Only Footer (kept mounted inside .chat-pane-layer for zero-reflow switching) */}
+      {/* Composer or Interactive Subagent / Swarm Worker Composer */}
       {activeSub ? (
-        <SubagentReadOnlyBar
+        <SubagentComposerBar
+          agent={agent}
           current={activeSub}
           onOpenAside={() => {
             openSubAsideView(activeSub, subTrail.slice(0, -1));
             goRootSub();
           }}
           onBackMain={goRootSub}
+          onSentOptimistic={(notice) => {
+            setSubOptimisticNotices((prev) => [...prev.slice(-9), notice]);
+            requestAnimationFrame(() => scrollToBottom(true));
+          }}
         />
       ) : (
         <div className="t3-composer-shell">
+        {agent.subscreen ? (
+          <div className="subscreen-recovery-banner" role="status" aria-live="polite" data-testid="subscreen-recovery-banner">
+            <div className="subscreen-recovery-copy">
+              <Terminal size={13} />
+              <span className="truncate">
+                终端正停留在子面板（发送消息时会自动按 Esc 返回，或点此立即退出面板）
+              </span>
+            </div>
+            <div className="subscreen-recovery-actions">
+              <PocketButton
+                size="sm"
+                variant="soft"
+                disabled={dismissingSubscreen}
+                onClick={() => {
+                  if (dismissingSubscreen) return;
+                  setDismissingSubscreen(true);
+                  void rpcCall(agent.deviceId, "terminal.keys", { agent: agent.key, keys: ["esc"] })
+                    .then(() => toast("已向终端发送 Esc 退出子面板"))
+                    .catch((e) => toast((e as Error)?.message || "退出终端面板失败", true))
+                    .finally(() => setDismissingSubscreen(false));
+                }}
+              >
+                <span>{dismissingSubscreen ? "退出中…" : "退出终端面板"}</span>
+              </PocketButton>
+            </div>
+          </div>
+        ) : null}
         {btwTurns.length > 0 ? (
           <BtwSideDrawer
             turns={btwTurns}
@@ -4902,6 +5044,41 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         agent={agent}
         activePortalId={activePortalId}
         onSelectPortalId={setActivePortalId}
+      />
+
+      <RewindModal
+        open={rewindOpen}
+        onOpenChange={setRewindOpen}
+        agent={agent}
+        turns={rewindTurns}
+        initialEventId={rewindTargetEventId}
+        isTurnBusy={isTurnBusy}
+        onSwitchToTerminal={() => selectMode("term")}
+        onRewindComplete={(res) => {
+          if (res.mode === "context_reset_replay") {
+            performCleanSessionReset({
+              agentKey: agent.key,
+              command: res.command || "/clear",
+              boundaryTs: res.boundaryTs || Date.now(),
+              nextSessionKey: null,
+              notice: "已回退上下文",
+              program,
+            });
+          }
+          if (res.restoredText) {
+            const currentDraft = readComposerFullText();
+            const merged = restoreComposerDraftWithRewind(currentDraft, res.restoredText);
+            composer.applyValue(merged, merged.length, true);
+            setText(merged);
+            requestAnimationFrame(() => {
+              const ta = composer.textareaRef.current;
+              if (ta) {
+                ta.focus();
+                ta.setSelectionRange(merged.length, merged.length);
+              }
+            });
+          }
+        }}
       />
     </div>
   );

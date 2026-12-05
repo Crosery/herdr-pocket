@@ -2625,27 +2625,65 @@ export const mockApi = {
       };
     }
     if (method === "restore.list") {
+      const includeLive = params?.includeLive === true;
+      const q = typeof params?.query === "string" ? params.query.trim().toLowerCase() : "";
+      const liveItems = includeLive
+        ? DEMO_AGENTS
+            .filter((a) => a.deviceId === to && !a.isShell)
+            .map((a) => ({
+              id: `live:${a.key}`,
+              source: "live" as const,
+              reason: "live_running" as const,
+              harness: a.harness,
+              title: a.title,
+              preview: a.preview,
+              sessionKey: a.sessionKey,
+              address: a.localId,
+              where: a.where,
+              cwd: a.cwd,
+              model: a.model,
+              lastStatus: a.status,
+              lastSeenAt: a.updatedAt,
+              canResume: true,
+              liveAgentKey: a.key,
+            }))
+        : [];
+      const historyItems = [
+        {
+          id: "uniflo:claude:demo-prev-session",
+          source: "uniflo_recent" as const,
+          reason: "recent_stopped" as const,
+          harness: "claude",
+          title: "示例历史会话 · 性能压测与内存优化",
+          sessionKey: "claude:demo-prev-session",
+          cwd: "~/work/herdr-pocket",
+          model: "claude-opus-5-5",
+          lastSeenAt: Date.now() - 45 * 60_000,
+          canResume: true,
+        },
+      ];
+      const allItems = [...liveItems, ...historyItems].filter((item) => {
+        if (!q) return true;
+        const hay = `${item.title ?? ""} ${item.harness} ${item.cwd ?? ""} ${item.model ?? ""}`.toLowerCase();
+        return hay.includes(q);
+      });
       return {
         autoResume: true,
         unifloReady: true,
         trackedLostCount: 0,
-        items: [
-          {
-            id: "uniflo:claude:demo-prev-session",
-            source: "uniflo_recent",
-            reason: "recent_stopped",
-            harness: "claude",
-            title: "示例历史会话 · 性能压测与内存优化",
-            sessionKey: "claude:demo-prev-session",
-            cwd: "~/work/herdr-pocket",
-            model: "claude-opus-5-5",
-            lastSeenAt: Date.now() - 45 * 60_000,
-            canResume: true,
-          },
-        ],
+        items: allItems,
       };
     }
     if (method === "restore.resume") {
+      const rawId = typeof params?.id === "string" ? params.id : "";
+      if (rawId.startsWith("live:")) {
+        return {
+          resumed: [],
+          skipped: 1,
+          errors: [],
+          existingAgent: rawId.slice(5),
+        };
+      }
       return {
         resumed: [],
         skipped: 0,
@@ -2654,6 +2692,32 @@ export const mockApi = {
     }
     if (method === "restore.dismiss") {
       return { ok: true as const, dismissed: 1 };
+    }
+    if (method === "subagent.send") {
+      const target =
+        typeof params?.rosterName === "string" && params.rosterName.trim()
+          ? `@${params.rosterName.trim()}`
+          : typeof params?.subLabel === "string" && params.subLabel.trim()
+            ? params.subLabel.trim()
+            : "子 Agent";
+      return {
+        ok: true as const,
+        delivery: "coordinator_relay" as const,
+        targetLabel: target,
+        queued: false,
+      };
+    }
+    if (method === "session.rewind") {
+      const mode = params?.mode === "native_tui" ? ("native_tui" as const) : ("context_reset_replay" as const);
+      return {
+        ok: true as const,
+        mode,
+        capability: mode === "native_tui" ? ("native_tui_rewind" as const) : ("context_reset_replay" as const),
+        command: mode === "native_tui" ? "/rewind" : "/clear",
+        ...(typeof params?.messageText === "string" ? { restoredText: params.messageText } : {}),
+        boundaryTs: Date.now(),
+        panelState: mode === "native_tui" ? ("interactive_open" as const) : ("none" as const),
+      };
     }
     if (method === "browser.status") {
       const hostSpaces = demoBrowserSpaces.filter((sp) => sp.hostId === to);
