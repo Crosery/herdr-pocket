@@ -13,13 +13,96 @@ import {
   normalizeOfficialExtensionSourceUrl,
   validatePluginPack,
   validatePluginRegistryEntry,
+  type PluginCapabilityBinding,
+  type PluginIconName,
   type PluginPackV1,
   type PluginRegistryEntryV1,
   type PluginSlashCommand,
   type PluginWebhookPreset,
+  type PocketPluginId,
 } from "@herdr-pocket/protocol";
 import { safeAsyncStorage } from "./store";
 import { MOBILE_BUILTIN_THEME_JSON } from "./themePresets";
+
+export type ExtensionUpstreamAttribution = NonNullable<PluginPackV1["upstream"]>;
+export type {
+  PluginCapabilityBinding,
+  PluginIconName,
+  PocketPluginId,
+};
+
+export interface MobilePocketPlugins {
+  aiBrowser: boolean;
+  computerUse: boolean;
+}
+
+export const OPENCU_UPSTREAM_ATTRIBUTION: ExtensionUpstreamAttribution = {
+  name: "Daily-AC/opencu",
+  repoUrl: "https://github.com/Daily-AC/opencu",
+  license: "MIT",
+  copyright: "Copyright (c) 2026 OpenCU contributors",
+  version: "0.9.2",
+};
+
+export const MOBILE_BUILTIN_COMPUTER_USE_PACK: PluginPackV1 = {
+  schemaVersion: 1,
+  kind: "plugin",
+  id: "computer-use",
+  name: "Computer Use (OpenCU)",
+  nameZh: "跨端桌面操控 (OpenCU)",
+  version: "1.0.0",
+  author: { name: "Herdr Pocket" },
+  upstream: OPENCU_UPSTREAM_ATTRIBUTION,
+  license: "MIT",
+  category: "capability",
+  icon: "monitor",
+  description: "Cross-platform desktop & Android automation powered by Daily-AC/opencu (MIT).",
+  descriptionZh: "跨平台桌面与 Android 自动化操控，支持实时画面预览、虚拟光标与一键人工接管/急停",
+  tags: ["computer-use", "desktop", "android", "opencu"],
+  platforms: ["desktop", "h5", "mobile"],
+  optional: true,
+  capability: {
+    pocketPluginId: "computer-use",
+    cli: "hrp plugin computer-use",
+  },
+};
+
+export function resolvePocketPluginId(
+  entry: Pick<PluginRegistryEntryV1, "id" | "capability"> | Pick<PluginPackV1, "id" | "capability">,
+): PocketPluginId | null {
+  const bound = entry.capability?.pocketPluginId;
+  if (bound === "ai-browser" || bound === "computer-use") return bound;
+  if (entry.id === "ai-browser" || entry.id === "computer-use") return entry.id;
+  return null;
+}
+
+export function isComputerUsePlugin(
+  entry: Pick<PluginRegistryEntryV1, "id" | "capability"> | Pick<PluginPackV1, "id" | "capability">,
+): boolean {
+  return resolvePocketPluginId(entry) === "computer-use";
+}
+
+export function isAiBrowserPlugin(
+  entry: Pick<PluginRegistryEntryV1, "id" | "capability"> | Pick<PluginPackV1, "id" | "capability">,
+): boolean {
+  return resolvePocketPluginId(entry) === "ai-browser";
+}
+
+export function resolvePluginDisplayIcon(
+  entry: Pick<PluginRegistryEntryV1, "id" | "icon" | "capability"> | Pick<PluginPackV1, "id" | "icon" | "capability">,
+): PluginIconName {
+  // v0.2.98 store compatibility: computer-use may carry icon:"terminal" in older catalogs.
+  if (isComputerUsePlugin(entry)) return "monitor";
+  return entry.icon;
+}
+
+export function resolvePluginUpstream(
+  entry: Pick<PluginRegistryEntryV1, "id" | "capability" | "upstream"> | Pick<PluginPackV1, "id" | "capability" | "upstream">,
+): ExtensionUpstreamAttribution | undefined {
+  if (entry.upstream) return entry.upstream;
+  if (isComputerUsePlugin(entry)) return OPENCU_UPSTREAM_ATTRIBUTION;
+  return undefined;
+}
 
 export type MobileThemeVariantMode = "light" | "dark";
 
@@ -258,20 +341,54 @@ function resolveEntryUrl(sourceUrl: string, entryPath: unknown): string {
   return resolved.href;
 }
 
-function isValidThemeRegistryEntry(raw: unknown): raw is MobileThemeRegistryEntryV1 {
+const SWATCH_KEYS: ReadonlyArray<keyof MobileThemeSwatches> = ["page", "surface", "primary", "ink", "accent"];
+
+function isValidThemeMode(v: unknown): v is MobileThemeVariantMode {
+  return v === "light" || v === "dark";
+}
+
+function isValidThemeSwatches(raw: unknown): raw is MobileThemeSwatches {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
   const o = raw as Record<string, unknown>;
-  return (
-    typeof o.id === "string" &&
-    o.id.trim().length > 0 &&
-    typeof o.name === "string" &&
-    typeof o.nameZh === "string" &&
-    typeof o.version === "string" &&
-    Array.isArray(o.modes) &&
-    isSafeRelativeJsonPath(o.path) &&
-    typeof o.sha256 === "string" &&
-    SHA256_HEX_RE.test(o.sha256)
-  );
+  return SWATCH_KEYS.every((k) => typeof o[k] === "string" && o[k].trim().length > 0);
+}
+
+function isValidThemePreview(
+  raw: unknown,
+  defaultMode: MobileThemeVariantMode,
+): raw is Partial<Record<MobileThemeVariantMode, MobileThemeSwatches>> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const o = raw as Record<string, unknown>;
+  if (o.light !== undefined && !isValidThemeSwatches(o.light)) return false;
+  if (o.dark !== undefined && !isValidThemeSwatches(o.dark)) return false;
+  return isValidThemeSwatches(o[defaultMode]) || isValidThemeSwatches(o.light) || isValidThemeSwatches(o.dark);
+}
+
+export function isValidThemeRegistryEntry(raw: unknown): raw is MobileThemeRegistryEntryV1 {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const o = raw as Record<string, unknown>;
+  if (
+    typeof o.id !== "string" ||
+    o.id.trim().length === 0 ||
+    typeof o.name !== "string" ||
+    o.name.trim().length === 0 ||
+    typeof o.nameZh !== "string" ||
+    o.nameZh.trim().length === 0 ||
+    typeof o.version !== "string" ||
+    o.version.trim().length === 0 ||
+    typeof o.descriptionZh !== "string"
+  ) {
+    return false;
+  }
+  if (!Array.isArray(o.tags) || o.tags.length === 0 || !o.tags.every((t) => typeof t === "string" && t.trim().length > 0)) {
+    return false;
+  }
+  if (!isValidThemeMode(o.defaultMode)) return false;
+  if (!Array.isArray(o.modes) || o.modes.length === 0 || !o.modes.every(isValidThemeMode) || !o.modes.includes(o.defaultMode)) {
+    return false;
+  }
+  if (!isValidThemePreview(o.preview, o.defaultMode)) return false;
+  return isSafeRelativeJsonPath(o.path) && typeof o.sha256 === "string" && SHA256_HEX_RE.test(o.sha256);
 }
 
 async function fetchTextWithMirrors(url: string, expectedSha256?: string): Promise<string> {
@@ -306,22 +423,29 @@ async function fetchTextWithMirrors(url: string, expectedSha256?: string): Promi
 function isBasicThemePack(raw: unknown): raw is MobileThemePackV1 {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
   const o = raw as Record<string, unknown>;
-  return (
-    o.schemaVersion === 1 &&
-    typeof o.id === "string" &&
-    typeof o.name === "string" &&
-    typeof o.nameZh === "string" &&
-    typeof o.version === "string" &&
-    Array.isArray(o.modes) &&
-    o.variants !== null &&
-    typeof o.variants === "object"
-  );
+  if (
+    o.schemaVersion !== 1 ||
+    typeof o.id !== "string" ||
+    o.id.trim().length === 0 ||
+    typeof o.name !== "string" ||
+    typeof o.nameZh !== "string" ||
+    typeof o.version !== "string" ||
+    typeof o.descriptionZh !== "string"
+  ) {
+    return false;
+  }
+  if (!Array.isArray(o.tags) || !o.tags.every((t) => typeof t === "string")) return false;
+  if (!isValidThemeMode(o.defaultMode)) return false;
+  if (!Array.isArray(o.modes) || o.modes.length === 0 || !o.modes.every(isValidThemeMode)) return false;
+  if (!isValidThemePreview(o.preview, o.defaultMode)) return false;
+  return o.variants !== null && typeof o.variants === "object" && !Array.isArray(o.variants);
 }
 
 interface ExtensionsState {
   activeThemeId: string;
   installedThemes: InstalledMobileTheme[];
   installedPlugins: InstalledMobilePlugin[];
+  plugins: MobilePocketPlugins;
   sources: ExtensionSource[];
   catalogs: Record<string, CatalogFetchState>;
   setActiveTheme: (id: string) => void;
@@ -333,7 +457,9 @@ interface ExtensionsState {
   installTheme: (sourceId: string, entry: MobileThemeRegistryEntryV1) => Promise<MobileThemePackV1>;
   uninstallTheme: (id: string) => void;
   installPlugin: (sourceId: string, entry: PluginRegistryEntryV1) => Promise<PluginPackV1>;
+  installBuiltinPlugin: (pack: PluginPackV1) => PluginPackV1;
   setPluginEnabled: (id: string, enabled: boolean) => void;
+  setPocketPluginEnabled: (id: PocketPluginId, enabled: boolean) => void;
   uninstallPlugin: (id: string) => void;
 }
 
@@ -341,12 +467,18 @@ const DEFAULT_SOURCES: ExtensionSource[] = [
   { id: OFFICIAL_EXT_SOURCE_ID, url: OFFICIAL_EXTENSIONS_SOURCE_URL, enabled: true, official: true },
 ];
 
+const DEFAULT_POCKET_PLUGINS: MobilePocketPlugins = {
+  aiBrowser: false,
+  computerUse: false,
+};
+
 export const useExtensions = create<ExtensionsState>()(
   persist(
     (set, get) => ({
       activeThemeId: DEFAULT_MOBILE_THEME_ID,
       installedThemes: [],
       installedPlugins: [],
+      plugins: { ...DEFAULT_POCKET_PLUGINS },
       sources: DEFAULT_SOURCES,
       catalogs: {},
 
@@ -380,9 +512,21 @@ export const useExtensions = create<ExtensionsState>()(
             }
           }
           const validThemes = parsed.themes.filter(isValidThemeRegistryEntry);
+          const rawStore =
+            parsed.store && typeof parsed.store === "object" && !Array.isArray(parsed.store)
+              ? (parsed.store as Record<string, unknown>)
+              : null;
+          const store: MobileExtensionsCatalogV1["store"] = {
+            id: typeof rawStore?.id === "string" && rawStore.id.trim().length > 0 ? rawStore.id : id,
+            name: typeof rawStore?.name === "string" && rawStore.name.trim().length > 0 ? rawStore.name : "扩展源",
+            ...(typeof rawStore?.nameZh === "string" ? { nameZh: rawStore.nameZh } : {}),
+            ...(typeof rawStore?.description === "string" ? { description: rawStore.description } : {}),
+            ...(typeof rawStore?.descriptionZh === "string" ? { descriptionZh: rawStore.descriptionZh } : {}),
+            ...(typeof rawStore?.homepage === "string" ? { homepage: rawStore.homepage } : {}),
+          };
           const catalog: MobileExtensionsCatalogV1 = {
             schemaVersion: 1,
-            store: (parsed.store as MobileExtensionsCatalogV1["store"]) ?? { id, name: "扩展源" },
+            store,
             updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : undefined,
             themes: validThemes,
             plugins: validPlugins,
@@ -472,25 +616,79 @@ export const useExtensions = create<ExtensionsState>()(
         const r = validatePluginPack(raw);
         if (!r.ok) throw new Error(`插件校验失败：${r.errors.slice(0, 2).join("；")}`);
         if (r.value.id !== entry.id) throw new Error("插件 id 与目录不一致");
+        const pocketId = resolvePocketPluginId(r.value);
         set((s) => ({
           installedPlugins: [
             ...s.installedPlugins.filter((p) => p.pack.id !== r.value.id),
             { pack: r.value, source: "store", sourceId, sha256: expectedSha256, enabled: true, installedAt: Date.now() },
           ],
+          ...(pocketId === "computer-use"
+            ? { plugins: { ...s.plugins, computerUse: true } }
+            : pocketId === "ai-browser"
+              ? { plugins: { ...s.plugins, aiBrowser: true } }
+              : {}),
+        }));
+        return r.value;
+      },
+
+      installBuiltinPlugin(pack) {
+        const r = validatePluginPack(pack);
+        if (!r.ok) throw new Error(`插件校验失败：${r.errors.slice(0, 2).join("；")}`);
+        const pocketId = resolvePocketPluginId(r.value);
+        set((s) => ({
+          installedPlugins: [
+            ...s.installedPlugins.filter((p) => p.pack.id !== r.value.id),
+            { pack: r.value, source: "store", sourceId: OFFICIAL_EXT_SOURCE_ID, enabled: true, installedAt: Date.now() },
+          ],
+          ...(pocketId === "computer-use"
+            ? { plugins: { ...s.plugins, computerUse: true } }
+            : pocketId === "ai-browser"
+              ? { plugins: { ...s.plugins, aiBrowser: true } }
+              : {}),
         }));
         return r.value;
       },
 
       setPluginEnabled(id, enabled) {
+        set((s) => {
+          const target = s.installedPlugins.find((p) => p.pack.id === id);
+          const pocketId = target ? resolvePocketPluginId(target.pack) : id === "computer-use" || id === "ai-browser" ? id : null;
+          return {
+            installedPlugins: s.installedPlugins.map((p) => (p.pack.id === id ? { ...p, enabled } : p)),
+            ...(pocketId === "computer-use"
+              ? { plugins: { ...s.plugins, computerUse: enabled } }
+              : pocketId === "ai-browser"
+                ? { plugins: { ...s.plugins, aiBrowser: enabled } }
+                : {}),
+          };
+        });
+      },
+
+      setPocketPluginEnabled(id, enabled) {
         set((s) => ({
-          installedPlugins: s.installedPlugins.map((p) => (p.pack.id === id ? { ...p, enabled } : p)),
+          plugins: {
+            ...s.plugins,
+            ...(id === "computer-use" ? { computerUse: enabled } : { aiBrowser: enabled }),
+          },
+          installedPlugins: s.installedPlugins.map((p) =>
+            resolvePocketPluginId(p.pack) === id ? { ...p, enabled } : p,
+          ),
         }));
       },
 
       uninstallPlugin(id) {
-        set((s) => ({
-          installedPlugins: s.installedPlugins.filter((p) => p.pack.id !== id),
-        }));
+        set((s) => {
+          const target = s.installedPlugins.find((p) => p.pack.id === id);
+          const pocketId = target ? resolvePocketPluginId(target.pack) : id === "computer-use" || id === "ai-browser" ? id : null;
+          return {
+            installedPlugins: s.installedPlugins.filter((p) => p.pack.id !== id),
+            ...(pocketId === "computer-use"
+              ? { plugins: { ...s.plugins, computerUse: false } }
+              : pocketId === "ai-browser"
+                ? { plugins: { ...s.plugins, aiBrowser: false } }
+                : {}),
+          };
+        });
       },
     }),
     {
@@ -500,6 +698,7 @@ export const useExtensions = create<ExtensionsState>()(
         activeThemeId: s.activeThemeId,
         installedThemes: s.installedThemes,
         installedPlugins: s.installedPlugins,
+        plugins: s.plugins,
         sources: s.sources,
       }),
       merge: (persisted, current) => {
@@ -514,9 +713,24 @@ export const useExtensions = create<ExtensionsState>()(
         if (!sources.some((src) => src.id === OFFICIAL_EXT_SOURCE_ID)) {
           sources.unshift(DEFAULT_SOURCES[0]!);
         }
+        const installedPlugins = Array.isArray(p.installedPlugins) ? p.installedPlugins : current.installedPlugins;
+        const rawPocket =
+          p.plugins && typeof p.plugins === "object" && !Array.isArray(p.plugins)
+            ? (p.plugins as Partial<MobilePocketPlugins>)
+            : {};
+        const plugins: MobilePocketPlugins = {
+          aiBrowser:
+            rawPocket.aiBrowser === true ||
+            installedPlugins.some((inst) => inst.enabled && isAiBrowserPlugin(inst.pack)),
+          computerUse:
+            rawPocket.computerUse === true ||
+            installedPlugins.some((inst) => inst.enabled && isComputerUsePlugin(inst.pack)),
+        };
         return {
           ...current,
           ...p,
+          installedPlugins,
+          plugins,
           sources,
           catalogs: {},
         };

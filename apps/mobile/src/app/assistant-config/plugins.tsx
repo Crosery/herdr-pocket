@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Pressable, ScrollView, View } from "react-native";
+import { Linking, Pressable, ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
 import { Stack, useLocalSearchParams } from "expo-router";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -7,6 +7,7 @@ import {
   isNewerSemver,
   type AssistantPluginId,
   type AssistantWebhookTool,
+  type PluginCapabilityBinding,
   type PluginIconName,
 } from "@herdr-pocket/protocol";
 import { Card, PageBackground, SectionHeader } from "../../components/ui";
@@ -16,13 +17,20 @@ import { PocketButton, PocketSegmented, RowAction } from "../../components/pocke
 import { loadAssistant, updateAssistantPlugins, useAssistant } from "../../lib/assistant";
 import {
   DEFAULT_MOBILE_THEME_ID,
+  MOBILE_BUILTIN_COMPUTER_USE_PACK,
   OFFICIAL_EXT_SOURCE_ID,
+  OPENCU_UPSTREAM_ATTRIBUTION,
   getAvailableMobileThemes,
   getMobilePluginWebhookPresets,
   getMobileStorePlugins,
   getMobileStoreThemes,
+  isAiBrowserPlugin,
+  isComputerUsePlugin,
   isThemeUpdateAvailable,
+  resolvePluginDisplayIcon,
+  resolvePluginUpstream,
   useExtensions,
+  type ExtensionUpstreamAttribution,
   type MobileThemeSwatches,
 } from "../../lib/extensions";
 import { usePalette } from "../../theme/theme";
@@ -32,6 +40,7 @@ type MarketTab = "all" | "themes" | "plugins" | "installed" | "sources";
 
 const PLUGIN_ICON_MAP: Record<PluginIconName, RowIcon> = {
   globe: "web",
+  monitor: "monitor",
   terminal: "console",
   database: "database-search-outline",
   "folder-search": "source-branch",
@@ -44,6 +53,14 @@ const PLUGIN_ICON_MAP: Record<PluginIconName, RowIcon> = {
   sparkles: "auto-fix",
   blocks: "puzzle-outline",
 };
+
+const BUILT_IN_ASSISTANT_CAPABILITY_IDS = new Set([
+  "xiaoyang-herdr",
+  "xiaoyang-uniflo",
+  "xiaoyang-workspace",
+  "xiaoyang-webfetch",
+  "xiaoyang-webhooks",
+]);
 
 /** Built-in assistant plugins installed by default. AI Browser is NOT built-in; install it from the store. */
 const BASE_ASSISTANT_PLUGINS: Array<{
@@ -233,6 +250,8 @@ export default function PluginsScreen() {
 
   const pluginCards = useMemo(() => {
     const seen = new Set<string>();
+    let hasComputerUse = false;
+    const computerUseEnabled = ext.plugins.computerUse;
     const list: Array<{
       id: string;
       name: string;
@@ -241,14 +260,21 @@ export default function PluginsScreen() {
       category: string;
       icon: PluginIconName;
       descriptionZh: string;
+      upstream?: ExtensionUpstreamAttribution;
+      capability?: PluginCapabilityBinding;
+      isAiBrowser: boolean;
+      isComputerUse: boolean;
       installed: boolean;
       enabled: boolean;
       store?: (typeof storePlugins)[number];
       updateVersion?: string;
     }> = [];
     for (const inst of ext.installedPlugins) {
-      if (inst.pack.category === "capability" && inst.pack.id !== "ai-browser") continue;
+      if (inst.pack.category === "capability" && BUILT_IN_ASSISTANT_CAPABILITY_IDS.has(inst.pack.id)) continue;
       seen.add(inst.pack.id);
+      const aiBrowser = isAiBrowserPlugin(inst.pack);
+      const computerUse = isComputerUsePlugin(inst.pack);
+      if (computerUse) hasComputerUse = true;
       const remote = storePluginById.get(inst.pack.id);
       const canUpdate = remote && isNewerSemver(remote.entry.version, inst.pack.version);
       list.push({
@@ -257,10 +283,18 @@ export default function PluginsScreen() {
         nameZh: inst.pack.nameZh,
         version: inst.pack.version,
         category: inst.pack.category,
-        icon: inst.pack.icon,
+        icon: resolvePluginDisplayIcon(inst.pack),
         descriptionZh: inst.pack.descriptionZh,
+        upstream: resolvePluginUpstream(inst.pack),
+        capability: inst.pack.capability,
+        isAiBrowser: aiBrowser,
+        isComputerUse: computerUse,
         installed: true,
-        enabled: inst.pack.id === "ai-browser" ? inst.enabled && plugins.browser : inst.enabled,
+        enabled: aiBrowser
+          ? inst.enabled && plugins.browser
+          : computerUse
+            ? inst.enabled && computerUseEnabled
+            : inst.enabled,
         ...(remote ? { store: remote } : {}),
         ...(canUpdate && remote ? { updateVersion: remote.entry.version } : {}),
       });
@@ -268,18 +302,24 @@ export default function PluginsScreen() {
     if (tab !== "installed") {
       for (const remote of storePlugins) {
         if (seen.has(remote.entry.id)) continue;
-        if (remote.entry.category === "capability" && remote.entry.id !== "ai-browser") continue;
+        if (remote.entry.category === "capability" && BUILT_IN_ASSISTANT_CAPABILITY_IDS.has(remote.entry.id)) continue;
         const e = remote.entry;
-        const isAiBrowser = e.id === "ai-browser";
-        const legacyInstalled = isAiBrowser && plugins.browser;
+        const aiBrowser = isAiBrowserPlugin(e);
+        const computerUse = isComputerUsePlugin(e);
+        if (computerUse) hasComputerUse = true;
+        const legacyInstalled = (aiBrowser && plugins.browser) || (computerUse && computerUseEnabled);
         list.push({
           id: e.id,
           name: e.name,
           nameZh: e.nameZh,
           version: e.version,
           category: e.category,
-          icon: e.icon,
+          icon: resolvePluginDisplayIcon(e),
           descriptionZh: e.descriptionZh,
+          upstream: resolvePluginUpstream(e),
+          capability: e.capability,
+          isAiBrowser: aiBrowser,
+          isComputerUse: computerUse,
           installed: legacyInstalled,
           enabled: legacyInstalled,
           store: remote,
@@ -294,12 +334,36 @@ export default function PluginsScreen() {
         category: "capability",
         icon: "globe",
         descriptionZh: "跨平台浏览器，支持操作流与接口抓包",
+        isAiBrowser: true,
+        isComputerUse: false,
         installed: true,
         enabled: true,
       });
     }
-    return list.filter((item) => matches(`${item.id} ${item.name} ${item.nameZh} ${item.category} ${item.descriptionZh}`));
-  }, [ext.installedPlugins, plugins.browser, queryWords, storePluginById, storePlugins, tab]);
+    if (!hasComputerUse && (tab !== "installed" || computerUseEnabled)) {
+      const cu = MOBILE_BUILTIN_COMPUTER_USE_PACK;
+      list.push({
+        id: cu.id,
+        name: cu.name,
+        nameZh: cu.nameZh,
+        version: cu.version,
+        category: cu.category,
+        icon: "monitor",
+        descriptionZh: cu.descriptionZh,
+        upstream: cu.upstream ?? OPENCU_UPSTREAM_ATTRIBUTION,
+        capability: cu.capability,
+        isAiBrowser: false,
+        isComputerUse: true,
+        installed: computerUseEnabled,
+        enabled: computerUseEnabled,
+      });
+    }
+    return list.filter((item) =>
+      matches(
+        `${item.id} ${item.name} ${item.nameZh} ${item.category} ${item.descriptionZh} ${item.upstream?.name ?? ""} ${item.capability?.cli ?? ""}`,
+      ),
+    );
+  }, [ext.installedPlugins, ext.plugins.computerUse, plugins.browser, queryWords, storePluginById, storePlugins, tab]);
 
   const filteredBasePlugins = useMemo(
     () => BASE_ASSISTANT_PLUGINS.filter((item) => matches(`${item.id} ${item.title} ${item.sub}`)),
@@ -559,55 +623,107 @@ export default function PluginsScreen() {
                             <Toggle
                               value={item.enabled}
                               label={item.nameZh}
-                              onChange={async (v) => {
-                                if (ext.installedPlugins.some((inst) => inst.pack.id === item.id)) {
-                                  ext.setPluginEnabled(item.id, v);
-                                }
-                                if (item.id === "ai-browser") {
-                                  await updateAssistantPlugins({ plugins: { ...plugins, browser: v } }).catch(() => undefined);
-                                }
-                                setToast(v ? `已启用「${item.nameZh}」` : `已停用「${item.nameZh}」`);
-                              }}
-                            />
-                            <RowAction
-                              icon="trash-can-outline"
-                              danger
-                              a11y={`卸载 ${item.nameZh}`}
+                                onChange={async (v) => {
+                                  if (ext.installedPlugins.some((inst) => inst.pack.id === item.id)) {
+                                    ext.setPluginEnabled(item.id, v);
+                                  }
+                                  if (item.isAiBrowser) {
+                                    ext.setPocketPluginEnabled("ai-browser", v);
+                                    await updateAssistantPlugins({ plugins: { ...plugins, browser: v } }).catch(() => undefined);
+                                  }
+                                  if (item.isComputerUse) {
+                                    ext.setPocketPluginEnabled("computer-use", v);
+                                  }
+                                  setToast(v ? `已启用「${item.nameZh}」` : `已停用「${item.nameZh}」`);
+                                }}
+                              />
+                              <RowAction
+                                icon="trash-can-outline"
+                                danger
+                                a11y={`卸载 ${item.nameZh}`}
+                                onPress={async () => {
+                                  ext.uninstallPlugin(item.id);
+                                  if (item.isAiBrowser) {
+                                    ext.setPocketPluginEnabled("ai-browser", false);
+                                    if (plugins.browser) {
+                                      await updateAssistantPlugins({ plugins: { ...plugins, browser: false } }).catch(() => undefined);
+                                    }
+                                  }
+                                  if (item.isComputerUse) {
+                                    ext.setPocketPluginEnabled("computer-use", false);
+                                  }
+                                  setToast(`已卸载「${item.nameZh}」`);
+                                }}
+                              />
+                            </View>
+                          ) : (
+                            <PocketButton
+                              size="sm"
+                              variant="primary"
+                              loading={busyId === item.id}
                               onPress={async () => {
-                                ext.uninstallPlugin(item.id);
-                                if (item.id === "ai-browser" && plugins.browser) {
-                                  await updateAssistantPlugins({ plugins: { ...plugins, browser: false } }).catch(() => undefined);
+                                if (!item.store && !item.isComputerUse) return;
+                                setBusyId(item.id);
+                                try {
+                                  const pack = item.store
+                                    ? await ext.installPlugin(item.store.sourceId, item.store.entry)
+                                    : ext.installBuiltinPlugin(MOBILE_BUILTIN_COMPUTER_USE_PACK);
+                                  if (item.isAiBrowser) {
+                                    ext.setPocketPluginEnabled("ai-browser", true);
+                                    await updateAssistantPlugins({ plugins: { ...plugins, browser: true } }).catch(() => undefined);
+                                  }
+                                  if (item.isComputerUse) {
+                                    ext.setPocketPluginEnabled("computer-use", true);
+                                  }
+                                  setToast(`已安装「${pack.nameZh}」`);
+                                } catch (e) {
+                                  setToast((e as Error).message);
+                                } finally {
+                                  setBusyId(null);
                                 }
-                                setToast(`已卸载「${item.nameZh}」`);
                               }}
-                            />
-                          </View>
-                        ) : (
-                          <PocketButton
-                            size="sm"
-                            variant="primary"
-                            loading={busyId === item.id}
-                            onPress={async () => {
-                              if (!item.store) return;
-                              setBusyId(item.id);
-                              try {
-                                const pack = await ext.installPlugin(item.store.sourceId, item.store.entry);
-                                if (item.id === "ai-browser") {
-                                  await updateAssistantPlugins({ plugins: { ...plugins, browser: true } }).catch(() => undefined);
-                                }
-                                setToast(`已安装「${pack.nameZh}」`);
-                              } catch (e) {
-                                setToast((e as Error).message);
-                              } finally {
-                                setBusyId(null);
-                              }
-                            }}
-                          >
-                            <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>安装</Text>
-                          </PocketButton>
-                        )
+                            >
+                              <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>安装</Text>
+                            </PocketButton>
+                          )
                       }
                     >
+                      {item.upstream ? (
+                        <View style={{ paddingTop: space.xs, flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                          <Pressable
+                            accessibilityRole="link"
+                            accessibilityLabel={`Powered by ${item.upstream.name} · ${item.upstream.license}`}
+                            onPress={() => {
+                              const repoUrl = item.upstream?.repoUrl;
+                              if (repoUrl && /^https:\/\//.test(repoUrl)) {
+                                void Linking.openURL(repoUrl).catch(() => setToast("无法打开外部链接"));
+                              }
+                            }}
+                            hitSlop={6}
+                            style={({ pressed }) => ({
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 4,
+                              paddingHorizontal: 8,
+                              paddingVertical: 3,
+                              borderRadius: radius.pill,
+                              backgroundColor: pressed ? p.surface3 : p.surface2,
+                              borderWidth: 1,
+                              borderColor: p.divider,
+                            })}
+                          >
+                            <MaterialCommunityIcons name="open-in-new" size={12} color={p.accentText} />
+                            <Text style={{ fontSize: 11.5, color: p.accentText, fontFamily: fonts.bodySemi }}>
+                              {`Powered by ${item.upstream.name} · ${item.upstream.license}`}
+                            </Text>
+                          </Pressable>
+                          {item.upstream.copyright ? (
+                            <Text numberOfLines={1} style={{ fontSize: 11, color: p.faint }}>
+                              {item.upstream.copyright}
+                            </Text>
+                          ) : null}
+                        </View>
+                      ) : null}
                       {item.installed && item.updateVersion && item.store ? (
                         <View style={{ paddingTop: space.xs }}>
                           <PocketButton

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Image, Linking, Modal, PanResponder, Pressable, ScrollView, TextInput, View } from "react-native";
+import { Animated, Easing, Image, Linking, Modal, PanResponder, Pressable, ScrollView, TextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Clipboard from "expo-clipboard";
@@ -8,8 +8,11 @@ import Svg, { Path } from "react-native-svg";
 import {
   DIRECT_PORTAL_FS_PREFIX,
   type Agent,
+  type BrowserCursorOverlay,
+  type ComputerUseOwnership,
   type FileEntry,
   type HostPortalCapabilities,
+  type PortalComputerUseState,
   type PortalFramePayload,
   type PortalHeartbeatPayload,
   type PortalInputAction,
@@ -22,7 +25,7 @@ import { call, ensureDirectLinkNow, getDirectEndpoint, getDirectTransportInfo, s
 import { friendlyError } from "../lib/session";
 import { useLive, useSettings } from "../lib/store";
 import { usePalette } from "../theme/theme";
-import { fonts, radius, space } from "../theme/tokens";
+import { fonts, radius, space, type Palette } from "../theme/tokens";
 import { PocketButton, PocketSpinner } from "./pocket";
 import { Card, PageBackground } from "./ui";
 
@@ -39,12 +42,451 @@ const MOBILE_MODS: Array<{ id: string; label: string }> = [
   { id: "shift", label: "Shift" },
 ];
 
-function portalItemIcon(item: Pick<PortalItem, "kind" | "egoSpace">): "compass-outline" | "web" | "monitor" | "folder-open-outline" | "file-document-outline" {
+const AI_CURSOR_STALE_MS = 5_500;
+const OPENCU_DEFAULT_REPO_URL = "https://github.com/Daily-AC/opencu";
+
+function portalItemIcon(
+  item: Pick<PortalItem, "kind" | "egoSpace" | "computerUse">,
+): "cellphone" | "compass-outline" | "web" | "monitor" | "folder-open-outline" | "file-document-outline" {
+  if (item.computerUse) return item.computerUse.platform === "android" ? "cellphone" : "monitor";
   if (item.egoSpace) return "compass-outline";
   if (item.kind === "browser") return "web";
   if (item.kind === "window") return "monitor";
   if (item.kind === "reveal") return "folder-open-outline";
   return "file-document-outline";
+}
+
+function cuPlatformModeLabel(cu: Pick<PortalComputerUseState, "platform" | "mode">): string {
+  switch (cu.platform) {
+    case "macos":
+      return cu.mode === "agent-desktop" ? "macOS 虚拟桌面" : "macOS 后台";
+    case "windows":
+      return cu.mode === "background" ? "Windows 后台" : "Windows 虚拟桌面";
+    case "linux":
+      return "Linux X11";
+    case "android":
+      return "Android 虚拟屏";
+    default:
+      return "桌面操控";
+  }
+}
+
+function cuOwnershipLabel(ownership: ComputerUseOwnership): string {
+  switch (ownership) {
+    case "agentWorking":
+      return "AI 操作中";
+    case "agentHandoff":
+      return "等你接管";
+    case "user":
+      return "已接管";
+    case "stoppedByPerson":
+      return "已人工急停";
+    default:
+      return "AI 操作中";
+  }
+}
+
+function cuOwnershipTone(
+  ownership: ComputerUseOwnership,
+  p: Palette,
+): { bg: string; fg: string; border: string } {
+  switch (ownership) {
+    case "agentHandoff":
+      return { bg: p.warnContainer, fg: p.warn, border: p.warn };
+    case "user":
+      return { bg: p.mintContainer, fg: p.mint, border: p.mint };
+    case "stoppedByPerson":
+      return { bg: p.errorContainer, fg: p.error, border: p.errorBorder };
+    default:
+      return { bg: p.accentContainer, fg: p.accentText, border: p.accentBorder };
+  }
+}
+
+type MobileCursorOpKind = "click" | "dblclick" | "type" | "scroll" | "drag" | "hover" | "move";
+
+function classifyMobileCursorOp(rawOp?: string): MobileCursorOpKind {
+  const op = (rawOp ?? "").trim().toLowerCase();
+  if (!op) return "move";
+  if (op === "dblclick" || op === "double_click" || op === "doubleclick") return "dblclick";
+  if (
+    op === "click" ||
+    op === "mouse_click" ||
+    op === "tap" ||
+    op === "select" ||
+    op === "upload" ||
+    op === "right_click" ||
+    op === "secondary"
+  ) {
+    return "click";
+  }
+  if (op === "fill" || op === "type" || op === "inserttext" || op === "press" || op === "focus") return "type";
+  if (op === "scroll" || op === "wheel") return "scroll";
+  if (op === "drag" || op === "drag_and_drop" || op === "draganddrop") return "drag";
+  if (op === "hover") return "hover";
+  return "move";
+}
+
+function sanitizeCursorLabel(rawLabel?: string): string {
+  if (!rawLabel) return "";
+  const cleaned = rawLabel.replace(/[\r\n\t\u0000-\u001f]+/g, " ").trim();
+  if (!cleaned) return "";
+  return cleaned.length > 18 ? `${cleaned.slice(0, 17)}…` : cleaned;
+}
+
+function isFreshAiCursor(
+  cursor: BrowserCursorOverlay | undefined,
+  ownership: string | undefined,
+  nowMs: number,
+): cursor is BrowserCursorOverlay {
+  if (ownership !== "agentWorking") return false;
+  if (!cursor) return false;
+  if (!Number.isFinite(cursor.x) || !Number.isFinite(cursor.y) || !Number.isFinite(cursor.at)) return false;
+  return nowMs - cursor.at <= AI_CURSOR_STALE_MS;
+}
+
+function cursorSignature(c?: BrowserCursorOverlay): string {
+  if (!c) return "";
+  return `${c.at}:${c.x}:${c.y}:${c.op ?? ""}`;
+}
+
+function normalizeCursorClock(
+  prevCursor: BrowserCursorOverlay | undefined,
+  nextCursor: BrowserCursorOverlay | undefined,
+  nowMs: number,
+): BrowserCursorOverlay | undefined {
+  if (!nextCursor) return undefined;
+  const changed = cursorSignature(prevCursor) !== cursorSignature(nextCursor);
+  if (changed && Math.abs(nowMs - nextCursor.at) > 500) {
+    return { ...nextCursor, at: nowMs };
+  }
+  return nextCursor;
+}
+
+function normalizeIncomingPortalItemCursor(prev: PortalItem | null | undefined, next: PortalItem): PortalItem {
+  const now = Date.now();
+  let out = next;
+  if (next.computerUse?.cursor) {
+    const norm = normalizeCursorClock(prev?.computerUse?.cursor, next.computerUse.cursor, now);
+    if (norm && norm !== next.computerUse.cursor) {
+      out = { ...out, computerUse: { ...next.computerUse, cursor: norm } };
+    }
+  }
+  if (next.aiBrowserCursor) {
+    const norm = normalizeCursorClock(prev?.aiBrowserCursor, next.aiBrowserCursor, now);
+    if (norm && norm !== next.aiBrowserCursor) {
+      out = { ...out, aiBrowserCursor: norm };
+    }
+  }
+  return out;
+}
+
+function MobileAiCursorOverlay({
+  portalId,
+  cursor,
+  ownership,
+  boxW,
+  boxH,
+  imgW,
+  imgH,
+  zoom,
+  panOffsetX,
+  panOffsetY,
+  onActiveChange,
+}: {
+  portalId: string;
+  cursor?: BrowserCursorOverlay;
+  ownership?: string;
+  boxW: number;
+  boxH: number;
+  imgW?: number;
+  imgH?: number;
+  zoom: number;
+  panOffsetX: number;
+  panOffsetY: number;
+  onActiveChange?: (active: boolean) => void;
+}) {
+  const p = usePalette();
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const [ripplePos, setRipplePos] = useState<{ x: number; y: number } | null>(null);
+
+  const animX = useRef(new Animated.Value(0)).current;
+  const animY = useRef(new Animated.Value(0)).current;
+  const opacityAnim = useRef(new Animated.Value(0)).current;
+  const pressScale = useRef(new Animated.Value(1)).current;
+  const ripple1Scale = useRef(new Animated.Value(0.35)).current;
+  const ripple1Opacity = useRef(new Animated.Value(0)).current;
+  const ripple2Scale = useRef(new Animated.Value(0.35)).current;
+  const ripple2Opacity = useRef(new Animated.Value(0)).current;
+
+  const hasMountedPosRef = useRef(false);
+  const lastPortalIdRef = useRef(portalId);
+  const lastRippleSigRef = useRef("");
+
+  useEffect(() => {
+    if (!cursor || ownership !== "agentWorking") return;
+    const now = Date.now();
+    setNowTick(now);
+    const remaining = AI_CURSOR_STALE_MS - Math.max(0, now - cursor.at);
+    if (remaining <= 0) return;
+    const timer = setTimeout(() => setNowTick(Date.now()), remaining + 32);
+    return () => clearTimeout(timer);
+  }, [cursor?.at, ownership]);
+
+  const visible = isFreshAiCursor(cursor, ownership, nowTick) && boxW > 0 && boxH > 0;
+
+  useEffect(() => {
+    onActiveChange?.(visible);
+    return () => {
+      onActiveChange?.(false);
+    };
+  }, [onActiveChange, visible]);
+
+  const projected = useMemo(() => {
+    if (!visible || !cursor) return null;
+    const box = computeContainedBox(boxW, boxH, imgW, imgH);
+    const vw = Number.isFinite(cursor.viewportW) && cursor.viewportW > 0 ? cursor.viewportW : imgW || box.drawW;
+    const vh = Number.isFinite(cursor.viewportH) && cursor.viewportH > 0 ? cursor.viewportH : imgH || box.drawH;
+    const nx = Math.min(1, Math.max(0, cursor.x / Math.max(1, vw)));
+    const ny = Math.min(1, Math.max(0, cursor.y / Math.max(1, vh)));
+    const rawX = boxW / 2 + panOffsetX + (box.drawX + nx * box.drawW - boxW / 2) * zoom;
+    const rawY = boxH / 2 + panOffsetY + (box.drawY + ny * box.drawH - boxH / 2) * zoom;
+    const x = Math.min(boxW, Math.max(0, rawX));
+    const y = Math.min(boxH, Math.max(0, rawY));
+
+    let targetBox: { left: number; top: number; width: number; height: number } | undefined;
+    if (
+      cursor.box &&
+      Number.isFinite(cursor.box.x) &&
+      Number.isFinite(cursor.box.y) &&
+      Number.isFinite(cursor.box.width) &&
+      Number.isFinite(cursor.box.height) &&
+      cursor.box.width > 0 &&
+      cursor.box.height > 0
+    ) {
+      const bx0 = Math.min(1, Math.max(0, cursor.box.x / Math.max(1, vw)));
+      const by0 = Math.min(1, Math.max(0, cursor.box.y / Math.max(1, vh)));
+      const bx1 = Math.min(1, Math.max(0, (cursor.box.x + cursor.box.width) / Math.max(1, vw)));
+      const by1 = Math.min(1, Math.max(0, (cursor.box.y + cursor.box.height) / Math.max(1, vh)));
+      const left = boxW / 2 + panOffsetX + (box.drawX + bx0 * box.drawW - boxW / 2) * zoom;
+      const top = boxH / 2 + panOffsetY + (box.drawY + by0 * box.drawH - boxH / 2) * zoom;
+      const right = boxW / 2 + panOffsetX + (box.drawX + bx1 * box.drawW - boxW / 2) * zoom;
+      const bottom = boxH / 2 + panOffsetY + (box.drawY + by1 * box.drawH - boxH / 2) * zoom;
+      targetBox = {
+        left: Math.max(0, left),
+        top: Math.max(0, top),
+        width: Math.max(8, Math.min(boxW, right) - Math.max(0, left)),
+        height: Math.max(8, Math.min(boxH, bottom) - Math.max(0, top)),
+      };
+    }
+
+    return {
+      x,
+      y,
+      opKind: classifyMobileCursorOp(cursor.op),
+      label: sanitizeCursorLabel(cursor.label),
+      targetBox,
+    };
+  }, [boxH, boxW, cursor, imgH, imgW, panOffsetX, panOffsetY, visible, zoom]);
+
+  useEffect(() => {
+    if (lastPortalIdRef.current !== portalId) {
+      lastPortalIdRef.current = portalId;
+      hasMountedPosRef.current = false;
+      lastRippleSigRef.current = "";
+      setRipplePos(null);
+    }
+    if (!visible || !projected || !cursor) {
+      hasMountedPosRef.current = false;
+      opacityAnim.setValue(0);
+      ripple1Opacity.setValue(0);
+      ripple2Opacity.setValue(0);
+      setRipplePos(null);
+      return;
+    }
+
+    if (!hasMountedPosRef.current) {
+      hasMountedPosRef.current = true;
+      animX.setValue(projected.x);
+      animY.setValue(projected.y);
+      Animated.timing(opacityAnim, {
+        toValue: 1,
+        duration: 130,
+        easing: Easing.out(Easing.quad),
+        useNativeDriver: true,
+      }).start();
+    } else {
+      Animated.parallel([
+        Animated.timing(animX, {
+          toValue: projected.x,
+          duration: 190,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+        Animated.timing(animY, {
+          toValue: projected.y,
+          duration: 190,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }),
+      ]).start();
+    }
+
+    if (projected.opKind === "click" || projected.opKind === "dblclick") {
+      const sig = `${portalId}:${cursor.at}:${projected.opKind}`;
+      if (lastRippleSigRef.current !== sig) {
+        lastRippleSigRef.current = sig;
+        setRipplePos({ x: projected.x, y: projected.y });
+
+        pressScale.setValue(1);
+        Animated.sequence([
+          Animated.timing(pressScale, { toValue: 0.84, duration: 75, easing: Easing.out(Easing.quad), useNativeDriver: true }),
+          Animated.timing(pressScale, { toValue: 1, duration: 135, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
+        ]).start();
+
+        ripple1Scale.setValue(0.35);
+        ripple1Opacity.setValue(0.88);
+        Animated.parallel([
+          Animated.timing(ripple1Scale, { toValue: 1.85, duration: 430, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
+          Animated.timing(ripple1Opacity, { toValue: 0, duration: 430, easing: Easing.out(Easing.quad), useNativeDriver: true }),
+        ]).start();
+
+        if (projected.opKind === "dblclick") {
+          ripple2Scale.setValue(0.35);
+          ripple2Opacity.setValue(0);
+          Animated.sequence([
+            Animated.delay(110),
+            Animated.parallel([
+              Animated.timing(ripple2Scale, { toValue: 2.05, duration: 440, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
+              Animated.sequence([
+                Animated.timing(ripple2Opacity, { toValue: 0.8, duration: 40, useNativeDriver: true }),
+                Animated.timing(ripple2Opacity, { toValue: 0, duration: 400, easing: Easing.out(Easing.quad), useNativeDriver: true }),
+              ]),
+            ]),
+          ]).start();
+        }
+      }
+    }
+  }, [
+    animX,
+    animY,
+    cursor,
+    opacityAnim,
+    portalId,
+    pressScale,
+    projected,
+    ripple1Opacity,
+    ripple1Scale,
+    ripple2Opacity,
+    ripple2Scale,
+    visible,
+  ]);
+
+  if (!visible || !projected || ownership !== "agentWorking") return null;
+
+  const flipPillLeft = projected.x > boxW - 116;
+
+  return (
+    <View pointerEvents="none" style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, overflow: "hidden" }}>
+      {projected.targetBox ? (
+        <View
+          style={{
+            position: "absolute",
+            left: projected.targetBox.left,
+            top: projected.targetBox.top,
+            width: projected.targetBox.width,
+            height: projected.targetBox.height,
+            borderRadius: 6,
+            borderWidth: 1.5,
+            borderColor: p.primary,
+            backgroundColor: p.accentContainer,
+            opacity: 0.24,
+          }}
+        />
+      ) : null}
+
+      {ripplePos ? (
+        <>
+          <Animated.View
+            style={{
+              position: "absolute",
+              left: ripplePos.x - 18,
+              top: ripplePos.y - 18,
+              width: 36,
+              height: 36,
+              borderRadius: 18,
+              borderWidth: 2,
+              borderColor: p.primary,
+              backgroundColor: p.accentContainer,
+              opacity: ripple1Opacity,
+              transform: [{ scale: ripple1Scale }],
+            }}
+          />
+          <Animated.View
+            style={{
+              position: "absolute",
+              left: ripplePos.x - 18,
+              top: ripplePos.y - 18,
+              width: 36,
+              height: 36,
+              borderRadius: 18,
+              borderWidth: 1.5,
+              borderColor: p.accentText,
+              opacity: ripple2Opacity,
+              transform: [{ scale: ripple2Scale }],
+            }}
+          />
+        </>
+      ) : null}
+
+      <Animated.View
+        style={{
+          position: "absolute",
+          left: 0,
+          top: 0,
+          opacity: opacityAnim,
+          transform: [{ translateX: animX }, { translateY: animY }],
+        }}
+      >
+        <Animated.View
+          style={{
+            marginLeft: -2.5,
+            marginTop: -1.8,
+            transform: [{ scale: pressScale }],
+          }}
+        >
+          <Svg width={20} height={22} viewBox="0 0 20 22" fill="none">
+            <Path
+              d="M2.5 1.8L17.4 10.6L10.3 12.1L7.3 19.2L2.5 1.8Z"
+              fill={p.primary}
+              stroke={p.surface}
+              strokeWidth={1.6}
+              strokeLinejoin="round"
+            />
+          </Svg>
+        </Animated.View>
+        {projected.label ? (
+          <View
+            style={{
+              position: "absolute",
+              top: 18,
+              ...(flipPillLeft ? { right: 6 } : { left: 14 }),
+              maxWidth: 112,
+              paddingHorizontal: 7,
+              paddingVertical: 2,
+              borderRadius: radius.pill,
+              backgroundColor: p.primary,
+              borderWidth: 1,
+              borderColor: p.surface,
+            }}
+          >
+            <Text numberOfLines={1} style={{ fontSize: 10.5, fontFamily: fonts.bodyBold, color: p.onPrimary }}>
+              {projected.label}
+            </Text>
+          </View>
+        ) : null}
+      </Animated.View>
+    </View>
+  );
 }
 
 function egoPhaseText(phase?: string): string {
@@ -173,9 +615,9 @@ export function useAgentPortals(hostId: string, agentKey: string, hostVersion?: 
       setItems((prev) => {
         if (ev.action === "closed") return prev.filter((x) => x.id !== item.id);
         const idx = prev.findIndex((x) => x.id === item.id);
-        if (idx < 0) return [item, ...prev];
+        if (idx < 0) return [normalizeIncomingPortalItemCursor(null, item), ...prev];
         const next = [...prev];
-        next[idx] = item;
+        next[idx] = normalizeIncomingPortalItemCursor(prev[idx], item);
         return next;
       });
     });
@@ -199,6 +641,7 @@ export function MobilePortalBanner({
   const top = items[0];
   useLive((s) => s.direct[top?.hostId ?? agent.deviceId]);
   const transport = getDirectTransportInfo(top?.hostId ?? agent.deviceId);
+  const cuTone = top?.computerUse ? cuOwnershipTone(top.computerUse.ownership, p) : null;
   if (!top || portalDisplayMode === "collapsed") {
     return (
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", paddingHorizontal: space.lg, paddingTop: 2 }}>
@@ -213,17 +656,19 @@ export function MobilePortalBanner({
             paddingHorizontal: 10,
             paddingVertical: 5,
             borderRadius: radius.pill,
-            backgroundColor: pressed ? p.surface3 : top ? p.accentContainer : p.surface2,
+            backgroundColor: pressed ? p.surface3 : cuTone ? cuTone.bg : top ? p.accentContainer : p.surface2,
             borderWidth: 1,
-            borderColor: p.divider,
+            borderColor: cuTone ? cuTone.border : p.divider,
           })}
         >
-          <MaterialCommunityIcons name={top ? portalItemIcon(top) : "monitor"} size={14} color={p.accentText} />
-          <Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: p.accentText }}>
+          <MaterialCommunityIcons name={top ? portalItemIcon(top) : "monitor"} size={14} color={cuTone ? cuTone.fg : p.accentText} />
+          <Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: cuTone ? cuTone.fg : p.accentText }}>
             {top
-              ? top.egoSpace
-                ? `EG · ${egoPhaseText(top.egoSpace.phase)}`
-                : `回传窗口 · ${items.length}`
+              ? top.computerUse
+                ? `${cuPlatformModeLabel(top.computerUse)} · ${cuOwnershipLabel(top.computerUse.ownership)}`
+                : top.egoSpace
+                  ? `EG · ${egoPhaseText(top.egoSpace.phase)}`
+                  : `回传窗口 · ${items.length}`
               : "回传窗口"}
           </Text>
         </Pressable>
@@ -235,6 +680,17 @@ export function MobilePortalBanner({
         egoPhaseText(top.egoSpace.phase),
         top.egoSpace.spaceId !== undefined ? `#${top.egoSpace.spaceId}` : undefined,
         top.egoSpace.activeTabTitle || top.egoSpace.lastAction,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : "";
+  const cuBannerSummary = top.computerUse
+    ? [
+        top.computerUse.targetApp,
+        top.computerUse.ownership === "agentHandoff"
+          ? top.computerUse.handoffReason
+          : top.computerUse.statusText,
+        top.computerUse.consentPending ? `待授权: ${top.computerUse.consentPending.app}` : undefined,
       ]
         .filter(Boolean)
         .join(" · ")
@@ -253,20 +709,42 @@ export function MobilePortalBanner({
         borderRadius: radius.md,
         backgroundColor: pressed ? p.surface3 : p.accentContainer,
         borderWidth: 1,
-        borderColor: p.divider,
+        borderColor: cuTone ? cuTone.border : p.divider,
         flexDirection: "row",
         alignItems: "center",
         gap: space.sm,
       })}
     >
-      <MaterialCommunityIcons name={portalItemIcon(top)} size={18} color={p.accentText} />
-      <View style={{ flex: 1, minWidth: 0 }}>
-        <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>
-          {top.title}
-        </Text>
+      <MaterialCommunityIcons name={portalItemIcon(top)} size={18} color={cuTone ? cuTone.fg : p.accentText} />
+      <View style={{ flex: 1, minWidth: 0, gap: top.computerUse ? 3 : 0 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>
+            {top.title}
+          </Text>
+          {top.computerUse && cuTone ? (
+            <View
+              style={{
+                paddingHorizontal: 6,
+                paddingVertical: 1,
+                borderRadius: radius.pill,
+                backgroundColor: cuTone.bg,
+                borderWidth: 1,
+                borderColor: cuTone.border,
+              }}
+            >
+              <Text style={{ fontSize: 10.5, fontFamily: fonts.bodyBold, color: cuTone.fg }}>
+                {cuOwnershipLabel(top.computerUse.ownership)}
+              </Text>
+            </View>
+          ) : null}
+        </View>
         <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>
           {items.length > 1 ? `${items.length} 个回传会话 · ` : ""}
-          {top.egoSpace ? egoBannerSummary : `${transport.label} · 点击展开操作`}
+          {top.computerUse
+            ? `${cuPlatformModeLabel(top.computerUse)}${cuBannerSummary ? ` · ${cuBannerSummary}` : " · 点击展开操作"}`
+            : top.egoSpace
+              ? egoBannerSummary
+              : `${transport.label} · 点击展开操作`}
         </Text>
       </View>
       <MaterialCommunityIcons name="chevron-right" size={18} color={p.accentText} />
@@ -305,6 +783,8 @@ export function MobilePortalModal({
   const [newUrlInput, setNewUrlInput] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [cuActionBusy, setCuActionBusy] = useState<"takeover" | "resume" | "stop" | null>(null);
+  const [aiCursorActive, setAiCursorActive] = useState(false);
 
   // UU-style remote controls
   const [windows, setWindows] = useState<RemoteWindowInfo[]>([]);
@@ -408,6 +888,7 @@ export function MobilePortalModal({
     setDragLocked(false);
     setLatchedMods([]);
     setClipInfo(null);
+    setCuActionBusy(null);
     setZoom(1);
     setHeartbeat(null);
     statSamplesRef.current = [];
@@ -469,7 +950,7 @@ export function MobilePortalModal({
         const ev = raw as Partial<PortalStreamEvent>;
         if (!alive || !ev) return;
         if (ev.kind === "portal_event" && ev.item && ev.item.id === active.id) {
-          setItemPatch(ev.item);
+          setItemPatch((prev) => normalizeIncomingPortalItemCursor(prev ?? active, ev.item!));
         } else if (ev.kind === "portal_heartbeat" && ev.portalId === active.id) {
           setHeartbeat(ev as PortalHeartbeatPayload);
         } else if (ev.kind === "portal_frame" && ev.portalId === active.id && ev.data) {
@@ -618,6 +1099,86 @@ export function MobilePortalModal({
     setSelectedId(null);
     onChanged();
   }, [active, agent.deviceId, onChanged]);
+
+  const handleCuTakeover = useCallback(async () => {
+    const cu = active?.computerUse;
+    if (!active || !cu || cuActionBusy) return;
+    setCuActionBusy("takeover");
+    setErr(null);
+    try {
+      const res = await call(agent.deviceId, "cu.takeover", { sessionId: cu.sessionId, actor: "user" }, 10_000);
+      setItemPatch((prev) => {
+        const base = prev && prev.id === active.id ? prev : active;
+        if (!base.computerUse) return base;
+        return {
+          ...base,
+          computerUse: { ...base.computerUse, ownership: res.ownership, cursor: undefined },
+        };
+      });
+      if (controlMode === "view") {
+        setControlMode(cu.platform === "android" ? "touch" : "trackpad");
+      }
+      setClipInfo("已接管，可直接操作远端画面");
+      onChanged();
+    } catch (e) {
+      setErr(friendlyError(e));
+    } finally {
+      setCuActionBusy(null);
+    }
+  }, [active, agent.deviceId, controlMode, cuActionBusy, onChanged]);
+
+  const handleCuResume = useCallback(async () => {
+    const cu = active?.computerUse;
+    if (!active || !cu || cuActionBusy) return;
+    setCuActionBusy("resume");
+    setErr(null);
+    try {
+      const res = await call(agent.deviceId, "cu.resume", { sessionId: cu.sessionId, actor: "user" }, 10_000);
+      setItemPatch((prev) => {
+        const base = prev && prev.id === active.id ? prev : active;
+        if (!base.computerUse) return base;
+        return {
+          ...base,
+          computerUse: { ...base.computerUse, ownership: res.ownership },
+        };
+      });
+      setClipInfo("已交还 AI 继续执行");
+      onChanged();
+    } catch (e) {
+      setErr(friendlyError(e));
+    } finally {
+      setCuActionBusy(null);
+    }
+  }, [active, agent.deviceId, cuActionBusy, onChanged]);
+
+  const handleCuStop = useCallback(async () => {
+    const cu = active?.computerUse;
+    if (!active || !cu || cuActionBusy) return;
+    setCuActionBusy("stop");
+    setErr(null);
+    try {
+      const res = await call(agent.deviceId, "cu.stop", { sessionId: cu.sessionId, actor: "user" }, 10_000);
+      setItemPatch((prev) => {
+        const base = prev && prev.id === active.id ? prev : active;
+        if (!base.computerUse) return base;
+        return {
+          ...base,
+          computerUse: {
+            ...base.computerUse,
+            ownership: res.ownership ?? "stoppedByPerson",
+            stopCode: "STOPPED_BY_PERSON",
+            cursor: undefined,
+          },
+        };
+      });
+      setClipInfo("已人工急停，AI 操作已终止");
+      onChanged();
+    } catch (e) {
+      setErr(friendlyError(e));
+    } finally {
+      setCuActionBusy(null);
+    }
+  }, [active, agent.deviceId, cuActionBusy, onChanged]);
 
   const toggleMod = (mod: string) => {
     setLatchedMods((prev) => (prev.includes(mod) ? prev.filter((x) => x !== mod) : [...prev, mod]));
@@ -817,6 +1378,11 @@ export function MobilePortalModal({
           : " · 等待首帧"
       : "";
 
+  const activeCu = active?.computerUse ?? null;
+  const activeCuTone = activeCu ? cuOwnershipTone(activeCu.ownership, p) : null;
+  const activeAiCursor = activeCu ? activeCu.cursor : active?.aiBrowserCursor;
+  const activeAiOwnership = activeCu ? activeCu.ownership : active?.aiBrowserOwnership;
+
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="fullScreen" onRequestClose={onDismiss}>
       <PageBackground>
@@ -848,15 +1414,23 @@ export function MobilePortalModal({
             >
               <Text numberOfLines={1} style={{ fontSize: 12, color: transport.isDirect ? p.accentText : p.muted }}>
                 {active
-                  ? active.egoSpace
+                  ? activeCu
                     ? `${[
-                        egoPhaseText(active.egoSpace.phase),
-                        active.egoSpace.spaceId !== undefined ? `#${active.egoSpace.spaceId}` : undefined,
-                        active.egoSpace.activeTabTitle || active.egoSpace.lastAction,
+                        cuPlatformModeLabel(activeCu),
+                        cuOwnershipLabel(activeCu.ownership),
+                        activeCu.targetApp,
                       ]
                         .filter(Boolean)
-                        .join(" · ")}${active.canInteract ? ` · ${transport.label}${streamMetricsText}` : " · 仅同步 EG 空间状态"}`
-                    : `${transport.label}${streamMetricsText}${effectiveRtt !== null ? ` · ${effectiveRtt}ms` : ""}${!transport.isDirect ? " · 点此重连 P2P" : ""}`
+                        .join(" · ")} · ${transport.label}${streamMetricsText}`
+                    : active.egoSpace
+                      ? `${[
+                          egoPhaseText(active.egoSpace.phase),
+                          active.egoSpace.spaceId !== undefined ? `#${active.egoSpace.spaceId}` : undefined,
+                          active.egoSpace.activeTabTitle || active.egoSpace.lastAction,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}${active.canInteract ? ` · ${transport.label}${streamMetricsText}` : " · 仅同步 EG 空间状态"}`
+                      : `${transport.label}${streamMetricsText}${effectiveRtt !== null ? ` · ${effectiveRtt}ms` : ""}${!transport.isDirect ? " · 点此重连 P2P" : ""}`
                   : "投屏 remote 浏览器 / 桌面窗口 / 文件"}
               </Text>
             </Pressable>
@@ -939,6 +1513,150 @@ export function MobilePortalModal({
 
           {active && (active.kind === "browser" || active.kind === "window") ? (
             <View style={{ gap: space.sm }}>
+              {activeCu && activeCuTone ? (
+                <Card
+                  style={{
+                    paddingHorizontal: space.md,
+                    paddingVertical: space.sm,
+                    gap: space.xs,
+                    borderWidth: 1,
+                    borderColor: activeCuTone.border,
+                  }}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 4,
+                        paddingHorizontal: 8,
+                        paddingVertical: 3,
+                        borderRadius: radius.pill,
+                        backgroundColor: p.surface2,
+                        borderWidth: 1,
+                        borderColor: p.divider,
+                      }}
+                    >
+                      <MaterialCommunityIcons
+                        name={activeCu.platform === "android" ? "cellphone" : "monitor"}
+                        size={12}
+                        color={p.accentText}
+                      />
+                      <Text style={{ fontSize: 11.5, fontFamily: fonts.bodyBold, color: p.ink }}>
+                        {cuPlatformModeLabel(activeCu)}
+                      </Text>
+                    </View>
+                    <View
+                      style={{
+                        paddingHorizontal: 8,
+                        paddingVertical: 3,
+                        borderRadius: radius.pill,
+                        backgroundColor: activeCuTone.bg,
+                        borderWidth: 1,
+                        borderColor: activeCuTone.border,
+                      }}
+                    >
+                      <Text style={{ fontSize: 11.5, fontFamily: fonts.bodyBold, color: activeCuTone.fg }}>
+                        {cuOwnershipLabel(activeCu.ownership)}
+                      </Text>
+                    </View>
+                    {activeCu.targetApp ? (
+                      <View
+                        style={{
+                          paddingHorizontal: 8,
+                          paddingVertical: 3,
+                          borderRadius: radius.pill,
+                          backgroundColor: p.surface2,
+                        }}
+                      >
+                        <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>
+                          {activeCu.targetApp}
+                        </Text>
+                      </View>
+                    ) : null}
+                    {activeCu.consentPending ? (
+                      <View
+                        style={{
+                          paddingHorizontal: 8,
+                          paddingVertical: 3,
+                          borderRadius: radius.pill,
+                          backgroundColor: p.warnContainer,
+                          borderWidth: 1,
+                          borderColor: p.warn,
+                        }}
+                      >
+                        <Text numberOfLines={1} style={{ fontSize: 11.5, fontFamily: fonts.bodyBold, color: p.warn }}>
+                          {`待授权 · ${activeCu.consentPending.app}`}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                  {activeCu.ownership === "agentHandoff" && activeCu.handoffReason ? (
+                    <Text numberOfLines={2} style={{ fontSize: 12, color: p.warn }}>
+                      {activeCu.handoffReason}
+                    </Text>
+                  ) : activeCu.statusText ? (
+                    <Text numberOfLines={2} style={{ fontSize: 12, color: p.muted }}>
+                      {activeCu.statusText}
+                    </Text>
+                  ) : null}
+                  <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: space.xs, paddingTop: 2 }}>
+                    {activeCu.ownership === "agentWorking" || activeCu.ownership === "agentHandoff" ? (
+                      <PocketButton
+                        size="sm"
+                        variant="primary"
+                        icon="hand-back-right-outline"
+                        loading={cuActionBusy === "takeover"}
+                        disabled={cuActionBusy !== null}
+                        onPress={() => void handleCuTakeover()}
+                      >
+                        接管
+                      </PocketButton>
+                    ) : null}
+                    {activeCu.ownership === "user" ? (
+                      <PocketButton
+                        size="sm"
+                        variant="primary"
+                        icon="play-circle-outline"
+                        loading={cuActionBusy === "resume"}
+                        disabled={cuActionBusy !== null}
+                        onPress={() => void handleCuResume()}
+                      >
+                        交还 AI
+                      </PocketButton>
+                    ) : null}
+                    {activeCu.ownership !== "stoppedByPerson" ? (
+                      <PocketButton
+                        size="sm"
+                        variant="danger"
+                        icon="stop-circle-outline"
+                        loading={cuActionBusy === "stop"}
+                        disabled={cuActionBusy !== null}
+                        onPress={() => void handleCuStop()}
+                      >
+                        停止
+                      </PocketButton>
+                    ) : null}
+                    <Pressable
+                      accessibilityRole="link"
+                      accessibilityLabel="Powered by Daily-AC/opencu (MIT)"
+                      onPress={() => {
+                        const targetUrl =
+                          activeCu.upstreamRepoUrl && /^https:\/\//.test(activeCu.upstreamRepoUrl)
+                            ? activeCu.upstreamRepoUrl
+                            : OPENCU_DEFAULT_REPO_URL;
+                        void Linking.openURL(targetUrl).catch(() => {});
+                      }}
+                      hitSlop={6}
+                      style={{ marginLeft: "auto", flexDirection: "row", alignItems: "center", gap: 3, paddingVertical: 4 }}
+                    >
+                      <MaterialCommunityIcons name="open-in-new" size={11} color={p.faint} />
+                      <Text style={{ fontSize: 11, color: p.faint }}>Daily-AC/opencu · MIT</Text>
+                    </Pressable>
+                  </View>
+                </Card>
+              ) : null}
+
               {active.kind === "browser" ? (
                 <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
                   <PocketButton size="sm" variant="ghost" icon="arrow-left" onPress={() => void sendInput({ type: "navigate", action: "back" })}>
@@ -1066,8 +1784,8 @@ export function MobilePortalModal({
                   borderRadius: radius.card,
                   overflow: "hidden",
                   backgroundColor: p.surface2,
-                  borderWidth: 1,
-                  borderColor: p.divider,
+                  borderWidth: activeCuTone ? 1.5 : 1,
+                  borderColor: activeCuTone ? activeCuTone.border : p.divider,
                   alignItems: "center",
                   justifyContent: "center",
                 }}
@@ -1111,7 +1829,20 @@ export function MobilePortalModal({
                         transform: [{ translateX: panOffsetX }, { translateY: panOffsetY }, { scale: zoom }],
                       }}
                     />
-                    {controlMode === "trackpad" ? (
+                    <MobileAiCursorOverlay
+                      portalId={active.id}
+                      cursor={activeAiCursor}
+                      ownership={activeAiOwnership}
+                      boxW={boxSize.width}
+                      boxH={boxSize.height}
+                      imgW={frame.width}
+                      imgH={frame.height}
+                      zoom={zoom}
+                      panOffsetX={panOffsetX}
+                      panOffsetY={panOffsetY}
+                      onActiveChange={setAiCursorActive}
+                    />
+                    {controlMode === "trackpad" && (!aiCursorActive || stageTouching) ? (
                       <View
                         pointerEvents="none"
                         style={{
