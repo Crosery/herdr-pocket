@@ -1380,15 +1380,52 @@ export function herdrCommandArgs(command: unknown, raw: unknown, installed: stri
   return { command: cmd, args: out };
 }
 
+const RESUME_PROG_ALIASES: Readonly<Record<string, { launcherId: string; preserveBin?: boolean }>> = {
+  qodercli: { launcherId: "qoder", preserveBin: true },
+  "dsh-tui": { launcherId: "dsh", preserveBin: true },
+  "kiro-cli": { launcherId: "kiro", preserveBin: true },
+  cursor: { launcherId: "cursor-agent" },
+  factory: { launcherId: "droid" },
+  "claude-code": { launcherId: "claude" },
+  antigravity: { launcherId: "antigravity" },
+  minimax: { launcherId: "minimax" },
+  mimocode: { launcherId: "mimocode" },
+};
+
+const LAUNCHER_INSTALLED_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  claude: ["claude", "claude-code"],
+  antigravity: ["antigravity", "agy"],
+  "cursor-agent": ["cursor-agent", "cursor"],
+  droid: ["droid", "factory"],
+  qoder: ["qoder", "qodercli"],
+  dsh: ["dsh", "dsh-tui"],
+  kiro: ["kiro", "kiro-cli"],
+  minimax: ["minimax", "mcode"],
+  mimocode: ["mimocode", "mimo"],
+};
+
 /** A resume command Uniflo gives is run only when it starts one of the known programs. */
 export function resumeArgv(argv: unknown, installed: string[]): string[] {
-  if (!Array.isArray(argv) || !argv.length || argv.length > 12 || !argv.every((a) => typeof a === "string" && a.length > 0 && a.length <= 300)) {
+  if (
+    !Array.isArray(argv) ||
+    !argv.length ||
+    argv.length > 12 ||
+    !argv.every((a) => typeof a === "string" && a.length > 0 && a.length <= 300 && !/[\x00\r\n]/.test(a))
+  ) {
     throw new Error("这个会话没有可用的续跑命令");
   }
   const program = programName(base(argv[0] as string));
-  const l = LAUNCHERS.find((x) => x.argv[0] === program);
-  if (!l || !installed.includes(l.id)) throw new Error(`这台电脑上不能从手机启动 ${program}`);
-  return [l.argv[0]!, ...(argv.slice(1) as string[])];
+  const progLower = program.toLowerCase();
+  const alias = Object.hasOwn(RESUME_PROG_ALIASES, progLower) ? RESUME_PROG_ALIASES[progLower] : undefined;
+  const l =
+    LAUNCHERS.find((x) => x.argv[0] === program) ??
+    (alias ? LAUNCHERS.find((x) => x.id === alias.launcherId) : undefined);
+  const installedSet = new Set(installed.map((x) => x.toLowerCase()));
+  const acceptedIds = l ? (LAUNCHER_INSTALLED_ALIASES[l.id] ?? [l.id]) : [];
+  const isInstalled = Boolean(l && (installedSet.has(l.id.toLowerCase()) || acceptedIds.some((id) => installedSet.has(id))));
+  if (!l || !isInstalled) throw new Error(`这台电脑上不能从手机启动 ${program}`);
+  const bin = alias?.preserveBin ? program : l.argv[0]!;
+  return [bin, ...(argv.slice(1) as string[])];
 }
 
 /** Runs `herdr-app do`; its answer (also an error) is JSON on stdout. */

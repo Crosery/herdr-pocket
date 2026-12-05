@@ -15,7 +15,8 @@
 
 import type { TerminalChoiceOption } from "./askQuestion.ts";
 import { getWasmChaChaKernel } from "./chachaWasm.ts";
-import type { SlashCommandEffect, SlashCommandItem } from "./slash.ts";
+import { canonicalUnifloHarnessId } from "./harnessRegistry.ts";
+import { isPathLikeSlashToken, type SlashCommandEffect, type SlashCommandItem } from "./slash.ts";
 
 export const PROTOCOL_VERSION = 1;
 
@@ -788,13 +789,14 @@ export function isStaleWorkingAfterTurnEnd(opts: {
   return opts.statusSince <= turnEndTs - STALE_WORKING_STATUS_SLACK_MS;
 }
 
-/** A recorded interrupted agent or recent stopped Uniflo root session eligible for fast 1-click recovery. */
+/** A recorded interrupted agent, live session, or recent stopped Uniflo root session eligible for fast 1-click resume. */
 export interface RestorableSession {
   id: string;
-  source: "tracked_lost" | "uniflo_recent";
-  reason: "shell_reset" | "crash_lost" | "recent_stopped";
+  source: "tracked_lost" | "uniflo_recent" | "live";
+  reason: "shell_reset" | "crash_lost" | "recent_stopped" | "live_running";
   harness: string;
   title?: string;
+  preview?: string;
   sessionKey?: string;
   address?: string;
   where?: string;
@@ -804,6 +806,195 @@ export interface RestorableSession {
   lastStatus?: AgentStatus;
   lastSeenAt: number;
   canResume: boolean;
+  /** Key of the already-running live agent (`<deviceId>/<source>:<localId>`) when this session is live. */
+  liveAgentKey?: string;
+}
+
+export type RestoreListItem = RestorableSession;
+
+export interface RestoreListParams {
+  includeUnifloRecent?: boolean;
+  includeLive?: boolean;
+  query?: string;
+  cwd?: string;
+  harness?: string;
+  maxAgeHours?: number;
+  limit?: number;
+}
+
+export interface RestoreResumeResult {
+  resumed: Array<{ id: string; agent: string; terminal: string; space: string; harness: string; title?: string; inPlace: boolean }>;
+  skipped: number;
+  errors: string[];
+  /** Live agent key when the requested session is already active, so clients jump straight into its page. */
+  existingAgent?: string;
+}
+
+/** Per-harness conversation turn-checkpoint rewind strategy. */
+export type RewindCapability = "native_tui_rewind" | "native_tree_branch" | "context_reset_replay";
+
+export interface RewindCapabilityInfo {
+  capability: RewindCapability;
+  /** Native interactive TUI command when supported (e.g. `"/rewind"` or `"/tree"`). */
+  nativeCommand?: "/rewind" | "/tree";
+  /** Clean context reset command for `context_reset_replay` without ever sending broken `/rewind` to PTY. */
+  resetCommand: "/clear" | "/new";
+  supportsNativeTui: boolean;
+}
+
+const NATIVE_TUI_REWIND_HARNESSES = new Set(["claude", "dsh", "grok", "cursor"]);
+const NATIVE_TREE_BRANCH_HARNESSES = new Set(["omp", "pi"]);
+const NEW_RESET_HARNESSES = new Set(["codex", "antigravity", "opencode", "kilo", "crush"]);
+
+/** Returns the rewind strategy supported by `harness` (never assumes unsupported harnesses handle `/rewind`). */
+export function getRewindCapability(harness: string): RewindCapability {
+  const canonical = canonicalUnifloHarnessId(harness) ?? harness.trim().toLowerCase();
+  if (NATIVE_TUI_REWIND_HARNESSES.has(canonical)) return "native_tui_rewind";
+  if (NATIVE_TREE_BRANCH_HARNESSES.has(canonical)) return "native_tree_branch";
+  return "context_reset_replay";
+}
+
+/** Returns detailed rewind capability metadata (native TUI command + safe context-reset command) for `harness`. */
+export function getRewindCapabilityInfo(harness: string): RewindCapabilityInfo {
+  const canonical = canonicalUnifloHarnessId(harness) ?? harness.trim().toLowerCase();
+  const capability = getRewindCapability(canonical);
+  const resetCommand: "/clear" | "/new" = NEW_RESET_HARNESSES.has(canonical) ? "/new" : "/clear";
+  if (capability === "native_tui_rewind") {
+    return { capability, nativeCommand: "/rewind", resetCommand, supportsNativeTui: true };
+  }
+  if (capability === "native_tree_branch") {
+    return { capability, nativeCommand: "/tree", resetCommand, supportsNativeTui: false };
+  }
+  return { capability, resetCommand, supportsNativeTui: false };
+}
+
+const QUICK_RESUME_RE = /^\/resume(?:[ \t]+([\s\S]*))?$/i;
+const QUICK_REWIND_RE = /^\/rewind(?:[ \t]+([\s\S]*))?$/i;
+
+/**
+ * Client-side parser for `/resume` and `/resume <query>`.
+ * Rejects file paths (`/src/resume`, `/resume/foo`, `/resume.ts`) and non-leading mentions.
+ */
+export function parseQuickResumeCommand(text: string): { raw: string; query: string } | null {
+  const trimmed = text.trim();
+  if (!trimmed || isPathLikeSlashToken(trimmed)) return null;
+  const m = QUICK_RESUME_RE.exec(trimmed);
+  if (!m) return null;
+  return { raw: trimmed, query: (m[1] ?? "").trim() };
+}
+
+/**
+ * Client-side parser for `/rewind` and `/rewind <args>`.
+ * Rejects file paths (`/src/rewind`, `/rewind/foo`) and non-leading mentions.
+ */
+export function parseQuickRewindCommand(text: string): { raw: string; args: string } | null {
+  const trimmed = text.trim();
+  if (!trimmed || isPathLikeSlashToken(trimmed)) return null;
+  const m = QUICK_REWIND_RE.exec(trimmed);
+  if (!m) return null;
+  return { raw: trimmed, args: (m[1] ?? "").trim() };
+}
+
+/**
+ * Restores a rewound user turn back into the composer while cleanly preserving any non-empty draft
+ * the user already started typing (preventing accidental draft loss).
+ */
+export function restoreComposerDraftWithRewind(existingDraft: string, rewindText: string): string {
+  const target = rewindText.trim();
+  const draft = existingDraft.trim();
+  if (!target) return existingDraft;
+  if (!draft || draft === target || draft === "/rewind") return target;
+  return `${target}\n\n${existingDraft.trimStart()}`;
+}
+
+/** Strict Antigravity Swarm worker roster slug (`^[a-z0-9][a-z0-9_-]{0,23}$`), blocking reserved targets. */
+export const SWARM_ROSTER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
+
+/** Validates a swarm worker roster slug and explicitly blocks `@all` / `coordinator` / `coordinator-*` spoofing. */
+export function sanitizeSwarmRosterName(raw?: string | null): string | null {
+  if (typeof raw !== "string") return null;
+  const clean = raw.trim();
+  if (!clean || !SWARM_ROSTER_NAME_RE.test(clean)) return null;
+  if (clean === "all" || clean === "coordinator" || clean.startsWith("coordinator-")) return null;
+  return clean;
+}
+
+export function sanitizeSubagentLabel(raw?: string | null, fallback = "子 Agent"): string {
+  if (typeof raw !== "string") return fallback;
+  const clean = raw
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[\x00-\x1f\x7f]/g, "")
+    .replace(/@(?=(?:all|coordinator(?:-[a-z0-9_-]*)?)\b)/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return fallback;
+  return clean.length > 60 ? `${clean.slice(0, 59)}…` : clean;
+}
+
+export interface SubagentRouteTarget {
+  kind: "swarm_worker" | "coordinator_context";
+  rosterName: string | null;
+  subLabel: string;
+  pillLabel: string;
+  placeholder: string;
+  canOpenStandalone: boolean;
+}
+
+/**
+ * Resolves the interactive messaging route for a viewed subagent / swarm worker panel.
+ * Antigravity swarm workers with a valid roster slug route to `@<rosterName>` via coordinator;
+ * all other subagents (or invalid/reserved titles) route safely with context to the parent conversation.
+ */
+export function resolveSubagentRouteTarget(
+  agent: Pick<Agent, "harness" | "key">,
+  sub: Pick<SubSession, "key" | "harness" | "title" | "role" | "preview">,
+): SubagentRouteTarget {
+  const subHarness = canonicalUnifloHarnessId(sub.harness) ?? sub.harness.toLowerCase();
+  const parentHarness = canonicalUnifloHarnessId(agent.harness) ?? agent.harness.toLowerCase();
+  const label = sanitizeSubagentLabel(sub.title || sub.role || sub.preview || sub.key, "子 Agent");
+  const isAntigravityWorker = subHarness === "antigravity" || (parentHarness === "antigravity" && !subHarness);
+  const rosterName = isAntigravityWorker ? sanitizeSwarmRosterName(sub.title) : null;
+  if (rosterName) {
+    return {
+      kind: "swarm_worker",
+      rosterName,
+      subLabel: label,
+      pillLabel: `发给工蜂 @${rosterName}（经主协调者转发）`,
+      placeholder: `给 @${rosterName} 下达指令（经主协调者转达消息板）…`,
+      canOpenStandalone: Boolean(sub.key),
+    };
+  }
+  return {
+    kind: "coordinator_context",
+    rosterName: null,
+    subLabel: label,
+    pillLabel: `发给主对话（上下文：${label}）`,
+    placeholder: `围绕「${label}」给主对话发送指令…`,
+    canOpenStandalone: Boolean(sub.key),
+  };
+}
+
+/** Builds a safe, injection-proof coordinator relay payload for `subagent.send`. */
+export function buildSubagentRelayMessage(opts: {
+  text: string;
+  rosterName?: string | null;
+  subLabel?: string | null;
+}): { payload: string; targetLabel: string; sanitizedRoster: string | null } {
+  const cleanText = opts.text.trim();
+  const roster = sanitizeSwarmRosterName(opts.rosterName);
+  if (roster) {
+    return {
+      payload: `请立刻通过 swarm 消息板向 @${roster} 转达我的指令：\n${cleanText}`,
+      targetLabel: `@${roster}`,
+      sanitizedRoster: roster,
+    };
+  }
+  const safeLabel = sanitizeSubagentLabel(opts.subLabel, "子 Agent");
+  return {
+    payload: `关于子 Agent「${safeLabel}」：\n${cleanText}`,
+    targetLabel: safeLabel,
+    sanitizedRoster: null,
+  };
 }
 
 export interface TerminalSendResult {
@@ -1532,9 +1723,9 @@ export interface RpcMethods {
     params: { sessionId?: string; all?: boolean; reason?: string; actor?: "user" };
     result: { ok: boolean; stoppedSessions: string[]; ownership: ComputerUseOwnership };
   };
-  /** List crash-interrupted tracked agents & recent stopped Uniflo root sessions for 1-click recovery. */
+  /** List crash-interrupted tracked agents, live sessions, & stopped Uniflo root sessions for fast `/resume` & recovery. */
   "restore.list": {
-    params: { includeUnifloRecent?: boolean; limit?: number };
+    params: RestoreListParams;
     result: {
       autoResume: boolean;
       unifloReady: boolean;
@@ -1545,16 +1736,41 @@ export interface RpcMethods {
   /** One-click resume a lost tracked agent (in-place shell or new kept terminal) or a stopped Uniflo session. */
   "restore.resume": {
     params: { id?: string; address?: string; sessionKey?: string; space?: string; all?: boolean };
-    result: {
-      resumed: Array<{ id: string; agent: string; terminal: string; space: string; harness: string; title?: string; inPlace: boolean }>;
-      skipped: number;
-      errors: string[];
-    };
+    result: RestoreResumeResult;
   };
   /** Dismiss a tracked lost session from the recovery banner without launching it. */
   "restore.dismiss": {
     params: { id?: string; address?: string; sessionKey?: string; all?: boolean };
     result: { ok: true; dismissed: number };
+  };
+  /** Route a message to a viewed subagent / swarm worker (direct Uniflo watchdog delivery or coordinator relay). */
+  "subagent.send": {
+    params: { agent: string; sub: string; text: string; rosterName?: string; subLabel?: string };
+    result: {
+      ok: true;
+      delivery: "direct" | "coordinator_relay";
+      targetLabel: string;
+      queued?: boolean;
+      queueId?: string;
+    };
+  };
+  /** Rewind or cleanly reset-and-replay an idle agent conversation checkpoint per harness capability. */
+  "session.rewind": {
+    params: {
+      agent: string;
+      mode: "native_tui" | "context_reset_replay";
+      messageText?: string;
+      targetEventId?: string;
+    };
+    result: {
+      ok: true;
+      mode: "native_tui" | "context_reset_replay";
+      capability: RewindCapability;
+      command?: string;
+      restoredText?: string;
+      boundaryTs?: number;
+      panelState?: "none" | "interactive_open";
+    };
   };
 }
 

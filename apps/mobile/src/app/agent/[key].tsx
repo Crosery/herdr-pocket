@@ -1,19 +1,19 @@
-import { useEffect, useMemo, useState } from "react";
-import { Pressable, View } from "react-native";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Pressable, TextInput as RNTextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { router, Stack, useLocalSearchParams, type ErrorBoundaryProps } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useHeaderHeight } from "expo-router/react-navigation";
 import { useQuery } from "@tanstack/react-query";
-import type { Agent, PortalItem } from "@herdr-pocket/protocol";
+import { resolveSubagentRouteTarget, type Agent, type PortalItem } from "@herdr-pocket/protocol";
 import { ChatView } from "../../components/chat";
 import { Composer, InfoView, TerminalView } from "../../components/detail";
 import { MobileFileBrowser, MobileFileViewerModal } from "../../components/MobileFileViewer";
 import { MobilePortalBanner, MobilePortalModal, useAgentPortals } from "../../components/MobilePortalModal";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
 import { Breadcrumb, SubagentList } from "../../components/subagents";
-import { EmptyState, HarnessAvatar, PageBackground, StatusPill } from "../../components/ui";
+import { EmptyState, HarnessAvatar, PageBackground, PocketToast, SendPill, StatusPill } from "../../components/ui";
 import { PocketButton, PocketSegmented, PocketSpinner } from "../../components/pocket";
 import { useLive } from "../../lib/store";
 import { call, pingNow } from "../../lib/relay";
@@ -301,14 +301,20 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   );
 }
 
-/** Read-only view of a subagent session: breadcrumb, its conversation and its own children. No composer. */
+/** Interactive subagent / Swarm worker view: breadcrumb, conversation, children, and routed composer bar. */
 function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Crumb[] }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
+  const headerHeight = useHeaderHeight();
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
   const [tab, setTab] = useState<"chat" | "subs">("chat");
   const [fileTarget, setFileTarget] = useState<ParsedFileTarget | null>(null);
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const [openingStandalone, setOpeningStandalone] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [optimisticMsg, setOptimisticMsg] = useState<{ text: string; targetLabel: string; delivery: "direct" | "coordinator_relay"; queued?: boolean } | null>(null);
   const parentSub = trail.length > 1 ? trail[trail.length - 2]?.k : undefined;
   // Fresh status/details of this subagent come from its parent's children list.
   const siblings = useQuery({
@@ -318,59 +324,258 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
     retry: false,
   });
   const me = siblings.data?.sessions.find((s) => s.key === sub);
-  const title = trail[trail.length - 1]?.t ?? "子 agent";
+  const title = trail[trail.length - 1]?.t ?? me?.title ?? "子 agent";
   const kids = me?.children ?? 0;
   const c = statusColors(me?.status === "working" ? "working" : "idle", p);
   const meta = [me?.model, money(me?.costUsd), me ? relTime(me.statusSince ?? me.updatedAt) : null].filter(Boolean).join(" · ");
+  const target = useMemo(
+    () =>
+      resolveSubagentRouteTarget(agent, {
+        key: sub,
+        harness: me?.harness ?? agent.harness,
+        title: me?.title ?? title,
+        role: me?.role,
+        preview: me?.preview,
+      }),
+    [agent, me?.harness, me?.preview, me?.role, me?.title, sub, title],
+  );
+
+  const handleSubSend = useCallback(async () => {
+    const clean = draft.trim();
+    if (!clean || sending) return;
+    setSending(true);
+    try {
+      const res = await call(agent.deviceId, "subagent.send", {
+        agent: agent.key,
+        sub,
+        text: clean,
+        ...(target.rosterName ? { rosterName: target.rosterName } : {}),
+        subLabel: target.subLabel,
+      });
+      setDraft("");
+      setOptimisticMsg({ text: clean, targetLabel: res.targetLabel, delivery: res.delivery, queued: res.queued });
+      setToast(
+        res.delivery === "direct"
+          ? `已直达 ${res.targetLabel}`
+          : res.queued
+            ? `已加入主协调者队列 → ${res.targetLabel}`
+            : `已转交主协调者 → ${res.targetLabel}`,
+      );
+    } catch (err) {
+      setToast((err as Error)?.message || "发送给子 Agent 失败");
+    } finally {
+      setSending(false);
+    }
+  }, [agent.deviceId, agent.key, draft, sending, sub, target.rosterName, target.subLabel]);
+
+  const handleOpenStandalone = useCallback(async () => {
+    if (openingStandalone) return;
+    setOpeningStandalone(true);
+    try {
+      const res = await call(agent.deviceId, "restore.resume", { sessionKey: sub });
+      if (res.resumed[0]?.agent) {
+        router.push({
+          pathname: "/agent/[key]",
+          params: { key: encodeURIComponent(res.resumed[0].agent), fresh: String(Date.now()) },
+        });
+      } else if (res.existingAgent) {
+        router.push({ pathname: "/agent/[key]", params: { key: encodeURIComponent(res.existingAgent) } });
+      } else {
+        setToast(res.errors[0] || "当前程序暂不支持独立接管该子会话");
+      }
+    } catch (err) {
+      setToast((err as Error)?.message || "独立打开子会话失败");
+    } finally {
+      setOpeningStandalone(false);
+    }
+  }, [agent.deviceId, openingStandalone, sub]);
 
   return (
     <PageBackground>
       <Stack.Screen options={{ title: "子 agent" }} />
-      <View style={{ paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.sm, gap: space.md }}>
-        <Breadcrumb agent={agent} trail={trail} />
-        <View style={{ flexDirection: "row", gap: space.md, alignItems: "center" }}>
-          <HarnessAvatar harness={me?.harness ?? agent.harness} isShell={false} size={42} />
-          <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-            <Text numberOfLines={2} style={{ fontFamily: fonts.cute, fontSize: 19, lineHeight: 26, color: p.ink }}>
-              {title}
-            </Text>
-            {meta ? (
-              <Text numberOfLines={1} style={{ color: p.muted, fontSize: 12.5 }}>
-                {meta}
+      <PocketKeyboardAvoidingView style={{ flex: 1 }} keyboardVerticalOffset={headerHeight}>
+        <View style={{ paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.sm, gap: space.md }}>
+          <Breadcrumb agent={agent} trail={trail} />
+          <View style={{ flexDirection: "row", gap: space.md, alignItems: "center" }}>
+            <HarnessAvatar harness={me?.harness ?? agent.harness} isShell={false} size={42} />
+            <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+              <Text numberOfLines={2} style={{ fontFamily: fonts.cute, fontSize: 19, lineHeight: 26, color: p.ink }}>
+                {title}
               </Text>
+              {meta ? (
+                <Text numberOfLines={1} style={{ color: p.muted, fontSize: 12.5 }}>
+                  {meta}
+                </Text>
+              ) : null}
+            </View>
+            {me ? (
+              <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 5, backgroundColor: c.bg, borderRadius: radius.pill, paddingHorizontal: 10, paddingVertical: 4 }}>
+                <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: c.fg }} />
+                <Text style={{ color: c.fg, fontFamily: fonts.bodyBold, fontSize: 13 }}>{SUB_STATUS[me.status]}</Text>
+              </View>
             ) : null}
           </View>
-          {me ? (
-            <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 5, backgroundColor: c.bg, borderRadius: radius.pill, paddingHorizontal: 10, paddingVertical: 4 }}>
-              <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: c.fg }} />
-              <Text style={{ color: c.fg, fontFamily: fonts.bodyBold, fontSize: 13 }}>{SUB_STATUS[me.status]}</Text>
-            </View>
+          {kids > 0 ? (
+            <PocketSegmented
+              value={tab}
+              onChange={setTab}
+              segments={[
+                { value: "chat", label: "对话", icon: "chat-processing-outline" },
+                { value: "subs", label: `子 agent ${kids}`, icon: "robot-outline" },
+              ]}
+            />
           ) : null}
         </View>
-        {kids > 0 ? (
-          <PocketSegmented
-            value={tab}
-            onChange={setTab}
-            segments={[
-              { value: "chat", label: "对话", icon: "chat-processing-outline" },
-              { value: "subs", label: `子 agent ${kids}`, icon: "robot-outline" },
-            ]}
-          />
+        <View style={{ flex: 1, minHeight: 0 }}>
+          {tab === "chat" ? <ChatView agent={agent} sub={sub} childCount={kids} trail={trail} active bottomInset={0} onOpenFile={setFileTarget} /> : null}
+          {tab === "subs" ? <SubagentList agent={agent} sub={sub} trail={trail} active bottomInset={insets.bottom} /> : null}
+        </View>
+        {optimisticMsg ? (
+          <View
+            style={{
+              marginLeft: padLeft,
+              marginRight: padRight,
+              marginBottom: space.xs,
+              paddingHorizontal: space.md,
+              paddingVertical: space.xs,
+              borderRadius: radius.card,
+              backgroundColor: p.accentContainer,
+              borderWidth: 1,
+              borderColor: p.primary,
+              gap: 2,
+            }}
+          >
+            <Text style={{ fontSize: 11, fontFamily: fonts.bodyBold, color: p.accentText }}>
+              {optimisticMsg.delivery === "direct"
+                ? `已直达 ${optimisticMsg.targetLabel}`
+                : optimisticMsg.queued
+                  ? `已排队等待主协调者转达 → ${optimisticMsg.targetLabel}`
+                  : `已转交主协调者 → ${optimisticMsg.targetLabel}`}
+            </Text>
+            <Text numberOfLines={2} style={{ fontSize: 12.5, color: p.ink }}>
+              {optimisticMsg.text}
+            </Text>
+          </View>
         ) : null}
-      </View>
-      <View style={{ flex: 1 }}>
-        {tab === "chat" ? <ChatView agent={agent} sub={sub} childCount={kids} trail={trail} active bottomInset={0} onOpenFile={setFileTarget} /> : null}
-        {tab === "subs" ? <SubagentList agent={agent} sub={sub} trail={trail} active bottomInset={insets.bottom} /> : null}
-      </View>
-      <View style={{ alignItems: "center", paddingTop: space.sm, paddingBottom: insets.bottom + space.sm }}>
-        <Text style={{ color: p.faint, fontSize: 12.5 }}>子 agent 只能查看，不能直接发消息</Text>
-      </View>
+        <View
+          style={{
+            paddingLeft: padLeft,
+            paddingRight: padRight,
+            paddingTop: space.xs,
+            paddingBottom: insets.bottom + space.sm,
+            borderTopWidth: 1,
+            borderTopColor: p.divider,
+            backgroundColor: p.surface,
+            gap: space.xs,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <View
+              style={{
+                flex: 1,
+                minWidth: 0,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                paddingHorizontal: 9,
+                paddingVertical: 4,
+                borderRadius: radius.pill,
+                backgroundColor: target.kind === "swarm_worker" ? p.accentContainer : p.surface2,
+                borderWidth: 1,
+                borderColor: target.kind === "swarm_worker" ? p.primary : p.divider,
+              }}
+            >
+              <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: c.fg }} />
+              <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 11.5, fontFamily: fonts.bodySemi, color: target.kind === "swarm_worker" ? p.accentText : p.ink }}>
+                {target.pillLabel}
+              </Text>
+            </View>
+            {target.canOpenStandalone ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="独立会话打开"
+                disabled={openingStandalone}
+                onPress={() => void handleOpenStandalone()}
+                style={({ pressed }) => ({
+                  flexShrink: 0,
+                  paddingHorizontal: 9,
+                  paddingVertical: 5,
+                  borderRadius: radius.pill,
+                  backgroundColor: pressed ? p.surface3 : p.surface2,
+                  borderWidth: 1,
+                  borderColor: p.divider,
+                })}
+              >
+                <Text style={{ fontSize: 11.5, fontFamily: fonts.bodySemi, color: p.muted }}>
+                  {openingStandalone ? "打开中…" : "独立打开"}
+                </Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="切回主对话"
+              onPress={() => router.replace({ pathname: "/agent/[key]", params: { key: encodeURIComponent(agent.key) } })}
+              style={({ pressed }) => ({
+                flexShrink: 0,
+                paddingHorizontal: 9,
+                paddingVertical: 5,
+                borderRadius: radius.pill,
+                backgroundColor: pressed ? p.surface3 : p.surface2,
+                borderWidth: 1,
+                borderColor: p.divider,
+              })}
+            >
+              <Text style={{ fontSize: 11.5, fontFamily: fonts.bodySemi, color: p.muted }}>主对话</Text>
+            </Pressable>
+          </View>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "flex-end",
+              gap: space.xs,
+              paddingLeft: space.md,
+              paddingRight: 6,
+              paddingVertical: 5,
+              borderRadius: radius.card,
+              backgroundColor: p.surface2,
+              borderWidth: 1,
+              borderColor: p.divider,
+            }}
+          >
+            <RNTextInput
+              value={draft}
+              onChangeText={setDraft}
+              multiline
+              editable={!sending}
+              placeholder={target.placeholder}
+              placeholderTextColor={p.faint}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                maxHeight: 96,
+                color: p.ink,
+                fontFamily: fonts.body,
+                fontSize: 14,
+                paddingVertical: 6,
+              }}
+            />
+            <SendPill
+              width={40}
+              height={34}
+              disabled={sending || !draft.trim()}
+              onPress={() => void handleSubSend()}
+              a11y="发送指令给子 Agent"
+            />
+          </View>
+        </View>
+      </PocketKeyboardAvoidingView>
       <MobileFileViewerModal
         visible={fileTarget !== null}
         agent={agent}
         target={fileTarget}
         onDismiss={() => setFileTarget(null)}
       />
+      <PocketToast visible={!!toast} message={toast} tone="info" bottom={110} onDismiss={() => setToast(null)} />
     </PageBackground>
   );
 }

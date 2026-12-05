@@ -44,8 +44,16 @@ export interface HcTerminal {
 const VIEWER_SUBSCREEN_TAIL_PATTERNS: readonly RegExp[] = [
   /\btab\s+switch\s+pane\b.*\besc\s+back\b/i,
   /\besc\b[^\n]{0,16}?\b(?:to\s+)?(?:go\s+back|back|close|exit|return)\b/i,
+  /\besc\b[^\n]{0,24}?\b(?:back\s+to\s+|to\s+)?(?:board|swarm|roster|chat|overview)\b/i,
+  /\b(?:↑\/↓|j\/k|pgup\/pgdn)\b[^\n]{0,40}\besc\b/i,
   /(?:按\s*|(?<![a-z0-9]))esc\s*(?:键)?\s*(?:返回|关闭|退出)/i,
 ];
+
+const SWARM_NESTED_HEADER_RE =
+  /^(?:Swarm\s+(?:board|roster|members|workers|panel|viewer)\b|Swarm\s*[›»>\/·—:-]\s*\S+|(?:Swarm\s+)?Worker\s*[:·›-]\s*[a-z0-9][a-z0-9_-]{0,23}\b|@[a-z0-9][a-z0-9_-]{0,23}\s*[·•|]\s*(?:working|waiting|idle|stopped|killed)\b)/i;
+
+const SWARM_NESTED_TAIL_RE =
+  /\besc\b[^\n]{0,24}?\b(?:back\s+to\s+|to\s+)?(?:board|swarm|roster)\b|\b(?:tab\s+switch|enter\s+(?:inspect|open|hide|view)|f\s+follow)\b[^\n]{0,60}\besc\b/i;
 
 const MODAL_PICKER_TAIL_PATTERNS: readonly RegExp[] = [
   /\besc\b[^\n]{0,16}?\b(?:to\s+)?(?:cancel|dismiss)\b/i,
@@ -77,15 +85,67 @@ export function isInteractiveApprovalOrQuestion(screen: string): boolean {
 }
 
 /**
+ * True when the screen unambiguously displays Antigravity's main framed chat composer (`>` between
+ * horizontal borders with a `ctx ·` / `alt+s board` footer), which must never be treated as a
+ * dismissable Swarm overlay.
+ */
+function hasFramedAgyComposer(screen: string): boolean {
+  const nonEmpty = screen
+    .replace(/\r\n?/g, "\n")
+    .replace(ANSI_ESCAPE_RE, "")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (nonEmpty.length < 3) return false;
+  const tail16 = nonEmpty.slice(-16);
+  const footer = tail16.slice(-4);
+  const hasAgyFooter = footer.some(
+    (l) =>
+      AGY_NON_WORKING_FOOTER_RE.test(l) ||
+      AGY_WORKING_FOOTER_RE.test(l) ||
+      AGY_ARTIFACT_HINT_RE.test(l) ||
+      /\balt\+s\s+board\b/i.test(l),
+  );
+  if (!hasAgyFooter) return false;
+  for (let i = tail16.length - 1; i >= 1; i -= 1) {
+    if (
+      AGY_COMPOSER_PROMPT_LINE_RE.test(tail16[i]!) &&
+      AGY_BORDER_LINE_RE.test(tail16[i - 1]!) &&
+      i + 1 < tail16.length &&
+      AGY_BORDER_LINE_RE.test(tail16[i + 1]!)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * True when Antigravity's `/swarm` board OR a drilled-in nested worker detail panel is open.
+ * Strictly obeys Hard Veto for interactive approval/question prompts and active framed composers.
+ */
+export function isSwarmSubscreen(screen: string): boolean {
+  if (!screen) return false;
+  const plain = screen.replace(/\r\n?/g, "\n").replace(ANSI_ESCAPE_RE, "");
+  if (isInteractiveApprovalOrQuestion(plain)) return false;
+  if (hasFramedAgyComposer(plain)) return false;
+  if (/^Swarm board\b/im.test(plain)) return true;
+  const lines = plain.split("\n").map((l) => l.trim()).filter(Boolean);
+  if (lines.length === 0) return false;
+  if (lines.slice(0, 6).some((l) => SWARM_NESTED_HEADER_RE.test(l))) return true;
+  return lines.slice(-6).some((l) => !WORKING_INLINE_HINT_RE.test(l) && SWARM_NESTED_TAIL_RE.test(l));
+}
+
+/**
  * True when a full-screen interactive viewer/overlay (e.g. `/swarm board`,
- * `/status`, `/usage` viewers) is open and captures input even while the agent
- * is `"working"`. Explicitly never matches `"esc to interrupt"` or `"esc to cancel"`.
+ * nested Swarm worker detail panels, `/status`, `/usage` viewers) is open and captures input even
+ * while the agent is `"working"`. Explicitly never matches `"esc to interrupt"` or `"esc to cancel"`.
  */
 export function isViewerSubscreen(screen: string): boolean {
   if (isInteractiveApprovalOrQuestion(screen)) return false;
-  if (/^Swarm board\b/m.test(screen)) return true;
+  if (hasFramedAgyComposer(screen)) return false;
+  if (isSwarmSubscreen(screen)) return true;
   const lines = screen.split("\n").map((l) => l.trim()).filter(Boolean);
-  if (lines.slice(0, 4).some((l) => /^Swarm board\b/.test(l))) return true;
   if (lines.slice(0, 8).some((l) => TABBED_VIEWER_HEADER_RE.test(l)) && !/shift\+tab\s+to\s+cycle/i.test(lines.slice(-4).join("\n"))) {
     return true;
   }
@@ -232,7 +292,7 @@ export function detectScreenInteraction(
   if (nonEmpty.length === 0) return null;
 
   // Never misclassify non-input viewer/transcript subscreens as interactive Ask prompts.
-  if (/^Swarm board\b/m.test(plain) || TRANSCRIPT_CTRL_O_RE.test(plain)) return null;
+  if (isSwarmSubscreen(plain) || TRANSCRIPT_CTRL_O_RE.test(plain)) return null;
   if (
     nonEmpty.slice(0, 8).some((l) => TABBED_VIEWER_HEADER_RE.test(l)) &&
     !/shift\+tab\s+to\s+cycle/i.test(nonEmpty.slice(-4).join("\n"))
@@ -650,7 +710,8 @@ export function detectDismissableSubscreen(opts: {
 }): SubscreenDetection | null {
   if (opts.status === "blocked" || opts.statusKind) return null;
   if (isInteractiveApprovalOrQuestion(opts.screen)) return null;
-  if (!opts.altScreen && !/^Swarm board\b/m.test(opts.screen) && hasActiveInputPrompt(opts.screen)) {
+  const swarmOverlay = isSwarmSubscreen(opts.screen);
+  if (!opts.altScreen && !swarmOverlay && hasActiveInputPrompt(opts.screen)) {
     return null;
   }
 
@@ -1519,9 +1580,10 @@ export class HcAdapter extends EventEmitter {
   }
 
   /**
-   * Detects and dismisses up to 3 layers of non-input subscreens (`/status`, `/usage`,
-   * `Swarm board`, transcript viewers, `less`/`man`) via fast raw input before falling back
-   * to `hc keys`. Never sends anything into `"blocked"` / approval prompts or working turns.
+   * Detects and dismisses up to 4 layers of non-input subscreens (`/status`, `/usage`,
+   * `Swarm board`, drilled-in Swarm worker detail panels, transcript viewers, `less`/`man`) via
+   * fast raw input before falling back to `hc keys`. Never sends anything into `"blocked"` /
+   * approval prompts or working turns, and stops early when the screen stays unchanged.
    */
   async dismissSubscreens(address: string): Promise<"viewer" | "pager" | "none" | "blocked"> {
     const t = this.terminals.get(address);
@@ -1529,7 +1591,8 @@ export class HcAdapter extends EventEmitter {
     if (isShell) return "none";
 
     let firstClosed: "viewer" | "pager" | null = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    let unchangedAttempts = 0;
+    for (let attempt = 0; attempt < 4; attempt++) {
       // Snapshot strictly the visible viewport (history = 0) so old scrollback never triggers dismissal.
       const snap = await this.screens.snapshot(address, 0).catch((): ScreenSnapshot | null => null);
       if (!snap) return firstClosed ?? "none";
@@ -1543,26 +1606,37 @@ export class HcAdapter extends EventEmitter {
       });
       if (!det) return firstClosed ?? "none";
       if (!firstClosed) firstClosed = det.kind;
+      const settleMs = isSwarmSubscreen(snap.text) ? 140 : 90;
 
       let sentRaw = false;
       if (t) {
         try {
           await this.screens.input(address, det.dismissKey, t.cols, t.rows, false);
           sentRaw = true;
-          await new Promise((r) => setTimeout(r, 90));
+          await new Promise((r) => setTimeout(r, settleMs));
         } catch {
           sentRaw = false;
         }
       }
       const afterRaw = sentRaw ? await this.screens.snapshot(address, 0).catch((): ScreenSnapshot | null => null) : null;
-      if (!afterRaw || afterRaw.text === snap.text) {
-        await run(this.hcBin, ["keys", address, det.dismissAlias]).catch(() => {});
-        await new Promise((r) => setTimeout(r, 120));
-        const afterKeys = await this.screens.snapshot(address, 0).catch((): ScreenSnapshot | null => null);
-        // Stop retrying if an ambiguous transcript/modal screen didn't respond (prevents Esc-Esc rewind/Vim transitions).
-        if ((!afterKeys || afterKeys.text === snap.text) && (det.reason === "transcript" || det.reason === "modal_picker")) {
-          break;
-        }
+      if (afterRaw && afterRaw.text !== snap.text) {
+        unchangedAttempts = 0;
+        continue;
+      }
+      await run(this.hcBin, ["keys", address, det.dismissAlias]).catch(() => {});
+      await new Promise((r) => setTimeout(r, Math.max(120, settleMs)));
+      const afterKeys = await this.screens.snapshot(address, 0).catch((): ScreenSnapshot | null => null);
+      if (afterKeys && afterKeys.text !== snap.text) {
+        unchangedAttempts = 0;
+        continue;
+      }
+      // Stop retrying if an ambiguous transcript/modal screen didn't respond (prevents Esc-Esc rewind/Vim transitions).
+      if (det.reason === "transcript" || det.reason === "modal_picker") {
+        break;
+      }
+      unchangedAttempts += 1;
+      if (unchangedAttempts >= 3) {
+        break;
       }
     }
 

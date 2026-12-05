@@ -1,5 +1,5 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { uptime } from "node:os";
+import { homedir, uptime } from "node:os";
 import { dirname, join } from "node:path";
 import {
   SHELL_HARNESSES,
@@ -8,6 +8,8 @@ import {
   type Agent,
   type AgentStatus,
   type RestorableSession,
+  type RestoreListParams,
+  type RestoreResumeResult,
   type SessionInfo,
 } from "@herdr-pocket/protocol";
 import { CONFIG_DIR } from "./config.ts";
@@ -43,30 +45,85 @@ const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$/;
 const SAFE_FLAG_VALUE_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@[\]-]{0,119}$/;
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 
-const RESUMABLE_HARNESSES = new Set([
+export const RESUMABLE_HARNESSES = new Set([
   "claude",
   "claude-code",
   "omp",
+  "oh-my-pi",
+  "pi",
   "codex",
   "antigravity",
   "agy",
   "opencode",
+  "kilo",
+  "kilocode",
   "gemini",
-  "pi",
+  "minimax",
+  "mcode",
+  "mimocode",
+  "mimo",
+  "mimo-code",
+  "qoder",
+  "qodercli",
+  "qwen",
+  "qwen-code",
+  "workbuddy",
+  "codebuddy",
+  "hermes",
+  "factory",
+  "droid",
+  "cursor",
+  "cursor-agent",
+  "grok",
+  "kimi",
+  "kimi-code",
+  "prime",
+  "dsh",
+  "dsh-tui",
+  "deepseek-harness",
+  "kiro",
+  "kiro-cli",
 ]);
 
 /** Known AI agent harnesses tracked for crash/reboot recovery (excludes plain CLI tools like vim/ssh/npm). */
-const TRACKABLE_HARNESSES = new Set([
+export const TRACKABLE_HARNESSES = new Set([
   ...RESUMABLE_HARNESSES,
-  "cursor",
-  "cursor-agent",
   "aider",
   "amp",
-  "droid",
-  "kimi",
-  "qwen",
   "goose",
+  "crush",
+  "zcode",
+  "commandcode",
+  "reasonix",
+  "crosery",
+  "roo",
+  "copilot",
+  "devin",
+  "craft",
+  "openclaw",
+  "cline",
+  "iflow",
 ]);
+
+const HARNESS_LAUNCHER_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  claude: ["claude", "claude-code"],
+  antigravity: ["antigravity", "agy"],
+  cursor: ["cursor-agent", "cursor"],
+  factory: ["droid", "factory"],
+  qoder: ["qoder", "qodercli"],
+  dsh: ["dsh", "dsh-tui"],
+  minimax: ["minimax", "mcode"],
+  mimocode: ["mimocode", "mimo"],
+  kiro: ["kiro", "kiro-cli"],
+};
+
+export function isResumableHarness(harness: string): boolean {
+  const low = harness.trim().toLowerCase();
+  if (!low) return false;
+  if (RESUMABLE_HARNESSES.has(low)) return true;
+  const canonical = canonicalUnifloHarnessId(low);
+  return Boolean(canonical && RESUMABLE_HARNESSES.has(canonical));
+}
 
 export interface PersistedAgentEntry {
   address: string;
@@ -149,6 +206,8 @@ export interface SessionRestorerDeps {
   unifloReady?: () => boolean;
   /** Lists recent Uniflo sessions for 1-click recovery of stopped conversations. */
   listRecentUnifloSessions?: (limit: number) => Promise<SessionInfo[]>;
+  /** Optional filtered Uniflo session query (used by `/resume` search beyond 48h). */
+  queryUnifloSessions?: (q: string | undefined, limit: number) => Promise<SessionInfo[]>;
   /** Asks Uniflo for the canonical resume argv for `sessionKey`. */
   unifloResume: (sessionKey: string) => Promise<{ supported: boolean; argv?: unknown; cwd?: string } | null>;
   /** Installed launcher IDs (from `LAUNCHERS`). */
@@ -210,7 +269,10 @@ export function isActualBareShell(t: HcTerminal | undefined, agent?: Agent): boo
 /** Returns true only for known AI agent harnesses or Uniflo-tracked sessions (excludes vim/ssh/npm/etc.). */
 export function isTrackableAgent(agent: Agent): boolean {
   if (agent.sessionKey) return true;
-  return TRACKABLE_HARNESSES.has(agent.harness.toLowerCase());
+  const low = agent.harness.toLowerCase();
+  if (TRACKABLE_HARNESSES.has(low)) return true;
+  const canonical = canonicalUnifloHarnessId(low);
+  return Boolean(canonical && TRACKABLE_HARNESSES.has(canonical));
 }
 
 /** Extracts safe, strictly allowlisted runtime flags from a running agent's foreground argv. */
@@ -343,7 +405,26 @@ export function buildFallbackResumeArgv(
   if (h === "prime") {
     return ["prime", "--resume", sid];
   }
+  if (h === "dsh") {
+    return ["dsh", "tui", "--resume", sid];
+  }
+  if (h === "kiro") {
+    return ["kiro-cli", "--resume-id", sid];
+  }
   return null;
+}
+
+/**
+ * Prepends Codex's `-c tui.resume_cwd=current` config override on resume so Codex never stalls on an
+ * interactive folder-mismatch confirmation prompt when resuming in a moved/current directory (Orca pattern).
+ */
+export function withCodexResumeCwdFlag(argv: string[]): string[] {
+  if (argv.length < 2) return argv;
+  const prog = programName(base(argv[0]!)).toLowerCase();
+  if (prog !== "codex") return argv;
+  if (!argv.slice(1).includes("resume")) return argv;
+  if (argv.some((a) => a.includes("tui.resume_cwd="))) return argv;
+  return [argv[0]!, "-c", "tui.resume_cwd=current", ...argv.slice(1)];
 }
 
 /** Merges preserved safe flags (e.g. Claude `--permission-mode`) into a Uniflo-provided resume argv without duplicates. */
@@ -494,6 +575,36 @@ function stringArraysEqual(a?: readonly string[], b?: readonly string[]): boolea
     if (a[i] !== b[i]) return false;
   }
   return true;
+}
+
+function normalizePathForMatch(raw?: string): string {
+  if (!raw) return "";
+  let p = raw.trim().replace(/\\/g, "/");
+  if (!p) return "";
+  if (p === "~" || p.startsWith("~/")) {
+    const h = homedir().replace(/\\/g, "/").replace(/\/+$/, "");
+    p = p === "~" ? h : `${h}${p.slice(1)}`;
+  }
+  if (p.length > 1) p = p.replace(/\/+$/, "");
+  return IS_WINDOWS ? p.toLowerCase() : p;
+}
+
+function matchesCwdFilter(itemCwd: string | undefined, filterNorm: string): boolean {
+  if (!filterNorm) return true;
+  const norm = normalizePathForMatch(itemCwd);
+  if (!norm) return false;
+  return norm === filterNorm || norm.startsWith(`${filterNorm}/`);
+}
+
+function buildUnifloSearchQuery(query?: string, harnessCanonical?: string): string | undefined {
+  const parts: string[] = [];
+  if (harnessCanonical) parts.push(`h:${harnessCanonical}`);
+  if (query) {
+    // Prevent viewer queries from smuggling `parent:` subagent queries.
+    const safe = query.replace(/(^|\s)parent:\S*/gi, " ").replace(/\s+/g, " ").trim().slice(0, 200);
+    if (safe) parts.push(safe);
+  }
+  return parts.length ? parts.join(" ") : undefined;
 }
 
 /** Returns true iff `deadT` is a finished terminal killed by a host/daemon restart rather than user exit. */
@@ -1200,35 +1311,40 @@ export class AgentSessionRestorer {
     entry: Pick<PersistedAgentEntry, "harness" | "sessionKey" | "sessionId" | "safeFlags" | "cachedResumeArgv" | "cwd">,
     installed: string[],
   ): Promise<{ argv: string[]; cwd?: string } | null> {
-    let rawArgv: unknown;
+    let unifloArgv: unknown;
     let resolvedCwd: string | undefined;
     if (entry.sessionKey) {
       try {
         const r = await this.deps.unifloResume(entry.sessionKey);
+        if (r && typeof r.cwd === "string" && r.cwd.trim()) resolvedCwd = r.cwd.trim();
         if (r?.supported && Array.isArray(r.argv) && r.argv.length > 0) {
-          rawArgv = r.argv;
-          if (typeof r.cwd === "string" && r.cwd.trim()) resolvedCwd = r.cwd.trim();
+          unifloArgv = r.argv;
         }
       } catch {
         // Fall through to cached / fallback builder.
       }
     }
-    if (!rawArgv && entry.cachedResumeArgv?.length) {
-      rawArgv = entry.cachedResumeArgv;
-    }
-    if (!rawArgv) {
-      const fb = buildFallbackResumeArgv(entry);
-      if (fb) rawArgv = fb;
-    }
-    if (!rawArgv) return null;
 
-    let validated: string[];
-    try {
-      validated = resumeArgv(rawArgv, installed);
-    } catch {
-      return null;
+    // Try Uniflo's argv first; if Uniflo returned `supported: false` (e.g. gemini/mimocode/dsh) or
+    // an unaccepted binary, fall back to cached argv and then our deterministic 21+ harness builder.
+    const candidates: unknown[] = [];
+    if (unifloArgv) candidates.push(unifloArgv);
+    if (entry.cachedResumeArgv?.length) candidates.push(entry.cachedResumeArgv);
+    const fb = buildFallbackResumeArgv(entry);
+    if (fb) candidates.push(fb);
+
+    let validated: string[] | null = null;
+    for (const cand of candidates) {
+      try {
+        validated = resumeArgv(cand, installed);
+        break;
+      } catch {
+        // Try next candidate.
+      }
     }
-    const merged = mergeSafeFlags(validated, entry.safeFlags);
+    if (!validated) return null;
+
+    const merged = withCodexResumeCwdFlag(mergeSafeFlags(validated, entry.safeFlags));
     const fullArgv = withProgramPath(merged);
 
     let safeCwd: string | undefined;
@@ -1245,17 +1361,43 @@ export class AgentSessionRestorer {
   }
 
   /**
-   * Lists crash-interrupted tracked terminals (highest priority) plus recent stopped Uniflo root
-   * sessions (last 48h) not currently active in any live terminal. Zero background polling.
+   * Lists crash-interrupted tracked terminals (highest priority), optional live sessions (`includeLive`),
+   * plus stopped Uniflo root sessions not currently active in any live terminal. Zero background polling.
    */
-  async listRestorable(opts?: { includeUnifloRecent?: boolean; limit?: number }): Promise<{
+  async listRestorable(opts?: RestoreListParams): Promise<{
     autoResume: boolean;
     unifloReady: boolean;
     trackedLostCount: number;
     items: RestorableSession[];
   }> {
     const includeUniflo = opts?.includeUnifloRecent !== false;
-    const maxItems = Math.min(Math.max(Number(opts?.limit ?? 24) || 24, 1), 60);
+    const includeLive = opts?.includeLive === true;
+    const maxItems = Math.min(Math.max(Number(opts?.limit ?? 24) || 24, 1), 100);
+    const rawQueryStr = typeof opts?.query === "string" ? opts.query.trim() : "";
+    const queryStr = rawQueryStr.replace(/(^|\s)parent:\S*/gi, " ").replace(/\s+/g, " ").trim().slice(0, 200);
+    const queryLower = queryStr.toLowerCase();
+    const cwdNorm = normalizePathForMatch(typeof opts?.cwd === "string" ? opts.cwd : undefined);
+    const harnessFilter =
+      typeof opts?.harness === "string" && opts.harness.trim()
+        ? (canonicalUnifloHarnessId(opts.harness.trim()) ?? opts.harness.trim().toLowerCase())
+        : "";
+    const maxAgeMs =
+      typeof opts?.maxAgeHours === "number" && Number.isFinite(opts.maxAgeHours) && opts.maxAgeHours > 0
+        ? opts.maxAgeHours * 60 * 60 * 1000
+        : queryStr
+          ? 30 * 24 * 60 * 60 * 1000
+          : UNIFLO_RECENT_WINDOW_MS;
+
+    const matchesHarness = (h: string): boolean => {
+      if (!harnessFilter) return true;
+      const canonical = canonicalUnifloHarnessId(h) ?? h.toLowerCase();
+      return canonical === harnessFilter;
+    };
+    const matchesQuery = (fields: Array<string | undefined>): boolean => {
+      if (!queryLower) return true;
+      return fields.some((f) => typeof f === "string" && f.toLowerCase().includes(queryLower));
+    };
+
     const installed = await this.deps.installedLaunchers().catch(() => [] as string[]);
     const installedSet = new Set(installed.map((x) => x.toLowerCase()));
     const liveTerms = this.deps.getTerminals();
@@ -1275,12 +1417,14 @@ export class AgentSessionRestorer {
 
     const canHarnessResume = (harness: string, hasCached: boolean, hasSid: boolean): boolean => {
       if (!hasCached && !hasSid) return false;
-      const h = harness.toLowerCase();
-      if (!RESUMABLE_HARNESSES.has(h) && !hasCached) return false;
-      if (installedSet.size === 0) return RESUMABLE_HARNESSES.has(h);
-      if (h === "claude-code") return installedSet.has("claude");
-      if (h === "agy") return installedSet.has("antigravity");
-      return installedSet.has(h);
+      const low = harness.toLowerCase();
+      const canonical = canonicalUnifloHarnessId(low) ?? low;
+      if (!isResumableHarness(canonical) && !hasCached) return false;
+      if (installedSet.size === 0) return isResumableHarness(canonical);
+      if (installedSet.has(canonical) || installedSet.has(low)) return true;
+      const aliases = HARNESS_LAUNCHER_ALIASES[canonical];
+      if (aliases && aliases.some((a) => installedSet.has(a))) return true;
+      return false;
     };
 
     const items: RestorableSession[] = [];
@@ -1290,7 +1434,8 @@ export class AgentSessionRestorer {
 
     for (const entry of Object.values(this.state.entries).sort((a, b) => b.lastSeenAt - a.lastSeenAt)) {
       if (entry.exitedToShellAt != null) continue;
-      if (!TRACKABLE_HARNESSES.has(entry.harness.toLowerCase()) && !entry.sessionKey) continue;
+      const entryCanonical = canonicalUnifloHarnessId(entry.harness) ?? entry.harness.toLowerCase();
+      if (!TRACKABLE_HARNESSES.has(entry.harness.toLowerCase()) && !TRACKABLE_HARNESSES.has(entryCanonical) && !entry.sessionKey) continue;
       const rootKey = this.canonicalSessionKey(entry.sessionKey);
       if (rootKey && activeSessionKeys.has(rootKey)) continue;
       const liveT = liveTerms.get(entry.address);
@@ -1305,26 +1450,32 @@ export class AgentSessionRestorer {
         const pidChanged =
           typeof entry.shellPid === "number" && typeof liveT.pid === "number" && liveT.pid !== entry.shellPid;
         if (!pidChanged && !rebooted) continue;
-        items.push({
-          id: `term:${entry.address}`,
-          source: "tracked_lost",
-          reason: "shell_reset",
-          harness: entry.harness,
-          ...(entry.title ? { title: entry.title } : {}),
-          ...(rootKey ? { sessionKey: rootKey } : {}),
-          address: entry.address,
-          ...(entry.where ? { where: entry.where } : {}),
-          ...(entry.spaceId ? { spaceId: entry.spaceId } : {}),
-          ...(entry.cwd ? { cwd: entry.cwd } : {}),
-          ...(entry.model ? { model: entry.model } : {}),
-          ...(entry.lastStatus ? { lastStatus: entry.lastStatus } : {}),
-          lastSeenAt: entry.lastSeenAt,
-          canResume: canHarnessResume(
-            entry.harness,
-            Boolean(entry.cachedResumeArgv?.length),
-            Boolean(entry.sessionId || sessionIdFromKey(rootKey)),
-          ),
-        });
+        if (
+          matchesHarness(entry.harness) &&
+          matchesCwdFilter(entry.cwd, cwdNorm) &&
+          matchesQuery([entry.title, entry.harness, entry.where, entry.cwd, entry.model, rootKey])
+        ) {
+          items.push({
+            id: `term:${entry.address}`,
+            source: "tracked_lost",
+            reason: "shell_reset",
+            harness: entry.harness,
+            ...(entry.title ? { title: entry.title } : {}),
+            ...(rootKey ? { sessionKey: rootKey } : {}),
+            address: entry.address,
+            ...(entry.where ? { where: entry.where } : {}),
+            ...(entry.spaceId ? { spaceId: entry.spaceId } : {}),
+            ...(entry.cwd ? { cwd: entry.cwd } : {}),
+            ...(entry.model ? { model: entry.model } : {}),
+            ...(entry.lastStatus ? { lastStatus: entry.lastStatus } : {}),
+            lastSeenAt: entry.lastSeenAt,
+            canResume: canHarnessResume(
+              entry.harness,
+              Boolean(entry.cachedResumeArgv?.length),
+              Boolean(entry.sessionId || sessionIdFromKey(rootKey)),
+            ),
+          });
+        }
         if (rootKey) seenSessionKeys.add(rootKey);
         continue;
       }
@@ -1358,26 +1509,32 @@ export class AgentSessionRestorer {
         continue;
       }
 
-      items.push({
-        id: `term:${entry.address}`,
-        source: "tracked_lost",
-        reason: "crash_lost",
-        harness: entry.harness,
-        ...(entry.title ? { title: entry.title } : {}),
-        ...(rootKey ? { sessionKey: rootKey } : {}),
-        address: entry.address,
-        ...(entry.where ? { where: entry.where } : {}),
-        ...(entry.spaceId ? { spaceId: entry.spaceId } : {}),
-        ...(entry.cwd ? { cwd: entry.cwd } : {}),
-        ...(entry.model ? { model: entry.model } : {}),
-        ...(entry.lastStatus ? { lastStatus: entry.lastStatus } : {}),
-        lastSeenAt: entry.lastSeenAt,
-        canResume: canHarnessResume(
-          entry.harness,
-          Boolean(entry.cachedResumeArgv?.length),
-          Boolean(entry.sessionId || sessionIdFromKey(rootKey)),
-        ),
-      });
+      if (
+        matchesHarness(entry.harness) &&
+        matchesCwdFilter(entry.cwd, cwdNorm) &&
+        matchesQuery([entry.title, entry.harness, entry.where, entry.cwd, entry.model, rootKey])
+      ) {
+        items.push({
+          id: `term:${entry.address}`,
+          source: "tracked_lost",
+          reason: "crash_lost",
+          harness: entry.harness,
+          ...(entry.title ? { title: entry.title } : {}),
+          ...(rootKey ? { sessionKey: rootKey } : {}),
+          address: entry.address,
+          ...(entry.where ? { where: entry.where } : {}),
+          ...(entry.spaceId ? { spaceId: entry.spaceId } : {}),
+          ...(entry.cwd ? { cwd: entry.cwd } : {}),
+          ...(entry.model ? { model: entry.model } : {}),
+          ...(entry.lastStatus ? { lastStatus: entry.lastStatus } : {}),
+          lastSeenAt: entry.lastSeenAt,
+          canResume: canHarnessResume(
+            entry.harness,
+            Boolean(entry.cachedResumeArgv?.length),
+            Boolean(entry.sessionId || sessionIdFromKey(rootKey)),
+          ),
+        });
+      }
       if (rootKey) seenSessionKeys.add(rootKey);
     }
 
@@ -1386,20 +1543,59 @@ export class AgentSessionRestorer {
     }
 
     const trackedLostCount = items.length;
-    const unifloReady = Boolean(this.deps.unifloReady?.() && this.deps.listRecentUnifloSessions);
+
+    if (includeLive && items.length < maxItems) {
+      const sortedLive = [...liveAgents].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      for (const a of sortedLive) {
+        if (items.length >= maxItems) break;
+        const t = a.source === "hc" ? liveTerms.get(a.localId) : undefined;
+        if (isActualBareShell(t, a)) continue;
+        if (!matchesHarness(a.harness)) continue;
+        if (!matchesCwdFilter(a.cwd, cwdNorm)) continue;
+        if (!matchesQuery([a.title, a.name, a.preview, a.harness, a.where, a.cwd, a.model, a.sessionKey])) continue;
+        const rootKey = this.canonicalSessionKey(a.sessionKey);
+        items.push({
+          id: `live:${a.key}`,
+          source: "live",
+          reason: "live_running",
+          harness: a.harness,
+          ...(a.title || a.name ? { title: a.title || a.name } : {}),
+          ...(a.preview ? { preview: a.preview } : {}),
+          ...(rootKey ? { sessionKey: rootKey } : {}),
+          ...(a.source === "hc" ? { address: a.localId } : {}),
+          ...(a.where ? { where: a.where } : {}),
+          ...(a.cwd ? { cwd: a.cwd } : {}),
+          ...(a.model ? { model: a.model } : {}),
+          lastStatus: a.status,
+          lastSeenAt: a.updatedAt || now,
+          canResume: true,
+          liveAgentKey: a.key,
+        });
+      }
+    }
+
+    const unifloReady = Boolean(
+      this.deps.unifloReady?.() && (this.deps.queryUnifloSessions || this.deps.listRecentUnifloSessions),
+    );
 
     if (includeUniflo && unifloReady && items.length < maxItems) {
-      const recent = await this.deps.listRecentUnifloSessions!(40).catch(() => [] as SessionInfo[]);
+      const fetchLimit = Math.min(Math.max(maxItems * 3, 60), 180);
+      const unifloQ = buildUnifloSearchQuery(queryStr || undefined, harnessFilter || undefined);
+      const recent = this.deps.queryUnifloSessions
+        ? await this.deps.queryUnifloSessions(unifloQ, fetchLimit).catch(() => [] as SessionInfo[])
+        : await this.deps.listRecentUnifloSessions!(fetchLimit).catch(() => [] as SessionInfo[]);
       for (const s of recent) {
         if (items.length >= maxItems) break;
         if (!s.key || s.parent) continue;
         const rootKey = this.canonicalSessionKey(s.key) ?? s.key;
         if (seenSessionKeys.has(rootKey) || this.dismissedRecentKeys.has(rootKey)) continue;
         const updatedMs = normalizeTsMs(s.updatedAt, 0);
-        if (!updatedMs || now - updatedMs > UNIFLO_RECENT_WINDOW_MS) continue;
-        const h = (s.harness || "").toLowerCase();
-        if (!RESUMABLE_HARNESSES.has(h)) continue;
-        const canResume = canHarnessResume(h, false, Boolean(sessionIdFromKey(rootKey)));
+        if (!updatedMs || now - updatedMs > maxAgeMs) continue;
+        if (!isResumableHarness(s.harness || "")) continue;
+        if (!matchesHarness(s.harness || "")) continue;
+        if (!matchesCwdFilter(s.cwd, cwdNorm)) continue;
+        if (!matchesQuery([s.title, s.preview, s.harness, s.cwd, s.model, rootKey])) continue;
+        const canResume = canHarnessResume(s.harness || "", false, Boolean(sessionIdFromKey(rootKey)));
         if (!canResume) continue;
         seenSessionKeys.add(rootKey);
         items.push({
@@ -1408,6 +1604,7 @@ export class AgentSessionRestorer {
           reason: "recent_stopped",
           harness: s.harness,
           ...(s.title ? { title: s.title } : {}),
+          ...(s.preview ? { preview: s.preview } : {}),
           sessionKey: rootKey,
           ...(s.cwd ? { cwd: s.cwd } : {}),
           ...(s.model ? { model: s.model } : {}),
@@ -1435,34 +1632,39 @@ export class AgentSessionRestorer {
     sessionKey?: string;
     space?: string;
     all?: boolean;
-  }): Promise<{
-    resumed: Array<{ id: string; agent: string; terminal: string; space: string; harness: string; title?: string; inPlace: boolean }>;
-    skipped: number;
-    errors: string[];
-  }> {
+  }): Promise<RestoreResumeResult> {
     await this.deps.refreshLiveTerminals().catch(() => {});
     const installed = await this.deps.installedLaunchers().catch(() => [] as string[]);
     const liveTerms = this.deps.getTerminals();
     const liveAgents = this.deps.collectAgents();
     const liveByLocal = new Map(liveAgents.filter((a) => a.source === "hc").map((a) => [a.localId, a] as const));
     const activeSessionKeys = new Set<string>();
+    const activeAgentBySessionKey = new Map<string, Agent>();
+    const activeAgentByExactKey = new Map<string, Agent>();
     for (const a of liveAgents) {
       const t = a.source === "hc" ? liveTerms.get(a.localId) : undefined;
       if (isActualBareShell(t, a) || !a.sessionKey) continue;
       activeSessionKeys.add(a.sessionKey);
+      if (!activeAgentByExactKey.has(a.sessionKey)) activeAgentByExactKey.set(a.sessionKey, a);
+      if (!activeAgentBySessionKey.has(a.sessionKey)) activeAgentBySessionKey.set(a.sessionKey, a);
       const root = this.canonicalSessionKey(a.sessionKey);
-      if (root) activeSessionKeys.add(root);
+      if (root) {
+        activeSessionKeys.add(root);
+        if (!activeAgentBySessionKey.has(root)) activeAgentBySessionKey.set(root, a);
+      }
     }
 
     const devId = this.deps.deviceId?.() || "";
     const resumed: Array<{ id: string; agent: string; terminal: string; space: string; harness: string; title?: string; inPlace: boolean }> = [];
     let skipped = 0;
     const errors: string[] = [];
+    let existingAgent: string | undefined;
 
     const targets: Array<{
       id: string;
       entry?: PersistedAgentEntry;
       unifloKey?: string;
+      exactSession?: boolean;
       harness?: string;
       title?: string;
       cwd?: string;
@@ -1476,15 +1678,33 @@ export class AgentSessionRestorer {
         }
       }
     } else {
+      const liveFromId = opts.id?.startsWith("live:") ? opts.id.slice(5).trim() : undefined;
+      if (liveFromId) {
+        const directLive = liveAgents.find((a) => a.key === liveFromId);
+        if (directLive) {
+          return { resumed: [], skipped: 1, errors: [], existingAgent: directLive.key };
+        }
+      }
       const addrFromId = opts.id?.startsWith("term:") ? opts.id.slice(5).trim() : undefined;
       const keyFromId = opts.id?.startsWith("uniflo:") ? opts.id.slice(7).trim() : undefined;
       const addr = opts.address?.trim() || addrFromId;
-      const sKey = this.canonicalSessionKey(opts.sessionKey || keyFromId);
+      const rawSessionKey = (opts.sessionKey || keyFromId)?.trim();
+      const canonicalSKey = this.canonicalSessionKey(rawSessionKey);
+      const isExplicitChildSession = Boolean(
+        !addr && !keyFromId && rawSessionKey && canonicalSKey && rawSessionKey !== canonicalSKey,
+      );
       if (addr && this.state.entries[addr]) {
         targets.push({ id: `term:${addr}`, entry: this.state.entries[addr] });
-      } else if (sKey) {
+      } else if (isExplicitChildSession && rawSessionKey) {
+        targets.push({
+          id: `uniflo:${rawSessionKey}`,
+          unifloKey: rawSessionKey,
+          exactSession: true,
+          harness: rawSessionKey.split(":")[0] ?? "agent",
+        });
+      } else if (canonicalSKey) {
         const matchedTracked = Object.values(this.state.entries).find(
-          (e) => this.canonicalSessionKey(e.sessionKey) === sKey,
+          (e) => this.canonicalSessionKey(e.sessionKey) === canonicalSKey,
         );
         if (matchedTracked) {
           targets.push({ id: `term:${matchedTracked.address}`, entry: matchedTracked });
@@ -1492,11 +1712,11 @@ export class AgentSessionRestorer {
           const recent = this.deps.listRecentUnifloSessions
             ? await this.deps.listRecentUnifloSessions(50).catch(() => [] as SessionInfo[])
             : [];
-          const hit = recent.find((s) => this.canonicalSessionKey(s.key) === sKey || s.key === sKey);
+          const hit = recent.find((s) => this.canonicalSessionKey(s.key) === canonicalSKey || s.key === canonicalSKey);
           targets.push({
-            id: `uniflo:${sKey}`,
-            unifloKey: sKey,
-            harness: hit?.harness ?? sKey.split(":")[0] ?? "agent",
+            id: `uniflo:${canonicalSKey}`,
+            unifloKey: canonicalSKey,
+            harness: hit?.harness ?? canonicalSKey.split(":")[0] ?? "agent",
             title: hit?.title,
             cwd: hit?.cwd,
           });
@@ -1514,10 +1734,18 @@ export class AgentSessionRestorer {
     for (const target of targets.slice(0, MAX_RESUMES_PER_BOOT)) {
       if (this.stopped) break;
       const entry = target.entry;
-      const rootKey = this.canonicalSessionKey(entry?.sessionKey ?? target.unifloKey);
+      const rootKey = target.exactSession
+        ? target.unifloKey
+        : this.canonicalSessionKey(entry?.sessionKey ?? target.unifloKey);
 
       // Guard 1: Session already live in Uniflo or any active terminal.
-      if (rootKey && activeSessionKeys.has(rootKey)) {
+      const existingByKey = rootKey
+        ? target.exactSession
+          ? activeAgentByExactKey.get(rootKey)
+          : activeAgentBySessionKey.get(rootKey)
+        : undefined;
+      if (rootKey && (existingByKey || (!target.exactSession && activeSessionKeys.has(rootKey)))) {
+        if (existingByKey && !existingAgent) existingAgent = existingByKey.key;
         skipped += 1;
         continue;
       }
@@ -1527,6 +1755,9 @@ export class AgentSessionRestorer {
       const liveT = entry ? liveTerms.get(entry.address) : undefined;
       const liveAgent = entry ? liveByLocal.get(entry.address) : undefined;
       if (entry && liveT && (!liveT.state || liveT.state === "live") && !isActualBareShell(liveT, liveAgent)) {
+        if (!existingAgent) {
+          existingAgent = liveAgent?.key ?? (devId ? agentKey(devId, "hc", entry.address) : entry.address);
+        }
         skipped += 1;
         continue;
       }
@@ -1559,17 +1790,23 @@ export class AgentSessionRestorer {
         const freshT = entry ? freshTerms.get(entry.address) : undefined;
         const freshAgent = entry ? freshAgents.find((a) => a.source === "hc" && a.localId === entry.address) : undefined;
         if (entry && freshT && (!freshT.state || freshT.state === "live") && !isActualBareShell(freshT, freshAgent)) {
+          if (!existingAgent) {
+            existingAgent = freshAgent?.key ?? (devId ? agentKey(devId, "hc", entry.address) : entry.address);
+          }
           skipped += 1;
           launched = true;
           continue;
         }
-        if (
-          rootKey &&
-          freshAgents.some((a) => {
-            const ft = a.source === "hc" ? freshTerms.get(a.localId) : undefined;
-            return !isActualBareShell(ft, a) && (a.sessionKey === rootKey || this.canonicalSessionKey(a.sessionKey) === rootKey);
-          })
-        ) {
+        const freshMatched = rootKey
+          ? freshAgents.find((a) => {
+              const ft = a.source === "hc" ? freshTerms.get(a.localId) : undefined;
+              if (isActualBareShell(ft, a)) return false;
+              if (target.exactSession) return a.sessionKey === rootKey;
+              return a.sessionKey === rootKey || this.canonicalSessionKey(a.sessionKey) === rootKey;
+            })
+          : undefined;
+        if (freshMatched) {
+          if (!existingAgent) existingAgent = freshMatched.key;
           skipped += 1;
           launched = true;
           continue;
@@ -1653,7 +1890,7 @@ export class AgentSessionRestorer {
       }
     }
 
-    return { resumed, skipped, errors };
+    return { resumed, skipped, errors, ...(existingAgent ? { existingAgent } : {}) };
   }
 
   /** Dismisses one or all tracked lost entries (or hides a recent Uniflo item for this hostd session). */

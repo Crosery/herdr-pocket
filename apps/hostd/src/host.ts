@@ -6,12 +6,15 @@ import {
   HARNESS_ICON_MAX,
   PROTOCOL_VERSION,
   agentKey,
+  buildSubagentRelayMessage,
   classifySlashAction,
   encodeBinaryPortalStreamFrame,
   extractTerminalQueuedMessages,
+  getRewindCapabilityInfo,
   isQuestionToolName,
   parseAgentKey,
   rowsChange,
+  sanitizeSwarmRosterName,
   summarizeAskQuestionInput,
   type Agent,
   type AgentInteraction,
@@ -130,6 +133,8 @@ const MUTATING = new Set([
   "sessions.resume",
   "restore.resume",
   "restore.dismiss",
+  "subagent.send",
+  "session.rewind",
   "git.stage",
   "git.unstage",
   "git.discard",
@@ -559,6 +564,8 @@ export class Host {
       unifloReady: () => this.sources.includes("uniflo"),
       listRecentUnifloSessions: (limit) =>
         this.sources.includes("uniflo") ? this.uniflo.list(undefined, limit).catch(() => []) : Promise.resolve([]),
+      queryUnifloSessions: (q, limit) =>
+        this.sources.includes("uniflo") ? this.uniflo.list(q, limit).catch(() => []) : Promise.resolve([]),
       unifloResume: (key) =>
         this.sources.includes("uniflo") ? this.uniflo.resume(key).catch(() => null) : Promise.resolve(null),
       installedLaunchers: () => this.installed(),
@@ -4310,6 +4317,11 @@ export class Host {
       }
       return this.sessionRestorer.listRestorable({
         includeUnifloRecent: p?.includeUnifloRecent !== false,
+        includeLive: p?.includeLive === true,
+        ...(typeof p?.query === "string" ? { query: p.query.slice(0, 200) } : {}),
+        ...(typeof p?.cwd === "string" ? { cwd: p.cwd.slice(0, 500) } : {}),
+        ...(typeof p?.harness === "string" ? { harness: p.harness.slice(0, 60) } : {}),
+        ...(typeof p?.maxAgeHours === "number" && Number.isFinite(p.maxAgeHours) ? { maxAgeHours: p.maxAgeHours } : {}),
         limit: p?.limit,
       });
     },
@@ -4338,6 +4350,169 @@ export class Host {
         all: p?.all === true,
       });
       return { ok: true as const, dismissed };
+    },
+    "subagent.send": async (p) => {
+      this.writable();
+      const a = this.resolve(p.agent);
+      const cleanText = typeof p?.text === "string" ? p.text.trim() : "";
+      if (!cleanText || cleanText.length > 20_000) {
+        throw new RpcFailure("bad_request", "text is required");
+      }
+      const subKey = typeof p?.sub === "string" ? p.sub.trim() : "";
+      if (!subKey || subKey.length > 240) {
+        throw new RpcFailure("bad_request", "sub is required");
+      }
+      if (!a.sessionKey) {
+        throw new RpcFailure("not_found", "主会话尚未就绪，暂无法路由子 Agent 指令");
+      }
+      // Strictly verify `sub` descends from `a.sessionKey` so viewers cannot inject into unrelated sessions.
+      await this.sessionOf(a.key, subKey);
+
+      const subMeta = this.sources.includes("uniflo")
+        ? await this.uniflo.getSessionMeta(subKey).catch(() => null)
+        : null;
+
+      // Authoritative roster resolution: prefer Uniflo child title for Antigravity workers, always strictly sanitized
+      // (`^[a-z0-9][a-z0-9_-]{0,23}$`, explicitly blocking `all`, `coordinator`, and `coordinator-*` spoofing).
+      const metaRoster =
+        subMeta && (subMeta.harness === "antigravity" || a.harness.toLowerCase() === "antigravity")
+          ? sanitizeSwarmRosterName(subMeta.title)
+          : null;
+      const requestedRoster = sanitizeSwarmRosterName(p.rosterName);
+      const effectiveRoster = metaRoster ?? (subMeta?.title ? null : requestedRoster);
+      const rawLabel =
+        (typeof p.subLabel === "string" && p.subLabel.trim()) ||
+        subMeta?.title?.trim() ||
+        subKey;
+
+      const relay = buildSubagentRelayMessage({
+        text: cleanText,
+        rosterName: effectiveRoster,
+        subLabel: rawLabel,
+      });
+
+      // Try direct Uniflo watchdog peer delivery when the child has an active watchdog channel.
+      if (this.sources.includes("uniflo")) {
+        const hasWatchdog = await this.uniflo.hasWatchdogPeer(subKey).catch(() => false);
+        if (hasWatchdog) {
+          const delivered = await this.uniflo.sendPeerMessage(subKey, cleanText, a.sessionKey).catch(() => false);
+          if (delivered) {
+            return {
+              ok: true as const,
+              delivery: "direct" as const,
+              targetLabel: relay.targetLabel,
+            };
+          }
+        }
+      }
+
+      // Otherwise route cleanly through the parent coordinator's serialized send queue (handles busy turns safely).
+      this.lastSendAtByAgent.set(a.key, Date.now());
+      const status = a.status;
+      const queued = this.enqueueSend(a, relay.payload, true, "auto");
+      const waiting = status === "working";
+      const clearedFalseWorking = this.falseWorkingByAgent.delete(a.key);
+      if (waiting) {
+        this.waits.add(a.key, queued.id, relay.payload, Date.now());
+        this.watchWaits();
+        this.publish();
+      } else if (clearedFalseWorking) {
+        this.publish();
+      }
+      return {
+        ok: true as const,
+        delivery: "coordinator_relay" as const,
+        targetLabel: relay.targetLabel,
+        queued: waiting,
+        queueId: queued.id,
+      };
+    },
+    "session.rewind": async (p) => {
+      this.writable();
+      const a = this.resolve(p.agent);
+      if (a.isShell) {
+        throw new RpcFailure("unsupported", "普通终端不支持对话回退");
+      }
+      if (a.status === "working") {
+        throw new RpcFailure("conflict", "Agent 正在运行当前轮，请等待完成或先中断后再回退");
+      }
+      if (a.status === "blocked") {
+        throw new RpcFailure("conflict", "Agent 正在等待确认，请先处理当前提示后再回退");
+      }
+      const mode = p?.mode;
+      if (mode !== "native_tui" && mode !== "context_reset_replay") {
+        throw new RpcFailure("bad_request", "mode must be native_tui or context_reset_replay");
+      }
+      const capInfo = getRewindCapabilityInfo(a.harness);
+      const restoredText = typeof p?.messageText === "string" ? p.messageText.slice(0, 20_000) : undefined;
+
+      if (mode === "native_tui") {
+        if (!capInfo.supportsNativeTui) {
+          throw new RpcFailure(
+            "unsupported",
+            `${a.harness} 不支持原生终端 /rewind，请使用重置上下文并带回消息重发`,
+          );
+        }
+        return await this.enqueueSerializedTask(a, "/rewind", async () => {
+          const transport =
+            a.source === "hc"
+              ? this.hc
+              : {
+                  send: (localId: string, text: string, enter = true) => this.herdr.send(localId, text, enter),
+                  keys: (localId: string, keys: string[]) => this.herdr.keys(localId, keys),
+                };
+          const { commandCapture, commandEffect } = await executeSlashCommand(transport, a.localId, a, "/rewind", {
+            keepInteractivePickersOpen: true,
+            captureScreen: a.source === "hc",
+            prevSessionKey: a.sessionKey,
+            clearPrompt: a.source === "hc",
+          });
+          this.falseWorkingByAgent.delete(a.key);
+          const panelOpen = commandCapture?.panelState === "interactive_open" || commandEffect?.kind === "interactive_open";
+          if (panelOpen) {
+            this.subscreenByAgent.set(a.key, "viewer");
+            this.publish();
+          }
+          return {
+            ok: true as const,
+            mode: "native_tui" as const,
+            capability: capInfo.capability,
+            command: "/rewind",
+            ...(restoredText !== undefined ? { restoredText } : {}),
+            panelState: panelOpen ? ("interactive_open" as const) : ("none" as const),
+          };
+        });
+      }
+
+      // `context_reset_replay`: cleanly reset context with the harness's supported reset command (`/clear` or `/new`),
+      // NEVER sending unsupported raw `/rewind` text to PTY.
+      const resetCmd = capInfo.resetCommand;
+      return await this.enqueueSerializedTask(a, resetCmd, async () => {
+        const transport =
+          a.source === "hc"
+            ? this.hc
+            : {
+                send: (localId: string, text: string, enter = true) => this.herdr.send(localId, text, enter),
+                keys: (localId: string, keys: string[]) => this.herdr.keys(localId, keys),
+              };
+        const { commandEffect } = await executeSlashCommand(transport, a.localId, a, resetCmd, {
+          keepInteractivePickersOpen: false,
+          captureScreen: a.source === "hc",
+          prevSessionKey: a.sessionKey,
+          clearPrompt: a.source === "hc",
+        });
+        const boundaryTs = commandEffect?.boundaryTs || Date.now();
+        this.handleSessionReset(a, resetCmd, boundaryTs);
+        return {
+          ok: true as const,
+          mode: "context_reset_replay" as const,
+          capability: capInfo.capability,
+          command: resetCmd,
+          ...(restoredText !== undefined ? { restoredText } : {}),
+          boundaryTs,
+          panelState: "none" as const,
+        };
+      });
     },
   };
 }

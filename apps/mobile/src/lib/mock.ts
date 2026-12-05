@@ -1210,6 +1210,77 @@ export function mockLink(): Link {
         }
         case "portal.bundleHtml":
           return { html: "<!doctype html><html><body><h2>Demo HTML</h2></body></html>", title: "index.html" };
+        case "restore.list": {
+          const rp = (params ?? {}) as { includeLive?: boolean; query?: string };
+          const q = typeof rp.query === "string" ? rp.query.trim().toLowerCase() : "";
+          const liveItems = rp.includeLive
+            ? agents
+                .filter((a) => a.deviceId === _to && !a.isShell)
+                .map((a) => ({
+                  id: `live:${a.key}`,
+                  source: "live" as const,
+                  reason: "live_running" as const,
+                  harness: a.harness,
+                  title: a.title,
+                  preview: a.preview,
+                  sessionKey: a.sessionKey,
+                  address: a.localId,
+                  where: a.where,
+                  cwd: a.cwd,
+                  model: a.model,
+                  lastStatus: a.status,
+                  lastSeenAt: a.updatedAt,
+                  canResume: true,
+                  liveAgentKey: a.key,
+                }))
+            : [];
+          const historyItems = [
+            {
+              id: "uniflo:claude:demo-prev-session",
+              source: "uniflo_recent" as const,
+              reason: "recent_stopped" as const,
+              harness: "claude",
+              title: "示例历史会话 · 快速恢复演示",
+              sessionKey: "claude:demo-prev-session",
+              cwd: "~/code/chord-book",
+              model: "claude-opus-5-5",
+              lastSeenAt: now() - 45 * MIN,
+              canResume: true,
+            },
+          ];
+          const items = [...liveItems, ...historyItems].filter((it) => {
+            if (!q) return true;
+            return `${it.title ?? ""} ${it.harness} ${it.cwd ?? ""}`.toLowerCase().includes(q);
+          });
+          return { autoResume: true, unifloReady: true, trackedLostCount: 0, items };
+        }
+        case "restore.resume": {
+          const rp = (params ?? {}) as { id?: string };
+          if (typeof rp.id === "string" && rp.id.startsWith("live:")) {
+            return { resumed: [], skipped: 1, errors: [], existingAgent: rp.id.slice(5) };
+          }
+          return { resumed: [], skipped: 0, errors: ["演示模式仅预览恢复列表"] };
+        }
+        case "restore.dismiss":
+          return { ok: true as const, dismissed: 1 };
+        case "subagent.send": {
+          const rp = (params ?? {}) as { rosterName?: string; subLabel?: string };
+          const targetLabel = rp.rosterName?.trim() ? `@${rp.rosterName.trim()}` : rp.subLabel?.trim() || "子 Agent";
+          return { ok: true as const, delivery: "coordinator_relay" as const, targetLabel, queued: false };
+        }
+        case "session.rewind": {
+          const rp = (params ?? {}) as { mode?: "native_tui" | "context_reset_replay"; messageText?: string };
+          const mode = rp.mode === "native_tui" ? ("native_tui" as const) : ("context_reset_replay" as const);
+          return {
+            ok: true as const,
+            mode,
+            capability: mode === "native_tui" ? ("native_tui_rewind" as const) : ("context_reset_replay" as const),
+            command: mode === "native_tui" ? "/rewind" : "/clear",
+            ...(typeof rp.messageText === "string" ? { restoredText: rp.messageText } : {}),
+            boundaryTs: now(),
+            panelState: mode === "native_tui" ? ("interactive_open" as const) : ("none" as const),
+          };
+        }
         default:
           throw new Error("unsupported");
       }

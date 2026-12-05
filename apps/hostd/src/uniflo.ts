@@ -21,7 +21,7 @@ import {
   type SubSession,
   type UsageRow,
 } from "@herdr-pocket/protocol";
-import { cleanTitle } from "./util.ts";
+import { cleanTitle, run } from "./util.ts";
 
 /** Subset of Uniflo schema v1 `Session` (crates/uniflo-schema/src/lib.rs). */
 export interface UnifloSession {
@@ -3046,6 +3046,36 @@ export class UnifloAdapter {
   /** The command that opens a session again, as Uniflo knows it for that program. */
   async resume(key: string): Promise<{ supported: boolean; argv?: unknown; cwd?: string }> {
     return (await this.get(`/v1/sessions/${encodeURIComponent(key)}/resume`)) as { supported: boolean; argv?: unknown; cwd?: string };
+  }
+
+  /** True when `sessionKey` is currently registered with an active native Uniflo `watchdog` peer channel. */
+  async hasWatchdogPeer(sessionKey: string): Promise<boolean> {
+    const clean = sessionKey.trim();
+    if (!clean) return false;
+    try {
+      const r = (await this.get("/v1/messages/peers")) as { peers?: Array<{ key?: string; channel?: string }> } | null;
+      const peers = Array.isArray(r?.peers) ? r.peers : [];
+      return peers.some((p) => p?.key === clean && p?.channel === "watchdog");
+    } catch {
+      return false;
+    }
+  }
+
+  /** Attempts direct peer delivery through Uniflo's message bus (`--wake`), returning false on failure. */
+  async sendPeerMessage(to: string, text: string, from?: string): Promise<boolean> {
+    const cleanTo = to.trim();
+    const cleanText = text.trim();
+    if (!cleanTo || !cleanText || cleanTo.startsWith("-")) return false;
+    const args = ["message", "send", "--wake", "--json", "--url", this.base];
+    if (this.token) args.push("--token", this.token);
+    if (from?.trim() && !from.trim().startsWith("-")) args.push("--from", from.trim());
+    args.push(cleanTo, cleanText);
+    try {
+      await run("uniflo", args, { timeoutMs: 8_000 });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** Direct children of a session, newest first. */

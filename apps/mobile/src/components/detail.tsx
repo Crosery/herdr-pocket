@@ -6,6 +6,7 @@ import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { router } from "expo-router";
 import {
   OMP_MODEL_ROLES,
   OMP_QUICK_ROLE_CHIPS,
@@ -15,11 +16,15 @@ import {
   buildHarnessSwitchCommands,
   clampThinkingLevel,
   findModelOptionForModel,
+  getRewindCapabilityInfo,
   inferAgentModelAndThinking,
   isNonReasoningModelName,
   normalizeSwitchHarness,
   parseModelSwitchText,
+  parseQuickResumeCommand,
+  parseQuickRewindCommand,
   resolveThinkingLevelsForModel,
+  restoreComposerDraftWithRewind,
   sameMessage,
   stripModelEffortSuffix,
   synthesizeFallbackAgentModels,
@@ -28,6 +33,7 @@ import {
   type AgentUsageReport,
   type ConvEvent,
   type OmpModelRole,
+  type RestorableSession,
   type SlashCommandItem,
   type TerminalStreamParams,
 } from "@herdr-pocket/protocol";
@@ -151,7 +157,7 @@ import { computeComposerBarMetrics, computePopupMaxHeight, horizontalPad } from 
 import { useKeyboardState } from "../lib/useKeyboardState";
 import { TermKeyboard } from "./TermKeyboard";
 import { EmptyState, IconTile, PocketToast, SendPill } from "./ui";
-import { PocketButton, PocketCheck, PocketDialog, PocketProgress, PocketSpinner, RowAction, type PocketIcon } from "./pocket";
+import { PocketButton, PocketCheck, PocketChip, PocketDialog, PocketProgress, PocketSearch, PocketSheet, PocketSpinner, RowAction, type PocketIcon } from "./pocket";
 
 // ---------------------------------------------------------------------------
 // Terminal
@@ -1408,6 +1414,15 @@ export function Composer({
   const [usageLoading, setUsageLoading] = useState(false);
   const [usageData, setUsageData] = useState<AgentUsageReport | null>(null);
   const [usageError, setUsageError] = useState<string | null>(null);
+  const [resumeOpen, setResumeOpen] = useState(false);
+  const [resumeQuery, setResumeQuery] = useState("");
+  const [resumeScopeCwd, setResumeScopeCwd] = useState(true);
+  const [resumeLoading, setResumeLoading] = useState(false);
+  const [resumeBusyId, setResumeBusyId] = useState<string | null>(null);
+  const [resumeItems, setResumeItems] = useState<RestorableSession[]>([]);
+  const [rewindOpen, setRewindOpen] = useState(false);
+  const [rewindSelectedId, setRewindSelectedId] = useState<string | null>(null);
+  const [rewindBusy, setRewindBusy] = useState(false);
   const [quotaTab, setQuotaTab] = useState<string>("");
   const [modelOpen, setModelOpen] = useState<false | "model" | "thinking">(false);
   const [modelLoading, setModelLoading] = useState(false);
@@ -2101,6 +2116,36 @@ export function Composer({
     if (mode === "chat" && !agent.isShell) {
       t = normalizeLeadingBackslashCommand(t, allSlashCommands);
     }
+
+    // Client-side `/resume [query]` & bare `/rewind` interception (feature parity with Desktop).
+    if (mode === "chat" && !agent.isShell && pics.length === 0) {
+      const quickResume = parseQuickResumeCommand(t);
+      if (quickResume) {
+        setText("");
+        setResumeQuery(quickResume.query);
+        setResumeScopeCwd(Boolean(agent.cwd));
+        setResumeOpen(true);
+        return;
+      }
+      const quickRewind = parseQuickRewindCommand(t);
+      if (quickRewind && !quickRewind.args) {
+        const cachedEvs =
+          getMobileSessionEvents(agent.key) ??
+          qc
+            .getQueriesData<{ events?: ConvEvent[] }>({ queryKey: ["session.events", agent.key, null] })
+            .map(([, d]) => d?.events)
+            .find((ev) => Array.isArray(ev) && ev.length > 0);
+        if (isMobileAgentEffectivelyWorking(agent, cachedEvs, Date.now())) {
+          setToast("Agent 正在运行当前轮，请等待完成或先停止后再回退");
+          return;
+        }
+        setText("");
+        setRewindSelectedId(null);
+        setRewindOpen(true);
+        return;
+      }
+    }
+
     const slashAction =
       mode === "chat" && !agent.isShell
         ? classifySlashAction(t, agent.harness, {
@@ -2429,6 +2474,119 @@ export function Composer({
     setPad(true);
   }
 
+  const loadResumeList = useCallback(async (q: string, scopeCwd: boolean) => {
+    setResumeLoading(true);
+    try {
+      const res = await call(agent.deviceId, "restore.list", {
+        includeUnifloRecent: true,
+        includeLive: true,
+        ...(q.trim() ? { query: q.trim() } : {}),
+        ...(scopeCwd && agent.cwd ? { cwd: agent.cwd } : {}),
+        limit: 40,
+      });
+      setResumeItems(Array.isArray(res?.items) ? res.items : []);
+    } catch {
+      setResumeItems([]);
+    } finally {
+      setResumeLoading(false);
+    }
+  }, [agent.cwd, agent.deviceId]);
+
+  useEffect(() => {
+    if (!resumeOpen) return;
+    const timer = setTimeout(() => {
+      void loadResumeList(resumeQuery, resumeScopeCwd);
+    }, resumeQuery.trim() ? 180 : 0);
+    return () => clearTimeout(timer);
+  }, [loadResumeList, resumeOpen, resumeQuery, resumeScopeCwd]);
+
+  const mobileRewindCap = useMemo(() => getRewindCapabilityInfo(agent.harness), [agent.harness]);
+  const mobileRewindTurns = useMemo(() => {
+    const out: Array<{ eventId: string; text: string; ts: number; turnIndex: number }> = [];
+    let idx = 0;
+    for (const ev of liveSessionEvents ?? []) {
+      if (ev.kind !== "user_message" || ev.synthetic || !ev.text.trim()) continue;
+      idx += 1;
+      out.push({ eventId: ev.id, text: ev.text.trim(), ts: ev.ts, turnIndex: idx });
+    }
+    return out.reverse().slice(0, 20);
+  }, [liveSessionEvents]);
+  const selectedRewindTurn = useMemo(
+    () => mobileRewindTurns.find((t) => t.eventId === rewindSelectedId) ?? mobileRewindTurns[0] ?? null,
+    [mobileRewindTurns, rewindSelectedId],
+  );
+
+  const handleMobileResumePick = useCallback(async (item: RestorableSession) => {
+    if (item.source === "live" && item.liveAgentKey) {
+      setResumeOpen(false);
+      router.push({ pathname: "/agent/[key]", params: { key: encodeURIComponent(item.liveAgentKey) } });
+      return;
+    }
+    setResumeBusyId(item.id);
+    try {
+      const res = await call(agent.deviceId, "restore.resume", {
+        id: item.id,
+        ...(item.address ? { address: item.address } : {}),
+        ...(item.sessionKey ? { sessionKey: item.sessionKey } : {}),
+      });
+      if (res.resumed[0]?.agent) {
+        setResumeOpen(false);
+        router.push({
+          pathname: "/agent/[key]",
+          params: { key: encodeURIComponent(res.resumed[0].agent), fresh: String(Date.now()) },
+        });
+      } else if (res.existingAgent) {
+        setResumeOpen(false);
+        router.push({ pathname: "/agent/[key]", params: { key: encodeURIComponent(res.existingAgent) } });
+      } else {
+        setToast(res.errors[0] || "恢复会话失败");
+      }
+    } catch (err) {
+      setToast((err as Error)?.message || "恢复会话失败");
+    } finally {
+      setResumeBusyId(null);
+    }
+  }, [agent.deviceId]);
+
+  const handleMobileRewindConfirm = useCallback(async (rewindMode: "context_reset_replay" | "native_tui") => {
+    if (rewindBusy) return;
+    setRewindBusy(true);
+    try {
+      const res = await call(agent.deviceId, "session.rewind", {
+        agent: agent.key,
+        mode: rewindMode,
+        ...(selectedRewindTurn ? { messageText: selectedRewindTurn.text, targetEventId: selectedRewindTurn.eventId } : {}),
+      });
+      setRewindOpen(false);
+      if (rewindMode === "context_reset_replay") {
+        triggerMobileSessionReset(agent.key, {
+          command: res.command || mobileRewindCap.resetCommand,
+          boundaryTs: res.boundaryTs || Date.now(),
+          notice: "已回退上下文",
+        });
+        qc.removeQueries({ queryKey: ["session.events", agent.key] });
+      } else {
+        onOpenTerminal?.();
+      }
+      const restored = res.restoredText ?? selectedRewindTurn?.text;
+      if (restored) {
+        setText((prev) => restoreComposerDraftWithRewind(prev, restored));
+      }
+      setToast(
+        rewindMode === "native_tui"
+          ? "已在终端打开原生 /rewind 面板"
+          : restored
+            ? "已重置上下文，原消息已带回输入框"
+            : "已重置上下文",
+      );
+      refreshSoon();
+    } catch (err) {
+      setToast((err as Error)?.message || "回退会话失败");
+    } finally {
+      setRewindBusy(false);
+    }
+  }, [agent.deviceId, agent.key, mobileRewindCap.resetCommand, onOpenTerminal, qc, refreshSoon, rewindBusy, selectedRewindTurn, setText]);
+
   const metrics = computeComposerBarMetrics(width, textScale);
   const popupMaxHeight = computePopupMaxHeight(height, keyboardHeight);
   const padLeft = horizontalPad(metrics.outerMargin, insets.left);
@@ -2450,6 +2608,45 @@ export function Composer({
             style={({ pressed }) => ({ flexShrink: 0, height: 26, paddingHorizontal: 10, borderRadius: radius.pill, justifyContent: "center", backgroundColor: pressed ? p.surface3 : p.surface })}
           >
             <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.accentText }}>小键盘</Text>
+          </Pressable>
+        </View>
+      ) : null}
+      {mode === "chat" && Boolean(agent.subscreen) ? (
+        <View
+          accessibilityLiveRegion="polite"
+          style={{
+            marginLeft: padLeft,
+            marginRight: padRight,
+            marginBottom: space.xs,
+            paddingHorizontal: space.md,
+            paddingVertical: space.xs,
+            borderRadius: radius.card,
+            backgroundColor: p.accentContainer,
+            borderWidth: 1,
+            borderColor: p.primary,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+          }}
+        >
+          <MaterialCommunityIcons name="console" size={14} color={p.accentText} />
+          <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12, color: p.accentText }}>
+            终端正停留在子面板，发送时将自动按 Esc 返回
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="退出终端面板"
+            disabled={!online}
+            onPress={() => press("esc")}
+            style={({ pressed }) => ({
+              flexShrink: 0,
+              paddingHorizontal: 10,
+              paddingVertical: 4,
+              borderRadius: radius.pill,
+              backgroundColor: pressed ? p.surface3 : p.surface,
+            })}
+          >
+            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.accentText }}>退出面板</Text>
           </Pressable>
         </View>
       ) : null}
@@ -3356,6 +3553,23 @@ export function Composer({
                   accessibilityRole="button"
                   accessibilityLabel={`${cmd.name}，${cmd.description}`}
                   onPress={() => {
+                    if (/^\/resume$/i.test(cmd.name) && pictures.length === 0) {
+                      setText("");
+                      setResumeQuery("");
+                      setResumeScopeCwd(Boolean(agent.cwd));
+                      setResumeOpen(true);
+                      return;
+                    }
+                    if (/^\/rewind$/i.test(cmd.name) && pictures.length === 0) {
+                      if (isMobileAgentEffectivelyWorking(agent, liveSessionEvents, Date.now())) {
+                        setToast("Agent 正在运行当前轮，请等待完成或先停止后再回退");
+                        return;
+                      }
+                      setText("");
+                      setRewindSelectedId(null);
+                      setRewindOpen(true);
+                      return;
+                    }
                     if (/^\/usage(?:-limits)?$/i.test(cmd.name)) {
                       setText("");
                       openUsageCard();
@@ -4195,6 +4409,154 @@ export function Composer({
       </View>
       ) : null}
       <KeyLayoutDialog visible={tuning} onDismiss={() => setTuning(false)} />
+      <PocketSheet
+        visible={resumeOpen}
+        onDismiss={() => {
+          if (!resumeBusyId) setResumeOpen(false);
+        }}
+        title="快速续接会话"
+        sub="运行中的会话直达页面，已停止会话一键恢复"
+        footer={
+          <PocketButton
+            variant="ghost"
+            size="sm"
+            onPress={() => {
+              setResumeOpen(false);
+              onOpenTerminal?.();
+              void call(agent.deviceId, "terminal.send", { agent: agent.key, text: "/resume", enter: true }).catch(() => undefined);
+            }}
+          >
+            在终端执行原生 /resume
+          </PocketButton>
+        }
+      >
+        <View style={{ gap: space.md }}>
+          <PocketSearch
+            value={resumeQuery}
+            onChangeText={setResumeQuery}
+            placeholder="搜索标题、目录或关键词…"
+          />
+          {agent.cwd ? (
+            <View style={{ flexDirection: "row", gap: space.xs }}>
+              <PocketChip label="本目录" on={resumeScopeCwd} onPress={() => setResumeScopeCwd(true)} />
+              <PocketChip label="全部目录" on={!resumeScopeCwd} onPress={() => setResumeScopeCwd(false)} />
+            </View>
+          ) : null}
+          {resumeLoading && resumeItems.length === 0 ? (
+            <View style={{ alignItems: "center", paddingVertical: space.lg }}>
+              <PocketSpinner />
+            </View>
+          ) : resumeItems.length === 0 ? (
+            <Text style={{ color: p.muted, textAlign: "center", paddingVertical: space.md }}>
+              没有匹配的可恢复会话
+            </Text>
+          ) : (
+            <View style={{ gap: space.sm }}>
+              {resumeItems.map((item) => {
+                const isLive = item.source === "live";
+                const busy = resumeBusyId === item.id;
+                const label = item.title || item.preview || item.where || shortPath(item.cwd) || item.harness;
+                return (
+                  <Pressable
+                    key={item.id}
+                    disabled={Boolean(resumeBusyId) || !item.canResume}
+                    onPress={() => void handleMobileResumePick(item)}
+                    style={({ pressed }) => ({
+                      padding: space.md,
+                      borderRadius: radius.card,
+                      backgroundColor: pressed ? p.surface3 : p.surface,
+                      borderWidth: 1,
+                      borderColor: isLive ? p.primary : p.divider,
+                      gap: 4,
+                    })}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: p.accentText }}>
+                        {item.harness}
+                      </Text>
+                      <Text style={{ fontSize: 11, color: isLive ? p.primary : p.muted }}>
+                        {isLive ? "运行中 · 直达" : item.source === "tracked_lost" ? "异常中断" : "历史会话"}
+                      </Text>
+                      <Text style={{ marginLeft: "auto", fontSize: 11, color: p.faint }}>
+                        {busy ? "处理中…" : relTime(item.lastSeenAt)}
+                      </Text>
+                    </View>
+                    <Text numberOfLines={2} style={{ color: p.ink, fontFamily: fonts.bodySemi, fontSize: 14 }}>
+                      {label}
+                    </Text>
+                    {item.cwd ? (
+                      <Text numberOfLines={1} style={{ color: p.muted, fontFamily: fonts.mono, fontSize: 11.5 }}>
+                        {shortPath(item.cwd)}
+                      </Text>
+                    ) : null}
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
+        </View>
+      </PocketSheet>
+      <PocketSheet
+        visible={rewindOpen}
+        onDismiss={() => {
+          if (!rewindBusy) setRewindOpen(false);
+        }}
+        title="回退对话检查点"
+        sub="仅回退对话上下文并带回消息到输入框，磁盘文件改动会保留"
+        footer={
+          <View style={{ gap: space.xs }}>
+            <PocketButton
+              variant="primary"
+              disabled={rewindBusy}
+              onPress={() => void handleMobileRewindConfirm("context_reset_replay")}
+            >
+              {rewindBusy ? "正在回退…" : `重置上下文（${mobileRewindCap.resetCommand}）并带回输入框`}
+            </PocketButton>
+            {mobileRewindCap.supportsNativeTui ? (
+              <PocketButton
+                variant="soft"
+                disabled={rewindBusy}
+                onPress={() => void handleMobileRewindConfirm("native_tui")}
+              >
+                在终端打开原生 /rewind
+              </PocketButton>
+            ) : null}
+          </View>
+        }
+      >
+        <View style={{ gap: space.sm }}>
+          {mobileRewindTurns.length === 0 ? (
+            <Text style={{ color: p.muted, textAlign: "center", paddingVertical: space.md }}>
+              暂无历史用户消息，仍可执行重置上下文。
+            </Text>
+          ) : (
+            mobileRewindTurns.map((turn) => {
+              const selected = selectedRewindTurn?.eventId === turn.eventId;
+              return (
+                <Pressable
+                  key={turn.eventId}
+                  onPress={() => setRewindSelectedId(turn.eventId)}
+                  style={({ pressed }) => ({
+                    padding: space.md,
+                    borderRadius: radius.card,
+                    backgroundColor: selected ? p.accentContainer : pressed ? p.surface3 : p.surface,
+                    borderWidth: 1,
+                    borderColor: selected ? p.primary : p.divider,
+                    gap: 4,
+                  })}
+                >
+                  <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: p.accentText }}>
+                    第 {turn.turnIndex} 轮用户消息
+                  </Text>
+                  <Text numberOfLines={3} style={{ color: p.ink, fontSize: 13.5, lineHeight: 19 }}>
+                    {turn.text}
+                  </Text>
+                </Pressable>
+              );
+            })
+          )}
+        </View>
+      </PocketSheet>
       <PocketToast visible={!!toast} message={toast} tone="info" bottom={140} onDismiss={() => setToast(null)} />
     </View>
   );
