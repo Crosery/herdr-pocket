@@ -392,7 +392,7 @@ function defaultIsProjectRoot(dir: string): boolean {
  */
 export function defaultRealpath(dir: string): string {
   const norm = normalizeDir(dir);
-  if (!norm || norm === "/") return norm;
+  if (!norm || norm === "/" || /^[a-zA-Z]:[\\/]?$/.test(norm)) return norm;
   try {
     return normalizeDir(realpathSync(norm));
   } catch {
@@ -400,7 +400,7 @@ export function defaultRealpath(dir: string): string {
     let cur = norm;
     for (let i = 0; i < MAX_HOPS; i += 1) {
       const parent = dirname(cur);
-      if (!parent || parent === cur) break;
+      if (!parent || parent === cur || parent === "/" || /^[a-zA-Z]:[\\/]?$/.test(parent)) break;
       const seg = cur.slice(parent === "/" ? 1 : parent.length + 1);
       if (seg) tail.unshift(seg);
       cur = parent;
@@ -426,11 +426,19 @@ export function isScratchTempDir(dir: string, hasGitDir: (d: string) => boolean)
   return !hasGitDir(dir);
 }
 
+function parentDirPath(p: string): string {
+  const idx = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\"));
+  if (idx < 0) return "";
+  if (idx === 0) return "/";
+  if (idx === 2 && p[1] === ":") return p.slice(0, 3);
+  return p.slice(0, idx);
+}
+
 function hasGitBoundaryBetween(childDir: string, parentDir: string, hasGitDir: (dir: string) => boolean): boolean {
   let cur = childDir;
   while (cur && cur.length > parentDir.length) {
     if (hasGitDir(cur)) return true;
-    const up = dirname(cur);
+    const up = parentDirPath(cur);
     if (!up || up === cur) break;
     cur = up;
   }
@@ -802,7 +810,10 @@ export async function listLinuxProcCwds(pids: readonly number[], procRoot = "/pr
     pids.map(async (pid) => {
       if (!Number.isFinite(pid) || pid <= 1) return;
       try {
-        const target = await readlink(join(procRoot, String(pid), "cwd"));
+        let target = await readlink(join(procRoot, String(pid), "cwd"));
+        if (process.platform === "win32") {
+          target = target.replace(/^[a-zA-Z]:(?=[\\/])/, "").replace(/\\/g, "/");
+        }
         const norm = normalizeDir(target.replace(/\s*\(deleted\)$/, ""));
         if (norm) out.set(pid, norm);
       } catch {
@@ -1764,7 +1775,7 @@ export async function scanAgentListeningPorts(
             const exact = lcwd === item.cwd;
             const subpath =
               !exact &&
-              lcwd.startsWith(`${item.cwd}/`) &&
+              (lcwd.startsWith(`${item.cwd}/`) || lcwd.startsWith(`${item.cwd}\\`)) &&
               !hasGitBoundaryBetween(lcwd, item.cwd, checkGitDir);
             if (!exact && !subpath) continue;
             if (item.cwd.length > bestLen) {
