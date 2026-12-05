@@ -1020,10 +1020,11 @@ export async function defaultListProcessParents(
         "powershell.exe",
         [
           "-NoProfile",
+          "-NonInteractive",
           "-Command",
           "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.Name)\" }",
         ],
-        { timeout: 2500, maxBuffer: 2 * 1024 * 1024, windowsHide: true },
+        { timeout: 8000, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
       );
       for (const line of stdout.split(/\r?\n/)) {
         const m = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
