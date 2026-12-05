@@ -22,6 +22,7 @@ import {
   X,
 } from "lucide-react";
 import { copyToClipboard, detectPlatform } from "../lib/bridge";
+import { IS_MAC } from "../shell/shortcuts";
 import {
   computeGutterWidthPx,
   computeMinimapMarkers,
@@ -189,6 +190,36 @@ export function renderTokensWithMatches(
   return out.length > 0 ? out : " ";
 }
 
+/** Strips trailing `\r` from CRLF lines so `$` regex searches and token offsets match cleanly. */
+export function normalizeCodeViewerLines(lines: readonly string[]): readonly string[] {
+  let hasCr = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i]!.endsWith("\r")) {
+      hasCr = true;
+      break;
+    }
+  }
+  if (!hasCr) return lines;
+  return lines.map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
+}
+
+/**
+ * Matches the primary Find/Go-to-Line modifier across Desktop and Web/H5.
+ * On macOS Web/H5 (`h5-macos` or browser-detected macOS), allows either `Meta` or `Ctrl`
+ * so users can trigger in-file Find cleanly even when the host browser intercepts one combo.
+ */
+export function isCodeViewerModShortcut(
+  ev: Pick<KeyboardEvent, "metaKey" | "ctrlKey">,
+  platform: string,
+  isMac = IS_MAC,
+): boolean {
+  const macHost = isMac || platform === "macos" || platform === "h5-macos";
+  if (platform === "h5-macos" || (macHost && platform !== "macos")) {
+    return (ev.metaKey || ev.ctrlKey) && !(ev.metaKey && ev.ctrlKey);
+  }
+  return macHost ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey;
+}
+
 /**
  * Zero-flicker virtualized text & code viewer.
  *
@@ -212,7 +243,8 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
 }: VirtualizedCodeViewerProps) {
   const toast = useToast();
   const platform = useMemo(() => detectPlatform(), []);
-  const totalLines = lines.length;
+  const normalizedLines = useMemo(() => normalizeCodeViewerLines(lines), [lines]);
+  const totalLines = normalizedLines.length;
 
   const shellRef = useRef<HTMLDivElement>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
@@ -221,11 +253,18 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
   const gotoInputRef = useRef<HTMLInputElement>(null);
   const rafScrollRef = useRef<number | null>(null);
   const restoredForKeyRef = useRef<string>("");
+  const lastAppliedHighlightRef = useRef<string>("");
 
   const [lineHeight, setLineHeight] = useState<number>(DEFAULT_CODE_LINE_HEIGHT_PX);
   const [viewportHeight, setViewportHeight] = useState<number>(560);
   const [scrollTop, setScrollTop] = useState<number>(() => readFileScrollTop(fileKey) ?? 0);
   const [softWrap, setSoftWrap] = useState<boolean>(false);
+  const [wrapScrolledPastTop, setWrapScrolledPastTop] = useState<boolean>(false);
+
+  const softWrapRef = useRef(softWrap);
+  softWrapRef.current = softWrap;
+  const viewportHeightRef = useRef(viewportHeight);
+  viewportHeightRef.current = viewportHeight;
 
   // Reading enhancements: Find, Go-to-Line, Line-Range Selection
   const [findOpen, setFindOpen] = useState<boolean>(false);
@@ -247,7 +286,9 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
     selectionAnchorRef.current = null;
     setJumpPulseLine(null);
     setActiveMatchIdx(0);
+    setWrapScrolledPastTop(false);
     restoredForKeyRef.current = "";
+    lastAppliedHighlightRef.current = "";
   }, [fileKey]);
 
   // Measure actual monospace row height (adapts cleanly to `--ts` font scaling)
@@ -334,22 +375,31 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
     [fileKey, lineHeight, softWrap, totalLines, viewportHeight],
   );
 
-  // Restore saved scroll position OR jump to external `highlightStartLine` on file load
+  const scrollToLineRef = useRef(scrollToLine);
+  scrollToLineRef.current = scrollToLine;
+
+  // Restore saved scroll position OR jump to external `highlightStartLine` ONCE per target
+  // (never yank scroll back when opening Find or resizing the pane).
   useLayoutEffect(() => {
     const el = scrollerRef.current;
     if (!el || totalLines === 0) return;
     if (highlightStartLine !== undefined) {
-      const targetTop = computeScrollTopForLine(
-        highlightStartLine,
-        lineHeight,
-        el.clientHeight || viewportHeight,
-        totalLines,
-      );
-      el.scrollTop = targetTop;
-      setScrollTop(targetTop);
-      restoredForKeyRef.current = fileKey;
+      const hlSig = `${fileKey}:${highlightStartLine}:${highlightEndLine ?? highlightStartLine}`;
+      if (lastAppliedHighlightRef.current !== hlSig) {
+        const targetTop = computeScrollTopForLine(
+          highlightStartLine,
+          lineHeight,
+          el.clientHeight || viewportHeight,
+          totalLines,
+        );
+        el.scrollTop = targetTop;
+        setScrollTop(targetTop);
+        lastAppliedHighlightRef.current = hlSig;
+        restoredForKeyRef.current = fileKey;
+      }
       return;
     }
+    lastAppliedHighlightRef.current = "";
     if (restoredForKeyRef.current !== fileKey) {
       const saved = readFileScrollTop(fileKey);
       const nextTop = saved ?? 0;
@@ -357,18 +407,18 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
       setScrollTop(nextTop);
       restoredForKeyRef.current = fileKey;
     }
-  }, [fileKey, highlightStartLine, lineHeight, totalLines, viewportHeight]);
+  }, [fileKey, highlightEndLine, highlightStartLine, lineHeight, totalLines, viewportHeight]);
 
   // Search computation
   const searchResult = useMemo(
     () =>
       findOpen && findQuery
-        ? searchCodeLines(lines, findQuery, { caseSensitive: findCase, regex: findRegex })
+        ? searchCodeLines(normalizedLines, findQuery, { caseSensitive: findCase, regex: findRegex })
         : { matches: [], byLine: new Map<number, CodeSearchMatch[]>(), truncated: false, invalidRegex: null },
-    [findCase, findOpen, findQuery, findRegex, lines],
+    [findCase, findOpen, findQuery, findRegex, normalizedLines],
   );
 
-  // Keep activeMatchIdx within bounds and scroll to first match on query change
+  // Reset activeMatchIdx ONLY when search query/flags/matches change (preserve across resize & wrap toggle)
   useEffect(() => {
     if (!findOpen || !findQuery || searchResult.matches.length === 0) {
       setActiveMatchIdx(0);
@@ -376,8 +426,8 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
     }
     setActiveMatchIdx(0);
     const first = searchResult.matches[0];
-    if (first) scrollToLine(first.lineIdx + 1, false);
-  }, [findCase, findOpen, findQuery, findRegex, searchResult.matches, scrollToLine]);
+    if (first) scrollToLineRef.current(first.lineIdx + 1, false);
+  }, [findCase, findOpen, findQuery, findRegex, searchResult.matches]);
 
   const activeMatch =
     searchResult.matches.length > 0
@@ -417,7 +467,7 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
   // Scoped Mod+F / Mod+G keyboard listener when this file viewer is visible & active
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
-      const mod = platform === "macos" ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey;
+      const mod = isCodeViewerModShortcut(ev, platform, IS_MAC);
       if (!mod || ev.shiftKey || ev.altKey) return;
       const key = ev.key.toLowerCase();
       if (key !== "f" && key !== "g") return;
@@ -467,7 +517,7 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
     [findOpen, gotoOpen, selection],
   );
 
-  // Coalesced rAF scroll handler -> zero wasted React renders per subpixel
+  // Coalesced rAF scroll handler -> zero wasted React renders per subpixel (and zero setScrollTop in softWrap)
   const handleScroll = useCallback(() => {
     const el = scrollerRef.current;
     if (!el) return;
@@ -478,6 +528,11 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
       if (!cur) return;
       const nextTop = Math.max(0, cur.scrollTop);
       rememberFileScrollTop(fileKey, nextTop);
+      if (softWrapRef.current) {
+        const pastTop = nextTop > viewportHeightRef.current * 0.75;
+        setWrapScrolledPastTop((prev) => (prev === pastTop ? prev : pastTop));
+        return;
+      }
       setScrollTop((prev) => (Math.abs(prev - nextTop) >= 1 ? nextTop : prev));
     });
   }, [fileKey]);
@@ -503,7 +558,7 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
 
   const handleCopySelectionText = useCallback(async () => {
     if (!selection) return;
-    const snippet = extractLineRangeText(lines, selection.startLine, selection.endLine);
+    const snippet = extractLineRangeText(normalizedLines, selection.startLine, selection.endLine);
     const ok = await copyToClipboard(snippet);
     toast(
       ok
@@ -511,7 +566,7 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
         : "复制失败",
       !ok,
     );
-  }, [lines, selection, toast]);
+  }, [normalizedLines, selection, toast]);
 
   const handleCopySelectionRef = useCallback(async () => {
     if (!selection) return;
@@ -557,7 +612,7 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
     const sliceLines: string[] = [];
     const sliceIndices: number[] = [];
     for (let i = vWin.startIdx; i < vWin.endIdx; i += 1) {
-      const txt = lines[i] ?? "";
+      const txt = normalizedLines[i] ?? "";
       if (shouldHighlightLineLength(txt)) {
         sliceLines.push(txt);
         sliceIndices.push(i);
@@ -570,7 +625,48 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
       }
     }
     return map;
-  }, [codeLang, hasFullTokens, lines, softWrap, vWin.endIdx, vWin.startIdx]);
+  }, [codeLang, hasFullTokens, normalizedLines, softWrap, vWin.endIdx, vWin.startIdx]);
+
+  // Memoized syntax tokens for soft-wrap mode (zero per-render re-tokenization on wrap scroll/selection)
+  const wrapLineTokenCache = useMemo(
+    () => new Map<number, SyntaxToken[] | undefined>(),
+    [codeLang, normalizedLines],
+  );
+  const wrapTokensByLine = useMemo(() => {
+    if (!softWrap || hasFullTokens || codeLang === "plain" || totalLines === 0 || totalLines > 5_000) {
+      return null;
+    }
+    const map = new Map<number, SyntaxToken[]>();
+    const sliceLines: string[] = [];
+    const sliceIndices: number[] = [];
+    for (let i = 0; i < totalLines; i += 1) {
+      const txt = normalizedLines[i] ?? "";
+      if (shouldHighlightLineLength(txt)) {
+        sliceLines.push(txt);
+        sliceIndices.push(i);
+      }
+    }
+    if (sliceLines.length > 0) {
+      const lexed = tokenizeCodeLines(sliceLines, codeLang);
+      for (let j = 0; j < sliceIndices.length; j += 1) {
+        map.set(sliceIndices[j]!, lexed[j]!);
+      }
+    }
+    return map;
+  }, [codeLang, hasFullTokens, normalizedLines, softWrap, totalLines]);
+
+  const getWrappedLineTokens = useCallback(
+    (idx: number, lineText: string): readonly SyntaxToken[] | undefined => {
+      if (hasFullTokens) return tokenizedLines![idx];
+      if (codeLang === "plain" || !shouldHighlightLineLength(lineText)) return undefined;
+      if (wrapTokensByLine) return wrapTokensByLine.get(idx);
+      if (wrapLineTokenCache.has(idx)) return wrapLineTokenCache.get(idx);
+      const lexed = tokenizeCodeLines([lineText], codeLang)[0];
+      wrapLineTokenCache.set(idx, lexed);
+      return lexed;
+    },
+    [codeLang, hasFullTokens, tokenizedLines, wrapLineTokenCache, wrapTokensByLine],
+  );
 
   const minimapMarkers = useMemo(
     () =>
@@ -626,9 +722,9 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
     return chunks;
   }, [softWrap, totalLines]);
 
-  const modLabel = platform === "macos" ? "⌘" : "Ctrl+";
+  const modLabel = IS_MAC || platform === "macos" || platform === "h5-macos" ? "⌘" : "Ctrl+";
   const canvasHeight = vWin.totalHeight + TOP_PAD_PX + BOTTOM_PAD_PX;
-  const showBackToTop = scrollTop > viewportHeight * 0.75;
+  const showBackToTop = softWrap ? wrapScrolledPastTop : scrollTop > viewportHeight * 0.75;
 
   return (
     <div
@@ -800,13 +896,9 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
                   {Array.from({ length: chunk.end - chunk.start }, (_, offset) => {
                     const idx = chunk.start + offset;
                     const ln = idx + 1;
-                    const lineText = lines[idx] ?? "";
+                    const lineText = normalizedLines[idx] ?? "";
                     const { isHl, isSel, isPulse } = renderLineState(ln);
-                    const toks = hasFullTokens
-                      ? tokenizedLines![idx]
-                      : codeLang !== "plain" && shouldHighlightLineLength(lineText)
-                        ? tokenizeCodeLines([lineText], codeLang)[0]
-                        : undefined;
+                    const toks = getWrappedLineTokens(idx, lineText);
                     const lineMatches = searchResult.byLine.get(idx);
                     return (
                       <div
@@ -867,7 +959,7 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
                 <div className="cv-code-col">
                   {sliceIndices.map((idx) => {
                     const ln = idx + 1;
-                    const lineText = lines[idx] ?? "";
+                    const lineText = normalizedLines[idx] ?? "";
                     const { isHl, isSel, isPulse } = renderLineState(ln);
                     const toks = hasFullTokens
                       ? tokenizedLines![idx]
@@ -966,7 +1058,14 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
             className={`cv-footer-btn${softWrap ? " is-active" : ""}`}
             title="切换软换行显示"
             aria-pressed={softWrap}
-            onClick={() => setSoftWrap((v) => !v)}
+            onClick={() => {
+              if (softWrap && scrollerRef.current) {
+                setScrollTop(Math.max(0, scrollerRef.current.scrollTop));
+              } else if (!softWrap) {
+                setWrapScrolledPastTop(scrollTop > viewportHeight * 0.75);
+              }
+              setSoftWrap((v) => !v);
+            }}
           >
             <WrapText size={12} />
             <span>自动换行</span>

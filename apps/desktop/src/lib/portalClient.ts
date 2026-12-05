@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   DIRECT_PORTAL_FS_PREFIX,
+  type BrowserCursorOverlay,
   type HostPortalCapabilities,
   type PortalFileTicket,
   type PortalFramePayload,
@@ -392,10 +393,99 @@ export function getPortalWatcherSnapshotForTest(
   return { refs: cur.refs, hasDisposeTimer: cur.disposeTimer !== undefined };
 }
 
+const CURSOR_CLOCK_SKEW_CLAMP_MS = 500;
+const lastRawCursorByKey = new Map<string, { sig: string; normalizedAt: number }>();
+
+function rawCursorSignature(c: BrowserCursorOverlay): string {
+  return `${c.at}|${c.x}|${c.y}|${c.op ?? ""}|${c.label ?? ""}|${c.fromX ?? ""}|${c.fromY ?? ""}`;
+}
+
+function clearPortalCursorCache(portalId: string): void {
+  lastRawCursorByKey.delete(`${portalId}:aib`);
+  lastRawCursorByKey.delete(`${portalId}:cu`);
+}
+
+/**
+ * Normalizes a remote host's cursor timestamp against the local viewer's clock so
+ * cross-host clock skew (>500ms) never prematurely hides or freezes the virtual cursor.
+ * Unchanged cursor payloads reuse their cached normalized timestamp so idle cursors
+ * still expire cleanly instead of being artificially refreshed.
+ */
+export function normalizePortalCursorClock(
+  cursor: BrowserCursorOverlay | undefined,
+  prevNormalizedCursor: BrowserCursorOverlay | undefined,
+  cacheKey: string,
+  nowMs = Date.now(),
+): BrowserCursorOverlay | undefined {
+  if (!cursor) {
+    lastRawCursorByKey.delete(cacheKey);
+    return undefined;
+  }
+  const sig = rawCursorSignature(cursor);
+  const cached = lastRawCursorByKey.get(cacheKey);
+  if (cached && cached.sig === sig) {
+    return cursor.at === cached.normalizedAt ? cursor : { ...cursor, at: cached.normalizedAt };
+  }
+  if (
+    !cached &&
+    prevNormalizedCursor &&
+    prevNormalizedCursor.at === cursor.at &&
+    prevNormalizedCursor.x === cursor.x &&
+    prevNormalizedCursor.y === cursor.y &&
+    (prevNormalizedCursor.op ?? "") === (cursor.op ?? "")
+  ) {
+    lastRawCursorByKey.set(cacheKey, { sig, normalizedAt: prevNormalizedCursor.at });
+    return cursor;
+  }
+  const skew = Math.abs(nowMs - cursor.at);
+  const normalizedAt = !Number.isFinite(cursor.at) || skew > CURSOR_CLOCK_SKEW_CLAMP_MS ? nowMs : cursor.at;
+  lastRawCursorByKey.set(cacheKey, { sig, normalizedAt });
+  return normalizedAt === cursor.at ? cursor : { ...cursor, at: normalizedAt };
+}
+
+function normalizePortalItemCursors(
+  item: PortalItem,
+  prevItem: PortalItem | undefined,
+  isOpened: boolean,
+  nowMs = Date.now(),
+): PortalItem {
+  if (isOpened) {
+    clearPortalCursorCache(item.id);
+  }
+  const nextAibCursor = normalizePortalCursorClock(
+    item.aiBrowserCursor,
+    isOpened ? undefined : prevItem?.aiBrowserCursor,
+    `${item.id}:aib`,
+    nowMs,
+  );
+  const nextCuCursor = item.computerUse
+    ? normalizePortalCursorClock(
+        item.computerUse.cursor,
+        isOpened ? undefined : prevItem?.computerUse?.cursor,
+        `${item.id}:cu`,
+        nowMs,
+      )
+    : undefined;
+  if (!item.computerUse) {
+    lastRawCursorByKey.delete(`${item.id}:cu`);
+  }
+  const aibChanged = nextAibCursor !== item.aiBrowserCursor;
+  const cuChanged = Boolean(item.computerUse && nextCuCursor !== item.computerUse.cursor);
+  if (!aibChanged && !cuChanged) return item;
+  return {
+    ...item,
+    ...(aibChanged ? { aiBrowserCursor: nextAibCursor } : {}),
+    ...(cuChanged && item.computerUse
+      ? { computerUse: { ...item.computerUse, cursor: nextCuCursor } }
+      : {}),
+  };
+}
+
 export function resetPortalClientStateForTest(): void {
   unsupportedHostVersions.clear();
   closedPortals.clear();
   closedPortalTombstones.clear();
+  lastRawCursorByKey.clear();
   for (const w of hostPortalWatchers.values()) {
     if (w.disposeTimer !== undefined) {
       clearTimeout(w.disposeTimer);
@@ -491,6 +581,7 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
         : resolvedHostId && !item.hostId
           ? { ...item, hostId: resolvedHostId }
           : item;
+      clearPortalCursorCache(item.id);
       recordPortalClosedTombstone(resolvedHostId, item.id);
       setState((prev) => {
         if (!prev.itemsById[item.id] && !prev.framesById[item.id] && !prev.heartbeatsById[item.id]) return prev;
@@ -514,22 +605,29 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
         // Ignore stale post-close `updated` events so closed portals are never resurrected.
         return;
       }
+      const nowMs = Date.now();
       setState((prev) => {
         const dismissedIds = { ...prev.dismissedIds };
         const openSeqById = { ...prev.openSeqById };
         const openedAtById = { ...prev.openedAtById };
         const prevItem = prev.itemsById[item.id];
+        const normalizedItem = normalizePortalItemCursors(
+          item,
+          prevItem,
+          e.action === "opened",
+          nowMs,
+        );
         if (e.action === "opened") {
           delete dismissedIds[item.id];
           openSeqById[item.id] = (openSeqById[item.id] ?? 0) + 1;
-          openedAtById[item.id] = e.at ?? item.updatedAt ?? Date.now();
+          openedAtById[item.id] = e.at ?? normalizedItem.updatedAt ?? nowMs;
         } else if (openedAtById[item.id] === undefined) {
-          openedAtById[item.id] = prevItem?.updatedAt ?? item.updatedAt ?? item.createdAt;
+          openedAtById[item.id] = prevItem?.updatedAt ?? normalizedItem.updatedAt ?? normalizedItem.createdAt;
         }
         const storedItem =
           e.action === "opened" || !prevItem
-            ? item
-            : { ...item, updatedAt: prevItem.updatedAt };
+            ? normalizedItem
+            : { ...normalizedItem, updatedAt: prevItem.updatedAt };
         return {
           ...prev,
           itemsById: { ...prev.itemsById, [item.id]: storedItem },
@@ -894,6 +992,7 @@ export async function openPortalSurface(
 export async function closePortalSurface(hostId: string, portalId: string): Promise<void> {
   logger.info("portal", "portal.close", { portalId });
   const prevItem = state.itemsById[portalId];
+  clearPortalCursorCache(portalId);
   recordPortalClosedTombstone(hostId, portalId);
   await rpcCall(hostId, "portal.close", { portalId }).catch(() => {});
   setState((prev) => {
@@ -1062,6 +1161,7 @@ export function markPortalClosed(hostId: string, portalId: string): void {
   const key = closedKey(hostId, portalId);
   if (closedPortals.has(key)) return;
   const prevItem = state.itemsById[portalId];
+  clearPortalCursorCache(portalId);
   recordPortalClosedTombstone(hostId, portalId);
   setState((prev) => {
     if (!prev.itemsById[portalId] && !prev.framesById[portalId] && !prev.heartbeatsById[portalId]) return prev;

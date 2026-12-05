@@ -5,8 +5,6 @@ import type { ContainedFrameRect } from "../lib/portalStageCoords";
 import "../styles/ai-browser.css";
 
 export const AI_CURSOR_STALE_MS = 5_500;
-const TRAIL_MAX_POINTS = 5;
-const TRAIL_POINT_MAX_AGE_MS = 2_600;
 const MOVE_TELEMETRY_THROTTLE_MS = 500;
 const BURST_TELEMETRY_THROTTLE_MS = 250;
 
@@ -29,12 +27,6 @@ export interface AiBrowserCursorOverlayProps {
 }
 
 export type CursorOpKind = "click" | "dblclick" | "type" | "scroll" | "drag" | "hover" | "move";
-
-interface TrailPoint {
-  nx: number;
-  ny: number;
-  at: number;
-}
 
 interface ProjectedCursor {
   nx: number;
@@ -193,9 +185,10 @@ function telemetrySurface(surface: AiBrowserCursorSurface): "tab" | "pip" | "hub
 }
 
 /**
- * Unified Virtual AI Cursor + Motion Trail + Target Spotlight + Operation Feedback
- * shared across all 3 AI Browser surfaces (`full` tab pane, `pip` floating window,
- * and `hub` preview cards).
+ * Unified Smooth Virtual AI Cursor + Target Spotlight + Click/Type/Scroll Feedback
+ * shared across AI Browser (`full` tab pane, `pip` floating window, `hub` preview)
+ * and OpenCU Computer Use stages. Renders ONLY the animated virtual pointer and
+ * crisp click/action micro-animations (zero trail lines or drag polylines).
  */
 export function AiBrowserCursorOverlay({
   cursor,
@@ -204,19 +197,16 @@ export function AiBrowserCursorOverlay({
   surface,
   spaceId,
   portalId,
-  pageKey,
+  pageKey: _pageKey,
   hidden = false,
 }: AiBrowserCursorOverlayProps) {
   const [docHidden, setDocHidden] = useState<boolean>(
     typeof document !== "undefined" ? Boolean(document.hidden) : false,
   );
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
-  const [trail, setTrail] = useState<TrailPoint[]>([]);
 
   // Telemetry & state-transition refs
   const wasVisibleRef = useRef(false);
-  const prevPageKeyRef = useRef(pageKey);
-  const prevScopeKeyRef = useRef(`${spaceId ?? ""}\u0000${portalId ?? ""}`);
   const nonWorkingEnteredAtRef = useRef<number | null>(
     ownership && ownership !== "agentWorking" ? Date.now() : null,
   );
@@ -224,7 +214,6 @@ export function AiBrowserCursorOverlay({
   const lastMoveTelemetryAtRef = useRef<number>(0);
   const movesInWindowRef = useRef<number>(0);
   const lastBurstTelemetryAtRef = useRef<number>(0);
-  const lastRecordedCursorSigRef = useRef<string>("");
   const lastIdentityRef = useRef({ surface, spaceId, portalId });
   lastIdentityRef.current = { surface, spaceId, portalId };
 
@@ -270,43 +259,6 @@ export function AiBrowserCursorOverlay({
     if (!visible || !cursor) return null;
     return projectCursorToStage(cursor, stageRect, surface);
   }, [cursor, stageRect, surface, visible]);
-
-  // Immediately clear trail & suppress on ownership exit, pageKey switch, space switch, or expiry
-  useEffect(() => {
-    const scopeKey = `${spaceId ?? ""}\u0000${portalId ?? ""}`;
-    const pageChanged = prevPageKeyRef.current !== pageKey;
-    const scopeChanged = prevScopeKeyRef.current !== scopeKey;
-    prevPageKeyRef.current = pageKey;
-    prevScopeKeyRef.current = scopeKey;
-
-    if (!visible || !projected || !cursor || pageChanged || scopeChanged) {
-      lastRecordedCursorSigRef.current = "";
-      setTrail((prev) => (prev.length === 0 ? prev : []));
-      if (!visible || !projected || !cursor) return;
-    }
-
-    const sig = `${cursor.at}:${projected.nx.toFixed(4)}:${projected.ny.toFixed(4)}:${projected.opKind}`;
-    if (lastRecordedCursorSigRef.current === sig) return;
-    lastRecordedCursorSigRef.current = sig;
-
-    setTrail((prev) => {
-      const base = prev.filter((pt) => cursor.at - pt.at <= TRAIL_POINT_MAX_AGE_MS);
-      const next = base.slice();
-      if (projected.from) {
-        const last = next[next.length - 1];
-        if (!last || Math.hypot(last.nx - projected.from.nx, last.ny - projected.from.ny) > 0.004) {
-          next.push({ nx: projected.from.nx, ny: projected.from.ny, at: Math.max(0, cursor.at - 120) });
-        }
-      }
-      const tail = next[next.length - 1];
-      if (!tail || Math.hypot(tail.nx - projected.nx, tail.ny - projected.ny) >= 0.002) {
-        next.push({ nx: projected.nx, ny: projected.ny, at: cursor.at });
-      } else {
-        next[next.length - 1] = { nx: projected.nx, ny: projected.ny, at: cursor.at };
-      }
-      return next.length > TRAIL_MAX_POINTS ? next.slice(-TRAIL_MAX_POINTS) : next;
-    });
-  }, [cursor, pageKey, portalId, projected, spaceId, visible]);
 
   // Structured throttled telemetry (no-op in SSR)
   useEffect(() => {
@@ -367,7 +319,7 @@ export function AiBrowserCursorOverlay({
           x: Math.round(projected.x),
           y: Math.round(projected.y),
           count: moves,
-          detail: `trail=${trail.length}`,
+          detail: `op=${projected.opKind}`,
         });
       }
 
@@ -415,7 +367,7 @@ export function AiBrowserCursorOverlay({
         reason,
       });
     }
-  }, [cursor, ownership, portalId, projected, spaceId, surface, trail.length, visible]);
+  }, [cursor, ownership, portalId, projected, spaceId, surface, visible]);
 
   // Emit clear on unmount if overlay was active
   useEffect(() => {
@@ -441,32 +393,15 @@ export function AiBrowserCursorOverlay({
   }
 
   const stageLeft = safeFinite(stageRect.left, 0);
-  const stageTop = safeFinite(stageRect.top, 0);
   const stageW = stageRect.width;
-  const stageH = stageRect.height;
-
-  // Build projected trail polyline points (prepend drag origin if SSR/first render has no history yet)
-  const renderedTrail: Array<{ x: number; y: number }> = [];
-  if (trail.length >= 2) {
-    for (const pt of trail) {
-      renderedTrail.push({
-        x: stageLeft + pt.nx * stageW,
-        y: stageTop + pt.ny * stageH,
-      });
-    }
-  } else if (projected.from) {
-    renderedTrail.push({ x: projected.from.x, y: projected.from.y });
-    renderedTrail.push({ x: projected.x, y: projected.y });
-  }
 
   const pointerScale = surface === "hub" ? 0.72 : surface === "pip" ? 0.84 : 1;
   const ptrW = Math.round(20 * pointerScale);
   const ptrH = Math.round(22 * pointerScale);
   const flipPillLeft = projected.x > stageLeft + stageW - (surface === "pip" ? 96 : 136);
-  const dragOrigin =
-    projected.opKind === "drag"
-      ? projected.from ?? (renderedTrail.length >= 2 ? renderedTrail[0] : undefined)
-      : undefined;
+  const isClickOp = projected.opKind === "click";
+  const isDblClickOp = projected.opKind === "dblclick";
+  const pointerSvgKey = isClickOp || isDblClickOp ? `ptr-${projected.opKind}-${cursor.at}` : "ptr";
 
   return (
     <div
@@ -487,79 +422,18 @@ export function AiBrowserCursorOverlay({
         />
       ) : null}
 
-      {renderedTrail.length >= 2 || dragOrigin ? (
-        <svg className="aib-ghost-trail" aria-hidden="true">
-          {renderedTrail.length >= 2
-            ? renderedTrail.slice(1).map((pt, idx) => {
-                const prev = renderedTrail[idx]!;
-                const t = (idx + 1) / (renderedTrail.length - 1);
-                const strokeWidth = (surface === "hub" ? 1.2 : 1.5) + t * (surface === "full" ? 2.1 : 1.4);
-                const opacity = Number((0.14 + t * 0.52).toFixed(2));
-                const strokeToken =
-                  t > 0.66 ? "var(--syn-tag)" : t > 0.33 ? "var(--lav)" : "var(--sky-text)";
-                return (
-                  <line
-                    key={`seg-${idx}`}
-                    x1={prev.x}
-                    y1={prev.y}
-                    x2={pt.x}
-                    y2={pt.y}
-                    stroke={strokeToken}
-                    strokeOpacity={opacity}
-                    strokeWidth={strokeWidth}
-                    strokeLinecap="round"
-                  />
-                );
-              })
-            : null}
-          {renderedTrail.slice(0, -1).map((pt, idx) => {
-            const t = (idx + 1) / renderedTrail.length;
-            return (
-              <circle
-                key={`dot-${idx}`}
-                cx={pt.x}
-                cy={pt.y}
-                r={surface === "hub" ? 1.5 : 2 + t * 1.1}
-                fill="var(--lav)"
-                fillOpacity={Number((0.18 + t * 0.38).toFixed(2))}
-              />
-            );
-          })}
-          {dragOrigin ? (
-            <>
-              <circle
-                cx={dragOrigin.x}
-                cy={dragOrigin.y}
-                r={surface === "hub" ? 2.5 : 3.5}
-                fill="var(--surface)"
-                stroke="var(--syn-tag)"
-                strokeWidth={1.6}
-              />
-              <line
-                className="aib-ghost-drag-line"
-                x1={dragOrigin.x}
-                y1={dragOrigin.y}
-                x2={projected.x}
-                y2={projected.y}
-                stroke="var(--primary)"
-                strokeWidth={surface === "hub" ? 1.4 : 2}
-                strokeDasharray="5 4"
-                strokeLinecap="round"
-              />
-            </>
-          ) : null}
-        </svg>
-      ) : null}
-
-      {projected.opKind === "click" ? (
+      {isClickOp ? (
         <span
           key={`click-${cursor.at}`}
-          className="aib-ghost-ripple"
+          className="aib-ghost-click-wrap"
           style={{ left: `${projected.x}px`, top: `${projected.y}px` }}
-        />
+        >
+          <span className="aib-ghost-ripple is-outer" />
+          <span className="aib-ghost-ripple is-inner" />
+        </span>
       ) : null}
 
-      {projected.opKind === "dblclick" ? (
+      {isDblClickOp ? (
         <span
           key={`dbl-${cursor.at}`}
           className="aib-ghost-dbl-wrap"
@@ -595,7 +469,14 @@ export function AiBrowserCursorOverlay({
           top: `${projected.y}px`,
         }}
       >
-        <svg width={ptrW} height={ptrH} viewBox="0 0 20 22" fill="none" className="aib-ghost-svg">
+        <svg
+          key={pointerSvgKey}
+          width={ptrW}
+          height={ptrH}
+          viewBox="0 0 20 22"
+          fill="none"
+          className={`aib-ghost-svg${isClickOp ? " is-pressing" : ""}${isDblClickOp ? " is-dblpress" : ""}`}
+        >
           <path
             d="M2.5 1.8L17.4 10.6L10.3 12.1L7.3 19.2L2.5 1.8Z"
             fill="var(--primary)"

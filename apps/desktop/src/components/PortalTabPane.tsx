@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   AppWindow,
   Clock,
   Compass,
@@ -7,11 +8,17 @@ import {
   FileCode2,
   FolderSearch,
   Globe,
+  Hand,
   Maximize2,
+  Monitor,
+  OctagonX,
+  Play,
   RefreshCw,
+  Smartphone,
   Trash2,
 } from "lucide-react";
-import type { Agent, PortalInputAction, PortalItem } from "@herdr-pocket/protocol";
+import type { Agent, BrowserSpaceOwnership, PortalInputAction, PortalItem } from "@herdr-pocket/protocol";
+import { COMPUTER_USE_UPSTREAM_REPO, formatComputerUseModeLabel } from "../lib/aiBrowserPip";
 import { openExternalUrl } from "../lib/bridge";
 import {
   capturePortalFrameOnce,
@@ -22,12 +29,22 @@ import {
   subscribeAgentPortalUpdates,
   subscribePortalFrames,
 } from "../lib/portalClient";
+import type { ContainedFrameRect } from "../lib/portalStageCoords";
+import { rpcCall } from "../lib/relay";
 import { relTime } from "../lib/store";
 import { FileViewer } from "../views/WorkbenchView";
+import {
+  AI_CURSOR_STALE_MS,
+  AiBrowserCursorOverlay,
+  isAiCursorOverlayVisible,
+} from "./AiBrowserCursorOverlay";
 import { PocketButton, PocketIconButton, useToast } from "./PocketUI";
 import { PortalRemoteStage, type RemoteControlMode } from "./PortalRemoteStage";
 
 function portalTabIcon(it: PortalItem) {
+  if (it.computerUse) {
+    return it.computerUse.platform === "android" ? <Smartphone size={13} /> : <Monitor size={13} />;
+  }
   if (it.egoSpace) return <Compass size={13} />;
   if (it.kind === "browser") return <Globe size={13} />;
   if (it.kind === "window") return <AppWindow size={13} />;
@@ -62,24 +79,50 @@ export function PortalTabPane({
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [retrying, setRetrying] = useState(false);
+  const [cuBusy, setCuBusy] = useState(false);
+  const [cursorTick, setCursorTick] = useState<number>(() => Date.now());
 
   useEffect(() => subscribeAgentPortalUpdates(hostId, agentKey), [agentKey, hostId]);
 
   const items = useMemo(() => {
+    const cuSessionFromKey = agentKey.startsWith("cu:") ? agentKey.slice(3) : "";
     return Object.values(itemsById)
-      .filter((it) => it.hostId === hostId && it.agentKey === agentKey)
+      .filter(
+        (it) =>
+          it.hostId === hostId &&
+          (it.agentKey === agentKey ||
+            (activePortalId && it.id === activePortalId) ||
+            (cuSessionFromKey && it.computerUse?.sessionId === cuSessionFromKey)),
+      )
       .sort(
         (a, b) =>
           (openedAtById[b.id] ?? b.updatedAt ?? b.createdAt) -
             (openedAtById[a.id] ?? a.updatedAt ?? a.createdAt) || a.id.localeCompare(b.id),
       );
-  }, [agentKey, hostId, itemsById, openedAtById]);
+  }, [activePortalId, agentKey, hostId, itemsById, openedAtById]);
 
   const active = useMemo(
     () => (activePortalId ? items.find((i) => i.id === activePortalId) : undefined) ?? items[0],
     [activePortalId, items],
   );
   const frame = active ? framesById[active.id] : undefined;
+  const cu = active?.computerUse;
+  const cuCursorOwnership: BrowserSpaceOwnership | undefined = cu
+    ? cu.ownership === "stoppedByPerson"
+      ? "user"
+      : cu.ownership
+    : undefined;
+
+  useEffect(() => {
+    const c = cu?.cursor;
+    if (!c || cu?.ownership !== "agentWorking") return;
+    const now = Date.now();
+    setCursorTick(now);
+    const remaining = AI_CURSOR_STALE_MS - Math.max(0, now - c.at);
+    if (remaining <= 0) return;
+    const t = setTimeout(() => setCursorTick(Date.now()), remaining + 32);
+    return () => clearTimeout(t);
+  }, [cu?.cursor?.at, cu?.ownership]);
 
   useEffect(() => {
     if (!active || !active.canInteract) return;
@@ -91,6 +134,55 @@ export function PortalTabPane({
     return sendPortalInput(active.hostId, active.id, input).catch(() => {});
   };
 
+  const handleCuAction = useCallback(
+    async (action: "takeover" | "resume" | "stop") => {
+      if (!active || !cu || cuBusy) return;
+      setCuBusy(true);
+      try {
+        if (action === "takeover") {
+          await rpcCall(active.hostId, "cu.takeover", { sessionId: cu.sessionId, actor: "user" });
+        } else if (action === "resume") {
+          await rpcCall(active.hostId, "cu.resume", { sessionId: cu.sessionId, actor: "user" });
+        } else {
+          await rpcCall(active.hostId, "cu.stop", { sessionId: cu.sessionId, actor: "user" });
+        }
+      } catch (err) {
+        const verb = action === "takeover" ? "接管" : action === "resume" ? "交还 AI" : "停止";
+        toast(`${verb}失败：${err instanceof Error ? err.message : String(err)}`, true);
+      } finally {
+        setCuBusy(false);
+      }
+    },
+    [active, cu, cuBusy, toast],
+  );
+
+  const showCuGhostCursor = Boolean(
+    cu &&
+      isAiCursorOverlayVisible({
+        cursor: cu.cursor,
+        ownership: cuCursorOwnership,
+        nowMs: cursorTick,
+      }),
+  );
+
+  const renderCuCursorOverlay = useCallback(
+    (stageRect: ContainedFrameRect) => {
+      if (!active?.computerUse) return null;
+      const cuState = active.computerUse;
+      return (
+        <AiBrowserCursorOverlay
+          cursor={cuState.cursor}
+          ownership={cuState.ownership === "stoppedByPerson" ? "user" : cuState.ownership}
+          stageRect={stageRect}
+          surface="full"
+          spaceId={cuState.sessionId}
+          portalId={active.id}
+        />
+      );
+    },
+    [active],
+  );
+
   if (items.length === 0) {
     return (
       <div className="portal-tab-empty">
@@ -100,6 +192,26 @@ export function PortalTabPane({
       </div>
     );
   }
+
+  const cuModeLabel = cu ? formatComputerUseModeLabel(cu.platform, cu.mode) : "";
+  const cuStatusLabel = cu
+    ? cu.ownership === "stoppedByPerson"
+      ? "已紧急停止"
+      : cu.ownership === "agentHandoff"
+        ? "等你接管"
+        : cu.ownership === "agentWorking"
+          ? "AI 操作中"
+          : "已接管"
+    : "";
+  const cuStatusClass = cu
+    ? cu.ownership === "stoppedByPerson"
+      ? " is-stopped"
+      : cu.ownership === "agentHandoff"
+        ? " is-handoff"
+        : cu.ownership === "agentWorking"
+          ? " is-working"
+          : " is-user"
+    : "";
 
   return (
     <div className="portal-tab-pane">
@@ -152,13 +264,62 @@ export function PortalTabPane({
         ) : null}
       </div>
 
+      {cu ? (
+        <div className="portal-cu-bar" data-testid="portal-tab-cu-bar">
+          <div className="portal-cu-group">
+            <span className={`portal-cu-pill${cuStatusClass}`}>{cuStatusLabel}</span>
+            <span className="portal-cu-pill">{cuModeLabel}</span>
+            {cu.targetApp ? <span className="portal-cu-pill mono">{cu.targetApp}</span> : null}
+            {cu.consentPending ? (
+              <span className="portal-cu-pill is-handoff" title={cu.consentPending.windowTitle || cu.consentPending.app}>
+                <AlertTriangle size={11} />
+                <span>等待授权 · {cu.consentPending.app}</span>
+              </span>
+            ) : null}
+          </div>
+          <div className="portal-cu-group">
+            {cu.ownership === "agentWorking" || cu.ownership === "agentHandoff" ? (
+              <PocketButton size="sm" variant="soft" disabled={cuBusy} onClick={() => void handleCuAction("takeover")}>
+                <Hand size={12} />
+                <span>接管</span>
+              </PocketButton>
+            ) : (
+              <PocketButton size="sm" variant="soft" disabled={cuBusy} onClick={() => void handleCuAction("resume")}>
+                <Play size={12} />
+                <span>交还 AI</span>
+              </PocketButton>
+            )}
+            <PocketButton
+              size="sm"
+              variant="danger"
+              disabled={cuBusy || cu.ownership === "stoppedByPerson"}
+              onClick={() => void handleCuAction("stop")}
+            >
+              <OctagonX size={12} />
+              <span>停止</span>
+            </PocketButton>
+            <button
+              type="button"
+              className="portal-cu-attribution"
+              title="Powered by Daily-AC/opencu (MIT)"
+              onClick={() => void openExternalUrl(cu.upstreamRepoUrl || COMPUTER_USE_UPSTREAM_REPO)}
+            >
+              <span>Daily-AC/opencu · MIT</span>
+              <ExternalLink size={10} />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {active && (active.kind === "browser" || active.kind === "window") ? (
         <div className="portal-tab-stage-wrap">
           <PortalRemoteStage
             item={active}
             frame={frame}
             controlMode={controlMode}
-            showRemoteCursor
+            showRemoteCursor={!showCuGhostCursor}
+            hasExternalGhostPointer={showCuGhostCursor}
+            agentCursorActive={showCuGhostCursor}
             zoom={zoom}
             pan={pan}
             onPanChange={setPan}
@@ -166,6 +327,7 @@ export function PortalTabPane({
             latchedMods={[]}
             onConsumeLatchedMods={() => {}}
             onSendInput={handleSendInput}
+            renderStageOverlay={cu ? renderCuCursorOverlay : undefined}
             placeholder={
               <div className="portal-stage-placeholder">
                 {portalTabIcon(active)}

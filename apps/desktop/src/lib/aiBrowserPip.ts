@@ -15,6 +15,8 @@ export interface FloatingAiBrowserLeafLike {
     spaceId?: string;
     url?: string;
     agentKey?: string;
+    activePortalId?: string;
+    portalId?: string;
   } | null;
 }
 
@@ -25,6 +27,29 @@ export interface FloatingAiBrowserTabLike {
   spaceId?: string;
   url?: string;
   agentKey?: string;
+  activePortalId?: string;
+  portalId?: string;
+}
+
+export const COMPUTER_USE_UPSTREAM_REPO = "https://github.com/Daily-AC/opencu";
+
+/** Human-readable Chinese platform/mode label for OpenCU Computer Use surfaces. */
+export function formatComputerUseModeLabel(platform?: string, mode?: string): string {
+  if (platform === "android") return "Android 虚拟屏";
+  if (platform === "macos") {
+    if (mode === "agent-desktop") return "macOS 虚拟桌面";
+    if (mode === "foreground") return "macOS 前台";
+    return "macOS 后台";
+  }
+  if (platform === "windows") {
+    if (mode === "agent-desktop") return "Windows 虚拟桌面";
+    if (mode === "foreground") return "Windows 前台";
+    return "Windows 后台";
+  }
+  if (platform === "linux") {
+    return mode === "agent-desktop" ? "Linux 虚拟桌面" : "Linux X11";
+  }
+  return "桌面操作";
 }
 
 export interface SelectFloatingAiBrowserInput<
@@ -125,15 +150,49 @@ export function matchesFloatingAgentScope(
   return false;
 }
 
+interface ParsedComputerUseState {
+  sessionId: string;
+  ownership: unknown;
+  platform?: string;
+}
+
+function readComputerUse(item: Record<string, unknown>): ParsedComputerUseState | null {
+  const raw = item.computerUse;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const cu = raw as Record<string, unknown>;
+  const sessionId = typeof cu.sessionId === "string" ? cu.sessionId.trim() : "";
+  if (!sessionId) return null;
+  return {
+    sessionId,
+    ownership: cu.ownership,
+    ...(typeof cu.platform === "string" ? { platform: cu.platform } : {}),
+  };
+}
+
 function isAiActiveOwnership(ownership: unknown): boolean {
   return ownership === "agentWorking" || ownership === "agentHandoff";
 }
 
+function isComputerUseVisibleOwnership(ownership: unknown): boolean {
+  return (
+    ownership === "agentWorking" ||
+    ownership === "agentHandoff" ||
+    ownership === "user" ||
+    ownership === "stoppedByPerson"
+  );
+}
+
+function effectiveOwnershipOf(item: Record<string, unknown>): unknown {
+  const cu = readComputerUse(item);
+  return cu ? cu.ownership : item.aiBrowserOwnership;
+}
+
 function priorityRank(item: Record<string, unknown>): number {
-  const ownership = item.aiBrowserOwnership;
+  const ownership = effectiveOwnershipOf(item);
   if (ownership === "agentHandoff") return 0;
   if (ownership === "agentWorking") return 1;
-  return 2;
+  if (ownership === "stoppedByPerson") return 2;
+  return 3;
 }
 
 function updatedAtOf(item: Record<string, unknown>): number {
@@ -142,18 +201,21 @@ function updatedAtOf(item: Record<string, unknown>): number {
 }
 
 /**
- * Selects which AI browser portal items should surface in the workspace-level
- * top-right floating PiP card.
+ * Selects which AI browser and OpenCU Computer Use portal items should surface in
+ * the workspace-level upper-right floating PiP card.
  *
- * - Surfaces CLI / unattributed (`agentKey === undefined`) and cross-agent
- *   AI browser spaces whenever `aiBrowserOwnership` is `agentWorking` or
- *   `agentHandoff`, or when explicitly pinned.
- * - Excludes any `(hostId, spaceId)` already open inside a visible `ai-browser` leaf.
+ * - Surfaces CLI / unattributed (`agentKey === undefined`) and scoped active-agent
+ *   AI browser spaces (`agentWorking`/`agentHandoff`) and OpenCU `computerUse`
+ *   sessions (`agentWorking`/`agentHandoff`/`user`/`stoppedByPerson`), plus pinned items.
+ * - Excludes any `(hostId, spaceId)` already open inside a visible `ai-browser` leaf
+ *   and any Computer Use portal already open inside a visible `portal` leaf.
+ * - Derives active agent scope strictly from `visibleLeaves` whenever `visibleLeaves.length > 0`
+ *   (preventing stale `activeTab.agentKey` leakage after closing panes in 3-pane splits).
  * - Hides cleanly when desktop overlays or modals are open.
  * - Yields `{ items: [], occludedByNative: true }` when an OS-native WKWebView /
  *   CEF NSView surface occupies the stage.
- * - Keeps dismissed `agentWorking` spaces hidden until ownership transitions to
- *   `agentHandoff` or `openSeqById[id]` exceeds `dismissedById[id]`.
+ * - Keeps dismissed spaces hidden until ownership transitions to `agentHandoff` or
+ *   `openSeqById[id]` exceeds `dismissedById[id]`.
  */
 export function selectFloatingAiBrowserItems<
   T extends Record<string, unknown> = Record<string, unknown>,
@@ -167,11 +229,15 @@ export function selectFloatingAiBrowserItems<
   }
 
   const visibleAiSpaceKeys = new Set<string>();
-  if (Array.isArray(input.visibleLeaves)) {
-    for (const leaf of input.visibleLeaves) {
+  const visiblePortalIds = new Set<string>();
+  const visibleUnscopedPortalAgents = new Set<string>();
+  const hasVisibleLeaves = Array.isArray(input.visibleLeaves) && input.visibleLeaves.length > 0;
+
+  if (hasVisibleLeaves) {
+    for (const leaf of input.visibleLeaves!) {
       const content = leaf?.content;
+      if (!content) continue;
       if (
-        content &&
         content.kind === "ai-browser" &&
         typeof content.hostId === "string" &&
         typeof content.spaceId === "string" &&
@@ -179,6 +245,19 @@ export function selectFloatingAiBrowserItems<
         content.spaceId
       ) {
         visibleAiSpaceKeys.add(`${content.hostId}:${content.spaceId}`);
+      } else if (content.kind === "portal") {
+        const pid =
+          (typeof content.activePortalId === "string" && content.activePortalId.trim()) ||
+          (typeof content.portalId === "string" && content.portalId.trim()) ||
+          "";
+        const pHost = typeof content.hostId === "string" ? content.hostId.trim() : "";
+        const pAgent = typeof content.agentKey === "string" ? content.agentKey.trim() : "";
+        if (pid) {
+          visiblePortalIds.add(pid);
+          if (pHost) visiblePortalIds.add(`${pHost}:${pid}`);
+        } else if (pHost && pAgent) {
+          visibleUnscopedPortalAgents.add(`${pHost}:${pAgent}`);
+        }
       }
     }
   }
@@ -192,6 +271,24 @@ export function selectFloatingAiBrowserItems<
   ) {
     visibleAiSpaceKeys.add(`${input.activeTab.hostId}:${input.activeTab.spaceId}`);
   }
+  if (
+    visiblePortalIds.size === 0 &&
+    visibleUnscopedPortalAgents.size === 0 &&
+    input.activeTab?.kind === "portal"
+  ) {
+    const pid =
+      (typeof input.activeTab.activePortalId === "string" && input.activeTab.activePortalId.trim()) ||
+      (typeof input.activeTab.portalId === "string" && input.activeTab.portalId.trim()) ||
+      "";
+    const pHost = typeof input.activeTab.hostId === "string" ? input.activeTab.hostId.trim() : "";
+    const pAgent = typeof input.activeTab.agentKey === "string" ? input.activeTab.agentKey.trim() : "";
+    if (pid) {
+      visiblePortalIds.add(pid);
+      if (pHost) visiblePortalIds.add(`${pHost}:${pid}`);
+    } else if (pHost && pAgent) {
+      visibleUnscopedPortalAgents.add(`${pHost}:${pAgent}`);
+    }
+  }
 
   const activeAgentKeys = new Set<string>();
   if (input.activeAgentKeys) {
@@ -201,21 +298,23 @@ export function selectFloatingAiBrowserItems<
       }
     }
   }
-  if (typeof input.activeTab?.agentKey === "string" && input.activeTab.agentKey.trim()) {
-    activeAgentKeys.add(input.activeTab.agentKey.trim());
-  }
-  if (Array.isArray(input.visibleLeaves)) {
-    for (const leaf of input.visibleLeaves) {
+  if (hasVisibleLeaves) {
+    for (const leaf of input.visibleLeaves!) {
       const content = leaf?.content;
       if (
         content &&
-        content.kind === "agent" &&
+        (content.kind === "agent" ||
+          content.kind === "file" ||
+          content.kind === "diff" ||
+          content.kind === "portal") &&
         typeof content.agentKey === "string" &&
         content.agentKey.trim()
       ) {
         activeAgentKeys.add(content.agentKey.trim());
       }
     }
+  } else if (typeof input.activeTab?.agentKey === "string" && input.activeTab.agentKey.trim()) {
+    activeAgentKeys.add(input.activeTab.agentKey.trim());
   }
 
   const dismissedById = input.dismissedById ?? {};
@@ -226,38 +325,54 @@ export function selectFloatingAiBrowserItems<
   const suppressedByScope: SuppressedFloatingAiBrowserItem[] = [];
   for (const item of input.portalItems) {
     if (!item || typeof item !== "object") continue;
+    const cu = readComputerUse(item);
     const spaceId =
       typeof item.aiBrowserSpaceId === "string" ? item.aiBrowserSpaceId.trim() : "";
-    if (!spaceId) continue;
+    if (!spaceId && !cu) continue;
 
     const hostId = typeof item.hostId === "string" ? item.hostId.trim() : "";
-    if (hostId && visibleAiSpaceKeys.has(`${hostId}:${spaceId}`)) {
-      continue;
-    }
-
     const id = typeof item.id === "string" ? item.id : "";
-    const ownership = item.aiBrowserOwnership;
-    const isPinned = Boolean(id && pinnedIds?.has(id));
-    if (!isAiActiveOwnership(ownership) && !isPinned) {
-      continue;
-    }
-
     const itemAgentKey =
       typeof item.agentKey === "string" && item.agentKey.trim()
         ? item.agentKey.trim()
         : undefined;
 
+    if (spaceId && hostId && visibleAiSpaceKeys.has(`${hostId}:${spaceId}`)) {
+      continue;
+    }
+    if (cu) {
+      const openInPortalLeaf =
+        Boolean(id && (visiblePortalIds.has(id) || (hostId && visiblePortalIds.has(`${hostId}:${id}`)))) ||
+        Boolean(hostId && itemAgentKey && visibleUnscopedPortalAgents.has(`${hostId}:${itemAgentKey}`));
+      if (openInPortalLeaf) {
+        continue;
+      }
+    }
+
+    const ownership = cu ? cu.ownership : item.aiBrowserOwnership;
+    const isPinned = Boolean(id && pinnedIds?.has(id));
+    if (cu) {
+      if (!isComputerUseVisibleOwnership(ownership) && !isPinned) {
+        continue;
+      }
+    } else if (!isAiActiveOwnership(ownership) && !isPinned) {
+      continue;
+    }
+
     // Per-instance PiP scoping: when an active agent scope is present, filter attributed
-    // `agentWorking` portals belonging to a different agent instance, while always keeping
+    // working portals belonging to a different agent instance, while always keeping
     // matching agents, unattributed CLI (`!itemAgentKey`), urgent `agentHandoff`, and pinned items.
+    const shouldScopeFilter = cu
+      ? ownership !== "agentHandoff"
+      : ownership === "agentWorking";
     if (
       activeAgentKeys.size > 0 &&
       !isPinned &&
-      ownership === "agentWorking" &&
+      shouldScopeFilter &&
       itemAgentKey !== undefined &&
       !matchesFloatingAgentScope(hostId, itemAgentKey, activeAgentKeys)
     ) {
-      suppressedByScope.push({ id, spaceId, itemAgentKey });
+      suppressedByScope.push({ id, spaceId: spaceId || cu?.sessionId || "", itemAgentKey });
       continue;
     }
 

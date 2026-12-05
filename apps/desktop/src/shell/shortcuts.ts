@@ -1,10 +1,59 @@
 import { detectPlatform } from "../lib/bridge";
 
+interface NavigatorPlatformLike {
+  userAgentData?: { platform?: string };
+  platform?: string;
+  userAgent?: string;
+}
+
+/**
+ * Detects macOS across both Tauri desktop (`detectPlatform() === "macos"`) and Web/H5
+ * browsers (`navigator.userAgentData?.platform`, `navigator.platform`, `navigator.userAgent`),
+ * excluding iOS/iPadOS/Android UAs that include `"like Mac OS X"`.
+ */
+export function detectIsMac(
+  nav?: NavigatorPlatformLike | null,
+  platformOverride?: string,
+): boolean {
+  const platform = platformOverride !== undefined ? platformOverride : detectPlatform();
+  if (platform === "macos" || platform === "h5-macos") return true;
+  if (platform === "windows" || platform === "linux" || platform === "android" || platform === "ios" || platform === "openharmony") {
+    return false;
+  }
+  const target: NavigatorPlatformLike | null =
+    nav !== undefined
+      ? nav
+      : typeof navigator !== "undefined"
+        ? (navigator as unknown as NavigatorPlatformLike)
+        : null;
+  if (!target) return false;
+  const uadPlatform = (target.userAgentData?.platform ?? "").toLowerCase();
+  if (uadPlatform) {
+    if (uadPlatform.includes("mac")) return true;
+    if (
+      uadPlatform.includes("win") ||
+      uadPlatform.includes("linux") ||
+      uadPlatform.includes("android") ||
+      uadPlatform.includes("ios") ||
+      uadPlatform.includes("chromeos")
+    ) {
+      return false;
+    }
+  }
+  const navPlatform = (target.platform ?? "").toLowerCase();
+  if (navPlatform.includes("mac") && !/iphone|ipad|ipod/.test(navPlatform)) return true;
+  const ua = (target.userAgent ?? "").toLowerCase();
+  if ((ua.includes("macintosh") || ua.includes("mac os x")) && !/iphone|ipad|ipod|android/.test(ua)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Window shortcuts of the desktop shell. One table drives the key handler,
  * command palette key chips, hold-⌘ spatial hints, ⌘/ help modal, and Settings → 键盘.
  */
-export const IS_MAC = detectPlatform() === "macos";
+export const IS_MAC = detectIsMac();
 
 export type ShortcutCategory = "general" | "space" | "tab" | "split" | "panel" | "agent";
 
