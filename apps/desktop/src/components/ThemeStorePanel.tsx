@@ -13,7 +13,6 @@ import {
   buildInstalledFileIconThemeOptions,
   exportFileIconThemeTemplate,
   fileIconThemeStore,
-  getFileIconThemePack,
   importFileIconThemeJson,
   installFileIconThemeFromStore,
   setActiveFileIconTheme,
@@ -237,7 +236,7 @@ export function ActiveThemeRow({
           }}
         />
         {onOpenMarketplace ? (
-          <PocketButton size="sm" variant="soft" onClick={onOpenMarketplace}>
+          <PocketButton size="sm" variant="soft" className="ts-active-more-btn" onClick={onOpenMarketplace}>
             <Store size={13} />
             更多主题
           </PocketButton>
@@ -266,16 +265,12 @@ export function ActiveFileIconThemeRow({
   const iconState = fileIconThemeStore.use((s) => s);
   const localThemes = useMemo(() => availableFileIconThemes(iconState), [iconState]);
   const installedOptions = useMemo(() => buildInstalledFileIconThemeOptions(iconState), [iconState]);
-  const activePack = getFileIconThemePack(iconState.activeId, iconState) ?? localThemes[0]?.pack;
 
   return (
     <div className={`ts-active-row${compact ? " is-compact" : ""}`}>
       <div className="ts-active-text">
         <div className="ts-active-title">文件图标主题</div>
-        <div className="ts-active-about ts-active-icon-about">
-          <span>已安装 {localThemes.length} 套</span>
-          {activePack ? <FileIconThemePreviewGrid preview={activePack.preview} compact /> : null}
-        </div>
+        <div className="ts-active-about">已安装 {localThemes.length} 套</div>
       </div>
       <div className="ts-active-control">
         <PocketSelect
@@ -291,7 +286,7 @@ export function ActiveFileIconThemeRow({
           }}
         />
         {onOpenMarketplace ? (
-          <PocketButton size="sm" variant="soft" onClick={onOpenMarketplace}>
+          <PocketButton size="sm" variant="soft" className="ts-active-more-btn" onClick={onOpenMarketplace}>
             <Store size={13} />
             更多图标
           </PocketButton>

@@ -1244,10 +1244,16 @@ export interface RpcMethods {
       reason?: string;
       keep?: string[];
       snapshotId?: string;
-      scope?: "viewport" | "full_page" | "subtree";
+      scope?: "viewport" | "only_within_viewport" | "full_page" | "subtree";
       root?: string;
       diff?: boolean;
       maxChars?: number;
+      /** Optional max bytes / chars limit for `fetch` / `net_body` (overrides default 256 KiB cap). */
+      maxBytes?: number;
+      /** Optional local file path to save fetched body or network response body directly without truncation. */
+      saveAs?: string;
+      /** Bypass pointer-interception hit-test on `click` / `dblclick` / `fill`. */
+      force?: boolean;
       expression?: string;
       /** When true on `op: "eval"`, runs as a non-blocking read-only probe without acquiring `withPageWriteLock`. */
       readOnly?: boolean;
@@ -1274,6 +1280,8 @@ export interface RpcMethods {
       promptText?: string;
       path?: string;
       fullPage?: boolean;
+      /** Optional region clip for `screenshot` (in CSS pixels). */
+      clip?: { x: number; y: number; width: number; height: number; scale?: number };
       expect?: {
         urlIncludes?: string;
         titleIncludes?: string;
@@ -1344,6 +1352,8 @@ export interface RpcMethods {
         url: string;
         headers: Record<string, string>;
         body: string;
+        truncated?: boolean;
+        savedPath?: string;
         fromCache?: boolean;
         requestId?: string;
         json?: unknown;
@@ -1397,6 +1407,8 @@ export interface RpcMethods {
       filter?: string;
       resourceTypes?: string[];
       limit?: number;
+      maxBytes?: number;
+      saveAs?: string;
     };
     result: {
       spaceId: string;
@@ -1405,6 +1417,118 @@ export interface RpcMethods {
       body?: BrowserNetworkBodyResult;
       total?: number;
     };
+  };
+  /** Optional Computer Use (powered by Daily-AC/opencu, MIT) runtime status & sessions. */
+  "cu.status": {
+    params: Record<string, never> | { includeDevices?: boolean };
+    result: {
+      enabled: boolean;
+      installed: boolean;
+      platform: ComputerUsePlatform;
+      arch: string;
+      supported: boolean;
+      backgroundControlSupported: boolean;
+      agentDesktopSupported: boolean;
+      androidAdbAvailable: boolean;
+      version?: string;
+      installPath?: string;
+      source?: "managed" | "system" | "none";
+      upstream: ComputerUseUpstreamInfo;
+      sessions: ComputerUseSessionSummary[];
+      devices?: ComputerUseDeviceSummary[];
+      note?: string;
+    };
+  };
+  /** Run diagnostics (permissions, OS support, virtual desktop setup, ADB devices) for Computer Use. */
+  "cu.doctor": {
+    params: { target?: string };
+    result: {
+      ok: boolean;
+      enabled: boolean;
+      installed: boolean;
+      platform: ComputerUsePlatform;
+      arch: string;
+      upstream: ComputerUseUpstreamInfo;
+      checks: Array<{
+        id: string;
+        label: string;
+        status: "ok" | "warn" | "error";
+        detail: string;
+        fix?: string;
+      }>;
+    };
+  };
+  /** Install or upgrade the pinned Daily-AC/opencu runtime on demand (actor="user" only). */
+  "cu.install": {
+    params: {
+      version?: string;
+      force?: boolean;
+      includeAndroid?: boolean;
+      actor?: "user";
+    };
+    result: {
+      ok: boolean;
+      version: string;
+      installPath: string;
+      source: "managed";
+      sha256?: string;
+      mirror?: string;
+      androidReady?: boolean;
+      upstream: ComputerUseUpstreamInfo;
+      note?: string;
+    };
+  };
+  /** List controllable local host + connected Android 14+ (API 34+) ADB targets. */
+  "cu.devices": {
+    params: Record<string, never>;
+    result: {
+      host: ComputerUseDeviceSummary;
+      android: ComputerUseDeviceSummary[];
+    };
+  };
+  /** Execute a Computer Use tool call against the host desktop or an attached Android device. */
+  "cu.act": {
+    params: {
+      tool: string;
+      args?: Record<string, unknown>;
+      target?: string;
+      sessionId?: string;
+      agentKey?: string;
+      actor?: "agent" | "user";
+      timeoutMs?: number;
+    };
+    result: {
+      ok: boolean;
+      sessionId: string;
+      portalId?: string;
+      platform: ComputerUsePlatform;
+      mode: ComputerUseMode;
+      ownership: ComputerUseOwnership;
+      tool: string;
+      content?: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+      meta?: Record<string, unknown>;
+      isError?: boolean;
+      errorCode?: string;
+      errorMessage?: string;
+      screenshotBase64?: string;
+      cursor?: BrowserCursorOverlay;
+      durationMs: number;
+    };
+  };
+  /** Human takeover of an active Computer Use session (pauses agent mutations without tearing down virtual desktop). */
+  "cu.takeover": {
+    params: { sessionId: string; actor?: "user" };
+    result: { ok: boolean; sessionId: string; ownership: ComputerUseOwnership; portalId?: string };
+  };
+  /** Hand control back to AI after human takeover (forces fresh observation before next action). */
+  "cu.resume": {
+    params: { sessionId: string; actor?: "user" };
+    result: { ok: boolean; sessionId: string; ownership: ComputerUseOwnership; portalId?: string };
+  };
+  /** Hard human emergency stop of a Computer Use session (latches stoppedByPerson and closes engine cleanly). */
+  "cu.stop": {
+    params: { sessionId?: string; all?: boolean; reason?: string; actor?: "user" };
+    result: { ok: boolean; stoppedSessions: string[]; ownership: ComputerUseOwnership };
   };
   /** List crash-interrupted tracked agents & recent stopped Uniflo root sessions for 1-click recovery. */
   "restore.list": {
@@ -1513,7 +1637,77 @@ export interface BrowserNetworkBodyResult {
   base64Encoded: boolean;
   body: string;
   truncated?: boolean;
+  savedPath?: string;
   json?: unknown;
+}
+
+export type ComputerUsePlatform = "macos" | "windows" | "linux" | "android";
+export type ComputerUseMode = "background" | "foreground" | "agent-desktop";
+export type ComputerUseOwnership = "agentWorking" | "agentHandoff" | "user" | "stoppedByPerson";
+
+export interface ComputerUseUpstreamInfo {
+  name: string;
+  author: string;
+  repoUrl: string;
+  license: string;
+  version: string;
+}
+
+export interface ComputerUseDeviceSummary {
+  id: string;
+  kind: "host" | "android";
+  label: string;
+  platform: ComputerUsePlatform;
+  arch?: string;
+  serial?: string;
+  apiLevel?: number;
+  online: boolean;
+  supported: boolean;
+  backgroundControl: boolean;
+  agentDesktop: boolean;
+  note?: string;
+}
+
+export interface ComputerUseSessionSummary {
+  sessionId: string;
+  portalId?: string;
+  target: string;
+  platform: ComputerUsePlatform;
+  mode: ComputerUseMode;
+  ownership: ComputerUseOwnership;
+  agentKey?: string;
+  targetApp?: string;
+  windowId?: string;
+  displayId?: string;
+  androidSerial?: string;
+  statusText?: string;
+  handoffReason?: string;
+  stopCode?: "STOPPED_BY_PERSON" | "USER_STOPPED";
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PortalComputerUseState {
+  sessionId: string;
+  platform: ComputerUsePlatform;
+  mode: ComputerUseMode;
+  ownership: ComputerUseOwnership;
+  targetApp?: string;
+  windowId?: string;
+  displayId?: string;
+  androidSerial?: string;
+  statusText?: string;
+  handoffReason?: string;
+  stopCode?: "STOPPED_BY_PERSON" | "USER_STOPPED";
+  consentPending?: {
+    app: string;
+    windowTitle?: string;
+    requiresMove: boolean;
+    expiresAt: number;
+  };
+  cursor?: BrowserCursorOverlay;
+  upstreamVersion?: string;
+  upstreamRepoUrl?: string;
 }
 
 export interface BrowserSpacePageSummary {
@@ -1661,6 +1855,8 @@ export interface PortalItem {
   aiBrowserNetworkCount?: number;
   aiBrowserCursor?: BrowserCursorOverlay;
   aiBrowserPages?: PortalAiBrowserPage[];
+  /** Optional Computer Use (Daily-AC/opencu, MIT) live state attached to a window/display portal. */
+  computerUse?: PortalComputerUseState;
   mime?: string;
   size?: number;
   width?: number;
@@ -2230,9 +2426,17 @@ export type AssistantPluginId =
   | "webfetch"
   | "webhooks";
 
-export type PocketPluginId = "ai-browser";
+export type PocketPluginId = "ai-browser" | "computer-use";
 export type PluginScope = "assistant" | "pocket";
 export type PluginCategory = "tools" | "cli" | "workflow";
+
+export interface PluginManifestUpstream {
+  name: string;
+  repoUrl: string;
+  license: string;
+  copyright?: string;
+  version?: string;
+}
 
 export interface PluginManifest {
   id: string;
@@ -2249,6 +2453,8 @@ export interface PluginManifest {
   configKey?: string;
   /** Semantic icon identifier (no emoji). */
   icon: string;
+  /** Optional upstream open-source project attribution (e.g. Daily-AC/opencu). */
+  upstream?: PluginManifestUpstream;
 }
 
 export interface AssistantWebhookTool {
@@ -3757,6 +3963,7 @@ export interface ClientConfig {
   };
   plugins: {
     aiBrowser: boolean;
+    computerUse: boolean;
   };
 }
 
@@ -3858,6 +4065,14 @@ export const CLIENT_CONFIG_KEYS: readonly ConfigKeySpec[] = [
     usedBy: ALL,
     label: "AI 浏览器协作与虚拟光标",
     doc: "Enable optional AI TaskSpaces, @ref snapshots, visible virtual cursor, status handoff bar, and zero-dependency CLI in the built-in browser (off by default).",
+  },
+  {
+    key: "plugins.computerUse",
+    type: "boolean",
+    default: false,
+    usedBy: ALL,
+    label: "跨端桌面操控 (OpenCU)",
+    doc: "Enable optional Computer Use desktop & Android automation powered by Daily-AC/opencu (MIT, https://github.com/Daily-AC/opencu), with floating live PiP, smooth virtual cursor, and human takeover/emergency stop (off by default).",
   },
 ];
 

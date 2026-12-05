@@ -364,6 +364,8 @@ function formatIconOptionLabel(nameZh: string, name: string): string {
   return `${zh} · ${en}`;
 }
 
+const MONO_SWATCHES: readonly string[] = ["#64748B", "#94A3B8", "#CBD5E1"];
+
 /** Builds PocketSelect options (with live swatch dots) for installed and built-in file icon themes. */
 export function buildInstalledFileIconThemeOptions(s: FileIconThemeState = state): InstalledFileIconSelectOption[] {
   const local = availableFileIconThemes(s);
@@ -372,13 +374,14 @@ export function buildInstalledFileIconThemeOptions(s: FileIconThemeState = state
   const hasCustom = custom.length > 0;
   const toOpt = (t: (typeof local)[number], group?: string): InstalledFileIconSelectOption => {
     const pv = t.pack.preview;
-    const swatches = [pv.folderSrc, pv.ts, pv.py, pv.html].filter((c) => c.startsWith("#"));
+    const rawSwatches = [pv.folderSrc, pv.ts, pv.py, pv.html].filter((c) => c.startsWith("#"));
+    const swatches = rawSwatches.length >= 3 ? rawSwatches.slice(0, 3) : MONO_SWATCHES;
     return {
       value: t.pack.id,
       label: formatIconOptionLabel(t.pack.nameZh, t.pack.name),
       badge: t.source === "local" ? "本地" : t.source === "store" ? "商店" : "内置",
       ...(group ? { group } : {}),
-      ...(swatches.length ? { swatches: swatches.slice(0, 3) } : {}),
+      swatches,
     };
   };
   if (!hasCustom) return builtins.map((t) => toOpt(t));

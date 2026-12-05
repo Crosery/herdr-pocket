@@ -6,6 +6,7 @@ import workspacePlugin from "./assistant/workspace/index.ts";
 import webfetchPlugin from "./assistant/webfetch/index.ts";
 import webhooksPlugin from "./assistant/webhooks/index.ts";
 import aiBrowserPlugin from "./pocket/ai-browser/index.ts";
+import computerUsePlugin from "./pocket/computer-use/index.ts";
 
 export const ASSISTANT_PLUGINS: readonly PluginManifest[] = [
   herdrPlugin,
@@ -18,6 +19,7 @@ export const ASSISTANT_PLUGINS: readonly PluginManifest[] = [
 
 export const POCKET_PLUGINS: readonly PluginManifest[] = [
   aiBrowserPlugin,
+  computerUsePlugin,
 ];
 
 export const ALL_PLUGINS: readonly PluginManifest[] = [
@@ -36,6 +38,7 @@ export const ASSISTANT_PLUGIN_IDS: readonly AssistantPluginId[] = [
 
 export const POCKET_PLUGIN_IDS: readonly PocketPluginId[] = [
   "ai-browser",
+  "computer-use",
 ];
 
 export const HERDR_PLUGIN_TOOLS = new Set<string>(herdrPlugin.tools ?? []);

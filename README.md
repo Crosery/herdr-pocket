@@ -146,6 +146,10 @@ pnpm --dir apps/mobile typecheck
 
 See [AGENTS.md](AGENTS.md), [docs/README.md](docs/README.md), and [docs/design/ui-component-rules.md](docs/design/ui-component-rules.md) for UI primitive rules, build targets, and release conventions.
 
+## Third-Party Credits
+
+- Optional **Computer Use (`computer-use`)** plugin is powered by **[Daily-AC/opencu](https://github.com/Daily-AC/opencu)** (MIT License, Copyright © 2026 OpenCU contributors), downloaded on demand as an external runtime. See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
 ## License
 
 Copyright © 2026 Crosery

@@ -14,6 +14,7 @@ export const LEGACY_OFFICIAL_THEME_SOURCE_URL =
 export type ExtensionPluginCategory = "capability" | "webhook" | "commands" | "workflow";
 export type PluginIconName =
   | "globe"
+  | "monitor"
   | "terminal"
   | "database"
   | "folder-search"
@@ -32,8 +33,16 @@ export interface ExtensionAuthor {
   url?: string;
 }
 
+export interface ExtensionUpstreamAttribution {
+  name: string;
+  repoUrl: string;
+  license: string;
+  copyright?: string;
+  version?: string;
+}
+
 export interface PluginCapabilityBinding {
-  pocketPluginId?: "ai-browser";
+  pocketPluginId?: "ai-browser" | "computer-use";
   assistantPluginId?: "herdr" | "uniflo" | "browser" | "workspace" | "webfetch" | "webhooks";
   cli?: string;
   tools?: string[];
@@ -60,6 +69,7 @@ export interface PluginPackV1 {
   nameZh: string;
   version: string;
   author: ExtensionAuthor;
+  upstream?: ExtensionUpstreamAttribution;
   license: string;
   category: ExtensionPluginCategory;
   icon: PluginIconName;
@@ -81,6 +91,7 @@ export interface PluginRegistryEntryV1 {
   nameZh: string;
   version: string;
   author: ExtensionAuthor;
+  upstream?: ExtensionUpstreamAttribution;
   license: string;
   category: ExtensionPluginCategory;
   icon: PluginIconName;
@@ -185,6 +196,7 @@ const LICENSES = new Set([
 const CATEGORIES = new Set<ExtensionPluginCategory>(["capability", "webhook", "commands", "workflow"]);
 const ICONS = new Set<PluginIconName>([
   "globe",
+  "monitor",
   "terminal",
   "database",
   "folder-search",
@@ -198,6 +210,7 @@ const ICONS = new Set<PluginIconName>([
   "blocks",
 ]);
 const PLATFORMS = new Set<PluginPlatform>(["desktop", "h5", "mobile"]);
+const POCKET_PLUGIN_IDS_ALLOWED = new Set(["ai-browser", "computer-use"]);
 const ASSISTANT_PLUGIN_IDS = new Set(["herdr", "uniflo", "browser", "workspace", "webfetch", "webhooks"]);
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -236,10 +249,31 @@ function checkPluginCommon(o: Record<string, unknown>, errors: string[]): void {
   ) {
     errors.push("platforms 需包含 desktop / h5 / mobile 中的至少一项");
   }
+  if (o.upstream !== undefined) {
+    if (!isObj(o.upstream)) errors.push("upstream 格式错误");
+    else {
+      if (!isStr(o.upstream.name, 1, 80)) errors.push("upstream.name 缺失");
+      if (typeof o.upstream.repoUrl !== "string" || !/^https:\/\//.test(o.upstream.repoUrl)) {
+        errors.push("upstream.repoUrl 必须以 https:// 开头");
+      }
+      if (typeof o.upstream.license !== "string" || !LICENSES.has(o.upstream.license)) {
+        errors.push("upstream.license 不在允许列表中");
+      }
+      if (o.upstream.copyright !== undefined && !isStr(o.upstream.copyright, 1, 160)) {
+        errors.push("upstream.copyright 长度不合法");
+      }
+      if (o.upstream.version !== undefined && !isStr(o.upstream.version, 1, 32)) {
+        errors.push("upstream.version 长度不合法");
+      }
+    }
+  }
   if (o.capability !== undefined) {
     if (!isObj(o.capability)) errors.push("capability 格式错误");
     else {
-      if (o.capability.pocketPluginId !== undefined && o.capability.pocketPluginId !== "ai-browser") {
+      if (
+        o.capability.pocketPluginId !== undefined &&
+        (typeof o.capability.pocketPluginId !== "string" || !POCKET_PLUGIN_IDS_ALLOWED.has(o.capability.pocketPluginId))
+      ) {
         errors.push("capability.pocketPluginId 不受支持");
       }
       if (

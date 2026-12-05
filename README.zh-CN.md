@@ -146,6 +146,10 @@ pnpm --dir apps/mobile typecheck
 
 工程约定、UI 原语红线与发布流程见 [AGENTS.md](AGENTS.md)、[docs/README.md](docs/README.md) 及 [docs/design/ui-component-rules.md](docs/design/ui-component-rules.md)。
 
+## 第三方开源致谢
+
+- 可选的 **跨端桌面操控（`computer-use`）** 插件底层驱动来自 **[Daily-AC/opencu](https://github.com/Daily-AC/opencu)**（MIT 协议，Copyright © 2026 OpenCU contributors），以独立外部运行时按需安装，完整声明见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+
 ## 许可证
 
 Copyright © 2026 Crosery

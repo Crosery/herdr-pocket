@@ -12,47 +12,64 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
-  flex-wrap: wrap;
+  gap: 16px;
+  flex-wrap: nowrap;
   padding: 12px 0;
   border-bottom: 1px solid var(--divider);
   min-width: 0;
 }
 
 .ts-active-text {
-  flex: 1 1 220px;
+  flex: 1 1 0;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
 }
 
 .ts-active-title {
   font-weight: 600;
   color: var(--ink);
-  font-size: calc(13.5px * var(--ts, 1));
-  line-height: 1.35;
+  font-size: calc(14px * var(--ts, 1));
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ts-active-about {
-  color: var(--muted);
-  font-size: calc(12px * var(--ts, 1));
-  line-height: 1.45;
+  color: var(--faint);
+  font-size: calc(12.5px * var(--ts, 1));
+  line-height: 18px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ts-active-control {
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   min-width: 0;
-  max-width: 100%;
   display: inline-flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .ts-active-select {
-  min-width: 220px;
-  max-width: 100%;
+  width: 264px;
+  min-width: 264px;
+  max-width: 264px;
+  flex: 0 0 264px;
+}
+
+.ts-active-more-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.settings-frame .ts-active-control .pk-btn.sm.ts-active-more-btn {
+  height: 32px;
 }
 
 .ts-active-row.is-compact {
@@ -178,11 +195,44 @@
   font-size: calc(12px * var(--ts, 1));
 }
 
-@media (max-width: 560px) {
-  .ts-active-control,
+@media (max-width: 1399px) {
   .ts-active-select {
+    width: 228px;
+    min-width: 228px;
+    max-width: 228px;
+    flex: 0 0 228px;
+  }
+}
+
+@media (max-width: 1199px) {
+  .ts-active-select {
+    width: 192px;
+    min-width: 192px;
+    max-width: 192px;
+    flex: 0 0 192px;
+  }
+}
+
+@media (max-width: 560px) {
+  .ts-active-row {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .ts-active-text {
+    flex: 1 1 100%;
+  }
+
+  .ts-active-control {
     width: 100%;
     min-width: 0;
+  }
+
+  .ts-active-select {
+    flex: 1 1 0;
+    width: auto;
+    min-width: 0;
+    max-width: none;
   }
 }
 

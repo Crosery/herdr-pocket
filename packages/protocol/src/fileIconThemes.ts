@@ -714,12 +714,19 @@ export function mergeFileIconThemePack(
   const chain: FileIconThemePackV1[] = [];
   const visited = new Set<string>();
   let cur: FileIconThemePackV1 | null = pack;
+  let unresolvedExtends = false;
   while (cur && !visited.has(cur.id) && chain.length < 4) {
     visited.add(cur.id);
     chain.unshift(cur);
-    cur = cur.extends ? resolveParent(cur.extends) : null;
+    if (cur.extends) {
+      const parent = resolveParent(cur.extends);
+      if (!parent) unresolvedExtends = true;
+      cur = parent;
+    } else {
+      cur = null;
+    }
   }
-  if (fallbackBase && !visited.has(fallbackBase.id) && !chain[0]?.defaultFile) {
+  if (fallbackBase && !visited.has(fallbackBase.id) && (unresolvedExtends || !chain[0]?.defaultFile)) {
     chain.unshift(fallbackBase);
   }
 
@@ -736,8 +743,20 @@ export function mergeFileIconThemePack(
   let defaultFolderExpanded = "folder-open";
 
   for (const layer of chain) {
-    Object.assign(palette, layer.palette);
-    if (layer.lightPalette) Object.assign(lightPalette, layer.lightPalette);
+    if (layer.palette) {
+      for (const [k, v] of Object.entries(layer.palette)) {
+        if (FORBIDDEN_OBJECT_KEYS.has(k)) continue;
+        palette[k] = v;
+        if (!layer.lightPalette || !Object.hasOwn(layer.lightPalette, k)) {
+          delete lightPalette[k];
+        }
+      }
+    }
+    if (layer.lightPalette) {
+      for (const [k, v] of Object.entries(layer.lightPalette)) {
+        if (!FORBIDDEN_OBJECT_KEYS.has(k)) lightPalette[k] = v;
+      }
+    }
     if (layer.defaultFile) defaultFile = layer.defaultFile;
     if (layer.defaultFolder) defaultFolder = layer.defaultFolder;
     if (layer.defaultFolderExpanded) defaultFolderExpanded = layer.defaultFolderExpanded;
