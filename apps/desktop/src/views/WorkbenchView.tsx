@@ -2287,7 +2287,7 @@ export function FileViewer({
     isRichDocPreview,
   });
   const codeLines = useMemo(
-    () => (computeSourceView && shownText ? shownText.split("\n") : []),
+    () => (computeSourceView && shownText ? shownText.split(/\r?\n/) : []),
     [computeSourceView, shownText],
   );
   const codeLang = useMemo(

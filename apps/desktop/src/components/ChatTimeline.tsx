@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   AlertCircle,
   Bot,
@@ -117,6 +117,7 @@ export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
   cwd,
   onOpenFile,
   fallbackPath = false,
+  showNamePill = false,
 }: {
   target: string;
   agentKey?: string;
@@ -124,6 +125,7 @@ export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
   cwd?: string;
   onOpenFile?: (target: string) => void;
   fallbackPath?: boolean;
+  showNamePill?: boolean;
 }) {
   const localId = useLocalHostDeviceId();
   const isLocal = Boolean(deviceId && localId && deviceId === localId);
@@ -235,7 +237,7 @@ export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
       </span>
     );
   }
-  const name = target.split("/").filter(Boolean).pop() || target;
+  const name = target.split(/[\\/]/).filter(Boolean).pop() || target;
 
   return (
     <button
@@ -259,9 +261,58 @@ export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
           <span className="truncate">{name}</span>
         </span>
       )}
+      {showNamePill && src ? (
+        <span className="chat-img-name-pill truncate" aria-hidden="true">
+          {name}
+        </span>
+      ) : null}
     </button>
   );
 });
+
+export const CHAT_IMG_GALLERY_FOLD_LIMIT = 8;
+export const CHAT_IMG_GALLERY_VISIBLE_WHEN_FOLDED = 7;
+
+export function prepareInlineImageStripTargets(
+  targets: readonly string[],
+  expanded = false,
+): {
+  uniqueTargets: string[];
+  visibleTargets: string[];
+  hiddenCount: number;
+  layoutMode: "solo" | "pair" | "gallery";
+  canCollapse: boolean;
+} {
+  const uniqueTargets: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of targets) {
+    const t = typeof raw === "string" ? raw : "";
+    if (!t || seen.has(t)) continue;
+    seen.add(t);
+    uniqueTargets.push(t);
+  }
+  const total = uniqueTargets.length;
+  const layoutMode: "solo" | "pair" | "gallery" =
+    total <= 1 ? "solo" : total === 2 ? "pair" : "gallery";
+  const canCollapse = total > CHAT_IMG_GALLERY_FOLD_LIMIT;
+  if (canCollapse && !expanded) {
+    const visibleTargets = uniqueTargets.slice(0, CHAT_IMG_GALLERY_VISIBLE_WHEN_FOLDED);
+    return {
+      uniqueTargets,
+      visibleTargets,
+      hiddenCount: total - visibleTargets.length,
+      layoutMode,
+      canCollapse,
+    };
+  }
+  return {
+    uniqueTargets,
+    visibleTargets: uniqueTargets,
+    hiddenCount: 0,
+    layoutMode,
+    canCollapse,
+  };
+}
 
 export function InlineImageStrip({
   targets,
@@ -280,20 +331,55 @@ export function InlineImageStrip({
   inline?: boolean;
   fallbackPath?: boolean;
 }) {
-  if (targets.length === 0) return null;
+  const [expanded, setExpanded] = useState(false);
+  const { uniqueTargets, visibleTargets, hiddenCount, layoutMode, canCollapse } = useMemo(
+    () => prepareInlineImageStripTargets(targets, expanded),
+    [expanded, targets],
+  );
+  if (uniqueTargets.length === 0) return null;
+  const tileCount = visibleTargets.length + (hiddenCount > 0 ? 1 : 0);
+  const stripStyle =
+    layoutMode === "gallery"
+      ? ({ "--chat-img-tiles": Math.min(8, Math.max(3, tileCount)) } as CSSProperties)
+      : undefined;
+
   return (
-    <div className={`chat-img-strip${inline ? " is-inline" : ""}`}>
-      {targets.map((target, idx) => (
+    <div
+      className={`chat-img-strip is-${layoutMode}${inline ? " is-inline" : ""}`}
+      data-count={uniqueTargets.length}
+      style={stripStyle}
+    >
+      {visibleTargets.map((target) => (
         <ChatInlineImageThumb
-          key={`${target}-${idx}`}
+          key={target}
           target={target}
           agentKey={agentKey}
           deviceId={deviceId}
           cwd={cwd}
           onOpenFile={onOpenFile}
           fallbackPath={fallbackPath}
+          showNamePill={layoutMode === "gallery"}
         />
       ))}
+      {hiddenCount > 0 ? (
+        <button
+          type="button"
+          className="chat-img-more"
+          title={`展开全部 ${uniqueTargets.length} 张图片`}
+          onClick={() => setExpanded(true)}
+        >
+          <span>+{hiddenCount} 张</span>
+        </button>
+      ) : null}
+      {canCollapse && expanded ? (
+        <button
+          type="button"
+          className="chat-img-collapse"
+          onClick={() => setExpanded(false)}
+        >
+          收起 (共 {uniqueTargets.length} 张)
+        </button>
+      ) : null}
     </div>
   );
 }

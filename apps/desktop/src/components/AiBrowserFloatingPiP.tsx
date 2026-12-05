@@ -1,7 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronUp, ExternalLink, Globe, Hand, Play, X } from "lucide-react";
-import type { PortalInputAction, PortalItem } from "@herdr-pocket/protocol";
 import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronUp,
+  ExternalLink,
+  Globe,
+  Hand,
+  Monitor,
+  OctagonX,
+  Play,
+  Smartphone,
+  X,
+} from "lucide-react";
+import type { BrowserSpaceOwnership, PortalInputAction, PortalItem } from "@herdr-pocket/protocol";
+import {
+  formatComputerUseModeLabel,
   getNativeBrowserSurfaceCount,
   selectFloatingAiBrowserItems,
   subscribeNativeBrowserSurface,
@@ -21,7 +34,7 @@ import {
 } from "../lib/portalClient";
 import type { ContainedFrameRect } from "../lib/portalStageCoords";
 import { rpcCall } from "../lib/relay";
-import { openAiBrowserTab, shellStore, tabLeaves } from "../shell/shellStore";
+import { openAiBrowserTab, openPortalTab, shellStore, tabLeaves } from "../shell/shellStore";
 import {
   AI_CURSOR_STALE_MS,
   AiBrowserCursorOverlay,
@@ -33,14 +46,16 @@ import { overlayStore, useToast } from "./PocketUI";
 import { PortalRemoteStage } from "./PortalRemoteStage";
 import "../styles/ai-browser-pip.css";
 
-const PIP_DEFAULT_W = 344;
-const PIP_DEFAULT_H = 256;
+const PIP_DEFAULT_W = 352;
+const PIP_DEFAULT_H = 248;
+const PIP_PORTRAIT_W = 224;
+const PIP_PORTRAIT_H = 400;
 const PIP_MIN_W = 264;
+const PIP_PORTRAIT_MIN_W = 200;
 const PIP_MIN_H = 188;
 const PIP_MAX_W = 720;
 const PIP_MAX_H = 560;
 const PIP_MARGIN = 10;
-const PIP_DOCK_MIN_PARENT_W = 680;
 const ZERO_PAN = { x: 0, y: 0 };
 const EMPTY_MODS: string[] = [];
 const NOOP = () => {};
@@ -53,6 +68,7 @@ interface PipBox {
   y: number | null;
   w: number;
   h: number;
+  resized?: boolean;
 }
 
 interface SuppressedScopeEntry {
@@ -146,18 +162,19 @@ export function AiBrowserFloatingPiP() {
 
   const activeAgentKeys = useMemo(() => {
     const keys: string[] = [];
-    if (activeTab && "agentKey" in activeTab && activeTab.agentKey) {
-      keys.push(activeTab.agentKey);
-    }
-    for (const leaf of visibleLeaves) {
-      const c = leaf.content;
-      if (
-        (c.kind === "agent" || c.kind === "file" || c.kind === "diff" || c.kind === "portal") &&
-        c.agentKey &&
-        !keys.includes(c.agentKey)
-      ) {
-        keys.push(c.agentKey);
+    if (visibleLeaves.length > 0) {
+      for (const leaf of visibleLeaves) {
+        const c = leaf.content;
+        if (
+          (c.kind === "agent" || c.kind === "file" || c.kind === "diff" || c.kind === "portal") &&
+          c.agentKey &&
+          !keys.includes(c.agentKey)
+        ) {
+          keys.push(c.agentKey);
+        }
       }
+    } else if (activeTab && "agentKey" in activeTab && activeTab.agentKey) {
+      keys.push(activeTab.agentKey);
     }
     return keys;
   }, [activeTab, visibleLeaves]);
@@ -188,7 +205,8 @@ export function AiBrowserFloatingPiP() {
       const next: Record<string, number> = { ...prev };
       for (const id of keys) {
         const it = itemsById[id];
-        if (!it || it.aiBrowserOwnership !== "agentHandoff" || it.updatedAt > prev[id]!) {
+        const effOwnership = it?.computerUse?.ownership ?? it?.aiBrowserOwnership;
+        if (!it || effOwnership !== "agentHandoff" || it.updatedAt > prev[id]!) {
           delete next[id];
           changed = true;
         }
@@ -210,6 +228,12 @@ export function AiBrowserFloatingPiP() {
                 : {}),
               ...(activeTab.kind === "ai-browser"
                 ? { hostId: activeTab.hostId, spaceId: activeTab.spaceId }
+                : {}),
+              ...(activeTab.kind === "portal"
+                ? {
+                    hostId: activeTab.hostId,
+                    ...(activeTab.activePortalId ? { activePortalId: activeTab.activePortalId } : {}),
+                  }
                 : {}),
               ...(activeTab.kind === "web" ? { url: activeTab.url } : {}),
             }
@@ -243,7 +267,8 @@ export function AiBrowserFloatingPiP() {
   const items = useMemo(
     () =>
       selection.items.filter((it) => {
-        if (it.aiBrowserOwnership !== "agentHandoff") return true;
+        const effOwnership = it.computerUse?.ownership ?? it.aiBrowserOwnership;
+        if (effOwnership !== "agentHandoff") return true;
         const hiddenAt = dismissedHandoffAtById[it.id];
         return hiddenAt === undefined || it.updatedAt > hiddenAt;
       }),
@@ -259,19 +284,24 @@ export function AiBrowserFloatingPiP() {
     return items[0] ?? null;
   }, [items, selectedId]);
 
-  // Keep cursor freshness tick aligned with activeItem.aiBrowserCursor so Stage telemetry updates on fade
+  const activeCursor = activeItem?.computerUse ? activeItem.computerUse.cursor : activeItem?.aiBrowserCursor;
+  const activeEffectiveOwnership = activeItem?.computerUse
+    ? activeItem.computerUse.ownership
+    : activeItem?.aiBrowserOwnership;
+
+  // Keep cursor freshness tick aligned with active cursor so Stage telemetry updates on fade
   useEffect(() => {
-    const c = activeItem?.aiBrowserCursor;
-    if (!c || activeItem?.aiBrowserOwnership !== "agentWorking" || collapsed || docHidden) return;
+    const c = activeCursor;
+    if (!c || activeEffectiveOwnership !== "agentWorking" || collapsed || docHidden) return;
     const now = Date.now();
     setCursorTick(now);
     const remaining = AI_CURSOR_STALE_MS - Math.max(0, now - c.at);
     if (remaining <= 0) return;
     const t = setTimeout(() => setCursorTick(Date.now()), remaining + 32);
     return () => clearTimeout(t);
-  }, [activeItem?.aiBrowserCursor?.at, activeItem?.aiBrowserOwnership, collapsed, docHidden]);
+  }, [activeCursor?.at, activeEffectiveOwnership, collapsed, docHidden]);
 
-  // Measure `.v3-main` parent to compute docked width & clamp dragged/resized coordinates
+  // Measure `.v3-main` parent to clamp floating size & dragged/resized coordinates
   useEffect(() => {
     if (typeof ResizeObserver === "undefined") return;
     const el = rootRef.current;
@@ -330,27 +360,26 @@ export function AiBrowserFloatingPiP() {
     lastMismatchKeysRef.current = nextKeys;
   }, [activeAgentKeys, suppressedByScope]);
 
-  const isDocked =
-    !collapsed &&
-    box.x === null &&
-    box.y === null &&
-    (parentDims === null || parentDims.w >= PIP_DOCK_MIN_PARENT_W);
+  // Default strictly to floating upper-right (below `.v3-pane-head`) with zero full-height split column.
+  const isDocked = false;
 
   // Telemetry: browser.pip.show & browser.pip.hide
   useEffect(() => {
     if (typeof window === "undefined") return;
     if (activeItem) {
-      const sig = `${activeItem.id}:${activeItem.aiBrowserOwnership ?? ""}`;
+      const effSpaceId = activeItem.aiBrowserSpaceId ?? activeItem.computerUse?.sessionId ?? "";
+      const effOwnership = activeItem.computerUse?.ownership ?? activeItem.aiBrowserOwnership ?? "";
+      const sig = `${activeItem.id}:${effOwnership}`;
       if (lastShowSigRef.current !== sig) {
         lastShowSigRef.current = sig;
         logPipEvent({
           event: "show",
           portalId: activeItem.id,
-          spaceId: activeItem.aiBrowserSpaceId ?? "",
+          spaceId: effSpaceId,
           hostId: activeItem.hostId,
           itemAgentKey: activeItem.agentKey,
           activeAgentKeys,
-          ownership: activeItem.aiBrowserOwnership ?? "",
+          ownership: effOwnership,
           docked: isDocked,
           collapsed,
           reason: isDocked ? "docked" : "floating",
@@ -360,7 +389,7 @@ export function AiBrowserFloatingPiP() {
       if (!lastVisibleRef.current || lastVisibleRef.current.portalId !== activeItem.id) {
         lastVisibleRef.current = {
           portalId: activeItem.id,
-          spaceId: activeItem.aiBrowserSpaceId ?? "",
+          spaceId: effSpaceId,
           hostId: activeItem.hostId,
           shownAt: Date.now(),
         };
@@ -477,16 +506,58 @@ export function AiBrowserFloatingPiP() {
   }, [activeItem, spacesByHost]);
 
   const handleExpandTab = useCallback(() => {
-    if (!activeItem?.aiBrowserSpaceId) return;
-    emitPipAction("expand_tab", activeItem);
+    if (!activeItem) return;
     const displayTitle = formatPortalDisplayTitle(activeItem);
+    if (activeItem.computerUse) {
+      emitPipAction("expand_tab", activeItem);
+      const resolvedAgentKey = activeItem.agentKey || `cu:${activeItem.computerUse.sessionId}`;
+      openPortalTab(activeItem.hostId, resolvedAgentKey, displayTitle, {
+        activePortalId: activeItem.id,
+      });
+      return;
+    }
+    if (!activeItem.aiBrowserSpaceId) return;
+    emitPipAction("expand_tab", activeItem);
     openAiBrowserTab(activeItem.hostId, activeItem.aiBrowserSpaceId, displayTitle, {
       portalId: activeItem.id,
     });
   }, [activeItem, emitPipAction]);
 
   const handleToggleOwnership = useCallback(async () => {
-    if (!activeItem?.aiBrowserSpaceId || busyAction) return;
+    if (!activeItem || busyAction) return;
+    const cu = activeItem.computerUse;
+    if (cu) {
+      const isAgentOwned = cu.ownership === "agentWorking" || cu.ownership === "agentHandoff";
+      const op = isAgentOwned ? "takeover" : "resume";
+      emitPipAction(op, activeItem);
+      setBusyAction(true);
+      try {
+        if (op === "takeover") {
+          await rpcCall(activeItem.hostId, "cu.takeover", {
+            sessionId: cu.sessionId,
+            actor: "user",
+          });
+          const resolvedAgentKey = activeItem.agentKey || `cu:${cu.sessionId}`;
+          openPortalTab(activeItem.hostId, resolvedAgentKey, formatPortalDisplayTitle(activeItem), {
+            activePortalId: activeItem.id,
+          });
+        } else {
+          await rpcCall(activeItem.hostId, "cu.resume", {
+            sessionId: cu.sessionId,
+            actor: "user",
+          });
+        }
+      } catch (err) {
+        toast(
+          `${op === "takeover" ? "接管" : "交还 AI"}失败：${err instanceof Error ? err.message : String(err)}`,
+          true,
+        );
+      } finally {
+        setBusyAction(false);
+      }
+      return;
+    }
+    if (!activeItem.aiBrowserSpaceId) return;
     const isAgentOwned =
       activeItem.aiBrowserOwnership === "agentWorking" ||
       activeItem.aiBrowserOwnership === "agentHandoff";
@@ -517,6 +588,22 @@ export function AiBrowserFloatingPiP() {
     }
   }, [activeItem, busyAction, emitPipAction, toast]);
 
+  const handleStopComputerUse = useCallback(async () => {
+    const cu = activeItem?.computerUse;
+    if (!activeItem || !cu || busyAction) return;
+    setBusyAction(true);
+    try {
+      await rpcCall(activeItem.hostId, "cu.stop", {
+        sessionId: cu.sessionId,
+        actor: "user",
+      });
+    } catch (err) {
+      toast(`停止失败：${err instanceof Error ? err.message : String(err)}`, true);
+    } finally {
+      setBusyAction(false);
+    }
+  }, [activeItem, busyAction, toast]);
+
   const handleSelectPage = useCallback(
     async (page: BrowserTabBadgeItem) => {
       if (!activeItem?.aiBrowserSpaceId) return;
@@ -541,10 +628,13 @@ export function AiBrowserFloatingPiP() {
     emitPipAction("dismiss", activeItem);
     const seq = openSeqById[activeItem.id] ?? Date.now();
     setDismissedById((prev) => ({ ...prev, [activeItem.id]: seq }));
-    if (activeItem.aiBrowserOwnership === "agentHandoff") {
+    const effOwnership = activeItem.computerUse?.ownership ?? activeItem.aiBrowserOwnership;
+    if (effOwnership === "agentHandoff") {
       setDismissedHandoffAtById((prev) => ({ ...prev, [activeItem.id]: activeItem.updatedAt }));
     }
   }, [activeItem, emitPipAction, openSeqById]);
+
+  const isPortraitCuRef = useRef(false);
 
   const startDrag = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
@@ -611,12 +701,13 @@ export function AiBrowserFloatingPiP() {
       const origTop = elRect.top - parentRect.top;
       const origW = elRect.width;
       const origH = elRect.height;
+      const minW = isPortraitCuRef.current ? PIP_PORTRAIT_MIN_W : PIP_MIN_W;
       setGesturing(true);
 
       const onMove = (ev: PointerEvent) => {
         const dx = ev.clientX - startX;
         const dy = ev.clientY - startY;
-        const maxW = Math.min(PIP_MAX_W, Math.max(PIP_MIN_W, parentRect.width - PIP_MARGIN * 2));
+        const maxW = Math.min(PIP_MAX_W, Math.max(minW, parentRect.width - PIP_MARGIN * 2));
         const maxH = Math.min(PIP_MAX_H, Math.max(PIP_MIN_H, parentRect.height - PIP_MARGIN * 2));
         let nextLeft = origLeft;
         let nextTop = origTop;
@@ -624,11 +715,11 @@ export function AiBrowserFloatingPiP() {
         let nextH = origH;
 
         if (edge.includes("e")) {
-          nextW = clamp(origW + dx, PIP_MIN_W, Math.min(maxW, parentRect.width - origLeft - PIP_MARGIN));
+          nextW = clamp(origW + dx, minW, Math.min(maxW, parentRect.width - origLeft - PIP_MARGIN));
         }
         if (edge.includes("w")) {
           const right = origLeft + origW;
-          nextW = clamp(origW - dx, PIP_MIN_W, Math.min(maxW, right - PIP_MARGIN));
+          nextW = clamp(origW - dx, minW, Math.min(maxW, right - PIP_MARGIN));
           nextLeft = right - nextW;
         }
         if (edge.includes("s")) {
@@ -644,6 +735,7 @@ export function AiBrowserFloatingPiP() {
           y: Math.round(nextTop),
           w: Math.round(nextW),
           h: Math.round(nextH),
+          resized: true,
         });
       };
       const onUp = () => {
@@ -666,13 +758,18 @@ export function AiBrowserFloatingPiP() {
   const renderPipCursorOverlay = useCallback(
     (stageRect: ContainedFrameRect) => {
       if (!activeItem) return null;
+      const cu = activeItem.computerUse;
+      const cursor = cu ? cu.cursor : activeItem.aiBrowserCursor;
+      const rawOwnership = cu ? cu.ownership : activeItem.aiBrowserOwnership;
+      const cursorOwnership: BrowserSpaceOwnership | undefined =
+        rawOwnership === "stoppedByPerson" ? "user" : rawOwnership;
       return (
         <AiBrowserCursorOverlay
-          cursor={activeItem.aiBrowserCursor}
-          ownership={activeItem.aiBrowserOwnership}
+          cursor={cursor}
+          ownership={cursorOwnership}
           stageRect={stageRect}
           surface="pip"
-          spaceId={activeItem.aiBrowserSpaceId}
+          spaceId={activeItem.aiBrowserSpaceId ?? cu?.sessionId}
           portalId={activeItem.id}
           pageKey={activeItem.aiBrowserPageLabel}
           hidden={collapsed || docHidden}
@@ -684,16 +781,34 @@ export function AiBrowserFloatingPiP() {
 
   if (!activeItem) return null;
 
-  const isHandoff = activeItem.aiBrowserOwnership === "agentHandoff";
-  const isWorking = activeItem.aiBrowserOwnership === "agentWorking";
-  const isUser = activeItem.aiBrowserOwnership === "user";
-  const statusLabel = isHandoff ? "等你接管" : isWorking ? "AI 操作中" : "已接管";
-  const displayTitle = formatPortalDisplayTitle(activeItem);
+  const cu = activeItem.computerUse;
+  const effectiveOwnership = cu ? cu.ownership : activeItem.aiBrowserOwnership;
+  const cursorOwnership: BrowserSpaceOwnership | undefined =
+    effectiveOwnership === "stoppedByPerson" ? "user" : effectiveOwnership;
+  const isHandoff = effectiveOwnership === "agentHandoff";
+  const isWorking = effectiveOwnership === "agentWorking";
+  const isUser = effectiveOwnership === "user";
+  const isStopped = effectiveOwnership === "stoppedByPerson";
+  const statusLabel = isStopped
+    ? "已紧急停止"
+    : isHandoff
+      ? "等你接管"
+      : isWorking
+        ? "AI 操作中"
+        : "已接管";
+  const displayTitle = cu?.targetApp ? `${cu.targetApp}` : formatPortalDisplayTitle(activeItem);
   const hostLabel = formatHostLabel(activeItem.url);
   const liveFrame = framesById[activeItem.id];
+  const frameW = liveFrame?.width ?? activeItem.width ?? 0;
+  const frameH = liveFrame?.height ?? activeItem.height ?? 0;
+  const isPortraitCu = Boolean(
+    cu && (cu.platform === "android" || (frameH > 0 && frameW > 0 && frameH > frameW)),
+  );
+  isPortraitCuRef.current = isPortraitCu;
+
   const showPipGhostCursor = isAiCursorOverlayVisible({
-    cursor: activeItem.aiBrowserCursor,
-    ownership: activeItem.aiBrowserOwnership,
+    cursor: activeCursor,
+    ownership: cursorOwnership,
     hidden: collapsed || docHidden,
     nowMs: cursorTick,
   });
@@ -701,31 +816,57 @@ export function AiBrowserFloatingPiP() {
   const isFloatingBelowHead = !isDocked && box.x === null && box.y === null;
 
   const inlineStyle: React.CSSProperties = {};
+  const minW = isPortraitCu ? PIP_PORTRAIT_MIN_W : PIP_MIN_W;
+  let resolvedW = box.w;
+  let resolvedH = box.h;
   if (!collapsed) {
-    const maxW = parentDims ? Math.max(PIP_MIN_W, parentDims.w - 24) : PIP_MAX_W;
-    const maxH = parentDims ? Math.max(PIP_MIN_H, parentDims.h - 20) : PIP_MAX_H;
-    const targetW = isDocked && parentDims
-      ? Math.min(box.w, Math.round(clamp(parentDims.w * 0.3, PIP_MIN_W, PIP_DEFAULT_W)))
-      : Math.min(box.w, maxW);
-    inlineStyle.width = targetW;
-    inlineStyle.height = Math.min(box.h, maxH);
+    const maxW = parentDims ? Math.max(minW, parentDims.w - 24) : PIP_MAX_W;
+    const maxH = parentDims ? Math.max(PIP_MIN_H, parentDims.h - 56) : PIP_MAX_H;
+    if (box.resized) {
+      resolvedW = clamp(box.w, minW, maxW);
+      resolvedH = clamp(box.h, PIP_MIN_H, maxH);
+    } else if (isPortraitCu) {
+      resolvedW = Math.min(PIP_PORTRAIT_W, maxW);
+      resolvedH = Math.min(PIP_PORTRAIT_H, maxH);
+    } else {
+      const responsiveW = parentDims
+        ? Math.min(box.w, Math.max(PIP_MIN_W, Math.round(parentDims.w * 0.34)))
+        : box.w;
+      resolvedW = Math.min(responsiveW, maxW);
+      resolvedH = Math.min(box.h, maxH);
+    }
+    inlineStyle.width = resolvedW;
+    inlineStyle.height = resolvedH;
   }
   if (box.x !== null && box.y !== null) {
     const clampedX = parentDims
-      ? clamp(box.x, PIP_MARGIN, Math.max(PIP_MARGIN, parentDims.w - (collapsed ? 240 : box.w) - PIP_MARGIN))
+      ? clamp(box.x, PIP_MARGIN, Math.max(PIP_MARGIN, parentDims.w - (collapsed ? 240 : resolvedW) - PIP_MARGIN))
       : box.x;
     const clampedY = parentDims
-      ? clamp(box.y, PIP_MARGIN, Math.max(PIP_MARGIN, parentDims.h - (collapsed ? 40 : box.h) - PIP_MARGIN))
+      ? clamp(box.y, PIP_MARGIN, Math.max(PIP_MARGIN, parentDims.h - (collapsed ? 40 : resolvedH) - PIP_MARGIN))
       : box.y;
     inlineStyle.left = clampedX;
     inlineStyle.top = clampedY;
     inlineStyle.right = "auto";
   }
 
+  const cuModeLabel = cu ? formatComputerUseModeLabel(cu.platform, cu.mode) : "";
   const stagePlaceholder = (
     <div className="aib-pip-placeholder">
-      <Globe size={18} />
-      <span>{activeItem.aiBrowserStatusText || "正在连接 AI 浏览器实时画面…"}</span>
+      {cu ? (
+        cu.platform === "android" ? (
+          <Smartphone size={18} />
+        ) : (
+          <Monitor size={18} />
+        )
+      ) : (
+        <Globe size={18} />
+      )}
+      <span>
+        {cu
+          ? cu.statusText || "正在连接桌面操作实时画面…"
+          : activeItem.aiBrowserStatusText || "正在连接 AI 浏览器实时画面…"}
+      </span>
     </div>
   );
 
@@ -734,30 +875,33 @@ export function AiBrowserFloatingPiP() {
       ref={rootRef}
       className={`aib-pip${isWorking ? " is-working" : ""}${isHandoff ? " is-handoff" : ""}${
         isUser ? " is-user" : ""
-      }${isDocked ? " is-docked" : ""}${isFloatingBelowHead ? " is-below-head" : ""}${
-        collapsed ? " is-collapsed" : ""
-      }${gesturing ? " is-gesturing" : ""}`}
+      }${isStopped ? " is-stopped" : ""}${isPortraitCu ? " is-portrait" : ""}${
+        isDocked ? " is-docked" : ""
+      }${isFloatingBelowHead ? " is-below-head" : ""}${collapsed ? " is-collapsed" : ""}${
+        gesturing ? " is-gesturing" : ""
+      }`}
       style={inlineStyle}
-      aria-label="AI 浏览器实时浮窗"
+      aria-label={cu ? "桌面操作实时浮窗" : "AI 浏览器实时浮窗"}
       data-testid="ai-browser-floating-pip"
-      data-ownership={activeItem.aiBrowserOwnership ?? "idle"}
+      data-ownership={effectiveOwnership ?? "idle"}
       data-layout={isDocked ? "docked" : "floating"}
+      data-kind={cu ? "computer-use" : "ai-browser"}
     >
       <div className="aib-pip-shell">
         <div
           className="aib-pip-head"
           onPointerDown={startDrag}
           onDoubleClick={() => {
-            setBox((prev) => ({ ...prev, x: null, y: null }));
+            setBox({ x: null, y: null, w: PIP_DEFAULT_W, h: PIP_DEFAULT_H, resized: false });
             emitPipAction("snap_dock", activeItem);
           }}
-          title="拖动自由浮动，双击停靠右侧不遮挡"
+          title="拖动自由浮动，双击吸附右上角"
         >
           <div className="aib-pip-title-group">
             <span
               className={`aib-pip-status${isWorking ? " is-working" : ""}${isHandoff ? " is-handoff" : ""}${
                 isUser ? " is-user" : ""
-              }`}
+              }${isStopped ? " is-stopped" : ""}`}
             >
               <span className="aib-pip-status-dot" aria-hidden="true" />
               {statusLabel}
@@ -797,7 +941,7 @@ export function AiBrowserFloatingPiP() {
           <>
             <div className="aib-pip-subrow">
               {items.length > 1 ? (
-                <div className="aib-pip-spaces" aria-label="活跃 AI 浏览器空间">
+                <div className="aib-pip-spaces" aria-label="活跃浮窗会话">
                   {items.map((sp, idx) => (
                     <button
                       key={sp.id}
@@ -813,19 +957,46 @@ export function AiBrowserFloatingPiP() {
                     </button>
                   ))}
                 </div>
+              ) : cu ? (
+                <span className="aib-pip-mode-pill" title={cuModeLabel}>
+                  {cuModeLabel}
+                </span>
               ) : (
                 <span className="aib-pip-url mono" title={activeItem.url || displayTitle}>
                   {hostLabel || activeItem.aiBrowserSpaceId || "AI 浏览器"}
                 </span>
               )}
-              <BrowserTabIndexStrip
-                pages={activePages}
-                maxVisible={6}
-                aiWorking={isWorking || isHandoff}
-                compact
-                onSelectPage={handleSelectPage}
-                ariaLabel="AI 浏览器浮窗标签页"
-              />
+              {cu ? (
+                <div className="aib-pip-cu-meta">
+                  {items.length > 1 ? (
+                    <span className="aib-pip-mode-pill" title={cuModeLabel}>
+                      {cuModeLabel}
+                    </span>
+                  ) : null}
+                  {cu.consentPending ? (
+                    <span
+                      className="aib-pip-consent"
+                      title={cu.consentPending.windowTitle || cu.consentPending.app}
+                    >
+                      <AlertTriangle size={11} />
+                      <span>等待授权 · {cu.consentPending.app}</span>
+                    </span>
+                  ) : cu.targetApp ? (
+                    <span className="aib-pip-url mono" title={cu.targetApp}>
+                      {cu.targetApp}
+                    </span>
+                  ) : null}
+                </div>
+              ) : (
+                <BrowserTabIndexStrip
+                  pages={activePages}
+                  maxVisible={6}
+                  aiWorking={isWorking || isHandoff}
+                  compact
+                  onSelectPage={handleSelectPage}
+                  ariaLabel="AI 浏览器浮窗标签页"
+                />
+              )}
             </div>
 
             <div className="aib-pip-stage">
@@ -856,7 +1027,7 @@ export function AiBrowserFloatingPiP() {
                 onClick={handleExpandTab}
               >
                 <ExternalLink size={12} />
-                <span>展开标签</span>
+                <span>{cu ? "展开" : "展开标签"}</span>
               </button>
               <div className="aib-pip-actions">
                 <button
@@ -868,23 +1039,37 @@ export function AiBrowserFloatingPiP() {
                   {isWorking || isHandoff ? <Hand size={12} /> : <Play size={12} />}
                   <span>{isWorking || isHandoff ? "接管" : "交还 AI"}</span>
                 </button>
-                <button
-                  type="button"
-                  className="aib-pip-btn"
-                  onClick={() => {
-                    emitPipAction("collapse", activeItem);
-                    setCollapsed(true);
-                  }}
-                >
-                  <span>收起</span>
-                </button>
-                <button
-                  type="button"
-                  className="aib-pip-btn"
-                  onClick={handleDismiss}
-                >
-                  <span>关闭浮窗</span>
-                </button>
+                {cu ? (
+                  <button
+                    type="button"
+                    className="aib-pip-btn is-danger"
+                    disabled={busyAction || isStopped}
+                    onClick={handleStopComputerUse}
+                  >
+                    <OctagonX size={12} />
+                    <span>停止</span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="aib-pip-btn"
+                      onClick={() => {
+                        emitPipAction("collapse", activeItem);
+                        setCollapsed(true);
+                      }}
+                    >
+                      <span>收起</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="aib-pip-btn"
+                      onClick={handleDismiss}
+                    >
+                      <span>关闭浮窗</span>
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           </>

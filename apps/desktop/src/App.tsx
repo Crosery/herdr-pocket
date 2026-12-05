@@ -42,9 +42,11 @@ import {
   buildCuteFontFamily,
   buildUiFontFamily,
   ensureUiFontLoaded,
+  localHostIdStore,
   refreshLocalHostIdFast,
 } from "./lib/fonts";
 import { hydrateWorkspaceState } from "./lib/workspacePersist";
+import { portalStore } from "./lib/portalClient";
 import { startAutoUpdateChecks } from "./lib/updates";
 import {
   answerJoinRequest,
@@ -62,7 +64,11 @@ import {
 import { allAgents, applyThemeAttribute, liveStore, settingsStore, spacedTitle, updateSettings } from "./lib/store";
 import { useEnergyAttributes, useViewportTier } from "./lib/layout";
 import { clientConfigStore, startClientConfig } from "./lib/config";
-import { autoCookieSync, installAutoCookieUserActivityTracker } from "./lib/autoCookieSync";
+import {
+  autoCookieSync,
+  installAutoCookieUserActivityTracker,
+  isBlankEphemeralSpace,
+} from "./lib/autoCookieSync";
 import { shellStore, tabLeaves } from "./shell/shellStore";
 import { logger } from "./lib/log";
 import { installGlobalActionTelemetry } from "./lib/actionTelemetry";
@@ -386,12 +392,51 @@ function PocketAppShell() {
 
       if (isTauri() && native.cookieImportSupported()) {
         const offUserActivity = installAutoCookieUserActivityTracker();
-        void autoCookieSync.syncTarget({
-          target: "native",
-          isLocalHost: true,
-          trigger: "startup",
-          reloadPanels: false,
-        });
+        const isAutoCookieEnabled = () => {
+          const b = clientConfigStore.get().config.browser;
+          return b.cookieImport !== "off" && b.autoImportCookies !== false;
+        };
+        if (isAutoCookieEnabled()) {
+          void autoCookieSync.syncTarget({
+            target: "native",
+            isLocalHost: true,
+            trigger: "startup",
+            reloadPanels: false,
+          });
+          void autoCookieSync.syncTarget({
+            target: "cdp",
+            isLocalHost: true,
+            trigger: "startup",
+            reloadPanels: false,
+          });
+        }
+        const syncedLocalCdpSpaces = new Set<string>();
+        const syncLocalAiBrowserPortals = () => {
+          if (!isAutoCookieEnabled()) return;
+          const localId = localHostIdStore.get();
+          if (!localId) return;
+          const activeLocalSids = new Set<string>();
+          for (const item of Object.values(portalStore.get().itemsById)) {
+            const sid = item.aiBrowserSpaceId?.trim();
+            if (!sid || item.hostId !== localId) continue;
+            activeLocalSids.add(sid);
+            if (syncedLocalCdpSpaces.has(sid) || isBlankEphemeralSpace(sid)) continue;
+            syncedLocalCdpSpaces.add(sid);
+            void autoCookieSync.syncTarget({
+              target: "cdp",
+              spaceId: sid,
+              isLocalHost: true,
+              trigger: "startup",
+              reloadPanels: false,
+            });
+          }
+          for (const prevSid of [...syncedLocalCdpSpaces]) {
+            if (!activeLocalSids.has(prevSid)) syncedLocalCdpSpaces.delete(prevSid);
+          }
+        };
+        syncLocalAiBrowserPortals();
+        const offPortalSync = portalStore.subscribe(syncLocalAiBrowserPortals);
+        const offLocalHostSync = localHostIdStore.subscribe(syncLocalAiBrowserPortals);
         const onAutoCookieRefresh = () => {
           if (typeof document !== "undefined" && document.hidden) return;
           // Only refresh native WKWebView cookies on window focus when at least one native browser
@@ -408,6 +453,8 @@ function PocketAppShell() {
         document.addEventListener("visibilitychange", onAutoCookieRefresh);
         cleanupAutoCookieListeners = () => {
           offUserActivity();
+          offPortalSync();
+          offLocalHostSync();
           window.removeEventListener("focus", onAutoCookieRefresh);
           document.removeEventListener("visibilitychange", onAutoCookieRefresh);
         };

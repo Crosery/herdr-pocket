@@ -2630,7 +2630,30 @@ export function setPeek(agentKey: string | null): void {
 }
 
 const BROWSER_HUB_DISMISS_DEBOUNCE_MS = 260;
+const BROWSER_HUB_ESCAPE_GUARD_MS = 80;
 let lastBrowserHubDismissAt = 0;
+let lastBrowserHubEscapeKeydownAt = 0;
+let lastBrowserHubPointerDownAt = 0;
+
+if (typeof window !== "undefined") {
+  window.addEventListener(
+    "keydown",
+    (ev) => {
+      if (ev.key === "Escape") {
+        lastBrowserHubEscapeKeydownAt = Date.now();
+      }
+    },
+    true,
+  );
+  window.addEventListener(
+    "pointerdown",
+    () => {
+      lastBrowserHubPointerDownAt = Date.now();
+      lastBrowserHubEscapeKeydownAt = 0;
+    },
+    true,
+  );
+}
 
 export function openBrowserHub(): void {
   lastBrowserHubDismissAt = 0;
@@ -2638,7 +2661,9 @@ export function openBrowserHub(): void {
   set({ browserHubOpen: true, palette: false });
 }
 
-export function closeBrowserHub(reason: "explicit" | "dismiss" = "dismiss"): void {
+export function closeBrowserHub(
+  reason: "explicit" | "dismiss" | "escape" | "pointerdown-outside" = "dismiss",
+): void {
   let closed = false;
   set((s) => {
     if (!s.browserHubOpen) return s;
@@ -2646,9 +2671,22 @@ export function closeBrowserHub(reason: "explicit" | "dismiss" = "dismiss"): voi
     return { ...s, browserHubOpen: false };
   });
   if (closed) {
-    lastBrowserHubDismissAt = reason === "dismiss" ? Date.now() : 0;
-    logAction("ui", "ui.browserHub", { open: false, reason });
-  } else if (reason === "explicit") {
+    const now = Date.now();
+    const closedViaEscapeKey =
+      reason === "escape" ||
+      (reason === "dismiss" &&
+        lastBrowserHubEscapeKeydownAt > 0 &&
+        now - lastBrowserHubEscapeKeydownAt <= BROWSER_HUB_ESCAPE_GUARD_MS &&
+        lastBrowserHubEscapeKeydownAt >= lastBrowserHubPointerDownAt);
+    const isPointerOutside =
+      reason === "pointerdown-outside" || (reason === "dismiss" && !closedViaEscapeKey);
+    lastBrowserHubDismissAt = isPointerOutside ? now : 0;
+    if (closedViaEscapeKey) lastBrowserHubEscapeKeydownAt = 0;
+    logAction("ui", "ui.browserHub", {
+      open: false,
+      reason: closedViaEscapeKey ? "escape" : reason,
+    });
+  } else if (reason === "explicit" || reason === "escape") {
     lastBrowserHubDismissAt = 0;
   }
 }
@@ -2676,6 +2714,8 @@ export function toggleBrowserHub(): void {
 
 export function resetBrowserHubDismissGuardForTest(): void {
   lastBrowserHubDismissAt = 0;
+  lastBrowserHubEscapeKeydownAt = 0;
+  lastBrowserHubPointerDownAt = 0;
 }
 
 export function openRecoveryModal(): void {
