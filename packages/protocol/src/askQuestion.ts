@@ -679,6 +679,363 @@ export function terminalScreenShowsInteractivePrompt(lines: readonly string[]): 
   return false;
 }
 
+export interface ParsedAskAnswerItem {
+  question?: string;
+  header?: string;
+  /** The exact option label(s) or custom free-text chosen by the user. */
+  answers: string[];
+  /** Zero-based indices into the corresponding `ParsedQuestionItem.options` when matched. */
+  matchedOptionIndices: number[];
+  /** True when at least one answer does not match a predefined option (custom write-in). */
+  isCustom: boolean;
+  /** True when the user cancelled / declined / dismissed the prompt. */
+  cancelled?: boolean;
+}
+
+const ASK_CANCELLED_RE =
+  /^(?:User rejected\b|User denied\b|User cancelled\b|User declined\b|Cancelled by user\b|Question cancelled\b|Ask cancelled\b|已取消|用户已取消|用户取消)/i;
+const ASK_CLAUDE_PAIR_RE = /"((?:[^"\\]|\\.)*)"\s*=\s*"((?:[^"\\]|\\.)*)"/g;
+const ASK_INLINE_PREFIX_RE = /^(?:User selected|User answered|User confirmed|User approved|Selected|Answer)\s*[:：]\s*(.+)$/i;
+
+function findMatchedOptionIndex(answerText: string, options: readonly ParsedQuestionOption[]): number {
+  const normAns = normAskMatch(normalizeChoiceLabel(answerText).title || answerText);
+  if (!normAns) return -1;
+  for (let i = 0; i < options.length; i += 1) {
+    const opt = options[i]!;
+    const normTitle = normAskMatch(opt.title);
+    const normRaw = normAskMatch(opt.rawLabel);
+    if (normAns === normTitle || (normRaw && normAns === normRaw)) return i;
+  }
+  for (let i = 0; i < options.length; i += 1) {
+    const opt = options[i]!;
+    const normTitle = normAskMatch(opt.title);
+    if (!normTitle || Math.min(normAns.length, normTitle.length) < 4) continue;
+    if (normAns.includes(normTitle) || normTitle.includes(normAns)) return i;
+  }
+  return -1;
+}
+
+function normalizeAnswerValues(raw: unknown, options: readonly ParsedQuestionOption[]): {
+  answers: string[];
+  matchedOptionIndices: number[];
+  isCustom: boolean;
+} {
+  const rawList: string[] = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === "string" && item.trim()) rawList.push(item.trim());
+    }
+  } else if (typeof raw === "string" && raw.trim()) {
+    const trimmed = raw.trim();
+    // Only split comma/semicolon-separated multi-select strings when every split part matches a known option;
+    // otherwise preserve free-text custom answers (which frequently include commas) intact.
+    if (options.length > 1 && /[,;，；、]\s*/.test(trimmed)) {
+      const parts = trimmed.split(/\s*[,;，；]\s*/).filter(Boolean);
+      if (parts.length > 1 && parts.every((p) => findMatchedOptionIndex(p, options) >= 0)) {
+        rawList.push(...parts);
+      } else {
+        rawList.push(trimmed);
+      }
+    } else {
+      rawList.push(trimmed);
+    }
+  }
+
+  const answers: string[] = [];
+  const matchedOptionIndices: number[] = [];
+  let isCustom = false;
+  for (const val of rawList) {
+    const idx = findMatchedOptionIndex(val, options);
+    if (idx >= 0) {
+      if (!matchedOptionIndices.includes(idx)) matchedOptionIndices.push(idx);
+      const cleanLabel = options[idx]!.title || val;
+      if (!answers.includes(cleanLabel)) answers.push(cleanLabel);
+    } else {
+      isCustom = true;
+      const clean = normalizeChoiceLabel(val).title || val;
+      if (!answers.includes(clean)) answers.push(clean);
+    }
+  }
+  return { answers, matchedOptionIndices, isCustom };
+}
+
+function unescapeQuotedText(raw: string): string {
+  return raw.replace(/\\"/g, '"').replace(/\\\\/g, "\\").trim();
+}
+
+function matchQuestionForKey(key: string, questions: readonly ParsedQuestionItem[], fallbackIdx: number): ParsedQuestionItem | undefined {
+  const normKey = normAskMatch(key);
+  if (normKey) {
+    for (const q of questions) {
+      if (normAskMatch(q.question) === normKey || (q.header && normAskMatch(q.header) === normKey)) {
+        return q;
+      }
+    }
+    for (const q of questions) {
+      const qNorm = normAskMatch(q.question);
+      if (qNorm && Math.min(qNorm.length, normKey.length) >= 4 && (qNorm.includes(normKey) || normKey.includes(qNorm))) {
+        return q;
+      }
+    }
+  }
+  return questions[fallbackIdx];
+}
+
+/**
+ * Extracts concise, user-choice-focused answer records from a completed `ask_question` /
+ * `AskUserQuestion` `tool_result` payload across Antigravity, Claude Code, Codex, and custom write-ins.
+ */
+export function extractAskQuestionAnswers(
+  output: unknown,
+  questions: readonly ParsedQuestionItem[] = [],
+): ParsedAskAnswerItem[] {
+  if (output == null) return [];
+
+  if (typeof output === "string") {
+    const trimmed = output.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      const parsed = tryJsonParse(trimmed);
+      if (parsed && typeof parsed === "object") {
+        const fromObj = extractAskQuestionAnswers(parsed, questions);
+        if (fromObj.length > 0) return fromObj;
+      }
+    }
+    const bodyLines = trimmed
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !TRANSCRIPT_TS_LINE_RE.test(l));
+    if (bodyLines.length === 0) return [];
+    const joined = bodyLines.join("\n");
+
+    if (ASK_CANCELLED_RE.test(joined)) {
+      const q0 = questions[0];
+      return [
+        {
+          ...(q0?.question ? { question: q0.question } : {}),
+          ...(q0?.header ? { header: q0.header } : {}),
+          answers: [],
+          matchedOptionIndices: [],
+          isCustom: false,
+          cancelled: true,
+        },
+      ];
+    }
+
+    // Format 1: Claude Code `User has answered your questions: "Q?"="A", "Q2?"="A2". ...`
+    if (/^User has answered your questions\s*:/i.test(joined)) {
+      const out: ParsedAskAnswerItem[] = [];
+      let idx = 0;
+      ASK_CLAUDE_PAIR_RE.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = ASK_CLAUDE_PAIR_RE.exec(joined)) !== null) {
+        const qText = unescapeQuotedText(m[1] ?? "");
+        const aText = unescapeQuotedText(m[2] ?? "");
+        const q = matchQuestionForKey(qText, questions, idx);
+        const norm = normalizeAnswerValues(aText, q?.options ?? []);
+        if (norm.answers.length > 0) {
+          out.push({
+            question: q?.question || qText || undefined,
+            header: q?.header,
+            ...norm,
+          });
+        }
+        idx += 1;
+      }
+      if (out.length > 0) return out;
+    }
+
+    // Format 2: Structured `Q1: ... / A1: ...` (Antigravity & CLI adapters)
+    const qMap = new Map<number, string>();
+    const aMap = new Map<number, string>();
+    let currentAnswerNum: number | null = null;
+    for (const line of bodyLines) {
+      const qm = /^Q(\d+):\s*(.+)$/.exec(line);
+      if (qm) {
+        qMap.set(Number(qm[1]), qm[2]!.trim());
+        currentAnswerNum = null;
+        continue;
+      }
+      const am = ASK_ANSWER_LINE_RE.exec(line);
+      if (am) {
+        const num = Number(am[1]);
+        aMap.set(num, am[2]!.trim());
+        currentAnswerNum = num;
+        continue;
+      }
+      if (currentAnswerNum !== null && !/^(?:You can now continue|Proceeding)/i.test(line)) {
+        aMap.set(currentAnswerNum, `${aMap.get(currentAnswerNum)}\n${line}`);
+      }
+    }
+    if (aMap.size > 0) {
+      const out: ParsedAskAnswerItem[] = [];
+      const nums = [...aMap.keys()].sort((a, b) => a - b);
+      for (const num of nums) {
+        const aText = aMap.get(num)?.trim() ?? "";
+        if (!aText) continue;
+        const q = questions[num - 1];
+        const qText = q?.question || qMap.get(num);
+        if (ASK_CANCELLED_RE.test(aText)) {
+          out.push({
+            ...(qText ? { question: qText } : {}),
+            ...(q?.header ? { header: q.header } : {}),
+            answers: [],
+            matchedOptionIndices: [],
+            isCustom: false,
+            cancelled: true,
+          });
+          continue;
+        }
+        const norm = normalizeAnswerValues(aText, q?.options ?? []);
+        if (norm.answers.length > 0) {
+          out.push({
+            ...(qText ? { question: qText } : {}),
+            ...(q?.header ? { header: q.header } : {}),
+            ...norm,
+          });
+        }
+      }
+      if (out.length > 0) return out;
+    }
+
+    // Format 3: Explicit `User selected: ...` / `User answered: ...`
+    const inlineMatch = ASK_INLINE_PREFIX_RE.exec(bodyLines[0]!);
+    if (inlineMatch?.[1]) {
+      const q0 = questions[0];
+      const norm = normalizeAnswerValues(inlineMatch[1], q0?.options ?? []);
+      if (norm.answers.length > 0) {
+        return [
+          {
+            ...(q0?.question ? { question: q0.question } : {}),
+            ...(q0?.header ? { header: q0.header } : {}),
+            ...norm,
+          },
+        ];
+      }
+    }
+
+    // Format 4: Direct plain-text answer fallback (non-command, non-empty)
+    if (!NON_ASK_TOOL_OUTPUT_RE.test(joined)) {
+      const q0 = questions[0];
+      const norm = normalizeAnswerValues(joined, q0?.options ?? []);
+      if (norm.answers.length > 0) {
+        return [
+          {
+            ...(q0?.question ? { question: q0.question } : {}),
+            ...(q0?.header ? { header: q0.header } : {}),
+            ...norm,
+          },
+        ];
+      }
+    }
+    return [];
+  }
+
+  if (typeof output === "object") {
+    if (Array.isArray(output)) {
+      const out: ParsedAskAnswerItem[] = [];
+      output.forEach((entry, idx) => {
+        const q = questions[idx];
+        if (typeof entry === "string") {
+          const norm = normalizeAnswerValues(entry, q?.options ?? []);
+          if (norm.answers.length > 0) {
+            out.push({ ...(q?.question ? { question: q.question } : {}), ...(q?.header ? { header: q.header } : {}), ...norm });
+          }
+        } else if (entry && typeof entry === "object") {
+          const e = entry as Record<string, unknown>;
+          const rawVal = e.selectedOptions ?? e.selected ?? e.answers ?? e.answer ?? e.customText ?? e.text ?? e.value;
+          const qMatched = typeof e.question === "string" ? matchQuestionForKey(e.question, questions, idx) : q;
+          const norm = normalizeAnswerValues(rawVal, qMatched?.options ?? []);
+          if (norm.answers.length > 0) {
+            out.push({
+              question: qMatched?.question || (typeof e.question === "string" ? e.question : undefined),
+              header: qMatched?.header,
+              ...norm,
+            });
+          }
+        }
+      });
+      return out;
+    }
+
+    const o = output as Record<string, unknown>;
+    if (o.cancelled === true || o.canceled === true || o.declined === true) {
+      const q0 = questions[0];
+      return [
+        {
+          ...(q0?.question ? { question: q0.question } : {}),
+          ...(q0?.header ? { header: q0.header } : {}),
+          answers: [],
+          matchedOptionIndices: [],
+          isCustom: false,
+          cancelled: true,
+        },
+      ];
+    }
+    if (o.answers !== undefined) {
+      if (Array.isArray(o.answers)) {
+        return extractAskQuestionAnswers(o.answers, questions);
+      }
+      if (o.answers && typeof o.answers === "object") {
+        const out: ParsedAskAnswerItem[] = [];
+        const entries = Object.entries(o.answers as Record<string, unknown>);
+        entries.forEach(([key, val], idx) => {
+          const q = matchQuestionForKey(key, questions, idx);
+          const norm = normalizeAnswerValues(val, q?.options ?? []);
+          if (norm.answers.length > 0) {
+            out.push({
+              question: q?.question || key,
+              header: q?.header,
+              ...norm,
+            });
+          }
+        });
+        if (out.length > 0) return out;
+      }
+    }
+    const singleRaw = o.selectedOptions ?? o.selected ?? o.answer ?? o.choice ?? o.response ?? o.customText;
+    if (singleRaw !== undefined) {
+      const q0 = questions[0];
+      const norm = normalizeAnswerValues(singleRaw, q0?.options ?? []);
+      if (norm.answers.length > 0) {
+        return [
+          {
+            ...(q0?.question ? { question: q0.question } : {}),
+            ...(q0?.header ? { header: q0.header } : {}),
+            ...norm,
+          },
+        ];
+      }
+    }
+  }
+
+  return [];
+}
+
+/** One-line concise summary of the user's answer(s) for collapsed tool rows & headers. */
+export function summarizeAskQuestionAnswer(
+  output: unknown,
+  questions: readonly ParsedQuestionItem[] = [],
+  maxLen = 88,
+): string {
+  const items = extractAskQuestionAnswers(output, questions);
+  if (items.length === 0) return "";
+  if (items.every((it) => it.cancelled)) return "已取消";
+  const parts: string[] = [];
+  for (const it of items) {
+    if (it.cancelled) {
+      parts.push("已取消");
+      continue;
+    }
+    const joined = it.answers.join("、");
+    if (!joined) continue;
+    parts.push(items.length > 1 && it.header ? `${it.header}: ${joined}` : joined);
+  }
+  const text = parts.join(" · ").replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  return text.length > maxLen ? `${text.slice(0, maxLen - 1)}…` : text;
+}
+
 /**
  * Decides whether a user action on the Ask deck completes or cancels the active call
  * (so once the live terminal menu closes, the UI must never fall back to Question 1).

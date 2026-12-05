@@ -1,32 +1,38 @@
 import {
   buildChoiceSelectKeys,
+  extractAskQuestionAnswers,
   isAskQuestionResultOutput,
   isQuestionToolName,
   normalizeChoiceLabel,
   parseAskQuestionInput,
   shouldMarkAskCallSubmitted,
   shouldSuppressAskFallback,
+  summarizeAskQuestionAnswer,
   summarizeAskQuestionInput,
   terminalScreenShowsInteractivePrompt,
   type AgentInteraction,
   type AgentStatus,
   type AskDeckActionKind,
   type ConvEvent,
+  type ParsedAskAnswerItem,
   type ParsedQuestionItem,
 } from "@herdr-pocket/protocol";
 import type { ChoiceOption } from "./markdown";
 
 export {
   buildChoiceSelectKeys,
+  extractAskQuestionAnswers,
   isAskQuestionResultOutput,
   isQuestionToolName,
   normalizeChoiceLabel,
   parseAskQuestionInput,
   shouldMarkAskCallSubmitted,
   shouldSuppressAskFallback,
+  summarizeAskQuestionAnswer,
   summarizeAskQuestionInput,
   terminalScreenShowsInteractivePrompt,
   type AskDeckActionKind,
+  type ParsedAskAnswerItem,
   type ParsedQuestionItem,
 };
 
@@ -39,6 +45,7 @@ export interface DeckChoiceEntry extends ChoiceOption {
 
 export interface AskQuestionDeckState {
   callId?: string;
+  interactionKind?: "question" | "permission" | "auth";
   question: string;
   header?: string;
   totalQuestions: number;
@@ -174,8 +181,13 @@ export function buildAskQuestionDeck(params: {
   const openQuestions = openCall?.questions ?? [];
   const callId = openCall?.callId;
   const hasQuestionInteraction = interaction?.kind === "question";
+  const hasPermissionOrAuthChoices =
+    (interaction?.kind === "permission" || interaction?.kind === "auth") &&
+    Array.isArray(interaction?.choices) &&
+    interaction.choices.length > 0;
+  const hasInteractiveChoices = hasQuestionInteraction || hasPermissionOrAuthChoices;
   const interactionChoices =
-    hasQuestionInteraction && Array.isArray(interaction?.choices) ? interaction.choices : [];
+    hasInteractiveChoices && Array.isArray(interaction?.choices) ? interaction.choices : [];
   const effectiveChoices = choices.length > 0 ? choices : interactionChoices;
 
   // Respect explicit user dismissal for this exact tool call (or non-call interaction) when no live terminal menu overrides it
@@ -186,20 +198,22 @@ export function buildAskQuestionDeck(params: {
 
   // Allow showing the deck when:
   // 1) agentStatus is omitted (unit tests) or "blocked", OR
-  // 2) hostd explicitly reports an active question interaction, OR
+  // 2) hostd explicitly reports an active question interaction (or permission/auth menu with choices), OR
   // 3) agentStatus === "working" with an open question tool call or live choice menu (>= 2 choices).
-  // Never show a zombie deck on "done" / "idle" / "unknown" without an active question interaction.
+  // Never show a zombie deck on "done" / "idle" / "unknown" without an active interaction.
   const statusAllows =
     agentStatus === undefined ||
     agentStatus === "blocked" ||
-    hasQuestionInteraction ||
+    hasInteractiveChoices ||
     (agentStatus === "working" && (effectiveChoices.length >= 2 || Boolean(openCall)));
 
   if (!statusAllows) {
     return null;
   }
 
-  const interactionPrompt = hasQuestionInteraction ? interaction?.prompt?.trim() || undefined : undefined;
+  const interactionKind: "question" | "permission" | "auth" =
+    interaction?.kind === "permission" || interaction?.kind === "auth" ? interaction.kind : "question";
+  const interactionPrompt = hasInteractiveChoices ? interaction?.prompt?.trim() || undefined : undefined;
 
   // If neither live terminal nor hostd interaction provides choices, fall back to the open structured tool call
   // ONLY when lifecycle & live-screen guards confirm the menu hasn't already been submitted or closed.
@@ -320,6 +334,7 @@ export function buildAskQuestionDeck(params: {
 
   return {
     ...(callId ? { callId } : {}),
+    interactionKind,
     question,
     header: isSubmitStep ? "最后一步" : matchedQ?.header,
     totalQuestions: Math.max(1, openQuestions.length),

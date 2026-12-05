@@ -841,13 +841,10 @@ a {
   animation: pk-breathe 2.2s ease-in-out infinite;
 }
 
-/* Save GPU compositor wakeups & battery when window loses focus or tab is in background. */
+/* Save GPU compositor wakeups & battery when window loses focus (hidden tabs already suspend via content-visibility: hidden). */
 html[data-app-focused="false"] *,
 html[data-app-focused="false"] *::before,
-html[data-app-focused="false"] *::after,
-.v3-tab-layer.is-hidden *,
-.v3-tab-layer.is-hidden *::before,
-.v3-tab-layer.is-hidden *::after {
+html[data-app-focused="false"] *::after {
   animation-play-state: paused !important;
 }
 

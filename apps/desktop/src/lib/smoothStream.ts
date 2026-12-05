@@ -23,6 +23,11 @@ export interface SmoothStreamOptions {
    * still snapping immediately on `instant`, reduced-motion, hidden tab, or shrink/rewrite.
    */
   allowDrainAfterStop?: boolean;
+  /**
+   * Stable per-message key (`scopeKey:rowId`) ensuring `animateFromStart` can only ever run ONCE
+   * for a given message — remounts on tab/mode switches or scroll recycles snap straight to full text.
+   */
+  streamKey?: string;
 }
 
 export interface SmoothStreamState {
@@ -779,6 +784,29 @@ export function updateLiveArrivalTracker(
  *   or when `targetText` shrinks / rewrites non-monotonically.
  * - Uninterrupted locked rAF cadence across incoming SSE chunks until fully caught up, then 0% CPU.
  */
+const CONSUMED_INITIAL_STREAM_KEYS = new Set<string>();
+const MAX_CONSUMED_INITIAL_STREAM_KEYS = 1000;
+
+/**
+ * Claims one-shot permission for a message (`streamKey`) to reveal from char 0.
+ * Any subsequent mount for the same message (tab switch, mode toggle, split resize, hibernation wake)
+ * returns `false` so already-seen text renders immediately without fake left-to-right replay.
+ */
+export function claimInitialStreamAnimation(streamKey?: string): boolean {
+  if (!streamKey) return true;
+  if (CONSUMED_INITIAL_STREAM_KEYS.has(streamKey)) return false;
+  CONSUMED_INITIAL_STREAM_KEYS.add(streamKey);
+  if (CONSUMED_INITIAL_STREAM_KEYS.size > MAX_CONSUMED_INITIAL_STREAM_KEYS) {
+    const oldest = CONSUMED_INITIAL_STREAM_KEYS.values().next().value;
+    if (oldest !== undefined) CONSUMED_INITIAL_STREAM_KEYS.delete(oldest);
+  }
+  return true;
+}
+
+export function resetConsumedStreamKeysForTest(): void {
+  CONSUMED_INITIAL_STREAM_KEYS.clear();
+}
+
 export function useSmoothStreamText(
   targetText: string,
   streaming: boolean,
@@ -788,9 +816,16 @@ export function useSmoothStreamText(
   const hardInstant = Boolean(opts?.instant) || !canRaf || prefersReducedMotion() || isTabHidden();
   const allowDrain = Boolean(opts?.allowDrainAfterStop);
   const shouldAnimate = !hardInstant && (streaming || allowDrain);
-  const initialLen = Boolean(opts?.animateFromStart) && shouldAnimate ? 0 : targetText.length;
 
-  const stateRef = useRef<SmoothStreamState>(createSmoothStreamState(initialLen));
+  const stateRef = useRef<SmoothStreamState | null>(null);
+  if (stateRef.current === null) {
+    const startFromZero =
+      Boolean(opts?.animateFromStart) &&
+      shouldAnimate &&
+      claimInitialStreamAnimation(opts?.streamKey);
+    stateRef.current = createSmoothStreamState(startFromZero ? 0 : targetText.length);
+  }
+  const initialLen = stateRef.current.displayedLen;
   const prevTargetRef = useRef<string>(targetText);
   const targetTextRef = useRef<string>(targetText);
   const streamingRef = useRef<boolean>(streaming);
@@ -832,7 +867,7 @@ export function useSmoothStreamText(
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
       }
-      if (stateRef.current.displayedLen !== targetTextRef.current.length) {
+      if (stateRef.current && stateRef.current.displayedLen !== targetTextRef.current.length) {
         stateRef.current = {
           displayedLen: targetTextRef.current.length,
           carry: 0,
@@ -850,7 +885,7 @@ export function useSmoothStreamText(
         rafIdRef.current = null;
       }
       const fullLen = targetTextRef.current.length;
-      if (stateRef.current.displayedLen !== fullLen) {
+      if (stateRef.current && stateRef.current.displayedLen !== fullLen) {
         stateRef.current = { displayedLen: fullLen, carry: 0, lastFrameMs: null };
         setDisplayedLen(fullLen);
       }
@@ -874,7 +909,7 @@ export function useSmoothStreamText(
   // Effect B: Lazily start the rAF loop when new text arrives without cancelling an active loop.
   useEffect(() => {
     if (!shouldAnimate || !canRaf) return;
-    if (stateRef.current.displayedLen >= targetText.length) return;
+    if (!stateRef.current || stateRef.current.displayedLen >= targetText.length) return;
     if (rafIdRef.current !== null) return;
 
     const tick = (nowMs: number) => {
@@ -884,7 +919,7 @@ export function useSmoothStreamText(
       const curAllowDrain = allowDrainRef.current;
       const curOpts = optsRef.current;
 
-      if ((!curStreaming && !curAllowDrain) || Boolean(curOpts?.instant) || prefersReducedMotion() || isTabHidden()) {
+      if ((!curStreaming && !curAllowDrain) || Boolean(curOpts?.instant) || prefersReducedMotion() || isTabHidden() || !stateRef.current) {
         stateRef.current = {
           displayedLen: curTarget.length,
           carry: 0,

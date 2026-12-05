@@ -1967,6 +1967,7 @@ export {
 
 export {
   buildChoiceSelectKeys,
+  extractAskQuestionAnswers,
   isAskQuestionResultOutput,
   isQuestionToolName,
   normalizeChoiceLabel,
@@ -1974,11 +1975,13 @@ export {
   parseTerminalChoices,
   shouldMarkAskCallSubmitted,
   shouldSuppressAskFallback,
+  summarizeAskQuestionAnswer,
   summarizeAskQuestionInput,
   terminalScreenShowsInteractivePrompt,
   type AskDeckActionKind,
   type AskFallbackGuardParams,
   type AskSubmissionDeckLike,
+  type ParsedAskAnswerItem,
   type ParsedAskQuestionPayload,
   type ParsedQuestionItem,
   type ParsedQuestionOption,

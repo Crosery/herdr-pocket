@@ -33,6 +33,7 @@ export interface MobileQuestionEntry extends Choice {
 
 export interface MobileQuestionState {
   callId?: string;
+  interactionKind?: "question" | "permission" | "auth";
   question?: string;
   header?: string;
   totalQuestions: number;
@@ -163,18 +164,25 @@ export function buildMobileAskState(params: {
   const callId = openCall?.callId;
   const interaction = agent.interaction;
   const hasQuestionInteraction = interaction?.kind === "question";
+  const hasPermissionOrAuthChoices =
+    (interaction?.kind === "permission" || interaction?.kind === "auth") &&
+    Array.isArray(interaction?.choices) &&
+    interaction.choices.length > 0;
+  const hasInteractiveChoices = hasQuestionInteraction || hasPermissionOrAuthChoices;
   const interactionChoices =
-    hasQuestionInteraction && Array.isArray(interaction?.choices) ? interaction.choices : [];
+    hasInteractiveChoices && Array.isArray(interaction?.choices) ? interaction.choices : [];
   const effectiveChoices = liveChoices.length > 0 ? liveChoices : interactionChoices;
 
   const statusAllows =
     agent.status === "blocked" ||
-    hasQuestionInteraction ||
+    hasInteractiveChoices ||
     (agent.status === "working" && (effectiveChoices.length >= 2 || Boolean(openCall)));
 
   if (!statusAllows) return null;
 
-  const interactionPrompt = hasQuestionInteraction ? interaction?.prompt?.trim() || undefined : undefined;
+  const interactionKind: "question" | "permission" | "auth" =
+    interaction?.kind === "permission" || interaction?.kind === "auth" ? interaction.kind : "question";
+  const interactionPrompt = hasInteractiveChoices ? interaction?.prompt?.trim() || undefined : undefined;
 
   if (effectiveChoices.length === 0) {
     if (
@@ -291,6 +299,7 @@ export function buildMobileAskState(params: {
 
   return {
     ...(callId ? { callId } : {}),
+    interactionKind,
     ...(question ? { question } : {}),
     header: isSubmitStep ? "最后一步" : matchedQ?.header,
     totalQuestions: Math.max(1, openQuestions.length),

@@ -831,23 +831,28 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
   useEffect(() => {
     if (visible) return;
-    const domTimer = window.setTimeout(() => {
-      if (visibleRef.current) return;
-      setChatDomHibernated(true);
-      const cur = eventsStateRef.current;
-      const sid = cur.sessionKey;
-      if (cur.events.length <= 160 || !stickRef.current || !sid || eventsOwnerRef.current.sessionKey !== sid) return;
-      const trimmed = sliceTailAtPosBoundary(cur.events, 120);
-      const nextOlderPos = typeof trimmed[0]?.pos === "string" ? trimmed[0].pos.trim() : "";
-      if (trimmed.length >= cur.events.length || !nextOlderPos) return;
-      setEventsState((prev) => {
-        if (prev.sessionKey !== sid || prev.events.length <= 160) return prev;
-        const sliced = sliceTailAtPosBoundary(prev.events, 120);
-        if (sliced.length >= prev.events.length || !(typeof sliced[0]?.pos === "string" && sliced[0].pos.trim())) return prev;
-        return { sessionKey: prev.sessionKey, events: sliced };
-      });
-      setOlderCursor((prev) => (eventsOwnerRef.current.sessionKey === sid ? nextOlderPos : prev));
-    }, 60_000);
+    // Keep actively working/blocked agents DOM-warm so switching back never triggers a synchronous
+    // 120-row Markdown rebuild jank; reclaim idle background tabs only after 5 minutes.
+    const domTimer =
+      agent.status !== "working" && agent.status !== "blocked"
+        ? window.setTimeout(() => {
+            if (visibleRef.current) return;
+            setChatDomHibernated(true);
+            const cur = eventsStateRef.current;
+            const sid = cur.sessionKey;
+            if (cur.events.length <= 160 || !stickRef.current || !sid || eventsOwnerRef.current.sessionKey !== sid) return;
+            const trimmed = sliceTailAtPosBoundary(cur.events, 120);
+            const nextOlderPos = typeof trimmed[0]?.pos === "string" ? trimmed[0].pos.trim() : "";
+            if (trimmed.length >= cur.events.length || !nextOlderPos) return;
+            setEventsState((prev) => {
+              if (prev.sessionKey !== sid || prev.events.length <= 160) return prev;
+              const sliced = sliceTailAtPosBoundary(prev.events, 120);
+              if (sliced.length >= prev.events.length || !(typeof sliced[0]?.pos === "string" && sliced[0].pos.trim())) return prev;
+              return { sessionKey: prev.sessionKey, events: sliced };
+            });
+            setOlderCursor((prev) => (eventsOwnerRef.current.sessionKey === sid ? nextOlderPos : prev));
+          }, 300_000)
+        : undefined;
     const streamTimer =
       agent.status !== "working"
         ? window.setTimeout(() => {
@@ -855,7 +860,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           }, 45_000)
         : undefined;
     return () => {
-      window.clearTimeout(domTimer);
+      if (domTimer !== undefined) window.clearTimeout(domTimer);
       if (streamTimer !== undefined) window.clearTimeout(streamTimer);
     };
   }, [agent.status, visible]);
@@ -1644,6 +1649,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const shouldPollAskChoices =
     agent.status === "blocked" ||
     agent.interaction?.kind === "question" ||
+    agent.interaction?.kind === "permission" ||
+    agent.interaction?.kind === "auth" ||
     (agent.status === "working" && hasOpenQuestionTool);
   const askDismissed = Boolean(
     dismissedAskCallId &&
@@ -2307,10 +2314,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       autoFillCountRef.current += 1;
       void loadOlderEvents({ autoFill: true });
     } else if (initialPositionedRef.current && hasAnyRows && !loadingOlder) {
-      const gapRaf = requestAnimationFrame(() => {
+      const gapTimer = window.setTimeout(() => {
         measureAndReportChatLayoutGapRef.current();
-      });
-      return () => cancelAnimationFrame(gapRaf);
+      }, 120);
+      return () => window.clearTimeout(gapTimer);
     }
   }, [
     activeMode,
@@ -3700,6 +3707,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       subs={activeSub ? activeChildSubs : subs}
                       isWorking={(activeSub ? activeSub.status === "working" : isTurnBusy) && segIdx === lastRowsSegIdx}
                       isVisible={isChatVisible}
+                      isTailSegment={segIdx === lastRowsSegIdx}
+                      activeQuestionCallId={questionDeck?.callId ?? null}
                       sessionScopeKey={liveArrivalScopeKey}
                       freshLiveIds={freshLiveIds}
                       agentKey={agent.key}
@@ -3991,14 +4000,53 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               <span className="act-spin" aria-hidden />
               <span className="t3-live-shine">{hasSending ? "正在发送…" : "等待响应…"}</span>
             </div>
-          ) : agent.status === "blocked" ? (
+          ) : agent.status === "blocked" && !questionDeck ? (
             <div className="t3-blocked-bar" role="status" aria-live="polite">
               <span className="truncate">
-                等待终端确认或输入{agent.statusNote ? ` · ${clip(agent.statusNote, 48)}` : ""}
+                {agent.interaction?.kind === "permission" ? "等待确认授权" : "等待确认或输入"}
+                {agent.statusNote ? ` · ${clip(agent.statusNote, 48)}` : ""}
               </span>
-              <button type="button" className="t3-blocked-btn" onClick={() => selectMode("term")}>
-                切到终端处理
-              </button>
+              <div className="t3-blocked-acts">
+                <button
+                  type="button"
+                  className="t3-blocked-btn primary"
+                  onClick={() => {
+                    void sendKeySequence(["enter"]).then(() => refreshChoicesNow(150));
+                  }}
+                >
+                  确认 (Enter)
+                </button>
+                <button
+                  type="button"
+                  className="t3-blocked-btn"
+                  onClick={() => {
+                    void sendKeySequence(["y"]).then(() => refreshChoicesNow(150));
+                  }}
+                >
+                  允许 (y)
+                </button>
+                <button
+                  type="button"
+                  className="t3-blocked-btn"
+                  onClick={() => {
+                    void sendKeySequence(["n"]).then(() => refreshChoicesNow(150));
+                  }}
+                >
+                  拒绝 (n)
+                </button>
+                <button
+                  type="button"
+                  className="t3-blocked-btn"
+                  onClick={() => {
+                    void sendKeySequence(["esc"]).then(() => refreshChoicesNow(150));
+                  }}
+                >
+                  取消 (Esc)
+                </button>
+                <button type="button" className="t3-blocked-btn subtle" onClick={() => selectMode("term")}>
+                  切到终端
+                </button>
+              </div>
             </div>
           ) : null}
           </div>

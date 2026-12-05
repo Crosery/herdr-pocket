@@ -26,7 +26,14 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { isAttachedPathLine, isQuestionToolName, parseAskQuestionInput, type SubSession } from "@herdr-pocket/protocol";
+import {
+  extractAskQuestionAnswers,
+  isAttachedPathLine,
+  isQuestionToolName,
+  parseAskQuestionInput,
+  summarizeAskQuestionAnswer,
+  type SubSession,
+} from "@herdr-pocket/protocol";
 import { copyToClipboard } from "../lib/bridge";
 import {
   extractImageTargets,
@@ -793,17 +800,20 @@ const StreamingThinkingDetail = memo(function StreamingThinkingDetail({
   streaming,
   animateFromStart = false,
   instant = false,
+  streamKey,
 }: {
   text: string;
   streaming: boolean;
   animateFromStart?: boolean;
   instant?: boolean;
+  streamKey?: string;
 }) {
   const { displayedText, isAnimating } = useSmoothStreamText(text, streaming, {
     instant,
     animateFromStart,
     allowDrainAfterStop: animateFromStart,
     targetLagMs: animateFromStart ? 200 : undefined,
+    streamKey,
   });
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedBottomRef = useRef(true);
@@ -856,11 +866,13 @@ const StreamingThinkingPreview = memo(function StreamingThinkingPreview({
   streaming,
   animateFromStart = false,
   instant = false,
+  streamKey,
 }: {
   text: string;
   streaming: boolean;
   animateFromStart?: boolean;
   instant?: boolean;
+  streamKey?: string;
 }) {
   const rawPreview = useMemo(() => extractThinkingPreview(text, streaming), [streaming, text]);
   const { displayedText, isAnimating } = useSmoothStreamText(rawPreview, streaming, {
@@ -868,6 +880,7 @@ const StreamingThinkingPreview = memo(function StreamingThinkingPreview({
     animateFromStart,
     allowDrainAfterStop: animateFromStart,
     targetLagMs: animateFromStart ? 180 : undefined,
+    streamKey,
   });
   if (!displayedText) return <span className="t3-work-preview" />;
   const showStreaming = streaming || isAnimating;
@@ -884,12 +897,14 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
   isLive = false,
   animateFromStart = false,
   isVisible = true,
+  streamKey,
   agentKey,
 }: {
   row: Extract<ChatRow, { kind: "thinking" }>;
   isLive?: boolean;
   animateFromStart?: boolean;
   isVisible?: boolean;
+  streamKey?: string;
   agentKey?: string;
 }) {
   const streaming = Boolean(row.streaming || isLive);
@@ -942,6 +957,7 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
             streaming={streaming}
             animateFromStart={previewAnimateFromStart}
             instant={!isVisible}
+            streamKey={streamKey ? `${streamKey}:preview` : undefined}
           />
         ) : (
           <span className="t3-work-preview" />
@@ -954,6 +970,7 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
           streaming={streaming}
           animateFromStart={detailAnimateFromStart}
           instant={!isVisible}
+          streamKey={streamKey ? `${streamKey}:detail` : undefined}
         />
       ) : null}
     </div>
@@ -967,6 +984,8 @@ const InlineThinkingEntry = memo(function InlineThinkingEntry({
   text,
   streaming = false,
   animateFromStart = false,
+  isVisible = true,
+  streamKey,
   labelSuffix,
 }: {
   entryId?: string;
@@ -974,6 +993,8 @@ const InlineThinkingEntry = memo(function InlineThinkingEntry({
   text: string;
   streaming?: boolean;
   animateFromStart?: boolean;
+  isVisible?: boolean;
+  streamKey?: string;
   labelSuffix?: string;
 }) {
   const [toggleState, setToggleState] = useState<CollapsibleToggleState>(() => {
@@ -1020,6 +1041,8 @@ const InlineThinkingEntry = memo(function InlineThinkingEntry({
             text={text}
             streaming={streaming}
             animateFromStart={previewAnimateFromStart}
+            instant={!isVisible}
+            streamKey={streamKey ? `${streamKey}:preview` : undefined}
           />
         ) : (
           <span className="t3-work-preview" />
@@ -1031,6 +1054,8 @@ const InlineThinkingEntry = memo(function InlineThinkingEntry({
           text={text}
           streaming={streaming}
           animateFromStart={detailAnimateFromStart}
+          instant={!isVisible}
+          streamKey={streamKey ? `${streamKey}:detail` : undefined}
         />
       ) : null}
     </div>
@@ -1068,6 +1093,7 @@ const ToolStepItem = memo(function ToolStepItem({
   agentKey,
   deviceId,
   cwd,
+  activeQuestionCallId,
   onOpenSub,
   onOpenSubAside,
   onOpenFile,
@@ -1078,12 +1104,14 @@ const ToolStepItem = memo(function ToolStepItem({
   agentKey?: string;
   deviceId?: string;
   cwd?: string;
+  activeQuestionCallId?: string | null;
   onOpenSub?: (sub: SubSession) => void;
   onOpenSubAside?: (sub: SubSession) => void;
   onOpenFile?: (target: string) => void;
   standalone?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const [showOtherOptions, setShowOtherOptions] = useState(false);
 
   const formattedInput = useMemo(() => (open ? prettyMaybeJson(step.input) : ""), [open, step.input]);
   const formattedOutput = useMemo(() => (open && step.result ? prettyMaybeJson(step.result.output) : ""), [open, step.result]);
@@ -1093,6 +1121,19 @@ const ToolStepItem = memo(function ToolStepItem({
     () => (isQuestionToolName(step.name) ? parseAskQuestionInput(step.input).questions : []),
     [step.input, step.name],
   );
+  const questionAnswers = useMemo(
+    () => (questionItems.length > 0 && step.result ? extractAskQuestionAnswers(step.result.output, questionItems) : []),
+    [questionItems, step.result],
+  );
+  const questionAnswerSummary = useMemo(
+    () => (questionItems.length > 0 && step.result ? summarizeAskQuestionAnswer(step.result.output, questionItems, 72) : ""),
+    [questionItems, step.result],
+  );
+  const isQuestionAnswered = questionItems.length > 0 && Boolean(step.result);
+  const isActiveDeckQuestion = Boolean(
+    !isQuestionAnswered && activeQuestionCallId && step.callId && activeQuestionCallId === step.callId,
+  );
+  const previewText = isQuestionAnswered && questionAnswerSummary ? `已选：${questionAnswerSummary}` : step.summary;
   const fileTarget = useMemo(() => {
     if (!onOpenFile || (step.category !== "read" && step.category !== "edit")) return null;
     const full = toolInputFilePath(step.input);
@@ -1121,7 +1162,7 @@ const ToolStepItem = memo(function ToolStepItem({
             {step.running ? <span className="act-spin" aria-label="运行中" /> : <CategoryIcon cat={step.category} />}
           </span>
           <span className="t3-step-name" title={step.name}>{friendlyStepLabel(step.name)}</span>
-          {step.summary ? <span className="t3-work-preview mono truncate" title={step.summary}>{step.summary}</span> : <span className="t3-work-preview" />}
+          {previewText ? <span className="t3-work-preview mono truncate" title={previewText}>{previewText}</span> : <span className="t3-work-preview" />}
           {step.isError ? (
             <span className="act-step-state error" title="执行失败">
               <AlertCircle size={13} />
@@ -1149,26 +1190,93 @@ const ToolStepItem = memo(function ToolStepItem({
         </div>
       ) : null}
       {questionItems.length > 0 ? (
-        <div className="chat-q-card t3-indented-block">
-          {questionItems.map((q, qi) => (
-            <div key={qi} className="chat-q-item">
-              <div className="chat-q-title">
-                {q.header ? <span className="chat-q-tag">{q.header}</span> : null}
-                <span>{q.question}</span>
+        isQuestionAnswered ? (
+          <div className="chat-q-card is-answered t3-indented-block">
+            {questionAnswers.length > 0 ? (
+              questionAnswers.map((ans, ai) => {
+                const matchedQ = questionItems[ai];
+                const unselectedOpts =
+                  matchedQ?.options.filter((_, oi) => !ans.matchedOptionIndices.includes(oi)) ?? [];
+                return (
+                  <div key={ai} className="chat-q-item is-answered">
+                    {questionAnswers.length > 1 || ans.header || matchedQ?.question ? (
+                      <div className="chat-q-title is-compact">
+                        {ans.header ? <span className="chat-q-tag">{ans.header}</span> : null}
+                        <span>{ans.question || matchedQ?.question}</span>
+                      </div>
+                    ) : null}
+                    <div className="chat-q-answer-row">
+                      <span className={`chat-q-answer-badge${ans.cancelled ? " is-cancelled" : ""}`}>
+                        {ans.cancelled ? <X size={11} aria-hidden="true" /> : <Check size={11} aria-hidden="true" />}
+                        <span>{ans.cancelled ? "已取消" : ans.isCustom ? "已回复" : "已选"}</span>
+                      </span>
+                      {ans.answers.length > 0 ? (
+                        <div className="chat-q-chosen-list">
+                          {ans.answers.map((val, vi) => (
+                            <span key={vi} className="chat-q-chosen">
+                              {val}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+                      {unselectedOpts.length > 0 ? (
+                        <button
+                          type="button"
+                          className="chat-q-more-btn"
+                          onClick={() => setShowOtherOptions((v) => !v)}
+                        >
+                          {showOtherOptions ? "收起其他选项" : `其余 ${unselectedOpts.length} 项`}
+                        </button>
+                      ) : null}
+                    </div>
+                    {showOtherOptions && unselectedOpts.length > 0 ? (
+                      <div className="chat-q-opts is-muted">
+                        {unselectedOpts.map((opt, oi) => (
+                          <span key={oi} className="chat-q-opt">
+                            <span>{opt.title}</span>
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })
+            ) : (
+              <div className="chat-q-answer-row">
+                <span className="chat-q-answer-badge">
+                  <Check size={11} aria-hidden="true" />
+                  <span>已确认</span>
+                </span>
+                <span className="chat-q-pending-note">点击上方标题可查看完整记录</span>
               </div>
-              {q.options.length > 0 ? (
-                <div className="chat-q-opts">
-                  {q.options.map((opt, oi) => (
-                    <span key={oi} className={`chat-q-opt${opt.recommended ? " rec" : ""}`}>
-                      {opt.recommended ? <span className="chat-q-rec">推荐</span> : null}
-                      <span>{opt.title}</span>
-                    </span>
-                  ))}
+            )}
+          </div>
+        ) : isActiveDeckQuestion ? (
+          <div className="chat-q-card is-active-deck t3-indented-block">
+            <span className="chat-q-pending-note">请在下方确认卡片中直接选择或回复</span>
+          </div>
+        ) : (
+          <div className="chat-q-card t3-indented-block">
+            {questionItems.map((q, qi) => (
+              <div key={qi} className="chat-q-item">
+                <div className="chat-q-title">
+                  {q.header ? <span className="chat-q-tag">{q.header}</span> : null}
+                  <span>{q.question}</span>
                 </div>
-              ) : null}
-            </div>
-          ))}
-        </div>
+                {q.options.length > 0 ? (
+                  <div className="chat-q-opts">
+                    {q.options.map((opt, oi) => (
+                      <span key={oi} className={`chat-q-opt${opt.recommended ? " rec" : ""}`}>
+                        {opt.recommended ? <span className="chat-q-rec">推荐</span> : null}
+                        <span>{opt.title}</span>
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        )
       ) : null}
       {diffLines.length > 0 ? (
         <div className="chat-edit-diff mono t3-indented-block">
@@ -1209,7 +1317,10 @@ const ToolStepItem = memo(function ToolStepItem({
 const ActivityGroupItem = memo(function ActivityGroupItem({
   row,
   isWorking = false,
+  isVisible = true,
+  scopeKey,
   freshLiveIds,
+  activeQuestionCallId,
   subsByCall,
   agentKey,
   deviceId,
@@ -1220,7 +1331,10 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
 }: {
   row: Extract<ChatRow, { kind: "activity_group" }>;
   isWorking?: boolean;
+  isVisible?: boolean;
+  scopeKey?: string;
   freshLiveIds?: ReadonlySet<string>;
+  activeQuestionCallId?: string | null;
   subsByCall: Map<string, SubSession>;
   agentKey?: string;
   deviceId?: string;
@@ -1343,7 +1457,9 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
             <StreamingThinkingPreview
               text={row.latestThought ?? row.thoughts[row.thoughts.length - 1] ?? livePreview}
               streaming
-              animateFromStart={Boolean(lastEntryId && freshLiveIds?.has(lastEntryId))}
+              animateFromStart={Boolean(isVisible && lastEntryId && freshLiveIds?.has(lastEntryId))}
+              instant={!isVisible}
+              streamKey={lastEntryId ? `${scopeKey ?? ""}:${lastEntryId}:group-preview` : undefined}
             />
           ) : (
             <span className="t3-live-shine truncate">{livePreview}</span>
@@ -1388,7 +1504,9 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
                     agentKey={agentKey}
                     text={entry.text}
                     streaming={entryStreaming}
-                    animateFromStart={Boolean(freshLiveIds?.has(entry.id))}
+                    animateFromStart={Boolean(isVisible && entry.id === lastEntryId && freshLiveIds?.has(entry.id))}
+                    isVisible={isVisible}
+                    streamKey={scopeKey ? `${scopeKey}:${entry.id}` : entry.id}
                   />
                 );
               }
@@ -1411,6 +1529,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
                   agentKey={agentKey}
                   deviceId={deviceId}
                   cwd={cwd}
+                  activeQuestionCallId={activeQuestionCallId}
                   onOpenSub={onOpenSub}
                   onOpenSubAside={onOpenSubAside}
                   onOpenFile={onOpenFile}
@@ -1435,6 +1554,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
                   agentKey={agentKey}
                   deviceId={deviceId}
                   cwd={cwd}
+                  activeQuestionCallId={activeQuestionCallId}
                   onOpenSub={onOpenSub}
                   onOpenSubAside={onOpenSubAside}
                   onOpenFile={onOpenFile}
@@ -1656,6 +1776,7 @@ const StreamingAssistantBody = memo(function StreamingAssistantBody({
   explicitPartial,
   animateFromStart = false,
   instant = false,
+  streamKey,
   agentKey,
   deviceId,
   cwd,
@@ -1666,6 +1787,7 @@ const StreamingAssistantBody = memo(function StreamingAssistantBody({
   explicitPartial: boolean;
   animateFromStart?: boolean;
   instant?: boolean;
+  streamKey?: string;
   agentKey?: string;
   deviceId?: string;
   cwd?: string;
@@ -1676,6 +1798,7 @@ const StreamingAssistantBody = memo(function StreamingAssistantBody({
     animateFromStart,
     allowDrainAfterStop: animateFromStart,
     targetLagMs: animateFromStart ? 200 : undefined,
+    streamKey,
   });
   const splitCacheRef = useRef<{ text: string; splitIndex: number; stable: string; tail: string }>({
     text: "",
@@ -1717,7 +1840,7 @@ const StreamingAssistantBody = memo(function StreamingAssistantBody({
     [displayedText],
   );
 
-  const showCaret = explicitPartial || isAnimating;
+  const showCaret = explicitPartial || (streaming && isAnimating);
 
   if (parsedInline.hasInlineImages) {
     return (
@@ -1769,6 +1892,7 @@ const AssistantRowItem = memo(function AssistantRowItem({
   isLiveTail = false,
   animateFromStart = false,
   isVisible = true,
+  streamKey,
   agentKey,
   deviceId,
   cwd,
@@ -1778,6 +1902,7 @@ const AssistantRowItem = memo(function AssistantRowItem({
   isLiveTail?: boolean;
   animateFromStart?: boolean;
   isVisible?: boolean;
+  streamKey?: string;
   agentKey?: string;
   deviceId?: string;
   cwd?: string;
@@ -1803,6 +1928,7 @@ const AssistantRowItem = memo(function AssistantRowItem({
           explicitPartial={explicitPartial}
           animateFromStart={Boolean(animateFromStart)}
           instant={!isVisible}
+          streamKey={streamKey}
           agentKey={agentKey}
           deviceId={deviceId}
           cwd={cwd}
@@ -2002,11 +2128,25 @@ export function collectDesktopLiveArrivalItems(rows: readonly ChatRow[]): LiveAr
   return out;
 }
 
+/**
+ * Returns the index of the single newest content row (ignoring trailing `command_result` cards).
+ * Only this tail row may animate from char 0 or display a live caret — earlier rows above tool
+ * calls or later turns are strictly finalized and never stream simultaneously.
+ */
+export function findLastContentRowIndex(rows: readonly Pick<ChatRow, "kind">[]): number {
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    if (rows[i]!.kind !== "command_result") return i;
+  }
+  return -1;
+}
+
 export const ChatTimelineRows = memo(function ChatTimelineRows({
   rows,
   subs,
   isWorking = false,
   isVisible = true,
+  isTailSegment = true,
+  activeQuestionCallId = null,
   sessionScopeKey,
   freshLiveIds,
   agentKey,
@@ -2022,6 +2162,8 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
   subs: SubSession[];
   isWorking?: boolean;
   isVisible?: boolean;
+  isTailSegment?: boolean;
+  activeQuestionCallId?: string | null;
   sessionScopeKey?: string;
   freshLiveIds?: ReadonlySet<string>;
   agentKey?: string;
@@ -2056,22 +2198,23 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
     });
   }, [agentKey, freshLiveIds, isVisible, isWorking, rows, sessionScopeKey]);
 
+  const lastContentIdx = findLastContentRowIndex(rows);
   let liveTailIdx = -1;
-  if (isWorking) {
-    for (let i = rows.length - 1; i >= 0; i -= 1) {
-      const k = rows[i]!.kind;
-      if (k === "command_result") continue;
-      if (k === "thinking" || k === "assistant" || k === "activity_group") {
-        liveTailIdx = i;
-      }
-      break;
+  if (isWorking && isTailSegment && lastContentIdx >= 0) {
+    const k = rows[lastContentIdx]!.kind;
+    if (k === "thinking" || k === "assistant" || k === "activity_group") {
+      liveTailIdx = lastContentIdx;
     }
   }
+  const scopePrefix = sessionScopeKey ?? agentKey ?? "";
 
   return (
     <>
       {rows.map((row, idx) => {
         const isTail = idx === liveTailIdx;
+        const isSingleTail = idx === lastContentIdx;
+        const canAnimateTail = Boolean(isVisible && isTailSegment && isSingleTail);
+        const rowStreamKey = scopePrefix ? `${scopePrefix}:${row.id}` : row.id;
         switch (row.kind) {
           case "user":
             return (
@@ -2084,20 +2227,23 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
                 onOpenFile={onOpenFile}
               />
             );
-          case "assistant":
+          case "assistant": {
+            const liveInProgress = Boolean(isWorking || row.streaming || row.partial === true) && row.partial !== false;
             return (
               <AssistantRowItem
                 key={row.id}
                 row={row}
                 isLiveTail={isTail}
-                animateFromStart={isVisible && effectiveFreshIds.has(row.id)}
+                animateFromStart={canAnimateTail && liveInProgress && effectiveFreshIds.has(row.id)}
                 isVisible={isVisible}
+                streamKey={rowStreamKey}
                 agentKey={agentKey}
                 deviceId={deviceId}
                 cwd={cwd}
                 onOpenFile={onOpenFile}
               />
             );
+          }
           case "tool":
             return (
               <ToolStepItem
@@ -2107,6 +2253,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
                 agentKey={agentKey}
                 deviceId={deviceId}
                 cwd={cwd}
+                activeQuestionCallId={activeQuestionCallId}
                 onOpenSub={onOpenSub}
                 onOpenSubAside={onOpenSubAside}
                 onOpenFile={onOpenFile}
@@ -2119,7 +2266,10 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
                 key={row.id}
                 row={row}
                 isWorking={isTail && isVisible}
-                freshLiveIds={isVisible ? effectiveFreshIds : undefined}
+                isVisible={isVisible}
+                scopeKey={scopePrefix}
+                freshLiveIds={canAnimateTail && isWorking ? effectiveFreshIds : undefined}
+                activeQuestionCallId={activeQuestionCallId}
                 subsByCall={subsByCall}
                 agentKey={agentKey}
                 deviceId={deviceId}
@@ -2129,17 +2279,20 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
                 onOpenFile={onOpenFile}
               />
             );
-          case "thinking":
+          case "thinking": {
+            const liveInProgress = Boolean(isWorking || row.streaming);
             return (
               <ThinkingRowItem
                 key={row.id}
                 row={row}
                 isLive={isTail}
-                animateFromStart={isVisible && effectiveFreshIds.has(row.id)}
+                animateFromStart={canAnimateTail && liveInProgress && effectiveFreshIds.has(row.id)}
                 isVisible={isVisible}
+                streamKey={rowStreamKey}
                 agentKey={agentKey}
               />
             );
+          }
           case "system":
             return (
               <details key={row.id} className="t3-inline-thought">

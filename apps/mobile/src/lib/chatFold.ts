@@ -30,13 +30,13 @@ export type ToolResult = Extract<ConvEvent, { kind: "tool_result" }>;
 
 export type MobileTurnEntry =
   | { kind: "tool"; item: Extract<Row, { type: "tool" }> }
-  | { kind: "thinking"; id: string; text: string; streaming?: boolean; freshLive?: boolean }
+  | { kind: "thinking"; id: string; text: string; streaming?: boolean; freshLive?: boolean; streamKey?: string }
   | { kind: "note"; id: string; summary: string; text: string };
 
 export type Row =
   | { type: "user"; id: string; text: string; ts: number; injected?: string; pictures?: string[] }
-  | { type: "assistant"; id: string; text: string; ts: number; partial?: boolean; streaming?: boolean; liveTail?: boolean; freshLive?: boolean }
-  | { type: "thinking"; id: string; text: string; defaultOpen?: boolean; streaming?: boolean; freshLive?: boolean }
+  | { type: "assistant"; id: string; text: string; ts: number; partial?: boolean; streaming?: boolean; liveTail?: boolean; freshLive?: boolean; streamKey?: string }
+  | { type: "thinking"; id: string; text: string; defaultOpen?: boolean; streaming?: boolean; freshLive?: boolean; streamKey?: string }
   | { type: "tool"; id: string; call: ToolCall; result?: ToolResult; orphaned?: boolean }
   /** A run of tool calls folded into one cohesive progressive block in standard/compact mode. */
   | {
@@ -1270,6 +1270,70 @@ export function markMobileTailStreaming(invertedRows: Row[], working: boolean): 
       nextEntries[nextEntries.length - 1] = { ...lastEntry, streaming: true };
       const next = invertedRows.slice();
       next[targetIdx] = { ...head, entries: nextEntries, streamingThinking: true };
+      return next;
+    }
+  }
+  return invertedRows;
+}
+
+/**
+ * Marks at most ONE row — the single newest content row in an inverted mobile chat list —
+ * with `freshLive: true` and a session-scoped `streamKey`. Earlier rows above tool calls
+ * or later turns are strictly finalized and never replay or show simultaneous live carets.
+ */
+export function applyMobileSingleTailFreshLive(
+  invertedRows: Row[],
+  freshLiveIds: ReadonlySet<string> | undefined,
+  isVisible: boolean,
+  scopeKey: string,
+  isWorking = true,
+): Row[] {
+  if (!freshLiveIds?.size || !isVisible || invertedRows.length === 0) return invertedRows;
+  let tailIdx = -1;
+  for (let i = 0; i < invertedRows.length; i += 1) {
+    const t = invertedRows[i]!.type;
+    if (
+      t === "pending" ||
+      t === "terminal_queued" ||
+      t === "turn_end" ||
+      t === "model_switch" ||
+      t === "command_result"
+    ) {
+      continue;
+    }
+    tailIdx = i;
+    break;
+  }
+  if (tailIdx < 0) return invertedRows;
+  const head = invertedRows[tailIdx]!;
+  if (head.type === "assistant" && freshLiveIds.has(head.id)) {
+    const liveInProgress = Boolean(isWorking || head.streaming || head.partial === true) && head.partial !== false;
+    if (!liveInProgress) return invertedRows;
+    const next = invertedRows.slice();
+    next[tailIdx] = { ...head, freshLive: true, streamKey: scopeKey ? `${scopeKey}:${head.id}` : head.id };
+    return next;
+  }
+  if (head.type === "thinking" && freshLiveIds.has(head.id)) {
+    const liveInProgress = Boolean(isWorking || head.streaming);
+    if (!liveInProgress) return invertedRows;
+    const next = invertedRows.slice();
+    next[tailIdx] = { ...head, freshLive: true, streamKey: scopeKey ? `${scopeKey}:${head.id}` : head.id };
+    return next;
+  }
+  if (head.type === "tools" && head.entries?.length) {
+    const lastEntryIdx = head.entries.length - 1;
+    const lastEntry = head.entries[lastEntryIdx]!;
+    if (lastEntry.kind === "thinking" && freshLiveIds.has(lastEntry.id)) {
+      const liveInProgress = Boolean(isWorking || lastEntry.streaming);
+      if (!liveInProgress) return invertedRows;
+      const nextEntries = head.entries.slice();
+      nextEntries[lastEntryIdx] = {
+        ...lastEntry,
+        freshLive: true,
+        streamKey: scopeKey ? `${scopeKey}:${lastEntry.id}` : lastEntry.id,
+      };
+      const next = invertedRows.slice();
+      next[tailIdx] = { ...head, entries: nextEntries };
       return next;
     }
   }

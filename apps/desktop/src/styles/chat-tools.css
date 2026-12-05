@@ -2341,12 +2341,21 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 6px 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 7px 11px;
   border-radius: 10px;
   background: var(--blush-soft);
   color: var(--blush-text);
   font-size: calc(12.5px * var(--ts, 1));
+}
+
+.t3-blocked-acts {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: none;
 }
 
 .t3-blocked-btn {
@@ -2359,6 +2368,26 @@
   font-size: calc(11.5px * var(--ts, 1));
   font-weight: 600;
   cursor: pointer;
+}
+
+.t3-blocked-btn:hover {
+  background: var(--surface-2);
+}
+
+.t3-blocked-btn.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent, #ffffff);
+}
+
+.t3-blocked-btn.primary:hover {
+  filter: brightness(0.95);
+}
+
+.t3-blocked-btn.subtle {
+  border-color: var(--divider);
+  background: transparent;
+  color: var(--muted);
 }
 
 .composer-stop-btn {
@@ -2673,6 +2702,97 @@
   font-weight: 700;
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+.chat-q-card.is-answered {
+  padding: 6px 10px;
+  gap: 5px;
+}
+
+.chat-q-card.is-active-deck {
+  padding: 5px 10px;
+  background: transparent;
+  border-style: dashed;
+}
+
+.chat-q-title.is-compact {
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.chat-q-answer-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chat-q-answer-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.chat-q-answer-badge.is-cancelled {
+  background: var(--surface-3);
+  color: var(--muted);
+}
+
+.chat-q-chosen-list {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+.chat-q-chosen {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line-pink);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.chat-q-more-btn {
+  margin-left: auto;
+  border: 0;
+  background: transparent;
+  color: var(--faint);
+  font-size: calc(11px * var(--ts, 1));
+  padding: 1px 4px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.chat-q-more-btn:hover {
+  color: var(--ink);
+  background: var(--surface-3);
+}
+
+.chat-q-opts.is-muted {
+  opacity: 0.72;
+  padding-top: 2px;
+}
+
+.chat-q-pending-note {
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--muted);
 }
 
 /* Centered interactive AskQuestionDeck docked cleanly inside .t3-composer-shell */

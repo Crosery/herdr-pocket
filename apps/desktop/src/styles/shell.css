@@ -1797,11 +1797,6 @@
   user-select: none !important;
 }
 
-.v3-tab-layer.is-hidden * {
-  -webkit-user-select: none !important;
-  user-select: none !important;
-}
-
 .v3-split-stage.is-select-locked > .v3-split-slot:not(.is-select-owner),
 .v3-split-stage.is-select-locked > .v3-split-slot:not(.is-select-owner) * {
   -webkit-user-select: none !important;

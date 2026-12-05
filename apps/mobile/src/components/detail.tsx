@@ -806,19 +806,26 @@ function WaitingCard({
     );
   }
 
-  // When the agent is actively working (not blocked / no hostd question) and askState suppressed
+  // When the agent is actively working (not blocked / no hostd interaction) and askState suppressed
   // the fallback (post-submit or live menu closed), hide WaitingCard cleanly instead of showing y/n fallback.
-  if (!askState && agent.status !== "blocked" && agent.interaction?.kind !== "question") {
+  if (
+    !askState &&
+    agent.status !== "blocked" &&
+    agent.interaction?.kind !== "question" &&
+    agent.interaction?.kind !== "permission" &&
+    agent.interaction?.kind !== "auth"
+  ) {
     return null;
   }
 
   const entries = askState?.entries ?? [];
   const isMulti = Boolean(askState?.multiSelect);
   const isSubmitStep = Boolean(askState?.isSubmitStep);
+  const activeInteractionKind = askState?.interactionKind ?? agent.interaction?.kind;
   const isUnsyncedStructuredMulti = Boolean(askState?.fromStructuredTool && isMulti);
   const promptText =
     askState?.question ||
-    (agent.interaction?.kind === "question" ? agent.interaction.prompt?.trim() : undefined) ||
+    agent.interaction?.prompt?.trim() ||
     agent.statusNote?.trim();
 
   const markIfSubmitted = (action: "select" | "writein" | "enter" | "esc" | "left" | "right") => {
@@ -975,7 +982,15 @@ function WaitingCard({
             color={c.fg}
           />
           <Text numberOfLines={1} style={{ fontFamily: fonts.cute, fontSize: 16, color: c.fg, flexShrink: 1 }}>
-            {isSubmitStep ? "确认提交" : entries.length > 0 ? "需要你确认" : "它在等你回复"}
+            {isSubmitStep
+              ? "确认提交"
+              : activeInteractionKind === "permission"
+                ? "请求授权确认"
+                : activeInteractionKind === "auth"
+                  ? "需要登录确认"
+                  : entries.length > 0
+                    ? "需要你确认"
+                    : "它在等你回复"}
           </Text>
           {askState?.header ? (
             <View style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: radius.pill, backgroundColor: p.surface }}>
@@ -2377,6 +2392,8 @@ export function Composer({
     online &&
     (agent.status === "blocked" ||
       agent.interaction?.kind === "question" ||
+      agent.interaction?.kind === "permission" ||
+      agent.interaction?.kind === "auth" ||
       (agent.status === "working" && Boolean(openQuestionCall)));
 
   /** After an error (a dropped connection, a model that failed): ask it to carry on. */

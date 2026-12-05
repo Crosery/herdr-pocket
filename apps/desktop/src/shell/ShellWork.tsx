@@ -2525,6 +2525,16 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
   const layoutKey = `${css.left}|${css.top}|${css.width}|${css.height}|${visible ? 1 : 0}`;
   const isAgentPane = content.kind === "agent";
 
+  const handleAgentModeChange = useCallback(
+    (m: AgentPaneMode) => setPaneAgentMode(tabId, leaf.id, m),
+    [leaf.id, tabId],
+  );
+  const handleAgentBack = useCallback(
+    () => requestClosePane(tabId, leaf.id),
+    [leaf.id, tabId],
+  );
+  const handleOpenWorkbench = useCallback(() => showPanel("files"), []);
+
   const acceptsSplitDrop = (e: ReactDragEvent<HTMLElement>): { ok: boolean; allowCenter: boolean } => {
     if (hasPaneDrag(e)) {
       const paneDrag = readPaneDrag(e);
@@ -2850,10 +2860,10 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
                   visible={visible && tabActive}
                   focused={isFocused && visible && tabActive}
                   mode={mode}
-                  onModeChange={(m) => setPaneAgentMode(tabId, leaf.id, m)}
+                  onModeChange={handleAgentModeChange}
                   onSubHeadChange={setSubHead}
-                  onBack={() => requestClosePane(tabId, leaf.id)}
-                  onOpenWorkbench={() => showPanel("files")}
+                  onBack={handleAgentBack}
+                  onOpenWorkbench={handleOpenWorkbench}
                 />
               ) : waitingInitialSync ? (
                 <div className="v3-pane-empty">

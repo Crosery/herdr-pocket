@@ -5,9 +5,12 @@ import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  extractAskQuestionAnswers,
   isAskQuestionResultOutput,
   isQuestionToolName,
+  parseAskQuestionInput,
   sameMessage,
+  summarizeAskQuestionAnswer,
   unwrapPastedContent,
   agentProgram,
   type Agent,
@@ -31,6 +34,7 @@ import {
   combineOlderAndLiveEvents,
   foldEvents,
   interleaveMobileRows,
+  applyMobileSingleTailFreshLive,
   markMobileTailStreaming,
   mergeEvents,
   prependOlderEvents,
@@ -448,6 +452,7 @@ const StreamingMobileAssistantBody = memo(function StreamingMobileAssistantBody(
   streaming,
   explicitPartial,
   animateFromStart = false,
+  streamKey,
   styles,
   onLinkPress,
 }: {
@@ -455,6 +460,7 @@ const StreamingMobileAssistantBody = memo(function StreamingMobileAssistantBody(
   streaming: boolean;
   explicitPartial: boolean;
   animateFromStart?: boolean;
+  streamKey?: string;
   styles: ReturnType<typeof mdStyles>;
   onLinkPress?: (url: string) => boolean;
 }) {
@@ -464,6 +470,7 @@ const StreamingMobileAssistantBody = memo(function StreamingMobileAssistantBody(
     animateFromStart,
     allowDrainAfterStop: animateFromStart,
     targetLagMs: animateFromStart ? 200 : undefined,
+    streamKey,
   });
   const splitCacheRef = useRef<{ text: string; splitIndex: number; stable: string; tail: string }>({
     text: "",
@@ -502,7 +509,7 @@ const StreamingMobileAssistantBody = memo(function StreamingMobileAssistantBody(
 
   const stableMd = useMemo(() => (split.stable ? fixCjkEmphasis(split.stable) : ""), [split.stable]);
   const tailMd = useMemo(() => fixCjkEmphasis(split.tail), [split.tail]);
-  const showCaret = explicitPartial || isAnimating;
+  const showCaret = explicitPartial || (streaming && isAnimating);
 
   return (
     <View style={{ alignSelf: "stretch", paddingHorizontal: 2, paddingVertical: space.xxs }}>
@@ -520,12 +527,14 @@ const AssistantBlock = memo(function AssistantBlock({
   streaming,
   liveTail,
   freshLive,
+  streamKey,
 }: {
   text: string;
   ts?: number;
   streaming?: boolean;
   liveTail?: boolean;
   freshLive?: boolean;
+  streamKey?: string;
 }) {
   const p = usePalette();
   const scale = useSettings((s) => s.textScale);
@@ -543,6 +552,7 @@ const AssistantBlock = memo(function AssistantBlock({
           streaming={activeStreaming}
           explicitPartial={explicitPartial}
           animateFromStart={Boolean(freshLive)}
+          streamKey={streamKey}
           styles={styles}
           onLinkPress={subs?.onLinkPress}
         />
@@ -567,10 +577,12 @@ const StreamingMobileThinkingBody = memo(function StreamingMobileThinkingBody({
   text,
   streaming,
   animateFromStart = false,
+  streamKey,
 }: {
   text: string;
   streaming: boolean;
   animateFromStart?: boolean;
+  streamKey?: string;
 }) {
   const p = usePalette();
   const instant = useMobileStreamInstant();
@@ -579,6 +591,7 @@ const StreamingMobileThinkingBody = memo(function StreamingMobileThinkingBody({
     animateFromStart,
     allowDrainAfterStop: animateFromStart,
     targetLagMs: animateFromStart ? 200 : undefined,
+    streamKey,
   });
   const showCaret = streaming || isAnimating;
   return (
@@ -614,11 +627,13 @@ const ThinkingPill = memo(function ThinkingPill({
   defaultOpen,
   streaming,
   freshLive,
+  streamKey,
 }: {
   text: string;
   defaultOpen?: boolean;
   streaming?: boolean;
   freshLive?: boolean;
+  streamKey?: string;
 }) {
   const p = usePalette();
   const isStreaming = Boolean(streaming);
@@ -688,6 +703,7 @@ const ThinkingPill = memo(function ThinkingPill({
           text={text}
           streaming={isStreaming}
           animateFromStart={detailAnimateFromStart}
+          streamKey={streamKey ? `${streamKey}:thinking` : undefined}
         />
       ) : null}
     </View>
@@ -718,7 +734,19 @@ const ToolCard = memo(function ToolCard({ call: c, result, orphaned, bare }: { c
   const failed = result?.is_error;
   const pending = !result && !orphaned;
   const meta = friendlyToolMeta(c.name, p);
-  const summary = toolSummary(c.input);
+  const questionItems = useMemo(
+    () => (isQuestionToolName(c.name) ? parseAskQuestionInput(c.input).questions : []),
+    [c.input, c.name],
+  );
+  const questionAnswers = useMemo(
+    () => (questionItems.length > 0 && result ? extractAskQuestionAnswers(result.output, questionItems) : []),
+    [questionItems, result],
+  );
+  const questionAnswerSummary = useMemo(
+    () => (questionItems.length > 0 && result ? summarizeAskQuestionAnswer(result.output, questionItems, 64) : ""),
+    [questionItems, result],
+  );
+  const summary = questionAnswerSummary ? `已选：${questionAnswerSummary}` : toolSummary(c.input);
   const input = useMemo(() => (open ? prettyMaybeJson(c.input) : ""), [open, c.input]);
   const output = useMemo(() => (open ? prettyMaybeJson(result?.output ?? "") : ""), [open, result?.output]);
   const state = failed ? "失败" : pending ? "进行中" : orphaned ? "已结束" : "完成";
@@ -786,6 +814,43 @@ const ToolCard = memo(function ToolCard({ call: c, result, orphaned, bare }: { c
         )}
         <MaterialCommunityIcons name={open ? "chevron-down" : "chevron-right"} size={14} color={p.faint} />
       </Pressable>
+      {questionAnswers.length > 0 ? (
+        <View style={{ marginLeft: 28, marginTop: 2, marginBottom: 4, gap: 4 }}>
+          {questionAnswers.map((ans, ai) => (
+            <View key={ai} style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+              <View
+                style={{
+                  paddingHorizontal: 7,
+                  paddingVertical: 2,
+                  borderRadius: radius.pill,
+                  backgroundColor: ans.cancelled ? p.surface3 : p.accentContainer,
+                }}
+              >
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 10.5, color: ans.cancelled ? p.muted : p.accentText }}>
+                  {ans.cancelled ? "已取消" : ans.isCustom ? "已回复" : "已选"}
+                </Text>
+              </View>
+              {ans.answers.map((val, vi) => (
+                <View
+                  key={vi}
+                  style={{
+                    paddingHorizontal: 9,
+                    paddingVertical: 2,
+                    borderRadius: radius.pill,
+                    borderWidth: 1,
+                    borderColor: p.divider,
+                    backgroundColor: p.surface,
+                  }}
+                >
+                  <Text numberOfLines={2} style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.ink }}>
+                    {val}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          ))}
+        </View>
+      ) : null}
       {child && subs ? <SubLink s={child} onPress={() => subs.open(child)} /> : null}
       {open ? (
         <View style={{ marginLeft: 14, paddingLeft: 11, marginTop: 3, marginBottom: 4, borderLeftWidth: 2, borderLeftColor: guideColor, gap: space.sm }}>
@@ -929,6 +994,7 @@ const ToolGroup = memo(function ToolGroup({
                   text={entry.text}
                   streaming={entry.streaming}
                   freshLive={entry.freshLive}
+                  streamKey={entry.streamKey ?? entry.id}
                 />
               ) : entry.kind === "note" ? (
                 <FoldChip key={`${entry.id}-${idx}`} label={entry.summary} icon="information-outline" body={entry.text} a11y={`系统提醒：${entry.summary}`} />
@@ -1234,6 +1300,7 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
           streaming={item.streaming}
           liveTail={item.liveTail}
           freshLive={item.freshLive}
+          streamKey={item.streamKey ?? item.id}
         />
       );
     case "thinking":
@@ -1243,6 +1310,7 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
           defaultOpen={item.defaultOpen}
           streaming={item.streaming}
           freshLive={item.freshLive}
+          streamKey={item.streamKey ?? item.id}
         />
       );
     case "tool":
@@ -1956,25 +2024,8 @@ function SessionChatView({
   }, [active, clearedNotice, conv, folded, hasSends, working]);
   const streamRows = useMemo(() => {
     const marked = markMobileTailStreaming(rows, working);
-    if (!freshLiveIds?.size) return marked;
-    return marked.map((r) => {
-      if (r.type === "assistant" && freshLiveIds.has(r.id)) {
-        return { ...r, freshLive: true };
-      }
-      if (r.type === "thinking" && freshLiveIds.has(r.id)) {
-        return { ...r, freshLive: true };
-      }
-      if (r.type === "tools" && r.entries?.some((en) => en.kind === "thinking" && freshLiveIds.has(en.id))) {
-        return {
-          ...r,
-          entries: r.entries.map((en) =>
-            en.kind === "thinking" && freshLiveIds.has(en.id) ? { ...en, freshLive: true } : en,
-          ),
-        };
-      }
-      return r;
-    });
-  }, [freshLiveIds, rows, working]);
+    return applyMobileSingleTailFreshLive(marked, freshLiveIds, active, conv, working);
+  }, [active, conv, freshLiveIds, rows, working]);
   const [stopping, setStopping] = useState(false);
   const stopTurn = useCallback(() => {
     if (stopping) return;

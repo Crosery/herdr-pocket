@@ -80,7 +80,15 @@ export function AskQuestionDeck({
         <div className="ask-deck-badge-row">
           <span className="ask-deck-pill">
             <HelpCircle size={12} aria-hidden="true" />
-            <span>{deck.isSubmitStep ? "确认提交" : "需要你确认"}</span>
+            <span>
+              {deck.isSubmitStep
+                ? "确认提交"
+                : deck.interactionKind === "permission"
+                  ? "请求授权确认"
+                  : deck.interactionKind === "auth"
+                    ? "需要登录确认"
+                    : "需要你确认"}
+            </span>
           </span>
           {deck.header ? <span className="ask-deck-header-tag">{deck.header}</span> : null}
           {deck.multiSelect ? <span className="ask-deck-header-tag">可多选</span> : null}
