@@ -1351,21 +1351,13 @@ function parseModelSpeedMeta(clean: string): ParsedModelSpeedMeta {
   return { clean, baseLeaf, tier, providerBase, parentEnd };
 }
 
-interface ProvTierMaps {
-  any: Map<string, AgentModelOption>;
-  t0: Map<string, AgentModelOption> | null;
-  t1: Map<string, AgentModelOption> | null;
-  t2: Map<string, AgentModelOption> | null;
-}
-
 interface CatalogIndex {
   byExact: Map<string, AgentModelOption>;
-  bySuffix: Map<string, AgentModelOption>;
-  byLeafAny: Map<string, AgentModelOption>;
-  byLeafT0: Map<string, AgentModelOption>;
-  byLeafT1: Map<string, AgentModelOption>;
-  byLeafT2: Map<string, AgentModelOption>;
-  byProv: Map<string, ProvTierMaps>;
+  byMultiSuffix: Map<string, AgentModelOption> | null;
+  /** Maps `baseLeaf` -> earliest index `i` (single entry) or reverse-ordered indices `[..., earliest]` (multi entry). */
+  byBaseLeaf: Map<string, number | number[]>;
+  /** Parallel lowercase ids (1 string per catalog item, computed once). */
+  lowIds: string[];
 }
 
 const catalogIndexCache = new WeakMap<readonly AgentModelOption[], { len: number; index: CatalogIndex }>();
@@ -1374,130 +1366,72 @@ function getCatalogIndex(catalog: readonly AgentModelOption[]): CatalogIndex {
   const cached = catalogIndexCache.get(catalog);
   if (cached && cached.len === catalog.length) return cached.index;
 
+  const n = catalog.length;
   const byExact = new Map<string, AgentModelOption>();
-  const bySuffix = new Map<string, AgentModelOption>();
-  const byLeafAny = new Map<string, AgentModelOption>();
-  const byLeafT0 = new Map<string, AgentModelOption>();
-  const byLeafT1 = new Map<string, AgentModelOption>();
-  const byLeafT2 = new Map<string, AgentModelOption>();
-  const byProv = new Map<string, ProvTierMaps>();
+  let byMultiSuffix: Map<string, AgentModelOption> | null = null;
+  const byBaseLeaf = new Map<string, number | number[]>();
+  const lowIds = new Array<string>(n);
 
-  // Traverse backwards so unconditional `.set()` always leaves the earliest (lowest-index)
-  // catalog entry in every map with a single hash probe and zero TierBucket array allocations.
-  for (let i = catalog.length - 1; i >= 0; i -= 1) {
+  // Reverse pass: unconditional `.set()` keeps earliest catalog entry in 1 hash probe,
+  // and `byBaseLeaf` stores raw integer indices (zero wrapper objects, zero eager prov slices).
+  for (let i = n - 1; i >= 0; i -= 1) {
     const item = catalog[i]!;
     const rawId = item.id;
     const low = rawId.toLowerCase();
+    lowIds[i] = low;
     byExact.set(low, item);
 
     const lowLen = low.length;
     const firstSlash = low.indexOf("/");
-    // Hot path: single `<provider>/<model>` without `:effort` or outer whitespace.
+    let baseLeaf: string;
     if (
       firstSlash > 0 &&
       firstSlash + 1 < lowLen &&
-      low.lastIndexOf("/") === firstSlash &&
+      low.indexOf("/", firstSlash + 1) < 0 &&
       low.indexOf(":") < 0 &&
       low.charCodeAt(0) > 32 &&
       low.charCodeAt(lowLen - 1) > 32
     ) {
-      const leaf = low.slice(firstSlash + 1);
-      bySuffix.set(leaf, item);
-      const parent = low.slice(0, firstSlash);
-
-      let tier: SpeedTierCode = 0;
-      let baseLeaf = leaf;
-      const leafLen = leaf.length;
-      if (leafLen > 5 && leaf.charCodeAt(leafLen - 1) === 116) {
-        if (leafLen > 10 && leaf.charCodeAt(leafLen - 10) === 45 && leaf.endsWith("-ultrafast")) {
-          tier = 2;
-          baseLeaf = leaf.slice(0, leafLen - 10);
-        } else if (leaf.charCodeAt(leafLen - 5) === 45 && leaf.endsWith("-fast")) {
-          tier = 1;
-          baseLeaf = leaf.slice(0, leafLen - 5);
+      const leafStart = firstSlash + 1;
+      const leafLen = lowLen - leafStart;
+      if (leafLen > 5 && low.charCodeAt(lowLen - 1) === 116) {
+        if (leafLen > 10 && low.charCodeAt(lowLen - 10) === 45 && low.endsWith("-ultrafast")) {
+          baseLeaf = low.slice(leafStart, lowLen - 10);
+        } else if (low.charCodeAt(lowLen - 5) === 45 && low.endsWith("-fast")) {
+          baseLeaf = low.slice(leafStart, lowLen - 5);
+        } else {
+          baseLeaf = low.slice(leafStart);
         }
-      }
-
-      let provBase = parent;
-      const parentLen = parent.length;
-      if (parentLen > 5 && parent.charCodeAt(parentLen - 1) === 116) {
-        if (parentLen > 10 && parent.charCodeAt(parentLen - 10) === 45 && parent.endsWith("-ultrafast")) {
-          if (tier === 0) tier = 2;
-          provBase = parent.slice(0, parentLen - 10);
-        } else if (parent.charCodeAt(parentLen - 5) === 45 && parent.endsWith("-fast")) {
-          if (tier === 0) tier = 1;
-          provBase = parent.slice(0, parentLen - 5);
-        }
-      }
-
-      byLeafAny.set(baseLeaf, item);
-      if (tier === 0) byLeafT0.set(baseLeaf, item);
-      else if (tier === 1) byLeafT1.set(baseLeaf, item);
-      else byLeafT2.set(baseLeaf, item);
-
-      let pm = byProv.get(provBase);
-      if (pm === undefined) {
-        pm = { any: new Map(), t0: null, t1: null, t2: null };
-        byProv.set(provBase, pm);
-      }
-      pm.any.set(baseLeaf, item);
-      if (tier === 0) {
-        (pm.t0 ??= new Map()).set(baseLeaf, item);
-      } else if (tier === 1) {
-        (pm.t1 ??= new Map()).set(baseLeaf, item);
       } else {
-        (pm.t2 ??= new Map()).set(baseLeaf, item);
+        baseLeaf = low.slice(leafStart);
       }
-      continue;
-    }
-
-    let slash = firstSlash;
-    while (slash >= 0) {
-      if (slash + 1 < lowLen) {
-        bySuffix.set(low.slice(slash + 1), item);
-      }
-      slash = low.indexOf("/", slash + 1);
-    }
-
-    const clean =
-      lowLen > 0 && (low.indexOf(":") >= 0 || low.charCodeAt(0) <= 32 || low.charCodeAt(lowLen - 1) <= 32)
-        ? cleanModelIdLower(rawId)
-        : low;
-    const meta = parseModelSpeedMeta(clean);
-    byLeafAny.set(meta.baseLeaf, item);
-    if (meta.tier === 0) byLeafT0.set(meta.baseLeaf, item);
-    else if (meta.tier === 1) byLeafT1.set(meta.baseLeaf, item);
-    else byLeafT2.set(meta.baseLeaf, item);
-
-    if (meta.parentEnd > 0) {
-      let segStart = 0;
-      const limit = meta.parentEnd;
-      while (segStart < limit) {
-        let segEnd = clean.indexOf("/", segStart);
-        if (segEnd < 0 || segEnd > limit) segEnd = limit;
-        if (segEnd > segStart) {
-          const provSeg = stripSpeedSuffix(clean.slice(segStart, segEnd));
-          let pm = byProv.get(provSeg);
-          if (pm === undefined) {
-            pm = { any: new Map(), t0: null, t1: null, t2: null };
-            byProv.set(provSeg, pm);
-          }
-          pm.any.set(meta.baseLeaf, item);
-          if (meta.tier === 0) {
-            (pm.t0 ??= new Map()).set(meta.baseLeaf, item);
-          } else if (meta.tier === 1) {
-            (pm.t1 ??= new Map()).set(meta.baseLeaf, item);
-          } else {
-            (pm.t2 ??= new Map()).set(meta.baseLeaf, item);
-          }
+    } else {
+      let slash = firstSlash;
+      while (slash >= 0) {
+        if (slash + 1 < lowLen) {
+          (byMultiSuffix ??= new Map()).set(low.slice(slash + 1), item);
         }
-        segStart = segEnd + 1;
+        slash = low.indexOf("/", slash + 1);
       }
+      const clean =
+        lowLen > 0 && (low.indexOf(":") >= 0 || low.charCodeAt(0) <= 32 || low.charCodeAt(lowLen - 1) <= 32)
+          ? cleanModelIdLower(rawId)
+          : low;
+      baseLeaf = parseModelSpeedMeta(clean).baseLeaf;
+    }
+
+    const existing = byBaseLeaf.get(baseLeaf);
+    if (existing === undefined) {
+      byBaseLeaf.set(baseLeaf, i);
+    } else if (typeof existing === "number") {
+      byBaseLeaf.set(baseLeaf, [existing, i]);
+    } else {
+      existing.push(i);
     }
   }
 
-  const index: CatalogIndex = { byExact, bySuffix, byLeafAny, byLeafT0, byLeafT1, byLeafT2, byProv };
-  catalogIndexCache.set(catalog, { len: catalog.length, index });
+  const index: CatalogIndex = { byExact, byMultiSuffix, byBaseLeaf, lowIds };
+  catalogIndexCache.set(catalog, { len: n, index });
   return index;
 }
 
@@ -1515,36 +1449,143 @@ export function findCatalogMatch(rawId: string, catalog: readonly AgentModelOpti
   const exact = idx.byExact.get(q);
   if (exact !== undefined) return exact;
 
-  const suffix = idx.bySuffix.get(q);
-  if (suffix !== undefined) return suffix;
+  if (idx.byMultiSuffix !== null) {
+    const multiSuf = idx.byMultiSuffix.get(q);
+    if (multiSuf !== undefined) return multiSuf;
+  }
 
   const qMeta = parseModelSpeedMeta(q);
+  const bucket = idx.byBaseLeaf.get(qMeta.baseLeaf);
+  if (bucket === undefined) return undefined;
+
+  const qLen = q.length;
   const tier = qMeta.tier;
-  const baseLeaf = qMeta.baseLeaf;
-  let pm: ProvTierMaps | undefined;
-  if (qMeta.providerBase) {
-    pm = idx.byProv.get(qMeta.providerBase);
-    if (pm !== undefined) {
-      const provTierMap = tier === 0 ? pm.t0 : tier === 1 ? pm.t1 : pm.t2;
-      const provAndTier = provTierMap?.get(baseLeaf);
-      if (provAndTier !== undefined) return provAndTier;
+  const wantProv = qMeta.providerBase;
+  const wantProvLen = wantProv.length;
+  const wantSuffix = q.indexOf("/") < 0;
+  const lowIds = idx.lowIds;
+
+  if (typeof bucket === "number") {
+    const item = catalog[bucket]!;
+    if (tier !== 0) return item;
+    const low = lowIds[bucket]!;
+    const lowLen = low.length;
+    const firstSlash = low.indexOf("/");
+    if (
+      firstSlash > 0 &&
+      firstSlash + 1 < lowLen &&
+      low.indexOf("/", firstSlash + 1) < 0 &&
+      low.indexOf(":") < 0 &&
+      low.charCodeAt(0) > 32 &&
+      low.charCodeAt(lowLen - 1) > 32
+    ) {
+      const leafLen = lowLen - firstSlash - 1;
+      if (wantSuffix && leafLen === qLen && low.endsWith(q)) return item;
+      const eTier =
+        leafLen > 5 && low.charCodeAt(lowLen - 1) === 116 &&
+        ((leafLen > 10 && low.charCodeAt(lowLen - 10) === 45 && low.endsWith("-ultrafast")) ||
+          (low.charCodeAt(lowLen - 5) === 45 && low.endsWith("-fast")))
+          ? 1
+          : firstSlash > 5 && low.charCodeAt(firstSlash - 1) === 116 &&
+              ((firstSlash > 10 && low.charCodeAt(firstSlash - 10) === 45 && low.startsWith("-ultrafast", firstSlash - 10)) ||
+                (low.charCodeAt(firstSlash - 5) === 45 && low.startsWith("-fast", firstSlash - 5)))
+            ? 1
+            : 0;
+      return eTier === 0 ? item : undefined;
+    }
+    const clean =
+      lowLen > 0 && (low.indexOf(":") >= 0 || low.charCodeAt(0) <= 32 || low.charCodeAt(lowLen - 1) <= 32)
+        ? cleanModelIdLower(item.id)
+        : low;
+    return parseModelSpeedMeta(clean).tier === 0 ? item : undefined;
+  }
+
+  let provAndTierHit: AgentModelOption | undefined;
+  let sameTierFallback: AgentModelOption | undefined;
+  let provAnyFallback: AgentModelOption | undefined;
+
+  for (let k = bucket.length - 1; k >= 0; k -= 1) {
+    const ci = bucket[k]!;
+    const item = catalog[ci]!;
+    const low = lowIds[ci]!;
+    const lowLen = low.length;
+    const firstSlash = low.indexOf("/");
+    let eTier: SpeedTierCode = 0;
+    let provMatch = false;
+
+    if (
+      firstSlash > 0 &&
+      firstSlash + 1 < lowLen &&
+      low.indexOf("/", firstSlash + 1) < 0 &&
+      low.indexOf(":") < 0 &&
+      low.charCodeAt(0) > 32 &&
+      low.charCodeAt(lowLen - 1) > 32
+    ) {
+      const leafLen = lowLen - firstSlash - 1;
+      if (wantSuffix && leafLen === qLen && low.endsWith(q)) return item;
+      if (leafLen > 5 && low.charCodeAt(lowLen - 1) === 116) {
+        if (leafLen > 10 && low.charCodeAt(lowLen - 10) === 45 && low.endsWith("-ultrafast")) eTier = 2;
+        else if (low.charCodeAt(lowLen - 5) === 45 && low.endsWith("-fast")) eTier = 1;
+      }
+      let provEnd = firstSlash;
+      if (firstSlash > 5 && low.charCodeAt(firstSlash - 1) === 116) {
+        if (firstSlash > 10 && low.charCodeAt(firstSlash - 10) === 45 && low.startsWith("-ultrafast", firstSlash - 10)) {
+          if (eTier === 0) eTier = 2;
+          provEnd = firstSlash - 10;
+        } else if (low.charCodeAt(firstSlash - 5) === 45 && low.startsWith("-fast", firstSlash - 5)) {
+          if (eTier === 0) eTier = 1;
+          provEnd = firstSlash - 5;
+        }
+      }
+      provMatch = wantProvLen > 0 && provEnd === wantProvLen && low.startsWith(wantProv);
+    } else {
+      const clean =
+        lowLen > 0 && (low.indexOf(":") >= 0 || low.charCodeAt(0) <= 32 || low.charCodeAt(lowLen - 1) <= 32)
+          ? cleanModelIdLower(item.id)
+          : low;
+      const meta = parseModelSpeedMeta(clean);
+      eTier = meta.tier;
+      if (wantProvLen > 0 && meta.parentEnd > 0) {
+        let segStart = 0;
+        const limit = meta.parentEnd;
+        while (segStart < limit) {
+          let segEnd = clean.indexOf("/", segStart);
+          if (segEnd < 0 || segEnd > limit) segEnd = limit;
+          if (segEnd > segStart && stripSpeedSuffix(clean.slice(segStart, segEnd)) === wantProv) {
+            provMatch = true;
+            break;
+          }
+          segStart = segEnd + 1;
+        }
+      }
+    }
+
+    if (eTier === tier) {
+      if (provMatch && provAndTierHit === undefined) provAndTierHit = item;
+      if (sameTierFallback === undefined) sameTierFallback = item;
+    } else if (tier !== 0 && provMatch && provAnyFallback === undefined) {
+      provAnyFallback = item;
     }
   }
 
-  const leafTierMap = tier === 0 ? idx.byLeafT0 : tier === 1 ? idx.byLeafT1 : idx.byLeafT2;
-  const sameTier = leafTierMap.get(baseLeaf);
-  if (sameTier !== undefined) return sameTier;
-
+  if (provAndTierHit !== undefined) return provAndTierHit;
+  if (sameTierFallback !== undefined) return sameTierFallback;
   if (tier !== 0) {
-    if (pm !== undefined) {
-      const provFallback = pm.any.get(baseLeaf);
-      if (provFallback !== undefined) return provFallback;
-    }
-    const leafFallback = idx.byLeafAny.get(baseLeaf);
-    if (leafFallback !== undefined) return leafFallback;
+    if (provAnyFallback !== undefined) return provAnyFallback;
+    return catalog[bucket[bucket.length - 1]!];
   }
-
   return undefined;
+}
+
+// Pre-warm V8 bytecode for the hot catalog index/match path at module load (GC'd immediately via WeakMap).
+{
+  const warm: readonly AgentModelOption[] = [
+    { id: "a/b", label: "a/b", provider: "a", source: "catalog" },
+    { id: "a/b-fast", label: "a/b-fast", provider: "a", source: "catalog" },
+  ];
+  findCatalogMatch("a/b", warm);
+  findCatalogMatch("b-fast", warm);
+  findCatalogMatch("a/b-ultrafast", warm);
 }
 
 const SESSION_JSONL_CACHE_TTL_MS = 5 * 60_000;
