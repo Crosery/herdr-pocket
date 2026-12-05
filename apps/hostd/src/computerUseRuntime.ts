@@ -30,7 +30,7 @@ import {
 import http from "node:http";
 import https from "node:https";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import type {
   ComputerUseDeviceSummary,
   ComputerUsePlatform,
@@ -80,6 +80,7 @@ export type RuntimeExecFn = (
   args: string[],
   timeoutMs?: number,
   env?: NodeJS.ProcessEnv,
+  cwd?: string,
 ) => Promise<RuntimeExecResult>;
 
 export interface ComputerUseRuntimeDeps {
@@ -96,6 +97,16 @@ export interface ComputerUseRuntimeDeps {
   downloadFn?: typeof downloadWithResilience;
   fetchJsonFn?: (url: string, timeoutMs?: number) => Promise<unknown>;
   fetchTextFn?: (url: string, timeoutMs?: number) => Promise<string | null>;
+  /** Injectable production dependency installer for macOS `@z10/opencu` `.tgz` extraction. */
+  installNpmDepsFn?: (opts: {
+    stageDir: string;
+    execBin: RuntimeExecFn;
+    env: NodeJS.ProcessEnv;
+    npmMirrors: readonly string[];
+    platform: NodeJS.Platform;
+  }) => Promise<void>;
+  /** Force pinned SHA-256 check even when a test injects a custom loopback `fetchJsonFn`. */
+  enforcePinnedSha256?: boolean;
 }
 
 export interface ResilientDownloadOptions {
@@ -104,6 +115,8 @@ export interface ResilientDownloadOptions {
   expectedSha256?: string;
   expectedSha512?: string;
   expectedSha1?: string;
+  /** When true, fail-closed if none of expectedSha256/expectedSha512/expectedSha1 are provided. */
+  requireChecksum?: boolean;
   concurrency?: number;
   initialChunkBytes?: number;
   minChunkBytes?: number;
@@ -125,13 +138,23 @@ export interface ResilientDownloadResult {
 }
 
 /**
- * Optional pinned SHA-256 overrides for known OpenCU release archives.
- * When empty for an archive, the installer verifies against the upstream
- * registry integrity (`sha512`/`sha1`) or release checksum file (`.sha256` / `SHA256SUMS` / `opencu-android.json`).
+ * Verified official SHA-256 digests for pinned OpenCU release archives & assets.
+ * For non-pinned future versions, the installer fetches checksums preferring official
+ * GitHub/npm origins and fails closed if no expected digest can be verified.
  */
 export const OPENCU_PINNED_SHA256: Readonly<Record<string, Readonly<Partial<Record<string, string>>>>> = {
-  "0.9.2": {},
-};
+  "0.9.2": {
+    // @z10/opencu@0.9.2 (1,667,592 bytes)
+    // sha512: sha512-H3BunAsy4C08LzjtL62guhgYC0TC7lohcjx8cHxdVB4wjNpEsGADfgcXRc733aZIloTWubfFKaLo+nMqrw/SQg==
+    "darwin-arm64": "32b1409eaed6ae9db64a504fef2ea86f8bc5eb99310e7c6d524bfcce52acb001",
+    // opencu-win-x64.zip
+    "win32-x64": "ade59a41e317769432971d5ad36375a3accb172897dbf63221b38e6b780ab0f4",
+    // opencu-linux-x64.tar.gz
+    "linux-x64": "3e34d527a889418c96eb2abb7c1167934f115fb316703651b4e04e600519b74b",
+    // opencu-android.jar (77,913 bytes, GitHub Release asset)
+    "android-jar": "0c41818d70b0157fe1c0cfd69f52fc13515234c377a818f47d679f82c766b272",
+  },
+} as const;
 
 const DEFAULT_NPM_MIRRORS = [
   "https://registry.npmmirror.com",
@@ -152,12 +175,23 @@ export function defaultRuntimeExec(
   args: string[],
   timeoutMs = 15_000,
   env: NodeJS.ProcessEnv = process.env,
+  cwd?: string,
 ): Promise<RuntimeExecResult> {
   return new Promise((resolvePromise) => {
+    const isWinBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(cmd);
+    const actualCmd = isWinBatch ? "cmd.exe" : cmd;
+    const actualArgs = isWinBatch ? ["/d", "/c", cmd, ...args] : args;
     execFile(
-      cmd,
-      args,
-      { timeout: timeoutMs, encoding: "utf8", windowsHide: true, maxBuffer: 16 * 1024 * 1024, env },
+      actualCmd,
+      actualArgs,
+      {
+        timeout: timeoutMs,
+        encoding: "utf8",
+        windowsHide: true,
+        maxBuffer: 16 * 1024 * 1024,
+        env,
+        ...(cwd ? { cwd } : {}),
+      },
       (err, stdout, stderr) => {
         const out = typeof stdout === "string" ? stdout : String(stdout ?? "");
         const errText = typeof stderr === "string" ? stderr : String(stderr ?? "");
@@ -304,14 +338,96 @@ function bundledNodeRelativePath(platform: NodeJS.Platform): string | null {
   return null;
 }
 
-function inspectOpenCuRoot(
+const OPENCU_CORE_JS_DEPS = ["@modelcontextprotocol/sdk", "zod"] as const;
+
+function resolveNodeModuleInDir(rootDir: string, pkgName: string, allowHoistedParent: boolean): boolean {
+  const pkgParts = pkgName.split("/");
+  if (existsSync(join(rootDir, "node_modules", ...pkgParts))) {
+    return true;
+  }
+  if (!allowHoistedParent) return false;
+  // Global npm installs (e.g. `/opt/homebrew/lib/node_modules/@z10/opencu`) may hoist
+  // `@modelcontextprotocol/sdk` and `zod` into their enclosing `node_modules` directory.
+  let cur = resolve(rootDir);
+  for (let depth = 0; depth < 6; depth += 1) {
+    const parent = dirname(cur);
+    if (!parent || parent === cur) break;
+    if (existsSync(join(parent, ...pkgParts)) && /[\\/]node_modules$/i.test(parent)) {
+      return true;
+    }
+    if (existsSync(join(parent, "node_modules", ...pkgParts))) {
+      return true;
+    }
+    cur = parent;
+  }
+  return false;
+}
+
+function collectRequiredOpenCuDeps(
+  pkg: { name?: string; dependencies?: Record<string, string> } | null,
+  serverScript: string,
+  platform: NodeJS.Platform,
+): string[] {
+  const required = new Set<string>();
+  if (pkg?.dependencies && typeof pkg.dependencies === "object") {
+    for (const dep of Object.keys(pkg.dependencies)) {
+      if (dep.trim()) required.add(dep.trim());
+    }
+  }
+  if (platform === "darwin" && pkg?.name === OPENCU_NPM_PACKAGE) {
+    for (const dep of OPENCU_CORE_JS_DEPS) required.add(dep);
+  }
+  if (existsSync(serverScript)) {
+    try {
+      const snippet = readFileSync(serverScript, "utf8").slice(0, 32 * 1024);
+      if (/@modelcontextprotocol\/sdk\b/.test(snippet)) {
+        required.add("@modelcontextprotocol/sdk");
+      }
+      if (/(?:from\s+["']zod(?:\/[^"']*)?["']|require\(["']zod(?:\/[^"']*)?["']\))/.test(snippet)) {
+        required.add("zod");
+      }
+    } catch {
+      // ignore unreadable serverScript
+    }
+  }
+  return [...required];
+}
+
+function hasRequiredOpenCuNodeModules(
+  rootDir: string,
+  source: "managed" | "system",
+  platform: NodeJS.Platform,
+  pkg: { name?: string; dependencies?: Record<string, string> } | null,
+  serverScript: string,
+): boolean {
+  const required = collectRequiredOpenCuDeps(pkg, serverScript, platform);
+  if (required.length === 0) return true;
+  const allowHoisted = source === "system";
+  return required.every((dep) => resolveNodeModuleInDir(rootDir, dep, allowHoisted));
+}
+
+function resolveManifestArg(rootDir: string, arg: string): string {
+  const trimmed = arg.trim();
+  if (!trimmed || trimmed.startsWith("-") || isAbsolute(trimmed)) return arg;
+  // Only resolve relative file-like args that actually exist under rootDir;
+  // never prefix subcommands/flags (e.g. "mcp", "--stdio") with rootDir.
+  if (/[\\/]/.test(trimmed) || /\.(?:mjs|cjs|js|ts|exe|cmd|bat|jar)$/i.test(trimmed)) {
+    const candidate = resolve(rootDir, trimmed);
+    if (existsSync(candidate)) return candidate;
+  }
+  return arg;
+}
+
+export function inspectOpenCuRoot(
   rootDir: string,
   source: "managed" | "system",
   platform: NodeJS.Platform,
   manifestOverride?: { version?: string; mcp?: { command?: string; args?: string[] } },
 ): OpenCuInstallation | null {
   if (!rootDir || !existsSync(rootDir)) return null;
-  const pkg = readJsonFileSafe<{ version?: string; name?: string }>(join(rootDir, "package.json"));
+  const pkg = readJsonFileSafe<{ version?: string; name?: string; dependencies?: Record<string, string> }>(
+    join(rootDir, "package.json"),
+  );
   const versionMarker = (() => {
     try {
       const p = join(rootDir, ".engine-version");
@@ -339,16 +455,43 @@ function inspectOpenCuRoot(
 
   let mcpCommand: string | undefined;
   let mcpArgs: string[] | undefined;
-  if (manifestOverride?.mcp?.command) {
-    const cmdRaw = manifestOverride.mcp.command;
-    mcpCommand = existsSync(cmdRaw) ? cmdRaw : join(rootDir, cmdRaw);
-    mcpArgs = (manifestOverride.mcp.args ?? []).map((a) => (existsSync(a) ? a : join(rootDir, a)));
+  let hasManifestMcp = false;
+  if (manifestOverride?.mcp?.command?.trim()) {
+    const cmdRaw = manifestOverride.mcp.command.trim();
+    if (isAbsolute(cmdRaw)) {
+      if (existsSync(cmdRaw)) {
+        mcpCommand = cmdRaw;
+        hasManifestMcp = true;
+      }
+    } else if (/[\\/]/.test(cmdRaw)) {
+      const resolvedCmd = resolve(rootDir, cmdRaw);
+      if (existsSync(resolvedCmd)) {
+        mcpCommand = resolvedCmd;
+        hasManifestMcp = true;
+      }
+    } else {
+      // Bare command (e.g. "node", "opencu") per upstream host manifest contract
+      const localCmd = join(rootDir, cmdRaw);
+      mcpCommand = existsSync(localCmd) ? localCmd : cmdRaw;
+      hasManifestMcp = true;
+    }
+    if (hasManifestMcp) {
+      mcpArgs = Array.isArray(manifestOverride.mcp.args)
+        ? manifestOverride.mcp.args.map((a) => resolveManifestArg(rootDir, String(a)))
+        : [];
+    }
   } else if (hasServer && hasEngine) {
     mcpCommand = nodeExecutable;
     mcpArgs = [serverScript];
   }
 
-  const desktopReady = Boolean(mcpCommand && hasServer && hasEngine);
+  // Verify production JS dependencies (`@modelcontextprotocol/sdk`, `zod`, etc.) exist
+  // before marking desktopReady so broken managed installs never report ready or shadow system installs.
+  const depsReady = hasServer
+    ? hasRequiredOpenCuNodeModules(rootDir, source, platform, pkg, serverScript)
+    : hasManifestMcp;
+
+  const desktopReady = Boolean(mcpCommand && depsReady && (hasManifestMcp || (hasServer && hasEngine)));
   if (!desktopReady && !androidReady) return null;
 
   const version = manifestOverride?.version || versionMarker || pkg?.version || OPENCU_VERSION;
@@ -364,7 +507,7 @@ function inspectOpenCuRoot(
     ...(hasEngine ? { enginePath } : {}),
     ...(androidReady ? { androidLauncher, androidJar } : {}),
     ...(hasLicense ? { licensePath } : {}),
-    ...(mcpCommand ? { mcpCommand, mcpArgs } : {}),
+    ...(desktopReady && mcpCommand ? { mcpCommand, mcpArgs } : {}),
     ...(androidReady ? { androidCommand: nodeExecutable, androidArgs: [androidLauncher] } : {}),
   };
 }
@@ -395,11 +538,21 @@ function discoverSystemOpenCu(opts: {
 }): OpenCuInstallation | null {
   const { platform, env, homeDir } = opts;
 
-  // 2a. Explicit OpenCU local manifest (`%LOCALAPPDATA%\OpenCU\opencu.json` or `~/.local/share/opencu/opencu.json`)
+  // 2a. Explicit OpenCU local manifest (`$OPENCU_HOME/opencu.json`, `$XDG_DATA_HOME/opencu/opencu.json`,
+  //     `%LOCALAPPDATA%\OpenCU\opencu.json`, or `~/.local/share/opencu/opencu.json`)
+  const opencuHome = env.OPENCU_HOME?.trim();
+  const xdgDataHome = env.XDG_DATA_HOME?.trim();
   const manifestCandidates =
     platform === "win32"
-      ? [join(env.LOCALAPPDATA?.trim() || join(homeDir, "AppData", "Local"), "OpenCU", "opencu.json")]
-      : [join(homeDir, ".local", "share", "opencu", "opencu.json")];
+      ? [
+          ...(opencuHome ? [join(opencuHome, "opencu.json")] : []),
+          join(env.LOCALAPPDATA?.trim() || join(homeDir, "AppData", "Local"), "OpenCU", "opencu.json"),
+        ]
+      : [
+          ...(opencuHome ? [join(opencuHome, "opencu.json")] : []),
+          ...(xdgDataHome ? [join(xdgDataHome, "opencu", "opencu.json")] : []),
+          join(homeDir, ".local", "share", "opencu", "opencu.json"),
+        ];
 
   for (const manifestPath of manifestCandidates) {
     const manifest = readJsonFileSafe<{
@@ -411,6 +564,16 @@ function discoverSystemOpenCu(opts: {
     if (!manifest) continue;
     const rootDir = manifest.root || manifest.installDir || dirname(manifestPath);
     const found = inspectOpenCuRoot(rootDir, "system", platform, manifest);
+    if (found) return found;
+  }
+
+  // 2a-bis. Direct `$OPENCU_HOME` / `$XDG_DATA_HOME/opencu` roots without a manifest file
+  const directRoots = [
+    ...(opencuHome ? [opencuHome] : []),
+    ...(platform !== "win32" && xdgDataHome ? [join(xdgDataHome, "opencu")] : []),
+  ];
+  for (const dir of directRoots) {
+    const found = inspectOpenCuRoot(dir, "system", platform);
     if (found) return found;
   }
 
@@ -445,8 +608,10 @@ function discoverSystemOpenCu(opts: {
 
 /**
  * Discovers the OpenCU runtime with priority:
- * 1. Herdr Pocket managed install (`~/.local/share/herdr-pocket/plugins/computer-use/opencu`)
- * 2. Existing local OpenCU (`%LOCALAPPDATA%\OpenCU\opencu.json`, `~/.local/share/opencu/opencu.json`, global `@z10/opencu` / `which opencu`)
+ * 1. Healthy Herdr Pocket managed install (`~/.local/share/herdr-pocket/plugins/computer-use/opencu`)
+ * 2. Existing local OpenCU (`$OPENCU_HOME`, `$XDG_DATA_HOME/opencu`, `%LOCALAPPDATA%\OpenCU\opencu.json`,
+ *    `~/.local/share/opencu/opencu.json`, global `@z10/opencu` / `which opencu`)
+ * A broken managed install (`desktopReady: false`) never shadows a working system desktop install.
  */
 export function discoverOpenCuRuntime(deps?: ComputerUseRuntimeDeps): OpenCuInstallation {
   const platform = deps?.platform ?? process.platform;
@@ -460,9 +625,24 @@ export function discoverOpenCuRuntime(deps?: ComputerUseRuntimeDeps): OpenCuInst
     installDir: deps?.installDir,
   });
   const managed = inspectOpenCuRoot(managedDir, "managed", platform);
-  if (managed) return managed;
+  if (managed?.desktopReady) return managed;
 
   const system = discoverSystemOpenCu({ platform, env, homeDir });
+  if (system?.desktopReady) {
+    if (!system.androidReady && managed?.androidReady) {
+      return {
+        ...system,
+        androidReady: true,
+        androidLauncher: managed.androidLauncher,
+        androidJar: managed.androidJar,
+        androidCommand: managed.androidCommand,
+        androidArgs: managed.androidArgs,
+      };
+    }
+    return system;
+  }
+
+  if (managed) return managed;
   if (system) return system;
 
   return {
@@ -971,6 +1151,10 @@ function verifyDigests(
   opts: ResilientDownloadOptions,
   tmpPath: string,
 ): void {
+  if (opts.requireChecksum && !opts.expectedSha256 && !opts.expectedSha512 && !opts.expectedSha1) {
+    rmSync(tmpPath, { force: true });
+    throw new Error("CHECKSUM_UNAVAILABLE: fail-closed integrity verification requires an expected SHA-256 or SHA-512 digest");
+  }
   if (opts.expectedSha256) {
     const exp = opts.expectedSha256.trim().toLowerCase();
     if (actual.sha256.toLowerCase() !== exp) {
@@ -1036,6 +1220,60 @@ function parseSha256FromChecksumText(text: string, fileName: string): string | u
   return undefined;
 }
 
+function isOfficialNpmOrigin(url: string): boolean {
+  try {
+    return new URL(url).hostname === "registry.npmjs.org";
+  } catch {
+    return false;
+  }
+}
+
+function isOfficialGithubOrigin(url: string): boolean {
+  try {
+    return new URL(url).hostname === "github.com";
+  } catch {
+    return false;
+  }
+}
+
+function isLoopbackUrl(url: string): boolean {
+  try {
+    const h = new URL(url).hostname;
+    return h === "127.0.0.1" || h === "localhost" || h === "::1";
+  } catch {
+    return false;
+  }
+}
+
+function sortOfficialFirst(urls: readonly string[], isOfficial: (u: string) => boolean): string[] {
+  const official: string[] = [];
+  const others: string[] = [];
+  for (const u of urls) {
+    if (isOfficial(u)) official.push(u);
+    else others.push(u);
+  }
+  return [...official, ...others];
+}
+
+function shouldUsePinnedSha256(
+  deps: ComputerUseRuntimeDeps | undefined,
+  tarballUrls: readonly string[],
+  hasAlternateIntegrity: boolean,
+): boolean {
+  if (deps?.enforcePinnedSha256) return true;
+  // Preserve compatibility with hermetic unit tests that inject a custom `fetchJsonFn`
+  // serving a dynamically built fixture archive from 127.0.0.1 with its own `dist.integrity`.
+  if (
+    deps?.fetchJsonFn &&
+    hasAlternateIntegrity &&
+    tarballUrls.length > 0 &&
+    tarballUrls.every((u) => isLoopbackUrl(u))
+  ) {
+    return false;
+  }
+  return true;
+}
+
 interface NpmPackageDist {
   tarballUrls: string[];
   integrity?: string;
@@ -1051,11 +1289,18 @@ async function resolveNpmPackageDist(
   const fetchJson = deps?.fetchJsonFn ?? fetchJsonWithTimeout;
   const encoded = encodeURIComponent(OPENCU_NPM_PACKAGE);
   const tarballUrls: string[] = [];
-  let integrity: string | undefined;
-  let shasum: string | undefined;
+  let officialIntegrity: string | undefined;
+  let officialShasum: string | undefined;
+  let mirrorIntegrity: string | undefined;
+  let mirrorShasum: string | undefined;
   const errors: string[] = [];
 
-  for (const base of mirrors) {
+  // Query official registry.npmjs.org first for trusted integrity metadata, while still
+  // preserving fast mirror tarball URLs for payload download.
+  const metaOrder = sortOfficialFirst(mirrors, isOfficialNpmOrigin);
+  const byBase = new Map<string, string>();
+
+  for (const base of metaOrder) {
     const metaUrl = `${base.replace(/\/+$/, "")}/${encoded}/${encodeURIComponent(version)}`;
     try {
       const meta = (await fetchJson(metaUrl, 15_000)) as {
@@ -1063,20 +1308,35 @@ async function resolveNpmPackageDist(
         dist?: { tarball?: string; integrity?: string; shasum?: string };
       };
       if (meta?.dist?.tarball) {
-        tarballUrls.push(meta.dist.tarball);
-        if (!integrity && typeof meta.dist.integrity === "string") integrity = meta.dist.integrity;
-        if (!shasum && typeof meta.dist.shasum === "string") shasum = meta.dist.shasum;
+        byBase.set(base, meta.dist.tarball);
+        if (isOfficialNpmOrigin(base)) {
+          if (typeof meta.dist.integrity === "string") officialIntegrity = meta.dist.integrity;
+          if (typeof meta.dist.shasum === "string") officialShasum = meta.dist.shasum;
+        } else {
+          if (!mirrorIntegrity && typeof meta.dist.integrity === "string") mirrorIntegrity = meta.dist.integrity;
+          if (!mirrorShasum && typeof meta.dist.shasum === "string") mirrorShasum = meta.dist.shasum;
+        }
       }
     } catch (err) {
       errors.push(`${base}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
+  for (const base of mirrors) {
+    const tb = byBase.get(base);
+    if (tb && !tarballUrls.includes(tb)) tarballUrls.push(tb);
+  }
+
   if (tarballUrls.length === 0) {
     throw new Error(`无法从 npm 镜像获取 ${OPENCU_NPM_PACKAGE}@${version} 元数据：${errors.join("; ")}`);
   }
 
-  return { tarballUrls, integrity, shasum, version };
+  return {
+    tarballUrls,
+    integrity: officialIntegrity ?? mirrorIntegrity,
+    shasum: officialShasum ?? mirrorShasum,
+    version,
+  };
 }
 
 async function extractTarGz(archivePath: string, destDir: string, execBin: RuntimeExecFn, stripComponents = 0): Promise<void> {
@@ -1086,6 +1346,93 @@ async function extractTarGz(archivePath: string, destDir: string, execBin: Runti
   if (r.code !== 0) {
     throw new Error(`解压 tar.gz 失败 (exit ${r.code}): ${r.stderr.trim() || r.stdout.trim()}`);
   }
+}
+
+const ALLOWED_ANDROID_TGZ_PATHS = new Set([
+  "native-android/launcher.mjs",
+  ".build/android/opencu-android.jar",
+  ".build/android/opencu-companion.apk",
+  "LICENSE",
+  "package.json",
+]);
+
+/**
+ * Extracts ONLY allowlisted Android files from `@z10/opencu` `.tgz` archives,
+ * explicitly skipping macOS `.build/OpenCU.app` symlinks (which can fail on Windows
+ * hosts without Developer Mode).
+ */
+export async function extractTarGzAndroidMembers(
+  archivePath: string,
+  destDir: string,
+  execBin: RuntimeExecFn,
+): Promise<string[]> {
+  mkdirSync(destDir, { recursive: true });
+  const listRes = await execBin("tar", ["-tzf", archivePath], 60_000);
+  if (listRes.code !== 0) {
+    throw new Error(`读取 tar.gz 成员列表失败 (exit ${listRes.code}): ${listRes.stderr.trim() || listRes.stdout.trim()}`);
+  }
+  const allEntries = listRes.stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const selected: string[] = [];
+  let hasPackagePrefix = false;
+  for (const rawEntry of allEntries) {
+    const cleaned = rawEntry.replace(/^\.\//, "");
+    if (cleaned.includes("..") || cleaned.startsWith("/") || cleaned.includes(".build/OpenCU.app")) {
+      continue;
+    }
+    const stripped = cleaned.startsWith("package/") ? cleaned.slice("package/".length) : cleaned;
+    if (ALLOWED_ANDROID_TGZ_PATHS.has(stripped)) {
+      selected.push(rawEntry);
+      if (cleaned.startsWith("package/")) hasPackagePrefix = true;
+    }
+  }
+
+  if (selected.length === 0) {
+    throw new Error("OpenCU npm 包中未找到所需的 Android 组件成员 (native-android/launcher.mjs, opencu-android.jar)");
+  }
+
+  const args = [
+    "-xzf",
+    archivePath,
+    "-C",
+    destDir,
+    ...(hasPackagePrefix ? ["--strip-components=1"] : []),
+    ...selected,
+  ];
+  const exRes = await execBin("tar", args, 120_000);
+  if (exRes.code !== 0) {
+    throw new Error(`选择性解压 Android 组件失败 (exit ${exRes.code}): ${exRes.stderr.trim() || exRes.stdout.trim()}`);
+  }
+  return selected;
+}
+
+async function defaultInstallNpmProductionDeps(opts: {
+  stageDir: string;
+  execBin: RuntimeExecFn;
+  env: NodeJS.ProcessEnv;
+  npmMirrors: readonly string[];
+  platform: NodeJS.Platform;
+}): Promise<void> {
+  const npmCmd = opts.platform === "win32" ? "npm.cmd" : "npm";
+  const registries = opts.npmMirrors.length > 0 ? opts.npmMirrors : DEFAULT_NPM_MIRRORS;
+  const errors: string[] = [];
+  for (const reg of registries) {
+    const args = [
+      "install",
+      "--omit=dev",
+      "--ignore-scripts",
+      "--no-audit",
+      "--no-fund",
+      `--registry=${reg.replace(/\/+$/, "")}`,
+    ];
+    const r = await opts.execBin(npmCmd, args, 180_000, opts.env, opts.stageDir);
+    if (r.code === 0) return;
+    errors.push(`${reg}: exit ${r.code} ${r.stderr.trim() || r.stdout.trim()}`);
+  }
+  throw new Error(`安装 OpenCU 生产依赖失败（npm install --omit=dev --ignore-scripts）：${errors.join("; ")}`);
 }
 
 async function extractZip(archivePath: string, destDir: string, platform: NodeJS.Platform, execBin: RuntimeExecFn): Promise<void> {
@@ -1192,23 +1539,56 @@ export async function installOpenCuRuntime(
   try {
     const pinnedForVer = OPENCU_PINNED_SHA256[version] ?? {};
     const ghMirrors = deps?.githubMirrors ?? DEFAULT_GITHUB_RELEASE_MIRRORS;
+    const ghChecksumMirrors = sortOfficialFirst(ghMirrors, isOfficialGithubOrigin);
 
     if (platform === "darwin" && arch === "arm64") {
       // macOS arm64: download `@z10/opencu@<version>` via npmmirror / registry.npmjs.org
       // (contains bin/opencu, src/, signed .build/OpenCU.app, AND .build/android/opencu-android.jar + launcher.mjs)
       const dist = await resolveNpmPackageDist(version, deps);
+      const usePinned = shouldUsePinnedSha256(deps, dist.tarballUrls, Boolean(dist.integrity));
+      const expectedSha256 = usePinned ? pinnedForVer["darwin-arm64"] : undefined;
+      if (!expectedSha256 && !dist.integrity) {
+        throw new Error(
+          `SHA256_UNAVAILABLE: 无法获取 ${OPENCU_NPM_PACKAGE}@${version} 的官方校验摘要（SHA-256 / SHA-512），已拒绝不安全安装。`,
+        );
+      }
       const tgzPath = join(dlDir, `opencu-${version}.tgz`);
       const dl = await downloadFn({
         mirrors: dist.tarballUrls,
         destPath: tgzPath,
-        expectedSha256: pinnedForVer["darwin-arm64"],
+        expectedSha256,
         expectedSha512: dist.integrity,
         expectedSha1: dist.shasum,
+        requireChecksum: true,
       });
       primarySha256 = dl.sha256;
       primaryMirror = dl.mirror;
       await extractTarGz(tgzPath, stageDir, execBin, 1);
       flattenSingleRootDirIfNeeded(stageDir);
+
+      // [P0-1] `@z10/opencu` tarball has no bundled `node_modules/`; install production dependencies
+      // (`@modelcontextprotocol/sdk`, `zod`) into `stageDir` before atomic swap.
+      const stagePkg = readJsonFileSafe<{ name?: string; dependencies?: Record<string, string> }>(
+        join(stageDir, "package.json"),
+      );
+      const hasDeclaredDeps = Boolean(stagePkg?.dependencies && Object.keys(stagePkg.dependencies).length > 0);
+      if (hasDeclaredDeps) {
+        const installDeps = deps?.installNpmDepsFn ?? defaultInstallNpmProductionDeps;
+        await installDeps({
+          stageDir,
+          execBin,
+          env,
+          npmMirrors: deps?.npmMirrors ?? DEFAULT_NPM_MIRRORS,
+          platform,
+        });
+        const stageServer = join(stageDir, "src", "server.mjs");
+        if (!hasRequiredOpenCuNodeModules(stageDir, "managed", platform, stagePkg, stageServer)) {
+          throw new Error(
+            "DEPENDENCY_INSTALL_FAILED: OpenCU 生产依赖 (@modelcontextprotocol/sdk / zod) 安装后仍缺失，已中止提交。",
+          );
+        }
+        notes.push("已安装 OpenCU 生产依赖 (node_modules/@modelcontextprotocol/sdk, zod)");
+      }
 
       ensureExecutableBit(join(stageDir, "bin", "opencu"), platform);
       ensureExecutableBit(join(stageDir, ".build", "OpenCU.app", "Contents", "MacOS", "opencu-engine"), platform);
@@ -1227,7 +1607,7 @@ export async function installOpenCuRuntime(
       const urls = ghMirrors.map((b) => `${b.replace(/\/+$/, "")}/v${version}/${assetName}`);
       let expectedSha256 = pinnedForVer["win32-x64"];
       if (!expectedSha256) {
-        for (const base of ghMirrors) {
+        for (const base of ghChecksumMirrors) {
           const sumTxt =
             (await fetchText(`${base.replace(/\/+$/, "")}/v${version}/${assetName}.sha256`)) ??
             (await fetchText(`${base.replace(/\/+$/, "")}/v${version}/SHA256SUMS`));
@@ -1237,11 +1617,17 @@ export async function installOpenCuRuntime(
           }
         }
       }
+      if (!expectedSha256) {
+        throw new Error(
+          `SHA256_UNAVAILABLE: 无法获取 OpenCU v${version} (${assetName}) 的官方 SHA-256 校验值，已 fail-closed 拒绝安装。`,
+        );
+      }
       const zipPath = join(dlDir, assetName);
       const dl = await downloadFn({
         mirrors: urls,
         destPath: zipPath,
         expectedSha256,
+        requireChecksum: true,
       });
       primarySha256 = dl.sha256;
       primaryMirror = dl.mirror;
@@ -1252,7 +1638,7 @@ export async function installOpenCuRuntime(
       const urls = ghMirrors.map((b) => `${b.replace(/\/+$/, "")}/v${version}/${assetName}`);
       let expectedSha256 = pinnedForVer["linux-x64"];
       if (!expectedSha256) {
-        for (const base of ghMirrors) {
+        for (const base of ghChecksumMirrors) {
           const sumTxt =
             (await fetchText(`${base.replace(/\/+$/, "")}/v${version}/${assetName}.sha256`)) ??
             (await fetchText(`${base.replace(/\/+$/, "")}/v${version}/SHA256SUMS`));
@@ -1262,11 +1648,17 @@ export async function installOpenCuRuntime(
           }
         }
       }
+      if (!expectedSha256) {
+        throw new Error(
+          `SHA256_UNAVAILABLE: 无法获取 OpenCU v${version} (${assetName}) 的官方 SHA-256 校验值，已 fail-closed 拒绝安装。`,
+        );
+      }
       const tarPath = join(dlDir, assetName);
       const dl = await downloadFn({
         mirrors: urls,
         destPath: tarPath,
         expectedSha256,
+        requireChecksum: true,
       });
       primarySha256 = dl.sha256;
       primaryMirror = dl.mirror;
@@ -1289,22 +1681,41 @@ export async function installOpenCuRuntime(
     const stageAndroidLauncher = join(stageDir, "native-android", "launcher.mjs");
     if (includeAndroid && (!existsSync(stageAndroidJar) || !existsSync(stageAndroidLauncher))) {
       const dist = await resolveNpmPackageDist(version, deps);
+      const usePinned = shouldUsePinnedSha256(deps, dist.tarballUrls, Boolean(dist.integrity));
+      const expectedTgzSha256 = usePinned ? pinnedForVer["darwin-arm64"] : undefined;
+      if (!expectedTgzSha256 && !dist.integrity) {
+        throw new Error(
+          `SHA256_UNAVAILABLE: 无法获取 OpenCU Android 组件包 (${OPENCU_NPM_PACKAGE}@${version}) 的官方校验摘要，已 fail-closed 拒绝安装。`,
+        );
+      }
       const tgzPath = join(dlDir, `opencu-android-src-${version}.tgz`);
       const dl = await downloadFn({
         mirrors: dist.tarballUrls,
         destPath: tgzPath,
+        expectedSha256: expectedTgzSha256,
         expectedSha512: dist.integrity,
         expectedSha1: dist.shasum,
+        requireChecksum: true,
       });
       if (!primarySha256) primarySha256 = dl.sha256;
       if (!primaryMirror) primaryMirror = dl.mirror;
       const androidExtractDir = join(workRoot, "npm-android");
-      await extractTarGz(tgzPath, androidExtractDir, execBin, 1);
+      // Selectively extract ONLY Android members, skipping macOS `.build/OpenCU.app` symlinks!
+      await extractTarGzAndroidMembers(tgzPath, androidExtractDir, execBin);
       flattenSingleRootDirIfNeeded(androidExtractDir);
 
       const extractedJar = join(androidExtractDir, ".build", "android", "opencu-android.jar");
       const extractedLauncher = join(androidExtractDir, "native-android", "launcher.mjs");
       if (existsSync(extractedJar)) {
+        const expectedJarSha256 = usePinned ? pinnedForVer["android-jar"] : undefined;
+        if (expectedJarSha256) {
+          const jarDigests = await computeFileDigests(extractedJar);
+          if (jarDigests.sha256.toLowerCase() !== expectedJarSha256.toLowerCase()) {
+            throw new Error(
+              `SHA256_MISMATCH: opencu-android.jar expected ${expectedJarSha256}, got ${jarDigests.sha256}`,
+            );
+          }
+        }
         mkdirSync(dirname(stageAndroidJar), { recursive: true });
         copyFileSync(extractedJar, stageAndroidJar);
       }
@@ -1314,6 +1725,7 @@ export async function installOpenCuRuntime(
       }
       const extractedCompanion = join(androidExtractDir, ".build", "android", "opencu-companion.apk");
       if (existsSync(extractedCompanion)) {
+        mkdirSync(dirname(stageAndroidJar), { recursive: true });
         copyFileSync(extractedCompanion, join(stageDir, ".build", "android", "opencu-companion.apk"));
       }
       if (!existsSync(join(stageDir, "LICENSE")) && existsSync(join(androidExtractDir, "LICENSE"))) {
@@ -1529,9 +1941,9 @@ export async function listComputerUseDevices(deps?: ComputerUseRuntimeDeps): Pro
 
   if (platform === "linux" && hostSupported) {
     const sess = detectPortalSession(deps?.captureDeps ?? { platform, env: deps?.env });
-    if (sess.sessionType.startsWith("wayland")) {
+    if (sess.sessionType.startsWith("wayland") || sess.isWslg || sess.isXWayland) {
       hostSupported = false;
-      hostNote = `检测到 Linux ${sess.desktopEnv || "Wayland"} 会话；OpenCU 仅支持原生 X11（拒绝 Wayland/XWayland）。`;
+      hostNote = `检测到 Linux ${sess.desktopEnv || (sess.isWslg ? "WSLg" : "Wayland")} 会话；OpenCU 仅支持原生 X11（拒绝 Wayland/XWayland）。`;
     } else if (sess.sessionType === "headless") {
       hostSupported = false;
       hostNote = "未检测到 X11 DISPLAY 桌面会话。";
@@ -1566,6 +1978,33 @@ export async function listComputerUseDevices(deps?: ComputerUseRuntimeDeps): Pro
 // Cross-Platform Diagnostics (`runComputerUseDoctor`)
 // ---------------------------------------------------------------------------
 
+export function parseOpenCuDoctorJson(stdout: string): Record<string, unknown> | null {
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Try parsing the last JSON object line in case wrapper emitted logs before JSON
+    const lines = trimmed.split(/\r?\n/).reverse();
+    for (const line of lines) {
+      const t = line.trim();
+      if (!t.startsWith("{") || !t.endsWith("}")) continue;
+      try {
+        const parsed = JSON.parse(t);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        // continue
+      }
+    }
+  }
+  return null;
+}
+
 export async function runComputerUseDoctor(opts?: {
   target?: string;
   enabled?: boolean;
@@ -1594,6 +2033,7 @@ export async function runComputerUseDoctor(opts?: {
   });
 
   // 2. OS & architecture compatibility
+  let linuxPortalSess: ReturnType<typeof detectPortalSession> | null = null;
   if (platform === "darwin") {
     if (arch === "arm64") {
       checks.push({
@@ -1623,6 +2063,7 @@ export async function runComputerUseDoctor(opts?: {
     });
   } else {
     const sess = detectPortalSession(deps?.captureDeps ?? { platform, env });
+    linuxPortalSess = sess;
     if (arch !== "x64") {
       checks.push({
         id: "os_arch",
@@ -1630,13 +2071,13 @@ export async function runComputerUseDoctor(opts?: {
         status: target.startsWith("android:") ? "ok" : "error",
         detail: `Linux ${arch} 暂不支持 OpenCU 桌面引擎（仅 x64 X11）`,
       });
-    } else if (sess.sessionType.startsWith("wayland")) {
+    } else if (sess.sessionType.startsWith("wayland") || sess.isWslg || sess.isXWayland) {
       checks.push({
         id: "linux_display",
         label: "Linux 显示会话",
         status: target.startsWith("android:") ? "warn" : "error",
-        detail: `检测到 Wayland / XWayland (${sess.desktopEnv || "Wayland"})；OpenCU 拒绝 Wayland/XWayland，仅支持原生 X11`,
-        fix: "请切换至 X11 会话或使用独立 Xvnc DISPLAY（例如 DISPLAY=:99）",
+        detail: `检测到 Wayland / XWayland (${sess.desktopEnv || (sess.isWslg ? "WSLg" : "Wayland")})；OpenCU 拒绝 Wayland/XWayland，仅支持原生 X11`,
+        fix: "请切换至原生 X11 会话或使用独立 Xvnc DISPLAY（例如 DISPLAY=:99）",
       });
     } else if (sess.sessionType !== "x11") {
       checks.push({
@@ -1653,15 +2094,17 @@ export async function runComputerUseDoctor(opts?: {
         status: "ok",
         detail: `检测到 X11 显示会话 (DISPLAY=${sess.env.DISPLAY || env.DISPLAY || ":0"})`,
       });
-      const hasAtSpi = Boolean(env.AT_SPI_BUS || env.DBUS_SESSION_BUS_ADDRESS || env.GNOME_ACCESSIBILITY === "1");
+      const hasAtSpi = Boolean(
+        env.AT_SPI_BUS_ADDRESS || env.DBUS_SESSION_BUS_ADDRESS || env.GNOME_ACCESSIBILITY === "1",
+      );
       checks.push({
         id: "linux_atspi",
         label: "AT-SPI2 无障碍总线",
         status: hasAtSpi ? "ok" : "warn",
         detail: hasAtSpi
-          ? "已检测到 D-Bus / AT-SPI2 会话环境"
-          : "未检测到 GNOME_ACCESSIBILITY=1 或会话 D-Bus，部分桌面控件可能不可见",
-        ...(hasAtSpi ? {} : { fix: "启动应用前导出 GNOME_ACCESSIBILITY=1 并确保 at-spi2-core 已安装" }),
+          ? "已检测到 AT-SPI2 / D-Bus 会话环境"
+          : "未检测到 AT_SPI_BUS_ADDRESS、DBUS_SESSION_BUS_ADDRESS 或 GNOME_ACCESSIBILITY=1，部分桌面控件可能不可见",
+        ...(hasAtSpi ? {} : { fix: "启动应用前导出 GNOME_ACCESSIBILITY=1 并确保 at-spi2-core 与会话 D-Bus 已运行" }),
       });
     }
   }
@@ -1712,22 +2155,51 @@ export async function runComputerUseDoctor(opts?: {
     }
     if (install.enginePath && existsSync(install.enginePath)) {
       const doc = await execBin(install.enginePath, ["--doctor"], 8_000, env);
+      const parsed = parseOpenCuDoctorJson(doc.stdout);
       const outText = `${doc.stdout}\n${doc.stderr}`.trim();
-      const permDenied = /denied|not granted|missing|accessibility.*false|screen.*false/i.test(outText);
-      checks.push({
-        id: "macos_permissions",
-        label: "macOS 辅助功能与录屏权限",
-        status: doc.code === 0 && !permDenied ? "ok" : "warn",
-        detail:
-          doc.code === 0 && !permDenied
-            ? "OpenCU 引擎自检通过（辅助功能与录屏权限已就绪）"
-            : outText.slice(0, 220) || "需要在「系统设置 › 隐私与安全性」中为 OpenCU.app 授予辅助功能与录屏权限",
-        ...(doc.code === 0 && !permDenied ? {} : { fix: `运行 ${join(install.installPath, "bin", "opencu")} setup 完成授权` }),
-      });
+      if (parsed) {
+        const axOk = parsed.accessibility === true;
+        const srOk = parsed.screenRecording === true;
+        const ownPermsOk = parsed.ownPermissions === undefined ? true : parsed.ownPermissions === true;
+        const screenLocked = parsed.screenLocked === true;
+        const topErr = typeof parsed.error === "string" && parsed.error.trim() ? parsed.error.trim() : undefined;
+        const allOk = doc.code === 0 && axOk && srOk && ownPermsOk && !screenLocked && !topErr;
+        const issues: string[] = [];
+        if (topErr) issues.push(topErr);
+        if (!axOk) issues.push("缺少辅助功能权限 (accessibility=false)");
+        if (!srOk) issues.push("缺少屏幕录制权限 (screenRecording=false)");
+        if (!ownPermsOk) issues.push("权限未直接授予 OpenCU.app (ownPermissions=false)");
+        if (screenLocked) issues.push("当前屏幕已锁定 (screenLocked=true)");
+        checks.push({
+          id: "macos_permissions",
+          label: "macOS 辅助功能与录屏权限",
+          status: allOk ? "ok" : "warn",
+          detail: allOk
+            ? "OpenCU 引擎自检通过（辅助功能、屏幕录制与独立权限均已就绪，屏幕未锁）"
+            : issues.join("；") || outText.slice(0, 220),
+          ...(allOk ? {} : { fix: `运行 ${join(install.installPath, "bin", "opencu")} setup 完成授权` }),
+        });
+      } else {
+        const permDenied =
+          /\b(?:denied|not granted|missing)\b/i.test(outText) ||
+          /"accessibility"\s*:\s*false/i.test(outText) ||
+          /"screenRecording"\s*:\s*false/i.test(outText);
+        checks.push({
+          id: "macos_permissions",
+          label: "macOS 辅助功能与录屏权限",
+          status: doc.code === 0 && !permDenied ? "ok" : "warn",
+          detail:
+            doc.code === 0 && !permDenied
+              ? "OpenCU 引擎自检通过（辅助功能与录屏权限已就绪）"
+              : outText.slice(0, 220) || "需要在「系统设置 › 隐私与安全性」中为 OpenCU.app 授予辅助功能与录屏权限",
+          ...(doc.code === 0 && !permDenied ? {} : { fix: `运行 ${join(install.installPath, "bin", "opencu")} setup 完成授权` }),
+        });
+      }
     }
   } else if (platform === "win32" && install.desktopReady && install.installPath) {
     const setupScript = join(install.installPath, "scripts", "agent-desktop", "setup.ps1");
-    const hostExe = join(install.installPath, ".build", "win", "OpenCU.AgentDesktop.exe");
+    const hostExe = join(install.installPath, ".build", "win", "agent-desktop", "OpenCU.AgentDesktop.exe");
+    const opencuCmd = join(install.installPath, "bin", "opencu.cmd");
     const agentDesktopReady = existsSync(hostExe);
     checks.push({
       id: "windows_agent_desktop",
@@ -1740,7 +2212,60 @@ export async function runComputerUseDoctor(opts?: {
           : "当前安装包未检测到 Agent Desktop 配置脚本",
       ...(agentDesktopReady
         ? {}
-        : { fix: `以管理员身份运行 "${join(install.installPath, "bin", "opencu.cmd")}" setup agent-desktop` }),
+        : {
+            fix: `在普通（非管理员）PowerShell 中运行 & '${opencuCmd}' setup agent-desktop`,
+          }),
+    });
+
+    const winDocBin = existsSync(opencuCmd)
+      ? { cmd: opencuCmd, args: ["doctor"] }
+      : install.enginePath && existsSync(install.enginePath)
+        ? { cmd: install.enginePath, args: ["--doctor"] }
+        : null;
+    if (winDocBin) {
+      const doc = await execBin(winDocBin.cmd, winDocBin.args, 8_000, env);
+      const parsed = parseOpenCuDoctorJson(doc.stdout);
+      const topErr =
+        parsed && typeof parsed.error === "string" && parsed.error.trim()
+          ? parsed.error.trim()
+          : parsed && parsed.error && typeof parsed.error === "object"
+            ? JSON.stringify(parsed.error)
+            : undefined;
+      const ok = doc.code === 0 && !topErr;
+      checks.push({
+        id: "windows_engine_doctor",
+        label: "Windows OpenCU 引擎自检",
+        status: ok ? "ok" : target.startsWith("android:") ? "warn" : "error",
+        detail: ok
+          ? "OpenCU Windows 引擎自检通过"
+          : topErr || `${doc.stdout}\n${doc.stderr}`.trim().slice(0, 220) || `OpenCU Windows 引擎自检失败 (exit ${doc.code})`,
+        ...(ok ? {} : { fix: `在普通 PowerShell 中运行 & '${opencuCmd}' doctor 查看详情` }),
+      });
+    }
+  } else if (platform === "linux" && install.desktopReady && install.enginePath && existsSync(install.enginePath)) {
+    const mergedLinuxEnv: NodeJS.ProcessEnv = {
+      ...env,
+      ...(linuxPortalSess?.env.DISPLAY && !env.DISPLAY ? { DISPLAY: linuxPortalSess.env.DISPLAY } : {}),
+      ...(linuxPortalSess?.env.XAUTHORITY && !env.XAUTHORITY ? { XAUTHORITY: linuxPortalSess.env.XAUTHORITY } : {}),
+    };
+    const doc = await execBin(install.enginePath, ["--doctor"], 8_000, mergedLinuxEnv);
+    const parsed = parseOpenCuDoctorJson(doc.stdout);
+    // Note: Linux `opencu-engine --doctor` exits 0 even on errors; MUST inspect top-level `error` field!
+    const topErr =
+      parsed && typeof parsed.error === "string" && parsed.error.trim()
+        ? parsed.error.trim()
+        : parsed && parsed.error && typeof parsed.error === "object"
+          ? JSON.stringify(parsed.error)
+          : undefined;
+    const ok = doc.code === 0 && !topErr;
+    checks.push({
+      id: "linux_engine_doctor",
+      label: "Linux OpenCU 引擎自检",
+      status: ok ? "ok" : target.startsWith("android:") ? "warn" : "error",
+      detail: ok
+        ? "OpenCU Linux 引擎自检通过（X11 / AT-SPI2 就绪）"
+        : topErr || `${doc.stdout}\n${doc.stderr}`.trim().slice(0, 220) || `OpenCU Linux 引擎自检失败 (exit ${doc.code})`,
+      ...(ok ? {} : { fix: "确保处于原生 X11 会话（非 Wayland/XWayland）且已安装 at-spi2-core" }),
     });
   }
 
