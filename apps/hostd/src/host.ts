@@ -313,6 +313,7 @@ export class Host {
   private portsDebounceTimer: NodeJS.Timeout | null = null;
   private lastTerminalPidSig = "";
   private portsInFlight = false;
+  private portsRefreshQueued = false;
   /** Phones connected straight to this computer (see direct.ts). */
   direct: DirectServer;
   webrtc: WebRtcDirectServer;
@@ -1022,7 +1023,8 @@ export class Host {
       this.scannedIdleSigByAgent.size ||
       this.herdrSeenDoneKeys.size ||
       this.sessionClearedByAgent.size ||
-      this.lastSendAtByAgent.size
+      this.lastSendAtByAgent.size ||
+      this.agentPortsByKey.size
     ) {
       const liveKeys = new Set(unifloEnriched.map((a) => a.key));
       for (const k of [...this.subscreenByAgent.keys()]) {
@@ -1054,6 +1056,9 @@ export class Host {
       }
       for (const k of [...this.lastSendAtByAgent.keys()]) {
         if (!liveKeys.has(k)) this.lastSendAtByAgent.delete(k);
+      }
+      for (const k of [...this.agentPortsByKey.keys()]) {
+        if (!liveKeys.has(k)) this.agentPortsByKey.delete(k);
       }
     }
     const LIVE_QUESTION_TOOL_TTL_MS = 15_000;
@@ -1264,9 +1269,18 @@ export class Host {
 
   private terminalPidSig(): string {
     return [...this.hc.terminals.values()]
-      .map((t) => `${t.address}:${t.pid ?? ""}:${t.foreground?.pid ?? ""}`)
+      .map((t) => `${t.address}:${t.pid ?? ""}:${t.foreground?.pid ?? ""}:${t.foreground?.cwd ?? ""}:${t.cwd ?? ""}`)
       .sort()
       .join("|");
+  }
+
+  private computeAgentPortsSig(map: ReadonlyMap<string, AgentListeningPort[]>): string {
+    return JSON.stringify(
+      [...map.entries()]
+        .filter(([, list]) => list.length > 0)
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([k, list]) => [k, list.map((p) => [p.port, p.pid, p.protocol, p.title ?? "", p.source ?? ""])]),
+    );
   }
 
   private schedulePortsRefresh(): void {
@@ -1280,7 +1294,11 @@ export class Host {
   }
 
   private async refreshListeningPorts(): Promise<void> {
-    if (this.stopped || this.portsInFlight) return;
+    if (this.stopped) return;
+    if (this.portsInFlight) {
+      this.portsRefreshQueued = true;
+      return;
+    }
     if (!this.agents.length || this.hc.terminals.size === 0) {
       if (this.agentPortsByKey.size > 0) {
         this.agentPortsByKey.clear();
@@ -1290,15 +1308,12 @@ export class Host {
       return;
     }
     this.portsInFlight = true;
+    this.portsRefreshQueued = false;
     try {
       const excludedPorts = new Set<number>([7311]);
       if (this.direct.port) excludedPorts.add(this.direct.port);
       const scanned = await scanAgentListeningPorts(this.agents, this.hc.terminals, { excludedPorts });
-      const sig = JSON.stringify(
-        [...scanned.entries()]
-          .sort((a, b) => a[0].localeCompare(b[0]))
-          .map(([k, list]) => [k, list.map((p) => [p.port, p.pid, p.protocol, p.title ?? ""])]),
-      );
+      const sig = this.computeAgentPortsSig(scanned);
       this.agentPortsByKey = scanned;
       if (sig !== this.agentPortsSig) {
         this.agentPortsSig = sig;
@@ -1308,6 +1323,10 @@ export class Host {
       // keep previous snapshot on transient ps/lsof failure
     } finally {
       this.portsInFlight = false;
+      if (this.portsRefreshQueued && !this.stopped) {
+        this.portsRefreshQueued = false;
+        this.schedulePortsRefresh();
+      }
     }
   }
 
@@ -3618,24 +3637,34 @@ export class Host {
       const a = this.resolve(p.agent);
       const excludedPorts = new Set<number>([7311]);
       if (this.direct.port) excludedPorts.add(this.direct.port);
+      const allAgents = this.agents.some((item) => item.key === a.key) ? this.agents : [...this.agents, a];
       if (p.action === "stop") {
         this.writable();
         if (typeof p.pid !== "number" || typeof p.port !== "number" || p.pid <= 1 || p.port <= 0) {
           throw new RpcFailure("bad_request", "停止服务需要合法的 pid 和 port");
         }
         try {
-          const remaining = await stopAgentListeningPort(a, p.pid, p.port, this.hc.terminals, { excludedPorts });
-          this.agentPortsByKey.set(a.key, remaining);
-          this.agentPortsSig = "";
+          const remaining = await stopAgentListeningPort(a, p.pid, p.port, this.hc.terminals, {
+            excludedPorts,
+            allAgents,
+          });
+          if (remaining.length > 0) this.agentPortsByKey.set(a.key, remaining);
+          else this.agentPortsByKey.delete(a.key);
+          this.agentPortsSig = this.computeAgentPortsSig(this.agentPortsByKey);
           this.publishNow();
           return { ports: remaining };
         } catch (err) {
           throw new RpcFailure("bad_request", err instanceof Error ? err.message : String(err));
         }
       }
-      const scanned = await scanAgentListeningPorts([a], this.hc.terminals, { excludedPorts });
+      const scanned = await scanAgentListeningPorts(allAgents, this.hc.terminals, { excludedPorts });
       const ports = scanned.get(a.key) ?? [];
-      this.agentPortsByKey.set(a.key, ports);
+      this.agentPortsByKey = scanned;
+      const sig = this.computeAgentPortsSig(scanned);
+      if (sig !== this.agentPortsSig) {
+        this.agentPortsSig = sig;
+        this.publish();
+      }
       return { ports };
     },
     "space.delete": async (p) => {

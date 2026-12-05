@@ -402,6 +402,15 @@ export function InstanceRuntimePopover({
                             <span className="truncate" style={{ fontWeight: 700, fontSize: 12.5, color: "var(--ink)" }} title={p.title || p.processName}>
                               {p.title || p.processName}
                             </span>
+                            {p.source === "cwd" ? (
+                              <span
+                                className="port-pop-proto"
+                                style={{ color: "var(--faint)", fontWeight: 600 }}
+                                title="通过项目目录归属识别的独立后台进程"
+                              >
+                                项目进程
+                              </span>
+                            ) : null}
                             <span className="mono faint truncate" style={{ fontSize: 11 }}>
                               {p.processName}
                             </span>

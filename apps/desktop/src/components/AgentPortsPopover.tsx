@@ -225,6 +225,15 @@ export function AgentPortsPopover({
                         <div className="port-pop-row1">
                           <span className="port-pop-port mono">:{p.port}</span>
                           <span className="port-pop-proto">{isHttp ? "HTTP" : "TCP"}</span>
+                          {p.source === "cwd" ? (
+                            <span
+                              className="port-pop-proto"
+                              style={{ color: "var(--faint)", fontWeight: 600 }}
+                              title="通过项目目录归属识别的独立后台进程"
+                            >
+                              项目进程
+                            </span>
+                          ) : null}
                           <span className="port-pop-name truncate" title={p.title || p.processName}>
                             {p.title || p.processName}
                           </span>
