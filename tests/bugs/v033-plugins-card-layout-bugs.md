@@ -1,0 +1,17 @@
+# v0.3.3 Permanent Regression Ledger — Extensions / Plugins Marketplace Card Layout Cleanup (`image-45.png`)
+
+## Scope
+
+Permanent regression tests protecting the Settings › 扩展市场 plugin card redesign (`PluginsPane.tsx`, `theme-store.css`, `extensions.ts`) across Desktop `SettingsFrame` (`1024px`–`1440px+`) and HarmonyOS NEXT embedded `<PluginsPane embedded />` (`360px`–`430px`):
+
+- **B-330-01 (AI Browser Overflowing Inline CLI Banner & Mystery `(×)` Button)**:
+  - Root cause: `PluginsPane.tsx` rendered an inline `flex: "none"` CLI hint strip (`查看命令` + `前往 CLI 与 Skill 设置 →` + `32×32px` circular `PocketIconButton` `×` = `274px` minimum inside a `239.5px` card box at `1440px` 2-col layout), collapsing the prompt text to `0px` and spilling `(×)` `~35px` outside the card's right border.
+  - Fix: Removed the inline dismissable CLI banner and unused `cliHintDismissed` / `handleDismissCliHint` / `X` from `PluginsPane.tsx` (keeping `apps/desktop/src/lib/hrpOptional.ts` exports 100% intact for unit/CLI parity). Moved CLI & Skill guidance (`AI_BROWSER_HRP_SNIPPETS` + `openSettingsFrame("machines")`) alongside CEF engine status into the AI Browser `详情` modal (`cliModalOpen`), removing the obsolete `不再提示` button.
+- **B-330-02 (OpenCU 3-Row Badge Explosion, 3× Attribution Redundancy & Nested Copyright Box)**:
+  - Root cause: OpenCU cards rendered up to 4 `.pk-badge` pills (`能力`, `已安装`, `Powered by Daily-AC/opencu · MIT`, `OpenCU v0.9.2 就绪`) into a `213.5px` meta column without `max-width: 100%` overflow protection, repeated `Daily-AC/opencu (MIT)` a second time inside a 1-line clipped description, and added a nested bordered `.ext-plugin-upstream` copyright box duplicating `cuModalOpen`.
+  - Fix: Consolidated plugin card badges via `resolvePluginCardStatusBadge` to strictly at most 2 compact pills on 1 line (category + single consolidated status pill); deleted the nested `.ext-plugin-upstream` box in favor of a subtle single-line borderless `.ext-plugin-upstream-link` (`Powered by Daily-AC/opencu · MIT` + external link icon) while retaining full copyright/license/pinned version in `cuModalOpen`; expanded `.ext-plugin-desc` to 2 lines (`-webkit-line-clamp: 2; min-height: calc(1.5em * 2)`) and dropped the redundant `"基于 Daily-AC/opencu (MIT) 的"` prefix from `buildComputerUseFallbackItem`.
+- **B-330-03 (5-Control Footer Soup, Height Imbalance & Multi-Viewport Overflow Containment)**:
+  - Root cause: OpenCU's `.ext-plugin-foot` dumped 5 full-size controls (`PocketSwitch`, `更新 OpenCU 运行时`, `环境诊断`, `详情`, `卸载` ≈ `450px`) into `255.5px`, wrapping into 2–3 ragged rows and creating a `~120px` height imbalance beside AI Browser.
+  - Fix: Standardized `.ext-plugin-grid` (`minmax(min(100%, 268px), 1fr)` + `align-items: stretch`), `.ext-plugin-card` (`padding: 13px 14px; overflow: hidden`), and a clean 1-row `.ext-plugin-foot` (`margin-top: auto; border-top: 1px solid var(--divider)`) with compact `26px` `.pk-btn.sm` and `26×26px` `.pk-icon-btn.sm` (`Trash2`, `tooltip="卸载"`). Runtime updates and `环境诊断` stay in `cuModalOpen`, with card-level `[安装运行时]` appearing only when `cuStatus && !cuStatus.installed`.
+- **B-330-04 (UI Primitive Guardrails & Protected Contract Parity)**:
+  - Verifies zero native `<select>` / `<option>` / `<input type="checkbox|...">` / `window.confirm|alert|prompt`, zero emojis in `PluginsPane.tsx`, full `详情` modals for both AI Browser & OpenCU, and untouched `hrpOptional.ts` exports.

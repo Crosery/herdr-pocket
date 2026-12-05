@@ -266,6 +266,63 @@ export function resolvePluginUpstream(
   return undefined;
 }
 
+export interface PluginCardStatusBadge {
+  tone: "mint" | "sky" | "warn" | "neutral";
+  label: string;
+}
+
+export interface PluginCardRuntimeSummary {
+  cefStatus?: {
+    installed: boolean;
+    running: boolean;
+    needsUpdate?: boolean;
+  } | null;
+  cuStatus?: {
+    supported: boolean;
+    installed: boolean;
+    version?: string | null;
+  } | null;
+}
+
+/**
+ * Resolves the single consolidated status badge shown beside the category badge on a plugin card.
+ * Always returns at most one compact pill so every card stays within the 2-badge single-line budget.
+ */
+export function resolvePluginCardStatusBadge(
+  item: Pick<PluginMarketplaceItem, "id" | "capability" | "installed" | "source">,
+  runtime: PluginCardRuntimeSummary = {},
+): PluginCardStatusBadge | null {
+  if (isAiBrowserPlugin(item)) {
+    const cef = runtime.cefStatus;
+    if (cef?.needsUpdate) return { tone: "warn", label: "内核需更新" };
+    if (cef?.running) return { tone: "mint", label: "CEF 运行中" };
+    if (cef?.installed) return { tone: "sky", label: "CEF 就绪" };
+    if (item.installed) {
+      return { tone: "mint", label: item.source === "local" ? "本地" : "已安装" };
+    }
+    return null;
+  }
+  if (isComputerUsePlugin(item)) {
+    const cu = runtime.cuStatus;
+    if (cu && !cu.supported) return { tone: "warn", label: "平台不支持" };
+    if (cu?.installed) {
+      const ver = typeof cu.version === "string" ? cu.version.trim().replace(/^v+/i, "") : "";
+      return { tone: "mint", label: ver ? `v${ver} 就绪` : "运行时就绪" };
+    }
+    if (cu && !cu.installed && item.installed) {
+      return { tone: "neutral", label: "待装运行时" };
+    }
+    if (item.installed) {
+      return { tone: "mint", label: item.source === "local" ? "本地" : "已安装" };
+    }
+    return null;
+  }
+  if (item.installed) {
+    return { tone: "mint", label: item.source === "local" ? "本地" : "已安装" };
+  }
+  return null;
+}
+
 /** Offline built-in fallback descriptor for Computer Use (`Daily-AC/opencu`, MIT). */
 export function buildComputerUseFallbackItem(enabled: boolean): PluginMarketplaceItem {
   return {
@@ -276,7 +333,7 @@ export function buildComputerUseFallbackItem(enabled: boolean): PluginMarketplac
     category: "workflow",
     icon: "monitor",
     descriptionZh:
-      "基于 Daily-AC/opencu (MIT) 的跨平台桌面与 Android 应用操控插件，支持后台不抢焦点控制、虚拟桌面与实时浮窗观战",
+      "跨平台桌面与 Android 应用操控插件，支持后台不抢焦点控制、虚拟桌面与实时浮窗观战",
     tags: ["computer-use", "opencu", "desktop", "android", "automation"],
     platforms: ["desktop", "h5", "mobile"],
     optional: true,

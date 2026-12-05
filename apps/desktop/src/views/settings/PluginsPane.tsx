@@ -13,7 +13,6 @@ import {
   FileText,
   FolderSearch,
   Globe,
-  Info,
   Monitor,
   Plus,
   RefreshCw,
@@ -24,7 +23,6 @@ import {
   Terminal,
   Trash2,
   Webhook,
-  X,
 } from "lucide-react";
 import type { AssistantPluginId, AssistantWebhookTool, PluginIconName, RpcResult } from "@herdr-pocket/protocol";
 import {
@@ -40,12 +38,7 @@ import {
 } from "../../components/PocketUI";
 import { ExtensionSourcesSection, FileIconThemeStorePanel, ThemeStorePanel } from "../../components/ThemeStorePanel";
 import { openExternalUrl } from "../../lib/bridge";
-import {
-  AI_BROWSER_HRP_SNIPPETS,
-  dismissAiBrowserCliHint,
-  isAiBrowserCliHintDismissed,
-  shouldShowAiBrowserCliHelper,
-} from "../../lib/hrpOptional";
+import { AI_BROWSER_HRP_SNIPPETS } from "../../lib/hrpOptional";
 import {
   assistantStore,
   loadAssistantSettings,
@@ -63,6 +56,7 @@ import {
   isAiBrowserPlugin,
   isComputerUsePlugin,
   pluginStore,
+  resolvePluginCardStatusBadge,
   resolvePluginUpstream,
   setInstalledPluginEnabled,
   uninstallPlugin,
@@ -170,7 +164,6 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   const [hookDesc, setHookDesc] = useState("");
   const [hookUrl, setHookUrl] = useState("");
   const [hookSecret, setHookSecret] = useState("");
-  const [cliHintDismissed, setCliHintDismissed] = useState(() => isAiBrowserCliHintDismissed());
   const [cliModalOpen, setCliModalOpen] = useState(false);
   const [copiedSnippetId, setCopiedSnippetId] = useState<string | null>(null);
 
@@ -636,12 +629,6 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
     }
   };
 
-  const handleDismissCliHint = () => {
-    dismissAiBrowserCliHint();
-    setCliHintDismissed(true);
-    setCliModalOpen(false);
-  };
-
   const handleCopySnippet = async (id: string, command: string) => {
     try {
       await navigator.clipboard.writeText(command);
@@ -735,6 +722,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                 const Icon = isComputerUse ? Monitor : PLUGIN_ICONS[item.icon] ?? Blocks;
                 const busy = busyIds.has(item.id);
                 const catLabel = isAiBrowser ? "浏览器" : CATEGORY_LABELS[item.category];
+                const statusBadge = resolvePluginCardStatusBadge(item, { cefStatus, cuStatus });
                 return (
                   <article key={item.id} role="listitem" className={`ext-plugin-card${item.installed ? " is-installed" : ""}`}>
                     <div className="ext-plugin-top">
@@ -743,42 +731,15 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                       </span>
                       <div className="ext-plugin-meta">
                         <div className="ext-plugin-title">
-                          <span className="truncate">{item.nameZh}</span>
+                          <span className="truncate" title={item.nameZh}>{item.nameZh}</span>
                           <span className="ts-ver mono faint">v{item.version}</span>
                         </div>
-                        <div className="ts-card-badges">
+                        <div className="ts-card-badges ext-plugin-badges">
                           <PocketBadge tone={item.category === "commands" ? "lav" : "sky"}>
                             {catLabel}
                           </PocketBadge>
-                          {item.installed ? (
-                            <PocketBadge tone="mint">{item.source === "local" ? "本地" : "已安装"}</PocketBadge>
-                          ) : null}
-                          {upstream ? (
-                            <PocketBadge tone="lav">
-                              Powered by {upstream.name} · {upstream.license}
-                            </PocketBadge>
-                          ) : null}
-                          {isAiBrowser && cefStatus ? (
-                            <PocketBadge tone={cefStatus.running ? "mint" : cefStatus.installed ? "sky" : "neutral"}>
-                              {cefStatus.needsUpdate
-                                ? "内核需更新"
-                                : cefStatus.running
-                                  ? "CEF 158 运行中"
-                                  : cefStatus.installed
-                                    ? "CEF 158 就绪"
-                                    : "CEF 158"}
-                            </PocketBadge>
-                          ) : null}
-                          {isComputerUse && cuStatus ? (
-                            <PocketBadge tone={!cuStatus.supported ? "warn" : cuStatus.installed ? "mint" : "neutral"}>
-                              {!cuStatus.supported
-                                ? "平台不支持"
-                                : cuStatus.installed
-                                  ? cuStatus.version
-                                    ? `OpenCU v${cuStatus.version} 就绪`
-                                    : "OpenCU 就绪"
-                                  : "运行时未安装"}
-                            </PocketBadge>
+                          {statusBadge ? (
+                            <PocketBadge tone={statusBadge.tone}>{statusBadge.label}</PocketBadge>
                           ) : null}
                         </div>
                       </div>
@@ -786,20 +747,18 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                     <div className="ext-plugin-desc" title={item.descriptionZh}>
                       {item.descriptionZh}
                     </div>
-                    {isComputerUse && upstream ? (
-                      <div className="ext-plugin-upstream">
-                        <span className="ext-plugin-upstream-copy">
-                          {upstream.copyright ?? OPENCU_UPSTREAM.copyright}
+                    {upstream ? (
+                      <button
+                        type="button"
+                        className="ext-plugin-upstream-link"
+                        title={`${upstream.name} (${upstream.license}) — 打开上游仓库`}
+                        onClick={() => void openExternalUrl(upstream.repoUrl)}
+                      >
+                        <span className="truncate">
+                          Powered by {upstream.name} · {upstream.license}
                         </span>
-                        <PocketButton
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => void openExternalUrl(upstream.repoUrl)}
-                        >
-                          <ExternalLink size={12} />
-                          {upstream.name}
-                        </PocketButton>
-                      </div>
+                        <ExternalLink size={11} />
+                      </button>
                     ) : null}
                     {isAiBrowser && cefStatus?.downloading ? (
                       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -824,162 +783,105 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                     ) : null}
                     <div className="ext-plugin-foot">
                       {item.installed ? (
-                        <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <>
                           <PocketSwitch
                             checked={item.enabled}
                             disabled={busy}
                             label={item.nameZh}
                             onCheckedChange={(v) => void handleTogglePlugin(item, v)}
                           />
-                          {isAiBrowser && cefStatus?.downloading ? (
-                            <PocketButton
-                              size="sm"
-                              variant="ghost"
-                              onClick={() => void native.cefEngineCancelInstall()}
-                            >
-                              取消下载
-                            </PocketButton>
-                          ) : isAiBrowser && cefStatus && (!cefStatus.installed || cefStatus.needsUpdate) ? (
-                            <PocketButton
-                              size="sm"
-                              variant="soft"
-                              disabled={cefBusy}
-                              onClick={() => void handleInstallCefRuntime()}
-                            >
-                              <Download size={13} />
-                              {cefBusy ? "下载中…" : cefStatus.needsUpdate ? "更新内核" : "下载内核"}
-                            </PocketButton>
-                          ) : isAiBrowser && cefStatus && !cefStatus.running ? (
-                            <PocketButton
-                              size="sm"
-                              variant="soft"
-                              disabled={cefBusy}
-                              onClick={() => void handleStartCefRuntime()}
-                            >
-                              {cefBusy ? "启动中…" : "启动内核"}
-                            </PocketButton>
-                          ) : null}
-                          {isAiBrowser && item.enabled ? (
-                            <PocketButton size="sm" variant="soft" onClick={handleOpenAiBrowser}>
-                              打开
-                            </PocketButton>
-                          ) : null}
-                          {isComputerUse ? (
-                            <>
+                          <div className="ext-plugin-foot-actions">
+                            {isAiBrowser && cefStatus?.downloading ? (
+                              <PocketButton
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => void native.cefEngineCancelInstall()}
+                              >
+                                取消下载
+                              </PocketButton>
+                            ) : isAiBrowser && cefStatus && (!cefStatus.installed || cefStatus.needsUpdate) ? (
+                              <PocketButton
+                                size="sm"
+                                variant="soft"
+                                disabled={cefBusy}
+                                onClick={() => void handleInstallCefRuntime()}
+                              >
+                                {cefBusy ? "下载中…" : cefStatus.needsUpdate ? "更新内核" : "下载内核"}
+                              </PocketButton>
+                            ) : isAiBrowser && cefStatus && !cefStatus.running ? (
+                              <PocketButton
+                                size="sm"
+                                variant="soft"
+                                disabled={cefBusy}
+                                onClick={() => void handleStartCefRuntime()}
+                              >
+                                {cefBusy ? "启动中…" : "启动内核"}
+                              </PocketButton>
+                            ) : null}
+                            {isAiBrowser && item.enabled ? (
+                              <PocketButton size="sm" variant="soft" onClick={handleOpenAiBrowser}>
+                                打开
+                              </PocketButton>
+                            ) : null}
+                            {isAiBrowser ? (
+                              <PocketButton size="sm" variant="ghost" onClick={() => setCliModalOpen(true)}>
+                                详情
+                              </PocketButton>
+                            ) : null}
+                            {isComputerUse && cuStatus && !cuStatus.installed ? (
                               <PocketButton
                                 size="sm"
                                 variant="soft"
                                 disabled={cuBusy !== null || !targetCuHostOnline}
                                 onClick={() => void handleInstallOpenCuRuntime()}
                               >
-                                <Download size={13} />
-                                {cuBusy === "install"
-                                  ? "安装中…"
-                                  : cuStatus?.installed
-                                    ? "更新 OpenCU 运行时"
-                                    : "安装 OpenCU 运行时"}
+                                {cuBusy === "install" ? "安装中…" : "安装运行时"}
                               </PocketButton>
+                            ) : null}
+                            {isComputerUse ? (
+                              <PocketButton size="sm" variant="ghost" onClick={() => setCuModalOpen(true)}>
+                                详情
+                              </PocketButton>
+                            ) : null}
+                            {item.updateAvailable ? (
                               <PocketButton
                                 size="sm"
                                 variant="soft"
-                                disabled={cuBusy !== null || !targetCuHostOnline}
-                                onClick={() => void handleDoctorOpenCu()}
+                                disabled={busy}
+                                onClick={() => void handleInstallPlugin(item)}
                               >
-                                <Stethoscope size={13} />
-                                {cuBusy === "doctor" ? "诊断中…" : "环境诊断"}
+                                <RefreshCw size={12} />
+                                {busy ? "更新中…" : `更新 v${item.updateAvailable.version}`}
                               </PocketButton>
-                              <PocketButton size="sm" variant="ghost" onClick={() => setCuModalOpen(true)}>
-                                <Info size={13} />
-                                详情
-                              </PocketButton>
-                            </>
-                          ) : null}
-                          {item.updateAvailable ? (
-                            <PocketButton
+                            ) : null}
+                            <PocketIconButton
                               size="sm"
-                              variant="soft"
+                              className="ext-plugin-uninstall-btn"
+                              tooltip="卸载"
+                              aria-label={`卸载 ${item.nameZh}`}
                               disabled={busy}
-                              onClick={() => void handleInstallPlugin(item)}
+                              onClick={() => void handleUninstallPlugin(item)}
                             >
-                              <RefreshCw size={13} />
-                              {busy ? "更新中…" : `更新 v${item.updateAvailable.version}`}
-                            </PocketButton>
-                          ) : null}
-                          <PocketButton
-                            size="sm"
-                            variant="ghost"
-                            disabled={busy}
-                            onClick={() => void handleUninstallPlugin(item)}
-                          >
-                            <Trash2 size={13} />
-                            卸载
-                          </PocketButton>
-                        </div>
+                              <Trash2 size={13} />
+                            </PocketIconButton>
+                          </div>
+                        </>
                       ) : (
-                        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <>
                           <PocketButton size="sm" disabled={busy} onClick={() => void handleInstallPlugin(item)}>
-                            <Download size={13} />
+                            <Download size={12} />
                             {busy ? "安装中…" : "安装"}
                           </PocketButton>
                           {isComputerUse ? (
-                            <PocketButton size="sm" variant="ghost" onClick={() => setCuModalOpen(true)}>
-                              <Info size={13} />
-                              详情
-                            </PocketButton>
+                            <div className="ext-plugin-foot-actions">
+                              <PocketButton size="sm" variant="ghost" onClick={() => setCuModalOpen(true)}>
+                                详情
+                              </PocketButton>
+                            </div>
                           ) : null}
-                        </div>
+                        </>
                       )}
                     </div>
-                    {isAiBrowser &&
-                    shouldShowAiBrowserCliHelper({ installed: item.installed, dismissed: cliHintDismissed }) ? (
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
-                          padding: "6px 8px",
-                          borderRadius: 8,
-                          background: "var(--surface-2)",
-                          border: "1px solid var(--divider)",
-                          fontSize: "calc(11.5px * var(--ts, 1))",
-                          color: "var(--muted)",
-                          minWidth: 0,
-                        }}
-                      >
-                        <span
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 6,
-                            minWidth: 0,
-                            overflow: "hidden",
-                          }}
-                        >
-                          <Terminal size={13} style={{ flex: "none", color: "var(--faint)" }} />
-                          <span className="truncate">
-                            可选：配合 <code className="mono">hrp</code> CLI 与动态索引 Skill 使用
-                          </span>
-                        </span>
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flex: "none" }}>
-                          <PocketButton size="sm" variant="ghost" onClick={() => setCliModalOpen(true)}>
-                            查看命令
-                          </PocketButton>
-                          <PocketButton size="sm" variant="ghost" onClick={() => openSettingsFrame("machines")}>
-                            <span>前往 CLI 与 Skill 设置</span>
-                            <ArrowRight size={12} />
-                          </PocketButton>
-                          <PocketIconButton
-                            size="sm"
-                            aria-label="不再提示"
-                            tooltip="不再提示"
-                            onClick={handleDismissCliHint}
-                          >
-                            <X size={12} />
-                          </PocketIconButton>
-                        </span>
-                      </div>
-                    ) : null}
                   </article>
                 );
               })}
@@ -1252,7 +1154,11 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                   onClick={() => void handleInstallOpenCuRuntime()}
                 >
                   <Download size={13} />
-                  {cuBusy === "install" ? "安装中…" : "安装 OpenCU 运行时"}
+                  {cuBusy === "install"
+                    ? "安装中…"
+                    : cuStatus?.installed
+                      ? "更新 OpenCU 运行时"
+                      : "安装 OpenCU 运行时"}
                 </PocketButton>
                 <PocketButton
                   size="sm"
@@ -1383,87 +1289,183 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
       <PocketModal
         open={cliModalOpen}
         onOpenChange={setCliModalOpen}
-        title="可选：hrp CLI 与极简 Skill"
-        subtitle="纯按需使用，不安装也不影响桌面端 AI 浏览器"
-        width={480}
+        title="AI 浏览器详情"
+        subtitle="内置 CEF 158 引擎与可选 hrp CLI / 动态索引 Skill"
+        width={500}
       >
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {AI_BROWSER_HRP_SNIPPETS.map((snippet) => {
-            const copied = copiedSnippetId === snippet.id;
-            return (
-              <div
-                key={snippet.id}
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 6,
-                  padding: "9px 10px",
-                  borderRadius: 10,
-                  background: "var(--surface-2)",
-                  border: "1px solid var(--divider)",
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <span style={{ fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
-                    {snippet.label}
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          {cefStatus || native.cefSupported() ? (
+            <PocketCard soft>
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <span style={{ fontSize: "calc(13px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
+                    CEF 158 浏览器内核
                   </span>
-                  <PocketButton
-                    size="sm"
-                    variant="soft"
-                    onClick={() => void handleCopySnippet(snippet.id, snippet.command)}
-                  >
-                    {copied ? <Check size={12} /> : <Copy size={12} />}
-                    {copied ? "已复制" : "复制"}
-                  </PocketButton>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <PocketBadge
+                      tone={
+                        cefStatus?.needsUpdate
+                          ? "warn"
+                          : cefStatus?.running
+                            ? "mint"
+                            : cefStatus?.installed
+                              ? "sky"
+                              : "neutral"
+                      }
+                    >
+                      {cefStatus?.needsUpdate
+                        ? "内核需更新"
+                        : cefStatus?.running
+                          ? "CEF 运行中"
+                          : cefStatus?.installed
+                            ? "CEF 就绪"
+                            : "未安装"}
+                    </PocketBadge>
+                    {cefStatus?.chromiumVersion ? (
+                      <PocketBadge tone="neutral">Chromium {cefStatus.chromiumVersion}</PocketBadge>
+                    ) : cefStatus?.engineVersion ? (
+                      <PocketBadge tone="neutral">v{cefStatus.engineVersion}</PocketBadge>
+                    ) : null}
+                  </div>
                 </div>
-                <code
-                  className="mono"
+                {cefStatus?.installDir ? (
+                  <div
+                    className="mono truncate"
+                    style={{ fontSize: "calc(11px * var(--ts, 1))", color: "var(--faint)" }}
+                    title={cefStatus.installDir}
+                  >
+                    {cefStatus.installDir}
+                  </div>
+                ) : null}
+                {cefStatus?.error ? (
+                  <div style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--blush-text)" }}>
+                    {cefStatus.error}
+                  </div>
+                ) : null}
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  {cefStatus?.downloading ? (
+                    <PocketButton size="sm" variant="ghost" onClick={() => void native.cefEngineCancelInstall()}>
+                      取消下载
+                    </PocketButton>
+                  ) : cefStatus && (!cefStatus.installed || cefStatus.needsUpdate) ? (
+                    <PocketButton
+                      size="sm"
+                      disabled={cefBusy}
+                      onClick={() => void handleInstallCefRuntime()}
+                    >
+                      <Download size={13} />
+                      {cefBusy ? "下载中…" : cefStatus.needsUpdate ? "更新内核" : "下载内核"}
+                    </PocketButton>
+                  ) : cefStatus && !cefStatus.running ? (
+                    <PocketButton
+                      size="sm"
+                      variant="soft"
+                      disabled={cefBusy}
+                      onClick={() => void handleStartCefRuntime()}
+                    >
+                      {cefBusy ? "启动中…" : "启动内核"}
+                    </PocketButton>
+                  ) : null}
+                  {cfg.plugins.aiBrowser ? (
+                    <PocketButton
+                      size="sm"
+                      variant="soft"
+                      onClick={() => {
+                        setCliModalOpen(false);
+                        handleOpenAiBrowser();
+                      }}
+                    >
+                      打开 AI 浏览器
+                    </PocketButton>
+                  ) : null}
+                </div>
+              </div>
+            </PocketCard>
+          ) : null}
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+              <span style={{ fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
+                可选：hrp CLI 与动态索引 Skill
+              </span>
+              <span style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--faint)" }}>
+                纯按需使用，不安装也不影响桌面端 AI 浏览器
+              </span>
+            </div>
+            {AI_BROWSER_HRP_SNIPPETS.map((snippet) => {
+              const copied = copiedSnippetId === snippet.id;
+              return (
+                <div
+                  key={snippet.id}
                   style={{
-                    fontSize: "calc(11.5px * var(--ts, 1))",
-                    color: "var(--ink)",
-                    background: "var(--surface)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    padding: "9px 10px",
+                    borderRadius: 10,
+                    background: "var(--surface-2)",
                     border: "1px solid var(--divider)",
-                    borderRadius: 6,
-                    padding: "6px 8px",
-                    overflowWrap: "anywhere",
                   }}
                 >
-                  {snippet.command}
-                </code>
-                <span style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--muted)" }}>
-                  {snippet.note}
-                </span>
-              </div>
-            );
-          })}
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <span style={{ fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
+                      {snippet.label}
+                    </span>
+                    <PocketButton
+                      size="sm"
+                      variant="soft"
+                      onClick={() => void handleCopySnippet(snippet.id, snippet.command)}
+                    >
+                      {copied ? <Check size={12} /> : <Copy size={12} />}
+                      {copied ? "已复制" : "复制"}
+                    </PocketButton>
+                  </div>
+                  <code
+                    className="mono"
+                    style={{
+                      fontSize: "calc(11.5px * var(--ts, 1))",
+                      color: "var(--ink)",
+                      background: "var(--surface)",
+                      border: "1px solid var(--divider)",
+                      borderRadius: 6,
+                      padding: "6px 8px",
+                      overflowWrap: "anywhere",
+                    }}
+                  >
+                    {snippet.command}
+                  </code>
+                  <span style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--muted)" }}>
+                    {snippet.note}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+
           <div
             style={{
               display: "flex",
               alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
+              justifyContent: "flex-end",
+              gap: 6,
               paddingTop: 4,
+              flexWrap: "wrap",
             }}
           >
-            <PocketButton size="sm" variant="ghost" onClick={handleDismissCliHint}>
-              不再提示
+            <PocketButton
+              size="sm"
+              variant="soft"
+              onClick={() => {
+                setCliModalOpen(false);
+                openSettingsFrame("machines");
+              }}
+            >
+              <span>前往 CLI 与 Skill 设置</span>
+              <ArrowRight size={12} />
             </PocketButton>
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-              <PocketButton
-                size="sm"
-                variant="soft"
-                onClick={() => {
-                  setCliModalOpen(false);
-                  openSettingsFrame("machines");
-                }}
-              >
-                <span>前往 CLI 与 Skill 设置</span>
-                <ArrowRight size={12} />
-              </PocketButton>
-              <PocketButton size="sm" variant="ghost" onClick={() => setCliModalOpen(false)}>
-                关闭
-              </PocketButton>
-            </div>
+            <PocketButton size="sm" variant="ghost" onClick={() => setCliModalOpen(false)}>
+              关闭
+            </PocketButton>
           </div>
         </div>
       </PocketModal>
