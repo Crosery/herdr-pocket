@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { stateDir } from "@herdr-pocket/update";
 import { WebSocket } from "ws";
 import type {
@@ -304,16 +304,30 @@ export function selectCdpBrowserBackend(input: {
   return null;
 }
 
-const DEFAULT_CLEAN_CHROME_VERSION = "134.0.6998.166";
+const DEFAULT_CLEAN_CHROME_VERSION = "144.0.7559.133";
 
-function defaultPlatformUa(platform: NodeJS.Platform): string {
+/**
+ * Bare comma-separated language tags for CDP `Emulation.setUserAgentOverride.acceptLanguage`.
+ * Chromium appends `;q=` weights itself — passing weights here produces malformed double-q headers.
+ */
+export const DEFAULT_ACCEPT_LANGUAGE = "zh-CN,zh,en-US,en";
+
+/**
+ * Minimal stealth bootstrap injected via `Page.addScriptToEvaluateOnNewDocument`:
+ * defines `webdriver` returning `undefined` on `Navigator.prototype` (never as an own property on
+ * `navigator`) and avoids injecting a fake empty `window.chrome.runtime = {}` object.
+ */
+export const STEALTH_NEW_DOCUMENT_SCRIPT =
+  "try{const proto=(typeof Navigator!=='undefined'&&Navigator.prototype)||Object.getPrototypeOf(navigator);if(proto){Object.defineProperty(proto,'webdriver',{get:()=>undefined,configurable:true});}}catch(_e){}";
+
+function defaultPlatformUa(platform: NodeJS.Platform, version = DEFAULT_CLEAN_CHROME_VERSION): string {
   if (platform === "darwin") {
-    return `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${DEFAULT_CLEAN_CHROME_VERSION} Safari/537.36`;
+    return `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version} Safari/537.36`;
   }
   if (platform === "win32") {
-    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${DEFAULT_CLEAN_CHROME_VERSION} Safari/537.36`;
+    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version} Safari/537.36`;
   }
-  return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${DEFAULT_CLEAN_CHROME_VERSION} Safari/537.36`;
+  return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version} Safari/537.36`;
 }
 
 export function buildCleanChromiumUserAgent(
@@ -335,6 +349,37 @@ export function buildCleanChromiumUserAgent(
     return defaultPlatformUa(platform);
   }
   return cleaned;
+}
+
+/**
+ * Resolves a real, Headless-free User-Agent and matching Client Hints metadata from CDP
+ * `Browser.getVersion` (`userAgent` + `product`), falling back to a modern Chrome UA only when
+ * `Browser.getVersion` is unavailable or returns no Chrome version.
+ */
+export function resolveUaFromBrowserVersion(
+  ver?: { userAgent?: unknown; product?: unknown } | null,
+  platform: NodeJS.Platform = process.platform,
+): { cleanUa: string; userAgentMetadata: ChromiumClientHintsMetadata } {
+  const rawUa = typeof ver?.userAgent === "string" ? ver.userAgent.trim() : "";
+  const rawProduct = typeof ver?.product === "string" ? ver.product.trim() : "";
+  const productVer = /(?:HeadlessChrome|Chrome)\/(\d+\.\d+\.\d+\.\d+)/i.exec(rawProduct)?.[1];
+
+  let cleanUa: string;
+  if (rawUa) {
+    cleanUa = buildCleanChromiumUserAgent(rawUa, platform);
+    if (productVer) {
+      cleanUa = cleanUa.replace(/\bChrome\/\d+(?:\.\d+){1,3}\b/, `Chrome/${productVer}`);
+    }
+  } else if (productVer) {
+    cleanUa = defaultPlatformUa(platform, productVer);
+  } else {
+    cleanUa = buildCleanChromiumUserAgent("", platform);
+  }
+
+  return {
+    cleanUa,
+    userAgentMetadata: buildChromiumClientHintsMetadata(cleanUa, platform),
+  };
 }
 
 export interface ChromiumClientHintsMetadata {
@@ -394,18 +439,19 @@ export function buildChromiumLaunchArgs(opts: {
   viewportW: number;
   viewportH: number;
   needsNoSandbox: boolean;
-  userAgent: string;
+  userAgent?: string;
   headed?: boolean;
   muteAudio?: boolean;
 }): string[] {
   const headed = Boolean(opts.headed);
-  const cleanUa = buildCleanChromiumUserAgent(opts.userAgent);
+  const rawUa = typeof opts.userAgent === "string" ? opts.userAgent.trim() : "";
+  const cleanUa = rawUa ? buildCleanChromiumUserAgent(rawUa) : "";
   const shouldMute = !headed && opts.muteAudio === true;
   return [
     ...(!headed && !opts.isHeadlessShell ? ["--headless=new", "--no-startup-window"] : []),
     "--remote-debugging-port=0",
     `--user-data-dir=${opts.runtimeDir}`,
-    `--user-agent=${cleanUa}`,
+    ...(cleanUa ? [`--user-agent=${cleanUa}`] : []),
     "--lang=zh-CN",
     "--autoplay-policy=no-user-gesture-required",
     "--no-first-run",
@@ -429,9 +475,17 @@ export function buildChromiumLaunchArgs(opts: {
 const VIEWPORT_W = 1280;
 const VIEWPORT_H = 820;
 const IDLE_SHUTDOWN_MS = 180_000;
-const MAX_NETWORK_ENTRIES = 300;
-const MAX_BODY_CHARS = 256 * 1024;
+export const MAX_NETWORK_ENTRIES = 1000;
+export const DEFAULT_MAX_BODY_CHARS = 2 * 1024 * 1024;
+export const MAX_BODY_CHARS_HARD_CAP = 16 * 1024 * 1024;
 const BINARY_DISCOVERY_TTL_MS = 15_000;
+
+export function clampMaxBodyBytes(maxBytes?: number): number {
+  if (typeof maxBytes !== "number" || !Number.isFinite(maxBytes) || maxBytes <= 0) {
+    return DEFAULT_MAX_BODY_CHARS;
+  }
+  return Math.max(1, Math.min(MAX_BODY_CHARS_HARD_CAP, Math.floor(maxBytes)));
+}
 const BLANK_TRANSITION_MAX_MS = 8_000;
 const BLANK_JPEG_BYTES_PER_PIXEL_THRESHOLD = 0.014;
 
@@ -536,15 +590,30 @@ for (let i = 1; i <= 12; i += 1) {
   SPECIAL_KEYS[`f${i}`] = { key: `F${i}`, code: `F${i}`, windowsVirtualKeyCode: 111 + i };
 }
 
+function resolveMacEditCommands(key: string, modifiers: number, platform: NodeJS.Platform): string[] | undefined {
+  if (platform !== "darwin") return undefined;
+  const low = key.toLowerCase();
+  if (modifiers === 4) {
+    if (low === "a") return ["selectAll"];
+    if (low === "c") return ["copy"];
+    if (low === "x") return ["cut"];
+    if (low === "v") return ["paste"];
+    if (low === "z") return ["undo"];
+  } else if (modifiers === 12 && low === "z") {
+    return ["redo"];
+  }
+  return undefined;
+}
+
 /**
  * Resolves a Playwright/Ego-style key or chord (e.g. `"Enter"`, `"ControlOrMeta+a"`, `"Shift+Tab"`)
- * into real CDP `Input.dispatchKeyEvent` fields (`key`, `code`, `windowsVirtualKeyCode`, `modifiers`, `text`).
+ * into real CDP `Input.dispatchKeyEvent` fields (`key`, `code`, `windowsVirtualKeyCode`, `modifiers`, `text`, `commands`).
  */
 export function parseCdpKeyChord(
   rawChord: string,
   extraModifiers: string[] = [],
   platform = process.platform,
-): { def: CdpKeyDef; modifiers: number } {
+): { def: CdpKeyDef; modifiers: number; commands?: string[] } {
   const parts = rawChord
     .split("+")
     .map((p) => p.trim())
@@ -595,6 +664,7 @@ export function parseCdpKeyChord(
     const isDigit = /^[0-9]$/.test(ch);
     const vk = isLetter || isDigit ? upper.charCodeAt(0) : ch.charCodeAt(0);
     const code = isLetter ? `Key${upper}` : isDigit ? `Digit${ch}` : "";
+    const commands = resolveMacEditCommands(ch, modMask, platform);
     return {
       def: {
         key: ch,
@@ -603,6 +673,7 @@ export function parseCdpKeyChord(
         ...(modMask === 0 || modMask === 8 ? { text: ch } : {}),
       },
       modifiers: modMask,
+      ...(commands ? { commands } : {}),
     };
   }
 
@@ -1219,11 +1290,28 @@ export class CdpSession {
     for (const cb of this.networkChangeListeners) cb();
   }
 
-  async getNetworkBody(requestId: string): Promise<BrowserNetworkBodyResult> {
+  async getNetworkBody(
+    requestId: string,
+    opts?: { maxBytes?: number; saveAs?: string },
+  ): Promise<BrowserNetworkBodyResult> {
     const meta = this.networkById.get(requestId);
     const res = await this.cdp("Network.getResponseBody", { requestId });
     const rawBody = typeof res?.body === "string" ? res.body : "";
     const base64Encoded = Boolean(res?.base64Encoded);
+    let savedPath: string | undefined;
+    if (opts?.saveAs !== undefined) {
+      const dest = typeof opts.saveAs === "string" ? opts.saveAs.trim() : "";
+      if (!dest || !isAbsolute(dest)) {
+        throw new Error("net_body saveAs 必须是绝对路径");
+      }
+      mkdirSync(dirname(dest), { recursive: true });
+      if (base64Encoded) {
+        writeFileSync(dest, Buffer.from(rawBody, "base64"));
+      } else {
+        writeFileSync(dest, rawBody, "utf8");
+      }
+      savedPath = dest;
+    }
     let body = rawBody;
     let decodedBase64 = false;
     if (base64Encoded && meta?.mimeType && /json|text|xml|javascript|html|css|form/i.test(meta.mimeType)) {
@@ -1234,8 +1322,9 @@ export class CdpSession {
         // keep base64
       }
     }
-    const truncated = body.length > MAX_BODY_CHARS;
-    if (truncated) body = body.slice(0, MAX_BODY_CHARS);
+    const limit = clampMaxBodyBytes(opts?.maxBytes);
+    const truncated = body.length > limit;
+    if (truncated) body = body.slice(0, limit);
     let json: unknown = undefined;
     if (!base64Encoded || decodedBase64) {
       const trimmed = body.trim();
@@ -1255,6 +1344,7 @@ export class CdpSession {
       base64Encoded: base64Encoded && !decodedBase64,
       body,
       ...(truncated ? { truncated: true } : {}),
+      ...(savedPath ? { savedPath } : {}),
       ...(json !== undefined ? { json } : {}),
     };
   }
@@ -1616,17 +1706,12 @@ export class CdpSession {
       ? Promise.resolve(opts.precomputedUa)
       : this.cdp("Browser.getVersion", {}, 2_000)
           .then((ver) => {
-            const rawUa = typeof ver?.userAgent === "string" ? ver.userAgent : "";
-            const cleanUa = buildCleanChromiumUserAgent(rawUa, process.platform);
-            const userAgentMetadata = buildChromiumClientHintsMetadata(cleanUa, process.platform);
-            const resolved = { cleanUa, userAgentMetadata };
+            const resolved = resolveUaFromBrowserVersion(ver, process.platform);
             opts?.onResolvedUa?.(resolved);
             return resolved;
           })
           .catch(() => {
-            const cleanUa = buildCleanChromiumUserAgent("", process.platform);
-            const userAgentMetadata = buildChromiumClientHintsMetadata(cleanUa, process.platform);
-            const resolved = { cleanUa, userAgentMetadata };
+            const resolved = resolveUaFromBrowserVersion(null, process.platform);
             opts?.onResolvedUa?.(resolved);
             return resolved;
           });
@@ -1641,18 +1726,17 @@ export class CdpSession {
       this.cdp("DOM.enable", {}).catch(() => {}),
       this.cdp("Network.enable", {
         maxTotalBufferSize: 32 * 1024 * 1024,
-        maxResourceBufferSize: 8 * 1024 * 1024,
+        maxResourceBufferSize: 16 * 1024 * 1024,
       }).catch(() => {}),
       this.cdp("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {}),
       this.cdp("Page.addScriptToEvaluateOnNewDocument", {
-        source:
-          "try{Object.defineProperty(navigator,'webdriver',{get:()=>false,configurable:true});if(!window.chrome){window.chrome={};}if(!window.chrome.runtime){window.chrome.runtime={};}}catch(_e){}",
+        source: STEALTH_NEW_DOCUMENT_SCRIPT,
       }).catch(() => {}),
       uaPromise.then((ua) =>
         this.cdp("Emulation.setUserAgentOverride", {
           userAgent: ua.cleanUa,
           userAgentMetadata: ua.userAgentMetadata,
-          acceptLanguage: "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+          acceptLanguage: DEFAULT_ACCEPT_LANGUAGE,
         }).catch(() => {}),
       ),
       ...(!this.managedExternally
@@ -1829,7 +1913,7 @@ export class CdpSession {
   }
 
   async pressKey(chord: string, extraModifiers: string[] = []): Promise<void> {
-    const { def, modifiers } = parseCdpKeyChord(chord, extraModifiers);
+    const { def, modifiers, commands } = parseCdpKeyChord(chord, extraModifiers);
     await this.cdp("Input.dispatchKeyEvent", {
       type: def.text ? "keyDown" : "rawKeyDown",
       key: def.key,
@@ -1838,6 +1922,7 @@ export class CdpSession {
       windowsVirtualKeyCode: def.windowsVirtualKeyCode,
       nativeVirtualKeyCode: def.windowsVirtualKeyCode,
       ...(def.text ? { text: def.text, unmodifiedText: def.text } : {}),
+      ...(commands?.length ? { commands } : {}),
     });
     await this.cdp("Input.dispatchKeyEvent", {
       type: "keyUp",
@@ -1851,7 +1936,7 @@ export class CdpSession {
 
   /** Sends only the down or up half of a key chord (for `keyboard.down()` / `keyboard.up()`). */
   async keyHalf(kind: "down" | "up", chord: string): Promise<void> {
-    const { def, modifiers } = parseCdpKeyChord(chord, []);
+    const { def, modifiers, commands } = parseCdpKeyChord(chord, []);
     await this.cdp("Input.dispatchKeyEvent", {
       type: kind === "up" ? "keyUp" : def.text ? "keyDown" : "rawKeyDown",
       key: def.key,
@@ -1860,6 +1945,7 @@ export class CdpSession {
       windowsVirtualKeyCode: def.windowsVirtualKeyCode,
       nativeVirtualKeyCode: def.windowsVirtualKeyCode,
       ...(kind === "down" && def.text ? { text: def.text, unmodifiedText: def.text } : {}),
+      ...(kind === "down" && commands?.length ? { commands } : {}),
     });
   }
 
@@ -1912,7 +1998,7 @@ export class CdpSession {
           format: "png",
           fromSurface: true,
           ...(opts?.fullPage ? { captureBeyondViewport: true } : {}),
-          ...(opts?.clip ? { clip: { ...opts.clip, scale: Math.max(1, opts.clip.scale ?? 1) } } : {}),
+          ...(opts?.clip ? { clip: { ...opts.clip, scale: Math.max(0.1, Math.min(4, opts.clip.scale ?? 1)) } } : {}),
         },
         20_000,
       );
@@ -2907,14 +2993,15 @@ export class CdpBrowserPool {
 
         this.pruneStaleRuntimeDirs();
         mkdirSync(this.runtimeDir, { recursive: true });
-        const userAgent = buildCleanChromiumUserAgent(null, process.platform);
+        // Do not hardcode a stale `--user-agent` at spawn time; `Browser.getVersion` supplies the
+        // true running Chromium version and `Emulation.setUserAgentOverride` strips `HeadlessChrome/`
+        // strictly before navigation.
         const args = buildChromiumLaunchArgs({
           isHeadlessShell,
           runtimeDir: this.runtimeDir,
           viewportW: VIEWPORT_W,
           viewportH: VIEWPORT_H,
           needsNoSandbox,
-          userAgent,
           headed: false,
           muteAudio: false,
         });
@@ -2983,7 +3070,14 @@ export class CdpBrowserPool {
         }
       });
 
-      await this.browserCdpRaw("Target.setDiscoverTargets", { discover: true }).catch(() => {});
+      await Promise.all([
+        this.browserCdpRaw("Target.setDiscoverTargets", { discover: true }).catch(() => {}),
+        this.browserCdpRaw("Browser.getVersion", {})
+          .then((ver) => {
+            this.cachedBrowserUa = resolveUaFromBrowserVersion(ver as { userAgent?: unknown; product?: unknown }, process.platform);
+          })
+          .catch(() => {}),
+      ]);
     })()
       .catch((err) => {
         clearBinaryDiscoveryCache();

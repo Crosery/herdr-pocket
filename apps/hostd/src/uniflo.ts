@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { lstat, open as openAsync, realpath as realpathAsync, stat as statAsync } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
@@ -1235,6 +1235,9 @@ function extractMetaFromParsedJsonlObject(
   return { model, thinkingLevel };
 }
 
+const JSONL_META_KEY_RE =
+  /"(?:model"|modelId"|requestedModel"|thinking|effort"|perTurnEffort"|reasoning_effort"|queue-operation")/g;
+
 function parseJsonlTailText(text: string): {
   model?: string;
   thinkingLevel?: string;
@@ -1242,31 +1245,61 @@ function parseJsonlTailText(text: string): {
   hasQueueOp: boolean;
 } {
   if (!text) return { hasQueueOp: false };
-  const hasQueueOp = text.includes('"queue-operation"');
-  const lines = text.split(/\r?\n/);
+  let hasQueueOp = false;
   let model: string | undefined;
   let thinkingLevel: string | undefined;
   let queuedItems: string[] | undefined;
 
+  // Single-pass key-jump scan: detects `"queue-operation"` AND locates metadata lines in one
+  // C++ regex pass over the 64 KiB tail without splitting into hundreds of strings.
+  JSONL_META_KEY_RE.lastIndex = 0;
+  let matchSpans: number[] | null = null;
+  let lastLineEnd = -1;
+  let m: RegExpExecArray | null;
+  while ((m = JSONL_META_KEY_RE.exec(text)) !== null) {
+    if (m[0] === '"queue-operation"') {
+      hasQueueOp = true;
+      break;
+    }
+    const pos = m.index;
+    if (pos < lastLineEnd) continue;
+    const lineStart = text.lastIndexOf("\n", pos) + 1;
+    let lineEnd = text.indexOf("\n", pos);
+    if (lineEnd < 0) lineEnd = text.length;
+    if (text.slice(pos, lineEnd).includes('"queue-operation"')) {
+      hasQueueOp = true;
+      break;
+    }
+    lastLineEnd = lineEnd;
+    JSONL_META_KEY_RE.lastIndex = lineEnd;
+    if (matchSpans === null) matchSpans = [];
+    matchSpans.push(lineStart, lineEnd);
+  }
+
   if (!hasQueueOp) {
-    // Fast backward pass: skip JSON.parse on lines that cannot carry model or thinking fields.
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const raw = lines[i]?.trim();
-      if (!raw || !raw.startsWith("{") || !lineMayContainMeta(raw)) continue;
-      let obj: Record<string, any>;
-      try {
-        obj = JSON.parse(raw) as Record<string, any>;
-      } catch {
-        continue;
+    if (matchSpans !== null) {
+      for (let i = matchSpans.length - 2; i >= 0; i -= 2) {
+        let s = matchSpans[i]!;
+        let e = matchSpans[i + 1]!;
+        while (s < e && text.charCodeAt(s) <= 32) s += 1;
+        while (e > s && text.charCodeAt(e - 1) <= 32) e -= 1;
+        if (s >= e || text.charCodeAt(s) !== 123 /* '{' */) continue;
+        let obj: Record<string, any>;
+        try {
+          obj = JSON.parse(text.slice(s, e)) as Record<string, any>;
+        } catch {
+          continue;
+        }
+        if (!obj || typeof obj !== "object") continue;
+        const got = extractMetaFromParsedJsonlObject(obj, model === undefined, thinkingLevel === undefined);
+        if (model === undefined && got.model !== undefined) model = got.model;
+        if (thinkingLevel === undefined && got.thinkingLevel !== undefined) thinkingLevel = got.thinkingLevel;
+        if (model !== undefined && thinkingLevel !== undefined) break;
       }
-      if (!obj || typeof obj !== "object") continue;
-      const got = extractMetaFromParsedJsonlObject(obj, model === undefined, thinkingLevel === undefined);
-      if (model === undefined && got.model !== undefined) model = got.model;
-      if (thinkingLevel === undefined && got.thinkingLevel !== undefined) thinkingLevel = got.thinkingLevel;
-      if (model !== undefined && thinkingLevel !== undefined) break;
     }
   } else {
     // Single forward pass for both queue-operation reconstruction and latest model/thinking extraction.
+    const lines = text.split(/\r?\n/);
     const queue: string[] = [];
     for (let i = 0; i < lines.length; i += 1) {
       const raw = lines[i]?.trim();
@@ -1329,13 +1362,14 @@ function parseJsonlTailText(text: string): {
 }
 
 const MAX_OVERSIZED_TAIL_LOOKBACK_STEPS = 16;
+const REUSABLE_SYNC_TAIL_BUF = Buffer.allocUnsafe(DEFAULT_TRANSCRIPT_TAIL_BYTES);
 
 function readCompleteTailTextSync(fd: number, size: number, maxBytes: number): string {
   const start = Math.max(0, size - maxBytes);
   const len = size - start;
-  const buf = Buffer.allocUnsafe(len);
+  const buf = len <= REUSABLE_SYNC_TAIL_BUF.length ? REUSABLE_SYNC_TAIL_BUF : Buffer.allocUnsafe(len);
   const bytesRead = readSync(fd, buf, 0, len, start);
-  let text = buf.subarray(0, bytesRead).toString("utf8");
+  let text = buf.toString("utf8", 0, bytesRead);
   if (start === 0) return text;
   const nl = text.indexOf("\n");
   if (nl >= 0) return text.slice(nl + 1);
@@ -1346,7 +1380,7 @@ function readCompleteTailTextSync(fd: number, size: number, maxBytes: number): s
   for (let step = 0; step < MAX_OVERSIZED_TAIL_LOOKBACK_STEPS && scanEnd > 0; step += 1) {
     const chunkStart = Math.max(0, scanEnd - maxBytes);
     const chunkLen = scanEnd - chunkStart;
-    const chunkBuf = Buffer.allocUnsafe(chunkLen);
+    const chunkBuf = chunkLen <= REUSABLE_SYNC_TAIL_BUF.length ? REUSABLE_SYNC_TAIL_BUF : Buffer.allocUnsafe(chunkLen);
     const got = readSync(fd, chunkBuf, 0, chunkLen, chunkStart);
     if (got <= 0) break;
     const lastNl = chunkBuf.lastIndexOf(0x0a, got - 1);
@@ -1354,9 +1388,9 @@ function readCompleteTailTextSync(fd: number, size: number, maxBytes: number): s
       const prevEnd = chunkStart + lastNl + 1;
       const winStart = Math.max(0, prevEnd - maxBytes);
       const winLen = prevEnd - winStart;
-      const winBuf = Buffer.allocUnsafe(winLen);
+      const winBuf = winLen <= REUSABLE_SYNC_TAIL_BUF.length ? REUSABLE_SYNC_TAIL_BUF : Buffer.allocUnsafe(winLen);
       const winRead = readSync(fd, winBuf, 0, winLen, winStart);
-      let prevText = winBuf.subarray(0, winRead).toString("utf8");
+      let prevText = winBuf.toString("utf8", 0, winRead);
       if (winStart > 0) {
         const firstNl = prevText.indexOf("\n");
         prevText = firstNl >= 0 ? prevText.slice(firstNl + 1) : "";
@@ -1422,12 +1456,11 @@ export function readJsonlModelAndThinkingTail(
 
   let text = "";
   try {
-    if (!existsSync(filePath) || !statSync(filePath).isFile()) return {};
     const fd = openSync(filePath, "r");
     try {
-      const size = fstatSync(fd).size;
-      if (size <= 0) return {};
-      text = readCompleteTailTextSync(fd, size, maxBytes);
+      const st = fstatSync(fd);
+      if (!st.isFile() || st.size <= 0) return {};
+      text = readCompleteTailTextSync(fd, st.size, maxBytes);
     } finally {
       closeSync(fd);
     }
