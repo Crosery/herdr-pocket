@@ -2650,15 +2650,39 @@ export const mockApi = {
         : [];
       const historyItems = [
         {
+          id: "uniflo:codex:demo-prev-codex-151h",
+          source: "uniflo_recent" as const,
+          reason: "recent_stopped" as const,
+          harness: "codex",
+          title: "Codex 历史会话 · 登录态刷新与缓存优化",
+          sessionKey: "codex:demo-prev-codex-151h",
+          cwd: "/Users/demo/work/demo-app",
+          model: "gpt-5.4-codex",
+          lastSeenAt: Date.now() - 151 * 3600_000,
+          canResume: true,
+        },
+        {
           id: "uniflo:claude:demo-prev-session",
           source: "uniflo_recent" as const,
           reason: "recent_stopped" as const,
           harness: "claude",
           title: "示例历史会话 · 性能压测与内存优化",
           sessionKey: "claude:demo-prev-session",
-          cwd: "~/work/herdr-pocket",
+          cwd: "/Users/demo/work/demo-app",
           model: "claude-opus-5-5",
           lastSeenAt: Date.now() - 45 * 60_000,
+          canResume: true,
+        },
+        {
+          id: "uniflo:antigravity:demo-prev-agy-78h",
+          source: "uniflo_recent" as const,
+          reason: "recent_stopped" as const,
+          harness: "antigravity",
+          title: "Antigravity 历史会话 · 移动端布局重构",
+          sessionKey: "antigravity:demo-prev-agy-78h",
+          cwd: "/Users/demo/work/demo-app",
+          model: "gemini-4-neon-xhigh",
+          lastSeenAt: Date.now() - 78 * 3600_000,
           canResume: true,
         },
       ];
@@ -2684,10 +2708,59 @@ export const mockApi = {
           existingAgent: rawId.slice(5),
         };
       }
+      if (rawId.startsWith("uniflo:")) {
+        const sKey = rawId.slice(7);
+        const h = sKey.split(":")[0] || "codex";
+        const newLocalId = `t_resumed_${Date.now().toString(36)}`;
+        const newKey = `${to}/hc:${newLocalId}`;
+        const spaceName = typeof params?.space === "string" && params.space.trim() ? params.space.trim() : "backend";
+        const targetAddr = typeof params?.targetAddress === "string" ? params.targetAddress.trim() : "";
+        const wantReplace = params?.replaceTarget === true && Boolean(targetAddr);
+        const targetIdx = wantReplace
+          ? DEMO_AGENTS.findIndex((a) => a.deviceId === to && a.localId === targetAddr && a.status !== "working")
+          : -1;
+        const resumedAgent: Agent = {
+          key: newKey,
+          deviceId: to,
+          source: "hc",
+          localId: newLocalId,
+          harness: h,
+          isShell: false,
+          name: `${h}-resumed`,
+          title: `已恢复 · ${sKey.split(":")[1] || sKey}`,
+          where: `${spaceName} / resumed`,
+          cwd: "~/work/demo-app",
+          status: "idle",
+          sessionKey: sKey,
+          updatedAt: Date.now(),
+        };
+        if (targetIdx >= 0) {
+          DEMO_AGENTS.splice(targetIdx, 1, resumedAgent);
+        } else {
+          DEMO_AGENTS.push(resumedAgent);
+        }
+        mockApi.connect();
+        return {
+          resumed: [
+            {
+              id: rawId,
+              agent: newKey,
+              terminal: newLocalId,
+              space: spaceName,
+              harness: h,
+              title: resumedAgent.title,
+              inPlace: targetIdx >= 0,
+            },
+          ],
+          skipped: 0,
+          errors: [],
+          ...(targetIdx >= 0 ? { replacedAddress: targetAddr } : {}),
+        };
+      }
       return {
         resumed: [],
         skipped: 0,
-        errors: ["演示模式仅预览恢复列表，连接真实电脑后可一键续接会话"],
+        errors: ["找不到可恢复的会话"],
       };
     }
     if (method === "restore.dismiss") {

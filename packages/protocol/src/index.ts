@@ -828,6 +828,8 @@ export interface RestoreResumeResult {
   errors: string[];
   /** Live agent key when the requested session is already active, so clients jump straight into its page. */
   existingAgent?: string;
+  /** Terminal address of the idle current instance that was cleanly replaced after resuming. */
+  replacedAddress?: string;
 }
 
 /** Per-harness conversation turn-checkpoint rewind strategy. */
@@ -1746,7 +1748,17 @@ export interface RpcMethods {
   };
   /** One-click resume a lost tracked agent (in-place shell or new kept terminal) or a stopped Uniflo session. */
   "restore.resume": {
-    params: { id?: string; address?: string; sessionKey?: string; space?: string; all?: boolean };
+    params: {
+      id?: string;
+      address?: string;
+      sessionKey?: string;
+      space?: string;
+      /** Current instance terminal address when invoked via `/resume` from an active instance. */
+      targetAddress?: string;
+      /** When true, resume in-place in `targetAddress` (if bare shell) or replace idle `targetAddress` after spawn succeeds. */
+      replaceTarget?: boolean;
+      all?: boolean;
+    };
     result: RestoreResumeResult;
   };
   /** Dismiss a tracked lost session from the recovery banner without launching it. */

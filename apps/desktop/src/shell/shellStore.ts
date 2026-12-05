@@ -525,10 +525,18 @@ export interface ShellState {
 
 export interface RecoveryModalSeed {
   hostId?: string;
+  hostName?: string;
   cwd?: string;
   harness?: string;
   initialQuery?: string;
   agentKey?: string;
+  /** Terminal address (`agent.localId`) of the active instance for in-place `/resume`. */
+  localId?: string;
+  /** Space name of the active instance so resumed sessions land in the exact same space. */
+  space?: string;
+  agentTitle?: string;
+  agentStatus?: string;
+  currentSessionKey?: string;
   source?: "slash_resume" | "topbar";
 }
 
@@ -1213,6 +1221,57 @@ export function openAgentTab(
     selectedSpace: nextSpace,
     ...activationTransition(s, tab.id, nextSpace, lookup, spacesMap, { baseActiveBySpace: activeBySpace }),
     ...panelPatch,
+  });
+}
+
+/**
+ * Replaces `oldAgentKey` with `newAgentKey` inside its existing tab/pane in place (preserving split layout
+ * and tab position) when `/resume` switches an idle instance to a restored session. Falls back to `openAgentTab`.
+ */
+export function replaceAgentTabInPlace(
+  oldAgentKey: string,
+  newAgentKey: string,
+  mode: AgentPaneMode = "chat",
+): void {
+  if (!oldAgentKey || oldAgentKey === newAgentKey) {
+    openAgentTab(newAgentKey, mode);
+    return;
+  }
+  const s = shellStore.get();
+  const existingNew = findTabWithLeaf(s.tabs, (c) => c.kind === "agent" && c.agentKey === newAgentKey);
+  if (existingNew) {
+    openAgentTab(newAgentKey, mode);
+    return;
+  }
+  const hit = findTabWithLeaf(s.tabs, (c) => c.kind === "agent" && c.agentKey === oldAgentKey);
+  if (!hit) {
+    openAgentTab(newAgentKey, mode);
+    return;
+  }
+  const tabs = s.tabs.map((t) => {
+    if (t.id !== hit.tab.id) return t;
+    const nextRoot = updateLeafContent(tabRootNode(t), hit.leaf.id, (c) =>
+      c.kind === "agent" ? { ...c, agentKey: newAgentKey, mode } : c,
+    );
+    const updated = applyRootToTab(t, nextRoot);
+    if (updated.kind === "agent" && updated.agentKey === oldAgentKey) {
+      return {
+        ...updated,
+        id: updated.id === `a:${oldAgentKey}` ? `a:${newAgentKey}` : updated.id,
+        agentKey: newAgentKey,
+        mode,
+      };
+    }
+    return updated;
+  });
+  const nextActiveId =
+    hit.tab.id === `a:${oldAgentKey}` && hit.tab.kind === "agent" && tabLeaves(hit.tab).length === 1
+      ? `a:${newAgentKey}`
+      : hit.tab.id;
+  set({
+    tabs,
+    active: nextActiveId,
+    peek: s.peek === oldAgentKey ? newAgentKey : s.peek,
   });
 }
 

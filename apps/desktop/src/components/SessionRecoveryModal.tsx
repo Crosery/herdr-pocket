@@ -1,10 +1,33 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUpRight, Folder, Laptop, Play, RefreshCw, RotateCcw, Search, Sparkles, Terminal, X } from "lucide-react";
-import { canonicalUnifloHarnessId, type RestorableSession, type RestoreListParams } from "@herdr-pocket/protocol";
+import {
+  ArrowUpRight,
+  ExternalLink,
+  Folder,
+  Laptop,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Sparkles,
+  Terminal,
+  X,
+} from "lucide-react";
+import { type RestorableSession, type RestoreListParams } from "@herdr-pocket/protocol";
 import { useLocalHostDeviceId } from "../lib/fonts";
+import {
+  canonicalHarnessKey,
+  mergeHostRestorableItems,
+  selectRecoveryRows,
+  type RecoveryRowEntry,
+} from "../lib/recoveryFilter";
 import { rpcCall } from "../lib/relay";
 import { createStore, liveStore } from "../lib/store";
-import { closeRecoveryModal, openAgentTab, shellStore } from "../shell/shellStore";
+import {
+  closeRecoveryModal,
+  openAgentTab,
+  replaceAgentTabInPlace,
+  shellStore,
+} from "../shell/shellStore";
 import {
   PocketBadge,
   PocketButton,
@@ -34,6 +57,7 @@ export const restoreCacheStore = createStore<RestoreCacheState>({
 });
 
 const restorePollInFlight = new Map<string, Promise<void>>();
+const SLASH_RESUME_MAX_AGE_HOURS = 90 * 24;
 
 /** Stable primitive selector for topbar restore badge so background polls don't re-render the tab bar. */
 export function selectTrackedLostKey(cache: RestoreCacheState): string {
@@ -157,188 +181,350 @@ function shortPathLabel(raw?: string): string {
   return `…/${parts.slice(-2).join("/")}`;
 }
 
-function normalizeCwdCompare(raw?: string): string {
-  if (!raw) return "";
-  return raw.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-}
-
 function reasonBadge(reason: RestorableSession["reason"]): { label: string; tone: "pink" | "lav" | "neutral" } {
   if (reason === "live_running") return { label: "运行中", tone: "pink" };
   if (reason === "shell_reset") return { label: "重启回退终端", tone: "pink" };
   if (reason === "crash_lost") return { label: "异常中断", tone: "pink" };
-  return { label: "Uniflo 历史", tone: "lav" };
+  return { label: "历史会话", tone: "lav" };
 }
 
-interface RecoveryRowEntry {
-  hostId: string;
-  hostName: string;
-  item: RestorableSession;
+function mergeByIdPreserveOrder(lists: ReadonlyArray<readonly RestorableSession[]>): RestorableSession[] {
+  const map = new Map<string, RestorableSession>();
+  for (const list of lists) {
+    for (const item of list) {
+      if (!map.has(item.id)) map.set(item.id, item);
+    }
+  }
+  return [...map.values()];
 }
 
 export function SessionRecoveryModal() {
   const toast = useToast();
   const open = shellStore.use((s) => s.recoveryOpen);
   const seed = shellStore.use((s) => s.recoverySeed);
-  const devices = liveStore.use((s) => s.devices);
   const localHostId = useLocalHostDeviceId();
   const cache = restoreCacheStore.use((s) => s);
+
+  // Primitive selector for online hosts so WebSocket heartbeats / telemetry on `liveStore.devices`
+  // NEVER recreate arrays or reset user filters/search while the modal is open.
+  const onlineHostsSig = liveStore.use((s) =>
+    Object.values(s.devices)
+      .filter((d) => d.kind === "host" && d.online)
+      .sort(
+        (a, b) =>
+          Number(b.id === localHostId) - Number(a.id === localHostId) ||
+          a.name.localeCompare(b.name),
+      )
+      .map((d) => `${d.id}\u0002${d.name}`)
+      .join("\u0001"),
+  );
+
+  const onlineHosts = useMemo(() => {
+    if (!onlineHostsSig) return [] as Array<{ id: string; name: string }>;
+    return onlineHostsSig.split("\u0001").map((entry) => {
+      const sep = entry.indexOf("\u0002");
+      return { id: entry.slice(0, sep), name: entry.slice(sep + 1) };
+    });
+  }, [onlineHostsSig]);
+
+  const onlineHostIdsKey = useMemo(() => onlineHosts.map((h) => h.id).join(","), [onlineHosts]);
+
+  // Snapshot live agents lazily (only re-read when modal opens or live count changes) for older remote hostd fallback.
+  const liveAgentsSnapshotKey = liveStore.use((s) => {
+    if (!open) return "";
+    return Object.values(s.agents)
+      .flat()
+      .filter((a) => !a.isShell)
+      .map((a) => `${a.key}\u0002${a.status}\u0002${a.sessionKey ?? ""}`)
+      .sort()
+      .join("\u0001");
+  });
+  const liveAgentsList = useMemo(() => {
+    if (!open) return [];
+    void liveAgentsSnapshotKey;
+    return Object.values(liveStore.get().agents).flat();
+  }, [open, liveAgentsSnapshotKey]);
+
+  const isSlashResume = seed?.source === "slash_resume";
+  const activeSeedCwd = seed?.cwd?.trim() || "";
+  const canonicalSeedHarness = canonicalHarnessKey(seed?.harness);
+  const canReplaceInPlace = Boolean(isSlashResume && seed?.localId && seed?.agentStatus !== "working");
 
   const [hostFilter, setHostFilter] = useState<string>("__all__");
   const [cwdScope, setCwdScope] = useState<"cwd" | "all">("all");
   const [harnessFilter, setHarnessFilter] = useState<string>("__all__");
+  const [userTouchedFilter, setUserTouchedFilter] = useState(false);
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
+  const [hasFetchedOnce, setHasFetchedOnce] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
-  const [scopedItemsByHost, setScopedItemsByHost] = useState<Record<string, RestorableSession[]>>({});
+  const [poolItemsByHost, setPoolItemsByHost] = useState<Record<string, RestorableSession[]>>({});
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
   const rowRefs = useRef<Map<string, HTMLElement>>(new Map());
+  const reqSeqRef = useRef(0);
+  const initializedRef = useRef<{ open: boolean; seed: typeof seed }>({ open: false, seed: null });
 
-  const onlineHosts = useMemo(
-    () =>
-      Object.values(devices)
-        .filter((d) => d.kind === "host" && d.online)
-        .sort(
-          (a, b) =>
-            Number(b.id === localHostId) - Number(a.id === localHostId) ||
-            a.name.localeCompare(b.name),
-        ),
-    [devices, localHostId],
-  );
-  const onlineHostIdsKey = useMemo(() => onlineHosts.map((h) => h.id).join(","), [onlineHosts]);
-
-  // Apply seed pre-scoping whenever the modal opens (from `/resume [query]` or topbar).
+  // Apply seed pre-scoping STRICTLY ONCE when the modal opens or `seed` explicitly changes.
+  // NEVER depend on `onlineHosts` / `devices` so heartbeats never wipe search text or flicker the UI!
   useEffect(() => {
-    if (!open) return;
-    setHostFilter(seed?.hostId && onlineHosts.some((h) => h.id === seed.hostId) ? seed.hostId : "__all__");
-    setCwdScope(seed?.cwd ? "cwd" : "all");
-    const canonicalSeedHarness = seed?.harness ? (canonicalUnifloHarnessId(seed.harness) ?? seed.harness.toLowerCase()) : "__all__";
-    setHarnessFilter(seed?.source === "slash_resume" && canonicalSeedHarness ? canonicalSeedHarness : "__all__");
+    if (!open) {
+      initializedRef.current = { open: false, seed: null };
+      setHasFetchedOnce(false);
+      return;
+    }
+    if (initializedRef.current.open && initializedRef.current.seed === seed) {
+      return;
+    }
+    initializedRef.current = { open: true, seed };
+    const seededHost = seed?.hostId?.trim() || "";
+    setHostFilter(seededHost || "__all__");
+    setCwdScope(seed?.cwd?.trim() ? "cwd" : "all");
+    const seedH = canonicalHarnessKey(seed?.harness);
+    setHarnessFilter(seed?.source === "slash_resume" && seedH ? seedH : "__all__");
+    setUserTouchedFilter(false);
     setQuery(seed?.initialQuery ?? "");
     setSelectedIndex(0);
+    setHasFetchedOnce(false);
     requestAnimationFrame(() => {
       const input = searchWrapRef.current?.querySelector("input");
       input?.focus();
-      input?.select();
+      if (seed?.initialQuery) input?.select();
     });
-  }, [open, seed, onlineHosts]);
+  }, [open, seed]);
 
-  const activeSeedCwd = seed?.cwd?.trim() || "";
-
-  const refresh = useCallback(async () => {
-    const allIds = onlineHostIdsKey ? onlineHostIdsKey.split(",") : [];
-    const ids = hostFilter !== "__all__" ? allIds.filter((id) => id === hostFilter) : allIds;
-    if (!ids.length) return;
-    setLoading(true);
-    try {
-      const qTrim = query.trim();
-      const params: RestoreListParams = {
-        includeUnifloRecent: true,
-        includeLive: true,
-        ...(qTrim ? { query: qTrim } : {}),
-        ...(cwdScope === "cwd" && activeSeedCwd ? { cwd: activeSeedCwd } : {}),
-        ...(harnessFilter !== "__all__" ? { harness: harnessFilter } : {}),
-        limit: 60,
-      };
-      const results = await Promise.all(
-        ids.map(async (hostId) => {
-          try {
-            const res = await rpcCall(hostId, "restore.list", params, 8_000);
-            return { hostId, ok: true as const, res };
-          } catch {
-            return { hostId, ok: false as const, res: null };
-          }
-        }),
-      );
-      setScopedItemsByHost((prev) => {
-        const next = { ...prev };
-        for (const r of results) {
-          if (r.ok && r.res) {
-            next[r.hostId] = Array.isArray(r.res.items) ? r.res.items : [];
-          }
-        }
-        return next;
-      });
-      // Also update global restoreCacheStore when unfiltered so topbar badge stays fresh.
-      if (!qTrim && cwdScope === "all" && harnessFilter === "__all__") {
-        restoreCacheStore.set((prev) => {
-          const byHost = { ...prev.byHost };
-          for (const r of results) {
-            if (!r.ok || !r.res) continue;
-            byHost[r.hostId] = {
-              autoResume: Boolean(r.res.autoResume),
-              unifloReady: Boolean(r.res.unifloReady),
-              trackedLostCount: typeof r.res.trackedLostCount === "number" ? r.res.trackedLostCount : 0,
-              items: Array.isArray(r.res.items) ? r.res.items : [],
-            };
-          }
-          return { byHost, updatedAt: Date.now() };
-        });
+  // Fetch host pool (both scoped deep query for this cwd+harness AND broad 90d host pool on open),
+  // merging cleanly without ever wiping existing rows during background refresh (zero flicker!).
+  const fetchHostPool = useCallback(
+    async (opts?: { searchQuery?: string; isManualRefresh?: boolean }) => {
+      const allIds = onlineHostIdsKey ? onlineHostIdsKey.split(",") : [];
+      const targetHostId =
+        isSlashResume && seed?.hostId
+          ? seed.hostId
+          : hostFilter !== "__all__"
+            ? hostFilter
+            : "";
+      const ids = targetHostId ? [targetHostId] : allIds;
+      if (!ids.length) {
+        setHasFetchedOnce(true);
+        return;
       }
-    } finally {
-      setLoading(false);
-    }
-  }, [activeSeedCwd, cwdScope, harnessFilter, hostFilter, onlineHostIdsKey, query]);
 
+      const seq = ++reqSeqRef.current;
+      setLoading(true);
+      try {
+        const qTrim = (opts?.searchQuery ?? "").trim();
+        const maxAgeHours = isSlashResume || qTrim ? SLASH_RESUME_MAX_AGE_HOURS : undefined;
+
+        const results = await Promise.all(
+          ids.map(async (hostId) => {
+            try {
+              if (qTrim) {
+                const res = await rpcCall(
+                  hostId,
+                  "restore.list",
+                  {
+                    includeUnifloRecent: true,
+                    includeLive: true,
+                    query: qTrim,
+                    maxAgeHours: SLASH_RESUME_MAX_AGE_HOURS,
+                    limit: 60,
+                  },
+                  8_000,
+                );
+                return {
+                  hostId,
+                  ok: true as const,
+                  items: Array.isArray(res?.items) ? res.items : [],
+                  broadRes: null as typeof res | null,
+                };
+              }
+
+              // On initial open / refresh: fetch scoped (cwd + harness) deep 90d history AND broad host pool
+              // in parallel so switching `本目录/全部目录` or harness pills is 0ms instant with zero flicker!
+              const calls: Array<Promise<{ items: RestorableSession[]; raw: Awaited<ReturnType<typeof rpcCall<"restore.list">>> } | null>> = [];
+              if (activeSeedCwd || canonicalSeedHarness) {
+                calls.push(
+                  rpcCall(
+                    hostId,
+                    "restore.list",
+                    {
+                      includeUnifloRecent: true,
+                      includeLive: true,
+                      ...(activeSeedCwd ? { cwd: activeSeedCwd } : {}),
+                      ...(canonicalSeedHarness ? { harness: canonicalSeedHarness } : {}),
+                      ...(maxAgeHours ? { maxAgeHours } : {}),
+                      limit: 60,
+                    },
+                    8_000,
+                  )
+                    .then((raw) => ({ items: Array.isArray(raw?.items) ? raw.items : [], raw }))
+                    .catch(() => null),
+                );
+              }
+              calls.push(
+                rpcCall(
+                  hostId,
+                  "restore.list",
+                  {
+                    includeUnifloRecent: true,
+                    includeLive: true,
+                    ...(maxAgeHours ? { maxAgeHours } : {}),
+                    limit: 80,
+                  },
+                  8_000,
+                )
+                  .then((raw) => ({ items: Array.isArray(raw?.items) ? raw.items : [], raw }))
+                  .catch(() => null),
+              );
+
+              const settled = await Promise.all(calls);
+              const valid = settled.filter((x): x is NonNullable<typeof x> => x !== null);
+              if (valid.length === 0) {
+                return { hostId, ok: false as const, items: [] as RestorableSession[], broadRes: null };
+              }
+              const merged = mergeByIdPreserveOrder(valid.map((v) => v.items));
+              const broadRes = valid[valid.length - 1]!.raw;
+              return { hostId, ok: true as const, items: merged, broadRes };
+            } catch {
+              return { hostId, ok: false as const, items: [] as RestorableSession[], broadRes: null };
+            }
+          }),
+        );
+
+        if (seq !== reqSeqRef.current) return;
+
+        setPoolItemsByHost((prev) => {
+          const next = { ...prev };
+          for (const r of results) {
+            if (!r.ok) continue;
+            next[r.hostId] = qTrim
+              ? mergeByIdPreserveOrder([r.items, prev[r.hostId] ?? []])
+              : r.items;
+          }
+          return next;
+        });
+
+        // Update global topbar badge cache on broad (non-search) refresh.
+        if (!qTrim) {
+          restoreCacheStore.set((prev) => {
+            const byHost = { ...prev.byHost };
+            let changed = false;
+            for (const r of results) {
+              if (!r.ok || !r.broadRes) continue;
+              byHost[r.hostId] = {
+                autoResume: Boolean(r.broadRes.autoResume),
+                unifloReady: Boolean(r.broadRes.unifloReady),
+                trackedLostCount: typeof r.broadRes.trackedLostCount === "number" ? r.broadRes.trackedLostCount : 0,
+                items: Array.isArray(r.broadRes.items) ? r.broadRes.items : [],
+              };
+              changed = true;
+            }
+            return changed ? { byHost, updatedAt: Date.now() } : prev;
+          });
+        }
+      } finally {
+        if (seq === reqSeqRef.current) {
+          setLoading(false);
+          setHasFetchedOnce(true);
+        }
+      }
+    },
+    [activeSeedCwd, canonicalSeedHarness, hostFilter, isSlashResume, onlineHostIdsKey, seed?.hostId],
+  );
+
+  // Trigger initial fetch on open / host switch, and debounced server search only when query is non-empty.
   useEffect(() => {
     if (!open) return;
-    const delay = query.trim() ? 180 : 0;
+    const qTrim = query.trim();
+    if (!qTrim) {
+      void fetchHostPool();
+      return;
+    }
     const timer = window.setTimeout(() => {
-      void refresh();
-    }, delay);
+      void fetchHostPool({ searchQuery: qTrim });
+    }, 240);
     return () => window.clearTimeout(timer);
-  }, [open, query, refresh]);
+  }, [open, query, fetchHostPool]);
 
-  const rows = useMemo<RecoveryRowEntry[]>(() => {
-    const q = query.trim().toLowerCase();
-    const cwdTarget = cwdScope === "cwd" ? normalizeCwdCompare(activeSeedCwd) : "";
+  const targetHosts = useMemo(() => {
+    if (isSlashResume && seed?.hostId) {
+      const matched = onlineHosts.find((h) => h.id === seed.hostId);
+      return [
+        {
+          id: seed.hostId,
+          name: matched?.name || seed.hostName || seed.hostId,
+        },
+      ];
+    }
+    if (hostFilter !== "__all__") {
+      return onlineHosts.filter((h) => h.id === hostFilter);
+    }
+    return onlineHosts;
+  }, [hostFilter, isSlashResume, onlineHosts, seed?.hostId, seed?.hostName]);
+
+  const allHostRows = useMemo<RecoveryRowEntry[]>(() => {
     const out: RecoveryRowEntry[] = [];
-    for (const host of onlineHosts) {
-      if (hostFilter !== "__all__" && host.id !== hostFilter) continue;
-      const items = scopedItemsByHost[host.id] ?? cache.byHost[host.id]?.items ?? [];
-      for (const item of items) {
-        if (harnessFilter !== "__all__") {
-          const canon = canonicalUnifloHarnessId(item.harness) ?? item.harness.toLowerCase();
-          if (canon !== harnessFilter) continue;
-        }
-        if (cwdTarget) {
-          const itemCwd = normalizeCwdCompare(item.cwd);
-          if (!itemCwd || (itemCwd !== cwdTarget && !itemCwd.startsWith(`${cwdTarget}/`))) continue;
-        }
-        if (q) {
-          const hay = `${item.title ?? ""} ${item.preview ?? ""} ${item.harness} ${item.where ?? ""} ${item.cwd ?? ""} ${item.model ?? ""} ${host.name}`.toLowerCase();
-          if (!hay.includes(q)) continue;
-        }
+    for (const host of targetHosts) {
+      const serverItems = poolItemsByHost[host.id] ?? cache.byHost[host.id]?.items ?? [];
+      const merged = mergeHostRestorableItems(host.id, serverItems, liveAgentsList);
+      for (const item of merged) {
         out.push({ hostId: host.id, hostName: host.name, item });
       }
     }
-    const rank = (src: RestorableSession["source"]) => (src === "tracked_lost" ? 0 : src === "live" ? 1 : 2);
-    return out.sort(
-      (a, b) => rank(a.item.source) - rank(b.item.source) || b.item.lastSeenAt - a.item.lastSeenAt,
-    );
-  }, [activeSeedCwd, cache.byHost, cwdScope, harnessFilter, hostFilter, onlineHosts, query, scopedItemsByHost]);
+    return out;
+  }, [cache.byHost, liveAgentsList, poolItemsByHost, targetHosts]);
 
+  const selection = useMemo(
+    () =>
+      selectRecoveryRows({
+        allRows: allHostRows,
+        query,
+        cwdScope,
+        activeSeedCwd,
+        harnessFilter,
+        currentAgentKey: seed?.agentKey,
+        currentSessionKey: seed?.currentSessionKey,
+        isSlashResume,
+        allowAutoFallback: isSlashResume && !userTouchedFilter,
+      }),
+    [
+      activeSeedCwd,
+      allHostRows,
+      cwdScope,
+      harnessFilter,
+      isSlashResume,
+      query,
+      seed?.agentKey,
+      seed?.currentSessionKey,
+      userTouchedFilter,
+    ],
+  );
+
+  const rows = selection.rows;
+  const fallbackNotice = selection.fallbackNotice;
   const trackedRows = useMemo(() => rows.filter((r) => r.item.source === "tracked_lost"), [rows]);
   const liveRows = useMemo(() => rows.filter((r) => r.item.source === "live"), [rows]);
   const unifloRows = useMemo(() => rows.filter((r) => r.item.source === "uniflo_recent"), [rows]);
-  const flatOrderedRows = useMemo(() => [...trackedRows, ...liveRows, ...unifloRows], [liveRows, trackedRows, unifloRows]);
-  const multiHost = onlineHosts.length > 1;
+  // In `/resume`, show recoverable stopped history first (matches `sortRecoveryRows`), then other live sessions.
+  const flatOrderedRows = useMemo(
+    () =>
+      isSlashResume
+        ? [...trackedRows, ...unifloRows, ...liveRows]
+        : [...trackedRows, ...liveRows, ...unifloRows],
+    [isSlashResume, liveRows, trackedRows, unifloRows],
+  );
+  const multiHost = !isSlashResume && onlineHosts.length > 1;
 
   const availableHarnesses = useMemo(() => {
     const set = new Set<string>();
-    if (seed?.harness) {
-      set.add(canonicalUnifloHarnessId(seed.harness) ?? seed.harness.toLowerCase());
-    }
-    for (const host of onlineHosts) {
-      const items = scopedItemsByHost[host.id] ?? cache.byHost[host.id]?.items ?? [];
-      for (const item of items) {
-        if (item.harness) {
-          set.add(canonicalUnifloHarnessId(item.harness) ?? item.harness.toLowerCase());
-        }
-      }
+    if (canonicalSeedHarness) set.add(canonicalSeedHarness);
+    for (const row of allHostRows) {
+      const h = canonicalHarnessKey(row.item.harness);
+      if (h) set.add(h);
     }
     return [...set].sort();
-  }, [cache.byHost, onlineHosts, scopedItemsByHost, seed?.harness]);
+  }, [allHostRows, canonicalSeedHarness]);
 
   useEffect(() => {
     setSelectedIndex((prev) => {
@@ -365,50 +551,63 @@ export function SessionRecoveryModal() {
     [localHostId, onlineHosts],
   );
 
-  const handleResumeOne = useCallback(async (row: RecoveryRowEntry) => {
-    // Live session: jump straight into its ChatUI page with zero extra spawn!
-    if (row.item.source === "live" && row.item.liveAgentKey) {
-      openAgentTab(row.item.liveAgentKey, "chat");
-      closeRecoveryModal();
-      return;
-    }
-    const key = `${row.hostId}:${row.item.id}`;
-    setBusyKey(key);
-    try {
-      const res = await rpcCall(
-        row.hostId,
-        "restore.resume",
-        {
-          id: row.item.id,
-          ...(row.item.address ? { address: row.item.address } : {}),
-          ...(row.item.sessionKey ? { sessionKey: row.item.sessionKey } : {}),
-        },
-        30_000,
-      );
-      if (res.resumed.length > 0) {
-        const first = res.resumed[0]!;
-        toast(`已恢复 ${first.harness}${first.title ? ` · ${first.title}` : ""}`);
-        if (first.agent) {
-          openAgentTab(first.agent, "chat");
-        }
-        void refresh();
+  const handleResumeOne = useCallback(
+    async (row: RecoveryRowEntry, opts?: { openInNewTab?: boolean }) => {
+      // Live session: jump straight into its ChatUI page with zero extra spawn!
+      if (row.item.source === "live" && row.item.liveAgentKey) {
+        openAgentTab(row.item.liveAgentKey, "chat");
         closeRecoveryModal();
-      } else if (res.existingAgent) {
-        toast("该会话已在运行中，已直达对应页面");
-        openAgentTab(res.existingAgent, "chat");
-        closeRecoveryModal();
-      } else if (res.skipped > 0) {
-        toast("该会话已在运行中，无需重复启动");
-        void refresh();
-      } else {
-        toast(res.errors[0] || "恢复会话失败", true);
+        return;
       }
-    } catch (err) {
-      toast((err as Error)?.message || "恢复会话失败", true);
-    } finally {
-      setBusyKey(null);
-    }
-  }, [refresh, toast]);
+      const key = `${row.hostId}:${row.item.id}`;
+      setBusyKey(key);
+      const wantReplace = !opts?.openInNewTab && canReplaceInPlace && row.hostId === seed?.hostId;
+      try {
+        const res = await rpcCall(
+          row.hostId,
+          "restore.resume",
+          {
+            id: row.item.id,
+            ...(row.item.address ? { address: row.item.address } : {}),
+            ...(row.item.sessionKey ? { sessionKey: row.item.sessionKey } : {}),
+            ...(isSlashResume && seed?.space ? { space: seed.space } : {}),
+            ...(wantReplace && seed?.localId ? { targetAddress: seed.localId, replaceTarget: true } : {}),
+          },
+          30_000,
+        );
+        if (res.resumed.length > 0) {
+          const first = res.resumed[0]!;
+          toast(
+            res.replacedAddress || first.inPlace
+              ? `已在当前实例切换到 ${first.harness}${first.title ? ` · ${first.title}` : ""}`
+              : `已恢复 ${first.harness}${first.title ? ` · ${first.title}` : ""}`,
+          );
+          if (first.agent) {
+            if (wantReplace && seed?.agentKey && (res.replacedAddress || first.inPlace)) {
+              replaceAgentTabInPlace(seed.agentKey, first.agent, "chat");
+            } else {
+              openAgentTab(first.agent, "chat");
+            }
+          }
+          closeRecoveryModal();
+        } else if (res.existingAgent) {
+          toast("该会话已在运行中，已直达对应页面");
+          openAgentTab(res.existingAgent, "chat");
+          closeRecoveryModal();
+        } else if (res.skipped > 0) {
+          toast("该会话已在运行中，无需重复启动");
+          void fetchHostPool({ isManualRefresh: true });
+        } else {
+          toast(res.errors[0] || "恢复会话失败", true);
+        }
+      } catch (err) {
+        toast((err as Error)?.message || "恢复会话失败", true);
+      } finally {
+        setBusyKey(null);
+      }
+    },
+    [canReplaceInPlace, fetchHostPool, isSlashResume, seed?.agentKey, seed?.hostId, seed?.localId, seed?.space, toast],
+  );
 
   const handleResumeAllTracked = async () => {
     const hostIds = [...new Set(trackedRows.map((r) => r.hostId))];
@@ -446,7 +645,7 @@ export function SessionRecoveryModal() {
       } else {
         toast("所有待恢复会话已在运行中");
       }
-      void refresh();
+      void fetchHostPool({ isManualRefresh: true });
     } catch (err) {
       toast((err as Error)?.message || "批量恢复失败", true);
     } finally {
@@ -468,7 +667,7 @@ export function SessionRecoveryModal() {
         },
         8_000,
       );
-      await refresh();
+      await fetchHostPool({ isManualRefresh: true });
     } catch (err) {
       toast((err as Error)?.message || "忽略记录失败", true);
     } finally {
@@ -506,7 +705,7 @@ export function SessionRecoveryModal() {
       const target = flatOrderedRows[selectedIndex];
       if (!target || busyKey !== null || !target.item.canResume) return;
       e.preventDefault();
-      void handleResumeOne(target);
+      void handleResumeOne(target, { openInNewTab: e.metaKey || e.ctrlKey });
     } else if (e.key === "Escape") {
       if (busyKey === null) {
         e.preventDefault();
@@ -524,6 +723,13 @@ export function SessionRecoveryModal() {
     const isLive = item.source === "live";
     const badge = reasonBadge(item.reason);
     const title = item.title || item.preview || item.where || shortPathLabel(item.cwd) || item.sessionKey || item.harness;
+    const primaryLabel = isLive
+      ? "直达页面"
+      : isResuming
+        ? "切换中…"
+        : canReplaceInPlace && row.hostId === seed?.hostId
+          ? "原位切换"
+          : "恢复";
 
     return (
       <article
@@ -575,14 +781,24 @@ export function SessionRecoveryModal() {
         <div className="srec-row-actions">
           <PocketButton
             size="sm"
-            variant={isLive || item.source === "tracked_lost" ? "primary" : "soft"}
+            variant={isLive || item.source === "tracked_lost" || isSelected ? "primary" : "soft"}
             disabled={busyKey !== null || !item.canResume}
             onClick={() => void handleResumeOne(row)}
           >
             {isLive ? <ArrowUpRight size={12} /> : <Play size={12} />}
-            <span>{isLive ? "直达页面" : isResuming ? "恢复中…" : "恢复"}</span>
+            <span>{primaryLabel}</span>
           </PocketButton>
-          {!isLive ? (
+          {!isLive && canReplaceInPlace && row.hostId === seed?.hostId ? (
+            <PocketIconButton
+              size="sm"
+              tooltip="在新标签恢复，保留当前实例"
+              aria-label={`在新标签恢复 ${title}`}
+              disabled={busyKey !== null || !item.canResume}
+              onClick={() => void handleResumeOne(row, { openInNewTab: true })}
+            >
+              <ExternalLink size={13} />
+            </PocketIconButton>
+          ) : !isLive ? (
             <PocketIconButton
               size="sm"
               tooltip="从恢复列表中忽略"
@@ -598,23 +814,61 @@ export function SessionRecoveryModal() {
     );
   };
 
+  const currentHostLabel = useMemo(() => {
+    if (!seed?.hostId) return "";
+    const found = onlineHosts.find((h) => h.id === seed.hostId);
+    const name = found?.name || seed.hostName || seed.hostId;
+    return seed.hostId === localHostId ? `${name} (本机)` : name;
+  }, [localHostId, onlineHosts, seed?.hostId, seed?.hostName]);
+
+  const sectionsOrder = isSlashResume
+    ? (["tracked", "uniflo", "live"] as const)
+    : (["tracked", "live", "uniflo"] as const);
+
   return (
     <PocketModal
       open={open}
       onOpenChange={(next) => {
         if (!next && busyKey === null) closeRecoveryModal();
       }}
-      title={seed?.source === "slash_resume" ? "快速续接会话（/resume）" : "快速会话恢复（Herdr × Uniflo）"}
+      title={isSlashResume ? "切换 / 恢复当前实例会话" : "快速会话恢复（Herdr × Uniflo）"}
       subtitle={
-        seed?.source === "slash_resume"
-          ? "运行中的会话直接跳转页面，已停止的历史会话一键恢复并直达对话页。"
+        isSlashResume
+          ? canReplaceInPlace
+            ? "直接针对当前实例原位切换历史会话；运行中的其他会话点按直达。"
+            : "当前实例正在运行，选中历史会话将在同空间新标签恢复，不影响当前任务。"
           : "自动记录所有运行中的 Agent 主会话并在终端启用 keep 保护；电脑崩溃重启或误关后可一键原位续接。"
       }
-      width={700}
+      width={680}
     >
       <div className="srec-root" data-testid="session-recovery-modal" onKeyDown={handleKeyDown}>
+        {isSlashResume ? (
+          <div className="srec-instance-bar" data-testid="srec-instance-context">
+            {canonicalSeedHarness ? (
+              <PocketBadge tone="pink" className="srec-harness-badge mono">
+                {canonicalSeedHarness}
+              </PocketBadge>
+            ) : null}
+            {currentHostLabel ? (
+              <span className="srec-instance-item">
+                <Laptop size={12} />
+                <span className="truncate">{currentHostLabel}</span>
+              </span>
+            ) : null}
+            {activeSeedCwd ? (
+              <span className="srec-instance-item mono" title={activeSeedCwd}>
+                <Folder size={12} />
+                <span className="truncate">{shortPathLabel(activeSeedCwd)}</span>
+              </span>
+            ) : null}
+            <span className="srec-instance-mode">
+              {canReplaceInPlace ? "空闲 · Enter 原位切换" : "运行中 · Enter 同空间新开"}
+            </span>
+          </div>
+        ) : null}
+
         <div className="srec-toolbar">
-          {onlineHosts.length > 0 ? (
+          {!isSlashResume && onlineHosts.length > 0 ? (
             <PocketSelect
               size="sm"
               className="srec-host-select"
@@ -634,12 +888,16 @@ export function SessionRecoveryModal() {
               className="srec-search-input"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索标题、目录、模型或关键词（支持检索 48 小时前历史）…"
+              placeholder={
+                isSlashResume
+                  ? "搜索历史会话标题、内容、目录或模型（支持检索 90 天内历史）…"
+                  : "搜索标题、目录、模型或关键词（支持检索历史会话）…"
+              }
               aria-label="搜索可恢复会话"
             />
           </div>
 
-          {trackedRows.length > 0 ? (
+          {!isSlashResume && trackedRows.length > 0 ? (
             <PocketButton
               size="sm"
               variant="primary"
@@ -657,8 +915,8 @@ export function SessionRecoveryModal() {
             className="srec-toolbar-icon"
             tooltip="刷新可恢复会话"
             aria-label="刷新可恢复会话"
-            disabled={loading || busyKey !== null}
-            onClick={() => void refresh()}
+            disabled={busyKey !== null}
+            onClick={() => void fetchHostPool({ searchQuery: query.trim() || undefined, isManualRefresh: true })}
           >
             <RefreshCw size={14} className={loading ? "pk-spin" : undefined} />
           </PocketIconButton>
@@ -672,7 +930,10 @@ export function SessionRecoveryModal() {
                   type="button"
                   className={`srec-scope-btn${cwdScope === "cwd" ? " active" : ""}`}
                   title={activeSeedCwd}
-                  onClick={() => setCwdScope("cwd")}
+                  onClick={() => {
+                    setUserTouchedFilter(true);
+                    setCwdScope("cwd");
+                  }}
                 >
                   <Folder size={11} />
                   <span className="truncate">本目录</span>
@@ -680,7 +941,10 @@ export function SessionRecoveryModal() {
                 <button
                   type="button"
                   className={`srec-scope-btn${cwdScope === "all" ? " active" : ""}`}
-                  onClick={() => setCwdScope("all")}
+                  onClick={() => {
+                    setUserTouchedFilter(true);
+                    setCwdScope("all");
+                  }}
                 >
                   <span>全部目录</span>
                 </button>
@@ -692,7 +956,10 @@ export function SessionRecoveryModal() {
                 <button
                   type="button"
                   className={`srec-pill${harnessFilter === "__all__" ? " active" : ""}`}
-                  onClick={() => setHarnessFilter("__all__")}
+                  onClick={() => {
+                    setUserTouchedFilter(true);
+                    setHarnessFilter("__all__");
+                  }}
                 >
                   全部程序
                 </button>
@@ -701,7 +968,10 @@ export function SessionRecoveryModal() {
                     key={h}
                     type="button"
                     className={`srec-pill mono${harnessFilter === h ? " active" : ""}`}
-                    onClick={() => setHarnessFilter(h)}
+                    onClick={() => {
+                      setUserTouchedFilter(true);
+                      setHarnessFilter(h);
+                    }}
                   >
                     {h}
                   </button>
@@ -711,58 +981,109 @@ export function SessionRecoveryModal() {
           </div>
         ) : null}
 
-        <div className="srec-list">
-          {trackedRows.length > 0 ? (
-            <section className="srec-section">
-              <div className="srec-section-head">
-                <span>异常中断待恢复</span>
-                <span className="mono">{trackedRows.length}</span>
+        <div className="srec-list-shell">
+          <div className={`srec-progress-bar${loading ? " is-active" : ""}`} aria-hidden="true" />
+          <div className="srec-list" data-testid="srec-list">
+            {fallbackNotice ? (
+              <div className="srec-fallback-note" data-testid="srec-fallback-note">
+                <span>{fallbackNotice}</span>
+                <button
+                  type="button"
+                  className="srec-fallback-reset"
+                  onClick={() => {
+                    setUserTouchedFilter(true);
+                    setCwdScope("all");
+                    setHarnessFilter("__all__");
+                  }}
+                >
+                  显示全部
+                </button>
               </div>
-              <div className="srec-cards">{trackedRows.map(renderRow)}</div>
-            </section>
-          ) : null}
+            ) : null}
 
-          {liveRows.length > 0 ? (
-            <section className="srec-section">
-              <div className="srec-section-head">
-                <span className="srec-section-title-ic">
-                  <span className="srec-live-dot" aria-hidden="true" />
-                  <span>运行中会话（点击直达页面）</span>
-                </span>
-                <span className="mono">{liveRows.length}</span>
+            {sectionsOrder.map((sec) => {
+              if (sec === "tracked" && trackedRows.length > 0) {
+                return (
+                  <section key="tracked" className="srec-section">
+                    <div className="srec-section-head">
+                      <span>异常中断待恢复</span>
+                      <span className="mono">{trackedRows.length}</span>
+                    </div>
+                    <div className="srec-cards">{trackedRows.map(renderRow)}</div>
+                  </section>
+                );
+              }
+              if (sec === "uniflo" && unifloRows.length > 0) {
+                return (
+                  <section key="uniflo" className="srec-section">
+                    <div className="srec-section-head">
+                      <span className="srec-section-title-ic">
+                        <Sparkles size={12} />
+                        <span>{query.trim() ? "历史匹配结果" : "可续接历史会话"}</span>
+                      </span>
+                      <span className="mono">{unifloRows.length}</span>
+                    </div>
+                    <div className="srec-cards">{unifloRows.map(renderRow)}</div>
+                  </section>
+                );
+              }
+              if (sec === "live" && liveRows.length > 0) {
+                return (
+                  <section key="live" className="srec-section">
+                    <div className="srec-section-head">
+                      <span className="srec-section-title-ic">
+                        <span className="srec-live-dot" aria-hidden="true" />
+                        <span>运行中会话（点击直达页面）</span>
+                      </span>
+                      <span className="mono">{liveRows.length}</span>
+                    </div>
+                    <div className="srec-cards">{liveRows.map(renderRow)}</div>
+                  </section>
+                );
+              }
+              return null;
+            })}
+
+            {flatOrderedRows.length === 0 ? (
+              <div className="srec-empty" data-testid="srec-empty">
+                {!hasFetchedOnce && loading ? (
+                  "正在加载当前主机的历史会话…"
+                ) : onlineHosts.length === 0 && !isSlashResume ? (
+                  "当前没有在线的宿主机，连接主机后可查看可恢复会话。"
+                ) : (
+                  <div className="srec-empty-body">
+                    <span>
+                      {query.trim()
+                        ? `未找到匹配「${query.trim()}」的会话，可更换关键词或放宽筛选范围。`
+                        : "当前筛选条件下没有其他可恢复会话。"}
+                    </span>
+                    {(cwdScope === "cwd" || harnessFilter !== "__all__" || query.trim()) ? (
+                      <div className="srec-empty-actions">
+                        <PocketButton
+                          size="sm"
+                          variant="soft"
+                          onClick={() => {
+                            setUserTouchedFilter(true);
+                            setCwdScope("all");
+                            setHarnessFilter("__all__");
+                            setQuery("");
+                          }}
+                        >
+                          查看本机全部会话
+                        </PocketButton>
+                      </div>
+                    ) : null}
+                  </div>
+                )}
               </div>
-              <div className="srec-cards">{liveRows.map(renderRow)}</div>
-            </section>
-          ) : null}
-
-          {unifloRows.length > 0 ? (
-            <section className="srec-section">
-              <div className="srec-section-head">
-                <span className="srec-section-title-ic">
-                  <Sparkles size={12} />
-                  <span>{query.trim() ? "Uniflo 历史匹配结果" : "Uniflo 近期已停止主会话"}</span>
-                </span>
-                <span className="mono">{unifloRows.length}</span>
-              </div>
-              <div className="srec-cards">{unifloRows.map(renderRow)}</div>
-            </section>
-          ) : null}
-
-          {!loading && flatOrderedRows.length === 0 ? (
-            <div className="srec-empty">
-              {onlineHosts.length === 0
-                ? "当前没有在线的宿主机，连接主机后可查看可恢复会话。"
-                : query.trim() || cwdScope === "cwd" || harnessFilter !== "__all__"
-                  ? "当前筛选条件下没有匹配会话，可切换到「全部目录 / 全部程序」或更换关键词。"
-                  : "所有记录中的 Agent 会话均正常运行，暂无中断待恢复项。"}
-            </div>
-          ) : null}
+            ) : null}
+          </div>
         </div>
 
         <div className="srec-footer">
           <div className="srec-footer-hints mono">
             <span>↑/↓ 选择</span>
-            <span>Enter 跳转或恢复</span>
+            <span>{canReplaceInPlace ? "Enter 原位切换 · ⌘/Ctrl+Enter 新标签" : "Enter 跳转或恢复"}</span>
             <span>Esc 关闭</span>
           </div>
           {seed?.agentKey && seed?.hostId ? (

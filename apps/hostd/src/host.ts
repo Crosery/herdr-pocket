@@ -553,6 +553,7 @@ export class Host {
       listAllTerminals: () => this.hc.listAll(),
       setKeep: (addr, enabled) => this.hc.setKeep(addr, enabled),
       sendToTerminal: (addr, cmd) => this.hc.send(addr, cmd, true),
+      closeTerminal: (addr) => this.hc.kill(addr).catch(() => undefined),
       snapshotTerminalTail: (addr, lines = 6) => this.hc.snapshotText(addr, lines),
       respawnTerminal: (o) =>
         this.newTerminal(
@@ -4353,6 +4354,8 @@ export class Host {
         address: typeof p?.address === "string" ? p.address.slice(0, 80) : undefined,
         sessionKey: typeof p?.sessionKey === "string" ? p.sessionKey.slice(0, 200) : undefined,
         space: typeof p?.space === "string" ? p.space.slice(0, 100) : undefined,
+        targetAddress: typeof p?.targetAddress === "string" ? p.targetAddress.slice(0, 80) : undefined,
+        replaceTarget: p?.replaceTarget === true,
         all: p?.all === true,
       });
       if (res.resumed.length > 0) {

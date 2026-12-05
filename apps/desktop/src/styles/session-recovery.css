@@ -58,13 +58,117 @@
   border-radius: 8px;
 }
 
+.srec-instance-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--muted);
+}
+
+.srec-instance-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 220px;
+  color: var(--ink);
+}
+
+.srec-instance-item > svg {
+  flex: none;
+  color: var(--muted);
+}
+
+.srec-instance-mode {
+  margin-left: auto;
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.srec-list-shell {
+  position: relative;
+  min-height: 280px;
+  display: flex;
+  flex-direction: column;
+}
+
+.srec-progress-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--primary);
+  opacity: 0;
+  transform-origin: left center;
+  transition: opacity 160ms ease;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.srec-progress-bar.is-active {
+  opacity: 0.72;
+}
+
 .srec-list {
+  min-height: 280px;
   max-height: min(56vh, 460px);
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  padding-right: 2px;
+  gap: 12px;
+  padding: 4px 2px 2px 0;
+}
+
+.srec-fallback-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--muted);
+}
+
+.srec-fallback-reset {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--accent-text);
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 6px;
+  flex: none;
+}
+
+.srec-fallback-reset:hover {
+  background: var(--accent-soft);
+}
+
+.srec-empty-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.srec-empty-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .srec-section {

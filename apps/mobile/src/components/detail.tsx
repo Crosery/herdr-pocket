@@ -2480,17 +2480,19 @@ export function Composer({
       const res = await call(agent.deviceId, "restore.list", {
         includeUnifloRecent: true,
         includeLive: true,
+        maxAgeHours: 90 * 24,
         ...(q.trim() ? { query: q.trim() } : {}),
         ...(scopeCwd && agent.cwd ? { cwd: agent.cwd } : {}),
         limit: 40,
       });
-      setResumeItems(Array.isArray(res?.items) ? res.items : []);
+      const list = Array.isArray(res?.items) ? res.items : [];
+      setResumeItems(list.filter((it) => it.liveAgentKey !== agent.key));
     } catch {
       setResumeItems([]);
     } finally {
       setResumeLoading(false);
     }
-  }, [agent.cwd, agent.deviceId]);
+  }, [agent.cwd, agent.deviceId, agent.key]);
 
   useEffect(() => {
     if (!resumeOpen) return;
@@ -2528,6 +2530,10 @@ export function Composer({
         id: item.id,
         ...(item.address ? { address: item.address } : {}),
         ...(item.sessionKey ? { sessionKey: item.sessionKey } : {}),
+        ...(agent.where ? { space: agent.where.split(" / ")[0]?.trim() || undefined } : {}),
+        ...(agent.source === "hc" && agent.status !== "working"
+          ? { targetAddress: agent.localId, replaceTarget: true }
+          : {}),
       });
       if (res.resumed[0]?.agent) {
         setResumeOpen(false);

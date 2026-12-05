@@ -190,6 +190,8 @@ export interface SessionRestorerDeps {
   setKeep: (address: string, enabled: boolean) => Promise<void>;
   /** Sends a command into a revived bare shell terminal. */
   sendToTerminal: (address: string, cmd: string) => Promise<void>;
+  /** Optional cleanup hook to close an idle replaced terminal after in-instance resume spawns cleanly. */
+  closeTerminal?: (address: string) => Promise<void>;
   /** Reads visible tail lines of a live terminal to verify no user input is pending at prompt. */
   snapshotTerminalTail: (address: string, lines?: number) => Promise<string>;
   /** Spawns a new kept terminal for a crash-killed `keep: false` entry or stopped Uniflo session. */
@@ -596,15 +598,27 @@ function matchesCwdFilter(itemCwd: string | undefined, filterNorm: string): bool
   return norm === filterNorm || norm.startsWith(`${filterNorm}/`);
 }
 
-function buildUnifloSearchQuery(query?: string, harnessCanonical?: string): string | undefined {
-  const parts: string[] = [];
+export function buildUnifloSearchQuery(query?: string, harnessCanonical?: string, cwdNorm?: string): string {
+  const parts: string[] = ["is:root"];
   if (harnessCanonical) parts.push(`h:${harnessCanonical}`);
+  if (cwdNorm) {
+    // Pass `cwd:<path>` natively to Uniflo when path contains no whitespace/quotes so deep repo history surfaces
+    // even past the top global sessions; fall back to safe basename when path contains spaces. Exact matching
+    // is always re-verified locally by `matchesCwdFilter`.
+    const cleanCwd = cwdNorm.trim();
+    if (cleanCwd && !/[\s"'`<>]/.test(cleanCwd)) {
+      parts.push(`cwd:${cleanCwd}`);
+    } else if (cleanCwd) {
+      const seg = cleanCwd.split("/").filter(Boolean).pop() ?? "";
+      if (seg && !/[\s"'`<>]/.test(seg)) parts.push(`cwd:${seg}`);
+    }
+  }
   if (query) {
     // Prevent viewer queries from smuggling `parent:` subagent queries.
     const safe = query.replace(/(^|\s)parent:\S*/gi, " ").replace(/\s+/g, " ").trim().slice(0, 200);
     if (safe) parts.push(safe);
   }
-  return parts.length ? parts.join(" ") : undefined;
+  return parts.join(" ");
 }
 
 /** Returns true iff `deadT` is a finished terminal killed by a host/daemon restart rather than user exit. */
@@ -1384,8 +1398,8 @@ export class AgentSessionRestorer {
     const maxAgeMs =
       typeof opts?.maxAgeHours === "number" && Number.isFinite(opts.maxAgeHours) && opts.maxAgeHours > 0
         ? opts.maxAgeHours * 60 * 60 * 1000
-        : queryStr
-          ? 30 * 24 * 60 * 60 * 1000
+        : queryStr || cwdNorm || harnessFilter
+          ? 90 * 24 * 60 * 60 * 1000
           : UNIFLO_RECENT_WINDOW_MS;
 
     const matchesHarness = (h: string): boolean => {
@@ -1580,7 +1594,7 @@ export class AgentSessionRestorer {
 
     if (includeUniflo && unifloReady && items.length < maxItems) {
       const fetchLimit = Math.min(Math.max(maxItems * 3, 60), 180);
-      const unifloQ = buildUnifloSearchQuery(queryStr || undefined, harnessFilter || undefined);
+      const unifloQ = buildUnifloSearchQuery(queryStr || undefined, harnessFilter || undefined, cwdNorm || undefined);
       const recent = this.deps.queryUnifloSessions
         ? await this.deps.queryUnifloSessions(unifloQ, fetchLimit).catch(() => [] as SessionInfo[])
         : await this.deps.listRecentUnifloSessions!(fetchLimit).catch(() => [] as SessionInfo[]);
@@ -1631,6 +1645,8 @@ export class AgentSessionRestorer {
     address?: string;
     sessionKey?: string;
     space?: string;
+    targetAddress?: string;
+    replaceTarget?: boolean;
     all?: boolean;
   }): Promise<RestoreResumeResult> {
     await this.deps.refreshLiveTerminals().catch(() => {});
@@ -1659,6 +1675,9 @@ export class AgentSessionRestorer {
     let skipped = 0;
     const errors: string[] = [];
     let existingAgent: string | undefined;
+    let replacedAddress: string | undefined;
+    const targetAddr = typeof opts.targetAddress === "string" && opts.targetAddress.trim() ? opts.targetAddress.trim() : undefined;
+    const wantReplaceTarget = opts.replaceTarget === true && Boolean(targetAddr) && !opts.all;
 
     const targets: Array<{
       id: string;
@@ -1712,7 +1731,14 @@ export class AgentSessionRestorer {
           const recent = this.deps.listRecentUnifloSessions
             ? await this.deps.listRecentUnifloSessions(50).catch(() => [] as SessionInfo[])
             : [];
-          const hit = recent.find((s) => this.canonicalSessionKey(s.key) === canonicalSKey || s.key === canonicalSKey);
+          let hit = recent.find((s) => this.canonicalSessionKey(s.key) === canonicalSKey || s.key === canonicalSKey);
+          if (!hit && this.deps.queryUnifloSessions) {
+            const sid = sessionIdFromKey(canonicalSKey);
+            const hPrefix = canonicalSKey.split(":")[0] ?? "";
+            const qHit = buildUnifloSearchQuery(sid || canonicalSKey, canonicalUnifloHarnessId(hPrefix) ?? undefined);
+            const found = await this.deps.queryUnifloSessions(qHit, 10).catch(() => [] as SessionInfo[]);
+            hit = found.find((s) => this.canonicalSessionKey(s.key) === canonicalSKey || s.key === canonicalSKey);
+          }
           targets.push({
             id: `uniflo:${canonicalSKey}`,
             unifloKey: canonicalSKey,
@@ -1812,28 +1838,43 @@ export class AgentSessionRestorer {
           continue;
         }
 
-        // Prefer in-place shell resume when the tracked terminal is alive and idle at a bare shell.
-        if (entry && freshT && (!freshT.state || freshT.state === "live") && isActualBareShell(freshT, freshAgent)) {
-          const tail = await this.deps.snapshotTerminalTail(entry.address, 6).catch(() => "");
+        // Prefer in-place shell resume when the tracked terminal OR explicit `targetAddress` is alive and idle at a bare shell.
+        const targetT = targetAddr ? freshTerms.get(targetAddr) : undefined;
+        const targetAgent = targetAddr ? freshAgents.find((a) => a.source === "hc" && a.localId === targetAddr) : undefined;
+        const inPlaceAddr =
+          entry && freshT && (!freshT.state || freshT.state === "live") && isActualBareShell(freshT, freshAgent)
+            ? entry.address
+            : wantReplaceTarget && targetAddr && targetT && (!targetT.state || targetT.state === "live") && isActualBareShell(targetT, targetAgent)
+              ? targetAddr
+              : undefined;
+
+        if (inPlaceAddr) {
+          const tail = await this.deps.snapshotTerminalTail(inPlaceAddr, 6).catch(() => "");
           if (!hasPendingShellInput(tail)) {
             const cmd = formatResumeShellCommand(resolved.argv, resolved.cwd);
-            entry.lastResumeKey = `${curBootKey}:${freshT.pid ?? "manual"}`;
-            delete entry.observedBareShellPid;
-            delete entry.exitedToShellAt;
-            delete entry.exitedShellPid;
-            entry.lastSeenAt = this.now();
-            this.dirty = true;
-            this.flushSave();
-            await this.deps.sendToTerminal(entry.address, cmd);
+            if (entry && inPlaceAddr === entry.address) {
+              const liveTermForEntry = freshTerms.get(entry.address);
+              entry.lastResumeKey = `${curBootKey}:${liveTermForEntry?.pid ?? "manual"}`;
+              delete entry.observedBareShellPid;
+              delete entry.exitedToShellAt;
+              delete entry.exitedShellPid;
+              entry.lastSeenAt = this.now();
+              this.dirty = true;
+              this.flushSave();
+            }
+            await this.deps.sendToTerminal(inPlaceAddr, cmd);
             launched = true;
-            if (rootKey) activeSessionKeys.add(rootKey);
+            if (rootKey) {
+              activeSessionKeys.add(rootKey);
+              this.dismissedRecentKeys.delete(rootKey);
+            }
             resumed.push({
               id: target.id,
-              agent: devId ? agentKey(devId, "hc", entry.address) : entry.address,
-              terminal: entry.address,
-              space: entry.spaceId ?? "",
-              harness: entry.harness,
-              ...(entry.title ? { title: entry.title } : {}),
+              agent: devId ? agentKey(devId, "hc", inPlaceAddr) : inPlaceAddr,
+              terminal: inPlaceAddr,
+              space: entry?.spaceId ?? opts.space?.trim() ?? "",
+              harness: entry?.harness ?? target.harness ?? "agent",
+              ...(entry?.title ?? target.title ? { title: entry?.title ?? target.title } : {}),
               inPlace: true,
             });
             if (staggerMs > 0) await new Promise((r) => setTimeout(r, staggerMs));
@@ -1841,14 +1882,16 @@ export class AgentSessionRestorer {
           }
         }
 
-        // Otherwise spawn a fresh `--keep` terminal in the requested or original space.
-        const { spaceName, tabName } = parseWhereParts(entry?.where);
+        // Otherwise spawn a fresh `--keep` terminal in the requested, current-instance, or original space.
+        const fallbackWhere = entry?.where ?? targetAgent?.where;
+        const { spaceName, tabName } = parseWhereParts(fallbackWhere);
+        const targetFolder = resolved.cwd ?? targetAgent?.cwd ?? (targetT?.cwd || undefined);
         const spawned = await this.deps.respawnTerminal({
           argv: resolved.argv,
-          folder: resolved.cwd,
+          folder: targetFolder,
           space: opts.space?.trim() || entry?.spaceId,
           spaceName: opts.space?.trim() ? undefined : spaceName,
-          tabName,
+          tabName: entry ? tabName : undefined,
         });
         launched = true;
         if (entry) {
@@ -1873,6 +1916,27 @@ export class AgentSessionRestorer {
           activeSessionKeys.add(rootKey);
           this.dismissedRecentKeys.delete(rootKey);
         }
+
+        // Safely replace an idle current instance strictly AFTER the new resumed terminal spawned cleanly.
+        // Never close a busy (`working`) instance so active work is never lost.
+        if (
+          wantReplaceTarget &&
+          targetAddr &&
+          targetAddr !== spawned.terminal &&
+          targetT &&
+          (!targetT.state || targetT.state === "live") &&
+          targetAgent?.status !== "working" &&
+          this.deps.closeTerminal
+        ) {
+          if (this.state.entries[targetAddr]) {
+            delete this.state.entries[targetAddr];
+            this.dirty = true;
+            this.flushSave();
+          }
+          await this.deps.closeTerminal(targetAddr).catch(() => undefined);
+          replacedAddress = targetAddr;
+        }
+
         resumed.push({
           id: target.id,
           agent: devId ? agentKey(devId, "hc", spawned.terminal) : spawned.terminal,
@@ -1880,7 +1944,7 @@ export class AgentSessionRestorer {
           space: spawned.space,
           harness: entry?.harness ?? target.harness ?? "agent",
           ...(entry?.title ?? target.title ? { title: entry?.title ?? target.title } : {}),
-          inPlace: false,
+          inPlace: Boolean(replacedAddress),
         });
         if (staggerMs > 0) await new Promise((r) => setTimeout(r, staggerMs));
       } catch (err) {
@@ -1890,7 +1954,13 @@ export class AgentSessionRestorer {
       }
     }
 
-    return { resumed, skipped, errors, ...(existingAgent ? { existingAgent } : {}) };
+    return {
+      resumed,
+      skipped,
+      errors,
+      ...(existingAgent ? { existingAgent } : {}),
+      ...(replacedAddress ? { replacedAddress } : {}),
+    };
   }
 
   /** Dismisses one or all tracked lost entries (or hides a recent Uniflo item for this hostd session). */

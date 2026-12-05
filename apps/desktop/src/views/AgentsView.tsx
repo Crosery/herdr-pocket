@@ -2754,12 +2754,19 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       const quickResume = parseQuickResumeCommand(normalized);
       if (quickResume) {
         clearComposerInputOnly(isOverride);
+        const hostName = liveStore.get().devices[agent.deviceId]?.name;
         openRecoveryModal({
           hostId: agent.deviceId,
+          hostName,
           cwd: agent.cwd,
           harness: agent.harness,
           initialQuery: quickResume.query,
           agentKey: agent.key,
+          localId: agent.source === "hc" ? agent.localId : undefined,
+          space: agentSpace(agent) || undefined,
+          agentTitle: agentTitle(agent),
+          agentStatus: agent.status,
+          currentSessionKey: agent.sessionKey,
           source: "slash_resume",
         });
         return { handled: true, text: normalized };
@@ -3356,11 +3363,18 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       if (allowAutoSend && !hasStaged && /^\/resume$/i.test(cmd.name)) {
         setText("");
         composer.clearValue();
+        const hostName = liveStore.get().devices[agent.deviceId]?.name;
         openRecoveryModal({
           hostId: agent.deviceId,
+          hostName,
           cwd: agent.cwd,
           harness: agent.harness,
           agentKey: agent.key,
+          localId: agent.source === "hc" ? agent.localId : undefined,
+          space: agentSpace(agent) || undefined,
+          agentTitle: agentTitle(agent),
+          agentStatus: agent.status,
+          currentSessionKey: agent.sessionKey,
           source: "slash_resume",
         });
         return;
