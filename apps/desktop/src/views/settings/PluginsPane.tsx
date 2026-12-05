@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   ArrowRight,
   Bell,
@@ -9,22 +9,37 @@ import {
   Copy,
   Database,
   Download,
+  ExternalLink,
   FileText,
   FolderSearch,
   Globe,
+  Info,
+  Monitor,
   Plus,
   RefreshCw,
   Search,
   ShieldAlert,
   Sparkles,
+  Stethoscope,
   Terminal,
   Trash2,
   Webhook,
   X,
 } from "lucide-react";
-import type { AssistantPluginId, AssistantWebhookTool, PluginIconName } from "@herdr-pocket/protocol";
-import { PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketInput, PocketModal, PocketSwitch, useToast } from "../../components/PocketUI";
+import type { AssistantPluginId, AssistantWebhookTool, PluginIconName, RpcResult } from "@herdr-pocket/protocol";
+import {
+  PocketBadge,
+  PocketButton,
+  PocketCard,
+  PocketIconButton,
+  PocketInput,
+  PocketModal,
+  PocketSelect,
+  PocketSwitch,
+  useToast,
+} from "../../components/PocketUI";
 import { ExtensionSourcesSection, FileIconThemeStorePanel, ThemeStorePanel } from "../../components/ThemeStorePanel";
+import { openExternalUrl } from "../../lib/bridge";
 import {
   AI_BROWSER_HRP_SNIPPETS,
   dismissAiBrowserCliHint,
@@ -38,10 +53,17 @@ import {
   updateAssistantSettings,
 } from "../../lib/assistant";
 import {
+  BUILT_IN_XIAOYANG_IDS,
+  COMPUTER_USE_CLI_SNIPPETS,
+  OPENCU_UPSTREAM,
+  buildComputerUseFallbackItem,
   buildPluginMarketplace,
   getInstalledWebhookPresets,
   installPluginFromStore,
+  isAiBrowserPlugin,
+  isComputerUsePlugin,
   pluginStore,
+  resolvePluginUpstream,
   setInstalledPluginEnabled,
   uninstallPlugin,
   type PluginMarketplaceItem,
@@ -49,6 +71,7 @@ import {
 import { localHostIdStore } from "../../lib/fonts";
 import { clientConfigStore, setConfig, useClientConfig } from "../../lib/config";
 import { native, type CefRuntimeInstallStatus } from "../../lib/native";
+import { rpcCall } from "../../lib/relay";
 import { liveStore, settingsStore } from "../../lib/store";
 import { refreshAllThemeSources, themeStore } from "../../lib/themes";
 import { closeSettingsFrame, openAiBrowserTab, openSettingsFrame } from "../../shell/shellStore";
@@ -68,6 +91,7 @@ const TAG_STYLE: CSSProperties = {
 
 const PLUGIN_ICONS: Record<PluginIconName, typeof Globe> = {
   globe: Globe,
+  monitor: Monitor,
   terminal: Terminal,
   database: Database,
   "folder-search": FolderSearch,
@@ -82,7 +106,7 @@ const PLUGIN_ICONS: Record<PluginIconName, typeof Globe> = {
 };
 
 const CATEGORY_LABELS: Record<PluginMarketplaceItem["category"], string> = {
-  capability: "浏览器",
+  capability: "能力",
   webhook: "通知",
   commands: "指令",
   workflow: "工作流",
@@ -124,13 +148,23 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   const assistantSettings = assistantStore.use((s) => s.settings);
   const ts = themeStore.use((s) => s);
   const ps = pluginStore.use((s) => s);
+  const devices = liveStore.use((s) => s.devices);
+  const localHostId = localHostIdStore.use((s) => s);
 
   const [tab, setTab] = useState<MarketplaceTab>(initialTab);
   const [query, setQuery] = useState("");
   const [savingKey, setSavingKey] = useState<string | null>(null);
-  const [busyPlugin, setBusyPlugin] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
+  const busyIdsRef = useRef<Set<string>>(new Set());
   const [cefStatus, setCefStatus] = useState<CefRuntimeInstallStatus | null>(null);
   const [cefBusy, setCefBusy] = useState(false);
+  const [selectedCuHostId, setSelectedCuHostId] = useState<string>("");
+  const [cuStatus, setCuStatus] = useState<RpcResult<"cu.status"> | null>(null);
+  const [cuStatusError, setCuStatusError] = useState<string | null>(null);
+  const [cuDoctor, setCuDoctor] = useState<RpcResult<"cu.doctor"> | null>(null);
+  const [cuBusy, setCuBusy] = useState<"status" | "install" | "doctor" | null>(null);
+  const [cuModalOpen, setCuModalOpen] = useState(false);
+  const cuStatusSeqRef = useRef(0);
   const [addingHook, setAddingHook] = useState(false);
   const [hookName, setHookName] = useState("");
   const [hookDesc, setHookDesc] = useState("");
@@ -139,6 +173,57 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   const [cliHintDismissed, setCliHintDismissed] = useState(() => isAiBrowserCliHintDismissed());
   const [cliModalOpen, setCliModalOpen] = useState(false);
   const [copiedSnippetId, setCopiedSnippetId] = useState<string | null>(null);
+
+  const markPluginBusy = useCallback((id: string, on: boolean) => {
+    if (on) busyIdsRef.current.add(id);
+    else busyIdsRef.current.delete(id);
+    setBusyIds(new Set(busyIdsRef.current));
+  }, []);
+
+  const hostDevices = useMemo(() => {
+    const list = Object.values(devices).filter((d) => d.kind === "host");
+    list.sort((a, b) => {
+      const aLocal = a.id === localHostId ? 1 : 0;
+      const bLocal = b.id === localHostId ? 1 : 0;
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      if (aLocal !== bLocal) return bLocal - aLocal;
+      return (a.name || a.id).localeCompare(b.name || b.id);
+    });
+    return list;
+  }, [devices, localHostId]);
+
+  const targetCuHost = useMemo(() => {
+    if (selectedCuHostId && devices[selectedCuHostId]?.kind === "host") return devices[selectedCuHostId];
+    return hostDevices[0] ?? null;
+  }, [devices, hostDevices, selectedCuHostId]);
+  const targetCuHostId = targetCuHost?.id ?? "";
+  const targetCuHostOnline = Boolean(targetCuHost?.online);
+
+  const refreshCuStatus = useCallback(
+    async (hostId = targetCuHostId, silent = true) => {
+      const seq = ++cuStatusSeqRef.current;
+      if (!hostId || !liveStore.get().devices[hostId]?.online) {
+        setCuStatus(null);
+        setCuStatusError(null);
+        return;
+      }
+      if (!silent) setCuBusy("status");
+      try {
+        const res = await rpcCall(hostId, "cu.status", { includeDevices: true }, 12_000);
+        if (cuStatusSeqRef.current !== seq) return;
+        setCuStatus(res);
+        setCuStatusError(null);
+      } catch (e) {
+        if (cuStatusSeqRef.current !== seq) return;
+        setCuStatus(null);
+        setCuStatusError(e instanceof Error ? e.message : "无法获取 OpenCU 状态");
+        if (!silent) toast((e as Error).message || "刷新 OpenCU 状态失败", true);
+      } finally {
+        if (!silent && cuStatusSeqRef.current === seq) setCuBusy(null);
+      }
+    },
+    [targetCuHostId, toast],
+  );
 
   useEffect(() => {
     setTab(initialTab);
@@ -152,6 +237,15 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
     const anyLoaded = Object.values(themeStore.get().catalogs).some((c) => c.status !== "idle");
     if (!anyLoaded) void refreshAllThemeSources();
   }, []);
+
+  useEffect(() => {
+    if (!targetCuHostId || !targetCuHostOnline) {
+      setCuStatus(null);
+      setCuStatusError(null);
+      return;
+    }
+    void refreshCuStatus(targetCuHostId, true);
+  }, [refreshCuStatus, targetCuHostId, targetCuHostOnline]);
 
   useEffect(() => {
     if (!native.cefSupported()) return;
@@ -190,20 +284,36 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   const queryWords = useMemo(() => query.trim().toLowerCase().split(/\s+/).filter(Boolean), [query]);
   const matchesQuery = (hay: string) => queryWords.length === 0 || queryWords.every((w) => hay.toLowerCase().includes(w));
 
-  // Installable store/local plugin packs (includes AI Browser; excludes the 5 built-in assistant capability manifests).
+  // Installable store/local plugin packs (includes AI Browser, Computer Use, and custom imported capability packs; excludes only the 5 built-in xiaoyang-* manifests).
   const allStorePlugins = useMemo(() => buildPluginMarketplace(query, ps, ts), [query, ps, ts]);
   const downloadablePlugins = useMemo(() => {
     const list: PluginMarketplaceItem[] = [];
     let hasAiBrowser = false;
+    let hasComputerUse = false;
     for (const p of allStorePlugins) {
-      if (p.category === "capability" && p.id !== "ai-browser") continue;
-      const isAiBrowser = p.id === "ai-browser";
+      if (BUILT_IN_XIAOYANG_IDS.has(p.id)) continue;
+      const isAiBrowser = isAiBrowserPlugin(p);
+      const isComputerUse = isComputerUsePlugin(p);
       if (isAiBrowser) hasAiBrowser = true;
-      // Preserve legacy installs where config.plugins.aiBrowser was already enabled before store tracking.
-      const installed = isAiBrowser ? p.installed || cfg.plugins.aiBrowser : p.installed;
-      const enabled = isAiBrowser ? cfg.plugins.aiBrowser && (p.installed ? p.enabled : true) : p.enabled;
+      if (isComputerUse) hasComputerUse = true;
+      // Preserve legacy/config installs where config.plugins.aiBrowser or config.plugins.computerUse was already enabled.
+      const installed = isAiBrowser
+        ? p.installed || cfg.plugins.aiBrowser
+        : isComputerUse
+          ? p.installed || cfg.plugins.computerUse
+          : p.installed;
+      const enabled = isAiBrowser
+        ? cfg.plugins.aiBrowser && (p.installed ? p.enabled : true)
+        : isComputerUse
+          ? cfg.plugins.computerUse && (p.installed ? p.enabled : true)
+          : p.enabled;
       if (tab === "installed" && !installed) continue;
-      list.push({ ...p, installed, enabled });
+      list.push({
+        ...p,
+        ...(isComputerUse ? { icon: "monitor" as const, upstream: resolvePluginUpstream(p) } : {}),
+        installed,
+        enabled,
+      });
     }
     // First-party plugin: listed even when the store catalog is unreachable, so it can always be (re)installed.
     if (
@@ -221,13 +331,25 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
         descriptionZh: "跨平台浏览器，支持操作流与接口抓包",
         tags: ["browser", "cdp"],
         platforms: ["desktop", "h5", "mobile"],
+        capability: { pocketPluginId: "ai-browser", assistantPluginId: "browser", cli: "hrp plugin browser" },
         installed: cfg.plugins.aiBrowser,
         enabled: cfg.plugins.aiBrowser,
         source: "store",
       });
     }
+    // Optional OpenCU Computer Use plugin: listed even when offline, with explicit Daily-AC/opencu MIT attribution.
+    if (
+      !hasComputerUse &&
+      (cfg.plugins.computerUse || tab !== "installed") &&
+      matchesQuery("computer-use 跨端桌面操控 OpenCU Daily-AC opencu MIT desktop android automation hrp cu")
+    ) {
+      const cuItem = buildComputerUseFallbackItem(cfg.plugins.computerUse);
+      const aiIdx = list.findIndex((x) => isAiBrowserPlugin(x));
+      if (aiIdx >= 0) list.splice(aiIdx + 1, 0, cuItem);
+      else list.unshift(cuItem);
+    }
     return list;
-  }, [allStorePlugins, cfg.plugins.aiBrowser, queryWords, tab]);
+  }, [allStorePlugins, cfg.plugins.aiBrowser, cfg.plugins.computerUse, queryWords, tab]);
 
   const webhookPresets = useMemo(() => getInstalledWebhookPresets(ps), [ps]);
 
@@ -244,11 +366,20 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
     }
   };
 
+  const syncComputerUseState = async (enabled: boolean) => {
+    await setConfig("plugins.computerUse", enabled);
+    if (targetCuHostId && targetCuHostOnline) {
+      void refreshCuStatus(targetCuHostId, true);
+    }
+  };
+
   const handleInstallPlugin = async (item: PluginMarketplaceItem) => {
+    if (busyIdsRef.current.has(item.id)) return;
     const target = item.updateAvailable ?? item.store;
-    const isAiBrowser = item.id === "ai-browser";
-    if (!target && !isAiBrowser) return;
-    setBusyPlugin(item.id);
+    const isAiBrowser = isAiBrowserPlugin(item);
+    const isComputerUse = isComputerUsePlugin(item);
+    if (!target && !isAiBrowser && !isComputerUse) return;
+    markPluginBusy(item.id, true);
     try {
       const pack = target ? await installPluginFromStore(target.sourceId, target.entry) : null;
       const name = pack?.nameZh ?? item.nameZh;
@@ -272,36 +403,44 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
           }
         }
       }
+      if (isComputerUse) {
+        await syncComputerUseState(true);
+      }
       toast(`${item.installed ? "已更新" : "已安装"}「${name}」`);
     } catch (e) {
       toast((e as Error).message, true);
     } finally {
-      setBusyPlugin(null);
+      markPluginBusy(item.id, false);
     }
   };
 
   const handleTogglePlugin = async (item: PluginMarketplaceItem, next: boolean) => {
-    setBusyPlugin(item.id);
+    if (busyIdsRef.current.has(item.id)) return;
+    markPluginBusy(item.id, true);
     try {
       if (ps.installed.some((p) => p.pack.id === item.id)) {
         setInstalledPluginEnabled(item.id, next);
       }
-      if (item.id === "ai-browser") {
+      if (isAiBrowserPlugin(item)) {
         await syncAiBrowserState(next);
+      }
+      if (isComputerUsePlugin(item)) {
+        await syncComputerUseState(next);
       }
       toast(next ? `已启用「${item.nameZh}」` : `已停用「${item.nameZh}」`);
     } catch (e) {
       toast((e as Error).message, true);
     } finally {
-      setBusyPlugin(null);
+      markPluginBusy(item.id, false);
     }
   };
 
   const handleUninstallPlugin = async (item: PluginMarketplaceItem) => {
-    setBusyPlugin(item.id);
+    if (busyIdsRef.current.has(item.id)) return;
+    markPluginBusy(item.id, true);
     try {
       uninstallPlugin(item.id);
-      if (item.id === "ai-browser") {
+      if (isAiBrowserPlugin(item)) {
         await syncAiBrowserState(false);
         if (native.cefSupported()) {
           if (cefStatus?.source === "installed") {
@@ -313,11 +452,52 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
           }
         }
       }
+      if (isComputerUsePlugin(item)) {
+        await syncComputerUseState(false);
+      }
       toast(`已卸载「${item.nameZh}」`);
     } catch (e) {
       toast((e as Error).message, true);
     } finally {
-      setBusyPlugin(null);
+      markPluginBusy(item.id, false);
+    }
+  };
+
+  const handleInstallOpenCuRuntime = async () => {
+    if (!targetCuHostId || !targetCuHostOnline) {
+      toast("请先连接在线主机再安装 OpenCU 运行时", true);
+      return;
+    }
+    setCuBusy("install");
+    try {
+      const res = await rpcCall(targetCuHostId, "cu.install", { actor: "user" }, 180_000);
+      if (!clientConfigStore.get().config.plugins.computerUse) {
+        await syncComputerUseState(true).catch(() => undefined);
+      }
+      await refreshCuStatus(targetCuHostId, true);
+      toast(res.ok ? `OpenCU v${res.version} 运行时已就绪` : res.note || "安装 OpenCU 运行时失败", !res.ok);
+    } catch (e) {
+      toast((e as Error).message || "安装 OpenCU 运行时失败", true);
+    } finally {
+      setCuBusy(null);
+    }
+  };
+
+  const handleDoctorOpenCu = async () => {
+    if (!targetCuHostId || !targetCuHostOnline) {
+      toast("请先连接在线主机再运行环境诊断", true);
+      return;
+    }
+    setCuBusy("doctor");
+    try {
+      const res = await rpcCall(targetCuHostId, "cu.doctor", {}, 30_000);
+      setCuDoctor(res);
+      setCuModalOpen(true);
+      toast(res.ok ? "OpenCU 环境诊断通过" : "OpenCU 环境诊断发现待处理项", !res.ok);
+    } catch (e) {
+      toast((e as Error).message || "OpenCU 环境诊断失败", true);
+    } finally {
+      setCuBusy(null);
     }
   };
 
@@ -486,7 +666,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
             />
           </div>
         ) : null}
-        <div className="segmented" role="tablist" aria-label="扩展市场分类">
+        <div className="segmented ext-mkt-tabs" role="tablist" aria-label="扩展市场分类">
           {(
             [
               ["all", "全部"],
@@ -540,8 +720,12 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
           ) : (
             <div className="ext-plugin-grid" role="list">
               {downloadablePlugins.map((item) => {
-                const Icon = PLUGIN_ICONS[item.icon] ?? Blocks;
-                const busy = busyPlugin === item.id;
+                const isAiBrowser = isAiBrowserPlugin(item);
+                const isComputerUse = isComputerUsePlugin(item);
+                const upstream = resolvePluginUpstream(item);
+                const Icon = isComputerUse ? Monitor : PLUGIN_ICONS[item.icon] ?? Blocks;
+                const busy = busyIds.has(item.id);
+                const catLabel = isAiBrowser ? "浏览器" : CATEGORY_LABELS[item.category];
                 return (
                   <article key={item.id} role="listitem" className={`ext-plugin-card${item.installed ? " is-installed" : ""}`}>
                     <div className="ext-plugin-top">
@@ -555,12 +739,17 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                         </div>
                         <div className="ts-card-badges">
                           <PocketBadge tone={item.category === "commands" ? "lav" : "sky"}>
-                            {CATEGORY_LABELS[item.category]}
+                            {catLabel}
                           </PocketBadge>
                           {item.installed ? (
                             <PocketBadge tone="mint">{item.source === "local" ? "本地" : "已安装"}</PocketBadge>
                           ) : null}
-                          {item.id === "ai-browser" && cefStatus ? (
+                          {upstream ? (
+                            <PocketBadge tone="lav">
+                              Powered by {upstream.name} · {upstream.license}
+                            </PocketBadge>
+                          ) : null}
+                          {isAiBrowser && cefStatus ? (
                             <PocketBadge tone={cefStatus.running ? "mint" : cefStatus.installed ? "sky" : "neutral"}>
                               {cefStatus.needsUpdate
                                 ? "内核需更新"
@@ -571,13 +760,39 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                                     : "CEF 158"}
                             </PocketBadge>
                           ) : null}
+                          {isComputerUse && cuStatus ? (
+                            <PocketBadge tone={!cuStatus.supported ? "warn" : cuStatus.installed ? "mint" : "neutral"}>
+                              {!cuStatus.supported
+                                ? "平台不支持"
+                                : cuStatus.installed
+                                  ? cuStatus.version
+                                    ? `OpenCU v${cuStatus.version} 就绪`
+                                    : "OpenCU 就绪"
+                                  : "运行时未安装"}
+                            </PocketBadge>
+                          ) : null}
                         </div>
                       </div>
                     </div>
                     <div className="ext-plugin-desc" title={item.descriptionZh}>
                       {item.descriptionZh}
                     </div>
-                    {item.id === "ai-browser" && cefStatus?.downloading ? (
+                    {isComputerUse && upstream ? (
+                      <div className="ext-plugin-upstream">
+                        <span className="ext-plugin-upstream-copy">
+                          {upstream.copyright ?? OPENCU_UPSTREAM.copyright}
+                        </span>
+                        <PocketButton
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => void openExternalUrl(upstream.repoUrl)}
+                        >
+                          <ExternalLink size={12} />
+                          {upstream.name}
+                        </PocketButton>
+                      </div>
+                    ) : null}
+                    {isAiBrowser && cefStatus?.downloading ? (
                       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                         <div
                           style={{
@@ -607,7 +822,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                             label={item.nameZh}
                             onCheckedChange={(v) => void handleTogglePlugin(item, v)}
                           />
-                          {item.id === "ai-browser" && cefStatus?.downloading ? (
+                          {isAiBrowser && cefStatus?.downloading ? (
                             <PocketButton
                               size="sm"
                               variant="ghost"
@@ -615,7 +830,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                             >
                               取消下载
                             </PocketButton>
-                          ) : item.id === "ai-browser" && cefStatus && (!cefStatus.installed || cefStatus.needsUpdate) ? (
+                          ) : isAiBrowser && cefStatus && (!cefStatus.installed || cefStatus.needsUpdate) ? (
                             <PocketButton
                               size="sm"
                               variant="soft"
@@ -625,7 +840,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                               <Download size={13} />
                               {cefBusy ? "下载中…" : cefStatus.needsUpdate ? "更新内核" : "下载内核"}
                             </PocketButton>
-                          ) : item.id === "ai-browser" && cefStatus && !cefStatus.running ? (
+                          ) : isAiBrowser && cefStatus && !cefStatus.running ? (
                             <PocketButton
                               size="sm"
                               variant="soft"
@@ -635,10 +850,40 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                               {cefBusy ? "启动中…" : "启动内核"}
                             </PocketButton>
                           ) : null}
-                          {item.id === "ai-browser" && item.enabled ? (
+                          {isAiBrowser && item.enabled ? (
                             <PocketButton size="sm" variant="soft" onClick={handleOpenAiBrowser}>
                               打开
                             </PocketButton>
+                          ) : null}
+                          {isComputerUse ? (
+                            <>
+                              <PocketButton
+                                size="sm"
+                                variant="soft"
+                                disabled={cuBusy !== null || !targetCuHostOnline}
+                                onClick={() => void handleInstallOpenCuRuntime()}
+                              >
+                                <Download size={13} />
+                                {cuBusy === "install"
+                                  ? "安装中…"
+                                  : cuStatus?.installed
+                                    ? "更新 OpenCU 运行时"
+                                    : "安装 OpenCU 运行时"}
+                              </PocketButton>
+                              <PocketButton
+                                size="sm"
+                                variant="soft"
+                                disabled={cuBusy !== null || !targetCuHostOnline}
+                                onClick={() => void handleDoctorOpenCu()}
+                              >
+                                <Stethoscope size={13} />
+                                {cuBusy === "doctor" ? "诊断中…" : "环境诊断"}
+                              </PocketButton>
+                              <PocketButton size="sm" variant="ghost" onClick={() => setCuModalOpen(true)}>
+                                <Info size={13} />
+                                详情
+                              </PocketButton>
+                            </>
                           ) : null}
                           {item.updateAvailable ? (
                             <PocketButton
@@ -648,7 +893,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                               onClick={() => void handleInstallPlugin(item)}
                             >
                               <RefreshCw size={13} />
-                              更新 v{item.updateAvailable.version}
+                              {busy ? "更新中…" : `更新 v${item.updateAvailable.version}`}
                             </PocketButton>
                           ) : null}
                           <PocketButton
@@ -662,13 +907,21 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                           </PocketButton>
                         </div>
                       ) : (
-                        <PocketButton size="sm" disabled={busy} onClick={() => void handleInstallPlugin(item)}>
-                          <Download size={13} />
-                          {busy ? "安装中…" : "安装"}
-                        </PocketButton>
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <PocketButton size="sm" disabled={busy} onClick={() => void handleInstallPlugin(item)}>
+                            <Download size={13} />
+                            {busy ? "安装中…" : "安装"}
+                          </PocketButton>
+                          {isComputerUse ? (
+                            <PocketButton size="sm" variant="ghost" onClick={() => setCuModalOpen(true)}>
+                              <Info size={13} />
+                              详情
+                            </PocketButton>
+                          ) : null}
+                        </div>
                       )}
                     </div>
-                    {item.id === "ai-browser" &&
+                    {isAiBrowser &&
                     shouldShowAiBrowserCliHelper({ installed: item.installed, dismissed: cliHintDismissed }) ? (
                       <div
                         style={{
@@ -856,6 +1109,267 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
       ) : null}
 
       {showSources ? <ExtensionSourcesSection /> : null}
+
+      <PocketModal
+        open={cuModalOpen}
+        onOpenChange={setCuModalOpen}
+        title="跨端桌面操控 (OpenCU)"
+        subtitle="Powered by Daily-AC/opencu · MIT"
+        width={540}
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <PocketCard soft>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <PocketBadge tone="lav">
+                  Powered by {OPENCU_UPSTREAM.name} · {OPENCU_UPSTREAM.license}
+                </PocketBadge>
+                <PocketButton
+                  size="sm"
+                  variant="soft"
+                  onClick={() => void openExternalUrl(OPENCU_UPSTREAM.repoUrl)}
+                >
+                  <ExternalLink size={12} />
+                  打开上游仓库
+                </PocketButton>
+              </div>
+              <div style={{ fontSize: "calc(12px * var(--ts, 1))", color: "var(--muted)", lineHeight: 1.5 }}>
+                OpenCU 是由社区维护的开源 MIT 跨平台桌面与 Android 应用操控引擎，以独立外部运行时按需下载，不内嵌于 Herdr Pocket 源码中。
+              </div>
+              <div
+                className="mono"
+                style={{
+                  fontSize: "calc(11.5px * var(--ts, 1))",
+                  color: "var(--faint)",
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: "4px 12px",
+                }}
+              >
+                <span>{OPENCU_UPSTREAM.copyright}</span>
+                <span>License: {OPENCU_UPSTREAM.license}</span>
+                {OPENCU_UPSTREAM.version ? <span>Pinned: v{OPENCU_UPSTREAM.version}</span> : null}
+              </div>
+            </div>
+          </PocketCard>
+
+          <PocketCard>
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <span style={{ fontSize: "calc(13px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
+                  主机运行时状态
+                </span>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  {hostDevices.length > 1 ? (
+                    <PocketSelect
+                      size="sm"
+                      ariaLabel="选择 OpenCU 目标主机"
+                      value={targetCuHostId}
+                      options={hostDevices.map((d) => ({
+                        value: d.id,
+                        label: d.name || d.id,
+                        badge: d.id === localHostId ? "本机" : d.online ? "在线" : "离线",
+                      }))}
+                      onValueChange={(id) => {
+                        setSelectedCuHostId(id);
+                        setCuDoctor(null);
+                      }}
+                    />
+                  ) : targetCuHost ? (
+                    <PocketBadge tone={targetCuHostOnline ? "mint" : "neutral"}>
+                      {targetCuHost.name || targetCuHost.id}
+                      {targetCuHostOnline ? " · 在线" : " · 离线"}
+                    </PocketBadge>
+                  ) : (
+                    <PocketBadge tone="neutral">未连接主机</PocketBadge>
+                  )}
+                  <PocketSwitch
+                    checked={cfg.plugins.computerUse}
+                    disabled={busyIds.has("computer-use")}
+                    label="启用跨端桌面操控 (OpenCU)"
+                    onCheckedChange={(v) => {
+                      const cuCard = downloadablePlugins.find((p) => isComputerUsePlugin(p)) ?? buildComputerUseFallbackItem(cfg.plugins.computerUse);
+                      void handleTogglePlugin(cuCard, v);
+                    }}
+                  />
+                </div>
+              </div>
+
+              {cuStatus ? (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    fontSize: "calc(12px * var(--ts, 1))",
+                    color: "var(--muted)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <PocketBadge tone={cuStatus.installed ? "mint" : "neutral"}>
+                      {cuStatus.installed ? `已安装 ${cuStatus.version ? `v${cuStatus.version}` : ""}` : "运行时未安装"}
+                    </PocketBadge>
+                    <PocketBadge tone="neutral">
+                      {cuStatus.platform}/{cuStatus.arch}
+                    </PocketBadge>
+                    {cuStatus.backgroundControlSupported ? <PocketBadge tone="sky">后台控制</PocketBadge> : null}
+                    {cuStatus.agentDesktopSupported ? <PocketBadge tone="sky">虚拟桌面</PocketBadge> : null}
+                    {cuStatus.androidAdbAvailable ? <PocketBadge tone="sky">Android ADB</PocketBadge> : null}
+                    {cuStatus.sessions.length > 0 ? (
+                      <PocketBadge tone="mint">活跃会话 {cuStatus.sessions.length}</PocketBadge>
+                    ) : null}
+                  </div>
+                  {cuStatus.installPath ? (
+                    <div className="mono truncate" style={{ fontSize: "calc(11px * var(--ts, 1))", color: "var(--faint)" }} title={cuStatus.installPath}>
+                      {cuStatus.installPath}
+                    </div>
+                  ) : null}
+                  {cuStatus.note ? <div>{cuStatus.note}</div> : null}
+                </div>
+              ) : (
+                <div style={{ fontSize: "calc(12px * var(--ts, 1))", color: "var(--faint)" }}>
+                  {!targetCuHostOnline
+                    ? "请先连接在线主机，再查看或安装 OpenCU 外部运行时。"
+                    : cuStatusError
+                      ? `状态查询提示：${cuStatusError}`
+                      : "正在检查主机 OpenCU 运行时状态…"}
+                </div>
+              )}
+
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <PocketButton
+                  size="sm"
+                  disabled={cuBusy !== null || !targetCuHostOnline}
+                  onClick={() => void handleInstallOpenCuRuntime()}
+                >
+                  <Download size={13} />
+                  {cuBusy === "install" ? "安装中…" : "安装 OpenCU 运行时"}
+                </PocketButton>
+                <PocketButton
+                  size="sm"
+                  variant="soft"
+                  disabled={cuBusy !== null || !targetCuHostOnline}
+                  onClick={() => void handleDoctorOpenCu()}
+                >
+                  <Stethoscope size={13} />
+                  {cuBusy === "doctor" ? "诊断中…" : "环境诊断"}
+                </PocketButton>
+                <PocketButton
+                  size="sm"
+                  variant="ghost"
+                  disabled={cuBusy !== null || !targetCuHostOnline}
+                  onClick={() => void refreshCuStatus(targetCuHostId, false)}
+                >
+                  <RefreshCw size={13} />
+                  刷新状态
+                </PocketButton>
+              </div>
+            </div>
+          </PocketCard>
+
+          {cuDoctor ? (
+            <PocketCard>
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <span style={{ fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
+                    环境诊断结果
+                  </span>
+                  <PocketBadge tone={cuDoctor.ok ? "mint" : "warn"}>
+                    {cuDoctor.ok ? "全部通过" : "存在待处理项"}
+                  </PocketBadge>
+                </div>
+                {cuDoctor.checks.map((chk) => (
+                  <div
+                    key={chk.id}
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 3,
+                      padding: "7px 9px",
+                      borderRadius: 8,
+                      background: "var(--surface-2)",
+                      border: "1px solid var(--divider)",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <span style={{ fontSize: "calc(12px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
+                        {chk.label}
+                      </span>
+                      <PocketBadge tone={chk.status === "ok" ? "mint" : chk.status === "warn" ? "warn" : "blush"}>
+                        {chk.status === "ok" ? "正常" : chk.status === "warn" ? "提示" : "需修复"}
+                      </PocketBadge>
+                    </div>
+                    <span style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--muted)" }}>{chk.detail}</span>
+                    {chk.fix ? (
+                      <code className="mono" style={{ fontSize: "calc(11px * var(--ts, 1))", color: "var(--accent-text)", overflowWrap: "anywhere" }}>
+                        {chk.fix}
+                      </code>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            </PocketCard>
+          ) : null}
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <span style={{ fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
+              CLI 快捷命令（hrp plugin computer-use / hrp cu）
+            </span>
+            {COMPUTER_USE_CLI_SNIPPETS.map((snippet) => {
+              const copied = copiedSnippetId === snippet.id;
+              return (
+                <div
+                  key={snippet.id}
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                    padding: "8px 10px",
+                    borderRadius: 8,
+                    background: "var(--surface-2)",
+                    border: "1px solid var(--divider)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <span style={{ fontSize: "calc(12px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
+                      {snippet.label}
+                    </span>
+                    <PocketButton
+                      size="sm"
+                      variant="soft"
+                      onClick={() => void handleCopySnippet(snippet.id, snippet.command)}
+                    >
+                      {copied ? <Check size={12} /> : <Copy size={12} />}
+                      {copied ? "已复制" : "复制"}
+                    </PocketButton>
+                  </div>
+                  <code
+                    className="mono"
+                    style={{
+                      fontSize: "calc(11.5px * var(--ts, 1))",
+                      color: "var(--ink)",
+                      background: "var(--surface)",
+                      border: "1px solid var(--divider)",
+                      borderRadius: 6,
+                      padding: "5px 8px",
+                      overflowWrap: "anywhere",
+                    }}
+                  >
+                    {snippet.command}
+                  </code>
+                  <span style={{ fontSize: "calc(11px * var(--ts, 1))", color: "var(--muted)" }}>{snippet.note}</span>
+                </div>
+              );
+            })}
+          </div>
+
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, paddingTop: 4 }}>
+            <PocketButton size="sm" variant="ghost" onClick={() => setCuModalOpen(false)}>
+              关闭
+            </PocketButton>
+          </div>
+        </div>
+      </PocketModal>
 
       <PocketModal
         open={cliModalOpen}

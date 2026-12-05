@@ -94,10 +94,28 @@
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .ext-mkt-head .ts-search {
   flex: 1 1 200px;
+}
+
+.ext-mkt-head .segmented {
+  display: flex;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.ext-mkt-head .segmented::-webkit-scrollbar {
+  display: none;
+}
+
+.ext-mkt-head .segmented button {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .ext-plugin-grid {
@@ -205,11 +223,20 @@
 }
 
 @media (max-width: 1199px) {
+  .ts-active-control {
+    gap: 6px;
+  }
+
   .ts-active-select {
-    width: 192px;
-    min-width: 192px;
-    max-width: 192px;
-    flex: 0 0 192px;
+    width: 170px;
+    min-width: 170px;
+    max-width: 170px;
+    flex: 0 0 170px;
+  }
+
+  .settings-frame .ts-active-control .pk-btn.sm.ts-active-more-btn {
+    padding: 0 9px;
+    height: 32px;
   }
 }
 
@@ -572,6 +599,20 @@
   background: color-mix(in srgb, var(--surface-2) 78%, var(--accent-soft) 22%);
 }
 
+/* Contrast-inverted surface plate (dark slate in light mode, light plate in dark mode) for vivid/pastel icon themes. */
+.fit-preview.is-contrast-inverted {
+  background: color-mix(in srgb, var(--ink) 92%, var(--surface) 8%);
+  color: color-mix(in srgb, var(--surface) 90%, var(--ink) 10%);
+}
+
+.fit-preview.is-contrast-inverted .fit-preview-name {
+  color: color-mix(in srgb, var(--surface) 92%, var(--ink) 8%);
+}
+
+.fit-preview.is-contrast-inverted.is-clickable:hover {
+  background: color-mix(in srgb, var(--ink) 86%, var(--primary) 14%);
+}
+
 .fit-preview.is-compact {
   display: inline-flex;
   align-items: center;
@@ -598,10 +639,39 @@
   white-space: nowrap;
 }
 
+/* Single-class specificity (0,1,0) so @container panehead (.v3-pane-head > svg, 0,1,1) can collapse icons cleanly. */
+.file-type-icon {
+  flex-shrink: 0;
+  display: inline-block;
+}
+
 /* Keep explicit FileTypeIcon colors crisp inside tree & tab rows while letting minimal-mono inherit --muted */
 .tree-row svg.file-type-icon,
 .git-file-row svg.file-type-icon,
 .v3-tab svg.file-type-icon,
 .wb-tab svg.file-type-icon {
   flex-shrink: 0;
+}
+
+/* OpenCU upstream attribution strip inside plugin card */
+.ext-plugin-upstream {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--muted);
+  min-width: 0;
+}
+
+.ext-plugin-upstream-copy {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

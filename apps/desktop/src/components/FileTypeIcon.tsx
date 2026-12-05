@@ -1,4 +1,4 @@
-import { memo, useMemo, type CSSProperties } from "react";
+import { memo, useEffect, useMemo, useState, type CSSProperties } from "react";
 import { Lock } from "lucide-react";
 import {
   resolveFileIconSpec,
@@ -11,6 +11,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { fileIconThemeStore, getMergedFileIconTheme } from "../lib/fileIconThemes";
 import { settingsStore } from "../lib/store";
+import { resolveThemeMode, themeStore, type ThemeMode, type ThemeState } from "../lib/themes";
 
 export interface FileTypeIconProps {
   name: string;
@@ -23,28 +24,101 @@ export interface FileTypeIconProps {
   modeOverride?: "light" | "dark";
 }
 
-function useEffectiveIconMode(override?: "light" | "dark"): "light" | "dark" {
-  const pref = settingsStore.use((s) => s.theme);
-  if (override) return override;
-  if (pref === "dark") return "dark";
-  if (pref === "light") return "light";
-  if (typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "dark") {
-    return "dark";
+function readSystemDark(): boolean {
+  try {
+    return typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-color-scheme: dark)")?.matches);
+  } catch {
+    return false;
   }
-  if (typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)")?.matches) {
-    return "dark";
-  }
-  return "light";
 }
 
-/** Light-luminance check so badges on bright colors (e.g. JS yellow) automatically pick dark ink. */
-function isBrightHex(color: string): boolean {
-  if (!color.startsWith("#") || color.length < 7) return false;
+function useSystemDark(): boolean {
+  const [dark, setDark] = useState<boolean>(readSystemDark);
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => setDark(Boolean(mq.matches));
+    onChange();
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }
+    if (typeof mq.addListener === "function") {
+      mq.addListener(onChange);
+      return () => mq.removeListener(onChange);
+    }
+    return undefined;
+  }, []);
+  return dark;
+}
+
+/** Pure helper resolving the effective light/dark icon mode, honoring single-mode color themes. */
+export function resolveEffectiveIconMode(
+  pref: "light" | "dark" | "system",
+  systemDark: boolean,
+  themeState: ThemeState = themeStore.get(),
+  override?: ThemeMode,
+): ThemeMode {
+  if (override) return override;
+  const requested: ThemeMode = pref === "dark" ? "dark" : pref === "light" ? "light" : systemDark ? "dark" : "light";
+  return resolveThemeMode(requested, themeState);
+}
+
+function useEffectiveIconMode(override?: "light" | "dark"): "light" | "dark" {
+  const pref = settingsStore.use((s) => s.theme);
+  const themeState = themeStore.use((s) => s);
+  const systemDark = useSystemDark();
+  return resolveEffectiveIconMode(pref, systemDark, themeState, override);
+}
+
+function hexLuminance(color: string): number | null {
+  if (!color.startsWith("#") || color.length < 7) return null;
   const r = parseInt(color.slice(1, 3), 16);
   const g = parseInt(color.slice(3, 5), 16);
   const b = parseInt(color.slice(5, 7), 16);
-  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return false;
-  return (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.66;
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null;
+  return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+}
+
+/** Light-luminance check so badges & marks on bright colors (e.g. JS yellow, Catppuccin pastels) pick dark ink. */
+export function isBrightHex(color: string): boolean {
+  const lum = hexLuminance(color);
+  return lum !== null && lum > 0.66;
+}
+
+/** Contrasting foreground ink for a solid-filled hex badge/icon surface. */
+export function contrastInkForHex(color: string): string {
+  return isBrightHex(color) ? "#1F2328" : "#FFFFFF";
+}
+
+/**
+ * Decides whether `FileIconThemePreviewGrid` should use an inverted contrast plate
+ * (dark slate plate in light mode for pastel/neon icon sets; light plate in dark mode for very dark sets).
+ */
+export function shouldInvertFileIconPreviewSurface(preview: FileIconThemePreviewV1, mode: ThemeMode): boolean {
+  const hexColors = [
+    preview.folder,
+    preview.folderSrc,
+    preview.ts,
+    preview.js,
+    preview.py,
+    preview.html,
+    preview.md,
+    preview.json,
+  ];
+  const lums: number[] = [];
+  for (const c of hexColors) {
+    const lum = hexLuminance(c);
+    if (lum !== null) lums.push(lum);
+  }
+  if (lums.length === 0) return false;
+  const avgLum = lums.reduce((a, b) => a + b, 0) / lums.length;
+  if (mode === "light") {
+    const brightCount = lums.filter((l) => l > 0.66).length;
+    const veryBrightCount = lums.filter((l) => l > 0.78).length;
+    return brightCount >= 2 || veryBrightCount >= 1 || avgLum >= 0.52;
+  }
+  return avgLum <= 0.24;
 }
 
 function renderCustomShapes(shapes: SafeSvgShapeV1[]) {
@@ -423,7 +497,7 @@ function renderMonogramTile(color: string, label: string, style: FileIconStyle, 
   );
 }
 
-function renderFileGlyph(spec: ResolvedFileIconSpec) {
+export function renderFileGlyph(spec: ResolvedFileIconSpec) {
   if (spec.shapes && spec.shapes.length > 0) {
     return renderCustomShapes(spec.shapes);
   }
@@ -433,6 +507,7 @@ function renderFileGlyph(spec: ResolvedFileIconSpec) {
   const isDuotone = style === "duotone";
   const fillOpt = isOutline ? "none" : color;
   const fillOpacityOpt = isDuotone ? 0.22 : 1;
+  const filledInk = contrastInkForHex(color);
 
   if (isDir || glyph === "folder" || glyph === "folder-open" || glyph === "folder-badge") {
     return renderFolderGlyph(color, expanded || glyph === "folder-open", folderStyle, folderBadge);
@@ -522,7 +597,7 @@ function renderFileGlyph(spec: ResolvedFileIconSpec) {
           />
         );
       }
-      const mark = isDuotone ? color : "#FFFFFF";
+      const mark = isDuotone ? color : filledInk;
       return (
         <>
           <path
@@ -557,7 +632,7 @@ function renderFileGlyph(spec: ResolvedFileIconSpec) {
           />
         );
       }
-      const mark = isDuotone ? color : "#FFFFFF";
+      const mark = isDuotone ? color : filledInk;
       return (
         <>
           <path
@@ -592,7 +667,7 @@ function renderFileGlyph(spec: ResolvedFileIconSpec) {
       );
 
     case "markdown": {
-      const mark = isOutline || isDuotone ? color : "#FFFFFF";
+      const mark = isOutline || isDuotone ? color : filledInk;
       return (
         <>
           <rect
@@ -619,7 +694,7 @@ function renderFileGlyph(spec: ResolvedFileIconSpec) {
     }
 
     case "readme": {
-      const mark = isOutline || isDuotone ? color : "#FFFFFF";
+      const mark = isOutline || isDuotone ? color : filledInk;
       return (
         <>
           <circle
@@ -654,7 +729,7 @@ function renderFileGlyph(spec: ResolvedFileIconSpec) {
       );
 
     case "node": {
-      const mark = isOutline || isDuotone ? color : "#FFFFFF";
+      const mark = isOutline || isDuotone ? color : filledInk;
       return (
         <>
           <polygon
@@ -700,7 +775,7 @@ function renderFileGlyph(spec: ResolvedFileIconSpec) {
       );
 
     case "shell": {
-      const mark = isOutline || isDuotone ? color : "#FFFFFF";
+      const mark = isOutline || isDuotone ? color : filledInk;
       return (
         <>
           <rect
@@ -755,7 +830,7 @@ function renderFileGlyph(spec: ResolvedFileIconSpec) {
       );
 
     case "git": {
-      const mark = isOutline || isDuotone ? color : "#FFFFFF";
+      const mark = isOutline || isDuotone ? color : filledInk;
       return (
         <>
           <rect
@@ -822,7 +897,7 @@ function renderFileGlyph(spec: ResolvedFileIconSpec) {
       );
 
     case "lock": {
-      const hole = isOutline || isDuotone ? color : "#FFFFFF";
+      const hole = isOutline || isDuotone ? color : filledInk;
       return (
         <>
           <path d="M5.1 7V5.2a2.9 2.9 0 0 1 5.8 0V7" fill="none" stroke={color} strokeWidth={1.45} strokeLinecap="round" />
@@ -938,7 +1013,7 @@ function renderFileGlyph(spec: ResolvedFileIconSpec) {
       );
 
     case "video": {
-      const tri = isOutline || isDuotone ? color : "#FFFFFF";
+      const tri = isOutline || isDuotone ? color : filledInk;
       return (
         <>
           <rect
@@ -974,7 +1049,8 @@ function renderFileGlyph(spec: ResolvedFileIconSpec) {
       );
 
     case "pdf": {
-      const ink = isOutline || isDuotone ? color : "#FFFFFF";
+      // Both filled and duotone render a solid banner rect (`fill={color}`), so text ink MUST contrast against `color` (never `fill={color}` on `fill={color}`).
+      const ink = isOutline ? color : filledInk;
       return (
         <>
           <path
@@ -1107,7 +1183,7 @@ function renderFileGlyph(spec: ResolvedFileIconSpec) {
       return (
         <>
           <circle cx="7.4" cy="8.6" r="5" fill={fillOpt} fillOpacity={fillOpacityOpt} stroke={isOutline || isDuotone ? color : "none"} strokeWidth={1.25} />
-          <circle cx="9.2" cy="6.8" r="1.4" fill={isOutline || isDuotone ? color : "#FFFFFF"} />
+          <circle cx="9.2" cy="6.8" r="1.4" fill={isOutline || isDuotone ? color : filledInk} />
           <circle cx="13.2" cy="3.2" r="1.2" fill={color} />
         </>
       );
@@ -1290,7 +1366,6 @@ export const FileTypeIcon = memo(function FileTypeIcon({
       data-icon-theme={themeId ?? iconState.activeId}
       aria-hidden="true"
       focusable="false"
-      style={{ flexShrink: 0, display: "inline-block" }}
     >
       {renderFileGlyph(spec)}
     </svg>
@@ -1320,11 +1395,15 @@ export function FileIconThemePreviewGrid({
   compact?: boolean;
   onClick?: () => void;
 }) {
+  const mode = useEffectiveIconMode();
+  const inverted = !compact && shouldInvertFileIconPreviewSurface(preview, mode);
+  const previewSurface = inverted ? (mode === "light" ? "dark" : "light") : mode;
   const entries = compact ? PREVIEW_SAMPLE_ENTRIES.slice(0, 6) : PREVIEW_SAMPLE_ENTRIES;
   const style: CSSProperties | undefined = interactive ? { cursor: "pointer" } : undefined;
   return (
     <div
-      className={`fit-preview${compact ? " is-compact" : ""}${interactive ? " is-clickable" : ""}`}
+      className={`fit-preview${compact ? " is-compact" : ""}${interactive ? " is-clickable" : ""}${inverted ? " is-contrast-inverted" : ""}`}
+      data-preview-surface={previewSurface}
       style={style}
       aria-hidden="true"
       onClick={interactive ? onClick : undefined}

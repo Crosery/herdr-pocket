@@ -32,6 +32,7 @@ import {
   refreshAllThemeSources,
   refreshThemeSource,
   removeThemeSource,
+  resolveThemeMode,
   setActiveTheme,
   storeEntries,
   themeStore,
@@ -84,7 +85,7 @@ export function buildThemeGallery(filter: ThemeFilter, query: string, s = themeS
         descriptionZh: t.pack.descriptionZh,
         tags: t.pack.tags,
         source: t.source,
-        ...(r && t.source !== "local" && isNewerSemver(r.entry.version, t.pack.version)
+        ...(r && t.source !== "local" && t.pack.id !== DEFAULT_THEME_ID && isNewerSemver(r.entry.version, t.pack.version)
           ? { store: { sourceId: r.sourceId, version: r.entry.version } }
           : {}),
       });
@@ -189,17 +190,35 @@ function downloadText(name: string, text: string): boolean {
   }
 }
 
+function readSystemDarkMode(): boolean {
+  try {
+    return typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-color-scheme: dark)")?.matches);
+  } catch {
+    return false;
+  }
+}
+
 function useEffectiveAppMode(): ThemeMode {
   const appTheme = settingsStore.use((s) => s.theme);
-  return appTheme === "dark"
-    ? "dark"
-    : appTheme === "light"
-      ? "light"
-      : typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)")?.matches
-        ? "dark"
-        : typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "dark"
-          ? "dark"
-          : "light";
+  const ts = themeStore.use((s) => s);
+  const [systemDark, setSystemDark] = useState<boolean>(readSystemDarkMode);
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => setSystemDark(Boolean(mq.matches));
+    onChange();
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }
+    if (typeof mq.addListener === "function") {
+      mq.addListener(onChange);
+      return () => mq.removeListener(onChange);
+    }
+    return undefined;
+  }, []);
+  const requested: ThemeMode = appTheme === "dark" ? "dark" : appTheme === "light" ? "light" : systemDark ? "dark" : "light";
+  return resolveThemeMode(requested, ts);
 }
 
 /** Compact top switcher row for 设置 › 外观 and H5 外观与显示. */
@@ -315,7 +334,14 @@ export function FileIconThemeStorePanel({
   const iconState = fileIconThemeStore.use((s) => s);
   const [filter, setFilter] = useState<ThemeFilter>("all");
   const [query, setQuery] = useState("");
-  const [busy, setBusy] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
+  const busyRef = useRef<Set<string>>(new Set());
+
+  const setCardBusy = (id: string, on: boolean) => {
+    if (on) busyRef.current.add(id);
+    else busyRef.current.delete(id);
+    setBusyIds(new Set(busyRef.current));
+  };
 
   useEffect(() => {
     const anyLoaded = Object.values(themeStore.get().catalogs).some((c) => c.status !== "idle");
@@ -330,15 +356,26 @@ export function FileIconThemeStorePanel({
   const loading = ts.sources.some((s) => s.enabled && ts.catalogs[s.id]?.status === "loading");
 
   const install = async (card: FileIconThemeGalleryCard) => {
-    if (!card.store) return;
-    setBusy(card.id);
+    if (!card.store || busyRef.current.has(card.id)) return;
+    const wasLocal = localIds.has(card.id);
+    const wasActive = fileIconThemeStore.get().activeId === card.id;
+    setCardBusy(card.id, true);
     try {
-      const pack = await installFileIconThemeFromStore(card.store.sourceId, card.store.entry);
-      toast(`已安装并启用图标主题「${pack.nameZh}」`);
+      const pack = await installFileIconThemeFromStore(card.store.sourceId, card.store.entry, {
+        activate: !wasLocal || wasActive,
+      });
+      const nowActive = fileIconThemeStore.get().activeId === pack.id;
+      toast(
+        wasLocal
+          ? `已更新图标主题「${pack.nameZh}」`
+          : nowActive
+            ? `已安装并启用图标主题「${pack.nameZh}」`
+            : `已安装图标主题「${pack.nameZh}」`,
+      );
     } catch (e) {
       toast((e as Error).message, true);
     } finally {
-      setBusy(null);
+      setCardBusy(card.id, false);
     }
   };
 
@@ -376,6 +413,7 @@ export function FileIconThemeStorePanel({
           const active = iconState.activeId === card.id;
           const local = localIds.has(card.id);
           const removable = local && card.source !== "builtin" && card.id !== DEFAULT_FILE_ICON_THEME_ID;
+          const isBusy = busyIds.has(card.id);
           const badge = themeSourceBadge(card.source, local);
           return (
             <article key={card.id} role="listitem" className={`ts-card${active ? " is-active" : ""}`}>
@@ -419,22 +457,24 @@ export function FileIconThemeStorePanel({
                       </PocketButton>
                     )
                   ) : (
-                    <PocketButton size="sm" disabled={busy === card.id} onClick={() => void install(card)}>
+                    <PocketButton size="sm" disabled={isBusy} onClick={() => void install(card)}>
                       <Download size={13} />
-                      {busy === card.id ? "安装中…" : "安装"}
+                      {isBusy ? "安装中…" : "安装"}
                     </PocketButton>
                   )}
                   {local && card.store ? (
-                    <PocketButton size="sm" variant="soft" disabled={busy === card.id} onClick={() => void install(card)}>
+                    <PocketButton size="sm" variant="soft" disabled={isBusy} onClick={() => void install(card)}>
                       <RefreshCw size={13} />
-                      更新 v{card.store.version}
+                      {isBusy ? "更新中…" : `更新 v${card.store.version}`}
                     </PocketButton>
                   ) : null}
                   {removable ? (
                     <PocketButton
                       size="sm"
                       variant="ghost"
+                      disabled={isBusy}
                       onClick={() => {
+                        if (busyRef.current.has(card.id)) return;
                         uninstallFileIconTheme(card.id);
                         toast(`已卸载「${card.nameZh}」`);
                       }}
@@ -469,14 +509,22 @@ export function ExtensionSourcesSection() {
       toast("扩展文件过大（上限 256 KB）", true);
       return;
     }
-    const text = await file.text();
-    let parsedKind: unknown;
+    let text: string;
     try {
-      parsedKind = (JSON.parse(text) as { kind?: unknown })?.kind;
+      text = await file.text();
+    } catch (e) {
+      toast(`读取文件失败：${e instanceof Error ? e.message : "无法读取本地文件"}`, true);
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
     } catch {
       toast("导入失败：文件内容不是有效的 JSON", true);
       return;
     }
+    const obj = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+    const parsedKind = obj?.kind;
     if (parsedKind === "plugin") {
       const r = importPluginJson(text);
       if (r.ok) toast(`${r.replaced ? "已更新" : "已导入"}插件「${r.pack.nameZh}」`);
@@ -487,6 +535,14 @@ export function ExtensionSourcesSection() {
       const r = importFileIconThemeJson(text);
       if (r.ok) toast(`${r.replaced ? "已更新" : "已导入"}并启用图标主题「${r.pack.nameZh}」`);
       else toast(`导入失败：${r.errors.slice(0, 3).join("；")}${r.errors.length > 3 ? ` 等 ${r.errors.length} 项` : ""}`, true);
+      return;
+    }
+    if (parsedKind !== undefined && parsedKind !== "theme") {
+      toast(`导入失败：不支持的扩展类型「${String(parsedKind)}」`, true);
+      return;
+    }
+    if (obj && "store" in obj && Array.isArray(obj.themes)) {
+      toast("这是扩展源目录文件（extensions.json），请在上方「扩展源」添加其 HTTPS 地址", true);
       return;
     }
     const r = importThemeJson(text);
@@ -655,8 +711,15 @@ export function ThemeStorePanel({
   const appTheme = settingsStore.use((s) => s.theme);
   const [filter, setFilter] = useState<ThemeFilter>("all");
   const [query, setQuery] = useState("");
-  const [busy, setBusy] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
+  const busyRef = useRef<Set<string>>(new Set());
   const appMode = useEffectiveAppMode();
+
+  const setCardBusy = (id: string, on: boolean) => {
+    if (on) busyRef.current.add(id);
+    else busyRef.current.delete(id);
+    setBusyIds(new Set(busyRef.current));
+  };
 
   useEffect(() => {
     const anyLoaded = Object.values(themeStore.get().catalogs).some((c) => c.status !== "idle");
@@ -671,17 +734,28 @@ export function ThemeStorePanel({
   const loading = st.sources.some((s) => s.enabled && st.catalogs[s.id]?.status === "loading");
 
   const install = async (card: ThemeGalleryCard) => {
-    if (!card.store) return;
+    if (!card.store || busyRef.current.has(card.id)) return;
     const src = themeStore.get().catalogs[card.store.sourceId]?.registry?.themes.find((t) => t.id === card.id);
     if (!src) return;
-    setBusy(card.id);
+    const wasLocal = localIds.has(card.id);
+    const wasActive = themeStore.get().activeId === card.id;
+    setCardBusy(card.id, true);
     try {
-      const pack = await installThemeFromStore(card.store.sourceId, src);
-      toast(`已安装并启用「${pack.nameZh}」`);
+      const pack = await installThemeFromStore(card.store.sourceId, src, {
+        activate: !wasLocal || wasActive,
+      });
+      const nowActive = themeStore.get().activeId === pack.id;
+      toast(
+        wasLocal
+          ? `已更新「${pack.nameZh}」`
+          : nowActive
+            ? `已安装并启用「${pack.nameZh}」`
+            : `已安装「${pack.nameZh}」`,
+      );
     } catch (e) {
       toast((e as Error).message, true);
     } finally {
-      setBusy(null);
+      setCardBusy(card.id, false);
     }
   };
 
@@ -719,6 +793,7 @@ export function ThemeStorePanel({
           const active = st.activeId === card.id;
           const local = localIds.has(card.id);
           const removable = local && card.source !== "builtin" && card.id !== DEFAULT_THEME_ID;
+          const isBusy = busyIds.has(card.id);
           const badge = themeSourceBadge(card.source, local);
           const previewMode = card.modes.includes(appMode) ? appMode : card.defaultMode;
           const singleMode = card.modes.length === 1 ? (card.modes[0] === "light" ? "仅浅色" : "仅深色") : null;
@@ -759,22 +834,24 @@ export function ThemeStorePanel({
                       </PocketButton>
                     )
                   ) : (
-                    <PocketButton size="sm" disabled={busy === card.id} onClick={() => void install(card)}>
+                    <PocketButton size="sm" disabled={isBusy} onClick={() => void install(card)}>
                       <Download size={13} />
-                      {busy === card.id ? "安装中…" : "安装"}
+                      {isBusy ? "安装中…" : "安装"}
                     </PocketButton>
                   )}
                   {local && card.store ? (
-                    <PocketButton size="sm" variant="soft" disabled={busy === card.id} onClick={() => void install(card)}>
+                    <PocketButton size="sm" variant="soft" disabled={isBusy} onClick={() => void install(card)}>
                       <RefreshCw size={13} />
-                      更新 v{card.store.version}
+                      {isBusy ? "更新中…" : `更新 v${card.store.version}`}
                     </PocketButton>
                   ) : null}
                   {removable ? (
                     <PocketButton
                       size="sm"
                       variant="ghost"
+                      disabled={isBusy}
                       onClick={() => {
+                        if (busyRef.current.has(card.id)) return;
                         uninstallTheme(card.id);
                         toast(`已卸载「${card.nameZh}」`);
                       }}
