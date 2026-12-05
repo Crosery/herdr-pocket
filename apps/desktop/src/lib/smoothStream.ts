@@ -921,15 +921,8 @@ export function updateLiveArrivalTracker(
     for (const item of items) {
       addBoundedId(tracker.seenIds, item.id, MAX_SEEN_ARRIVAL_IDS);
     }
-    // Only if a brand-new 1-2 row live turn arrives while actively working and very recent,
-    // animate its trailing live AI row; otherwise treat initial hydrate as 100% historical.
-    if (isWorking && items.length <= 2) {
-      const last = items[items.length - 1]!;
-      const recent = !last.ts || Math.abs(nowMs - last.ts) < 15_000;
-      if (last.streamable && recent) {
-        markFresh(tracker, last.id, nowMs);
-      }
-    }
+    // DeepSeek Harness parity: entering/hydrating a chat with existing messages NEVER replays
+    // from character 0; only genuinely new arrivals after hydration animate.
     return tracker.freshIds;
   }
 

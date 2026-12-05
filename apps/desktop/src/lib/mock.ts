@@ -3090,6 +3090,9 @@ export const mockApi = {
         },
       };
     }
+    if (method === "cu.setEnabled") {
+      return { ok: true, enabled: Boolean(params?.enabled) };
+    }
     if (method === "cu.devices") {
       return {
         host: {

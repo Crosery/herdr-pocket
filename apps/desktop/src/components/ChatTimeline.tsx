@@ -21,6 +21,7 @@ import {
   PanelRightOpen,
   Paperclip,
   Play,
+  RotateCcw,
   Search,
   Terminal,
   Wrench,
@@ -1724,13 +1725,17 @@ const UserRowItem = memo(function UserRowItem({
   agentKey,
   deviceId,
   cwd,
+  isWorking = false,
   onOpenFile,
+  onRewindToMessage,
 }: {
   row: Extract<ChatRow, { kind: "user" }>;
   agentKey?: string;
   deviceId?: string;
   cwd?: string;
+  isWorking?: boolean;
   onOpenFile?: (target: string) => void;
+  onRewindToMessage?: (eventId: string) => void;
 }) {
   const [showInjected, setShowInjected] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -1902,9 +1907,21 @@ const UserRowItem = memo(function UserRowItem({
           {showInjected ? row.injected : "附加系统上下文（点击查看）"}
         </button>
       ) : null}
-      {row.ts > 0 ? (
-        <div className="bubble-time-meta" title={fullTimeTitle(row.ts, row.pos)}>
-          <span>{clockStr(row.ts)}</span>
+      {row.ts > 0 || onRewindToMessage ? (
+        <div className="bubble-time-meta t3-hover-meta" title={fullTimeTitle(row.ts, row.pos)}>
+          {row.ts > 0 ? <span>{clockStr(row.ts)}</span> : null}
+          {onRewindToMessage ? (
+            <button
+              type="button"
+              className="t3-meta-copy"
+              aria-label="回退到此处"
+              title={isWorking ? "运行中暂不可回退" : "回退到此消息并带回输入框"}
+              disabled={isWorking}
+              onClick={() => onRewindToMessage(row.id)}
+            >
+              <RotateCcw size={11} />
+            </button>
+          ) : null}
         </div>
       ) : null}
     </div>
@@ -2299,6 +2316,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
   onOpenFile,
   onSwitchToTerminal,
   onDismissCommandPanel,
+  onRewindToMessage,
 }: {
   rows: ChatRow[];
   subs: SubSession[];
@@ -2316,6 +2334,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
   onOpenFile?: (target: string) => void;
   onSwitchToTerminal?: () => void;
   onDismissCommandPanel?: () => void;
+  onRewindToMessage?: (eventId: string) => void;
 }) {
   const subsByCall = useMemo(() => {
     const m = new Map<string, SubSession>();
@@ -2366,7 +2385,9 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
                 agentKey={agentKey}
                 deviceId={deviceId}
                 cwd={cwd}
+                isWorking={isWorking}
                 onOpenFile={onOpenFile}
+                onRewindToMessage={onRewindToMessage}
               />
             );
           case "assistant": {

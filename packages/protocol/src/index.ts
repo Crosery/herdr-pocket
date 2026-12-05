@@ -1657,7 +1657,7 @@ export interface RpcMethods {
       version?: string;
       force?: boolean;
       includeAndroid?: boolean;
-      actor?: "user";
+      actor: "user";
     };
     result: {
       ok: boolean;
@@ -1669,6 +1669,17 @@ export interface RpcMethods {
       androidReady?: boolean;
       upstream: ComputerUseUpstreamInfo;
       note?: string;
+    };
+  };
+  /** Toggle plugins.computerUse on a target host from an authenticated viewer (actor="user" only). */
+  "cu.setEnabled": {
+    params: {
+      enabled: boolean;
+      actor: "user";
+    };
+    result: {
+      ok: boolean;
+      enabled: boolean;
     };
   };
   /** List controllable local host + connected Android 14+ (API 34+) ADB targets. */
@@ -1710,17 +1721,17 @@ export interface RpcMethods {
   };
   /** Human takeover of an active Computer Use session (pauses agent mutations without tearing down virtual desktop). */
   "cu.takeover": {
-    params: { sessionId: string; actor?: "user" };
+    params: { sessionId: string; actor: "user" };
     result: { ok: boolean; sessionId: string; ownership: ComputerUseOwnership; portalId?: string };
   };
   /** Hand control back to AI after human takeover (forces fresh observation before next action). */
   "cu.resume": {
-    params: { sessionId: string; actor?: "user" };
+    params: { sessionId: string; actor: "user" };
     result: { ok: boolean; sessionId: string; ownership: ComputerUseOwnership; portalId?: string };
   };
   /** Hard human emergency stop of a Computer Use session (latches stoppedByPerson and closes engine cleanly). */
   "cu.stop": {
-    params: { sessionId?: string; all?: boolean; reason?: string; actor?: "user" };
+    params: { sessionId?: string; all?: boolean; reason?: string; actor: "user" };
     result: { ok: boolean; stoppedSessions: string[]; ownership: ComputerUseOwnership };
   };
   /** List crash-interrupted tracked agents, live sessions, & stopped Uniflo root sessions for fast `/resume` & recovery. */

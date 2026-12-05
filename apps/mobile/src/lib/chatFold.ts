@@ -36,7 +36,7 @@ export type MobileTurnEntry =
 export type Row =
   | { type: "user"; id: string; text: string; ts: number; injected?: string; pictures?: string[] }
   | { type: "assistant"; id: string; text: string; ts: number; partial?: boolean; streaming?: boolean; liveTail?: boolean; freshLive?: boolean; streamKey?: string }
-  | { type: "thinking"; id: string; text: string; defaultOpen?: boolean; streaming?: boolean; freshLive?: boolean; streamKey?: string }
+  | { type: "thinking"; id: string; text: string; ts?: number; defaultOpen?: boolean; streaming?: boolean; freshLive?: boolean; streamKey?: string }
   | { type: "tool"; id: string; call: ToolCall; result?: ToolResult; orphaned?: boolean }
   /** A run of tool calls folded into one cohesive progressive block in standard/compact mode. */
   | {
@@ -674,6 +674,7 @@ export function foldEventsWithStats(
             type: "thinking",
             id: `${e.id}:think:${tIdx}`,
             text: thoughts[tIdx]!,
+            ...(typeof e.ts === "number" && e.ts > 0 ? { ts: e.ts } : {}),
             ...(defaultOpen ? { defaultOpen: true } : {}),
             ...(isStreamingThought ? { streaming: true } : {}),
           });
@@ -701,6 +702,7 @@ export function foldEventsWithStats(
             type: "thinking",
             id: e.id,
             text: e.text,
+            ...(typeof e.ts === "number" && e.ts > 0 ? { ts: e.ts } : {}),
             ...(defaultOpen ? { defaultOpen: true } : {}),
             ...(e.partial ? { streaming: true } : {}),
           });

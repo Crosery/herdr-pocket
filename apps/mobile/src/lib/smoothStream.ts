@@ -857,13 +857,8 @@ export function updateLiveArrivalTracker(
     for (const item of items) {
       addBoundedId(tracker.seenIds, item.id, MAX_SEEN_ARRIVAL_IDS);
     }
-    if (isWorking && items.length <= 2) {
-      const last = items[items.length - 1]!;
-      const recent = !last.ts || Math.abs(nowMs - last.ts) < 15_000;
-      if (last.streamable && recent) {
-        markFresh(tracker, last.id, nowMs);
-      }
-    }
+    // DeepSeek Harness parity: entering/hydrating a chat with existing messages NEVER replays
+    // from character 0 ("进去就流式住"); only genuinely new arrivals after hydration animate.
     return tracker.freshIds;
   }
 

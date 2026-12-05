@@ -106,7 +106,7 @@ import {
 } from "./computerUsePlugin.ts";
 import { run } from "./util.ts";
 import { changedKeys } from "./configcmd.ts";
-import { VERSION, clientConfigPath, findLayout, readClientConfig, type LoadedClientConfig } from "@herdr-pocket/update";
+import { VERSION, clientConfigPath, findLayout, readClientConfig, setClientConfigValue, type LoadedClientConfig } from "@herdr-pocket/update";
 import { compareVersions, getConfigValue, type ClientConfig, type HostTools, type LogLevel, type UpstreamLatest } from "@herdr-pocket/protocol";
 import { checkUpstream, herdrAppVersion, readUpstreamCache, writeUpstreamCache, type UpstreamDeps } from "./upstream.ts";
 
@@ -155,6 +155,7 @@ const MUTATING = new Set([
   "cu.resume",
   "cu.stop",
   "cu.install",
+  "cu.setEnabled",
 ]);
 
 /** Equal-jitter exponential reconnect backoff preventing thundering-herd storms after relay restarts. */
@@ -752,7 +753,9 @@ export class Host {
   }
 
   private ensureResidentComputerUseBridge(): void {
-    if (!isComputerUseEnabled() || isResidentComputerUseBridgeRunning()) return;
+    // Unconditionally keep the lightweight loopback bridge running (matching aiBrowser's bridge);
+    // routes check `isComputerUseEnabled()` dynamically and return 403 when disabled without spawning OpenCU.
+    if (isResidentComputerUseBridgeRunning()) return;
     const cuEngine = getResidentComputerUseEngine();
     void startResidentComputerUseBridge(cuEngine, {
       onLog: (level, kind, msg, data) => this.note(level, kind, msg, data),
@@ -4223,7 +4226,7 @@ export class Host {
     "cu.install": async (p, from) => {
       this.writable();
       const caller = this.devices.get(from);
-      if (caller && caller.kind !== "viewer") {
+      if (caller?.kind !== "viewer") {
         throw new RpcFailure("forbidden", "仅人类操控端 (viewer) 允许安装或更新 OpenCU 运行时");
       }
       try {
@@ -4236,6 +4239,23 @@ export class Host {
         }
         throw err;
       }
+    },
+    "cu.setEnabled": async (p, from) => {
+      this.writable();
+      const caller = this.devices.get(from);
+      if (caller?.kind !== "viewer") {
+        throw new RpcFailure("forbidden", "仅人类操控端 (viewer) 允许切换 OpenCU 插件开关");
+      }
+      if (p?.actor !== "user") {
+        throw new RpcFailure("forbidden", 'cu.setEnabled 仅允许 actor="user" 显式触发');
+      }
+      const enabled = Boolean(p?.enabled);
+      setClientConfigValue("plugins.computerUse", enabled);
+      this.ensureResidentComputerUseBridge();
+      if (!enabled) {
+        await runComputerUseStop({ all: true, reason: "plugin_disabled", actor: "user" }, { inHostd: true }).catch(() => undefined);
+      }
+      return { ok: true, enabled };
     },
     "cu.devices": async () => {
       try {
@@ -4264,7 +4284,7 @@ export class Host {
     "cu.takeover": async (p, from) => {
       this.writable();
       const caller = this.devices.get(from);
-      if (caller && caller.kind !== "viewer") {
+      if (caller?.kind !== "viewer") {
         throw new RpcFailure("forbidden", "仅人类操控端 (viewer) 允许接管 Computer Use 会话");
       }
       try {
@@ -4279,7 +4299,7 @@ export class Host {
     "cu.resume": async (p, from) => {
       this.writable();
       const caller = this.devices.get(from);
-      if (caller && caller.kind !== "viewer") {
+      if (caller?.kind !== "viewer") {
         throw new RpcFailure("forbidden", "仅人类操控端 (viewer) 允许交还 Computer Use 控制权");
       }
       try {
@@ -4294,7 +4314,7 @@ export class Host {
     "cu.stop": async (p, from) => {
       this.writable();
       const caller = this.devices.get(from);
-      if (caller && caller.kind !== "viewer") {
+      if (caller?.kind !== "viewer") {
         throw new RpcFailure("forbidden", "仅人类操控端 (viewer) 允许执行 Computer Use 人工急停");
       }
       try {

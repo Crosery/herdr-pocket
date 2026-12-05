@@ -2049,34 +2049,35 @@ function SessionChatView({
   );
   const working = !sub && agent.status === "working";
   const arrivalTrackerRef = useRef(createLiveArrivalTracker(conv));
+  const initialPageSettled = q.data !== undefined || Boolean(clearedNotice) || !hasSession;
   const freshLiveIds = useMemo(() => {
     const items: LiveArrivalItem[] = [];
     for (const r of folded) {
       if (r.type === "assistant") {
         items.push({ id: r.id, streamable: true, ts: r.ts });
       } else if (r.type === "thinking") {
-        items.push({ id: r.id, streamable: true });
+        items.push({ id: r.id, streamable: true, ts: r.ts });
       } else if (r.type === "tools") {
         items.push({ id: r.id, streamable: false, ts: r.ts });
         if (r.entries) {
           for (const en of r.entries) {
-            if (en.kind === "thinking") items.push({ id: en.id, streamable: true });
+            if (en.kind === "thinking") items.push({ id: en.id, streamable: true, ts: r.ts });
           }
         }
       } else {
         items.push({ id: r.id, streamable: false, ts: "ts" in r ? r.ts : undefined });
       }
     }
-    const emptyReady = Boolean(hasSends || clearedNotice);
+    const emptyReady = Boolean(clearedNotice) || (initialPageSettled && hasSends && folded.length === 0);
     const set = updateLiveArrivalTracker(arrivalTrackerRef.current, {
       scopeKey: conv,
       items,
       isWorking: working,
       emptyReady,
-      isVisible: active,
+      isVisible: active && initialPageSettled,
     });
     return set.size > 0 ? new Set(set) : undefined;
-  }, [active, clearedNotice, conv, folded, hasSends, working]);
+  }, [active, clearedNotice, conv, folded, hasSends, initialPageSettled, working]);
   const streamRows = useMemo(() => {
     const marked = markMobileTailStreaming(rows, working);
     return applyMobileSingleTailFreshLive(marked, freshLiveIds, active, conv, working);

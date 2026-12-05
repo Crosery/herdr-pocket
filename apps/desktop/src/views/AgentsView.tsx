@@ -3810,6 +3810,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       onOpenFile={handleTimelineOpenFile}
                       onSwitchToTerminal={handleTimelineSwitchToTerminal}
                       onDismissCommandPanel={handleTimelineDismissCommandPanel}
+                      onRewindToMessage={!agent.isShell && !activeSub ? handleRewindToMessage : undefined}
                     />
                   ) : seg.kind === "captured" ? (
                     <CommandResultCard

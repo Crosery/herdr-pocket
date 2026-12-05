@@ -156,7 +156,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   const [cuStatus, setCuStatus] = useState<RpcResult<"cu.status"> | null>(null);
   const [cuStatusError, setCuStatusError] = useState<string | null>(null);
   const [cuDoctor, setCuDoctor] = useState<RpcResult<"cu.doctor"> | null>(null);
-  const [cuBusy, setCuBusy] = useState<"status" | "install" | "doctor" | null>(null);
+  const [cuBusy, setCuBusy] = useState<"status" | "install" | "doctor" | "toggle" | null>(null);
   const [cuModalOpen, setCuModalOpen] = useState(false);
   const cuStatusSeqRef = useRef(0);
   const [addingHook, setAddingHook] = useState(false);
@@ -465,15 +465,41 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
     }
   };
 
-  const handleInstallOpenCuRuntime = async () => {
+  const isRemoteCuHost = Boolean(targetCuHostId && localHostId && targetCuHostId !== localHostId);
+
+  const handleToggleCuHostEnabled = async (enabled: boolean) => {
+    if (isRemoteCuHost && targetCuHostId) {
+      if (!targetCuHostOnline) {
+        toast("请先连接目标在线主机再切换插件开关", true);
+        return;
+      }
+      setCuBusy("toggle");
+      try {
+        await rpcCall(targetCuHostId, "cu.setEnabled", { enabled, actor: "user" }, 15_000);
+        await refreshCuStatus(targetCuHostId, true);
+        toast(enabled ? `已在「${targetCuHost?.name || targetCuHostId}」启用 OpenCU` : `已在「${targetCuHost?.name || targetCuHostId}」停用 OpenCU`);
+      } catch (e) {
+        toast((e as Error).message || "切换远端主机 OpenCU 开关失败", true);
+      } finally {
+        setCuBusy(null);
+      }
+      return;
+    }
+    const cuCard =
+      downloadablePlugins.find((p) => isComputerUsePlugin(p)) ??
+      buildComputerUseFallbackItem(cfg.plugins.computerUse);
+    await handleTogglePlugin(cuCard, enabled);
+  };
+
+  const handleInstallOpenCuRuntime = async (force = false) => {
     if (!targetCuHostId || !targetCuHostOnline) {
       toast("请先连接在线主机再安装 OpenCU 运行时", true);
       return;
     }
     setCuBusy("install");
     try {
-      const res = await rpcCall(targetCuHostId, "cu.install", { actor: "user" }, 180_000);
-      if (!clientConfigStore.get().config.plugins.computerUse) {
+      const res = await rpcCall(targetCuHostId, "cu.install", { actor: "user", ...(force ? { force: true } : {}) }, 180_000);
+      if (!isRemoteCuHost && !clientConfigStore.get().config.plugins.computerUse) {
         await syncComputerUseState(true).catch(() => undefined);
       }
       await refreshCuStatus(targetCuHostId, true);
@@ -1095,13 +1121,10 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                     <PocketBadge tone="neutral">未连接主机</PocketBadge>
                   )}
                   <PocketSwitch
-                    checked={cfg.plugins.computerUse}
-                    disabled={busyIds.has("computer-use")}
+                    checked={isRemoteCuHost ? Boolean(cuStatus?.enabled) : cfg.plugins.computerUse}
+                    disabled={busyIds.has("computer-use") || cuBusy !== null || (isRemoteCuHost && !targetCuHostOnline)}
                     label="启用跨端桌面操控 (OpenCU)"
-                    onCheckedChange={(v) => {
-                      const cuCard = downloadablePlugins.find((p) => isComputerUsePlugin(p)) ?? buildComputerUseFallbackItem(cfg.plugins.computerUse);
-                      void handleTogglePlugin(cuCard, v);
-                    }}
+                    onCheckedChange={(v) => void handleToggleCuHostEnabled(v)}
                   />
                 </div>
               </div>
@@ -1151,7 +1174,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                 <PocketButton
                   size="sm"
                   disabled={cuBusy !== null || !targetCuHostOnline}
-                  onClick={() => void handleInstallOpenCuRuntime()}
+                  onClick={() => void handleInstallOpenCuRuntime(Boolean(cuStatus?.installed))}
                 >
                   <Download size={13} />
                   {cuBusy === "install"
