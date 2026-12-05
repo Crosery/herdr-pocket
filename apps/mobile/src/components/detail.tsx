@@ -14,7 +14,9 @@ import {
   applyTerminalModelFallback,
   buildChoiceSelectKeys,
   buildHarnessSwitchCommands,
+  buildRewindReplayPrompt,
   clampThinkingLevel,
+  extractRewindTurns,
   findModelOptionForModel,
   getRewindCapabilityInfo,
   inferAgentModelAndThinking,
@@ -23,6 +25,7 @@ import {
   parseModelSwitchText,
   parseQuickResumeCommand,
   parseQuickRewindCommand,
+  resolveRewindTurnTarget,
   resolveThinkingLevelsForModel,
   restoreComposerDraftWithRewind,
   sameMessage,
@@ -34,6 +37,7 @@ import {
   type ConvEvent,
   type OmpModelRole,
   type RestorableSession,
+  type RewindMode,
   type SlashCommandItem,
   type TerminalStreamParams,
 } from "@herdr-pocket/protocol";
@@ -1422,6 +1426,8 @@ export function Composer({
   const [resumeItems, setResumeItems] = useState<RestorableSession[]>([]);
   const [rewindOpen, setRewindOpen] = useState(false);
   const [rewindSelectedId, setRewindSelectedId] = useState<string | null>(null);
+  const [rewindQuery, setRewindQuery] = useState("");
+  const [rewindIncludePrior, setRewindIncludePrior] = useState(false);
   const [rewindBusy, setRewindBusy] = useState(false);
   const [quotaTab, setQuotaTab] = useState<string>("");
   const [modelOpen, setModelOpen] = useState<false | "model" | "thinking">(false);
@@ -2128,7 +2134,7 @@ export function Composer({
         return;
       }
       const quickRewind = parseQuickRewindCommand(t);
-      if (quickRewind && !quickRewind.args) {
+      if (quickRewind) {
         const cachedEvs =
           getMobileSessionEvents(agent.key) ??
           qc
@@ -2139,8 +2145,12 @@ export function Composer({
           setToast("Agent 正在运行当前轮，请等待完成或先停止后再回退");
           return;
         }
+        const turns = extractRewindTurns(cachedEvs ?? liveSessionEvents ?? []);
+        const matched = resolveRewindTurnTarget(turns, quickRewind.args);
         setText("");
-        setRewindSelectedId(null);
+        setRewindSelectedId(matched.turn?.eventId ?? null);
+        setRewindQuery(matched.filterQuery);
+        setRewindIncludePrior(false);
         setRewindOpen(true);
         return;
       }
@@ -2503,20 +2513,33 @@ export function Composer({
   }, [loadResumeList, resumeOpen, resumeQuery, resumeScopeCwd]);
 
   const mobileRewindCap = useMemo(() => getRewindCapabilityInfo(agent.harness), [agent.harness]);
-  const mobileRewindTurns = useMemo(() => {
-    const out: Array<{ eventId: string; text: string; ts: number; turnIndex: number }> = [];
-    let idx = 0;
-    for (const ev of liveSessionEvents ?? []) {
-      if (ev.kind !== "user_message" || ev.synthetic || !ev.text.trim()) continue;
-      idx += 1;
-      out.push({ eventId: ev.id, text: ev.text.trim(), ts: ev.ts, turnIndex: idx });
-    }
-    return out.reverse().slice(0, 20);
-  }, [liveSessionEvents]);
-  const selectedRewindTurn = useMemo(
-    () => mobileRewindTurns.find((t) => t.eventId === rewindSelectedId) ?? mobileRewindTurns[0] ?? null,
-    [mobileRewindTurns, rewindSelectedId],
+  const mobileRewindChronTurns = useMemo(
+    () => extractRewindTurns(liveSessionEvents ?? []),
+    [liveSessionEvents],
   );
+  const mobileRewindTurns = useMemo(() => {
+    const rev = [...mobileRewindChronTurns].reverse();
+    const q = rewindQuery.trim().toLowerCase();
+    if (!q) return rev;
+    return rev.filter((t) => t.text.toLowerCase().includes(q) || `#${t.turnIndex}` === q);
+  }, [mobileRewindChronTurns, rewindQuery]);
+  const selectedRewindTurn = useMemo(
+    () =>
+      mobileRewindChronTurns.find((t) => t.eventId === rewindSelectedId) ??
+      mobileRewindTurns[0] ??
+      mobileRewindChronTurns[mobileRewindChronTurns.length - 1] ??
+      null,
+    [mobileRewindChronTurns, mobileRewindTurns, rewindSelectedId],
+  );
+  const selectedRewindChronIdx = useMemo(
+    () => (selectedRewindTurn ? mobileRewindChronTurns.findIndex((t) => t.eventId === selectedRewindTurn.eventId) : -1),
+    [mobileRewindChronTurns, selectedRewindTurn],
+  );
+  const mobileRewindStepsBack = useMemo(
+    () => (selectedRewindChronIdx < 0 ? 1 : Math.max(1, Math.min(50, mobileRewindChronTurns.length - selectedRewindChronIdx))),
+    [mobileRewindChronTurns.length, selectedRewindChronIdx],
+  );
+  const mobileRewindPriorCount = Math.max(0, selectedRewindChronIdx);
 
   const handleMobileResumePick = useCallback(async (item: RestorableSession) => {
     if (item.source === "live" && item.liveAgentKey) {
@@ -2554,14 +2577,19 @@ export function Composer({
     }
   }, [agent.deviceId]);
 
-  const handleMobileRewindConfirm = useCallback(async (rewindMode: "context_reset_replay" | "native_tui") => {
+  const handleMobileRewindConfirm = useCallback(async (rewindMode: RewindMode) => {
     if (rewindBusy) return;
     setRewindBusy(true);
+    const replayText =
+      rewindMode === "context_reset_replay" && selectedRewindTurn
+        ? buildRewindReplayPrompt(mobileRewindChronTurns, selectedRewindTurn.eventId, rewindIncludePrior && mobileRewindPriorCount > 0)
+        : selectedRewindTurn?.text;
     try {
       const res = await call(agent.deviceId, "session.rewind", {
         agent: agent.key,
         mode: rewindMode,
-        ...(selectedRewindTurn ? { messageText: selectedRewindTurn.text, targetEventId: selectedRewindTurn.eventId } : {}),
+        ...(selectedRewindTurn ? { messageText: replayText ?? selectedRewindTurn.text, targetEventId: selectedRewindTurn.eventId } : {}),
+        ...(rewindMode === "native_undo" && mobileRewindCap.supportsUndoSteps ? { undoSteps: mobileRewindStepsBack } : {}),
       });
       setRewindOpen(false);
       if (rewindMode === "context_reset_replay") {
@@ -2571,19 +2599,19 @@ export function Composer({
           notice: "已回退上下文",
         });
         qc.removeQueries({ queryKey: ["session.events", agent.key] });
-      } else {
+      } else if (rewindMode !== "native_undo" || res.panelState === "interactive_open") {
         onOpenTerminal?.();
       }
-      const restored = res.restoredText ?? selectedRewindTurn?.text;
+      const restored = rewindMode === "native_undo" ? undefined : res.restoredText ?? replayText ?? selectedRewindTurn?.text;
       if (restored) {
         setText((prev) => restoreComposerDraftWithRewind(prev, restored));
       }
       setToast(
-        rewindMode === "native_tui"
-          ? "已在终端打开原生 /rewind 面板"
-          : restored
-            ? "已重置上下文，原消息已带回输入框"
-            : "已重置上下文",
+        rewindMode === "context_reset_replay"
+          ? restored
+            ? `已重置上下文（${res.command || mobileRewindCap.resetCommand}），原消息已带回输入框`
+            : `已重置上下文（${res.command || mobileRewindCap.resetCommand}）`
+          : `已执行 ${res.command || rewindMode}`,
       );
       refreshSoon();
     } catch (err) {
@@ -2591,7 +2619,7 @@ export function Composer({
     } finally {
       setRewindBusy(false);
     }
-  }, [agent.deviceId, agent.key, mobileRewindCap.resetCommand, onOpenTerminal, qc, refreshSoon, rewindBusy, selectedRewindTurn, setText]);
+  }, [agent.deviceId, agent.key, mobileRewindCap.resetCommand, mobileRewindCap.supportsUndoSteps, mobileRewindChronTurns, mobileRewindPriorCount, mobileRewindStepsBack, onOpenTerminal, qc, refreshSoon, rewindBusy, rewindIncludePrior, selectedRewindTurn, setText]);
 
   const metrics = computeComposerBarMetrics(width, textScale);
   const popupMaxHeight = computePopupMaxHeight(height, keyboardHeight);
@@ -4527,10 +4555,73 @@ export function Composer({
                 在终端打开原生 /rewind
               </PocketButton>
             ) : null}
+            {mobileRewindCap.treeCommand ? (
+              <PocketButton
+                variant="soft"
+                disabled={rewindBusy}
+                onPress={() => void handleMobileRewindConfirm("native_tree")}
+              >
+                在终端打开分支树 {mobileRewindCap.treeCommand}
+              </PocketButton>
+            ) : null}
+            {mobileRewindCap.undoCommand ? (
+              <PocketButton
+                variant="soft"
+                disabled={rewindBusy}
+                onPress={() => void handleMobileRewindConfirm("native_undo")}
+              >
+                {mobileRewindCap.supportsUndoSteps && mobileRewindStepsBack > 1
+                  ? `执行原生 /undo ${mobileRewindStepsBack}`
+                  : `执行原生 ${mobileRewindCap.undoCommand}`}
+              </PocketButton>
+            ) : null}
+            {mobileRewindCap.restoreCommand ? (
+              <PocketButton
+                variant="soft"
+                disabled={rewindBusy}
+                onPress={() => void handleMobileRewindConfirm("native_restore")}
+              >
+                文件检查点 {mobileRewindCap.restoreCommand}
+              </PocketButton>
+            ) : null}
           </View>
         }
       >
         <View style={{ gap: space.sm }}>
+          {mobileRewindChronTurns.length > 5 ? (
+            <PocketSearch
+              value={rewindQuery}
+              onChangeText={setRewindQuery}
+              placeholder={`搜索全部 ${mobileRewindChronTurns.length} 轮历史消息（或输入 #轮次）`}
+            />
+          ) : null}
+          {mobileRewindPriorCount > 0 ? (
+            <Pressable
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: rewindIncludePrior }}
+              onPress={() => setRewindIncludePrior((v) => !v)}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+                paddingHorizontal: space.md,
+                paddingVertical: space.sm,
+                borderRadius: radius.md,
+                backgroundColor: rewindIncludePrior ? p.accentContainer : p.surface2,
+                borderWidth: 1,
+                borderColor: rewindIncludePrior ? p.primary : p.divider,
+              }}
+            >
+              <MaterialCommunityIcons
+                name={rewindIncludePrior ? "checkbox-marked" : "checkbox-blank-outline"}
+                size={18}
+                color={rewindIncludePrior ? p.primary : p.muted}
+              />
+              <Text style={{ flex: 1, color: p.ink, fontSize: 12.5 }}>
+                重置上下文时附带前 {Math.min(6, mobileRewindPriorCount)} 轮简要背景摘要
+              </Text>
+            </Pressable>
+          ) : null}
           {mobileRewindTurns.length === 0 ? (
             <Text style={{ color: p.muted, textAlign: "center", paddingVertical: space.md }}>
               暂无历史用户消息，仍可执行重置上下文。

@@ -83,6 +83,7 @@ export default function DevicesScreen() {
   const agents = useLive((s) => s.agents);
   const self = useLive((s) => s.self);
   const server = useSettings((s) => s.server);
+  const mobileUiV3 = useSettings((s) => s.mobileUiV3);
   const [target, setTarget] = useState<Device | null>(null);
   const [more, setMore] = useState<Device | null>(null);
   const [toolsHost, setToolsHost] = useState<Device | null>(null);
@@ -151,7 +152,7 @@ export default function DevicesScreen() {
           </View>
         }
         ListEmptyComponent={<EmptyState mood="sleepy" title="还没有设备" body="用上面的“扫一扫”或“邀请设备”把电脑和手机加进来。" />}
-        contentContainerStyle={{ paddingLeft: horizontalPad(space.lg, insets.left), paddingRight: horizontalPad(space.lg, insets.right), paddingTop: space.sm, paddingBottom: space.xxl }}
+        contentContainerStyle={{ paddingLeft: horizontalPad(space.lg, insets.left), paddingRight: horizontalPad(space.lg, insets.right), paddingTop: space.sm, paddingBottom: mobileUiV3 ? 112 : space.xxl }}
       />
       <PocketActionSheet
         visible={!!more}

@@ -65,6 +65,7 @@ export function MobileSettingsTab({
   const textScale = settingsStore.use((s) => s.textScale);
   const portalDisplayMode = settingsStore.use((s) => s.portalDisplayMode);
   const showShells = settingsStore.use((s) => s.showShells);
+  const mobileUiV3 = settingsStore.use((s) => s.mobileUiV3);
   const link = liveStore.use((s) => s.link);
   const rttMs = liveStore.use((s) => s.rttMs);
   const themeState = themeStore.use((s) => s);
@@ -211,6 +212,26 @@ export function MobileSettingsTab({
       {/* Appearance & Display (streamlined: Theme stays inline, typography & portal live in subpage) */}
       <div className="mp-section-head"><span>外观与显示</span></div>
       <div className="mp-card-list">
+        <div
+          className="between"
+          style={{ padding: "11px 14px", borderBottom: "1px solid var(--mp-divider)", gap: 10 }}
+          data-testid="setting-mobile-ui-v3"
+        >
+          <div className="row" style={{ gap: 10, minWidth: 0 }}>
+            <Sparkles size={17} style={{ color: "var(--mp-accent-text)", flexShrink: 0 }} />
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontWeight: 700, fontSize: fs(14) }}>实验性新版界面（v3）</div>
+              <div className="faint" style={{ fontSize: fs(12) }}>
+                {mobileUiV3 ? "已启用简洁聚焦布局与悬浮胶囊底栏，关闭即刻切回经典界面" : "体验聚焦 Agents 列表、悬浮胶囊底栏与小羊全局脉搏"}
+              </div>
+            </div>
+          </div>
+          <PocketSwitch
+            checked={mobileUiV3}
+            onCheckedChange={(v) => updateSettings({ mobileUiV3: v })}
+            label="实验性新版界面（v3）"
+          />
+        </div>
         <div style={{ padding: "10px 14px", display: "flex", flexDirection: "column", gap: 8 }}>
           <div style={{ fontWeight: 700, fontSize: fs(13.5) }}>明暗模式</div>
           <div className="mp-seg" role="tablist" aria-label="明暗模式">

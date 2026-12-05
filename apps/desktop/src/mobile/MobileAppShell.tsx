@@ -1,14 +1,15 @@
 import { Suspense, lazy, useState, type ReactNode } from "react";
-import { Bot, ChevronLeft, Laptop, MessageSquare, PhoneCall, Settings } from "lucide-react";
+import { Bot, ChevronLeft, ChevronRight, Laptop, MessageSquare, PhoneCall, Settings } from "lucide-react";
 import { EmptyState, PocketButton, PocketIconButton } from "../components/PocketUI";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
 import { assistantStore } from "../lib/assistant";
-import { allAgents, liveStore, updateSettings } from "../lib/store";
+import { allAgents, liveStore, settingsStore, updateSettings } from "../lib/store";
 import { voiceCallStore } from "../lib/voiceCall";
 import { MobileAgentsTab } from "./MobileAgentsTab";
 import { MobileAgentDetail } from "./MobileAgentDetail";
 import { MobileDevicesTab } from "./MobileDevicesTab";
 import { MobileSettingsTab } from "./MobileSettingsTab";
+import "../styles/mobile-v3.css";
 
 const AssistantView = lazy(() => import("../views/AssistantView").then((m) => ({ default: m.AssistantView })));
 const WorkbenchView = lazy(() => import("../views/WorkbenchView").then((m) => ({ default: m.WorkbenchView })));
@@ -49,6 +50,8 @@ export function MobileAppShell({
   fontSize: string;
 }) {
   const agentsMap = liveStore.use((s) => s.agents);
+  const devices = liveStore.use((s) => s.devices);
+  const mobileUiV3 = settingsStore.use((s) => s.mobileUiV3);
   const unread = assistantStore.use((s) => s.unread);
   const pendingActions = assistantStore.use((s) => s.items.filter((i) => i.action?.state === "pending").length);
   const callStatus = voiceCallStore.use((s) => s.status);
@@ -57,7 +60,11 @@ export function MobileAppShell({
   const [settingsSubOpen, setSettingsSubOpen] = useState(false);
 
   const all = allAgents(agentsMap);
-  const blockedCount = all.filter((a) => !a.isShell && a.status === "blocked").length;
+  const nonShell = all.filter((a) => !a.isShell);
+  const blockedAgents = nonShell.filter((a) => devices[a.deviceId]?.online && a.status === "blocked");
+  const blockedCount = blockedAgents.length;
+  const workingCount = nonShell.filter((a) => devices[a.deviceId]?.online && a.status === "working").length;
+  const onlineHostsCount = Object.values(devices).filter((d) => d.kind === "host" && d.online).length;
   const selectedAgent = selectedAgentKey ? all.find((a) => a.key === selectedAgentKey) ?? null : null;
 
   const hideTabs =
@@ -77,7 +84,10 @@ export function MobileAppShell({
   const hasTopBanner = Boolean(banner) || showCallBanner;
 
   return (
-    <div className={`mp-shell${hasTopBanner ? " has-top-banner" : ""}${hideTabs ? " no-tabs" : ""}`} style={{ fontSize }}>
+    <div
+      className={`mp-shell${mobileUiV3 ? " is-v3" : ""}${hasTopBanner ? " has-top-banner" : ""}${hideTabs ? " no-tabs" : ""}`}
+      style={{ fontSize }}
+    >
       {hasTopBanner ? (
         <div className="mp-top-banners">
           {banner}
@@ -97,6 +107,36 @@ export function MobileAppShell({
       ) : null}
 
       <div className="mp-body">
+        {tab === "assistant" && mobileUiV3 && nonShell.length > 0 ? (
+          <div className="mp-v3-pulse-wrap">
+            <button
+              type="button"
+              className={`mp-v3-pulse${blockedCount > 0 ? " is-attn" : ""}`}
+              onClick={() => {
+                const firstBlocked = blockedAgents[0];
+                if (firstBlocked) openAgent(firstBlocked.key, "chat");
+                else onTab("agents");
+              }}
+            >
+              <span className="mp-v3-pulse-dot" />
+              <div className="grow" style={{ minWidth: 0 }}>
+                <div className="truncate" style={{ fontWeight: 700, fontSize: 13 }}>
+                  {blockedCount > 0
+                    ? `${blockedCount} 个任务等你批准 · 其余 ${Math.max(0, nonShell.length - blockedCount)} 个运行中`
+                    : workingCount > 0
+                      ? `${onlineHostsCount} 台电脑在线 · ${workingCount} 个 Agent 正在推进`
+                      : `${onlineHostsCount} 台电脑在线 · 共 ${nonShell.length} 个 Agent 待命`}
+                </div>
+                <div className="faint truncate" style={{ fontSize: 11.5 }}>
+                  {blockedAgents[0]
+                    ? `${devices[blockedAgents[0].deviceId]?.name ?? ""} · ${blockedAgents[0].title || blockedAgents[0].harness}`
+                    : "点按直达 Agents 列表"}
+                </div>
+              </div>
+              <ChevronRight size={15} className="faint" />
+            </button>
+          </div>
+        ) : null}
         <Suspense fallback={<MobileFallback />}>
           {tab === "assistant" ? <AssistantView onOpenAgent={(k) => openAgent(k, "chat")} /> : null}
 
@@ -195,6 +235,9 @@ export function MobileAppShell({
                   <Icon size={20} />
                   {"badge" in item && item.badge ? (
                     <span className="mp-tab-badge num">{item.badge > 99 ? "99+" : item.badge}</span>
+                  ) : null}
+                  {mobileUiV3 && item.id === "devices" && onlineHostsCount > 0 ? (
+                    <span className="mp-tab-online-dot" aria-hidden />
                   ) : null}
                 </div>
                 <span className="mp-tab-label">{item.label}</span>

@@ -85,6 +85,8 @@ export interface AppSettings {
   onboarding: "new" | "later" | "done";
   /** Interactive first-run sandbox tutorial status: 0=unseen, 1=in-progress/dismissed, 2=completed (synced to relay). */
   tutorialStatus: TutorialStatus;
+  /** Opt-in experimental Mobile/H5 UI v3 (focused Agents hub, floating capsule tabbar, Muse assistant pulse). */
+  mobileUiV3: boolean;
 }
 
 export type SidebarAgentGrouping = "status" | "space" | "recent";
@@ -178,6 +180,7 @@ function persistPrefs(s: AppSettings): void {
     showSidebarTopology: s.showSidebarTopology,
     onboarding: s.onboarding,
     tutorialStatus: s.tutorialStatus,
+    mobileUiV3: s.mobileUiV3,
   });
   try {
     window.PocketHarmony?.setPref?.(PREF_KEY, payload);
@@ -306,6 +309,7 @@ export const settingsStore = createStore<AppSettings>({
         ? "done"
         : "new",
   tutorialStatus: normalizeTutorialStatus(saved.tutorialStatus),
+  mobileUiV3: typeof saved.mobileUiV3 === "boolean" ? saved.mobileUiV3 : false,
 });
 
 export function updateSettings(patch: Partial<AppSettings>): void {

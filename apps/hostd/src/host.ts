@@ -4463,11 +4463,27 @@ export class Host {
         throw new RpcFailure("conflict", "Agent 正在等待确认，请先处理当前提示后再回退");
       }
       const mode = p?.mode;
-      if (mode !== "native_tui" && mode !== "context_reset_replay") {
-        throw new RpcFailure("bad_request", "mode must be native_tui or context_reset_replay");
+      if (
+        mode !== "native_tui" &&
+        mode !== "native_tree" &&
+        mode !== "native_undo" &&
+        mode !== "native_restore" &&
+        mode !== "context_reset_replay"
+      ) {
+        throw new RpcFailure(
+          "bad_request",
+          "mode must be native_tui, native_tree, native_undo, native_restore, or context_reset_replay",
+        );
       }
       const capInfo = getRewindCapabilityInfo(a.harness);
       const restoredText = typeof p?.messageText === "string" ? p.messageText.slice(0, 20_000) : undefined;
+      const makeTransport = () =>
+        a.source === "hc"
+          ? this.hc
+          : {
+              send: (localId: string, text: string, enter = true) => this.herdr.send(localId, text, enter),
+              keys: (localId: string, keys: string[]) => this.herdr.keys(localId, keys),
+            };
 
       if (mode === "native_tui") {
         if (!capInfo.supportsNativeTui) {
@@ -4477,14 +4493,7 @@ export class Host {
           );
         }
         return await this.enqueueSerializedTask(a, "/rewind", async () => {
-          const transport =
-            a.source === "hc"
-              ? this.hc
-              : {
-                  send: (localId: string, text: string, enter = true) => this.herdr.send(localId, text, enter),
-                  keys: (localId: string, keys: string[]) => this.herdr.keys(localId, keys),
-                };
-          const { commandCapture, commandEffect } = await executeSlashCommand(transport, a.localId, a, "/rewind", {
+          const { commandCapture, commandEffect } = await executeSlashCommand(makeTransport(), a.localId, a, "/rewind", {
             keepInteractivePickersOpen: true,
             captureScreen: a.source === "hc",
             prevSessionKey: a.sessionKey,
@@ -4507,18 +4516,106 @@ export class Host {
         });
       }
 
-      // `context_reset_replay`: cleanly reset context with the harness's supported reset command (`/clear` or `/new`),
+      if (mode === "native_tree") {
+        if (!capInfo.treeCommand) {
+          throw new RpcFailure("unsupported", `${a.harness} 不支持原生分支树 /tree`);
+        }
+        const treeCmd = capInfo.treeCommand;
+        return await this.enqueueSerializedTask(a, treeCmd, async () => {
+          const { commandCapture, commandEffect } = await executeSlashCommand(makeTransport(), a.localId, a, treeCmd, {
+            keepInteractivePickersOpen: true,
+            captureScreen: a.source === "hc",
+            prevSessionKey: a.sessionKey,
+            clearPrompt: a.source === "hc",
+          });
+          this.falseWorkingByAgent.delete(a.key);
+          const panelOpen = commandCapture?.panelState === "interactive_open" || commandEffect?.kind === "interactive_open";
+          if (panelOpen) {
+            this.subscreenByAgent.set(a.key, "viewer");
+            this.publish();
+          }
+          return {
+            ok: true as const,
+            mode: "native_tree" as const,
+            capability: capInfo.capability,
+            command: treeCmd,
+            ...(restoredText !== undefined ? { restoredText } : {}),
+            panelState: panelOpen ? ("interactive_open" as const) : ("none" as const),
+          };
+        });
+      }
+
+      if (mode === "native_undo") {
+        if (!capInfo.undoCommand) {
+          throw new RpcFailure("unsupported", `${a.harness} 不支持原生撤销 /undo`);
+        }
+        let steps = 1;
+        if (p?.undoSteps !== undefined) {
+          if (typeof p.undoSteps !== "number" || !Number.isInteger(p.undoSteps) || p.undoSteps < 1 || p.undoSteps > 50) {
+            throw new RpcFailure("bad_request", "undoSteps must be an integer between 1 and 50");
+          }
+          steps = p.undoSteps;
+        }
+        const undoCmd = capInfo.supportsUndoSteps && steps > 1 ? `${capInfo.undoCommand} ${steps}` : capInfo.undoCommand;
+        return await this.enqueueSerializedTask(a, undoCmd, async () => {
+          const { commandCapture, commandEffect } = await executeSlashCommand(makeTransport(), a.localId, a, undoCmd, {
+            keepInteractivePickersOpen: true,
+            captureScreen: a.source === "hc",
+            prevSessionKey: a.sessionKey,
+            clearPrompt: a.source === "hc",
+          });
+          this.falseWorkingByAgent.delete(a.key);
+          const panelOpen = commandCapture?.panelState === "interactive_open" || commandEffect?.kind === "interactive_open";
+          if (panelOpen) {
+            this.subscreenByAgent.set(a.key, "viewer");
+            this.publish();
+          }
+          return {
+            ok: true as const,
+            mode: "native_undo" as const,
+            capability: capInfo.capability,
+            command: undoCmd,
+            ...(restoredText !== undefined ? { restoredText } : {}),
+            boundaryTs: commandEffect?.boundaryTs || Date.now(),
+            panelState: panelOpen ? ("interactive_open" as const) : ("none" as const),
+          };
+        });
+      }
+
+      if (mode === "native_restore") {
+        if (!capInfo.restoreCommand) {
+          throw new RpcFailure("unsupported", `${a.harness} 不支持原生文件检查点恢复`);
+        }
+        const restoreCmd = capInfo.restoreCommand;
+        return await this.enqueueSerializedTask(a, restoreCmd, async () => {
+          const { commandCapture, commandEffect } = await executeSlashCommand(makeTransport(), a.localId, a, restoreCmd, {
+            keepInteractivePickersOpen: true,
+            captureScreen: a.source === "hc",
+            prevSessionKey: a.sessionKey,
+            clearPrompt: a.source === "hc",
+          });
+          this.falseWorkingByAgent.delete(a.key);
+          const panelOpen = commandCapture?.panelState === "interactive_open" || commandEffect?.kind === "interactive_open";
+          if (panelOpen) {
+            this.subscreenByAgent.set(a.key, "viewer");
+            this.publish();
+          }
+          return {
+            ok: true as const,
+            mode: "native_restore" as const,
+            capability: capInfo.capability,
+            command: restoreCmd,
+            ...(restoredText !== undefined ? { restoredText } : {}),
+            panelState: panelOpen ? ("interactive_open" as const) : ("none" as const),
+          };
+        });
+      }
+
+      // `context_reset_replay`: cleanly reset context with the harness's supported reset command (`/clear`, `/new`, or `/newtask`),
       // NEVER sending unsupported raw `/rewind` text to PTY.
       const resetCmd = capInfo.resetCommand;
       return await this.enqueueSerializedTask(a, resetCmd, async () => {
-        const transport =
-          a.source === "hc"
-            ? this.hc
-            : {
-                send: (localId: string, text: string, enter = true) => this.herdr.send(localId, text, enter),
-                keys: (localId: string, keys: string[]) => this.herdr.keys(localId, keys),
-              };
-        const { commandEffect } = await executeSlashCommand(transport, a.localId, a, resetCmd, {
+        const { commandEffect } = await executeSlashCommand(makeTransport(), a.localId, a, resetCmd, {
           keepInteractivePickersOpen: false,
           captureScreen: a.source === "hc",
           prevSessionKey: a.sessionKey,

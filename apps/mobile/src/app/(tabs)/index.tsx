@@ -14,10 +14,10 @@ import { AgentLink, NoticeBubble } from "../../components/notice";
 import { RemindersSheet } from "../../components/reminders";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
 import { PocketButton, PocketDialog } from "../../components/pocket";
-import { useFocusEffect, useIsFocused } from "expo-router";
+import { router, useFocusEffect, useIsFocused } from "expo-router";
 import { clearAssistant, decideAction, loadAssistant, sendToAssistant, setAssistantWatching, useAssistant } from "../../lib/assistant";
 import { dismissCallMessage, startCall, useVoice } from "../../lib/voice";
-import { findAgent, useLive, useSettings } from "../../lib/store";
+import { allAgents, findAgent, useLive, useSettings } from "../../lib/store";
 import { fixCjkEmphasis, hasList } from "../../lib/markdown";
 import { computeComposerBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
 import { isMockServer } from "../../lib/mock";
@@ -45,7 +45,17 @@ export default function AssistantScreen() {
   const error = useAssistant((s) => s.error);
   const reminders = useAssistant((s) => s.reminders);
   const link = useLive((s) => s.link);
+  const devices = useLive((s) => s.devices);
+  const agentsMap = useLive((s) => s.agents);
   const server = useSettings((s) => s.server);
+  const mobileUiV3 = useSettings((s) => s.mobileUiV3);
+  const pulse = useMemo(() => {
+    const nonShell = allAgents(agentsMap).filter((a) => !a.isShell);
+    const blocked = nonShell.filter((a) => devices[a.deviceId]?.online && a.status === "blocked");
+    const working = nonShell.filter((a) => devices[a.deviceId]?.online && a.status === "working");
+    const onlineHosts = Object.values(devices).filter((d) => d.kind === "host" && d.online).length;
+    return { total: nonShell.length, blocked, workingCount: working.length, onlineHosts };
+  }, [agentsMap, devices]);
   const call = useVoice((s) => s.status);
   const callMessage = useVoice((s) => s.message);
   const [sending, setSending] = useState(false);
@@ -150,6 +160,46 @@ export default function AssistantScreen() {
         </View>
         <IconTile icon="newChat" tone="plain" size={40} onPress={() => setConfirmClear(true)} a11y="开始新对话" />
       </View>
+
+      {mobileUiV3 && pulse.total > 0 ? (
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => {
+            const first = pulse.blocked[0];
+            if (first) router.push({ pathname: "/agent/[key]", params: { key: first.key, tab: "chat" } });
+            else router.navigate("/agents");
+          }}
+          style={({ pressed }) => ({
+            marginLeft: padLeft,
+            marginRight: padRight,
+            marginBottom: space.xs,
+            paddingHorizontal: 12,
+            paddingVertical: 10,
+            borderRadius: 15,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 10,
+            backgroundColor: pulse.blocked.length > 0 ? p.accentContainer : pressed ? p.surface3 : p.surface,
+            borderWidth: 1,
+            borderColor: pulse.blocked.length > 0 ? p.accentBorder : p.divider,
+          })}
+        >
+          <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: pulse.blocked.length > 0 ? p.primary : p.mint }} />
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: pulse.blocked.length > 0 ? p.accentText : p.ink }}>
+              {pulse.blocked.length > 0
+                ? `${pulse.blocked.length} 个任务等你批准 · 其余 ${Math.max(0, pulse.total - pulse.blocked.length)} 个运行中`
+                : pulse.workingCount > 0
+                  ? `${pulse.onlineHosts} 台电脑在线 · ${pulse.workingCount} 个 Agent 正在推进`
+                  : `${pulse.onlineHosts} 台电脑在线 · 共 ${pulse.total} 个 Agent 待命`}
+            </Text>
+            <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>
+              {pulse.blocked[0] ? `${devices[pulse.blocked[0].deviceId]?.name ?? ""} · ${pulse.blocked[0].title || pulse.blocked[0].harness}` : "点按直达 Agents 列表"}
+            </Text>
+          </View>
+          <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
+        </Pressable>
+      ) : null}
 
       {error ? (
         <Card flat style={{ marginLeft: padLeft, marginRight: padRight, padding: space.md, backgroundColor: p.errorContainer }}>
@@ -462,6 +512,7 @@ function Composer({
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const textScale = useSettings((x) => x.textScale);
+  const mobileUiV3 = useSettings((x) => x.mobileUiV3);
   const focused = useIsFocused();
   const { keyboardOpen } = useKeyboardState();
   const [text, setText] = useState("");
@@ -478,7 +529,7 @@ function Composer({
         gap: space.sm,
         marginLeft: padLeft,
         marginRight: padRight,
-        marginBottom: focused && keyboardOpen ? space.xs : space.sm,
+        marginBottom: focused && keyboardOpen ? space.xs : mobileUiV3 ? 80 : space.sm,
         backgroundColor: p.surface,
         borderWidth: 1,
         borderColor: p.divider,

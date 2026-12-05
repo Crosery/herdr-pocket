@@ -15,6 +15,7 @@ import { PocketActionSheet, PocketDialog, PocketSearch, PocketSegmented, type Sh
 import { LiveMascot } from "../../components/LiveMascot";
 import { CuteIcon } from "../../components/icons";
 import { Sidebar, useSidebar } from "../../components/Sidebar";
+import { AgentsHubV3 } from "../../components/AgentsHubV3";
 import { CreateAgentSheet, type CreateTarget } from "../../components/CreateAgentSheet";
 import { allAgents, useLive, useSettings } from "../../lib/store";
 import { agentSpace, agentTitle, greeting } from "../../lib/format";
@@ -182,6 +183,12 @@ function countsLine(c: Record<AgentStatus, number>): string {
 }
 
 export default function AgentsHub() {
+  const mobileUiV3 = useSettings((s) => s.mobileUiV3);
+  if (mobileUiV3) return <AgentsHubV3 />;
+  return <ClassicAgentsHub />;
+}
+
+function ClassicAgentsHub() {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const { host } = useLocalSearchParams<{ host?: string }>();

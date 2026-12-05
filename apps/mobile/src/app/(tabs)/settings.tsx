@@ -45,6 +45,7 @@ export default function SettingsScreen() {
   // changing one redraws its own card, not the whole page.
   const server = useSettings((x) => x.server);
   const deviceName = useSettings((x) => x.deviceName);
+  const mobileUiV3 = useSettings((x) => x.mobileUiV3);
   const link = useLive((x) => x.link);
   const rtt = useLive((x) => x.rttMs);
   const [confirm, setConfirm] = useState(false);
@@ -79,7 +80,7 @@ export default function SettingsScreen() {
 
   return (
     <PageBackground>
-      <ScrollView contentContainerStyle={{ paddingTop: insets.top + space.xl, paddingLeft: padLeft, paddingRight: padRight, paddingBottom: space.xxxl }}>
+      <ScrollView contentContainerStyle={{ paddingTop: insets.top + space.xl, paddingLeft: padLeft, paddingRight: padRight, paddingBottom: mobileUiV3 ? 112 : space.xxxl }}>
         <PageTitle sub="让小羊更合你心意">设置</PageTitle>
 
         {/* This phone: who it is, where it is connected, how the line is. */}
@@ -136,6 +137,8 @@ export default function SettingsScreen() {
 
         <SectionHeader title="外观" />
         <Card style={{ paddingVertical: space.xs }}>
+          <MobileUiV3Row />
+          <Divider />
           <Row icon="theme-light-dark" title="明暗模式" sub="浅色、深色，或跟随系统（不改字体）">
             <ThemeChoice />
           </Row>
@@ -244,6 +247,19 @@ export default function SettingsScreen() {
       <ConfigSnackbar message={null} onDismiss={() => undefined} />
       <HostToolsSheet visible={hostToolsOpen} onDismiss={() => setHostToolsOpen(false)} />
     </PageBackground>
+  );
+}
+
+function MobileUiV3Row() {
+  const mobileUiV3 = useSettings((x) => x.mobileUiV3);
+  const set = useSettings((x) => x.set);
+  return (
+    <Row
+      icon="auto-fix"
+      title="实验性新版界面（v3）"
+      sub={mobileUiV3 ? "已启用聚焦布局、悬浮胶囊底栏与小羊脉搏，关闭即刻切回经典界面" : "体验新版简洁布局、悬浮胶囊底栏与 Muse 风格小羊助理，随时可切回"}
+      right={<Toggle label="实验性新版界面（v3）" value={mobileUiV3} onChange={(v) => set({ mobileUiV3: v })} />}
+    />
   );
 }
 

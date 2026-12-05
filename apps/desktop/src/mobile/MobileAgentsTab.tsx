@@ -18,6 +18,7 @@ import {
 import { hasWorkingSubagents, listGroup } from "../shell/agentInfo";
 import { SpaceTileIcon } from "../shell/spaceIcon";
 import { AgentRow, CreateAgentModal } from "../views/AgentsView";
+import { MobileAgentsTabV3 } from "./MobileAgentsTabV3";
 import { MobileSidebarDrawer } from "./MobileSidebarDrawer";
 
 type GroupMode = "space" | "status";
@@ -55,6 +56,7 @@ export function MobileAgentsTab({
   const devices = liveStore.use((s) => s.devices);
   const showShells = settingsStore.use((s) => s.showShells);
   const hostFilterSaved = settingsStore.use((s) => s.hostFilter);
+  const mobileUiV3 = settingsStore.use((s) => s.mobileUiV3);
   const dark = settingsStore.use((s) => s.theme) === "dark";
 
   const [statusFilter, setStatusFilter] = useState<AgentStatus | null>(null);
@@ -250,6 +252,10 @@ export function MobileAgentsTab({
       />
     );
   };
+
+  if (mobileUiV3) {
+    return <MobileAgentsTabV3 onSelectAgent={onSelectAgent} onOpenDevices={onOpenDevices} />;
+  }
 
   return (
     <>

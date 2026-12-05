@@ -10,11 +10,14 @@ import { usePalette } from "../../theme/theme";
 import { fonts } from "../../theme/tokens";
 
 /** Tab icon; the open tab sits in a soft pink pill. */
-function TabIcon({ name, focused, color }: { name: CuteIconName; focused: boolean; color: string }) {
+function TabIcon({ name, focused, color, onlineDot }: { name: CuteIconName; focused: boolean; color: string; onlineDot?: boolean }) {
   const p = usePalette();
   return (
     <View style={{ width: 54, height: 30, borderRadius: 15, alignItems: "center", justifyContent: "center", backgroundColor: focused ? p.accentContainer : "transparent" }}>
       <CuteIcon name={name} size={22} color={color} fill={focused ? (p.dark ? p.surface : "#FFFFFF") : "none"} strokeWidth={2} />
+      {onlineDot ? (
+        <View style={{ position: "absolute", right: 11, top: 3, width: 7, height: 7, borderRadius: 4, backgroundColor: p.mint, borderWidth: 1.5, borderColor: p.surface }} />
+      ) : null}
     </View>
   );
 }
@@ -35,10 +38,40 @@ function TabButton({ ref: _ref, href: _href, android_ripple: _ripple, pressColor
 export default function TabsLayout() {
   const p = usePalette();
   const server = useSettings((s) => s.server);
+  const mobileUiV3 = useSettings((s) => s.mobileUiV3);
   const needsYou = useLive((s) => allAgents(s.agents).filter((a) => a.status === "blocked").length);
+  const onlineHostsCount = useLive((s) => Object.values(s.devices).filter((d) => d.kind === "host" && d.online).length);
   // Waiting for a yes/no, plus what the assistant said on its own while this tab was not open.
   const pendingActions = useAssistant((s) => s.items.filter((i) => i.action?.state === "pending").length + s.unread);
   if (!server) return <Redirect href="/connect" />;
+
+  const tabBarStyle = mobileUiV3
+    ? {
+        position: "absolute" as const,
+        left: 14,
+        right: 14,
+        bottom: 12,
+        height: 60,
+        paddingBottom: 6,
+        paddingTop: 5,
+        borderRadius: 30,
+        borderTopWidth: 1,
+        borderWidth: 1,
+        borderColor: p.divider,
+        borderTopColor: p.divider,
+        backgroundColor: p.surface,
+        shadowColor: p.shadow,
+        shadowOpacity: p.dark ? 0.35 : 0.14,
+        shadowRadius: 18,
+        shadowOffset: { width: 0, height: 8 },
+        elevation: 8,
+      }
+    : {
+        borderTopWidth: StyleSheet.hairlineWidth,
+        borderTopColor: p.divider,
+        backgroundColor: p.surface,
+        elevation: 0,
+      };
 
   return (
     <>
@@ -50,12 +83,7 @@ export default function TabsLayout() {
           tabBarActiveTintColor: p.accentText,
           tabBarInactiveTintColor: p.faint,
           tabBarLabelStyle: { fontFamily: fonts.bodyBold, fontSize: 11, marginTop: 2 },
-          tabBarStyle: {
-            borderTopWidth: StyleSheet.hairlineWidth,
-            borderTopColor: p.divider,
-            backgroundColor: p.surface,
-            elevation: 0,
-          },
+          tabBarStyle,
         }}
       >
         <Tabs.Screen
@@ -78,7 +106,12 @@ export default function TabsLayout() {
         />
         <Tabs.Screen
           name="devices"
-          options={{ title: "设备", tabBarIcon: ({ color, focused }) => <TabIcon name="laptop" focused={focused} color={color as string} /> }}
+          options={{
+            title: "设备",
+            tabBarIcon: ({ color, focused }) => (
+              <TabIcon name="laptop" focused={focused} color={color as string} onlineDot={mobileUiV3 && onlineHostsCount > 0} />
+            ),
+          }}
         />
         <Tabs.Screen
           name="settings"

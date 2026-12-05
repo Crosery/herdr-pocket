@@ -835,18 +835,63 @@ export interface RestoreResumeResult {
 /** Per-harness conversation turn-checkpoint rewind strategy. */
 export type RewindCapability = "native_tui_rewind" | "native_tree_branch" | "context_reset_replay";
 
+/** Explicit rewind execution modes supported by `session.rewind` RPC. */
+export type RewindMode =
+  | "native_tui"
+  | "native_tree"
+  | "native_undo"
+  | "native_restore"
+  | "context_reset_replay";
+
 export interface RewindCapabilityInfo {
   capability: RewindCapability;
   /** Native interactive TUI command when supported (e.g. `"/rewind"` or `"/tree"`). */
   nativeCommand?: "/rewind" | "/tree";
   /** Clean context reset command for `context_reset_replay` without ever sending broken `/rewind` to PTY. */
-  resetCommand: "/clear" | "/new";
+  resetCommand: "/clear" | "/new" | "/newtask";
+  /** True ONLY when harness natively handles `/rewind` (`mode: "native_tui"`). */
   supportsNativeTui: boolean;
+  /** Native branch-tree navigator command when supported (`mode: "native_tree"`). */
+  treeCommand?: "/tree";
+  /** Native turn-undo command when supported (`mode: "native_undo"`). */
+  undoCommand?: "/undo";
+  /** True when native `/undo` accepts a positive integer step count (`/undo N`). */
+  supportsUndoSteps?: boolean;
+  /** Native file-checkpoint restore command when supported (`mode: "native_restore"`). */
+  restoreCommand?: "/restore" | "/rollback";
 }
 
-const NATIVE_TUI_REWIND_HARNESSES = new Set(["claude", "dsh", "grok", "cursor"]);
+const NATIVE_TUI_REWIND_HARNESSES = new Set([
+  "claude",
+  "crosery",
+  "prime",
+  "commandcode",
+  "reasonix",
+  "codebuddy",
+  "workbuddy",
+  "dsh",
+  "grok",
+  "cursor",
+]);
 const NATIVE_TREE_BRANCH_HARNESSES = new Set(["omp", "pi"]);
-const NEW_RESET_HARNESSES = new Set(["codex", "antigravity", "opencode", "kilo", "crush"]);
+const TREE_CAPABLE_HARNESSES = new Set([
+  "omp",
+  "pi",
+  "claude",
+  "crosery",
+  "prime",
+  "commandcode",
+  "reasonix",
+  "dsh",
+]);
+const UNDO_CAPABLE_HARNESSES = new Set(["hermes", "opencode", "kilo", "crush", "grok", "aider"]);
+const UNDO_STEPS_HARNESSES = new Set(["hermes"]);
+const RESTORE_CAPABLE_HARNESSES: Readonly<Record<string, "/restore" | "/rollback">> = {
+  gemini: "/restore",
+  hermes: "/rollback",
+};
+const NEWTASK_RESET_HARNESSES = new Set(["cline", "roo"]);
+const NEW_RESET_HARNESSES = new Set(["codex", "antigravity", "opencode", "kilo", "crush", "amp", "hermes"]);
 
 /** Returns the rewind strategy supported by `harness` (never assumes unsupported harnesses handle `/rewind`). */
 export function getRewindCapability(harness: string): RewindCapability {
@@ -856,18 +901,153 @@ export function getRewindCapability(harness: string): RewindCapability {
   return "context_reset_replay";
 }
 
-/** Returns detailed rewind capability metadata (native TUI command + safe context-reset command) for `harness`. */
+/** Returns detailed rewind capability metadata (native `/rewind`, `/tree`, `/undo`, `/restore`, plus safe context-reset command) for `harness`. */
 export function getRewindCapabilityInfo(harness: string): RewindCapabilityInfo {
   const canonical = canonicalUnifloHarnessId(harness) ?? harness.trim().toLowerCase();
   const capability = getRewindCapability(canonical);
-  const resetCommand: "/clear" | "/new" = NEW_RESET_HARNESSES.has(canonical) ? "/new" : "/clear";
+  const resetCommand: "/clear" | "/new" | "/newtask" = NEWTASK_RESET_HARNESSES.has(canonical)
+    ? "/newtask"
+    : NEW_RESET_HARNESSES.has(canonical)
+      ? "/new"
+      : "/clear";
+  const treeCommand = TREE_CAPABLE_HARNESSES.has(canonical) ? ("/tree" as const) : undefined;
+  const undoCommand = UNDO_CAPABLE_HARNESSES.has(canonical) ? ("/undo" as const) : undefined;
+  const supportsUndoSteps = UNDO_STEPS_HARNESSES.has(canonical) ? true : undefined;
+  const restoreCommand = Object.hasOwn(RESTORE_CAPABLE_HARNESSES, canonical)
+    ? RESTORE_CAPABLE_HARNESSES[canonical]
+    : undefined;
+  const extras = {
+    ...(treeCommand ? { treeCommand } : {}),
+    ...(undoCommand ? { undoCommand } : {}),
+    ...(supportsUndoSteps ? { supportsUndoSteps } : {}),
+    ...(restoreCommand ? { restoreCommand } : {}),
+  };
   if (capability === "native_tui_rewind") {
-    return { capability, nativeCommand: "/rewind", resetCommand, supportsNativeTui: true };
+    return { capability, nativeCommand: "/rewind", resetCommand, supportsNativeTui: true, ...extras };
   }
   if (capability === "native_tree_branch") {
-    return { capability, nativeCommand: "/tree", resetCommand, supportsNativeTui: false };
+    return { capability, nativeCommand: "/tree", resetCommand, supportsNativeTui: false, ...extras };
   }
-  return { capability, resetCommand, supportsNativeTui: false };
+  return { capability, resetCommand, supportsNativeTui: false, ...extras };
+}
+
+export interface RewindTurnSummary {
+  eventId: string;
+  text: string;
+  ts: number;
+  /** 1-based chronological turn index among rewindable user messages. */
+  turnIndex: number;
+}
+
+const REWIND_NON_TURN_SLASH_RE = /^\/(?:clear|new|newtask|reset|fresh|rewind|resume|exit|quit|logout)\b/i;
+
+/**
+ * Extracts rewindable user turns in chronological order, filtering out synthetic harness
+ * injections, blank messages, and bare session-control slash commands (`/clear`, `/rewind`, etc.).
+ */
+export function extractRewindTurns(events: readonly ConvEvent[]): RewindTurnSummary[] {
+  const out: RewindTurnSummary[] = [];
+  let turnIndex = 0;
+  for (const ev of events) {
+    if (ev.kind !== "user_message" || ev.synthetic) continue;
+    const text = ev.text.trim();
+    if (!text) continue;
+    if (REWIND_NON_TURN_SLASH_RE.test(text) && !text.includes("\n")) continue;
+    turnIndex += 1;
+    out.push({
+      eventId: ev.id,
+      text,
+      ts: ev.ts,
+      turnIndex,
+    });
+  }
+  return out;
+}
+
+export interface RewindTargetMatch {
+  turn: RewindTurnSummary | null;
+  /** How many turns back from the latest turn (`1` = latest turn). Useful for `/undo N`. */
+  stepsBack: number;
+  /** Optional non-numeric filter seed when user passed `/rewind <keyword>`. */
+  filterQuery: string;
+  matchedBy: "default" | "steps_back" | "turn_index" | "keyword" | "none";
+}
+
+/**
+ * Resolves `/rewind <args>` against chronological `turns` (oldest -> newest):
+ * - `""` / `"last"` / `"prev"` / `"latest"` / `"上一轮"` -> latest turn (`stepsBack: 1`)
+ * - `"N"` or `"-N"` (e.g. `2`, `-2`) -> `N` turns back from latest (clamped to `[1, turns.length]`)
+ * - `"#N"` (e.g. `#3`) -> exact 1-based `turnIndex === N` (clamped if out of bounds)
+ * - `"<keyword>"` -> most recent turn whose text contains `<keyword>` (case-insensitive)
+ */
+export function resolveRewindTurnTarget(
+  turns: readonly RewindTurnSummary[],
+  rawArgs?: string | null,
+): RewindTargetMatch {
+  const args = (rawArgs ?? "").trim();
+  if (turns.length === 0) {
+    return { turn: null, stepsBack: 1, filterQuery: args, matchedBy: "none" };
+  }
+  const latest = turns[turns.length - 1]!;
+  if (!args || /^(?:last|prev|latest|上一轮|最近)$/i.test(args)) {
+    return { turn: latest, stepsBack: 1, filterQuery: "", matchedBy: "default" };
+  }
+
+  const hashMatch = /^#(\d+)$/.exec(args);
+  if (hashMatch) {
+    const requested = Math.max(1, Number.parseInt(hashMatch[1]!, 10));
+    const idx = Math.min(turns.length - 1, requested - 1);
+    const turn = turns[idx]!;
+    return { turn, stepsBack: turns.length - idx, filterQuery: "", matchedBy: "turn_index" };
+  }
+
+  const numMatch = /^-?(\d+)$/.exec(args);
+  if (numMatch) {
+    const requested = Math.max(1, Number.parseInt(numMatch[1]!, 10));
+    const clampedSteps = Math.min(turns.length, requested);
+    const idx = turns.length - clampedSteps;
+    const turn = turns[idx]!;
+    return { turn, stepsBack: clampedSteps, filterQuery: "", matchedBy: "steps_back" };
+  }
+
+  const needle = args.toLowerCase();
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    if (turns[i]!.text.toLowerCase().includes(needle)) {
+      return { turn: turns[i]!, stepsBack: turns.length - i, filterQuery: args, matchedBy: "keyword" };
+    }
+  }
+  return { turn: latest, stepsBack: 1, filterQuery: args, matchedBy: "keyword" };
+}
+
+/**
+ * Builds the composer replay text for `context_reset_replay`.
+ * When `includePriorContext` is true and there are turns before `targetEventId`, prepends a
+ * compact, sanitized, bounded recap of prior turns so earlier intent is preserved across `/clear` or `/new`.
+ */
+export function buildRewindReplayPrompt(
+  turns: readonly RewindTurnSummary[],
+  targetEventId: string | null | undefined,
+  includePriorContext = false,
+): string {
+  if (!turns.length) return "";
+  const idx = targetEventId ? turns.findIndex((t) => t.eventId === targetEventId) : turns.length - 1;
+  const resolvedIdx = idx >= 0 ? idx : turns.length - 1;
+  const target = turns[resolvedIdx]!;
+  const targetText = target.text.trim();
+  if (!includePriorContext || resolvedIdx <= 0) return targetText;
+
+  const prior = turns.slice(Math.max(0, resolvedIdx - 6), resolvedIdx);
+  const lines = prior.map((t) => {
+    const oneLine = t.text
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/[\x00-\x1f\x7f]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    const clipped = oneLine.length > 160 ? `${oneLine.slice(0, 159)}…` : oneLine;
+    return `${t.turnIndex}. ${clipped}`;
+  });
+  const header = `[回退前文摘要（第 ${prior[0]!.turnIndex}–${prior[prior.length - 1]!.turnIndex} 轮，供延续上下文参考）]`;
+  return `${header}\n${lines.join("\n")}\n\n[从第 ${target.turnIndex} 轮继续]\n${targetText}`;
 }
 
 const QUICK_RESUME_RE = /^\/resume(?:[ \t]+([\s\S]*))?$/i;
@@ -1781,13 +1961,15 @@ export interface RpcMethods {
   "session.rewind": {
     params: {
       agent: string;
-      mode: "native_tui" | "context_reset_replay";
+      mode: RewindMode;
       messageText?: string;
       targetEventId?: string;
+      /** Optional step count (`1..50`) for harnesses supporting `/undo N` (e.g. Hermes). */
+      undoSteps?: number;
     };
     result: {
       ok: true;
-      mode: "native_tui" | "context_reset_replay";
+      mode: RewindMode;
       capability: RewindCapability;
       command?: string;
       restoredText?: string;

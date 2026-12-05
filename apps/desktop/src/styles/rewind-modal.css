@@ -60,10 +60,43 @@
 .rwm-cap-left {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   min-width: 0;
   font-size: calc(11.5px * var(--ts, 1));
   color: var(--muted);
+}
+
+.rwm-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.rwm-search-ic {
+  position: absolute;
+  left: 11px;
+  color: var(--faint);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.rwm-search .pk-input {
+  padding-left: 30px;
+}
+
+.rwm-prior-opt {
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+}
+
+.rwm-native-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .rwm-list {

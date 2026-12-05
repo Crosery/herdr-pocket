@@ -4,6 +4,7 @@ import {
   clampThinkingLevel,
   extractModelExplicitEffort,
   findModelOptionForModel,
+  getRewindCapabilityInfo,
   inferModelThinkingLevels,
   normalizeSwitchHarness,
   resolveThinkingLevelsForModel,
@@ -2781,15 +2782,37 @@ export const mockApi = {
       };
     }
     if (method === "session.rewind") {
-      const mode = params?.mode === "native_tui" ? ("native_tui" as const) : ("context_reset_replay" as const);
+      const targetAgent = DEMO_AGENTS.find((a) => a.key === params?.agent);
+      const capInfo = getRewindCapabilityInfo(targetAgent?.harness ?? "claude");
+      const rawMode = params?.mode;
+      const mode =
+        rawMode === "native_tui" ||
+        rawMode === "native_tree" ||
+        rawMode === "native_undo" ||
+        rawMode === "native_restore" ||
+        rawMode === "context_reset_replay"
+          ? rawMode
+          : ("context_reset_replay" as const);
+      const command =
+        mode === "native_tui"
+          ? "/rewind"
+          : mode === "native_tree"
+            ? capInfo.treeCommand ?? "/tree"
+            : mode === "native_undo"
+              ? capInfo.supportsUndoSteps && typeof params?.undoSteps === "number" && params.undoSteps > 1
+                ? `${capInfo.undoCommand ?? "/undo"} ${params.undoSteps}`
+                : capInfo.undoCommand ?? "/undo"
+              : mode === "native_restore"
+                ? capInfo.restoreCommand ?? "/restore"
+                : capInfo.resetCommand;
       return {
         ok: true as const,
         mode,
-        capability: mode === "native_tui" ? ("native_tui_rewind" as const) : ("context_reset_replay" as const),
-        command: mode === "native_tui" ? "/rewind" : "/clear",
+        capability: capInfo.capability,
+        command,
         ...(typeof params?.messageText === "string" ? { restoredText: params.messageText } : {}),
         boundaryTs: Date.now(),
-        panelState: mode === "native_tui" ? ("interactive_open" as const) : ("none" as const),
+        panelState: mode === "context_reset_replay" ? ("none" as const) : ("interactive_open" as const),
       };
     }
     if (method === "browser.status") {

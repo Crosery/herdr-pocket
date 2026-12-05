@@ -162,6 +162,7 @@ import {
   parseLeadingSlashToken,
   parseQuickResumeCommand,
   parseQuickRewindCommand,
+  resolveRewindTurnTarget,
   restoreComposerDraftWithRewind,
   type SlashCategory,
 } from "../lib/slashCommands";
@@ -716,6 +717,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const [activePortalId, setActivePortalId] = useState<string | null>(null);
   const [rewindOpen, setRewindOpen] = useState(false);
   const [rewindTargetEventId, setRewindTargetEventId] = useState<string | null>(null);
+  const [rewindInitialQuery, setRewindInitialQuery] = useState("");
   const [dismissingSubscreen, setDismissingSubscreen] = useState(false);
   const [subOptimisticNotices, setSubOptimisticNotices] = useState<SubagentOptimisticNotice[]>([]);
   const [usageOpen, setUsageOpen] = useState(false);
@@ -1810,13 +1812,14 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     );
   }, [activeSub, displayedEvents, subOptimisticNotices.length]);
   const handleRewindToMessage = useCallback(
-    (eventId?: string) => {
+    (eventId?: string, initialQuery = "") => {
       if (agent.isShell || activeSub) return;
       if (isTurnBusy) {
         toast("Agent 正在运行当前轮，请等待完成或先停止后再回退", true);
         return;
       }
       setRewindTargetEventId(eventId ?? null);
+      setRewindInitialQuery(initialQuery);
       setRewindOpen(true);
     },
     [activeSub, agent.isShell, isTurnBusy, toast],
@@ -2773,13 +2776,14 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       }
 
       const quickRewind = parseQuickRewindCommand(normalized);
-      if (quickRewind && !quickRewind.args) {
+      if (quickRewind) {
         if (isTurnBusy) {
           toast("Agent 正在运行当前轮，请等待完成或先停止后再回退", true);
           return { handled: true, text: normalized };
         }
         clearComposerInputOnly(isOverride);
-        handleRewindToMessage();
+        const matched = resolveRewindTurnTarget(rewindTurns, quickRewind.args);
+        handleRewindToMessage(matched.turn?.eventId, matched.filterQuery);
         return { handled: true, text: normalized };
       }
     }
@@ -5067,6 +5071,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         agent={agent}
         turns={rewindTurns}
         initialEventId={rewindTargetEventId}
+        initialQuery={rewindInitialQuery}
         isTurnBusy={isTurnBusy}
         onSwitchToTerminal={() => selectMode("term")}
         onRewindComplete={(res) => {

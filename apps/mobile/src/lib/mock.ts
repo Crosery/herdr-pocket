@@ -5,6 +5,7 @@
 import {
   PUT_LIMITS,
   agentKey,
+  getRewindCapabilityInfo,
   pairLink,
   rowsChange,
   type Agent,
@@ -1269,16 +1270,37 @@ export function mockLink(): Link {
           return { ok: true as const, delivery: "coordinator_relay" as const, targetLabel, queued: false };
         }
         case "session.rewind": {
-          const rp = (params ?? {}) as { mode?: "native_tui" | "context_reset_replay"; messageText?: string };
-          const mode = rp.mode === "native_tui" ? ("native_tui" as const) : ("context_reset_replay" as const);
+          const rp = (params ?? {}) as { agent?: string; mode?: string; messageText?: string; undoSteps?: number };
+          const targetAgent = agents.find((a) => a.key === rp.agent);
+          const capInfo = getRewindCapabilityInfo(targetAgent?.harness ?? "claude");
+          const mode =
+            rp.mode === "native_tui" ||
+            rp.mode === "native_tree" ||
+            rp.mode === "native_undo" ||
+            rp.mode === "native_restore" ||
+            rp.mode === "context_reset_replay"
+              ? rp.mode
+              : ("context_reset_replay" as const);
+          const command =
+            mode === "native_tui"
+              ? "/rewind"
+              : mode === "native_tree"
+                ? capInfo.treeCommand ?? "/tree"
+                : mode === "native_undo"
+                  ? capInfo.supportsUndoSteps && typeof rp.undoSteps === "number" && rp.undoSteps > 1
+                    ? `${capInfo.undoCommand ?? "/undo"} ${rp.undoSteps}`
+                    : capInfo.undoCommand ?? "/undo"
+                  : mode === "native_restore"
+                    ? capInfo.restoreCommand ?? "/restore"
+                    : capInfo.resetCommand;
           return {
             ok: true as const,
             mode,
-            capability: mode === "native_tui" ? ("native_tui_rewind" as const) : ("context_reset_replay" as const),
-            command: mode === "native_tui" ? "/rewind" : "/clear",
+            capability: capInfo.capability,
+            command,
             ...(typeof rp.messageText === "string" ? { restoredText: rp.messageText } : {}),
             boundaryTs: now(),
-            panelState: mode === "native_tui" ? ("interactive_open" as const) : ("none" as const),
+            panelState: mode === "context_reset_replay" ? ("none" as const) : ("interactive_open" as const),
           };
         }
         default:

@@ -103,6 +103,8 @@ interface SettingsState {
   voiceprint: SavedVoiceprint | null;
   /** First-run real-UI walkthrough progress synced monotonically with the relay (0=new, 1=skipped, 2=done). */
   tutorialStatus: TutorialStatus;
+  /** Opt-in experimental Mobile UI v3 (focused Agents hub, floating pill nav, Muse assistant pulse). */
+  mobileUiV3: boolean;
   hydrated: boolean;
   set: (patch: Partial<Omit<SettingsState, "set" | "hydrated">>) => void;
   signOut: () => void;
@@ -141,6 +143,7 @@ export const useSettings = create<SettingsState>()(
       voiceFirstSpeaker: false,
       voiceprint: null,
       tutorialStatus: 0,
+      mobileUiV3: false,
       hydrated: false,
       set: (patch) => set(patch),
       signOut: () =>
