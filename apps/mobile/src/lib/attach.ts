@@ -88,7 +88,7 @@ export async function sendWithPictures(
     } catch (e) {
       const err = e as RelayError;
       if (err.code === "unsupported" && /unknown method/i.test(err.message)) {
-        throw new RelayError("unsupported", "这台电脑上的 herdr-pocket 版本太旧，还收不了图片，更新后再试");
+        throw new RelayError("unsupported", "这台电脑上的 hrp 版本太旧，还收不了图片，更新后再试");
       }
       // The message was never submitted when the upload fails, even if a file made it through.
       if (err.uncertain) throw new RelayError(err.code, err.message);

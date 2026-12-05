@@ -601,7 +601,7 @@ export function MobilePortalModal({
       } catch (e) {
         const errObj = e as { code?: string; message?: string };
         if (errObj?.code === "unsupported" || /unknown method\s+portal\./i.test(String(errObj?.message ?? ""))) {
-          setErr("这台电脑的 herdr-pocket 版本较旧，暂不支持跨端窗口回传，请先更新工具");
+          setErr("这台电脑的 hrp 版本较旧，暂不支持跨端窗口回传，请先更新工具");
         } else {
           setErr(friendlyError(e));
         }

@@ -122,7 +122,7 @@ export default function ConnectScreen() {
           <Card style={{ padding: space.xl, gap: space.md }}>
             <Text style={{ fontFamily: fonts.bodyBold, color: p.ink, fontSize: 15 }}>连接这台手机</Text>
             <Text style={{ color: p.muted, fontSize: 13.5, lineHeight: 20 }}>
-              扫一下已连上的手机里“设备 → 邀请设备”的二维码，或电脑上 <Text style={{ fontFamily: fonts.mono, color: p.ink, fontSize: 13 }}>herdr-pocket pair</Text> 显示的二维码，一步连上。新服务器就扫它启动时显示的二维码。收到邀请链接的话，直接点开它。
+              扫一下已连上的手机里“设备 → 邀请设备”的二维码，或电脑上 <Text style={{ fontFamily: fonts.mono, color: p.ink, fontSize: 13 }}>hrp pair</Text> 显示的二维码，一步连上。新服务器就扫它启动时显示的二维码。收到邀请链接的话，直接点开它。
             </Text>
             <PocketButton size="lg" icon="qrcode-scan" onPress={() => router.push("/scan")}>
               扫码配对

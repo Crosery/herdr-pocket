@@ -57,15 +57,28 @@ import {
   resolveOutputContext,
   type OutputContext,
   type OutputModeFlags,
+  type PillTone,
 } from "./cliStyle.ts";
 import {
-  HRP_SKILL_LINE_COUNT,
-  HRP_SKILL_MD,
   HRP_SKILL_NAME,
   getHrpSkillStatus,
   installHrpSkill,
+  renderHrpSkillBundle,
+  syncHrpSkill,
   uninstallHrpSkill,
 } from "./hrpSkill.ts";
+import {
+  filterAndMergeDualLogs,
+  formatDualLogsAi,
+  formatDualLogsHuman,
+  mapRelayLogEntry,
+  parseLogLevel,
+  parseLogLimit,
+  parseLogSide,
+  parseSinceCutoff,
+  readLocalDualLogs,
+  type DualLogEntry,
+} from "./dualLogs.ts";
 
 // ---------------------------------------------------------------------------
 // Command & Plugin Registry (self-describing tree for help & capabilities)
@@ -91,12 +104,12 @@ const COMMAND_CATALOG: readonly CommandMeta[] = [
   { id: "config", group: "core", usage: "hrp config <subcmd>", kind: "write", summary: "管理共享 config.json", extra: "show get set unset edit keys path" },
   { id: "update", group: "core", usage: "hrp update [opts]", kind: "write", summary: "更新本机或远程主机", extra: "--check --host --all-hosts" },
   { id: "version", group: "core", usage: "hrp version [--check]", kind: "read", summary: "打印版本号并可选检查新版本" },
-  { id: "logs", group: "core", usage: "hrp logs [opts]", kind: "read", summary: "查询或实时跟踪日志", extra: "--since --device --level -f" },
+  { id: "logs", group: "core", usage: "hrp logs [opts]", kind: "read", summary: "双端日志关联分析（Desktop + hostd + Relay）", extra: "--side --since --limit --kind --level -f" },
   { id: "devices", group: "manage", usage: "hrp devices [list]", kind: "read", summary: "列出已配对设备与在线状态" },
   { id: "spaces", group: "manage", usage: "hrp spaces [list|show <id>]", kind: "read", summary: "列出或查看在线主机的工作空间" },
   { id: "agents", group: "manage", usage: "hrp agents [subcmd]", kind: "write", summary: "查看或操控跨主机 Agent", extra: "list read send keys stop" },
   { id: "capabilities", group: "manage", usage: "hrp capabilities", kind: "read", summary: "面向 AI 的结构化能力与命令树" },
-  { id: "skill", group: "manage", usage: "hrp skill <subcmd>", kind: "write", summary: "按需管理极简 hrp Skill（默认不安装）", extra: "show status install uninstall" },
+  { id: "skill", group: "manage", usage: "hrp skill <subcmd>", kind: "write", summary: "按需管理动态索引 Skill（SKILL.md + reference/*.md）", extra: "show status install sync uninstall" },
   { id: "plugin.list", group: "plugin", usage: "hrp plugin list", kind: "read", summary: "列出已注册功能插件、状态与前缀" },
   {
     id: "plugin.browser",
@@ -253,7 +266,7 @@ async function main(): Promise<void> {
     case "keys":
       return talk(cmd, rest, leadingFlags);
     case "logs":
-      return logs(leadingFlags.json && !rest.includes("--json") ? [...rest, "--json"] : rest);
+      return logs(rest, leadingFlags);
     case "open":
       return openPortalCli(rest);
     case "plugin":
@@ -332,6 +345,8 @@ async function homeOverview(leadingFlags: OutputModeFlags): Promise<void> {
       name: skillSt.name,
       lines: skillSt.lines,
       installedCount: skillSt.installedCount,
+      referenceFiles: skillSt.referenceFiles,
+      indexedPlugins: skillSt.indexedPlugins,
     },
     exitCodes: { ok: 0, fail: 1, usage: 2, auth: 4 },
   };
@@ -421,13 +436,21 @@ async function homeOverview(leadingFlags: OutputModeFlags): Promise<void> {
   process.stdout.write(`${lines.join("\n")}\n`);
 }
 
-function helpCommand(argv: string[], leadingFlags: OutputModeFlags): void {
+async function helpCommand(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
   const { flags, rest } = extractOutputFlags(argv, leadingFlags);
   const ctx = resolveOutputContext(flags);
   const topic = rest[0]?.trim().toLowerCase();
 
   if (topic === "browser") {
-    console.log(browserSubcommandHelp(rest[1], "hrp plugin browser"));
+    await renderBrowserPluginHome(
+      ctx,
+      { prefix: "hrp plugin browser", leadingFlags: flags, viaPluginNamespace: true },
+      { isHelp: true, subcommand: rest[1] },
+    );
+    return;
+  }
+  if (topic === "logs") {
+    printLogsHelp(ctx);
     return;
   }
   if (topic === "plugin" || topic === "plugins") {
@@ -514,7 +537,7 @@ function helpCommand(argv: string[], leadingFlags: OutputModeFlags): void {
     st.section("插件", "emerald", `${plugin.length} · 统一前缀 hrp plugin <name>`),
     ...plugin.map((c) => st.cmdRow(c.usage, c.summary, c.extra, 34)),
     "",
-    `${st.dim("退出码")}  ${EXIT_CODES_SUMMARY}   ${st.dim("兼容别名")} ${st.cyan("herdr-pocket")}   ${st.dim("详细子帮助: hrp help browser|plugin|skill|config")}`,
+    `${st.dim("退出码")}  ${EXIT_CODES_SUMMARY}   ${st.dim("兼容别名")} ${st.cyan("herdr-pocket")}   ${st.dim("详细子帮助: hrp help browser|plugin|skill|logs|config")}`,
   ];
   process.stdout.write(`${lines.join("\n")}\n`);
 }
@@ -1352,63 +1375,257 @@ async function agentsCommand(argv: string[], leadingFlags: OutputModeFlags): Pro
   process.stdout.write(`${lines.join("\n")}\n`);
 }
 
-async function logs(argv: string[]): Promise<void> {
-  const { values } = parseArgs({
-    args: argv,
-    options: {
-      since: { type: "string", default: "1h" },
-      device: { type: "string" },
-      kind: { type: "string" },
-      level: { type: "string" },
-      source: { type: "string" },
-      text: { type: "string" },
-      limit: { type: "string", default: "200" },
-      follow: { type: "boolean", short: "f", default: false },
-      json: { type: "boolean", default: false },
-    },
-  });
-  const cfg = needConfig();
-  const query = (after?: number) => {
-    const q = new URLSearchParams();
-    if (after) q.set("after", String(after));
-    else q.set("since", values.since!);
-    for (const k of ["device", "kind", "level", "source", "text"] as const) if (values[k]) q.set(k, values[k]!);
-    q.set("limit", after ? "1000" : values.limit!);
-    return `/v1/logs?${q}`;
-  };
-  const print = (e: LogEntry) => {
-    if (values.json) {
-      console.log(JSON.stringify(e));
-      return;
-    }
-    const t = new Date(e.ts).toLocaleString("zh-CN", { hour12: false, month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
-    const who = e.source === "relay" ? "relay" : `${e.source}/${e.deviceName ?? e.device ?? "?"}`;
-    const data = e.data ? `  ${Object.entries(e.data).map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`).join(" ")}` : "";
-    console.log(`${t} ${e.level.toUpperCase().padEnd(5)} ${who} ${e.kind}: ${e.msg}${data}`);
-  };
-  let { entries } = await http<{ entries: LogEntry[] }>(cfg.server, query(), { token: cfg.token });
-  for (const e of entries) print(e);
-  if (!values.follow) {
-    if (!entries.length) console.error(`no log lines since ${values.since}.`);
+function printLogsHelp(ctx: OutputContext): void {
+  const examples = [
+    "hrp logs --side both --since 15m --limit 50",
+    "hrp logs --side local --level warn --limit 30 --ai",
+    "hrp logs --side both --kind ui.page --since 15m --json",
+    "hrp logs --side relay -f",
+  ];
+  if (ctx.mode === "json") {
+    printJsonEnvelope(
+      "logs help",
+      {
+        usage: "hrp logs [--side local|relay|both] [--limit N] [--since 15m] [--kind <prefix>] [--level debug|info|warn|error] [--source <src>] [--device <id>] [--text <q>] [-f] [--json|--ai|--human]",
+        defaults: { side: "both", limit: 50, since: "1h" },
+        sources: ["desktop", "hostd", "relay"],
+        examples,
+      },
+      { next: examples.slice(0, 2) },
+    );
     return;
   }
-  let last = entries.length ? entries[entries.length - 1]!.id : 0;
-  if (!last) {
-    // Nothing yet: follow from the newest line there is.
-    const newest = await http<{ entries: LogEntry[] }>(cfg.server, "/v1/logs?since=14d&limit=1", { token: cfg.token });
-    last = newest.entries[0]?.id ?? 0;
+  if (ctx.mode === "ai") {
+    process.stdout.write(
+      [
+        "hrp logs · dual-side diagnostics (desktop + hostd + relay)",
+        "usage: hrp logs [--side local|relay|both] [--limit 50] [--since 15m] [--kind <prefix>] [--level info|warn|error] [--source <src>] [--text <q>] [-f] [--json|--ai|--human]",
+        "sources: desktop (herdr-pocket-desktop.log) | hostd (hostd.log) | relay (/v1/logs)",
+        `next: ${examples.slice(0, 3).join(" | ")}`,
+      ].join("\n") + "\n",
+    );
+    return;
   }
-  for (;;) {
-    await new Promise((r) => setTimeout(r, 3000));
-    try {
-      ({ entries } = await http<{ entries: LogEntry[] }>(cfg.server, query(last), { token: cfg.token }));
-    } catch (e) {
-      console.error(`(${e instanceof Error ? e.message : String(e)}; retrying)`);
-      continue;
+  const st = createStyle(ctx);
+  const lines = [
+    st.section("双端日志分析", "cyan", "desktop · hostd · relay"),
+    st.cmdRow("--side local|relay|both", "日志来源范围（默认 both，按时间归并）", undefined, 30),
+    st.cmdRow("--limit <N>", "返回最新 N 条（默认 50，上限 2000）", undefined, 30),
+    st.cmdRow("--since <15m|1h|7d|all>", "时间窗口（默认 1h）", undefined, 30),
+    st.cmdRow("--kind <prefix>", "按事件类别前缀过滤（如 ui.page / browser）", undefined, 30),
+    st.cmdRow("--level debug|info|warn|error", "最低日志级别", undefined, 30),
+    st.cmdRow("--source / --device / --text", "按来源、设备或关键字筛选", undefined, 30),
+    st.cmdRow("-f, --follow", "持续跟踪 Relay 新增日志", undefined, 30),
+    "",
+    `${st.dim("示例")}  ${st.cyan(examples[0]!)}   ${st.dim("·")}   ${st.cyan(examples[1]!)}`,
+  ];
+  process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+async function logs(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
+  const { flags, rest } = extractOutputFlags(argv, leadingFlags);
+  const ctx = resolveOutputContext(flags);
+
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: rest,
+      allowPositionals: false,
+      options: {
+        side: { type: "string", default: "both" },
+        since: { type: "string", default: "1h" },
+        device: { type: "string" },
+        kind: { type: "string" },
+        level: { type: "string" },
+        source: { type: "string" },
+        text: { type: "string" },
+        limit: { type: "string", default: "50" },
+        follow: { type: "boolean", short: "f", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    });
+  } catch (err) {
+    failCtx(ctx, "logs", "usage", (err as Error).message, EXIT_USAGE, ["hrp logs --help"]);
+  }
+
+  const { values } = parsed;
+  if (values.help) {
+    printLogsHelp(ctx);
+    return;
+  }
+
+  let side;
+  let level;
+  let limit;
+  let cutoffMs;
+  try {
+    side = parseLogSide(values.side);
+    level = parseLogLevel(values.level);
+    limit = parseLogLimit(values.limit, 50);
+    cutoffMs = parseSinceCutoff(values.since);
+  } catch (err) {
+    failCtx(ctx, "logs", "usage", (err as Error).message, EXIT_USAGE, ["hrp logs --help"]);
+  }
+
+  const batches: DualLogEntry[][] = [];
+  const warnings: string[] = [];
+  let localPaths: ReturnType<typeof readLocalDualLogs>["paths"] | null = null;
+  let relayLastId = 0;
+
+  if (side === "local" || side === "both") {
+    const local = readLocalDualLogs();
+    localPaths = local.paths;
+    batches.push(local.entries);
+    warnings.push(...local.warnings);
+  }
+
+  const buildRelayQuery = (after?: number) => {
+    const q = new URLSearchParams();
+    if (after) q.set("after", String(after));
+    else q.set("since", values.since === "all" || values.since === "0" ? "14d" : values.since!);
+    if (values.device) q.set("device", values.device);
+    if (values.kind) q.set("kind", values.kind);
+    if (level) q.set("level", level);
+    if (values.text) q.set("text", values.text);
+    // Only pass `--source` to Relay when it is not a local-only tag (`desktop`/`hostd`).
+    if (values.source && values.source !== "desktop" && values.source !== "hostd") {
+      q.set("source", values.source);
     }
-    for (const e of entries) print(e);
-    if (entries.length) last = entries[entries.length - 1]!.id;
+    q.set("limit", after ? "1000" : String(Math.min(500, Math.max(limit * 2, 100))));
+    return `/v1/logs?${q}`;
+  };
+
+  let cfg: HostConfig | null = null;
+  if (side === "relay" || side === "both") {
+    cfg = loadConfig();
+    if (!cfg) {
+      if (side === "relay") {
+        needConfig(ctx, "logs");
+      } else {
+        warnings.push("relay not configured in hostd.json (showing local logs only)");
+      }
+    } else {
+      try {
+        const res = await http<{ entries: LogEntry[] }>(cfg.server, buildRelayQuery(), { token: cfg.token });
+        const relayList = Array.isArray(res.entries) ? res.entries : [];
+        if (relayList.length) relayLastId = relayList[relayList.length - 1]!.id;
+        batches.push(relayList.map(mapRelayLogEntry));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (side === "relay") {
+          failCtx(ctx, "logs", "relay_unreachable", msg, EXIT_FAIL, ["hrp logs --side local"]);
+        }
+        warnings.push(`relay unavailable: ${msg}`);
+      }
+    }
   }
+
+  const merged = filterAndMergeDualLogs(batches, {
+    cutoffMs,
+    level,
+    kind: values.kind,
+    source: values.source,
+    text: values.text,
+    limit,
+  });
+
+  if (values.follow) {
+    const printStreamLine = (e: DualLogEntry) => {
+      if (ctx.mode === "json") {
+        console.log(JSON.stringify(e));
+        return;
+      }
+      const t = new Date(e.ts).toLocaleString("zh-CN", {
+        hour12: false,
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      });
+      const who = e.subsource && e.subsource !== e.source ? `${e.source}/${e.subsource}` : e.source;
+      const data = e.data
+        ? `  ${Object.entries(e.data).map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`).join(" ")}`
+        : "";
+      console.log(`${t} ${e.level.toUpperCase().padEnd(5)} ${who} ${e.kind}: ${e.msg}${data}`);
+    };
+    for (const e of merged) printStreamLine(e);
+    if (side === "local" || !cfg) {
+      if (!cfg && side !== "local") {
+        console.error("relay not configured; cannot follow relay logs.");
+      }
+      return;
+    }
+    if (!relayLastId) {
+      const newest = await http<{ entries: LogEntry[] }>(cfg.server, "/v1/logs?since=14d&limit=1", { token: cfg.token }).catch(() => ({ entries: [] }));
+      relayLastId = newest.entries[0]?.id ?? 0;
+    }
+    for (;;) {
+      await new Promise((r) => setTimeout(r, 3000));
+      let nextEntries: LogEntry[] = [];
+      try {
+        ({ entries: nextEntries } = await http<{ entries: LogEntry[] }>(cfg.server, buildRelayQuery(relayLastId), {
+          token: cfg.token,
+        }));
+      } catch (e) {
+        console.error(`(${e instanceof Error ? e.message : String(e)}; retrying)`);
+        continue;
+      }
+      for (const raw of nextEntries) {
+        const mapped = mapRelayLogEntry(raw);
+        if (values.kind && !mapped.kind.toLowerCase().startsWith(values.kind.toLowerCase())) continue;
+        printStreamLine(mapped);
+      }
+      if (nextEntries.length) relayLastId = nextEntries[nextEntries.length - 1]!.id;
+    }
+  }
+
+  const next = [
+    side === "local" ? "hrp logs --side both --since 15m --ai" : "hrp logs --side local --limit 30 --ai",
+    "hrp logs --level warn --since 15m --ai",
+  ];
+
+  if (ctx.mode === "json") {
+    const counts = { total: merged.length, desktop: 0, hostd: 0, relay: 0 };
+    for (const e of merged) counts[e.source] += 1;
+    printJsonEnvelope(
+      "logs",
+      {
+        side,
+        since: values.since,
+        limit,
+        filters: {
+          level: level ?? null,
+          kind: values.kind ?? null,
+          source: values.source ?? null,
+          device: values.device ?? null,
+          text: values.text ?? null,
+        },
+        ...(localPaths
+          ? {
+              localPaths: {
+                desktop: localPaths.desktopPath,
+                desktopExists: localPaths.desktopExists,
+                hostd: localPaths.hostdPaths,
+                hostdExisting: localPaths.hostdExistingPaths,
+              },
+            }
+          : {}),
+        counts,
+        warnings,
+        entries: merged,
+      },
+      { next },
+    );
+    return;
+  }
+
+  if (ctx.mode === "ai") {
+    process.stdout.write(formatDualLogsAi({ side, since: values.since!, limit, entries: merged, warnings, next }));
+    return;
+  }
+
+  process.stdout.write(formatDualLogsHuman(ctx, { side, since: values.since!, limit, entries: merged, warnings }));
 }
 
 async function talk(cmd: "read" | "send" | "keys" | "stop", argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
@@ -1508,6 +1725,8 @@ async function capabilitiesCommand(argv: string[], leadingFlags: OutputModeFlags
       name: skillSt.name,
       lines: skillSt.lines,
       installedCount: skillSt.installedCount,
+      referenceFiles: skillSt.referenceFiles,
+      indexedPlugins: skillSt.indexedPlugins,
     },
   };
 
@@ -1664,18 +1883,22 @@ async function pluginCli(argv: string[], leadingFlags: OutputModeFlags): Promise
 }
 
 // ---------------------------------------------------------------------------
-// Minimal Opt-in Skill Command (`hrp skill show|status|install|uninstall`)
+// Dynamic Opt-in Index Skill (`hrp skill show|status|install|sync|uninstall`)
 // ---------------------------------------------------------------------------
 
 function printSkillHelp(ctx: OutputContext): void {
+  const bundle = renderHrpSkillBundle();
   if (ctx.mode === "json") {
     printJsonEnvelope("skill help", {
       name: HRP_SKILL_NAME,
-      lines: HRP_SKILL_LINE_COUNT,
+      lines: bundle.lines,
+      referenceFiles: bundle.referenceFiles,
+      indexedPlugins: bundle.indexedPlugins,
       commands: [
         "hrp skill show [--json]",
         "hrp skill status [--harness claude|codex|agents|gemini|all] [--json]",
         "hrp skill install [--harness claude|codex|agents|gemini|all] [--json]",
+        "hrp skill sync [--harness claude|codex|agents|gemini|all] [--json]",
         "hrp skill uninstall [--harness claude|codex|agents|gemini|all] [--json]",
       ],
     });
@@ -1684,23 +1907,26 @@ function printSkillHelp(ctx: OutputContext): void {
   if (ctx.mode === "ai") {
     console.log(
       [
-        `hrp skill · minimal opt-in SKILL.md (${HRP_SKILL_LINE_COUNT} lines, never installed automatically)`,
+        `hrp skill · dynamic opt-in index SKILL.md (${bundle.lines} lines + ${bundle.referenceFiles.length} references, never auto-installed)`,
         "usage:",
         "  hrp skill show",
         "  hrp skill status [--harness claude|codex|agents|gemini|all]",
         "  hrp skill install [--harness claude|codex|agents|gemini|all]",
+        "  hrp skill sync [--harness claude|codex|agents|gemini|all]",
         "  hrp skill uninstall [--harness claude|codex|agents|gemini|all]",
+        `references: ${bundle.referenceFiles.join(", ")}`,
       ].join("\n"),
     );
     return;
   }
   const st = createStyle(ctx);
   const lines = [
-    st.section("极简 Skill", "pink", `${HRP_SKILL_LINE_COUNT} 行 · 默认不自动安装`),
-    st.cmdRow("hrp skill show", "查看极简 SKILL.md 原文（严格负向边界）", undefined, 34),
-    st.cmdRow("hrp skill status", "检查各 Harness 的安装状态与路径", undefined, 34),
-    st.cmdRow("hrp skill install [--harness ...]", "按需安装到指定或本机已有 Harness", "claude|codex|agents|gemini|all", 34),
-    st.cmdRow("hrp skill uninstall [--harness ...]", "干净移除已安装的 hrp Skill", undefined, 34),
+    st.section("动态索引 Skill", "pink", `${bundle.lines} 行入口 + ${bundle.referenceFiles.length} 个按需子索引 · 默认不自动安装`),
+    st.cmdRow("hrp skill show", "查看动态索引 SKILL.md 原文（严格负向边界）", undefined, 36),
+    st.cmdRow("hrp skill status", "检查各 Harness 的安装状态、插件索引与路径", undefined, 36),
+    st.cmdRow("hrp skill install [--harness ...]", "按需安装 SKILL.md 与 reference/*.md", "claude|codex|agents|gemini|all", 36),
+    st.cmdRow("hrp skill sync [--harness ...]", "仅刷新已安装目录的动态索引（绝不自动安装）", undefined, 36),
+    st.cmdRow("hrp skill uninstall [--harness ...]", "干净移除 SKILL.md、reference/*.md 与空目录", undefined, 36),
   ];
   process.stdout.write(`${lines.join("\n")}\n`);
 }
@@ -1731,15 +1957,23 @@ function skillCli(argv: string[], leadingFlags: OutputModeFlags): void {
   }
 
   if (sub === "show") {
+    const bundle = renderHrpSkillBundle();
     if (ctx.mode === "json") {
       printJsonEnvelope(
         "skill show",
-        { name: HRP_SKILL_NAME, lines: HRP_SKILL_LINE_COUNT, content: HRP_SKILL_MD },
-        { next: ["hrp skill install", "hrp skill status"] },
+        {
+          name: bundle.name,
+          lines: bundle.lines,
+          content: bundle.skillMd,
+          referenceFiles: bundle.referenceFiles,
+          references: bundle.references,
+          indexedPlugins: bundle.indexedPlugins,
+        },
+        { next: ["hrp skill status", "hrp skill install", "hrp skill sync"] },
       );
       return;
     }
-    process.stdout.write(HRP_SKILL_MD);
+    process.stdout.write(bundle.skillMd);
     return;
   }
 
@@ -1750,15 +1984,23 @@ function skillCli(argv: string[], leadingFlags: OutputModeFlags): void {
     } catch (err) {
       failCtx(ctx, "skill status", "usage", (err as Error).message, EXIT_USAGE, ["hrp skill status"]);
     }
+    const hasOutdated = status.targets.some((t) => t.installed && !t.upToDate);
+    const next =
+      status.installedCount > 0
+        ? hasOutdated
+          ? ["hrp skill sync", "hrp skill show", "hrp skill uninstall"]
+          : ["hrp skill show", "hrp skill sync", "hrp skill uninstall"]
+        : ["hrp skill show", "hrp skill install"];
     if (ctx.mode === "json") {
-      printJsonEnvelope("skill status", status, {
-        next: status.installedCount > 0 ? ["hrp skill show", "hrp skill uninstall"] : ["hrp skill show", "hrp skill install"],
-      });
+      printJsonEnvelope("skill status", status, { next });
       return;
     }
     if (ctx.mode === "ai") {
+      const pluginsSummary = status.indexedPlugins.map((p) => `${p.id}=${p.enabled ? "enabled" : "disabled"}`).join(", ");
       const lines = [
         `hrp skill status · ok · ${status.installedCount}/${status.targets.length} installed · ${status.lines} lines`,
+        `indexed_plugins: ${pluginsSummary || "none"}`,
+        `references: ${status.referenceFiles.join(", ")}`,
         formatMarkdownTable(
           ["harness", "installed", "state", "path"],
           status.targets.map((t) => [
@@ -1768,19 +2010,32 @@ function skillCli(argv: string[], leadingFlags: OutputModeFlags): void {
             t.path,
           ]),
         ),
+        `next: ${next.join(" | ")}`,
       ];
       process.stdout.write(`${lines.join("\n")}\n`);
       return;
     }
     const st = createStyle(ctx);
-    const lines = [st.section("hrp Skill 状态", "pink", `${status.installedCount}/${status.targets.length} 已安装 · ${status.lines} 行`)];
+    const lines = [
+      st.section(
+        "hrp 动态索引 Skill 状态",
+        "pink",
+        `${status.installedCount}/${status.targets.length} 已安装 · ${status.lines} 行 · ${status.referenceFiles.length} 个参考文件`,
+      ),
+    ];
     for (const t of status.targets) {
       const dot = t.installed ? (t.upToDate ? st.dot("ok") : st.dot("warn")) : st.dot("off");
-      const label = t.installed ? (t.upToDate ? st.green("已安装") : st.amber("需更新")) : st.dim("未安装");
+      const label = t.installed ? (t.upToDate ? st.green("已同步") : st.amber("待同步")) : st.dim("未安装");
       lines.push(`  ${dot} ${padEndDisplay(t.harness, 8)} ${padEndDisplay(label, 8)} ${st.dim(t.path)}`);
     }
+    const pluginSummary = status.indexedPlugins
+      .map((p) => `${p.enabled ? st.dot("ok") : st.dot("off")} ${p.id} ${st.dim(`(${p.prefix})`)}`)
+      .join("   ");
+    lines.push("", st.kvRow("索引域", `平台管理   ${pluginSummary}`), st.kvRow("子文件", st.dim(status.referenceFiles.join(" · "))));
     if (status.installedCount === 0) {
       lines.push("", st.dim("可选安装: hrp skill install [--harness claude|codex|agents|gemini|all]"));
+    } else if (hasOutdated) {
+      lines.push("", st.dim("检测到插件状态变化: 运行 hrp skill sync 刷新已安装索引"));
     }
     process.stdout.write(`${lines.join("\n")}\n`);
     return;
@@ -1797,26 +2052,72 @@ function skillCli(argv: string[], leadingFlags: OutputModeFlags): void {
       ]);
     }
     if (ctx.mode === "json") {
-      printJsonEnvelope("skill install", res, { next: ["hrp skill status", "hrp skill uninstall"] });
+      printJsonEnvelope("skill install", res, { next: ["hrp skill status", "hrp skill sync", "hrp skill uninstall"] });
       return;
     }
     if (ctx.mode === "ai") {
       const lines = [
-        `hrp skill install · ok · ${res.targets.length} target(s) · ${res.lines} lines`,
+        `hrp skill install · ok · ${res.targets.length} target(s) · ${res.lines} lines · refs=${res.referenceFiles.join(",")}`,
         formatMarkdownTable(
           ["harness", "status", "path"],
           res.targets.map((t) => [t.harness, t.status, t.path]),
         ),
+        "next: hrp skill status | hrp skill sync",
       ];
       process.stdout.write(`${lines.join("\n")}\n`);
       return;
     }
     const st = createStyle(ctx);
-    const lines = [st.section("已安装 hrp Skill", "emerald", `${res.targets.length} 处 · ${res.lines} 行`)];
+    const lines = [
+      st.section("已安装 hrp 动态索引 Skill", "emerald", `${res.targets.length} 处 · ${res.lines} 行 + ${res.referenceFiles.length} 个子文件`),
+    ];
     for (const t of res.targets) {
       lines.push(`  ${st.dot("ok")} ${padEndDisplay(t.harness, 8)} ${padEndDisplay(t.status, 10)} ${st.dim(t.path)}`);
     }
-    lines.push("", st.dim("随时移除: hrp skill uninstall"));
+    lines.push("", st.dim(`子文件: ${res.referenceFiles.join(" · ")}`), st.dim("刷新索引: hrp skill sync   随时移除: hrp skill uninstall"));
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return;
+  }
+
+  if (sub === "sync") {
+    let res;
+    try {
+      res = syncHrpSkill({ harness: values.harness });
+    } catch (err) {
+      failCtx(ctx, "skill sync", "usage", (err as Error).message, EXIT_USAGE, ["hrp skill sync", "hrp skill status"]);
+    }
+    const next = res.syncedCount > 0 ? ["hrp skill status", "hrp skill show"] : ["hrp skill install", "hrp skill status"];
+    if (ctx.mode === "json") {
+      printJsonEnvelope("skill sync", res, { next });
+      return;
+    }
+    if (ctx.mode === "ai") {
+      const pluginsSummary = res.indexedPlugins.map((p) => `${p.id}=${p.enabled ? "enabled" : "disabled"}`).join(", ");
+      const lines = [
+        `hrp skill sync · ok · synced=${res.syncedCount} updated=${res.updatedCount} · ${res.lines} lines`,
+        `indexed_plugins: ${pluginsSummary || "none"}`,
+        formatMarkdownTable(
+          ["harness", "status", "path"],
+          res.targets.map((t) => [t.harness, t.status, t.path]),
+        ),
+        `next: ${next.join(" | ")}`,
+      ];
+      process.stdout.write(`${lines.join("\n")}\n`);
+      return;
+    }
+    const st = createStyle(ctx);
+    const lines = [
+      st.section("同步 hrp 动态索引 Skill", "cyan", `已同步 ${res.syncedCount} 处 · 更新 ${res.updatedCount} 处`),
+    ];
+    for (const t of res.targets) {
+      const dot = t.status === "updated" ? st.dot("ok") : t.status === "unchanged" ? st.dot("ok") : st.dot("off");
+      const label =
+        t.status === "updated" ? st.green("已更新") : t.status === "unchanged" ? st.dim("已是最新") : st.dim("未安装·跳过");
+      lines.push(`  ${dot} ${padEndDisplay(t.harness, 8)} ${padEndDisplay(label, 12)} ${st.dim(t.path)}`);
+    }
+    if (res.syncedCount === 0) {
+      lines.push("", st.dim("未发现已安装的 hrp Skill（sync 绝不自动安装）；按需安装: hrp skill install"));
+    }
     process.stdout.write(`${lines.join("\n")}\n`);
     return;
   }
@@ -1852,11 +2153,14 @@ function skillCli(argv: string[], leadingFlags: OutputModeFlags): void {
     return;
   }
 
-  failCtx(ctx, `skill ${sub}`, "usage", `unknown skill subcommand: ${sub} (expected show|status|install|uninstall)`, EXIT_USAGE, [
-    "hrp skill show",
-    "hrp skill status",
-    "hrp skill install",
-  ]);
+  failCtx(
+    ctx,
+    `skill ${sub}`,
+    "usage",
+    `unknown skill subcommand: ${sub} (expected show|status|install|sync|uninstall)`,
+    EXIT_USAGE,
+    ["hrp skill show", "hrp skill status", "hrp skill install", "hrp skill sync"],
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -2383,11 +2687,16 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
   });
 
   if (values.help) {
-    console.log(browserSubcommandHelp(positionals[0], bctx.prefix));
+    await renderBrowserPluginHome(ctx, bctx, { isHelp: true, subcommand: positionals[0] });
     return;
   }
 
-  const subRaw = positionals[0] || "status";
+  if (positionals.length === 0) {
+    await renderBrowserPluginHome(ctx, bctx, { isHelp: false });
+    return;
+  }
+
+  const subRaw = positionals[0]!;
   const sub = subRaw === "goto" ? "navigate" : subRaw === "nodejs" ? "run" : subRaw;
   const emitJson = (data: unknown, opts?: { ok?: boolean; error?: { code: string; message: string }; next?: string[] }) => {
     if (bctx.viaPluginNamespace) {
@@ -2451,13 +2760,20 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
   };
 
   try {
-    if (sub === "skill" || sub === "guide" || sub === "help") {
-      if (sub === "help" && positionals[1]) {
-        console.log(browserSubcommandHelp(positionals[1], bctx.prefix));
+    if (sub === "help") {
+      await renderBrowserPluginHome(ctx, bctx, { isHelp: true, subcommand: positionals[1] });
+      return;
+    }
+
+    if (sub === "skill" || sub === "guide") {
+      const next = [`${bctx.prefix} status`, `${bctx.prefix} open <url>`, `${bctx.prefix} snapshot`];
+      if (wantJson) {
+        emitJson({ plugin: "ai-browser", prefix: bctx.prefix, guide: AI_BROWSER_SKILL_GUIDE }, { next });
         return;
       }
-      if (wantJson) {
-        emitJson({ guide: AI_BROWSER_SKILL_GUIDE });
+      if (ctx.mode === "human") {
+        const st = createStyle(ctx);
+        process.stdout.write(`${st.section("AI 浏览器操作指南", "pink", `${bctx.prefix} skill`)}\n${AI_BROWSER_SKILL_GUIDE}\n`);
         return;
       }
       console.log(AI_BROWSER_SKILL_GUIDE);
@@ -2466,8 +2782,11 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
 
     if (sub === "doctor") {
       const doc = await runBrowserDoctor();
+      const next = doc.enabled
+        ? [`${bctx.prefix} status`, `${bctx.prefix} open <url>`]
+        : ["hrp config set plugins.aiBrowser true", `${bctx.prefix} --help`];
       if (wantJson) {
-        emitJson(doc, { next: doc.enabled ? ["hrp plugin browser status"] : ["hrp config set plugins.aiBrowser true"] });
+        emitJson(doc, { next });
         return;
       }
       if (ctx.mode === "human") {
@@ -2481,49 +2800,118 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
           st.kvRow("有头弹窗", doc.headedPath ?? st.dim("(not found)")),
           st.kvRow("活跃空间", String(doc.spacesCount)),
           st.kvRow("摘要", doc.note),
+          "",
+          `${st.dim("下一步")}  ${next.map((c) => st.cyan(c)).join(st.dim("  ·  "))}`,
         ];
         process.stdout.write(`${lines.join("\n")}\n`);
         return;
       }
-      console.log(`Platform:       ${doc.platform}`);
-      console.log(`Plugin enabled: ${doc.enabled ? "yes" : "no (hrp config set plugins.aiBrowser true)"}`);
-      console.log(`Resident hostd: ${doc.resident ? "connected" : "standalone"}`);
-      console.log(`Chromium:       ${doc.chromePath ?? "(not found)"}`);
-      console.log(`Headless shell: ${doc.headlessShell ? "yes (zero focus steal)" : "no (--headless=new)"}`);
-      console.log(`Headed popout:  ${doc.headedPath ?? "(not found)"}`);
-      console.log(`Active spaces:  ${doc.spacesCount}`);
-      console.log(`Summary:        ${doc.note}`);
+      const lines = [
+        `hrp plugin browser doctor · ${doc.enabled ? "enabled" : "disabled"} · ${doc.platform}`,
+        formatMarkdownTable(
+          ["check", "value"],
+          [
+            ["enabled", doc.enabled ? "yes" : "no (hrp config set plugins.aiBrowser true)"],
+            ["resident_hostd", doc.resident ? "connected" : "standalone"],
+            ["chromium", doc.chromePath ?? "(not found)"],
+            ["headless_shell", doc.headlessShell ? "yes (zero focus steal)" : "no (--headless=new)"],
+            ["headed_popout", doc.headedPath ?? "(not found)"],
+            ["active_spaces", doc.spacesCount],
+            ["summary", doc.note],
+          ],
+        ),
+        `next: ${next.join(" | ")}`,
+      ];
+      process.stdout.write(`${lines.join("\n")}\n`);
       return;
     }
 
     if (sub === "status" || (sub === "spaces" && (!positionals[1] || positionals[1] === "list"))) {
       const status = await getBrowserStatus();
+      const next = status.enabled
+        ? status.spaces.length > 0
+          ? [`${bctx.prefix} snapshot`, `${bctx.prefix} tabs list`, `${bctx.prefix} finish`]
+          : [`${bctx.prefix} open <url>`, `${bctx.prefix} doctor`, `${bctx.prefix} skill`]
+        : ["hrp config set plugins.aiBrowser true", `${bctx.prefix} doctor`];
       if (wantJson) {
-        emitJson(status, {
-          next: status.enabled
-            ? ["hrp plugin browser open <url>", "hrp plugin browser snapshot"]
-            : ["hrp config set plugins.aiBrowser true"],
-        });
+        emitJson(status, { next });
+        return;
+      }
+      if (ctx.mode === "human") {
+        const st = createStyle(ctx);
+        if (!status.enabled) {
+          const lines = [
+            st.section("AI 浏览器状态", "emerald", "零依赖模式"),
+            st.kvRow("状态", `${st.dot("off")} 未启用`),
+            st.kvRow("启用", `${st.cyan("hrp config set plugins.aiBrowser true")}`),
+            "",
+            `${st.dim("下一步")}  ${next.map((c) => st.cyan(c)).join(st.dim("  ·  "))}`,
+          ];
+          process.stdout.write(`${lines.join("\n")}\n`);
+          return;
+        }
+        const ready = status.backend !== "none";
+        const lines = [
+          st.section("AI 浏览器状态", "emerald", `${status.spaces.length} 个空间 · ${status.backend}`),
+          st.kvRow("状态", ready ? `${st.dot("ok")} 已启用 · 就绪` : `${st.dot("warn")} 已启用 · 待检测内核`),
+          st.kvRow("运行", `${status.backend} · ${status.resident ? "常驻 hostd" : "独立进程"}${status.chromePath ? ` · ${st.dim(status.chromePath)}` : ""}`),
+        ];
+        if (status.spaces.length === 0) {
+          lines.push(st.kvRow("空间", st.dim("暂无活跃浏览器空间")));
+        } else {
+          lines.push("", st.section("活跃空间与页签", "cyan", `${status.spaces.length}`));
+          for (const sp of status.spaces) {
+            lines.push(
+              `  ${st.dot("ok")} ${st.cyan(sp.id)} ${st.bold(sp.name)} ${st.dim(`(${sp.kind} · ownership=${sp.ownership} · net=${sp.networkCount ?? 0})${sp.statusText ? ` · ${sp.statusText}` : ""}`)}`,
+            );
+            for (const pg of sp.pages) {
+              lines.push(
+                `      ${pg.active ? st.dot("ok") : st.dot("off")} ${st.cyan(pg.label.padEnd(4))} ${pg.title || "(untitled)"} ${st.dim(`— ${pg.url}${pg.networkCount ? ` [${pg.networkCount} req]` : ""}`)}`,
+              );
+            }
+          }
+        }
+        lines.push("", `${st.dim("下一步")}  ${next.map((c) => st.cyan(c)).join(st.dim("  ·  "))}`);
+        process.stdout.write(`${lines.join("\n")}\n`);
         return;
       }
       if (!status.enabled) {
-        console.log("AI Browser plugin: disabled (zero-dependency mode).");
-        console.log("Enable with: hrp config set plugins.aiBrowser true");
+        process.stdout.write(
+          [
+            "hrp plugin browser status · disabled (zero-dependency mode)",
+            `next: ${next.join(" | ")}`,
+          ].join("\n") + "\n",
+        );
         return;
       }
-      console.log(
-        `AI Browser plugin: enabled (${status.backend}${status.resident ? ", resident hostd" : ", standalone"}), spaces=${status.spaces.length}${status.chromePath ? `, chrome=${status.chromePath}` : ""}`,
-      );
+      const lines = [
+        `hrp plugin browser status · enabled · backend=${status.backend} resident=${status.resident ? "yes" : "no"} spaces=${status.spaces.length}${status.chromePath ? ` chrome=${status.chromePath}` : ""}`,
+      ];
+      const rows: Array<Array<unknown>> = [];
       for (const sp of status.spaces) {
-        console.log(
-          `- [${sp.id}] ${sp.name} (${sp.kind}, ownership=${sp.ownership}, net=${sp.networkCount ?? 0})${sp.statusText ? ` · ${sp.statusText}` : ""}`,
-        );
-        for (const pg of sp.pages) {
-          console.log(
-            `    ${pg.active ? "*" : " "} ${pg.label}: ${pg.title || "(untitled)"} — ${pg.url}${pg.networkCount ? ` [${pg.networkCount} req]` : ""}`,
-          );
+        if (!sp.pages.length) {
+          rows.push([sp.id, sp.name, sp.ownership, "-", "-", "-", sp.networkCount ?? 0]);
+        } else {
+          for (const pg of sp.pages) {
+            rows.push([
+              sp.id,
+              sp.name,
+              sp.ownership,
+              `${pg.active ? "*" : ""}${pg.label}`,
+              pg.title || "(untitled)",
+              pg.url,
+              pg.networkCount ?? sp.networkCount ?? 0,
+            ]);
+          }
         }
       }
+      if (rows.length > 0) {
+        lines.push(formatMarkdownTable(["space", "name", "owner", "page", "title", "url", "net"], rows));
+      } else {
+        lines.push("spaces: none");
+      }
+      lines.push(`next: ${next.join(" | ")}`);
+      process.stdout.write(`${lines.join("\n")}\n`);
       return;
     }
 
@@ -2863,9 +3251,32 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
       return;
     }
     if (res.tabs && op === "tabs") {
-      for (const t of res.tabs) {
-        console.log(`${t.active ? "*" : " "} ${t.label}: ${t.title || "(untitled)"} — ${t.url}`);
+      if (ctx.mode === "human") {
+        const st = createStyle(ctx);
+        const lines = [st.section("浏览器页签", "cyan", `${res.tabs.length} 个 · space=${res.spaceId}`)];
+        if (!res.tabs.length) {
+          lines.push(`  ${st.dot("off")} ${st.dim("暂无页签")}`);
+        } else {
+          for (const t of res.tabs) {
+            lines.push(
+              `  ${t.active ? st.dot("ok") : st.dot("off")} ${st.cyan(t.label.padEnd(5))} ${st.bold(t.title || "(untitled)")}  ${st.dim(t.url)}`,
+            );
+          }
+        }
+        process.stdout.write(`${lines.join("\n")}\n`);
+        return;
       }
+      const lines = [
+        `hrp plugin browser tabs · ok · space=${res.spaceId} · ${res.tabs.length} tab(s)`,
+        res.tabs.length
+          ? formatMarkdownTable(
+              ["active", "page", "title", "url"],
+              res.tabs.map((t) => [t.active ? "yes" : "no", t.label, t.title || "(untitled)", t.url]),
+            )
+          : "tabs: none",
+        `next: ${bctx.prefix} snapshot | ${bctx.prefix} tabs open <url> | ${bctx.prefix} finish`,
+      ];
+      process.stdout.write(`${lines.join("\n")}\n`);
       return;
     }
     if (res.screenshotPath) {
@@ -2928,6 +3339,248 @@ BROWSER_SUBCOMMAND_HELP.type = BROWSER_SUBCOMMAND_HELP.fill!;
 const AI_BROWSER_QUICK_TIPS =
   "AI tips: snapshot before clicking (@eN refs) · handoff on login/2FA/CAPTCHA · net list|body for API capture · finish when done";
 
+interface BrowserHelpGroup {
+  id: string;
+  label: string;
+  tone: PillTone;
+  verbs: readonly string[];
+}
+
+const BROWSER_HELP_GROUPS: readonly BrowserHelpGroup[] = [
+  { id: "inspect", label: "诊断与状态", tone: "cyan", verbs: ["status", "doctor", "skill", "spaces"] },
+  {
+    id: "workflow",
+    label: "核心操作流",
+    tone: "emerald",
+    verbs: ["open", "navigate", "snapshot", "click", "fill", "select", "press", "wait", "verify"],
+  },
+  {
+    id: "input",
+    label: "输入与页签",
+    tone: "violet",
+    verbs: ["tabs", "focus", "scroll", "drag", "mouse", "keyboard", "upload", "download", "dialog"],
+  },
+  {
+    id: "inspect-dev",
+    label: "抓包与脚本",
+    tone: "pink",
+    verbs: ["net", "console", "events", "eval", "fetch", "cdp", "run", "screenshot", "cookies"],
+  },
+  { id: "control", label: "接管与清理", tone: "amber", verbs: ["handoff", "takeover", "resume", "popout", "finish"] },
+];
+
+function splitBrowserHelpEntry(entry: string, prefix: string): { cmd: string; summary: string } {
+  const formatted = prefix === "herdr-pocket browser" ? entry : entry.replace(/^browser\b/, prefix);
+  const idx = formatted.indexOf("   ");
+  if (idx >= 0) {
+    return { cmd: formatted.slice(0, idx).trim(), summary: formatted.slice(idx + 3).trim() };
+  }
+  const verb = (entry.split(/\s+/)[1] ?? "").split("|")[0] ?? "";
+  const fallbackSummaries: Record<string, string> = {
+    open: "打开网址并复用/创建浏览器空间",
+    navigate: "在当前页签跳转到新 URL",
+    snapshot: "获取页面无障碍树与 @eN 交互引用",
+    fill: "清空并填写输入框 / 逐字输入",
+    focus: "聚焦目标元素",
+    scroll: "滚动页面或目标容器",
+    drag: "按坐标拖拽",
+    mouse: "底层鼠标点击、移动、滚轮与拖拽",
+    keyboard: "底层键盘按键、输入与粘贴",
+    upload: "向文件输入框上传本机文件",
+    download: "触发并保存下载文件（--save-as）",
+    dialog: "处理 alert/confirm/prompt 弹窗",
+    events: "读取 console/pageerror/dialog/popup 事件",
+    wait: "等待 URL、选择器、响应或加载完成",
+    verify: "断言 URL、标题、选择器或文本状态",
+    net: "抓包列表、读取响应体、等待接口或清空",
+    eval: "在页面上下文执行 JS 表达式",
+    fetch: "使用页面登录态发起同源/跨域请求",
+    cdp: "直接调用原始 CDP 协议方法",
+    screenshot: "保存可视区或整页截图",
+    tabs: "列出、打开、切换、关闭或接管页签",
+  };
+  return { cmd: formatted, summary: fallbackSummaries[verb] ?? "" };
+}
+
+async function renderBrowserPluginHome(
+  ctx: OutputContext,
+  bctx: BrowserCliContext,
+  opts: { isHelp: boolean; subcommand?: string },
+): Promise<void> {
+  const prefix = bctx.prefix;
+  const sub = opts.subcommand?.trim();
+
+  if (sub) {
+    const one = BROWSER_SUBCOMMAND_HELP[sub];
+    if (!one) {
+      failCtx(ctx, "plugin browser help", "usage", `unknown browser subcommand: ${sub}`, EXIT_USAGE, [
+        `${prefix} --help`,
+        `${prefix} status`,
+      ]);
+    }
+    const lead = prefix.replace(/\s+browser$/, "");
+    const formatEntry = (entry: string) => (prefix === "herdr-pocket browser" ? entry : entry.replace(/^browser\b/, prefix));
+    const usageLine = prefix === "herdr-pocket browser" ? `${lead} ${one}` : formatEntry(one);
+    const commonFlags = "--space <id> --page <label> --json --ai --human --timeout <ms> --agent <key>";
+    const next = [`${prefix} --help`, `${prefix} skill`];
+
+    if (ctx.mode === "json") {
+      printJsonEnvelope(
+        "plugin browser help",
+        {
+          plugin: "ai-browser",
+          prefix,
+          subcommand: sub,
+          usage: usageLine,
+          commonFlags,
+          tips: AI_BROWSER_QUICK_TIPS,
+        },
+        { next },
+      );
+      return;
+    }
+
+    if (ctx.mode === "human") {
+      const st = createStyle(ctx);
+      const lines = [
+        st.section("AI 浏览器子命令", "emerald", `${prefix} ${sub}`),
+        st.kvRow("用法", st.cyan(usageLine)),
+        st.kvRow("常用参数", st.dim(commonFlags)),
+        st.kvRow("AI 提示", AI_BROWSER_QUICK_TIPS),
+      ];
+      process.stdout.write(`${lines.join("\n")}\n`);
+      return;
+    }
+
+    process.stdout.write(
+      [
+        `usage: ${usageLine}`,
+        "",
+        `Common flags: ${commonFlags}`,
+        AI_BROWSER_QUICK_TIPS,
+        `next: ${next.join(" | ")}`,
+      ].join("\n") + "\n",
+    );
+    return;
+  }
+
+  const enabled = isAiBrowserEnabled();
+  const status: RpcResult<"browser.status"> = enabled
+    ? await getBrowserStatus().catch(() => ({
+        enabled: true,
+        backend: "none" as const,
+        spaces: [],
+        resident: false,
+      }))
+    : { enabled: false, backend: "none" as const, spaces: [], resident: false };
+  const ready = status.enabled && status.backend !== "none";
+  const next = status.enabled
+    ? [`${prefix} status`, `${prefix} open <url>`, `${prefix} snapshot`, `${prefix} skill`]
+    : ["hrp config set plugins.aiBrowser true", `${prefix} doctor`, `${prefix} skill`];
+  const aiLoop = ["open <url>", "snapshot", "click|fill|select|press @eN", "verify", "finish"];
+
+  const groupsPayload = BROWSER_HELP_GROUPS.map((g) => ({
+    id: g.id,
+    label: g.label,
+    commands: g.verbs
+      .filter((v) => Boolean(BROWSER_SUBCOMMAND_HELP[v]))
+      .map((v) => {
+        const parsed = splitBrowserHelpEntry(BROWSER_SUBCOMMAND_HELP[v]!, prefix);
+        return { verb: v, usage: parsed.cmd, summary: parsed.summary };
+      }),
+  }));
+
+  if (ctx.mode === "json") {
+    printJsonEnvelope(
+      opts.isHelp ? "plugin browser help" : "plugin browser",
+      {
+        plugin: {
+          id: "ai-browser",
+          cliName: "browser",
+          prefix: "hrp plugin browser",
+          aliases: ["hrp browser", "herdr-pocket browser"],
+          configKey: "plugins.aiBrowser",
+        },
+        status: {
+          enabled: status.enabled,
+          ready,
+          backend: status.backend,
+          resident: Boolean(status.resident),
+          spacesCount: status.spaces.length,
+          ...(status.chromePath ? { chromePath: status.chromePath } : {}),
+        },
+        loop: aiLoop,
+        tips: AI_BROWSER_QUICK_TIPS,
+        groups: groupsPayload,
+      },
+      { next },
+    );
+    return;
+  }
+
+  if (ctx.mode === "ai") {
+    const stateLabel = status.enabled ? (ready ? "ready" : "enabled") : "disabled";
+    const groupRows = groupsPayload.map((g) => [
+      g.id,
+      g.commands.map((c) => c.verb).join(", "),
+      g.label,
+    ]);
+    const syntaxLines = groupsPayload.flatMap((g) =>
+      g.commands.map((c) => `  ${c.usage}${c.summary ? `  # ${c.summary}` : ""}`),
+    );
+    const lines = [
+      `hrp plugin browser · ai-browser · ${stateLabel}`,
+      `usage: ${prefix} <command> [args] [--space <id>] [--page <p>] [--json|--ai|--human]`,
+      prefix === "herdr-pocket browser" ? "alias: hrp plugin browser <command> [args]" : "alias: hrp browser <command> [args]",
+      `state: enabled=${status.enabled ? "yes" : "no"} backend=${status.backend} resident=${status.resident ? "yes" : "no"} spaces=${status.spaces.length}${status.chromePath ? ` chrome=${status.chromePath}` : ""}`,
+      `loop: ${aiLoop.join(" -> ")}`,
+      `tips: ${AI_BROWSER_QUICK_TIPS}`,
+      "",
+      formatMarkdownTable(["group", "verbs", "purpose"], groupRows),
+      "",
+      "commands:",
+      ...syntaxLines,
+      "",
+      `next: ${next.join(" | ")}`,
+    ];
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return;
+  }
+
+  const st = createStyle(ctx);
+  const statusBadge = status.enabled
+    ? ready
+      ? `${st.dot("ok")} ${st.green("已启用 · 就绪")} ${st.dim(`(${status.backend} · ${status.resident ? "常驻 hostd" : "独立进程"} · ${status.spaces.length} 空间)`)}`
+      : `${st.dot("warn")} ${st.amber("已启用 · 待检测内核")} ${st.dim(`(运行 ${prefix} doctor)`)}`
+    : `${st.dot("off")} ${st.dim("未启用（零依赖模式）")}  ${st.cyan("hrp config set plugins.aiBrowser true")}`;
+
+  const lines = [
+    st.section("AI 浏览器插件", "emerald", `${prefix} · 别名 hrp browser`),
+    st.kvRow("状态", statusBadge),
+    ...(status.chromePath ? [st.kvRow("内核", st.dim(status.chromePath))] : []),
+    st.kvRow("操作流", `${st.cyan("open <url>")} → ${st.cyan("snapshot")} → ${st.cyan("click/fill @eN")} → ${st.cyan("verify")} → ${st.cyan("finish")}`),
+    st.kvRow("安全", st.dim("登录 / 2FA / 验证码使用 handoff 交给用户；接口排查用 net list|body")),
+  ];
+
+  for (const g of BROWSER_HELP_GROUPS) {
+    lines.push("", st.section(g.label, g.tone, `${g.verbs.length}`));
+    for (const verb of g.verbs) {
+      const raw = BROWSER_SUBCOMMAND_HELP[verb];
+      if (!raw) continue;
+      const { cmd, summary } = splitBrowserHelpEntry(raw, prefix);
+      const compactCmd = cmd.length > 42 ? `${prefix} ${verb} ...` : cmd;
+      lines.push(st.cmdRow(compactCmd, summary || cmd, undefined, 44));
+    }
+  }
+
+  lines.push(
+    "",
+    `${st.dim("模式")}  ${st.cyan("--json")} 机器可读 · ${st.cyan("--ai")} 给 Agent · ${st.cyan("--human")} 彩色   ${st.dim(`单命令帮助: ${prefix} <cmd> --help`)}`,
+    `${st.dim("下一步")}  ${next.map((c) => st.cyan(c)).join(st.dim("  ·  "))}`,
+  );
+  process.stdout.write(`${lines.join("\n")}\n`);
+}
+
 /** `hrp plugin browser --help` / `herdr-pocket browser --help` / `browser <sub> --help`. */
 export function browserSubcommandHelp(sub?: string, prefix = "herdr-pocket browser"): string {
   const lead = prefix.replace(/\s+browser$/, "");
@@ -2935,10 +3588,10 @@ export function browserSubcommandHelp(sub?: string, prefix = "herdr-pocket brows
   const one = sub ? BROWSER_SUBCOMMAND_HELP[sub] : undefined;
   if (one) {
     const usageLine = prefix === "herdr-pocket browser" ? `usage: ${lead} ${one}` : `usage: ${formatEntry(one)}`;
-    return `${usageLine}\n\nCommon flags: --space <id> --page <label> --json --timeout <ms> --agent <key>\n${AI_BROWSER_QUICK_TIPS}`;
+    return `${usageLine}\n\nCommon flags: --space <id> --page <label> --json --ai --human --timeout <ms> --agent <key>\n${AI_BROWSER_QUICK_TIPS}`;
   }
   return [
-    `usage: ${prefix} <command> [args] [--space <id>] [--page <p>] [--json]`,
+    `usage: ${prefix} <command> [args] [--space <id>] [--page <p>] [--json|--ai|--human]`,
     prefix === "herdr-pocket browser" ? "alias: hrp plugin browser <command> [args]" : "alias: hrp browser <command> [args]",
     "",
     ...Object.entries(BROWSER_SUBCOMMAND_HELP)

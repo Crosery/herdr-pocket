@@ -581,10 +581,14 @@ export interface LiveArrivalTracker {
   hydrated: boolean;
   seenIds: Set<string>;
   freshIds: Set<string>;
+  /** Arrival timestamp (ms) per fresh ID so idle/backgrounded rows expire instead of replaying on remount. */
+  freshAt?: Map<string, number>;
 }
 
 const MAX_SEEN_ARRIVAL_IDS = 4000;
 const MAX_FRESH_ARRIVAL_IDS = 16;
+const LIVE_FRESH_WINDOW_MS = 20_000;
+const FRESH_IDLE_TTL_MS = 6_000;
 
 /** Creates a per-chat tracker distinguishing historical hydration from freshly arrived live AI rows. */
 export function createLiveArrivalTracker(scopeKey = ""): LiveArrivalTracker {
@@ -593,6 +597,7 @@ export function createLiveArrivalTracker(scopeKey = ""): LiveArrivalTracker {
     hydrated: false,
     seenIds: new Set<string>(),
     freshIds: new Set<string>(),
+    freshAt: new Map<string, number>(),
   };
 }
 
@@ -605,14 +610,50 @@ function addBoundedId(set: Set<string>, id: string, limit: number): void {
   }
 }
 
+function clearFresh(tracker: LiveArrivalTracker): void {
+  tracker.freshIds.clear();
+  tracker.freshAt?.clear();
+}
+
+function markFresh(tracker: LiveArrivalTracker, id: string, nowMs: number): void {
+  if (!tracker.freshAt) tracker.freshAt = new Map<string, number>();
+  if (tracker.freshIds.has(id)) return;
+  tracker.freshIds.add(id);
+  tracker.freshAt.set(id, nowMs);
+  if (tracker.freshIds.size > MAX_FRESH_ARRIVAL_IDS) {
+    const oldest = tracker.freshIds.values().next().value;
+    if (oldest !== undefined) {
+      tracker.freshIds.delete(oldest);
+      tracker.freshAt.delete(oldest);
+    }
+  }
+}
+
+function pruneExpiredIdleFresh(tracker: LiveArrivalTracker, isWorking: boolean, nowMs: number): void {
+  if (isWorking || !tracker.freshAt || tracker.freshIds.size === 0) return;
+  for (const id of [...tracker.freshIds]) {
+    const at = tracker.freshAt.get(id);
+    if (at !== undefined && nowMs - at > FRESH_IDLE_TTL_MS) {
+      tracker.freshIds.delete(id);
+      tracker.freshAt.delete(id);
+    }
+  }
+}
+
+function isStaleTimestamp(ts: number | undefined, nowMs: number): boolean {
+  return typeof ts === "number" && ts > 0 && Math.abs(nowMs - ts) > LIVE_FRESH_WINDOW_MS;
+}
+
 /**
  * Classifies which streamable row IDs arrived LIVE after the conversation hydrated.
  *
  * Guarantees:
- * - Opening an existing chat, switching agents/subagents, `session_replace` of a full history,
- *   or prepending older history (`loadOlderEvents`) NEVER marks old messages as fresh (zero fake replay).
- * - Any brand-new `assistant` / `thinking` row appended at the tail after hydration IS marked fresh
- *   so JSONL block flushes and streaming chunks alike glide smoothly from char 0 at native display Hz.
+ * - Opening an existing chat, switching agents/tabs/modes, hidden background catch-up,
+ *   `session_replace` of a full history, or prepending older history (`loadOlderEvents`)
+ *   NEVER marks old or off-screen messages as fresh (zero fake replay).
+ * - Only genuinely live `assistant` / `thinking` rows arriving while the chat is visible
+ *   animate smoothly from char 0, and finished idle rows expire quickly so remounting
+ *   never replays them.
  */
 export function updateLiveArrivalTracker(
   tracker: LiveArrivalTracker,
@@ -622,18 +663,36 @@ export function updateLiveArrivalTracker(
     isWorking?: boolean;
     /** Set true when the chat is known to be loaded-empty (e.g. fresh session or user just sent a prompt). */
     emptyReady?: boolean;
+    /** False when the chat tab/pane is hidden or unfocused; hidden arrivals are absorbed silently. */
+    isVisible?: boolean;
     nowMs?: number;
   },
 ): ReadonlySet<string> {
-  const { scopeKey, items, isWorking = false, emptyReady = false } = input;
+  const { scopeKey, items, isWorking = false, emptyReady = false, isVisible = true } = input;
   const nowMs = typeof input.nowMs === "number" && Number.isFinite(input.nowMs) ? input.nowMs : Date.now();
 
   if (tracker.scopeKey !== scopeKey) {
     tracker.scopeKey = scopeKey;
     tracker.hydrated = false;
     tracker.seenIds.clear();
-    tracker.freshIds.clear();
+    clearFresh(tracker);
   }
+
+  // While the pane/tab is hidden (e.g. background tab, Terminal mode, hibernated DOM), absorb
+  // all arriving rows into seenIds and drop any pending fresh animations so switching back
+  // renders completed text immediately with zero fake streaming.
+  if (!isVisible) {
+    if (items.length > 0) {
+      tracker.hydrated = true;
+      for (const item of items) {
+        addBoundedId(tracker.seenIds, item.id, MAX_SEEN_ARRIVAL_IDS);
+      }
+    }
+    clearFresh(tracker);
+    return tracker.freshIds;
+  }
+
+  pruneExpiredIdleFresh(tracker, isWorking, nowMs);
 
   if (items.length === 0) {
     if (emptyReady) tracker.hydrated = true;
@@ -651,7 +710,7 @@ export function updateLiveArrivalTracker(
       const last = items[items.length - 1]!;
       const recent = !last.ts || Math.abs(nowMs - last.ts) < 15_000;
       if (last.streamable && recent) {
-        addBoundedId(tracker.freshIds, last.id, MAX_FRESH_ARRIVAL_IDS);
+        markFresh(tracker, last.id, nowMs);
       }
     }
     return tracker.freshIds;
@@ -665,16 +724,32 @@ export function updateLiveArrivalTracker(
     }
   }
 
-  // Full session_replace / rewind of a previously non-empty multi-row transcript (0 overlap with
-  // prior seenIds): re-hydrate cleanly without replaying history.
-  if (lastSeenIdx < 0 && items.length > 2 && tracker.seenIds.size > 0) {
+  // Full session_replace / rewind OR initial historical batch arriving after a premature
+  // emptyReady: re-hydrate cleanly without replaying history.
+  const looksLikeHistoricalBatch =
+    lastSeenIdx < 0 &&
+    ((items.length > 2 && tracker.seenIds.size > 0) ||
+      (tracker.seenIds.size === 0 &&
+        (items.length > 3 || items.some((it) => it.streamable && isStaleTimestamp(it.ts, nowMs)))));
+  if (looksLikeHistoricalBatch) {
     tracker.seenIds.clear();
-    tracker.freshIds.clear();
+    clearFresh(tracker);
     for (const item of items) {
       addBoundedId(tracker.seenIds, item.id, MAX_SEEN_ARRIVAL_IDS);
     }
     return tracker.freshIds;
   }
+
+  // Large multi-row tail backfill while idle (e.g. reconnect or catch-up after being away)
+  // should render immediately instead of replaying several completed turns.
+  let newTailStreamable = 0;
+  if (!isWorking) {
+    for (let i = Math.max(0, lastSeenIdx + 1); i < items.length; i += 1) {
+      const item = items[i]!;
+      if (!tracker.seenIds.has(item.id) && item.streamable) newTailStreamable += 1;
+    }
+  }
+  const suppressIdleBackfill = !isWorking && newTailStreamable > 3;
 
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i]!;
@@ -682,7 +757,9 @@ export function updateLiveArrivalTracker(
     addBoundedId(tracker.seenIds, item.id, MAX_SEEN_ARRIVAL_IDS);
     // Rows inserted BEFORE the last known row are prepended older history — never animate them.
     if (i > lastSeenIdx && item.streamable) {
-      addBoundedId(tracker.freshIds, item.id, MAX_FRESH_ARRIVAL_IDS);
+      if (suppressIdleBackfill) continue;
+      if (!isWorking && isStaleTimestamp(item.ts, nowMs)) continue;
+      markFresh(tracker, item.id, nowMs);
     }
   }
 

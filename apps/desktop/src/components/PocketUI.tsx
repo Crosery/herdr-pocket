@@ -18,7 +18,9 @@ import * as Select from "@radix-ui/react-select";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import { AlertCircle, Check, CheckCircle2, ChevronDown, PhoneOff, X } from "lucide-react";
 import { XiaoyangOrb, type MascotMood } from "./MascotAndVendor";
+import { recordControlChange } from "../lib/actionTelemetry";
 import { logger } from "../lib/log";
+import { getCurrentPageContext, popL3Surface, pushL3Surface } from "../lib/pageTelemetry";
 import { createStore } from "../lib/store";
 
 /** How many dialogs are open: native layers drawn over the page (the embedded browser) hide meanwhile. */
@@ -204,7 +206,11 @@ export function PocketSwitch({
       aria-label={label}
       className="pk-switch"
       onClick={() => {
-        if (!disabled) onCheckedChange(!checked);
+        if (!disabled) {
+          const next = !checked;
+          recordControlChange({ control: "switch", label, checked: next });
+          onCheckedChange(next);
+        }
       }}
     >
       <span className="pk-switch-thumb" data-state={state} />
@@ -235,7 +241,11 @@ export function PocketCheckbox({
       className={`pk-checkbox${checked ? " checked" : ""}${className ? ` ${className}` : ""}`}
       onClick={(e) => {
         e.stopPropagation();
-        if (!disabled) onCheckedChange(!checked);
+        if (!disabled) {
+          const next = !checked;
+          recordControlChange({ control: "checkbox", label: ariaLabel, checked: next });
+          onCheckedChange(next);
+        }
       }}
     >
       {checked ? <Check size={11} strokeWidth={3} /> : null}
@@ -353,6 +363,11 @@ export function PocketSelect({
       disabled={disabled}
       onValueChange={(v) => {
         const hit = safeOptions.find((o) => o.value === v);
+        recordControlChange({
+          control: "combobox",
+          label: ariaLabel || placeholder,
+          option: hit?.label,
+        });
         onValueChange(hit ? hit.raw : v === EMPTY_SENTINEL ? "" : v);
       }}
     >
@@ -428,6 +443,14 @@ export function PocketModal({
     overlayStore.set((p) => ({ open: p.open + 1 }));
     return () => overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
   }, [open]);
+  useEffect(() => {
+    if (!open) return;
+    const surface = `modal:${title?.trim() || "dialog"}`;
+    pushL3Surface(surface, dataTour ? { dataTour } : undefined);
+    return () => {
+      popL3Surface(surface);
+    };
+  }, [open, title, dataTour]);
   const preventTourOutside = (e: { target: EventTarget | null; preventDefault: () => void }) => {
     if ((e.target as HTMLElement | null)?.closest?.('[data-tour-ui="true"]')) {
       e.preventDefault();
@@ -511,11 +534,13 @@ export class PocketErrorBoundary extends Component<
           .map((l) => l.trim())
           .join(" <- ")
       : "";
+    const pageCtx = getCurrentPageContext();
     logger.error("app.boundary", `${error.name}: ${error.message}`, {
       title: this.props.title,
       resetKey: this.props.resetKey ?? undefined,
       stack: error.stack,
       componentStack: frames || undefined,
+      ...pageCtx,
     });
   }
 

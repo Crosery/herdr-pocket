@@ -54,7 +54,7 @@ const NAV_GROUPS: Array<{ label: string; items: Item[] }> = [
     items: [
       { id: "look", title: "外观", subtitle: "主题、字号与布局", keys: "主题 浅色 暗色 字号 字体 终端 侧边栏 小窗 theme font", icon: Palette },
       { id: "keyboard", title: "键盘", subtitle: "全局快捷键与操作热键", keys: "快捷键 热键 shortcut keybind", icon: Keyboard },
-      { id: "machines", title: "电脑与中继", subtitle: "本机服务、远程桌面、手机配对与空间同步", keys: "主机 设备 扫码 空间同步 迁移 中转 服务器 relay host", icon: Server },
+      { id: "machines", title: "电脑与中继", subtitle: "本机服务、远程桌面、手机配对与空间同步", keys: "主机 设备 扫码 空间同步 迁移 中转 服务器 relay host cli hrp skill 命令行 技能", icon: Server },
       { id: "alerts", title: "提醒", subtitle: "桌面通知与任务完成提示音", keys: "通知 提示音 静音 alert sound", icon: Bell },
       { id: "updates", title: "更新", subtitle: "桌面端与本机工具版本检查", keys: "版本 镜像 组件 升级 update", icon: RefreshCw },
       { id: "privacy", title: "隐私", subtitle: "系统权限与本地数据边界", keys: "权限 脱敏 隐私 privacy", icon: Shield },

@@ -207,7 +207,7 @@ export function ConnectRelayPanel({
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!server.trim()) return setError("先填服务器地址，例如 https://pocket.example.com");
-    if (!code.trim()) return setError("先填配对码：在已登录的设备上点“扫码连接手机”，或在电脑终端运行 herdr-pocket invite 生成");
+    if (!code.trim()) return setError("先填配对码：在已登录的设备上点“扫码连接手机”，或在电脑终端运行 hrp invite 生成");
     setBusy("manual");
     setError(null);
     try {
@@ -220,7 +220,7 @@ export function ConnectRelayPanel({
       const msg = (err as Error)?.message ?? "";
       fail(
         /code|配对码|expired|过期|not found|bad_request/i.test(msg)
-          ? `配对码不对或已过期（30 分钟有效）：在已登录的设备上点“扫码连接手机”或运行 herdr-pocket invite 生成新码。（${msg}）`
+          ? `配对码不对或已过期（30 分钟有效）：在已登录的设备上点“扫码连接手机”或运行 hrp invite 生成新码。（${msg}）`
           : err,
       );
     } finally {
@@ -289,7 +289,7 @@ export function ConnectRelayPanel({
           <div className="grow">
             <div className="choice-title">用这台电脑的登录一键连接</div>
             <div className="faint wrap-anywhere">
-              这台电脑已登录 herdr-pocket（{local?.deviceName || "本机"} · {local?.server}）
+              这台电脑已登录 hrp（{local?.deviceName || "本机"} · {local?.server}）
             </div>
           </div>
           <PocketButton variant="primary" disabled={busy !== null} onClick={() => void connectLocal()}>

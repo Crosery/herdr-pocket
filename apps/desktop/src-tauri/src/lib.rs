@@ -877,6 +877,8 @@ pub fn run() {
             commands::register_mem_html_preview,
             commands::register_local_media_url,
             commands::local_media_stage_endpoint,
+            commands::hrp_cli_status,
+            commands::hrp_skill_action,
             commands::local_reveal_in_folder,
             commands::local_open_file,
             commands::local_agent_btw,

@@ -1021,6 +1021,7 @@ function wantsNewTab(a,ev){{
 }}
 function onLinkEvent(ev){{
   if(ev.defaultPrevented)return;
+  if(globalThis.__hpGuestRt&&globalThis.__hpGuestRt.mode&&globalThis.__hpGuestRt.mode!=="off")return;
   var a=findAnchor(ev);
   if(!a)return;
   if(a.hasAttribute("download"))return;
@@ -1489,6 +1490,29 @@ fn parse_target(app: &AppHandle, input: &str) -> Result<Url, String> {
     Ok(target)
 }
 
+#[cfg(target_os = "macos")]
+fn ensure_macos_devtools_detached_defaults() {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::NSString;
+    unsafe {
+        let defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
+        if defaults.is_null() {
+            return;
+        }
+        // Keep child WKWebView Web Inspector strictly detached in its own _WKInspectorWindow so
+        // WebKit never inserts WKInspectorWKWebView into mainWindow.contentView or resets the
+        // child WKWebView frame over the app sidebar.
+        for key in [
+            "WebKit2InspectorStartsAttached",
+            "__WebInspectorPageGroupLevel1__.WebKit2InspectorStartsAttached",
+        ] {
+            let k = NSString::from_str(key);
+            let _: () = msg_send![defaults, setBool: false, forKey: &*k];
+        }
+    }
+}
+
 fn configure_macos_media_and_fullscreen(w: &Webview) {
     #[cfg(target_os = "macos")]
     {
@@ -1496,6 +1520,7 @@ fn configure_macos_media_and_fullscreen(w: &Webview) {
         let _ = w.with_webview(move |platform| {
             use objc2::runtime::{AnyObject, NSObjectProtocol};
             use objc2::{msg_send, sel};
+            ensure_macos_devtools_detached_defaults();
             let p = platform.inner();
             if p.is_null() {
                 return;
@@ -1933,19 +1958,26 @@ pub async fn browser_navigate(app: AppHandle, id: String, op: NavOp) -> Result<(
     let w = panel(&app, &id)?;
     if let Some(input) = op.url.as_deref() {
         let target = parse_target(&app, input)?;
+        logging::info(
+            "browser",
+            "panel navigate",
+            json!({ "id": id, "op": "url", "origin": crate::net::origin(target.as_str()) }),
+        );
         return w.navigate(target).map_err(|e| e.to_string());
     }
-    let js = if op.back == Some(true) {
-        "history.back()"
+    let (op_name, js) = if op.back == Some(true) {
+        ("back", "history.back()")
     } else if op.forward == Some(true) {
-        "history.forward()"
+        ("forward", "history.forward()")
     } else if op.stop == Some(true) {
-        "window.stop()"
+        ("stop", "window.stop()")
     } else if op.reload == Some(true) {
+        logging::info("browser", "panel navigate", json!({ "id": id, "op": "reload" }));
         return w.reload().map_err(|e| e.to_string());
     } else {
         return Ok(());
     };
+    logging::info("browser", "panel navigate", json!({ "id": id, "op": op_name }));
     w.eval(js).map_err(|e| e.to_string())
 }
 
@@ -3620,7 +3652,20 @@ pub async fn browser_grab_set_mode(
         entry.guest_token.clone()
     };
     let script = build_guest_mode_script(&token, normalized);
-    let _ = eval_webview_json(&w, &script, true, 5_000).await?;
+    let res = eval_webview_json(&w, &script, true, 5_000).await;
+    match &res {
+        Ok(_) => logging::info(
+            "browser",
+            "grab mode updated",
+            json!({ "id": id, "mode": normalized }),
+        ),
+        Err(err) => logging::warn(
+            "browser",
+            "grab mode update failed",
+            json!({ "id": id, "mode": normalized, "error": err }),
+        ),
+    }
+    let _ = res?;
     Ok(())
 }
 
@@ -3648,7 +3693,13 @@ pub async fn browser_pins_sync(
 pub async fn browser_set_zoom(app: AppHandle, id: String, factor: f64) -> Result<(), String> {
     let w = panel(&app, &id)?;
     let clamped = clamp_zoom_factor(factor);
-    w.set_zoom(clamped).map_err(|e| e.to_string())
+    let res = w.set_zoom(clamped).map_err(|e| e.to_string());
+    logging::info(
+        "browser",
+        "panel zoom updated",
+        json!({ "id": id, "zoom": clamped, "ok": res.is_ok() }),
+    );
+    res
 }
 
 /// Finds and highlights text inside panel `id` using CSS Custom Highlight API (with `<mark>` fallback).
@@ -3672,12 +3723,18 @@ pub async fn browser_find(
     let script = format!("return ({FIND_SCRIPT_JS})({q_json}, {opts_json});");
     let val = eval_webview_json(&w, &script, true, 5_000).await?;
     if clear {
+        logging::info("browser", "panel find cleared", json!({ "id": id }));
         return Ok(BrowserFindResult {
             active_match_ordinal: 0,
             matches: 0,
         });
     }
     let parsed: BrowserFindResult = serde_json::from_value(val).unwrap_or_default();
+    logging::info(
+        "browser",
+        "panel find",
+        json!({ "id": id, "matches": parsed.matches, "active": parsed.active_match_ordinal }),
+    );
     Ok(parsed)
 }
 
@@ -3702,15 +3759,246 @@ pub async fn browser_set_color_scheme(
         entry.color_scheme = normalized.to_string();
     }
     apply_color_scheme_to_webview(&w, normalized);
+    logging::info(
+        "browser",
+        "panel color scheme updated",
+        json!({ "id": id, "scheme": normalized }),
+    );
     Ok(())
 }
 
 /// Opens the native Web Inspector / DevTools window for browser panel `id`.
+///
+/// On macOS, child `WKWebView` panels live as subviews inside `mainWindow.contentView`. Calling
+/// `_inspector.show` while WebKit defaults to attached mode inserts `WKInspectorWKWebView` into
+/// `mainWindow.contentView` and resets the child `WKWebView`'s frame to `(0, 0, fullWidth, h)`,
+/// covering the left sidebar. We force detached defaults, explicitly detach + show + focus the
+/// standalone `_WKInspectorWindow`, and preserve/restore the exact panel frame.
 #[tauri::command]
 pub async fn browser_open_devtools(app: AppHandle, id: String) -> Result<(), String> {
     let w = panel(&app, &id)?;
-    w.open_devtools();
-    Ok(())
+    // Invalidate cached bounds so any subsequent layout sync re-applies cleanly.
+    if let Ok(mut guard) = panel_states().lock() {
+        if let Some(st) = guard.get_mut(&id) {
+            st.last_bounds = None;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(bool, bool, bool), String>>();
+        let tx_cell = Arc::new(Mutex::new(Some(tx)));
+        let tx_err = Arc::clone(&tx_cell);
+        let id_for_guard = id.clone();
+        let w_for_guard = w.clone();
+
+        let dispatch = w.with_webview(move |platform| {
+            use objc2::runtime::{AnyObject, NSObjectProtocol};
+            use objc2::{msg_send, sel};
+            use objc2_foundation::{NSNumber, NSString};
+
+            let send_res = |res: Result<(bool, bool, bool), String>| {
+                if let Some(t) = tx_cell.lock().ok().and_then(|mut g| g.take()) {
+                    let _ = t.send(res);
+                }
+            };
+
+            let p = platform.inner();
+            if p.is_null() {
+                send_res(Err("原生浏览器视图尚未就绪".into()));
+                return;
+            }
+            let wk = unsafe { &*(p as *const objc2_web_kit::WKWebView) };
+            let orig_frame = wk.frame();
+
+            // 1) Force WebKit to open Web Inspector detached in its own window.
+            ensure_macos_devtools_detached_defaults();
+
+            // 2) Ensure developerExtrasEnabled & inspectable are active on this child panel.
+            unsafe {
+                let prefs = wk.configuration().preferences();
+                let key = NSString::from_str("developerExtrasEnabled");
+                let yes = NSNumber::new_bool(true);
+                let _: () = msg_send![&*prefs, setValue: yes.as_ref() as &AnyObject, forKey: &*key];
+                if wk.respondsToSelector(sel!(setInspectable:)) {
+                    let _: () = msg_send![wk, setInspectable: true];
+                }
+            }
+
+            // 3) Show _WKInspector (starts detached via WebKit2InspectorStartsAttached=false).
+            // Only call `detach` if WebKit actually attached into the main window, because
+            // WebInspectorUIProxyMac::platformDetach() resets the inspected view's frame to
+            // superview.bounds (which would slide the child WKWebView over the left sidebar).
+            let (has_insp_win, frame_restored) = unsafe {
+                if !wk.respondsToSelector(sel!(_inspector)) {
+                    send_res(Err("当前系统 WebKit 不支持内置开发者工具".into()));
+                    return;
+                }
+                let insp: *mut AnyObject = msg_send![wk, _inspector];
+                if insp.is_null() {
+                    send_res(Err("无法获取 Web Inspector 实例".into()));
+                    return;
+                }
+                let _: () = msg_send![insp, show];
+                let wk_win: *mut AnyObject = msg_send![wk, window];
+                let mut insp_win: *mut AnyObject = std::ptr::null_mut();
+                let has_insp_wv_sel: bool = msg_send![insp, respondsToSelector: sel!(inspectorWebView)];
+                if has_insp_wv_sel {
+                    let insp_wv: *mut AnyObject = msg_send![insp, inspectorWebView];
+                    if !insp_wv.is_null() {
+                        let has_win_sel: bool = msg_send![insp_wv, respondsToSelector: sel!(window)];
+                        if has_win_sel {
+                            insp_win = msg_send![insp_wv, window];
+                        }
+                    }
+                }
+                if !insp_win.is_null() && insp_win == wk_win {
+                    let can_detach: bool = msg_send![insp, respondsToSelector: sel!(detach)];
+                    if can_detach {
+                        let _: () = msg_send![insp, detach];
+                        if has_insp_wv_sel {
+                            let insp_wv: *mut AnyObject = msg_send![insp, inspectorWebView];
+                            if !insp_wv.is_null() {
+                                insp_win = msg_send![insp_wv, window];
+                            }
+                        }
+                    }
+                }
+                let has_win = !insp_win.is_null() && insp_win != wk_win;
+                if has_win {
+                    let nil_sender: *const AnyObject = std::ptr::null();
+                    let _: () = msg_send![insp_win, makeKeyAndOrderFront: nil_sender];
+                }
+                let after = wk.frame();
+                let mutated = (after.origin.x - orig_frame.origin.x).abs() > 0.5
+                    || (after.origin.y - orig_frame.origin.y).abs() > 0.5
+                    || (after.size.width - orig_frame.size.width).abs() > 0.5
+                    || (after.size.height - orig_frame.size.height).abs() > 0.5;
+                if mutated {
+                    wk.setFrame(orig_frame);
+                }
+                (has_win, mutated)
+            };
+
+            send_res(Ok((true, frame_restored, has_insp_win)));
+        });
+
+        if let Err(err) = dispatch {
+            if let Some(t) = tx_err.lock().ok().and_then(|mut g| g.take()) {
+                let _ = t.send(Err(err.to_string()));
+            }
+            logging::warn(
+                "browser",
+                "devtools open dispatch failed",
+                json!({ "id": id, "error": err.to_string() }),
+            );
+            return Err(err.to_string());
+        }
+
+        let res = match tokio::time::timeout(Duration::from_secs(5), rx).await {
+            Ok(Ok(inner)) => inner,
+            Ok(Err(_)) => Err("开发者工具回调通道已关闭".into()),
+            Err(_) => Err("打开开发者工具超时".into()),
+        };
+
+        // Post-open async guard: if WebKit asynchronously re-attaches or resets frame after
+        // inspector bootstrap completes, detach again and restore the panel's bounds.
+        if res.is_ok() {
+            let app_guard = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(220)).await;
+                let cached = panel_states()
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&id_for_guard).and_then(|s| s.last_bounds));
+                let _ = w_for_guard.with_webview(move |platform| {
+                    use objc2::runtime::{AnyObject, NSObjectProtocol};
+                    use objc2::{msg_send, sel};
+                    let p = platform.inner();
+                    if p.is_null() {
+                        return;
+                    }
+                    let wk = unsafe { &*(p as *const objc2_web_kit::WKWebView) };
+                    unsafe {
+                        if wk.respondsToSelector(sel!(_inspector)) {
+                            let insp: *mut AnyObject = msg_send![wk, _inspector];
+                            if !insp.is_null() {
+                                let wk_win: *mut AnyObject = msg_send![wk, window];
+                                let has_wv: bool = msg_send![insp, respondsToSelector: sel!(inspectorWebView)];
+                                let insp_win: *mut AnyObject = if has_wv {
+                                    let wv: *mut AnyObject = msg_send![insp, inspectorWebView];
+                                    if !wv.is_null() { msg_send![wv, window] } else { std::ptr::null_mut() }
+                                } else {
+                                    std::ptr::null_mut()
+                                };
+                                if !insp_win.is_null() && insp_win == wk_win {
+                                    let can_detach: bool = msg_send![insp, respondsToSelector: sel!(detach)];
+                                    if can_detach {
+                                        let _: () = msg_send![insp, detach];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some((x, y, w_pt, h_pt, parent_h)) = cached {
+                        if parent_h > 0.0 && w_pt >= MIN_PANEL_BOUND_PT && h_pt >= MIN_PANEL_BOUND_PT {
+                            let expected = objc2_foundation::NSRect::new(
+                                objc2_foundation::NSPoint::new(x, (parent_h - y - h_pt).max(0.0)),
+                                objc2_foundation::NSSize::new(w_pt, h_pt),
+                            );
+                            let cur = wk.frame();
+                            if (cur.origin.x - expected.origin.x).abs() > 0.5
+                                || (cur.size.width - expected.size.width).abs() > 0.5
+                            {
+                                wk.setFrame(expected);
+                                logging::warn(
+                                    "browser",
+                                    "restored child WKWebView frame after async devtools open",
+                                    json!({ "id": id_for_guard }),
+                                );
+                            }
+                        }
+                    }
+                });
+                let _ = app_guard;
+            });
+        }
+
+        match res {
+            Ok((detached, frame_restored, has_insp_win)) => {
+                logging::info(
+                    "browser",
+                    "devtools opened",
+                    json!({
+                        "id": id,
+                        "detached": detached,
+                        "frameRestored": frame_restored,
+                        "hasInspectorWindow": has_insp_win,
+                    }),
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                logging::warn(
+                    "browser",
+                    "devtools open failed",
+                    json!({ "id": id, "error": err }),
+                );
+                return Err(err);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        w.open_devtools();
+        logging::info(
+            "browser",
+            "devtools opened",
+            json!({ "id": id, "detached": false }),
+        );
+        Ok(())
+    }
 }
 
 pub fn config_changed(app: &AppHandle) {

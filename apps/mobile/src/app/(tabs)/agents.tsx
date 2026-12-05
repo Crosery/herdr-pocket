@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Pressable, RefreshControl, useWindowDimensions, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
+import { Pressable, RefreshControl, ScrollView, useWindowDimensions, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useIsFocused, useLocalSearchParams, useNavigation, router } from "expo-router";
@@ -56,7 +56,16 @@ type SpaceGroup = {
 };
 type AgentListRow =
   | { kind: "header"; key: string; section: StatusSection }
-  | { kind: "host"; key: string; host: Device; count: number }
+  | {
+      kind: "host";
+      key: string;
+      host: Device;
+      fold: string;
+      folded: boolean;
+      count: number;
+      spaceCount: number;
+      counts: Record<AgentStatus, number>;
+    }
   | { kind: "space"; key: string; group: SpaceGroup }
   | { kind: "agent"; key: string; agent: Agent; lastInSection: boolean; inSpace: boolean };
 
@@ -233,6 +242,15 @@ export default function AgentsHub() {
     for (const a of all) m[a.deviceId] = (m[a.deviceId] ?? 0) + 1;
     return m;
   }, [all]);
+  const hostBlockedCounts = useMemo(() => {
+    const m: Record<string, number> = {};
+    for (const a of all) {
+      if (isOnline(a) && effectiveAgentStatus(a) === "blocked") {
+        m[a.deviceId] = (m[a.deviceId] ?? 0) + 1;
+      }
+    }
+    return m;
+  }, [all, isOnline]);
   const onHost = useMemo(() => all.filter((a) => !hostFilter || a.deviceId === hostFilter), [all, hostFilter]);
   const spaces = useMemo(() => {
     const m = new Map<string, number>();
@@ -282,7 +300,14 @@ export default function AgentsHub() {
   }, [canFold, foldedGroups, grouping, inScope, isOnline, shown]);
 
   /** Computer → space groups, each sorted by who needs attention first. */
-  const spaceGroups = useMemo((): { host: Device; groups: SpaceGroup[]; count: number }[] => {
+  const spaceGroups = useMemo((): {
+    host: Device;
+    fold: string;
+    folded: boolean;
+    groups: SpaceGroup[];
+    count: number;
+    counts: Record<AgentStatus, number>;
+  }[] => {
     if (grouping !== "space") return [];
     const byHost = new Map<string, Map<string, Agent[]>>();
     for (const a of inScope) {
@@ -292,15 +317,29 @@ export default function AgentsHub() {
       byHost.set(a.deviceId, m);
       m.set(sp, [...(m.get(sp) ?? []), a]);
     }
-    const out: { host: Device; groups: SpaceGroup[]; count: number }[] = [];
+    const out: {
+      host: Device;
+      fold: string;
+      folded: boolean;
+      groups: SpaceGroup[];
+      count: number;
+      counts: Record<AgentStatus, number>;
+    }[] = [];
     for (const h of hosts) {
       const m = byHost.get(h.id);
       if (!m) continue;
       const groups: SpaceGroup[] = [];
       let count = 0;
+      const hostStatusCounts: Record<AgentStatus, number> = { blocked: 0, working: 0, done: 0, idle: 0, unknown: 0 };
       for (const [sp, list] of m) {
         const c: Record<AgentStatus, number> = { blocked: 0, working: 0, done: 0, idle: 0, unknown: 0 };
-        for (const a of list) if (h.online) c[effectiveAgentStatus(a)]++;
+        for (const a of list) {
+          if (h.online) {
+            const st = effectiveAgentStatus(a);
+            c[st]++;
+            hostStatusCounts[st]++;
+          }
+        }
         list.sort((x, y) => (h.online ? RANK[effectiveAgentStatus(x)] - RANK[effectiveAgentStatus(y)] : 0) || byRecent(x, y));
         const fold = `space:${h.id}:${sp}`;
         const folded = canFold && foldedGroups.includes(fold);
@@ -314,12 +353,21 @@ export default function AgentsHub() {
         const latest = (g: SpaceGroup) => Math.max(0, ...(m.get(g.space ?? NO_SPACE) ?? []).map(recent));
         return r(x) - r(y) || latest(y) - latest(x);
       });
-      out.push({ host: h, groups, count });
+      const hostFold = `host:${h.id}`;
+      out.push({
+        host: h,
+        fold: hostFold,
+        folded: canFold && foldedGroups.includes(hostFold),
+        groups,
+        count,
+        counts: hostStatusCounts,
+      });
     }
     return out;
   }, [canFold, foldedGroups, grouping, hosts, inScope, shown]);
 
   const multiHost = hosts.length > 1 && !hostFilter;
+  const allHostsFolded = multiHost && spaceGroups.length > 1 && spaceGroups.every((h) => h.folded);
 
   const rows = useMemo<AgentListRow[]>(() => {
     const out: AgentListRow[] = [];
@@ -331,7 +379,19 @@ export default function AgentsHub() {
       return out;
     }
     for (const h of spaceGroups) {
-      if (multiHost) out.push({ kind: "host", key: `c:${h.host.id}`, host: h.host, count: h.count });
+      if (multiHost) {
+        out.push({
+          kind: "host",
+          key: `c:${h.host.id}`,
+          host: h.host,
+          fold: h.fold,
+          folded: h.folded,
+          count: h.count,
+          spaceCount: h.groups.length,
+          counts: h.counts,
+        });
+      }
+      if (multiHost && h.folded) continue;
       for (const g of h.groups) {
         out.push({ kind: "space", key: `s:${g.fold}`, group: g });
         g.data.forEach((agent, i) => out.push({ kind: "agent", key: agent.key, agent, lastInSection: i === g.data.length - 1, inSpace: true }));
@@ -344,6 +404,17 @@ export default function AgentsHub() {
     (key: string) => setSettings({ foldedGroups: foldedGroups.includes(key) ? foldedGroups.filter((k) => k !== key) : [...foldedGroups, key] }),
     [foldedGroups, setSettings],
   );
+  const toggleAllHostsFold = useCallback(() => {
+    const hostKeys = spaceGroups.map((h) => h.fold);
+    if (!hostKeys.length) return;
+    if (allHostsFolded) {
+      setSettings({ foldedGroups: foldedGroups.filter((k) => !hostKeys.includes(k)) });
+    } else {
+      const next = new Set(foldedGroups);
+      for (const k of hostKeys) next.add(k);
+      setSettings({ foldedGroups: [...next] });
+    }
+  }, [allHostsFolded, foldedGroups, setSettings, spaceGroups]);
 
   const onRefresh = useCallback(() => {
     setRefreshing(true);
@@ -394,15 +465,40 @@ export default function AgentsHub() {
       }
       if (item.kind === "host") {
         const { host: h } = item;
+        const summary = countsLine(item.counts);
         return (
-          <View accessibilityRole="header" accessibilityLabel={`${h.name}，${h.online ? "在线" : "离线"}，${item.count} 个 agent`} style={{ flexDirection: "row", alignItems: "center", gap: space.sm, minHeight: 40, marginTop: space.md, paddingHorizontal: space.xs }}>
+          <Pressable
+            disabled={!canFold}
+            accessibilityRole={canFold ? "button" : "header"}
+            accessibilityState={canFold ? { expanded: !item.folded } : undefined}
+            accessibilityLabel={`${h.name}，${h.online ? "在线" : "离线"}，${item.spaceCount} 个空间，${item.count} 个 agent${summary ? `，${summary}` : ""}${canFold ? `，点按${item.folded ? "展开" : "收起"}` : ""}`}
+            onPress={() => toggleFold(item.fold)}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: space.sm,
+              minHeight: 46,
+              marginTop: space.md,
+              marginBottom: item.folded ? space.xs : 2,
+              paddingHorizontal: space.md,
+              borderRadius: radius.card,
+              backgroundColor: pressed ? p.surface3 : item.folded ? p.surface2 : "transparent",
+              opacity: h.online ? 1 : 0.78,
+            })}
+          >
             <CuteIcon name="laptop" size={18} color={p.ink} fill={p.accentContainer} />
-            <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.cute, fontSize: 17, lineHeight: 24, color: p.ink }}>
+            <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontFamily: fonts.cute, fontSize: 16.5, lineHeight: 22, color: p.ink }}>
               {h.name}
             </Text>
             <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: h.online ? p.mint : p.faint }} />
-            <Text style={{ flex: 1, color: p.faint, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>{h.online ? `${item.count} 个` : "离线"}</Text>
-          </View>
+            <Text numberOfLines={1} style={{ color: p.faint, fontFamily: fonts.bodyBold, fontSize: 12 }}>
+              {h.online ? `${item.spaceCount} 空间 · ${item.count}` : `离线 · ${item.count}`}
+            </Text>
+            <View style={{ flex: 1, minWidth: 0, alignItems: "flex-end" }}>
+              <StatusDots counts={item.counts} />
+            </View>
+            {canFold ? <CuteIcon name={item.folded ? "chevronRight" : "chevronDown"} size={18} color={p.faint} /> : null}
+          </Pressable>
         );
       }
       if (item.kind === "space") {
@@ -474,7 +570,6 @@ export default function AgentsHub() {
   const rowType = useCallback((r: AgentListRow) => r.kind, []);
   const allDone = counts.blocked === 0 && counts.working === 0 && counts.done > 0;
   const headline = counts.blocked ? `有 ${counts.blocked} 个 agent 在等你` : counts.working ? `${counts.working} 个 agent 正在忙` : allDone ? "大家都忙完啦" : "大家都歇着呢";
-  const hostName = hostFilter ? hosts.find((h) => h.id === hostFilter)?.name ?? "这台电脑" : null;
 
   const header = (
     <View style={{ gap: space.md, paddingBottom: space.xs }}>
@@ -503,23 +598,108 @@ export default function AgentsHub() {
             { value: "status", label: "按状态", icon: "list-status", a11y: "按状态分组" },
           ]}
         />
+        {multiHost && grouping === "space" && spaceGroups.length > 1 && canFold ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={allHostsFolded ? "展开全部设备" : "收起全部设备"}
+            onPress={toggleAllHostsFold}
+            style={({ pressed }) => ({
+              minHeight: 44,
+              paddingHorizontal: 10,
+              borderRadius: radius.pill,
+              backgroundColor: pressed ? p.surface3 : p.surface,
+              borderWidth: 1,
+              borderColor: p.divider,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+            })}
+          >
+            <MaterialCommunityIcons
+              name={allHostsFolded ? "unfold-more-horizontal" : "unfold-less-horizontal"}
+              size={16}
+              color={p.muted}
+            />
+            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.muted }}>
+              {allHostsFolded ? "展开" : "收起"}
+            </Text>
+          </Pressable>
+        ) : null}
         <IconTile icon="terminal" tone="plain" size={44} active={showShells} onPress={() => setShowShells((v) => !v)} a11y={showShells ? "隐藏普通终端" : "显示普通终端"} />
       </View>
 
-      {hostName || activeSpace ? (
+      {hosts.length > 1 ? (
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingVertical: 2 }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ selected: !hostFilter }}
+            accessibilityLabel={`全部电脑，${all.length} 个 agent`}
+            onPress={() => setSettings({ hostFilter: null })}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              minHeight: 34,
+              paddingHorizontal: 12,
+              borderRadius: radius.pill,
+              backgroundColor: !hostFilter ? p.accentContainer : pressed ? p.surface3 : p.surface,
+              borderWidth: 1,
+              borderColor: !hostFilter ? p.primary : p.divider,
+            })}
+          >
+            <Text style={{ fontFamily: !hostFilter ? fonts.bodyBold : fonts.bodySemi, fontSize: 12.5, color: !hostFilter ? p.accentText : p.ink }}>
+              全部电脑
+            </Text>
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: !hostFilter ? p.accentText : p.faint }}>
+              {all.length}
+            </Text>
+          </Pressable>
+          {hosts.map((h) => {
+            const selected = hostFilter === h.id;
+            const n = hostCounts[h.id] ?? 0;
+            const blockedN = hostBlockedCounts[h.id] ?? 0;
+            return (
+              <Pressable
+                key={h.id}
+                accessibilityRole="button"
+                accessibilityState={{ selected }}
+                accessibilityLabel={`${h.name}，${h.online ? "在线" : "离线"}，${n} 个 agent`}
+                onPress={() => setSettings({ hostFilter: selected ? null : h.id })}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  minHeight: 34,
+                  paddingHorizontal: 12,
+                  borderRadius: radius.pill,
+                  backgroundColor: selected ? p.accentContainer : pressed ? p.surface3 : p.surface,
+                  borderWidth: 1,
+                  borderColor: selected ? p.primary : p.divider,
+                  opacity: h.online || selected ? 1 : 0.72,
+                })}
+              >
+                <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: h.online ? p.mint : p.faint }} />
+                <Text numberOfLines={1} style={{ maxWidth: 120, fontFamily: selected ? fonts.bodyBold : fonts.bodySemi, fontSize: 12.5, color: selected ? p.accentText : p.ink }}>
+                  {h.name}
+                </Text>
+                {blockedN > 0 ? (
+                  <View style={{ backgroundColor: p.errorContainer, borderRadius: radius.pill, paddingHorizontal: 5, paddingVertical: 1 }}>
+                    <Text style={{ color: p.error, fontFamily: fonts.bodyBold, fontSize: 11 }}>{blockedN}</Text>
+                  </View>
+                ) : (
+                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: selected ? p.accentText : p.faint }}>
+                    {n}
+                  </Text>
+                )}
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      ) : null}
+
+      {activeSpace ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
-          {hostName ? (
-            <FilterTag
-              label={hostName}
-              lead={
-                <View style={{ marginLeft: 4 }}>
-                  <CuteIcon name="laptop" size={16} color={p.ink} fill={p.surface} />
-                </View>
-              }
-              onClear={() => setSettings({ hostFilter: null })}
-            />
-          ) : null}
-          {activeSpace ? <FilterTag label={activeSpace} lead={<SpaceBadge name={activeSpace} size={22} />} onClear={() => setSpaceFilter(null)} /> : null}
+          <FilterTag label={activeSpace} lead={<SpaceBadge name={activeSpace} size={22} />} onClear={() => setSpaceFilter(null)} />
         </View>
       ) : null}
       {searching ? <PocketSearch autoFocus placeholder="搜标题、项目、目录" value={query} onChangeText={setQuery} /> : null}
@@ -530,7 +710,7 @@ export default function AgentsHub() {
     link !== "online" ? (
       <EmptyState mood="sleepy" title="还在连服务器" body="连上以后，各台电脑上的 agent 会出现在这里。" />
     ) : hosts.length === 0 ? (
-      <EmptyState mood="sleepy" title="还没有电脑加入" body="在电脑上运行 herdr-pocket up，再到“设备”页点“扫一扫”扫它显示的二维码。" />
+      <EmptyState mood="sleepy" title="还没有电脑加入" body="在电脑上运行 hrp up，再到“设备”页点“扫一扫”扫它显示的二维码。" />
     ) : (
       <EmptyState mood="sleepy" title={filter || q ? "这里空空的" : "还没有 agent"} body={filter || q ? "换个筛选条件试试。" : "点右下角的“新建”开一个。"} />
     );
@@ -622,6 +802,7 @@ export default function AgentsHub() {
         d={{
           hosts,
           hostCounts,
+          hostBlockedCounts,
           allCount: all.length,
           hostFilter,
           onHost: (id) => setSettings({ hostFilter: id }),

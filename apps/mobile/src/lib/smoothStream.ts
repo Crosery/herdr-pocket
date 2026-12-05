@@ -532,10 +532,13 @@ export interface LiveArrivalTracker {
   hydrated: boolean;
   seenIds: Set<string>;
   freshIds: Set<string>;
+  freshAt?: Map<string, number>;
 }
 
 const MAX_SEEN_ARRIVAL_IDS = 4000;
 const MAX_FRESH_ARRIVAL_IDS = 16;
+const LIVE_FRESH_WINDOW_MS = 20_000;
+const FRESH_IDLE_TTL_MS = 6_000;
 
 /** Creates a per-chat tracker distinguishing historical hydration from freshly arrived live AI rows. */
 export function createLiveArrivalTracker(scopeKey = ""): LiveArrivalTracker {
@@ -544,6 +547,7 @@ export function createLiveArrivalTracker(scopeKey = ""): LiveArrivalTracker {
     hydrated: false,
     seenIds: new Set<string>(),
     freshIds: new Set<string>(),
+    freshAt: new Map<string, number>(),
   };
 }
 
@@ -556,10 +560,44 @@ function addBoundedId(set: Set<string>, id: string, limit: number): void {
   }
 }
 
+function clearFresh(tracker: LiveArrivalTracker): void {
+  tracker.freshIds.clear();
+  tracker.freshAt?.clear();
+}
+
+function markFresh(tracker: LiveArrivalTracker, id: string, nowMs: number): void {
+  if (!tracker.freshAt) tracker.freshAt = new Map<string, number>();
+  if (tracker.freshIds.has(id)) return;
+  tracker.freshIds.add(id);
+  tracker.freshAt.set(id, nowMs);
+  if (tracker.freshIds.size > MAX_FRESH_ARRIVAL_IDS) {
+    const oldest = tracker.freshIds.values().next().value;
+    if (oldest !== undefined) {
+      tracker.freshIds.delete(oldest);
+      tracker.freshAt.delete(oldest);
+    }
+  }
+}
+
+function pruneExpiredIdleFresh(tracker: LiveArrivalTracker, isWorking: boolean, nowMs: number): void {
+  if (isWorking || !tracker.freshAt || tracker.freshIds.size === 0) return;
+  for (const id of [...tracker.freshIds]) {
+    const at = tracker.freshAt.get(id);
+    if (at !== undefined && nowMs - at > FRESH_IDLE_TTL_MS) {
+      tracker.freshIds.delete(id);
+      tracker.freshAt.delete(id);
+    }
+  }
+}
+
+function isStaleTimestamp(ts: number | undefined, nowMs: number): boolean {
+  return typeof ts === "number" && ts > 0 && Math.abs(nowMs - ts) > LIVE_FRESH_WINDOW_MS;
+}
+
 /**
  * Classifies which streamable row IDs arrived LIVE after the conversation hydrated on Mobile.
- * Guarantees zero fake replay on history load, session switches, or prepended older pages while
- * smoothly streaming freshly arrived JSONL / SSE assistant and thinking blocks from char 0.
+ * Guarantees zero fake replay on history load, tab/page switches, hidden background catch-up,
+ * or prepended older pages while smoothly streaming genuinely live assistant/thinking blocks.
  */
 export function updateLiveArrivalTracker(
   tracker: LiveArrivalTracker,
@@ -568,18 +606,32 @@ export function updateLiveArrivalTracker(
     items: readonly LiveArrivalItem[];
     isWorking?: boolean;
     emptyReady?: boolean;
+    isVisible?: boolean;
     nowMs?: number;
   },
 ): ReadonlySet<string> {
-  const { scopeKey, items, isWorking = false, emptyReady = false } = input;
+  const { scopeKey, items, isWorking = false, emptyReady = false, isVisible = true } = input;
   const nowMs = typeof input.nowMs === "number" && Number.isFinite(input.nowMs) ? input.nowMs : Date.now();
 
   if (tracker.scopeKey !== scopeKey) {
     tracker.scopeKey = scopeKey;
     tracker.hydrated = false;
     tracker.seenIds.clear();
-    tracker.freshIds.clear();
+    clearFresh(tracker);
   }
+
+  if (!isVisible) {
+    if (items.length > 0) {
+      tracker.hydrated = true;
+      for (const item of items) {
+        addBoundedId(tracker.seenIds, item.id, MAX_SEEN_ARRIVAL_IDS);
+      }
+    }
+    clearFresh(tracker);
+    return tracker.freshIds;
+  }
+
+  pruneExpiredIdleFresh(tracker, isWorking, nowMs);
 
   if (items.length === 0) {
     if (emptyReady) tracker.hydrated = true;
@@ -595,7 +647,7 @@ export function updateLiveArrivalTracker(
       const last = items[items.length - 1]!;
       const recent = !last.ts || Math.abs(nowMs - last.ts) < 15_000;
       if (last.streamable && recent) {
-        addBoundedId(tracker.freshIds, last.id, MAX_FRESH_ARRIVAL_IDS);
+        markFresh(tracker, last.id, nowMs);
       }
     }
     return tracker.freshIds;
@@ -609,21 +661,37 @@ export function updateLiveArrivalTracker(
     }
   }
 
-  if (lastSeenIdx < 0 && items.length > 2 && tracker.seenIds.size > 0) {
+  const looksLikeHistoricalBatch =
+    lastSeenIdx < 0 &&
+    ((items.length > 2 && tracker.seenIds.size > 0) ||
+      (tracker.seenIds.size === 0 &&
+        (items.length > 3 || items.some((it) => it.streamable && isStaleTimestamp(it.ts, nowMs)))));
+  if (looksLikeHistoricalBatch) {
     tracker.seenIds.clear();
-    tracker.freshIds.clear();
+    clearFresh(tracker);
     for (const item of items) {
       addBoundedId(tracker.seenIds, item.id, MAX_SEEN_ARRIVAL_IDS);
     }
     return tracker.freshIds;
   }
 
+  let newTailStreamable = 0;
+  if (!isWorking) {
+    for (let i = Math.max(0, lastSeenIdx + 1); i < items.length; i += 1) {
+      const item = items[i]!;
+      if (!tracker.seenIds.has(item.id) && item.streamable) newTailStreamable += 1;
+    }
+  }
+  const suppressIdleBackfill = !isWorking && newTailStreamable > 3;
+
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i]!;
     if (tracker.seenIds.has(item.id)) continue;
     addBoundedId(tracker.seenIds, item.id, MAX_SEEN_ARRIVAL_IDS);
     if (i > lastSeenIdx && item.streamable) {
-      addBoundedId(tracker.freshIds, item.id, MAX_FRESH_ARRIVAL_IDS);
+      if (suppressIdleBackfill) continue;
+      if (!isWorking && isStaleTimestamp(item.ts, nowMs)) continue;
+      markFresh(tracker, item.id, nowMs);
     }
   }
 

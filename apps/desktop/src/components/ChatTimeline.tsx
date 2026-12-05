@@ -792,12 +792,15 @@ const StreamingThinkingDetail = memo(function StreamingThinkingDetail({
   text,
   streaming,
   animateFromStart = false,
+  instant = false,
 }: {
   text: string;
   streaming: boolean;
   animateFromStart?: boolean;
+  instant?: boolean;
 }) {
   const { displayedText, isAnimating } = useSmoothStreamText(text, streaming, {
+    instant,
     animateFromStart,
     allowDrainAfterStop: animateFromStart,
     targetLagMs: animateFromStart ? 200 : undefined,
@@ -852,13 +855,16 @@ const StreamingThinkingPreview = memo(function StreamingThinkingPreview({
   text,
   streaming,
   animateFromStart = false,
+  instant = false,
 }: {
   text: string;
   streaming: boolean;
   animateFromStart?: boolean;
+  instant?: boolean;
 }) {
   const rawPreview = useMemo(() => extractThinkingPreview(text, streaming), [streaming, text]);
   const { displayedText, isAnimating } = useSmoothStreamText(rawPreview, streaming, {
+    instant,
     animateFromStart,
     allowDrainAfterStop: animateFromStart,
     targetLagMs: animateFromStart ? 180 : undefined,
@@ -877,11 +883,13 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
   row,
   isLive = false,
   animateFromStart = false,
+  isVisible = true,
   agentKey,
 }: {
   row: Extract<ChatRow, { kind: "thinking" }>;
   isLive?: boolean;
   animateFromStart?: boolean;
+  isVisible?: boolean;
   agentKey?: string;
 }) {
   const streaming = Boolean(row.streaming || isLive);
@@ -933,6 +941,7 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
             text={row.text}
             streaming={streaming}
             animateFromStart={previewAnimateFromStart}
+            instant={!isVisible}
           />
         ) : (
           <span className="t3-work-preview" />
@@ -944,6 +953,7 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
           text={row.text}
           streaming={streaming}
           animateFromStart={detailAnimateFromStart}
+          instant={!isVisible}
         />
       ) : null}
     </div>
@@ -1645,6 +1655,7 @@ const StreamingAssistantBody = memo(function StreamingAssistantBody({
   streaming,
   explicitPartial,
   animateFromStart = false,
+  instant = false,
   agentKey,
   deviceId,
   cwd,
@@ -1654,12 +1665,14 @@ const StreamingAssistantBody = memo(function StreamingAssistantBody({
   streaming: boolean;
   explicitPartial: boolean;
   animateFromStart?: boolean;
+  instant?: boolean;
   agentKey?: string;
   deviceId?: string;
   cwd?: string;
   onOpenFile?: (target: string) => void;
 }) {
   const { displayedText, isAnimating } = useSmoothStreamText(targetText, streaming, {
+    instant,
     animateFromStart,
     allowDrainAfterStop: animateFromStart,
     targetLagMs: animateFromStart ? 200 : undefined,
@@ -1755,6 +1768,7 @@ const AssistantRowItem = memo(function AssistantRowItem({
   row,
   isLiveTail = false,
   animateFromStart = false,
+  isVisible = true,
   agentKey,
   deviceId,
   cwd,
@@ -1763,6 +1777,7 @@ const AssistantRowItem = memo(function AssistantRowItem({
   row: Extract<ChatRow, { kind: "assistant" }>;
   isLiveTail?: boolean;
   animateFromStart?: boolean;
+  isVisible?: boolean;
   agentKey?: string;
   deviceId?: string;
   cwd?: string;
@@ -1787,6 +1802,7 @@ const AssistantRowItem = memo(function AssistantRowItem({
           streaming={activeStreaming}
           explicitPartial={explicitPartial}
           animateFromStart={Boolean(animateFromStart)}
+          instant={!isVisible}
           agentKey={agentKey}
           deviceId={deviceId}
           cwd={cwd}
@@ -1990,6 +2006,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
   rows,
   subs,
   isWorking = false,
+  isVisible = true,
   sessionScopeKey,
   freshLiveIds,
   agentKey,
@@ -2004,6 +2021,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
   rows: ChatRow[];
   subs: SubSession[];
   isWorking?: boolean;
+  isVisible?: boolean;
   sessionScopeKey?: string;
   freshLiveIds?: ReadonlySet<string>;
   agentKey?: string;
@@ -2034,8 +2052,9 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
       scopeKey: scope,
       items: collectDesktopLiveArrivalItems(rows),
       isWorking,
+      isVisible,
     });
-  }, [agentKey, freshLiveIds, isWorking, rows, sessionScopeKey]);
+  }, [agentKey, freshLiveIds, isVisible, isWorking, rows, sessionScopeKey]);
 
   let liveTailIdx = -1;
   if (isWorking) {
@@ -2071,7 +2090,8 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
                 key={row.id}
                 row={row}
                 isLiveTail={isTail}
-                animateFromStart={effectiveFreshIds.has(row.id)}
+                animateFromStart={isVisible && effectiveFreshIds.has(row.id)}
+                isVisible={isVisible}
                 agentKey={agentKey}
                 deviceId={deviceId}
                 cwd={cwd}
@@ -2098,8 +2118,8 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
               <ActivityGroupItem
                 key={row.id}
                 row={row}
-                isWorking={isTail}
-                freshLiveIds={effectiveFreshIds}
+                isWorking={isTail && isVisible}
+                freshLiveIds={isVisible ? effectiveFreshIds : undefined}
                 subsByCall={subsByCall}
                 agentKey={agentKey}
                 deviceId={deviceId}
@@ -2115,7 +2135,8 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
                 key={row.id}
                 row={row}
                 isLive={isTail}
-                animateFromStart={effectiveFreshIds.has(row.id)}
+                animateFromStart={isVisible && effectiveFreshIds.has(row.id)}
+                isVisible={isVisible}
                 agentKey={agentKey}
               />
             );

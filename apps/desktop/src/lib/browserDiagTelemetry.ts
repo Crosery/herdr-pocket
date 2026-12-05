@@ -60,7 +60,16 @@ export interface ToolActionSample {
     | "viewport"
     | "color-scheme"
     | "devtools"
-    | "cookie";
+    | "cookie"
+    | "nav"
+    | "history"
+    | "more"
+    | "split"
+    | "subtab"
+    | "hub"
+    | "external"
+    | "copy-url"
+    | "repro";
   phase: "start" | "ok" | "error";
   detail?: string;
   durationMs?: number;

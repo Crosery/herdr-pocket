@@ -82,6 +82,7 @@ import {
   undoRemoveSharedBrowserHistory,
 } from "../components/BrowserHistoryPopover";
 import type { BrowserMarkupExport } from "../components/BrowserMarkupOverlay";
+import { trackBrowserToolAction } from "./browserDiagTelemetry";
 
 const SITE_SCHEMES_STORAGE_KEY = "herdr-pocket:browser-site-schemes:v1";
 
@@ -722,8 +723,10 @@ export function useBrowserParityController(
 
   // Toggle More menu (captures frozen backdrop before hiding WKWebView)
   const toggleMoreMenu = useCallback(() => {
+    const engine = adapterRef.current.kind === "native-wkwebview" ? "native" : "ai";
     if (morePos) {
       setMorePos(null);
+      trackBrowserToolAction({ engine, tool: "more", phase: "ok", detail: "close" });
       return;
     }
     setHistoryPos(null);
@@ -737,12 +740,15 @@ export function useBrowserParityController(
     const top = r ? Math.max(10, Math.min(winH - 380, r.bottom + 6)) : 48;
     void captureBackdropNow();
     setMorePos({ left, top });
+    trackBrowserToolAction({ engine, tool: "more", phase: "ok", detail: "open" });
   }, [captureBackdropNow, morePos]);
 
   // Toggle History popover
   const toggleHistoryPopover = useCallback(() => {
+    const engine = adapterRef.current.kind === "native-wkwebview" ? "native" : "ai";
     if (historyPos) {
       setHistoryPos(null);
+      trackBrowserToolAction({ engine, tool: "history", phase: "ok", detail: "close" });
       return;
     }
     setMorePos(null);
@@ -756,28 +762,36 @@ export function useBrowserParityController(
     const top = r ? Math.max(10, Math.min(winH - 460, r.bottom + 6)) : 48;
     void captureBackdropNow();
     setHistoryPos({ left, top });
+    trackBrowserToolAction({ engine, tool: "history", phase: "ok", detail: "open" });
   }, [captureBackdropNow, historyPos]);
 
   // Find-in-page handlers
   const openFind = useCallback(() => {
+    const engine = adapterRef.current.kind === "native-wkwebview" ? "native" : "ai";
     setMorePos(null);
     setHistoryPos(null);
     setFindState((prev) => openFindInPage(prev));
+    trackBrowserToolAction({ engine, tool: "find", phase: "ok", detail: "open" });
   }, []);
 
   const closeFind = useCallback(() => {
+    const engine = adapterRef.current.kind === "native-wkwebview" ? "native" : "ai";
     setFindState((prev) => closeFindInPage(prev));
     void adapterRef.current.clearFind();
+    trackBrowserToolAction({ engine, tool: "find", phase: "ok", detail: "close" });
   }, []);
 
   const toggleFind = useCallback(() => {
+    const engine = adapterRef.current.kind === "native-wkwebview" ? "native" : "ai";
     if (findStateRef.current.open) {
       setFindState((prev) => closeFindInPage(prev));
       void adapterRef.current.clearFind();
+      trackBrowserToolAction({ engine, tool: "find", phase: "ok", detail: "close" });
     } else {
       setMorePos(null);
       setHistoryPos(null);
       setFindState((prev) => openFindInPage(prev));
+      trackBrowserToolAction({ engine, tool: "find", phase: "ok", detail: "open" });
     }
   }, []);
 
@@ -842,9 +856,11 @@ export function useBrowserParityController(
 
   // Zoom ladder
   const applyZoom = useCallback((direction: "in" | "out" | "reset") => {
+    const engine = adapterRef.current.kind === "native-wkwebview" ? "native" : "ai";
     const next = stepZoomFactor(zoomRef.current, direction);
     zoomRef.current = next;
     setZoom(next);
+    trackBrowserToolAction({ engine, tool: "zoom", phase: "ok", detail: `${direction}:${Math.round(next * 100)}%` });
     void adapterRef.current.setZoom(next);
   }, []);
 
@@ -852,10 +868,12 @@ export function useBrowserParityController(
   const setSiteColorSchemeMode = useCallback(
     (scheme: SiteColorScheme) => {
       if (!currentOrigin) return;
+      const engine = adapterRef.current.kind === "native-wkwebview" ? "native" : "ai";
       const next = setSiteColorScheme(siteColorSchemesRef.current, currentOrigin, scheme);
       siteColorSchemesRef.current = next;
       setSiteColorSchemes(next);
       saveSiteColorSchemes(next);
+      trackBrowserToolAction({ engine, tool: "color-scheme", phase: "ok", detail: scheme });
       void adapterRef.current.setColorScheme(scheme);
     },
     [currentOrigin],
@@ -909,11 +927,21 @@ export function useBrowserParityController(
   );
 
   const toggleGrabIntent = useCallback((intent: "copy" | "annotate") => {
+    const engine = adapterRef.current.kind === "native-wkwebview" ? "native" : "ai";
     setMorePos(null);
     setHistoryPos(null);
     setEditingAnnotationId(null);
     setTrayExpanded(false);
-    setGrabState((prev) => transitionGrabMode(prev, { type: "toggle", intent }).state);
+    setGrabState((prev) => {
+      const next = transitionGrabMode(prev, { type: "toggle", intent }).state;
+      trackBrowserToolAction({
+        engine,
+        tool: intent === "annotate" ? "annotate" : "grab",
+        phase: "ok",
+        detail: next.status === "armed" ? "arm" : "disarm",
+      });
+      return next;
+    });
   }, []);
 
   const disarmGrab = useCallback(() => {
@@ -1067,6 +1095,9 @@ export function useBrowserParityController(
 
   // 7-tool Screenshot Markup
   const startMarkupCapture = useCallback(async () => {
+    const engine = adapterRef.current.kind === "native-wkwebview" ? "native" : "ai";
+    const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+    trackBrowserToolAction({ engine, tool: "markup", phase: "start" });
     const seq = ++markupSeqRef.current;
     setMarkupCapturing(true);
     setMarkupCaptureError(null);
@@ -1076,11 +1107,14 @@ export function useBrowserParityController(
     if (seq !== markupSeqRef.current) return;
     setMarkupCapturing(false);
     setMarkupOpen(true);
+    const dur = (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
     if (captured) {
       setCapturedBackdrop(captured);
       setMarkupImageSrc(captured);
+      trackBrowserToolAction({ engine, tool: "markup", phase: "ok", durationMs: dur });
     } else {
       setMarkupCaptureError("未能截取当前浏览器画面，请确认页面已加载后重试");
+      trackBrowserToolAction({ engine, tool: "markup", phase: "error", detail: "capture_empty", durationMs: dur });
     }
   }, []);
 
@@ -1153,10 +1187,18 @@ export function useBrowserParityController(
 
   // DevTools
   const openDevTools = useCallback(async () => {
+    const engine = adapterRef.current.kind === "native-wkwebview" ? "native" : "ai";
+    const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+    trackBrowserToolAction({ engine, tool: "devtools", phase: "start" });
     try {
       await adapterRef.current.openDevTools();
+      const dur = (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
+      trackBrowserToolAction({ engine, tool: "devtools", phase: "ok", durationMs: dur });
     } catch (err) {
-      toast((err as Error)?.message || "打开开发者工具失败", true);
+      const dur = (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
+      const msg = (err as Error)?.message || "打开开发者工具失败";
+      trackBrowserToolAction({ engine, tool: "devtools", phase: "error", detail: msg, durationMs: dur });
+      toast(msg, true);
     }
   }, [toast]);
 

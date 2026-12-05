@@ -9,6 +9,8 @@ import type { AgentModelsResult, HerdrDoc, RpcResult } from "@herdr-pocket/proto
 import * as bridge from "./bridge";
 import type { VoiceAiTier } from "./voicePresets";
 
+export type { HrpCliStatus, HrpIndexedPluginItem, HrpSkillTargetItem } from "./bridge";
+
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const mod = await import("@tauri-apps/api/core");
   try {
@@ -584,6 +586,13 @@ export const native = {
     inTauri() ? bridge.browserSetColorScheme(id, scheme) : noop(),
   browserOpenDevtools: (id: string): Promise<void> =>
     inTauri() ? bridge.browserOpenDevtools(id) : noop(),
+  hrpCliStatus: (): Promise<bridge.HrpCliStatus | null> =>
+    inTauri() ? bridge.hrpCliStatus() : Promise.resolve(null),
+  hrpSkillAction: (
+    action: "install" | "sync" | "uninstall",
+    harness?: string,
+  ): Promise<bridge.HrpCliStatus | null> =>
+    inTauri() ? bridge.hrpSkillAction(action, harness) : Promise.resolve(null),
   browserDisplayRefreshRate: (): Promise<number> =>
     inTauri() ? bridge.browserDisplayRefreshRate() : Promise.resolve(60),
   onBrowserGuestEvent: (cb: (ev: bridge.BrowserGuestEvent) => void): (() => void) =>

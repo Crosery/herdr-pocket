@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { Platform, View } from "react-native";
-import { Stack, type ErrorBoundaryProps } from "expo-router";
+import { Stack, usePathname, useSegments, type ErrorBoundaryProps } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as SplashScreen from "expo-splash-screen";
@@ -13,7 +13,8 @@ import { useAppToast, useSettings } from "../lib/store";
 import { loadToken } from "../lib/auth";
 import { startLink, stopLink } from "../lib/relay";
 import { isMockServer } from "../lib/mock";
-import { startAppLog } from "../lib/applog";
+import { applog, startAppLog } from "../lib/applog";
+import { createMobilePageTracker } from "../lib/pageTelemetry";
 import { startMobilePerfTelemetry } from "../lib/perfTelemetry";
 import { fonts } from "../theme/tokens";
 import { useAlertSync } from "../lib/alerts";
@@ -28,6 +29,21 @@ SplashScreen.preventAutoHideAsync().catch(() => undefined);
 const queryClient = new QueryClient({
   defaultOptions: { queries: { retry: 1, staleTime: 2_000, refetchOnWindowFocus: false } },
 });
+
+const mobilePageTracker = createMobilePageTracker((kind, msg, data) => {
+  applog("info", kind, msg, data);
+});
+
+/** Automatically reports every Expo Router L1/L2/L3 screen transition via `ui.page`. */
+function useRoutePageTelemetry() {
+  const pathname = usePathname();
+  const segments = useSegments();
+  const segList = Array.isArray(segments) ? (segments as readonly string[]) : [];
+  const segKey = segList.join("/");
+  useEffect(() => {
+    mobilePageTracker.onRoute(pathname, segList);
+  }, [pathname, segKey]);
+}
 
 /** Opens the relay socket whenever a server + token are known. */
 function useRelayLink() {
@@ -62,6 +78,7 @@ function Navigator() {
   const toastDuration = useAppToast((s) => s.duration);
   const dismissToast = useAppToast((s) => s.dismiss);
   useRelayLink();
+  useRoutePageTelemetry();
   useAlertSync();
   useHarnessIconSync();
   useEffect(() => {
@@ -106,6 +123,12 @@ function Navigator() {
 }
 
 export function ErrorBoundary({ error, retry }: ErrorBoundaryProps) {
+  useEffect(() => {
+    const pageCtx = mobilePageTracker.getCurrent();
+    applog("error", "app.error", error?.message?.trim() || "route error boundary", {
+      ...pageCtx,
+    });
+  }, [error]);
   return (
     <ThemeRoot>
       <PageBackground>

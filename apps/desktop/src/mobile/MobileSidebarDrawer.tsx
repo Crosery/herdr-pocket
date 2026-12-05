@@ -1,7 +1,8 @@
+import { useMemo, useState } from "react";
 import { Laptop, Layers, Plus, Settings, Smartphone, X } from "lucide-react";
 import type { Device } from "@herdr-pocket/protocol";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
-import { PocketIconButton } from "../components/PocketUI";
+import { PocketIconButton, PocketInput } from "../components/PocketUI";
 import { SpaceTileIcon } from "../shell/spaceIcon";
 
 export function MobileSidebarDrawer({
@@ -35,6 +36,18 @@ export function MobileSidebarDrawer({
   onOpenDevices: () => void;
   onOpenSettings: () => void;
 }) {
+  const [query, setQuery] = useState("");
+  const q = query.trim().toLowerCase();
+  const showFilter = hosts.length + spaces.length >= 6 || query.length > 0;
+  const filteredHosts = useMemo(
+    () => (q ? hosts.filter((h) => h.name.toLowerCase().includes(q)) : hosts),
+    [hosts, q],
+  );
+  const filteredSpaces = useMemo(
+    () => (q ? spaces.filter(([name]) => name.toLowerCase().includes(q)) : spaces),
+    [q, spaces],
+  );
+
   if (!open) return null;
 
   return (
@@ -59,23 +72,36 @@ export function MobileSidebarDrawer({
           </PocketIconButton>
         </div>
 
+        {showFilter ? (
+          <div style={{ padding: "0 12px 8px" }}>
+            <PocketInput
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="筛选电脑或空间…"
+            />
+          </div>
+        ) : null}
+
         <div className="mp-drawer-scroll">
           <div className="mp-section-head" style={{ padding: "0 10px", marginTop: 6 }}>
             <span>电脑</span>
+            {hosts.length > 0 ? <span className="faint num">{hosts.length}</span> : null}
           </div>
-          <button
-            type="button"
-            className={`mp-drawer-row${hostFilter === null ? " active" : ""}`}
-            onClick={() => {
-              onSelectHost(null);
-              onClose();
-            }}
-          >
-            <Laptop size={16} />
-            <span className="grow truncate">全部电脑</span>
-            <span className="faint num">{allCount}</span>
-          </button>
-          {hosts.map((h) => (
+          {!q ? (
+            <button
+              type="button"
+              className={`mp-drawer-row${hostFilter === null ? " active" : ""}`}
+              onClick={() => {
+                onSelectHost(null);
+                onClose();
+              }}
+            >
+              <Laptop size={16} />
+              <span className="grow truncate">全部电脑</span>
+              <span className="faint num">{allCount}</span>
+            </button>
+          ) : null}
+          {filteredHosts.map((h) => (
             <button
               key={h.id}
               type="button"
@@ -94,20 +120,23 @@ export function MobileSidebarDrawer({
           {/* 空间 stays fixed (never collapsible) per design guardrail */}
           <div className="mp-section-head" style={{ padding: "0 10px" }}>
             <span>空间</span>
+            {spaces.length > 0 ? <span className="faint num">{spaces.length}</span> : null}
           </div>
-          <button
-            type="button"
-            className={`mp-drawer-row${spaceFilter === null ? " active" : ""}`}
-            onClick={() => {
-              onSelectSpace(null);
-              onClose();
-            }}
-          >
-            <Layers size={16} />
-            <span className="grow truncate">全部空间</span>
-            <span className="faint num">{scopeCount}</span>
-          </button>
-          {spaces.map(([name, cnt]) => (
+          {!q ? (
+            <button
+              type="button"
+              className={`mp-drawer-row${spaceFilter === null ? " active" : ""}`}
+              onClick={() => {
+                onSelectSpace(null);
+                onClose();
+              }}
+            >
+              <Layers size={16} />
+              <span className="grow truncate">全部空间</span>
+              <span className="faint num">{scopeCount}</span>
+            </button>
+          ) : null}
+          {filteredSpaces.map(([name, cnt]) => (
             <div key={name} className="row" style={{ gap: 2 }}>
               <button
                 type="button"

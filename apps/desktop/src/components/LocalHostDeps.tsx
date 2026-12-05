@@ -23,8 +23,8 @@ function depState(dep: LocalDep, status: HostdLocalStatus): { tone: "mint" | "wa
   const info = DEPS[dep.id];
   if (!dep.found) return { tone: dep.optional ? "neutral" : "blush", label: dep.optional ? "可选" : "未安装", note: info.missing };
   if (dep.id === "herdr-pocket") {
-    if (!status.configured) return { tone: "warn", label: "未登录", note: "已安装，还没登录：在终端运行 herdr-pocket up --server <服务器地址>" };
-    if (status.running === false) return { tone: "warn", label: "未运行", note: "已登录，但后台服务没在运行：在终端运行 herdr-pocket up" };
+    if (!status.configured) return { tone: "warn", label: "未登录", note: "已安装，还没登录：在终端运行 hrp up --server <服务器地址>" };
+    if (status.running === false) return { tone: "warn", label: "未运行", note: "已登录，但后台服务没在运行：在终端运行 hrp up" };
     if (status.running) return { tone: "mint", label: "运行中", note: info.what };
   }
   return { tone: "mint", label: "已安装", note: info.what };
@@ -63,7 +63,7 @@ export function LocalHostDeps({
         return (
           <div key={dep.id} className="between" style={{ gap: 12, alignItems: "flex-start" }}>
             <div style={{ minWidth: 0 }}>
-              <div className="mono" style={{ fontWeight: 700 }}>{dep.id === "uniflo" ? "Uniflo" : dep.id}</div>
+              <div className="mono" style={{ fontWeight: 700 }}>{dep.id === "herdr-pocket" ? "hrp" : dep.id === "uniflo" ? "Uniflo" : dep.id}</div>
               <div className="faint">{state.note}</div>
             </div>
             <PocketBadge tone={state.tone}>{state.label}</PocketBadge>

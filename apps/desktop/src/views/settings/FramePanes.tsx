@@ -4,6 +4,7 @@ import { configKeySpec, type Device } from "@herdr-pocket/protocol";
 import { VendorIcon } from "../../components/MascotAndVendor";
 import { PocketBadge, PocketButton, PocketInput, PocketSelect, PocketSwitch, useToast } from "../../components/PocketUI";
 import { LocalHostDeps } from "../../components/LocalHostDeps";
+import { HrpCliSection } from "../../components/HrpCliSection";
 import { ActiveThemeRow } from "../../components/ThemeStorePanel";
 import { PermissionCards, prettyHotkey } from "../../components/VoiceInput";
 import { serverLabel } from "../../components/Sidebar";
@@ -1446,7 +1447,7 @@ export function MachinesPane({
                 {hostd === null
                   ? checking
                     ? "正在检查…"
-                    : "未检测到 herdr-pocket"
+                    : "未检测到 hrp"
                   : hostd.configured
                     ? `已登录（${hostd.deviceName || "本机"}）`
                     : hostd.installed
@@ -1465,7 +1466,7 @@ export function MachinesPane({
                 : hostd.configured
                   ? `本机优先直连（${serverLabel(hostd.server ?? null)}）`
                   : hostd.installed
-                    ? "在终端运行 herdr-pocket up"
+                    ? "在终端运行 hrp up"
                     : "安装并登录后可作为运行主机"}
             </div>
           </div>
@@ -1489,6 +1490,9 @@ export function MachinesPane({
           <LocalHostDeps status={hostd} server={real ? server! : undefined} checking={checking} onRecheck={recheck} />
         </div>
       ) : null}
+
+      <SetHeading>命令行与索引 Skill（可选）</SetHeading>
+      <HrpCliSection />
 
       <SetHeading>中转服务器</SetHeading>
       <div className="sf-net-card">

@@ -11,16 +11,34 @@ import { useSettings } from "./store";
 import { loadToken } from "./auth";
 import { isMockServer } from "./mock";
 
-const MAX = 500;
+const MAX = 1000;
 const BATCH = 200;
-const EVERY_MS = 60_000;
+const EVERY_MS = 15_000;
+const URGENT_DEBOUNCE_MS = 250;
 
 const ring: ClientLogEntry[] = [];
 let started = false;
 let uploading = false;
 let drainAgain = false;
+let urgentTimer: ReturnType<typeof setTimeout> | null = null;
 /** An older relay without /v1/logs: stop trying until the app restarts. */
 let unsupported = false;
+
+function scheduleUrgentUpload(): void {
+  if (unsupported) return;
+  if (uploading) {
+    drainAgain = true;
+    return;
+  }
+  if (urgentTimer !== null) return;
+  urgentTimer = setTimeout(() => {
+    urgentTimer = null;
+    void uploadAppLog();
+  }, URGENT_DEBOUNCE_MS);
+  if (typeof urgentTimer === "object" && urgentTimer !== null && "unref" in urgentTimer) {
+    (urgentTimer as { unref: () => void }).unref();
+  }
+}
 
 
 function redact(s: string): string {
@@ -42,10 +60,17 @@ export function applog(level: LogLevel, kind: string, msg: string, data?: Record
   }
   ring.push({ ts: Date.now(), level, kind, msg: clip(redact(msg.replace(/\s+/g, " ").trim()), 500), data: packed });
   if (ring.length > MAX) ring.splice(0, ring.length - MAX);
+  if (level === "warn" || level === "error") {
+    scheduleUrgentUpload();
+  }
 }
 
 /** Sends what the ring holds now; lines that could not go out wait for the next try. */
 export async function uploadAppLog(): Promise<void> {
+  if (urgentTimer !== null) {
+    clearTimeout(urgentTimer);
+    urgentTimer = null;
+  }
   if (unsupported || !ring.length) return;
   if (uploading) {
     drainAgain = true;

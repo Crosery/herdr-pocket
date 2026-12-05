@@ -59,7 +59,7 @@ export default function InviteScreen() {
   }, []);
 
   // The link carries the server too, so the computer needs nothing else.
-  const hostCmd = m.data ? `herdr-pocket up ${m.data.link}` : "";
+  const hostCmd = m.data ? `hrp up ${m.data.link}` : "";
 
   async function share() {
     if (!m.data || !cd) return;
@@ -79,7 +79,7 @@ export default function InviteScreen() {
           {joined.kind === "viewer"
             ? "那台手机已经可以看到你的 agent 了。"
             : waiting
-              ? "电脑已经登记，但还没上线。在那台电脑上运行 herdr-pocket up，它的 agent 才会出现在列表里。"
+              ? "电脑已经登记，但还没上线。在那台电脑上运行 hrp up，它的 agent 才会出现在列表里。"
               : "电脑已经上线，它的 agent 会出现在列表里。"}
         </Text>
         <PocketButton size="lg" block onPress={() => router.back()} style={{ marginTop: space.md }}>
@@ -141,7 +141,7 @@ export default function InviteScreen() {
         <Card style={{ padding: space.lg, gap: space.md }}>
           <Text style={{ fontFamily: fonts.bodyBold, color: p.ink, fontSize: 15 }}>要加的是电脑？</Text>
           <Text style={{ color: p.muted, fontSize: 13.5, lineHeight: 20 }}>
-            在那台电脑上运行这条命令就连上了。也可以在那台电脑上运行 herdr-pocket up --server 服务器地址，再回“设备”页点“扫一扫”扫它的二维码。
+            在那台电脑上运行这条命令就连上了。也可以在那台电脑上运行 hrp up --server 服务器地址，再回“设备”页点“扫一扫”扫它的二维码。
           </Text>
           <View style={{ backgroundColor: p.surface3, borderRadius: radius.sm, padding: space.md }}>
             <Text selectable style={{ fontFamily: fonts.mono, fontSize: 12.5, lineHeight: 19, color: p.ink }}>

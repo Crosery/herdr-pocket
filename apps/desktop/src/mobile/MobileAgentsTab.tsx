@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Menu, Plus, Search, Terminal, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Menu, Plus, Search, Terminal, X } from "lucide-react";
 import type { Agent, AgentStatus, Device } from "@herdr-pocket/protocol";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
 import { EmptyState, PocketButton, PocketIconButton, PocketInput, useToast } from "../components/PocketUI";
@@ -66,8 +66,28 @@ export function MobileAgentsTab({
   const [createOpen, setCreateOpen] = useState(false);
   const [createTarget, setCreateTarget] = useState<{ host: string | null; space: string | null }>({ host: null, space: null });
   const [menu, setMenu] = useState<Agent | null>(null);
+  const [foldedHosts, setFoldedHosts] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem("herdr-pocket-mp-folded-hosts");
+      const parsed: unknown = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+    } catch {
+      return [];
+    }
+  });
   const [foldedSpaces, setFoldedSpaces] = useState<string[]>([]);
   const [foldedGroups, setFoldedGroups] = useState<GroupKey[]>([]);
+  const toggleFoldHost = useCallback((deviceId: string) => {
+    setFoldedHosts((prev) => {
+      const next = prev.includes(deviceId) ? prev.filter((x) => x !== deviceId) : [...prev, deviceId];
+      try {
+        localStorage.setItem("herdr-pocket-mp-folded-hosts", JSON.stringify(next));
+      } catch {
+        // ignore storage restrictions
+      }
+      return next;
+    });
+  }, []);
   const [fabCompact, setFabCompact] = useState(false);
   const lastScrollRef = useRef(0);
 
@@ -163,16 +183,24 @@ export function MobileAgentsTab({
           })
           .sort((a, b) => Number(Boolean(b.space)) - Number(Boolean(a.space)) || byRecent(a.list[0]!, b.list[0]!));
         const dev = devices[deviceId];
+        const tally = { blocked: 0, working: 0, done: 0 };
+        for (const g of groups) {
+          tally.blocked += g.tally.blocked;
+          tally.working += g.tally.working;
+          tally.done += g.tally.done;
+        }
         return {
           deviceId,
           name: dev?.name ?? deviceId,
           online: dev?.online ?? false,
           count: groups.reduce((n, g) => n + g.list.length, 0),
+          tally,
+          folded: !q && !statusFilter && foldedHosts.includes(deviceId),
           groups,
         };
       })
       .sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
-  }, [devices, foldedSpaces, groupOf, inScope, q, statusFilter]);
+  }, [devices, foldedHosts, foldedSpaces, groupOf, inScope, q, statusFilter]);
 
   const sections = useMemo(() => {
     const by: Record<GroupKey, Agent[]> = { blocked: [], working: [], done: [], idle: [], offline: [] };
@@ -324,11 +352,43 @@ export function MobileAgentsTab({
             </button>
           </div>
 
+          {hosts.length > 1 ? (
+            <div className="mp-host-pills" role="tablist" aria-label="筛选电脑">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!hostFilter}
+                className={`mp-host-pill${!hostFilter ? " active" : ""}`}
+                onClick={() => updateSettings({ hostFilter: null })}
+              >
+                <span>全部电脑</span>
+                <span className="num">{all.length}</span>
+              </button>
+              {hosts.map((h) => {
+                const selected = hostFilter === h.id;
+                return (
+                  <button
+                    key={h.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    className={`mp-host-pill${selected ? " active" : ""}${h.online ? "" : " dim"}`}
+                    onClick={() => updateSettings({ hostFilter: selected ? null : h.id })}
+                  >
+                    <span className={`status-pip${h.online ? " ok" : ""}`} />
+                    <span className="truncate">{h.name}</span>
+                    <span className="num">{hostCounts[h.id] ?? 0}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+
           {inScope.length === 0 ? (
             <EmptyState
               mood="hello"
               title="还没有运行的 Agent"
-              body={hosts.some((h) => h.online) ? "点右下角“+ 新建”在电脑上启动一个 Agent。" : "先在电脑上启动 hostd 并连上同一个中转服务器。"}
+              body={hosts.some((h) => h.online) ? "点右下角“+ 新建”在电脑上启动一个 Agent。" : "先在电脑上运行 hrp up 并连上同一个中转服务器。"}
               action={
                 hosts.some((h) => h.online) ? (
                   <PocketButton variant="primary" onClick={() => openCreate(hostFilter, activeSpace)}>
@@ -339,44 +399,64 @@ export function MobileAgentsTab({
             />
           ) : groupMode === "space" ? (
             <div className="stack" style={{ gap: 12 }}>
-              {spaceGroups.map((dev) => (
-                <div key={dev.deviceId} className="stack" style={{ gap: 8 }}>
-                  <div className="mp-section-head" style={{ margin: "4px 2px 0" }}>
-                    <span className="row" style={{ gap: 6 }}>
-                      <span className={`status-pip${dev.online ? " ok" : ""}`} />
-                      <span>{dev.name}</span>
-                    </span>
-                    <span className="faint num">{dev.count}</span>
+              {spaceGroups.map((dev) => {
+                const canToggleHost = !q && !statusFilter;
+                return (
+                  <div key={dev.deviceId} className="stack" style={{ gap: 8 }}>
+                    <button
+                      type="button"
+                      disabled={!canToggleHost}
+                      aria-expanded={!dev.folded}
+                      className={`mp-host-head${dev.folded ? " is-folded" : ""}`}
+                      onClick={() => toggleFoldHost(dev.deviceId)}
+                    >
+                      <span className="row" style={{ gap: 6, minWidth: 0 }}>
+                        <span className={`status-pip${dev.online ? " ok" : ""}`} />
+                        <span className="truncate" style={{ fontWeight: 800, color: "var(--mp-ink)" }}>{dev.name}</span>
+                        <span className="faint num" style={{ fontSize: 11.5 }}>
+                          {dev.online ? `${dev.groups.length} 空间 · ${dev.count}` : `离线 · ${dev.count}`}
+                        </span>
+                      </span>
+                      <span className="row" style={{ gap: 5, flexShrink: 0 }}>
+                        {dev.tally.blocked > 0 ? <span className="mp-host-dot is-blocked num">{dev.tally.blocked}</span> : null}
+                        {dev.tally.working > 0 ? <span className="mp-host-dot is-working num">{dev.tally.working}</span> : null}
+                        {canToggleHost ? (
+                          dev.folded ? <ChevronRight size={15} /> : <ChevronDown size={15} />
+                        ) : null}
+                      </span>
+                    </button>
+                    {dev.folded
+                      ? null
+                      : dev.groups.map((g) => {
+                          const label = g.space || "未分空间";
+                          return (
+                            <div key={g.id} className="stack" style={{ gap: 8 }}>
+                              <div className="between" style={{ padding: "0 2px" }}>
+                                <button
+                                  type="button"
+                                  className="row"
+                                  style={{ border: 0, background: "transparent", padding: 0, cursor: "pointer", gap: 8, color: "var(--mp-ink)" }}
+                                  onClick={() =>
+                                    setFoldedSpaces((prev) => (prev.includes(g.id) ? prev.filter((x) => x !== g.id) : [...prev, g.id]))
+                                  }
+                                >
+                                  <SpaceTileIcon spaceKey={`${dev.deviceId}\u0000${label}`} name={label} blocked={g.tally.blocked > 0} size="md" />
+                                  <span style={{ fontWeight: 800, fontSize: 13.5 }}>{label}</span>
+                                  <span className="faint num" style={{ fontSize: 12 }}>{g.list.length}</span>
+                                </button>
+                                {g.space && dev.online ? (
+                                  <PocketIconButton size="sm" tooltip={`在 ${g.space} 新建`} onClick={() => openCreate(dev.deviceId, g.space)}>
+                                    <Plus size={14} />
+                                  </PocketIconButton>
+                                ) : null}
+                              </div>
+                              {g.folded ? null : g.list.map((agent) => rowFor(agent, false))}
+                            </div>
+                          );
+                        })}
                   </div>
-                  {dev.groups.map((g) => {
-                    const label = g.space || "未分空间";
-                    return (
-                      <div key={g.id} className="stack" style={{ gap: 8 }}>
-                        <div className="between" style={{ padding: "0 2px" }}>
-                          <button
-                            type="button"
-                            className="row"
-                            style={{ border: 0, background: "transparent", padding: 0, cursor: "pointer", gap: 8, color: "var(--mp-ink)" }}
-                            onClick={() =>
-                              setFoldedSpaces((prev) => (prev.includes(g.id) ? prev.filter((x) => x !== g.id) : [...prev, g.id]))
-                            }
-                          >
-                            <SpaceTileIcon spaceKey={`${dev.deviceId}\u0000${label}`} name={label} blocked={g.tally.blocked > 0} size="md" />
-                            <span style={{ fontWeight: 800, fontSize: 13.5 }}>{label}</span>
-                            <span className="faint num" style={{ fontSize: 12 }}>{g.list.length}</span>
-                          </button>
-                          {g.space && dev.online ? (
-                            <PocketIconButton size="sm" tooltip={`在 ${g.space} 新建`} onClick={() => openCreate(dev.deviceId, g.space)}>
-                              <Plus size={14} />
-                            </PocketIconButton>
-                          ) : null}
-                        </div>
-                        {g.folded ? null : g.list.map((agent) => rowFor(agent, false))}
-                      </div>
-                    );
-                  })}
-                </div>
-              ))}
+                );
+              })}
             </div>
           ) : (
             <div className="stack" style={{ gap: 10 }}>

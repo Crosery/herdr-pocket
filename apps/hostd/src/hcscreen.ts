@@ -366,6 +366,16 @@ export class HcScreens {
       }
       if (this.bufferedBytes < HEADER + len) return;
       this.skipBytes(HEADER);
+      if (
+        channel !== 0 &&
+        !this.streams.has(channel) &&
+        kind !== CLOSE &&
+        kind !== RESIZE &&
+        (this.earlyBytes.get(channel) ?? 0) + len > MAX_EARLY_BYTES_PER_CHANNEL
+      ) {
+        this.skipBytes(len);
+        continue;
+      }
       const payload = len === 0 ? Buffer.alloc(0) : this.takeBytesCopy(len);
       if (channel === 0) {
         let msg: any;

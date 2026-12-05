@@ -253,7 +253,7 @@ export type LocalPairError = Error & { code: string };
  * app only). The daemon's token is used inside the native side and never reaches this page.
  */
 export async function getLocalPairCode(): Promise<LocalPairCode> {
-  if (!isTauri()) throw Object.assign(new Error("只有桌面应用能使用本机的 herdr-pocket 登录"), { code: "unsupported" });
+  if (!isTauri()) throw Object.assign(new Error("只有桌面应用能使用本机的 hrp 登录"), { code: "unsupported" });
   try {
     return await tauriInvoke<LocalPairCode>("hostd_local_pair_code");
   } catch (err) {
@@ -1559,6 +1559,44 @@ export function browserSetColorScheme(id: string, scheme: "match" | "light" | "d
 /** Opens the native Web Inspector / DevTools window for browser panel `id`. */
 export function browserOpenDevtools(id: string): Promise<void> {
   return isTauri() ? call<void>("browser_open_devtools", { id }) : Promise.resolve();
+}
+
+export interface HrpSkillTargetItem {
+  harness: string;
+  path: string;
+  installed: boolean;
+  upToDate: boolean;
+}
+
+export interface HrpIndexedPluginItem {
+  id: string;
+  cliName: string;
+  prefix: string;
+  enabled: boolean;
+}
+
+export interface HrpCliStatus {
+  installed: boolean;
+  hrpPath: string | null;
+  legacyPath: string | null;
+  onPath: boolean;
+  version: string | null;
+  skillInstalledCount: number;
+  skillTargets: HrpSkillTargetItem[];
+  indexedPlugins: HrpIndexedPluginItem[];
+}
+
+export function hrpCliStatus(): Promise<HrpCliStatus | null> {
+  return isTauri() ? call<HrpCliStatus>("hrp_cli_status").catch(() => null) : Promise.resolve(null);
+}
+
+export function hrpSkillAction(
+  action: "install" | "sync" | "uninstall",
+  harness?: string,
+): Promise<HrpCliStatus | null> {
+  return isTauri()
+    ? call<HrpCliStatus>("hrp_skill_action", { action, harness: harness ?? null })
+    : Promise.resolve(null);
 }
 
 /** Queries the real refresh rate (Hz) of the display hosting the desktop window (e.g. 60, 75, 120). */

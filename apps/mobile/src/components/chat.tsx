@@ -1944,15 +1944,16 @@ function SessionChatView({
         items.push({ id: r.id, streamable: false, ts: "ts" in r ? r.ts : undefined });
       }
     }
-    const emptyReady = Boolean(hasSends || clearedNotice || streamState === "live" || !q.isLoading);
+    const emptyReady = Boolean(hasSends || clearedNotice);
     const set = updateLiveArrivalTracker(arrivalTrackerRef.current, {
       scopeKey: conv,
       items,
       isWorking: working,
       emptyReady,
+      isVisible: active,
     });
     return set.size > 0 ? new Set(set) : undefined;
-  }, [clearedNotice, conv, folded, hasSends, q.isLoading, streamState, working]);
+  }, [active, clearedNotice, conv, folded, hasSends, working]);
   const streamRows = useMemo(() => {
     const marked = markMobileTailStreaming(rows, working);
     if (!freshLiveIds?.size) return marked;

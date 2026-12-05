@@ -200,7 +200,7 @@ function toFileUrl(filePath: string): string {
 
 function fileError(e: unknown): string {
   const err = e as RelayError;
-  if (err?.code === "unsupported") return "这台电脑的 herdr-pocket 版本太旧，暂不支持该文件操作：在那台电脑上运行 herdr-pocket update。";
+  if (err?.code === "unsupported") return "这台电脑的 hrp 版本太旧，暂不支持该文件操作：在那台电脑上运行 hrp update。";
   if (err?.code === "forbidden") return err.message || "这个文件可能含有密钥（如 .env、私钥），为了安全禁止操作。";
   if (err?.code === "not_found") return "找不到了：可能已被删除或改名，刷新文件树再试。";
   if (err?.code === "conflict") return err.message || "文件已被外部修改，请先重新加载或选择覆盖保存。";
@@ -3432,11 +3432,30 @@ export function WebPane({
           }
           go(item.url);
         }}
-        onBack={() => void adapter.back()}
-        onForward={() => void adapter.forward()}
-        onReload={() => void adapter.reload()}
-        onStop={() => void adapter.stop()}
-        onOpenHub={onOpenHub}
+        onBack={() => {
+          trackBrowserToolAction({ engine: "native", tool: "nav", phase: "start", detail: "back" });
+          void adapter.back();
+        }}
+        onForward={() => {
+          trackBrowserToolAction({ engine: "native", tool: "nav", phase: "start", detail: "forward" });
+          void adapter.forward();
+        }}
+        onReload={() => {
+          trackBrowserToolAction({ engine: "native", tool: "nav", phase: "start", detail: "reload" });
+          void adapter.reload();
+        }}
+        onStop={() => {
+          trackBrowserToolAction({ engine: "native", tool: "nav", phase: "start", detail: "stop" });
+          void adapter.stop();
+        }}
+        onOpenHub={
+          onOpenHub
+            ? () => {
+                trackBrowserToolAction({ engine: "native", tool: "hub", phase: "ok" });
+                onOpenHub();
+              }
+            : undefined
+        }
         onToggleGrab={() => parity.toggleGrabIntent("copy")}
         onToggleAnnotate={() => parity.toggleGrabIntent("annotate")}
         onToggleMarkup={parity.toggleMarkup}
@@ -3444,8 +3463,18 @@ export function WebPane({
         onToggleFind={parity.toggleFind}
         onOpenDevTools={() => void parity.openDevTools()}
         onResetZoom={() => parity.applyZoom("reset")}
-        onResetViewport={() => parity.setViewportPresetId("default")}
-        onSplitBeside={onSplitBeside}
+        onResetViewport={() => {
+          trackBrowserToolAction({ engine: "native", tool: "viewport", phase: "ok", detail: "default" });
+          parity.setViewportPresetId("default");
+        }}
+        onSplitBeside={
+          onSplitBeside
+            ? () => {
+                trackBrowserToolAction({ engine: "native", tool: "split", phase: "ok" });
+                onSplitBeside();
+              }
+            : undefined
+        }
         onToggleMore={parity.toggleMoreMenu}
         leadingActions={
           <>
@@ -3801,6 +3830,7 @@ export function WebPane({
           const target = localPath || parity.address || tab.url;
           if (target && target !== "about:blank") {
             void copyToClipboard(target);
+            trackBrowserToolAction({ engine: "native", tool: "copy-url", phase: "ok" });
             toast("已复制当前网址");
           }
         }}
@@ -3810,10 +3840,12 @@ export function WebPane({
         onToggleAnnotate={() => parity.toggleGrabIntent("annotate")}
         onToggleMarkup={parity.toggleMarkup}
         onZoomChange={parity.applyZoom}
-        onViewportPresetChange={parity.setViewportPresetId}
+        onViewportPresetChange={(presetId) => {
+          trackBrowserToolAction({ engine: "native", tool: "viewport", phase: "ok", detail: presetId });
+          parity.setViewportPresetId(presetId);
+        }}
         onSiteColorSchemeChange={parity.setSiteColorSchemeMode}
         onOpenDevTools={() => {
-          trackBrowserToolAction({ engine: "native", tool: "devtools", phase: "start" });
           void parity.openDevTools();
         }}
         onCopyReproReport={() => {
@@ -3840,10 +3872,21 @@ export function WebPane({
             activeTool,
           });
           void copyToClipboard(report);
+          trackBrowserToolAction({ engine: "native", tool: "repro", phase: "ok" });
           toast("已复制场景复现报告");
         }}
-        onSplitBeside={onSplitBeside}
-        onOpenExternal={openCurrentExternal}
+        onSplitBeside={
+          onSplitBeside
+            ? () => {
+                trackBrowserToolAction({ engine: "native", tool: "split", phase: "ok" });
+                onSplitBeside();
+              }
+            : undefined
+        }
+        onOpenExternal={() => {
+          trackBrowserToolAction({ engine: "native", tool: "external", phase: "ok" });
+          openCurrentExternal();
+        }}
         onRequestDeleteSpace={onCloseSpace ? () => setDeleteSpaceConfirmOpen(true) : undefined}
       />
 

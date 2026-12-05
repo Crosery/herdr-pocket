@@ -64,6 +64,7 @@ import {
   unitRectToCss,
 } from "./splitMotion";
 import { registerMountedTabsCounter, reportSplitTransitionPerf } from "../lib/perfTelemetry";
+import { popL3Surface, pushL3Surface } from "../lib/pageTelemetry";
 import { resizeSplitPair, type CssRect, type SplitNode, type UnitRect } from "./splitTree";
 import { native } from "../lib/native";
 import { openAgentFileTarget } from "../lib/openFileTarget";
@@ -649,10 +650,10 @@ const TabChip = memo(function TabChip({
       ) : null}
       <SpatialHint
         text={index < 8 ? String(index + 1) : total >= 9 && index === total - 1 ? "9" : ""}
-        corner="right"
+        corner="left"
         className="v3-tab-hint"
       />
-      {active ? <SpatialHint shortcut="closeWholeTab" corner="tr" className="hide-on-bare-mod" /> : null}
+      {active ? <SpatialHint shortcut="closeWholeTab" corner="right" className="hide-on-bare-mod" /> : null}
       <button
         className="v3-tab-x"
         aria-label={`关闭 ${title}`}
@@ -668,7 +669,7 @@ const TabChip = memo(function TabChip({
   );
 });
 
-function Popup({ x, y, onClose, children, width = 220, dataTour }: { x: number; y: number; onClose: () => void; children: React.ReactNode; width?: number; dataTour?: string }) {
+function Popup({ x, y, onClose, children, width = 220, dataTour, telemetrySurface = "popover:menu" }: { x: number; y: number; onClose: () => void; children: React.ReactNode; width?: number; dataTour?: string; telemetrySurface?: string }) {
   useEffect(() => {
     const off = (e?: Event) => {
       if ((e?.target as HTMLElement | null)?.closest?.('[data-tour-ui="true"]')) return;
@@ -681,14 +682,16 @@ function Popup({ x, y, onClose, children, width = 220, dataTour }: { x: number; 
     window.addEventListener("keydown", esc);
     window.addEventListener("pocket:close-popovers", closeAll);
     overlayStore.set((p) => ({ open: p.open + 1 }));
+    pushL3Surface(telemetrySurface);
     return () => {
+      popL3Surface(telemetrySurface);
       window.removeEventListener("pointerdown", off);
       window.removeEventListener("blur", closeAll);
       window.removeEventListener("keydown", esc);
       window.removeEventListener("pocket:close-popovers", closeAll);
       overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
     };
-  }, [onClose]);
+  }, [onClose, telemetrySurface]);
   const menuEl = (
     <div
       className="ctx-menu v3-popup"
@@ -960,7 +963,13 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
     prevRectsRef.current = nextRects;
   }, [selectedSpace, visibleTabs]);
 
-  const panelBtn = (id: PanelId, label: string, Icon: typeof Plus, keys?: string) => (
+  const panelBtn = (
+    id: PanelId,
+    label: string,
+    Icon: typeof Plus,
+    keys?: string,
+    hintCorner: "bottom" | "bottom-right" = "bottom",
+  ) => (
     <button
       className={`v3-panel-btn has-hint${panel === id ? " on" : ""}`}
       aria-pressed={panel === id}
@@ -969,7 +978,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
     >
       <Icon size={14} />
       <span>{label}</span>
-      {keys ? <SpatialHint text={keys} corner="tr" /> : null}
+      {keys ? <SpatialHint text={keys} corner={hintCorner} /> : null}
     </button>
   );
 
@@ -1199,7 +1208,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
           }}
         >
           <Plus size={16} />
-          <SpatialHint text={shortcutText("newAgent")} corner="tr" />
+          <SpatialHint text={shortcutText("newAgent")} corner="bottom" />
         </button>
         <button
           className="v3-icon-btn small"
@@ -1257,13 +1266,13 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
               {browserTotalCount}
             </span>
           ) : null}
-          <SpatialHint text={shortcutText("toggleBrowser")} corner="tr" />
+          <SpatialHint text={shortcutText("toggleBrowser")} corner="bottom" />
         </button>
-        {panelBtn("assistant", "小羊", Sparkles, shortcutText("assistant"))}
+        {panelBtn("assistant", "小羊", Sparkles, shortcutText("assistant"), "bottom-right")}
       </div>
 
       {newMenu ? (
-        <Popup x={newMenu.x} y={newMenu.y} onClose={() => setNewMenu(null)} dataTour="tabs-new-popup">
+        <Popup x={newMenu.x} y={newMenu.y} onClose={() => setNewMenu(null)} dataTour="tabs-new-popup" telemetrySurface="popover:new-tab">
           <MenuItem label="新建终端" icon={Terminal} keys={shortcutText("newAgent")} onClick={() => (setNewMenu(null), onNewTerminal())} />
           <MenuItem label="新建 Agent…" icon={Plus} onClick={() => (setNewMenu(null), onNewAgent())} />
           <MenuItem label="恢复中断 / 历史会话…" icon={RotateCcw} onClick={() => (setNewMenu(null), openRecoveryModal())} />
@@ -1378,6 +1387,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
               setShowMoveSpaces(false);
             }}
             width={244}
+            telemetrySurface="popover:tab-menu"
           >
             {isAiBrowserTab ? (
               <>
@@ -2026,7 +2036,7 @@ function PaneHead({
               {oppositeMode === "term" && (Boolean(agent.subscreen) || agent.status === "blocked") ? (
                 <span className="term-attn-dot" aria-hidden />
               ) : null}
-              {isFocused ? <SpatialHint text={shortcutText("togglePaneMode")} corner="bottom" /> : null}
+              {isFocused ? <SpatialHint text={shortcutText("togglePaneMode")} corner="bottom" className="hide-on-bare-mod" /> : null}
             </button>
           ) : null}
           {content.kind === "agent" && agent ? (
@@ -2129,13 +2139,13 @@ function PaneHead({
             onClick={onClose}
           >
             <X size={13} />
-            {isFocused ? <SpatialHint text={shortcutText("closeTab")} corner="bottom" /> : null}
-            {isFocused && isSplit ? <SpatialHint shortcut="unsplitTab" corner="bottom" className="hide-on-bare-mod" /> : null}
+            {isFocused ? <SpatialHint text={shortcutText("closeTab")} corner="bottom-right" /> : null}
+            {isFocused && isSplit ? <SpatialHint shortcut="unsplitTab" corner="bottom-right" className="hide-on-bare-mod" /> : null}
           </button>
         </div>
       </div>
       {paneMenu ? (
-        <Popup x={paneMenu.x} y={paneMenu.y} onClose={() => setPaneMenu(null)} width={236}>
+        <Popup x={paneMenu.x} y={paneMenu.y} onClose={() => setPaneMenu(null)} width={236} telemetrySurface="popover:pane-menu">
           <MenuItem
             label="向右分屏新建终端"
             icon={Columns2}
@@ -2463,6 +2473,14 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
   const hostOffline = liveStore.use((s) => (hostDeviceId ? s.devices[hostDeviceId]?.online === false : false));
   const waitingInitialSync = liveStore.use((s) => !s.hasSnapshot && (s.link === "connecting" || s.link === "idle"));
   const [subHead, setSubHead] = useState<SubagentHeadInfo | null>(null);
+  const inInlineSubView = Boolean(tabActive && isFocused && subHead && subHead.trail.length > 0);
+  useEffect(() => {
+    if (!inInlineSubView) return;
+    pushL3Surface("aside:subagent", { inline: true, depth: subHead?.trail.length ?? 1 });
+    return () => {
+      popL3Surface("aside:subagent");
+    };
+  }, [inInlineSubView, subHead?.trail.length]);
   const [fileHead, setFileHead] = useState<FileViewerHeadState | null>(null);
   const [dropZone, setDropZone] = useState<SplitDropZone | null>(null);
   const [expandedPortalModal, setExpandedPortalModal] = useState<{ hostId: string; portalId: string | null; agent?: Agent } | null>(null);
@@ -4271,6 +4289,7 @@ export function ShellStatus({ onConnectRelay }: { onConnectRelay: () => void }) 
   const ovisAnchorRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (!ovisOpen) return;
+    pushL3Surface("popover:attention");
     const onDown = (e: PointerEvent) => {
       if (!ovisAnchorRef.current?.contains(e.target as Node | null)) setOvisOpen(false);
     };
@@ -4280,10 +4299,19 @@ export function ShellStatus({ onConnectRelay }: { onConnectRelay: () => void }) 
     window.addEventListener("pointerdown", onDown, true);
     window.addEventListener("keydown", onEsc, true);
     return () => {
+      popL3Surface("popover:attention");
       window.removeEventListener("pointerdown", onDown, true);
       window.removeEventListener("keydown", onEsc, true);
     };
   }, [ovisOpen]);
+  const hasVoiceSetupHint = Boolean(voiceSetupHint);
+  useEffect(() => {
+    if (!hasVoiceSetupHint) return;
+    pushL3Surface("popover:voice-setup");
+    return () => {
+      popL3Surface("popover:voice-setup");
+    };
+  }, [hasVoiceSetupHint]);
   const filteredOvisItems = useMemo(
     () => (ovisFilter === "all" ? attentionItems : attentionItems.filter((i) => i.category === ovisFilter)),
     [attentionItems, ovisFilter],
@@ -4630,10 +4658,18 @@ export function PeekOverlay() {
       overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
     };
   }, [key]);
-  if (!key) return null;
   const mode = resolveAgentMode(peekMode, agent);
   const title = agent ? spacedTitle(agent) : "这个 Agent 已经结束了";
   const inSubView = Boolean(agent && subHead && subHead.trail.length > 0);
+  useEffect(() => {
+    if (!key) return;
+    const surface = inSubView ? "peek:subagent" : `peek:${mode}`;
+    pushL3Surface(surface);
+    return () => {
+      popL3Surface(surface);
+    };
+  }, [inSubView, key, mode]);
+  if (!key) return null;
   return (
     <div className="v3-peek-backdrop" onPointerDown={(e) => e.target === e.currentTarget && setPeek(null)}>
       <section className="v3-pane v3-peek" role="dialog" aria-label="预览 Agent">

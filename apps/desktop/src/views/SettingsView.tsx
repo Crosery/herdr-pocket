@@ -1,10 +1,11 @@
-import { useState, type ComponentType } from "react";
+import { useEffect, useState, type ComponentType } from "react";
 import { AppWindow, Bell, Blocks, ChevronLeft, ChevronRight, Cpu, Info, Link2, Mic, RefreshCw, ScrollText, Settings2, Sparkles } from "lucide-react";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
 import { PocketBadge } from "../components/PocketUI";
 import { serverLabel } from "../components/Sidebar";
 import { VoiceInputSetup } from "../components/VoiceInput";
 import { isH5Web, isTauri } from "../lib/bridge";
+import { setPageContext } from "../lib/pageTelemetry";
 import { liveStore, settingsStore } from "../lib/store";
 import { updateStore } from "../lib/updates";
 import { AssistantSettings, type AssistantTab } from "./settings/AssistantSettings";
@@ -72,6 +73,20 @@ export function SettingsView({
 
   const visibleSections = isTauri() ? SECTIONS : SECTIONS.filter((s) => !DESKTOP_ONLY_SECTIONS.has(s.id));
   const activeSection: SettingsSection = visibleSections.some((s) => s.id === section) ? section : "general";
+
+  useEffect(() => {
+    const l2 = mobileLayout && !mobilePane ? "settings:list" : `settings:${activeSection}`;
+    const l3 =
+      (!mobileLayout || mobilePane) && activeSection === "assistant"
+        ? `subtab:${assistantTab}`
+        : undefined;
+    setPageContext({
+      l1: "settings",
+      l2,
+      ...(l3 ? { l3 } : {}),
+      meta: { section: activeSection, mobileLayout, ...(l3 ? { subTab: assistantTab } : {}) },
+    });
+  }, [activeSection, assistantTab, mobileLayout, mobilePane]);
 
   const pane = (() => {
     switch (activeSection) {

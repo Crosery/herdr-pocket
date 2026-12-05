@@ -238,7 +238,7 @@ export function OnboardingView({
         ) : local === null ? (
           <div className="stack">
             <div className="muted">
-              {isTauri() ? "没读到这台电脑的 herdr-pocket 状态。" : "当前不是桌面版，不需要检查本机。"}
+              {isTauri() ? "没读到这台电脑的 hrp 状态。" : "当前不是桌面版，不需要检查本机。"}
               只想查看别的电脑上的 Agent，直接下一步就行。
             </div>
           </div>
@@ -246,10 +246,10 @@ export function OnboardingView({
           <div className="stack" style={{ gap: 14 }}>
             <div className="muted">
               {local.configured
-                ? `这台电脑已登录 herdr-pocket（${local.deviceName || "本机"}），它的 Agent 会自动出现在 Pocket 里。`
+                ? `这台电脑已登录 hrp（${local.deviceName || "本机"}），它的 Agent 会自动出现在 Pocket 里。`
                 : missingRequiredDeps(local)
                   ? "要让这台电脑上的 Agent 出现在 Pocket 里，标红的程序都要装好。只想看别的电脑，可以跳过。"
-                  : "程序都装好了，还差登录：连上中转服务器后，在终端运行 herdr-pocket up 即可。"}
+                  : "程序都装好了，还差登录：连上中转服务器后，在终端运行 hrp up 即可。"}
             </div>
             <LocalHostDeps status={local} server={connected ? server ?? undefined : local.server} checking={checking} onRecheck={() => void recheck()} />
           </div>

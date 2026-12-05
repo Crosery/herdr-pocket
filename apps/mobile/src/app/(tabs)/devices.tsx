@@ -146,7 +146,7 @@ export default function DevicesScreen() {
               </PocketButton>
             </View>
             <Text style={{ color: p.faint, fontSize: 12.5, lineHeight: 18, paddingHorizontal: space.xs }}>
-              加电脑：在那台电脑上运行 herdr-pocket up，扫它显示的二维码。加手机：点“邀请设备”，让对方扫你的二维码。
+              加电脑：在那台电脑上运行 hrp up，扫它显示的二维码。加手机：点“邀请设备”，让对方扫你的二维码。
             </Text>
           </View>
         }

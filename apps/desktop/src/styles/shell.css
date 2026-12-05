@@ -660,6 +660,96 @@
   line-height: 1.4;
 }
 
+.v3-machine-attn {
+  flex: none;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--mono);
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 700;
+  line-height: 1;
+}
+
+.v3-machine-attn.is-blocked {
+  background: var(--blush-soft);
+  color: var(--blush-text);
+}
+
+.v3-machine-attn.is-working {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.v3-machine-count {
+  opacity: 0.72;
+}
+
+.v3-space-filter-btn {
+  position: relative;
+}
+
+.v3-filter-badge {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--v3-accent);
+  color: #fff;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 13px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.v3-space-filter-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 10px 4px;
+}
+
+.v3-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 140px;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid color-mix(in srgb, var(--line-pink) 65%, transparent);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font: inherit;
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.v3-space-filter-pop {
+  padding: 6px;
+}
+
+.v3-space-filter-search {
+  padding: 2px 2px 4px;
+}
+
+.v3-space-filter-label {
+  padding: 4px 10px 2px;
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--v3-dim);
+}
+
 .v3-machine-group + .v3-machine-group {
   margin-top: 4px;
 }
@@ -1407,6 +1497,8 @@
 }
 
 .v3-tabs {
+  position: relative;
+  z-index: 12;
   height: 42px;
   flex: none;
   display: flex;
@@ -1902,7 +1994,7 @@
   color: var(--v3-fg);
   container-type: inline-size;
   container-name: panehead;
-  overflow: hidden;
+  overflow: visible;
 }
 
 .v3-pane-right {
@@ -2993,6 +3085,12 @@
   transform: translateY(-50%) scale(0.92);
 }
 
+.v3-spatial-hint.pos-left {
+  top: 50%;
+  left: 9px;
+  transform: translateY(-50%) scale(0.92);
+}
+
 .v3-spatial-hint.pos-center {
   top: 50%;
   left: 50%;
@@ -3012,9 +3110,15 @@
 }
 
 .v3-spatial-hint.pos-bottom {
-  top: calc(100% + 3px);
+  top: calc(100% + 4px);
   left: 50%;
   transform: translateX(-50%) scale(0.92);
+}
+
+.v3-spatial-hint.pos-bottom-right {
+  top: calc(100% + 4px);
+  right: 0;
+  transform: scale(0.92);
 }
 
 :root[data-shortcut-hints="Mod"] .v3-spatial-hint[data-chord^="Mod"] {
@@ -3072,7 +3176,13 @@
 :root[data-shortcut-hints="Mod+Shift"] .v3-spatial-hint.pos-right[data-chord="Mod+Alt+Shift"],
 :root[data-shortcut-hints="Mod+Alt"] .v3-spatial-hint.pos-right[data-chord="Mod+Alt"],
 :root[data-shortcut-hints="Mod+Alt"] .v3-spatial-hint.pos-right[data-chord="Mod+Alt+Shift"],
-:root[data-shortcut-hints="Mod+Alt+Shift"] .v3-spatial-hint.pos-right[data-chord="Mod+Alt+Shift"] {
+:root[data-shortcut-hints="Mod+Alt+Shift"] .v3-spatial-hint.pos-right[data-chord="Mod+Alt+Shift"],
+:root[data-shortcut-hints="Mod"] .v3-spatial-hint.pos-left[data-chord^="Mod"],
+:root[data-shortcut-hints="Mod+Shift"] .v3-spatial-hint.pos-left[data-chord="Mod+Shift"],
+:root[data-shortcut-hints="Mod+Shift"] .v3-spatial-hint.pos-left[data-chord="Mod+Alt+Shift"],
+:root[data-shortcut-hints="Mod+Alt"] .v3-spatial-hint.pos-left[data-chord="Mod+Alt"],
+:root[data-shortcut-hints="Mod+Alt"] .v3-spatial-hint.pos-left[data-chord="Mod+Alt+Shift"],
+:root[data-shortcut-hints="Mod+Alt+Shift"] .v3-spatial-hint.pos-left[data-chord="Mod+Alt+Shift"] {
   opacity: 1;
   transform: translateY(-50%) scale(1);
 }
@@ -3108,12 +3218,31 @@
 :root[data-shortcut-hints="Mod+Shift"] .v3-spatial-hint.pos-top-right[data-chord="Mod+Alt+Shift"],
 :root[data-shortcut-hints="Mod+Alt"] .v3-spatial-hint.pos-top-right[data-chord="Mod+Alt"],
 :root[data-shortcut-hints="Mod+Alt"] .v3-spatial-hint.pos-top-right[data-chord="Mod+Alt+Shift"],
-:root[data-shortcut-hints="Mod+Alt+Shift"] .v3-spatial-hint.pos-top-right[data-chord="Mod+Alt+Shift"] {
+:root[data-shortcut-hints="Mod+Alt+Shift"] .v3-spatial-hint.pos-top-right[data-chord="Mod+Alt+Shift"],
+:root[data-shortcut-hints="Mod"] .v3-spatial-hint.pos-bottom-right[data-chord^="Mod"],
+:root[data-shortcut-hints="Mod+Shift"] .v3-spatial-hint.pos-bottom-right[data-chord="Mod+Shift"],
+:root[data-shortcut-hints="Mod+Shift"] .v3-spatial-hint.pos-bottom-right[data-chord="Mod+Alt+Shift"],
+:root[data-shortcut-hints="Mod+Alt"] .v3-spatial-hint.pos-bottom-right[data-chord="Mod+Alt"],
+:root[data-shortcut-hints="Mod+Alt"] .v3-spatial-hint.pos-bottom-right[data-chord="Mod+Alt+Shift"],
+:root[data-shortcut-hints="Mod+Alt+Shift"] .v3-spatial-hint.pos-bottom-right[data-chord="Mod+Alt+Shift"] {
   opacity: 1;
   transform: scale(1);
 }
 
-:root[data-shortcut-hints="Mod"] .v3-tab:has(.v3-tab-hint[data-chord^="Mod"]) .v3-tab-x,
+:root[data-shortcut-hints="Mod"] .v3-tab:has(.v3-tab-hint[data-chord^="Mod"]) > :is(svg, .vendor-icon) {
+  opacity: 0.14;
+  transition: opacity 110ms ease-out;
+}
+
+:root[data-shortcut-hints="Mod"] .v3-foot-row.has-hint .v3-update-dot {
+  opacity: 0;
+}
+
+:root[data-shortcut-hints] .v3-status .v3-spatial-hint {
+  opacity: 0 !important;
+  pointer-events: none;
+}
+
 :root[data-shortcut-hints="Mod+Shift"] .v3-tab.active:has(.v3-spatial-hint[data-chord="Mod+Shift"]) .v3-tab-x {
   opacity: 0;
   pointer-events: none;

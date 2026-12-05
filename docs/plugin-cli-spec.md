@@ -1,24 +1,31 @@
 # Herdr Pocket Functional Plugin CLI Specification
 
-This specification defines the unified CLI, output, discovery, and Agent Skill contract for every functional plugin in Herdr Pocket (`hrp`, compatibility alias `herdr-pocket`).
+This specification defines the unified CLI, tri-mode output, help/overview, capability discovery, dual-side diagnostics, and dynamic Agent Index Skill contract for every functional plugin in Herdr Pocket (`hrp`, compatibility alias `herdr-pocket`).
 
 ---
 
-## 1. Command Namespace
+## 1. Command Namespace & Plugin Home
 
 All functional plugins live under the unified `hrp plugin` namespace:
 
 ```sh
 hrp plugin list [--json | --ai | --human]
+hrp plugin <cli-name> [--json | --ai | --human]
 hrp plugin <cli-name> <verb> [args...] [flags...]
 ```
 
 - **Plugin ID vs CLI name**: Each plugin has a stable kebab-case `id` (e.g. `ai-browser`) and a concise `cliName` (e.g. `browser`), invoked as `hrp plugin browser <verb>`.
-- **Required standard verbs**:
+- **Bare plugin invocation & `--help` (Plugin Home & Command Guide)**:
+  - Running bare `hrp plugin <cli-name>` (with no verb) MUST NOT print a flat single-line status string. Both bare `hrp plugin <cli-name>` AND `hrp plugin <cli-name> --help` (and core aliases such as `hrp browser --help`) MUST render a rich, tri-mode **plugin home & command guide**:
+    - `--human`: `xcu`-style colored section pills, live status dot (`●` enabled/ready, `○` disabled), recommended operating loop, safety reminder, grouped aligned commands, and actionable `next` commands.
+    - `--ai` (default when non-TTY / piped): compact low-token header with live state, operating loop, grouped Markdown command table, and `next:` follow-ups (zero ANSI escapes).
+    - `--json`: strict `{ ok, command, data, next }` envelope containing plugin metadata, live status, operating loop, and grouped command definitions.
+  - Per-verb help (`hrp plugin <cli-name> <verb> --help` or `hrp plugin <cli-name> help <verb>`) MUST also support `--human`, `--ai`, and `--json`.
+- **Required standard verbs** (all tri-mode aware):
   - `status` — fast, read-only health and active state summary (must work even when disabled).
   - `doctor` — environment/runtime diagnostics with actionable next steps.
   - `skill` — on-demand concise operating guide for AI agents (never loaded into global prompts by default).
-  - `--help` / `-h` — concise command and subcommand usage.
+  - `--help` / `-h` — grouped plugin home & command guide (or single-verb details).
 - **Top-level aliases**: Reserved strictly for first-party core plugins (e.g. `hrp browser` / `herdr-pocket browser` aliases `hrp plugin browser`). Third-party plugins MUST stay scoped under `hrp plugin <cli-name>`.
 - **Unknown plugin error**: `hrp plugin <unknown>` exits with code `2` and lists registered `hrp plugin <cli-name>` prefixes plus `hrp plugin list`.
 
@@ -31,7 +38,7 @@ Every plugin command MUST support three output modes via flags (`--json`, `--ai`
 | Mode | Trigger | Format |
 |------|---------|--------|
 | `json` | `--json` or `HRP_OUTPUT=json` | Strict JSON envelope (see below); zero non-JSON lines on stdout. |
-| `ai` | `--ai`, `HRP_OUTPUT=ai`, or automatic when `!stdout.isTTY`, pipe, `NO_COLOR`, or `TERM=dumb` | Concise, low-token Markdown tables or aligned `key value` lines; zero ANSI escapes; zero filler prose. |
+| `ai` | `--ai`, `HRP_OUTPUT=ai`, or automatic when `!stdout.isTTY`, pipe, `NO_COLOR`, or `TERM=dumb` | Concise, low-token Markdown tables or aligned `key value` lines + `next:` line; zero ANSI escapes; zero filler prose. |
 | `human` | `--human`, `HRP_OUTPUT=human`, or automatic on interactive color TTY | Multi-color layout with section pills, status dots (`●` green/amber/red, `○` inactive), and aligned columns. |
 
 ### JSON Envelope Schema (`--json`)
@@ -91,7 +98,7 @@ interface PluginCapability {
 ```
 
 - `hrp plugin list [--json]` returns live status for every registered plugin.
-- `hrp capabilities [--json]` returns the complete self-describing command tree (core, management, plugins, skill metadata, output modes, exit codes) so AI agents can discover capabilities in one call.
+- `hrp capabilities [--json]` returns the complete self-describing command tree (core, management, plugins, dynamic skill metadata, output modes, exit codes) so AI agents can discover capabilities in one call.
 
 ---
 
@@ -100,22 +107,56 @@ interface PluginCapability {
 - Functional plugins MUST default to disabled (`enabled: false`) in shared `config.json` and impose zero startup cost or external process spawns when disabled.
 - Enabling a plugin is an explicit user action via desktop Settings › Extensions or `hrp config set <configKey> true`.
 - CLI and Skill integration is **strictly optional**:
-  - Desktop/mobile UI MUST NOT push or mandate CLI/Skill setup in top-level Settings.
-  - Only after a user installs a CLI-capable plugin (such as `ai-browser`) may its installed card offer a subtle, dismissible opt-in helper showing copyable `hrp plugin <name>` and `hrp skill install` commands.
+  - Desktop/mobile UI MUST NOT force CLI/Skill setup during onboarding or nag users.
+  - Desktop Settings provides a calm, optional `命令行与索引 Skill（可选）` section under `电脑与中继` (modeled on Orca's CLI settings) alongside subtle contextual links inside `浏览器与文件` and an installed `ai-browser` extension card.
 
 ---
 
-## 6. Minimal Agent Skill Boundary
+## 6. Dynamic Index Skill & Sub-Skill File Contract (`hrp skill`)
 
-`hrp` ships an opt-in, ultra-minimal `SKILL.md` managed via `hrp skill show|status|install|uninstall`:
+`hrp` ships ONE ultra-minimal **dynamic routing index Skill** plus modular on-demand sub-skills managed via `hrp skill show|status|install|sync|uninstall`:
 
-1. **Hard size budget**: `SKILL.md` MUST stay **<= 40 lines**. Detailed plugin recipes live on demand behind `hrp plugin <cli-name> skill`, never in the global skill file.
-2. **Strict negative triggers**: Frontmatter `description` and body MUST explicitly forbid activation on general coding, shell commands, file editing, or generic web search; activate ONLY on explicit Herdr Pocket (`hrp`) or `hrp plugin <cli-name>` requests.
-3. **Never auto-installed**: Installers (`install-host.sh`, `install-host.ps1`), daemon startup, and desktop plugin installs MUST NEVER write into `~/.claude`, `~/.codex`, `~/.agents`, or `~/.gemini` automatically. Only an explicit `hrp skill install [--harness claude|codex|agents|gemini|all]` writes `SKILL.md`, and `hrp skill uninstall` removes it cleanly.
+### Directory Layout (Per Opted-In Harness)
+
+Inside `<home>/<harness-root>/skills/hrp/` (`.agents`, `.claude`, `.codex`, `.gemini`):
+
+```text
+skills/hrp/
+├── SKILL.md                      # Ultra-minimal dynamic routing index (<= 40 lines)
+└── reference/
+    ├── platform.md               # Platform management (status, devices, spaces, agents, logs)
+    ├── plugin-<cli-name>.md      # Per-plugin sub-skill (e.g. plugin-browser.md)
+    └── catalog.md                # Auto-generated live plugin & command inventory
+```
+
+### Mandatory Rules
+
+1. **Hard index budget**: `SKILL.md` MUST stay **<= 40 lines**. It contains ONLY trigger boundaries, a live intent-to-reference routing table (marking each registered plugin's live `enabled` / `disabled` status), sync hint, and exit codes. Detailed recipes live in `reference/*.md` and behind `hrp plugin <cli-name> skill`.
+2. **Strict negative triggers**: Frontmatter `description` and body MUST explicitly forbid activation on general coding, shell commands, file editing, or generic web search; activate ONLY on explicit Herdr Pocket (`hrp`) or enabled `hrp plugin` requests.
+3. **Never auto-installed**: Installers (`install-host.sh`, `install-host.ps1`), daemon startup, and desktop plugin installs MUST NEVER write into `~/.claude`, `~/.codex`, `~/.agents`, or `~/.gemini` automatically.
+4. **Opt-in sync (`hrp skill sync`)**:
+   - `hrp skill sync` refreshes `SKILL.md` + `reference/*.md` **ONLY** in harness directories where `hrp/SKILL.md` is ALREADY installed; uninstalled harnesses are strictly skipped.
+   - Updating `plugins.*` via `hrp config set|unset|edit` automatically invokes `syncHrpSkill()` (best-effort) so installed index skills reflect live plugin enabled/disabled state without ever auto-installing.
+5. **Clean removal (`hrp skill uninstall`)**: Removes `SKILL.md`, all managed `reference/*.md` files, and empty `reference/` + `hrp/` directories cleanly without touching unrelated user files.
 
 ---
 
-## 7. Security & Human-in-the-Loop Rules
+## 7. Dual-Side Log Correlation (`hrp logs`)
+
+```sh
+hrp logs [--side local|relay|both] [--limit 50] [--since 15m] [--kind <prefix>] [--level info|warn|error] [--json|--ai|--human]
+```
+
+- Default `--side both`, `--limit 50`, `--since 1h`.
+- Correlates and chronologically merges three tagged sources:
+  - `desktop`: local Desktop NDJSON log (`~/Library/Logs/dev.crosery.herdrpocket.desktop/herdr-pocket-desktop.log` on macOS; XDG/AppData equivalents on Linux/Windows).
+  - `hostd`: local host daemon log (`~/.local/state/herdr-pocket/hostd.log`, plus macOS launchd log when present).
+  - `relay`: Relay `/v1/logs` queried via Bearer token from `hostd.json` when configured (degrades cleanly with a non-fatal warning when `--side both` runs offline or unconfigured).
+- All entries are redacted before emission so Bearer tokens, `hp_*` / `sk-*` keys, and secret query parameters are never printed.
+
+---
+
+## 8. Security & Human-in-the-Loop Rules
 
 - Never print or export plaintext secrets, tokens, or browser cookie values through CLI stdout/JSON.
 - Actions gated by login, 2FA, CAPTCHA, or human approval MUST pause via explicit handoff (`hrp plugin browser handoff --reason "..."`) rather than guessing credentials or bypassing anti-bot checks.

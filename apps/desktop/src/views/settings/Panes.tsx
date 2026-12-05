@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Bell, Copy, Download, ExternalLink, FileText, Fingerprint, FolderOpen, LogOut, QrCode, RefreshCw, RotateCcw, Server, Trash2 } from "lucide-react";
+import { ArrowRight, Bell, Copy, Download, ExternalLink, FileText, Fingerprint, FolderOpen, LogOut, QrCode, RefreshCw, RotateCcw, Server, Terminal, Trash2 } from "lucide-react";
 import {
   DIRECT_SOURCE,
   RELEASES_PAGE,
@@ -22,7 +22,7 @@ import { serverLabel } from "../../components/Sidebar";
 import { appVersion, copyToClipboard, detectPlatform, getHostdStatus, isH5Web, isTauri, openExternalUrl, type HostdLocalStatus } from "../../lib/bridge";
 import { isPasskeySupported, recognizeWebDevice, registerDevicePasskey } from "../../lib/h5Identity";
 import { readBrowserAutoCookieConfig } from "../../lib/autoCookieSync";
-import { native, type CookieSource, type NotificationStatus, type ResourceUsage, type SoundCatalog } from "../../lib/native";
+import { native, type CookieSource, type HrpCliStatus, type NotificationStatus, type ResourceUsage, type SoundCatalog } from "../../lib/native";
 import {
   getCachedSoundCatalog,
   loadSoundCatalog,
@@ -46,6 +46,7 @@ import { isMockServer } from "../../lib/mock";
 import { getActiveToken, refreshNotifyChannel, signOut } from "../../lib/relay";
 import { liveStore, relTime, settingsStore, updateSettings, type H5LayoutMode } from "../../lib/store";
 import { useWindowHidden } from "../../lib/layout";
+import { openSettingsFrame } from "../../shell/shellStore";
 import { ConfigSelect, ConfigSwitch, PaneTitle, SetHeading, SetRow } from "./rows";
 import {
   ChatDisplayModeRow,
@@ -400,7 +401,7 @@ export function ConnectionPane({ onConnectRelay, onPairPhone }: { onConnectRelay
             {hostd.configured
               ? `已登录（${hostd.deviceName || "本机"} → ${serverLabel(hostd.server ?? null)}）`
               : hostd.installed
-                ? "已安装，请在终端运行 herdr-pocket up 登录"
+                ? "已安装，请在终端运行 hrp up 登录"
                 : "本机未接入，安装并登录后可作为运行主机"}
           </div>
           <LocalHostDeps status={hostd} server={server && !isMockServer(server) ? server : undefined} checking={checking} onRecheck={recheck} />
@@ -640,7 +641,18 @@ export function BrowserPane() {
   const autoCookieCfg = readBrowserAutoCookieConfig(cfg.browser);
   const [home, setHome] = useState(cfg.browser.homePage);
   const [cookieSources, setCookieSources] = useState<CookieSource[]>([]);
+  const [hrpStatus, setHrpStatus] = useState<HrpCliStatus | null>(null);
   useEffect(() => setHome(cfg.browser.homePage), [cfg.browser.homePage]);
+  useEffect(() => {
+    if (!isTauri()) return;
+    let alive = true;
+    void native.hrpCliStatus().then((st) => {
+      if (alive) setHrpStatus(st);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [cfg.plugins.aiBrowser]);
   useEffect(() => {
     if (cfg.browser.cookieImport === "off" || !native.cookieImportSupported()) return;
     let alive = true;
@@ -729,6 +741,42 @@ export function BrowserPane() {
           </SetRow>
         </>
       ) : null}
+      <SetHeading>命令行与 AI 联动（可选）</SetHeading>
+      <SetRow
+        title={
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <Terminal size={14} style={{ color: "var(--muted)", flex: "none" }} />
+            <code className="mono">hrp plugin browser</code>
+            <PocketBadge tone={cfg.plugins.aiBrowser ? "mint" : "neutral"}>
+              {cfg.plugins.aiBrowser ? "插件已启用" : "插件未启用"}
+            </PocketBadge>
+            {hrpStatus ? (
+              <PocketBadge tone={hrpStatus.installed ? "sky" : "neutral"}>
+                {hrpStatus.installed ? "CLI 已安装" : "CLI 未安装"}
+              </PocketBadge>
+            ) : null}
+          </span>
+        }
+        about="在终端或外部 Agent 中通过统一命令驱动同一浏览器空间，可在「电脑与中继」管理 CLI 与动态索引 Skill"
+      >
+        <div className="row wrap" style={{ gap: 6, justifyContent: "flex-end" }}>
+          <PocketButton
+            size="sm"
+            variant="ghost"
+            onClick={async () => {
+              const ok = await copyToClipboard("hrp plugin browser --help");
+              toast(ok ? "已复制命令" : "复制失败", !ok);
+            }}
+          >
+            <Copy size={13} />
+            <span>复制命令</span>
+          </PocketButton>
+          <PocketButton size="sm" variant="soft" onClick={() => openSettingsFrame("machines")}>
+            <span>前往 CLI 与 Skill 设置</span>
+            <ArrowRight size={13} />
+          </PocketButton>
+        </div>
+      </SetRow>
       <SetHeading>文件查看</SetHeading>
       <ConfigSwitch k="files.showHidden" />
       <ConfigSwitch k="files.showIgnored" about="显示 .git / node_modules" />

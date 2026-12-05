@@ -1345,7 +1345,7 @@ export function Composer({
       setBoxOnly(true);
       setExtra(true);
       setPad(false);
-      setToast("这台电脑的 hostd 还不支持直接打字，先用输入框发送");
+      setToast("这台电脑的 hrp 版本还不支持直接打字，先用输入框发送");
     } else setToast(message);
   });
   // Switching between chat and terminal folds the extras and puts the keyboard away.
@@ -1896,7 +1896,7 @@ export function Composer({
         id: reqId,
         question,
         status: "error",
-        error: "当前主机版本暂不支持 agent.btw 旁路，且小羊文字助理未就绪。请升级主机 hostd 或先配置小羊文字模型。",
+        error: "当前主机版本暂不支持 agent.btw 旁路，且小羊文字助理未就绪。请升级主机 hrp 或先配置小羊文字模型。",
       });
       return;
     }

@@ -192,7 +192,7 @@ function HostToolCard({
     } catch (e) {
       const msg = (e as Error).message || "更新失败";
       if (/unknown method|unsupported/i.test(msg)) {
-        toast("该电脑的 herdr-pocket 后台版本较旧，请先在该电脑运行一次 herdr-pocket update", true);
+        toast("该电脑的 hrp 后台版本较旧，请先在该电脑运行一次 hrp update", true);
       } else {
         toast(msg, true);
       }

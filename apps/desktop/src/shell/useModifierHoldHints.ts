@@ -62,7 +62,7 @@ function parseDisplayKeys(displayText: string, chord: ShortcutModifierChord): st
   return [...parts, cleaned || displayText];
 }
 
-export type SpatialHintCorner = "tr" | "br" | "center" | "right" | "stack" | "top" | "top-right" | "bottom";
+export type SpatialHintCorner = "tr" | "br" | "center" | "right" | "left" | "stack" | "top" | "top-right" | "bottom" | "bottom-right";
 
 /** Pure CSS-toggled floating keycap badge matching held modifier prefix `[data-shortcut-hints]`. */
 export function SpatialHint({

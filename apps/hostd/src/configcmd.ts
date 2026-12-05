@@ -14,6 +14,7 @@ import {
   type ConfigValue,
 } from "@herdr-pocket/protocol";
 import { clientConfigPath, readClientConfig, setClientConfigValue, writeClientConfig, type LoadedClientConfig } from "@herdr-pocket/update";
+import { syncHrpSkill } from "./hrpSkill.ts";
 
 export const CONFIG_HELP = `  config path                 Where the settings file is (config.json, shared with the desktop app).
   config show [--all] [--json]
@@ -95,6 +96,7 @@ export async function configCommand(argv: string[], report?: ConfigReport): Prom
       console.log(`${key} = ${show(to)}${value === undefined ? " (default)" : ""}`);
       const env = envOverride(key);
       if (env) console.error(`note  ${env} is set and wins over the file`);
+      maybeSyncInstalledSkillForPluginKeys([key], path);
       await report?.("info", `config ${sub} ${key}: ${show(from)} -> ${show(to)}`, { key, from: show(from), to: show(to), via: "cli" });
       return;
     }
@@ -159,8 +161,24 @@ async function editConfig(path: string, report?: ConfigReport): Promise<void> {
   const changed = changedKeys(before.config, after.config);
   console.log(changed.length ? `changed: ${changed.join(", ")}` : "nothing changed.");
   printProblems(after.problems);
-  if (changed.length) await report?.("info", `config edited: ${changed.join(", ")}`, { keys: changed.join(","), via: "cli" });
+  if (changed.length) {
+    maybeSyncInstalledSkillForPluginKeys(changed, path);
+    await report?.("info", `config edited: ${changed.join(", ")}`, { keys: changed.join(","), via: "cli" });
+  }
   await problemsToRelay(after, report);
+}
+
+/** Keeps already-installed dynamic `hrp` index skills in step when `plugins.*` changes (never auto-installs). */
+function maybeSyncInstalledSkillForPluginKeys(keys: readonly string[], configPath: string): void {
+  if (!keys.some((k) => k.startsWith("plugins."))) return;
+  try {
+    const res = syncHrpSkill({ configPath });
+    if (res.updatedCount > 0) {
+      console.error(`note  synced installed hrp index skill (${res.updatedCount} target(s))`);
+    }
+  } catch {
+    // Best-effort sync: never fail a config write if a skill folder is read-only.
+  }
 }
 
 /** Keys whose value differs between two readings of the file. */

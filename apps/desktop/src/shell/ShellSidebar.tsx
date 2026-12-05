@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Bot, ChevronDown, ChevronRight, Columns2, Laptop, PanelLeft, Pencil, Plus, QrCode, Radio, Rows2, Search, Server, Settings, SquareArrowOutUpRight, Terminal, Trash2 } from "lucide-react";
+import { Bot, Check, ChevronDown, ChevronRight, Columns2, Laptop, ListFilter, PanelLeft, Pencil, Plus, QrCode, Radio, Rows2, Search, Server, Settings, SquareArrowOutUpRight, Terminal, Trash2, X } from "lucide-react";
 import type { Agent } from "@herdr-pocket/protocol";
 import { VendorIcon } from "../components/MascotAndVendor";
 import { PocketButton, PocketInput, PocketModal, overlayStore, useToast } from "../components/PocketUI";
@@ -71,6 +71,8 @@ function scheduleSessionPrefetch(deviceId: string, agentKey: string, sessionKey:
 
 const FOLD_KEY = "herdr-pocket-v3-folded";
 const SPACES_RATIO_KEY = "herdr-pocket-v3-spaces-ratio";
+const SPACE_HOST_SCOPE_KEY = "herdr-pocket-v3-space-host-scope";
+const HIDE_EMPTY_SPACES_KEY = "herdr-pocket-v3-hide-empty-spaces";
 
 function clampSpacesRatio(r: unknown): number | null {
   if (typeof r !== "number" || !Number.isFinite(r)) return null;
@@ -631,6 +633,13 @@ export const ShellSidebar = memo(function ShellSidebar({
   const now = Date.now();
 
   const [folded, setFolded] = useState<string[]>(() => readStringArray(FOLD_KEY));
+  const [spaceHostScope, setSpaceHostScope] = useState<string | null>(() => {
+    const saved = readJson<unknown>(SPACE_HOST_SCOPE_KEY, null);
+    return typeof saved === "string" && saved.trim() ? saved : null;
+  });
+  const [hideEmptySpaces, setHideEmptySpaces] = useState<boolean>(() => Boolean(readJson<unknown>(HIDE_EMPTY_SPACES_KEY, false)));
+  const [spaceQuery, setSpaceQuery] = useState("");
+  const [spaceFilterMenu, setSpaceFilterMenu] = useState<{ x: number; y: number } | null>(null);
   const grouping = settingsStore.use((s) => s.sidebarAgentGrouping);
   const styleScheme = settingsStore.use((s) => s.sidebarStyleScheme);
   const showTopology = settingsStore.use((s) => s.showSidebarTopology);
@@ -699,10 +708,11 @@ export const ShellSidebar = memo(function ShellSidebar({
   );
 
   useEffect(() => {
-    if (!agentMenu && !spaceMenu) return;
+    if (!agentMenu && !spaceMenu && !spaceFilterMenu) return;
     const off = () => {
       setAgentMenu(null);
       setSpaceMenu(null);
+      setSpaceFilterMenu(null);
     };
     const esc = (ev: KeyboardEvent) => ev.key === "Escape" && off();
     window.addEventListener("pointerdown", off);
@@ -715,7 +725,7 @@ export const ShellSidebar = memo(function ShellSidebar({
       window.removeEventListener("keydown", esc);
       overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
     };
-  }, [agentMenu, spaceMenu]);
+  }, [agentMenu, spaceFilterMenu, spaceMenu]);
 
   const confirmRenameSpace = async () => {
     const target = renameSpaceTarget;
@@ -847,6 +857,14 @@ export const ShellSidebar = memo(function ShellSidebar({
       .map((id) => {
         const dev = devices[id];
         const spaces = buildHostSpaces(id, spacesMap[id], agents, devices);
+        let blockedCount = 0;
+        let workingCount = 0;
+        for (const a of agents) {
+          if (a.deviceId !== id) continue;
+          const g = listGroup(a, devices);
+          if (g === "blocked") blockedCount += 1;
+          else if (g === "working") workingCount += 1;
+        }
         return {
           id,
           name: dev?.name ?? id,
@@ -854,13 +872,60 @@ export const ShellSidebar = memo(function ShellSidebar({
           isLocal: Boolean(localHostId && id === localHostId),
           spaces,
           count: spaces.reduce((n, s) => n + s.count, 0),
+          blockedCount,
+          workingCount,
         };
       })
       .sort((x, y) => Number(y.isLocal) - Number(x.isLocal) || Number(y.online) - Number(x.online) || x.name.localeCompare(y.name));
   }, [agents, devices, localHostId, spacesMap]);
 
+  const effectiveHostScope = spaceHostScope && machines.some((m) => m.id === spaceHostScope) ? spaceHostScope : null;
+  const trimmedSpaceQuery = spaceQuery.trim().toLowerCase();
+  const visibleMachines = useMemo(() => {
+    return machines
+      .filter((m) => !effectiveHostScope || m.id === effectiveHostScope)
+      .map((m) => {
+        const nextSpaces = m.spaces.filter((s) => {
+          if (hideEmptySpaces && s.count === 0 && s.id !== spaceSel) return false;
+          if (!trimmedSpaceQuery) return true;
+          return (
+            s.name.toLowerCase().includes(trimmedSpaceQuery) ||
+            m.name.toLowerCase().includes(trimmedSpaceQuery) ||
+            (s.folder ?? "").toLowerCase().includes(trimmedSpaceQuery)
+          );
+        });
+        return { ...m, spaces: nextSpaces };
+      })
+      .filter((m) => (!hideEmptySpaces && !trimmedSpaceQuery) || m.spaces.length > 0 || m.id === effectiveHostScope);
+  }, [effectiveHostScope, hideEmptySpaces, machines, spaceSel, trimmedSpaceQuery]);
+
   const selected = spaceSel && machines.some((m) => m.spaces.some((s) => s.id === spaceSel)) ? spaceSel : null;
   const totalSpaces = useMemo(() => machines.reduce((n, m) => n + m.spaces.length, 0), [machines]);
+  const hasSpaceFilter = Boolean(effectiveHostScope || hideEmptySpaces || trimmedSpaceQuery);
+  const activeSpaceFilterCount =
+    (effectiveHostScope ? 1 : 0) + (hideEmptySpaces ? 1 : 0) + (trimmedSpaceQuery ? 1 : 0);
+  const allMachinesFolded = machines.length > 1 && machines.every((m) => folded.includes(m.id));
+  const toggleAllMachinesFold = () => {
+    const ids = machines.map((m) => m.id);
+    const next = allMachinesFolded
+      ? folded.filter((x) => !ids.includes(x))
+      : [...new Set([...folded, ...ids])];
+    setFolded(next);
+    writeJson(FOLD_KEY, next);
+  };
+  const updateHostScope = (next: string | null) => {
+    setSpaceHostScope(next);
+    writeJson(SPACE_HOST_SCOPE_KEY, next);
+  };
+  const updateHideEmptySpaces = (next: boolean) => {
+    setHideEmptySpaces(next);
+    writeJson(HIDE_EMPTY_SPACES_KEY, next);
+  };
+  const clearSpaceFilters = () => {
+    updateHostScope(null);
+    updateHideEmptySpaces(false);
+    setSpaceQuery("");
+  };
   // Agent list stays global across all Spaces & computers like Herdr.app; clicking any Agent switches Spaces automatically.
   const inScope = agents;
   const primaryMachineId = localHostId || machines[0]?.id || null;
@@ -1162,7 +1227,7 @@ export const ShellSidebar = memo(function ShellSidebar({
         {canToggle ? (
           <button className="v3-icon-btn has-hint" aria-label={collapsed ? "展开侧栏" : "收起侧栏"} title={`${collapsed ? "展开" : "收起"}侧栏（${shortcutText("toggleSidebar")}）`} onClick={onToggle}>
             <PanelLeft size={15} />
-            <SpatialHint text={shortcutText("toggleSidebar")} corner="bottom" />
+            <SpatialHint text={shortcutText("toggleSidebar")} corner={collapsed ? "bottom" : "bottom-right"} />
           </button>
         ) : null}
       </div>
@@ -1180,6 +1245,26 @@ export const ShellSidebar = memo(function ShellSidebar({
               <span>空间</span>
               {totalSpaces > 0 ? <span className="v3-count v3-sec-count">{totalSpaces}</span> : null}
               <span className="grow" />
+              {machines.length > 1 || totalSpaces >= 5 || hasSpaceFilter ? (
+                <button
+                  type="button"
+                  className={`v3-icon-btn small v3-space-filter-btn${hasSpaceFilter ? " on" : ""}`}
+                  aria-label={hasSpaceFilter ? `筛选空间（已启用 ${activeSpaceFilterCount} 项）` : "筛选主机与空间"}
+                  title="筛选主机、仅看活跃空间或搜索空间"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    const r = e.currentTarget.getBoundingClientRect();
+                    setAgentMenu(null);
+                    setSpaceMenu(null);
+                    setSpaceFilterMenu(spaceFilterMenu ? null : { x: r.left, y: r.bottom + 4 });
+                  }}
+                >
+                  <ListFilter size={13} />
+                  {activeSpaceFilterCount > 0 ? (
+                    <span className="v3-filter-badge" aria-hidden="true">{activeSpaceFilterCount}</span>
+                  ) : null}
+                </button>
+              ) : null}
               <button
                 className="v3-icon-btn small"
                 aria-label="新建空间"
@@ -1191,6 +1276,45 @@ export const ShellSidebar = memo(function ShellSidebar({
               </button>
             </div>
           )}
+          {!collapsed && hasSpaceFilter ? (
+            <div className="v3-space-filter-strip">
+              {effectiveHostScope ? (
+                <button
+                  type="button"
+                  className="v3-filter-chip"
+                  title="点击清除主机筛选"
+                  onClick={() => updateHostScope(null)}
+                >
+                  <Laptop size={10} />
+                  <span className="truncate">{machines.find((m) => m.id === effectiveHostScope)?.name ?? effectiveHostScope}</span>
+                  <X size={10} />
+                </button>
+              ) : null}
+              {hideEmptySpaces ? (
+                <button
+                  type="button"
+                  className="v3-filter-chip"
+                  title="点击显示空空间"
+                  onClick={() => updateHideEmptySpaces(false)}
+                >
+                  <span>仅活跃</span>
+                  <X size={10} />
+                </button>
+              ) : null}
+              {trimmedSpaceQuery ? (
+                <button
+                  type="button"
+                  className="v3-filter-chip"
+                  title="点击清除空间搜索"
+                  onClick={() => setSpaceQuery("")}
+                >
+                  <Search size={10} />
+                  <span className="truncate">{spaceQuery.trim()}</span>
+                  <X size={10} />
+                </button>
+              ) : null}
+            </div>
+          ) : null}
           <div className="v3-block-body">
             {notice && !collapsed ? (
               <div className="v3-notice" role="status">
@@ -1203,17 +1327,33 @@ export const ShellSidebar = memo(function ShellSidebar({
                 ) : null}
               </div>
             ) : null}
-            {machines.map((m) => {
-              const isFolded = folded.includes(m.id);
+            {visibleMachines.map((m) => {
+              const isFolded = folded.includes(m.id) && !trimmedSpaceQuery;
               return (
                 <div key={m.id} className="v3-machine-group">
                   {collapsed ? (
                     <div className="v3-machine-sep" title={m.name} />
                   ) : (
-                    <div className="v3-row v3-machine" onClick={() => toggleFold(m.id)}>
+                    <div
+                      className={`v3-row v3-machine${isFolded ? " is-folded" : ""}`}
+                      onClick={() => toggleFold(m.id)}
+                      title={`${m.name} · ${m.spaces.length} 个空间 · ${m.count} 个 Agent${m.blockedCount ? ` · ${m.blockedCount} 个需要你` : ""}`}
+                    >
                       <Laptop size={13} />
                       <span className="truncate grow">{m.name}</span>
                       {m.isLocal ? <span className="v3-local-pill">本机</span> : null}
+                      {m.blockedCount > 0 ? (
+                        <span className="v3-machine-attn is-blocked" aria-label={`${m.blockedCount} 个需要你`}>
+                          {m.blockedCount}
+                        </span>
+                      ) : m.workingCount > 0 && isFolded ? (
+                        <span className="v3-machine-attn is-working" aria-label={`${m.workingCount} 个工作中`}>
+                          {m.workingCount}
+                        </span>
+                      ) : null}
+                      {isFolded && m.spaces.length > 0 ? (
+                        <span className="v3-count v3-machine-count">{m.spaces.length}</span>
+                      ) : null}
                       {m.online ? (
                         <button
                           className="v3-icon-btn small hover-only"
@@ -1324,7 +1464,15 @@ export const ShellSidebar = memo(function ShellSidebar({
               );
             })}
             {!machines.length && server && link === "online" && !collapsed ? (
-              <div className="v3-empty-line">还没有电脑加入。在那台电脑上运行 herdr-pocket up，或在 设置 › 电脑与中继 里添加电脑。</div>
+              <div className="v3-empty-line">还没有电脑加入。在那台电脑上运行 hrp up，或在 设置 › 电脑与中继 里添加电脑。</div>
+            ) : null}
+            {machines.length > 0 && visibleMachines.length === 0 && !collapsed ? (
+              <div className="v3-empty-line">
+                没有符合筛选条件的空间。
+                <button type="button" className="v3-mini-btn" style={{ marginLeft: 6 }} onClick={clearSpaceFilters}>
+                  清除筛选
+                </button>
+              </div>
             ) : null}
           </div>
         </section>
@@ -1630,6 +1778,102 @@ export const ShellSidebar = memo(function ShellSidebar({
                 <Rows2 size={14} />
                 <span className="grow">向下分屏打开</span>
               </button>
+            </div>,
+            document.body,
+          )
+        : null}
+      {spaceFilterMenu && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              className="ctx-menu v3-popup v3-space-filter-pop"
+              role="dialog"
+              aria-label="筛选主机与空间"
+              data-tauri-drag-region="false"
+              style={{
+                left: Math.max(8, Math.min(spaceFilterMenu.x, window.innerWidth - 252 - 8)),
+                top: Math.max(8, Math.min(spaceFilterMenu.y, window.innerHeight - 360)),
+                width: 252,
+              }}
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <div className="v3-space-filter-search">
+                <PocketInput
+                  autoFocus
+                  value={spaceQuery}
+                  onChange={(e) => setSpaceQuery(e.target.value)}
+                  placeholder="搜索空间或目录…"
+                />
+              </div>
+              <div className="menu-sep" />
+              <button
+                type="button"
+                className="menu-item v3-menu-item"
+                onClick={() => updateHideEmptySpaces(!hideEmptySpaces)}
+              >
+                <span className="grow">仅显示活跃空间</span>
+                {hideEmptySpaces ? <Check size={13} /> : null}
+              </button>
+              {machines.length > 1 ? (
+                <button
+                  type="button"
+                  className="menu-item v3-menu-item"
+                  onClick={() => {
+                    toggleAllMachinesFold();
+                    setSpaceFilterMenu(null);
+                  }}
+                >
+                  <span className="grow">{allMachinesFolded ? "展开全部电脑" : "收起全部电脑"}</span>
+                </button>
+              ) : null}
+              {machines.length > 1 ? (
+                <>
+                  <div className="menu-sep" />
+                  <div className="v3-space-filter-label">主机范围</div>
+                  <button
+                    type="button"
+                    className="menu-item v3-menu-item"
+                    onClick={() => {
+                      updateHostScope(null);
+                      setSpaceFilterMenu(null);
+                    }}
+                  >
+                    <span className="grow">全部电脑 ({machines.length})</span>
+                    {!effectiveHostScope ? <Check size={13} /> : null}
+                  </button>
+                  {machines.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      className="menu-item v3-menu-item"
+                      onClick={() => {
+                        updateHostScope(effectiveHostScope === m.id ? null : m.id);
+                        setSpaceFilterMenu(null);
+                      }}
+                    >
+                      <span className={`v3-dot ${m.online ? "ok" : "off"}`} />
+                      <span className="grow truncate">{m.name}</span>
+                      <span className="v3-count">{m.spaces.length}</span>
+                      {effectiveHostScope === m.id ? <Check size={13} /> : null}
+                    </button>
+                  ))}
+                </>
+              ) : null}
+              {hasSpaceFilter ? (
+                <>
+                  <div className="menu-sep" />
+                  <button
+                    type="button"
+                    className="menu-item v3-menu-item"
+                    onClick={() => {
+                      clearSpaceFilters();
+                      setSpaceFilterMenu(null);
+                    }}
+                  >
+                    <X size={13} />
+                    <span className="grow">重置筛选</span>
+                  </button>
+                </>
+              ) : null}
             </div>,
             document.body,
           )

@@ -14,6 +14,7 @@ import type { Agent, Device } from "@herdr-pocket/protocol";
 import { SpaceBadge } from "./agents";
 import { Mascot } from "./Mascot";
 import { CuteIcon } from "./icons";
+import { PocketSearch } from "./pocket";
 import { IconTile } from "./ui";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
@@ -22,6 +23,8 @@ export interface SidebarData {
   hosts: Device[];
   /** Agent count per host id (after the shells toggle). */
   hostCounts: Record<string, number>;
+  /** Blocked agent count per host id (online only), for at-a-glance attention badges. */
+  hostBlockedCounts?: Record<string, number>;
   /** Space counts are already scoped to the selected computer. */
   allCount: number;
   hostFilter: string | null;
@@ -177,12 +180,26 @@ function Fold({ title, count, children, initial = false }: { title: string; coun
 export function Sidebar({ s, d }: { s: ReturnType<typeof useSidebar>; d: SidebarData }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
+  const [drawerQuery, setDrawerQuery] = useState("");
+  const [hostsFolded, setHostsFolded] = useState(false);
   const scrim = s.x.interpolate({ inputRange: [-s.panelW, 0], outputRange: [0, 1], extrapolate: "clamp" });
   const dot = (online: boolean) => <View style={{ width: 9, height: 9, borderRadius: 5, backgroundColor: online ? p.mint : p.faint }} />;
   const go = (fn: () => void) => {
     s.hide();
     fn();
   };
+  const showFilter = d.hosts.length + d.spaces.length >= 6 || drawerQuery.length > 0;
+  const q = drawerQuery.trim().toLowerCase();
+  const filteredHosts = useMemo(
+    () => (q ? d.hosts.filter((h) => h.name.toLowerCase().includes(q)) : d.hosts),
+    [d.hosts, q],
+  );
+  const filteredSpaces = useMemo(
+    () => (q ? d.spaces.filter(([name]) => name.toLowerCase().includes(q)) : d.spaces),
+    [d.spaces, q],
+  );
+  const selectedHostName = d.hostFilter ? d.hosts.find((h) => h.id === d.hostFilter)?.name : null;
+  const effectiveHostsFolded = hostsFolded && !q;
   return (
     <>
       {/* Edge strip for the open swipe (only while closed). */}
@@ -210,31 +227,80 @@ export function Sidebar({ s, d }: { s: ReturnType<typeof useSidebar>; d: Sidebar
           elevation: 12,
         }}
       >
-        <ScrollView contentContainerStyle={{ paddingTop: insets.top + space.md, paddingBottom: insets.bottom + space.lg }}>
+        <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingTop: insets.top + space.md, paddingBottom: insets.bottom + space.lg }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, paddingHorizontal: space.lg }}>
             <Mascot mood="default" size={44} />
             <Text style={{ flex: 1, fontFamily: fonts.cute, fontSize: 21, color: p.ink }}>Herdr Pocket</Text>
             <IconTile icon="back" tone="plain" size={40} onPress={s.hide} a11y="关闭侧栏" />
           </View>
 
-          <Section title="电脑">
-            <Item on={!d.hostFilter} onPress={() => d.onHost(null)} lead={<CuteIcon name="screens" size={20} color={p.ink} fill={p.accentContainer} />} label="全部电脑" count={d.allCount} a11y={`全部电脑，${d.allCount} 个 agent`} />
-            {d.hosts.map((h) => (
-              <Item
-                key={h.id}
-                on={d.hostFilter === h.id}
-                onPress={() => d.onHost(d.hostFilter === h.id ? null : h.id)}
-                lead={dot(h.online)}
-                label={h.name}
-                count={d.hostCounts[h.id] ?? 0}
-                a11y={`${h.name}，${h.online ? "在线" : "离线"}，${d.hostCounts[h.id] ?? 0} 个 agent`}
-              />
-            ))}
+          {showFilter ? (
+            <View style={{ paddingHorizontal: space.md, paddingTop: space.md }}>
+              <PocketSearch placeholder="筛选电脑或空间" value={drawerQuery} onChangeText={setDrawerQuery} />
+            </View>
+          ) : null}
+
+          <Section
+            title={selectedHostName && effectiveHostsFolded ? `电脑 · ${selectedHostName}` : `电脑 (${d.hosts.length})`}
+            right={
+              d.hosts.length > 1 && !q ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: !effectiveHostsFolded }}
+                  accessibilityLabel={effectiveHostsFolded ? "展开电脑列表" : "收起电脑列表"}
+                  onPress={() => setHostsFolded((v) => !v)}
+                  hitSlop={6}
+                  style={({ pressed }) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 2,
+                    minHeight: 30,
+                    paddingHorizontal: 8,
+                    borderRadius: radius.pill,
+                    backgroundColor: pressed ? p.surface3 : "transparent",
+                  })}
+                >
+                  <Text style={{ color: p.faint, fontFamily: fonts.bodySemi, fontSize: 12 }}>
+                    {effectiveHostsFolded ? "展开" : "收起"}
+                  </Text>
+                  <CuteIcon name={effectiveHostsFolded ? "chevronRight" : "chevronDown"} size={15} color={p.faint} />
+                </Pressable>
+              ) : null
+            }
+          >
+            {effectiveHostsFolded ? null : (
+              <>
+                {!q ? (
+                  <Item on={!d.hostFilter} onPress={() => d.onHost(null)} lead={<CuteIcon name="screens" size={20} color={p.ink} fill={p.accentContainer} />} label="全部电脑" count={d.allCount} a11y={`全部电脑，${d.allCount} 个 agent`} />
+                ) : null}
+                {filteredHosts.map((h) => {
+                  const blockedN = d.hostBlockedCounts?.[h.id] ?? 0;
+                  return (
+                    <Item
+                      key={h.id}
+                      on={d.hostFilter === h.id}
+                      onPress={() => d.onHost(d.hostFilter === h.id ? null : h.id)}
+                      lead={dot(h.online)}
+                      label={h.name}
+                      count={d.hostCounts[h.id] ?? 0}
+                      a11y={`${h.name}，${h.online ? "在线" : "离线"}，${d.hostCounts[h.id] ?? 0} 个 agent`}
+                      trailing={
+                        blockedN > 0 ? (
+                          <View style={{ backgroundColor: p.errorContainer, borderRadius: radius.pill, paddingHorizontal: 6, paddingVertical: 1 }}>
+                            <Text style={{ color: p.error, fontFamily: fonts.bodyBold, fontSize: 11 }}>{blockedN}</Text>
+                          </View>
+                        ) : undefined
+                      }
+                    />
+                  );
+                })}
+              </>
+            )}
           </Section>
 
           {
             <Section
-              title="空间"
+              title={d.spaces.length > 0 ? `空间 (${d.spaces.length})` : "空间"}
               right={
                 <Pressable accessibilityRole="button" accessibilityLabel="新建空间" onPress={d.onNewSpace} hitSlop={6} style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 2, minHeight: 36, paddingHorizontal: 10, borderRadius: radius.pill, backgroundColor: pressed ? p.surface3 : p.accentContainer })}>
                   <CuteIcon name="plus" size={15} color={p.accentText} strokeWidth={2.6} />
@@ -242,8 +308,10 @@ export function Sidebar({ s, d }: { s: ReturnType<typeof useSidebar>; d: Sidebar
                 </Pressable>
               }
             >
-              <Item on={!d.spaceFilter} onPress={() => d.onSpace(null)} lead={<CuteIcon name="grid" size={20} color={p.ink} fill={p.accentContainer} />} label="全部空间" count={d.scopeCount} a11y={`全部空间，${d.scopeCount} 个 agent`} />
-              {d.spaces.map(([name, n]) => (
+              {!q ? (
+                <Item on={!d.spaceFilter} onPress={() => d.onSpace(null)} lead={<CuteIcon name="grid" size={20} color={p.ink} fill={p.accentContainer} />} label="全部空间" count={d.scopeCount} a11y={`全部空间，${d.scopeCount} 个 agent`} />
+              ) : null}
+              {filteredSpaces.map(([name, n]) => (
                 <Item
                   key={name}
                   on={d.spaceFilter === name}
@@ -266,6 +334,11 @@ export function Sidebar({ s, d }: { s: ReturnType<typeof useSidebar>; d: Sidebar
                   }
                 />
               ))}
+              {q && filteredSpaces.length === 0 && filteredHosts.length === 0 ? (
+                <Text style={{ color: p.faint, fontSize: 13, paddingHorizontal: space.lg, paddingVertical: space.sm }}>
+                  没有匹配的电脑或空间
+                </Text>
+              ) : null}
             </Section>
           }
 

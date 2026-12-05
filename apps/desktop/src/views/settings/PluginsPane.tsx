@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import {
+  ArrowRight,
   Bell,
   Blocks,
   BookOpen,
@@ -50,7 +51,7 @@ import { clientConfigStore, setConfig, useClientConfig } from "../../lib/config"
 import { native, type CefRuntimeInstallStatus } from "../../lib/native";
 import { liveStore, settingsStore } from "../../lib/store";
 import { refreshAllThemeSources, themeStore } from "../../lib/themes";
-import { closeSettingsFrame, openAiBrowserTab } from "../../shell/shellStore";
+import { closeSettingsFrame, openAiBrowserTab, openSettingsFrame } from "../../shell/shellStore";
 import { SetHeading, SetRow } from "./rows";
 
 export type MarketplaceTab = "all" | "themes" | "plugins" | "installed" | "sources";
@@ -680,12 +681,16 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                         >
                           <Terminal size={13} style={{ flex: "none", color: "var(--faint)" }} />
                           <span className="truncate">
-                            可选：配合 <code className="mono">hrp</code> CLI 与极简 Skill 使用
+                            可选：配合 <code className="mono">hrp</code> CLI 与动态索引 Skill 使用
                           </span>
                         </span>
                         <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flex: "none" }}>
                           <PocketButton size="sm" variant="ghost" onClick={() => setCliModalOpen(true)}>
                             查看命令
+                          </PocketButton>
+                          <PocketButton size="sm" variant="ghost" onClick={() => openSettingsFrame("machines")}>
+                            <span>前往 CLI 与 Skill 设置</span>
+                            <ArrowRight size={12} />
                           </PocketButton>
                           <PocketIconButton
                             size="sm"
@@ -905,9 +910,22 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
             <PocketButton size="sm" variant="ghost" onClick={handleDismissCliHint}>
               不再提示
             </PocketButton>
-            <PocketButton size="sm" variant="soft" onClick={() => setCliModalOpen(false)}>
-              关闭
-            </PocketButton>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <PocketButton
+                size="sm"
+                variant="soft"
+                onClick={() => {
+                  setCliModalOpen(false);
+                  openSettingsFrame("machines");
+                }}
+              >
+                <span>前往 CLI 与 Skill 设置</span>
+                <ArrowRight size={12} />
+              </PocketButton>
+              <PocketButton size="sm" variant="ghost" onClick={() => setCliModalOpen(false)}>
+                关闭
+              </PocketButton>
+            </div>
           </div>
         </div>
       </PocketModal>

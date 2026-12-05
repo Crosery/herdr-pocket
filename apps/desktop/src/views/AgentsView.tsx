@@ -290,6 +290,8 @@ function fmtCompactTokens(n: number): string {
 }
 
 type GroupMode = "space" | "status";
+const EMPTY_FRESH_LIVE_IDS: ReadonlySet<string> = new Set();
+
 const GROUP_MODE_KEY = "herdr-pocket-agents-group";
 const FOLDED_SPACES_KEY = "herdr-pocket-folded-spaces";
 const STATUS_RANK: Record<GroupKey, number> = { blocked: 0, working: 1, done: 2, idle: 3, offline: 4 };
@@ -1771,20 +1773,20 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       }),
     [agent.status, agent.statusSince, displayedEvents, foldedRows, hasRecentOutgoing, nowTick],
   );
+  const isChatVisible = Boolean(visible && activeMode === "chat" && !chatDomHibernated);
   const liveArrivalScopeKey = `${agent.key}:${activeSub?.key ?? ""}:${eventsState.sessionKey ?? agent.sessionKey ?? ""}`;
   const liveArrivalTrackerRef = useRef(createLiveArrivalTracker(liveArrivalScopeKey));
   const freshLiveIds = useMemo(() => {
-    const emptyReady = Boolean(
-      hasRecentOutgoing || outgoing.length > 0 || sessionClearedNotice || streamLiveRef.current,
-    );
+    const emptyReady = Boolean(hasRecentOutgoing || outgoing.length > 0 || sessionClearedNotice);
     const set = updateLiveArrivalTracker(liveArrivalTrackerRef.current, {
       scopeKey: liveArrivalScopeKey,
       items: collectDesktopLiveArrivalItems(foldedRows),
       isWorking: activeSub ? activeSub.status === "working" : isTurnBusy,
       emptyReady,
+      isVisible: isChatVisible,
     });
-    return set.size > 0 ? new Set(set) : undefined;
-  }, [activeSub, foldedRows, hasRecentOutgoing, isTurnBusy, liveArrivalScopeKey, outgoing.length, sessionClearedNotice]);
+    return set.size > 0 ? new Set(set) : EMPTY_FRESH_LIVE_IDS;
+  }, [activeSub, foldedRows, hasRecentOutgoing, isChatVisible, isTurnBusy, liveArrivalScopeKey, outgoing.length, sessionClearedNotice]);
   useEffect(() => {
     if (hostOnline && (queued.length > 0 || Boolean(pendingSwitch)) && !isTurnBusy && agent.status === "working") {
       drainAgentQueueIfReady(agent);
@@ -3521,7 +3523,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                   <span className="term-attn-dot" aria-hidden />
                 ) : null}
               </button>
-              <SpatialHint shortcut="togglePaneMode" corner="tr" />
+              <SpatialHint shortcut="togglePaneMode" corner="bottom" className="hide-on-bare-mod" />
             </div>
             {onOpenWorkbench && agent.cwd && !agent.isShell ? (
               <PocketIconButton size="sm" tooltip="在工作台看它的文件" onClick={() => onOpenWorkbench(agent.key)}>
@@ -3546,7 +3548,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               >
                 <Square size={14} />
               </PocketIconButton>
-              <SpatialHint shortcut="interruptAgent" corner="tr" />
+              <SpatialHint shortcut="interruptAgent" corner="bottom" />
             </span>
             <PocketIconButton
               size="sm"
@@ -3697,6 +3699,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       rows={seg.rows}
                       subs={activeSub ? activeChildSubs : subs}
                       isWorking={(activeSub ? activeSub.status === "working" : isTurnBusy) && segIdx === lastRowsSegIdx}
+                      isVisible={isChatVisible}
                       sessionScopeKey={liveArrivalScopeKey}
                       freshLiveIds={freshLiveIds}
                       agentKey={agent.key}
@@ -4591,7 +4594,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                     <ModelBrandIcon model={modelMeta.currentModel || agent.model} size={13} />
                     <span className="truncate mono">{(modelMeta.currentModel || agent.model) ? (modelMeta.currentModel || agent.model)!.split("/").pop() : "切换模型"}</span>
                     <ChevronDown size={11} />
-                    <SpatialHint shortcut="openModelPicker" corner="top" />
+                    <SpatialHint shortcut="openModelPicker" corner="top" className="hide-on-bare-mod" />
                   </button>
                   {effectiveThinkingLevels.length > 0 ? (() => {
                     const displayThinking = modelMeta.currentThinking || agent.thinkingLevel;
@@ -4620,7 +4623,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                           )}
                         </span>
                         <ChevronDown size={11} />
-                        <SpatialHint shortcut="openThinkingPicker" corner="top" />
+                        <SpatialHint shortcut="openThinkingPicker" corner="top" className="hide-on-bare-mod" />
                       </button>
                     );
                   })() : null}
@@ -5195,9 +5198,9 @@ export function AgentsView({
             link !== "online"
               ? "连上以后，各台电脑上的 agent 会出现在这里。"
               : hosts.length === 0
-                ? "在电脑上运行 herdr-pocket up，再到“设备”页扫码或配对。"
+                ? "在电脑上运行 hrp up，再到“设备”页扫码或配对。"
                 : onlyOfflineHosts
-                  ? "确认那台电脑开着、herdr-pocket 在运行；它重新上线后，agent 会自动出现在这里。"
+                  ? "确认那台电脑开着、hrp 在运行；它重新上线后，agent 会自动出现在这里。"
                   : q || statusFilter || activeSpace
                     ? "换个筛选条件试试。"
                     : "点“新建”在某台电脑上开一个 agent。"

@@ -1,23 +1,86 @@
-import { logger } from "./log";
+import { logger, redact } from "./log";
+import { getCurrentPageContext } from "./pageTelemetry";
 import { recordClickPaintSample, recordKeyPaintSample } from "./perfTelemetry";
 
 const INTERACTIVE_SELECTOR =
   "button, a, [role='button'], [role='tab'], [role='menuitem'], [role='option'], [role='switch'], [role='checkbox'], summary, .agent-card, .mp-tab, .mp-card-btn";
 
+const SAFE_CHANGE_INPUT_TYPES = new Set(["checkbox", "radio", "range"]);
+
+function sanitizeTelemetryLabel(raw: string, maxLen: number): string {
+  const cleaned = redact(raw)
+    .replace(/\/home\/[^/\s"'`]+/g, "~")
+    .replace(/\b(https?:\/\/)[^/\s@]+@/gi, "$1***@")
+    .replace(/\b(https?:\/\/[^\s?#]+)[?#][^\s]*/gi, "$1")
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "jwt***")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.slice(0, maxLen).trim();
+}
+
+function pageContextFields(): Record<string, unknown> {
+  const ctx = getCurrentPageContext();
+  return {
+    l1: ctx.l1,
+    ...(ctx.l2 ? { l2: ctx.l2 } : {}),
+    ...(ctx.l3 ? { l3: ctx.l3 } : {}),
+    pagePath: ctx.pagePath,
+  };
+}
+
 function safeControlLabel(el: Element): string {
   const tag = el.tagName.toLowerCase();
-  if (tag === "input" || tag === "textarea" || (el as HTMLElement).isContentEditable) {
-    return el.getAttribute("aria-label") || el.getAttribute("name") || tag;
+  if (
+    tag === "input" ||
+    tag === "textarea" ||
+    (el as HTMLElement).isContentEditable ||
+    el.closest?.("[data-sensitive='true']")
+  ) {
+    const attr = el.getAttribute("aria-label") || el.getAttribute("name") || el.getAttribute("data-testid") || tag;
+    return sanitizeTelemetryLabel(attr, 48) || tag;
   }
   const aria = el.getAttribute("aria-label") || el.getAttribute("title") || "";
-  if (aria.trim()) return aria.trim().slice(0, 48);
-  const raw = (el.textContent ?? "").replace(/\s+/g, " ").trim();
-  return raw.slice(0, 48) || tag;
+  if (aria.trim()) return sanitizeTelemetryLabel(aria, 48) || tag;
+  const raw = el.textContent ?? "";
+  return sanitizeTelemetryLabel(raw, 48) || tag;
+}
+
+function safeFormLabel(form: Element): string {
+  const raw =
+    form.getAttribute("aria-label") ||
+    form.getAttribute("name") ||
+    form.getAttribute("data-testid") ||
+    form.id ||
+    "form";
+  return sanitizeTelemetryLabel(raw, 48) || "form";
 }
 
 /**
- * Installs global capture-phase telemetry for interactive clicks, IME/voice composition overflow checks,
- * file drops, and uncaught window/promise errors (never logging sensitive input contents).
+ * Records a privacy-safe control value change (used by Pocket primitives such as PocketSwitch,
+ * PocketCheckbox, and PocketSelect that do not emit native DOM change events).
+ */
+export function recordControlChange(opts: {
+  control: "switch" | "checkbox" | "combobox" | "select";
+  label?: string;
+  checked?: boolean;
+  option?: string;
+  id?: string;
+}): void {
+  const label = sanitizeTelemetryLabel(opts.label || opts.control, 48) || opts.control;
+  const option = opts.option ? sanitizeTelemetryLabel(opts.option, 32) || undefined : undefined;
+  logger.info("ui.change", `${opts.control}: ${label}`, {
+    role: opts.control,
+    ...(opts.checked !== undefined ? { checked: opts.checked } : {}),
+    ...(option ? { option } : {}),
+    ...(opts.id ? { id: sanitizeTelemetryLabel(opts.id, 48) } : {}),
+    ...pageContextFields(),
+  });
+}
+
+/**
+ * Installs global capture-phase telemetry for interactive clicks, safe non-text control changes,
+ * form submissions, IME/voice composition overflow checks, file drops, and uncaught window/promise
+ * errors (never logging sensitive input contents, passwords, tokens, or URL query secrets).
  */
 export function installGlobalActionTelemetry(): () => void {
   if (typeof window === "undefined" || typeof document === "undefined") {
@@ -28,7 +91,7 @@ export function installGlobalActionTelemetry(): () => void {
 
   const onClick = (ev: MouseEvent) => {
     const rawTarget = ev.target;
-    if (!(rawTarget instanceof Element)) return;
+    if (typeof Element === "undefined" || !(rawTarget instanceof Element)) return;
     const hit = rawTarget.closest(INTERACTIVE_SELECTOR);
     if (!hit) return;
     const tag = hit.tagName.toLowerCase();
@@ -40,6 +103,7 @@ export function installGlobalActionTelemetry(): () => void {
       tag,
       ...(role ? { role } : {}),
       ...(id ? { id } : {}),
+      ...pageContextFields(),
     });
     if (
       typeof document !== "undefined" &&
@@ -54,12 +118,106 @@ export function installGlobalActionTelemetry(): () => void {
     }
   };
 
+  const onChange = (ev: Event) => {
+    const rawTarget = ev.target;
+    if (typeof Element === "undefined" || !(rawTarget instanceof Element)) return;
+    const tag = rawTarget.tagName.toLowerCase();
+    if (tag === "textarea" || (rawTarget as HTMLElement).isContentEditable) return;
+
+    const id = rawTarget.id || rawTarget.getAttribute("data-testid") || undefined;
+
+    if (tag === "input") {
+      const inputType = (rawTarget.getAttribute("type") || "text").toLowerCase();
+      if (!SAFE_CHANGE_INPUT_TYPES.has(inputType)) return;
+      const label = safeControlLabel(rawTarget);
+      if (inputType === "range") {
+        const num = Number((rawTarget as HTMLInputElement).value);
+        logger.info("ui.change", `range: ${label}`, {
+          tag,
+          type: "range",
+          ...(Number.isFinite(num) ? { value: num } : {}),
+          ...(id ? { id } : {}),
+          ...pageContextFields(),
+        });
+        return;
+      }
+      const checked = Boolean((rawTarget as HTMLInputElement).checked);
+      logger.info("ui.change", `${inputType}: ${label}`, {
+        tag,
+        type: inputType,
+        checked,
+        ...(id ? { id } : {}),
+        ...pageContextFields(),
+      });
+      return;
+    }
+
+    if (tag === "select") {
+      const sel = rawTarget as HTMLSelectElement;
+      const label = safeControlLabel(rawTarget);
+      const selectedOpt =
+        sel.selectedOptions?.[0] ??
+        (typeof sel.selectedIndex === "number" && sel.selectedIndex >= 0 ? sel.options?.[sel.selectedIndex] : undefined);
+      const option = sanitizeTelemetryLabel(selectedOpt?.label || selectedOpt?.textContent || "", 32) || undefined;
+      logger.info("ui.change", `select: ${label}`, {
+        tag,
+        ...(option ? { option } : {}),
+        ...(id ? { id } : {}),
+        ...pageContextFields(),
+      });
+      return;
+    }
+
+    const role = rawTarget.getAttribute("role")?.toLowerCase() || "";
+    if (role === "switch" || role === "checkbox") {
+      const label = safeControlLabel(rawTarget);
+      const ariaChecked = rawTarget.getAttribute("aria-checked");
+      const checked = ariaChecked === "true" ? true : ariaChecked === "false" ? false : undefined;
+      logger.info("ui.change", `${role}: ${label}`, {
+        tag,
+        role,
+        ...(checked !== undefined ? { checked } : {}),
+        ...(id ? { id } : {}),
+        ...pageContextFields(),
+      });
+      return;
+    }
+
+    if (role === "combobox") {
+      const label = safeControlLabel(rawTarget);
+      const option =
+        sanitizeTelemetryLabel(rawTarget.getAttribute("data-selected-label") || rawTarget.textContent || "", 32) ||
+        undefined;
+      logger.info("ui.change", `combobox: ${label}`, {
+        tag,
+        role,
+        ...(option ? { option } : {}),
+        ...(id ? { id } : {}),
+        ...pageContextFields(),
+      });
+    }
+  };
+
+  const onSubmit = (ev: Event) => {
+    const rawTarget = ev.target;
+    if (typeof Element === "undefined" || !(rawTarget instanceof Element)) return;
+    const form = rawTarget.tagName.toLowerCase() === "form" ? rawTarget : rawTarget.closest?.("form");
+    if (!form) return;
+    const label = safeFormLabel(form);
+    const id = form.id || form.getAttribute("data-testid") || undefined;
+    logger.info("ui.submit", `form: ${label}`, {
+      tag: "form",
+      ...(id ? { id } : {}),
+      ...pageContextFields(),
+    });
+  };
+
   const onCompositionStart = () => {
     compStartedAt = Date.now();
   };
 
   const onCompositionEnd = (ev: CompositionEvent) => {
-    const el = ev.target instanceof HTMLElement ? ev.target : null;
+    const el = typeof HTMLElement !== "undefined" && ev.target instanceof HTMLElement ? ev.target : null;
     if (el && (el.classList.contains("xterm-helper-textarea") || el.closest(".xterm"))) {
       compStartedAt = 0;
       return;
@@ -69,21 +227,32 @@ export function installGlobalActionTelemetry(): () => void {
     compStartedAt = 0;
     const chars = typeof ev.data === "string" ? ev.data.length : 0;
     const overflowX = el ? Math.max(0, Math.round(el.scrollWidth - el.clientWidth)) : 0;
+    const pageCtx = pageContextFields();
     logger.info("ui.ime", "ime.commit", {
       tag,
       ms,
       chars,
       overflowX,
+      ...pageCtx,
     });
     if (overflowX > 2) {
-      logger.warn("ui.ime", `ime.overflow_x ${tag} (+${overflowX}px)`, { tag, overflowX, chars });
+      logger.warn("ui.ime", `ime.overflow_x ${tag} (+${overflowX}px)`, {
+        tag,
+        overflowX,
+        chars,
+        ...pageCtx,
+      });
     }
   };
 
   const onDrop = (ev: DragEvent) => {
     const files = ev.dataTransfer?.files?.length ?? 0;
     const types = Array.from(ev.dataTransfer?.types ?? []).slice(0, 6).join(",");
-    logger.info("ui.drop", "files.dropped", { files, types: types || undefined });
+    logger.info("ui.drop", "files.dropped", {
+      files,
+      types: types || undefined,
+      ...pageContextFields(),
+    });
   };
 
   const onError = (ev: ErrorEvent) => {
@@ -92,6 +261,7 @@ export function installGlobalActionTelemetry(): () => void {
       file: ev.filename || undefined,
       line: ev.lineno || undefined,
       stack: stack ? stack.slice(0, 320) : undefined,
+      ...pageContextFields(),
     });
   };
 
@@ -101,10 +271,13 @@ export function installGlobalActionTelemetry(): () => void {
     const stack = reason instanceof Error ? reason.stack : undefined;
     logger.error("app.error", `unhandledrejection: ${msg}`, {
       stack: stack ? stack.slice(0, 320) : undefined,
+      ...pageContextFields(),
     });
   };
 
   document.addEventListener("click", onClick, { capture: true, passive: true });
+  document.addEventListener("change", onChange, { capture: true, passive: true });
+  document.addEventListener("submit", onSubmit, { capture: true, passive: true });
   const onKeyDown = (ev: KeyboardEvent) => {
     if (
       ev.key === "Meta" ||
@@ -136,6 +309,8 @@ export function installGlobalActionTelemetry(): () => void {
 
   return () => {
     document.removeEventListener("click", onClick, { capture: true });
+    document.removeEventListener("change", onChange, { capture: true });
+    document.removeEventListener("submit", onSubmit, { capture: true });
     document.removeEventListener("keydown", onKeyDown, { capture: true });
     document.removeEventListener("compositionstart", onCompositionStart, { capture: true });
     document.removeEventListener("compositionend", onCompositionEnd, { capture: true });

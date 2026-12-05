@@ -1,53 +1,286 @@
 /**
- * Minimal, opt-in Agent Skill definition and installer for `hrp`.
+ * Dynamic, opt-in Agent Index Skill (`SKILL.md` + `reference/*.md`) for `hrp`.
  *
- * Design principles (impeccable-inspired):
- * - Ultra-compact (`<= 40` lines), zero prompt bloat or tutorials.
- * - Strict negative trigger boundary: fires ONLY on explicit Herdr Pocket (`hrp`)
- *   or AI browser automation (`hrp plugin browser`) requests.
- * - Purely opt-in: NEVER installed automatically; installed/removed only when the
- *   user explicitly runs `hrp skill install` / `hrp skill uninstall`.
+ * Design principles (`impeccable` / `xcu`-inspired):
+ * - Single ultra-minimal routing index (`SKILL.md`, strictly <= 40 lines), zero prompt bloat.
+ * - Strict negative trigger boundary: activates ONLY on explicit Herdr Pocket (`hrp`)
+ *   or enabled `hrp plugin` requests — never on general coding, shell, or web lookup tasks.
+ * - Modular on-demand sub-skills under `reference/*.md` (`platform.md`, `plugin-browser.md`, `catalog.md`).
+ * - Purely opt-in: NEVER installed automatically; `syncHrpSkill()` refreshes ONLY already-installed
+ *   harness directories when plugin state changes.
  */
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { readClientConfig } from "@herdr-pocket/update";
 
 export const HRP_SKILL_NAME = "hrp";
 
 export const HRP_SKILL_HARNESSES = ["agents", "claude", "codex", "gemini"] as const;
 export type HrpSkillHarness = (typeof HRP_SKILL_HARNESSES)[number];
 
-export const HRP_SKILL_MD = `---
-name: hrp
-description: Use ONLY when the user explicitly requests Herdr Pocket management (\`hrp\`) or AI browser automation (\`hrp plugin browser\`). Do NOT trigger for general coding, shell tasks, file edits, or web search.
----
+export interface IndexedPluginSkillMeta {
+  id: string;
+  cliName: string;
+  prefix: string;
+  aliases: string[];
+  configKey: string;
+  enabled: boolean;
+  summary: string;
+  referenceFile: string;
+  verbs: string[];
+}
 
-# hrp — Herdr Pocket CLI
+export interface HrpSkillBundle {
+  name: string;
+  skillMd: string;
+  lines: number;
+  references: Record<string, string>;
+  referenceFiles: string[];
+  indexedPlugins: Array<{
+    id: string;
+    cliName: string;
+    prefix: string;
+    enabled: boolean;
+  }>;
+}
 
-## Trigger Boundary
-- Activate ONLY on explicit Herdr Pocket (\`hrp\` / \`herdr-pocket\`) or \`hrp plugin browser\` tasks.
-- Never auto-invoke for ordinary git/shell commands, codebase work, or generic web lookup.
-- Use \`--ai\` (auto when piped) or \`--json\` for structured output; never scrape colored TTY output.
+const DEFAULT_AI_BROWSER_VERBS = [
+  "status",
+  "doctor",
+  "skill",
+  "open",
+  "navigate",
+  "snapshot",
+  "click",
+  "fill",
+  "select",
+  "press",
+  "wait",
+  "verify",
+  "net",
+  "tabs",
+  "handoff",
+  "finish",
+];
 
-## Platform Management
-- \`hrp status\` | \`hrp devices\` | \`hrp spaces [show <id>]\` — check relay, hosts, and spaces.
-- \`hrp agents [list|read|send|keys|stop]\` — inspect or steer remote agents (\`<device>/<agent>\`).
-- \`hrp plugin list\` | \`hrp capabilities --json\` — discover enabled plugins and exact commands.
+export function resolveIndexedPlugins(opts?: {
+  configPath?: string;
+  plugins?: IndexedPluginSkillMeta[];
+}): IndexedPluginSkillMeta[] {
+  if (opts?.plugins) return opts.plugins;
+  let aiBrowserEnabled = false;
+  try {
+    aiBrowserEnabled = Boolean(readClientConfig(opts?.configPath).config.plugins?.aiBrowser);
+  } catch {
+    aiBrowserEnabled = false;
+  }
+  return [
+    {
+      id: "ai-browser",
+      cliName: "browser",
+      prefix: "hrp plugin browser",
+      aliases: ["hrp browser", "herdr-pocket browser"],
+      configKey: "plugins.aiBrowser",
+      enabled: aiBrowserEnabled,
+      summary: "Built-in Chromium CDP automation: snapshots, @eN actions, net inspection, handoff, cleanup",
+      referenceFile: "reference/plugin-browser.md",
+      verbs: DEFAULT_AI_BROWSER_VERBS,
+    },
+  ];
+}
 
-## AI Browser (\`hrp plugin browser\`)
-- Enable once if disabled: \`hrp config set plugins.aiBrowser true\`. Full guide on demand: \`hrp plugin browser skill\`.
-- Loop: \`open <url>\` -> \`snapshot\` -> act via \`@eN\` refs (\`click\`/\`fill\`/\`select\`/\`press\`) -> \`verify\` -> \`finish\`.
-- Always \`snapshot\` before clicking unfamiliar UI; re-snapshot after navigation or DOM changes.
-- Inspect APIs directly with \`hrp plugin browser net list|body|wait\` instead of guessing state.
-- Login, 2FA, or CAPTCHA: run \`hrp plugin browser handoff --reason "<why>"\` and stop for the user. Never guess credentials or bypass CAPTCHAs.
-- Clean up completed tasks with \`hrp plugin browser finish\` (pass \`--keep p1\` only if the user should keep viewing it).
+export function renderSkillIndexMd(plugins: readonly IndexedPluginSkillMeta[]): string {
+  const pluginRows = plugins.map((p) => {
+    const status = p.enabled ? "enabled" : "disabled";
+    const intent =
+      p.id === "ai-browser"
+        ? "AI Browser automation, snapshots, net capture, handoff"
+        : `${p.id} plugin tasks`;
+    return `| ${intent} | \`${p.referenceFile}\` | ${status} | \`${p.prefix}\` |`;
+  });
 
-## Exit Codes
-- \`0\` ok · \`1\` fail · \`2\` usage · \`4\` auth required
-`;
+  return [
+    "---",
+    "name: hrp",
+    "description: Dynamic index for Herdr Pocket CLI (`hrp`). Use ONLY when the user explicitly requests Herdr Pocket management (`hrp`) or an enabled `hrp plugin` task (such as `hrp plugin browser`). Do NOT trigger for general coding, shell tasks, file edits, or web search.",
+    "---",
+    "",
+    "# hrp — Dynamic Index Skill",
+    "",
+    "## Trigger Boundary",
+    "- Activate ONLY on explicit Herdr Pocket (`hrp` / `herdr-pocket`) or enabled plugin requests.",
+    "- Never auto-invoke for ordinary git/shell commands, codebase edits, or generic web lookup.",
+    "- Always use `--ai` (auto when piped) or `--json`; never scrape colored TTY output.",
+    "",
+    "## Routing Table (Read On Demand)",
+    "Read ONLY the matching file in this folder before running commands:",
+    "",
+    "| User Intent | Reference | Live Status | Entry Prefix |",
+    "|---|---|---|---|",
+    "| Devices, spaces, remote agents, dual-side logs, relay | `reference/platform.md` | active | `hrp status\\|devices\\|spaces\\|agents\\|logs` |",
+    ...pluginRows,
+    "| Live command & plugin inventory | `reference/catalog.md` | synced | `hrp capabilities --json` |",
+    "",
+    "## Sync & Exit Codes",
+    "- Refresh index after plugin changes: `hrp skill sync` (updates installed dirs only).",
+    "- Exit codes: `0` ok · `1` fail · `2` usage · `4` auth.",
+    "",
+  ].join("\n");
+}
 
-export const HRP_SKILL_LINE_COUNT = HRP_SKILL_MD.trimEnd().split("\n").length;
+function renderPlatformReferenceMd(): string {
+  return [
+    "# hrp Platform Management (`reference/platform.md`)",
+    "",
+    "Use `--ai` (default when piped) or `--json` for structured, low-token output.",
+    "",
+    "## Core Inspection",
+    "- `hrp status --ai` — check local login, relay reachability, hostd daemon, upstream tools, and plugin states.",
+    "- `hrp devices --ai` — list paired hosts and viewers with online/offline status.",
+    "- `hrp spaces [list|show <id>] [--device <name|id>] --ai` — list or inspect workspaces across online hosts.",
+    "- `hrp plugin list --ai` / `hrp capabilities --json` — inspect registered plugins and full command tree.",
+    "",
+    "## Remote Agents (`<device>/<agent>`)",
+    "- `hrp agents list [--all] [--device <name|id>] --ai` — list online agents across hosts.",
+    "- `hrp agents read <device>/<agent> [--lines 80]` — read recent terminal output.",
+    "- `hrp agents send <device>/<agent> <text...>` — send prompt text to a remote agent.",
+    "- `hrp agents keys <device>/<agent> <key...>` — send control keys (e.g. `C-c`, `Enter`).",
+    "- `hrp agents stop <device>/<agent> [--kill]` — interrupt or terminate a remote agent.",
+    "",
+    "## Dual-Side Diagnostics (`hrp logs`)",
+    "- `hrp logs [--side local|relay|both] [--limit 50] [--since 15m] [--kind <prefix>] [--level info|warn|error] --ai`",
+    "- Correlates local Desktop log (`desktop`), local hostd log (`hostd`), and Relay `/v1/logs` (`relay`) in chronological order.",
+    "- Examples:",
+    "  - `hrp logs --side local --limit 30 --level warn --ai` — inspect recent local Desktop + hostd warnings/errors.",
+    "  - `hrp logs --side both --since 15m --kind ui.page --ai` — correlate UI page transitions across desktop and relay.",
+    "",
+    "## Config & Security",
+    "- `hrp config show|get|set|unset` — edit shared `config.json`; changing `plugins.*` automatically runs `hrp skill sync`.",
+    "- Never print or export plaintext tokens, Bearer headers, or credentials.",
+    "",
+  ].join("\n");
+}
+
+function renderBrowserPluginReferenceMd(plugin: IndexedPluginSkillMeta): string {
+  const statusLine = plugin.enabled
+    ? "- Live status: **enabled** (`plugins.aiBrowser = true`)."
+    : "- Live status: **disabled**. Enable once with `hrp config set plugins.aiBrowser true` (also syncs installed skills).";
+
+  return [
+    "# AI Browser Plugin (`reference/plugin-browser.md`)",
+    "",
+    "Unified prefix: `hrp plugin browser <verb>` (core alias: `hrp browser`).",
+    statusLine,
+    "",
+    "## Standard Operating Loop",
+    "1. `hrp plugin browser open <url>` — open or reuse the task space and navigate.",
+    "2. `hrp plugin browser snapshot` — read compact accessibility tree with `@eN` refs (`--diff` / `--subtree @N` to save tokens).",
+    "3. Act via refs: `click @eN`, `fill @eN <value>`, `select @eN <value>`, `press Enter`.",
+    "4. `hrp plugin browser verify [--url ...] [--text ...] [--selector ...]` — confirm state changed as expected.",
+    "5. `hrp plugin browser finish` — close agent-opened tabs when done (pass `--keep p1` only if the user should keep viewing it).",
+    "",
+    "## Diagnostics, Tabs & Network Inspection",
+    "- `hrp plugin browser status --ai` / `hrp plugin browser doctor --ai` — inspect backend, active spaces, and Chromium/CEF runtime.",
+    "- `hrp plugin browser tabs list|open <url>|switch <page>|close <page>` — manage tabs in the task space.",
+    "- `hrp plugin browser net list [--filter <url>] [--type XHR,Fetch]` — inspect captured API requests.",
+    "- `hrp plugin browser net body <requestId>` / `net wait <pattern> [--status 200]` — read exact API payloads instead of guessing DOM state.",
+    "- Full extended recipes on demand: `hrp plugin browser skill`.",
+    "",
+    "## Human-in-the-Loop Safety",
+    "- Always `snapshot` before clicking unfamiliar UI; re-snapshot after navigation or DOM mutations.",
+    "- Login, 2FA, CAPTCHA, or human approval: run `hrp plugin browser handoff --reason \"<why>\"` and STOP for the user.",
+    "- Never guess credentials, read cookie values, or attempt to bypass CAPTCHAs/anti-bot checks.",
+    "",
+  ].join("\n");
+}
+
+function renderCatalogReferenceMd(plugins: readonly IndexedPluginSkillMeta[]): string {
+  const pluginTable = [
+    "| id | cliName | prefix | configKey | status | verbs |",
+    "|---|---|---|---|---|---|",
+    ...plugins.map(
+      (p) =>
+        `| ${p.id} | ${p.cliName} | \`${p.prefix}\` | \`${p.configKey}\` | ${p.enabled ? "enabled" : "disabled"} | ${p.verbs.join(" ")} |`,
+    ),
+  ];
+
+  return [
+    "# hrp Live Catalog (`reference/catalog.md`)",
+    "",
+    "Auto-generated snapshot synchronized by `hrp skill install` and `hrp skill sync`.",
+    "",
+    "## Indexed Plugins",
+    ...pluginTable,
+    "",
+    "## Platform & Management Commands",
+    "| command | purpose |",
+    "|---|---|",
+    "| `hrp status` | Relay, daemon, upstream tools, and plugin health |",
+    "| `hrp devices` | List paired devices and online state |",
+    "| `hrp spaces [list\\|show <id>]` | Inspect workspaces across online hosts |",
+    "| `hrp agents [list\\|read\\|send\\|keys\\|stop]` | Inspect or steer remote agents |",
+    "| `hrp logs [--side local\\|relay\\|both]` | Dual-side Desktop + hostd + Relay log correlation |",
+    "| `hrp plugin list` | List functional plugins and live status |",
+    "| `hrp plugin <name> [--help]` | Rich tri-mode plugin home & command guide |",
+    "| `hrp capabilities --json` | Machine-readable command & plugin tree |",
+    "| `hrp skill show\\|status\\|install\\|sync\\|uninstall` | Manage opt-in dynamic index Skill |",
+    "| `hrp config show\\|get\\|set\\|unset` | Manage shared `config.json` |",
+    "",
+    "## Output Modes & Exit Codes",
+    "- Modes: `--json` (`{ ok, command, data, error?, next? }`) · `--ai` (low-token Markdown, default non-TTY) · `--human` (colored TTY).",
+    "- Exit codes: `0` ok · `1` fail · `2` usage · `4` auth required.",
+    "",
+  ].join("\n");
+}
+
+export function renderHrpSkillBundle(opts?: {
+  configPath?: string;
+  plugins?: IndexedPluginSkillMeta[];
+}): HrpSkillBundle {
+  const plugins = resolveIndexedPlugins(opts);
+  const skillMd = renderSkillIndexMd(plugins);
+  const references: Record<string, string> = {
+    "reference/platform.md": renderPlatformReferenceMd(),
+  };
+  for (const p of plugins) {
+    if (p.id === "ai-browser") {
+      references[p.referenceFile] = renderBrowserPluginReferenceMd(p);
+    } else {
+      references[p.referenceFile] = [
+        `# ${p.id} (\`${p.referenceFile}\`)`,
+        "",
+        `- Prefix: \`${p.prefix}\``,
+        `- Status: ${p.enabled ? "enabled" : `disabled (\`hrp config set ${p.configKey} true\`)`}`,
+        `- Summary: ${p.summary}`,
+        `- Verbs: ${p.verbs.join(", ")}`,
+        "",
+      ].join("\n");
+    }
+  }
+  references["reference/catalog.md"] = renderCatalogReferenceMd(plugins);
+
+  const referenceFiles = Object.keys(references).sort();
+  return {
+    name: HRP_SKILL_NAME,
+    skillMd,
+    lines: skillMd.trimEnd().split("\n").length,
+    references,
+    referenceFiles,
+    indexedPlugins: plugins.map((p) => ({
+      id: p.id,
+      cliName: p.cliName,
+      prefix: p.prefix,
+      enabled: p.enabled,
+    })),
+  };
+}
+
+const INITIAL_BUNDLE = renderHrpSkillBundle();
+
+export const HRP_SKILL_MD = INITIAL_BUNDLE.skillMd;
+export const HRP_SKILL_LINE_COUNT = INITIAL_BUNDLE.lines;
 
 const HARNESS_ROOT_DIR: Record<HrpSkillHarness, string> = {
   agents: ".agents",
@@ -61,13 +294,17 @@ export function resolveSkillHome(override?: string): string {
   return override?.trim() || envHome || homedir();
 }
 
+export function skillDirPath(harness: HrpSkillHarness, homeDir = resolveSkillHome()): string {
+  return join(homeDir, HARNESS_ROOT_DIR[harness], "skills", HRP_SKILL_NAME);
+}
+
 export function skillTargetPath(harness: HrpSkillHarness, homeDir = resolveSkillHome()): string {
-  return join(homeDir, HARNESS_ROOT_DIR[harness], "skills", HRP_SKILL_NAME, "SKILL.md");
+  return join(skillDirPath(harness, homeDir), "SKILL.md");
 }
 
 export function parseSkillHarnesses(
   spec?: string,
-  opts?: { homeDir?: string; mode?: "install" | "uninstall" | "status" },
+  opts?: { homeDir?: string; mode?: "install" | "uninstall" | "status" | "sync" },
 ): HrpSkillHarness[] {
   const homeDir = resolveSkillHome(opts?.homeDir);
   const raw = spec?.trim().toLowerCase();
@@ -101,6 +338,87 @@ export function parseSkillHarnesses(
   return out;
 }
 
+function isManagedRefFile(fileName: string): boolean {
+  return fileName === "platform.md" || fileName === "catalog.md" || /^plugin-[a-z0-9_-]+\.md$/i.test(fileName);
+}
+
+function isTargetBundleUpToDate(skillDir: string, bundle: HrpSkillBundle): boolean {
+  const skillMdPath = join(skillDir, "SKILL.md");
+  try {
+    if (!existsSync(skillMdPath) || readFileSync(skillMdPath, "utf8") !== bundle.skillMd) {
+      return false;
+    }
+    for (const [relPath, expected] of Object.entries(bundle.references)) {
+      const fullPath = join(skillDir, relPath);
+      if (!existsSync(fullPath) || readFileSync(fullPath, "utf8") !== expected) {
+        return false;
+      }
+    }
+    // Check if any stale managed reference file remains
+    const refDir = join(skillDir, "reference");
+    if (existsSync(refDir)) {
+      const expectedBasenames = new Set(bundle.referenceFiles.map((f) => f.replace(/^reference\//, "")));
+      for (const name of readdirSync(refDir)) {
+        if (isManagedRefFile(name) && !expectedBasenames.has(name)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function writeBundleToSkillDir(skillDir: string, bundle: HrpSkillBundle): boolean {
+  let changed = false;
+  const skillMdPath = join(skillDir, "SKILL.md");
+  mkdirSync(skillDir, { recursive: true });
+  let curSkill: string | null = null;
+  try {
+    if (existsSync(skillMdPath)) curSkill = readFileSync(skillMdPath, "utf8");
+  } catch {
+    curSkill = null;
+  }
+  if (curSkill !== bundle.skillMd) {
+    writeFileSync(skillMdPath, bundle.skillMd, "utf8");
+    changed = true;
+  }
+
+  const refDir = join(skillDir, "reference");
+  mkdirSync(refDir, { recursive: true });
+  const expectedBasenames = new Set<string>();
+  for (const [relPath, content] of Object.entries(bundle.references)) {
+    const fullPath = join(skillDir, relPath);
+    expectedBasenames.add(relPath.replace(/^reference\//, ""));
+    let cur: string | null = null;
+    try {
+      if (existsSync(fullPath)) cur = readFileSync(fullPath, "utf8");
+    } catch {
+      cur = null;
+    }
+    if (cur !== content) {
+      mkdirSync(dirname(fullPath), { recursive: true });
+      writeFileSync(fullPath, content, "utf8");
+      changed = true;
+    }
+  }
+
+  // Remove stale managed reference files that are no longer part of the bundle
+  try {
+    for (const name of readdirSync(refDir)) {
+      if (isManagedRefFile(name) && !expectedBasenames.has(name)) {
+        unlinkSync(join(refDir, name));
+        changed = true;
+      }
+    }
+  } catch {
+    // ignore cleanup errors
+  }
+
+  return changed;
+}
+
 export interface HrpSkillTargetStatus {
   harness: HrpSkillHarness;
   path: string;
@@ -112,29 +430,39 @@ export interface HrpSkillStatus {
   name: string;
   lines: number;
   installedCount: number;
+  referenceFiles: string[];
+  indexedPlugins: Array<{
+    id: string;
+    cliName: string;
+    prefix: string;
+    enabled: boolean;
+  }>;
   targets: HrpSkillTargetStatus[];
 }
 
-export function getHrpSkillStatus(opts?: { harness?: string; homeDir?: string }): HrpSkillStatus {
+export function getHrpSkillStatus(opts?: {
+  harness?: string;
+  homeDir?: string;
+  configPath?: string;
+  plugins?: IndexedPluginSkillMeta[];
+}): HrpSkillStatus {
   const homeDir = resolveSkillHome(opts?.homeDir);
   const harnesses = parseSkillHarnesses(opts?.harness, { homeDir, mode: "status" });
+  const bundle = renderHrpSkillBundle({ configPath: opts?.configPath, plugins: opts?.plugins });
   const targets: HrpSkillTargetStatus[] = harnesses.map((harness) => {
     const path = skillTargetPath(harness, homeDir);
     if (!existsSync(path)) {
       return { harness, path, installed: false, upToDate: false };
     }
-    let upToDate = false;
-    try {
-      upToDate = readFileSync(path, "utf8") === HRP_SKILL_MD;
-    } catch {
-      upToDate = false;
-    }
+    const upToDate = isTargetBundleUpToDate(dirname(path), bundle);
     return { harness, path, installed: true, upToDate };
   });
   return {
-    name: HRP_SKILL_NAME,
-    lines: HRP_SKILL_LINE_COUNT,
+    name: bundle.name,
+    lines: bundle.lines,
     installedCount: targets.filter((t) => t.installed).length,
+    referenceFiles: bundle.referenceFiles,
+    indexedPlugins: bundle.indexedPlugins,
     targets,
   };
 }
@@ -142,28 +470,84 @@ export function getHrpSkillStatus(opts?: { harness?: string; homeDir?: string })
 export function installHrpSkill(opts?: {
   harness?: string;
   homeDir?: string;
-}): { name: string; lines: number; targets: Array<{ harness: HrpSkillHarness; path: string; status: "installed" | "updated" | "unchanged" }> } {
+  configPath?: string;
+  plugins?: IndexedPluginSkillMeta[];
+}): {
+  name: string;
+  lines: number;
+  referenceFiles: string[];
+  indexedPlugins: Array<{ id: string; cliName: string; prefix: string; enabled: boolean }>;
+  targets: Array<{ harness: HrpSkillHarness; path: string; status: "installed" | "updated" | "unchanged" }>;
+} {
   const homeDir = resolveSkillHome(opts?.homeDir);
   const harnesses = parseSkillHarnesses(opts?.harness, { homeDir, mode: "install" });
+  const bundle = renderHrpSkillBundle({ configPath: opts?.configPath, plugins: opts?.plugins });
   const targets: Array<{ harness: HrpSkillHarness; path: string; status: "installed" | "updated" | "unchanged" }> = [];
   for (const harness of harnesses) {
     const path = skillTargetPath(harness, homeDir);
+    const skillDir = dirname(path);
     const existed = existsSync(path);
-    if (existed) {
-      try {
-        if (readFileSync(path, "utf8") === HRP_SKILL_MD) {
-          targets.push({ harness, path, status: "unchanged" });
-          continue;
-        }
-      } catch {
-        // overwrite unreadable file
-      }
+    if (existed && isTargetBundleUpToDate(skillDir, bundle)) {
+      targets.push({ harness, path, status: "unchanged" });
+      continue;
     }
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, HRP_SKILL_MD, "utf8");
+    writeBundleToSkillDir(skillDir, bundle);
     targets.push({ harness, path, status: existed ? "updated" : "installed" });
   }
-  return { name: HRP_SKILL_NAME, lines: HRP_SKILL_LINE_COUNT, targets };
+  return {
+    name: bundle.name,
+    lines: bundle.lines,
+    referenceFiles: bundle.referenceFiles,
+    indexedPlugins: bundle.indexedPlugins,
+    targets,
+  };
+}
+
+/**
+ * Refreshes `SKILL.md` + `reference/*.md` ONLY in harness directories where `hrp/SKILL.md`
+ * is ALREADY installed. NEVER auto-installs if the user has not opted in.
+ */
+export function syncHrpSkill(opts?: {
+  harness?: string;
+  homeDir?: string;
+  configPath?: string;
+  plugins?: IndexedPluginSkillMeta[];
+}): {
+  name: string;
+  lines: number;
+  syncedCount: number;
+  updatedCount: number;
+  referenceFiles: string[];
+  indexedPlugins: Array<{ id: string; cliName: string; prefix: string; enabled: boolean }>;
+  targets: Array<{ harness: HrpSkillHarness; path: string; status: "updated" | "unchanged" | "skipped" }>;
+} {
+  const homeDir = resolveSkillHome(opts?.homeDir);
+  const harnesses = parseSkillHarnesses(opts?.harness, { homeDir, mode: "sync" });
+  const bundle = renderHrpSkillBundle({ configPath: opts?.configPath, plugins: opts?.plugins });
+  const targets: Array<{ harness: HrpSkillHarness; path: string; status: "updated" | "unchanged" | "skipped" }> = [];
+  for (const harness of harnesses) {
+    const path = skillTargetPath(harness, homeDir);
+    if (!existsSync(path)) {
+      targets.push({ harness, path, status: "skipped" });
+      continue;
+    }
+    const skillDir = dirname(path);
+    if (isTargetBundleUpToDate(skillDir, bundle)) {
+      targets.push({ harness, path, status: "unchanged" });
+      continue;
+    }
+    writeBundleToSkillDir(skillDir, bundle);
+    targets.push({ harness, path, status: "updated" });
+  }
+  return {
+    name: bundle.name,
+    lines: bundle.lines,
+    syncedCount: targets.filter((t) => t.status !== "skipped").length,
+    updatedCount: targets.filter((t) => t.status === "updated").length,
+    referenceFiles: bundle.referenceFiles,
+    indexedPlugins: bundle.indexedPlugins,
+    targets,
+  };
 }
 
 export function uninstallHrpSkill(opts?: {
@@ -175,18 +559,38 @@ export function uninstallHrpSkill(opts?: {
   const targets: Array<{ harness: HrpSkillHarness; path: string; removed: boolean }> = [];
   for (const harness of harnesses) {
     const path = skillTargetPath(harness, homeDir);
-    if (!existsSync(path)) {
-      targets.push({ harness, path, removed: false });
-      continue;
-    }
-    unlinkSync(path);
     const skillDir = dirname(path);
-    try {
-      if (readdirSync(skillDir).length === 0) rmdirSync(skillDir);
-    } catch {
-      // leave directory if non-empty or busy
+    const refDir = join(skillDir, "reference");
+    let removedAny = false;
+
+    if (existsSync(path)) {
+      unlinkSync(path);
+      removedAny = true;
     }
-    targets.push({ harness, path, removed: true });
+
+    if (existsSync(refDir)) {
+      try {
+        for (const name of readdirSync(refDir)) {
+          if (isManagedRefFile(name)) {
+            unlinkSync(join(refDir, name));
+            removedAny = true;
+          }
+        }
+        if (readdirSync(refDir).length === 0) rmdirSync(refDir);
+      } catch {
+        // leave non-empty or busy directory intact
+      }
+    }
+
+    if (existsSync(skillDir)) {
+      try {
+        if (readdirSync(skillDir).length === 0) rmdirSync(skillDir);
+      } catch {
+        // leave directory if non-empty or busy
+      }
+    }
+
+    targets.push({ harness, path, removed: removedAny });
   }
   return {
     name: HRP_SKILL_NAME,

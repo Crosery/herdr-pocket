@@ -2011,6 +2011,311 @@ pub fn local_media_stage_endpoint() -> Result<String, String> {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HrpSkillTargetItem {
+    pub harness: String,
+    pub path: String,
+    pub installed: bool,
+    pub up_to_date: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HrpIndexedPluginItem {
+    pub id: String,
+    pub cli_name: String,
+    pub prefix: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HrpCliStatus {
+    pub installed: bool,
+    pub hrp_path: Option<String>,
+    pub legacy_path: Option<String>,
+    pub on_path: bool,
+    pub version: Option<String>,
+    pub skill_installed_count: usize,
+    pub skill_targets: Vec<HrpSkillTargetItem>,
+    pub indexed_plugins: Vec<HrpIndexedPluginItem>,
+}
+
+fn locate_hrp_binary() -> (Option<PathBuf>, Option<PathBuf>, bool) {
+    let path_hrp = crate::find_program_path("hrp");
+    let path_legacy = crate::find_program_path("herdr-pocket");
+    let on_path = path_hrp.is_some();
+
+    let mut hrp_path = path_hrp;
+    if hrp_path.is_none() {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let h = PathBuf::from(home);
+            for cand in [
+                h.join(".local/bin/hrp"),
+                h.join(".local/share/herdr-pocket/bin/hrp"),
+                h.join("AppData/Local/Programs/herdr-pocket/bin/hrp.cmd"),
+            ] {
+                if cand.is_file() {
+                    hrp_path = Some(cand);
+                    break;
+                }
+            }
+        }
+    }
+    (hrp_path, path_legacy, on_path)
+}
+
+fn run_hrp_cli_json(bin: &Path, args: &[&str]) -> Option<serde_json::Value> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(args)
+        .env("NO_COLOR", "1")
+        .env("HRP_OUTPUT", "json")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str::<serde_json::Value>(text.trim()).ok()
+}
+
+fn fallback_skill_targets() -> Vec<HrpSkillTargetItem> {
+    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+        return Vec::new();
+    };
+    let h = PathBuf::from(home);
+    [
+        ("agents", ".agents"),
+        ("claude", ".claude"),
+        ("codex", ".codex"),
+        ("gemini", ".gemini"),
+    ]
+    .into_iter()
+    .map(|(harness, root)| {
+        let p = h.join(root).join("skills").join("hrp").join("SKILL.md");
+        let installed = p.is_file();
+        HrpSkillTargetItem {
+            harness: harness.to_string(),
+            path: p.display().to_string(),
+            installed,
+            up_to_date: installed,
+        }
+    })
+    .collect()
+}
+
+fn fallback_indexed_plugins() -> Vec<HrpIndexedPluginItem> {
+    let ai_browser_on = crate::config::read()
+        .raw
+        .pointer("/plugins/aiBrowser")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    vec![HrpIndexedPluginItem {
+        id: "ai-browser".to_string(),
+        cli_name: "browser".to_string(),
+        prefix: "hrp plugin browser".to_string(),
+        enabled: ai_browser_on,
+    }]
+}
+
+fn collect_hrp_cli_status() -> HrpCliStatus {
+    let (hrp_path, legacy_path, on_path) = locate_hrp_binary();
+    let active_bin = hrp_path.as_ref().or(legacy_path.as_ref());
+    let installed = active_bin.is_some();
+
+    let mut version: Option<String> = None;
+    let mut skill_targets: Option<Vec<HrpSkillTargetItem>> = None;
+    let mut indexed_plugins: Option<Vec<HrpIndexedPluginItem>> = None;
+
+    if let Some(bin) = active_bin {
+        if let Some(v) = run_hrp_cli_json(bin, &["skill", "status", "--json"]) {
+            if let Some(targets) = v
+                .pointer("/data/targets")
+                .and_then(|t| t.as_array())
+            {
+                let mut parsed = Vec::new();
+                for item in targets {
+                    let harness = item
+                        .get("harness")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let path = item
+                        .get("path")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if harness.is_empty() || path.is_empty() {
+                        continue;
+                    }
+                    parsed.push(HrpSkillTargetItem {
+                        harness,
+                        path,
+                        installed: item
+                            .get("installed")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false),
+                        up_to_date: item
+                            .get("upToDate")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false),
+                    });
+                }
+                if !parsed.is_empty() {
+                    skill_targets = Some(parsed);
+                }
+            }
+        }
+        if let Some(v) = run_hrp_cli_json(bin, &["plugin", "list", "--json"]) {
+            if let Some(plugins) = v.pointer("/data/plugins").and_then(|p| p.as_array()) {
+                let mut parsed = Vec::new();
+                for p in plugins {
+                    let id = p.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let cli_name = p
+                        .get("cliName")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let prefix = p
+                        .get("prefix")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if id.is_empty() || prefix.is_empty() {
+                        continue;
+                    }
+                    parsed.push(HrpIndexedPluginItem {
+                        id,
+                        cli_name,
+                        prefix,
+                        enabled: p.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false),
+                    });
+                }
+                if !parsed.is_empty() {
+                    indexed_plugins = Some(parsed);
+                }
+            }
+        }
+        if let Some(v) = run_hrp_cli_json(bin, &["capabilities", "--json"]) {
+            version = v
+                .pointer("/data/version")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string());
+        }
+    }
+
+    let targets = skill_targets.unwrap_or_else(fallback_skill_targets);
+    let skill_installed_count = targets.iter().filter(|t| t.installed).count();
+    let plugins = indexed_plugins.unwrap_or_else(fallback_indexed_plugins);
+
+    HrpCliStatus {
+        installed,
+        hrp_path: hrp_path.map(|p| p.display().to_string()),
+        legacy_path: legacy_path.map(|p| p.display().to_string()),
+        on_path,
+        version,
+        skill_installed_count,
+        skill_targets: targets,
+        indexed_plugins: plugins,
+    }
+}
+
+#[tauri::command]
+pub async fn hrp_cli_status() -> HrpCliStatus {
+    tauri::async_runtime::spawn_blocking(collect_hrp_cli_status)
+        .await
+        .unwrap_or_else(|_| collect_hrp_cli_status())
+}
+
+#[tauri::command]
+pub async fn hrp_skill_action(
+    action: String,
+    harness: Option<String>,
+) -> Result<HrpCliStatus, String> {
+    let norm_action = match action.trim() {
+        "install" => "install",
+        "sync" => "sync",
+        "uninstall" => "uninstall",
+        _ => return Err("不支持的 Skill 操作".into()),
+    };
+    let clean_harness = match harness {
+        Some(h) if !h.trim().is_empty() => {
+            let trimmed = h.trim().to_string();
+            if !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b',')
+            {
+                return Err("无效的 harness 参数".into());
+            }
+            Some(trimmed)
+        }
+        _ => None,
+    };
+
+    tauri::async_runtime::spawn_blocking(move || -> Result<HrpCliStatus, String> {
+        let (hrp_path, legacy_path, _) = locate_hrp_binary();
+        let Some(bin) = hrp_path.as_ref().or(legacy_path.as_ref()) else {
+            return Err("未检测到本机 hrp 命令，请先按需安装 hrp CLI".into());
+        };
+        let mut args: Vec<&str> = vec!["skill", norm_action];
+        if let Some(ref h) = clean_harness {
+            args.push("--harness");
+            args.push(h.as_str());
+        }
+        args.push("--json");
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(&args)
+            .env("NO_COLOR", "1")
+            .env("HRP_OUTPUT", "json")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let out = cmd.output().map_err(|e| format!("执行 hrp 失败：{e}"))?;
+        if !out.status.success() {
+            let err_text = String::from_utf8_lossy(&out.stderr);
+            let stdout_text = String::from_utf8_lossy(&out.stdout);
+            let msg = if !err_text.trim().is_empty() {
+                err_text.trim().to_string()
+            } else if !stdout_text.trim().is_empty() {
+                stdout_text.trim().to_string()
+            } else {
+                format!("hrp skill {norm_action} 执行失败")
+            };
+            logging::warn(
+                "hrp.skill",
+                "skill action failed",
+                serde_json::json!({ "action": norm_action, "error": msg }),
+            );
+            return Err(msg);
+        }
+        let status = collect_hrp_cli_status();
+        logging::info(
+            "hrp.skill",
+            "skill action completed",
+            serde_json::json!({
+                "action": norm_action,
+                "installedCount": status.skill_installed_count,
+            }),
+        );
+        Ok(status)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败：{e}"))?
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalFileSlice {
     pub path: String,
     pub size: u64,

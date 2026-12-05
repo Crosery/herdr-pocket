@@ -790,7 +790,7 @@ export async function refreshHostPortals(
       if (isPortalUnsupportedError(err)) {
         markHostPortalUnsupported(hostId);
         if (includeWindows) {
-          throw new Error("这台电脑的 herdr-pocket 版本较旧，暂不支持跨端窗口回传，请先更新工具");
+          throw new Error("这台电脑的 hrp 版本较旧，暂不支持跨端窗口回传，请先更新工具");
         }
         return {
           items: [],

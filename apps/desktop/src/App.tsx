@@ -66,6 +66,12 @@ import { autoCookieSync, installAutoCookieUserActivityTracker } from "./lib/auto
 import { shellStore, tabLeaves } from "./shell/shellStore";
 import { logger } from "./lib/log";
 import { installGlobalActionTelemetry } from "./lib/actionTelemetry";
+import {
+  popL3Surface,
+  pushL3Surface,
+  setPageContext,
+  subscribeDesktopShellPageTelemetry,
+} from "./lib/pageTelemetry";
 import { startDesktopPerfTelemetry } from "./lib/perfTelemetry";
 import { terminalOwnsCtrlK } from "./lib/termKeys";
 import { attachHudToVoiceCall, dismissVoiceMessage, hangupVoiceCall, setVoiceMuted, startVoiceCall, voiceCallStore } from "./lib/voiceCall";
@@ -167,6 +173,59 @@ function PocketAppShell() {
       (tutorialServerSynced || tutorialGraceElapsed),
   );
   const activeTutorialMode = tutorialReplayOpen ? "replay" : showAutoTutorial ? "auto" : null;
+
+  useEffect(() => {
+    if (boot === "loading") {
+      setPageContext({ l1: "boot", l2: "loading" });
+      return;
+    }
+    if (boot === "auto") {
+      setPageContext({ l1: "boot", l2: "auto_login" });
+      return;
+    }
+    if (!server && isH5Web()) {
+      setPageContext({ l1: "onboarding", l2: "h5_auth" });
+      return;
+    }
+    if (!server && mobileLayout) {
+      const step = autoError || onboarding !== "new" ? "relay" : "welcome";
+      setPageContext({ l1: "onboarding", l2: `mobile:${step}` });
+      return;
+    }
+    if (guide) {
+      setPageContext({ l1: "onboarding", l2: `guide:${guide.step}` });
+      return;
+    }
+    if (!server && !mobileLayout && !firstGuideClosed) {
+      const step = autoError || onboarding !== "new" ? "relay" : "welcome";
+      setPageContext({ l1: "onboarding", l2: `desktop:${step}` });
+      return;
+    }
+    if (mobileLayout) {
+      if (tab === "assistant") {
+        setPageContext({ l1: "assistant", l2: "assistant:chat" });
+      } else if (tab === "agents") {
+        setPageContext({ l1: "work", l2: selectedAgent ? "agent:detail" : "agents:list" });
+      } else if (tab === "devices") {
+        setPageContext({ l1: "devices", l2: "devices:list" });
+      } else if (tab === "workbench") {
+        setPageContext({ l1: "work", l2: "file" });
+      } else {
+        setPageContext({ l1: "settings", l2: `settings:${settingsSection}` });
+      }
+      return;
+    }
+    return subscribeDesktopShellPageTelemetry();
+  }, [autoError, boot, firstGuideClosed, guide, mobileLayout, onboarding, selectedAgent, server, settingsSection, tab]);
+
+  useEffect(() => {
+    if (!activeTutorialMode) return;
+    const surface = `overlay:tutorial:${activeTutorialMode}`;
+    pushL3Surface(surface);
+    return () => {
+      popL3Surface(surface);
+    };
+  }, [activeTutorialMode]);
 
   const maybePromptH5Passkey = useCallback((pairedServer: string, res?: PairResponse | null) => {
     if (!isH5Web() || !res || res.device.passkeyLinked || isMockServer(pairedServer) || !isPasskeySupported()) {
@@ -426,7 +485,7 @@ function PocketAppShell() {
       try {
         await pairWithLocalHostWithin(8000);
         if (!alive) return;
-        toast(`已用这台电脑的 herdr-pocket 登录连上 ${(local.server ?? "").replace(/^https?:\/\//, "")}`);
+        toast(`已用这台电脑的 hrp 登录连上 ${(local.server ?? "").replace(/^https?:\/\//, "")}`);
         logger.info("startup", "connected through the local herdr-pocket login");
         if (settingsStore.get().onboarding !== "done") setGuide({ step: "phone", error: null });
       } catch (err) {
@@ -585,7 +644,7 @@ function PocketAppShell() {
       <div className="boot-screen">
         <TitlebarStrip />
         <XiaoyangOrb mood="working" size={104} />
-        <div className="boot-line">正在用这台电脑的 herdr-pocket 登录连接…</div>
+        <div className="boot-line">正在用这台电脑的 hrp 登录连接…</div>
         <PocketButton variant="ghost" size="sm" onClick={() => setBoot("ready")}>
           不等了，手动连接
         </PocketButton>
