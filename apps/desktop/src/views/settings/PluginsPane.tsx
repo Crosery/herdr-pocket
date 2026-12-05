@@ -211,7 +211,16 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
       try {
         const res = await rpcCall(hostId, "cu.status", { includeDevices: true }, 12_000);
         if (cuStatusSeqRef.current !== seq) return;
-        setCuStatus(res);
+        if (!res || typeof res !== "object" || typeof res.platform !== "string") {
+          setCuStatus(null);
+          setCuStatusError("当前主机尚未升级到支持 OpenCU 的版本");
+          return;
+        }
+        setCuStatus({
+          ...res,
+          sessions: Array.isArray(res.sessions) ? res.sessions : [],
+          devices: Array.isArray(res.devices) ? res.devices : undefined,
+        });
         setCuStatusError(null);
       } catch (e) {
         if (cuStatusSeqRef.current !== seq) return;
@@ -1215,7 +1224,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                     {cuStatus.backgroundControlSupported ? <PocketBadge tone="sky">后台控制</PocketBadge> : null}
                     {cuStatus.agentDesktopSupported ? <PocketBadge tone="sky">虚拟桌面</PocketBadge> : null}
                     {cuStatus.androidAdbAvailable ? <PocketBadge tone="sky">Android ADB</PocketBadge> : null}
-                    {cuStatus.sessions.length > 0 ? (
+                    {Array.isArray(cuStatus.sessions) && cuStatus.sessions.length > 0 ? (
                       <PocketBadge tone="mint">活跃会话 {cuStatus.sessions.length}</PocketBadge>
                     ) : null}
                   </div>
@@ -1278,7 +1287,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                     {cuDoctor.ok ? "全部通过" : "存在待处理项"}
                   </PocketBadge>
                 </div>
-                {cuDoctor.checks.map((chk) => (
+                {(Array.isArray(cuDoctor.checks) ? cuDoctor.checks : []).map((chk) => (
                   <div
                     key={chk.id}
                     style={{

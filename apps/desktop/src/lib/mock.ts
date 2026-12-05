@@ -2964,6 +2964,97 @@ export const mockApi = {
           : {}),
       };
     }
+    if (method === "cu.status") {
+      const platform = to === "dev-linux" ? ("linux" as const) : ("macos" as const);
+      return {
+        enabled: true,
+        installed: true,
+        platform,
+        arch: platform === "macos" ? "arm64" : "x64",
+        supported: true,
+        backgroundControlSupported: platform === "macos",
+        agentDesktopSupported: platform === "macos",
+        androidAdbAvailable: true,
+        version: "0.9.2",
+        installPath: "~/.local/share/herdr-pocket/plugins/computer-use/opencu",
+        source: "managed" as const,
+        upstream: {
+          name: "Daily-AC/opencu",
+          author: "OpenCU contributors (Daily-AC)",
+          repoUrl: "https://github.com/Daily-AC/opencu",
+          license: "MIT",
+          version: "0.9.2",
+        },
+        sessions: [],
+        note: "演示模式模拟 OpenCU v0.9.2 运行时状态",
+      };
+    }
+    if (method === "cu.doctor") {
+      return {
+        ok: true,
+        enabled: true,
+        installed: true,
+        platform: "macos" as const,
+        arch: "arm64",
+        upstream: {
+          name: "Daily-AC/opencu",
+          author: "OpenCU contributors (Daily-AC)",
+          repoUrl: "https://github.com/Daily-AC/opencu",
+          license: "MIT",
+          version: "0.9.2",
+        },
+        checks: [
+          { id: "runtime", label: "OpenCU v0.9.2 运行时", status: "ok" as const, detail: "演示模式就绪（Daily-AC/opencu · MIT）" },
+          { id: "bg", label: "后台不抢焦点控制", status: "ok" as const, detail: "macOS arm64 PID 定向事件与辅助功能就绪" },
+          { id: "adb", label: "Android 14+ ADB", status: "ok" as const, detail: "支持外接 Android 虚拟屏操控" },
+        ],
+      };
+    }
+    if (method === "cu.install") {
+      return {
+        ok: true,
+        version: "0.9.2",
+        installPath: "~/.local/share/herdr-pocket/plugins/computer-use/opencu",
+        source: "managed" as const,
+        androidReady: true,
+        upstream: {
+          name: "Daily-AC/opencu",
+          author: "OpenCU contributors (Daily-AC)",
+          repoUrl: "https://github.com/Daily-AC/opencu",
+          license: "MIT",
+          version: "0.9.2",
+        },
+      };
+    }
+    if (method === "cu.devices") {
+      return {
+        host: {
+          id: "host",
+          kind: "host" as const,
+          label: "本机桌面 (macOS arm64)",
+          platform: "macos" as const,
+          arch: "arm64",
+          online: true,
+          supported: true,
+          backgroundControl: true,
+          agentDesktop: true,
+        },
+        android: [],
+      };
+    }
+    if (method === "cu.takeover") {
+      return { ok: true, sessionId: String(params?.sessionId ?? "cu-demo-1"), ownership: "user" as const };
+    }
+    if (method === "cu.resume") {
+      return { ok: true, sessionId: String(params?.sessionId ?? "cu-demo-1"), ownership: "agentWorking" as const };
+    }
+    if (method === "cu.stop") {
+      return {
+        ok: true,
+        stoppedSessions: [String(params?.sessionId ?? "cu-demo-1")],
+        ownership: "stoppedByPerson" as const,
+      };
+    }
     return { ok: true };
   },
   subscribe(
