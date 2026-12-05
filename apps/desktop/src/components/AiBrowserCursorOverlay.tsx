@@ -52,10 +52,35 @@ export function classifyCursorOp(rawOp?: string): CursorOpKind {
   const op = (rawOp ?? "").trim().toLowerCase();
   if (!op) return "move";
   if (op === "dblclick" || op === "double_click" || op === "doubleclick") return "dblclick";
-  if (op === "click" || op === "mouse_click" || op === "tap" || op === "select" || op === "upload") return "click";
-  if (op === "fill" || op === "type" || op === "inserttext" || op === "press" || op === "focus") return "type";
+  if (
+    op === "click" ||
+    op === "mouse_click" ||
+    op === "tap" ||
+    op === "select" ||
+    op === "upload" ||
+    op === "perform_secondary_action" ||
+    op === "right_click" ||
+    op === "secondary"
+  ) {
+    return "click";
+  }
+  if (
+    op === "fill" ||
+    op === "type" ||
+    op === "type_text" ||
+    op === "input_text" ||
+    op === "paste" ||
+    op === "inserttext" ||
+    op === "press" ||
+    op === "press_key" ||
+    op === "key" ||
+    op === "set_value" ||
+    op === "focus"
+  ) {
+    return "type";
+  }
   if (op === "scroll" || op === "wheel") return "scroll";
-  if (op === "drag" || op === "drag_and_drop" || op === "draganddrop") return "drag";
+  if (op === "drag" || op === "drag_and_drop" || op === "draganddrop" || op === "swipe") return "drag";
   if (op === "hover") return "hover";
   return "move";
 }
