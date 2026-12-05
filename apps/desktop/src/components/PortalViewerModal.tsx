@@ -56,6 +56,7 @@ import { ensureDirectLinkNow, rpcCall } from "../lib/relay";
 import { liveStore } from "../lib/store";
 import { openFileTab } from "../shell/shellStore";
 import { PocketButton, PocketIconButton, PocketInput, PocketModal, PocketSelect, useToast } from "./PocketUI";
+import { FileTypeIcon } from "./FileTypeIcon";
 import { PortalRemoteStage, type RemoteControlMode, type StageStreamMetrics } from "./PortalRemoteStage";
 
 const SESSION_LABELS: Record<string, string> = {
@@ -203,7 +204,7 @@ function RevealExplorer({
                     }
                   }}
                 >
-                  {entry.kind === "dir" ? <Folder size={14} /> : <FileCode2 size={14} />}
+                  <FileTypeIcon name={entry.name} isDir={entry.kind === "dir"} isPrivate={Boolean(entry.private)} size={14} />
                   <span className="truncate grow">{entry.name}</span>
                   {isTarget ? <span className="portal-reveal-badge">定位</span> : null}
                   {entry.kind === "file" && entry.size !== undefined ? (

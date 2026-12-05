@@ -14,7 +14,7 @@ import {
 import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketSelect, PocketSwitch, PocketTextarea, useToast, type SelectOption } from "../../components/PocketUI";
 import { openInteractiveTutorialReplay } from "../../components/TutorialSandboxStage";
 import { H5InstallAppCard } from "../../components/H5InstallAppCard";
-import { ActiveThemeRow } from "../../components/ThemeStorePanel";
+import { ActiveFileIconThemeRow, ActiveThemeRow } from "../../components/ThemeStorePanel";
 import { LocalHostDeps } from "../../components/LocalHostDeps";
 import { CookieImportButton } from "../../components/CookieImport";
 import { NotificationSoundGallery } from "../../components/NotificationSoundGallery";
@@ -276,6 +276,7 @@ export function GeneralPane({ onReopenGuide }: { onReopenGuide: () => void }) {
       <SetHeading>外观</SetHeading>
       <ThemeRow />
       <ActiveThemeRow />
+      <ActiveFileIconThemeRow />
       <H5LayoutModeRow />
       <H5InstallAppCard />
       <SetRow title="文字大小" about={`当前 ${general.textScale}%`}>

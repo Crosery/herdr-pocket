@@ -52,7 +52,7 @@ const NAV_GROUPS: Array<{ label: string; items: Item[] }> = [
   {
     label: "基础",
     items: [
-      { id: "look", title: "外观", subtitle: "主题、字号与布局", keys: "主题 浅色 暗色 字号 字体 终端 侧边栏 小窗 theme font", icon: Palette },
+      { id: "look", title: "外观", subtitle: "主题、图标、字号与布局", keys: "主题 浅色 暗色 图标 文件图标 字号 字体 终端 侧边栏 小窗 theme icon font", icon: Palette },
       { id: "keyboard", title: "键盘", subtitle: "全局快捷键与操作热键", keys: "快捷键 热键 shortcut keybind", icon: Keyboard },
       { id: "machines", title: "电脑与中继", subtitle: "本机服务、远程桌面、手机配对与空间同步", keys: "主机 设备 扫码 空间同步 迁移 中转 服务器 relay host cli hrp skill 命令行 技能", icon: Server },
       { id: "alerts", title: "提醒", subtitle: "桌面通知与任务完成提示音", keys: "通知 提示音 静音 alert sound", icon: Bell },
@@ -65,7 +65,7 @@ const NAV_GROUPS: Array<{ label: string; items: Item[] }> = [
     items: [
       { id: "voice", title: "语音唤醒与声纹", subtitle: "本地降噪、人声增强、声纹过滤与实时试听", keys: "降噪 主动降噪 人声 响度 清晰度 声纹 耳返 试听 过滤 通话 voice", icon: Mic },
       { id: "assistant", title: "小羊助理", subtitle: "多端同步，模型、服务商与提示词改完即时生效", keys: "文字模型 服务商 扫描 音色 提示词 assistant model provider", icon: Sparkles },
-      { id: "plugins", title: "扩展市场", subtitle: "主题与插件", keys: "扩展 插件 主题 配色 商店 Herdr Uniflo 浏览器 Webhook 飞书 Gruvbox Catppuccin extension plugin theme", icon: Blocks },
+      { id: "plugins", title: "扩展市场", subtitle: "主题、图标与插件", keys: "扩展 插件 主题 图标 文件图标 配色 商店 Herdr Uniflo 浏览器 Webhook 飞书 Gruvbox Catppuccin Material Seti Symbols VSCode extension plugin theme icon", icon: Blocks },
     ],
   },
   {
@@ -187,7 +187,12 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
         );
       case "plugins": {
         const validTab =
-          subTab === "themes" || subTab === "plugins" || subTab === "installed" || subTab === "sources" || subTab === "all"
+          subTab === "themes" ||
+          subTab === "icon-themes" ||
+          subTab === "plugins" ||
+          subTab === "installed" ||
+          subTab === "sources" ||
+          subTab === "all"
             ? (subTab as MarketplaceTab)
             : "all";
         return <PluginsPane initialTab={validTab} />;

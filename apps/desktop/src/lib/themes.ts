@@ -10,7 +10,9 @@ import { useSyncExternalStore } from "react";
 import {
   EXTENSIONS_REPO_URL,
   OFFICIAL_EXTENSIONS_SOURCE_URL,
+  validateFileIconThemeRegistryEntry,
   validatePluginRegistryEntry,
+  type FileIconThemeRegistryEntryV1,
   type PluginRegistryEntryV1,
 } from "@herdr-pocket/protocol";
 import { BUILTIN_THEME_JSON } from "./themePresets";
@@ -103,6 +105,8 @@ export interface ThemeRegistryV1 {
   themes: ThemeRegistryEntryV1[];
   /** Optional plugin catalog entries when loaded from a unified `extensions.json`. */
   plugins?: PluginRegistryEntryV1[];
+  /** Optional downloadable file icon theme packs from a unified `extensions.json`. */
+  iconThemes?: FileIconThemeRegistryEntryV1[];
 }
 
 export interface ThemeStoreSource {
@@ -331,6 +335,22 @@ export function validateThemeRegistry(raw: unknown): ValidationResult<ThemeRegis
         } else {
           if (seenPlugins.has(res.value.id)) errors.push(`plugins[${i}]（${res.value.id}）: id 重复`);
           seenPlugins.add(res.value.id);
+        }
+      });
+    }
+  }
+  if (raw.iconThemes !== undefined) {
+    if (!Array.isArray(raw.iconThemes)) errors.push("iconThemes 必须是数组");
+    else {
+      if (raw.iconThemes.length > 500) errors.push("iconThemes 数量过多");
+      const seenIcons = new Set<string>();
+      raw.iconThemes.forEach((it, i) => {
+        const res = validateFileIconThemeRegistryEntry(it);
+        if (!res.ok) {
+          for (const e of res.errors) errors.push(`iconThemes[${i}]: ${e}`);
+        } else {
+          if (seenIcons.has(res.value.id)) errors.push(`iconThemes[${i}]（${res.value.id}）: id 重复`);
+          seenIcons.add(res.value.id);
         }
       });
     }
@@ -849,6 +869,28 @@ export function storePluginEntries(s: ThemeState = state): Array<{ sourceId: str
 
 /** URL of a plugin registry entry's `plugin.json` (resolved against the catalog URL). */
 export function pluginFileUrl(source: ThemeStoreSource, entry: PluginRegistryEntryV1): string {
+  return new URL(entry.path, source.url).href;
+}
+
+/** File icon theme entries across enabled extension sources, first source wins for a duplicate id. */
+export function storeIconThemeEntries(
+  s: ThemeState = state,
+): Array<{ sourceId: string; entry: FileIconThemeRegistryEntryV1 }> {
+  const seen = new Set<string>();
+  const out: Array<{ sourceId: string; entry: FileIconThemeRegistryEntryV1 }> = [];
+  for (const src of s.sources) {
+    if (!src.enabled) continue;
+    for (const entry of s.catalogs[src.id]?.registry?.iconThemes ?? []) {
+      if (seen.has(entry.id)) continue;
+      seen.add(entry.id);
+      out.push({ sourceId: src.id, entry });
+    }
+  }
+  return out;
+}
+
+/** URL of a file icon theme registry entry's `icon-theme.json` (resolved against the catalog URL). */
+export function iconThemeFileUrl(source: ThemeStoreSource, entry: FileIconThemeRegistryEntryV1): string {
   return new URL(entry.path, source.url).href;
 }
 

@@ -5,6 +5,21 @@ import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketSelect,
 import { copyToClipboard } from "../lib/bridge";
 import { settingsStore } from "../lib/store";
 import { importPluginJson } from "../lib/extensions";
+import { FileIconThemePreviewGrid } from "./FileTypeIcon";
+import {
+  DEFAULT_FILE_ICON_THEME_ID,
+  availableFileIconThemes,
+  buildFileIconThemeGallery,
+  buildInstalledFileIconThemeOptions,
+  exportFileIconThemeTemplate,
+  fileIconThemeStore,
+  getFileIconThemePack,
+  importFileIconThemeJson,
+  installFileIconThemeFromStore,
+  setActiveFileIconTheme,
+  uninstallFileIconTheme,
+  type FileIconThemeGalleryCard,
+} from "../lib/fileIconThemes";
 import {
   DEFAULT_THEME_ID,
   OFFICIAL_SOURCE_ID,
@@ -29,7 +44,7 @@ import {
 } from "../lib/themes";
 import "../styles/theme-store.css";
 
-export { buildInstalledThemeOptions };
+export { buildInstalledThemeOptions, buildInstalledFileIconThemeOptions };
 
 export type ThemeFilter = "all" | "installed" | "store";
 
@@ -232,6 +247,219 @@ export function ActiveThemeRow({
   );
 }
 
+const ICON_STYLE_LABELS: Record<FileIconThemeGalleryCard["style"], string> = {
+  filled: "材质",
+  duotone: "双色",
+  outlined: "线框",
+  minimal: "单色",
+};
+
+/** Compact file icon theme switcher row for 设置 › 外观. */
+export function ActiveFileIconThemeRow({
+  onOpenMarketplace,
+  compact = false,
+}: {
+  onOpenMarketplace?: () => void;
+  compact?: boolean;
+}) {
+  const toast = useToast();
+  const iconState = fileIconThemeStore.use((s) => s);
+  const localThemes = useMemo(() => availableFileIconThemes(iconState), [iconState]);
+  const installedOptions = useMemo(() => buildInstalledFileIconThemeOptions(iconState), [iconState]);
+  const activePack = getFileIconThemePack(iconState.activeId, iconState) ?? localThemes[0]?.pack;
+
+  return (
+    <div className={`ts-active-row${compact ? " is-compact" : ""}`}>
+      <div className="ts-active-text">
+        <div className="ts-active-title">文件图标主题</div>
+        <div className="ts-active-about ts-active-icon-about">
+          <span>已安装 {localThemes.length} 套</span>
+          {activePack ? <FileIconThemePreviewGrid preview={activePack.preview} compact /> : null}
+        </div>
+      </div>
+      <div className="ts-active-control">
+        <PocketSelect
+          ariaLabel="选择当前文件图标主题"
+          className="ts-active-select"
+          value={iconState.activeId}
+          options={installedOptions}
+          onValueChange={(id) => {
+            if (!id || id === iconState.activeId) return;
+            setActiveFileIconTheme(id);
+            const hit = localThemes.find((t) => t.pack.id === id);
+            if (hit) toast(`已切换文件图标主题为「${hit.pack.nameZh}」`);
+          }}
+        />
+        {onOpenMarketplace ? (
+          <PocketButton size="sm" variant="soft" onClick={onOpenMarketplace}>
+            <Store size={13} />
+            更多图标
+          </PocketButton>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/** Downloadable & locally importable File Icon Theme gallery panel. */
+export function FileIconThemeStorePanel({
+  hideActiveRow = false,
+  hideToolbar = false,
+  hideSources = false,
+  externalQuery,
+  externalFilter,
+}: {
+  hideActiveRow?: boolean;
+  hideToolbar?: boolean;
+  hideSources?: boolean;
+  externalQuery?: string;
+  externalFilter?: ThemeFilter;
+} = {}) {
+  const toast = useToast();
+  const ts = themeStore.use((s) => s);
+  const iconState = fileIconThemeStore.use((s) => s);
+  const [filter, setFilter] = useState<ThemeFilter>("all");
+  const [query, setQuery] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+
+  useEffect(() => {
+    const anyLoaded = Object.values(themeStore.get().catalogs).some((c) => c.status !== "idle");
+    if (!anyLoaded) void refreshAllThemeSources();
+  }, []);
+
+  const effFilter = externalFilter ?? filter;
+  const effQuery = externalQuery ?? query;
+  const localThemes = useMemo(() => availableFileIconThemes(iconState), [iconState]);
+  const cards = useMemo(() => buildFileIconThemeGallery(effFilter, effQuery, iconState, ts), [effFilter, effQuery, iconState, ts]);
+  const localIds = useMemo(() => new Set(localThemes.map((t) => t.pack.id)), [localThemes]);
+  const loading = ts.sources.some((s) => s.enabled && ts.catalogs[s.id]?.status === "loading");
+
+  const install = async (card: FileIconThemeGalleryCard) => {
+    if (!card.store) return;
+    setBusy(card.id);
+    try {
+      const pack = await installFileIconThemeFromStore(card.store.sourceId, card.store.entry);
+      toast(`已安装并启用图标主题「${pack.nameZh}」`);
+    } catch (e) {
+      toast((e as Error).message, true);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div className="ts-panel">
+      {hideActiveRow ? null : <ActiveFileIconThemeRow />}
+
+      {hideToolbar ? null : (
+        <div className="ts-toolbar">
+          <div className="ts-search">
+            <Search size={14} />
+            <PocketInput value={query} placeholder="搜索图标主题（如 Material、Seti、Symbols）" onChange={(e) => setQuery(e.target.value)} spellCheck={false} />
+          </div>
+          <div className="segmented" role="radiogroup" aria-label="图标主题筛选">
+            {(
+              [
+                ["all", "全部"],
+                ["installed", "已安装"],
+                ["store", "商店"],
+              ] as const
+            ).map(([v, label]) => (
+              <button key={v} role="radio" aria-checked={filter === v} className={filter === v ? "active" : ""} onClick={() => setFilter(v)}>
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="ts-grid" role="list">
+        {cards.length === 0 ? (
+          <div className="ts-empty faint">{loading ? "加载中…" : "无匹配文件图标主题"}</div>
+        ) : null}
+        {cards.map((card) => {
+          const active = iconState.activeId === card.id;
+          const local = localIds.has(card.id);
+          const removable = local && card.source !== "builtin" && card.id !== DEFAULT_FILE_ICON_THEME_ID;
+          const badge = themeSourceBadge(card.source, local);
+          return (
+            <article key={card.id} role="listitem" className={`ts-card${active ? " is-active" : ""}`}>
+              <FileIconThemePreviewGrid
+                preview={card.preview}
+                interactive={local && !active}
+                onClick={() => {
+                  setActiveFileIconTheme(card.id);
+                  toast(`已切换文件图标主题为「${card.nameZh}」`);
+                }}
+              />
+              <div className="ts-card-body">
+                <div className="ts-card-title">
+                  <span className="truncate">{card.nameZh}</span>
+                  <span className="ts-card-en faint truncate">{card.name}</span>
+                </div>
+                <div className="ts-card-badges">
+                  <PocketBadge tone={badge.tone}>{badge.label}</PocketBadge>
+                  <PocketBadge tone="neutral">{ICON_STYLE_LABELS[card.style]}</PocketBadge>
+                  <span className="ts-ver mono faint">v{card.version}</span>
+                </div>
+                <div className="ts-card-desc faint" title={card.descriptionZh}>
+                  {card.descriptionZh}
+                </div>
+                <div className="ts-card-actions">
+                  {local ? (
+                    active ? (
+                      <PocketButton size="sm" variant="soft" disabled>
+                        <Check size={13} />
+                        使用中
+                      </PocketButton>
+                    ) : (
+                      <PocketButton
+                        size="sm"
+                        onClick={() => {
+                          setActiveFileIconTheme(card.id);
+                          toast(`已切换文件图标主题为「${card.nameZh}」`);
+                        }}
+                      >
+                        启用
+                      </PocketButton>
+                    )
+                  ) : (
+                    <PocketButton size="sm" disabled={busy === card.id} onClick={() => void install(card)}>
+                      <Download size={13} />
+                      {busy === card.id ? "安装中…" : "安装"}
+                    </PocketButton>
+                  )}
+                  {local && card.store ? (
+                    <PocketButton size="sm" variant="soft" disabled={busy === card.id} onClick={() => void install(card)}>
+                      <RefreshCw size={13} />
+                      更新 v{card.store.version}
+                    </PocketButton>
+                  ) : null}
+                  {removable ? (
+                    <PocketButton
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => {
+                        uninstallFileIconTheme(card.id);
+                        toast(`已卸载「${card.nameZh}」`);
+                      }}
+                    >
+                      <Trash2 size={13} />
+                      卸载
+                    </PocketButton>
+                  ) : null}
+                </div>
+              </div>
+            </article>
+          );
+        })}
+      </div>
+
+      {hideSources ? null : <ExtensionSourcesSection />}
+    </div>
+  );
+}
+
 /** Unified Extensions Marketplace sources & local JSON import/export (supports both theme.json and plugin.json). */
 export function ExtensionSourcesSection() {
   const toast = useToast();
@@ -260,6 +488,12 @@ export function ExtensionSourcesSection() {
       else toast(`导入失败：${r.errors.slice(0, 3).join("；")}${r.errors.length > 3 ? ` 等 ${r.errors.length} 项` : ""}`, true);
       return;
     }
+    if (parsedKind === "icon-theme") {
+      const r = importFileIconThemeJson(text);
+      if (r.ok) toast(`${r.replaced ? "已更新" : "已导入"}并启用图标主题「${r.pack.nameZh}」`);
+      else toast(`导入失败：${r.errors.slice(0, 3).join("；")}${r.errors.length > 3 ? ` 等 ${r.errors.length} 项` : ""}`, true);
+      return;
+    }
     const r = importThemeJson(text);
     if (r.ok) toast(`${r.replaced ? "已更新" : "已导入"}并启用主题「${r.pack.nameZh}」`);
     else toast(`导入失败：${r.errors.slice(0, 3).join("；")}${r.errors.length > 3 ? ` 等 ${r.errors.length} 项` : ""}`, true);
@@ -270,6 +504,14 @@ export function ExtensionSourcesSection() {
     const id = st.activeId;
     if (downloadText(`${id}.theme.json`, text)) toast(`已导出 ${id}.theme.json`);
     else if (await copyToClipboard(text)) toast("无法直接下载，已复制主题 JSON 到剪贴板");
+    else toast("导出失败", true);
+  };
+
+  const exportActiveIconTheme = async () => {
+    const id = fileIconThemeStore.get().activeId;
+    const text = exportFileIconThemeTemplate(id);
+    if (downloadText(`${id}.icon-theme.json`, text)) toast(`已导出 ${id}.icon-theme.json`);
+    else if (await copyToClipboard(text)) toast("无法直接下载，已复制图标主题 JSON 到剪贴板");
     else toast("导出失败", true);
   };
 
@@ -288,16 +530,18 @@ export function ExtensionSourcesSection() {
         {st.sources.map((src) => {
           const cat = st.catalogs[src.id];
           const themeCount = cat?.registry?.themes.length ?? 0;
+          const iconCount = cat?.registry?.iconThemes?.length ?? 0;
           const pluginCount = cat?.registry?.plugins?.length ?? 0;
+          const readyParts = [`${themeCount} 主题`];
+          if (iconCount > 0) readyParts.push(`${iconCount} 图标`);
+          if (pluginCount > 0) readyParts.push(`${pluginCount} 插件`);
           const status =
             cat?.status === "loading"
               ? "加载中"
               : cat?.status === "error"
                 ? cat.error ?? "加载失败"
                 : cat?.status === "ready"
-                  ? pluginCount > 0
-                    ? `${themeCount} 主题 · ${pluginCount} 插件`
-                    : `${themeCount} 主题`
+                  ? readyParts.join(" · ")
                   : "未加载";
           return (
             <div key={src.id} className="ts-source">
@@ -366,6 +610,10 @@ export function ExtensionSourcesSection() {
           <PocketButton size="sm" variant="soft" onClick={() => void exportActive()}>
             <Download size={13} />
             导出当前主题
+          </PocketButton>
+          <PocketButton size="sm" variant="soft" onClick={() => void exportActiveIconTheme()}>
+            <Download size={13} />
+            导出当前图标主题
           </PocketButton>
           <input
             ref={fileRef}

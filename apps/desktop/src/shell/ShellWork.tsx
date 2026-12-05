@@ -6,6 +6,7 @@ import { PocketButton, PocketErrorBoundary, PocketInput, PocketModal, PocketSele
 import { InstanceRuntimePopover } from "../components/InstanceRuntimePopover";
 import { ChatTimelineRows } from "../components/ChatTimeline";
 import { DiffTabView, GitPanel } from "../components/GitPanel";
+import { FileTypeIcon } from "../components/FileTypeIcon";
 import { XiaoyangOrb, VendorIcon, mascotAssetPath, resolveCallMascotMood, resolveVendor } from "../components/MascotAndVendor";
 import { PortalTabPane } from "../components/PortalTabPane";
 import { AiBrowserFloatingPiP } from "../components/AiBrowserFloatingPiP";
@@ -604,7 +605,7 @@ const TabChip = memo(function TabChip({
       {primaryContent.kind === "agent" ? (
         agent ? <VendorIcon harness={agent.harness} isShell={agent.isShell} size={14} /> : <File size={14} />
       ) : primaryContent.kind === "file" ? (
-        <FileText size={14} />
+        <FileTypeIcon name={primaryContent.title || primaryContent.path} size={14} />
       ) : primaryContent.kind === "diff" ? (
         <GitBranch size={14} />
       ) : primaryContent.kind === "portal" ? (
@@ -1826,7 +1827,7 @@ function PaneHead({
     sub = agent ? homeFolder(agent.cwd) || agent.where || "" : "";
     subTitle = sub;
   } else if (content.kind === "file") {
-    icon = <FileText size={14} />;
+    icon = <FileTypeIcon name={content.title || content.path} size={15} />;
     name = content.title;
     const normPath = content.path.replace(/\\/g, "/");
     const slash = normPath.lastIndexOf("/");

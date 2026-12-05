@@ -5780,3 +5780,4 @@ export * from "./fileFullLoad.ts";
 export * from "./modelErrors.ts";
 export * from "./terminalChat.ts";
 export * from "./slashPresentation.ts";
+export * from "./fileIconThemes.ts";

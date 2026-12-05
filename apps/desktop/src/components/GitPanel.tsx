@@ -25,6 +25,7 @@ import { detectCodeLanguage, highlightSingleLine } from "../lib/syntaxHighlight"
 import { liveStore } from "../lib/store";
 import { openDiffTab, openFileTab, type DiffTab } from "../shell/shellStore";
 import { PocketSelect, useToast } from "./PocketUI";
+import { FileTypeIcon } from "./FileTypeIcon";
 import "../styles/git.css";
 
 function statusClass(code: GitFileStatusCode): string {
@@ -387,6 +388,7 @@ export function GitPanel({
                     return (
                       <div key={`s:${c.path}`} className="git-file-row" onClick={() => openChangeDiff(c)}>
                         <span className={`git-tree-badge ${statusClass(c.status)}`}>{c.status}</span>
+                        <FileTypeIcon name={name} size={14} />
                         <span className="git-file-main">
                           <span className="git-file-name" title={c.path}>{name}</span>
                           {dir ? <span className="git-file-dir">{dir}</span> : null}
@@ -440,6 +442,7 @@ export function GitPanel({
                     return (
                       <div key={`u:${c.path}`} className="git-file-row" onClick={() => openChangeDiff(c)}>
                         <span className={`git-tree-badge ${statusClass(c.status)}`}>{c.status}</span>
+                        <FileTypeIcon name={name} size={14} />
                         <span className="git-file-main">
                           <span className="git-file-name" title={c.path}>{name}</span>
                           {dir ? <span className="git-file-dir">{dir}</span> : null}

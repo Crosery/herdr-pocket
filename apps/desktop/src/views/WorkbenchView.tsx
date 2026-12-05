@@ -21,6 +21,7 @@ import {
   Lock,
   PanelLeftClose,
   PanelLeftOpen,
+  Palette,
   Pencil,
   Pin,
   Plus,
@@ -67,6 +68,7 @@ import {
 import { RichMarkdown } from "../lib/markdown";
 import { detectCodeLanguage, tokenizeCodeLines } from "../lib/syntaxHighlight";
 import { VirtualizedCodeViewer } from "../components/VirtualizedCodeViewer";
+import { FileTypeIcon } from "../components/FileTypeIcon";
 import { copyToClipboard, detectPlatform, openExternalUrl } from "../lib/bridge";
 import {
   FILE_FULL_LOAD_CHUNK_BYTES,
@@ -997,7 +999,7 @@ export function FileTree({
                 onDragEnd={() => endWorkspaceDrag()}
               >
                 {isDir ? expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} /> : <span style={{ width: 13, flexShrink: 0 }} />}
-                {e.private ? <Lock size={14} /> : isDir ? expanded ? <FolderOpen size={14} /> : <Folder size={14} /> : /\.(md|txt)$/i.test(e.name) ? <FileText size={14} /> : <File size={14} />}
+                <FileTypeIcon name={e.name} isDir={isDir} expanded={expanded} isPrivate={Boolean(e.private)} size={15} />
                 <span className="truncate">{e.name}</span>
                 {e.gitStatus ? (
                   isDir ? (
@@ -1026,6 +1028,15 @@ export function FileTree({
       {root && root !== "loading" && !("error" in root) ? (
         <div className="tree-root-row">
           <div className="tree-root mono truncate" title={root.root}>{root.root}</div>
+          <button
+            type="button"
+            className="tree-refresh-btn"
+            aria-label="切换文件图标主题"
+            title="切换或下载文件图标主题"
+            onClick={() => openSettingsFrame("plugins", "icon-themes")}
+          >
+            <Palette size={12} />
+          </button>
           <button type="button" className="tree-refresh-btn" aria-label="刷新文件与 Git 状态" title="刷新文件与 Git 状态" onClick={refreshAll}>
             <RotateCw size={12} />
           </button>
@@ -1234,7 +1245,7 @@ export function FileTree({
           <>
             <div className="file-delete-target">
               <span className="file-delete-target-icon">
-                {deleteTarget.isDir ? <Folder size={16} /> : <FileText size={16} />}
+                <FileTypeIcon name={deleteTarget.name} isDir={deleteTarget.isDir} size={18} />
               </span>
               <div className="file-delete-target-meta">
                 <div className="file-delete-target-name truncate">{deleteTarget.name}</div>
@@ -4039,7 +4050,7 @@ export function WorkbenchView({ agentKey, mobileLayout }: { agentKey: string | n
                 onContextMenu={(e) => onTabMenu(e, t)}
                 title={t.kind === "file" ? t.path : t.url}
               >
-                {t.kind === "web" ? <Globe size={13} /> : <File size={13} />}
+                {t.kind === "web" ? <Globe size={13} /> : <FileTypeIcon name={t.title || t.path} size={14} />}
                 <span className="truncate">{t.title}</span>
                 {t.pinned ? (
                   <Pin size={11} />

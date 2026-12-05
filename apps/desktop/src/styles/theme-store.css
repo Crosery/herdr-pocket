@@ -493,3 +493,65 @@
   min-width: 0;
   color: var(--accent-text);
 }
+
+/* File Icon Theme preview grid (store cards & LookPane compact strip) */
+.ts-active-icon-about {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.fit-preview {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px 8px;
+  padding: 10px 11px;
+  min-height: 84px;
+  align-content: center;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--divider);
+  color: var(--muted);
+}
+
+.fit-preview.is-clickable {
+  cursor: pointer;
+}
+
+.fit-preview.is-clickable:hover {
+  background: color-mix(in srgb, var(--surface-2) 78%, var(--accent-soft) 22%);
+}
+
+.fit-preview.is-compact {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 0;
+  padding: 2px 7px;
+  border-radius: 7px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+}
+
+.fit-preview-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.fit-preview-name {
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Keep explicit FileTypeIcon colors crisp inside tree & tab rows while letting minimal-mono inherit --muted */
+.tree-row svg.file-type-icon,
+.git-file-row svg.file-type-icon,
+.v3-tab svg.file-type-icon,
+.wb-tab svg.file-type-icon {
+  flex-shrink: 0;
+}

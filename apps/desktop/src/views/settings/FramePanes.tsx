@@ -5,7 +5,7 @@ import { VendorIcon } from "../../components/MascotAndVendor";
 import { PocketBadge, PocketButton, PocketInput, PocketSelect, PocketSwitch, useToast } from "../../components/PocketUI";
 import { LocalHostDeps } from "../../components/LocalHostDeps";
 import { HrpCliSection } from "../../components/HrpCliSection";
-import { ActiveThemeRow } from "../../components/ThemeStorePanel";
+import { ActiveFileIconThemeRow, ActiveThemeRow } from "../../components/ThemeStorePanel";
 import { PermissionCards, prettyHotkey } from "../../components/VoiceInput";
 import { serverLabel } from "../../components/Sidebar";
 import { appVersion, copyToClipboard } from "../../lib/bridge";
@@ -922,6 +922,7 @@ export function LookPane() {
       <SetHeading>主题</SetHeading>
       <ThemeRow />
       <ActiveThemeRow onOpenMarketplace={() => openSettingsFrame("plugins", "themes")} />
+      <ActiveFileIconThemeRow onOpenMarketplace={() => openSettingsFrame("plugins", "icon-themes")} />
       <H5LayoutModeRow />
       <SetHeading>大小与字体</SetHeading>
       <TextScaleRow />

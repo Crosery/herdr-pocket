@@ -24,7 +24,7 @@ import {
 } from "lucide-react";
 import type { AssistantPluginId, AssistantWebhookTool, PluginIconName } from "@herdr-pocket/protocol";
 import { PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketInput, PocketModal, PocketSwitch, useToast } from "../../components/PocketUI";
-import { ExtensionSourcesSection, ThemeStorePanel } from "../../components/ThemeStorePanel";
+import { ExtensionSourcesSection, FileIconThemeStorePanel, ThemeStorePanel } from "../../components/ThemeStorePanel";
 import {
   AI_BROWSER_HRP_SNIPPETS,
   dismissAiBrowserCliHint,
@@ -54,7 +54,7 @@ import { refreshAllThemeSources, themeStore } from "../../lib/themes";
 import { closeSettingsFrame, openAiBrowserTab, openSettingsFrame } from "../../shell/shellStore";
 import { SetHeading, SetRow } from "./rows";
 
-export type MarketplaceTab = "all" | "themes" | "plugins" | "installed" | "sources";
+export type MarketplaceTab = "all" | "themes" | "icon-themes" | "plugins" | "installed" | "sources";
 
 const TAG_STYLE: CSSProperties = {
   fontSize: "calc(11px * var(--ts, 1))",
@@ -467,6 +467,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   };
 
   const showThemes = tab === "all" || tab === "themes" || tab === "installed";
+  const showIconThemes = tab === "all" || tab === "icon-themes" || tab === "installed";
   const showPlugins = tab === "all" || tab === "plugins" || tab === "installed";
   const showSources = tab === "sources";
   const showSectionTitles = tab === "all" || tab === "installed";
@@ -479,7 +480,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
             <Search size={14} />
             <PocketInput
               value={query}
-              placeholder="搜索主题或插件"
+              placeholder="搜索主题、图标或插件"
               onChange={(e) => setQuery(e.target.value)}
               spellCheck={false}
             />
@@ -490,6 +491,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
             [
               ["all", "全部"],
               ["themes", "主题"],
+              ["icon-themes", "图标主题"],
               ["plugins", "插件"],
               ["installed", "已安装"],
               ["sources", "扩展源"],
@@ -506,6 +508,19 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
         <>
           {showSectionTitles ? <SetHeading>主题</SetHeading> : null}
           <ThemeStorePanel
+            hideActiveRow
+            hideToolbar
+            hideSources
+            externalQuery={query}
+            externalFilter={tab === "installed" ? "installed" : "all"}
+          />
+        </>
+      ) : null}
+
+      {showIconThemes ? (
+        <>
+          {showSectionTitles ? <SetHeading>文件图标主题</SetHeading> : null}
+          <FileIconThemeStorePanel
             hideActiveRow
             hideToolbar
             hideSources
