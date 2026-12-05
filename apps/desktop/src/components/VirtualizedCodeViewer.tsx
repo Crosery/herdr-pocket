@@ -1,0 +1,989 @@
+import {
+  Fragment,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+} from "react";
+import {
+  ArrowUp,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Hash,
+  Search,
+  WrapText,
+  X,
+} from "lucide-react";
+import { copyToClipboard, detectPlatform } from "../lib/bridge";
+import {
+  computeGutterWidthPx,
+  computeMinimapMarkers,
+  computeScrollTopForLine,
+  computeVirtualCodeWindow,
+  DEFAULT_CODE_LINE_HEIGHT_PX,
+  DEFAULT_VIRTUAL_OVERSCAN_LINES,
+  extractLineRangeText,
+  formatLineRangeRef,
+  normalizeLineSelection,
+  parseGoToLineInput,
+  readFileScrollTop,
+  rememberFileScrollTop,
+  searchCodeLines,
+  shouldHighlightLineLength,
+  type CodeSearchMatch,
+  type LineRangeSelection,
+} from "../lib/codeViewerModel";
+import {
+  renderSyntaxTokens,
+  tokenizeCodeLines,
+  type CodeLanguage,
+  type SyntaxToken,
+} from "../lib/syntaxHighlight";
+import { useToast } from "./PocketUI";
+import "../styles/code-viewer.css";
+
+const TOP_PAD_PX = 10;
+const BOTTOM_PAD_PX = 24;
+const WRAP_CHUNK_SIZE = 100;
+
+const LANG_DISPLAY: Record<CodeLanguage, string> = {
+  js: "JavaScript",
+  ts: "TypeScript",
+  py: "Python",
+  rust: "Rust",
+  go: "Go",
+  c: "C/C++",
+  java: "Java/JVM",
+  swift: "Swift",
+  json: "JSON",
+  html: "HTML/XML",
+  css: "CSS",
+  sh: "Shell",
+  yaml: "YAML",
+  toml: "TOML",
+  sql: "SQL",
+  md: "Markdown",
+  plain: "Plain Text",
+};
+
+export interface VirtualizedCodeViewerProps {
+  /** Stable identifier used for scroll-position restoration across tab switches. */
+  fileKey: string;
+  /** File path displayed in `path:line` reference copies. */
+  filePath: string;
+  /** Pre-split lines of the document. */
+  lines: readonly string[];
+  /** Detected syntax highlighting language. */
+  codeLang: CodeLanguage;
+  /** Optional pre-tokenized lines when `shouldUseRichCodeLines` enabled full-file lexing. */
+  tokenizedLines?: readonly (readonly SyntaxToken[])[];
+  /** Optional external 1-based start line highlight (e.g. jump from chat/diagnostics). */
+  highlightStartLine?: number;
+  /** Optional external 1-based inclusive end line highlight. */
+  highlightEndLine?: number;
+}
+
+/**
+ * Renders syntax tokens overlaid with search match `<mark>` spans without losing
+ * syntax highlighting colors on matched segments.
+ */
+export function renderTokensWithMatches(
+  lineText: string,
+  tokens: readonly SyntaxToken[] | undefined,
+  lineMatches: readonly CodeSearchMatch[] | undefined,
+  activeMatch: CodeSearchMatch | undefined,
+): ReactNode {
+  if (!lineMatches || lineMatches.length === 0) {
+    return tokens ? renderSyntaxTokens(tokens) : lineText || " ";
+  }
+
+  const effectiveTokens: readonly SyntaxToken[] =
+    tokens && tokens.length > 0 ? tokens : [{ kind: "plain", text: lineText }];
+
+  const out: ReactNode[] = [];
+  let charOffset = 0;
+  let mIdx = 0;
+  let keyCounter = 0;
+
+  for (let t = 0; t < effectiveTokens.length; t += 1) {
+    const tok = effectiveTokens[t]!;
+    const tokStart = charOffset;
+    const tokEnd = charOffset + tok.text.length;
+    charOffset = tokEnd;
+    if (!tok.text) continue;
+
+    while (mIdx < lineMatches.length && lineMatches[mIdx]!.endCol <= tokStart) {
+      mIdx += 1;
+    }
+
+    let cursor = tokStart;
+    let localM = mIdx;
+    while (localM < lineMatches.length) {
+      const m = lineMatches[localM]!;
+      if (m.startCol >= tokEnd) break;
+
+      if (m.startCol > cursor) {
+        const plainSlice = tok.text.slice(cursor - tokStart, m.startCol - tokStart);
+        keyCounter += 1;
+        out.push(
+          tok.kind === "plain" ? (
+            <Fragment key={keyCounter}>{plainSlice}</Fragment>
+          ) : (
+            <span key={keyCounter} className={`tok-${tok.kind}`}>
+              {plainSlice}
+            </span>
+          ),
+        );
+      }
+
+      const ovStart = Math.max(cursor, m.startCol);
+      const ovEnd = Math.min(tokEnd, m.endCol);
+      if (ovEnd > ovStart) {
+        const hitSlice = tok.text.slice(ovStart - tokStart, ovEnd - tokStart);
+        const isActive =
+          activeMatch !== undefined &&
+          activeMatch.lineIdx === m.lineIdx &&
+          activeMatch.startCol === m.startCol &&
+          activeMatch.endCol === m.endCol;
+        keyCounter += 1;
+        out.push(
+          <mark
+            key={keyCounter}
+            className={`cv-match${isActive ? " is-active" : ""}${tok.kind !== "plain" ? ` tok-${tok.kind}` : ""}`}
+          >
+            {hitSlice}
+          </mark>,
+        );
+        cursor = ovEnd;
+      }
+
+      if (m.endCol <= tokEnd) {
+        localM += 1;
+      } else {
+        break;
+      }
+    }
+
+    if (cursor < tokEnd) {
+      const tailSlice = tok.text.slice(cursor - tokStart);
+      keyCounter += 1;
+      out.push(
+        tok.kind === "plain" ? (
+          <Fragment key={keyCounter}>{tailSlice}</Fragment>
+        ) : (
+          <span key={keyCounter} className={`tok-${tok.kind}`}>
+            {tailSlice}
+          </span>
+        ),
+      );
+    }
+  }
+
+  return out.length > 0 ? out : " ";
+}
+
+/**
+ * Zero-flicker virtualized text & code viewer.
+ *
+ * Eliminates macOS WKWebView trackpad scroll white-flashing by:
+ * 1. Mounting ONLY the visible window (`~35` rows + `30` overscan above/below) instead
+ *    of 1,500-5,000 rows simultaneously.
+ * 2. Replacing per-line `position: sticky` (which spawned 1,500+ CoreAnimation layers)
+ *    with a SINGLE sticky `.cv-gutter-col` layer in unwrapped mode (and zero sticky layers
+ *    in soft-wrap mode).
+ * 3. Coalescing scroll updates on `requestAnimationFrame` with `contain: strict` and
+ *    subpixel-measured row height matching the active `--ts` font scale.
+ */
+export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
+  fileKey,
+  filePath,
+  lines,
+  codeLang,
+  tokenizedLines,
+  highlightStartLine,
+  highlightEndLine,
+}: VirtualizedCodeViewerProps) {
+  const toast = useToast();
+  const platform = useMemo(() => detectPlatform(), []);
+  const totalLines = lines.length;
+
+  const shellRef = useRef<HTMLDivElement>(null);
+  const scrollerRef = useRef<HTMLDivElement>(null);
+  const probeRef = useRef<HTMLDivElement>(null);
+  const findInputRef = useRef<HTMLInputElement>(null);
+  const gotoInputRef = useRef<HTMLInputElement>(null);
+  const rafScrollRef = useRef<number | null>(null);
+  const restoredForKeyRef = useRef<string>("");
+
+  const [lineHeight, setLineHeight] = useState<number>(DEFAULT_CODE_LINE_HEIGHT_PX);
+  const [viewportHeight, setViewportHeight] = useState<number>(560);
+  const [scrollTop, setScrollTop] = useState<number>(() => readFileScrollTop(fileKey) ?? 0);
+  const [softWrap, setSoftWrap] = useState<boolean>(false);
+
+  // Reading enhancements: Find, Go-to-Line, Line-Range Selection
+  const [findOpen, setFindOpen] = useState<boolean>(false);
+  const [findQuery, setFindQuery] = useState<string>("");
+  const [findCase, setFindCase] = useState<boolean>(false);
+  const [findRegex, setFindRegex] = useState<boolean>(false);
+  const [activeMatchIdx, setActiveMatchIdx] = useState<number>(0);
+
+  const [gotoOpen, setGotoOpen] = useState<boolean>(false);
+  const [gotoText, setGotoText] = useState<string>("");
+  const [jumpPulseLine, setJumpPulseLine] = useState<number | null>(null);
+
+  const [selection, setSelection] = useState<LineRangeSelection | null>(null);
+  const selectionAnchorRef = useRef<number | null>(null);
+
+  // Reset per-file transient state when switching files
+  useEffect(() => {
+    setSelection(null);
+    selectionAnchorRef.current = null;
+    setJumpPulseLine(null);
+    setActiveMatchIdx(0);
+    restoredForKeyRef.current = "";
+  }, [fileKey]);
+
+  // Measure actual monospace row height (adapts cleanly to `--ts` font scaling)
+  useEffect(() => {
+    const probe = probeRef.current;
+    if (!probe) return;
+    const measure = () => {
+      const h = probe.getBoundingClientRect().height;
+      if (Number.isFinite(h) && h >= 12 && h <= 64) {
+        const rounded = Math.round(h * 100) / 100;
+        setLineHeight((prev) => (Math.abs(prev - rounded) > 0.25 ? rounded : prev));
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(probe);
+    return () => ro.disconnect();
+  }, []);
+
+  // Measure scroller viewport height
+  useEffect(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    const update = () => {
+      if (el.clientHeight > 0) {
+        setViewportHeight((prev) => (Math.abs(prev - el.clientHeight) > 1 ? el.clientHeight : prev));
+      }
+    };
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Cancel any pending scroll rAF on unmount
+  useEffect(() => {
+    return () => {
+      if (rafScrollRef.current !== null) {
+        cancelAnimationFrame(rafScrollRef.current);
+        rafScrollRef.current = null;
+      }
+    };
+  }, []);
+
+  const externalHighlight = useMemo<LineRangeSelection | null>(() => {
+    if (highlightStartLine === undefined || totalLines === 0) return null;
+    return normalizeLineSelection(highlightStartLine, highlightEndLine ?? highlightStartLine, totalLines);
+  }, [highlightEndLine, highlightStartLine, totalLines]);
+
+  const scrollToLine = useCallback(
+    (line1Based: number, pulse = false) => {
+      const el = scrollerRef.current;
+      if (!el || totalLines === 0) return;
+      const clamped = Math.max(1, Math.min(totalLines, Math.floor(line1Based)));
+      if (softWrap) {
+        const rowEl = el.querySelector<HTMLElement>(`[data-cv-line="${clamped}"]`);
+        if (rowEl) {
+          rowEl.scrollIntoView({ block: "center" });
+        } else {
+          const approx = computeScrollTopForLine(clamped, lineHeight, el.clientHeight || viewportHeight, totalLines);
+          el.scrollTop = approx;
+          setScrollTop(approx);
+        }
+      } else {
+        const targetTop = computeScrollTopForLine(
+          clamped,
+          lineHeight,
+          el.clientHeight || viewportHeight,
+          totalLines,
+        );
+        el.scrollTop = targetTop;
+        setScrollTop(targetTop);
+        rememberFileScrollTop(fileKey, targetTop);
+      }
+      if (pulse) {
+        setJumpPulseLine(clamped);
+        setTimeout(() => {
+          setJumpPulseLine((cur) => (cur === clamped ? null : cur));
+        }, 1200);
+      }
+    },
+    [fileKey, lineHeight, softWrap, totalLines, viewportHeight],
+  );
+
+  // Restore saved scroll position OR jump to external `highlightStartLine` on file load
+  useLayoutEffect(() => {
+    const el = scrollerRef.current;
+    if (!el || totalLines === 0) return;
+    if (highlightStartLine !== undefined) {
+      const targetTop = computeScrollTopForLine(
+        highlightStartLine,
+        lineHeight,
+        el.clientHeight || viewportHeight,
+        totalLines,
+      );
+      el.scrollTop = targetTop;
+      setScrollTop(targetTop);
+      restoredForKeyRef.current = fileKey;
+      return;
+    }
+    if (restoredForKeyRef.current !== fileKey) {
+      const saved = readFileScrollTop(fileKey);
+      const nextTop = saved ?? 0;
+      el.scrollTop = nextTop;
+      setScrollTop(nextTop);
+      restoredForKeyRef.current = fileKey;
+    }
+  }, [fileKey, highlightStartLine, lineHeight, totalLines, viewportHeight]);
+
+  // Search computation
+  const searchResult = useMemo(
+    () =>
+      findOpen && findQuery
+        ? searchCodeLines(lines, findQuery, { caseSensitive: findCase, regex: findRegex })
+        : { matches: [], byLine: new Map<number, CodeSearchMatch[]>(), truncated: false, invalidRegex: null },
+    [findCase, findOpen, findQuery, findRegex, lines],
+  );
+
+  // Keep activeMatchIdx within bounds and scroll to first match on query change
+  useEffect(() => {
+    if (!findOpen || !findQuery || searchResult.matches.length === 0) {
+      setActiveMatchIdx(0);
+      return;
+    }
+    setActiveMatchIdx(0);
+    const first = searchResult.matches[0];
+    if (first) scrollToLine(first.lineIdx + 1, false);
+  }, [findCase, findOpen, findQuery, findRegex, searchResult.matches, scrollToLine]);
+
+  const activeMatch =
+    searchResult.matches.length > 0
+      ? searchResult.matches[activeMatchIdx % searchResult.matches.length]
+      : undefined;
+
+  const stepMatch = useCallback(
+    (delta: 1 | -1) => {
+      const count = searchResult.matches.length;
+      if (count === 0) return;
+      const nextIdx = (activeMatchIdx + delta + count) % count;
+      setActiveMatchIdx(nextIdx);
+      const hit = searchResult.matches[nextIdx];
+      if (hit) scrollToLine(hit.lineIdx + 1, false);
+    },
+    [activeMatchIdx, scrollToLine, searchResult.matches],
+  );
+
+  const openFindBar = useCallback(() => {
+    setGotoOpen(false);
+    setFindOpen(true);
+    requestAnimationFrame(() => {
+      findInputRef.current?.focus();
+      findInputRef.current?.select();
+    });
+  }, []);
+
+  const openGotoBar = useCallback(() => {
+    setFindOpen(false);
+    setGotoOpen(true);
+    setGotoText("");
+    requestAnimationFrame(() => {
+      gotoInputRef.current?.focus();
+    });
+  }, []);
+
+  // Scoped Mod+F / Mod+G keyboard listener when this file viewer is visible & active
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => {
+      const mod = platform === "macos" ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey;
+      if (!mod || ev.shiftKey || ev.altKey) return;
+      const key = ev.key.toLowerCase();
+      if (key !== "f" && key !== "g") return;
+      const shell = shellRef.current;
+      if (!shell || shell.offsetParent === null) return;
+      const active = document.activeElement as HTMLElement | null;
+      const inOwnShell = active !== null && shell.contains(active);
+      const inOtherInput =
+        !inOwnShell &&
+        active !== null &&
+        (active.tagName === "INPUT" ||
+          active.tagName === "TEXTAREA" ||
+          active.isContentEditable);
+      if (inOtherInput) return;
+      // Only claim shortcut if focused inside this file pane or on neutral body
+      const paneEl = shell.closest(".v3-pane");
+      if (!inOwnShell && active !== document.body && !(paneEl && active && paneEl.contains(active))) {
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (key === "f") openFindBar();
+      else openGotoBar();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [openFindBar, openGotoBar, platform]);
+
+  const handleShellKeyDown = useCallback(
+    (ev: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (ev.key === "Escape") {
+        if (findOpen) {
+          ev.stopPropagation();
+          setFindOpen(false);
+          shellRef.current?.focus();
+        } else if (gotoOpen) {
+          ev.stopPropagation();
+          setGotoOpen(false);
+          shellRef.current?.focus();
+        } else if (selection) {
+          ev.stopPropagation();
+          setSelection(null);
+          selectionAnchorRef.current = null;
+        }
+      }
+    },
+    [findOpen, gotoOpen, selection],
+  );
+
+  // Coalesced rAF scroll handler -> zero wasted React renders per subpixel
+  const handleScroll = useCallback(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    if (rafScrollRef.current !== null) return;
+    rafScrollRef.current = requestAnimationFrame(() => {
+      rafScrollRef.current = null;
+      const cur = scrollerRef.current;
+      if (!cur) return;
+      const nextTop = Math.max(0, cur.scrollTop);
+      rememberFileScrollTop(fileKey, nextTop);
+      setScrollTop((prev) => (Math.abs(prev - nextTop) >= 1 ? nextTop : prev));
+    });
+  }, [fileKey]);
+
+  const handleLineNumberClick = useCallback(
+    (line1Based: number, ev: ReactMouseEvent<HTMLButtonElement>) => {
+      if (ev.shiftKey && selectionAnchorRef.current !== null) {
+        setSelection(normalizeLineSelection(selectionAnchorRef.current, line1Based, totalLines));
+      } else if (
+        selection &&
+        selection.startLine === line1Based &&
+        selection.endLine === line1Based
+      ) {
+        setSelection(null);
+        selectionAnchorRef.current = null;
+      } else {
+        selectionAnchorRef.current = line1Based;
+        setSelection({ startLine: line1Based, endLine: line1Based });
+      }
+    },
+    [selection, totalLines],
+  );
+
+  const handleCopySelectionText = useCallback(async () => {
+    if (!selection) return;
+    const snippet = extractLineRangeText(lines, selection.startLine, selection.endLine);
+    const ok = await copyToClipboard(snippet);
+    toast(
+      ok
+        ? `已复制第 ${selection.startLine}${selection.endLine > selection.startLine ? `–${selection.endLine}` : ""} 行代码`
+        : "复制失败",
+      !ok,
+    );
+  }, [lines, selection, toast]);
+
+  const handleCopySelectionRef = useCallback(async () => {
+    if (!selection) return;
+    const ref = formatLineRangeRef(filePath, selection.startLine, selection.endLine);
+    const ok = await copyToClipboard(ref);
+    toast(ok ? `已复制引用：${ref}` : "复制失败", !ok);
+  }, [filePath, selection, toast]);
+
+  const submitGoto = useCallback(() => {
+    const parsed = parseGoToLineInput(gotoText, totalLines);
+    if (!parsed) {
+      toast(`请输入 1–${totalLines} 之间的行号（如 120 或 120-140）`, true);
+      return;
+    }
+    setSelection(parsed);
+    selectionAnchorRef.current = parsed.startLine;
+    setGotoOpen(false);
+    scrollToLine(parsed.startLine, true);
+  }, [gotoText, scrollToLine, toast, totalLines]);
+
+  const gutterWidthPx = useMemo(() => computeGutterWidthPx(totalLines), [totalLines]);
+
+  const vWin = useMemo(
+    () =>
+      computeVirtualCodeWindow({
+        totalLines,
+        scrollTop: Math.max(0, scrollTop - TOP_PAD_PX),
+        viewportHeight,
+        lineHeight,
+        overscan: DEFAULT_VIRTUAL_OVERSCAN_LINES,
+      }),
+    [lineHeight, scrollTop, totalLines, viewportHeight],
+  );
+
+  // Lazy visible-window syntax highlighting for huge files (>300 KB / >5,000 lines)
+  // that bypassed full-file tokenization via `shouldUseRichCodeLines === false`.
+  const hasFullTokens = Boolean(tokenizedLines && tokenizedLines.length === totalLines && totalLines > 0);
+  const windowTokensByLine = useMemo(() => {
+    if (hasFullTokens || codeLang === "plain" || softWrap || vWin.endIdx <= vWin.startIdx) {
+      return null;
+    }
+    const map = new Map<number, SyntaxToken[]>();
+    const sliceLines: string[] = [];
+    const sliceIndices: number[] = [];
+    for (let i = vWin.startIdx; i < vWin.endIdx; i += 1) {
+      const txt = lines[i] ?? "";
+      if (shouldHighlightLineLength(txt)) {
+        sliceLines.push(txt);
+        sliceIndices.push(i);
+      }
+    }
+    if (sliceLines.length > 0) {
+      const lexed = tokenizeCodeLines(sliceLines, codeLang);
+      for (let j = 0; j < sliceIndices.length; j += 1) {
+        map.set(sliceIndices[j]!, lexed[j]!);
+      }
+    }
+    return map;
+  }, [codeLang, hasFullTokens, lines, softWrap, vWin.endIdx, vWin.startIdx]);
+
+  const minimapMarkers = useMemo(
+    () =>
+      computeMinimapMarkers({
+        totalLines,
+        matches: searchResult.matches,
+        activeMatchIndex: activeMatchIdx,
+        highlightRange: externalHighlight,
+        selectionRange: selection,
+      }),
+    [activeMatchIdx, externalHighlight, searchResult.matches, selection, totalLines],
+  );
+
+  const handleMinimapClick = useCallback(
+    (ev: ReactMouseEvent<HTMLDivElement>) => {
+      if (totalLines === 0) return;
+      const rect = ev.currentTarget.getBoundingClientRect();
+      if (rect.height <= 0) return;
+      const ratio = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+      const targetLine = Math.max(1, Math.min(totalLines, Math.round(ratio * (totalLines - 1)) + 1));
+      scrollToLine(targetLine, false);
+    },
+    [scrollToLine, totalLines],
+  );
+
+  const renderLineState = useCallback(
+    (ln: number) => {
+      const isHl =
+        externalHighlight !== null &&
+        ln >= externalHighlight.startLine &&
+        ln <= externalHighlight.endLine;
+      const isSel =
+        selection !== null && ln >= selection.startLine && ln <= selection.endLine;
+      const isPulse = jumpPulseLine === ln;
+      return { isHl, isSel, isPulse };
+    },
+    [externalHighlight, jumpPulseLine, selection],
+  );
+
+  const sliceIndices = useMemo(() => {
+    const arr: number[] = [];
+    for (let i = vWin.startIdx; i < vWin.endIdx; i += 1) arr.push(i);
+    return arr;
+  }, [vWin.endIdx, vWin.startIdx]);
+
+  // Chunked soft-wrap blocks for smooth scrolling even on multi-thousand-line wrapped files
+  const wrapChunks = useMemo(() => {
+    if (!softWrap) return [];
+    const chunks: { start: number; end: number }[] = [];
+    for (let s = 0; s < totalLines; s += WRAP_CHUNK_SIZE) {
+      chunks.push({ start: s, end: Math.min(totalLines, s + WRAP_CHUNK_SIZE) });
+    }
+    return chunks;
+  }, [softWrap, totalLines]);
+
+  const modLabel = platform === "macos" ? "⌘" : "Ctrl+";
+  const canvasHeight = vWin.totalHeight + TOP_PAD_PX + BOTTOM_PAD_PX;
+  const showBackToTop = scrollTop > viewportHeight * 0.75;
+
+  return (
+    <div
+      ref={shellRef}
+      className="cv-shell"
+      data-lang={codeLang}
+      data-virtualized={softWrap ? "wrap" : "fixed"}
+      data-total-lines={totalLines}
+      tabIndex={-1}
+      onKeyDown={handleShellKeyDown}
+    >
+      {/* Hidden 1-line height probe for exact --ts row alignment */}
+      <div ref={probeRef} className="cv-line-probe" aria-hidden="true">
+        Mg0
+      </div>
+
+      {/* In-file Find overlay bar (Mod+F) */}
+      {findOpen ? (
+        <div className="cv-overlay-bar" role="search" aria-label="文件内查找">
+          <div className={`cv-overlay-input-wrap${searchResult.invalidRegex ? " is-error" : ""}`}>
+            <Search size={13} aria-hidden="true" />
+            <input
+              ref={findInputRef}
+              type="text"
+              className="cv-overlay-input"
+              value={findQuery}
+              placeholder="文件内查找…"
+              aria-label="查找文本"
+              onChange={(ev) => setFindQuery(ev.target.value)}
+              onKeyDown={(ev) => {
+                if (ev.key === "Enter") {
+                  ev.preventDefault();
+                  stepMatch(ev.shiftKey ? -1 : 1);
+                } else if (ev.key === "Escape") {
+                  ev.preventDefault();
+                  setFindOpen(false);
+                  shellRef.current?.focus();
+                }
+              }}
+            />
+          </div>
+          <span
+            className={`cv-overlay-count${findQuery && searchResult.matches.length === 0 ? " is-empty" : ""}`}
+            title={searchResult.invalidRegex ?? undefined}
+          >
+            {searchResult.invalidRegex
+              ? "正则无效"
+              : !findQuery
+                ? ""
+                : searchResult.matches.length === 0
+                  ? "0 / 0"
+                  : `${activeMatchIdx + 1} / ${searchResult.matches.length}${searchResult.truncated ? "+" : ""}`}
+          </span>
+          <button
+            type="button"
+            className={`cv-chip-btn${findCase ? " is-active" : ""}`}
+            title="区分大小写"
+            aria-label="区分大小写"
+            aria-pressed={findCase}
+            onClick={() => setFindCase((v) => !v)}
+          >
+            Aa
+          </button>
+          <button
+            type="button"
+            className={`cv-chip-btn${findRegex ? " is-active" : ""}`}
+            title="使用正则表达式"
+            aria-label="使用正则表达式"
+            aria-pressed={findRegex}
+            onClick={() => setFindRegex((v) => !v)}
+          >
+            .*
+          </button>
+          <button
+            type="button"
+            className="cv-chip-btn"
+            title="上一个匹配 (⇧Enter)"
+            aria-label="上一个匹配"
+            disabled={searchResult.matches.length === 0}
+            onClick={() => stepMatch(-1)}
+          >
+            <ChevronUp size={14} />
+          </button>
+          <button
+            type="button"
+            className="cv-chip-btn"
+            title="下一个匹配 (Enter)"
+            aria-label="下一个匹配"
+            disabled={searchResult.matches.length === 0}
+            onClick={() => stepMatch(1)}
+          >
+            <ChevronDown size={14} />
+          </button>
+          <button
+            type="button"
+            className="cv-chip-btn"
+            title="关闭查找 (Esc)"
+            aria-label="关闭查找"
+            onClick={() => {
+              setFindOpen(false);
+              shellRef.current?.focus();
+            }}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      ) : null}
+
+      {/* Go-to-Line overlay bar (Mod+G) */}
+      {gotoOpen ? (
+        <div className="cv-overlay-bar" role="dialog" aria-label="跳转到指定行">
+          <div className="cv-overlay-input-wrap">
+            <Hash size={13} aria-hidden="true" />
+            <input
+              ref={gotoInputRef}
+              type="text"
+              className="cv-overlay-input"
+              value={gotoText}
+              placeholder={`跳至行号 1–${totalLines}（如 120 或 120-140）`}
+              aria-label="目标行号"
+              onChange={(ev) => setGotoText(ev.target.value)}
+              onKeyDown={(ev) => {
+                if (ev.key === "Enter") {
+                  ev.preventDefault();
+                  submitGoto();
+                } else if (ev.key === "Escape") {
+                  ev.preventDefault();
+                  setGotoOpen(false);
+                  shellRef.current?.focus();
+                }
+              }}
+            />
+          </div>
+          <button type="button" className="cv-chip-btn is-active" onClick={submitGoto}>
+            跳转
+          </button>
+          <button
+            type="button"
+            className="cv-chip-btn"
+            aria-label="关闭跳行"
+            onClick={() => {
+              setGotoOpen(false);
+              shellRef.current?.focus();
+            }}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      ) : null}
+
+      {/* Main scroll viewport + optional right-edge minimap */}
+      <div className="cv-stage">
+        <div
+          ref={scrollerRef}
+          className={`cv-scroller${softWrap ? " is-wrap" : ""}`}
+          onScroll={handleScroll}
+        >
+          {softWrap ? (
+            <div className="cv-wrap-list">
+              {wrapChunks.map((chunk) => (
+                <div
+                  key={chunk.start}
+                  className="cv-wrap-chunk"
+                  style={{
+                    contentVisibility: "auto",
+                    containIntrinsicSize: `auto ${(chunk.end - chunk.start) * lineHeight}px`,
+                  }}
+                >
+                  {Array.from({ length: chunk.end - chunk.start }, (_, offset) => {
+                    const idx = chunk.start + offset;
+                    const ln = idx + 1;
+                    const lineText = lines[idx] ?? "";
+                    const { isHl, isSel, isPulse } = renderLineState(ln);
+                    const toks = hasFullTokens
+                      ? tokenizedLines![idx]
+                      : codeLang !== "plain" && shouldHighlightLineLength(lineText)
+                        ? tokenizeCodeLines([lineText], codeLang)[0]
+                        : undefined;
+                    const lineMatches = searchResult.byLine.get(idx);
+                    return (
+                      <div
+                        key={ln}
+                        data-cv-line={ln}
+                        className={`cv-wrap-row${isHl ? " is-hl" : ""}${isSel ? " is-sel" : ""}${isPulse ? " is-jump-pulse" : ""}`}
+                      >
+                        <button
+                          type="button"
+                          className="cv-wrap-num"
+                          style={{ width: gutterWidthPx }}
+                          title="点击选中该行，Shift+点击选中行范围"
+                          onClick={(ev) => handleLineNumberClick(ln, ev)}
+                        >
+                          {ln}
+                        </button>
+                        <div className="cv-wrap-src">
+                          {renderTokensWithMatches(lineText, toks, lineMatches, activeMatch)}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="cv-canvas" style={{ height: canvasHeight }}>
+              <div
+                className="cv-window"
+                style={{ transform: `translate3d(0, ${vWin.offsetTop + TOP_PAD_PX}px, 0)` }}
+              >
+                {/* Single sticky gutter column (1 CoreAnimation layer total) */}
+                <div
+                  className="cv-gutter-col"
+                  style={{ width: gutterWidthPx }}
+                  aria-hidden="false"
+                >
+                  {sliceIndices.map((idx) => {
+                    const ln = idx + 1;
+                    const { isHl, isSel } = renderLineState(ln);
+                    const hasHit = searchResult.byLine.has(idx);
+                    return (
+                      <button
+                        key={ln}
+                        type="button"
+                        className={`cv-gnum${isHl ? " is-hl" : ""}${isSel ? " is-sel" : ""}${hasHit ? " is-match-line" : ""}`}
+                        style={{ height: lineHeight }}
+                        title="点击选中该行，Shift+点击选中行范围"
+                        onClick={(ev) => handleLineNumberClick(ln, ev)}
+                      >
+                        {ln}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Virtualized syntax-highlighted code lines */}
+                <div className="cv-code-col">
+                  {sliceIndices.map((idx) => {
+                    const ln = idx + 1;
+                    const lineText = lines[idx] ?? "";
+                    const { isHl, isSel, isPulse } = renderLineState(ln);
+                    const toks = hasFullTokens
+                      ? tokenizedLines![idx]
+                      : windowTokensByLine?.get(idx);
+                    const lineMatches = searchResult.byLine.get(idx);
+                    return (
+                      <div
+                        key={ln}
+                        data-cv-line={ln}
+                        className={`cv-row${isHl ? " is-hl" : ""}${isSel ? " is-sel" : ""}${isPulse ? " is-jump-pulse" : ""}`}
+                        style={{ height: lineHeight, lineHeight: `${lineHeight}px` }}
+                      >
+                        {renderTokensWithMatches(lineText, toks, lineMatches, activeMatch)}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Right-edge match / highlight minimap strip */}
+        {minimapMarkers.length > 0 ? (
+          <div
+            className="cv-minimap"
+            title="点击快速跳转至高亮或匹配位置"
+            onClick={handleMinimapClick}
+          >
+            {minimapMarkers.map((m, i) => (
+              <span
+                key={`${m.kind}-${m.line}-${i}`}
+                className={`cv-minimap-mark is-${m.kind}`}
+                style={{ top: `${m.topPct}%`, height: `${m.heightPct}%` }}
+              />
+            ))}
+          </div>
+        ) : null}
+      </div>
+
+      {/* Calm reading status & quick-control footer */}
+      <div className="cv-footer">
+        <div className="cv-footer-group">
+          <span className="cv-lang-badge">{LANG_DISPLAY[codeLang]}</span>
+          <button
+            type="button"
+            className="cv-footer-btn mono"
+            title={`点击跳转到指定行 (${modLabel}G)`}
+            onClick={openGotoBar}
+          >
+            {totalLines > 0
+              ? softWrap
+                ? `共 ${totalLines.toLocaleString()} 行`
+                : `行 ${vWin.visibleStartLine}–${vWin.visibleEndLine} / 共 ${totalLines.toLocaleString()} 行`
+              : "空文件"}
+          </button>
+          {selection ? (
+            <>
+              <span className="cv-footer-sel">
+                已选 L{selection.startLine}
+                {selection.endLine > selection.startLine ? `–L${selection.endLine}` : ""}
+              </span>
+              <button
+                type="button"
+                className="cv-footer-btn"
+                title="复制所选行代码"
+                onClick={() => void handleCopySelectionText()}
+              >
+                <Copy size={11} />
+                <span>复制代码</span>
+              </button>
+              <button
+                type="button"
+                className="cv-footer-btn"
+                title="复制 文件路径:行号 引用"
+                onClick={() => void handleCopySelectionRef()}
+              >
+                <Hash size={11} />
+                <span>复制引用</span>
+              </button>
+            </>
+          ) : null}
+        </div>
+        <div className="cv-footer-group">
+          <button
+            type="button"
+            className={`cv-footer-btn${findOpen ? " is-active" : ""}`}
+            title={`文件内查找 (${modLabel}F)`}
+            onClick={() => (findOpen ? setFindOpen(false) : openFindBar())}
+          >
+            <Search size={12} />
+            <span>查找</span>
+          </button>
+          <button
+            type="button"
+            className={`cv-footer-btn${softWrap ? " is-active" : ""}`}
+            title="切换软换行显示"
+            aria-pressed={softWrap}
+            onClick={() => setSoftWrap((v) => !v)}
+          >
+            <WrapText size={12} />
+            <span>自动换行</span>
+          </button>
+          {showBackToTop ? (
+            <button
+              type="button"
+              className="cv-footer-btn"
+              title="返回文件顶部"
+              onClick={() => scrollToLine(1, false)}
+            >
+              <ArrowUp size={12} />
+              <span>顶部</span>
+            </button>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+});

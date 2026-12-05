@@ -358,6 +358,26 @@ const DEMO_FILES: Array<{ dir: string; name: string; kind: "file" | "dir"; size?
     size: 300,
     body: 'export interface CallbackQuery {\n  code: string;\n  state?: string;\n}\n\n// TODO: reject an empty state once the 7-day grace period ends.\nexport function handleCallback(q: CallbackQuery): boolean {\n  if (!q.code) return false;\n  return true;\n}\n',
   },
+  {
+    dir: "src",
+    name: "stream-engine.ts",
+    kind: "file",
+    size: 56_000,
+    body: Array.from(
+      { length: 160 },
+      (_, idx) =>
+        `// Segment #${idx + 1}: stream reconnect & backpressure frame coordinator\n` +
+        `export interface StreamFrame${idx + 1} {\n` +
+        `  readonly seq: number;\n` +
+        `  readonly channel: "terminal" | "portal" | "events";\n` +
+        `  readonly payloadBytes: number;\n` +
+        `}\n\n` +
+        `export function handleStreamReconnect${idx + 1}(frame: StreamFrame${idx + 1}, retryMs = ${120 + idx}): string {\n` +
+        `  if (frame.seq < 0) return "drop-invalid-seq";\n` +
+        `  return \`reconnect:\${frame.channel}:seq=\${frame.seq}:retry=\${retryMs}ms:bytes=\${frame.payloadBytes}\`;\n` +
+        `}\n`,
+    ).join("\n"),
+  },
 ];
 
 let demoAssistantState: AssistantState = {

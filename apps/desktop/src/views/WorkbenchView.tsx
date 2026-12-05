@@ -65,7 +65,8 @@ import {
   type BrowserSearchEngine,
 } from "../lib/browserUx";
 import { RichMarkdown } from "../lib/markdown";
-import { detectCodeLanguage, renderSyntaxTokens, tokenizeCodeLines } from "../lib/syntaxHighlight";
+import { detectCodeLanguage, tokenizeCodeLines } from "../lib/syntaxHighlight";
+import { VirtualizedCodeViewer } from "../components/VirtualizedCodeViewer";
 import { copyToClipboard, detectPlatform, openExternalUrl } from "../lib/bridge";
 import {
   FILE_FULL_LOAD_CHUNK_BYTES,
@@ -1662,7 +1663,6 @@ export function FileViewer({
   const previewLabel = isTextTable ? "表格" : prettyJson !== null ? "格式化" : "预览";
   const defaultPreview = !tab.line && (isMd || isSvg || isCsv || isHtml || isJsonLines || isRtfExt);
   const [preview, setPreview] = useState(() => defaultPreview);
-  const targetLineRef = useRef<HTMLDivElement | null>(null);
   const headStateCbRef = useRef(onHeadState);
   headStateCbRef.current = onHeadState;
 
@@ -2296,15 +2296,6 @@ export function FileViewer({
         : [],
     [codeLang, codeLines, computeSourceView, renderRichCodeLines],
   );
-  const lines = useMemo(
-    () => (computeSourceView && !renderRichCodeLines ? codeLines.map((_, i) => i + 1).join("\n") : ""),
-    [codeLines, computeSourceView, renderRichCodeLines],
-  );
-
-  useLayoutEffect(() => {
-    if (!tab.line || preview || !text) return;
-    targetLineRef.current?.scrollIntoView({ block: "center" });
-  }, [preview, tab.line, text]);
 
   const handleDownloadRemote = () => {
     const filename = tab.title || tab.path.split("/").pop() || "download";
@@ -2477,6 +2468,24 @@ export function FileViewer({
       (remoteP2pKey === null || p2pResolvedFor === remoteP2pKey) &&
       Boolean(activeHtmlUrl || resolvedHtmlSrcDoc)) ||
       Boolean(blobUrl && isPdf));
+  const isVirtualizedCodeBody = Boolean(
+    !editing &&
+      !error &&
+      !(effectiveMediaSrc && (isVideo || isVideoExt || isAudio || isAudioExt || isImage || isImageExt)) &&
+      Boolean(data || fetchedBytes) &&
+      !(blobUrl && isPdf) &&
+      !parsedSheet &&
+      !isRichDocPreview &&
+      !(isPresentation && parsedSlides) &&
+      !(binaryParseErr && !data?.text) &&
+      !(data?.base64 && data.mime?.startsWith("image/")) &&
+      !(data?.binary && !data.text) &&
+      !(preview && isMd) &&
+      !(preview && isSvg) &&
+      !(preview && isHtml) &&
+      !(preview && isTextTable && textTableData),
+  );
+  const codeViewerKey = `${agent?.key ?? "local"}:${tab.absPath || tab.path}:${preview && prettyJson !== null ? "pretty" : "raw"}`;
   const showTextTruncationNotice =
     !editing &&
     shouldShowTextTruncationNotice({
@@ -2603,7 +2612,7 @@ export function FileViewer({
           </button>
         </div>
       ) : null}
-      <div className={`viewer-body${editing ? " is-editing" : isFullFrameBody ? " is-frame" : ""}`}>
+      <div className={`viewer-body${editing ? " is-editing" : isFullFrameBody || isVirtualizedCodeBody ? " is-frame" : ""}`}>
         {error ? (
           <div className="inline-alert" style={{ margin: 16 }}>{error}</div>
         ) : editing ? (
@@ -2782,42 +2791,16 @@ export function FileViewer({
           )
         ) : preview && isTextTable && textTableData ? (
           <PocketDataGrid data={textTableData} actions={compactExternalAction} />
-        ) : hlStart !== undefined && useRichCodeLines ? (
-          <div className="code-lines" data-lang={codeLang}>
-            {codeLines.map((lineText, idx) => {
-              const ln = idx + 1;
-              const isHl = hlEnd !== undefined ? ln >= hlStart && ln <= hlEnd : ln === hlStart;
-              const toks = tokenizedCodeLines[idx];
-              return (
-                <div
-                  key={ln}
-                  ref={ln === hlStart ? targetLineRef : undefined}
-                  className={`code-line${isHl ? " hl" : ""}`}
-                >
-                  <span className="code-line-num num" aria-hidden>{ln}</span>
-                  <span className="code-line-src">{toks ? renderSyntaxTokens(toks) : (lineText || " ")}</span>
-                </div>
-              );
-            })}
-          </div>
-        ) : useRichCodeLines && codeLang !== "plain" ? (
-          <div className="code-lines" data-lang={codeLang}>
-            {codeLines.map((lineText, idx) => {
-              const ln = idx + 1;
-              const toks = tokenizedCodeLines[idx];
-              return (
-                <div key={ln} className="code-line">
-                  <span className="code-line-num num" aria-hidden>{ln}</span>
-                  <span className="code-line-src">{toks ? renderSyntaxTokens(toks) : (lineText || " ")}</span>
-                </div>
-              );
-            })}
-          </div>
         ) : (
-          <div className="code-view">
-            <pre className="code-gutter" aria-hidden>{lines}</pre>
-            <pre className="code-text">{shownText}</pre>
-          </div>
+          <VirtualizedCodeViewer
+            fileKey={codeViewerKey}
+            filePath={tab.path || tab.title}
+            lines={codeLines}
+            codeLang={codeLang}
+            tokenizedLines={renderRichCodeLines ? tokenizedCodeLines : undefined}
+            highlightStartLine={hlStart}
+            highlightEndLine={hlEnd}
+          />
         )}
         {showTextTruncationNotice ? (
           <div className="viewer-more">

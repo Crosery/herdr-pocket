@@ -100,6 +100,7 @@ const BINARY_EXTENSIONS = new Set([
 const SAFE_HOME_USERNAMES = new Set([
   "me",
   "demo",
+  "example",
   "user",
   "alice",
   "bob",

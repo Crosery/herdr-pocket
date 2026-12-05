@@ -1,0 +1,484 @@
+/* Zero-flicker Virtualized Code & Text Reader (`VirtualizedCodeViewer.tsx`)
+   Strictly uses Pocket semantic tokens (Light + Dark), zero per-line `position: sticky`,
+   single composited sticky gutter column in unwrapped mode, and calm reading ergonomics. */
+
+.cv-shell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--surface);
+  color: var(--ink);
+  overflow: hidden;
+  outline: none;
+}
+
+/* Hidden 1-line probe measuring exact rendered row height at active --ts scale */
+.cv-line-probe {
+  position: absolute;
+  top: -9999px;
+  left: -9999px;
+  visibility: hidden;
+  pointer-events: none;
+  font-family: var(--font-mono);
+  font-size: calc(12.5px * var(--ts, 1));
+  line-height: 1.6;
+  white-space: pre;
+}
+
+/* Compact in-flow Find & Go-to-Line bar (never occludes top code lines) -------- */
+
+.cv-overlay-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--divider);
+  background: var(--surface-2);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.cv-overlay-input-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  min-width: 160px;
+  max-width: 240px;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.cv-overlay-input-wrap:focus-within {
+  border-color: var(--line-pink);
+  box-shadow: 0 0 0 2px var(--ring-focus, var(--accent-soft));
+  color: var(--ink);
+}
+
+.cv-overlay-input-wrap.is-error {
+  border-color: var(--blush-text);
+}
+
+.cv-overlay-input {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.2;
+  outline: none;
+  width: 100%;
+  min-width: 0;
+}
+
+.cv-overlay-input::placeholder {
+  color: var(--faint);
+}
+
+.cv-overlay-count {
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--muted);
+  white-space: nowrap;
+  padding: 0 3px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cv-overlay-count.is-empty {
+  color: var(--blush-text);
+}
+
+.cv-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 24px;
+  min-width: 24px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+
+.cv-chip-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.cv-chip-btn.is-active {
+  background: var(--accent-soft);
+  border-color: var(--line-pink);
+  color: var(--accent-text);
+}
+
+.cv-chip-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+/* Main virtualized viewport & minimap host ------------------------------------- */
+
+.cv-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.cv-scroller {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--surface);
+  /* Single crisp paint/scroll isolation boundary for macOS WKWebView */
+  contain: strict;
+}
+
+.cv-scroller.is-wrap {
+  overflow-x: hidden;
+}
+
+.cv-canvas {
+  position: relative;
+  min-width: 100%;
+  width: max-content;
+  background: var(--surface);
+}
+
+.cv-scroller.is-wrap .cv-canvas {
+  width: 100%;
+}
+
+/* Unwrapped mode: single GPU-translated window slice with ONE sticky gutter column
+   (1 sticky CoreAnimation layer total instead of 1,500+ per-line sticky layers!). */
+.cv-window {
+  position: absolute;
+  top: 0;
+  left: 0;
+  min-width: 100%;
+  display: flex;
+  align-items: flex-start;
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: calc(12.5px * var(--ts, 1));
+  line-height: 1.6;
+  will-change: transform;
+  contain: layout style;
+}
+
+/* THE ONLY sticky element in the entire file reader (1 layer total) */
+.cv-gutter-col {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface-2);
+  border-right: 1px solid var(--divider);
+  user-select: none;
+  contain: layout style paint;
+}
+
+.cv-code-col {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  contain: layout style;
+}
+
+.cv-gnum {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0 10px 0 8px;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  width: 100%;
+  box-sizing: border-box;
+  transition: color 90ms ease, background 90ms ease;
+}
+
+.cv-gnum:hover {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+}
+
+.cv-gnum.is-hl,
+.cv-gnum.is-sel {
+  color: var(--accent-text);
+  font-weight: 700;
+  background: color-mix(in srgb, var(--accent-soft) 78%, var(--surface-2));
+}
+
+.cv-gnum.is-match-line:not(.is-hl):not(.is-sel) {
+  color: var(--warn-text);
+  font-weight: 600;
+}
+
+.cv-row {
+  display: block;
+  padding: 0 24px 0 14px;
+  white-space: pre;
+  tab-size: 2;
+  box-sizing: border-box;
+  min-width: 100%;
+  overflow: visible;
+}
+
+.cv-row.is-hl {
+  background: color-mix(in srgb, var(--accent-soft) 72%, transparent);
+}
+
+.cv-row.is-sel {
+  background: color-mix(in srgb, var(--accent-soft) 54%, transparent);
+}
+
+.cv-row.is-jump-pulse {
+  animation: cvJumpPulse 1.1s ease-out;
+}
+
+@keyframes cvJumpPulse {
+  0% {
+    background: color-mix(in srgb, var(--primary) 22%, var(--accent-soft));
+  }
+  100% {
+    background: color-mix(in srgb, var(--accent-soft) 72%, transparent);
+  }
+}
+
+/* Soft-wrap reading mode (zero sticky layers, natural wrapping) ---------------- */
+
+.cv-wrap-list {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  padding: 10px 0 20px;
+  font-family: var(--font-mono);
+  font-size: calc(12.5px * var(--ts, 1));
+  line-height: 1.65;
+  background: var(--surface);
+}
+
+.cv-wrap-row {
+  display: flex;
+  align-items: flex-start;
+  width: 100%;
+  min-width: 0;
+}
+
+.cv-wrap-row.is-hl {
+  background: color-mix(in srgb, var(--accent-soft) 72%, transparent);
+}
+
+.cv-wrap-row.is-sel {
+  background: color-mix(in srgb, var(--accent-soft) 54%, transparent);
+}
+
+.cv-wrap-num {
+  flex: none;
+  padding: 0 10px 0 8px;
+  text-align: right;
+  color: var(--faint);
+  background: var(--surface-2);
+  border-right: 1px solid var(--divider);
+  user-select: none;
+  cursor: pointer;
+  border-top: 0;
+  border-bottom: 0;
+  border-left: 0;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  align-self: stretch;
+  box-sizing: border-box;
+}
+
+.cv-wrap-num:hover {
+  color: var(--ink);
+}
+
+.cv-wrap-row.is-hl .cv-wrap-num,
+.cv-wrap-row.is-sel .cv-wrap-num {
+  color: var(--accent-text);
+  font-weight: 700;
+  background: color-mix(in srgb, var(--accent-soft) 78%, var(--surface-2));
+}
+
+.cv-wrap-src {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0 22px 0 14px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+}
+
+/* Inline search match highlights ----------------------------------------------- */
+
+.cv-match {
+  background: color-mix(in srgb, var(--warn-text) 24%, transparent);
+  color: inherit;
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn-text) 42%, transparent);
+}
+
+.cv-match.is-active {
+  background: color-mix(in srgb, var(--syn-tag) 34%, var(--warn-soft));
+  box-shadow: inset 0 0 0 1.5px var(--syn-tag);
+}
+
+/* Right-edge match & highlight minimap strip ----------------------------------- */
+
+.cv-minimap {
+  position: relative;
+  flex: none;
+  width: 10px;
+  background: var(--surface-2);
+  border-left: 1px solid var(--divider);
+  cursor: pointer;
+  user-select: none;
+}
+
+.cv-minimap-mark {
+  position: absolute;
+  left: 1px;
+  right: 1px;
+  min-height: 2px;
+  border-radius: 1px;
+  pointer-events: none;
+}
+
+.cv-minimap-mark.is-match {
+  background: color-mix(in srgb, var(--warn-text) 68%, transparent);
+}
+
+.cv-minimap-mark.is-active-match {
+  background: var(--syn-tag);
+  min-height: 3px;
+  z-index: 2;
+}
+
+.cv-minimap-mark.is-highlight,
+.cv-minimap-mark.is-selection {
+  background: var(--primary);
+  opacity: 0.72;
+}
+
+/* Calm bottom reading status & quick-control bar ------------------------------- */
+
+.cv-footer {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 28px;
+  padding: 0 10px;
+  border-top: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: calc(11px * var(--ts, 1));
+  min-width: 0;
+}
+
+.cv-footer-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cv-lang-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.cv-footer-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: calc(11px * var(--ts, 1));
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+
+.cv-footer-btn:hover {
+  background: var(--surface);
+  border-color: var(--divider);
+  color: var(--ink);
+}
+
+.cv-footer-btn.is-active {
+  background: var(--accent-soft);
+  border-color: var(--line-pink);
+  color: var(--accent-text);
+}
+
+.cv-footer-sel {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+  height: 20px;
+  border-radius: 5px;
+  background: var(--accent-soft);
+  border: 1px solid var(--line-pink);
+  color: var(--accent-text);
+  font-family: var(--font-mono);
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cv-row.is-jump-pulse {
+    animation: none;
+  }
+}

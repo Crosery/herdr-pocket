@@ -3774,8 +3774,6 @@ html[data-app-focused="false"] .update-toast-card,
   background: var(--surface-2);
   border-right: 1px solid var(--divider);
   user-select: none;
-  position: sticky;
-  left: 0;
 }
 
 .code-line.hl .code-line-num {
@@ -3858,12 +3856,14 @@ html[data-app-focused="false"] .update-toast-card,
 }
 
 .viewer-more {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 10px;
-  padding: 12px;
+  padding: 8px 12px;
   border-top: 1px solid var(--divider);
+  background: var(--surface);
 }
 
 .web-pane {
