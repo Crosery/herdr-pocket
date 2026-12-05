@@ -61,6 +61,8 @@ export interface AgentListeningPort {
   protocol: "http" | "tcp";
   title?: string;
   url?: string;
+  /** Optional attribution hint; omitted for direct process-tree/env/tty matches and `"cwd"` for detached project-CWD fallbacks. */
+  source?: "cwd";
 }
 
 export type TutorialStatus = 0 | 1 | 2;
