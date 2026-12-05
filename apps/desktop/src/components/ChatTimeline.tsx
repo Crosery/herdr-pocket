@@ -63,6 +63,7 @@ import {
 import {
   createLiveArrivalTracker,
   extractThinkingPreview,
+  normalizeReasoningText,
   splitStableMarkdownPrefix,
   syncCollapsibleDefaultOpen,
   toggleCollapsibleOpen,
@@ -880,19 +881,21 @@ const StreamingElapsed = memo(function StreamingElapsed({ active }: { active: bo
   return <span className="chat-stream-elapsed mono">{label}</span>;
 });
 
-/** Isolated uncapped-Hz leaf for expanded live thinking text (zero parent/sibling re-renders). */
+/** Isolated uncapped-Hz leaf for expanded live thinking text rendered as compact incremental Markdown. */
 const StreamingThinkingDetail = memo(function StreamingThinkingDetail({
   text,
   streaming,
   animateFromStart = false,
   instant = false,
   streamKey,
+  onOpenFile,
 }: {
   text: string;
   streaming: boolean;
   animateFromStart?: boolean;
   instant?: boolean;
   streamKey?: string;
+  onOpenFile?: (target: string) => void;
 }) {
   const { displayedText, isAnimating } = useSmoothStreamText(text, streaming, {
     instant,
@@ -901,9 +904,46 @@ const StreamingThinkingDetail = memo(function StreamingThinkingDetail({
     targetLagMs: animateFromStart ? 200 : undefined,
     streamKey,
   });
+  const normalizedText = useMemo(() => normalizeReasoningText(displayedText), [displayedText]);
+  const splitCacheRef = useRef<{ text: string; splitIndex: number; stable: string; tail: string }>({
+    text: "",
+    splitIndex: 0,
+    stable: "",
+    tail: "",
+  });
+  const showCaret = streaming || isAnimating;
+  const split = useMemo(() => {
+    if (!showCaret) return null;
+    const prev = splitCacheRef.current;
+    if (prev.text === normalizedText) return prev;
+    let next: { splitIndex: number; stable: string; tail: string };
+    if (
+      prev.splitIndex > 0 &&
+      normalizedText.length > prev.splitIndex &&
+      normalizedText.charCodeAt(prev.splitIndex) === 10 &&
+      normalizedText.startsWith(prev.stable)
+    ) {
+      const sub = splitStableMarkdownPrefix(normalizedText, prev.splitIndex + 1);
+      if (sub.splitIndex > prev.splitIndex) {
+        next = sub;
+      } else {
+        next = {
+          splitIndex: prev.splitIndex,
+          stable: prev.stable,
+          tail: normalizedText.slice(prev.splitIndex + 1),
+        };
+      }
+    } else {
+      next = splitStableMarkdownPrefix(normalizedText, 0);
+    }
+    const cached = { text: normalizedText, ...next };
+    splitCacheRef.current = cached;
+    return cached;
+  }, [normalizedText, showCaret]);
+
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedBottomRef = useRef(true);
-  const prevLenRef = useRef(displayedText.length);
+  const prevLenRef = useRef(normalizedText.length);
   const [fadeEdges, setFadeEdges] = useState<{ top: boolean; bottom: boolean }>({ top: false, bottom: false });
 
   const syncFadeEdges = useCallback((el: HTMLDivElement | null) => {
@@ -923,16 +963,15 @@ const StreamingThinkingDetail = memo(function StreamingThinkingDetail({
   const activeReveal = streaming || isAnimating;
   useEffect(() => {
     const prevLen = prevLenRef.current;
-    prevLenRef.current = displayedText.length;
+    prevLenRef.current = normalizedText.length;
     const el = scrollRef.current;
     if (!el) return;
-    if (activeReveal && pinnedBottomRef.current && displayedText.length > prevLen && el.scrollHeight > el.clientHeight) {
+    if (activeReveal && pinnedBottomRef.current && normalizedText.length > prevLen && el.scrollHeight > el.clientHeight) {
       el.scrollTop = el.scrollHeight;
     }
     syncFadeEdges(el);
-  }, [activeReveal, displayedText.length, syncFadeEdges]);
+  }, [activeReveal, normalizedText.length, syncFadeEdges]);
 
-  const showCaret = streaming || isAnimating;
   return (
     <div
       ref={scrollRef}
@@ -940,7 +979,16 @@ const StreamingThinkingDetail = memo(function StreamingThinkingDetail({
       data-streaming={showCaret ? "true" : undefined}
       onScroll={handleScroll}
     >
-      {displayedText}
+      {split ? (
+        <div className="chat-stream-md">
+          {split.stable ? <RichMarkdown text={split.stable} onOpenFile={onOpenFile} /> : null}
+          <div className="chat-stream-tail">
+            <RichMarkdown text={split.tail} onOpenFile={onOpenFile} />
+          </div>
+        </div>
+      ) : (
+        <RichMarkdown text={normalizedText} onOpenFile={onOpenFile} />
+      )}
       {showCaret ? <span className="chat-stream-caret" aria-hidden="true" /> : null}
     </div>
   );
@@ -977,7 +1025,7 @@ const StreamingThinkingPreview = memo(function StreamingThinkingPreview({
   );
 });
 
-/** Standalone thinking block matching t3code borderless WorkLog style with live SSE streaming & sticky toggle state. */
+/** Standalone thinking block matching clean borderless WorkLog style with live SSE streaming & sticky toggle state. */
 const ThinkingRowItem = memo(function ThinkingRowItem({
   row,
   isLive = false,
@@ -985,6 +1033,7 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
   isVisible = true,
   streamKey,
   agentKey,
+  onOpenFile,
 }: {
   row: Extract<ChatRow, { kind: "thinking" }>;
   isLive?: boolean;
@@ -992,6 +1041,7 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
   isVisible?: boolean;
   streamKey?: string;
   agentKey?: string;
+  onOpenFile?: (target: string) => void;
 }) {
   const streaming = Boolean(row.streaming || isLive);
   const [toggleState, setToggleState] = useState<CollapsibleToggleState>(() => {
@@ -1057,6 +1107,7 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
           animateFromStart={detailAnimateFromStart}
           instant={!isVisible}
           streamKey={streamKey ? `${streamKey}:detail` : undefined}
+          onOpenFile={onOpenFile}
         />
       ) : null}
     </div>
@@ -1073,6 +1124,7 @@ const InlineThinkingEntry = memo(function InlineThinkingEntry({
   isVisible = true,
   streamKey,
   labelSuffix,
+  onOpenFile,
 }: {
   entryId?: string;
   agentKey?: string;
@@ -1082,6 +1134,7 @@ const InlineThinkingEntry = memo(function InlineThinkingEntry({
   isVisible?: boolean;
   streamKey?: string;
   labelSuffix?: string;
+  onOpenFile?: (target: string) => void;
 }) {
   const [toggleState, setToggleState] = useState<CollapsibleToggleState>(() => {
     const saved = entryId ? readThinkingToggleChoice(agentKey, entryId) : undefined;
@@ -1142,6 +1195,7 @@ const InlineThinkingEntry = memo(function InlineThinkingEntry({
           animateFromStart={detailAnimateFromStart}
           instant={!isVisible}
           streamKey={streamKey ? `${streamKey}:detail` : undefined}
+          onOpenFile={onOpenFile}
         />
       ) : null}
     </div>
@@ -1593,6 +1647,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
                     animateFromStart={Boolean(isVisible && entry.id === lastEntryId && freshLiveIds?.has(entry.id))}
                     isVisible={isVisible}
                     streamKey={scopeKey ? `${scopeKey}:${entry.id}` : entry.id}
+                    onOpenFile={onOpenFile}
                   />
                 );
               }
@@ -1630,6 +1685,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
                   text={t}
                   streaming={groupStreamingThinking && i === row.thoughts.length - 1}
                   labelSuffix={row.thoughts.length > 1 ? ` #${i + 1}` : undefined}
+                  onOpenFile={onOpenFile}
                 />
               ))}
               {row.tools.map((step) => (
@@ -2376,6 +2432,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
                 isVisible={isVisible}
                 streamKey={rowStreamKey}
                 agentKey={agentKey}
+                onOpenFile={onOpenFile}
               />
             );
           }

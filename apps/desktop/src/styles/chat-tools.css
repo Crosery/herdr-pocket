@@ -2277,8 +2277,8 @@
 }
 
 .t3-work-ic.thinking {
-  background: color-mix(in srgb, var(--primary) 13%, var(--surface));
-  color: var(--primary);
+  background: transparent;
+  color: var(--faint);
 }
 
 .t3-work-ic.running {
@@ -2482,26 +2482,10 @@
   color: var(--faint);
 }
 
-@keyframes t3LivePulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.48;
-  }
-}
-
 .t3-live-shine {
   display: inline-block;
   min-width: 0;
   color: var(--muted);
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .t3-live-shine {
-    animation: t3LivePulse 1.8s ease-in-out infinite;
-  }
 }
 
 .t3-blocked-bar {
