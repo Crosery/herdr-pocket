@@ -121,7 +121,8 @@ function loadInstalled(): InstalledFileIconTheme[] {
     const obj = x as Record<string, unknown>;
     if (obj.source !== "store" && obj.source !== "local") continue;
     const res = validateFileIconThemePack(obj.pack);
-    if (!res.ok) continue;
+    // Never allow shadowing the non-removable built-in default icon theme (`vscode-material`).
+    if (!res.ok || res.value.id === DEFAULT_FILE_ICON_THEME_ID) continue;
     out.push({
       pack: res.value,
       source: obj.source,
@@ -135,7 +136,12 @@ function loadInstalled(): InstalledFileIconTheme[] {
 
 function initialState(): FileIconThemeState {
   const installed = loadInstalled();
-  const active = storage()?.getItem(ACTIVE_ICON_THEME_KEY) ?? DEFAULT_FILE_ICON_THEME_ID;
+  let active = DEFAULT_FILE_ICON_THEME_ID;
+  try {
+    active = storage()?.getItem(ACTIVE_ICON_THEME_KEY) ?? DEFAULT_FILE_ICON_THEME_ID;
+  } catch {
+    active = DEFAULT_FILE_ICON_THEME_ID;
+  }
   const known = BUILTIN_BY_ID.has(active) || installed.some((t) => t.pack.id === active);
   return {
     activeId: known ? active : DEFAULT_FILE_ICON_THEME_ID,
@@ -145,10 +151,17 @@ function initialState(): FileIconThemeState {
 
 let state: FileIconThemeState = initialState();
 const listeners = new Set<() => void>();
-const mergedCache = new WeakMap<FileIconThemePackV1, MergedFileIconThemePack>();
+// Cache merged packs per immutable `installed` list (plus explicit clear when `installed` changes) so parent updates/uninstalls never leave stale child merges.
+let mergedCacheByInstalled = new WeakMap<InstalledFileIconTheme[], Map<string, MergedFileIconThemePack>>();
+
+function invalidateMergedCache(): void {
+  mergedCacheByInstalled = new WeakMap<InstalledFileIconTheme[], Map<string, MergedFileIconThemePack>>();
+}
 
 function setState(next: FileIconThemeState): void {
+  const installedChanged = next.installed !== state.installed;
   state = next;
+  if (installedChanged) invalidateMergedCache();
   for (const l of listeners) l();
 }
 
@@ -164,6 +177,7 @@ export const fileIconThemeStore = {
     return useSyncExternalStore(fileIconThemeStore.subscribe, () => selector(state), () => selector(state));
   },
   reloadFromStorage(): void {
+    invalidateMergedCache();
     setState(initialState());
   },
 };
@@ -172,25 +186,34 @@ export const fileIconThemeStore = {
 export function availableFileIconThemes(s: FileIconThemeState = state): FileIconThemeListItem[] {
   const byId = new Map<string, FileIconThemeListItem>();
   for (const p of VALID_BUILTIN_FILE_ICON_THEMES) byId.set(p.id, { pack: p, source: "builtin" });
-  for (const t of s.installed) byId.set(t.pack.id, { pack: t.pack, source: t.source, installed: t });
+  for (const t of s.installed) {
+    if (t.pack.id === DEFAULT_FILE_ICON_THEME_ID) continue;
+    byId.set(t.pack.id, { pack: t.pack, source: t.source, installed: t });
+  }
   return [...byId.values()];
 }
 
 export function getFileIconThemePack(id: string, s: FileIconThemeState = state): FileIconThemePackV1 | null {
+  if (id === DEFAULT_FILE_ICON_THEME_ID) return BUILTIN_BY_ID.get(id) ?? null;
   return s.installed.find((t) => t.pack.id === id)?.pack ?? BUILTIN_BY_ID.get(id) ?? null;
 }
 
-/** Returns the fully merged (inheritance-resolved) icon theme pack for `id`, cached per pack object. */
+/** Returns the fully merged (inheritance-resolved) icon theme pack for `id`, invalidated whenever `installed` changes. */
 export function getMergedFileIconTheme(id: string = state.activeId, s: FileIconThemeState = state): MergedFileIconThemePack {
-  const pack = getFileIconThemePack(id, s) ?? FALLBACK_BASE_PACK;
-  const hit = mergedCache.get(pack);
+  let byId = mergedCacheByInstalled.get(s.installed);
+  if (!byId) {
+    byId = new Map<string, MergedFileIconThemePack>();
+    mergedCacheByInstalled.set(s.installed, byId);
+  }
+  const hit = byId.get(id);
   if (hit) return hit;
+  const pack = getFileIconThemePack(id, s) ?? FALLBACK_BASE_PACK;
   const merged = mergeFileIconThemePack(
     pack,
     (parentId) => getFileIconThemePack(parentId, s) ?? BUILTIN_BY_ID.get(parentId) ?? null,
     FALLBACK_BASE_PACK,
   );
-  mergedCache.set(pack, merged);
+  byId.set(id, merged);
   return merged;
 }
 
@@ -247,8 +270,12 @@ export async function installFileIconThemeFromStore(
   entry: FileIconThemeRegistryEntryV1,
   opts: FetchTextOptions & { activate?: boolean } = {},
 ): Promise<FileIconThemePackV1> {
+  if (entry.id === DEFAULT_FILE_ICON_THEME_ID) {
+    throw new Error(`${DEFAULT_FILE_ICON_THEME_ID} 是默认内置图标主题，不可覆盖`);
+  }
   const src = themeStore.get().sources.find((s) => s.id === sourceId);
   if (!src) throw new Error("扩展源不存在");
+  const activeBefore = state.activeId;
   const { text } = await fetchTextWithMirrors(iconThemeFileUrl(src, entry), {
     ...opts,
     expectedSha256: entry.sha256,
@@ -262,6 +289,9 @@ export async function installFileIconThemeFromStore(
   const r = validateFileIconThemePack(raw);
   if (!r.ok) throw new Error(`图标主题校验失败：${r.errors.slice(0, 3).join("；")}`);
   if (r.value.id !== entry.id) throw new Error("图标主题文件 id 与商店条目不一致");
+  if (r.value.id === DEFAULT_FILE_ICON_THEME_ID) {
+    throw new Error(`${DEFAULT_FILE_ICON_THEME_ID} 是默认内置图标主题，不可覆盖`);
+  }
   upsertInstalled({
     pack: r.value,
     source: "store",
@@ -269,7 +299,9 @@ export async function installFileIconThemeFromStore(
     sha256: entry.sha256,
     installedAt: Date.now(),
   });
-  if (opts.activate !== false) setActiveFileIconTheme(r.value.id);
+  if (opts.activate !== false && (state.activeId === activeBefore || state.activeId === r.value.id)) {
+    setActiveFileIconTheme(r.value.id);
+  }
   return r.value;
 }
 
@@ -283,6 +315,9 @@ export function importFileIconThemeJson(text: string, now = Date.now()): FileIco
   }
   const r = validateFileIconThemePack(raw);
   if (!r.ok) return r;
+  if (r.value.id === DEFAULT_FILE_ICON_THEME_ID) {
+    return { ok: false, errors: [`${DEFAULT_FILE_ICON_THEME_ID} 是默认内置图标主题，请换一个 id 再导入`] };
+  }
   const replaced = state.installed.some((t) => t.pack.id === r.value.id) || BUILTIN_BY_ID.has(r.value.id);
   upsertInstalled({ pack: r.value, source: "local", installedAt: now });
   setActiveFileIconTheme(r.value.id);
@@ -322,7 +357,7 @@ export function buildFileIconThemeGallery(
         descriptionZh: t.pack.descriptionZh,
         tags: t.pack.tags,
         source: t.source,
-        ...(r && t.source !== "local" && isNewerSemver(r.entry.version, t.pack.version)
+        ...(r && t.source !== "local" && t.pack.id !== DEFAULT_FILE_ICON_THEME_ID && isNewerSemver(r.entry.version, t.pack.version)
           ? { store: { sourceId: r.sourceId, version: r.entry.version, entry: r.entry } }
           : {}),
       });

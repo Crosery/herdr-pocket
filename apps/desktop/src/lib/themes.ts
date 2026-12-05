@@ -176,6 +176,9 @@ const MODES: readonly ThemeMode[] = ["light", "dark"];
 /** Anything that could load a resource, run script, or break out of one declaration. */
 const DANGEROUS_CSS: readonly RegExp[] = [
   /url\s*\(/i,
+  /(?:-webkit-)?image-set\s*\(/i,
+  /(?:^|[^a-z0-9_-])image\s*\(/i,
+  /(?:-webkit-)?cross-fade\s*\(/i,
   /@import/i,
   /expression\s*\(/i,
   /javascript\s*:/i,
@@ -246,9 +249,10 @@ export function validateThemePack(raw: unknown): ValidationResult<ThemePackV1> {
   const errors: string[] = [];
   if (!isObj(raw)) return { ok: false, errors: ["主题文件必须是 JSON 对象"] };
   if (raw.schemaVersion !== 1) errors.push("schemaVersion 必须为 1");
+  if (raw.kind !== undefined && raw.kind !== "theme") errors.push("kind 必须为 theme");
   checkKeys(
     raw,
-    ["schemaVersion", "id", "name", "nameZh", "version", "author", "license", "description", "descriptionZh", "tags", "defaultMode", "modes", "preview", "variants"],
+    ["schemaVersion", "kind", "id", "name", "nameZh", "version", "author", "license", "description", "descriptionZh", "tags", "defaultMode", "modes", "preview", "variants"],
     "主题",
     errors,
   );
@@ -323,39 +327,46 @@ export function validateThemeRegistry(raw: unknown): ValidationResult<ThemeRegis
       for (const e of sub) errors.push(`themes[${i}]${typeof t.id === "string" ? `（${t.id}）` : ""}: ${e}`);
     });
   }
+  let sanitizedPlugins: PluginRegistryEntryV1[] | undefined;
   if (raw.plugins !== undefined) {
     if (!Array.isArray(raw.plugins)) errors.push("plugins 必须是数组");
     else {
-      if (raw.plugins.length > 500) errors.push("plugins 数量过多");
       const seenPlugins = new Set<string>();
-      raw.plugins.forEach((p, i) => {
+      sanitizedPlugins = [];
+      for (const p of raw.plugins.slice(0, 500)) {
         const res = validatePluginRegistryEntry(p);
-        if (!res.ok) {
-          for (const e of res.errors) errors.push(`plugins[${i}]: ${e}`);
-        } else {
-          if (seenPlugins.has(res.value.id)) errors.push(`plugins[${i}]（${res.value.id}）: id 重复`);
-          seenPlugins.add(res.value.id);
-        }
-      });
+        // Forward-compatible: skip individual unrecognized future plugin entries instead of failing the whole catalog.
+        if (!res.ok || seenPlugins.has(res.value.id)) continue;
+        seenPlugins.add(res.value.id);
+        sanitizedPlugins.push(res.value);
+      }
     }
   }
+  let sanitizedIconThemes: FileIconThemeRegistryEntryV1[] | undefined;
   if (raw.iconThemes !== undefined) {
     if (!Array.isArray(raw.iconThemes)) errors.push("iconThemes 必须是数组");
     else {
-      if (raw.iconThemes.length > 500) errors.push("iconThemes 数量过多");
       const seenIcons = new Set<string>();
-      raw.iconThemes.forEach((it, i) => {
+      sanitizedIconThemes = [];
+      for (const it of raw.iconThemes.slice(0, 500)) {
         const res = validateFileIconThemeRegistryEntry(it);
-        if (!res.ok) {
-          for (const e of res.errors) errors.push(`iconThemes[${i}]: ${e}`);
-        } else {
-          if (seenIcons.has(res.value.id)) errors.push(`iconThemes[${i}]（${res.value.id}）: id 重复`);
-          seenIcons.add(res.value.id);
-        }
-      });
+        // Forward-compatible: skip individual unrecognized future icon theme entries instead of failing the whole catalog.
+        if (!res.ok || seenIcons.has(res.value.id)) continue;
+        seenIcons.add(res.value.id);
+        sanitizedIconThemes.push(res.value);
+      }
     }
   }
-  return errors.length ? { ok: false, errors } : { ok: true, value: raw as unknown as ThemeRegistryV1 };
+  if (errors.length) return { ok: false, errors };
+  const base = raw as unknown as ThemeRegistryV1;
+  return {
+    ok: true,
+    value: {
+      ...base,
+      ...(sanitizedPlugins !== undefined ? { plugins: sanitizedPlugins } : {}),
+      ...(sanitizedIconThemes !== undefined ? { iconThemes: sanitizedIconThemes } : {}),
+    },
+  };
 }
 
 /** Lower-case hex SHA-256 of UTF-8 `text`. */
@@ -409,6 +420,188 @@ export interface FetchTextOptions {
   expectedSha256?: string;
   /** Head start of the direct/jsDelivr racers over the proxy, ms. */
   staggerMs?: number;
+  /**
+   * Freshness window (ms) after the first valid catalog mirror responds so sibling mirrors
+   * can settle and beat a stale CDN edge (default 1200ms when multiple mirrors exist).
+   */
+  freshnessWindowMs?: number;
+}
+
+function parseUpdatedAtMs(updatedAt: string | undefined): number {
+  if (typeof updatedAt !== "string" || !updatedAt.trim()) return -1;
+  const ms = Date.parse(updatedAt);
+  return Number.isFinite(ms) ? ms : -1;
+}
+
+function catalogEntryTotal(reg: ThemeRegistryV1): number {
+  return reg.themes.length + (reg.iconThemes?.length ?? 0) + (reg.plugins?.length ?? 0);
+}
+
+/**
+ * Compares two validated catalogs by freshness (`>0` when `a` is strictly fresher than `b`).
+ * Primary key: `updatedAt` timestamp; tie-breaker: total themes + iconThemes + plugins count.
+ */
+export function compareCatalogFreshness(a: ThemeRegistryV1, b: ThemeRegistryV1): number {
+  const ta = parseUpdatedAtMs(a.updatedAt);
+  const tb = parseUpdatedAtMs(b.updatedAt);
+  if (ta !== tb) return ta > tb ? 1 : -1;
+  const ca = catalogEntryTotal(a);
+  const cb = catalogEntryTotal(b);
+  if (ca !== cb) return ca > cb ? 1 : -1;
+  return 0;
+}
+
+interface CatalogMirrorResult {
+  registry: ThemeRegistryV1;
+  via: string;
+}
+
+/**
+ * Races catalog mirrors (`extensions.json` / `registry.json`) with a short freshness window so a
+ * fast stale CDN edge cannot hide newly published themes/icons/plugins. If a slower mirror still
+ * finishes later with a strictly fresher catalog, `onUpgrade` is called seamlessly.
+ */
+function fetchCatalogWithMirrors(
+  url: string,
+  opts: FetchTextOptions,
+  onUpgrade?: (better: CatalogMirrorResult) => void,
+): { promise: Promise<CatalogMirrorResult>; cancel: () => void } {
+  const candidates = mirrorCandidates(url);
+  if (!candidates.length) {
+    return { promise: Promise.reject(new Error("主题源地址必须是 HTTPS")), cancel: () => {} };
+  }
+  const fetchImpl = opts.fetchImpl ?? globalThis.fetch?.bind(globalThis);
+  if (!fetchImpl) {
+    return { promise: Promise.reject(new Error("当前环境无法联网")), cancel: () => {} };
+  }
+  const timeoutMs = opts.timeoutMs ?? 12_000;
+  const stagger = opts.staggerMs ?? 250;
+  const freshnessWindowMs = candidates.length > 1 ? Math.max(0, opts.freshnessWindowMs ?? 1_200) : 0;
+
+  const ctrls = candidates.map(() => (typeof AbortController === "function" ? new AbortController() : null));
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  const delayResolvers = new Set<() => void>();
+  let freshnessTimer: ReturnType<typeof setTimeout> | null = null;
+  let cancelled = false;
+  let resolved = false;
+  let settledCount = 0;
+  let best: CatalogMirrorResult | null = null;
+  const errors: string[] = [];
+
+  const clearTimer = (t: ReturnType<typeof setTimeout> | null) => {
+    if (t !== null) {
+      clearTimeout(t);
+      timers.delete(t);
+    }
+  };
+  const schedule = (fn: () => void, ms: number): ReturnType<typeof setTimeout> => {
+    const t = setTimeout(() => {
+      timers.delete(t);
+      fn();
+    }, ms);
+    timers.add(t);
+    return t;
+  };
+  const cleanupAll = () => {
+    clearTimer(freshnessTimer);
+    freshnessTimer = null;
+    for (const t of timers) clearTimeout(t);
+    timers.clear();
+    for (const r of delayResolvers) r();
+    delayResolvers.clear();
+    for (const c of ctrls) c?.abort();
+  };
+
+  let resolveOuter!: (v: CatalogMirrorResult) => void;
+  let rejectOuter!: (err: Error) => void;
+  const promise = new Promise<CatalogMirrorResult>((res, rej) => {
+    resolveOuter = res;
+    rejectOuter = rej;
+  });
+
+  const finishInitial = () => {
+    if (resolved) return;
+    resolved = true;
+    clearTimer(freshnessTimer);
+    freshnessTimer = null;
+    if (best) {
+      resolveOuter(best);
+    } else {
+      const firstErr = errors[0] ?? "未知错误";
+      rejectOuter(new Error(firstErr.startsWith("registry.json ") ? firstErr : `主题源无法访问：${firstErr}`));
+    }
+  };
+
+  const cancel = () => {
+    cancelled = true;
+    cleanupAll();
+    if (!resolved) {
+      resolved = true;
+      rejectOuter(new Error("主题源刷新已取消"));
+    }
+  };
+
+  candidates.forEach((cand, i) => {
+    const run = async () => {
+      const delay = candidates.length > 1 && i === 1 ? stagger : 0;
+      if (delay > 0) {
+        await new Promise<void>((r) => {
+          const done = () => {
+            delayResolvers.delete(done);
+            r();
+          };
+          delayResolvers.add(done);
+          schedule(done, delay);
+        });
+      }
+      if (cancelled) return;
+      const ctrl = ctrls[i];
+      const timeoutTimer = schedule(() => ctrl?.abort(), timeoutMs);
+      try {
+        const res = await fetchImpl(cand, { cache: "no-store", ...(ctrl ? { signal: ctrl.signal } : {}) });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const text = await res.text();
+        let raw: unknown;
+        try {
+          raw = JSON.parse(text);
+        } catch {
+          throw new Error("registry.json 不是有效的 JSON");
+        }
+        const validated = validateThemeRegistry(raw);
+        if (!validated.ok) throw new Error(`registry.json 校验失败：${validated.errors.slice(0, 3).join("；")}`);
+        if (cancelled) return;
+        const result: CatalogMirrorResult = { registry: validated.value, via: cand };
+        if (!best || compareCatalogFreshness(result.registry, best.registry) > 0) {
+          best = result;
+          if (resolved) {
+            onUpgrade?.(result);
+          }
+        }
+      } catch (e) {
+        if (!cancelled) {
+          errors.push(e instanceof Error ? e.message : String(e ?? "未知错误"));
+        }
+      } finally {
+        clearTimer(timeoutTimer);
+        settledCount += 1;
+        if (!cancelled) {
+          if (settledCount >= candidates.length) {
+            cleanupAll();
+            finishInitial();
+          } else if (best && !resolved && freshnessTimer === null) {
+            if (freshnessWindowMs <= 0) {
+              finishInitial();
+            } else {
+              freshnessTimer = schedule(finishInitial, freshnessWindowMs);
+            }
+          }
+        }
+      }
+    };
+    void run();
+  });
+
+  return { promise, cancel };
 }
 
 /** Fetches `url` racing its mirrors; the first valid answer wins and the others are aborted. */
@@ -534,7 +727,12 @@ function loadSources(): ThemeStoreSource[] {
 
 function initialState(): ThemeState {
   const installed = loadInstalled();
-  const active = storage()?.getItem(ACTIVE_KEY) ?? DEFAULT_THEME_ID;
+  let active = DEFAULT_THEME_ID;
+  try {
+    active = storage()?.getItem(ACTIVE_KEY) ?? DEFAULT_THEME_ID;
+  } catch {
+    active = DEFAULT_THEME_ID;
+  }
   const known = active === DEFAULT_THEME_ID || BUILTIN_BY_ID.has(active) || installed.some((t) => t.pack.id === active);
   return { activeId: known ? active : DEFAULT_THEME_ID, installed, sources: loadSources(), catalogs: {} };
 }
@@ -542,6 +740,20 @@ function initialState(): ThemeState {
 let state: ThemeState = initialState();
 const listeners = new Set<() => void>();
 let reapply: (() => void) | null = null;
+const refreshSeqBySource = new Map<string, number>();
+const refreshCancelBySource = new Map<string, () => void>();
+
+function cancelSourceRefresh(id: string): void {
+  const cancel = refreshCancelBySource.get(id);
+  refreshCancelBySource.delete(id);
+  cancel?.();
+}
+
+function cancelAllSourceRefreshes(): void {
+  for (const cancel of refreshCancelBySource.values()) cancel();
+  refreshCancelBySource.clear();
+  refreshSeqBySource.clear();
+}
 
 function setState(next: ThemeState): void {
   state = next;
@@ -561,6 +773,7 @@ export const themeStore = {
   },
   /** Tests: reload everything from storage. */
   reloadFromStorage(): void {
+    cancelAllSourceRefreshes();
     setState(initialState());
   },
 };
@@ -639,11 +852,10 @@ export function applyActiveTheme(resolvedMode: ThemeMode, doc: Document | undefi
       }
     }
     for (const prop of appliedProps) if (!next.has(prop) && !prop.startsWith("--font-")) root.style.removeProperty(prop);
-    // Also clear boot-script overrides this session never tracked (never touching `--font-*`).
-    if (!tokens) {
-      for (const k of ALLOWED_TOKENS) {
-        if (!k.startsWith("font-")) root.style.removeProperty(`--${k}`);
-      }
+    // Always clear any allowed token (including boot-script optional `--r-*` overrides) omitted by the new theme, never touching `--font-*`.
+    for (const k of ALLOWED_TOKENS) {
+      const prop = `--${k}`;
+      if (!next.has(prop) && !prop.startsWith("--font-")) root.style.removeProperty(prop);
     }
     appliedProps.clear();
     for (const p of next) appliedProps.add(p);
@@ -684,7 +896,11 @@ function persistInstalled(list: InstalledTheme[]): void {
 /** Makes `id` the active theme and repaints at once. */
 export function setActiveTheme(id: string): boolean {
   if (id !== DEFAULT_THEME_ID && !getThemePack(id)) return false;
-  storage()?.setItem(ACTIVE_KEY, id);
+  try {
+    storage()?.setItem(ACTIVE_KEY, id);
+  } catch {
+    // QuotaExceededError or disabled storage: still apply theme in-memory for this session
+  }
   setState({ ...state, activeId: id });
   if (reapply) reapply();
   else if (typeof document !== "undefined") applyActiveTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light");
@@ -759,6 +975,8 @@ export function addThemeSource(url: string): SourceResult {
 
 export function removeThemeSource(id: string): void {
   if (id === OFFICIAL_SOURCE_ID) return;
+  refreshSeqBySource.delete(id);
+  cancelSourceRefresh(id);
   const sources = state.sources.filter((s) => s.id !== id);
   const catalogs = { ...state.catalogs };
   delete catalogs[id];
@@ -776,25 +994,32 @@ function setCatalog(id: string, c: CatalogState): void {
   setState({ ...state, catalogs: { ...state.catalogs, [id]: c } });
 }
 
-/** Fetches and validates one source's registry. */
+/** Fetches and validates one source's registry (race-safe & freshness-aware across CDN mirrors). */
 export async function refreshThemeSource(id: string, opts: FetchTextOptions = {}): Promise<CatalogState> {
   const src = state.sources.find((s) => s.id === id);
   if (!src) return { status: "error", error: "主题源不存在" };
+  cancelSourceRefresh(id);
+  const seq = (refreshSeqBySource.get(id) ?? 0) + 1;
+  refreshSeqBySource.set(id, seq);
+  const isCurrent = () => refreshSeqBySource.get(id) === seq && state.sources.some((s) => s.id === id);
+
   setCatalog(id, { ...(state.catalogs[id] ?? {}), status: "loading" });
+  const { promise, cancel } = fetchCatalogWithMirrors(src.url, opts, (better) => {
+    if (!isCurrent()) return;
+    const prev = state.catalogs[id]?.registry;
+    if (prev && compareCatalogFreshness(better.registry, prev) <= 0) return;
+    setCatalog(id, { status: "ready", registry: better.registry, fetchedAt: Date.now(), via: better.via });
+  });
+  refreshCancelBySource.set(id, cancel);
+
   try {
-    const { text, via } = await fetchTextWithMirrors(src.url, opts);
-    let raw: unknown;
-    try {
-      raw = JSON.parse(text);
-    } catch {
-      throw new Error("registry.json 不是有效的 JSON");
-    }
-    const r = validateThemeRegistry(raw);
-    if (!r.ok) throw new Error(`registry.json 校验失败：${r.errors.slice(0, 3).join("；")}`);
-    const c: CatalogState = { status: "ready", registry: r.value, fetchedAt: Date.now(), via };
+    const { registry, via } = await promise;
+    if (!isCurrent()) return state.catalogs[id] ?? { status: "idle" };
+    const c: CatalogState = { status: "ready", registry, fetchedAt: Date.now(), via };
     setCatalog(id, c);
     return c;
   } catch (e) {
+    if (!isCurrent()) return state.catalogs[id] ?? { status: "idle" };
     const c: CatalogState = { ...(state.catalogs[id] ?? {}), status: "error", error: (e as Error).message };
     setCatalog(id, c);
     return c;
@@ -818,6 +1043,7 @@ export async function installThemeFromStore(
 ): Promise<ThemePackV1> {
   const src = state.sources.find((s) => s.id === sourceId);
   if (!src) throw new Error("主题源不存在");
+  const activeBefore = state.activeId;
   const { text } = await fetchTextWithMirrors(themeFileUrl(src, entry), { ...opts, expectedSha256: entry.sha256 });
   let raw: unknown;
   try {
@@ -829,11 +1055,13 @@ export async function installThemeFromStore(
   if (!r.ok) throw new Error(`主题校验失败：${r.errors.slice(0, 3).join("；")}`);
   if (r.value.id !== entry.id) throw new Error("主题文件 id 与商店条目不一致");
   if (r.value.id === DEFAULT_THEME_ID) {
-    if (opts.activate !== false) setActiveTheme(DEFAULT_THEME_ID);
+    if (opts.activate !== false && state.activeId === activeBefore) setActiveTheme(DEFAULT_THEME_ID);
     return r.value;
   }
   upsertInstalled({ pack: r.value, source: "store", sourceId, sha256: entry.sha256, installedAt: Date.now() });
-  if (opts.activate !== false) setActiveTheme(r.value.id);
+  if (opts.activate !== false && (state.activeId === activeBefore || state.activeId === r.value.id)) {
+    setActiveTheme(r.value.id);
+  }
   return r.value;
 }
 

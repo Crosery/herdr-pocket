@@ -14,6 +14,8 @@ import {
   type PluginSlashCommand,
   type PluginWebhookPreset,
 } from "@herdr-pocket/protocol";
+
+export type ExtensionUpstreamAttribution = NonNullable<PluginPackV1["upstream"]>;
 import {
   fetchTextWithMirrors,
   pluginFileUrl,
@@ -170,6 +172,60 @@ export function uninstallPlugin(id: string): void {
   setState({ installed: next });
 }
 
+/** The 5 built-in Xiaoyang assistant capability manifests (already managed under 基础插件). */
+export const BUILT_IN_XIAOYANG_IDS: ReadonlySet<string> = new Set([
+  "xiaoyang-herdr",
+  "xiaoyang-uniflo",
+  "xiaoyang-workspace",
+  "xiaoyang-webfetch",
+  "xiaoyang-webhooks",
+]);
+
+export const COMPUTER_USE_PLUGIN_ID = "computer-use";
+
+/** Mandatory explicit upstream attribution for the optional Computer Use runtime (Daily-AC/opencu, MIT). */
+export const OPENCU_UPSTREAM: Readonly<ExtensionUpstreamAttribution> = {
+  name: "Daily-AC/opencu",
+  repoUrl: "https://github.com/Daily-AC/opencu",
+  license: "MIT",
+  copyright: "Copyright (c) 2026 OpenCU contributors",
+  version: "0.9.2",
+};
+
+export interface ComputerUseCliSnippet {
+  id: string;
+  label: string;
+  command: string;
+  note: string;
+}
+
+export const COMPUTER_USE_CLI_SNIPPETS: readonly ComputerUseCliSnippet[] = [
+  {
+    id: "cu-overview",
+    label: "查看 Computer Use 插件命令总览",
+    command: "hrp plugin computer-use",
+    note: "列出跨端桌面操控（OpenCU）子命令与常用工作流（别名：hrp cu）",
+  },
+  {
+    id: "cu-install",
+    label: "按需安装 OpenCU 外部运行时",
+    command: "hrp cu install",
+    note: "由用户手动触发下载固定版本 Daily-AC/opencu（MIT）运行时，不会自动安装",
+  },
+  {
+    id: "cu-doctor",
+    label: "运行权限与环境诊断",
+    command: "hrp cu doctor",
+    note: "检查 macOS 辅助功能 / 录屏权限、后台控制、虚拟桌面与 Android ADB 设备状态",
+  },
+  {
+    id: "cu-status",
+    label: "查看运行时与会话状态",
+    command: "hrp cu status",
+    note: "查看已安装 OpenCU 版本、可操控目标设备及当前活跃桌面操控会话",
+  },
+];
+
 export interface PluginMarketplaceItem {
   id: string;
   name: string;
@@ -182,6 +238,7 @@ export interface PluginMarketplaceItem {
   platforms: PluginPackV1["platforms"];
   optional?: boolean;
   requiresRelay?: boolean;
+  upstream?: ExtensionUpstreamAttribution;
   capability?: PluginPackV1["capability"];
   webhookPreset?: PluginWebhookPreset;
   commands?: PluginSlashCommand[];
@@ -191,6 +248,62 @@ export interface PluginMarketplaceItem {
   source: "store" | "local";
   store?: { sourceId: string; version: string; entry: PluginRegistryEntryV1 };
   updateAvailable?: { sourceId: string; version: string; entry: PluginRegistryEntryV1 };
+}
+
+export function isAiBrowserPlugin(item: Pick<PluginMarketplaceItem, "id" | "capability">): boolean {
+  return item.id === "ai-browser" || item.capability?.pocketPluginId === "ai-browser";
+}
+
+export function isComputerUsePlugin(item: Pick<PluginMarketplaceItem, "id" | "capability">): boolean {
+  return item.id === COMPUTER_USE_PLUGIN_ID || item.capability?.pocketPluginId === "computer-use";
+}
+
+export function resolvePluginUpstream(
+  item: Pick<PluginMarketplaceItem, "id" | "capability" | "upstream">,
+): ExtensionUpstreamAttribution | undefined {
+  if (item.upstream) return item.upstream;
+  if (isComputerUsePlugin(item)) return { ...OPENCU_UPSTREAM };
+  return undefined;
+}
+
+/** Offline built-in fallback descriptor for Computer Use (`Daily-AC/opencu`, MIT). */
+export function buildComputerUseFallbackItem(enabled: boolean): PluginMarketplaceItem {
+  return {
+    id: COMPUTER_USE_PLUGIN_ID,
+    name: "Computer Use (OpenCU)",
+    nameZh: "跨端桌面操控 (OpenCU)",
+    version: "1.0.0",
+    category: "workflow",
+    icon: "monitor",
+    descriptionZh:
+      "基于 Daily-AC/opencu (MIT) 的跨平台桌面与 Android 应用操控插件，支持后台不抢焦点控制、虚拟桌面与实时浮窗观战",
+    tags: ["computer-use", "opencu", "desktop", "android", "automation"],
+    platforms: ["desktop", "h5", "mobile"],
+    optional: true,
+    upstream: { ...OPENCU_UPSTREAM },
+    capability: {
+      pocketPluginId: "computer-use",
+      cli: "hrp plugin computer-use / hrp cu",
+    },
+    installed: enabled,
+    enabled,
+    source: "store",
+  };
+}
+
+function normalizeMarketplaceItem(item: PluginMarketplaceItem): PluginMarketplaceItem {
+  if (!isComputerUsePlugin(item)) return item;
+  return {
+    ...item,
+    // Always render Monitor icon + Daily-AC/opencu MIT attribution even if a legacy v0.2.98 catalog entry uses icon: "terminal".
+    icon: "monitor",
+    upstream: item.upstream ?? { ...OPENCU_UPSTREAM },
+    capability: {
+      ...item.capability,
+      pocketPluginId: "computer-use",
+      cli: item.capability?.cli || "hrp plugin computer-use / hrp cu",
+    },
+  };
 }
 
 /** Builds merged marketplace items for downloadable plugins (with strict semver update detection). */
@@ -211,59 +324,65 @@ export function buildPluginMarketplace(
       r && inst.source !== "local" && isNewerSemver(r.entry.version, inst.pack.version)
         ? { sourceId: r.sourceId, version: r.entry.version, entry: r.entry }
         : undefined;
-    items.push({
-      id: inst.pack.id,
-      name: inst.pack.name,
-      nameZh: inst.pack.nameZh,
-      version: inst.pack.version,
-      category: inst.pack.category,
-      icon: inst.pack.icon,
-      descriptionZh: inst.pack.descriptionZh,
-      tags: inst.pack.tags,
-      platforms: inst.pack.platforms,
-      optional: inst.pack.optional,
-      requiresRelay: inst.pack.requiresRelay,
-      capability: inst.pack.capability,
-      webhookPreset: inst.pack.webhookPreset,
-      commands: inst.pack.commands,
-      commandCount: inst.pack.commands?.length,
-      installed: true,
-      enabled: inst.enabled,
-      source: inst.source,
-      ...(r ? { store: { sourceId: r.sourceId, version: r.entry.version, entry: r.entry } } : {}),
-      ...(updateAvailable ? { updateAvailable } : {}),
-    });
+    items.push(
+      normalizeMarketplaceItem({
+        id: inst.pack.id,
+        name: inst.pack.name,
+        nameZh: inst.pack.nameZh,
+        version: inst.pack.version,
+        category: inst.pack.category,
+        icon: inst.pack.icon,
+        descriptionZh: inst.pack.descriptionZh,
+        tags: inst.pack.tags,
+        platforms: inst.pack.platforms,
+        optional: inst.pack.optional,
+        requiresRelay: inst.pack.requiresRelay,
+        upstream: inst.pack.upstream ?? r?.entry.upstream,
+        capability: inst.pack.capability,
+        webhookPreset: inst.pack.webhookPreset,
+        commands: inst.pack.commands,
+        commandCount: inst.pack.commands?.length,
+        installed: true,
+        enabled: inst.enabled,
+        source: inst.source,
+        ...(r ? { store: { sourceId: r.sourceId, version: r.entry.version, entry: r.entry } } : {}),
+        ...(updateAvailable ? { updateAvailable } : {}),
+      }),
+    );
   }
 
   for (const r of remote) {
     if (seen.has(r.entry.id)) continue;
     const e = r.entry;
-    items.push({
-      id: e.id,
-      name: e.name,
-      nameZh: e.nameZh,
-      version: e.version,
-      category: e.category,
-      icon: e.icon,
-      descriptionZh: e.descriptionZh,
-      tags: e.tags,
-      platforms: e.platforms,
-      optional: e.optional,
-      requiresRelay: e.requiresRelay,
-      capability: e.capability,
-      webhookPreset: e.webhookPreset,
-      commandCount: e.commandCount,
-      installed: false,
-      enabled: false,
-      source: "store",
-      store: { sourceId: r.sourceId, version: e.version, entry: e },
-    });
+    items.push(
+      normalizeMarketplaceItem({
+        id: e.id,
+        name: e.name,
+        nameZh: e.nameZh,
+        version: e.version,
+        category: e.category,
+        icon: e.icon,
+        descriptionZh: e.descriptionZh,
+        tags: e.tags,
+        platforms: e.platforms,
+        optional: e.optional,
+        requiresRelay: e.requiresRelay,
+        upstream: e.upstream,
+        capability: e.capability,
+        webhookPreset: e.webhookPreset,
+        commandCount: e.commandCount,
+        installed: false,
+        enabled: false,
+        source: "store",
+        store: { sourceId: r.sourceId, version: e.version, entry: e },
+      }),
+    );
   }
 
   const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return items;
   return items.filter((item) => {
-    const hay = `${item.id} ${item.name} ${item.nameZh} ${item.category} ${item.tags.join(" ")} ${item.descriptionZh} ${item.capability?.cli ?? ""}`.toLowerCase();
+    const hay = `${item.id} ${item.name} ${item.nameZh} ${item.category} ${item.tags.join(" ")} ${item.descriptionZh} ${item.capability?.cli ?? ""} ${item.upstream?.name ?? ""} ${item.upstream?.license ?? ""}`.toLowerCase();
     return words.every((w) => hay.includes(w));
   });
 }
