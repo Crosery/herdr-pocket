@@ -582,6 +582,59 @@ export interface SubagentHeadInfo {
   onRefresh: () => void;
 }
 
+export const CHAT_RETURN_CATCHUP_MIN_INTERVAL_MS = 1_500;
+
+export interface ChatReturnCatchupInput {
+  prevMode: "chat" | "term";
+  nextMode: "chat" | "term";
+  prevVisible: boolean;
+  nextVisible: boolean;
+  streamHibernated: boolean;
+  isShell: boolean;
+  /** False on a cold first-ever visit to chat where the initial 200-event fetch will run; defaults to true. */
+  chatVisited?: boolean;
+  /** True when the panel just switched to a different agent (main session effect handles initial load); defaults to false. */
+  agentChanged?: boolean;
+  lastCatchupAt: number;
+  nowMs: number;
+  minIntervalMs?: number;
+}
+
+/**
+ * Pure transition predicate for deciding whether returning to ChatUI
+ * (`term -> chat` or `visible: false -> true` within the 45s hibernation window)
+ * should eagerly pull a lightweight `session.events` catch-up batch.
+ */
+export function shouldTriggerChatReturnCatchup({
+  prevMode,
+  nextMode,
+  prevVisible,
+  nextVisible,
+  streamHibernated,
+  isShell,
+  chatVisited = true,
+  agentChanged = false,
+  lastCatchupAt,
+  nowMs,
+  minIntervalMs = CHAT_RETURN_CATCHUP_MIN_INTERVAL_MS,
+}: ChatReturnCatchupInput): boolean {
+  if (isShell || agentChanged || !chatVisited) return false;
+  if (!nextVisible || nextMode !== "chat") return false;
+  // Un-hibernating flips sessionStreamPaused true -> false and triggers a full initial load; skip duplicate fetch.
+  if (streamHibernated) return false;
+  const enteredChatFromTerm = prevMode !== "chat" && nextMode === "chat";
+  const becameVisibleInChat = !prevVisible && nextVisible;
+  if (!enteredChatFromTerm && !becameVisibleInChat) return false;
+  // Explicit term -> chat always catches up immediately even inside the tab-flap cooldown.
+  if (enteredChatFromTerm) return true;
+  const cooldown = Math.max(0, Number.isFinite(minIntervalMs) ? minIntervalMs : CHAT_RETURN_CATCHUP_MIN_INTERVAL_MS);
+  const elapsed = nowMs - lastCatchupAt;
+  if (cooldown > 0 && lastCatchupAt > 0 && elapsed >= 0 && elapsed < cooldown) {
+    return false;
+  }
+  return true;
+}
+
 export const AgentDetailPanel = memo(function AgentDetailPanel({
   agent,
   initialTab = "chat",
@@ -1630,7 +1683,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     prevPollVisibleRef.current = visible;
     if (!visible || wasVisible || !chatVisited) return;
     let alive = true;
-    if (!streamLiveRef.current && agent.sessionKey) {
+    if (!streamLiveRef.current && !streamHibernated && activeMode !== "chat" && agent.sessionKey) {
       const recoveryEpoch = sessionEpochRef.current;
       void rpcCall(agent.deviceId, "session.events", { agent: agent.key, limit: 80 })
         .then((res) => {
@@ -1664,7 +1717,85 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     return () => {
       alive = false;
     };
-  }, [activeSubKey, agent.deviceId, agent.key, agent.sessionKey, applySessionEventsResponse, chatVisited, visible]);
+  }, [activeMode, activeSubKey, agent.deviceId, agent.key, agent.sessionKey, applySessionEventsResponse, chatVisited, streamHibernated, visible]);
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Eagerly catch up ChatUI when switching term -> chat or returning to a visible chat tab within the 45s hibernation window.
+  const catchupPrevRef = useRef<{
+    agentKey: string;
+    mode: "chat" | "term";
+    visible: boolean;
+    streamHibernated: boolean;
+  }>({
+    agentKey: agent.key,
+    mode: activeMode,
+    visible,
+    streamHibernated,
+  });
+  const lastChatCatchupByAgentRef = useRef<Map<string, number>>(new Map());
+  useEffect(() => {
+    const prev = catchupPrevRef.current;
+    const agentChanged = prev.agentKey !== agent.key;
+    catchupPrevRef.current = {
+      agentKey: agent.key,
+      mode: activeMode,
+      visible,
+      streamHibernated,
+    };
+    const nowMs = Date.now();
+    const lastCatchupAt = lastChatCatchupByAgentRef.current.get(agent.key) ?? 0;
+    const shouldCatchup = shouldTriggerChatReturnCatchup({
+      prevMode: prev.mode,
+      nextMode: activeMode,
+      prevVisible: prev.visible,
+      nextVisible: visible,
+      streamHibernated: streamHibernated || prev.streamHibernated,
+      isShell: Boolean(agent.isShell),
+      chatVisited: chatVisited || !agent.sessionKey,
+      agentChanged,
+      lastCatchupAt,
+      nowMs,
+      minIntervalMs: CHAT_RETURN_CATCHUP_MIN_INTERVAL_MS,
+    });
+    if (!shouldCatchup) return;
+    if (lastChatCatchupByAgentRef.current.size >= 64 && !lastChatCatchupByAgentRef.current.has(agent.key)) {
+      const oldest = lastChatCatchupByAgentRef.current.keys().next().value;
+      if (oldest !== undefined) lastChatCatchupByAgentRef.current.delete(oldest);
+    }
+    lastChatCatchupByAgentRef.current.set(agent.key, nowMs);
+    const reqAgentKey = agent.key;
+    const reqSessionKey = agent.sessionKey ?? eventsOwnerRef.current.sessionKey ?? null;
+    const catchupEpoch = sessionEpochRef.current;
+    void rpcCall(agent.deviceId, "session.events", { agent: reqAgentKey, limit: 80 })
+      .then((res) => {
+        if (!mountedRef.current || activeAgentKeyRef.current !== reqAgentKey) return;
+        applySessionEventsResponse("reopened", reqAgentKey, reqSessionKey, res, {
+          reqEpoch: catchupEpoch,
+        });
+      })
+      .catch(() => {
+        if (lastChatCatchupByAgentRef.current.get(reqAgentKey) === nowMs) {
+          lastChatCatchupByAgentRef.current.delete(reqAgentKey);
+        }
+      });
+  }, [
+    activeMode,
+    agent.deviceId,
+    agent.isShell,
+    agent.key,
+    agent.sessionKey,
+    applySessionEventsResponse,
+    chatVisited,
+    streamHibernated,
+    visible,
+  ]);
 
   useEffect(() => {
     if (!chatVisited || agent.isShell) {
