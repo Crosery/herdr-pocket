@@ -92,6 +92,8 @@ export interface TerminalImeBridge {
   syncCompositionOverlay(): void;
   resetBuffer(): number;
   getResetSeq(): number;
+  getSyncedValue(): string;
+  setSyncedValue(value: string): void;
   dispose(): void;
 }
 
@@ -102,6 +104,8 @@ export interface XtermCompositionHelperLike {
   _textarea?: { value: string };
   _dataAlreadySent?: string;
   _coreService?: { triggerDataEvent(data: string, wasUserInput?: boolean): void };
+  compositionstart?: () => void;
+  _finalizeComposition?: (waitForPropagation: boolean) => void;
   _handleAnyTextareaChanges?: () => void;
   updateCompositionElements?: (recursed?: boolean) => void;
 }
@@ -115,8 +119,10 @@ export interface AttachTerminalImeOptions {
 
 const INPUT_SETTLE_MS = 12;
 const COMP_SETTLE_MS = 14;
+const COMP_END_SUPPRESS_MS = 35;
 const PASTE_SUPPRESS_MS = 80;
 const COMMIT_MATCH_WINDOW_MS = 120;
+const MAX_PENDING_XTERM_COMMITS = 64;
 export const IDLE_COMPACT_AFTER_MS = 1_500;
 export const IDLE_COMPACT_MIN_LEN = 0;
 const COMMIT_INPUT_TYPES = new Set([
@@ -219,10 +225,25 @@ export function chunkTerminalInputPayload(
   return chunks;
 }
 
+type TerminalImeCommitChannel = "input" | "comp";
+
 interface PendingXtermCommit {
   data: string;
+  normData: string;
+  inputRemaining: string;
+  compRemaining: string;
   at: number;
 }
+
+interface TerminalImeBridgeInternals {
+  isDisposed(): boolean;
+  hasPendingInputRescue(): boolean;
+  setPendingFlushCancel(cancel: (() => void) | null): void;
+  trackTimer(id: ReturnType<typeof setTimeout>): void;
+  untrackTimer(id: ReturnType<typeof setTimeout>): void;
+}
+
+const bridgeInternals = new WeakMap<TerminalImeBridge, TerminalImeBridgeInternals>();
 
 /**
  * Bridges macOS WKWebView & desktop browser IME commits (`。`, `，`, `？`, `“”`, phrases, voice IME)
@@ -239,10 +260,14 @@ export function attachTerminalImeBridge(
   let resetSeq = 0;
   let beforeInputSeq: number | null = null;
   let captureSeq: number | null = null;
+  let compStartedAt: number | null = null;
   let lastCompEnd: { data: string; at: number } | null = null;
   let lastPasteAt = 0;
   let lastActivityAt = Date.now();
   let lastTextareaValue = textarea?.value ?? "";
+  let syncedValue = textarea?.value ?? "";
+  let pendingInputRescues = 0;
+  let pendingFlushCancel: (() => void) | null = null;
   let compactTimer: ReturnType<typeof setTimeout> | null = null;
   const idleCompactMs =
     typeof opts?.idleCompactAfterMs === "number" && Number.isFinite(opts.idleCompactAfterMs) && opts.idleCompactAfterMs > 0
@@ -259,30 +284,161 @@ export function attachTerminalImeBridge(
     }
   };
 
+  const cleanupConsumedCommits = () => {
+    for (let i = xtermCommits.length - 1; i >= 0; i -= 1) {
+      const c = xtermCommits[i]!;
+      if (!c.inputRemaining && !c.compRemaining) {
+        xtermCommits.splice(i, 1);
+      }
+    }
+  };
+
   const pruneCommits = (now: number) => {
     while (xtermCommits.length > 0 && now - xtermCommits[0]!.at > COMMIT_MATCH_WINDOW_MS) {
       xtermCommits.shift();
     }
   };
 
-  const consumeMatchingXtermCommit = (data: string, sinceAt: number): boolean => {
+  const pushCommitEntry = (data: string, inputRemaining: string, compRemaining: string, at: number) => {
+    const normData = unwrapTerminalCommitText(data);
+    if (!inputRemaining && !compRemaining) return;
+    pruneCommits(at);
+    xtermCommits.push({
+      data,
+      normData,
+      inputRemaining,
+      compRemaining,
+      at,
+    });
+    if (xtermCommits.length > MAX_PENDING_XTERM_COMMITS) xtermCommits.shift();
+  };
+
+  /**
+   * Matches `data` against xterm's pending commit stream for an independent `channel` (`input` vs `comp`),
+   * preventing `onBubbleInput` (+12ms) from starving `onCompositionEnd` (+14ms), while supporting both:
+   * - prefix-slice consumption on coalesced xterm commits (e.g. xterm `"flow"` vs DOM `"f","l","o","w"`), and
+   * - multi-commit concatenation on split xterm commits (e.g. xterm `"调","研"` vs `compositionend` `"调研"`).
+   */
+  const consumeMatchingXtermCommit = (
+    data: string,
+    sinceAt: number,
+    channel: TerminalImeCommitChannel,
+  ): boolean => {
     const now = Date.now();
     pruneCommits(now);
-    const normData = unwrapTerminalCommitText(data);
-    const idx = xtermCommits.findIndex((c) => {
-      if (c.at < sinceAt - 4) return false;
-      if (c.data === data || (data.length >= 16 && (c.data.endsWith(data) || data.endsWith(c.data)))) {
+    const normTarget = unwrapTerminalCommitText(data);
+    if (!normTarget) return false;
+    const field: "inputRemaining" | "compRemaining" = channel === "input" ? "inputRemaining" : "compRemaining";
+
+    const eligible: PendingXtermCommit[] = [];
+    for (const c of xtermCommits) {
+      if (c.at < sinceAt - 4) continue;
+      if (c[field].length > 0) eligible.push(c);
+    }
+    if (eligible.length === 0) return false;
+
+    const tryConsumeStreamPrefix = (targetText: string): boolean => {
+      for (let start = 0; start < eligible.length; start += 1) {
+        let needed = targetText;
+        const plan: Array<{ entry: PendingXtermCommit; consumeLen: number }> = [];
+        for (let j = start; j < eligible.length && needed.length > 0; j += 1) {
+          const entry = eligible[j]!;
+          const rem = entry[field];
+          if (rem.startsWith(needed)) {
+            plan.push({ entry, consumeLen: needed.length });
+            needed = "";
+            break;
+          }
+          if (needed.startsWith(rem)) {
+            plan.push({ entry, consumeLen: rem.length });
+            needed = needed.slice(rem.length);
+          } else {
+            break;
+          }
+        }
+        if (needed.length === 0) {
+          for (const step of plan) {
+            step.entry[field] = step.entry[field].slice(step.consumeLen);
+          }
+          cleanupConsumedCommits();
+          return true;
+        }
+      }
+      return false;
+    };
+
+    if (tryConsumeStreamPrefix(normTarget)) return true;
+
+    // Hybrid split/coalesced composition boundary: if a recent compositionend text sits at the head of
+    // inputRemaining (never consumed by an input event) immediately followed by normTarget, consume both.
+    if (
+      channel === "input" &&
+      lastCompEnd &&
+      now - lastCompEnd.at <= COMMIT_MATCH_WINDOW_MS
+    ) {
+      const normComp = unwrapTerminalCommitText(lastCompEnd.data);
+      if (normComp && tryConsumeStreamPrefix(normComp + normTarget)) {
         return true;
       }
-      const normCommit = unwrapTerminalCommitText(c.data);
-      return (
-        normCommit === normData ||
-        (normData.length >= 16 && (normCommit.endsWith(normData) || normData.endsWith(normCommit)))
-      );
-    });
-    if (idx < 0) return false;
-    xtermCommits.splice(idx, 1);
-    return true;
+    }
+
+    // Long voice dictation fallback when xterm slices slightly differently from CompositionEvent.data.
+    if (normTarget.length >= 16) {
+      const fallback = eligible.find((c) => {
+        const rem = c[field];
+        return rem.endsWith(normTarget) || (rem.length >= 8 && normTarget.endsWith(rem));
+      });
+      if (fallback) {
+        fallback[field] = "";
+        cleanupConsumedCommits();
+        return true;
+      }
+    }
+
+    return false;
+  };
+
+  const consumeLatestMatchingXtermCommit = (
+    data: string,
+    channel: TerminalImeCommitChannel,
+    maxTailEntries: number,
+  ): boolean => {
+    const normTarget = unwrapTerminalCommitText(data);
+    if (!normTarget || xtermCommits.length === 0 || maxTailEntries <= 0) return false;
+    const field: "inputRemaining" | "compRemaining" = channel === "input" ? "inputRemaining" : "compRemaining";
+    const startIdx = Math.max(0, xtermCommits.length - maxTailEntries);
+    let combined = "";
+    for (let i = startIdx; i < xtermCommits.length; i += 1) {
+      combined += xtermCommits[i]![field];
+    }
+    if (combined === normTarget) {
+      for (let i = startIdx; i < xtermCommits.length; i += 1) {
+        xtermCommits[i]![field] = "";
+      }
+      cleanupConsumedCommits();
+      return true;
+    }
+    const last = xtermCommits[xtermCommits.length - 1]!;
+    if (last[field] === normTarget) {
+      last[field] = "";
+      cleanupConsumedCommits();
+      return true;
+    }
+    return false;
+  };
+
+  const recordRescueCommit = (data: string, sourceChannel: TerminalImeCommitChannel) => {
+    const normData = unwrapTerminalCommitText(data);
+    if (!normData) return;
+    const now = Date.now();
+    // Satisfy ONLY the opposite channel so paired input/compositionend never double-rescue,
+    // while repeated dropped commits on the same channel still rescue independently.
+    pushCommitEntry(
+      data,
+      sourceChannel === "comp" ? normData : "",
+      sourceChannel === "input" ? normData : "",
+      now,
+    );
   };
 
   let onPostXtermData: () => void = () => {};
@@ -291,28 +447,41 @@ export function attachTerminalImeBridge(
     if (!data) return;
     lastActivityAt = Date.now();
     emittedSeq += 1;
-    pruneCommits(lastActivityAt);
-    xtermCommits.push({ data, at: lastActivityAt });
-    if (xtermCommits.length > 32) xtermCommits.shift();
+    const normData = unwrapTerminalCommitText(data);
+    if (normData) {
+      pushCommitEntry(data, normData, normData, lastActivityAt);
+    }
+    if (textarea && !composing) {
+      const isPureControl = /^[\x00-\x1f\x7f]+$/.test(normData) || (data.startsWith("\x1b") && normData === data);
+      if (!pendingFlushCancel || !isPureControl) {
+        syncedValue = textarea.value;
+      }
+    }
     onCommit(data);
     onPostXtermData();
   };
 
   if (!textarea) {
-    return {
+    const nullBridge: TerminalImeBridge = {
       handleXtermData,
       isComposing: () => false,
       syncCompositionOverlay: () => {},
       resetBuffer: () => {
         if (disposed) return resetSeq;
+        syncedValue = "";
         resetSeq += 1;
         return resetSeq;
       },
       getResetSeq: () => resetSeq,
+      getSyncedValue: () => syncedValue,
+      setSyncedValue: (value: string) => {
+        syncedValue = value;
+      },
       dispose: () => {
         disposed = true;
       },
     };
+    return nullBridge;
   }
 
   textarea.setAttribute?.("autocorrect", "off");
@@ -330,12 +499,14 @@ export function attachTerminalImeBridge(
 
   const resetBuffer = (): number => {
     if (disposed || composing) return resetSeq;
+    pendingFlushCancel?.();
     if (compactTimer !== null) {
       clearTimeout(compactTimer);
       compactTimer = null;
     }
     textarea.value = "";
     lastTextareaValue = "";
+    syncedValue = "";
     beforeInputSeq = null;
     captureSeq = null;
     resetSeq += 1;
@@ -484,12 +655,16 @@ export function attachTerminalImeBridge(
 
   const onCompositionStart = () => {
     composing = true;
+    pendingFlushCancel?.();
     if (compactTimer !== null) {
       clearTimeout(compactTimer);
       compactTimer = null;
     }
-    lastActivityAt = Date.now();
+    const now = Date.now();
+    lastActivityAt = now;
+    compStartedAt = now;
     lastTextareaValue = textarea.value;
+    syncedValue = textarea.value;
     beforeInputSeq = null;
     captureSeq = null;
     lastCompEnd = null;
@@ -506,16 +681,25 @@ export function attachTerminalImeBridge(
 
   const onCompositionEnd = (ev: Event) => {
     composing = false;
-    lastActivityAt = Date.now();
+    const endedAt = Date.now();
+    lastActivityAt = endedAt;
     lastTextareaValue = textarea.value;
     const compData = (ev as CompositionEvent).data ?? "";
-    const endedAt = Date.now();
+    const compSinceAt =
+      compStartedAt !== null
+        ? Math.min(endedAt, Math.max(compStartedAt, endedAt - COMMIT_MATCH_WINDOW_MS))
+        : endedAt;
+    compStartedAt = null;
     if (compData) lastCompEnd = { data: compData, at: endedAt };
     const settleMs = compData.length > 64 ? 20 : COMP_SETTLE_MS;
     scheduleTimer(settleMs, () => {
       if (composing) return;
-      if (compData && !consumeMatchingXtermCommit(compData, endedAt)) {
+      if (compData && !consumeMatchingXtermCommit(compData, compSinceAt, "comp")) {
         emitTelemetry("rescue_comp", { chars: compData.length });
+        recordRescueCommit(compData, "comp");
+        if (!composing && !pendingFlushCancel) {
+          syncedValue = textarea.value;
+        }
         onCommit(compData);
       }
       clearStuckCompositionView();
@@ -525,13 +709,16 @@ export function attachTerminalImeBridge(
 
   const onPaste = (ev: Event) => {
     composing = false;
+    pendingFlushCancel?.();
     lastPasteAt = Date.now();
     lastActivityAt = lastPasteAt;
+    syncedValue = textarea.value;
     if ((ev as ClipboardEvent).clipboardData) {
       ev.preventDefault?.();
     }
     scheduleTimer(0, () => {
       lastTextareaValue = textarea.value;
+      syncedValue = textarea.value;
       clearStuckCompositionView();
     });
   };
@@ -578,25 +765,43 @@ export function attachTerminalImeBridge(
 
     const now = Date.now();
     if (
-      (inputType === "insertFromComposition" || inputType === "insertCompositionText") &&
+      (!inputType ||
+        inputType === "insertText" ||
+        inputType === "insertFromComposition" ||
+        inputType === "insertCompositionText" ||
+        inputType === "insertReplacementText") &&
       lastCompEnd &&
       lastCompEnd.data === rawData &&
-      now - lastCompEnd.at < 25
+      now - lastCompEnd.at < COMP_END_SUPPRESS_MS
     ) {
       scheduleLongIdleCompact();
       return;
     }
 
-    if (emittedSeq > baselineSeq || consumeMatchingXtermCommit(rawData, now)) {
+    // Preserve strict FIFO order across pending input rescues:
+    // - If xterm emitted synchronously for THIS input event (`emittedSeq > baselineSeq`), consume its tail entry immediately.
+    // - Otherwise, only consume immediately when no earlier input rescues are still queued ahead of us.
+    if (emittedSeq > baselineSeq) {
+      consumeLatestMatchingXtermCommit(rawData, "input", emittedSeq - baselineSeq);
+      scheduleLongIdleCompact();
+      return;
+    }
+    if (pendingInputRescues === 0 && consumeMatchingXtermCommit(rawData, now, "input")) {
       scheduleLongIdleCompact();
       return;
     }
 
     // Wait past xterm's 0ms _handleAnyTextareaChanges timer before rescuing dropped WKWebView/Android/Harmony commits.
+    pendingInputRescues += 1;
     scheduleTimer(INPUT_SETTLE_MS, () => {
+      pendingInputRescues = Math.max(0, pendingInputRescues - 1);
       if (composing) return;
-      if (!consumeMatchingXtermCommit(rawData, now)) {
+      if (!consumeMatchingXtermCommit(rawData, now, "input")) {
         emitTelemetry("rescue_xpc", { chars: rawData.length, inputType: inputType || "unknown" });
+        recordRescueCommit(rawData, "input");
+        if (!composing && !pendingFlushCancel) {
+          syncedValue = textarea.value;
+        }
         onCommit(rawData);
       }
       scheduleLongIdleCompact();
@@ -611,14 +816,20 @@ export function attachTerminalImeBridge(
   textarea.addEventListener("paste", onPaste);
   textarea.addEventListener("input", onBubbleInput);
 
-  return {
+  const bridge: TerminalImeBridge = {
     handleXtermData,
     isComposing: () => composing,
     syncCompositionOverlay: clampCompositionOverlay,
     resetBuffer,
     getResetSeq: () => resetSeq,
+    getSyncedValue: () => syncedValue,
+    setSyncedValue: (value: string) => {
+      syncedValue = value;
+    },
     dispose: () => {
       disposed = true;
+      pendingFlushCancel?.();
+      pendingInputRescues = 0;
       if (compactTimer !== null) {
         clearTimeout(compactTimer);
         compactTimer = null;
@@ -634,6 +845,22 @@ export function attachTerminalImeBridge(
       textarea.removeEventListener("input", onBubbleInput);
     },
   };
+
+  bridgeInternals.set(bridge, {
+    isDisposed: () => disposed,
+    hasPendingInputRescue: () => pendingInputRescues > 0,
+    setPendingFlushCancel: (cancel) => {
+      pendingFlushCancel = cancel;
+    },
+    trackTimer: (id) => {
+      timers.add(id);
+    },
+    untrackTimer: (id) => {
+      timers.delete(id);
+    },
+  });
+
+  return bridge;
 }
 
 const patchedCompositionHelpers = new WeakSet<XtermCompositionHelperLike>();
@@ -641,16 +868,33 @@ const patchedCompositionHelpers = new WeakSet<XtermCompositionHelperLike>();
 /**
  * Patches xterm.js `CompositionHelper` so:
  * 1. `updateCompositionElements` keeps the inline preedit overlay clamped inside `.xterm-screen`.
- * 2. `_handleAnyTextareaChanges` emits ONLY `diffTerminalTextareaChange(oldValue, newValue)` guarded by
- *    monotonic `imeBridge.getResetSeq()`, eliminating WebKitGTK + fcitx5 (`keyCode === 229`) replays of
- *    historical/backspaced characters when `newValue.replace(oldValue, "")` fails to strip stale prefix text.
+ * 2. `compositionstart` and `_finalizeComposition` cancel any pending `_handleAnyTextareaChanges` flush
+ *    and keep the shared `imeBridge` `syncedValue` baseline atomically synchronized across composition boundaries.
+ * 3. `_handleAnyTextareaChanges` coalesces overlapping `keyCode === 229` calls into a SINGLE pending
+ *    `setTimeout(0)` flush sharing one monotonic `syncedValue` baseline, skips while `_isComposing` or
+ *    `_isSendingComposition` is active, and emits ONLY `diffTerminalTextareaChange(syncedValue, newValue)`
+ *    guarded by monotonic `imeBridge.getResetSeq()`.
  */
 export function patchXtermCompositionHelper(
   compHelper: XtermCompositionHelperLike | null | undefined,
   imeBridge: TerminalImeBridge,
 ): boolean {
   if (!compHelper || patchedCompositionHelpers.has(compHelper)) return false;
+  const internals = bridgeInternals.get(imeBridge);
   let patched = false;
+
+  let pendingTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingResetSeq = -1;
+
+  const clearPendingFlush = () => {
+    if (pendingTimer !== null) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+    pendingResetSeq = -1;
+    internals?.setPendingFlushCancel(null);
+  };
+
   if (typeof compHelper.updateCompositionElements === "function") {
     const origUpdate = compHelper.updateCompositionElements.bind(compHelper);
     compHelper.updateCompositionElements = (recursed?: boolean) => {
@@ -659,38 +903,111 @@ export function patchXtermCompositionHelper(
     };
     patched = true;
   }
+
+  if (typeof compHelper.compositionstart === "function") {
+    const origCompositionStart = compHelper.compositionstart;
+    compHelper.compositionstart = function patchedCompositionStart(this: XtermCompositionHelperLike) {
+      clearPendingFlush();
+      origCompositionStart.call(this);
+      if (this._textarea) {
+        imeBridge.setSyncedValue(this._textarea.value);
+      }
+    };
+    patched = true;
+  }
+
+  if (typeof compHelper._finalizeComposition === "function") {
+    const origFinalize = compHelper._finalizeComposition;
+    compHelper._finalizeComposition = function patchedFinalizeComposition(
+      this: XtermCompositionHelperLike,
+      waitForPropagation: boolean,
+    ) {
+      clearPendingFlush();
+      const myResetSeq = imeBridge.getResetSeq();
+      origFinalize.call(this, waitForPropagation);
+      const ta = this._textarea;
+      if (!ta) return;
+      if (!waitForPropagation) {
+        if (
+          !this._isComposing &&
+          !this._isSendingComposition &&
+          !imeBridge.isComposing() &&
+          imeBridge.getResetSeq() === myResetSeq
+        ) {
+          imeBridge.setSyncedValue(ta.value);
+        }
+        return;
+      }
+      const syncId = setTimeout(() => {
+        internals?.untrackTimer(syncId);
+        if (internals?.isDisposed()) return;
+        if (
+          !this._isComposing &&
+          !this._isSendingComposition &&
+          !imeBridge.isComposing() &&
+          imeBridge.getResetSeq() === myResetSeq &&
+          pendingTimer === null
+        ) {
+          imeBridge.setSyncedValue(ta.value);
+        }
+      }, 0);
+      internals?.trackTimer(syncId);
+    };
+    patched = true;
+  }
+
   if (
     typeof compHelper._handleAnyTextareaChanges === "function" &&
     compHelper._textarea &&
     typeof compHelper._coreService?.triggerDataEvent === "function"
   ) {
-    let pendingCount = 0;
-    let baseValue = "";
-    let baseResetSeq = -1;
     compHelper._handleAnyTextareaChanges = function patchedHandleAnyTextareaChanges(
       this: XtermCompositionHelperLike,
     ) {
       const ta = this._textarea;
       const coreService = this._coreService;
       if (!ta || !coreService) return;
-      const myResetSeq = imeBridge.getResetSeq();
-      if (pendingCount === 0 || baseResetSeq !== myResetSeq) {
-        baseValue = ta.value;
-        baseResetSeq = myResetSeq;
+      if (internals?.isDisposed()) return;
+      if (this._isComposing || this.isComposing || this._isSendingComposition || imeBridge.isComposing()) {
+        return;
       }
-      pendingCount += 1;
-      setTimeout(() => {
-        pendingCount = Math.max(0, pendingCount - 1);
-        if (this._isComposing || this.isComposing || imeBridge.isComposing()) return;
+      const myResetSeq = imeBridge.getResetSeq();
+      if (pendingTimer !== null) {
+        if (pendingResetSeq === myResetSeq) {
+          return;
+        }
+        clearPendingFlush();
+      }
+
+      const curVal = ta.value;
+      const curSynced = imeBridge.getSyncedValue();
+      const preservePendingInputBase =
+        Boolean(internals?.hasPendingInputRescue()) &&
+        curVal.length > curSynced.length &&
+        curVal.startsWith(curSynced);
+      if (!preservePendingInputBase) {
+        imeBridge.setSyncedValue(curVal);
+      }
+
+      pendingResetSeq = myResetSeq;
+      internals?.setPendingFlushCancel(clearPendingFlush);
+      pendingTimer = setTimeout(() => {
+        pendingTimer = null;
+        pendingResetSeq = -1;
+        internals?.setPendingFlushCancel(null);
+        if (internals?.isDisposed()) return;
+        if (this._isComposing || this.isComposing || this._isSendingComposition || imeBridge.isComposing()) {
+          return;
+        }
         if (imeBridge.getResetSeq() !== myResetSeq) return;
         const newValue = ta.value;
-        const prevBaseValue = baseValue;
+        const prevBaseValue = imeBridge.getSyncedValue();
         if (newValue === prevBaseValue) {
           this._dataAlreadySent = "";
           return;
         }
         const diff = diffTerminalTextareaChange(prevBaseValue, newValue);
-        baseValue = newValue;
+        imeBridge.setSyncedValue(newValue);
         this._dataAlreadySent = diff;
         if (diff.length > 0) {
           coreService.triggerDataEvent(diff, true);
@@ -701,6 +1018,7 @@ export function patchXtermCompositionHelper(
     };
     patched = true;
   }
+
   if (patched) patchedCompositionHelpers.add(compHelper);
   return patched;
 }
