@@ -25,6 +25,7 @@ import {
   type ConvEvent,
 } from "@herdr-pocket/protocol";
 import type { CapturedMobileCommand, Followed } from "./outbox";
+import { interleaveMobilePendingSends } from "./mobileChatDedup";
 import type { MobileSessionResetNotice } from "./sessionReset";
 import type { PendingSend } from "./store";
 import { shellTurnMatchesCommand, type ShellChatTurn } from "./terminalChat";
@@ -667,11 +668,24 @@ export function foldEventsWithStats(
           clearPriorStreaming();
           finalizeOpenTools();
           pendingCommandLabel = null;
-          const prevRow = rows[rows.length - 1];
-          if (prevRow?.type === "user" && Math.abs((e.ts || 0) - (prevRow.ts || 0)) <= 15_000) {
-            const prevSplit = splitFiles(unwrapPastedContent(prevRow.text).text);
+          // Scan past non-substantive rows (`system`/`model_switch`/`compact_notice`) so dual-ID
+          // duplicate `user_message` echoes separated by a stray system note still coalesce within 15s,
+          // while stopping immediately at any assistant/tool/thinking/turn_end boundary.
+          let prevUserRow: Extract<Row, { type: "user" }> | undefined;
+          for (let j = rows.length - 1; j >= 0; j -= 1) {
+            const cand = rows[j]!;
+            if (cand.type === "user") {
+              prevUserRow = cand;
+              break;
+            }
+            if (cand.type !== "system" && cand.type !== "model_switch" && cand.type !== "compact_notice") {
+              break;
+            }
+          }
+          if (prevUserRow && Math.abs((e.ts || 0) - (prevUserRow.ts || 0)) <= 15_000) {
+            const prevSplit = splitFiles(unwrapPastedContent(prevUserRow.text).text);
             const nextSplit = splitFiles(unwrapPastedContent(e.text).text);
-            const prevCore = (prevSplit.text || (prevSplit.count ? "" : unwrapPastedContent(prevRow.text).text.trim())).replace(/[\s\u200B-\u200D\uFEFF]+/g, "");
+            const prevCore = (prevSplit.text || (prevSplit.count ? "" : unwrapPastedContent(prevUserRow.text).text.trim())).replace(/[\s\u200B-\u200D\uFEFF]+/g, "");
             const nextCore = (nextSplit.text || (nextSplit.count ? "" : unwrapPastedContent(e.text).text.trim())).replace(/[\s\u200B-\u200D\uFEFF]+/g, "");
             const sameAtts =
               prevSplit.count === nextSplit.count &&
@@ -680,9 +694,9 @@ export function foldEventsWithStats(
                 (prevSplit.lines.length === nextSplit.lines.length &&
                   prevSplit.lines.every((l, idx) => l === nextSplit.lines[idx])));
             if (prevCore === nextCore && sameAtts) {
-              // Coalesce consecutive duplicate user_message echoes emitted with different ids (PC parity).
+              // Coalesce duplicate user_message echoes emitted with different ids (PC parity).
               if (nextSplit.lines.length > prevSplit.lines.length) {
-                prevRow.text = e.text;
+                prevUserRow.text = e.text;
               }
               break;
             }
@@ -1017,7 +1031,14 @@ function groupTools(rows: Row[], mode: ChatDisplayMode): Row[] {
     let groupTs: number | undefined;
     for (let i = pending.length - 1; i >= 0; i -= 1) {
       const item = pending[i]!;
-      const t = item.type === "tool" ? (item.result?.ts ?? item.call.ts) : item.type === "system" ? item.ts : undefined;
+      const t =
+        item.type === "tool"
+          ? (item.result?.ts ?? item.call.ts)
+          : item.type === "thinking"
+            ? item.ts
+            : item.type === "system"
+              ? item.ts
+              : undefined;
       if (typeof t === "number" && t > 0) {
         groupTs = t;
         break;
@@ -1582,68 +1603,13 @@ export function interleaveMobileRows(args: {
     agentKey,
   });
 
-  let chronoOut: Row[];
-  if (sends.shown.length === 0) {
-    chronoOut = interleaved;
-  } else {
-    const activeSends = sends.shown.filter((s) => s.state !== "queued").sort((a, b) => a.ts - b.ts);
-    const tailQueuedSends = sends.shown.filter((s) => s.state === "queued").sort((a, b) => a.ts - b.ts);
-    if (activeSends.length === 0) {
-      chronoOut = [...interleaved, ...tailQueuedSends.map(toPendingRow)];
-    } else {
-      const firstSendTs = activeSends[0]!.ts;
-      const assistantRepliesToPersistedUser = (idx: number): boolean => {
-        for (let j = idx - 1; j >= 0; j -= 1) {
-          const prev = interleaved[j]!;
-          if (prev.type === "turn_end" || prev.type === "session_cleared") return false;
-          if (prev.type === "user") return true;
-        }
-        return false;
-      };
-      let anchorIdx = -1;
-      for (let i = interleaved.length - 1; i >= 0; i -= 1) {
-        const r = interleaved[i]!;
-        const rTs = rowTimestamp(r);
-        if (
-          (r.type === "user" ||
-            r.type === "turn_end" ||
-            r.type === "command_result" ||
-            r.type === "compact_notice" ||
-            r.type === "session_cleared") &&
-          rTs <= firstSendTs
-        ) {
-          anchorIdx = i;
-          break;
-        }
-        if (r.type === "assistant" && (rTs === 0 || rTs < firstSendTs) && assistantRepliesToPersistedUser(i)) {
-          anchorIdx = i;
-          break;
-        }
-      }
-      chronoOut = interleaved.slice(0, anchorIdx + 1);
-      let uIdx = 0;
-      for (let i = anchorIdx + 1; i < interleaved.length; i += 1) {
-        const row = interleaved[i]!;
-        const rTs = rowTimestamp(row);
-        const isRunningRow =
-          (row.type === "tool" && !row.result && !row.orphaned) ||
-          (row.type === "tools" && (row.items.some((t) => !t.result && !t.orphaned) || Boolean(row.streamingThinking)));
-        const allowAtZero = rTs === 0 && !isRunningRow;
-        while (uIdx < activeSends.length && (allowAtZero || (rTs > 0 && rTs >= activeSends[uIdx]!.ts - 1000))) {
-          chronoOut.push(toPendingRow(activeSends[uIdx]!));
-          uIdx += 1;
-        }
-        chronoOut.push(row);
-      }
-      while (uIdx < activeSends.length) {
-        chronoOut.push(toPendingRow(activeSends[uIdx]!));
-        uIdx += 1;
-      }
-      for (const qSend of tailQueuedSends) {
-        chronoOut.push(toPendingRow(qSend));
-      }
-    }
-  }
+  let chronoOut = interleaveMobilePendingSends({
+    interleaved,
+    shown: sends.shown,
+    echoes: sends.echoes,
+    rowTimestamp,
+    toPendingRow,
+  });
 
   if (terminalQueuedItems?.length) {
     if (chronoOut === interleaved) chronoOut = interleaved.slice();

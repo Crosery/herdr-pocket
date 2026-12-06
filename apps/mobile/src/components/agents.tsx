@@ -1,5 +1,5 @@
 import { memo } from "react";
-import { Pressable, View } from "react-native";
+import { Keyboard, Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { router } from "expo-router";
@@ -15,6 +15,7 @@ import { useLive, type LinkStatus } from "../lib/store";
 import { signOut } from "../lib/session";
 
 export function openAgent(key: string) {
+  Keyboard.dismiss();
   router.push({ pathname: "/agent/[key]", params: { key } });
 }
 

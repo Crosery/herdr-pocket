@@ -78,9 +78,15 @@ export default function SettingsScreen() {
     router.replace("/connect");
   }
 
+  const v3Bar = computeV3TabBarMetrics(insets.bottom);
+  const scrollBottomPad = mobileUiV3 ? v3Bar.scrollBottomPadding + space.lg : space.xxxl;
+
   return (
     <PageBackground>
-      <ScrollView contentContainerStyle={{ paddingTop: insets.top + space.xl, paddingLeft: padLeft, paddingRight: padRight, paddingBottom: mobileUiV3 ? computeV3TabBarMetrics(insets.bottom).scrollBottomPadding : space.xxxl }}>
+      <ScrollView
+        scrollIndicatorInsets={{ bottom: mobileUiV3 ? v3Bar.scrollBottomPadding : 0 }}
+        contentContainerStyle={{ paddingTop: insets.top + space.xl, paddingLeft: padLeft, paddingRight: padRight, paddingBottom: scrollBottomPad }}
+      >
         <PageTitle sub="让小羊更合你心意">设置</PageTitle>
 
         {/* This phone: who it is, where it is connected, how the line is. */}

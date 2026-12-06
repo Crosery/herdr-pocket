@@ -11,6 +11,7 @@ import {
   type ScaledSize,
 } from "react-native";
 import { sanitizeKeyboardCoordinates } from "./keyboardMetrics";
+import { resolveKeyboardFrameTransition, resolveNextKeyboardShowSeq } from "./mobileKeyboardLayout";
 
 export interface KeyboardState {
   keyboardOpen: boolean;
@@ -39,12 +40,21 @@ let lastShowSeqBumpAt = 0;
 let lastValidDockedHeight = 0;
 let lastShownAt = 0;
 let hiding = false;
+let hidingSince = 0;
+let hideSafetyTimer: ReturnType<typeof setTimeout> | null = null;
 let activeCleanup: (() => void) | null = null;
 let reconcileTimers: ReturnType<typeof setTimeout>[] = [];
 
 function clearReconcileTimers() {
   for (const t of reconcileTimers) clearTimeout(t);
   reconcileTimers = [];
+}
+
+function clearHideSafetyTimer() {
+  if (hideSafetyTimer !== null) {
+    clearTimeout(hideSafetyTimer);
+    hideSafetyTimer = null;
+  }
 }
 
 function isAnyInputFocused(): boolean {
@@ -55,9 +65,14 @@ function isAnyInputFocused(): boolean {
   }
 }
 
-function readWindowBounds(): { width: number; height: number } {
+function readWindowBounds(): { width: number; height: number; screenHeight: number } {
   const win = Dimensions.get("window");
-  return { width: win.width, height: win.height };
+  const scr = Dimensions.get("screen");
+  const screenHeight =
+    Platform.OS === "ios"
+      ? win.height
+      : Math.max(win.height, typeof scr?.height === "number" && Number.isFinite(scr.height) ? scr.height : win.height);
+  return { width: win.width, height: win.height, screenHeight };
 }
 
 function resolveAnimationDuration(duration?: number): number {
@@ -74,11 +89,16 @@ function resolveAnimationDuration(duration?: number): number {
 }
 
 function nextShowSeqFor(eventName: string): number {
-  const now = Date.now();
-  if (!currentState.keyboardOpen || (eventName === "keyboardWillShow" && now - lastShowSeqBumpAt > 80)) {
-    showSeqCounter += 1;
-    lastShowSeqBumpAt = now;
-  }
+  const res = resolveNextKeyboardShowSeq({
+    eventName,
+    platform: Platform.OS,
+    keyboardOpen: currentState.keyboardOpen,
+    currentSeq: showSeqCounter,
+    lastBumpAt: lastShowSeqBumpAt,
+    now: Date.now(),
+  });
+  showSeqCounter = res.showSeq;
+  lastShowSeqBumpAt = res.lastBumpAt;
   return showSeqCounter;
 }
 
@@ -97,8 +117,8 @@ function readCurrentKeyboardState(): KeyboardState {
   const visible = typeof Keyboard.isVisible === "function" ? Keyboard.isVisible() : false;
   if (!visible) return makeClosedState(0);
   const metrics = typeof Keyboard.metrics === "function" ? Keyboard.metrics() : undefined;
-  const { width, height } = readWindowBounds();
-  const parsed = sanitizeKeyboardCoordinates(metrics, width, height, Platform.OS);
+  const { width, height, screenHeight } = readWindowBounds();
+  const parsed = sanitizeKeyboardCoordinates(metrics, width, height, Platform.OS, screenHeight);
   if (parsed.kind === "shown") {
     if (parsed.height >= 120) lastValidDockedHeight = parsed.height;
     if (showSeqCounter === 0) {
@@ -137,18 +157,43 @@ function commitState(next: KeyboardState) {
   }
 }
 
-function handleShowOrChange(e: KeyboardEvent, eventName: string) {
-  if (eventName === "keyboardWillShow") {
-    hiding = false;
-  } else if (eventName === "keyboardDidShow" && isAnyInputFocused()) {
-    hiding = false;
-  } else if (hiding && (eventName === "keyboardWillChangeFrame" || eventName === "keyboardDidChangeFrame")) {
-    // Ignore stray intermediate frame notifications emitted while iOS keyboard is mid-dismiss.
-    return;
-  }
+/**
+ * Unlocks a freshly mounted screen's keyboard focus guard when the user explicitly focuses
+ * an input on that screen while the soft keyboard is already visible (e.g., transitioning
+ * directly from search into an agent chat composer on Android/iOS).
+ */
+export function bumpKeyboardShowSeq(): void {
+  if (!currentState.keyboardOpen) return;
+  showSeqCounter += 1;
+  lastShowSeqBumpAt = Date.now();
+  commitState({
+    ...currentState,
+    showSeq: showSeqCounter,
+    animationDuration: 0,
+  });
+}
 
-  const { width: winW, height: winH } = readWindowBounds();
-  const parsed = sanitizeKeyboardCoordinates(e?.endCoordinates, winW, winH, Platform.OS);
+function handleShowOrChange(e: KeyboardEvent, eventName: string) {
+  const { width: winW, height: winH, screenHeight } = readWindowBounds();
+  const parsed = sanitizeKeyboardCoordinates(e?.endCoordinates, winW, winH, Platform.OS, screenHeight);
+  const visible = typeof Keyboard.isVisible === "function" ? Keyboard.isVisible() : undefined;
+  const startCoordinates = e && "startCoordinates" in e ? e.startCoordinates : undefined;
+  const transition = resolveKeyboardFrameTransition({
+    eventName,
+    platform: Platform.OS,
+    now: Date.now(),
+    startCoordinates,
+    endCoordinates: e?.endCoordinates,
+    parsed,
+    anyInputFocused: isAnyInputFocused(),
+    keyboardVisible: visible,
+    prev: { hiding, hidingSince },
+  });
+  hiding = transition.next.hiding;
+  hidingSince = transition.next.hidingSince;
+  if (!hiding) clearHideSafetyTimer();
+  if (transition.ignore) return;
+
   const duration = resolveAnimationDuration(e?.duration);
 
   if (parsed.kind === "shown") {
@@ -174,10 +219,11 @@ function handleShowOrChange(e: KeyboardEvent, eventName: string) {
   if (currentState.keyboardOpen && currentState.keyboardHeight > 0) {
     return;
   }
+  const effectiveH = Platform.OS === "ios" ? winH : screenHeight;
   if (
     (eventName === "keyboardWillShow" || eventName === "keyboardDidShow") &&
     lastValidDockedHeight > 0 &&
-    winH > lastValidDockedHeight &&
+    effectiveH > lastValidDockedHeight &&
     isAnyInputFocused()
   ) {
     lastShownAt = Date.now();
@@ -185,7 +231,7 @@ function handleShowOrChange(e: KeyboardEvent, eventName: string) {
     commitState({
       keyboardOpen: true,
       keyboardHeight: lastValidDockedHeight,
-      keyboardScreenY: winH - lastValidDockedHeight,
+      keyboardScreenY: effectiveH - lastValidDockedHeight,
       showSeq,
       animationDuration: duration,
     });
@@ -193,7 +239,27 @@ function handleShowOrChange(e: KeyboardEvent, eventName: string) {
 }
 
 function handleHide(e: KeyboardEvent, eventName: "keyboardWillHide" | "keyboardDidHide") {
-  hiding = eventName === "keyboardWillHide";
+  clearHideSafetyTimer();
+  if (eventName === "keyboardWillHide") {
+    hiding = true;
+    hidingSince = Date.now();
+    // Safety recovery: if iOS interactive drag-cancel suppresses `keyboardDidHide`, reconcile
+    // after the animation window so `hiding` can never deadlock the composer behind the IME.
+    hideSafetyTimer = setTimeout(() => {
+      hideSafetyTimer = null;
+      if (!hiding) return;
+      hiding = false;
+      hidingSince = 0;
+      const recovered = readCurrentKeyboardState();
+      if (recovered.keyboardOpen && isAnyInputFocused()) {
+        const showSeq = nextShowSeqFor("reconcile");
+        commitState({ ...recovered, showSeq, animationDuration: 0 });
+      }
+    }, 500);
+  } else {
+    hiding = false;
+    hidingSince = 0;
+  }
   commitState(makeClosedState(resolveAnimationDuration(e?.duration)));
 }
 
@@ -201,18 +267,23 @@ function reconcileAfterForeground(activatedAt: number, settled: boolean) {
   const visible = typeof Keyboard.isVisible === "function" ? Keyboard.isVisible() : false;
   const focused = isAnyInputFocused();
   const metrics = typeof Keyboard.metrics === "function" ? Keyboard.metrics() : undefined;
-  const { width: winW, height: winH } = readWindowBounds();
+  const { width: winW, height: winH, screenHeight } = readWindowBounds();
+  const effectiveH = Platform.OS === "ios" ? winH : screenHeight;
 
   if (!visible && (!focused || (settled && lastShownAt < activatedAt))) {
     hiding = false;
+    hidingSince = 0;
+    clearHideSafetyTimer();
     commitState(makeClosedState(0));
     return;
   }
 
   if (visible && metrics) {
-    const parsed = sanitizeKeyboardCoordinates(metrics, winW, winH, Platform.OS);
+    const parsed = sanitizeKeyboardCoordinates(metrics, winW, winH, Platform.OS, screenHeight);
     if (parsed.kind === "shown") {
       hiding = false;
+      hidingSince = 0;
+      clearHideSafetyTimer();
       if (parsed.height >= 120) lastValidDockedHeight = parsed.height;
       const showSeq = nextShowSeqFor("reconcile");
       commitState({
@@ -224,19 +295,23 @@ function reconcileAfterForeground(activatedAt: number, settled: boolean) {
       });
     } else if (parsed.kind === "hidden") {
       hiding = false;
+      hidingSince = 0;
+      clearHideSafetyTimer();
       commitState(makeClosedState(0));
     } else if (
       focused &&
       !currentState.keyboardOpen &&
       lastValidDockedHeight > 0 &&
-      winH > lastValidDockedHeight
+      effectiveH > lastValidDockedHeight
     ) {
       hiding = false;
+      hidingSince = 0;
+      clearHideSafetyTimer();
       const showSeq = nextShowSeqFor("reconcile");
       commitState({
         keyboardOpen: true,
         keyboardHeight: lastValidDockedHeight,
-        keyboardScreenY: winH - lastValidDockedHeight,
+        keyboardScreenY: effectiveH - lastValidDockedHeight,
         showSeq,
         animationDuration: 0,
       });
@@ -257,6 +332,8 @@ function getKeyboardSnapshot(): KeyboardState {
 function ensureStarted() {
   if (activeCleanup) return;
   hiding = false;
+  hidingSince = 0;
+  clearHideSafetyTimer();
   const initial = readCurrentKeyboardState();
   if (!statesEqual(currentState, initial)) {
     currentState = initial;
@@ -296,11 +373,15 @@ function ensureStarted() {
     ];
   });
 
-  const dimSub: NativeEventSubscription = Dimensions.addEventListener("change", ({ window }: { window: ScaledSize }) => {
+  const dimSub: NativeEventSubscription = Dimensions.addEventListener("change", ({ window, screen }: { window: ScaledSize; screen: ScaledSize }) => {
     if (!currentState.keyboardOpen) return;
+    const screenH =
+      Platform.OS === "ios"
+        ? window.height
+        : Math.max(window.height, typeof screen?.height === "number" && Number.isFinite(screen.height) ? screen.height : window.height);
     const metrics = typeof Keyboard.metrics === "function" ? Keyboard.metrics() : undefined;
     if (metrics) {
-      const parsed = sanitizeKeyboardCoordinates(metrics, window.width, window.height, Platform.OS);
+      const parsed = sanitizeKeyboardCoordinates(metrics, window.width, window.height, Platform.OS, screenH);
       if (parsed.kind === "shown") {
         commitState({
           keyboardOpen: true,
@@ -316,14 +397,16 @@ function ensureStarted() {
         return;
       }
     }
-    if (window.height > 0 && currentState.keyboardHeight > window.height * 0.82) {
+    if (screenH > 0 && currentState.keyboardHeight > screenH * 0.82) {
       commitState(makeClosedState(0));
     }
   });
 
   activeCleanup = () => {
     clearReconcileTimers();
+    clearHideSafetyTimer();
     hiding = false;
+    hidingSince = 0;
     for (const sub of kbSubs) sub.remove();
     appSub.remove();
     dimSub.remove();

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { FlatList, Modal, Pressable, RefreshControl, ScrollView, View } from "react-native";
+import { FlatList, Keyboard, Modal, Pressable, RefreshControl, ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { router, useLocalSearchParams } from "expo-router";
@@ -176,7 +176,10 @@ export function AgentsHubV3() {
     return (
       <Pressable
         key={agent.key}
-        onPress={() => router.push({ pathname: "/agent/[key]", params: { key: agent.key, tab: agent.isShell ? "terminal" : "chat" } })}
+        onPress={() => {
+          Keyboard.dismiss();
+          router.push({ pathname: "/agent/[key]", params: { key: agent.key, tab: agent.isShell ? "terminal" : "chat" } });
+        }}
         onLongPress={() => setMenu(agent)}
         style={({ pressed }) => ({
           flexDirection: "row",
@@ -311,6 +314,7 @@ export function AgentsHubV3() {
       <FlatList
         data={[1]}
         keyExtractor={() => "v3-body"}
+        keyboardShouldPersistTaps="handled"
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
         contentContainerStyle={{
           paddingLeft: padLeft,

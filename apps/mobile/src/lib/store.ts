@@ -396,7 +396,7 @@ export const usePending = create<PendingState>()(
                 text,
                 ts: Date.now(),
                 pictures: pictures?.length ? pictures : undefined,
-                ...(baselineIds?.length ? { baselineIds: baselineIds.slice(-64) } : {}),
+                ...(baselineIds !== undefined ? { baselineIds: baselineIds.slice(-64) } : {}),
                 state: "sending" as const,
               },
             ].slice(-20),

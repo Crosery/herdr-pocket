@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentRef } from "react";
-import { Image, Pressable, ScrollView, TextInput as RNTextInput, useWindowDimensions, View, type TextStyle } from "react-native";
+import { Dimensions, Image, Platform, Pressable, ScrollView, TextInput as RNTextInput, useWindowDimensions, View, type TextStyle } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Clipboard from "expo-clipboard";
@@ -158,10 +158,10 @@ function mobileSlashGlyph(kind: SlashIconKind): keyof typeof MaterialCommunityIc
 import { usePalette } from "../theme/theme";
 import { agentStatusLabel, fonts, radius, space, statusColors } from "../theme/tokens";
 import { computeComposerBarMetrics, computePopupMaxHeight, horizontalPad } from "../lib/layoutMetrics";
-import { useKeyboardState } from "../lib/useKeyboardState";
+import { bumpKeyboardShowSeq, useKeyboardState } from "../lib/useKeyboardState";
 import { TermKeyboard } from "./TermKeyboard";
 import { EmptyState, IconTile, PocketToast, SendPill } from "./ui";
-import { PocketButton, PocketCheck, PocketChip, PocketDialog, PocketProgress, PocketSearch, PocketSheet, PocketSpinner, RowAction, type PocketIcon } from "./pocket";
+import { PocketActionSheet, PocketButton, PocketCheck, PocketChip, PocketDialog, PocketProgress, PocketSearch, PocketSheet, PocketSpinner, RowAction, type PocketIcon, type SheetAction } from "./pocket";
 
 // ---------------------------------------------------------------------------
 // Terminal
@@ -1314,6 +1314,11 @@ function useDirectTyping(agent: Agent, onError: (message: string, unsupported: b
   return { on, input, start, stop, push };
 }
 
+export interface ComposerExternalCommand {
+  kind: "model" | "thinking" | "usage";
+  seq: number;
+}
+
 /**
  * `chat`: a message box (keys behind a toggle). `terminal`: the key bar only, so the screen gets the room;
  * the keyboard button types straight into the terminal (older hosts: a one-line box).
@@ -1325,6 +1330,7 @@ export function Composer({
   onOpenTerminal,
   hasReasoningEvents,
   rewindRequest,
+  composerCommand,
 }: {
   agent: Agent;
   bottomInset: number;
@@ -1332,12 +1338,15 @@ export function Composer({
   onOpenTerminal?: () => void;
   hasReasoningEvents?: boolean;
   rewindRequest?: { eventId: string; seq: number } | null;
+  composerCommand?: ComposerExternalCommand | null;
 }) {
   const p = usePalette();
   const qc = useQueryClient();
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
   const { keyboardOpen, keyboardHeight } = useKeyboardState();
+  const mobileUiV3 = useSettings((x) => x.mobileUiV3);
+  const [v3PlusOpen, setV3PlusOpen] = useState(false);
   const [text, setTextState] = useState(() => getMobileDraft(agent.key).text);
   /** Pictures to go with the next message (chat only). */
   const [pictures, setPicturesState] = useState<Attachment[]>(() => getMobileDraft(agent.key).pictures);
@@ -1740,6 +1749,19 @@ export function Composer({
     },
     [loadModelsWithTerminalFallback],
   );
+
+  const lastComposerCommandSeqRef = useRef(0);
+  useEffect(() => {
+    if (!composerCommand || composerCommand.seq === lastComposerCommandSeqRef.current) return;
+    lastComposerCommandSeqRef.current = composerCommand.seq;
+    if (composerCommand.kind === "usage") {
+      openUsageCard();
+    } else if (composerCommand.kind === "model") {
+      openModelPicker("model");
+    } else if (composerCommand.kind === "thinking") {
+      openModelPicker("thinking");
+    }
+  }, [composerCommand, openModelPicker, openUsageCard]);
 
   function applyModelOrThinking(opts: { modelId?: string; thinkingLevel?: string }) {
     const cleanModel = opts.modelId?.trim();
@@ -2649,7 +2671,14 @@ export function Composer({
   }, [agent.deviceId, agent.key, mobileRewindCap.resetCommand, mobileRewindCap.supportsUndoSteps, mobileRewindChronTurns, mobileRewindPriorCount, mobileRewindStepsBack, onOpenTerminal, qc, refreshSoon, rewindBusy, rewindIncludePrior, selectedRewindTurn, setText]);
 
   const metrics = computeComposerBarMetrics(width, textScale);
-  const popupMaxHeight = computePopupMaxHeight(height, keyboardHeight);
+  const screenH =
+    Platform.OS === "android"
+      ? Math.max(height, Dimensions.get("screen").height || height)
+      : height;
+  // On Android <=14 adjustResize, `height` already excludes the IME; avoid subtracting `keyboardHeight` twice.
+  const androidAlreadyResized =
+    Platform.OS === "android" && keyboardHeight > 0 && screenH - height >= keyboardHeight * 0.65;
+  const popupMaxHeight = computePopupMaxHeight(height, androidAlreadyResized ? 0 : keyboardHeight);
   const padLeft = horizontalPad(metrics.outerMargin, insets.left);
   const padRight = horizontalPad(metrics.outerMargin, insets.right);
 
@@ -4199,6 +4228,231 @@ export function Composer({
         );
       })() : null}
       {showInput ? (
+      mobileUiV3 && mode === "chat" ? (() => {
+        const ct = usageData?.session?.contextTokens ?? agent.contextTokens;
+        const rawCl = usageData?.session?.contextLimit ?? agent.contextLimit ?? 0;
+        const inferredCl =
+          rawCl === 0 && ct && ct > 0
+            ? inferMobileFallbackContextLimit(usageData?.model || agent.model, usageData?.harness || agent.harness, ct)
+            : 0;
+        const cl = rawCl > 0 ? rawCl : inferredCl;
+        const rawPct =
+          inferredCl > 0 && ct !== undefined
+            ? (ct / cl) * 100
+            : (usageData?.session?.contextPct ?? (cl > 0 && ct !== undefined ? (ct / cl) * 100 : undefined));
+        const ctxSub =
+          rawPct !== undefined
+            ? `已用 ${Math.round(Math.max(0, Math.min(100, rawPct)))}%`
+            : ct && ct > 0
+              ? (compactNum(ct) ?? "查看上下文占用")
+              : "查看上下文占用";
+        const canSendV3 =
+          online &&
+          (isBtwDraft
+            ? /^\/btw\s+\S/i.test(text.trim())
+            : Boolean(text.trim() || pictures.length));
+        const showV3Stop = online && agent.status === "working" && !text.trim() && !pictures.length;
+        const v3PlusActions: SheetAction[] = [
+          {
+            key: "image",
+            label: "添加图片",
+            sub: pictures.length ? `已选 ${pictures.length}/${PUT_LIMITS.files} 张` : "从相册选取并随消息发送",
+            icon: "image-outline",
+            disabled: !online || picking,
+            onPress: () => {
+              void attach();
+            },
+          },
+          {
+            key: "keys",
+            label: extra ? "收起快捷按键" : "快捷按键",
+            sub: "回车、Esc、方向键与控制键",
+            icon: "keyboard-outline",
+            onPress: () => setExtra((v) => !v),
+          },
+          ...(!agent.isShell && (agent.source === "hc" || agent.source === "herdr")
+            ? [
+                {
+                  key: "model",
+                  label: "切换模型",
+                  sub: effectiveCurrentModel ? effectiveCurrentModel.split("/").pop() : "选择会话模型",
+                  icon: "tune-variant" as const,
+                  disabled: !online,
+                  onPress: () => openModelPicker("model"),
+                },
+                ...(effectiveThinkingLevels.length > 0
+                  ? [
+                      {
+                        key: "thinking",
+                        label: "思考等级",
+                        sub: effectiveCurrentThinking || "调整推理深度",
+                        icon: "brain" as const,
+                        disabled: !online,
+                        onPress: () => openModelPicker("thinking"),
+                      },
+                    ]
+                  : []),
+              ]
+            : []),
+          ...(!agent.isShell
+            ? [
+                {
+                  key: "usage",
+                  label: "用量与上下文",
+                  sub: ctxSub,
+                  icon: "gauge" as const,
+                  onPress: () => openUsageCard(),
+                },
+              ]
+            : []),
+          {
+            key: "slash",
+            label: "斜杠命令",
+            sub: "输入 / 快速调用会话命令",
+            icon: "slash-forward-box",
+            disabled: !online,
+            onPress: () => {
+              setText((prev) => (prev.trimStart().startsWith("/") ? prev : `/${prev}`));
+            },
+          },
+        ];
+        return (
+          <>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "flex-end",
+                gap: 8,
+                marginLeft: padLeft,
+                marginRight: padRight,
+                marginTop: space.xs,
+                paddingHorizontal: 8,
+                paddingVertical: 6,
+                borderRadius: 28,
+                backgroundColor: p.surface,
+                borderWidth: 1,
+                borderColor: p.divider,
+                shadowColor: p.shadow,
+                shadowOpacity: p.dark ? 0 : 0.1,
+                shadowRadius: 12,
+                shadowOffset: { width: 0, height: 3 },
+                elevation: p.dark ? 0 : 2,
+              }}
+            >
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="更多输入工具（图片、模型、思考等级、用量、快捷按键）"
+                onPress={() => setV3PlusOpen(true)}
+                style={({ pressed }) => ({
+                  width: 38,
+                  height: 38,
+                  borderRadius: 19,
+                  flexShrink: 0,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: pressed ? p.surface3 : p.surface2,
+                })}
+              >
+                <MaterialCommunityIcons name="plus" size={21} color={p.ink} />
+              </Pressable>
+              <RNTextInput
+                value={text}
+                onChangeText={setText}
+                onFocus={bumpKeyboardShowSeq}
+                placeholder={!online ? "这台电脑离线了" : agent.status === "working" ? "正在忙，随心输入排队…" : "随心输入"}
+                placeholderTextColor={p.faint}
+                editable={online}
+                multiline
+                autoCapitalize={agent.isShell || text.startsWith("/") ? "none" : undefined}
+                autoCorrect={!agent.isShell && !text.startsWith("/")}
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  fontFamily: fonts.body,
+                  fontSize: 15.5 * textScale,
+                  color: p.ink,
+                  minHeight: 38,
+                  maxHeight: Math.round(15.5 * textScale * 1.4 * 5) + 16,
+                  paddingHorizontal: 4,
+                  paddingTop: 8,
+                  paddingBottom: 8,
+                }}
+                accessibilityLabel="发送给 agent 的内容"
+              />
+              {!text.trim() && !pictures.length ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="打开小羊语音助理"
+                  onPress={() => router.push("/(tabs)")}
+                  style={({ pressed }) => ({
+                    width: 38,
+                    height: 38,
+                    borderRadius: 19,
+                    flexShrink: 0,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: pressed ? p.surface3 : p.surface2,
+                  })}
+                >
+                  <MaterialCommunityIcons name="microphone-outline" size={20} color={p.ink} />
+                </Pressable>
+              ) : null}
+              {showV3Stop ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="中断当前运行"
+                  disabled={stopping}
+                  onPress={stopAgent}
+                  style={({ pressed }) => ({
+                    width: 38,
+                    height: 38,
+                    borderRadius: 19,
+                    flexShrink: 0,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: pressed ? p.surface3 : p.surface2,
+                    opacity: stopping ? 0.55 : 1,
+                  })}
+                >
+                  <View style={{ width: 11, height: 11, borderRadius: 2.5, backgroundColor: p.ink }} />
+                </Pressable>
+              ) : (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    isBtwDraft
+                      ? "发送旁路提问（不打断主线）"
+                      : agent.status === "working"
+                        ? "发送（运行中将自动排队）"
+                        : "发送"
+                  }
+                  disabled={!canSendV3}
+                  onPress={send}
+                  style={({ pressed }) => ({
+                    width: 38,
+                    height: 38,
+                    borderRadius: 19,
+                    flexShrink: 0,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: !canSendV3 ? p.surface2 : pressed ? p.primaryPressed : p.primary,
+                    opacity: !canSendV3 ? 0.6 : 1,
+                  })}
+                >
+                  <MaterialCommunityIcons name="arrow-up" size={20} color={canSendV3 ? p.onPrimary : p.faint} />
+                </Pressable>
+              )}
+            </View>
+            <PocketActionSheet
+              visible={v3PlusOpen}
+              onDismiss={() => setV3PlusOpen(false)}
+              title="输入工具"
+              sub="图片、快捷按键、模型与用量"
+              actions={v3PlusActions}
+            />
+          </>
+        );
+      })() : (
       <View
         style={{
           // Chat: the words get the full width and a toolbar sits under them. Terminal box: one row.
@@ -4227,6 +4481,7 @@ export function Composer({
         <RNTextInput
           value={text}
           onChangeText={setText}
+          onFocus={bumpKeyboardShowSeq}
           placeholder={!online ? "这台电脑离线了" : mode === "chat" ? (agent.status === "working" ? "正在忙，发送会加入排队…" : agent.isShell ? "输入终端命令（如 ls、git status）…" : "回它一句（输入 / 调用命令）…") : "输入到终端，发送时带回车"}
           placeholderTextColor={p.faint}
           editable={online}
@@ -4245,7 +4500,8 @@ export function Composer({
         />
         {mode === "chat" ? (
           <View style={{ flexDirection: "row", alignItems: "center", gap: metrics.itemGap }}>
-            <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: metrics.itemGap }}>
+            {/* Fixed left action icons: keyboard + image attachment */}
+            <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: metrics.itemGap }}>
               <IconTile
                 icon={extra ? "keyboardDown" : "keyboard"}
                 size={metrics.iconBtnSize}
@@ -4254,6 +4510,15 @@ export function Composer({
                 a11y={extra ? "收起快捷按键" : "显示回车、Esc、方向键等快捷按键"}
               />
               <IconTile icon="image" size={metrics.iconBtnSize} disabled={!online || picking} onPress={attach} a11y="添加图片，和消息一起发给它" />
+            </View>
+            {/* Scrollable middle metadata strip: model + thinking + usage/cache pills never collide or crush */}
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              keyboardShouldPersistTaps="always"
+              style={{ flex: 1, minWidth: 0, overflow: "hidden" }}
+              contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 6, paddingRight: 2 }}
+            >
               {!agent.isShell && (agent.source === "hc" || agent.source === "herdr") ? (
                 <>
                   <Pressable
@@ -4262,9 +4527,9 @@ export function Composer({
                     accessibilityRole="button"
                     accessibilityLabel={effectiveCurrentModel ? `当前模型 ${effectiveCurrentModel}，点击切换` : "切换模型"}
                     style={({ pressed }) => ({
-                      flexShrink: 1,
-                      minWidth: metrics.modelMinW,
-                      maxWidth: metrics.modelMaxW,
+                      flexShrink: 0,
+                      minWidth: 82,
+                      maxWidth: 172,
                       height: metrics.pillHeight,
                       overflow: "hidden",
                       paddingHorizontal: metrics.pillPadX,
@@ -4308,9 +4573,9 @@ export function Composer({
                       accessibilityRole="button"
                       accessibilityLabel="切换思考等级"
                       style={({ pressed }) => ({
-                        flexShrink: metrics.allowThinkingShrink ? 1 : 0,
-                        minWidth: metrics.allowThinkingShrink ? metrics.thinkingMinW : undefined,
-                        maxWidth: metrics.thinkingMaxW,
+                        flexShrink: 0,
+                        minWidth: 58,
+                        maxWidth: 112,
                         height: metrics.pillHeight,
                         overflow: "hidden",
                         paddingHorizontal: metrics.pillPadX,
@@ -4341,9 +4606,7 @@ export function Composer({
                   ) : null}
                 </>
               ) : null}
-            </View>
-            <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
-              {mode === "chat" && !agent.isShell ? (() => {
+              {!agent.isShell ? (() => {
                 const ct = usageData?.session?.contextTokens ?? agent.contextTokens;
                 const rawCl = usageData?.session?.contextLimit ?? agent.contextLimit ?? 0;
                 const inferredCl =
@@ -4374,6 +4637,7 @@ export function Composer({
                       else openUsageCard();
                     }}
                     style={({ pressed }) => ({
+                      flexShrink: 0,
                       height: metrics.pillHeight,
                       paddingHorizontal: 8,
                       borderRadius: Math.round(metrics.pillHeight / 2),
@@ -4403,6 +4667,9 @@ export function Composer({
                   </Pressable>
                 );
               })() : null}
+            </ScrollView>
+            {/* Fixed right primary action: Stop / Send */}
+            <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
               {online && agent.status === "working" && !text.trim() && !pictures.length ? (
                 <Pressable
                   accessibilityRole="button"
@@ -4468,6 +4735,7 @@ export function Composer({
           <SendPill width={metrics.sendWidth} height={metrics.actionHeight} disabled={!text.trim() || !online} onPress={send} />
         )}
       </View>
+      )
       ) : null}
       <KeyLayoutDialog visible={tuning} onDismiss={() => setTuning(false)} />
       <PocketSheet
