@@ -1498,10 +1498,15 @@ export function subscribePortalFrames(
     let unsubStream: (() => void) | null = null;
     let unsubClosed: (() => void) | null = null;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let initialFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
     const stopSubscription = () => {
       alive = false;
       pendingAckSeq = lastAckedSeq;
+      if (initialFallbackTimer !== null) {
+        clearTimeout(initialFallbackTimer);
+        initialFallbackTimer = null;
+      }
       if (ackTimer !== null) {
         clearTimeout(ackTimer);
         ackTimer = null;
@@ -1530,27 +1535,35 @@ export function subscribePortalFrames(
 
     // Kick P2P probe / RTT measurement immediately on viewer open so video doesn't stall on relay backoff.
     ensureDirectLinkNow(hostId);
-    void capturePortalFrameOnce(hostId, portalId, opts).catch((err) => {
-      if (!alive) return;
-      if (isPortalClosedError(err)) {
-        markPortalClosed(hostId, portalId);
-        stopSubscription();
+    // Defer the one-shot fallback RPC capture briefly so a live push frame from subscribeStream
+    // wins without triggering a redundant 3s synchronous Page.captureScreenshot stall on open.
+    initialFallbackTimer = setTimeout(() => {
+      initialFallbackTimer = null;
+      if (!alive || lastStreamActivityAt > 0 || state.framesById[portalId] || isPortalMarkedClosed(hostId, portalId)) {
         return;
       }
-      consecutivePollErrors += 1;
-      const curItem = state.itemsById[portalId];
-      if (curItem && !curItem.streamError && !state.framesById[portalId] && consecutivePollErrors >= 2) {
-        ingestPortalStreamEvent(
-          {
-            kind: "portal_event",
-            action: "updated",
-            item: { ...curItem, streamError: (err as Error)?.message || "暂时无法获取远端画面" },
-            at: Date.now(),
-          },
-          hostId,
-        );
-      }
-    });
+      void capturePortalFrameOnce(hostId, portalId, opts).catch((err) => {
+        if (!alive) return;
+        if (isPortalClosedError(err)) {
+          markPortalClosed(hostId, portalId);
+          stopSubscription();
+          return;
+        }
+        consecutivePollErrors += 1;
+        const curItem = state.itemsById[portalId];
+        if (curItem && !curItem.streamError && !state.framesById[portalId] && consecutivePollErrors >= 2) {
+          ingestPortalStreamEvent(
+            {
+              kind: "portal_event",
+              action: "updated",
+              item: { ...curItem, streamError: (err as Error)?.message || "暂时无法获取远端画面" },
+              at: Date.now(),
+            },
+            hostId,
+          );
+        }
+      });
+    }, 350);
 
     const flushAck = () => {
       if (ackTimer !== null) {
@@ -1605,10 +1618,10 @@ export function subscribePortalFrames(
             ackTimer = setTimeout(flushAck, backoffMs);
             return;
           }
-          if (isLocalLoopbackHost || pendingAckSeq - lastAckedSeq >= 2) {
+          if (pendingAckSeq - lastAckedSeq >= 2) {
             flushAck();
           } else {
-            ackTimer = setTimeout(flushAck, 28);
+            ackTimer = setTimeout(flushAck, isLocalLoopbackHost ? 20 : 28);
           }
         });
     };
@@ -1651,10 +1664,10 @@ export function subscribePortalFrames(
                 const backoffMs = Math.min(2_000, 150 * consecutiveAckTimeouts);
                 ackTimer = setTimeout(flushAck, backoffMs);
               }
-            } else if (isLocalLoopbackHost || ev.transport === "local" || pendingAckSeq - lastAckedSeq >= 2) {
+            } else if (pendingAckSeq - lastAckedSeq >= 2) {
               flushAck();
             } else if (ackTimer === null && !ackInFlight) {
-              ackTimer = setTimeout(flushAck, 28);
+              ackTimer = setTimeout(flushAck, isLocalLoopbackHost || ev.transport === "local" ? 20 : 28);
             }
           }
         }

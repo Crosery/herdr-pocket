@@ -51,8 +51,8 @@
 }
 
 .pk-video-badge-center.err {
-  width: auto;
-  height: auto;
+  width: fit-content;
+  height: fit-content;
   max-width: 82%;
   padding: 10px 16px;
   border-radius: 10px;
@@ -63,6 +63,8 @@
 }
 
 .pk-video-badge-center.err .pk-vc-btn {
+  width: auto;
+  min-width: 56px;
   height: 28px;
   padding: 0 12px;
   border-radius: 999px;
@@ -71,6 +73,7 @@
   color: #fff;
   font-size: calc(12px * var(--ts, 1));
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
 }
 

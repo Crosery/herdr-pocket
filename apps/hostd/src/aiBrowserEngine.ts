@@ -1576,11 +1576,23 @@ export class AiBrowserEngine {
       ownerSpace.pages.find((p) => p.label === ownerSpace!.activePage) ??
       ownerSpace.pages[0];
     const openerSess = openerPg ? this.pool.get(openerPg.portalKey) ?? null : null;
+    const popupInitialViewport =
+      ownerSpace.lastViewport ??
+      ownerSpace.pendingViewport ??
+      (openerSess && openerSess.viewportW >= 320 && openerSess.viewportH >= 240
+        ? { width: openerSess.viewportW, height: openerSess.viewportH, dpr: 1 }
+        : undefined);
 
     const label = `p${ownerSpace.nextPageNum++}`;
     const portalKey = `ai-${ownerSpace.id}-${label}`;
     try {
-      const sess = await this.pool.attachExistingTarget(portalKey, info.targetId, info.url, ownerSpace.browserContextId);
+      const sess = await this.pool.attachExistingTarget(
+        portalKey,
+        info.targetId,
+        info.url,
+        ownerSpace.browserContextId,
+        popupInitialViewport ? { initialViewport: popupInitialViewport } : undefined,
+      );
       if (ownerSpace.pages.some((p) => p.targetId === info.targetId)) return;
       // Hold previous page's rendered frame during popup startup so clicking target="_blank" (e.g. Bilibili video)
       // never flashes 5-7 seconds of pure white while the new document loads.

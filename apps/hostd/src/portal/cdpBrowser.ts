@@ -532,6 +532,46 @@ export function normalizeInitialViewport(
   };
 }
 
+/**
+ * Resolves the effective deviceScaleFactor used by a CDP session so pool open/attach and
+ * subsequent `setViewport()` calls agree from frame #1 (eliminating `dpr: 2 -> 1` zoom-in/shrink snaps).
+ */
+export function resolveEffectiveViewportDpr(
+  requestedDpr: number,
+  managedExternally: boolean,
+  isSoftwareRenderer: boolean,
+): number {
+  const safeDpr = Number.isFinite(requestedDpr) && requestedDpr > 0 ? requestedDpr : 1;
+  if (managedExternally) {
+    return Math.min(3, Math.max(1, Math.round(safeDpr * 2) / 2));
+  }
+  if (isSoftwareRenderer) {
+    return Math.min(1.5, Math.max(1, Math.round(safeDpr * 2) / 2));
+  }
+  return 1;
+}
+
+/**
+ * Computes the effective CDP `Page.startScreencast` pixel dimensions, capping `maxWidth` to the
+ * actual rendered viewport pixel width (`viewportW * viewportDpr`) so Chromium never upscales or
+ * needlessly restarts screencast when ABR adjusts widths above native viewport resolution.
+ */
+export function computeEffectiveScreencastTarget(input: {
+  maxWidth: number;
+  viewportW: number;
+  viewportH: number;
+  viewportDpr?: number;
+}): { width: number; height: number } {
+  const safeVpW = Number.isFinite(input.viewportW) && input.viewportW > 0 ? input.viewportW : VIEWPORT_W;
+  const safeVpH = Number.isFinite(input.viewportH) && input.viewportH > 0 ? input.viewportH : VIEWPORT_H;
+  const safeDpr = Number.isFinite(input.viewportDpr) && (input.viewportDpr ?? 0) > 0 ? input.viewportDpr! : 1;
+  const safeMaxW = Number.isFinite(input.maxWidth) && input.maxWidth > 0 ? input.maxWidth : safeVpW;
+  const nativePixelW = Math.min(3840, Math.max(320, Math.round(safeVpW * Math.max(1, safeDpr))));
+  const width = Math.min(nativePixelW, Math.max(320, Math.round(safeMaxW)));
+  const height = Math.max(240, Math.round((width * safeVpH) / Math.max(1, safeVpW)));
+  return { width, height };
+}
+
 interface CachedBinaryDiscovery {
   key: string;
   expiresAt: number;
@@ -1005,6 +1045,11 @@ export function formatConsoleArgs(args: unknown): string {
     .slice(0, 2000);
 }
 
+function approxBase64ByteLen(b64: string): number {
+  const pad = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((b64.length * 3) / 4) - pad);
+}
+
 export class CdpSession {
   portalId: string;
   readonly targetId: string;
@@ -1026,6 +1071,9 @@ export class CdpSession {
   private screencastMaxW = VIEWPORT_W;
   private screencastQuality = 68;
   private screencastActive = false;
+  private activeScreencastW = 0;
+  private activeScreencastH = 0;
+  private activeScreencastQ = 0;
   private screencastStopTimer: NodeJS.Timeout | null = null;
   private settleSharpTimer: NodeJS.Timeout | null = null;
   private viewportDpr = 1;
@@ -1126,6 +1174,20 @@ export class CdpSession {
     return false;
   }
 
+  private ackScreencastFrame(sessionId: number): void {
+    void this.cdp("Page.screencastFrameAck", { sessionId }).catch(() => {});
+  }
+
+  private syncExternalFrameViewport(meta: unknown): void {
+    const m = (meta ?? {}) as { deviceWidth?: unknown; deviceHeight?: unknown };
+    const fw = Number(m.deviceWidth);
+    const fh = Number(m.deviceHeight);
+    if (Number.isFinite(fw) && fw > 0 && Number.isFinite(fh) && fh > 0) {
+      this.viewportW = fw;
+      this.viewportH = fh;
+    }
+  }
+
   onFrame(cb: (frame: PortalFramePayload) => void): () => void {
     this.listeners.add(cb);
     if (this.screencastStopTimer) {
@@ -1173,8 +1235,15 @@ export class CdpSession {
     const safeVpW = Number.isFinite(this.viewportW) && this.viewportW > 0 ? this.viewportW : VIEWPORT_W;
     const safeVpH = Number.isFinite(this.viewportH) && this.viewportH > 0 ? this.viewportH : VIEWPORT_H;
     const safeQuality = Number.isFinite(this.screencastQuality) ? Math.min(90, Math.max(40, Math.round(this.screencastQuality))) : 68;
-    const targetW = Math.min(3840, Math.max(320, Math.round(safeMaxW)));
-    const targetH = Math.max(240, Math.round((targetW * safeVpH) / Math.max(1, safeVpW)));
+    const { width: targetW, height: targetH } = computeEffectiveScreencastTarget({
+      maxWidth: safeMaxW,
+      viewportW: safeVpW,
+      viewportH: safeVpH,
+      viewportDpr: this.viewportDpr,
+    });
+    this.activeScreencastW = targetW;
+    this.activeScreencastH = targetH;
+    this.activeScreencastQ = safeQuality;
     await this.cdp("Page.startScreencast", {
       format: "jpeg",
       quality: safeQuality,
@@ -1183,6 +1252,9 @@ export class CdpSession {
       everyNthFrame: 1,
     }).catch(() => {
       this.screencastActive = false;
+      this.activeScreencastW = 0;
+      this.activeScreencastH = 0;
+      this.activeScreencastQ = 0;
     });
   }
 
@@ -1550,23 +1622,19 @@ export class CdpSession {
       if (msg.method === "Page.screencastFrame" && msg.params?.data) {
         const sessionId = Number(msg.params.sessionId ?? 0);
         if (this.listeners.size === 0) {
-          void this.cdp("Page.screencastFrameAck", { sessionId }).catch(() => {});
+          this.ackScreencastFrame(sessionId);
           this.scheduleScreencastStop();
           return;
         }
-        const meta = msg.params.metadata ?? {};
         const dataStr = String(msg.params.data);
-        const rawBytes = Buffer.from(dataStr, "base64");
         if (!this.hasExplicitViewport && this.managedExternally) {
-          const fw = Number(meta.deviceWidth);
-          const fh = Number(meta.deviceHeight);
-          if (Number.isFinite(fw) && fw > 0 && Number.isFinite(fh) && fh > 0) {
-            this.viewportW = fw;
-            this.viewportH = fh;
-          }
+          this.syncExternalFrameViewport(msg.params.metadata);
         }
         const now = Date.now();
-        if (this.dropBlankFrame(rawBytes.byteLength, now, sessionId)) return;
+        if (this.dropBlankFrame(approxBase64ByteLen(dataStr), now, sessionId)) return;
+        // Pipeline ACK before decode/emit so Chromium encodes the next frame in parallel.
+        void this.cdp("Page.screencastFrameAck", { sessionId }).catch(() => {});
+        const rawBytes = Buffer.from(dataStr, "base64");
         this.emitFrame({
           portalId: this.portalId,
           seq: ++this.seq,
@@ -1589,8 +1657,6 @@ export class CdpSession {
             : {}),
           at: now,
         });
-        // ACK after handing frame to downstream listeners so Chromium paces to our actual consumer.
-        void this.cdp("Page.screencastFrameAck", { sessionId }).catch(() => {});
         this.scheduleIdleSharpFrame();
       } else if (msg.method === "Page.frameStartedLoading") {
         this.isLoading = true;
@@ -2306,11 +2372,7 @@ export class CdpSession {
     const nextH = Math.min(2160, Math.max(240, Math.round(height)));
     // Keep headless CDP screencast at deviceScaleFactor=1 so Chromium `--headless=new` on macOS
     // Retina does not shrink the page into the top-left 1/4 quadrant of the compositor frame.
-    const nextDpr = this.managedExternally
-      ? Math.min(3, Math.max(1, Math.round(safeDprInput * 2) / 2))
-      : this.isSoftwareRenderer
-        ? Math.min(1.5, Math.max(1, Math.round(safeDprInput * 2) / 2))
-        : 1;
+    const nextDpr = resolveEffectiveViewportDpr(safeDprInput, this.managedExternally, this.isSoftwareRenderer);
     this.hasExplicitViewport = true;
     if (
       Math.abs(nextW - this.viewportW) <= 4 &&
@@ -2355,13 +2417,25 @@ export class CdpSession {
         : this.screencastMaxW;
     const nextQ = Math.min(90, Math.max(40, Math.round(rawQ)));
     const nextW = Math.min(3840, Math.max(640, Math.round(rawW)));
-    if (nextQ === this.screencastQuality && nextW === this.screencastMaxW) return;
+    const prevQ = this.screencastQuality;
+    const prevW = this.screencastMaxW;
+    if (nextQ === prevQ && nextW === prevW) return;
+    const nextEffective = computeEffectiveScreencastTarget({
+      maxWidth: nextW,
+      viewportW: this.viewportW,
+      viewportH: this.viewportH,
+      viewportDpr: this.viewportDpr,
+    });
     this.screencastQuality = nextQ;
     this.screencastMaxW = nextW;
-    if (this.screencastActive) {
+    if (
+      this.screencastActive &&
+      (nextEffective.width !== this.activeScreencastW ||
+        nextEffective.height !== this.activeScreencastH ||
+        nextQ !== this.activeScreencastQ)
+    ) {
       await this.cdp("Page.stopScreencast", {}).catch(() => {});
       await this.startScreencastNow();
-      void this.captureOnce(true).catch(() => {});
     }
   }
 
@@ -3325,6 +3399,7 @@ export class CdpBrowserPool {
     opts?: {
       skipDeviceMetricsOverride?: boolean;
       externalResize?: (width: number, height: number, dpr: number) => Promise<void>;
+      initialViewport?: { width?: number; height?: number; dpr?: number } | null;
     },
   ): Promise<CdpSession> {
     const existing = this.get(portalId);
@@ -3334,7 +3409,19 @@ export class CdpBrowserPool {
 
     await this.ensureSharedBrowser();
     const isSoftware = Boolean(this.browserBinPath && /headless[_-]?shell/i.test(this.browserBinPath));
-    const session = new CdpSession(portalId, targetId, url, browserContextId, isSoftware);
+    const managedExternally = Boolean(opts?.skipDeviceMetricsOverride);
+    const normVp = normalizeInitialViewport(opts?.initialViewport);
+    const effectiveVp = normVp
+      ? {
+          width: normVp.width,
+          height: normVp.height,
+          dpr: resolveEffectiveViewportDpr(normVp.dpr, managedExternally, isSoftware),
+        }
+      : null;
+    const session = new CdpSession(portalId, targetId, url, browserContextId, isSoftware, effectiveVp);
+    if (effectiveVp && !managedExternally) {
+      await this.syncTargetWindowBounds(targetId, effectiveVp.width, effectiveVp.height).catch(() => {});
+    }
     await this.connectSessionFast(session, targetId, {
       skipInitialNavigate: true,
       skipDeviceMetricsOverride: opts?.skipDeviceMetricsOverride,
@@ -3538,7 +3625,14 @@ export class CdpBrowserPool {
     if (!targetId) throw new Error("无法创建远端浏览器标签页");
 
     const isSoftware = Boolean(this.browserBinPath && /headless[_-]?shell/i.test(this.browserBinPath));
-    const session = new CdpSession(portalId, targetId, url, opts?.browserContextId, isSoftware, initialVp);
+    const effectiveOpenVp = initialVp
+      ? {
+          width: initialVp.width,
+          height: initialVp.height,
+          dpr: resolveEffectiveViewportDpr(initialVp.dpr, this.attachedExternalCef, isSoftware),
+        }
+      : null;
+    const session = new CdpSession(portalId, targetId, url, opts?.browserContextId, isSoftware, effectiveOpenVp);
     try {
       if (initialVp) {
         await this.syncTargetWindowBounds(targetId, initialVp.width, initialVp.height).catch(() => {});

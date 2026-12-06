@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Lock, RotateCcw, Unlock } from "lucide-react";
 import type { PortalFramePayload, PortalInputAction, PortalItem } from "@herdr-pocket/protocol";
 import {
@@ -89,9 +89,15 @@ export function PortalRemoteStage({
     w: frame?.width ?? item.width ?? 1280,
     h: frame?.height ?? item.height ?? 820,
   });
+  const liveDimsRef = useRef<{ w: number; h: number }>({
+    w: frame?.width ?? item.width ?? 1280,
+    h: frame?.height ?? item.height ?? 820,
+  });
   const lastGeomDiagKeyRef = useRef("");
   const lastCursorDiagKeyRef = useRef("");
   const decodeSeqRef = useRef(0);
+  const decodingInFlightRef = useRef(false);
+  const pendingDecodeFrameRef = useRef<PortalFramePayload | null>(null);
   const [stageSize, setStageSize] = useState({ width: 960, height: 540 });
   const [cursorNxNy, setCursorNxNy] = useState<{ nx: number; ny: number }>({ nx: 0.5, ny: 0.5 });
   const cursorPosRef = useRef<{ nx: number; ny: number }>({ nx: 0.5, ny: 0.5 });
@@ -146,8 +152,11 @@ export function PortalRemoteStage({
     const canvas = canvasRef.current;
     const src = latestSourceRef.current;
     if (!canvas || !src) return;
-    const w = Math.max(1, stageSize.width);
-    const h = Math.max(1, stageSize.height);
+    const liveRect = stageRef.current?.getBoundingClientRect();
+    const w = Math.max(1, liveRect && liveRect.width > 0 ? Math.round(liveRect.width) : stageSize.width);
+    const h = Math.max(1, liveRect && liveRect.height > 0 ? Math.round(liveRect.height) : stageSize.height);
+    const contentW = liveDimsRef.current.w || imgW;
+    const contentH = liveDimsRef.current.h || imgH;
     const dpr = typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1;
     const cw = Math.round(w * dpr);
     const ch = Math.round(h * dpr);
@@ -162,8 +171,8 @@ export function PortalRemoteStage({
     const frameRect = computePortalFrameRect({
       stageWidth: w,
       stageHeight: h,
-      contentWidth: imgW,
-      contentHeight: imgH,
+      contentWidth: contentW,
+      contentHeight: contentH,
       zoom,
       panX: pan.x,
       panY: pan.y,
@@ -181,15 +190,18 @@ export function PortalRemoteStage({
       ctx.fillStyle = pageBg && pageBg !== "rgba(0, 0, 0, 0)" ? pageBg : "rgb(24, 18, 30)";
       ctx.fillRect(0, 0, w, h);
     }
+    const isNativeFit = coversFullStage && Math.abs(zoom - 1) <= 0.005;
     ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
+    ctx.imageSmoothingQuality = isNativeFit ? "low" : "high";
     ctx.drawImage(src, frameRect.left, frameRect.top, frameRect.width, frameRect.height);
   }, [imgH, imgW, pan.x, pan.y, stageSize.height, stageSize.width, zoom]);
 
   const drawCurrentFrameRef = useRef(drawCurrentFrame);
   drawCurrentFrameRef.current = drawCurrentFrame;
 
-  useEffect(() => {
+  const useIsoLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+  useIsoLayoutEffect(() => {
     const el = stageRef.current;
     if (!el) return;
     let vpTimer: ReturnType<typeof setTimeout> | null = null;
@@ -312,6 +324,7 @@ export function PortalRemoteStage({
       }
       setHasLiveFrame((prev) => (prev ? prev : true));
       if (incoming.width > 0 && incoming.height > 0) {
+        liveDimsRef.current = { w: incoming.width, h: incoming.height };
         setLiveDims((prev) =>
           prev.w === incoming.width && prev.h === incoming.height
             ? prev
@@ -342,71 +355,103 @@ export function PortalRemoteStage({
         setCursorNxNy({ nx: incoming.cursorX, ny: incoming.cursorY });
       }
 
-      const seqToken = ++decodeSeqRef.current;
-      const mime = incoming.mime || "image/jpeg";
-
-      const commitSource = (next: ImageBitmap | HTMLImageElement) => {
-        if (seqToken !== decodeSeqRef.current) {
-          if ("close" in next && typeof next.close === "function") next.close();
-          return;
-        }
-        const prev = latestSourceRef.current;
-        latestSourceRef.current = next;
-        if (prev && "close" in prev && typeof prev.close === "function") prev.close();
-        if (blankStartedAtRef.current !== null) {
-          const blankMs = Date.now() - blankStartedAtRef.current;
-          blankStartedAtRef.current = null;
-          trackBrowserBlankStage({
-            engine: itemAiSpaceIdRef.current ? "cdp" : "portal",
-            spaceId: itemAiSpaceIdRef.current,
-            portalId: itemIdRef.current,
-            blankMs,
-            recovered: true,
-          });
-        }
-        drawCurrentFrameRef.current();
-      };
-
-      const loadViaImage = () => {
-        if (seqToken !== decodeSeqRef.current) return;
-        const img = new Image();
-        let revokeUrl: string | null = null;
-        img.onload = () => {
-          if (revokeUrl) URL.revokeObjectURL(revokeUrl);
-          commitSource(img);
-        };
-        img.onerror = () => {
-          if (revokeUrl) URL.revokeObjectURL(revokeUrl);
-        };
-        if (hasBinary && incoming.rawBytes) {
-          revokeUrl = URL.createObjectURL(new Blob([incoming.rawBytes as Uint8Array<ArrayBuffer>], { type: mime }));
-          img.src = revokeUrl;
-        } else {
-          img.src = `data:${mime};base64,${incoming.data}`;
-        }
-      };
-
-      if (typeof createImageBitmap === "function" && (hasBinary || typeof atob === "function")) {
-        try {
-          let blob: Blob;
-          if (hasBinary && incoming.rawBytes) {
-            blob = new Blob([incoming.rawBytes as Uint8Array<ArrayBuffer>], { type: mime });
-          } else {
-            const bin = atob(incoming.data);
-            const bytes = new Uint8Array(bin.length);
-            for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-            blob = new Blob([bytes], { type: mime });
-          }
-          void createImageBitmap(blob)
-            .then(commitSource)
-            .catch(() => loadViaImage());
-          return;
-        } catch {
-          // fall through to HTMLImageElement
-        }
+      // Single-slot latest-frame-wins decode queue: never pile up overlapping createImageBitmap
+      // tasks on WebKit decoder threads when frames arrive faster than decode time.
+      if (decodingInFlightRef.current) {
+        pendingDecodeFrameRef.current = incoming;
+        return;
       }
 
-      loadViaImage();
+      const startDecode = (targetFrame: PortalFramePayload) => {
+        const targetHasBinary = Boolean(targetFrame.rawBytes && targetFrame.rawBytes.byteLength > 0);
+        const targetMime = targetFrame.mime || "image/jpeg";
+        const seqToken = ++decodeSeqRef.current;
+        decodingInFlightRef.current = true;
+
+        const finishAndDrain = () => {
+          decodingInFlightRef.current = false;
+          const queued = pendingDecodeFrameRef.current;
+          if (queued) {
+            pendingDecodeFrameRef.current = null;
+            if (!queued.portalId || queued.portalId === itemIdRef.current) {
+              startDecode(queued);
+            }
+          }
+        };
+
+        const commitSource = (next: ImageBitmap | HTMLImageElement) => {
+          if (seqToken !== decodeSeqRef.current) {
+            if ("close" in next && typeof next.close === "function") next.close();
+            finishAndDrain();
+            return;
+          }
+          const prev = latestSourceRef.current;
+          latestSourceRef.current = next;
+          if (prev && "close" in prev && typeof prev.close === "function") prev.close();
+          if (blankStartedAtRef.current !== null) {
+            const blankMs = Date.now() - blankStartedAtRef.current;
+            blankStartedAtRef.current = null;
+            trackBrowserBlankStage({
+              engine: itemAiSpaceIdRef.current ? "cdp" : "portal",
+              spaceId: itemAiSpaceIdRef.current,
+              portalId: itemIdRef.current,
+              blankMs,
+              recovered: true,
+            });
+          }
+          drawCurrentFrameRef.current();
+          finishAndDrain();
+        };
+
+        const loadViaImage = () => {
+          if (seqToken !== decodeSeqRef.current) {
+            finishAndDrain();
+            return;
+          }
+          const img = new Image();
+          let revokeUrl: string | null = null;
+          img.onload = () => {
+            if (revokeUrl) URL.revokeObjectURL(revokeUrl);
+            commitSource(img);
+          };
+          img.onerror = () => {
+            if (revokeUrl) URL.revokeObjectURL(revokeUrl);
+            finishAndDrain();
+          };
+          if (targetHasBinary && targetFrame.rawBytes) {
+            revokeUrl = URL.createObjectURL(
+              new Blob([targetFrame.rawBytes as Uint8Array<ArrayBuffer>], { type: targetMime }),
+            );
+            img.src = revokeUrl;
+          } else {
+            img.src = `data:${targetMime};base64,${targetFrame.data}`;
+          }
+        };
+
+        if (typeof createImageBitmap === "function" && (targetHasBinary || typeof atob === "function")) {
+          try {
+            let blob: Blob;
+            if (targetHasBinary && targetFrame.rawBytes) {
+              blob = new Blob([targetFrame.rawBytes as Uint8Array<ArrayBuffer>], { type: targetMime });
+            } else {
+              const bin = atob(targetFrame.data);
+              const bytes = new Uint8Array(bin.length);
+              for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+              blob = new Blob([bytes], { type: targetMime });
+            }
+            void createImageBitmap(blob)
+              .then(commitSource)
+              .catch(() => loadViaImage());
+            return;
+          } catch {
+            // fall through to HTMLImageElement
+          }
+        }
+
+        loadViaImage();
+      };
+
+      startDecode(incoming);
     },
     [emitRollingMetrics],
   );
@@ -426,6 +471,8 @@ export function PortalRemoteStage({
       // Cancel any in-flight decode from the previous space/tab and drop its bitmap + canvas pixels
       // so a previous tab's frame NEVER leaks onto a blank or loading destination space.
       decodeSeqRef.current += 1;
+      decodingInFlightRef.current = false;
+      pendingDecodeFrameRef.current = null;
       const prevSrc = latestSourceRef.current;
       latestSourceRef.current = null;
       if (prevSrc && "close" in prevSrc && typeof prevSrc.close === "function") {

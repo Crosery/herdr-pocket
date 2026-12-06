@@ -456,16 +456,18 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
     [cwd, isLocal, previewUrl, target],
   );
   const [loopbackUrl, setLoopbackUrl] = useState<string | null>(null);
+  const [loopbackSettled, setLoopbackSettled] = useState(false);
   const [remoteUrl, setRemoteUrl] = useState<string | null>(null);
   const [remoteBlobUrl, setRemoteBlobUrl] = useState<string | null>(null);
   const [ticketSize, setTicketSize] = useState<number | undefined>(sizeBytes);
   const [durationSec, setDurationSec] = useState<number | null>(null);
   const [dimensions, setDimensions] = useState<string | null>(null);
   const [posterReady, setPosterReady] = useState(false);
+  const knownMissing = !previewUrl && isChatImageKnownMissing(target, cwd);
   const [status, setStatus] = useState<"idle" | "loading" | "ready" | "gone">(() =>
-    rawLocalUrl ? "ready" : "idle",
+    knownMissing ? "gone" : rawLocalUrl ? "ready" : "idle",
   );
-  const [visible, setVisible] = useState(Boolean(rawLocalUrl));
+  const [visible, setVisible] = useState(Boolean(rawLocalUrl) && !knownMissing);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const cardRef = useRef<HTMLDivElement | null>(null);
 
@@ -473,35 +475,48 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
   // so WKWebView AVPlayer decodes first-frame posters & full playback cleanly without custom-scheme failures.
   useEffect(() => {
     setLoopbackUrl(null);
-    if (!native.available()) return;
+    setLoopbackSettled(false);
+    if (!native.available() || knownMissing) {
+      setLoopbackSettled(true);
+      return;
+    }
     const parsed = parsePocketLocalTarget(rawLocalUrl);
     const localPath = parsed?.path ?? (isLocal && !previewUrl ? normalizeFileUriPath(target) : null);
     const localCwd = parsed?.cwd ?? cwd;
-    if (!localPath) return;
+    if (!localPath) {
+      setLoopbackSettled(true);
+      return;
+    }
     let alive = true;
     void native.registerLocalMediaUrl(localPath, localCwd).then((httpUrl) => {
-      if (alive && httpUrl) {
+      if (!alive) return;
+      setLoopbackSettled(true);
+      if (httpUrl) {
         setLoopbackUrl(httpUrl);
         setStatus("ready");
+      } else if (!previewUrl && parsed) {
+        markChatImageMissing(target, cwd);
+        setStatus("gone");
       }
     });
     return () => {
       alive = false;
     };
-  }, [cwd, isLocal, previewUrl, rawLocalUrl, target]);
+  }, [cwd, isLocal, knownMissing, previewUrl, rawLocalUrl, target]);
 
   const localUrl = loopbackUrl ?? rawLocalUrl;
 
   useEffect(() => {
+    const miss = !previewUrl && isChatImageKnownMissing(target, cwd);
     setRemoteUrl(null);
     setRemoteBlobUrl(null);
     setTicketSize(sizeBytes);
     setDurationSec(null);
     setDimensions(null);
     setPosterReady(false);
-    setStatus(localUrl ? "ready" : "idle");
-    setVisible(Boolean(localUrl));
-  }, [cwd, localUrl, sizeBytes, target]);
+    setStatus(miss ? "gone" : localUrl ? "ready" : "idle");
+    setVisible(Boolean(localUrl) && !miss);
+  }, [cwd, localUrl, previewUrl, sizeBytes, target]);
 
   useEffect(() => {
     if (localUrl || visible || !cardRef.current || typeof IntersectionObserver === "undefined") return;
@@ -593,8 +608,9 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
   );
 
   if (status === "gone" || (!localUrl && !agentKey)) {
+    const playableFallback = status !== "gone" && src;
     const handleFallbackClick = () => {
-      if (src) {
+      if (playableFallback) {
         setLightboxOpen(true);
         return;
       }
@@ -602,11 +618,11 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
     };
     return (
       <>
-        {src || canOpenTab ? (
+        {playableFallback || canOpenTab ? (
           <button
             type="button"
             className="chat-video-fallback"
-            title={src ? `预览视频 ${displayName}` : `打开视频 ${target}`}
+            title={playableFallback ? `预览视频 ${displayName}` : `打开视频 ${target}`}
             onClick={handleFallbackClick}
           >
             <span className="chat-video-icon" aria-hidden="true">
@@ -648,6 +664,7 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
             playsInline
             preload="metadata"
             aria-label={displayName}
+            {...(!previewUrl ? { [OPTIONAL_IMAGE_ATTR]: "" } : {})}
             onLoadedMetadata={(e) => {
               const v = e.currentTarget;
               if (Number.isFinite(v.duration) && v.duration > 0) {
@@ -665,9 +682,12 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
             onLoadedData={() => setPosterReady(true)}
             onError={() => {
               // If a raw `pocket-local://` failed before loopback finished registering, wait for loopback;
-              // otherwise keep the card playable via Lightbox rather than losing the preview completely.
-              if (!loopbackUrl && parsePocketLocalTarget(rawLocalUrl) && native.available()) return;
-              if (!previewUrl) setStatus("gone");
+              // once loopback has settled (or returned null), degrade cleanly and cache the miss.
+              if (!loopbackSettled && !loopbackUrl && parsePocketLocalTarget(rawLocalUrl) && native.available()) return;
+              if (!previewUrl) {
+                markChatImageMissing(target, cwd);
+                setStatus("gone");
+              }
             }}
           />
         ) : (

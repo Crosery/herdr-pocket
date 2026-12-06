@@ -935,20 +935,22 @@ export function AiBrowserTabPane({
 
   const hasSpacePages = Boolean(space?.pages.length);
 
-  // Subscribe live CDP frames — skipped when local native CEF 158 SHM surface is presenting directly.
+  // Subscribe live CDP frames — skipped when local native CEF 158 SHM surface is presenting directly,
+  // or when the tab / window is hidden (prevents nonstop background CPU burn when viewing Chat tabs).
   // Local loopback follows the display's full uncapped native refresh rate (60/75/120/144/165/240Hz+ @ 4K);
   // remote P2P uses 24fps; remote relay caps at 10fps.
   useEffect(() => {
     if (cefTab) return;
+    if (active === false || docHidden) return;
     if (!portalItem && !hasSpacePages) return;
     const localFps = Math.max(60, displayHz);
     const opts = isLocalHost
-      ? { fps: localFps, maxWidth: 3840, quality: 84, showCursor: true }
+      ? { fps: localFps, maxWidth: 3840, quality: 74, showCursor: true }
       : isDirectLink
         ? { fps: 24, maxWidth: 1920, quality: 72, showCursor: true }
         : { fps: 10, maxWidth: 1280, quality: 58, showCursor: true };
     return subscribePortalFrames(hostId, resolvedPortalId, opts);
-  }, [cefTab, displayHz, hasSpacePages, hostId, isDirectLink, isLocalHost, portalItem?.id, resolvedPortalId]);
+  }, [active, cefTab, displayHz, docHidden, hasSpacePages, hostId, isDirectLink, isLocalHost, portalItem?.id, resolvedPortalId]);
 
   const syncViewportToHost = useCallback(
     (vp: { width: number; height: number; dpr: number }) => {
@@ -2170,7 +2172,9 @@ export function AiBrowserTabPane({
       const rect = stageWrapRef.current?.getBoundingClientRect();
       const stageW = Math.max(320, Math.round(rect?.width || stageBox.width || 0));
       const stageH = Math.max(240, Math.round(rect?.height || stageBox.height || 0));
-      const dpr = isLocalHost && typeof window !== "undefined" ? Math.min(2, window.devicePixelRatio || 1) : 1;
+      // Headless CDP screencast clamps deviceScaleFactor to 1; pass 1 directly so frame #1
+      // never triggers a delayed dpr=2 -> dpr=1 zoom-in/shrink snap.
+      const dpr = 1;
       const res = await runAct("navigate", {
         op: hasPages ? "navigate" : "open",
         url: target,

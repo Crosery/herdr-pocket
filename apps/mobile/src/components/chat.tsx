@@ -327,6 +327,7 @@ function toParsedFileTarget(rawPath: string): ParsedFileTarget {
 
 const IMAGE_PATH_IN_TEXT_RE =
   /(?:^|[\s(`"'<])((?:\/|~\/|[A-Za-z]:[\\/])[^\s`"'<>()[\]]+\.(?:png|jpe?g|webp|gif|bmp|avif))(?=$|[\s)`"',.;:!?])/gi;
+const GLOB_OR_TEMPLATE_IN_TEXT_RE = /[*?{}<>]|\$(?:[A-Za-z_][A-Za-z0-9_]*|\{)/;
 
 function extractImagePathsFromText(text: string): string[] {
   if (!text || text.length < 6) return [];
@@ -337,7 +338,7 @@ function extractImagePathsFromText(text: string): string[] {
   let m: RegExpExecArray | null;
   while ((m = IMAGE_PATH_IN_TEXT_RE.exec(text)) !== null) {
     const p = m[1]?.trim();
-    if (!p || /^https?:/i.test(p) || seen.has(p)) continue;
+    if (!p || /^https?:/i.test(p) || GLOB_OR_TEMPLATE_IN_TEXT_RE.test(p) || seen.has(p)) continue;
     seen.add(p);
     out.push(p);
     if (out.length >= 4) break;
