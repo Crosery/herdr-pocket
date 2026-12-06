@@ -140,8 +140,11 @@ import {
 } from "../lib/chatFold";
 import {
   CHAT_AUTO_FILL_BUFFER_PX,
+  CHAT_SMOOTH_SCROLL_SETTLE_MS,
+  CHAT_USER_WHEEL_UP_GRACE_MS,
   computeSessionReplacePagination,
   createChatLayoutGapReporter,
+  reconcilePinnedChatScroll,
   shouldAutoFillOlderHistory,
 } from "../lib/chatLayoutTelemetry";
 import { resolveLocalDirectLauncherArgv } from "../lib/fastLocalCreate";
@@ -2443,15 +2446,28 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const isPlainShellChatRef = useRef(isPlainShellChat);
   isPlainShellChatRef.current = isPlainShellChat;
 
+  const smoothScrollUntilRef = useRef(0);
+  const userWheelUpUntilRef = useRef(0);
+
+  const hasChatSelectionInside = useCallback((el: HTMLElement): boolean => {
+    if (typeof window === "undefined") return false;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed) return false;
+    return el.contains(sel.anchorNode) || el.contains(sel.focusNode);
+  }, []);
+
   const scrollToBottom = useCallback((smooth = false) => {
     stickRef.current = true;
+    userWheelUpUntilRef.current = 0;
     setAtBottom(true);
     setUnreadCount(0);
     const el = chatScrollRef.current;
     if (!el) return;
     if (smooth) {
+      smoothScrollUntilRef.current = Date.now() + CHAT_SMOOTH_SCROLL_SETTLE_MS;
       el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     } else {
+      smoothScrollUntilRef.current = 0;
       el.scrollTop = hasAnyRenderedRowsRef.current ? el.scrollHeight : 0;
       prevScrollTopRef.current = el.scrollTop;
     }
@@ -2556,6 +2572,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const scrollEl = chatScrollRef.current;
     const colEl = chatColumnRef.current;
     if (!scrollEl || !colEl || scrollEl.clientHeight <= 0) return;
+    const selectionActive = hasChatSelectionInside(scrollEl);
+    const smoothActive = Date.now() < smoothScrollUntilRef.current;
+    const effectiveStick = stickRef.current && !selectionActive && !smoothActive;
     const scrollRect = scrollEl.getBoundingClientRect();
     const colRect = colEl.getBoundingClientRect();
     const gap = chatGapReporterRef.current?.report(
@@ -2568,16 +2587,16 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         contentBottom: colRect.bottom,
         hasMore: Boolean(olderCursorRef.current),
         loadingOlder: loadingOlderRef.current,
-        stickToBottom: stickRef.current,
+        stickToBottom: effectiveStick,
         rowCount: foldedRowsLenRef.current,
         eventCount: eventsLenRef.current,
       },
     );
-    if (gap?.anomaly === "pinned_bottom_drift" && stickRef.current && !prependAnchorRef.current) {
+    if (gap?.anomaly === "pinned_bottom_drift" && effectiveStick && !prependAnchorRef.current) {
       scrollEl.scrollTop = scrollEl.scrollHeight;
       prevScrollTopRef.current = scrollEl.scrollTop;
     }
-  }, [activeMode]);
+  }, [activeMode, hasChatSelectionInside]);
   const measureAndReportChatLayoutGapRef = useRef(measureAndReportChatLayoutGap);
   measureAndReportChatLayoutGapRef.current = measureAndReportChatLayoutGap;
 
@@ -2679,10 +2698,25 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const top = el.scrollTop;
     const prevTop = prevScrollTopRef.current;
     prevScrollTopRef.current = top;
-    const nearBottom = el.scrollHeight - top - el.clientHeight < 72;
-    stickRef.current = nearBottom;
-    setAtBottom(nearBottom);
-    if (nearBottom) setUnreadCount(0);
+    const verdict = reconcilePinnedChatScroll({
+      prevStickToBottom: stickRef.current,
+      prevScrollTop: prevTop,
+      scrollTop: top,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      hasPrependAnchor: Boolean(prependAnchorRef.current),
+      hasSelectionInside: hasChatSelectionInside(el),
+      userScrollingUp: Date.now() < userWheelUpUntilRef.current,
+      smoothScrollInFlight: Date.now() < smoothScrollUntilRef.current,
+      source: "scroll",
+    });
+    if (verdict.shouldPinToBottom) {
+      el.scrollTop = el.scrollHeight;
+      prevScrollTopRef.current = el.scrollTop;
+    }
+    stickRef.current = verdict.nextStickToBottom;
+    setAtBottom(verdict.nextStickToBottom);
+    if (verdict.nextStickToBottom) setUnreadCount(0);
     if (
       !activeSub &&
       !isPlainShellChat &&
@@ -2695,7 +2729,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     ) {
       void loadOlderEvents();
     }
-  }, [activeMode, activeSub, isPlainShellChat, loadOlderError, loadOlderEvents, loadingOlder, olderCursor]);
+  }, [activeMode, activeSub, hasChatSelectionInside, isPlainShellChat, loadOlderError, loadOlderEvents, loadingOlder, olderCursor]);
 
   const onChatScroll = useCallback(() => {
     if (chatScrollRafRef.current) return;
@@ -2710,7 +2744,44 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const scrollEl = chatScrollRef.current;
     if (!colEl || !scrollEl || typeof ResizeObserver === "undefined" || !chatVisited) return;
     let rafId = 0;
+    const syncPinnedBottomNow = () => {
+      if (!visibleRef.current || activeMode !== "chat") return;
+      const el = chatScrollRef.current;
+      if (!el || el.clientHeight <= 0) return;
+      if (!initialPositionedRef.current && hasAnyRenderedRowsRef.current) {
+        el.scrollTop = el.scrollHeight;
+        prevScrollTopRef.current = el.scrollTop;
+        initialPositionedRef.current = true;
+        stickRef.current = true;
+        setAtBottom(true);
+        setUnreadCount(0);
+        return;
+      }
+      const verdict = reconcilePinnedChatScroll({
+        prevStickToBottom: stickRef.current,
+        prevScrollTop: prevScrollTopRef.current,
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+        hasPrependAnchor: Boolean(prependAnchorRef.current),
+        hasSelectionInside: hasChatSelectionInside(el),
+        userScrollingUp: Date.now() < userWheelUpUntilRef.current,
+        smoothScrollInFlight: Date.now() < smoothScrollUntilRef.current,
+        source: "resize",
+      });
+      if (verdict.nextStickToBottom !== stickRef.current) {
+        stickRef.current = verdict.nextStickToBottom;
+        setAtBottom(verdict.nextStickToBottom);
+      }
+      if (verdict.shouldPinToBottom) {
+        el.scrollTop = el.scrollHeight;
+        prevScrollTopRef.current = el.scrollTop;
+      }
+    };
     const ro = new ResizeObserver(() => {
+      // Pin synchronously inside ResizeObserver (before paint) so streaming rows/markdown/tool cards
+      // never lag 1+ frames behind scrollHeight and trigger pinned_bottom_drift before the next rAF.
+      syncPinnedBottomNow();
       if (rafId) return;
       rafId = requestAnimationFrame(() => {
         rafId = 0;
@@ -2722,24 +2793,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           autoFillCountRef.current = 0;
         }
         lastObservedClientHeightRef.current = el.clientHeight;
-        if (!initialPositionedRef.current && hasAnyRenderedRowsRef.current) {
-          el.scrollTop = el.scrollHeight;
-          prevScrollTopRef.current = el.scrollTop;
-          initialPositionedRef.current = true;
-          stickRef.current = true;
-          setAtBottom(true);
-          setUnreadCount(0);
-        } else if (stickRef.current && !prependAnchorRef.current) {
-          let hasSelection = false;
-          if (typeof window !== "undefined") {
-            const sel = window.getSelection();
-            hasSelection = Boolean(sel && !sel.isCollapsed && (el.contains(sel.anchorNode) || el.contains(sel.focusNode)));
-          }
-          if (!hasSelection) {
-            el.scrollTop = el.scrollHeight;
-            prevScrollTopRef.current = el.scrollTop;
-          }
-        }
+        syncPinnedBottomNow();
         if (
           shouldAutoFillOlderHistory({
             visible: visibleRef.current,
@@ -2768,7 +2822,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       ro.disconnect();
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [activeMode, chatVisited]);
+  }, [activeMode, chatVisited, hasChatSelectionInside]);
 
   useEffect(() => {
     return () => {
@@ -4078,6 +4132,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           onScroll={onChatScroll}
           onWheel={(e) => {
             const el = chatScrollRef.current;
+            if (e.deltaY < 0) {
+              userWheelUpUntilRef.current = Date.now() + CHAT_USER_WHEEL_UP_GRACE_MS;
+              smoothScrollUntilRef.current = 0;
+            } else if (e.deltaY > 0) {
+              userWheelUpUntilRef.current = 0;
+            }
             if (e.deltaY < 0 && el && initialPositionedRef.current && olderCursor && !loadingOlder && !loadOlderError && el.scrollTop <= 180) {
               void loadOlderEvents();
             }

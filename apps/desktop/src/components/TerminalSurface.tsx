@@ -29,7 +29,10 @@ import {
 import {
   computeVerticalCenterMarginPx,
   createTerminalWheelController,
+  focusTerminalWithoutScroll,
+  isTerminalBareModifierKey,
   isTerminalMouseReport,
+  isTerminalNonInputReport,
   isTerminalRendererReady,
   measureTerminalCellCss,
   needsTerminalBottomSnap,
@@ -1669,6 +1672,7 @@ export function TerminalSurface({
       fontWeight: termCfg.fontWeight as 300 | 400 | 500 | 600 | 700,
       fontWeightBold: Math.min(900, Math.max(700, termCfg.fontWeight + 200)) as 700 | 800 | 900,
       scrollback: 1500,
+      scrollOnUserInput: false,
       minimumContrastRatio: activeSpec.minimumContrastRatio,
       macOptionIsMeta: true,
       macOptionClickForcesSelection: true,
@@ -2373,7 +2377,7 @@ export function TerminalSurface({
           e.stopPropagation();
           e.preventDefault();
           ctrlLinkConsumedAtRef.current = Date.now();
-          term.focus();
+          focusTerminalWithoutScroll(term);
           const startX = e.clientX;
           const startY = e.clientY;
           const absRow = modCell?.absRow;
@@ -2401,7 +2405,7 @@ export function TerminalSurface({
       if (!isShellRef.current && e.detail >= 2) {
         e.stopPropagation();
         e.preventDefault();
-        term.focus();
+        focusTerminalWithoutScroll(term);
         if (e.detail === 2) {
           const word = findWordSelectionAtCell(term.buffer.active, startCell.absRow, startCell.col, term.cols);
           if (word) {
@@ -2416,7 +2420,7 @@ export function TerminalSurface({
       } else if (bypassTuiMouse) {
         e.stopPropagation();
         e.preventDefault();
-        term.focus();
+        focusTerminalWithoutScroll(term);
       }
 
       activeDragCleanup?.();
@@ -2470,7 +2474,8 @@ export function TerminalSurface({
     };
 
     const onHostWheelCapture = (e: WheelEvent) => {
-      if (e.ctrlKey || e.metaKey) return;
+      // Only ctrlKey represents trackpad pinch-to-zoom; allow metaKey (Command) scrolling for Cmd+Click file jumps.
+      if (e.ctrlKey) return;
       if (isAlt() || term.modes.mouseTrackingMode !== "none") return;
       if (e.deltaY === 0 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
       const now = Date.now();
@@ -2492,7 +2497,7 @@ export function TerminalSurface({
     };
 
     const onHostWheel = (e: WheelEvent) => {
-      if (e.ctrlKey || e.metaKey) return;
+      if (e.ctrlKey) return;
       if (!isAlt() || term.modes.mouseTrackingMode !== "none") return;
       if (e.deltaY === 0 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
       e.preventDefault();
@@ -2568,6 +2573,9 @@ export function TerminalSurface({
 
     // Key handling: preserve global app shortcuts (⌘T/⌘W/⌘P/...), Herdr macOS keys, and Kitty CSI u.
     term.attachCustomKeyEventHandler((e: KeyboardEvent) => {
+      // Bare modifier presses/releases never emit PTY input; return false without preventDefault so
+      // global modifier hints & Cmd+Click still fire while xterm skips _keyDown scrollToBottom and _keyUp focus.
+      if (isTerminalBareModifierKey(e)) return false;
       if (e.type === "keyup") return true;
       if (isImeKeyEvent(e) || imeBridge.isComposing()) return true;
       if (e.type !== "keydown") {
@@ -2728,6 +2736,11 @@ export function TerminalSurface({
       if (isTerminalMouseReport(data)) {
         if (!activeRef.current) return;
         if (!focusedRef.current && /^(?:\x1b\[<35;[0-9;]+[Mm])+$/.test(data)) return;
+        void sendInput(data, { preserveViewport: true });
+        return;
+      }
+      if (isTerminalNonInputReport(data)) {
+        if (!activeRef.current && data !== "\x1b[O") return;
         void sendInput(data, { preserveViewport: true });
         return;
       }
@@ -4658,7 +4671,7 @@ export function TerminalSurface({
       onMouseDown={(e) => {
         if (ctxMenu) setCtxMenu(null);
         if ((e.target as HTMLElement | null)?.closest(".tp-term-search")) return;
-        termRef.current?.focus();
+        focusTerminalWithoutScroll(termRef.current);
       }}
       onContextMenu={(e) => {
         e.preventDefault();
