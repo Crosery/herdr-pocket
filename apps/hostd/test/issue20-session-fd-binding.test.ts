@@ -449,13 +449,15 @@ describe("Issue #20 Bug 1 — SessionHints /proc/<pid>/fd live discovery, priori
       platform: "linux",
       procRoot: "/fakeproc",
       readdirSync: (p) => {
-        if (p.includes("/9001/")) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+        const norm = p.replace(/\\/g, "/");
+        if (norm.includes("/9001/")) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
         return entries;
       },
       readlinkSync: (p) => {
         readlinks += 1;
-        if (p.endsWith("/5")) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-        if (p.endsWith("/20")) return `/home/dev/.omp/run/session-owners/${OMP_ID_1}.lock`;
+        const norm = p.replace(/\\/g, "/");
+        if (norm.endsWith("/5")) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        if (norm.endsWith("/20")) return `/home/dev/.omp/run/session-owners/${OMP_ID_1}.lock`;
         return "socket:[12345]";
       },
     });
