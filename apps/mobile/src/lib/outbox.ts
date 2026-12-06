@@ -209,6 +209,10 @@ export function resend(agentKey: string, id: string, allowDuplicate = false): Pr
     queueId: undefined,
     waiting: undefined,
     sentAt: undefined,
+    hostTs: undefined,
+    baselineEventId: undefined,
+    baselinePos: undefined,
+    sessionKey: undefined,
     ...(baselineIds ? { baselineIds } : {}),
   });
   return deliver(agent, id, x.text, "auto");
@@ -273,8 +277,15 @@ function deliver(agent: Agent, id: string, text: string, delivery: "auto" | "ste
         return { ok: false, message: "已取消发送" };
       }
       if (!accepted.queueId) keep.delete(id);
-      if (sent || paths.length) {
+      const watermarkPatch: Partial<Omit<PendingSend, "id">> = {
+        ...(typeof accepted.hostTs === "number" && Number.isFinite(accepted.hostTs) ? { hostTs: accepted.hostTs } : {}),
+        ...(typeof accepted.baselineEventId === "string" && accepted.baselineEventId ? { baselineEventId: accepted.baselineEventId } : {}),
+        ...(typeof accepted.baselinePos === "number" && Number.isFinite(accepted.baselinePos) ? { baselinePos: accepted.baselinePos } : {}),
+        ...(typeof accepted.sessionKey === "string" && accepted.sessionKey ? { sessionKey: accepted.sessionKey } : {}),
+      };
+      if (sent || paths.length || Object.keys(watermarkPatch).length > 0) {
         patch(agent.key, id, {
+          ...watermarkPatch,
           ...(sent ? { deliveredText: sent } : {}),
           ...(paths.length ? { uploadedPaths: paths } : {}),
         });
@@ -389,7 +400,7 @@ export const pendingMatchesUserText = matchMobilePendingUserText;
 export function followSends(
   sends: PendingSend[],
   rows: readonly ConvRow[],
-  agent: Pick<Agent, "status" | "queued"> & { harness?: string },
+  agent: Pick<Agent, "status" | "queued"> & { harness?: string; hostClockOffsetMs?: number },
   now: number,
 ): Followed {
   return reconcileMobilePendingSends(sends, rows, agent, now);

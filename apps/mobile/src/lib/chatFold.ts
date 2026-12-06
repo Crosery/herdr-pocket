@@ -39,9 +39,9 @@ export type MobileTurnEntry =
   | { kind: "note"; id: string; summary: string; text: string };
 
 export type Row =
-  | { type: "user"; id: string; eventId?: string; text: string; ts: number; injected?: string; pictures?: string[] }
-  | { type: "assistant"; id: string; text: string; ts: number; model?: string; partial?: boolean; streaming?: boolean; liveTail?: boolean; freshLive?: boolean; streamKey?: string }
-  | { type: "thinking"; id: string; text: string; ts?: number; defaultOpen?: boolean; streaming?: boolean; freshLive?: boolean; streamKey?: string }
+  | { type: "user"; id: string; eventId?: string; text: string; ts: number; pos?: string; injected?: string; pictures?: string[] }
+  | { type: "assistant"; id: string; text: string; ts: number; pos?: string; model?: string; partial?: boolean; streaming?: boolean; liveTail?: boolean; freshLive?: boolean; streamKey?: string }
+  | { type: "thinking"; id: string; text: string; ts?: number; pos?: string; defaultOpen?: boolean; streaming?: boolean; freshLive?: boolean; streamKey?: string }
   | { type: "tool"; id: string; call: ToolCall; result?: ToolResult; orphaned?: boolean }
   /** A run of tool calls folded into one cohesive progressive block in standard/compact mode. */
   | {
@@ -57,12 +57,14 @@ export type Row =
       hasFollowingAssistant?: boolean;
       categorySummary?: string;
       ts?: number;
+      pos?: string;
+      endPos?: string;
     }
   /** Sent from this phone, not yet echoed by the session. */
   | { type: "pending"; id: string; text: string; ts: number; pictures?: string[]; send: PendingSend; agentKey: string }
   | { type: "terminal_queued"; id: string; text: string }
-  | { type: "turn_end"; id: string; ts: number }
-  | { type: "model_switch"; id: string; ts: number; label: string; model?: string; thinking?: string }
+  | { type: "turn_end"; id: string; ts: number; pos?: string }
+  | { type: "model_switch"; id: string; ts: number; pos?: string; label: string; model?: string; thinking?: string }
   | {
       type: "command_result";
       id: string;
@@ -71,11 +73,12 @@ export type Row =
       isError: boolean;
       panelState?: "none" | "closed" | "interactive_open";
       ts: number;
+      pos?: string;
       captureId?: string;
     }
-  | { type: "compact_notice"; id: string; summary: string; ts: number }
-  | { type: "session_cleared"; id: string; label: string; ts: number }
-  | { type: "system"; id: string; text: string; summary: string; ts?: number };
+  | { type: "compact_notice"; id: string; summary: string; ts: number; pos?: string }
+  | { type: "session_cleared"; id: string; label: string; ts: number; pos?: string }
+  | { type: "system"; id: string; text: string; summary: string; ts?: number; pos?: string };
 
 export const KEEP_EVENTS = 4000;
 
@@ -682,7 +685,10 @@ export function foldEventsWithStats(
               break;
             }
           }
-          if (prevUserRow && Math.abs((e.ts || 0) - (prevUserRow.ts || 0)) <= 15_000) {
+          if (
+            prevUserRow &&
+            (Math.abs((e.ts || 0) - (prevUserRow.ts || 0)) <= 15_000 || (Boolean(e.pos) && prevUserRow.pos === e.pos))
+          ) {
             const prevSplit = splitFiles(unwrapPastedContent(prevUserRow.text).text);
             const nextSplit = splitFiles(unwrapPastedContent(e.text).text);
             const prevCore = (prevSplit.text || (prevSplit.count ? "" : unwrapPastedContent(prevUserRow.text).text.trim())).replace(/[\s\u200B-\u200D\uFEFF]+/g, "");
@@ -698,10 +704,18 @@ export function foldEventsWithStats(
               if (nextSplit.lines.length > prevSplit.lines.length) {
                 prevUserRow.text = e.text;
               }
+              if (e.pos && !prevUserRow.pos) prevUserRow.pos = e.pos;
               break;
             }
           }
-          rows.push({ type: "user", id: e.id, text: e.text, ts: e.ts, injected: e.injected?.trim() || undefined });
+          rows.push({
+            type: "user",
+            id: e.id,
+            text: e.text,
+            ts: e.ts,
+            ...(e.pos ? { pos: e.pos } : {}),
+            injected: e.injected?.trim() || undefined,
+          });
         }
         break;
       }
@@ -718,6 +732,7 @@ export function foldEventsWithStats(
             id: `${e.id}:think:${tIdx}`,
             text: thoughts[tIdx]!,
             ...(typeof e.ts === "number" && e.ts > 0 ? { ts: e.ts } : {}),
+            ...(e.pos ? { pos: e.pos } : {}),
             ...(defaultOpen ? { defaultOpen: true } : {}),
             ...(isStreamingThought ? { streaming: true } : {}),
           });
@@ -742,6 +757,7 @@ export function foldEventsWithStats(
             id: e.id,
             text: answer,
             ts: e.ts,
+            ...(e.pos ? { pos: e.pos } : {}),
             ...(e.model ? { model: e.model } : {}),
             ...(e.partial !== undefined ? { partial: e.partial } : {}),
             ...(e.partial ? { streaming: true } : {}),
@@ -772,6 +788,7 @@ export function foldEventsWithStats(
             id: e.id,
             text: e.text,
             ...(typeof e.ts === "number" && e.ts > 0 ? { ts: e.ts } : {}),
+            ...(e.pos ? { pos: e.pos } : {}),
             ...(defaultOpen ? { defaultOpen: true } : {}),
             ...(e.partial ? { streaming: true } : {}),
           });
@@ -878,7 +895,7 @@ export function foldEventsWithStats(
         finalizeOpenTools();
         pendingCommandLabel = null;
         if (rows.length && rows[rows.length - 1]?.type !== "turn_end") {
-          rows.push({ type: "turn_end", id: e.id, ts: e.ts });
+          rows.push({ type: "turn_end", id: e.id, ts: e.ts, ...(e.pos ? { pos: e.pos } : {}) });
         }
         break;
       case "system": {
@@ -889,13 +906,13 @@ export function foldEventsWithStats(
         if (subLower === "session_reset" || subLower === "session_cleared") {
           clearPriorStreaming();
           finalizeOpenTools();
-          rows.push({ type: "session_cleared", id: e.id, label: e.summary?.trim() || "已开启新对话", ts: e.ts });
+          rows.push({ type: "session_cleared", id: e.id, label: e.summary?.trim() || "已开启新对话", ts: e.ts, ...(e.pos ? { pos: e.pos } : {}) });
           break;
         }
         if (subLower === "compact" || subLower === "checkpoint" || subLower === "compact_boundary") {
           clearPriorStreaming();
           finalizeOpenTools();
-          rows.push({ type: "compact_notice", id: e.id, summary: e.summary?.trim() || "上下文已压缩", ts: e.ts });
+          rows.push({ type: "compact_notice", id: e.id, summary: e.summary?.trim() || "上下文已压缩", ts: e.ts, ...(e.pos ? { pos: e.pos } : {}) });
           break;
         }
         if (e.subtype === "command_output" || e.subtype === "command_error" || parsedOut) {
@@ -919,6 +936,7 @@ export function foldEventsWithStats(
             text: cleanBody,
             isError,
             ts: e.ts,
+            ...(e.pos ? { pos: e.pos } : {}),
           });
           break;
         }
@@ -937,7 +955,7 @@ export function foldEventsWithStats(
           if (nextOut === "error" || nextOut === "dismissed") break;
           if (!sw.ackOnly || sw.model || sw.thinking) pushModelSwitch(rows, e.id, e.ts, sw);
         } else if (e.text.trim()) {
-          rows.push({ type: "system", id: e.id, text: e.text, summary: e.summary?.trim() || systemSummary(e.text), ts: e.ts });
+          rows.push({ type: "system", id: e.id, text: e.text, summary: e.summary?.trim() || systemSummary(e.text), ts: e.ts, ...(e.pos ? { pos: e.pos } : {}) });
         }
         break;
       }
@@ -1029,20 +1047,36 @@ function groupTools(rows: Row[], mode: ChatDisplayMode): Row[] {
     const rawLatestThought = thoughts.length ? thoughts[thoughts.length - 1] : undefined;
     const latestThought = rawLatestThought ? cleanMobileThoughtLinesForPreview(rawLatestThought) || undefined : undefined;
     let groupTs: number | undefined;
-    for (let i = pending.length - 1; i >= 0; i -= 1) {
+    let groupPos: string | undefined;
+    let groupEndPos: string | undefined;
+    for (let i = 0; i < pending.length; i += 1) {
       const item = pending[i]!;
-      const t =
-        item.type === "tool"
-          ? (item.result?.ts ?? item.call.ts)
-          : item.type === "thinking"
-            ? item.ts
-            : item.type === "system"
-              ? item.ts
-              : undefined;
-      if (typeof t === "number" && t > 0) {
-        groupTs = t;
+      const p = item.type === "tool" ? (item.call.pos ?? item.result?.pos) : item.pos;
+      if (p) {
+        groupPos = p;
         break;
       }
+    }
+    for (let i = pending.length - 1; i >= 0; i -= 1) {
+      const item = pending[i]!;
+      if (!groupEndPos) {
+        const ep = item.type === "tool" ? (item.result?.pos ?? item.call.pos) : item.pos;
+        if (ep) groupEndPos = ep;
+      }
+      if (groupTs === undefined) {
+        const t =
+          item.type === "tool"
+            ? (item.result?.ts ?? item.call.ts)
+            : item.type === "thinking"
+              ? item.ts
+              : item.type === "system"
+                ? item.ts
+                : undefined;
+        if (typeof t === "number" && t > 0) {
+          groupTs = t;
+        }
+      }
+      if (groupTs !== undefined && groupEndPos) break;
     }
     if (tools.length === 0 && thoughts.length <= 1 && notes.length === 0) {
       out.push(...pending);
@@ -1062,6 +1096,8 @@ function groupTools(rows: Row[], mode: ChatDisplayMode): Row[] {
         ...(streamingThinking ? { streamingThinking: true } : {}),
         ...(mode === "expanded" ? { defaultOpen: true } : {}),
         ...(groupTs !== undefined ? { ts: groupTs } : {}),
+        ...(groupPos ? { pos: groupPos } : {}),
+        ...(groupEndPos ? { endPos: groupEndPos } : {}),
       });
     }
     pending = [];
@@ -1500,8 +1536,9 @@ export function interleaveMobileRows(args: {
   capturedCommands?: readonly CapturedMobileCommand[];
   terminalQueuedItems?: readonly string[];
   clearedNotice?: MobileSessionResetNotice | null;
+  hostClockOffsetMs?: number;
 }): Row[] {
-  const { folded, sends, agentKey, capturedCommands, terminalQueuedItems, clearedNotice } = args;
+  const { folded, sends, agentKey, capturedCommands, terminalQueuedItems, clearedNotice, hostClockOffsetMs } = args;
 
   const transcriptCommandResults: Extract<Row, { type: "command_result" }>[] = [];
   const upgradedCommandTitles = new Map<string, string>();
@@ -1609,6 +1646,7 @@ export function interleaveMobileRows(args: {
     echoes: sends.echoes,
     rowTimestamp,
     toPendingRow,
+    hostClockOffsetMs,
   });
 
   if (terminalQueuedItems?.length) {

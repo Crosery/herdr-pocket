@@ -3,6 +3,7 @@ import {
   isStaleWorkingAfterTurnEnd,
   matchesOptimisticCommand,
   matchesOptimisticCommandInNotes,
+  parseConvPos,
   sameMessage,
   textWithFiles,
   type AgentStatus,
@@ -28,6 +29,14 @@ export interface OutgoingSendLike {
    * fence (`-600s` to `+600s`) for both echo dedup and live-step interleaving.
    */
   baselineRowIds?: readonly string[];
+  /** Host's exact wall clock (`Date.now()`) returned by `terminal.send` immediately before PTY injection. */
+  hostTs?: number;
+  /** Latest known Uniflo event ID on the host immediately before PTY injection. */
+  baselineEventId?: string;
+  /** Latest known monotonic numeric Uniflo `pos` on the host immediately before PTY injection. */
+  baselinePos?: number;
+  /** Uniflo session key bound on the host immediately before PTY injection. */
+  sessionKey?: string;
   ts: number;
   state: "sending" | "sent" | "queued_terminal" | "failed";
 }
@@ -302,10 +311,57 @@ export function reconcileOutgoingGated<T extends OutgoingSendLike>(
   agentStatus: AgentStatus,
   now: number,
   busyOverride?: boolean,
+  hostClockOffsetMs?: number,
 ): ReconcileOutgoingResult<T> {
   if (sends.length === 0) return EMPTY_RECONCILED as ReconcileOutgoingResult<T>;
-  return reconcileOutgoingSends(sends, rows, agentStatus, now, busyOverride);
+  return reconcileOutgoingSends(sends, rows, agentStatus, now, busyOverride, hostClockOffsetMs);
 }
+
+/** Parses start/end numeric Uniflo `pos` from a desktop `ChatRow`. */
+function parseChatRowPosRange(row: ChatRow): { start: number | null; end: number | null } {
+  const start = parseConvPos(row.pos);
+  const rawEnd = row.kind === "activity_group" ? (row.endPos ?? row.pos) : row.pos;
+  const end = parseConvPos(rawEnd);
+  return { start: start ?? end, end: end ?? start };
+}
+
+/** True when `row` itself or any folded tool/thinking/note entry inside it matches `targetId`. */
+function rowTouchesEventId(row: ChatRow, targetId: string): boolean {
+  if (row.id === targetId) return true;
+  if (row.kind === "activity_group") {
+    if (row.tools?.some((t) => t.id === targetId)) return true;
+    if (row.entries?.some((en) => en.id === targetId || (en.kind === "tool" && en.step?.id === targetId))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findRowIdxByEventId(rows: readonly ChatRow[], targetId: string | undefined): number {
+  if (!targetId) return -1;
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    if (rowTouchesEventId(rows[i]!, targetId)) return i;
+  }
+  return -1;
+}
+
+function findLastDesktopBaselineIdx(rows: readonly ChatRow[], baselineIds: readonly string[]): number {
+  if (!baselineIds.length) return -1;
+  const set = new Set(baselineIds);
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const r = rows[i]!;
+    if (set.has(r.id)) return i;
+    if (r.kind === "activity_group") {
+      if (r.tools?.some((t) => set.has(t.id))) return i;
+      if (r.entries?.some((en) => set.has(en.id) || (en.kind === "tool" && en.step && set.has(en.step.id)))) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+const LEGACY_UNANCHORED_TRAILING_SKEW_MS = 12 * 60_000;
 
 /** True when a persisted user row at `userIdx` already has a completed reply strictly before `sendTs`. */
 function isHistoricalCompletedUserRow(rows: readonly ChatRow[], userIdx: number, sendTs: number): boolean {
@@ -346,6 +402,52 @@ function resolveBaselineSet(send: OutgoingSendLike): ReadonlySet<string> | null 
   return merged;
 }
 
+function canLegacyDesktopRowMatchSend(args: {
+  send: OutgoingSendLike;
+  rows: readonly ChatRow[];
+  rowIdx: number;
+  agentStatus: AgentStatus;
+  effectiveClockOffsetMs: number;
+}): boolean {
+  const { send, rows, rowIdx, agentStatus, effectiveClockOffsetMs } = args;
+  const r = rows[rowIdx]!;
+  // Host-authoritative `hostTs` (host wall clock) or legacy skew-adjusted client timestamp.
+  const hasHostTs = typeof send.hostTs === "number" && Number.isFinite(send.hostTs) && send.hostTs > 0;
+  const effectiveSendTs = hasHostTs ? send.hostTs! : send.ts - effectiveClockOffsetMs;
+  const rTs = rowTs(r);
+
+  if (rTs === 0 || (rTs >= effectiveSendTs - ECHO_PRE_SLACK_MS && !isHistoricalCompletedUserRow(rows, rowIdx, effectiveSendTs))) {
+    return true;
+  }
+
+  // Legacy fallback when old hostd returned no `hostTs` and no baseline was captured:
+  // allow unambiguous trailing active user turn (no later user or completed reply).
+  if (!hasHostTs && r.kind === "user" && Math.abs(effectiveSendTs - rTs) <= LEGACY_UNANCHORED_TRAILING_SKEW_MS) {
+    let hasLaterUser = false;
+    let hasCompletedReply = false;
+    let hasLiveActivityAfter = false;
+    for (let j = rowIdx + 1; j < rows.length; j += 1) {
+      const later = rows[j]!;
+      if (later.kind === "user") {
+        hasLaterUser = true;
+        break;
+      }
+      if (later.kind === "assistant" || later.kind === "turn_end") {
+        hasCompletedReply = true;
+        break;
+      }
+      if (later.kind === "thinking" || later.kind === "tool" || later.kind === "activity_group") {
+        hasLiveActivityAfter = true;
+      }
+    }
+    if (!hasLaterUser && !hasCompletedReply && (agentStatus === "working" || rowIdx === rows.length - 1 || hasLiveActivityAfter)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /**
  * Reconciles optimistic outgoing messages against folded timeline rows so
  * confirmed user turns drop without duplicate bubbles and recent replies clear awaiting state.
@@ -356,6 +458,7 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
   agentStatus: AgentStatus,
   now: number,
   busyOverride?: boolean,
+  hostClockOffsetMs?: number,
 ): ReconcileOutgoingResult<T> {
   const claimed = new Set<number>();
   const matchedIds: string[] = [];
@@ -366,6 +469,20 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
   const users = rows
     .map((r, i) => ({ r, i }))
     .filter((x): x is { r: Extract<ChatRow, { kind: "user" }>; i: number } => x.r.kind === "user");
+  const anyUserHasNumericPos = users.some(({ r }) => parseChatRowPosRange(r).start !== null);
+
+  // Estimate client-vs-host clock offset from any sends carrying `hostTs`, falling back to `hostClockOffsetMs`.
+  const skewSamples: number[] = [];
+  for (const s of sends) {
+    if (typeof s.hostTs === "number" && Number.isFinite(s.hostTs) && s.hostTs > 0 && s.ts > 0) {
+      skewSamples.push(s.ts - s.hostTs);
+    }
+  }
+  const effectiveClockOffsetMs = skewSamples.length
+    ? skewSamples.sort((a, b) => a - b)[Math.floor(skewSamples.length / 2)]!
+    : typeof hostClockOffsetMs === "number" && Number.isFinite(hostClockOffsetMs)
+      ? hostClockOffsetMs
+      : 0;
 
   for (const send of sends) {
     if (send.state === "failed") {
@@ -374,17 +491,36 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
     }
 
     const baselineSet = resolveBaselineSet(send);
-    const hasPositionalBaseline = baselineSet !== null;
+    const baseEventIdx = findRowIdxByEventId(rows, send.baselineEventId);
+    const hasServerPos = typeof send.baselinePos === "number" && Number.isFinite(send.baselinePos);
+    const hasPositionalBaseline = baselineSet !== null || baseEventIdx >= 0 || (hasServerPos && anyUserHasNumericPos);
     const isSlash = send.text.trim().startsWith("/");
     const isAttachmentOnly = !stripMediaAndFilePaths(send.text, send.uploadedPaths) && (send.attachedCount > 0 || Boolean(send.uploadedPaths?.length));
     let hitIdx = -1;
     const userHit = users.find(({ r, i }) => {
       if (claimed.has(i)) return false;
       if (baselineSet?.has(r.id)) return false;
+      if (send.baselineEventId && rowTouchesEventId(r, send.baselineEventId)) return false;
+      if (hasServerPos) {
+        const rp = parseChatRowPosRange(r).start;
+        if (rp !== null) {
+          if (rp <= send.baselinePos!) return false;
+          return outgoingMatchesUserRow(r, send) || (isAttachmentOnly && attachmentOnlyCanMatchRow(r, send));
+        }
+      }
+      if (baseEventIdx >= 0 && i <= baseEventIdx) return false;
       if (!hasPositionalBaseline) {
-        const rTs = r.ts ?? 0;
-        if (rTs > 0 && rTs < send.ts - ECHO_PRE_SLACK_MS) return false;
-        if (isHistoricalCompletedUserRow(rows, i, send.ts)) return false;
+        if (
+          !canLegacyDesktopRowMatchSend({
+            send,
+            rows,
+            rowIdx: i,
+            agentStatus,
+            effectiveClockOffsetMs,
+          })
+        ) {
+          return false;
+        }
       }
       return outgoingMatchesUserRow(r, send) || (isAttachmentOnly && attachmentOnlyCanMatchRow(r, send));
     });
@@ -393,10 +529,14 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
     } else if (!hasPositionalBaseline && (send.state === "sending" || send.state === "sent" || send.state === "queued_terminal")) {
       // Legacy callers without positional baseline: collapse accidental duplicate optimistic copies
       // for an already-claimed persisted user turn within the legacy echo window.
+      const effSendTs =
+        typeof send.hostTs === "number" && Number.isFinite(send.hostTs) && send.hostTs > 0
+          ? send.hostTs
+          : send.ts - effectiveClockOffsetMs;
       const dupClaimed = users.find(
         ({ r, i }) =>
           claimed.has(i) &&
-          ((r.ts ?? 0) === 0 || Math.abs((r.ts ?? 0) - send.ts) <= LEGACY_DUP_CLAIM_WINDOW_MS) &&
+          ((r.ts ?? 0) === 0 || Math.abs((r.ts ?? 0) - effSendTs) <= LEGACY_DUP_CLAIM_WINDOW_MS) &&
           outgoingMatchesUserRow(r, send),
       );
       if (dupClaimed) {
@@ -406,10 +546,19 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
       }
     }
     if (hitIdx < 0 && isSlash) {
+      const effSendTs =
+        typeof send.hostTs === "number" && Number.isFinite(send.hostTs) && send.hostTs > 0
+          ? send.hostTs
+          : send.ts - effectiveClockOffsetMs;
       hitIdx = rows.findIndex((r, i) => {
         if (claimed.has(i)) return false;
+        if (hasServerPos) {
+          const rp = parseChatRowPosRange(r).start;
+          if (rp !== null && rp <= send.baselinePos!) return false;
+        }
+        if (baseEventIdx >= 0 && i <= baseEventIdx) return false;
         const ts = rowTs(r);
-        if (ts > 0 && ts < send.ts - SLASH_PRE_SLACK_MS) return false;
+        if (!hasServerPos && baseEventIdx < 0 && ts > 0 && ts < effSendTs - SLASH_PRE_SLACK_MS) return false;
         if (r.kind === "activity_group") {
           return matchesOptimisticCommandInNotes(send.text, r.notes);
         }
@@ -470,6 +619,10 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
     if ((parsedSlash && !parsedSlash.expectsAssistantReply) || (isSlashLast && matchedAt !== undefined)) {
       awaitingReply = false;
     } else {
+      const effLastTs =
+        typeof lastSend.hostTs === "number" && Number.isFinite(lastSend.hostTs) && lastSend.hostTs > 0
+          ? lastSend.hostTs
+          : lastSend.ts - effectiveClockOffsetMs;
       const hasReplyAfter =
         matchedAt !== undefined
           ? rows.some(
@@ -481,15 +634,22 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
                 r.kind !== "compact_notice" &&
                 r.kind !== "session_reset",
             )
-          : rows.some(
-              (r) =>
-                r.kind !== "user" &&
-                r.kind !== "system" &&
-                r.kind !== "model_switch" &&
-                r.kind !== "compact_notice" &&
-                r.kind !== "session_reset" &&
-                rowTs(r) >= lastSend.ts,
-            );
+          : rows.some((r) => {
+              if (
+                r.kind === "user" ||
+                r.kind === "system" ||
+                r.kind === "model_switch" ||
+                r.kind === "compact_notice" ||
+                r.kind === "session_reset"
+              ) {
+                return false;
+              }
+              if (typeof lastSend.baselinePos === "number" && Number.isFinite(lastSend.baselinePos)) {
+                const rp = parseChatRowPosRange(r).end;
+                if (rp !== null) return rp > lastSend.baselinePos;
+              }
+              return rowTs(r) >= effLastTs;
+            });
       awaitingReply = !hasReplyAfter;
     }
   }
@@ -554,31 +714,71 @@ export function interleaveOptimisticSends<T extends OutgoingSendLike>(
   rows: ChatRow[],
   unmatched: T[],
   alreadyClaimedUserRowIds?: readonly string[] | ReadonlySet<string>,
+  hostClockOffsetMs?: number,
 ): TimelineItem<T>[] {
   if (!unmatched.length) {
     return rows.map((row) => ({ kind: "row", row }));
   }
 
-  // Final render-layer hard invariant: drop any non-failed pending send whose non-baseline
+  const skewSamples: number[] = [];
+  for (const s of unmatched) {
+    if (typeof s.hostTs === "number" && Number.isFinite(s.hostTs) && s.hostTs > 0 && s.ts > 0) {
+      skewSamples.push(s.ts - s.hostTs);
+    }
+  }
+  const effectiveClockOffsetMs = skewSamples.length
+    ? skewSamples.sort((a, b) => a - b)[Math.floor(skewSamples.length / 2)]!
+    : typeof hostClockOffsetMs === "number" && Number.isFinite(hostClockOffsetMs)
+      ? hostClockOffsetMs
+      : 0;
+
+  // Final render-layer hard invariant: drop any non-failed pending send whose post-watermark
   // persisted user echo is already present in `rows` (1:1 claim, excluding rows already claimed
   // by earlier matched sends so intentional consecutive duplicates like "继续" x2 stay intact).
-  const userRows = rows.filter((r): r is Extract<ChatRow, { kind: "user" }> => r.kind === "user");
+  const userRows = rows
+    .map((r, i) => ({ r, i }))
+    .filter((x): x is { r: Extract<ChatRow, { kind: "user" }>; i: number } => x.r.kind === "user");
   const renderClaimedUsers = new Set<string>(alreadyClaimedUserRowIds ?? []);
   const guardedUnmatched = unmatched.filter((send) => {
     if (send.state === "failed") return true;
     const baselineSet = resolveBaselineSet(send);
-    if (!baselineSet) return true;
+    const baseEventIdx = findRowIdxByEventId(rows, send.baselineEventId);
+    const hasServerPos = typeof send.baselinePos === "number" && Number.isFinite(send.baselinePos);
+    const hasHostTs = typeof send.hostTs === "number" && Number.isFinite(send.hostTs) && send.hostTs > 0;
+    if (!baselineSet && !hasServerPos && baseEventIdx < 0 && !hasHostTs) return true;
     const isAttachmentOnly =
       !stripMediaAndFilePaths(send.text, send.uploadedPaths) &&
       (send.attachedCount > 0 || Boolean(send.uploadedPaths?.length));
-    const dupRow = userRows.find(
-      (r) =>
-        !renderClaimedUsers.has(r.id) &&
-        !baselineSet.has(r.id) &&
-        (outgoingMatchesUserRow(r, send) || (isAttachmentOnly && attachmentOnlyCanMatchRow(r, send))),
-    );
+    const dupRow = userRows.find(({ r, i }) => {
+      if (renderClaimedUsers.has(r.id)) return false;
+      if (baselineSet?.has(r.id)) return false;
+      if (send.baselineEventId && rowTouchesEventId(r, send.baselineEventId)) return false;
+      if (hasServerPos) {
+        const rp = parseChatRowPosRange(r).start;
+        if (rp !== null) {
+          if (rp <= send.baselinePos!) return false;
+        } else if (baseEventIdx >= 0 && i <= baseEventIdx) {
+          return false;
+        } else if (!baselineSet && baseEventIdx < 0 && hasHostTs) {
+          const rTs = r.ts ?? 0;
+          if (rTs > 0 && (rTs < send.hostTs! - ECHO_PRE_SLACK_MS || isHistoricalCompletedUserRow(rows, i, send.hostTs!))) {
+            return false;
+          }
+        } else if (!baselineSet && baseEventIdx < 0) {
+          return false;
+        }
+      } else if (baseEventIdx >= 0) {
+        if (i <= baseEventIdx) return false;
+      } else if (!baselineSet && hasHostTs) {
+        const rTs = r.ts ?? 0;
+        if (rTs > 0 && (rTs < send.hostTs! - ECHO_PRE_SLACK_MS || isHistoricalCompletedUserRow(rows, i, send.hostTs!))) {
+          return false;
+        }
+      }
+      return outgoingMatchesUserRow(r, send) || (isAttachmentOnly && attachmentOnlyCanMatchRow(r, send));
+    });
     if (dupRow) {
-      renderClaimedUsers.add(dupRow.id);
+      renderClaimedUsers.add(dupRow.r.id);
       return false;
     }
     return true;
@@ -598,25 +798,40 @@ export function interleaveOptimisticSends<T extends OutgoingSendLike>(
     ];
   }
 
-  // Positional baseline fast-path (clock-skew-proof from -600s to +600s):
-  // When every active send carries `baselineRowIds`, place each send immediately AFTER the last
-  // persisted row that was already present when that send was created, so all subsequent live
-  // activity_group / thinking / tool / assistant rows ALWAYS render below the triggering prompt.
-  const allHaveBaselineRows = activeSends.every((s) => s.baselineRowIds !== undefined);
+  const anyRowHasNumericPos = rows.some((r) => parseChatRowPosRange(r).start !== null);
+
+  // Causal positional fast-path (clock-skew-proof across ±1 year, ZERO inline time literals):
+  // When every active send carries a server `baselinePos`, anchored `baselineEventId`, or client `baselineRowIds`,
+  // place each send strictly after its causal watermark so subsequent live steps ALWAYS render below the prompt.
+  const allHaveBaselineRows = activeSends.every(
+    (s) =>
+      (typeof s.baselinePos === "number" && Number.isFinite(s.baselinePos) && anyRowHasNumericPos) ||
+      (Boolean(s.baselineEventId) && findRowIdxByEventId(rows, s.baselineEventId) >= 0) ||
+      s.baselineRowIds !== undefined,
+  );
   if (allHaveBaselineRows) {
     const insertBeforeIdx = new Map<number, T[]>();
     const appendAtEnd: T[] = [];
     let minInsertIdx = 0;
     for (const send of activeSends) {
-      const baseSet = new Set(send.baselineRowIds!);
-      let lastBaseIdx = -1;
-      for (let i = rows.length - 1; i >= 0; i -= 1) {
-        if (baseSet.has(rows[i]!.id)) {
-          lastBaseIdx = i;
-          break;
+      let rawTargetIdx: number;
+      if (typeof send.baselinePos === "number" && Number.isFinite(send.baselinePos) && anyRowHasNumericPos) {
+        let lastPosIdx = -1;
+        for (let i = rows.length - 1; i >= 0; i -= 1) {
+          const range = parseChatRowPosRange(rows[i]!);
+          const rowEnd = range.end ?? range.start;
+          if (rowEnd !== null && rowEnd <= send.baselinePos) {
+            lastPosIdx = i;
+            break;
+          }
         }
+        rawTargetIdx = lastPosIdx >= 0 ? lastPosIdx + 1 : 0;
+      } else if (send.baselineEventId && findRowIdxByEventId(rows, send.baselineEventId) >= 0) {
+        rawTargetIdx = findRowIdxByEventId(rows, send.baselineEventId) + 1;
+      } else {
+        rawTargetIdx = findLastDesktopBaselineIdx(rows, send.baselineRowIds ?? []) + 1;
       }
-      const targetIdx = Math.max(minInsertIdx, lastBaseIdx + 1);
+      const targetIdx = Math.max(minInsertIdx, Math.min(rows.length, rawTargetIdx));
       minInsertIdx = targetIdx;
       if (targetIdx >= rows.length) {
         appendAtEnd.push(send);
@@ -639,7 +854,11 @@ export function interleaveOptimisticSends<T extends OutgoingSendLike>(
     return out;
   }
 
-  const firstSendTs = activeSends[0]!.ts;
+  const effectiveSendTsOf = (s: T): number =>
+    typeof s.hostTs === "number" && Number.isFinite(s.hostTs) && s.hostTs > 0
+      ? s.hostTs
+      : s.ts - effectiveClockOffsetMs;
+  const firstSendTs = effectiveSendTsOf(activeSends[0]!);
 
   // Helper: whether an assistant row at `idx` replies to a persisted `user` row in the same turn
   // (no `turn_end` between them), so a follow-up send must stay BELOW it instead of jumping above it.
@@ -652,58 +871,97 @@ export function interleaveOptimisticSends<T extends OutgoingSendLike>(
     return false;
   };
 
-  let anchorIdx = -1;
-  for (let i = rows.length - 1; i >= 0; i -= 1) {
-    const r = rows[i]!;
-    const rTs = rowTs(r);
-    if (
-      (r.kind === "user" ||
-        r.kind === "turn_end" ||
-        r.kind === "command_result" ||
-        r.kind === "compact_notice" ||
-        r.kind === "session_reset") &&
-      rTs <= firstSendTs
-    ) {
-      anchorIdx = i;
-      break;
+  // Mixed / legacy fallback: per-send causal anchor where present, else hostTs / skew-adjusted timestamp placement.
+  const insertBeforeIdx = new Map<number, T[]>();
+  const appendAtEnd: T[] = [];
+  let minInsertIdx = 0;
+
+  for (const send of activeSends) {
+    let targetIdx: number | null = null;
+
+    if (typeof send.baselinePos === "number" && Number.isFinite(send.baselinePos) && anyRowHasNumericPos) {
+      let lastPosIdx = -1;
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        const range = parseChatRowPosRange(rows[i]!);
+        const rowEnd = range.end ?? range.start;
+        if (rowEnd !== null && rowEnd <= send.baselinePos) {
+          lastPosIdx = i;
+          break;
+        }
+      }
+      targetIdx = lastPosIdx >= 0 ? lastPosIdx + 1 : 0;
     }
-    if (
-      r.kind === "assistant" &&
-      !r.partial &&
-      (rTs === 0 || rTs < firstSendTs) &&
-      assistantRepliesToPersistedUser(i)
-    ) {
-      anchorIdx = i;
-      break;
+
+    if (targetIdx === null && send.baselineEventId) {
+      const baseEventIdx = findRowIdxByEventId(rows, send.baselineEventId);
+      if (baseEventIdx >= 0) {
+        targetIdx = baseEventIdx + 1;
+      }
+    }
+
+    if (targetIdx === null && send.baselineRowIds !== undefined) {
+      const lastBaseIdx = findLastDesktopBaselineIdx(rows, send.baselineRowIds);
+      targetIdx = lastBaseIdx + 1;
+    }
+
+    if (targetIdx === null) {
+      const effSendTs = send === activeSends[0] ? firstSendTs : effectiveSendTsOf(send);
+      let anchorIdx = -1;
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        const r = rows[i]!;
+        const rTs = rowTs(r);
+        if (
+          (r.kind === "user" ||
+            r.kind === "turn_end" ||
+            r.kind === "command_result" ||
+            r.kind === "compact_notice" ||
+            r.kind === "session_reset") &&
+          rTs <= effSendTs
+        ) {
+          anchorIdx = i;
+          break;
+        }
+        if (
+          r.kind === "assistant" &&
+          !r.partial &&
+          (rTs === 0 || rTs < effSendTs) &&
+          assistantRepliesToPersistedUser(i)
+        ) {
+          anchorIdx = i;
+          break;
+        }
+      }
+      targetIdx = rows.length;
+      for (let i = anchorIdx + 1; i < rows.length; i += 1) {
+        const rTs = rowStartTs(rows[i]!);
+        if (rTs === 0 || (rTs > 0 && rTs >= effSendTs - 1000)) {
+          targetIdx = i;
+          break;
+        }
+      }
+    }
+
+    const clamped = Math.max(minInsertIdx, Math.min(rows.length, targetIdx));
+    minInsertIdx = clamped;
+    if (clamped >= rows.length) {
+      appendAtEnd.push(send);
+    } else {
+      const bucket = insertBeforeIdx.get(clamped);
+      if (bucket) bucket.push(send);
+      else insertBeforeIdx.set(clamped, [send]);
     }
   }
 
   const out: TimelineItem<T>[] = [];
-  for (let i = 0; i <= anchorIdx; i += 1) {
+  for (let i = 0; i < rows.length; i += 1) {
+    const before = insertBeforeIdx.get(i);
+    if (before) {
+      for (const send of before) out.push({ kind: "outgoing", send });
+    }
     out.push({ kind: "row", row: rows[i]! });
   }
-
-  let uIdx = 0;
-  for (let i = anchorIdx + 1; i < rows.length; i += 1) {
-    const row = rows[i]!;
-    const rTs = rowStartTs(row);
-    // Allow timestamp-0 live rows after the anchor (including running activity/tool rows) to sit
-    // below the triggering pending send rather than trapping live steps above the user bubble.
-    const allowAtZero = rTs === 0;
-    // Allow 1000ms slack for second-truncated transcript timestamps on the same computer.
-    while (uIdx < activeSends.length && (allowAtZero || (rTs > 0 && rTs >= activeSends[uIdx]!.ts - 1000))) {
-      out.push({ kind: "outgoing", send: activeSends[uIdx]! });
-      uIdx += 1;
-    }
-    out.push({ kind: "row", row });
-  }
-  while (uIdx < activeSends.length) {
-    out.push({ kind: "outgoing", send: activeSends[uIdx]! });
-    uIdx += 1;
-  }
-  for (const qSend of tailQueuedSends) {
-    out.push({ kind: "outgoing", send: qSend });
-  }
+  for (const send of appendAtEnd) out.push({ kind: "outgoing", send });
+  for (const qSend of tailQueuedSends) out.push({ kind: "outgoing", send: qSend });
   return out;
 }
 

@@ -179,6 +179,10 @@ interface SerializedOutgoingSend {
   uploadedPaths?: string[];
   attachmentPlaceholders?: Array<string | undefined>;
   deliveredText?: string;
+  hostTs?: number;
+  baselineEventId?: string;
+  baselinePos?: number;
+  sessionKey?: string;
   attachedCount: number;
   attachedNames: string[];
   ts: number;
@@ -307,6 +311,10 @@ function hydrateChatQueue(raw: unknown): void {
           ...(uploadedPaths?.length ? { uploadedPaths } : {}),
           ...(attachmentPlaceholders?.some(Boolean) ? { attachmentPlaceholders } : {}),
           ...(deliveredText ? { deliveredText } : {}),
+          ...(typeof r.hostTs === "number" && Number.isFinite(r.hostTs) ? { hostTs: r.hostTs } : {}),
+          ...(typeof r.baselineEventId === "string" && r.baselineEventId ? { baselineEventId: r.baselineEventId } : {}),
+          ...(typeof r.baselinePos === "number" && Number.isFinite(r.baselinePos) ? { baselinePos: r.baselinePos } : {}),
+          ...(typeof r.sessionKey === "string" && r.sessionKey ? { sessionKey: r.sessionKey } : {}),
           attachedCount: typeof r.attachedCount === "number" ? r.attachedCount : attachments.length,
           attachedNames,
           ts: typeof r.ts === "number" ? r.ts : Date.now(),
@@ -733,6 +741,16 @@ async function deliverOutgoing(send: OutgoingSend, delivery: DeliveryMode = "aut
       scheduleWorkspacePersist();
       return true;
     }
+    const watermarkPatch: Partial<OutgoingSend> = {
+      ...(typeof sendRes?.hostTs === "number" && Number.isFinite(sendRes.hostTs) ? { hostTs: sendRes.hostTs } : {}),
+      ...(typeof sendRes?.baselineEventId === "string" && sendRes.baselineEventId
+        ? { baselineEventId: sendRes.baselineEventId }
+        : {}),
+      ...(typeof sendRes?.baselinePos === "number" && Number.isFinite(sendRes.baselinePos)
+        ? { baselinePos: sendRes.baselinePos }
+        : {}),
+      ...(typeof sendRes?.sessionKey === "string" && sendRes.sessionKey ? { sessionKey: sendRes.sessionKey } : {}),
+    };
     // Keep attachment thumbnails/paths alive on the optimistic bubble until Uniflo echoes or prunes it.
     // Explicit steer / interrupt / inject sends stay inline (`sent`), never falling back to `queued_terminal`.
     const nextState: OutgoingSend["state"] = delivery === "auto" && sendRes?.waiting ? "queued_terminal" : "sent";
@@ -747,6 +765,7 @@ async function deliverOutgoing(send: OutgoingSend, delivery: DeliveryMode = "aut
         x.id === send.id
           ? {
               ...x,
+              ...watermarkPatch,
               state: nextState,
               ...(uploadedPaths?.length ? { uploadedPaths } : {}),
               deliveredText: body,
@@ -832,7 +851,16 @@ export async function retryFailedSend(sendId: string, agentKey: string): Promise
   );
   if (!target) return false;
   cancelledSendIds.delete(sendId);
-  const refreshed: OutgoingSend = { ...target, ts: Date.now(), state: "sending", error: undefined };
+  const refreshed: OutgoingSend = {
+    ...target,
+    ts: Date.now(),
+    state: "sending",
+    error: undefined,
+    hostTs: undefined,
+    baselineEventId: undefined,
+    baselinePos: undefined,
+    sessionKey: undefined,
+  };
   updateOutgoing(agentKey, (list) => list.map((s) => (s.id === sendId ? refreshed : s)));
   return deliverOutgoing(refreshed);
 }

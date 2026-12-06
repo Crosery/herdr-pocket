@@ -7,6 +7,7 @@ import {
   getRewindCapabilityInfo,
   inferModelThinkingLevels,
   normalizeSwitchHarness,
+  parseConvPos,
   resolveThinkingLevelsForModel,
   stripModelEffortSuffix,
   type Agent,
@@ -2162,14 +2163,20 @@ export const mockApi = {
           mockApi.connect();
         }
       }
+      const hostTs = Date.now();
+      const targetAgent = DEMO_AGENTS.find((x) => x.key === params.agent);
       const prev = DEMO_EVENTS[params.agent] ?? [];
+      const tailEvent = prev[prev.length - 1];
+      const tailPos = tailEvent ? parseConvPos(tailEvent.pos) : null;
+      const nextPos = tailPos !== null ? tailPos + 1 : prev.length + 1;
       DEMO_EVENTS[params.agent] = [
         ...prev,
-        { id: `u-${Date.now()}`, session: params.agent, ts: Date.now(), kind: "user_message", text: textStr },
+        { id: `u-${hostTs}`, session: params.agent, ts: hostTs, pos: String(nextPos), kind: "user_message", text: textStr },
         {
-          id: `a-${Date.now() + 1}`,
+          id: `a-${hostTs + 1}`,
           session: params.agent,
-          ts: Date.now() + 1,
+          ts: hostTs + 1,
+          pos: String(nextPos + 1),
           kind: "assistant_message",
           text: modelMatch ? `（演示模式已切换模型为 \`${modelMatch[1]}\`）` : `（演示模式已收到：${textStr}）`,
         },
@@ -2177,7 +2184,13 @@ export const mockApi = {
       const term = DEMO_TERMINALS[params.agent] ?? [];
       DEMO_TERMINALS[params.agent] = [...term, `> ${textStr}`, "\x1b[32m✓ 演示指令已送达\x1b[0m"];
       emitMockTermRaw(String(params.agent), `\r\n\x1b[1;34m>\x1b[0m ${textStr}\r\n\x1b[32m✓ 演示指令已送达\x1b[0m\r\n\x1b[1;34m>\x1b[0m `);
-      return { ok: true };
+      return {
+        ok: true,
+        hostTs,
+        ...(targetAgent?.sessionKey ? { sessionKey: targetAgent.sessionKey } : {}),
+        ...(tailEvent?.id ? { baselineEventId: tailEvent.id } : {}),
+        ...(tailPos !== null ? { baselinePos: tailPos } : {}),
+      };
     }
     if (method === "terminal.keys") {
       const term = DEMO_TERMINALS[params.agent] ?? [];
