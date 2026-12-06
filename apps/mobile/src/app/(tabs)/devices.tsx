@@ -152,7 +152,8 @@ export default function DevicesScreen() {
           </View>
         }
         ListEmptyComponent={<EmptyState mood="sleepy" title="还没有设备" body="用上面的“扫一扫”或“邀请设备”把电脑和手机加进来。" />}
-        contentContainerStyle={{ paddingLeft: horizontalPad(space.lg, insets.left), paddingRight: horizontalPad(space.lg, insets.right), paddingTop: space.sm, paddingBottom: mobileUiV3 ? computeV3TabBarMetrics(insets.bottom).scrollBottomPadding : space.xxl }}
+        scrollIndicatorInsets={{ bottom: mobileUiV3 ? computeV3TabBarMetrics(insets.bottom).scrollBottomPadding : 0 }}
+        contentContainerStyle={{ paddingLeft: horizontalPad(space.lg, insets.left), paddingRight: horizontalPad(space.lg, insets.right), paddingTop: space.sm, paddingBottom: mobileUiV3 ? computeV3TabBarMetrics(insets.bottom).scrollBottomPadding + space.lg : space.xxl }}
       />
       <PocketActionSheet
         visible={!!more}

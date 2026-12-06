@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Pressable, TextInput as RNTextInput, View } from "react-native";
+import { Pressable, ScrollView, TextInput as RNTextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { router, Stack, useLocalSearchParams, type ErrorBoundaryProps } from "expo-router";
@@ -8,14 +8,14 @@ import { useHeaderHeight } from "expo-router/react-navigation";
 import { useQuery } from "@tanstack/react-query";
 import { resolveSubagentRouteTarget, type Agent, type PortalItem } from "@herdr-pocket/protocol";
 import { ChatView } from "../../components/chat";
-import { Composer, InfoView, TerminalView } from "../../components/detail";
+import { Composer, InfoView, TerminalView, type ComposerExternalCommand } from "../../components/detail";
 import { MobileFileBrowser, MobileFileViewerModal } from "../../components/MobileFileViewer";
 import { MobilePortalBanner, MobilePortalModal, useAgentPortals } from "../../components/MobilePortalModal";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
 import { Breadcrumb, SubagentList } from "../../components/subagents";
 import { EmptyState, HarnessAvatar, PageBackground, PocketToast, SendPill, StatusPill } from "../../components/ui";
-import { PocketButton, PocketSegmented, PocketSpinner } from "../../components/pocket";
-import { useLive } from "../../lib/store";
+import { PocketActionSheet, PocketButton, PocketSegmented, PocketSheet, PocketSpinner, type SheetAction } from "../../components/pocket";
+import { allAgents, useLive, useSettings } from "../../lib/store";
 import { call, pingNow } from "../../lib/relay";
 import { safeDecodeAgentKey } from "../../lib/chatSessionState";
 import { Mascot } from "../../components/Mascot";
@@ -24,6 +24,7 @@ import type { ParsedFileTarget } from "../../lib/fileLinks";
 import { agentTitle, basename, money, relTime } from "../../lib/format";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { parseTrail, SUB_STATUS, type Crumb } from "../../lib/subnav";
+import { bumpKeyboardShowSeq, useKeyboardState } from "../../lib/useKeyboardState";
 import { usePalette } from "../../theme/theme";
 import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, statusColors } from "../../theme/tokens";
 
@@ -127,6 +128,9 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const headerHeight = useHeaderHeight();
+  const mobileUiV3 = useSettings((s) => s.mobileUiV3);
+  const agentsByHost = useLive((s) => s.agents);
+  const devices = useLive((s) => s.devices);
   const [tab, setTab] = useState<Tab>(initialTab ?? (agent.isShell ? "terminal" : "chat"));
   const [chatVisited, setChatVisited] = useState(tab === "chat");
   const [termVisited, setTermVisited] = useState(tab === "terminal");
@@ -134,6 +138,13 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   const [fileTarget, setFileTarget] = useState<ParsedFileTarget | null>(null);
   const [jumpDir, setJumpDir] = useState<{ path: string; seq: number } | null>(null);
   const [rewindRequest, setRewindRequest] = useState<{ eventId: string; seq: number } | null>(null);
+  const [v3MenuOpen, setV3MenuOpen] = useState(false);
+  const [v3SwitcherOpen, setV3SwitcherOpen] = useState(false);
+  const [composerCommand, setComposerCommand] = useState<ComposerExternalCommand | null>(null);
+  const triggerComposerCommand = useCallback((kind: ComposerExternalCommand["kind"]) => {
+    setTab("chat");
+    setComposerCommand((prev) => ({ kind, seq: (prev?.seq ?? 0) + 1 }));
+  }, []);
   const handleRewindToMessage = useCallback((eventId: string) => {
     setRewindRequest((prev) => ({ eventId, seq: (prev?.seq ?? 0) + 1 }));
   }, []);
@@ -149,6 +160,10 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   const ports = agent.listeningPorts ?? [];
   const runtimeTotal = ports.length + subs;
   const showRuntimeTab = runtimeTotal > 0;
+  const switcherAgents = useMemo(() => {
+    const list = allAgents(agentsByHost).filter((a) => !a.isShell || a.key === agent.key);
+    return list.sort((a, b) => Number(b.key === agent.key) - Number(a.key === agent.key) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+  }, [agentsByHost, agent.key]);
 
   // Opening a finished agent is looking at it: herdr stops counting it as "已完成", on the desktop too.
   useEffect(() => {
@@ -166,6 +181,9 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   }, [agent.key, agent.deviceId, agent.status, agent.turn]);
 
   const meta = [agent.where, money(agent.costUsd)].filter(Boolean).join(" · ");
+  const v3HostName = devices[agent.deviceId]?.name ?? agent.deviceId;
+  const v3WorkspaceLabel = agent.where || basename(agent.cwd) || "";
+  const v3Subtitle = [v3HostName, v3WorkspaceLabel].filter(Boolean).join(" · ");
   const good = statusColors("working", p);
   // Four or five tabs stay compact without icons so every label fits cleanly on a phone.
   const buttons: { value: Tab; label: string }[] = [
@@ -176,59 +194,236 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
     { value: "info", label: "信息" },
   ];
 
+  const v3MenuActions: SheetAction[] = useMemo(() => {
+    const list: SheetAction[] = [
+      { key: "tab-chat", label: "对话", sub: tab === "chat" ? "当前视图" : "返回消息对话流", icon: "message-text-outline", onPress: () => setTab("chat") },
+      { key: "tab-term", label: "终端", sub: tab === "terminal" ? "当前视图" : "查看实时终端画面", icon: "console", onPress: () => setTab("terminal") },
+      { key: "tab-files", label: "文件", sub: tab === "files" ? "当前视图" : "浏览项目工作区文件", icon: "folder-outline", onPress: () => setTab("files") },
+      ...(showRuntimeTab
+        ? [{ key: "tab-subs", label: `实例 (${runtimeTotal})`, sub: "子代理与监听端口", icon: "source-branch" as const, onPress: () => setTab("subs") }]
+        : []),
+      { key: "tab-info", label: "信息", sub: "会话参数、目录与费用", icon: "information-outline", onPress: () => setTab("info") },
+      {
+        key: "portals",
+        label: portalItems.length > 0 ? `回传窗口 (${portalItems.length})` : "回传窗口",
+        sub: portalItems.length > 0 ? "查看电脑端实时回传应用" : "管理或预览回传窗口",
+        icon: "monitor-share",
+        onPress: () => {
+          setPortalFocus(null);
+          setPortalOpen(true);
+        },
+      },
+      ...(!agent.isShell
+        ? [
+            { key: "model", label: "切换模型", sub: agent.model || "选择当前会话模型", icon: "tune-variant" as const, onPress: () => triggerComposerCommand("model") },
+            { key: "thinking", label: "思考等级", sub: "调整推理深度", icon: "brain" as const, onPress: () => triggerComposerCommand("thinking") },
+            { key: "usage", label: "用量与上下文", sub: "查看上下文占用与缓存命中", icon: "gauge" as const, onPress: () => triggerComposerCommand("usage") },
+          ]
+        : []),
+    ];
+    return list;
+  }, [tab, showRuntimeTab, runtimeTotal, portalItems.length, agent.isShell, agent.model, triggerComposerCommand]);
+
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
+  // PocketStackHeader enforces minHeight: insets.top + 52 (which can exceed NativeStackView's initial 44pt estimate).
+  const effectiveHeaderOffset = mobileUiV3 ? insets.top + 56 : Math.max(headerHeight, insets.top + 52);
 
   return (
     <PageBackground>
-      {/* The title lives in the bar; one slim line of context below, so the conversation gets the screen. */}
-      <Stack.Screen options={{ title: agentTitle(agent) }} />
-      <PocketKeyboardAvoidingView style={{ flex: 1 }} keyboardVerticalOffset={headerHeight}>
-        <View style={{ flexShrink: 0, paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.xs, gap: space.sm }}>
-          <View style={{ flexDirection: "row", gap: space.sm, alignItems: "center", minHeight: 30 }}>
-            <HarnessAvatar harness={agent.harness} isShell={agent.isShell} size={28} />
-            <View style={{ flexShrink: 1, minWidth: 0, maxWidth: "42%" }}>
-              <DeviceLine agent={agent} />
+      {/* Classic uses stack bar + slim context row; V3 renders a minimal 1-row Orca header. */}
+      <Stack.Screen options={{ headerShown: !mobileUiV3, title: agentTitle(agent) }} />
+      {mobileUiV3 ? (
+        <View
+          style={{
+            flexShrink: 0,
+            paddingTop: insets.top + 6,
+            paddingBottom: 8,
+            paddingLeft: padLeft,
+            paddingRight: padRight,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 10,
+          }}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="返回"
+            onPress={() => {
+              if (router.canGoBack()) router.back();
+              else router.replace("/agents");
+            }}
+            style={({ pressed }) => ({
+              width: 38,
+              height: 38,
+              borderRadius: 19,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: pressed ? p.surface3 : p.surface,
+              borderWidth: 1,
+              borderColor: p.divider,
+            })}
+          >
+            <MaterialCommunityIcons name="chevron-left" size={22} color={p.ink} />
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`${agentTitle(agent)}，点按打开视图与会话菜单`}
+            onPress={() => setV3MenuOpen(true)}
+            style={{ flex: 1, minWidth: 0, alignItems: "center", justifyContent: "center", gap: 1 }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, maxWidth: "100%" }}>
+              <HarnessAvatar harness={agent.harness} isShell={agent.isShell} size={18} />
+              <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>
+                {agentTitle(agent)}
+              </Text>
             </View>
-            {ports.length > 0 ? (
+            {v3Subtitle ? (
+              <Text numberOfLines={1} style={{ fontFamily: fonts.body, fontSize: 11.5, color: p.muted }}>
+                {v3Subtitle}
+              </Text>
+            ) : null}
+          </Pressable>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="会话菜单（终端、文件、模型、用量）"
+              onPress={() => setV3MenuOpen(true)}
+              style={({ pressed }) => ({
+                width: 38,
+                height: 38,
+                borderRadius: 19,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: pressed ? p.surface3 : p.surface,
+                borderWidth: 1,
+                borderColor: p.divider,
+              })}
+            >
+              <MaterialCommunityIcons name="dots-horizontal" size={20} color={p.ink} />
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`切换会话，当前共 ${switcherAgents.length} 个`}
+              onPress={() => setV3SwitcherOpen(true)}
+              style={({ pressed }) => ({
+                width: 38,
+                height: 38,
+                borderRadius: 19,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: pressed ? p.surface3 : p.surface,
+                borderWidth: 1,
+                borderColor: p.divider,
+              })}
+            >
+              <View
+                style={{
+                  minWidth: 20,
+                  height: 20,
+                  paddingHorizontal: 4,
+                  borderRadius: 6,
+                  borderWidth: 1.5,
+                  borderColor: p.ink,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: p.ink, lineHeight: 14 }}>
+                  {switcherAgents.length}
+                </Text>
+              </View>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+      <PocketKeyboardAvoidingView style={{ flex: 1 }} keyboardVerticalOffset={effectiveHeaderOffset}>
+        {mobileUiV3 ? (
+          tab !== "chat" ? (
+            <View
+              style={{
+                flexShrink: 0,
+                paddingLeft: padLeft,
+                paddingRight: padRight,
+                paddingBottom: space.xs,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+              }}
+            >
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={`监听端口 :${ports[0]?.port}，点按查看实例端口`}
-                onPress={() => setTab("subs")}
+                accessibilityLabel="返回对话"
+                onPress={() => setTab("chat")}
                 style={({ pressed }) => ({
-                  flexShrink: 0,
                   flexDirection: "row",
                   alignItems: "center",
-                  gap: 3,
-                  backgroundColor: good.bg,
+                  gap: 4,
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
                   borderRadius: radius.pill,
-                  paddingHorizontal: 7,
-                  paddingVertical: 3,
-                  opacity: pressed ? 0.7 : 1,
+                  backgroundColor: pressed ? p.surface3 : p.accentContainer,
+                  borderWidth: 1,
+                  borderColor: p.accentBorder,
                 })}
               >
-                <MaterialCommunityIcons name="access-point" size={12} color={good.fg} />
-                <Text style={{ color: good.fg, fontFamily: fonts.monoBold, fontSize: 11.5 }}>
-                  :{ports[0]?.port}
-                  {ports.length > 1 ? ` +${ports.length - 1}` : ""}
-                </Text>
+                <MaterialCommunityIcons name="message-text-outline" size={14} color={p.accentText} />
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.accentText }}>返回对话</Text>
               </Pressable>
-            ) : null}
-            <Text numberOfLines={1} style={{ flex: 1, minWidth: 32, color: p.muted, fontSize: 12.5 }}>
-              {meta}
-            </Text>
-            <StatusPill status={effectiveAgentStatus(agent)} label={agentStatusLabel(agent)} compact />
-          </View>
-          <PocketSegmented value={tab} onChange={setTab} segments={buttons} compact />
-        </View>
-        <MobilePortalBanner
-          agent={agent}
-          items={portalItems}
-          onOpenModal={(item) => {
-            setPortalFocus(item ?? null);
-            setPortalOpen(true);
-          }}
-        />
+              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>
+                {buttons.find((b) => b.value === tab)?.label ?? ""}
+              </Text>
+            </View>
+          ) : null
+        ) : (
+          <>
+            <View style={{ flexShrink: 0, paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.xs, gap: space.sm }}>
+              <View style={{ flexDirection: "row", gap: space.sm, alignItems: "center", minHeight: 30 }}>
+                <HarnessAvatar harness={agent.harness} isShell={agent.isShell} size={28} />
+                <View style={{ flexShrink: 1, minWidth: 0, maxWidth: "42%" }}>
+                  <DeviceLine agent={agent} />
+                </View>
+                {ports.length > 0 ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`监听端口 :${ports[0]?.port}，点按查看实例端口`}
+                    onPress={() => setTab("subs")}
+                    style={({ pressed }) => ({
+                      flexShrink: 0,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 3,
+                      backgroundColor: good.bg,
+                      borderRadius: radius.pill,
+                      paddingHorizontal: 7,
+                      paddingVertical: 3,
+                      opacity: pressed ? 0.7 : 1,
+                    })}
+                  >
+                    <MaterialCommunityIcons name="access-point" size={12} color={good.fg} />
+                    <Text style={{ color: good.fg, fontFamily: fonts.monoBold, fontSize: 11.5 }}>
+                      :{ports[0]?.port}
+                      {ports.length > 1 ? ` +${ports.length - 1}` : ""}
+                    </Text>
+                  </Pressable>
+                ) : null}
+                <Text numberOfLines={1} style={{ flex: 1, minWidth: 32, color: p.muted, fontSize: 12.5 }}>
+                  {meta}
+                </Text>
+                <StatusPill status={effectiveAgentStatus(agent)} label={agentStatusLabel(agent)} compact />
+              </View>
+              <PocketSegmented value={tab} onChange={setTab} segments={buttons} compact />
+            </View>
+            <MobilePortalBanner
+              agent={agent}
+              items={portalItems}
+              onOpenModal={(item) => {
+                setPortalFocus(item ?? null);
+                setPortalOpen(true);
+              }}
+            />
+          </>
+        )}
         <View style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
           {chatVisited ? (
             <View style={{ flex: 1, display: tab === "chat" ? "flex" : "none" }}>
@@ -283,11 +478,67 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
             mode={tab}
             onOpenTerminal={() => setTab("terminal")}
             rewindRequest={rewindRequest}
+            composerCommand={composerCommand}
           />
         ) : (
           <View style={{ height: insets.bottom, flexShrink: 0 }} />
         )}
       </PocketKeyboardAvoidingView>
+      <PocketActionSheet
+        visible={v3MenuOpen}
+        onDismiss={() => setV3MenuOpen(false)}
+        title={agentTitle(agent)}
+        sub={v3Subtitle || undefined}
+        actions={v3MenuActions}
+      />
+      <PocketSheet
+        visible={v3SwitcherOpen}
+        onDismiss={() => setV3SwitcherOpen(false)}
+        title={`切换会话 (${switcherAgents.length})`}
+        sub="点按快速切到其他运行中的 Agent"
+        scroll={false}
+      >
+        <ScrollView style={{ maxHeight: 420 }} contentContainerStyle={{ padding: space.md, gap: space.xs }}>
+          {switcherAgents.map((a) => {
+            const active = a.key === agent.key;
+            const st = statusColors(effectiveAgentStatus(a), p);
+            const hostName = devices[a.deviceId]?.name ?? a.deviceId;
+            return (
+              <Pressable
+                key={a.key}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                onPress={() => {
+                  setV3SwitcherOpen(false);
+                  if (!active) router.replace({ pathname: "/agent/[key]", params: { key: encodeURIComponent(a.key) } });
+                }}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 10,
+                  paddingHorizontal: 12,
+                  paddingVertical: 10,
+                  borderRadius: radius.md,
+                  backgroundColor: active ? p.accentContainer : pressed ? p.surface3 : p.surface,
+                  borderWidth: 1,
+                  borderColor: active ? p.primary : p.divider,
+                })}
+              >
+                <HarnessAvatar harness={a.harness} isShell={a.isShell} size={26} />
+                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                  <Text numberOfLines={1} style={{ fontFamily: active ? fonts.bodyBold : fonts.bodySemi, fontSize: 14, color: active ? p.accentText : p.ink }}>
+                    {agentTitle(a)}
+                  </Text>
+                  <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>
+                    {[hostName, a.where || basename(a.cwd)].filter(Boolean).join(" · ")}
+                  </Text>
+                </View>
+                <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: st.fg }} />
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      </PocketSheet>
       <MobilePortalModal
         visible={portalOpen}
         agent={agent}
@@ -317,6 +568,8 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const headerHeight = useHeaderHeight();
+  const { keyboardOpen } = useKeyboardState();
+  const effectiveHeaderOffset = Math.max(headerHeight, insets.top + 52);
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
   const [tab, setTab] = useState<"chat" | "subs">("chat");
@@ -412,7 +665,7 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
   return (
     <PageBackground>
       <Stack.Screen options={{ title: "子 agent" }} />
-      <PocketKeyboardAvoidingView style={{ flex: 1 }} keyboardVerticalOffset={headerHeight}>
+      <PocketKeyboardAvoidingView style={{ flex: 1 }} keyboardVerticalOffset={effectiveHeaderOffset}>
         <View style={{ paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.sm, gap: space.md }}>
           <Breadcrumb agent={agent} trail={trail} />
           <View style={{ flexDirection: "row", gap: space.md, alignItems: "center" }}>
@@ -494,7 +747,7 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
             paddingLeft: padLeft,
             paddingRight: padRight,
             paddingTop: space.xs,
-            paddingBottom: insets.bottom + space.sm,
+            paddingBottom: (keyboardOpen ? 0 : insets.bottom) + space.sm,
             borderTopWidth: 1,
             borderTopColor: p.divider,
             backgroundColor: p.surface,
@@ -577,6 +830,7 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
             <RNTextInput
               value={draft}
               onChangeText={setDraft}
+              onFocus={bumpKeyboardShowSeq}
               multiline
               editable={!sending}
               placeholder={target.placeholder}

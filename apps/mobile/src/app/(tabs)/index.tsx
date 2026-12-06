@@ -21,7 +21,7 @@ import { allAgents, findAgent, useLive, useSettings } from "../../lib/store";
 import { fixCjkEmphasis, hasList } from "../../lib/markdown";
 import { computeComposerBarMetrics, computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
 import { isMockServer } from "../../lib/mock";
-import { useKeyboardState } from "../../lib/useKeyboardState";
+import { bumpKeyboardShowSeq, useKeyboardState } from "../../lib/useKeyboardState";
 import { usePalette } from "../../theme/theme";
 import { fonts, radius, space } from "../../theme/tokens";
 
@@ -65,6 +65,17 @@ export default function AssistantScreen() {
   const [confirmClear, setConfirmClear] = useState(false);
   const [showReminders, setShowReminders] = useState(false);
   const list = useRef<FlatList<AssistantItem>>(null);
+  const { keyboardOpen: screenKeyboardOpen } = useKeyboardState();
+  const prevScreenKbOpen = useRef(screenKeyboardOpen);
+  useEffect(() => {
+    const opened = screenKeyboardOpen && !prevScreenKbOpen.current;
+    prevScreenKbOpen.current = screenKeyboardOpen;
+    if (!opened) return;
+    const raf = requestAnimationFrame(() => {
+      list.current?.scrollToOffset({ offset: 0, animated: false });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [screenKeyboardOpen]);
   const inCall = call === "connecting" || call === "ready";
   // During a call the chat stays reachable: the call folds into a bar above the composer.
   const [callOpen, setCallOpen] = useState(true);
@@ -548,6 +559,7 @@ function Composer({
       <TextInput
         value={text}
         onChangeText={setText}
+        onFocus={bumpKeyboardShowSeq}
         placeholder={`和${NAME}说点什么…`}
         placeholderTextColor={p.faint}
         multiline

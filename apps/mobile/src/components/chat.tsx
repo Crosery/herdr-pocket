@@ -1,5 +1,5 @@
-import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { AccessibilityInfo, Animated, AppState, Image, Linking, Pressable, ScrollView, View, type NativeScrollEvent, type NativeSyntheticEvent, type ViewProps } from "react-native";
+import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
+import { AccessibilityInfo, Animated, AppState, Image, Linking, Platform, Pressable, ScrollView, View, type NativeScrollEvent, type NativeSyntheticEvent, type ViewProps } from "react-native";
 import { FlashList, type FlashListRef, type ListRenderItem } from "@shopify/flash-list";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -75,6 +75,7 @@ import {
   type MobileSessionState,
 } from "../lib/chatSessionState";
 import { useLive, usePending, useSettings, type PendingSend } from "../lib/store";
+import { useKeyboardState } from "../lib/useKeyboardState";
 import { parseClickableFileTarget, type ParsedFileTarget } from "../lib/fileLinks";
 import { fixCjkEmphasis } from "../lib/markdown";
 import { openSub, SUB_STATUS, type Crumb } from "../lib/subnav";
@@ -2013,11 +2014,24 @@ export function ChatView({
 
 function ShellChatView({ agent, active, bottomInset }: { agent: Agent; active: boolean; bottomInset: number }) {
   const p = usePalette();
+  const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  const { keyboardOpen } = useKeyboardState();
+  const prevKbOpenRef = useRef(keyboardOpen);
   const [liveScreen, setLiveScreen] = useState<string>("");
   const sendsAll = usePending((s) => s.byAgent[agent.key]);
   const patchSend = usePending((s) => s.update);
   const hasRecentSend = Boolean(sendsAll?.some((s) => Date.now() - s.ts < 15_000));
   const shellBaselineTurnCountRef = useRef<Map<string, number>>(new Map());
+
+  useEffect(() => {
+    const opened = keyboardOpen && !prevKbOpenRef.current;
+    prevKbOpenRef.current = keyboardOpen;
+    if (!opened || !active) return;
+    const raf = requestAnimationFrame(() => {
+      scrollRef.current?.scrollToEnd({ animated: false });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [keyboardOpen, active]);
 
   const q = useQuery({
     queryKey: ["terminal.read", agent.key],
@@ -2093,6 +2107,9 @@ function ShellChatView({ agent, active, bottomInset }: { agent: Agent; active: b
 
   return (
     <ScrollView
+      ref={scrollRef}
+      keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
+      keyboardShouldPersistTaps="handled"
       contentContainerStyle={{
         paddingHorizontal: space.lg,
         paddingTop: space.md,
@@ -2349,10 +2366,6 @@ function SessionChatView({
     if (q.data !== undefined) flushBufferedRef.current?.();
   }, [conv, q.data]);
   useEffect(() => {
-    if (sub) return;
-    recordMobileSessionEvents(agent.key, liveEvents);
-  }, [agent.key, sub, liveEvents]);
-  useEffect(() => {
     if (!active || (!session && !sub)) {
       setWaitingForSession(!sub && !session);
       return;
@@ -2562,6 +2575,10 @@ function SessionChatView({
   }, [kids.data?.sessions, agent.key, agent.deviceId, openSubCb, onSwitchToTerminal, onOpenFile, handleLinkPress, onRewindToMessage]);
 
   const events = useMemo(() => combineOlderAndLiveEvents(older, liveEvents), [older, liveEvents]);
+  useEffect(() => {
+    if (sub) return;
+    recordMobileSessionEvents(agent.key, events);
+  }, [agent.key, sub, events]);
 
   // Messages sent from this phone show at once and give way to the session's own copy (lib/outbox).
   const sendsAll = usePending((s) => (sub ? undefined : s.byAgent[agent.key]));
@@ -2598,6 +2615,13 @@ function SessionChatView({
               : undefined,
         label: r.type === "model_switch" ? r.label : undefined,
         notes: r.type === "tools" ? r.notes : undefined,
+        memberIds:
+          r.type === "tools"
+            ? [
+                ...r.items.map((t) => t.id),
+                ...(r.entries?.map((en) => (en.kind === "tool" ? en.item.id : en.id)) ?? []),
+              ]
+            : undefined,
       })),
     [folded],
   );
@@ -2719,6 +2743,25 @@ function SessionChatView({
    */
   const stick = useRef(true);
   const dragging = useRef(false);
+  const { keyboardOpen } = useKeyboardState();
+  const prevKbOpenRef = useRef(keyboardOpen);
+  useEffect(() => {
+    const opened = keyboardOpen && !prevKbOpenRef.current;
+    prevKbOpenRef.current = keyboardOpen;
+    if (!opened || !active) return;
+    if (!stick.current && view.current.y >= 120) return;
+    stick.current = true;
+    dragging.current = false;
+    toTopUntil.current = 0;
+    listRef.current?.scrollToOffset({ offset: 0, animated: false });
+    const raf = requestAnimationFrame(() => {
+      if (stick.current && !dragging.current) {
+        listRef.current?.scrollToOffset({ offset: 0, animated: false });
+      }
+    });
+    setEdges((e) => (e.bottom ? e : { ...e, bottom: true }));
+    return () => cancelAnimationFrame(raf);
+  }, [keyboardOpen, active]);
   const latestSend = sendsAll?.[sendsAll.length - 1]?.id;
   const seenSend = useRef(latestSend);
   useEffect(() => {
@@ -3011,7 +3054,8 @@ function SessionChatView({
               </View>
             ) : null
           }
-          keyboardDismissMode="interactive"
+          keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
+          keyboardShouldPersistTaps="handled"
         />
         {/* A new agent has no conversation until its first turn, or previous session exited/crashed. */}
         {!sub && !rows.length && !q.isLoading ? (

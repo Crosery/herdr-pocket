@@ -28,18 +28,27 @@ export interface KeyboardAvoidingCalcInput {
   keyboardVerticalOffset?: number;
   windowHeight: number;
   minRemainingHeight?: number;
+  /** Optional physical screen height (used on Android edge-to-edge / adjustResize when windowHeight differs from screenHeight). */
+  screenHeight?: number;
+  /** Optional Android bottom navigation/gesture bar inset subtracted by RN ReactRootView from `keyboard.height` under edge-to-edge. */
+  bottomInset?: number;
 }
 
 /**
  * Validates and clamps native keyboard coordinates against the current window bounds.
  * Filters out zero/top-origin transient rects (such as `RCTKeyWindow() == nil` -> `CGRectZero`
  * during iOS foreground transitions), floating iPad keyboards, and off-screen dismiss frames.
+ *
+ * When `screenHeight` is provided on Android, compares against `Math.max(windowHeight, screenHeight)`
+ * so Android <=14 `adjustResize` (where `screenY === windowHeight` after window shrink) still
+ * reports `kind: "shown"` instead of falsely returning `kind: "hidden"`.
  */
 export function sanitizeKeyboardCoordinates(
   coords: RawKeyboardCoordinates | null | undefined,
   windowWidth: number,
   windowHeight: number,
   platform: string,
+  screenHeight?: number,
 ): SanitizedKeyboardFrame {
   if (
     !coords ||
@@ -78,21 +87,25 @@ export function sanitizeKeyboardCoordinates(
   }
 
   // Non-iOS platforms (e.g. Android)
-  if (windowHeight > 0 && coords.screenY >= windowHeight - 2) {
+  const effectiveWindowHeight =
+    typeof screenHeight === "number" && Number.isFinite(screenHeight) && screenHeight > windowHeight
+      ? screenHeight
+      : windowHeight;
+  if (effectiveWindowHeight > 0 && coords.screenY >= effectiveWindowHeight - 2) {
     return { kind: "hidden" };
   }
-  if (windowHeight > 0 && coords.screenY > 0) {
-    const visibleHeight = Math.min(coords.height, Math.max(0, windowHeight - coords.screenY));
+  if (effectiveWindowHeight > 0 && coords.screenY > 0) {
+    const visibleHeight = Math.min(coords.height, Math.max(0, effectiveWindowHeight - coords.screenY));
     if (visibleHeight <= 2) {
       return { kind: "hidden" };
     }
-    if (visibleHeight > windowHeight * 0.82) {
+    if (visibleHeight > effectiveWindowHeight * 0.82) {
       return { kind: "invalid" };
     }
     return { kind: "shown", screenY: coords.screenY, height: visibleHeight };
   }
-  if (coords.screenY === 0 && windowHeight > coords.height && coords.height <= windowHeight * 0.82) {
-    return { kind: "shown", screenY: windowHeight - coords.height, height: coords.height };
+  if (coords.screenY === 0 && effectiveWindowHeight > coords.height && coords.height <= effectiveWindowHeight * 0.82) {
+    return { kind: "shown", screenY: effectiveWindowHeight - coords.height, height: coords.height };
   }
   return { kind: "invalid" };
 }
@@ -122,7 +135,25 @@ export function computeKeyboardAvoidingPadding(input: KeyboardAvoidingCalcInput)
       : 0;
   const keyboardY = keyboard.screenY - offset;
   const rawOverlap = frame.y + frame.height - keyboardY;
-  const clampedToKeyboard = Math.min(Math.max(0, rawOverlap), keyboard.height);
+
+  // Under Android 15/16 edge-to-edge, RN ReactRootView reports `keyboard.height = imeBottom - navBarBottom`
+  // while `keyboard.screenY = screenHeight - imeBottom`. When `bottomInset` or `screenHeight` is provided,
+  // allow lifting up to the true physical IME footprint so the bottom nav-bar height (24–48dp) is never clipped.
+  const bottomInset =
+    typeof input.bottomInset === "number" && Number.isFinite(input.bottomInset) && input.bottomInset > 0
+      ? input.bottomInset
+      : 0;
+  const screenH =
+    typeof input.screenHeight === "number" && Number.isFinite(input.screenHeight) && input.screenHeight > 0
+      ? input.screenHeight
+      : 0;
+  const screenSpan =
+    screenH > keyboard.screenY ? Math.min(screenH * 0.82, screenH - keyboard.screenY) : 0;
+  const maxKeyboardLift =
+    bottomInset > 0 || screenSpan > 0
+      ? Math.max(keyboard.height, keyboard.height + bottomInset, screenSpan)
+      : keyboard.height;
+  const clampedToKeyboard = Math.min(Math.max(0, rawOverlap), maxKeyboardLift);
 
   const configuredMinKeep =
     typeof input.minRemainingHeight === "number" && Number.isFinite(input.minRemainingHeight)
