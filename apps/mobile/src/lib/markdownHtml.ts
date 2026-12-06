@@ -8,7 +8,24 @@
  */
 
 const UNSAFE_SCHEME_RE = /^(?:javascript|vbscript|file\s*:?\s*javascript|data\s*:\s*text\/html):/i;
-const SAFE_IMG_DATA_RE = /^data:image\/(?:png|gif|jpe?g|webp|svg\+xml|bmp|avif);/i;
+const SAFE_IMG_DATA_RE = /^data:image\/(?:png|gif|jpe?g|webp|bmp|avif);/i;
+const DANGEROUS_BLOCK_TAG_RE =
+  /<(script|style|iframe|object|embed|applet|svg|math|form|textarea|select|button|noscript|template|noframes|xmp|base|meta|link|frame|frameset)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
+const DANGEROUS_SINGLE_TAG_RE =
+  /<\/?(?:script|style|iframe|object|embed|applet|svg|math|form|input|textarea|select|button|noscript|template|noframes|xmp|base|meta|link|frame|frameset)\b[^>]*\/?>/gi;
+const DANGEROUS_UNCLOSED_TAG_RE =
+  /<(?:script|style|iframe|object|embed|svg|math|form)\b[\s\S]*$/i;
+
+export interface NormalizeMarkdownHtmlOptions {
+  /** Selects `(prefers-color-scheme: dark)` vs `light` `<source>` inside `<picture>`. */
+  dark?: boolean;
+}
+
+export type MarkdownDetailsSegment =
+  | { kind: "markdown"; text: string }
+  | { kind: "details"; summary: string; body: string; defaultOpen: boolean };
+
+export type GitHubAlertKind = "note" | "tip" | "important" | "warning" | "caution";
 
 const NAMED_ENTITIES: Readonly<Record<string, string>> = {
   nbsp: " ",
@@ -611,6 +628,12 @@ function convertHtmlTable(inner: string, store: PlaceholderStore): string {
           // Convert `<br>` inside table cells to a clean space separator before inline conversion
           const cellPrepared = cellInner.replace(/<br\s*\/?>/gi, " ");
           cells.push(convertInlineForCell(cellPrepared, store));
+          const colspanRaw = Number.parseInt(readHtmlAttr(cellAttrs, "colspan") ?? "1", 10);
+          const colspan = Number.isFinite(colspanRaw) && colspanRaw > 1 ? Math.min(colspanRaw, 20) : 1;
+          for (let span = 1; span < colspan; span++) {
+            cells.push("");
+            aligns.push(alignRaw);
+          }
           return "";
         },
         2,
@@ -739,44 +762,203 @@ function convertInlineHtml(src: string, store: PlaceholderStore): string {
   return s;
 }
 
+function convertPictureBlock(inner: string, dark: boolean): string {
+  const targetScheme = dark ? "dark" : "light";
+  let preferredSrc: string | null = null;
+  let fallbackSrc: string | null = null;
+  let alt = "";
+
+  replaceSingleTags(inner, new Set(["source", "img"]), (tag) => {
+    if (tag.name === "source") {
+      const media = (readHtmlAttr(tag.attrs, "media") ?? "").toLowerCase();
+      const srcset = readHtmlAttr(tag.attrs, "srcset") ?? "";
+      const firstUrl = srcset.trim().split(",")[0]?.trim().split(/\s+/)[0] ?? "";
+      if (firstUrl && isSafeImgSrc(firstUrl)) {
+        if (media.includes(`prefers-color-scheme: ${targetScheme}`) || !media) {
+          if (!preferredSrc) preferredSrc = decodeHtmlEntities(firstUrl).trim();
+        }
+      }
+    } else if (tag.name === "img") {
+      const srcAttr = readHtmlAttr(tag.attrs, "src");
+      alt = decodeHtmlEntities(readHtmlAttr(tag.attrs, "alt") ?? "").replace(/[\r\n]+/g, " ").trim();
+      if (srcAttr && isSafeImgSrc(srcAttr)) {
+        fallbackSrc = decodeHtmlEntities(srcAttr).trim();
+      }
+    }
+    return "";
+  });
+
+  const chosen = preferredSrc ?? fallbackSrc;
+  if (!chosen) return alt;
+  return `\n\n![${alt}](${chosen})\n\n`;
+}
+
 /**
  * Strips stray / unmatched known HTML wrapper tags while preserving non-HTML angle
  * brackets (`Array<string>`, `Map<K, V>`, `Result<T, E>`, `a < b && c > d`).
  */
 export function stripStrayHtmlTags(input: string): string {
   if (!input || !input.includes("<")) return input;
+  let s = input;
+  if (/<(?:script|style|iframe|object|embed|applet|svg|math|form|input|textarea|select|button|noscript|template|noframes|xmp|base|meta|link|frame|frameset)\b/i.test(s)) {
+    s = s.replace(DANGEROUS_BLOCK_TAG_RE, "");
+    s = s.replace(DANGEROUS_SINGLE_TAG_RE, "");
+    s = s.replace(DANGEROUS_UNCLOSED_TAG_RE, "");
+  }
   let out = "";
   let cursor = 0;
   let scan = 0;
-  while (scan < input.length) {
-    const tag = findNextHtmlTag(input, scan, KNOWN_HTML_TAGS);
+  while (scan < s.length) {
+    const tag = findNextHtmlTag(s, scan, KNOWN_HTML_TAGS);
     if (!tag) break;
     scan = tag.end;
-    out += input.slice(cursor, tag.start);
+    out += s.slice(cursor, tag.start);
     if (tag.name === "br" && !tag.closing) out += "\n";
     else if (tag.name === "hr" && !tag.closing) out += "\n---\n";
     cursor = tag.end;
   }
-  return cursor === 0 ? input : out + input.slice(cursor);
+  return cursor === 0 ? s : out + s.slice(cursor);
+}
+
+/**
+ * Splits top-level `<details><summary>...</summary>...</details>` blocks outside fenced code
+ * so React Native can render interactive collapsible disclosure cards.
+ */
+export function splitMarkdownDetailsBlocks(src: string): MarkdownDetailsSegment[] {
+  if (!src || !/<details\b/i.test(src)) {
+    return [{ kind: "markdown", text: src }];
+  }
+  const store = createPlaceholderStore(src);
+  const protectedSrc = protectFencedCodeBlocks(src, store);
+  const segments: MarkdownDetailsSegment[] = [];
+  const detailsTagSet = new Set(["details"]);
+  let cursor = 0;
+  let scan = 0;
+
+  while (scan < protectedSrc.length) {
+    const open = findNextHtmlTag(protectedSrc, scan, detailsTagSet);
+    if (!open) break;
+    if (open.closing || open.selfClosing) {
+      scan = open.end;
+      continue;
+    }
+    // Find matching closing `</details>` respecting nested `<details>`
+    let depth = 1;
+    let search = open.end;
+    let closeTag: TagMatch | null = null;
+    while (search < protectedSrc.length) {
+      const next = findNextHtmlTag(protectedSrc, search, detailsTagSet);
+      if (!next) break;
+      search = next.end;
+      if (next.selfClosing) continue;
+      if (!next.closing) depth++;
+      else {
+        depth--;
+        if (depth === 0) {
+          closeTag = next;
+          break;
+        }
+      }
+    }
+    if (!closeTag) {
+      scan = open.end;
+      continue;
+    }
+    const before = store.restoreAll(protectedSrc.slice(cursor, open.start));
+    if (before.trim()) {
+      segments.push({ kind: "markdown", text: before });
+    }
+    const rawInner = protectedSrc.slice(open.end, closeTag.start);
+    let summary = "详情";
+    const bodyWithoutSummary = replacePairedTags(
+      rawInner,
+      new Set(["summary"]),
+      (_sn, _sa, sumInner) => {
+        const clean = decodeHtmlEntities(stripStrayHtmlTags(store.restoreAll(sumInner)))
+          .replace(/\s*\n+\s*/g, " ")
+          .replace(/^#{1,6}\s+/, "")
+          .trim();
+        if (clean) summary = clean;
+        return "";
+      },
+      2,
+    );
+    const defaultOpen = /(?:^|\s)open(?:\s|=|$)/i.test(open.attrs);
+    segments.push({
+      kind: "details",
+      summary,
+      body: store.restoreAll(bodyWithoutSummary).trim(),
+      defaultOpen,
+    });
+    cursor = closeTag.end;
+    scan = closeTag.end;
+  }
+
+  if (segments.length === 0) {
+    return [{ kind: "markdown", text: src }];
+  }
+  const tail = store.restoreAll(protectedSrc.slice(cursor));
+  if (tail.trim()) {
+    segments.push({ kind: "markdown", text: tail });
+  }
+  return segments;
+}
+
+/** Detects a GitHub Alert heading (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`). */
+export function parseGitHubAlertHeading(
+  rawText: string,
+): { kind: GitHubAlertKind; rest: string } | null {
+  const m = /^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]*\n|[ \t]+|$)([\s\S]*)$/i.exec(rawText);
+  if (!m) return null;
+  return {
+    kind: m[1]!.toLowerCase() as GitHubAlertKind,
+    rest: m[2] ?? "",
+  };
+}
+
+/** Detects a GFM task list marker (`[x] `, `[X] `, `[ ] `) at the beginning of a list item. */
+export function parseTaskListMarker(rawText: string): { checked: boolean; rest: string } | null {
+  const m = /^\[( |x|X)\]\s+([\s\S]*)$/.exec(rawText);
+  if (!m) return null;
+  return {
+    checked: m[1]!.toLowerCase() === "x",
+    rest: m[2] ?? "",
+  };
 }
 
 /**
  * Normalizes common HTML tags and entities in Markdown into clean Markdown syntax
  * while preserving fenced code blocks, inline code spans, and TypeScript/Rust generics.
  */
-export function normalizeMarkdownHtml(src: string): string {
+export function normalizeMarkdownHtml(src: string, options: NormalizeMarkdownHtmlOptions = {}): string {
   if (!src || (!src.includes("<") && !src.includes("&"))) return src;
 
   const store = createPlaceholderStore(src);
   let s = protectFencedCodeBlocks(src, store);
   s = protectInlineCodeSpans(s, store);
 
-  // 1. Strip HTML comments and non-content script/style blocks
+  // 1. Strip HTML comments and dangerous non-content / active HTML elements
   if (s.includes("<!--")) {
     s = s.replace(/<!--[\s\S]*?-->/g, "");
   }
-  if (/<(?:script|style)\b/i.test(s)) {
-    s = s.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
+  if (/<(?:script|style|iframe|object|embed|applet|svg|math|form|input|textarea|select|button|noscript|template|noframes|xmp|base|meta|link|frame|frameset)\b/i.test(s)) {
+    for (let pass = 0; pass < 3; pass++) {
+      const next = s.replace(DANGEROUS_BLOCK_TAG_RE, "");
+      if (next === s) break;
+      s = next;
+    }
+    s = s.replace(DANGEROUS_SINGLE_TAG_RE, "");
+    s = s.replace(DANGEROUS_UNCLOSED_TAG_RE, "");
+  }
+
+  // 1b. <picture><source media="(prefers-color-scheme: ...)" srcset="..."><img ...></picture>
+  if (/<picture\b/i.test(s)) {
+    s = replacePairedTags(
+      s,
+      new Set(["picture"]),
+      (_name, _attrs, inner) => convertPictureBlock(inner, Boolean(options.dark)),
+      4,
+    );
   }
 
   // 2. <pre><code>...</code></pre> and standalone <pre>...</pre> -> fenced code blocks
