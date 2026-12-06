@@ -35,6 +35,33 @@ export function scanBracketedPaste(chunk: string | Buffer, prev: boolean): boole
   return onIdx > offIdx;
 }
 
+/**
+ * Returns `true` when sending `text` to `omp` via bracketed paste (`\x1b[200~...\x1b[201~`)
+ * would trip `omp` (19.4.4+)'s high-entropy secret detector (`20 <= trimmed.length <= 512`,
+ * spaceless, >= 3 char classes — which normal spaceless CJK + ASCII/digit sentences exceed).
+ * Sending such single-line non-ASCII prompts unbracketed avoids popping the `Secret detected`
+ * modal (whose confirmation swallows the prompt into an unsubmitted `[LOCK]` token) while
+ * leaving pure-ASCII secrets, multi-line prompts, `@` mentions, command sigils, and other
+ * harnesses on standard bracketed paste.
+ */
+export function shouldAvoidOmpSecretPasteTrap(harness: string | undefined, text: string): boolean {
+  if (typeof harness !== "string" || harness.trim().toLowerCase() !== "omp") return false;
+  if (typeof text !== "string") return false;
+  const trimmed = text.trim();
+  if (trimmed.length < 20 || trimmed.length > 512) return false;
+  if (/\s/.test(trimmed)) return false;
+  if (!/[^\x00-\x7f]/.test(trimmed)) return false;
+  if (/(?:^|\s)@/.test(trimmed)) return false;
+  if (/^[\/!$:\\\->]/.test(trimmed)) return false;
+  return true;
+}
+
+export interface PasteOptions {
+  clearPrompt?: boolean;
+  bracketedPaste?: boolean;
+  harness?: string;
+}
+
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
 
 function clampInt(n: unknown, min: number, max: number, fallback: number): number {
@@ -961,7 +988,7 @@ export class HcScreens {
     cols?: number,
     rows?: number,
     enter = true,
-    opts?: { clearPrompt?: boolean },
+    opts?: PasteOptions,
   ): Promise<void> {
     let ch: number;
     let bracketedPaste = false;
@@ -1007,10 +1034,14 @@ export class HcScreens {
           throw new Error("terminal input channel closed");
         }
       }
-      const payload =
-        bracketedPaste && !isSingleLineSlashCmd
-          ? `\x1b[200~${clean.replace(/\r?\n/g, "\r")}\x1b[201~`
-          : clean.replace(/\r\n/g, "\n");
+      const useBracketedPaste =
+        bracketedPaste &&
+        opts?.bracketedPaste !== false &&
+        !isSingleLineSlashCmd &&
+        !shouldAvoidOmpSecretPasteTrap(opts?.harness, clean);
+      const payload = useBracketedPaste
+        ? `\x1b[200~${clean.replace(/\r?\n/g, "\r")}\x1b[201~`
+        : clean.replace(/\r\n/g, "\n");
       if (!this.send(ch, DATA, Buffer.from(payload, "utf8"))) {
         if (sharedEntry) this.closeInputEntry(terminal, sharedEntry, ch);
         throw new Error("terminal paste pipe is closed or not writable");

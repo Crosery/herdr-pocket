@@ -2343,7 +2343,7 @@ export class Host {
       }
       this.queueEvent(a.key, { queueId: item.id, status: "sending", position: 0 });
       try {
-        if (a.source === "hc") await this.hc.send(a.localId, item.text, item.enter);
+        if (a.source === "hc") await this.hc.send(a.localId, item.text, item.enter, { harness: a.harness });
         else await this.herdr.send(a.localId, item.text, item.enter);
         if (this.subscreenByAgent.delete(a.key)) this.publish();
         this.queueEvent(a.key, { queueId: item.id, status: "sent", position: 0 });
@@ -3502,7 +3502,7 @@ export class Host {
             return this.hc.terminals.get(r.terminal);
           },
           screen: async () => (await this.hc.read(r.terminal, 0)).text,
-          type: (text) => this.hc.send(r.terminal, text),
+          type: (text) => this.hc.send(r.terminal, text, true, { harness: launcher.id }),
           now: () => Date.now(),
           sleep: (ms) => new Promise((res) => setTimeout(res, ms)),
         },
