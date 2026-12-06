@@ -89,7 +89,7 @@ import {
   type SlashIconKind,
 } from "../lib/slashCommands";
 import { getMobilePluginSlashCommands, useExtensions } from "../lib/extensions";
-import { inferMobileFallbackContextLimit } from "../lib/chatFold";
+import { filterMobileTerminalQueuedItems, inferMobileFallbackContextLimit, type Row } from "../lib/chatFold";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 
 function mobileSlashGlyph(kind: SlashIconKind): keyof typeof MaterialCommunityIcons.glyphMap {
@@ -1324,12 +1324,14 @@ export function Composer({
   mode,
   onOpenTerminal,
   hasReasoningEvents,
+  rewindRequest,
 }: {
   agent: Agent;
   bottomInset: number;
   mode: "chat" | "terminal";
   onOpenTerminal?: () => void;
   hasReasoningEvents?: boolean;
+  rewindRequest?: { eventId: string; seq: number } | null;
 }) {
   const p = usePalette();
   const qc = useQueryClient();
@@ -1395,7 +1397,11 @@ export function Composer({
       .finally(() => setStopping(false));
   }, [agent.deviceId, agent.key, stopping]);
   /** This phone's messages that wait in the agent's input box: their bubbles say "排队中" already. */
-  const mineWaiting = usePending((s) => (s.byAgent[agent.key] ?? []).filter((x) => x.state === "queued" && x.waiting && !x.echo).length);
+  const pendingForAgent = usePending((s) => s.byAgent[agent.key]);
+  const mineWaiting = useMemo(
+    () => (pendingForAgent ?? []).filter((x) => x.state === "queued" && x.waiting && !x.echo).length,
+    [pendingForAgent],
+  );
   useEffect(() => {
     ensureMobileQueueWatcher();
   }, []);
@@ -1408,9 +1414,21 @@ export function Composer({
     : hostHeldCount > 0 && agent.queuedText
       ? [agent.queuedText]
       : [];
-  const terminalQueuedItems = rawTerminalQueued.filter(
-    (item) => item.trim() && !queued.some((q) => sameMessage(item, q.text)),
-  );
+  const terminalQueuedItems = useMemo(() => {
+    if (!rawTerminalQueued.length) return [];
+    const recentEvents = getMobileSessionEvents(agent.key) ?? [];
+    const recentUserRows: Row[] = recentEvents
+      .slice(-24)
+      .filter((e): e is Extract<ConvEvent, { kind: "user_message" }> => e.kind === "user_message" && !e.synthetic)
+      .map((e) => ({ type: "user", id: e.id, text: e.text, ts: e.ts }));
+    const activePending = (pendingForAgent ?? []).filter((x) => !x.echo);
+    return filterMobileTerminalQueuedItems(
+      rawTerminalQueued,
+      activePending,
+      queued.map((q) => q.text),
+      recentUserRows,
+    );
+  }, [agent.key, pendingForAgent, queued, rawTerminalQueued]);
   const totalQueued = queued.length + Math.max(hostHeldCount, terminalQueuedItems.length);
   const textScale = useSettings((x) => x.textScale);
   const [tuning, setTuning] = useState(false);
@@ -1429,6 +1447,15 @@ export function Composer({
   const [rewindQuery, setRewindQuery] = useState("");
   const [rewindIncludePrior, setRewindIncludePrior] = useState(false);
   const [rewindBusy, setRewindBusy] = useState(false);
+  const lastRewindReqSeqRef = useRef<number>(0);
+  useEffect(() => {
+    if (!rewindRequest || rewindRequest.seq === lastRewindReqSeqRef.current) return;
+    lastRewindReqSeqRef.current = rewindRequest.seq;
+    setRewindSelectedId(rewindRequest.eventId);
+    setRewindQuery("");
+    setRewindIncludePrior(false);
+    setRewindOpen(true);
+  }, [rewindRequest]);
   const [quotaTab, setQuotaTab] = useState<string>("");
   const [modelOpen, setModelOpen] = useState<false | "model" | "thinking">(false);
   const [modelLoading, setModelLoading] = useState(false);

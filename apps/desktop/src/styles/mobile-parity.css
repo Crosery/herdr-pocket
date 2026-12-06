@@ -679,6 +679,26 @@ html[data-kb-open="true"] .mp-shell.no-tabs .composer-card {
   gap: 10px;
 }
 
+/* Keep collapsed portal PiP dock in normal flex flow above chat messages so it never overlaps text on narrow H5 */
+.mp-shell .session-portal-pip.is-collapsed {
+  position: relative;
+  top: auto;
+  right: auto;
+  left: auto;
+  bottom: auto;
+  order: -1;
+  flex-shrink: 0;
+  align-self: stretch;
+  width: auto;
+  max-width: none;
+  margin: 6px 12px 2px;
+  z-index: 4;
+}
+
+.mp-shell .session-portal-pip.is-collapsed .session-portal-pip-card-shell {
+  width: 100%;
+}
+
 .mp-shell .bubble-row {
   max-width: 90%;
 }

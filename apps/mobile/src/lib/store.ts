@@ -241,6 +241,10 @@ export interface PendingSend {
   ts: number;
   /** Image URIs of the pictures sent with it, for thumbnails. */
   pictures?: string[];
+  /** Exact wire text submitted to the host terminal (including uploaded file paths). */
+  deliveredText?: string;
+  /** Remote file paths returned by `terminal.put` for attached pictures. */
+  uploadedPaths?: string[];
   state: SendState;
   /** The computer's send-queue id, matched against its `queue` stream events. */
   queueId?: string;

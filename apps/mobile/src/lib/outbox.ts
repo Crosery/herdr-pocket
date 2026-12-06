@@ -12,6 +12,7 @@ import {
   isPathLikeSlashToken,
   matchesOptimisticCommand,
   matchesOptimisticCommandInNotes,
+  textWithFiles,
   type Agent,
 } from "@herdr-pocket/protocol";
 import { sameMessage, SendCancelledError, sendWithPictures, type Attachment } from "./attach";
@@ -177,6 +178,18 @@ function attachmentsFromDataUris(id: string, uris?: string[]): Attachment[] {
 
 /** Shows the message at once, then sends it after any earlier ones to the same agent. */
 export function sendOut(agent: Agent, text: string, pictures: Attachment[] = [], delivery: "auto" | "steer" = "auto"): Promise<SendResult> {
+  // Store-level rapid double-submit guard (PC parity with Desktop `sendPromptNow`).
+  const now = Date.now();
+  const existing = usePending.getState().byAgent[agent.key] ?? [];
+  const dupRecent = existing.find(
+    (x) =>
+      x.state !== "failed" &&
+      !x.echo &&
+      now - x.ts < 800 &&
+      (x.pictures?.length ?? 0) === pictures.length &&
+      sameMessage(x.text, text, pictures.length > 0),
+  );
+  if (dupRecent) return Promise.resolve({ ok: true });
   const baselineIds = snapshotBaselineEventIds(agent.key);
   const id = usePending.getState().add(
     agent.key,
@@ -266,7 +279,7 @@ function deliver(agent: Agent, id: string, text: string, delivery: "auto" | "ste
           pictures = restored;
         }
       }
-      const { accepted } = await sendWithPictures(agent, text, pictures ?? [], delivery, {
+      const { accepted, sent, paths } = await sendWithPictures(agent, text, pictures ?? [], delivery, {
         isCancelled: isAborted,
       });
       if (isAborted()) {
@@ -275,6 +288,12 @@ function deliver(agent: Agent, id: string, text: string, delivery: "auto" | "ste
         return { ok: false, message: "已取消发送" };
       }
       if (!accepted.queueId) keep.delete(id);
+      if (sent || paths.length) {
+        patch(agent.key, id, {
+          ...(sent ? { deliveredText: sent } : {}),
+          ...(paths.length ? { uploadedPaths: paths } : {}),
+        });
+      }
 
       const effect = accepted.commandEffect;
       if (effect) {
@@ -414,9 +433,70 @@ function rowMatchesSlashCommand(sentText: string, row: ConvRow): boolean {
   return false;
 }
 
+function unescapeShellPath(s: string): string {
+  return s.replace(/\\([ ()[\]'"])/g, "$1");
+}
+
+function normalizeFuzzyText(s: string): string {
+  return s
+    .replace(/[\s\u200B-\u200D\uFEFF\u2060\u00AD]+/g, "")
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'");
+}
+
+function approxSameLongText(aRaw: string, bRaw: string): boolean {
+  const a = normalizeFuzzyText(aRaw);
+  const b = normalizeFuzzyText(bRaw);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const minLen = Math.min(a.length, b.length);
+  const maxLen = Math.max(a.length, b.length);
+  if (minLen < 24 || minLen / maxLen < 0.85) return false;
+  if (a.includes(b) || b.includes(a)) return true;
+  const head = Math.min(18, Math.floor(minLen * 0.35));
+  const tail = Math.min(18, Math.floor(minLen * 0.35));
+  return a.slice(0, head) === b.slice(0, head) && a.slice(-tail) === b.slice(-tail);
+}
+
+function hayContainsUploadedPath(said: string, uploadedPaths?: readonly string[]): boolean {
+  if (!uploadedPaths?.length) return false;
+  const hay = unescapeShellPath(said);
+  for (const p of uploadedPaths) {
+    const clean = p.trim();
+    if (!clean) continue;
+    if (hay.includes(clean)) return true;
+    const base = clean.split(/[\\/]/).pop();
+    if (base && base.length >= 8 && hay.includes(base) && /\.(?:png|jpe?g|webp|gif|pdf|txt|md|json|csv|mp4|mov)$/i.test(base)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** PC-parity user echo matcher supporting `deliveredText`, `uploadedPaths`, shell-escaped paths, and long-text PTY drift. */
+export function pendingMatchesUserText(said: string, x: Pick<PendingSend, "text" | "pictures" | "deliveredText" | "uploadedPaths">): boolean {
+  const hasPics = Boolean(x.pictures?.length || x.uploadedPaths?.length);
+  const unescapedSaid = unescapeShellPath(said);
+  if (sameMessage(said, x.text, hasPics) || sameMessage(unescapedSaid, x.text, hasPics)) return true;
+  if (x.deliveredText) {
+    if (sameMessage(said, x.deliveredText, hasPics) || sameMessage(unescapedSaid, x.deliveredText, hasPics)) return true;
+  }
+  if (x.uploadedPaths?.length) {
+    const composed = textWithFiles(x.text, x.uploadedPaths);
+    if (sameMessage(said, composed, true) || sameMessage(unescapedSaid, composed, true)) return true;
+    if (hayContainsUploadedPath(said, x.uploadedPaths)) {
+      if (!x.text.trim() || approxSameLongText(unescapedSaid, x.text) || x.uploadedPaths.some((p) => p.trim() && unescapedSaid.includes(p.trim()))) {
+        return true;
+      }
+    }
+  }
+  if (approxSameLongText(said, x.text)) return true;
+  return false;
+}
+
 function rowMatchesPendingEcho(x: PendingSend, row: ConvRow): boolean {
   if (row.type === "user") {
-    return sameMessage(row.text ?? "", x.text, !!x.pictures?.length);
+    return pendingMatchesUserText(row.text ?? "", x);
   }
   if (isSlashText(x.text)) {
     return rowMatchesSlashCommand(x.text, row);
@@ -506,9 +586,25 @@ export function followSends(
       ({ r, i }) =>
         !claimed.has(i) &&
         canMatchCandidateRow(x, rows, i, baselineSet) &&
-        sameMessage(r.text ?? "", x.text, !!x.pictures?.length),
+        pendingMatchesUserText(r.text ?? "", x),
     );
     let matchedRowIdx = hitIdx >= 0 ? users[hitIdx]!.i : -1;
+    if (matchedRowIdx < 0 && (x.state === "sent" || x.state === "queued")) {
+      // Reconcile duplicate optimistic copies targeting an already-claimed persisted turn within ±15s
+      // (PC parity with Desktop `reconcileOutgoingSends` `dupClaimed`, eliminating 3-minute ghost bubbles).
+      const dupClaimed = users.find(
+        ({ r, i }) =>
+          claimed.has(i) &&
+          !baselineSet?.has(r.id) &&
+          ((r.ts ?? 0) === 0 || Math.abs((r.ts ?? 0) - x.ts) <= 15_000) &&
+          pendingMatchesUserText(r.text ?? "", x),
+      );
+      if (dupClaimed) {
+        echoAt.set(x.id, dupClaimed.i);
+        patches.push({ id: x.id, patch: { echo: dupClaimed.r.id, state: "sent", error: undefined } });
+        continue;
+      }
+    }
     if (matchedRowIdx < 0 && isSlash) {
       matchedRowIdx = rows.findIndex(
         (r, i) =>

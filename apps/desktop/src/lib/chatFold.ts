@@ -1729,6 +1729,18 @@ function foldConvEventsInternal(
         }
         if (!answer.trim()) break;
         flushPending();
+        const prevAsst = rows[rows.length - 1];
+        if (
+          prevAsst?.kind === "assistant" &&
+          !e.partial &&
+          !prevAsst.partial &&
+          prevAsst.id !== e.id &&
+          Math.abs((e.ts || 0) - (prevAsst.ts || 0)) <= 15_000 &&
+          prevAsst.text.replace(/[\s\u200B-\u200D\uFEFF]+/g, "") === answer.replace(/[\s\u200B-\u200D\uFEFF]+/g, "")
+        ) {
+          if (e.model && !prevAsst.model) prevAsst.model = e.model;
+          break;
+        }
         rows.push({
           kind: "assistant",
           id: e.id,

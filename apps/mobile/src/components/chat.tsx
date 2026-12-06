@@ -3,13 +3,14 @@ import { AccessibilityInfo, Animated, AppState, Image, Linking, Pressable, Scrol
 import { FlashList, type FlashListRef, type ListRenderItem } from "@shopify/flash-list";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
+import * as Clipboard from "expo-clipboard";
+import * as Haptics from "expo-haptics";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   extractAskQuestionAnswers,
   isAskQuestionResultOutput,
   isQuestionToolName,
   parseAskQuestionInput,
-  sameMessage,
   summarizeAskQuestionAnswer,
   unwrapPastedContent,
   agentProgram,
@@ -22,7 +23,7 @@ import { planStreamRetry } from "../lib/streamRetry";
 import { splitPictures } from "../lib/attach";
 import { classifyMobileAttachmentLines } from "../lib/videoAttachments";
 import { followSends, forget, forgetAllForAgent, useCapturedCommands } from "../lib/outbox";
-import { clearMobileQueueForAgent, recordMobileSessionEvents } from "../lib/chatQueue";
+import { clearMobileQueueForAgent, recordMobileSessionEvents, useMobileQueue, type MobileQueuedPrompt } from "../lib/chatQueue";
 import {
   getMobileSessionReset,
   subscribeMobileSessionReset,
@@ -32,6 +33,9 @@ import {
 import {
   MOBILE_PARTIAL_JSON_KEY_RE,
   combineOlderAndLiveEvents,
+  extractMobileInlineEditDiff,
+  extractMobileTodoEntries,
+  filterMobileTerminalQueuedItems,
   foldEvents,
   interleaveMobileRows,
   applyMobileSingleTailFreshLive,
@@ -40,9 +44,13 @@ import {
   prependOlderEvents,
   prettyMaybeJson,
   pushModelSwitch,
+  reconcileMobileSessionPage,
   reconcileShellPendingSends,
   resolveUnreadAnchor,
+  toolCategory,
+  toolInputFilePath,
   toolSummary,
+  type MobileParsedTodoEntry,
   type MobileTurnEntry,
   type Row,
   type ToolCall,
@@ -278,22 +286,304 @@ const FoldChip = memo(function FoldChip({ label, icon, body, align = "center", a
   );
 });
 
+const IO_PREVIEW_LIMIT = 4000;
+const STEP_WINDOW = 50;
+const USER_LONG_CHARS = 700;
+const USER_LONG_LINES = 10;
+const EMPTY_MOBILE_QUEUE: MobileQueuedPrompt[] = [];
+
+const MOBILE_IMG_CACHE = new Map<string, string>();
+const MOBILE_IMG_MISSING = new Set<string>();
+const MAX_MOBILE_IMG_CACHE = 48;
+
+function cacheMobileImg(key: string, uri: string): void {
+  if (MOBILE_IMG_CACHE.has(key)) MOBILE_IMG_CACHE.delete(key);
+  else if (MOBILE_IMG_CACHE.size >= MAX_MOBILE_IMG_CACHE) {
+    const oldest = MOBILE_IMG_CACHE.keys().next().value;
+    if (oldest !== undefined) MOBILE_IMG_CACHE.delete(oldest);
+  }
+  MOBILE_IMG_CACHE.set(key, uri);
+}
+
+function shortModelLabel(model?: string): string {
+  const raw = (model ?? "").trim();
+  if (!raw) return "";
+  const base = raw.includes("/") ? raw.slice(raw.lastIndexOf("/") + 1) : raw;
+  return base.replace(/-\d{8}$/, "");
+}
+
+function toParsedFileTarget(rawPath: string): ParsedFileTarget {
+  const clean = rawPath.trim().replace(/^["'`<]+|["'`>]+$/g, "");
+  const parsed = parseClickableFileTarget(clean);
+  if (parsed) return parsed;
+  const cut = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
+  return {
+    path: clean,
+    displayName: cut >= 0 ? clean.slice(cut + 1) || clean : clean,
+    dirPath: cut > 0 ? clean.slice(0, cut) : cut === 0 ? "/" : "",
+    isAbsolute: clean.startsWith("/") || clean.startsWith("~/") || /^[A-Za-z]:[\\/]/.test(clean),
+  };
+}
+
+const IMAGE_PATH_IN_TEXT_RE =
+  /(?:^|[\s(`"'<])((?:\/|~\/|[A-Za-z]:[\\/])[^\s`"'<>()[\]]+\.(?:png|jpe?g|webp|gif|bmp|avif))(?=$|[\s)`"',.;:!?])/gi;
+
+function extractImagePathsFromText(text: string): string[] {
+  if (!text || text.length < 6) return [];
+  if (!/\.(?:png|jpe?g|webp|gif|bmp|avif)/i.test(text)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  IMAGE_PATH_IN_TEXT_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = IMAGE_PATH_IN_TEXT_RE.exec(text)) !== null) {
+    const p = m[1]?.trim();
+    if (!p || /^https?:/i.test(p) || seen.has(p)) continue;
+    seen.add(p);
+    out.push(p);
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
+/** Lazy inline remote image thumbnail loaded over `files.read` RPC with bounded cache (PC ChatInlineImageThumb parity). */
+const MobileInlineImageThumb = memo(function MobileInlineImageThumb({
+  path,
+  size = 76,
+}: {
+  path: string;
+  size?: number;
+}) {
+  const p = usePalette();
+  const subs = useContext(SubCtx);
+  const deviceId = subs?.deviceId;
+  const agentKey = subs?.agentKey;
+  const cacheKey = `${deviceId ?? ""}\u0000${path}`;
+  const [uri, setUri] = useState<string | null>(() => MOBILE_IMG_CACHE.get(cacheKey) ?? null);
+  const [gone, setGone] = useState<boolean>(() => MOBILE_IMG_MISSING.has(cacheKey));
+
+  useEffect(() => {
+    const cached = MOBILE_IMG_CACHE.get(cacheKey);
+    if (cached) {
+      setUri(cached);
+      setGone(false);
+      return;
+    }
+    if (MOBILE_IMG_MISSING.has(cacheKey)) {
+      setGone(true);
+      return;
+    }
+    if (!deviceId || !agentKey) return;
+    let cancelled = false;
+    void call(deviceId, "files.read", { agent: agentKey, path }, 18_000)
+      .then((res) => {
+        if (cancelled) return;
+        if (res.base64 && res.mime) {
+          const dataUri = `data:${res.mime};base64,${res.base64}`;
+          cacheMobileImg(cacheKey, dataUri);
+          setUri(dataUri);
+          return;
+        }
+        MOBILE_IMG_MISSING.add(cacheKey);
+        setGone(true);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          MOBILE_IMG_MISSING.add(cacheKey);
+          setGone(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [agentKey, cacheKey, deviceId, path]);
+
+  if (gone) return null;
+  const name = path.split(/[\\/]/).filter(Boolean).pop() || path;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`查看图片 ${name}`}
+      onPress={() => subs?.onOpenFile?.(toParsedFileTarget(path))}
+      style={({ pressed }) => ({
+        width: size,
+        height: size,
+        borderRadius: radius.sm,
+        overflow: "hidden",
+        borderWidth: 1,
+        borderColor: p.divider,
+        backgroundColor: p.surface2,
+        opacity: pressed ? 0.8 : 1,
+        alignItems: "center",
+        justifyContent: "center",
+      })}
+    >
+      {uri ? (
+        <Image source={{ uri }} style={{ width: size, height: size }} resizeMode="cover" />
+      ) : (
+        <MaterialCommunityIcons name="image-outline" size={20} color={p.faint} />
+      )}
+    </Pressable>
+  );
+});
+
+/** PC-aligned TodoWrite progress checklist card. */
+const MobileTodoChecklistCard = memo(function MobileTodoChecklistCard({ items }: { items: MobileParsedTodoEntry[] }) {
+  const p = usePalette();
+  if (!items.length) return null;
+  const doneCount = items.filter((i) => i.done).length;
+  return (
+    <View
+      style={{
+        marginLeft: 26,
+        marginTop: 4,
+        marginBottom: 4,
+        borderRadius: radius.md,
+        borderWidth: 1,
+        borderColor: p.divider,
+        backgroundColor: p.surface2,
+        paddingHorizontal: space.md,
+        paddingVertical: space.sm,
+        gap: 6,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <MaterialCommunityIcons name="format-list-checks" size={14} color={p.accentText} />
+        <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.ink }}>任务清单</Text>
+        <View
+          style={{
+            marginLeft: "auto",
+            paddingHorizontal: 7,
+            paddingVertical: 1,
+            borderRadius: radius.pill,
+            backgroundColor: p.accentContainer,
+          }}
+        >
+          <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: p.accentText }}>
+            {doneCount}/{items.length}
+          </Text>
+        </View>
+      </View>
+      <View style={{ gap: 4 }}>
+        {items.slice(0, 12).map((item, idx) => (
+          <View key={`${idx}-${item.text.slice(0, 20)}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
+            <MaterialCommunityIcons
+              name={item.done ? "check-circle" : item.active ? "progress-clock" : "circle-outline"}
+              size={14}
+              color={item.done ? statusColors("working", p).fg : item.active ? p.accentText : p.faint}
+              style={{ marginTop: 2 }}
+            />
+            <Text
+              style={{
+                flex: 1,
+                fontSize: 12.5,
+                lineHeight: 18,
+                color: item.done ? p.faint : p.ink,
+                textDecorationLine: item.done ? "line-through" : "none",
+                fontFamily: item.active ? fonts.bodySemi : fonts.body,
+              }}
+            >
+              {item.text}
+            </Text>
+          </View>
+        ))}
+      </View>
+    </View>
+  );
+});
+
+/** Isolated 1s elapsed timer for live streaming thinking rows (0 parent re-renders). */
+const StreamingElapsed = memo(function StreamingElapsed({ active }: { active: boolean }) {
+  const p = usePalette();
+  const startedAtRef = useRef<number>(Date.now());
+  const [sec, setSec] = useState(0);
+  useEffect(() => {
+    if (!active) return;
+    startedAtRef.current = Date.now();
+    setSec(0);
+    const id = setInterval(() => {
+      setSec(Math.max(1, Math.floor((Date.now() - startedAtRef.current) / 1000)));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [active]);
+  if (!active || sec < 1) return null;
+  const label = sec >= 60 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${sec}s`;
+  return <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.faint }}>{label}</Text>;
+});
+
 /** `send`: sent from this phone and not in the conversation yet; its state shows under the bubble. */
-const UserBubble = memo(function UserBubble({ text, injected, ts, send, agentKey, pictures, badge }: { text: string; injected?: string; ts?: number; send?: PendingSend; agentKey?: string; pictures?: string[]; badge?: string }) {
+const UserBubble = memo(function UserBubble({
+  rowId,
+  text,
+  injected,
+  ts,
+  send,
+  agentKey,
+  pictures,
+  badge,
+}: {
+  rowId?: string;
+  text: string;
+  injected?: string;
+  ts?: number;
+  send?: PendingSend;
+  agentKey?: string;
+  pictures?: string[];
+  badge?: string;
+}) {
   const p = usePalette();
   const scale = useSettings((s) => s.textScale);
   const subs = useContext(SubCtx);
+  const [expanded, setExpanded] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   // Picture/video paths sent with a message (and Claude Code's [Image #n] marks) fold cleanly.
   const shown = useMemo(() => splitPictures(text), [text]);
   const classified = useMemo(() => classifyMobileAttachmentLines(shown.lines), [shown.lines]);
   const nonVideoLines = useMemo(() => [...classified.images, ...classified.others], [classified.images, classified.others]);
+  const textLines = useMemo(() => (shown.text ? shown.text.split("\n") : []), [shown.text]);
+  const isLong = shown.text.length > USER_LONG_CHARS || textLines.length > USER_LONG_LINES;
+  const displayText = useMemo(() => {
+    if (!isLong || expanded) return shown.text;
+    const clippedByLines = textLines.length > USER_LONG_LINES ? textLines.slice(0, USER_LONG_LINES).join("\n") : shown.text;
+    return clippedByLines.length > USER_LONG_CHARS ? `${clippedByLines.slice(0, USER_LONG_CHARS)}…` : `${clippedByLines}…`;
+  }, [expanded, isLong, shown.text, textLines]);
+
+  const handleCopy = useCallback(() => {
+    const payload = shown.text || text;
+    if (!payload) return;
+    void Clipboard.setStringAsync(payload);
+    Haptics.selectionAsync().catch(() => {});
+    setCopied(true);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
+  }, [shown.text, text]);
+
+  const remoteImagePaths = useMemo(() => {
+    if (pictures?.length || !classified.images.length) return [];
+    return classified.images.filter((l) => /^(?:\/|~\/|[A-Za-z]:[\\/])/.test(l.trim())).slice(0, 6);
+  }, [classified.images, pictures?.length]);
+
   return (
     <View style={{ alignItems: "flex-end", paddingLeft: 48, gap: space.xs }}>
       {shown.text ? (
-        <View style={{ backgroundColor: p.bubble, borderRadius: radius.card, borderBottomRightRadius: radius.xs, paddingHorizontal: space.lg, paddingVertical: space.md }}>
+        <View style={{ backgroundColor: p.bubble, borderRadius: radius.card, borderBottomRightRadius: radius.xs, paddingHorizontal: space.lg, paddingVertical: space.md, gap: isLong ? 6 : 0 }}>
           <Text selectable style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 15.5 * scale * 1.5 }}>
-            {shown.text}
+            {displayText}
           </Text>
+          {isLong ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setExpanded((v) => !v)}
+              hitSlop={6}
+              style={{ alignSelf: "flex-end", flexDirection: "row", alignItems: "center", gap: 3 }}
+            >
+              <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12 }}>
+                {expanded ? "收起" : `展开全部（${shown.text.length} 字）`}
+              </Text>
+              <MaterialCommunityIcons name={expanded ? "chevron-up" : "chevron-down"} size={14} color={p.accentText} />
+            </Pressable>
+          ) : null}
         </View>
       ) : null}
       {classified.videos.length > 0 ? (
@@ -303,17 +593,7 @@ const UserBubble = memo(function UserBubble({ text, injected, ts, send, agentKey
               key={v.path}
               accessibilityRole="button"
               accessibilityLabel={`预览视频 ${v.name}`}
-              onPress={() => {
-                const cut = Math.max(v.path.lastIndexOf("/"), v.path.lastIndexOf("\\"));
-                const parsed = parseClickableFileTarget(v.path) ?? {
-                  raw: v.raw,
-                  path: v.path,
-                  displayName: v.name,
-                  dirPath: cut > 0 ? v.path.slice(0, cut) : cut === 0 ? "/" : "",
-                  isAbsolute: v.path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(v.path),
-                };
-                subs?.onOpenFile?.(parsed);
-              }}
+              onPress={() => subs?.onOpenFile?.(toParsedFileTarget(v.path))}
               style={({ pressed }) => ({
                 flexDirection: "row",
                 alignItems: "center",
@@ -358,23 +638,47 @@ const UserBubble = memo(function UserBubble({ text, injected, ts, send, agentKey
       {pictures?.length ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: space.xs }}>
           {pictures.map((uri, i) => (
-            <Image key={i} source={{ uri }} accessibilityLabel={`发送的第 ${i + 1} 张图片`} style={{ width: 64, height: 64, borderRadius: radius.sm, backgroundColor: p.surface2 }} />
+            <Image key={i} source={{ uri }} accessibilityLabel={`发送的第 ${i + 1} 张图片`} style={{ width: 68, height: 68, borderRadius: radius.sm, backgroundColor: p.surface2 }} />
           ))}
         </View>
-      ) : nonVideoLines.length > 0 ? (() => {
-        const allImg = classified.images.length > 0 && classified.others.length === 0;
-        const singleName = nonVideoLines.length === 1 ? (nonVideoLines[0]!.split(/[\\/]/).filter(Boolean).pop() || "") : "";
-        const label = allImg ? `图片 ×${nonVideoLines.length}` : nonVideoLines.length === 1 && singleName ? singleName : `附件 ×${nonVideoLines.length}`;
-        return (
-          <FoldChip
-            label={label}
-            icon={allImg ? "image-outline" : "paperclip"}
-            body={nonVideoLines.join("\n")}
-            align="flex-end"
-            a11y={allImg ? `这条消息带了 ${nonVideoLines.length} 张图片` : `这条消息带了 ${nonVideoLines.length} 个附件`}
-          />
-        );
-      })() : shown.count > 0 && classified.videos.length === 0 ? (
+      ) : remoteImagePaths.length > 0 && subs?.deviceId && subs?.agentKey ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: space.xs }}>
+          {remoteImagePaths.map((imgPath) => (
+            <MobileInlineImageThumb key={imgPath} path={imgPath} size={68} />
+          ))}
+        </View>
+      ) : nonVideoLines.length > 0 ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 6, maxWidth: "100%" }}>
+          {nonVideoLines.slice(0, 6).map((line, idx) => {
+            const name = line.split(/[\\/]/).filter(Boolean).pop() || line;
+            const clickable = Boolean(subs?.onOpenFile && /^(?:\/|~\/|[A-Za-z]:[\\/])/.test(line.trim()));
+            return (
+              <Pressable
+                key={`${idx}-${line.slice(0, 24)}`}
+                disabled={!clickable}
+                onPress={() => clickable && subs?.onOpenFile?.(toParsedFileTarget(line))}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  maxWidth: "100%",
+                  paddingHorizontal: 9,
+                  paddingVertical: 4,
+                  borderRadius: radius.pill,
+                  backgroundColor: pressed ? p.surface3 : p.surface2,
+                  borderWidth: 1,
+                  borderColor: p.divider,
+                })}
+              >
+                <MaterialCommunityIcons name="paperclip" size={12} color={p.accentText} />
+                <Text numberOfLines={1} style={{ flexShrink: 1, color: p.muted, fontSize: 11.5, fontFamily: fonts.bodySemi }}>
+                  {name}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      ) : shown.count > 0 && classified.videos.length === 0 ? (
         <FoldChip
           label={`附件 ×${shown.count}`}
           icon="paperclip"
@@ -389,7 +693,34 @@ const UserBubble = memo(function UserBubble({ text, injected, ts, send, agentKey
       ) : badge ? (
         <Text style={{ color: p.accentText, fontSize: 11 }}>{badge}</Text>
       ) : ts ? (
-        <Text style={{ color: p.faint, fontSize: 11 }}>{clock(ts)}</Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+          {rowId && subs?.onRewindToMessage ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="回退到此消息"
+              hitSlop={6}
+              onPress={() => {
+                Haptics.selectionAsync().catch(() => {});
+                subs.onRewindToMessage?.(rowId);
+              }}
+              style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 3, opacity: pressed ? 0.55 : 0.85 })}
+            >
+              <MaterialCommunityIcons name="history" size={12} color={p.faint} />
+              <Text style={{ color: p.faint, fontSize: 11 }}>回退</Text>
+            </Pressable>
+          ) : null}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="复制消息"
+            hitSlop={6}
+            onPress={handleCopy}
+            style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 3, opacity: pressed ? 0.55 : 0.85 })}
+          >
+            <MaterialCommunityIcons name={copied ? "check" : "content-copy"} size={11.5} color={copied ? p.accentText : p.faint} />
+            <Text style={{ color: copied ? p.accentText : p.faint, fontSize: 11 }}>{copied ? "已复制" : "复制"}</Text>
+          </Pressable>
+          <Text style={{ color: p.faint, fontSize: 11, fontFamily: fonts.mono }}>{clock(ts)}</Text>
+        </View>
       ) : null}
     </View>
   );
@@ -404,6 +735,7 @@ const SubCtx = createContext<{
   onSwitchToTerminal?: () => void;
   onOpenFile?: (target: ParsedFileTarget) => void;
   onLinkPress?: (url: string) => boolean;
+  onRewindToMessage?: (eventId: string) => void;
 } | null>(null);
 
 /** Subtle native-driven neutral indicator for live streaming thinking headers. */
@@ -541,10 +873,11 @@ const StreamingMobileAssistantBody = memo(function StreamingMobileAssistantBody(
   );
 });
 
-/** The agent's reply, always in full on the canvas surface matching t3code prose rhythm. */
+/** The agent's reply, always in full on the canvas surface matching t3code prose rhythm + PC footer/copy/model/image previews. */
 const AssistantBlock = memo(function AssistantBlock({
   text,
   ts,
+  model,
   streaming,
   liveTail,
   freshLive,
@@ -552,6 +885,7 @@ const AssistantBlock = memo(function AssistantBlock({
 }: {
   text: string;
   ts?: number;
+  model?: string;
   streaming?: boolean;
   liveTail?: boolean;
   freshLive?: boolean;
@@ -561,12 +895,28 @@ const AssistantBlock = memo(function AssistantBlock({
   const scale = useSettings((s) => s.textScale);
   const styles = mdStyles(p, scale);
   const subs = useContext(SubCtx);
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const explicitPartial = Boolean(streaming);
   const activeStreaming = explicitPartial || Boolean(liveTail);
   const useLiveStream = Boolean(freshLive) || activeStreaming;
   const md = useMemo(() => (useLiveStream ? "" : fixCjkEmphasis(text)), [text, useLiveStream]);
+  const modelShort = useMemo(() => shortModelLabel(model), [model]);
+  const inlineImages = useMemo(
+    () => (!activeStreaming && subs?.deviceId && subs?.agentKey ? extractImagePathsFromText(text) : []),
+    [activeStreaming, subs?.agentKey, subs?.deviceId, text],
+  );
+  const handleCopy = useCallback(() => {
+    if (!text) return;
+    void Clipboard.setStringAsync(text);
+    Haptics.selectionAsync().catch(() => {});
+    setCopied(true);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
+  }, [text]);
+
   return (
-    <View style={{ alignItems: "flex-start", gap: 4 }}>
+    <View style={{ alignItems: "flex-start", gap: 5 }}>
       {useLiveStream ? (
         <StreamingMobileAssistantBody
           text={text}
@@ -588,7 +938,48 @@ const AssistantBlock = memo(function AssistantBlock({
           <Md style={styles} onLinkPress={subs?.onLinkPress}>{md}</Md>
         </View>
       )}
-      {ts ? <Text style={{ color: p.faint, fontSize: 11, paddingLeft: 2 }}>{clock(ts)}</Text> : null}
+      {inlineImages.length > 0 ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs, paddingLeft: 2 }}>
+          {inlineImages.map((imgPath) => (
+            <MobileInlineImageThumb key={imgPath} path={imgPath} size={84} />
+          ))}
+        </View>
+      ) : null}
+      {!activeStreaming && (ts || modelShort || text.trim().length > 0) ? (
+        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 10, paddingLeft: 2, paddingTop: 1 }}>
+          {ts ? <Text style={{ color: p.faint, fontSize: 11, fontFamily: fonts.mono }}>{clock(ts)}</Text> : null}
+          {modelShort ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                paddingHorizontal: 7,
+                paddingVertical: 1.5,
+                borderRadius: radius.pill,
+                backgroundColor: p.surface2,
+                borderWidth: 1,
+                borderColor: p.divider,
+              }}
+            >
+              <ModelBrandIcon model={model} size={11} color={p.faint} />
+              <Text numberOfLines={1} style={{ color: p.muted, fontSize: 10.5, fontFamily: fonts.mono, maxWidth: 150 }}>
+                {modelShort}
+              </Text>
+            </View>
+          ) : null}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="复制回复内容"
+            hitSlop={6}
+            onPress={handleCopy}
+            style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 3, opacity: pressed ? 0.55 : 0.85 })}
+          >
+            <MaterialCommunityIcons name={copied ? "check" : "content-copy"} size={11.5} color={copied ? p.accentText : p.faint} />
+            <Text style={{ color: copied ? p.accentText : p.faint, fontSize: 11 }}>{copied ? "已复制" : "复制"}</Text>
+          </Pressable>
+        </View>
+      ) : null}
     </View>
   );
 });
@@ -744,6 +1135,7 @@ const ThinkingPill = memo(function ThinkingPill({
           {isStreaming ? "思考中…" : "思考过程"}
         </Text>
         {isStreaming ? <StreamingPulseDot /> : null}
+        {isStreaming ? <StreamingElapsed active={isStreaming} /> : null}
         {!open && preview ? (
           <Text numberOfLines={1} style={{ flex: 1, fontSize: 12, color: isStreaming ? p.muted : p.faint }}>
             {preview}
@@ -767,14 +1159,28 @@ const ThinkingPill = memo(function ThinkingPill({
 
 function ToolSection({ title, body, error }: { title: string; body: string; error?: boolean }) {
   const p = usePalette();
+  const [full, setFull] = useState(false);
+  const clipped = !full && body.length > IO_PREVIEW_LIMIT;
+  const shown = clipped
+    ? `${body.slice(0, IO_PREVIEW_LIMIT)}\n…（已截断，共 ${body.length.toLocaleString()} 字符）`
+    : body;
   return (
     <View style={{ gap: 4 }}>
-      <Text style={{ color: p.faint, fontSize: 11.5, fontFamily: fonts.bodyBold }}>{title}</Text>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <Text style={{ color: error ? p.error : p.faint, fontSize: 11.5, fontFamily: fonts.bodyBold }}>{title}</Text>
+        {clipped || full ? (
+          <Pressable hitSlop={6} onPress={() => setFull((v) => !v)}>
+            <Text style={{ color: p.accentText, fontSize: 11, fontFamily: fonts.bodyBold }}>
+              {full ? "收起长输出" : "显示完整输出"}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
       <View style={{ backgroundColor: error ? "transparent" : p.surface2, borderRadius: radius.sm, maxHeight: 320, overflow: "hidden" }}>
         <ScrollView nestedScrollEnabled contentContainerStyle={{ padding: space.sm }}>
           <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator={false}>
             <Text selectable style={{ fontFamily: fonts.mono, fontSize: 11.5, lineHeight: 17, color: error ? p.error : p.muted }}>
-              {body}
+              {shown}
             </Text>
           </ScrollView>
         </ScrollView>
@@ -786,9 +1192,11 @@ function ToolSection({ title, body, error }: { title: string; body: string; erro
 const ToolCard = memo(function ToolCard({ call: c, result, orphaned, bare }: { call: ToolCall; result?: ToolResult; orphaned?: boolean; bare?: boolean }) {
   const p = usePalette();
   const [open, setOpen] = useState(false);
+  const [showOtherOptions, setShowOtherOptions] = useState(false);
   const failed = result?.is_error;
   const pending = !result && !orphaned;
   const meta = friendlyToolMeta(c.name, p);
+  const category = toolCategory(c.name);
   const questionItems = useMemo(
     () => (isQuestionToolName(c.name) ? parseAskQuestionInput(c.input).questions : []),
     [c.input, c.name],
@@ -801,11 +1209,20 @@ const ToolCard = memo(function ToolCard({ call: c, result, orphaned, bare }: { c
     () => (questionItems.length > 0 && result ? summarizeAskQuestionAnswer(result.output, questionItems, 64) : ""),
     [questionItems, result],
   );
+  const diffLines = useMemo(() => extractMobileInlineEditDiff(c), [c]);
+  const todoItems = useMemo(
+    () => (!bare && /^todo_?write$/i.test(c.name.trim()) ? extractMobileTodoEntries(c.input) : []),
+    [bare, c.input, c.name],
+  );
   const summary = questionAnswerSummary ? `已选：${questionAnswerSummary}` : toolSummary(c.input);
   const input = useMemo(() => (open ? prettyMaybeJson(c.input) : ""), [open, c.input]);
   const output = useMemo(() => (open ? prettyMaybeJson(result?.output ?? "") : ""), [open, result?.output]);
   const state = failed ? "失败" : pending ? "进行中" : orphaned ? "已结束" : "完成";
   const subs = useContext(SubCtx);
+  const fileTarget = useMemo(() => {
+    if (!subs?.onOpenFile || (category !== "read" && category !== "edit")) return null;
+    return toolInputFilePath(c.input);
+  }, [c.input, category, subs?.onOpenFile]);
   const child = subs?.byCall.get(c.call_id);
   const guideColor = p.divider;
   return (
@@ -817,93 +1234,208 @@ const ToolCard = memo(function ToolCard({ call: c, result, orphaned, bare }: { c
         borderRadius: 9,
       }}
     >
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ expanded: open }}
-        accessibilityLabel={`工具 ${meta.label}，${state}，${open ? "点按收起" : "点按查看输入和输出"}`}
-        onPress={() => setOpen((v) => !v)}
-        style={({ pressed }) => ({
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 7,
-          paddingHorizontal: 4,
-          paddingVertical: 3,
-          minHeight: 30,
-          borderRadius: 9,
-          backgroundColor: pressed ? p.surface2 : "transparent",
-        })}
-      >
-        <View
-          style={{
-            width: 22,
-            height: 22,
-            borderRadius: 7,
-            backgroundColor: failed ? p.errorContainer : meta.bg,
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded: open }}
+          accessibilityLabel={`工具 ${meta.label}，${state}，${open ? "点按收起" : "点按查看输入和输出"}`}
+          onPress={() => setOpen((v) => !v)}
+          style={({ pressed }) => ({
+            flex: 1,
+            minWidth: 0,
+            flexDirection: "row",
             alignItems: "center",
-            justifyContent: "center",
-            flexShrink: 0,
-          }}
+            gap: 7,
+            paddingHorizontal: 4,
+            paddingVertical: 3,
+            minHeight: 30,
+            borderRadius: 9,
+            backgroundColor: pressed ? p.surface2 : "transparent",
+          })}
         >
-          <MaterialCommunityIcons name={meta.icon} size={13} color={failed ? p.error : meta.fg} />
-        </View>
-        <Text style={{ fontFamily: fonts.bodySemi, color: failed ? p.error : p.ink, fontSize: 12.5, flexShrink: 0 }}>
-          {meta.label}
-        </Text>
-        <Text numberOfLines={1} style={{ flex: 1, fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>
-          {summary}
-        </Text>
-        {pending ? (
-          <PocketSpinner size={12} />
-        ) : failed ? (
-          <MaterialCommunityIcons name="alert-circle" size={14} color={p.error} />
-        ) : orphaned ? (
-          <MaterialCommunityIcons name="minus-circle-outline" size={14} color={p.faint} />
-        ) : (
-          <CuteIcon
-            name="done"
-            size={13}
-            color={statusColors("working", p).fg}
-            fill={p.dark ? "transparent" : statusColors("working", p).bg}
-            strokeWidth={2.4}
-          />
-        )}
-        <MaterialCommunityIcons name={open ? "chevron-down" : "chevron-right"} size={14} color={p.faint} />
-      </Pressable>
+          <View
+            style={{
+              width: 22,
+              height: 22,
+              borderRadius: 7,
+              backgroundColor: failed ? p.errorContainer : meta.bg,
+              alignItems: "center",
+              justifyContent: "center",
+              flexShrink: 0,
+            }}
+          >
+            <MaterialCommunityIcons name={meta.icon} size={13} color={failed ? p.error : meta.fg} />
+          </View>
+          <Text style={{ fontFamily: fonts.bodySemi, color: failed ? p.error : p.ink, fontSize: 12.5, flexShrink: 0 }}>
+            {meta.label}
+          </Text>
+          <Text numberOfLines={1} style={{ flex: 1, fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>
+            {summary}
+          </Text>
+          {pending ? (
+            <PocketSpinner size={12} />
+          ) : failed ? (
+            <MaterialCommunityIcons name="alert-circle" size={14} color={p.error} />
+          ) : orphaned ? (
+            <MaterialCommunityIcons name="minus-circle-outline" size={14} color={p.faint} />
+          ) : (
+            <CuteIcon
+              name="done"
+              size={13}
+              color={statusColors("working", p).fg}
+              fill={p.dark ? "transparent" : statusColors("working", p).bg}
+              strokeWidth={2.4}
+            />
+          )}
+          <MaterialCommunityIcons name={open ? "chevron-down" : "chevron-right"} size={14} color={p.faint} />
+        </Pressable>
+        {fileTarget && subs?.onOpenFile ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`打开文件 ${fileTarget}`}
+            hitSlop={6}
+            onPress={() => subs.onOpenFile?.(toParsedFileTarget(fileTarget))}
+            style={({ pressed }) => ({
+              paddingHorizontal: 8,
+              paddingVertical: 3,
+              borderRadius: radius.pill,
+              backgroundColor: pressed ? p.surface3 : p.surface2,
+              borderWidth: 1,
+              borderColor: p.divider,
+              flexShrink: 0,
+            })}
+          >
+            <Text style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: p.accentText }}>打开文件</Text>
+          </Pressable>
+        ) : null}
+      </View>
+      {todoItems.length > 0 ? <MobileTodoChecklistCard items={todoItems} /> : null}
       {questionAnswers.length > 0 ? (
         <View style={{ marginLeft: 28, marginTop: 2, marginBottom: 4, gap: 4 }}>
-          {questionAnswers.map((ans, ai) => (
-            <View key={ai} style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-              <View
-                style={{
-                  paddingHorizontal: 7,
-                  paddingVertical: 2,
-                  borderRadius: radius.pill,
-                  backgroundColor: ans.cancelled ? p.surface3 : p.accentContainer,
-                }}
-              >
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 10.5, color: ans.cancelled ? p.muted : p.accentText }}>
-                  {ans.cancelled ? "已取消" : ans.isCustom ? "已回复" : "已选"}
-                </Text>
-              </View>
-              {ans.answers.map((val, vi) => (
-                <View
-                  key={vi}
-                  style={{
-                    paddingHorizontal: 9,
-                    paddingVertical: 2,
-                    borderRadius: radius.pill,
-                    borderWidth: 1,
-                    borderColor: p.divider,
-                    backgroundColor: p.surface,
-                  }}
-                >
-                  <Text numberOfLines={2} style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.ink }}>
-                    {val}
-                  </Text>
+          {questionAnswers.map((ans, ai) => {
+            const matchedQ = questionItems[ai];
+            const unselectedOpts =
+              matchedQ?.options.filter((_, oi) => !ans.matchedOptionIndices.includes(oi)) ?? [];
+            return (
+              <View key={ai} style={{ gap: 4 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                  <View
+                    style={{
+                      paddingHorizontal: 7,
+                      paddingVertical: 2,
+                      borderRadius: radius.pill,
+                      backgroundColor: ans.cancelled ? p.surface3 : p.accentContainer,
+                    }}
+                  >
+                    <Text style={{ fontFamily: fonts.bodyBold, fontSize: 10.5, color: ans.cancelled ? p.muted : p.accentText }}>
+                      {ans.cancelled ? "已取消" : ans.isCustom ? "已回复" : "已选"}
+                    </Text>
+                  </View>
+                  {ans.answers.map((val, vi) => (
+                    <View
+                      key={vi}
+                      style={{
+                        paddingHorizontal: 9,
+                        paddingVertical: 2,
+                        borderRadius: radius.pill,
+                        borderWidth: 1,
+                        borderColor: p.divider,
+                        backgroundColor: p.surface,
+                      }}
+                    >
+                      <Text numberOfLines={2} style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.ink }}>
+                        {val}
+                      </Text>
+                    </View>
+                  ))}
+                  {unselectedOpts.length > 0 ? (
+                    <Pressable hitSlop={6} onPress={() => setShowOtherOptions((v) => !v)}>
+                      <Text style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: p.faint }}>
+                        {showOtherOptions ? "收起其他选项" : `其余 ${unselectedOpts.length} 项`}
+                      </Text>
+                    </Pressable>
+                  ) : null}
                 </View>
-              ))}
+                {showOtherOptions && unselectedOpts.length > 0 ? (
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5, opacity: 0.72 }}>
+                    {unselectedOpts.map((opt, oi) => (
+                      <View
+                        key={oi}
+                        style={{
+                          paddingHorizontal: 8,
+                          paddingVertical: 2,
+                          borderRadius: radius.pill,
+                          backgroundColor: p.surface2,
+                          borderWidth: 1,
+                          borderColor: p.divider,
+                        }}
+                      >
+                        <Text style={{ fontSize: 11.5, color: p.muted }}>{opt.title}</Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
+              </View>
+            );
+          })}
+        </View>
+      ) : null}
+      {diffLines.length > 0 ? (
+        <View
+          style={{
+            marginLeft: 26,
+            marginTop: 3,
+            marginBottom: 4,
+            borderRadius: radius.sm,
+            borderWidth: 1,
+            borderColor: p.divider,
+            overflow: "hidden",
+            backgroundColor: p.surface2,
+          }}
+        >
+          <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator={false}>
+            <View style={{ paddingVertical: 4, minWidth: "100%" }}>
+              {diffLines.map((dl, idx) => {
+                const isDel = dl.kind === "del";
+                return (
+                  <View
+                    key={idx}
+                    style={{
+                      flexDirection: "row",
+                      paddingHorizontal: 8,
+                      paddingVertical: 1,
+                      backgroundColor: isDel
+                        ? p.dark ? "rgba(244, 63, 94, 0.16)" : "rgba(225, 29, 72, 0.09)"
+                        : p.dark ? "rgba(16, 185, 129, 0.16)" : "rgba(16, 185, 129, 0.10)",
+                    }}
+                  >
+                    <Text
+                      style={{
+                        width: 14,
+                        fontFamily: fonts.monoBold,
+                        fontSize: 11.5,
+                        lineHeight: 17,
+                        color: isDel ? (p.dark ? "#FDA4AF" : "#BE123C") : p.dark ? "#6EE7B7" : "#047857",
+                      }}
+                    >
+                      {isDel ? "-" : "+"}
+                    </Text>
+                    <Text
+                      selectable
+                      style={{
+                        fontFamily: fonts.mono,
+                        fontSize: 11.5,
+                        lineHeight: 17,
+                        color: isDel ? (p.dark ? "#FECDD3" : "#9F1239") : p.dark ? "#A7F3D0" : "#065F46",
+                      }}
+                    >
+                      {dl.text}
+                    </Text>
+                  </View>
+                );
+              })}
             </View>
-          ))}
+          </ScrollView>
         </View>
       ) : null}
       {child && subs ? <SubLink s={child} onPress={() => subs.open(child)} /> : null}
@@ -932,6 +1464,8 @@ const ToolGroup = memo(function ToolGroup({
   latestThought,
   streamingThinking,
   defaultOpen,
+  hasFollowingAssistant,
+  categorySummary,
 }: {
   items: Extract<Row, { type: "tool" }>[];
   thoughts?: string[];
@@ -940,29 +1474,46 @@ const ToolGroup = memo(function ToolGroup({
   latestThought?: string;
   streamingThinking?: boolean;
   defaultOpen?: boolean;
+  hasFollowingAssistant?: boolean;
+  categorySummary?: string;
 }) {
   const p = usePalette();
   const [toggleState, setToggleState] = useState<CollapsibleToggleState>(() => ({
-    open: Boolean(defaultOpen),
+    open: Boolean(defaultOpen && !hasFollowingAssistant),
     userToggled: false,
   }));
+  const [showAllSteps, setShowAllSteps] = useState(false);
   const userToggledRef = useRef(false);
+  const autoOpenTarget = Boolean(defaultOpen && !hasFollowingAssistant);
   useEffect(() => {
     if (userToggledRef.current) return;
-    setToggleState((prev) => syncCollapsibleDefaultOpen(prev, Boolean(defaultOpen)));
-  }, [defaultOpen]);
+    setToggleState((prev) => syncCollapsibleDefaultOpen(prev, autoOpenTarget));
+  }, [autoOpenTarget]);
   const open = toggleState.open;
   const subs = useContext(SubCtx);
   const failed = tools.filter((t) => t.result?.is_error).length;
   const running = tools.filter((t) => !t.result && !t.orphaned);
   const isThinkingLive = Boolean(streamingThinking && running.length === 0);
   const activeGroup = running.length > 0 || isThinkingLive;
-  const counts = new Map<string, number>();
-  for (const t of tools) {
-    const lbl = friendlyToolMeta(t.call.name, p).label;
-    counts.set(lbl, (counts.get(lbl) ?? 0) + 1);
-  }
-  const names = [...counts].map(([n, c]) => (c > 1 ? `${n} ×${c}` : n)).join(" · ");
+  const names = useMemo(() => {
+    if (categorySummary) return categorySummary;
+    const counts = new Map<string, number>();
+    for (const t of tools) {
+      const lbl = friendlyToolMeta(t.call.name, p).label;
+      counts.set(lbl, (counts.get(lbl) ?? 0) + 1);
+    }
+    return [...counts].map(([n, c]) => (c > 1 ? `${n} ×${c}` : n)).join(" · ");
+  }, [categorySummary, p, tools]);
+  const latestTodoItems = useMemo(() => {
+    for (let i = tools.length - 1; i >= 0; i -= 1) {
+      const t = tools[i]!;
+      if (/^todo_?write$/i.test(t.call.name.trim())) {
+        const parsed = extractMobileTodoEntries(t.call.input);
+        if (parsed.length > 0) return parsed;
+      }
+    }
+    return [];
+  }, [tools]);
   const current = running[running.length - 1];
   const children = tools.map((t) => subs?.byCall.get(t.call.call_id)).filter((s): s is SubSession => !!s);
   const rawThoughtText = latestThought || (thoughts?.length ? thoughts[thoughts.length - 1] : undefined);
@@ -970,6 +1521,10 @@ const ToolGroup = memo(function ToolGroup({
   const guideColor = p.divider;
   const currentMeta = current ? friendlyToolMeta(current.call.name, p) : null;
   const currentSummary = current ? toolSummary(current.call.input) : "";
+  const totalEntryCount = entries?.length ?? tools.length;
+  const hiddenEntryCount = !showAllSteps && totalEntryCount > STEP_WINDOW ? totalEntryCount - STEP_WINDOW : 0;
+  const visibleEntries = entries ? (hiddenEntryCount > 0 ? entries.slice(-STEP_WINDOW) : entries) : undefined;
+  const visibleTools = hiddenEntryCount > 0 ? tools.slice(-STEP_WINDOW) : tools;
   return (
     <View style={{ alignSelf: "stretch", paddingRight: 14 }}>
       <Pressable
@@ -1038,11 +1593,32 @@ const ToolGroup = memo(function ToolGroup({
           {thoughtText}
         </Text>
       ) : null}
+      {latestTodoItems.length > 0 ? <MobileTodoChecklistCard items={latestTodoItems} /> : null}
       {!open && subs ? children.map((s) => <SubLink key={s.key} s={s} onPress={() => subs.open(s)} />) : null}
       {open ? (
         <View style={{ marginLeft: 14, paddingLeft: 10, marginTop: 3, marginBottom: 4, borderLeftWidth: 2, borderLeftColor: guideColor, gap: 2 }}>
-          {entries?.length ? (
-            entries.map((entry, idx) =>
+          {hiddenEntryCount > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setShowAllSteps(true)}
+              style={({ pressed }) => ({
+                alignSelf: "flex-start",
+                paddingHorizontal: 10,
+                paddingVertical: 4,
+                marginBottom: 4,
+                borderRadius: radius.pill,
+                backgroundColor: pressed ? p.surface3 : p.surface2,
+                borderWidth: 1,
+                borderColor: p.divider,
+              })}
+            >
+              <Text style={{ fontSize: 11.5, fontFamily: fonts.bodySemi, color: p.accentText }}>
+                还有更早的 {hiddenEntryCount} 个步骤 · 展开全部
+              </Text>
+            </Pressable>
+          ) : null}
+          {visibleEntries?.length ? (
+            visibleEntries.map((entry, idx) =>
               entry.kind === "thinking" ? (
                 <ThinkingPill
                   key={`${entry.id}-${idx}`}
@@ -1062,7 +1638,7 @@ const ToolGroup = memo(function ToolGroup({
               {thoughts?.map((t, i) => (
                 <ThinkingPill key={`th-${i}`} text={t} streaming={isThinkingLive && i === thoughts.length - 1} />
               ))}
-              {tools.map((r) => (
+              {visibleTools.map((r) => (
                 <ToolCard key={r.id} call={r.call} result={r.result} orphaned={r.orphaned} bare />
               ))}
               {notes?.map((n, i) => (
@@ -1330,7 +1906,7 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
       );
     case "user":
       // Row text stays as the transcript has it (send matching needs the paste boundaries); show it without paste tags.
-      return <UserBubble text={unwrapPastedContent(item.text).text} injected={item.injected} ts={item.ts} pictures={item.pictures} />;
+      return <UserBubble rowId={item.eventId ?? item.id} text={unwrapPastedContent(item.text).text} injected={item.injected} ts={item.ts} pictures={item.pictures} />;
     case "pending":
       return <UserBubble text={item.text} pictures={item.pictures} send={item.send} agentKey={item.agentKey} />;
     case "terminal_queued":
@@ -1345,6 +1921,8 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
           latestThought={item.latestThought}
           streamingThinking={item.streamingThinking}
           defaultOpen={item.defaultOpen}
+          hasFollowingAssistant={item.hasFollowingAssistant}
+          categorySummary={item.categorySummary}
         />
       );
     case "assistant":
@@ -1352,6 +1930,7 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
         <AssistantBlock
           text={item.text}
           ts={item.ts}
+          model={item.model}
           streaming={item.streaming}
           liveTail={item.liveTail}
           freshLive={item.freshLive}
@@ -1399,6 +1978,7 @@ export function ChatView({
   trail = [],
   onSwitchToTerminal,
   onOpenFile,
+  onRewindToMessage,
 }: {
   agent: Agent;
   active: boolean;
@@ -1410,6 +1990,7 @@ export function ChatView({
   trail?: Crumb[];
   onSwitchToTerminal?: () => void;
   onOpenFile?: (target: ParsedFileTarget) => void;
+  onRewindToMessage?: (eventId: string) => void;
 }) {
   if (agent.isShell && !agent.sessionKey && !sub) {
     return <ShellChatView agent={agent} active={active} bottomInset={bottomInset} />;
@@ -1424,6 +2005,7 @@ export function ChatView({
       trail={trail}
       onSwitchToTerminal={onSwitchToTerminal}
       onOpenFile={onOpenFile}
+      onRewindToMessage={onRewindToMessage}
     />
   );
 }
@@ -1577,6 +2159,7 @@ function SessionChatView({
   trail = [],
   onSwitchToTerminal,
   onOpenFile,
+  onRewindToMessage,
 }: {
   agent: Agent;
   active: boolean;
@@ -1586,6 +2169,7 @@ function SessionChatView({
   trail?: Crumb[];
   onSwitchToTerminal?: () => void;
   onOpenFile?: (target: ParsedFileTarget) => void;
+  onRewindToMessage?: (eventId: string) => void;
 }) {
   const p = usePalette();
   const qc = useQueryClient();
@@ -1684,19 +2268,16 @@ function SessionChatView({
       setStreamState("connecting");
     }
     const page = qSync.pageEvents;
-    if (page?.length) {
-      if (fresh) {
-        next = mergeEvents([], page);
-      } else {
-        const oldestNew = posOf(page[0]!);
-        const newestOld = next.length ? posOf(next[next.length - 1]!) : null;
-        // The page no longer touches what we hold (long time away): what lies between is unknown, so start over from the page.
-        if (newestOld !== null && oldestNew !== null && oldestNew > newestOld && !next.some((e) => e.id === page[0]!.id)) {
-          setOlder([]);
-          setOlderCursor(undefined);
-          next = page;
-        } else next = mergeEvents(next, page);
+    if (page !== undefined) {
+      const verdict = reconcileMobileSessionPage(next, page, {
+        nextMore: effectivePageData?.more,
+        forceReplace: fresh,
+      });
+      if (verdict.resetOlder) {
+        setOlder([]);
+        setOlderCursor(undefined);
       }
+      next = verdict.events;
     }
     if (next !== liveEvents) setLiveEvents(next);
   }
@@ -1856,6 +2437,17 @@ function SessionChatView({
         setOlder([]);
         setOlderCursor(nextReplaceCursor);
         setSessionEnded(false);
+        const replacementPage = {
+          events: nextEvents,
+          more: Boolean(!isClear && event.more === true),
+          ...(typeof nextReplaceCursor === "string" ? { nextBefore: nextReplaceCursor } : {}),
+          ...(event.sessionKey ? { sessionKey: event.sessionKey } : {}),
+        };
+        const nextSessionKey = event.sessionKey || session || null;
+        qc.setQueryData(["session.events", agent.key, sub ?? null, nextSessionKey], replacementPage);
+        if ((session ?? null) !== nextSessionKey) {
+          qc.setQueryData(["session.events", agent.key, sub ?? null, session ?? null], replacementPage);
+        }
         if (isClear) {
           lastClearedAtRef.current = bTs;
           setSessionCleared(true);
@@ -1964,8 +2556,9 @@ function SessionChatView({
       onSwitchToTerminal,
       onOpenFile,
       onLinkPress: handleLinkPress,
+      onRewindToMessage,
     };
-  }, [kids.data?.sessions, agent.key, agent.deviceId, openSubCb, onSwitchToTerminal, onOpenFile, handleLinkPress]);
+  }, [kids.data?.sessions, agent.key, agent.deviceId, openSubCb, onSwitchToTerminal, onOpenFile, handleLinkPress, onRewindToMessage]);
 
   const events = useMemo(() => combineOlderAndLiveEvents(older, liveEvents), [older, liveEvents]);
 
@@ -2017,6 +2610,8 @@ function SessionChatView({
     if (sends.drop.length) forget(agent.key, sends.drop);
   }, [sends, patchSend, agent.key]);
 
+  const appQueued = useMobileQueue((s) => (sub ? EMPTY_MOBILE_QUEUE : (s.byAgent[agent.key] ?? EMPTY_MOBILE_QUEUE)));
+  const appQueuedTexts = useMemo(() => appQueued.map((item) => item.text), [appQueued]);
   const rawTerminalQueued = useMemo(
     () =>
       sub
@@ -2029,8 +2624,8 @@ function SessionChatView({
     [sub, agent.queued, agent.queuedItems, agent.queuedText],
   );
   const terminalQueuedItems = useMemo(
-    () => rawTerminalQueued.filter((t) => t.trim() && !(sendsAll ?? []).some((x) => !x.echo && sameMessage(t, x.text))),
-    [rawTerminalQueued, sendsAll],
+    () => filterMobileTerminalQueuedItems(rawTerminalQueued, sends.shown, appQueuedTexts, folded),
+    [rawTerminalQueued, sends.shown, appQueuedTexts, folded],
   );
 
   // Inverted list: newest first. Reconciles echoes, interleaves captured commands chronologically,
@@ -2498,10 +3093,6 @@ function SessionChatView({
 }
 
 const JUMP_CAP = 5000;
-
-function posOf(e: ConvEvent): bigint | null {
-  return e.pos && /^\d+$/.test(e.pos) ? BigInt(e.pos) : null;
-}
 
 function workedFor(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));

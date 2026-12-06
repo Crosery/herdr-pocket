@@ -16,7 +16,11 @@ import {
   parseLocalCommandOutputTag,
   parseModelSwitchEvent,
   parseSlashCommandTag,
+  sameMessage,
+  splitFiles,
   summarizeAskQuestionInput,
+  textWithFiles,
+  unwrapPastedContent,
   type ChatDisplayMode,
   type ConvEvent,
 } from "@herdr-pocket/protocol";
@@ -34,8 +38,8 @@ export type MobileTurnEntry =
   | { kind: "note"; id: string; summary: string; text: string };
 
 export type Row =
-  | { type: "user"; id: string; text: string; ts: number; injected?: string; pictures?: string[] }
-  | { type: "assistant"; id: string; text: string; ts: number; partial?: boolean; streaming?: boolean; liveTail?: boolean; freshLive?: boolean; streamKey?: string }
+  | { type: "user"; id: string; eventId?: string; text: string; ts: number; injected?: string; pictures?: string[] }
+  | { type: "assistant"; id: string; text: string; ts: number; model?: string; partial?: boolean; streaming?: boolean; liveTail?: boolean; freshLive?: boolean; streamKey?: string }
   | { type: "thinking"; id: string; text: string; ts?: number; defaultOpen?: boolean; streaming?: boolean; freshLive?: boolean; streamKey?: string }
   | { type: "tool"; id: string; call: ToolCall; result?: ToolResult; orphaned?: boolean }
   /** A run of tool calls folded into one cohesive progressive block in standard/compact mode. */
@@ -49,6 +53,8 @@ export type Row =
       latestThought?: string;
       streamingThinking?: boolean;
       defaultOpen?: boolean;
+      hasFollowingAssistant?: boolean;
+      categorySummary?: string;
       ts?: number;
     }
   /** Sent from this phone, not yet echoed by the session. */
@@ -543,6 +549,7 @@ export function foldEventsWithStats(
   const defaultOpen = mode === "expanded";
   let pendingCommandLabel: { name: string; ts: number } | null = null;
   let activeStreamingRowIdx = -1;
+  let sawResultSinceLastCall = false;
 
   const clearPriorStreaming = () => {
     if (activeStreamingRowIdx < 0) return;
@@ -584,18 +591,20 @@ export function foldEventsWithStats(
   };
 
   const finalizeOpenTools = () => {
-    if (openToolIndices.length === 0) return;
-    for (let k = 0; k < openToolIndices.length; k += 1) {
-      const r = rows[openToolIndices[k]!];
-      if (r?.type === "tool" && !r.result && !r.orphaned) {
-        r.orphaned = true;
-        if (isQuestionToolName(r.call.name)) {
-          openQuestionCount = Math.max(0, openQuestionCount - 1);
+    if (openToolIndices.length > 0) {
+      for (let k = 0; k < openToolIndices.length; k += 1) {
+        const r = rows[openToolIndices[k]!];
+        if (r?.type === "tool" && !r.result && !r.orphaned) {
+          r.orphaned = true;
+          if (isQuestionToolName(r.call.name)) {
+            openQuestionCount = Math.max(0, openQuestionCount - 1);
+          }
         }
       }
+      openToolIndices.length = 0;
+      openToolIdxByCallId.clear();
     }
-    openToolIndices.length = 0;
-    openToolIdxByCallId.clear();
+    sawResultSinceLastCall = false;
   };
 
   const lookaheadOutcome = (idx: number): "error" | "dismissed" | "output" | "model_switch" | null => {
@@ -658,6 +667,26 @@ export function foldEventsWithStats(
           clearPriorStreaming();
           finalizeOpenTools();
           pendingCommandLabel = null;
+          const prevRow = rows[rows.length - 1];
+          if (prevRow?.type === "user" && Math.abs((e.ts || 0) - (prevRow.ts || 0)) <= 15_000) {
+            const prevSplit = splitFiles(unwrapPastedContent(prevRow.text).text);
+            const nextSplit = splitFiles(unwrapPastedContent(e.text).text);
+            const prevCore = (prevSplit.text || (prevSplit.count ? "" : unwrapPastedContent(prevRow.text).text.trim())).replace(/[\s\u200B-\u200D\uFEFF]+/g, "");
+            const nextCore = (nextSplit.text || (nextSplit.count ? "" : unwrapPastedContent(e.text).text.trim())).replace(/[\s\u200B-\u200D\uFEFF]+/g, "");
+            const sameAtts =
+              prevSplit.count === nextSplit.count &&
+              (prevSplit.lines.length === 0 ||
+                nextSplit.lines.length === 0 ||
+                (prevSplit.lines.length === nextSplit.lines.length &&
+                  prevSplit.lines.every((l, idx) => l === nextSplit.lines[idx])));
+            if (prevCore === nextCore && sameAtts) {
+              // Coalesce consecutive duplicate user_message echoes emitted with different ids (PC parity).
+              if (nextSplit.lines.length > prevSplit.lines.length) {
+                prevRow.text = e.text;
+              }
+              break;
+            }
+          }
           rows.push({ type: "user", id: e.id, text: e.text, ts: e.ts, injected: e.injected?.trim() || undefined });
         }
         break;
@@ -682,11 +711,24 @@ export function foldEventsWithStats(
         }
         if (answer.trim()) {
           pendingCommandLabel = null;
+          const prevAsst = rows[rows.length - 1];
+          if (
+            prevAsst?.type === "assistant" &&
+            !e.partial &&
+            !prevAsst.partial &&
+            prevAsst.id !== e.id &&
+            Math.abs((e.ts || 0) - (prevAsst.ts || 0)) <= 15_000 &&
+            prevAsst.text.replace(/[\s\u200B-\u200D\uFEFF]+/g, "") === answer.replace(/[\s\u200B-\u200D\uFEFF]+/g, "")
+          ) {
+            if (e.model && !prevAsst.model) prevAsst.model = e.model;
+            break;
+          }
           rows.push({
             type: "assistant",
             id: e.id,
             text: answer,
             ts: e.ts,
+            ...(e.model ? { model: e.model } : {}),
             ...(e.partial !== undefined ? { partial: e.partial } : {}),
             ...(e.partial ? { streaming: true } : {}),
           });
@@ -698,6 +740,19 @@ export function foldEventsWithStats(
         if (e.text.trim()) {
           clearPriorStreaming();
           finalizeOpenTools();
+          const prevThink = rows[rows.length - 1];
+          if (
+            prevThink?.type === "thinking" &&
+            !e.partial &&
+            !prevThink.streaming &&
+            prevThink.id !== e.id &&
+            typeof e.ts === "number" &&
+            typeof prevThink.ts === "number" &&
+            Math.abs(e.ts - prevThink.ts) <= 15_000 &&
+            prevThink.text.replace(/[\s\u200B-\u200D\uFEFF]+/g, "") === e.text.replace(/[\s\u200B-\u200D\uFEFF]+/g, "")
+          ) {
+            break;
+          }
           rows.push({
             type: "thinking",
             id: e.id,
@@ -711,6 +766,9 @@ export function foldEventsWithStats(
         break;
       case "tool_call": {
         clearPriorStreaming();
+        if (sawResultSinceLastCall) {
+          finalizeOpenTools();
+        }
         const rowIdx = rows.length;
         pushOpenToolIdx(e.call_id, rowIdx);
         openToolIndices.push(rowIdx);
@@ -782,7 +840,23 @@ export function foldEventsWithStats(
           if (matchedIdx !== undefined) {
             lastCompletedToolIdxByCallId.set(e.call_id, matchedIdx);
           }
+        } else {
+          // Orphan tool_result whose tool_call sat before the loaded page: synthesize a paired row (PC parity).
+          const synthIdx = rows.length;
+          const synthCall: ToolCall = {
+            id: e.id,
+            session: e.session,
+            kind: "tool_call",
+            call_id: e.call_id,
+            name: e.name || "tool",
+            input: undefined,
+            ts: e.ts,
+            ...(e.pos ? { pos: e.pos } : {}),
+          };
+          rows.push({ type: "tool", id: e.id, call: synthCall, result: e });
+          lastCompletedToolIdxByCallId.set(e.call_id, synthIdx);
         }
+        sawResultSinceLastCall = true;
         break;
       }
       case "turn_end":
@@ -798,6 +872,12 @@ export function foldEventsWithStats(
         const cleanBody = (parsedOut?.body ?? e.text).trim();
         if (!cleanBody || isDismissedCommandOutput(cleanBody)) break;
         const subLower = e.subtype?.trim().toLowerCase();
+        if (subLower === "session_reset" || subLower === "session_cleared") {
+          clearPriorStreaming();
+          finalizeOpenTools();
+          rows.push({ type: "session_cleared", id: e.id, label: e.summary?.trim() || "已开启新对话", ts: e.ts });
+          break;
+        }
         if (subLower === "compact" || subLower === "checkpoint" || subLower === "compact_boundary") {
           clearPriorStreaming();
           finalizeOpenTools();
@@ -974,6 +1054,24 @@ function groupTools(rows: Row[], mode: ChatDisplayMode): Row[] {
     }
   }
   flush();
+  // Annotate `hasFollowingAssistant` + category summary on folded tool groups (PC parity).
+  let sawAssistantAfter = false;
+  for (let i = out.length - 1; i >= 0; i -= 1) {
+    const r = out[i]!;
+    if (r.type === "assistant") {
+      sawAssistantAfter = true;
+    } else if (r.type === "tools") {
+      const hasRunningTool = r.items.some((t) => !t.result && !t.orphaned);
+      const activeGroup = hasRunningTool || Boolean(r.streamingThinking);
+      if (sawAssistantAfter && !activeGroup) {
+        r.hasFollowingAssistant = true;
+      }
+      if (r.items.length > 0) {
+        const cat = summarizeMobileCategoryCounts(r.items);
+        if (cat) r.categorySummary = cat;
+      }
+    }
+  }
   return out;
 }
 
@@ -1073,40 +1171,259 @@ export function mergeEvents(old: ConvEvent[], add: ConvEvent[]): ConvEvent[] {
 }
 
 /** Short-circuits to exact `liveEvents` reference when `older` is empty (M1). */
+function convEventSemanticKey(e: ConvEvent): string | null {
+  if (!e.pos) return null;
+  if (e.kind === "user_message" || e.kind === "assistant_message" || e.kind === "reasoning") {
+    const compact = e.text.replace(/[\s\u200B-\u200D\uFEFF]+/g, "");
+    return `${e.pos}\u0000${e.kind}\u0000${compact}`;
+  }
+  return null;
+}
+
+function isMonotonicConvEvents(list: readonly ConvEvent[]): boolean {
+  for (let i = 1; i < list.length; i += 1) {
+    if (compareConvEvents(list[i - 1]!, list[i]!) > 0) return false;
+  }
+  return true;
+}
+
 export function combineOlderAndLiveEvents(older: ConvEvent[], liveEvents: ConvEvent[]): ConvEvent[] {
   if (older.length === 0) return liveEvents;
-  const seen = new Set<string>();
+  const seenIds = new Set<string>();
+  const seenSem = new Set<string>();
   for (let i = 0; i < liveEvents.length; i += 1) {
-    seen.add(liveEvents[i]!.id);
+    const e = liveEvents[i]!;
+    seenIds.add(e.id);
+    const sk = convEventSemanticKey(e);
+    if (sk) seenSem.add(sk);
   }
   const dedupOlder: ConvEvent[] = [];
   for (let i = 0; i < older.length; i += 1) {
     const e = older[i]!;
-    if (seen.has(e.id)) continue;
-    seen.add(e.id);
+    if (seenIds.has(e.id)) continue;
+    const sk = convEventSemanticKey(e);
+    if (sk && seenSem.has(sk)) continue;
+    seenIds.add(e.id);
+    if (sk) seenSem.add(sk);
     dedupOlder.push(e);
   }
-  return dedupOlder.length === 0 ? liveEvents : [...dedupOlder, ...liveEvents];
+  if (dedupOlder.length === 0) return liveEvents;
+  const combined = [...dedupOlder, ...liveEvents];
+  return isMonotonicConvEvents(combined) ? combined : combined.sort(compareConvEvents);
 }
 
 /** Deduplicates overlapping/retried older pagination batches before prepending (CLI-P1-07). */
 export function prependOlderEvents(prevOlder: ConvEvent[], incoming: ConvEvent[]): ConvEvent[] {
   if (incoming.length === 0) return prevOlder;
-  const seen = new Set<string>();
+  const seenIds = new Set<string>();
+  const seenSem = new Set<string>();
   const out: ConvEvent[] = [];
+  const pushUnique = (e: ConvEvent) => {
+    if (seenIds.has(e.id)) return;
+    const sk = convEventSemanticKey(e);
+    if (sk && seenSem.has(sk)) return;
+    seenIds.add(e.id);
+    if (sk) seenSem.add(sk);
+    out.push(e);
+  };
+  for (let i = 0; i < incoming.length; i += 1) pushUnique(incoming[i]!);
+  for (let i = 0; i < prevOlder.length; i += 1) pushUnique(prevOlder[i]!);
+  return isMonotonicConvEvents(out) ? out : out.sort(compareConvEvents);
+}
+
+export interface ReconcileMobilePageResult {
+  action: "replace" | "merge";
+  events: ConvEvent[];
+  resetOlder: boolean;
+}
+
+/**
+ * Reconciles an incoming latest `session.events` page against existing `liveEvents`:
+ * - Handles compound `pos` strings (`120:c0`, `120#1`) via `compareConvEvents` (never `/^\d+$/`).
+ * - Detects forward non-overlapping gaps and replaces cleanly (resets `older`).
+ * - Detects in-place `/rewind` truncations or re-indexed transcripts (zero shared IDs or stale
+ *   post-tail events when `nextMore === false`) and replaces cleanly instead of unioning stale + new IDs.
+ * - Preserves fresh SSE events that are moments ahead of a slightly older poll response.
+ */
+export function reconcileMobileSessionPage(
+  prevEvents: ConvEvent[],
+  incomingPage: ConvEvent[],
+  opts?: { prevMore?: boolean; nextMore?: boolean; forceReplace?: boolean; now?: number; sseGraceMs?: number },
+): ReconcileMobilePageResult {
+  const incoming = incomingPage.length > 0 ? mergeEvents([], incomingPage) : [];
+  if (opts?.forceReplace) {
+    return { action: "replace", events: incoming, resetOlder: true };
+  }
+  if (prevEvents.length === 0) {
+    return { action: "replace", events: incoming, resetOlder: true };
+  }
+  if (incoming.length === 0) {
+    if (opts?.nextMore === false) {
+      return { action: "replace", events: [], resetOlder: true };
+    }
+    return { action: "merge", events: prevEvents, resetOlder: false };
+  }
+
+  const prevIds = new Set<string>();
+  for (let i = 0; i < prevEvents.length; i += 1) prevIds.add(prevEvents[i]!.id);
+  const incomingIds = new Set<string>();
+  let sharedIds = 0;
   for (let i = 0; i < incoming.length; i += 1) {
-    const e = incoming[i]!;
-    if (seen.has(e.id)) continue;
-    seen.add(e.id);
-    out.push(e);
+    const id = incoming[i]!.id;
+    incomingIds.add(id);
+    if (prevIds.has(id)) sharedIds += 1;
   }
-  for (let i = 0; i < prevOlder.length; i += 1) {
-    const e = prevOlder[i]!;
-    if (seen.has(e.id)) continue;
-    seen.add(e.id);
-    out.push(e);
+
+  const prevLast = prevEvents[prevEvents.length - 1]!;
+  const nextFirst = incoming[0]!;
+  const nextLast = incoming[incoming.length - 1]!;
+
+  // 1. Non-overlapping forward gap (e.g. phone slept past an entire page of events)
+  if (sharedIds === 0 && compareConvEvents(prevLast, nextFirst) < 0) {
+    return { action: "replace", events: incoming, resetOlder: true };
   }
-  return out;
+
+  // 2. Rewritten / re-indexed / rewound transcript sharing ZERO IDs with previous buffer
+  if (sharedIds === 0 && compareConvEvents(nextFirst, prevLast) <= 0) {
+    return { action: "replace", events: incoming, resetOlder: true };
+  }
+
+  // 3. Same-ID in-place rewind / truncation or mid-range rewrite
+  if (sharedIds > 0) {
+    // Mid-range disappearance: an event inside [nextFirst, nextLast] was removed in the authoritative page.
+    let midRangeDropped = false;
+    let trailingStale = false;
+    const now = opts?.now ?? Date.now();
+    const graceMs = opts?.sseGraceMs ?? 8_000;
+    for (let i = 0; i < prevEvents.length; i += 1) {
+      const e = prevEvents[i]!;
+      if (incomingIds.has(e.id)) continue;
+      const cmpFirst = compareConvEvents(e, nextFirst);
+      const cmpLast = compareConvEvents(e, nextLast);
+      if (cmpFirst >= 0 && cmpLast <= 0) {
+        midRangeDropped = true;
+        break;
+      }
+      if (cmpLast > 0 && opts?.nextMore === false) {
+        // Distinguish real rewind truncation from fresh SSE frames that arrived moments before this poll.
+        const ageMs = e.ts > 0 ? now - e.ts : Infinity;
+        if (ageMs > graceMs) {
+          trailingStale = true;
+          break;
+        }
+      }
+    }
+    if (midRangeDropped || trailingStale) {
+      return { action: "replace", events: incoming, resetOlder: true };
+    }
+  }
+
+  return { action: "merge", events: mergeEvents(prevEvents, incoming), resetOlder: false };
+}
+
+function unescapeMobileShellPath(s: string): string {
+  return s.replace(/\\([ ()[\]'"])/g, "$1");
+}
+
+function normalizeMobileFuzzyText(s: string): string {
+  return s
+    .replace(/[\s\u200B-\u200D\uFEFF\u2060\u00AD]+/g, "")
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'");
+}
+
+function approxSameMobileLongText(aRaw: string, bRaw: string): boolean {
+  const a = normalizeMobileFuzzyText(aRaw);
+  const b = normalizeMobileFuzzyText(bRaw);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const minLen = Math.min(a.length, b.length);
+  const maxLen = Math.max(a.length, b.length);
+  if (minLen < 24 || minLen / maxLen < 0.85) return false;
+  if (a.includes(b) || b.includes(a)) return true;
+  const head = Math.min(18, Math.floor(minLen * 0.35));
+  const tail = Math.min(18, Math.floor(minLen * 0.35));
+  return a.slice(0, head) === b.slice(0, head) && a.slice(-tail) === b.slice(-tail);
+}
+
+function pendingMatchesTerminalText(qText: string, send: PendingSend): boolean {
+  const hasFiles = Boolean(send.pictures?.length || send.uploadedPaths?.length);
+  if (sameMessage(qText, send.text, hasFiles)) return true;
+  if (send.deliveredText) {
+    if (sameMessage(qText, send.deliveredText, hasFiles)) return true;
+    if (sameMessage(unescapeMobileShellPath(qText), send.deliveredText, hasFiles)) return true;
+  }
+  if (send.uploadedPaths?.length) {
+    const composed = textWithFiles(send.text, send.uploadedPaths);
+    if (sameMessage(qText, composed, true)) return true;
+    if (sameMessage(unescapeMobileShellPath(qText), composed, true)) return true;
+    const unescaped = unescapeMobileShellPath(qText);
+    if (send.uploadedPaths.some((p) => p.trim() && unescaped.includes(p.trim()))) return true;
+  }
+  if (approxSameMobileLongText(qText, send.text)) return true;
+  return false;
+}
+
+/**
+ * Filters terminal-side queued items (`agent.queuedItems`) that are already visible as an
+ * active pending bubble, in the app queue, or in recent persisted user turns (exact PC
+ * `filterTerminalQueuedItems` parity).
+ */
+export function filterMobileTerminalQueuedItems(
+  rawItems: readonly string[],
+  pendingShown: readonly PendingSend[],
+  queuedTexts: readonly string[] = [],
+  foldedRows?: readonly Row[],
+): string[] {
+  if (!rawItems.length) return [];
+  const recentUsers = foldedRows
+    ? foldedRows.slice(-8).filter((r): r is Extract<Row, { type: "user" }> => r.type === "user")
+    : [];
+  const latestUser = recentUsers.length > 0 ? recentUsers[recentUsers.length - 1] : undefined;
+  const lastFoldedRow = foldedRows && foldedRows.length > 0 ? foldedRows[foldedRows.length - 1] : undefined;
+  const turnCompletedAtTail = lastFoldedRow?.type === "turn_end";
+  const hasRecentImageOrAttach =
+    pendingShown.some((u) => Boolean(u.pictures?.length || u.uploadedPaths?.length)) ||
+    Boolean(
+      latestUser &&
+        (latestUser.pictures?.length ||
+          splitFiles(latestUser.text).count > 0 ||
+          /\.(?:png|jpe?g|gif|webp|bmp|avif|svg)(?![a-zA-Z0-9_-])/i.test(latestUser.text)),
+    );
+  const siblingMatchedRecent = rawItems.some((item) => {
+    const t = item.trim();
+    if (!t || /^(?:图片|附件)\s*[×x]\s*\d+$/i.test(t)) return false;
+    return (
+      pendingShown.some((u) => pendingMatchesTerminalText(item, u)) ||
+      recentUsers.some(
+        (r) =>
+          sameMessage(item, r.text) ||
+          sameMessage(unescapeMobileShellPath(item), r.text) ||
+          approxSameMobileLongText(item, r.text),
+      )
+    );
+  });
+
+  return rawItems.filter((qText) => {
+    const trimmed = qText.trim();
+    if (!trimmed) return false;
+    if (/^(?:图片|附件)\s*[×x]\s*\d+$/i.test(trimmed) && (hasRecentImageOrAttach || turnCompletedAtTail || siblingMatchedRecent)) {
+      return false;
+    }
+    if (pendingShown.some((u) => pendingMatchesTerminalText(qText, u))) return false;
+    if (queuedTexts.some((q) => sameMessage(qText, q))) return false;
+    if (
+      recentUsers.some(
+        (r) =>
+          sameMessage(qText, r.text) ||
+          sameMessage(unescapeMobileShellPath(qText), r.text) ||
+          approxSameMobileLongText(qText, r.text),
+      )
+    ) {
+      return false;
+    }
+    return true;
+  });
 }
 
 function rowTimestamp(r: Row): number {
@@ -1188,7 +1505,7 @@ export function interleaveMobileRows(args: {
   const baseChrono: Row[] = folded.map((r): Row => {
     if (r.type === "user") {
       const x = sends.echoes.get(r.id);
-      return x ? { ...r, id: x.id, pictures: x.pictures } : r;
+      return x ? { ...r, id: x.id, eventId: r.id, pictures: x.pictures } : r;
     }
     if (r.type === "command_result") {
       const upgraded = upgradedCommandTitles.get(r.id);
@@ -1255,26 +1572,97 @@ export function interleaveMobileRows(args: {
     });
   }
 
-  for (const x of sends.shown) {
-    interleaved.push({
-      type: "pending",
-      id: x.id,
-      text: x.text,
-      ts: x.ts,
-      pictures: x.pictures,
-      send: x,
-      agentKey,
-    });
-  }
+  const toPendingRow = (x: PendingSend): Extract<Row, { type: "pending" }> => ({
+    type: "pending",
+    id: x.id,
+    text: x.text,
+    ts: x.ts,
+    pictures: x.pictures,
+    send: x,
+    agentKey,
+  });
 
-  if (terminalQueuedItems?.length) {
-    for (let idx = 0; idx < terminalQueuedItems.length; idx += 1) {
-      const text = terminalQueuedItems[idx]!;
-      interleaved.push({ type: "terminal_queued", id: `term-q-${idx}-${text.slice(0, 24)}`, text });
+  let chronoOut: Row[];
+  if (sends.shown.length === 0) {
+    chronoOut = interleaved;
+  } else {
+    const activeSends = sends.shown.filter((s) => s.state !== "queued").sort((a, b) => a.ts - b.ts);
+    const tailQueuedSends = sends.shown.filter((s) => s.state === "queued").sort((a, b) => a.ts - b.ts);
+    if (activeSends.length === 0) {
+      chronoOut = [...interleaved, ...tailQueuedSends.map(toPendingRow)];
+    } else {
+      const firstSendTs = activeSends[0]!.ts;
+      const assistantRepliesToPersistedUser = (idx: number): boolean => {
+        for (let j = idx - 1; j >= 0; j -= 1) {
+          const prev = interleaved[j]!;
+          if (prev.type === "turn_end" || prev.type === "session_cleared") return false;
+          if (prev.type === "user") return true;
+        }
+        return false;
+      };
+      let anchorIdx = -1;
+      for (let i = interleaved.length - 1; i >= 0; i -= 1) {
+        const r = interleaved[i]!;
+        const rTs = rowTimestamp(r);
+        if (
+          (r.type === "user" ||
+            r.type === "turn_end" ||
+            r.type === "command_result" ||
+            r.type === "compact_notice" ||
+            r.type === "session_cleared") &&
+          rTs <= firstSendTs
+        ) {
+          anchorIdx = i;
+          break;
+        }
+        if (r.type === "assistant" && (rTs === 0 || rTs < firstSendTs) && assistantRepliesToPersistedUser(i)) {
+          anchorIdx = i;
+          break;
+        }
+      }
+      chronoOut = interleaved.slice(0, anchorIdx + 1);
+      let uIdx = 0;
+      for (let i = anchorIdx + 1; i < interleaved.length; i += 1) {
+        const row = interleaved[i]!;
+        const rTs = rowTimestamp(row);
+        const isRunningRow =
+          (row.type === "tool" && !row.result && !row.orphaned) ||
+          (row.type === "tools" && (row.items.some((t) => !t.result && !t.orphaned) || Boolean(row.streamingThinking)));
+        const allowAtZero = rTs === 0 && !isRunningRow;
+        while (uIdx < activeSends.length && (allowAtZero || (rTs > 0 && rTs >= activeSends[uIdx]!.ts - 1000))) {
+          chronoOut.push(toPendingRow(activeSends[uIdx]!));
+          uIdx += 1;
+        }
+        chronoOut.push(row);
+      }
+      while (uIdx < activeSends.length) {
+        chronoOut.push(toPendingRow(activeSends[uIdx]!));
+        uIdx += 1;
+      }
+      for (const qSend of tailQueuedSends) {
+        chronoOut.push(toPendingRow(qSend));
+      }
     }
   }
 
-  return interleaved.reverse();
+  if (terminalQueuedItems?.length) {
+    if (chronoOut === interleaved) chronoOut = interleaved.slice();
+    for (let idx = 0; idx < terminalQueuedItems.length; idx += 1) {
+      const text = terminalQueuedItems[idx]!;
+      chronoOut.push({ type: "terminal_queued", id: `term-q-${idx}-${text.slice(0, 24)}`, text });
+    }
+  }
+
+  // Defensive FlashList key uniqueness pass (keeps last copy if a duplicate id somehow survived).
+  const seenRowIds = new Set<string>();
+  const uniqueInverted: Row[] = [];
+  for (let i = chronoOut.length - 1; i >= 0; i -= 1) {
+    const r = chronoOut[i]!;
+    if (seenRowIds.has(r.id)) continue;
+    seenRowIds.add(r.id);
+    uniqueInverted.push(r);
+  }
+  return uniqueInverted;
 }
 
 /**
@@ -1453,6 +1841,230 @@ export function reconcileShellPendingSends(
     }
   }
   return { matchedIds, dropIds, unmatched };
+}
+
+export type MobileToolCategory = "read" | "edit" | "run" | "search" | "web" | "agent" | "other";
+
+const MOBILE_TOOL_CATEGORY_MAP = new Map<string, MobileToolCategory>([
+  ["read", "read"], ["readfile", "read"], ["read_file", "read"], ["read_files", "read"],
+  ["view_file", "read"], ["view_file_outline", "read"], ["view_code_item", "read"],
+  ["list_dir", "read"], ["list_files", "read"], ["ls", "read"], ["find_by_name", "read"],
+  ["files.read", "read"], ["files.list", "read"], ["cat", "read"], ["get_skill", "read"], ["get_skill_file", "read"],
+  ["edit", "edit"], ["edit_file", "edit"], ["edit_files", "edit"], ["write", "edit"],
+  ["writefile", "edit"], ["write_file", "edit"], ["multiedit", "edit"], ["multi_edit", "edit"],
+  ["apply_patch", "edit"], ["apply_diff", "edit"], ["patch_file", "edit"],
+  ["replace_file_content", "edit"], ["multi_replace_file_content", "edit"],
+  ["create_file", "edit"], ["notebook_edit", "edit"],
+  ["bash", "run"], ["ops_bash", "run"], ["shell", "run"], ["shell_command", "run"],
+  ["run_shell", "run"], ["exec", "run"], ["exec_command", "run"], ["execute_command", "run"],
+  ["run_command", "run"], ["command", "run"], ["command_status", "run"],
+  ["send_command_input", "run"], ["terminal", "run"], ["python_repl", "run"], ["eval", "run"],
+  ["task_output", "run"], ["taskoutput", "run"], ["job_output", "run"],
+  ["grep", "search"], ["grep_files", "search"], ["glob", "search"], ["glob_files", "search"],
+  ["search", "search"], ["search_files", "search"], ["search_tools", "search"],
+  ["codebase_search", "search"], ["grep_search", "search"], ["ripgrep", "search"], ["rg", "search"],
+  ["find", "search"], ["find_files", "search"],
+  ["webfetch", "web"], ["web_fetch", "web"], ["websearch", "web"], ["web_search", "web"],
+  ["search_web", "web"], ["read_url_content", "web"], ["fetch", "web"],
+  ["mcp_browser", "web"], ["browser_use", "web"], ["open_url", "web"],
+  ["task", "agent"], ["agent", "agent"], ["invoke_subagent", "agent"], ["send_message", "agent"],
+  ["spawn_agent", "agent"], ["subagent", "agent"], ["taskcreate", "agent"], ["task_create", "agent"],
+  ["taskupdate", "agent"], ["task_update", "agent"], ["taskget", "agent"], ["task_get", "agent"],
+  ["tasklist", "agent"], ["task_list", "agent"], ["taskstop", "agent"], ["task_stop", "agent"],
+  ["todowrite", "agent"], ["todo_write", "agent"], ["todo", "agent"], ["update_steps", "agent"],
+  ["manage_task", "agent"], ["workflow", "agent"],
+  ["team_task_list", "agent"], ["team_task_update", "agent"], ["team_task_get", "agent"],
+]);
+
+/** O(1) tool category lookup matching Desktop `toolCategory`. */
+export function toolCategory(name: string | undefined | null): MobileToolCategory {
+  if (typeof name !== "string" || !name) return "other";
+  return MOBILE_TOOL_CATEGORY_MAP.get(name.trim().toLowerCase()) ?? "other";
+}
+
+export function summarizeMobileCategoryCounts(items: readonly Extract<Row, { type: "tool" }>[]): string {
+  let read = 0;
+  let edit = 0;
+  let run = 0;
+  let search = 0;
+  let web = 0;
+  let agent = 0;
+  let other = 0;
+  for (let i = 0; i < items.length; i += 1) {
+    switch (toolCategory(items[i]!.call.name)) {
+      case "read": read += 1; break;
+      case "edit": edit += 1; break;
+      case "run": run += 1; break;
+      case "search": search += 1; break;
+      case "web": web += 1; break;
+      case "agent": agent += 1; break;
+      default: other += 1; break;
+    }
+  }
+  const parts: string[] = [];
+  if (read) parts.push(`读取 ${read} 项`);
+  if (search) parts.push(`搜索 ${search} 次`);
+  if (run) parts.push(`运行 ${run} 条命令`);
+  if (edit) parts.push(`修改 ${edit} 处`);
+  if (web) parts.push(`联网 ${web} 次`);
+  if (agent) parts.push(`${agent} 个子任务`);
+  if (other && parts.length === 0) parts.push(`${other} 个工具`);
+  return parts.join(" · ");
+}
+
+const MOBILE_FILE_INPUT_KEYS = [
+  "file_path",
+  "path",
+  "Path",
+  "TargetFile",
+  "AbsolutePath",
+  "file",
+  "SearchPath",
+  "SearchDirectory",
+] as const;
+
+const MOBILE_PARTIAL_FILE_KEY_RE =
+  /"(?:file_path|path|Path|TargetFile|AbsolutePath|file|SearchPath|SearchDirectory)"\s*:\s*"((?:\\.|[^"])*)/i;
+
+function cleanMobilePathStr(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^[<("'`]+|[>)"'`]+$/g, "")
+    .replace(/[\\/]+$/, "");
+}
+
+/** Extracts full file path from a tool call input object or JSON string (PC parity). */
+export function toolInputFilePath(input: unknown): string | null {
+  if (input == null) return null;
+  if (typeof input === "string") {
+    const t = input.trim();
+    if (!t) return null;
+    if (t.startsWith("{") || t.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(t) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return toolInputFilePath(parsed);
+        }
+      } catch {
+        const m = MOBILE_PARTIAL_FILE_KEY_RE.exec(t);
+        if (m?.[1]) {
+          const clean = cleanMobilePathStr(cleanStepOneLine(m[1]).replace(/^["']+|["']+$/g, ""));
+          return clean || null;
+        }
+      }
+    }
+    return null;
+  }
+  if (typeof input !== "object" || Array.isArray(input)) return null;
+  const o = input as Record<string, unknown>;
+  for (const k of MOBILE_FILE_INPUT_KEYS) {
+    const v = o[k];
+    if (typeof v === "string" && v.trim()) {
+      const clean = cleanMobilePathStr(v);
+      if (clean) return clean;
+    }
+  }
+  return null;
+}
+
+export interface MobileEditDiffLine {
+  kind: "del" | "add";
+  text: string;
+}
+
+export interface MobileParsedTodoEntry {
+  text: string;
+  done: boolean;
+  active: boolean;
+}
+
+function parseMobileToolInputObject(input: unknown): Record<string, unknown> | null {
+  let cur: unknown = input;
+  for (let depth = 0; depth < 3 && typeof cur === "string"; depth += 1) {
+    const t = cur.trim();
+    if (!t || (t[0] !== "{" && t[0] !== '"')) return null;
+    try {
+      cur = JSON.parse(t) as unknown;
+    } catch {
+      return null;
+    }
+  }
+  return cur && typeof cur === "object" && !Array.isArray(cur) ? (cur as Record<string, unknown>) : null;
+}
+
+function parseMobileToolInputArray(val: unknown): unknown[] | null {
+  let cur: unknown = val;
+  for (let depth = 0; depth < 3 && typeof cur === "string"; depth += 1) {
+    const t = cur.trim();
+    if (!t || (t[0] !== "[" && t[0] !== '"')) return null;
+    try {
+      cur = JSON.parse(t) as unknown;
+    } catch {
+      return null;
+    }
+  }
+  return Array.isArray(cur) ? cur : null;
+}
+
+/** Extracts compact inline red/green diff preview lines for edit tool calls (PC parity). */
+export function extractMobileInlineEditDiff(call: Pick<ToolCall, "name" | "input">): MobileEditDiffLine[] {
+  const n = call.name.trim().toLowerCase();
+  if (!/^(edit|edit_file|multiedit|replace_file_content|multi_replace_file_content)$/.test(n)) return [];
+  const inp = parseMobileToolInputObject(call.input);
+  if (!inp) return [];
+  const out: MobileEditDiffLine[] = [];
+  const pushPair = (oldStr: unknown, newStr: unknown) => {
+    if (typeof oldStr === "string" && oldStr) {
+      for (const line of oldStr.split("\n").slice(0, 6)) {
+        out.push({ kind: "del", text: line });
+      }
+    }
+    if (typeof newStr === "string" && newStr) {
+      for (const line of newStr.split("\n").slice(0, 6)) {
+        out.push({ kind: "add", text: line });
+      }
+    }
+  };
+  const editsArr = parseMobileToolInputArray(inp.edits);
+  const chunksArr = parseMobileToolInputArray(inp.ReplacementChunks);
+  if (typeof inp.old_string === "string" || typeof inp.new_string === "string") {
+    pushPair(inp.old_string, inp.new_string);
+  } else if (typeof inp.TargetContent === "string" || typeof inp.ReplacementContent === "string") {
+    pushPair(inp.TargetContent, inp.ReplacementContent);
+  } else if (editsArr) {
+    for (const chunk of editsArr.slice(0, 2)) {
+      const rec = parseMobileToolInputObject(chunk);
+      if (rec) pushPair(rec.old_string, rec.new_string);
+    }
+  } else if (chunksArr) {
+    for (const chunk of chunksArr.slice(0, 2)) {
+      const rec = parseMobileToolInputObject(chunk);
+      if (rec) pushPair(rec.TargetContent, rec.ReplacementContent);
+    }
+  }
+  return out.slice(0, 10);
+}
+
+/** Extracts TodoWrite checklist entries from a tool call input (PC parity). */
+export function extractMobileTodoEntries(input: unknown): MobileParsedTodoEntry[] {
+  const inp = parseMobileToolInputObject(input);
+  if (!inp) return [];
+  const todos = parseMobileToolInputArray(inp.todos);
+  if (!todos) return [];
+  const out: MobileParsedTodoEntry[] = [];
+  for (const raw of todos) {
+    const rec = parseMobileToolInputObject(raw);
+    if (!rec) continue;
+    const text = String(rec.content ?? rec.subject ?? rec.task ?? rec.title ?? "").trim();
+    if (!text) continue;
+    const status = String(rec.status ?? "").toLowerCase();
+    out.push({
+      text,
+      done: status === "completed" || status === "done" || rec.completed === true,
+      active: status === "in_progress" || status === "active",
+    });
+  }
+  return out;
 }
 
 /** Pretty-print JSON strings/values; leaves anything else as is. */

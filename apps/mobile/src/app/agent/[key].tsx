@@ -133,6 +133,10 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   const [filesVisited, setFilesVisited] = useState(tab === "files");
   const [fileTarget, setFileTarget] = useState<ParsedFileTarget | null>(null);
   const [jumpDir, setJumpDir] = useState<{ path: string; seq: number } | null>(null);
+  const [rewindRequest, setRewindRequest] = useState<{ eventId: string; seq: number } | null>(null);
+  const handleRewindToMessage = useCallback((eventId: string) => {
+    setRewindRequest((prev) => ({ eventId, seq: (prev?.seq ?? 0) + 1 }));
+  }, []);
   const { items: portalItems, refresh: refreshPortals } = useAgentPortals(agent.deviceId, agent.key);
   const [portalOpen, setPortalOpen] = useState(false);
   const [portalFocus, setPortalFocus] = useState<PortalItem | null>(null);
@@ -236,6 +240,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
                 childCount={subs}
                 onSwitchToTerminal={() => setTab("terminal")}
                 onOpenFile={setFileTarget}
+                onRewindToMessage={handleRewindToMessage}
               />
             </View>
           ) : null}
@@ -272,7 +277,13 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
           {tab === "info" ? <InfoView agent={agent} bottomInset={0} /> : null}
         </View>
         {tab === "chat" || tab === "terminal" ? (
-          <Composer agent={agent} bottomInset={insets.bottom} mode={tab} onOpenTerminal={() => setTab("terminal")} />
+          <Composer
+            agent={agent}
+            bottomInset={insets.bottom}
+            mode={tab}
+            onOpenTerminal={() => setTab("terminal")}
+            rewindRequest={rewindRequest}
+          />
         ) : (
           <View style={{ height: insets.bottom, flexShrink: 0 }} />
         )}
@@ -315,6 +326,14 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
   const [openingStandalone, setOpeningStandalone] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [optimisticMsg, setOptimisticMsg] = useState<{ text: string; targetLabel: string; delivery: "direct" | "coordinator_relay"; queued?: boolean } | null>(null);
+  useEffect(() => {
+    setOptimisticMsg(null);
+  }, [agent.key, sub]);
+  useEffect(() => {
+    if (!optimisticMsg) return;
+    const t = setTimeout(() => setOptimisticMsg(null), 6000);
+    return () => clearTimeout(t);
+  }, [optimisticMsg]);
   const parentSub = trail.length > 1 ? trail[trail.length - 2]?.k : undefined;
   // Fresh status/details of this subagent come from its parent's children list.
   const siblings = useQuery({
@@ -442,19 +461,32 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
               backgroundColor: p.accentContainer,
               borderWidth: 1,
               borderColor: p.primary,
-              gap: 2,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: space.sm,
             }}
           >
-            <Text style={{ fontSize: 11, fontFamily: fonts.bodyBold, color: p.accentText }}>
-              {optimisticMsg.delivery === "direct"
-                ? `已直达 ${optimisticMsg.targetLabel}`
-                : optimisticMsg.queued
-                  ? `已排队等待主协调者转达 → ${optimisticMsg.targetLabel}`
-                  : `已转交主协调者 → ${optimisticMsg.targetLabel}`}
-            </Text>
-            <Text numberOfLines={2} style={{ fontSize: 12.5, color: p.ink }}>
-              {optimisticMsg.text}
-            </Text>
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <Text style={{ fontSize: 11, fontFamily: fonts.bodyBold, color: p.accentText }}>
+                {optimisticMsg.delivery === "direct"
+                  ? `已直达 ${optimisticMsg.targetLabel}`
+                  : optimisticMsg.queued
+                    ? `已排队等待主协调者转达 → ${optimisticMsg.targetLabel}`
+                    : `已转交主协调者 → ${optimisticMsg.targetLabel}`}
+              </Text>
+              <Text numberOfLines={2} style={{ fontSize: 12.5, color: p.ink }}>
+                {optimisticMsg.text}
+              </Text>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="关闭发送提示"
+              hitSlop={8}
+              onPress={() => setOptimisticMsg(null)}
+              style={{ padding: 2 }}
+            >
+              <MaterialCommunityIcons name="close" size={16} color={p.accentText} />
+            </Pressable>
           </View>
         ) : null}
         <View

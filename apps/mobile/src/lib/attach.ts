@@ -77,7 +77,7 @@ export async function sendWithPictures(
   pictures: Attachment[],
   delivery: "auto" | "steer" = "auto",
   opts?: { isCancelled?: () => boolean },
-): Promise<{ accepted: RpcResult<"terminal.send">; sent: string }> {
+): Promise<{ accepted: RpcResult<"terminal.send">; sent: string; paths: string[] }> {
   if (opts?.isCancelled?.()) throw new SendCancelledError();
   let paths: string[] = [];
   if (pictures.length) {
@@ -105,5 +105,5 @@ export async function sendWithPictures(
     enter: true,
     ...(delivery === "steer" ? { delivery: "steer" } : {}),
   });
-  return { accepted, sent };
+  return { accepted, sent, paths };
 }
