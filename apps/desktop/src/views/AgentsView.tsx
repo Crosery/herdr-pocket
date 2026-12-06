@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from "react";
 import {
   ArrowDown,
   ArrowLeft,
@@ -200,7 +200,8 @@ import {
   isAgentTurnBusy,
   reconcileOutgoingGated,
 } from "../lib/chatQueueLogic";
-import { useComposerInput, useImeKeyGuard } from "../lib/composerKeys";
+import { resizeComposerTextarea, useComposerInput, useImeKeyGuard } from "../lib/composerKeys";
+import { computeSlashChipLayout, type SlashChipLayout } from "../lib/slashChipLayout";
 import { prepareDroppedFiles, revokeAttachment, stageWorkspaceDragItem, type StagedAttachment } from "../lib/dropPreview";
 import {
   clearComposerDraft,
@@ -3113,6 +3114,50 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     return parts.some((p) => p.kind === "token") ? parts : null;
   }, [composerInputValue, liveAttachmentTokens]);
   const [mirrorDrifted, setMirrorDrifted] = useState(false);
+  const composerWrapRef = useRef<HTMLDivElement | null>(null);
+  const slashChipSlotRef = useRef<HTMLSpanElement | null>(null);
+  const [slashChipLayout, setSlashChipLayout] = useState<SlashChipLayout>({ stacked: false, indentPx: 0 });
+  const leadingSlashKey = leadingSlash ? `${leadingSlash.command.name}:${leadingSlash.command.category ?? ""}` : "";
+
+  useLayoutEffect(() => {
+    const slot = slashChipSlotRef.current;
+    const wrap = composerWrapRef.current;
+    if (!leadingSlashKey || !slot || !wrap) {
+      setSlashChipLayout((prev) => (prev.indentPx === 0 && !prev.stacked ? prev : { stacked: false, indentPx: 0 }));
+      if (slot) slot.style.transform = "";
+      return;
+    }
+    const measure = () => {
+      const chipEl = slot.firstElementChild as HTMLElement | null;
+      const chipW = chipEl ? chipEl.getBoundingClientRect().width : slot.getBoundingClientRect().width;
+      const stageW = wrap.clientWidth;
+      const next = computeSlashChipLayout(chipW, stageW);
+      setSlashChipLayout((prev) =>
+        prev.stacked === next.stacked && prev.indentPx === next.indentPx ? prev : next,
+      );
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(wrap);
+    ro.observe(slot);
+    return () => ro.disconnect();
+  }, [leadingSlashKey]);
+
+  // Re-measure textarea height & attachment mirror whenever `--slash-chip-indent` changes.
+  useLayoutEffect(() => {
+    const ta = composer.textareaRef.current;
+    if (!ta) return;
+    resizeComposerTextarea(ta, composerComposing);
+    if (attBackdropRef.current) {
+      syncComposerMirrorGeometry(ta, attBackdropRef.current);
+    }
+    if (slashChipSlotRef.current) {
+      slashChipSlotRef.current.style.transform =
+        !slashChipLayout.stacked && ta.scrollTop > 0 ? `translateY(${-ta.scrollTop}px)` : "";
+    }
+  }, [slashChipLayout.indentPx, slashChipLayout.stacked, composerComposing, composer.textareaRef]);
+
   // Stays on through IME compositions: ComposerAttBackdrop mirrors the live (uncommitted) text.
   // Yields immediately if geometry verification ever detects wrapping drift so the caret never detaches.
   const showAttBackdrop = Boolean(composerAttParts) && !mirrorDrifted;
@@ -3128,7 +3173,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const ro = new ResizeObserver(sync);
     ro.observe(ta);
     return () => ro.disconnect();
-  }, [composerInputValue, showAttBackdrop, composer.textareaRef]);
+  }, [composerInputValue, showAttBackdrop, slashChipLayout.indentPx, slashChipLayout.stacked, composer.textareaRef]);
 
   const applyDeferredAttachmentTokens = useCallback(
     (tokens: string[], insertRange?: { start: number; end: number; snapshotValue: string }) => {
@@ -4571,20 +4616,42 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               }
             }}
           />
-          <div className="composer-input-wrap">
+          <div
+            ref={composerWrapRef}
+            className={`composer-input-wrap${leadingSlash ? (slashChipLayout.stacked ? " has-slash-stacked" : " has-slash-inline") : ""}`}
+            style={
+              leadingSlash && !slashChipLayout.stacked && slashChipLayout.indentPx > 0
+                ? ({ "--slash-chip-indent": `${slashChipLayout.indentPx}px` } as CSSProperties)
+                : undefined
+            }
+          >
             {leadingSlash ? (
-              <ComposerSlashChip
-                command={leadingSlash.command}
-                onUnwrap={() => {
-                  if (!leadingSlash.rest) {
-                    setText(leadingSlash.rawToken);
-                    setSlashDismissedFor(leadingSlash.rawToken);
-                  } else {
-                    setChipDismissedPrefix(leadingSlash.rawToken);
+              <span
+                ref={slashChipSlotRef}
+                className="composer-slash-chip-slot"
+                onMouseDown={(e) => {
+                  if ((e.target as HTMLElement).closest(".composer-slash-x")) return;
+                  e.preventDefault();
+                  const ta = composer.textareaRef.current;
+                  if (ta) {
+                    ta.focus();
+                    ta.setSelectionRange(0, 0);
                   }
-                  requestAnimationFrame(() => composer.textareaRef.current?.focus());
                 }}
-              />
+              >
+                <ComposerSlashChip
+                  command={leadingSlash.command}
+                  onUnwrap={() => {
+                    if (!leadingSlash.rest) {
+                      setText(leadingSlash.rawToken);
+                      setSlashDismissedFor(leadingSlash.rawToken);
+                    } else {
+                      setChipDismissedPrefix(leadingSlash.rawToken);
+                    }
+                    requestAnimationFrame(() => composer.textareaRef.current?.focus());
+                  }}
+                />
+              </span>
             ) : null}
             <div className={`composer-textarea-stage${showAttBackdrop ? " has-att-highlights" : ""}`}>
               <textarea
@@ -4593,6 +4660,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 onScroll={(e) => {
                   if (attBackdropRef.current) {
                     syncComposerMirrorGeometry(e.currentTarget, attBackdropRef.current);
+                  }
+                  if (slashChipSlotRef.current && !slashChipLayout.stacked) {
+                    const st = e.currentTarget.scrollTop;
+                    slashChipSlotRef.current.style.transform = st > 0 ? `translateY(${-st}px)` : "";
                   }
                 }}
                 onMouseDown={() => {

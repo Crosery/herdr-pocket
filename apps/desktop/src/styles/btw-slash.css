@@ -1,17 +1,46 @@
 /* Integrated inline slash command chips, /btw sidechannel drawer, and desktop voice wake / SOTA strip */
 
-.composer-input-wrap:has(.composer-slash-chip) {
-  align-items: flex-start;
-  flex-wrap: wrap;
-  gap: 6px;
+/* Inline first-line flow for leading /command or /skill chips: line 1 indents past the chip,
+   while wrapped lines 2+ return to x=0 at 100% width (matching inline [图片 #1] pills).
+   Falls back to stacked layout on ultra-narrow viewports where chip width > 65% of stage width. */
+.composer-input-wrap.has-slash-inline {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: stretch;
 }
 
-.composer-input-wrap:has(.composer-slash-chip) .composer-textarea-stage,
-.composer-input-wrap:has(.composer-slash-chip) > textarea {
-  flex: 1 1 180px;
-  width: auto;
-  min-width: 140px;
+.composer-input-wrap.has-slash-inline > .composer-slash-chip-slot {
+  position: absolute;
+  top: 3px;
+  left: 2px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  max-width: calc(100% - 4px);
+  will-change: transform;
+}
+
+.composer-input-wrap.has-slash-inline > .composer-slash-chip-slot > .composer-slash-chip {
+  margin-top: 0;
+}
+
+.composer-input-wrap.has-slash-stacked {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+
+.composer-input-wrap.has-slash-stacked > .composer-slash-chip-slot {
+  display: inline-flex;
+  align-items: center;
   max-width: 100%;
+  padding-left: 2px;
+}
+
+.composer-input-wrap.has-slash-stacked > .composer-slash-chip-slot > .composer-slash-chip {
+  margin-top: 0;
 }
 
 /* Synchronized inline pill highlight for `[图片 #n]` / `[文件 #n]` inside the real composer textarea */
@@ -37,7 +66,7 @@
   font-kerning: none;
   letter-spacing: 0;
   word-spacing: 0;
-  text-indent: 0;
+  text-indent: var(--slash-chip-indent, 0px);
   text-transform: none;
   tab-size: 4;
   padding: 4px 2px;

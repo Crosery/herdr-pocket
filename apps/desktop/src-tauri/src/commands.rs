@@ -1567,25 +1567,52 @@ fn resolve_safe_local_target_inner(
     let canon = match fs::canonicalize(&candidate) {
         Ok(c) => c,
         Err(_) => {
-            let ws_hit = if let Some(ref base_dir) = cwd_expanded {
-                fs::canonicalize(base_dir).ok().and_then(|real_cwd| {
-                    let suffix = if !raw_target.is_absolute() {
-                        Some(raw_target.to_string_lossy().into_owned())
-                    } else if let Ok(rel) = raw_target.strip_prefix(base_dir) {
-                        Some(rel.to_string_lossy().into_owned())
-                    } else if let Ok(rel) = raw_target.strip_prefix(&real_cwd) {
-                        Some(rel.to_string_lossy().into_owned())
-                    } else {
-                        None
-                    };
-                    suffix.and_then(|sfx| find_workspace_file_by_suffix(&real_cwd, &sfx, cfg_dir))
-                })
+            // Fallback for pre-stripped percent-encoded file paths (e.g. `/Users/.../%E5%BC%B9...mp4`)
+            // while still checking literal `%` filenames first above.
+            let decoded_hit = if path.contains('%') {
+                let decoded_str = decode_file_uri_percent(path);
+                if decoded_str != path {
+                    expand_home_path(&decoded_str).ok().and_then(|alt_target| {
+                        let alt_candidate = if alt_target.is_absolute() {
+                            alt_target
+                        } else if let Some(ref base) = cwd_expanded {
+                            base.join(&alt_target)
+                        } else if let Some(home) = crate::home_dir() {
+                            home.join(&alt_target)
+                        } else {
+                            alt_target
+                        };
+                        fs::canonicalize(&alt_candidate).ok()
+                    })
+                } else {
+                    None
+                }
             } else {
                 None
             };
-            ws_hit
-                .or_else(|| find_artifact_file_by_suffix(&raw_target, cfg_dir))
-                .ok_or_else(|| "没有这个文件或目录".to_string())?
+            if let Some(c) = decoded_hit {
+                c
+            } else {
+                let ws_hit = if let Some(ref base_dir) = cwd_expanded {
+                    fs::canonicalize(base_dir).ok().and_then(|real_cwd| {
+                        let suffix = if !raw_target.is_absolute() {
+                            Some(raw_target.to_string_lossy().into_owned())
+                        } else if let Ok(rel) = raw_target.strip_prefix(base_dir) {
+                            Some(rel.to_string_lossy().into_owned())
+                        } else if let Ok(rel) = raw_target.strip_prefix(&real_cwd) {
+                            Some(rel.to_string_lossy().into_owned())
+                        } else {
+                            None
+                        };
+                        suffix.and_then(|sfx| find_workspace_file_by_suffix(&real_cwd, &sfx, cfg_dir))
+                    })
+                } else {
+                    None
+                };
+                ws_hit
+                    .or_else(|| find_artifact_file_by_suffix(&raw_target, cfg_dir))
+                    .ok_or_else(|| "没有这个文件或目录".to_string())?
+            }
         }
     };
     for comp in canon.components() {
@@ -2383,8 +2410,59 @@ fn is_private_local_component(name: &str) -> bool {
     )
 }
 
+/// Percent-decodes RFC 3986 `%HH` UTF-8 bytes in a `file://` URI path without turning literal `+` into space.
+/// Falls back to the original string if the decoded bytes are not valid UTF-8.
+fn decode_file_uri_percent(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
 fn expand_home_path(raw: &str) -> Result<std::path::PathBuf, String> {
-    let trimmed = raw.trim().strip_prefix("file://").unwrap_or(raw.trim());
+    let raw_trimmed = raw.trim();
+    let owned: String;
+    let trimmed: &str = if raw_trimmed.len() >= 7
+        && raw_trimmed[..7].eq_ignore_ascii_case("file://")
+    {
+        let mut rest = &raw_trimmed[7..];
+        if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("localhost/") {
+            rest = &rest[9..];
+        }
+        let decoded = decode_file_uri_percent(rest);
+        let win_fixed = if decoded.len() >= 3
+            && decoded.as_bytes()[0] == b'/'
+            && decoded.as_bytes()[1].is_ascii_alphabetic()
+            && decoded.as_bytes()[2] == b':'
+            && (decoded.len() == 3
+                || matches!(decoded.as_bytes()[3], b'/' | b'\\'))
+        {
+            decoded[1..].to_string()
+        } else {
+            decoded
+        };
+        owned = win_fixed;
+        owned.trim()
+    } else {
+        raw_trimmed
+    };
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("路径不对".into());
     }

@@ -343,6 +343,32 @@ const DEVICE_PATH_RE = /^\/(?:data\/local\/tmp|data\/data|data\/user|sdcard|stor
 /** HTTP API routes quoted in prose (`/v1/public/...png`, `/api/x.png`): not files on disk. */
 const API_ROUTE_RE = /^\/(?:v\d+|api)\//i;
 
+/**
+ * Normalizes a local file path or `file://` URI into a plain OS filesystem path.
+ * - Strips case-insensitive `file://` (and optional `localhost/` authority).
+ * - Decodes percent-encoded UTF-8 sequences (e.g. CJK `%E5%BC%B9%E5%94%B1` and `%20`) ONLY when
+ *   the input carried a `file://` URI scheme, leaving literal `%` and `+` in raw OS paths intact.
+ * - Normalizes Windows `file:///C:/...` -> `C:/...`.
+ */
+export function normalizeFileUriPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (!/^file:\/\//i.test(trimmed)) return trimmed;
+  let body = trimmed.slice("file://".length);
+  if (/^localhost\//i.test(body)) {
+    body = body.slice("localhost".length);
+  }
+  try {
+    body = decodeURIComponent(body);
+  } catch {
+    // Keep raw path when percent-encoding is malformed (e.g. `100%ZZ.mp4`).
+  }
+  if (/^\/[A-Za-z]:(?:\/|\\|$)/.test(body)) {
+    body = body.slice(1);
+  }
+  return body.trim();
+}
+
 /** Whether a cleaned target could plausibly be a local video file on the agent's computer. */
 export function isRenderableVideoTarget(target: string): boolean {
   const t = target.replace(/^file:\/\//i, "");

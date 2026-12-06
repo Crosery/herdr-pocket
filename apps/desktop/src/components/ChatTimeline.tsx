@@ -41,6 +41,7 @@ import {
   extractVideoTargets,
   isChatImageKnownMissing,
   markChatImageMissing,
+  normalizeFileUriPath,
   OPTIONAL_IMAGE_ATTR,
   parseMessageImageSegments,
   parseMessageVideoSegments,
@@ -211,35 +212,37 @@ export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
 
   if (status === "gone") {
     if (!fallbackPath) return null;
-    const baseName = target.split(/[\\/]/).filter(Boolean).pop() || target;
+    const normalizedTarget = normalizeFileUriPath(target);
+    const baseName = normalizedTarget.split(/[\\/]/).filter(Boolean).pop() || normalizedTarget;
     return onOpenFile ? (
       <button
         type="button"
         className="chat-img-fallback"
-        title={`打开路径 ${target}`}
-        onClick={() => onOpenFile(target)}
+        title={`打开路径 ${normalizedTarget}`}
+        onClick={() => onOpenFile(normalizedTarget)}
       >
         <ImageIcon size={12} />
         <span className="mono truncate">{baseName}</span>
       </button>
     ) : (
-      <span className="chat-img-fallback" title={target}>
+      <span className="chat-img-fallback" title={normalizedTarget}>
         <ImageIcon size={12} />
-        <span className="mono truncate">{target}</span>
+        <span className="mono truncate">{normalizedTarget}</span>
       </span>
     );
   }
   const src = localUrl ?? remoteUrl;
+  const normalizedTarget = normalizeFileUriPath(target);
   if (!localUrl && !agentKey) {
     if (!fallbackPath) return null;
     return (
-      <span className="chat-img-fallback" title={target}>
+      <span className="chat-img-fallback" title={normalizedTarget}>
         <ImageIcon size={12} />
-        <span className="mono truncate">{target}</span>
+        <span className="mono truncate">{normalizedTarget}</span>
       </span>
     );
   }
-  const name = target.split(/[\\/]/).filter(Boolean).pop() || target;
+  const name = normalizedTarget.split(/[\\/]/).filter(Boolean).pop() || normalizedTarget;
 
   return (
     <button
@@ -399,10 +402,10 @@ function formatVideoDuration(sec: number): string {
 }
 
 function resolveLocalVideoUrl(target: string, cwd?: string): string | null {
-  const viaNative = native.localFileStreamUrl(target, cwd);
-  if (viaNative) return viaNative;
-  const clean = target.trim().replace(/^file:\/\//i, "");
+  const clean = normalizeFileUriPath(target);
   if (!clean) return null;
+  const viaNative = native.localFileStreamUrl(clean, cwd);
+  if (viaNative) return viaNative;
   const params = new URLSearchParams({ path: clean });
   if (cwd?.trim()) params.set("cwd", cwd.trim());
   return `pocket-local://localhost/file?${params.toString()}`;
@@ -414,7 +417,7 @@ function parsePocketLocalTarget(raw: string | null | undefined): { path: string;
   }
   try {
     const u = new URL(raw);
-    const p = u.searchParams.get("path")?.trim();
+    const p = normalizeFileUriPath(u.searchParams.get("path") ?? "");
     if (!p) return null;
     const cwd = u.searchParams.get("cwd")?.trim() || undefined;
     return { path: p, ...(cwd ? { cwd } : {}) };
@@ -472,7 +475,7 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
     setLoopbackUrl(null);
     if (!native.available()) return;
     const parsed = parsePocketLocalTarget(rawLocalUrl);
-    const localPath = parsed?.path ?? (isLocal && !previewUrl ? target : null);
+    const localPath = parsed?.path ?? (isLocal && !previewUrl ? normalizeFileUriPath(target) : null);
     const localCwd = parsed?.cwd ?? cwd;
     if (!localPath) return;
     let alive = true;
@@ -519,7 +522,8 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
     if (localUrl || !visible || !deviceId || !agentKey) return;
     let dead = false;
     setStatus("loading");
-    void rpcCall(deviceId, "portal.fileTicket", { agent: agentKey, path: target }, 20_000)
+    const cleanTarget = normalizeFileUriPath(target);
+    void rpcCall(deviceId, "portal.fileTicket", { agent: agentKey, path: cleanTarget }, 20_000)
       .then(async (ticket) => {
         if (dead) return;
         if (ticket.size > 0) setTicketSize(ticket.size);
@@ -556,7 +560,8 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
   }, [remoteBlobUrl]);
 
   const src = localUrl ?? remoteUrl ?? remoteBlobUrl;
-  const displayName = nameProp || target.split(/[\\/]/).filter(Boolean).pop() || target;
+  const cleanDisplayTarget = normalizeFileUriPath(target);
+  const displayName = nameProp || cleanDisplayTarget.split(/[\\/]/).filter(Boolean).pop() || cleanDisplayTarget;
   const extBadge = kindBadge(displayName) || "VIDEO";
   const effectiveSize = ticketSize ?? sizeBytes ?? 0;
   const sizeLabel = formatDropBytes(effectiveSize);

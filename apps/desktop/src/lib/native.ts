@@ -7,6 +7,7 @@
  */
 import type { AgentModelsResult, HerdrDoc, RpcResult } from "@herdr-pocket/protocol";
 import * as bridge from "./bridge";
+import { normalizeFileUriPath } from "./chatImages";
 import type { VoiceAiTier } from "./voicePresets";
 
 export type { HrpCliStatus, HrpIndexedPluginItem, HrpSkillTargetItem } from "./bridge";
@@ -1266,12 +1267,13 @@ export const native = {
       : Promise.reject(new Error("仅桌面端支持本地文件操作")),
   /** Zero-copy local asset URL backed by Tauri's `pocket-local` custom URI scheme (Range streaming, main webview only). */
   localFileStreamUrl: (path: string, cwd?: string): string | null => {
-    if (!inTauri() || !path.trim()) return null;
+    const clean = normalizeFileUriPath(path);
+    if (!inTauri() || !clean) return null;
     const origin =
       bridge.detectPlatform() === "windows"
         ? "http://pocket-local.localhost"
         : "pocket-local://localhost";
-    const qs = new URLSearchParams({ path: path.trim() });
+    const qs = new URLSearchParams({ path: clean });
     if (cwd?.trim()) qs.set("cwd", cwd.trim());
     return `${origin}/file?${qs.toString()}`;
   },
@@ -1281,10 +1283,11 @@ export const native = {
    * AVPlayer/CoreMedia decoding for large or QuickTime-branded `.mp4` / `.mov` recordings.
    */
   registerLocalMediaUrl: async (path: string, cwd?: string): Promise<string | null> => {
-    if (!inTauri() || !path.trim()) return null;
+    const clean = normalizeFileUriPath(path);
+    if (!inTauri() || !clean) return null;
     return invoke<string>("register_local_media_url", {
       cwd: cwd?.trim() || null,
-      path: path.trim(),
+      path: clean,
     }).catch(() => null);
   },
   /**
@@ -1312,10 +1315,11 @@ export const native = {
   },
   /** Scoped capability URL (`pocket-local://localhost/cap/<token>/...`) usable inside HTML iframe & built-in browser. */
   registerLocalPreviewUrl: async (path: string, cwd?: string): Promise<string | null> => {
-    if (!inTauri() || !path.trim()) return null;
+    const clean = normalizeFileUriPath(path);
+    if (!inTauri() || !clean) return null;
     return invoke<string>("register_local_preview_token", {
       cwd: cwd?.trim() || null,
-      path: path.trim(),
+      path: clean,
     });
   },
   /** In-memory HTML capability URL (`pocket-local://localhost/cap/mem-<token>/...`) for remote HTML previews without CSP `srcdoc` restrictions. */

@@ -365,11 +365,14 @@ export function sanitizeRequestedFilePath(raw: string): string {
     .replace(/^[<("'`\u201c\u2018]+|[>)"'`\u201d\u2019.,;!?]+$/g, "");
   if (/^file:\/\//i.test(clean)) {
     clean = clean.slice("file://".length);
-    if (clean.startsWith("localhost/")) clean = clean.slice("localhost".length);
+    if (/^localhost\//i.test(clean)) clean = clean.slice("localhost".length);
     try {
       clean = decodeURIComponent(clean);
     } catch {
       // keep raw path if percent-encoding is malformed
+    }
+    if (/^\/[A-Za-z]:(?:\/|\\|$)/.test(clean)) {
+      clean = clean.slice(1);
     }
   }
   clean = clean.replace(/#L\d+(?:-L?\d+)?$/i, "");

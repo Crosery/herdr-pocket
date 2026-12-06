@@ -25,6 +25,8 @@ import {
   type MediaScrubController,
 } from "../lib/mediaPlayerController";
 import { PocketSelect, type SelectOption } from "./PocketUI";
+import { normalizeFileUriPath } from "../lib/chatImages";
+import { log } from "../lib/log";
 import { native } from "../lib/native";
 import "../styles/media-player.css";
 
@@ -35,13 +37,21 @@ function parsePocketLocalFileUrl(raw: string): { path: string; cwd?: string } | 
   }
   try {
     const u = new URL(raw);
-    const p = u.searchParams.get("path")?.trim();
+    const p = normalizeFileUriPath(u.searchParams.get("path") ?? "");
     if (!p) return null;
     const cwd = u.searchParams.get("cwd")?.trim() || undefined;
     return { path: p, ...(cwd ? { cwd } : {}) };
   } catch {
     return null;
   }
+}
+
+function classifyMediaSrcKind(src: string): string {
+  if (src.startsWith("http://127.0.0.1:") || src.startsWith("http://localhost:")) return "loopback";
+  if (src.startsWith("pocket-local://") || src.startsWith("http://pocket-local.localhost/")) return "pocket-local";
+  if (src.startsWith("blob:")) return "blob";
+  if (/^https?:\/\//i.test(src)) return "http";
+  return "other";
 }
 
 const SPEED_OPTIONS: SelectOption[] = [
@@ -512,6 +522,8 @@ export function PocketVideoPlayer({
           playsInline
           preload="metadata"
           onError={(e) => {
+            const errCode = e.currentTarget.error?.code;
+            const errMsg = e.currentTarget.error?.message || "";
             const parsed = !upgradedLoopbackRef.current ? parsePocketLocalFileUrl(resolvedSrc) : null;
             if (parsed && native.available()) {
               upgradedLoopbackRef.current = true;
@@ -521,15 +533,27 @@ export function PocketVideoPlayer({
                   setResolvedSrc(httpUrl);
                   return;
                 }
+                log("warn", "media.video", "video loopback fallback failed", {
+                  code: errCode ?? null,
+                  message: errMsg || undefined,
+                  srcKind: classifyMediaSrcKind(resolvedSrc),
+                  title: title || undefined,
+                });
                 setHasError(true);
                 setWaiting(false);
-                onError?.(e.currentTarget.error?.code);
+                onError?.(errCode);
               });
               return;
             }
+            log("warn", "media.video", "video decode/load failed", {
+              code: errCode ?? null,
+              message: errMsg || undefined,
+              srcKind: classifyMediaSrcKind(resolvedSrc),
+              title: title || undefined,
+            });
             setHasError(true);
             setWaiting(false);
-            onError?.(e.currentTarget.error?.code);
+            onError?.(errCode);
           }}
         />
         {hasError ? (

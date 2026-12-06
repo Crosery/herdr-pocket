@@ -53,10 +53,30 @@
 .pk-video-badge-center.err {
   width: auto;
   height: auto;
-  max-width: 80%;
+  max-width: 82%;
   padding: 10px 16px;
   border-radius: 10px;
+  gap: 10px;
+  flex-wrap: wrap;
+  pointer-events: auto;
   font-size: calc(13px * var(--ts, 1));
+}
+
+.pk-video-badge-center.err .pk-vc-btn {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pk-video-badge-center.err .pk-vc-btn:hover {
+  background: rgba(255, 255, 255, 0.24);
+  border-color: rgba(255, 255, 255, 0.45);
 }
 
 .pk-video-badge-center.pulse {

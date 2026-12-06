@@ -38,7 +38,20 @@ export function cleanMobileAttachmentLine(line: string): string {
       }
     }
   }
-  return withoutUrlQueryOrHash.replace(/^file:\/\//i, "").trim();
+  if (/^file:\/\//i.test(withoutUrlQueryOrHash)) {
+    let body = withoutUrlQueryOrHash.slice("file://".length);
+    if (/^localhost\//i.test(body)) body = body.slice("localhost".length);
+    try {
+      body = decodeURIComponent(body);
+    } catch {
+      // Keep raw string when percent-encoding is malformed.
+    }
+    if (/^\/[A-Za-z]:(?:\/|\\|$)/.test(body)) {
+      body = body.slice(1);
+    }
+    return body.trim();
+  }
+  return withoutUrlQueryOrHash.trim();
 }
 
 /** True when a file path or attachment line points to a supported video file. */
