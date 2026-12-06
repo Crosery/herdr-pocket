@@ -42,6 +42,7 @@ export {
 export interface SendPromptOptions {
   harness?: string;
   seenUserRowIds?: readonly string[];
+  baselineRowIds?: readonly string[];
 }
 
 export type DeliveryMode = "auto" | "steer" | "interrupt";
@@ -792,6 +793,7 @@ function createOutgoingEntry(
     ...(placeholders ? { attachmentPlaceholders: placeholders } : {}),
     ...(harness ? { harness } : {}),
     ...(opts?.seenUserRowIds?.length ? { seenUserRowIds: opts.seenUserRowIds } : {}),
+    ...(opts?.baselineRowIds !== undefined ? { baselineRowIds: opts.baselineRowIds } : {}),
     attachedCount: attachments.length,
     attachedNames: attachments.map((a) => a.name),
     ts: Date.now(),
@@ -844,9 +846,14 @@ export function dismissOutgoingSend(agentKey: string, sendId: string): void {
   updateOutgoing(agentKey, (list) => list.filter((s) => s.id !== sendId));
 }
 
-export function pruneOutgoingSends(agentKey: string, dropIds: string[]): void {
+export function pruneOutgoingSends(
+  agentKey: string,
+  dropIds: string[],
+  claimedRowIds?: readonly string[],
+): void {
   if (!dropIds.length) return;
   const drop = new Set(dropIds);
+  const claimed = claimedRowIds?.filter(Boolean) ?? [];
   const cur = chatQueueStore.get().outgoingByAgent[agentKey] ?? EMPTY_OUTGOING;
   let hasDrop = false;
   for (const item of cur) {
@@ -856,7 +863,17 @@ export function pruneOutgoingSends(agentKey: string, dropIds: string[]): void {
     }
   }
   if (!hasDrop) return;
-  updateOutgoing(agentKey, (list) => list.filter((s) => !drop.has(s.id)));
+  updateOutgoing(agentKey, (list) =>
+    list
+      .filter((s) => !drop.has(s.id))
+      .map((s) => {
+        if (!claimed.length) return s;
+        // Record claimed user row IDs in `seenUserRowIds` (echo exclusion ONLY) without mutating
+        // `baselineRowIds` (causal ordering snapshot at send creation time).
+        const nextSeen = Array.from(new Set([...(s.seenUserRowIds ?? []), ...claimed]));
+        return { ...s, seenUserRowIds: nextSeen };
+      }),
+  );
 }
 
 export function enqueuePrompt(

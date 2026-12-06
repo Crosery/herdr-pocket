@@ -73,6 +73,12 @@ import { localHostIdStore, refreshLocalHostIdFast } from "../lib/fonts";
 import { native } from "../lib/native";
 import { jumpToNextAttentionItem, startAttentionCenter } from "../lib/attentionCenter";
 import { refreshHostSpaces, rpcCall } from "../lib/relay";
+import {
+  failCmdTTrace,
+  markCmdTOptimisticPaint,
+  markCmdTRpcDone,
+  startCmdTTrace,
+} from "../lib/perfTelemetry";
 import { registerOptimisticAgent } from "../lib/optimisticAgents";
 import { checkForUpdate } from "../lib/updates";
 import { agentSpace, allAgents, liveStore, settingsStore, spacedTitle, updateSettings, agentTitle } from "../lib/store";
@@ -101,6 +107,7 @@ import {
   activeTabIdForSpace,
   closeBrowserHub,
   closeSettingsFrame,
+  closeTab,
   cycleTab,
   detachPaneToTab,
   equalizeTabSplits,
@@ -112,6 +119,7 @@ import {
   openSettingsFrame,
   openWebTab,
   renameSpaceInShellStore,
+  replaceAgentTabInPlace,
   setActiveTab,
   setPalette,
   setPaneAgentMode,
@@ -701,6 +709,25 @@ export function DesktopShell({
       // Path 1: For remote hosts, splitting an existing synced Herdr pane delegates to `herdr.command pane.split`.
       // On this local Mac, spawn directly via `localTermCreateShell` (<10ms) and push layout via `localHerdrDocSet`.
       const isLocalDesktop = isTauri() && native.available() && Boolean(localHostId && hostId === localHostId);
+      const linkKind = isLocalDesktop
+        ? "local"
+        : (liveStore.get().directMeta[hostId]?.linkKind ?? "relay");
+      const cmdTStartedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+      const cmdTTraceId = startCmdTTrace({
+        hostId,
+        remote: !isLocalDesktop,
+        split: Boolean(splitTarget),
+        linkKind,
+        startedAt: cmdTStartedAt,
+      });
+      const scheduleOptimisticPaintMark = () => {
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => markCmdTOptimisticPaint(cmdTTraceId));
+        } else {
+          markCmdTOptimisticPaint(cmdTTraceId);
+        }
+      };
+
       const canUseHerdrPaneSplit = Boolean(
         !isLocalDesktop &&
           splitTarget &&
@@ -714,6 +741,7 @@ export function DesktopShell({
       );
       if (canUseHerdrPaneSplit && splitTarget && targetTab && targetLeaf) {
         try {
+          const splitRpcT0 = typeof performance !== "undefined" ? performance.now() : Date.now();
           const cmdRes = await rpcCall(
             hostId,
             "herdr.command",
@@ -729,8 +757,15 @@ export function DesktopShell({
             const termId = rawTerm.includes("/") ? rawTerm.split("/").pop()! : rawTerm;
             const key = `${hostId}/hc:${termId}`;
             const newPaneId = typeof payload.pane === "string" && payload.pane.trim() ? payload.pane.trim() : undefined;
+            const splitRpcMs = (typeof performance !== "undefined" ? performance.now() : Date.now()) - splitRpcT0;
             addOptimisticShell(key, termId, spaceName || undefined, folder || undefined);
             placePane(key, spaceName || undefined, newPaneId, termId);
+            scheduleOptimisticPaintMark();
+            markCmdTRpcDone(cmdTTraceId, {
+              agentKey: key,
+              rpcMs: splitRpcMs,
+              linkKind: liveStore.get().directMeta[hostId]?.linkKind ?? linkKind,
+            });
             refreshHostSpaces(hostId);
             return;
           }
@@ -741,6 +776,7 @@ export function DesktopShell({
       const tryLocalShellCreate = async (): Promise<boolean> => {
         if (!isLocalDesktop) return false;
         try {
+          const localT0 = typeof performance !== "undefined" ? performance.now() : Date.now();
           const resolvedFolder = folder;
           const spaceId = matchedKnownSpace?.id;
           const localDocTabId =
@@ -758,6 +794,7 @@ export function DesktopShell({
             tabId: splitTarget ? targetTab?.docTabId : localDocTabId,
           });
           const key = `${hostId}/hc:${created.terminal}`;
+          const localRpcMs = (typeof performance !== "undefined" ? performance.now() : Date.now()) - localT0;
           addOptimisticShell(key, created.terminal, spaceName || undefined, created.cwd || resolvedFolder || undefined);
           placePane(
             key,
@@ -766,6 +803,8 @@ export function DesktopShell({
             created.terminal,
             spaceId ? { spaceId, ...(localDocTabId ? { tabId: localDocTabId } : {}) } : undefined,
           );
+          scheduleOptimisticPaintMark();
+          markCmdTRpcDone(cmdTTraceId, { agentKey: key, rpcMs: localRpcMs, linkKind: "local" });
           if (!splitTarget && spaceId) {
             void flushHostNow(hostId);
           }
@@ -781,35 +820,125 @@ export function DesktopShell({
         if (await tryLocalShellCreate()) return;
       }
 
+      // Remote non-split Cmd+T: open an optimistic shell tab immediately (<16ms UI response) before
+      // awaiting `agent.create`, then swap its key in place once hostd returns the real terminal id.
+      const pendingKey = !splitTarget ? `${hostId}/pending:${cmdTTraceId}` : null;
+      const removePendingShell = () => {
+        if (!pendingKey) return;
+        liveStore.set((prev) => {
+          const list = prev.agents[hostId];
+          if (!list || !list.some((a) => a.key === pendingKey)) return prev;
+          return {
+            ...prev,
+            agents: { ...prev.agents, [hostId]: list.filter((a) => a.key !== pendingKey) },
+            rev: prev.rev + 1,
+          };
+        });
+      };
+      if (pendingKey) {
+        if (spaceName) {
+          const targetSpaceKey = `${hostId}\u0000${spaceName}`;
+          if (shellStore.get().selectedSpace !== targetSpaceKey) {
+            setSelectedSpace(targetSpaceKey, lookup, liveStore.get().spaces);
+          }
+        }
+        addOptimisticShell(pendingKey, `pending-${cmdTTraceId}`, spaceName || undefined, folder || undefined);
+        openAgentTab(pendingKey, "term", {
+          followSpace: true,
+          ...(matchedKnownSpace?.id
+            ? {
+                docMeta: {
+                  docHostId: hostId,
+                  docSpaceId: matchedKnownSpace.id,
+                  docSpaceName: matchedKnownSpace.name || spaceName || "",
+                },
+              }
+            : {}),
+        });
+        scheduleOptimisticPaintMark();
+      }
+
       try {
-        const spRes = !matchedKnownSpace?.id ? await rpcCall(hostId, "spaces.list", {}, 6_000).catch(() => null) : null;
+        // Avoid redundant serial `spaces.list` (which can stall 1.2-2.5s on remote hosts) whenever we
+        // already know a space id, space name, or working folder from in-memory state.
+        let spacesRpcMs = 0;
+        let spRes: { spaces?: typeof hostSpacesList; folders?: string[] } | null = null;
+        if (!matchedKnownSpace?.id && !spaceName && !folder) {
+          const spT0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+          spRes = await rpcCall(hostId, "spaces.list", {}, 6_000).catch(() => null);
+          spacesRpcMs = (typeof performance !== "undefined" ? performance.now() : Date.now()) - spT0;
+        }
         const spacesForMatch = spRes?.spaces?.length ? spRes.spaces : hostSpacesList;
         const matchedSpace = spaceName
           ? spacesForMatch.find((sp) => sp.name === spaceName)
           : (matchedKnownSpace ?? spacesForMatch.find((sp) => sp.active) ?? spacesForMatch[0]);
         const spaceId = matchedSpace?.id ?? matchedKnownSpace?.id;
-        const resolvedFolder = folder || matchedSpace?.folder || spRes?.folders[0];
+        const resolvedFolder = folder || matchedSpace?.folder || spRes?.folders?.[0];
+        const createRpcT0 = typeof performance !== "undefined" ? performance.now() : Date.now();
         const created = await rpcCall(
           hostId,
           "agent.create",
           {
             space: spaceId || undefined,
             ...(!spaceId && spaceName ? { spaceName } : {}),
-            folder: spaceId ? undefined : resolvedFolder || undefined,
+            // Always forward known `folder` even when `spaceId` is set so hostd skips `herdr-app ls` folder lookup.
+            folder: resolvedFolder || undefined,
             launcher: "shell",
           },
           20_000,
         );
+        const createRpcMs = (typeof performance !== "undefined" ? performance.now() : Date.now()) - createRpcT0;
         const resolvedWhere = matchedSpace?.name || spaceName || undefined;
         addOptimisticShell(created.agent, created.terminal, resolvedWhere, resolvedFolder || undefined);
-        placePane(created.agent, resolvedWhere, undefined, created.terminal, {
-          spaceId: created.space || spaceId,
-          ...(created.tab ? { tabId: created.tab } : {}),
+        const resolvedSpaceId = created.space || spaceId;
+        if (pendingKey) {
+          if (created.terminal) {
+            registerPendingTabPlacement(hostId, {
+              terminalId: created.terminal,
+              agentKey: created.agent,
+              ...(resolvedSpaceId ? { docSpaceId: resolvedSpaceId } : {}),
+              ...(resolvedWhere !== undefined ? { docSpaceName: resolvedWhere } : {}),
+              ...(created.tab ? { docTabId: created.tab } : {}),
+              mode: "term",
+            });
+          }
+          replaceAgentTabInPlace(
+            pendingKey,
+            created.agent,
+            "term",
+            resolvedSpaceId
+              ? {
+                  docHostId: hostId,
+                  docSpaceId: resolvedSpaceId,
+                  docSpaceName: resolvedWhere ?? "",
+                  ...(created.tab ? { docTabId: created.tab } : {}),
+                }
+              : undefined,
+          );
+          removePendingShell();
+        } else {
+          placePane(created.agent, resolvedWhere, undefined, created.terminal, {
+            spaceId: resolvedSpaceId,
+            ...(created.tab ? { tabId: created.tab } : {}),
+          });
+          scheduleOptimisticPaintMark();
+        }
+        markCmdTRpcDone(cmdTTraceId, {
+          agentKey: created.agent,
+          rpcMs: createRpcMs,
+          spacesRpcMs,
+          linkKind: liveStore.get().directMeta[hostId]?.linkKind ?? linkKind,
         });
         void pullHostDocNow(hostId);
         refreshHostSpaces(hostId);
       } catch (e) {
+        if (pendingKey) {
+          const pendingTab = shellStore.get().tabs.find((t) => t.kind === "agent" && t.agentKey === pendingKey);
+          if (pendingTab) closeTab(pendingTab.id);
+          removePendingShell();
+        }
         if (isLocalDesktop && (await tryLocalShellCreate())) return;
+        failCmdTTrace(cmdTTraceId, (e as Error)?.message || "create_failed");
         toast((e as Error).message, true);
       }
     },

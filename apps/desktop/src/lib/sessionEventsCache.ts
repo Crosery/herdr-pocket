@@ -220,6 +220,125 @@ export function getSessionEventsCacheStats(): { sessions: number; totalEvents: n
   return { sessions: cache.size, totalEvents };
 }
 
+export interface TermToChatPrewarmInput {
+  activeMode: "chat" | "term";
+  visible: boolean;
+  isShell: boolean;
+  exitedToShell: boolean;
+  sessionKey: string | null | undefined;
+  hostSources?: readonly string[];
+  hasCached: boolean;
+}
+
+/** True when viewing a non-shell agent in Terminal mode should silently pre-warm `session.events` for 0ms `term -> chat`. */
+export function shouldPrewarmTermToChat(input: TermToChatPrewarmInput): boolean {
+  if (!input.visible || input.activeMode !== "term") return false;
+  if (input.isShell || input.exitedToShell) return false;
+  if (!input.sessionKey || !input.sessionKey.trim()) return false;
+  if (input.hostSources && input.hostSources.length > 0 && !input.hostSources.includes("uniflo")) {
+    return false;
+  }
+  return !input.hasCached;
+}
+
+export interface ChatLoadPlanInput {
+  sessionStreamPaused: boolean;
+  isShell: boolean;
+  exitedToShell: boolean;
+  sessionKey: string | null | undefined;
+  hostSources?: readonly string[];
+  hasCachedEvents: boolean;
+  currentEventsLen: number;
+}
+
+export interface ChatLoadPlan {
+  hydrateFromCache: boolean;
+  triggerOnDemandBind: boolean;
+  unifloOffline: boolean;
+}
+
+/**
+ * Computes the ChatUI load strategy when entering or refreshing Chat mode:
+ * - Always hydrates synchronously from SWR cache whenever `currentEventsLen === 0` (including first `term -> chat` flip!).
+ * - When `sessionKey` is missing on a non-shell agent:
+ *   - If host explicitly reports `sources` without `"uniflo"`, surfaces `unifloOffline` immediately instead of hanging 20s.
+ *   - Otherwise triggers immediate on-demand `session.events` RPC (which drives hostd's `sessionOf()` bind).
+ */
+export function resolveChatLoadPlan(input: ChatLoadPlanInput): ChatLoadPlan {
+  if (input.sessionStreamPaused) {
+    return { hydrateFromCache: false, triggerOnDemandBind: false, unifloOffline: false };
+  }
+  const hasSessionKey = Boolean(input.sessionKey && input.sessionKey.trim());
+  const unifloExplicitlyOffline = Boolean(
+    !input.isShell &&
+      !input.exitedToShell &&
+      input.hostSources &&
+      input.hostSources.length > 0 &&
+      !input.hostSources.includes("uniflo"),
+  );
+  const hydrateFromCache = hasSessionKey && input.hasCachedEvents && input.currentEventsLen === 0;
+  const triggerOnDemandBind =
+    !hasSessionKey && !input.isShell && !input.exitedToShell && !unifloExplicitlyOffline;
+  return {
+    hydrateFromCache,
+    triggerOnDemandBind,
+    unifloOffline: unifloExplicitlyOffline && !hasSessionKey,
+  };
+}
+
+export type ChatEmptyNoticeKind =
+  | "none"
+  | "uniflo_offline"
+  | "loading_history"
+  | "binding_session"
+  | "session_ended"
+  | "empty";
+
+export interface ChatEmptyNoticeInput {
+  hasAnyRenderedRows: boolean;
+  isPlainShellChat: boolean;
+  activeSub: boolean;
+  sessionEnded: boolean;
+  exitedToShell: boolean;
+  sessionKey: string | null | undefined;
+  hostSources?: readonly string[];
+  isInitialLoading: boolean;
+  isBindingSession: boolean;
+  agentStatus: string | undefined;
+  awaitingReply: boolean;
+  hasSending: boolean;
+}
+
+/**
+ * Classifies what notice should appear when the ChatUI timeline has zero rendered rows,
+ * eliminating the silent 21s blank white canvas when switching `Terminal -> ChatUI` on a working agent.
+ */
+export function classifyChatEmptyNotice(input: ChatEmptyNoticeInput): ChatEmptyNoticeKind {
+  if (input.hasAnyRenderedRows) return "none";
+  if (input.activeSub) {
+    return input.isInitialLoading ? "loading_history" : "empty";
+  }
+  if (input.sessionEnded || (input.exitedToShell && !input.sessionKey)) {
+    return "session_ended";
+  }
+  if (!input.isPlainShellChat && !input.sessionKey) {
+    const unifloExplicitlyOffline = Boolean(
+      input.hostSources && input.hostSources.length > 0 && !input.hostSources.includes("uniflo"),
+    );
+    if (unifloExplicitlyOffline) return "uniflo_offline";
+    if (input.isBindingSession || input.isInitialLoading || input.agentStatus === "working") {
+      return "binding_session";
+    }
+  }
+  if (input.isInitialLoading) {
+    return "loading_history";
+  }
+  if (input.agentStatus === "working" || input.awaitingReply || input.hasSending) {
+    return "none";
+  }
+  return "empty";
+}
+
 export type SessionEventsFetcher = (
   deviceId: string,
   agentKey: string,

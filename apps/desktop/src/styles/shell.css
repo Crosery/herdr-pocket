@@ -255,13 +255,16 @@
 }
 
 .v3-space .hover-only {
-  display: none;
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .v3-space:hover .hover-only,
 .v3-space:focus-within .hover-only {
-  display: inline-grid;
   visibility: visible;
+  opacity: 1;
+  pointer-events: auto;
 }
 
 /* Sidebar -------------------------------------------------------------------------------------------------------------------------------- */
@@ -1160,7 +1163,59 @@
   overflow: hidden;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
+}
+
+.v3-agent-space-group {
+  flex: 0 1 auto;
+  min-width: 36px;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--v3-muted);
+  font-weight: 500;
+}
+
+.v3-agent-space-name {
+  min-width: 0;
+}
+
+.v3-agent-meta-sep {
+  flex: none;
+  color: var(--v3-dim);
+  opacity: 0.55;
+  font-weight: 600;
+}
+
+.v3-dev-inline {
+  flex: 0 1 auto;
+  min-width: 24px;
+  max-width: 64px;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.v3-dev-inline.is-local {
+  color: var(--mint-text);
+}
+
+.v3-dev-inline.is-remote {
+  color: var(--lav-text);
+}
+
+.v3-win-glyph.is-page-subtle {
+  padding: 0 2px;
+  background: transparent;
+  border: none;
+  color: var(--v3-dim);
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 550;
 }
 
 .v3-agent-sub-end {

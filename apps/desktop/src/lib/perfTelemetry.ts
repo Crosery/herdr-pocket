@@ -453,3 +453,227 @@ export function startDesktopPerfTelemetry(): () => void {
     longTaskObserver = null;
   };
 }
+
+// ---------------------------------------------------------------------------
+// Cmd+T End-to-End Latency Telemetry (`perf.cmd_t`, uploaded to Relay logs)
+// ---------------------------------------------------------------------------
+
+export interface CmdTTraceRecord {
+  traceId: string;
+  hostId: string;
+  remote: boolean;
+  split: boolean;
+  linkKind: string;
+  agentKey: string | null;
+  startedAt: number;
+  optimisticPaintMs: number | null;
+  spacesRpcMs: number;
+  rpcMs: number | null;
+  hostSpawnMs: number | null;
+  attachMs: number | null;
+  firstPaintMs: number | null;
+  totalMs: number;
+  ok: boolean;
+  error?: string;
+}
+
+interface ActiveCmdTTrace {
+  record: CmdTTraceRecord;
+  rpcDoneAt: number | null;
+  attachedAt: number | null;
+  flushed: boolean;
+  safetyTimer: ReturnType<typeof setTimeout> | null;
+}
+
+const CMD_T_SAFETY_FLUSH_MS = 12_000;
+const CMD_T_HISTORY_CAP = 40;
+let cmdTSeq = 0;
+const activeCmdTById = new Map<string, ActiveCmdTTrace>();
+const activeCmdTByAgent = new Map<string, ActiveCmdTTrace>();
+const recentCmdTTraces: CmdTTraceRecord[] = [];
+
+function perfNowMs(): number {
+  return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+}
+
+function flushCmdTTrace(entry: ActiveCmdTTrace, ok: boolean, error?: string): CmdTTraceRecord {
+  if (entry.flushed) return entry.record;
+  entry.flushed = true;
+  if (entry.safetyTimer) {
+    clearTimeout(entry.safetyTimer);
+    entry.safetyTimer = null;
+  }
+  activeCmdTById.delete(entry.record.traceId);
+  if (entry.record.agentKey && activeCmdTByAgent.get(entry.record.agentKey) === entry) {
+    activeCmdTByAgent.delete(entry.record.agentKey);
+  }
+  const now = perfNowMs();
+  entry.record.ok = ok;
+  if (error) entry.record.error = error.slice(0, 160);
+  entry.record.totalMs = Math.max(0, Math.round(now - entry.record.startedAt));
+  recentCmdTTraces.push({ ...entry.record });
+  if (recentCmdTTraces.length > CMD_T_HISTORY_CAP) {
+    recentCmdTTraces.splice(0, recentCmdTTraces.length - CMD_T_HISTORY_CAP);
+  }
+  const r = entry.record;
+  const payload = {
+    totalMs: r.totalMs,
+    optimisticPaintMs: r.optimisticPaintMs,
+    spacesRpcMs: r.spacesRpcMs,
+    rpcMs: r.rpcMs,
+    hostSpawnMs: r.hostSpawnMs,
+    attachMs: r.attachMs,
+    firstPaintMs: r.firstPaintMs,
+    remote: r.remote,
+    split: r.split,
+    linkKind: r.linkKind,
+    hostId: r.hostId,
+    ok: r.ok,
+    ...(r.error ? { error: r.error } : {}),
+  };
+  const msg = `cmd_t ${r.remote ? "remote" : "local"} total=${r.totalMs}ms (opt=${r.optimisticPaintMs ?? "n/a"}ms, rpc=${r.rpcMs ?? "n/a"}ms, attach=${r.attachMs ?? "n/a"}ms, paint=${r.firstPaintMs ?? "n/a"}ms, link=${r.linkKind})`;
+  if (!r.ok || r.totalMs >= 800) {
+    logger.warn("perf.cmd_t", msg, payload);
+  } else {
+    logger.info("perf.cmd_t", msg, payload);
+  }
+  return entry.record;
+}
+
+/** Begins an end-to-end `Cmd+T` latency trace from keydown/click entry. */
+export function startCmdTTrace(opts: {
+  hostId: string;
+  remote: boolean;
+  split?: boolean;
+  linkKind: string;
+  startedAt?: number;
+}): string {
+  const traceId = `cmdt-${++cmdTSeq}`;
+  const startedAt = opts.startedAt ?? perfNowMs();
+  const entry: ActiveCmdTTrace = {
+    record: {
+      traceId,
+      hostId: opts.hostId,
+      remote: opts.remote,
+      split: Boolean(opts.split),
+      linkKind: opts.linkKind,
+      agentKey: null,
+      startedAt,
+      optimisticPaintMs: null,
+      spacesRpcMs: 0,
+      rpcMs: null,
+      hostSpawnMs: null,
+      attachMs: null,
+      firstPaintMs: null,
+      totalMs: 0,
+      ok: false,
+    },
+    rpcDoneAt: null,
+    attachedAt: null,
+    flushed: false,
+    safetyTimer: null,
+  };
+  entry.safetyTimer = setTimeout(() => {
+    flushCmdTTrace(entry, Boolean(entry.record.agentKey), entry.record.agentKey ? undefined : "first_paint_timeout");
+  }, CMD_T_SAFETY_FLUSH_MS);
+  activeCmdTById.set(traceId, entry);
+  return traceId;
+}
+
+/** Records when the optimistic tab/pane appeared on screen (target <16ms). */
+export function markCmdTOptimisticPaint(traceId: string, now?: number): void {
+  const entry = activeCmdTById.get(traceId);
+  if (!entry || entry.flushed || entry.record.optimisticPaintMs !== null) return;
+  entry.record.optimisticPaintMs = Math.max(0, Math.round((now ?? perfNowMs()) - entry.record.startedAt));
+}
+
+/** Records completion of the spawn RPC (`agent.create` / `localTermCreateShell` / `pane.split`) and binds `agentKey`. */
+export function markCmdTRpcDone(
+  traceId: string,
+  opts: { agentKey: string; rpcMs: number; hostSpawnMs?: number | null; spacesRpcMs?: number; linkKind?: string },
+): void {
+  const entry = activeCmdTById.get(traceId);
+  if (!entry || entry.flushed) return;
+  entry.rpcDoneAt = perfNowMs();
+  entry.record.agentKey = opts.agentKey;
+  entry.record.rpcMs = Math.max(0, Math.round(opts.rpcMs));
+  if (opts.hostSpawnMs !== undefined) {
+    entry.record.hostSpawnMs = opts.hostSpawnMs === null ? null : Math.max(0, Math.round(opts.hostSpawnMs));
+  }
+  if (opts.spacesRpcMs !== undefined) {
+    entry.record.spacesRpcMs = Math.max(0, Math.round(opts.spacesRpcMs));
+  }
+  if (opts.linkKind) entry.record.linkKind = opts.linkKind;
+  activeCmdTByAgent.set(opts.agentKey, entry);
+}
+
+/** Records when `TerminalSurface` attaches to the live PTY stream for `agentKey`. */
+export function markCmdTTerminalAttached(agentKey: string, now?: number): void {
+  const entry = activeCmdTByAgent.get(agentKey);
+  if (!entry || entry.flushed || entry.attachedAt !== null) return;
+  const ts = now ?? perfNowMs();
+  entry.attachedAt = ts;
+  const base = entry.rpcDoneAt ?? entry.record.startedAt;
+  entry.record.attachMs = Math.max(0, Math.round(ts - base));
+}
+
+/** Records first terminal frame/bytes painted and flushes the `perf.cmd_t` telemetry entry. */
+export function completeCmdTFirstPaint(agentKey: string, now?: number): CmdTTraceRecord | null {
+  const entry = activeCmdTByAgent.get(agentKey);
+  if (!entry || entry.flushed) return null;
+  const ts = now ?? perfNowMs();
+  if (entry.attachedAt === null) {
+    entry.attachedAt = ts;
+    const base = entry.rpcDoneAt ?? entry.record.startedAt;
+    entry.record.attachMs = Math.max(0, Math.round(ts - base));
+  }
+  entry.record.firstPaintMs = Math.max(0, Math.round(ts - entry.record.startedAt));
+  return flushCmdTTrace(entry, true);
+}
+
+/** Marks a `Cmd+T` trace as failed and flushes telemetry immediately. */
+export function failCmdTTrace(traceId: string, error: string): CmdTTraceRecord | null {
+  const entry = activeCmdTById.get(traceId);
+  if (!entry || entry.flushed) return null;
+  return flushCmdTTrace(entry, false, error);
+}
+
+/** Returns recent completed `perf.cmd_t` traces (for diagnostics & automated tests). */
+export function getRecentCmdTTraces(): readonly CmdTTraceRecord[] {
+  return recentCmdTTraces;
+}
+
+/** Clears active and historical `perf.cmd_t` state (for tests). */
+export function resetCmdTTracesForTest(): void {
+  for (const e of activeCmdTById.values()) {
+    if (e.safetyTimer) clearTimeout(e.safetyTimer);
+  }
+  activeCmdTById.clear();
+  activeCmdTByAgent.clear();
+  recentCmdTTraces.length = 0;
+}
+
+export interface PortOpenUiState {
+  openingPort: number | null;
+  statusText: string | null;
+}
+
+/**
+ * Pure synchronous state transition when the user clicks a port entry to preview:
+ * guarantees immediate (<16ms) UI feedback BEFORE any remote tunnel/portal RPC settles.
+ */
+export function transitionPortOpenState(
+  prev: PortOpenUiState,
+  event: { type: "start"; port: number; remote: boolean } | { type: "finish"; port: number },
+): PortOpenUiState {
+  if (event.type === "start") {
+    return {
+      openingPort: event.port,
+      statusText: event.remote ? `正在连接端口 :${event.port}…` : `正在打开 :${event.port}…`,
+    };
+  }
+  if (prev.openingPort === event.port) {
+    return { openingPort: null, statusText: null };
+  }
+  return prev;
+}

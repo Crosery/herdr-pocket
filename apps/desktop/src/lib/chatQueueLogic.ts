@@ -22,6 +22,12 @@ export interface OutgoingSendLike {
   harness?: string;
   /** Snapshot of persisted user row IDs already present before this send was created (prevents historical false-matches). */
   seenUserRowIds?: readonly string[];
+  /**
+   * Snapshot of ALL persisted timeline row IDs already present when this send was created
+   * (including explicit `[]` when the timeline was empty). Serves as a clock-skew-proof positional
+   * fence (`-600s` to `+600s`) for both echo dedup and live-step interleaving.
+   */
+  baselineRowIds?: readonly string[];
   ts: number;
   state: "sending" | "sent" | "queued_terminal" | "failed";
 }
@@ -75,6 +81,7 @@ export function isAgentTurnBusy(
 }
 
 const ECHO_PRE_SLACK_MS = 5_000;
+const LEGACY_DUP_CLAIM_WINDOW_MS = 15_000;
 const SLASH_PRE_SLACK_MS = 10_000;
 const SENT_TTL_MS = 3 * 60_000;
 const SLASH_SENT_TTL_MS = 8_000;
@@ -156,15 +163,83 @@ function rowHasUploadedPath(row: Extract<ChatRow, { kind: "user" }>, uploadedPat
   return false;
 }
 
+const MEDIA_OR_FILE_PATH_RE =
+  /(?:file:\/\/[^\s"'`<>]+|@?(?:\/|[A-Za-z]:\\|~\/)(?:[^\s"'`<>]|\\ )+\.(?:png|jpe?g|gif|webp|bmp|avif|svg|heic|mp4|mov|webm|mkv|m4v|pdf|txt|md|json|csv|zip|tar|gz|log|ya?ml|toml|ts|tsx|js|jsx|py|rs|go|sh|docx?|xlsx?|pptx?))(?=$|[\s,;)】）\]"'`])/gi;
+const INLINE_MEDIA_TAG_RE =
+  /(?:!\[[^\]]*\]\([^)]+\)|\[(?:Image|image|图片|附件|Attached|File|Video|视频)(?:\s*#?\d+|\s+[^\]]{0,80})?\])/g;
+
+/**
+ * Strips appended uploaded media/file paths, `file://` URIs, markdown image links, and attachment
+ * tag stubs so optimistic caption text matches persisted Uniflo `user_message.text` reliably.
+ */
+export function stripMediaAndFilePaths(raw: string, uploadedPaths?: readonly string[]): string {
+  let s = unescapeShellPath(raw ?? "");
+  if (uploadedPaths?.length) {
+    for (const p of uploadedPaths) {
+      const clean = p.trim();
+      if (!clean) continue;
+      const variants = [
+        `file://${clean}`,
+        `"${clean}"`,
+        `'${clean}'`,
+        `@${clean}`,
+        clean,
+      ];
+      for (const v of variants) {
+        if (s.includes(v)) {
+          s = s.split(v).join(" ");
+        }
+      }
+    }
+  }
+  s = stripAttachmentPlaceholders(s);
+  s = s.replace(INLINE_MEDIA_TAG_RE, " ");
+  s = s.replace(MEDIA_OR_FILE_PATH_RE, " ");
+  // Clean up leftover bare quotes/bullets from stripped attachment lines
+  s = s
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\s*(?:[-*•]\s*)?["']?\s*["']?\s*$/, "").trim())
+    .filter(Boolean)
+    .join("\n");
+  return s.replace(/\s+/g, " ").trim();
+}
+
+function hasMediaOrFileToken(raw: string): boolean {
+  const s = unescapeShellPath(raw ?? "");
+  INLINE_MEDIA_TAG_RE.lastIndex = 0;
+  MEDIA_OR_FILE_PATH_RE.lastIndex = 0;
+  return INLINE_MEDIA_TAG_RE.test(s) || MEDIA_OR_FILE_PATH_RE.test(s);
+}
+
 function outgoingMatchesUserRow(row: Extract<ChatRow, { kind: "user" }>, send: OutgoingSendLike): boolean {
   const said = transcriptForm(row);
   if (outgoingMatchesUserText(said, send)) return true;
   const pathHit = rowHasUploadedPath(row, send.uploadedPaths);
+  const sendStripped = stripMediaAndFilePaths(send.text, send.uploadedPaths);
+  const rowStripped = stripMediaAndFilePaths(said, send.uploadedPaths);
   if (pathHit) {
     // Unique per-upload temp paths (e.g. `.../files/t19g/image-147.png`) identify the exact send even if PTY shifted text.
-    if (!send.text.trim() || !row.text.trim() || approxSameLongText(row.text, send.text)) return true;
+    if (!sendStripped || !rowStripped || sameMessage(rowStripped, sendStripped) || approxSameLongText(rowStripped, sendStripped)) {
+      return true;
+    }
     // Even for short captions, sharing the exact uploaded temp path within the echo window proves it's the same turn.
     if (send.uploadedPaths?.some((p) => hayContainsUniqueUpload(said, p))) return true;
+  }
+  const hasAttachments = send.attachedCount > 0 || Boolean(send.uploadedPaths?.length);
+  if (sendStripped && rowStripped) {
+    if (sameMessage(rowStripped, sendStripped) || approxSameLongText(rowStripped, sendStripped)) {
+      return true;
+    }
+  } else if (!sendStripped && hasAttachments && !rowStripped) {
+    // Image-only / attachment-only send matched against persisted row whose body is purely media paths/tags.
+    if (
+      row.attachedCount > 0 ||
+      row.attachedLines.length > 0 ||
+      pathHit ||
+      hasMediaOrFileToken(said)
+    ) {
+      return true;
+    }
   }
   if (approxSameLongText(row.text, send.text)) return true;
   return false;
@@ -205,6 +280,8 @@ export interface ReconcileOutgoingResult<T extends OutgoingSendLike> {
   unmatched: T[];
   matchedIds: string[];
   expiredIds: string[];
+  /** Persisted user row IDs already matched 1:1 to a send in this pass (prevents double-claiming on intentional repeats). */
+  claimedRowIds?: string[];
   awaitingReply: boolean;
 }
 
@@ -247,11 +324,26 @@ function isHistoricalCompletedUserRow(rows: readonly ChatRow[], userIdx: number,
 }
 
 function attachmentOnlyCanMatchRow(row: Extract<ChatRow, { kind: "user" }>, send: OutgoingSendLike): boolean {
-  if (row.text.trim()) return false;
+  const rowStripped = stripMediaAndFilePaths(transcriptForm(row), send.uploadedPaths);
+  if (rowStripped) return false;
   if (send.uploadedPaths?.length && row.attachedLines.length > 0) {
     return rowHasUploadedPath(row, send.uploadedPaths);
   }
   return true;
+}
+
+function resolveBaselineSet(send: OutgoingSendLike): ReadonlySet<string> | null {
+  if (send.baselineRowIds === undefined && send.seenUserRowIds === undefined) {
+    return null;
+  }
+  const merged = new Set<string>();
+  if (send.baselineRowIds) {
+    for (const id of send.baselineRowIds) merged.add(id);
+  }
+  if (send.seenUserRowIds) {
+    for (const id of send.seenUserRowIds) merged.add(id);
+  }
+  return merged;
 }
 
 /**
@@ -281,28 +373,30 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
       continue;
     }
 
-    const seenWatermark = send.seenUserRowIds?.length ? new Set(send.seenUserRowIds) : null;
+    const baselineSet = resolveBaselineSet(send);
+    const hasPositionalBaseline = baselineSet !== null;
     const isSlash = send.text.trim().startsWith("/");
-    const isAttachmentOnly = !send.text.trim() && send.attachedCount > 0;
+    const isAttachmentOnly = !stripMediaAndFilePaths(send.text, send.uploadedPaths) && (send.attachedCount > 0 || Boolean(send.uploadedPaths?.length));
     let hitIdx = -1;
     const userHit = users.find(({ r, i }) => {
       if (claimed.has(i)) return false;
-      if (seenWatermark?.has(r.id)) return false;
-      const rTs = r.ts ?? 0;
-      if (rTs > 0 && rTs < send.ts - ECHO_PRE_SLACK_MS) return false;
-      if (isHistoricalCompletedUserRow(rows, i, send.ts)) return false;
+      if (baselineSet?.has(r.id)) return false;
+      if (!hasPositionalBaseline) {
+        const rTs = r.ts ?? 0;
+        if (rTs > 0 && rTs < send.ts - ECHO_PRE_SLACK_MS) return false;
+        if (isHistoricalCompletedUserRow(rows, i, send.ts)) return false;
+      }
       return outgoingMatchesUserRow(r, send) || (isAttachmentOnly && attachmentOnlyCanMatchRow(r, send));
     });
     if (userHit) {
       hitIdx = userHit.i;
-    } else if (send.state === "sent" || send.state === "queued_terminal") {
-      // If a duplicate optimistic copy was created for an already-claimed persisted user turn within ±15s,
-      // reconcile it cleanly instead of leaving a ghost duplicate bubble for 3 minutes.
+    } else if (!hasPositionalBaseline && (send.state === "sending" || send.state === "sent" || send.state === "queued_terminal")) {
+      // Legacy callers without positional baseline: collapse accidental duplicate optimistic copies
+      // for an already-claimed persisted user turn within the legacy echo window.
       const dupClaimed = users.find(
         ({ r, i }) =>
           claimed.has(i) &&
-          !seenWatermark?.has(r.id) &&
-          ((r.ts ?? 0) === 0 || Math.abs((r.ts ?? 0) - send.ts) <= 15_000) &&
+          ((r.ts ?? 0) === 0 || Math.abs((r.ts ?? 0) - send.ts) <= LEGACY_DUP_CLAIM_WINDOW_MS) &&
           outgoingMatchesUserRow(r, send),
       );
       if (dupClaimed) {
@@ -400,7 +494,10 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
     }
   }
 
-  return { unmatched, matchedIds, expiredIds, awaitingReply };
+  const claimedRowIds = [...claimed]
+    .map((idx) => rows[idx]?.id)
+    .filter((id): id is string => Boolean(id));
+  return { unmatched, matchedIds, expiredIds, claimedRowIds, awaitingReply };
 }
 
 /**
@@ -444,32 +541,102 @@ export type TimelineItem<T extends OutgoingSendLike> =
   | { kind: "row"; row: ChatRow }
   | { kind: "outgoing"; send: T };
 
-function isRunningRow(row: ChatRow): boolean {
-  return (row.kind === "activity_group" && row.running) || (row.kind === "tool" && row.step.running);
-}
-
 /**
- * Interleaves unconfirmed optimistic `outgoing` sends chronologically inside the active
- * trailing segment (after the last persisted user turn) so short assistant replies over SSE
- * never appear above a just-sent prompt whose persisted page-fetch is still in flight.
- * Terminal-queued sends always stay at the very bottom after active turns.
+ * Interleaves unconfirmed optimistic `outgoing` sends chronologically/causally inside the timeline
+ * so live assistant steps/thinking/replies NEVER render above the triggering prompt under arbitrary
+ * cross-machine clock skew (including ±24 hours and ±1 year).
+ *
+ * Also enforces a final render-layer hard invariant: no non-failed pending send may remain rendered
+ * if a non-baseline persisted `user` row with the same normalized message (post-media-path-strip)
+ * is already present in `rows`.
  */
 export function interleaveOptimisticSends<T extends OutgoingSendLike>(
   rows: ChatRow[],
   unmatched: T[],
+  alreadyClaimedUserRowIds?: readonly string[] | ReadonlySet<string>,
 ): TimelineItem<T>[] {
   if (!unmatched.length) {
     return rows.map((row) => ({ kind: "row", row }));
   }
 
-  const activeSends = unmatched.filter((s) => s.state !== "queued_terminal").sort((a, b) => a.ts - b.ts);
-  const tailQueuedSends = unmatched.filter((s) => s.state === "queued_terminal").sort((a, b) => a.ts - b.ts);
+  // Final render-layer hard invariant: drop any non-failed pending send whose non-baseline
+  // persisted user echo is already present in `rows` (1:1 claim, excluding rows already claimed
+  // by earlier matched sends so intentional consecutive duplicates like "继续" x2 stay intact).
+  const userRows = rows.filter((r): r is Extract<ChatRow, { kind: "user" }> => r.kind === "user");
+  const renderClaimedUsers = new Set<string>(alreadyClaimedUserRowIds ?? []);
+  const guardedUnmatched = unmatched.filter((send) => {
+    if (send.state === "failed") return true;
+    const baselineSet = resolveBaselineSet(send);
+    if (!baselineSet) return true;
+    const isAttachmentOnly =
+      !stripMediaAndFilePaths(send.text, send.uploadedPaths) &&
+      (send.attachedCount > 0 || Boolean(send.uploadedPaths?.length));
+    const dupRow = userRows.find(
+      (r) =>
+        !renderClaimedUsers.has(r.id) &&
+        !baselineSet.has(r.id) &&
+        (outgoingMatchesUserRow(r, send) || (isAttachmentOnly && attachmentOnlyCanMatchRow(r, send))),
+    );
+    if (dupRow) {
+      renderClaimedUsers.add(dupRow.id);
+      return false;
+    }
+    return true;
+  });
+
+  if (!guardedUnmatched.length) {
+    return rows.map((row) => ({ kind: "row", row }));
+  }
+
+  const activeSends = guardedUnmatched.filter((s) => s.state !== "queued_terminal").sort((a, b) => a.ts - b.ts);
+  const tailQueuedSends = guardedUnmatched.filter((s) => s.state === "queued_terminal").sort((a, b) => a.ts - b.ts);
 
   if (!activeSends.length) {
     return [
       ...rows.map((row) => ({ kind: "row" as const, row })),
       ...tailQueuedSends.map((send) => ({ kind: "outgoing" as const, send })),
     ];
+  }
+
+  // Positional baseline fast-path (clock-skew-proof from -600s to +600s):
+  // When every active send carries `baselineRowIds`, place each send immediately AFTER the last
+  // persisted row that was already present when that send was created, so all subsequent live
+  // activity_group / thinking / tool / assistant rows ALWAYS render below the triggering prompt.
+  const allHaveBaselineRows = activeSends.every((s) => s.baselineRowIds !== undefined);
+  if (allHaveBaselineRows) {
+    const insertBeforeIdx = new Map<number, T[]>();
+    const appendAtEnd: T[] = [];
+    let minInsertIdx = 0;
+    for (const send of activeSends) {
+      const baseSet = new Set(send.baselineRowIds!);
+      let lastBaseIdx = -1;
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        if (baseSet.has(rows[i]!.id)) {
+          lastBaseIdx = i;
+          break;
+        }
+      }
+      const targetIdx = Math.max(minInsertIdx, lastBaseIdx + 1);
+      minInsertIdx = targetIdx;
+      if (targetIdx >= rows.length) {
+        appendAtEnd.push(send);
+      } else {
+        const bucket = insertBeforeIdx.get(targetIdx);
+        if (bucket) bucket.push(send);
+        else insertBeforeIdx.set(targetIdx, [send]);
+      }
+    }
+    const out: TimelineItem<T>[] = [];
+    for (let i = 0; i < rows.length; i += 1) {
+      const before = insertBeforeIdx.get(i);
+      if (before) {
+        for (const send of before) out.push({ kind: "outgoing", send });
+      }
+      out.push({ kind: "row", row: rows[i]! });
+    }
+    for (const send of appendAtEnd) out.push({ kind: "outgoing", send });
+    for (const qSend of tailQueuedSends) out.push({ kind: "outgoing", send: qSend });
+    return out;
   }
 
   const firstSendTs = activeSends[0]!.ts;
@@ -520,7 +687,9 @@ export function interleaveOptimisticSends<T extends OutgoingSendLike>(
   for (let i = anchorIdx + 1; i < rows.length; i += 1) {
     const row = rows[i]!;
     const rTs = rowStartTs(row);
-    const allowAtZero = rTs === 0 && !isRunningRow(row);
+    // Allow timestamp-0 live rows after the anchor (including running activity/tool rows) to sit
+    // below the triggering pending send rather than trapping live steps above the user bubble.
+    const allowAtZero = rTs === 0;
     // Allow 1000ms slack for second-truncated transcript timestamps on the same computer.
     while (uIdx < activeSends.length && (allowAtZero || (rTs > 0 && rTs >= activeSends[uIdx]!.ts - 1000))) {
       out.push({ kind: "outgoing", send: activeSends[uIdx]! });
