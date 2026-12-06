@@ -21,7 +21,7 @@ mod mac {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant, SystemTime};
     use tauri::AppHandle;
@@ -37,6 +37,8 @@ mod mac {
     static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
     static CAPTURE_WORKER: OnceLock<Mutex<WorkerSlot>> = OnceLock::new();
     static INPUT_WORKER: OnceLock<Mutex<WorkerSlot>> = OnceLock::new();
+    static CAPTURE_WORKER_PID: AtomicU32 = AtomicU32::new(0);
+    static INPUT_WORKER_PID: AtomicU32 = AtomicU32::new(0);
 
     #[derive(Debug, Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -173,6 +175,14 @@ mod mac {
         Some((code, out_bytes, meta))
     }
 
+    fn worker_pid_slot(slot_cell: &OnceLock<Mutex<WorkerSlot>>) -> &'static AtomicU32 {
+        if std::ptr::eq(slot_cell, &CAPTURE_WORKER) {
+            &CAPTURE_WORKER_PID
+        } else {
+            &INPUT_WORKER_PID
+        }
+    }
+
     fn try_persistent_raw(
         slot_cell: &OnceLock<Mutex<WorkerSlot>>,
         helper: &Path,
@@ -180,6 +190,7 @@ mod mac {
         prefer_bin: bool,
     ) -> Result<Option<(i32, Vec<u8>, String)>, String> {
         let sig = verify_owned_helper(helper)?;
+        let pid_slot = worker_pid_slot(slot_cell);
         let cell = slot_cell.get_or_init(|| Mutex::new(WorkerSlot::default()));
         let Ok(mut slot) = cell.lock() else {
             return Ok(None);
@@ -204,10 +215,14 @@ mod mac {
             };
             if need_respawn {
                 if let Some(old) = slot.worker.take() {
+                    pid_slot.store(0, Ordering::Release);
                     old.stop();
                 }
                 match spawn_worker(helper, sig.clone(), want_bin) {
-                    Ok(w) => slot.worker = Some(w),
+                    Ok(w) => {
+                        pid_slot.store(w.child.id(), Ordering::Release);
+                        slot.worker = Some(w);
+                    }
                     Err(_) => {
                         if want_bin {
                             slot.bin_serve_unsupported_for = Some(sig.clone());
@@ -230,6 +245,7 @@ mod mac {
                 || w.stdin.flush().is_err()
             {
                 if let Some(old) = slot.worker.take() {
+                    pid_slot.store(0, Ordering::Release);
                     old.stop();
                 }
                 continue;
@@ -242,6 +258,7 @@ mod mac {
                     }
                 }
                 if let Some(old) = slot.worker.take() {
+                    pid_slot.store(0, Ordering::Release);
                     old.stop();
                 }
                 slot.bin_serve_unsupported_for = Some(sig.clone());
@@ -252,6 +269,7 @@ mod mac {
             match w.stdout.read_line(&mut resp_line) {
                 Ok(0) | Err(_) => {
                     if let Some(old) = slot.worker.take() {
+                        pid_slot.store(0, Ordering::Release);
                         old.stop();
                     }
                     slot.serve_unsupported_for = Some(sig);
@@ -264,6 +282,7 @@ mod mac {
                     }
                     _ => {
                         if let Some(old) = slot.worker.take() {
+                            pid_slot.store(0, Ordering::Release);
                             old.stop();
                         }
                         slot.serve_unsupported_for = Some(sig);
@@ -627,19 +646,44 @@ mod mac {
         if !RUNNING.swap(false, Ordering::SeqCst) {
             return;
         }
-        for cell in [&CAPTURE_WORKER, &INPUT_WORKER] {
+        // Kill active worker children BEFORE acquiring worker mutexes so an in-flight
+        // `read_line` / `read_bin_packet` gets EOF immediately and cannot deadlock `on_quit()`.
+        for (cell, pid_slot) in [
+            (&CAPTURE_WORKER, &CAPTURE_WORKER_PID),
+            (&INPUT_WORKER, &INPUT_WORKER_PID),
+        ] {
+            let pid = pid_slot.swap(0, Ordering::AcqRel);
+            if pid > 1 {
+                unsafe {
+                    let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                }
+            }
             if let Some(m) = cell.get() {
-                if let Ok(mut slot) = m.lock() {
-                    if let Some(w) = slot.worker.take() {
-                        w.stop();
+                for _ in 0..15 {
+                    match m.try_lock() {
+                        Ok(mut slot) => {
+                            if let Some(w) = slot.worker.take() {
+                                w.stop();
+                            }
+                            break;
+                        }
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(std::sync::TryLockError::Poisoned(_)) => break,
                     }
                 }
             }
         }
         if let Some(cell) = SOCK_PATH.get() {
-            if let Ok(mut slot) = cell.lock() {
+            if let Ok(mut slot) = cell.try_lock() {
                 if let Some(path) = slot.take() {
-                    let _ = UnixStream::connect(&path);
+                    let wake_path = path.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("pocket-portal-wake".into())
+                        .spawn(move || {
+                            let _ = UnixStream::connect(&wake_path);
+                        });
                     let _ = fs::remove_file(path);
                 }
             }

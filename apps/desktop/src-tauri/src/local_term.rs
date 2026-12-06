@@ -2386,7 +2386,7 @@ pub fn shutdown() {
         .ok()
         .and_then(|mut g| g.take());
     if let Some(client) = client {
-        let standby = client
+        let had_standby = client
             .state
             .lock()
             .ok()
@@ -2395,16 +2395,24 @@ pub fn shutdown() {
                 for entry in &drained {
                     s.early.remove(&entry.channel);
                     let _ = s.write_frame(entry.channel, KIND_CLOSE, &[]);
+                    let id = s.next_id;
+                    s.next_id += 1;
+                    if let Ok(payload) = serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "terminal.kill",
+                        "params": { "terminal": entry.terminal },
+                    })) {
+                        let _ = s.write_frame(0, KIND_DATA, &payload);
+                    }
                 }
-                drained
+                !drained.is_empty()
             })
-            .unwrap_or_default();
-        for entry in standby {
-            let _ = call_channel0(
-                &client,
-                "terminal.kill",
-                json!({ "terminal": entry.terminal }),
-            );
+            .unwrap_or(false);
+        if had_standby {
+            // Best-effort flush window for fire-and-forget kill frames without blocking
+            // shutdown for 8s per standby shell if hc is slow or unresponsive.
+            thread::sleep(Duration::from_millis(40));
         }
         teardown_client_state(&client.state);
     }

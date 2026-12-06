@@ -254,7 +254,28 @@ pub async fn reset_mac_permission(app: AppHandle, kind: String) -> Result<perms:
 
 #[tauri::command]
 pub fn relaunch_app(app: AppHandle) {
+    if !crate::updater::try_begin_apply_update() {
+        return;
+    }
+    crate::mark_force_exit();
     crate::prepare_relaunch(&app);
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(bundle) = std::env::current_exe()
+            .ok()
+            .and_then(|p| crate::updater::macos_current_app_bundle(&p))
+        {
+            if crate::updater::spawn_macos_relaunch_helper(&bundle).is_ok() {
+                crate::updater::exit_app_with_watchdog(
+                    &app,
+                    std::time::Duration::from_secs(3),
+                );
+                return;
+            }
+        }
+    }
+
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(60));
         app.restart();

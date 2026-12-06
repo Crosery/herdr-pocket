@@ -12,7 +12,7 @@ pub mod cef_host;
 mod commands;
 mod config;
 pub mod cookies;
-mod diagnostics;
+pub mod diagnostics;
 mod drag_paths;
 mod fonts;
 mod local_btw;
@@ -30,7 +30,7 @@ pub mod qos;
 mod redact;
 mod relaylog;
 mod resources;
-mod updater;
+pub mod updater;
 mod voice;
 mod voice_ai;
 pub mod warm_pool;
@@ -552,11 +552,19 @@ fn on_setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }),
     );
     relaylog::start(handle.clone());
-    diagnostics::log_startup_profile(&handle);
-    diagnostics::report_previous_crash_if_any(&handle);
+    // Offload disk/TCC startup probes from the AppKit main thread so `applicationDidFinishLaunching`
+    // checks in with LaunchServices immediately even after an app bundle update.
+    let boot_handle = handle.clone();
+    let _ = std::thread::Builder::new()
+        .name("pocket-boot-diag".into())
+        .spawn(move || {
+            let _ = qos::set_current_thread_qos(qos::QosClass::Utility);
+            diagnostics::log_startup_profile(&boot_handle);
+            diagnostics::report_previous_crash_if_any(&boot_handle);
+            perms::log_states("startup");
+        });
     resources::start_telemetry(handle.clone());
     config::start_watch(handle.clone());
-    perms::log_states("startup");
     portal_bridge::start(&handle);
     voice::init(&handle);
     browser_ai::init(&handle);
@@ -582,13 +590,35 @@ fn on_setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+static FORCE_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Marks the process as undergoing an explicit update/relaunch shutdown so close-to-tray
+/// interception can never keep the old process alive during an app bundle swap.
+pub fn mark_force_exit() {
+    FORCE_EXIT.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn is_force_exit() -> bool {
+    FORCE_EXIT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub fn reset_force_exit_for_test() {
+    FORCE_EXIT.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Pure decision helper: `CloseRequested` only hides to tray when `close_to_tray` is enabled
+/// AND the process is not in an update/relaunch force-exit transition.
+pub fn should_prevent_close(close_to_tray: bool, force_exit: bool) -> bool {
+    close_to_tray && !force_exit
+}
+
 fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     if window.label() != "main" {
         return;
     }
     match event {
         tauri::WindowEvent::CloseRequested { api, .. } => {
-            if mainwin::close_to_tray() {
+            if should_prevent_close(mainwin::close_to_tray(), is_force_exit()) {
                 api.prevent_close();
                 mainwin::hide_to_tray(window.app_handle());
             } else {
@@ -635,8 +665,10 @@ pub(crate) fn prepare_relaunch(handle: &tauri::AppHandle) {
 }
 
 /// Everything the app does on its way out, once, whichever quit path runs first. Bounded so
-/// quitting never hangs: the upload gets 1.5 s, the file flush 1 s.
-fn on_quit(handle: &tauri::AppHandle, via: &str) {
+/// quitting never hangs: normal quit uploads up to 1.5 s and flushes 1 s; update-initiated quit
+/// skips remote log upload wait and flushes local disk logs within 300 ms so the updater helper
+/// can swap and relaunch cleanly.
+pub(crate) fn on_quit(handle: &tauri::AppHandle, via: &str) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
@@ -652,8 +684,12 @@ fn on_quit(handle: &tauri::AppHandle, via: &str) {
     cef_host::on_exit(handle);
     browser::on_exit(handle);
     local_media::cleanup_staged_files();
-    relaylog::upload_blocking(handle, Duration::from_millis(1500));
-    logging::flush(Duration::from_secs(1));
+    if via == "update" {
+        logging::flush(Duration::from_millis(300));
+    } else {
+        relaylog::upload_blocking(handle, Duration::from_millis(1500));
+        logging::flush(Duration::from_secs(1));
+    }
 }
 
 fn webview_permission_response(
