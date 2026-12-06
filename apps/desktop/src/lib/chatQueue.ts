@@ -397,8 +397,16 @@ export function resetChatQueueForTest(): void {
   });
 }
 
-/** Clears all transient per-agent queue, outgoing, captured, pending-switch, and injected records on session reset/clear/exit. */
-export function clearAgentChatQueueState(agentKey: string): void {
+/**
+ * Clears transient per-agent queue, captured, pending-switch, injected, and (by default)
+ * outgoing records on session reset/clear/exit. Pass `{ preserveOutgoing: true }` on implicit
+ * session binds/rotations so optimistic user bubbles survive until Uniflo echoes `user_message`.
+ */
+export function clearAgentChatQueueState(
+  agentKey: string,
+  opts?: { preserveOutgoing?: boolean },
+): void {
+  const preserveOutgoing = opts?.preserveOutgoing === true;
   const cur = chatQueueStore.get();
   const prevOutgoing = cur.outgoingByAgent[agentKey];
   const prevQueued = cur.queuedByAgent[agentKey];
@@ -406,10 +414,11 @@ export function clearAgentChatQueueState(agentKey: string): void {
   const prevSwitch = cur.pendingSwitchByAgent[agentKey];
   const prevInjected = cur.injectedTerminalByAgent[agentKey];
 
-  if (!prevOutgoing?.length && !prevQueued?.length && !prevCaptured?.length && !prevSwitch && !prevInjected?.length) {
+  const hasOutgoingToClear = !preserveOutgoing && Boolean(prevOutgoing?.length);
+  if (!hasOutgoingToClear && !prevQueued?.length && !prevCaptured?.length && !prevSwitch && !prevInjected?.length) {
     return;
   }
-  if (prevOutgoing) {
+  if (hasOutgoingToClear && prevOutgoing) {
     for (const item of prevOutgoing) {
       cancelledSendIds.add(item.id);
       for (const a of item.attachments) revokeAttachment(a);
@@ -427,12 +436,14 @@ export function clearAgentChatQueueState(agentKey: string): void {
   }
   dispatchState.delete(agentKey);
   chatQueueStore.set((state) => {
-    const nextOutgoing = { ...state.outgoingByAgent };
+    const nextOutgoing = preserveOutgoing ? state.outgoingByAgent : { ...state.outgoingByAgent };
     const nextQueued = { ...state.queuedByAgent };
     const nextCaptured = { ...state.capturedByAgent };
     const nextSwitch = { ...state.pendingSwitchByAgent };
     const nextInjected = { ...state.injectedTerminalByAgent };
-    delete nextOutgoing[agentKey];
+    if (!preserveOutgoing) {
+      delete nextOutgoing[agentKey];
+    }
     delete nextQueued[agentKey];
     delete nextCaptured[agentKey];
     delete nextSwitch[agentKey];

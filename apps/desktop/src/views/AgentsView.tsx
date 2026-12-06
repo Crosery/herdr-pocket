@@ -950,7 +950,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   >([]);
 
   const resetSessionViewState = useCallback(
-    (opts?: { resetShellAndSlash?: boolean; clearAgentTransientState?: boolean }) => {
+    (opts?: { resetShellAndSlash?: boolean; clearAgentTransientState?: boolean; preserveOutgoing?: boolean }) => {
       eventsLenRef.current = 0;
       cachedFoldedRef.current = [];
       foldCacheRef.current = null;
@@ -969,7 +969,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       setActiveChildSubs([]);
       setSubEvents([]);
       if (opts?.clearAgentTransientState) {
-        clearAgentChatQueueState(activeAgentKeyRef.current);
+        clearAgentChatQueueState(activeAgentKeyRef.current, { preserveOutgoing: opts.preserveOutgoing });
         dismissBtwTurn(activeAgentKeyRef.current);
       }
       if (opts?.resetShellAndSlash !== false) {
@@ -1069,6 +1069,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       resetSessionViewState({
         resetShellAndSlash: false,
         clearAgentTransientState: reason === "clear" || reason === "reset" || reason === "rotate",
+        preserveOutgoing: reason === "rotate",
       });
       if (merged.length > 0) {
         eventsLenRef.current = merged.length;
@@ -1152,7 +1153,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         clearBoundaryTsRef.current = 0;
         sessionEpochRef.current += 1;
         activeMergerRef.current?.reset();
-        resetSessionViewState({ resetShellAndSlash: false, clearAgentTransientState: true });
+        resetSessionViewState({
+          resetShellAndSlash: false,
+          clearAgentTransientState: true,
+          preserveOutgoing: true,
+        });
       }
       const filteredEvents = verdict.sessionChanged ? res.events : filterByClearBoundary(res.events);
       if (kind === "initial") {
@@ -1211,7 +1216,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       } else if (agent.sessionKey && agent.sessionKey !== prevSessionBefore) {
         clearBoundaryTsRef.current = 0;
       }
-      resetSessionViewState({ clearAgentTransientState: sameAgent });
+      const preserveOutgoing =
+        sameAgent && !exitedToShell && program !== "shell" && Boolean(transition.nextOwner.sessionKey);
+      resetSessionViewState({
+        clearAgentTransientState: sameAgent,
+        preserveOutgoing,
+      });
       const swrHit = getCachedSessionEvents(agent.key, agent.sessionKey);
       if (swrHit && swrHit.events.length > 0) {
         hydratedFromSwrRef.current = true;
@@ -2184,9 +2194,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     setUnreadCount(0);
     const el = chatScrollRef.current;
     if (!el) return;
-    if (smooth) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-    else el.scrollTop = hasAnyRenderedRows ? el.scrollHeight : 0;
-  }, [hasAnyRenderedRows]);
+    if (smooth) {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = hasAnyRenderedRowsRef.current ? el.scrollHeight : 0;
+      prevScrollTopRef.current = el.scrollTop;
+    }
+  }, []);
 
   const loadOlderEvents = useCallback(async (opts?: { autoFill?: boolean }) => {
     const startCursor = olderCursorRef.current;
@@ -2395,6 +2409,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     loadingOlder,
     olderCursor,
     reconciled.awaitingReply,
+    reconciled.unmatched.length,
     sending,
     shellChat,
     terminalQueuedItems.length,
@@ -2940,7 +2955,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
     if (isTurnBusy) {
       enqueuePrompt(agent, raw, staged);
-      requestAnimationFrame(() => composer.textareaRef.current?.focus());
+      requestAnimationFrame(() => {
+        scrollToBottom(false);
+        composer.textareaRef.current?.focus();
+      });
       return;
     }
 
@@ -2958,6 +2976,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         }
       })
       .finally(() => setSending(false));
+    requestAnimationFrame(() => scrollToBottom(false));
   };
   submitComposerRef.current = submitComposer;
 
@@ -2978,7 +2997,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     });
     setSending(true);
     void steerComposerNow(agent, raw, staged, buildSendOptions()).finally(() => setSending(false));
-    requestAnimationFrame(() => composer.textareaRef.current?.focus());
+    requestAnimationFrame(() => {
+      scrollToBottom(false);
+      composer.textareaRef.current?.focus();
+    });
   };
   steerComposerRef.current = steerComposer;
 
@@ -2999,7 +3021,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     });
     setSending(true);
     void interruptComposerNow(agent, raw, staged, buildSendOptions()).finally(() => setSending(false));
-    requestAnimationFrame(() => composer.textareaRef.current?.focus());
+    requestAnimationFrame(() => {
+      scrollToBottom(false);
+      composer.textareaRef.current?.focus();
+    });
   };
 
   const interruptTurn = useCallback(() => {
