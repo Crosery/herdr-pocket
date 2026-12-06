@@ -2636,7 +2636,25 @@ export class Host {
    * really descends from it, so a viewer cannot read arbitrary sessions.
    */
   private async sessionOf(agent: unknown, sub: unknown): Promise<string | null> {
-    const a = this.resolve(agent);
+    let a = this.resolve(agent);
+    if (!a.sessionKey && !a.isShell && !isExitedToShell(a) && !this.stopped && this.sources.includes("uniflo")) {
+      const rawPid =
+        (a.source === "hc" ? this.hc.terminals.get(a.localId)?.foreground?.pid : undefined) ?? a.programPid;
+      if (rawPid) this.sessionHints.invalidatePid(rawPid);
+      try {
+        await this.uniflo.refresh();
+      } catch {
+        // Ignore transient Uniflo refresh errors; the single retry below degrades cleanly to null.
+      }
+      if (this.hc.terminals.size > 0 || this.herdr.agents.length > 0) {
+        this.agents = this.collect();
+        this.publish();
+      } else if (this.agents.length > 0) {
+        const pids = new Map<string, number | undefined>(this.agents.map((x) => [x.key, x.programPid]));
+        this.agents = this.uniflo.enrich(this.agents, pids, new Map(), new Map(), new Map(), undefined, this.sessionClearedByAgent);
+      }
+      a = this.resolve(agent);
+    }
     if (!a.sessionKey) return null;
     if (sub === undefined || sub === null || sub === "") return a.sessionKey;
     if (typeof sub !== "string") throw new RpcFailure("bad_request", "sub must be a session key");
