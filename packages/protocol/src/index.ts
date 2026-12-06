@@ -1921,6 +1921,10 @@ export interface RpcMethods {
     params: RestoreListParams;
     result: {
       autoResume: boolean;
+      /** True while hostd's automatic crash/reboot recovery pass is scheduled or actively running. */
+      autoResuming?: boolean;
+      /** Number of sessions automatically recovered during the current hostd session. */
+      autoResumedCount?: number;
       unifloReady: boolean;
       trackedLostCount: number;
       items: RestorableSession[];

@@ -1,5 +1,16 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { homedir, uptime } from "node:os";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { cpus, homedir, loadavg, uptime } from "node:os";
 import { dirname, join } from "node:path";
 import {
   SHELL_HARNESSES,
@@ -35,8 +46,14 @@ const RECENT_RESUME_LOCK_TTL_MS = 45_000;
 const HEARTBEAT_SAVE_MS = 30 * 60 * 1000;
 const SAVE_DEBOUNCE_MS = 4_000;
 const DEFAULT_SETTLE_MS = 12_000;
-const DEFAULT_STAGGER_MS = 1_500;
-const MAX_RESUMES_PER_BOOT = 16;
+const UNIFLO_READY_RETRY_DELAY_MS = 500;
+const DEFAULT_STAGGER_MS = 2_500;
+const MAX_ADAPTIVE_STAGGER_MS = 10_000;
+const ADAPTIVE_LOAD_RATIO_THRESHOLD = 2.0;
+const MAX_ADAPTIVE_LOAD_MULTIPLIER = 4;
+const ADAPTIVE_BATCH_SIZE = 6;
+const ADAPTIVE_BATCH_PAUSE_MS = 4_000;
+const MAX_RESUMES_PER_BOOT = 32;
 const MAX_EMPTY_RECOVERY_RETRIES = 2;
 const BOOT_BUCKET_DRIFT_MINUTES = 5;
 
@@ -206,6 +223,10 @@ export interface SessionRestorerDeps {
   rootSessionKey?: (sessionKey: string) => string;
   /** True when Uniflo is currently connected on this host. */
   unifloReady?: () => boolean;
+  /** Optional hook to auto-start/wait for local Uniflo daemon before post-reboot recovery launches agents. */
+  ensureUnifloReady?: () => Promise<boolean>;
+  /** Optional callback fired after an auto-recovery pass launches one or more sessions. */
+  onRecoveryCompleted?: (result: { resumedInPlace: number; respawned: number; skipped: number }) => void;
   /** Lists recent Uniflo sessions for 1-click recovery of stopped conversations. */
   listRecentUnifloSessions?: (limit: number) => Promise<SessionInfo[]>;
   /** Optional filtered Uniflo session query (used by `/resume` search beyond 48h). */
@@ -222,6 +243,10 @@ export interface SessionRestorerDeps {
   now?: () => number;
   bootBucket?: () => number;
   bootId?: () => string | undefined;
+  /** Returns current CPU load ratio (`loadavg[0] / cpuCores`) for load-aware boot pacing. */
+  loadRatio?: () => number;
+  /** Optional per-boot auto-resume cap override (default 32). */
+  maxResumesPerBoot?: number;
   settleMs?: number;
   staggerMs?: number;
   saveDebounceMs?: number;
@@ -268,13 +293,76 @@ export function isActualBareShell(t: HcTerminal | undefined, agent?: Agent): boo
   return Boolean(agent?.isShell);
 }
 
-/** Returns true only for known AI agent harnesses or Uniflo-tracked sessions (excludes vim/ssh/npm/etc.). */
-export function isTrackableAgent(agent: Agent): boolean {
-  if (agent.sessionKey) return true;
-  const low = agent.harness.toLowerCase();
+/** Normalizes harness aliases (`agy` -> `antigravity`, `claude-code` -> `claude`, etc.). */
+export function canonicalHarnessName(harness: string): string {
+  const low = harness.trim().toLowerCase();
+  if (!low) return "";
+  return canonicalUnifloHarnessId(low) ?? low;
+}
+
+/** True when `harness` (or its canonical alias) is a known AI agent harness. */
+export function isTrackableHarnessName(harness: string): boolean {
+  const low = harness.trim().toLowerCase();
+  if (!low) return false;
   if (TRACKABLE_HARNESSES.has(low)) return true;
   const canonical = canonicalUnifloHarnessId(low);
   return Boolean(canonical && TRACKABLE_HARNESSES.has(canonical));
+}
+
+/**
+ * Builds a canonical deduplication identity (`<canonicalHarness>:<sessionId>`) so harness aliases
+ * like `agy:<uuid>` and `antigravity:<uuid>` or `claude-code:<uuid>` and `claude:<uuid>` collapse to one key.
+ */
+export function canonicalSessionIdentity(
+  harness?: string,
+  sessionKey?: string,
+  sessionId?: string,
+): string | undefined {
+  const sid = sessionId && SAFE_SESSION_ID_RE.test(sessionId) ? sessionId : sessionIdFromKey(sessionKey);
+  if (!sid) return undefined;
+  const keyPrefix = sessionKey && sessionKey.includes(":") ? sessionKey.slice(0, sessionKey.indexOf(":")) : undefined;
+  const canon = canonicalHarnessName(keyPrefix || harness || "");
+  return canon ? `${canon}:${sid}` : undefined;
+}
+
+/** Writes UTF-8 content atomically with `fsync` before rename, cleaning up temp files on failure (e.g. ENOSPC). */
+function writeAtomicFileSync(targetPath: string, content: string): void {
+  mkdirSync(dirname(targetPath), { recursive: true, mode: 0o700 });
+  const tmp = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
+  let fd: number | null = null;
+  try {
+    fd = openSync(tmp, "w", 0o600);
+    writeFileSync(fd, content, "utf8");
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = null;
+    renameSync(tmp, targetPath);
+    try {
+      chmodSync(targetPath, 0o600);
+    } catch {
+      // ignore on Windows / restricted FS
+    }
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+/** Returns true only for known AI agent harnesses or Uniflo-tracked sessions (excludes vim/ssh/npm/etc.). */
+export function isTrackableAgent(agent: Agent): boolean {
+  if (agent.sessionKey) return true;
+  return isTrackableHarnessName(agent.harness);
 }
 
 /** Extracts safe, strictly allowlisted runtime flags from a running agent's foreground argv. */
@@ -673,7 +761,11 @@ export class AgentSessionRestorer {
   private sameShellTimer: NodeJS.Timeout | null = null;
   private recoveryInFlight = false;
   private emptyRecoveryRetries = 0;
+  private autoResumedCount = 0;
+  private deferredForUniflo = false;
   private stopped = false;
+  /** Live terminal addresses seen on the previous `observe()` tick (used to detect sudden hc crashes). */
+  private lastObservedLiveAddrs = new Set<string>();
   /** Addresses for which we already attempted `hc keep` during this hostd process lifetime. */
   private keepAttempted = new Set<string>();
   /** Session keys for which we already prefetched canonical Uniflo resume argv. */
@@ -774,16 +866,17 @@ export class AgentSessionRestorer {
   }
 
   /**
-   * Synchronously claims an exclusive launch lock for `(address, rootSessionKey)` across both
+   * Synchronously claims an exclusive launch lock for `(address, rootSessionKey, canonicalId)` across both
    * automatic recovery and manual `restore.resume`. Returns the claimed lock keys, or `null` if
    * another launch for the same terminal/session is already in flight or ran within the TTL window.
    */
-  private claimResumeLock(address?: string, rootKey?: string): string[] | null {
+  private claimResumeLock(address?: string, rootKey?: string, canonicalId?: string): string[] | null {
     const now = this.now();
     this.pruneRecentResumes(now);
     const keys: string[] = [];
     if (address) keys.push(`term:${address}`);
     if (rootKey) keys.push(`sess:${rootKey}`);
+    if (canonicalId) keys.push(`canon:${canonicalId}`);
     if (keys.length === 0) return [];
     for (const k of keys) {
       if (this.inFlightResumeKeys.has(k) || this.recentResumes.has(k)) return null;
@@ -802,23 +895,57 @@ export class AgentSessionRestorer {
     }
   }
 
-  private loadState(): RestoreStateFile | null {
+  private backupPath(): string {
+    return `${this.statePath}.bak`;
+  }
+
+  private readStateFile(path: string): RestoreStateFile | null {
     try {
-      if (!existsSync(this.statePath)) return null;
-      const raw = JSON.parse(readFileSync(this.statePath, "utf8")) as Partial<RestoreStateFile>;
-      if (!raw || typeof raw !== "object" || !raw.entries || typeof raw.entries !== "object") return null;
+      if (!existsSync(path)) return null;
+      const text = readFileSync(path, "utf8");
+      if (!text.trim()) return null;
+      const raw = JSON.parse(text) as Partial<RestoreStateFile>;
+      if (!raw || typeof raw !== "object" || !raw.entries || typeof raw.entries !== "object" || Array.isArray(raw.entries)) {
+        return null;
+      }
+      const cleanEntries: Record<string, PersistedAgentEntry> = {};
+      for (const [addr, val] of Object.entries(raw.entries as Record<string, unknown>)) {
+        if (!addr || !val || typeof val !== "object" || Array.isArray(val)) continue;
+        const e = val as Partial<PersistedAgentEntry>;
+        if (typeof e.harness !== "string" || !e.harness.trim()) continue;
+        const lastSeenAt = typeof e.lastSeenAt === "number" && Number.isFinite(e.lastSeenAt) ? e.lastSeenAt : 0;
+        cleanEntries[addr] = {
+          ...(e as PersistedAgentEntry),
+          address: typeof e.address === "string" && e.address.trim() ? e.address.trim() : addr,
+          harness: e.harness.trim(),
+          lastSeenAt,
+        };
+      }
       const bootBucket =
         typeof raw.bootBucket === "number" && Number.isFinite(raw.bootBucket) ? raw.bootBucket : this.bootBucket();
       return {
         version: 1,
         bootBucket,
         ...(typeof raw.bootId === "string" && raw.bootId.trim() ? { bootId: raw.bootId.trim() } : {}),
-        updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : this.now(),
-        entries: raw.entries as Record<string, PersistedAgentEntry>,
+        updatedAt: typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : this.now(),
+        entries: cleanEntries,
       };
     } catch {
       return null;
     }
+  }
+
+  private loadState(): RestoreStateFile | null {
+    const primary = this.readStateFile(this.statePath);
+    if (primary) return primary;
+    const bak = this.readStateFile(this.backupPath());
+    if (bak) {
+      this.deps.log("warn", "agent-restore primary state missing or corrupt; recovered from .bak backup", {
+        entries: Object.keys(bak.entries).length,
+      });
+      return bak;
+    }
+    return null;
   }
 
   private pruneStale(now: number): boolean {
@@ -977,14 +1104,12 @@ export class AgentSessionRestorer {
     if (curBootId) this.state.bootId = curBootId;
     this.state.updatedAt = now;
     try {
-      mkdirSync(dirname(this.statePath), { recursive: true, mode: 0o700 });
-      const tmp = `${this.statePath}.tmp.${process.pid}`;
-      writeFileSync(tmp, `${JSON.stringify(this.state, null, 2)}\n`, { mode: 0o600 });
-      renameSync(tmp, this.statePath);
+      const serialized = `${JSON.stringify(this.state, null, 2)}\n`;
+      writeAtomicFileSync(this.statePath, serialized);
       try {
-        chmodSync(this.statePath, 0o600);
+        writeAtomicFileSync(this.backupPath(), serialized);
       } catch {
-        // ignore on Windows / restricted FS
+        // Best-effort backup; never fail primary persistence when disk is nearly full.
       }
       this.lastSavedSig = sig;
       this.lastDiskWriteAt = now;
@@ -1129,11 +1254,14 @@ export class AgentSessionRestorer {
       const rootKey = this.canonicalSessionKey(agent.sessionKey);
       // Prefer authoritative Uniflo sessionKey over heuristic argv extraction.
       const extractedId = sessionIdFromKey(rootKey) ?? extractSessionIdFromArgv(t.foreground?.argv);
+      const canonicalHarness = canonicalHarnessName(agent.harness);
+      const synthesizedKey =
+        !rootKey && extractedId && canonicalHarness ? `${canonicalHarness}:${extractedId}` : undefined;
       const safeFlags = extractSafeFlags(agent.harness, t.foreground?.argv);
       const createdMs = typeof t.created_ms === "number" ? t.created_ms : sameTerminal ? prev?.createdMs : undefined;
       const shellPid = typeof t.pid === "number" ? t.pid : sameTerminal ? prev?.shellPid : undefined;
       const keep = t.keep !== false;
-      const sessionKey = rootKey ?? (sameTerminal ? prev?.sessionKey : undefined);
+      const sessionKey = rootKey ?? (sameTerminal ? prev?.sessionKey : undefined) ?? synthesizedKey;
       const sessionId = extractedId ?? (sameTerminal ? prev?.sessionId : undefined);
       const cwd = agent.cwd ?? t.foreground?.cwd ?? t.cwd ?? (sameTerminal ? prev?.cwd : undefined);
       const where = agent.where ?? t.labels?.where ?? (sameTerminal ? prev?.where : undefined);
@@ -1143,7 +1271,9 @@ export class AgentSessionRestorer {
       const model = agent.model?.trim() || (sameTerminal ? prev?.model : undefined);
       const nextSafeFlags = safeFlags.length
         ? safeFlags
-        : sameTerminal && prev?.safeFlags?.length && prev.harness === agent.harness
+        : sameTerminal &&
+            prev?.safeFlags?.length &&
+            canonicalHarnessName(prev.harness) === canonicalHarness
           ? prev.safeFlags
           : undefined;
       const cachedResumeArgv =
@@ -1201,6 +1331,28 @@ export class AgentSessionRestorer {
       }
     }
 
+    // Detect sudden disappearance of a previously-live tracked terminal (e.g. live hc crash / keep:false death).
+    const currentLiveAddrs = new Set<string>();
+    for (const [addr, t] of terminals.entries()) {
+      if (!t.state || t.state === "live") currentLiveAddrs.add(addr);
+    }
+    if (this.lastObservedLiveAddrs.size > 0) {
+      for (const prevAddr of this.lastObservedLiveAddrs) {
+        if (currentLiveAddrs.has(prevAddr)) continue;
+        const tracked = this.state.entries[prevAddr];
+        if (
+          tracked &&
+          tracked.exitedToShellAt == null &&
+          now - tracked.lastSeenAt <= REBOOT_AUTO_RESUME_MAX_AGE_MS &&
+          !this.recoveryInFlight
+        ) {
+          shouldScheduleRecovery = true;
+          break;
+        }
+      }
+    }
+    this.lastObservedLiveAddrs = currentLiveAddrs;
+
     for (const addr of [...this.sameShellSince.keys()]) {
       if (!terminals.has(addr)) {
         this.sameShellSince.delete(addr);
@@ -1232,6 +1384,35 @@ export class AgentSessionRestorer {
       // Refresh `lastSeenAt` at most once every 30 minutes during uninterrupted multi-day sessions.
       this.scheduleSave();
     }
+  }
+
+  /**
+   * Called by Host when Uniflo comes up after startup (either auto-started or started externally):
+   * backfills any missing `cachedResumeArgv` and retries recovery if entries were deferred while Uniflo was down.
+   */
+  onUnifloReady(): void {
+    if (this.stopped) return;
+    const needPrefetch: Array<{ address: string; sessionKey: string }> = [];
+    for (const entry of Object.values(this.state.entries)) {
+      if (entry.sessionKey && !entry.cachedResumeArgv?.length) {
+        this.resumePrefetched.delete(entry.sessionKey);
+        needPrefetch.push({ address: entry.address, sessionKey: entry.sessionKey });
+      }
+    }
+    if (needPrefetch.length > 0) {
+      void this.prefetchResumeArgvBatch(needPrefetch);
+    }
+    if (this.deferredForUniflo && !this.recoveryInFlight) {
+      this.deferredForUniflo = false;
+      this.scheduleRecovery(Math.min(UNIFLO_READY_RETRY_DELAY_MS, this.deps.settleMs ?? DEFAULT_SETTLE_MS));
+    }
+  }
+
+  /** True while automatic recovery is either waiting on its settle timer or actively running. */
+  isAutoRecoveryActive(): boolean {
+    if (this.stopped) return false;
+    if (this.deps.autoResumeEnabled && !this.deps.autoResumeEnabled()) return false;
+    return this.recoveryInFlight || this.recoveryTimer !== null;
   }
 
   private async prefetchResumeArgvBatch(items: Array<{ address: string; sessionKey: string }>): Promise<void> {
@@ -1279,6 +1460,7 @@ export class AgentSessionRestorer {
     if (!clean) return;
     this.sameShellSince.delete(clean);
     this.bareNewShellSince.delete(clean);
+    this.lastObservedLiveAddrs.delete(clean);
     if (clean in this.state.entries) {
       delete this.state.entries[clean];
       this.dirty = true;
@@ -1298,6 +1480,7 @@ export class AgentSessionRestorer {
         delete this.state.entries[addr];
         this.sameShellSince.delete(addr);
         this.bareNewShellSince.delete(addr);
+        this.lastObservedLiveAddrs.delete(addr);
         removed = true;
       }
     }
@@ -1374,12 +1557,70 @@ export class AgentSessionRestorer {
     return { argv: fullArgv, ...(safeCwd ? { cwd: safeCwd } : {}) };
   }
 
+  /** Collects live non-shell session keys, canonical harness:sid identities, and occupied (spaceId, tabId) slots. */
+  private collectLiveOccupancy(
+    liveTerms: ReadonlyMap<string, HcTerminal>,
+    liveAgents: readonly Agent[],
+  ): {
+    activeSessionKeys: Set<string>;
+    activeCanonicalIds: Set<string>;
+    activeTabSlots: Set<string>;
+  } {
+    const activeSessionKeys = new Set<string>();
+    const activeCanonicalIds = new Set<string>();
+    const activeTabSlots = new Set<string>();
+    for (const a of liveAgents) {
+      const t = a.source === "hc" ? liveTerms.get(a.localId) : undefined;
+      if (isActualBareShell(t, a)) continue;
+      if (a.sessionKey) {
+        activeSessionKeys.add(a.sessionKey);
+        const root = this.canonicalSessionKey(a.sessionKey);
+        if (root) activeSessionKeys.add(root);
+        const cid = canonicalSessionIdentity(a.harness, root ?? a.sessionKey);
+        if (cid) activeCanonicalIds.add(cid);
+      }
+      const argvSid = extractSessionIdFromArgv(t?.foreground?.argv);
+      if (argvSid) {
+        const cid = canonicalSessionIdentity(a.harness, undefined, argvSid);
+        if (cid) {
+          activeCanonicalIds.add(cid);
+          activeSessionKeys.add(cid);
+        }
+      }
+      const sp = t?.labels?.["herdr.space"]?.trim();
+      const tb = t?.labels?.["herdr.tab"]?.trim();
+      if (sp && tb) {
+        activeTabSlots.add(`${sp}\0${tb}`);
+      }
+    }
+    return { activeSessionKeys, activeCanonicalIds, activeTabSlots };
+  }
+
+  /** Computes bounded, load-aware pacing delay between sequential auto-recovery launches. */
+  computeRecoveryDelayMs(baseStaggerMs: number, launchedCount: number): number {
+    if (baseStaggerMs <= 0) return 0;
+    const rawRatio = this.deps.loadRatio
+      ? this.deps.loadRatio()
+      : (loadavg()[0] ?? 0) / Math.max(1, cpus().length);
+    const ratio = Number.isFinite(rawRatio) && rawRatio > 0 ? rawRatio : 0;
+    let delay =
+      ratio > ADAPTIVE_LOAD_RATIO_THRESHOLD
+        ? Math.round(baseStaggerMs * Math.min(MAX_ADAPTIVE_LOAD_MULTIPLIER, ratio))
+        : baseStaggerMs;
+    if (launchedCount > 0 && launchedCount % ADAPTIVE_BATCH_SIZE === 0) {
+      delay += ADAPTIVE_BATCH_PAUSE_MS;
+    }
+    return Math.min(MAX_ADAPTIVE_STAGGER_MS, Math.max(baseStaggerMs, delay));
+  }
+
   /**
    * Lists crash-interrupted tracked terminals (highest priority), optional live sessions (`includeLive`),
    * plus stopped Uniflo root sessions not currently active in any live terminal. Zero background polling.
    */
   async listRestorable(opts?: RestoreListParams): Promise<{
     autoResume: boolean;
+    autoResuming: boolean;
+    autoResumedCount: number;
     unifloReady: boolean;
     trackedLostCount: number;
     items: RestorableSession[];
@@ -1417,14 +1658,7 @@ export class AgentSessionRestorer {
     const liveTerms = this.deps.getTerminals();
     const liveAgents = this.deps.collectAgents();
     const liveByLocal = new Map(liveAgents.filter((a) => a.source === "hc").map((a) => [a.localId, a] as const));
-    const activeSessionKeys = new Set<string>();
-    for (const a of liveAgents) {
-      const t = a.source === "hc" ? liveTerms.get(a.localId) : undefined;
-      if (isActualBareShell(t, a) || !a.sessionKey) continue;
-      activeSessionKeys.add(a.sessionKey);
-      const root = this.canonicalSessionKey(a.sessionKey);
-      if (root) activeSessionKeys.add(root);
-    }
+    const { activeSessionKeys, activeCanonicalIds } = this.collectLiveOccupancy(liveTerms, liveAgents);
 
     const rebooted = this.hasRebooted();
     const now = this.now();
@@ -1442,16 +1676,16 @@ export class AgentSessionRestorer {
     };
 
     const items: RestorableSession[] = [];
-    const seenSessionKeys = new Set<string>(activeSessionKeys);
+    const seenSessionKeys = new Set<string>([...activeSessionKeys, ...activeCanonicalIds]);
     let allTermsByAddr: Map<string, HcTerminal> | null | undefined = undefined;
     let prunedCleanExits = false;
 
     for (const entry of Object.values(this.state.entries).sort((a, b) => b.lastSeenAt - a.lastSeenAt)) {
       if (entry.exitedToShellAt != null) continue;
-      const entryCanonical = canonicalUnifloHarnessId(entry.harness) ?? entry.harness.toLowerCase();
-      if (!TRACKABLE_HARNESSES.has(entry.harness.toLowerCase()) && !TRACKABLE_HARNESSES.has(entryCanonical) && !entry.sessionKey) continue;
+      if (!isTrackableHarnessName(entry.harness) && !entry.sessionKey) continue;
       const rootKey = this.canonicalSessionKey(entry.sessionKey);
-      if (rootKey && activeSessionKeys.has(rootKey)) continue;
+      const entryCanonId = canonicalSessionIdentity(entry.harness, rootKey, entry.sessionId);
+      if ((rootKey && activeSessionKeys.has(rootKey)) || (entryCanonId && activeCanonicalIds.has(entryCanonId))) continue;
       const liveT = liveTerms.get(entry.address);
       const liveAgent = liveByLocal.get(entry.address);
       if (liveT && (!liveT.state || liveT.state === "live")) {
@@ -1630,6 +1864,8 @@ export class AgentSessionRestorer {
 
     return {
       autoResume: this.deps.autoResumeEnabled ? this.deps.autoResumeEnabled() : true,
+      autoResuming: this.isAutoRecoveryActive(),
+      autoResumedCount: this.autoResumedCount,
       unifloReady,
       trackedLostCount,
       items: items.slice(0, maxItems),
@@ -1657,16 +1893,26 @@ export class AgentSessionRestorer {
     const activeSessionKeys = new Set<string>();
     const activeAgentBySessionKey = new Map<string, Agent>();
     const activeAgentByExactKey = new Map<string, Agent>();
+    const activeAgentByCanonId = new Map<string, Agent>();
     for (const a of liveAgents) {
       const t = a.source === "hc" ? liveTerms.get(a.localId) : undefined;
-      if (isActualBareShell(t, a) || !a.sessionKey) continue;
-      activeSessionKeys.add(a.sessionKey);
-      if (!activeAgentByExactKey.has(a.sessionKey)) activeAgentByExactKey.set(a.sessionKey, a);
-      if (!activeAgentBySessionKey.has(a.sessionKey)) activeAgentBySessionKey.set(a.sessionKey, a);
-      const root = this.canonicalSessionKey(a.sessionKey);
-      if (root) {
-        activeSessionKeys.add(root);
-        if (!activeAgentBySessionKey.has(root)) activeAgentBySessionKey.set(root, a);
+      if (isActualBareShell(t, a)) continue;
+      if (a.sessionKey) {
+        activeSessionKeys.add(a.sessionKey);
+        if (!activeAgentByExactKey.has(a.sessionKey)) activeAgentByExactKey.set(a.sessionKey, a);
+        if (!activeAgentBySessionKey.has(a.sessionKey)) activeAgentBySessionKey.set(a.sessionKey, a);
+        const root = this.canonicalSessionKey(a.sessionKey);
+        if (root) {
+          activeSessionKeys.add(root);
+          if (!activeAgentBySessionKey.has(root)) activeAgentBySessionKey.set(root, a);
+        }
+        const cid = canonicalSessionIdentity(a.harness, root ?? a.sessionKey);
+        if (cid && !activeAgentByCanonId.has(cid)) activeAgentByCanonId.set(cid, a);
+      }
+      const argvSid = extractSessionIdFromArgv(t?.foreground?.argv);
+      if (argvSid) {
+        const cid = canonicalSessionIdentity(a.harness, undefined, argvSid);
+        if (cid && !activeAgentByCanonId.has(cid)) activeAgentByCanonId.set(cid, a);
       }
     }
 
@@ -1764,13 +2010,19 @@ export class AgentSessionRestorer {
         ? target.unifloKey
         : this.canonicalSessionKey(entry?.sessionKey ?? target.unifloKey);
 
-      // Guard 1: Session already live in Uniflo or any active terminal.
+      // Guard 1: Session already live in Uniflo or any active terminal (including harness aliases).
+      const entryCanonId = canonicalSessionIdentity(entry?.harness ?? target.harness, rootKey, entry?.sessionId);
       const existingByKey = rootKey
         ? target.exactSession
           ? activeAgentByExactKey.get(rootKey)
-          : activeAgentBySessionKey.get(rootKey)
-        : undefined;
-      if (rootKey && (existingByKey || (!target.exactSession && activeSessionKeys.has(rootKey)))) {
+          : activeAgentBySessionKey.get(rootKey) ?? (entryCanonId ? activeAgentByCanonId.get(entryCanonId) : undefined)
+        : entryCanonId
+          ? activeAgentByCanonId.get(entryCanonId)
+          : undefined;
+      if (
+        existingByKey ||
+        (rootKey && !target.exactSession && activeSessionKeys.has(rootKey))
+      ) {
         if (existingByKey && !existingAgent) existingAgent = existingByKey.key;
         skipped += 1;
         continue;
@@ -1789,7 +2041,7 @@ export class AgentSessionRestorer {
       }
 
       // Guard 3: Synchronous lock shared with auto-recovery & rapid double-clicks (45s TTL).
-      const lockKeys = this.claimResumeLock(entry?.address, rootKey);
+      const lockKeys = this.claimResumeLock(entry?.address, rootKey, entryCanonId);
       if (!lockKeys) {
         skipped += 1;
         continue;
@@ -2020,10 +2272,12 @@ export class AgentSessionRestorer {
 
   /**
    * Executes one bounded, sequential auto-recovery pass on startup / reboot / hc-restart:
+   * - Ensures local Uniflo daemon is up first (when configured) so resumed agents bind immediately.
    * - Mode A: Revived `keep: true` bare shells whose outer `shellPid` changed across crash/reboot
    *   (capped by recency, `observedBareShellPid`, `exitedToShellAt`, pending input, and prompt history).
-   * - Mode B: Legacy `keep: false` crash-killed (`finished`, `stopped_by_restart`, `exit_code == null`)
-   *   terminals across OS reboot.
+   * - Mode B: Crash-killed (`finished`, `stopped_by_restart`, `exit_code == null`) terminals on reboot OR
+   *   mid-boot `hc` crash, plus tracked terminals whose finished record was lost across an OS reboot.
+   * - Uses load-aware adaptive pacing so multi-session boot restores never stampede CPU/RAM.
    */
   async runRecoveryPass(): Promise<{ resumedInPlace: number; respawned: number; skipped: number }> {
     if (this.stopped || this.recoveryInFlight) return { resumedInPlace: 0, respawned: 0, skipped: 0 };
@@ -2034,7 +2288,15 @@ export class AgentSessionRestorer {
     let resumedInPlace = 0;
     let respawned = 0;
     let skipped = 0;
+    let prunedCleanExits = false;
+    let deferredForUnifloInPass = false;
     try {
+      // Bring up local Uniflo BEFORE launching resumed CLIs so restored sessions bind to ChatUI immediately.
+      if (this.deps.unifloReady && !this.deps.unifloReady() && this.deps.ensureUnifloReady) {
+        await this.deps.ensureUnifloReady().catch(() => false);
+      }
+      if (this.stopped) return { resumedInPlace, respawned, skipped };
+
       await this.deps.refreshLiveTerminals().catch(() => {});
       const installed = await this.deps.installedLaunchers().catch(() => [] as string[]);
       if (installed.length === 0 || this.stopped) return { resumedInPlace, respawned, skipped };
@@ -2059,21 +2321,15 @@ export class AgentSessionRestorer {
 
       const liveAgents = this.deps.collectAgents();
       const liveByLocal = new Map(liveAgents.filter((a) => a.source === "hc").map((a) => [a.localId, a] as const));
-      const activeSessionKeys = new Set<string>();
-      for (const a of liveAgents) {
-        const t = a.source === "hc" ? liveTerms.get(a.localId) : undefined;
-        if (isActualBareShell(t, a) || !a.sessionKey) continue;
-        activeSessionKeys.add(a.sessionKey);
-        const root = this.canonicalSessionKey(a.sessionKey);
-        if (root) activeSessionKeys.add(root);
-      }
+      const { activeSessionKeys, activeCanonicalIds, activeTabSlots } = this.collectLiveOccupancy(liveTerms, liveAgents);
 
       const curBoot = this.bootBucket();
       const curBootId = this.bootId();
       const curBootKey = this.bootKey();
       const rebooted = this.hasRebooted();
       const now = this.now();
-      const staggerMs = this.deps.staggerMs ?? DEFAULT_STAGGER_MS;
+      const baseStaggerMs = this.deps.staggerMs ?? DEFAULT_STAGGER_MS;
+      const maxResumes = Math.max(1, this.deps.maxResumesPerBoot ?? MAX_RESUMES_PER_BOOT);
       const maxModeAAgeMs = rebooted ? REBOOT_AUTO_RESUME_MAX_AGE_MS : NON_REBOOT_AUTO_RESUME_MAX_AGE_MS;
 
       let allTermsByAddr: Map<string, HcTerminal> | null = null;
@@ -2081,20 +2337,24 @@ export class AgentSessionRestorer {
 
       for (const entry of snapshotEntries) {
         if (this.stopped) break;
-        if (resumedInPlace + respawned >= MAX_RESUMES_PER_BOOT) break;
+        if (resumedInPlace + respawned >= maxResumes) break;
 
         // Never auto-resurrect a session the user cleanly exited via `/exit` before shutdown/reboot.
         if (entry.exitedToShellAt != null) {
           skipped += 1;
           continue;
         }
-        if (!TRACKABLE_HARNESSES.has(entry.harness.toLowerCase()) && !entry.sessionKey) {
+        if (!isTrackableHarnessName(entry.harness) && !entry.sessionKey) {
           skipped += 1;
           continue;
         }
 
         const rootKey = this.canonicalSessionKey(entry.sessionKey);
-        if (rootKey && activeSessionKeys.has(rootKey)) {
+        const entryCanonId = canonicalSessionIdentity(entry.harness, rootKey, entry.sessionId);
+        if (
+          (rootKey && activeSessionKeys.has(rootKey)) ||
+          (entryCanonId && activeCanonicalIds.has(entryCanonId))
+        ) {
           skipped += 1;
           continue;
         }
@@ -2142,7 +2402,7 @@ export class AgentSessionRestorer {
             continue;
           }
 
-          const lockKeys = this.claimResumeLock(entry.address, rootKey);
+          const lockKeys = this.claimResumeLock(entry.address, rootKey, entryCanonId);
           if (!lockKeys) {
             skipped += 1;
             continue;
@@ -2152,6 +2412,9 @@ export class AgentSessionRestorer {
           try {
             const resolved = await this.resolveValidatedResume(entry, installed);
             if (!resolved) {
+              if (this.deps.unifloReady && !this.deps.unifloReady()) {
+                deferredForUnifloInPass = true;
+              }
               skipped += 1;
               continue;
             }
@@ -2166,12 +2429,10 @@ export class AgentSessionRestorer {
               skipped += 1;
               continue;
             }
+            const freshOcc = this.collectLiveOccupancy(freshTerms, freshAgents);
             if (
-              rootKey &&
-              freshAgents.some((a) => {
-                const ft = a.source === "hc" ? freshTerms.get(a.localId) : undefined;
-                return !isActualBareShell(ft, a) && (a.sessionKey === rootKey || this.canonicalSessionKey(a.sessionKey) === rootKey);
-              })
+              (rootKey && freshOcc.activeSessionKeys.has(rootKey)) ||
+              (entryCanonId && freshOcc.activeCanonicalIds.has(entryCanonId))
             ) {
               skipped += 1;
               continue;
@@ -2198,14 +2459,18 @@ export class AgentSessionRestorer {
             await this.deps.sendToTerminal(entry.address, cmd);
             launched = true;
             resumedInPlace += 1;
+            this.autoResumedCount += 1;
             if (rootKey) activeSessionKeys.add(rootKey);
+            if (entryCanonId) activeCanonicalIds.add(entryCanonId);
+            if (entry.spaceId && entry.tabId) activeTabSlots.add(`${entry.spaceId}\0${entry.tabId}`);
             this.deps.log("info", `auto-resumed ${entry.harness} in ${entry.address}`, {
               address: entry.address,
               harness: entry.harness,
               ...(entry.where ? { where: entry.where } : {}),
             });
-            if (staggerMs > 0 && !this.stopped) {
-              await new Promise((r) => setTimeout(r, staggerMs));
+            const delayMs = this.computeRecoveryDelayMs(baseStaggerMs, resumedInPlace + respawned);
+            if (delayMs > 0 && !this.stopped) {
+              await new Promise((r) => setTimeout(r, delayMs));
             }
           } catch (err) {
             this.deps.log("warn", `auto-resume send failed for ${entry.address}: ${(err as Error).message}`);
@@ -2215,24 +2480,51 @@ export class AgentSessionRestorer {
           continue;
         }
 
-        // Mode B: Legacy `keep: false` terminal crash-killed across an OS reboot.
-        if (!rebooted) continue;
+        // Mode B: Crash-killed (`finished`, `stopped_by_restart`, `exit_code == null`) terminals on reboot OR
+        // mid-boot `hc` crash, plus vanished terminals across an OS reboot whose finished record `hc` dropped.
         if (now - entry.lastSeenAt > RESPAWN_WINDOW_MS) continue;
-        const respawnKey = `${curBootKey}:respawn`;
-        if (entry.lastResumeKey === respawnKey) {
-          skipped += 1;
-          continue;
-        }
         if (!allTermsByAddr) {
           const allList = await this.deps.listAllTerminals().catch(() => [] as HcTerminal[]);
           allTermsByAddr = new Map(allList.map((t) => [t.address, t] as const));
         }
         const deadT = allTermsByAddr.get(entry.address);
-        if (!isCrashKilledFinishedTerminal(deadT, entry, this.previousStateSavedAt)) {
+        if (deadT) {
+          if (
+            (deadT.exit_code !== null && deadT.exit_code !== undefined) ||
+            (deadT.reason && deadT.reason !== "stopped_by_restart")
+          ) {
+            // Cleanly exited or explicitly killed outside Pocket: prune instead of resurrecting.
+            delete this.state.entries[entry.address];
+            prunedCleanExits = true;
+            skipped += 1;
+            continue;
+          }
+          if (!isCrashKilledFinishedTerminal(deadT, entry, this.previousStateSavedAt)) {
+            continue;
+          }
+        } else {
+          // Terminal record missing from `hc ls --all`: only auto-respawn across an OS reboot for recent tracked sessions.
+          const hasIdentity = Boolean(entry.sessionKey || entry.sessionId || entry.cachedResumeArgv?.length);
+          if (!rebooted || !hasIdentity || now - entry.lastSeenAt > REBOOT_AUTO_RESUME_MAX_AGE_MS) {
+            continue;
+          }
+        }
+
+        // Never duplicate into a `(spaceId, tabId)` that already hosts a live non-shell agent.
+        if (entry.spaceId && entry.tabId && activeTabSlots.has(`${entry.spaceId}\0${entry.tabId}`)) {
+          skipped += 1;
           continue;
         }
 
-        const lockKeys = this.claimResumeLock(entry.address, rootKey);
+        const respawnKey = rebooted
+          ? `${curBootKey}:respawn`
+          : `${curBootKey}:crash:${deadT?.finished_ms ?? entry.address}`;
+        if (entry.lastResumeKey === respawnKey) {
+          skipped += 1;
+          continue;
+        }
+
+        const lockKeys = this.claimResumeLock(entry.address, rootKey, entryCanonId);
         if (!lockKeys) {
           skipped += 1;
           continue;
@@ -2242,6 +2534,23 @@ export class AgentSessionRestorer {
         try {
           const resolved = await this.resolveValidatedResume(entry, installed);
           if (!resolved) {
+            if (this.deps.unifloReady && !this.deps.unifloReady()) {
+              deferredForUnifloInPass = true;
+            }
+            skipped += 1;
+            continue;
+          }
+
+          // Re-verify live occupancy right before spawning to prevent duplicates under concurrent launches.
+          await this.deps.refreshLiveTerminals().catch(() => {});
+          const freshTerms = this.deps.getTerminals();
+          const freshAgents = this.deps.collectAgents();
+          const freshOcc = this.collectLiveOccupancy(freshTerms, freshAgents);
+          if (
+            (rootKey && freshOcc.activeSessionKeys.has(rootKey)) ||
+            (entryCanonId && freshOcc.activeCanonicalIds.has(entryCanonId)) ||
+            (entry.spaceId && entry.tabId && freshOcc.activeTabSlots.has(`${entry.spaceId}\0${entry.tabId}`))
+          ) {
             skipped += 1;
             continue;
           }
@@ -2272,15 +2581,20 @@ export class AgentSessionRestorer {
           this.dirty = true;
           this.flushSave();
           respawned += 1;
+          this.autoResumedCount += 1;
           if (rootKey) activeSessionKeys.add(rootKey);
+          if (entryCanonId) activeCanonicalIds.add(entryCanonId);
+          if (spawned.space && spawned.tab) activeTabSlots.add(`${spawned.space}\0${spawned.tab}`);
+          else if (entry.spaceId && entry.tabId) activeTabSlots.add(`${entry.spaceId}\0${entry.tabId}`);
           this.deps.log("info", `auto-respawned lost ${entry.harness} ${entry.address} -> ${spawned.terminal}`, {
             oldAddress: entry.address,
             newAddress: spawned.terminal,
             harness: entry.harness,
             ...(entry.where ? { where: entry.where } : {}),
           });
-          if (staggerMs > 0 && !this.stopped) {
-            await new Promise((r) => setTimeout(r, staggerMs));
+          const delayMs = this.computeRecoveryDelayMs(baseStaggerMs, resumedInPlace + respawned);
+          if (delayMs > 0 && !this.stopped) {
+            await new Promise((r) => setTimeout(r, delayMs));
           }
         } catch (err) {
           this.deps.log("warn", `auto-respawn failed for ${entry.address}: ${(err as Error).message}`);
@@ -2288,9 +2602,19 @@ export class AgentSessionRestorer {
           this.releaseResumeLock(lockKeys, launched);
         }
       }
-      this.previousBootBucket = curBoot;
-      this.previousBootId = curBootId;
-      return { resumedInPlace, respawned, skipped };
+      if (prunedCleanExits) {
+        this.scheduleSave();
+      }
+      this.deferredForUniflo = deferredForUnifloInPass;
+      if (!deferredForUnifloInPass) {
+        this.previousBootBucket = curBoot;
+        this.previousBootId = curBootId;
+      }
+      const result = { resumedInPlace, respawned, skipped };
+      if (resumedInPlace + respawned > 0) {
+        this.deps.onRecoveryCompleted?.(result);
+      }
+      return result;
     } finally {
       this.recoveryInFlight = false;
     }

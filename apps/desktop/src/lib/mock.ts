@@ -2694,6 +2694,8 @@ export const mockApi = {
       });
       return {
         autoResume: true,
+        autoResuming: false,
+        autoResumedCount: 0,
         unifloReady: true,
         trackedLostCount: 0,
         items: allItems,

@@ -229,3 +229,86 @@ export function selectRecoveryRows(input: RecoverySelectionInput): RecoverySelec
 
   return { rows: [], currentRow, fallbackNotice: null };
 }
+
+/** Bounded follow-up poll delays (ms) while an online host is still running post-reboot auto-recovery. */
+export const RESTORE_SETTLE_FOLLOWUP_DELAYS_MS: readonly number[] = [5_000, 10_000, 15_000, 20_000, 25_000];
+
+export interface RestoreHostSnapshot {
+  autoResume: boolean;
+  autoResuming?: boolean;
+  autoResumedCount?: number;
+  unifloReady: boolean;
+  trackedLostCount: number;
+  items: RestorableSession[];
+}
+
+export interface RestoreCacheState {
+  byHost: Record<string, RestoreHostSnapshot>;
+  updatedAt: number;
+}
+
+/** Stable primitive selector for topbar restore badge so background polls don't re-render the tab bar. */
+export function selectTrackedLostKey(cache: RestoreCacheState): string {
+  const parts: string[] = [];
+  for (const [hostId, snap] of Object.entries(cache.byHost)) {
+    if (snap.trackedLostCount > 0) parts.push(`${hostId}\u0002${snap.trackedLostCount}`);
+  }
+  parts.sort();
+  return parts.join("\u0001");
+}
+
+/** Stable primitive selector of hosts currently running automatic crash/reboot recovery. */
+export function selectAutoResumingKey(cache: RestoreCacheState): string {
+  const hosts: string[] = [];
+  for (const [hostId, snap] of Object.entries(cache.byHost)) {
+    if (snap.autoResuming) hosts.push(hostId);
+  }
+  hosts.sort();
+  return hosts.join("\u0001");
+}
+
+/** True when any online host is actively running automatic session recovery. */
+export function hasAutoResumingHostFromKey(
+  autoResumingKey: string,
+  onlineHostIds?: ReadonlySet<string>,
+): boolean {
+  if (!autoResumingKey) return false;
+  for (const hostId of autoResumingKey.split("\u0001")) {
+    if (!hostId) continue;
+    if (!onlineHostIds || onlineHostIds.has(hostId)) return true;
+  }
+  return false;
+}
+
+/** True when any online host in `cache` is actively running automatic session recovery. */
+export function hasAutoResumingHosts(
+  cache: RestoreCacheState,
+  onlineHostIds?: ReadonlySet<string>,
+): boolean {
+  return hasAutoResumingHostFromKey(selectAutoResumingKey(cache), onlineHostIds);
+}
+
+/** Sums tracked lost sessions for currently online hosts from a pre-selected primitive key. */
+export function countTrackedLostFromKey(
+  trackedLostKey: string,
+  onlineHostIds?: ReadonlySet<string>,
+): number {
+  if (!trackedLostKey) return 0;
+  let total = 0;
+  for (const part of trackedLostKey.split("\u0001")) {
+    const sep = part.indexOf("\u0002");
+    if (sep <= 0) continue;
+    const hostId = part.slice(0, sep);
+    if (onlineHostIds && !onlineHostIds.has(hostId)) continue;
+    total += Number(part.slice(sep + 1)) || 0;
+  }
+  return total;
+}
+
+/** Counts tracked crash-interrupted sessions awaiting recovery across all online hosts. */
+export function countTrackedLostSessions(
+  cache: RestoreCacheState,
+  onlineHostIds?: ReadonlySet<string>,
+): number {
+  return countTrackedLostFromKey(selectTrackedLostKey(cache), onlineHostIds);
+}

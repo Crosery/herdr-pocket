@@ -19,7 +19,13 @@ import {
   getDeletedHubSpaceKeys,
   selectBrowserHandoffKey,
 } from "../components/BrowserSpacesHub";
-import { countTrackedLostFromKey, restoreCacheStore, selectTrackedLostKey } from "../components/SessionRecoveryModal";
+import {
+  countTrackedLostFromKey,
+  hasAutoResumingHostFromKey,
+  restoreCacheStore,
+  selectAutoResumingKey,
+  selectTrackedLostKey,
+} from "../components/SessionRecoveryModal";
 import { PortalViewerModal } from "../components/PortalViewerModal";
 import { serverLabel } from "../components/Sidebar";
 import {
@@ -749,6 +755,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
   const hubHandoffKey = browserHubCacheStore.use(selectBrowserHandoffKey);
   const nativeBrowserSpaces = useBrowserSpaces().spaces;
   const restoreLostKey = restoreCacheStore.use(selectTrackedLostKey);
+  const autoResumingKey = restoreCacheStore.use(selectAutoResumingKey);
   const onlineHostIds = useMemo(
     () =>
       new Set(
@@ -867,13 +874,12 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
       : `共 ${browserTotalCount} 个浏览器空间 · ${browserRunningCount} 个由 AI 在后台运行，点击查看`;
   const trackedLostCount = useMemo(() => {
     if (!restoreLostKey) return 0;
-    const onlineIds = new Set(
-      Object.values(devices)
-        .filter((d) => d.kind === "host" && d.online)
-        .map((d) => d.id),
-    );
-    return countTrackedLostFromKey(restoreLostKey, onlineIds);
-  }, [devices, restoreLostKey]);
+    return countTrackedLostFromKey(restoreLostKey, onlineHostIds);
+  }, [onlineHostIds, restoreLostKey]);
+  const anyHostAutoResuming = useMemo(
+    () => hasAutoResumingHostFromKey(autoResumingKey, onlineHostIds),
+    [autoResumingKey, onlineHostIds],
+  );
   const homePage = useClientConfig().browser.homePage;
   const [menu, setMenu] = useState<{ x: number; y: number; tab: ShellTab } | null>(null);
   const [showMoveSpaces, setShowMoveSpaces] = useState(false);
@@ -1270,11 +1276,21 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
       </div>
       <div className="v3-tabs-drag-gap" aria-hidden="true" />
       <div className="v3-tabs-right" data-tour="tabs-right-panels">
-        {trackedLostCount > 0 ? (
+        {anyHostAutoResuming ? (
+          <button
+            type="button"
+            className="v3-panel-btn"
+            title="宿主机正在后台自动恢复中断的 Agent 会话，点击可查看进度"
+            onClick={() => openRecoveryModal()}
+          >
+            <RotateCcw size={13} className="pk-spin" />
+            <span>自动恢复中…</span>
+          </button>
+        ) : trackedLostCount > 0 ? (
           <button
             type="button"
             className="v3-panel-btn is-restore-alert"
-            title="查看并一键恢复异常中断的 Agent 会话"
+            title="查看并一键恢复未自动恢复的 Agent 会话"
             onClick={() => openRecoveryModal()}
           >
             <RotateCcw size={13} />
