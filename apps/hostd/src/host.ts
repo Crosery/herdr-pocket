@@ -108,7 +108,7 @@ import {
 import { run } from "./util.ts";
 import { changedKeys } from "./configcmd.ts";
 import { VERSION, clientConfigPath, findLayout, readClientConfig, setClientConfigValue, type LoadedClientConfig } from "@herdr-pocket/update";
-import { compareVersions, getConfigValue, type ClientConfig, type HostTools, type LogLevel, type UpstreamLatest } from "@herdr-pocket/protocol";
+import { compareVersions, effectiveUpdateChannel, getConfigValue, isReleaseEligibleForChannel, type ClientConfig, type HostTools, type LogLevel, type UpstreamLatest } from "@herdr-pocket/protocol";
 import { checkUpstream, herdrAppVersion, readUpstreamCache, writeUpstreamCache, type UpstreamDeps } from "./upstream.ts";
 
 /** The repository version (root package.json), shared with the relay and the app. */
@@ -2917,6 +2917,8 @@ export class Host {
   recordRelayRelease(rawVersion: string | undefined): void {
     const clean = typeof rawVersion === "string" ? rawVersion.trim().replace(/^v/i, "") : "";
     if (!SEMVER_RE.test(clean)) return;
+    const channel = effectiveUpdateChannel(this.settings.config.update.channel, HOSTD_VERSION);
+    if (!isReleaseEligibleForChannel(clean, channel)) return;
     const prev = this.upstream?.hostd;
     if (!prev || compareVersions(clean, prev) > 0) {
       this.upstream = { ...(this.upstream ?? {}), hostd: clean };

@@ -14,7 +14,7 @@ import { pluginStore } from "../lib/extensions";
 import { signOut } from "../lib/relay";
 import { liveStore, settingsStore, updateSettings, type ThemeChoice } from "../lib/store";
 import { availableThemes, getThemePack, themeStore } from "../lib/themes";
-import { updateStore } from "../lib/updates";
+import { isDesktopUpdateBadgeVisible, updateStore } from "../lib/updates";
 import { AssistantSettings, type AssistantTab } from "../views/settings/AssistantSettings";
 import { LogsPane } from "../views/settings/LogsPane";
 import { UpdatesPane } from "../views/settings/Panes";
@@ -72,7 +72,7 @@ export function MobileSettingsTab({
   const installedPluginsCount = pluginStore.use((s) => s.installed.length);
   const installedThemesCount = availableThemes(themeState).length;
   const activeThemeLabel = getThemePack(themeState.activeId, themeState)?.nameZh ?? "极简纯白";
-  const hasUpdate = updateStore.use((s) => !isH5Web() && Boolean(s.info?.hasUpdate));
+  const hasUpdate = updateStore.use((s) => !isH5Web() && isDesktopUpdateBadgeVisible(s));
 
   const [subPane, setSubPaneState] = useState<SubPane>(null);
   const [extTab, setExtTab] = useState<MarketplaceTab>("all");

@@ -5,7 +5,7 @@ import { router, type Href } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { LinearGradient } from "expo-linear-gradient";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { PROTOCOL_VERSION, type PortalDisplayMode } from "@herdr-pocket/protocol";
+import { PROTOCOL_VERSION, isPrereleaseVersion, type PortalDisplayMode } from "@herdr-pocket/protocol";
 import { Card, PageBackground, PageTitle, SectionHeader } from "../../components/ui";
 import { Row, RowDivider as Divider, Toggle, type RowIcon as IconName } from "../../components/rows";
 import { ConfigSnackbar } from "../../components/configParts";
@@ -206,9 +206,17 @@ export default function SettingsScreen() {
         <SectionHeader title="版本" />
         <Card style={{ paddingVertical: space.xs }}>
           {updatesSupported ? (
-            <UpdateRow demo={demo} />
+            <>
+              <UpdateRow demo={demo} />
+              <Divider />
+              <BetaChannelRow demo={demo} />
+            </>
           ) : (
-            <Row icon="update" title="当前版本" sub={`v${currentVersion()}；iOS 版不在 App 里更新`} />
+            <Row
+              icon="update"
+              title="当前版本"
+              sub={`v${currentVersion()}${isPrereleaseVersion(currentVersion()) ? "（Beta 测试版）" : ""}；iOS 版不在 App 里更新`}
+            />
           )}
           <Divider />
           <Row
@@ -561,14 +569,20 @@ function AssistantConfigCard() {
 function UpdateRow({ demo }: { demo: boolean }) {
   const p = usePalette();
   const { phase, progress, note } = useUpdate();
+  const updateChannel = useSettings((x) => x.updateChannel);
   const release = useNewRelease();
   const version = currentVersion();
+  const runningBeta = isPrereleaseVersion(version);
+  const optedBeta = updateChannel === "beta";
+  const releaseIsBeta = Boolean(release && (release.prerelease || isPrereleaseVersion(release.version)));
   const mb = release?.size ? ` · ${(release.size / 1048576).toFixed(0)} MB` : "";
   const sub =
     demo && phase === "idle"
       ? "演示模式不检查更新"
       : phase === "checking"
-        ? "正在看有没有新版本…"
+        ? optedBeta || runningBeta
+          ? "正在检查测试版与正式版更新…"
+          : "正在看有没有新正式版…"
         : phase === "downloading"
           ? `正在下载 v${release?.version ?? ""}，${Math.round(progress * 100)}%`
           : phase === "permission"
@@ -576,8 +590,11 @@ function UpdateRow({ demo }: { demo: boolean }) {
             : phase === "ready"
               ? (note ?? "下载好了，点这里安装")
               : release
-                ? (note ?? `有新版本 v${release.version}${mb}，点这里更新`)
-                : (note ?? (phase === "latest" ? `已经是最新版 v${version}` : `当前 v${version}，点一下看看有没有新版本`));
+                ? (note ?? `${releaseIsBeta ? "有新测试版（Beta）" : "有新版本"} v${release.version}${mb}，点这里更新`)
+                : (note ??
+                    (phase === "latest"
+                      ? `已经是最新${optedBeta || runningBeta ? "测试" : "正式"}版 v${version}`
+                      : `当前 v${version}${runningBeta ? "（Beta 测试版）" : ""}，点一下检查更新`));
   const onPress =
     phase === "checking" || phase === "downloading"
       ? undefined
@@ -586,7 +603,7 @@ function UpdateRow({ demo }: { demo: boolean }) {
         : release
           ? () => void downloadUpdate()
           : () => void checkForUpdate(true);
-  const badge = release && phase === "available" ? "更新" : phase === "ready" ? "安装" : null;
+  const badge = release && phase === "available" ? (releaseIsBeta ? "更新 Beta" : "更新") : phase === "ready" ? "安装" : null;
   const right =
     phase === "checking" || phase === "downloading" ? (
       <PocketSpinner size={18} />
@@ -594,9 +611,19 @@ function UpdateRow({ demo }: { demo: boolean }) {
       <View style={{ backgroundColor: p.primary, borderRadius: radius.pill, paddingHorizontal: 12, paddingVertical: 5 }}>
         <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>{badge}</Text>
       </View>
+    ) : runningBeta || optedBeta ? (
+      <View style={{ backgroundColor: p.lavenderContainer, borderRadius: radius.pill, paddingHorizontal: 10, paddingVertical: 4 }}>
+        <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 11.5 }}>Beta</Text>
+      </View>
     ) : undefined;
   return (
-    <Row icon={release ? "cellphone-arrow-down" : "update"} title={release ? "有新版本" : "检查更新"} sub={sub} right={right} onPress={onPress}>
+    <Row
+      icon={release ? "cellphone-arrow-down" : "update"}
+      title={release ? (releaseIsBeta ? "有新测试版" : "有新版本") : "检查更新"}
+      sub={sub}
+      right={right}
+      onPress={onPress}
+    >
       {phase === "downloading" ? (
         <PocketProgress progress={progress} style={{ marginTop: space.sm }} />
       ) : release?.notes && phase === "available" ? (
@@ -605,6 +632,64 @@ function UpdateRow({ demo }: { demo: boolean }) {
         </Text>
       ) : null}
     </Row>
+  );
+}
+
+/** Opt-in Beta (pre-release) update channel toggle + manual beta check for stable users. */
+function BetaChannelRow({ demo }: { demo: boolean }) {
+  const updateChannel = useSettings((x) => x.updateChannel);
+  const set = useSettings((x) => x.set);
+  const { phase } = useUpdate();
+  const optedBeta = updateChannel === "beta";
+  const runningBeta = isPrereleaseVersion(currentVersion());
+  const busy = phase === "checking" || phase === "downloading";
+
+  return (
+    <>
+      <Row
+        icon="flask-outline"
+        title="接收测试版（Beta）"
+        sub={
+          optedBeta
+            ? "已开启：可获取最新测试版（Beta）与正式版更新"
+            : "默认关闭：仅正式版会自动弹窗提示；测试版不会打扰，开启或下方手动检查即可更新"
+        }
+        right={
+          <Toggle
+            label="接收测试版（Beta）"
+            value={optedBeta}
+            disabled={demo || busy}
+            onChange={(v) => {
+              const nextChannel = v ? "beta" : "stable";
+              const curRel = useSettings.getState().updateRelease;
+              const clearStaleBeta = !v && !runningBeta && Boolean(curRel && isPrereleaseVersion(curRel.version));
+              set({
+                updateChannel: nextChannel,
+                updateCheckedAt: 0,
+                ...(clearStaleBeta ? { updateRelease: null } : {}),
+              });
+              if (v) {
+                void checkForUpdate(true, undefined, "beta");
+              } else if (clearStaleBeta) {
+                useUpdate.setState({ phase: "idle", note: null });
+              }
+            }}
+          />
+        }
+      />
+      {!optedBeta && !runningBeta ? (
+        <>
+          <Divider />
+          <Row
+            icon="test-tube"
+            title="手动检查测试版更新"
+            sub={demo ? "演示模式不可用" : "不修改默认正式版通道，仅手动检查当前最新 Beta 安装包"}
+            dim={demo || busy}
+            onPress={demo || busy ? undefined : () => void checkForUpdate(true, undefined, "beta")}
+          />
+        </>
+      ) : null}
+    </>
   );
 }
 

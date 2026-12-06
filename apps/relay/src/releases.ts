@@ -10,14 +10,19 @@ import {
   allReleaseSources,
   compareVersions,
   inMainlandChina,
+  isPrereleaseVersion,
+  isReleaseEligibleForChannel,
   LATEST_MANIFEST_URL,
   LATEST_SUMS_URL,
+  normalizeUpdateChannel,
   parseReleaseManifest,
+  parseVersion,
   RELEASE_REPO,
   releaseAssetUrl,
   releaseFromSums,
   resolveChannelFromManifest,
   type ReleaseManifest,
+  type UpdateChannel,
 } from "@herdr-pocket/protocol";
 
 const TAG_RE = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
@@ -38,6 +43,8 @@ export interface ReleaseCacheOptions {
   cacheDir?: string;
   /** Test override: upstream base URLs (`${base}/${tag}/${asset}`). */
   upstreamBases?: string[];
+  /** Test override: GitHub API base URL (default `https://api.github.com`). */
+  githubApiBase?: string;
   /** Current relay semver used as baseline before the first upstream check completes. */
   serverVersion?: string;
   /** Override background release polling interval in ms (0 disables polling). */
@@ -54,7 +61,9 @@ export interface ReleaseCacheOptions {
 }
 
 export interface RelayLatestSnapshot {
+  channel: UpdateChannel;
   latest: string | null;
+  prerelease: boolean;
   manifest?: ReleaseManifest;
   notes?: string;
   checkedAt: number;
@@ -125,6 +134,7 @@ export class ReleaseCache {
   readonly uiBundlesDir: string;
   private readonly ephemeral: boolean;
   private readonly upstreamBases?: string[];
+  private readonly githubApiBase?: string;
   private readonly log: (msg: string) => void;
   private readonly onNewRelease?: (version: string) => void;
   private readonly onUiBundleSynced?: (info: { version: string; webDir: string; adminDir: string }) => void;
@@ -136,10 +146,10 @@ export class ReleaseCache {
   private pruneDeferred = false;
   private uiSyncInflight = new Map<string, Promise<boolean>>();
   private failedUiSync404 = new Set<string>();
-  private latestKnown: string | null;
+  private latestKnownByChannel: Record<UpdateChannel, string | null>;
   private activeUiVer: string | null;
-  private latestSnapshot: RelayLatestSnapshot | null = null;
-  private latestInflight: Promise<RelayLatestSnapshot> | null = null;
+  private latestSnapshots: Record<UpdateChannel, RelayLatestSnapshot | null> = { stable: null, beta: null };
+  private latestInflights: Record<UpdateChannel, Promise<RelayLatestSnapshot> | null> = { stable: null, beta: null };
   private initTimer: NodeJS.Timeout | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
   private closed = false;
@@ -157,6 +167,7 @@ export class ReleaseCache {
     }
     this.uiBundlesDir = join(this.dir, "ui-bundles");
     this.upstreamBases = opts.upstreamBases?.length ? [...opts.upstreamBases] : undefined;
+    this.githubApiBase = opts.githubApiBase?.trim() ? opts.githubApiBase.trim().replace(/\/+$/, "") : undefined;
     this.log = opts.log ?? (() => {});
     this.onNewRelease = opts.onNewRelease;
     this.onUiBundleSynced = opts.onUiBundleSynced;
@@ -166,8 +177,11 @@ export class ReleaseCache {
         ? Math.floor(opts.maxUiBundleUncompressedBytes)
         : MAX_UI_BUNDLE_UNCOMPRESSED_BYTES;
     const baseVer = opts.serverVersion?.trim().replace(/^v/i, "") ?? "";
-    this.serverVer = SEMVER_RE.test(baseVer) ? baseVer : null;
-    this.latestKnown = this.serverVer;
+    this.serverVer = parseVersion(baseVer)?.raw ?? null;
+    this.latestKnownByChannel = {
+      stable: this.serverVer && !isPrereleaseVersion(this.serverVer) ? this.serverVer : null,
+      beta: this.serverVer,
+    };
     this.activeUiVer = this.serverVer;
     mkdirSync(this.dir, { recursive: true });
     this.restoreLatestUiBundle();
@@ -177,18 +191,18 @@ export class ReleaseCache {
     if (pollMs > 0) {
       this.initTimer = setTimeout(() => {
         this.initTimer = null;
-        if (!this.closed) void this.checkLatestRelease(true).catch(() => {});
+        if (!this.closed) void this.checkLatestRelease(true, "stable").catch(() => {});
       }, Math.min(1500, pollMs));
       this.initTimer.unref?.();
       this.pollTimer = setInterval(() => {
-        if (!this.closed) void this.checkLatestRelease(true).catch(() => {});
+        if (!this.closed) void this.checkLatestRelease(true, "stable").catch(() => {});
       }, pollMs);
       this.pollTimer.unref?.();
     }
   }
 
-  latestVersion(): string | null {
-    return this.latestKnown;
+  latestVersion(channel: UpdateChannel = "stable"): string | null {
+    return this.latestKnownByChannel[normalizeUpdateChannel(channel)];
   }
 
   activeUiVersion(): string | null {
@@ -399,11 +413,16 @@ export class ReleaseCache {
     }
   }
 
-  private async fetchGithubLatest(): Promise<{ version: string; body?: string } | null> {
+  private async fetchGithubLatest(channel: UpdateChannel = "stable"): Promise<{ version: string; body?: string } | null> {
+    const apiBase = this.githubApiBase || "https://api.github.com";
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), LATEST_FETCH_TIMEOUT_MS);
     try {
-      const res = await fetch(`https://api.github.com/repos/${RELEASE_REPO}/releases/latest`, {
+      const endpoint =
+        channel === "beta"
+          ? `${apiBase}/repos/${RELEASE_REPO}/releases?per_page=15`
+          : `${apiBase}/repos/${RELEASE_REPO}/releases/latest`;
+      const res = await fetch(endpoint, {
         signal: ac.signal,
         headers: {
           Accept: "application/vnd.github+json",
@@ -413,11 +432,31 @@ export class ReleaseCache {
         },
       });
       if (!res.ok) return null;
+      if (channel === "beta") {
+        const list = (await res.json()) as Array<{ tag_name?: string; body?: string; draft?: boolean; prerelease?: boolean }>;
+        if (!Array.isArray(list)) return null;
+        let best: { version: string; body?: string } | null = null;
+        for (const item of list) {
+          if (!item || item.draft) continue;
+          const parsed = parseVersion(item.tag_name ?? "");
+          if (!parsed) continue;
+          if (!best || compareVersions(parsed.raw, best.version) > 0) {
+            best = {
+              version: parsed.raw,
+              body: typeof item.body === "string" && item.body.trim() ? item.body.trim() : undefined,
+            };
+          }
+        }
+        return best;
+      }
       const json = (await res.json()) as { tag_name?: string; body?: string; draft?: boolean; prerelease?: boolean };
       if (json.draft || json.prerelease) return null;
-      const v = (json.tag_name ?? "").trim().replace(/^v/i, "");
-      if (!SEMVER_RE.test(v)) return null;
-      return { version: v, body: typeof json.body === "string" && json.body.trim() ? json.body.trim() : undefined };
+      const parsed = parseVersion(json.tag_name ?? "");
+      if (!parsed || !isReleaseEligibleForChannel(parsed.raw, "stable", json.prerelease)) return null;
+      return {
+        version: parsed.raw,
+        body: typeof json.body === "string" && json.body.trim() ? json.body.trim() : undefined,
+      };
     } catch {
       return null;
     } finally {
@@ -425,11 +464,14 @@ export class ReleaseCache {
     }
   }
 
-  async checkLatestRelease(force = false): Promise<RelayLatestSnapshot> {
-    if (!force && this.latestSnapshot && Date.now() - this.latestSnapshot.checkedAt < LATEST_CACHE_TTL_MS) {
-      return this.latestSnapshot;
+  async checkLatestRelease(force = false, rawChannel: UpdateChannel = "stable"): Promise<RelayLatestSnapshot> {
+    const channel = normalizeUpdateChannel(rawChannel);
+    const cachedSnap = this.latestSnapshots[channel];
+    if (!force && cachedSnap && Date.now() - cachedSnap.checkedAt < LATEST_CACHE_TTL_MS) {
+      return cachedSnap;
     }
-    if (this.latestInflight) return this.latestInflight;
+    const existing = this.latestInflights[channel];
+    if (existing) return existing;
 
     const task = (async (): Promise<RelayLatestSnapshot> => {
       let manifest: ReleaseManifest | undefined;
@@ -438,37 +480,81 @@ export class ReleaseCache {
       let ghVersion: string | null = null;
 
       if (this.upstreamBases?.length) {
-        const manifestUrls = this.upstreamBases.map((b) => `${b.replace(/\/+$/, "")}/latest/RELEASE-MANIFEST.json`);
-        const sumsUrls = this.upstreamBases.map((b) => `${b.replace(/\/+$/, "")}/latest/SHA256SUMS`);
-        const noteUrls = this.upstreamBases.map((b) => `${b.replace(/\/+$/, "")}/latest/RELEASE-NOTES.md`);
-        manifest = await this.fetchFirstManifest(manifestUrls);
-        if (!manifest) {
-          for (const u of sumsUrls) {
-            const txt = await this.fetchTextNoCache(u);
-            const parsed = txt ? releaseFromSums(txt) : null;
-            if (parsed) {
-              sumsVersion = parsed.version;
-              break;
+        const stableManifestUrls = this.upstreamBases.map((b) => `${b.replace(/\/+$/, "")}/latest/RELEASE-MANIFEST.json`);
+        const stableSumsUrls = this.upstreamBases.map((b) => `${b.replace(/\/+$/, "")}/latest/SHA256SUMS`);
+        const stableNoteUrls = this.upstreamBases.map((b) => `${b.replace(/\/+$/, "")}/latest/RELEASE-NOTES.md`);
+        const ghPromise = this.githubApiBase ? this.fetchGithubLatest(channel) : Promise.resolve(null);
+
+        if (channel === "beta") {
+          const betaManifestUrls = this.upstreamBases.map((b) => `${b.replace(/\/+$/, "")}/beta/RELEASE-MANIFEST.json`);
+          const betaSumsUrls = this.upstreamBases.map((b) => `${b.replace(/\/+$/, "")}/beta/SHA256SUMS`);
+          const [gh, betaManifest, stableManifest] = await Promise.all([
+            ghPromise,
+            this.fetchFirstManifest(betaManifestUrls),
+            this.fetchFirstManifest(stableManifestUrls),
+          ]);
+          if (gh) {
+            ghVersion = gh.version;
+            if (gh.body) notes = gh.body;
+          }
+          if (betaManifest && stableManifest) {
+            manifest =
+              compareVersions(betaManifest.releaseVersion, stableManifest.releaseVersion) >= 0
+                ? betaManifest
+                : stableManifest;
+          } else {
+            manifest = betaManifest ?? stableManifest;
+          }
+          if (!ghVersion && !manifest) {
+            for (const u of [...betaSumsUrls, ...stableSumsUrls]) {
+              const txt = await this.fetchTextNoCache(u);
+              const parsed = txt ? releaseFromSums(txt) : null;
+              if (parsed && (!sumsVersion || compareVersions(parsed.version, sumsVersion) > 0)) {
+                sumsVersion = parsed.version;
+              }
             }
           }
+        } else {
+          const [gh, stableManifest] = await Promise.all([ghPromise, this.fetchFirstManifest(stableManifestUrls)]);
+          if (gh && isReleaseEligibleForChannel(gh.version, "stable")) {
+            ghVersion = gh.version;
+            if (gh.body) notes = gh.body;
+          }
+          if (stableManifest && isReleaseEligibleForChannel(stableManifest.releaseVersion, "stable")) {
+            manifest = stableManifest;
+          }
+          if (!ghVersion && !manifest) {
+            for (const u of stableSumsUrls) {
+              const txt = await this.fetchTextNoCache(u);
+              const parsed = txt ? releaseFromSums(txt) : null;
+              if (parsed && isReleaseEligibleForChannel(parsed.version, "stable")) {
+                sumsVersion = parsed.version;
+                break;
+              }
+            }
+          }
+          if (!notes) {
+            notes = await this.fetchFirstNotes(stableNoteUrls);
+          }
         }
-        notes = await this.fetchFirstNotes(noteUrls);
       } else {
         const china = inMainlandChina();
         const [gh, mirrorManifest] = await Promise.all([
-          this.fetchGithubLatest(),
+          this.fetchGithubLatest(channel),
           this.fetchFirstManifest(allReleaseSources(LATEST_MANIFEST_URL, china)),
         ]);
-        if (gh) {
+        if (gh && isReleaseEligibleForChannel(gh.version, channel)) {
           ghVersion = gh.version;
           if (gh.body) notes = gh.body;
         }
-        manifest = mirrorManifest;
+        if (mirrorManifest && isReleaseEligibleForChannel(mirrorManifest.releaseVersion, channel)) {
+          manifest = mirrorManifest;
+        }
         if (!ghVersion && !manifest) {
           for (const u of allReleaseSources(LATEST_SUMS_URL, china)) {
             const txt = await this.fetchTextNoCache(u);
             const parsed = txt ? releaseFromSums(txt) : null;
-            if (parsed) {
+            if (parsed && isReleaseEligibleForChannel(parsed.version, channel)) {
               sumsVersion = parsed.version;
               break;
             }
@@ -478,7 +564,7 @@ export class ReleaseCache {
 
       let best: string | null = null;
       for (const cand of [ghVersion, manifest?.releaseVersion, sumsVersion]) {
-        if (cand && SEMVER_RE.test(cand) && (!best || compareVersions(cand, best) > 0)) {
+        if (cand && isReleaseEligibleForChannel(cand, channel) && (!best || compareVersions(cand, best) > 0)) {
           best = cand;
         }
       }
@@ -488,72 +574,88 @@ export class ReleaseCache {
           ? this.upstreamBases.map((b) => `${b.replace(/\/+$/, "")}/v${best}/RELEASE-MANIFEST.json`)
           : allReleaseSources(releaseAssetUrl(best, "RELEASE-MANIFEST.json"), inMainlandChina());
         const taggedManifest = await this.fetchFirstManifest(taggedManifestUrls);
-        if (taggedManifest) manifest = taggedManifest;
+        if (taggedManifest && isReleaseEligibleForChannel(taggedManifest.releaseVersion, channel)) {
+          manifest = taggedManifest;
+        }
       }
 
-      if (best && !notes) {
+      if (best && (!notes || (channel === "beta" && ghVersion !== best))) {
         const taggedNotesUrls = this.upstreamBases?.length
           ? this.upstreamBases.map((b) => `${b.replace(/\/+$/, "")}/v${best}/RELEASE-NOTES.md`)
           : allReleaseSources(releaseAssetUrl(best, "RELEASE-NOTES.md"), inMainlandChina());
-        notes = await this.fetchFirstNotes(taggedNotesUrls);
+        const taggedNotes = await this.fetchFirstNotes(taggedNotesUrls);
+        if (taggedNotes) notes = taggedNotes;
       }
 
-      const bundleChannel = manifest ? resolveChannelFromManifest(manifest, "bundle") : null;
-      const uiTarget =
-        bundleChannel && SEMVER_RE.test(bundleChannel.version)
-          ? {
-              version: bundleChannel.version,
-              tag: bundleChannel.tag,
-              fileName: bundleChannel.fileName,
-              sha256: bundleChannel.sha256,
-            }
-          : !manifest && best
-            ? { version: best }
-            : null;
-
+      // Only the stable channel drives UI bundle hot-sync and global WebSocket `release_update` broadcasts.
       let uiSyncedNow = false;
-      if (uiTarget && this.autoSyncUiBundles && (!this.activeUiVer || compareVersions(uiTarget.version, this.activeUiVer) > 0)) {
-        try {
-          uiSyncedNow = await this.syncUiBundleForVersion(uiTarget.version, uiTarget);
-        } catch (err) {
-          this.log(`releases: UI bundle hot-sync for v${uiTarget.version} skipped (${err instanceof Error ? err.message : String(err)})`);
+      if (channel === "stable" && best && !isPrereleaseVersion(best)) {
+        const bundleChannel = manifest ? resolveChannelFromManifest(manifest, "bundle") : null;
+        const uiTarget =
+          bundleChannel && isReleaseEligibleForChannel(bundleChannel.version, "stable")
+            ? {
+                version: bundleChannel.version,
+                tag: bundleChannel.tag,
+                fileName: bundleChannel.fileName,
+                sha256: bundleChannel.sha256,
+              }
+            : !manifest
+              ? { version: best }
+              : null;
+
+        if (uiTarget && this.autoSyncUiBundles && (!this.activeUiVer || compareVersions(uiTarget.version, this.activeUiVer) > 0)) {
+          try {
+            uiSyncedNow = await this.syncUiBundleForVersion(uiTarget.version, uiTarget);
+          } catch (err) {
+            this.log(`releases: UI bundle hot-sync for v${uiTarget.version} skipped (${err instanceof Error ? err.message : String(err)})`);
+          }
         }
       }
 
       const checkedAt = Date.now();
-      const prevKnown = this.latestKnown;
+      const prevKnown = this.latestKnownByChannel[channel];
       if (best && (!prevKnown || compareVersions(best, prevKnown) > 0)) {
-        this.latestKnown = best;
-        if (prevKnown !== null) {
+        this.latestKnownByChannel[channel] = best;
+        if (channel === "stable" && prevKnown !== null) {
           this.log(`releases: detected newer release v${best} (was v${prevKnown})`);
           this.onNewRelease?.(best);
         }
-      } else if (uiSyncedNow && best) {
+      } else if (channel === "stable" && uiSyncedNow && best) {
         this.onNewRelease?.(best);
       }
 
+      const resolvedLatest = best ?? this.latestKnownByChannel[channel];
       const snap: RelayLatestSnapshot = {
-        latest: best ?? this.latestKnown,
-        ...(manifest ? { manifest } : {}),
+        channel,
+        latest: resolvedLatest,
+        prerelease: Boolean(resolvedLatest && isPrereleaseVersion(resolvedLatest)),
+        ...(manifest && isReleaseEligibleForChannel(manifest.releaseVersion, channel) ? { manifest } : {}),
         ...(notes ? { notes } : {}),
         checkedAt,
       };
-      this.latestSnapshot = snap;
+      this.latestSnapshots[channel] = snap;
       return snap;
     })().finally(() => {
-      if (this.latestInflight === task) this.latestInflight = null;
+      if (this.latestInflights[channel] === task) this.latestInflights[channel] = null;
     });
 
-    this.latestInflight = task;
+    this.latestInflights[channel] = task;
     return task;
   }
 
   async handleLatest(req: IncomingMessage, res: ServerResponse, relayVersion: string): Promise<void> {
-    const force = (req.url ?? "").includes("refresh=1");
-    const snap = await this.checkLatestRelease(force);
+    const parsedUrl = new URL(req.url ?? "/", "http://localhost");
+    const force = parsedUrl.searchParams.get("refresh") === "1";
+    const channel = normalizeUpdateChannel(parsedUrl.searchParams.get("channel"));
+    const snap = await this.checkLatestRelease(force, channel);
+    const fallbackVer =
+      channel === "stable" ? (!isPrereleaseVersion(relayVersion) ? relayVersion : null) : relayVersion;
+    const latest = snap.latest ?? this.latestKnownByChannel[channel] ?? fallbackVer;
     const body = JSON.stringify({
       ok: true,
-      latest: snap.latest ?? this.latestKnown ?? relayVersion,
+      channel,
+      latest,
+      prerelease: Boolean(latest && isPrereleaseVersion(latest)),
       relayVersion,
       manifest: snap.manifest ?? null,
       notes: snap.notes ?? null,

@@ -48,7 +48,8 @@ import {
   useBrowserSpaces,
 } from "../lib/browserSpaces";
 import { assetUrl, copyToClipboard, detectPlatform, isH5Web, isTauri } from "../lib/bridge";
-import { restoreUpdatePrompt, updateStore } from "../lib/updates";
+import { clientConfigStore } from "../lib/config";
+import { isDesktopUpdateBadgeVisible, restoreUpdatePrompt, updateStore } from "../lib/updates";
 import {
   ATTENTION_CATEGORY_META,
   attentionStore,
@@ -4310,6 +4311,8 @@ function ShellPanelOpen({ panel }: { panel: PanelId }) {
 
 function UpdateStatusSegment() {
   const st = updateStore.use((s) => s);
+  const configuredChannel = clientConfigStore.use((s) => s.config.update.channel);
+  void configuredChannel;
   if (isH5Web()) return null;
   if (st.checking) {
     return (
@@ -4319,7 +4322,7 @@ function UpdateStatusSegment() {
       </span>
     );
   }
-  if (!st.info?.hasUpdate) return null;
+  if (!isDesktopUpdateBadgeVisible(st) || !st.info) return null;
   const busy =
     st.installPhase === "downloading" ||
     st.installPhase === "verifying" ||

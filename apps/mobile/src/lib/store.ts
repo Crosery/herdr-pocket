@@ -1,7 +1,7 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { create } from "zustand";
 import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
-import type { Agent, ChatDisplayMode, Device, PortalDisplayMode, TutorialStatus } from "@herdr-pocket/protocol";
+import type { Agent, ChatDisplayMode, Device, PortalDisplayMode, TutorialStatus, UpdateChannel } from "@herdr-pocket/protocol";
 import type { TermKeyLayout } from "./termkeys";
 
 export const safeAsyncStorage: StateStorage = {
@@ -56,6 +56,10 @@ export interface ReleaseInfo {
   /** Release page, for reading or downloading by hand. */
   page: string;
   notes: string;
+  /** True when this release is a pre-release build (e.g. `0.3.12-beta.1`). */
+  prerelease?: boolean;
+  /** Channel used when discovering this release (`"stable"` or `"beta"`). */
+  channel?: UpdateChannel;
 }
 
 interface SettingsState {
@@ -90,7 +94,8 @@ interface SettingsState {
   alertDone: boolean;
   /** Whether the notification permission was asked once already. */
   alertsAsked: boolean;
-  /** In-app update: last check, what it found, and the version the one-time prompt was shown for. */
+  /** In-app update: channel (`"stable"` default, `"beta"` opt-in), last check, found release, and prompted version. */
+  updateChannel: UpdateChannel;
   updateCheckedAt: number;
   updateRelease: ReleaseInfo | null;
   updatePrompted: string | null;
@@ -133,6 +138,7 @@ export const useSettings = create<SettingsState>()(
       alertBlocked: true,
       alertDone: true,
       alertsAsked: false,
+      updateChannel: "stable",
       updateCheckedAt: 0,
       updateRelease: null,
       updatePrompted: null,

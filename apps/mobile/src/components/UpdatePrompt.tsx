@@ -6,7 +6,9 @@ import { useEffect } from "react";
 import { AppState } from "react-native";
 import { Text } from "react-native-paper";
 import { router } from "expo-router";
+import { isPrereleaseVersion } from "@herdr-pocket/protocol";
 import { checkForUpdate, currentVersion, downloadUpdate, useNewRelease, useUpdate } from "../lib/update";
+import { activeMobileUpdateChannel, shouldShowMobileAutoPrompt } from "../lib/updateChannel";
 import { useSettings } from "../lib/store";
 import { Mascot } from "./Mascot";
 import { PocketDialog } from "./pocket";
@@ -17,6 +19,7 @@ export function UpdatePrompt() {
   const release = useNewRelease();
   const phase = useUpdate((s) => s.phase);
   const prompted = useSettings((s) => s.updatePrompted);
+  const updateChannel = useSettings((s) => s.updateChannel);
 
   useEffect(() => {
     void checkForUpdate();
@@ -24,7 +27,16 @@ export function UpdatePrompt() {
     return () => sub.remove();
   }, []);
 
-  const visible = !!release && phase === "available" && prompted !== release.version;
+  const current = currentVersion();
+  const activeChannel = activeMobileUpdateChannel(updateChannel, current);
+  const visible = shouldShowMobileAutoPrompt({
+    release,
+    phase,
+    promptedVersion: prompted,
+    channel: activeChannel,
+    currentVersion: current,
+  });
+  const isBeta = Boolean(release && (release.prerelease || isPrereleaseVersion(release.version)));
   const close = () => release && useSettings.getState().set({ updatePrompted: release.version });
 
   return (
@@ -32,8 +44,8 @@ export function UpdatePrompt() {
       visible={visible}
       onDismiss={close}
       hero={<Mascot mood="hello" size={72} />}
-      title="有新版本啦"
-      body={`Herdr Pocket v${release?.version ?? ""} 已经发布，你现在用的是 v${currentVersion()}。`}
+      title={isBeta ? "有新测试版（Beta）" : "有新版本啦"}
+      body={`Herdr Pocket v${release?.version ?? ""} 已经发布，你现在用的是 v${current}。`}
       actions={[
         { label: "以后再说", onPress: close, tone: "ghost" },
         {

@@ -1,15 +1,20 @@
 import {
   LATEST_MANIFEST_URL,
   LATEST_SUMS_URL,
+  RELEASES_LIST_API_URL,
   RELEASE_REPO,
   SOURCE_PROBE_SLACK_MS,
   SOURCE_PROBE_TIMEOUT_MS,
   cachedWinner,
   compareVersions,
   decideRegion,
+  isPrereleaseVersion,
+  isReleaseEligibleForChannel,
   localTimeZone,
+  normalizeUpdateChannel,
   orderWithPreferredSource,
   parseReleaseManifest,
+  parseVersion,
   pickLowestLatency,
   releaseFromSums,
   resolveChannelFromManifest,
@@ -28,6 +33,7 @@ import {
   type ReleaseManifest,
   type SourceCache,
   type SourceProbe,
+  type UpdateChannel,
 } from "@herdr-pocket/protocol";
 import { desktopSessionStore, type DesktopSessionStore } from "./sessionStore";
 import { clearVaultSession, readVaultSession, recognizeWebDevice, writeVaultSession } from "./h5Identity";
@@ -613,6 +619,10 @@ export interface ReleaseUpdateInfo {
   current: string;
   latest: string;
   hasUpdate: boolean;
+  /** Release channel queried (`"stable"` default, `"beta"` opt-in). */
+  channel?: UpdateChannel;
+  /** True when `latest` is a pre-release build (e.g. `0.3.12-beta.1`). */
+  prerelease?: boolean;
   pageUrl: string;
   /** The installer through the source that answered (a mirror or github.com). */
   downloadUrl: string;
@@ -640,6 +650,7 @@ export type UpdateCheckOptions =
       setting?: RegionSetting | string;
       mirrors?: string[];
       preferredSource?: string;
+      channel?: UpdateChannel;
       forceRace?: boolean;
       relayServer?: string;
       minExpectedVersion?: string;
@@ -1060,21 +1071,23 @@ export async function fetchVersionReleaseNotes(
 }
 
 interface RelayLatestResponse {
+  channel?: UpdateChannel;
   latest?: string;
+  prerelease?: boolean;
   relayVersion?: string;
   manifest?: ReleaseManifest | null;
   notes?: string | null;
 }
 
-const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
-
 function cleanSemver(raw: string | undefined | null): string | null {
-  if (!raw || typeof raw !== "string") return null;
-  const v = raw.trim().replace(/^v/i, "");
-  return SEMVER_RE.test(v) ? v : null;
+  return parseVersion(raw)?.raw ?? null;
 }
 
-async function fetchRelayLatest(relayServer?: string, timeoutMs = 3500): Promise<RelayLatestResponse | null> {
+async function fetchRelayLatest(
+  relayServer?: string,
+  channel: UpdateChannel = "stable",
+  timeoutMs = 3500,
+): Promise<RelayLatestResponse | null> {
   const raw = relayServer?.trim().replace(/\/+$/, "");
   if (!raw || /^demo:/i.test(raw)) return null;
   let parsed: URL;
@@ -1088,10 +1101,64 @@ async function fetchRelayLatest(relayServer?: string, timeoutMs = 3500): Promise
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   try {
-    const res = await fetch(`${raw}/v1/releases/latest`, { signal: ac.signal, cache: "no-store" });
+    const query = channel === "beta" ? "?channel=beta" : "";
+    const res = await fetch(`${raw}/v1/releases/latest${query}`, { signal: ac.signal, cache: "no-store" });
     if (!res.ok) return null;
     const data = (await res.json().catch(() => null)) as RelayLatestResponse | null;
     return data && typeof data === "object" ? data : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchGithubReleasesListWeb(timeoutMs = 4500): Promise<GithubLatestRelease | null> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    const res = await fetch(RELEASES_LIST_API_URL, {
+      signal: ac.signal,
+      headers: { Accept: "application/vnd.github+json" },
+      cache: "no-store",
+    });
+    if (!res.ok) return null;
+    const list = (await res.json().catch(() => null)) as Array<{
+      tag_name?: string;
+      html_url?: string;
+      published_at?: string;
+      body?: string;
+      draft?: boolean;
+      prerelease?: boolean;
+      assets?: Array<{ name?: string; size?: number; browser_download_url?: string; digest?: string | null }>;
+    }> | null;
+    if (!Array.isArray(list)) return null;
+    let best: GithubLatestRelease | null = null;
+    for (const item of list) {
+      if (!item || item.draft) continue;
+      const ver = cleanSemver(item.tag_name);
+      if (!ver) continue;
+      if (!best || compareVersions(ver, best.version) > 0) {
+        best = {
+          version: ver,
+          tagName: item.tag_name?.trim() || `v${ver}`,
+          htmlUrl: item.html_url || `https://github.com/${RELEASE_REPO}/releases/tag/v${ver}`,
+          publishedAt: item.published_at || "",
+          body: item.body || "",
+          assets: (item.assets ?? [])
+            .filter((a): a is { name: string; size?: number; browser_download_url: string; digest?: string | null } =>
+              Boolean(a?.name && a?.browser_download_url),
+            )
+            .map((a) => ({
+              name: a.name,
+              size: a.size ?? 0,
+              browserDownloadUrl: a.browser_download_url,
+              sha256: /^sha256:([0-9a-f]{64})$/i.exec(a.digest ?? "")?.[1]?.toLowerCase(),
+            })),
+        };
+      }
+    }
+    return best;
   } catch {
     return null;
   } finally {
@@ -1147,10 +1214,16 @@ async function fetchTaggedManifestOrSums(
 export async function checkReleaseUpdate(opts?: UpdateCheckOptions): Promise<ReleaseUpdateInfo> {
   const optObj = typeof opts === "object" && opts !== null ? opts : undefined;
   const forceRace = Boolean(optObj?.forceRace);
-  const relayPromise = fetchRelayLatest(optObj?.relayServer);
+  const updateChannel: UpdateChannel = normalizeUpdateChannel(optObj?.channel);
+  const relayPromise = fetchRelayLatest(optObj?.relayServer, updateChannel);
   const ghPromise: Promise<GithubLatestRelease | null> = isTauri()
-    ? tauriInvoke<GithubLatestRelease>("update_fetch_github_latest", { timeoutMs: DESKTOP_PROBE_TIMEOUT_MS }).catch(() => null)
-    : Promise.resolve(null);
+    ? tauriInvoke<GithubLatestRelease>("update_fetch_github_latest", {
+        timeoutMs: DESKTOP_PROBE_TIMEOUT_MS,
+        channel: updateChannel,
+      }).catch(() => null)
+    : updateChannel === "beta"
+      ? fetchGithubReleasesListWeb(DESKTOP_PROBE_TIMEOUT_MS)
+      : Promise.resolve(null);
 
   const { decision, mirrors, preferredSource } = await updateRegion(opts);
   const base = sourcePrefixes(decision.region, mirrors);
@@ -1231,6 +1304,20 @@ export async function checkReleaseUpdate(opts?: UpdateCheckOptions): Promise<Rel
   const channel = desktopReleaseChannel(platform, macArch);
 
   const [gh, relay] = await Promise.all([ghPromise, relayPromise]);
+  let sawIneligiblePrerelease = false;
+  if (version && !isReleaseEligibleForChannel(version, updateChannel)) {
+    sawIneligiblePrerelease = true;
+    version = undefined;
+    sumsMap = undefined;
+    manifest = undefined;
+  }
+  if (gh && !isReleaseEligibleForChannel(gh.version, updateChannel)) {
+    sawIneligiblePrerelease = true;
+  }
+  if (relay?.latest && !isReleaseEligibleForChannel(relay.latest, updateChannel)) {
+    sawIneligiblePrerelease = true;
+  }
+  const ghEligible = Boolean(gh && isReleaseEligibleForChannel(gh.version, updateChannel));
   const ghExpectedAsset = gh ? platformDownloadAsset(gh.version, platform, macArch) : "";
   const ghHasPlatformAsset = Boolean(gh && gh.assets.some((a) => a.name === ghExpectedAsset));
 
@@ -1239,10 +1326,10 @@ export async function checkReleaseUpdate(opts?: UpdateCheckOptions): Promise<Rel
     cleanSemver(optObj?.minExpectedVersion),
     cleanSemver(relay?.latest),
     cleanSemver(relay?.relayVersion),
-    ghHasPlatformAsset ? cleanSemver(gh?.version) : null,
+    ghEligible && (ghHasPlatformAsset || updateChannel === "beta") ? cleanSemver(gh?.version) : null,
     cleanSemver(version),
   ]) {
-    if (cand && (!newestHint || compareVersions(cand, newestHint) > 0)) {
+    if (cand && isReleaseEligibleForChannel(cand, updateChannel) && (!newestHint || compareVersions(cand, newestHint) > 0)) {
       newestHint = cand;
     }
   }
@@ -1250,7 +1337,11 @@ export async function checkReleaseUpdate(opts?: UpdateCheckOptions): Promise<Rel
   // Bypass stale mirror /releases/latest caches whenever Relay, push hint, or GitHub API knows a newer tag.
   if (newestHint && (!version || compareVersions(newestHint, version) > 0)) {
     const relayManifest = relay?.manifest ? parseReleaseManifest(JSON.stringify(relay.manifest)) : null;
-    if (relayManifest && compareVersions(relayManifest.releaseVersion, newestHint) >= 0) {
+    if (
+      relayManifest &&
+      isReleaseEligibleForChannel(relayManifest.releaseVersion, updateChannel) &&
+      compareVersions(relayManifest.releaseVersion, newestHint) >= 0
+    ) {
       version = relayManifest.releaseVersion;
       manifest = relayManifest;
       sumsMap = Object.fromEntries(
@@ -1262,7 +1353,7 @@ export async function checkReleaseUpdate(opts?: UpdateCheckOptions): Promise<Rel
     } else {
       const tagSources = orderWithPreferredSource(base, preferredSource, source ?? cached);
       const tagged = await fetchTaggedManifestOrSums(newestHint, tagSources);
-      if (tagged) {
+      if (tagged && isReleaseEligibleForChannel(tagged.version, updateChannel)) {
         source = tagged.source;
         version = tagged.version;
         sumsMap = tagged.sums;
@@ -1272,14 +1363,18 @@ export async function checkReleaseUpdate(opts?: UpdateCheckOptions): Promise<Rel
   }
 
   if (version === undefined) {
-    if (gh) {
+    if (gh && ghEligible) {
       version = gh.version;
       source = "";
+    } else if (updateChannel === "stable" && sawIneligiblePrerelease) {
+      // Upstream only returned a prerelease while stable channel is active: treat as up-to-date.
+      version = current;
+      source = source ?? "";
     } else {
       nativeLog("warn", "update", "no release source answered", { region: decision.region, sources: base.length });
       throw new Error("检查更新失败，GitHub 与镜像线路均未响应，请检查网络连接");
     }
-  } else if (gh && ghHasPlatformAsset && compareVersions(gh.version, version) > 0) {
+  } else if (gh && ghEligible && ghHasPlatformAsset && compareVersions(gh.version, version) > 0) {
     // GitHub API has a newer release that actually ships this platform's installer.
     version = gh.version;
     sumsMap = undefined;
@@ -1287,7 +1382,9 @@ export async function checkReleaseUpdate(opts?: UpdateCheckOptions): Promise<Rel
   }
 
   const chEntry = manifest ? resolveChannelFromManifest(manifest, channel) : null;
-  const resolvedVersion = manifest ? (chEntry?.version ?? current) : version;
+  const candidateVersion = manifest ? (chEntry?.version ?? current) : version;
+  const resolvedEligible = isReleaseEligibleForChannel(candidateVersion, updateChannel);
+  const resolvedVersion = resolvedEligible ? candidateVersion : current;
   const assetName = chEntry?.fileName ?? platformDownloadAsset(resolvedVersion, platform, macArch);
   const rawUrl = `https://github.com/${RELEASE_REPO}/releases/download/v${resolvedVersion}/${assetName}`;
 
@@ -1299,6 +1396,7 @@ export async function checkReleaseUpdate(opts?: UpdateCheckOptions): Promise<Rel
     remembered: probes === undefined,
     latest: resolvedVersion,
     channel,
+    updateChannel,
   });
 
   const orderedSources =
@@ -1312,7 +1410,7 @@ export async function checkReleaseUpdate(opts?: UpdateCheckOptions): Promise<Rel
   const sha256 = chEntry?.sha256 ?? sumsMap?.[assetName] ?? ghAsset?.sha256;
   const assetSize = chEntry?.size || ghAsset?.size || undefined;
   const assetConfirmed = manifest ? Boolean(chEntry) : sumsMap ? Boolean(sumsMap[assetName]) : Boolean(ghAsset);
-  const hasUpdate = assetConfirmed && compareVersions(resolvedVersion, current) > 0;
+  const hasUpdate = resolvedEligible && assetConfirmed && compareVersions(resolvedVersion, current) > 0;
   const relayNotes =
     relay?.notes && cleanSemver(relay.latest) === resolvedVersion
       ? relay.notes.trim()
@@ -1327,6 +1425,8 @@ export async function checkReleaseUpdate(opts?: UpdateCheckOptions): Promise<Rel
     current,
     latest: resolvedVersion,
     hasUpdate,
+    channel: updateChannel,
+    prerelease: isPrereleaseVersion(resolvedVersion),
     pageUrl: ghMatch?.htmlUrl || `https://github.com/${RELEASE_REPO}/releases/tag/v${resolvedVersion}`,
     downloadUrl: sourceUrl(winner, rawUrl),
     assetName,

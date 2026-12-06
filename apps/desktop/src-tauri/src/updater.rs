@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 const GITHUB_LATEST_API: &str = "https://api.github.com/repos/Crosery/herdr-pocket/releases/latest";
+const GITHUB_RELEASES_LIST_API: &str = "https://api.github.com/repos/Crosery/herdr-pocket/releases?per_page=15";
 const MAX_ASSET_BYTES: u64 = 450 * 1024 * 1024;
 const ALLOWED_REPO_DOWNLOAD_SEGMENT: &str = "https://github.com/Crosery/herdr-pocket/releases/download/v";
 #[cfg(target_os = "macos")]
@@ -514,6 +515,7 @@ pub struct GithubLatestRelease {
     pub html_url: String,
     pub published_at: String,
     pub body: String,
+    pub prerelease: bool,
     pub assets: Vec<GithubReleaseAsset>,
 }
 
@@ -559,6 +561,8 @@ struct ApiRelease {
     html_url: Option<String>,
     published_at: Option<String>,
     body: Option<String>,
+    draft: Option<bool>,
+    prerelease: Option<bool>,
     assets: Option<Vec<ApiAsset>>,
 }
 
@@ -571,6 +575,7 @@ struct ApiAsset {
 }
 
 fn is_valid_semver_tag(v: &str) -> bool {
+    let v = v.split('+').next().unwrap_or("");
     let mut parts = v.splitn(2, '-');
     let main = parts.next().unwrap_or("");
     let nums: Vec<&str> = main.split('.').collect();
@@ -579,12 +584,116 @@ fn is_valid_semver_tag(v: &str) -> bool {
     }
     if let Some(pre) = parts.next() {
         !pre.is_empty()
-            && pre
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            && pre.split('.').all(|id| {
+                !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
     } else {
         true
     }
+}
+
+fn split_semver(raw: &str) -> (Vec<u64>, Option<&str>) {
+    let s = raw.trim().trim_start_matches(['v', 'V']);
+    let no_build = s.split('+').next().unwrap_or("");
+    let mut it = no_build.splitn(2, '-');
+    let core = it.next().unwrap_or("");
+    let pre = it.next().filter(|p| !p.is_empty());
+    let nums: Vec<u64> = core
+        .split('.')
+        .map(|n| n.parse::<u64>().unwrap_or(0))
+        .collect();
+    (nums, pre)
+}
+
+fn compare_semver_str(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (an, ap) = split_semver(a);
+    let (bn, bp) = split_semver(b);
+    let max_len = an.len().max(bn.len());
+    for i in 0..max_len {
+        let x = *an.get(i).unwrap_or(&0);
+        let y = *bn.get(i).unwrap_or(&0);
+        match x.cmp(&y) {
+            Ordering::Equal => {}
+            ord => return ord,
+        }
+    }
+    match (ap, bp) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(x), Some(y)) => {
+            let xa: Vec<&str> = x.split('.').collect();
+            let ya: Vec<&str> = y.split('.').collect();
+            for i in 0..xa.len().min(ya.len()) {
+                let xi = xa[i];
+                let yi = ya[i];
+                if xi == yi {
+                    continue;
+                }
+                let x_num = !xi.is_empty() && xi.bytes().all(|b| b.is_ascii_digit());
+                let y_num = !yi.is_empty() && yi.bytes().all(|b| b.is_ascii_digit());
+                if x_num && y_num {
+                    let xv = xi.parse::<u64>().unwrap_or(0);
+                    let yv = yi.parse::<u64>().unwrap_or(0);
+                    match xv.cmp(&yv) {
+                        Ordering::Equal => continue,
+                        ord => return ord,
+                    }
+                }
+                if x_num != y_num {
+                    return if x_num { Ordering::Less } else { Ordering::Greater };
+                }
+                return xi.cmp(yi);
+            }
+            xa.len().cmp(&ya.len())
+        }
+    }
+}
+
+fn api_release_to_github_latest(parsed: ApiRelease) -> Option<GithubLatestRelease> {
+    if parsed.draft == Some(true) {
+        return None;
+    }
+    let tag_name = parsed.tag_name.unwrap_or_default().trim().to_string();
+    let version = tag_name.trim_start_matches(['v', 'V']).to_string();
+    if !is_valid_semver_tag(&version) {
+        return None;
+    }
+    let prerelease = parsed.prerelease == Some(true) || version.contains('-');
+    let assets = parsed
+        .assets
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|a| {
+            let name = a.name?;
+            let url = a.browser_download_url?;
+            let sha256 = a
+                .digest
+                .as_deref()
+                .and_then(|d| d.strip_prefix("sha256:"))
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| is_hex_sha256(h));
+            Some(GithubReleaseAsset {
+                name,
+                size: a.size.unwrap_or(0),
+                browser_download_url: url,
+                sha256,
+            })
+        })
+        .collect();
+    Some(GithubLatestRelease {
+        version,
+        tag_name,
+        html_url: parsed.html_url.unwrap_or_default(),
+        published_at: parsed.published_at.unwrap_or_default(),
+        body: parsed.body.unwrap_or_default(),
+        prerelease,
+        assets,
+    })
 }
 
 fn is_hex_sha256(s: &str) -> bool {
@@ -723,10 +832,20 @@ pub fn update_cancel_download() -> bool {
 #[tauri::command]
 pub async fn update_fetch_github_latest(
     timeout_ms: Option<u64>,
+    channel: Option<String>,
 ) -> Result<GithubLatestRelease, String> {
+    let is_beta = channel
+        .as_deref()
+        .map(|s| s.trim().eq_ignore_ascii_case("beta"))
+        .unwrap_or(false);
+    let endpoint = if is_beta {
+        GITHUB_RELEASES_LIST_API
+    } else {
+        GITHUB_LATEST_API
+    };
     let timeout = Duration::from_millis(timeout_ms.unwrap_or(4500).clamp(1000, 15_000));
     let res = crate::net::client()
-        .get(GITHUB_LATEST_API)
+        .get(endpoint)
         .header("Accept", "application/vnd.github+json")
         .header("Cache-Control", "no-cache")
         .header("Pragma", "no-cache")
@@ -747,42 +866,31 @@ pub async fn update_fetch_github_latest(
     if body_bytes.len() > 2 * 1024 * 1024 {
         return Err("GitHub Release 响应过大".into());
     }
+    if is_beta {
+        let list: Vec<ApiRelease> = serde_json::from_slice(&body_bytes)
+            .map_err(|e| format!("解析 GitHub JSON 失败: {e}"))?;
+        let mut best: Option<GithubLatestRelease> = None;
+        for item in list {
+            let Some(rel) = api_release_to_github_latest(item) else {
+                continue;
+            };
+            let take = match &best {
+                None => true,
+                Some(cur) => compare_semver_str(&rel.version, &cur.version) == std::cmp::Ordering::Greater,
+            };
+            if take {
+                best = Some(rel);
+            }
+        }
+        return best.ok_or_else(|| "GitHub 未找到可用发布版本".into());
+    }
     let parsed: ApiRelease =
         serde_json::from_slice(&body_bytes).map_err(|e| format!("解析 GitHub JSON 失败: {e}"))?;
-    let tag_name = parsed.tag_name.unwrap_or_default().trim().to_string();
-    let version = tag_name.trim_start_matches(['v', 'V']).to_string();
-    if !is_valid_semver_tag(&version) {
-        return Err("GitHub Release 版本号无效".into());
+    let rel = api_release_to_github_latest(parsed).ok_or_else(|| "GitHub Release 版本号无效".to_string())?;
+    if rel.prerelease {
+        return Err("正式通道已忽略测试版 Release".into());
     }
-    let assets = parsed
-        .assets
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|a| {
-            let name = a.name?;
-            let url = a.browser_download_url?;
-            let sha256 = a
-                .digest
-                .as_deref()
-                .and_then(|d| d.strip_prefix("sha256:"))
-                .map(|h| h.trim().to_ascii_lowercase())
-                .filter(|h| is_hex_sha256(h));
-            Some(GithubReleaseAsset {
-                name,
-                size: a.size.unwrap_or(0),
-                browser_download_url: url,
-                sha256,
-            })
-        })
-        .collect();
-    Ok(GithubLatestRelease {
-        version,
-        tag_name,
-        html_url: parsed.html_url.unwrap_or_default(),
-        published_at: parsed.published_at.unwrap_or_default(),
-        body: parsed.body.unwrap_or_default(),
-        assets,
-    })
+    Ok(rel)
 }
 
 #[cfg(target_os = "macos")]
@@ -2044,5 +2152,45 @@ mod tests {
             "  1) {dev_id_sha} \"Developer ID Application: Example Corp (TEAM123)\"\n  2) {local_sha} \"Herdr Pocket Local Signer\"\n  2 valid identities found\n"
         );
         assert_eq!(pick_preferred_codesign_identity(&with_local).as_deref(), Some(local_sha));
+    }
+
+    #[test]
+    fn semver_prerelease_ordering_and_beta_asset_urls_are_strict() {
+        use std::cmp::Ordering;
+        let ordered = [
+            "0.3.11",
+            "0.3.12-beta.1",
+            "0.3.12-beta.2",
+            "0.3.12-beta.10",
+            "0.3.12",
+        ];
+        for i in 0..ordered.len() {
+            assert!(super::is_valid_semver_tag(ordered[i]));
+            for j in (i + 1)..ordered.len() {
+                assert_eq!(
+                    super::compare_semver_str(ordered[i], ordered[j]),
+                    Ordering::Less,
+                    "expected {} < {}",
+                    ordered[i],
+                    ordered[j]
+                );
+                assert_eq!(
+                    super::compare_semver_str(ordered[j], ordered[i]),
+                    Ordering::Greater
+                );
+            }
+        }
+        assert!(!super::is_valid_semver_tag("0.3.12-"));
+        assert!(!super::is_valid_semver_tag("0.3.12-beta..1"));
+        let beta_asset = "herdr-pocket-0.3.12-beta.10-macos-arm64.dmg";
+        assert!(super::is_valid_asset_name(beta_asset));
+        assert!(is_allowed_release_asset_url(
+            &format!("https://github.com/Crosery/herdr-pocket/releases/download/v0.3.12-beta.10/{beta_asset}"),
+            beta_asset
+        ));
+        assert!(is_allowed_release_asset_url(
+            &format!("https://pocket.example.com/v1/releases/download/v0.3.12-beta.10/{beta_asset}"),
+            beta_asset
+        ));
     }
 }

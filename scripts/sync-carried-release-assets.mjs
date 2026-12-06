@@ -84,11 +84,13 @@ export function planCarriedReleaseAssets({
     const prevEntry = prevManifest?.channels?.[channel];
     if (prevEntry && prevEntry.fileName) {
       const hit = matchAssetChannel(prevEntry.fileName);
-      const entryTag = prevEntry.tag || (prevEntry.version ? `v${prevEntry.version}` : "");
-      if (hit?.channel === channel && entryTag && entryTag !== currentTag) {
+      const entryVersion = prevEntry.version || hit?.version || "";
+      const entryTag = prevEntry.tag || (entryVersion ? `v${entryVersion}` : "");
+      const entryIsPrerelease = entryVersion.includes("-");
+      if (hit?.channel === channel && entryTag && entryTag !== currentTag && (currentIsPrerelease || !entryIsPrerelease)) {
         plan.push({
           channel,
-          version: prevEntry.version || hit.version,
+          version: entryVersion,
           tag: entryTag,
           fileName: prevEntry.fileName,
           ...(prevEntry.sha256 ? { sha256: String(prevEntry.sha256).toLowerCase() } : {}),

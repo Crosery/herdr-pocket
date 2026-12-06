@@ -3902,6 +3902,9 @@ export const LATEST_SUMS_URL = `https://github.com/${RELEASE_REPO}/releases/late
 /** Per-channel release manifest shipped alongside `SHA256SUMS` (mirror-friendly, decoupled per platform). */
 export const LATEST_MANIFEST_URL = `https://github.com/${RELEASE_REPO}/releases/latest/download/RELEASE-MANIFEST.json`;
 
+/** GitHub Releases listing endpoint (includes pre-releases, ordered newest-first). */
+export const RELEASES_LIST_API_URL = `https://api.github.com/repos/${RELEASE_REPO}/releases?per_page=15`;
+
 export type ReleaseChannelId =
   | "android-arm64"
   | "ios-arm64"
@@ -4133,16 +4136,111 @@ export function releaseFromSums(listing: string): { version: string; sums: Recor
   return version ? { version, sums } : null;
 }
 
+/** Update distribution track: `"stable"` (default, official releases only) or `"beta"` (opt-in pre-releases + official releases). */
+export type UpdateChannel = "stable" | "beta";
+
+/** Normalizes any unknown channel value to `"beta"` or `"stable"` (default). */
+export function normalizeUpdateChannel(raw: unknown): UpdateChannel {
+  return typeof raw === "string" && raw.trim().toLowerCase() === "beta" ? "beta" : "stable";
+}
+
+/** Parses `HERDR_POCKET_UPDATE_CHANNEL` env value into `"stable"` / `"beta"` or undefined. */
+export function updateChannelFromEnv(value: string | undefined): UpdateChannel | undefined {
+  const v = (value ?? "").trim().toLowerCase();
+  if (v === "beta" || v === "prerelease" || v === "pre") return "beta";
+  if (v === "stable" || v === "release") return "stable";
+  return undefined;
+}
+
+export interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: string[];
+  build?: string;
+  raw: string;
+}
+
+const STRICT_SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/;
+const DIGITS_ONLY_RE = /^\d+$/;
+
 /**
- * Compares "1.2.10" with "v1.3" part by part as numbers. A pre-release ("1.3.0-beta.1")
- * sorts before its release. Returns <0, 0 or >0.
+ * Strictly parses a SemVer 2.0.0 version (with optional leading `v`/`V`).
+ * Rejects invalid tags, path separators, traversal (`..`), and empty pre-release/build identifiers.
+ */
+export function parseVersion(raw: unknown): ParsedSemver | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128) return null;
+  if (trimmed.includes("..") || trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("\0")) return null;
+  const clean = trimmed.replace(/^v/i, "");
+  const m = STRICT_SEMVER_RE.exec(clean);
+  if (!m) return null;
+  const preStr = m[4];
+  const buildStr = m[5];
+  let prerelease: string[] = [];
+  if (preStr !== undefined) {
+    const parts = preStr.split(".");
+    if (parts.some((p) => p.length === 0)) return null;
+    prerelease = parts;
+  }
+  if (buildStr !== undefined) {
+    const bParts = buildStr.split(".");
+    if (bParts.some((p) => p.length === 0)) return null;
+  }
+  return {
+    major: Number.parseInt(m[1]!, 10),
+    minor: Number.parseInt(m[2]!, 10),
+    patch: Number.parseInt(m[3]!, 10),
+    prerelease,
+    ...(buildStr !== undefined ? { build: buildStr } : {}),
+    raw: clean,
+  };
+}
+
+/** True iff `version` is a valid SemVer with a pre-release suffix (`-beta.1`, `-rc.2`, `-alpha.1`, etc.). */
+export function isPrereleaseVersion(version: string | null | undefined): boolean {
+  const parsed = parseVersion(version);
+  return Boolean(parsed && parsed.prerelease.length > 0);
+}
+
+function comparePrereleaseIdentifiers(a: readonly string[], b: readonly string[]): number {
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i += 1) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (x === y) continue;
+    const xNum = DIGITS_ONLY_RE.test(x);
+    const yNum = DIGITS_ONLY_RE.test(y);
+    if (xNum && yNum) {
+      const diff = Number(x) - Number(y);
+      if (diff !== 0) return diff;
+      continue;
+    }
+    if (xNum !== yNum) {
+      // SemVer 2.0.0 §11.4.3: numeric identifiers always have lower precedence than non-numeric identifiers.
+      return xNum ? -1 : 1;
+    }
+    return x < y ? -1 : 1;
+  }
+  return a.length - b.length;
+}
+
+/**
+ * Compares versions using strict SemVer 2.0.0 precedence (also tolerating 2-part versions like `"v1.3"`).
+ * Pre-release versions sort before their corresponding release (`0.3.11 < 0.3.12-beta.1 < 0.3.12-beta.2 < 0.3.12-beta.10 < 0.3.12`).
+ * Returns `<0`, `0`, or `>0`.
  */
 export function compareVersions(a: string, b: string): number {
   const split = (v: string) => {
     const s = v.trim().replace(/^v/i, "").split("+")[0]!;
     const dash = s.indexOf("-");
     const main = dash < 0 ? s : s.slice(0, dash);
-    return { nums: main.split(".").map((x) => Number.parseInt(x, 10) || 0), pre: dash < 0 ? undefined : s.slice(dash + 1) };
+    const preRaw = dash < 0 ? "" : s.slice(dash + 1);
+    return {
+      nums: main.split(".").map((x) => Number.parseInt(x, 10) || 0),
+      pre: preRaw ? preRaw.split(".") : undefined,
+    };
   };
   const x = split(a);
   const y = split(b);
@@ -4150,11 +4248,62 @@ export function compareVersions(a: string, b: string): number {
     const d = (x.nums[i] ?? 0) - (y.nums[i] ?? 0);
     if (d) return d;
   }
-  if (x.pre === y.pre) return 0;
-  if (x.pre === undefined) return 1;
-  if (y.pre === undefined) return -1;
-  // Numbers inside pre-release tags compare as numbers: rc.10 is after rc.9.
-  return x.pre.localeCompare(y.pre, "en", { numeric: true });
+  if (!x.pre && !y.pre) return 0;
+  if (!x.pre) return 1;
+  if (!y.pre) return -1;
+  return comparePrereleaseIdentifiers(x.pre, y.pre);
+}
+
+/** True iff `candidate` is a valid SemVer strictly newer than `current`. */
+export function isNewerVersion(candidate: string, current: string): boolean {
+  const parsed = parseVersion(candidate);
+  if (!parsed) return false;
+  return compareVersions(parsed.raw, current) > 0;
+}
+
+/**
+ * Effective update channel: `"beta"` when the user explicitly opted into `"beta"` OR is currently
+ * running a pre-release build (e.g. `0.3.12-beta.1`, so they continue receiving newer betas and
+ * the eventual stable release), otherwise `"stable"`.
+ */
+export function effectiveUpdateChannel(configured: unknown, currentVersion?: string | null): UpdateChannel {
+  if (normalizeUpdateChannel(configured) === "beta") return "beta";
+  if (isPrereleaseVersion(currentVersion)) return "beta";
+  return "stable";
+}
+
+/**
+ * Whether `version` is eligible for `channel`.
+ * - `"stable"` NEVER accepts pre-releases (whether signaled by `-beta.*` suffix or GitHub `prerelease: true`).
+ * - `"beta"` accepts both pre-releases and stable releases (whichever is newer by SemVer).
+ */
+export function isReleaseEligibleForChannel(
+  version: string | null | undefined,
+  channel: UpdateChannel,
+  isPrereleaseFlag?: boolean,
+): boolean {
+  const parsed = parseVersion(version);
+  if (!parsed) return false;
+  if (channel === "stable") {
+    return !isPrereleaseFlag && parsed.prerelease.length === 0;
+  }
+  return true;
+}
+
+/**
+ * Gate for automatic update popups / banners / notifications.
+ * Stable-channel users NEVER receive automatic prompts for pre-release builds.
+ */
+export function shouldAutoPromptUpdate(opts: {
+  candidateVersion: string | null | undefined;
+  currentVersion: string;
+  channel: UpdateChannel;
+  isPrerelease?: boolean;
+}): boolean {
+  if (!isReleaseEligibleForChannel(opts.candidateVersion, opts.channel, opts.isPrerelease)) {
+    return false;
+  }
+  return isNewerVersion(opts.candidateVersion!, opts.currentVersion);
 }
 
 // ---------------------------------------------------------------------------
@@ -4342,6 +4491,7 @@ export interface ClientConfig {
     dynamicIsland: boolean;
   };
   update: {
+    channel: UpdateChannel;
     region: RegionSetting;
     preferredSource: string;
     autoCheck: boolean;
@@ -4451,6 +4601,7 @@ export const CLIENT_CONFIG_KEYS: readonly ConfigKeySpec[] = [
   { key: "general.closeToTray", type: "boolean", default: false, usedBy: D, label: "关闭窗口后留在托盘", doc: "Closing the window keeps the app in the menu bar / tray. Off by default: closing the window quits the app." },
   { key: "general.notifications", type: "boolean", default: true, usedBy: D, label: "系统通知", doc: "System notifications when an agent finishes or waits." },
   { key: "general.dynamicIsland", type: "boolean", default: false, usedBy: [], label: "灵动岛（已停用）", doc: "Retired macOS Dynamic Island setting; kept for config compatibility." },
+  { key: "update.channel", type: "enum", values: ["stable", "beta"], default: "stable", usedBy: ALL, label: "更新通道", doc: "stable: only official releases prompt automatically. beta: opt in to pre-release beta updates and official releases.", env: "HERDR_POCKET_UPDATE_CHANNEL" },
   { key: "update.region", type: "enum", values: ["auto", "cn", "global"], default: "auto", usedBy: ALL, label: "下载线路", doc: "auto: by time zone. cn: mirrors first. global: GitHub first.", env: "HERDR_POCKET_MIRROR" },
   { key: "update.preferredSource", type: "string", format: "sourceChoice", default: "auto", usedBy: ALL, label: "首选镜像源", doc: "auto: recommend by time zone and pick lowest-latency reachable source. direct: GitHub directly. Or a mirror prefix URL." },
   { key: "update.autoCheck", type: "boolean", default: true, usedBy: ALL, label: "自动检查更新", doc: "Look for a new release now and then.", env: "HERDR_POCKET_UPDATE_CHECK" },

@@ -91,6 +91,7 @@ export interface RelayOptions {
   /** Directory and upstream override for the built-in release cache (`:memory:` tests isolate automatically). */
   releaseCacheDir?: string;
   releaseUpstreamBases?: string[];
+  releaseGithubApiBase?: string;
   releasePollIntervalMs?: number;
   autoSyncUiBundles?: boolean;
   /**
@@ -272,6 +273,7 @@ export class Relay {
       dbPath: opts.dbPath,
       cacheDir: opts.releaseCacheDir,
       upstreamBases: opts.releaseUpstreamBases,
+      githubApiBase: opts.releaseGithubApiBase,
       serverVersion: VERSION,
       pollIntervalMs: opts.releasePollIntervalMs,
       autoSyncUiBundles: opts.autoSyncUiBundles,
@@ -564,7 +566,7 @@ export class Relay {
       return;
     }
 
-    if ((req.method === "GET" || req.method === "HEAD") && path === "/v1/releases/latest") {
+    if ((req.method === "GET" || req.method === "HEAD") && (path === "/v1/releases/latest" || path === "/v1/updates/latest")) {
       await this.releases.handleLatest(req, res, VERSION);
       return;
     }
