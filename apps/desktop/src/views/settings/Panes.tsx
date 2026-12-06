@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
-import { ArrowRight, Bell, Copy, Download, ExternalLink, FileText, Fingerprint, FolderOpen, LogOut, QrCode, RefreshCw, RotateCcw, Server, Terminal, Trash2 } from "lucide-react";
+import { ArrowRight, Bell, Copy, Download, ExternalLink, FileText, Fingerprint, FlaskConical, FolderOpen, LogOut, QrCode, RefreshCw, RotateCcw, Server, Terminal, Trash2 } from "lucide-react";
 import {
   DIRECT_SOURCE,
   RELEASES_PAGE,
   RELEASE_REPO,
   configKeySpec,
+  effectiveUpdateChannel,
   isMirrorPrefix,
+  isPrereleaseVersion,
   isRecommendedSourceForRegion,
   pickLowestLatency,
   sourceLabel,
@@ -874,6 +876,11 @@ function DesktopUpdatesPane() {
   const sourceOptions = rawSourceOptions.some((o) => o.value === preferredValue)
     ? rawSourceOptions
     : [...rawSourceOptions, { value: preferredValue, label: `${sourceLabel(preferredValue)}（已配置）` }];
+  const currentVer = appVersion();
+  const runningBeta = isPrereleaseVersion(currentVer);
+  const optedBeta = updateCfg.channel === "beta";
+  const activeChannel = effectiveUpdateChannel(updateCfg.channel, currentVer);
+  const foundBeta = Boolean(st.info?.hasUpdate && (st.info.prerelease || isPrereleaseVersion(st.info.latest)));
   const pageUrl = st.info?.pageUrl || RELEASES_PAGE;
   const phase = st.installPhase;
   const busy =
@@ -897,8 +904,10 @@ function DesktopUpdatesPane() {
   else if (phase === "restarting") statusAbout = "正在重启并安装新版本…";
   else if (st.info) {
     statusAbout = st.info.hasUpdate
-      ? `发现新版本 v${st.info.latest}`
-      : `已是最新版本 v${st.info.latest}${st.checkedAt ? `（${relTime(st.checkedAt)}检查）` : ""}`;
+      ? foundBeta
+        ? `发现测试版 v${st.info.latest}（手动更新）`
+        : `发现新版本 v${st.info.latest}`
+      : `已是最新${st.info.channel === "beta" ? "测试" : "正式"}版本 v${st.info.latest}${st.checkedAt ? `（${relTime(st.checkedAt)}检查）` : ""}`;
   } else if (st.checkedAt) {
     statusAbout = `上次检查：${relTime(st.checkedAt)}`;
   }
@@ -906,7 +915,17 @@ function DesktopUpdatesPane() {
   return (
     <div className="pane">
       <PaneTitle title="更新" />
-      <SetRow title={`当前版本 v${appVersion()}`} about={statusAbout}>
+      <SetRow
+        title={
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span>当前版本 v{currentVer}</span>
+            {runningBeta || optedBeta ? (
+              <PocketBadge tone="lav">Beta 测试版</PocketBadge>
+            ) : null}
+          </span>
+        }
+        about={statusAbout}
+      >
         <div className="row wrap" style={{ gap: 6, justifyContent: "flex-end" }}>
           {st.info?.hasUpdate ? (
             phase === "ready" ? (
@@ -933,14 +952,44 @@ function DesktopUpdatesPane() {
             ) : (
               <PocketButton size="sm" variant="primary" onClick={() => void startUpdateDownload()}>
                 <Download size={14} />
-                <span>立即下载更新 v{st.info.latest}</span>
+                <span>{foundBeta ? `立即下载测试版 v${st.info.latest}` : `立即下载更新 v${st.info.latest}`}</span>
               </PocketButton>
             )
           ) : null}
-          <PocketButton size="sm" variant="soft" disabled={st.checking || busy} onClick={() => void checkForUpdate("manual").then((i) => i && !i.hasUpdate && toast("已是最新版本"))}>
+          <PocketButton
+            size="sm"
+            variant="soft"
+            disabled={st.checking || busy}
+            onClick={() =>
+              void checkForUpdate("manual", undefined, activeChannel).then(
+                (i) => i && !i.hasUpdate && toast(activeChannel === "beta" ? "已是最新测试版" : "已是最新正式版"),
+              )
+            }
+          >
             <RefreshCw size={14} />
-            <span>{st.checking ? "检查中…" : "检查更新"}</span>
+            <span>{st.checking ? "检查中…" : activeChannel === "beta" ? "检查更新（含测试版）" : "检查更新"}</span>
           </PocketButton>
+          {activeChannel === "stable" ? (
+            <PocketButton
+              size="sm"
+              variant="ghost"
+              disabled={st.checking || busy}
+              data-testid="check-beta-update-btn"
+              onClick={() =>
+                void checkForUpdate("manual", undefined, "beta").then((i) => {
+                  if (!i) return;
+                  if (i.hasUpdate) {
+                    toast(isPrereleaseVersion(i.latest) ? `发现测试版 v${i.latest}` : `发现新版本 v${i.latest}`);
+                  } else {
+                    toast("当前没有更新的测试版");
+                  }
+                })
+              }
+            >
+              <FlaskConical size={14} />
+              <span>检查测试版更新</span>
+            </PocketButton>
+          ) : null}
         </div>
       </SetRow>
       {phase === "downloading" || phase === "verifying" || phase === "staging" ? (
@@ -955,6 +1004,12 @@ function DesktopUpdatesPane() {
       ) : null}
       {st.info?.hasUpdate ? (
         <div className="release-notes">
+          {foundBeta ? (
+            <div style={{ marginBottom: 8, display: "flex", alignItems: "center", gap: 6 }}>
+              <PocketBadge tone="lav">Beta 测试版</PocketBadge>
+              <span className="faint">测试版不会自动弹窗打扰，可在设置中手动下载体验</span>
+            </div>
+          ) : null}
           {notes === "loading" ? (
             <div className="faint">正在读取更新说明…</div>
           ) : notes ? (
@@ -973,7 +1028,45 @@ function DesktopUpdatesPane() {
           )}
         </div>
       ) : null}
-      <ConfigSwitch k="update.autoCheck" about="有新版本时右下角提示" />
+      <SetRow
+        title={
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span>接收测试版（Beta）</span>
+            {optedBeta ? <PocketBadge tone="lav">Beta 通道</PocketBadge> : <PocketBadge tone="neutral">正式版通道</PocketBadge>}
+          </span>
+        }
+        about={
+          optedBeta
+            ? "已加入 Beta 测试通道：自动获取最新测试版与正式版（正式版发布时将平滑升级到正式版）"
+            : runningBeta
+              ? "当前正在运行测试版，关闭后会在下一个正式版发布时自动回到正式版通道"
+              : "默认关闭：仅正式版会自动弹窗提示；小迭代测试版不会打扰，可在此手动检查或开启"
+        }
+      >
+        <PocketSwitch
+          checked={optedBeta}
+          label="接收测试版（Beta）"
+          onCheckedChange={(checked) => {
+            const nextChannel = checked ? "beta" : "stable";
+            void setConfig("update.channel", nextChannel).then(
+              () => {
+                if (checked) {
+                  toast("已切换至测试版（Beta）通道");
+                  void checkForUpdate("manual", undefined, "beta");
+                } else {
+                  toast("已切回正式版通道");
+                  const cur = updateStore.get();
+                  if (!runningBeta && cur.info && isPrereleaseVersion(cur.info.latest) && cur.installPhase === "idle") {
+                    updateStore.set({ info: null, dismissedVersion: null, minimized: false, supersededFrom: null });
+                  }
+                }
+              },
+              (e: Error) => toast(e.message, true),
+            );
+          }}
+        />
+      </SetRow>
+      <ConfigSwitch k="update.autoCheck" about="有新正式版时右下角提示（测试版不会自动打扰正式版用户）" />
       <ConfigSelect
         k="update.checkIntervalHours"
         options={[
@@ -1176,10 +1269,20 @@ export function PerformancePane() {
 /** `onReopenGuide`: the settings frame has no 通用 section, so the guide row lives here. */
 export function AboutPane({ onReopenGuide }: { onReopenGuide?: () => void } = {}) {
   const repo = `https://github.com/${RELEASE_REPO}`;
+  const currentVer = appVersion();
+  const isBeta = isPrereleaseVersion(currentVer);
   return (
     <div className="pane">
       <PaneTitle title="关于" />
-      <SetRow title={`Herdr Pocket v${appVersion()}`} about={`${PLATFORM_LABEL[detectPlatform()] ?? detectPlatform()} 版 · 开源许可 AGPL-3.0-only`} />
+      <SetRow
+        title={
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span>Herdr Pocket v{currentVer}</span>
+            {isBeta ? <PocketBadge tone="lav">Beta 测试版</PocketBadge> : null}
+          </span>
+        }
+        about={`${PLATFORM_LABEL[detectPlatform()] ?? detectPlatform()} 版 · 开源许可 AGPL-3.0-only`}
+      />
       <ConfigFileBlock />
       <SetHeading>链接</SetHeading>
       <SetRow title="项目主页">

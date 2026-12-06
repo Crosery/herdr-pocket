@@ -1,0 +1,176 @@
+/**
+ * Pure React-Native-free update channel logic for the Mobile app.
+ * Shared by `lib/update.ts`, `components/UpdatePrompt.tsx`, and Node unit tests.
+ */
+import {
+  RELEASE_REPO,
+  RELEASES_PAGE,
+  apkAssetName,
+  compareVersions,
+  effectiveUpdateChannel,
+  isPrereleaseVersion,
+  isReleaseEligibleForChannel,
+  parseReleaseManifest,
+  parseVersion,
+  releaseAssetUrl,
+  resolveChannelFromManifest,
+  shouldAutoPromptUpdate,
+  type UpdateChannel,
+} from "@herdr-pocket/protocol";
+
+export interface MobileReleaseCandidate {
+  version: string;
+  url: string;
+  fileName: string;
+  size: number;
+  sha256?: string;
+  page: string;
+  notes: string;
+  prerelease?: boolean;
+  channel?: UpdateChannel;
+}
+
+export interface GithubReleaseListItem {
+  draft?: boolean;
+  prerelease?: boolean;
+  tag_name?: string;
+  html_url?: string;
+  body?: string;
+  assets?: Array<{
+    name?: string;
+    browser_download_url?: string;
+    size?: number;
+    digest?: string | null;
+  }>;
+}
+
+/** Drops headings and markdown marks; keeps a few lines for a quick look. */
+export function shortReleaseNotes(body: unknown): string {
+  if (typeof body !== "string") return "";
+  return body
+    .split(/\r?\n/)
+    .filter((l) => !/^\s*#/.test(l))
+    .map((l) => l.replace(/^\s*[-*+]\s+|\*\*|`/g, "").trim())
+    .filter(Boolean)
+    .slice(0, 4)
+    .join("\n")
+    .slice(0, 280);
+}
+
+/** Effective mobile update channel (`"beta"` if opted in or running a pre-release build, else `"stable"`). */
+export function activeMobileUpdateChannel(configured: unknown, currentVersion: string): UpdateChannel {
+  return effectiveUpdateChannel(configured, currentVersion);
+}
+
+/** Builds the Relay latest-release lookup URL for the requested update channel. */
+export function buildRelayLatestUrl(server: string, channel: UpdateChannel): string {
+  const base = server.trim().replace(/\/+$/, "");
+  return `${base}/v1/releases/latest${channel === "beta" ? "?channel=beta" : ""}`;
+}
+
+/**
+ * Gate for Mobile's automatic UpdatePrompt modal.
+ * Stable-channel users NEVER receive an automatic popup for Beta pre-releases.
+ */
+export function shouldShowMobileAutoPrompt(opts: {
+  release: MobileReleaseCandidate | null | undefined;
+  phase: string;
+  promptedVersion: string | null | undefined;
+  channel: UpdateChannel;
+  currentVersion: string;
+}): boolean {
+  const { release, phase, promptedVersion, channel, currentVersion } = opts;
+  if (!release || !release.url || phase !== "available") return false;
+  if (promptedVersion === release.version) return false;
+  return shouldAutoPromptUpdate({
+    candidateVersion: release.version,
+    currentVersion,
+    channel,
+    isPrerelease: release.prerelease,
+  });
+}
+
+/**
+ * Whether an incoming WebSocket `release_update` / `welcome.latestRelease` hint should trigger
+ * a background update check on this phone.
+ */
+export function shouldAcceptMobilePushNotification(opts: {
+  version: string | undefined;
+  currentVersion: string;
+  knownReleaseVersion?: string | null;
+  channel: UpdateChannel;
+}): boolean {
+  const parsed = parseVersion(opts.version);
+  if (!parsed) return false;
+  if (!isReleaseEligibleForChannel(parsed.raw, opts.channel)) return false;
+  if (compareVersions(parsed.raw, opts.currentVersion) <= 0) return false;
+  if (opts.knownReleaseVersion && compareVersions(parsed.raw, opts.knownReleaseVersion) <= 0) return false;
+  return true;
+}
+
+/** Resolves the Android APK entry from a parsed `RELEASE-MANIFEST.json`, enforcing channel eligibility. */
+export function manifestToAndroidRelease(
+  manifest: ReturnType<typeof parseReleaseManifest>,
+  channel: UpdateChannel,
+  notes = "",
+): MobileReleaseCandidate | null {
+  const entry = resolveChannelFromManifest(manifest, "android-arm64");
+  if (!entry) return null;
+  if (!isReleaseEligibleForChannel(entry.version, channel)) return null;
+  return {
+    version: entry.version,
+    url: releaseAssetUrl(entry.version, entry.fileName),
+    fileName: entry.fileName,
+    size: entry.size ?? 0,
+    sha256: entry.sha256,
+    page: `https://github.com/${RELEASE_REPO}/releases/tag/${entry.tag}`,
+    notes,
+    prerelease: isPrereleaseVersion(entry.version),
+    channel,
+  };
+}
+
+/**
+ * Selects the highest-SemVer eligible Android APK release from a GitHub Releases API listing.
+ * - `"stable"`: ignores drafts and all pre-releases (`prerelease: true` or `-beta.*` version).
+ * - `"beta"`: considers both pre-releases and stable releases and picks the highest SemVer.
+ */
+export function selectAndroidReleaseFromGithubList(
+  list: readonly GithubReleaseListItem[],
+  channel: UpdateChannel,
+): MobileReleaseCandidate | null {
+  let best: MobileReleaseCandidate | null = null;
+  for (const json of list) {
+    if (!json || json.draft) continue;
+    const tagParsed = parseVersion(json.tag_name ?? "");
+    const tagVersion = tagParsed?.raw ?? "";
+    const assets = json.assets ?? [];
+    const want = tagVersion ? apkAssetName(tagVersion) : "";
+    const apk =
+      (want ? assets.find((a) => a.name === want && a.browser_download_url) : undefined) ??
+      assets.find((a) => a.name && /^herdr-pocket-.+-android-arm64\.apk$/.test(a.name) && a.browser_download_url);
+    if (!apk?.browser_download_url) continue;
+    const verMatch = apk.name
+      ? /^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-android-arm64\.apk$/.exec(apk.name)
+      : null;
+    const version = verMatch?.[1] || tagVersion;
+    if (!version) continue;
+    const isPre = Boolean(json.prerelease) || isPrereleaseVersion(version);
+    if (!isReleaseEligibleForChannel(version, channel, isPre)) continue;
+    const candidate: MobileReleaseCandidate = {
+      version,
+      url: apk.browser_download_url,
+      fileName: apk.name ?? apkAssetName(version),
+      size: apk.size ?? 0,
+      sha256: /^sha256:([0-9a-f]{64})$/i.exec(apk.digest ?? "")?.[1]?.toLowerCase(),
+      page: json.html_url ?? RELEASES_PAGE,
+      notes: shortReleaseNotes(json.body),
+      prerelease: isPre,
+      channel,
+    };
+    if (!best || compareVersions(candidate.version, best.version) > 0) {
+      best = candidate;
+    }
+  }
+  return best;
+}

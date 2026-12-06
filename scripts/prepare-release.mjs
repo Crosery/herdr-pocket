@@ -37,7 +37,19 @@ export function compareSemver(a, b) {
   if (a.pre === b.pre) return 0;
   if (!a.pre) return 1;
   if (!b.pre) return -1;
-  return a.pre.localeCompare(b.pre);
+  const pa = a.pre.split(".");
+  const pb = b.pre.split(".");
+  for (let i = 0; i < Math.min(pa.length, pb.length); i += 1) {
+    const x = pa[i];
+    const y = pb[i];
+    if (x === y) continue;
+    const xNum = /^\d+$/.test(x);
+    const yNum = /^\d+$/.test(y);
+    if (xNum && yNum) return Number(x) - Number(y);
+    if (xNum !== yNum) return xNum ? -1 : 1;
+    return x < y ? -1 : 1;
+  }
+  return pa.length - pb.length;
 }
 
 export function computeNextVersion(baseVersion, bump, customVersion = "") {

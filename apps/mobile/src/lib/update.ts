@@ -17,22 +17,35 @@ import { create } from "zustand";
 import {
   LATEST_MANIFEST_URL,
   LATEST_SUMS_URL,
+  RELEASES_LIST_API_URL,
   RELEASE_REPO,
-  RELEASES_PAGE,
   allReleaseSources,
   apkAssetName,
   compareVersions,
   inMainlandChina,
+  isPrereleaseVersion,
+  isReleaseEligibleForChannel,
+  normalizeUpdateChannel,
   parseReleaseManifest,
+  parseVersion,
   releaseAssetUrl,
   releaseFromSums,
   releaseSources,
-  resolveChannelFromManifest,
+  type UpdateChannel,
 } from "@herdr-pocket/protocol";
 import { PocketNative } from "../../modules/pocket-native";
 import { isMockServer } from "./mock";
 import { useSettings, type ReleaseInfo } from "./store";
 import { applog } from "./applog";
+import {
+  activeMobileUpdateChannel,
+  buildRelayLatestUrl,
+  manifestToAndroidRelease,
+  selectAndroidReleaseFromGithubList,
+  shortReleaseNotes,
+  shouldAcceptMobilePushNotification,
+  type GithubReleaseListItem,
+} from "./updateChannel";
 
 export type UpdatePhase = "idle" | "checking" | "latest" | "available" | "downloading" | "ready" | "permission";
 
@@ -67,23 +80,15 @@ export function currentVersion(): string {
   return PocketNative?.appVersion?.() ?? Constants.expoConfig?.version ?? "0.0.0";
 }
 
+/** Active mobile update channel (`"beta"` if opted in or running a pre-release build, else `"stable"`). */
+export function currentUpdateChannel(): UpdateChannel {
+  return activeMobileUpdateChannel(useSettings.getState().updateChannel, currentVersion());
+}
+
 /** The newer release, if one is known. */
 export function useNewRelease(): ReleaseInfo | null {
   const r = useSettings((s) => s.updateRelease);
   return r && r.url && compareVersions(r.version, currentVersion()) > 0 ? r : null;
-}
-
-/** Drops headings and markdown marks; keeps a few lines for a quick look. */
-function shortNotes(body: unknown): string {
-  if (typeof body !== "string") return "";
-  return body
-    .split(/\r?\n/)
-    .filter((l) => !/^\s*#/.test(l))
-    .map((l) => l.replace(/^\s*[-*+]\s+|\*\*|`/g, "").trim())
-    .filter(Boolean)
-    .slice(0, 4)
-    .join("\n")
-    .slice(0, 280);
 }
 
 type Latest = { kind: "release"; release: ReleaseInfo } | { kind: "none" } | { kind: "unknown"; why: "offline" | "limited" | "missing" };
@@ -99,11 +104,14 @@ async function fetchWithin(url: string, ms: number, init: RequestInit = {}): Pro
   }
 }
 
-async function fetchRelayLatest(server?: string): Promise<{ latest?: string; manifest?: unknown; notes?: string } | null> {
+async function fetchRelayLatest(
+  server?: string,
+  channel: UpdateChannel = "stable",
+): Promise<{ latest?: string; manifest?: unknown; notes?: string } | null> {
   const base = server?.trim().replace(/\/+$/, "");
   if (!base || isMockServer(base) || !/^https?:\/\//i.test(base)) return null;
   try {
-    const res = await fetchWithin(`${base}/v1/releases/latest`, 3500, { headers: { "Cache-Control": "no-cache" } });
+    const res = await fetchWithin(buildRelayLatestUrl(base, channel), 3500, { headers: { "Cache-Control": "no-cache" } });
     if (!res.ok) return null;
     const json = (await res.json().catch(() => null)) as { latest?: string; manifest?: unknown; notes?: string } | null;
     return json && typeof json === "object" ? json : null;
@@ -112,22 +120,8 @@ async function fetchRelayLatest(server?: string): Promise<{ latest?: string; man
   }
 }
 
-function manifestToAndroidRelease(manifest: ReturnType<typeof parseReleaseManifest>, notes = ""): ReleaseInfo | null {
-  const entry = resolveChannelFromManifest(manifest, "android-arm64");
-  if (!entry) return null;
-  return {
-    version: entry.version,
-    url: releaseAssetUrl(entry.version, entry.fileName),
-    fileName: entry.fileName,
-    size: entry.size ?? 0,
-    sha256: entry.sha256,
-    page: `https://github.com/${RELEASE_REPO}/releases/tag/${entry.tag}`,
-    notes,
-  };
-}
-
 /** Resolves Android channel release from `RELEASE-MANIFEST.json` (carries forward APK version across desktop-only releases). */
-async function fetchFromManifest(url: string): Promise<Latest> {
+async function fetchFromManifest(url: string, channel: UpdateChannel): Promise<Latest> {
   let res: Response;
   try {
     res = await fetchWithin(url, 10_000, { headers: { "Cache-Control": "no-cache" } });
@@ -139,13 +133,13 @@ async function fetchFromManifest(url: string): Promise<Latest> {
   }
   const manifest = parseReleaseManifest(await res.text().catch(() => ""));
   if (!manifest) return { kind: "unknown", why: "missing" };
-  const release = manifestToAndroidRelease(manifest);
+  const release = manifestToAndroidRelease(manifest, channel);
   if (!release) return { kind: "none" };
   return { kind: "release", release };
 }
 
 /** Fallback for older releases without `RELEASE-MANIFEST.json`: parses `SHA256SUMS`. */
-async function fetchFromSums(url: string): Promise<Latest> {
+async function fetchFromSums(url: string, channel: UpdateChannel): Promise<Latest> {
   let res: Response;
   try {
     res = await fetchWithin(url, 10_000);
@@ -165,6 +159,7 @@ async function fetchFromSums(url: string): Promise<Latest> {
         })
         .find((x): x is { fileName: string; version: string; sha256: string } => Boolean(x));
   if (!matchedEntry) return { kind: "unknown", why: "missing" };
+  if (!isReleaseEligibleForChannel(matchedEntry.version, channel)) return { kind: "none" };
   return {
     kind: "release",
     release: {
@@ -175,6 +170,8 @@ async function fetchFromSums(url: string): Promise<Latest> {
       sha256: matchedEntry.sha256,
       page: `https://github.com/${RELEASE_REPO}/releases/tag/v${matchedEntry.version}`,
       notes: "",
+      prerelease: isPrereleaseVersion(matchedEntry.version),
+      channel,
     },
   };
 }
@@ -195,11 +192,16 @@ async function raceMirrorCalls(fns: Array<() => Promise<Latest>>): Promise<Lates
 }
 
 /** Sources in order until one answers; bypasses stale mirror `/latest` whenever Relay or push hint knows a newer version. */
-async function fetchLatest(relayServer?: string, minExpectedVersion?: string): Promise<Latest> {
+async function fetchLatest(
+  relayServer?: string,
+  minExpectedVersion?: string,
+  channel: UpdateChannel = "stable",
+): Promise<Latest> {
   const china = inMainlandChina();
-  const relayPromise = fetchRelayLatest(relayServer);
-  const manifests = releaseSources(LATEST_MANIFEST_URL, china).map((u) => () => fetchFromManifest(u));
-  const sums = releaseSources(LATEST_SUMS_URL, china).map((u) => () => fetchFromSums(u));
+  const relayPromise = fetchRelayLatest(relayServer, channel);
+  const apiBetaPromise = channel === "beta" ? fetchFromApi("beta") : Promise.resolve<Latest | null>(null);
+  const manifests = releaseSources(LATEST_MANIFEST_URL, china).map((u) => () => fetchFromManifest(u, channel));
+  const sums = releaseSources(LATEST_SUMS_URL, china).map((u) => () => fetchFromSums(u, channel));
 
   let base: Latest | null = null;
   if (china && manifests.length > 1) {
@@ -209,7 +211,7 @@ async function fetchLatest(relayServer?: string, minExpectedVersion?: string): P
       const sHit = await raceMirrorCalls(sums.slice(0, -1));
       if (sHit) base = sHit;
       else {
-        const rest = [fetchFromApi, manifests[manifests.length - 1]!, sums[sums.length - 1]!];
+        const rest = [() => fetchFromApi(channel), manifests[manifests.length - 1]!, sums[sums.length - 1]!];
         let last: Latest = { kind: "unknown", why: "offline" };
         for (const attempt of rest) {
           last = await attempt();
@@ -222,7 +224,7 @@ async function fetchLatest(relayServer?: string, minExpectedVersion?: string): P
       }
     }
   } else {
-    const tries = [...manifests, fetchFromApi, ...sums];
+    const tries = [...manifests, () => fetchFromApi(channel), ...sums];
     let last: Latest = { kind: "unknown", why: "offline" };
     for (const attempt of tries) {
       last = await attempt();
@@ -234,11 +236,18 @@ async function fetchLatest(relayServer?: string, minExpectedVersion?: string): P
     base ??= last;
   }
 
-  const relay = await relayPromise;
+  const [relay, apiBeta] = await Promise.all([relayPromise, apiBetaPromise]);
+  if (
+    apiBeta?.kind === "release" &&
+    (base.kind !== "release" || compareVersions(apiBeta.release.version, base.release.version) > 0)
+  ) {
+    base = apiBeta;
+  }
+
   const baseVer = base.kind === "release" ? base.release.version : "";
   const candidates = [minExpectedVersion, relay?.latest]
-    .map((v) => v?.trim().replace(/^v/i, "") ?? "")
-    .filter((v) => /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(v));
+    .map((v) => parseVersion(v)?.raw ?? "")
+    .filter((v) => Boolean(v) && isReleaseEligibleForChannel(v, channel));
   let newestHint = "";
   for (const c of candidates) {
     if (!newestHint || compareVersions(c, newestHint) > 0) newestHint = c;
@@ -246,14 +255,24 @@ async function fetchLatest(relayServer?: string, minExpectedVersion?: string): P
 
   if (newestHint && (!baseVer || compareVersions(newestHint, baseVer) > 0)) {
     const relayManifest = relay?.manifest ? parseReleaseManifest(JSON.stringify(relay.manifest)) : null;
-    if (relayManifest && compareVersions(relayManifest.releaseVersion, newestHint) >= 0) {
-      const r = manifestToAndroidRelease(relayManifest, typeof relay?.notes === "string" ? shortNotes(relay.notes) : "");
+    if (
+      relayManifest &&
+      isReleaseEligibleForChannel(relayManifest.releaseVersion, channel) &&
+      compareVersions(relayManifest.releaseVersion, newestHint) >= 0
+    ) {
+      const r = manifestToAndroidRelease(
+        relayManifest,
+        channel,
+        typeof relay?.notes === "string" ? shortReleaseNotes(relay.notes) : "",
+      );
       if (r && (!baseVer || compareVersions(r.version, baseVer) > 0)) {
         return { kind: "release", release: r };
       }
     }
     const taggedUrl = releaseAssetUrl(newestHint, "RELEASE-MANIFEST.json");
-    const taggedHit = await raceMirrorCalls(releaseSources(taggedUrl, china).map((u) => () => fetchFromManifest(u)));
+    const taggedHit = await raceMirrorCalls(
+      releaseSources(taggedUrl, china).map((u) => () => fetchFromManifest(u, channel)),
+    );
     if (taggedHit?.kind === "release" && (!baseVer || compareVersions(taggedHit.release.version, baseVer) > 0)) {
       return taggedHit;
     }
@@ -262,11 +281,11 @@ async function fetchLatest(relayServer?: string, minExpectedVersion?: string): P
   return base;
 }
 
-/** The GitHub API: scans recent non-draft releases to find the newest release that ships an Android APK. */
-async function fetchFromApi(): Promise<Latest> {
+/** The GitHub API: scans recent non-draft releases to find the newest eligible release that ships an Android APK. */
+async function fetchFromApi(channel: UpdateChannel = "stable"): Promise<Latest> {
   let res: Response;
   try {
-    res = await fetchWithin(`https://api.github.com/repos/${RELEASE_REPO}/releases?per_page=8`, 12_000, {
+    res = await fetchWithin(RELEASES_LIST_API_URL, 12_000, {
       headers: { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
     });
   } catch {
@@ -274,59 +293,42 @@ async function fetchFromApi(): Promise<Latest> {
   }
   if (res.status === 404) return { kind: "none" };
   if (!res.ok) return { kind: "unknown", why: res.status === 403 || res.status === 429 ? "limited" : "offline" };
-  const list = (await res.json().catch(() => null)) as Array<{
-    draft?: boolean;
-    prerelease?: boolean;
-    tag_name?: string;
-    html_url?: string;
-    body?: string;
-    assets?: { name?: string; browser_download_url?: string; size?: number; digest?: string | null }[];
-  }> | null;
+  const list = (await res.json().catch(() => null)) as GithubReleaseListItem[] | null;
   if (!Array.isArray(list)) return { kind: "unknown", why: "offline" };
-  for (const json of list) {
-    if (json.draft || json.prerelease) continue;
-    const tagVersion = json.tag_name?.trim().replace(/^v/i, "") ?? "";
-    const assets = json.assets ?? [];
-    const want = tagVersion ? apkAssetName(tagVersion) : "";
-    const apk =
-      (want ? assets.find((a) => a.name === want && a.browser_download_url) : undefined) ??
-      assets.find((a) => a.name && /^herdr-pocket-.+-android-arm64\.apk$/.test(a.name) && a.browser_download_url);
-    if (!apk?.browser_download_url) continue;
-    const verMatch = apk.name ? /^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-android-arm64\.apk$/.exec(apk.name) : null;
-    const version = verMatch?.[1] || tagVersion;
-    if (!version) continue;
-    return {
-      kind: "release",
-      release: {
-        version,
-        url: apk.browser_download_url,
-        fileName: apk.name ?? apkAssetName(version),
-        size: apk.size ?? 0,
-        sha256: /^sha256:([0-9a-f]{64})$/i.exec(apk.digest ?? "")?.[1]?.toLowerCase(),
-        page: json.html_url ?? RELEASES_PAGE,
-        notes: shortNotes(json.body),
-      },
-    };
-  }
-  return { kind: "none" };
+  const selected = selectAndroidReleaseFromGithubList(list, channel);
+  if (!selected) return { kind: "none" };
+  return { kind: "release", release: selected };
 }
 
 export function notifyReleaseAvailable(version?: string): void {
   if (!updatesSupported) return;
-  const clean = version?.trim().replace(/^v/i, "") ?? "";
-  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(clean)) return;
   const s = useSettings.getState();
   if (isMockServer(s.server)) return;
-  if (compareVersions(clean, currentVersion()) <= 0) return;
-  if (s.updateRelease && compareVersions(clean, s.updateRelease.version) <= 0) return;
-  void checkForUpdate(false, clean);
+  const channel = activeMobileUpdateChannel(s.updateChannel, currentVersion());
+  if (
+    !shouldAcceptMobilePushNotification({
+      version,
+      currentVersion: currentVersion(),
+      knownReleaseVersion: s.updateRelease?.version,
+      channel,
+    })
+  ) {
+    return;
+  }
+  const clean = parseVersion(version)?.raw;
+  if (!clean) return;
+  void checkForUpdate(false, clean, channel);
 }
 
 /**
  * `manual`: the person tapped "检查更新" and wants an answer. Otherwise this is the quiet
  * background check, which runs at most every 30 minutes unless pushed a newer release.
  */
-export async function checkForUpdate(manual = false, minExpectedVersion?: string): Promise<void> {
+export async function checkForUpdate(
+  manual = false,
+  minExpectedVersion?: string,
+  channelOverride?: UpdateChannel,
+): Promise<void> {
   const s = useSettings.getState();
   const { phase } = useUpdate.getState();
   if (phase === "checking" || phase === "downloading") return;
@@ -338,23 +340,29 @@ export async function checkForUpdate(manual = false, minExpectedVersion?: string
     if (manual) set({ phase: "latest", note: "演示模式不检查更新" });
     return;
   }
+  const channel: UpdateChannel =
+    manual && channelOverride
+      ? normalizeUpdateChannel(channelOverride)
+      : activeMobileUpdateChannel(s.updateChannel, currentVersion());
   const hasNewerPush =
     Boolean(minExpectedVersion) &&
+    isReleaseEligibleForChannel(minExpectedVersion, channel) &&
     (!s.updateRelease || compareVersions(minExpectedVersion!, s.updateRelease.version) > 0);
   if (!manual && !hasNewerPush && Date.now() - s.updateCheckedAt < CHECK_EVERY_MS) {
     syncPhase();
     return;
   }
   if (manual) set({ phase: "checking", note: null });
-  const latest = await fetchLatest(s.server ?? undefined, minExpectedVersion);
+  const latest = await fetchLatest(s.server ?? undefined, minExpectedVersion, channel);
   if (latest.kind === "unknown") {
-    applog("info", "update", `update check failed: ${latest.why}`);
+    applog("info", "update", `update check (${channel}) failed: ${latest.why}`);
     // Try again on the next start rather than waiting 30 minutes.
     syncPhase(manual ? (latest.why === "limited" ? "GitHub 暂时不让查了，过一会儿再试" : "暂时连不上 GitHub，过会儿再试") : null);
     return;
   }
   const release = latest.kind === "release" ? latest.release : null;
-  const newer = Boolean(release?.url) && compareVersions(release!.version, currentVersion()) > 0;
+  const eligible = release ? isReleaseEligibleForChannel(release.version, channel, release.prerelease) : false;
+  const newer = Boolean(release?.url) && eligible && compareVersions(release!.version, currentVersion()) > 0;
   useSettings.getState().set({
     updateCheckedAt: Date.now(),
     updateRelease: newer ? release : null,
@@ -385,8 +393,9 @@ export async function downloadUpdate(): Promise<void> {
   const curRel = curSettings.updateRelease;
   if (!curRel || !updatesSupported) return;
   if (Date.now() - curSettings.updateCheckedAt > 5_000) {
+    const dlChannel = curRel.channel ?? (isPrereleaseVersion(curRel.version) ? "beta" : currentUpdateChannel());
     await Promise.race([
-      checkForUpdate(false, curRel.version),
+      checkForUpdate(false, curRel.version, dlChannel),
       new Promise<void>((res) => setTimeout(res, 3000)),
     ]);
   }

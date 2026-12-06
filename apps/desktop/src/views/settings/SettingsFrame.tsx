@@ -26,7 +26,7 @@ import { appVersion, detectPlatform, isH5Web } from "../../lib/bridge";
 import { native } from "../../lib/native";
 import { isMockServer } from "../../lib/mock";
 import { liveStore, settingsStore } from "../../lib/store";
-import { updateStore } from "../../lib/updates";
+import { isDesktopUpdateBadgeVisible, updateStore } from "../../lib/updates";
 import { closeSettingsFrame, openSettingsFrame, shellStore, type FrameSection } from "../../shell/shellStore";
 import { AboutPane, BrowserPane, NotificationsPane, PerformancePane, UpdatesPane } from "./Panes";
 import { PluginsPane, type MarketplaceTab } from "./PluginsPane";
@@ -88,7 +88,7 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
   const toast = useToast();
   const section = shellStore.use((s) => s.settings);
   const subTab = shellStore.use((s) => s.settingsSubTab);
-  const updateReady = updateStore.use((s) => !isH5Web() && Boolean(s.info?.hasUpdate));
+  const updateReady = updateStore.use((s) => !isH5Web() && isDesktopUpdateBadgeVisible(s));
   const open = section !== null;
   const bodyRef = useRef<HTMLDivElement>(null);
   const navRef = useRef<HTMLElement>(null);

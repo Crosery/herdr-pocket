@@ -7,7 +7,7 @@ import { VoiceInputSetup } from "../components/VoiceInput";
 import { isH5Web, isTauri } from "../lib/bridge";
 import { setPageContext } from "../lib/pageTelemetry";
 import { liveStore, settingsStore } from "../lib/store";
-import { updateStore } from "../lib/updates";
+import { isDesktopUpdateBadgeVisible, updateStore } from "../lib/updates";
 import { AssistantSettings, type AssistantTab } from "./settings/AssistantSettings";
 import { AboutPane, BrowserPane, ConnectionPane, GeneralPane, NotificationsPane, PerformancePane, UpdatesPane, linkLabel } from "./settings/Panes";
 import { PluginsPane } from "./settings/PluginsPane";
@@ -65,7 +65,7 @@ export function SettingsView({
   const [assistantTab, setAssistantTab] = useState<AssistantTab>("models");
   // Narrow windows show the list first, then one pane with a way back.
   const [mobilePane, setMobilePane] = useState(false);
-  const updateReady = updateStore.use((s) => !isH5Web() && Boolean(s.info?.hasUpdate));
+  const updateReady = updateStore.use((s) => !isH5Web() && isDesktopUpdateBadgeVisible(s));
   const server = settingsStore.use((s) => s.server);
   const deviceName = settingsStore.use((s) => s.deviceName);
   const link = liveStore.use((s) => s.link);

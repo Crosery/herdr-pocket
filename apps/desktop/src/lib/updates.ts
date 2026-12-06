@@ -2,10 +2,16 @@ import {
   RELEASE_REPO,
   compareVersions,
   decideRegion,
+  effectiveUpdateChannel,
+  isPrereleaseVersion,
+  isReleaseEligibleForChannel,
+  normalizeUpdateChannel,
+  parseVersion,
   sourceLabel,
   sourcePrefixes,
   type RegionDecision,
   type SourceProbe,
+  type UpdateChannel,
 } from "@herdr-pocket/protocol";
 import {
   appVersion,
@@ -252,9 +258,64 @@ export async function probeMirrorsNow(showToast = false): Promise<SourceProbe[]>
   }
 }
 
+/** Configured update channel in config.json (`"stable"` default, `"beta"` opt-in). */
+export function configuredUpdateChannel(): UpdateChannel {
+  return normalizeUpdateChannel(clientConfigStore.get().config.update.channel);
+}
+
+/**
+ * Active update channel for automatic checks and popup gating:
+ * `"beta"` when explicitly opted in OR currently running a pre-release build (`vX.Y.Z-beta.N`),
+ * otherwise `"stable"`.
+ */
+export function activeUpdateChannel(currentVer = appVersion()): UpdateChannel {
+  return effectiveUpdateChannel(clientConfigStore.get().config.update.channel, currentVer);
+}
+
+/** Whether an install flow is actively running or ready to restart. */
+function isActiveInstallPhase(phase: UpdateInstallPhase): boolean {
+  return (
+    phase === "downloading" ||
+    phase === "verifying" ||
+    phase === "staging" ||
+    phase === "ready" ||
+    phase === "restarting"
+  );
+}
+
+/**
+ * Whether an update badge/pill (status bar, sidebar, settings dot) should be visible.
+ * Stable-channel users NEVER see automatic badges for Beta pre-releases.
+ */
+export function isDesktopUpdateBadgeVisible(
+  st: Pick<UpdateState, "info" | "installPhase">,
+  channel: UpdateChannel = activeUpdateChannel(),
+): boolean {
+  if (!st.info?.hasUpdate) return false;
+  if (isActiveInstallPhase(st.installPhase)) return true;
+  return isReleaseEligibleForChannel(st.info.latest, channel, st.info.prerelease);
+}
+
+/**
+ * Whether the floating desktop UpdatePrompt toast card should render.
+ * Stable-channel users NEVER receive automatic popups/banners for Beta pre-releases.
+ */
+export function shouldShowDesktopUpdatePrompt(
+  st: Pick<UpdateState, "info" | "minimized" | "dismissedVersion" | "installPhase">,
+  channel: UpdateChannel = activeUpdateChannel(),
+): boolean {
+  if (!st.info?.hasUpdate) return false;
+  if (st.minimized) return false;
+  if (st.dismissedVersion === st.info.latest && (st.installPhase === "idle" || st.installPhase === "ready")) {
+    return false;
+  }
+  if (isActiveInstallPhase(st.installPhase)) return true;
+  return isReleaseEligibleForChannel(st.info.latest, channel, st.info.prerelease);
+}
+
 type CheckReason = "manual" | "auto" | "startup" | "push";
 const CHECK_PRIORITY: Record<CheckReason, number> = { auto: 0, startup: 1, push: 2, manual: 3 };
-let queuedCheck: { reason: CheckReason; minExpectedVersion?: string } | null = null;
+let queuedCheck: { reason: CheckReason; minExpectedVersion?: string; channelOverride?: UpdateChannel } | null = null;
 
 function pickHigherVer(a?: string, b?: string): string | undefined {
   if (!a) return b;
@@ -265,15 +326,20 @@ function pickHigherVer(a?: string, b?: string): string | undefined {
 export async function checkForUpdate(
   reason: CheckReason,
   minExpectedVersion?: string,
+  channelOverride?: UpdateChannel,
 ): Promise<ReleaseUpdateInfo | null> {
   if (isH5Web() && reason !== "manual") return null;
   ensureProgressListener();
+  const effectiveCh: UpdateChannel =
+    reason === "manual" && channelOverride ? normalizeUpdateChannel(channelOverride) : activeUpdateChannel();
   if (updateStore.get().checking) {
     const stronger =
       queuedCheck && CHECK_PRIORITY[queuedCheck.reason] > CHECK_PRIORITY[reason] ? queuedCheck.reason : reason;
     queuedCheck = {
       reason: stronger,
       minExpectedVersion: pickHigherVer(queuedCheck?.minExpectedVersion, minExpectedVersion),
+      channelOverride:
+        channelOverride === "beta" || queuedCheck?.channelOverride === "beta" ? "beta" : channelOverride ?? queuedCheck?.channelOverride,
     };
     return updateStore.get().info;
   }
@@ -289,6 +355,7 @@ export async function checkForUpdate(
       setting: region,
       mirrors: [...mirrors],
       preferredSource,
+      channel: effectiveCh,
       forceRace: reason === "manual" || reason === "push",
       relayServer: settingsStore.get().server ?? undefined,
       minExpectedVersion,
@@ -347,10 +414,14 @@ export async function checkForUpdate(
       void startUpdateDownload();
     }
     if (reason === "manual" && !info.hasUpdate) {
-      showManualNotice(`当前已是最新版本 v${info.current}`);
+      showManualNotice(
+        effectiveCh === "beta"
+          ? `当前已是最新测试版 v${info.current}`
+          : `当前已是最新正式版 v${info.current}`,
+      );
     }
     const probes = info.probes?.map((p) => `${sourceLabel(p.source) || p.source} ${p.ok ? `${p.ms} ms` : "failed"}`).join(", ");
-    logger.info("update", `${reason} check: current ${info.current}, latest ${info.latest}${info.hasUpdate ? " (update available)" : ""}; region ${info.region} (${info.regionReason}), source ${info.source}${probes ? `; probes ${probes}` : ""}`);
+    logger.info("update", `${reason} check (${effectiveCh}): current ${info.current}, latest ${info.latest}${info.hasUpdate ? " (update available)" : ""}; region ${info.region} (${info.regionReason}), source ${info.source}${probes ? `; probes ${probes}` : ""}`);
     return info;
   } catch (e) {
     const msg = (e as Error).message || "检查更新失败";
@@ -364,7 +435,7 @@ export async function checkForUpdate(
     const next = queuedCheck;
     queuedCheck = null;
     if (next) {
-      void checkForUpdate(next.reason, next.minExpectedVersion);
+      void checkForUpdate(next.reason, next.minExpectedVersion, next.channelOverride);
     }
   }
 }
@@ -374,8 +445,10 @@ export function notifyReleaseAvailable(version: string | undefined): void {
     void checkAndApplyH5Update({ force: true });
     return;
   }
-  const clean = version?.trim().replace(/^v/i, "") ?? "";
-  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(clean)) return;
+  const parsed = parseVersion(version);
+  if (!parsed) return;
+  const clean = parsed.raw;
+  if (!isReleaseEligibleForChannel(clean, activeUpdateChannel())) return;
   if (compareVersions(clean, appVersion()) <= 0) return;
   const cur = updateStore.get();
   if (cur.info?.hasUpdate && compareVersions(clean, cur.info.latest) <= 0) return;
@@ -418,12 +491,14 @@ async function runUpdateDownload(): Promise<void> {
   // Pre-download freshness guard: if a newer version landed since the prompt opened, swap directly before downloading.
   if (Date.now() - (st.checkedAt ?? 0) > 5_000) {
     const { region, mirrors, preferredSource } = clientConfigStore.get().config.update;
+    const downloadChannel = info.channel ?? (isPrereleaseVersion(info.latest) ? "beta" : activeUpdateChannel());
     try {
       const fresh = await Promise.race<ReleaseUpdateInfo | null>([
         checkReleaseUpdate({
           setting: region,
           mirrors: [...mirrors],
           preferredSource,
+          channel: downloadChannel,
           forceRace: true,
           relayServer: settingsStore.get().server ?? undefined,
         }).catch(() => null),
@@ -623,7 +698,11 @@ export async function fetchReleaseNotes(timeoutMs = 4000, version?: string): Pro
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), timeoutMs);
   try {
-    const res = await fetch(`https://api.github.com/repos/${RELEASE_REPO}/releases/latest`, {
+    const endpoint =
+      target && isPrereleaseVersion(target)
+        ? `https://api.github.com/repos/${RELEASE_REPO}/releases/tags/v${encodeURIComponent(target)}`
+        : `https://api.github.com/repos/${RELEASE_REPO}/releases/latest`;
+    const res = await fetch(endpoint, {
       signal: abort.signal,
       headers: { Accept: "application/vnd.github+json" },
     });
@@ -676,6 +755,7 @@ export function startAutoUpdateChecks(
 
   let prevAuto = clientConfigStore.get().config.update.autoCheck;
   let prevHours = clientConfigStore.get().config.update.checkIntervalHours;
+  let prevChannel = clientConfigStore.get().config.update.channel;
 
   const plan = () => {
     if (stopped) return;
@@ -729,7 +809,19 @@ export function startAutoUpdateChecks(
 
   plan();
   const off = clientConfigStore.subscribe(() => {
-    const { autoCheck, checkIntervalHours } = clientConfigStore.get().config.update;
+    const { autoCheck, checkIntervalHours, channel } = clientConfigStore.get().config.update;
+    if (channel !== prevChannel) {
+      prevChannel = channel;
+      const cur = updateStore.get();
+      if (
+        activeUpdateChannel() === "stable" &&
+        cur.info &&
+        isPrereleaseVersion(cur.info.latest) &&
+        cur.installPhase === "idle"
+      ) {
+        updateStore.set({ info: null, dismissedVersion: null, minimized: false, supersededFrom: null });
+      }
+    }
     if (autoCheck !== prevAuto || checkIntervalHours !== prevHours) {
       prevAuto = autoCheck;
       prevHours = checkIntervalHours;

@@ -43,14 +43,23 @@ import {
   LATEST_SUMS_URL,
   RELEASE_REPO,
   apkAssetName,
+  compareVersions,
+  effectiveUpdateChannel,
+  isNewerVersion,
+  isPrereleaseVersion,
+  isReleaseEligibleForChannel,
+  normalizeUpdateChannel,
   parseReleaseManifest,
+  parseVersion,
   releaseFromSums,
   resolveChannelFromManifest,
   sourceLabel,
   sourceUrl,
+  updateChannelFromEnv,
   updateCheckDelays,
   type RegionDecision,
   type SourceProbe,
+  type UpdateChannel,
 } from "@herdr-pocket/protocol";
 import { extractTarGz, tarVersion } from "./untar.ts";
 import { currentClientConfig } from "./clientconfig.ts";
@@ -60,6 +69,17 @@ export * from "./paths.ts";
 export * from "./clientconfig.ts";
 export * from "./sources.ts";
 export { extractTarGz, readTar, tarVersion, type TarEntry } from "./untar.ts";
+export {
+  compareVersions,
+  effectiveUpdateChannel,
+  isNewerVersion,
+  isPrereleaseVersion,
+  isReleaseEligibleForChannel,
+  normalizeUpdateChannel,
+  parseVersion,
+  updateChannelFromEnv,
+  type UpdateChannel,
+};
 
 const WINDOWS = process.platform === "win32";
 
@@ -90,13 +110,11 @@ export const SERVICES = {
 
 export type Service = "host" | "relay";
 
-const SAFE_RELEASE_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
-
-/** Strict release version validation: prevents path separators, traversal (`..`), and null bytes. */
+/** Strict release version validation: prevents path separators, traversal (`..`), empty pre-release parts, and null bytes. */
 export function isValidReleaseVersion(version: unknown): version is string {
   if (typeof version !== "string" || version.length === 0 || version.length > 128) return false;
-  if (version.includes("..") || version.includes("/") || version.includes("\\") || version.includes("\0")) return false;
-  return SAFE_RELEASE_VERSION_RE.test(version);
+  if (version.startsWith("v") || version.startsWith("V")) return false;
+  return parseVersion(version) !== null;
 }
 
 function assertValidReleaseVersion(version: unknown, context = "release version"): string {
@@ -139,24 +157,13 @@ export const repo = (): string => process.env.HERDR_POCKET_REPO || DEFAULT_REPO;
 const apiBase = (): string => (process.env.HERDR_POCKET_API || "https://api.github.com").replace(/\/+$/, "");
 const UA = "herdr-pocket-updater";
 
-/** Semver order; a pre-release sorts before its release. Returns -1, 0 or 1. */
-export function compareVersions(a: string, b: string): number {
-  const split = (v: string) => {
-    const s = v.trim().replace(/^v/i, "").split("+")[0]!;
-    const dash = s.indexOf("-");
-    const core = dash < 0 ? s : s.slice(0, dash);
-    return { nums: core.split(".").map((n) => Number.parseInt(n, 10) || 0), pre: dash < 0 ? "" : s.slice(dash + 1) };
-  };
-  const x = split(a);
-  const y = split(b);
-  for (let i = 0; i < 3; i++) {
-    const d = (x.nums[i] ?? 0) - (y.nums[i] ?? 0);
-    if (d) return Math.sign(d);
-  }
-  if (x.pre === y.pre) return 0;
-  if (!x.pre) return 1;
-  if (!y.pre) return -1;
-  return Math.sign(x.pre.localeCompare(y.pre, "en", { numeric: true }));
+/** Effective update channel for CLI/hostd: explicit arg -> HERDR_POCKET_UPDATE_CHANNEL -> config.json -> prerelease build check. */
+export function currentUpdateChannel(explicit?: UpdateChannel, current = VERSION): UpdateChannel {
+  if (explicit === "beta" || explicit === "stable") return explicit;
+  const fromEnv = updateChannelFromEnv(process.env.HERDR_POCKET_UPDATE_CHANNEL);
+  if (fromEnv) return fromEnv;
+  const configured = currentClientConfig().config.update.channel;
+  return effectiveUpdateChannel(configured, current);
 }
 
 // ---------------------------------------------------------------------------
@@ -171,6 +178,10 @@ export interface Release {
   assets: Record<string, string>;
   /** GitHub's source tarball of the tag, used when the bundle asset is missing. */
   tarball: string;
+  /** True when this release is a pre-release (e.g. `0.3.12-beta.1`). */
+  prerelease?: boolean;
+  /** Channel used to resolve this release (`"stable"` or `"beta"`). */
+  channel?: UpdateChannel;
   /** Where the answer came from (github.com, a mirror's host, or the API's host) and how long it took. */
   via?: string;
   ms?: number;
@@ -178,6 +189,13 @@ export interface Release {
   how?: "cached" | "race" | "fallback" | "api";
   region?: RegionDecision;
   probes?: SourceProbe[];
+}
+
+export interface LatestReleaseOptions {
+  /** `"stable"` (default, official releases only) or `"beta"` (latest prerelease or stable, whichever is newer). */
+  channel?: UpdateChannel;
+  /** Explicit tag/version (e.g. `v0.3.12-beta.1` or `0.3.12-beta.1`) to fetch directly. */
+  version?: string;
 }
 
 /** Mirrors before GitHub: HERDR_POCKET_MIRROR, then `update.region` in config.json, then the time zone (mainland China). */
@@ -193,46 +211,132 @@ export function sourcesFor(url: string): string[] {
   return url.startsWith("https://github.com/") ? planUrls(sourcePlan(), url) : [url];
 }
 
-/**
- * The newest published release (GitHub skips drafts and pre-releases here), from the release's
- * SHA256SUMS, which mirrors carry. The source that won the last race is asked first; otherwise
- * every source at once with a short timeout, and the fastest is remembered for a day. When none
- * answers quickly: each in turn with a long timeout, and the GitHub API (first outside mainland
- * China, last inside). A custom HERDR_POCKET_API is the only source asked.
- */
-export async function latestRelease(): Promise<Release> {
+async function fetchTaggedRelease(rawVersion: string): Promise<Release> {
+  const parsed = parseVersion(rawVersion);
+  if (!parsed) throw new Error(`invalid release version: ${JSON.stringify(rawVersion)}`);
+  const clean = parsed.raw;
+  const tag = `v${clean}`;
   const t0 = Date.now();
-  if (process.env.HERDR_POCKET_API) return { ...(await latestFromApi()), via: hostOf(apiBase()), ms: Date.now() - t0, how: "api" };
-  const manifestUrl = LATEST_MANIFEST_URL.replace(DEFAULT_REPO, repo());
-  const sumsUrl = LATEST_SUMS_URL.replace(DEFAULT_REPO, repo());
+  if (process.env.HERDR_POCKET_API) {
+    return { ...(await releaseFromApiTag(tag)), via: hostOf(apiBase()), ms: Date.now() - t0, how: "api" };
+  }
+  const manifestUrl = `https://github.com/${repo()}/releases/download/${tag}/${ASSETS.manifest}`;
+  const sumsUrl = `https://github.com/${repo()}/releases/download/${tag}/${ASSETS.checksums}`;
   const plan = sourcePlan();
   const region = plan.decision;
   const fetchSource = (p: string, signal: AbortSignal) =>
     latestFromManifest(sourceUrl(p, manifestUrl), signal).catch(() =>
       latestFromSums(sourceUrl(p, sumsUrl), signal),
     );
-  if (plan.cached !== undefined) {
-    try {
-      const r = await fetchSource(plan.cached, AbortSignal.timeout(10_000));
-      return { ...r, via: sourceLabel(plan.cached), ms: Date.now() - t0, how: "cached", region };
-    } catch {
-      // The remembered source stopped answering: race them all again.
-    }
-  }
   const race = await raceSources(plan.order, fetchSource);
   if (race.winner !== undefined && race.value) {
-    writeSourceCache({ region: region.region, winner: race.winner, at: Date.now(), probes: race.probes });
-    return { ...race.value, via: sourceLabel(race.winner), ms: Date.now() - t0, how: "race", region, probes: race.probes };
+    return {
+      ...race.value,
+      prerelease: isPrereleaseVersion(race.value.version),
+      via: sourceLabel(race.winner),
+      ms: Date.now() - t0,
+      how: "race",
+      region,
+      probes: race.probes,
+    };
   }
   const tries = [
     ...plan.order.map((p) => async (): Promise<Release> => ({ ...(await fetchSource(p, AbortSignal.timeout(30_000))), via: sourceLabel(p) })),
-    async (): Promise<Release> => ({ ...(await latestFromApi()), via: hostOf(apiBase()) }),
+    async (): Promise<Release> => ({ ...(await releaseFromApiTag(tag)), via: hostOf(apiBase()) }),
   ];
   const orderedTries = region.region === "cn" ? tries : [tries[tries.length - 1]!, ...tries.slice(0, -1)];
   let first: unknown;
   for (const attempt of orderedTries) {
     try {
-      return { ...(await attempt()), ms: Date.now() - t0, how: "fallback", region, probes: race.probes };
+      const r = await attempt();
+      return { ...r, prerelease: isPrereleaseVersion(r.version), ms: Date.now() - t0, how: "fallback", region, probes: race.probes };
+    } catch (e) {
+      first ??= e;
+    }
+  }
+  throw first;
+}
+
+/**
+ * The newest published release for `channel` (`"stable"` by default, or `"beta"` when opted in).
+ * On `"stable"`, pre-releases are NEVER returned. On `"beta"`, the highest SemVer non-draft
+ * release (pre-release or stable) is returned, with mirror-accelerated manifest/asset lookups.
+ */
+export async function latestRelease(opts: LatestReleaseOptions = {}): Promise<Release> {
+  if (opts.version) return fetchTaggedRelease(opts.version);
+  const channel = opts.channel ?? currentUpdateChannel();
+  const t0 = Date.now();
+  if (process.env.HERDR_POCKET_API) {
+    return { ...(await latestFromApi(channel)), channel, via: hostOf(apiBase()), ms: Date.now() - t0, how: "api" };
+  }
+  const manifestUrl = LATEST_MANIFEST_URL.replace(DEFAULT_REPO, repo());
+  const sumsUrl = LATEST_SUMS_URL.replace(DEFAULT_REPO, repo());
+  const plan = sourcePlan();
+  const region = plan.decision;
+  const fetchStableSource = async (p: string, signal: AbortSignal): Promise<Release> => {
+    const r = await latestFromManifest(sourceUrl(p, manifestUrl), signal).catch(() =>
+      latestFromSums(sourceUrl(p, sumsUrl), signal),
+    );
+    if (channel === "stable" && !isReleaseEligibleForChannel(r.version, "stable", r.prerelease)) {
+      throw new Error(`ignoring pre-release ${r.version} on stable channel`);
+    }
+    return r;
+  };
+
+  if (channel === "beta") {
+    const [apiRel, stableRace] = await Promise.all([
+      latestFromApi("beta").catch(() => null),
+      raceSources(plan.order, fetchStableSource).catch(() => ({ winner: undefined, value: undefined, probes: [] as SourceProbe[] })),
+    ]);
+    const stableRel = stableRace.value;
+    let best: Release | null = null;
+    if (apiRel && stableRel) {
+      best = compareVersions(apiRel.version, stableRel.version) >= 0 ? apiRel : stableRel;
+    } else {
+      best = apiRel ?? stableRel ?? null;
+    }
+    if (best) {
+      if (best === apiRel && (!stableRel || compareVersions(apiRel.version, stableRel.version) > 0)) {
+        const tagged = await fetchTaggedRelease(apiRel.version).catch(() => null);
+        if (tagged) return { ...tagged, channel: "beta", prerelease: isPrereleaseVersion(tagged.version) };
+        return { ...apiRel, channel: "beta", prerelease: isPrereleaseVersion(apiRel.version), via: hostOf(apiBase()), ms: Date.now() - t0, how: "api", region };
+      }
+      return {
+        ...best,
+        channel: "beta",
+        prerelease: isPrereleaseVersion(best.version),
+        via: stableRace.winner !== undefined ? sourceLabel(stableRace.winner) : hostOf(apiBase()),
+        ms: Date.now() - t0,
+        how: stableRace.winner !== undefined ? "race" : "api",
+        region,
+        probes: stableRace.probes,
+      };
+    }
+    return { ...(await latestFromApi("beta")), channel: "beta", via: hostOf(apiBase()), ms: Date.now() - t0, how: "fallback", region };
+  }
+
+  if (plan.cached !== undefined) {
+    try {
+      const r = await fetchStableSource(plan.cached, AbortSignal.timeout(10_000));
+      return { ...r, channel: "stable", prerelease: false, via: sourceLabel(plan.cached), ms: Date.now() - t0, how: "cached", region };
+    } catch {
+      // The remembered source stopped answering: race them all again.
+    }
+  }
+  const race = await raceSources(plan.order, fetchStableSource);
+  if (race.winner !== undefined && race.value) {
+    writeSourceCache({ region: region.region, winner: race.winner, at: Date.now(), probes: race.probes });
+    return { ...race.value, channel: "stable", prerelease: false, via: sourceLabel(race.winner), ms: Date.now() - t0, how: "race", region, probes: race.probes };
+  }
+  const tries = [
+    ...plan.order.map((p) => async (): Promise<Release> => ({ ...(await fetchStableSource(p, AbortSignal.timeout(30_000))), via: sourceLabel(p) })),
+    async (): Promise<Release> => ({ ...(await latestFromApi("stable")), via: hostOf(apiBase()) }),
+  ];
+  const orderedTries = region.region === "cn" ? tries : [tries[tries.length - 1]!, ...tries.slice(0, -1)];
+  let first: unknown;
+  for (const attempt of orderedTries) {
+    try {
+      return { ...(await attempt()), channel: "stable", prerelease: false, ms: Date.now() - t0, how: "fallback", region, probes: race.probes };
     } catch (e) {
       first ??= e;
     }
@@ -260,6 +364,7 @@ async function latestFromManifest(url: string, signal?: AbortSignal): Promise<Re
   return {
     version,
     tag,
+    prerelease: isPrereleaseVersion(version),
     page: `https://github.com/${repo()}/releases/tag/${tag}`,
     assets: {
       [entry.fileName]: file(tag, entry.fileName),
@@ -280,49 +385,101 @@ async function latestFromSums(url: string, signal?: AbortSignal): Promise<Releas
   return {
     version,
     tag,
+    prerelease: isPrereleaseVersion(version),
     page: `https://github.com/${repo()}/releases/tag/${tag}`,
     assets: Object.fromEntries(Object.keys(found.sums).concat(ASSETS.checksums).map((name) => [name, file(name)])),
     tarball: `https://github.com/${repo()}/archive/refs/tags/${tag}.tar.gz`,
   };
 }
 
-async function latestFromApi(): Promise<Release> {
-  const url = `${apiBase()}/repos/${repo()}/releases/latest`;
+type GithubApiRelease = {
+  tag_name?: string;
+  html_url?: string;
+  tarball_url?: string;
+  draft?: boolean;
+  prerelease?: boolean;
+  assets?: { name: string; browser_download_url: string }[];
+};
+
+function apiHeaders(): Record<string, string> {
   const headers: Record<string, string> = { Accept: "application/vnd.github+json", "User-Agent": UA };
   // A token only raises GitHub's rate limit; it never goes to a custom API address.
   if (process.env.GITHUB_TOKEN && !process.env.HERDR_POCKET_API) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
-  const res = await fetch(url, { headers, signal: AbortSignal.timeout(15_000) }).catch((e: Error) => {
-    const cause = (e.cause as Error | undefined)?.message ?? e.message;
-    throw new Error(`could not reach ${apiBase()} (${cause})`);
-  });
-  if (res.status === 404) throw new Error(`no published release found for ${repo()}`);
-  if (!res.ok) throw new Error(`GitHub answered ${res.status} for ${url}`);
-  const j = (await res.json()) as {
-    tag_name?: string;
-    html_url?: string;
-    tarball_url?: string;
-    assets?: { name: string; browser_download_url: string }[];
-  };
+  return headers;
+}
+
+function releaseFromApiObject(j: GithubApiRelease): Release {
   if (!j.tag_name) throw new Error("GitHub returned a release without a tag");
   const version = assertValidReleaseVersion(j.tag_name.replace(/^v/i, ""), "release tag version");
   return {
     version,
     tag: j.tag_name,
+    prerelease: Boolean(j.prerelease) || isPrereleaseVersion(version),
     page: j.html_url ?? `https://github.com/${repo()}/releases`,
     assets: Object.fromEntries((j.assets ?? []).map((a) => [a.name, a.browser_download_url])),
     tarball: j.tarball_url ?? `${apiBase()}/repos/${repo()}/tarball/${j.tag_name}`,
   };
 }
 
+async function releaseFromApiTag(tag: string): Promise<Release> {
+  const url = `${apiBase()}/repos/${repo()}/releases/tags/${encodeURIComponent(tag)}`;
+  const res = await fetch(url, { headers: apiHeaders(), signal: AbortSignal.timeout(15_000) }).catch((e: Error) => {
+    const cause = (e.cause as Error | undefined)?.message ?? e.message;
+    throw new Error(`could not reach ${apiBase()} (${cause})`);
+  });
+  if (res.status === 404) throw new Error(`release ${tag} not found for ${repo()}`);
+  if (!res.ok) throw new Error(`GitHub answered ${res.status} for ${url}`);
+  const j = (await res.json()) as GithubApiRelease;
+  if (j.draft) throw new Error(`release ${tag} is still a draft`);
+  return releaseFromApiObject(j);
+}
+
+async function latestFromApi(channel: UpdateChannel = "stable"): Promise<Release> {
+  const url =
+    channel === "beta"
+      ? `${apiBase()}/repos/${repo()}/releases?per_page=15`
+      : `${apiBase()}/repos/${repo()}/releases/latest`;
+  const res = await fetch(url, { headers: apiHeaders(), signal: AbortSignal.timeout(15_000) }).catch((e: Error) => {
+    const cause = (e.cause as Error | undefined)?.message ?? e.message;
+    throw new Error(`could not reach ${apiBase()} (${cause})`);
+  });
+  if (res.status === 404) throw new Error(`no published release found for ${repo()}`);
+  if (!res.ok) throw new Error(`GitHub answered ${res.status} for ${url}`);
+  if (channel === "beta") {
+    const list = (await res.json()) as GithubApiRelease[];
+    if (!Array.isArray(list)) throw new Error("GitHub returned an invalid releases list");
+    let best: Release | null = null;
+    for (const item of list) {
+      if (!item || item.draft || !item.tag_name) continue;
+      const parsed = parseVersion(item.tag_name);
+      if (!parsed) continue;
+      const rel = releaseFromApiObject(item);
+      if (!best || compareVersions(rel.version, best.version) > 0) {
+        best = rel;
+      }
+    }
+    if (!best) throw new Error(`no published release found for ${repo()}`);
+    return best;
+  }
+  const j = (await res.json()) as GithubApiRelease;
+  if (j.draft || j.prerelease) throw new Error(`no published stable release found for ${repo()}`);
+  return releaseFromApiObject(j);
+}
+
 export interface Check {
   current: string;
   latest: Release;
   newer: boolean;
+  channel?: UpdateChannel;
 }
 
-export async function checkForUpdate(current = VERSION): Promise<Check> {
-  const latest = await latestRelease();
-  return { current, latest, newer: compareVersions(latest.version, current) > 0 };
+export async function checkForUpdate(current = VERSION, opts: LatestReleaseOptions = {}): Promise<Check> {
+  const channel = opts.channel ?? currentUpdateChannel(undefined, current);
+  const latest = await latestRelease({ channel, version: opts.version });
+  const newer = opts.version
+    ? compareVersions(latest.version, current) !== 0
+    : isReleaseEligibleForChannel(latest.version, channel, latest.prerelease) && compareVersions(latest.version, current) > 0;
+  return { current, latest, newer, channel };
 }
 
 /** A log line with what it is about; `level` defaults to info. */
@@ -414,6 +571,10 @@ export interface UpdateOptions {
   service: Service;
   /** A bundle file or URL to install instead of the latest release. */
   from?: string;
+  /** Release channel (`"stable"` default, `"beta"` opt-in pre-releases). */
+  channel?: UpdateChannel;
+  /** Explicit tag/version to install (e.g. `v0.3.12-beta.1`). */
+  version?: string;
   /** Reinstall even when the latest release is not newer. */
   force?: boolean;
   /** Restart the service that runs this install (default true). */
@@ -439,8 +600,13 @@ export async function update(o: UpdateOptions): Promise<UpdateResult> {
   if (o.from) {
     src = { url: o.from, kind: "bundle" };
   } else {
-    const rel = await latestRelease();
-    if (compareVersions(rel.version, current) <= 0 && !o.force) return { from: current, to: rel.version, changed: false };
+    const channel = o.channel ?? currentUpdateChannel(undefined, current);
+    const rel = await latestRelease({ channel, version: o.version });
+    if (o.version) {
+      if (compareVersions(rel.version, current) === 0 && !o.force) return { from: current, to: rel.version, changed: false };
+    } else if (!isReleaseEligibleForChannel(rel.version, channel, rel.prerelease) || (compareVersions(rel.version, current) <= 0 && !o.force)) {
+      return { from: current, to: rel.version, changed: false };
+    }
     const name = ASSETS.bundle(rel.version);
     const url = rel.assets[name];
     if (url) {
@@ -589,17 +755,32 @@ export interface CommandInfo {
   bin: string;
 }
 
-export const UPDATE_HELP = `  version [--check]   Print the version; --check also asks GitHub for the latest release.
-  update [--check] [--probe] [--rollback] [--from <file|url>] [--force] [--no-restart]
+export const UPDATE_HELP = `  version [--check] [--channel <stable|beta>]   Print the version; --check also asks GitHub for the latest release.
+  update [--check] [--probe] [--rollback] [--channel <stable|beta>] [--version <vX.Y.Z[-beta.N]>] [--from <file|url>] [--force] [--no-restart]
         Install the latest GitHub release next to this one, switch to it and restart the
-        service. --rollback switches back to the copy before the last update.
-        --check only looks (and says which source answered, how fast); --probe races
-        every download source now and remembers the fastest for a day.`;
+        service. Default channel is stable (ignores beta pre-releases); pass --channel beta
+        or --version vX.Y.Z-beta.N to opt into a pre-release. --rollback switches back to
+        the copy before the last update. --check only looks; --probe races every download
+        source now and remembers the fastest for a day.`;
+
+function parseChannelArg(raw: string | undefined): UpdateChannel | undefined {
+  if (raw === undefined) return undefined;
+  const v = raw.trim().toLowerCase();
+  if (v === "stable" || v === "beta") return v;
+  throw new Error(`invalid --channel ${JSON.stringify(raw)} (expected stable or beta)`);
+}
 
 export async function versionCommand(argv: string[], info: CommandInfo): Promise<void> {
-  const { values } = parseArgs({ args: argv, options: { check: { type: "boolean", default: false } } });
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      check: { type: "boolean", default: false },
+      channel: { type: "string" },
+    },
+  });
+  const channel = parseChannelArg(values.channel);
   console.log(`${info.bin} ${VERSION}`);
-  if (values.check) await printCheck(info);
+  if (values.check) await printCheck(info, channel);
 }
 
 export async function updateCommand(argv: string[], info: CommandInfo): Promise<void> {
@@ -609,20 +790,23 @@ export async function updateCommand(argv: string[], info: CommandInfo): Promise<
       check: { type: "boolean", default: false },
       probe: { type: "boolean", default: false },
       rollback: { type: "boolean", default: false },
+      channel: { type: "string" },
+      version: { type: "string" },
       from: { type: "string" },
       force: { type: "boolean", default: false },
       "no-restart": { type: "boolean", default: false },
     },
   });
+  const channel = parseChannelArg(values.channel);
   if (values.probe) return printProbe();
   if (values.check) {
     console.log(`${info.bin} ${VERSION}`);
-    return printCheck(info);
+    return printCheck(info, channel, values.version);
   }
   const restart = !values["no-restart"];
   const r = values.rollback
     ? rollback({ service: info.service, restart })
-    : await update({ service: info.service, from: values.from, force: values.force, restart });
+    : await update({ service: info.service, channel, version: values.version, from: values.from, force: values.force, restart });
   if (!r.changed) console.log(`already up to date (${r.from}; latest release ${r.to})`);
   else console.log(`✓ ${r.from} → ${r.to}${r.restarted ? ` · restarted ${r.restarted}` : ""}`);
 }
@@ -639,11 +823,13 @@ function regionLine(d: RegionDecision): string {
   return `region   ${d.region === "cn" ? "mainland China (mirrors first)" : "global (GitHub first)"} · by ${REGION_WHY[d.reason]}${d.timeZone ? ` · ${d.timeZone}` : ""}`;
 }
 
-async function printCheck(info: CommandInfo): Promise<void> {
-  const c = await checkForUpdate();
+async function printCheck(info: CommandInfo, channel?: UpdateChannel, version?: string): Promise<void> {
+  const c = await checkForUpdate(VERSION, { channel, version });
   const l = c.latest;
-  if (c.newer) console.log(`newer release: ${l.version} · ${l.page}\nrun \`${info.bin} update\``);
-  else console.log(`up to date (latest release ${l.version})`);
+  const resolvedChannel = c.channel ?? "stable";
+  const chFlag = resolvedChannel === "beta" ? " --channel beta" : "";
+  if (c.newer) console.log(`newer release (${resolvedChannel}): ${l.version} · ${l.page}\nrun \`${info.bin} update${chFlag}\``);
+  else console.log(`up to date (latest ${resolvedChannel} release ${l.version})`);
   if (l.region) console.log(regionLine(l.region));
   console.log(`source   ${l.via ?? "?"}${l.ms !== undefined ? ` · ${l.ms} ms` : ""}${l.how ? ` · ${l.how === "cached" ? "remembered from the last race" : l.how}` : ""}`);
 }

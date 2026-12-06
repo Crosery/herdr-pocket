@@ -22,7 +22,7 @@ import {
   type SidebarStyleScheme,
 } from "../lib/store";
 import { setInteractiveResizeActive } from "./splitMotion";
-import { updateStore } from "../lib/updates";
+import { isDesktopUpdateBadgeVisible, updateStore } from "../lib/updates";
 import { useVisibleTick } from "../lib/layout";
 import { endPanelDrag, endTabDrag, hasTabDrag, readTabDrag, startPanelDrag } from "../lib/fileDrag";
 import { hasWorkingSubagents, isOnlySubagentsWorking, lastChange, listGroup, shortAgo, type ListGroup } from "./agentInfo";
@@ -626,7 +626,7 @@ export const ShellSidebar = memo(function ShellSidebar({
     );
     return id ? (tabs.find((t) => t.id === id) ?? null) : null;
   }, [activeBySpace, allByKey, rawActive, spaceSel, spacesMap, tabs]);
-  const updateReady = updateStore.use((s) => !isH5Web() && Boolean(s.info?.hasUpdate));
+  const updateReady = updateStore.use((s) => !isH5Web() && isDesktopUpdateBadgeVisible(s));
   useVisibleTick(30_000); // re-render so the ages move
   const now = Date.now();
 

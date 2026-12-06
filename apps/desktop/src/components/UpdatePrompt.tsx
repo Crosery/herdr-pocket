@@ -1,15 +1,19 @@
 import { CheckCircle2, Download, Minimize2, RefreshCw, RotateCcw, Sparkles, X } from "lucide-react";
+import { isPrereleaseVersion } from "@herdr-pocket/protocol";
 import { isH5Web, openExternalUrl } from "../lib/bridge";
+import { clientConfigStore } from "../lib/config";
 import {
+  activeUpdateChannel,
   dismissUpdatePrompt,
   minimizeUpdatePrompt,
   restartToApplyUpdate,
+  shouldShowDesktopUpdatePrompt,
   startUpdateDownload,
   updateStore,
 } from "../lib/updates";
 import { shellStore } from "../shell/shellStore";
 import { XiaoyangOrb } from "./MascotAndVendor";
-import { PocketButton } from "./PocketUI";
+import { PocketBadge, PocketButton } from "./PocketUI";
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
@@ -44,10 +48,15 @@ function extractReleaseHighlights(raw: string | undefined): string[] {
  */
 export function UpdatePrompt() {
   const st = updateStore.use((s) => s);
+  const configuredChannel = clientConfigStore.use((s) => s.config.update.channel);
   const viewingUpdatesPane = shellStore.use((s) => s.settings === "updates");
   if (isH5Web() || viewingUpdatesPane) return null;
 
-  if (!st.info?.hasUpdate) {
+  const activeCh = activeUpdateChannel();
+  void configuredChannel;
+  const showCard = shouldShowDesktopUpdatePrompt(st, activeCh);
+
+  if (!showCard) {
     if (!st.manualNotice) return null;
     return (
       <aside className="update-toast-card compact" role="status" aria-live="polite" aria-label="更新状态提示">
@@ -69,10 +78,8 @@ export function UpdatePrompt() {
     );
   }
 
-  if (st.minimized) return null;
-  if (st.dismissedVersion === st.info.latest && (st.installPhase === "idle" || st.installPhase === "ready")) return null;
-
-  const info = st.info;
+  const info = st.info!;
+  const isBeta = Boolean(info.prerelease || isPrereleaseVersion(info.latest));
   const phase = st.installPhase;
   const busy =
     phase === "downloading" ||
@@ -105,8 +112,15 @@ export function UpdatePrompt() {
       <div className="update-toast-head">
         <XiaoyangOrb mood={phase === "ready" ? "hello" : busy ? "working" : "hello"} size={30} />
         <div className="update-toast-titles">
-          <div className="update-toast-title">
-            {phase === "ready" ? `v${info.latest} 更新已就绪` : `发现新版本 v${info.latest}`}
+          <div className="update-toast-title" style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span>
+              {phase === "ready"
+                ? `v${info.latest} 更新已就绪`
+                : isBeta
+                  ? `发现测试版 v${info.latest}`
+                  : `发现新版本 v${info.latest}`}
+            </span>
+            {isBeta ? <PocketBadge tone="lav">Beta</PocketBadge> : null}
           </div>
           <div className="update-toast-sub">
             v{info.current} → v{info.latest}

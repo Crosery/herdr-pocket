@@ -90,8 +90,14 @@ jobs:
           ref: ${{ steps.v.outputs.tag }}
           fetch-depth: 0
       - id: prev
+        env:
+          PRERELEASE: ${{ steps.v.outputs.prerelease }}
         run: |
-          prev_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=10" --jq '[.[] | select(.draft == false and .tag_name != env.TAG)][0].tag_name // ""' || true)
+          if [ "$PRERELEASE" = "true" ]; then
+            prev_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=20" --jq '[.[] | select(.draft == false and .tag_name != env.TAG)][0].tag_name // ""' || true)
+          else
+            prev_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=20" --jq '[.[] | select(.draft == false and .prerelease == false and .tag_name != env.TAG)][0].tag_name // ""' || true)
+          fi
           rm -f prev-manifest.json prev.sums
           if [ -n "$prev_tag" ]; then
             if gh release download "$prev_tag" --repo "$GITHUB_REPOSITORY" --pattern "RELEASE-MANIFEST.json" --output prev-manifest.json 2>/dev/null; then
@@ -741,4 +747,10 @@ jobs:
             [ -e "$f" ] || continue
             retry_gh gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY" --clobber
           done
-          retry_gh gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --title "Herdr Pocket $VERSION" --notes-file notes.md
+          edit_flags=(--draft=false --title "Herdr Pocket $VERSION" --notes-file notes.md)
+          if [ "$PRERELEASE" = true ]; then
+            edit_flags+=(--prerelease --latest=false)
+          else
+            edit_flags+=(--prerelease=false --latest)
+          fi
+          retry_gh gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" "${edit_flags[@]}"
