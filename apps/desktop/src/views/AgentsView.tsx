@@ -919,6 +919,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const autoFillCountRef = useRef(0);
   const workingStartRef = useRef<number | null>(agent.status === "working" ? (agent.statusSince ?? Date.now()) : null);
   const streamLiveRef = useRef(false);
+  const hostClockOffsetMsRef = useRef<number | undefined>(undefined);
   const hadOpenRef = useRef(false);
   const hasSubsRef = useRef(false);
   hasSubsRef.current = Boolean(agent.subagents || subs.length);
@@ -1462,12 +1463,23 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         if (alive) setChatInitialLoading(false);
       });
 
+    const trackHostClockSample = (ev: unknown) => {
+      const evAt = (ev as { at?: unknown }).at;
+      if (typeof evAt === "number" && Number.isFinite(evAt) && evAt > 0) {
+        const sample = Date.now() - evAt;
+        hostClockOffsetMsRef.current =
+          hostClockOffsetMsRef.current === undefined
+            ? sample
+            : Math.round(hostClockOffsetMsRef.current * 0.7 + sample * 0.3);
+      }
+    };
     const unsubSession = subscribeStream(
       agent.deviceId,
       "session",
       { agent: agent.key },
       (ev) => {
         if (!alive || !ev) return;
+        trackHostClockSample(ev);
         if (ev.kind === "session_cleared") {
           performCleanSessionReset({
             agentKey: agent.key,
@@ -2193,9 +2205,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }, delay);
     usageTimerRef.current = { key: reqKey, id, targetAt };
   }, [agent.cacheHitPct, agent.contextTokens, agent.deviceId, agent.isShell, agent.key, agent.sessionKey, agent.source, agent.status, agent.updatedAt, chatVisited, commitUsageReport, displayedEvents.length, visible]);
+  const hostClockOffsetMs = hostClockOffsetMsRef.current;
   const convReconciled = useMemo(
-    () => reconcileOutgoingGated(outgoing, foldedRows, agent.status, outgoingNowTick, isTurnBusy),
-    [agent.status, foldedRows, isTurnBusy, outgoing, outgoingNowTick],
+    () => reconcileOutgoingGated(outgoing, foldedRows, agent.status, outgoingNowTick, isTurnBusy, hostClockOffsetMs),
+    [agent.status, foldedRows, hostClockOffsetMs, isTurnBusy, outgoing, outgoingNowTick],
   );
   const reconciled = useMemo(() => {
     if (!isPlainShellChat || !shellChat) return convReconciled;
@@ -2232,7 +2245,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       cachedSegmentsRef.current = fastSegs;
       return fastSegs;
     }
-    const items = interleaveOptimisticSends(foldedRows, reconciled.unmatched, reconciled.claimedRowIds);
+    const items = interleaveOptimisticSends(
+      foldedRows,
+      reconciled.unmatched,
+      reconciled.claimedRowIds,
+      hostClockOffsetMs,
+    );
     const sortedCaps = dedupedCaptured.length > 1 ? [...dedupedCaptured].sort((a, b) => a.ts - b.ts) : dedupedCaptured;
     const segs: Array<
       | { kind: "rows"; id: string; rows: ChatRow[] }
@@ -3059,11 +3077,20 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const readComposerFullText = () =>
     leadingSlash ? `${leadingSlash.rawToken} ${composer.readValue()}` : composer.readValue();
 
-  const buildSendOptions = () => ({
-    harness: agent.harness,
-    seenUserRowIds: foldedRows.filter((r) => r.kind === "user").map((r) => r.id),
-    baselineRowIds: foldedRows.map((r) => r.id),
-  });
+  const buildSendOptions = () => {
+    // On cold open / session bind before the initial `session.events` page lands, leave
+    // `baselineRowIds` undefined instead of a misleading `[]` so `terminal.send`'s
+    // host-authoritative `baselinePos`/`baselineEventId`/`hostTs` watermark governs dedup.
+    const coldEmpty = foldedRows.length === 0 && (chatInitialLoading || chatBindingSession);
+    if (coldEmpty) {
+      return { harness: agent.harness };
+    }
+    return {
+      harness: agent.harness,
+      seenUserRowIds: foldedRows.filter((r) => r.kind === "user").map((r) => r.id),
+      baselineRowIds: foldedRows.map((r) => r.id),
+    };
+  };
 
   const clearComposerInputOnly = (isOverride: boolean) => {
     if (isOverride) return;

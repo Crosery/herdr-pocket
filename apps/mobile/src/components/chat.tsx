@@ -2359,6 +2359,7 @@ function SessionChatView({
   }, [agent.key, agent.sessionKey, program, sub, qc]);
   const [attempt, setAttempt] = useState(0);
   const failures = useRef(0);
+  const hostClockOffsetMsRef = useRef<number | undefined>(undefined);
   const hasPageDataRef = useRef(q.data !== undefined);
   const flushBufferedRef = useRef<(() => void) | null>(null);
   useEffect(() => {
@@ -2402,6 +2403,13 @@ function SessionChatView({
       bufferTimer = setTimeout(flushBuffer, 1500);
     }
     const stop = subscribe(agent.deviceId, "session", { agent: agent.key, sub }, (event) => {
+      if (typeof event?.at === "number" && Number.isFinite(event.at) && event.at > 0) {
+        const sample = Date.now() - event.at;
+        hostClockOffsetMsRef.current =
+          hostClockOffsetMsRef.current === undefined
+            ? sample
+            : Math.round(hostClockOffsetMsRef.current * 0.7 + sample * 0.3);
+      }
       if (event?.kind === "session" && event.event) {
         const e = event.event as ConvEvent;
         if (!pageSettled) {
@@ -2535,6 +2543,17 @@ function SessionChatView({
     // The socket may have come back before the stream is ready.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, linkOnline]);
+  useEffect(() => {
+    if (!active || !hasSession) return;
+    let prev = AppState.currentState;
+    const subApp = AppState.addEventListener?.("change", (next) => {
+      const resumed = prev !== "active" && next === "active";
+      prev = next;
+      if (resumed && !q.isFetching) void q.refetch();
+    });
+    return () => subApp?.remove();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, hasSession, agent.key, session, sub]);
   const kids = useQuery({
     queryKey: ["session.children", agent.key, sub ?? null],
     queryFn: () => call(agent.deviceId, "session.children", { agent: agent.key, sub }),
@@ -2606,6 +2625,8 @@ function SessionChatView({
         type: r.type,
         id: r.id,
         ts: "ts" in r ? r.ts : undefined,
+        pos: "pos" in r ? r.pos : r.type === "tool" ? r.call.pos : undefined,
+        endPos: r.type === "tools" ? r.endPos : undefined,
         text: "text" in r ? r.text : undefined,
         summary:
           r.type === "system" || r.type === "compact_notice"
@@ -2626,9 +2647,16 @@ function SessionChatView({
     [folded],
   );
   const followNow = hasSends ? nowTick : 0;
+  const hostClockOffsetMs = hostClockOffsetMsRef.current;
   const sends = useMemo(
-    () => followSends(sendsAll ?? [], convForFollow, { status: agent.status, queued: agent.queued, harness: agent.harness }, followNow),
-    [sendsAll, convForFollow, agent.status, agent.queued, agent.harness, followNow],
+    () =>
+      followSends(
+        sendsAll ?? [],
+        convForFollow,
+        { status: agent.status, queued: agent.queued, harness: agent.harness, hostClockOffsetMs },
+        followNow,
+      ),
+    [sendsAll, convForFollow, agent.status, agent.queued, agent.harness, hostClockOffsetMs, followNow],
   );
   useEffect(() => {
     for (const x of sends.patches) patchSend(agent.key, x.id, x.patch);
@@ -2664,8 +2692,9 @@ function SessionChatView({
         capturedCommands,
         terminalQueuedItems,
         clearedNotice: sub ? null : clearedNotice,
+        hostClockOffsetMs,
       }),
-    [folded, sends, agent.key, capturedCommands, terminalQueuedItems, sub, clearedNotice],
+    [folded, sends, agent.key, capturedCommands, terminalQueuedItems, sub, clearedNotice, hostClockOffsetMs],
   );
   const working = !sub && agent.status === "working";
   const arrivalTrackerRef = useRef(createLiveArrivalTracker(conv));

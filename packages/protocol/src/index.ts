@@ -1185,6 +1185,14 @@ export interface TerminalSendResult {
   position?: number;
   agentStatus?: AgentStatus;
   waiting?: boolean;
+  /** Host's exact wall clock (`Date.now()`) captured immediately before injecting into PTY. */
+  hostTs?: number;
+  /** Latest known Uniflo event ID for the agent's session immediately before injecting into PTY. */
+  baselineEventId?: string;
+  /** Latest known monotonic numeric Uniflo `pos` for the agent's session immediately before injecting into PTY. */
+  baselinePos?: number;
+  /** Uniflo session key bound to this agent immediately before injecting into PTY. */
+  sessionKey?: string;
   commandCapture?: {
     command: string;
     output?: string;
@@ -5966,6 +5974,22 @@ function parseConvPosFastInt(pos: unknown): number {
     return n;
   }
   return c0 === 48 && len === 1 ? 0 : -1;
+}
+
+/**
+ * Parses a Uniflo event `pos` (numeric byte offset / monotonic sequence, including compound
+ * strings like `"28639019"`, `"120:c0"`, `"120#1"`, or safe non-negative integers) into a
+ * finite non-negative JS safe integer, or `null` when unavailable/unparseable.
+ */
+export function parseConvPos(pos: unknown): number | null {
+  const fast = parseConvPosFastInt(pos);
+  if (fast >= 0) return fast;
+  if (typeof pos !== "string" && typeof pos !== "number" && typeof pos !== "bigint") return null;
+  const slow = parseConvPosSlow(pos);
+  if (slow === null) return null;
+  if (typeof slow === "number") return Number.isSafeInteger(slow) && slow >= 0 ? slow : null;
+  if (slow < 0n || slow > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+  return Number(slow);
 }
 
 /**

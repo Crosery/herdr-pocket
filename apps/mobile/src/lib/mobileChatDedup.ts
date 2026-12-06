@@ -10,6 +10,7 @@ import {
   isPathLikeSlashToken,
   matchesOptimisticCommand,
   matchesOptimisticCommandInNotes,
+  parseConvPos,
   sameMessage,
   textWithFiles,
   type AgentStatus,
@@ -24,6 +25,10 @@ export interface MobileConvRowLike {
   summary?: string;
   label?: string;
   ts?: number;
+  /** Uniflo event `pos` (byte offset / monotonic sequence) for server-authoritative causal fencing. */
+  pos?: string;
+  /** Tail Uniflo `pos` for folded `tools` groups spanning multiple events. */
+  endPos?: string;
   notes?: ReadonlyArray<{ summary: string; text: string }>;
   /** Component event IDs folded into a `tools` group (tool calls + thinking + notes). */
   memberIds?: readonly string[];
@@ -33,6 +38,8 @@ export interface MobileReconcileAgentContext {
   status?: AgentStatus;
   queued?: number;
   harness?: string;
+  /** Estimated `phoneNow - hostNow` offset (ms) from host heartbeats/streams for legacy hosts without `hostTs`. */
+  hostClockOffsetMs?: number;
 }
 
 export interface MobileFollowedResult {
@@ -348,18 +355,51 @@ export function estimateHostClockSkewMs(samples: readonly number[]): number {
   return valid.length % 2 === 1 ? valid[mid]! : Math.round((valid[mid - 1]! + valid[mid]!) / 2);
 }
 
+/** Parses numeric start/end `pos` from a mobile timeline row (including standalone `tool` and folded `tools` groups). */
+function parseMobileRowPosRange(row: {
+  pos?: string;
+  endPos?: string;
+  call?: { pos?: string };
+  items?: readonly { call?: { pos?: string }; result?: unknown }[];
+}): { start: number | null; end: number | null } {
+  const start = parseConvPos(row.pos ?? row.call?.pos ?? row.items?.[0]?.call?.pos);
+  const lastItem = row.items?.length ? row.items[row.items.length - 1] : undefined;
+  const lastResultPos =
+    lastItem?.result && typeof lastItem.result === "object" && "pos" in lastItem.result
+      ? (lastItem.result as { pos?: unknown }).pos
+      : undefined;
+  const end = parseConvPos(row.endPos ?? lastResultPos ?? lastItem?.call?.pos ?? row.pos ?? row.call?.pos);
+  return { start: start ?? end, end: end ?? start };
+}
+
+/** Finds the highest row index matching a single server `baselineEventId` (including folded tool/thinking members). */
+function findEventIdRowIndex(
+  rows: readonly {
+    id: string;
+    eventId?: string;
+    memberIds?: readonly string[];
+    items?: readonly { id: string }[];
+    entries?: readonly { kind: string; id?: string; item?: { id: string } }[];
+  }[],
+  eventId: string | undefined,
+): number {
+  if (!eventId) return -1;
+  return findLastBaselineRowIndex(rows, new Set([eventId]));
+}
+
 /**
  * Determines whether a persisted row at `rowIdx` is eligible to reconcile optimistic send `x`.
  *
- * Guarantees:
- * - Never matches a row explicitly present in `x.baselineIds` (`CLI-P1-02`).
- * - When `baselineIds` anchors in `rows` (or is explicitly empty `[]`), uses exact transcript
- *   position (`rowIdx > lastBaselineIdx`), making echo reconciliation 100% immune to cross-device
- *   host-vs-phone clock skew (1s, 15s, 60s, or 5m+).
- * - When `baselineIds` is absent, uses consistent `MOBILE_ECHO_SLACK_MS` (10s) on both `r.ts`
- *   and following `assistant`/`turn_end` timestamps (fixing the 1.1s-10s `laterTs` mismatch trap),
- *   and allows unambiguous trailing active-turn reconciliation under larger clock skew without
- *   false-matching completed historical turns.
+ * Guarantees (strict priority order):
+ * 1. Never matches a row explicitly in `x.baselineIds`, equal to `x.baselineEventId`, or with `row.pos <= x.baselinePos`.
+ * 2. When server-authoritative `x.baselinePos` is set and `row.pos` is numeric: `row.pos > x.baselinePos`
+ *    deterministically proves post-send causality with ZERO clock-skew sensitivity (`±1 year`), even when
+ *    client `baselineIds` was missing (cold open / reconnect / background resume).
+ * 3. When server-authoritative `x.baselineEventId` anchors in `rows`: `rowIdx > baseEventIdx`.
+ * 4. When client `x.baselineIds` anchors in `rows` (or is explicitly empty `[]`): `rowIdx > lastBaselineIdx`.
+ * 5. When server-authoritative `x.hostTs` is set: compares `r.ts` against `x.hostTs` on the SAME host clock.
+ * 6. Legacy fallback (old `hostd` without watermark AND missing `baselineIds`): uses `inferredSkewMs`
+ *    (backed by `hostClockOffsetMs` when available) + trailing active-turn fallback.
  */
 export function canMatchPendingCandidateRow(args: {
   send: PendingSend;
@@ -367,13 +407,32 @@ export function canMatchPendingCandidateRow(args: {
   rowIdx: number;
   baselineSet: ReadonlySet<string> | undefined;
   lastBaselineIdx: number;
+  baselineEventIdIdx?: number;
   agentStatus?: AgentStatus;
   inferredSkewMs: number;
 }): boolean {
   const { send: x, rows, rowIdx, baselineSet, lastBaselineIdx, agentStatus, inferredSkewMs } = args;
   const r = rows[rowIdx]!;
   if (baselineSet?.has(r.id)) return false;
+  if (x.baselineEventId && r.id === x.baselineEventId) return false;
 
+  // Priority 1: Host-authoritative monotonic Uniflo `baselinePos` (zero clock-skew sensitivity, works even on cold open).
+  const hasServerBaselinePos = typeof x.baselinePos === "number" && Number.isFinite(x.baselinePos);
+  if (hasServerBaselinePos) {
+    const rPos = parseMobileRowPosRange(r).start;
+    if (rPos !== null) {
+      return rPos > x.baselinePos!;
+    }
+  }
+
+  // Priority 2: Host-authoritative `baselineEventId` positional anchor.
+  const baseEventIdx =
+    args.baselineEventIdIdx !== undefined ? args.baselineEventIdIdx : findEventIdRowIndex(rows, x.baselineEventId);
+  if (baseEventIdx >= 0) {
+    return rowIdx > baseEventIdx;
+  }
+
+  // Priority 3: Client `baselineIds` positional watermark.
   // Explicit empty baseline (`[]` captured when session had 0 events before send): every row is post-send.
   if (Array.isArray(x.baselineIds) && x.baselineIds.length === 0) {
     return true;
@@ -391,7 +450,9 @@ export function canMatchPendingCandidateRow(args: {
     return true;
   }
 
-  const effectiveSendTs = x.ts - inferredSkewMs;
+  // Priority 4: Host-authoritative `hostTs` (same clock domain as `r.ts` -> zero cross-device skew!).
+  const hasHostTs = typeof x.hostTs === "number" && Number.isFinite(x.hostTs) && x.hostTs > 0;
+  const effectiveSendTs = hasHostTs ? x.hostTs! : x.ts - inferredSkewMs;
   const rTs = r.ts ?? 0;
 
   if (rTs === 0) {
@@ -420,11 +481,13 @@ export function canMatchPendingCandidateRow(args: {
     return true;
   }
 
-  // Legacy unanchored fallback when no baseline anchor exists:
-  // only match an unambiguous trailing active user turn with no completed reply or later user after it.
-  if (r.type === "user" && Math.abs(effectiveSendTs - rTs) <= LEGACY_UNANCHORED_TRAILING_SKEW_MS) {
+  // Priority 5: Legacy unanchored fallback (ONLY when old hostd returned no `hostTs` and client has no `baselineIds`):
+  // match an unambiguous trailing active user turn with no completed reply or later user after it
+  // (including turns already showing `thinking`/`tools` steps while `agentStatus` lags on reconnect).
+  if (!hasHostTs && r.type === "user" && Math.abs(effectiveSendTs - rTs) <= LEGACY_UNANCHORED_TRAILING_SKEW_MS) {
     let hasLaterUser = false;
     let hasCompletedReply = false;
+    let hasLiveActivityAfter = false;
     for (let j = rowIdx + 1; j < rows.length; j += 1) {
       const later = rows[j]!;
       if (later.type === "user") {
@@ -435,8 +498,11 @@ export function canMatchPendingCandidateRow(args: {
         hasCompletedReply = true;
         break;
       }
+      if (later.type === "thinking" || later.type === "tools" || later.type === "tool") {
+        hasLiveActivityAfter = true;
+      }
     }
-    if (!hasLaterUser && !hasCompletedReply && (agentStatus === "working" || rowIdx === rows.length - 1)) {
+    if (!hasLaterUser && !hasCompletedReply && (agentStatus === "working" || rowIdx === rows.length - 1 || hasLiveActivityAfter)) {
       return true;
     }
   }
@@ -479,16 +545,27 @@ export function reconcileMobilePendingSends(
     }
   }
 
+  const fallbackOffsetMs =
+    typeof agent.hostClockOffsetMs === "number" && Number.isFinite(agent.hostClockOffsetMs)
+      ? agent.hostClockOffsetMs
+      : 0;
+  for (const x of sends) {
+    if (typeof x.hostTs === "number" && Number.isFinite(x.hostTs) && x.hostTs > 0 && x.ts > 0) {
+      skewSamples.push(x.ts - x.hostTs);
+    }
+  }
+
   const users = rows.map((r, i) => ({ r, i })).filter(({ r }) => r.type === "user");
   const open = sends
     .filter((x) => !x.echo && x.state !== "failed")
     .sort((a, b) => Number(a.state === "uncertain") - Number(b.state === "uncertain") || a.ts - b.ts);
 
   for (const x of open) {
-    const inferredSkewMs = estimateHostClockSkewMs(skewSamples);
+    const inferredSkewMs = skewSamples.length > 0 ? estimateHostClockSkewMs(skewSamples) : fallbackOffsetMs;
     const isSlash = isMobileSlashText(x.text);
     const baselineSet = x.baselineIds !== undefined ? new Set(x.baselineIds) : undefined;
     const lastBaselineIdx = baselineSet ? findLastBaselineRowIndex(rows, baselineSet) : -1;
+    const baselineEventIdIdx = findEventIdRowIndex(rows, x.baselineEventId);
 
     const hitIdx = users.findIndex(
       ({ r, i }) =>
@@ -499,6 +576,7 @@ export function reconcileMobilePendingSends(
           rowIdx: i,
           baselineSet,
           lastBaselineIdx,
+          baselineEventIdIdx,
           agentStatus: agent.status,
           inferredSkewMs,
         }) &&
@@ -508,14 +586,23 @@ export function reconcileMobilePendingSends(
 
     if (matchedRowIdx < 0) {
       // Broadened duplicate-claim reconciliation: covers ALL non-failed states (`sending`/`sent`/`queued`/`uncertain`)
-      // and matches via baseline position, phone-to-phone claimer timestamp (clock-skew immune), or skew-adjusted row ts.
+      // and matches via server `baselinePos`/`baselineEventId`/`hostTs`, client baseline position, phone-to-phone claimer ts, or skew-adjusted row ts.
       const dupClaimed = users.find(({ r, i }) => {
         if (!claimed.has(i)) return false;
         if (baselineSet?.has(r.id)) return false;
+        if (x.baselineEventId && r.id === x.baselineEventId) return false;
+        const rPos = parseMobileRowPosRange(r).start;
+        if (typeof x.baselinePos === "number" && Number.isFinite(x.baselinePos) && rPos !== null) {
+          if (rPos <= x.baselinePos) return false;
+        }
         if (!matchMobilePendingUserText(r.text ?? "", x) && !matchMobilePendingMergedUserText(r.text ?? "", x)) {
           return false;
         }
+        const postServerWatermark =
+          (typeof x.baselinePos === "number" && Number.isFinite(x.baselinePos) && rPos !== null && rPos > x.baselinePos) ||
+          (baselineEventIdIdx >= 0 && i > baselineEventIdIdx);
         const postBaseline =
+          postServerWatermark ||
           (Array.isArray(x.baselineIds) && x.baselineIds.length === 0) ||
           (lastBaselineIdx >= 0 && i > lastBaselineIdx) ||
           (baselineSet !== undefined && x.state !== "queued");
@@ -523,7 +610,8 @@ export function reconcileMobilePendingSends(
         const claimer = echoes.get(r.id);
         if (claimer && Math.abs(claimer.ts - x.ts) <= DUP_CLAIMED_PHONE_WINDOW_MS) return true;
         const rTs = r.ts ?? 0;
-        return rTs === 0 || Math.abs(rTs - (x.ts - inferredSkewMs)) <= LEGACY_UNANCHORED_ECHO_WINDOW_MS;
+        const effSendTs = typeof x.hostTs === "number" && Number.isFinite(x.hostTs) && x.hostTs > 0 ? x.hostTs : x.ts - inferredSkewMs;
+        return rTs === 0 || Math.abs(rTs - effSendTs) <= LEGACY_UNANCHORED_ECHO_WINDOW_MS;
       });
       if (dupClaimed) {
         echoAt.set(x.id, dupClaimed.i);
@@ -542,6 +630,7 @@ export function reconcileMobilePendingSends(
             rowIdx: i,
             baselineSet,
             lastBaselineIdx,
+            baselineEventIdIdx,
             agentStatus: agent.status,
             inferredSkewMs,
           }) &&
@@ -675,16 +764,29 @@ export function reconcileMobilePendingSends(
       if (parsedSlash && (!parsedSlash.expectsAssistantReply || at !== undefined)) {
         awaiting = false;
       } else {
-        const inferredSkewMs = estimateHostClockSkewMs(skewSamples);
-        const effLastTs = last.ts - inferredSkewMs;
+        const inferredSkewMs = skewSamples.length > 0 ? estimateHostClockSkewMs(skewSamples) : fallbackOffsetMs;
+        const effLastTs =
+          typeof last.hostTs === "number" && Number.isFinite(last.hostTs) && last.hostTs > 0
+            ? last.hostTs
+            : last.ts - inferredSkewMs;
         awaiting = !rows.some(
-          (r, i) =>
-            r.type !== "user" &&
-            r.type !== "system" &&
-            r.type !== "model_switch" &&
-            r.type !== "compact_notice" &&
-            r.type !== "session_cleared" &&
-            (at !== undefined ? i > at : (r.ts ?? 0) >= effLastTs),
+          (r, i) => {
+            if (
+              r.type === "user" ||
+              r.type === "system" ||
+              r.type === "model_switch" ||
+              r.type === "compact_notice" ||
+              r.type === "session_cleared"
+            ) {
+              return false;
+            }
+            if (at !== undefined) return i > at;
+            if (typeof last.baselinePos === "number" && Number.isFinite(last.baselinePos)) {
+              const rp = parseMobileRowPosRange(r).end;
+              if (rp !== null) return rp > last.baselinePos;
+            }
+            return (r.ts ?? 0) >= effLastTs;
+          },
         );
       }
     }
@@ -699,7 +801,10 @@ export interface InterleaveRowLike {
   eventId?: string;
   text?: string;
   ts?: number;
-  items?: readonly { id: string; result?: unknown; orphaned?: boolean }[];
+  pos?: string;
+  endPos?: string;
+  call?: { pos?: string };
+  items?: readonly { id: string; result?: unknown; orphaned?: boolean; call?: { pos?: string } }[];
   entries?: readonly { kind: string; id?: string; item?: { id: string } }[];
   streamingThinking?: boolean;
   result?: unknown;
@@ -709,12 +814,12 @@ export interface InterleaveRowLike {
 /**
  * Pure clock-skew-proof placement of active optimistic sends into a chronological timeline.
  *
- * 1. Filters out any non-failed pending send that already has a matching post-baseline `user` row
- *    (defensive zero-duplicate guarantee even for direct callers).
- * 2. Uses each send's `baselineIds` positional fence FIRST so post-send live `tools`/`thinking`/`assistant`
- *    rows ALWAYS render BELOW the triggering user bubble even when host clock lags phone clock by 3s–5m
- *    or when a live row carries `ts === 0`.
- * 3. Falls back to skew-adjusted timestamp interleaving when `baselineIds` is absent or not in the page.
+ * 1. Filters out any non-failed pending send that already has a matching post-watermark `user` row
+ *    (server `baselinePos`/`baselineEventId`/`hostTs` OR client `baselineIds`, zero-duplicate guarantee).
+ * 2. Uses server `baselinePos` -> server `baselineEventId` -> client `baselineIds` positional fences FIRST
+ *    so post-send live `tools`/`thinking`/`assistant` rows ALWAYS render BELOW the triggering user bubble
+ *    even under ±1 year clock skew, cold open (`baselineIds === undefined`), or `ts === 0`.
+ * 3. Falls back to `hostTs` or skew-adjusted timestamp interleaving when no positional anchor is present.
  * 4. Keeps `state === "queued"` sends cleanly at the tail after active turns.
  */
 export function interleaveMobilePendingSends<R extends InterleaveRowLike>(args: {
@@ -723,11 +828,12 @@ export function interleaveMobilePendingSends<R extends InterleaveRowLike>(args: 
   echoes: ReadonlyMap<string, PendingSend>;
   rowTimestamp: (row: R) => number;
   toPendingRow: (send: PendingSend) => R;
+  hostClockOffsetMs?: number;
 }): R[] {
-  const { interleaved, shown, echoes, rowTimestamp, toPendingRow } = args;
+  const { interleaved, shown, echoes, rowTimestamp, toPendingRow, hostClockOffsetMs } = args;
   if (shown.length === 0) return interleaved as R[];
 
-  // Learn host-vs-phone clock skew from any already-echoed user rows in this timeline.
+  // Learn host-vs-phone clock skew from already-echoed user rows and any server `hostTs` stamps.
   const skewSamples: number[] = [];
   for (let i = 0; i < interleaved.length; i += 1) {
     const r = interleaved[i]!;
@@ -750,10 +856,16 @@ export function interleaveMobilePendingSends<R extends InterleaveRowLike>(args: 
       if (s && rTs > 0 && s.ts > 0) skewSamples.push(s.ts - rTs);
     }
   }
-  const inferredSkewMs = estimateHostClockSkewMs(skewSamples);
+  for (const s of shown) {
+    if (typeof s.hostTs === "number" && Number.isFinite(s.hostTs) && s.hostTs > 0 && s.ts > 0) {
+      skewSamples.push(s.ts - s.hostTs);
+    }
+  }
+  const fallbackOffset = typeof hostClockOffsetMs === "number" && Number.isFinite(hostClockOffsetMs) ? hostClockOffsetMs : 0;
+  const inferredSkewMs = skewSamples.length > 0 ? estimateHostClockSkewMs(skewSamples) : fallbackOffset;
 
   // Final render-layer hard invariant: NEVER emit a non-failed pending send if an unclaimed
-  // non-baseline persisted `user` row with the same normalized message (post-attachment-strip)
+  // post-watermark persisted `user` row with the same normalized message (post-attachment-strip)
   // already exists in `interleaved` (clock-skew-independent), while preserving intentional
   // repeated sends (e.g. two queued "继续" messages where only one has landed so far).
   const echoedRowIds = new Set<string>();
@@ -768,14 +880,36 @@ export function interleaveMobilePendingSends<R extends InterleaveRowLike>(args: 
     if (s.state === "failed") return true;
     const baselineSet = s.baselineIds !== undefined ? new Set(s.baselineIds) : undefined;
     const lastBaseIdx = baselineSet ? findLastBaselineRowIndex(interleaved, baselineSet) : -1;
+    const baseEventIdx = findEventIdRowIndex(interleaved, s.baselineEventId);
+    const hasServerBaselinePos = typeof s.baselinePos === "number" && Number.isFinite(s.baselinePos);
     const hasEmptyBaseline = Array.isArray(s.baselineIds) && s.baselineIds.length === 0;
-    const startIdx = hasEmptyBaseline ? 0 : lastBaseIdx >= 0 ? lastBaseIdx + 1 : 0;
 
-    if (baselineSet !== undefined) {
+    if (hasServerBaselinePos || baseEventIdx >= 0 || baselineSet !== undefined) {
+      const startIdx = hasServerBaselinePos
+        ? 0
+        : baseEventIdx >= 0
+          ? baseEventIdx + 1
+          : hasEmptyBaseline
+            ? 0
+            : lastBaseIdx >= 0
+              ? lastBaseIdx + 1
+              : 0;
       for (let i = startIdx; i < interleaved.length; i += 1) {
         const r = interleaved[i]!;
         if (r.type !== "user") continue;
-        if (rowTouchesBaseline(r, baselineSet)) continue;
+        if (baselineSet && rowTouchesBaseline(r, baselineSet)) continue;
+        if (s.baselineEventId && (r.id === s.baselineEventId || r.eventId === s.baselineEventId)) continue;
+        if (hasServerBaselinePos) {
+          const rPos = parseMobileRowPosRange(r).start;
+          if (rPos !== null) {
+            if (rPos <= s.baselinePos!) continue;
+          } else if (baseEventIdx >= 0 && i <= baseEventIdx) {
+            continue;
+          } else if (baselineSet === undefined && baseEventIdx < 0) {
+            // Row lacks numeric `pos` and we have no event-id/client baseline: fall through to hostTs check below.
+            continue;
+          }
+        }
         if (!matchMobilePendingUserText(r.text ?? "", s) && !matchMobilePendingMergedUserText(r.text ?? "", s)) {
           continue;
         }
@@ -793,11 +927,19 @@ export function interleaveMobilePendingSends<R extends InterleaveRowLike>(args: 
           }
         }
       }
-      return true;
+      if (baselineSet !== undefined || baseEventIdx >= 0) {
+        return true;
+      }
+      // If `hasServerBaselinePos` was set and at least one user row carried numeric `pos`, trust it;
+      // otherwise allow `hostTs` fallback below.
+      if (hasServerBaselinePos && interleaved.some((r) => r.type === "user" && parseMobileRowPosRange(r).start !== null)) {
+        return true;
+      }
     }
 
-    // Legacy unanchored fallback (no `baselineIds`): check clock-skew-adjusted window.
-    const effSendTs = s.ts - inferredSkewMs;
+    // Host-clock (`hostTs`) or legacy unanchored fallback: check clock-skew-adjusted window.
+    const hasHostTs = typeof s.hostTs === "number" && Number.isFinite(s.hostTs) && s.hostTs > 0;
+    const effSendTs = hasHostTs ? s.hostTs! : s.ts - inferredSkewMs;
     for (let i = interleaved.length - 1; i >= 0; i -= 1) {
       const r = interleaved[i]!;
       if (r.type !== "user") continue;
@@ -841,6 +983,8 @@ export function interleaveMobilePendingSends<R extends InterleaveRowLike>(args: 
     (row.type === "tools" &&
       (Boolean(row.items?.some((t) => !t.result && !t.orphaned)) || Boolean(row.streamingThinking)));
 
+  const anyRowHasNumericPos = interleaved.some((r) => parseMobileRowPosRange(r).start !== null);
+
   // Compute exact chronological insertion index `insertAt` (in `[0, interleaved.length]`) for each active send.
   const insertAtBySend = new Map<number, PendingSend[]>();
   let minInsertAt = 0;
@@ -848,7 +992,30 @@ export function interleaveMobilePendingSends<R extends InterleaveRowLike>(args: 
   for (const send of activeSends) {
     let insertAt: number | null = null;
 
-    if (Array.isArray(send.baselineIds)) {
+    // Priority 1: Server-authoritative monotonic `baselinePos` fence (works even on cold open / ±1 year skew).
+    if (typeof send.baselinePos === "number" && Number.isFinite(send.baselinePos) && anyRowHasNumericPos) {
+      let lastPosIdx = -1;
+      for (let i = interleaved.length - 1; i >= 0; i -= 1) {
+        const pRange = parseMobileRowPosRange(interleaved[i]!);
+        const rowEnd = pRange.end ?? pRange.start;
+        if (rowEnd !== null && rowEnd <= send.baselinePos) {
+          lastPosIdx = i;
+          break;
+        }
+      }
+      insertAt = lastPosIdx >= 0 ? lastPosIdx + 1 : 0;
+    }
+
+    // Priority 2: Server-authoritative `baselineEventId` fence.
+    if (insertAt === null && send.baselineEventId) {
+      const baseEventIdx = findEventIdRowIndex(interleaved, send.baselineEventId);
+      if (baseEventIdx >= 0) {
+        insertAt = baseEventIdx + 1;
+      }
+    }
+
+    // Priority 3: Client `baselineIds` positional fence.
+    if (insertAt === null && Array.isArray(send.baselineIds)) {
       if (send.baselineIds.length === 0) {
         insertAt = 0;
       } else {
@@ -861,8 +1028,11 @@ export function interleaveMobilePendingSends<R extends InterleaveRowLike>(args: 
     }
 
     if (insertAt === null) {
-      // Fallback without baseline anchor: use skew-adjusted timestamp + anchor search.
-      const effectiveSendTs = send.ts - inferredSkewMs;
+      // Priority 4: Host-clock (`hostTs`) or skew-adjusted timestamp + anchor search.
+      const effectiveSendTs =
+        typeof send.hostTs === "number" && Number.isFinite(send.hostTs) && send.hostTs > 0
+          ? send.hostTs
+          : send.ts - inferredSkewMs;
       let anchorIdx = -1;
       for (let i = interleaved.length - 1; i >= 0; i -= 1) {
         const r = interleaved[i]!;

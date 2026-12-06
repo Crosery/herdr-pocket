@@ -2218,6 +2218,7 @@ export class Host {
     this.sessionClearedByAgent.set(a.key, { at: boundaryTs, prevSessionKey: a.sessionKey, command });
     this.sessionHints.markSessionReset(a.key, pid, argv);
     if (pid) this.sessionHints.invalidatePid(pid);
+    this.uniflo.clearSessionWatermark(a.sessionKey);
     this.uniflo.clearNamedNegativeCache();
     this.uniflo.triggerRefreshSoon(true);
     this.falseWorkingByAgent.delete(a.key);
@@ -2985,11 +2986,25 @@ export class Host {
       const lines = Math.min(Math.max(Number(p.lines ?? 200) || 200, 0), 2000);
       return a.source === "hc" ? this.hc.read(a.localId, lines) : this.herdr.read(a.localId, lines);
     },
-    "terminal.send": async (p) => {
+    "terminal.send": async (p, from) => {
       this.writable();
       const a = this.resolve(p.agent);
       if (typeof p.text !== "string" || p.text.length > 20_000) throw new RpcFailure("bad_request", "text is required");
-      this.lastSendAtByAgent.set(a.key, Date.now());
+      // Capture host-authoritative causal watermark strictly BEFORE injecting text into PTY (<0.1ms in-memory).
+      // Included for all viewer clients (`from !== "relay"`) and any agent bound to a Uniflo session.
+      const hostTs = Date.now();
+      const sessionKey = a.sessionKey;
+      const watermark = sessionKey ? this.uniflo.getSessionCausalWatermark(sessionKey) : null;
+      const includeCausalWatermark = Boolean(sessionKey) || from !== "relay";
+      const causalWatermark = includeCausalWatermark
+        ? {
+            hostTs,
+            ...(sessionKey ? { sessionKey } : {}),
+            ...(watermark?.baselineEventId ? { baselineEventId: watermark.baselineEventId } : {}),
+            ...(typeof watermark?.baselinePos === "number" ? { baselinePos: watermark.baselinePos } : {}),
+          }
+        : {};
+      this.lastSendAtByAgent.set(a.key, hostTs);
       const status = a.status;
       const parsedSlash =
         p.enter !== false && !a.isShell && p.text.trim().startsWith("/")
@@ -3039,6 +3054,7 @@ export class Host {
             position: 0,
             agentStatus: status,
             waiting: false,
+            ...causalWatermark,
             ...(commandCapture ? { commandCapture } : {}),
             ...(commandEffect ? { commandEffect } : {}),
           };
@@ -3053,7 +3069,7 @@ export class Host {
       const waiting = p.enter !== false && status === "working";
       const clearedFalseWorking = p.enter !== false && this.falseWorkingByAgent.delete(a.key);
       if (waiting) {
-        this.waits.add(a.key, queued.id, p.text, Date.now());
+        this.waits.add(a.key, queued.id, p.text, hostTs);
         this.watchWaits();
         this.publish();
       } else if (clearedFalseWorking) {
@@ -3062,7 +3078,7 @@ export class Host {
       if (p.enter !== false && (this.activeInteractionByAgent.has(a.key) || this.liveQuestionToolByAgent.has(a.key))) {
         this.scheduleInteractionRescan();
       }
-      return { ok: true as const, queueId: queued.id, position: queued.position, agentStatus: status, waiting };
+      return { ok: true as const, queueId: queued.id, position: queued.position, agentStatus: status, waiting, ...causalWatermark };
     },
     "terminal.keys": async (p) => {
       this.writable();

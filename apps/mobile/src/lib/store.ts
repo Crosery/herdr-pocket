@@ -264,6 +264,14 @@ export interface PendingSend {
   echo?: string;
   /** Snapshot of pre-existing conversation event IDs at send time (prevents false-matching earlier turns, CLI-P1-02). */
   baselineIds?: string[];
+  /** Host's exact wall clock (`Date.now()`) returned by `terminal.send` immediately before PTY injection. */
+  hostTs?: number;
+  /** Latest known Uniflo event ID on the host immediately before PTY injection. */
+  baselineEventId?: string;
+  /** Latest known monotonic numeric Uniflo `pos` on the host immediately before PTY injection. */
+  baselinePos?: number;
+  /** Uniflo session key bound on the host immediately before PTY injection. */
+  sessionKey?: string;
 }
 
 interface PendingState {
@@ -351,6 +359,10 @@ export function rehydratePendingByAgent(byAgent: unknown): Record<string, Pendin
         ts: validTs,
         ...(Array.isArray(item.pictures) ? { pictures: item.pictures.filter((u): u is string => typeof u === "string") } : { pictures: undefined }),
         ...(Array.isArray(item.baselineIds) ? { baselineIds: item.baselineIds.filter((b): b is string => typeof b === "string") } : { baselineIds: undefined }),
+        ...(typeof item.hostTs === "number" && Number.isFinite(item.hostTs) ? { hostTs: item.hostTs } : { hostTs: undefined }),
+        ...(typeof item.baselineEventId === "string" && item.baselineEventId ? { baselineEventId: item.baselineEventId } : { baselineEventId: undefined }),
+        ...(typeof item.baselinePos === "number" && Number.isFinite(item.baselinePos) ? { baselinePos: item.baselinePos } : { baselinePos: undefined }),
+        ...(typeof item.sessionKey === "string" && item.sessionKey ? { sessionKey: item.sessionKey } : { sessionKey: undefined }),
       };
       restored.push(
         base.state === "sending"

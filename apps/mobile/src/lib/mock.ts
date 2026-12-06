@@ -7,6 +7,7 @@ import {
   agentKey,
   getRewindCapabilityInfo,
   pairLink,
+  parseConvPos,
   rowsChange,
   type Agent,
   type AssistantConfirm,
@@ -530,6 +531,16 @@ function demoSend(key: string, text: string) {
   if (modelMatch) {
     setAgent(key, { model: modelMatch[1] });
   }
+  const hostTs = now();
+  const existingEvents = a.sessionKey ? [...baseConversation(a.sessionKey), ...(sent[a.sessionKey] ?? [])] : [];
+  const tailEvent = existingEvents[existingEvents.length - 1];
+  const tailPos = tailEvent ? parseConvPos(tailEvent.pos) : null;
+  const watermark = {
+    hostTs,
+    ...(a.sessionKey ? { sessionKey: a.sessionKey } : {}),
+    ...(tailEvent?.id ? { baselineEventId: tailEvent.id } : {}),
+    ...(tailPos !== null ? { baselinePos: tailPos } : {}),
+  };
   const queueId = `mq${++queueSeq}`;
   later(120, () => queueSinks.get(key)?.forEach((sink) => sink({ kind: "queue", queueId, status: "sending", position: 0, at: now() })));
   later(450, () => queueSinks.get(key)?.forEach((sink) => sink({ kind: "queue", queueId, status: "sent", position: 0, at: now() })));
@@ -542,10 +553,10 @@ function demoSend(key: string, text: string) {
       inTurn.add(key);
       later(8000, () => endTurn(key));
     }
-    return { ok: true, queueId, position: 0, agentStatus: a.status, waiting: true };
+    return { ok: true, queueId, position: 0, agentStatus: a.status, waiting: true, ...watermark };
   }
   demoTurn(key, text);
-  return { ok: true, queueId, position: 0, agentStatus: a.status, waiting: false };
+  return { ok: true, queueId, position: 0, agentStatus: a.status, waiting: false, ...watermark };
 }
 
 /** The demo screen, with the typed line under it like a program's input box. */

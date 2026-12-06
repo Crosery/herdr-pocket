@@ -85,6 +85,7 @@ export type ChatRow =
       ts: number;
       endTs: number;
       pos?: string;
+      endPos?: string;
       tools: ToolStep[];
       thoughts: string[];
       notes: Array<{ summary: string; text: string }>;
@@ -1530,6 +1531,7 @@ function foldConvEventsInternal(
         ts: first.ts,
         endTs: Math.max(first.ts, last.ts),
         pos: first.pos,
+        ...(last.pos ?? first.pos ? { endPos: last.pos ?? first.pos } : {}),
         tools,
         thoughts,
         notes,
@@ -1660,16 +1662,26 @@ function foldConvEventsInternal(
         const unwrapped = unwrapPastedContent(e.text);
         const split = splitFiles(unwrapped.text);
         const nextText = split.text || (split.count ? "" : unwrapped.text.trim());
-        const prevRow = rows[rows.length - 1];
+        let prevRow: Extract<ChatRow, { kind: "user" }> | undefined;
+        for (let j = rows.length - 1; j >= 0; j -= 1) {
+          const cand = rows[j]!;
+          if (cand.kind === "user") {
+            prevRow = cand;
+            break;
+          }
+          if (cand.kind !== "system" && cand.kind !== "model_switch" && cand.kind !== "compact_notice") {
+            break;
+          }
+        }
         const sameAttachments =
-          prevRow?.kind === "user" &&
+          prevRow !== undefined &&
           (prevRow.attachedLines.length === 0 ||
             split.lines.length === 0 ||
             (prevRow.attachedLines.length === split.lines.length &&
               prevRow.attachedLines.every((line, idx) => line === split.lines[idx])));
         if (
-          prevRow?.kind === "user" &&
-          Math.abs((e.ts || 0) - (prevRow.ts || 0)) <= 15_000 &&
+          prevRow !== undefined &&
+          (Math.abs((e.ts || 0) - (prevRow.ts || 0)) <= 15_000 || (Boolean(e.pos) && prevRow.pos === e.pos)) &&
           prevRow.text.replace(/[\s\u200B-\u200D\uFEFF]+/g, "") === nextText.replace(/[\s\u200B-\u200D\uFEFF]+/g, "") &&
           prevRow.attachedCount === split.count &&
           sameAttachments
@@ -1678,6 +1690,7 @@ function foldConvEventsInternal(
           if (split.lines.length > prevRow.attachedLines.length) {
             prevRow.attachedLines = split.lines;
           }
+          if (e.pos && !prevRow.pos) prevRow.pos = e.pos;
           break;
         }
         rows.push({

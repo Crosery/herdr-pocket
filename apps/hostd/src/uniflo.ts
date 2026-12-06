@@ -8,6 +8,7 @@ import {
   formatModelSwitchSummary,
   isCommandErrorOutput,
   isDismissedCommandOutput,
+  parseConvPos,
   parseLocalCommandOutputTag,
   parseModelSwitchText,
   parseSlashCommandTag,
@@ -1545,6 +1546,8 @@ export class UnifloAdapter {
   private eventsInflight = new Map<string, Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }>>();
   private eventsEpoch = new Map<string, number>();
   private sourcePathCache = new Map<string, string>();
+  /** O(1) in-memory causal watermark per session (`id` + monotonic numeric `pos`) for zero-I/O `terminal.send` anchoring. */
+  private latestWatermarkBySession = new Map<string, { eventId?: string; pos?: number; ts?: number }>();
 
   constructor(base = process.env.UNIFLO_URL ?? "http://127.0.0.1:7311", token = process.env.UNIFLO_TOKEN) {
     this.base = base.replace(/\/+$/, "");
@@ -1641,6 +1644,92 @@ export class UnifloAdapter {
     this.eventsInflight.clear();
     this.eventsEpoch.clear();
     this.sourcePathCache.clear();
+    this.latestWatermarkBySession.clear();
+  }
+
+  /** Updates the in-memory O(1) causal watermark (`eventId` + numeric `pos`) for `sessionKey`. */
+  recordSessionWatermark(
+    sessionKey: string,
+    ev: { id?: unknown; pos?: unknown; ts?: unknown },
+    opts?: { allowRegression?: boolean },
+  ): void {
+    if (!sessionKey) return;
+    const id = typeof ev.id === "string" && ev.id.trim() ? ev.id.trim() : undefined;
+    const pos = parseConvPos(ev.pos);
+    const ts = typeof ev.ts === "number" && Number.isFinite(ev.ts) && ev.ts > 0 ? ev.ts : undefined;
+    if (!id && pos === null) return;
+    const prev = this.latestWatermarkBySession.get(sessionKey);
+    if (prev && !opts?.allowRegression) {
+      if (pos !== null && prev.pos !== undefined && pos < prev.pos) return;
+      if (pos === null && prev.pos !== undefined && id && prev.eventId && ts !== undefined && prev.ts !== undefined && ts < prev.ts) {
+        return;
+      }
+    }
+    const nextPos = pos !== null ? pos : opts?.allowRegression ? undefined : prev?.pos;
+    const nextEventId = id ?? (opts?.allowRegression ? undefined : prev?.eventId);
+    const nextTs = ts ?? (opts?.allowRegression ? undefined : prev?.ts);
+    this.latestWatermarkBySession.delete(sessionKey);
+    this.latestWatermarkBySession.set(sessionKey, {
+      ...(nextEventId ? { eventId: nextEventId } : {}),
+      ...(nextPos !== undefined ? { pos: nextPos } : {}),
+      ...(nextTs !== undefined ? { ts: nextTs } : {}),
+    });
+    if (this.latestWatermarkBySession.size > 512) {
+      const oldest = this.latestWatermarkBySession.keys().next().value;
+      if (oldest !== undefined) this.latestWatermarkBySession.delete(oldest);
+    }
+  }
+
+  /** Clears the cached causal watermark for `sessionKey` (e.g. after `/clear` or empty reset). */
+  clearSessionWatermark(sessionKey?: string): void {
+    if (!sessionKey) return;
+    this.latestWatermarkBySession.delete(sessionKey);
+    const resolved = this.named.get(sessionKey)?.key;
+    if (resolved && resolved !== sessionKey) {
+      this.latestWatermarkBySession.delete(resolved);
+    }
+  }
+
+  /**
+   * Synchronous O(1) in-memory lookup of the latest known Uniflo event ID & monotonic numeric `pos`
+   * for `sessionKey` (zero disk/HTTP I/O; called right before PTY injection in `terminal.send`).
+   */
+  getSessionCausalWatermark(sessionKey: string): { baselineEventId?: string; baselinePos?: number } | null {
+    if (!sessionKey) return null;
+    const resolvedKey = this.named.get(sessionKey)?.key ?? sessionKey;
+    const direct =
+      this.latestWatermarkBySession.get(resolvedKey) ??
+      (resolvedKey !== sessionKey ? this.latestWatermarkBySession.get(sessionKey) : undefined);
+    if (direct && (direct.eventId || direct.pos !== undefined)) {
+      return {
+        ...(direct.eventId ? { baselineEventId: direct.eventId } : {}),
+        ...(direct.pos !== undefined ? { baselinePos: direct.pos } : {}),
+      };
+    }
+    // Fallback to any hot cached page in `eventsCache` (still pure in-memory O(cache<=32)).
+    const prefixes = resolvedKey !== sessionKey ? [`${resolvedKey}\0`, `${sessionKey}\0`] : [`${sessionKey}\0`];
+    let bestId: string | undefined;
+    let bestPos: number | undefined;
+    for (const [k, entry] of this.eventsCache) {
+      if (!prefixes.some((p) => k.startsWith(p))) continue;
+      const evs = entry.result.events;
+      if (!evs.length) continue;
+      for (let i = evs.length - 1; i >= 0; i -= 1) {
+        const e = evs[i]!;
+        const p = parseConvPos(e.pos);
+        if (p !== null && (bestPos === undefined || p >= bestPos)) {
+          bestPos = p;
+          bestId = e.id;
+          break;
+        }
+        if (!bestId && e.id) bestId = e.id;
+      }
+    }
+    if (!bestId && bestPos === undefined) return null;
+    return {
+      ...(bestId ? { baselineEventId: bestId } : {}),
+      ...(bestPos !== undefined ? { baselinePos: bestPos } : {}),
+    };
   }
 
   /** Invalidates any cached hot pages and in-flight writes for `sessionKey` (called on live SSE events). */
@@ -1746,6 +1835,7 @@ export class UnifloAdapter {
     } else if (j.type === "event" && j.event && typeof j.event.session === "string") {
       const eventSession = j.event.session;
       this.invalidateSessionEventsCache(eventSession);
+      this.recordSessionWatermark(eventSession, j.event);
       const targets = new Set<LiveListener>();
       // EB-11: route strictly to exact key match or explicitly resolved short-ID aliases (never arbitrary prefix match!).
       const exactSet = this.liveListeners.get(eventSession);
@@ -3272,6 +3362,27 @@ export class UnifloAdapter {
         nextBefore: r.next_before === null || r.next_before === undefined ? null : String(r.next_before),
       };
       if (cacheable && (this.eventsEpoch.get(sessionKey) ?? 0) === startEpoch) {
+        if (result.events.length > 0) {
+          let tailEvent = result.events[result.events.length - 1]!;
+          let tailPos = parseConvPos(tailEvent.pos);
+          if (tailPos === null) {
+            for (let i = result.events.length - 2; i >= 0; i -= 1) {
+              const cand = result.events[i]!;
+              const p = parseConvPos(cand.pos);
+              if (p !== null) {
+                tailPos = p;
+                break;
+              }
+            }
+          }
+          this.recordSessionWatermark(
+            sessionKey,
+            { id: tailEvent.id, pos: tailPos ?? tailEvent.pos, ts: tailEvent.ts },
+            { allowRegression: true },
+          );
+        } else if (!result.more) {
+          this.clearSessionWatermark(sessionKey);
+        }
         this.eventsCache.delete(cacheKey);
         this.eventsCache.set(cacheKey, { at: Date.now(), limit: clampedLimit, result });
         while (this.eventsCache.size > 32) {
