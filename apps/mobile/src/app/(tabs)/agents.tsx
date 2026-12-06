@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Pressable, RefreshControl, ScrollView, useWindowDimensions, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { Pressable, RefreshControl, ScrollView, useWindowDimensions, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useIsFocused, useLocalSearchParams, useNavigation, router } from "expo-router";
@@ -7,7 +7,6 @@ import { FlashList, type ListRenderItem } from "@shopify/flash-list";
 import * as Clipboard from "expo-clipboard";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useQueryClient } from "@tanstack/react-query";
-import Animated, { useAnimatedStyle, useSharedValue, withTiming } from "react-native-reanimated";
 import type { Agent, AgentStatus, Device } from "@herdr-pocket/protocol";
 import { AgentRow, ConnectionBanner, SpaceBadge } from "../../components/agents";
 import { EmptyState, HarnessAvatar, IconTile, PageBackground, PocketToast } from "../../components/ui";
@@ -23,9 +22,6 @@ import { horizontalPad } from "../../lib/layoutMetrics";
 import { call, pingNow } from "../../lib/relay";
 import { usePalette } from "../../theme/theme";
 import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, statusColors } from "../../theme/tokens";
-
-/** "新建" button height; the list leaves this much room (plus margins) at its end. */
-const FAB = 56;
 
 /** Every agent is in exactly one group; all are listed, and a group folds when its header is tapped. */
 type GroupKey = "blocked" | "working" | "done" | "idle" | "offline";
@@ -220,12 +216,6 @@ function ClassicAgentsHub() {
   const [deletingSpace, setDeletingSpace] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const qc = useQueryClient();
-  // The "新建" button slides away while the list scrolls down (it would cover rows and the spaces' own "+"),
-  // and comes back as soon as the list moves up again.
-  const fabAway = useSharedValue(0);
-  const fabStyle = useAnimatedStyle(() => ({ opacity: 1 - fabAway.value, transform: [{ translateY: fabAway.value * (FAB + space.xl) }] }));
-  const [fabHidden, setFabHidden] = useState(false);
-  const lastY = useRef(0);
 
   // "Show this computer" from the devices tab arrives as ?host=; store it as the remembered choice.
   useEffect(() => {
@@ -429,16 +419,6 @@ function ClassicAgentsHub() {
     setTimeout(() => setRefreshing(false), 700);
   }, []);
 
-  const onScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
-    const y = e.nativeEvent.contentOffset.y;
-    const dy = y - lastY.current;
-    if (Math.abs(dy) < 6) return;
-    lastY.current = y;
-    const hide = y > 80 && dy > 0;
-    fabAway.set(withTiming(hide ? 1 : 0, { duration: 180 }));
-    setFabHidden(hide);
-  }, [fabAway]);
-
   const openMenu = useCallback((a: Agent) => setMenu(a), []);
   const minute = useMinute(focused);
   const renderRow = useCallback<ListRenderItem<AgentListRow>>(
@@ -493,18 +473,20 @@ function ClassicAgentsHub() {
               opacity: h.online ? 1 : 0.78,
             })}
           >
-            <CuteIcon name="laptop" size={18} color={p.ink} fill={p.accentContainer} />
-            <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontFamily: fonts.cute, fontSize: 16.5, lineHeight: 22, color: p.ink }}>
-              {h.name}
-            </Text>
-            <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: h.online ? p.mint : p.faint }} />
-            <Text numberOfLines={1} style={{ color: p.faint, fontFamily: fonts.bodyBold, fontSize: 12 }}>
-              {h.online ? `${item.spaceCount} 空间 · ${item.count}` : `离线 · ${item.count}`}
-            </Text>
-            <View style={{ flex: 1, minWidth: 0, alignItems: "flex-end" }}>
-              <StatusDots counts={item.counts} />
+            <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: space.sm, overflow: "hidden" }}>
+              <CuteIcon name="laptop" size={18} color={p.ink} fill={p.accentContainer} />
+              <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontFamily: fonts.cute, fontSize: 16.5, lineHeight: 22, color: p.ink }}>
+                {h.name}
+              </Text>
+              <View style={{ width: 8, height: 8, borderRadius: 4, flexShrink: 0, backgroundColor: h.online ? p.mint : p.faint }} />
+              <Text numberOfLines={1} style={{ flexShrink: 0, color: p.faint, fontFamily: fonts.bodyBold, fontSize: 12 }}>
+                {h.online ? `${item.spaceCount} 空间 · ${item.count}` : `离线 · ${item.count}`}
+              </Text>
             </View>
-            {canFold ? <CuteIcon name={item.folded ? "chevronRight" : "chevronDown"} size={18} color={p.faint} /> : null}
+            <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: space.xs }}>
+              <StatusDots counts={item.counts} />
+              {canFold ? <CuteIcon name={item.folded ? "chevronRight" : "chevronDown"} size={18} color={p.faint} /> : null}
+            </View>
           </Pressable>
         );
       }
@@ -522,15 +504,17 @@ function ClassicAgentsHub() {
               onPress={() => toggleFold(g.fold)}
               style={({ pressed }) => ({ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: space.sm, minHeight: 44, paddingHorizontal: space.xs, borderRadius: radius.card, backgroundColor: pressed ? p.surface3 : "transparent", opacity: g.offline ? 0.7 : 1 })}
             >
-              {g.space ? <SpaceBadge name={g.space} size={24} /> : <CuteIcon name="terminal" size={20} color={p.muted} />}
-              <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontFamily: fonts.bodyBold, color: p.ink, fontSize: 15 }}>
-                {name}
-              </Text>
-              <Text style={{ color: p.faint, fontFamily: fonts.bodyBold, fontSize: 13 }}>{g.total}</Text>
-              <View style={{ flex: 1, minWidth: 0 }}>
-                <StatusDots counts={g.counts} />
+              <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: space.sm, overflow: "hidden" }}>
+                {g.space ? <SpaceBadge name={g.space} size={24} /> : <CuteIcon name="terminal" size={20} color={p.muted} />}
+                <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontFamily: fonts.bodyBold, color: p.ink, fontSize: 15 }}>
+                  {name}
+                </Text>
+                <Text style={{ flexShrink: 0, color: p.faint, fontFamily: fonts.bodyBold, fontSize: 13 }}>{g.total}</Text>
               </View>
-              {canFold ? <CuteIcon name={g.folded ? "chevronRight" : "chevronDown"} size={18} color={p.faint} /> : null}
+              <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: space.xs }}>
+                <StatusDots counts={g.counts} />
+                {canFold ? <CuteIcon name={g.folded ? "chevronRight" : "chevronDown"} size={18} color={p.faint} /> : null}
+              </View>
             </Pressable>
             {g.offline ? null : (
               <View style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: space.xs }}>
@@ -578,19 +562,19 @@ function ClassicAgentsHub() {
   const allDone = counts.blocked === 0 && counts.working === 0 && counts.done > 0;
   const headline = counts.blocked ? `有 ${counts.blocked} 个 agent 在等你` : counts.working ? `${counts.working} 个 agent 正在忙` : allDone ? "大家都忙完啦" : "大家都歇着呢";
 
+  const scopeTitle = activeSpace || (hostFilter ? devices[hostFilter]?.name ?? hostFilter : "Agents");
+
   const header = (
     <View style={{ gap: space.md, paddingBottom: space.xs }}>
       {/* Raised so the mascot's speech bubble draws over the stat cards below. */}
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, zIndex: 5, elevation: 5 }}>
-        <IconTile icon="menu" tone="plain" size={44} onPress={sidebar.show} a11y="打开侧栏：电脑和空间" />
         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
           <Text numberOfLines={1} style={{ fontFamily: fonts.cute, fontSize: 24, lineHeight: 32, color: p.ink }}>{greeting()}</Text>
           <Text numberOfLines={1} style={{ color: p.muted, fontSize: 13.5 }}>
             {headline}
           </Text>
         </View>
-        <IconTile icon="search" tone="plain" size={44} active={searching} onPress={() => setSearching((v) => !v)} a11y={searching ? "收起搜索" : "搜索"} />
-        <LiveMascot counts={counts} mood={allDone ? "yay" : counts.blocked ? "waiting" : "hello"} size={60} onLongPress={() => router.navigate("/")} />
+        <LiveMascot counts={counts} mood={allDone ? "yay" : counts.blocked ? "waiting" : "hello"} size={56} onLongPress={() => router.navigate("/")} />
       </View>
 
       <StatRow counts={counts} active={filter} onPick={setFilter} />
@@ -636,7 +620,7 @@ function ClassicAgentsHub() {
       </View>
 
       {hosts.length > 1 ? (
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingVertical: 2 }}>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingVertical: 2, paddingRight: space.md }}>
           <Pressable
             accessibilityRole="button"
             accessibilityState={{ selected: !hostFilter }}
@@ -719,7 +703,7 @@ function ClassicAgentsHub() {
     ) : hosts.length === 0 ? (
       <EmptyState mood="sleepy" title="还没有电脑加入" body="在电脑上运行 hrp up，再到“设备”页点“扫一扫”扫它显示的二维码。" />
     ) : (
-      <EmptyState mood="sleepy" title={filter || q ? "这里空空的" : "还没有 agent"} body={filter || q ? "换个筛选条件试试。" : "点右下角的“新建”开一个。"} />
+      <EmptyState mood="sleepy" title={filter || q ? "这里空空的" : "还没有 agent"} body={filter || q ? "换个筛选条件试试。" : "点右上角的“新建”开一个。"} />
     );
 
   const menuSpace = menu ? agentSpace(menu) : null;
@@ -754,8 +738,46 @@ function ClassicAgentsHub() {
 
   return (
     <PageBackground>
-      <View style={{ paddingTop: insets.top + space.sm }}>
+      <View style={{ paddingTop: insets.top + space.xs }}>
         <ConnectionBanner />
+      </View>
+      {/* Non-overlapping pinned top bar: sidebar, scope title, search, and "+ 新建" (never floats over cards). */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: space.sm,
+          paddingLeft: padLeft,
+          paddingRight: padRight,
+          paddingTop: space.xs,
+          paddingBottom: space.xs,
+        }}
+      >
+        <IconTile icon="menu" tone="plain" size={40} onPress={sidebar.show} a11y="打开侧栏：电脑和空间" />
+        <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 16, color: p.ink }}>
+          {scopeTitle}
+        </Text>
+        <IconTile icon="search" tone="plain" size={40} active={searching} onPress={() => setSearching((v) => !v)} a11y={searching ? "收起搜索" : "搜索"} />
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={activeSpace ? `在空间 ${activeSpace} 新建 agent` : "新建 agent 或空间"}
+          onPress={() => setCreate({ host: hostFilter, spaceName: activeSpace })}
+          style={({ pressed }) => ({
+            flexShrink: 0,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 4,
+            height: 38,
+            paddingHorizontal: 13,
+            borderRadius: radius.pill,
+            backgroundColor: pressed ? p.primaryPressed : p.primary,
+            transform: [{ scale: pressed ? 0.96 : 1 }],
+          })}
+        >
+          <CuteIcon name="plus" size={16} color={p.onPrimary} strokeWidth={2.8} />
+          <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 13.5 }}>新建</Text>
+        </Pressable>
       </View>
       <FlashList
         data={rows}
@@ -766,43 +788,10 @@ function ClassicAgentsHub() {
         ListEmptyComponent={empty}
         removeClippedSubviews={false}
         drawDistance={500}
-        onScroll={onScroll}
-        scrollEventThrottle={64}
-        contentContainerStyle={{ paddingLeft: padLeft, paddingRight: padRight, paddingBottom: FAB + space.lg * 2, paddingTop: space.sm }}
+        contentContainerStyle={{ paddingLeft: padLeft, paddingRight: padRight, paddingBottom: space.xxl, paddingTop: space.xs }}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
         keyboardShouldPersistTaps="handled"
       />
-
-      {/* One "新建" in the thumb zone, bottom right; it opens on the computer and space being viewed. */}
-      <Animated.View pointerEvents={fabHidden ? "none" : "auto"} style={[{ position: "absolute", right: padRight, bottom: space.lg }, fabStyle]}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityElementsHidden={fabHidden}
-          importantForAccessibility={fabHidden ? "no-hide-descendants" : "auto"}
-          accessibilityLabel={activeSpace ? `在空间 ${activeSpace} 新建 agent` : "新建 agent 或空间"}
-          onPress={() => setCreate({ host: hostFilter, spaceName: activeSpace })}
-          style={({ pressed }) => ({
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: 6,
-            height: FAB,
-            minWidth: FAB,
-            paddingHorizontal: 20,
-            borderRadius: FAB / 2,
-            backgroundColor: pressed ? p.primaryPressed : p.primary,
-            transform: [{ scale: pressed ? 0.95 : 1 }],
-            shadowColor: p.shadow,
-            shadowOpacity: p.dark ? 0 : 0.35,
-            shadowRadius: 12,
-            shadowOffset: { width: 0, height: 5 },
-            elevation: 5,
-          })}
-        >
-          <CuteIcon name="plus" size={26} color={p.onPrimary} strokeWidth={2.8} />
-          <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 16 }}>新建</Text>
-        </Pressable>
-      </Animated.View>
 
       <Sidebar
         s={sidebar}
@@ -879,7 +868,7 @@ function ClassicAgentsHub() {
         actions={menuActions}
       />
       <CreateAgentSheet visible={!!create} onDismiss={() => setCreate(null)} target={create ?? {}} hosts={hosts} />
-      <PocketToast visible={!!toast} message={toast} onDismiss={() => setToast(null)} bottom={FAB + space.lg * 2} />
+      <PocketToast visible={!!toast} message={toast} onDismiss={() => setToast(null)} bottom={space.lg} />
     </PageBackground>
   );
 }

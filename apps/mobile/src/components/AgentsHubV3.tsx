@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { FlatList, Modal, Pressable, RefreshControl, View } from "react-native";
+import { FlatList, Modal, Pressable, RefreshControl, ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { router, useLocalSearchParams } from "expo-router";
@@ -12,7 +12,7 @@ import { PocketActionSheet, PocketButton, PocketSearch, type SheetAction } from 
 import { CreateAgentSheet, type CreateTarget } from "./CreateAgentSheet";
 import { allAgents, useLive, useSettings } from "../lib/store";
 import { agentSpace, agentTitle, relTime } from "../lib/format";
-import { horizontalPad } from "../lib/layoutMetrics";
+import { computeV3TabBarMetrics, horizontalPad } from "../lib/layoutMetrics";
 import { pingNow } from "../lib/relay";
 import { usePalette } from "../theme/theme";
 import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space } from "../theme/tokens";
@@ -155,6 +155,7 @@ export function AgentsHubV3() {
   const scopeOnline = hostFilter ? Boolean(devices[hostFilter]?.online) : onlineHostCount > 0;
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
+  const v3TabBar = computeV3TabBarMetrics(insets.bottom);
 
   const renderTaskRow = (agent: Agent, idx: number, showSpaceName: boolean) => {
     const online = isOnline(agent);
@@ -165,6 +166,11 @@ export function AgentsHubV3() {
       showSpaceName ? agentSpace(agent) : null,
       online ? agentStatusLabel(agent) : "离线",
       agent.listeningPorts?.length ? `:${agent.listeningPorts[0]!.port}` : null,
+      agent.subagents
+        ? agent.subagentsWorking
+          ? `子任务 ${agent.subagentsWorking}/${agent.subagents}`
+          : `${agent.subagents} 子任务`
+        : null,
     ].filter(Boolean);
 
     return (
@@ -183,7 +189,7 @@ export function AgentsHubV3() {
           backgroundColor: pressed ? p.surface3 : "transparent",
         })}
       >
-        <View style={{ position: "relative" }}>
+        <View style={{ position: "relative", flexShrink: 0 }}>
           <HarnessAvatar harness={agent.harness} isShell={agent.isShell} size={34} />
           <View
             style={{
@@ -199,10 +205,15 @@ export function AgentsHubV3() {
             }}
           />
         </View>
-        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: online ? p.ink : p.muted }}>
-            {agentTitle(agent)}
-          </Text>
+        <View style={{ flex: 1, minWidth: 0, gap: 2, overflow: "hidden" }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
+            <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 14.5, color: online ? p.ink : p.muted }}>
+              {agentTitle(agent)}
+            </Text>
+            <Text numberOfLines={1} style={{ flexShrink: 0, fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>
+              {relTime(agent.statusSince ?? agent.updatedAt)}
+            </Text>
+          </View>
           <Text
             numberOfLines={1}
             style={{
@@ -214,9 +225,6 @@ export function AgentsHubV3() {
             {subParts.join(" · ")}
           </Text>
         </View>
-        <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>
-          {relTime(agent.statusSince ?? agent.updatedAt)}
-        </Text>
       </Pressable>
     );
   };
@@ -308,7 +316,7 @@ export function AgentsHubV3() {
           paddingLeft: padLeft,
           paddingRight: padRight,
           paddingTop: space.xs,
-          paddingBottom: 116,
+          paddingBottom: v3TabBar.scrollBottomPadding,
           gap: space.md,
         }}
         renderItem={() => (
@@ -340,8 +348,13 @@ export function AgentsHubV3() {
             ) : null}
 
             {/* Light inline status filter + active/space view toggle (ZERO KPI boxes, ZERO host pills) */}
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 1 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6, minWidth: 0 }}>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                style={{ flex: 1, minWidth: 0 }}
+                contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 4, paddingRight: 4 }}
+              >
                 {(
                   [
                     { key: null, label: "全部", count: 0, tone: p.ink },
@@ -356,6 +369,7 @@ export function AgentsHubV3() {
                       key={item.label}
                       onPress={() => setStatusFilter(item.key === null ? null : on ? null : item.key)}
                       style={{
+                        flexShrink: 0,
                         flexDirection: "row",
                         alignItems: "center",
                         gap: 4,
@@ -376,11 +390,12 @@ export function AgentsHubV3() {
                     </Pressable>
                   );
                 })}
-              </View>
+              </ScrollView>
 
               <Pressable
                 onPress={() => setViewMode((m) => (m === "active" ? "space" : "active"))}
                 style={{
+                  flexShrink: 0,
                   flexDirection: "row",
                   alignItems: "center",
                   gap: 4,
@@ -476,20 +491,22 @@ export function AgentsHubV3() {
               <View style={{ gap: space.md }}>
                 {spaceGroups.map((g) => (
                   <View key={g.key} style={{ gap: 6 }}>
-                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 2 }}>
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingHorizontal: 2 }}>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0, overflow: "hidden" }}>
                         {g.label !== "未分空间" ? <SpaceBadge name={g.label} size={22} /> : <MaterialCommunityIcons name="console" size={18} color={p.muted} />}
-                        <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>
+                        <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>
                           {g.label}
                         </Text>
                         {!hostFilter && hosts.length > 1 ? (
-                          <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.faint }}>
+                          <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontSize: 11.5, color: p.faint }}>
                             {devices[g.deviceId]?.name}
                           </Text>
                         ) : null}
                       </View>
                       {g.label !== "未分空间" && devices[g.deviceId]?.online ? (
-                        <IconTile icon="plus" tone="soft" size={30} iconSize={15} onPress={() => setCreate({ host: g.deviceId, spaceName: g.label })} a11y={`在 ${g.label} 新建`} />
+                        <View style={{ flexShrink: 0 }}>
+                          <IconTile icon="plus" tone="soft" size={30} iconSize={15} onPress={() => setCreate({ host: g.deviceId, spaceName: g.label })} a11y={`在 ${g.label} 新建`} />
+                        </View>
                       ) : null}
                     </View>
                     <View style={{ backgroundColor: p.surface, borderRadius: 18, borderWidth: 1, borderColor: p.divider, overflow: "hidden" }}>
@@ -617,7 +634,7 @@ export function AgentsHubV3() {
         actions={menuActions}
       />
       <CreateAgentSheet visible={!!create} onDismiss={() => setCreate(null)} target={create ?? {}} hosts={hosts} />
-      <PocketToast visible={!!toast} message={toast} onDismiss={() => setToast(null)} bottom={100} />
+      <PocketToast visible={!!toast} message={toast} onDismiss={() => setToast(null)} bottom={v3TabBar.composerBottomMargin} />
     </PageBackground>
   );
 }

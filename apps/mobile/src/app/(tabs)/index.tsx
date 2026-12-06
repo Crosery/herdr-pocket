@@ -19,7 +19,7 @@ import { clearAssistant, decideAction, loadAssistant, sendToAssistant, setAssist
 import { dismissCallMessage, startCall, useVoice } from "../../lib/voice";
 import { allAgents, findAgent, useLive, useSettings } from "../../lib/store";
 import { fixCjkEmphasis, hasList } from "../../lib/markdown";
-import { computeComposerBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
+import { computeComposerBarMetrics, computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
 import { isMockServer } from "../../lib/mock";
 import { useKeyboardState } from "../../lib/useKeyboardState";
 import { usePalette } from "../../theme/theme";
@@ -518,6 +518,7 @@ function Composer({
   const [text, setText] = useState("");
   const empty = !text.trim();
   const metrics = computeComposerBarMetrics(width, textScale);
+  const v3Bar = computeV3TabBarMetrics(insets.bottom);
   const padLeft = horizontalPad(metrics.outerMargin, insets.left);
   const padRight = horizontalPad(metrics.outerMargin, insets.right);
   return (
@@ -529,7 +530,7 @@ function Composer({
         gap: space.sm,
         marginLeft: padLeft,
         marginRight: padRight,
-        marginBottom: focused && keyboardOpen ? space.xs : mobileUiV3 ? 80 : space.sm,
+        marginBottom: focused && keyboardOpen ? space.xs : mobileUiV3 ? v3Bar.composerBottomMargin : space.sm,
         backgroundColor: p.surface,
         borderWidth: 1,
         borderColor: p.divider,

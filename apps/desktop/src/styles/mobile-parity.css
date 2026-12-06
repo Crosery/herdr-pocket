@@ -768,6 +768,44 @@ html[data-kb-open="true"] .mp-shell.no-tabs .composer-card {
   transform: none;
 }
 
+.mp-agents-topbar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: calc(var(--safe-top, env(safe-area-inset-top, 0px)) + 8px) 16px 6px;
+}
+
+.mp-shell.has-top-banner .mp-agents-topbar {
+  padding-top: 8px;
+}
+
+.mp-topbar-new-btn {
+  appearance: none;
+  border: 0;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 36px;
+  padding: 0 13px;
+  border-radius: 999px;
+  background: var(--mp-primary);
+  color: var(--mp-on-primary);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: transform 90ms ease, background-color 140ms ease;
+}
+
+.mp-topbar-new-btn:active {
+  transform: scale(0.96);
+  background: var(--mp-primary-pressed);
+}
+
 .mp-shell .fab-new {
   position: absolute;
   bottom: 16px;

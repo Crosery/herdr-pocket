@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Menu, Plus, Search, Terminal, X } from "lucide-react";
 import type { Agent, AgentStatus, Device } from "@herdr-pocket/protocol";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
@@ -90,8 +90,6 @@ export function MobileAgentsTab({
       return next;
     });
   }, []);
-  const [fabCompact, setFabCompact] = useState(false);
-  const lastScrollRef = useRef(0);
 
   useEffect(() => {
     const onTourCommand = (ev: Event) => {
@@ -259,41 +257,49 @@ export function MobileAgentsTab({
 
   return (
     <>
-      <div
-        className="mp-scroll has-fab"
-        onScroll={(e) => {
-          const top = e.currentTarget.scrollTop;
-          const delta = top - lastScrollRef.current;
-          if (Math.abs(delta) > 6) {
-            setFabCompact(delta > 0 && top > 24);
-            lastScrollRef.current = top;
-          }
-        }}
-      >
+      <div className="mp-agents-topbar">
+        <div className="row" style={{ gap: 8, minWidth: 0, flex: 1 }}>
+          <span data-tour="mp-agents-drawer-btn" style={{ display: "inline-flex", flexShrink: 0 }}>
+            <PocketIconButton tooltip="筛选电脑与空间" onClick={() => setDrawerOpen(true)}>
+              <Menu size={18} />
+            </PocketIconButton>
+          </span>
+          <span className="truncate" style={{ fontWeight: 800, fontSize: 15.5, color: "var(--mp-ink)" }}>
+            {scopeLabel}
+          </span>
+        </div>
+        <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+          <PocketIconButton tooltip="搜索" active={searching} onClick={() => setSearching((v) => !v)}>
+            <Search size={16} />
+          </PocketIconButton>
+          <PocketIconButton
+            tooltip={showShells ? "隐藏普通终端" : "显示普通终端"}
+            active={showShells}
+            onClick={() => updateSettings({ showShells: !showShells })}
+          >
+            <Terminal size={16} />
+          </PocketIconButton>
+          <button
+            type="button"
+            data-tour="mp-agents-fab"
+            className="mp-topbar-new-btn"
+            aria-label="新建 Agent"
+            onClick={() => openCreate(hostFilter, activeSpace)}
+          >
+            <Plus size={16} />
+            <span>新建</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="mp-scroll" style={{ paddingTop: 8 }}>
         <div className="stack" style={{ gap: 12 }}>
           <div className="between" style={{ gap: 8 }}>
-            <div className="row" style={{ gap: 8, minWidth: 0 }}>
-              <span data-tour="mp-agents-drawer-btn" style={{ display: "inline-flex" }}>
-                <PocketIconButton tooltip="筛选电脑与空间" onClick={() => setDrawerOpen(true)}>
-                  <Menu size={18} />
-                </PocketIconButton>
-              </span>
-              <div style={{ minWidth: 0 }}>
-                <h1 className="cute-font mp-page-title" style={{ fontSize: 22 }}>{greeting()}</h1>
-                <div className="mp-page-sub truncate">{headline}</div>
-              </div>
+            <div style={{ minWidth: 0 }}>
+              <h1 className="cute-font mp-page-title" style={{ fontSize: 22 }}>{greeting()}</h1>
+              <div className="mp-page-sub truncate">{headline}</div>
             </div>
-            <div className="row" style={{ gap: 6, flexShrink: 0 }}>
-              <PocketIconButton tooltip="搜索" active={searching} onClick={() => setSearching((v) => !v)}>
-                <Search size={16} />
-              </PocketIconButton>
-              <PocketIconButton
-                tooltip={showShells ? "隐藏普通终端" : "显示普通终端"}
-                active={showShells}
-                onClick={() => updateSettings({ showShells: !showShells })}
-              >
-                <Terminal size={16} />
-              </PocketIconButton>
+            <div style={{ flexShrink: 0 }}>
               <XiaoyangOrb mood={counts.blocked ? "waiting" : counts.working ? "working" : "hello"} size={40} />
             </div>
           </div>
@@ -394,7 +400,7 @@ export function MobileAgentsTab({
             <EmptyState
               mood="hello"
               title="还没有运行的 Agent"
-              body={hosts.some((h) => h.online) ? "点右下角“+ 新建”在电脑上启动一个 Agent。" : "先在电脑上运行 hrp up 并连上同一个中转服务器。"}
+              body={hosts.some((h) => h.online) ? "点右上角“+ 新建”在电脑上启动一个 Agent。" : "先在电脑上运行 hrp up 并连上同一个中转服务器。"}
               action={
                 hosts.some((h) => h.online) ? (
                   <PocketButton variant="primary" onClick={() => openCreate(hostFilter, activeSpace)}>
@@ -485,17 +491,6 @@ export function MobileAgentsTab({
           )}
         </div>
       </div>
-
-      <button
-        type="button"
-        data-tour="mp-agents-fab"
-        className={`fab-new${fabCompact ? " compact" : ""}`}
-        aria-label="新建 Agent"
-        onClick={() => openCreate(hostFilter, activeSpace)}
-      >
-        <Plus size={20} />
-        <span className="fab-new-label">新建</span>
-      </button>
 
       {menu ? (
         <div className="sheet-backdrop" onPointerDown={(e) => e.target === e.currentTarget && setMenu(null)}>

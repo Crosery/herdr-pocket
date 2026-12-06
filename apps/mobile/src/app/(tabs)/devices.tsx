@@ -14,7 +14,7 @@ import { loadToken } from "../../lib/auth";
 import { revokeDevice } from "../../lib/relay";
 import { friendlyError } from "../../lib/session";
 import { relTime } from "../../lib/format";
-import { horizontalPad } from "../../lib/layoutMetrics";
+import { computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
 import { usePalette } from "../../theme/theme";
 import { fonts, radius, space } from "../../theme/tokens";
 
@@ -152,7 +152,7 @@ export default function DevicesScreen() {
           </View>
         }
         ListEmptyComponent={<EmptyState mood="sleepy" title="还没有设备" body="用上面的“扫一扫”或“邀请设备”把电脑和手机加进来。" />}
-        contentContainerStyle={{ paddingLeft: horizontalPad(space.lg, insets.left), paddingRight: horizontalPad(space.lg, insets.right), paddingTop: space.sm, paddingBottom: mobileUiV3 ? 112 : space.xxl }}
+        contentContainerStyle={{ paddingLeft: horizontalPad(space.lg, insets.left), paddingRight: horizontalPad(space.lg, insets.right), paddingTop: space.sm, paddingBottom: mobileUiV3 ? computeV3TabBarMetrics(insets.bottom).scrollBottomPadding : space.xxl }}
       />
       <PocketActionSheet
         visible={!!more}

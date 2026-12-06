@@ -46,10 +46,21 @@ export function QueuedChip({ agent }: { agent: Agent }) {
   return (
     <View
       accessibilityLabel={`${agent.queued} 条消息排在它的输入框里，这一轮完了才会处理`}
-      style={{ flexDirection: "row", alignItems: "center", gap: 4, backgroundColor: p.accentContainer, borderRadius: radius.pill, paddingHorizontal: 7, paddingVertical: 1 }}
+      style={{
+        maxWidth: "100%",
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 4,
+        backgroundColor: p.accentContainer,
+        borderRadius: radius.pill,
+        paddingHorizontal: 7,
+        paddingVertical: 2,
+      }}
     >
-      <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: p.primary }} />
-      <Text style={{ color: p.accentText, fontFamily: fonts.bodySemi, fontSize: 11.5 }}>排队中 {agent.queued}</Text>
+      <View style={{ width: 6, height: 6, borderRadius: 3, flexShrink: 0, backgroundColor: p.primary }} />
+      <Text numberOfLines={1} style={{ flexShrink: 1, color: p.accentText, fontFamily: fonts.bodySemi, fontSize: 11.5 }}>
+        排队中 {agent.queued}
+      </Text>
     </View>
   );
 }
@@ -88,6 +99,7 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
   const needsYou = effStatus === "blocked" && !offline;
   const workingColors = statusColors("working", p);
   const title = plainTitle ? agentTitle(agent) : spacedTitle(agent);
+  const hasBadges = Boolean(agent.listeningPorts?.length || agent.subagents || (!offline && agent.queued));
   return (
     <Card
       onPress={() => openAgent(agent.key)}
@@ -105,68 +117,76 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
       }}
     >
       <HarnessAvatar harness={agent.harness} isShell={agent.isShell} dim={offline} size={48} />
-      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-        <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 16, color: offline ? p.muted : p.ink }}>
-          {title}
-        </Text>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
-          <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontSize: 13, color: offline ? p.faint : p.muted }}>
+      <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, minWidth: 0 }}>
+          <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 16, color: offline ? p.muted : p.ink }}>
+            {title}
+          </Text>
+          <View style={{ flexShrink: 0 }}>
+            {offline ? (
+              <View style={{ backgroundColor: p.surface3, borderRadius: radius.pill, paddingHorizontal: 9, paddingVertical: 3 }}>
+                <Text style={{ color: p.muted, fontFamily: fonts.bodyBold, fontSize: 12 }}>离线</Text>
+              </View>
+            ) : (
+              <StatusPill status={effStatus} label={agentStatusLabel(agent)} compact />
+            )}
+          </View>
+        </View>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, minWidth: 0 }}>
+          <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 13, color: offline ? p.faint : p.muted }}>
             {sub}
           </Text>
-          {agent.listeningPorts?.length ? (
-            <View
-              accessibilityLabel={`监听 ${agent.listeningPorts.length} 个端口，主端口 ${agent.listeningPorts[0]?.port}`}
-              style={{
-                flexShrink: 0,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 3,
-                backgroundColor: workingColors.bg,
-                borderRadius: radius.pill,
-                paddingHorizontal: 6,
-                paddingVertical: 1,
-              }}
-            >
-              <MaterialCommunityIcons name="access-point" size={11} color={workingColors.fg} />
-              <Text style={{ color: workingColors.fg, fontFamily: fonts.monoBold, fontSize: 11 }}>
-                :{agent.listeningPorts[0]?.port}
-                {agent.listeningPorts.length > 1 ? ` +${agent.listeningPorts.length - 1}` : ""}
-              </Text>
-            </View>
-          ) : null}
-          {agent.subagents ? (
-            <View
-              accessibilityLabel={`${agent.subagents} 个子 agent${agent.subagentsWorking ? `，${agent.subagentsWorking} 个运行中` : ""}`}
-              style={{
-                flexShrink: 0,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                backgroundColor: agent.subagentsWorking ? workingColors.bg : p.lavenderContainer,
-                borderRadius: radius.pill,
-                paddingHorizontal: 7,
-                paddingVertical: 1,
-              }}
-            >
-              <MaterialCommunityIcons name="robot-outline" size={12} color={agent.subagentsWorking ? workingColors.fg : p.dusk} />
-              {agent.subagentsWorking ? <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: workingColors.fg }} /> : null}
-              <Text style={{ color: agent.subagentsWorking ? workingColors.fg : p.dusk, fontFamily: fonts.bodySemi, fontSize: 11.5 }}>
-                {agent.subagentsWorking ? `子任务 ${agent.subagentsWorking}/${agent.subagents} 运行中` : `子 agent ${agent.subagents}`}
-              </Text>
-            </View>
-          ) : null}
-          {offline ? null : <QueuedChip agent={agent} />}
+          <Text numberOfLines={1} style={{ flexShrink: 0, fontSize: 12, color: p.faint }}>
+            {relTime(agent.statusSince ?? agent.updatedAt)}
+          </Text>
         </View>
-      </View>
-      <View style={{ alignItems: "flex-end", flexShrink: 0, gap: 6 }}>
-        {offline ? (
-          <View style={{ backgroundColor: p.surface3, borderRadius: radius.pill, paddingHorizontal: 9, paddingVertical: 3 }}>
-            <Text style={{ color: p.muted, fontFamily: fonts.bodyBold, fontSize: 12 }}>离线</Text>
+        {hasBadges ? (
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, marginTop: 2, minWidth: 0 }}>
+            {agent.listeningPorts?.length ? (
+              <View
+                accessibilityLabel={`监听 ${agent.listeningPorts.length} 个端口，主端口 ${agent.listeningPorts[0]?.port}`}
+                style={{
+                  maxWidth: "100%",
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 3,
+                  backgroundColor: workingColors.bg,
+                  borderRadius: radius.pill,
+                  paddingHorizontal: 6,
+                  paddingVertical: 2,
+                }}
+              >
+                <MaterialCommunityIcons name="access-point" size={11} color={workingColors.fg} />
+                <Text numberOfLines={1} style={{ flexShrink: 1, color: workingColors.fg, fontFamily: fonts.monoBold, fontSize: 11 }}>
+                  :{agent.listeningPorts[0]?.port}
+                  {agent.listeningPorts.length > 1 ? ` +${agent.listeningPorts.length - 1}` : ""}
+                </Text>
+              </View>
+            ) : null}
+            {agent.subagents ? (
+              <View
+                accessibilityLabel={`${agent.subagents} 个子 agent${agent.subagentsWorking ? `，${agent.subagentsWorking} 个运行中` : ""}`}
+                style={{
+                  maxWidth: "100%",
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  backgroundColor: agent.subagentsWorking ? workingColors.bg : p.lavenderContainer,
+                  borderRadius: radius.pill,
+                  paddingHorizontal: 7,
+                  paddingVertical: 2,
+                }}
+              >
+                <MaterialCommunityIcons name="robot-outline" size={12} color={agent.subagentsWorking ? workingColors.fg : p.dusk} />
+                {agent.subagentsWorking ? <View style={{ width: 6, height: 6, borderRadius: 3, flexShrink: 0, backgroundColor: workingColors.fg }} /> : null}
+                <Text numberOfLines={1} style={{ flexShrink: 1, color: agent.subagentsWorking ? workingColors.fg : p.dusk, fontFamily: fonts.bodySemi, fontSize: 11.5 }}>
+                  {agent.subagentsWorking ? `子任务 ${agent.subagentsWorking}/${agent.subagents} 运行中` : `子 agent ${agent.subagents}`}
+                </Text>
+              </View>
+            ) : null}
+            {offline ? null : <QueuedChip agent={agent} />}
           </View>
-        ) : (
-          <StatusPill status={effStatus} label={agentStatusLabel(agent)} compact />
-        )}
-        <Text style={{ fontSize: 12, color: p.faint }}>{relTime(agent.statusSince ?? agent.updatedAt)}</Text>
+        ) : null}
       </View>
     </Card>
   );

@@ -401,56 +401,74 @@ export function AgentRow({
       onPointerCancel={cancel}
     >
       <VendorAvatar harness={agent.harness} isShell={agent.isShell} dark={dark} size={42} />
-      <div className="grow">
-        <div style={{ fontWeight: 800, fontSize: fs(14.5) }} className="truncate">
-          {title}
-        </div>
-        <div className="row" style={{ gap: 6, minWidth: 0, flexWrap: "nowrap" }}>
-          <span className="faint truncate" style={{ minWidth: 0 }}>{sub}</span>
-          {agent.listeningPorts?.length ? (
-            <span className="v3-port-chip mono" title={`监听端口 ${agent.listeningPorts.map((p) => `:${p.port}`).join("、")}`}>
-              <Radio size={9.5} aria-hidden />
-              <span>:{agent.listeningPorts[0]?.port}{agent.listeningPorts.length > 1 ? ` +${agent.listeningPorts.length - 1}` : ""}</span>
-            </span>
-          ) : null}
-          {totalSubs > 0 ? (
-            <span
-              className={subWorking ? "v3-subagent-chip" : "v3-port-chip"}
-              style={
-                subWorking
-                  ? undefined
-                  : {
-                      background: "var(--lav-soft)",
-                      borderColor: "color-mix(in srgb, var(--lavender) 35%, transparent)",
-                      color: "var(--ink)",
-                    }
-              }
-              title={
-                subWorking
-                  ? `${subWorkingCount}/${totalSubs} 个子 Agent 运行中`
-                  : `${totalSubs} 个子 Agent`
-              }
+      <div className="grow" style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 3 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+          <div style={{ flex: 1, minWidth: 0, fontWeight: 800, fontSize: fs(14.5) }} className="truncate">
+            {title}
+          </div>
+          <span style={{ flexShrink: 0 }}>
+            <PocketBadge
+              tone={offline ? "neutral" : statusTone(effectiveStatus)}
+              pulse={!offline && (effectiveStatus === "working" || effectiveStatus === "blocked")}
             >
-              <Bot size={9.5} aria-hidden />
-              <span className="num">
-                {subWorking
-                  ? totalSubs > subWorkingCount
-                    ? `子任务 ${subWorkingCount}/${totalSubs} 运行中`
-                    : `子任务 ${subWorkingCount} 运行中`
-                  : totalSubs}
-              </span>
-            </span>
-          ) : null}
+              {offline ? "离线" : subagentOnly ? "子 Agent 运行中" : STATUS_LABEL[agent.status]}
+            </PocketBadge>
+          </span>
         </div>
-      </div>
-      <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
-        <PocketBadge
-          tone={offline ? "neutral" : statusTone(effectiveStatus)}
-          pulse={!offline && (effectiveStatus === "working" || effectiveStatus === "blocked")}
-        >
-          {offline ? "离线" : subagentOnly ? "子 Agent 运行中" : STATUS_LABEL[agent.status]}
-        </PocketBadge>
-        <span className="faint num" style={{ fontSize: fs(11.5) }}>{relTime(agent.statusSince ?? agent.updatedAt)}</span>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+          <span className="faint truncate" style={{ flex: 1, minWidth: 0 }}>
+            {sub}
+          </span>
+          <span className="faint num" style={{ fontSize: fs(11.5), flexShrink: 0, whiteSpace: "nowrap" }}>
+            {relTime(agent.statusSince ?? agent.updatedAt)}
+          </span>
+        </div>
+        {agent.listeningPorts?.length || totalSubs > 0 ? (
+          <div
+            className="agent-row-badges"
+            style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, marginTop: 2, minWidth: 0 }}
+          >
+            {agent.listeningPorts?.length ? (
+              <span
+                className="v3-port-chip mono"
+                style={{ maxWidth: "100%" }}
+                title={`监听端口 ${agent.listeningPorts.map((p) => `:${p.port}`).join("、")}`}
+              >
+                <Radio size={9.5} aria-hidden />
+                <span>:{agent.listeningPorts[0]?.port}{agent.listeningPorts.length > 1 ? ` +${agent.listeningPorts.length - 1}` : ""}</span>
+              </span>
+            ) : null}
+            {totalSubs > 0 ? (
+              <span
+                className={subWorking ? "v3-subagent-chip" : "v3-port-chip"}
+                style={
+                  subWorking
+                    ? { maxWidth: "100%" }
+                    : {
+                        maxWidth: "100%",
+                        background: "var(--lav-soft)",
+                        borderColor: "color-mix(in srgb, var(--lavender) 35%, transparent)",
+                        color: "var(--ink)",
+                      }
+                }
+                title={
+                  subWorking
+                    ? `${subWorkingCount}/${totalSubs} 个子 Agent 运行中`
+                    : `${totalSubs} 个子 Agent`
+                }
+              >
+                <Bot size={9.5} aria-hidden />
+                <span className="num">
+                  {subWorking
+                    ? totalSubs > subWorkingCount
+                      ? `子任务 ${subWorkingCount}/${totalSubs} 运行中`
+                      : `子任务 ${subWorkingCount} 运行中`
+                    : totalSubs}
+                </span>
+              </span>
+            ) : null}
+          </div>
+        ) : null}
       </div>
     </button>
   );

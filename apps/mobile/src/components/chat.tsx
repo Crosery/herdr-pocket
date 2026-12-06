@@ -2930,6 +2930,35 @@ function SessionChatView({
   return (
     <SubCtx.Provider value={subCtx}>
       <View style={{ flex: 1 }}>
+        {showEndedRecovery && rows.length > 0 ? (
+          <View
+            style={{
+              flexShrink: 0,
+              marginTop: 6,
+              marginHorizontal: space.lg,
+              marginBottom: 4,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: space.sm,
+              paddingHorizontal: space.md,
+              paddingVertical: space.xs,
+              borderRadius: radius.md,
+              backgroundColor: p.surface2,
+              borderWidth: 1,
+              borderColor: p.divider,
+            }}
+          >
+            <MaterialCommunityIcons name="alert-circle-outline" size={16} color={p.accentText} />
+            <Text style={{ flex: 1, minWidth: 0, color: p.ink, fontSize: 12 }}>
+              终端会话已退出，旧记录已清空
+            </Text>
+            {onSwitchToTerminal ? (
+              <PocketButton variant="soft" onPress={onSwitchToTerminal}>
+                查看终端
+              </PocketButton>
+            ) : null}
+          </View>
+        ) : null}
         <FlashList
           ref={listRef}
           // Inverted, so the list opens at the newest message and holds it while a reply streams in.
@@ -3019,35 +3048,6 @@ function SessionChatView({
                 ) : undefined
               }
             />
-          </View>
-        ) : null}
-        {showEndedRecovery && rows.length > 0 ? (
-          <View
-            style={{
-              position: "absolute",
-              top: 6,
-              left: space.lg,
-              right: space.lg,
-              flexDirection: "row",
-              alignItems: "center",
-              gap: space.sm,
-              paddingHorizontal: space.md,
-              paddingVertical: space.xs,
-              borderRadius: radius.md,
-              backgroundColor: p.surface2,
-              borderWidth: 1,
-              borderColor: p.divider,
-            }}
-          >
-            <MaterialCommunityIcons name="alert-circle-outline" size={16} color={p.accentText} />
-            <Text style={{ flex: 1, minWidth: 0, color: p.ink, fontSize: 12 }}>
-              终端会话已退出，旧记录已清空
-            </Text>
-            {onSwitchToTerminal ? (
-              <PocketButton variant="soft" onPress={onSwitchToTerminal}>
-                查看终端
-              </PocketButton>
-            ) : null}
           </View>
         ) : null}
         <View pointerEvents="box-none" style={{ position: "absolute", right: 10, bottom: bottomInset + space.md, alignItems: "flex-end", gap: 6 }}>

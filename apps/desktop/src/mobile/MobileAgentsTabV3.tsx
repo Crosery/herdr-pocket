@@ -206,24 +206,35 @@ export function MobileAgentsTabV3({
             }`}
           />
         </span>
-        <div className="grow" style={{ minWidth: 0 }}>
-          <div className="mp-v3-task-title truncate">{agentTitle(agent)}</div>
+        <div className="grow" style={{ minWidth: 0, overflow: "hidden" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+            <div className="mp-v3-task-title truncate" style={{ flex: 1, minWidth: 0 }}>
+              {agentTitle(agent)}
+            </div>
+            <span className="mp-v3-task-time num">{relTime(agent.statusSince ?? agent.updatedAt)}</span>
+          </div>
           <div className={`mp-v3-task-sub${g === "blocked" && !offline ? " is-blocked" : ""}`}>
             <span className="truncate">{subParts.join(" · ")}</span>
-            {ports.length > 0 ? (
-              <span className="v3-port-chip" style={{ flexShrink: 0 }}>
-                <Radio size={9} aria-hidden />
-                <span>:{ports[0]!.port}</span>
-              </span>
-            ) : null}
-            {agent.subagents && agent.subagents > 0 ? (
-              <span className="faint num" style={{ fontSize: 11, flexShrink: 0 }}>
-                {agent.subagents} 子任务
-              </span>
-            ) : null}
           </div>
+          {ports.length > 0 || (agent.subagents && agent.subagents > 0) ? (
+            <div className="mp-v3-task-badges">
+              {ports.length > 0 ? (
+                <span className="v3-port-chip" style={{ maxWidth: "100%" }}>
+                  <Radio size={9} aria-hidden />
+                  <span>
+                    :{ports[0]!.port}
+                    {ports.length > 1 ? ` +${ports.length - 1}` : ""}
+                  </span>
+                </span>
+              ) : null}
+              {agent.subagents && agent.subagents > 0 ? (
+                <span className="faint num" style={{ fontSize: 11, maxWidth: "100%" }}>
+                  {agent.subagentsWorking ? `子任务 ${agent.subagentsWorking}/${agent.subagents} 运行中` : `${agent.subagents} 子任务`}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
         </div>
-        <span className="mp-v3-task-time num">{relTime(agent.statusSince ?? agent.updatedAt)}</span>
       </button>
     );
   };

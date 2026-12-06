@@ -22,7 +22,7 @@ import { alertsInBackground, alertsSupported, askNotificationPermission, refresh
 import { checkForUpdate, currentVersion, downloadUpdate, installUpdate, resumeInstallIfAllowed, updatesSupported, useNewRelease, useUpdate } from "../../lib/update";
 import { isVoiceprintLegacy, syncNativeVoice, voiceprintSupported } from "../../lib/voice";
 import { useMobileVoiceModelDownload } from "../../lib/voiceModelDownload";
-import { horizontalPad } from "../../lib/layoutMetrics";
+import { computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
 import { PocketNative } from "../../../modules/pocket-native";
 import { usePalette } from "../../theme/theme";
 import { fonts, makePalette, radius, space } from "../../theme/tokens";
@@ -80,7 +80,7 @@ export default function SettingsScreen() {
 
   return (
     <PageBackground>
-      <ScrollView contentContainerStyle={{ paddingTop: insets.top + space.xl, paddingLeft: padLeft, paddingRight: padRight, paddingBottom: mobileUiV3 ? 112 : space.xxxl }}>
+      <ScrollView contentContainerStyle={{ paddingTop: insets.top + space.xl, paddingLeft: padLeft, paddingRight: padRight, paddingBottom: mobileUiV3 ? computeV3TabBarMetrics(insets.bottom).scrollBottomPadding : space.xxxl }}>
         <PageTitle sub="让小羊更合你心意">设置</PageTitle>
 
         {/* This phone: who it is, where it is connected, how the line is. */}

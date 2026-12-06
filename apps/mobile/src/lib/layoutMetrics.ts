@@ -121,3 +121,31 @@ export function horizontalPad(basePad: number, insetSide: number): number {
   const inset = Number.isFinite(insetSide) && insetSide > 0 ? insetSide : 0;
   return Math.max(base, inset);
 }
+
+export interface V3TabBarMetrics {
+  /** Fixed height of the floating V3 pill tab bar. */
+  barHeight: number;
+  /** Distance from screen bottom edge (always clears Home Indicator / gesture bar). */
+  bottomOffset: number;
+  /** Bottom margin required by fixed composers (e.g. Assistant input) to clear the floating tab bar. */
+  composerBottomMargin: number;
+  /** Bottom scroll content padding required so the final list item scrolls cleanly above the tab bar. */
+  scrollBottomPadding: number;
+}
+
+/**
+ * Computes safe-area-aware positioning and clearance for the floating V3 capsule tab bar
+ * so it never collides with iOS/Android gesture bars or occludes composers/lists above it.
+ */
+export function computeV3TabBarMetrics(bottomInset: number): V3TabBarMetrics {
+  const inset = Number.isFinite(bottomInset) && bottomInset > 0 ? Math.ceil(bottomInset) : 0;
+  const barHeight = 60;
+  const bottomOffset = Math.max(12, inset);
+  const tabTop = bottomOffset + barHeight;
+  return {
+    barHeight,
+    bottomOffset,
+    composerBottomMargin: tabTop + 12,
+    scrollBottomPadding: tabTop + 32,
+  };
+}

@@ -1,9 +1,11 @@
 import { Redirect, Tabs } from "expo-router";
 import type { BottomTabBarButtonProps } from "expo-router/js-tabs";
 import { Platform, Pressable, StyleSheet, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { CuteIcon, type CuteIconName } from "../../components/icons";
 import { useSettings, useLive, allAgents } from "../../lib/store";
 import { useAssistant } from "../../lib/assistant";
+import { computeV3TabBarMetrics } from "../../lib/layoutMetrics";
 import { UpdatePrompt } from "../../components/UpdatePrompt";
 import { MobileWalkthroughOverlay } from "../../components/MobileWalkthroughOverlay";
 import { usePalette } from "../../theme/theme";
@@ -37,6 +39,7 @@ function TabButton({ ref: _ref, href: _href, android_ripple: _ripple, pressColor
 
 export default function TabsLayout() {
   const p = usePalette();
+  const insets = useSafeAreaInsets();
   const server = useSettings((s) => s.server);
   const mobileUiV3 = useSettings((s) => s.mobileUiV3);
   const needsYou = useLive((s) => allAgents(s.agents).filter((a) => a.status === "blocked").length);
@@ -45,13 +48,14 @@ export default function TabsLayout() {
   const pendingActions = useAssistant((s) => s.items.filter((i) => i.action?.state === "pending").length + s.unread);
   if (!server) return <Redirect href="/connect" />;
 
+  const v3Bar = computeV3TabBarMetrics(insets.bottom);
   const tabBarStyle = mobileUiV3
     ? {
         position: "absolute" as const,
         left: 14,
         right: 14,
-        bottom: 12,
-        height: 60,
+        bottom: v3Bar.bottomOffset,
+        height: v3Bar.barHeight,
         paddingBottom: 6,
         paddingTop: 5,
         borderRadius: 30,
