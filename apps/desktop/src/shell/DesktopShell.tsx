@@ -49,8 +49,10 @@ import { VendorIcon } from "../components/MascotAndVendor";
 import { AiBrowserPluginNotice } from "../components/AiBrowserPluginNotice";
 import { BrowserSpacesHub, browserHubCacheStore, getDeletedHubSpaceKeys, pollBrowserHubHosts } from "../components/BrowserSpacesHub";
 import {
+  RESTORE_SETTLE_FOLLOWUP_DELAYS_MS,
   SessionRecoveryModal,
   countTrackedLostSessions,
+  hasAutoResumingHosts,
   pollRestoreHosts,
   restoreCacheStore,
 } from "../components/SessionRecoveryModal";
@@ -291,15 +293,22 @@ export function DesktopShell({
     let settleRefresh: ReturnType<typeof setTimeout> | null = null;
     const unsubs = ids.map((hid) => subscribeHostPortals(hid));
     void pollBrowserHubHosts(ids);
+    const onlineSet = new Set(ids);
+    const scheduleNextCheck = (step: number) => {
+      if (cancelled || step >= RESTORE_SETTLE_FOLLOWUP_DELAYS_MS.length) return;
+      const snap = restoreCacheStore.get();
+      const stillWorking = hasAutoResumingHosts(snap, onlineSet) || countTrackedLostSessions(snap, onlineSet) > 0;
+      if (!stillWorking) return;
+      settleRefresh = setTimeout(() => {
+        settleRefresh = null;
+        if (cancelled) return;
+        void pollRestoreHosts(ids, { includeUnifloRecent: false }).then(() => {
+          scheduleNextCheck(step + 1);
+        });
+      }, RESTORE_SETTLE_FOLLOWUP_DELAYS_MS[step]!);
+    };
     void pollRestoreHosts(ids, { includeUnifloRecent: false }).then(() => {
-      if (cancelled) return;
-      if (countTrackedLostSessions(restoreCacheStore.get(), new Set(ids)) > 0) {
-        // One-shot follow-up after hostd's 12s auto-resume settle window so recovered badges clear automatically.
-        settleRefresh = setTimeout(() => {
-          settleRefresh = null;
-          if (!cancelled) void pollRestoreHosts(ids, { includeUnifloRecent: false });
-        }, 18_000);
-      }
+      scheduleNextCheck(0);
     });
     return () => {
       cancelled = true;

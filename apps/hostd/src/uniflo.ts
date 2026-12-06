@@ -1547,6 +1547,17 @@ export class UnifloAdapter {
     this.token = token;
   }
 
+  /** Optional hook invoked when `/v1/stream` drops or refuses connection so hostd can self-heal a crashed daemon. */
+  onStreamDisconnected?: () => void;
+
+  get baseUrl(): string {
+    return this.base;
+  }
+
+  get authToken(): string | undefined {
+    return this.token;
+  }
+
   async available(): Promise<boolean> {
     try {
       const r = await this.get("/v1/health");
@@ -1692,6 +1703,7 @@ export class UnifloAdapter {
         this.wakeAll();
       }
       if (signal.aborted) return;
+      this.onStreamDisconnected?.();
       await new Promise<void>((done) => {
         // EB-21: always remove abort listener when timer completes to prevent MaxListeners leak across backoff cycles.
         const onAbort = () => {

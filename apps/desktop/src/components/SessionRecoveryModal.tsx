@@ -15,10 +15,19 @@ import {
 import { type RestorableSession, type RestoreListParams } from "@herdr-pocket/protocol";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import {
+  RESTORE_SETTLE_FOLLOWUP_DELAYS_MS,
   canonicalHarnessKey,
+  countTrackedLostFromKey,
+  countTrackedLostSessions,
+  hasAutoResumingHostFromKey,
+  hasAutoResumingHosts,
   mergeHostRestorableItems,
+  selectAutoResumingKey,
   selectRecoveryRows,
+  selectTrackedLostKey,
   type RecoveryRowEntry,
+  type RestoreCacheState,
+  type RestoreHostSnapshot,
 } from "../lib/recoveryFilter";
 import { rpcCall } from "../lib/relay";
 import { createStore, liveStore } from "../lib/store";
@@ -39,17 +48,17 @@ import {
 } from "./PocketUI";
 import "../styles/session-recovery.css";
 
-export interface RestoreHostSnapshot {
-  autoResume: boolean;
-  unifloReady: boolean;
-  trackedLostCount: number;
-  items: RestorableSession[];
-}
-
-export interface RestoreCacheState {
-  byHost: Record<string, RestoreHostSnapshot>;
-  updatedAt: number;
-}
+export {
+  RESTORE_SETTLE_FOLLOWUP_DELAYS_MS,
+  countTrackedLostFromKey,
+  countTrackedLostSessions,
+  hasAutoResumingHostFromKey,
+  hasAutoResumingHosts,
+  selectAutoResumingKey,
+  selectTrackedLostKey,
+  type RestoreCacheState,
+  type RestoreHostSnapshot,
+};
 
 export const restoreCacheStore = createStore<RestoreCacheState>({
   byHost: {},
@@ -58,41 +67,6 @@ export const restoreCacheStore = createStore<RestoreCacheState>({
 
 const restorePollInFlight = new Map<string, Promise<void>>();
 const SLASH_RESUME_MAX_AGE_HOURS = 90 * 24;
-
-/** Stable primitive selector for topbar restore badge so background polls don't re-render the tab bar. */
-export function selectTrackedLostKey(cache: RestoreCacheState): string {
-  const parts: string[] = [];
-  for (const [hostId, snap] of Object.entries(cache.byHost)) {
-    if (snap.trackedLostCount > 0) parts.push(`${hostId}\u0002${snap.trackedLostCount}`);
-  }
-  parts.sort();
-  return parts.join("\u0001");
-}
-
-/** Sums tracked lost sessions for currently online hosts from a pre-selected primitive key. */
-export function countTrackedLostFromKey(
-  trackedLostKey: string,
-  onlineHostIds?: ReadonlySet<string>,
-): number {
-  if (!trackedLostKey) return 0;
-  let total = 0;
-  for (const part of trackedLostKey.split("\u0001")) {
-    const sep = part.indexOf("\u0002");
-    if (sep <= 0) continue;
-    const hostId = part.slice(0, sep);
-    if (onlineHostIds && !onlineHostIds.has(hostId)) continue;
-    total += Number(part.slice(sep + 1)) || 0;
-  }
-  return total;
-}
-
-/** Counts tracked crash-interrupted sessions awaiting recovery across all online hosts. */
-export function countTrackedLostSessions(
-  cache: RestoreCacheState,
-  onlineHostIds?: ReadonlySet<string>,
-): number {
-  return countTrackedLostFromKey(selectTrackedLostKey(cache), onlineHostIds);
-}
 
 /**
  * Fetches `restore.list` across online hosts (single-flight deduplicated, zero background timers).
@@ -135,6 +109,8 @@ export async function pollRestoreHosts(
             ok: true as const,
             snap: {
               autoResume: Boolean(res?.autoResume),
+              autoResuming: Boolean(res?.autoResuming),
+              autoResumedCount: typeof res?.autoResumedCount === "number" ? res.autoResumedCount : 0,
               unifloReady: Boolean(res?.unifloReady),
               trackedLostCount: typeof res?.trackedLostCount === "number" ? res.trackedLostCount : 0,
               items: Array.isArray(res?.items) ? res.items : [],
@@ -414,6 +390,8 @@ export function SessionRecoveryModal() {
               if (!r.ok || !r.broadRes) continue;
               byHost[r.hostId] = {
                 autoResume: Boolean(r.broadRes.autoResume),
+                autoResuming: Boolean(r.broadRes.autoResuming),
+                autoResumedCount: typeof r.broadRes.autoResumedCount === "number" ? r.broadRes.autoResumedCount : 0,
                 unifloReady: Boolean(r.broadRes.unifloReady),
                 trackedLostCount: typeof r.broadRes.trackedLostCount === "number" ? r.broadRes.trackedLostCount : 0,
                 items: Array.isArray(r.broadRes.items) ? r.broadRes.items : [],
@@ -825,6 +803,11 @@ export function SessionRecoveryModal() {
     ? (["tracked", "uniflo", "live"] as const)
     : (["tracked", "live", "uniflo"] as const);
 
+  const anyHostAutoResuming = useMemo(() => {
+    const onlineSet = new Set(onlineHosts.map((h) => h.id));
+    return hasAutoResumingHosts(cache, onlineSet);
+  }, [cache, onlineHosts]);
+
   return (
     <PocketModal
       open={open}
@@ -837,7 +820,9 @@ export function SessionRecoveryModal() {
           ? canReplaceInPlace
             ? "直接针对当前实例原位切换历史会话；运行中的其他会话点按直达。"
             : "当前实例正在运行，选中历史会话将在同空间新标签恢复，不影响当前任务。"
-          : "自动记录所有运行中的 Agent 主会话并在终端启用 keep 保护；电脑崩溃重启或误关后可一键原位续接。"
+          : anyHostAutoResuming
+            ? "宿主机正在后台自动恢复中断的 Agent 会话，通常无需手动点击；你也可以在此查看进度或续接更早的历史会话。"
+            : "宿主机重启或异常中断后会自动恢复运行中的 Agent 会话；这里保留未自动恢复或历史会话供手动按需续接。"
       }
       width={680}
     >

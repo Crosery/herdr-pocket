@@ -58,6 +58,7 @@ import { PortalManager } from "./portal/index.ts";
 import { extractCommandFromTerminalScreenLine } from "./portal/shims.ts";
 import { ToolUpdateManager, type ToolUpdateDeps } from "./toolUpdate.ts";
 import { UnifloAdapter, harnessId } from "./uniflo.ts";
+import { UnifloDaemonSupervisor } from "./unifloSupervisor.ts";
 import { SessionHints } from "./sessionhint.ts";
 import { ProcessStarts } from "./procstart.ts";
 import { AgentSessionRestorer } from "./sessionRestore.ts";
@@ -241,6 +242,8 @@ export interface HostOptions {
   readOnly?: boolean;
   /** Override path for crash/reboot session restore state (used by tests). */
   restoreStatePath?: string;
+  /** Auto-start & supervise local `uniflo daemon` when binary is installed (defaults on outside tests/readOnly). */
+  autoStartUniflo?: boolean;
   /** Publish the loopback direct bootstrap here (the daemon: `~/.config/herdr-pocket/hostd-direct.json`). */
   directBootstrapPath?: string | null;
   /** Enable managed (non-git-checkout) co-upgrade when Relay announces a newer release. */
@@ -327,6 +330,7 @@ export class Host {
   chunkedPut: ChunkedPutManager;
   toolUpdater: ToolUpdateManager;
   sessionRestorer: AgentSessionRestorer;
+  unifloSupervisor: UnifloDaemonSupervisor;
   private sendQueues = new Map<
     string,
     Array<{ id: string; text: string; enter: boolean; delivery?: "auto" | "steer"; run?: () => Promise<void> }>
@@ -540,6 +544,22 @@ export class Host {
       portalTickets: this.portal.tickets,
       log: (level, kind, msg, data) => this.note(level, kind, msg, data),
     });
+    this.unifloSupervisor = new UnifloDaemonSupervisor({
+      baseUrl: this.uniflo.baseUrl,
+      token: this.uniflo.authToken,
+      enabled: () => this.shouldAutoStartUniflo(),
+      isHealthy: () => this.uniflo.available(),
+      onStarted: () => {
+        if (!this.stopped) void this.findSources();
+      },
+      log: (level, msg, data) => this.note(level, "uniflo", msg, data),
+    });
+    this.uniflo.onStreamDisconnected = () => {
+      if (this.stopped || !this.shouldAutoStartUniflo()) return;
+      void this.unifloSupervisor.ensureRunning("crash").then((ok) => {
+        if (ok && !this.stopped) this.uniflo.triggerRefreshSoon(true);
+      });
+    };
     this.sessionRestorer = new AgentSessionRestorer({
       statePath: opts.restoreStatePath,
       deviceId: () => this.deviceId,
@@ -564,6 +584,18 @@ export class Host {
         ),
       rootSessionKey: (key) => (this.sources.includes("uniflo") ? this.uniflo.rootSessionKey(key) : key),
       unifloReady: () => this.sources.includes("uniflo"),
+      ensureUnifloReady: async () => {
+        if (this.sources.includes("uniflo")) return true;
+        const ok = await this.unifloSupervisor.ensureRunning("recovery");
+        if (ok && !this.stopped) await this.findSources();
+        return this.sources.includes("uniflo");
+      },
+      onRecoveryCompleted: () => {
+        if (this.stopped) return;
+        void Promise.all([this.hc.list().catch(() => undefined), this.refreshNames().catch(() => undefined)]).then(() => {
+          if (!this.stopped) this.publishNow();
+        });
+      },
       listRecentUnifloSessions: (limit) =>
         this.sources.includes("uniflo") ? this.uniflo.list(undefined, limit).catch(() => []) : Promise.resolve([]),
       queryUnifloSessions: (q, limit) =>
@@ -784,13 +816,25 @@ export class Host {
     }
   }
 
+  private shouldAutoStartUniflo(): boolean {
+    if (this.opts.readOnly) return false;
+    if (this.opts.autoStartUniflo !== undefined) return this.opts.autoStartUniflo;
+    if (/^(0|false|off|no)$/i.test(process.env.HERDR_POCKET_AUTO_START_UNIFLO ?? "")) return false;
+    if (process.env.NODE_TEST_CONTEXT) return false;
+    return true;
+  }
+
   private async probeSources(): Promise<void> {
     const has = (s: AgentSource) => this.sources.includes(s);
-    const [hc, herdr, uniflo] = await Promise.all([
+    const [hc, herdr, initialUniflo] = await Promise.all([
       has("hc") ? false : this.hc.available(),
       has("herdr") ? false : this.herdr.available(),
       has("uniflo") ? false : this.uniflo.available(),
     ]);
+    let uniflo = initialUniflo;
+    if (!has("uniflo") && !uniflo && !this.stopped && this.shouldAutoStartUniflo()) {
+      uniflo = await this.unifloSupervisor.ensureRunning(this.sourcesLogged ? "probe" : "boot").catch(() => false);
+    }
     if (this.stopped) return;
     const added: string[] = [];
     if (hc) {
@@ -821,10 +865,12 @@ export class Host {
       added.push("herdr TUI");
     }
     if (uniflo) {
+      this.unifloSupervisor.notifyHealthy();
       this.sources.push("uniflo");
       this.uniflo.start(this.publish, (sessionKey, ev) => {
         this.observeLiveSessionEvent(sessionKey, ev);
       });
+      this.sessionRestorer.onUnifloReady();
       added.push("uniflo");
     }
     if (!this.sourcesLogged) {
@@ -893,6 +939,7 @@ export class Host {
     this.failAllCalls("offline: host stopped");
     this.flushLogs();
     this.sessionRestorer.stop();
+    this.unifloSupervisor.stop();
     this.hc.stop();
     this.herdr.stop();
     this.uniflo.stop();
@@ -2817,6 +2864,7 @@ export class Host {
     // By full path, the way the person's terminal finds them: launchd's PATH has no ~/.cargo/bin (uniflo).
     const bins = await findPrograms(["herdr", "uniflo"]);
     this.toolBins = { ...(bins.get("herdr") ? { herdr: bins.get("herdr") } : {}), ...(bins.get("uniflo") ? { uniflo: bins.get("uniflo") } : {}) };
+    this.unifloSupervisor.setBinaryPath(this.toolBins.uniflo);
     const version = async (bin: string | undefined) => {
       if (!bin) return undefined;
       try {
@@ -4349,6 +4397,8 @@ export class Host {
       if (!this.sources.includes("hc")) {
         return {
           autoResume: !this.opts.readOnly && this.opts.config.autoResume !== false,
+          autoResuming: false,
+          autoResumedCount: 0,
           unifloReady: this.sources.includes("uniflo"),
           trackedLostCount: 0,
           items: [],
