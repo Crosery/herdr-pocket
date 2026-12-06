@@ -42,12 +42,458 @@ fn updater_client() -> Result<&'static reqwest::Client, String> {
 
 static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 static DOWNLOAD_EPOCH: AtomicU64 = AtomicU64::new(0);
+static APPLYING_UPDATE: AtomicBool = AtomicBool::new(false);
 
 struct DownloadGuard;
 impl Drop for DownloadGuard {
     fn drop(&mut self) {
         DOWNLOADING.store(false, Ordering::SeqCst);
     }
+}
+
+/// Single-flight gate for update/relaunch transitions so concurrent double-clicks or
+/// overlapping relaunch triggers can never spawn two helper scripts or two app instances.
+pub fn try_begin_apply_update() -> bool {
+    APPLYING_UPDATE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
+pub fn is_applying_update() -> bool {
+    APPLYING_UPDATE.load(Ordering::SeqCst)
+}
+
+pub fn release_apply_update_guard() {
+    APPLYING_UPDATE.store(false, Ordering::SeqCst);
+}
+
+struct ApplyGuard {
+    armed: bool,
+}
+
+impl ApplyGuard {
+    fn acquire() -> Option<Self> {
+        try_begin_apply_update().then_some(Self { armed: true })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ApplyGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            release_apply_update_guard();
+        }
+    }
+}
+
+/// Detached macOS updater helper script.
+///
+/// Design invariants to prevent macOS LaunchServices `-600` (`procNotFound`) and dual suspended processes:
+/// 1. Exclusive single-flight lockdir (`mkdir`) with stale-PID recovery so two helpers never race.
+/// 2. Wait for `OLD_PID` to exit cleanly, escalating `SIGTERM` -> `SIGKILL` if stalled.
+/// 3. Scan for any remaining processes executing inside `TARGET_APP/Contents/MacOS/` and terminate them too.
+/// 4. Hard abort if ANY process from `TARGET_APP` survives `SIGKILL` (never overwrite a live bundle).
+/// 5. Brief settle window so `launchservicesd` processes the Mach port death notification.
+/// 6. Atomic swap via non-`.app` temp + backup paths with rollback on failure, stripping quarantine.
+/// 7. Delete `STAGED_APP` BEFORE refreshing LaunchServices (`lsregister -f`) so LaunchServices never sees two copies.
+/// 8. Relaunch ONCE via `open "$TARGET_APP"` (NEVER `open -n`, never direct-exec bypassing LaunchServices).
+pub fn macos_apply_update_script() -> &'static str {
+    r#"#!/bin/sh
+set -u
+
+OLD_PID="${1:-}"
+STAGED_APP="${2:-}"
+TARGET_APP="${3:-}"
+DMG_PATH="${4:-}"
+LOG_FILE="${5:-}"
+LOCK_DIR="${6:-}"
+
+SCRIPT_DIR=$(dirname "$0")
+[ -z "$LOG_FILE" ] && LOG_FILE="${SCRIPT_DIR}/apply-update.log"
+[ -z "$LOCK_DIR" ] && LOCK_DIR="${SCRIPT_DIR}/apply-update.lock"
+
+OPEN_BIN="${HERDR_UPDATE_OPEN_BIN:-/usr/bin/open}"
+LSREGISTER_BIN="${HERDR_UPDATE_LSREGISTER_BIN:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
+DITTO_BIN="${HERDR_UPDATE_DITTO_BIN:-/usr/bin/ditto}"
+[ ! -x "$DITTO_BIN" ] && DITTO_BIN="ditto"
+GRACE_TICKS="${HERDR_UPDATE_GRACE_TICKS:-50}"
+TERM_TICKS="${HERDR_UPDATE_TERM_TICKS:-30}"
+KILL_TICKS="${HERDR_UPDATE_KILL_TICKS:-30}"
+SETTLE_SECS="${HERDR_UPDATE_SETTLE_SECS:-0.4}"
+
+SELF_PID="$$"
+PARENT_PID="${PPID:-0}"
+
+log() {
+  printf '%s [apply-update pid=%s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo now)" "$SELF_PID" "$*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+acquire_lock() {
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    printf '%s\n' "$SELF_PID" > "${LOCK_DIR}/pid" 2>/dev/null || true
+    return 0
+  fi
+  if [ -f "${LOCK_DIR}/pid" ]; then
+    HOLDER=$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)
+    if [ -n "$HOLDER" ] && ! kill -0 "$HOLDER" 2>/dev/null; then
+      log "removing stale lock held by dead pid=${HOLDER}"
+      rm -rf "$LOCK_DIR" 2>/dev/null || true
+      if mkdir "$LOCK_DIR" 2>/dev/null; then
+        printf '%s\n' "$SELF_PID" > "${LOCK_DIR}/pid" 2>/dev/null || true
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+if ! acquire_lock; then
+  log "another updater helper is already active; exiting without duplicate launch"
+  exit 0
+fi
+
+cleanup_lock() {
+  rm -rf "$LOCK_DIR" 2>/dev/null || true
+}
+trap cleanup_lock EXIT INT TERM HUP
+
+log "start old_pid=${OLD_PID} staged=${STAGED_APP} target=${TARGET_APP}"
+
+REAL_TARGET=$(cd "$TARGET_APP" 2>/dev/null && pwd -P || printf '%s' "$TARGET_APP")
+PREFIX_RAW="${TARGET_APP%/}/Contents/MacOS/"
+PREFIX_REAL="${REAL_TARGET%/}/Contents/MacOS/"
+
+pid_alive() {
+  p="$1"
+  [ -n "$p" ] && kill -0 "$p" 2>/dev/null
+}
+
+bundle_pids() {
+  ps -axww -o pid=,command= 2>/dev/null | awk -v self="$SELF_PID" -v parent="$PARENT_PID" -v r="$PREFIX_RAW" -v p="$PREFIX_REAL" '
+    {
+      pid = $1
+      if (pid !~ /^[0-9]+$/ || pid == self || pid == parent) next
+      sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
+      if (index($0, r) == 1 || index($0, "/bin/sh " r) == 1 || index($0, "/bin/bash " r) == 1 ||
+          index($0, p) == 1 || index($0, "/bin/sh " p) == 1 || index($0, "/bin/bash " p) == 1) {
+        print pid
+      }
+    }
+  '
+}
+
+wait_for_pids_exit() {
+  max_ticks="$1"
+  shift
+  i=0
+  while [ "$i" -lt "$max_ticks" ]; do
+    still=0
+    for p in "$@"; do
+      if pid_alive "$p"; then
+        still=1
+        break
+      fi
+    done
+    [ "$still" -eq 0 ] && return 0
+    sleep 0.1
+    i=$((i + 1))
+  done
+  return 1
+}
+
+if pid_alive "$OLD_PID"; then
+  log "waiting for old_pid=${OLD_PID} graceful exit"
+  if ! wait_for_pids_exit "$GRACE_TICKS" "$OLD_PID"; then
+    log "old_pid=${OLD_PID} still alive after grace window; sending SIGTERM"
+    kill -TERM "$OLD_PID" 2>/dev/null || true
+    if ! wait_for_pids_exit "$TERM_TICKS" "$OLD_PID"; then
+      log "old_pid=${OLD_PID} ignored SIGTERM; sending SIGKILL"
+      kill -KILL "$OLD_PID" 2>/dev/null || true
+      wait_for_pids_exit "$KILL_TICKS" "$OLD_PID" || true
+    fi
+  fi
+fi
+
+EXTRA_PIDS=$(bundle_pids | tr '\n' ' ')
+if [ -n "${EXTRA_PIDS## }" ]; then
+  log "found lingering bundle pids: ${EXTRA_PIDS}; sending SIGTERM"
+  for p in $EXTRA_PIDS; do
+    kill -TERM "$p" 2>/dev/null || true
+  done
+  if ! wait_for_pids_exit "$TERM_TICKS" $EXTRA_PIDS; then
+    log "lingering bundle pids ignored SIGTERM; sending SIGKILL"
+    for p in $EXTRA_PIDS; do
+      kill -KILL "$p" 2>/dev/null || true
+    done
+    wait_for_pids_exit "$KILL_TICKS" $EXTRA_PIDS || true
+  fi
+fi
+
+if pid_alive "$OLD_PID"; then
+  log "FATAL: old_pid=${OLD_PID} survived SIGKILL; aborting swap"
+  exit 1
+fi
+STILL_EXTRA=$(bundle_pids | tr '\n' ' ')
+if [ -n "${STILL_EXTRA## }" ]; then
+  log "FATAL: lingering bundle pids survived SIGKILL (${STILL_EXTRA}); aborting swap"
+  exit 1
+fi
+
+sleep "$SETTLE_SECS"
+
+if [ ! -d "$STAGED_APP" ]; then
+  log "FATAL: staged app missing at ${STAGED_APP}"
+  exit 1
+fi
+
+TMP_APP="${TARGET_APP}.updating-${SELF_PID}"
+BACKUP_APP="${TARGET_APP}.backup-${SELF_PID}"
+rm -rf "$TMP_APP" "$BACKUP_APP" 2>/dev/null || true
+
+SWAPPED=0
+if "$DITTO_BIN" "$STAGED_APP" "$TMP_APP" 2>>"$LOG_FILE"; then
+  xattr -dr com.apple.quarantine "$TMP_APP" 2>/dev/null || true
+  if [ -e "$TARGET_APP" ]; then
+    if mv "$TARGET_APP" "$BACKUP_APP" 2>>"$LOG_FILE"; then
+      if mv "$TMP_APP" "$TARGET_APP" 2>>"$LOG_FILE"; then
+        SWAPPED=1
+        rm -rf "$BACKUP_APP" 2>/dev/null || true
+      else
+        log "mv tmp->target failed; rolling back backup"
+        mv "$BACKUP_APP" "$TARGET_APP" 2>>"$LOG_FILE" || true
+        rm -rf "$TMP_APP" 2>/dev/null || true
+      fi
+    else
+      rm -rf "$TMP_APP" 2>/dev/null || true
+    fi
+  else
+    if mv "$TMP_APP" "$TARGET_APP" 2>>"$LOG_FILE"; then
+      SWAPPED=1
+    else
+      rm -rf "$TMP_APP" 2>/dev/null || true
+    fi
+  fi
+else
+  rm -rf "$TMP_APP" 2>/dev/null || true
+fi
+
+if [ "$SWAPPED" -ne 1 ] && [ "${HERDR_UPDATE_SKIP_ADMIN_PROMPT:-0}" != "1" ]; then
+  log "direct swap failed; retrying via administrator privileges"
+  if osascript - "$STAGED_APP" "$TARGET_APP" "$SELF_PID" >>"$LOG_FILE" 2>&1 <<'APPLESCRIPT'
+on run argv
+  set srcApp to item 1 of argv
+  set dstApp to item 2 of argv
+  set helperPid to item 3 of argv
+  set tmpApp to dstApp & ".updating-" & helperPid
+  set bakApp to dstApp & ".backup-" & helperPid
+  set cmd to "set -e; rm -rf " & quoted form of tmpApp & " " & quoted form of bakApp & "; ditto " & quoted form of srcApp & " " & quoted form of tmpApp & "; (xattr -dr com.apple.quarantine " & quoted form of tmpApp & " || true); if [ -e " & quoted form of dstApp & " ]; then mv " & quoted form of dstApp & " " & quoted form of bakApp & "; if ! mv " & quoted form of tmpApp & " " & quoted form of dstApp & "; then mv " & quoted form of bakApp & " " & quoted form of dstApp & " || true; rm -rf " & quoted form of tmpApp & "; exit 1; fi; rm -rf " & quoted form of bakApp & "; else mv " & quoted form of tmpApp & " " & quoted form of dstApp & "; fi"
+  do shell script cmd with administrator privileges
+end run
+APPLESCRIPT
+  then
+    SWAPPED=1
+  else
+    log "administrator swap cancelled or failed"
+  fi
+fi
+
+if [ "$SWAPPED" -ne 1 ]; then
+  log "ERROR: bundle swap failed; preserving staged app and exiting without relaunch"
+  exit 1
+fi
+
+xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
+touch "$TARGET_APP" 2>/dev/null || true
+
+rm -rf "$STAGED_APP" 2>/dev/null || true
+if [ -n "$DMG_PATH" ]; then
+  rm -f "$DMG_PATH" 2>/dev/null || true
+fi
+
+if [ -x "$LSREGISTER_BIN" ]; then
+  "$LSREGISTER_BIN" -f "$TARGET_APP" >>"$LOG_FILE" 2>&1 || true
+fi
+
+log "launching ${TARGET_APP} via ${OPEN_BIN}"
+if ! "$OPEN_BIN" "$TARGET_APP" >>"$LOG_FILE" 2>&1; then
+  log "first open failed; refreshing LaunchServices and retrying once"
+  sleep 1
+  if [ -x "$LSREGISTER_BIN" ]; then
+    "$LSREGISTER_BIN" -f "$TARGET_APP" >>"$LOG_FILE" 2>&1 || true
+  fi
+  if ! "$OPEN_BIN" "$TARGET_APP" >>"$LOG_FILE" 2>&1; then
+    log "ERROR: retry open failed"
+    exit 1
+  fi
+fi
+log "done"
+"#
+}
+
+/// Detached macOS relaunch helper script (used by permission relaunch instead of
+/// `tauri::AppHandle::restart()`, which launches `open -n -g` while the old PID is still alive).
+pub fn macos_relaunch_script() -> &'static str {
+    r#"#!/bin/sh
+set -u
+
+OLD_PID="${1:-}"
+TARGET_APP="${2:-}"
+LOG_FILE="${3:-}"
+LOCK_DIR="${4:-}"
+
+SCRIPT_DIR=$(dirname "$0")
+[ -z "$LOG_FILE" ] && LOG_FILE="${SCRIPT_DIR}/relaunch.log"
+[ -z "$LOCK_DIR" ] && LOCK_DIR="${SCRIPT_DIR}/relaunch.lock"
+
+OPEN_BIN="${HERDR_UPDATE_OPEN_BIN:-/usr/bin/open}"
+LSREGISTER_BIN="${HERDR_UPDATE_LSREGISTER_BIN:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
+GRACE_TICKS="${HERDR_UPDATE_GRACE_TICKS:-50}"
+TERM_TICKS="${HERDR_UPDATE_TERM_TICKS:-30}"
+KILL_TICKS="${HERDR_UPDATE_KILL_TICKS:-30}"
+SETTLE_SECS="${HERDR_UPDATE_SETTLE_SECS:-0.3}"
+
+SELF_PID="$$"
+
+log() {
+  printf '%s [relaunch pid=%s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo now)" "$SELF_PID" "$*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+acquire_lock() {
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    printf '%s\n' "$SELF_PID" > "${LOCK_DIR}/pid" 2>/dev/null || true
+    return 0
+  fi
+  if [ -f "${LOCK_DIR}/pid" ]; then
+    HOLDER=$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)
+    if [ -n "$HOLDER" ] && ! kill -0 "$HOLDER" 2>/dev/null; then
+      rm -rf "$LOCK_DIR" 2>/dev/null || true
+      if mkdir "$LOCK_DIR" 2>/dev/null; then
+        printf '%s\n' "$SELF_PID" > "${LOCK_DIR}/pid" 2>/dev/null || true
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+if ! acquire_lock; then
+  log "another relaunch helper is already active; exiting"
+  exit 0
+fi
+
+cleanup_lock() {
+  rm -rf "$LOCK_DIR" 2>/dev/null || true
+}
+trap cleanup_lock EXIT INT TERM HUP
+
+pid_alive() {
+  p="$1"
+  [ -n "$p" ] && kill -0 "$p" 2>/dev/null
+}
+
+wait_for_pid_exit() {
+  max_ticks="$1"
+  p="$2"
+  i=0
+  while [ "$i" -lt "$max_ticks" ]; do
+    pid_alive "$p" || return 0
+    sleep 0.1
+    i=$((i + 1))
+  done
+  return 1
+}
+
+if pid_alive "$OLD_PID"; then
+  if ! wait_for_pid_exit "$GRACE_TICKS" "$OLD_PID"; then
+    log "old_pid=${OLD_PID} still alive; sending SIGTERM"
+    kill -TERM "$OLD_PID" 2>/dev/null || true
+    if ! wait_for_pid_exit "$TERM_TICKS" "$OLD_PID"; then
+      log "old_pid=${OLD_PID} ignored SIGTERM; sending SIGKILL"
+      kill -KILL "$OLD_PID" 2>/dev/null || true
+      wait_for_pid_exit "$KILL_TICKS" "$OLD_PID" || true
+    fi
+  fi
+fi
+
+if pid_alive "$OLD_PID"; then
+  log "FATAL: old_pid=${OLD_PID} survived SIGKILL; aborting relaunch"
+  exit 1
+fi
+
+sleep "$SETTLE_SECS"
+log "launching ${TARGET_APP} via ${OPEN_BIN}"
+if ! "$OPEN_BIN" "$TARGET_APP" >>"$LOG_FILE" 2>&1; then
+  log "first open failed; refreshing LaunchServices and retrying once"
+  sleep 1
+  if [ -x "$LSREGISTER_BIN" ]; then
+    "$LSREGISTER_BIN" -f "$TARGET_APP" >>"$LOG_FILE" 2>&1 || true
+  fi
+  if ! "$OPEN_BIN" "$TARGET_APP" >>"$LOG_FILE" 2>&1; then
+    log "ERROR: retry open failed"
+    exit 1
+  fi
+fi
+log "done"
+"#
+}
+
+#[cfg(unix)]
+pub fn spawn_detached_shell_script(
+    script_path: &Path,
+    args: &[String],
+) -> Result<std::process::Child, String> {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg(script_path)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: `setsid()` is async-signal-safe (POSIX.1-2001). Placing the helper in a fresh
+    // session & process group detaches it from the exiting app's macOS LaunchServices job.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn().map_err(|e| format!("启动更新助手失败: {e}"))
+}
+
+pub(crate) fn exit_app_with_watchdog(app: &AppHandle, watchdog_delay: Duration) {
+    crate::mark_force_exit();
+    let _ = std::thread::Builder::new()
+        .name("pocket-exit-watchdog".into())
+        .spawn(move || {
+            std::thread::sleep(watchdog_delay);
+            std::process::exit(0);
+        });
+    app.exit(0);
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn spawn_macos_relaunch_helper(target_app: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = updates_dir()?;
+    fs::create_dir_all(&dir).map_err(|e| format!("创建重启助手目录失败: {e}"))?;
+    let script_path = dir.join("relaunch.sh");
+    let log_path = dir.join("relaunch.log");
+    let lock_path = dir.join("relaunch.lock");
+    fs::write(&script_path, macos_relaunch_script())
+        .map_err(|e| format!("写入重启脚本失败: {e}"))?;
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("设置重启脚本权限失败: {e}"))?;
+    let args = vec![
+        std::process::id().to_string(),
+        target_app.to_string_lossy().into_owned(),
+        log_path.to_string_lossy().into_owned(),
+        lock_path.to_string_lossy().into_owned(),
+    ];
+    spawn_detached_shell_script(&script_path, &args)?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -893,6 +1339,9 @@ pub async fn update_download_and_stage(
 
 #[tauri::command]
 pub fn update_restart_and_apply(app: AppHandle) -> Result<(), String> {
+    let mut apply_guard =
+        ApplyGuard::acquire().ok_or_else(|| "正在重启并应用更新，请稍候".to_string())?;
+
     let staged = staged_slot()
         .lock()
         .map_err(|_| "updater lock poisoned".to_string())?
@@ -916,72 +1365,46 @@ pub fn update_restart_and_apply(app: AppHandle) -> Result<(), String> {
         },
     );
 
-    crate::local_term::shutdown();
-
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::PermissionsExt;
         let dir = updates_dir()?;
+        fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
         let script_path = dir.join("apply-update.sh");
+        let log_path = dir.join("apply-update.log");
+        let lock_path = dir.join("apply-update.lock");
         let target_app = std::env::current_exe()
             .ok()
             .and_then(|p| macos_current_app_bundle(&p))
             .unwrap_or_else(|| PathBuf::from("/Applications/Herdr Pocket.app"));
-        let script = r#"#!/bin/sh
-OLD_PID="$1"
-STAGED_APP="$2"
-TARGET_APP="$3"
-DMG_PATH="$4"
-i=0
-while kill -0 "$OLD_PID" 2>/dev/null && [ "$i" -lt 120 ]; do
-  sleep 0.1
-  i=$((i + 1))
-done
-TMP_APP="${TARGET_APP}.updating-$$"
-rm -rf "$TMP_APP" 2>/dev/null || true
-if ditto "$STAGED_APP" "$TMP_APP" 2>/dev/null && rm -rf "$TARGET_APP" 2>/dev/null && mv "$TMP_APP" "$TARGET_APP" 2>/dev/null; then
-  xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
-  touch "$TARGET_APP" 2>/dev/null || true
-else
-  rm -rf "$TMP_APP" 2>/dev/null || true
-  osascript - "$STAGED_APP" "$TARGET_APP" <<'APPLESCRIPT'
-on run argv
-  set srcApp to item 1 of argv
-  set dstApp to item 2 of argv
-  set tmpApp to dstApp & ".updating"
-  do shell script "rm -rf " & quoted form of tmpApp & " && ditto " & quoted form of srcApp & " " & quoted form of tmpApp & " && rm -rf " & quoted form of dstApp & " && mv " & quoted form of tmpApp & " " & quoted form of dstApp & " && (xattr -dr com.apple.quarantine " & quoted form of dstApp & " || true) && touch " & quoted form of dstApp with administrator privileges
-end run
-APPLESCRIPT
-fi
-rm -rf "$STAGED_APP" 2>/dev/null || true
-if [ -n "$DMG_PATH" ]; then
-  rm -f "$DMG_PATH" 2>/dev/null || true
-fi
-open -n "$TARGET_APP"
-"#;
-        fs::write(&script_path, script).map_err(|e| format!("写入更新脚本失败: {e}"))?;
+        fs::write(&script_path, macos_apply_update_script())
+            .map_err(|e| format!("写入更新脚本失败: {e}"))?;
         fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("设置更新脚本权限失败: {e}"))?;
+
+        crate::mark_force_exit();
+        crate::on_quit(&app, "update");
+
         let dmg_arg = staged
             .installer_path
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        Command::new("/bin/sh")
-            .arg(&script_path)
-            .arg(std::process::id().to_string())
-            .arg(&staged.staged_path)
-            .arg(&target_app)
-            .arg(&dmg_arg)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("启动更新助手失败: {e}"))?;
+        let args = vec![
+            std::process::id().to_string(),
+            staged.staged_path.to_string_lossy().into_owned(),
+            target_app.to_string_lossy().into_owned(),
+            dmg_arg,
+            log_path.to_string_lossy().into_owned(),
+            lock_path.to_string_lossy().into_owned(),
+        ];
+        spawn_detached_shell_script(&script_path, &args)?;
     }
 
     #[cfg(windows)]
     {
+        crate::mark_force_exit();
+        crate::on_quit(&app, "update");
         Command::new(&staged.staged_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -995,6 +1418,7 @@ open -n "$TARGET_APP"
         use std::os::unix::fs::PermissionsExt;
         if let Some(current_appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
             let dir = updates_dir()?;
+            fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
             let script_path = dir.join("apply-update-linux.sh");
             let script = r#"#!/bin/sh
 OLD_PID="$1"
@@ -1014,17 +1438,19 @@ exec "$NEW_IMG"
             fs::write(&script_path, script).map_err(|e| format!("写入更新脚本失败: {e}"))?;
             fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700))
                 .map_err(|e| format!("设置更新脚本权限失败: {e}"))?;
-            Command::new("/bin/sh")
-                .arg(&script_path)
-                .arg(std::process::id().to_string())
-                .arg(&staged.staged_path)
-                .arg(PathBuf::from(current_appimage))
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| format!("启动更新脚本失败: {e}"))?;
+            crate::mark_force_exit();
+            crate::on_quit(&app, "update");
+            let args = vec![
+                std::process::id().to_string(),
+                staged.staged_path.to_string_lossy().into_owned(),
+                PathBuf::from(current_appimage)
+                    .to_string_lossy()
+                    .into_owned(),
+            ];
+            spawn_detached_shell_script(&script_path, &args)?;
         } else {
+            crate::mark_force_exit();
+            crate::on_quit(&app, "update");
             Command::new(&staged.staged_path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1034,7 +1460,8 @@ exec "$NEW_IMG"
         }
     }
 
-    app.exit(0);
+    apply_guard.disarm();
+    exit_app_with_watchdog(&app, Duration::from_secs(3));
     Ok(())
 }
 

@@ -542,18 +542,27 @@ async function runUpdateDownload(): Promise<void> {
   }
 }
 
-export async function restartToApplyUpdate(): Promise<void> {
+let restartInFlight: Promise<void> | null = null;
+
+export function restartToApplyUpdate(): Promise<void> {
+  if (restartInFlight) return restartInFlight;
   const st = updateStore.get();
-  if (st.installPhase !== "ready") return;
+  if (st.installPhase !== "ready") return Promise.resolve();
   updateStore.set({ installPhase: "restarting", installError: null });
-  try {
-    await flushWorkspaceStateNow().catch(() => {});
-    await restartAndApplyUpdate();
-  } catch (e) {
-    const msg = (e as Error).message || "重启并安装更新失败";
-    logger.warn("update", `restart/apply failed: ${msg}`);
-    updateStore.set({ installPhase: "error", installError: msg });
-  }
+  const run = (async () => {
+    try {
+      await flushWorkspaceStateNow().catch(() => {});
+      await restartAndApplyUpdate();
+    } catch (e) {
+      const msg = (e as Error).message || "重启并安装更新失败";
+      logger.warn("update", `restart/apply failed: ${msg}`);
+      updateStore.set({ installPhase: "error", installError: msg });
+    }
+  })().finally(() => {
+    if (restartInFlight === run) restartInFlight = null;
+  });
+  restartInFlight = run;
+  return run;
 }
 
 export function minimizeUpdatePrompt(): void {

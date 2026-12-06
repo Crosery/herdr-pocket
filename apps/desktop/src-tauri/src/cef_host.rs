@@ -2827,7 +2827,7 @@ pub fn on_exit(app: &AppHandle) {
     if let Some(bridge) = read_bridge() {
         let port = bridge.control_port;
         let token = bridge.token;
-        let _ = std::thread::spawn(move || {
+        let _ = crate::relaylog::run_bounded("cef-exit", Duration::from_millis(800), move || {
             if let Ok(mut stream) = std::net::TcpStream::connect_timeout(
                 &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
                 Duration::from_millis(250),
@@ -2845,8 +2845,7 @@ pub fn on_exit(app: &AppHandle) {
                     let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
                 }
             }
-        })
-        .join();
+        });
     }
 }
 

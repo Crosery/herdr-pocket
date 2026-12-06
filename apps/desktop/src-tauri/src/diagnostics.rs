@@ -10,41 +10,52 @@ use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
 
 pub fn os_version() -> String {
-    #[cfg(target_os = "macos")]
-    {
-        let out = std::process::Command::new("/usr/bin/sw_vers")
-            .arg("-productVersion")
-            .output();
-        if let Ok(o) = out {
-            return format!("macOS {}", String::from_utf8_lossy(&o.stdout).trim());
-        }
-        "macOS".into()
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let out = std::process::Command::new("cmd")
-            .args(["/C", "ver"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        if let Ok(o) = out {
-            return String::from_utf8_lossy(&o.stdout).trim().to_string();
-        }
-        "Windows".into()
-    }
-    #[cfg(all(not(target_os = "macos"), not(windows)))]
-    {
-        fs::read_to_string("/etc/os-release")
-            .ok()
-            .and_then(|s| {
-                s.lines().find_map(|l| {
-                    l.strip_prefix("PRETTY_NAME=")
-                        .map(|v| v.trim_matches('"').to_string())
-                })
-            })
-            .unwrap_or_else(|| std::env::consts::OS.to_string())
-    }
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            {
+                // Avoid spawning `/usr/bin/sw_vers` on the AppKit main thread during startup:
+                // `kern.osproductversion` returns the exact macOS version in-process with zero fork/exec.
+                if let Some(ver) = sysctl_string("kern.osproductversion") {
+                    return format!("macOS {ver}");
+                }
+                let v = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+                if v.majorVersion > 0 {
+                    return format!(
+                        "macOS {}.{}.{}",
+                        v.majorVersion, v.minorVersion, v.patchVersion
+                    );
+                }
+                "macOS".into()
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let out = std::process::Command::new("cmd")
+                    .args(["/C", "ver"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+                if let Ok(o) = out {
+                    return String::from_utf8_lossy(&o.stdout).trim().to_string();
+                }
+                "Windows".into()
+            }
+            #[cfg(all(not(target_os = "macos"), not(windows)))]
+            {
+                fs::read_to_string("/etc/os-release")
+                    .ok()
+                    .and_then(|s| {
+                        s.lines().find_map(|l| {
+                            l.strip_prefix("PRETTY_NAME=")
+                                .map(|v| v.trim_matches('"').to_string())
+                        })
+                    })
+                    .unwrap_or_else(|| std::env::consts::OS.to_string())
+            }
+        })
+        .clone()
 }
 
 #[cfg(target_os = "macos")]
