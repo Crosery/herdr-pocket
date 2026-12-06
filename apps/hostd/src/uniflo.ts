@@ -1510,6 +1510,7 @@ export class UnifloAdapter {
   private soonTimer: NodeJS.Timeout | null = null;
   private lastRefresh = 0;
   private refreshing = false;
+  private refreshInFlight: Promise<void> | null = null;
   private refreshAgain = false;
   /**
    * When true (enabled automatically by `start()` and by `Host`), `enrich()` stays pure in-memory
@@ -1954,22 +1955,37 @@ export class UnifloAdapter {
     this.soonTimer.unref?.();
   }
 
-  private async refresh(): Promise<void> {
-    if (this.refreshing) {
-      this.refreshAgain = true;
-      return;
+  /**
+   * Refreshes the Uniflo root/subagent session snapshot.
+   * Concurrent callers coalesce onto the in-flight single-flight refresh and await
+   * its completion so callers immediately observe the updated `this.sessions`.
+   */
+  refresh(): Promise<void> {
+    if (this.refreshInFlight) {
+      if (Date.now() - this.lastRefresh >= 250) {
+        this.refreshAgain = true;
+      }
+      return this.refreshInFlight;
     }
     this.refreshing = true;
     this.lastRefresh = Date.now();
-    try {
-      await this.refreshOnce();
-    } finally {
-      this.refreshing = false;
-      if (this.refreshAgain) {
-        this.refreshAgain = false;
-        this.refreshSoon();
+    let pass: Promise<void> | null = null;
+    pass = (async () => {
+      try {
+        await this.refreshOnce();
+      } finally {
+        this.refreshing = false;
+        if (this.refreshInFlight === pass) {
+          this.refreshInFlight = null;
+        }
+        if (this.refreshAgain) {
+          this.refreshAgain = false;
+          this.refreshSoon();
+        }
       }
-    }
+    })();
+    this.refreshInFlight = pass;
+    return pass;
   }
 
   private async refreshOnce(): Promise<void> {
@@ -2288,11 +2304,22 @@ export class UnifloAdapter {
       return cand.updated_at > cur.updated_at;
     };
     const byPid = new Map<number, UnifloSession>();
+    const byHarnessPid = new Map<string, UnifloSession>();
     for (const s of this.sessions) {
       if (!s.pid || s.parent) continue;
       const cur = byPid.get(s.pid);
       if (!cur || isBetterPidSession(s, cur)) byPid.set(s.pid, s);
+      if (s.harness) {
+        const hk = `${s.harness}\0${s.pid}`;
+        const curH = byHarnessPid.get(hk);
+        if (!curH || isBetterPidSession(s, curH)) byHarnessPid.set(hk, s);
+      }
     }
+    const pidSessionFor = (pid: number | undefined, h: string | undefined): UnifloSession | undefined => {
+      if (!pid) return undefined;
+      if (h) return byHarnessPid.get(`${h}\0${pid}`);
+      return byPid.get(pid);
+    };
     const used = new Set<string>();
     const matched = new Map<string, UnifloSession>();
     const explicitHintMiss = new Set<string>();
@@ -2304,8 +2331,25 @@ export class UnifloAdapter {
       const key = hints.get(a.key);
       if (!key) continue;
       const s = this.namedSession(key);
+      const pid = pids.get(a.key);
+      const h = harnessId(a.harness);
+      const pidSess = pid && h ? byHarnessPid.get(`${h}\0${pid}`) : undefined;
       if (s && !used.has(s.key)) {
-        if (!isBlockedByClear(a, s)) {
+        // When `hints` points to an older session (e.g. a stale startup `--resume` argv pin after
+        // interactive `/new` or `/resume`), let a newer live session owned by the exact same PID
+        // and harness win unless blocked by `/clear`.
+        const newerPidWins =
+          Boolean(pidSess) &&
+          pidSess!.key !== s.key &&
+          !used.has(pidSess!.key) &&
+          pidSess!.pid === pid &&
+          pidSess!.harness === h &&
+          !isBlockedByClear(a, pidSess!) &&
+          pidSess!.updated_at > s.updated_at;
+        if (newerPidWins) {
+          matched.set(a.key, pidSess!);
+          used.add(pidSess!.key);
+        } else if (!isBlockedByClear(a, s)) {
           matched.set(a.key, s);
           used.add(s.key);
         } else {
@@ -2336,10 +2380,10 @@ export class UnifloAdapter {
     for (const a of agents) {
       if (isShellOrExited(a) || matched.has(a.key) || explicitHintMiss.has(a.key)) continue;
       const pid = pids.get(a.key);
-      const s = pid ? byPid.get(pid) : undefined;
-      if (!s || used.has(s.key) || isBlockedByClear(a, s)) continue;
-      const born = effectiveBorn(a);
       const h = harnessId(a.harness);
+      const s = pidSessionFor(pid, h);
+      if (!s || used.has(s.key) || s.pid !== pid || isBlockedByClear(a, s)) continue;
+      const born = effectiveBorn(a);
       if (born && s.started_at) {
         if (!startedNearOrAfterBorn(a, s)) continue;
         if (antigravitySiblingFitsBetter(a, s, born, h)) continue;
@@ -2349,27 +2393,35 @@ export class UnifloAdapter {
     }
 
     // Pass 1b: Exact PID match for interactive resume (session started earlier than terminal,
-    // updated after terminal creation, and best root session for this PID), keeping sibling guards.
+    // owned by this exact PID and harness), keeping sibling guards.
     for (const a of agents) {
       if (isShellOrExited(a) || matched.has(a.key) || explicitHintMiss.has(a.key)) continue;
       const pid = pids.get(a.key);
-      const s = pid ? byPid.get(pid) : undefined;
+      const h = harnessId(a.harness);
+      const s = pidSessionFor(pid, h);
       if (!s || used.has(s.key) || s.pid !== pid || isBlockedByClear(a, s)) continue;
       const born = effectiveBorn(a);
       if (!born || !s.started_at || startedNearOrAfterBorn(a, s)) continue;
-      const h = harnessId(a.harness);
+      const hasSharedPidPeer = agents.some(
+        (b) => b !== a && !isShellOrExited(b) && pids.get(b.key) === pid,
+      );
+      const hasUnmatchedOlderSibling = agents.some(
+        (b) =>
+          b !== a &&
+          !isShellOrExited(b) &&
+          !matched.has(b.key) &&
+          !explicitHintMiss.has(b.key) &&
+          harnessId(b.harness) === h &&
+          b.cwd === a.cwd &&
+          (created.get(b.key) ?? Infinity) <= s.started_at! + 120_000,
+      );
+      // Antigravity shares a backend process whose PIDs can be misattributed across tabs, so
+      // require `updated_at > born`. Dedicated per-terminal CLI harnesses (`omp`, `codex`,
+      // `claude`, …) report authoritative PID ownership even right after `/resume` before a new turn.
       const allowInteractiveResume =
-        s.updated_at > born &&
-        !agents.some(
-          (b) =>
-            b !== a &&
-            !isShellOrExited(b) &&
-            !matched.has(b.key) &&
-            !explicitHintMiss.has(b.key) &&
-            harnessId(b.harness) === h &&
-            b.cwd === a.cwd &&
-            (created.get(b.key) ?? Infinity) <= s.started_at! + 120_000,
-        );
+        !hasSharedPidPeer &&
+        !hasUnmatchedOlderSibling &&
+        (s.updated_at > born || (Boolean(h) && h !== "antigravity" && s.harness === h));
       if (!allowInteractiveResume) continue;
       if (antigravitySiblingFitsBetter(a, s, born, h)) continue;
       matched.set(a.key, s);

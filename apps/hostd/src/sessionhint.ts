@@ -6,12 +6,18 @@
  *   (it changes on /clear and /resume, the file follows). Some versions leave a
  *   stray `}` after the object when they rewrite it shorter, which strict
  *   parsers reject, so only the first object is read.
+ * - On Linux, live `omp`, `codex`, and `claude` processes hold open file
+ *   descriptors in `/proc/<pid>/fd` pointing at their active session lock or
+ *   JSONL transcript (`~/.omp/run/session-owners/<id>.lock`,
+ *   `~/.omp/agent/sessions/..._<id>.jsonl`, `~/.codex/sessions/..._<id>.jsonl`,
+ *   `~/.claude/projects/.../<id>.jsonl`), allowing immediate binding even when
+ *   launched interactively without `--resume` or after `/new` / `/resume`.
  * - A program started with `--resume <id>` / `--session-id <id>` names it on
  *   its command line (Claude Code, omp and others). Once `/clear` or `/new`
  *   resets the session, `markSessionReset()` suppresses that startup argv pin
  *   so it cannot pin the old session forever.
  */
-import { readFileSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -56,6 +62,16 @@ export function firstJsonObject(s: string): Record<string, unknown> | undefined 
 
 const ID = /^[0-9A-Za-z][0-9A-Za-z_-]{7,}$/;
 const FLAGS = new Set(["--resume", "-r", "--session-id", "--session", "--continue-session"]);
+const UUID_ONLY = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const SUFFIX_UUID_UNDERSCORE = /^.+_([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
+const SUFFIX_UUID_SEP = /^.+[_-]([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
+const ISO_TS_PREFIX_UNDERSCORE = /^\d{4}-\d{2}-\d{2}T[\d-]+Z_(.+)$/;
+const CODEX_ROLLOUT_PREFIX = /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}[_-](.+)$/;
+const OMP_SESSION_DIR_SEG = /^\d{4}-\d{2}-\d{2}T[\d-]+Z_[0-9A-Za-z][0-9A-Za-z_-]{7,}$/;
+const FILENAME_TS_RE = /(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})(?:-(\d{3}))?Z?/;
+const DEFAULT_FD_CACHE_TTL_MS = 1_500;
+const DEFAULT_FD_MISS_TTL_MS = 0;
+const MAX_FD_SCAN = 2048;
 
 /** Subcommands whose next word is a session id (`codex resume <id>`, `claude attach <short id>`). */
 const SUBCOMMANDS = new Set(["resume", "attach"]);
@@ -76,11 +92,161 @@ export function argvSessionId(argv: string[] | undefined): string | undefined {
   return undefined;
 }
 
+type FdSupportedHarness = "omp" | "codex" | "claude";
+
+interface FdSessionMatch {
+  id: string;
+  priority: number;
+}
+
+function normalizeFdHarness(harness: string | undefined): FdSupportedHarness | undefined {
+  const h = harness?.trim().toLowerCase();
+  if (h === "omp" || h === "codex" || h === "claude") return h;
+  if (h === "claude-code") return "claude";
+  return undefined;
+}
+
+function findLastMarker(segs: string[], marker: readonly string[], minAfter: number): number {
+  const lastStart = segs.length - minAfter - marker.length;
+  for (let i = lastStart; i >= 0; i--) {
+    let ok = true;
+    for (let j = 0; j < marker.length; j++) {
+      if (segs[i + j] !== marker[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return i;
+  }
+  return -1;
+}
+
+function matchFdSessionPath(harness: string | undefined, targetPath: string | undefined): FdSessionMatch | undefined {
+  const canon = normalizeFdHarness(harness);
+  if (!canon || typeof targetPath !== "string" || !targetPath) return undefined;
+  if (/[\0\r\n]/.test(targetPath) || targetPath.endsWith(" (deleted)")) return undefined;
+
+  const norm = targetPath.replace(/\\/g, "/");
+  let body: string;
+  if (norm.startsWith("/")) body = norm.slice(1);
+  else if (norm.startsWith("~/")) body = norm.slice(2);
+  else if (/^[A-Za-z]:\//.test(norm)) body = norm.slice(3);
+  else return undefined;
+
+  if (!body || body.endsWith("/")) return undefined;
+  const rawSegs = body.split("/");
+  if (rawSegs.some((s) => s === "." || s === "..")) return undefined;
+  const segs = rawSegs.filter((s) => s.length > 0);
+  if (segs.length < 3) return undefined;
+
+  const file = segs[segs.length - 1]!;
+
+  if (canon === "omp") {
+    // `~/.omp/run/session-owners/<id>.lock` — exclusive ownership lock (highest priority).
+    if (
+      segs.length >= 4 &&
+      segs[segs.length - 4] === ".omp" &&
+      segs[segs.length - 3] === "run" &&
+      segs[segs.length - 2] === "session-owners" &&
+      file.endsWith(".lock")
+    ) {
+      const id = file.slice(0, -".lock".length);
+      return ID.test(id) ? { id, priority: 2 } : undefined;
+    }
+
+    // `~/.omp/agent/sessions/..._<id>.jsonl` — root transcript file (never nested subagent transcripts).
+    const idx = findLastMarker(segs, [".omp", "agent", "sessions"], 1);
+    if (idx >= 0 && file.endsWith(".jsonl")) {
+      const mid = segs.slice(idx + 3, -1);
+      if (mid.some((seg) => seg === "subagents" || OMP_SESSION_DIR_SEG.test(seg))) return undefined;
+      const stem = file.slice(0, -".jsonl".length);
+      const uuidHit = SUFFIX_UUID_UNDERSCORE.exec(stem)?.[1];
+      if (uuidHit) return { id: uuidHit, priority: 1 };
+      const isoHit = ISO_TS_PREFIX_UNDERSCORE.exec(stem)?.[1];
+      if (isoHit && ID.test(isoHit)) return { id: isoHit, priority: 1 };
+      const lastUnderscore = stem.lastIndexOf("_");
+      if (lastUnderscore > 0) {
+        const tail = stem.slice(lastUnderscore + 1);
+        if (ID.test(tail)) return { id: tail, priority: 1 };
+      }
+    }
+    return undefined;
+  }
+
+  if (canon === "codex") {
+    // `~/.codex/sessions/..._<id>.jsonl` and `rollout-<timestamp>-<id>.jsonl`.
+    const idx = findLastMarker(segs, [".codex", "sessions"], 1);
+    if (idx >= 0 && file.endsWith(".jsonl")) {
+      const mid = segs.slice(idx + 2, -1);
+      if (mid.some((seg) => seg === "subagents")) return undefined;
+      const stem = file.slice(0, -".jsonl".length);
+      const uuidHit = SUFFIX_UUID_SEP.exec(stem)?.[1];
+      if (uuidHit) return { id: uuidHit, priority: 1 };
+      const rolloutHit = CODEX_ROLLOUT_PREFIX.exec(stem)?.[1];
+      if (rolloutHit && ID.test(rolloutHit)) return { id: rolloutHit, priority: 1 };
+      const isoHit = ISO_TS_PREFIX_UNDERSCORE.exec(stem)?.[1];
+      if (isoHit && ID.test(isoHit)) return { id: isoHit, priority: 1 };
+      const lastUnderscore = stem.lastIndexOf("_");
+      if (lastUnderscore > 0) {
+        const tail = stem.slice(lastUnderscore + 1);
+        if (ID.test(tail)) return { id: tail, priority: 1 };
+      }
+      if (UUID_ONLY.test(stem)) return { id: stem, priority: 1 };
+    }
+    return undefined;
+  }
+
+  // `canon === "claude"`: `~/.claude/projects/.../<id>.jsonl` (never `/subagents/`).
+  const idx = findLastMarker(segs, [".claude", "projects"], 1);
+  if (idx >= 0 && file.endsWith(".jsonl")) {
+    const mid = segs.slice(idx + 2, -1);
+    if (mid.some((seg) => seg === "subagents")) return undefined;
+    const stem = file.slice(0, -".jsonl".length);
+    if (ID.test(stem)) return { id: stem, priority: 1 };
+  }
+  return undefined;
+}
+
+function extractFilenameTimestampMs(targetPath: string): number {
+  const norm = targetPath.replace(/\\/g, "/");
+  const base = norm.slice(norm.lastIndexOf("/") + 1);
+  const m = FILENAME_TS_RE.exec(base);
+  if (!m) return 0;
+  const ts = Date.UTC(
+    Number(m[1]),
+    Number(m[2]) - 1,
+    Number(m[3]),
+    Number(m[4]),
+    Number(m[5]),
+    Number(m[6]),
+    m[7] ? Number(m[7]) : 0,
+  );
+  return Number.isFinite(ts) ? ts : 0;
+}
+
+/**
+ * Extracts a validated session id from a live process `/proc/<pid>/fd/<n>` symlink
+ * target path for `omp`, `codex`, or `claude`. Returns `undefined` for non-matching,
+ * cross-harness, subagent, deleted, or malformed/traversal paths.
+ */
+export function extractSessionIdFromFdPath(
+  harness: string | undefined,
+  targetPath: string | undefined,
+): string | undefined {
+  return matchFdSessionPath(harness, targetPath)?.id;
+}
+
 interface ClaudePidCacheEntry {
   mtimeMs: number;
   size: number;
   ino: number;
   id: string;
+}
+
+interface FdPidCacheEntry {
+  harness: FdSupportedHarness;
+  id: string | undefined;
+  expiresAt: number;
 }
 
 interface IgnoredArgvPin {
@@ -93,18 +259,58 @@ export interface SessionHintKeyOptions {
   ignoreArgvSessionPin?: boolean;
 }
 
+export interface SessionHintsOptions {
+  /** Override `process.platform` (defaults to `process.platform`). */
+  platform?: NodeJS.Platform;
+  /** Override `/proc` root directory (defaults to `"/proc"`). */
+  procRoot?: string;
+  /** Injectable wall-clock function in ms (defaults to `Date.now`). */
+  now?: () => number;
+  /** Positive hit cache TTL for `/proc/<pid>/fd` scans in ms (defaults to `1500`). */
+  fdCacheTtlMs?: number;
+  /** Optional negative miss cache TTL in ms (defaults to `0`, never caching misses). */
+  fdMissTtlMs?: number;
+  /** Injectable `readdirSync` for deterministic cross-platform tests. */
+  readdirSync?: (path: string) => string[];
+  /** Injectable `readlinkSync` for deterministic cross-platform tests. */
+  readlinkSync?: (path: string) => string;
+  /** Injectable `statSync` for target mtime tie-breaking. */
+  statSync?: (path: string) => { mtimeMs: number };
+}
+
 export class SessionHints {
   private cache = new Map<number, ClaudePidCacheEntry>();
+  private fdCache = new Map<number, FdPidCacheEntry>();
   private ignoredArgvByAgent = new Map<string, IgnoredArgvPin>();
   private ignoredArgvByPid = new Map<number, string | undefined>();
   private home: string;
-  constructor(home = homedir()) {
+  private platform: NodeJS.Platform;
+  private procRoot: string;
+  private nowFn: () => number;
+  private fdCacheTtlMs: number;
+  private fdMissTtlMs: number;
+  private readdirFn: (path: string) => string[];
+  private readlinkFn: (path: string) => string;
+  private fdStatFn: (path: string) => { mtimeMs: number };
+
+  constructor(home = homedir(), opts?: SessionHintsOptions) {
     this.home = home;
+    this.platform = opts?.platform ?? process.platform;
+    this.procRoot = opts?.procRoot ?? "/proc";
+    this.nowFn = opts?.now ?? Date.now;
+    this.fdCacheTtlMs = Math.max(0, opts?.fdCacheTtlMs ?? DEFAULT_FD_CACHE_TTL_MS);
+    this.fdMissTtlMs = Math.max(0, opts?.fdMissTtlMs ?? DEFAULT_FD_MISS_TTL_MS);
+    this.readdirFn = opts?.readdirSync ?? ((p) => readdirSync(p));
+    this.readlinkFn = opts?.readlinkSync ?? ((p) => String(readlinkSync(p)));
+    this.fdStatFn = opts?.statSync ?? ((p) => statSync(p));
   }
 
-  /** Forces the next `claudeSession(pid)` lookup to re-stat and re-read from disk. */
+  /** Forces the next `claudeSession(pid)` and `fdSession(..., pid)` lookups to re-read from OS/disk. */
   invalidatePid(pid: number | undefined): void {
-    if (pid) this.cache.delete(pid);
+    if (pid) {
+      this.cache.delete(pid);
+      this.fdCache.delete(pid);
+    }
   }
 
   /**
@@ -117,6 +323,7 @@ export class SessionHints {
     if (pid) {
       this.ignoredArgvByPid.set(pid, argvId);
       this.cache.delete(pid);
+      this.fdCache.delete(pid);
     }
   }
 
@@ -185,6 +392,114 @@ export class SessionHints {
   }
 
   /**
+   * Live session id held open by process `pid` via Linux `/proc/<pid>/fd` symlinks
+   * (`omp` session-owner `.lock` or `.jsonl`, `codex` `.jsonl`, `claude` `.jsonl`).
+   */
+  fdSession(harness: string | undefined, pid: number | undefined): string | undefined {
+    const canon = normalizeFdHarness(harness);
+    if (!canon || !pid || !Number.isInteger(pid) || pid <= 0) return undefined;
+    if (this.platform !== "linux") return undefined;
+
+    const nowMs = this.nowFn();
+    const cached = this.fdCache.get(pid);
+    if (cached && cached.harness === canon && nowMs < cached.expiresAt) {
+      return cached.id;
+    }
+
+    const fdDir = join(this.procRoot, String(pid), "fd");
+    let rawEntries: string[];
+    try {
+      rawEntries = this.readdirFn(fdDir);
+    } catch {
+      if (this.fdMissTtlMs > 0) {
+        this.fdCache.set(pid, { harness: canon, id: undefined, expiresAt: nowMs + this.fdMissTtlMs });
+      } else {
+        this.fdCache.delete(pid);
+      }
+      return undefined;
+    }
+
+    const fds = rawEntries
+      .filter((entry) => /^\d+$/.test(entry))
+      .map((entry) => ({ name: entry, num: Number.parseInt(entry, 10) }))
+      .sort((a, b) => a.num - b.num);
+
+    const limit = Math.min(fds.length, MAX_FD_SCAN);
+    let topPriority = 0;
+    const topMatches: Array<{ id: string; target: string; fdNum: number }> = [];
+
+    for (let i = 0; i < limit; i++) {
+      const fd = fds[i]!;
+      let target: string;
+      try {
+        target = this.readlinkFn(join(fdDir, fd.name));
+      } catch {
+        continue;
+      }
+      const match = matchFdSessionPath(canon, target);
+      if (!match) continue;
+      if (match.priority > topPriority) {
+        topPriority = match.priority;
+        topMatches.length = 0;
+        topMatches.push({ id: match.id, target, fdNum: fd.num });
+      } else if (match.priority === topPriority) {
+        topMatches.push({ id: match.id, target, fdNum: fd.num });
+      }
+    }
+
+    let id: string | undefined;
+    if (topMatches.length === 1) {
+      id = topMatches[0]!.id;
+    } else if (topMatches.length > 1) {
+      let best = topMatches[0]!;
+      let bestMtime = -1;
+      let bestTs = extractFilenameTimestampMs(best.target);
+      try {
+        const st = this.fdStatFn(best.target);
+        if (Number.isFinite(st.mtimeMs)) bestMtime = st.mtimeMs;
+      } catch {
+        bestMtime = -1;
+      }
+      for (let i = 1; i < topMatches.length; i++) {
+        const cand = topMatches[i]!;
+        let candMtime = -1;
+        try {
+          const st = this.fdStatFn(cand.target);
+          if (Number.isFinite(st.mtimeMs)) candMtime = st.mtimeMs;
+        } catch {
+          candMtime = -1;
+        }
+        const candTs = extractFilenameTimestampMs(cand.target);
+        const better =
+          candMtime !== bestMtime
+            ? candMtime > bestMtime
+            : candTs !== bestTs
+              ? candTs > bestTs
+              : cand.fdNum > best.fdNum;
+        if (better) {
+          best = cand;
+          bestMtime = candMtime;
+          bestTs = candTs;
+        }
+      }
+      id = best.id;
+    }
+
+    if (id) {
+      if (this.fdCacheTtlMs > 0) {
+        this.fdCache.set(pid, { harness: canon, id, expiresAt: nowMs + this.fdCacheTtlMs });
+      } else {
+        this.fdCache.delete(pid);
+      }
+    } else if (this.fdMissTtlMs > 0) {
+      this.fdCache.set(pid, { harness: canon, id: undefined, expiresAt: nowMs + this.fdMissTtlMs });
+    } else {
+      this.fdCache.delete(pid);
+    }
+    return id;
+  }
+
+  /**
    * Uniflo key (`<harness>:<id>`) for an agent, or undefined.
    * `harness` is the Uniflo harness id (claude, omp, codex…).
    */
@@ -197,6 +512,8 @@ export class SessionHints {
     if (!harness) return undefined;
     const liveClaude = harness === "claude" ? this.claudeSession(pid) : undefined;
     if (liveClaude) return `${harness}:${liveClaude}`;
+    const liveFd = this.fdSession(harness, pid);
+    if (liveFd) return `${harness}:${liveFd}`;
     if (opts?.ignoreArgvSessionPin) return undefined;
     const argvId = argvSessionId(argv);
     if (!argvId || this.isArgvPinIgnored(opts?.agentKey, pid, argvId)) return undefined;
@@ -206,6 +523,7 @@ export class SessionHints {
   /** Drops entries of processes that are gone. */
   prune(live: Set<number>, liveAgentKeys?: Set<string>): void {
     for (const pid of this.cache.keys()) if (!live.has(pid)) this.cache.delete(pid);
+    for (const pid of this.fdCache.keys()) if (!live.has(pid)) this.fdCache.delete(pid);
     for (const pid of this.ignoredArgvByPid.keys()) if (!live.has(pid)) this.ignoredArgvByPid.delete(pid);
     for (const [agentKey, rec] of this.ignoredArgvByAgent.entries()) {
       const agentGone = liveAgentKeys ? !liveAgentKeys.has(agentKey) : false;

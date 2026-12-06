@@ -18,6 +18,7 @@ export interface MobileClassifiedAttachments {
 }
 
 const URL_SCHEME_RE = /^(?:https?:\/\/|blob:|data:|pocket-local:\/\/)/i;
+const MOBILE_GLOB_OR_TEMPLATE_RE = /[*?{}<>]|\$(?:[A-Za-z_][A-Za-z0-9_]*|\{)/;
 
 /** Extracts a clean local path from a chat attachment line. */
 export function cleanMobileAttachmentLine(line: string): string {
@@ -57,13 +58,13 @@ export function cleanMobileAttachmentLine(line: string): string {
 /** True when a file path or attachment line points to a supported video file. */
 export function isMobileVideoPath(raw: string): boolean {
   const cleaned = cleanMobileAttachmentLine(raw);
-  return Boolean(cleaned && MOBILE_VIDEO_EXT_RE.test(cleaned));
+  return Boolean(cleaned && MOBILE_VIDEO_EXT_RE.test(cleaned) && !MOBILE_GLOB_OR_TEMPLATE_RE.test(cleaned));
 }
 
 /** Extracts video metadata from an attachment line, or `null` if it is not a video path. */
 export function extractMobileVideoAttachment(line: string): MobileVideoAttachment | null {
   const cleaned = cleanMobileAttachmentLine(line);
-  if (!cleaned || !MOBILE_VIDEO_EXT_RE.test(cleaned)) return null;
+  if (!cleaned || !MOBILE_VIDEO_EXT_RE.test(cleaned) || MOBILE_GLOB_OR_TEMPLATE_RE.test(cleaned)) return null;
   const name = cleaned.split(/[\\/]/).filter(Boolean).pop() || cleaned;
   const extMatch = /\.([a-z0-9]+)$/i.exec(name);
   return {
@@ -91,7 +92,10 @@ export function classifyMobileAttachmentLines(lines: readonly string[]): MobileC
       continue;
     }
     const cleaned = cleanMobileAttachmentLine(line);
-    if (MOBILE_IMAGE_EXT_RE.test(cleaned) || /^\[(?:Image|image|图片)\s*#?\d*\]$/i.test(line.trim())) {
+    if (
+      (MOBILE_IMAGE_EXT_RE.test(cleaned) && !MOBILE_GLOB_OR_TEMPLATE_RE.test(cleaned)) ||
+      /^\[(?:Image|image|图片)\s*#?\d*\]$/i.test(line.trim())
+    ) {
       images.push(line);
     } else if (/^\[(?:Video|video|视频)\s*#?\d*\]$/i.test(line.trim())) {
       // Placeholder tags are suppressed when real video paths are present; caller checks `videos.length`.

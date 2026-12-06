@@ -342,6 +342,8 @@ const ELLIPSIS_SEGMENT_RE = /(?:^|[\\/])(?:\.{3,}|…)/;
 const DEVICE_PATH_RE = /^\/(?:data\/local\/tmp|data\/data|data\/user|sdcard|storage\/emulated|storage\/self|mnt\/sdcard)(?:\/|$)/i;
 /** HTTP API routes quoted in prose (`/v1/public/...png`, `/api/x.png`): not files on disk. */
 const API_ROUTE_RE = /^\/(?:v\d+|api)\//i;
+/** Shell globs or template placeholders (`/tutorials/*.MP4`, `dist/**\/*.mp4`, `a_?.png`, `assets/{a,b}.png`, `$DIR/out.mp4`). */
+const GLOB_OR_TEMPLATE_PATH_RE = /[*?{}<>]|\$(?:[A-Za-z_][A-Za-z0-9_]*|\{)/;
 
 /**
  * Normalizes a local file path or `file://` URI into a plain OS filesystem path.
@@ -371,11 +373,12 @@ export function normalizeFileUriPath(raw: string): string {
 
 /** Whether a cleaned target could plausibly be a local video file on the agent's computer. */
 export function isRenderableVideoTarget(target: string): boolean {
-  const t = target.replace(/^file:\/\//i, "");
+  const t = /^file:\/\//i.test(target) ? normalizeFileUriPath(target) : target;
   if (!VIDEO_EXT_RE.test(t)) return false;
   if (ELLIPSIS_SEGMENT_RE.test(t)) return false;
   if (DEVICE_PATH_RE.test(t)) return false;
   if (API_ROUTE_RE.test(t)) return false;
+  if (GLOB_OR_TEMPLATE_PATH_RE.test(t)) return false;
   return true;
 }
 
@@ -648,10 +651,11 @@ export function parseMessageVideoSegments(
 
 /** Whether a cleaned target could plausibly be an image file on the agent's computer. */
 export function isRenderableImageTarget(target: string): boolean {
-  const t = target.replace(/^file:\/\//i, "");
+  const t = /^file:\/\//i.test(target) ? normalizeFileUriPath(target) : target;
   if (ELLIPSIS_SEGMENT_RE.test(t)) return false;
   if (DEVICE_PATH_RE.test(t)) return false;
   if (API_ROUTE_RE.test(t)) return false;
+  if (GLOB_OR_TEMPLATE_PATH_RE.test(t)) return false;
   return true;
 }
 

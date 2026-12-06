@@ -18,7 +18,14 @@ import { copyToClipboard, detectPlatform, openExternalUrl } from "../lib/bridge"
 import { hasFileJumpModifier, openAgentFileTarget } from "../lib/openFileTarget";
 import { setConfig, useClientConfig } from "../lib/config";
 import { recordMeasuredTerminalCellCss } from "../lib/terminalGrid";
-import { attachTerminalImeBridge, chunkTerminalInputPayload, isImeKeyEvent } from "../lib/terminalIme";
+import {
+  attachTerminalImeBridge,
+  chunkTerminalInputPayload,
+  isImeKeyEvent,
+  patchXtermCompositionHelper,
+  shouldResetTerminalImeOnKeyDown,
+  type XtermCompositionHelperLike,
+} from "../lib/terminalIme";
 import {
   computeVerticalCenterMarginPx,
   createTerminalWheelController,
@@ -2531,15 +2538,9 @@ export function TerminalSurface({
       },
     );
     const compHelper = (
-      term as unknown as { _core?: { _compositionHelper?: { updateCompositionElements?: (re?: boolean) => void } } }
+      term as unknown as { _core?: { _compositionHelper?: XtermCompositionHelperLike } }
     )._core?._compositionHelper;
-    if (compHelper && typeof compHelper.updateCompositionElements === "function") {
-      const origUpdate = compHelper.updateCompositionElements.bind(compHelper);
-      compHelper.updateCompositionElements = (recursed?: boolean) => {
-        origUpdate(recursed);
-        imeBridge.syncCompositionOverlay();
-      };
-    }
+    patchXtermCompositionHelper(compHelper, imeBridge);
     const onHostCaptureScroll = () => {
       if (hostEl.scrollLeft !== 0) hostEl.scrollLeft = 0;
     };
@@ -2605,6 +2606,17 @@ export function TerminalSurface({
         if (IS_MAC || e.shiftKey || e.altKey || !/^[a-z]$/i.test(e.key)) {
           if (e.key === "Enter") e.preventDefault();
           return false;
+        }
+      }
+      if (shouldResetTerminalImeOnKeyDown(e)) {
+        if (compHelper?._isSendingComposition) {
+          window.setTimeout(() => {
+            if (alive && !compHelper._isSendingComposition && !imeBridge.isComposing()) {
+              imeBridge.resetBuffer();
+            }
+          }, 0);
+        } else {
+          imeBridge.resetBuffer();
         }
       }
 

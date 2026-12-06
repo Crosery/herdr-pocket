@@ -691,6 +691,37 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
   );
 });
 
+/**
+ * Measure the actual live workspace stage container (respecting collapsed left rails and open
+ * right Files/Git drawers) before falling back to window heuristics so frame #1 matches 1:1.
+ */
+function measureDesktopBrowserStageViewport(): { width: number; height: number; dpr: number } | undefined {
+  if (typeof window === "undefined" || window.innerWidth < 480 || window.innerHeight < 360) {
+    return undefined;
+  }
+  const stageEl =
+    typeof document !== "undefined"
+      ? (document.querySelector(".aib-stage-wrap") ??
+          document.querySelector(".v3-pane-body") ??
+          document.querySelector(".v3-work-stage") ??
+          document.querySelector(".shell-main"))
+      : null;
+  const rect = stageEl?.getBoundingClientRect();
+  const isDirectStage = Boolean(stageEl?.classList.contains("aib-stage-wrap"));
+  const rawW = rect && rect.width >= 320 ? rect.width : window.innerWidth - 260;
+  const rawH =
+    rect && rect.height >= 240
+      ? isDirectStage
+        ? rect.height
+        : Math.max(240, rect.height - 76)
+      : window.innerHeight - 130;
+  return {
+    width: Math.max(640, Math.min(3840, Math.round(rawW))),
+    height: Math.max(420, Math.min(2160, Math.round(rawH))),
+    dpr: 1,
+  };
+}
+
 export function BrowserSpacesHub({
   previewSpaces,
   disabledHostNames,
@@ -1450,16 +1481,7 @@ export function BrowserSpacesHub({
           // Non-fatal: fall back to hostd headless Chromium if CEF fails to start.
         }
       }
-      // Pre-size the new browser tab to match the live desktop stage dimensions so the first frame
-      // never lands at a mismatched 1280x820 viewport (eliminating the 62% fill-ratio flash/jump).
-      const initialViewport =
-        typeof window !== "undefined" && window.innerWidth >= 480 && window.innerHeight >= 360
-          ? {
-              width: Math.max(640, Math.min(3840, Math.round(window.innerWidth - 260))),
-              height: Math.max(420, Math.min(2160, Math.round(window.innerHeight - 130))),
-              dpr: createTargetIsStrictLocalHost ? Math.min(2, Math.max(1, window.devicePixelRatio || 1)) : 1,
-            }
-          : undefined;
+      const initialViewport = measureDesktopBrowserStageViewport();
       // When syncing local browser cookies into a fresh local space, open at about:blank first,
       // hydrate full ["*"] cookies strictly over local loopback from Rust, then navigate.
       const initialOpenUrl = shouldInherit && url !== "about:blank" ? "about:blank" : url;

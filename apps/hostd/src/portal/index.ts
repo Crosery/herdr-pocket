@@ -190,6 +190,8 @@ interface PortalWatcher {
   effectiveMaxWidth: number;
   slowStreak: number;
   fastStreak: number;
+  lastAbrChangeAt: number;
+  initialCaptureTimer?: NodeJS.Timeout;
 }
 
 export class PortalManager {
@@ -1325,15 +1327,20 @@ export class PortalManager {
           const rtt = Math.max(1, now - sentAt);
           w.rttEwmaMs = w.rttEwmaMs > 0 ? Math.round(w.rttEwmaMs * 0.7 + rtt * 0.3) : rtt;
           let abrChanged = false;
-          if (rtt > 105) {
+          const isHighFpsLocal = w.fps >= 60;
+          const slowThresholdMs = isHighFpsLocal ? 180 : 105;
+          const slowStreakNeed = isHighFpsLocal ? 5 : 3;
+          const abrCooldownMs = 4_000;
+          if (rtt > slowThresholdMs) {
             w.slowStreak += 1;
             w.fastStreak = 0;
-            if (w.slowStreak >= 3) {
+            if (w.slowStreak >= slowStreakNeed && now - w.lastAbrChangeAt >= abrCooldownMs) {
               const nextQ = Math.max(38, w.effectiveQuality - 10);
               const nextW = Math.max(960, Math.round(w.effectiveMaxWidth * 0.82));
               if (nextQ !== w.effectiveQuality || nextW !== w.effectiveMaxWidth) {
                 w.effectiveQuality = nextQ;
                 w.effectiveMaxWidth = nextW;
+                w.lastAbrChangeAt = now;
                 abrChanged = true;
               }
               w.slowStreak = 0;
@@ -1341,12 +1348,13 @@ export class PortalManager {
           } else if (rtt < 55) {
             w.fastStreak += 1;
             w.slowStreak = 0;
-            if (w.fastStreak >= 8) {
+            if (w.fastStreak >= 8 && now - w.lastAbrChangeAt >= abrCooldownMs) {
               const nextQ = Math.min(w.quality, w.effectiveQuality + 6);
               const nextW = Math.min(w.maxWidth, Math.round(w.effectiveMaxWidth * 1.12));
               if (nextQ !== w.effectiveQuality || nextW !== w.effectiveMaxWidth) {
                 w.effectiveQuality = nextQ;
                 w.effectiveMaxWidth = nextW;
+                w.lastAbrChangeAt = now;
                 abrChanged = true;
               }
               w.fastStreak = 0;
@@ -1559,6 +1567,7 @@ export class PortalManager {
       effectiveMaxWidth: maxWidth,
       slowStreak: 0,
       fastStreak: 0,
+      lastAbrChangeAt: 0,
     };
     this.streamWatchers.set(streamId, entry);
     this.ensureWindowDeltaWatcher();
@@ -1569,15 +1578,22 @@ export class PortalManager {
       const item = this.items.get(pid);
       if (item?.kind === "browser") {
         const sess = this.resolveBrowserSession(pid);
-        if (sess) {
-          void sess.updateScreencastConfig({ maxWidth, quality });
-        }
         if (!sess?.getLatestFrame()) {
-          void this.captureFrame(pid)
-            .then(({ frame }) => {
-              if (frame && this.streamWatchers.has(streamId)) this.sendFrameToWatcher(entry, frame, false);
-            })
-            .catch(() => {});
+          // Give live Page.startScreencast a brief window to deliver frame #1 before falling back
+          // to synchronous Page.captureScreenshot (avoids 3s captureChain stalls on open).
+          entry.initialCaptureTimer = setTimeout(() => {
+            entry.initialCaptureTimer = undefined;
+            if (this.streamWatchers.get(streamId) !== entry) return;
+            if (entry.lastSentSeq > 0 || this.resolveBrowserSession(pid)?.getLatestFrame()) return;
+            void this.captureFrame(pid)
+              .then(({ frame }) => {
+                if (frame && this.streamWatchers.get(streamId) === entry && entry.lastSentSeq === 0) {
+                  this.sendFrameToWatcher(entry, frame, false);
+                }
+              })
+              .catch(() => {});
+          }, 250);
+          entry.initialCaptureTimer.unref?.();
         }
       } else if (item?.kind === "window" && (!item.egoSpace || item.windowId)) {
         this.startWindowWatcherLoop(streamId, entry);
@@ -1612,6 +1628,7 @@ export class PortalManager {
     this.streamWatchers.delete(streamId);
     if (w.timer) clearTimeout(w.timer);
     if (w.heartbeatTimer) clearInterval(w.heartbeatTimer);
+    if (w.initialCaptureTimer) clearTimeout(w.initialCaptureTimer);
     w.offBrowser?.();
   }
 

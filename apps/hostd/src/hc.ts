@@ -12,7 +12,7 @@ import {
   type TerminalDisplay,
 } from "@herdr-pocket/protocol";
 import { base, cleanTitle, debounce, lineSplitter, run } from "./util.ts";
-import { HcScreens, type ScreenLines, type ScreenSnapshot } from "./hcscreen.ts";
+import { HcScreens, type PasteOptions, type ScreenLines, type ScreenSnapshot } from "./hcscreen.ts";
 import { defaultHcBin, programName } from "./platform.ts";
 
 /** Subset of a herdr-core (`hc`) terminal object we rely on. */
@@ -1547,7 +1547,7 @@ export class HcAdapter extends EventEmitter {
     }
   }
 
-  async send(address: string, text: string, enter = true, opts?: { clearPrompt?: boolean }): Promise<void> {
+  async send(address: string, text: string, enter = true, opts?: PasteOptions): Promise<void> {
     if (enter) {
       // Panels (/status, /config, /usage), full-screen viewers (/swarm board, transcripts),
       // and OS pagers (less/man) swallow pasted text; close up to 3 overlay levels quickly.
@@ -1557,8 +1557,11 @@ export class HcAdapter extends EventEmitter {
       }
     }
     const t = this.terminals.get(address);
+    const harness = opts?.harness?.trim() || (t ? HcAdapter.harness(t) : undefined);
+    const pasteOpts: PasteOptions | undefined =
+      opts || harness ? { ...opts, ...(harness ? { harness } : {}) } : undefined;
     try {
-      await this.screens.paste(address, text, t?.cols, t?.rows, enter, opts);
+      await this.screens.paste(address, text, t?.cols, t?.rows, enter, pasteOpts);
       return;
     } catch {
       /* remote / non-attachable fallback below */
