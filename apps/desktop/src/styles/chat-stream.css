@@ -140,8 +140,26 @@
   color: color-mix(in srgb, var(--ink) 84%, var(--muted));
 }
 
+.t3-thought-detail .md-ul,
+.t3-thought-detail .md-ol {
+  margin: 1px 0;
+  padding-left: 18px;
+  gap: 2px;
+}
+
 .t3-thought-detail .md-li {
   gap: 6px;
+  line-height: 1.5;
+}
+
+.t3-thought-detail .md-li::marker {
+  color: var(--faint);
+}
+
+.t3-thought-detail .md-h {
+  margin: 4px 0 1px;
+  font-size: 1em;
+  color: color-mix(in srgb, var(--ink) 80%, var(--muted));
 }
 
 .t3-thought-detail .md-dot {

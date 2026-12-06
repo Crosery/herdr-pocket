@@ -1276,6 +1276,37 @@ export function FileTree({
 
 // File viewer -------------------------------------------------------------------
 
+const mdRelativeAssetCache = new Map<string, Promise<string | null>>();
+
+function fetchCachedMarkdownAsset(
+  deviceId: string,
+  agentKey: string,
+  relPath: string,
+  cwd?: string,
+): Promise<string | null> {
+  const cacheKey = `${deviceId}\u0000${cwd ?? ""}\u0000${relPath}`;
+  const existing = mdRelativeAssetCache.get(cacheKey);
+  if (existing) return existing;
+  const req = rpcCall(deviceId, "files.read", {
+    agent: agentKey,
+    path: relPath,
+    ...(cwd ? { cwd } : {}),
+  })
+    .then((res) => {
+      if (res?.base64 && res.mime?.startsWith("image/") && !res.mime.toLowerCase().includes("svg")) {
+        return `data:${res.mime};base64,${res.base64}`;
+      }
+      return null;
+    })
+    .catch(() => null);
+  if (mdRelativeAssetCache.size >= 64) {
+    const oldest = mdRelativeAssetCache.keys().next().value;
+    if (oldest !== undefined) mdRelativeAssetCache.delete(oldest);
+  }
+  mdRelativeAssetCache.set(cacheKey, req);
+  return req;
+}
+
 type ReadResult = RpcResult<"files.read">;
 
 export interface FileViewerHeadState {
@@ -1434,6 +1465,20 @@ export function FileViewer({
   };
   const isRelWorkspaceTarget = !/^(\/|~\/|~|[A-Za-z]:[\\/])/.test(tab.path);
   const localTargetPath = agentCwd && isRelWorkspaceTarget ? tab.path : tab.absPath || tab.path;
+  const resolveMarkdownAssetUrl = useCallback(
+    (relPath: string): string | null => {
+      if (!isLocalOwner || !native.available()) return null;
+      return native.localFileStreamUrl(relPath, agentCwd);
+    },
+    [agentCwd, isLocalOwner],
+  );
+  const loadMarkdownRelativeAsset = useCallback(
+    (relPath: string): Promise<string | null> => {
+      if (!agentDeviceId || !agentKey) return Promise.resolve(null);
+      return fetchCachedMarkdownAsset(agentDeviceId, agentKey, relPath, agentCwd);
+    },
+    [agentCwd, agentDeviceId, agentKey],
+  );
   const localStreamUrl = useMemo(() => {
     if (!isLocalOwner || !(isDirectStreamMedia || isDirectFetchBinary) || streamError) return null;
     return native.localFileStreamUrl(localTargetPath, agentCwd);
@@ -2766,7 +2811,14 @@ export function FileViewer({
           </div>
         ) : preview && isMd ? (
           <div className="viewer-md">
-            <RichMarkdown text={text} onOpenFile={(target) => void openAgentFileTarget(agent, target)} />
+            <RichMarkdown
+              text={text}
+              variant="document"
+              basePath={tab.path}
+              resolveAssetUrl={resolveMarkdownAssetUrl}
+              loadRelativeAsset={loadMarkdownRelativeAsset}
+              onOpenFile={(target) => void openAgentFileTarget(agent, target)}
+            />
           </div>
         ) : preview && isSvg ? (
           <PocketImageViewer

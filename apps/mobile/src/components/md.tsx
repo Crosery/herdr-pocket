@@ -15,7 +15,15 @@ import { AstRenderer, MarkdownIt, parser, renderRules } from "react-native-markd
 import { detectCodeLanguage, tokenizeCodeLine, type SyntaxTokenKind } from "../lib/codeHighlight";
 import { isSafeMarkdownLink, preprocessMarkdownFileLinks } from "../lib/fileLinks";
 import { fixCjkEmphasis } from "../lib/markdown";
-import { normalizeMarkdownHtml, stripStrayHtmlTags } from "../lib/markdownHtml";
+import {
+  decodeHtmlEntities,
+  normalizeMarkdownHtml,
+  parseGitHubAlertHeading,
+  parseTaskListMarker,
+  splitMarkdownDetailsBlocks,
+  stripStrayHtmlTags,
+  type GitHubAlertKind,
+} from "../lib/markdownHtml";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, type Palette } from "../theme/tokens";
 
@@ -243,6 +251,172 @@ const CodeFenceBlock = memo(function CodeFenceBlock({
   );
 });
 
+const ALERT_META: Record<
+  GitHubAlertKind,
+  { label: string; icon: React.ComponentProps<typeof MaterialCommunityIcons>["name"] }
+> = {
+  note: { label: "说明", icon: "information-outline" },
+  tip: { label: "提示", icon: "lightbulb-on-outline" },
+  important: { label: "重要", icon: "alert-circle-outline" },
+  warning: { label: "注意", icon: "alert-outline" },
+  caution: { label: "警告", icon: "alert-octagon-outline" },
+};
+
+const GitHubAlertCard = memo(function GitHubAlertCard({
+  kind,
+  children,
+}: {
+  kind: GitHubAlertKind;
+  children: React.ReactNode;
+}) {
+  const p = usePalette();
+  const meta = ALERT_META[kind];
+  const tone =
+    kind === "tip"
+      ? { fg: p.mint, bg: p.mintContainer }
+      : kind === "warning"
+        ? { fg: p.warn, bg: p.warnContainer }
+        : kind === "caution"
+          ? { fg: p.error, bg: p.errorContainer }
+          : kind === "important"
+            ? { fg: p.primary, bg: p.accentContainer }
+            : { fg: p.accentText, bg: p.accentContainer };
+  return (
+    <View
+      style={{
+        marginVertical: 6,
+        paddingHorizontal: 12,
+        paddingVertical: 8,
+        borderLeftWidth: 3,
+        borderLeftColor: tone.fg,
+        borderTopRightRadius: radius.md,
+        borderBottomRightRadius: radius.md,
+        backgroundColor: tone.bg,
+        gap: 4,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <MaterialCommunityIcons name={meta.icon} size={14} color={tone.fg} />
+        <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: tone.fg }}>{meta.label}</Text>
+      </View>
+      <View>{children}</View>
+    </View>
+  );
+});
+
+const TaskItemRow = memo(function TaskItemRow({
+  checked,
+  children,
+}: {
+  checked: boolean;
+  children: React.ReactNode;
+}) {
+  const p = usePalette();
+  return (
+    <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8, marginVertical: 2 }}>
+      <MaterialCommunityIcons
+        name={checked ? "checkbox-marked" : "checkbox-blank-outline"}
+        size={17}
+        color={checked ? p.primary : p.muted}
+        style={{ marginTop: 2 }}
+      />
+      <View style={{ flex: 1, minWidth: 0 }}>{children}</View>
+    </View>
+  );
+});
+
+const DetailsDisclosureCard = memo(function DetailsDisclosureCard({
+  summary,
+  body,
+  defaultOpen,
+  style,
+  onLinkPress,
+}: {
+  summary: string;
+  body: string;
+  defaultOpen: boolean;
+  style: StyleMap;
+  onLinkPress?: MdLinkPressHandler;
+}) {
+  const p = usePalette();
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <View
+      style={{
+        marginVertical: 6,
+        borderRadius: radius.md,
+        borderWidth: 1,
+        borderColor: p.lineSoft,
+        backgroundColor: p.dark ? p.surface : p.surface2,
+        overflow: "hidden",
+      }}
+    >
+      <Pressable
+        onPress={() => setOpen((v) => !v)}
+        style={({ pressed }) => ({
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          paddingHorizontal: 10,
+          paddingVertical: 8,
+          backgroundColor: pressed ? p.surface3 : p.dark ? p.surface2 : p.surface,
+        })}
+      >
+        <MaterialCommunityIcons
+          name={open ? "chevron-down" : "chevron-right"}
+          size={16}
+          color={p.accentText}
+        />
+        <Text
+          style={{
+            flex: 1,
+            fontFamily: fonts.bodyBold,
+            fontSize: 13.5,
+            color: p.ink,
+          }}
+        >
+          {summary}
+        </Text>
+      </Pressable>
+      {open && body ? (
+        <View
+          style={{
+            paddingHorizontal: 10,
+            paddingVertical: 8,
+            borderTopWidth: 1,
+            borderTopColor: p.lineSoft,
+          }}
+        >
+          <Md style={style} onLinkPress={onLinkPress}>
+            {body}
+          </Md>
+        </View>
+      ) : null}
+    </View>
+  );
+});
+
+interface MdAstNode {
+  key: string;
+  type?: string;
+  content?: string;
+  sourceInfo?: string;
+  info?: string;
+  children?: MdAstNode[];
+}
+
+function extractFirstLeafText(node: MdAstNode | undefined): string {
+  if (!node) return "";
+  if (typeof node.content === "string" && node.content.length > 0) return node.content;
+  if (Array.isArray(node.children)) {
+    for (const ch of node.children) {
+      const t = extractFirstLeafText(ch);
+      if (t) return t;
+    }
+  }
+  return "";
+}
+
 // Exported by the library but missing from its type declarations.
 const lib = MarkdownDisplay as unknown as { styles: StyleMap; removeTextStyleProps: (s: object) => object };
 const Renderer = AstRenderer as unknown as new (
@@ -261,14 +435,87 @@ const PARSER = MarkdownIt({ typographer: true });
 PARSER.validateLink = isSafeMarkdownLink;
 const RULES = {
   ...renderRules,
-  fence: (node: { key: string; content?: string; sourceInfo?: string; info?: string }) => (
+  fence: (node: MdAstNode) => (
     <CodeFenceBlock key={node.key} content={node.content ?? ""} info={node.sourceInfo ?? node.info} />
   ),
-  code_block: (node: { key: string; content?: string; sourceInfo?: string; info?: string }) => (
+  code_block: (node: MdAstNode) => (
     <CodeFenceBlock key={node.key} content={node.content ?? ""} info={node.sourceInfo ?? node.info} />
   ),
-  html_inline: (node: { key: string; content?: string }, _children: unknown, _parent: unknown, styles: StyleMap, inheritedStyles: object = {}) => {
-    const clean = stripStrayHtmlTags(node.content ?? "");
+  blockquote: (
+    node: MdAstNode,
+    children: React.ReactNode,
+    parent: unknown,
+    styles: StyleMap,
+  ) => {
+    const firstText = extractFirstLeafText(node.children?.[0]);
+    const alert = parseGitHubAlertHeading(firstText);
+    if (alert) {
+      return (
+        <GitHubAlertCard key={node.key} kind={alert.kind}>
+          {children}
+        </GitHubAlertCard>
+      );
+    }
+    return (renderRules.blockquote as unknown as (n: unknown, c: unknown, p: unknown, s: StyleMap) => React.ReactNode)(
+      node,
+      children,
+      parent,
+      styles,
+    );
+  },
+  list_item: (
+    node: MdAstNode,
+    children: React.ReactNode,
+    parent: unknown,
+    styles: StyleMap,
+    inheritedStyles: object = {},
+  ) => {
+    const firstText = extractFirstLeafText(node.children?.[0]);
+    const task = parseTaskListMarker(firstText);
+    if (task) {
+      return (
+        <TaskItemRow key={node.key} checked={task.checked}>
+          {children}
+        </TaskItemRow>
+      );
+    }
+    return (
+      renderRules.list_item as unknown as (
+        n: unknown,
+        c: unknown,
+        p: unknown,
+        s: StyleMap,
+        i: object,
+      ) => React.ReactNode
+    )(node, children, parent, styles, inheritedStyles);
+  },
+  text: (
+    node: MdAstNode,
+    _children: unknown,
+    parent: MdAstNode[],
+    styles: StyleMap,
+    inheritedStyles: object = {},
+  ) => {
+    let content = node.content ?? "";
+    const inBlockquote = Array.isArray(parent) && parent.some((p) => p?.type === "blockquote");
+    if (inBlockquote) {
+      const alert = parseGitHubAlertHeading(content);
+      if (alert) content = alert.rest;
+    }
+    const inListItem = Array.isArray(parent) && parent.some((p) => p?.type === "list_item");
+    if (inListItem) {
+      const task = parseTaskListMarker(content);
+      if (task) content = task.rest;
+    }
+    if (!content) return null;
+    return (
+      <Text key={node.key} style={[inheritedStyles, styles.text]}>
+        {content}
+      </Text>
+    );
+  },
+  html_inline: (node: MdAstNode, _children: unknown, _parent: unknown, styles: StyleMap, inheritedStyles: object = {}) => {
+    const clean = decodeHtmlEntities(stripStrayHtmlTags(node.content ?? ""));
     if (!clean) return null;
     return (
       <Text key={node.key} style={[inheritedStyles, styles.text]}>
@@ -276,8 +523,8 @@ const RULES = {
       </Text>
     );
   },
-  html_block: (node: { key: string; content?: string }, _children: unknown, _parent: unknown, styles: StyleMap, inheritedStyles: object = {}) => {
-    const clean = stripStrayHtmlTags(node.content ?? "").trim();
+  html_block: (node: MdAstNode, _children: unknown, _parent: unknown, styles: StyleMap, inheritedStyles: object = {}) => {
+    const clean = decodeHtmlEntities(stripStrayHtmlTags(node.content ?? "")).trim();
     if (!clean) return null;
     return (
       <Text key={node.key} style={[inheritedStyles, styles.text]}>
@@ -286,7 +533,7 @@ const RULES = {
     );
   },
 };
-const IMAGE_HANDLERS = ["data:image/png;base64", "data:image/gif;base64", "data:image/jpeg;base64", "https://", "http://"];
+const IMAGE_HANDLERS = ["data:image/png;base64", "data:image/gif;base64", "data:image/jpeg;base64", "data:image/webp;base64", "https://", "http://"];
 const TOO_LONG = <Text key="dotdotdot">...</Text>;
 
 const compiledStyles = new WeakMap<object, StyleMap>();
@@ -359,10 +606,41 @@ export const Md = memo(function Md({
   style: StyleMap;
   onLinkPress?: MdLinkPressHandler;
 }): React.ReactNode {
-  // The library's declarations type the render callback as taking one node; it gets the node list, as <Markdown> passes it.
+  const p = usePalette();
+  const segments = useMemo(() => splitMarkdownDetailsBlocks(children), [children]);
   const render = rendererFor(style, onLinkPress).render as unknown as Parameters<typeof parser>[1];
-  const prepared = preprocessMarkdownFileLinks(
-    fixCjkEmphasis(normalizeMarkdownHtml(normalizeTruncatedMarkers(children))),
+
+  if (segments.length === 1 && segments[0]!.kind === "markdown") {
+    const prepared = preprocessMarkdownFileLinks(
+      fixCjkEmphasis(normalizeMarkdownHtml(normalizeTruncatedMarkers(children), { dark: p.dark })),
+    );
+    return parser(prepared, render, PARSER);
+  }
+
+  return (
+    <View>
+      {segments.map((seg, idx) =>
+        seg.kind === "details" ? (
+          <DetailsDisclosureCard
+            key={`det-${idx}`}
+            summary={seg.summary}
+            body={seg.body}
+            defaultOpen={seg.defaultOpen}
+            style={style}
+            onLinkPress={onLinkPress}
+          />
+        ) : (
+          <View key={`md-${idx}`}>
+            {parser(
+              preprocessMarkdownFileLinks(
+                fixCjkEmphasis(normalizeMarkdownHtml(normalizeTruncatedMarkers(seg.text), { dark: p.dark })),
+              ),
+              render,
+              PARSER,
+            )}
+          </View>
+        ),
+      )}
+    </View>
   );
-  return parser(prepared, render, PARSER);
 });
