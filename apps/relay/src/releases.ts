@@ -614,10 +614,12 @@ export class ReleaseCache {
 
       const checkedAt = Date.now();
       const prevKnown = this.latestKnownByChannel[channel];
+      const baselineForNotify = prevKnown ?? this.serverVer;
       if (best && (!prevKnown || compareVersions(best, prevKnown) > 0)) {
         this.latestKnownByChannel[channel] = best;
-        if (channel === "stable" && prevKnown !== null) {
-          this.log(`releases: detected newer release v${best} (was v${prevKnown})`);
+        const isStrictlyNewerThanRunning = baselineForNotify !== null && compareVersions(best, baselineForNotify) > 0;
+        if (channel === "stable" && (uiSyncedNow || isStrictlyNewerThanRunning)) {
+          this.log(`releases: detected newer release v${best} (was v${baselineForNotify ?? "unknown"})`);
           this.onNewRelease?.(best);
         }
       } else if (channel === "stable" && uiSyncedNow && best) {

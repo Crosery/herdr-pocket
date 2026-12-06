@@ -480,7 +480,14 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
           APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && '-' || '' }}
-        run: pnpm exec tauri build --target ${{ matrix.target }} --bundles "${{ matrix.bundles }}"
+        run: |
+          bundles="${{ matrix.bundles }}"
+          # WiX MSI target rejects non-numeric SemVer pre-release identifiers (e.g. -beta.1);
+          # ship NSIS setup.exe for Windows prereleases while keeping nsis,msi for stable builds.
+          if [ "${{ runner.os }}" = "Windows" ] && [[ "$VERSION" == *-* ]]; then
+            bundles="nsis"
+          fi
+          pnpm exec tauri build --target ${{ matrix.target }} --bundles "$bundles"
       - name: Collect Unix packages
         if: runner.os != 'Windows'
         shell: bash
@@ -591,9 +598,13 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $base = "apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle"
           $exe = Get-ChildItem "$base/nsis/*.exe" | Select-Object -First 1
-          $msi = Get-ChildItem "$base/msi/*.msi" | Select-Object -First 1
           Copy-Item $exe.FullName "dist/herdr-pocket-$env:VERSION-windows-x64-setup.exe"
-          Copy-Item $msi.FullName "dist/herdr-pocket-$env:VERSION-windows-x64.msi"
+          if (Test-Path "$base/msi") {
+            $msi = Get-ChildItem "$base/msi/*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($msi) {
+              Copy-Item $msi.FullName "dist/herdr-pocket-$env:VERSION-windows-x64.msi"
+            }
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
