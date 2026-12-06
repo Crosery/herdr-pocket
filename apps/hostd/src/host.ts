@@ -383,6 +383,8 @@ export class Host {
   private recentTerminalInputIds = new Map<string, Set<string>>();
   /** Highest applied `resizeSeq` per agent so out-of-order resizes never overwrite newer sizes. */
   private lastTerminalResizeSeq = new Map<string, number>();
+  /** Single-flight coalescing for concurrent on-demand `sessionOf()` refreshes. */
+  private sessionBindInflight: Promise<void> | null = null;
   /**
    * Sources that did not answer are looked for again this often. After a reboot or a login the
    * daemon can start before the herdr app or Uniflo; without this it would never read
@@ -2688,18 +2690,25 @@ export class Host {
       const rawPid =
         (a.source === "hc" ? this.hc.terminals.get(a.localId)?.foreground?.pid : undefined) ?? a.programPid;
       if (rawPid) this.sessionHints.invalidatePid(rawPid);
-      try {
-        await this.uniflo.refresh();
-      } catch {
-        // Ignore transient Uniflo refresh errors; the single retry below degrades cleanly to null.
+      if (!this.sessionBindInflight) {
+        this.sessionBindInflight = (async () => {
+          try {
+            await this.uniflo.refresh();
+          } catch {
+            // Ignore transient Uniflo refresh errors; the single retry below degrades cleanly to null.
+          }
+          if (this.hc.terminals.size > 0 || this.herdr.agents.length > 0) {
+            this.agents = this.collect();
+            this.publish();
+          } else if (this.agents.length > 0) {
+            const pids = new Map<string, number | undefined>(this.agents.map((x) => [x.key, x.programPid]));
+            this.agents = this.uniflo.enrich(this.agents, pids, new Map(), new Map(), new Map(), undefined, this.sessionClearedByAgent);
+          }
+        })().finally(() => {
+          this.sessionBindInflight = null;
+        });
       }
-      if (this.hc.terminals.size > 0 || this.herdr.agents.length > 0) {
-        this.agents = this.collect();
-        this.publish();
-      } else if (this.agents.length > 0) {
-        const pids = new Map<string, number | undefined>(this.agents.map((x) => [x.key, x.programPid]));
-        this.agents = this.uniflo.enrich(this.agents, pids, new Map(), new Map(), new Map(), undefined, this.sessionClearedByAgent);
-      }
+      await this.sessionBindInflight;
       a = this.resolve(agent);
     }
     if (!a.sessionKey) return null;
@@ -3470,6 +3479,14 @@ export class Host {
       if (!p.space && !folder) folder = checkFolder("~");
       else if (p.space && !folder) {
         let spaceFolder = this.spaceFolders.get(p.space);
+        if (!spaceFolder) {
+          // Fast path (<1ms): read cached docs/terminals before spawning `herdr-app ls` (which can stall 1.2s+).
+          const docSpaces = this.app.spacesFromDocs(this.hc.terminals);
+          for (const s of docSpaces) {
+            if (s.folder) this.spaceFolders.set(s.id, s.folder);
+          }
+          spaceFolder = this.spaceFolders.get(p.space);
+        }
         if (!spaceFolder) {
           const list = await this.app.spaces(this.hc.terminals).catch(() => this.app.spacesFromDocs(this.hc.terminals));
           for (const s of list) {

@@ -465,6 +465,13 @@ function pruneRootNode(
   return { node: changed ? copy : node, changed };
 }
 
+/** Freshness TTL for `herdr-app ls` space snapshots (invalidated immediately on mutations). */
+const HERDR_APP_LS_CACHE_TTL_MS = 5_000;
+/** Timeout for `herdr-app ls` IPC before falling back to local doc snapshots. */
+const HERDR_APP_LS_TIMEOUT_MS = 1_200;
+/** Cooldown after a failed/timed-out `herdr-app ls` probe to avoid repeated stalls. */
+const HERDR_APP_LS_FAIL_BACKOFF_MS = 12_000;
+
 /** The desktop herdr app (`herdr-app`), driven through its own commands. */
 export class HerdrApp {
   private bin: string;
@@ -600,7 +607,7 @@ export class HerdrApp {
   /** The window's spaces, tabs and terminals; throws when the window is not open. */
   async ls(): Promise<AppLs> {
     const now = Date.now();
-    if (this.lsCache && now - this.lsCache.at < 1_500) {
+    if (this.lsCache && now - this.lsCache.at < HERDR_APP_LS_CACHE_TTL_MS) {
       return this.lsCache.data;
     }
     if (now < this.lsFailUntil && this.lsLastErr !== null) {
@@ -609,7 +616,7 @@ export class HerdrApp {
     if (this.lsInflight) {
       return this.lsInflight;
     }
-    const p = run(this.bin, ["ls"], { timeoutMs: 2_500 })
+    const p = run(this.bin, ["ls"], { timeoutMs: HERDR_APP_LS_TIMEOUT_MS })
       .then((out) => {
         const ls = JSON.parse(out) as AppLs;
         if (!Array.isArray(ls?.spaces)) throw new Error("herdr-app ls: no spaces");
@@ -620,7 +627,7 @@ export class HerdrApp {
       })
       .catch((e: unknown) => {
         const err = notInstalled(e) ? new NoDesktopApp() : e;
-        this.lsFailUntil = Date.now() + 4_000;
+        this.lsFailUntil = Date.now() + HERDR_APP_LS_FAIL_BACKOFF_MS;
         this.lsLastErr = err;
         throw err;
       })

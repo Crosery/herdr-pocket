@@ -136,12 +136,11 @@ export function SplitMatrixGlyph({ placement }: { placement: AgentTopologyPlacem
   }
   if (!placement.isSplit || placement.paneCount <= 1) {
     const pageNum = placement.pageNumber;
+    // Omit noisy single-page "1页" box on narrow sidebars; show sleek borderless page index only when page > 1.
+    if (pageNum === null || pageNum <= 1) return null;
     return (
-      <span className="v3-win-glyph" title={pageNum !== null ? `位于第 ${pageNum} 个独立标签页` : "独立标签页"}>
-        <svg width="12" height="10" viewBox="0 0 12 10" aria-hidden="true">
-          <rect x="1" y="1" width="10" height="8" rx="1.8" fill="none" stroke="currentColor" strokeWidth="1.35" />
-        </svg>
-        {pageNum !== null ? <span>{pageNum}页</span> : null}
+      <span className="v3-win-glyph is-page-subtle" title={`位于第 ${pageNum} 个独立标签页`}>
+        <span>{pageNum}页</span>
       </span>
     );
   }
@@ -288,7 +287,10 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
   onContextMenuAgent: (x: number, y: number, agent: Agent) => void;
 }) {
   const showGlyph = !inCluster && showTopology && styleScheme === "c" && Boolean(placement);
-  const badge = !inCluster && showTopology && styleScheme !== "c" && placement ? formatTopologyBadge(placement) : null;
+  const rawBadge = !inCluster && showTopology && styleScheme !== "c" && placement ? formatTopologyBadge(placement) : null;
+  // Omit noisy "1页" page pill on single-page non-split rows so space + device stay breathable at 220px.
+  const badge =
+    rawBadge && rawBadge.kind === "page" && (placement?.pageNumber ?? 1) <= 1 ? null : rawBadge;
   const subLabel = inCluster && showTopology && placement?.isSplit ? `分屏格 ${placement.paneIndex}/${placement.paneCount}` : secondary;
   const showDeviceChip = !inCluster && Boolean(deviceChip);
   const ports = agent.listeningPorts ?? [];
@@ -300,7 +302,12 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
   const subagentTip = subagentOnly
     ? `主 Agent 当前${agent.status === "done" ? "已完成" : agent.status === "idle" ? "空闲" : "非运行中"}，${workingSubCount}${totalSubCount > workingSubCount ? `/${totalSubCount}` : ""} 个子 Agent 运行中`
     : `${workingSubCount}${totalSubCount > workingSubCount ? `/${totalSubCount}` : ""} 个子 Agent 运行中`;
-  const hasSubLine = Boolean(subLabel || showDeviceChip || badge || showGlyph || ports.length > 0 || subWorking);
+  const hasVisibleGlyph = Boolean(
+    showGlyph &&
+      placement &&
+      (placement.isBackground || (placement.isSplit && placement.paneCount > 1) || (placement.pageNumber ?? 1) > 1),
+  );
+  const hasSubLine = Boolean(subLabel || showDeviceChip || badge || hasVisibleGlyph || ports.length > 0 || subWorking);
   const joinClass = showTopology && joinRole !== "single" ? ` ${joinRole}` : "";
   const splitPeerClass = showTopology && splitPeerHover ? " is-split-peer-hover" : "";
   return (
@@ -346,24 +353,32 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
           {hasSubLine ? (
             <div className="v3-agent-sub">
               <span className="v3-agent-sub-main">
-                {showDeviceChip && deviceChip ? (
-                  <SidebarDeviceChip label={deviceChip.label} fullLabel={deviceChip.fullLabel} isLocal={deviceChip.isLocal} />
-                ) : null}
                 {subLabel ? (
-                  <>
+                  <span className="v3-agent-space-group" title={subLabel}>
                     {showTopology && spaceColorFg ? (
                       <span className="v3-space-dot" style={{ backgroundColor: spaceColorFg }} aria-hidden="true" />
                     ) : null}
-                    <span className="truncate">{subLabel}</span>
-                  </>
+                    <span className="v3-agent-space-name truncate">{subLabel}</span>
+                  </span>
+                ) : null}
+                {subLabel && showDeviceChip && deviceChip ? (
+                  <span className="v3-agent-meta-sep" aria-hidden="true">·</span>
+                ) : null}
+                {showDeviceChip && deviceChip ? (
+                  <span
+                    className={`v3-dev-inline ${deviceChip.isLocal ? "is-local" : "is-remote"}`}
+                    title={deviceChip.fullLabel || deviceChip.label}
+                  >
+                    <span className="truncate">{deviceChip.label}</span>
+                  </span>
                 ) : null}
               </span>
-              {subWorking || ports.length > 0 || (showGlyph && placement) || badge ? (
+              {subWorking || ports.length > 0 || hasVisibleGlyph || badge ? (
                 <span className="v3-agent-sub-end">
                   {subWorking ? (
                     <span className="v3-subagent-chip" title={subagentTip} aria-label={subagentTip}>
-                      <Bot size={9.5} aria-hidden />
-                      <span>子任务 {workingSubCount}</span>
+                      <Bot size={10} aria-hidden />
+                      <span className="mono">{workingSubCount}</span>
                     </span>
                   ) : null}
                   {ports.length > 0 ? (
@@ -375,7 +390,7 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
                       <span>:{ports[0]!.port}{ports.length > 1 ? ` +${ports.length - 1}` : ""}</span>
                     </span>
                   ) : null}
-                  {showGlyph && placement ? (
+                  {hasVisibleGlyph && placement ? (
                     <SplitMatrixGlyph placement={placement} />
                   ) : badge ? (
                     <span
@@ -417,7 +432,6 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
   isSplitPeerHover,
   onSelectSpace,
   onToggleDrawer,
-  onNewTerminal,
   onDeleteSpace,
   onContextMenuSpace,
   onDropTabToSpace,
@@ -435,7 +449,6 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
   isSplitPeerHover: boolean;
   onSelectSpace: (spaceId: string) => void;
   onToggleDrawer: (space: SidebarSpace) => void;
-  onNewTerminal: (host: string, space: string) => void;
   onDeleteSpace: (space: SidebarSpace) => void;
   onContextMenuSpace: (x: number, y: number, space: SidebarSpace) => void;
   onDropTabToSpace: (tabId: string, space: SidebarSpace) => void;
@@ -526,36 +539,6 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
       {collapsed ? null : (
         <>
           <span className="v3-row-label truncate">{label}</span>
-          {machineOnline ? (
-            <>
-              <button
-                type="button"
-                className="v3-icon-btn small hover-only"
-                aria-label={`在空间 ${label} 新建终端`}
-                title={`在空间 ${label} 新建终端`}
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onNewTerminal(space.deviceId, space.name);
-                }}
-              >
-                <Plus size={12} />
-              </button>
-              <button
-                type="button"
-                className="v3-icon-btn small hover-only danger"
-                aria-label={`关闭空间 ${label}`}
-                title={`关闭空间 ${label}`}
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onDeleteSpace(space);
-                }}
-              >
-                <Trash2 size={12} />
-              </button>
-            </>
-          ) : null}
           {showTopology && pageCount > 0 ? (
             <button
               type="button"
@@ -582,6 +565,21 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
           ) : (
             <StatusMark group={space.best} />
           )}
+          {machineOnline ? (
+            <button
+              type="button"
+              className="v3-icon-btn small hover-only danger v3-space-close-btn"
+              aria-label={`关闭空间 ${label}`}
+              title={`关闭空间 ${label}`}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                onDeleteSpace(space);
+              }}
+            >
+              <Trash2 size={12} />
+            </button>
+          ) : null}
         </>
       )}
     </div>
@@ -1400,7 +1398,6 @@ export const ShellSidebar = memo(function ShellSidebar({
                               isSplitPeerHover={isSpacePeerHovered}
                               onSelectSpace={handleSelectSpace}
                               onToggleDrawer={(sp) => toggleSpaceDrawer(sp, hasLocalPages)}
-                              onNewTerminal={onNewTerminal}
                               onDeleteSpace={handleDeleteSpace}
                               onContextMenuSpace={handleSpaceContextMenu}
                               onDropTabToSpace={handleDropTabToSpace}

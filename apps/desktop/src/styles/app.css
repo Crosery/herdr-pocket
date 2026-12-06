@@ -9038,12 +9038,12 @@ html[data-client="h5"] .mobile-shell {
 .v3-subagent-chip {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 2.5px;
   height: 16px;
   padding: 0 5px;
-  border-radius: 4px;
+  border-radius: 999px;
   background: var(--accent-soft);
-  border: 1px solid color-mix(in srgb, var(--accent-text) 24%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-text) 20%, transparent);
   color: var(--accent-text);
   font-size: calc(9.5px * var(--ts, 1));
   font-weight: 700;

@@ -146,9 +146,13 @@ import {
 } from "../lib/chatLayoutTelemetry";
 import { resolveLocalDirectLauncherArgv } from "../lib/fastLocalCreate";
 import {
+  classifyChatEmptyNotice,
+  createSessionPrefetcher,
   getCachedSessionEvents,
   invalidateCachedSession,
+  resolveChatLoadPlan,
   setCachedSessionEvents,
+  shouldPrewarmTermToChat,
   sliceTailAtPosBoundary,
 } from "../lib/sessionEventsCache";
 import {
@@ -600,6 +604,15 @@ export interface ChatReturnCatchupInput {
   minIntervalMs?: number;
 }
 
+const TERM_TO_CHAT_PREWARM_DELAY_MS = 120;
+const ON_DEMAND_BIND_RPC_TIMEOUT_MS = 8_000;
+const ON_DEMAND_BIND_RETRY_DELAYS_MS = [1_200, 2_400, 4_000, 6_000] as const;
+
+const termToChatPrefetcher = createSessionPrefetcher(
+  (deviceId, agentKey, limit) => rpcCall(deviceId, "session.events", { agent: agentKey, limit }, 6_000),
+  { concurrency: 2, ttlMs: 15_000, limit: 160 },
+);
+
 /**
  * Pure transition predicate for deciding whether returning to ChatUI
  * (`term -> chat` or `visible: false -> true` within the 45s hibernation window)
@@ -669,7 +682,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const toast = useToast();
   const localHostId = useLocalHostDeviceId();
   const hostOnline = liveStore.use((s) => s.devices[agent.deviceId]?.online ?? true);
+  const hostSources = liveStore.use((s) => s.devices[agent.deviceId]?.sources);
+  const hostHasUniflo = !hostSources || hostSources.length === 0 || hostSources.includes("uniflo");
   const chatDisplayMode = settingsStore.use((s) => s.chatDisplayMode);
+  const [chatInitialLoading, setChatInitialLoading] = useState(false);
+  const [chatBindingSession, setChatBindingSession] = useState(false);
   const [tab, setTab] = useState<"chat" | "term">(mode ?? initialTab);
   useEffect(() => {
     if (mode === undefined) setTab(initialTab);
@@ -707,6 +724,30 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       return () => window.clearTimeout(timer);
     }
   }, [activeMode, agent.deviceId, agent.source, localHostId, termVisited, visible]);
+
+  // Symmetric fast pre-warm for Terminal -> ChatUI: while viewing a non-shell agent in Terminal mode,
+  // warm `sessionEventsCache` in the background so switching to ChatUI renders cached history on Frame 0 (<1ms).
+  useEffect(() => {
+    const exited = Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
+    const hasCached = Boolean(getCachedSessionEvents(agent.key, agent.sessionKey)?.events.length);
+    if (
+      !shouldPrewarmTermToChat({
+        activeMode,
+        visible,
+        isShell: Boolean(agent.isShell),
+        exitedToShell: exited,
+        sessionKey: agent.sessionKey,
+        hostSources,
+        hasCached,
+      })
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void termToChatPrefetcher.prefetch(agent.deviceId, agent.key, agent.sessionKey);
+    }, TERM_TO_CHAT_PREWARM_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [activeMode, agent, hostSources, visible]);
 
   const [eventsState, setEventsState] = useState<{ sessionKey: string | null; events: ConvEvent[] }>(() => {
     const cached = getCachedSessionEvents(agent.key, agent.sessionKey);
@@ -1298,11 +1339,84 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     } else if (exitedToShell) {
       setSessionEnded(true);
     }
-    if (sessionStreamPaused) return;
+    if (sessionStreamPaused) {
+      setChatInitialLoading(false);
+      setChatBindingSession(false);
+      return;
+    }
     let alive = true;
     streamLiveRef.current = false;
     hadOpenRef.current = false;
-    if (!agent.sessionKey) return;
+
+    const currentSwrHit = agent.sessionKey ? getCachedSessionEvents(agent.key, agent.sessionKey) : null;
+    const loadPlan = resolveChatLoadPlan({
+      sessionStreamPaused,
+      isShell: Boolean(agent.isShell),
+      exitedToShell,
+      sessionKey: agent.sessionKey,
+      hostSources,
+      hasCachedEvents: Boolean(currentSwrHit && currentSwrHit.events.length > 0),
+      currentEventsLen: eventsLenRef.current,
+    });
+    if (loadPlan.hydrateFromCache && currentSwrHit && currentSwrHit.events.length > 0) {
+      // Crucial fast path: on first `Terminal -> ChatUI` flip, `sessionSwitched` is false because
+      // `sessionTrackRef` initialized while in Terminal mode — still hydrate synchronously on Frame 0 (<1ms).
+      hydratedFromSwrRef.current = true;
+      eventsLenRef.current = currentSwrHit.events.length;
+      setEventsState({ sessionKey: agent.sessionKey ?? null, events: currentSwrHit.events });
+      setOlderCursor(currentSwrHit.olderCursor);
+    }
+
+    if (!agent.sessionKey) {
+      setChatInitialLoading(false);
+      if (!loadPlan.triggerOnDemandBind) {
+        setChatBindingSession(false);
+        return;
+      }
+      // On-demand session bind: never sit blank for 10–20s waiting for a periodic hostd snapshot.
+      // Calling `session.events` immediately invokes hostd's `sessionOf()` refresh & bind.
+      setChatBindingSession(true);
+      const bindEpoch = sessionEpochRef.current;
+      let retryIdx = 0;
+      let retryTimer: number | null = null;
+      const probeBind = () => {
+        if (!alive) return;
+        void rpcCall(agent.deviceId, "session.events", { agent: agent.key, limit: 200 }, ON_DEMAND_BIND_RPC_TIMEOUT_MS)
+          .then((res) => {
+            if (!alive) return;
+            if (res?.sessionKey) {
+              setChatBindingSession(false);
+              applySessionEventsResponse("initial", agent.key, res.sessionKey, res, {
+                forceReplace: true,
+                reqEpoch: bindEpoch,
+              });
+              return;
+            }
+            if (retryIdx < ON_DEMAND_BIND_RETRY_DELAYS_MS.length) {
+              const waitMs = ON_DEMAND_BIND_RETRY_DELAYS_MS[retryIdx++]!;
+              retryTimer = window.setTimeout(probeBind, waitMs);
+            } else {
+              setChatBindingSession(false);
+            }
+          })
+          .catch(() => {
+            if (!alive) return;
+            if (retryIdx < ON_DEMAND_BIND_RETRY_DELAYS_MS.length) {
+              const waitMs = ON_DEMAND_BIND_RETRY_DELAYS_MS[retryIdx++]!;
+              retryTimer = window.setTimeout(probeBind, waitMs);
+            } else {
+              setChatBindingSession(false);
+            }
+          });
+      };
+      probeBind();
+      return () => {
+        alive = false;
+        if (retryTimer !== null) window.clearTimeout(retryTimer);
+      };
+    }
+
+    setChatBindingSession(false);
     const merger = createBufferedEventMerger((batch, options) => {
       if (!alive) return;
       const filtered = filterByClearBoundary(batch);
@@ -1325,6 +1439,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
 
     const initialEpoch = sessionEpochRef.current;
+    const hadEventsBeforeFetch = eventsLenRef.current > 0;
+    if (!hadEventsBeforeFetch) {
+      setChatInitialLoading(true);
+    }
     void rpcCall(agent.deviceId, "session.events", { agent: agent.key, limit: 200 })
       .then((res) => {
         if (!alive) return;
@@ -1336,6 +1454,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       })
       .catch(() => {
         if (alive) merger.onInitialReady();
+      })
+      .finally(() => {
+        if (alive) setChatInitialLoading(false);
       });
 
     const unsubSession = subscribeStream(
@@ -1452,6 +1573,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     };
   }, [
     agent.deviceId,
+    agent.isShell,
     agent.key,
     agent.sessionClearedAt,
     agent.sessionKey,
@@ -1459,6 +1581,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     exitedToShell,
     filterByClearBoundary,
     handleSessionReplace,
+    hostHasUniflo,
+    hostSources,
     performCleanSessionReset,
     program,
     resetSessionViewState,
@@ -2105,7 +2229,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       cachedSegmentsRef.current = fastSegs;
       return fastSegs;
     }
-    const items = interleaveOptimisticSends(foldedRows, reconciled.unmatched);
+    const items = interleaveOptimisticSends(foldedRows, reconciled.unmatched, reconciled.claimedRowIds);
     const sortedCaps = dedupedCaptured.length > 1 ? [...dedupedCaptured].sort((a, b) => a.ts - b.ts) : dedupedCaptured;
     const segs: Array<
       | { kind: "rows"; id: string; rows: ChatRow[] }
@@ -2187,8 +2311,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
   useEffect(() => {
     const toDrop = [...reconciled.matchedIds, ...reconciled.expiredIds];
-    if (toDrop.length > 0) pruneOutgoingSends(agent.key, toDrop);
-  }, [agent.key, reconciled.expiredIds, reconciled.matchedIds]);
+    if (toDrop.length > 0) pruneOutgoingSends(agent.key, toDrop, reconciled.claimedRowIds);
+  }, [agent.key, reconciled.claimedRowIds, reconciled.expiredIds, reconciled.matchedIds]);
 
   const refreshRootSubs = useCallback(() => {
     void rpcCall(agent.deviceId, "session.children", { agent: agent.key })
@@ -2884,6 +3008,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const buildSendOptions = () => ({
     harness: agent.harness,
     seenUserRowIds: foldedRows.filter((r) => r.kind === "user").map((r) => r.id),
+    baselineRowIds: foldedRows.map((r) => r.id),
   });
 
   const clearComposerInputOnly = (isOverride: boolean) => {
@@ -3777,12 +3902,21 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   }, []);
 
   const hasSending = sending || reconciled.unmatched.some((s) => s.state === "sending");
-  const showEmptyState =
-    !hasAnyRenderedRows &&
-    !loadingOlder &&
-    agent.status !== "working" &&
-    !reconciled.awaitingReply &&
-    !hasSending;
+  const emptyNoticeKind = classifyChatEmptyNotice({
+    hasAnyRenderedRows,
+    isPlainShellChat,
+    activeSub: Boolean(activeSub),
+    sessionEnded,
+    exitedToShell,
+    sessionKey: agent.sessionKey,
+    hostSources,
+    isInitialLoading: chatInitialLoading || loadingOlder,
+    isBindingSession: chatBindingSession,
+    agentStatus: agent.status,
+    awaitingReply: reconciled.awaitingReply,
+    hasSending,
+  });
+  const showEmptyState = emptyNoticeKind !== "none";
   const terminalQueueBadgeCount =
     rawTerminalQueued.length > 0
       ? terminalQueuedItems.length
@@ -3841,7 +3975,17 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               />
             ) : null}
             <div className="segmented has-hint" title={`切换对话 / 终端视图（${shortcutText("togglePaneMode")}）`}>
-              <button className={activeMode === "chat" ? "active" : ""} onClick={() => selectMode("chat")}>对话</button>
+              <button
+                className={activeMode === "chat" ? "active" : ""}
+                onMouseEnter={() => {
+                  if (activeMode !== "chat" && !agent.isShell && !exitedToShell && agent.sessionKey && hostHasUniflo) {
+                    void termToChatPrefetcher.prefetch(agent.deviceId, agent.key, agent.sessionKey);
+                  }
+                }}
+                onClick={() => selectMode("chat")}
+              >
+                对话
+              </button>
               <button
                 className={activeMode === "term" ? "active" : ""}
                 title={
@@ -3974,7 +4118,33 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           ) : null}
 
           {chatDomHibernated && !visible && stickRef.current ? null : showEmptyState ? (
-            !activeSub && (sessionEnded || (exitedToShell && !agent.sessionKey)) ? (
+            emptyNoticeKind === "uniflo_offline" ? (
+              <EmptyState
+                mood="waiting"
+                title="未检测到 Uniflo 对话索引"
+                body="当前电脑未运行 Uniflo，暂时无法加载完整对话记录。你可以先切到终端查看，Uniflo 启动后会自动加载。"
+                action={
+                  <PocketButton size="sm" variant="soft" onClick={() => selectMode("term")}>
+                    切到终端查看
+                  </PocketButton>
+                }
+              />
+            ) : emptyNoticeKind === "binding_session" || emptyNoticeKind === "loading_history" ? (
+              <EmptyState
+                mood="waiting"
+                title={emptyNoticeKind === "binding_session" ? "正在关联会话索引…" : "正在加载对话记录…"}
+                body={
+                  emptyNoticeKind === "binding_session"
+                    ? "正在从主机拉取该 Agent 的对话历史，通常在数毫秒内完成；也可以随时切到终端实时查看。"
+                    : "正在同步最近对话内容，也可以随时切到终端直接操作。"
+                }
+                action={
+                  <PocketButton size="sm" variant="soft" onClick={() => selectMode("term")}>
+                    切到终端查看
+                  </PocketButton>
+                }
+              />
+            ) : emptyNoticeKind === "session_ended" ? (
               <EmptyState
                 mood="waiting"
                 title="终端会话已退出"

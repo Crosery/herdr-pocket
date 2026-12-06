@@ -24,10 +24,11 @@ import {
 import {
   DirectError,
   DirectLink,
-  SAFE_AGAIN,
   chooseRpcRoute,
   directFailureLogLevel,
   isHttpsOrigin,
+  isSafeToRetryOnRelay,
+  resolveDirectCallTimeoutMs,
   shouldCloseDirectOnRelayHostOffline,
 } from "./direct";
 import { createIdentityProof } from "./h5Identity";
@@ -1022,6 +1023,11 @@ class SocketClient {
           if (sub.stream === "terminal" && ev?.kind === "terminal_data" && typeof ev.seq === "number") {
             if (sub.lastTermSeq !== undefined && ev.seq > sub.lastTermSeq + 1) {
               logger.warn("stream", `terminal_data seq gap on ${sub.to} (${sub.lastTermSeq} -> ${ev.seq}); triggering full resync`);
+              // A terminal seq gap on WebRTC P2P is often the first symptom of NAT rebinding or silent UDP loss;
+              // immediately probe bidirectional liveness so a dead channel evicts before the user's next keystroke.
+              if (sub.via?.transportKind === "webrtc") {
+                sub.via.probeStallNow("terminal-seq-gap");
+              }
               this.resubscribeSingleStream(sub);
               break;
             }
@@ -1632,19 +1638,30 @@ class SocketClient {
         throw err;
       }
     }
+    const directTimeoutMs = resolveDirectCallTimeoutMs(link.transportKind, method, params, timeoutMs, relayReady);
     try {
-      const out = await link.call(method, params, timeoutMs);
+      const out = await link.call(method, params, directTimeoutMs);
       recordClientRpcSample(method, elapsed(), true, true, { local: isLocalTarget, linkKind: link.linkKind });
       return out;
     } catch (err: unknown) {
-      recordClientRpcSample(method, elapsed(), true, false, { local: isLocalTarget, linkKind: link.linkKind });
+      const directElapsedMs = elapsed();
+      recordClientRpcSample(method, directElapsedMs, true, false, { local: isLocalTarget, linkKind: link.linkKind });
       if (!(err instanceof DirectError)) {
         throw err;
       }
-      if ((err.code === "offline" || err.code === "timeout") && (SAFE_AGAIN.has(method) || err.uncertain === false)) {
+      if ((err.code === "offline" || err.code === "timeout") && (isSafeToRetryOnRelay(method, params) || err.uncertain === false)) {
+        const MIN_RELAY_FAILOVER_TIMEOUT_MS = 3_000;
+        const failoverTimeoutMs = Math.max(
+          MIN_RELAY_FAILOVER_TIMEOUT_MS,
+          Math.min(timeoutMs, timeoutMs - Math.round(directElapsedMs)),
+        );
+        logger.warn(
+          "link.direct",
+          `${method} ${err.code} on ${link.displayAddr} (${Math.round(directElapsedMs)}ms); failing over to relay`,
+        );
         const fallbackT0 = nowMs();
         try {
-          const fallback = await this.relayCall(to, method, params, timeoutMs);
+          const fallback = await this.relayCall(to, method, params, failoverTimeoutMs);
           recordClientRpcSample(method, elapsed(fallbackT0), false, true, { local: isLocalTarget, linkKind: "relay" });
           return fallback;
         } catch (err2) {

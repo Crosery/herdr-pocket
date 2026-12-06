@@ -12,10 +12,15 @@ import {
 import type { Agent, AgentListeningPort } from "@herdr-pocket/protocol";
 import { copyToClipboard, isTauri } from "../lib/bridge";
 import { useLocalHostDeviceId } from "../lib/fonts";
+import { logger } from "../lib/log";
+import { transitionPortOpenState, type PortOpenUiState } from "../lib/perfTelemetry";
 import { openPortalSurface } from "../lib/portalClient";
 import { rpcCall } from "../lib/relay";
 import { openWebTab, shellStore, splitTabPane } from "../shell/shellStore";
 import { overlayStore, useToast } from "./PocketUI";
+
+const PORT_RPC_TIMEOUT_MS = 8_000;
+const PORT_OPEN_SLOW_WARN_MS = 800;
 
 function clampPortsPos(rect: DOMRect, width = 336): { top: number; left: number; width: number } {
   if (typeof window === "undefined") return { top: rect.bottom + 6, left: rect.left, width };
@@ -47,6 +52,7 @@ export function AgentPortsPopover({
   const [livePorts, setLivePorts] = useState<AgentListeningPort[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [stoppingPort, setStoppingPort] = useState<number | null>(null);
+  const [portOpenUi, setPortOpenUi] = useState<PortOpenUiState>({ openingPort: null, statusText: null });
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
   const popId = useId();
@@ -110,7 +116,7 @@ export function AgentPortsPopover({
   const refreshPorts = async () => {
     setLoading(true);
     try {
-      const res = await rpcCall(agent.deviceId, "agent.ports", { agent: agent.key, action: "list" }, 8_000);
+      const res = await rpcCall(agent.deviceId, "agent.ports", { agent: agent.key, action: "list" }, PORT_RPC_TIMEOUT_MS);
       setLivePorts(res.ports);
     } catch (e) {
       toast((e as Error).message || "刷新端口失败", true);
@@ -121,18 +127,44 @@ export function AgentPortsPopover({
 
   const handleOpenPreview = (p: AgentListeningPort, inSplit = false) => {
     const url = p.url || `http://localhost:${p.port}`;
-    setOpen(false);
-    if (!isLocalHost) {
+    const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const remote = !isLocalHost;
+    // Instant synchronous feedback (<16ms): update connecting state immediately before any remote RPC.
+    setPortOpenUi((prev) => transitionPortOpenState(prev, { type: "start", port: p.port, remote }));
+    if (remote) {
+      toast(`正在连接端口 :${p.port}…`);
       void openPortalSurface(agent.deviceId, {
         agent: agent.key,
         kind: "browser",
         url,
         title: p.title || `:${p.port} (${p.processName})`,
       })
-        .then(() => toast(`已通过远端小窗打开 :${p.port}`))
-        .catch((e: Error) => toast(e.message || "打开远端端口失败", true));
+        .then(() => {
+          const ms = Math.max(0, Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - t0));
+          const payload = { port: p.port, ms, remote: true, hostId: agent.deviceId, ok: true };
+          if (ms >= PORT_OPEN_SLOW_WARN_MS) logger.warn("perf.port_open", `remote port :${p.port} opened (${ms}ms)`, payload);
+          else logger.info("perf.port_open", `remote port :${p.port} opened (${ms}ms)`, payload);
+          setOpen(false);
+          toast(`已通过远端小窗打开 :${p.port}`);
+        })
+        .catch((e: Error) => {
+          const ms = Math.max(0, Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - t0));
+          logger.warn("perf.port_open", `remote port :${p.port} failed (${ms}ms)`, {
+            port: p.port,
+            ms,
+            remote: true,
+            hostId: agent.deviceId,
+            ok: false,
+            error: e.message || "open_failed",
+          });
+          toast(e.message || "打开远端端口失败", true);
+        })
+        .finally(() => {
+          setPortOpenUi((prev) => transitionPortOpenState(prev, { type: "finish", port: p.port }));
+        });
       return;
     }
+    setOpen(false);
     if (inSplit && tabId && paneId) {
       splitTabPane(tabId, paneId, "right", {
         kind: "web",
@@ -141,9 +173,18 @@ export function AgentPortsPopover({
         title: p.title || `localhost:${p.port}`,
         spaceKey: shellStore.get().selectedSpace,
       });
-      return;
+    } else {
+      openWebTab(url, p.title || `localhost:${p.port}`, { spaceKey: shellStore.get().selectedSpace });
     }
-    openWebTab(url, p.title || `localhost:${p.port}`, { spaceKey: shellStore.get().selectedSpace });
+    const ms = Math.max(0, Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - t0));
+    logger.info("perf.port_open", `local port :${p.port} opened (${ms}ms)`, {
+      port: p.port,
+      ms,
+      remote: false,
+      hostId: agent.deviceId,
+      ok: true,
+    });
+    setPortOpenUi((prev) => transitionPortOpenState(prev, { type: "finish", port: p.port }));
   };
 
   const handleStop = async (p: AgentListeningPort) => {
@@ -170,11 +211,14 @@ export function AgentPortsPopover({
       <button
         ref={triggerRef}
         type="button"
-        className={`port-pill${open ? " active" : ""}`}
+        className={`port-pill${open ? " active" : ""}${portOpenUi.openingPort !== null ? " is-connecting" : ""}`}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? popId : undefined}
-        title={`此实例正在监听 ${ports.map((p) => `:${p.port}`).join("、")}（点击预览或管理）`}
+        title={
+          portOpenUi.statusText ||
+          `此实例正在监听 ${ports.map((p) => `:${p.port}`).join("、")}（点击预览或管理）`
+        }
         onClick={() => {
           if (open) {
             setOpen(false);
@@ -185,9 +229,11 @@ export function AgentPortsPopover({
           setOpen(true);
         }}
       >
-        <Radio size={12} aria-hidden />
-        <span className="mono">:{first.port}</span>
-        {extraCount > 0 ? <span className="port-pill-extra mono">+{extraCount}</span> : null}
+        <Radio size={12} aria-hidden className={portOpenUi.openingPort !== null ? "spin" : undefined} />
+        <span className="mono">
+          {portOpenUi.openingPort !== null ? `连接 :${portOpenUi.openingPort}…` : `:${first.port}`}
+        </span>
+        {portOpenUi.openingPort === null && extraCount > 0 ? <span className="port-pill-extra mono">+{extraCount}</span> : null}
       </button>
 
       {open && coords && typeof document !== "undefined"
@@ -248,11 +294,18 @@ export function AgentPortsPopover({
                           <button
                             type="button"
                             className="port-act-btn primary"
+                            disabled={portOpenUi.openingPort === p.port}
                             title={isLocalHost ? "在内置浏览器打开预览" : "在远端小窗打开预览（P2P）"}
                             onClick={() => handleOpenPreview(p, false)}
                           >
-                            {isLocalHost ? <Globe size={12} /> : <ScreenShare size={12} />}
-                            <span>预览</span>
+                            {portOpenUi.openingPort === p.port ? (
+                              <RefreshCw size={12} className="spin" />
+                            ) : isLocalHost ? (
+                              <Globe size={12} />
+                            ) : (
+                              <ScreenShare size={12} />
+                            )}
+                            <span>{portOpenUi.openingPort === p.port ? "连接中…" : "预览"}</span>
                           </button>
                         ) : null}
                         {isHttp && isLocalHost && tabId && paneId ? (

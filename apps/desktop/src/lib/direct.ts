@@ -96,6 +96,20 @@ export const SAFE_AGAIN = new Set<RpcMethod>([
   "restore.list",
 ]);
 
+/**
+ * True when an RPC is safe to transparently replay over the Relay if a direct link drops or times out mid-flight:
+ * - Any read-only/idempotent method in `SAFE_AGAIN`
+ * - `terminal.input` carrying a non-empty `inputId` (deduplicated atomically per agent on hostd)
+ */
+export function isSafeToRetryOnRelay(method: RpcMethod, params: unknown): boolean {
+  if (SAFE_AGAIN.has(method)) return true;
+  if (method === "terminal.input" && params && typeof params === "object") {
+    const inputId = (params as { inputId?: unknown }).inputId;
+    return typeof inputId === "string" && inputId.trim().length > 0;
+  }
+  return false;
+}
+
 export type WebRtcSignaler = (offer: WebRtcOfferParams) => Promise<WebRtcAnswerResult>;
 
 export interface DirectHandlers {
@@ -192,9 +206,35 @@ const WEBRTC_GATHER_WAIT_MS = 700;
 const WEBRTC_SRFLX_GRACE_MS = 120;
 const PING_MS = 20_000;
 const PONG_WAIT_MS = 10_000;
+export const WEBRTC_PING_MS = 6_000;
+export const WEBRTC_PONG_WAIT_MS = 2_500;
+export const WEBRTC_INTERACTIVE_FAILOVER_MS = 1_800;
 const PONG_DRAIN_GRACE_MS = 250;
 const MISSED_PONG_LIMIT = 2;
 const TIMEOUT_EVICT_LIMIT = 2;
+
+/**
+ * Computes the direct-link RPC deadline. Interactive retryable calls (e.g. `terminal.input` with `inputId`)
+ * on WebRTC P2P use a tight deadline when Relay is connected so a silent NAT stall fails over to Relay
+ * in <2s instead of blocking for 6s and failing in the user's face.
+ */
+export function resolveDirectCallTimeoutMs(
+  transportKind: "ws" | "webrtc",
+  method: RpcMethod,
+  params: unknown,
+  requestedTimeoutMs: number,
+  relayReady: boolean,
+): number {
+  if (
+    transportKind === "webrtc" &&
+    relayReady &&
+    WEBRTC_FAST_RPC_METHODS.has(method) &&
+    isSafeToRetryOnRelay(method, params)
+  ) {
+    return Math.min(requestedTimeoutMs, WEBRTC_INTERACTIVE_FAILOVER_MS);
+  }
+  return requestedTimeoutMs;
+}
 const WEBRTC_CONGESTED_BYTES = 64 * 1024;
 const WEBRTC_INTERACTIVE_CONGESTED_BYTES = 32 * 1024;
 export const WEBRTC_SLOW_RPC_MS = 600;
@@ -959,11 +999,23 @@ export class DirectLink {
         if (st === "failed" || st === "closed") {
           logger.info("link.direct", `webrtc connection ${st}`);
           this.close();
+        } else if (st === "disconnected") {
+          this.probeStallNow("conn-disconnected");
+        }
+      };
+      winner.pc.oniceconnectionstatechange = () => {
+        const st = winner.pc.iceConnectionState;
+        if (st === "failed" || st === "closed") {
+          logger.info("link.direct", `webrtc ice connection ${st}`);
+          this.close();
+        } else if (st === "disconnected") {
+          this.probeStallNow("ice-disconnected");
         }
       };
     }
 
-    this.pingTimer = setInterval(() => this.sendPing(), PING_MS);
+    const pingIntervalMs = this.transportKind === "webrtc" ? WEBRTC_PING_MS : PING_MS;
+    this.pingTimer = setInterval(() => this.sendPing(), pingIntervalMs);
     this.initPingTimer = setTimeout(() => {
       this.initPingTimer = null;
       this.sendPing();
@@ -1260,6 +1312,17 @@ export class DirectLink {
 
   pingNow(): void {
     this.sendPing();
+  }
+
+  /**
+   * Triggers an immediate fast bidirectional liveness probe (e.g. after a terminal `seq gap` or ICE
+   * `disconnected` event) so a silent NAT/UDP blackhole is detected and evicted within ~2.5s before
+   * the user's next keystroke stalls.
+   */
+  probeStallNow(reason = "probe"): void {
+    if (!this.open || this.closed || this.closing) return;
+    logger.debug("link.direct", `probing direct liveness on ${this.displayAddr} (${reason})`);
+    this.sendPing(true);
   }
 
   /** Actively measures direct RTT via ping/pong (resolves `null` if link is closed or times out). */
@@ -1719,7 +1782,7 @@ export class DirectLink {
     }
   }
 
-  private sendPing(): void {
+  private sendPing(urgent = false): void {
     if (!this.open) return;
     // While hidden, WKWebView/browser throttles timers and delivers queued pong frames out-of-phase.
     if (isPageHidden()) {
@@ -1729,12 +1792,16 @@ export class DirectLink {
     const now = Date.now();
     this.lastPingSentAt = now;
     if (!this.send({ type: "ping", t: now }, "fast")) return;
+    const pongWaitMs = this.transportKind === "webrtc" ? WEBRTC_PONG_WAIT_MS : PONG_WAIT_MS;
+    if (urgent) {
+      this.clearPongTimers();
+    }
     if (!this.pongTimer && !this.pongGraceTimer) {
       this.pongTimer = setTimeout(() => {
         this.pongTimer = null;
         if (this.closed || isPageHidden()) return;
         // Only bidirectional responses (pong / rpc_result) prove client -> host -> client is alive.
-        if (Date.now() - this.lastBidirectionalRxAt < PONG_WAIT_MS) {
+        if (this.lastBidirectionalRxAt >= now || (!urgent && Date.now() - this.lastBidirectionalRxAt < pongWaitMs)) {
           this.missedPongs = 0;
           return;
         }
@@ -1742,13 +1809,16 @@ export class DirectLink {
         this.pongGraceTimer = setTimeout(() => {
           this.pongGraceTimer = null;
           if (this.closed || isPageHidden()) return;
-          if (Date.now() - this.lastBidirectionalRxAt < PONG_WAIT_MS + PONG_DRAIN_GRACE_MS) {
+          if (
+            this.lastBidirectionalRxAt >= now ||
+            (!urgent && Date.now() - this.lastBidirectionalRxAt < pongWaitMs + PONG_DRAIN_GRACE_MS)
+          ) {
             this.missedPongs = 0;
             return;
           }
           this.missedPongs += 1;
           if (this.missedPongs < MISSED_PONG_LIMIT) {
-            this.sendPing();
+            this.sendPing(urgent);
             return;
           }
           logger.warn(
@@ -1757,7 +1827,7 @@ export class DirectLink {
           );
           this.evictForStall("pong-timeout");
         }, PONG_DRAIN_GRACE_MS);
-      }, PONG_WAIT_MS);
+      }, pongWaitMs);
     }
   }
 
@@ -2000,20 +2070,30 @@ export class DirectLink {
         this.consecutiveTimeouts += 1;
         this.slowRpcCount += 1;
         this.lastSlowRpcAt = Date.now();
-        const staleBidirectional = Date.now() - this.lastBidirectionalRxAt > PONG_WAIT_MS;
+        const isWebRtc = this.transportKind === "webrtc";
+        const isInteractiveFast = WEBRTC_FAST_RPC_METHODS.has(method);
+        const pongWaitMs = isWebRtc ? WEBRTC_PONG_WAIT_MS : PONG_WAIT_MS;
+        const staleBidirectional = Date.now() - this.lastBidirectionalRxAt > pongWaitMs;
+        const noBidirectionalSinceStart = this.lastBidirectionalRxAt < startedAt;
+        const buffered = this.getBufferedAmount();
+        // On WebRTC P2P, a timed-out interactive fast-lane RPC (e.g. terminal.input) with zero
+        // bidirectional replies since dispatch (silent NAT rebind / asymmetric UDP drop, buf=0B)
+        // immediately evicts the stalled P2P link instead of stranding keystrokes for 15+ seconds.
+        const interactiveWebRtcStall = isWebRtc && isInteractiveFast && (noBidirectionalSinceStart || buffered === 0);
         const shouldEvict =
           this.consecutiveTimeouts >= TIMEOUT_EVICT_LIMIT ||
-          (this.transportKind === "webrtc" && this.getBufferedAmount() > WEBRTC_CONGESTED_BYTES) ||
+          interactiveWebRtcStall ||
+          (isWebRtc && buffered > WEBRTC_CONGESTED_BYTES) ||
           staleBidirectional;
         reject(new DirectError("timeout", "直连请求超时", true));
         if (shouldEvict) {
           logger.warn(
             "link.direct",
-            `evicting stalled direct link on ${this.displayAddr} (${method} timed out, timeouts=${this.consecutiveTimeouts}, buf=${this.getBufferedAmount()}B)`,
+            `evicting stalled direct link on ${this.displayAddr} (${method} timed out, timeouts=${this.consecutiveTimeouts}, buf=${buffered}B)`,
           );
           this.evictForStall("evict");
         } else {
-          this.sendPing();
+          this.sendPing(isWebRtc);
         }
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer, startedAt, method });
@@ -2097,7 +2177,11 @@ export class DirectLink {
       }
     }
     if (this.pc) {
-      this.pc.onicecandidate = this.pc.onicegatheringstatechange = this.pc.onconnectionstatechange = null;
+      this.pc.onicecandidate =
+        this.pc.onicegatheringstatechange =
+        this.pc.onconnectionstatechange =
+        this.pc.oniceconnectionstatechange =
+          null;
       try {
         this.pc.close();
       } catch {

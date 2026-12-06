@@ -1232,37 +1232,40 @@ export function replaceAgentTabInPlace(
   oldAgentKey: string,
   newAgentKey: string,
   mode: AgentPaneMode = "chat",
+  docMeta?: { docHostId: string; docSpaceId: string; docSpaceName: string; docTabId?: string },
 ): void {
   if (!oldAgentKey || oldAgentKey === newAgentKey) {
-    openAgentTab(newAgentKey, mode);
+    openAgentTab(newAgentKey, mode, docMeta ? { docMeta } : undefined);
     return;
   }
   const s = shellStore.get();
   const existingNew = findTabWithLeaf(s.tabs, (c) => c.kind === "agent" && c.agentKey === newAgentKey);
   if (existingNew) {
-    openAgentTab(newAgentKey, mode);
+    openAgentTab(newAgentKey, mode, docMeta ? { docMeta } : undefined);
     return;
   }
   const hit = findTabWithLeaf(s.tabs, (c) => c.kind === "agent" && c.agentKey === oldAgentKey);
   if (!hit) {
-    openAgentTab(newAgentKey, mode);
+    openAgentTab(newAgentKey, mode, docMeta ? { docMeta } : undefined);
     return;
   }
   const tabs = s.tabs.map((t) => {
     if (t.id !== hit.tab.id) return t;
+    const wasOldSingleAgent = t.kind === "agent" && t.agentKey === oldAgentKey;
     const nextRoot = updateLeafContent(tabRootNode(t), hit.leaf.id, (c) =>
       c.kind === "agent" ? { ...c, agentKey: newAgentKey, mode } : c,
     );
     const updated = applyRootToTab(t, nextRoot);
-    if (updated.kind === "agent" && updated.agentKey === oldAgentKey) {
+    const withMeta = docMeta ? { ...updated, ...docMeta } : updated;
+    if (wasOldSingleAgent && withMeta.kind === "agent") {
       return {
-        ...updated,
-        id: updated.id === `a:${oldAgentKey}` ? `a:${newAgentKey}` : updated.id,
+        ...withMeta,
+        id: withMeta.id === `a:${oldAgentKey}` ? `a:${newAgentKey}` : withMeta.id,
         agentKey: newAgentKey,
         mode,
       };
     }
-    return updated;
+    return withMeta;
   });
   const nextActiveId =
     hit.tab.id === `a:${oldAgentKey}` && hit.tab.kind === "agent" && tabLeaves(hit.tab).length === 1

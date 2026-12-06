@@ -1537,10 +1537,14 @@ export class UnifloAdapter {
   private recentCommandBySession = new Map<string, { label: string; ts: number; isModelCmd: boolean; id: string }>();
   private recentModelsCache = new Map<string, { at: number; models: string[] }>();
   private recentModelsInflight = new Map<string, Promise<string[]>>();
-  /** Bounded short-TTL hot-read cache + single-flight map + epoch guard for `events()` (invalidated instantly on SSE). */
-  private eventsCache = new Map<string, { at: number; result: { events: ConvEvent[]; more: boolean; nextBefore: string | null } }>();
+  /** Bounded hot-read cache + single-flight map + epoch guard for `events()` (invalidated instantly on SSE). */
+  private eventsCache = new Map<
+    string,
+    { at: number; limit: number; result: { events: ConvEvent[]; more: boolean; nextBefore: string | null } }
+  >();
   private eventsInflight = new Map<string, Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }>>();
   private eventsEpoch = new Map<string, number>();
+  private sourcePathCache = new Map<string, string>();
 
   constructor(base = process.env.UNIFLO_URL ?? "http://127.0.0.1:7311", token = process.env.UNIFLO_TOKEN) {
     this.base = base.replace(/\/+$/, "");
@@ -1636,6 +1640,7 @@ export class UnifloAdapter {
     this.eventsCache.clear();
     this.eventsInflight.clear();
     this.eventsEpoch.clear();
+    this.sourcePathCache.clear();
   }
 
   /** Invalidates any cached hot pages and in-flight writes for `sessionKey` (called on live SSE events). */
@@ -2753,13 +2758,32 @@ export class UnifloAdapter {
 
   /** Returns the local transcript file path reported by Uniflo for `sessionKey`, if available. */
   async sessionSourcePath(sessionKey: string): Promise<string | undefined> {
+    const fromMem = this.sourcePathCache.get(sessionKey);
+    if (fromMem) return fromMem;
     const cached =
       this.sessions.find((s) => s.key === sessionKey)?.source ??
       this.named.get(sessionKey)?.source;
-    if (typeof cached === "string" && cached.trim()) return cached.trim();
+    if (typeof cached === "string" && cached.trim()) {
+      const trimmed = cached.trim();
+      this.sourcePathCache.set(sessionKey, trimmed);
+      if (this.sourcePathCache.size > 128) {
+        const oldest = this.sourcePathCache.keys().next().value;
+        if (oldest !== undefined) this.sourcePathCache.delete(oldest);
+      }
+      return trimmed;
+    }
     try {
       const s = (await this.get(`/v1/sessions/${encodeURIComponent(sessionKey)}`)) as UnifloSession;
-      return typeof s?.source === "string" && s.source.trim() ? s.source.trim() : undefined;
+      if (typeof s?.source === "string" && s.source.trim()) {
+        const trimmed = s.source.trim();
+        this.sourcePathCache.set(sessionKey, trimmed);
+        if (this.sourcePathCache.size > 128) {
+          const oldest = this.sourcePathCache.keys().next().value;
+          if (oldest !== undefined) this.sourcePathCache.delete(oldest);
+        }
+        return trimmed;
+      }
+      return undefined;
     } catch {
       return undefined;
     }
@@ -3183,10 +3207,47 @@ export class UnifloAdapter {
     const clampedLimit = Math.min(Math.max(limit, 1), 300);
     const cacheable = !before;
     const cacheKey = `${sessionKey}\0${clampedLimit}`;
+    // When live SSE (`/v1/stream`) is connected, `invalidateSessionEventsCache` clears entries immediately
+    // on every new event, so a longer hot-read TTL is safe and eliminates redundant Uniflo + disk hydrations
+    // across `term <-> chat` flips and hover prefetches.
+    const EVENTS_CACHE_TTL_LIVE_MS = 15_000;
+    const EVENTS_CACHE_TTL_POLL_MS = 2_000;
+    const cacheTtlMs = this.live ? EVENTS_CACHE_TTL_LIVE_MS : EVENTS_CACHE_TTL_POLL_MS;
     if (cacheable) {
+      const now = Date.now();
       const cached = this.eventsCache.get(cacheKey);
-      if (cached && Date.now() - cached.at < 2_000) {
+      if (cached && now - cached.at < cacheTtlMs) {
         return cached.result;
+      }
+      // Reuse a fresh superset page (e.g. cached limit=200 serving a limit=80 or limit=120 request)
+      // without hitting HTTP or re-hydrating Antigravity transcripts from disk.
+      const prefix = `${sessionKey}\0`;
+      for (const [k, entry] of this.eventsCache) {
+        if (!k.startsWith(prefix) || entry.limit < clampedLimit || now - entry.at >= cacheTtlMs) continue;
+        const all = entry.result.events;
+        if (all.length <= clampedLimit) {
+          return entry.result;
+        }
+        let start = all.length - clampedLimit;
+        const boundaryPos = typeof all[start]?.pos === "string" ? all[start]!.pos!.trim() : "";
+        if (boundaryPos && typeof all[start - 1]?.pos === "string" && all[start - 1]!.pos!.trim() === boundaryPos) {
+          let forward = start;
+          while (forward < all.length && (all[forward]?.pos ?? "").trim() === boundaryPos) forward += 1;
+          if (forward < all.length) {
+            start = forward;
+          } else {
+            let backward = start;
+            while (backward > 0 && (all[backward - 1]?.pos ?? "").trim() === boundaryPos) backward -= 1;
+            start = backward;
+          }
+        }
+        const sliced = all.slice(start);
+        const firstPos = typeof sliced[0]?.pos === "string" && sliced[0]!.pos!.trim() ? sliced[0]!.pos!.trim() : null;
+        return {
+          events: sliced,
+          more: start > 0 || entry.result.more,
+          nextBefore: start > 0 ? (firstPos ?? entry.result.nextBefore) : entry.result.nextBefore,
+        };
       }
       const inflight = this.eventsInflight.get(cacheKey);
       if (inflight) return inflight;
@@ -3212,7 +3273,7 @@ export class UnifloAdapter {
       };
       if (cacheable && (this.eventsEpoch.get(sessionKey) ?? 0) === startEpoch) {
         this.eventsCache.delete(cacheKey);
-        this.eventsCache.set(cacheKey, { at: Date.now(), result });
+        this.eventsCache.set(cacheKey, { at: Date.now(), limit: clampedLimit, result });
         while (this.eventsCache.size > 32) {
           const oldest = this.eventsCache.keys().next().value;
           if (oldest === undefined) break;

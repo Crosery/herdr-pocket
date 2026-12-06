@@ -100,7 +100,7 @@ import {
 } from "../lib/kittyProtocol";
 import { logAction, logger } from "../lib/log";
 import { native, type LocalTermCloseEvent, type LocalTermSizeEvent } from "../lib/native";
-import { registerWebglCounter } from "../lib/perfTelemetry";
+import { completeCmdTFirstPaint, markCmdTTerminalAttached, registerWebglCounter } from "../lib/perfTelemetry";
 import {
   acquireWebglSlot,
   getActiveWebglPoolCount,
@@ -1727,6 +1727,7 @@ export function TerminalSurface({
       initialAttachPending = false;
       window.clearTimeout(safetyRevealTimer);
       safetyRevealTimer = 0;
+      completeCmdTFirstPaint(agent.key);
       hostEl.dataset.ready = "true";
       const now = typeof performance !== "undefined" ? performance.now() : Date.now();
       trackTerminalReveal(now - mountStartedAt, mode);
@@ -3574,7 +3575,7 @@ export function TerminalSurface({
 
     let lastRawSeq: number | null = null;
     const startRelayStream = () => {
-      if (!alive || unsubRelay) return;
+      if (!alive || unsubRelay || agent.key.includes("/pending:")) return;
       lastRawSeq = null;
       if (!initialReadyDone) {
         initialAttachPending = true;
@@ -3648,6 +3649,7 @@ export function TerminalSurface({
             const wasFirstRaw = !sawRaw;
             if (wasFirstRaw) {
               sawRaw = true;
+              completeCmdTFirstPaint(agent.key);
               if (fallbackLines.length) {
                 pendingResetBeforeRawFlush = true;
                 initialBurstStartAt = 0;
@@ -3688,7 +3690,10 @@ export function TerminalSurface({
           }
         },
         (state: { kind?: string; result?: { raw?: boolean } } | undefined) => {
-          if (state?.kind === "live") lastRawSeq = null;
+          if (state?.kind === "live") {
+            lastRawSeq = null;
+            markCmdTTerminalAttached(agent.key);
+          }
           relayFallback?.onStreamState(state);
         },
       );

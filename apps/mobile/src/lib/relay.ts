@@ -778,10 +778,19 @@ class SocketLink implements Link {
   private callOnce(to: string, method: RpcMethod, params: unknown, timeoutMs: number): Promise<unknown> {
     const link = this.direct.get(to);
     if (!link?.open || method === "direct.offer" || method === "webrtc.offer") return this.relayCall(to, method, params, timeoutMs);
-    return link.call(method, params, timeoutMs).catch((e: unknown) => {
+    const hasDedupInputId =
+      method === "terminal.input" &&
+      Boolean(params && typeof params === "object" && typeof (params as { inputId?: unknown }).inputId === "string" && ((params as { inputId: string }).inputId).trim().length > 0);
+    const canReplayOnRelay = SAFE_AGAIN.has(method) || hasDedupInputId;
+    const DIRECT_INTERACTIVE_FAILOVER_MS = 1_800;
+    const directTimeoutMs =
+      hasDedupInputId && this.ws?.readyState === WebSocket.OPEN
+        ? Math.min(timeoutMs, DIRECT_INTERACTIVE_FAILOVER_MS)
+        : timeoutMs;
+    return link.call(method, params, directTimeoutMs).catch((e: unknown) => {
       if (!(e instanceof DirectError)) throw e;
-      // The link died under a safe read/upload or failed before sending any bytes: replay via relay.
-      if ((e.code === "offline" || e.code === "timeout") && (SAFE_AGAIN.has(method) || !e.uncertain)) return this.relayCall(to, method, params, timeoutMs);
+      // The link died under a safe read/upload, an idempotent inputId terminal.input, or failed before sending any bytes: replay via relay.
+      if ((e.code === "offline" || e.code === "timeout") && (canReplayOnRelay || !e.uncertain)) return this.relayCall(to, method, params, timeoutMs);
       if (e.code !== "not_found") applog("warn", "rpc", `${method} failed over the direct link: ${e.code}: ${e.message}`, { to });
       throw new RelayError(e.code, e.message, e.uncertain);
     });
