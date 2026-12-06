@@ -287,10 +287,57 @@ export function needsTerminalBottomSnap(term: Pick<XTerm, "buffer"> | null | und
 }
 
 const MOUSE_REPORT_SEQ_RE = /^(?:\x1b\[<[0-9;]+[Mm]|\x1b\[M[\s\S]{3})+$/;
+const TERMINAL_FOCUS_REPORT_RE = /^(?:\x1b\[[IO])+$/;
+const TERMINAL_DA_REPORT_RE = /^\x1b\[[?>=][0-9;]*c$/;
+const TERMINAL_WIN_SIZE_REPORT_RE = /^\x1b\[(?:4|6|8);[0-9]+;[0-9]+t$/;
+const TERMINAL_OSC_COLOR_REPORT_RE = /^\x1b\](?:10|11|12);rgb:[^\x07\x1b]+(?:\x07|\x1b\\)$/;
+const TERMINAL_BARE_MODIFIER_KEYS: ReadonlySet<string> = new Set([
+  "Meta",
+  "Control",
+  "Alt",
+  "Shift",
+]);
 
 /** Matches SGR (`ESC[<...M/m`) and X10/VT200 (`ESC[M...`) mouse tracking escape sequences. */
 export function isTerminalMouseReport(data: string): boolean {
   return MOUSE_REPORT_SEQ_RE.test(data);
+}
+
+/**
+ * Matches non-user terminal protocol replies (DECSET 1004 focus in/out, DA1/DA2, CSI 4/6/8 t
+ * window/cell metrics, and OSC 10/11/12 color replies) emitted automatically by xterm `onData`.
+ * Forwarding these must preserve the user's current scrollback viewport instead of snapping to bottom.
+ */
+export function isTerminalNonInputReport(data: string): boolean {
+  return (
+    TERMINAL_FOCUS_REPORT_RE.test(data) ||
+    TERMINAL_DA_REPORT_RE.test(data) ||
+    TERMINAL_WIN_SIZE_REPORT_RE.test(data) ||
+    TERMINAL_OSC_COLOR_REPORT_RE.test(data)
+  );
+}
+
+/**
+ * Returns true for bare modifier key events (`Meta`, `Control`, `Alt`, `Shift`) that never emit
+ * PTY input bytes and must not trigger xterm `_keyDown`/`_keyUp` scroll-to-bottom or focus side effects.
+ */
+export function isTerminalBareModifierKey(e: { key?: string }): boolean {
+  return Boolean(e.key && TERMINAL_BARE_MODIFIER_KEYS.has(e.key));
+}
+
+/**
+ * Focuses an xterm instance without letting the browser scroll the enclosing viewport toward
+ * `.xterm-helper-textarea` (important when Cmd+Clicking file links while scrolled up).
+ */
+export function focusTerminalWithoutScroll(
+  term: { textarea?: Pick<HTMLTextAreaElement, "focus"> | null; focus: () => void } | null | undefined,
+): void {
+  if (!term) return;
+  if (term.textarea) {
+    term.textarea.focus({ preventScroll: true });
+  } else {
+    term.focus();
+  }
 }
 
 export interface TerminalWheelEventLike {
@@ -441,7 +488,8 @@ export function createTerminalWheelController(options: TerminalWheelControllerOp
     e: TerminalWheelEventLike,
     onStepUp?: () => void,
   ): NormalWheelResult => {
-    if (e.ctrlKey || e.metaKey) return { handled: false, direction: "none", animated: false };
+    // Only ctrlKey is trackpad pinch-to-zoom; metaKey (macOS Command) is held during Cmd+Scroll/Cmd+Click link jumps.
+    if (e.ctrlKey) return { handled: false, direction: "none", animated: false };
     if (e.deltaY === 0 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
       return { handled: false, direction: "none", animated: false };
     }
@@ -517,7 +565,7 @@ export function createTerminalWheelController(options: TerminalWheelControllerOp
   };
 
   const consumeAltWheelTicks = (e: TerminalWheelEventLike, cellHeight: number): number => {
-    if (e.ctrlKey || e.metaKey) return 0;
+    if (e.ctrlKey) return 0;
     if (e.deltaY === 0 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return 0;
     const now = getNow();
     const sign = e.deltaY < 0 ? -1 : 1;

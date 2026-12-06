@@ -4,6 +4,69 @@ import { logger } from "./log";
 export const CHAT_AUTO_FILL_BUFFER_PX = 96;
 export const CHAT_LAYOUT_GAP_THRESHOLD_PX = 120;
 export const CHAT_LAYOUT_MIN_VIEWPORT_PX = 240;
+export const CHAT_STICK_BOTTOM_THRESHOLD_PX = 72;
+export const CHAT_USER_SCROLL_UP_SLOP_PX = 2;
+export const CHAT_USER_WHEEL_UP_GRACE_MS = 250;
+export const CHAT_SMOOTH_SCROLL_SETTLE_MS = 600;
+
+export interface ChatPinnedScrollReconcileInput {
+  prevStickToBottom: boolean;
+  prevScrollTop: number;
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  hasPrependAnchor: boolean;
+  hasSelectionInside: boolean;
+  userScrollingUp?: boolean;
+  smoothScrollInFlight?: boolean;
+  source: "resize" | "scroll";
+}
+
+export interface ChatPinnedScrollReconcileResult {
+  nextStickToBottom: boolean;
+  shouldPinToBottom: boolean;
+}
+
+/**
+ * Reconciles sticky-bottom tracking across streaming `ResizeObserver` growth and scroll events.
+ * Prevents streaming content expansion from lagging behind the bottom or falsely clearing
+ * `stickToBottom`, while immediately yielding to intentional user upward scroll or text selection.
+ */
+export function reconcilePinnedChatScroll(
+  input: ChatPinnedScrollReconcileInput,
+): ChatPinnedScrollReconcileResult {
+  if (input.hasPrependAnchor) {
+    return { nextStickToBottom: false, shouldPinToBottom: false };
+  }
+  const distanceFromBottom = Math.max(0, input.scrollHeight - input.scrollTop - input.clientHeight);
+  const nearBottom = distanceFromBottom < CHAT_STICK_BOTTOM_THRESHOLD_PX;
+  const scrolledUp = input.scrollTop < input.prevScrollTop - CHAT_USER_SCROLL_UP_SLOP_PX;
+  const userIntendsUp = Boolean(input.userScrollingUp) || scrolledUp;
+
+  if (input.source === "resize") {
+    if (!input.prevStickToBottom) {
+      return { nextStickToBottom: false, shouldPinToBottom: false };
+    }
+    if (userIntendsUp && !nearBottom) {
+      return { nextStickToBottom: false, shouldPinToBottom: false };
+    }
+    if (Boolean(input.userScrollingUp) || input.hasSelectionInside) {
+      return { nextStickToBottom: !Boolean(input.userScrollingUp), shouldPinToBottom: false };
+    }
+    return { nextStickToBottom: true, shouldPinToBottom: distanceFromBottom > 0 };
+  }
+
+  if (userIntendsUp && !nearBottom) {
+    return { nextStickToBottom: false, shouldPinToBottom: false };
+  }
+  if (input.prevStickToBottom && !userIntendsUp && !nearBottom) {
+    if (input.hasSelectionInside || input.smoothScrollInFlight) {
+      return { nextStickToBottom: true, shouldPinToBottom: false };
+    }
+    return { nextStickToBottom: true, shouldPinToBottom: true };
+  }
+  return { nextStickToBottom: nearBottom, shouldPinToBottom: false };
+}
 
 export type ChatLayoutGapAnomaly =
   | "underfilled_with_more"
