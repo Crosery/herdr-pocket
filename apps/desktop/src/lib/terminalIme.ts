@@ -9,25 +9,116 @@ export function isImeKeyEvent(e: TerminalImeKeyLike): boolean {
   return Boolean(e.isComposing || e.keyCode === 229 || e.key === "Process" || e.key === "Dead");
 }
 
+/** Non-IME erase & navigation keys that invalidate any stale text left in `.xterm-helper-textarea`. */
+export const TERMINAL_IME_RESET_KEYS: ReadonlySet<string> = new Set([
+  "Backspace",
+  "Delete",
+  "Enter",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+  "Tab",
+  "Escape",
+]);
+
+/** Returns true when a non-IME keydown should clear stale buffered text in `.xterm-helper-textarea`. */
+export function shouldResetTerminalImeOnKeyDown(e: TerminalImeKeyLike): boolean {
+  if (isImeKeyEvent(e)) return false;
+  return Boolean(e.key && TERMINAL_IME_RESET_KEYS.has(e.key));
+}
+
+/**
+ * Computes ONLY the newly inserted middle substring between `oldValue` and `newValue`
+ * using UTF-16 surrogate-safe longest common prefix + longest common suffix.
+ *
+ * Returns `""` on identical text or pure deletions (never replaying historical prefix/suffix
+ * when WebKitGTK + fcitx5 mutates `.xterm-helper-textarea` with a prefix mismatch or same-length edit).
+ */
+export function diffTerminalTextareaChange(oldValue: string, newValue: string): string {
+  if (!newValue || oldValue === newValue) return "";
+  if (!oldValue) return newValue;
+
+  const oldLen = oldValue.length;
+  const newLen = newValue.length;
+
+  let prefix = 0;
+  const minLen = Math.min(oldLen, newLen);
+  while (prefix < minLen && oldValue.charCodeAt(prefix) === newValue.charCodeAt(prefix)) {
+    prefix += 1;
+  }
+  // Never split a UTF-16 surrogate pair at the prefix boundary.
+  if (prefix > 0) {
+    const prevCode = newValue.charCodeAt(prefix - 1);
+    if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+      const nextNew = prefix < newLen ? newValue.charCodeAt(prefix) : 0;
+      const nextOld = prefix < oldLen ? oldValue.charCodeAt(prefix) : 0;
+      if ((nextNew >= 0xdc00 && nextNew <= 0xdfff) || (nextOld >= 0xdc00 && nextOld <= 0xdfff)) {
+        prefix -= 1;
+      }
+    }
+  }
+
+  let oldEnd = oldLen;
+  let newEnd = newLen;
+  while (oldEnd > prefix && newEnd > prefix && oldValue.charCodeAt(oldEnd - 1) === newValue.charCodeAt(newEnd - 1)) {
+    oldEnd -= 1;
+    newEnd -= 1;
+  }
+  // Never split a UTF-16 surrogate pair at the suffix boundary.
+  if (newEnd < newLen) {
+    const firstSuffixCode = newValue.charCodeAt(newEnd);
+    if (firstSuffixCode >= 0xdc00 && firstSuffixCode <= 0xdfff) {
+      const prevNew = newEnd > 0 ? newValue.charCodeAt(newEnd - 1) : 0;
+      const prevOld = oldEnd > 0 ? oldValue.charCodeAt(oldEnd - 1) : 0;
+      if ((prevNew >= 0xd800 && prevNew <= 0xdbff) || (prevOld >= 0xd800 && prevOld <= 0xdbff)) {
+        oldEnd += 1;
+        newEnd += 1;
+      }
+    }
+  }
+
+  if (newEnd <= prefix) return "";
+  return newValue.slice(prefix, newEnd);
+}
+
 export interface TerminalImeBridge {
   handleXtermData(data: string): void;
   isComposing(): boolean;
   syncCompositionOverlay(): void;
+  resetBuffer(): number;
+  getResetSeq(): number;
   dispose(): void;
+}
+
+export interface XtermCompositionHelperLike {
+  readonly isComposing?: boolean;
+  _isComposing?: boolean;
+  _isSendingComposition?: boolean;
+  _textarea?: { value: string };
+  _dataAlreadySent?: string;
+  _coreService?: { triggerDataEvent(data: string, wasUserInput?: boolean): void };
+  _handleAnyTextareaChanges?: () => void;
+  updateCompositionElements?: (recursed?: boolean) => void;
 }
 
 export type TerminalImeTelemetryEvent = "rescue_xpc" | "rescue_comp" | "paste_dedup";
 
 export interface AttachTerminalImeOptions {
   onTelemetry?: (event: TerminalImeTelemetryEvent, meta: Record<string, number | string | boolean>) => void;
+  idleCompactAfterMs?: number;
 }
 
 const INPUT_SETTLE_MS = 12;
 const COMP_SETTLE_MS = 14;
 const PASTE_SUPPRESS_MS = 80;
 const COMMIT_MATCH_WINDOW_MS = 120;
-const IDLE_COMPACT_AFTER_MS = 2_500;
-const IDLE_COMPACT_MIN_LEN = 16_384;
+export const IDLE_COMPACT_AFTER_MS = 1_500;
+export const IDLE_COMPACT_MIN_LEN = 0;
 const COMMIT_INPUT_TYPES = new Set([
   "insertText",
   "insertFromComposition",
@@ -143,7 +234,9 @@ export function attachTerminalImeBridge(
   opts?: AttachTerminalImeOptions,
 ): TerminalImeBridge {
   let composing = false;
+  let disposed = false;
   let emittedSeq = 0;
+  let resetSeq = 0;
   let beforeInputSeq: number | null = null;
   let captureSeq: number | null = null;
   let lastCompEnd: { data: string; at: number } | null = null;
@@ -151,6 +244,10 @@ export function attachTerminalImeBridge(
   let lastActivityAt = Date.now();
   let lastTextareaValue = textarea?.value ?? "";
   let compactTimer: ReturnType<typeof setTimeout> | null = null;
+  const idleCompactMs =
+    typeof opts?.idleCompactAfterMs === "number" && Number.isFinite(opts.idleCompactAfterMs) && opts.idleCompactAfterMs > 0
+      ? opts.idleCompactAfterMs
+      : IDLE_COMPACT_AFTER_MS;
   const xtermCommits: PendingXtermCommit[] = [];
   const timers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -188,6 +285,8 @@ export function attachTerminalImeBridge(
     return true;
   };
 
+  let onPostXtermData: () => void = () => {};
+
   const handleXtermData = (data: string) => {
     if (!data) return;
     lastActivityAt = Date.now();
@@ -196,6 +295,7 @@ export function attachTerminalImeBridge(
     xtermCommits.push({ data, at: lastActivityAt });
     if (xtermCommits.length > 32) xtermCommits.shift();
     onCommit(data);
+    onPostXtermData();
   };
 
   if (!textarea) {
@@ -203,7 +303,15 @@ export function attachTerminalImeBridge(
       handleXtermData,
       isComposing: () => false,
       syncCompositionOverlay: () => {},
-      dispose: () => {},
+      resetBuffer: () => {
+        if (disposed) return resetSeq;
+        resetSeq += 1;
+        return resetSeq;
+      },
+      getResetSeq: () => resetSeq,
+      dispose: () => {
+        disposed = true;
+      },
     };
   }
 
@@ -215,23 +323,48 @@ export function attachTerminalImeBridge(
   const scheduleTimer = (ms: number, fn: () => void) => {
     const id = setTimeout(() => {
       timers.delete(id);
-      fn();
+      if (!disposed) fn();
     }, ms);
     timers.add(id);
   };
 
-  // Never reset textarea.value during active typing; xterm CompositionHelper relies on monotonic offsets.
-  // Only reclaim unbounded growth after prolonged idle when no composition is active.
-  const scheduleLongIdleCompact = () => {
-    if (textarea.value.length <= IDLE_COMPACT_MIN_LEN) return;
-    if (compactTimer !== null) clearTimeout(compactTimer);
-    compactTimer = setTimeout(() => {
+  const resetBuffer = (): number => {
+    if (disposed || composing) return resetSeq;
+    if (compactTimer !== null) {
+      clearTimeout(compactTimer);
       compactTimer = null;
-      if (!composing && textarea.value.length > IDLE_COMPACT_MIN_LEN && Date.now() - lastActivityAt >= IDLE_COMPACT_AFTER_MS) {
-        textarea.value = "";
-        lastTextareaValue = "";
-      }
-    }, IDLE_COMPACT_AFTER_MS);
+    }
+    textarea.value = "";
+    lastTextareaValue = "";
+    beforeInputSeq = null;
+    captureSeq = null;
+    resetSeq += 1;
+    return resetSeq;
+  };
+
+  // Never reset textarea.value during active composition; xterm CompositionHelper relies on monotonic offsets.
+  // Clear buffered text cleanly after a short idle pause so WebKitGTK/fcitx5 never accumulates stale history.
+  const scheduleLongIdleCompact = () => {
+    if (disposed || composing || textarea.value.length <= IDLE_COMPACT_MIN_LEN) return;
+    if (compactTimer !== null) clearTimeout(compactTimer);
+    const arm = (delayMs: number) => {
+      compactTimer = setTimeout(() => {
+        compactTimer = null;
+        if (disposed || composing || textarea.value.length <= IDLE_COMPACT_MIN_LEN) return;
+        const elapsed = Date.now() - lastActivityAt;
+        if (elapsed >= idleCompactMs) {
+          resetBuffer();
+        } else {
+          arm(Math.max(16, idleCompactMs - elapsed));
+        }
+      }, delayMs);
+      (compactTimer as unknown as { unref?: () => void }).unref?.();
+    };
+    arm(idleCompactMs);
+  };
+
+  onPostXtermData = () => {
+    if (!composing) scheduleLongIdleCompact();
   };
 
   const findCompositionView = (): HTMLElement | null => {
@@ -351,6 +484,10 @@ export function attachTerminalImeBridge(
 
   const onCompositionStart = () => {
     composing = true;
+    if (compactTimer !== null) {
+      clearTimeout(compactTimer);
+      compactTimer = null;
+    }
     lastActivityAt = Date.now();
     lastTextareaValue = textarea.value;
     beforeInputSeq = null;
@@ -432,15 +569,7 @@ export function attachTerminalImeBridge(
     let rawData = typeof inputEv.data === "string" ? inputEv.data : "";
     if (!rawData && inputEv.data == null && isAllowedCommitType && curVal.length > prevVal.length) {
       // Android / HarmonyOS WebViews often fire `input` with `e.data === null` after appending to textarea.value.
-      if (curVal.startsWith(prevVal)) {
-        rawData = curVal.slice(prevVal.length);
-      } else {
-        let prefix = 0;
-        while (prefix < prevVal.length && prefix < curVal.length && prevVal[prefix] === curVal[prefix]) {
-          prefix += 1;
-        }
-        if (prefix === prevVal.length) rawData = curVal.slice(prefix);
-      }
+      rawData = diffTerminalTextareaChange(prevVal, curVal);
     }
     if (!rawData || !isAllowedCommitType) {
       scheduleLongIdleCompact();
@@ -486,7 +615,10 @@ export function attachTerminalImeBridge(
     handleXtermData,
     isComposing: () => composing,
     syncCompositionOverlay: clampCompositionOverlay,
+    resetBuffer,
+    getResetSeq: () => resetSeq,
     dispose: () => {
+      disposed = true;
       if (compactTimer !== null) {
         clearTimeout(compactTimer);
         compactTimer = null;
@@ -502,4 +634,73 @@ export function attachTerminalImeBridge(
       textarea.removeEventListener("input", onBubbleInput);
     },
   };
+}
+
+const patchedCompositionHelpers = new WeakSet<XtermCompositionHelperLike>();
+
+/**
+ * Patches xterm.js `CompositionHelper` so:
+ * 1. `updateCompositionElements` keeps the inline preedit overlay clamped inside `.xterm-screen`.
+ * 2. `_handleAnyTextareaChanges` emits ONLY `diffTerminalTextareaChange(oldValue, newValue)` guarded by
+ *    monotonic `imeBridge.getResetSeq()`, eliminating WebKitGTK + fcitx5 (`keyCode === 229`) replays of
+ *    historical/backspaced characters when `newValue.replace(oldValue, "")` fails to strip stale prefix text.
+ */
+export function patchXtermCompositionHelper(
+  compHelper: XtermCompositionHelperLike | null | undefined,
+  imeBridge: TerminalImeBridge,
+): boolean {
+  if (!compHelper || patchedCompositionHelpers.has(compHelper)) return false;
+  let patched = false;
+  if (typeof compHelper.updateCompositionElements === "function") {
+    const origUpdate = compHelper.updateCompositionElements.bind(compHelper);
+    compHelper.updateCompositionElements = (recursed?: boolean) => {
+      origUpdate(recursed);
+      imeBridge.syncCompositionOverlay();
+    };
+    patched = true;
+  }
+  if (
+    typeof compHelper._handleAnyTextareaChanges === "function" &&
+    compHelper._textarea &&
+    typeof compHelper._coreService?.triggerDataEvent === "function"
+  ) {
+    let pendingCount = 0;
+    let baseValue = "";
+    let baseResetSeq = -1;
+    compHelper._handleAnyTextareaChanges = function patchedHandleAnyTextareaChanges(
+      this: XtermCompositionHelperLike,
+    ) {
+      const ta = this._textarea;
+      const coreService = this._coreService;
+      if (!ta || !coreService) return;
+      const myResetSeq = imeBridge.getResetSeq();
+      if (pendingCount === 0 || baseResetSeq !== myResetSeq) {
+        baseValue = ta.value;
+        baseResetSeq = myResetSeq;
+      }
+      pendingCount += 1;
+      setTimeout(() => {
+        pendingCount = Math.max(0, pendingCount - 1);
+        if (this._isComposing || this.isComposing || imeBridge.isComposing()) return;
+        if (imeBridge.getResetSeq() !== myResetSeq) return;
+        const newValue = ta.value;
+        const prevBaseValue = baseValue;
+        if (newValue === prevBaseValue) {
+          this._dataAlreadySent = "";
+          return;
+        }
+        const diff = diffTerminalTextareaChange(prevBaseValue, newValue);
+        baseValue = newValue;
+        this._dataAlreadySent = diff;
+        if (diff.length > 0) {
+          coreService.triggerDataEvent(diff, true);
+        } else if (newValue.length < prevBaseValue.length) {
+          coreService.triggerDataEvent("\x7f", true);
+        }
+      }, 0);
+    };
+    patched = true;
+  }
+  if (patched) patchedCompositionHelpers.add(compHelper);
+  return patched;
 }
