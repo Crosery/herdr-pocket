@@ -1413,6 +1413,7 @@ async function agentsCommand(argv: string[], leadingFlags: OutputModeFlags): Pro
             where: a.where,
             title: a.title ?? a.preview ?? "",
             cwd: a.cwd,
+            sessionKey: a.sessionKey ?? null,
           };
         }),
       },

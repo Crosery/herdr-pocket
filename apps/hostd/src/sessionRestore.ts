@@ -27,6 +27,7 @@ import { CONFIG_DIR } from "./config.ts";
 import { checkFolder, resumeArgv, withProgramPath } from "./create.ts";
 import { HcAdapter, type HcTerminal } from "./hc.ts";
 import { IS_WINDOWS, programName } from "./platform.ts";
+import { argvSessionId } from "./sessionhint.ts";
 import { base } from "./util.ts";
 
 export const RESTORE_STATE_PATH = join(CONFIG_DIR, "agent-restore.json");
@@ -159,6 +160,8 @@ export interface PersistedAgentEntry {
   /** Root Uniflo session key (never a transient subagent key). */
   sessionKey?: string;
   sessionId?: string;
+  /** Last reset observed for this terminal, used to retire its old recovery target. */
+  sessionClearedAt?: number;
   /** Sanitized launch flags preserved across restarts (e.g. Claude `--permission-mode`, `--model`). */
   safeFlags?: string[];
   /** Canonical Uniflo resume argv cached at record time for instant post-reboot recovery. */
@@ -400,8 +403,11 @@ export function extractSafeFlags(harness: string, fgArgv?: readonly string[]): s
 /** Extracts a session ID directly from a foreground agent's argv as a Uniflo-independent fallback. */
 export function extractSessionIdFromArgv(fgArgv?: readonly string[]): string | undefined {
   if (!fgArgv || fgArgv.length < 2) return undefined;
+  const id = argvSessionId(fgArgv, canonicalUnifloHarnessId(fgArgv[0]));
+  if (id && SAFE_SESSION_ID_RE.test(id)) return id;
   for (let i = 1; i < fgArgv.length; i += 1) {
     const a = fgArgv[i]!;
+    if (a === "--") break;
     if (a === "--resume" || a === "-r" || a === "--session" || a === "--conversation") {
       const next = fgArgv[i + 1];
       if (next && SAFE_SESSION_ID_RE.test(next)) return next;
@@ -996,6 +1002,7 @@ export class AgentSessionRestorer {
           e.harness,
           e.sessionKey ?? "",
           e.sessionId ?? "",
+          e.sessionClearedAt ?? 0,
           e.safeFlags ?? [],
           e.cachedResumeArgv ?? [],
           e.lastResumeKey ?? "",
@@ -1252,8 +1259,15 @@ export class AgentSessionRestorer {
       const prev = this.state.entries[addr];
       const sameTerminal = Boolean(prev && (!prev.createdMs || !t.created_ms || prev.createdMs === t.created_ms));
       const rootKey = this.canonicalSessionKey(agent.sessionKey);
+      const clearedAt = agent.sessionClearedAt;
+      const newClear = clearedAt !== undefined && clearedAt !== (sameTerminal ? prev?.sessionClearedAt : undefined);
+      const pendingClear = sameTerminal && prev?.sessionClearedAt !== undefined && !prev.sessionKey;
+      const keepPreviousSession = sameTerminal && !newClear;
+      if (newClear) fastExitPersist = true;
       // Prefer authoritative Uniflo sessionKey over heuristic argv extraction.
-      const extractedId = sessionIdFromKey(rootKey) ?? extractSessionIdFromArgv(t.foreground?.argv);
+      const extractedId = sessionIdFromKey(rootKey) ??
+        (clearedAt === undefined && !pendingClear ? extractSessionIdFromArgv(t.foreground?.argv) : undefined);
+      const recoveryClearAt = clearedAt ?? (pendingClear && !rootKey ? prev?.sessionClearedAt : undefined);
       const canonicalHarness = canonicalHarnessName(agent.harness);
       const synthesizedKey =
         !rootKey && extractedId && canonicalHarness ? `${canonicalHarness}:${extractedId}` : undefined;
@@ -1261,8 +1275,8 @@ export class AgentSessionRestorer {
       const createdMs = typeof t.created_ms === "number" ? t.created_ms : sameTerminal ? prev?.createdMs : undefined;
       const shellPid = typeof t.pid === "number" ? t.pid : sameTerminal ? prev?.shellPid : undefined;
       const keep = t.keep !== false;
-      const sessionKey = rootKey ?? (sameTerminal ? prev?.sessionKey : undefined) ?? synthesizedKey;
-      const sessionId = extractedId ?? (sameTerminal ? prev?.sessionId : undefined);
+      const sessionKey = rootKey ?? (keepPreviousSession ? prev?.sessionKey : undefined) ?? synthesizedKey;
+      const sessionId = extractedId ?? (keepPreviousSession ? prev?.sessionId : undefined);
       const cwd = agent.cwd ?? t.foreground?.cwd ?? t.cwd ?? (sameTerminal ? prev?.cwd : undefined);
       const where = agent.where ?? t.labels?.where ?? (sameTerminal ? prev?.where : undefined);
       const spaceId = t.labels?.["herdr.space"]?.trim() || (sameTerminal ? prev?.spaceId : undefined);
@@ -1277,10 +1291,10 @@ export class AgentSessionRestorer {
           ? prev.safeFlags
           : undefined;
       const cachedResumeArgv =
-        sameTerminal && prev?.sessionKey === sessionKey && prev?.cachedResumeArgv?.length
+        keepPreviousSession && prev?.sessionKey === sessionKey && prev?.cachedResumeArgv?.length
           ? prev.cachedResumeArgv
           : undefined;
-      const lastResumeKey = sameTerminal ? prev?.lastResumeKey : undefined;
+      const lastResumeKey = keepPreviousSession ? prev?.lastResumeKey : undefined;
 
       if (
         !prev ||
@@ -1294,6 +1308,7 @@ export class AgentSessionRestorer {
         prev.harness !== agent.harness ||
         prev.sessionKey !== sessionKey ||
         prev.sessionId !== sessionId ||
+        prev.sessionClearedAt !== recoveryClearAt ||
         !stringArraysEqual(prev.safeFlags, nextSafeFlags) ||
         !stringArraysEqual(prev.cachedResumeArgv, cachedResumeArgv) ||
         prev.lastResumeKey !== lastResumeKey ||
@@ -1318,6 +1333,7 @@ export class AgentSessionRestorer {
         lastStatus: agent.status,
         ...(sessionKey ? { sessionKey } : {}),
         ...(sessionId ? { sessionId } : {}),
+        ...(recoveryClearAt !== undefined ? { sessionClearedAt: recoveryClearAt } : {}),
         ...(nextSafeFlags?.length ? { safeFlags: nextSafeFlags } : {}),
         ...(cachedResumeArgv ? { cachedResumeArgv } : {}),
         lastSeenAt: now,
