@@ -1301,7 +1301,7 @@ export class Host {
     if (!signature || this.stopped) return undefined;
     const previous = this.codexScreenHints.get(a.key);
     if (previous?.pending) return previous.pending;
-    if (previous?.signature === signature && (a.sessionKey || Date.now() < previous.retryAt)) return undefined;
+    if (previous?.signature === signature && (a.sessionKey || (!requested && Date.now() < previous.retryAt))) return undefined;
     if (!requested && this.codexScreenProbes >= MAX_CODEX_SCREEN_PROBES) return undefined;
     const term = this.hc.terminals.get(a.localId)!;
     const cwd = term.foreground!.cwd!;

@@ -70,6 +70,8 @@ import {
 } from "../lib/smoothStream";
 import {
   createInitialMobileSessionState,
+  isMobileLiveBusyAgent,
+  resolveMobileNotFoundAction,
   resolveMobileQuerySessionSync,
   resolveMobileSessionTransition,
   type MobileSessionState,
@@ -2532,23 +2534,32 @@ function SessionChatView({
       else if (event?.kind === "alive") setStreamState("live");
     }, (state) => {
       const noSession = state.code === "not_found" && !sub;
+      let waitingAfterState = noSession;
       if (state.code === "not_found" && !sub) {
-        const hadActive = Boolean(session || liveEventsRef.current.length > 0);
-        const cleanCleared = sessionClearedRef.current && !exitedToShell;
-        setSessionState((prev) => ({
-          agentKey: agent.key,
-          propSession: agent.sessionKey,
-          session: undefined,
-          program: program ?? prev.program,
-          ...(prev.clearedAt !== undefined ? { clearedAt: prev.clearedAt } : {}),
-        }));
-        setLiveEvents([]);
-        setOlder([]);
-        setOlderCursor(undefined);
-        recordMobileSessionEvents(agent.key, []);
-        setSessionEnded(cleanCleared ? false : (hadActive || exitedToShell));
+        const nf = resolveMobileNotFoundAction({
+          exitedToShell,
+          isShell: Boolean(agent.isShell),
+          hasLiveEvents: liveEventsRef.current.length > 0,
+          hadActive: Boolean(session || liveEventsRef.current.length > 0),
+          cleanCleared: sessionClearedRef.current && !exitedToShell,
+        });
+        waitingAfterState = nf.waitingForSession;
+        if (nf.shouldWipe) {
+          setSessionState((prev) => ({
+            agentKey: agent.key,
+            propSession: agent.sessionKey,
+            session: undefined,
+            program: program ?? prev.program,
+            ...(prev.clearedAt !== undefined ? { clearedAt: prev.clearedAt } : {}),
+          }));
+          setLiveEvents([]);
+          setOlder([]);
+          setOlderCursor(undefined);
+          recordMobileSessionEvents(agent.key, []);
+        }
+        setSessionEnded(nf.sessionEnded);
       }
-      setWaitingForSession(noSession);
+      setWaitingForSession(waitingAfterState);
       setStreamState(state.status === "open" ? "live" : "error");
       // A stream that reopens after a drop may have missed events; the page query fills them in.
       if (state.status === "open") {
@@ -3036,7 +3047,12 @@ function SessionChatView({
     return <EmptyState mood="waiting" title="对话没加载出来" body={(q.error as Error).message} action={<PocketButton variant="text" onPress={() => q.refetch()}>再试一次</PocketButton>} />;
   }
   if (sub && !rows.length) return <EmptyState mood="sleepy" title="还没有对话" />;
-  const showEndedRecovery = !sub && (sessionEnded || (exitedToShell && !agent.sessionKey));
+  const liveBusyAgent = isMobileLiveBusyAgent({
+    exitedToShell,
+    isShell: Boolean(agent.isShell),
+    status: agent.status,
+  });
+  const showEndedRecovery = !sub && ((sessionEnded && !liveBusyAgent) || (exitedToShell && !agent.sessionKey));
   const connectionNote = !linkOnline && streamState !== "live"
     ? "和服务器断开了，正在重连"
     : showEndedRecovery

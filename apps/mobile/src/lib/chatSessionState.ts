@@ -240,3 +240,42 @@ export function safeDecodeAgentKey(raw: unknown): string {
     return str;
   }
 }
+
+/**
+ * Resolves how Mobile `SessionChatView` handles a `not_found` error on the live `session` stream:
+ * live non-shell TUIs preserve rendered events and wait/poll cleanly, whereas truly exited/shell
+ * terminals (`exitedToShell || isShell`) clear stale events and enter ended-session recovery.
+ */
+export function resolveMobileNotFoundAction(input: {
+  exitedToShell: boolean;
+  isShell: boolean;
+  hasLiveEvents: boolean;
+  hadActive: boolean;
+  cleanCleared: boolean;
+}): {
+  shouldWipe: boolean;
+  sessionEnded: boolean;
+  waitingForSession: boolean;
+} {
+  if (!input.exitedToShell && !input.isShell) {
+    return {
+      shouldWipe: false,
+      sessionEnded: false,
+      waitingForSession: !input.hasLiveEvents,
+    };
+  }
+  return {
+    shouldWipe: true,
+    sessionEnded: input.cleanCleared ? false : input.hadActive || input.exitedToShell,
+    waitingForSession: true,
+  };
+}
+
+/** True when a Mobile agent TUI is actively running (`working` / `blocked`) and has not exited to shell. */
+export function isMobileLiveBusyAgent(input: {
+  exitedToShell: boolean;
+  isShell: boolean;
+  status: string | undefined;
+}): boolean {
+  return !input.exitedToShell && !input.isShell && (input.status === "working" || input.status === "blocked");
+}

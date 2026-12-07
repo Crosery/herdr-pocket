@@ -220,3 +220,33 @@ test("crash recovery forgets the pre-clear session while the new transcript is s
   restarted.observe(terminals, [{ ...a, sessionClearedAt }]);
   assert.equal(restarted.getEntriesSnapshot().t1?.sessionKey, `codex:${OTHER}`, "a later transient miss keeps the new session");
 });
+
+test("on-demand sessionOf bypasses background Codex screen-hint retryAt cooldown", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "pocket-session-bind-req-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const codexHome = join(home, ".codex");
+  await mkdir(codexHome);
+  const name = "Requested bypass cooldown test";
+  await writeFile(join(codexHome, "session_index.jsonl"), JSON.stringify({ id: ROOT, thread_name: name }) + "\n");
+  const now = Date.now();
+  const host = new Host({ config: { server: "http://localhost:9", token: "test", deviceId: "device", name: "test" }, log: () => {} });
+  t.after(() => host.stop());
+  host.sources = ["hc", "uniflo"];
+  host.sessionHints = new SessionHints(home);
+  host.uniflo.sessions = [root("codex", ROOT, { started_at: now - 3_600_000, updated_at: now - 1_800_000 })];
+  t.mock.method(host.uniflo, "refresh", async () => {});
+  host.hc.terminals.set("t1", {
+    address: "t1", state: "live", cwd, title: `${name} | repo`, created_ms: now - 10_000,
+    status: { app: "codex", state: "idle" }, foreground: { argv: ["codex"], cwd, pid: 7309 },
+  });
+  let ready = false;
+  t.mock.method(host.hc, "snapshotText", async () =>
+    ready ? `  model · ${cwd} · ${name}\n  ← for agents · ? for shortcuts` : "still booting");
+
+  // First background publish sees an unready screen and arms the 5s retryAt cooldown.
+  (host as unknown as { publishNow(): void }).publishNow();
+  await new Promise((r) => setTimeout(r, 30));
+  ready = true;
+  const sessionOf = (host as unknown as { sessionOf(key: string): Promise<string | null> }).sessionOf.bind(host);
+  assert.equal(await sessionOf("device/hc:t1"), `codex:${ROOT}`);
+});

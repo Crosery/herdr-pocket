@@ -153,7 +153,9 @@ import {
   createSessionPrefetcher,
   getCachedSessionEvents,
   invalidateCachedSession,
+  isLiveBusyAgent,
   resolveChatLoadPlan,
+  resolveSessionNotFoundVerdict,
   setCachedSessionEvents,
   shouldPrewarmTermToChat,
   sliceTailAtPosBoundary,
@@ -219,6 +221,7 @@ import {
 } from "../lib/composerDrafts";
 import { endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasTabDrag, hasWorkspaceDrag, readWorkspaceDrag } from "../lib/fileDrag";
 import { collectDroppedFilesSafe, readOsDraggedPaths, snapshotDroppedDataTransfer, stageOsDraggedItems } from "../lib/finderDrop";
+import { tryHandleNativeClipboardPaste } from "../lib/chatPasteBridge";
 import { ensureLocalHostDeviceId, localHostIdStore, useLocalHostDeviceId } from "../lib/fonts";
 import { updateAgentRoleModel, useAutoAgentModelMeta } from "../lib/modelCatalogClient";
 import { hasWorkingSubagents, isOnlySubagentsWorking, listGroup } from "../shell/agentInfo";
@@ -1037,6 +1040,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
   const sessionStreamPaused = !chatVisited || streamHibernated;
   const [sessionEnded, setSessionEnded] = useState(false);
+  const [sessionStreamNonce, setSessionStreamNonce] = useState(0);
+  const [bindAttemptNonce, setBindAttemptNonce] = useState(0);
+  const notFoundStreamDropRef = useRef(false);
   const cachedFoldedRef = useRef<ChatRow[]>([]);
   const foldCacheRef = useRef<IncrementalFoldCache | null>(null);
   const cachedSegmentsRef = useRef<
@@ -1373,6 +1379,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
     if (!agent.sessionKey) {
       setChatInitialLoading(false);
+      if (!exitedToShell && !agent.isShell) {
+        setSessionEnded(false);
+      }
       if (!loadPlan.triggerOnDemandBind) {
         setChatBindingSession(false);
         return;
@@ -1390,6 +1399,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             if (!alive) return;
             if (res?.sessionKey) {
               setChatBindingSession(false);
+              setSessionEnded(false);
               applySessionEventsResponse("initial", agent.key, res.sessionKey, res, {
                 forceReplace: true,
                 reqEpoch: bindEpoch,
@@ -1401,6 +1411,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               retryTimer = window.setTimeout(probeBind, waitMs);
             } else {
               setChatBindingSession(false);
+              scheduleSlowBackgroundBind();
             }
           })
           .catch(() => {
@@ -1410,9 +1421,20 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               retryTimer = window.setTimeout(probeBind, waitMs);
             } else {
               setChatBindingSession(false);
+              scheduleSlowBackgroundBind();
             }
           });
       };
+      function scheduleSlowBackgroundBind() {
+        retryTimer = window.setTimeout(() => {
+          if (!alive) return;
+          if (!visibleRef.current || (typeof document !== "undefined" && document.visibilityState !== "visible")) {
+            scheduleSlowBackgroundBind();
+            return;
+          }
+          probeBind();
+        }, 12_000);
+      }
       probeBind();
       return () => {
         alive = false;
@@ -1421,6 +1443,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
 
     setChatBindingSession(false);
+    notFoundStreamDropRef.current = false;
     const merger = createBufferedEventMerger((batch, options) => {
       if (!alive) return;
       const filtered = filterByClearBoundary(batch);
@@ -1507,22 +1530,23 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         if (!alive) return;
         if (st?.code === "not_found") {
           streamLiveRef.current = false;
+          const recentClear = !exitedToShell && clearBoundaryTsRef.current > 0 && Date.now() - clearBoundaryTsRef.current < 15_000;
+          const nfVerdict = resolveSessionNotFoundVerdict({ exitedToShell, isShell: Boolean(agent.isShell), renderedEventsCount: eventsLenRef.current, recentClear });
+          setSessionEnded(nfVerdict.setSessionEnded);
+          if (!nfVerdict.shouldWipeSession) { notFoundStreamDropRef.current = true; if (nfVerdict.showBindingHint) setChatBindingSession(true); return; }
           merger.reset();
+          resetSessionViewState({ resetShellAndSlash: false, clearAgentTransientState: true });
           invalidateCachedSession(agent.key, agent.sessionKey);
           const nextBlank: SessionOwner = { agentKey: agent.key, sessionKey: null, ...(program ? { program } : {}) };
-          sessionTrackRef.current = nextBlank;
-          eventsOwnerRef.current = nextBlank;
-          sessionEpochRef.current += 1;
-          resetSessionViewState({ resetShellAndSlash: false, clearAgentTransientState: true });
-          const recentClear =
-            !exitedToShell && clearBoundaryTsRef.current > 0 && Date.now() - clearBoundaryTsRef.current < 15_000;
-          setSessionEnded(!recentClear);
+          sessionTrackRef.current = nextBlank; eventsOwnerRef.current = nextBlank; sessionEpochRef.current += 1;
           return;
         }
         if (st?.kind === "live") {
           const reopened = hadOpenRef.current && !streamLiveRef.current;
           hadOpenRef.current = true;
           streamLiveRef.current = true;
+          notFoundStreamDropRef.current = false;
+          setChatBindingSession(false);
           setSessionEnded(false);
           const openedSessionKey =
             typeof st.result?.sessionKey === "string" && st.result.sessionKey.trim()
@@ -1571,6 +1595,14 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       void rpcCall(agent.deviceId, "session.events", { agent: agent.key, limit: 80 })
         .then((res) => {
           if (alive) {
+            if (res?.sessionKey) {
+              setChatBindingSession(false);
+              setSessionEnded(false);
+              if (notFoundStreamDropRef.current) {
+                notFoundStreamDropRef.current = false;
+                setSessionStreamNonce((n) => n + 1);
+              }
+            }
             applySessionEventsResponse("poll", agent.key, agent.sessionKey, res, {
               reqEpoch: pollEpoch,
             });
@@ -1593,6 +1625,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     agent.sessionClearedAt,
     agent.sessionKey,
     applySessionEventsResponse,
+    bindAttemptNonce,
     exitedToShell,
     filterByClearBoundary,
     handleSessionReplace,
@@ -1601,6 +1634,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     performCleanSessionReset,
     program,
     resetSessionViewState,
+    sessionStreamNonce,
     sessionStreamPaused,
   ]);
 
@@ -3590,6 +3624,31 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     [composer, setText],
   );
 
+  const insertClipboardFallbackText = useCallback(
+    (plainText: string, insertRange?: { start: number; end: number; snapshotValue: string }) => {
+      if (!plainText) return;
+      const el = composer.textareaRef.current;
+      const curInput = el ? el.value : composer.readValue();
+      const slash = leadingSlashRef.current;
+      let selStart = curInput.length;
+      let selEnd = curInput.length;
+      if (insertRange && curInput === insertRange.snapshotValue) {
+        selStart = insertRange.start;
+        selEnd = insertRange.end;
+      } else if (el && document.activeElement === el) {
+        selStart = el.selectionStart ?? curInput.length;
+        selEnd = el.selectionEnd ?? selStart;
+      }
+      const nextInput = `${curInput.slice(0, selStart)}${plainText}${curInput.slice(selEnd)}`;
+      const caret = selStart + plainText.length;
+      const nextFull = slash ? `${slash.rawToken} ${nextInput}` : nextInput;
+      composer.applyValue(nextInput, caret, true);
+      composerLastCaretRef.current = caret;
+      setText(nextFull);
+    },
+    [composer, setText],
+  );
+
   useEffect(() => {
     if (composerComposing || pendingAttTokensRef.current.length === 0) return;
     const queued = pendingAttTokensRef.current.splice(0);
@@ -3864,13 +3923,26 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         return;
       }
       const files = extractClipboardFiles(e.clipboardData);
-      if (!files.length) return;
-      e.preventDefault();
-      void handleFiles(files);
+      if (files.length) {
+        e.preventDefault();
+        void handleFiles(files);
+        return;
+      }
+      tryHandleNativeClipboardPaste({
+        clipboardData: e.clipboardData,
+        preventDefault: () => e.preventDefault(),
+        agentDeviceId: agent.deviceId,
+        existingAttachments: attachmentsRef.current,
+        maxFiles: PUT_LIMITS.files,
+        resolveLocalHostId: () => Promise.resolve(localHostIdStore.get()).then((id) => id ?? ensureLocalHostDeviceId()),
+        stageAttachments: (added) => stageAttachmentsAtCursor(added),
+        handleFiles,
+        onNotice: toast,
+      });
     };
     window.addEventListener("paste", onWindowPaste);
     return () => window.removeEventListener("paste", onWindowPaste);
-  }, [activeMode, composer.textareaRef, focused, handleFiles]);
+  }, [activeMode, agent.deviceId, composer.textareaRef, focused, handleFiles, stageAttachmentsAtCursor, toast]);
 
   const isSplitOnlyDrag = (e: DragEvent<HTMLDivElement>): boolean =>
     hasTabDrag(e) || hasPanelDrag(e) || hasPaneDrag(e) || (hasWorkspaceDrag(e) && e.altKey);
@@ -3983,12 +4055,18 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   }, []);
 
   const hasSending = sending || reconciled.unmatched.some((s) => s.state === "sending");
+  const liveBusyAgent = isLiveBusyAgent({
+    exitedToShell,
+    isShell: Boolean(agent.isShell),
+    agentStatus: agent.status,
+  });
   const emptyNoticeKind = classifyChatEmptyNotice({
     hasAnyRenderedRows,
     isPlainShellChat,
     activeSub: Boolean(activeSub),
     sessionEnded,
     exitedToShell,
+    isShell: Boolean(agent.isShell),
     sessionKey: agent.sessionKey,
     hostSources,
     isInitialLoading: chatInitialLoading || loadingOlder,
@@ -4195,7 +4273,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             </div>
           ) : null}
 
-          {!activeSub && (sessionEnded || (exitedToShell && !agent.sessionKey)) && !showEmptyState ? (
+          {!activeSub && ((sessionEnded && !liveBusyAgent) || (exitedToShell && !agent.sessionKey)) && !showEmptyState ? (
             <div className="t3-blocked-bar" role="status" aria-live="polite" style={{ marginBottom: 10 }}>
               <span className="truncate">终端会话已退出或崩溃，旧对话记录已清空</span>
               <button type="button" className="t3-blocked-btn" onClick={() => selectMode("term")}>
@@ -4229,6 +4307,22 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                   <PocketButton size="sm" variant="soft" onClick={() => selectMode("term")}>
                     切到终端查看
                   </PocketButton>
+                }
+              />
+            ) : emptyNoticeKind === "session_unbound" ? (
+              <EmptyState
+                mood="waiting"
+                title="尚未关联到对话索引"
+                body="若刚在终端恢复了会话、切换了目录或尚未产生新轮次，可重试关联，或在下方发送消息 / 切到终端查看。"
+                action={
+                  <div className="row" style={{ gap: 8, justifyContent: "center", flexWrap: "wrap" }}>
+                    <PocketButton size="sm" variant="primary" onClick={() => setBindAttemptNonce((n) => n + 1)}>
+                      重试关联
+                    </PocketButton>
+                    <PocketButton size="sm" variant="soft" onClick={() => selectMode("term")}>
+                      切到终端查看
+                    </PocketButton>
+                  </div>
                 }
               />
             ) : emptyNoticeKind === "session_ended" ? (
@@ -5253,16 +5347,31 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 // Pasting into the textarea is never an active IME composition; self-heal any stuck flag
                 // (e.g. from macOS voice dictation tools) so text syncs immediately and tokens insert inline.
                 composer.cancelStaleComposition();
+                const el = e.currentTarget;
+                const insertRange = {
+                  start: el.selectionStart ?? el.value.length,
+                  end: el.selectionEnd ?? el.value.length,
+                  snapshotValue: el.value,
+                };
                 const files = extractClipboardFiles(e.clipboardData);
                 if (files.length) {
                   e.preventDefault();
-                  const el = e.currentTarget;
-                  void handleFiles(files, {
-                    start: el.selectionStart ?? el.value.length,
-                    end: el.selectionEnd ?? el.value.length,
-                    snapshotValue: el.value,
-                  });
+                  void handleFiles(files, insertRange);
+                  return;
                 }
+                tryHandleNativeClipboardPaste({
+                  clipboardData: e.clipboardData,
+                  preventDefault: () => e.preventDefault(),
+                  agentDeviceId: agent.deviceId,
+                  existingAttachments: attachmentsRef.current,
+                  maxFiles: PUT_LIMITS.files,
+                  insertRange,
+                  resolveLocalHostId: () => Promise.resolve(localHostIdStore.get()).then((id) => id ?? ensureLocalHostDeviceId()),
+                  stageAttachments: (added, range) => stageAttachmentsAtCursor(added, range),
+                  handleFiles,
+                  onFallbackText: insertClipboardFallbackText,
+                  onNotice: toast,
+                });
               }}
               />
               <ComposerAttBackdrop
