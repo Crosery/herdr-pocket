@@ -243,6 +243,11 @@ export interface DraggedOsItemNative {
   size: number;
 }
 
+export interface ClipboardAttachmentNative extends DraggedOsItemNative {
+  mime?: string;
+  base64?: string;
+}
+
 export interface LocalTermDataEvent {
   id: string;
   data: string;
@@ -1332,6 +1337,12 @@ export const native = {
   },
   readOsDragPaths: async (): Promise<DraggedOsItemNative[]> =>
     inTauri() ? invoke<DraggedOsItemNative[]>("read_os_drag_paths").catch(() => []) : [],
+  readClipboardAttachments: async (includeBase64?: boolean): Promise<ClipboardAttachmentNative[]> =>
+    inTauri()
+      ? invoke<ClipboardAttachmentNative[]>("read_clipboard_attachments", {
+          includeBase64: includeBase64 ?? null,
+        }).catch(() => [])
+      : [],
   workspaceStateLoad: async (): Promise<string | null> =>
     inTauri() ? invoke<string | null>("workspace_state_load").catch(() => null) : null,
   workspaceStateSave: async (raw: string): Promise<void> =>

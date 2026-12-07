@@ -65,8 +65,10 @@ import {
 import {
   collectDroppedFilesSafe,
   readOsDraggedPaths,
+  shouldProbeNativeClipboardForPaste,
   snapshotDroppedDataTransfer,
 } from "../lib/finderDrop";
+import { clipboardAttachmentsToFiles, extractClipboardDataFiles } from "../lib/chatPasteBridge";
 import {
   buildTerminalFontFamily,
   ensureFontCatalog,
@@ -995,6 +997,38 @@ export function TerminalSurface({
       }
     },
     [agent.deviceId, agent.key, sendInput, toast],
+  );
+
+  const pasteNativeClipboardToPty = useCallback(
+    async (fallbackText: string) => {
+      if (native.available()) {
+        const localHostId = localHostIdStore.get() ?? (await ensureLocalHostDeviceId());
+        const isLocalHost = Boolean(localHostId && localHostId === agent.deviceId);
+        const items = await native.readClipboardAttachments(!isLocalHost);
+        if (items.length > 0) {
+          if (isLocalHost) {
+            await sendInput(wrapBracketedPaste(`${items.map((it) => shellQuotePath(it.path)).join(" ")} `));
+            requestAnimationFrame(() => termRef.current?.focus());
+            return;
+          }
+          const files = clipboardAttachmentsToFiles(items);
+          if (files.length > 0) {
+            await sendFilesToPty(files);
+            requestAnimationFrame(() => termRef.current?.focus());
+            return;
+          }
+          if (!fallbackText) {
+            toast("远程终端暂不支持直接粘贴本地文件路径，请拖入文件", true);
+            return;
+          }
+        }
+      }
+      if (fallbackText) {
+        await sendInput(wrapBracketedPaste(fallbackText));
+        requestAnimationFrame(() => termRef.current?.focus());
+      }
+    },
+    [agent.deviceId, sendFilesToPty, sendInput, toast, wrapBracketedPaste],
   );
 
   const currentDisplay = useCallback(
@@ -4697,11 +4731,24 @@ export function TerminalSurface({
         });
       }}
       onPasteCapture={(e) => {
-        const files = e.clipboardData?.files;
-        if (files && files.length > 0) {
+        if ((e.target as HTMLElement | null)?.closest(".tp-term-search")) return;
+        const files = extractClipboardDataFiles(e.clipboardData);
+        if (files.length > 0) {
           e.preventDefault();
           e.stopPropagation();
           void sendFilesToPty(files);
+          return;
+        }
+        if (shouldProbeNativeClipboardForPaste(e.clipboardData)) {
+          e.preventDefault();
+          e.stopPropagation();
+          let fallbackText = "";
+          try {
+            fallbackText = e.clipboardData?.getData("text/plain") ?? "";
+          } catch {
+            fallbackText = "";
+          }
+          void pasteNativeClipboardToPty(fallbackText);
         }
       }}
       onDragEnter={onDragEnter}
