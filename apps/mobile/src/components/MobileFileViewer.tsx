@@ -20,13 +20,24 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Clipboard from "expo-clipboard";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { DIRECT_PORTAL_FS_PREFIX, FILES_LIMITS, type Agent, type FileEntry, type GitFileStatusCode, type RpcResult } from "@herdr-pocket/protocol";
+import { PocketNative } from "../../modules/pocket-native";
 import { detectCodeLanguage, tokenizeCodeLine, type SyntaxTokenKind } from "../lib/codeHighlight";
 import { isAbortError, loadFileFull, type FileFullLoadProgress } from "../lib/fileFullLoad";
 import { parseClickableFileTarget, type ParsedFileTarget } from "../lib/fileLinks";
 import { fixCjkEmphasis } from "../lib/markdown";
 import { horizontalPad } from "../lib/layoutMetrics";
-import { call, getDirectEndpoint } from "../lib/relay";
-import { buildMobileDirectStreamUrl, isMobileVideoPath } from "../lib/videoAttachments";
+import { call, ensureDirectLinkNow, getDirectEndpoint } from "../lib/relay";
+import {
+  MOBILE_RELAY_MEDIA_MAX_BYTES,
+  buildMobileMediaCacheKey,
+  fetchMobileMediaViaRelayChunks,
+  inferMobileMediaMime,
+  isMobileAudioPath,
+  isMobileStreamableMediaPath,
+  isMobileVideoPath,
+  resolveMobileDirectMediaStreamUrl,
+  shouldAutoLoadMobileMediaViaRelay,
+} from "../lib/videoAttachments";
 import { friendlyError } from "../lib/session";
 import { useSettings } from "../lib/store";
 import { usePalette } from "../theme/theme";
@@ -192,6 +203,16 @@ function fileEntryIcon(entry: FileEntry): { name: PocketIcon; tone: "accent" | "
     case "mpg":
     case "mpeg":
       return { name: "file-video-outline", tone: "accent" };
+    case "mp3":
+    case "wav":
+    case "m4a":
+    case "aac":
+    case "flac":
+    case "ogg":
+    case "oga":
+    case "opus":
+    case "wma":
+      return { name: "file-music-outline", tone: "accent" };
     case "pdf":
       return { name: "file-pdf-box", tone: "warn" };
     case "yaml":
@@ -1166,7 +1187,16 @@ export function MobileFileViewerModal({
   const [activeTarget, setActiveTarget] = useState<ParsedFileTarget | null>(target);
   const [slice, setSlice] = useState<FileReadSlice | null>(null);
   const [fullText, setFullText] = useState<string>("");
-  const [videoMeta, setVideoMeta] = useState<{ streamUrl: string | null; size: number; mime: string } | null>(null);
+  const [mediaMeta, setMediaMeta] = useState<{
+    streamUrl: string | null;
+    size: number;
+    mime: string;
+    cacheKey: string;
+    fileName: string;
+    cachedReady: boolean;
+  } | null>(null);
+  const [relayCaching, setRelayCaching] = useState(false);
+  const [relayCacheError, setRelayCacheError] = useState<string | null>(null);
   const [loadNotice, setLoadNotice] = useState<string | null>(null);
   const [progress, setProgress] = useState<FileFullLoadProgress | null>(null);
   const [loading, setLoading] = useState(false);
@@ -1191,26 +1221,150 @@ export function MobileFileViewerModal({
 
   const listRef = useRef<FlashListRef<CodeLineItem>>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const relayAbortRef = useRef<AbortController | null>(null);
+  const relayInFlightRef = useRef(false);
+  const openAfterCacheRef = useRef(false);
   const scrolledKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     setActiveTarget(target);
   }, [target]);
 
+  const openCachedMedia = useCallback(
+    async (meta: { cacheKey: string; fileName: string; mime: string }) => {
+      const opener = PocketNative?.openCachedMediaFile;
+      if (!opener) {
+        setToastMsg("当前客户端版本暂不支持本地缓存播放，请更新客户端或在局域网直连下打开");
+        return;
+      }
+      try {
+        const opened = await opener(meta.cacheKey, meta.fileName, meta.mime);
+        if (!opened) setToastMsg("无法调起系统播放器");
+      } catch (e) {
+        setToastMsg(friendlyError(e) || "无法调起系统播放器");
+      }
+    },
+    [],
+  );
+
+  const startRelayMediaDownload = useCallback(
+    async (
+      meta: {
+        streamUrl: string | null;
+        size: number;
+        mime: string;
+        cacheKey: string;
+        fileName: string;
+        cachedReady: boolean;
+      },
+      opts?: { openWhenDone?: boolean },
+    ) => {
+      if (!activeTarget) return;
+      if (opts?.openWhenDone) openAfterCacheRef.current = true;
+      if (meta.cachedReady) {
+        if (openAfterCacheRef.current) {
+          openAfterCacheRef.current = false;
+          await openCachedMedia(meta);
+        }
+        return;
+      }
+      const writeChunk = PocketNative?.writeMediaCacheChunk;
+      const commitFile = PocketNative?.commitMediaCacheFile;
+      if (!writeChunk || !commitFile) {
+        if (opts?.openWhenDone) {
+          openAfterCacheRef.current = false;
+          setToastMsg("当前客户端版本暂不支持中继缓存播放，请更新客户端或在局域网直连下打开");
+        }
+        return;
+      }
+      if (meta.size > MOBILE_RELAY_MEDIA_MAX_BYTES) {
+        setRelayCacheError("文件超过中继缓存上限（128 MB），请在局域网直连下播放");
+        openAfterCacheRef.current = false;
+        return;
+      }
+      if (relayInFlightRef.current) return;
+
+      relayAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      relayAbortRef.current = ctrl;
+      relayInFlightRef.current = true;
+      setRelayCaching(true);
+      setRelayCacheError(null);
+      setProgress({ loadedBytes: 0, totalBytes: meta.size, chunksLoaded: 0 });
+
+      try {
+        const loaded = await fetchMobileMediaViaRelayChunks({
+          expectedSize: meta.size,
+          signal: ctrl.signal,
+          readChunk: ({ offset, length }) =>
+            call(agent.deviceId, "files.readChunk", {
+              agent: agent.key,
+              path: activeTarget.path,
+              offset,
+              length,
+            }),
+          writeChunk: (offset, base64, truncate) =>
+            writeChunk(meta.cacheKey, meta.fileName, offset, base64, truncate),
+          commitFile: (expectedSize) => commitFile(meta.cacheKey, meta.fileName, expectedSize),
+          onProgress: (prog) => {
+            if (!ctrl.signal.aborted) setProgress(prog);
+          },
+        });
+        if (ctrl.signal.aborted) return;
+        const nextMime = inferMobileMediaMime(activeTarget.path, loaded.mime || meta.mime);
+        const readyMeta = {
+          ...meta,
+          mime: nextMime,
+          size: loaded.size || meta.size,
+          cachedReady: true,
+        };
+        setMediaMeta((prev) =>
+          prev && prev.cacheKey === meta.cacheKey ? readyMeta : prev,
+        );
+        if (openAfterCacheRef.current) {
+          openAfterCacheRef.current = false;
+          await openCachedMedia(readyMeta);
+        }
+      } catch (e) {
+        if (ctrl.signal.aborted || isAbortError(e)) return;
+        openAfterCacheRef.current = false;
+        setRelayCacheError(friendlyError(e));
+      } finally {
+        relayInFlightRef.current = false;
+        if (relayAbortRef.current === ctrl) relayAbortRef.current = null;
+        if (!ctrl.signal.aborted) {
+          setRelayCaching(false);
+          setProgress(null);
+        }
+      }
+    },
+    [activeTarget, agent.deviceId, agent.key, openCachedMedia],
+  );
+
   useEffect(() => {
     if (!visible || !activeTarget) {
       abortRef.current?.abort();
       abortRef.current = null;
+      relayAbortRef.current?.abort();
+      relayAbortRef.current = null;
+      relayInFlightRef.current = false;
+      openAfterCacheRef.current = false;
       return;
     }
 
     abortRef.current?.abort();
+    relayAbortRef.current?.abort();
+    relayAbortRef.current = null;
+    relayInFlightRef.current = false;
+    openAfterCacheRef.current = false;
     const ctrl = new AbortController();
     abortRef.current = ctrl;
 
     setSlice(null);
     setFullText("");
-    setVideoMeta(null);
+    setMediaMeta(null);
+    setRelayCaching(false);
+    setRelayCacheError(null);
     setLoadNotice(null);
     setProgress(null);
     setError(null);
@@ -1229,27 +1383,71 @@ export function MobileFileViewerModal({
     setMdMode(activeTarget.lineStart ? "source" : "preview");
     scrolledKeyRef.current = null;
 
-    if (isMobileVideoPath(activeTarget.path)) {
-      void call(agent.deviceId, "portal.fileTicket", { agent: agent.key, path: activeTarget.path })
-        .then((ticket) => {
+    if (isMobileStreamableMediaPath(activeTarget.path)) {
+      const targetPath = activeTarget.path;
+      const targetName = activeTarget.displayName || targetPath.split(/[\\/]/).filter(Boolean).pop() || "media";
+      const targetIsAudio = isMobileAudioPath(targetPath);
+      const targetIsVideo = isMobileVideoPath(targetPath);
+
+      void (async () => {
+        try {
+          const ticket = await call(agent.deviceId, "portal.fileTicket", { agent: agent.key, path: targetPath });
           if (ctrl.signal.aborted) return;
+
           const ep = getDirectEndpoint(agent.deviceId);
-          const streamUrl = buildMobileDirectStreamUrl(ep, ticket, DIRECT_PORTAL_FS_PREFIX);
-          setVideoMeta({
+          const streamUrl = await resolveMobileDirectMediaStreamUrl({
+            endpoint: ep,
+            ticket,
+            prefix: DIRECT_PORTAL_FS_PREFIX,
+            timeoutMs: 1500,
+            signal: ctrl.signal,
+            onMissingEndpoint: () => ensureDirectLinkNow(agent.deviceId),
+          });
+          if (ctrl.signal.aborted) return;
+
+          const resolvedMime = inferMobileMediaMime(targetPath, ticket.mime);
+          const cacheKey = buildMobileMediaCacheKey(agent.deviceId, targetPath, ticket.size);
+          const hasNativeCache = Boolean(
+            PocketNative?.writeMediaCacheChunk &&
+              PocketNative?.commitMediaCacheFile &&
+              PocketNative?.openCachedMediaFile,
+          );
+          const alreadyCached = Boolean(
+            hasNativeCache && PocketNative?.mediaCacheHas?.(cacheKey, targetName, ticket.size),
+          );
+
+          const meta = {
             streamUrl,
             size: ticket.size,
-            mime: ticket.mime || "video/mp4",
-          });
-        })
-        .catch((e) => {
+            mime: resolvedMime,
+            cacheKey,
+            fileName: targetName,
+            cachedReady: alreadyCached,
+          };
+          setMediaMeta(meta);
+          setLoading(false);
+
+          if (
+            !alreadyCached &&
+            shouldAutoLoadMobileMediaViaRelay({
+              streamUrl,
+              isAudio: targetIsAudio,
+              isVideo: targetIsVideo,
+              size: ticket.size,
+              hasNativeCache,
+            })
+          ) {
+            void startRelayMediaDownload(meta, { openWhenDone: false });
+          }
+        } catch (e) {
           if (ctrl.signal.aborted || isAbortError(e)) return;
           setError(friendlyError(e));
-        })
-        .finally(() => {
-          if (!ctrl.signal.aborted) setLoading(false);
-        });
+          setLoading(false);
+        }
+      })();
       return () => {
         ctrl.abort();
+        relayAbortRef.current?.abort();
       };
     }
 
@@ -1289,7 +1487,7 @@ export function MobileFileViewerModal({
     return () => {
       ctrl.abort();
     };
-  }, [activeTarget, agent.deviceId, agent.key, visible]);
+  }, [activeTarget, agent.deviceId, agent.key, startRelayMediaDownload, visible]);
 
   const lang = useMemo(
     () => detectCodeLanguage(slice?.language || activeTarget?.path),
@@ -1300,14 +1498,16 @@ export function MobileFileViewerModal({
     [activeTarget, slice?.binary, slice?.language],
   );
   const isImage = Boolean(slice?.kind === "image" && slice.base64 && slice.mime);
+  const isAudio = Boolean(activeTarget && isMobileAudioPath(activeTarget.path));
   const isVideo = Boolean(activeTarget && isMobileVideoPath(activeTarget.path));
+  const isMedia = isVideo || isAudio;
   const writePath = useMemo(
     () => (activeTarget ? resolveMobileWorkspaceRelPath(activeTarget.path, slice?.path, agent.cwd) : null),
     [activeTarget, agent.cwd, slice?.path],
   );
   const canEdit = useMemo(
-    () => canEditMobileFile({ slice, fullText, loadNotice, isImage, isVideo, writePath }),
-    [fullText, isImage, isVideo, loadNotice, slice, writePath],
+    () => canEditMobileFile({ slice, fullText, loadNotice, isImage, isVideo: isMedia, writePath }),
+    [fullText, isImage, isMedia, loadNotice, slice, writePath],
   );
   const canDelete = Boolean(writePath && !hasGitPathSegment(writePath));
   const dirty = editing && draft !== fullText;
@@ -1658,7 +1858,7 @@ export function MobileFileViewerModal({
             </Text>
           </View>
 
-          {!editing && !isImage && !isVideo && !slice?.binary ? (
+          {!editing && !isImage && !isMedia && !slice?.binary ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={searchOpen ? "关闭文内搜索" : "文内搜索"}
@@ -1757,7 +1957,7 @@ export function MobileFileViewerModal({
                 />
               ) : null}
 
-              {!isImage && !isVideo && !slice?.binary && (!isMarkdown || mdMode === "source") ? (
+              {!isImage && !isMedia && !slice?.binary && (!isMarkdown || mdMode === "source") ? (
                 <ToolbarChip
                   icon={softWrap ? "wrap" : "wrap-disabled"}
                   label={softWrap ? "换行" : "横向滚动"}
@@ -1768,7 +1968,7 @@ export function MobileFileViewerModal({
 
               <ToolbarChip icon="content-copy" label="复制路径" onPress={handleCopyPath} />
 
-              {!isImage && !isVideo && !slice?.binary && fullText.length > 0 ? (
+              {!isImage && !isMedia && !slice?.binary && fullText.length > 0 ? (
                 <ToolbarChip icon="file-document-multiple-outline" label="复制全文" onPress={handleCopyContent} />
               ) : null}
 
@@ -1784,7 +1984,7 @@ export function MobileFileViewerModal({
         </ScrollView>
 
         {/* In-file search bar */}
-        {!editing && searchOpen && !isImage && !isVideo && !slice?.binary ? (
+        {!editing && searchOpen && !isImage && !isMedia && !slice?.binary ? (
           <View
             style={{
               flexDirection: "row",
@@ -1921,7 +2121,7 @@ export function MobileFileViewerModal({
                 }
               />
             </View>
-          ) : isVideo && videoMeta ? (
+          ) : isMedia && mediaMeta ? (
             <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: space.lg, gap: space.md }}>
               <View
                 style={{
@@ -1933,34 +2133,109 @@ export function MobileFileViewerModal({
                   justifyContent: "center",
                 }}
               >
-                <MaterialCommunityIcons name="play-circle-outline" size={40} color={p.accentText} />
+                <MaterialCommunityIcons
+                  name={isAudio ? "music-note-outline" : "play-circle-outline"}
+                  size={40}
+                  color={p.accentText}
+                />
               </View>
               <Text style={{ color: p.ink, fontFamily: fonts.bodyBold, fontSize: 16, textAlign: "center" }}>
-                {activeTarget?.displayName || "视频文件"}
+                {activeTarget?.displayName || (isAudio ? "音频文件" : "视频文件")}
               </Text>
               <Text style={{ color: p.muted, fontFamily: fonts.mono, fontSize: 12, textAlign: "center" }}>
-                {[videoMeta.mime, humanBytes(videoMeta.size)].filter(Boolean).join(" · ")}
+                {[mediaMeta.mime, humanBytes(mediaMeta.size)].filter(Boolean).join(" · ")}
               </Text>
-              <Text style={{ color: p.muted, fontSize: 12.5, textAlign: "center", maxWidth: 300 }}>
-                {videoMeta.streamUrl
-                  ? "已建立直连流式地址，可直接调用系统播放器按 Range 分段播放，无需整包下载。"
-                  : "当前未建立局域网 HTTP 直连通道，暂无法直接流式播放；可复制路径或稍后在局域网直连下打开。"}
-              </Text>
+              {relayCaching ? (
+                <View style={{ alignItems: "center", gap: space.xs, width: "100%", maxWidth: 280 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+                    <PocketSpinner size={16} />
+                    <Text style={{ color: p.muted, fontSize: 12.5 }}>
+                      {progress && progress.totalBytes > 0
+                        ? `正在通过中继加载 ${humanBytes(progress.loadedBytes)} / ${humanBytes(progress.totalBytes)}…`
+                        : "正在通过中继加载…"}
+                    </Text>
+                  </View>
+                  <View
+                    style={{
+                      width: "100%",
+                      height: 6,
+                      borderRadius: radius.pill,
+                      backgroundColor: p.surface3,
+                      overflow: "hidden",
+                    }}
+                  >
+                    <View
+                      style={{
+                        width: `${
+                          progress && progress.totalBytes > 0
+                            ? Math.min(100, Math.round((progress.loadedBytes / progress.totalBytes) * 100))
+                            : 12
+                        }%`,
+                        height: "100%",
+                        backgroundColor: p.primary,
+                      }}
+                    />
+                  </View>
+                </View>
+              ) : (
+                <Text
+                  style={{
+                    color: relayCacheError ? p.error : p.muted,
+                    fontSize: 12.5,
+                    textAlign: "center",
+                    maxWidth: 300,
+                  }}
+                >
+                  {relayCacheError
+                    ? `中继加载失败：${relayCacheError}`
+                    : mediaMeta.streamUrl
+                      ? "已建立直连流式地址，可直接调用系统播放器按 Range 分段播放，无需整包下载。"
+                      : mediaMeta.cachedReady
+                        ? "已通过中继安全缓存到应用缓存目录，可直接调用系统播放器打开。"
+                        : mediaMeta.size > MOBILE_RELAY_MEDIA_MAX_BYTES
+                          ? "当前处于非局域网环境，且文件超过中继缓存上限（128 MB）；请在局域网直连下播放。"
+                          : "当前处于非局域网环境（蜂窝/VPN），可通过中继分片缓存后调用系统播放器播放。"}
+                </Text>
+              )}
               <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: space.sm }}>
-                {videoMeta.streamUrl ? (
+                {mediaMeta.streamUrl ? (
                   <PocketButton
                     variant="primary"
                     size="sm"
                     icon="play"
                     onPress={() => {
-                      void Linking.openURL(videoMeta.streamUrl!).catch(() => {
+                      void Linking.openURL(mediaMeta.streamUrl!).catch(() => {
                         setToastMsg("无法调起系统播放器");
                       });
                     }}
                   >
-                    播放视频
+                    {isAudio ? "播放音频" : "播放视频"}
                   </PocketButton>
-                ) : null}
+                ) : mediaMeta.cachedReady ? (
+                  <PocketButton
+                    variant="primary"
+                    size="sm"
+                    icon="play"
+                    onPress={() => {
+                      void openCachedMedia(mediaMeta);
+                    }}
+                  >
+                    {isAudio ? "播放音频" : "播放视频"}
+                  </PocketButton>
+                ) : (
+                  <PocketButton
+                    variant="primary"
+                    size="sm"
+                    icon="cloud-download-outline"
+                    loading={relayCaching}
+                    disabled={mediaMeta.size > MOBILE_RELAY_MEDIA_MAX_BYTES}
+                    onPress={() => {
+                      void startRelayMediaDownload(mediaMeta, { openWhenDone: true });
+                    }}
+                  >
+                    通过中继加载并播放
+                  </PocketButton>
+                )}
                 {onOpenFolder && activeTarget ? (
                   <PocketButton variant="soft" size="sm" icon="folder-open-outline" onPress={handleOpenParentFolder}>
                     查看所在目录

@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Only the downloaded update APKs are shared with the system installer. -->
+<!-- Downloaded update APKs and relay-cached media previews shared via FileProvider. -->
 <paths>
   <cache-path name="updates" path="updates/" />
+  <cache-path name="media_cache" path="media-cache/" />
 </paths>

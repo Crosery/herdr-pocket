@@ -152,6 +152,43 @@ class PocketNativeModule : Module() {
       Updater.canInstall(context)
     }
 
+    Function("mediaCacheHas") { cacheKey: String, fileName: String, expectedSize: Double ->
+      MediaCache.hasCached(context, cacheKey, fileName, expectedSize.toLong())
+    }
+
+    AsyncFunction("writeMediaCacheChunk") { cacheKey: String, fileName: String, offset: Double, base64: String, truncate: Boolean, promise: Promise ->
+      val ctx = context
+      MediaCache.ioExecutor.execute {
+        try {
+          MediaCache.writeChunk(ctx, cacheKey, fileName, offset.toLong(), base64, truncate)
+          promise.resolve(null)
+        } catch (e: Throwable) {
+          promise.reject("E_MEDIA_CACHE_WRITE", e.message ?: "failed to write media cache chunk", e)
+        }
+      }
+    }
+
+    AsyncFunction("commitMediaCacheFile") { cacheKey: String, fileName: String, expectedSize: Double, promise: Promise ->
+      val ctx = context
+      MediaCache.ioExecutor.execute {
+        try {
+          val name = MediaCache.commit(ctx, cacheKey, fileName, expectedSize.toLong())
+          promise.resolve(name)
+        } catch (e: Throwable) {
+          promise.reject("E_MEDIA_CACHE_COMMIT", e.message ?: "failed to commit media cache file", e)
+        }
+      }
+    }
+
+    AsyncFunction("openCachedMediaFile") { cacheKey: String, fileName: String, mime: String, promise: Promise ->
+      try {
+        val opened = MediaCache.openCached(context, appContext.currentActivity, cacheKey, fileName, mime)
+        promise.resolve(opened)
+      } catch (e: Throwable) {
+        promise.reject("E_MEDIA_CACHE_OPEN", e.message ?: "failed to open cached media file", e)
+      }
+    }.runOnQueue(Queues.MAIN)
+
     /**
      * Lets the person pick up to `max` pictures; each comes back as
      * {name, mime, data (base64 JPEG), width, height, bytes}, its longest side at

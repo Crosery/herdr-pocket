@@ -588,11 +588,11 @@ const UserBubble = memo(function UserBubble({
           ) : null}
         </View>
       ) : null}
-      {classified.videos.length > 0 ? (
+      {classified.videos.length > 0 || classified.audios.length > 0 ? (
         <View style={{ alignItems: "flex-end", gap: space.xs, maxWidth: "100%" }}>
           {classified.videos.map((v) => (
             <Pressable
-              key={v.path}
+              key={`video:${v.path}`}
               accessibilityRole="button"
               accessibilityLabel={`预览视频 ${v.name}`}
               onPress={() => subs?.onOpenFile?.(toParsedFileTarget(v.path))}
@@ -631,6 +631,51 @@ const UserBubble = memo(function UserBubble({
                     {v.ext}
                   </Text>
                   <Text style={{ color: p.muted, fontSize: 11 }}>点按预览视频</Text>
+                </View>
+              </View>
+            </Pressable>
+          ))}
+          {classified.audios.map((a) => (
+            <Pressable
+              key={`audio:${a.path}`}
+              accessibilityRole="button"
+              accessibilityLabel={`播放音频 ${a.name}`}
+              onPress={() => subs?.onOpenFile?.(toParsedFileTarget(a.path))}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: space.sm,
+                maxWidth: "100%",
+                paddingVertical: space.sm,
+                paddingHorizontal: space.md,
+                borderRadius: radius.card,
+                backgroundColor: pressed ? p.surface3 : p.surface2,
+                borderWidth: 1,
+                borderColor: p.divider,
+              })}
+            >
+              <View
+                style={{
+                  width: 38,
+                  height: 38,
+                  borderRadius: radius.sm,
+                  backgroundColor: p.accentContainer,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <MaterialCommunityIcons name="music-note-outline" size={22} color={p.accentText} />
+              </View>
+              <View style={{ flexShrink: 1, minWidth: 0, gap: 2 }}>
+                <Text numberOfLines={1} style={{ color: p.ink, fontFamily: fonts.bodySemi, fontSize: 13.5 }}>
+                  {a.name}
+                </Text>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <MaterialCommunityIcons name="waveform" size={12} color={p.accentText} />
+                  <Text style={{ color: p.accentText, fontFamily: fonts.monoBold, fontSize: 11 }}>
+                    {a.ext}
+                  </Text>
+                  <Text style={{ color: p.muted, fontSize: 11 }}>点按播放音频</Text>
                 </View>
               </View>
             </Pressable>

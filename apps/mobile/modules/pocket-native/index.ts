@@ -88,6 +88,11 @@ interface PocketNativeModule {
   cancelUpdate?(): void;
   installUpdate?(path: string): "started" | "permission" | "missing";
   canInstallUpdates?(): boolean;
+  /** Relay-fallback media cache & native OS player launcher (Android FileProvider / iOS QuickLook). */
+  mediaCacheHas?(cacheKey: string, fileName: string, expectedSize: number): boolean;
+  writeMediaCacheChunk?(cacheKey: string, fileName: string, offset: number, base64: string, truncate: boolean): Promise<void>;
+  commitMediaCacheFile?(cacheKey: string, fileName: string, expectedSize: number): Promise<string>;
+  openCachedMediaFile?(cacheKey: string, fileName: string, mime: string): Promise<boolean>;
   /**
    * Picture picker (absent in builds before it existed): up to `max` pictures,
    * each a base64 JPEG whose longest side is at most `maxSide`. Cancelled: [].
