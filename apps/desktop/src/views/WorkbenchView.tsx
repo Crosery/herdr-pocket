@@ -1463,7 +1463,7 @@ export function FileViewer({
       spaceKey: shellStore.get().selectedSpace,
     }).catch((e: Error) => toast(e.message || "无法用内置浏览器打开", true));
   };
-  const isRelWorkspaceTarget = !/^(\/|~\/|~|[A-Za-z]:[\\/])/.test(tab.path);
+  const isRelWorkspaceTarget = !/^(?:\/|~\/|~|[A-Za-z]:[\\/]|file:\/\/)/i.test(tab.path);
   const localTargetPath = agentCwd && isRelWorkspaceTarget ? tab.path : tab.absPath || tab.path;
   const resolveMarkdownAssetUrl = useCallback(
     (relPath: string): string | null => {
@@ -1861,7 +1861,7 @@ export function FileViewer({
   const read = useCallback(
     async (signal?: AbortSignal) => {
       const curAgent = agentRef.current;
-      const isRelWorkspace = !/^(\/|~\/|~|[A-Za-z]:[\\/])/.test(tab.path);
+      const isRelWorkspace = !/^(?:\/|~\/|~|[A-Za-z]:[\\/]|file:\/\/)/i.test(tab.path);
       const localPathTarget = curAgent?.cwd && isRelWorkspace ? tab.path : tab.absPath || tab.path;
       const nativeReady = native.available();
       let isLocalDevice = false;

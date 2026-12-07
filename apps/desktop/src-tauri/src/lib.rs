@@ -951,7 +951,11 @@ pub fn run() {
     });
 }
 
-pub use commands::stage_local_attachment_to_dir;
+pub use commands::{
+    issue_local_preview_url, issue_mem_html_preview_url, read_local_file_sync,
+    resolve_safe_local_file, resolve_safe_local_reveal_target, stage_local_attachment_to_dir,
+    LocalFileSlice, ResolvedLocalFile,
+};
 pub use drag_paths::DraggedOsItem;
 
 pub const MAX_LOCAL_RANGE_CHUNK: u64 = 2 * 1024 * 1024;
@@ -1067,12 +1071,14 @@ pub fn serve_pocket_local_for_method(
             let Some(bytes) = commands::get_mem_html_preview(token, rel) else {
                 return empty_err(404);
             };
+            let len = bytes.len();
             return tauri::http::Response::builder()
                 .status(200)
                 .header("content-type", "text/html; charset=utf-8")
+                .header("content-length", len.to_string())
                 .header("cache-control", "no-store")
                 .header("access-control-allow-origin", "*")
-                .body(bytes)
+                .body(if is_head { Vec::new() } else { bytes })
                 .unwrap();
         }
     }

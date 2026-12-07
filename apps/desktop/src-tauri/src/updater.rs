@@ -753,7 +753,9 @@ pub fn is_allowed_release_asset_url(url: &str, asset_name: &str) -> bool {
     let suffix = format!("/{asset_name}");
     if !path.contains("..") {
         if let Some(idx) = path.find("/v1/releases/download/v") {
-            let rest = &path[idx + "/v1/releases/download/v".len()..];
+            let Some(rest) = path.get(idx + "/v1/releases/download/v".len()..) else {
+                return false;
+            };
             if let Some(ver) = rest.strip_suffix(&suffix) {
                 return !ver.is_empty()
                     && !ver.contains('/')

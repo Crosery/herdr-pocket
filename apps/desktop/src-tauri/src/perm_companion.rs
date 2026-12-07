@@ -319,6 +319,9 @@ mod mac {
     }
 
     fn configure_ns_window(w: &tauri::WebviewWindow) {
+        if objc2_foundation::MainThreadMarker::new().is_none() {
+            return;
+        }
         let Ok(ptr) = w.ns_window() else {
             return;
         };

@@ -152,8 +152,10 @@ export function parseClickableFileTarget(href: string): ParsedFileTarget | null 
           }
         }
       }
+      body = body.slice(0, hashIdx);
+    } else if (!FILE_EXT_RE.test(body) && FILE_EXT_RE.test(body.slice(0, hashIdx))) {
+      body = body.slice(0, hashIdx);
     }
-    body = body.slice(0, hashIdx);
   }
 
   if (lineStart === undefined) {

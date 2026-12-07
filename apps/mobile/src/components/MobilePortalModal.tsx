@@ -1118,7 +1118,7 @@ export function MobilePortalModal({
         if (/\.html?$/i.test(relOrAbs)) {
           const b = await call(agent.deviceId, "portal.bundleHtml", { agent: agent.key, path: relOrAbs });
           if (ctrl.signal.aborted) return;
-          setPreviewText(b.html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 4000));
+          setPreviewText((b?.html ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 4000));
           return;
         }
         const full = await loadFileFull(

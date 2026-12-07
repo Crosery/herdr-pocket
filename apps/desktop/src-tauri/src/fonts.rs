@@ -131,7 +131,7 @@ fn strip_toml_comment(line: &str) -> &str {
             match ch {
                 '"' => in_double = true,
                 '\'' => in_single = true,
-                '#' => return &line[..idx],
+                '#' => return line.get(..idx).unwrap_or(line),
                 _ => {}
             }
         }
@@ -141,10 +141,10 @@ fn strip_toml_comment(line: &str) -> &str {
 
 fn parse_toml_string(raw: &str) -> Option<String> {
     let s = raw.trim();
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+    if let Some(inner) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
         let parsed = serde_json::from_str::<String>(s)
             .ok()
-            .unwrap_or_else(|| s[1..s.len() - 1].to_string());
+            .unwrap_or_else(|| inner.to_string());
         let trimmed = parsed.trim();
         return if trimmed.is_empty() {
             None
@@ -152,8 +152,8 @@ fn parse_toml_string(raw: &str) -> Option<String> {
             Some(trimmed.to_string())
         };
     }
-    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
-        let trimmed = s[1..s.len() - 1].trim();
+    if let Some(inner) = s.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+        let trimmed = inner.trim();
         return if trimmed.is_empty() {
             None
         } else {
@@ -173,9 +173,12 @@ pub fn parse_herdr_terminal_toml(toml_str: &str) -> HerdrTerminalPrefs {
             continue;
         }
         if line.starts_with('[') {
-            if !line.starts_with("[[") && line.ends_with(']') {
-                let section = line[1..line.len() - 1].trim();
-                in_terminal = section == "terminal";
+            if !line.starts_with("[[") {
+                if let Some(section) = line.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+                    in_terminal = section.trim() == "terminal";
+                } else {
+                    in_terminal = false;
+                }
             } else {
                 in_terminal = false;
             }
