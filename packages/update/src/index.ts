@@ -264,7 +264,10 @@ async function fetchTaggedRelease(rawVersion: string): Promise<Release> {
  */
 export async function latestRelease(opts: LatestReleaseOptions = {}): Promise<Release> {
   if (opts.version) return fetchTaggedRelease(opts.version);
-  const channel = opts.channel ?? currentUpdateChannel();
+  // Default unparameterized latestRelease() to configured/env channel ("stable" unless opted in),
+  // rather than flipping to "beta" solely because the package itself is currently a prerelease build.
+  // Callers with a concrete installed version (checkForUpdate / update) pass `current` explicitly.
+  const channel = opts.channel ?? currentUpdateChannel(undefined, "");
   const t0 = Date.now();
   if (process.env.HERDR_POCKET_API) {
     return { ...(await latestFromApi(channel)), channel, via: hostOf(apiBase()), ms: Date.now() - t0, how: "api" };
