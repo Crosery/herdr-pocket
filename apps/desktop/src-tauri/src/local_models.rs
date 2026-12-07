@@ -148,8 +148,8 @@ pub fn default_thinking_levels(h_norm: &str) -> Option<&'static [&'static str]> 
 
 pub fn strip_model_effort_suffix(raw: &str) -> (String, Option<String>) {
     let trimmed = raw.trim();
-    if let Some(pos) = trimmed.rfind(':') {
-        let suffix = trimmed[pos + 1..].to_ascii_lowercase();
+    if let Some((stem, raw_sfx)) = trimmed.rsplit_once(':') {
+        let suffix = raw_sfx.to_ascii_lowercase();
         let is_effort = matches!(
             suffix.as_str(),
             "off"
@@ -166,8 +166,8 @@ pub fn strip_model_effort_suffix(raw: &str) -> (String, Option<String>) {
                 | "auto"
                 | "default"
         );
-        if is_effort && pos > 0 {
-            return (trimmed[..pos].to_string(), Some(suffix));
+        if is_effort && !stem.is_empty() {
+            return (stem.to_string(), Some(suffix));
         }
     }
     (trimmed.to_string(), None)
@@ -251,7 +251,7 @@ fn match_explicit_model_family_levels(base_model: &str) -> Option<Vec<String>> {
     if leaf.starts_with("gpt-oss-") {
         for suffix in ["-minimal", "-xhigh", "-medium", "-high", "-low", "-max"] {
             if leaf.ends_with(suffix) {
-                return Some(vec![suffix[1..].to_string()]);
+                return Some(vec![suffix.strip_prefix('-').unwrap_or(suffix).to_string()]);
             }
         }
     }
@@ -444,7 +444,7 @@ fn infer_hyphen_effort(model_id: &str) -> Option<String> {
     let low = model_id.trim().to_ascii_lowercase();
     for suffix in ["-minimal", "-xhigh", "-medium", "-high", "-low"] {
         if low.ends_with(suffix) {
-            return Some(suffix[1..].to_string());
+            return Some(suffix.strip_prefix('-').unwrap_or(suffix).to_string());
         }
     }
     None
@@ -668,8 +668,9 @@ fn split_agy_effort_stem(id: &str) -> Option<(String, String)> {
     for lvl in AGY_EFFORT_ORDER {
         let suffix = format!("-{lvl}");
         if low.ends_with(&suffix) && id.len() > suffix.len() {
-            let stem = &id[..id.len() - suffix.len()];
-            return Some((stem.to_string(), (*lvl).to_string()));
+            if let Some(stem) = id.len().checked_sub(suffix.len()).and_then(|end| id.get(..end)) {
+                return Some((stem.to_string(), (*lvl).to_string()));
+            }
         }
     }
     None
@@ -876,14 +877,17 @@ fn strip_yaml_scalar(raw: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
-    if (s.starts_with('"') || s.starts_with('\'')) && s.len() >= 2 {
-        let q = s.chars().next().unwrap();
-        if let Some(end) = s[1..].find(q) {
-            return s[1..1 + end].trim().to_string();
+    if let Some((q, inner)) = s
+        .strip_prefix('"')
+        .map(|r| ('"', r))
+        .or_else(|| s.strip_prefix('\'').map(|r| ('\'', r)))
+    {
+        if let Some((quoted, _)) = inner.split_once(q) {
+            return quoted.trim().to_string();
         }
     }
-    if let Some(idx) = s.find(" #") {
-        s[..idx].trim().to_string()
+    if let Some((head, _)) = s.split_once(" #") {
+        head.trim().to_string()
     } else {
         s.to_string()
     }
@@ -891,10 +895,7 @@ fn strip_yaml_scalar(raw: &str) -> String {
 
 fn parse_yaml_inline_array(raw: &str) -> Option<Vec<String>> {
     let s = strip_yaml_scalar(raw);
-    if !s.starts_with('[') || !s.ends_with(']') {
-        return None;
-    }
-    let inner = s[1..s.len() - 1].trim();
+    let inner = s.strip_prefix('[')?.strip_suffix(']')?.trim();
     if inner.is_empty() {
         return None;
     }
@@ -1427,12 +1428,14 @@ fn extract_yaml_trailing_comment(val_raw: &str) -> &str {
     if trimmed.is_empty() {
         return "";
     }
-    if trimmed.starts_with('"') || trimmed.starts_with('\'') {
-        let q = trimmed.chars().next().unwrap();
-        if let Some(end) = trimmed[1..].find(q) {
-            let rest = &trimmed[1 + end + 1..];
+    if let Some((q, inner)) = trimmed
+        .strip_prefix('"')
+        .map(|r| ('"', r))
+        .or_else(|| trimmed.strip_prefix('\'').map(|r| ('\'', r)))
+    {
+        if let Some((_, rest)) = inner.split_once(q) {
             if let Some(idx) = rest.find('#') {
-                if rest[..idx].chars().all(char::is_whitespace) && idx > 0 {
+                if rest.get(..idx).is_some_and(|p| p.chars().all(char::is_whitespace)) && idx > 0 {
                     return rest;
                 }
             }
@@ -1440,7 +1443,7 @@ fn extract_yaml_trailing_comment(val_raw: &str) -> &str {
         }
     }
     if let Some(idx) = trimmed.find(" #") {
-        &trimmed[idx..]
+        trimmed.get(idx..).unwrap_or("")
     } else {
         ""
     }
@@ -1512,7 +1515,11 @@ pub fn update_omp_role_model_in_home(
     if let Some(header_idx) = roles_header_idx {
         if let Some((_, rest)) = lines[header_idx].split_once(':') {
             if strip_yaml_scalar(rest) == "{}" {
-                let comment = rest.find('#').map(|idx| format!(" {}", &rest[idx..])).unwrap_or_default();
+                let comment = rest
+                    .find('#')
+                    .and_then(|idx| rest.get(idx..))
+                    .map(|c| format!(" {c}"))
+                    .unwrap_or_default();
                 lines[header_idx] = format!("modelRoles:{comment}");
             }
         }
@@ -1528,12 +1535,13 @@ pub fn update_omp_role_model_in_home(
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            let indent_len = line.len() - line.trim_start().len();
+            let indent_len = line.len().saturating_sub(line.trim_start().len());
             if indent_len == 0 {
                 break;
             }
+            let indent_slice = line.get(..indent_len).unwrap_or("  ");
             if !saw_child_indent {
-                child_indent = line[..indent_len].to_string();
+                child_indent = indent_slice.to_string();
                 saw_child_indent = true;
             }
             last_entry_idx = i;
@@ -1541,7 +1549,7 @@ pub fn update_omp_role_model_in_home(
             if let Some((k, val_raw)) = trimmed.split_once(':') {
                 if k.trim() == role_slot {
                     let trailing = extract_yaml_trailing_comment(val_raw);
-                    lines[i] = format!("{}{role_slot}: {formatted}{trailing}", &line[..indent_len]);
+                    lines[i] = format!("{indent_slice}{role_slot}: {formatted}{trailing}");
                     replaced = true;
                     break;
                 }
@@ -2743,10 +2751,12 @@ pub fn build_local_agent_models_with_catalog(
             arg_m.to_string()
         }
     };
-    if h_norm == "omp" && raw_model.starts_with('@') {
-        let role_key = raw_model[1..].to_ascii_lowercase();
-        if let Some(target) = omp_cfg.roles.get(&role_key) {
-            raw_model = target.clone();
+    if h_norm == "omp" {
+        if let Some(role) = raw_model.strip_prefix('@') {
+            let role_key = role.to_ascii_lowercase();
+            if let Some(target) = omp_cfg.roles.get(&role_key) {
+                raw_model = target.clone();
+            }
         }
     }
 

@@ -519,7 +519,9 @@ fn patch_paths(text: &str) -> Vec<String> {
     for line in text.split('\n') {
         let mut rest = line;
         while let Some(at) = rest.find("*** ") {
-            let after = &rest[at + 4..];
+            let Some(after) = rest.get(at + 4..) else {
+                break;
+            };
             let hit = ["Update File: ", "Add File: ", "Delete File: "]
                 .iter()
                 .find_map(|p| after.strip_prefix(p))
@@ -530,7 +532,7 @@ fn patch_paths(text: &str) -> Vec<String> {
                     out.push(js_trim(name).to_string());
                     break;
                 }
-                _ => rest = &rest[at + 1..],
+                _ => rest = rest.get(at + 1..).unwrap_or(""),
             }
         }
     }
@@ -2464,7 +2466,8 @@ pub fn build_omp_ask_args(runner_path: &str, bunfig_path: &str) -> Vec<String> {
 
 pub fn parse_omp_runner_output(stdout: &str) -> Option<Map<String, Value>> {
     let idx = stdout.rfind(RESULT_MARKER)?;
-    let line = stdout[idx + RESULT_MARKER.len()..]
+    let line = stdout
+        .get(idx + RESULT_MARKER.len()..)?
         .split('\n')
         .next()
         .unwrap_or("");

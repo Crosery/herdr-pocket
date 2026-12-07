@@ -1263,13 +1263,20 @@ const DEFAULT_LOCAL_READ_BYTES: usize = 512 * 1024;
 const MAX_LOCAL_READ_BYTES: usize = 32 * 1024 * 1024;
 const SNIFF_LOCAL_BYTES: usize = 8192;
 
-pub(crate) struct ResolvedLocalFile {
+#[derive(Debug, Clone)]
+pub struct ResolvedLocalFile {
     pub canon: std::path::PathBuf,
     pub display_path: String,
     pub size: u64,
     pub mtime: i64,
     pub ext: String,
     pub language: Option<String>,
+}
+
+fn ends_with_path_suffix(haystack: &str, suffix: &str) -> bool {
+    haystack
+        .strip_suffix(suffix)
+        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
 }
 
 fn is_ignored_workspace_dir(name: &str) -> bool {
@@ -1386,15 +1393,8 @@ fn find_workspace_file_by_suffix(
                 .collect::<Vec<_>>()
                 .join("/");
             let rel_lower = rel_str.to_ascii_lowercase();
-            let is_exact = rel_str == clean_suffix
-                || (rel_str.len() > clean_suffix.len()
-                    && rel_str.ends_with(&clean_suffix)
-                    && rel_str.as_bytes()[rel_str.len() - clean_suffix.len() - 1] == b'/');
-            let is_ci = is_exact
-                || (rel_lower == lower_suffix
-                    || (rel_lower.len() > lower_suffix.len()
-                        && rel_lower.ends_with(&lower_suffix)
-                        && rel_lower.as_bytes()[rel_lower.len() - lower_suffix.len() - 1] == b'/'));
+            let is_exact = ends_with_path_suffix(&rel_str, &clean_suffix);
+            let is_ci = is_exact || ends_with_path_suffix(&rel_lower, &lower_suffix);
             if !is_exact && !is_ci {
                 continue;
             }
@@ -1514,11 +1514,7 @@ fn find_artifact_file_by_suffix(
                 let full_lower = full.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
                 let mut matched_priority: Option<usize> = None;
                 for (si, sfx) in suffixes.iter().enumerate() {
-                    if full_lower == *sfx
-                        || (full_lower.len() > sfx.len()
-                            && full_lower.ends_with(sfx)
-                            && full_lower.as_bytes()[full_lower.len() - sfx.len() - 1] == b'/')
-                    {
+                    if ends_with_path_suffix(&full_lower, sfx) {
                         matched_priority = Some(si);
                         break;
                     }
@@ -1666,7 +1662,7 @@ fn resolve_safe_local_reveal_target_with_cfg_dir(
     Ok(canon)
 }
 
-pub(crate) fn resolve_safe_local_reveal_target(
+pub fn resolve_safe_local_reveal_target(
     cwd: Option<&str>,
     path: &str,
 ) -> Result<std::path::PathBuf, String> {
@@ -1674,7 +1670,7 @@ pub(crate) fn resolve_safe_local_reveal_target(
     resolve_safe_local_reveal_target_with_cfg_dir(cwd, path, cfg_dir.as_deref())
 }
 
-pub(crate) fn resolve_safe_local_file(
+pub fn resolve_safe_local_file(
     cwd: Option<&str>,
     path: &str,
 ) -> Result<ResolvedLocalFile, String> {
@@ -1916,7 +1912,7 @@ pub(crate) fn resolve_cap_preview_file(token: &str, rel_path: &str) -> Result<Re
     build_resolved_local_file(canon)
 }
 
-pub(crate) fn issue_local_preview_url(cwd: Option<&str>, path: &str) -> Result<String, String> {
+pub fn issue_local_preview_url(cwd: Option<&str>, path: &str) -> Result<String, String> {
     let resolved = resolve_safe_local_file(cwd, path)?;
     let parent = resolved
         .canon
@@ -1960,8 +1956,13 @@ pub(crate) fn issue_local_preview_url(cwd: Option<&str>, path: &str) -> Result<S
 }
 
 #[tauri::command]
-pub fn register_local_preview_token(cwd: Option<String>, path: String) -> Result<String, String> {
-    issue_local_preview_url(cwd.as_deref(), &path)
+pub async fn register_local_preview_token(
+    cwd: Option<String>,
+    path: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || issue_local_preview_url(cwd.as_deref(), &path))
+        .await
+        .map_err(|e| format!("注册本地预览地址失败：{e}"))?
 }
 
 const MEM_HTML_CAP_MAX: usize = 32;
@@ -1983,7 +1984,7 @@ fn mem_html_registry() -> &'static Mutex<MemHtmlPreviewRegistry> {
     })
 }
 
-pub(crate) fn issue_mem_html_preview_url(file_name: &str, html: &str) -> Result<String, String> {
+pub fn issue_mem_html_preview_url(file_name: &str, html: &str) -> Result<String, String> {
     let raw_bytes = html.as_bytes();
     if raw_bytes.len() > MEM_HTML_MAX_BYTES {
         return Err("HTML 预览内容超过 32 MB 上限".into());
@@ -2043,13 +2044,22 @@ pub(crate) fn get_mem_html_preview(token: &str, rel_path: &str) -> Option<Vec<u8
 }
 
 #[tauri::command]
-pub fn register_mem_html_preview(file_name: String, html: String) -> Result<String, String> {
-    issue_mem_html_preview_url(&file_name, &html)
+pub async fn register_mem_html_preview(file_name: String, html: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || issue_mem_html_preview_url(&file_name, &html))
+        .await
+        .map_err(|e| format!("注册内存预览地址失败：{e}"))?
 }
 
 #[tauri::command]
-pub fn register_local_media_url(cwd: Option<String>, path: String) -> Result<String, String> {
-    crate::local_media::register_local_file_url(cwd.as_deref(), &path)
+pub async fn register_local_media_url(
+    cwd: Option<String>,
+    path: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::local_media::register_local_file_url(cwd.as_deref(), &path)
+    })
+    .await
+    .map_err(|e| format!("注册本地媒体流地址失败：{e}"))?
 }
 
 #[tauri::command]
@@ -2457,25 +2467,40 @@ fn decode_file_uri_percent(raw: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
 }
 
+/// Strips an ASCII prefix case-insensitively without slicing inside multi-byte UTF-8 code points.
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let pb = prefix.as_bytes();
+    if !prefix.is_ascii() {
+        return None;
+    }
+    let head = s.as_bytes().get(..pb.len())?;
+    if !head.eq_ignore_ascii_case(pb) {
+        return None;
+    }
+    s.get(pb.len()..)
+}
+
 fn expand_home_path(raw: &str) -> Result<std::path::PathBuf, String> {
     let raw_trimmed = raw.trim();
     let owned: String;
-    let trimmed: &str = if raw_trimmed.len() >= 7
-        && raw_trimmed[..7].eq_ignore_ascii_case("file://")
-    {
-        let mut rest = &raw_trimmed[7..];
-        if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("localhost/") {
-            rest = &rest[9..];
+    let trimmed: &str = if let Some(mut rest) = strip_prefix_ascii_ci(raw_trimmed, "file://") {
+        if let Some(after_host) = strip_prefix_ascii_ci(rest, "localhost") {
+            if after_host.starts_with('/') {
+                rest = after_host;
+            }
         }
         let decoded = decode_file_uri_percent(rest);
-        let win_fixed = if decoded.len() >= 3
-            && decoded.as_bytes()[0] == b'/'
-            && decoded.as_bytes()[1].is_ascii_alphabetic()
-            && decoded.as_bytes()[2] == b':'
-            && (decoded.len() == 3
-                || matches!(decoded.as_bytes()[3], b'/' | b'\\'))
-        {
-            decoded[1..].to_string()
+        let win_fixed = if let Some(win_rest) = decoded.strip_prefix('/') {
+            let wb = win_rest.as_bytes();
+            if wb.len() >= 2
+                && wb[0].is_ascii_alphabetic()
+                && wb[1] == b':'
+                && (wb.len() == 2 || matches!(wb[2], b'/' | b'\\'))
+            {
+                win_rest.to_string()
+            } else {
+                decoded
+            }
         } else {
             decoded
         };
@@ -2678,8 +2703,7 @@ fn utf8_cut_end(buf: &[u8], end: usize) -> usize {
     end
 }
 
-#[cfg(test)]
-pub(crate) fn read_local_file_sync(
+pub fn read_local_file_sync(
     cwd: Option<&str>,
     path: &str,
     max_bytes: Option<usize>,

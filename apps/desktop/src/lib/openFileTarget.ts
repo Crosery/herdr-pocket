@@ -117,7 +117,9 @@ export function parseFileTarget(raw: string, cwd?: string): ParsedFileTarget | n
     .trim()
     .replace(/^[<("'`\u201c\u2018]+|[>)"'`\u201d\u2019]+$/g, "");
   if (!clean || URL_SCHEME_RE.test(clean)) return null;
+  let isFileUri = false;
   if (/^file:\/\//i.test(clean)) {
+    isFileUri = true;
     clean = clean.slice("file://".length);
     if (/^localhost\//i.test(clean)) clean = clean.slice("localhost".length);
     try {
@@ -130,7 +132,13 @@ export function parseFileTarget(raw: string, cwd?: string): ParsedFileTarget | n
     }
   }
 
-  const { target, line, endLine } = stripLineSuffix(clean);
+  let { target, line, endLine } = stripLineSuffix(clean);
+  if (isFileUri && !/\.[A-Za-z0-9_-]{1,12}$/.test(target)) {
+    const withoutQueryOrHash = target.replace(/[?#].*$/, "");
+    if (/\.[A-Za-z0-9_-]{1,12}$/.test(withoutQueryOrHash)) {
+      target = withoutQueryOrHash;
+    }
+  }
   const normTarget = target.replace(/\\/g, "/");
   if (!normTarget) return null;
 

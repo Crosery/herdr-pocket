@@ -187,7 +187,7 @@ fn random_hex_token() -> String {
 }
 
 fn rpc_secret() -> &'static str {
-    RPC_SECRET.get_or_init(|| random_hex_token()[..24].to_string())
+    RPC_SECRET.get_or_init(|| random_hex_token().chars().take(24).collect())
 }
 
 fn bridge_file_path() -> Option<PathBuf> {

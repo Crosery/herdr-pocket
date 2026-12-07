@@ -834,7 +834,7 @@ fn unique_download_path(dir: &Path, name: &str) -> PathBuf {
         return first;
     }
     let (stem, ext) = match clean.rfind('.') {
-        Some(i) if i > 0 => (&clean[..i], &clean[i..]),
+        Some(i) if i > 0 => (clean.get(..i).unwrap_or(clean.as_str()), clean.get(i..).unwrap_or("")),
         _ => (clean.as_str(), ""),
     };
     (1..1000)
