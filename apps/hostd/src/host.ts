@@ -63,7 +63,7 @@ import { SessionHints } from "./sessionhint.ts";
 import { ProcessStarts } from "./procstart.ts";
 import { AgentSessionRestorer } from "./sessionRestore.ts";
 import { buildSessionPageSnapshot, detectSessionPageRewind, type SessionPageSnapshot } from "./sessionRewind.ts";
-import { base, debounce } from "./util.ts";
+import { base, cleanTitle, debounce } from "./util.ts";
 import { InputWaits } from "./waiting.ts";
 import { typeFirstTask, type TypeTaskOptions } from "./firsttask.ts";
 import { ChunkedPutManager, FILES_DIR, HC_PUT_MAX_BYTES, checkFiles, isHcPutSizeLimitError, putLocal, putThrough, type CheckedFile } from "./put.ts";
@@ -259,6 +259,15 @@ function isExitedToShell(a: Agent): boolean {
   return Boolean((a as Agent & { exitedToShell?: boolean }).exitedToShell);
 }
 
+interface CodexScreenHint {
+  signature: string;
+  retryAt: number;
+  sessionKey?: string;
+  pending?: Promise<void>;
+}
+
+const MAX_CODEX_SCREEN_PROBES = 4;
+
 /**
  * Runs on each computer: publishes its herdr agents to the relay and answers
  * rpc calls from phones and other computers.
@@ -268,7 +277,7 @@ export class Host {
   herdr = new HerdrAdapter();
   uniflo = new UnifloAdapter();
   /** Session ids running agents name themselves (Claude Code registry, `--resume <id>`). */
-  sessionHints = new SessionHints();
+  sessionHints = new SessionHints(undefined, { fdMissTtlMs: 350 });
   /** When each foreground program started: a terminal outlives its programs (see procstart.ts). */
   procStarts = new ProcessStarts(() => this.publish());
   app = new HerdrApp();
@@ -338,7 +347,7 @@ export class Host {
   private queueSeq = 0;
   private subscreenByAgent = new Map<string, "viewer" | "pager">();
   /** Tracks clean slash-command session clears (`/clear`, `/new`, `/reset`, `/fresh`) per agent. */
-  private sessionClearedByAgent = new Map<string, { at: number; prevSessionKey?: string; command?: string }>();
+  private sessionClearedByAgent = new Map<string, { at: number; prevSessionKey?: string; command?: string; pid?: number }>();
   /** Tracks last `terminal.send` / `terminal.input` timestamp per agent so idle screen scans stay quiet. */
   private lastSendAtByAgent = new Map<string, number>();
   private reconnectTimer: NodeJS.Timeout | null = null;
@@ -385,6 +394,8 @@ export class Host {
   private lastTerminalResizeSeq = new Map<string, number>();
   /** Single-flight coalescing for concurrent on-demand `sessionOf()` refreshes. */
   private sessionBindInflight: Promise<void> | null = null;
+  private codexScreenHints = new Map<string, CodexScreenHint>();
+  private codexScreenProbes = 0;
   /**
    * Sources that did not answer are looked for again this often. After a reboot or a login the
    * daemon can start before the herdr app or Uniflo; without this it would never read
@@ -929,6 +940,7 @@ export class Host {
     this.rescanScreenQueues = false;
     this.screenQueuesInFlight = null;
     this.screenQueuesTrailing = null;
+    this.codexScreenHints.clear();
     if (this.interactionRescanTimer) {
       clearTimeout(this.interactionRescanTimer);
       this.interactionRescanTimer = null;
@@ -1015,6 +1027,11 @@ export class Host {
       }
       const a = HcAdapter.toAgent(t, id, this.names);
       const pid = t.foreground?.pid;
+      const resetPid = this.sessionClearedByAgent.get(a.key)?.pid;
+      if (resetPid && pid && resetPid !== pid) {
+        this.sessionClearedByAgent.delete(a.key);
+        this.sessionHints.clearSessionReset(a.key);
+      }
       pids.set(a.key, pid);
       // The agent's lifetime for session guesses: since its program started, not since the terminal opened.
       const born = Math.max(t.created_ms ?? 0, this.procStarts.get(pid) ?? 0);
@@ -1024,9 +1041,13 @@ export class Host {
       const argv = t.foreground?.argv;
       const isBareShell = a.isShell || isExitedToShell(a);
       if (!t.status && !isBareShell) noNativeStatus.add(a.key);
+      const screenHint = this.codexScreenHints.get(a.key);
       const hint = isBareShell
         ? undefined
-        : this.sessionHints.key(harnessId(a.harness), argv, pid, { agentKey: a.key });
+        : this.sessionHints.key(harnessId(a.harness), argv, pid, {
+            agentKey: a.key,
+            screenSessionKey: screenHint && screenHint.signature === this.codexScreenSignature(a) ? screenHint.sessionKey : undefined,
+          });
       if (hint) hints.set(a.key, hint);
       if (!isBareShell && Array.isArray(argv) && argv.length > 1) {
         argvByAgent.set(a.key, argv);
@@ -1034,6 +1055,7 @@ export class Host {
       agents.push(a);
     }
     const hcAgentKeys = new Set(agents.map((a) => a.key));
+    for (const key of this.codexScreenHints.keys()) if (!hcAgentKeys.has(key)) this.codexScreenHints.delete(key);
     this.sessionHints.prune(live, hcAgentKeys);
     this.procStarts.observe(live);
     const herdrLabels = {
@@ -1264,6 +1286,49 @@ export class Host {
     });
   }
 
+  private codexScreenSignature(a: Agent): string | undefined {
+    if (a.source !== "hc" || a.isShell || isExitedToShell(a) || harnessId(a.harness) !== "codex") return undefined;
+    const term = this.hc.terminals.get(a.localId);
+    const fg = term?.foreground;
+    const title = cleanTitle(term?.title);
+    if (!term || !fg?.pid || !fg.cwd || !title || term.state === "finished") return undefined;
+    return JSON.stringify([term.created_ms, fg.pid, fg.cwd, title, this.sessionClearedByAgent.get(a.key)?.at]);
+  }
+
+  /** Read the active Codex conversation footer off the publish loop. No keystrokes are sent. */
+  private refreshCodexScreenHint(a: Agent, requested = false): Promise<void> | undefined {
+    const signature = this.codexScreenSignature(a);
+    if (!signature || this.stopped) return undefined;
+    const previous = this.codexScreenHints.get(a.key);
+    if (previous?.pending) return previous.pending;
+    if (previous?.signature === signature && (a.sessionKey || (!requested && Date.now() < previous.retryAt))) return undefined;
+    if (!requested && this.codexScreenProbes >= MAX_CODEX_SCREEN_PROBES) return undefined;
+    const term = this.hc.terminals.get(a.localId)!;
+    const cwd = term.foreground!.cwd!;
+    const title = term.title!;
+    const entry: CodexScreenHint = { signature, retryAt: Date.now() + 5_000 };
+    this.codexScreenHints.set(a.key, entry);
+    this.codexScreenProbes += 1;
+    entry.pending = (async () => {
+      const screen = await this.hc.snapshotText(a.localId);
+      const key = await this.sessionHints.codexScreenSession(cwd, title, screen);
+      if (!key || this.codexScreenHints.get(a.key) !== entry || this.codexScreenSignature(a) !== signature) return;
+      if (this.sessionClearedByAgent.get(a.key)?.prevSessionKey === key) return;
+      const session = await this.uniflo.getSessionMeta(key);
+      if (this.codexScreenHints.get(a.key) !== entry || this.codexScreenSignature(a) !== signature) return;
+      if (session?.key !== key || session.parent || session.cwd !== cwd) return;
+      entry.sessionKey = key;
+      entry.retryAt = Infinity;
+    })().catch(() => {
+      // The terminal may exit or Uniflo may be reindexing. The next refresh can retry.
+    }).finally(() => {
+      entry.pending = undefined;
+      this.codexScreenProbes -= 1;
+      if (!this.stopped) this.publish();
+    });
+    return entry.pending;
+  }
+
   /** CAS signature capturing raw `hc` terminal state so async screen scans never apply across state transitions. */
   private rawHcSig(
     localId: string,
@@ -1391,8 +1456,12 @@ export class Host {
   }
 
   private publishNow(): void {
+    if (this.stopped) return;
     const prevAgents = this.agents;
     this.agents = this.collect();
+    if (this.sources.includes("uniflo")) {
+      for (const a of this.agents) void this.refreshCodexScreenHint(a);
+    }
     this.reconcileStreams(prevAgents, this.agents);
     if (this.sources.includes("hc")) {
       this.sessionRestorer.observe(this.hc.terminals, this.agents);
@@ -2215,8 +2284,8 @@ export class Host {
     const rawTerm = a.source === "hc" ? this.hc.terminals.get(a.localId) : undefined;
     const pid = rawTerm?.foreground?.pid ?? a.programPid;
     const argv = rawTerm?.foreground?.argv;
-    this.sessionClearedByAgent.set(a.key, { at: boundaryTs, prevSessionKey: a.sessionKey, command });
-    this.sessionHints.markSessionReset(a.key, pid, argv);
+    this.sessionClearedByAgent.set(a.key, { at: boundaryTs, prevSessionKey: a.sessionKey, command, pid });
+    this.sessionHints.markSessionReset(a.key, pid, argv, harnessId(a.harness));
     if (pid) this.sessionHints.invalidatePid(pid);
     this.uniflo.clearSessionWatermark(a.sessionKey);
     this.uniflo.clearNamedNegativeCache();
@@ -2711,6 +2780,14 @@ export class Host {
       }
       await this.sessionBindInflight;
       a = this.resolve(agent);
+      const screenHint = !a.sessionKey ? this.refreshCodexScreenHint(a, true) : undefined;
+      if (screenHint) {
+        await screenHint;
+        // If the process or title changed during the snapshot, read the replacement once.
+        await this.refreshCodexScreenHint(a, true);
+        this.publishNow();
+        a = this.resolve(agent);
+      }
     }
     if (!a.sessionKey) return null;
     if (sub === undefined || sub === null || sub === "") return a.sessionKey;

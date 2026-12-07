@@ -1,4 +1,4 @@
-import { isTauri } from "./bridge";
+import { detectPlatform, isTauri } from "./bridge";
 import { dropKindOf, mediaTypeFor, shouldSkipVideoPreview, type DropKind, type StagedAttachment } from "./dropPreview";
 import { native } from "./native";
 
@@ -31,6 +31,85 @@ export interface DropEntryLike {
 export interface DroppedDataSnapshot {
   entries: DropEntryLike[];
   files: File[];
+}
+
+export interface ClipboardPasteProbeInput {
+  files?: ArrayLike<unknown> | null;
+  items?: ArrayLike<{ kind?: string; type?: string; getAsFile?: () => File | null }> | null;
+  types?: ArrayLike<string> | null;
+  getData?: (format: string) => string;
+}
+
+/**
+ * Returns true when clipboard text consists solely of `file://` URI lines
+ * (optionally prefixed by Nautilus/Nemo `copy` / `cut` headers).
+ */
+export function isClipboardFileUriText(raw: string): boolean {
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\0+$/g, "").trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"));
+  if (lines.length === 0) return false;
+  const first = lines[0]!.toLowerCase();
+  const payload = first === "copy" || first === "cut" ? lines.slice(1) : lines;
+  return payload.length > 0 && payload.every((line) => /^file:\/\//i.test(line));
+}
+
+/**
+ * Linux WebKitGTK leaves `DataTransfer.files` empty when pasting screenshots or copied file URIs
+ * (Nautilus/Dolphin/Wayland clipboard bridges). Probes the native GTK/Wayland/X11 clipboard only
+ * on Linux Tauri when the paste is not already carrying `File` objects and is not plain text.
+ */
+export function shouldProbeNativeClipboardForPaste(
+  clipboardData: ClipboardPasteProbeInput | null | undefined,
+  opts?: { platform?: string; tauri?: boolean },
+): boolean {
+  const platform = opts?.platform ?? detectPlatform();
+  const tauri = opts?.tauri ?? isTauri();
+  if (!tauri || platform !== "linux") return false;
+  if (!clipboardData) return true;
+  if ((clipboardData.files?.length ?? 0) > 0) return false;
+
+  const items = clipboardData.items ? Array.from(clipboardData.items) : [];
+  for (const item of items) {
+    if (item.kind === "file") {
+      if (typeof item.getAsFile !== "function" || item.getAsFile() !== null) {
+        return false;
+      }
+    }
+  }
+
+  const types = clipboardData.types
+    ? Array.from(clipboardData.types).map((t) => String(t).toLowerCase())
+    : [];
+  if (
+    types.some(
+      (t) =>
+        t === "text/uri-list" ||
+        t === "x-special/gnome-copied-files" ||
+        t.startsWith("image/"),
+    )
+  ) {
+    return true;
+  }
+
+  const readFormat = (format: string): string => {
+    if (typeof clipboardData.getData !== "function") return "";
+    try {
+      return clipboardData.getData(format) ?? "";
+    } catch {
+      return "";
+    }
+  };
+
+  const uriList = readFormat("text/uri-list");
+  if (isClipboardFileUriText(uriList)) return true;
+
+  const plain = readFormat("text/plain");
+  if (isClipboardFileUriText(plain)) return true;
+  if (plain.trim().length > 0) return false;
+
+  return true;
 }
 
 const IGNORED_DROP_ENTRIES = new Set([".git", "node_modules", ".DS_Store", "target"]);

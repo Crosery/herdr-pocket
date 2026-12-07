@@ -291,6 +291,7 @@ export type ChatEmptyNoticeKind =
   | "uniflo_offline"
   | "loading_history"
   | "binding_session"
+  | "session_unbound"
   | "session_ended"
   | "empty";
 
@@ -300,6 +301,7 @@ export interface ChatEmptyNoticeInput {
   activeSub: boolean;
   sessionEnded: boolean;
   exitedToShell: boolean;
+  isShell?: boolean;
   sessionKey: string | null | undefined;
   hostSources?: readonly string[];
   isInitialLoading: boolean;
@@ -307,6 +309,53 @@ export interface ChatEmptyNoticeInput {
   agentStatus: string | undefined;
   awaitingReply: boolean;
   hasSending: boolean;
+}
+
+/**
+ * True when an agent TUI is actively running (`working` or `blocked`) and has NOT
+ * crashed or exited to a bare shell — crash/ended notices must never be shown for it.
+ */
+export function isLiveBusyAgent(input: {
+  exitedToShell: boolean;
+  isShell: boolean;
+  agentStatus: string | undefined;
+}): boolean {
+  return (
+    !input.exitedToShell &&
+    !input.isShell &&
+    (input.agentStatus === "working" || input.agentStatus === "blocked")
+  );
+}
+
+export interface SessionNotFoundVerdict {
+  shouldWipeSession: boolean;
+  setSessionEnded: boolean;
+  showBindingHint: boolean;
+}
+
+/**
+ * Determines how ChatUI handles a `not_found` error on the live `session` stream.
+ * Only truly exited/shell terminals (`exitedToShell || isShell`) wipe rendered history and
+ * enter crash/ended recovery; live non-shell TUIs preserve rendered history and rebind/poll.
+ */
+export function resolveSessionNotFoundVerdict(input: {
+  exitedToShell: boolean;
+  isShell: boolean;
+  renderedEventsCount: number;
+  recentClear: boolean;
+}): SessionNotFoundVerdict {
+  if (!input.exitedToShell && !input.isShell) {
+    return {
+      shouldWipeSession: false,
+      setSessionEnded: false,
+      showBindingHint: input.renderedEventsCount === 0,
+    };
+  }
+  return {
+    shouldWipeSession: true,
+    setSessionEnded: !input.recentClear,
+    showBindingHint: false,
+  };
 }
 
 /**
@@ -318,17 +367,29 @@ export function classifyChatEmptyNotice(input: ChatEmptyNoticeInput): ChatEmptyN
   if (input.activeSub) {
     return input.isInitialLoading ? "loading_history" : "empty";
   }
-  if (input.sessionEnded || (input.exitedToShell && !input.sessionKey)) {
+  const isShell = input.isShell ?? input.isPlainShellChat;
+  const liveBusy = isLiveBusyAgent({
+    exitedToShell: input.exitedToShell,
+    isShell,
+    agentStatus: input.agentStatus,
+  });
+  if ((input.sessionEnded && !liveBusy) || (input.exitedToShell && !input.sessionKey)) {
     return "session_ended";
   }
-  if (!input.isPlainShellChat && !input.sessionKey) {
+  if (!input.isPlainShellChat && !isShell && !input.sessionKey) {
     const unifloExplicitlyOffline = Boolean(
       input.hostSources && input.hostSources.length > 0 && !input.hostSources.includes("uniflo"),
     );
     if (unifloExplicitlyOffline) return "uniflo_offline";
-    if (input.isBindingSession || input.isInitialLoading || input.agentStatus === "working") {
+    if (
+      input.isBindingSession ||
+      input.isInitialLoading ||
+      input.agentStatus === "working" ||
+      input.agentStatus === "blocked"
+    ) {
       return "binding_session";
     }
+    return "session_unbound";
   }
   if (input.isInitialLoading) {
     return "loading_history";

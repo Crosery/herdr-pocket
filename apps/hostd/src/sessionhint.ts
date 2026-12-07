@@ -17,9 +17,11 @@
  *   resets the session, `markSessionReset()` suppresses that startup argv pin
  *   so it cannot pin the old session forever.
  */
-import { readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
+import { constants, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { cleanTitle } from "./util.ts";
 
 /** Parses the first JSON object in `s`, ignoring whatever follows it. */
 export function firstJsonObject(s: string): Record<string, unknown> | undefined {
@@ -72,6 +74,7 @@ const FILENAME_TS_RE = /(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})(?:-(\d{3
 const DEFAULT_FD_CACHE_TTL_MS = 1_500;
 const DEFAULT_FD_MISS_TTL_MS = 0;
 const MAX_FD_SCAN = 2048;
+const MAX_CODEX_INDEX_BYTES = 4 * 1024 * 1024;
 
 /** Subcommands whose next word is a session id (`codex resume <id>`, `claude attach <short id>`). */
 const SUBCOMMANDS = new Set(["resume", "attach"]);
@@ -80,14 +83,23 @@ const SUBCOMMANDS = new Set(["resume", "attach"]);
  * Session id named on a command line (`--resume <id>`, `--resume=<id>`,
  * `codex resume <id>`, `claude attach <id>`). May be a short prefix of the id.
  */
-export function argvSessionId(argv: string[] | undefined): string | undefined {
+export function argvSessionId(argv: readonly string[] | undefined, harness?: string): string | undefined {
   if (!argv?.length) return undefined;
-  for (let i = 1; i < argv.length; i++) {
+  // Recovery prepends `-c tui.resume_cwd=current` before the Codex subcommand.
+  let subcommandAt = 1;
+  if (harness === "codex") {
+    while (argv[subcommandAt] === "-c" || argv[subcommandAt] === "--config") subcommandAt += 2;
+  }
+  const isFlag = (flag: string) => FLAGS.has(flag) ||
+    (harness === "antigravity" && flag === "--conversation") ||
+    (harness === "omp" && flag === "--restore");
+  for (let i = subcommandAt; i < argv.length; i++) {
     const a = argv[i]!;
+    if (a === "--") break;
     const eq = /^(--[\w-]+)=(.+)$/.exec(a);
-    if (eq && FLAGS.has(eq[1]!) && ID.test(eq[2]!)) return eq[2];
+    if (eq && isFlag(eq[1]!) && ID.test(eq[2]!)) return eq[2];
     const next = argv[i + 1];
-    if ((FLAGS.has(a) || (SUBCOMMANDS.has(a) && i === 1)) && next && ID.test(next)) return next;
+    if ((isFlag(a) || (SUBCOMMANDS.has(a) && i === subcommandAt)) && next && ID.test(next)) return next;
   }
   return undefined;
 }
@@ -257,6 +269,7 @@ interface IgnoredArgvPin {
 export interface SessionHintKeyOptions {
   agentKey?: string;
   ignoreArgvSessionPin?: boolean;
+  screenSessionKey?: string;
 }
 
 export interface SessionHintsOptions {
@@ -284,6 +297,7 @@ export class SessionHints {
   private ignoredArgvByAgent = new Map<string, IgnoredArgvPin>();
   private ignoredArgvByPid = new Map<number, string | undefined>();
   private home: string;
+  private codexHome: string;
   private platform: NodeJS.Platform;
   private procRoot: string;
   private nowFn: () => number;
@@ -293,8 +307,9 @@ export class SessionHints {
   private readlinkFn: (path: string) => string;
   private fdStatFn: (path: string) => { mtimeMs: number };
 
-  constructor(home = homedir(), opts?: SessionHintsOptions) {
-    this.home = home;
+  constructor(home?: string, opts?: SessionHintsOptions) {
+    this.home = home ?? homedir();
+    this.codexHome = (home === undefined && process.env.CODEX_HOME) || join(this.home, ".codex");
     this.platform = opts?.platform ?? process.platform;
     this.procRoot = opts?.procRoot ?? "/proc";
     this.nowFn = opts?.now ?? Date.now;
@@ -317,8 +332,8 @@ export class SessionHints {
    * Marks that an agent/process executed `/clear`, `/new`, `/reset`, or `/fresh`,
    * disabling stale startup `--resume <old>` argv pinning for that process lifetime.
    */
-  markSessionReset(agentKey: string, pid?: number, argv?: string[]): void {
-    const argvId = argvSessionId(argv);
+  markSessionReset(agentKey: string, pid?: number, argv?: string[], harness?: string): void {
+    const argvId = argvSessionId(argv, harness);
     this.ignoredArgvByAgent.set(agentKey, { pid, argvId });
     if (pid) {
       this.ignoredArgvByPid.set(pid, argvId);
@@ -425,8 +440,7 @@ export class SessionHints {
       .sort((a, b) => a.num - b.num);
 
     const limit = Math.min(fds.length, MAX_FD_SCAN);
-    let topPriority = 0;
-    const topMatches: Array<{ id: string; target: string; fdNum: number }> = [];
+    const matches: Array<FdSessionMatch & { target: string; fdNum: number }> = [];
 
     for (let i = 0; i < limit; i++) {
       const fd = fds[i]!;
@@ -437,15 +451,16 @@ export class SessionHints {
         continue;
       }
       const match = matchFdSessionPath(canon, target);
-      if (!match) continue;
-      if (match.priority > topPriority) {
-        topPriority = match.priority;
-        topMatches.length = 0;
-        topMatches.push({ id: match.id, target, fdNum: fd.num });
-      } else if (match.priority === topPriority) {
-        topMatches.push({ id: match.id, target, fdNum: fd.num });
+      if (match) matches.push({ ...match, target, fdNum: fd.num });
+    }
+    if (canon === "omp") {
+      const rootTranscripts = new Set(matches.filter((m) => m.priority === 1).map((m) => m.id));
+      for (const match of matches) {
+        if (match.priority === 2 && rootTranscripts.has(match.id)) match.priority = 3;
       }
     }
+    const topPriority = matches.reduce((top, m) => Math.max(top, m.priority), 0);
+    const topMatches = matches.filter((m) => m.priority === topPriority);
 
     let id: string | undefined;
     if (topMatches.length === 1) {
@@ -499,6 +514,48 @@ export class SessionHints {
     return id;
   }
 
+  /** Resolve the conversation shown in Codex's live footer using its local thread-name index. */
+  async codexScreenSession(cwd: string, terminalTitle: string, screen: string): Promise<string | undefined> {
+    const footer = screen.trimEnd().split("\n").slice(-2).map((line) => line.trim());
+    const pathForm = (path: string) => path.replace(/\\/g, "/");
+    const absolute = pathForm(cwd);
+    const home = pathForm(this.home);
+    const footerCwds = absolute.startsWith(`${home}/`) ? [cwd, absolute, `~${absolute.slice(home.length)}`] : [cwd, absolute];
+    const parts = footer.at(-2)?.split(/\s+·\s+/) ?? [];
+    const name = cleanTitle(parts.at(-1));
+    const title = cleanTitle(terminalTitle);
+    if (!footer.at(-1)?.startsWith("← for agents · ? for shortcuts") || !name || name.length < 6 || !title ||
+        !footerCwds.includes(parts.at(-2) ?? "") || (title !== name && !title.startsWith(`${name} | `))) return undefined;
+
+    const file = await open(join(this.codexHome, "session_index.jsonl"), constants.O_RDONLY | constants.O_NONBLOCK).catch(() => null);
+    if (!file) return undefined;
+    try {
+      const info = await file.stat();
+      if (!info.isFile() || info.size > MAX_CODEX_INDEX_BYTES) return undefined;
+      const buffer = Buffer.alloc(info.size);
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+      const names = new Map<string, string>();
+      for (const line of buffer.toString("utf8", 0, bytesRead).split("\n")) {
+        if (!line.trim()) continue;
+        let row: { id?: unknown; thread_name?: unknown };
+        try {
+          row = JSON.parse(line);
+        } catch {
+          return undefined; // A partial rewrite can hide a competing thread name. Retry when it settles.
+        }
+        if (typeof row?.id === "string" && UUID_ONLY.test(row.id) && typeof row.thread_name === "string") {
+          names.set(row.id, row.thread_name);
+        }
+      }
+      const ids = [...names].filter(([, threadName]) => cleanTitle(threadName) === name);
+      return ids.length === 1 ? `codex:${ids[0]![0]}` : undefined;
+    } catch {
+      return undefined;
+    } finally {
+      await file.close();
+    }
+  }
+
   /**
    * Uniflo key (`<harness>:<id>`) for an agent, or undefined.
    * `harness` is the Uniflo harness id (claude, omp, codex…).
@@ -514,8 +571,9 @@ export class SessionHints {
     if (liveClaude) return `${harness}:${liveClaude}`;
     const liveFd = this.fdSession(harness, pid);
     if (liveFd) return `${harness}:${liveFd}`;
+    if (opts?.screenSessionKey) return opts.screenSessionKey;
     if (opts?.ignoreArgvSessionPin) return undefined;
-    const argvId = argvSessionId(argv);
+    const argvId = argvSessionId(argv, harness);
     if (!argvId || this.isArgvPinIgnored(opts?.agentKey, pid, argvId)) return undefined;
     return `${harness}:${argvId}`;
   }

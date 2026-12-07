@@ -1747,6 +1747,8 @@ dependencies = [
  "core-graphics",
  "cpal",
  "flate2",
+ "gdk",
+ "gtk",
  "libc",
  "log",
  "objc2",

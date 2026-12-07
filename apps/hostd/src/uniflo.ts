@@ -1,7 +1,7 @@
-import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { lstat, open as openAsync, realpath as realpathAsync, stat as statAsync } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import {
   canonicalUnifloHarnessId,
   extractModelExplicitEffort,
@@ -1120,6 +1120,33 @@ function resolveTranscriptPath(rawPath: string): string {
   return trimmed;
 }
 
+const GEMINI_SESSION_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const GEMINI_FILE_KEY = /^gemini:session-.+-([0-9a-f]{8})$/i;
+
+/** Gemini's Uniflo key is sometimes the transcript filename; the CLI resumes by UUID. */
+async function geminiSessionId(session: UnifloSession): Promise<string | undefined> {
+  if (session.parent || !session.source || !GEMINI_FILE_KEY.test(session.key)) return undefined;
+  const path = resolveTranscriptPath(session.source);
+  const fileName = basename(path);
+  if (!isAbsolute(path) || !/\.jsonl?$/.test(fileName) || `gemini:${fileName.replace(/\.jsonl?$/, "")}` !== session.key) return undefined;
+  try {
+    if (!(await lstat(path)).isFile()) return undefined;
+    const file = await openAsync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      if (!(await file.stat()).isFile()) return undefined;
+      const buffer = Buffer.alloc(4096);
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+      const header = buffer.toString("utf8", 0, bytesRead);
+      const id = /^\s*\{[^}]*?"sessionId"\s*:\s*"([0-9a-f-]+)"/i.exec(header)?.[1];
+      return id && GEMINI_SESSION_UUID.test(id) && session.key.toLowerCase().endsWith(`-${id.slice(0, 8).toLowerCase()}`) ? id : undefined;
+    } finally {
+      await file.close();
+    }
+  } catch {
+    return undefined;
+  }
+}
+
 function extractTranscriptMessageText(content: unknown): string {
   if (typeof content === "string") return content.trim();
   if (!Array.isArray(content)) return "";
@@ -2028,8 +2055,9 @@ export class UnifloAdapter {
         if (idx !== existingIdx) changed = true;
       }
       this.sessions = next;
-      for (const [k, old] of [...this.named]) {
-        if (k === s.key || old.key === s.key) this.named.delete(k);
+      for (const [k, old] of this.named) {
+        if (k === s.key) this.named.delete(k);
+        else if (old.key === s.key) this.named.set(k, s);
       }
     } else {
       const prevParent = this.parentBySession.get(s.key);
@@ -2142,9 +2170,11 @@ export class UnifloAdapter {
       }
       this.known = nextKnown;
 
-      const rootKeys = new Set(this.sessions.map((s) => s.key));
-      for (const [key, old] of [...this.named]) {
-        if (rootKeys.has(old.key)) this.named.delete(key);
+      const rootsByKey = new Map(this.sessions.map((s) => [s.key, s]));
+      for (const [key, old] of this.named) {
+        const current = rootsByKey.get(old.key);
+        if (current && key === current.key) this.named.delete(key);
+        else if (current) this.named.set(key, current);
       }
 
       // Named sessions outside the recent list go stale too: refresh concurrently at most once per minute.
@@ -2213,11 +2243,15 @@ export class UnifloAdapter {
     if (!short) return directNamed;
     const isShortPrefix = (x: UnifloSession) =>
       x.key.startsWith(trimmed) && x.key.length > trimmed.length && x.key[trimmed.length] !== ":";
-    return (
-      this.sessions.find(isShortPrefix) ??
-      (directNamed && isShortPrefix(directNamed) ? directNamed : undefined) ??
-      [...this.named.values()].find(isShortPrefix)
-    );
+    let match: UnifloSession | undefined;
+    for (const list of [this.sessions, this.named.values()]) {
+      for (const candidate of list) {
+        if (!isShortPrefix(candidate)) continue;
+        if (match && match.key !== candidate.key) return undefined;
+        match = candidate;
+      }
+    }
+    return match;
   }
 
   /** A session named by an agent: from the recent list, the named cache, or fetched now for next time. */
@@ -2227,18 +2261,34 @@ export class UnifloAdapter {
     const short = colon >= 0 ? key.length - colon - 1 < 32 : key.length < 32;
     const isPrefixHit = (x: UnifloSession) =>
       x.key === key || (short && x.key.startsWith(key) && x.key.length > key.length && x.key[key.length] !== ":");
+    const geminiId = key.startsWith("gemini:") && GEMINI_SESSION_UUID.test(key.slice(colon + 1)) ? key.slice(colon + 1).toLowerCase() : undefined;
     const s = this.findSessionExactOrShort(key);
     if (s) return s;
+    if (short && this.sessions.filter(isPrefixHit).length > 1) return undefined;
     const wait = this.namedWait.get(key);
     if (wait !== undefined && wait > Date.now()) return undefined;
     // Fetching (or not found): look again in a minute at the earliest.
     this.namedWait.set(key, Date.now() + 60_000);
     const lookup = async (): Promise<UnifloSession | undefined> => {
       try {
-        return (await this.get(`/v1/sessions/${encodeURIComponent(key)}`)) as UnifloSession;
+        const exact = (await this.get(`/v1/sessions/${encodeURIComponent(key)}`)) as UnifloSession;
+        if (exact && isPrefixHit(exact)) return exact;
       } catch (e) {
-        if (!short) throw e;
+        if (!short && !geminiId) throw e;
       }
+      if (geminiId) {
+        const prefix = geminiId.slice(0, 8);
+        const q = new URLSearchParams({ q: `is:root h:gemini ${prefix}`, limit: "20" });
+        const indexed = await this.get(`/v1/sessions?${q}`).catch(() => []);
+        const candidates = new Map([...this.sessions, ...(Array.isArray(indexed) ? indexed as UnifloSession[] : [])]
+          .filter((s) => s.key.startsWith("gemini:") && s.key.toLowerCase().endsWith(`-${prefix}`))
+          .map((s) => [s.key, s]));
+        const matches = (await Promise.all([...candidates.values()].map(async (s) =>
+          (await geminiSessionId(s))?.toLowerCase() === geminiId ? s : undefined,
+        ))).filter(Boolean);
+        return matches.length === 1 ? matches[0] : undefined;
+      }
+      if (!short) return undefined;
       const q = new URLSearchParams({ q: key.slice(colon + 1), limit: "10" });
       const found = ((await this.get(`/v1/sessions?${q}`)) as UnifloSession[]).filter(isPrefixHit);
       const exact = found.find((x) => x.key === key);
@@ -2247,7 +2297,7 @@ export class UnifloAdapter {
     };
     void lookup()
       .then((found) => {
-        if (!found || !isPrefixHit(found)) return;
+        if (!found) return;
         this.named.set(key, found);
         this.namedWait.delete(key);
         this.onChange();
@@ -2364,7 +2414,7 @@ export class UnifloAdapter {
     noNativeStatus?: Set<string>,
     clearedSessions?: Map<string, { at: number; prevSessionKey?: string }>,
   ): Agent[] {
-    if (!this.sessions.length) return agents;
+    if (!this.sessions.length && !hints.size) return agents;
     const isShellOrExited = (a: Agent): boolean =>
       Boolean(a.isShell || (a as Agent & { exitedToShell?: boolean }).exitedToShell);
     const isBlockedByClear = (a: Agent, s: UnifloSession): boolean => {
@@ -2416,8 +2466,9 @@ export class UnifloAdapter {
       if (!s.pid || s.parent) continue;
       const cur = byPid.get(s.pid);
       if (!cur || isBetterPidSession(s, cur)) byPid.set(s.pid, s);
-      if (s.harness) {
-        const hk = `${s.harness}\0${s.pid}`;
+      const h = harnessId(s.harness);
+      if (h) {
+        const hk = `${h}\0${s.pid}`;
         const curH = byHarnessPid.get(hk);
         if (!curH || isBetterPidSession(s, curH)) byHarnessPid.set(hk, s);
       }
@@ -2440,32 +2491,31 @@ export class UnifloAdapter {
       const s = this.namedSession(key);
       const pid = pids.get(a.key);
       const h = harnessId(a.harness);
-      const pidSess = pid && h ? byHarnessPid.get(`${h}\0${pid}`) : undefined;
-      if (s && !used.has(s.key)) {
+      const pidSess = pid && h ? pidSessionFor(pid, h) : undefined;
+      const validPid = pidSess && !used.has(pidSess.key) && !isBlockedByClear(a, pidSess) ? pidSess : undefined;
+      // Only a PID hit within this lifetime can override an unresolved hint. An older hit may
+      // still be the session being replaced, even though Pass 1b accepts it without a hint.
+      const pidFallback = validPid && fits(a, validPid) && clearedSessions?.get(a.key)?.prevSessionKey !== validPid.key
+        ? validPid : undefined;
+      if (!s || s.parent || isBlockedByClear(a, s)) {
+        // omp workers can share the root process and supply a lock for an unindexed child.
+        // Claude's PID registry, by contrast, reports the new root before its first turn is indexed.
+        if (pidFallback && (s ? s.parent || pidFallback.updated_at > s.updated_at : h === "omp")) {
+          matched.set(a.key, pidFallback);
+          used.add(pidFallback.key);
+        } else {
+          // Do not guess from cwd/title while an explicit session is indexing or being cleared.
+          explicitHintMiss.add(a.key);
+        }
+        continue;
+      }
+      if (!used.has(s.key)) {
         // When `hints` points to an older session (e.g. a stale startup `--resume` argv pin after
         // interactive `/new` or `/resume`), let a newer live session owned by the exact same PID
         // and harness win unless blocked by `/clear`.
-        const newerPidWins =
-          Boolean(pidSess) &&
-          pidSess!.key !== s.key &&
-          !used.has(pidSess!.key) &&
-          pidSess!.pid === pid &&
-          pidSess!.harness === h &&
-          !isBlockedByClear(a, pidSess!) &&
-          pidSess!.updated_at > s.updated_at;
-        if (newerPidWins) {
-          matched.set(a.key, pidSess!);
-          used.add(pidSess!.key);
-        } else if (!isBlockedByClear(a, s)) {
-          matched.set(a.key, s);
-          used.add(s.key);
-        } else {
-          explicitHintMiss.add(a.key);
-        }
-      } else if (!s) {
-        // Explicit session hint not yet in Uniflo (e.g. rotated after /clear): FORBID falling through
-        // to Pass 1a/1b/2/3 so the old pre-/clear session is NEVER re-bound!
-        explicitHintMiss.add(a.key);
+        const chosen = validPid && validPid.updated_at > s.updated_at ? validPid : s;
+        matched.set(a.key, chosen);
+        used.add(chosen.key);
       }
     }
 
@@ -2528,7 +2578,7 @@ export class UnifloAdapter {
       const allowInteractiveResume =
         !hasSharedPidPeer &&
         !hasUnmatchedOlderSibling &&
-        (s.updated_at > born || (Boolean(h) && h !== "antigravity" && s.harness === h));
+        (s.updated_at > born || (Boolean(h) && h !== "antigravity" && harnessId(s.harness) === h));
       if (!allowInteractiveResume) continue;
       if (antigravitySiblingFitsBetter(a, s, born, h)) continue;
       matched.set(a.key, s);
@@ -2537,21 +2587,25 @@ export class UnifloAdapter {
 
     const weekAgo = Date.now() - 7 * 86400_000;
 
-    // Step 1.5a: Disambiguate same-(harness, cwd) agents by live status message snippet against title/preview.
+    // Step 1.5a: Disambiguate by the harness's live status. An exact title can identify
+    // an interactive resume before a new write; weaker snippets still need a time signal.
     const msgLeft = agents.filter(
       (a) => !isShellOrExited(a) && !matched.has(a.key) && !explicitHintMiss.has(a.key) && a.cwd && harnessId(a.harness),
     );
     for (const a of msgLeft) {
       const h = harnessId(a.harness);
-      const snip = normStatusMsg(statusMsgs.get(a.key));
+      const rawStatus = statusMsgs.get(a.key);
+      const snip = normStatusMsg(rawStatus);
+      const fullStatus = normText(rawStatus);
       if (snip.length < 10) continue;
       if (msgLeft.some((b) => b !== a && harnessId(b.harness) === h && b.cwd === a.cwd && normStatusMsg(statusMsgs.get(b.key)) === snip)) {
         continue;
       }
       const cands = this.sessions.filter((s) => {
-        if (s.harness !== h || s.cwd !== a.cwd || used.has(s.key) || s.updated_at <= weekAgo) return false;
-        if (!startedNearOrAfterBorn(a, s)) return false;
+        if (s.parent || harnessId(s.harness) !== h || s.cwd !== a.cwd || used.has(s.key) || isBlockedByClear(a, s)) return false;
         const t = normText(cleanTitle(s.title));
+        if (t === fullStatus) return true;
+        if (s.updated_at <= weekAgo || !fits(a, s)) return false;
         const p = normText(s.preview);
         return (t.length >= 6 && (t.includes(snip) || snip.includes(t))) || (p.length >= 10 && p.includes(snip));
       });
@@ -2578,7 +2632,7 @@ export class UnifloAdapter {
       const [h, cwd] = k.split("\u0000");
       const group = [...rawGroup].sort((x, y) => effectiveBorn(x)! - effectiveBorn(y)!);
       const pool = this.sessions
-        .filter((s) => s.harness === h && s.cwd === cwd && !used.has(s.key) && s.updated_at > weekAgo && typeof s.started_at === "number" && s.started_at > 0)
+        .filter((s) => !s.parent && harnessId(s.harness) === h && s.cwd === cwd && !used.has(s.key) && s.updated_at > weekAgo && typeof s.started_at === "number" && s.started_at > 0)
         .sort((x, y) => x.started_at! - y.started_at!);
       if (!pool.length) continue;
 
@@ -2586,7 +2640,7 @@ export class UnifloAdapter {
         if (isBlockedByClear(a, s)) return false;
         const born = effectiveBorn(a)!;
         const st = s.started_at!;
-        return st >= born - 15_000 && st <= born + 180_000;
+        return st >= born - BORN_SLACK_MS && st <= born + 180_000;
       };
 
       let remAgents = group.filter((a) => !matched.has(a.key));
@@ -2649,7 +2703,7 @@ export class UnifloAdapter {
       if (group.length !== 1) continue;
       const [h, cwd] = k.split("\u0000");
       const cands = this.sessions.filter(
-        (s) => s.harness === h && s.cwd === cwd && !used.has(s.key) && s.updated_at > weekAgo && fits(group[0]!, s),
+        (s) => !s.parent && harnessId(s.harness) === h && s.cwd === cwd && !used.has(s.key) && s.updated_at > weekAgo && fits(group[0]!, s),
       );
       if (cands.length !== 1) continue;
       matched.set(group[0]!.key, cands[0]!);
@@ -2658,14 +2712,14 @@ export class UnifloAdapter {
 
     const sameTitle = (a?: string, b?: string) => !!a && !!b && a.length >= 6 && b.length >= 6 && (a === b || a.startsWith(b) || b.startsWith(a));
     const left = agents.filter(
-      (a) => !isShellOrExited(a) && !matched.has(a.key) && !explicitHintMiss.has(a.key) && a.cwd && a.title && harnessId(a.harness),
+      (a) => !isShellOrExited(a) && !matched.has(a.key) && !explicitHintMiss.has(a.key) && a.cwd && a.title && !a.name && harnessId(a.harness),
     );
     for (const a of left) {
       const h = harnessId(a.harness);
       if (left.some((b) => b !== a && harnessId(b.harness) === h && b.cwd === a.cwd && sameTitle(b.title, a.title))) continue;
       const cands = this.sessions.filter(
         (s) =>
-          s.harness === h && s.cwd === a.cwd && !used.has(s.key) && s.updated_at > weekAgo && fits(a, s) && sameTitle(cleanTitle(s.title), a.title),
+          !s.parent && harnessId(s.harness) === h && s.cwd === a.cwd && !used.has(s.key) && s.updated_at > weekAgo && fits(a, s) && sameTitle(cleanTitle(s.title), a.title),
       );
       if (cands.length !== 1) continue;
       matched.set(a.key, cands[0]!);
@@ -3223,7 +3277,11 @@ export class UnifloAdapter {
 
   /** The command that opens a session again, as Uniflo knows it for that program. */
   async resume(key: string): Promise<{ supported: boolean; argv?: unknown; cwd?: string }> {
-    return (await this.get(`/v1/sessions/${encodeURIComponent(key)}/resume`)) as { supported: boolean; argv?: unknown; cwd?: string };
+    const result = (await this.get(`/v1/sessions/${encodeURIComponent(key)}/resume`)) as { supported: boolean; argv?: unknown; cwd?: string };
+    if (result.supported || !GEMINI_FILE_KEY.test(key)) return result;
+    const session = await this.getSessionMeta(key);
+    const id = session && await geminiSessionId(session);
+    return id ? { supported: true, argv: ["gemini", "--resume", id], cwd: session?.cwd ?? result.cwd } : result;
   }
 
   /** True when `sessionKey` is currently registered with an active native Uniflo `watchdog` peer channel. */
