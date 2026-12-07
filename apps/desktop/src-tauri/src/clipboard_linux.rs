@@ -84,12 +84,18 @@ pub(crate) fn decode_file_uri_percent(raw: &str) -> String {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn decode_clipboard_file_uri(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim().trim_end_matches('\0').trim();
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("file://") {
+    if !trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
         return None;
     }
-    let mut rest = &trimmed[7..];
-    if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case("localhost/") {
-        rest = &rest[9..];
+    let mut rest = trimmed.get(7..)?;
+    if rest
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("localhost/"))
+    {
+        rest = rest.get(9..)?;
     } else if !rest.starts_with('/') {
         // Reject remote-host URIs (e.g. file://server/share) or malformed relative paths.
         return None;
@@ -99,13 +105,12 @@ pub fn decode_clipboard_file_uri(raw: &str) -> Option<PathBuf> {
         return None;
     }
     let win_fixed = if cfg!(windows)
-        && decoded.len() >= 3
-        && decoded.as_bytes()[0] == b'/'
-        && decoded.as_bytes()[1].is_ascii_alphabetic()
-        && decoded.as_bytes()[2] == b':'
-        && (decoded.len() == 3 || matches!(decoded.as_bytes()[3], b'/' | b'\\'))
+        && decoded.as_bytes().first() == Some(&b'/')
+        && decoded.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+        && decoded.as_bytes().get(2) == Some(&b':')
+        && (decoded.len() == 3 || matches!(decoded.as_bytes().get(3), Some(b'/' | b'\\')))
     {
-        decoded[1..].to_string()
+        decoded.strip_prefix('/')?.to_string()
     } else {
         decoded
     };
@@ -581,6 +586,16 @@ mod tests {
 
         // Remote host file:// URIs must be rejected
         assert_eq!(decode_clipboard_file_uri("file://remotehost/share/a.png"), None);
+
+        // Multi-byte UTF-8 / emoji strings crossing byte 7 and byte 10 must never panic
+        assert_eq!(decode_clipboard_file_uri("你好骑行啊"), None);
+        assert_eq!(decode_clipboard_file_uri("🎉🎉🎉"), None);
+        assert_eq!(decode_clipboard_file_uri("file://骑行骑行骑行"), None);
+        assert_eq!(decode_clipboard_file_uri("file://🎉🎉🎉/a.png"), None);
+        assert!(parse_clipboard_file_uri_lines("你好骑行啊").is_empty());
+        assert!(parse_clipboard_file_uri_lines("copy\n你好骑行啊").is_empty());
+        assert!(parse_clipboard_file_uri_lines("🎉🎉🎉").is_empty());
+        assert!(parse_clipboard_file_uri_lines("file://骑行骑行骑行").is_empty());
     }
 
     #[test]
