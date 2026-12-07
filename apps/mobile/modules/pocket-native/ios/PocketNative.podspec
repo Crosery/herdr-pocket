@@ -14,7 +14,7 @@ Pod::Spec.new do |s|
   s.dependency 'ExpoModulesCore'
   s.dependency 'onnxruntime-c', '~> 1.30.0'
 
-  s.frameworks = 'AVFoundation', 'PhotosUI', 'UserNotifications', 'Network'
+  s.frameworks = 'AVFoundation', 'PhotosUI', 'QuickLook', 'UserNotifications', 'Network'
   s.libraries = 'c++'
   s.source_files = '**/*.{h,m,mm,swift}'
   s.public_header_files = 'OrtBridge.h'

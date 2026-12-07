@@ -101,6 +101,40 @@ public class PocketNativeModule: Module {
     /// iOS apps are not installed from inside an app.
     Function("canInstallUpdates") { false }
 
+    Function("mediaCacheHas") { (cacheKey: String, fileName: String, expectedSize: Double) -> Bool in
+      MediaCache.hasCached(cacheKey: cacheKey, fileName: fileName, expectedSize: Int64(expectedSize))
+    }
+
+    AsyncFunction("writeMediaCacheChunk") { (cacheKey: String, fileName: String, offset: Double, base64: String, truncate: Bool, promise: Promise) in
+      MediaCache.ioQueue.async {
+        do {
+          try MediaCache.writeChunk(cacheKey: cacheKey, fileName: fileName, offset: Int64(offset), base64: base64, truncate: truncate)
+          promise.resolve(nil)
+        } catch {
+          promise.reject("E_MEDIA_CACHE_WRITE", error.localizedDescription)
+        }
+      }
+    }
+
+    AsyncFunction("commitMediaCacheFile") { (cacheKey: String, fileName: String, expectedSize: Double, promise: Promise) in
+      MediaCache.ioQueue.async {
+        do {
+          let name = try MediaCache.commit(cacheKey: cacheKey, fileName: fileName, expectedSize: Int64(expectedSize))
+          promise.resolve(name)
+        } catch {
+          promise.reject("E_MEDIA_CACHE_COMMIT", error.localizedDescription)
+        }
+      }
+    }
+
+    AsyncFunction("openCachedMediaFile") { (cacheKey: String, fileName: String, _: String, promise: Promise) in
+      guard let presenter = self.appContext?.utilities?.currentViewController() else {
+        promise.reject("E_NO_ACTIVITY", "the app is not in front")
+        return
+      }
+      promise.resolve(MediaCache.openCached(from: presenter, cacheKey: cacheKey, fileName: fileName))
+    }.runOnQueue(.main)
+
     /**
      * Lets the person pick up to `max` pictures; each comes back as
      * {name, mime, data (base64 JPEG), width, height, bytes}, its longest side at

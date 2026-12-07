@@ -1,8 +1,15 @@
 export const MOBILE_PORTAL_FS_PREFIX = "/v1/portal-fs";
+export const MOBILE_DIRECT_PING_PATH = "/v1/direct-ping";
+export const MOBILE_RELAY_MEDIA_AUTO_LOAD_MAX_BYTES = 16 * 1024 * 1024;
+export const MOBILE_RELAY_MEDIA_MAX_BYTES = 128 * 1024 * 1024;
+export const MOBILE_RELAY_MEDIA_CHUNK_BYTES = 512 * 1024;
 
 export const MOBILE_VIDEO_EXT_RE = /\.(?:mp4|mov|webm|m4v|mkv|avi|ogv|mpg|mpeg)$/i;
+export const MOBILE_AUDIO_EXT_RE = /\.(?:mp3|wav|m4a|aac|flac|ogg|oga|opus|wma)$/i;
 const MOBILE_IMAGE_EXT_RE = /\.(?:jpe?g|png|webp|gif|bmp|avif|svg)$/i;
-const PREFIX_TAG_RE = /^(?:\[(?:Image|Video|File|Attachment|图片|视频|文件)\s*#?\d*\]\s*)+/i;
+const PREFIX_TAG_RE = /^(?:\[(?:Image|Video|Audio|File|Attachment|图片|视频|音频|文件)\s*#?\d*\]\s*)+/i;
+const VIDEO_PLACEHOLDER_RE = /^\[(?:Video|video|视频)\s*#?\d*\]$/i;
+const AUDIO_PLACEHOLDER_RE = /^\[(?:Audio|audio|音频)\s*#?\d*\]$/i;
 
 export interface MobileVideoAttachment {
   raw: string;
@@ -11,14 +18,70 @@ export interface MobileVideoAttachment {
   ext: string;
 }
 
+export type MobileAudioAttachment = MobileVideoAttachment;
+
 export interface MobileClassifiedAttachments {
   videos: MobileVideoAttachment[];
+  audios: MobileAudioAttachment[];
   images: string[];
   others: string[];
 }
 
+export interface MobileDirectEndpoint {
+  addr: string;
+  port: number;
+}
+
+export interface MobilePortalMediaTicket {
+  token: string;
+  entryPath?: string;
+  port?: number | null;
+  addrs?: readonly string[];
+  isDir?: boolean;
+  mime?: string;
+  size?: number;
+}
+
+export interface MobileRelayReadChunkResult {
+  path: string;
+  size: number;
+  mtime: number;
+  offset: number;
+  bytes: number;
+  eof: boolean;
+  mime: string;
+  base64: string;
+}
+
+export interface MobileRelayMediaProgress {
+  loadedBytes: number;
+  totalBytes: number;
+  chunksLoaded: number;
+}
+
 const URL_SCHEME_RE = /^(?:https?:\/\/|blob:|data:|pocket-local:\/\/)/i;
 const MOBILE_GLOB_OR_TEMPLATE_RE = /[*?{}<>]|\$(?:[A-Za-z_][A-Za-z0-9_]*|\{)/;
+
+const MEDIA_MIME_BY_EXT: Record<string, string> = {
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  m4a: "audio/mp4",
+  aac: "audio/aac",
+  flac: "audio/flac",
+  ogg: "audio/ogg",
+  oga: "audio/ogg",
+  opus: "audio/opus",
+  wma: "audio/x-ms-wma",
+  mp4: "video/mp4",
+  mov: "video/quicktime",
+  webm: "video/webm",
+  m4v: "video/x-m4v",
+  mkv: "video/x-matroska",
+  avi: "video/x-msvideo",
+  ogv: "video/ogg",
+  mpg: "video/mpeg",
+  mpeg: "video/mpeg",
+};
 
 /** Extracts a clean local path from a chat attachment line. */
 export function cleanMobileAttachmentLine(line: string): string {
@@ -32,9 +95,17 @@ export function cleanMobileAttachmentLine(line: string): string {
   if (URL_SCHEME_RE.test(unwrapped)) {
     withoutUrlQueryOrHash = unwrapped.replace(/[?#].*$/, "");
   } else if (/^file:\/\//i.test(unwrapped)) {
-    if (!MOBILE_VIDEO_EXT_RE.test(unwrapped) && !MOBILE_IMAGE_EXT_RE.test(unwrapped)) {
+    if (
+      !MOBILE_VIDEO_EXT_RE.test(unwrapped) &&
+      !MOBILE_AUDIO_EXT_RE.test(unwrapped) &&
+      !MOBILE_IMAGE_EXT_RE.test(unwrapped)
+    ) {
       const stripped = unwrapped.replace(/[?#].*$/, "");
-      if (MOBILE_VIDEO_EXT_RE.test(stripped) || MOBILE_IMAGE_EXT_RE.test(stripped)) {
+      if (
+        MOBILE_VIDEO_EXT_RE.test(stripped) ||
+        MOBILE_AUDIO_EXT_RE.test(stripped) ||
+        MOBILE_IMAGE_EXT_RE.test(stripped)
+      ) {
         withoutUrlQueryOrHash = stripped;
       }
     }
@@ -61,6 +132,17 @@ export function isMobileVideoPath(raw: string): boolean {
   return Boolean(cleaned && MOBILE_VIDEO_EXT_RE.test(cleaned) && !MOBILE_GLOB_OR_TEMPLATE_RE.test(cleaned));
 }
 
+/** True when a file path or attachment line points to a supported audio file. */
+export function isMobileAudioPath(raw: string): boolean {
+  const cleaned = cleanMobileAttachmentLine(raw);
+  return Boolean(cleaned && MOBILE_AUDIO_EXT_RE.test(cleaned) && !MOBILE_GLOB_OR_TEMPLATE_RE.test(cleaned));
+}
+
+/** True when a file path or attachment line points to a supported video or audio file. */
+export function isMobileStreamableMediaPath(raw: string): boolean {
+  return isMobileVideoPath(raw) || isMobileAudioPath(raw);
+}
+
 /** Extracts video metadata from an attachment line, or `null` if it is not a video path. */
 export function extractMobileVideoAttachment(line: string): MobileVideoAttachment | null {
   const cleaned = cleanMobileAttachmentLine(line);
@@ -75,12 +157,28 @@ export function extractMobileVideoAttachment(line: string): MobileVideoAttachmen
   };
 }
 
-/** Classifies trailing chat attachment lines into video cards, image chips, and generic files. */
+/** Extracts audio metadata from an attachment line, or `null` if it is not an audio path. */
+export function extractMobileAudioAttachment(line: string): MobileAudioAttachment | null {
+  const cleaned = cleanMobileAttachmentLine(line);
+  if (!cleaned || !MOBILE_AUDIO_EXT_RE.test(cleaned) || MOBILE_GLOB_OR_TEMPLATE_RE.test(cleaned)) return null;
+  const name = cleaned.split(/[\\/]/).filter(Boolean).pop() || cleaned;
+  const extMatch = /\.([a-z0-9]+)$/i.exec(name);
+  return {
+    raw: line,
+    path: cleaned,
+    name,
+    ext: (extMatch?.[1] ?? "AUDIO").toUpperCase(),
+  };
+}
+
+/** Classifies trailing chat attachment lines into video cards, audio cards, image chips, and generic files. */
 export function classifyMobileAttachmentLines(lines: readonly string[]): MobileClassifiedAttachments {
   const videos: MobileVideoAttachment[] = [];
+  const audios: MobileAudioAttachment[] = [];
   const images: string[] = [];
   const others: string[] = [];
   const seenVideoPaths = new Set<string>();
+  const seenAudioPaths = new Set<string>();
 
   for (const line of lines) {
     const vid = extractMobileVideoAttachment(line);
@@ -91,24 +189,40 @@ export function classifyMobileAttachmentLines(lines: readonly string[]): MobileC
       }
       continue;
     }
+    const aud = extractMobileAudioAttachment(line);
+    if (aud) {
+      if (!seenAudioPaths.has(aud.path)) {
+        seenAudioPaths.add(aud.path);
+        audios.push(aud);
+      }
+      continue;
+    }
     const cleaned = cleanMobileAttachmentLine(line);
     if (
       (MOBILE_IMAGE_EXT_RE.test(cleaned) && !MOBILE_GLOB_OR_TEMPLATE_RE.test(cleaned)) ||
       /^\[(?:Image|image|图片)\s*#?\d*\]$/i.test(line.trim())
     ) {
       images.push(line);
-    } else if (/^\[(?:Video|video|视频)\s*#?\d*\]$/i.test(line.trim())) {
-      // Placeholder tags are suppressed when real video paths are present; caller checks `videos.length`.
+    } else if (VIDEO_PLACEHOLDER_RE.test(line.trim()) || AUDIO_PLACEHOLDER_RE.test(line.trim())) {
+      // Placeholder tags are suppressed when real media paths are present; filtered below.
       others.push(line);
     } else {
       others.push(line);
     }
   }
 
+  const filteredOthers = others.filter((l) => {
+    const trimmed = l.trim();
+    if (videos.length > 0 && VIDEO_PLACEHOLDER_RE.test(trimmed)) return false;
+    if (audios.length > 0 && AUDIO_PLACEHOLDER_RE.test(trimmed)) return false;
+    return true;
+  });
+
   return {
     videos,
+    audios,
     images,
-    others: videos.length > 0 ? others.filter((l) => !/^\[(?:Video|video|视频)\s*#?\d*\]$/i.test(l.trim())) : others,
+    others: filteredOthers,
   };
 }
 
@@ -122,9 +236,9 @@ function encodeRelSegments(rel: string): string {
     .join("/");
 }
 
-/** Builds a Range-streamable direct HTTP video URL from an active host endpoint and `portal.fileTicket`. */
+/** Builds a Range-streamable direct HTTP media URL from an active host endpoint and `portal.fileTicket`. */
 export function buildMobileDirectStreamUrl(
-  endpoint: { addr: string; port: number } | null | undefined,
+  endpoint: MobileDirectEndpoint | null | undefined,
   ticket: { token: string; entryPath?: string } | null | undefined,
   prefix = MOBILE_PORTAL_FS_PREFIX,
 ): string | null {
@@ -135,4 +249,294 @@ export function buildMobileDirectStreamUrl(
   const host = bare.includes(":") ? `[${bare}]` : bare;
   const entry = ticket.entryPath ? `/${encodeRelSegments(ticket.entryPath)}` : "";
   return `http://${host}:${endpoint.port}${prefix}/${encodeURIComponent(ticket.token)}${entry}`;
+}
+
+function directAddrPriority(addr: string, preferredAddr?: string | null): number {
+  const bare = addr.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const prefBare = preferredAddr?.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (prefBare && bare === prefBare) return 0;
+  if (/^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(bare)) return 1;
+  const ts = /^100\.(\d+)\.\d+\.\d+$/.exec(bare);
+  if (ts && Number(ts[1]) >= 64 && Number(ts[1]) <= 127) return 2;
+  if (bare.startsWith("fd7a:115c:a1e0:")) return 3;
+  if (bare === "127.0.0.1" || bare === "::1" || bare === "localhost") return 4;
+  if (bare.startsWith("fe80:")) return 9;
+  return 5;
+}
+
+/** Collects deduplicated, priority-ordered direct HTTP endpoints from active endpoint + `ticket.addrs`. */
+export function collectMobileDirectCandidateAddrs(
+  endpoint: MobileDirectEndpoint | null | undefined,
+  ticket: Pick<MobilePortalMediaTicket, "port" | "addrs"> | null | undefined,
+): MobileDirectEndpoint[] {
+  const candidates: MobileDirectEndpoint[] = [];
+  const seen = new Set<string>();
+
+  const pushCandidate = (addr: string, port: number) => {
+    const clean = addr.trim();
+    if (!clean || clean.startsWith("webrtc:") || !Number.isFinite(port) || port <= 0) return;
+    const bare = (clean.startsWith("[") && clean.endsWith("]") ? clean.slice(1, -1) : clean).toLowerCase();
+    const key = `${bare}:${port}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push({ addr: clean, port });
+  };
+
+  if (endpoint) {
+    pushCandidate(endpoint.addr, endpoint.port);
+  }
+
+  const ticketPort = ticket?.port ?? 0;
+  if (ticketPort > 0 && Array.isArray(ticket?.addrs)) {
+    const sorted = [...ticket.addrs]
+      .map((a) => a.trim())
+      .filter((a) => Boolean(a) && !a.startsWith("webrtc:"))
+      .sort((a, b) => directAddrPriority(a, endpoint?.addr) - directAddrPriority(b, endpoint?.addr));
+    for (const addr of sorted) {
+      pushCandidate(addr, ticketPort);
+    }
+  }
+
+  return candidates;
+}
+
+/**
+ * Concurrently probes direct HTTP stream URLs across the active endpoint and `ticket.addrs`.
+ * Triggers `onMissingEndpoint()` when `endpoint` is null so same-LAN reconnecting phones kick off
+ * direct-link recovery while still racing `ticket.addrs` for an instant `streamUrl`.
+ */
+export async function resolveMobileDirectMediaStreamUrl(options: {
+  endpoint: MobileDirectEndpoint | null | undefined;
+  ticket: MobilePortalMediaTicket | null | undefined;
+  prefix?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  fetchFn?: typeof fetch;
+  onMissingEndpoint?: () => void;
+}): Promise<string | null> {
+  const {
+    endpoint,
+    ticket,
+    prefix = MOBILE_PORTAL_FS_PREFIX,
+    timeoutMs = 1500,
+    signal,
+    fetchFn = fetch,
+    onMissingEndpoint,
+  } = options;
+
+  if (!ticket?.token || ticket.isDir) return null;
+  if (!endpoint) {
+    try {
+      onMissingEndpoint?.();
+    } catch {
+      // Ignore direct reconnect trigger failures; HTTP probe proceeds independently.
+    }
+  }
+  if (signal?.aborted) return null;
+
+  const candidates = collectMobileDirectCandidateAddrs(endpoint, ticket);
+  if (candidates.length === 0) return null;
+
+  const probeTargets: { streamUrl: string; ctrl: AbortController | null }[] = [];
+  for (const cand of candidates) {
+    const streamUrl = buildMobileDirectStreamUrl(cand, ticket, prefix);
+    if (!streamUrl) continue;
+    probeTargets.push({
+      streamUrl,
+      ctrl: typeof AbortController !== "undefined" ? new AbortController() : null,
+    });
+  }
+  if (probeTargets.length === 0) return null;
+
+  const abortAllProbes = () => {
+    for (const t of probeTargets) {
+      try {
+        t.ctrl?.abort();
+      } catch {
+        // ignore abort errors
+      }
+    }
+  };
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const onParentAbort = () => abortAllProbes();
+  signal?.addEventListener("abort", onParentAbort, { once: true });
+
+  try {
+    return await new Promise<string | null>((resolve) => {
+      let settled = false;
+      let remaining = probeTargets.length;
+
+      const finish = (url: string | null) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        abortAllProbes();
+        resolve(url);
+      };
+
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => finish(null), timeoutMs);
+      }
+
+      for (const target of probeTargets) {
+        void Promise.resolve(
+          fetchFn(target.streamUrl, {
+            method: "HEAD",
+            ...(target.ctrl ? { signal: target.ctrl.signal } : {}),
+          }),
+        )
+          .then((res) => {
+            if (settled) return;
+            if (res && res.ok) {
+              finish(target.streamUrl);
+              return;
+            }
+            remaining -= 1;
+            if (remaining <= 0) finish(null);
+          })
+          .catch(() => {
+            if (settled) return;
+            remaining -= 1;
+            if (remaining <= 0) finish(null);
+          });
+      }
+    });
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    signal?.removeEventListener("abort", onParentAbort);
+    abortAllProbes();
+  }
+}
+
+/** Normalizes a MIME string or infers a clean media MIME type from the file path extension. */
+export function inferMobileMediaMime(path: string, fallbackMime?: string | null): string {
+  const baseMime = fallbackMime?.split(";")[0]?.trim().toLowerCase();
+  if (baseMime && baseMime !== "application/octet-stream" && (baseMime.startsWith("audio/") || baseMime.startsWith("video/"))) {
+    return baseMime;
+  }
+  const cleanPath = cleanMobileAttachmentLine(path);
+  const extMatch = /\.([a-z0-9]+)$/i.exec(cleanPath);
+  const ext = extMatch?.[1]?.toLowerCase() ?? "";
+  return MEDIA_MIME_BY_EXT[ext] ?? "application/octet-stream";
+}
+
+/** Deterministic cache key per device, path, and reported size. */
+export function buildMobileMediaCacheKey(deviceId: string, path: string, size: number): string {
+  const safeSize = Number.isFinite(size) && size >= 0 ? Math.floor(size) : 0;
+  return `${deviceId}\u0000${path}\u0000${safeSize}`;
+}
+
+/** Whether non-LAN media should start safe auto-load over Relay without waiting for an extra tap. */
+export function shouldAutoLoadMobileMediaViaRelay(input: {
+  streamUrl: string | null;
+  isAudio: boolean;
+  isVideo: boolean;
+  size: number;
+  hasNativeCache: boolean;
+}): boolean {
+  if (input.streamUrl !== null) return false;
+  if (!input.hasNativeCache) return false;
+  if (!input.isAudio && !input.isVideo) return false;
+  if (!Number.isFinite(input.size) || input.size < 0 || input.size > MOBILE_RELAY_MEDIA_AUTO_LOAD_MAX_BYTES) {
+    return false;
+  }
+  return true;
+}
+
+function makeAbortError(): Error {
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+/**
+ * Pulls a remote media file in chunks via `files.readChunk`, streaming each chunk directly into the
+ * native cache directory and committing atomically once EOF is reached.
+ */
+export async function fetchMobileMediaViaRelayChunks(options: {
+  readChunk: (params: { offset: number; length: number }) => Promise<MobileRelayReadChunkResult>;
+  writeChunk: (offset: number, base64: string, truncate: boolean) => Promise<void>;
+  commitFile: (expectedSize: number) => Promise<string>;
+  chunkBytes?: number;
+  maxBytes?: number;
+  expectedSize?: number;
+  signal?: AbortSignal;
+  onProgress?: (progress: MobileRelayMediaProgress) => void;
+}): Promise<{ cachedName: string; size: number; mime: string; mtime: number }> {
+  const {
+    readChunk,
+    writeChunk,
+    commitFile,
+    chunkBytes = MOBILE_RELAY_MEDIA_CHUNK_BYTES,
+    maxBytes = MOBILE_RELAY_MEDIA_MAX_BYTES,
+    expectedSize,
+    signal,
+    onProgress,
+  } = options;
+
+  if (signal?.aborted) throw makeAbortError();
+  if (expectedSize !== undefined && expectedSize > maxBytes) {
+    throw new Error(`文件超过中继缓存上限（${Math.round(maxBytes / (1024 * 1024))} MB）`);
+  }
+
+  const reqLen = Math.min(2 * 1024 * 1024, Math.max(64 * 1024, Math.floor(chunkBytes)));
+  let offset = 0;
+  let totalBytes = Math.max(0, Math.floor(expectedSize ?? 0));
+  let chunksLoaded = 0;
+  let eof = false;
+  let mime = "application/octet-stream";
+  let mtime = 0;
+
+  while (!eof) {
+    if (signal?.aborted) throw makeAbortError();
+    if (offset >= maxBytes) {
+      throw new Error(`文件超过中继缓存上限（${Math.round(maxBytes / (1024 * 1024))} MB）`);
+    }
+
+    const chunk = await readChunk({ offset, length: reqLen });
+    if (signal?.aborted) throw makeAbortError();
+
+    if (chunk.size > maxBytes) {
+      throw new Error(`文件超过中继缓存上限（${Math.round(maxBytes / (1024 * 1024))} MB）`);
+    }
+    if (chunk.mime) mime = chunk.mime;
+    mtime = chunk.mtime;
+    totalBytes = Math.max(totalBytes, chunk.size ?? 0);
+
+    if (!chunk.eof && (chunk.bytes <= 0 || !chunk.base64)) {
+      throw new Error("中继分片读取提前中断，请重试");
+    }
+
+    await writeChunk(chunk.offset, chunk.base64 ?? "", chunksLoaded === 0);
+    if (signal?.aborted) throw makeAbortError();
+
+    const nextOffset = chunk.offset + chunk.bytes;
+    if (!chunk.eof && nextOffset <= offset) {
+      throw new Error("中继分片偏移未前进，已中止下载");
+    }
+
+    chunksLoaded += 1;
+    offset = nextOffset;
+    totalBytes = Math.max(totalBytes, offset);
+    eof = chunk.eof;
+
+    onProgress?.({
+      loadedBytes: offset,
+      totalBytes,
+      chunksLoaded,
+    });
+  }
+
+  const finalSize = totalBytes > 0 ? totalBytes : offset;
+  const cachedName = await commitFile(finalSize);
+  return {
+    cachedName,
+    size: finalSize,
+    mime,
+    mtime,
+  };
 }
