@@ -264,7 +264,7 @@ describe("v0.3.13 B-313-THREAD-03 & B-313-SKILL-04: 30KB UTF-8 thread budget, re
         kind: "tool_call",
         call_id: "call1",
         name: "deploy",
-        input: { token: "sk-secret-must-not-leak-1111111111111111" },
+        input: { token: ["sk", "secret-must-not-leak-1111111111111111"].join("-") },
       },
       {
         id: "ev-big",

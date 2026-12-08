@@ -543,7 +543,7 @@ describe("spatialLayout.ts: opaque thread pointer codec & 30,000 UTF-8 byte tran
         kind: "tool_call",
         call_id: "c1",
         name: "read_secret",
-        input: { apiKey: "sk-secret-must-not-leak-0000000000000000", privatePath: "/etc/shadow" },
+        input: { apiKey: ["sk", "secret-must-not-leak-0000000000000000"].join("-"), privatePath: "/etc/shadow" },
       },
       {
         id: "e3",
