@@ -23,6 +23,8 @@ export const STATUS_CACHE_TTL_MS = 1_500;
 export const STATUS_STALE_TTL_MS = 60_000;
 /** Cold-cache wait budget (ms) for `files.list` git badge annotation so folder reads never block on slow `git status`. */
 export const FILES_LIST_GIT_BUDGET_MS = 60;
+/** Cold-cache wait budget (ms) on Windows where `git.exe` process spawn overhead is higher; warm SWR stays 0ms. */
+export const FILES_LIST_GIT_BUDGET_WIN32_MS = 450;
 /** Cache TTL (ms) for mapping a directory to its git repository top-level path. */
 const TOP_LEVEL_CACHE_TTL_MS = 5_000;
 
@@ -437,7 +439,8 @@ export async function annotateEntriesGitStatus(
   entries: Array<{ path: string; kind: "file" | "dir" | "link"; gitStatus?: GitFileStatusCode }>,
 ): Promise<void> {
   if (entries.length === 0) return;
-  const info = await readDirGitStatusMap(realRoot, { maxWaitMs: FILES_LIST_GIT_BUDGET_MS });
+  const coldBudgetMs = process.platform === "win32" ? FILES_LIST_GIT_BUDGET_WIN32_MS : FILES_LIST_GIT_BUDGET_MS;
+  const info = await readDirGitStatusMap(realRoot, { maxWaitMs: coldBudgetMs });
   if (!info || info.statuses.size === 0) return;
   const repoToRootPrefix = toPosix(relative(info.repoRoot, realRoot));
   const prefix = repoToRootPrefix && !repoToRootPrefix.startsWith("..") ? `${repoToRootPrefix}/` : "";

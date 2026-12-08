@@ -1187,7 +1187,7 @@ describe("End-to-end CLI comprehension contracts (7 Codex scenarios + help parit
     });
     try {
       // 7a: No instance marker, ambiguous cwd -> UNBOUND_INSTANCE, zero writes!
-      const unboundWhere = await runCliAsync(["where", "--json"], h.envBase, "/tmp");
+      const unboundWhere = await runCliAsync(["where", "--json"], h.envBase, tmpdir());
       assert.equal(unboundWhere.status, 1);
       const uwEnv = JSON.parse(unboundWhere.stdout);
       assert.equal(uwEnv.ok, false);
