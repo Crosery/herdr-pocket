@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import type { Agent, ConvEvent, HerdrDoc, HerdrDocNode } from "@herdr-pocket/protocol";
 import { Host } from "../src/host.ts";
 import { renderHrpSkillBundle } from "../src/hrpSkill.ts";
+import { controlAddress } from "../src/platform.ts";
 import {
   AREA_MATCH_EPSILON,
   SPATIAL_ERROR_CODES,
@@ -212,7 +213,7 @@ async function createIsolatedHostCli(opts: {
     };
   };
 
-  const sockPath = join(tmpDir, "hostd.sock");
+  const sockPath = controlAddress(tmpDir);
   const server = createServer((sock) => {
     sock.on(
       "data",

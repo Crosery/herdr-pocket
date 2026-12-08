@@ -26,6 +26,7 @@ import { fileURLToPath } from "node:url";
 import type { Agent, RpcParams, RpcResult } from "@herdr-pocket/protocol";
 import { Host, type HostOptions } from "../../apps/hostd/src/host.ts";
 import { renderHrpSkillBundle } from "../../apps/hostd/src/hrpSkill.ts";
+import { controlAddress } from "../../apps/hostd/src/platform.ts";
 import {
   PEER_STEER_POST_SEND_SETTLE_MS,
   decidePeerDeliveryMode,
@@ -731,7 +732,7 @@ describe("v0.3.13 B-313-PEER-STEER-02: Graceful Degradation, Race Safety & Concu
 describe("v0.3.13 B-313-PEER-STEER: End-to-End CLI (`hrp agents tell [--queue]`) & Skill Budget", () => {
   test("hrp agents tell auto-steers by default, --queue opts out, and help/skill document both cleanly", async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), "hrp-peer-steer-cli-"));
-    const sockPath = join(tmpDir, "hostd.sock");
+    const sockPath = controlAddress(tmpDir);
     const host = new Host({
       config: { deviceId: "local-dev", name: "local-dev", token: "fixture", server: "http://localhost:9" },
       readOnly: false,
