@@ -1,0 +1,338 @@
+/*
+ * Quick-Jump Palette fzf-v2 fuzzy search, scope bar, highlight marks,
+ * conversation content snippets, and workspace file rows.
+ * Uses tokens.css + shell.css design tokens exclusively (light & dark).
+ */
+
+.v3-palette.is-jump-search {
+  width: min(620px, calc(100vw - 32px));
+  max-height: min(520px, calc(100vh - 96px));
+}
+
+.v3-palette-input input {
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+/* Scope filter bar + right-aligned search telemetry ------------------------------------------------------- */
+
+.v3-palette-scopes {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 2px 2px;
+  border-bottom: 1px solid var(--divider);
+  min-width: 0;
+}
+
+.v3-palette-scope-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.v3-palette-scope-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.v3-palette-scope-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.v3-palette-scope-btn:hover {
+  background: var(--v3-hover);
+  color: var(--ink);
+}
+
+.v3-palette-scope-btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: var(--line-pink);
+  font-weight: 600;
+}
+
+.v3-palette-scope-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+.v3-palette-scope-count {
+  font-size: calc(10.5px * var(--ts, 1));
+  color: var(--faint);
+}
+
+.v3-palette-scope-btn.is-active .v3-palette-scope-count {
+  color: var(--accent-text);
+  opacity: 0.85;
+}
+
+.v3-palette-telemetry {
+  flex: none;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 6px;
+  height: 20px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+  color: var(--faint);
+  font-size: calc(10.5px * var(--ts, 1));
+  white-space: nowrap;
+}
+
+.v3-palette-telemetry.is-loading {
+  color: var(--accent-text);
+  border-color: var(--line-pink);
+  background: var(--accent-soft);
+}
+
+.v3-palette-spin {
+  flex: none;
+  animation: v3PaletteSpin 0.85s linear infinite;
+}
+
+@keyframes v3PaletteSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .v3-palette-spin {
+    animation: none;
+  }
+}
+
+/* fzf matched character highlight ------------------------------------------------------------------------- */
+
+.v3-fzf-hl {
+  background: color-mix(in srgb, var(--accent-text) 16%, var(--accent-soft));
+  color: var(--accent-text);
+  font-weight: 700;
+  border-radius: 3px;
+  padding: 0 1px;
+}
+
+.v3-palette-row.active .v3-fzf-hl {
+  background: color-mix(in srgb, var(--accent-text) 24%, var(--surface));
+}
+
+/* Group headers with counts ------------------------------------------------------------------------------- */
+
+.v3-palette-group-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.v3-palette-group-count {
+  flex: none;
+  color: var(--faint);
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 500;
+}
+
+/* Conversation content rows (会话内容) -------------------------------------------------------------------- */
+
+.v3-palette-row.is-content {
+  height: auto;
+  min-height: 48px;
+  padding: 6px 8px;
+  align-items: flex-start;
+}
+
+.v3-palette-row.is-content > .vendor-icon {
+  margin-top: 2px;
+}
+
+.v3-palette-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.v3-palette-content-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.v3-palette-content-head .v3-dev-chip {
+  flex: none;
+  max-width: 112px;
+}
+
+.v3-palette-kind-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 17px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 500;
+  background: var(--idle-soft);
+  color: var(--idle-text);
+}
+
+.v3-palette-kind-badge.is-user {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.v3-palette-kind-badge.is-assistant {
+  background: var(--mint-soft);
+  color: var(--mint-text);
+}
+
+.v3-palette-kind-badge.is-tool {
+  background: var(--sky-soft);
+  color: var(--sky-text);
+}
+
+.v3-palette-kind-badge.is-reasoning {
+  background: var(--lav-soft);
+  color: var(--lav-text);
+}
+
+.v3-palette-kind-badge.is-system {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.v3-palette-content-snippet {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: calc(11.5px * var(--ts, 1));
+}
+
+.v3-palette-snippet-icon {
+  flex: none;
+  color: var(--faint);
+}
+
+.v3-palette-snippet {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--muted);
+}
+
+.v3-palette-source-tag {
+  flex: none;
+  padding: 0 5px;
+  height: 16px;
+  line-height: 16px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+  color: var(--faint);
+  font-size: calc(10px * var(--ts, 1));
+}
+
+/* Workspace file rows (工作区文件) ------------------------------------------------------------------------ */
+
+.v3-palette-row.is-file {
+  height: auto;
+  min-height: 44px;
+  padding: 5px 8px;
+  align-items: center;
+}
+
+.v3-palette-file-icon {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.v3-palette-file-icon.is-code {
+  background: var(--sky-soft);
+  color: var(--sky-text);
+}
+
+.v3-palette-file-icon.is-config {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
+.v3-palette-file-icon.is-doc {
+  background: var(--lav-soft);
+  color: var(--lav-text);
+}
+
+.v3-palette-file {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.v3-palette-file-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.v3-palette-file-head .v3-dev-chip {
+  flex: none;
+  max-width: 112px;
+}
+
+.v3-palette-file-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.v3-palette-file-dir {
+  min-width: 0;
+  color: var(--faint);
+  font-size: calc(11px * var(--ts, 1));
+}
+
+.v3-palette-empty-loading {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}

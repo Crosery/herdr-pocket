@@ -5,11 +5,12 @@
 
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmod, lstat, open, readdir, realpath, rename, rm, rmdir, stat, unlink, type FileHandle } from "node:fs/promises";
-import { homedir } from "node:os";
+import { chmod, lstat, open, readdir, readFile, realpath, rename, rm, rmdir, stat, unlink, type FileHandle } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { FILES_IGNORED, FILES_LIMITS, type FileEntry, type RpcResult } from "@herdr-pocket/protocol";
+import { boundedMap, FS_READ_WIDTH } from "./boundedMap.ts";
 import { annotateEntriesGitStatus } from "./git.ts";
 
 const execFileAsync = promisify(execFile);
@@ -130,6 +131,243 @@ const OFFICE_MIME: Record<string, { mime: string; kind: "document" | "spreadshee
 
 const MEDIA_MAX_BYTES = 64 * 1024 * 1024;
 const OFFICE_MAX_BYTES = 32 * 1024 * 1024;
+
+/** Default longest-edge dimension (px) for downscaled inline image thumbnails. */
+export const THUMB_DEFAULT_MAX_PX = 480;
+/** Minimum allowed thumbnail longest edge (px) to prevent degenerate outputs. */
+export const THUMB_MIN_PX = 64;
+/** Maximum allowed thumbnail longest edge (px) to cap encode cost and payload size. */
+export const THUMB_MAX_PX = 1024;
+/** Raster images <= 24 KiB are already tiny; pass through raw bytes without spawning an encoder. */
+export const THUMB_PASSTHROUGH_MAX_BYTES = 24 * 1024;
+/** Maximum thumbnail entries held in hostd LRU memory cache. */
+export const THUMB_CACHE_MAX_ENTRIES = 256;
+/** Maximum aggregate raw-byte size of cached thumbnails in hostd memory (16 MiB). */
+export const THUMB_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+/** Maximum concurrent external image-encoder child processes on this host. */
+export const THUMB_GEN_CONCURRENCY = 3;
+/** Execution timeout (ms) per thumbnail encoder invocation. */
+export const THUMB_GEN_TIMEOUT_MS = 3_500;
+/** JPEG encoder quality (1-100) balancing sharp inline preview legibility and compact ~10-25 KB size. */
+export const THUMB_JPEG_QUALITY = 78;
+/** WebP encoder quality (1-100) for cross-platform `cwebp` fallback. */
+export const THUMB_WEBP_QUALITY = 75;
+/** ffmpeg `-q:v` JPEG quality scale (2-31, lower is higher quality) matching ~78% JPEG quality. */
+const THUMB_FFMPEG_QV = 5;
+/** Random byte count for collision-free temp thumbnail files in `os.tmpdir()`. */
+const THUMB_TMP_ID_BYTES = 8;
+/** Max stdio buffer (bytes) captured from external thumbnail encoder processes. */
+const THUMB_ENCODER_MAX_STDIO_BYTES = 256 * 1024;
+
+interface ThumbCacheEntry {
+  base64: string;
+  mime: string;
+  bytes: number;
+}
+
+const thumbCache = new Map<string, ThumbCacheEntry>();
+let thumbCacheTotalBytes = 0;
+const thumbInFlight = new Map<string, Promise<ThumbCacheEntry | null>>();
+let thumbGenActive = 0;
+const thumbGenWaiters: Array<() => void> = [];
+let thumbEncodeCount = 0;
+
+/** Clamps a client-requested thumbnail dimension into `[THUMB_MIN_PX, THUMB_MAX_PX]`. */
+export function clampThumbMaxPx(v?: unknown): number {
+  return clamp(v, THUMB_MIN_PX, THUMB_MAX_PX, THUMB_DEFAULT_MAX_PX);
+}
+
+/** Clears the hostd thumbnail cache and test counters (for deterministic unit tests). */
+export function clearThumbnailCacheForTest(): void {
+  thumbCache.clear();
+  thumbCacheTotalBytes = 0;
+  thumbEncodeCount = 0;
+}
+
+/** Exposes thumbnail cache/encode metrics for deterministic regression & stress tests. */
+export function getThumbnailStatsForTest(): {
+  cacheEntries: number;
+  cacheBytes: number;
+  inFlight: number;
+  encodeCount: number;
+} {
+  return {
+    cacheEntries: thumbCache.size,
+    cacheBytes: thumbCacheTotalBytes,
+    inFlight: thumbInFlight.size,
+    encodeCount: thumbEncodeCount,
+  };
+}
+
+function getThumbFromCache(key: string): ThumbCacheEntry | undefined {
+  const hit = thumbCache.get(key);
+  if (!hit) return undefined;
+  // Refresh LRU recency.
+  thumbCache.delete(key);
+  thumbCache.set(key, hit);
+  return hit;
+}
+
+function putThumbInCache(key: string, entry: ThumbCacheEntry): void {
+  if (entry.bytes <= 0 || entry.bytes > THUMB_CACHE_MAX_BYTES) return;
+  const prev = thumbCache.get(key);
+  if (prev) {
+    thumbCacheTotalBytes = Math.max(0, thumbCacheTotalBytes - prev.bytes);
+    thumbCache.delete(key);
+  }
+  while (
+    thumbCache.size >= THUMB_CACHE_MAX_ENTRIES ||
+    (thumbCache.size > 0 && thumbCacheTotalBytes + entry.bytes > THUMB_CACHE_MAX_BYTES)
+  ) {
+    const oldestKey = thumbCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldestVal = thumbCache.get(oldestKey);
+    thumbCache.delete(oldestKey);
+    if (oldestVal) {
+      thumbCacheTotalBytes = Math.max(0, thumbCacheTotalBytes - oldestVal.bytes);
+    }
+  }
+  thumbCache.set(key, entry);
+  thumbCacheTotalBytes += entry.bytes;
+}
+
+async function withThumbGenSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (thumbGenActive >= THUMB_GEN_CONCURRENCY) {
+    await new Promise<void>((resolve) => {
+      thumbGenWaiters.push(resolve);
+    });
+  }
+  thumbGenActive += 1;
+  try {
+    return await fn();
+  } finally {
+    thumbGenActive -= 1;
+    const next = thumbGenWaiters.shift();
+    if (next) next();
+  }
+}
+
+async function runThumbEncoder(
+  cmd: string,
+  args: string[],
+  tmpOut: string,
+  mime: string,
+  origSize: number,
+): Promise<ThumbCacheEntry | null> {
+  try {
+    await execFileAsync(cmd, args, {
+      timeout: THUMB_GEN_TIMEOUT_MS,
+      maxBuffer: THUMB_ENCODER_MAX_STDIO_BYTES,
+      windowsHide: true,
+    });
+    const thumbBuf = await readFile(tmpOut);
+    if (thumbBuf.length > 0 && thumbBuf.length < origSize) {
+      return {
+        base64: thumbBuf.toString("base64"),
+        mime,
+        bytes: thumbBuf.length,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    await unlink(tmpOut).catch(() => {});
+  }
+}
+
+async function encodeThumbnailOnDisk(
+  real: string,
+  origSize: number,
+  maxPx: number,
+): Promise<ThumbCacheEntry | null> {
+  const uniqueId = () => `hp-thumb-${process.pid}-${randomBytes(THUMB_TMP_ID_BYTES).toString("hex")}`;
+  if (process.platform === "darwin") {
+    const sipsOut = join(tmpdir(), `${uniqueId()}.jpg`);
+    const sipsEntry = await runThumbEncoder(
+      "/usr/bin/sips",
+      [
+        "-Z",
+        String(maxPx),
+        "-s",
+        "format",
+        "jpeg",
+        "-s",
+        "formatOptions",
+        String(THUMB_JPEG_QUALITY),
+        real,
+        "--out",
+        sipsOut,
+      ],
+      sipsOut,
+      "image/jpeg",
+      origSize,
+    );
+    if (sipsEntry) return sipsEntry;
+  }
+
+  const webpOut = join(tmpdir(), `${uniqueId()}.webp`);
+  const webpEntry = await runThumbEncoder(
+    "cwebp",
+    ["-quiet", "-q", String(THUMB_WEBP_QUALITY), "-resize", String(maxPx), "0", real, "-o", webpOut],
+    webpOut,
+    "image/webp",
+    origSize,
+  );
+  if (webpEntry) return webpEntry;
+
+  const ffmpegOut = join(tmpdir(), `${uniqueId()}.jpg`);
+  return await runThumbEncoder(
+    "ffmpeg",
+    [
+      "-y",
+      "-v",
+      "error",
+      "-i",
+      real,
+      "-vf",
+      `scale='min(${maxPx},iw)':-2`,
+      "-frames:v",
+      "1",
+      "-q:v",
+      String(THUMB_FFMPEG_QV),
+      ffmpegOut,
+    ],
+    ffmpegOut,
+    "image/jpeg",
+    origSize,
+  );
+}
+
+async function getOrGenerateThumbnail(
+  real: string,
+  size: number,
+  mtime: number,
+  maxPx: number,
+): Promise<ThumbCacheEntry | null> {
+  const cacheKey = `${real}\0${size}\0${mtime}\0${maxPx}`;
+  const cached = getThumbFromCache(cacheKey);
+  if (cached) return cached;
+
+  const pending = thumbInFlight.get(cacheKey);
+  if (pending) return await pending;
+
+  const task = withThumbGenSlot(async () => {
+    thumbEncodeCount += 1;
+    const generated = await encodeThumbnailOnDisk(real, size, maxPx);
+    if (generated) {
+      putThumbInCache(cacheKey, generated);
+    }
+    return generated;
+  }).finally(() => {
+    if (thumbInFlight.get(cacheKey) === task) {
+      thumbInFlight.delete(cacheKey);
+    }
+  });
+
+  thumbInFlight.set(cacheKey, task);
+  return await task;
+}
 
 const LANGUAGE: Record<string, string> = {
   ts: "ts", mts: "ts", cts: "ts", tsx: "tsx", js: "js", mjs: "js", cjs: "js", jsx: "jsx",
@@ -351,7 +589,46 @@ async function findWorkspaceFileBySuffix(
 
 const SMART_RESOLVE_CACHE_TTL_MS = 30_000;
 const SMART_RESOLVE_CACHE_MAX = 256;
+/** Negative-result TTL (ms) so missing/bare filenames never repeat expensive BFS walks on re-render. */
+export const SMART_RESOLVE_MISS_TTL_MS = 15_000;
+/** Maximum negative-result entries held in hostd LRU memory. */
+export const SMART_RESOLVE_MISS_MAX = 256;
 const smartResolveCache = new Map<string, { at: number; hit: { realRoot: string; real: string; rel: string } }>();
+const smartResolveMissCache = new Map<string, number>();
+const smartResolveInFlight = new Map<string, Promise<{ realRoot: string; real: string; rel: string }>>();
+let smartResolveScanCount = 0;
+
+/** Clears smartResolve positive and negative caches plus test counters (for deterministic unit tests). */
+export function clearSmartResolveCachesForTest(): void {
+  smartResolveCache.clear();
+  smartResolveMissCache.clear();
+  smartResolveScanCount = 0;
+}
+
+/** Exposes smartResolve cache/scan metrics for deterministic regression tests. */
+export function getSmartResolveStatsForTest(): {
+  hitCacheSize: number;
+  missCacheSize: number;
+  inFlightSize: number;
+  scanCount: number;
+} {
+  return {
+    hitCacheSize: smartResolveCache.size,
+    missCacheSize: smartResolveMissCache.size,
+    inFlightSize: smartResolveInFlight.size,
+    scanCount: smartResolveScanCount,
+  };
+}
+
+function putSmartResolveMiss(key: string): void {
+  if (smartResolveMissCache.has(key)) {
+    smartResolveMissCache.delete(key);
+  } else if (smartResolveMissCache.size >= SMART_RESOLVE_MISS_MAX) {
+    const oldest = smartResolveMissCache.keys().next().value;
+    if (oldest !== undefined) smartResolveMissCache.delete(oldest);
+  }
+  smartResolveMissCache.set(key, Date.now());
+}
 
 /**
  * Strips accidental quotes, brackets, zero-width spaces, embedded hard-wrap newlines,
@@ -544,6 +821,21 @@ export async function smartResolveFile(
       smartResolveCache.delete(cacheKey);
     }
 
+    const missedAt = smartResolveMissCache.get(cacheKey);
+    if (missedAt !== undefined) {
+      if (Date.now() - missedAt < SMART_RESOLVE_MISS_TTL_MS) {
+        smartResolveMissCache.delete(cacheKey);
+        smartResolveMissCache.set(cacheKey, missedAt);
+        throw err;
+      }
+      smartResolveMissCache.delete(cacheKey);
+    }
+
+    const pending = smartResolveInFlight.get(cacheKey);
+    if (pending) {
+      return await pending;
+    }
+
     const rawNorm = clean.replace(/\\/g, "/");
     const rootNorm = root?.replace(/\\/g, "/").replace(/\/+$/, "") ?? "";
     const realRootNorm = realRoot?.replace(/\\/g, "/").replace(/\/+$/, "") ?? "";
@@ -562,6 +854,7 @@ export async function smartResolveFile(
 
     const uniqueCandidates = [...new Set(candidates.filter(Boolean))];
     const putCache = (hit: { realRoot: string; real: string; rel: string }) => {
+      smartResolveMissCache.delete(cacheKey);
       if (smartResolveCache.size >= SMART_RESOLVE_CACHE_MAX) {
         const oldest = smartResolveCache.keys().next().value;
         if (oldest) smartResolveCache.delete(oldest);
@@ -570,26 +863,40 @@ export async function smartResolveFile(
       return hit;
     };
 
-    // Fast path 1: direct/shallow match in known agent artifact & brain directories (when covered by extraRoots).
-    if (resolvedExtras.length > 0) {
-      const artifactHit = await searchArtifactRootsBySuffix(
-        [...defaultAgentArtifactRoots(), ...resolvedExtras.filter((r) => r !== homedir())],
-        allowedRoots,
-        uniqueCandidates,
-        realPrivates,
-      );
-      if (artifactHit) return putCache(artifactHit);
-    }
+    const runSearch = (async () => {
+      smartResolveScanCount += 1;
 
-    // Fast path 2: workspace suffix search (most specific candidate first).
-    if (realRoot) {
-      for (const sfx of uniqueCandidates) {
-        const hit = await findWorkspaceFileBySuffix(realRoot, sfx, o);
-        if (hit) return putCache(hit);
+      // Fast path 1: direct/shallow match in known agent artifact & brain directories (when covered by extraRoots).
+      if (resolvedExtras.length > 0) {
+        const artifactHit = await searchArtifactRootsBySuffix(
+          [...defaultAgentArtifactRoots(), ...resolvedExtras.filter((r) => r !== homedir())],
+          allowedRoots,
+          uniqueCandidates,
+          realPrivates,
+        );
+        if (artifactHit) return putCache(artifactHit);
+      }
+
+      // Fast path 2: workspace suffix search (most specific candidate first).
+      if (realRoot) {
+        for (const sfx of uniqueCandidates) {
+          const hit = await findWorkspaceFileBySuffix(realRoot, sfx, o);
+          if (hit) return putCache(hit);
+        }
+      }
+
+      putSmartResolveMiss(cacheKey);
+      throw err;
+    })();
+
+    smartResolveInFlight.set(cacheKey, runSearch);
+    try {
+      return await runSearch;
+    } finally {
+      if (smartResolveInFlight.get(cacheKey) === runSearch) {
+        smartResolveInFlight.delete(cacheKey);
       }
     }
-
-    throw err;
   }
 }
 
@@ -616,8 +923,7 @@ export async function listFiles(
     // Heavy folders follow `all`, whatever their name; other dot files follow `hidden`.
     .filter((x) => (x.ignored ? !!p.all : !x.hidden || !!p.hidden))
     .sort((a, b) => Number(b.d.isDirectory()) - Number(a.d.isDirectory()) || byName(a.d.name, b.d.name));
-  const entries: FileEntry[] = [];
-  for (const { d, ignored, hidden } of shown.slice(0, limit)) {
+  const entries = await boundedMap(shown.slice(0, limit), FS_READ_WIDTH, async ({ d, ignored, hidden }) => {
     const path = rel ? `${rel}/${d.name}` : d.name;
     const full = join(real, d.name);
     const e: FileEntry = { name: d.name, path, kind: d.isDirectory() ? "dir" : "file" };
@@ -629,8 +935,7 @@ export async function listFiles(
         const target = await realpath(full).catch(() => undefined);
         if (!target || !inside(realRoot, target)) {
           e.kind = "link";
-          entries.push(e);
-          continue;
+          return e;
         }
         e.symlink = true;
       }
@@ -641,8 +946,8 @@ export async function listFiles(
     } catch {
       // Gone between the listing and the look, or not readable: listed without details.
     }
-    entries.push(e);
-  }
+    return e;
+  });
   await annotateEntriesGitStatus(realRoot, rel, entries).catch(() => {});
   return { root: realRoot, path: rel, entries, truncated: shown.length > limit };
 }
@@ -660,7 +965,7 @@ function utf8Cut(buf: Uint8Array, end: number): number {
 
 export async function readFileSlice(
   root: string | undefined,
-  p: { path?: string; maxBytes?: number; offset?: number },
+  p: { path?: string; maxBytes?: number; offset?: number; thumbnail?: boolean; thumbMaxPx?: number },
   o: FilesOptions = {},
 ): Promise<RpcResult<"files.read">> {
   if (typeof p.path !== "string" || !p.path) throw new FilesError("bad_request", "需要 path");
@@ -696,6 +1001,38 @@ export async function readFileSlice(
     const mime = Object.hasOwn(IMAGE_MIME, ext) ? IMAGE_MIME[ext] : undefined;
     if (mime) {
       if (size > FILES_LIMITS.image) return { ...base, binary: true, kind: "image", truncated: true, offset: 0, bytes: 0, mime };
+      if (p.thumbnail === true) {
+        if (mime !== "image/svg+xml" && size > THUMB_PASSTHROUGH_MAX_BYTES) {
+          const maxPx = clampThumbMaxPx(p.thumbMaxPx);
+          const thumb = await getOrGenerateThumbnail(real, size, mtime, maxPx);
+          if (thumb) {
+            return {
+              ...base,
+              binary: true,
+              kind: "image",
+              truncated: false,
+              offset: 0,
+              bytes: thumb.bytes,
+              mime: thumb.mime,
+              base64: thumb.base64,
+              thumbnail: true,
+            };
+          }
+        }
+        const buf = Buffer.alloc(size);
+        const bytesRead = await readHandleSlice(fh, real, buf, 0, size, 0);
+        return {
+          ...base,
+          binary: true,
+          kind: "image",
+          truncated: false,
+          offset: 0,
+          bytes: bytesRead,
+          mime,
+          base64: buf.subarray(0, bytesRead).toString("base64"),
+          thumbnail: false,
+        };
+      }
       const buf = Buffer.alloc(size);
       const bytesRead = await readHandleSlice(fh, real, buf, 0, size, 0);
       return { ...base, binary: true, kind: "image", truncated: false, offset: 0, bytes: bytesRead, mime, base64: buf.subarray(0, bytesRead).toString("base64") };
@@ -824,6 +1161,16 @@ function invalidateSmartResolveCache(realRoot: string, targetPath?: string): voi
       (targetPath && (entry.hit.real === targetPath || inside(targetPath, entry.hit.real)))
     ) {
       smartResolveCache.delete(key);
+    }
+  }
+  smartResolveMissCache.clear();
+  if (targetPath) {
+    const targetPrefix = `${targetPath}\0`;
+    for (const [key, entry] of thumbCache.entries()) {
+      if (key.startsWith(targetPrefix)) {
+        thumbCache.delete(key);
+        thumbCacheTotalBytes = Math.max(0, thumbCacheTotalBytes - entry.bytes);
+      }
     }
   }
 }

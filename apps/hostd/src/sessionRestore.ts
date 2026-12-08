@@ -101,6 +101,8 @@ export const RESUMABLE_HARNESSES = new Set([
   "deepseek-harness",
   "kiro",
   "kiro-cli",
+  "deveco",
+  "deveco-code",
 ]);
 
 /** Known AI agent harnesses tracked for crash/reboot recovery (excludes plain CLI tools like vim/ssh/npm). */
@@ -461,6 +463,9 @@ export function buildFallbackResumeArgv(
   }
   if (h === "kilo") {
     return ["kilo", "--session", sid];
+  }
+  if (h === "deveco") {
+    return ["deveco", "--session", sid];
   }
   if (h === "gemini") {
     return ["gemini", "--resume", sid];

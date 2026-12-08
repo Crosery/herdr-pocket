@@ -854,6 +854,7 @@ export function useAutoAgentModelMeta(
   const [override, setOverride] = useState<{
     key: string;
     baseModel?: string;
+    baseThinking?: string;
     currentModel?: string;
     currentThinking?: string;
     fallbackThinkingCandidate?: string;
@@ -865,12 +866,28 @@ export function useAutoAgentModelMeta(
   useEffect(() => {
     setOverride((prev) => {
       if (!prev || prev.key !== agent.key) return prev;
-      if (agent.model && prev.baseModel && agent.model !== prev.baseModel) {
+      const modelChanged = Boolean(agent.model) && agent.model !== prev.baseModel;
+      const thinkingChanged = Boolean(agent.thinkingLevel) && agent.thinkingLevel !== prev.baseThinking;
+      if (modelChanged || thinkingChanged) {
         return null;
       }
       return prev;
     });
-  }, [agent.key, agent.model]);
+  }, [agent.key, agent.model, agent.thinkingLevel]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onRefresh = (e: Event) => {
+      const targetKey = (e as CustomEvent<{ agentKey?: string }>).detail?.agentKey;
+      if (!targetKey || targetKey === agent.key) {
+        invalidateModelCatalogCache(agent.key);
+        setOverride((prev) => (prev?.key === agent.key ? null : prev));
+        setRev((n) => n + 1);
+      }
+    };
+    window.addEventListener("pocket:model-refresh", onRefresh);
+    return () => window.removeEventListener("pocket:model-refresh", onRefresh);
+  }, [agent.key]);
 
   useEffect(() => {
     if (agent.isShell || !enabled) return;
@@ -926,6 +943,7 @@ export function useAutoAgentModelMeta(
         return {
           key: agent.key,
           baseModel: agent.model,
+          baseThinking: agent.thinkingLevel,
           currentModel: nextModel,
           currentThinking: nextThinking,
           fallbackThinkingCandidate: nextFallbackCandidate,
@@ -937,7 +955,7 @@ export function useAutoAgentModelMeta(
         };
       });
     },
-    [agent.key, agent.model],
+    [agent.key, agent.model, agent.thinkingLevel],
   );
 
   const clearOverride = useCallback(() => {

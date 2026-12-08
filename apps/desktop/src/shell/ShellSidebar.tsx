@@ -64,6 +64,8 @@ import { createSessionPrefetcher } from "../lib/sessionEventsCache";
 const sidebarSessionPrefetcher = createSessionPrefetcher((deviceId, agentKey, limit) =>
   rpcCall(deviceId, "session.events", { agent: agentKey, limit }, 6_000),
 );
+const SIDEBAR_IDLE_PREWARM_LIMIT = 12;
+const SIDEBAR_IDLE_PREWARM_DELAY_MS = 280;
 
 function scheduleSessionPrefetch(deviceId: string, agentKey: string, sessionKey: string | null | undefined): void {
   sidebarSessionPrefetcher.scheduleHover(deviceId, agentKey, sessionKey, 65);
@@ -307,7 +309,9 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
       placement &&
       (placement.isBackground || (placement.isSplit && placement.paneCount > 1) || (placement.pageNumber ?? 1) > 1),
   );
-  const hasSubLine = Boolean(subLabel || showDeviceChip || badge || hasVisibleGlyph || ports.length > 0 || subWorking);
+  const hasRow2 = Boolean(subLabel || showDeviceChip || badge || hasVisibleGlyph);
+  const hasActivityRow = Boolean(subWorking || ports.length > 0);
+  const hasSubLine = hasRow2 || hasActivityRow;
   const joinClass = showTopology && joinRole !== "single" ? ` ${joinRole}` : "";
   const splitPeerClass = showTopology && splitPeerHover ? " is-split-peer-hover" : "";
   return (
@@ -316,7 +320,7 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
       tabIndex={0}
       draggable
       data-tauri-drag-region="false"
-      className={`v3-row v3-agent${hasSubLine && !collapsed ? " has-sub" : ""}${isFocusedAgent ? " selected" : isInSplit ? " in-split" : ""}${joinClass}${splitPeerClass}${group === "offline" ? " dim" : ""}`}
+      className={`v3-row v3-agent${hasSubLine && !collapsed ? " has-sub" : ""}${hasActivityRow && !collapsed ? " has-activity" : ""}${isFocusedAgent ? " selected" : isInSplit ? " in-split" : ""}${joinClass}${splitPeerClass}${group === "offline" ? " dim" : ""}`}
       title={tooltipText}
       onMouseEnter={() => {
         if (showTopology && placement?.isSplit && placement.tabId) onHoverSplit(placement.tabId);
@@ -350,7 +354,7 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
             <span className="v3-time">{ageLabel}</span>
             <StatusMark group={group} compact={compactBlocked} subagentOnly={subagentOnly} />
           </div>
-          {hasSubLine ? (
+          {hasRow2 ? (
             <div className="v3-agent-sub">
               <span className="v3-agent-sub-main">
                 {subLabel ? (
@@ -361,35 +365,18 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
                     <span className="v3-agent-space-name truncate">{subLabel}</span>
                   </span>
                 ) : null}
-                {subLabel && showDeviceChip && deviceChip ? (
-                  <span className="v3-agent-meta-sep" aria-hidden="true">·</span>
-                ) : null}
                 {showDeviceChip && deviceChip ? (
                   <span
-                    className={`v3-dev-inline ${deviceChip.isLocal ? "is-local" : "is-remote"}`}
+                    className={`v3-dev-chip v3-dev-inline ${deviceChip.isLocal ? "is-local" : "is-remote"}`}
                     title={deviceChip.fullLabel || deviceChip.label}
                   >
+                    {deviceChip.isLocal ? <Laptop size={9.5} aria-hidden /> : <Server size={9.5} aria-hidden />}
                     <span className="truncate">{deviceChip.label}</span>
                   </span>
                 ) : null}
               </span>
-              {subWorking || ports.length > 0 || hasVisibleGlyph || badge ? (
+              {hasVisibleGlyph || badge ? (
                 <span className="v3-agent-sub-end">
-                  {subWorking ? (
-                    <span className="v3-subagent-chip" title={subagentTip} aria-label={subagentTip}>
-                      <Bot size={10} aria-hidden />
-                      <span className="mono">{workingSubCount}</span>
-                    </span>
-                  ) : null}
-                  {ports.length > 0 ? (
-                    <span
-                      className="v3-port-chip"
-                      title={`监听端口 ${ports.map((p) => `:${p.port}`).join("、")}`}
-                    >
-                      <Radio size={9.5} aria-hidden />
-                      <span>:{ports[0]!.port}{ports.length > 1 ? ` +${ports.length - 1}` : ""}</span>
-                    </span>
-                  ) : null}
                   {hasVisibleGlyph && placement ? (
                     <SplitMatrixGlyph placement={placement} />
                   ) : badge ? (
@@ -408,6 +395,25 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
                       {badge.slot ? <span className="v3-topo-slot">{badge.slot}</span> : null}
                     </span>
                   ) : null}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+          {hasActivityRow ? (
+            <div className="v3-agent-activity">
+              {subWorking ? (
+                <span className="v3-subagent-chip" title={subagentTip} aria-label={subagentTip}>
+                  <Bot size={10} aria-hidden />
+                  <span className="mono">{workingSubCount}</span>
+                </span>
+              ) : null}
+              {ports.length > 0 ? (
+                <span
+                  className="v3-port-chip"
+                  title={`监听端口 ${ports.map((p) => `:${p.port}`).join("、")}`}
+                >
+                  <Radio size={9.5} aria-hidden />
+                  <span>:{ports[0]!.port}{ports.length > 1 ? ` +${ports.length - 1}` : ""}</span>
                 </span>
               ) : null}
             </div>
@@ -618,6 +624,32 @@ export const ShellSidebar = memo(function ShellSidebar({
   const spaceSel = shellStore.use((s) => s.selectedSpace);
   const activeBySpace = shellStore.use((s) => s.activeBySpace);
   const allByKey = useMemo(() => new Map(Object.values(agentsMap).flat().map((a) => [a.key, a] as const)), [agentsMap]);
+  // Proactively idle-warm `sessionEventsCache` for the top visible non-shell sidebar agents so even
+  // the very first click on an unopened agent paints ChatUI synchronously on Frame 0 (<1ms).
+  useEffect(() => {
+    const candidates = [...allByKey.values()]
+      .filter((a) => !a.isShell && Boolean(a.sessionKey) && devices[a.deviceId]?.online !== false)
+      .sort((a, b) => {
+        const ra = a.status === "blocked" ? 0 : a.status === "working" ? 1 : 2;
+        const rb = b.status === "blocked" ? 0 : b.status === "working" ? 1 : 2;
+        if (ra !== rb) return ra - rb;
+        return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
+      })
+      .slice(0, SIDEBAR_IDLE_PREWARM_LIMIT);
+    if (candidates.length === 0) return;
+    let alive = true;
+    const warm = () => {
+      if (!alive) return;
+      for (const a of candidates) {
+        void sidebarSessionPrefetcher.prefetch(a.deviceId, a.key, a.sessionKey);
+      }
+    };
+    const timer = window.setTimeout(warm, SIDEBAR_IDLE_PREWARM_DELAY_MS);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [allByKey, devices]);
   const activeTab = useMemo(() => {
     const id = activeTabIdForSpace(
       { tabs, active: rawActive, selectedSpace: spaceSel, activeBySpace },
@@ -1084,14 +1116,21 @@ export const ShellSidebar = memo(function ShellSidebar({
       const cur = items[i]!;
       if (!collapsed && styleScheme === "b" && cur.deviceHeader) {
         const hdr = cur.deviceHeader;
+        const localHostName = hdr.isLocal ? devices[hdr.deviceId]?.name?.trim() || "" : "";
         nodes.push(
           <div key={`devhdr-${hdr.deviceId}-${cur.agent.key}`} className="v3-dev-subhdr">
             <SidebarDeviceChip
-              label={`${hdr.isLocal ? hdr.fullLabel : hdr.label} · ${hdr.count}`}
+              label={hdr.isLocal ? "本机" : hdr.label}
               fullLabel={hdr.fullLabel}
               isLocal={hdr.isLocal}
             />
+            {localHostName ? (
+              <span className="v3-dev-subhdr-host truncate" title={localHostName}>
+                {localHostName}
+              </span>
+            ) : null}
             <span className="v3-dev-subhdr-line" />
+            <span className="v3-count v3-dev-subhdr-count">{hdr.count}</span>
           </div>,
         );
       }
@@ -1333,11 +1372,15 @@ export const ShellSidebar = memo(function ShellSidebar({
                     <div className="v3-machine-sep" title={m.name} />
                   ) : (
                     <div
-                      className={`v3-row v3-machine${isFolded ? " is-folded" : ""}`}
+                      className={`v3-row v3-machine${m.isLocal ? " is-local" : " is-remote"}${isFolded ? " is-folded" : ""}`}
                       onClick={() => toggleFold(m.id)}
                       title={`${m.name} · ${m.spaces.length} 个空间 · ${m.count} 个 Agent${m.blockedCount ? ` · ${m.blockedCount} 个需要你` : ""}`}
                     >
-                      <Laptop size={13} />
+                      {m.isLocal ? (
+                        <Laptop size={13} className="v3-machine-ico is-local" />
+                      ) : (
+                        <Server size={13} className="v3-machine-ico is-remote" />
+                      )}
                       <span className="truncate grow">{m.name}</span>
                       {m.isLocal ? <span className="v3-local-pill">本机</span> : null}
                       {m.blockedCount > 0 ? (

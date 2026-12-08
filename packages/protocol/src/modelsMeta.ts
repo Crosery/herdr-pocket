@@ -117,6 +117,7 @@ export const HARNESS_DEFAULT_THINKING_LEVELS: Record<string, readonly string[]> 
   commandcode: ["low", "medium", "high", "xhigh", "max", "auto"],
   reasonix: ["low", "medium", "high", "xhigh", "max", "auto"],
   crush: ["low", "medium", "high", "max"],
+  deveco: ["low", "medium", "high", "max"],
   iflow: ["low", "medium", "high"],
   goose: ["low", "medium", "high"],
 };
@@ -138,7 +139,7 @@ export function normalizeSwitchHarness(raw?: string | null): string {
   if (h.includes("antigravity") || h === "agy") return "antigravity";
   if (h.includes("gemini")) return "gemini";
   if (h.includes("deepseek") || h === "dsh") return "dsh";
-  if (h.includes("opencode") || h.includes("kilo") || h.includes("crush")) return "opencode";
+  if (h.includes("opencode") || h.includes("kilo") || h.includes("crush") || h.includes("deveco")) return "opencode";
   if (h.includes("hermes")) return "hermes";
   if (h.includes("grok")) return "grok";
   if (h.includes("aider")) return "aider";

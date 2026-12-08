@@ -42,6 +42,7 @@ const IMG = {
   crosery: require("../../assets/vendors/crosery.webp"),
   crush: require("../../assets/vendors/crush.webp"),
   cursor: require("../../assets/vendors/cursor.webp"),
+  deveco: require("../../assets/vendors/deveco.webp"),
   devin: require("../../assets/vendors/devin.webp"),
   dsh: require("../../assets/vendors/dsh.webp"),
   factory: require("../../assets/vendors/factory.webp"),
@@ -125,6 +126,7 @@ const LOOKS: Record<string, HarnessLook> = {
   goose: { label: "Goose", ...BUTTER, glyph: "G", image: IMG.goose },
   aider: { label: "Aider", ...MINT, glyph: "A", image: IMG.aider },
   iflow: { label: "iFlow", ...SKY, glyph: "i", image: IMG.iflow },
+  deveco: { label: "DevEco Code", ...SKY, glyph: "D", svg: G.deveco, image: IMG.deveco },
 };
 
 /** Program names herdr/hc report (lower-case) that differ from the Uniflo harness id. */
@@ -150,6 +152,8 @@ const ALIASES: Record<string, string> = {
   "mimo-code": "mimocode",
   "minimax-code": "minimax",
   "craft-agents": "craft",
+  "deveco-code": "deveco",
+  devecocode: "deveco",
 };
 
 const SHELL: HarnessLook = { label: "终端", ...GREY, glyph: ">_", mono: true, image: IMG.shell };

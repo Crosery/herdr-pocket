@@ -15,9 +15,51 @@ import { fonts, radius, space, statusColors } from "../theme/tokens";
 import { Card, EmptyState, HarnessAvatar } from "./ui";
 import { PocketButton, PocketSpinner } from "./pocket";
 
+interface MobileProcessInfo {
+  pid: number;
+  ppid: number;
+  name: string;
+  command: string;
+  elapsedSec?: number;
+  cpuPct?: number;
+  rssKb?: number;
+  state?: string;
+  ports?: number[];
+}
+
+interface MobileTodoItem {
+  id: string;
+  content: string;
+  status: "pending" | "in_progress" | "completed" | "cancelled";
+  priority?: string;
+  activeForm?: string;
+}
+
+interface MobileTodoList {
+  items: MobileTodoItem[];
+  source: string;
+  harness: string;
+  updatedAt: number;
+  summary: { total: number; completed: number; inProgress: number; pending: number };
+}
+
+interface MobileRuntimeInfo {
+  processes: MobileProcessInfo[];
+  todoList?: MobileTodoList;
+}
+
+const MOBILE_RUNTIME_POLL_MS = 5_000;
+
+function formatElapsedCompact(sec?: number): string | null {
+  if (typeof sec !== "number" || !Number.isFinite(sec) || sec < 0) return null;
+  if (sec < 60) return `${Math.round(sec)}s`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
+  return `${Math.floor(sec / 3600)}h${Math.floor((sec % 3600) / 60)}m`;
+}
+
 /**
  * Per-instance runtime list:
- * - At root agent level (`!sub`): shows listening ports (`access-point`) + subagent sessions (`robot-outline`).
+ * - At root agent level (`!sub`): shows Todo List, running processes, listening ports, and subagent sessions.
  * - Inside a nested subagent (`sub`): shows that subagent's own child subagents.
  */
 export function SubagentList({
@@ -41,11 +83,36 @@ export function SubagentList({
   const [livePorts, setLivePorts] = useState<AgentListeningPort[] | null>(null);
   const [scanningPorts, setScanningPorts] = useState(false);
   const [busyPort, setBusyPort] = useState<number | null>(null);
+  const [todosCollapsed, setTodosCollapsed] = useState(false);
+  const [procsCollapsed, setProcsCollapsed] = useState(false);
+  const [portsCollapsed, setPortsCollapsed] = useState(false);
 
   useEffect(() => {
     setLivePorts(null);
   }, [agent.key, agent.listeningPorts]);
 
+  const runtimeQuery = useQuery<MobileRuntimeInfo | null>({
+    queryKey: ["agent.runtime", agent.key, agent.runtimeRevision ?? ""],
+    queryFn: async () => {
+      try {
+        const res = await (call as (d: string, m: string, p: unknown) => Promise<MobileRuntimeInfo>)(
+          agent.deviceId,
+          "agent.runtime",
+          { agent: agent.key },
+        );
+        return res ?? null;
+      } catch {
+        return null;
+      }
+    },
+    enabled: active && !sub,
+    refetchInterval: active && !sub ? MOBILE_RUNTIME_POLL_MS : false,
+  });
+
+  const snapRuntime = (agent as Agent & { runtime?: MobileRuntimeInfo }).runtime;
+  const runtimeInfo = runtimeQuery.data ?? snapRuntime ?? null;
+  const processes = sub ? [] : (runtimeInfo?.processes ?? []);
+  const todoList = sub ? undefined : runtimeInfo?.todoList;
   const ports = sub ? [] : (livePorts ?? agent.listeningPorts ?? []);
 
   const rescanPorts = useCallback(async () => {
@@ -121,14 +188,127 @@ export function SubagentList({
 
   const header = !sub ? (
     <View style={{ gap: space.md, marginBottom: space.md }}>
+      {todoList && todoList.items.length > 0 ? (
+        <View style={{ gap: space.xs }}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setTodosCollapsed((v) => !v)}
+            style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 2 }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <MaterialCommunityIcons name="format-list-checks" size={16} color={p.accentText} />
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>
+                任务清单 · {todoList.summary.completed}/{todoList.summary.total}
+              </Text>
+            </View>
+            <MaterialCommunityIcons
+              name={todosCollapsed ? "chevron-down" : "chevron-up"}
+              size={18}
+              color={p.muted}
+            />
+          </Pressable>
+          {!todosCollapsed ? (
+            <Card style={{ paddingVertical: space.xs }}>
+              {todoList.items.map((item, idx) => {
+                const iconName =
+                  item.status === "completed"
+                    ? "check-circle"
+                    : item.status === "in_progress"
+                      ? "progress-clock"
+                      : item.status === "cancelled"
+                        ? "close-circle-outline"
+                        : "circle-outline";
+                const iconColor =
+                  item.status === "completed"
+                    ? good.fg
+                    : item.status === "in_progress"
+                      ? p.accentText
+                      : p.faint;
+                return (
+                  <View key={`${item.id}-${idx}`}>
+                    {idx > 0 ? <View style={{ height: 1, backgroundColor: p.divider, marginHorizontal: space.md }} /> : null}
+                    <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8, paddingHorizontal: space.md, paddingVertical: 9 }}>
+                      <MaterialCommunityIcons name={iconName} size={15} color={iconColor} style={{ marginTop: 2 }} />
+                      <Text
+                        style={{
+                          flex: 1,
+                          fontSize: 13,
+                          color: item.status === "completed" || item.status === "cancelled" ? p.faint : p.ink,
+                          textDecorationLine: item.status === "completed" || item.status === "cancelled" ? "line-through" : "none",
+                        }}
+                      >
+                        {item.status === "in_progress" && item.activeForm ? item.activeForm : item.content}
+                      </Text>
+                    </View>
+                  </View>
+                );
+              })}
+            </Card>
+          ) : null}
+        </View>
+      ) : null}
+
+      {processes.length > 0 ? (
+        <View style={{ gap: space.xs }}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setProcsCollapsed((v) => !v)}
+            style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 2 }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <MaterialCommunityIcons name="console" size={16} color={p.lavender} />
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>
+                运行中的进程 · {processes.length}
+              </Text>
+            </View>
+            <MaterialCommunityIcons
+              name={procsCollapsed ? "chevron-down" : "chevron-up"}
+              size={18}
+              color={p.muted}
+            />
+          </Pressable>
+          {!procsCollapsed ? (
+            <Card style={{ paddingVertical: space.xs }}>
+              {processes.map((proc, idx) => {
+                const elapsed = formatElapsedCompact(proc.elapsedSec);
+                const metaParts = [
+                  `PID ${proc.pid}`,
+                  elapsed,
+                  typeof proc.cpuPct === "number" ? `${proc.cpuPct.toFixed(1)}% CPU` : null,
+                  proc.ports && proc.ports.length > 0 ? proc.ports.map((pt) => `:${pt}`).join(" ") : null,
+                ].filter(Boolean);
+                return (
+                  <View key={`${proc.pid}-${idx}`}>
+                    {idx > 0 ? <View style={{ height: 1, backgroundColor: p.divider, marginHorizontal: space.md }} /> : null}
+                    <View style={{ paddingHorizontal: space.md, paddingVertical: 9, gap: 2 }}>
+                      <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.ink }}>
+                        {proc.name}
+                      </Text>
+                      <Text numberOfLines={1} style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>
+                        {metaParts.join(" · ")}
+                      </Text>
+                    </View>
+                  </View>
+                );
+              })}
+            </Card>
+          ) : null}
+        </View>
+      ) : null}
+
       <View style={{ gap: space.xs }}>
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 2 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setPortsCollapsed((v) => !v)}
+            style={{ flexDirection: "row", alignItems: "center", gap: 6 }}
+          >
             <MaterialCommunityIcons name="access-point" size={16} color={good.fg} />
             <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>
               运行中的端口 · {ports.length}
             </Text>
-          </View>
+            <MaterialCommunityIcons name={portsCollapsed ? "chevron-down" : "chevron-up"} size={16} color={p.muted} />
+          </Pressable>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="刷新端口列表"
@@ -156,7 +336,7 @@ export function SubagentList({
           </Pressable>
         </View>
 
-        {ports.length > 0 ? (
+        {!portsCollapsed && ports.length > 0 ? (
           <Card style={{ paddingVertical: space.xs }}>
             {ports.map((item, idx) => {
               const url = item.url || `http://127.0.0.1:${item.port}`;
@@ -228,11 +408,11 @@ export function SubagentList({
               );
             })}
           </Card>
-        ) : (
+        ) : !portsCollapsed ? (
           <Card style={{ paddingHorizontal: space.md, paddingVertical: 12 }}>
             <Text style={{ fontSize: 12.5, color: p.faint }}>当前实例暂无监听端口服务，启动开发服务器后会自动出现。</Text>
           </Card>
-        )}
+        ) : null}
       </View>
 
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 2 }}>

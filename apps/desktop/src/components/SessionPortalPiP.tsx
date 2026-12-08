@@ -11,6 +11,7 @@ import {
   Layers,
   LayoutGrid,
   Maximize2,
+  Minimize2,
   MousePointer,
   PanelTop,
   Rows3,
@@ -19,6 +20,16 @@ import {
 import type { Agent, EgoSpacePhase, PortalItem } from "@herdr-pocket/protocol";
 import { detectPlatform, isTauri } from "../lib/bridge";
 import { decodeBase64Fast } from "../lib/filePreview";
+import {
+  FLOATING_DOCK_WORKSPACE_KEY,
+  clearFloatingPortalLayer,
+  computeSecondaryOverlayOffsetPx,
+  countTotalActiveFloatingOverlays,
+  floatingDockStore,
+  setAgentFloatingTucked,
+  tuckAll,
+  updateFloatingPortalLayer,
+} from "../lib/floatingDock";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { native } from "../lib/native";
 import { rpcCall } from "../lib/relay";
@@ -40,6 +51,12 @@ import { openPortalTab, openWebTab, shellStore, tabLeaves } from "../shell/shell
 import { PocketButton } from "./PocketUI";
 
 type ResizeDir = "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se";
+type LocalScreenPerm = "granted" | "denied" | "notDetermined" | "unknown";
+
+function normalizeLocalScreenPerm(raw: string | undefined): LocalScreenPerm {
+  if (raw === "granted" || raw === "denied" || raw === "notDetermined") return raw;
+  return "unknown";
+}
 
 const PIP_MIN_W = 188;
 const PIP_MAX_W = 880;
@@ -48,6 +65,8 @@ const PIP_MAX_H = 680;
 const PIP_MARGIN = 10;
 const PIP_DEFAULT_W = 328;
 const PIP_DEFAULT_H = 224;
+/** Right-edge tolerance (px) to decide whether a split pane shares `.v3-main`'s right edge with AiBrowserFloatingPiP. */
+const AIB_RIGHT_EDGE_OVERLAP_TOLERANCE_PX = 48;
 const PIP_BITMAP_CACHE_MAX = 8;
 const PIP_FAN_STEP_Y = 34;
 const PIP_FAN_STEP_X = 8;
@@ -151,6 +170,8 @@ interface PortalMiniCardProps {
   onStartHeaderDrag?: (e: ReactPointerEvent<HTMLDivElement>) => void;
   onFocusCard?: () => void;
   onToggleCollapse?: () => void;
+  onTuckToHeader?: () => void;
+  onTuckAll?: () => void;
   onQuickLayout?: (mode: "fan" | "tile" | "cascade") => void;
   onDockToTab?: () => void;
   onExpandPortal: (portalId: string, hostId: string) => void;
@@ -173,6 +194,8 @@ function PortalMiniCard({
   onStartHeaderDrag,
   onFocusCard,
   onToggleCollapse,
+  onTuckToHeader,
+  onTuckAll,
   onQuickLayout,
   onDockToTab,
   onExpandPortal,
@@ -369,36 +392,56 @@ function PortalMiniCard({
   }, [collapsed, isInlineTextFile, item.hostId, item.id, item.targetPath, resolvedAgentKey, textPreview?.portalId, textPreview?.text, visible]);
 
   const isSameLocalHost = Boolean(isTauriApp && localHostId && item.hostId === localHostId);
-  const needsMacScreenPerm = Boolean(
-    isTauriApp &&
-      detectPlatform() === "macos" &&
-      isSameLocalHost &&
-      item.streamError &&
-      /屏幕录制|抓屏权限|screen_recording/i.test(item.streamError),
-  );
+  const isLocalMacPortal = Boolean(isTauriApp && detectPlatform() === "macos" && isSameLocalHost);
+  const [localScreenPerm, setLocalScreenPerm] = useState<LocalScreenPerm>("unknown");
+  const streamErrorRef = useRef(item.streamError);
+  streamErrorRef.current = item.streamError;
 
   useEffect(() => {
-    if (!needsMacScreenPerm) return;
-    const retryIfGranted = async () => {
-      const p = await native.getPermissions();
-      if (p?.screenRecording === "granted") {
-        void capturePortalFrameOnce(item.hostId, item.id);
-      }
+    if (!isLocalMacPortal) {
+      setLocalScreenPerm("unknown");
+      return;
+    }
+    let alive = true;
+    const syncPerms = () => {
+      void native
+        .getPermissions()
+        .then((p) => {
+          if (!alive) return;
+          const next = normalizeLocalScreenPerm(p?.screenRecording);
+          setLocalScreenPerm(next);
+          if (next === "granted" && streamErrorRef.current) {
+            void capturePortalFrameOnce(item.hostId, item.id).catch(() => {});
+          }
+        })
+        .catch(() => {});
     };
+    syncPerms();
     const off = native.onPermissionsChanged((p) => {
-      if (p.screenRecording === "granted") {
-        void capturePortalFrameOnce(item.hostId, item.id);
+      if (!alive) return;
+      const next = normalizeLocalScreenPerm(p?.screenRecording);
+      setLocalScreenPerm(next);
+      if (next === "granted" && streamErrorRef.current) {
+        void capturePortalFrameOnce(item.hostId, item.id).catch(() => {});
       }
     });
     const onFocus = () => {
-      void retryIfGranted();
+      syncPerms();
     };
     window.addEventListener("focus", onFocus);
     return () => {
+      alive = false;
       off();
       window.removeEventListener("focus", onFocus);
     };
-  }, [item.hostId, item.id, needsMacScreenPerm]);
+  }, [isLocalMacPortal, item.hostId, item.id]);
+
+  const needsMacScreenPerm = Boolean(
+    isLocalMacPortal &&
+      localScreenPerm !== "granted" &&
+      item.streamError &&
+      /屏幕录制|抓屏权限|screen_recording/i.test(item.streamError),
+  );
 
   const hasStreamFrame = Boolean(item.canInteract && frame && (frame.rawBytes?.byteLength || frame.data));
 
@@ -701,6 +744,36 @@ function PortalMiniCard({
             }}
           >
             <ExternalLink size={12} />
+          </button>
+        ) : null}
+        {onTuckAll && !inDeckBack ? (
+          <button
+            type="button"
+            className="session-portal-pip-count-badge"
+            title="全部浮窗收入顶栏（不遮挡终端/对话）"
+            aria-label="全部收起"
+            data-testid="session-portal-tuck-all-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              onTuckAll();
+            }}
+          >
+            全部收起
+          </button>
+        ) : null}
+        {onTuckToHeader && !inDeckBack ? (
+          <button
+            type="button"
+            className="session-portal-pip-btn"
+            title="收入顶栏（不遮挡）"
+            aria-label="收入顶栏（不遮挡）"
+            data-testid="session-portal-tuck-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              onTuckToHeader();
+            }}
+          >
+            <Minimize2 size={12} />
           </button>
         ) : null}
         {onToggleCollapse ? (
@@ -1102,6 +1175,7 @@ export function SessionPortalPiP({
   const [collapsed, setCollapsed] = useState<boolean>(preferredMode === "collapsed");
   const [box, setBox] = useState<PipBox>({ x: null, y: null, w: PIP_DEFAULT_W, h: PIP_DEFAULT_H });
   const [parentDims, setParentDims] = useState<{ w: number; h: number } | null>(null);
+  const [sharesMainRightEdge, setSharesMainRightEdge] = useState<boolean>(true);
   const [gesture, setGesture] = useState<"idle" | "drag" | "resize">("idle");
   const rootRef = useRef<HTMLDivElement | null>(null);
   const bitmapCacheRef = useRef<Map<string, ImageBitmap | HTMLImageElement>>(new Map());
@@ -1111,6 +1185,34 @@ export function SessionPortalPiP({
 
   const hostListKey = effectiveHostIds.join("\0");
   const primaryAgentKey = agent?.key ?? effectiveAgentKeys[0];
+  const floatingDockKey = primaryAgentKey || FLOATING_DOCK_WORKSPACE_KEY;
+  const isTuckedToHeader = floatingDockStore.use((s) => Boolean(s.tuckedByAgent[floatingDockKey]));
+  const secondaryOffsetPx = floatingDockStore.use((s) =>
+    s.tuckedByAgent[floatingDockKey] ? 0 : computeSecondaryOverlayOffsetPx(s.layersByAgent[floatingDockKey]),
+  );
+  const totalOverlays = floatingDockStore.use((s) => {
+    const activeTotal = countTotalActiveFloatingOverlays(s);
+    const localLayer = s.layersByAgent[floatingDockKey];
+    const localCount = (localLayer?.aiBrowserCount ?? 0) + (localLayer?.portalCount ?? 0);
+    return Math.max(activeTotal, localCount, visible ? items.length : 0);
+  });
+
+  useEffect(() => {
+    if (!visible || items.length === 0) {
+      clearFloatingPortalLayer(floatingDockKey);
+      return;
+    }
+    updateFloatingPortalLayer(floatingDockKey, {
+      count: items.length,
+      paneWidth: parentDims?.w ?? null,
+    });
+  }, [floatingDockKey, items.length, parentDims?.w, visible]);
+
+  useEffect(() => {
+    return () => {
+      clearFloatingPortalLayer(floatingDockKey);
+    };
+  }, [floatingDockKey]);
 
   const clearHoverTimer = () => {
     if (hoverTimerRef.current !== null) {
@@ -1214,6 +1316,13 @@ export function SessionPortalPiP({
       if (pw && ph) {
         setParentDims((prev) => (prev && prev.w === pw && prev.h === ph ? prev : { w: pw, h: ph }));
       }
+      const mainEl = parent?.closest(".v3-main");
+      if (parent && mainEl) {
+        const pRect = parent.getBoundingClientRect();
+        const mRect = mainEl.getBoundingClientRect();
+        const onRightEdge = Math.abs(mRect.right - pRect.right) <= AIB_RIGHT_EDGE_OVERLAP_TOLERANCE_PX;
+        setSharesMainRightEdge((prev) => (prev === onRightEdge ? prev : onRightEdge));
+      }
       setBox((prev) => {
         if (prev.x === null || prev.y === null) return prev;
         const sz = clampPipSize(prev.w, prev.h, pw, ph);
@@ -1281,7 +1390,7 @@ export function SessionPortalPiP({
     setCollapsed(true);
   }, [agent?.name, agent?.title, clearHoverTimer, current, dockAgentKey, dockHostId, items.length, onExpandPortal]);
 
-  if (!visible || !items.length || !current) return null;
+  if (!visible || !items.length || !current || isTuckedToHeader) return null;
 
   const isMulti = items.length > 1;
   const isTile = !collapsed && stackLayout === "tile";
@@ -1438,14 +1547,28 @@ export function SessionPortalPiP({
       (parentDims && parentDims.w < 500 && items.length >= 3),
   );
 
+  const handleTuckToHeader = () => setAgentFloatingTucked(floatingDockKey, true);
+  const handleTuckAll = () => tuckAll();
+  const effectiveSecondaryOffsetPx = sharesMainRightEdge ? secondaryOffsetPx : 0;
+  const applyAibClear = effectiveSecondaryOffsetPx > 0 && (isTile || isCascade || (box.x === null && box.y === null));
+  const aibClearCls = applyAibClear ? " has-aib-clear" : "";
+  const aibClearStyle = applyAibClear
+    ? ({ ["--aib-pip-clear-y" as string]: `${effectiveSecondaryOffsetPx}px` } as React.CSSProperties)
+    : undefined;
+
   // If the pane is too small for floating PiP or portals overflowed, OR the user already docked them into a PortalTab,
   // render a fixed ultra-compact top-right dock pill that opens/focuses the unified time-ordered PortalTab.
   if (Boolean(dockedPortalTab) || (spaceTightForPip && collapsed)) {
     const label = items.length > 1 ? `${items.length} 个预览窗口` : formatPortalDisplayTitle(current);
+    const overflowClearStyle =
+      effectiveSecondaryOffsetPx > 0
+        ? ({ ["--aib-pip-clear-y" as string]: `${effectiveSecondaryOffsetPx}px` } as React.CSSProperties)
+        : undefined;
     return (
       <div
         ref={rootRef}
-        className={`session-portal-pip is-collapsed is-overflow-dock${mode === "term" ? " in-term" : ""}${compactCls}`}
+        className={`session-portal-pip is-collapsed is-overflow-dock${mode === "term" ? " in-term" : ""}${compactCls}${effectiveSecondaryOffsetPx > 0 ? " has-aib-clear" : ""}`}
+        style={overflowClearStyle}
         role="region"
         aria-label={`浮窗已收纳 · ${label}`}
       >
@@ -1462,6 +1585,27 @@ export function SessionPortalPiP({
               onClick={handleDockToTab}
             >
               {dockedPortalTab ? "切至标签" : "移入标签"}
+            </button>
+            {totalOverlays > 1 ? (
+              <button
+                type="button"
+                className="session-portal-pip-count-badge"
+                title="全部浮窗收入顶栏（不遮挡终端/对话）"
+                aria-label="全部收起"
+                onClick={handleTuckAll}
+              >
+                全部收起
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="session-portal-pip-btn"
+              title="收入顶栏（不遮挡）"
+              aria-label="收入顶栏（不遮挡）"
+              data-testid="session-portal-tuck-btn"
+              onClick={handleTuckToHeader}
+            >
+              <Minimize2 size={12} />
             </button>
             {!dockedPortalTab ? (
               <button
@@ -1487,7 +1631,7 @@ export function SessionPortalPiP({
   const outerExtraH = (!collapsed && isMulti ? 40 : 0) + fanPadY;
   const posStyle: React.CSSProperties =
     isCascade || isTile
-      ? { ...sizeClamp }
+      ? { ...sizeClamp, ...aibClearStyle }
       : box.x !== null && box.y !== null
         ? {
             left: box.x,
@@ -1497,8 +1641,8 @@ export function SessionPortalPiP({
             ...(collapsed ? collapsedClamp : { ...sizeClamp, width: effectiveSz.w + fanPadX, height: effectiveSz.h + outerExtraH }),
           }
         : collapsed
-          ? collapsedClamp
-          : { width: effectiveSz.w + fanPadX, height: effectiveSz.h + outerExtraH, ...sizeClamp };
+          ? { ...collapsedClamp, ...aibClearStyle }
+          : { width: effectiveSz.w + fanPadX, height: effectiveSz.h + outerExtraH, ...sizeClamp, ...aibClearStyle };
 
   const dirs: ResizeDir[] = ["n", "s", "e", "w", "nw", "ne", "sw", "se"];
 
@@ -1550,6 +1694,26 @@ export function SessionPortalPiP({
           </span>
           <div className="session-portal-cascade-acts">
             {showModeControls ? renderModeButtons("fan") : null}
+            {totalOverlays > 1 ? (
+              <button
+                type="button"
+                className="session-portal-pip-count-badge"
+                title="全部浮窗收入顶栏（不遮挡终端/对话）"
+                aria-label="全部收起"
+                onClick={handleTuckAll}
+              >
+                全部收起
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="session-portal-pip-btn"
+              title="收入顶栏（不遮挡）"
+              aria-label="收入顶栏（不遮挡）"
+              onClick={handleTuckToHeader}
+            >
+              <Minimize2 size={12} />
+            </button>
             <button
               type="button"
               className="session-portal-pip-btn"
@@ -1612,7 +1776,7 @@ export function SessionPortalPiP({
     return (
       <div
         ref={rootRef}
-        className={`session-portal-pip is-tile${mode === "term" ? " in-term" : ""}${compactCls}`}
+        className={`session-portal-pip is-tile${mode === "term" ? " in-term" : ""}${compactCls}${aibClearCls}`}
         style={posStyle}
         role="region"
         aria-label={`跨端多窗口平铺 · 共 ${items.length} 个`}
@@ -1629,6 +1793,26 @@ export function SessionPortalPiP({
           </span>
           <div className="session-portal-cascade-acts">
             {isMulti ? renderModeButtons("tile") : null}
+            {totalOverlays > 1 ? (
+              <button
+                type="button"
+                className="session-portal-pip-count-badge"
+                title="全部浮窗收入顶栏（不遮挡终端/对话）"
+                aria-label="全部收起"
+                onClick={handleTuckAll}
+              >
+                全部收起
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="session-portal-pip-btn"
+              title="收入顶栏（不遮挡）"
+              aria-label="收入顶栏（不遮挡）"
+              onClick={handleTuckToHeader}
+            >
+              <Minimize2 size={12} />
+            </button>
             <button
               type="button"
               className="session-portal-pip-btn"
@@ -1672,7 +1856,7 @@ export function SessionPortalPiP({
     return (
       <div
         ref={rootRef}
-        className={`session-portal-pip is-cascade${mode === "term" ? " in-term" : ""}${compactCls}`}
+        className={`session-portal-pip is-cascade${mode === "term" ? " in-term" : ""}${compactCls}${aibClearCls}`}
         style={posStyle}
         role="region"
         aria-label={`跨端多窗口叠列 · 共 ${items.length} 个`}
@@ -1689,6 +1873,26 @@ export function SessionPortalPiP({
           </span>
           <div className="session-portal-cascade-acts">
             {renderModeButtons("cascade")}
+            {totalOverlays > 1 ? (
+              <button
+                type="button"
+                className="session-portal-pip-count-badge"
+                title="全部浮窗收入顶栏（不遮挡终端/对话）"
+                aria-label="全部收起"
+                onClick={handleTuckAll}
+              >
+                全部收起
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="session-portal-pip-btn"
+              title="收入顶栏（不遮挡）"
+              aria-label="收入顶栏（不遮挡）"
+              onClick={handleTuckToHeader}
+            >
+              <Minimize2 size={12} />
+            </button>
             <button
               type="button"
               className="session-portal-pip-btn"
@@ -1731,7 +1935,7 @@ export function SessionPortalPiP({
   return (
     <div
       ref={rootRef}
-      className={`session-portal-pip${mode === "term" ? " in-term" : ""}${collapsed ? " is-collapsed" : ""}${isMulti ? " has-multi" : ""}${compactCls}${gesture === "drag" ? " is-dragging" : ""}${gesture === "resize" ? " is-resizing" : ""}`}
+      className={`session-portal-pip${mode === "term" ? " in-term" : ""}${collapsed ? " is-collapsed" : ""}${isMulti ? " has-multi" : ""}${compactCls}${aibClearCls}${gesture === "drag" ? " is-dragging" : ""}${gesture === "resize" ? " is-resizing" : ""}`}
       style={posStyle}
       role="region"
       aria-label={`跨端回传浮窗 · ${current.title}`}
@@ -1837,6 +2041,8 @@ export function SessionPortalPiP({
             bitmapCacheRef={bitmapCacheRef}
             onStartHeaderDrag={startMoveDrag}
             onToggleCollapse={() => setFolded(!collapsed)}
+            onTuckToHeader={handleTuckToHeader}
+            onTuckAll={totalOverlays > 1 ? handleTuckAll : undefined}
             onQuickLayout={(next) => setExpandedLayout(next)}
             onDockToTab={dockAgentKey ? handleDockToTab : undefined}
             onExpandPortal={onExpandPortal}

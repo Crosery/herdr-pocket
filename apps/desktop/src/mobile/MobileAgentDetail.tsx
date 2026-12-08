@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from "react";
-import { Bot, ChevronLeft, Copy, FolderOpen, Keyboard, Laptop, Power, Radio, ScreenShare, Square } from "lucide-react";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
+import { Activity, Bot, CheckCircle2, ChevronLeft, Circle, Copy, FolderOpen, Keyboard, Laptop, ListChecks, Loader2, Power, Radio, ScreenShare, Square, XCircle } from "lucide-react";
 import type { Agent, AgentListeningPort, SubSession } from "@herdr-pocket/protocol";
-import { VendorAvatar, statusTone } from "../components/MascotAndVendor";
+import { VendorAvatar, XiaoyangOrb, statusTone } from "../components/MascotAndVendor";
 import { ModelBrandIcon } from "../components/ModelBrandIcon";
 import { EmptyState, PocketBadge, PocketButton, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
 import { parseSubagentDisplay } from "../components/SubagentNav";
@@ -9,15 +9,48 @@ import { copyToClipboard } from "../lib/bridge";
 import { openPortalSurface } from "../lib/portalClient";
 import { rpcCall } from "../lib/relay";
 import { STATUS_LABEL, agentTitle, liveStore, relTime, settingsStore } from "../lib/store";
+import { canUseChatUi } from "../shell/agentInfo";
 import { AgentDetailPanel } from "../views/AgentsView";
 import { MobileTermPad } from "./MobileTermPad";
 
-type DetailSeg = "chat" | "term" | "subs" | "info";
+const WorkbenchView = lazy(() => import("../views/WorkbenchView").then((m) => ({ default: m.WorkbenchView })));
+
+type DetailSeg = "chat" | "term" | "files" | "subs" | "info";
 
 function money(usd: number | undefined): string | null {
   if (typeof usd !== "number" || !Number.isFinite(usd) || usd <= 0) return null;
   return usd < 0.01 ? `<$0.01` : `$${usd.toFixed(2)}`;
 }
+
+interface H5RuntimeProcess {
+  pid: number;
+  ppid: number;
+  name: string;
+  command: string;
+  elapsedSec?: number;
+  cpuPct?: number;
+  ports?: number[];
+}
+
+interface H5TodoItem {
+  id: string;
+  content: string;
+  status: "pending" | "in_progress" | "completed" | "cancelled";
+  activeForm?: string;
+}
+
+interface H5RuntimeInfo {
+  processes: H5RuntimeProcess[];
+  todoList?: {
+    items: H5TodoItem[];
+    source: string;
+    harness: string;
+    updatedAt: number;
+    summary: { total: number; completed: number; inProgress: number; pending: number };
+  };
+}
+
+const H5_RUNTIME_TIMEOUT_MS = 8_000;
 
 export function MobileAgentDetail({
   agent,
@@ -35,23 +68,53 @@ export function MobileAgentDetail({
   const dark = settingsStore.use((s) => s.theme) === "dark";
   const online = device?.online ?? false;
 
-  const [seg, setSeg] = useState<DetailSeg>(agent.isShell ? "term" : initialTab);
+  const chatAllowed = canUseChatUi(agent);
+  const [seg, setSeg] = useState<DetailSeg>(chatAllowed ? initialTab : "term");
   const [padOpen, setPadOpen] = useState(false);
   const [subs, setSubs] = useState<SubSession[]>([]);
   const [subsLoading, setSubsLoading] = useState(false);
   const [livePorts, setLivePorts] = useState<AgentListeningPort[] | null>(null);
+  const [liveRuntime, setLiveRuntime] = useState<H5RuntimeInfo | null>(null);
   const [portsLoading, setPortsLoading] = useState(false);
   const [stoppingPort, setStoppingPort] = useState<number | null>(null);
   const [killOpen, setKillOpen] = useState(false);
 
   const ports = livePorts ?? agent.listeningPorts ?? [];
+  const runtimeInfo = liveRuntime ?? (agent as Agent & { runtime?: H5RuntimeInfo }).runtime ?? null;
+  const processes = runtimeInfo?.processes ?? [];
+  const todoList = runtimeInfo?.todoList;
 
-  const isShellRef = useRef(agent.isShell);
-  isShellRef.current = agent.isShell;
+  const chatAllowedRef = useRef(chatAllowed);
+  chatAllowedRef.current = chatAllowed;
   useEffect(() => {
-    setSeg(isShellRef.current ? "term" : initialTab);
+    setSeg(chatAllowedRef.current ? initialTab : "term");
     setLivePorts(null);
+    setLiveRuntime(null);
   }, [agent.key, initialTab]);
+
+  useEffect(() => {
+    if (seg !== "subs" || !online) return;
+    let alive = true;
+    void (rpcCall as (d: string, m: string, p: unknown, t: number) => Promise<H5RuntimeInfo>)(
+      agent.deviceId,
+      "agent.runtime",
+      { agent: agent.key },
+      H5_RUNTIME_TIMEOUT_MS,
+    )
+      .then((res) => {
+        if (alive && res) setLiveRuntime(res);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [agent.deviceId, agent.key, agent.runtimeRevision, online, seg]);
+
+  useEffect(() => {
+    if (!chatAllowed && seg === "chat") {
+      setSeg("term");
+    }
+  }, [chatAllowed, seg]);
 
   const refreshPorts = async () => {
     setPortsLoading(true);
@@ -148,17 +211,18 @@ export function MobileAgentDetail({
         <div className="mp-seg" role="tablist" aria-label="详情视图">
           {(
             [
-              { id: "chat", label: "对话" },
-              { id: "term", label: "终端" },
+              ...(chatAllowed ? [{ id: "chat" as const, label: "对话" }] : []),
+              { id: "term" as const, label: "终端" },
+              { id: "files" as const, label: "文件" },
               {
-                id: "subs",
+                id: "subs" as const,
                 label:
-                  ports.length + (subs.length || agent.subagents || 0) > 0
-                    ? `实例(${ports.length + (subs.length || agent.subagents || 0)})`
+                  ports.length + processes.length + (todoList?.items.length ?? 0) + (subs.length || agent.subagents || 0) > 0
+                    ? `实例(${ports.length + processes.length + (todoList?.items.length ?? 0) + (subs.length || agent.subagents || 0)})`
                     : "实例",
               },
-              { id: "info", label: "信息" },
-            ] as const
+              { id: "info" as const, label: "信息" },
+            ]
           ).map((t) => (
             <button
               key={t.id}
@@ -174,46 +238,130 @@ export function MobileAgentDetail({
         </div>
       </div>
 
-      <div className="mp-detail-body">
-        {seg === "chat" || seg === "term" ? (
+      <div className="mp-detail-body" style={{ position: "relative" }}>
+        <div
+          style={
+            seg === "chat" || seg === "term"
+              ? { flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }
+              : { position: "absolute", inset: 0, display: "flex", flexDirection: "column", visibility: "hidden", opacity: 0, pointerEvents: "none", zIndex: -1 }
+          }
+          aria-hidden={seg !== "chat" && seg !== "term"}
+          inert={seg !== "chat" && seg !== "term" ? true : undefined}
+        >
+          <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", position: "relative" }}>
+            <AgentDetailPanel
+              key={agent.key}
+              agent={agent}
+              embedded
+              mobile
+              visible={seg === "chat" || seg === "term"}
+              mode={seg === "term" || !chatAllowed ? "term" : "chat"}
+              onModeChange={(m) => setSeg(m === "chat" && !chatAllowed ? "term" : m)}
+              onBack={onBack}
+              onOpenWorkbench={onOpenWorkbench}
+            />
+            {seg === "term" && !padOpen ? (
+              <button
+                type="button"
+                className="mp-snippet-pill"
+                style={{
+                  position: "absolute",
+                  right: 12,
+                  bottom: 12,
+                  zIndex: 12,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  background: "var(--mp-surface)",
+                  boxShadow: "var(--mp-shadow)",
+                }}
+                onClick={() => setPadOpen(true)}
+              >
+                <Keyboard size={13} />
+                <span>快捷键盘</span>
+              </button>
+            ) : null}
+          </div>
+          {seg === "term" && padOpen ? <MobileTermPad onClose={() => setPadOpen(false)} /> : null}
+        </div>
+        {seg === "files" ? (
           <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
-            <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", position: "relative" }}>
-              <AgentDetailPanel
-                key={agent.key}
-                agent={agent}
-                embedded
-                mobile
-                mode={seg === "term" ? "term" : "chat"}
-                onModeChange={(m) => setSeg(m)}
-                onBack={onBack}
-                onOpenWorkbench={onOpenWorkbench}
-              />
-              {seg === "term" && !padOpen ? (
-                <button
-                  type="button"
-                  className="mp-snippet-pill"
-                  style={{
-                    position: "absolute",
-                    right: 12,
-                    bottom: 12,
-                    zIndex: 12,
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 4,
-                    background: "var(--mp-surface)",
-                    boxShadow: "var(--mp-shadow)",
-                  }}
-                  onClick={() => setPadOpen(true)}
-                >
-                  <Keyboard size={13} />
-                  <span>快捷键盘</span>
-                </button>
-              ) : null}
-            </div>
-            {seg === "term" && padOpen ? <MobileTermPad onClose={() => setPadOpen(false)} /> : null}
+            <Suspense
+              fallback={
+                <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                  <XiaoyangOrb mood="working" size={56} />
+                </div>
+              }
+            >
+              <WorkbenchView agentKey={agent.key} mobileLayout />
+            </Suspense>
           </div>
         ) : seg === "subs" ? (
           <div className="mp-scroll">
+            {todoList && todoList.items.length > 0 ? (
+              <>
+                <div className="mp-section-head" style={{ marginTop: 2 }}>
+                  <span className="row" style={{ gap: 5, color: "var(--mp-accent-text)" }}>
+                    <ListChecks size={13} />
+                    <span>任务清单 · {todoList.summary.completed}/{todoList.summary.total}</span>
+                  </span>
+                </div>
+                <div className="mp-card-list" style={{ marginBottom: 12 }}>
+                  {todoList.items.map((item, idx) => (
+                    <div key={`${item.id}:${idx}`} className="mp-setting-row" style={{ cursor: "default", gap: 8 }}>
+                      {item.status === "completed" ? (
+                        <CheckCircle2 size={14} style={{ color: "var(--mint-text)", flexShrink: 0 }} />
+                      ) : item.status === "in_progress" ? (
+                        <Loader2 size={14} style={{ color: "var(--mp-accent-text)", flexShrink: 0 }} />
+                      ) : item.status === "cancelled" ? (
+                        <XCircle size={14} style={{ color: "var(--faint)", flexShrink: 0 }} />
+                      ) : (
+                        <Circle size={14} style={{ color: "var(--faint)", flexShrink: 0 }} />
+                      )}
+                      <span
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          fontSize: fs(12.5),
+                          color: item.status === "completed" || item.status === "cancelled" ? "var(--faint)" : "var(--mp-ink)",
+                          textDecoration: item.status === "completed" || item.status === "cancelled" ? "line-through" : "none",
+                        }}
+                      >
+                        {item.status === "in_progress" && item.activeForm ? item.activeForm : item.content}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : null}
+
+            {processes.length > 0 ? (
+              <>
+                <div className="mp-section-head" style={{ marginTop: 2 }}>
+                  <span className="row" style={{ gap: 5, color: "var(--lav-text)" }}>
+                    <Activity size={13} />
+                    <span>运行进程 · {processes.length}</span>
+                  </span>
+                </div>
+                <div className="mp-card-list" style={{ marginBottom: 12 }}>
+                  {processes.map((proc, idx) => (
+                    <div key={`${proc.pid}:${idx}`} className="mp-setting-row" style={{ cursor: "default", gap: 8 }}>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="truncate" style={{ fontWeight: 700, fontSize: fs(12.5), color: "var(--mp-ink)" }}>
+                          {proc.name}
+                        </div>
+                        <div className="mono faint truncate" style={{ fontSize: 11, marginTop: 2 }}>
+                          PID {proc.pid}
+                          {typeof proc.cpuPct === "number" ? ` · ${proc.cpuPct.toFixed(1)}% CPU` : ""}
+                          {proc.ports && proc.ports.length > 0 ? ` · ${proc.ports.map((pt) => `:${pt}`).join(" ")}` : ""}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : null}
+
             <div className="mp-section-head" style={{ marginTop: 2 }}>
               <span className="row" style={{ gap: 5, color: "var(--mint-text)" }}>
                 <Radio size={13} />

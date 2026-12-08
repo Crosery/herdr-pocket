@@ -29,7 +29,7 @@ import {
   isHttpsOrigin,
   isSafeToRetryOnRelay,
   resolveDirectCallTimeoutMs,
-  shouldCloseDirectOnRelayHostOffline,
+  shouldPreserveVerifiedDirectOnRelayHostOffline,
 } from "./direct";
 import { createIdentityProof } from "./h5Identity";
 import { localHostIdStore, refreshLocalHostIdFast } from "./fonts";
@@ -325,6 +325,8 @@ const TICK_MS = 5_000;
 const DIRECT_AGENTS_POLL_MS = 2_000;
 /** How long one such `agents.list` read may take before the next poll tries again. */
 const DIRECT_AGENTS_TIMEOUT_MS = 8_000;
+/** Per-RPC timeout (ms) for instant localhost cold-start bootstrap reads (`host.info` / `agents.list` / `spaces.list`). */
+const LOCAL_DIRECT_BOOTSTRAP_TIMEOUT_MS = 5_000;
 /** An open socket with no frame and no pong for this long is dead. */
 const SILENT_DEAD_MS = 2 * HEARTBEAT_MS;
 /** A watchdog tick this late means timers were throttled or the page was frozen, not that the link died. */
@@ -387,19 +389,13 @@ interface DirectTryState {
   lastError: string | null;
 }
 
-const INTERACTIVE_TERMINAL_METHODS = new Set<RpcMethod>([
-  "terminal.input",
-  "terminal.resize",
-  "terminal.send",
-  "terminal.keys",
-  "terminal.interrupt",
-]);
 export const WEBRTC_STALL_BACKOFF_STEPS_MS = [
   60_000,
   5 * 60_000,
   15 * 60_000,
   30 * 60_000,
 ] as const;
+const WEBRTC_STALL_RESET_AFTER_CONNECTED_MS = 10 * 60_000;
 
 /** Exponential cooldown after WebRTC stall evictions: 60s -> 5m -> 15m -> 30m. */
 export function webrtcStallBackoffMs(evictions: number): number {
@@ -448,6 +444,10 @@ class SocketClient {
   private pending = new Map<string, PendingRpc>();
   private subs = new Map<string, Sub>();
   private direct = new Map<string, DirectLink>();
+  /** Per-host presence as last reported by the public Relay (`false` triggers direct polling while a verified direct link survives). */
+  private relayOnlineByHost = new Map<string, boolean>();
+  /** Single-flight localhost cold-start bootstrap reads (`host.info` + `agents.list` + `spaces.list`). */
+  private localBootstrapInflight = new Map<string, Promise<void>>();
   private directTry = new Map<string, DirectTryState>();
   private directInflight = new Map<string, Promise<DirectLink | null>>();
   private localRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -899,7 +899,25 @@ class SocketClient {
       case "snapshot": {
         const prev = liveStore.get();
         const devices: Record<string, Device> = {};
-        for (const d of f.devices) devices[d.id] = d;
+        const survivingDirectHosts: Array<{ id: string; link: DirectLink }> = [];
+        const offlineHostsToCheck: string[] = [];
+        this.relayOnlineByHost.clear();
+        for (const d of f.devices) {
+          if (d.kind === "host") {
+            this.relayOnlineByHost.set(d.id, Boolean(d.online));
+            if (!d.online) {
+              const surviving = this.isVerifiedDirectSurviving(d.id);
+              if (surviving) {
+                devices[d.id] = { ...d, online: true };
+                survivingDirectHosts.push({ id: d.id, link: surviving });
+                continue;
+              }
+              offlineHostsToCheck.push(d.id);
+            }
+          }
+          devices[d.id] = d;
+        }
+        const survivingIds = new Set(survivingDirectHosts.map((s) => s.id));
         const grouped: Record<string, Agent[]> = {};
         for (const a of f.agents) (grouped[a.deviceId] ??= []).push(a);
         const agents: Record<string, Agent[]> = {};
@@ -909,7 +927,15 @@ class SocketClient {
           if (d.kind === "host") snapshotHostIds.add(d.id);
         }
         for (const hostId of snapshotHostIds) {
-          const list = mergeOptimisticAgents(hostId, grouped[hostId] ?? []);
+          const incoming = grouped[hostId];
+          if (survivingIds.has(hostId) && (!incoming || incoming.length === 0) && prev.agents[hostId]?.length) {
+            const preserved = mergeOptimisticAgents(hostId, prev.agents[hostId]!);
+            const reconciled = reconcileAgentList(prev.agents[hostId], preserved);
+            agents[hostId] = reconciled;
+            this.spaceTopoSig.set(hostId, agentSpaceTopologySig(reconciled));
+            continue;
+          }
+          const list = mergeOptimisticAgents(hostId, incoming ?? []);
           if (list.length > 0 || Object.hasOwn(grouped, hostId)) {
             const reconciled = reconcileAgentList(prev.agents[hostId], list);
             agents[hostId] = reconciled;
@@ -920,8 +946,12 @@ class SocketClient {
         }
         liveStore.set({ hasSnapshot: true, devices, agents, rev: prev.rev + 1 });
         maybeAutoUpgradeLocalHost();
-        for (const d of f.devices) {
-          if (d.kind === "host" && !d.online) this.closeDirectForOfflineHost(d.id);
+        for (const hostId of offlineHostsToCheck) {
+          this.closeDirectForOfflineHost(hostId);
+        }
+        for (const { id, link } of survivingDirectHosts) {
+          logger.info("link", `relay reports ${id} offline; keeping healthy ${link.linkKind} direct link`);
+          void this.pollHostAgentsOverDirect(id, link);
         }
         // Respect backoff for unreachable remote hosts across reconnects; local loopback still dials immediately.
         this.tryDirectAll(false);
@@ -936,20 +966,31 @@ class SocketClient {
       case "device": {
         const prevDevice = liveStore.get().devices[f.device.id];
         const wasOffline = prevDevice ? !prevDevice.online : false;
+        let deviceToStore = f.device;
+        let survivingLink: DirectLink | null = null;
+        if (f.device.kind === "host") {
+          this.relayOnlineByHost.set(f.device.id, Boolean(f.device.online));
+          if (!f.device.online) {
+            survivingLink = this.isVerifiedDirectSurviving(f.device.id);
+            if (survivingLink) {
+              deviceToStore = { ...f.device, online: true };
+            }
+          }
+        }
         liveStore.set((prev) => ({
           ...prev,
-          devices: { ...prev.devices, [f.device.id]: f.device },
+          devices: { ...prev.devices, [f.device.id]: deviceToStore },
           rev: prev.rev + 1,
         }));
         if (f.device.kind === "host") {
           if (f.device.online) {
             maybeAutoUpgradeLocalHost();
             this.resubscribeHostStreams(f.device.id, wasOffline);
-            this.tryDirect(f.device.id, true);
+            this.tryDirect(f.device.id, wasOffline);
             this.scheduleSpacesRefresh(f.device.id, 0);
           } else {
             for (const s of this.subs.values()) {
-              if (s.to === f.device.id) {
+              if (s.to === f.device.id && (!survivingLink || !s.via)) {
                 s.needsFullResync = true;
                 s.lastTermSeq = undefined;
               }
@@ -960,6 +1001,7 @@ class SocketClient {
         break;
       }
       case "device_removed":
+        this.relayOnlineByHost.delete(f.id);
         this.closeDirectFor(f.id);
         this.clearSpaceTimer(f.id);
         this.spaceSig.delete(f.id);
@@ -1193,10 +1235,19 @@ class SocketClient {
     if (this.closed || this.direct.get(to) !== link || !link.open) return;
     if (probe.ok) {
       this.rehome(to, true);
-    } else {
+    } else if (probe.transportFailed) {
       logger.warn(
         "link",
-        `webrtc burst probe failed for ${to} (loss=${(probe.lossRate * 100).toFixed(1)}%, p95=${probe.p95Ms ?? "n/a"}ms, relayRtt=${relayRtt ?? "n/a"}ms); keeping streams on relay`,
+        `webrtc burst probe transport failed for ${to} (loss=${(probe.lossRate * 100).toFixed(1)}%, p95=${probe.p95Ms ?? "n/a"}ms, relayRtt=${relayRtt ?? "n/a"}ms); evicting broken link with stall backoff`,
+      );
+      if (this.ws?.readyState === WebSocket.OPEN) {
+        this.rehome(to, false);
+      }
+      link.evictForStall("burst-probe-failed");
+    } else {
+      logger.info(
+        "link",
+        `webrtc burst probe healthy but slower than relay for ${to} (loss=${(probe.lossRate * 100).toFixed(1)}%, p95=${probe.p95Ms ?? "n/a"}ms, relayRtt=${relayRtt ?? "n/a"}ms); keeping streams on relay`,
       );
       if (this.ws?.readyState === WebSocket.OPEN) {
         this.rehome(to, false);
@@ -1256,6 +1307,22 @@ class SocketClient {
     return job;
   }
 
+  private isRelayUp(): boolean {
+    return this.ws?.readyState === WebSocket.OPEN && this.welcomed;
+  }
+
+  private isVerifiedDirectSurviving(hostId: string): DirectLink | null {
+    const link = this.direct.get(hostId);
+    if (!link) return null;
+    return shouldPreserveVerifiedDirectOnRelayHostOffline({
+      open: link.open,
+      linkKind: link.linkKind,
+      healthy: link.isHealthyForRelayIndependence(),
+    })
+      ? link
+      : null;
+  }
+
   private closeDirectFor(to: string): void {
     const link = this.direct.get(to);
     if (link) {
@@ -1264,23 +1331,40 @@ class SocketClient {
   }
 
   /**
-   * The relay says a host went offline. A healthy `127.0.0.1` link to this computer is kept: it only
-   * means hostd's own relay socket flapped, and the loopback link has its own ping/pong.
+   * The relay says a host went offline. Keep an open `127.0.0.1` loopback link or an independently
+   * verified healthy direct link (`lan-p2p` / `vpn-p2p` / `webrtc-p2p`) alive and immediately poll
+   * agents directly over that link.
    */
   private closeDirectForOfflineHost(to: string): void {
     const link = this.direct.get(to);
     if (!link) return;
-    if (!shouldCloseDirectOnRelayHostOffline(link)) {
-      logger.info("link", `relay reports ${to} offline; keeping the healthy loopback direct link`);
+    if (
+      shouldPreserveVerifiedDirectOnRelayHostOffline({
+        open: link.open,
+        linkKind: link.linkKind,
+        healthy: link.isHealthyForRelayIndependence(),
+      })
+    ) {
+      logger.info("link", `relay reports ${to} offline; keeping healthy ${link.linkKind} direct link`);
+      void this.pollHostAgentsOverDirect(to, link);
       return;
     }
     link.close();
   }
 
   /** Replaces the agents of one host (an `agents` frame from the relay, or a list read over a direct link). */
-  private applyHostAgents(deviceId: string, agents: Agent[]): void {
+  private applyHostAgents(deviceId: string, agents: Agent[], fromDirect = false): void {
     const prev = liveStore.get();
     const prevList = prev.agents[deviceId];
+    if (!fromDirect && agents.length === 0 && (prevList?.length ?? 0) > 0) {
+      const surviving = this.isVerifiedDirectSurviving(deviceId);
+      if (surviving) {
+        // Relay clears a host's agents right before emitting `device(online: false)` on a hostd flap.
+        // Verify directly over the surviving direct link before wiping the live list.
+        void this.pollHostAgentsOverDirect(deviceId, surviving, true);
+        return;
+      }
+    }
     const nextList = reconcileAgentList(prevList, mergeOptimisticAgents(deviceId, agents));
     if (nextList !== prevList) {
       liveStore.set({
@@ -1297,28 +1381,104 @@ class SocketClient {
     }
   }
 
+  /** Polls `agents.list` directly for a single host whose Relay push channel is absent or offline. */
+  private pollHostAgentsOverDirect(to: string, link: DirectLink, force = false): Promise<void> {
+    if (this.closed || !link.open || this.directAgentsBusy.has(to)) return Promise.resolve();
+    this.directAgentsBusy.add(to);
+    return link
+      .call("agents.list", { includeShells: true }, DIRECT_AGENTS_TIMEOUT_MS)
+      .then((res) => {
+        if (this.closed || this.direct.get(to) !== link) return;
+        if (!force && this.isRelayUp() && this.relayOnlineByHost.get(to) === true) return;
+        const agents = agentsFromDirectList(to, res);
+        if (agents) this.applyHostAgents(to, agents, true);
+      })
+      .catch((e) => logger.debug("link.direct", `agents.list over direct link failed: ${(e as Error)?.message ?? String(e)}`))
+      .finally(() => {
+        this.directAgentsBusy.delete(to);
+      });
+  }
+
   /**
    * Agent changes reach the app as `agents` frames, and only the relay sends those. With the relay
-   * away the list froze on its last state: a terminal that had since started an agent stayed a
-   * shell, a closed one kept asking for the person. Hosts still on a direct link (this computer's
-   * loopback link needs no relay) are asked for their list instead until the relay is back.
+   * away — or while a specific host is offline on the relay but alive on a verified direct link —
+   * poll `agents.list` directly so agent lists never freeze.
    */
   private pollAgentsOverDirect(): void {
-    const relayUp = () => this.ws?.readyState === WebSocket.OPEN && this.welcomed;
-    if (this.closed || relayUp()) return;
+    if (this.closed) return;
+    const relayUp = this.isRelayUp();
     for (const [to, link] of this.direct) {
-      if (!link.open || this.directAgentsBusy.has(to)) continue;
-      this.directAgentsBusy.add(to);
-      void link
-        .call("agents.list", { includeShells: true }, DIRECT_AGENTS_TIMEOUT_MS)
-        .then((res) => {
-          if (this.closed || relayUp() || this.direct.get(to) !== link) return;
-          const agents = agentsFromDirectList(to, res);
-          if (agents) this.applyHostAgents(to, agents);
-        })
-        .catch((e) => logger.debug("link.direct", `agents.list over direct link failed: ${(e as Error)?.message ?? String(e)}`))
-        .finally(() => this.directAgentsBusy.delete(to));
+      if (!link.open) continue;
+      if (relayUp && this.relayOnlineByHost.get(to) !== false) continue;
+      void this.pollHostAgentsOverDirect(to, link);
     }
+  }
+
+  /**
+   * Single-flight cold-start bootstrap for the local loopback host: populates `devices[to]`,
+   * `agents[to]`, `spaces[to]`, and `hasSnapshot: true` directly over `127.0.0.1` so localhost
+   * becomes usable in <50ms even when the public Relay server is completely unreachable at startup.
+   */
+  private bootstrapLocalDirectHost(to: string, link: DirectLink): Promise<void> {
+    if (this.closed || !link.open || link.linkKind !== "local") return Promise.resolve();
+    const existing = this.localBootstrapInflight.get(to);
+    if (existing) return existing;
+    const job = (async () => {
+      const [infoRes, agentsRes, spacesRes] = await Promise.allSettled([
+        link.call("host.info", {}, LOCAL_DIRECT_BOOTSTRAP_TIMEOUT_MS) as Promise<RpcResult<"host.info">>,
+        link.call("agents.list", { includeShells: true }, LOCAL_DIRECT_BOOTSTRAP_TIMEOUT_MS),
+        link.call("spaces.list", {}, LOCAL_DIRECT_BOOTSTRAP_TIMEOUT_MS) as Promise<RpcResult<"spaces.list">>,
+      ]);
+      if (this.closed || this.direct.get(to) !== link) return;
+      const info = infoRes.status === "fulfilled" ? infoRes.value : null;
+      const agents = agentsRes.status === "fulfilled" ? agentsFromDirectList(to, agentsRes.value) : null;
+      const spaces =
+        spacesRes.status === "fulfilled" && Array.isArray(spacesRes.value?.spaces)
+          ? spacesRes.value.spaces
+          : null;
+      if (!info && !agents && !spaces) return;
+      const nowAt = Date.now();
+      liveStore.set((prev) => {
+        const prevDev = prev.devices[to];
+        const nextDev: Device = {
+          id: to,
+          name: info?.name || prevDev?.name || "本机",
+          kind: "host",
+          platform: info?.platform || prevDev?.platform || detectPlatform(),
+          online: true,
+          ...(info?.version ? { version: info.version } : prevDev?.version ? { version: prevDev.version } : {}),
+          ...(info?.sources ? { sources: info.sources } : prevDev?.sources ? { sources: prevDev.sources } : {}),
+          createdAt: prevDev?.createdAt ?? nowAt,
+          lastSeenAt: nowAt,
+        };
+        let nextSpaces = prev.spaces;
+        if (spaces) {
+          this.spaceSig.set(to, JSON.stringify(spaces));
+          nextSpaces = { ...prev.spaces, [to]: spaces };
+        }
+        return {
+          ...prev,
+          hasSnapshot: true,
+          devices: { ...prev.devices, [to]: nextDev },
+          spaces: nextSpaces,
+          rev: prev.rev + 1,
+        };
+      });
+      if (agents) {
+        this.applyHostAgents(to, agents, true);
+      }
+      maybeAutoUpgradeLocalHost();
+    })()
+      .catch((e) => {
+        logger.debug("link.direct", `local direct bootstrap failed for ${to}: ${(e as Error)?.message ?? String(e)}`);
+      })
+      .finally(() => {
+        if (this.localBootstrapInflight.get(to) === job) {
+          this.localBootstrapInflight.delete(to);
+        }
+      });
+    this.localBootstrapInflight.set(to, job);
+    return job;
   }
 
   /** Dials (or keeps) this computer's own loopback link; needs no relay. */
@@ -1469,6 +1629,12 @@ class SocketClient {
           },
         }));
         logger.info("link", `direct link to ${liveStore.get().devices[to]?.name ?? to} via ${link.displayAddr}`);
+        if (link.linkKind === "local") {
+          const snap = liveStore.get();
+          if (!this.isRelayUp() || !snap.hasSnapshot || !snap.devices[to]?.online) {
+            void this.bootstrapLocalDirectHost(to, link);
+          }
+        }
         if (link.transportKind === "webrtc") {
           void this.verifyWebRtcBeforeRehome(to, link);
         } else {
@@ -1516,6 +1682,7 @@ class SocketClient {
   private directGone(link: DirectLink): void {
     if (this.direct.get(link.to) !== link) return;
     this.direct.delete(link.to);
+    const relayMarkedOffline = this.relayOnlineByHost.get(link.to) === false;
     liveStore.set((prev) => {
       const direct = { ...prev.direct };
       delete direct[link.to];
@@ -1527,20 +1694,38 @@ class SocketClient {
           lastAttemptAt: Date.now(),
         };
       }
+      const curDev = prev.devices[link.to];
+      if (relayMarkedOffline && curDev?.online) {
+        return {
+          ...prev,
+          direct,
+          directMeta,
+          devices: { ...prev.devices, [link.to]: { ...curDev, online: false } },
+          rev: prev.rev + 1,
+        };
+      }
       return { ...prev, direct, directMeta };
     });
     if (this.closed) return;
     const t = this.directTry.get(link.to);
     const isLocal = link.linkKind === "local" || localHostIdStore.get() === link.to;
     if (link.wasEvictedForStall && link.transportKind === "webrtc" && !link.wasSleepGap) {
-      const prevEvictions = link.connectedDurationMs > 10 * 60_000 ? 0 : (t?.stallEvictions ?? 0);
+      const state = t ?? {
+        busy: false,
+        next: 0,
+        fails: 0,
+        stallEvictions: 0,
+        lastFailAt: 0,
+        lastError: null,
+      };
+      if (!t) this.directTry.set(link.to, state);
+      const prevEvictions =
+        link.connectedDurationMs > WEBRTC_STALL_RESET_AFTER_CONNECTED_MS ? 0 : state.stallEvictions;
       const nextEvictions = prevEvictions + 1;
       const backoffMs = webrtcStallBackoffMs(nextEvictions);
       logger.warn("link", `direct link evicted for stall (${link.to}), staying on relay for ${Math.round(backoffMs / 1000)}s`);
-      if (t) {
-        t.stallEvictions = nextEvictions;
-        if (t.next !== Infinity) t.next = Date.now() + backoffMs;
-      }
+      state.stallEvictions = nextEvictions;
+      if (state.next !== Infinity) state.next = Date.now() + backoffMs;
     } else if (isLocal) {
       logger.info("link", `local loopback link closed (${link.to}), redialing 127.0.0.1`);
       if (t && t.next !== Infinity) t.next = Date.now() + 250;
@@ -1617,16 +1802,12 @@ class SocketClient {
         link.transportKind === "webrtc" &&
         link.isDegradedForInteractive(liveStore.get().rttMs),
     );
-    const bypassDegradedWebRtc =
-      webRtcDegraded &&
-      (INTERACTIVE_TERMINAL_METHODS.has(method) ||
-        link!.getQualitySnapshot(liveStore.get().rttMs).udpLossRate > 0.02);
 
     const route = chooseRpcRoute({
       linkOpen: Boolean(link?.open),
       relayReady,
       signalingMethod,
-      preferRelay: avoidWebRtcBulkOnRpc || bypassCongestedDirect || bypassDegradedWebRtc,
+      preferRelay: avoidWebRtcBulkOnRpc || bypassCongestedDirect || webRtcDegraded,
     });
     if (route === "relay" || !link) {
       try {
@@ -1806,6 +1987,8 @@ class SocketClient {
       this.initPingTimer = null;
     }
     for (const w of this.pongWaiters.splice(0)) w(null);
+    this.relayOnlineByHost.clear();
+    this.localBootstrapInflight.clear();
     for (const d of [...this.direct.values()]) d.close();
     this.direct.clear();
     for (const t of this.spaceTimers.values()) clearTimeout(t);

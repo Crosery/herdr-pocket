@@ -648,6 +648,7 @@
 
 .chat-scroll.agent-chat {
   overflow-anchor: none;
+  overscroll-behavior-y: contain;
 }
 
 .chat-top-status {

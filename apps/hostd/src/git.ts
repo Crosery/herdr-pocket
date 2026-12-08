@@ -17,7 +17,14 @@ import { FilesError, inside, isPrivateName, looksBinary } from "./files.ts";
 const MAX_DIFF_TEXT_BYTES = 512 * 1024;
 const MAX_SUBREPOS = 24;
 const GIT_TIMEOUT_MS = 15_000;
-const STATUS_CACHE_TTL_MS = 1500;
+/** Freshness window (ms) during which cached git status returns immediately without re-running git. */
+export const STATUS_CACHE_TTL_MS = 1_500;
+/** Stale-while-revalidate window (ms) during which cached git status returns immediately while refreshing in background. */
+export const STATUS_STALE_TTL_MS = 60_000;
+/** Cold-cache wait budget (ms) for `files.list` git badge annotation so folder reads never block on slow `git status`. */
+export const FILES_LIST_GIT_BUDGET_MS = 60;
+/** Cache TTL (ms) for mapping a directory to its git repository top-level path. */
+const TOP_LEVEL_CACHE_TTL_MS = 5_000;
 
 export const GIT_STATUS_PRIORITY: Record<GitFileStatusCode, number> = {
   U: 6,
@@ -28,15 +35,46 @@ export const GIT_STATUS_PRIORITY: Record<GitFileStatusCode, number> = {
   "?": 1,
 };
 
+type DirGitStatusEntry = { repoRoot: string; statuses: Map<string, GitFileStatusCode> };
+type DirGitStatusRunner = (
+  cwd: string,
+  args: string[],
+  allowFail?: boolean,
+) => Promise<{ stdout: string; stderr: string; code: number }>;
+
 const statusCache = new Map<string, { at: number; map: Map<string, GitFileStatusCode> }>();
+const statusInFlight = new Map<string, Promise<DirGitStatusEntry | null>>();
+const statusEpoch = new Map<string, number>();
 const topLevelCache = new Map<string, { at: number; root: string | null }>();
+let dirStatusGitRunner: DirGitStatusRunner = runGit;
+
+/** Overrides the git status runner for deterministic SWR/budget tests (pass `null` to restore). */
+export function setDirGitStatusRunnerForTest(runner: DirGitStatusRunner | null): void {
+  dirStatusGitRunner = runner ?? runGit;
+}
+
+/** Seeds a cached git status entry with an explicit timestamp for deterministic SWR unit tests. */
+export function seedDirGitStatusCacheForTest(
+  repoRoot: string,
+  statuses: Map<string, GitFileStatusCode>,
+  at: number,
+): void {
+  statusCache.set(repoRoot, { at, map: new Map(statuses) });
+  topLevelCache.set(repoRoot, { at: Date.now(), root: repoRoot });
+}
 
 export function invalidateGitCache(repoRoot?: string): void {
   if (!repoRoot) {
     statusCache.clear();
+    statusInFlight.clear();
+    for (const [k, v] of statusEpoch.entries()) {
+      statusEpoch.set(k, v + 1);
+    }
     return;
   }
   statusCache.delete(repoRoot);
+  statusInFlight.delete(repoRoot);
+  statusEpoch.set(repoRoot, (statusEpoch.get(repoRoot) ?? 0) + 1);
 }
 
 function runGit(
@@ -122,7 +160,20 @@ async function resolveSafeBaseDir(
 async function resolveRepoTopLevel(dir: string): Promise<string | null> {
   const now = Date.now();
   const cached = topLevelCache.get(dir);
-  if (cached && now - cached.at < 5000) return cached.root;
+  if (cached && now - cached.at < TOP_LEVEL_CACHE_TTL_MS) return cached.root;
+  if (!process.env.GIT_DIR) {
+    const dotGit = join(dir, ".git");
+    const dotGitHead = join(dotGit, "HEAD");
+    try {
+      if (existsSync(dotGitHead) && lstatSync(dotGit).isDirectory()) {
+        const root = await realpath(dir).catch(() => dir);
+        topLevelCache.set(dir, { at: now, root });
+        return root;
+      }
+    } catch {
+      // Fall back to `git rev-parse --show-toplevel` for worktrees/subdirectories.
+    }
+  }
   const r = await runGit(dir, ["rev-parse", "--show-toplevel"], true).catch(() => null);
   const root = r && r.code === 0 && r.stdout.trim() ? await realpath(r.stdout.trim()).catch(() => r.stdout.trim()) : null;
   topLevelCache.set(dir, { at: now, root });
@@ -308,14 +359,47 @@ async function discoverWorkspaceRepos(baseDir: string, ownRoot: string | null): 
   return Promise.all(roots.map((r) => summarizeRepo(r)));
 }
 
+function startDirGitStatusRefresh(repoRoot: string): Promise<DirGitStatusEntry | null> {
+  const existing = statusInFlight.get(repoRoot);
+  if (existing) return existing;
+  const epochAtStart = statusEpoch.get(repoRoot) ?? 0;
+  const task = (async (): Promise<DirGitStatusEntry | null> => {
+    const st = await dirStatusGitRunner(repoRoot, ["status", "--porcelain=v1", "-z"], true).catch(() => null);
+    if (!st || st.code !== 0) return null;
+    const parsed = parsePorcelainZ(st.stdout);
+    const statuses = new Map<string, GitFileStatusCode>();
+    const bump = (p: string, code: GitFileStatusCode) => {
+      const prev = statuses.get(p);
+      if (!prev || GIT_STATUS_PRIORITY[code] > GIT_STATUS_PRIORITY[prev]) {
+        statuses.set(p, code);
+      }
+    };
+    for (const c of [...parsed.unstaged, ...parsed.staged]) {
+      const clean = c.path.replace(/\/+$/, "");
+      bump(clean, c.status);
+    }
+    if ((statusEpoch.get(repoRoot) ?? 0) === epochAtStart) {
+      statusCache.set(repoRoot, { at: Date.now(), map: statuses });
+    }
+    return { repoRoot, statuses };
+  })().finally(() => {
+    if (statusInFlight.get(repoRoot) === task) {
+      statusInFlight.delete(repoRoot);
+    }
+  });
+  statusInFlight.set(repoRoot, task);
+  return task;
+}
+
 /**
  * Returns a map from paths relative to `realRoot` (direct children + ancestor folders inside `relDir`)
- * to highest-priority git status badges, used by `files.list` without delaying non-git dirs.
+ * to highest-priority git status badges, using Stale-While-Revalidate + single-flight background refresh
+ * and an optional cold-cache wait cap so `files.list` never blocks on slow `git status` calls.
  */
-export async function readDirGitStatusMap(realRoot: string): Promise<{
-  repoRoot: string;
-  statuses: Map<string, GitFileStatusCode>;
-} | null> {
+export async function readDirGitStatusMap(
+  realRoot: string,
+  opts?: { maxWaitMs?: number },
+): Promise<DirGitStatusEntry | null> {
   const repoRoot = await resolveRepoTopLevel(realRoot);
   if (!repoRoot) return null;
   const now = Date.now();
@@ -323,22 +407,28 @@ export async function readDirGitStatusMap(realRoot: string): Promise<{
   if (cached && now - cached.at < STATUS_CACHE_TTL_MS) {
     return { repoRoot, statuses: cached.map };
   }
-  const st = await runGit(repoRoot, ["status", "--porcelain=v1", "-z"], true).catch(() => null);
-  if (!st || st.code !== 0) return null;
-  const parsed = parsePorcelainZ(st.stdout);
-  const statuses = new Map<string, GitFileStatusCode>();
-  const bump = (p: string, code: GitFileStatusCode) => {
-    const prev = statuses.get(p);
-    if (!prev || GIT_STATUS_PRIORITY[code] > GIT_STATUS_PRIORITY[prev]) {
-      statuses.set(p, code);
-    }
-  };
-  for (const c of [...parsed.unstaged, ...parsed.staged]) {
-    const clean = c.path.replace(/\/+$/, "");
-    bump(clean, c.status);
+  if (cached && now - cached.at < STATUS_STALE_TTL_MS) {
+    void startDirGitStatusRefresh(repoRoot);
+    return { repoRoot, statuses: cached.map };
   }
-  statusCache.set(repoRoot, { at: now, map: statuses });
-  return { repoRoot, statuses };
+  const refresh = startDirGitStatusRefresh(repoRoot);
+  const maxWaitMs = opts?.maxWaitMs;
+  if (typeof maxWaitMs === "number" && Number.isFinite(maxWaitMs)) {
+    if (maxWaitMs <= 0) return null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        refresh,
+        new Promise<null>((resolvePromise) => {
+          timer = setTimeout(() => resolvePromise(null), maxWaitMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+  return await refresh;
 }
 
 export async function annotateEntriesGitStatus(
@@ -347,7 +437,7 @@ export async function annotateEntriesGitStatus(
   entries: Array<{ path: string; kind: "file" | "dir" | "link"; gitStatus?: GitFileStatusCode }>,
 ): Promise<void> {
   if (entries.length === 0) return;
-  const info = await readDirGitStatusMap(realRoot);
+  const info = await readDirGitStatusMap(realRoot, { maxWaitMs: FILES_LIST_GIT_BUDGET_MS });
   if (!info || info.statuses.size === 0) return;
   const repoToRootPrefix = toPosix(relative(info.repoRoot, realRoot));
   const prefix = repoToRootPrefix && !repoToRootPrefix.startsWith("..") ? `${repoToRootPrefix}/` : "";

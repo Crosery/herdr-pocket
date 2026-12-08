@@ -700,8 +700,10 @@ function SidebarSchemePreview({ scheme }: { scheme: SidebarStyleScheme }) {
         {scheme === "b" ? (
           <>
             <div className="v3-dev-subhdr">
-              <SidebarDeviceChip label="本机 MacBook · 3" fullLabel="本机 · MacBook" isLocal />
+              <SidebarDeviceChip label="本机" fullLabel="本机 · MacBook" isLocal />
+              <span className="v3-dev-subhdr-host truncate">MacBook</span>
               <span className="v3-dev-subhdr-line" />
+              <span className="v3-count v3-dev-subhdr-count">3</span>
             </div>
             <div className="v3-split-cluster">
               <div className="v3-split-cluster-hd">

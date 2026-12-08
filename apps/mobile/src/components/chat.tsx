@@ -19,9 +19,17 @@ import {
   type SubSession,
 } from "@herdr-pocket/protocol";
 import { call, subscribe } from "../lib/relay";
+import {
+  MOBILE_THUMB_DEFAULT_MAX_PX,
+  MOBILE_THUMB_RPC_TIMEOUT_MS,
+  getCachedMobileThumbnailUri,
+  isMobileThumbnailKnownMissing,
+  loadCachedMobileThumbnail,
+  markMobileThumbnailMissing,
+} from "../lib/mediaReadQueue";
 import { planStreamRetry } from "../lib/streamRetry";
 import { splitPictures } from "../lib/attach";
-import { classifyMobileAttachmentLines } from "../lib/videoAttachments";
+import { classifyMobileAttachmentLines, isPseudoMediaPath } from "../lib/videoAttachments";
 import { followSends, forget, forgetAllForAgent, useCapturedCommands } from "../lib/outbox";
 import { clearMobileQueueForAgent, recordMobileSessionEvents, useMobileQueue, type MobileQueuedPrompt } from "../lib/chatQueue";
 import {
@@ -86,6 +94,7 @@ import { usePalette } from "../theme/theme";
 import { fonts, radius, space, statusColors, type Palette } from "../theme/tokens";
 import { EmptyState, PocketToast } from "./ui";
 import { PocketButton, PocketSpinner } from "./pocket";
+import { MobileLightboxModal, type MobileLightboxItem } from "./MobileLightboxModal";
 import { Md } from "./md";
 import { ReplyDots, SendMark } from "./outbox";
 import { CuteIcon } from "./icons";
@@ -295,19 +304,6 @@ const USER_LONG_CHARS = 700;
 const USER_LONG_LINES = 10;
 const EMPTY_MOBILE_QUEUE: MobileQueuedPrompt[] = [];
 
-const MOBILE_IMG_CACHE = new Map<string, string>();
-const MOBILE_IMG_MISSING = new Set<string>();
-const MAX_MOBILE_IMG_CACHE = 48;
-
-function cacheMobileImg(key: string, uri: string): void {
-  if (MOBILE_IMG_CACHE.has(key)) MOBILE_IMG_CACHE.delete(key);
-  else if (MOBILE_IMG_CACHE.size >= MAX_MOBILE_IMG_CACHE) {
-    const oldest = MOBILE_IMG_CACHE.keys().next().value;
-    if (oldest !== undefined) MOBILE_IMG_CACHE.delete(oldest);
-  }
-  MOBILE_IMG_CACHE.set(key, uri);
-}
-
 function shortModelLabel(model?: string): string {
   const raw = (model ?? "").trim();
   if (!raw) return "";
@@ -330,10 +326,11 @@ function toParsedFileTarget(rawPath: string): ParsedFileTarget {
 
 const IMAGE_PATH_IN_TEXT_RE =
   /(?:^|[\s(`"'<])((?:\/|~\/|[A-Za-z]:[\\/])[^\s`"'<>()[\]]+\.(?:png|jpe?g|webp|gif|bmp|avif))(?=$|[\s)`"',.;:!?])/gi;
-const GLOB_OR_TEMPLATE_IN_TEXT_RE = /[*?{}<>]|\$(?:[A-Za-z_][A-Za-z0-9_]*|\{)/;
+const MIN_INLINE_IMAGE_TEXT_LEN = 6;
+const MAX_INLINE_IMAGE_THUMBS = 4;
 
 function extractImagePathsFromText(text: string): string[] {
-  if (!text || text.length < 6) return [];
+  if (!text || text.length < MIN_INLINE_IMAGE_TEXT_LEN) return [];
   if (!/\.(?:png|jpe?g|webp|gif|bmp|avif)/i.test(text)) return [];
   const out: string[] = [];
   const seen = new Set<string>();
@@ -341,65 +338,95 @@ function extractImagePathsFromText(text: string): string[] {
   let m: RegExpExecArray | null;
   while ((m = IMAGE_PATH_IN_TEXT_RE.exec(text)) !== null) {
     const p = m[1]?.trim();
-    if (!p || /^https?:/i.test(p) || GLOB_OR_TEMPLATE_IN_TEXT_RE.test(p) || seen.has(p)) continue;
+    // Reject shell globs (*?{}<>), template vars, ellipsis, ranges (01..08.jpg), Android device paths, and /v1/ or /api/ routes.
+    if (!p || /^https?:/i.test(p) || isPseudoMediaPath(p) || seen.has(p)) continue;
     seen.add(p);
     out.push(p);
-    if (out.length >= 4) break;
+    if (out.length >= MAX_INLINE_IMAGE_THUMBS) break;
   }
   return out;
 }
 
-/** Lazy inline remote image thumbnail loaded over `files.read` RPC with bounded cache (PC ChatInlineImageThumb parity). */
+/** Lazy inline remote image thumbnail loaded over `files.read` RPC with bounded cache & scheduler (PC parity). */
 const MobileInlineImageThumb = memo(function MobileInlineImageThumb({
   path,
   size = 76,
+  galleryPaths,
 }: {
   path: string;
   size?: number;
+  galleryPaths?: readonly string[];
 }) {
   const p = usePalette();
   const subs = useContext(SubCtx);
   const deviceId = subs?.deviceId;
   const agentKey = subs?.agentKey;
-  const cacheKey = `${deviceId ?? ""}\u0000${path}`;
-  const [uri, setUri] = useState<string | null>(() => MOBILE_IMG_CACHE.get(cacheKey) ?? null);
-  const [gone, setGone] = useState<boolean>(() => MOBILE_IMG_MISSING.has(cacheKey));
+  const [uri, setUri] = useState<string | null>(() =>
+    deviceId ? getCachedMobileThumbnailUri(deviceId, path, MOBILE_THUMB_DEFAULT_MAX_PX) : null,
+  );
+  const [gone, setGone] = useState<boolean>(() =>
+    deviceId ? isMobileThumbnailKnownMissing(deviceId, path, MOBILE_THUMB_DEFAULT_MAX_PX) : false,
+  );
 
   useEffect(() => {
-    const cached = MOBILE_IMG_CACHE.get(cacheKey);
+    if (!deviceId) {
+      setUri(null);
+      setGone(false);
+      return;
+    }
+    const cached = getCachedMobileThumbnailUri(deviceId, path, MOBILE_THUMB_DEFAULT_MAX_PX);
     if (cached) {
       setUri(cached);
       setGone(false);
       return;
     }
-    if (MOBILE_IMG_MISSING.has(cacheKey)) {
+    if (isMobileThumbnailKnownMissing(deviceId, path, MOBILE_THUMB_DEFAULT_MAX_PX)) {
+      setUri(null);
       setGone(true);
       return;
     }
-    if (!deviceId || !agentKey) return;
+    if (!agentKey) return;
+    setUri(null);
+    setGone(false);
     let cancelled = false;
-    void call(deviceId, "files.read", { agent: agentKey, path }, 18_000)
-      .then((res) => {
+    const req = loadCachedMobileThumbnail({
+      deviceId,
+      path,
+      maxPx: MOBILE_THUMB_DEFAULT_MAX_PX,
+      fetcher: () =>
+        call(
+          deviceId,
+          "files.read",
+          {
+            agent: agentKey,
+            path,
+            thumbnail: true,
+            thumbMaxPx: MOBILE_THUMB_DEFAULT_MAX_PX,
+          },
+          MOBILE_THUMB_RPC_TIMEOUT_MS,
+        ),
+    });
+    void req.promise
+      .then((dataUri) => {
         if (cancelled) return;
-        if (res.base64 && res.mime) {
-          const dataUri = `data:${res.mime};base64,${res.base64}`;
-          cacheMobileImg(cacheKey, dataUri);
+        if (dataUri) {
           setUri(dataUri);
           return;
         }
-        MOBILE_IMG_MISSING.add(cacheKey);
+        markMobileThumbnailMissing(deviceId, path, MOBILE_THUMB_DEFAULT_MAX_PX);
         setGone(true);
       })
       .catch(() => {
         if (!cancelled) {
-          MOBILE_IMG_MISSING.add(cacheKey);
+          markMobileThumbnailMissing(deviceId, path, MOBILE_THUMB_DEFAULT_MAX_PX);
           setGone(true);
         }
       });
     return () => {
       cancelled = true;
+      req.cancel();
     };
-  }, [agentKey, cacheKey, deviceId, path]);
+  }, [agentKey, deviceId, path]);
 
   if (gone) return null;
   const name = path.split(/[\\/]/).filter(Boolean).pop() || path;
@@ -407,7 +434,11 @@ const MobileInlineImageThumb = memo(function MobileInlineImageThumb({
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={`查看图片 ${name}`}
-      onPress={() => subs?.onOpenFile?.(toParsedFileTarget(path))}
+      onPress={() => {
+        const siblingImages =
+          galleryPaths && galleryPaths.length > 1 ? galleryPaths.map((gp) => toParsedFileTarget(gp)) : undefined;
+        subs?.onOpenFile?.(toParsedFileTarget(path), siblingImages ? { siblingImages } : undefined);
+      }}
       style={({ pressed }) => ({
         width: size,
         height: size,
@@ -687,13 +718,34 @@ const UserBubble = memo(function UserBubble({
       {pictures?.length ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: space.xs }}>
           {pictures.map((uri, i) => (
-            <Image key={i} source={{ uri }} accessibilityLabel={`发送的第 ${i + 1} 张图片`} style={{ width: 68, height: 68, borderRadius: radius.sm, backgroundColor: p.surface2 }} />
+            <Pressable
+              key={i}
+              accessibilityRole="button"
+              accessibilityLabel={`预览发送的第 ${i + 1} 张图片`}
+              onPress={() =>
+                subs?.onOpenLightbox?.(
+                  pictures.map((u, idx) => ({
+                    id: `sent-pic-${idx}`,
+                    name: `图片 ${idx + 1}`,
+                    uri: u,
+                  })),
+                  i,
+                )
+              }
+              style={({ pressed }) => ({ opacity: pressed ? 0.8 : 1 })}
+            >
+              <Image
+                source={{ uri }}
+                accessibilityLabel={`发送的第 ${i + 1} 张图片`}
+                style={{ width: 68, height: 68, borderRadius: radius.sm, backgroundColor: p.surface2 }}
+              />
+            </Pressable>
           ))}
         </View>
       ) : remoteImagePaths.length > 0 && subs?.deviceId && subs?.agentKey ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: space.xs }}>
           {remoteImagePaths.map((imgPath) => (
-            <MobileInlineImageThumb key={imgPath} path={imgPath} size={68} />
+            <MobileInlineImageThumb key={imgPath} path={imgPath} size={68} galleryPaths={remoteImagePaths} />
           ))}
         </View>
       ) : nonVideoLines.length > 0 ? (
@@ -782,7 +834,8 @@ const SubCtx = createContext<{
   agentKey?: string;
   deviceId?: string;
   onSwitchToTerminal?: () => void;
-  onOpenFile?: (target: ParsedFileTarget) => void;
+  onOpenFile?: (target: ParsedFileTarget, meta?: { siblingImages?: ParsedFileTarget[] }) => void;
+  onOpenLightbox?: (items: MobileLightboxItem[], index: number) => void;
   onLinkPress?: (url: string) => boolean;
   onRewindToMessage?: (eventId: string) => void;
 } | null>(null);
@@ -990,7 +1043,7 @@ const AssistantBlock = memo(function AssistantBlock({
       {inlineImages.length > 0 ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs, paddingLeft: 2 }}>
           {inlineImages.map((imgPath) => (
-            <MobileInlineImageThumb key={imgPath} path={imgPath} size={84} />
+            <MobileInlineImageThumb key={imgPath} path={imgPath} size={84} galleryPaths={inlineImages} />
           ))}
         </View>
       ) : null}
@@ -2038,7 +2091,7 @@ export function ChatView({
   childCount?: number;
   trail?: Crumb[];
   onSwitchToTerminal?: () => void;
-  onOpenFile?: (target: ParsedFileTarget) => void;
+  onOpenFile?: (target: ParsedFileTarget, meta?: { siblingImages?: ParsedFileTarget[] }) => void;
   onRewindToMessage?: (eventId: string) => void;
 }) {
   if (agent.isShell && !agent.sessionKey && !sub) {
@@ -2233,7 +2286,7 @@ function SessionChatView({
   childCount?: number;
   trail?: Crumb[];
   onSwitchToTerminal?: () => void;
-  onOpenFile?: (target: ParsedFileTarget) => void;
+  onOpenFile?: (target: ParsedFileTarget, meta?: { siblingImages?: ParsedFileTarget[] }) => void;
   onRewindToMessage?: (eventId: string) => void;
 }) {
   const p = usePalette();
@@ -2634,6 +2687,11 @@ function SessionChatView({
   const trailRef = useRef(trail);
   trailRef.current = trail;
   const openSubCb = useCallback((s: SubSession) => openSub(agent.key, trailRef.current, s), [agent.key]);
+  const [lightboxState, setLightboxState] = useState<{ items: MobileLightboxItem[]; index: number } | null>(null);
+  const openLightboxCb = useCallback((items: MobileLightboxItem[], index: number) => {
+    if (!items.length) return;
+    setLightboxState({ items, index });
+  }, []);
   const subCtx = useMemo(() => {
     const byCall = new Map<string, SubSession>();
     for (const s of kids.data?.sessions ?? []) if (s.parentCall) byCall.set(s.parentCall, s);
@@ -2644,10 +2702,11 @@ function SessionChatView({
       deviceId: agent.deviceId,
       onSwitchToTerminal,
       onOpenFile,
+      onOpenLightbox: openLightboxCb,
       onLinkPress: handleLinkPress,
       onRewindToMessage,
     };
-  }, [kids.data?.sessions, agent.key, agent.deviceId, openSubCb, onSwitchToTerminal, onOpenFile, handleLinkPress, onRewindToMessage]);
+  }, [kids.data?.sessions, agent.key, agent.deviceId, openSubCb, onSwitchToTerminal, onOpenFile, openLightboxCb, handleLinkPress, onRewindToMessage]);
 
   const events = useMemo(() => combineOlderAndLiveEvents(older, liveEvents), [older, liveEvents]);
   useEffect(() => {
@@ -3221,6 +3280,13 @@ function SessionChatView({
           duration={2800}
           bottom={24}
           onDismiss={() => setCapped(false)}
+        />
+        <MobileLightboxModal
+          visible={lightboxState !== null}
+          items={lightboxState?.items ?? []}
+          index={lightboxState?.index ?? 0}
+          onIndexChange={(next) => setLightboxState((prev) => (prev ? { ...prev, index: next } : null))}
+          onClose={() => setLightboxState(null)}
         />
       </View>
     </SubCtx.Provider>

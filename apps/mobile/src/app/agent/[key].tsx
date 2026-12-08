@@ -21,7 +21,7 @@ import { safeDecodeAgentKey } from "../../lib/chatSessionState";
 import { Mascot } from "../../components/Mascot";
 import { CuteIcon } from "../../components/icons";
 import type { ParsedFileTarget } from "../../lib/fileLinks";
-import { agentTitle, basename, money, relTime } from "../../lib/format";
+import { agentTitle, basename, canUseMobileChatUi, money, relTime } from "../../lib/format";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { parseTrail, SUB_STATUS, type Crumb } from "../../lib/subnav";
 import { bumpKeyboardShowSeq, useKeyboardState } from "../../lib/useKeyboardState";
@@ -131,11 +131,25 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   const mobileUiV3 = useSettings((s) => s.mobileUiV3);
   const agentsByHost = useLive((s) => s.agents);
   const devices = useLive((s) => s.devices);
-  const [tab, setTab] = useState<Tab>(initialTab ?? (agent.isShell ? "terminal" : "chat"));
+  const chatAllowed = canUseMobileChatUi(agent as Agent & { exitedToShell?: boolean });
+  const [tab, setTab] = useState<Tab>(
+    !chatAllowed ? (initialTab && initialTab !== "chat" ? initialTab : "terminal") : (initialTab ?? "chat"),
+  );
+  useEffect(() => {
+    if (!chatAllowed && tab === "chat") setTab("terminal");
+  }, [chatAllowed, tab]);
   const [chatVisited, setChatVisited] = useState(tab === "chat");
   const [termVisited, setTermVisited] = useState(tab === "terminal");
   const [filesVisited, setFilesVisited] = useState(tab === "files");
   const [fileTarget, setFileTarget] = useState<ParsedFileTarget | null>(null);
+  const [fileGallery, setFileGallery] = useState<ParsedFileTarget[]>([]);
+  const handleOpenFile = useCallback(
+    (nextTarget: ParsedFileTarget, meta?: { siblingImages?: ParsedFileTarget[] }) => {
+      setFileTarget(nextTarget);
+      setFileGallery(meta?.siblingImages ?? []);
+    },
+    [],
+  );
   const [jumpDir, setJumpDir] = useState<{ path: string; seq: number } | null>(null);
   const [rewindRequest, setRewindRequest] = useState<{ eventId: string; seq: number } | null>(null);
   const [v3MenuOpen, setV3MenuOpen] = useState(false);
@@ -158,7 +172,10 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   }, [tab]);
   const subs = agent.subagents ?? 0;
   const ports = agent.listeningPorts ?? [];
-  const runtimeTotal = ports.length + subs;
+  const runtimeSnap = (agent as Agent & { runtime?: { processes?: unknown[]; todoList?: { items?: unknown[] } } }).runtime;
+  const procCount = runtimeSnap?.processes?.length ?? 0;
+  const todoCount = runtimeSnap?.todoList?.items?.length ?? 0;
+  const runtimeTotal = ports.length + subs + procCount + todoCount;
   const showRuntimeTab = runtimeTotal > 0;
   const switcherAgents = useMemo(() => {
     const list = allAgents(agentsByHost).filter((a) => !a.isShell || a.key === agent.key);
@@ -187,7 +204,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   const good = statusColors("working", p);
   // Four or five tabs stay compact without icons so every label fits cleanly on a phone.
   const buttons: { value: Tab; label: string }[] = [
-    { value: "chat", label: "对话" },
+    ...(chatAllowed ? [{ value: "chat" as const, label: "对话" }] : []),
     { value: "terminal", label: "终端" },
     { value: "files", label: "文件" },
     ...(showRuntimeTab ? [{ value: "subs" as const, label: `实例(${runtimeTotal})` }] : []),
@@ -196,11 +213,13 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
 
   const v3MenuActions: SheetAction[] = useMemo(() => {
     const list: SheetAction[] = [
-      { key: "tab-chat", label: "对话", sub: tab === "chat" ? "当前视图" : "返回消息对话流", icon: "message-text-outline", onPress: () => setTab("chat") },
+      ...(chatAllowed
+        ? [{ key: "tab-chat", label: "对话", sub: tab === "chat" ? "当前视图" : "返回消息对话流", icon: "message-text-outline" as const, onPress: () => setTab("chat") }]
+        : []),
       { key: "tab-term", label: "终端", sub: tab === "terminal" ? "当前视图" : "查看实时终端画面", icon: "console", onPress: () => setTab("terminal") },
       { key: "tab-files", label: "文件", sub: tab === "files" ? "当前视图" : "浏览项目工作区文件", icon: "folder-outline", onPress: () => setTab("files") },
       ...(showRuntimeTab
-        ? [{ key: "tab-subs", label: `实例 (${runtimeTotal})`, sub: "子代理与监听端口", icon: "source-branch" as const, onPress: () => setTab("subs") }]
+        ? [{ key: "tab-subs", label: `实例 (${runtimeTotal})`, sub: "任务、进程、监听端口与子代理", icon: "source-branch" as const, onPress: () => setTab("subs") }]
         : []),
       { key: "tab-info", label: "信息", sub: "会话参数、目录与费用", icon: "information-outline", onPress: () => setTab("info") },
       {
@@ -434,7 +453,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
                 bottomInset={0}
                 childCount={subs}
                 onSwitchToTerminal={() => setTab("terminal")}
-                onOpenFile={setFileTarget}
+                onOpenFile={handleOpenFile}
                 onRewindToMessage={handleRewindToMessage}
               />
             </View>
@@ -452,7 +471,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
                 active={tab === "files"}
                 jumpDir={jumpDir}
                 bottomInset={insets.bottom}
-                onOpenFile={setFileTarget}
+                onOpenFile={handleOpenFile}
               />
             </View>
           ) : null}
@@ -551,9 +570,15 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
         visible={fileTarget !== null}
         agent={agent}
         target={fileTarget}
-        onDismiss={() => setFileTarget(null)}
+        siblingImages={fileGallery}
+        onSelectTarget={setFileTarget}
+        onDismiss={() => {
+          setFileTarget(null);
+          setFileGallery([]);
+        }}
         onOpenFolder={(dirPath) => {
           setFileTarget(null);
+          setFileGallery([]);
           setJumpDir((prev) => ({ path: dirPath, seq: (prev?.seq ?? 0) + 1 }));
           setFilesVisited(true);
           setTab("files");

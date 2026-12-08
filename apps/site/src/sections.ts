@@ -72,6 +72,7 @@ export function initMarquee(): void {
     ["crosery", "Crosery Agent"],
     ["prime", "Prime Agent"],
     ["kodu", "Kodu"],
+    ["deveco", "DevEco Code"],
     ["shell", "Shell"],
   ];
   const m = $("#marquee")!;

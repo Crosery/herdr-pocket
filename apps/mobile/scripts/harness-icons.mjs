@@ -24,6 +24,7 @@ const LICENSED = {
   commandcode: "lobe-icons",
   copilot: "lobe-icons",
   cursor: "lobe-icons",
+  deveco: "original geometric mark (MIT)",
   devin: "lobe-icons",
   dsh: "lobe-icons (deepseek)",
   gemini: "lobe-icons",

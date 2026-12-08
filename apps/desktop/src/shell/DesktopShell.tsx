@@ -84,11 +84,19 @@ import { checkForUpdate } from "../lib/updates";
 import { agentSpace, allAgents, liveStore, settingsStore, spacedTitle, updateSettings, agentTitle } from "../lib/store";
 import { terminalOwnsCtrlK } from "../lib/termKeys";
 import { computeExactTerminalGrid } from "../lib/terminalGrid";
-import { trimSessionEventsCacheForBackground } from "../lib/sessionEventsCache";
+import { listCachedSessionEvents, trimSessionEventsCacheForBackground } from "../lib/sessionEventsCache";
 import { releaseInactiveWebglOnHide } from "../lib/terminalWebglPool";
 import { getTerminalThemeSpec, resolveTerminalAppearance } from "../lib/terminalTheme";
-import { GROUP_RANK, lastChange, listGroup } from "./agentInfo";
-import { buildPaletteAgentEntries, PALETTE_TAB_GROUP } from "./paletteAgents";
+import { canUseChatUi, GROUP_RANK, lastChange, listGroup } from "./agentInfo";
+import { searchCachedConversations } from "./fuzzySearch";
+import {
+  buildPaletteAgentEntries,
+  PALETTE_TAB_GROUP,
+  type PaletteContentHit,
+  type PaletteDeepSearchResult,
+  type PaletteDeepSearchScope,
+  type PaletteFileHit,
+} from "./paletteAgents";
 import { computeWorkspaceTopology, getAgentPlacement } from "./sidebarTopology";
 import {
   flushHostNow,
@@ -114,10 +122,12 @@ import {
   focusedLeafOfTab,
   focusPaneDirection,
   openAgentTab,
+  openFileTab,
   openNativeBrowserSpaceTab,
   openRecoveryModal,
   openSettingsFrame,
   openWebTab,
+  rebalanceTabSplits,
   renameSpaceInShellStore,
   replaceAgentTabInPlace,
   setActiveTab,
@@ -145,6 +155,10 @@ import { useModifierHoldHints } from "./useModifierHoldHints";
 import "../styles/shell.css";
 
 const EMPTY_TABS: ShellTab[] = [];
+const PALETTE_DEEP_SEARCH_TIMEOUT_MS = 2_500;
+const PALETTE_DEEP_SEARCH_PER_HOST_LIMIT = 12;
+const PALETTE_DEEP_SEARCH_MAX_RESULTS = 24;
+
 const EMPTY_PALETTE_ITEMS: PaletteItem[] = [];
 
 const FRAME_ITEMS: Array<{ id: FrameSection; label: string; icon: PaletteItem["icon"] }> = [
@@ -1133,6 +1147,17 @@ export function DesktopShell({
         },
       },
       {
+        id: "pane-rebalance",
+        group: "分屏",
+        label: "规整当前页签分屏（等分网格）",
+        icon: LayoutGrid,
+        terms: "rebalance grid equal area split pane 规整 等分 网格 分屏",
+        run: () => {
+          const ref = currentFocusedPane();
+          if (ref) rebalanceTabSplits(ref.tab.id);
+        },
+      },
+      {
         id: "pane-detach",
         group: "分屏",
         label: "拆分当前分屏为独立标签",
@@ -1348,10 +1373,12 @@ export function DesktopShell({
   function toggleFocusedAgentMode() {
     const ref = currentFocusedPane();
     if (!ref) return;
-    const leaf = focusedLeafOfTab(ref.tab);
-    if (leaf.content.kind !== "agent") return;
-    const cur = leaf.content.mode ?? "term";
+    const content = focusedLeafOfTab(ref.tab).content;
+    if (content.kind !== "agent") return;
+    const targetAgent = allAgents(liveStore.get().agents).find((a) => a.key === content.agentKey);
+    const cur = content.mode ?? "term";
     const next = cur === "chat" ? "term" : "chat";
+    if (next === "chat" && !canUseChatUi(targetAgent)) return;
     logAction("ui", "ui.mode", { mode: next, via: "shortcut" });
     setPaneAgentMode(ref.tab.id, ref.paneId, next);
   }
@@ -1692,6 +1719,160 @@ export function DesktopShell({
     [spawnTerminalNow],
   );
 
+  const cachedContentSearch = useCallback(
+    (query: string): PaletteContentHit[] => {
+      const cached = listCachedSessionEvents();
+      if (cached.length === 0) return [];
+      const live = liveStore.get();
+      const localHostId = localHostIdStore.get();
+      const byAgentKey = new Map(allAgents(live.agents).map((a) => [a.key, a] as const));
+      const entries = cached.map((c) => {
+        const a = byAgentKey.get(c.agentKey);
+        const deviceId = a?.deviceId ?? c.agentKey.split("/")[0] ?? "";
+        const isLocal = Boolean(localHostId && deviceId === localHostId);
+        const deviceLabel = isLocal ? "本机" : (live.devices[deviceId]?.name?.trim() || deviceId || "远程");
+        return {
+          agentKey: c.agentKey,
+          sessionKey: c.sessionKey,
+          deviceId,
+          deviceLabel,
+          isLocal,
+          harness: a?.harness || "agent",
+          title: a ? agentTitle(a) : c.sessionKey,
+          spaceName: a ? agentSpace(a) : null,
+          cwd: a?.cwd,
+          events: c.events,
+        };
+      });
+      return searchCachedConversations(query, entries, PALETTE_DEEP_SEARCH_PER_HOST_LIMIT).map((hit) => ({
+        id: hit.id,
+        agentKey: hit.agentKey,
+        deviceId: hit.deviceId,
+        deviceLabel: hit.deviceLabel,
+        isLocal: hit.isLocal,
+        sessionKey: hit.sessionKey,
+        harness: hit.harness,
+        title: hit.title,
+        spaceName: hit.spaceName,
+        cwd: hit.cwd,
+        eventId: hit.eventId,
+        eventKind: hit.eventKind,
+        snippet: hit.snippet,
+        ts: hit.ts,
+        score: hit.score,
+        source: "cache" as const,
+        run: () => {
+          if (!hit.agentKey) return;
+          const target = byAgentKey.get(hit.agentKey);
+          openAgentTab(hit.agentKey, canUseChatUi(target) ? "chat" : "term", { trigger: "shortcut" });
+        },
+      }));
+    },
+    [],
+  );
+
+  const handleDeepPaletteSearch = useCallback(
+    async (
+      query: string,
+      opts: { scope: PaletteDeepSearchScope; signal: AbortSignal },
+    ): Promise<PaletteDeepSearchResult> => {
+      const startedAt = performance.now();
+      const live = liveStore.get();
+      const localHostId = localHostIdStore.get();
+      const onlineHostIds = Object.values(live.devices)
+        .filter((d) => d.kind === "host" && d.online)
+        .map((d) => d.id);
+      if (onlineHostIds.length === 0) {
+        return { contentHits: [], fileHits: [], elapsedMs: 0, engine: "offline" };
+      }
+
+      const byAgentKey = new Map(allAgents(live.agents).map((a) => [a.key, a] as const));
+      const allContent: PaletteContentHit[] = [];
+      const allFiles: PaletteFileHit[] = [];
+      const engines = new Set<string>();
+      let partial = false;
+
+      await Promise.all(
+        onlineHostIds.map(async (hostId) => {
+          if (opts.signal.aborted) return;
+          try {
+            const res = await rpcCall(
+              hostId,
+              "palette.search",
+              { q: query, scope: opts.scope, limit: PALETTE_DEEP_SEARCH_PER_HOST_LIMIT },
+              PALETTE_DEEP_SEARCH_TIMEOUT_MS,
+            );
+            if (opts.signal.aborted) return;
+            if (res.engine && res.engine !== "empty" && res.engine !== "none") engines.add(res.engine);
+            const isLocal = Boolean(localHostId && hostId === localHostId);
+            const deviceLabel = isLocal ? "本机" : (live.devices[hostId]?.name?.trim() || hostId);
+
+            for (const ch of res.contentHits ?? []) {
+              const target = ch.agentKey ? byAgentKey.get(ch.agentKey) : undefined;
+              allContent.push({
+                id: `remote:${hostId}:${ch.sessionKey}:${ch.eventId ?? ch.snippet.slice(0, 24)}`,
+                agentKey: ch.agentKey,
+                deviceId: hostId,
+                deviceLabel,
+                isLocal,
+                sessionKey: ch.sessionKey,
+                harness: ch.harness || target?.harness || "agent",
+                title: ch.title || (target ? agentTitle(target) : ch.sessionKey),
+                spaceName: target ? agentSpace(target) : null,
+                cwd: ch.cwd || target?.cwd,
+                eventId: ch.eventId,
+                eventKind: ch.eventKind,
+                snippet: ch.snippet,
+                ts: ch.ts,
+                score: ch.score,
+                source: ch.source === "live_rg" ? "live" : "uniflo",
+                run: () => {
+                  if (ch.agentKey && byAgentKey.has(ch.agentKey)) {
+                    openAgentTab(ch.agentKey, canUseChatUi(target) ? "chat" : "term", { trigger: "shortcut" });
+                  } else {
+                    toast(`历史会话「${ch.title || ch.sessionKey}」当前未在运行中`);
+                  }
+                },
+              });
+            }
+
+            for (const fh of res.fileHits ?? []) {
+              const absPath = fh.root ? `${fh.root.replace(/[\\/]+$/, "")}/${fh.relPath}` : fh.relPath;
+              allFiles.push({
+                id: `file:${hostId}:${fh.agentKey}:${fh.relPath}`,
+                deviceId: hostId,
+                deviceLabel,
+                isLocal,
+                agentKey: fh.agentKey,
+                path: absPath,
+                relPath: fh.relPath,
+                cwd: fh.root,
+                score: fh.score,
+                run: () => {
+                  openFileTab(fh.agentKey, fh.relPath, fh.name, { absPath });
+                },
+              });
+            }
+          } catch {
+            partial = true;
+          }
+        }),
+      );
+
+      allContent.sort((a, b) => b.score - a.score || (b.ts ?? 0) - (a.ts ?? 0));
+      allFiles.sort((a, b) => b.score - a.score || a.relPath.localeCompare(b.relPath));
+
+      return {
+        contentHits: allContent.slice(0, PALETTE_DEEP_SEARCH_MAX_RESULTS),
+        fileHits: allFiles.slice(0, PALETTE_DEEP_SEARCH_MAX_RESULTS),
+        elapsedMs: Math.max(1, Math.round(performance.now() - startedAt)),
+        engine: [...engines].join("+") || "fzf",
+        partial,
+      };
+    },
+    [toast],
+  );
+
   return (
     <div
       className={`v3${collapsed ? " collapsed" : ""}`}
@@ -1721,7 +1902,13 @@ export function DesktopShell({
         <ShellStatus onConnectRelay={onConnectRelay} />
       </div>
 
-      <Palette mode={palette} onClose={() => setPalette(false)} items={items} />
+      <Palette
+        mode={palette}
+        onClose={() => setPalette(false)}
+        items={items}
+        cachedContentSearch={cachedContentSearch}
+        onDeepSearch={handleDeepPaletteSearch}
+      />
       {browserHubOpen ? <BrowserSpacesHub /> : null}
       <AiBrowserPluginNotice />
       <SessionRecoveryModal />

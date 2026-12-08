@@ -338,6 +338,11 @@ export interface ParsedMessageVideoSegments {
 
 /** A path segment elided by an agent (`.../x.png`, `a/.../b.png`, `wxacode/...png`, `…/x.png`). */
 const ELLIPSIS_SEGMENT_RE = /(?:^|[\\/])(?:\.{3,}|…)/;
+/** Ellipsis anywhere inside a path or filename (`a...b.png`, `shot….jpg`). */
+const ELLIPSIS_ANYWHERE_RE = /\.{3,}|…/;
+/** Numeric or single-letter range pseudo-paths (`profile/default-avatar/01..08.jpg`, `img_1..5.png`, `1..10.mp4`, `frame01..frame08.jpg`, `a..z.png`), while preserving `../up/c.png`. */
+const RANGE_PSEUDO_PATH_RE =
+  /(?:\d+\.\.(?:[A-Za-z_-]*\d+)|(?:^|[^A-Za-z0-9])[A-Za-z]\.\.[A-Za-z](?=[^A-Za-z0-9]|$))/;
 /** Paths that live on an Android device / emulator, never on the host computer. */
 const DEVICE_PATH_RE = /^\/(?:data\/local\/tmp|data\/data|data\/user|sdcard|storage\/emulated|storage\/self|mnt\/sdcard)(?:\/|$)/i;
 /** HTTP API routes quoted in prose (`/v1/public/...png`, `/api/x.png`): not files on disk. */
@@ -376,6 +381,8 @@ export function isRenderableVideoTarget(target: string): boolean {
   const t = /^file:\/\//i.test(target) ? normalizeFileUriPath(target) : target;
   if (!VIDEO_EXT_RE.test(t)) return false;
   if (ELLIPSIS_SEGMENT_RE.test(t)) return false;
+  if (ELLIPSIS_ANYWHERE_RE.test(t)) return false;
+  if (RANGE_PSEUDO_PATH_RE.test(t)) return false;
   if (DEVICE_PATH_RE.test(t)) return false;
   if (API_ROUTE_RE.test(t)) return false;
   if (GLOB_OR_TEMPLATE_PATH_RE.test(t)) return false;
@@ -653,6 +660,8 @@ export function parseMessageVideoSegments(
 export function isRenderableImageTarget(target: string): boolean {
   const t = /^file:\/\//i.test(target) ? normalizeFileUriPath(target) : target;
   if (ELLIPSIS_SEGMENT_RE.test(t)) return false;
+  if (ELLIPSIS_ANYWHERE_RE.test(t)) return false;
+  if (RANGE_PSEUDO_PATH_RE.test(t)) return false;
   if (DEVICE_PATH_RE.test(t)) return false;
   if (API_ROUTE_RE.test(t)) return false;
   if (GLOB_OR_TEMPLATE_PATH_RE.test(t)) return false;

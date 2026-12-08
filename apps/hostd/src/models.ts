@@ -2,16 +2,19 @@ import { execFile } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
-  readdirSync,
   readFileSync,
   statSync,
   writeFileSync,
 } from "node:fs";
+import { readdir, stat } from "node:fs/promises";
+import { chooseVisible } from "./modelPicker.ts";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   OMP_MODEL_ROLES,
+  getBuiltinSlashCommands,
+  isKnownAgentHarness,
   buildHarnessSwitchCommands,
   clampThinkingLevel,
   extractModelExplicitEffort,
@@ -1607,21 +1610,21 @@ function sessionSearchRoots(homeDir: string, harnessHint: string): string[] {
   return all;
 }
 
-function findAntigravityTranscriptPath(id: string, homeDir: string): string | undefined {
+async function findAntigravityTranscriptPath(id: string, homeDir: string): Promise<string | undefined> {
   const brainDir = join(homeDir, ".gemini", "antigravity-cli", "brain");
   const direct = join(brainDir, id, ".system_generated", "logs", "transcript.jsonl");
   try {
-    if (existsSync(direct) && statSync(direct).isFile()) return direct;
+    if ((await stat(direct)).isFile()) return direct;
   } catch {
     /* ignore */
   }
-  if (!existsSync(brainDir)) return undefined;
+
   let dirNames: string[];
   if (brainDirCache && brainDirCache.root === brainDir && Date.now() - brainDirCache.at < BRAIN_DIR_CACHE_MS) {
     dirNames = brainDirCache.dirs;
   } else {
     try {
-      dirNames = readdirSync(brainDir, { withFileTypes: true })
+      dirNames = (await readdir(brainDir, { withFileTypes: true }))
         .filter((ent) => ent.isDirectory())
         .map((ent) => ent.name);
       brainDirCache = { root: brainDir, at: Date.now(), dirs: dirNames };
@@ -1637,7 +1640,7 @@ function findAntigravityTranscriptPath(id: string, homeDir: string): string | un
     if (!isMatch) continue;
     const cand = join(brainDir, dirName, ".system_generated", "logs", "transcript.jsonl");
     try {
-      const st = statSync(cand);
+      const st = await stat(cand);
       if (st.isFile()) matches.push({ path: cand, mtime: st.mtimeMs });
     } catch {
       /* ignore */
@@ -1648,11 +1651,11 @@ function findAntigravityTranscriptPath(id: string, homeDir: string): string | un
   return matches[0]!.path;
 }
 
-function findSessionJsonlPath(sessionKey: string, harnessHint: string, homeDir: string): string | undefined {
+async function findSessionJsonlPath(sessionKey: string, harnessHint: string, homeDir: string): Promise<string | undefined> {
   const colon = sessionKey.indexOf(":");
   const prefix = colon >= 0 ? sessionKey.slice(0, colon).trim() : "";
   const id = (colon >= 0 ? sessionKey.slice(colon + 1) : sessionKey).trim();
-  if (!id || id.length < 4) return undefined;
+  if (id.length < 4 || !/^[a-z0-9_-]+$/i.test(id)) return undefined;
 
   const cacheKey = `${resolve(homeDir)}\0${harnessHint || prefix}\0${sessionKey}`;
   const now = Date.now();
@@ -1681,18 +1684,18 @@ function findSessionJsonlPath(sessionKey: string, harnessHint: string, homeDir: 
   const hNorm = normHarnessKey(harnessHint || prefix);
   if (hNorm === "antigravity" || prefix.toLowerCase() === "antigravity" || prefix.toLowerCase() === "agy") {
     checkedAgy = true;
-    const agyHit = findAntigravityTranscriptPath(id, homeDir);
+    const agyHit = await findAntigravityTranscriptPath(id, homeDir);
     if (agyHit) return remember(agyHit);
   }
 
   const exactMatches: Array<{ path: string; mtime: number }> = [];
   const prefixMatches: Array<{ path: string; mtime: number }> = [];
 
-  const walk = (dir: string, depth: number) => {
-    if (depth > 4 || !existsSync(dir)) return;
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    if (depth > 4) return;
     let entries;
     try {
-      entries = readdirSync(dir, { withFileTypes: true });
+      entries = await readdir(dir, { withFileTypes: true });
     } catch {
       return;
     }
@@ -1700,7 +1703,7 @@ function findSessionJsonlPath(sessionKey: string, harnessHint: string, homeDir: 
       if (ent.name === ".git" || ent.name === "node_modules") continue;
       const full = join(dir, ent.name);
       if (ent.isDirectory()) {
-        walk(full, depth + 1);
+        await walk(full, depth + 1);
         continue;
       }
       if (!ent.name.endsWith(".jsonl") || ent.name === "changes.jsonl") continue;
@@ -1716,7 +1719,7 @@ function findSessionJsonlPath(sessionKey: string, harnessHint: string, homeDir: 
         (lowerName.startsWith(lowerId) || lowerName.includes(`_${lowerId}`) || lowerName.includes(`-${lowerId}`));
       if (!isExact && !isPrefix) continue;
       try {
-        const mtime = statSync(full).mtimeMs;
+        const mtime = (await stat(full)).mtimeMs;
         (isExact ? exactMatches : prefixMatches).push({ path: full, mtime });
       } catch {
         /* ignore unreadable */
@@ -1725,14 +1728,14 @@ function findSessionJsonlPath(sessionKey: string, harnessHint: string, homeDir: 
   };
 
   for (const root of sessionSearchRoots(homeDir, harnessHint || prefix)) {
-    walk(root, 0);
+    await walk(root, 0);
   }
   const pool = exactMatches.length ? exactMatches : prefixMatches;
   if (pool.length) {
     pool.sort((a, b) => b.mtime - a.mtime);
     return remember(pool[0]!.path);
   }
-  return remember(!checkedAgy && !hNorm ? findAntigravityTranscriptPath(id, homeDir) : undefined);
+  return remember(!checkedAgy && !hNorm ? await findAntigravityTranscriptPath(id, homeDir) : undefined);
 }
 
 /**
@@ -1759,7 +1762,7 @@ export async function readSessionLiveModelAndThinking(opts: {
     }
   }
   if (!filePath && opts.sessionKey?.trim()) {
-    filePath = findSessionJsonlPath(opts.sessionKey.trim(), opts.harness ?? "", home);
+    filePath = await findSessionJsonlPath(opts.sessionKey.trim(), opts.harness ?? "", home);
   }
   if (!filePath) return {};
 
@@ -1813,13 +1816,15 @@ export async function getAgentModels(
     refreshOmpCatalog?: () => Promise<AgentModelOption[]>;
     readTerminalTail?: () => Promise<string>;
     homeDir?: string;
+    /** The host requests exact current-state observations, not defaults inferred from catalogs. */
+    onObserved?: (selection: { currentModel?: string; currentThinking?: string }) => void;
     currentModelOverride?: string;
     currentThinkingOverride?: string;
     sessionSourcePath?: string;
     hasReasoningEvents?: boolean;
   } = {},
 ): Promise<AgentModelsResult> {
-  const canSwitch = !agent.isShell && (agent.source === "hc" || agent.source === "herdr");
+  const canSwitch = !agent.isShell && !agent.exitedToShell && isKnownAgentHarness(agent.harness) && (agent.source === "hc" || agent.source === "herdr");
   const reason = agent.isShell
     ? "普通终端不支持切换模型"
     : agent.source === "uniflo"
@@ -1958,20 +1963,21 @@ export async function getAgentModels(
     (liveOpt !== undefined && liveOpt.thinkingLevels !== undefined && liveOpt.thinkingLevels.length === 0) ||
     (liveModel ? isNonReasoningModelName(liveModel) : false);
 
-  const preferClaudeLiveScreen = hNorm === "claude" && !opts.currentModelOverride?.trim();
+  const preferClaudeLiveScreen = !!opts.onObserved || (hNorm === "claude" && !opts.currentModelOverride?.trim());
   if (!agent.isShell && opts.readTerminalTail && (preferClaudeLiveScreen || !liveModel || (!liveThinking && !liveIsNonReasoning))) {
     const screenText = await opts.readTerminalTail().catch(() => "");
-    if (screenText) {
+    if (screenText && !endsInPanel(screenText)) {
       const termParsed = parseTerminalModelAndThinking(agent.harness, screenText, combinedCatalog);
       if (termParsed.currentModel && (!liveModel || preferClaudeLiveScreen)) {
         liveModel = termParsed.currentModel;
       }
-      if (termParsed.currentThinking && (!liveThinking || (preferClaudeLiveScreen && !opts.currentThinkingOverride?.trim()))) {
+      if (termParsed.currentThinking && (!liveThinking || (preferClaudeLiveScreen && (!opts.currentThinkingOverride?.trim() || !!opts.onObserved)))) {
         liveThinking = termParsed.currentThinking;
       }
     }
   }
 
+  opts.onObserved?.({ currentModel: liveModel, currentThinking: liveThinking });
   const currentModel = liveModel || (hNorm === "omp" ? ompLocal.defaultModel : undefined) || undefined;
   const inferred = inferAgentModelAndThinking(agent.harness, currentModel, {
     hasReasoningEvents: opts.hasReasoningEvents,
@@ -2129,40 +2135,6 @@ export async function getAgentModels(
   };
 }
 
-function updateTomlKey(filePath: string, key: string, value: string): boolean {
-  if (!existsSync(filePath)) return false;
-  const raw = readFileSync(filePath, "utf8");
-  const escaped = JSON.stringify(value);
-  const re = new RegExp(`^(\\s*${key}\\s*=\\s*)([^\\r\\n]+)`, "m");
-  let next: string;
-  if (re.test(raw)) {
-    next = raw.replace(re, `$1${escaped}`);
-  } else {
-    const firstSection = raw.search(/^\[/m);
-    const line = `${key} = ${escaped}\n`;
-    next = firstSection >= 0 ? `${raw.slice(0, firstSection)}${line}${raw.slice(firstSection)}` : `${line}${raw}`;
-  }
-  writeFileSync(filePath, next, "utf8");
-  return true;
-}
-
-function updateJsonObjectField(filePath: string, patch: (obj: Record<string, unknown>) => void): boolean {
-  try {
-    let obj: Record<string, unknown> = {};
-    if (existsSync(filePath)) {
-      const parsed = JSON.parse(readFileSync(filePath, "utf8"));
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) obj = parsed as Record<string, unknown>;
-    } else {
-      mkdirSync(dirname(filePath), { recursive: true });
-    }
-    patch(obj);
-    writeFileSync(filePath, `${JSON.stringify(obj, null, 2)}\n`, "utf8");
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export interface SwitchTransport {
@@ -2173,6 +2145,7 @@ export interface SwitchTransport {
     snapshotText: (address: string, lines?: number) => Promise<string>;
   };
   herdr?: {
+    read?: (localId: string, lines: number) => Promise<{ text: string }>;
     send: (localId: string, text: string, enter?: boolean) => Promise<void>;
     keys: (localId: string, keys: string[]) => Promise<void>;
   };
@@ -2186,6 +2159,11 @@ export async function setAgentModelAndThinking(
   opts: { modelId?: string; thinkingLevel?: string; roleSlot?: OmpModelRole },
   transport: SwitchTransport,
 ): Promise<{ currentModel?: string; currentThinking?: string; modelRoles?: Record<string, string>; note?: string }> {
+  if (agent.exitedToShell || !isKnownAgentHarness(agent.harness) || (agent.source === "herdr" && !transport.herdr)) throw new Error("当前程序不支持切换模型");
+  for (const value of [opts.modelId, opts.thinkingLevel]) {
+    if (value !== undefined && (typeof value !== "string" || value.length > 512 || /[\x00-\x1f\x7f]/.test(value))) throw new Error("无效模型或思考等级");
+  }
+  if (opts.roleSlot && !OMP_MODEL_ROLES.includes(opts.roleSlot)) throw new Error("未知角色槽");
   const rawModelId = opts.modelId?.trim() || undefined;
   const rawThinkingLevel = opts.thinkingLevel?.trim().toLowerCase() || undefined;
   const roleSlot = opts.roleSlot;
@@ -2274,119 +2252,27 @@ export async function setAgentModelAndThinking(
   if (hNorm === "gemini" && thinkingLevel) {
     const targetModel = modelId || agent.model || "";
     if (!/-(low|medium|high)$/i.test(targetModel)) {
-      const saved = updateJsonObjectField(join(home, ".gemini", "settings.json"), (obj) => {
-        const cur = obj.thinkingConfig && typeof obj.thinkingConfig === "object" ? (obj.thinkingConfig as Record<string, unknown>) : {};
-        obj.thinkingConfig = { ...cur, thinkingLevel };
-      });
-      if (modelId && plan.commands.length) {
-        await sendLine(plan.commands[0]!);
-      }
-      return {
-        ...(modelId ? { currentModel: modelId } : {}),
-        currentThinking: thinkingLevel,
-        note: saved
-          ? `已写入 Gemini 思考等级（${thinkingLevel}），将在下一次启动生效`
-          : "Gemini CLI 思考等级通常随模型名后缀（如 -high/-medium）切换",
-      };
+      throw new Error("该 Gemini 模型不支持在当前会话单独设置思考等级，未更改全局配置");
     }
   }
 
-  if (hNorm === "opencode") {
-    if (modelId) {
-      updateJsonObjectField(join(home, ".config", "opencode", "opencode.json"), (obj) => {
-        obj.model = modelId;
-      });
-      if (agent.source === "hc") {
-        await sendLine("/models");
-        await wait(260);
-        await transport.hc.input(agent.localId, modelId);
-        await wait(160);
-        await sendKeys(["enter"]);
-        await wait(260);
-        const scr = await transport.hc.snapshotText(agent.localId, 0);
-        if (endsInPanel(scr)) await sendKeys(["esc"]);
-      }
-    }
-    if (thinkingLevel) {
-      await sendKeys(["ctrl+t"]);
-    }
-    return {
-      ...(modelId ? { currentModel: modelId } : {}),
-      ...(thinkingLevel ? { currentThinking: thinkingLevel } : {}),
-      ...(modelId && agent.source !== "hc" ? { note: "已写入 opencode.json 默认模型" } : {}),
-    };
+  const readPicker = () => agent.source === "hc" ? transport.hc.snapshotText(agent.localId, 0) : transport.herdr?.read?.(agent.localId, 0).then(r => r.text) ?? Promise.resolve("");
+  const builtin = getBuiltinSlashCommands(agent.harness);
+  const modelCmd = builtin.find(c => c.name === "/model");
+  const panelOnly = hNorm === "codex" || hNorm === "dsh" || hNorm === "opencode" || hNorm === "factory" || (!modelCmd?.argHint && hNorm !== "omp" && hNorm !== "amp");
+  if (panelOnly && (modelId || hNorm === "codex" || hNorm === "dsh")) {
+    // Never write a process-global default to stand in for a live instance change.
+    if (thinkingLevel && !["codex", "dsh", "factory"].includes(hNorm)) throw new Error("该选择器没有可精确寻址的思考档位");
+    if (!modelId && !agent.model) throw new Error("无法核实当前模型");
+    await sendLine(hNorm === "opencode" ? "/models" : "/model");
+    await chooseVisible("model", modelId ?? agent.model, readPicker, sendKeys);
+    if (hNorm === "codex" || hNorm === "dsh") await chooseVisible("effort", thinkingLevel, readPicker, sendKeys);
+    if (hNorm === "factory" && thinkingLevel) for (const cmd of plan.commands) await sendLine(cmd);
+    return { note: "已通过终端模型选择器提交" };
   }
-
-  if (hNorm === "codex") {
-    const cfgPath = join(home, ".codex", "config.toml");
-    let wroteToml = false;
-    if (modelId) wroteToml = updateTomlKey(cfgPath, "model", modelId) || wroteToml;
-    if (thinkingLevel) wroteToml = updateTomlKey(cfgPath, "model_reasoning_effort", thinkingLevel) || wroteToml;
-
-    if (agent.source === "hc") {
-      await sendLine("/model");
-      await wait(280);
-      if (modelId) {
-        await transport.hc.input(agent.localId, modelId);
-        await wait(180);
-      }
-      await sendKeys(["enter"]);
-      await wait(240);
-      if (thinkingLevel) {
-        await transport.hc.input(agent.localId, thinkingLevel);
-        await wait(140);
-      }
-      await sendKeys(["enter"]);
-      await wait(240);
-      const scr = await transport.hc.snapshotText(agent.localId, 0);
-      if (endsInPanel(scr)) await sendKeys(["esc"]);
-    }
-    return {
-      ...(modelId ? { currentModel: modelId } : {}),
-      ...(thinkingLevel ? { currentThinking: thinkingLevel } : {}),
-      ...(wroteToml ? { note: "已同步更新 Codex 配置" } : {}),
-    };
-  }
-
-  if (hNorm === "factory" || hNorm === "dsh") {
-    if (plan.commands.length) {
-      for (const cmd of plan.commands) {
-        await sendLine(cmd);
-        await wait(180);
-      }
-    }
-    if (modelId && agent.source === "hc") {
-      await sendLine("/model");
-      await wait(280);
-      await transport.hc.input(agent.localId, modelId);
-      await wait(160);
-      await sendKeys(["enter"]);
-      await wait(240);
-      if (thinkingLevel && hNorm === "dsh") {
-        await transport.hc.input(agent.localId, thinkingLevel);
-        await wait(140);
-        await sendKeys(["enter"]);
-        await wait(200);
-      }
-      const scr = await transport.hc.snapshotText(agent.localId, 0);
-      if (endsInPanel(scr)) await sendKeys(["esc"]);
-    } else if (thinkingLevel && hNorm === "dsh" && !modelId && agent.source === "hc") {
-      await sendLine("/model");
-      await wait(280);
-      await sendKeys(["enter"]);
-      await wait(220);
-      await transport.hc.input(agent.localId, thinkingLevel);
-      await wait(140);
-      await sendKeys(["enter"]);
-      await wait(200);
-      const scr = await transport.hc.snapshotText(agent.localId, 0);
-      if (endsInPanel(scr)) await sendKeys(["esc"]);
-    }
-    return {
-      ...(modelId ? { currentModel: modelId } : {}),
-      ...(thinkingLevel ? { currentThinking: thinkingLevel } : {}),
-    };
-  }
+  if (hNorm === "opencode" && thinkingLevel) throw new Error("不能通过循环快捷键保证选中指定思考档位");
+  if (thinkingLevel && !["amp", "factory"].includes(hNorm) && !builtin.some(c => ["/effort", "/thinking", "/reasoning", "/reasoning-effort"].includes(c.name)) && hNorm !== "gemini")
+    throw new Error("当前 Harness 未声明可设置的思考档位");
 
   const beforeScreen = agent.source === "hc" ? await transport.hc.snapshotText(agent.localId, 30).catch(() => "") : "";
   for (let i = 0; i < plan.commands.length; i++) {
@@ -2401,7 +2287,10 @@ export async function setAgentModelAndThinking(
     await wait(320);
     const afterScreen = await transport.hc.snapshotText(agent.localId, 30).catch(() => "");
     if (endsInPanel(afterScreen)) {
-      await sendKeys(["esc"]).catch(() => undefined);
+      if (modelId && !thinkingLevel && !beforeScreen.includes(afterScreen)) {
+        await chooseVisible("model", modelId, readPicker, sendKeys); return { note: "已通过终端模型选择器提交" };
+      }
+      // Leave the visible chooser or consent prompt intact for manual interaction.
       if (modelId || thinkingLevel) {
         throw new Error(`未能直接应用切换，${agent.harness} 弹出了选择面板（可能不支持该参数）`);
       }

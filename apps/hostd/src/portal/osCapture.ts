@@ -2225,13 +2225,35 @@ function parseCaptureMeta(stderr: string, fallbackW: number, fallbackH: number):
   };
 }
 
+/** macOS helper exit codes: 0 = ok, 1 = transient/window-unavailable, 2 = Screen Recording TCC denied. */
+const MAC_HELPER_EXIT_OK = 0;
+const MAC_HELPER_EXIT_TRANSIENT_ERR = 1;
+const MAC_HELPER_EXIT_PERM_DENIED = 2;
+/** Minimum Desktop bridge protocol version supporting direct window capture. */
+const MAC_BRIDGE_MIN_CAPTURE_VERSION = 2;
+
+/**
+ * Determines whether a macOS Screen Recording denial (`code === 2` or screencapture failure)
+ * may mark `macScreenRecordingCache.denied = true`.
+ *
+ * When the Desktop app portal bridge socket (`desktop-portal.sock`) is live, it holds the
+ * GUI bundle's real TCC Screen Recording permission; an unprivileged LaunchAgent helper or
+ * `/usr/sbin/screencapture` (`viaBridge: false`) must NEVER poison permission state.
+ */
+export function shouldPoisonMacScreenRecordingDenied(opts: {
+  viaBridge: boolean;
+  bridgeLive: boolean;
+}): boolean {
+  return opts.viaBridge || !opts.bridgeLive;
+}
+
 export class OsCaptureDriver {
   private deps: OsCaptureDeps;
   private macHelperBin: string | null = null;
   private macHelperTried = false;
   private winHelperBin: string | null = null;
   private winHelperTried = false;
-  private macScreenRecordingCache: { denied: boolean; accessibility: boolean; at: number } | null = null;
+  private macScreenRecordingCache: { denied: boolean; accessibility: boolean; viaBridge: boolean; at: number } | null = null;
   private desktopBridgeVersion: number | null = null;
   private macDirectCaptureDenied = false;
   private jxaTimedOutUntil = 0;
@@ -2439,6 +2461,11 @@ export class OsCaptureDriver {
     return this.deps.portalBridgeSocket ?? join(stateDir(this.deps.env), "desktop-portal.sock");
   }
 
+  private isPortalBridgeLive(): boolean {
+    if (this.deps.execBin && !this.deps.portalBridgeSocket) return false;
+    return this.pathExists(this.resolvePortalBridgeSocket());
+  }
+
   private async execViaDesktopBridge(
     args: string[],
     timeoutMs: number,
@@ -2457,24 +2484,38 @@ export class OsCaptureDriver {
     timeoutMs: number,
   ): Promise<{ res: CaptureExecResult; viaBridge: boolean } | null> {
     const channel: "capture" | "control" = args[0] === "capture" ? "capture" : "control";
+    const bridgeLive = this.isPortalBridgeLive();
     if (
       channel === "capture" &&
       !this.deps.portalBridgeSocket &&
       this.desktopBridgeVersion === null &&
-      !this.deps.execBin &&
-      this.pathExists(this.resolvePortalBridgeSocket())
+      bridgeLive
     ) {
       await this.refreshMacPerms();
     }
     const useBridgeForChannel =
       channel !== "capture" ||
       Boolean(this.deps.portalBridgeSocket) ||
-      (this.desktopBridgeVersion ?? 0) >= 2 ||
+      (this.desktopBridgeVersion ?? 0) >= MAC_BRIDGE_MIN_CAPTURE_VERSION ||
       this.macDirectCaptureDenied;
     if (useBridgeForChannel) {
-      const bridged = await this.execViaDesktopBridge(args, timeoutMs, channel);
+      let bridged = await this.execViaDesktopBridge(args, timeoutMs, channel);
       if (bridged && !bridged.stderr.startsWith("helper_missing:") && bridged.stderr !== "disallowed_command") {
         return { res: bridged, viaBridge: true };
+      }
+      if (bridged === null && bridgeLive && this.isPortalBridgeLive()) {
+        // Retry once on transient bridge socket busy/timeout/reset before returning a non-permission busy error.
+        // Never fall through to the unprivileged LaunchAgent standalone helper while Desktop bridge is live.
+        bridged = await this.execViaDesktopBridge(args, timeoutMs, channel);
+        if (bridged && !bridged.stderr.startsWith("helper_missing:") && bridged.stderr !== "disallowed_command") {
+          return { res: bridged, viaBridge: true };
+        }
+        if (bridged === null) {
+          return {
+            res: { code: MAC_HELPER_EXIT_TRANSIENT_ERR, stdout: Buffer.alloc(0), stderr: "bridge_busy" },
+            viaBridge: true,
+          };
+        }
       }
     }
     if (!helperPath) {
@@ -2495,10 +2536,10 @@ export class OsCaptureDriver {
         served = await this.macServeControl.request(helperPath, args, timeoutMs);
       }
       if (served) {
-        if (channel === "capture" && served.code === 2 && !useBridgeForChannel) {
+        if (channel === "capture" && served.code === MAC_HELPER_EXIT_PERM_DENIED && !useBridgeForChannel) {
           const bridged = await this.execViaDesktopBridge(args, timeoutMs, channel);
           if (bridged && !bridged.stderr.startsWith("helper_missing:") && bridged.stderr !== "disallowed_command") {
-            if (bridged.code === 0) {
+            if (bridged.code === MAC_HELPER_EXIT_OK) {
               this.macDirectCaptureDenied = true;
             }
             return { res: bridged, viaBridge: true };
@@ -2521,7 +2562,7 @@ export class OsCaptureDriver {
     const helper = await this.ensureMacHelper();
     try {
       const execOut = await this.execMacHelper(helper, ["check"], 2000);
-      if (execOut && execOut.res.code === 0) {
+      if (execOut && execOut.res.code === MAC_HELPER_EXIT_OK) {
         const parsed = JSON.parse(execOut.res.stdout.toString("utf8")) as {
           screenCapture?: boolean;
           accessibility?: boolean;
@@ -2530,9 +2571,14 @@ export class OsCaptureDriver {
         if (execOut.viaBridge) {
           this.desktopBridgeVersion = typeof parsed.bridgeVersion === "number" ? parsed.bridgeVersion : 1;
         }
-        const denied = parsed.screenCapture === false;
+        const rawDenied = parsed.screenCapture === false;
         const accessibility = parsed.accessibility !== false;
-        this.macScreenRecordingCache = { denied, accessibility, at: Date.now() };
+        const bridgeLive = this.isPortalBridgeLive();
+        const allowPoison = shouldPoisonMacScreenRecordingDenied({ viaBridge: execOut.viaBridge, bridgeLive });
+        const denied = rawDenied && allowPoison;
+        if (!rawDenied || allowPoison) {
+          this.macScreenRecordingCache = { denied, accessibility, viaBridge: execOut.viaBridge, at: Date.now() };
+        }
         return { denied, accessibility };
       }
     } catch {
@@ -2557,7 +2603,7 @@ export class OsCaptureDriver {
       return null;
     }
     if (info.sessionType !== "macos") return null;
-    const bridgeLive = this.pathExists(this.resolvePortalBridgeSocket());
+    const bridgeLive = this.isPortalBridgeLive();
     const desktopInstalled = bridgeLive || this.pathExists("/Applications/Herdr Pocket.app");
     const noteMsg = desktopInstalled
       ? "需开启 Herdr Pocket「屏幕录制」权限以捕获窗口画面"
@@ -2986,6 +3032,7 @@ export class OsCaptureDriver {
     const bounds = target?.bounds;
 
     if (info.sessionType === "macos") {
+      const bridgeLive = this.isPortalBridgeLive();
       const helper = await this.ensureMacHelper();
       if (windowId.startsWith("screen:") || windowId.startsWith("display:") || /^\d+$/.test(windowId)) {
         try {
@@ -3000,7 +3047,7 @@ export class OsCaptureDriver {
           ];
           const execOut = await this.execMacHelper(helper, macArgs, 4800);
           if (execOut) {
-            const { res: r } = execOut;
+            const { res: r, viaBridge } = execOut;
             const meta = parseCaptureMeta(r.stderr, bounds?.width ?? 1280, bounds?.height ?? 800);
             const effectiveBounds = meta.bounds ?? bounds;
             if (windowId.startsWith("display:") && meta.bounds) {
@@ -3015,10 +3062,11 @@ export class OsCaptureDriver {
                 },
               });
             }
-            if (r.code === 0 && r.stdout.length === 0 && meta.unchanged) {
+            if (r.code === MAC_HELPER_EXIT_OK && r.stdout.length === 0 && meta.unchanged) {
               this.macScreenRecordingCache = {
                 denied: false,
                 accessibility: this.macScreenRecordingCache?.accessibility ?? true,
+                viaBridge,
                 at: Date.now(),
               };
               return {
@@ -3034,10 +3082,11 @@ export class OsCaptureDriver {
                 pid: target?.pid,
               };
             }
-            if (r.code === 0 && r.stdout.length > 0) {
+            if (r.code === MAC_HELPER_EXIT_OK && r.stdout.length > 0) {
               this.macScreenRecordingCache = {
                 denied: false,
                 accessibility: this.macScreenRecordingCache?.accessibility ?? true,
+                viaBridge,
                 at: Date.now(),
               };
               return {
@@ -3053,12 +3102,20 @@ export class OsCaptureDriver {
                 pid: target?.pid,
               };
             }
-            if (r.code === 2) {
-              this.macScreenRecordingCache = {
-                denied: true,
-                accessibility: this.macScreenRecordingCache?.accessibility ?? true,
-                at: Date.now(),
-              };
+            if (r.code === MAC_HELPER_EXIT_PERM_DENIED) {
+              if (shouldPoisonMacScreenRecordingDenied({ viaBridge, bridgeLive })) {
+                this.macScreenRecordingCache = {
+                  denied: true,
+                  accessibility: this.macScreenRecordingCache?.accessibility ?? true,
+                  viaBridge,
+                  at: Date.now(),
+                };
+              }
+              return null;
+            }
+            if (viaBridge) {
+              // Desktop bridge answered with a non-zero exit (e.g. minimized/closed window or bridge_busy).
+              // Never fall through to unprivileged /usr/sbin/screencapture under the Node LaunchAgent.
               return null;
             }
           }
@@ -3082,6 +3139,7 @@ export class OsCaptureDriver {
           this.macScreenRecordingCache = {
             denied: false,
             accessibility: this.macScreenRecordingCache?.accessibility ?? true,
+            viaBridge: false,
             at: Date.now(),
           };
           await this.exec(
@@ -3101,10 +3159,15 @@ export class OsCaptureDriver {
             pid: target?.pid,
           };
         }
-        if (r && /could not create image/i.test(r.stderr)) {
+        if (
+          r &&
+          /could not create image/i.test(r.stderr) &&
+          shouldPoisonMacScreenRecordingDenied({ viaBridge: false, bridgeLive: this.isPortalBridgeLive() })
+        ) {
           this.macScreenRecordingCache = {
             denied: true,
             accessibility: this.macScreenRecordingCache?.accessibility ?? true,
+            viaBridge: false,
             at: Date.now(),
           };
         }

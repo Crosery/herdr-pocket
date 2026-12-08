@@ -115,6 +115,7 @@ import {
 } from "../lib/displayRefreshRate";
 import { useClientConfig } from "../lib/config";
 import { openAgentFileTarget } from "../lib/openFileTarget";
+import { withPriorityFolderRead } from "../lib/mediaReadQueue";
 import { buildPortalP2pUrl, fetchPortalFileP2p } from "../lib/portalClient";
 import { getDirectEndpoint, getDirectLink, rpcCall, RelayError } from "../lib/relay";
 import {
@@ -135,7 +136,7 @@ import { useWindowHidden } from "../lib/layout";
 import { endWorkspaceDrag, startWorkspaceDrag } from "../lib/fileDrag";
 import { logger } from "../lib/log";
 
-type FileTab = { id: string; kind: "file"; agent: string; path: string; title: string; pinned?: boolean };
+type FileTab = { id: string; kind: "file"; agent: string; path: string; title: string; absPath?: string; line?: number; endLine?: number; pinned?: boolean };
 type WebTab = { id: string; kind: "web"; url: string; title: string; pinned?: boolean };
 type WbTab = FileTab | WebTab;
 
@@ -401,8 +402,25 @@ function openTab(tab: WbTab, opts?: { fromAgentKey?: string }): void {
   });
 }
 
-export function openWorkbenchFileFromAgent(agentKey: string, path: string, title: string): void {
-  openTab({ id: `file-${++tabSeq}`, kind: "file", agent: agentKey, path, title }, { fromAgentKey: agentKey });
+export function openWorkbenchFileFromAgent(
+  agentKey: string,
+  path: string,
+  title: string,
+  opts?: { absPath?: string; line?: number; endLine?: number },
+): void {
+  openTab(
+    {
+      id: `file-${++tabSeq}`,
+      kind: "file",
+      agent: agentKey,
+      path,
+      title,
+      ...(opts?.absPath ? { absPath: opts.absPath } : {}),
+      ...(opts?.line !== undefined ? { line: opts.line } : {}),
+      ...(opts?.endLine !== undefined ? { endLine: opts.endLine } : {}),
+    },
+    { fromAgentKey: agentKey },
+  );
 }
 
 function closeTabs(ids: string[]): void {
@@ -463,6 +481,20 @@ export interface FileTreeLoadOptions {
   retryAttempt?: number;
 }
 
+export interface FileTreeSwrCache {
+  get: (key: string, nowMs?: number) => Listing | undefined;
+  set: (key: string, listing: Listing, nowMs?: number) => void;
+  delete: (key: string) => void;
+  invalidateWorkspacePath: (
+    deviceId: string,
+    cwd: string | undefined,
+    relPath: string,
+    opts?: { includeDescendants?: boolean },
+  ) => void;
+  clear: () => void;
+  size: () => number;
+}
+
 export interface FileTreeLoadControllerDeps {
   callFilesList: (
     deviceId: string,
@@ -476,10 +508,16 @@ export interface FileTreeLoadControllerDeps {
   now?: () => number;
   retryDelaysMs?: readonly number[];
   freshSwitchGraceMs?: number;
+  /** Optional bounded SWR cache shared across pane switches/re-mounts (omitted in isolated unit tests by default). */
+  swrCache?: FileTreeSwrCache;
 }
 
 const FILE_TREE_RETRY_DELAYS_MS = [250, 600] as const;
 const FILE_TREE_FRESH_SWITCH_GRACE_MS = 2_000;
+/** Max cached directory listings held in desktop FileTree SWR LRU cache across pane switches. */
+export const FILE_TREE_SWR_CACHE_MAX = 128;
+/** Stale-while-revalidate window (ms) for instant 0 ms directory rendering before silent refresh. */
+export const FILE_TREE_SWR_TTL_MS = 60_000;
 const AGENT_MISSING_ERR_RE = /找不到这个\s*agent|不在这台电脑上/i;
 const FS_MISSING_ERR_RE =
   /\bENOENT\b|没有这个文件或目录|没有这个目录|工作目录已经不在了|没有工作目录|no such file or directory/i;
@@ -494,6 +532,78 @@ function normalizeFileTreeCwd(cwd: string | undefined): string {
 function makeFileTreeWorkspaceKey(agent: Pick<Agent, "deviceId" | "cwd">, showHidden: boolean, showIgnored: boolean): string {
   return `${agent.deviceId}\u0000${normalizeFileTreeCwd(agent.cwd)}\u0000${showHidden ? 1 : 0}\u0000${showIgnored ? 1 : 0}`;
 }
+
+export function makeFileTreeSwrKey(
+  agent: Pick<Agent, "deviceId" | "cwd">,
+  path: string,
+  showHidden: boolean,
+  showIgnored: boolean,
+): string {
+  return `${makeFileTreeWorkspaceKey(agent, showHidden, showIgnored)}\u0000${normalizeRelWorkspacePath(path)}`;
+}
+
+export function createFileTreeSwrCache(
+  maxEntries = FILE_TREE_SWR_CACHE_MAX,
+  ttlMs = FILE_TREE_SWR_TTL_MS,
+): FileTreeSwrCache {
+  const cap = Math.max(1, Math.floor(maxEntries));
+  const ttl = Math.max(1, Math.floor(ttlMs));
+  const entries = new Map<string, { at: number; listing: Listing }>();
+
+  return {
+    get(key, nowMs = Date.now()) {
+      const hit = entries.get(key);
+      if (!hit) return undefined;
+      if (nowMs - hit.at >= ttl) {
+        entries.delete(key);
+        return undefined;
+      }
+      entries.delete(key);
+      entries.set(key, hit);
+      return hit.listing;
+    },
+    set(key, listing, nowMs = Date.now()) {
+      if (entries.has(key)) {
+        entries.delete(key);
+      } else {
+        while (entries.size >= cap) {
+          const oldest = entries.keys().next().value;
+          if (oldest === undefined) break;
+          entries.delete(oldest);
+        }
+      }
+      entries.set(key, { at: nowMs, listing });
+    },
+    delete(key) {
+      entries.delete(key);
+    },
+    invalidateWorkspacePath(deviceId, cwd, relPath, opts) {
+      const wsPrefix = `${deviceId}\u0000${normalizeFileTreeCwd(cwd)}\u0000`;
+      const normPath = normalizeRelWorkspacePath(relPath);
+      const descendantPrefix = normPath ? `${normPath}/` : "";
+      for (const key of [...entries.keys()]) {
+        if (!key.startsWith(wsPrefix)) continue;
+        const parts = key.split("\u0000");
+        const cachedPath = parts[4] ?? "";
+        if (
+          cachedPath === normPath ||
+          (opts?.includeDescendants &&
+            (normPath === "" || cachedPath.startsWith(descendantPrefix)))
+        ) {
+          entries.delete(key);
+        }
+      }
+    },
+    clear() {
+      entries.clear();
+    },
+    size() {
+      return entries.size;
+    },
+  };
+}
+
+const sharedFileTreeSwrCache = createFileTreeSwrCache();
 
 function isLoadedFileTreeListing(slot: FileTreeSlot | undefined): slot is Listing {
   return Boolean(slot && slot !== "loading" && !("error" in slot));
@@ -583,10 +693,19 @@ export function createFileTreeLoadController(
     const reqShowIgnored = showIgnored;
     const attempt = opts?.retryAttempt ?? 0;
     const wasOptimisticAtReq = isOptimistic(reqAgent.key);
+    const swrKey = deps.swrCache
+      ? makeFileTreeSwrKey(reqAgent, path, reqShowHidden, reqShowIgnored)
+      : null;
 
-    if (!opts?.silent && !isLoadedFileTreeListing(lists[path])) {
-      lists = { ...lists, [path]: "loading" };
-      emit();
+    if (!isLoadedFileTreeListing(lists[path])) {
+      const swrHit = swrKey ? deps.swrCache!.get(swrKey, now()) : undefined;
+      if (swrHit) {
+        lists = { ...lists, [path]: swrHit };
+        emit();
+      } else if (!opts?.silent) {
+        lists = { ...lists, [path]: "loading" };
+        emit();
+      }
     }
 
     try {
@@ -598,6 +717,9 @@ export function createFileTreeLoadController(
       });
       if (pathReqGen.get(path) === reqGen) activeReqWsGen.delete(path);
       if (disposed || workspaceGen !== wsGen || pathReqGen.get(path) !== reqGen) return;
+      if (swrKey) {
+        deps.swrCache!.set(swrKey, res, now());
+      }
       lists = { ...lists, [path]: res };
       emit();
     } catch (e) {
@@ -656,6 +778,9 @@ export function createFileTreeLoadController(
         }
       }
 
+      if (swrKey && isFsMissingErr) {
+        deps.swrCache!.delete(swrKey);
+      }
       lists = { ...lists, [path]: { error: fileError(e) } };
       emit();
       deps.onWarn?.(`files.list ${path || "/"} on ${reqAgent.deviceId}: ${errMsg}`);
@@ -697,10 +822,13 @@ export function createFileTreeLoadController(
       pathReqGen.clear();
       activeReqWsGen.clear();
       agentSwitchedAt = now();
-      lists = {};
+      const swrRoot = deps.swrCache
+        ? deps.swrCache.get(makeFileTreeSwrKey(nextAgent, "", nextShowHidden, nextShowIgnored), now())
+        : undefined;
+      lists = swrRoot ? { "": swrRoot } : {};
       open = new Set([""]);
       emit();
-      if (!disposed) void load("");
+      if (!disposed) void load("", swrRoot ? { silent: true } : undefined);
       return;
     }
 
@@ -771,6 +899,10 @@ export function createFileTreeLoadController(
       if (k !== dirPath && !k.startsWith(prefix)) nextLists[k] = v;
       else cancelRetry(k);
     }
+    if (deps.swrCache) {
+      deps.swrCache.invalidateWorkspacePath(agent.deviceId, agent.cwd, dirPath, { includeDescendants: true });
+      deps.swrCache.invalidateWorkspacePath(agent.deviceId, agent.cwd, parentDirOfPath(dirPath));
+    }
     open = nextOpen;
     lists = nextLists;
     emit();
@@ -830,8 +962,10 @@ export function FileTree({
   const controllerRef = useRef<FileTreeLoadController | null>(null);
   if (!controllerRef.current) {
     controllerRef.current = createFileTreeLoadController(agent, files.showHidden, files.showIgnored, {
-      callFilesList: (deviceId, params) => rpcCall(deviceId, "files.list", params),
+      callFilesList: (deviceId, params) =>
+        withPriorityFolderRead(deviceId, () => rpcCall(deviceId, "files.list", params)),
       isOptimistic: isOptimisticAgentKey,
+      swrCache: sharedFileTreeSwrCache,
       onStateChange: (snapshot) => {
         setLists(snapshot.lists);
         setOpen(snapshot.open);
@@ -891,6 +1025,13 @@ export function FileTree({
         controllerRef.current!.pruneDeletedDir(target.path);
       }
       const parentDir = parentDirOfPath(target.path);
+      sharedFileTreeSwrCache.invalidateWorkspacePath(curAgent.deviceId, curAgent.cwd, target.path, {
+        includeDescendants: target.isDir,
+      });
+      sharedFileTreeSwrCache.invalidateWorkspacePath(curAgent.deviceId, curAgent.cwd, parentDir);
+      if (parentDir !== "") {
+        sharedFileTreeSwrCache.invalidateWorkspacePath(curAgent.deviceId, curAgent.cwd, "");
+      }
       await load(parentDir, { silent: true });
       if (parentDir !== "") {
         void load("", { silent: true });
@@ -2170,6 +2311,7 @@ export function FileViewer({
           content: draft,
           ...(force ? { force: true } : expectedMtime !== undefined ? { expectedMtime } : {}),
         });
+        sharedFileTreeSwrCache.invalidateWorkspacePath(curAgent.deviceId, curAgent.cwd, parentDirOfPath(writePath));
         mtimeSourceRef.current = "rpc";
         setText(draft);
         setTextComplete(true);
@@ -4018,7 +4160,7 @@ export function WorkbenchView({ agentKey, mobileLayout }: { agentKey: string | n
   const homePage = useClientConfig().browser.homePage;
   const [menu, setMenu] = useState<{ x: number; y: number; tab: WbTab } | null>(null);
 
-  const agents = useMemo(() => allAgents(agentsMap).filter((a) => !a.isShell && a.cwd), [agentsMap]);
+  const agents = useMemo(() => allAgents(agentsMap).filter((a) => (!a.isShell || a.key === agentKey) && a.cwd), [agentKey, agentsMap]);
 
   useEffect(() => {
     if (agentKey) wb.set((s) => ({ ...s, agent: agentKey, treeOpen: true }));

@@ -75,6 +75,12 @@ import {
   type LiveArrivalItem,
   type LiveArrivalTracker,
 } from "../lib/smoothStream";
+import {
+  DESKTOP_THUMB_DEFAULT_MAX_PX,
+  DESKTOP_THUMB_RPC_TIMEOUT_MS,
+  getCachedChatThumbnailUrl,
+  loadCachedChatThumbnail,
+} from "../lib/mediaReadQueue";
 import { rpcCall } from "../lib/relay";
 import { PocketLightbox, type LightboxItem } from "./PocketLightbox";
 import { PocketVideoPlayer } from "./PocketMediaPlayer";
@@ -136,28 +142,51 @@ export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
     () => (isLocal ? native.localFileStreamUrl(target, cwd) : null),
     [cwd, isLocal, target],
   );
-  const [remoteUrl, setRemoteUrl] = useState<string | null>(null);
+  const cachedThumbUrl = useMemo(
+    () =>
+      !localUrl && deviceId
+        ? getCachedChatThumbnailUrl(deviceId, target, DESKTOP_THUMB_DEFAULT_MAX_PX)
+        : null,
+    [deviceId, localUrl, target],
+  );
+  const [remoteUrl, setRemoteUrl] = useState<string | null>(() => cachedThumbUrl);
   const knownMissing = isChatImageKnownMissing(target, cwd);
   const [status, setStatus] = useState<"idle" | "loading" | "ready" | "gone">(() =>
-    knownMissing ? "gone" : localUrl ? "ready" : "idle",
+    knownMissing ? "gone" : localUrl || cachedThumbUrl ? "ready" : "idle",
   );
-  const [visible, setVisible] = useState(isLocal);
+  const [visible, setVisible] = useState(() => Boolean(isLocal || cachedThumbUrl));
   const ref = useRef<HTMLButtonElement | null>(null);
   const markGone = useCallback(() => {
+    // If a cached remote blob URL was evicted from the bounded LRU while mounted off-screen,
+    // reset to idle so it can re-fetch cleanly instead of marking the file permanently missing.
+    if (
+      !localUrl &&
+      remoteUrl &&
+      deviceId &&
+      !getCachedChatThumbnailUrl(deviceId, target, DESKTOP_THUMB_DEFAULT_MAX_PX)
+    ) {
+      setRemoteUrl(null);
+      setStatus("idle");
+      return;
+    }
     markChatImageMissing(target, cwd);
     setStatus("gone");
-  }, [cwd, target]);
+  }, [cwd, deviceId, localUrl, remoteUrl, target]);
 
   useEffect(() => {
-    // The previous blob (if any) is revoked by the `[remoteUrl]` cleanup below, after React has
-    // swapped the <img> out. Revoking here (inside a state updater) could run before the commit
-    // and leave a mounted <img> pointing at a dead `blob:` URL.
-    setRemoteUrl(null);
-    setStatus(isChatImageKnownMissing(target, cwd) ? "gone" : localUrl ? "ready" : "idle");
-  }, [cwd, localUrl, target]);
+    // Cached object URLs are owned by `mediaReadQueue`'s bounded LRU (revoked only on eviction),
+    // so re-mounting or switching panes renders immediately in 0 ms without duplicate RPCs.
+    const cached =
+      !localUrl && deviceId
+        ? getCachedChatThumbnailUrl(deviceId, target, DESKTOP_THUMB_DEFAULT_MAX_PX)
+        : null;
+    setRemoteUrl(cached);
+    setStatus(isChatImageKnownMissing(target, cwd) ? "gone" : localUrl || cached ? "ready" : "idle");
+    if (localUrl || cached) setVisible(true);
+  }, [cwd, deviceId, localUrl, target]);
 
   useEffect(() => {
-    if (localUrl || visible || !ref.current) return;
+    if (localUrl || remoteUrl || visible || !ref.current) return;
     const obs = new IntersectionObserver(
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) {
@@ -169,27 +198,40 @@ export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
     );
     obs.observe(ref.current);
     return () => obs.disconnect();
-  }, [localUrl, visible]);
+  }, [localUrl, remoteUrl, visible]);
 
   useEffect(() => {
-    if (localUrl || !visible || !deviceId || !agentKey) return;
+    if (localUrl || remoteUrl || !visible || !deviceId || !agentKey) return;
     if (isChatImageKnownMissing(target, cwd)) return;
+    const cached = getCachedChatThumbnailUrl(deviceId, target, DESKTOP_THUMB_DEFAULT_MAX_PX);
+    if (cached) {
+      setRemoteUrl(cached);
+      setStatus("ready");
+      return;
+    }
     let dead = false;
     setStatus("loading");
-    void rpcCall(deviceId, "files.read", { agent: agentKey, path: target }, 20_000)
-      .then((res) => {
+    const req = loadCachedChatThumbnail({
+      deviceId,
+      path: target,
+      maxPx: DESKTOP_THUMB_DEFAULT_MAX_PX,
+      fetcher: () =>
+        rpcCall(
+          deviceId,
+          "files.read",
+          {
+            agent: agentKey,
+            path: target,
+            thumbnail: true,
+            thumbMaxPx: DESKTOP_THUMB_DEFAULT_MAX_PX,
+          },
+          DESKTOP_THUMB_RPC_TIMEOUT_MS,
+        ),
+    });
+    void req.promise
+      .then((url) => {
         if (dead) return;
-        if (res.base64 && res.mime) {
-          const bin = atob(res.base64);
-          const bytes = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-          const url = URL.createObjectURL(new Blob([bytes], { type: res.mime }));
-          setRemoteUrl(url);
-          setStatus("ready");
-          return;
-        }
-        if (res.text && /\.svg$/i.test(target) && res.text.includes("<svg")) {
-          const url = URL.createObjectURL(new Blob([res.text], { type: "image/svg+xml" }));
+        if (url) {
           setRemoteUrl(url);
           setStatus("ready");
           return;
@@ -201,14 +243,9 @@ export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
       });
     return () => {
       dead = true;
+      req.cancel();
     };
-  }, [agentKey, cwd, deviceId, localUrl, markGone, target, visible]);
-
-  useEffect(() => {
-    return () => {
-      if (remoteUrl) URL.revokeObjectURL(remoteUrl);
-    };
-  }, [remoteUrl]);
+  }, [agentKey, cwd, deviceId, localUrl, markGone, remoteUrl, target, visible]);
 
   if (status === "gone") {
     if (!fallbackPath) return null;

@@ -1,3 +1,4 @@
+import { boundedMap, FS_READ_WIDTH } from "./boundedMap.ts";
 import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
@@ -142,8 +143,7 @@ async function scanSpec(spec: ScanDirSpec): Promise<SlashCommandItem[]> {
   if (!dirStat?.isDirectory()) return [];
   if (spec.mode === "markdown-cmd") {
     const files = await walkMarkdownFiles(spec.dir);
-    return Promise.all(
-      files.map(async (f) => {
+    return boundedMap(files, FS_READ_WIDTH, async (f) => {
         const content = await readTextPrefix(f.full);
         const meta = parseMarkdownDescription(content);
         const name = `/${spec.prefix ? `${spec.prefix}:` : ""}${f.rel}`;
@@ -154,12 +154,10 @@ async function scanSpec(spec: ScanDirSpec): Promise<SlashCommandItem[]> {
           category: spec.category,
           source: spec.source,
         } satisfies SlashCommandItem;
-      }),
-    );
+    });
   } else if (spec.mode === "skill-folder") {
     const skills = await walkSkillFolders(spec.dir);
-    return Promise.all(
-      skills.map(async (s) => {
+    return boundedMap(skills, FS_READ_WIDTH, async (s) => {
         const content = await readTextPrefix(s.skillFile);
         const meta = parseMarkdownDescription(content);
         return {
@@ -169,8 +167,7 @@ async function scanSpec(spec: ScanDirSpec): Promise<SlashCommandItem[]> {
           category: "skill" as const,
           source: spec.source,
         } satisfies SlashCommandItem;
-      }),
-    );
+    });
   } else if (spec.mode === "toml-cmd") {
     let dirents;
     try {
@@ -179,8 +176,7 @@ async function scanSpec(spec: ScanDirSpec): Promise<SlashCommandItem[]> {
       return [];
     }
     const tomlFiles = dirents.slice(0, 60).filter((d) => d.isFile() && d.name.endsWith(".toml"));
-    return Promise.all(
-      tomlFiles.map(async (d) => {
+    return boundedMap(tomlFiles, FS_READ_WIDTH, async (d) => {
         const full = join(spec.dir, d.name);
         const content = await readTextPrefix(full);
         const stem = basename(d.name, ".toml");
@@ -190,8 +186,7 @@ async function scanSpec(spec: ScanDirSpec): Promise<SlashCommandItem[]> {
           category: spec.category,
           source: spec.source,
         } satisfies SlashCommandItem;
-      }),
-    );
+    });
   }
   return [];
 }
@@ -368,7 +363,7 @@ export async function scanAgentSlashCommands(harness: string, cwd?: string, home
       addHome(".agents/skills", "skill-folder", "skill");
     }
 
-    const results = await Promise.all(specs.map(scanSpec));
+    const results = await boundedMap(specs, FS_READ_WIDTH, scanSpec);
     const merged: SlashCommandItem[] = [];
     const seen = new Set<string>();
     for (const list of results) {

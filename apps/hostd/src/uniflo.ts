@@ -1888,7 +1888,7 @@ export class UnifloAdapter {
         this.markChildActive(eventSession);
       }
       const needsToolHook = Boolean(
-        this.onLiveToolCall && (kind === "tool_call" || kind === "tool_result" || kind === "turn_end"),
+        this.onLiveToolCall && (kind === "tool_call" || kind === "tool_result" || kind === "turn_end" || kind === "system" || kind === "user_message"),
       );
       if (!targets.size && !needsToolHook) return;
       let e = sameAsPage(j.event) ? toConvEvent(j.event) : undefined;
@@ -1927,7 +1927,7 @@ export class UnifloAdapter {
           }
         }
       }
-      if (e && (e.kind === "tool_call" || e.kind === "tool_result" || e.kind === "turn_end") && this.onLiveToolCall) {
+      if (e && (e.kind === "tool_call" || e.kind === "tool_result" || e.kind === "turn_end" || (e.kind === "system" && e.subtype === "model_switch")) && this.onLiveToolCall) {
         this.onLiveToolCall(eventSession, e);
       }
       if (targets.size) {
@@ -2933,9 +2933,10 @@ export class UnifloAdapter {
     }
   }
 
-  /** Full-text search over every transcript; snippets come without highlight marks. */
-  async search(q: string, limit: number): Promise<{ total: number; results: SessionHit[] }> {
+  /** Full-text search over transcripts; optional `filter` (e.g. `since:7d`, `is:live`) keeps queries sub-150ms. */
+  async search(q: string, limit: number, filter?: string): Promise<{ total: number; results: SessionHit[] }> {
     const query = new URLSearchParams({ q, limit: String(limit) });
+    if (filter?.trim()) query.set("filter", filter.trim());
     const r = (await this.get(`/v1/search?${query}`)) as {
       total?: number;
       results?: Array<{ session: string; harness: string; title?: string; cwd?: string; updated_at: number; hits?: Array<{ event: string; kind: string; ts?: number; snippet?: string }> }>;
@@ -3354,7 +3355,7 @@ export class UnifloAdapter {
   ): Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }> {
     const clampedLimit = Math.min(Math.max(limit, 1), 300);
     const cacheable = !before;
-    const cacheKey = `${sessionKey}\0${clampedLimit}`;
+    const cacheKey = `${sessionKey}\0${clampedLimit}${before ? "\0" + before : ""}`;
     // When live SSE (`/v1/stream`) is connected, `invalidateSessionEventsCache` clears entries immediately
     // on every new event, so a longer hot-read TTL is safe and eliminates redundant Uniflo + disk hydrations
     // across `term <-> chat` flips and hover prefetches.
@@ -3397,9 +3398,9 @@ export class UnifloAdapter {
           nextBefore: start > 0 ? (firstPos ?? entry.result.nextBefore) : entry.result.nextBefore,
         };
       }
-      const inflight = this.eventsInflight.get(cacheKey);
-      if (inflight) return inflight;
     }
+    const inflight = this.eventsInflight.get(cacheKey);
+    if (inflight) return inflight;
 
     const startEpoch = this.eventsEpoch.get(sessionKey) ?? 0;
     const fetchPage = async (): Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }> => {
@@ -3452,9 +3453,6 @@ export class UnifloAdapter {
       return result;
     };
 
-    if (!cacheable) {
-      return fetchPage();
-    }
     const p = fetchPage().finally(() => {
       if (this.eventsInflight.get(cacheKey) === p) {
         this.eventsInflight.delete(cacheKey);

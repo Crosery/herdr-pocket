@@ -90,6 +90,19 @@ import {
   readLocalDualLogs,
   type DualLogEntry,
 } from "./dualLogs.ts";
+import {
+  MAX_SPLIT_PANES,
+  ONE_PANE,
+  SPATIAL_ERROR_CODES,
+  SpatialControlError,
+  THREAD_READ_MIN_BYTES,
+  THREAD_READ_RESULT_MAX_BYTES,
+  encodeThreadPointer,
+  isThreadPointer,
+  parseGridSpec,
+  type SpatialTabLayout,
+  type ThreadReadResult,
+} from "./spatialLayout.ts";
 
 // ---------------------------------------------------------------------------
 // Command & Plugin Registry (self-describing tree for help & capabilities)
@@ -102,7 +115,65 @@ interface CommandMeta {
   kind: "read" | "write";
   summary: string;
   extra?: string;
+  verb?: string;
+  targetKind?: string;
+  defaultScope?: string;
+  example?: string;
 }
+
+const SPATIAL_INTENT_LINE =
+  "Where am I? hrp where · Split this tab: hrp split --panes N · Arrange existing panes: hrp tab rebalance · Read a peer: hrp agents read <pointer>";
+
+const SPATIAL_INTENT_SPECS = [
+  {
+    id: "where",
+    verb: "where",
+    intent: "Where am I?",
+    targetKind: "bound-tab",
+    defaultScope: "caller-bound-tab",
+    kind: "read" as const,
+    usage: "hrp where [--json|--ai|--human]",
+    example: "hrp where",
+    summary: "Inspect your bound device/space/tab/pane, visible pane count, ASCII 2D grid, and peers with thread pointers (never follows desktop focus).",
+    aliases: ["hrp whoami", "hrp agents self"],
+  },
+  {
+    id: "split",
+    verb: "split",
+    intent: "Split this tab",
+    targetKind: "bound-tab",
+    defaultScope: "caller-bound-tab",
+    kind: "write" as const,
+    usage: "hrp split [--panes TOTAL] [--harness self|ID|shell] [--grid COLSxROWS] [--dry-run] [--request-id ID]",
+    example: "hrp split --panes 4",
+    summary: "TOTAL includes existing panes; new panes default to shells. Adds panes in your bound tab and rebalances all panes to exact 1/N equal area.",
+    aliases: [],
+  },
+  {
+    id: "tab.rebalance",
+    verb: "tab rebalance",
+    intent: "Arrange existing panes",
+    targetKind: "bound-tab",
+    defaultScope: "caller-bound-tab",
+    kind: "write" as const,
+    usage: "hrp tab rebalance [--grid COLSxROWS] [--dry-run] [--request-id ID]",
+    example: "hrp tab rebalance --grid 3x2",
+    summary: "Rearrange existing panes in your bound tab into an exact 1/N equal-area grid (COLSxROWS = columns × rows; creates or closes 0 panes).",
+    aliases: ["hrp rebalance"],
+  },
+  {
+    id: "agents.read",
+    verb: "agents read",
+    intent: "Read a peer",
+    targetKind: "agent-or-thread-pointer",
+    defaultScope: "target-agent",
+    kind: "read" as const,
+    usage: "hrp agents read TARGET [--view terminal|thread] [--lines N] [--max-bytes B] [--before CURSOR]",
+    example: "hrp agents read <thread-pointer>",
+    summary: "Bare <device>/<agent> reads terminal tail (--lines 80); <thread-pointer> or --view thread reads completed conversation (<=30,000 UTF-8 bytes) without contacting or waking the peer.",
+    aliases: [],
+  },
+] as const;
 
 const COMMAND_CATALOG: readonly CommandMeta[] = [
   { id: "home", group: "core", usage: "hrp", kind: "read", summary: "总览：连接状态、设备/Agent/插件摘要与快捷命令" },
@@ -118,7 +189,66 @@ const COMMAND_CATALOG: readonly CommandMeta[] = [
   { id: "logs", group: "core", usage: "hrp logs [opts]", kind: "read", summary: "双端日志关联分析（Desktop + hostd + Relay）", extra: "--side --since --limit --kind --level -f" },
   { id: "devices", group: "manage", usage: "hrp devices [list]", kind: "read", summary: "列出已配对设备与在线状态" },
   { id: "spaces", group: "manage", usage: "hrp spaces [list|show <id>]", kind: "read", summary: "列出或查看在线主机的工作空间" },
-  { id: "agents", group: "manage", usage: "hrp agents [subcmd]", kind: "write", summary: "查看或操控跨主机 Agent", extra: "list read send keys stop" },
+  {
+    id: "where",
+    group: "manage",
+    usage: "hrp where",
+    kind: "read",
+    summary: "定位绑定 Tab 空间布局、自身坐标、ASCII 地图与同组同事",
+    extra: "whoami / agents self",
+    verb: "where",
+    targetKind: "bound-tab",
+    defaultScope: "caller-bound-tab",
+    example: "hrp where",
+  },
+  {
+    id: "split",
+    group: "manage",
+    usage: "hrp split [--panes TOTAL] [--harness self|ID|shell] [--grid COLSxROWS]",
+    kind: "write",
+    summary: "在当前绑定 Tab 内等分新增分屏（省略 --panes 默认 +1；TOTAL 含现有窗格；self=自身 harness，默认空 shell；自动等面积网格如 4→2×2、5→3+2）",
+    extra: "--dry-run --request-id",
+    verb: "split",
+    targetKind: "bound-tab",
+    defaultScope: "caller-bound-tab",
+    example: "hrp split --panes 4 --harness self",
+  },
+  {
+    id: "tab.rebalance",
+    group: "manage",
+    usage: "hrp tab rebalance [--grid COLSxROWS]",
+    kind: "write",
+    summary: "仅重排当前绑定 Tab 现有分屏为等面积网格（不增删；省略 --grid 自动等面积如 4→2×2、5→3+2；别名 hrp rebalance）",
+    extra: "--dry-run --request-id",
+    verb: "tab rebalance",
+    targetKind: "bound-tab",
+    defaultScope: "caller-bound-tab",
+    example: "hrp tab rebalance --grid 3x2",
+  },
+  {
+    id: "agents.read",
+    group: "manage",
+    usage: "hrp agents read <target|thread-pointer> [--view terminal|thread]",
+    kind: "read",
+    summary: "只读查看同事终端或对话记录（传入 thread: 指针自动进只读 thread 视图，不打扰/不唤醒对方）",
+    extra: "--lines N --max-bytes B --before CURSOR",
+    verb: "agents read",
+    targetKind: "agent-or-thread-pointer",
+    defaultScope: "target-agent",
+    example: "hrp agents read <thread-pointer>",
+  },
+  {
+    id: "agents",
+    group: "manage",
+    usage: "hrp agents [subcmd]",
+    kind: "write",
+    summary: "查看或操控跨主机 Agent（list/self/find/tell/reply/receipt/send/keys/stop）",
+    extra: "list self find tell reply receipt read send keys stop",
+    verb: "agents",
+    targetKind: "agent-or-thread-pointer",
+    defaultScope: "target-agent",
+    example: "hrp agents tell <target> --interrupt --wait",
+  },
   { id: "capabilities", group: "manage", usage: "hrp capabilities", kind: "read", summary: "面向 AI 的结构化能力与命令树" },
   { id: "skill", group: "manage", usage: "hrp skill <subcmd>", kind: "write", summary: "按需管理动态索引 Skill（SKILL.md + reference/*.md）", extra: "show status install sync uninstall" },
   { id: "plugin.list", group: "plugin", usage: "hrp plugin list", kind: "read", summary: "列出已注册功能插件、状态与前缀" },
@@ -300,6 +430,16 @@ async function main(): Promise<void> {
       return devicesCommand(rest, leadingFlags);
     case "spaces":
       return spacesCommand(rest, leadingFlags);
+    case "where":
+      return peerCommand("where", rest, leadingFlags);
+    case "whoami":
+      return peerCommand("where", rest, leadingFlags, "whoami");
+    case "split":
+      return splitCommand(rest, leadingFlags);
+    case "tab":
+      return tabCommand(rest, leadingFlags);
+    case "rebalance":
+      return rebalanceCommand(rest, leadingFlags, "rebalance");
     case "agents":
       return agentsCommand(rest, leadingFlags);
     case "read":
@@ -499,6 +639,27 @@ async function helpCommand(argv: string[], leadingFlags: OutputModeFlags): Promi
   const ctx = resolveOutputContext(flags);
   const topic = rest[0]?.trim().toLowerCase();
 
+  if (topic === "where" || topic === "whoami") {
+    printWhereHelp(ctx);
+    return;
+  }
+  if (topic === "split") {
+    printSplitHelp(ctx);
+    return;
+  }
+  if (topic === "tab" || topic === "rebalance") {
+    printTabRebalanceHelp(ctx);
+    return;
+  }
+  if (topic === "agents") {
+    const subTopic = rest[1]?.trim().toLowerCase();
+    if (subTopic === "read") {
+      printAgentsReadHelp(ctx);
+      return;
+    }
+    printAgentsHelp(ctx);
+    return;
+  }
   if (topic === "browser") {
     await renderBrowserPluginHome(
       ctx,
@@ -553,11 +714,12 @@ async function helpCommand(argv: string[], leadingFlags: OutputModeFlags): Promi
         version: HOSTD_VERSION,
         bin: "hrp",
         aliases: ["herdr-pocket"],
+        intents: SPATIAL_INTENT_SPECS,
         modes: ["json", "ai", "human"],
         exitCodes: { ok: 0, fail: 1, usage: 2, auth: 4 },
         sections: { core, manage, plugin },
       },
-      { next: ["hrp capabilities --json", "hrp plugin list --json", "hrp status --json"] },
+      { next: ["hrp where", "hrp split --panes 4 --dry-run", "hrp tab rebalance --dry-run", "hrp capabilities --json"] },
     );
     return;
   }
@@ -566,6 +728,7 @@ async function helpCommand(argv: string[], leadingFlags: OutputModeFlags): Promi
     const cfg = loadConfig();
     const lines = [
       `hrp v${HOSTD_VERSION} · help · ${COMMAND_CATALOG.length} commands`,
+      SPATIAL_INTENT_LINE,
       `device=${cfg ? `${cfg.name}(${cfg.deviceId})` : "-"} relay=${shortServerHost(cfg?.server)} alias=herdr-pocket`,
       `modes: --json envelope | --ai markdown (default non-TTY) | --human color TTY`,
       `exit_codes: ${EXIT_CODES_SUMMARY}`,
@@ -576,7 +739,7 @@ async function helpCommand(argv: string[], leadingFlags: OutputModeFlags): Promi
       ),
       "",
       "plugin_prefix: hrp plugin <id> <verb> (e.g. hrp plugin browser open|snapshot|click|net|handoff|finish; alias: hrp browser)",
-      "next: hrp capabilities --json | hrp plugin list | hrp help browser",
+      "next: hrp where | hrp help split | hrp help tab | hrp help agents read | hrp capabilities --json",
     ];
     process.stdout.write(`${lines.join("\n")}\n`);
     return;
@@ -591,6 +754,7 @@ async function helpCommand(argv: string[], leadingFlags: OutputModeFlags): Promi
   const lines = [
     st.banner(),
     `${st.bold("Herdr Pocket")} · 一个命令管多端 Agent 与插件   ${identity}`,
+    `${st.dim("快捷意图")}  ${SPATIAL_INTENT_LINE}`,
     "",
     `${st.dim("用法")}  ${st.cyan("hrp <命令> [参数]")}   ${st.dim("--json 机器可读 · --ai 给 Agent · --human 彩色")}`,
     "",
@@ -603,7 +767,7 @@ async function helpCommand(argv: string[], leadingFlags: OutputModeFlags): Promi
     st.section("插件", "emerald", `${plugin.length} · 统一前缀 hrp plugin <name>`),
     ...plugin.map((c) => st.cmdRow(c.usage, c.summary, c.extra, 34)),
     "",
-    `${st.dim("退出码")}  ${EXIT_CODES_SUMMARY}   ${st.dim("兼容别名")} ${st.cyan("herdr-pocket")}   ${st.dim("详细子帮助: hrp help browser|plugin|skill|logs|config")}`,
+    `${st.dim("退出码")}  ${EXIT_CODES_SUMMARY}   ${st.dim("兼容别名")} ${st.cyan("herdr-pocket")}   ${st.dim("详细子帮助: hrp help where|split|tab|agents|browser|plugin|skill|logs|config")}`,
   ];
   process.stdout.write(`${lines.join("\n")}\n`);
 }
@@ -905,9 +1069,17 @@ async function runDaemon(argv: string[]): Promise<void> {
               sources: host.sources,
               local: host.agents.length,
               tools: host.tools(),
+              capabilities: {
+                spatialWhere: true,
+                tabSplit: true,
+                tabRebalance: true,
+                threadRead: true,
+              },
               devices: [...host.devices.values()],
               agents,
             };
+          } else if (req.op === "peer") {
+            res = { ok: true, result: await host.peerControl(req) };
           } else if (req.op === "call") {
             res = { ok: true, result: await host.call(req.to, req.method, req.params) };
           } else if (req.op === "exit") {
@@ -916,7 +1088,20 @@ async function runDaemon(argv: string[]): Promise<void> {
             setTimeout(() => shutdown(), 50);
           } else res = { ok: false, error: "unknown op" };
         } catch (e) {
-          res = { ok: false, error: (e as Error).message };
+          const err = e as Error & {
+            code?: string;
+            changed?: boolean;
+            next?: string[];
+            details?: Record<string, unknown>;
+          };
+          res = {
+            ok: false,
+            error: err.message,
+            ...(err.code ? { code: err.code } : {}),
+            ...(err.changed !== undefined ? { changed: err.changed } : {}),
+            ...(err.next ? { next: err.next } : {}),
+            ...(err.details ? { details: err.details } : {}),
+          };
         }
         sock.end(`${JSON.stringify(res)}\n`);
       }),
@@ -1330,8 +1515,631 @@ function agentStatusDot(st: ReturnType<typeof createStyle>, status: Agent["statu
   return st.dot("off");
 }
 
+// Wait only for an explicit correlated reply. Deadline is a CLI patience budget, not a causal heuristic.
+const PEER_WAIT_MS = 60_000;
+const PEER_POLL_MS = 500;
+const DEFAULT_TERMINAL_READ_LINES = 80;
+const HOST_CAPABILITIES_PROBE_TIMEOUT_MS = 800;
+
+function selfHintFromEnv() {
+  const env = process.env;
+  return {
+    terminal:
+      env.HERDR_POCKET_AGENT_KEY ||
+      env.HERDR_AGENT_KEY ||
+      env.HERDR_POCKET_TERMINAL ||
+      env.HC_TERMINAL_ID ||
+      env.HC_TERMINAL ||
+      env.HERDR_TERMINAL_ID ||
+      env.HERDR_TERMINAL,
+    pane: env.HERDR_PANE,
+    session: env.HERDR_POCKET_SESSION_KEY || env.UNIFLO_SESSION_KEY,
+    pid: process.ppid,
+    cwd: process.cwd(),
+  };
+}
+
+function exitCodeForSpatialError(code: string | undefined): number {
+  if (
+    code === SPATIAL_ERROR_CODES.GRID_SIZE_MISMATCH ||
+    code === SPATIAL_ERROR_CODES.THREAD_VIEW_REQUIRED ||
+    code === SPATIAL_ERROR_CODES.UNKNOWN_HARNESS ||
+    code === "usage" ||
+    code === "bad_request"
+  ) {
+    return EXIT_USAGE;
+  }
+  return EXIT_FAIL;
+}
+
+async function callLocalPeerControl(
+  ctx: OutputContext,
+  command: string,
+  action: string,
+  extras: Record<string, unknown>,
+): Promise<any> {
+  let r: any;
+  try {
+    r = await control({ op: "peer", action, hint: selfHintFromEnv(), ...extras });
+  } catch (err) {
+    failCtx(
+      ctx,
+      command,
+      "daemon_unavailable",
+      `local hostd unavailable: ${(err as Error).message}`,
+      EXIT_FAIL,
+      ["hrp status", "hrp run"],
+      { changed: false },
+    );
+  }
+  if (!r?.ok) {
+    const code = typeof r?.code === "string" && r.code ? r.code : "peer_error";
+    const msg = typeof r?.error === "string" && r.error ? r.error : "local hostd unavailable";
+    const next = Array.isArray(r?.next) ? (r.next as string[]) : undefined;
+    const changed = typeof r?.changed === "boolean" ? r.changed : false;
+    const details = r?.details && typeof r.details === "object" ? (r.details as Record<string, unknown>) : undefined;
+    failCtx(ctx, command, code, msg, exitCodeForSpatialError(code), next, {
+      changed,
+      ...(details ? { details } : {}),
+    });
+  }
+  return r.result;
+}
+
+function printWhereHelp(ctx: OutputContext): void {
+  const spec = SPATIAL_INTENT_SPECS[0]!;
+  if (ctx.mode === "json") {
+    printJsonEnvelope("where help", {
+      command: "where",
+      usage: spec.usage,
+      kind: spec.kind,
+      defaultScope: spec.defaultScope,
+      aliases: spec.aliases,
+      summary: spec.summary,
+      example: spec.example,
+    });
+    return;
+  }
+  const lines = [
+    "hrp where — locate your bound device/space/tab/pane, ASCII 2D grid, and peers (read-only)",
+    `usage: ${spec.usage}`,
+    "scope: caller's bound tab (never follows desktop foreground tab); fails closed with UNBOUND_INSTANCE if ambiguous.",
+    "aliases: hrp whoami | hrp agents self",
+    `example: ${spec.example}`,
+  ];
+  process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+function printSplitHelp(ctx: OutputContext): void {
+  const spec = SPATIAL_INTENT_SPECS[1]!;
+  if (ctx.mode === "json") {
+    printJsonEnvelope("split help", {
+      command: "split",
+      usage: spec.usage,
+      kind: spec.kind,
+      defaultScope: spec.defaultScope,
+      summary: spec.summary,
+      options: {
+        "--panes <TOTAL>": "Final total visible panes in this bound tab (TOTAL includes existing panes; never closes panes).",
+        "--harness <self|ID|shell>": "Program for newly created panes only (default: shell; self = same harness fresh session).",
+        "--grid <COLSxROWS>": "Explicit columns × rows target grid (e.g. 3x2 = 3 columns, 2 rows; must equal TOTAL).",
+        "--dry-run": "Preview exact planned equal-area layout and ASCII map with 0 spawns and 0 writes.",
+        "--request-id <ID>": "Idempotency key so retries return the original receipt without double-spawning.",
+      },
+      example: spec.example,
+    });
+    return;
+  }
+  const lines = [
+    "TOTAL includes existing panes; new panes default to shells.",
+    `usage: ${spec.usage}`,
+    "  (no --panes)            add +1 pane to your bound tab and rebalance all panes to 1/N equal area",
+    "  --panes <TOTAL>         grow bound tab to TOTAL equal-area panes (if already TOTAL: rebalance only; if < existing: error, never closes)",
+    "  --harness <self|ID|shell>  program for NEW panes only (default: shell; existing panes untouched)",
+    "  --grid <COLSxROWS>      explicit columns × rows layout (e.g. 3x2 = 3 cols, 2 rows)",
+    "  --dry-run               preview exact layout with 0 spawns and 0 writes",
+    "  --request-id <ID>       safe retry key (returns original receipt without double-spawning)",
+    "examples:",
+    "  hrp split --panes 4",
+    "  hrp split --panes 3 --harness codex",
+    "  hrp split --panes 4 --dry-run",
+  ];
+  process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+function printTabRebalanceHelp(ctx: OutputContext): void {
+  const spec = SPATIAL_INTENT_SPECS[2]!;
+  if (ctx.mode === "json") {
+    printJsonEnvelope("tab rebalance help", {
+      command: "tab rebalance",
+      usage: spec.usage,
+      kind: spec.kind,
+      defaultScope: spec.defaultScope,
+      aliases: spec.aliases,
+      summary: spec.summary,
+      options: {
+        "--grid <COLSxROWS>": "Explicit columns × rows (e.g. 3x2 = 3 columns, 2 rows); must equal existing visible pane count.",
+        "--dry-run": "Preview exact equal-area plan with 0 writes.",
+        "--request-id <ID>": "Idempotency key for safe retry.",
+      },
+      example: spec.example,
+    });
+    return;
+  }
+  const lines = [
+    "hrp tab rebalance — rearrange existing panes in your bound tab into an exact 1/N equal-area grid (0 created, 0 closed)",
+    `usage: ${spec.usage}`,
+    "  --grid <COLSxROWS>   columns × rows (e.g. --grid 3x2 = 3 columns, 2 rows; mismatch errors with GRID_SIZE_MISMATCH)",
+    "  --dry-run            preview planned layout with 0 writes",
+    "  --request-id <ID>    safe retry key",
+    "alias: hrp rebalance [--grid COLSxROWS] [--dry-run] [--request-id ID]",
+    "examples:",
+    "  hrp tab rebalance",
+    "  hrp tab rebalance --grid 3x2",
+  ];
+  process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+function printAgentsHelp(ctx: OutputContext): void {
+  if (ctx.mode === "json") {
+    printJsonEnvelope("agents help", {
+      command: "agents",
+      subcommands: [
+        "hrp where",
+        "hrp agents find <text>",
+        "hrp agents read TARGET [--view terminal|thread] [--lines N] [--max-bytes B] [--before CURSOR]",
+        "hrp agents tell [--queue] [--interrupt] [--wait] <agent-key> <text>",
+        "hrp agents reply <message-id> <text>",
+        "hrp agents receipt <message-id>",
+        "hrp agents [list] [--all] [--device <name|id>]",
+        "hrp agents send <device>/<agent> <text...>",
+        "hrp agents keys <device>/<agent> <key...>",
+        "hrp agents stop <device>/<agent> [--kill]",
+      ],
+    });
+    return;
+  }
+  const lines = [
+    "usage:",
+    "  hrp where | hrp agents find <text>",
+    "  hrp agents read TARGET [--view terminal|thread] [--lines N] [--max-bytes B] [--before CURSOR]",
+    "  hrp agents tell [--queue] [--interrupt] [--wait] <agent-key> <text>  (auto-steers busy peers mid-turn; --queue waits until turn ends)",
+    "  hrp agents reply <message-id> <text> | hrp agents receipt <message-id>",
+    "  hrp agents [list] [--all] [--device <name|id>] [--json|--ai|--human]",
+    "  hrp agents send <device>/<agent> <text...>",
+    "  hrp agents keys <device>/<agent> <key...>",
+    "  hrp agents stop <device>/<agent> [--kill]",
+  ];
+  process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+function printAgentsReadHelp(ctx: OutputContext): void {
+  const spec = SPATIAL_INTENT_SPECS[3]!;
+  if (ctx.mode === "json") {
+    printJsonEnvelope("agents read help", {
+      command: "agents read",
+      usage: spec.usage,
+      kind: spec.kind,
+      summary: spec.summary,
+      maxThreadBytes: THREAD_READ_RESULT_MAX_BYTES,
+      options: {
+        "--view <terminal|thread>": "Default: terminal for bare <device>/<agent>, thread for thread:... pointers.",
+        "--lines <N>": "Terminal view only (default: 80). Rejected in thread view.",
+        "--max-bytes <B>": `Thread view only (default & hard cap: ${THREAD_READ_RESULT_MAX_BYTES} UTF-8 bytes; can only lower).`,
+        "--before <CURSOR>": "Thread view pagination cursor (nextBefore from previous response). Rejected in terminal view.",
+      },
+      examples: [
+        "hrp agents read <thread-pointer>",
+        "hrp agents read <device>/<agent> --view thread --max-bytes 12000",
+        "hrp agents read <device>/<agent> --lines 80",
+      ],
+    });
+    return;
+  }
+  const lines = [
+    "hrp agents read — read terminal tail OR read-only peer conversation thread (never contacts or wakes the peer)",
+    `usage: ${spec.usage}`,
+    "  bare <device>/<agent>       terminal tail (--lines 80, backward-compatible)",
+    "  <thread-pointer>            auto-selects --view thread (read-only completed conversation)",
+    "  <device>/<agent> --view thread  explicit read-only conversation view",
+    `  --max-bytes <B>             thread view only (default & max ${THREAD_READ_RESULT_MAX_BYTES} UTF-8 bytes; can only lower)`,
+    "  --before <CURSOR>           thread view pagination cursor (incompatible with --view terminal)",
+    "  --lines <N>                 terminal view only (incompatible with --view thread)",
+  ];
+  process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+function renderSpatialMutationOutput(
+  ctx: OutputContext,
+  command: "split" | "tab rebalance",
+  receipt: {
+    dryRun?: boolean;
+    changed?: boolean;
+    replayed?: boolean;
+    layoutCommitted?: boolean;
+    spaceId: string;
+    tabId: string;
+    beforeRevision: number;
+    afterRevision: number;
+    existingPaneCount?: number;
+    targetPaneCount?: number;
+    panesToCreate?: number;
+    harness?: string;
+    gridPlan?: { gridLabel?: string; totalPanes?: number };
+    createdPaneIds?: string[];
+    unchangedPaneIds?: string[];
+    createdTargets?: string[];
+    readiness?: Array<{ paneId: string; target: string; harness: string; ready: boolean; status?: string }>;
+    layout?: SpatialTabLayout | null;
+  },
+): void {
+  const next = receipt.dryRun
+    ? [command === "split" ? "hrp split --panes " + (receipt.targetPaneCount ?? "") : "hrp tab rebalance"]
+    : ["hrp where"];
+
+  if (ctx.mode === "json") {
+    printJsonEnvelope(command, receipt, { next });
+    return;
+  }
+
+  const modeTag = receipt.dryRun
+    ? "dry-run (0 writes)"
+    : receipt.replayed
+      ? "replayed receipt"
+      : receipt.changed
+        ? `committed rev ${receipt.beforeRevision} -> ${receipt.afterRevision}`
+        : `no-op (already balanced, rev ${receipt.afterRevision})`;
+  const createdCount = receipt.createdPaneIds?.length ?? 0;
+  const header = `hrp ${command} · ${modeTag} · tab ${receipt.tabId} · grid ${receipt.gridPlan?.gridLabel ?? "-"} · created=${createdCount} unchanged=${receipt.unchangedPaneIds?.length ?? 0}`;
+  const lines = [header];
+  if (receipt.layout) {
+    lines.push(receipt.layout.summary);
+    lines.push(receipt.layout.ascii);
+  }
+  if (receipt.readiness && receipt.readiness.length > 0) {
+    lines.push(
+      "new_panes: " +
+        receipt.readiness
+          .map((r) => `${r.paneId}=${r.target}(${r.harness},${r.ready ? "ready" : r.status ?? "starting"})`)
+          .join(" | "),
+    );
+  }
+  process.stdout.write(`${lines.join("\n")}\n`);
+}
+
+async function splitCommand(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
+  const { flags, rest } = extractOutputFlags(argv, leadingFlags);
+  const ctx = resolveOutputContext(flags);
+
+  if (rest.includes("--count") || rest.some((a) => a.startsWith("--count="))) {
+    failCtx(
+      ctx,
+      "split",
+      "usage",
+      "use --panes <TOTAL> instead of --count (TOTAL includes existing panes; new panes default to shells).",
+      EXIT_USAGE,
+      ["hrp split --panes 4 --dry-run", "hrp split --help"],
+      { changed: false },
+    );
+  }
+
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: rest,
+      allowPositionals: true,
+      options: {
+        panes: { type: "string" },
+        harness: { type: "string" },
+        grid: { type: "string" },
+        "dry-run": { type: "boolean", default: false },
+        "request-id": { type: "string" },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    });
+  } catch (err) {
+    failCtx(ctx, "split", "usage", (err as Error).message, EXIT_USAGE, ["hrp split --help"], { changed: false });
+  }
+
+  const { values, positionals } = parsed;
+  if (values.help) {
+    printSplitHelp(ctx);
+    return;
+  }
+  if (positionals.length > 0) {
+    failCtx(
+      ctx,
+      "split",
+      "usage",
+      `unexpected positional argument "${positionals[0]}" (use --panes <TOTAL>, --harness <id>, --grid <COLSxROWS>).`,
+      EXIT_USAGE,
+      ["hrp split --help"],
+      { changed: false },
+    );
+  }
+
+  let panes: number | undefined;
+  if (values.panes !== undefined) {
+    if (!/^\d+$/.test(values.panes.trim())) {
+      failCtx(
+        ctx,
+        "split",
+        SPATIAL_ERROR_CODES.GRID_SIZE_MISMATCH,
+        `GRID_SIZE_MISMATCH: --panes must be a positive integer (got "${values.panes}"). Nothing changed.`,
+        EXIT_USAGE,
+        ["hrp split --help"],
+        { changed: false },
+      );
+    }
+    panes = Number.parseInt(values.panes.trim(), 10);
+    if (panes < ONE_PANE || panes > MAX_SPLIT_PANES) {
+      failCtx(
+        ctx,
+        "split",
+        SPATIAL_ERROR_CODES.GRID_SIZE_MISMATCH,
+        `GRID_SIZE_MISMATCH: --panes must be between ${ONE_PANE} and ${MAX_SPLIT_PANES} (got ${panes}). Nothing changed.`,
+        EXIT_USAGE,
+        ["hrp split --help"],
+        { changed: false },
+      );
+    }
+  }
+
+  if (values.grid !== undefined) {
+    try {
+      parseGridSpec(values.grid);
+    } catch (err) {
+      const se = err instanceof SpatialControlError ? err : null;
+      failCtx(
+        ctx,
+        "split",
+        se?.code ?? SPATIAL_ERROR_CODES.GRID_SIZE_MISMATCH,
+        (err as Error).message,
+        EXIT_USAGE,
+        se?.next ?? ["hrp tab rebalance --dry-run"],
+        { changed: false },
+      );
+    }
+  }
+
+  const receipt = await callLocalPeerControl(ctx, "split", "split", {
+    ...(panes !== undefined ? { panes } : {}),
+    ...(values.harness !== undefined ? { harness: values.harness } : {}),
+    ...(values.grid !== undefined ? { grid: values.grid } : {}),
+    dryRun: Boolean(values["dry-run"]),
+    ...(values["request-id"] ? { requestId: values["request-id"] } : {}),
+  });
+  renderSpatialMutationOutput(ctx, "split", receipt);
+}
+
+async function tabCommand(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
+  const lead = extractLeadingOutputFlags(argv);
+  const mergedLead: OutputModeFlags = { ...leadingFlags, ...lead.flags };
+  const [sub, ...rest] = lead.rest;
+  if (!sub || sub === "help" || sub === "-h" || sub === "--help") {
+    const { flags } = extractOutputFlags(rest, mergedLead);
+    printTabRebalanceHelp(resolveOutputContext(flags));
+    return;
+  }
+  if (sub === "rebalance") {
+    return rebalanceCommand(rest, mergedLead);
+  }
+  const { flags } = extractOutputFlags(rest, mergedLead);
+  failCtx(
+    resolveOutputContext(flags),
+    `tab ${sub}`,
+    "usage",
+    `unknown tab subcommand: ${sub} (expected rebalance)`,
+    EXIT_USAGE,
+    ["hrp tab rebalance --help"],
+    { changed: false },
+  );
+}
+
+async function rebalanceCommand(
+  argv: string[],
+  leadingFlags: OutputModeFlags,
+  invocation?: string,
+): Promise<void> {
+  const { flags, rest } = extractOutputFlags(argv, leadingFlags);
+  const ctx = resolveOutputContext(flags);
+
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: rest,
+      allowPositionals: true,
+      options: {
+        grid: { type: "string" },
+        "dry-run": { type: "boolean", default: false },
+        "request-id": { type: "string" },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    });
+  } catch (err) {
+    failCtx(ctx, "tab rebalance", "usage", (err as Error).message, EXIT_USAGE, ["hrp tab rebalance --help"], {
+      changed: false,
+    });
+  }
+
+  const { values, positionals } = parsed;
+  if (values.help) {
+    printTabRebalanceHelp(ctx);
+    return;
+  }
+  if (positionals.length > 0) {
+    failCtx(
+      ctx,
+      "tab rebalance",
+      "usage",
+      `unexpected positional argument "${positionals[0]}" (use --grid COLSxROWS, --dry-run).`,
+      EXIT_USAGE,
+      ["hrp tab rebalance --help"],
+      { changed: false },
+    );
+  }
+  if (values.grid !== undefined) {
+    try {
+      parseGridSpec(values.grid);
+    } catch (err) {
+      const se = err instanceof SpatialControlError ? err : null;
+      failCtx(
+        ctx,
+        "tab rebalance",
+        se?.code ?? SPATIAL_ERROR_CODES.GRID_SIZE_MISMATCH,
+        (err as Error).message,
+        EXIT_USAGE,
+        se?.next ?? ["hrp tab rebalance --dry-run"],
+        { changed: false },
+      );
+    }
+  }
+
+  const receipt = await callLocalPeerControl(ctx, "tab rebalance", "rebalance", {
+    ...(values.grid !== undefined ? { grid: values.grid } : {}),
+    dryRun: Boolean(values["dry-run"]),
+    ...(values["request-id"] ? { requestId: values["request-id"] } : {}),
+  });
+  renderSpatialMutationOutput(
+    ctx,
+    "tab rebalance",
+    invocation ? { ...receipt, invocation } : receipt,
+  );
+}
+
+async function peerCommand(
+  action: string,
+  argv: string[],
+  leadingFlags: OutputModeFlags,
+  invocation?: string,
+) {
+  const { flags, rest } = extractLeadingOutputFlags(argv);
+  const extracted =
+    action === "where" || action === "find" || action === "receipt"
+      ? extractOutputFlags(rest, { ...leadingFlags, ...flags })
+      : { flags: { ...leadingFlags, ...flags }, rest };
+  const ctx = resolveOutputContext(extracted.flags);
+
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: extracted.rest,
+      allowPositionals: true,
+      options: {
+        interrupt: { type: "boolean" },
+        queue: { type: "boolean" },
+        wait: { type: "boolean" },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    });
+  } catch (err) {
+    failCtx(ctx, action === "where" ? "where" : `agents ${action}`, "usage", (err as Error).message, EXIT_USAGE, [
+      action === "where" ? "hrp where --help" : "hrp agents --help",
+    ]);
+  }
+  const { positionals, values } = parsed;
+  if (values.help) {
+    if (action === "where") printWhereHelp(ctx);
+    else printAgentsHelp(ctx);
+    return;
+  }
+
+  const [target, ...words] = positionals;
+  const cmdName = action === "where" ? "where" : `agents ${action}`;
+  const emit = (data: unknown) =>
+    ctx.mode === "json" ? printJsonEnvelope(cmdName, data) : console.log(JSON.stringify(data, null, 2));
+
+  if (action === "find") {
+    if (!target) failCtx(ctx, "agents find", "usage", "usage: hrp agents find <text>", EXIT_USAGE);
+    const stateNow = await state();
+    const query = positionals.join(" ").toLowerCase();
+    return emit(
+      stateNow.agents
+        .filter(
+          (a) =>
+            !a.isShell &&
+            [
+              a.key,
+              a.name,
+              a.title,
+              a.where,
+              a.cwd,
+              a.harness,
+              stateNow.devices.find((d) => d.id === a.deviceId)?.name,
+            ].some((v) => v?.toLowerCase().includes(query)),
+        )
+        .map((a) => ({
+          target: a.key,
+          harness: a.harness,
+          where: a.where,
+          cwd: a.cwd,
+          title: a.name ?? a.title,
+          ...(a.sessionKey
+            ? { threadPointer: encodeThreadPointer({ deviceId: a.deviceId, agentKey: a.key, sessionKey: a.sessionKey }) }
+            : {}),
+        })),
+    );
+  }
+
+  if (action === "where") {
+    const data = await callLocalPeerControl(ctx, "where", "where", {});
+    const jsonData = invocation ? { ...data, invocation } : data;
+    if (ctx.mode === "json") {
+      printJsonEnvelope("where", jsonData);
+      return;
+    }
+    const layout = data.layout as SpatialTabLayout | null | undefined;
+    const peers = Array.isArray(data.peers) ? (data.peers as Array<Record<string, unknown>>) : [];
+    const lines: string[] = [];
+    if (layout) {
+      lines.push(layout.summary);
+      lines.push(layout.ascii);
+    } else {
+      const s = data.self as Record<string, unknown>;
+      lines.push(`self: ${String(s?.target ?? "-")} (${String(s?.harness ?? "-")}) | layout: unavailable`);
+    }
+    if (peers.length > 0) {
+      lines.push("");
+      lines.push("peers:");
+      for (const p of peers) {
+        const ptr = typeof p.threadPointer === "string" ? ` thread=${p.threadPointer}` : "";
+        lines.push(`  - ${String(p.target)} (${String(p.harness ?? "-")})${ptr}`);
+      }
+    }
+    process.stdout.write(`${lines.join("\n")}\n`);
+    return;
+  }
+
+  if (!target) failCtx(ctx, cmdName, "usage", "missing peer target or message id", EXIT_USAGE);
+  if (action === "receipt") {
+    return emit(await callLocalPeerControl(ctx, cmdName, "status", { id: target, includeMeta: true }));
+  }
+  if (!words.length) failCtx(ctx, cmdName, "usage", "missing peer message text", EXIT_USAGE);
+  const result = await callLocalPeerControl(ctx, cmdName, action, {
+    target,
+    id: target,
+    text: words.join(" "),
+    interrupt: values.interrupt,
+    ...(action === "tell" && values.queue ? { queueOnly: true } : {}),
+  });
+  if (values.wait && action === "tell") {
+    const deadline = performance.now() + PEER_WAIT_MS;
+    do {
+      const st = await callLocalPeerControl(ctx, cmdName, "status", { id: result.id, includeMeta: true });
+      if (st.reply !== null) return emit({ ...result, reply: st.reply, ...(st.threadPointer ? { threadPointer: st.threadPointer } : {}) });
+      await new Promise((r) => setTimeout(r, PEER_POLL_MS));
+    } while (performance.now() < deadline);
+    process.exitCode = 1;
+    return emit({ ...result, wait: "timeout", next: "hrp agents receipt " + result.id });
+  }
+  return emit(result);
+}
+
 async function agentsCommand(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
   const first = argv[0];
+  if (first === "self") return peerCommand("where", argv.slice(1), leadingFlags, "agents self");
+  if (first && ["find", "tell", "reply", "receipt"].includes(first)) return peerCommand(first, argv.slice(1), leadingFlags);
+  if (first === "send" && ["--interrupt", "--wait", "--queue"].includes(argv[1] ?? "")) return peerCommand("tell", argv.slice(1), leadingFlags);
   if (first === "read" || first === "send" || first === "keys" || first === "stop") {
     return talk(first, argv.slice(1), leadingFlags);
   }
@@ -1358,16 +2166,7 @@ async function agentsCommand(argv: string[], leadingFlags: OutputModeFlags): Pro
   }
   const { values, positionals } = parsed;
   if (values.help) {
-    console.log(
-      [
-        "usage:",
-        "  hrp agents [list] [--all] [--device <name|id>] [--json|--ai|--human]",
-        "  hrp agents read <device>/<agent> [--lines N]",
-        "  hrp agents send <device>/<agent> <text...>",
-        "  hrp agents keys <device>/<agent> <key...>",
-        "  hrp agents stop <device>/<agent> [--kill]",
-      ].join("\n"),
-    );
+    printAgentsHelp(ctx);
     return;
   }
   if (positionals.length > 0) {
@@ -1731,15 +2530,158 @@ async function talk(cmd: "read" | "send" | "keys" | "stop", argv: string[], lead
         })();
   const ctx = resolveOutputContext(extracted.flags);
 
-  const { values, positionals } = parseArgs({
-    args: extracted.rest,
-    allowPositionals: true,
-    options: {
-      lines: { type: "string" },
-      kill: { type: "boolean", default: false },
-    },
-  });
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: extracted.rest,
+      allowPositionals: true,
+      options: {
+        lines: { type: "string" },
+        view: { type: "string" },
+        "max-bytes": { type: "string" },
+        before: { type: "string" },
+        kill: { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    });
+  } catch (err) {
+    failCtx(ctx, `agents ${cmd}`, "usage", (err as Error).message, EXIT_USAGE, [
+      cmd === "read" ? "hrp agents read --help" : "hrp agents --help",
+    ]);
+  }
+  const { values, positionals } = parsed;
+  if (values.help) {
+    if (cmd === "read") printAgentsReadHelp(ctx);
+    else printAgentsHelp(ctx);
+    return;
+  }
+
   const [target, ...words] = positionals;
+
+  if (cmd === "read") {
+    if (!target) {
+      failCtx(
+        ctx,
+        "agents read",
+        "usage",
+        "usage: hrp agents read <device>/<agent> [--lines N] | hrp agents read <thread-pointer> [--max-bytes B] [--before CURSOR]",
+        EXIT_USAGE,
+        ["hrp where", "hrp agents list"],
+        { changed: false },
+      );
+    }
+
+    const rawView = values.view?.trim().toLowerCase();
+    if (rawView !== undefined && rawView !== "terminal" && rawView !== "thread") {
+      failCtx(
+        ctx,
+        "agents read",
+        "usage",
+        `invalid --view "${values.view}" (expected terminal|thread).`,
+        EXIT_USAGE,
+        ["hrp agents read --help"],
+        { changed: false },
+      );
+    }
+
+    const pointerTarget = isThreadPointer(target);
+    if (pointerTarget && rawView === "terminal") {
+      failCtx(
+        ctx,
+        "agents read",
+        SPATIAL_ERROR_CODES.THREAD_VIEW_REQUIRED,
+        "THREAD_VIEW_REQUIRED: a thread pointer must be read with --view thread (omit --view or pass --view thread). Nothing changed.",
+        EXIT_USAGE,
+        [`hrp agents read ${target}`],
+        { changed: false },
+      );
+    }
+
+    const effectiveView: "terminal" | "thread" = pointerTarget ? "thread" : (rawView as "terminal" | "thread" | undefined) ?? "terminal";
+
+    if (effectiveView === "terminal" && (values.before !== undefined || values["max-bytes"] !== undefined)) {
+      failCtx(
+        ctx,
+        "agents read",
+        SPATIAL_ERROR_CODES.THREAD_VIEW_REQUIRED,
+        "THREAD_VIEW_REQUIRED: --before and --max-bytes require --view thread (or a thread:... pointer). Nothing changed.",
+        EXIT_USAGE,
+        [`hrp agents read ${target} --view thread`],
+        { changed: false },
+      );
+    }
+
+    if (effectiveView === "thread" && values.lines !== undefined) {
+      failCtx(
+        ctx,
+        "agents read",
+        "bad_request",
+        "bad_request: --lines is only valid for --view terminal; thread view uses --max-bytes and --before. Nothing changed.",
+        EXIT_USAGE,
+        [`hrp agents read ${target} --view thread --max-bytes ${THREAD_READ_RESULT_MAX_BYTES}`],
+        { changed: false },
+      );
+    }
+
+    if (effectiveView === "thread") {
+      let maxBytes: number | undefined;
+      if (values["max-bytes"] !== undefined) {
+        if (!/^\d+$/.test(values["max-bytes"].trim())) {
+          failCtx(
+            ctx,
+            "agents read",
+            "usage",
+            `--max-bytes must be a positive integer (got "${values["max-bytes"]}").`,
+            EXIT_USAGE,
+            ["hrp agents read --help"],
+            { changed: false },
+          );
+        }
+        const n = Number.parseInt(values["max-bytes"].trim(), 10);
+        if (n < THREAD_READ_MIN_BYTES) {
+          failCtx(
+            ctx,
+            "agents read",
+            "usage",
+            `--max-bytes must be at least ${THREAD_READ_MIN_BYTES} bytes (got ${n}).`,
+            EXIT_USAGE,
+            ["hrp agents read --help"],
+            { changed: false },
+          );
+        }
+        maxBytes = Math.min(THREAD_READ_RESULT_MAX_BYTES, n);
+      }
+
+      const threadRes = (await callLocalPeerControl(ctx, "agents read", "read_thread", {
+        target,
+        ...(pointerTarget ? { pointer: target } : {}),
+        ...(maxBytes !== undefined ? { maxBytes } : {}),
+        ...(values.before ? { before: values.before } : {}),
+      })) as ThreadReadResult;
+
+      const next = threadRes.nextBefore
+        ? [`hrp agents read ${threadRes.sessionRef.threadPointer} --before ${threadRes.nextBefore}`]
+        : undefined;
+
+      if (ctx.mode === "json") {
+        printJsonEnvelope("agents read", threadRes, { next });
+        return;
+      }
+
+      const header = `thread ${threadRes.sessionRef.agentKey} · session ${threadRes.sessionRef.sessionKey} · ${threadRes.events.length} event(s) · ${threadRes.bytesUsed}/${threadRes.maxBytes} B${threadRes.truncated ? " · truncated" : ""}`;
+      const lines = [header];
+      for (const ev of threadRes.events) {
+        const tsIso = Number.isFinite(ev.ts) && ev.ts > 0 ? new Date(ev.ts).toISOString() : "-";
+        lines.push(`[${ev.eventId}] ${ev.role} (${ev.sender}) @ ${tsIso}: ${ev.text}`);
+      }
+      if (threadRes.nextBefore) {
+        lines.push(`next_before: ${threadRes.nextBefore}`);
+      }
+      process.stdout.write(`${lines.join("\n")}\n`);
+      return;
+    }
+  }
+
   if (!target || !target.includes("/")) {
     failCtx(ctx, `agents ${cmd}`, "usage", `usage: hrp agents ${cmd} <device>/<agent> ...`, EXIT_USAGE, ["hrp agents list"]);
   }
@@ -1758,7 +2700,7 @@ async function talk(cmd: "read" | "send" | "keys" | "stop", argv: string[], lead
   let params: unknown;
   if (cmd === "read") {
     method = "terminal.read";
-    params = { agent, lines: Number(values.lines ?? 80) };
+    params = { agent, lines: Number(values.lines ?? DEFAULT_TERMINAL_READ_LINES) };
   } else if (cmd === "send") {
     if (!words.length) failCtx(ctx, "agents send", "usage", "nothing to send", EXIT_USAGE);
     method = "terminal.send";
@@ -1792,8 +2734,26 @@ async function talk(cmd: "read" | "send" | "keys" | "stop", argv: string[], lead
 async function capabilitiesCommand(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
   const { flags } = extractOutputFlags(argv, leadingFlags);
   const ctx = resolveOutputContext(flags);
-  const plugins = await inspectRegisteredPlugins();
+  const [plugins, daemonState] = await Promise.all([
+    inspectRegisteredPlugins(),
+    control({ op: "state" }, HOST_CAPABILITIES_PROBE_TIMEOUT_MS).catch(() => null),
+  ]);
   const skillSt = getHrpSkillStatus();
+  const hostCaps = daemonState?.capabilities && typeof daemonState.capabilities === "object"
+    ? { supported: true, ...daemonState.capabilities }
+    : daemonState
+      ? {
+          supported: false,
+          spatialWhere: false,
+          tabSplit: false,
+          tabRebalance: false,
+          threadRead: false,
+          reason: "unsupported by running hostd (older daemon)",
+        }
+      : {
+          supported: null,
+          reason: "daemon not running",
+        };
 
   const payload = {
     cli: "hrp",
@@ -1801,6 +2761,8 @@ async function capabilitiesCommand(argv: string[], leadingFlags: OutputModeFlags
     version: HOSTD_VERSION,
     modes: ["json", "ai", "human"],
     exitCodes: { ok: 0, fail: 1, usage: 2, auth: 4 },
+    hostCapabilities: hostCaps,
+    spatialCommands: SPATIAL_INTENT_SPECS,
     commands: COMMAND_CATALOG,
     plugins: plugins.map((p) => ({
       id: p.id,
@@ -3758,9 +4720,10 @@ function failCtx(
   message: string,
   exitCode = EXIT_FAIL,
   next?: string[],
+  extraData?: Record<string, unknown>,
 ): never {
   if (ctx.mode === "json") {
-    printJsonEnvelope(command, null, { ok: false, error: { code, message }, next });
+    printJsonEnvelope(command, extraData ?? null, { ok: false, error: { code, message }, next });
     process.exit(exitCode);
   }
   const hint = next?.length ? `\nHint: ${next.join(" · ")}` : "";

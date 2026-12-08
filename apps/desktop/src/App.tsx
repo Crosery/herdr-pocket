@@ -616,13 +616,19 @@ function PocketAppShell() {
 
   useEffect(() => {
     const onOpenMobileFile = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ agentKey?: string; path?: string; title?: string }>).detail;
+      const detail = (
+        ev as CustomEvent<{ agentKey?: string; path?: string; title?: string; absPath?: string; line?: number; endLine?: number }>
+      ).detail;
       if (!detail?.agentKey || !detail.path) return;
       const agentKey = detail.agentKey;
       const path = detail.path;
       const title = detail.title || path;
       void import("./views/WorkbenchView").then((m) => {
-        m.openWorkbenchFileFromAgent(agentKey, path, title);
+        m.openWorkbenchFileFromAgent(agentKey, path, title, {
+          absPath: detail.absPath,
+          line: detail.line,
+          endLine: detail.endLine,
+        });
         setWorkbenchAgent(agentKey);
         setTab("workbench");
       });

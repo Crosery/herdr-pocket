@@ -48,9 +48,13 @@ export type UnifloHarnessId = (typeof UNIFLO_HARNESS_IDS)[number];
 
 export const EXTRA_LAUNCHER_HARNESS_IDS = ["amp", "crush", "goose", "aider", "iflow"] as const;
 
+export const EXTENDED_LAUNCHER_HARNESS_IDS = ["deveco"] as const;
+
 export const ALL_KNOWN_HARNESS_IDS = [...UNIFLO_HARNESS_IDS, ...EXTRA_LAUNCHER_HARNESS_IDS] as const;
 
-export type KnownHarnessId = (typeof ALL_KNOWN_HARNESS_IDS)[number];
+export const ALL_SUPPORTED_HARNESS_IDS = [...ALL_KNOWN_HARNESS_IDS, ...EXTENDED_LAUNCHER_HARNESS_IDS] as const;
+
+export type KnownHarnessId = (typeof ALL_SUPPORTED_HARNESS_IDS)[number];
 
 export interface HarnessRegistryEntry {
   readonly id: KnownHarnessId;
@@ -382,10 +386,21 @@ export const HARNESS_REGISTRY: readonly HarnessRegistryEntry[] = [
     primaryBin: "iflow",
     aliases: ["iflow-cli", "i-flow"],
   },
+  {
+    id: "deveco",
+    label: "DevEco Code",
+    inUniflo: true,
+    primaryBin: "deveco",
+    aliases: ["deveco-code", "deveco code", "deveco-cli", "deveco studio code", "deveco studio"],
+    argvPathMarkers: ["@deveco/deveco-code", "/deveco-code/", "/.deveco/"],
+  },
 ];
 
-const KNOWN_HARNESS_SET = new Set<string>(ALL_KNOWN_HARNESS_IDS);
-const UNIFLO_HARNESS_SET = new Set<string>(UNIFLO_HARNESS_IDS);
+const KNOWN_HARNESS_SET = new Set<string>(ALL_SUPPORTED_HARNESS_IDS);
+const UNIFLO_HARNESS_SET = new Set<string>([
+  ...UNIFLO_HARNESS_IDS,
+  ...HARNESS_REGISTRY.filter((e) => e.inUniflo).map((e) => e.id),
+]);
 
 export const HARNESS_ALIAS_MAP: Readonly<Record<string, KnownHarnessId>> = (() => {
   const map: Record<string, KnownHarnessId> = {};

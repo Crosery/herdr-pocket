@@ -69,6 +69,7 @@ import {
 } from "../components/PocketUI";
 import { AgentUsageCard } from "../components/AgentUsageCard";
 import { BtwSideDrawer, executeAgentBtw, type BtwTurn } from "../components/BtwSideDrawer";
+import { ChatRuntimePinBar, extractClientFallbackTodoList } from "../components/ChatRuntimePinBar";
 import {
   ChatInlineImageThumb,
   ChatInlineVideoCard,
@@ -126,6 +127,7 @@ import {
   splitComposerAttachmentTokens,
 } from "../lib/chatImages";
 import {
+  areConvEventListsEquivalent,
   createBufferedEventMerger,
   foldConvEvents,
   foldConvEventsIncremental,
@@ -140,13 +142,18 @@ import {
 } from "../lib/chatFold";
 import {
   CHAT_AUTO_FILL_BUFFER_PX,
+  CHAT_LAYOUT_GAP_SETTLE_DELAY_MS,
   CHAT_SMOOTH_SCROLL_SETTLE_MS,
+  CHAT_USER_SCROLL_UP_SLOP_PX,
   CHAT_USER_WHEEL_UP_GRACE_MS,
+  computeClampedBottomScrollTop,
+  computeOverscrollPastBottomPx,
   computeSessionReplacePagination,
   createChatLayoutGapReporter,
   reconcilePinnedChatScroll,
   shouldAutoFillOlderHistory,
 } from "../lib/chatLayoutTelemetry";
+import { canUseChatUi } from "../shell/agentInfo";
 import { resolveLocalDirectLauncherArgv } from "../lib/fastLocalCreate";
 import {
   classifyChatEmptyNotice,
@@ -523,7 +530,7 @@ function AgentQuickMenu({
   );
   const items = (
     <>
-      {item("打开对话", () => onOpen("chat"))}
+      {canUseChatUi(state.agent) ? item("打开对话", () => onOpen("chat")) : null}
       {item("看终端", () => onOpen("term"))}
       {item(space ? `在「${space}」再开一个` : "在这台电脑再开一个", onNewHere)}
       {item("复制文件夹路径", onCopyPath, !state.agent.cwd)}
@@ -654,6 +661,9 @@ export function shouldTriggerChatReturnCatchup({
   return true;
 }
 
+const CHAT_DOM_HIBERNATE_MIN_EVENTS = 240;
+const STREAM_HIBERNATE_IDLE_MS = 180_000;
+
 export const AgentDetailPanel = memo(function AgentDetailPanel({
   agent,
   initialTab = "chat",
@@ -688,7 +698,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const toast = useToast();
   const localHostId = useLocalHostDeviceId();
   const hostOnline = liveStore.use((s) => s.devices[agent.deviceId]?.online ?? true);
-  const hostSources = liveStore.use((s) => s.devices[agent.deviceId]?.sources);
+  // Primitive key keeps `hostSources` referentially stable across device heartbeat snapshots
+  // so the session stream / `session.events` effect never tears down or flashes on poll ticks.
+  const hostSourcesKey = liveStore.use((s) => s.devices[agent.deviceId]?.sources?.join(",") ?? "");
+  const hostSources = useMemo<string[] | undefined>(
+    () => (hostSourcesKey ? hostSourcesKey.split(",") : undefined),
+    [hostSourcesKey],
+  );
   const hostHasUniflo = !hostSources || hostSources.length === 0 || hostSources.includes("uniflo");
   const chatDisplayMode = settingsStore.use((s) => s.chatDisplayMode);
   const [chatInitialLoading, setChatInitialLoading] = useState(false);
@@ -724,12 +740,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       setTermVisited(true);
       return;
     }
-    if (!termVisited && visible && agent.source === "hc" && localHostId === agent.deviceId) {
-      // Fast idle pre-warm for local terminals makes Chat <-> Terminal switches instantaneous without mount flicker.
-      const timer = window.setTimeout(() => setTermVisited(true), 40);
+    if (!termVisited && visible && hostOnline && (agent.source === "hc" || agent.source === "herdr")) {
+      // Fast idle pre-warm for local and remote terminals makes Chat <-> Terminal switches instantaneous without mount flicker.
+      const timer = window.setTimeout(() => setTermVisited(true), 32);
       return () => window.clearTimeout(timer);
     }
-  }, [activeMode, agent.deviceId, agent.source, localHostId, termVisited, visible]);
+  }, [activeMode, agent.deviceId, agent.source, hostOnline, localHostId, termVisited, visible]);
 
   // Symmetric fast pre-warm for Terminal -> ChatUI: while viewing a non-shell agent in Terminal mode,
   // warm `sessionEventsCache` in the background so switching to ChatUI renders cached history on Frame 0 (<1ms).
@@ -966,14 +982,15 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
   useEffect(() => {
     if (visible) return;
-    // Keep actively working/blocked agents DOM-warm so switching back never triggers a synchronous
-    // 120-row Markdown rebuild jank; reclaim idle background tabs only after 5 minutes.
+    // Keep actively working/blocked agents and normal-sized tabs DOM-warm (`.v3-tab-layer.is-hidden`
+    // already suspends paint/layout via `content-visibility: hidden`), reclaiming only huge idle tabs after 5 minutes.
     const domTimer =
       agent.status !== "working" && agent.status !== "blocked"
         ? window.setTimeout(() => {
             if (visibleRef.current) return;
-            setChatDomHibernated(true);
             const cur = eventsStateRef.current;
+            if (cur.events.length <= CHAT_DOM_HIBERNATE_MIN_EVENTS) return;
+            setChatDomHibernated(true);
             const sid = cur.sessionKey;
             if (cur.events.length <= 160 || !stickRef.current || !sid || eventsOwnerRef.current.sessionKey !== sid) return;
             const trimmed = sliceTailAtPosBoundary(cur.events, 120);
@@ -989,10 +1006,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           }, 300_000)
         : undefined;
     const streamTimer =
-      agent.status !== "working"
+      agent.status !== "working" && agent.status !== "blocked"
         ? window.setTimeout(() => {
             if (!visibleRef.current) setStreamHibernated(true);
-          }, 45_000)
+          }, STREAM_HIBERNATE_IDLE_MS)
         : undefined;
     return () => {
       if (domTimer !== undefined) window.clearTimeout(domTimer);
@@ -1277,18 +1294,23 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         opts.merger.onInitialPage(filteredEvents, { replace: verdict.action === "replace" });
       } else if (verdict.action === "replace") {
         activeMergerRef.current?.reset();
-        setEventsState({
-          sessionKey: verdict.nextOwner.sessionKey,
-          events: filteredEvents.length ? mergeConvEvents([], filteredEvents) : [],
-        });
+        const nextEvents = filteredEvents.length ? mergeConvEvents([], filteredEvents) : [];
+        const nextSessionKey = verdict.nextOwner.sessionKey;
+        setEventsState((prev) =>
+          prev.sessionKey === nextSessionKey && areConvEventListsEquivalent(prev.events, nextEvents)
+            ? prev
+            : { sessionKey: nextSessionKey, events: nextEvents },
+        );
       } else {
-        setEventsState((prev) => ({
-          sessionKey: verdict.nextOwner.sessionKey,
-          events: mergeConvEvents(
-            prev.sessionKey === verdict.nextOwner.sessionKey ? prev.events : [],
-            filteredEvents,
-          ),
-        }));
+        const nextSessionKey = verdict.nextOwner.sessionKey;
+        setEventsState((prev) => {
+          const base = prev.sessionKey === nextSessionKey ? prev.events : [];
+          const nextEvents = mergeConvEvents(base, filteredEvents);
+          if (prev.sessionKey === nextSessionKey && (nextEvents === prev.events || areConvEventListsEquivalent(prev.events, nextEvents))) {
+            return prev;
+          }
+          return { sessionKey: nextSessionKey, events: nextEvents };
+        });
       }
     },
     [filterByClearBoundary, resetSessionViewState],
@@ -1449,15 +1471,21 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       const filtered = filterByClearBoundary(batch);
       const ownerSession = eventsOwnerRef.current.sessionKey ?? agent.sessionKey ?? null;
       if (options?.replace) {
-        setEventsState({
-          sessionKey: ownerSession,
-          events: filtered.length ? mergeConvEvents([], filtered) : [],
-        });
+        const nextEvents = filtered.length ? mergeConvEvents([], filtered) : [];
+        setEventsState((prev) =>
+          prev.sessionKey === ownerSession && areConvEventListsEquivalent(prev.events, nextEvents)
+            ? prev
+            : { sessionKey: ownerSession, events: nextEvents },
+        );
       } else if (filtered.length > 0) {
-        setEventsState((prev) => ({
-          sessionKey: ownerSession,
-          events: mergeConvEvents(prev.sessionKey === ownerSession ? prev.events : [], filtered),
-        }));
+        setEventsState((prev) => {
+          const base = prev.sessionKey === ownerSession ? prev.events : [];
+          const nextEvents = mergeConvEvents(base, filtered);
+          if (prev.sessionKey === ownerSession && (nextEvents === prev.events || areConvEventListsEquivalent(prev.events, nextEvents))) {
+            return prev;
+          }
+          return { sessionKey: ownerSession, events: nextEvents };
+        });
       }
     });
     activeMergerRef.current = merger;
@@ -1938,6 +1966,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       minIntervalMs: CHAT_RETURN_CATCHUP_MIN_INTERVAL_MS,
     });
     if (!shouldCatchup) return;
+    if (!agentChanged && prev.mode === "term" && activeMode === "chat") {
+      modelMeta.refresh();
+    }
     if (lastChatCatchupByAgentRef.current.size >= 64 && !lastChatCatchupByAgentRef.current.has(agent.key)) {
       const oldest = lastChatCatchupByAgentRef.current.keys().next().value;
       if (oldest !== undefined) lastChatCatchupByAgentRef.current.delete(oldest);
@@ -2131,6 +2162,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const rewindTurns = useMemo(
     () => (activeSub || agent.isShell ? [] : extractRewindTurnsFromEvents(displayedEvents)),
     [activeSub, agent.isShell, displayedEvents],
+  );
+  const fallbackTodoList = useMemo(
+    () => (activeSub || agent.isShell ? null : extractClientFallbackTodoList(displayedEvents, agent.harness)),
+    [activeSub, agent.harness, agent.isShell, displayedEvents],
   );
   const activeSubOptimistic = useMemo(
     () => (activeSub ? subOptimisticNotices.filter((n) => n.subKey === activeSub.key) : []),
@@ -2508,6 +2543,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     return el.contains(sel.anchorNode) || el.contains(sel.focusNode);
   }, []);
 
+  const clampAndPinBottom = useCallback((el: HTMLDivElement, allowNonZero = true) => {
+    const target = allowNonZero ? computeClampedBottomScrollTop(el.scrollHeight, el.clientHeight) : 0;
+    el.scrollTop = target;
+    prevScrollTopRef.current = el.scrollTop;
+  }, []);
+
   const scrollToBottom = useCallback((smooth = false) => {
     stickRef.current = true;
     userWheelUpUntilRef.current = 0;
@@ -2517,13 +2558,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     if (!el) return;
     if (smooth) {
       smoothScrollUntilRef.current = Date.now() + CHAT_SMOOTH_SCROLL_SETTLE_MS;
-      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      el.scrollTo({ top: computeClampedBottomScrollTop(el.scrollHeight, el.clientHeight), behavior: "smooth" });
     } else {
       smoothScrollUntilRef.current = 0;
-      el.scrollTop = hasAnyRenderedRowsRef.current ? el.scrollHeight : 0;
-      prevScrollTopRef.current = el.scrollTop;
+      clampAndPinBottom(el, hasAnyRenderedRowsRef.current);
     }
-  }, []);
+  }, [clampAndPinBottom]);
 
   const loadOlderEvents = useCallback(async (opts?: { autoFill?: boolean }) => {
     const startCursor = olderCursorRef.current;
@@ -2644,11 +2684,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         eventCount: eventsLenRef.current,
       },
     );
-    if (gap?.anomaly === "pinned_bottom_drift" && effectiveStick && !prependAnchorRef.current) {
-      scrollEl.scrollTop = scrollEl.scrollHeight;
-      prevScrollTopRef.current = scrollEl.scrollTop;
+    if (
+      (gap?.anomaly === "pinned_bottom_drift" && effectiveStick && !prependAnchorRef.current) ||
+      (gap?.anomaly === "overscroll_bottom_void" && !prependAnchorRef.current)
+    ) {
+      clampAndPinBottom(scrollEl, true);
     }
-  }, [activeMode, hasChatSelectionInside]);
+  }, [activeMode, clampAndPinBottom, hasChatSelectionInside]);
   const measureAndReportChatLayoutGapRef = useRef(measureAndReportChatLayoutGap);
   measureAndReportChatLayoutGapRef.current = measureAndReportChatLayoutGap;
 
@@ -2689,20 +2731,23 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     if (prependAnchorRef.current) {
       const anchor = prependAnchorRef.current;
       prependAnchorRef.current = null;
-      el.scrollTop = anchor.scrollTop + Math.max(0, el.scrollHeight - anchor.scrollHeight);
+      const maxTop = computeClampedBottomScrollTop(el.scrollHeight, el.clientHeight);
+      el.scrollTop = Math.min(maxTop, anchor.scrollTop + Math.max(0, el.scrollHeight - anchor.scrollHeight));
       prevScrollTopRef.current = el.scrollTop;
     } else if ((justEnteredChat || justBecameVisible) && initialPositionedRef.current && !stickRef.current) {
-      el.scrollTop = prevScrollTopRef.current;
-    } else if (!initialPositionedRef.current && hasAnyRows) {
-      el.scrollTop = el.scrollHeight;
+      const maxTop = computeClampedBottomScrollTop(el.scrollHeight, el.clientHeight);
+      el.scrollTop = Math.min(maxTop, prevScrollTopRef.current);
       prevScrollTopRef.current = el.scrollTop;
+    } else if (!initialPositionedRef.current && hasAnyRows) {
+      clampAndPinBottom(el, true);
       initialPositionedRef.current = true;
       stickRef.current = true;
       setAtBottom(true);
       setUnreadCount(0);
     } else if (stickRef.current && !hasSelectionInside()) {
-      el.scrollTop = hasAnyRows || agent.status === "working" || reconciled.awaitingReply || sending ? el.scrollHeight : 0;
-      prevScrollTopRef.current = el.scrollTop;
+      clampAndPinBottom(el, hasAnyRows || agent.status === "working" || reconciled.awaitingReply || sending);
+    } else if (computeOverscrollPastBottomPx(el.scrollTop, el.scrollHeight, el.clientHeight) > CHAT_USER_SCROLL_UP_SLOP_PX) {
+      clampAndPinBottom(el, true);
     }
     if (
       !activeSub &&
@@ -2717,10 +2762,33 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       autoFillCountRef.current += 1;
       void loadOlderEvents({ autoFill: true });
     } else if (initialPositionedRef.current && hasAnyRows && !loadingOlder) {
+      let gapRaf = 0;
       const gapTimer = window.setTimeout(() => {
-        measureAndReportChatLayoutGapRef.current();
-      }, 120);
-      return () => window.clearTimeout(gapTimer);
+        gapRaf = requestAnimationFrame(() => {
+          gapRaf = 0;
+          const cur = chatScrollRef.current;
+          if (cur && cur.clientHeight > 0) {
+            const overscroll = computeOverscrollPastBottomPx(cur.scrollTop, cur.scrollHeight, cur.clientHeight);
+            if (overscroll > CHAT_USER_SCROLL_UP_SLOP_PX && !prependAnchorRef.current) {
+              clampAndPinBottom(cur, true);
+            } else if (
+              stickRef.current &&
+              !prependAnchorRef.current &&
+              !hasChatSelectionInside(cur) &&
+              Date.now() >= smoothScrollUntilRef.current &&
+              Date.now() >= userWheelUpUntilRef.current
+            ) {
+              const dist = Math.max(0, cur.scrollHeight - cur.scrollTop - cur.clientHeight);
+              if (dist > 0) clampAndPinBottom(cur, true);
+            }
+          }
+          measureAndReportChatLayoutGapRef.current();
+        });
+      }, CHAT_LAYOUT_GAP_SETTLE_DELAY_MS);
+      return () => {
+        window.clearTimeout(gapTimer);
+        if (gapRaf) cancelAnimationFrame(gapRaf);
+      };
     }
   }, [
     activeMode,
@@ -2763,8 +2831,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       source: "scroll",
     });
     if (verdict.shouldPinToBottom) {
-      el.scrollTop = el.scrollHeight;
-      prevScrollTopRef.current = el.scrollTop;
+      clampAndPinBottom(el, true);
+    } else if (computeOverscrollPastBottomPx(el.scrollTop, el.scrollHeight, el.clientHeight) > CHAT_USER_SCROLL_UP_SLOP_PX) {
+      clampAndPinBottom(el, true);
     }
     stickRef.current = verdict.nextStickToBottom;
     setAtBottom(verdict.nextStickToBottom);
@@ -2801,8 +2870,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       const el = chatScrollRef.current;
       if (!el || el.clientHeight <= 0) return;
       if (!initialPositionedRef.current && hasAnyRenderedRowsRef.current) {
-        el.scrollTop = el.scrollHeight;
-        prevScrollTopRef.current = el.scrollTop;
+        clampAndPinBottom(el, true);
         initialPositionedRef.current = true;
         stickRef.current = true;
         setAtBottom(true);
@@ -2826,8 +2894,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         setAtBottom(verdict.nextStickToBottom);
       }
       if (verdict.shouldPinToBottom) {
-        el.scrollTop = el.scrollHeight;
-        prevScrollTopRef.current = el.scrollTop;
+        clampAndPinBottom(el, true);
+      } else if (computeOverscrollPastBottomPx(el.scrollTop, el.scrollHeight, el.clientHeight) > CHAT_USER_SCROLL_UP_SLOP_PX) {
+        clampAndPinBottom(el, true);
       }
     };
     const ro = new ResizeObserver(() => {
@@ -2916,19 +2985,6 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           ? modelId
           : `思考等级 ${formatEffortLabel(thinkingLevel)}`;
 
-      const resolvedAlias =
-        modelId && normalizeSwitchHarness(agent.harness) === "omp" && modelId.startsWith("@")
-          ? modelMeta.modelRoles?.[modelId.slice(1).toLowerCase()]
-          : undefined;
-      const displayModel = resolvedAlias ? stripModelEffortSuffix(resolvedAlias) : modelId ? stripModelEffortSuffix(modelId) : undefined;
-
-      applyModelMetaOverride({
-        ...(displayModel ? { currentModel: displayModel } : {}),
-        ...(thinkingLevel ? { currentThinking: thinkingLevel } : {}),
-      });
-      stickRef.current = true;
-      setAtBottom(true);
-
       const plan = buildHarnessSwitchCommands(agent.harness, { modelId, thinkingLevel });
       if (isTurnBusy) {
         schedulePendingModelSwitch(agent, { modelId, thinkingLevel, label: labelDesc });
@@ -2936,6 +2992,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         return;
       }
 
+      stickRef.current = true;
+      setAtBottom(true);
       cancelPendingModelSwitch(agent.key);
       logAction("model", "model.switch", {
         harness: agent.harness,
@@ -2949,10 +3007,15 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           ...(modelId ? { modelId } : {}),
           ...(thinkingLevel ? { thinkingLevel } : {}),
         });
-        applyModelMetaOverride({
-          ...(res.currentModel ? { currentModel: res.currentModel } : {}),
-          ...(res.currentThinking ? { currentThinking: res.currentThinking } : {}),
-        });
+        if (res.currentModel || res.currentThinking) {
+          applyModelMetaOverride({
+            ...(res.currentModel ? { currentModel: res.currentModel } : {}),
+            ...(res.currentThinking ? { currentThinking: res.currentThinking } : {}),
+          });
+        } else {
+          clearModelMetaOverride();
+        }
+        modelMeta.refresh();
         toast(res.note || `已切换：${labelDesc}`);
       } catch (e) {
         const err = e as { code?: string; message?: string };
@@ -2962,7 +3025,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             for (const cmd of plan.commands) {
               await rpcCall(agent.deviceId, "terminal.send", { agent: agent.key, text: cmd, enter: true });
             }
-            toast(`已切换：${labelDesc}`);
+            clearModelMetaOverride();
+            modelMeta.refresh();
+            toast(`已发送切换指令：${labelDesc}`);
           } catch (fallbackErr) {
             clearModelMetaOverride();
             toast((fallbackErr as Error).message || "切换失败", true);
@@ -2975,7 +3040,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         setSending(false);
       }
     },
-    [agent, applyModelMetaOverride, clearModelMetaOverride, isTurnBusy, modelMeta.modelRoles, toast],
+    [agent, applyModelMetaOverride, clearModelMetaOverride, isTurnBusy, modelMeta, toast],
   );
 
   const applyModelSwitch = useCallback(
@@ -3013,12 +3078,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   );
 
   const onModelsLoaded = useCallback((res: AgentModelsResult) => {
-    applyModelMetaOverride({
-      currentModel: res.currentModel || agent.model,
-      currentThinking: res.currentThinking || agent.thinkingLevel,
-      ...(res.modelRoles ? { modelRoles: res.modelRoles } : {}),
-    });
-  }, [agent.model, agent.thinkingLevel, applyModelMetaOverride]);
+    if (res.modelRoles) {
+      applyModelMetaOverride({ modelRoles: res.modelRoles });
+    }
+  }, [applyModelMetaOverride]);
 
   const runBtwQuestion = useCallback(
     async (question: string) => {
@@ -3235,8 +3298,16 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     if (action.actionKind === "model_switch" && staged.length === 0) {
       const sw = parseModelSwitchText(normalized);
       if (sw && (sw.model || sw.thinking)) {
+        const argTokens = normalized.trim().split(/\s+/).slice(1);
+        const embeddedEffortOnly =
+          Boolean(sw.model && sw.thinking) &&
+          argTokens.length === 1 &&
+          stripModelEffortSuffix(sw.model!) !== sw.model;
         clearComposerDraftFull(isOverride, false);
-        void runModelOrThinkingSwitch({ modelId: sw.model, thinkingLevel: sw.thinking });
+        void runModelOrThinkingSwitch({
+          modelId: sw.model,
+          thinkingLevel: embeddedEffortOnly ? undefined : sw.thinking,
+        });
         requestAnimationFrame(() => composer.textareaRef.current?.focus());
         return { handled: true, text: normalized };
       }
@@ -4133,36 +4204,38 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 onRefresh={refreshRootSubs}
               />
             ) : null}
-            <div className="segmented has-hint" title={`切换对话 / 终端视图（${shortcutText("togglePaneMode")}）`}>
-              <button
-                className={activeMode === "chat" ? "active" : ""}
-                onMouseEnter={() => {
-                  if (activeMode !== "chat" && !agent.isShell && !exitedToShell && agent.sessionKey && hostHasUniflo) {
-                    void termToChatPrefetcher.prefetch(agent.deviceId, agent.key, agent.sessionKey);
+            {canUseChatUi(agent) ? (
+              <div className="segmented has-hint" title={`切换对话 / 终端视图（${shortcutText("togglePaneMode")}）`}>
+                <button
+                  className={activeMode === "chat" ? "active" : ""}
+                  onMouseEnter={() => {
+                    if (activeMode !== "chat" && !agent.isShell && !exitedToShell && agent.sessionKey && hostHasUniflo) {
+                      void termToChatPrefetcher.prefetch(agent.deviceId, agent.key, agent.sessionKey);
+                    }
+                  }}
+                  onClick={() => selectMode("chat")}
+                >
+                  对话
+                </button>
+                <button
+                  className={activeMode === "term" ? "active" : ""}
+                  title={
+                    agent.subscreen
+                      ? "终端正打开子面板（发消息将自动返回）"
+                      : agent.status === "blocked"
+                        ? "终端正等待确认或输入"
+                        : undefined
                   }
-                }}
-                onClick={() => selectMode("chat")}
-              >
-                对话
-              </button>
-              <button
-                className={activeMode === "term" ? "active" : ""}
-                title={
-                  agent.subscreen
-                    ? "终端正打开子面板（发消息将自动返回）"
-                    : agent.status === "blocked"
-                      ? "终端正等待确认或输入"
-                      : undefined
-                }
-                onClick={() => selectMode("term")}
-              >
-                终端
-                {Boolean(agent.subscreen) || agent.status === "blocked" ? (
-                  <span className="term-attn-dot" aria-hidden />
-                ) : null}
-              </button>
-              <SpatialHint shortcut="togglePaneMode" corner="bottom" className="hide-on-bare-mod" />
-            </div>
+                  onClick={() => selectMode("term")}
+                >
+                  终端
+                  {Boolean(agent.subscreen) || agent.status === "blocked" ? (
+                    <span className="term-attn-dot" aria-hidden />
+                  ) : null}
+                </button>
+                <SpatialHint shortcut="togglePaneMode" corner="bottom" className="hide-on-bare-mod" />
+              </div>
+            ) : null}
             {onOpenWorkbench && agent.cwd && !agent.isShell ? (
               <PocketIconButton size="sm" tooltip="在工作台看它的文件" onClick={() => onOpenWorkbench(agent.key)}>
                 <FolderOpen size={14} />
@@ -4776,6 +4849,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         />
       ) : (
         <div className="t3-composer-shell">
+        {!isPlainShellChat ? (
+          <ChatRuntimePinBar
+            agent={agent}
+            fallbackTodoList={fallbackTodoList}
+          />
+        ) : null}
         {agent.subscreen ? (
           <div className="subscreen-recovery-banner" role="status" aria-live="polite" data-testid="subscreen-recovery-banner">
             <div className="subscreen-recovery-copy">

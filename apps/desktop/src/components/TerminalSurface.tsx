@@ -19,6 +19,7 @@ import { hasFileJumpModifier, openAgentFileTarget } from "../lib/openFileTarget"
 import { setConfig, useClientConfig } from "../lib/config";
 import { recordMeasuredTerminalCellCss } from "../lib/terminalGrid";
 import {
+  COMPOSITION_FINALIZE_DELAY_MS,
   attachTerminalImeBridge,
   chunkTerminalInputPayload,
   isImeKeyEvent,
@@ -142,7 +143,10 @@ import {
   deleteKittyPlacementsScoped,
   erasePlacementsInDisplay,
   erasePlacementsInLine,
+  formatMode2031ColorSchemeDsr,
+  formatOscColorQueryResponse,
   getTerminalThemeSpec,
+  resolveEffectiveTerminalAppearance,
   resolveTerminalAppearance,
   terminalPaletteSig,
   type TerminalThemeSpec,
@@ -447,6 +451,9 @@ export function TerminalSurface({
   const [systemDark, setSystemDark] = useState<boolean>(() =>
     typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-color-scheme: dark)")?.matches),
   );
+  const [domTheme, setDomTheme] = useState<string | null>(() =>
+    typeof document !== "undefined" ? document.documentElement.getAttribute("data-theme") : null,
+  );
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
@@ -455,16 +462,31 @@ export function TerminalSurface({
     mq.addEventListener?.("change", onChange);
     return () => mq.removeEventListener?.("change", onChange);
   }, []);
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
+    const root = document.documentElement;
+    const syncDomTheme = () => {
+      const next = root.getAttribute("data-theme");
+      setDomTheme((prev) => (prev === next ? prev : next));
+    };
+    syncDomTheme();
+    const mo = new MutationObserver(syncDomTheme);
+    mo.observe(root, { attributes: true, attributeFilter: ["data-theme"] });
+    return () => mo.disconnect();
+  }, []);
   // Installed themes (and imported ones being iterated on) repaint the xterm palette live.
   const activeThemeId = themeStore.use((s) => s.activeId);
   const activeThemeRev = themeStore.use((s) => s.installed);
   const activeSpec = useMemo<TerminalThemeSpec>(
-    () => getTerminalThemeSpec(resolveTerminalAppearance(themeChoice, systemDark)),
+    () => getTerminalThemeSpec(resolveEffectiveTerminalAppearance(themeChoice, systemDark, domTheme)),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [themeChoice, systemDark, activeThemeId, activeThemeRev],
+    [themeChoice, systemDark, domTheme, activeThemeId, activeThemeRev],
   );
   const activeSpecRef = useRef<TerminalThemeSpec>(activeSpec);
   activeSpecRef.current = activeSpec;
+  const colorSchemeReportRef = useRef(false);
+  const sendAutoInputRef = useRef<((data: string) => void) | null>(null);
+  const lastReportedColorModeRef = useRef<string>(activeSpec.mode);
 
   useLocalHostDeviceId();
   const fontCatalog = useTerminalFontCatalog();
@@ -1662,6 +1684,12 @@ export function TerminalSurface({
       }
       clearTerminalTextureAtlasSafe(term, webglRef.current);
       term.refresh(0, Math.max(0, term.rows - 1));
+      if (lastReportedColorModeRef.current !== activeSpec.mode) {
+        lastReportedColorModeRef.current = activeSpec.mode;
+        if (colorSchemeReportRef.current) {
+          sendAutoInputRef.current?.(formatMode2031ColorSchemeDsr(activeSpec.mode));
+        }
+      }
       syncResize(term);
       requestAnimationFrame(paintOverlays);
     };
@@ -2151,6 +2179,26 @@ export function TerminalSurface({
       }
       return false;
     });
+    sendAutoInputRef.current = (data: string) => {
+      void sendAutoInput(data);
+    };
+    const dispOsc10 = term.parser.registerOscHandler(10, (data) => {
+      if (data.trim() !== "?") return false;
+      const reply = formatOscColorQueryResponse(10, activeSpecRef.current.fg);
+      if (reply) void sendAutoInput(reply);
+      return true;
+    });
+    const dispOsc11 = term.parser.registerOscHandler(11, (data) => {
+      if (data.trim() !== "?") return false;
+      const reply = formatOscColorQueryResponse(11, activeSpecRef.current.bg);
+      if (reply) void sendAutoInput(reply);
+      return true;
+    });
+    const dispDsrColorScheme = term.parser.registerCsiHandler({ prefix: "?", final: "n" }, (params) => {
+      if (numParam(params[0], -1) !== 996) return false;
+      void sendAutoInput(formatMode2031ColorSchemeDsr(activeSpecRef.current.mode));
+      return true;
+    });
     const dispOsc52 = term.parser.registerOscHandler(52, (data) => {
       const semi = data.indexOf(";");
       if (semi < 0) return false;
@@ -2170,6 +2218,7 @@ export function TerminalSurface({
         const v = numParam(params[i], -1);
         if (v === 9001) kittyKeys.win32InputMode = true;
         else if (v === 2004) bracketedPasteRef.current = true;
+        else if (v === 2031) colorSchemeReportRef.current = true;
       }
       return false;
     });
@@ -2178,6 +2227,7 @@ export function TerminalSurface({
         const v = numParam(params[i], -1);
         if (v === 9001) kittyKeys.win32InputMode = false;
         else if (v === 2004) bracketedPasteRef.current = false;
+        else if (v === 2031) colorSchemeReportRef.current = false;
       }
       return false;
     });
@@ -2581,6 +2631,19 @@ export function TerminalSurface({
       term as unknown as { _core?: { _compositionHelper?: XtermCompositionHelperLike } }
     )._core?._compositionHelper;
     patchXtermCompositionHelper(compHelper, imeBridge);
+    let pendingDeferredResetTimer: number | null = null;
+    const flushSendingCompositionBeforeCustomSend = (shouldReset: boolean) => {
+      if (pendingDeferredResetTimer !== null) {
+        window.clearTimeout(pendingDeferredResetTimer);
+        pendingDeferredResetTimer = null;
+      }
+      if (compHelper?._isSendingComposition) {
+        compHelper._finalizeComposition?.(false);
+      }
+      if (shouldReset) {
+        imeBridge.resetBuffer();
+      }
+    };
     const onHostCaptureScroll = () => {
       if (hostEl.scrollLeft !== 0) hostEl.scrollLeft = 0;
     };
@@ -2612,6 +2675,7 @@ export function TerminalSurface({
       if (isTerminalBareModifierKey(e)) return false;
       if (e.type === "keyup") return true;
       if (isImeKeyEvent(e) || imeBridge.isComposing()) return true;
+      if (compHelper?._isComposing) return true;
       if (e.type !== "keydown") {
         // Prevent xterm's CoreBrowserTerminal._keyPress from emitting a stray "\r" after modified Enter.
         if (
@@ -2651,13 +2715,16 @@ export function TerminalSurface({
           return false;
         }
       }
-      if (shouldResetTerminalImeOnKeyDown(e)) {
+      const shouldResetIme = shouldResetTerminalImeOnKeyDown(e);
+      if (shouldResetIme) {
         if (compHelper?._isSendingComposition) {
-          window.setTimeout(() => {
+          if (pendingDeferredResetTimer !== null) window.clearTimeout(pendingDeferredResetTimer);
+          pendingDeferredResetTimer = window.setTimeout(() => {
+            pendingDeferredResetTimer = null;
             if (alive && !compHelper._isSendingComposition && !imeBridge.isComposing()) {
               imeBridge.resetBuffer();
             }
-          }, 0);
+          }, COMPOSITION_FINALIZE_DELAY_MS);
         } else {
           imeBridge.resetBuffer();
         }
@@ -2693,14 +2760,17 @@ export function TerminalSurface({
         }
         // macOS terminal line-navigation & erase matching herdr-app/defaults/keys.macos.json
         if (e.key === "ArrowLeft") {
+          flushSendingCompositionBeforeCustomSend(shouldResetIme);
           void sendInput("\x01");
           return consume();
         }
         if (e.key === "ArrowRight") {
+          flushSendingCompositionBeforeCustomSend(shouldResetIme);
           void sendInput("\x05");
           return consume();
         }
         if (e.key === "Backspace") {
+          flushSendingCompositionBeforeCustomSend(shouldResetIme);
           void sendInput("\x15");
           return consume();
         }
@@ -2709,14 +2779,17 @@ export function TerminalSurface({
 
       if (IS_MAC && e.altKey && !e.metaKey && !e.ctrlKey) {
         if (e.key === "ArrowLeft") {
+          flushSendingCompositionBeforeCustomSend(shouldResetIme);
           void sendInput("\x1bb");
           return consume();
         }
         if (e.key === "ArrowRight") {
+          flushSendingCompositionBeforeCustomSend(shouldResetIme);
           void sendInput("\x1bf");
           return consume();
         }
         if (e.key === "Backspace") {
+          flushSendingCompositionBeforeCustomSend(shouldResetIme);
           void sendInput("\x17");
           return consume();
         }
@@ -2757,6 +2830,7 @@ export function TerminalSurface({
         isShellRef.current,
       );
       if (encoded) {
+        flushSendingCompositionBeforeCustomSend(shouldResetIme);
         void sendInput(encoded);
         return consume();
       }
@@ -4286,6 +4360,11 @@ export function TerminalSurface({
       dispResize.dispose();
       dispWriteParsed.dispose();
       dispBuf.dispose();
+      sendAutoInputRef.current = null;
+      colorSchemeReportRef.current = false;
+      dispOsc10.dispose();
+      dispOsc11.dispose();
+      dispDsrColorScheme.dispose();
       dispOsc52.dispose();
       dispOsc66.dispose();
       dispCsiPush.dispose();
@@ -4305,6 +4384,10 @@ export function TerminalSurface({
       dispResetKeys.dispose();
       dispLinkProvider.dispose();
       dispData.dispose();
+      if (pendingDeferredResetTimer !== null) {
+        window.clearTimeout(pendingDeferredResetTimer);
+        pendingDeferredResetTimer = null;
+      }
       imeBridge.dispose();
       wheelCtrl.dispose();
       if (cancelWheelAnimRef.current === wheelCtrl.cancelAnimation) {
@@ -4500,7 +4583,13 @@ export function TerminalSurface({
           Math.abs(h - lastObservedBoxRef.current.h) < 1;
         if (sameBox) {
           centerScreenVerticalGap(hostRef.current, term);
-          flushPtyResize(term, focusedRef.current);
+          const ptyMismatch =
+            !ptySizeRef.current ||
+            ptySizeRef.current.cols !== term.cols ||
+            ptySizeRef.current.rows !== term.rows;
+          if (ptyMismatch) {
+            flushPtyResize(term, focusedRef.current);
+          }
         } else {
           lastObservedBoxRef.current = { w, h };
           syncResize(term, focusedRef.current || windowOwnsActivePane());

@@ -36,6 +36,8 @@ export interface ProcessInfo {
 }
 
 export interface PortScannerDeps {
+  /** Reuse host telemetry without opting into synthetic/mock provenance. */
+  processTable?: () => Promise<Map<number, ProcessInfo>>;
   platform?: NodeJS.Platform;
   listListeners?: () => Promise<RawListener[]>;
   listProcessParents?: () => Promise<Map<number, ProcessInfo>>;
@@ -1542,7 +1544,7 @@ export async function scanAgentListeningPorts(
   }
   if (pidToAgent.size === 0 && agentCwdInputs.length === 0 && agentByLocalId.size === 0) return result;
 
-  const procs = await (deps.listProcessParents ? deps.listProcessParents() : defaultListProcessParents(plat));
+  const procs = await (deps.listProcessParents ? deps.listProcessParents() : deps.processTable ? deps.processTable() : defaultListProcessParents(plat));
   const rawListeners = await (deps.listListeners ? deps.listListeners() : defaultListListeners(plat, procs));
   if (rawListeners.length === 0) {
     pruneProbeCache(new Set(), nowMs);

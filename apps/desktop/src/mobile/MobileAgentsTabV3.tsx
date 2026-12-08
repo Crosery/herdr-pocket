@@ -29,7 +29,7 @@ import {
   spacedTitle,
   updateSettings,
 } from "../lib/store";
-import { hasWorkingSubagents, listGroup } from "../shell/agentInfo";
+import { canUseChatUi, hasWorkingSubagents, listGroup } from "../shell/agentInfo";
 import { SpaceTileIcon } from "../shell/spaceIcon";
 import { CreateAgentModal } from "../views/AgentsView";
 
@@ -523,7 +523,9 @@ export function MobileAgentsTabV3({
         <div className="sheet-backdrop" onPointerDown={(e) => e.target === e.currentTarget && setMenu(null)}>
           <div className="action-sheet" role="menu" aria-label={agentTitle(menu)}>
             <div className="action-sheet-title truncate">{agentTitle(menu)}</div>
-            <button type="button" className="menu-item" onClick={() => { const k = menu.key; setMenu(null); onSelectAgent(k, "chat"); }}>打开对话</button>
+            {canUseChatUi(menu) ? (
+              <button type="button" className="menu-item" onClick={() => { const k = menu.key; setMenu(null); onSelectAgent(k, "chat"); }}>打开对话</button>
+            ) : null}
             <button type="button" className="menu-item" onClick={() => { const k = menu.key; setMenu(null); onSelectAgent(k, "term"); }}>打开终端</button>
             <button
               type="button"

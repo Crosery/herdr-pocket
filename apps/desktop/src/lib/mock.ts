@@ -92,7 +92,29 @@ const DEMO_AGENTS: Agent[] = [
     listeningPorts: [
       { port: 5173, pid: 41201, processName: "node", host: "127.0.0.1", protocol: "http", title: "Vite · Demo App", url: "http://localhost:5173" },
       { port: 8000, pid: 41288, processName: "uvicorn", host: "127.0.0.1", protocol: "http", title: "FastAPI · Auth Docs", url: "http://localhost:8000" },
+      { port: 5432, pid: 41310, processName: "postgres", host: "127.0.0.1", protocol: "tcp", title: "PostgreSQL", source: "cwd" },
+      { port: 6379, pid: 41355, processName: "redis-server", host: "127.0.0.1", protocol: "tcp", title: "Redis Cache", source: "cwd" },
+      { port: 9222, pid: 41402, processName: "chromium", host: "127.0.0.1", protocol: "http", title: "DevTools CDP", url: "http://localhost:9222" },
     ],
+    runtime: {
+      processes: [
+        { pid: 41201, ppid: 41100, name: "node", command: "node", elapsedSec: 185, cpuPct: 4.2, rssKb: 148_200, state: "S", ports: [5173] },
+        { pid: 41288, ppid: 41100, name: "uvicorn", command: "uvicorn", elapsedSec: 142, cpuPct: 1.1, rssKb: 86_400, state: "S", ports: [8000] },
+        { pid: 41402, ppid: 41201, name: "vitest", command: "vitest", elapsedSec: 28, cpuPct: 18.6, rssKb: 212_000, state: "R" },
+      ],
+      todoList: {
+        source: "TodoWrite",
+        harness: "claude-code",
+        updatedAt: now - 15_000,
+        summary: { total: 4, completed: 2, inProgress: 1, pending: 1 },
+        items: [
+          { id: "t1", content: "核对 OAuth 回调签名与 nonce 校验", status: "completed" },
+          { id: "t2", content: "补齐会话刷新过期回退逻辑", status: "completed" },
+          { id: "t3", content: "执行灰度路由与并发鉴权压测", activeForm: "正在执行灰度路由与并发鉴权压测", status: "in_progress", priority: "high" },
+          { id: "t4", content: "更新迁移说明文档并清理旧路由开关", status: "pending" },
+        ],
+      },
+    },
     isShell: false,
     sessionKey: "claude:demo-1",
     updatedAt: now,
@@ -1630,6 +1652,7 @@ export const mockApi = {
         offset: 0,
         bytes: byteSize,
         text,
+        ...(params.thumbnail ? { thumbnail: false } : {}),
         language: hit.name.split(".").pop(),
       };
     }
@@ -2616,6 +2639,28 @@ export const mockApi = {
             lastAction: "等待用户完成扫码登录",
           },
         ],
+      };
+    }
+    if (method === "agent.runtime") return DEMO_AGENTS.find((a) => a.key === params?.agent)?.runtime ?? { processes: [] };
+    if (method === "palette.search") {
+      const q = String(params?.q ?? "").trim().toLowerCase();
+      if (!q) return { contentHits: [], fileHits: [], engine: "fd+fzf+rg", tookMs: 4 };
+      const demoFiles = [
+        { agentKey: "dev-mac/hc:t1", root: "~/work/demo-app", relPath: "src/auth/oauthCallback.ts", name: "oauthCallback.ts" },
+        { agentKey: "dev-mac/hc:t1", root: "~/work/demo-app", relPath: "src/auth/sessionGuard.ts", name: "sessionGuard.ts" },
+        { agentKey: "dev-mac/hc:t2", root: "~/work/demo-app", relPath: "tests/integration/authCallback.test.ts", name: "authCallback.test.ts" },
+      ];
+      const demoContent = [
+        { sessionKey: "claude:demo-1", agentKey: "dev-mac/hc:t1", harness: "claude-code", title: "重构登录回调与权限校验", cwd: "~/work/demo-app", eventId: "d1", eventKind: "assistant_message", snippet: "已完成 OAuth 登录回调签名校验，正在灰度验证新回调并保留旧路由", ts: now - 30_000, score: 180, source: "live_rg" as const },
+        { sessionKey: "codex:demo-2", agentKey: "dev-mac/hc:t2", harness: "codex", title: "补充集成测试与 CI 检查", cwd: "~/work/demo-app", eventId: "d2", eventKind: "user_message", snippet: "请把登录回调和权限边界用例补齐到集成测试套件里", ts: now - 90_000, score: 150, source: "uniflo" as const },
+      ];
+      return {
+        contentHits: demoContent.filter((c) => `${c.title} ${c.snippet}`.toLowerCase().includes(q)),
+        fileHits: demoFiles
+          .filter((f) => f.relPath.toLowerCase().includes(q))
+          .map((f, idx) => ({ ...f, score: 500 - idx * 20, engine: "fd+fzf" as const })),
+        engine: "fd+fzf+rg",
+        tookMs: 9,
       };
     }
     if (method === "agent.ports") {

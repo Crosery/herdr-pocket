@@ -77,7 +77,24 @@ export interface AgentInteraction {
   source: "structured_tool" | "terminal";
 }
 
+export interface PeerAgentRef { agent: string; programPid?: number; sessionKey?: string; sessionClearedAt?: number }
+export interface AgentProcessInfo {
+  pid: number; ppid: number; name: string; command: string;
+  elapsedSec?: number; cpuPct?: number; rssKb?: number; state?: string; ports?: number[];
+}
+export interface AgentTodoItem {
+  id: string; content: string; status: "pending" | "in_progress" | "completed" | "cancelled";
+  priority?: string; activeForm?: string;
+}
+export interface AgentTodoList {
+  items: AgentTodoItem[]; source: string; harness: string; updatedAt: number;
+  summary: { total: number; completed: number; inProgress: number; pending: number };
+}
+export interface AgentRuntimeInfo { processes: AgentProcessInfo[]; todoList?: AgentTodoList }
 export interface Agent {
+  /** Changes when the runtime projection changes. Under snapshot pressure fetch agent.runtime. */
+  runtimeRevision?: number;
+  runtime?: AgentRuntimeInfo;
   /** Globally unique: `<deviceId>/<source>:<localId>`. */
   key: string;
   deviceId: string;
@@ -1396,7 +1413,16 @@ export interface RpcMethods {
  * as `base64` with its `mime` and `kind`.
  */
   "files.read": {
-    params: { agent: string; path: string; maxBytes?: number; offset?: number };
+    params: {
+      agent: string;
+      path: string;
+      maxBytes?: number;
+      offset?: number;
+      /** Request a downscaled raster thumbnail for fast inline previews; older hosts ignore this. */
+      thumbnail?: boolean;
+      /** Desired max longest edge in pixels when `thumbnail` is true (clamped by hostd). */
+      thumbMaxPx?: number;
+    };
     result: {
       path: string;
       size: number;
@@ -1411,6 +1437,8 @@ export interface RpcMethods {
       text?: string;
       base64?: string;
       mime?: string;
+      /** True when `base64`/`mime` carry a downscaled thumbnail instead of original full-res bytes. */
+      thumbnail?: boolean;
       /** Optional host-converted HTML preview (e.g. legacy `.doc` / `.rtf` via macOS textutil). */
       previewHtml?: string;
       /** Highlighting hint from the extension: ts, tsx, py, rs, go, md, json, sh, ... */
@@ -1458,6 +1486,45 @@ export interface RpcMethods {
     result: AgentUsageReport;
   };
   /** Discover available models for switching via `/model` or composer chip. */
+  "agent.peerMessage": {
+    params: { id: string; from: PeerAgentRef; to: PeerAgentRef; text: string; interrupt?: boolean; reply?: boolean; queueOnly?: boolean };
+    result: {
+      ok: true;
+      delivery: "submitted" | "reply_received";
+      steered?: boolean;
+      steerMode?: "steer_active" | "native_active" | "queued_after_turn" | "interrupted" | "idle";
+    };
+  };
+  "agent.runtime": { params: { agent: string }; result: AgentRuntimeInfo };
+  /** Fast Cmd+K deep search across live/recent conversation transcripts (`rg` + scoped Uniflo) and active workspace files (`fd` + `fzf`). */
+  "palette.search": {
+    params: { q: string; scope?: "all" | "content" | "files"; limit?: number; agentKeys?: string[] };
+    result: {
+      contentHits: Array<{
+        sessionKey: string;
+        agentKey?: string;
+        harness: string;
+        title?: string;
+        cwd?: string;
+        eventId?: string;
+        eventKind?: string;
+        snippet: string;
+        ts?: number;
+        score: number;
+        source: "live_rg" | "uniflo";
+      }>;
+      fileHits: Array<{
+        agentKey: string;
+        root: string;
+        relPath: string;
+        name: string;
+        score: number;
+        engine: "fd+fzf" | "fd" | "js";
+      }>;
+      engine: string;
+      tookMs: number;
+    };
+  };
   "agent.models": {
     params: { agent: string };
     result: AgentModelsResult;
@@ -1465,7 +1532,7 @@ export interface RpcMethods {
   /** Switch an agent's active model, thinking/reasoning effort level, or OMP role slot cleanly per harness. */
   "agent.setModel": {
     params: { agent: string; modelId?: string; thinkingLevel?: string; roleSlot?: OmpModelRole };
-    result: { ok: true; currentModel?: string; currentThinking?: string; modelRoles?: Record<string, string>; note?: string };
+    result: { ok: true; application?: "observed" | "submitted" | "configured"; currentModel?: string; currentThinking?: string; modelRoles?: Record<string, string>; note?: string };
   };
   /** Sidechannel / bypass quick question against an agent's recent context without interrupting its turn. */
   "agent.btw": {
@@ -2574,6 +2641,8 @@ export {
 
 export {
   ALL_KNOWN_HARNESS_IDS,
+  ALL_SUPPORTED_HARNESS_IDS,
+  EXTENDED_LAUNCHER_HARNESS_IDS,
   EXTRA_LAUNCHER_HARNESS_IDS,
   HARNESS_ALIAS_MAP,
   HARNESS_REGISTRY,

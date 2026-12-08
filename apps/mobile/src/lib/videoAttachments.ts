@@ -61,6 +61,12 @@ export interface MobileRelayMediaProgress {
 
 const URL_SCHEME_RE = /^(?:https?:\/\/|blob:|data:|pocket-local:\/\/)/i;
 const MOBILE_GLOB_OR_TEMPLATE_RE = /[*?{}<>]|\$(?:[A-Za-z_][A-Za-z0-9_]*|\{)/;
+const MOBILE_ELLIPSIS_ANYWHERE_RE = /\.{3,}|…/;
+const MOBILE_RANGE_PSEUDO_PATH_RE =
+  /(?:\d+\.\.(?:[A-Za-z_-]*\d+)|(?:^|[^A-Za-z0-9])[A-Za-z]\.\.[A-Za-z](?=[^A-Za-z0-9]|$))/;
+const MOBILE_DEVICE_PATH_RE =
+  /^\/(?:data\/local\/tmp|data\/data|data\/user|sdcard|storage\/emulated|storage\/self|mnt\/sdcard)(?:\/|$)/i;
+const MOBILE_API_ROUTE_RE = /^\/(?:v\d+|api)\//i;
 
 const MEDIA_MIME_BY_EXT: Record<string, string> = {
   mp3: "audio/mpeg",
@@ -126,16 +132,32 @@ export function cleanMobileAttachmentLine(line: string): string {
   return withoutUrlQueryOrHash.trim();
 }
 
+/**
+ * True when a media target is a non-existent pseudo-path (shell glob/template, ellipsis,
+ * numeric/alpha `..` range such as `01..08.jpg`, Android device path, or `/v1/` / `/api/` route).
+ */
+export function isPseudoMediaPath(target: string): boolean {
+  const cleaned = cleanMobileAttachmentLine(target);
+  if (!cleaned) return true;
+  return (
+    MOBILE_GLOB_OR_TEMPLATE_RE.test(cleaned) ||
+    MOBILE_ELLIPSIS_ANYWHERE_RE.test(cleaned) ||
+    MOBILE_RANGE_PSEUDO_PATH_RE.test(cleaned) ||
+    MOBILE_DEVICE_PATH_RE.test(cleaned) ||
+    MOBILE_API_ROUTE_RE.test(cleaned)
+  );
+}
+
 /** True when a file path or attachment line points to a supported video file. */
 export function isMobileVideoPath(raw: string): boolean {
   const cleaned = cleanMobileAttachmentLine(raw);
-  return Boolean(cleaned && MOBILE_VIDEO_EXT_RE.test(cleaned) && !MOBILE_GLOB_OR_TEMPLATE_RE.test(cleaned));
+  return Boolean(cleaned && MOBILE_VIDEO_EXT_RE.test(cleaned) && !isPseudoMediaPath(cleaned));
 }
 
 /** True when a file path or attachment line points to a supported audio file. */
 export function isMobileAudioPath(raw: string): boolean {
   const cleaned = cleanMobileAttachmentLine(raw);
-  return Boolean(cleaned && MOBILE_AUDIO_EXT_RE.test(cleaned) && !MOBILE_GLOB_OR_TEMPLATE_RE.test(cleaned));
+  return Boolean(cleaned && MOBILE_AUDIO_EXT_RE.test(cleaned) && !isPseudoMediaPath(cleaned));
 }
 
 /** True when a file path or attachment line points to a supported video or audio file. */
@@ -146,7 +168,7 @@ export function isMobileStreamableMediaPath(raw: string): boolean {
 /** Extracts video metadata from an attachment line, or `null` if it is not a video path. */
 export function extractMobileVideoAttachment(line: string): MobileVideoAttachment | null {
   const cleaned = cleanMobileAttachmentLine(line);
-  if (!cleaned || !MOBILE_VIDEO_EXT_RE.test(cleaned) || MOBILE_GLOB_OR_TEMPLATE_RE.test(cleaned)) return null;
+  if (!cleaned || !MOBILE_VIDEO_EXT_RE.test(cleaned) || isPseudoMediaPath(cleaned)) return null;
   const name = cleaned.split(/[\\/]/).filter(Boolean).pop() || cleaned;
   const extMatch = /\.([a-z0-9]+)$/i.exec(name);
   return {
@@ -160,7 +182,7 @@ export function extractMobileVideoAttachment(line: string): MobileVideoAttachmen
 /** Extracts audio metadata from an attachment line, or `null` if it is not an audio path. */
 export function extractMobileAudioAttachment(line: string): MobileAudioAttachment | null {
   const cleaned = cleanMobileAttachmentLine(line);
-  if (!cleaned || !MOBILE_AUDIO_EXT_RE.test(cleaned) || MOBILE_GLOB_OR_TEMPLATE_RE.test(cleaned)) return null;
+  if (!cleaned || !MOBILE_AUDIO_EXT_RE.test(cleaned) || isPseudoMediaPath(cleaned)) return null;
   const name = cleaned.split(/[\\/]/).filter(Boolean).pop() || cleaned;
   const extMatch = /\.([a-z0-9]+)$/i.exec(name);
   return {
@@ -199,7 +221,7 @@ export function classifyMobileAttachmentLines(lines: readonly string[]): MobileC
     }
     const cleaned = cleanMobileAttachmentLine(line);
     if (
-      (MOBILE_IMAGE_EXT_RE.test(cleaned) && !MOBILE_GLOB_OR_TEMPLATE_RE.test(cleaned)) ||
+      (MOBILE_IMAGE_EXT_RE.test(cleaned) && !isPseudoMediaPath(cleaned)) ||
       /^\[(?:Image|image|图片)\s*#?\d*\]$/i.test(line.trim())
     ) {
       images.push(line);

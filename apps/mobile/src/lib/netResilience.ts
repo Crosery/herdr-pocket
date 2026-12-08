@@ -137,9 +137,13 @@ export const MOBILE_COALESCED_READ_METHODS: ReadonlySet<string> = new Set([
   "browser.status",
   "session.events",
   "session.children",
+  "agent.runtime",
+  "palette.search",
   "agent.models",
   "agent.usage",
   "agent.commands",
+  "files.list",
+  "files.read",
 ]);
 
 function stableReadKey(to: string, method: string, params: unknown): string {
@@ -201,7 +205,7 @@ export const MOBILE_SAFE_RETRY_METHODS: ReadonlySet<string> = new Set([
   "browser.net",
   "restore.list",
   "agent.seen",
-  "agent.ports",
+  "agent.ports", "agent.runtime", "palette.search",
   "agent.models",
   "agent.usage",
   "agent.commands",

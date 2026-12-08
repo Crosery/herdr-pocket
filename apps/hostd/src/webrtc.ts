@@ -1,3 +1,4 @@
+import { BulkLane } from "./bulkLane.ts";
 import { randomBytes } from "node:crypto";
 import {
   DIRECT_FROM_HOST,
@@ -26,6 +27,10 @@ function loadWerift(): Promise<typeof import("werift")> {
   return (weriftMod ??= import("werift"));
 }
 
+/** Max JSON reply length (128 KiB) eligible to reply over `hp-fast` ahead of `hp-bulk` media (e.g. 150+ entry `files.list`). */
+export const WEBRTC_FAST_RPC_MAX_REPLY_CHARS = 128 * 1024;
+/** Max JSON length (16 KiB) for terminal stream events routed on `hp-fast`. */
+const WEBRTC_FAST_STREAM_EVENT_MAX_CHARS = 16 * 1024;
 const RPC_MAX_UTF8_BYTES = 44 * 1024;
 const RPC_MAX_PARTIAL_BYTES = 32 * 1024 * 1024;
 const RPC_MAX_TOTAL_PARTIAL_BYTES = 32 * 1024 * 1024;
@@ -158,6 +163,10 @@ function sendJson(dc: RTCDataChannel, payload: unknown): boolean {
 interface WeriftSctpChunk {
   tsn?: number;
   streamId?: number;
+  streamSeqNum?: number;
+  flags?: number;
+  maxRetransmits?: number;
+  expiry?: number;
   retransmit?: boolean;
   acked?: boolean;
   abandoned?: boolean;
@@ -165,6 +174,7 @@ interface WeriftSctpChunk {
   sentCount: number;
   sentTime?: number;
   bookSize?: number;
+  __hpLastFastRtxAt?: number;
 }
 
 interface WeriftSctpInternals {
@@ -229,6 +239,11 @@ const HP_SCTP_RTO_BETA = 1 / 4;
 const HP_SCTP_MIN_CWND = 4 * WERIFT_USERDATA_MAX_LENGTH; // 4.8KB floor on timeout
 const HP_SCTP_INIT_CWND = 16 * WERIFT_USERDATA_MAX_LENGTH; // 19.2KB initial cwnd (fits 16KB burst)
 const HP_SCTP_SACK_PIGGYBACK_COUNT = 4; // RFC 9260 §6.10 SACK+DATA bundling redundancy on lossy links
+const HP_SCTP_FAST_RTX_MIN_COOLDOWN_MS = 80; // minimum interval before re-triggering batched-SACK fast-retransmit on the same TSN
+const HP_SCTP_FAST_RTX_RTO_RATIO = 0.75;
+const HP_SCTP_DATA_LAST_FRAG = 0x01;
+const HP_SCTP_DATA_FIRST_FRAG = 0x02;
+const HP_SCTP_OUTBOUND_BULK_PAUSE_CHUNKS = 64;
 const WEBRTC_DCEP_PPID = 50;
 const SCTP_ESTABLISHED_STATE = 4; // werift SCTP_STATE.ESTABLISHED
 let loggedWeriftFieldMismatch = false;
@@ -347,6 +362,56 @@ export function patchWeriftSctpInternals(
       sctp.timer3Handle.unref?.();
     };
 
+    // Fix #9: werift-sctp@0.0.11 `maybeAbandon` uses `sentQueue.findIndex(v => v.type === chunk.type)`
+    // (every DataChunk has type === 0, so abandoning an unreliable `hp-portal` chunk ALWAYS abandons
+    // `sentQueue[0]` — corrupting ordered `hp-rpc`/`hp-fast`/`hp-bulk` streams!) and ignores `maxRetransmits === 0`.
+    sctp.maybeAbandon = (chunk: WeriftSctpChunk) => {
+      if (chunk.abandoned) return true;
+      const exceededRetransmits =
+        typeof chunk.maxRetransmits === "number" &&
+        Number.isFinite(chunk.maxRetransmits) &&
+        chunk.maxRetransmits < chunk.sentCount;
+      const expired =
+        typeof chunk.expiry === "number" &&
+        Number.isFinite(chunk.expiry) &&
+        chunk.expiry > 0 &&
+        chunk.expiry < Date.now() / 1000;
+      if (!exceededRetransmits && !expired) return false;
+
+      const sq = sctp.sentQueue!;
+      const chunkPos = sq.indexOf(chunk);
+      if (chunkPos < 0) {
+        chunk.abandoned = true;
+        chunk.retransmit = false;
+        return true;
+      }
+      const sameMessage = (candidate: WeriftSctpChunk): boolean =>
+        candidate === chunk ||
+        (candidate.streamId === chunk.streamId &&
+          chunk.streamSeqNum !== undefined &&
+          candidate.streamSeqNum === chunk.streamSeqNum);
+
+      for (let pos = chunkPos; pos >= 0; pos--) {
+        const oChunk = sq[pos]!;
+        if (!sameMessage(oChunk)) break;
+        oChunk.abandoned = true;
+        oChunk.retransmit = false;
+        if (typeof oChunk.flags === "number" && (oChunk.flags & HP_SCTP_DATA_FIRST_FRAG) !== 0) {
+          break;
+        }
+      }
+      for (let pos = chunkPos; pos < sq.length; pos++) {
+        const oChunk = sq[pos]!;
+        if (!sameMessage(oChunk)) break;
+        oChunk.abandoned = true;
+        oChunk.retransmit = false;
+        if (typeof oChunk.flags === "number" && (oChunk.flags & HP_SCTP_DATA_LAST_FRAG) !== 0) {
+          break;
+        }
+      }
+      return true;
+    };
+
     // Fix #5: timer3Expired preserves already-SACKed chunks and keeps cwnd >= 4*MTU (4.8KB+)
     // instead of collapsing to 1 packet (1.2KB) and re-transmitting SACKed data.
     sctp.timer3Expired = () => {
@@ -384,6 +449,11 @@ export function patchWeriftSctpInternals(
         await origReceiveSack(chunk);
         const sq = sctp.sentQueue;
         if (!chunk?.gaps?.length || !sq || sq.length < 3) return;
+        const now = Date.now();
+        const cooldownMs = Math.max(
+          HP_SCTP_FAST_RTX_MIN_COOLDOWN_MS,
+          Math.round(rtoDelayMs() * HP_SCTP_FAST_RTX_RTO_RATIO),
+        );
         let ackedAhead = 0;
         let triggered = false;
         for (let i = sq.length - 1; i >= 0; i--) {
@@ -391,9 +461,13 @@ export function patchWeriftSctpInternals(
           if (item.acked) {
             ackedAhead += 1;
           } else if (ackedAhead >= 2 && !item.abandoned && !item.retransmit) {
+            if (item.__hpLastFastRtxAt !== undefined && now - item.__hpLastFastRtxAt < cooldownMs) {
+              continue;
+            }
             if (!sctp.maybeAbandon!(item)) {
               item.misses = 0;
               item.retransmit = true;
+              item.__hpLastFastRtxAt = now;
               sctp.flightSizeDecrease?.(item);
               triggered = true;
             }
@@ -702,7 +776,7 @@ export function patchWeriftSctpInternals(
  * (unconditionally resetting `dataChannelQueue = []`), unblock interactive sends behind bulk
  * `outboundQueue` backpressure, and prioritize DCEP / `hp-fast` frames ahead of bulk channels.
  */
-function patchWeriftSctpTransport(sctpTransport: WeriftSctpTransportInternals | undefined): void {
+export function patchWeriftSctpTransport(sctpTransport: WeriftSctpTransportInternals | undefined): void {
   if (!sctpTransport || sctpTransport.__hpFlushPatched) return;
   if (
     typeof sctpTransport.dataChannelFlush !== "function" ||
@@ -713,6 +787,8 @@ function patchWeriftSctpTransport(sctpTransport: WeriftSctpTransportInternals | 
   }
   sctpTransport.__hpFlushPatched = true;
   const sctp = sctpTransport.sctp;
+  const isRealWeriftSctp =
+    typeof sctp.updateRto === "function" && typeof sctp.maybeAbandon === "function";
   let flushing = false;
   let flushAgain = false;
 
@@ -743,7 +819,7 @@ function patchWeriftSctpTransport(sctpTransport: WeriftSctpTransportInternals | 
         const queue = sctpTransport.dataChannelQueue!;
         while (queue.length > 0) {
           const outboundLen = sctp.outboundQueue?.length ?? 0;
-          const bulkPaused = outboundLen >= 64;
+          const bulkPaused = outboundLen >= HP_SCTP_OUTBOUND_BULK_PAUSE_CHUNKS;
           const idx = pickNextIndex(queue, bulkPaused);
           if (idx < 0) break;
           const [channel, protocol, userData] = queue.splice(idx, 1)[0]!;
@@ -761,16 +837,31 @@ function patchWeriftSctpTransport(sctpTransport: WeriftSctpTransportInternals | 
             (sctp.__hpFastStreamIds ??= new Set<number>()).add(streamId);
           }
           if (protocol === WEBRTC_DCEP_PPID) {
-            await sctp.send!(streamId, protocol, userData, { ordered: true });
+            const p = sctp.send!(streamId, protocol, userData, { ordered: true });
+            if (isRealWeriftSctp) {
+              void p?.catch(() => {});
+            } else {
+              await p;
+            }
           } else {
+            // werift-sctp compares `chunk.expiry < Date.now() / 1000` (epoch seconds).
             const expiry = channel.maxPacketLifeTime
-              ? Date.now() + channel.maxPacketLifeTime / 1000
+              ? Date.now() / 1000 + channel.maxPacketLifeTime / 1000
               : undefined;
-            await sctp.send!(streamId, protocol, userData, {
+            const p = sctp.send!(streamId, protocol, userData, {
               expiry,
               maxRetransmits: channel.maxRetransmits,
               ordered: channel.ordered,
             });
+            // Fix #11: werift-sctp's `send()` enqueues DataChunks + increments `outboundStreamSeq`
+            // synchronously, then blocks on `while (outboundQueue.length) await flush.asPromise()`.
+            // Never await that blocking tail inside `safeFlush`, or `flushing = true` starves
+            // `hp-fast` pongs and `terminal.input` behind any bulk frame exceeding `cwnd`.
+            if (isRealWeriftSctp) {
+              void p?.catch(() => {});
+            } else {
+              await p;
+            }
             channel.addBufferedAmount?.(-userData.length);
           }
         }
@@ -827,6 +918,7 @@ interface ActivePeer {
   portalDc: RTCDataChannel | null;
   peer: DirectPeer | null;
   fastRpcIds: Set<string>;
+  bulkLane?: BulkLane;
   lastActiveAt: number;
   closed: boolean;
   cleanup: (reason?: string) => void;
@@ -923,6 +1015,7 @@ export class WebRtcDirectServer {
     const cleanup = (reason?: string) => {
       if (active.closed) return;
       active.closed = true;
+      active.bulkLane?.close();
       this.peers.delete(peerId);
       if (openedEmitted && !closedEmitted && rpcPeer) {
         closedEmitted = true;
@@ -1074,6 +1167,8 @@ export class WebRtcDirectServer {
     if (active.peer) return active.peer;
     const tag = `webrtc${++this.seq}:`;
     let binSeq = 0;
+    const bulkLane = new BulkLane(RPC_MAX_TOTAL_PARTIAL_BYTES, () => active.cleanup("bulk send budget exceeded or stalled"));
+    active.bulkLane = bulkLane;
 
     const pickOpen = (...dcs: Array<RTCDataChannel | null>): RTCDataChannel | null => {
       for (const candidate of dcs) {
@@ -1087,9 +1182,9 @@ export class WebRtcDirectServer {
       if (t === "pong" || t === "welcome" || t === "ping") return true;
       if (t === "rpc_result" && typeof frame.id === "string" && active.fastRpcIds.has(frame.id)) {
         active.fastRpcIds.delete(frame.id);
-        return true;
+        return jsonLen <= WEBRTC_FAST_RPC_MAX_REPLY_CHARS;
       }
-      if (t === "stream_event" && jsonLen <= 16 * 1024) {
+      if (t === "stream_event" && jsonLen <= WEBRTC_FAST_STREAM_EVENT_MAX_CHARS) {
         const ev = frame.event as { kind?: string } | undefined;
         if (ev?.kind === "terminal_data" || ev?.kind === "terminal_rows") return true;
       }
@@ -1100,7 +1195,7 @@ export class WebRtcDirectServer {
       const openChannels = [active.rpcDc, active.fastDc, active.bulkDc, active.portalDc].filter(
         (c): c is RTCDataChannel => Boolean(c && c.readyState === "open"),
       );
-      const bufferedBytes = openChannels.reduce((acc, c) => acc + (c.bufferedAmount ?? 0), 0);
+      const bufferedBytes = openChannels.reduce((acc, c) => acc + (c.bufferedAmount ?? 0), bulkLane.bytes);
       const sctpTransport = (active.pc as unknown as { sctpTransport?: WeriftSctpTransportInternals }).sctpTransport;
       const sctp = sctpTransport?.sctp;
       return {
@@ -1120,6 +1215,7 @@ export class WebRtcDirectServer {
         if (active.closed) return;
         const json = JSON.stringify(frame);
         const rec = frame as Record<string, unknown>;
+        const fast = isInteractiveFrame(rec, json.length);
         let targetDc: RTCDataChannel | null;
         if (rec.type === "pong" && typeof rec.ch === "string") {
           targetDc =
@@ -1129,12 +1225,25 @@ export class WebRtcDirectServer {
                 ? pickOpen(active.rpcDc, active.fastDc, active.bulkDc)
                 : pickOpen(active.fastDc, active.rpcDc, active.bulkDc);
         } else {
-          const fast = isInteractiveFrame(rec, json.length);
           targetDc = fast
             ? pickOpen(active.fastDc, active.rpcDc, active.bulkDc)
             : pickOpen(active.bulkDc, active.rpcDc, active.fastDc);
         }
         if (!targetDc) return;
+        if (!fast) {
+          const dc = targetDc;
+          function* packets() {
+            const parts = splitWebRtcRpcPayload(json);
+            if (parts.length === 1) { yield parts[0]!; return; }
+            const id = randomBytes(6).toString("hex");
+            for (let idx = 0; idx < parts.length; idx++)yield JSON.stringify({ type: "__chunk", id, idx, total: parts.length, part: parts[idx] });
+          }
+          bulkLane.push(packets(), Buffer.byteLength(json), packet => dc.send(packet), async () => {
+            if (dc.bufferedAmount > DC_HIGH_WATER) await waitBufferedAmountBelow(dc, DC_LOW_WATER);
+            return dc.readyState === "open" && dc.bufferedAmount <= DC_HIGH_WATER;
+          });
+          return;
+        }
         const parts = splitWebRtcRpcPayload(json);
         try {
           if (parts.length === 1) {
@@ -1199,7 +1308,7 @@ export class WebRtcDirectServer {
         onDone();
       },
       bufferedBytes: () =>
-        Math.max(
+        bulkLane.bytes + Math.max(
           active.rpcDc && active.rpcDc.readyState === "open" ? active.rpcDc.bufferedAmount : 0,
           active.fastDc && active.fastDc.readyState === "open" ? active.fastDc.bufferedAmount : 0,
           active.bulkDc && active.bulkDc.readyState === "open" ? active.bulkDc.bufferedAmount : 0,

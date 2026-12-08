@@ -193,7 +193,14 @@ export function openAgentFileTarget(agent: Pick<Agent, "key" | "cwd"> | undefine
     });
     window.dispatchEvent(
       new CustomEvent("pocket:open-mobile-file", {
-        detail: { agentKey: agent.key, path: parsed.path, title: parsed.title },
+        detail: {
+          agentKey: agent.key,
+          path: parsed.path,
+          title: parsed.title,
+          ...(parsed.absPath ? { absPath: parsed.absPath } : {}),
+          ...(parsed.line !== undefined ? { line: parsed.line } : {}),
+          ...(parsed.endLine !== undefined ? { endLine: parsed.endLine } : {}),
+        },
       }),
     );
     return true;

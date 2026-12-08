@@ -246,6 +246,24 @@ export function mergeConvEvents(
   return sorted.length > effectiveCap ? sorted.slice(sorted.length - effectiveCap) : sorted;
 }
 
+/**
+ * Fast O(N) structural equivalence check between two ordered `ConvEvent` arrays.
+ * Used to skip redundant React `setEventsState` replacements (and downstream `foldConvEvents` /
+ * `ChatTimeline` / scroll-anchor re-renders) when an SWR revalidation or tab-return catch-up
+ * returns the exact same event stream already painted on screen.
+ */
+export function areConvEventListsEquivalent(
+  a: readonly ConvEvent[],
+  b: readonly ConvEvent[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (!sameEvent(a[i]!, b[i]!)) return false;
+  }
+  return true;
+}
+
 export interface SessionOwner {
   agentKey: string;
   sessionKey: string | null;

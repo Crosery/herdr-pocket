@@ -59,7 +59,8 @@ import {
   jumpToNextAttentionItem,
   type AttentionCategory,
 } from "../lib/attentionCenter";
-import { createBufferedEventMerger, foldConvEvents, mergeConvEvents } from "../lib/chatFold";
+import { areConvEventListsEquivalent, createBufferedEventMerger, foldConvEvents, mergeConvEvents } from "../lib/chatFold";
+import { getCachedSessionEvents, setCachedSessionEvents } from "../lib/sessionEventsCache";
 import { getComposerDraft, setComposerDraftText } from "../lib/composerDrafts";
 import { useClientConfig } from "../lib/config";
 import { endPaneDrag, endPanelDrag, endTabDrag, endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasTabDrag, hasWorkspaceDrag, readPaneDrag, readPanelDrag, readTabDrag, readWorkspaceDrag, startPaneDrag, startTabDrag } from "../lib/fileDrag";
@@ -92,7 +93,7 @@ import { portalStore } from "../lib/portalClient";
 import { pingRelay, refreshHostSpaces, rpcCall, subscribeStream } from "../lib/relay";
 import { agentSpace, agentTitle, allAgents, createStore, findAgent, liveStore, lookupAgentByKey, settingsStore, spacedTitle } from "../lib/store";
 import { dismissVoiceMessage, hangupVoiceCall, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
-import { homeFolder, listGroup, type ListGroup } from "./agentInfo";
+import { canUseChatUi, homeFolder, listGroup, type ListGroup } from "./agentInfo";
 import { formatHerdrTabLabel } from "./herdrDoc";
 import { StatusMark } from "./ShellSidebar";
 import { buildHostSpaces } from "./spaceSync";
@@ -2077,7 +2078,7 @@ function PaneHead({
           </button>
         ) : null}
         <div className="v3-pane-actions">
-          {content.kind === "agent" && agent && mode && onModeChange ? (
+          {content.kind === "agent" && agent && canUseChatUi(agent) && mode && onModeChange ? (
             <button
               type="button"
               className="v3-icon-btn small has-hint v3-act-mode"
@@ -2586,8 +2587,13 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
   const layoutKey = `${css.left}|${css.top}|${css.width}|${css.height}|${visible ? 1 : 0}`;
   const isAgentPane = content.kind === "agent";
 
+  const agentRef = useRef(agent);
+  agentRef.current = agent;
   const handleAgentModeChange = useCallback(
-    (m: AgentPaneMode) => setPaneAgentMode(tabId, leaf.id, m),
+    (m: AgentPaneMode) => {
+      if (m === "chat" && agentRef.current && !canUseChatUi(agentRef.current)) return;
+      setPaneAgentMode(tabId, leaf.id, m);
+    },
     [leaf.id, tabId],
   );
   const handleAgentBack = useCallback(
@@ -2793,14 +2799,21 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
             paneId={leaf.id}
             content={content}
             agent={agent}
-            mode={mode}
+            mode={content.kind === "agent" && agent && !canUseChatUi(agent) ? "term" : mode}
             subHead={subHead}
             fileHead={fileHead}
             isSplit={isSplit}
             isFocused={isFocused}
             isZoomed={isZoomed}
             onDraggingPaneChange={onDraggingPaneChange}
-            onModeChange={content.kind === "agent" ? (m) => setPaneAgentMode(tabId, leaf.id, m) : undefined}
+            onModeChange={
+              content.kind === "agent"
+                ? (m) => {
+                    if (m === "chat" && agent && !canUseChatUi(agent)) return;
+                    setPaneAgentMode(tabId, leaf.id, m);
+                  }
+                : undefined
+            }
             onSplitNewTerminal={onSplitNewTerminal}
             onToggleZoom={() => toggleZoomTabPane(tabId, leaf.id)}
             onEqualize={() => equalizeTabSplits(tabId)}
@@ -2920,7 +2933,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
                   portalHost={portalHost}
                   visible={visible && tabActive}
                   focused={isFocused && visible && tabActive}
-                  mode={mode}
+                  mode={canUseChatUi(agent) ? mode : "term"}
                   onModeChange={handleAgentModeChange}
                   onSubHeadChange={setSubHead}
                   onBack={handleAgentBack}
@@ -3026,7 +3039,8 @@ function EmptyMain({ onNewTerminal, onNewAgent }: { onNewTerminal: () => void; o
 
 const MAX_KEPT_AGENT_TABS = 64;
 const MAX_KEPT_NON_AGENT_TABS = 12;
-const MAX_PREWARMED_AGENT_TABS = 4;
+const MAX_PREWARMED_AGENT_TABS = 8;
+const BOOT_HYDRATE_IDLE_MS = 300;
 
 const TabStage = memo(function TabStage({
   tab,
@@ -3316,9 +3330,15 @@ export const ShellMain = memo(function ShellMain({
   const mountedCountRef = useRef(0);
 
   useEffect(() => {
-    const id = window.setTimeout(() => setBootHydrated(true), 1200);
+    const id = window.setTimeout(() => setBootHydrated(true), BOOT_HYDRATE_IDLE_MS);
     return () => window.clearTimeout(id);
   }, []);
+  const initialActiveIdRef = useRef(activeId);
+  useEffect(() => {
+    if (!bootHydrated && activeId && initialActiveIdRef.current && activeId !== initialActiveIdRef.current) {
+      setBootHydrated(true);
+    }
+  }, [activeId, bootHydrated]);
 
   const agentTabIds = useMemo(
     () => new Set(tabs.filter((t) => tabLeaves(t).some((l) => l.content.kind === "agent")).map((t) => t.id)),
@@ -4090,15 +4110,32 @@ function SubagentAsidePanel() {
     }
     let alive = true;
     let live = false;
-    setEvents([]);
+    const subCacheAgentKey = `${asideAgentKey}::sub`;
+    const cached = getCachedSessionEvents(subCacheAgentKey, currentSubKey);
+    setEvents(cached?.events ?? []);
     setChildSubs([]);
+    const commitSubEvents = (next: ConvEvent[]) => {
+      setEvents((prev) => {
+        if (areConvEventListsEquivalent(prev, next)) return prev;
+        if (next.length > 0) setCachedSessionEvents(subCacheAgentKey, currentSubKey, next);
+        return next;
+      });
+    };
     const merger = createBufferedEventMerger((batch) => {
-      if (alive) setEvents((prev) => mergeConvEvents(prev, batch));
+      if (!alive) return;
+      setEvents((prev) => {
+        const merged = mergeConvEvents(prev, batch);
+        if (merged === prev || areConvEventListsEquivalent(prev, merged)) return prev;
+        if (merged.length > 0) setCachedSessionEvents(subCacheAgentKey, currentSubKey, merged);
+        return merged;
+      });
     });
 
     void rpcCall(parentDeviceId, "session.events", { agent: asideAgentKey, sub: currentSubKey, limit: 200 })
       .then((res) => {
-        if (alive) merger.onInitialPage(res.events);
+        if (!alive) return;
+        if (res.events.length > 0) setCachedSessionEvents(subCacheAgentKey, currentSubKey, res.events);
+        merger.onInitialPage(res.events);
       })
       .catch(() => {
         if (alive) merger.onInitialReady();
@@ -4129,7 +4166,7 @@ function SubagentAsidePanel() {
       if (!alive || live) return;
       void rpcCall(parentDeviceId, "session.events", { agent: asideAgentKey, sub: currentSubKey, limit: 120 })
         .then((res) => {
-          if (alive) setEvents((prev) => mergeConvEvents(prev, res.events));
+          if (alive) commitSubEvents(mergeConvEvents(getCachedSessionEvents(subCacheAgentKey, currentSubKey)?.events ?? [], res.events));
         })
         .catch(() => {});
     }, 3_000);
@@ -4800,7 +4837,7 @@ export function PeekOverlay() {
             {agent && !inSubView ? (
               <InstanceRuntimePopover agent={agent} subHead={subHead} />
             ) : null}
-            {agent ? (
+            {agent && canUseChatUi(agent) ? (
               <ModeSwitchIcons
                 mode={mode}
                 onModeChange={setPeekMode}
@@ -4808,7 +4845,7 @@ export function PeekOverlay() {
               />
             ) : null}
             {agent ? (
-              <button className="v3-mini-btn" onClick={() => openAgentTab(agent.key, mode)}>
+              <button className="v3-mini-btn" onClick={() => openAgentTab(agent.key, canUseChatUi(agent) ? mode : "term")}>
                 <ExternalLink size={12} />
                 <span>保留为标签</span>
               </button>
@@ -4824,8 +4861,11 @@ export function PeekOverlay() {
               key={agent.key}
               agent={agent}
               embedded
-              mode={mode}
-              onModeChange={setPeekMode}
+              mode={canUseChatUi(agent) ? mode : "term"}
+              onModeChange={(m) => {
+                if (m === "chat" && !canUseChatUi(agent)) return;
+                setPeekMode(m);
+              }}
               onSubHeadChange={setSubHead}
               onBack={() => setPeek(null)}
             />
