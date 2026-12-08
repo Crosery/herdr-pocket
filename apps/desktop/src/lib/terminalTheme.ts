@@ -119,6 +119,54 @@ export function resolveTerminalAppearance(
 }
 
 /**
+ * Resolves the live terminal appearance, honoring `<html data-theme="dark|light">` when present
+ * so the terminal surface can NEVER render a light palette inside a dark shell (or vice versa),
+ * including dark-only theme packs or external DOM theme toggles.
+ */
+export function resolveEffectiveTerminalAppearance(
+  themeChoice: TerminalThemeChoice,
+  systemDark: boolean,
+  domDataTheme?: string | null,
+): TerminalAppearance {
+  if (domDataTheme === "dark" || domDataTheme === "light") return domDataTheme;
+  return resolveTerminalAppearance(themeChoice, systemDark);
+}
+
+/** Converts `#RRGGBB` / `#RGB` into standard XParseColor 16-bit RGB (`rgb:rrrr/gggg/bbbb`) for OSC 10/11 replies. */
+export function hexToXtermRgb16(hex: string): string | null {
+  const clean = hex.trim().replace(/^#/, "");
+  let r: string;
+  let g: string;
+  let b: string;
+  if (/^[0-9a-fA-F]{6}$/.test(clean)) {
+    const lo = clean.toLowerCase();
+    r = lo.slice(0, 2);
+    g = lo.slice(2, 4);
+    b = lo.slice(4, 6);
+  } else if (/^[0-9a-fA-F]{3}$/.test(clean)) {
+    const lo = clean.toLowerCase();
+    r = lo[0]! + lo[0]!;
+    g = lo[1]! + lo[1]!;
+    b = lo[2]! + lo[2]!;
+  } else {
+    return null;
+  }
+  return `rgb:${r}${r}/${g}${g}/${b}${b}`;
+}
+
+/** Formats an OSC 10 (foreground) or OSC 11 (background) color-query reply (`ESC ] 11 ; rgb:... ESC \\`). */
+export function formatOscColorQueryResponse(oscCode: 10 | 11, hex: string): string | null {
+  const rgb = hexToXtermRgb16(hex);
+  if (!rgb) return null;
+  return `\x1b]${oscCode};${rgb}\x1b\\`;
+}
+
+/** Formats a DEC Mode 2031 / DSR `?996n` color-scheme notification (`1` = dark, `2` = light). */
+export function formatMode2031ColorSchemeDsr(mode: TerminalAppearance): string {
+  return mode === "dark" ? "\x1b[?997;1n" : "\x1b[?997;2n";
+}
+
+/**
  * Returns the xterm palette for light or dark mode: the active installed theme's `terminal` palette
  * when one is set (Settings › 外观 › 主题), otherwise the Herdr.app-aligned presets.
  */

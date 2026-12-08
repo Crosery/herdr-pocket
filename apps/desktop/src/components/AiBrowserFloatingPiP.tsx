@@ -6,6 +6,7 @@ import {
   ExternalLink,
   Globe,
   Hand,
+  Minimize2,
   Monitor,
   OctagonX,
   Play,
@@ -27,6 +28,15 @@ import {
   type BrowserTabBadgeItem,
 } from "../lib/browserTabBadges";
 import { logPipEvent } from "../lib/browserDiagTelemetry";
+import {
+  FLOATING_DOCK_WORKSPACE_KEY,
+  clearFloatingAiBrowserLayer,
+  countTotalActiveFloatingOverlays,
+  floatingDockStore,
+  setAgentFloatingTucked,
+  tuckAll,
+  updateFloatingAiBrowserLayer,
+} from "../lib/floatingDock";
 import { native } from "../lib/native";
 import {
   formatPortalDisplayTitle,
@@ -290,17 +300,76 @@ export function AiBrowserFloatingPiP() {
     ? activeItem.computerUse.ownership
     : activeItem?.aiBrowserOwnership;
 
+  const dockAgentKey = activeItem?.agentKey ?? activeAgentKeys[0] ?? FLOATING_DOCK_WORKSPACE_KEY;
+  const isTucked = floatingDockStore.use((s) => Boolean(s.tuckedByAgent[dockAgentKey]));
+  const totalOverlays = floatingDockStore.use((s) => {
+    const activeTotal = countTotalActiveFloatingOverlays(s);
+    const localLayer = s.layersByAgent[dockAgentKey];
+    const localCount = (localLayer?.aiBrowserCount ?? 0) + (localLayer?.portalCount ?? 0);
+    return Math.max(activeTotal, localCount, items.length);
+  });
+  const hasUrgentHandoff = useMemo(
+    () => items.some((it) => (it.computerUse?.ownership ?? it.aiBrowserOwnership) === "agentHandoff"),
+    [items],
+  );
+  const activeLiveFrame = activeItem ? framesById[activeItem.id] : undefined;
+  const activeFrameW = (activeLiveFrame?.width && activeLiveFrame.width > 0 ? activeLiveFrame.width : activeItem?.width) ?? 0;
+  const activeFrameH = (activeLiveFrame?.height && activeLiveFrame.height > 0 ? activeLiveFrame.height : activeItem?.height) ?? 0;
+  const isPortraitCuActive = Boolean(
+    activeItem?.computerUse && isPortraitComputerUseFrame(activeItem.computerUse.platform, activeFrameW, activeFrameH),
+  );
+  const reportedDockHeight =
+    collapsed || (box.x !== null && box.y !== null)
+      ? 0
+      : box.resized
+        ? box.h
+        : isPortraitCuActive
+          ? PIP_PORTRAIT_H
+          : box.h;
+
+  // Register active floating AI Browser / Computer Use overlay layer with the unified top-right dock.
+  useEffect(() => {
+    if (!activeItem || selection.occludedByNative || modalOpen || overlaysOpen > 0) {
+      clearFloatingAiBrowserLayer(dockAgentKey);
+      return;
+    }
+    updateFloatingAiBrowserLayer(dockAgentKey, {
+      count: items.length,
+      height: reportedDockHeight,
+      expanded: !collapsed,
+      urgentHandoff: hasUrgentHandoff,
+      paneWidth: parentDims?.w ?? null,
+    });
+  }, [
+    activeItem,
+    collapsed,
+    dockAgentKey,
+    hasUrgentHandoff,
+    items.length,
+    modalOpen,
+    overlaysOpen,
+    parentDims?.w,
+    reportedDockHeight,
+    selection.occludedByNative,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      clearFloatingAiBrowserLayer(dockAgentKey);
+    };
+  }, [dockAgentKey]);
+
   // Keep cursor freshness tick aligned with active cursor so Stage telemetry updates on fade
   useEffect(() => {
     const c = activeCursor;
-    if (!c || activeEffectiveOwnership !== "agentWorking" || collapsed || docHidden) return;
+    if (!c || activeEffectiveOwnership !== "agentWorking" || collapsed || isTucked || docHidden) return;
     const now = Date.now();
     setCursorTick(now);
     const remaining = AI_CURSOR_STALE_MS - Math.max(0, now - c.at);
     if (remaining <= 0) return;
     const t = setTimeout(() => setCursorTick(Date.now()), remaining + 32);
     return () => clearTimeout(t);
-  }, [activeCursor?.at, activeEffectiveOwnership, collapsed, docHidden]);
+  }, [activeCursor?.at, activeEffectiveOwnership, collapsed, docHidden, isTucked]);
 
   // Measure `.v3-main` parent to clamp floating size & dragged/resized coordinates
   useEffect(() => {
@@ -322,17 +391,17 @@ export function AiBrowserFloatingPiP() {
     const ro = new ResizeObserver(measure);
     ro.observe(parent);
     return () => ro.disconnect();
-  }, [activeItem?.id, collapsed]);
+  }, [activeItem?.id, collapsed, isTucked]);
 
-  // Subscribe live frames ONLY when expanded, visible, unoccluded, and document visible
+  // Subscribe live frames ONLY when expanded, visible, unoccluded, untucked, and document visible
   useEffect(() => {
-    if (!activeItem || collapsed || selection.occludedByNative || docHidden) return;
+    if (!activeItem || collapsed || isTucked || selection.occludedByNative || docHidden) return;
     return subscribePortalFrames(activeItem.hostId, activeItem.id, {
       fps: 15,
       maxWidth: 640,
       quality: 55,
     });
-  }, [activeItem?.hostId, activeItem?.id, collapsed, docHidden, selection.occludedByNative]);
+  }, [activeItem?.hostId, activeItem?.id, collapsed, docHidden, isTucked, selection.occludedByNative]);
 
   // Telemetry: browser.pip.scope_mismatch (deduped by portalId + activeAgentKeys)
   useEffect(() => {
@@ -782,7 +851,7 @@ export function AiBrowserFloatingPiP() {
     [activeItem, collapsed, docHidden],
   );
 
-  if (!activeItem) return null;
+  if (!activeItem || isTucked) return null;
 
   const cu = activeItem.computerUse;
   const effectiveOwnership = cu ? cu.ownership : activeItem.aiBrowserOwnership;
@@ -912,6 +981,34 @@ export function AiBrowserFloatingPiP() {
             </span>
           </div>
           <div className="aib-pip-actions">
+            {totalOverlays > 1 ? (
+              <button
+                type="button"
+                className="aib-pip-btn is-tuck-all"
+                title="全部浮窗收入顶栏（不遮挡终端/对话）"
+                aria-label="全部收起"
+                data-testid="aib-pip-tuck-all-btn"
+                onClick={() => {
+                  emitPipAction("collapse", activeItem);
+                  tuckAll();
+                }}
+              >
+                <span>全部收起</span>
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="aib-pip-btn is-icon"
+              title="收入顶栏（不遮挡）"
+              aria-label="收入顶栏（不遮挡）"
+              data-testid="aib-pip-tuck-btn"
+              onClick={() => {
+                emitPipAction("collapse", activeItem);
+                setAgentFloatingTucked(dockAgentKey, true);
+              }}
+            >
+              <Minimize2 size={12} />
+            </button>
             <button
               type="button"
               className="aib-pip-btn is-icon"

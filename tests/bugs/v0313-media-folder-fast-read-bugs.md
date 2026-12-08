@@ -1,0 +1,8 @@
+# v0.3.13 Bug Ledger — Media Thumbnail & Folder Instant-Read Optimization
+
+## Summary
+
+| Bug ID | Severity | Location | Origin Commit / Author | Root Cause | Status |
+| --- | --- | --- | --- | --- | --- |
+| `B-313-MFR-01` | P1 (`hostd`, `desktop`, `mobile`) | `packages/protocol/src/index.ts`, `apps/hostd/src/files.ts`, `apps/desktop/src/lib/mediaReadQueue.ts`, `apps/desktop/src/components/ChatTimeline.tsx`, `apps/mobile/src/lib/mediaReadQueue.ts`, `apps/mobile/src/components/chat.tsx` | Pre-optimization inline media path (`files.read` raw bytes + per-component blob lifecycle + unbounded concurrent reads) | Inline chat image previews fetched full-resolution multi-MB PNGs over `files.read`, revoked `blob:` URLs on every component unmount (causing duplicate re-fetches on scroll/pane switch), fired unbounded concurrent image RPCs per host, and repeatedly ran 4,000-entry `smartResolveFile` BFS scans for missing filenames. | Fixed in `v0.3.13` |
+| `B-313-MFR-02` | P1 (`hostd`, `desktop`, `mobile`) | `apps/hostd/src/git.ts`, `apps/hostd/src/webrtc.ts`, `apps/desktop/src/lib/direct.ts`, `apps/desktop/src/lib/rpcCoalesce.ts`, `apps/desktop/src/views/WorkbenchView.tsx`, `apps/mobile/src/components/MobileFileViewer.tsx` | Pre-optimization folder listing path (`hp-bulk` routing + cold `git status` blocking + no folder SWR/preemption) | `files.list` routed over `hp-bulk` behind multi-MB image transfers (and hostd capped `hp-fast` replies at 44 KB), blocked synchronously on cold/stale `git status`, lacked client-side folder SWR caching and passive-thumbnail preemption, and did not coalesce identical concurrent `files.list` / `files.read` calls. | Fixed in `v0.3.13` |

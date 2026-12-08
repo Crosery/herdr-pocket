@@ -101,7 +101,9 @@ export interface XtermCompositionHelperLike {
   readonly isComposing?: boolean;
   _isComposing?: boolean;
   _isSendingComposition?: boolean;
-  _textarea?: { value: string };
+  _textarea?: { value: string; selectionStart?: number | null; selectionEnd?: number | null };
+  _compositionPosition?: { start: number; end: number };
+  _compositionView?: { classList?: { remove(cls: string): void } };
   _dataAlreadySent?: string;
   _coreService?: { triggerDataEvent(data: string, wasUserInput?: boolean): void };
   compositionstart?: () => void;
@@ -122,9 +124,16 @@ const COMP_SETTLE_MS = 14;
 const COMP_END_SUPPRESS_MS = 35;
 const PASTE_SUPPRESS_MS = 80;
 const COMMIT_MATCH_WINDOW_MS = 120;
+const COMMIT_TIMESTAMP_TOLERANCE_MS = 4;
+const LONG_VOICE_FALLBACK_MIN_LEN = 16;
+const LONG_VOICE_REM_MIN_LEN = 8;
 const MAX_PENDING_XTERM_COMMITS = 64;
 export const IDLE_COMPACT_AFTER_MS = 1_500;
 export const IDLE_COMPACT_MIN_LEN = 0;
+/** Next-tick delay matching xterm.js DOM propagation boundary for `_finalizeComposition(true)`. */
+export const COMPOSITION_FINALIZE_DELAY_MS = 0;
+/** Safe post-settle buffer compaction delay after composition commit when IME & rescues are idle. */
+export const POST_COMMIT_COMPACT_DELAY_MS = 50;
 const COMMIT_INPUT_TYPES = new Set([
   "insertText",
   "insertFromComposition",
@@ -241,6 +250,10 @@ interface TerminalImeBridgeInternals {
   setPendingFlushCancel(cancel: (() => void) | null): void;
   trackTimer(id: ReturnType<typeof setTimeout>): void;
   untrackTimer(id: ReturnType<typeof setTimeout>): void;
+  schedulePostCommitCompact(): void;
+  isHelperBusy?: () => boolean;
+  isHelperSending?: () => boolean;
+  onResetBuffer?: () => void;
 }
 
 const bridgeInternals = new WeakMap<TerminalImeBridge, TerminalImeBridgeInternals>();
@@ -269,6 +282,10 @@ export function attachTerminalImeBridge(
   let pendingInputRescues = 0;
   let pendingFlushCancel: (() => void) | null = null;
   let compactTimer: ReturnType<typeof setTimeout> | null = null;
+  let postCommitCompactTimer: ReturnType<typeof setTimeout> | null = null;
+  let internalsRef: TerminalImeBridgeInternals | null = null;
+  const helperBusy = (): boolean => Boolean(internalsRef?.isHelperBusy?.());
+  const helperSending = (): boolean => Boolean(internalsRef?.isHelperSending?.());
   const idleCompactMs =
     typeof opts?.idleCompactAfterMs === "number" && Number.isFinite(opts.idleCompactAfterMs) && opts.idleCompactAfterMs > 0
       ? opts.idleCompactAfterMs
@@ -332,7 +349,7 @@ export function attachTerminalImeBridge(
 
     const eligible: PendingXtermCommit[] = [];
     for (const c of xtermCommits) {
-      if (c.at < sinceAt - 4) continue;
+      if (c.at < sinceAt - COMMIT_TIMESTAMP_TOLERANCE_MS) continue;
       if (c[field].length > 0) eligible.push(c);
     }
     if (eligible.length === 0) return false;
@@ -382,11 +399,34 @@ export function attachTerminalImeBridge(
       }
     }
 
+    // Short CJK/IME coalesced prefix suffix match on `comp` channel: plain non-composition characters
+    // (e.g. ASCII or space) may remain ahead of the composed suffix in `compRemaining`. Consuming through
+    // the matched suffix prevents `rescue_comp` from double-emitting short coalesced compositions.
+    if (channel === "comp") {
+      const suffixEntry = eligible.find((c) => c[field].endsWith(normTarget));
+      if (suffixEntry) {
+        suffixEntry[field] = "";
+        cleanupConsumedCommits();
+        return true;
+      }
+      let joined = "";
+      for (let i = 0; i < eligible.length; i += 1) {
+        joined += eligible[i]![field];
+        if (joined.endsWith(normTarget)) {
+          for (let k = 0; k <= i; k += 1) {
+            eligible[k]![field] = "";
+          }
+          cleanupConsumedCommits();
+          return true;
+        }
+      }
+    }
+
     // Long voice dictation fallback when xterm slices slightly differently from CompositionEvent.data.
-    if (normTarget.length >= 16) {
+    if (normTarget.length >= LONG_VOICE_FALLBACK_MIN_LEN) {
       const fallback = eligible.find((c) => {
         const rem = c[field];
-        return rem.endsWith(normTarget) || (rem.length >= 8 && normTarget.endsWith(rem));
+        return rem.endsWith(normTarget) || (rem.length >= LONG_VOICE_REM_MIN_LEN && normTarget.endsWith(rem));
       });
       if (fallback) {
         fallback[field] = "";
@@ -451,7 +491,7 @@ export function attachTerminalImeBridge(
     if (normData) {
       pushCommitEntry(data, normData, normData, lastActivityAt);
     }
-    if (textarea && !composing) {
+    if (textarea && !composing && !helperBusy()) {
       const isPureControl = /^[\x00-\x1f\x7f]+$/.test(normData) || (data.startsWith("\x1b") && normData === data);
       if (!pendingFlushCancel || !isPureControl) {
         syncedValue = textarea.value;
@@ -497,31 +537,74 @@ export function attachTerminalImeBridge(
     timers.add(id);
   };
 
-  const resetBuffer = (): number => {
-    if (disposed || composing) return resetSeq;
-    pendingFlushCancel?.();
+  const clearCompactTimers = () => {
     if (compactTimer !== null) {
       clearTimeout(compactTimer);
       compactTimer = null;
     }
+    if (postCommitCompactTimer !== null) {
+      clearTimeout(postCommitCompactTimer);
+      postCommitCompactTimer = null;
+    }
+  };
+
+  const resetBuffer = (): number => {
+    if (disposed || composing || helperBusy()) return resetSeq;
+    pendingFlushCancel?.();
+    clearCompactTimers();
     textarea.value = "";
     lastTextareaValue = "";
     syncedValue = "";
     beforeInputSeq = null;
     captureSeq = null;
+    internalsRef?.onResetBuffer?.();
     resetSeq += 1;
     return resetSeq;
+  };
+
+  // Safe post-settle buffer compaction after composition commits once IME and rescue timers are idle.
+  // Prevents stale committed CJK history from sitting in `.xterm-helper-textarea` on WebKitGTK + fcitx5
+  // without altering `IDLE_COMPACT_AFTER_MS`.
+  const schedulePostCommitCompact = () => {
+    if (
+      disposed ||
+      composing ||
+      helperBusy() ||
+      pendingInputRescues > 0 ||
+      textarea.value.length <= IDLE_COMPACT_MIN_LEN
+    ) {
+      return;
+    }
+    if (postCommitCompactTimer !== null) clearTimeout(postCommitCompactTimer);
+    postCommitCompactTimer = setTimeout(() => {
+      postCommitCompactTimer = null;
+      if (
+        disposed ||
+        composing ||
+        helperBusy() ||
+        pendingInputRescues > 0 ||
+        pendingFlushCancel !== null ||
+        textarea.value.length <= IDLE_COMPACT_MIN_LEN
+      ) {
+        return;
+      }
+      const elapsed = Date.now() - lastActivityAt;
+      if (elapsed >= POST_COMMIT_COMPACT_DELAY_MS) {
+        resetBuffer();
+      }
+    }, POST_COMMIT_COMPACT_DELAY_MS);
+    (postCommitCompactTimer as unknown as { unref?: () => void }).unref?.();
   };
 
   // Never reset textarea.value during active composition; xterm CompositionHelper relies on monotonic offsets.
   // Clear buffered text cleanly after a short idle pause so WebKitGTK/fcitx5 never accumulates stale history.
   const scheduleLongIdleCompact = () => {
-    if (disposed || composing || textarea.value.length <= IDLE_COMPACT_MIN_LEN) return;
+    if (disposed || composing || helperBusy() || textarea.value.length <= IDLE_COMPACT_MIN_LEN) return;
     if (compactTimer !== null) clearTimeout(compactTimer);
     const arm = (delayMs: number) => {
       compactTimer = setTimeout(() => {
         compactTimer = null;
-        if (disposed || composing || textarea.value.length <= IDLE_COMPACT_MIN_LEN) return;
+        if (disposed || composing || helperBusy() || textarea.value.length <= IDLE_COMPACT_MIN_LEN) return;
         const elapsed = Date.now() - lastActivityAt;
         if (elapsed >= idleCompactMs) {
           resetBuffer();
@@ -656,20 +739,19 @@ export function attachTerminalImeBridge(
   const onCompositionStart = () => {
     composing = true;
     pendingFlushCancel?.();
-    if (compactTimer !== null) {
-      clearTimeout(compactTimer);
-      compactTimer = null;
-    }
+    clearCompactTimers();
     const now = Date.now();
     lastActivityAt = now;
     compStartedAt = now;
     lastTextareaValue = textarea.value;
-    syncedValue = textarea.value;
+    if (!helperSending()) {
+      syncedValue = textarea.value;
+    }
     beforeInputSeq = null;
     captureSeq = null;
     lastCompEnd = null;
     clampCompositionOverlay();
-    scheduleTimer(0, clampCompositionOverlay);
+    scheduleTimer(COMPOSITION_FINALIZE_DELAY_MS, clampCompositionOverlay);
   };
 
   const onCompositionUpdate = () => {
@@ -703,6 +785,7 @@ export function attachTerminalImeBridge(
         onCommit(compData);
       }
       clearStuckCompositionView();
+      schedulePostCommitCompact();
       scheduleLongIdleCompact();
     });
   };
@@ -710,6 +793,7 @@ export function attachTerminalImeBridge(
   const onPaste = (ev: Event) => {
     composing = false;
     pendingFlushCancel?.();
+    clearCompactTimers();
     lastPasteAt = Date.now();
     lastActivityAt = lastPasteAt;
     syncedValue = textarea.value;
@@ -830,10 +914,7 @@ export function attachTerminalImeBridge(
       disposed = true;
       pendingFlushCancel?.();
       pendingInputRescues = 0;
-      if (compactTimer !== null) {
-        clearTimeout(compactTimer);
-        compactTimer = null;
-      }
+      clearCompactTimers();
       for (const id of timers) clearTimeout(id);
       timers.clear();
       captureHost.removeEventListener("input", onCaptureInput, true);
@@ -846,7 +927,7 @@ export function attachTerminalImeBridge(
     },
   };
 
-  bridgeInternals.set(bridge, {
+  const internals: TerminalImeBridgeInternals = {
     isDisposed: () => disposed,
     hasPendingInputRescue: () => pendingInputRescues > 0,
     setPendingFlushCancel: (cancel) => {
@@ -858,7 +939,10 @@ export function attachTerminalImeBridge(
     untrackTimer: (id) => {
       timers.delete(id);
     },
-  });
+    schedulePostCommitCompact,
+  };
+  internalsRef = internals;
+  bridgeInternals.set(bridge, internals);
 
   return bridge;
 }
@@ -884,6 +968,7 @@ export function patchXtermCompositionHelper(
   let patched = false;
 
   let pendingTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingFinalizeTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingResetSeq = -1;
 
   const clearPendingFlush = () => {
@@ -894,6 +979,24 @@ export function patchXtermCompositionHelper(
     pendingResetSeq = -1;
     internals?.setPendingFlushCancel(null);
   };
+
+  const clearPendingFinalize = () => {
+    if (pendingFinalizeTimer !== null) {
+      clearTimeout(pendingFinalizeTimer);
+      internals?.untrackTimer(pendingFinalizeTimer);
+      pendingFinalizeTimer = null;
+    }
+  };
+
+  if (internals) {
+    internals.isHelperBusy = () =>
+      Boolean(compHelper._isComposing || compHelper.isComposing || compHelper._isSendingComposition);
+    internals.isHelperSending = () => Boolean(compHelper._isSendingComposition);
+    internals.onResetBuffer = () => {
+      compHelper._dataAlreadySent = "";
+      compHelper._compositionPosition = { start: 0, end: 0 };
+    };
+  }
 
   if (typeof compHelper.updateCompositionElements === "function") {
     const origUpdate = compHelper.updateCompositionElements.bind(compHelper);
@@ -908,9 +1011,23 @@ export function patchXtermCompositionHelper(
     const origCompositionStart = compHelper.compositionstart;
     compHelper.compositionstart = function patchedCompositionStart(this: XtermCompositionHelperLike) {
       clearPendingFlush();
+      const wasSending = Boolean(this._isSendingComposition);
+      const ta = this._textarea;
+      if (ta && "selectionStart" in ta && "selectionEnd" in ta) {
+        try {
+          const endPos = ta.value.length;
+          ta.selectionStart = endPos;
+          ta.selectionEnd = endPos;
+        } catch {
+          // ignore read-only or detached textarea selection errors
+        }
+      }
       origCompositionStart.call(this);
-      if (this._textarea) {
-        imeBridge.setSyncedValue(this._textarea.value);
+      if (this._compositionPosition) {
+        this._compositionPosition.end = this._compositionPosition.start;
+      }
+      if (ta && !wasSending) {
+        imeBridge.setSyncedValue(ta.value);
       }
     };
     patched = true;
@@ -923,35 +1040,63 @@ export function patchXtermCompositionHelper(
       waitForPropagation: boolean,
     ) {
       clearPendingFlush();
-      const myResetSeq = imeBridge.getResetSeq();
-      origFinalize.call(this, waitForPropagation);
+      clearPendingFinalize();
       const ta = this._textarea;
-      if (!ta) return;
-      if (!waitForPropagation) {
-        if (
-          !this._isComposing &&
-          !this._isSendingComposition &&
-          !imeBridge.isComposing() &&
-          imeBridge.getResetSeq() === myResetSeq
-        ) {
-          imeBridge.setSyncedValue(ta.value);
-        }
+      const coreService = this._coreService;
+      if (!ta || typeof coreService?.triggerDataEvent !== "function") {
+        origFinalize.call(this, waitForPropagation);
         return;
       }
-      const syncId = setTimeout(() => {
-        internals?.untrackTimer(syncId);
+      const myResetSeq = imeBridge.getResetSeq();
+      this._compositionView?.classList?.remove("active");
+      this._isComposing = false;
+      if (!waitForPropagation) {
+        this._isSendingComposition = false;
         if (internals?.isDisposed()) return;
-        if (
-          !this._isComposing &&
-          !this._isSendingComposition &&
-          !imeBridge.isComposing() &&
-          imeBridge.getResetSeq() === myResetSeq &&
-          pendingTimer === null
-        ) {
-          imeBridge.setSyncedValue(ta.value);
+        if (imeBridge.getResetSeq() !== myResetSeq) return;
+        const curVal = ta.value;
+        const diff = diffTerminalTextareaChange(imeBridge.getSyncedValue(), curVal);
+        imeBridge.setSyncedValue(curVal);
+        this._dataAlreadySent = "";
+        this._compositionPosition = { start: curVal.length, end: curVal.length };
+        if (diff.length > 0) {
+          coreService.triggerDataEvent(diff, true);
         }
-      }, 0);
-      internals?.trackTimer(syncId);
+        internals?.schedulePostCommitCompact();
+        return;
+      }
+
+      this._isSendingComposition = true;
+      const finalizeId = setTimeout(() => {
+        if (pendingFinalizeTimer === finalizeId) pendingFinalizeTimer = null;
+        internals?.untrackTimer(finalizeId);
+        if (internals?.isDisposed()) {
+          this._isSendingComposition = false;
+          return;
+        }
+        if (!this._isSendingComposition) return;
+        this._isSendingComposition = false;
+        if (imeBridge.getResetSeq() !== myResetSeq) return;
+        const targetVal =
+          this._isComposing && this._compositionPosition
+            ? ta.value.substring(0, this._compositionPosition.start)
+            : ta.value;
+        const diff = diffTerminalTextareaChange(imeBridge.getSyncedValue(), targetVal);
+        imeBridge.setSyncedValue(targetVal);
+        this._dataAlreadySent = "";
+        if (!this._isComposing && this._compositionPosition) {
+          this._compositionPosition.start = ta.value.length;
+          this._compositionPosition.end = ta.value.length;
+        }
+        if (diff.length > 0) {
+          coreService.triggerDataEvent(diff, true);
+        }
+        if (!this._isComposing) {
+          internals?.schedulePostCommitCompact();
+        }
+      }, COMPOSITION_FINALIZE_DELAY_MS);
+      pendingFinalizeTimer = finalizeId;
+      internals?.trackTimer(finalizeId);
     };
     patched = true;
   }
@@ -1014,7 +1159,7 @@ export function patchXtermCompositionHelper(
         } else if (newValue.length < prevBaseValue.length) {
           coreService.triggerDataEvent("\x7f", true);
         }
-      }, 0);
+      }, COMPOSITION_FINALIZE_DELAY_MS);
     };
     patched = true;
   }

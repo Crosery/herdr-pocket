@@ -92,6 +92,7 @@ The disc is filled with the harness's light pastel from `LOOKS`. The clients dra
 | `crosery` | Crosery Agent | Rose | `crosery.webp` |
 | `crush` | Crush | Rose | `crush.webp` |
 | `cursor` | Cursor | Grey | `cursor.webp` |
+| `deveco` | DevEco Code | Sky | `deveco.webp` |
 | `devin` | Devin | Mint | `devin.webp` |
 | `dsh` | DeepSeek Harness | Sky | `dsh.webp` |
 | `factory` | Factory Droid | Peach | `factory.webp` |

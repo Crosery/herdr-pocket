@@ -12,11 +12,18 @@ import {
   extractTerminalQueuedMessages,
   getRewindCapabilityInfo,
   isQuestionToolName,
+  isKnownAgentHarness,
   parseAgentKey,
   rowsChange,
   sanitizeSwarmRosterName,
   summarizeAskQuestionInput,
   type Agent,
+  normalizeSwitchHarness,
+  parseTerminalModelAndThinking,
+  parseModelSwitchText,
+  parseConvPos,
+  type AgentModelsResult,
+  type AgentProcessInfo,
   type AgentInteraction,
   type AgentListeningPort,
   type AgentSource,
@@ -40,6 +47,7 @@ import {
 } from "@herdr-pocket/protocol";
 import {
   HcAdapter,
+  endsInPanel,
   demotedFinishedStatus,
   detectScreenInteraction,
   hasIdleComposerScreen,
@@ -50,7 +58,7 @@ import {
 } from "./hc.ts";
 import { executeSlashCommand } from "./slashCapture.ts";
 import type { ScreenLines } from "./hcscreen.ts";
-import { HerdrApp, NoDesktopApp, checkFolder, collectTerminalIdsFromRoot, createWorktreeFolder, findPrograms, herdrCommandArgs, installedLaunchers, isHerdrWindowClosedError, launcherArgv, resolveSpaceFolder, resumeArgv, shortHome, withProgramPath } from "./create.ts";
+import { HerdrApp, LAUNCHERS, NoDesktopApp, checkFolder, collectTerminalIdsFromRoot, createWorktreeFolder, findPrograms, herdrCommandArgs, installedLaunchers, isHerdrWindowClosedError, launcherArgv, resolveSpaceFolder, resumeArgv, shortHome, withProgramPath } from "./create.ts";
 import { HerdrAdapter } from "./herdr.ts";
 import { DirectServer, directAddrs, type DirectPeer } from "./direct.ts";
 import { WebRtcDirectServer } from "./webrtc.ts";
@@ -75,9 +83,51 @@ import { FilesError, deleteFileEntry, listFiles, listFolders, readFileSlice, wri
 import { getGitDiff, getGitLog, getGitStatus, gitCheckout, gitCommit, gitDiscard, gitPull, gitPush, gitStage, gitUnstage } from "./git.ts";
 import { scanAgentSlashCommands } from "./slash.ts";
 import { askAgentBtw } from "./btw.ts";
+import { boundedMap, FS_READ_WIDTH } from "./boundedMap.ts";
+import { nativeTodoEvent, readOmpPlan } from "./nativeTodo.ts";
+import { buildProcessTrees, RuntimeSnapshotBudget, TodoProjection } from "./runtime.ts";
+import {
+  PEER_STEER_POST_SEND_SETTLE_MS,
+  PeerInbox,
+  checkPeerText,
+  decidePeerDeliveryMode,
+  getHarnessPeerSteerCapability,
+  identifySelf,
+  peerRef,
+  sameRef,
+  type PeerSteerMode,
+  type SelfHint,
+} from "./peers.ts";
+import {
+  MAX_SPLIT_PANES,
+  ONE_PANE,
+  SPATIAL_ERROR_CODES,
+  SpatialControlError,
+  THREAD_READ_DEFAULT_FETCH_LIMIT,
+  collectHerdrDocIds,
+  decodeThreadPointer,
+  encodeThreadPointer,
+  extractRebalanceableTabUnits,
+  findBoundTabInHerdrDoc,
+  formatBudgetedThreadEvents,
+  freshNodeId,
+  inspectHerdrDocSpatialLayout,
+  inspectHerdrTabLayout,
+  isThreadPointer,
+  parseGridSpec,
+  parseThreadCursor,
+  planEqualAreaGrid,
+  rebalanceHerdrTabRoot,
+  type EqualAreaGridPlan,
+  type SpatialTabLayout,
+} from "./spatialLayout.ts";
+import { HotRead } from "./hotRead.ts";
+import { binding, ObservedModels } from "./observedModels.ts";
+import { defaultListProcessParents } from "./ports.ts";
 import { getAgentModels, setAgentModelAndThinking } from "./models.ts";
 import { getAgentUsageReport } from "./usage.ts";
 import { scanAgentListeningPorts, stopAgentListeningPort } from "./ports.ts";
+import { runPaletteSearch, type PaletteSearchLiveTranscript, type PaletteSearchRoot } from "./paletteSearch.ts";
 import { mergeHerdrWorkspacesIntoSpaces, syncCoreAgentsToHerdr, syncSpacesBidirectional } from "./spaceBridge.ts";
 import {
   BrowserPluginError,
@@ -116,6 +166,7 @@ export const HOSTD_VERSION = VERSION;
 
 /** Calls that change something here: logged when they work too. */
 const MUTATING = new Set([
+  "agent.peerMessage",
   "terminal.send",
   "terminal.keys",
   "terminal.put",
@@ -252,6 +303,8 @@ export interface HostOptions {
   isManagedInstall?: () => boolean;
   /** Override hostd self-update hook (forwarded to `ToolUpdateManager`). */
   updateHostd?: ToolUpdateDeps["updateHostd"];
+  /** Override settle delay (ms) between `hc.send` and active-steer chord (`alt+m`) in peer steering (tests set `0`). */
+  peerSteerSettleMs?: number;
   log?: (msg: string) => void;
 }
 
@@ -266,6 +319,10 @@ interface CodexScreenHint {
   pending?: Promise<void>;
 }
 
+const MODEL_FOOTER_LINES = 6; // status footer, never the terminal scrollback
+const RUNTIME_REFRESH_MS = 15_000; // share the port discovery cadence
+const PEER_QUEUE_LIMIT = 16; // bounded steering work per targeted terminal
+const MODEL_READ_TTL_MS = 5000; // one normal screen scan
 const MAX_CODEX_SCREEN_PROBES = 4;
 
 /**
@@ -386,8 +443,82 @@ export class Host {
   private spaceFolders = new Map<string, string>();
   /** Set once the user explicitly deletes `~` so empty/bare-shell default `~` stays suppressed. */
   private dismissedDefaultHomeSpace = false;
-  /** Optimistic current model / thinking overrides per agent after `agent.setModel`. */
-  private modelOverrides = new Map<string, { model?: string; thinking?: string; setAt?: number }>();
+  private peerInbox = new PeerInbox();
+  private peerSentTargetById = new Map<string, string>();
+  private spatialReceipts = new Map<
+    string,
+    {
+      fingerprint: string;
+      stage: "spawning" | "committed";
+      createdTerminals: Array<{ terminalId: string; paneId: string; harness: string }>;
+      receipt?: Record<string, unknown>;
+    }
+  >();
+  private selfByKey = new Map<string, Agent>();
+  private selfByLocal = new Map<string, Agent | null>();
+  private observedModels = new ObservedModels();
+  // Match one normal screen scan. Selection changes explicitly invalidate rather than waiting for TTL.
+  private modelReads = new HotRead<AgentModelsResult>(MODEL_READ_TTL_MS);
+  private modelEventPos = new Map<string, number>();
+  private processReads = new HotRead<Awaited<ReturnType<typeof defaultListProcessParents>>>(5_000); // coalesce inspector refreshes
+  private processViews = new Map<string, { identity: string; processes: AgentProcessInfo[] }>();
+  private todos = new Map<string, TodoProjection>();
+  private runtimeReads = new HotRead<void>(RUNTIME_REFRESH_MS); // fall back to polling at the ports refresh cadence
+  private modelReadKey(a: Agent) { return JSON.stringify([binding(a), a.model, a.thinkingLevel]); }
+  private todoFor(a: Agent) {
+    if (!a.sessionKey) return;
+    let t = this.todos.get(a.sessionKey);
+    if (!t) { t = new TodoProjection(a.sessionKey, a.harness); this.todos.set(a.sessionKey, t); }
+    return t;
+  }
+  private processProjection = new HotRead<void>(MODEL_READ_TTL_MS);
+  private snapshotBudget = new RuntimeSnapshotBudget();
+  private runtimeDemand = new Set<string>(); // one entry per active binding, pruned when it disappears
+  private backgroundRuntimeBusy = false;
+  private readProcessTable = () => this.processReads.get("processes", defaultListProcessParents);
+  private async refreshProcessViews() {
+    const agents = this.agents;
+    const roots = agents.filter(a => a.programPid && !a.isShell && !a.exitedToShell);
+    if (!roots.length) return;
+    return this.processProjection.get(JSON.stringify(roots.map(binding)), async () => {
+      const trees = buildProcessTrees(agents, await this.readProcessTable());
+      const current = new Map(this.agents.map(a => [a.key, binding(a)]));
+      for (const a of roots) {
+        const processes = trees.get(a.key), identity = binding(a);
+        if (current.get(a.key) !== identity) continue;
+        if (processes) this.processViews.set(a.key, { identity, processes });
+        else this.processViews.delete(a.key);
+      }
+    });
+  }
+  private readTodos(a: Agent) {
+    return this.runtimeReads.get(binding(a), async () => {
+      const todo = this.todoFor(a);
+      if (!todo || !a.sessionKey) return;
+      const [page, native] = await Promise.all([
+        this.sources.includes("uniflo") ? this.uniflo.events(a.sessionKey).catch(() => undefined) : undefined,
+        /^(?:omp|pi):/.test(a.sessionKey) ? this.uniflo.sessionSourcePath(a.sessionKey).then(path => readOmpPlan(a.sessionKey!, path)).catch(() => undefined) : nativeTodoEvent(a.sessionKey),
+      ]);
+      for (const ev of page?.events ?? []) todo.observe(ev);
+      if (native) todo.observe(native);
+    });
+  }
+  private async refreshRuntimeBackground() {
+    if (this.stopped || this.backgroundRuntimeBusy || !this.agents.length) return;
+    this.backgroundRuntimeBusy = true;
+    try {
+      await Promise.all([this.refreshProcessViews(), boundedMap(this.agents.filter(a => this.runtimeDemand.has(binding(a))), FS_READ_WIDTH, a => this.readTodos(a))]);
+      if (!this.stopped) this.publish();
+    } finally { this.backgroundRuntimeBusy = false; }
+  }
+  private runtimeView(a: Agent) {
+    const view = this.processViews.get(a.key), todoList = a.sessionKey ? this.todos.get(a.sessionKey)?.list : undefined;
+    return { processes: view?.identity === binding(a) ? view.processes : [], ...(todoList ? { todoList } : {}) };
+  }
+  private async readModelText(a: Agent) {
+    const text = a.source === "hc" ? await this.hc.snapshotText(a.localId, 20) : a.source === "herdr" ? (await this.herdr.read(a.localId, 20)).text : "";
+    return endsInPanel(text) ? "" : text.trimEnd().split("\n").slice(-MODEL_FOOTER_LINES).join("\n");
+  }
   /** Bounded per-agent dedup sets for `terminal.input` `inputId` retries. */
   private recentTerminalInputIds = new Map<string, Set<string>>();
   /** Highest applied `resizeSeq` per agent so out-of-order resizes never overwrite newer sizes. */
@@ -781,7 +912,10 @@ export class Host {
     );
     this.screenQueueTimer = setInterval(() => void this.refreshScreenQueues(), this.screenQueueMs);
     this.screenQueueTimer.unref?.();
-    this.portsTimer = setInterval(() => void this.refreshListeningPorts(), 15_000);
+    this.portsTimer = setInterval(() => {
+      void this.refreshListeningPorts();
+      void this.refreshRuntimeBackground().catch(() => { });
+    }, RUNTIME_REFRESH_MS);
     this.portsTimer.unref?.();
     void this.refreshListeningPorts();
     const hook = await this.portal.startHookAndShims().catch(() => null);
@@ -1274,7 +1408,19 @@ export class Host {
       return next;
     });
     const enriched = this.waits.decorate(normalized);
-    return enriched.map((a) => {
+    const liveKeys = new Set(enriched.map(a => a.key));
+    if (this.runtimeDemand.size) {
+      const bindings = new Set(enriched.map(binding));
+      for (const key of this.runtimeDemand) if (!bindings.has(key)) this.runtimeDemand.delete(key);
+    }
+    this.observedModels.prune(liveKeys);
+    const sessions = new Set(enriched.map(a => a.sessionKey));
+    for (const k of this.modelEventPos.keys()) if (!sessions.has(k)) this.modelEventPos.delete(k);
+    for (const k of this.todos.keys()) if (!sessions.has(k)) this.todos.delete(k);
+    for (const k of this.processViews.keys()) if (!liveKeys.has(k)) this.processViews.delete(k);
+    const projected = enriched.map((raw) => {
+      const a = this.observedModels.project(raw);
+
       const ports = this.agentPortsByKey.get(a.key);
       const next = ports && ports.length > 0 ? { ...a, listeningPorts: ports } : a;
       if (next.status === "blocked" || next.statusKind) {
@@ -1284,6 +1430,11 @@ export class Host {
       const sub = this.subscreenByAgent.get(next.key);
       return sub ? { ...next, subscreen: sub } : next;
     });
+    this.snapshotBudget.apply(projected, a => this.runtimeView(a));
+    this.selfByKey = new Map(projected.map(a => [a.key, a]));
+    this.selfByLocal.clear();
+    for (const a of projected) this.selfByLocal.set(a.localId, this.selfByLocal.has(a.localId) ? null : a);
+    return projected;
   }
 
   private codexScreenSignature(a: Agent): string | undefined {
@@ -1351,6 +1502,21 @@ export class Host {
     const rootKey = this.uniflo.rootSessionKey(sessionKey);
     const agent = this.agents.find((x) => x.sessionKey === sessionKey || x.sessionKey === rootKey);
     if (!agent) return;
+    if (agent.sessionKey === sessionKey) {
+      if (this.todoFor(agent)?.observe(ev)) this.publish();
+      if (ev.kind === "system" && ev.subtype === "model_switch" && !ev.partial && !ev.truncated) {
+        this.modelReads.drop(this.modelReadKey(agent));
+        // A slash command echoed as a system event is intent, not an acknowledgement.
+        const pos = parseConvPos(ev.pos);
+        if (pos !== null && pos > (this.modelEventPos.get(sessionKey) ?? -1) && !/^[\s]*[</]/.test(ev.text)) {
+          const ack = parseModelSwitchText(ev.text, ev.subtype);
+          if (ack && (ack.model || ack.thinking)) {
+            this.modelEventPos.set(sessionKey, pos);
+            if (this.observedModels.observe(agent, { currentModel: ack.model, currentThinking: ack.thinking })) this.publish();
+          }
+        }
+      }
+    }
     if (ev.kind === "tool_call") {
       this.portal.inspectToolCallForPortal(agent, ev.name, ev.input);
       if (agent.sessionKey === sessionKey && isQuestionToolName(ev.name)) {
@@ -1437,7 +1603,7 @@ export class Host {
     try {
       const excludedPorts = new Set<number>([7311]);
       if (this.direct.port) excludedPorts.add(this.direct.port);
-      const scanned = await scanAgentListeningPorts(this.agents, this.hc.terminals, { excludedPorts });
+      const scanned = await scanAgentListeningPorts(this.agents, this.hc.terminals, { excludedPorts, processTable: this.readProcessTable });
       const sig = this.computeAgentPortsSig(scanned);
       this.agentPortsByKey = scanned;
       if (sig !== this.agentPortsSig) {
@@ -1465,38 +1631,6 @@ export class Host {
     this.reconcileStreams(prevAgents, this.agents);
     if (this.sources.includes("hc")) {
       this.sessionRestorer.observe(this.hc.terminals, this.agents);
-    }
-    if (this.modelOverrides.size) {
-      const nowMs = Date.now();
-      const MODEL_OVERRIDE_TTL_MS = 90_000;
-      const MODEL_OVERRIDE_HARD_TTL_MS = 600_000;
-      const byKey = new Map(this.agents.map((a) => [a.key, a] as const));
-      const normModel = (m?: string) =>
-        (m ?? "")
-          .trim()
-          .toLowerCase()
-          .replace(/\[(?:\d+(?:\.\d+)?[kmg])\]$/i, "");
-      for (const [k, ov] of this.modelOverrides.entries()) {
-        const liveAgent = byKey.get(k);
-        if (!liveAgent) {
-          this.modelOverrides.delete(k);
-          continue;
-        }
-        const unifloObservedNewer = Boolean(ov.setAt && liveAgent.updatedAt > ov.setAt + 2500);
-        const expiredAfterSourceUpdate = Boolean(unifloObservedNewer && ov.setAt && nowMs - ov.setAt > MODEL_OVERRIDE_TTL_MS);
-        const expiredHard = Boolean(ov.setAt && nowMs - ov.setAt > MODEL_OVERRIDE_HARD_TTL_MS);
-        const liveNorm = normModel(liveAgent.model);
-        const ovNorm = normModel(ov.model);
-        const modelDiverged = Boolean(liveNorm && ovNorm && liveNorm !== ovNorm && !liveNorm.endsWith(`/${ovNorm}`) && !ovNorm.endsWith(`/${liveNorm}`));
-        const thinkingDiverged = Boolean(
-          liveAgent.thinkingLevel &&
-            ov.thinking &&
-            liveAgent.thinkingLevel.trim().toLowerCase() !== ov.thinking.trim().toLowerCase(),
-        );
-        if (expiredHard || expiredAfterSourceUpdate || (unifloObservedNewer && (modelDiverged || thinkingDiverged))) {
-          this.modelOverrides.delete(k);
-        }
-      }
     }
     const data = JSON.stringify(this.agents.map((a) => ({ ...a, updatedAt: 0 })));
     if (data === this.lastPublished) return;
@@ -1693,6 +1827,7 @@ export class Host {
 
   private async handleRpc(f: Extract<ServerFrame, { type: "rpc" }>, reply: (x: ClientFrame) => void = (x) => this.send(x)): Promise<void> {
     const t0 = Date.now();
+    const logParams = f.method === "agent.peerMessage" ? undefined : f.params;
     try {
       const allow = this.opts.allow ?? [];
       if (allow.length && !allow.includes(f.from)) throw new RpcFailure("forbidden", "这台电脑没有授权给你");
@@ -1707,13 +1842,13 @@ export class Host {
         const inp = f.method === "portal.input" ? (f.params as { input?: { type?: string; action?: string } } | undefined)?.input : undefined;
         const quietPortalTick = inp?.type === "ack" || (inp?.type === "pointer" && (inp.action === "move" || inp.action === "drag"));
         if (!quietPortalTick) {
-          this.note("info", "rpc", `${f.method} from ${this.who(f.from)} ok`, { ...(callSummary(f.params, result) ?? {}), ms });
+          this.note("info", "rpc", `${f.method} from ${this.who(f.from)} ok`, { ...(callSummary(logParams, result) ?? {}), ms });
         }
       } else if (!QUIET_READ_RPCS.has(f.method)) {
         const level: LogLevel = ms >= 1000 ? "warn" : ms >= 200 ? "info" : "debug";
-        this.note(level, "rpc.read", `${f.method} from ${this.who(f.from)} ok (${ms}ms)`, { ...(callSummary(f.params) ?? {}), ms });
+        this.note(level, "rpc.read", `${f.method} from ${this.who(f.from)} ok (${ms}ms)`, { ...(callSummary(logParams) ?? {}), ms });
       } else if (ms >= 1000) {
-        this.note("warn", "rpc.read", `${f.method} from ${this.who(f.from)} slow (${ms}ms)`, { ...(callSummary(f.params) ?? {}), ms });
+        this.note("warn", "rpc.read", `${f.method} from ${this.who(f.from)} slow (${ms}ms)`, { ...(callSummary(logParams) ?? {}), ms });
       }
     } catch (e) {
       const error: RpcError = classifyRpcHandlerError(e);
@@ -1722,7 +1857,7 @@ export class Host {
       const quiet = error.code === "not_found" && !MUTATING.has(f.method);
       if (!quiet) {
         this.note(error.code === "internal" ? "error" : "warn", "rpc", `${f.method} from ${this.who(f.from)} failed: ${error.code}: ${error.message}`, {
-          ...(callSummary(f.params) ?? {}),
+          ...(callSummary(logParams) ?? {}),
           ms: Date.now() - t0,
         });
       }
@@ -1786,6 +1921,831 @@ export class Host {
       for (const a of list) out.push(a);
     }
     return out;
+  }
+
+  private static readonly PEER_SENT_TARGET_CACHE_MAX = 512;
+  private static readonly SPATIAL_RECEIPT_CACHE_MAX = 256;
+  private static readonly SPATIAL_CAS_MAX_ATTEMPTS = 3;
+
+  private async readHerdrDocWithVersion(): Promise<{ doc: HerdrDoc; version: number } | null> {
+    const live = await this.hc.docGet("herdr-app").catch(() => null);
+    const raw = live ?? this.app.readHerdrDocFromDisk();
+    if (!raw || !raw.value || typeof raw.value !== "object" || !Array.isArray((raw.value as HerdrDoc).spaces)) {
+      return null;
+    }
+    const version = Number(raw.version ?? 0);
+    return { doc: raw.value as HerdrDoc, version: Number.isFinite(version) ? version : 0 };
+  }
+
+  private resolveSplitHarness(rawHarness: string | undefined, selfHarness: string): { id: string; argv: string[] } {
+    const cleaned = rawHarness?.trim();
+    if (!cleaned || cleaned.toLowerCase() === "shell") {
+      return { id: "shell", argv: [] };
+    }
+    const requested = cleaned.toLowerCase() === "self" ? selfHarness.trim() : cleaned;
+    const lower = requested.toLowerCase();
+    const aliases: Record<string, string> = {
+      "claude-code": "claude",
+      "gemini-cli": "gemini",
+      agy: "antigravity",
+      mcode: "minimax",
+      mimo: "mimocode",
+      zsh: "shell",
+      bash: "shell",
+      sh: "shell",
+      fish: "shell",
+      pwsh: "shell",
+      powershell: "shell",
+      cmd: "shell",
+    };
+    const canonical = aliases[lower] ?? lower;
+    const launcher = LAUNCHERS.find(
+      (l) => l.id.toLowerCase() === canonical || (l.argv[0] && l.argv[0].toLowerCase() === canonical),
+    );
+    if (!launcher) {
+      throw new SpatialControlError(
+        SPATIAL_ERROR_CODES.UNKNOWN_HARNESS,
+        `UNKNOWN_HARNESS: unsupported --harness "${cleaned}". Nothing changed.`,
+        { changed: false, next: ["hrp split --help"] },
+      );
+    }
+    return { id: launcher.id, argv: launcherArgv(launcher.id) };
+  }
+
+  private buildLocalAgentByLocalMap(): Map<string, Agent> {
+    const map = new Map<string, Agent>();
+    for (const a of this.agents) {
+      if (a.source === "hc") map.set(a.localId, a);
+    }
+    for (const a of this.agents) {
+      if (!map.has(a.localId)) map.set(a.localId, a);
+    }
+    return map;
+  }
+
+  private rememberSpatialReceipt(
+    key: string,
+    entry: {
+      fingerprint: string;
+      stage: "spawning" | "committed";
+      createdTerminals: Array<{ terminalId: string; paneId: string; harness: string }>;
+      receipt?: Record<string, unknown>;
+    },
+  ): void {
+    if (!this.spatialReceipts.has(key) && this.spatialReceipts.size >= Host.SPATIAL_RECEIPT_CACHE_MAX) {
+      const oldest = this.spatialReceipts.keys().next().value;
+      if (oldest !== undefined) this.spatialReceipts.delete(oldest);
+    }
+    this.spatialReceipts.set(key, entry);
+  }
+
+  private async locateSelf(hint: SelfHint, writing = false): Promise<Agent> {
+    const unbound = (reason: string): never => {
+      throw new SpatialControlError(
+        SPATIAL_ERROR_CODES.UNBOUND_INSTANCE,
+        `UNBOUND_INSTANCE: ${reason}. This terminal is not uniquely bound to a live Pocket instance; nothing changed.`,
+        { changed: false, next: ["hrp agents list --json"] },
+      );
+    };
+    if (hint.terminal) {
+      let exact = this.selfByKey.get(hint.terminal) ?? this.selfByLocal.get(hint.terminal);
+      if (!exact && this.selfByKey.size === 0 && this.selfByLocal.size === 0) {
+        const matches = this.agents.filter((a) => a.key === hint.terminal || a.localId === hint.terminal);
+        if (matches.length === ONE_PANE) exact = matches[0];
+      }
+      if (!exact || (hint.session && exact.sessionKey && hint.session !== exact.sessionKey)) {
+        return unbound("instance marker does not match an active local agent");
+      }
+      return exact;
+    }
+    if (hint.pane) {
+      const pane = this.herdr.agents.find((a) => a.pane_id === hint.pane);
+      if (!pane) return unbound("unknown pane");
+      return this.resolve(pane.terminal_id);
+    }
+    if (hint.session) {
+      try {
+        return identifySelf(this.agents, { session: hint.session });
+      } catch (e) {
+        return unbound((e as Error).message);
+      }
+    }
+    if (hint.pid) {
+      const rows = await this.processReads.get("processes", defaultListProcessParents);
+      const seen = new Set<number>();
+      let pid: number | undefined = hint.pid;
+      while (pid && pid > 1 && !seen.has(pid)) {
+        seen.add(pid);
+        const exact = this.agents.filter((a) => a.programPid === pid);
+        if (exact.length === ONE_PANE) return exact[0]!;
+        pid = rows.get(pid)?.ppid;
+      }
+    }
+    if (writing) return unbound("writing requires an instance marker, session, or process ancestry");
+    try {
+      return identifySelf(this.agents, { cwd: hint.cwd });
+    } catch (e) {
+      return unbound((e as Error).message);
+    }
+  }
+
+  private async handleReadThreadControl(req: {
+    target?: string;
+    pointer?: string;
+    maxBytes?: number;
+    before?: string;
+  }) {
+    const rawPointer = req.pointer ?? (isThreadPointer(req.target) ? req.target : undefined);
+    const parsedCursor = parseThreadCursor(req.before);
+    const upstreamBefore = parsedCursor?.kind === "raw" ? parsedCursor.raw : undefined;
+
+    let targetDeviceId: string;
+    let targetAgentKey: string;
+    let pinnedSessionKey: string | null = null;
+
+    if (rawPointer) {
+      const decoded = decodeThreadPointer(rawPointer);
+      targetDeviceId = decoded.deviceId;
+      targetAgentKey = decoded.agentKey;
+      pinnedSessionKey = decoded.sessionKey;
+    } else {
+      const rawTarget = req.target?.trim();
+      if (!rawTarget) {
+        throw new SpatialControlError(
+          SPATIAL_ERROR_CODES.THREAD_VIEW_REQUIRED,
+          "THREAD_VIEW_REQUIRED: pass a thread pointer or <device>/<agent> --view thread.",
+          { changed: false, next: ["hrp where --json", "hrp agents list --json"] },
+        );
+      }
+      const parsed = parseAgentKey(rawTarget);
+      if (parsed) {
+        targetDeviceId = parsed.deviceId;
+        targetAgentKey = rawTarget;
+      } else {
+        const slash = rawTarget.lastIndexOf("/");
+        if (slash <= 0 || slash === rawTarget.length - ONE_PANE) {
+          throw new SpatialControlError(
+            SPATIAL_ERROR_CODES.THREAD_VIEW_REQUIRED,
+            `THREAD_VIEW_REQUIRED: expected a thread pointer or <device>/<agent>, got "${rawTarget}".`,
+            { changed: false, next: ["hrp where --json", "hrp agents list --json"] },
+          );
+        }
+        const devHint = rawTarget.slice(0, slash);
+        const localPart = rawTarget.slice(slash + ONE_PANE);
+        const matchedDev =
+          devHint === this.deviceId || devHint === this.opts.config.name
+            ? { id: this.deviceId }
+            : [...this.devices.values()].find((d) => d.id === devHint || d.name === devHint);
+        if (!matchedDev) {
+          throw new SpatialControlError(
+            SPATIAL_ERROR_CODES.THREAD_UNAVAILABLE,
+            `THREAD_UNAVAILABLE: device "${devHint}" is not available.`,
+            { changed: false, next: ["hrp devices --json"] },
+          );
+        }
+        targetDeviceId = matchedDev.id;
+        targetAgentKey = `${targetDeviceId}/${localPart.includes(":") ? localPart : `hc:${localPart}`}`;
+      }
+    }
+
+    if (targetDeviceId === this.deviceId) {
+      const liveAgent = this.agents.find((a) => a.key === targetAgentKey);
+      if (!liveAgent) {
+        throw new SpatialControlError(
+          pinnedSessionKey ? SPATIAL_ERROR_CODES.THREAD_SESSION_ROTATED : SPATIAL_ERROR_CODES.THREAD_UNAVAILABLE,
+          pinnedSessionKey
+            ? "THREAD_SESSION_ROTATED: pinned thread target is no longer accessible."
+            : "THREAD_UNAVAILABLE: target agent is not active on this host.",
+          { changed: false, next: ["hrp where --json"] },
+        );
+      }
+      if (pinnedSessionKey) {
+        if (!liveAgent.sessionKey || liveAgent.sessionKey !== pinnedSessionKey) {
+          throw new SpatialControlError(
+            SPATIAL_ERROR_CODES.THREAD_SESSION_ROTATED,
+            "THREAD_SESSION_ROTATED: target session changed or is unavailable; refusing to follow a rotated session.",
+            { changed: false, next: ["hrp where --json"] },
+          );
+        }
+      } else if (!liveAgent.sessionKey) {
+        throw new SpatialControlError(
+          SPATIAL_ERROR_CODES.THREAD_UNAVAILABLE,
+          "THREAD_UNAVAILABLE: target agent has no active conversation thread.",
+          { changed: false, next: [`hrp agents read ${liveAgent.key}`] },
+        );
+      }
+
+      const sessionKey = pinnedSessionKey ?? liveAgent.sessionKey!;
+      const page = await this.uniflo.events(sessionKey, THREAD_READ_DEFAULT_FETCH_LIMIT, upstreamBefore);
+      const threadPointer = encodeThreadPointer({
+        deviceId: this.deviceId,
+        agentKey: liveAgent.key,
+        sessionKey,
+      });
+      return formatBudgetedThreadEvents({
+        sessionRef: {
+          deviceId: this.deviceId,
+          agentKey: liveAgent.key,
+          sessionKey,
+          harness: liveAgent.harness,
+          ...(liveAgent.name ?? liveAgent.title ? { title: liveAgent.name ?? liveAgent.title } : {}),
+          threadPointer,
+        },
+        rawEvents: page.events,
+        hasMoreUpstream: page.more,
+        upstreamNextBefore: page.nextBefore,
+        maxBytes: req.maxBytes,
+        before: req.before,
+      });
+    }
+
+    // Remote host read-only thread inspection via existing read-only `session.events` RPC.
+    const remoteRes = (await this.call(targetDeviceId, "session.events", {
+      agent: targetAgentKey,
+      limit: THREAD_READ_DEFAULT_FETCH_LIMIT,
+      ...(upstreamBefore ? { before: upstreamBefore } : {}),
+    })) as { sessionKey: string | null; events: ConvEvent[]; more: boolean; nextBefore: string | null };
+
+    if (pinnedSessionKey) {
+      if (!remoteRes?.sessionKey || remoteRes.sessionKey !== pinnedSessionKey) {
+        throw new SpatialControlError(
+          SPATIAL_ERROR_CODES.THREAD_SESSION_ROTATED,
+          "THREAD_SESSION_ROTATED: pinned remote session changed or is unavailable; refusing to follow a rotated session.",
+          { changed: false, next: ["hrp agents list --json"] },
+        );
+      }
+    } else if (!remoteRes?.sessionKey) {
+      throw new SpatialControlError(
+        SPATIAL_ERROR_CODES.THREAD_UNAVAILABLE,
+        "THREAD_UNAVAILABLE: remote agent has no active conversation thread.",
+        { changed: false, next: [`hrp agents read ${targetAgentKey}`] },
+      );
+    }
+
+    const remoteAgent = this.remoteAgents.get(targetDeviceId)?.find((a) => a.key === targetAgentKey);
+    const sessionKey = pinnedSessionKey ?? remoteRes.sessionKey!;
+    const threadPointer = encodeThreadPointer({
+      deviceId: targetDeviceId,
+      agentKey: targetAgentKey,
+      sessionKey,
+    });
+    return formatBudgetedThreadEvents({
+      sessionRef: {
+        deviceId: targetDeviceId,
+        agentKey: targetAgentKey,
+        sessionKey,
+        harness: remoteAgent?.harness ?? "agent",
+        ...(remoteAgent?.name ?? remoteAgent?.title ? { title: remoteAgent.name ?? remoteAgent.title } : {}),
+        threadPointer,
+      },
+      rawEvents: Array.isArray(remoteRes.events) ? remoteRes.events : [],
+      hasMoreUpstream: Boolean(remoteRes.more),
+      upstreamNextBefore: remoteRes.nextBefore ?? null,
+      maxBytes: req.maxBytes,
+      before: req.before,
+    });
+  }
+
+  private async handleSpatialTabMutation(
+    action: "split" | "rebalance",
+    self: Agent,
+    req: {
+      panes?: number;
+      harness?: string;
+      grid?: string;
+      dryRun?: boolean;
+      requestId?: string;
+    },
+  ) {
+    const requestId = req.requestId?.trim() || undefined;
+    const fingerprint = JSON.stringify({
+      action,
+      panes: req.panes ?? null,
+      harness: req.harness ?? null,
+      grid: req.grid ?? null,
+      dryRun: Boolean(req.dryRun),
+    });
+    const receiptKey = requestId ? `${self.key}\0${action}\0${requestId}` : null;
+    const existingReceipt = receiptKey ? this.spatialReceipts.get(receiptKey) : undefined;
+    if (existingReceipt?.stage === "committed" && existingReceipt.receipt) {
+      if (existingReceipt.fingerprint !== fingerprint) {
+        throw new SpatialControlError(
+          SPATIAL_ERROR_CODES.STALE_LAYOUT,
+          `STALE_LAYOUT: requestId "${requestId}" was already committed with different parameters. Nothing changed.`,
+          { changed: false, next: ["hrp where --json"] },
+        );
+      }
+      return { ...existingReceipt.receipt, replayed: true };
+    }
+
+    const docEntry = await this.readHerdrDocWithVersion();
+    if (!docEntry) {
+      throw new SpatialControlError(
+        SPATIAL_ERROR_CODES.UNBOUND_INSTANCE,
+        "UNBOUND_INSTANCE: herdr-app layout document is unavailable; nothing changed.",
+        { changed: false, next: ["hrp where --json"] },
+      );
+    }
+
+    const bound = findBoundTabInHerdrDoc(docEntry.doc, self.localId);
+    if (!bound) {
+      throw new SpatialControlError(
+        SPATIAL_ERROR_CODES.UNBOUND_INSTANCE,
+        `UNBOUND_INSTANCE: caller terminal "${self.localId}" is not bound to any tab in the layout document; nothing changed.`,
+        { changed: false, next: ["hrp where --json"] },
+      );
+    }
+
+    const boundSpaceId = bound.space.id;
+    const boundTabId = bound.tab.id;
+    const beforeRevision = docEntry.version;
+
+    // Validate rebalanceability, grid syntax, target pane count, and harness BEFORE spawning anything.
+    const existingUnits = extractRebalanceableTabUnits(bound.tab.root);
+    const existingCount = existingUnits.length;
+    const explicitGrid = req.grid ? parseGridSpec(req.grid) : undefined;
+
+    let targetTotal: number;
+    let deltaToCreate: number;
+    if (action === "rebalance") {
+      targetTotal = existingCount;
+      deltaToCreate = 0;
+    } else if (req.panes !== undefined) {
+      if (!Number.isInteger(req.panes) || req.panes < ONE_PANE || req.panes > MAX_SPLIT_PANES) {
+        throw new SpatialControlError(
+          SPATIAL_ERROR_CODES.GRID_SIZE_MISMATCH,
+          `GRID_SIZE_MISMATCH: --panes must be an integer between ${ONE_PANE} and ${MAX_SPLIT_PANES}. Nothing changed.`,
+          { changed: false, next: ["hrp split --help"] },
+        );
+      }
+      if (req.panes < existingCount) {
+        throw new SpatialControlError(
+          SPATIAL_ERROR_CODES.GRID_SIZE_MISMATCH,
+          `GRID_SIZE_MISMATCH: ${existingCount} panes exist; --panes ${req.panes} cannot shrink or close existing panes. Nothing changed.`,
+          { changed: false, next: ["hrp tab rebalance --dry-run"] },
+        );
+      }
+      targetTotal = req.panes;
+      deltaToCreate = targetTotal - existingCount;
+    } else {
+      targetTotal = existingCount + ONE_PANE;
+      deltaToCreate = ONE_PANE;
+    }
+
+    const gridPlan: EqualAreaGridPlan = planEqualAreaGrid(targetTotal, explicitGrid);
+    const resolvedHarness =
+      action === "split" ? this.resolveSplitHarness(req.harness, self.harness) : { id: "none", argv: [] as string[] };
+
+    const agentByLocalId = this.buildLocalAgentByLocalMap();
+
+    // Pure dry-run: zero terminal spawns, zero document writes.
+    if (req.dryRun) {
+      const usedIds = collectHerdrDocIds(bound.tab.root);
+      const previewAppend: Array<{ paneId: string; terminalId: string }> = [];
+      for (let i = 0; i < deltaToCreate; i += 1) {
+        const paneId = freshNodeId("p", usedIds);
+        previewAppend.push({ paneId, terminalId: `dry-run-${i + ONE_PANE}` });
+      }
+      const preview = rebalanceHerdrTabRoot(bound.tab.root, {
+        appendPanes: previewAppend,
+        grid: explicitGrid,
+        usedIds,
+      });
+      const previewLayout = inspectHerdrTabLayout({
+        deviceId: this.deviceId,
+        spaceId: boundSpaceId,
+        spaceName: bound.space.name || boundSpaceId,
+        tabId: boundTabId,
+        tabName: bound.tab.name || boundTabId,
+        revision: beforeRevision,
+        root: preview.root,
+        selfLocalId: self.localId,
+        selfPaneId: bound.selfPaneId,
+        selfVisibility: bound.selfVisibility,
+        selfStackId: bound.selfStackId,
+        agentByLocalId,
+      });
+      return {
+        dryRun: true,
+        changed: false,
+        layoutCommitted: false,
+        spaceId: boundSpaceId,
+        tabId: boundTabId,
+        beforeRevision,
+        afterRevision: beforeRevision,
+        requestId: requestId ?? null,
+        existingPaneCount: existingCount,
+        targetPaneCount: targetTotal,
+        panesToCreate: deltaToCreate,
+        ...(action === "split" ? { harness: resolvedHarness.id } : {}),
+        gridPlan: preview.plan,
+        createdPaneIds: [] as string[],
+        plannedPaneIds: preview.createdPaneIds,
+        unchangedPaneIds: preview.existingPaneIds,
+        createdTargets: [] as string[],
+        readiness: [] as Array<{ paneId: string; terminalId: string; target: string; harness: string; ready: boolean }>,
+        layout: previewLayout,
+      };
+    }
+
+    this.writable();
+
+    // Fast path: 0 new panes and already matching exact equal-area target grid -> idempotent no-op.
+    if (deltaToCreate === 0) {
+      const check = rebalanceHerdrTabRoot(bound.tab.root, { grid: explicitGrid });
+      if (check.alreadyBalanced) {
+        const currentLayout = inspectHerdrTabLayout({
+          deviceId: this.deviceId,
+          spaceId: boundSpaceId,
+          spaceName: bound.space.name || boundSpaceId,
+          tabId: boundTabId,
+          tabName: bound.tab.name || boundTabId,
+          revision: beforeRevision,
+          root: bound.tab.root,
+          selfLocalId: self.localId,
+          selfPaneId: bound.selfPaneId,
+          selfVisibility: bound.selfVisibility,
+          selfStackId: bound.selfStackId,
+          agentByLocalId,
+        });
+        const receipt = {
+          dryRun: false,
+          changed: false,
+          layoutCommitted: false,
+          spaceId: boundSpaceId,
+          tabId: boundTabId,
+          beforeRevision,
+          afterRevision: beforeRevision,
+          requestId: requestId ?? null,
+          existingPaneCount: existingCount,
+          targetPaneCount: targetTotal,
+          panesToCreate: 0,
+          gridPlan: check.plan,
+          createdPaneIds: [] as string[],
+          unchangedPaneIds: check.existingPaneIds,
+          createdTargets: [] as string[],
+          readiness: [] as Array<{ paneId: string; terminalId: string; target: string; harness: string; ready: boolean }>,
+          layout: currentLayout,
+        };
+        if (receiptKey) {
+          this.rememberSpatialReceipt(receiptKey, {
+            fingerprint,
+            stage: "committed",
+            createdTerminals: [],
+            receipt,
+          });
+        }
+        return receipt;
+      }
+    }
+
+    // Phase 1: Spawn any missing terminals (reusing created terminals if retrying a partial requestId).
+    const createdTerminals: Array<{ terminalId: string; paneId: string; harness: string }> =
+      existingReceipt?.stage === "spawning" && existingReceipt.fingerprint === fingerprint
+        ? [...existingReceipt.createdTerminals]
+        : [];
+
+    if (deltaToCreate > createdTerminals.length) {
+      const usedIds = collectHerdrDocIds(bound.tab.root);
+      for (const existing of createdTerminals) usedIds.add(existing.paneId);
+      const spawnCwd = self.cwd || bound.space.folder || homedir();
+      const portalEnv = this.portal.isHookRunning() ? this.portal.childEnv() : undefined;
+      const spaceLabel = bound.space.name || boundSpaceId;
+      const tabLabel = bound.tab.name || boundTabId;
+      const whereLabel = tabLabel ? `${spaceLabel} / ${tabLabel}` : spaceLabel;
+
+      const remaining = deltaToCreate - createdTerminals.length;
+      for (let i = 0; i < remaining; i += 1) {
+        const terminalId = portalEnv
+          ? await this.hc.spawnTerminal(resolvedHarness.argv, spawnCwd, portalEnv)
+          : await this.hc.spawnTerminal(resolvedHarness.argv, spawnCwd);
+        const paneId = freshNodeId("p", usedIds);
+        createdTerminals.push({ terminalId, paneId, harness: resolvedHarness.id });
+        if (receiptKey) {
+          this.rememberSpatialReceipt(receiptKey, {
+            fingerprint,
+            stage: "spawning",
+            createdTerminals: [...createdTerminals],
+          });
+        }
+        if (typeof this.hc.label === "function") {
+          await this.hc
+            .label(terminalId, {
+              "herdr.space": boundSpaceId,
+              "herdr.tab": boundTabId,
+              where: whereLabel,
+            })
+            .catch(() => {});
+        }
+      }
+    }
+
+    // Phase 2: Atomic CAS commit onto the caller's bound Tab ONLY (never desktop active tab).
+    let curDoc: HerdrDoc = docEntry.doc;
+    let curVersion = beforeRevision;
+
+    for (let attempt = 0; attempt < Host.SPATIAL_CAS_MAX_ATTEMPTS; attempt += 1) {
+      const curBound = findBoundTabInHerdrDoc(curDoc, self.localId);
+      if (!curBound || curBound.space.id !== boundSpaceId || curBound.tab.id !== boundTabId) {
+        throw new SpatialControlError(
+          SPATIAL_ERROR_CODES.STALE_LAYOUT,
+          "STALE_LAYOUT: caller's bound tab moved or closed during layout commit; refusing to replay onto another tab.",
+          {
+            changed: createdTerminals.length > 0,
+            next: ["hrp where --json"],
+            details: {
+              tabId: boundTabId,
+              createdTerminals: createdTerminals.map((c) => c.terminalId),
+            },
+          },
+        );
+      }
+
+      const curUnits = extractRebalanceableTabUnits(curBound.tab.root);
+      if (action === "split" && req.panes !== undefined && curUnits.length + createdTerminals.length > req.panes) {
+        throw new SpatialControlError(
+          SPATIAL_ERROR_CODES.STALE_LAYOUT,
+          `STALE_LAYOUT: tab already grew to ${curUnits.length} panes concurrently; refusing to shrink or overwrite.`,
+          {
+            changed: createdTerminals.length > 0,
+            next: ["hrp where --json"],
+            details: {
+              tabId: boundTabId,
+              createdTerminals: createdTerminals.map((c) => c.terminalId),
+            },
+          },
+        );
+      }
+      if (explicitGrid && explicitGrid.cols * explicitGrid.rows !== curUnits.length + createdTerminals.length) {
+        throw new SpatialControlError(
+          SPATIAL_ERROR_CODES.STALE_LAYOUT,
+          `STALE_LAYOUT: pane count changed concurrently to ${curUnits.length}; --grid ${explicitGrid.cols}x${explicitGrid.rows} no longer matches.`,
+          {
+            changed: createdTerminals.length > 0,
+            next: ["hrp where --json"],
+            details: {
+              tabId: boundTabId,
+              createdTerminals: createdTerminals.map((c) => c.terminalId),
+            },
+          },
+        );
+      }
+
+      const rebuilt = rebalanceHerdrTabRoot(curBound.tab.root, {
+        appendPanes: createdTerminals.map((c) => ({ paneId: c.paneId, terminalId: c.terminalId })),
+        grid: explicitGrid,
+      });
+
+      // Clone ONLY the bound space's bound tab; preserve activeSpaceId, activeTabId, and all other spaces/tabs untouched.
+      const nextSpaces = curDoc.spaces.map((sp, si) => {
+        if (si !== curBound.spaceIndex) return sp;
+        const nextTabs = sp.tabs.map((tb, ti) => {
+          if (ti !== curBound.tabIndex) return tb;
+          return { ...tb, root: rebuilt.root };
+        });
+        return { ...sp, tabs: nextTabs };
+      });
+      const nextDoc: HerdrDoc = { ...curDoc, spaces: nextSpaces };
+
+      const cas = await this.hc.docSetCas("herdr-app", nextDoc, curVersion);
+      if (cas.ok) {
+        if (typeof this.hc.list === "function") {
+          await this.hc.list().catch(() => undefined);
+        }
+        if (this.hc.terminals.size > 0) {
+          this.agents = this.collect();
+        }
+        this.publishNow();
+
+        const liveByLocal = this.buildLocalAgentByLocalMap();
+        const finalLayout: SpatialTabLayout = inspectHerdrTabLayout({
+          deviceId: this.deviceId,
+          spaceId: boundSpaceId,
+          spaceName: curBound.space.name || boundSpaceId,
+          tabId: boundTabId,
+          tabName: curBound.tab.name || boundTabId,
+          revision: cas.version,
+          root: rebuilt.root,
+          selfLocalId: self.localId,
+          selfPaneId: curBound.selfPaneId,
+          selfVisibility: curBound.selfVisibility,
+          selfStackId: curBound.selfStackId,
+          agentByLocalId: liveByLocal,
+        });
+
+        const createdTargets = createdTerminals.map((c) => `${this.deviceId}/hc:${c.terminalId}`);
+        const readiness = createdTerminals.map((c, idx) => {
+          const live = liveByLocal.get(c.terminalId);
+          const ready = Boolean(
+            live && (c.harness === "shell" || (!live.isShell && !live.exitedToShell && live.status !== "unknown")),
+          );
+          return {
+            paneId: rebuilt.createdPaneIds[idx] ?? c.paneId,
+            terminalId: c.terminalId,
+            target: `${this.deviceId}/hc:${c.terminalId}`,
+            harness: c.harness,
+            ready,
+            status: live?.status ?? "starting",
+          };
+        });
+
+        const receipt = {
+          dryRun: false,
+          changed: true,
+          layoutCommitted: true,
+          spaceId: boundSpaceId,
+          tabId: boundTabId,
+          beforeRevision,
+          afterRevision: cas.version,
+          requestId: requestId ?? null,
+          existingPaneCount: curUnits.length,
+          targetPaneCount: curUnits.length + createdTerminals.length,
+          panesToCreate: createdTerminals.length,
+          ...(action === "split" ? { harness: resolvedHarness.id } : {}),
+          gridPlan: rebuilt.plan,
+          createdPaneIds: rebuilt.createdPaneIds,
+          unchangedPaneIds: rebuilt.existingPaneIds,
+          createdTargets,
+          readiness,
+          layout: finalLayout,
+        };
+
+        if (receiptKey) {
+          this.rememberSpatialReceipt(receiptKey, {
+            fingerprint,
+            stage: "committed",
+            createdTerminals: [...createdTerminals],
+            receipt,
+          });
+        }
+        return receipt;
+      }
+
+      if (cas.conflict) {
+        const freshVal = cas.value as HerdrDoc | null | undefined;
+        if (freshVal && typeof freshVal === "object" && Array.isArray(freshVal.spaces)) {
+          curDoc = freshVal;
+          curVersion = cas.version;
+        } else {
+          const fresh = await this.readHerdrDocWithVersion();
+          if (!fresh) break;
+          curDoc = fresh.doc;
+          curVersion = fresh.version;
+        }
+        continue;
+      }
+      break;
+    }
+
+    throw new SpatialControlError(
+      SPATIAL_ERROR_CODES.STALE_LAYOUT,
+      `STALE_LAYOUT: layout revision conflicted after ${Host.SPATIAL_CAS_MAX_ATTEMPTS} attempts; inspect current layout before retrying.`,
+      {
+        changed: createdTerminals.length > 0,
+        next: ["hrp where --json"],
+        details: {
+          tabId: boundTabId,
+          beforeRevision,
+          latestRevision: curVersion,
+          createdTerminals: createdTerminals.map((c) => c.terminalId),
+          gridPlan,
+        },
+      },
+    );
+  }
+
+  /** These entry points are exposed on the private daemon control socket, never the wire RPC map. */
+  async peerControl(req: {
+    action: string;
+    hint: SelfHint;
+    target?: string;
+    id?: string;
+    text?: string;
+    interrupt?: boolean;
+    queueOnly?: boolean;
+    includeMeta?: boolean;
+    panes?: number;
+    harness?: string;
+    grid?: string;
+    dryRun?: boolean;
+    requestId?: string;
+    pointer?: string;
+    maxBytes?: number;
+    before?: string;
+  }) {
+    if (req.action === "read_thread") {
+      return this.handleReadThreadControl(req);
+    }
+    const writing = req.action !== "where" && !(req.dryRun === true && (req.action === "split" || req.action === "rebalance"));
+    const self = await this.locateSelf(req.hint, writing);
+    const from = peerRef(self);
+
+    if (req.action === "where") {
+      const docEntry = await this.readHerdrDocWithVersion();
+      const agentByLocalId = this.buildLocalAgentByLocalMap();
+      const layout = docEntry
+        ? inspectHerdrDocSpatialLayout(docEntry.doc, {
+            deviceId: this.deviceId,
+            revision: docEntry.version,
+            selfLocalId: self.localId,
+            selfAgentKey: self.key,
+            agentByLocalId,
+          })
+        : null;
+      const paneIdByLocal = new Map<string, string>();
+      if (layout) {
+        for (const p of layout.panes) {
+          if (p.terminalId) paneIdByLocal.set(p.terminalId, p.paneId);
+        }
+        if (layout.selfPaneId) paneIdByLocal.set(self.localId, layout.selfPaneId);
+      }
+      const sameTabTerminals = new Set((layout?.panes ?? []).map((p) => p.terminalId).filter((x): x is string => Boolean(x)));
+      const space = self.where?.split(" / ")[0];
+      const peers = this.agents.filter(
+        (a) =>
+          a.key !== self.key &&
+          !a.isShell &&
+          (sameTabTerminals.has(a.localId) ||
+            (space && space === a.where?.split(" / ")[0]) ||
+            (self.cwd && a.cwd === self.cwd)),
+      );
+      const describe = (a: Agent) => ({
+        target: a.key,
+        device: a.deviceId,
+        space: a.where?.split(" / ")[0],
+        pane: paneIdByLocal.get(a.localId) ?? this.herdr.find(a.localId)?.pane_id ?? (a.source === "hc" ? a.localId : undefined),
+        localId: a.localId,
+        harness: a.harness,
+        cwd: a.cwd,
+        sessionKey: a.sessionKey,
+        ...(a.sessionKey
+          ? { threadPointer: encodeThreadPointer({ deviceId: a.deviceId, agentKey: a.key, sessionKey: a.sessionKey }) }
+          : {}),
+      });
+      return { self: describe(self), peers: peers.map(describe), layout };
+    }
+
+    if (req.action === "split" || req.action === "rebalance") {
+      return this.handleSpatialTabMutation(req.action, self, req);
+    }
+
+    const id = req.id ?? "";
+    if (req.action === "status") {
+      const reply = this.peerInbox.status(id, from) ?? null;
+      if (!req.includeMeta) return { reply };
+      const targetKey = this.peerSentTargetById.get(id);
+      const targetAgent = targetKey ? this.stateAgents().find((a) => a.key === targetKey) : undefined;
+      const threadPointer =
+        targetAgent?.sessionKey
+          ? encodeThreadPointer({ deviceId: targetAgent.deviceId, agentKey: targetAgent.key, sessionKey: targetAgent.sessionKey })
+          : undefined;
+      return {
+        reply,
+        ...(targetKey ? { target: targetKey } : {}),
+        ...(threadPointer ? { threadPointer } : {}),
+      };
+    }
+    if (req.action !== "reply" && req.action !== "tell") throw new Error("unknown peer operation");
+    this.writable();
+    if (self.isShell || self.exitedToShell) throw new Error("not an active agent");
+    checkPeerText(req.text);
+    const reply = req.action === "reply";
+    let to;
+    let liveTarget: Agent | undefined;
+    if (reply) to = this.peerInbox.lookup(id, from);
+    else {
+      const target = this.stateAgents().find((a) => a.key === req.target);
+      if (!target || target.key === self.key || target.isShell || target.exitedToShell || (!target.programPid && !target.sessionKey)) {
+        throw new Error("expected an exact live agent target");
+      }
+      liveTarget = target;
+      to = peerRef(target);
+    }
+    const device = parseAgentKey(to.agent)!.deviceId;
+    const message = {
+      id: reply ? id : this.peerInbox.start(from, to),
+      from,
+      to,
+      text: req.text,
+      reply,
+      interrupt: req.interrupt,
+      ...(req.queueOnly ? { queueOnly: true } : {}),
+    };
+    const result = device === this.deviceId ? await this.handlers["agent.peerMessage"](message, this.deviceId) : await this.call(device, "agent.peerMessage", message);
+    if (reply) {
+      this.peerInbox.forgetInbound(id);
+    } else {
+      if (this.peerSentTargetById.size >= Host.PEER_SENT_TARGET_CACHE_MAX) {
+        const oldest = this.peerSentTargetById.keys().next().value;
+        if (oldest !== undefined) this.peerSentTargetById.delete(oldest);
+      }
+      this.peerSentTargetById.set(message.id, to.agent);
+    }
+    const threadPointer =
+      !reply && liveTarget?.sessionKey
+        ? encodeThreadPointer({ deviceId: liveTarget.deviceId, agentKey: liveTarget.key, sessionKey: liveTarget.sessionKey })
+        : undefined;
+    return { id: message.id, ...result, ...(threadPointer ? { threadPointer } : {}) };
   }
 
   private eventFastSig(e: ConvEvent): string {
@@ -1948,7 +2908,15 @@ export class Host {
             );
           } else {
             const render = this.terminalPainter(f.id, p.rows === true);
-            const paint = (screen: ScreenLines) => { if (this.streamMeta.get(f.id) === meta) render(screen); };
+            let lastFooter = "";
+            const paint = (screen: ScreenLines) => {
+              if (this.streamMeta.get(f.id) !== meta) return;
+              render(screen);
+              const footer = screen.lines.slice(-MODEL_FOOTER_LINES).join("\n");
+              if (footer === lastFooter) return;
+              lastFooter = footer;
+              if (!endsInPanel(footer) && this.observedModels.observe(a, parseTerminalModelAndThinking(a.harness, footer))) this.publish();
+            };
             if (a.source === "hc") {
               const history = Math.min(Math.max(Number(p.history ?? 120) || 120, 0), 600);
               stop = await this.hc.watch(a.localId, history, paint, onHcError, { text: p.rows !== true });
@@ -2579,6 +3547,7 @@ export class Host {
         try {
           if (!this.hc.terminals.has(a.localId)) return;
           const beforeRawSig = this.rawHcSig(a.localId, a);
+          const modelVersion = this.observedModels.version(a);
           const snap = await this.hc.snapshotWithMeta(a.localId, 60);
           const text = snap?.text ?? (await this.hc.read(a.localId, 60)).text;
           const rawTerm = this.hc.terminals.get(a.localId);
@@ -2587,6 +3556,10 @@ export class Host {
           // CAS guard: discard stale screen scan results when raw terminal state transitioned mid-read.
           if (afterRawSig !== beforeRawSig) return;
 
+          if (!endsInPanel(text) && this.observedModels.observe(a, parseTerminalModelAndThinking(a.harness, text.trimEnd().split("\n").slice(-MODEL_FOOTER_LINES).join("\n")), modelVersion)) {
+            this.modelReads.drop(this.modelReadKey(a));
+            changed = true;
+          }
           const rawHarness = HcAdapter.harness(rawTerm);
           const rawStatus = HcAdapter.status(rawTerm);
           const rawStatusKind = HcAdapter.statusKind(rawTerm);
@@ -3087,6 +4060,15 @@ export class Host {
         p.enter !== false && !a.isShell && p.text.trim().startsWith("/")
           ? classifySlashAction(p.text, a.harness, { hasThinkingLevels: false })
           : null;
+      // A ChatUI /model argument and a picker selection address the same instance operation.
+      // Bare /model, harness-specific flags and pasted multiline prompts retain native semantics.
+      if (parsedSlash?.command === "/model" && parsedSlash.hasArgs && !/[\r\n]/.test(p.text)) {
+        const modelId = normalizeSwitchHarness(a.harness) === "gemini" ? parsedSlash.args.replace(/^set\s+/i, "") : parsedSlash.args;
+        if (!/\s/.test(modelId) && !modelId.startsWith("-")) {
+          const result = await this.handlers["agent.setModel"]({ agent: a.key, modelId }, from);
+          return { ok: true as const, agentStatus: status, waiting: false, ...causalWatermark, commandCapture: { command: p.text, output: result.note } };
+        }
+      }
       // EB-16: NEVER run slashCapture while `status === "blocked"` (approval/question prompt)
       // or `status === "working"`, and ALWAYS serialize slash sends through `sendQueues`.
       const shouldExecuteSlash =
@@ -3780,33 +4762,151 @@ export class Host {
         lite: p.lite === true,
       });
     },
+    "agent.peerMessage": async (p, device) => {
+      this.writable();
+      checkPeerText(p.text);
+      if (typeof p.from?.agent !== "string" || typeof p.to?.agent !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(p.id) || parseAgentKey(p.from?.agent ?? "")?.deviceId !== device) throw new RpcFailure("forbidden", "invalid peer envelope");
+      const a = this.resolve(p.to?.agent);
+      const validate = () => {
+        const live = this.resolve(a.key);
+        if (!sameRef(p.to, peerRef(live)) || (!live.programPid && !live.sessionKey) || live.isShell || live.exitedToShell || !isKnownAgentHarness(live.harness)) throw new RpcFailure("not_found", "agent instance changed");
+        return live;
+      };
+      validate();
+      if (p.reply) {
+        this.peerInbox.receiveReply(p.id, p.to, p.from, device, p.text);
+        return { ok: true, delivery: "reply_received" };
+      }
+      const sender = device === this.deviceId ? this.agents.find(x => x.key === p.from.agent) : this.remoteAgents.get(device)?.find(x => x.key === p.from.agent);
+      if (!sender || !isKnownAgentHarness(sender.harness) || sender.isShell || sender.exitedToShell || !sameRef(p.from, peerRef(sender))) throw new RpcFailure("forbidden", "unknown sending instance");
+      if ((this.sendQueues.get(a.key)?.length ?? 0) >= PEER_QUEUE_LIMIT) throw new RpcFailure("conflict", "peer queue full");
+      this.peerInbox.store(p.id, p.from, p.to);
+      let steered = false;
+      let steerMode: PeerSteerMode = "idle";
+      try {
+        await this.enqueueSerializedTask(a, "peer message", async () => {
+          const checkTarget = () => {
+            const live = validate();
+            if (live.status === "blocked" || live.interaction || live.subscreen || live.status === "unknown") throw new Error("agent is not accepting peer input");
+            if (live.source === "hc") {
+              const terminal = this.hc.terminals.get(live.localId);
+              if (!terminal || !live.programPid || terminal.foreground?.pid !== live.programPid || HcAdapter.status(terminal) === "blocked") throw new Error("foreground agent changed");
+            }
+            return live;
+          };
+          const target = checkTarget();
+          const deliveryMode = decidePeerDeliveryMode({
+            targetStatus: target.status,
+            harness: target.harness,
+            interrupt: p.interrupt,
+            queueOnly: p.queueOnly,
+            source: target.source,
+          });
+          const cap = getHarnessPeerSteerCapability(target.harness);
+          if (p.interrupt && target.status === "working") {
+            if (target.source !== "hc") throw new Error("busy harness has no verified interrupt transport");
+            await this.hc.interrupt(target.localId);
+            await this.hc.list();
+            this.publishNow();
+            if (checkTarget().status === "working") throw new Error("interrupt not acknowledged by target");
+          }
+          const envelope = JSON.stringify({ type: "peer_message", id: p.id, from: p.from.agent, text: p.text, replyVia: "hrp agents reply " + p.id + " <text>" });
+          if (target.source === "hc") {
+            await this.hc.send(target.localId, envelope, true, { harness: target.harness });
+            if (deliveryMode === "steer_active" && cap.steerKey) {
+              const rawSettle = this.opts.peerSteerSettleMs;
+              const settleMs =
+                typeof rawSettle === "number" && Number.isFinite(rawSettle)
+                  ? Math.max(0, rawSettle)
+                  : PEER_STEER_POST_SEND_SETTLE_MS;
+              if (settleMs > 0) {
+                await new Promise((r) => setTimeout(r, settleMs));
+              }
+              try {
+                // Re-verify the target stayed busy on the same foreground agent across the settle delay before firing the chord.
+                const stillTarget = checkTarget();
+                if (stillTarget.status === "working") {
+                  await this.hc.keys(stillTarget.localId, [cap.steerKey]);
+                  steered = true;
+                  steerMode = "steer_active";
+                } else {
+                  steered = false;
+                  steerMode = "idle";
+                }
+              } catch (err) {
+                this.note("warn", "peer", `active steer (${cap.steerKey}) failed; peer message left queued`, {
+                  agent: target.key,
+                  harness: target.harness,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+                steered = false;
+                steerMode = "queued_after_turn";
+              }
+            } else {
+              steered = deliveryMode === "native_active";
+              steerMode = deliveryMode;
+            }
+          } else if (target.source === "herdr") {
+            await this.herdr.send(target.localId, envelope, true);
+            steered = deliveryMode === "native_active";
+            steerMode = deliveryMode;
+          } else {
+            throw new Error("not an interactive harness");
+          }
+        });
+      } catch (e) { this.peerInbox.forgetInbound(p.id); throw e; }
+      return { ok: true, delivery: "submitted", steered, steerMode };
+    },
+    "agent.runtime": async (p) => {
+      const a = this.resolve(p.agent), identity = binding(a);
+      this.runtimeDemand.add(identity);
+      await Promise.all([this.refreshProcessViews(), this.readTodos(a)]);
+      if (binding(this.resolve(p.agent)) !== identity) throw new RpcFailure("not_found", "会话已更换");
+      this.publish();
+      return this.runtimeView(a);
+    },
     "agent.models": async (p) => {
-      const a = this.resolve(p.agent);
-      const ov = this.modelOverrides.get(a.key);
-      return getAgentModels(a, {
-        uniflo: this.uniflo,
-        unifloReady: this.sources.includes("uniflo"),
-        currentModelOverride: ov?.model,
-        currentThinkingOverride: ov?.thinking,
-        readTerminalTail: a.source === "hc" && !a.isShell ? () => this.hc.snapshotText(a.localId, 20) : undefined,
+      const a = this.resolve(p.agent), key = this.modelReadKey(a);
+      return this.modelReads.get(key, async () => {
+        const version = this.observedModels.version(a), selection = this.observedModels.selection(a);
+        let observed: { currentModel?: string; currentThinking?: string } = {};
+        const result = await getAgentModels(a, {
+          uniflo: this.uniflo, unifloReady: this.sources.includes("uniflo"),
+          currentModelOverride: selection?.currentModel, currentThinkingOverride: selection?.currentThinking,
+          readTerminalTail: () => this.readModelText(a), onObserved: (value) => { observed = value; },
+        });
+        if (this.modelReadKey(this.resolve(p.agent)) !== key || version !== this.observedModels.version(a)) throw new RpcFailure("conflict", "模型状态已更新，请刷新");
+        if (this.observedModels.observe(a, observed, version)) this.publishNow();
+        const active = this.resolve(p.agent);
+        // The catalog can contain a plausible alias/default that is not the selected provider.
+        const rest = result.models.filter(m => m.id !== active.model).map(m => m.source === "current" ? { ...m, source: "catalog" as const } : m);
+        const current = active.model ? result.models.find(m => m.id === active.model) ?? { id: active.model, label: active.model } : undefined;
+        return { ...result, currentModel: active.model, currentThinking: active.thinkingLevel, models: current ? [{ ...current, source: "current" as const }, ...rest] : rest };
       });
     },
     "agent.setModel": async (p) => {
       this.writable();
       const a = this.resolve(p.agent);
-      const res = await setAgentModelAndThinking(
-        a,
-        { modelId: p.modelId, thinkingLevel: p.thinkingLevel, roleSlot: p.roleSlot },
-        { hc: this.hc, herdr: this.herdr },
-      );
-      const prev = this.modelOverrides.get(a.key) ?? {};
-      const next = {
-        ...(res.currentModel ?? prev.model ? { model: res.currentModel ?? prev.model } : {}),
-        ...(res.currentThinking ?? prev.thinking ? { thinking: res.currentThinking ?? prev.thinking } : {}),
-        setAt: Date.now(),
-      };
-      if (next.model || next.thinking) this.modelOverrides.set(a.key, next);
-      return { ok: true as const, ...res };
+      return this.enqueueSerializedTask(a, "/model", async () => {
+        const current = this.resolve(p.agent);
+        if (binding(current) !== binding(a) || current.isShell || current.exitedToShell || current.interaction || current.subscreen || !["idle", "done"].includes(current.status))
+          throw new RpcFailure("bad_request", "请在同一 Agent 的空闲输入框中切换模型");
+        this.observedModels.invalidate(a);
+        this.modelReads.drop(this.modelReadKey(current));
+        const submitted = await setAgentModelAndThinking(current, p, { hc: this.hc, herdr: this.herdr });
+        this.modelReads.drop(this.modelReadKey(current));
+        if (binding(this.resolve(p.agent)) !== binding(a)) throw new RpcFailure("not_found", "会话已更换");
+        const version = this.observedModels.version(a);
+        const observed = parseTerminalModelAndThinking(a.harness, await this.readModelText(a).catch(() => ""));
+        if (binding(this.resolve(p.agent)) !== binding(a)) throw new RpcFailure("not_found", "会话已更换");
+        if (this.observedModels.observe(a, observed, version)) this.publishNow();
+        const active = this.resolve(p.agent);
+        const matched = (!p.modelId || active.model === p.modelId) && (!p.thinkingLevel || active.thinkingLevel === p.thinkingLevel);
+        return {
+          ok: true as const, application: submitted.modelRoles ? "configured" as const : matched ? "observed" as const : "submitted" as const, currentModel: active.model, currentThinking: active.thinkingLevel, ...(submitted.modelRoles ? { modelRoles: submitted.modelRoles } : {}),
+          note: submitted.note ?? "命令已提交；当前模型以终端或会话的实际回报为准"
+        };
+      });
     },
     "agent.btw": async (p) => {
       const a = this.resolve(p.agent);
@@ -4166,6 +5266,62 @@ export class Host {
       this.assistantOnly(from);
       if (typeof p.q !== "string" || !p.q.trim()) throw new RpcFailure("bad_request", "要搜什么");
       return this.uniflo.search(p.q.trim().slice(0, 300), Math.min(Math.max(Number(p.limit ?? 8) || 8, 1), 20));
+    },
+    "palette.search": async (p) => {
+      if (typeof p?.q !== "string" || !p.q.trim()) {
+        return { contentHits: [], fileHits: [], engine: "empty", tookMs: 0 };
+      }
+      const scope = p.scope === "content" || p.scope === "files" ? p.scope : "all";
+      const limit = Math.min(Math.max(Number(p.limit ?? 12) || 12, 1), 30);
+      const filterAgentKeys =
+        Array.isArray(p.agentKeys) && p.agentKeys.length > 0
+          ? new Set(p.agentKeys.filter((k): k is string => typeof k === "string" && k.length > 0))
+          : null;
+
+      const activeAgents = this.agents.filter((a) => !filterAgentKeys || filterAgentKeys.has(a.key));
+      const liveBySessionKey = new Map<string, Agent>();
+      const roots: PaletteSearchRoot[] = [];
+      for (const a of activeAgents) {
+        if (a.sessionKey) liveBySessionKey.set(a.sessionKey, a);
+        if (a.cwd && a.cwd.trim()) {
+          roots.push({ agentKey: a.key, root: a.cwd.trim() });
+        }
+      }
+
+      const liveTranscripts: PaletteSearchLiveTranscript[] = [];
+      const unifloUp = await this.uniflo.available().catch(() => false);
+      if (scope !== "files" && unifloUp) {
+        const withSessions = activeAgents.filter((a) => Boolean(a.sessionKey)).slice(0, 16);
+        const resolved = await Promise.all(
+          withSessions.map(async (a) => {
+            const filePath = await this.uniflo.sessionSourcePath(a.sessionKey!).catch(() => undefined);
+            return filePath ? { a, filePath } : null;
+          }),
+        );
+        for (const item of resolved) {
+          if (!item) continue;
+          liveTranscripts.push({
+            agentKey: item.a.key,
+            sessionKey: item.a.sessionKey!,
+            harness: item.a.harness,
+            ...(item.a.title ? { title: item.a.title } : {}),
+            ...(item.a.cwd ? { cwd: item.a.cwd } : {}),
+            filePath: item.filePath,
+          });
+        }
+      }
+
+      return runPaletteSearch({
+        q: p.q,
+        scope,
+        limit,
+        roots,
+        liveTranscripts,
+        liveBySessionKey,
+        unifloSearch: unifloUp
+          ? (q, lim, filter) => this.uniflo.search(q, lim, filter)
+          : undefined,
+      });
     },
     "sessions.read": async (p, from) => {
       this.assistantOnly(from);

@@ -11,7 +11,7 @@ import { EmptyState, HarnessAvatar, IconTile, PageBackground, PocketToast } from
 import { PocketActionSheet, PocketButton, PocketSearch, type SheetAction } from "./pocket";
 import { CreateAgentSheet, type CreateTarget } from "./CreateAgentSheet";
 import { allAgents, useLive, useSettings } from "../lib/store";
-import { agentSpace, agentTitle, relTime } from "../lib/format";
+import { agentSpace, agentTitle, canUseMobileChatUi, relTime } from "../lib/format";
 import { computeV3TabBarMetrics, horizontalPad } from "../lib/layoutMetrics";
 import { pingNow } from "../lib/relay";
 import { usePalette } from "../theme/theme";
@@ -236,7 +236,9 @@ export function AgentsHubV3() {
   const menuOnline = menu ? isOnline(menu) : false;
   const menuActions: SheetAction[] = menu
     ? [
-        { key: "chat", label: "打开对话", icon: "chat-processing-outline", onPress: () => router.push({ pathname: "/agent/[key]", params: { key: menu.key, tab: "chat" } }) },
+        ...(canUseMobileChatUi(menu)
+          ? [{ key: "chat", label: "打开对话", icon: "chat-processing-outline" as const, onPress: () => router.push({ pathname: "/agent/[key]", params: { key: menu.key, tab: "chat" } }) }]
+          : []),
         { key: "term", label: "看终端", icon: "console", onPress: () => router.push({ pathname: "/agent/[key]", params: { key: menu.key, tab: "terminal" } }) },
         {
           key: "new",

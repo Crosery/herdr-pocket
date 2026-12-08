@@ -459,6 +459,19 @@
   color: var(--ink);
 }
 
+.aib-pip-btn.is-tuck-all {
+  padding: 0 6px;
+  font-size: calc(10px * var(--ts, 1));
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.aib-pip-btn.is-tuck-all:hover {
+  background: var(--accent-soft);
+  border-color: var(--line-pink);
+  color: var(--accent-text);
+}
+
 .aib-pip-subrow {
   display: flex;
   align-items: center;

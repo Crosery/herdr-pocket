@@ -17,6 +17,7 @@ import {
   moveSplitLeaf,
   normalizeSplitNode,
   parsePersistedSplitState,
+  rebalanceSplitNode,
   removeSplitLeaf,
   resizeSplitPair,
   SPLIT_GAP_PX,
@@ -27,6 +28,7 @@ import {
   type SplitAxis,
   type SplitBranchNode,
   type SplitDirection,
+  type SplitGridSpec,
   type SplitLayoutResult,
   type SplitLeafLayout,
   type SplitLeafNode,
@@ -48,6 +50,7 @@ export {
   moveSplitLeaf,
   normalizeSplitNode,
   parsePersistedSplitState,
+  rebalanceSplitNode,
   removeSplitLeaf,
   resizeSplitPair,
   SPLIT_GAP_PX,
@@ -58,6 +61,7 @@ export {
   type SplitAxis,
   type SplitBranchNode,
   type SplitDirection,
+  type SplitGridSpec,
   type SplitLayoutResult,
   type SplitLeafLayout,
   type SplitLeafNode,
@@ -2409,6 +2413,18 @@ export function equalizeTabSplits(tabId: string, branchId?: string): void {
     const tab = s.tabs.find((t) => t.id === tabId);
     if (!tab) return s;
     const nextRoot = equalizeSplitWeights(tabRootNode(tab), branchId);
+    return {
+      ...s,
+      tabs: s.tabs.map((t) => (t.id === tabId ? applyRootToTab(t, nextRoot) : t)),
+    };
+  });
+}
+
+export function rebalanceTabSplits(tabId: string, grid?: SplitGridSpec): void {
+  set((s) => {
+    const tab = s.tabs.find((t) => t.id === tabId);
+    if (!tab) return s;
+    const nextRoot = rebalanceSplitNode(tabRootNode(tab), grid);
     return {
       ...s,
       tabs: s.tabs.map((t) => (t.id === tabId ? applyRootToTab(t, nextRoot) : t)),

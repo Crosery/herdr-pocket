@@ -122,3 +122,29 @@ export function stableHash(s: string): number {
   }
   return h >>> 0;
 }
+
+const PLAIN_SHELL_HARNESSES = new Set([
+  "",
+  "shell",
+  "zsh",
+  "bash",
+  "fish",
+  "sh",
+  "pwsh",
+  "powershell",
+  "cmd",
+  "terminal",
+]);
+
+/**
+ * ChatUI is strictly available only when the instance is running inside an Agent Harness
+ * (never in plain terminal/shell mode or after exiting back to a bare shell).
+ */
+export function canUseMobileChatUi(
+  agent: (Pick<Agent, "isShell" | "harness"> & { exitedToShell?: boolean }) | null | undefined,
+): boolean {
+  if (!agent) return false;
+  if (agent.isShell || agent.exitedToShell) return false;
+  const h = typeof agent.harness === "string" ? agent.harness.trim().toLowerCase() : "";
+  return !PLAIN_SHELL_HARNESSES.has(h);
+}

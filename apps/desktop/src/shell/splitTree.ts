@@ -400,6 +400,128 @@ export function resizeSplitPair(
   return res.changed ? res.node : root;
 }
 
+export interface SplitGridSpec {
+  cols: number;
+  rows: number;
+}
+
+const GRID_MIN_DIM = 1;
+const GRID_MAX_DIM = 16;
+const GRID_MAX_PANES = 32;
+const GRID_ONE_PANE = 1;
+const GRID_TWO_PANES = 2;
+const GRID_THREE_PANES = 3;
+const GRID_FOUR_PANES = 4;
+const GRID_FIVE_PANES = 5;
+const GRID_SIX_PANES = 6;
+const GRID_DEFAULT_WEIGHT = 1;
+
+function planDesktopEqualAreaRows(totalPanes: number, grid?: SplitGridSpec): number[] {
+  if (grid) {
+    if (
+      !Number.isInteger(grid.cols) ||
+      !Number.isInteger(grid.rows) ||
+      grid.cols < GRID_MIN_DIM ||
+      grid.rows < GRID_MIN_DIM ||
+      grid.cols > GRID_MAX_DIM ||
+      grid.rows > GRID_MAX_DIM ||
+      grid.cols * grid.rows !== totalPanes
+    ) {
+      throw new Error(
+        `GRID_SIZE_MISMATCH: ${totalPanes} pane${totalPanes === GRID_ONE_PANE ? "" : "s"} exist; ${grid.cols}x${grid.rows} needs ${grid.cols * grid.rows}.`,
+      );
+    }
+    return Array.from({ length: grid.rows }, () => grid.cols);
+  }
+  if (totalPanes === GRID_ONE_PANE) return [GRID_ONE_PANE];
+  if (totalPanes === GRID_TWO_PANES) return [GRID_TWO_PANES];
+  if (totalPanes === GRID_THREE_PANES) return [GRID_THREE_PANES];
+  if (totalPanes === GRID_FOUR_PANES) return [GRID_TWO_PANES, GRID_TWO_PANES];
+  if (totalPanes === GRID_FIVE_PANES) return [GRID_THREE_PANES, GRID_TWO_PANES];
+  if (totalPanes === GRID_SIX_PANES) return [GRID_THREE_PANES, GRID_THREE_PANES];
+  const cols = Math.ceil(Math.sqrt(totalPanes));
+  const rows = Math.ceil(totalPanes / cols);
+  const basePerRow = Math.floor(totalPanes / rows);
+  const extraRows = totalPanes % rows;
+  return Array.from({ length: rows }, (_, idx) => (idx < extraRows ? basePerRow + GRID_ONE_PANE : basePerRow));
+}
+
+/**
+ * Rebuilds a tab's split tree into an exact mathematical equal-area `1/N` grid,
+ * preserving every existing leaf ID, content, and row-major visual order.
+ * For `N=5`, builds a top row of 3 (weight 3) over a bottom row of 2 (weight 2)
+ * so every pane receives exact area `(k/N) * (1/k) = 1/N` with zero holes.
+ */
+export function rebalanceSplitNode(root: SplitNode, grid?: SplitGridSpec): SplitNode {
+  const layout = computeSplitLayout(root, null, 0);
+  const orderedLeaves = [...layout.leaves]
+    .sort((a, b) => {
+      const dy = a.unit.y - b.unit.y;
+      if (Math.abs(dy) > EPS) return dy;
+      return a.unit.x - b.unit.x;
+    })
+    .map((entry): SplitLeafNode => ({ ...entry.leaf, weight: GRID_DEFAULT_WEIGHT }));
+
+  const total = orderedLeaves.length;
+  if (total === 0) return root;
+  if (total > GRID_MAX_PANES && !grid) {
+    return equalizeSplitWeights(root);
+  }
+
+  const rowCounts = planDesktopEqualAreaRows(total, grid);
+  if (total === GRID_ONE_PANE) {
+    return orderedLeaves[0]!;
+  }
+
+  if (rowCounts.length === GRID_ONE_PANE) {
+    return normalizeSplitNode({
+      type: "split",
+      id: makeSplitId("s"),
+      axis: "row",
+      weight: GRID_DEFAULT_WEIGHT,
+      children: orderedLeaves,
+    });
+  }
+
+  if (rowCounts.every((c) => c === GRID_ONE_PANE)) {
+    return normalizeSplitNode({
+      type: "split",
+      id: makeSplitId("s"),
+      axis: "column",
+      weight: GRID_DEFAULT_WEIGHT,
+      children: orderedLeaves,
+    });
+  }
+
+  const allRowsEqual = rowCounts.every((c) => c === rowCounts[0]);
+  const rowChildren: SplitNode[] = [];
+  let offset = 0;
+  for (const rowCount of rowCounts) {
+    const slice = orderedLeaves.slice(offset, offset + rowCount);
+    offset += rowCount;
+    const rowWeight = allRowsEqual ? GRID_DEFAULT_WEIGHT : rowCount;
+    if (slice.length === GRID_ONE_PANE) {
+      rowChildren.push({ ...slice[0]!, weight: rowWeight });
+    } else {
+      rowChildren.push({
+        type: "split",
+        id: makeSplitId("s"),
+        axis: "row",
+        weight: rowWeight,
+        children: slice,
+      });
+    }
+  }
+
+  return normalizeSplitNode({
+    type: "split",
+    id: makeSplitId("s"),
+    axis: "column",
+    weight: GRID_DEFAULT_WEIGHT,
+    children: rowChildren,
+  });
+}
+
 export function equalizeSplitWeights(root: SplitNode, branchId?: string): SplitNode {
   const walk = (node: SplitNode): SplitNode => {
     if (node.type === "leaf") return node;

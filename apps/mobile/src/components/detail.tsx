@@ -90,6 +90,7 @@ import {
 } from "../lib/slashCommands";
 import { getMobilePluginSlashCommands, useExtensions } from "../lib/extensions";
 import { filterMobileTerminalQueuedItems, inferMobileFallbackContextLimit, type Row } from "../lib/chatFold";
+import { MobileLightboxModal, type MobileLightboxItem } from "./MobileLightboxModal";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 
 function mobileSlashGlyph(kind: SlashIconKind): keyof typeof MaterialCommunityIcons.glyphMap {
@@ -1366,6 +1367,20 @@ export function Composer({
       return val;
     });
   }, []);
+  const [previewGallery, setPreviewGallery] = useState<{ items: MobileLightboxItem[]; index: number } | null>(null);
+  const openPicturesLightbox = useCallback((pics: readonly Attachment[], startIndex: number) => {
+    if (!pics.length) return;
+    const items: MobileLightboxItem[] = pics.map((pic, idx) => ({
+      id: pic.id,
+      name: pic.name || `图片 ${idx + 1}`,
+      uri: `data:${pic.mime};base64,${pic.data}`,
+      mime: pic.mime,
+      sizeBytes: pic.bytes,
+      width: pic.width,
+      height: pic.height,
+    }));
+    setPreviewGallery({ items, index: Math.max(0, Math.min(startIndex, items.length - 1)) });
+  }, []);
   const [picking, setPicking] = useState(false);
   const [extra, setExtra] = useState(false);
   const lastSendRef = useRef<{ sig: string; at: number } | null>(null);
@@ -1519,7 +1534,7 @@ export function Composer({
   useEffect(() => {
     setModelOverride(undefined);
     setThinkingOverride(undefined);
-  }, [agent.key, agent.model]);
+  }, [agent.key, agent.model, agent.thinkingLevel]);
   const termKeys = useSettings((x) => x.termKeys);
   const keys = useMemo(() => visibleTermKeys(normalizeTermKeyLayout(termKeys)), [termKeys]);
   const online = useLive((s) => s.devices[agent.deviceId]?.online ?? false);
@@ -1770,30 +1785,6 @@ export function Composer({
     const prevModelOverride = modelOverride;
     const prevThinkingOverride = thinkingOverride;
     setModelOpen(false);
-    if (cleanModel) {
-      const resolvedAlias =
-        isOmp && cleanModel.startsWith("@")
-          ? modelData?.modelRoles?.[cleanModel.slice(1).toLowerCase()]
-          : undefined;
-      const nextModelRaw = resolvedAlias || cleanModel;
-      const nextModelClean = stripModelEffortSuffix(nextModelRaw);
-      setModelOverride(nextModelClean);
-      if (!cleanThinking) {
-        const catalog = modelData ?? fallbackModelData;
-        const nextLevels = resolveThinkingLevelsForModel(
-          {
-            ...catalog,
-            harness: catalog.harness || agent.harness,
-            models: Array.isArray(catalog.models) ? catalog.models : [],
-            hasReasoningEvents: effectiveHasReasoning,
-          },
-          nextModelClean,
-        );
-        setThinkingOverride(clampThinkingLevel(nextLevels, effectiveCurrentThinking || undefined, nextModelRaw));
-      }
-    }
-    if (cleanThinking) setThinkingOverride(cleanThinking);
-
     const desc = [cleanModel, cleanThinking ? `思考 ${cleanThinking}` : undefined].filter(Boolean).join(" · ");
     const plan = buildHarnessSwitchCommands(agent.harness, { modelId: cleanModel, thinkingLevel: cleanThinking });
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
@@ -1819,8 +1810,17 @@ export function Composer({
       ...(cleanThinking ? { thinkingLevel: cleanThinking } : {}),
     })
       .then((res) => {
-        if (res.currentModel) setModelOverride(res.currentModel);
-        if (res.currentThinking) setThinkingOverride(res.currentThinking);
+        setModelOverride(res.currentModel || undefined);
+        setThinkingOverride(res.currentThinking || undefined);
+        setModelData((cur) =>
+          cur
+            ? {
+                ...cur,
+                ...(res.currentModel ? { currentModel: res.currentModel } : {}),
+                ...(res.currentThinking ? { currentThinking: res.currentThinking } : {}),
+              }
+            : cur,
+        );
         setToast(res.note || `已切换：${desc}`);
         refreshSoon();
       })
@@ -1832,6 +1832,8 @@ export function Composer({
             for (const cmd of plan.commands) {
               await call(agent.deviceId, "terminal.send", { agent: agent.key, text: cmd, enter: true });
             }
+            setModelOverride(undefined);
+            setThinkingOverride(undefined);
             setToast(`已下发切换指令：${desc}`);
             refreshSoon();
           } catch (fallbackErr) {
@@ -2164,6 +2166,37 @@ export function Composer({
     }
   }, [agent.key, agent.deviceId, agent.title, agent.name, agent.harness, agent.status]);
 
+  function tryHandleQuickResumeOrRewind(t: string): boolean {
+    const quickResume = parseQuickResumeCommand(t);
+    if (quickResume) {
+      setText("");
+      setResumeQuery(quickResume.query);
+      setResumeScopeCwd(Boolean(agent.cwd));
+      setResumeOpen(true);
+      return true;
+    }
+    const quickRewind = parseQuickRewindCommand(t);
+    if (!quickRewind) return false;
+    const cachedEvs =
+      getMobileSessionEvents(agent.key) ??
+      qc
+        .getQueriesData<{ events?: ConvEvent[] }>({ queryKey: ["session.events", agent.key, null] })
+        .map(([, d]) => d?.events)
+        .find((ev) => Array.isArray(ev) && ev.length > 0);
+    if (isMobileAgentEffectivelyWorking(agent, cachedEvs, Date.now())) {
+      setToast("Agent 正在运行当前轮，请等待完成或先停止后再回退");
+      return true;
+    }
+    const turns = extractRewindTurns(cachedEvs ?? liveSessionEvents ?? []);
+    const matched = resolveRewindTurnTarget(turns, quickRewind.args);
+    setText("");
+    setRewindSelectedId(matched.turn?.eventId ?? null);
+    setRewindQuery(matched.filterQuery);
+    setRewindIncludePrior(false);
+    setRewindOpen(true);
+    return true;
+  }
+
   function send() {
     let t = text.trim();
     const pics = mode === "chat" ? pictures : [];
@@ -2173,36 +2206,8 @@ export function Composer({
     }
 
     // Client-side `/resume [query]` & bare `/rewind` interception (feature parity with Desktop).
-    if (mode === "chat" && !agent.isShell && pics.length === 0) {
-      const quickResume = parseQuickResumeCommand(t);
-      if (quickResume) {
-        setText("");
-        setResumeQuery(quickResume.query);
-        setResumeScopeCwd(Boolean(agent.cwd));
-        setResumeOpen(true);
-        return;
-      }
-      const quickRewind = parseQuickRewindCommand(t);
-      if (quickRewind) {
-        const cachedEvs =
-          getMobileSessionEvents(agent.key) ??
-          qc
-            .getQueriesData<{ events?: ConvEvent[] }>({ queryKey: ["session.events", agent.key, null] })
-            .map(([, d]) => d?.events)
-            .find((ev) => Array.isArray(ev) && ev.length > 0);
-        if (isMobileAgentEffectivelyWorking(agent, cachedEvs, Date.now())) {
-          setToast("Agent 正在运行当前轮，请等待完成或先停止后再回退");
-          return;
-        }
-        const turns = extractRewindTurns(cachedEvs ?? liveSessionEvents ?? []);
-        const matched = resolveRewindTurnTarget(turns, quickRewind.args);
-        setText("");
-        setRewindSelectedId(matched.turn?.eventId ?? null);
-        setRewindQuery(matched.filterQuery);
-        setRewindIncludePrior(false);
-        setRewindOpen(true);
-        return;
-      }
+    if (mode === "chat" && !agent.isShell && pics.length === 0 && tryHandleQuickResumeOrRewind(t)) {
+      return;
     }
 
     const slashAction =
@@ -2261,8 +2266,16 @@ export function Composer({
     ) {
       const sw = parseModelSwitchText(t);
       if (sw && (sw.model || sw.thinking)) {
+        const argTokens = t.trim().split(/\s+/).slice(1);
+        const embeddedEffortOnly =
+          Boolean(sw.model && sw.thinking) &&
+          argTokens.length === 1 &&
+          stripModelEffortSuffix(sw.model!) !== sw.model;
         setText("");
-        applyModelOrThinking({ modelId: sw.model, thinkingLevel: sw.thinking });
+        applyModelOrThinking({
+          modelId: sw.model,
+          thinkingLevel: embeddedEffortOnly ? undefined : sw.thinking,
+        });
         return;
       }
     }
@@ -2896,10 +2909,18 @@ export function Composer({
                   <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 11 }}>{idx + 1}</Text>
                 </View>
                 {q.pictures[0] ? (
-                  <Image
-                    source={{ uri: `data:${q.pictures[0].mime};base64,${q.pictures[0].data}` }}
-                    style={{ width: 24, height: 24, borderRadius: 5, backgroundColor: p.surface3 }}
-                  />
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`预览排队消息的 ${q.pictures.length} 张图片`}
+                    onPress={() => openPicturesLightbox(q.pictures, 0)}
+                    hitSlop={4}
+                    style={({ pressed }) => ({ opacity: pressed ? 0.78 : 1 })}
+                  >
+                    <Image
+                      source={{ uri: `data:${q.pictures[0].mime};base64,${q.pictures[0].data}` }}
+                      style={{ width: 24, height: 24, borderRadius: 5, backgroundColor: p.surface3 }}
+                    />
+                  </Pressable>
                 ) : null}
                 <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 13, color: p.ink }}>
                   {q.text || "（仅图片）"}
@@ -3104,11 +3125,18 @@ export function Composer({
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.md, paddingLeft: padLeft, paddingRight: space.sm, paddingTop: 8, paddingBottom: 2 }} keyboardShouldPersistTaps="always">
             {pictures.map((x, i) => (
               <View key={x.id} style={{ width: 60, height: 60 }}>
-                <Image
-                  source={{ uri: `data:${x.mime};base64,${x.data}` }}
-                  accessibilityLabel={`要发送的第 ${i + 1} 张图片`}
-                  style={{ width: 60, height: 60, borderRadius: radius.sm, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}
-                />
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`预览要发送的第 ${i + 1} 张图片`}
+                  onPress={() => openPicturesLightbox(pictures, i)}
+                  style={({ pressed }) => ({ opacity: pressed ? 0.82 : 1 })}
+                >
+                  <Image
+                    source={{ uri: `data:${x.mime};base64,${x.data}` }}
+                    accessibilityLabel={`要发送的第 ${i + 1} 张图片`}
+                    style={{ width: 60, height: 60, borderRadius: radius.sm, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}
+                  />
+                </Pressable>
                 <Pressable
                   onPress={() => setPictures((cur) => cur.filter((y) => y.id !== x.id))}
                   hitSlop={10}
@@ -4949,6 +4977,13 @@ export function Composer({
           )}
         </View>
       </PocketSheet>
+      <MobileLightboxModal
+        visible={previewGallery !== null}
+        items={previewGallery?.items ?? []}
+        index={previewGallery?.index ?? 0}
+        onIndexChange={(next) => setPreviewGallery((prev) => (prev ? { ...prev, index: next } : prev))}
+        onClose={() => setPreviewGallery(null)}
+      />
       <PocketToast visible={!!toast} message={toast} tone="info" bottom={140} onDismiss={() => setToast(null)} />
     </View>
   );
@@ -5009,7 +5044,7 @@ export function InfoView({ agent, bottomInset }: { agent: Agent; bottomInset: nu
         {row("所在电脑", device?.name ?? agent.deviceId, "laptop")}
         {row("位置", agent.where, "tab")}
         {row("目录", shortPath(agent.cwd), "folder-outline", true)}
-        {row("模型", agent.model, "brain")}
+        {row("模型", [agent.model, agent.thinkingLevel].filter(Boolean).join(" · ") || null, "brain")}
         {row("花费", money(agent.costUsd), "cash")}
         {row("轮次", agent.turn ? `第 ${agent.turn} 轮` : null, "counter")}
         {row("会话", agent.sessionKey, "message-text-outline", true)}

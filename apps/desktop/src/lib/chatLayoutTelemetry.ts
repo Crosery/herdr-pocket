@@ -8,6 +8,24 @@ export const CHAT_STICK_BOTTOM_THRESHOLD_PX = 72;
 export const CHAT_USER_SCROLL_UP_SLOP_PX = 2;
 export const CHAT_USER_WHEEL_UP_GRACE_MS = 250;
 export const CHAT_SMOOTH_SCROLL_SETTLE_MS = 600;
+export const CHAT_LAYOUT_GAP_SETTLE_DELAY_MS = 120;
+
+/** Clamped bottom `scrollTop` (`max(0, scrollHeight - clientHeight)`) preventing WKWebView overshoot. */
+export function computeClampedBottomScrollTop(scrollHeight: number, clientHeight: number): number {
+  if (!Number.isFinite(scrollHeight) || !Number.isFinite(clientHeight)) return 0;
+  return Math.max(0, Math.round(scrollHeight - clientHeight));
+}
+
+/** Positive pixels by which `scrollTop` exceeds `max(0, scrollHeight - clientHeight)` (elastic / shrink overscroll). */
+export function computeOverscrollPastBottomPx(
+  scrollTop: number,
+  scrollHeight: number,
+  clientHeight: number,
+): number {
+  if (!Number.isFinite(scrollTop) || !Number.isFinite(scrollHeight) || !Number.isFinite(clientHeight)) return 0;
+  const maxTop = Math.max(0, scrollHeight - clientHeight);
+  return Math.max(0, Math.round(scrollTop - maxTop));
+}
 
 export interface ChatPinnedScrollReconcileInput {
   prevStickToBottom: boolean;
@@ -39,13 +57,17 @@ export function reconcilePinnedChatScroll(
     return { nextStickToBottom: false, shouldPinToBottom: false };
   }
   const distanceFromBottom = Math.max(0, input.scrollHeight - input.scrollTop - input.clientHeight);
+  const overscrollPx = computeOverscrollPastBottomPx(input.scrollTop, input.scrollHeight, input.clientHeight);
   const nearBottom = distanceFromBottom < CHAT_STICK_BOTTOM_THRESHOLD_PX;
   const scrolledUp = input.scrollTop < input.prevScrollTop - CHAT_USER_SCROLL_UP_SLOP_PX;
   const userIntendsUp = Boolean(input.userScrollingUp) || scrolledUp;
 
   if (input.source === "resize") {
     if (!input.prevStickToBottom) {
-      return { nextStickToBottom: false, shouldPinToBottom: false };
+      return {
+        nextStickToBottom: false,
+        shouldPinToBottom: overscrollPx > CHAT_USER_SCROLL_UP_SLOP_PX,
+      };
     }
     if (userIntendsUp && !nearBottom) {
       return { nextStickToBottom: false, shouldPinToBottom: false };
@@ -53,7 +75,14 @@ export function reconcilePinnedChatScroll(
     if (Boolean(input.userScrollingUp) || input.hasSelectionInside) {
       return { nextStickToBottom: !Boolean(input.userScrollingUp), shouldPinToBottom: false };
     }
-    return { nextStickToBottom: true, shouldPinToBottom: distanceFromBottom > 0 };
+    return {
+      nextStickToBottom: true,
+      shouldPinToBottom: distanceFromBottom > 0 || overscrollPx > CHAT_USER_SCROLL_UP_SLOP_PX,
+    };
+  }
+
+  if (overscrollPx > CHAT_USER_SCROLL_UP_SLOP_PX && !input.hasSelectionInside && !input.smoothScrollInFlight) {
+    return { nextStickToBottom: input.prevStickToBottom || nearBottom, shouldPinToBottom: true };
   }
 
   if (userIntendsUp && !nearBottom) {

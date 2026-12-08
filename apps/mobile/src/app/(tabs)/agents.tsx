@@ -17,7 +17,7 @@ import { Sidebar, useSidebar } from "../../components/Sidebar";
 import { AgentsHubV3 } from "../../components/AgentsHubV3";
 import { CreateAgentSheet, type CreateTarget } from "../../components/CreateAgentSheet";
 import { allAgents, useLive, useSettings } from "../../lib/store";
-import { agentSpace, agentTitle, greeting } from "../../lib/format";
+import { agentSpace, agentTitle, canUseMobileChatUi, greeting } from "../../lib/format";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { call, pingNow } from "../../lib/relay";
 import { usePalette } from "../../theme/theme";
@@ -562,7 +562,7 @@ function ClassicAgentsHub() {
   const allDone = counts.blocked === 0 && counts.working === 0 && counts.done > 0;
   const headline = counts.blocked ? `有 ${counts.blocked} 个 agent 在等你` : counts.working ? `${counts.working} 个 agent 正在忙` : allDone ? "大家都忙完啦" : "大家都歇着呢";
 
-  const scopeTitle = activeSpace || (hostFilter ? devices[hostFilter]?.name ?? hostFilter : "Agents");
+  const scopeTitle = activeSpace || (hostFilter ? devices[hostFilter]?.name ?? hostFilter : multiHost ? "全部电脑" : "Agents");
 
   const header = (
     <View style={{ gap: space.md, paddingBottom: space.xs }}>
@@ -641,7 +641,9 @@ function ClassicAgentsHub() {
   const menuOnline = menu ? isOnline(menu) : false;
   const menuActions: SheetAction[] = menu
     ? [
-        { key: "chat", label: "打开对话", icon: "chat-processing-outline", onPress: () => router.push({ pathname: "/agent/[key]", params: { key: menu.key, tab: "chat" } }) },
+        ...(canUseMobileChatUi(menu)
+          ? [{ key: "chat", label: "打开对话", icon: "chat-processing-outline" as const, onPress: () => router.push({ pathname: "/agent/[key]", params: { key: menu.key, tab: "chat" } }) }]
+          : []),
         { key: "term", label: "看终端", icon: "console", onPress: () => router.push({ pathname: "/agent/[key]", params: { key: menu.key, tab: "terminal" } }) },
         {
           key: "new",

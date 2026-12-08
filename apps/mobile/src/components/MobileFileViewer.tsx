@@ -12,7 +12,6 @@ import {
   ScrollView,
   TextInput,
   View,
-  useWindowDimensions,
 } from "react-native";
 import { FlashList, type FlashListRef, type ListRenderItem } from "@shopify/flash-list";
 import { Text } from "react-native-paper";
@@ -24,9 +23,51 @@ import { PocketNative } from "../../modules/pocket-native";
 import { detectCodeLanguage, tokenizeCodeLine, type SyntaxTokenKind } from "../lib/codeHighlight";
 import { isAbortError, loadFileFull, type FileFullLoadProgress } from "../lib/fileFullLoad";
 import { parseClickableFileTarget, type ParsedFileTarget } from "../lib/fileLinks";
+import {
+  MOBILE_BINARY_CHUNK_REQUEST_BYTES,
+  MOBILE_BINARY_PREVIEW_MAX_BYTES,
+  MOBILE_LIGHTBOX_FIT_ZOOM,
+  MOBILE_LIGHTBOX_ROTATION_STEP_DEG,
+  MOBILE_LIGHTBOX_ZOOM_EPSILON,
+  bytesToBase64,
+  clampLightboxZoom,
+  computeFittedImageBox,
+  countPdfPages,
+  decodeBase64ToBytes,
+  detectMobilePreviewKind,
+  formatJsonPreview,
+  formatLightboxZoomPercent,
+  getFileExtension,
+  inferMobilePreviewMime,
+  isMobileBinaryTablePath,
+  isMobileImagePath,
+  normalizeRotationDeg,
+  parseDelimitedTable,
+  parseDocxBuffer,
+  parseJsonTable,
+  parseLegacyDocFallback,
+  parseLegacyXlsBuffer,
+  parseOdsBuffer,
+  parseOdtBuffer,
+  parsePptxBuffer,
+  parseRtfText,
+  parseXlsxBuffer,
+  shouldChunkFetchBinaryPreview,
+  stepLightboxZoom,
+  wrapLightboxIndex,
+  type DocPreviewData,
+  type LightboxSize,
+  type SlidePreviewData,
+  type TablePreviewData,
+} from "../lib/filePreview";
 import { fixCjkEmphasis } from "../lib/markdown";
 import { horizontalPad } from "../lib/layoutMetrics";
 import { call, ensureDirectLinkNow, getDirectEndpoint } from "../lib/relay";
+import {
+  makeMobileDirSwrKey,
+  sharedMobileDirSwrCache,
+  withMobileFolderPriority,
+} from "../lib/mediaReadQueue";
 import {
   MOBILE_RELAY_MEDIA_MAX_BYTES,
   buildMobileMediaCacheKey,
@@ -43,6 +84,16 @@ import { useSettings } from "../lib/store";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
 import { Md } from "./md";
+import { MobileLightboxModal, type MobileLightboxItem } from "./MobileLightboxModal";
+import {
+  MobileDataGrid,
+  MobileDocViewer,
+  MobileHtmlPreviewView,
+  MobileInteractiveImageStage,
+  MobilePdfPreviewCard,
+  MobileSlideViewer,
+  MobileSvgViewer,
+} from "./MobileRichPreviewRenderers";
 import { PocketActionSheet, PocketButton, PocketDialog, PocketSpinner, type PocketIcon } from "./pocket";
 import { EmptyState, PocketToast } from "./ui";
 
@@ -170,7 +221,23 @@ function fileEntryIcon(entry: FileEntry): { name: PocketIcon; tone: "accent" | "
       return { name: "language-html5", tone: "warn" };
     case "json":
     case "jsonc":
+    case "jsonl":
+    case "ndjson":
       return { name: "code-json", tone: "warn" };
+    case "csv":
+    case "tsv":
+    case "psv":
+    case "xlsx":
+    case "xls":
+    case "ods":
+      return { name: "file-excel-outline", tone: "sky" };
+    case "docx":
+    case "doc":
+    case "odt":
+    case "rtf":
+      return { name: "file-word-outline", tone: "sky" };
+    case "pptx":
+      return { name: "file-powerpoint-outline", tone: "warn" };
     case "md":
     case "markdown":
     case "mdx":
@@ -192,6 +259,9 @@ function fileEntryIcon(entry: FileEntry): { name: PocketIcon; tone: "accent" | "
     case "webp":
     case "bmp":
     case "avif":
+    case "ico":
+    case "heic":
+    case "heif":
       return { name: "file-image-outline", tone: "dusk" };
     case "mp4":
     case "mov":
@@ -366,7 +436,7 @@ export interface MobileFileBrowserProps {
   /** Jump directly to a directory (workspace-relative or absolute, e.g. from viewer "所在目录"). */
   jumpDir?: { path: string; seq: number } | null;
   bottomInset?: number;
-  onOpenFile: (target: ParsedFileTarget) => void;
+  onOpenFile: (target: ParsedFileTarget, meta?: { siblingImages?: ParsedFileTarget[] }) => void;
 }
 
 export function MobileFileBrowser({
@@ -405,15 +475,39 @@ export function MobileFileBrowser({
       opts: { hidden: boolean; isRefresh?: boolean; forcePortal?: boolean },
     ) => {
       const seq = ++reqSeqRef.current;
-      if (opts.isRefresh) setRefreshing(true);
-      else setLoading(true);
+      const isAbs = targetPath.startsWith("/") || /^[A-Za-z]:[\\/]/.test(targetPath);
+      const effectiveCwd = workspaceRoot || agent.cwd;
+      const relInsideWorkspace = isAbs ? toWorkspaceRelative(targetPath, effectiveCwd) : normalizeRelPath(targetPath);
+      const willUseWorkspaceList = !opts.forcePortal && (!isAbs || relInsideWorkspace !== null);
+      const rel = relInsideWorkspace ?? "";
+      const swrKey = willUseWorkspaceList
+        ? makeMobileDirSwrKey(agent.deviceId, effectiveCwd, rel, opts.hidden)
+        : null;
+      const swrHit = swrKey && !opts.isRefresh ? sharedMobileDirSwrCache.get(swrKey) : undefined;
+
+      if (opts.isRefresh) {
+        setRefreshing(true);
+      } else if (swrHit) {
+        // Instant 0 ms SWR render from bounded LRU cache, then silently revalidate below.
+        setExternalDir(null);
+        setExternalParentDir(null);
+        if (swrHit.root) setWorkspaceRoot(swrHit.root);
+        setDirPath(swrHit.path ?? rel);
+        setEntries(swrHit.entries ?? []);
+        setTruncated(Boolean(swrHit.truncated));
+        setLoading(false);
+      } else {
+        setLoading(true);
+      }
       setError(null);
 
       const loadViaPortal = async (absPath: string) => {
-        const portalRes = await call(agent.deviceId, "portal.dirList", {
-          agent: agent.key,
-          path: absPath,
-        });
+        const portalRes = await withMobileFolderPriority(agent.deviceId, () =>
+          call(agent.deviceId, "portal.dirList", {
+            agent: agent.key,
+            path: absPath,
+          }),
+        );
         if (seq !== reqSeqRef.current) return;
         setExternalDir(portalRes.dirPath);
         setExternalParentDir(portalRes.parentDir);
@@ -423,21 +517,28 @@ export function MobileFileBrowser({
       };
 
       try {
-        const isAbs = targetPath.startsWith("/") || /^[A-Za-z]:[\\/]/.test(targetPath);
-        const relInsideWorkspace = isAbs ? toWorkspaceRelative(targetPath, workspaceRoot || agent.cwd) : normalizeRelPath(targetPath);
-
-        if (opts.forcePortal || (isAbs && relInsideWorkspace === null)) {
+        if (!willUseWorkspaceList) {
           await loadViaPortal(targetPath);
           return;
         }
 
-        const rel = relInsideWorkspace ?? "";
         try {
-          const res = await call(agent.deviceId, "files.list", {
-            agent: agent.key,
-            path: rel,
-            hidden: opts.hidden,
-          });
+          const res = await withMobileFolderPriority(agent.deviceId, () =>
+            call(agent.deviceId, "files.list", {
+              agent: agent.key,
+              path: rel,
+              hidden: opts.hidden,
+            }),
+          );
+          if (swrKey) {
+            sharedMobileDirSwrCache.set(swrKey, res);
+            if (res.root) {
+              sharedMobileDirSwrCache.set(
+                makeMobileDirSwrKey(agent.deviceId, res.root, res.path ?? rel, opts.hidden),
+                res,
+              );
+            }
+          }
           if (seq !== reqSeqRef.current) return;
           setExternalDir(null);
           setExternalParentDir(null);
@@ -454,6 +555,7 @@ export function MobileFileBrowser({
         }
       } catch (e) {
         if (seq !== reqSeqRef.current) return;
+        if (swrKey) sharedMobileDirSwrCache.delete(swrKey);
         setError(friendlyError(e));
       } finally {
         if (seq === reqSeqRef.current) {
@@ -561,6 +663,22 @@ export function MobileFileBrowser({
     [dirPath, externalDir],
   );
 
+  const siblingImageTargets = useMemo<ParsedFileTarget[]>(() => {
+    const out: ParsedFileTarget[] = [];
+    for (const entry of sortedEntries) {
+      if (entry.kind !== "file" || entry.private || !isMobileImagePath(entry.name)) continue;
+      const targetPath = resolveEntryPath(entry);
+      const isAbsolute = targetPath.startsWith("/") || /^[A-Za-z]:[\\/]/.test(targetPath);
+      out.push({
+        path: targetPath,
+        displayName: entry.name,
+        dirPath: parentDirOf(targetPath),
+        isAbsolute,
+      });
+    }
+    return out;
+  }, [resolveEntryPath, sortedEntries]);
+
   const handlePressEntry = useCallback(
     (entry: FileEntry) => {
       if (entry.kind === "dir") {
@@ -571,14 +689,15 @@ export function MobileFileBrowser({
       if (entry.kind === "link") return;
       const targetPath = resolveEntryPath(entry);
       const isAbsolute = targetPath.startsWith("/") || /^[A-Za-z]:[\\/]/.test(targetPath);
-      onOpenFile({
+      const target: ParsedFileTarget = {
         path: targetPath,
         displayName: entry.name,
         dirPath: parentDirOf(targetPath),
         isAbsolute,
-      });
+      };
+      onOpenFile(target, isMobileImagePath(entry.name) ? { siblingImages: siblingImageTargets } : undefined);
     },
-    [externalDir, navigateTo, onOpenFile, resolveEntryPath],
+    [externalDir, navigateTo, onOpenFile, resolveEntryPath, siblingImageTargets],
   );
 
   const handleConfirmDelete = useCallback(async () => {
@@ -593,6 +712,13 @@ export function MobileFileBrowser({
         path: relPath,
         recursive: target.kind === "dir",
       });
+      const parentRel = normalizeRelPath(parentDirOf(relPath));
+      for (const rootCand of new Set([workspaceRoot, agent.cwd])) {
+        sharedMobileDirSwrCache.invalidateWorkspacePath(agent.deviceId, rootCand, relPath, {
+          includeDescendants: target.kind === "dir",
+        });
+        sharedMobileDirSwrCache.invalidateWorkspacePath(agent.deviceId, rootCand, parentRel);
+      }
       setDeleteEntry(null);
       setToastMsg(target.kind === "dir" ? `已删除文件夹 ${target.name}` : `已删除 ${target.name}`);
       await loadDirectory(externalDir ?? dirPath, {
@@ -1162,10 +1288,15 @@ const CodeLineRow = memo(function CodeLineRow({
 // MobileFileViewerModal
 // ---------------------------------------------------------------------------
 
+const DIRECT_FILE_PROBE_TIMEOUT_MS = 1500;
+const HTTP_URL_PREFIX_RE = /^https?:\/\//i;
+
 export interface MobileFileViewerModalProps {
   visible: boolean;
   agent: Agent;
   target: ParsedFileTarget | null;
+  siblingImages?: readonly ParsedFileTarget[];
+  onSelectTarget?: (next: ParsedFileTarget) => void;
   onDismiss: () => void;
   onOpenFolder?: (dirPath: string) => void;
   onDeleted?: (path: string) => void;
@@ -1175,18 +1306,29 @@ export function MobileFileViewerModal({
   visible,
   agent,
   target,
+  siblingImages,
+  onSelectTarget,
   onDismiss,
   onOpenFolder,
   onDeleted,
 }: MobileFileViewerModalProps) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
-  const { width: screenWidth, height: screenHeight } = useWindowDimensions();
   const textScale = useSettings((s) => s.textScale);
 
   const [activeTarget, setActiveTarget] = useState<ParsedFileTarget | null>(target);
   const [slice, setSlice] = useState<FileReadSlice | null>(null);
   const [fullText, setFullText] = useState<string>("");
+  const [binaryBytes, setBinaryBytes] = useState<Uint8Array | null>(null);
+  const [directFileUrl, setDirectFileUrl] = useState<string | null>(null);
+  const [binaryCachedReady, setBinaryCachedReady] = useState(false);
+  const [binaryCaching, setBinaryCaching] = useState(false);
+  const [binaryCacheError, setBinaryCacheError] = useState<string | null>(null);
+  const [parsedTable, setParsedTable] = useState<TablePreviewData | null>(null);
+  const [parsedDoc, setParsedDoc] = useState<DocPreviewData | null>(null);
+  const [parsedSlides, setParsedSlides] = useState<SlidePreviewData | null>(null);
+  const [pdfPageCount, setPdfPageCount] = useState<number | null>(null);
+  const [binaryParseErr, setBinaryParseErr] = useState<string | null>(null);
   const [mediaMeta, setMediaMeta] = useState<{
     streamUrl: string | null;
     size: number;
@@ -1203,11 +1345,23 @@ export function MobileFileViewerModal({
   const [error, setError] = useState<string | null>(null);
 
   const [softWrap, setSoftWrap] = useState(true);
-  const [mdMode, setMdMode] = useState<"preview" | "source">("preview");
+  const [previewMode, setPreviewMode] = useState<"preview" | "source">("preview");
+  const [jsonAsTable, setJsonAsTable] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchMatchIdx, setSearchMatchIdx] = useState(0);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  const [imgScale, setImgScale] = useState(MOBILE_LIGHTBOX_FIT_ZOOM);
+  const [imgRotation, setImgRotation] = useState(0);
+  const [imgChecker, setImgChecker] = useState(false);
+  const [imgNatural, setImgNatural] = useState<LightboxSize | null>(null);
+  const [imgStage, setImgStage] = useState<LightboxSize>({ w: 0, h: 0 });
+  const [lightboxState, setLightboxState] = useState<{
+    items: MobileLightboxItem[];
+    index: number;
+    useSiblingGallery?: boolean;
+  } | null>(null);
 
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
@@ -1362,6 +1516,16 @@ export function MobileFileViewerModal({
 
     setSlice(null);
     setFullText("");
+    setBinaryBytes(null);
+    setDirectFileUrl(null);
+    setBinaryCachedReady(false);
+    setBinaryCaching(false);
+    setBinaryCacheError(null);
+    setParsedTable(null);
+    setParsedDoc(null);
+    setParsedSlides(null);
+    setPdfPageCount(null);
+    setBinaryParseErr(null);
     setMediaMeta(null);
     setRelayCaching(false);
     setRelayCacheError(null);
@@ -1379,8 +1543,12 @@ export function MobileFileViewerModal({
     setDiscardOpen(false);
     setDeleteOpen(false);
     setDeleting(false);
+    setImgScale(MOBILE_LIGHTBOX_FIT_ZOOM);
+    setImgRotation(0);
+    setImgNatural(null);
+    setJsonAsTable(false);
     pendingDismissAfterDiscardRef.current = false;
-    setMdMode(activeTarget.lineStart ? "source" : "preview");
+    setPreviewMode(activeTarget.lineStart ? "source" : "preview");
     scrolledKeyRef.current = null;
 
     if (isMobileStreamableMediaPath(activeTarget.path)) {
@@ -1399,7 +1567,7 @@ export function MobileFileViewerModal({
             endpoint: ep,
             ticket,
             prefix: DIRECT_PORTAL_FS_PREFIX,
-            timeoutMs: 1500,
+            timeoutMs: DIRECT_FILE_PROBE_TIMEOUT_MS,
             signal: ctrl.signal,
             onMissingEndpoint: () => ensureDirectLinkNow(agent.deviceId),
           });
@@ -1451,20 +1619,24 @@ export function MobileFileViewerModal({
       };
     }
 
-    void loadFileFull(
-      ({ offset, maxBytes }) =>
-        call(agent.deviceId, "files.read", {
-          agent: agent.key,
-          path: activeTarget.path,
-          offset,
-          maxBytes,
-        }),
-      {
-        signal: ctrl.signal,
-        onProgress: (prog) => setProgress(prog),
-      },
-    )
-      .then((res) => {
+    const targetPath = activeTarget.path;
+    const targetName = activeTarget.displayName || targetPath.split(/[\\/]/).filter(Boolean).pop() || "file";
+
+    void (async () => {
+      try {
+        const res = await loadFileFull(
+          ({ offset, maxBytes }) =>
+            call(agent.deviceId, "files.read", {
+              agent: agent.key,
+              path: targetPath,
+              offset,
+              maxBytes,
+            }),
+          {
+            signal: ctrl.signal,
+            onProgress: (prog) => setProgress(prog),
+          },
+        );
         if (ctrl.signal.aborted) return;
         setSlice(res.slice);
         setFullText(res.text);
@@ -1475,19 +1647,175 @@ export function MobileFileViewerModal({
         } else if (res.stalled) {
           setLoadNotice(`已加载 ${humanBytes(res.loadedBytes)}，后续分片未返回更多字节`);
         }
-      })
-      .catch((e) => {
+
+        const kindGuess = detectMobilePreviewKind(targetPath, {
+          mime: res.slice.mime,
+          language: res.slice.language,
+          binary: res.slice.binary,
+          kind: res.slice.kind,
+        });
+
+        // Probe direct LAN stream URL in background for PDF, HTML, large images, or binary external open.
+        if (res.slice.binary || kindGuess === "html" || kindGuess === "pdf" || kindGuess === "image") {
+          const cacheKey = buildMobileMediaCacheKey(agent.deviceId, targetPath, res.slice.size);
+          if (PocketNative?.mediaCacheHas?.(cacheKey, targetName, res.slice.size)) {
+            setBinaryCachedReady(true);
+          }
+          void call(agent.deviceId, "portal.fileTicket", { agent: agent.key, path: targetPath })
+            .then((ticket) => {
+              if (ctrl.signal.aborted) return null;
+              return resolveMobileDirectMediaStreamUrl({
+                endpoint: getDirectEndpoint(agent.deviceId),
+                ticket,
+                prefix: DIRECT_PORTAL_FS_PREFIX,
+                timeoutMs: DIRECT_FILE_PROBE_TIMEOUT_MS,
+                signal: ctrl.signal,
+                onMissingEndpoint: () => ensureDirectLinkNow(agent.deviceId),
+              });
+            })
+            .then((url) => {
+              if (!ctrl.signal.aborted && url) setDirectFileUrl(url);
+            })
+            .catch(() => {});
+        }
+
+        // Hydrate complete binary bytes via `files.readChunk` when `files.read` truncated Office/PDF/large images.
+        if (
+          shouldChunkFetchBinaryPreview(res.slice, targetPath, {
+            mime: res.slice.mime,
+            kind: res.slice.kind,
+          })
+        ) {
+          const chunks: Uint8Array[] = [];
+          let chunkOff = 0;
+          let totalGot = 0;
+          let chunksLoaded = 0;
+          let eof = false;
+          const totalSize = Math.max(0, res.slice.size);
+          setProgress({ loadedBytes: 0, totalBytes: totalSize, chunksLoaded: 0 });
+          while (!eof && chunkOff < totalSize && totalGot < MOBILE_BINARY_PREVIEW_MAX_BYTES) {
+            if (ctrl.signal.aborted) return;
+            const c = await call(agent.deviceId, "files.readChunk", {
+              agent: agent.key,
+              path: targetPath,
+              offset: chunkOff,
+              length: MOBILE_BINARY_CHUNK_REQUEST_BYTES,
+            });
+            if (ctrl.signal.aborted) return;
+            if (!c.bytes || !c.base64) break;
+            const part = decodeBase64ToBytes(c.base64);
+            chunks.push(part);
+            totalGot += part.byteLength;
+            chunkOff = c.offset + c.bytes;
+            chunksLoaded += 1;
+            eof = c.eof;
+            setProgress({
+              loadedBytes: chunkOff,
+              totalBytes: Math.max(totalSize, c.size ?? chunkOff),
+              chunksLoaded,
+            });
+            if (!eof && chunkOff <= c.offset) break;
+          }
+          if (ctrl.signal.aborted) return;
+          if (chunks.length > 0) {
+            const merged = new Uint8Array(totalGot);
+            let pos = 0;
+            for (const ch of chunks) {
+              merged.set(ch, pos);
+              pos += ch.byteLength;
+            }
+            setBinaryBytes(merged);
+          }
+        } else if (res.slice.base64) {
+          try {
+            setBinaryBytes(decodeBase64ToBytes(res.slice.base64));
+          } catch {
+            // Leave binaryBytes null if base64 decoding fails.
+          }
+        }
+      } catch (e) {
         if (ctrl.signal.aborted || isAbortError(e)) return;
         setError(friendlyError(e));
-      })
-      .finally(() => {
-        if (!ctrl.signal.aborted) setLoading(false);
-      });
+      } finally {
+        if (!ctrl.signal.aborted) {
+          setLoading(false);
+          setProgress(null);
+        }
+      }
+    })();
 
     return () => {
       ctrl.abort();
+      relayAbortRef.current?.abort();
     };
   }, [activeTarget, agent.deviceId, agent.key, startRelayMediaDownload, visible]);
+
+  const previewKind = useMemo(
+    () =>
+      activeTarget
+        ? detectMobilePreviewKind(activeTarget.path, {
+            mime: slice?.mime,
+            language: slice?.language,
+            binary: slice?.binary,
+            kind: slice?.kind,
+          })
+        : "code",
+    [activeTarget, slice?.binary, slice?.kind, slice?.language, slice?.mime],
+  );
+  const fileExt = useMemo(() => (activeTarget ? getFileExtension(activeTarget.path) : ""), [activeTarget]);
+
+  // Parse rich Office / Table / Doc / Slides / PDF structures from loaded bytes or text
+  useEffect(() => {
+    setParsedTable(null);
+    setParsedDoc(null);
+    setParsedSlides(null);
+    setPdfPageCount(null);
+    setBinaryParseErr(null);
+
+    if (!activeTarget || !slice) return;
+    try {
+      if (previewKind === "table") {
+        if (isMobileBinaryTablePath(activeTarget.path)) {
+          if (!binaryBytes) return;
+          if (fileExt === "xlsx") setParsedTable(parseXlsxBuffer(binaryBytes));
+          else if (fileExt === "xls") setParsedTable(parseLegacyXlsBuffer(binaryBytes));
+          else if (fileExt === "ods") setParsedTable(parseOdsBuffer(binaryBytes));
+        } else if (fileExt === "jsonl" || fileExt === "ndjson") {
+          setParsedTable(parseJsonTable(fullText, true));
+        } else {
+          const explicitDelim = fileExt === "tsv" ? "\t" : fileExt === "psv" ? "|" : undefined;
+          setParsedTable(parseDelimitedTable(fullText, explicitDelim));
+        }
+      } else if (previewKind === "doc") {
+        if (fileExt === "rtf") {
+          if (fullText) setParsedDoc(parseRtfText(fullText));
+        } else if (fileExt === "docx") {
+          if (binaryBytes) setParsedDoc(parseDocxBuffer(binaryBytes));
+        } else if (fileExt === "odt") {
+          if (binaryBytes) setParsedDoc(parseOdtBuffer(binaryBytes));
+        } else if (fileExt === "doc") {
+          if (!slice.previewHtml && binaryBytes) {
+            setParsedDoc(parseLegacyDocFallback(binaryBytes));
+          }
+        }
+      } else if (previewKind === "slides") {
+        if (binaryBytes) setParsedSlides(parsePptxBuffer(binaryBytes));
+      } else if (previewKind === "pdf") {
+        if (binaryBytes) setPdfPageCount(countPdfPages(binaryBytes));
+      }
+    } catch (e) {
+      setBinaryParseErr(friendlyError(e) || "文件解析失败");
+    }
+  }, [activeTarget, binaryBytes, fileExt, fullText, previewKind, slice]);
+
+  const jsonInfo = useMemo(
+    () => (previewKind === "json" && !slice?.binary && fullText ? formatJsonPreview(fullText) : null),
+    [fullText, previewKind, slice?.binary],
+  );
+  const jsonTable = useMemo(
+    () => (previewKind === "json" && !slice?.binary && fullText ? parseJsonTable(fullText, false) : null),
+    [fullText, previewKind, slice?.binary],
+  );
 
   const lang = useMemo(
     () => detectCodeLanguage(slice?.language || activeTarget?.path),
@@ -1497,10 +1825,49 @@ export function MobileFileViewerModal({
     () => Boolean(activeTarget && !slice?.binary && isMarkdownTarget(activeTarget.path, slice?.language)),
     [activeTarget, slice?.binary, slice?.language],
   );
-  const isImage = Boolean(slice?.kind === "image" && slice.base64 && slice.mime);
+  const resolvedImageUri = useMemo(() => {
+    if (!activeTarget || previewKind !== "image") return null;
+    if (slice?.base64 && slice.mime && !slice.truncated) {
+      return `data:${slice.mime};base64,${slice.base64}`;
+    }
+    if (binaryBytes && binaryBytes.length > 0) {
+      const mime = inferMobilePreviewMime(activeTarget.path, slice?.mime);
+      return `data:${mime};base64,${bytesToBase64(binaryBytes)}`;
+    }
+    if (directFileUrl && HTTP_URL_PREFIX_RE.test(directFileUrl)) {
+      return directFileUrl;
+    }
+    return null;
+  }, [activeTarget, binaryBytes, directFileUrl, previewKind, slice?.base64, slice?.mime, slice?.truncated]);
+
+  const isImage = Boolean(previewKind === "image" && resolvedImageUri);
   const isAudio = Boolean(activeTarget && isMobileAudioPath(activeTarget.path));
   const isVideo = Boolean(activeTarget && isMobileVideoPath(activeTarget.path));
   const isMedia = isVideo || isAudio;
+  const isPdf = previewKind === "pdf";
+  const isSvg = previewKind === "svg" && !slice?.binary;
+  const isHtml = previewKind === "html" && !slice?.binary;
+  const isTextTable = previewKind === "table" && !slice?.binary && !isMobileBinaryTablePath(activeTarget?.path ?? "");
+  const isTextRtf = previewKind === "doc" && fileExt === "rtf" && !slice?.binary;
+  const hasRichPreviewToggle = Boolean(
+    !slice?.binary &&
+      (isMarkdown || isSvg || isHtml || isTextTable || isTextRtf || (previewKind === "json" && jsonInfo?.valid)),
+  );
+  const showingRichNonCodeBody = Boolean(
+    isImage ||
+      isMedia ||
+      isPdf ||
+      (previewKind === "table" && (slice?.binary || previewMode === "preview") && parsedTable) ||
+      (previewKind === "doc" &&
+        (slice?.binary || previewMode === "preview") &&
+        (parsedDoc || Boolean(slice?.previewHtml))) ||
+      (previewKind === "slides" && parsedSlides) ||
+      (isSvg && previewMode === "preview") ||
+      (isHtml && previewMode === "preview") ||
+      (isMarkdown && previewMode === "preview") ||
+      (previewKind === "json" && previewMode === "preview" && jsonAsTable && jsonTable),
+  );
+
   const writePath = useMemo(
     () => (activeTarget ? resolveMobileWorkspaceRelPath(activeTarget.path, slice?.path, agent.cwd) : null),
     [activeTarget, agent.cwd, slice?.path],
@@ -1511,6 +1878,228 @@ export function MobileFileViewerModal({
   );
   const canDelete = Boolean(writePath && !hasGitPathSegment(writePath));
   const dirty = editing && draft !== fullText;
+
+  const siblingGallery = useMemo<readonly ParsedFileTarget[]>(() => {
+    if (!siblingImages || siblingImages.length < 2 || !activeTarget) return [];
+    return siblingImages.some((it) => it.path === activeTarget.path) ? siblingImages : [];
+  }, [activeTarget, siblingImages]);
+  const siblingIndex = useMemo(
+    () => (activeTarget ? siblingGallery.findIndex((it) => it.path === activeTarget.path) : -1),
+    [activeTarget, siblingGallery],
+  );
+
+  const navigateSiblingImage = useCallback(
+    (delta: 1 | -1) => {
+      if (siblingGallery.length < 2 || siblingIndex < 0) return;
+      const nextIdx = wrapLightboxIndex(siblingIndex + delta, siblingGallery.length);
+      const nextTarget = siblingGallery[nextIdx];
+      if (!nextTarget) return;
+      setActiveTarget(nextTarget);
+      onSelectTarget?.(nextTarget);
+    },
+    [onSelectTarget, siblingGallery, siblingIndex],
+  );
+
+  const handleOpenExternalBinary = useCallback(
+    async (opts?: { preferDirect?: boolean }) => {
+      if (!activeTarget) return;
+      const fileName = activeTarget.displayName || activeTarget.path.split(/[\\/]/).filter(Boolean).pop() || "file";
+      const mime = inferMobilePreviewMime(activeTarget.path, slice?.mime);
+      const size = slice?.size ?? binaryBytes?.length ?? 0;
+
+      if (opts?.preferDirect && directFileUrl && HTTP_URL_PREFIX_RE.test(directFileUrl)) {
+        try {
+          await Linking.openURL(directFileUrl);
+          return;
+        } catch {
+          setToastMsg("无法打开直连地址");
+          return;
+        }
+      }
+
+      const writeChunk = PocketNative?.writeMediaCacheChunk;
+      const commitFile = PocketNative?.commitMediaCacheFile;
+      const opener = PocketNative?.openCachedMediaFile;
+
+      if (writeChunk && commitFile && opener) {
+        const cacheKey = buildMobileMediaCacheKey(agent.deviceId, activeTarget.path, size);
+        try {
+          if (PocketNative?.mediaCacheHas?.(cacheKey, fileName, size)) {
+            setBinaryCachedReady(true);
+            const opened = await opener(cacheKey, fileName, mime);
+            if (!opened) setToastMsg("无法调起系统应用打开该文件");
+            return;
+          }
+
+          setBinaryCaching(true);
+          setBinaryCacheError(null);
+
+          if (binaryBytes && binaryBytes.length > 0) {
+            const total = binaryBytes.length;
+            let off = 0;
+            while (off < total) {
+              const end = Math.min(total, off + MOBILE_BINARY_CHUNK_REQUEST_BYTES);
+              const b64 = bytesToBase64(binaryBytes.subarray(off, end));
+              await writeChunk(cacheKey, fileName, off, b64, off === 0);
+              off = end;
+            }
+            await commitFile(cacheKey, fileName, total);
+            setBinaryCachedReady(true);
+            const opened = await opener(cacheKey, fileName, mime);
+            if (!opened) setToastMsg("无法调起系统应用打开该文件");
+            return;
+          }
+
+          if (!slice?.binary && fullText.length > 0) {
+            const encoded = typeof TextEncoder !== "undefined" ? new TextEncoder().encode(fullText) : null;
+            if (encoded) {
+              const b64 = bytesToBase64(encoded);
+              await writeChunk(cacheKey, fileName, 0, b64, true);
+              await commitFile(cacheKey, fileName, encoded.byteLength);
+              setBinaryCachedReady(true);
+              const opened = await opener(cacheKey, fileName, mime);
+              if (!opened) setToastMsg("无法调起系统应用打开该文件");
+              return;
+            }
+          }
+
+          if (size > MOBILE_RELAY_MEDIA_MAX_BYTES) {
+            setBinaryCacheError("文件超过中继缓存上限（128 MB），请在局域网直连下打开");
+            return;
+          }
+
+          relayAbortRef.current?.abort();
+          const ctrl = new AbortController();
+          relayAbortRef.current = ctrl;
+          setProgress({ loadedBytes: 0, totalBytes: size, chunksLoaded: 0 });
+          const loaded = await fetchMobileMediaViaRelayChunks({
+            expectedSize: size,
+            signal: ctrl.signal,
+            readChunk: ({ offset, length }) =>
+              call(agent.deviceId, "files.readChunk", {
+                agent: agent.key,
+                path: activeTarget.path,
+                offset,
+                length,
+              }),
+            writeChunk: (offset, base64, truncate) =>
+              writeChunk(cacheKey, fileName, offset, base64, truncate),
+            commitFile: (expectedSize) => commitFile(cacheKey, fileName, expectedSize),
+            onProgress: (prog) => {
+              if (!ctrl.signal.aborted) setProgress(prog);
+            },
+          });
+          if (ctrl.signal.aborted) return;
+          setBinaryCachedReady(true);
+          const opened = await opener(cacheKey, fileName, inferMobilePreviewMime(activeTarget.path, loaded.mime || mime));
+          if (!opened) setToastMsg("无法调起系统应用打开该文件");
+          return;
+        } catch (e) {
+          if (!isAbortError(e)) {
+            const msg = friendlyError(e) || "系统打开失败";
+            setBinaryCacheError(msg);
+            setToastMsg(msg);
+          }
+          return;
+        } finally {
+          setBinaryCaching(false);
+          setProgress(null);
+        }
+      }
+
+      if (directFileUrl && HTTP_URL_PREFIX_RE.test(directFileUrl)) {
+        try {
+          await Linking.openURL(directFileUrl);
+          return;
+        } catch {
+          setToastMsg("无法调起系统应用打开该文件");
+          return;
+        }
+      }
+
+      setToastMsg("当前客户端版本暂不支持本地缓存打开，请更新客户端或在局域网直连下打开");
+    },
+    [activeTarget, agent.deviceId, agent.key, binaryBytes, directFileUrl, fullText, slice?.binary, slice?.mime, slice?.size],
+  );
+
+  const openCurrentImageInLightbox = useCallback(() => {
+    if (!activeTarget || !resolvedImageUri) return;
+    if (siblingGallery.length > 1 && siblingIndex >= 0) {
+      const items: MobileLightboxItem[] = siblingGallery.map((t) => ({
+        id: t.path,
+        name: t.displayName,
+        path: t.path,
+        ...(t.path === activeTarget.path
+          ? {
+              uri: resolvedImageUri,
+              mime: inferMobilePreviewMime(t.path, slice?.mime),
+              sizeBytes: slice?.size,
+              width: imgNatural?.w,
+              height: imgNatural?.h,
+            }
+          : {}),
+      }));
+      setLightboxState({ items, index: siblingIndex, useSiblingGallery: true });
+      return;
+    }
+    setLightboxState({
+      items: [
+        {
+          id: activeTarget.path,
+          name: activeTarget.displayName,
+          uri: resolvedImageUri,
+          path: activeTarget.path,
+          mime: inferMobilePreviewMime(activeTarget.path, slice?.mime),
+          sizeBytes: slice?.size,
+          width: imgNatural?.w,
+          height: imgNatural?.h,
+        },
+      ],
+      index: 0,
+      useSiblingGallery: false,
+    });
+  }, [activeTarget, imgNatural?.h, imgNatural?.w, resolvedImageUri, siblingGallery, siblingIndex, slice?.mime, slice?.size]);
+
+  const openEmbeddedImageInLightbox = useCallback((uri: string, alt?: string) => {
+    setLightboxState({
+      items: [{ id: `${alt || "img"}:${uri.slice(0, 48)}`, name: alt || "文档插图", uri }],
+      index: 0,
+      useSiblingGallery: false,
+    });
+  }, []);
+
+  const liveLightboxItems = useMemo<MobileLightboxItem[]>(() => {
+    if (!lightboxState) return [];
+    if (!lightboxState.useSiblingGallery || siblingGallery.length < 2) return lightboxState.items;
+    return siblingGallery.map((t) => ({
+      id: t.path,
+      name: t.displayName,
+      path: t.path,
+      ...(activeTarget && t.path === activeTarget.path && resolvedImageUri
+        ? {
+            uri: resolvedImageUri,
+            mime: inferMobilePreviewMime(t.path, slice?.mime),
+            sizeBytes: slice?.size,
+            width: imgNatural?.w,
+            height: imgNatural?.h,
+          }
+        : {}),
+    }));
+  }, [activeTarget, imgNatural?.h, imgNatural?.w, lightboxState, resolvedImageUri, siblingGallery, slice?.mime, slice?.size]);
+
+  const liveLightboxIndex = useMemo(() => {
+    if (!lightboxState) return 0;
+    if (lightboxState.useSiblingGallery && siblingIndex >= 0) return siblingIndex;
+    return lightboxState.index;
+  }, [lightboxState, siblingIndex]);
+
+  const fittedImg = useMemo(
+    () => computeFittedImageBox(imgNatural, imgStage, imgRotation),
+    [imgNatural, imgRotation, imgStage],
+  );
+  const isImgAtFit = Math.abs(imgScale - MOBILE_LIGHTBOX_FIT_ZOOM) <= MOBILE_LIGHTBOX_ZOOM_EPSILON;
+  const isImgAtActual =
+    imgNatural !== null && Math.abs(imgScale - fittedImg.actualScale) <= MOBILE_LIGHTBOX_ZOOM_EPSILON;
 
   const handleStartEdit = useCallback(() => {
     if (!canEdit) return;
@@ -1554,6 +2143,11 @@ export function MobileFileViewerModal({
           content: draft,
           ...(force ? { force: true } : slice?.mtime !== undefined ? { expectedMtime: slice.mtime } : {}),
         });
+        sharedMobileDirSwrCache.invalidateWorkspacePath(
+          agent.deviceId,
+          agent.cwd,
+          normalizeRelPath(parentDirOf(writePath)),
+        );
         setFullText(draft);
         setSlice((prev) =>
           prev
@@ -1616,6 +2210,11 @@ export function MobileFileViewerModal({
         path: writePath,
         recursive: false,
       });
+      sharedMobileDirSwrCache.invalidateWorkspacePath(
+        agent.deviceId,
+        agent.cwd,
+        normalizeRelPath(parentDirOf(writePath)),
+      );
       setDeleteOpen(false);
       setEditing(false);
       onDeleted?.(writePath);
@@ -1627,13 +2226,20 @@ export function MobileFileViewerModal({
     }
   }, [agent.deviceId, agent.key, deleting, onDeleted, onDismiss, writePath]);
 
+  const displayedCodeText = useMemo(() => {
+    if (previewKind === "json" && previewMode === "preview" && !jsonAsTable && jsonInfo?.valid) {
+      return jsonInfo.formatted;
+    }
+    return fullText;
+  }, [fullText, jsonAsTable, jsonInfo, previewKind, previewMode]);
+
   const lines = useMemo<CodeLineItem[]>(() => {
     if (!slice || slice.binary) return [];
-    return fullText.split(/\r?\n/).map((text, idx) => ({
+    return displayedCodeText.split(/\r?\n/).map((text, idx) => ({
       lineNumber: idx + 1,
       text,
     }));
-  }, [fullText, slice]);
+  }, [displayedCodeText, slice]);
 
   const matchLineIndices = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -1667,7 +2273,7 @@ export function MobileFileViewerModal({
   // Auto-jump to `#Lstart` line when file finishes loading in code view
   useEffect(() => {
     if (!visible || !activeTarget?.lineStart || lines.length === 0) return;
-    if (isMarkdown && mdMode === "preview") return;
+    if (showingRichNonCodeBody) return;
     const key = `${activeTarget.path}:${activeTarget.lineStart}:${activeTarget.lineEnd ?? ""}`;
     if (scrolledKeyRef.current === key) return;
     scrolledKeyRef.current = key;
@@ -1680,7 +2286,7 @@ export function MobileFileViewerModal({
       }
     }, 80);
     return () => clearTimeout(timer);
-  }, [activeTarget, isMarkdown, lines.length, mdMode, visible]);
+  }, [activeTarget, lines.length, showingRichNonCodeBody, visible]);
 
   const jumpMatch = useCallback(
     (delta: 1 | -1) => {
@@ -1821,6 +2427,21 @@ export function MobileFileViewerModal({
 
           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              {isImage && resolvedImageUri ? (
+                <Image
+                  source={{ uri: resolvedImageUri }}
+                  accessibilityLabel={activeTarget?.displayName || "图片缩略图"}
+                  resizeMode="cover"
+                  style={{
+                    width: 22,
+                    height: 22,
+                    borderRadius: 5,
+                    backgroundColor: p.surface2,
+                    borderWidth: 1,
+                    borderColor: p.divider,
+                  }}
+                />
+              ) : null}
               <Text numberOfLines={1} style={{ flexShrink: 1, color: p.ink, fontFamily: fonts.bodyBold, fontSize: 15 }}>
                 {activeTarget?.displayName || "文件预览"}
               </Text>
@@ -1863,7 +2484,10 @@ export function MobileFileViewerModal({
               accessibilityRole="button"
               accessibilityLabel={searchOpen ? "关闭文内搜索" : "文内搜索"}
               onPress={() => {
-                if (isMarkdown && mdMode === "preview") setMdMode("source");
+                if (showingRichNonCodeBody) {
+                  setPreviewMode("source");
+                  setJsonAsTable(false);
+                }
                 setSearchOpen((v) => !v);
               }}
               hitSlop={4}
@@ -1912,12 +2536,16 @@ export function MobileFileViewerModal({
             >
               <Text style={{ color: p.muted, fontFamily: fonts.mono, fontSize: 11 }}>
                 {[
-                  lang.toUpperCase(),
+                  isImage && imgNatural
+                    ? `${Math.round(imgNatural.w)} × ${Math.round(imgNatural.h)}`
+                    : (fileExt || lang).toUpperCase(),
                   editing
                     ? `${draft.split(/\r?\n/).length} 行`
-                    : lines.length > 0
+                    : !slice.binary && lines.length > 0
                       ? `${lines.length} 行`
-                      : null,
+                      : isPdf && pdfPageCount
+                        ? `${pdfPageCount} 页`
+                        : null,
                   humanBytes(editing ? utf8ByteCount(draft) : slice.size),
                 ]
                   .filter(Boolean)
@@ -1944,25 +2572,144 @@ export function MobileFileViewerModal({
             </>
           ) : (
             <>
+              {isImage ? (
+                <>
+                  {siblingGallery.length > 1 && siblingIndex >= 0 ? (
+                    <>
+                      <ToolbarChip
+                        icon="chevron-left"
+                        label="上一张"
+                        onPress={() => navigateSiblingImage(-1)}
+                      />
+                      <View
+                        style={{
+                          paddingHorizontal: 8,
+                          paddingVertical: 4,
+                          borderRadius: radius.pill,
+                          backgroundColor: p.accentContainer,
+                        }}
+                      >
+                        <Text style={{ color: p.accentText, fontFamily: fonts.monoBold, fontSize: 11 }}>
+                          {`${siblingIndex + 1} / ${siblingGallery.length}`}
+                        </Text>
+                      </View>
+                      <ToolbarChip
+                        icon="chevron-right"
+                        label="下一张"
+                        onPress={() => navigateSiblingImage(1)}
+                      />
+                    </>
+                  ) : null}
+                  <ToolbarChip
+                    icon="magnify-minus-outline"
+                    label="缩小"
+                    onPress={() => setImgScale((cur) => stepLightboxZoom(cur, -1))}
+                  />
+                  <View
+                    style={{
+                      paddingHorizontal: 8,
+                      paddingVertical: 4,
+                      borderRadius: radius.pill,
+                      backgroundColor: p.surface,
+                      borderWidth: 1,
+                      borderColor: p.divider,
+                    }}
+                  >
+                    <Text style={{ color: p.ink, fontFamily: fonts.monoBold, fontSize: 11 }}>
+                      {formatLightboxZoomPercent(imgScale)}
+                    </Text>
+                  </View>
+                  <ToolbarChip
+                    icon="magnify-plus-outline"
+                    label="放大"
+                    onPress={() => setImgScale((cur) => stepLightboxZoom(cur, 1))}
+                  />
+                  <ToolbarChip
+                    icon="fit-to-screen-outline"
+                    label="适应"
+                    active={isImgAtFit}
+                    onPress={() => setImgScale(MOBILE_LIGHTBOX_FIT_ZOOM)}
+                  />
+                  <ToolbarChip
+                    icon="image-size-select-actual"
+                    label="原尺寸"
+                    active={isImgAtActual}
+                    disabled={!imgNatural}
+                    onPress={() => {
+                      if (imgNatural) setImgScale(fittedImg.actualScale);
+                    }}
+                  />
+                  <ToolbarChip
+                    icon="rotate-right"
+                    label="旋转"
+                    onPress={() =>
+                      setImgRotation((deg) => normalizeRotationDeg(deg + MOBILE_LIGHTBOX_ROTATION_STEP_DEG))
+                    }
+                  />
+                  <ToolbarChip
+                    icon="checkerboard"
+                    label="底纹"
+                    active={imgChecker}
+                    onPress={() => setImgChecker((v) => !v)}
+                  />
+                  <ToolbarChip
+                    icon="fullscreen"
+                    label="全屏看图"
+                    active
+                    onPress={openCurrentImageInLightbox}
+                  />
+                  <ToolbarChip
+                    icon="open-in-new"
+                    label="打开/保存"
+                    disabled={binaryCaching}
+                    onPress={() => void handleOpenExternalBinary()}
+                  />
+                </>
+              ) : null}
+
               {canEdit ? (
                 <ToolbarChip icon="pencil-outline" label="编辑" active={false} onPress={handleStartEdit} />
               ) : null}
 
-              {isMarkdown ? (
+              {hasRichPreviewToggle ? (
                 <ToolbarChip
-                  icon={mdMode === "preview" ? "code-tags" : "file-eye-outline"}
-                  label={mdMode === "preview" ? "源码" : "预览"}
-                  active={mdMode === "preview"}
-                  onPress={() => setMdMode((m) => (m === "preview" ? "source" : "preview"))}
+                  icon={previewMode === "preview" ? "code-tags" : "file-eye-outline"}
+                  label={previewMode === "preview" ? "源码" : previewKind === "json" ? "格式化" : "预览"}
+                  active={previewMode === "preview"}
+                  onPress={() => {
+                    setPreviewMode((m) => (m === "preview" ? "source" : "preview"));
+                    setJsonAsTable(false);
+                  }}
                 />
               ) : null}
 
-              {!isImage && !isMedia && !slice?.binary && (!isMarkdown || mdMode === "source") ? (
+              {previewKind === "json" && jsonTable && !slice?.binary ? (
+                <ToolbarChip
+                  icon="table"
+                  label={jsonAsTable && previewMode === "preview" ? "JSON 视图" : "表格视图"}
+                  active={jsonAsTable && previewMode === "preview"}
+                  onPress={() => {
+                    setPreviewMode("preview");
+                    setJsonAsTable((v) => !v);
+                  }}
+                />
+              ) : null}
+
+              {!isImage && !isMedia && !slice?.binary && !showingRichNonCodeBody ? (
                 <ToolbarChip
                   icon={softWrap ? "wrap" : "wrap-disabled"}
                   label={softWrap ? "换行" : "横向滚动"}
                   active={softWrap}
                   onPress={() => setSoftWrap((v) => !v)}
+                />
+              ) : null}
+
+              {!isImage && !isMedia && (slice?.binary || isHtml) ? (
+                <ToolbarChip
+                  icon="open-in-new"
+                  label={binaryCaching ? "准备中…" : "系统打开"}
+                  disabled={binaryCaching}
+                  onPress={() => void handleOpenExternalBinary({ preferDirect: isHtml })}
                 />
               ) : null}
 
@@ -2243,43 +2990,92 @@ export function MobileFileViewerModal({
                 ) : null}
               </View>
             </View>
-          ) : isImage && slice?.base64 && slice.mime ? (
-            <ScrollView
-              contentContainerStyle={{
-                flexGrow: 1,
-                alignItems: "center",
-                justifyContent: "center",
-                padding: space.lg,
-                gap: space.md,
-              }}
-            >
-              <Image
-                source={{ uri: `data:${slice.mime};base64,${slice.base64}` }}
-                accessibilityLabel={activeTarget?.displayName || "图片预览"}
-                resizeMode="contain"
-                style={{
-                  width: Math.max(200, screenWidth - space.lg * 2),
-                  height: Math.max(220, screenHeight * 0.62),
-                  borderRadius: radius.sm,
-                  backgroundColor: p.surface2,
-                }}
-              />
-              <Text style={{ color: p.muted, fontFamily: fonts.mono, fontSize: 12 }}>
-                {slice.mime} · {humanBytes(slice.size)}
-              </Text>
-            </ScrollView>
+          ) : isImage && resolvedImageUri ? (
+            <MobileInteractiveImageStage
+              uri={resolvedImageUri}
+              alt={activeTarget?.displayName || "图片预览"}
+              checker={imgChecker}
+              scale={imgScale}
+              rotationDeg={imgRotation}
+              onScaleChange={(next) => setImgScale(clampLightboxZoom(next))}
+              onNaturalSize={setImgNatural}
+              onStageSize={setImgStage}
+              onSwipePrev={siblingGallery.length > 1 ? () => navigateSiblingImage(-1) : undefined}
+              onSwipeNext={siblingGallery.length > 1 ? () => navigateSiblingImage(1) : undefined}
+            />
+          ) : isPdf && slice ? (
+            <MobilePdfPreviewCard
+              fileName={activeTarget?.displayName || "PDF 文档"}
+              sizeBytes={slice.size}
+              pageCount={pdfPageCount}
+              streamUrl={directFileUrl}
+              cachedReady={binaryCachedReady}
+              caching={binaryCaching}
+              cacheProgress={progress}
+              cacheError={binaryCacheError}
+              overLimit={slice.size > MOBILE_RELAY_MEDIA_MAX_BYTES}
+              onOpenDirect={directFileUrl ? () => void handleOpenExternalBinary({ preferDirect: true }) : undefined}
+              onOpenCached={() => void handleOpenExternalBinary()}
+              onDownloadAndOpen={() => void handleOpenExternalBinary()}
+              onOpenFolder={onOpenFolder && activeTarget ? handleOpenParentFolder : undefined}
+            />
+          ) : previewKind === "table" && (slice?.binary || previewMode === "preview") && parsedTable ? (
+            <MobileDataGrid data={parsedTable} onCopyNotice={(msg) => setToastMsg(msg)} />
+          ) : previewKind === "json" && previewMode === "preview" && jsonAsTable && jsonTable ? (
+            <MobileDataGrid data={jsonTable} onCopyNotice={(msg) => setToastMsg(msg)} />
+          ) : previewKind === "doc" &&
+            (slice?.binary || previewMode === "preview") &&
+            (parsedDoc || Boolean(slice?.previewHtml)) ? (
+            <MobileDocViewer
+              doc={parsedDoc}
+              previewHtml={slice?.previewHtml}
+              fileName={activeTarget?.displayName || "文档"}
+              formatLabel={
+                fileExt === "docx"
+                  ? "Word (.docx)"
+                  : fileExt === "doc"
+                    ? "Word (.doc)"
+                    : fileExt === "odt"
+                      ? "OpenDocument (.odt)"
+                      : "RTF 文档"
+              }
+              onPreviewImage={openEmbeddedImageInLightbox}
+              onOpenExternal={() => void handleOpenExternalBinary()}
+            />
+          ) : previewKind === "slides" && parsedSlides ? (
+            <MobileSlideViewer
+              data={parsedSlides}
+              onPreviewImage={openEmbeddedImageInLightbox}
+              onOpenExternal={() => void handleOpenExternalBinary()}
+            />
           ) : slice?.binary ? (
-            <View style={{ flex: 1, justifyContent: "center" }}>
+            <View style={{ flex: 1, justifyContent: "center", paddingHorizontal: space.lg, gap: space.md }}>
               <EmptyState
                 mood="sleepy"
-                title="暂不支持直接预览此二进制文件"
-                body={`${slice.mime ?? "application/octet-stream"} · ${humanBytes(slice.size)}`}
+                title={binaryParseErr ? "无法直接解析该文件" : "暂不支持直接预览此二进制文件"}
+                body={
+                  binaryParseErr
+                    ? `${binaryParseErr} · ${humanBytes(slice.size)}`
+                    : `${inferMobilePreviewMime(activeTarget?.path ?? "", slice.mime)} · ${humanBytes(slice.size)}`
+                }
                 action={
-                  onOpenFolder && activeTarget ? (
-                    <PocketButton variant="soft" size="sm" icon="folder-open-outline" onPress={handleOpenParentFolder}>
-                      查看所在目录
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: space.sm }}>
+                    <PocketButton
+                      variant="primary"
+                      size="sm"
+                      icon="open-in-new"
+                      loading={binaryCaching}
+                      disabled={slice.size > MOBILE_RELAY_MEDIA_MAX_BYTES && !directFileUrl}
+                      onPress={() => void handleOpenExternalBinary()}
+                    >
+                      用系统打开 / 保存
                     </PocketButton>
-                  ) : undefined
+                    {onOpenFolder && activeTarget ? (
+                      <PocketButton variant="soft" size="sm" icon="folder-open-outline" onPress={handleOpenParentFolder}>
+                        查看所在目录
+                      </PocketButton>
+                    ) : null}
+                  </View>
                 }
               />
             </View>
@@ -2308,7 +3104,22 @@ export function MobileFileViewerModal({
                 }}
               />
             </View>
-          ) : isMarkdown && mdMode === "preview" ? (
+          ) : isSvg && previewMode === "preview" ? (
+            <MobileSvgViewer
+              svgText={fullText}
+              fileName={activeTarget?.displayName || "SVG 矢量图"}
+              onOpenExternal={() => void handleOpenExternalBinary()}
+            />
+          ) : isHtml && previewMode === "preview" ? (
+            <MobileHtmlPreviewView
+              htmlText={fullText}
+              fileName={activeTarget?.displayName || "HTML 页面"}
+              directUrl={directFileUrl}
+              onOpenBrowser={directFileUrl ? () => void handleOpenExternalBinary({ preferDirect: true }) : undefined}
+              onOpenCached={() => void handleOpenExternalBinary()}
+              onPreviewImage={openEmbeddedImageInLightbox}
+            />
+          ) : isMarkdown && previewMode === "preview" ? (
             <ScrollView
               contentContainerStyle={{
                 paddingLeft: padLeft + space.xs,
@@ -2332,6 +3143,37 @@ export function MobileFileViewerModal({
             />
           )}
         </View>
+
+        <MobileLightboxModal
+          visible={lightboxState !== null}
+          items={liveLightboxItems}
+          index={liveLightboxIndex}
+          onIndexChange={(nextIdx) => {
+            if (lightboxState?.useSiblingGallery && siblingGallery.length > 1) {
+              const targetItem = siblingGallery[wrapLightboxIndex(nextIdx, siblingGallery.length)];
+              if (targetItem) {
+                setActiveTarget(targetItem);
+                onSelectTarget?.(targetItem);
+              }
+            } else {
+              setLightboxState((prev) => (prev ? { ...prev, index: nextIdx } : prev));
+            }
+          }}
+          onClose={() => setLightboxState(null)}
+          onOpenExternal={
+            lightboxState?.useSiblingGallery ||
+            (activeTarget && lightboxState?.items[0]?.path === activeTarget.path)
+              ? () => handleOpenExternalBinary()
+              : undefined
+          }
+          loadingItem={Boolean(lightboxState?.useSiblingGallery && loading)}
+          loadingLabel={
+            progress && progress.totalBytes > 0
+              ? `正在加载原图 ${humanBytes(progress.loadedBytes)} / ${humanBytes(progress.totalBytes)}…`
+              : "正在加载原图…"
+          }
+          errorText={lightboxState?.useSiblingGallery ? error : null}
+        />
 
         <PocketDialog
           visible={conflictOpen}

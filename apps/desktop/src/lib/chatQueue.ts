@@ -1171,6 +1171,12 @@ export function cancelPendingModelSwitch(agentKey: string): void {
   if (removed) scheduleWorkspacePersist();
 }
 
+function notifyModelRefresh(agentKey: string): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("pocket:model-refresh", { detail: { agentKey } }));
+  }
+}
+
 async function deliverPendingModelSwitch(sw: PendingModelSwitch): Promise<void> {
   try {
     await rpcCall(sw.deviceId, "agent.setModel", {
@@ -1193,6 +1199,8 @@ async function deliverPendingModelSwitch(sw: PendingModelSwitch): Promise<void> 
         await rpcCall(sw.deviceId, "terminal.send", { agent: sw.agentKey, text: cmd, enter: true }).catch(() => {});
       }
     }
+  } finally {
+    notifyModelRefresh(sw.agentKey);
   }
 }
 

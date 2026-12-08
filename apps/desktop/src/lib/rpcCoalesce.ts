@@ -19,9 +19,13 @@ export const COALESCED_READ_METHODS: ReadonlySet<string> = new Set([
   "browser.status",
   "session.children",
   "spaces.list",
+  "agent.runtime",
+  "palette.search",
   "agent.models",
   "agent.usage",
   "agent.commands",
+  "files.list",
+  "files.read",
 ]);
 
 const COOLDOWN_BASE_MS = 1_000;

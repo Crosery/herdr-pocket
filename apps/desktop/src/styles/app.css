@@ -7396,6 +7396,11 @@ html[data-app-focused="false"] .usage-vial-bubble,
   bottom: auto;
 }
 
+.session-portal-pip.has-aib-clear,
+.session-portal-pip.in-term.has-aib-clear {
+  top: calc(14px + var(--aib-pip-clear-y, 0px));
+}
+
 .session-portal-pip.is-collapsed {
   width: auto !important;
   min-width: 0;

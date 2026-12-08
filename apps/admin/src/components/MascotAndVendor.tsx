@@ -111,6 +111,8 @@ const ALIASES: Record<string, string> = {
   "mimo-code": "mimocode",
   "minimax-code": "minimax",
   "craft-agents": "craft",
+  "deveco-code": "deveco",
+  devecocode: "deveco",
 };
 
 const LOOKS: Record<string, VendorLook> = {
@@ -152,6 +154,7 @@ const LOOKS: Record<string, VendorLook> = {
   goose: { label: "Goose", ...BUTTER, sticker: "vendors/goose.webp", glyph: "G" },
   aider: { label: "Aider", ...MINT, sticker: "vendors/aider.webp", glyph: "A" },
   iflow: { label: "iFlow", ...SKY, sticker: "vendors/iflow.webp", glyph: "i" },
+  deveco: { label: "DevEco Code", ...SKY, sticker: "vendors/deveco.webp", glyph: "D" },
 };
 
 export function resolveVendor(harness: string, isShell: boolean): VendorLook {

@@ -1196,6 +1196,7 @@ export const BUILTIN_SLASH_CATALOGS: Readonly<Record<string, readonly SlashComma
   opencode: OPENCODE_KILO_COMMANDS,
   kilo: OPENCODE_KILO_COMMANDS,
   crush: OPENCODE_KILO_COMMANDS,
+  deveco: OPENCODE_KILO_COMMANDS,
   cursor: CURSOR_COMMANDS,
   qoder: QODER_QWEN_COMMANDS,
   qwen: QODER_QWEN_COMMANDS,

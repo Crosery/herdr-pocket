@@ -43,6 +43,9 @@ import {
 } from "./shims.ts";
 import type { FilesOptions } from "../files.ts";
 
+/** Fallback copy when OS window capture fails while Screen Recording permission is granted (must NOT mention permission keywords). */
+export const WINDOW_CAPTURE_UNAVAILABLE_FALLBACK = "当前无法捕获该系统窗口画面（窗口可能已最小化、被隐藏或已关闭，等待恢复）";
+
 export interface PortalManagerDeps {
   hostId: () => string;
   getAgents: () => Agent[];
@@ -1008,7 +1011,7 @@ export class PortalManager {
             height = hit.bounds.height;
           }
           const permNote = await this.capture.checkPermissionNote().catch(() => null);
-          streamError = permNote ?? "当前无法捕获该系统窗口画面（窗口可能已最小化、关闭，或系统未授予抓屏权限）";
+          streamError = permNote ?? WINDOW_CAPTURE_UNAVAILABLE_FALLBACK;
         }
       }
     }
@@ -1160,7 +1163,7 @@ export class PortalManager {
           }
         }
         const permNote = await this.capture.checkPermissionNote().catch(() => null);
-        this.syncItemStreamError(item, permNote ?? "当前无法捕获该系统窗口画面（窗口可能已最小化、关闭，或系统未授予抓屏权限）");
+        this.syncItemStreamError(item, permNote ?? WINDOW_CAPTURE_UNAVAILABLE_FALLBACK);
         return { frame: null, item };
       }
       this.syncItemStreamError(item, undefined);

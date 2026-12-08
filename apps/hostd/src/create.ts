@@ -51,6 +51,7 @@ export const LAUNCHERS: Array<LaunchOption & { argv: string[] }> = [
   { id: "goose", label: "Goose", argv: ["goose"], takesTask: false },
   { id: "aider", label: "Aider", argv: ["aider"], takesTask: false },
   { id: "iflow", label: "iFlow", argv: ["iflow"], takesTask: false },
+  { id: "deveco", label: "DevEco Code", argv: ["deveco"], takesTask: false },
   { id: "cline", label: "Cline", argv: ["cline"], takesTask: false },
 ];
 
@@ -1397,6 +1398,7 @@ const RESUME_PROG_ALIASES: Readonly<Record<string, { launcherId: string; preserv
   antigravity: { launcherId: "antigravity" },
   minimax: { launcherId: "minimax" },
   mimocode: { launcherId: "mimocode" },
+  deveco: { launcherId: "deveco" },
 };
 
 const LAUNCHER_INSTALLED_ALIASES: Readonly<Record<string, readonly string[]>> = {
@@ -1409,6 +1411,7 @@ const LAUNCHER_INSTALLED_ALIASES: Readonly<Record<string, readonly string[]>> = 
   kiro: ["kiro", "kiro-cli"],
   minimax: ["minimax", "mcode"],
   mimocode: ["mimocode", "mimo"],
+  deveco: ["deveco", "deveco-code"],
 };
 
 /** A resume command Uniflo gives is run only when it starts one of the known programs. */

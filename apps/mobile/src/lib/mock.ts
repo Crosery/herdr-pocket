@@ -994,6 +994,8 @@ export function mockLink(): Link {
           agents = agents.map((a) => (a.key === p.agent && a.status === "done" ? { ...a, status: "idle" } : a));
           publish();
           return { ok: true };
+        case "agent.runtime": return agents.find((a) => a.key === p.agent)?.runtime ?? { processes: [] };
+        case "palette.search": return { contentHits: [], fileHits: [], engine: "mock", tookMs: 1 };
         case "agent.ports": {
           const ap = (params ?? {}) as { agent?: string; action?: "list" | "stop"; pid?: number; port?: number };
           const hit = agents.find((a) => a.key === ap.agent);
@@ -1084,7 +1086,14 @@ export function mockLink(): Link {
           return { root, path: rel, entries, truncated: false };
         }
         case "files.read": {
-          const fp = (params ?? {}) as { agent?: string; path?: string; offset?: number; maxBytes?: number };
+          const fp = (params ?? {}) as {
+            agent?: string;
+            path?: string;
+            offset?: number;
+            maxBytes?: number;
+            thumbnail?: boolean;
+            thumbMaxPx?: number;
+          };
           const root = agents.find((a) => a.key === fp.agent)?.cwd ?? "/Users/me/code/chord-book";
           const cleanRoot = root.replace(/\\/g, "/").replace(/\/+$/, "");
           let req = String(fp.path ?? "").replace(/\\/g, "/");
@@ -1114,6 +1123,7 @@ export function mockLink(): Link {
             offset,
             bytes,
             text: sliceText,
+            ...(fp.thumbnail ? { thumbnail: false } : {}),
             language: hit.language ?? hit.name.split(".").pop(),
           };
         }

@@ -282,7 +282,7 @@ type Stream = { id: string; to: string; stream: StreamKind; params: unknown; onE
 /** Reads or idempotent RPCs that may safely replay through the relay when a direct link dies under them. */
 const SAFE_AGAIN = new Set<RpcMethod>([
   "agents.list", "terminal.read", "terminal.resize", "terminal.put", "terminal.putBegin", "terminal.putAbort",
-  "session.events", "session.children", "spaces.list", "host.info", "agent.seen", "agent.ports",
+  "session.events", "session.children", "spaces.list", "host.info", "agent.seen", "agent.ports", "agent.runtime", "palette.search",
   "herdr.layout", "folders.list", "sessions.list", "sessions.search", "sessions.read", "sessions.usage", "harness.icons",
   "tools.check", "tools.updateStatus", "files.list", "files.read", "files.readChunk", "portal.list", "portal.frame", "portal.fileTicket", "portal.dirList", "portal.bundleHtml",
   "browser.status", "browser.net", "restore.list",

@@ -582,6 +582,7 @@ export function resetPortalClientStateForTest(): void {
   closedPortals.clear();
   closedPortalTombstones.clear();
   lastRawCursorByKey.clear();
+  localBinaryCaptureSupported = true;
   for (const w of hostPortalWatchers.values()) {
     if (w.disposeTimer !== undefined) {
       clearTimeout(w.disposeTimer);
@@ -1470,7 +1471,41 @@ export function subscribeAgentPortalUpdates(hostId: string, _agentKey: string): 
   return releaseWatcher;
 }
 
+const LOCAL_BINARY_CAPTURE_CMD_MISSING_RE = /unknown command|not found|command .* not found|unsupported/i;
+/** Status bytes returned by Tauri `local_portal_capture_frame`: 0 = JPEG frame, 1 = unchanged, 2 = permission/capture denied. */
+const LOCAL_CAPTURE_STATUS_FRAME = 0;
+const LOCAL_CAPTURE_STATUS_UNCHANGED = 1;
+const LOCAL_CAPTURE_STATUS_PERM_DENIED = 2;
+/** Retry cadence (ms) when local binary capture returns status 2. */
+const LOCAL_CAPTURE_DENIED_RETRY_MS = 1_200;
+/** Non-permission retry copy when macOS TCC Screen Recording is already granted. */
+const LOCAL_CAPTURE_TEMP_UNAVAILABLE_MSG = "窗口暂时不可捕获，正在重试";
+/** Permission prompt copy when macOS TCC Screen Recording is not granted. */
+const LOCAL_CAPTURE_PERM_DENIED_MSG = "需开启 Herdr Pocket「屏幕录制」权限以捕获窗口画面";
+
 let localBinaryCaptureSupported = true;
+
+/**
+ * Returns true ONLY when a Tauri `local_portal_capture_frame` invoke error indicates the native
+ * command does not exist or is unsupported. Transient IPC/capture errors must NOT poison
+ * `localBinaryCaptureSupported` globally for other windows.
+ */
+export function isLocalBinaryCaptureCommandMissingError(err: unknown): boolean {
+  const msg =
+    err instanceof Error
+      ? err.message
+      : typeof err === "string"
+        ? err
+        : typeof (err as { message?: unknown } | null)?.message === "string"
+          ? (err as { message: string }).message
+          : "";
+  return LOCAL_BINARY_CAPTURE_CMD_MISSING_RE.test(msg);
+}
+
+/** Exposes current `localBinaryCaptureSupported` flag for deterministic unit testing. */
+export function isLocalBinaryCaptureSupported(): boolean {
+  return localBinaryCaptureSupported;
+}
 
 export function subscribePortalFrames(
   hostId: string,
@@ -1786,24 +1821,37 @@ export function subscribePortalFrames(
           const w = dims ? Number(dims[1]) : (curItem?.width ?? 1280);
           const h = dims ? Number(dims[2]) : (curItem?.height ?? 800);
 
-          if (status === 2) {
+          if (status === LOCAL_CAPTURE_STATUS_PERM_DENIED) {
             consecutiveLocalMisses = 0;
-            if (curItem && !curItem.streamError) {
-              ingestPortalStreamEvent(
-                {
-                  kind: "portal_event",
-                  action: "updated",
-                  item: { ...curItem, streamError: "需开启 Herdr Pocket「屏幕录制」权限以捕获窗口画面" },
-                  at: Date.now(),
-                },
-                hostId,
-              );
-            }
-            loopTimer = setTimeout(pumpLocal, 1200);
+            void native
+              .getPermissions()
+              .catch(() => null)
+              .then((perms) => {
+                if (!alive) return;
+                const latestItem = state.itemsById[portalId];
+                const nextMsg =
+                  perms?.screenRecording === "granted"
+                    ? LOCAL_CAPTURE_TEMP_UNAVAILABLE_MSG
+                    : LOCAL_CAPTURE_PERM_DENIED_MSG;
+                if (latestItem && latestItem.streamError !== nextMsg) {
+                  ingestPortalStreamEvent(
+                    {
+                      kind: "portal_event",
+                      action: "updated",
+                      item: { ...latestItem, streamError: nextMsg },
+                      at: Date.now(),
+                    },
+                    hostId,
+                  );
+                }
+                if (alive) {
+                  loopTimer = setTimeout(pumpLocal, LOCAL_CAPTURE_DENIED_RETRY_MS);
+                }
+              });
             return;
           }
 
-          if (status === 1) {
+          if (status === LOCAL_CAPTURE_STATUS_UNCHANGED) {
             consecutiveLocalMisses = 0;
             if (seqMatch?.[1]) sinceSeq = seqMatch[1];
             const now = Date.now();
@@ -1827,9 +1875,21 @@ export function subscribePortalFrames(
             return;
           }
 
-          if (status === 0 && bytes.byteLength > metaEnd) {
+          if (status === LOCAL_CAPTURE_STATUS_FRAME && bytes.byteLength > metaEnd) {
             consecutiveLocalMisses = 0;
             if (seqMatch?.[1]) sinceSeq = seqMatch[1];
+            if (curItem?.streamError) {
+              const { streamError: _clearedError, ...clearedItem } = curItem;
+              ingestPortalStreamEvent(
+                {
+                  kind: "portal_event",
+                  action: "updated",
+                  item: clearedItem,
+                  at: Date.now(),
+                },
+                hostId,
+              );
+            }
             const rawCopy = bytes.slice(metaEnd);
             ingestPortalStreamEvent(
               {
@@ -1868,9 +1928,11 @@ export function subscribePortalFrames(
           }
           loopTimer = setTimeout(pumpLocal, 180);
         })
-        .catch(() => {
+        .catch((err) => {
           if (!alive) return;
-          localBinaryCaptureSupported = false;
+          if (isLocalBinaryCaptureCommandMissingError(err)) {
+            localBinaryCaptureSupported = false;
+          }
           startRemoteSubscription();
         });
     };

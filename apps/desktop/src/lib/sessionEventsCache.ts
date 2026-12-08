@@ -220,6 +220,11 @@ export function getSessionEventsCacheStats(): { sessions: number; totalEvents: n
   return { sessions: cache.size, totalEvents };
 }
 
+/** Snapshot of all cached session event arrays for synchronous in-memory Palette content search. */
+export function listCachedSessionEvents(): CachedSessionEntry[] {
+  return Array.from(cache.values());
+}
+
 export interface TermToChatPrewarmInput {
   activeMode: "chat" | "term";
   visible: boolean;

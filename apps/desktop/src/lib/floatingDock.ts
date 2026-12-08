@@ -1,0 +1,467 @@
+import type { Agent } from "@herdr-pocket/protocol";
+import { createStore } from "./store";
+
+// ---------------------------------------------------------------------------
+// Shared Structural Duck-Typed Runtime Contract (forward-compatible across hosts)
+// ---------------------------------------------------------------------------
+
+export interface AgentProcessInfo {
+  pid: number;
+  ppid: number;
+  name: string;
+  command: string;
+  elapsedSec?: number;
+  cpuPct?: number;
+  rssKb?: number;
+  state?: string;
+  ports?: number[];
+}
+
+export type AgentTodoStatus = "pending" | "in_progress" | "completed" | "cancelled";
+
+export interface AgentTodoItem {
+  id: string;
+  content: string;
+  status: AgentTodoStatus;
+  priority?: string;
+  activeForm?: string;
+}
+
+export interface AgentTodoSummary {
+  total: number;
+  completed: number;
+  inProgress: number;
+  pending: number;
+}
+
+export interface AgentTodoList {
+  items: AgentTodoItem[];
+  source: string;
+  harness: string;
+  updatedAt: number;
+  summary: AgentTodoSummary;
+}
+
+export interface AgentRuntimeInfo {
+  processes: AgentProcessInfo[];
+  todoList?: AgentTodoList;
+}
+
+export type AgentWithRuntime = Agent & { runtime?: AgentRuntimeInfo };
+
+// ---------------------------------------------------------------------------
+// Floating Overlay Coordinator Constants (Zero Magic Numbers)
+// ---------------------------------------------------------------------------
+
+export const FLOATING_DOCK_STORAGE_KEY = "herdr-pocket-floating-dock-tucked-v1";
+export const FLOATING_DOCK_PINNED_STORAGE_KEY = "herdr-pocket-floating-dock-pinned-v1";
+export const FLOATING_DOCK_WORKSPACE_KEY = "__workspace__";
+
+/** Auto-tuck floating overlays when simultaneous floating layers/items reach this count. */
+export const MULTI_OVERLAY_AUTO_TUCK_THRESHOLD = 2;
+/** Pane width threshold below which stacked floating layers prefer auto-tucking. */
+export const NARROW_PANE_AUTO_TUCK_WIDTH_PX = 520;
+/** Vertical breathing gap between primary AI Browser PiP and secondary Session Portal PiP. */
+export const SECONDARY_OVERLAY_GAP_PX = 12;
+/** Vertical anchor of `.aib-pip.is-below-head` relative to `.v3-main`. */
+export const AIB_PIP_TOP_IN_MAIN_PX = 38;
+/** Standard `.v3-pane-head` height separating `.v3-main` from the pane content container. */
+export const PANE_HEAD_HEIGHT_PX = 30;
+/** Base `top` anchor of `.session-portal-pip` inside the pane body. */
+export const SESSION_PORTAL_BASE_TOP_PX = 14;
+/** Height of the collapsed `.aib-pip.is-collapsed` pill when left on canvas. */
+export const AIB_PIP_COLLAPSED_HEIGHT_PX = 38;
+
+export interface FloatingOverlayLayer {
+  aiBrowserCount: number;
+  aiBrowserHeight: number;
+  aiBrowserExpanded: boolean;
+  portalCount: number;
+  urgentHandoff: boolean;
+}
+
+export interface FloatingDockState {
+  tuckedByAgent: Record<string, boolean>;
+  pinnedOpenByAgent: Record<string, boolean>;
+  layersByAgent: Record<string, FloatingOverlayLayer>;
+}
+
+export interface FloatingOverlaySummary {
+  agentKey: string;
+  aiBrowserCount: number;
+  portalCount: number;
+  totalCount: number;
+  tucked: boolean;
+  urgentHandoff: boolean;
+  secondaryOffsetPx: number;
+}
+
+const EMPTY_LAYER: FloatingOverlayLayer = {
+  aiBrowserCount: 0,
+  aiBrowserHeight: 0,
+  aiBrowserExpanded: false,
+  portalCount: 0,
+  urgentHandoff: false,
+};
+
+function normalizeDockKey(agentKey?: string | null): string {
+  const trimmed = agentKey?.trim();
+  return trimmed ? trimmed : FLOATING_DOCK_WORKSPACE_KEY;
+}
+
+function readSessionBoolMap(storageKey: string): Record<string, boolean> {
+  if (typeof sessionStorage === "undefined") return {};
+  try {
+    const raw = sessionStorage.getItem(storageKey);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === "boolean") out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeSessionBoolMap(storageKey: string, map: Record<string, boolean>): void {
+  if (typeof sessionStorage === "undefined") return;
+  try {
+    if (Object.keys(map).length === 0) {
+      sessionStorage.removeItem(storageKey);
+    } else {
+      sessionStorage.setItem(storageKey, JSON.stringify(map));
+    }
+  } catch {
+    // ignore private-mode or quota errors
+  }
+}
+
+function persistDockPrefs(state: FloatingDockState): void {
+  writeSessionBoolMap(FLOATING_DOCK_STORAGE_KEY, state.tuckedByAgent);
+  writeSessionBoolMap(FLOATING_DOCK_PINNED_STORAGE_KEY, state.pinnedOpenByAgent);
+}
+
+/**
+ * Computes the vertical clearance offset (in px, applied via `--aib-pip-clear-y`) so
+ * `SessionPortalPiP` sits cleanly below `AiBrowserFloatingPiP` with zero pixel collision
+ * when both overlay layers are active on the same agent.
+ */
+export function computeSecondaryOverlayOffsetPx(
+  layer: FloatingOverlayLayer | null | undefined,
+): number {
+  if (!layer) return 0;
+  if (layer.aiBrowserCount <= 0 || layer.portalCount <= 0) return 0;
+  const effectiveAibHeight = layer.aiBrowserExpanded
+    ? Math.max(AIB_PIP_COLLAPSED_HEIGHT_PX, Math.round(layer.aiBrowserHeight || 0))
+    : AIB_PIP_COLLAPSED_HEIGHT_PX;
+  const aibTopInPaneBody = AIB_PIP_TOP_IN_MAIN_PX - PANE_HEAD_HEIGHT_PX;
+  const neededTopInPaneBody = aibTopInPaneBody + effectiveAibHeight + SECONDARY_OVERLAY_GAP_PX;
+  return Math.max(0, neededTopInPaneBody - SESSION_PORTAL_BASE_TOP_PX);
+}
+
+/**
+ * Determines whether floating overlays should auto-tuck into the top-right dock capsule.
+ * Never auto-tucks an urgent `agentHandoff` prompt or an overlay the user explicitly pinned open.
+ */
+export function shouldAutoTuckFloatingOverlays(
+  layer: FloatingOverlayLayer | null | undefined,
+  paneWidth?: number | null,
+  opts?: { pinnedOpen?: boolean },
+): boolean {
+  if (!layer) return false;
+  if (layer.urgentHandoff) return false;
+  if (opts?.pinnedOpen) return false;
+  const aiCount = Math.max(0, Math.floor(layer.aiBrowserCount));
+  const portalCount = Math.max(0, Math.floor(layer.portalCount));
+  const total = aiCount + portalCount;
+  if (total === 0) return false;
+  if (total >= MULTI_OVERLAY_AUTO_TUCK_THRESHOLD) return true;
+  if (
+    typeof paneWidth === "number" &&
+    Number.isFinite(paneWidth) &&
+    paneWidth > 0 &&
+    paneWidth < NARROW_PANE_AUTO_TUCK_WIDTH_PX &&
+    aiCount > 0 &&
+    portalCount > 0
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export const floatingDockStore = createStore<FloatingDockState>({
+  tuckedByAgent: readSessionBoolMap(FLOATING_DOCK_STORAGE_KEY),
+  pinnedOpenByAgent: readSessionBoolMap(FLOATING_DOCK_PINNED_STORAGE_KEY),
+  layersByAgent: {},
+});
+
+function layersEqual(a: FloatingOverlayLayer | undefined, b: FloatingOverlayLayer): boolean {
+  if (!a) return false;
+  return (
+    a.aiBrowserCount === b.aiBrowserCount &&
+    a.aiBrowserHeight === b.aiBrowserHeight &&
+    a.aiBrowserExpanded === b.aiBrowserExpanded &&
+    a.portalCount === b.portalCount &&
+    a.urgentHandoff === b.urgentHandoff
+  );
+}
+
+function applyLayerPatch(
+  rawAgentKey: string | null | undefined,
+  patch: Partial<FloatingOverlayLayer>,
+  paneWidth?: number | null,
+): void {
+  const key = normalizeDockKey(rawAgentKey);
+  const prev = floatingDockStore.get();
+  const existing = prev.layersByAgent[key] ?? EMPTY_LAYER;
+  const nextLayer: FloatingOverlayLayer = {
+    aiBrowserCount: Math.max(0, patch.aiBrowserCount ?? existing.aiBrowserCount),
+    aiBrowserHeight: Math.max(0, Math.round(patch.aiBrowserHeight ?? existing.aiBrowserHeight)),
+    aiBrowserExpanded: patch.aiBrowserExpanded ?? existing.aiBrowserExpanded,
+    portalCount: Math.max(0, patch.portalCount ?? existing.portalCount),
+    urgentHandoff: patch.urgentHandoff ?? existing.urgentHandoff,
+  };
+
+  const isEmpty = nextLayer.aiBrowserCount === 0 && nextLayer.portalCount === 0;
+  const nextLayers = { ...prev.layersByAgent };
+  if (isEmpty) {
+    if (!(key in nextLayers)) return;
+    delete nextLayers[key];
+    floatingDockStore.set({
+      ...prev,
+      layersByAgent: nextLayers,
+    });
+    return;
+  }
+
+  let nextTucked = prev.tuckedByAgent;
+  const hasExplicitTuck = key in prev.tuckedByAgent;
+  const pinnedOpen = Boolean(prev.pinnedOpenByAgent[key]);
+
+  if (nextLayer.urgentHandoff && !existing.urgentHandoff && prev.tuckedByAgent[key]) {
+    // Urgent agentHandoff surfaces immediately so the user never misses a takeover request.
+    nextTucked = { ...prev.tuckedByAgent, [key]: false };
+  } else if (
+    !hasExplicitTuck &&
+    shouldAutoTuckFloatingOverlays(nextLayer, paneWidth, { pinnedOpen })
+  ) {
+    nextTucked = { ...prev.tuckedByAgent, [key]: true };
+  }
+
+  if (layersEqual(prev.layersByAgent[key], nextLayer) && nextTucked === prev.tuckedByAgent) {
+    return;
+  }
+
+  nextLayers[key] = nextLayer;
+  const nextState: FloatingDockState = {
+    ...prev,
+    layersByAgent: nextLayers,
+    tuckedByAgent: nextTucked,
+  };
+  floatingDockStore.set(nextState);
+  if (nextTucked !== prev.tuckedByAgent) {
+    persistDockPrefs(nextState);
+  }
+}
+
+/** Registers or updates the active AI Browser / Computer Use floating layer for an agent. */
+export function updateFloatingAiBrowserLayer(
+  agentKey: string | null | undefined,
+  info: {
+    count: number;
+    height: number;
+    expanded: boolean;
+    urgentHandoff: boolean;
+    paneWidth?: number | null;
+  },
+): void {
+  applyLayerPatch(
+    agentKey,
+    {
+      aiBrowserCount: info.count,
+      aiBrowserHeight: info.count > 0 ? info.height : 0,
+      aiBrowserExpanded: info.count > 0 && info.expanded,
+      urgentHandoff: info.count > 0 && info.urgentHandoff,
+    },
+    info.paneWidth,
+  );
+}
+
+/** Clears the AI Browser layer slice when unmounted or switched away from an agent. */
+export function clearFloatingAiBrowserLayer(agentKey: string | null | undefined): void {
+  applyLayerPatch(agentKey, {
+    aiBrowserCount: 0,
+    aiBrowserHeight: 0,
+    aiBrowserExpanded: false,
+    urgentHandoff: false,
+  });
+}
+
+/** Registers or updates the active SessionPortalPiP floating layer for an agent. */
+export function updateFloatingPortalLayer(
+  agentKey: string | null | undefined,
+  info: {
+    count: number;
+    paneWidth?: number | null;
+  },
+): void {
+  applyLayerPatch(
+    agentKey,
+    {
+      portalCount: info.count,
+    },
+    info.paneWidth,
+  );
+}
+
+/** Clears the SessionPortalPiP layer slice when unmounted or switched away from an agent. */
+export function clearFloatingPortalLayer(agentKey: string | null | undefined): void {
+  applyLayerPatch(agentKey, {
+    portalCount: 0,
+  });
+}
+
+/** Explicitly tucks or expands floating overlays for a single agent and persists preference. */
+export function setAgentFloatingTucked(
+  agentKey: string | null | undefined,
+  tucked: boolean,
+): void {
+  const key = normalizeDockKey(agentKey);
+  const prev = floatingDockStore.get();
+  const nextTucked = { ...prev.tuckedByAgent, [key]: tucked };
+  const nextPinned = { ...prev.pinnedOpenByAgent };
+  if (tucked) {
+    delete nextPinned[key];
+  } else {
+    nextPinned[key] = true;
+  }
+  const nextState: FloatingDockState = {
+    ...prev,
+    tuckedByAgent: nextTucked,
+    pinnedOpenByAgent: nextPinned,
+  };
+  floatingDockStore.set(nextState);
+  persistDockPrefs(nextState);
+}
+
+/** Toggles tuck/expand state for a single agent's floating overlays in 1 click. */
+export function toggleTuck(agentKey: string | null | undefined): boolean {
+  const key = normalizeDockKey(agentKey);
+  const currentlyTucked = Boolean(floatingDockStore.get().tuckedByAgent[key]);
+  const nextVal = !currentlyTucked;
+  setAgentFloatingTucked(key, nextVal);
+  return nextVal;
+}
+
+/** Tucks all active floating overlays across every tracked agent off the canvas in 1 click. */
+export function tuckAll(): void {
+  const prev = floatingDockStore.get();
+  const keys = new Set<string>([
+    ...Object.keys(prev.layersByAgent),
+    ...Object.keys(prev.tuckedByAgent),
+  ]);
+  if (keys.size === 0) keys.add(FLOATING_DOCK_WORKSPACE_KEY);
+  const nextTucked: Record<string, boolean> = { ...prev.tuckedByAgent };
+  const nextPinned: Record<string, boolean> = { ...prev.pinnedOpenByAgent };
+  for (const k of keys) {
+    nextTucked[k] = true;
+    delete nextPinned[k];
+  }
+  const nextState: FloatingDockState = {
+    ...prev,
+    tuckedByAgent: nextTucked,
+    pinnedOpenByAgent: nextPinned,
+  };
+  floatingDockStore.set(nextState);
+  persistDockPrefs(nextState);
+}
+
+/** Expands all tracked floating overlays across every agent and pins them open. */
+export function expandAll(): void {
+  const prev = floatingDockStore.get();
+  const keys = new Set<string>([
+    ...Object.keys(prev.layersByAgent),
+    ...Object.keys(prev.tuckedByAgent),
+  ]);
+  const nextTucked: Record<string, boolean> = { ...prev.tuckedByAgent };
+  const nextPinned: Record<string, boolean> = { ...prev.pinnedOpenByAgent };
+  for (const k of keys) {
+    nextTucked[k] = false;
+    nextPinned[k] = true;
+  }
+  const nextState: FloatingDockState = {
+    ...prev,
+    tuckedByAgent: nextTucked,
+    pinnedOpenByAgent: nextPinned,
+  };
+  floatingDockStore.set(nextState);
+  persistDockPrefs(nextState);
+}
+
+const summaryCache = new WeakMap<FloatingDockState, Map<string, FloatingOverlaySummary>>();
+
+/**
+ * Computes a complete overlay summary for a given agent key.
+ * Memoized per `(state, normalizedKey)` so React 19 `useSyncExternalStore` selectors
+ * always observe referentially stable snapshots (`Object.is(prev, next) === true`).
+ */
+export function selectFloatingOverlaySummary(
+  state: FloatingDockState,
+  agentKey: string | null | undefined,
+): FloatingOverlaySummary {
+  const key = normalizeDockKey(agentKey);
+  let byKey = summaryCache.get(state);
+  const cached = byKey?.get(key);
+  if (cached) return cached;
+  const layer = state.layersByAgent[key] ?? EMPTY_LAYER;
+  const totalCount = layer.aiBrowserCount + layer.portalCount;
+  const tucked = Boolean(state.tuckedByAgent[key]);
+  const summary: FloatingOverlaySummary = {
+    agentKey: key,
+    aiBrowserCount: layer.aiBrowserCount,
+    portalCount: layer.portalCount,
+    totalCount,
+    tucked,
+    urgentHandoff: layer.urgentHandoff,
+    secondaryOffsetPx: tucked ? 0 : computeSecondaryOverlayOffsetPx(layer),
+  };
+  if (!byKey) {
+    byKey = new Map();
+    summaryCache.set(state, byKey);
+  }
+  byKey.set(key, summary);
+  return summary;
+}
+
+/** Total simultaneous floating overlays across all active agents. */
+export function countTotalActiveFloatingOverlays(state: FloatingDockState): number {
+  let sum = 0;
+  for (const layer of Object.values(state.layersByAgent)) {
+    sum += Math.max(0, layer.aiBrowserCount) + Math.max(0, layer.portalCount);
+  }
+  return sum;
+}
+
+/** Re-reads persisted tuck/pin preferences from `sessionStorage` (useful for hydration & tests). */
+export function hydrateFloatingDockFromStorage(): void {
+  const prev = floatingDockStore.get();
+  floatingDockStore.set({
+    ...prev,
+    tuckedByAgent: readSessionBoolMap(FLOATING_DOCK_STORAGE_KEY),
+    pinnedOpenByAgent: readSessionBoolMap(FLOATING_DOCK_PINNED_STORAGE_KEY),
+  });
+}
+
+/** Resets in-memory and sessionStorage floating dock state cleanly for unit tests. */
+export function resetFloatingDockForTest(): void {
+  const empty: FloatingDockState = {
+    tuckedByAgent: {},
+    pinnedOpenByAgent: {},
+    layersByAgent: {},
+  };
+  floatingDockStore.set(empty);
+  persistDockPrefs(empty);
+}
