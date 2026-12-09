@@ -1747,6 +1747,20 @@ export interface RpcMethods {
       cdpMethod?: string;
       cdpParams?: Record<string, unknown>;
       waitKind?: "url" | "selector" | "response" | "function" | "load" | "human" | "timeout";
+      /** Lifecycle target for `waitKind: "load"` (`"domcontentloaded" | "load" | "networkidle"`). */
+      loadState?: BrowserLoadState;
+      /** Snapshot verbosity level (`"compact"` default vs `"locator"`). */
+      detail?: "compact" | "locator";
+      /** Authentication requirement when opening/navigating (`"optional"` default vs `"required"`). */
+      auth?: "optional" | "required";
+      /** Optional preview format/quality for `screenshot` (`"png"` default preserves lossless contract). */
+      format?: "png" | "jpeg";
+      quality?: number;
+      /** Optional network list filters (`status` code / `hasPostData`). */
+      status?: number;
+      hasPostData?: boolean;
+      /** Marks a handoff as private authentication/MFA (pauses spectator stream & body recording). */
+      privateAuth?: boolean;
       timeoutMs?: number;
       includeBuffered?: boolean;
       includeBody?: boolean;
@@ -1820,8 +1834,13 @@ export interface RpcMethods {
       documentGeneration?: number;
       profileId?: string;
       profileLabel?: string;
+      authState?: BrowserSpaceAuthState;
       snapshot?: string;
       snapshotId?: string;
+      omittedCount?: number;
+      totalBuffered?: number;
+      truncated?: boolean;
+      timeline?: BrowserTimelineEntry[];
       popups?: Array<{ label: string; targetId: string; url: string }>;
       dialog?: { type: string; message: string; defaultPrompt?: string };
       value?: unknown;
@@ -1864,6 +1883,10 @@ export interface RpcMethods {
       createKey?: string;
       profileMode?: "persistent" | "ephemeral";
       profileId?: string;
+      /** Script action error contract: `"v1"` legacy return-based or `"v2"` fail-fast strict ActionError throws. */
+      scriptApi?: "v1" | "v2";
+      /** Optional host-side auth readiness requirement before first navigation. */
+      auth?: "optional" | "required";
     };
     result: {
       ok: boolean;
@@ -1875,6 +1898,9 @@ export interface RpcMethods {
       durationMs: number;
       timedOut?: boolean;
       error?: string;
+      errorCode?: string;
+      scriptApi?: "v1" | "v2";
+      authState?: BrowserSpaceAuthState;
     };
   };
   /** Built-in AI Browser CDP network inspection (`list`, `body`, `clear`). */
@@ -2089,6 +2115,37 @@ export interface RpcMethods {
 }
 
 export type BrowserSpaceOwnership = "user" | "agentWorking" | "agentHandoff";
+export type BrowserSpaceAuthState = "anonymous" | "opening" | "ready" | "needs_human" | "denied";
+export type BrowserLoadState = "domcontentloaded" | "load" | "networkidle";
+
+export interface BrowserTimelineNetworkItem {
+  method: string;
+  url: string;
+  status?: number;
+  durationMs?: number;
+  failed?: boolean;
+  resourceType?: string;
+}
+
+export interface BrowserTimelineEntry {
+  actionId: string;
+  op: string;
+  page: string;
+  pageEpoch: number;
+  startedAt: number;
+  durationMs: number;
+  ok: boolean;
+  code?: string;
+  error?: string;
+  target?: string;
+  url?: string;
+  frameSeq?: number;
+  ownership: BrowserSpaceOwnership;
+  networkCount: number;
+  networkFailedCount: number;
+  networkSample: BrowserTimelineNetworkItem[];
+  consoleErrors: string[];
+}
 
 export type BrowserActOp =
   | "open"
@@ -2097,6 +2154,8 @@ export type BrowserActOp =
   | "forward"
   | "reload"
   | "snapshot"
+  | "describe"
+  | "timeline"
   | "click"
   | "dblclick"
   | "hover"
@@ -2271,6 +2330,8 @@ export interface BrowserSpaceSummary {
   hostId?: string;
   profileId?: string;
   profileLabel?: string;
+  authState?: BrowserSpaceAuthState;
+  authBlackout?: boolean;
   ownerAgentId?: string;
   revision?: number;
   previewDataUrl?: string;
@@ -2393,6 +2454,16 @@ export interface PortalItem {
   size?: number;
   width?: number;
   height?: number;
+  /** Canonical logical window width in points (decoupled from encoded frame pixels). */
+  logicalWidth?: number;
+  /** Canonical logical window height in points (decoupled from encoded frame pixels). */
+  logicalHeight?: number;
+  /** Backing scale factor (e.g. 2 on macOS Retina) for logical <-> pixel mapping. */
+  displayScale?: number;
+  /** Monotonic geometry generation bumped whenever window identity or logical bounds change. */
+  geometryEpoch?: number;
+  /** Monotonic control generation bumped on takeover/resume/stop/window-rebind to fence stale inputs. */
+  controlEpoch?: number;
   canInteract: boolean;
   streamError?: string;
   transportHint?: "p2p" | "relay";
@@ -2426,6 +2497,14 @@ export interface PortalFramePayload {
   transport?: PortalFrameTransport;
   width: number;
   height: number;
+  /** Canonical logical window width in points (prevents 1x/2x stage zoom oscillation). */
+  logicalWidth?: number;
+  /** Canonical logical window height in points (prevents 1x/2x stage zoom oscillation). */
+  logicalHeight?: number;
+  /** Backing scale factor (e.g. 2 on macOS Retina). */
+  displayScale?: number;
+  /** Geometry epoch matching the producing window/session state. */
+  geometryEpoch?: number;
   url?: string;
   title?: string;
   canGoBack?: boolean;
@@ -2699,6 +2778,7 @@ export {
 
 export {
   buildChoiceSelectKeys,
+  choicesMatchAgentStepList,
   extractAskQuestionAnswers,
   isAskQuestionResultOutput,
   isQuestionToolName,

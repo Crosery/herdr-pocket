@@ -606,7 +606,7 @@ export function synthesizeAndroidElementCursor(opts: {
   });
 }
 
-function detectImageDimensions(buf: Buffer, mime: string): { width: number; height: number } {
+export function detectImageDimensions(buf: Buffer, mime = ""): { width: number; height: number } | null {
   // PNG header: 8-byte signature + IHDR length(4) + "IHDR"(4) + width(4 BE) + height(4 BE)
   if (buf.byteLength >= 24 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
     const w = buf.readUInt32BE(16);
@@ -614,7 +614,7 @@ function detectImageDimensions(buf: Buffer, mime: string): { width: number; heig
     if (w > 0 && h > 0 && w < 16384 && h < 16384) return { width: w, height: h };
   }
   // JPEG SOF0/SOF2 marker scan
-  if ((mime.includes("jpeg") || mime.includes("jpg")) && buf.byteLength >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+  if ((!mime || mime.includes("jpeg") || mime.includes("jpg")) && buf.byteLength >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
     let i = 2;
     while (i + 9 < buf.byteLength) {
       if (buf[i] !== 0xff) {
@@ -633,7 +633,7 @@ function detectImageDimensions(buf: Buffer, mime: string): { width: number; heig
       i += 2 + len;
     }
   }
-  return { width: 1280, height: 800 };
+  return null;
 }
 
 function extractMetaCodeValue(raw: unknown): string | undefined {
@@ -1819,57 +1819,66 @@ export class ComputerUseEngine {
     const label = sanitizeCuActionLabel(tool, args);
 
     // 1. Coordinate-based actions (`x, y` or `from_x, from_y, to_x, to_y`)
+    // NEVER fabricate a 1280x800 fallback when window/screenshot geometry is unknown.
     const refW =
       s.lastObservedImageDims?.width ??
       s.androidScreenshotDims?.width ??
       (s.platform === "macos" && s.mode === "agent-desktop" ? s.displayBounds?.width : undefined) ??
       s.windowBounds?.width ??
       s.androidScreen?.imageWidth ??
-      s.androidScreen?.width ??
-      1280;
+      s.androidScreen?.width;
     const refH =
       s.lastObservedImageDims?.height ??
       s.androidScreenshotDims?.height ??
       (s.platform === "macos" && s.mode === "agent-desktop" ? s.displayBounds?.height : undefined) ??
       s.windowBounds?.height ??
       s.androidScreen?.imageHeight ??
-      s.androidScreen?.height ??
-      800;
+      s.androidScreen?.height;
 
-    if (typeof args.to_x === "number" && typeof args.to_y === "number") {
-      const cursor = normalizeCuCursor({
-        x: args.to_x,
-        y: args.to_y,
-        fromX: typeof args.from_x === "number" ? args.from_x : undefined,
-        fromY: typeof args.from_y === "number" ? args.from_y : undefined,
-        refWidth: refW,
-        refHeight: refH,
-        op: tool,
-        label,
-      });
-      if (cursor) {
-        s.cursor = cursor;
-        s.statusText = label;
-        this.emitChanged(s);
-        return;
+    if (typeof refW === "number" && refW > 0 && typeof refH === "number" && refH > 0) {
+      if (typeof args.to_x === "number" && typeof args.to_y === "number") {
+        const cursor = normalizeCuCursor({
+          x: args.to_x,
+          y: args.to_y,
+          fromX: typeof args.from_x === "number" ? args.from_x : undefined,
+          fromY: typeof args.from_y === "number" ? args.from_y : undefined,
+          refWidth: refW,
+          refHeight: refH,
+          op: tool,
+          label,
+        });
+        if (cursor) {
+          s.cursor = cursor;
+          s.statusText = label;
+          this.emitChanged(s);
+          return;
+        }
       }
-    }
 
-    if (typeof args.x === "number" && typeof args.y === "number") {
-      const cursor = normalizeCuCursor({
-        x: args.x,
-        y: args.y,
-        refWidth: refW,
-        refHeight: refH,
-        op: tool,
-        label,
-      });
-      if (cursor) {
-        s.cursor = cursor;
-        s.statusText = label;
-        this.emitChanged(s);
-        return;
+      if (typeof args.x === "number" && typeof args.y === "number") {
+        const cursor = normalizeCuCursor({
+          x: args.x,
+          y: args.y,
+          refWidth: refW,
+          refHeight: refH,
+          op: tool,
+          label,
+        });
+        if (cursor) {
+          s.cursor = cursor;
+          s.statusText = label;
+          this.emitChanged(s);
+          return;
+        }
       }
+    } else if (
+      (typeof args.x === "number" && typeof args.y === "number") ||
+      (typeof args.to_x === "number" && typeof args.to_y === "number")
+    ) {
+      // Geometry unknown: surface status text only without guessing a bogus cursor position.
+      s.statusText = label;
+      this.emitChanged(s);
+      return;
     }
 
     // 2. Indexed element actions using observed element bounds (e.g. Android `_meta["opencu/elements"]`)
@@ -2308,17 +2317,19 @@ export class ComputerUseEngine {
                   : "image/png";
             const rawBytes = Buffer.from(item.data, "base64");
             const dims = detectImageDimensions(rawBytes, mime);
-            s.lastObservedImageDims = dims;
-            const frame: ComputerUseFrameEvent = {
-              mime,
-              data: item.data,
-              rawBytes,
-              width: dims.width,
-              height: dims.height,
-              at: Date.now(),
-            };
-            s.lastFrame = frame;
-            this.hooks.onSessionFrame?.(s.sessionId, frame);
+            if (dims) {
+              s.lastObservedImageDims = dims;
+              const frame: ComputerUseFrameEvent = {
+                mime,
+                data: item.data,
+                rawBytes,
+                width: dims.width,
+                height: dims.height,
+                at: Date.now(),
+              };
+              s.lastFrame = frame;
+              this.hooks.onSessionFrame?.(s.sessionId, frame);
+            }
           }
         }
 
@@ -2636,19 +2647,21 @@ export class ComputerUseEngine {
       );
       if (r && r.code === 0 && r.stdout.byteLength > 24) {
         const dims = detectImageDimensions(r.stdout, "image/png");
-        const frame: ComputerUseFrameEvent = {
-          mime: "image/png",
-          data: r.stdout.toString("base64"),
-          rawBytes: r.stdout,
-          width: dims.width,
-          height: dims.height,
-          at: Date.now(),
-        };
-        s.lastFrame = frame;
-        if (!s.androidScreen) {
-          s.androidScreen = { width: dims.width, height: dims.height };
+        if (dims) {
+          const frame: ComputerUseFrameEvent = {
+            mime: "image/png",
+            data: r.stdout.toString("base64"),
+            rawBytes: r.stdout,
+            width: dims.width,
+            height: dims.height,
+            at: Date.now(),
+          };
+          s.lastFrame = frame;
+          if (!s.androidScreen) {
+            s.androidScreen = { width: dims.width, height: dims.height };
+          }
+          return frame;
         }
-        return frame;
       }
     }
 
@@ -2671,11 +2684,17 @@ export class ComputerUseEngine {
     }
 
     if (s.platform !== "android") {
-      const targetWindowId =
-        s.platform === "macos" && s.mode === "agent-desktop" && s.displayId
-          ? `display:${s.displayId.replace(/^display:/, "")}`
-          : s.windowId || "screen:0";
-      return { handled: false, delegateToOsCapture: true, targetWindowId };
+      if (s.platform === "macos" && s.mode === "agent-desktop" && s.displayId) {
+        return {
+          handled: false,
+          delegateToOsCapture: true,
+          targetWindowId: `display:${s.displayId.replace(/^display:/, "")}`,
+        };
+      }
+      if (!s.windowId) {
+        throw new Error("目标窗口未绑定或已失联，拒绝将输入扩大到整屏");
+      }
+      return { handled: false, delegateToOsCapture: true, targetWindowId: s.windowId };
     }
 
     if (!s.androidSerial) {

@@ -3735,6 +3735,13 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
         "new-space": { type: "boolean" },
         "profile-mode": { type: "string" },
         "profile-id": { type: "string" },
+        "script-api": { type: "string" },
+        auth: { type: "string" },
+        detail: { type: "string" },
+        format: { type: "string" },
+        quality: { type: "string" },
+        "has-post-data": { type: "boolean" },
+        "private-auth": { type: "boolean" },
       },
     });
   } catch (err) {
@@ -3790,6 +3797,16 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
   }
   const profileMode = profileModeRaw as "persistent" | "ephemeral" | undefined;
   const profileId = values["profile-id"]?.trim() || undefined;
+  const scriptApiRaw = values["script-api"]?.trim();
+  if (scriptApiRaw && scriptApiRaw !== "v1" && scriptApiRaw !== "v2") {
+    fail(`unknown --script-api: ${scriptApiRaw} (expected v1|v2)`, EXIT_USAGE);
+  }
+  const scriptApi = scriptApiRaw as "v1" | "v2" | undefined;
+  const authRaw = values.auth?.trim();
+  if (authRaw && authRaw !== "optional" && authRaw !== "required") {
+    fail(`unknown --auth: ${authRaw} (expected optional|required)`, EXIT_USAGE);
+  }
+  const authMode = authRaw as "optional" | "required" | undefined;
 
   /** Space for generated scripts: --space, else the active / most recent one (never silently create one). */
   const resolveCliSpace = async (): Promise<string> => {
@@ -3997,6 +4014,8 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
       const res = await runBrowserScript({
         script,
         spaceId: values.space,
+        scriptApi: scriptApi ?? "v2",
+        ...(authMode ? { auth: authMode } : {}),
         ...(timeoutMs && Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
         ...(agentKey ? { agentKey } : {}),
         ...(createKey ? { createKey } : {}),
@@ -4191,6 +4210,8 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
       "forward",
       "reload",
       "snapshot",
+      "describe",
+      "timeline",
       "click",
       "dblclick",
       "hover",
@@ -4233,6 +4254,7 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
       ...(values["new-space"] ? { explicitCreate: true } : {}),
       ...(profileMode ? { profileMode } : {}),
       ...(profileId ? { profileId } : {}),
+      ...(authMode ? { auth: authMode } : {}),
     };
     if (op === "open" || op === "navigate") {
       params.url = positionals[1] || "about:blank";
@@ -4244,6 +4266,13 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
         params.root = values.subtree;
       }
       if (values["max-chars"]) params.maxChars = Number(values["max-chars"]);
+      if (values.detail === "compact" || values.detail === "locator") params.detail = values.detail;
+    } else if (op === "describe") {
+      params.target = positionals[1];
+    } else if (op === "timeline") {
+      if (values.limit) params.limit = Number(values.limit);
+    } else if (op === "handoff") {
+      if (values["private-auth"]) params.privateAuth = true;
     } else if (op === "click" || op === "dblclick" || op === "hover") {
       params.target = positionals[1];
     } else if (op === "fill" || op === "type" || op === "select") {
@@ -4270,6 +4299,12 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
     } else if (op === "wait") {
       params.waitKind = (values.kind as typeof params.waitKind) || "load";
       params.value = positionals[1];
+      if (
+        params.waitKind === "load" &&
+        (positionals[1] === "domcontentloaded" || positionals[1] === "load" || positionals[1] === "networkidle")
+      ) {
+        params.loadState = positionals[1];
+      }
       if (values.filter) params.filter = values.filter;
       if (values["include-buffered"]) params.includeBuffered = true;
       if (values["include-body"]) params.includeBody = true;
@@ -4294,11 +4329,15 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
       params.cdpMethod = positionals[1];
       if (positionals[2]) params.cdpParams = JSON.parse(positionals[2]) as Record<string, unknown>;
     } else if (op === "screenshot") {
+      const fmt = values.format === "jpeg" || values.format === "png" ? values.format : undefined;
+      const ext = fmt === "jpeg" ? "jpg" : "png";
       params.path =
         positionals[1] ||
         values["save-as"] ||
-        join(tmpdir(), `herdr-pocket-screenshot-${Date.now()}-${process.pid}.png`);
+        join(tmpdir(), `herdr-pocket-screenshot-${Date.now()}-${process.pid}.${ext}`);
       if (values["full-page"]) params.fullPage = true;
+      if (fmt) params.format = fmt;
+      if (values.quality) params.quality = num(values.quality, "--quality");
     } else if (op === "tabs") {
       const ta = positionals[1] || "list";
       if (ta !== "list" && ta !== "open" && ta !== "switch" && ta !== "close") {
@@ -4320,8 +4359,12 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
       console.log(res.snapshot);
       return;
     }
-    if (res.value !== undefined && (op === "eval" || op === "cdp")) {
+    if (res.value !== undefined && (op === "eval" || op === "cdp" || op === "describe")) {
       console.log(typeof res.value === "string" ? res.value : JSON.stringify(res.value, null, 2));
+      return;
+    }
+    if (res.timeline && op === "timeline") {
+      console.log(JSON.stringify(res.timeline, null, 2));
       return;
     }
     if (res.response) {

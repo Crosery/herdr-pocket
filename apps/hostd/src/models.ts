@@ -1357,8 +1357,16 @@ function parseModelSpeedMeta(clean: string): ParsedModelSpeedMeta {
 interface CatalogIndex {
   byExact: Map<string, AgentModelOption>;
   byMultiSuffix: Map<string, AgentModelOption> | null;
-  /** Maps `baseLeaf` -> earliest index `i` (single entry) or reverse-ordered indices `[..., earliest]` (multi entry). */
-  byBaseLeaf: Map<string, number | number[]>;
+  /** Monomorphic 1-based head index into `nextIdx` (reverse-inserted so traversal is earliest -> latest). */
+  byBaseLeaf: Map<string, number>;
+  /** 1-based next index per catalog entry (`0` = end of bucket chain). */
+  nextIdx: Int32Array;
+  /** Single-slash position for clean `prov/model` entries, or `-1` for complex multi-slash/colon/space entries. */
+  slashPos: Int16Array;
+  /** Precomputed speed tier code (0=normal, 1=fast, 2=ultrafast) for clean single-slash entries. */
+  tierCodes: Uint8Array;
+  /** Precomputed provider base end offset for clean single-slash entries. */
+  provEnds: Int16Array;
   /** Parallel lowercase ids (1 string per catalog item, computed once). */
   lowIds: string[];
 }
@@ -1372,11 +1380,15 @@ function getCatalogIndex(catalog: readonly AgentModelOption[]): CatalogIndex {
   const n = catalog.length;
   const byExact = new Map<string, AgentModelOption>();
   let byMultiSuffix: Map<string, AgentModelOption> | null = null;
-  const byBaseLeaf = new Map<string, number | number[]>();
+  const byBaseLeaf = new Map<string, number>();
+  const nextIdx = new Int32Array(n);
+  const slashPos = new Int16Array(n);
+  const tierCodes = new Uint8Array(n);
+  const provEnds = new Int16Array(n);
   const lowIds = new Array<string>(n);
 
   // Reverse pass: unconditional `.set()` keeps earliest catalog entry in 1 hash probe,
-  // and `byBaseLeaf` stores raw integer indices (zero wrapper objects, zero eager prov slices).
+  // and head-inserting into `nextIdx` yields earliest -> latest order with zero array allocations.
   for (let i = n - 1; i >= 0; i -= 1) {
     const item = catalog[i]!;
     const rawId = item.id;
@@ -1395,20 +1407,37 @@ function getCatalogIndex(catalog: readonly AgentModelOption[]): CatalogIndex {
       low.charCodeAt(0) > 32 &&
       low.charCodeAt(lowLen - 1) > 32
     ) {
+      slashPos[i] = firstSlash;
       const leafStart = firstSlash + 1;
       const leafLen = lowLen - leafStart;
+      let eTier = 0;
       if (leafLen > 5 && low.charCodeAt(lowLen - 1) === 116) {
         if (leafLen > 10 && low.charCodeAt(lowLen - 10) === 45 && low.endsWith("-ultrafast")) {
           baseLeaf = low.slice(leafStart, lowLen - 10);
+          eTier = 2;
         } else if (low.charCodeAt(lowLen - 5) === 45 && low.endsWith("-fast")) {
           baseLeaf = low.slice(leafStart, lowLen - 5);
+          eTier = 1;
         } else {
           baseLeaf = low.slice(leafStart);
         }
       } else {
         baseLeaf = low.slice(leafStart);
       }
+      let provEnd = firstSlash;
+      if (firstSlash > 5 && low.charCodeAt(firstSlash - 1) === 116) {
+        if (firstSlash > 10 && low.charCodeAt(firstSlash - 10) === 45 && low.startsWith("-ultrafast", firstSlash - 10)) {
+          if (eTier === 0) eTier = 2;
+          provEnd = firstSlash - 10;
+        } else if (low.charCodeAt(firstSlash - 5) === 45 && low.startsWith("-fast", firstSlash - 5)) {
+          if (eTier === 0) eTier = 1;
+          provEnd = firstSlash - 5;
+        }
+      }
+      tierCodes[i] = eTier;
+      provEnds[i] = provEnd;
     } else {
+      slashPos[i] = -1;
       let slash = firstSlash;
       while (slash >= 0) {
         if (slash + 1 < lowLen) {
@@ -1423,17 +1452,12 @@ function getCatalogIndex(catalog: readonly AgentModelOption[]): CatalogIndex {
       baseLeaf = parseModelSpeedMeta(clean).baseLeaf;
     }
 
-    const existing = byBaseLeaf.get(baseLeaf);
-    if (existing === undefined) {
-      byBaseLeaf.set(baseLeaf, i);
-    } else if (typeof existing === "number") {
-      byBaseLeaf.set(baseLeaf, [existing, i]);
-    } else {
-      existing.push(i);
-    }
+    const prevHead = byBaseLeaf.get(baseLeaf);
+    if (prevHead !== undefined) nextIdx[i] = prevHead;
+    byBaseLeaf.set(baseLeaf, i + 1);
   }
 
-  const index: CatalogIndex = { byExact, byMultiSuffix, byBaseLeaf, lowIds };
+  const index: CatalogIndex = { byExact, byMultiSuffix, byBaseLeaf, nextIdx, slashPos, tierCodes, provEnds, lowIds };
   catalogIndexCache.set(catalog, { len: n, index });
   return index;
 }
@@ -1457,91 +1481,77 @@ export function findCatalogMatch(rawId: string, catalog: readonly AgentModelOpti
     if (multiSuf !== undefined) return multiSuf;
   }
 
-  const qMeta = parseModelSpeedMeta(q);
-  const bucket = idx.byBaseLeaf.get(qMeta.baseLeaf);
-  if (bucket === undefined) return undefined;
-
   const qLen = q.length;
-  const tier = qMeta.tier;
-  const wantProv = qMeta.providerBase;
-  const wantProvLen = wantProv.length;
-  const wantSuffix = q.indexOf("/") < 0;
-  const lowIds = idx.lowIds;
+  const qSlash = q.indexOf("/");
+  let baseLeaf: string;
+  let tier: SpeedTierCode = 0;
+  let wantProv = "";
+  const wantSuffix = qSlash < 0;
 
-  if (typeof bucket === "number") {
-    const item = catalog[bucket]!;
-    if (tier !== 0) return item;
-    const low = lowIds[bucket]!;
-    const lowLen = low.length;
-    const firstSlash = low.indexOf("/");
-    if (
-      firstSlash > 0 &&
-      firstSlash + 1 < lowLen &&
-      low.indexOf("/", firstSlash + 1) < 0 &&
-      low.indexOf(":") < 0 &&
-      low.charCodeAt(0) > 32 &&
-      low.charCodeAt(lowLen - 1) > 32
-    ) {
-      const leafLen = lowLen - firstSlash - 1;
-      if (wantSuffix && leafLen === qLen && low.endsWith(q)) return item;
-      const eTier =
-        leafLen > 5 && low.charCodeAt(lowLen - 1) === 116 &&
-        ((leafLen > 10 && low.charCodeAt(lowLen - 10) === 45 && low.endsWith("-ultrafast")) ||
-          (low.charCodeAt(lowLen - 5) === 45 && low.endsWith("-fast")))
-          ? 1
-          : firstSlash > 5 && low.charCodeAt(firstSlash - 1) === 116 &&
-              ((firstSlash > 10 && low.charCodeAt(firstSlash - 10) === 45 && low.startsWith("-ultrafast", firstSlash - 10)) ||
-                (low.charCodeAt(firstSlash - 5) === 45 && low.startsWith("-fast", firstSlash - 5)))
-            ? 1
-            : 0;
-      return eTier === 0 ? item : undefined;
+  if (wantSuffix || (qSlash > 0 && qSlash + 1 < qLen && q.indexOf("/", qSlash + 1) < 0)) {
+    const leafStart = wantSuffix ? 0 : qSlash + 1;
+    const leafLen = qLen - leafStart;
+    if (leafLen > 5 && q.charCodeAt(qLen - 1) === 116) {
+      if (leafLen > 10 && q.charCodeAt(qLen - 10) === 45 && q.endsWith("-ultrafast")) {
+        tier = 2;
+        baseLeaf = q.slice(leafStart, qLen - 10);
+      } else if (q.charCodeAt(qLen - 5) === 45 && q.endsWith("-fast")) {
+        tier = 1;
+        baseLeaf = q.slice(leafStart, qLen - 5);
+      } else {
+        baseLeaf = wantSuffix ? q : q.slice(leafStart);
+      }
+    } else {
+      baseLeaf = wantSuffix ? q : q.slice(leafStart);
     }
-    const clean =
-      lowLen > 0 && (low.indexOf(":") >= 0 || low.charCodeAt(0) <= 32 || low.charCodeAt(lowLen - 1) <= 32)
-        ? cleanModelIdLower(item.id)
-        : low;
-    return parseModelSpeedMeta(clean).tier === 0 ? item : undefined;
+    if (!wantSuffix) {
+      let pEnd = qSlash;
+      if (qSlash > 5 && q.charCodeAt(qSlash - 1) === 116) {
+        if (qSlash > 10 && q.charCodeAt(qSlash - 10) === 45 && q.startsWith("-ultrafast", qSlash - 10)) {
+          if (tier === 0) tier = 2;
+          pEnd = qSlash - 10;
+        } else if (q.charCodeAt(qSlash - 5) === 45 && q.startsWith("-fast", qSlash - 5)) {
+          if (tier === 0) tier = 1;
+          pEnd = qSlash - 5;
+        }
+      }
+      wantProv = q.slice(0, pEnd);
+    }
+  } else {
+    const qMeta = parseModelSpeedMeta(q);
+    baseLeaf = qMeta.baseLeaf;
+    tier = qMeta.tier;
+    wantProv = qMeta.providerBase;
   }
+
+  const head = idx.byBaseLeaf.get(baseLeaf);
+  if (head === undefined) return undefined;
+
+  const wantProvLen = wantProv.length;
+  const lowIds = idx.lowIds;
+  const nextIdx = idx.nextIdx;
+  const slashPos = idx.slashPos;
+  const tierCodes = idx.tierCodes;
+  const provEnds = idx.provEnds;
 
   let provAndTierHit: AgentModelOption | undefined;
   let sameTierFallback: AgentModelOption | undefined;
   let provAnyFallback: AgentModelOption | undefined;
 
-  for (let k = bucket.length - 1; k >= 0; k -= 1) {
-    const ci = bucket[k]!;
+  for (let cur = head; cur !== 0; cur = nextIdx[cur - 1]!) {
+    const ci = cur - 1;
     const item = catalog[ci]!;
     const low = lowIds[ci]!;
-    const lowLen = low.length;
-    const firstSlash = low.indexOf("/");
+    const fs = slashPos[ci]!;
     let eTier: SpeedTierCode = 0;
     let provMatch = false;
 
-    if (
-      firstSlash > 0 &&
-      firstSlash + 1 < lowLen &&
-      low.indexOf("/", firstSlash + 1) < 0 &&
-      low.indexOf(":") < 0 &&
-      low.charCodeAt(0) > 32 &&
-      low.charCodeAt(lowLen - 1) > 32
-    ) {
-      const leafLen = lowLen - firstSlash - 1;
-      if (wantSuffix && leafLen === qLen && low.endsWith(q)) return item;
-      if (leafLen > 5 && low.charCodeAt(lowLen - 1) === 116) {
-        if (leafLen > 10 && low.charCodeAt(lowLen - 10) === 45 && low.endsWith("-ultrafast")) eTier = 2;
-        else if (low.charCodeAt(lowLen - 5) === 45 && low.endsWith("-fast")) eTier = 1;
-      }
-      let provEnd = firstSlash;
-      if (firstSlash > 5 && low.charCodeAt(firstSlash - 1) === 116) {
-        if (firstSlash > 10 && low.charCodeAt(firstSlash - 10) === 45 && low.startsWith("-ultrafast", firstSlash - 10)) {
-          if (eTier === 0) eTier = 2;
-          provEnd = firstSlash - 10;
-        } else if (low.charCodeAt(firstSlash - 5) === 45 && low.startsWith("-fast", firstSlash - 5)) {
-          if (eTier === 0) eTier = 1;
-          provEnd = firstSlash - 5;
-        }
-      }
-      provMatch = wantProvLen > 0 && provEnd === wantProvLen && low.startsWith(wantProv);
+    if (fs >= 0) {
+      if (wantSuffix && low.length - fs - 1 === qLen && low.endsWith(q)) return item;
+      eTier = tierCodes[ci]! as SpeedTierCode;
+      provMatch = wantProvLen > 0 && provEnds[ci]! === wantProvLen && low.startsWith(wantProv);
     } else {
+      const lowLen = low.length;
       const clean =
         lowLen > 0 && (low.indexOf(":") >= 0 || low.charCodeAt(0) <= 32 || low.charCodeAt(lowLen - 1) <= 32)
           ? cleanModelIdLower(item.id)
@@ -1574,21 +1584,23 @@ export function findCatalogMatch(rawId: string, catalog: readonly AgentModelOpti
   if (provAndTierHit !== undefined) return provAndTierHit;
   if (sameTierFallback !== undefined) return sameTierFallback;
   if (tier !== 0) {
-    if (provAnyFallback !== undefined) return provAnyFallback;
-    return catalog[bucket[bucket.length - 1]!];
+    return provAnyFallback ?? catalog[head - 1];
   }
   return undefined;
 }
 
-// Pre-warm V8 bytecode for the hot catalog index/match path at module load (GC'd immediately via WeakMap).
+// Pre-warm V8 bytecode & inline caches for the hot catalog index/match path at module load (GC'd immediately via WeakMap).
 {
   const warm: readonly AgentModelOption[] = [
     { id: "a/b", label: "a/b", provider: "a", source: "catalog" },
     { id: "a/b-fast", label: "a/b-fast", provider: "a", source: "catalog" },
+    { id: "c/b-ultrafast", label: "c/b-ultrafast", provider: "c", source: "catalog" },
   ];
-  findCatalogMatch("a/b", warm);
-  findCatalogMatch("b-fast", warm);
-  findCatalogMatch("a/b-ultrafast", warm);
+  for (let w = 0; w < 24; w += 1) {
+    findCatalogMatch("a/b", warm);
+    findCatalogMatch("b-fast", warm);
+    findCatalogMatch("a/b-ultrafast", warm);
+  }
 }
 
 const SESSION_JSONL_CACHE_TTL_MS = 5 * 60_000;

@@ -478,7 +478,29 @@ const IDLE_SHUTDOWN_MS = 180_000;
 export const MAX_NETWORK_ENTRIES = 1000;
 export const DEFAULT_MAX_BODY_CHARS = 2 * 1024 * 1024;
 export const MAX_BODY_CHARS_HARD_CAP = 16 * 1024 * 1024;
+/** Continuous quiet window for `waitForLoadState("networkidle")` (Playwright-aligned). */
+export const NETWORK_IDLE_QUIET_MS = 500;
+/** Max unused anonymous blank BrowserContext+Target pairs kept pre-warmed for ephemeral spaces. */
+export const MAX_WARM_ANONYMOUS_CONTEXTS = 2;
 const BINARY_DISCOVERY_TTL_MS = 15_000;
+const SENSITIVE_QUERY_KEY_RE = /^(?:token|access_token|id_token|refresh_token|auth|authorization|key|api_key|apikey|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|code|secret|password|pwd|session|sid|ticket|jwt|cookie)$/i;
+
+/** Strips sensitive query parameters from a URL for safe timeline / snapshot / telemetry display. */
+export function sanitizeNetworkUrl(rawUrl: string): string {
+  if (!rawUrl) return "";
+  try {
+    const u = new URL(rawUrl);
+    if (!u.search) return u.toString();
+    const kept = new URLSearchParams();
+    for (const [k, v] of u.searchParams.entries()) {
+      kept.append(k, SENSITIVE_QUERY_KEY_RE.test(k) ? "[redacted]" : v);
+    }
+    u.search = kept.toString();
+    return u.toString();
+  } catch {
+    return rawUrl.split("?")[0] ?? rawUrl;
+  }
+}
 
 export function clampMaxBodyBytes(maxBytes?: number): number {
   if (typeof maxBytes !== "number" || !Number.isFinite(maxBytes) || maxBytes <= 0) {
@@ -1065,9 +1087,19 @@ export class CdpSession {
   private latestFrame: PortalFramePayload | null = null;
   private listeners = new Set<(frame: PortalFramePayload) => void>();
   private loadResolvers = new Set<() => void>();
+  private domContentResolvers = new Set<() => void>();
+  private loadErrorWaiters = new Set<(err: Error) => void>();
   private postLoadTimer: NodeJS.Timeout | null = null;
   private captureInflight: Promise<PortalFramePayload | null> | null = null;
+  private screenshotInflight = new Map<string, Promise<string>>();
   private captureQueue: Promise<void> = Promise.resolve();
+  private mainFrameId: string | null = null;
+  docGeneration = 1;
+  private domContentLoadedGen = 0;
+  private loadEventGen = 0;
+  private inflightRequests = new Map<string, { url: string; resourceType?: string; startedAt: number }>();
+  private inflightChangeListeners = new Set<() => void>();
+  private authBlackout = false;
   private screencastMaxW = VIEWPORT_W;
   private screencastQuality = 68;
   private screencastActive = false;
@@ -1344,16 +1376,84 @@ export class CdpSession {
     return this.networkEntries.length;
   }
 
-  listNetwork(opts?: { filter?: string; resourceTypes?: string[]; limit?: number }): BrowserNetworkEntry[] {
+  listNetwork(opts?: {
+    filter?: string;
+    resourceTypes?: string[];
+    method?: string;
+    status?: number;
+    hasPostData?: boolean;
+    limit?: number;
+  }): BrowserNetworkEntry[] {
+    return this.listNetworkWithMeta(opts).requests;
+  }
+
+  listNetworkWithMeta(opts?: {
+    filter?: string;
+    resourceTypes?: string[];
+    method?: string;
+    status?: number;
+    hasPostData?: boolean;
+    limit?: number;
+  }): {
+    requests: BrowserNetworkEntry[];
+    totalBuffered: number;
+    totalMatched: number;
+    truncated: boolean;
+  } {
     const types = opts?.resourceTypes?.length
       ? new Set(opts.resourceTypes.map((t) => t.trim().toLowerCase()))
       : null;
+    const wantMethod = opts?.method?.trim().toUpperCase();
     const filtered = this.networkEntries.filter((e) => {
       if (types && !types.has((e.resourceType ?? "other").toLowerCase())) return false;
+      if (wantMethod && e.method.toUpperCase() !== wantMethod) return false;
+      if (opts?.status !== undefined && e.status !== opts.status) return false;
+      if (opts?.hasPostData === true && !e.postData) return false;
+      if (opts?.hasPostData === false && Boolean(e.postData)) return false;
       return matchUrlFilter(e.url, opts?.filter);
     });
     const limit = Math.max(1, Math.min(MAX_NETWORK_ENTRIES, opts?.limit ?? 120));
-    return filtered.slice(-limit).map((e) => ({ ...e }));
+    const slice = filtered.slice(-limit).map((e) => ({ ...e }));
+    return {
+      requests: slice,
+      totalBuffered: this.networkEntries.length,
+      totalMatched: filtered.length,
+      truncated: filtered.length > slice.length,
+    };
+  }
+
+  setAuthBlackout(enabled: boolean): void {
+    this.authBlackout = Boolean(enabled);
+  }
+
+  isAuthBlackout(): boolean {
+    return this.authBlackout;
+  }
+
+  hasActiveWatchers(): boolean {
+    return this.listeners.size > 0;
+  }
+
+  getFrameSeq(): number {
+    return this.seq;
+  }
+
+  getNetworkSeq(): number {
+    return this.networkSeq;
+  }
+
+  getNetworkSinceSeq(sinceSeq: number): BrowserNetworkEntry[] {
+    const out: BrowserNetworkEntry[] = [];
+    for (let i = this.networkEntries.length - 1; i >= 0; i -= 1) {
+      const e = this.networkEntries[i]!;
+      if (e.seq <= sinceSeq) break;
+      out.push({ ...e });
+    }
+    return out.reverse();
+  }
+
+  getInflightRequestsSnapshot(): Array<{ url: string; resourceType?: string; startedAt: number }> {
+    return [...this.inflightRequests.values()];
   }
 
   clearNetwork(): void {
@@ -1366,6 +1466,9 @@ export class CdpSession {
     requestId: string,
     opts?: { maxBytes?: number; saveAs?: string },
   ): Promise<BrowserNetworkBodyResult> {
+    if (this.authBlackout) {
+      throw new Error("当前正处于私密登录/认证交接期间，已暂停读取网络响应体");
+    }
     const meta = this.networkById.get(requestId);
     const res = await this.cdp("Network.getResponseBody", { requestId });
     const rawBody = typeof res?.body === "string" ? res.body : "";
@@ -1492,20 +1595,219 @@ export class CdpSession {
   }
 
   private emitFrame(frame: PortalFramePayload): void {
+    if (this.authBlackout) return;
     this.latestFrame = frame;
     for (const cb of this.listeners) cb(frame);
   }
 
+  private notifyInflightChanged(): void {
+    for (const cb of this.inflightChangeListeners) cb();
+  }
+
+  private signalDomContentLoaded(): void {
+    this.domContentLoadedGen = Math.max(this.domContentLoadedGen, this.docGeneration);
+    for (const fn of this.domContentResolvers) fn();
+    this.domContentResolvers.clear();
+  }
+
   private signalLoaded(): void {
+    this.domContentLoadedGen = Math.max(this.domContentLoadedGen, this.docGeneration);
+    this.loadEventGen = Math.max(this.loadEventGen, this.docGeneration);
+    for (const fn of this.domContentResolvers) fn();
+    this.domContentResolvers.clear();
     for (const fn of this.loadResolvers) fn();
     this.loadResolvers.clear();
-    if (this.closed) return;
+    if (this.closed || this.listeners.size === 0) return;
     if (this.postLoadTimer) clearTimeout(this.postLoadTimer);
     this.postLoadTimer = setTimeout(() => {
       this.postLoadTimer = null;
-      if (!this.closed) void this.captureOnce(true);
+      if (!this.closed && this.listeners.size > 0) void this.captureOnce(true);
     }, 120);
     this.postLoadTimer.unref?.();
+  }
+
+  /**
+   * Document-generation aware `waitForLoadState("domcontentloaded" | "load" | "networkidle")`:
+   * - Subscribes BEFORE probing `document.readyState` (zero race between check and event).
+   * - Returns immediately (0 ms) when the current document already satisfies `"domcontentloaded"` / `"load"`.
+   * - NEVER silently resolves on timeout or session close (always rejects with structured context).
+   * - Tracks `"networkidle"` via independent frame-scoped in-flight HTTP set (excluding WebSocket & SSE)
+   *   over a continuous `NETWORK_IDLE_QUIET_MS` quiet window without arbitrarily dropping normal long-polling.
+   */
+  async waitForLoadState(
+    state: "domcontentloaded" | "load" | "networkidle" = "load",
+    timeoutMs = 15_000,
+  ): Promise<{ state: "domcontentloaded" | "load" | "networkidle"; documentGeneration: number; immediate: boolean }> {
+    const safeTimeout = Math.max(50, Math.min(60_000, Math.round(timeoutMs)));
+    if (this.closed) {
+      throw new Error("浏览器页面已关闭，无法等待页面加载状态");
+    }
+    const startedAt = Date.now();
+
+    const waitForDomOrLoad = async (
+      target: "domcontentloaded" | "load",
+      budgetMs: number,
+    ): Promise<{ documentGeneration: number; immediate: boolean }> => {
+      if (this.closed) throw new Error("浏览器页面已关闭");
+      const targetGen = this.docGeneration;
+      const resolverSet = target === "domcontentloaded" ? this.domContentResolvers : this.loadResolvers;
+      let resolved = false;
+      let resolveWait!: () => void;
+      let rejectWait!: (err: Error) => void;
+      const waitPromise = new Promise<void>((res, rej) => {
+        resolveWait = res;
+        rejectWait = rej;
+      });
+      const cleanup = () => {
+        clearTimeout(timer);
+        resolverSet.delete(onEvent);
+        this.loadErrorWaiters.delete(onError);
+      };
+      const onEvent = () => {
+        if (resolved) return;
+        resolved = true;
+        cleanup();
+        resolveWait();
+      };
+      const onError = (err: Error) => {
+        if (resolved) return;
+        resolved = true;
+        cleanup();
+        rejectWait(err);
+      };
+      const timer = setTimeout(() => {
+        if (resolved) return;
+        resolved = true;
+        cleanup();
+        rejectWait(new Error(`等待页面达到 ${target} 状态超时（${budgetMs}ms，当前 URL：${this.url}）`));
+      }, budgetMs);
+      timer.unref?.();
+
+      // Register waiter BEFORE probing document.readyState so no event can slip in between.
+      resolverSet.add(onEvent);
+      this.loadErrorWaiters.add(onError);
+
+      try {
+        const probe = await this.evalJson<{ readyState?: string; href?: string }>(
+          `(function(){ return { readyState: String(document.readyState || ""), href: String(location.href || "") }; })()`,
+          Math.min(budgetMs, 3_000),
+        ).catch(() => null);
+        if (this.closed) {
+          onError(new Error("浏览器页面已关闭"));
+        } else if (probe) {
+          const rs = probe.readyState || "";
+          const href = probe.href || "";
+          const isStaleAboutBlankWhileNavigating =
+            this.isLoading && href === "about:blank" && Boolean(this.url && this.url !== "about:blank");
+          const satisfied =
+            !isStaleAboutBlankWhileNavigating &&
+            (target === "domcontentloaded"
+              ? rs === "interactive" || rs === "complete"
+              : rs === "complete") &&
+            this.docGeneration === targetGen;
+          if (satisfied) {
+            if (!resolved) {
+              resolved = true;
+              cleanup();
+              resolveWait();
+            }
+            return { documentGeneration: this.docGeneration, immediate: true };
+          }
+        }
+      } catch {
+        // fall through to waiter
+      }
+
+      await waitPromise;
+      return { documentGeneration: this.docGeneration, immediate: false };
+    };
+
+    if (state === "domcontentloaded" || state === "load") {
+      const r = await waitForDomOrLoad(state, safeTimeout);
+      return { state, documentGeneration: r.documentGeneration, immediate: r.immediate };
+    }
+
+    // `networkidle`: ensure main document reached at least `domcontentloaded`, then wait for continuous quiet window.
+    const dclRes = await waitForDomOrLoad("domcontentloaded", safeTimeout);
+    const remaining = Math.max(50, safeTimeout - (Date.now() - startedAt));
+    if (this.closed) throw new Error("浏览器页面已关闭");
+
+    let quietImmediate = this.inflightRequests.size === 0;
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let quietTimer: NodeJS.Timeout | null = null;
+
+      const cleanup = () => {
+        clearTimeout(hardTimer);
+        if (quietTimer) {
+          clearTimeout(quietTimer);
+          quietTimer = null;
+        }
+        this.inflightChangeListeners.delete(onInflightChange);
+        this.loadErrorWaiters.delete(onError);
+      };
+
+      const onError = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const rearmQuiet = () => {
+        if (settled) return;
+        if (quietTimer) {
+          clearTimeout(quietTimer);
+          quietTimer = null;
+        }
+        if (this.inflightRequests.size === 0) {
+          quietTimer = setTimeout(() => {
+            if (settled) return;
+            if (this.inflightRequests.size === 0) {
+              settled = true;
+              cleanup();
+              resolve();
+            }
+          }, NETWORK_IDLE_QUIET_MS);
+          quietTimer.unref?.();
+        } else {
+          quietImmediate = false;
+        }
+      };
+
+      const onInflightChange = () => {
+        rearmQuiet();
+      };
+
+      const hardTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const pending = [...this.inflightRequests.values()];
+        const typeCounts = new Map<string, number>();
+        for (const p of pending) {
+          const t = p.resourceType || "other";
+          typeCounts.set(t, (typeCounts.get(t) ?? 0) + 1);
+        }
+        const summary = [...typeCounts.entries()].map(([k, v]) => `${k}:${v}`).join(", ") || "unknown";
+        reject(
+          new Error(
+            `等待页面达到 networkidle 状态超时（${safeTimeout}ms）：仍有 ${pending.length} 个未完成请求（${summary}）`,
+          ),
+        );
+      }, remaining);
+      hardTimer.unref?.();
+
+      this.inflightChangeListeners.add(onInflightChange);
+      this.loadErrorWaiters.add(onError);
+      rearmQuiet();
+    });
+
+    return {
+      state: "networkidle",
+      documentGeneration: this.docGeneration,
+      immediate: dclRes.immediate && quietImmediate,
+    };
   }
 
   waitForLoadSignal(timeoutMs: number): Promise<void> {
@@ -1664,6 +1966,14 @@ export class CdpSession {
           this.transitionStartedAt = Date.now();
         }
       } else if (msg.method === "Page.frameNavigated" && !msg.params?.frame?.parentId) {
+        const frameId = typeof msg.params?.frame?.id === "string" ? msg.params.frame.id : null;
+        if (frameId) this.mainFrameId = frameId;
+        this.docGeneration += 1;
+        // Main document changed: drop any orphaned inflight request records from the previous document.
+        if (this.inflightRequests.size > 0) {
+          this.inflightRequests.clear();
+          this.notifyInflightChanged();
+        }
         const nextUrl = msg.params?.frame?.url;
         if (typeof nextUrl === "string" && nextUrl && !nextUrl.startsWith("chrome-error://") && nextUrl !== "about:blank") {
           this.url = nextUrl;
@@ -1672,7 +1982,13 @@ export class CdpSession {
           this.transitionStartedAt = Date.now();
         }
         void this.refreshNavState();
-      } else if (msg.method === "Page.loadEventFired" || msg.method === "Page.frameStoppedLoading") {
+      } else if (msg.method === "Page.domContentEventFired") {
+        this.signalDomContentLoaded();
+      } else if (
+        msg.method === "Page.loadEventFired" ||
+        (msg.method === "Page.frameStoppedLoading" &&
+          (!this.mainFrameId || !msg.params?.frameId || msg.params.frameId === this.mainFrameId))
+      ) {
         this.isLoading = false;
         void this.refreshNavState();
         this.signalLoaded();
@@ -1697,21 +2013,33 @@ export class CdpSession {
         if (resourceType === "Document" && !msg.params?.redirectResponse) {
           this.docWatermarkSeq = seq;
         }
+        // Track active HTTP requests for `networkidle` independently of ring-buffer eviction.
+        // Upgraded WebSockets & EventSource streams are excluded; normal XHR/fetch long-polls remain tracked.
+        const rtLower = (resourceType ?? "").toLowerCase();
+        if (rtLower !== "websocket" && rtLower !== "eventsource" && !reqUrl.startsWith("ws://") && !reqUrl.startsWith("wss://")) {
+          this.inflightRequests.set(reqId, { url: sanitizeNetworkUrl(reqUrl), resourceType, startedAt: Date.now() });
+          this.notifyInflightChanged();
+        }
         const entry: BrowserNetworkEntry = {
           requestId: reqId,
           seq,
           method: String(req.method ?? "GET"),
-          url: reqUrl,
+          url: this.authBlackout ? sanitizeNetworkUrl(reqUrl) : reqUrl,
           resourceType,
           startedAt: Date.now(),
           completed: false,
-          requestHeaders: normalizeHeaders(req.headers),
-          ...(typeof req.postData === "string" ? { postData: req.postData.slice(0, 8192) } : {}),
+          ...(this.authBlackout ? {} : { requestHeaders: normalizeHeaders(req.headers) }),
+          ...(!this.authBlackout && typeof req.postData === "string" ? { postData: req.postData.slice(0, 8192) } : {}),
         };
         this.recordNetworkEntry(entry);
       } else if (msg.method === "Network.responseReceived") {
         const reqId = String(msg.params?.requestId ?? "");
         const resp = msg.params?.response ?? {};
+        const mimeLower = String(resp.mimeType ?? "").toLowerCase();
+        // Exclude Server-Sent Events (`text/event-stream`) streams from blocking `networkidle`.
+        if (mimeLower.includes("text/event-stream") && this.inflightRequests.delete(reqId)) {
+          this.notifyInflightChanged();
+        }
         let entry = this.networkById.get(reqId);
         if (!entry) {
           const reqUrl = String(resp.url ?? "");
@@ -1720,7 +2048,7 @@ export class CdpSession {
             requestId: reqId,
             seq: ++this.networkSeq,
             method: "GET",
-            url: reqUrl,
+            url: this.authBlackout ? sanitizeNetworkUrl(reqUrl) : reqUrl,
             resourceType: typeof msg.params?.type === "string" ? msg.params.type : undefined,
             startedAt: Date.now(),
             completed: false,
@@ -1732,15 +2060,23 @@ export class CdpSession {
         entry.mimeType = typeof resp.mimeType === "string" ? resp.mimeType : entry.mimeType;
         if (typeof msg.params?.type === "string" && !entry.resourceType) entry.resourceType = msg.params.type;
         if (resp.fromDiskCache || resp.fromServiceWorker || resp.fromPrefetchCache) entry.fromCache = true;
-        entry.responseHeaders = normalizeHeaders(resp.headers);
+        if (!this.authBlackout) {
+          entry.responseHeaders = normalizeHeaders(resp.headers);
+        }
         entry.durationMs = Math.max(0, Date.now() - entry.startedAt);
         this.notifyNetworkWatchers(entry);
       } else if (msg.method === "Network.requestServedFromCache") {
         const reqId = String(msg.params?.requestId ?? "");
+        if (this.inflightRequests.delete(reqId)) {
+          this.notifyInflightChanged();
+        }
         const entry = this.networkById.get(reqId);
         if (entry) entry.fromCache = true;
       } else if (msg.method === "Network.loadingFinished") {
         const reqId = String(msg.params?.requestId ?? "");
+        if (this.inflightRequests.delete(reqId)) {
+          this.notifyInflightChanged();
+        }
         const entry = this.networkById.get(reqId);
         if (entry) {
           entry.completed = true;
@@ -1752,6 +2088,9 @@ export class CdpSession {
         }
       } else if (msg.method === "Network.loadingFailed") {
         const reqId = String(msg.params?.requestId ?? "");
+        if (this.inflightRequests.delete(reqId)) {
+          this.notifyInflightChanged();
+        }
         const entry = this.networkById.get(reqId);
         if (entry) {
           entry.completed = true;
@@ -1834,8 +2173,10 @@ export class CdpSession {
     }
     if (!isBlankTarget) {
       await this.refreshNavState();
-      if (!opts?.skipInitialNavigate && !opts?.fastOpen) {
-        await this.captureOnce(true);
+      // Decouple spectator screenshot capture from initial connect/navigation latency:
+      // only schedule an async capture when at least one live viewer is subscribed.
+      if (!opts?.skipInitialNavigate && !opts?.fastOpen && this.listeners.size > 0) {
+        void this.captureOnce(true);
       }
     }
   }
@@ -1895,7 +2236,10 @@ export class CdpSession {
     this.url = next;
     await loadWait;
     await this.refreshNavState();
-    await this.captureOnce(true);
+    // Never block scripted goto() on a synchronous spectator screenshot when no viewer is watching.
+    if (this.listeners.size > 0) {
+      void this.captureOnce(true);
+    }
     return { url: this.url, title: this.title };
   }
 
@@ -1909,7 +2253,9 @@ export class CdpSession {
     await this.cdp("Page.reload", {}, timeoutMs);
     await loadWait;
     await this.refreshNavState();
-    await this.captureOnce(true);
+    if (this.listeners.size > 0) {
+      void this.captureOnce(true);
+    }
     return { url: this.url, title: this.title };
   }
 
@@ -2056,21 +2402,63 @@ export class CdpSession {
       });
   }
 
-  async capturePng(opts?: { fullPage?: boolean; clip?: { x: number; y: number; width: number; height: number; scale?: number } }): Promise<string> {
-    return this.enqueueCapture(async () => {
+  async captureScreenshot(opts?: {
+    format?: "png" | "jpeg";
+    quality?: number;
+    fullPage?: boolean;
+    clip?: { x: number; y: number; width: number; height: number; scale?: number };
+  }): Promise<string> {
+    const format: "png" | "jpeg" = opts?.format === "jpeg" ? "jpeg" : "png";
+    const quality =
+      format === "jpeg"
+        ? Math.min(95, Math.max(35, Math.round(typeof opts?.quality === "number" ? opts.quality : 78)))
+        : undefined;
+    const clipNorm = opts?.clip
+      ? {
+          x: opts.clip.x,
+          y: opts.clip.y,
+          width: opts.clip.width,
+          height: opts.clip.height,
+          scale: Math.max(0.1, Math.min(4, opts.clip.scale ?? 1)),
+        }
+      : undefined;
+    // Coalesce concurrent in-flight captures ONLY when format, viewport, DPR, clip, and document/frame generation match identically.
+    const coalesceKey = [
+      format,
+      quality ?? "",
+      opts?.fullPage ? "1" : "0",
+      clipNorm ? `${clipNorm.x},${clipNorm.y},${clipNorm.width},${clipNorm.height},${clipNorm.scale}` : "",
+      `${this.viewportW}x${this.viewportH}@${this.viewportDpr}`,
+      `g${this.docGeneration}:f${this.seq}`,
+    ].join("|");
+    const inflight = this.screenshotInflight.get(coalesceKey);
+    if (inflight) return inflight;
+
+    const run = this.enqueueCapture(async () => {
       const r = await this.cdp(
         "Page.captureScreenshot",
         {
-          format: "png",
+          format,
+          ...(quality !== undefined ? { quality } : {}),
           fromSurface: true,
           ...(opts?.fullPage ? { captureBeyondViewport: true } : {}),
-          ...(opts?.clip ? { clip: { ...opts.clip, scale: Math.max(0.1, Math.min(4, opts.clip.scale ?? 1)) } } : {}),
+          ...(clipNorm ? { clip: clipNorm } : {}),
         },
         20_000,
       );
       if (typeof r?.data !== "string" || !r.data) throw new Error("截图失败：未返回图像数据");
       return r.data;
+    }).finally(() => {
+      if (this.screenshotInflight.get(coalesceKey) === run) {
+        this.screenshotInflight.delete(coalesceKey);
+      }
     });
+    this.screenshotInflight.set(coalesceKey, run);
+    return run;
+  }
+
+  async capturePng(opts?: { fullPage?: boolean; clip?: { x: number; y: number; width: number; height: number; scale?: number } }): Promise<string> {
+    return this.captureScreenshot({ format: "png", ...opts });
   }
 
   async setFileInputFiles(selector: string, files: string[]): Promise<void> {
@@ -2666,9 +3054,16 @@ export class CdpSession {
       clearTimeout(this.postLoadTimer);
       this.postLoadTimer = null;
     }
-    for (const fn of this.loadResolvers) fn();
-    this.loadResolvers.clear();
     const closeErr = new Error("浏览器已关闭");
+    // Notify error waiters FIRST so strict `waitForLoadState()` rejects instead of resolving via `loadResolvers`.
+    for (const errCb of [...this.loadErrorWaiters]) errCb(closeErr);
+    this.loadErrorWaiters.clear();
+    for (const fn of [...this.loadResolvers]) fn();
+    this.loadResolvers.clear();
+    this.domContentResolvers.clear();
+    this.inflightRequests.clear();
+    this.inflightChangeListeners.clear();
+    this.screenshotInflight.clear();
     for (const p of this.pending.values()) {
       clearTimeout(p.timer);
       p.reject(closeErr);
@@ -2726,22 +3121,29 @@ export class CdpBrowserPool {
   private prunedStale = false;
   private cachedBrowserUa: { cleanUa: string; userAgentMetadata: ChromiumClientHintsMetadata } | null = null;
   private standbySessions: CdpSession[] = [];
+  private ephemeralStandbyPool: Array<{ browserContextId: string; session: CdpSession }> = [];
+  private ephemeralStandbyWarming: Promise<void> | null = null;
+  private ephemeralStandbyRefillTimer: NodeJS.Timeout | null = null;
   private standbyTargetIds = new Set<string>();
   private creatingStandbyCount = 0;
   private standbyWarming: Promise<void> | null = null;
   private standbyRefillTimer: NodeJS.Timeout | null = null;
+  private readonly isPersistentRuntime: boolean;
   private popupListeners = new Set<(info: PopupTargetInfo) => void>();
   private destroyedListeners = new Set<(targetId: string) => void>();
 
   constructor(
     profileRoot = join(stateDir(), "portal-chrome"),
-    opts?: { preferHeadlessShell?: boolean; persistentProfile?: boolean },
+    opts?: { preferHeadlessShell?: boolean; persistentProfile?: boolean; profileSubdir?: string },
   ) {
     this.profileRoot = profileRoot;
     this.preferHeadlessShell = opts?.preferHeadlessShell !== false;
-    this.runtimeDir = opts?.persistentProfile
-      ? join(this.profileRoot, "ai-profile")
-      : join(this.profileRoot, `runtime-${process.pid}`);
+    this.isPersistentRuntime = Boolean(opts?.persistentProfile || opts?.profileSubdir);
+    this.runtimeDir = opts?.profileSubdir
+      ? join(this.profileRoot, opts.profileSubdir)
+      : opts?.persistentProfile
+        ? join(this.profileRoot, "ai-profile")
+        : join(this.profileRoot, `runtime-${process.pid}`);
   }
 
   onPopupCreated(cb: (info: PopupTargetInfo) => void): () => void {
@@ -2930,12 +3332,25 @@ export class CdpBrowserPool {
       clearTimeout(this.standbyRefillTimer);
       this.standbyRefillTimer = null;
     }
+    if (this.ephemeralStandbyRefillTimer) {
+      clearTimeout(this.ephemeralStandbyRefillTimer);
+      this.ephemeralStandbyRefillTimer = null;
+    }
     const list = this.standbySessions.splice(0);
     for (const s of list) {
       this.standbyTargetIds.delete(s.targetId);
       s.close();
       if (closeRemoteTargets) {
         void this.browserCdpRaw("Target.closeTarget", { targetId: s.targetId }).catch(() => {});
+      }
+    }
+    const ephList = this.ephemeralStandbyPool.splice(0);
+    for (const item of ephList) {
+      this.standbyTargetIds.delete(item.session.targetId);
+      item.session.close();
+      if (closeRemoteTargets) {
+        void this.browserCdpRaw("Target.closeTarget", { targetId: item.session.targetId }).catch(() => {});
+        void this.browserCdpRaw("Target.disposeBrowserContext", { browserContextId: item.browserContextId }).catch(() => {});
       }
     }
     this.standbyTargetIds.clear();
@@ -3375,6 +3790,107 @@ export class CdpBrowserPool {
     this.standbyRefillTimer.unref?.();
   }
 
+  /**
+   * Pre-warms strictly unused anonymous isolated BrowserContext+Target pairs (up to `MAX_WARM_ANONYMOUS_CONTEXTS`)
+   * so ephemeral `taskSpace()` creation claims a fresh context in milliseconds without ever recycling dirty pages.
+   */
+  async warmupEphemeralStandby(): Promise<void> {
+    if (this.attachedExternalCef) return;
+    const liveCount = this.ephemeralStandbyPool.filter((e) => !e.session.closed).length;
+    if (liveCount >= MAX_WARM_ANONYMOUS_CONTEXTS) return;
+    if (this.ephemeralStandbyWarming) return this.ephemeralStandbyWarming;
+    if (!this.browserWs || this.browserWs.readyState !== WebSocket.OPEN || !this.browserHost) return;
+
+    const task = (async () => {
+      this.creatingStandbyCount += 1;
+      let ctxId: string | undefined;
+      let targetId: string | undefined;
+      try {
+        const ctxRes = (await this.browserCdpRaw("Target.createBrowserContext", {
+          disposeOnDetach: true,
+        })) as { browserContextId?: string };
+        ctxId = ctxRes?.browserContextId;
+        if (!ctxId) return;
+        const created = (await this.browserCdpRaw("Target.createTarget", {
+          url: "about:blank",
+          browserContextId: ctxId,
+        })) as { targetId?: string };
+        targetId = created?.targetId;
+        if (!targetId) {
+          void this.browserCdpRaw("Target.disposeBrowserContext", { browserContextId: ctxId }).catch(() => {});
+          return;
+        }
+        this.standbyTargetIds.add(targetId);
+        const isSoftware = Boolean(this.browserBinPath && /headless[_-]?shell/i.test(this.browserBinPath));
+        const session = new CdpSession(`__ephemeral_standby__-${targetId}`, targetId, "about:blank", ctxId, isSoftware);
+        try {
+          await this.connectSessionFast(session, targetId, {
+            skipInitialNavigate: true,
+            windowBoundsResize: (w, h) => this.syncTargetWindowBounds(targetId!, w, h),
+          });
+          if (!this.browserWs || this.browserWs.readyState !== WebSocket.OPEN || session.closed) {
+            this.standbyTargetIds.delete(targetId);
+            session.close();
+            void this.browserCdpRaw("Target.closeTarget", { targetId }).catch(() => {});
+            void this.browserCdpRaw("Target.disposeBrowserContext", { browserContextId: ctxId }).catch(() => {});
+            return;
+          }
+          this.ephemeralStandbyPool.push({ browserContextId: ctxId, session });
+        } catch {
+          this.standbyTargetIds.delete(targetId);
+          session.close();
+          void this.browserCdpRaw("Target.closeTarget", { targetId }).catch(() => {});
+          void this.browserCdpRaw("Target.disposeBrowserContext", { browserContextId: ctxId }).catch(() => {});
+        }
+      } catch {
+        if (targetId) this.standbyTargetIds.delete(targetId);
+        if (ctxId) void this.browserCdpRaw("Target.disposeBrowserContext", { browserContextId: ctxId }).catch(() => {});
+      } finally {
+        this.creatingStandbyCount = Math.max(0, this.creatingStandbyCount - 1);
+      }
+    })().finally(() => {
+      if (this.ephemeralStandbyWarming === task) this.ephemeralStandbyWarming = null;
+    });
+    this.ephemeralStandbyWarming = task;
+    return task;
+  }
+
+  /** Schedules a debounced background refill of the unused-only anonymous blank context warm pool. */
+  scheduleEphemeralStandbyRefill(delayMs = 250): void {
+    if (this.attachedExternalCef || this.ephemeralStandbyRefillTimer) return;
+    if (this.ephemeralStandbyPool.filter((e) => !e.session.closed).length >= MAX_WARM_ANONYMOUS_CONTEXTS) return;
+    this.ephemeralStandbyRefillTimer = setTimeout(() => {
+      this.ephemeralStandbyRefillTimer = null;
+      void this.warmupEphemeralStandby().catch(() => {});
+    }, delayMs);
+    this.ephemeralStandbyRefillTimer.unref?.();
+  }
+
+  /**
+   * One-shot claim of a strictly unused pre-warmed anonymous BrowserContext+Target pair.
+   * Never recycles a used page and never returns a default/persistent context.
+   */
+  claimEphemeralStandby(portalId: string): { browserContextId: string; session: CdpSession } | null {
+    while (this.ephemeralStandbyPool.length > 0) {
+      const entry = this.ephemeralStandbyPool.shift()!;
+      this.standbyTargetIds.delete(entry.session.targetId);
+      if (entry.session.closed) {
+        void this.browserCdpRaw("Target.disposeBrowserContext", { browserContextId: entry.browserContextId }).catch(() => {});
+        continue;
+      }
+      entry.session.rebindPortalId(portalId);
+      this.sessions.set(portalId, entry.session);
+      this.sessionsByTargetId.set(entry.session.targetId, entry.session);
+      this.scheduleEphemeralStandbyRefill();
+      return entry;
+    }
+    return null;
+  }
+
+  getEphemeralStandbyCount(): number {
+    return this.ephemeralStandbyPool.filter((e) => !e.session.closed).length;
+  }
+
   private claimStandbySession(portalId: string): CdpSession | null {
     while (this.standbySessions.length > 0) {
       const s = this.standbySessions.shift()!;
@@ -3702,7 +4218,7 @@ export class CdpBrowserPool {
         this.idleTimer = null;
         if (this.sessions.size === 0) {
           this.cleanupSharedBrowser(true);
-          if (!this.runtimeDir.endsWith("ai-profile")) {
+          if (!this.isPersistentRuntime) {
             try {
               rmSync(this.runtimeDir, { recursive: true, force: true });
             } catch {
@@ -3729,7 +4245,7 @@ export class CdpBrowserPool {
     this.sessions.clear();
     this.sessionsByTargetId.clear();
     this.cleanupSharedBrowser(true);
-    if (!this.runtimeDir.endsWith("ai-profile")) {
+    if (!this.isPersistentRuntime) {
       try {
         rmSync(this.runtimeDir, { recursive: true, force: true });
       } catch {

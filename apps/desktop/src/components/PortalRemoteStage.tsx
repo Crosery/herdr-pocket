@@ -323,12 +323,24 @@ export function PortalRemoteStage({
         lastCadenceReportAtRef.current = nowMs;
       }
       setHasLiveFrame((prev) => (prev ? prev : true));
-      if (incoming.width > 0 && incoming.height > 0) {
-        liveDimsRef.current = { w: incoming.width, h: incoming.height };
+      const scaleFactor =
+        typeof incoming.displayScale === "number" && Number.isFinite(incoming.displayScale) && incoming.displayScale > 0
+          ? incoming.displayScale
+          : 1;
+      const layoutW =
+        typeof incoming.logicalWidth === "number" && incoming.logicalWidth > 0
+          ? Math.round(incoming.logicalWidth * scaleFactor)
+          : incoming.width;
+      const layoutH =
+        typeof incoming.logicalHeight === "number" && incoming.logicalHeight > 0
+          ? Math.round(incoming.logicalHeight * scaleFactor)
+          : incoming.height;
+      if (layoutW > 0 && layoutH > 0) {
+        liveDimsRef.current = { w: layoutW, h: layoutH };
         setLiveDims((prev) =>
-          prev.w === incoming.width && prev.h === incoming.height
+          prev.w === layoutW && prev.h === layoutH
             ? prev
-            : { w: incoming.width, h: incoming.height },
+            : { w: layoutW, h: layoutH },
         );
       }
 

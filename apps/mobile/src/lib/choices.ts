@@ -1,4 +1,5 @@
 import {
+  choicesMatchAgentStepList,
   isAskQuestionResultOutput,
   isQuestionToolName,
   normalizeChoiceLabel,
@@ -171,7 +172,12 @@ export function buildMobileAskState(params: {
   const hasInteractiveChoices = hasQuestionInteraction || hasPermissionOrAuthChoices;
   const interactionChoices =
     hasInteractiveChoices && Array.isArray(interaction?.choices) ? interaction.choices : [];
-  const effectiveChoices = liveChoices.length > 0 ? liveChoices : interactionChoices;
+  const rawEffectiveChoices = liveChoices.length > 0 ? liveChoices : interactionChoices;
+  // Never mistake the agent's own rendered progress checklist (`update_steps` / `TodoWrite`) for a confirmation prompt.
+  const effectiveChoices =
+    !openCall && !hasPermissionOrAuthChoices && choicesMatchAgentStepList(events, rawEffectiveChoices)
+      ? []
+      : rawEffectiveChoices;
 
   const statusAllows =
     agent.status === "blocked" ||

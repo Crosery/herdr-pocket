@@ -5,12 +5,14 @@ import {
   Clock,
   Compass,
   ExternalLink,
+  Eye,
   FileCode2,
   FolderSearch,
   Globe,
   Hand,
   Maximize2,
   Monitor,
+  MousePointer,
   OctagonX,
   Play,
   RefreshCw,
@@ -20,12 +22,14 @@ import {
 import type { Agent, BrowserSpaceOwnership, PortalInputAction, PortalItem } from "@herdr-pocket/protocol";
 import { COMPUTER_USE_UPSTREAM_REPO, formatComputerUseModeLabel } from "../lib/aiBrowserPip";
 import { openExternalUrl } from "../lib/bridge";
+import { useLocalHostDeviceId } from "../lib/fonts";
 import {
   canSendPortalInputForItem,
   capturePortalFrameOnce,
   closePortalSurface,
   formatPortalDisplayTitle,
   portalStore,
+  resolvePortalLocalControlPolicy,
   sendPortalInput,
   subscribeAgentPortalUpdates,
   subscribePortalFrames,
@@ -73,10 +77,12 @@ export function PortalTabPane({
   onExpandModal: (portalId: string, hostId: string) => void;
 }) {
   const toast = useToast();
+  const localHostId = useLocalHostDeviceId();
+  const isRemoteHost = !localHostId || hostId !== localHostId;
   const itemsById = portalStore.use((s) => s.itemsById);
   const framesById = portalStore.use((s) => s.framesById);
   const openedAtById = portalStore.use((s) => s.openedAtById);
-  const [controlMode] = useState<RemoteControlMode>("pointer");
+  const [controlMode, setControlMode] = useState<RemoteControlMode>("view");
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [retrying, setRetrying] = useState(false);
@@ -125,13 +131,32 @@ export function PortalTabPane({
     return () => clearTimeout(t);
   }, [cu?.cursor?.at, cu?.ownership]);
 
+  const controlPolicy = useMemo(
+    () =>
+      resolvePortalLocalControlPolicy({
+        isRemoteHost,
+        item: active,
+        narrowViewport: typeof window !== "undefined" && window.innerWidth < 720,
+      }),
+    [active?.computerUse?.mode, active?.computerUse?.platform, active?.kind, isRemoteHost],
+  );
+
+  useEffect(() => {
+    setControlMode(controlPolicy.defaultControlMode);
+  }, [active?.id, controlPolicy.defaultControlMode]);
+
   useEffect(() => {
     if (!active || !active.canInteract) return;
     return subscribePortalFrames(active.hostId, active.id, { fps: 30, maxWidth: 1440, quality: 68, showCursor: true });
   }, [active?.canInteract, active?.hostId, active?.id]);
 
+  const effectiveControlMode: RemoteControlMode = !cu || cu.ownership === "user" ? controlMode : "view";
+
   const handleSendInput = (input: PortalInputAction) => {
     if (!active || !canSendPortalInputForItem(active, input)) return;
+    if (effectiveControlMode === "view" && input.type !== "ack" && input.type !== "config" && input.type !== "promptPermission") {
+      return;
+    }
     return sendPortalInput(active.hostId, active.id, input).catch(() => {});
   };
 
@@ -198,7 +223,6 @@ export function PortalTabPane({
   }
 
   const cuModeLabel = cu ? formatComputerUseModeLabel(cu.platform, cu.mode, cu.displayId) : "";
-  const cuInteractive = !cu || cu.ownership === "user";
   const cuStatusLabel = cu
     ? cu.ownership === "stoppedByPerson"
       ? "已紧急停止"
@@ -299,6 +323,21 @@ export function PortalTabPane({
                 <span>会话已人工急停，需重新发起</span>
               </span>
             )}
+            {cu.ownership === "user" && controlPolicy.isLocalPhysicalWindow ? (
+              <PocketButton
+                size="sm"
+                variant={controlMode === "view" ? "soft" : "danger"}
+                title={
+                  controlMode === "view"
+                    ? "当前为本机只读预览（请直接切到目标窗口操作，防止抢实体鼠标）；点击可显式开启本机指针透传"
+                    : "已开启本机指针透传，点击恢复只读预览"
+                }
+                onClick={() => setControlMode((prev) => (prev === "view" ? "pointer" : "view"))}
+              >
+                {controlMode === "view" ? <Eye size={12} /> : <MousePointer size={12} />}
+                <span>{controlMode === "view" ? "本机只读 · 开启透传" : "本机透传中 · 恢复只读"}</span>
+              </PocketButton>
+            ) : null}
             {cu.ownership !== "stoppedByPerson" ? (
               <PocketButton
                 size="sm"
@@ -328,7 +367,7 @@ export function PortalTabPane({
           <PortalRemoteStage
             item={active}
             frame={frame}
-            controlMode={cuInteractive ? controlMode : "view"}
+            controlMode={effectiveControlMode}
             showRemoteCursor={!showCuGhostCursor}
             hasExternalGhostPointer={showCuGhostCursor}
             agentCursorActive={showCuGhostCursor}

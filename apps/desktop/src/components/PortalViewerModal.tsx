@@ -53,6 +53,7 @@ import {
   openPortalSurface,
   portalStore,
   refreshHostPortals,
+  resolvePortalLocalControlPolicy,
   resolvePortalTransport,
   sendPortalInput,
   subscribePortalFrames,
@@ -424,12 +425,16 @@ export function PortalViewerModal({
 
   useEffect(() => {
     if (!open || !item) return;
-    if (!isRemoteHost && item.kind === "window" && item.computerUse?.platform !== "android" && item.computerUse?.mode !== "agent-desktop") {
-      // Viewing a local OS window inside Pocket on the same computer: default to read-only so pointer moves never warp our own mouse cursor.
+    const policy = resolvePortalLocalControlPolicy({
+      isRemoteHost,
+      item,
+      narrowViewport: typeof window !== "undefined" && window.innerWidth < 720,
+    });
+    if (!isRemoteHost && item.kind === "window" && policy.isLocalPhysicalWindow) {
       setControlMode("view");
-    } else {
-      setControlMode(typeof window !== "undefined" && window.innerWidth < 720 ? "trackpad" : "pointer");
+      return;
     }
+    setControlMode(policy.defaultControlMode);
   }, [isRemoteHost, item?.computerUse?.mode, item?.computerUse?.platform, item?.id, item?.kind, open]);
 
   useEffect(() => {

@@ -63,6 +63,8 @@ const MAX_PORTAL_ITEMS = 40;
 const AUTO_DEDUP_MS = 4000;
 const PENDING_WINDOW_INTENT_TTL_MS = 8000;
 const EGO_SPACE_SYNC_MS = 2500;
+/** Duration during which OpenCU's pushed Retina frame acts as the sole primary producer before polling osCapture. */
+const CU_PRIMARY_FRAME_FRESH_MS = 2500;
 const SCREEN_FOREGROUND_THROTTLE_MS = 8000;
 const PROCESS_TREE_MAX_HOPS = 14;
 const XSERVER_APP_RE = /\b(?:vcxsrv|x410|xming|xwin|mobaxterm|msrdc|wslg)\b/i;
@@ -240,6 +242,123 @@ export class PortalManager {
   private aiBrowserNetEmitAt = new Map<string, number>();
   private computerUseEngine: ComputerUseEngine | null = null;
   private cuLastFrames = new Map<string, PortalFramePayload>();
+  private controlEpochByPortal = new Map<string, number>();
+  private geometryEpochByPortal = new Map<string, number>();
+
+  private getControlEpoch(portalId: string): number {
+    return this.controlEpochByPortal.get(portalId) ?? 1;
+  }
+
+  private bumpControlEpoch(portalId: string): number {
+    const next = this.getControlEpoch(portalId) + 1;
+    this.controlEpochByPortal.set(portalId, next);
+    // Any takeover / resume / stop / window-change immediately fences queued pointer moves.
+    this.inputMoveQueued.delete(portalId);
+    const item = this.items.get(portalId);
+    if (item) item.controlEpoch = next;
+    return next;
+  }
+
+  private getGeometryEpoch(portalId: string): number {
+    return this.geometryEpochByPortal.get(portalId) ?? 1;
+  }
+
+  private bumpGeometryEpoch(portalId: string): number {
+    const next = this.getGeometryEpoch(portalId) + 1;
+    this.geometryEpochByPortal.set(portalId, next);
+    this.cuLastFrames.delete(portalId);
+    const item = this.items.get(portalId);
+    if (item) {
+      item.geometryEpoch = next;
+      item.logicalWidth = undefined;
+      item.logicalHeight = undefined;
+      item.displayScale = undefined;
+    }
+    return next;
+  }
+
+  /**
+   * Computes canonical logical/pixel geometry so mixed 2x Retina OpenCU frames (e.g. 1280x936) and
+   * 1x portal captures (e.g. 640x468) never cause stage dimensions to oscillate by 50%.
+   */
+  private applyCanonicalFrameGeometry(
+    item: PortalItem,
+    pixelWidth: number,
+    pixelHeight: number,
+    source: "opencu" | "os_capture",
+  ): {
+    width: number;
+    height: number;
+    logicalWidth: number;
+    logicalHeight: number;
+    displayScale: number;
+    geometryEpoch: number;
+  } {
+    const geometryEpoch = this.getGeometryEpoch(item.id);
+    const prevLogicalW = item.logicalWidth;
+    const prevLogicalH = item.logicalHeight;
+    const prevScale = item.displayScale;
+
+    let logicalWidth = prevLogicalW && prevLogicalW > 0 ? prevLogicalW : pixelWidth;
+    let logicalHeight = prevLogicalH && prevLogicalH > 0 ? prevLogicalH : pixelHeight;
+    let displayScale = prevScale && prevScale > 0 ? prevScale : 1;
+
+    if (prevLogicalW && prevLogicalH) {
+      const prevCanonicalW = Math.round(prevLogicalW * displayScale);
+      const prevCanonicalH = Math.round(prevLogicalH * displayScale);
+      // 1x downsampled capture of an existing 2x Retina window (exact half size within 2px rounding)
+      const isHalfScaleMatch =
+        source === "os_capture" &&
+        Math.abs(pixelWidth * 2 - prevCanonicalW) <= 2 &&
+        Math.abs(pixelHeight * 2 - prevCanonicalH) <= 2;
+      // 2x Retina push upgrading an earlier 1x logical capture
+      const isDoubleScaleUpgrade =
+        source === "opencu" &&
+        Math.abs(pixelWidth - prevLogicalW * 2) <= 2 &&
+        Math.abs(pixelHeight - prevLogicalH * 2) <= 2;
+
+      if (isHalfScaleMatch) {
+        logicalWidth = pixelWidth;
+        logicalHeight = pixelHeight;
+        displayScale = 2;
+      } else if (isDoubleScaleUpgrade) {
+        logicalWidth = prevLogicalW;
+        logicalHeight = prevLogicalH;
+        displayScale = 2;
+      } else if (Math.abs(pixelWidth - prevCanonicalW) > 4 || Math.abs(pixelHeight - prevCanonicalH) > 4) {
+        // Real window resize: adopt new logical dimensions cleanly.
+        logicalWidth = pixelWidth;
+        logicalHeight = pixelHeight;
+        displayScale = 1;
+      }
+    } else if (
+      source === "opencu" &&
+      item.computerUse?.platform === "macos" &&
+      pixelWidth >= 640 &&
+      pixelHeight >= 360 &&
+      pixelWidth % 2 === 0 &&
+      pixelHeight % 2 === 0
+    ) {
+      logicalWidth = pixelWidth / 2;
+      logicalHeight = pixelHeight / 2;
+      displayScale = 2;
+    }
+
+    item.logicalWidth = logicalWidth;
+    item.logicalHeight = logicalHeight;
+    item.displayScale = displayScale;
+    item.geometryEpoch = geometryEpoch;
+    item.width = Math.round(logicalWidth * displayScale);
+    item.height = Math.round(logicalHeight * displayScale);
+    return {
+      width: pixelWidth,
+      height: pixelHeight,
+      logicalWidth,
+      logicalHeight,
+      displayScale,
+      geometryEpoch,
+    };
+  }
 
   constructor(deps: PortalManagerDeps) {
     this.deps = deps;
@@ -458,7 +577,7 @@ export class PortalManager {
             ? `android:${snap.androidSerial || snap.sessionId}`
             : snap.platform === "macos" && snap.mode === "agent-desktop" && snap.displayId
               ? `display:${snap.displayId.replace(/^display:/, "")}`
-              : snap.windowId || "screen:0";
+              : snap.windowId || undefined;
 
         const cuState: PortalComputerUseState = {
           sessionId: snap.sessionId,
@@ -480,6 +599,8 @@ export class PortalManager {
 
         const existing = this.items.get(portalId);
         if (!existing) {
+          const controlEpoch = this.getControlEpoch(portalId);
+          const geometryEpoch = this.getGeometryEpoch(portalId);
           const item: PortalItem = {
             id: portalId,
             hostId: this.deps.hostId(),
@@ -487,7 +608,9 @@ export class PortalManager {
             kind: "window",
             title: nextTitle,
             subtitle: nextSubtitle,
-            windowId: nextWindowId,
+            ...(nextWindowId ? { windowId: nextWindowId } : {}),
+            controlEpoch,
+            geometryEpoch,
             canInteract: true,
             createdAt: snap.createdAt,
             updatedAt: Date.now(),
@@ -499,32 +622,43 @@ export class PortalManager {
           return;
         }
 
+        const prevOwnership = existing.computerUse?.ownership;
+        const prevWindowId = existing.windowId;
         existing.title = nextTitle;
         existing.subtitle = nextSubtitle;
         existing.windowId = nextWindowId;
         if (nextAgentKey) existing.agentKey = nextAgentKey;
         existing.computerUse = cuState;
         existing.updatedAt = Date.now();
+        if (prevOwnership !== cuState.ownership || prevWindowId !== nextWindowId) {
+          this.bumpControlEpoch(portalId);
+        }
+        if (prevWindowId && prevWindowId !== nextWindowId) {
+          this.bumpGeometryEpoch(portalId);
+        }
         this.emitEvent("updated", existing);
       },
       onSessionFrame: (sessionId, rawFrame) => {
         const portalId = `ptl-cu-${sessionId}`;
         const item = this.items.get(portalId);
         if (!item) return;
+        const geom = this.applyCanonicalFrameGeometry(item, rawFrame.width, rawFrame.height, "opencu");
         const frame: PortalFramePayload = {
           portalId,
           seq: ++this.windowSeq,
           mime: rawFrame.mime,
           data: rawFrame.data,
           ...(rawFrame.rawBytes ? { rawBytes: rawFrame.rawBytes, byteLength: rawFrame.rawBytes.byteLength } : {}),
-          width: rawFrame.width,
-          height: rawFrame.height,
+          width: geom.width,
+          height: geom.height,
+          logicalWidth: geom.logicalWidth,
+          logicalHeight: geom.logicalHeight,
+          displayScale: geom.displayScale,
+          geometryEpoch: geom.geometryEpoch,
           title: item.title,
           at: rawFrame.at,
         };
         this.cuLastFrames.set(portalId, frame);
-        item.width = frame.width;
-        item.height = frame.height;
         item.updatedAt = frame.at;
         this.syncItemStreamError(item, undefined);
         this.emitPortalFrame(item, frame);
@@ -780,6 +914,8 @@ export class PortalManager {
       this.aiBrowserSessionByPortal.delete(oldest);
       this.aiBrowserNetEmitAt.delete(oldest);
       this.cuLastFrames.delete(oldest);
+      this.controlEpochByPortal.delete(oldest);
+      this.geometryEpochByPortal.delete(oldest);
       this.autoWindowMeta.delete(oldest);
       this.inputMoveInFlight.delete(oldest);
       this.inputMoveQueued.delete(oldest);
@@ -1065,6 +1201,8 @@ export class PortalManager {
     this.aiBrowserSessionByPortal.delete(portalId);
     this.aiBrowserNetEmitAt.delete(portalId);
     this.cuLastFrames.delete(portalId);
+    this.controlEpochByPortal.delete(portalId);
+    this.geometryEpochByPortal.delete(portalId);
     const existing = this.items.get(portalId);
     this.browser.close(portalId);
     if (!existing) return;
@@ -1153,11 +1291,33 @@ export class PortalManager {
         if (cached) return { frame: cached, item };
         return { frame: null, item };
       }
+      if (item.computerUse) {
+        const curGeomEpoch = this.getGeometryEpoch(portalId);
+        const cachedCu = this.cuLastFrames.get(portalId);
+        // Single primary frame producer: while OpenCU is actively streaming frames in this geometry epoch,
+        // serve its Retina frame directly instead of competing with a second osCapture poll.
+        if (
+          cachedCu &&
+          cachedCu.geometryEpoch === curGeomEpoch &&
+          Date.now() - cachedCu.at <= CU_PRIMARY_FRAME_FRESH_MS
+        ) {
+          this.syncItemStreamError(item, undefined);
+          return { frame: cachedCu, item };
+        }
+        // Window-scoped desktop OpenCU without a bound windowId must NEVER escalate to full-screen "screen:0".
+        if (!item.windowId) {
+          if (cachedCu && cachedCu.geometryEpoch === curGeomEpoch) {
+            this.syncItemStreamError(item, undefined);
+            return { frame: cachedCu, item };
+          }
+          return { frame: null, item };
+        }
+      }
       const cap = await this.capture.captureWindow(item.windowId || "screen:0", opts);
       if (!cap) {
         if (item.computerUse) {
           const cached = this.cuLastFrames.get(portalId);
-          if (cached) {
+          if (cached && cached.geometryEpoch === this.getGeometryEpoch(portalId)) {
             this.syncItemStreamError(item, undefined);
             return { frame: cached, item };
           }
@@ -1171,22 +1331,25 @@ export class PortalManager {
         return { frame: null, item, unchanged: true, nativeSeq: cap.nativeSeq };
       }
       const dataStr = opts?.skipBase64 ? "" : cap.data || (cap.rawBytes ? cap.rawBytes.toString("base64") : "");
+      const geom = this.applyCanonicalFrameGeometry(item, cap.width, cap.height, "os_capture");
       const frame: PortalFramePayload = {
         portalId,
         seq: ++this.windowSeq,
         mime: cap.mime,
         data: dataStr,
         ...(cap.rawBytes ? { rawBytes: cap.rawBytes, byteLength: cap.rawBytes.byteLength } : {}),
-        width: cap.width,
-        height: cap.height,
+        width: geom.width,
+        height: geom.height,
+        logicalWidth: geom.logicalWidth,
+        logicalHeight: geom.logicalHeight,
+        displayScale: geom.displayScale,
+        geometryEpoch: geom.geometryEpoch,
         ...(item.url ? { url: item.url } : {}),
         title: item.title,
         ...(cap.cursorX !== undefined ? { cursorX: cap.cursorX, cursorY: cap.cursorY, cursorVisible: cap.cursorVisible } : {}),
         ...(cap.captureMs !== undefined ? { captureMs: cap.captureMs } : {}),
         at: Date.now(),
       };
-      item.width = cap.width;
-      item.height = cap.height;
       item.updatedAt = frame.at;
       return { frame, item, nativeSeq: cap.nativeSeq };
     }
@@ -1298,18 +1461,29 @@ export class PortalManager {
     this.pokeTimers.set(portalId, t);
   }
 
-  private drainQueuedWindowMove(portalId: string, windowId: string): void {
+  private drainQueuedWindowMove(portalId: string, windowId: string, expectedEpoch: number): void {
     const next = this.inputMoveQueued.get(portalId);
     if (!next) return;
     this.inputMoveQueued.delete(portalId);
+    const liveItem = this.items.get(portalId);
+    // Re-verify controlEpoch, target window identity, and OpenCU ownership immediately before injection
+    // so a stale human move NEVER lands after handback to AI or after switching target windows.
+    if (!liveItem) return;
+    if (this.getControlEpoch(portalId) !== expectedEpoch) return;
+    if (liveItem.windowId && liveItem.windowId !== windowId) return;
+    if (liveItem.computerUse && liveItem.computerUse.ownership !== "user") return;
     this.inputMoveInFlight.add(portalId);
     void this.capture
       .injectInput(windowId, next)
       .catch(() => {})
       .finally(() => {
         this.inputMoveInFlight.delete(portalId);
-        if (this.items.has(portalId) && this.inputMoveQueued.has(portalId)) {
-          this.drainQueuedWindowMove(portalId, windowId);
+        if (
+          this.items.has(portalId) &&
+          this.getControlEpoch(portalId) === expectedEpoch &&
+          this.inputMoveQueued.has(portalId)
+        ) {
+          this.drainQueuedWindowMove(portalId, windowId, expectedEpoch);
         }
       });
   }
@@ -1467,7 +1641,7 @@ export class PortalManager {
       if (item.egoSpace && !item.windowId) {
         throw new Error("当前 EG 浏览器空间暂未关联可操控的独立窗口");
       }
-      let targetWin = item.windowId || "screen:0";
+      let targetWin = item.windowId || (item.computerUse ? "" : "screen:0");
       if (item.computerUse) {
         if (item.computerUse.ownership !== "user") {
           throw new Error("当前桌面操控会话未处于人工接管状态，请先点击「接管」后再操作画面");
@@ -1483,7 +1657,11 @@ export class PortalManager {
             targetWin = routed.targetWindowId;
           }
         }
+        if (!targetWin) {
+          throw new Error("当前目标窗口未绑定或已失联，拒绝向整屏注入输入");
+        }
       }
+      const dispatchEpoch = this.getControlEpoch(portalId);
       if (input.type === "pointer" && (input.action === "move" || input.action === "drag")) {
         if (this.inputMoveInFlight.has(portalId)) {
           this.inputMoveQueued.set(portalId, input);
@@ -1494,8 +1672,12 @@ export class PortalManager {
           await this.capture.injectInput(targetWin, input);
         } finally {
           this.inputMoveInFlight.delete(portalId);
-          if (this.items.has(portalId) && this.inputMoveQueued.has(portalId)) {
-            this.drainQueuedWindowMove(portalId, targetWin);
+          if (
+            this.items.has(portalId) &&
+            this.getControlEpoch(portalId) === dispatchEpoch &&
+            this.inputMoveQueued.has(portalId)
+          ) {
+            this.drainQueuedWindowMove(portalId, targetWin, dispatchEpoch);
           }
         }
         item.updatedAt = Date.now();

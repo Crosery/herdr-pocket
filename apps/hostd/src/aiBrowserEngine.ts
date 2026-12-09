@@ -4,11 +4,14 @@ import { tmpdir } from "node:os";
 import { formatWithOptions } from "node:util";
 import type {
   BrowserCursorOverlay,
+  BrowserLoadState,
   BrowserNetworkBodyResult,
   BrowserNetworkEntry,
+  BrowserSpaceAuthState,
   BrowserSpaceOwnership,
   BrowserSpacePageSummary,
   BrowserSpaceSummary,
+  BrowserTimelineEntry,
   LogLevel,
   PortalFramePayload,
   PortalInputAction,
@@ -22,9 +25,54 @@ import {
   CdpSession,
   clampMaxBodyBytes,
   findChromiumBinary,
+  sanitizeNetworkUrl,
   type CdpPageEvent,
   type PopupTargetInfo,
 } from "./portal/cdpBrowser.ts";
+
+/** Structured error thrown by versioned `scriptApi: "v2"` page actions so scripts fail fast instead of acting on the wrong page. */
+export class BrowserActionError extends Error {
+  readonly code: string;
+  readonly op: string;
+  readonly target?: string;
+  readonly pageEpoch: number;
+  readonly candidates?: Array<{ ref?: string; role: string; label: string; selectorHint?: string }>;
+  readonly nonRetryable: boolean;
+
+  constructor(opts: {
+    code: string;
+    message: string;
+    op: string;
+    target?: string;
+    pageEpoch?: number;
+    candidates?: Array<{ ref?: string; role: string; label: string; selectorHint?: string }>;
+    nonRetryable?: boolean;
+  }) {
+    super(opts.message);
+    this.name = "BrowserActionError";
+    this.code = opts.code;
+    this.op = opts.op;
+    this.target = opts.target;
+    this.pageEpoch = opts.pageEpoch ?? 0;
+    this.candidates = opts.candidates?.slice(0, 6);
+    this.nonRetryable = Boolean(opts.nonRetryable);
+  }
+}
+
+const WORK_PROFILE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/;
+const MAX_TIMELINE_ENTRIES = 200;
+const MAX_TIMELINE_NETWORK_SAMPLE = 8;
+const AUTH_HANDOFF_REASON_RE = /(?:login|log[\s-]*in|sign[\s-]*in|mfa|2fa|otp|captcha|auth|sso|登录|认证|验证|扫码|二次验证)/i;
+
+/** Validates and normalizes a dedicated host-managed persistent work profile ID. */
+export function sanitizeWorkProfileId(raw: string | undefined | null): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed === "default" || trimmed === "ephemeral" || trimmed.startsWith("ephemeral:")) return null;
+  if (trimmed.includes("..") || trimmed.includes("/") || trimmed.includes("\\")) return null;
+  if (!WORK_PROFILE_ID_RE.test(trimmed)) return null;
+  return trimmed;
+}
 
 export type AiBrowserLogFn = (
   level: LogLevel,
@@ -123,6 +171,15 @@ interface ManagedSpace {
   createKey?: string;
   profileId: string;
   profileLabel: string;
+  /** Pool backing this space (default shared pool or OS-isolated dedicated work profile pool). */
+  pool: CdpBrowserPool;
+  /** Host-tracked authentication/profile readiness state (`anonymous|opening|ready|needs_human|denied`). */
+  authState: BrowserSpaceAuthState;
+  /** True during private login/MFA handoff: pauses spectator frames & body/header recording. */
+  authBlackout: boolean;
+  /** Bounded action-correlated evidence timeline for diagnostics & spectator debugging. */
+  timeline: BrowserTimelineEntry[];
+  nextActionSeq: number;
   revision: number;
   lastPreviewDataUrl?: string;
   lastPreviewAt?: number;
@@ -143,6 +200,8 @@ interface SnapshotEvalResult {
   authGate: string | null;
   text: string;
   lines: string[];
+  omittedCount?: number;
+  belowFold?: number;
   viewportW: number;
   viewportH: number;
 }
@@ -238,6 +297,7 @@ const PASSIVE_PAGE_OPS = new Set<RpcMethods["browser.act"]["params"]["op"]>([
 
 function isReadOnlyBrowserAct(params: RpcMethods["browser.act"]["params"]): boolean {
   if (STRICT_READ_ONLY_OPS.has(params.op)) return true;
+  if (params.op === "describe" || params.op === "timeline") return true;
   if (params.op === "tabs" && (params.tabAction ?? "list") === "list") return true;
   if (params.op === "wait" && params.waitKind === "human") return true;
   if (params.op === "eval" && params.readOnly === true) return true;
@@ -270,7 +330,7 @@ function makeEngineError(code: string, message: string): Error & { code: string 
 /** In-page helper source (selectors, snapshot, select). Exported for tests. */
 export function buildPageHelperBootstrap(): string {
   return `(function(){
-    if (window.__hpCdpHelper && window.__hpCdpHelper.__v === 6) return window.__hpCdpHelper;
+    if (window.__hpCdpHelper && window.__hpCdpHelper.__v === 6 && window.__hpCdpHelper.__rev === 7) return window.__hpCdpHelper;
     var st = { refs: new Map(), next: 1 };
 
     function getTopRect(el) {
@@ -337,8 +397,36 @@ export function buildPageHelperBootstrap(): string {
     function elemLabel(el, maxLen) {
       if (!el) return '';
       var cap = typeof maxLen === 'number' && maxLen > 0 ? maxLen : 84;
-      var aria = el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt'));
-      var txt = aria || el.innerText || el.textContent || el.value || '';
+      var labelledBy = el.getAttribute && el.getAttribute('aria-labelledby');
+      var labelledText = '';
+      if (labelledBy && el.ownerDocument) {
+        var ids = String(labelledBy).trim().split(/\\s+/);
+        var parts = [];
+        for (var i = 0; i < ids.length; i++) {
+          var refEl = el.ownerDocument.getElementById(ids[i]);
+          if (refEl) {
+            var rt = String(refEl.innerText || refEl.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (rt) parts.push(rt);
+          }
+        }
+        labelledText = parts.join(' ');
+      }
+      var aria = el.getAttribute && (el.getAttribute('aria-label') || labelledText || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt'));
+      var svgTitle = '';
+      if (!aria && el.querySelector) {
+        try {
+          var stEl = el.querySelector('svg title');
+          if (stEl && stEl.textContent) svgTitle = String(stEl.textContent).replace(/\\s+/g, ' ').trim();
+        } catch (_) {}
+      }
+      var assocLabel = '';
+      if (!aria && !svgTitle && el.id && el.ownerDocument) {
+        try {
+          var lab = el.ownerDocument.querySelector('label[for=' + JSON.stringify(el.id) + ']');
+          if (lab) assocLabel = String(lab.innerText || lab.textContent || '').replace(/\\s+/g, ' ').trim();
+        } catch (_) {}
+      }
+      var txt = aria || svgTitle || assocLabel || el.innerText || el.textContent || el.value || '';
       return String(txt).replace(/\\s+/g, ' ').trim().slice(0, cap);
     }
 
@@ -355,9 +443,70 @@ export function buildPageHelperBootstrap(): string {
       if (t === 'input') return el.type || 'input';
       if (/^h[1-6]$/.test(t)) return 'heading';
       if (t === 'img') return 'img';
+      if (t === 'canvas') return 'canvas';
       if (t === 'p') return 'paragraph';
-      if (t === 'main' || t === 'article' || t === 'dialog') return t;
+      if (t === 'main' || t === 'article' || t === 'dialog' || t === 'nav' || t === 'section') return t;
       return t;
+    }
+
+    var SENSITIVE_Q_RE = /^(?:token|access_token|id_token|refresh_token|auth|authorization|key|api_key|apikey|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|code|secret|password|pwd|session|sid|ticket|jwt|cookie)$/i;
+
+    function compactSafeHref(rawHref) {
+      if (!rawHref) return '';
+      var s = String(rawHref).trim();
+      if (!s || /^javascript:/i.test(s) || /^data:/i.test(s)) return '';
+      try {
+        var u = new URL(s, location.href);
+        var cleanParams = [];
+        u.searchParams.forEach(function(v, k) {
+          if (!SENSITIVE_Q_RE.test(k)) cleanParams.push(k + '=' + String(v).slice(0, 24));
+        });
+        var qs = cleanParams.length ? '?' + cleanParams.slice(0, 3).join('&') : '';
+        var hash = u.hash && u.hash.length <= 32 ? u.hash : '';
+        if (u.origin === location.origin) {
+          return (u.pathname + qs + hash).slice(0, 96);
+        }
+        return (u.origin + u.pathname + qs).slice(0, 110);
+      } catch (_) {
+        return s.split('?')[0].slice(0, 96);
+      }
+    }
+
+    function containerHeaderFor(el) {
+      var cur = el && el.parentElement;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        var tag = (cur.tagName || '').toLowerCase();
+        var role = (cur.getAttribute && cur.getAttribute('role')) || '';
+        if (tag === 'dialog' || role === 'dialog') {
+          var dName = elemLabel(cur, 48);
+          return dName ? '[dialog: ' + dName + ']' : '[dialog]';
+        }
+        if (tag === 'nav' || role === 'navigation') {
+          var nName = (cur.getAttribute && (cur.getAttribute('aria-label') || cur.getAttribute('title'))) || '';
+          return nName ? '[nav: ' + String(nName).slice(0, 40) + ']' : '[nav]';
+        }
+        if (tag === 'section' || role === 'region') {
+          var sName = (cur.getAttribute && (cur.getAttribute('aria-label') || cur.getAttribute('title'))) || '';
+          if (!sName && cur.querySelector) {
+            var hd = cur.querySelector(':scope > h1, :scope > h2, :scope > h3, :scope > header h1, :scope > header h2, :scope > header h3');
+            if (hd) sName = String(hd.innerText || hd.textContent || '').replace(/\\s+/g, ' ').trim();
+          }
+          if (sName) return '[section: ' + String(sName).slice(0, 48) + ']';
+        }
+        cur = cur.parentElement;
+      }
+      return '';
+    }
+
+    function buildCompactLocator(el, role, lbl, safeHref) {
+      var testId = el.getAttribute && (el.getAttribute('data-testid') || el.getAttribute('data-test-id'));
+      if (testId) return 'loc=css:[data-testid=' + JSON.stringify(String(testId).slice(0, 48)) + ']';
+      if (safeHref && role === 'link') return 'loc=href:' + safeHref;
+      if (lbl && lbl !== '未命名按钮' && (role === 'button' || role === 'link' || role === 'tab' || role === 'menuitem')) {
+        return 'loc=role:' + role + '[name=' + JSON.stringify(lbl.slice(0, 48)) + ']';
+      }
+      if (el.id) return 'loc=css:#' + String(el.id).slice(0, 48);
+      return '';
     }
 
     function describeElement(node) {
@@ -622,6 +771,7 @@ export function buildPageHelperBootstrap(): string {
       opts = opts || {};
       var rawScope = opts.scope || 'viewport';
       var scope = rawScope === 'only_within_viewport' ? 'viewport' : rawScope;
+      var detail = opts.detail === 'locator' ? 'locator' : 'compact';
       var maxChars = Number(opts.maxChars || 16000);
       var rootEl = document;
       if (scope === 'subtree' && opts.root) {
@@ -630,21 +780,27 @@ export function buildPageHelperBootstrap(): string {
       }
       st.refs.clear();
       st.next = 1;
-      var interactiveSel = 'a[href],button,input:not([type="hidden"]),textarea,select,summary,[role="button"],[role="link"],[role="tab"],[role="checkbox"],[role="switch"],[role="menuitem"],[role="option"],[role="textbox"],[contenteditable="true"],h1,h2,h3,h4,h5,h6';
+      var interactiveSel = 'a[href],button,input:not([type="hidden"]),textarea,select,summary,[role="button"],[role="link"],[role="tab"],[role="checkbox"],[role="switch"],[role="menuitem"],[role="option"],[role="textbox"],[contenteditable="true"],canvas,h1,h2,h3,h4,h5,h6';
       var semanticSel = '[role="dialog"],dialog,main,article,p,img[alt]';
       var nodes = collectAllElements(rootEl, interactiveSel);
       var lines = ['Title: ' + (document.title || '(untitled)'), 'URL: ' + location.href];
       var gate = detectAuthGate();
       if (gate) lines.push('Notice: [HANDOFF_RECOMMENDED] ' + gate);
       var belowFold = 0;
+      var omittedCount = 0;
       var maxItems = scope === 'full_page' ? 400 : 220;
       var seen = new Set();
+      var lastContainer = '';
       var emitNode = function(el, isSemantic) {
         if (!el || seen.has(el)) return;
         seen.add(el);
         if (!isVisible(el)) return;
         if (scope === 'viewport' && !inViewport(el)) {
           belowFold++;
+          return;
+        }
+        if (st.next > maxItems) {
+          omittedCount++;
           return;
         }
         var tag = (el.tagName || '').toLowerCase();
@@ -656,27 +812,48 @@ export function buildPageHelperBootstrap(): string {
           : elemLabel(el);
         if (isSemantic) {
           if (!lbl && role !== 'dialog' && tag !== 'dialog') return;
-        } else if (!lbl && tag !== 'input' && tag !== 'textarea' && tag !== 'select') {
-          return;
+        } else if (!lbl && tag !== 'input' && tag !== 'textarea' && tag !== 'select' && tag !== 'canvas') {
+          if (tag === 'button' || role === 'button' || role === 'menuitem' || role === 'tab') {
+            lbl = '未命名按钮';
+          } else {
+            return;
+          }
+        }
+        var containerHdr = containerHeaderFor(el);
+        if (containerHdr && containerHdr !== lastContainer) {
+          lines.push(containerHdr);
+          lastContainer = containerHdr;
+        } else if (!containerHdr && lastContainer) {
+          lastContainer = '';
         }
         var key = '@e' + (st.next++);
         st.refs.set(key, el);
         var r = getTopRect(el);
         var extra = '';
-        if (tag === 'input' && (el.type || '').toLowerCase() === 'password') extra = ' [password]';
-        else if (typeof el.value === 'string' && el.value && tag !== 'button') extra = ' value=' + JSON.stringify(el.value.slice(0, 48));
+        var safeHref = tag === 'a' ? compactSafeHref(el.getAttribute && el.getAttribute('href')) : '';
+        if (safeHref) extra += ' href=' + safeHref;
+        if (tag === 'canvas') {
+          extra += ' ' + Math.round(r.width) + 'x' + Math.round(r.height);
+        }
+        if (tag === 'input' && (el.type || '').toLowerCase() === 'password') extra += ' [password]';
+        else if (typeof el.value === 'string' && el.value && tag !== 'button') extra += ' value=' + JSON.stringify(el.value.slice(0, 48));
         if (el.disabled) extra += ' [disabled]';
         if (el.getAttribute && (el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-current'))) extra += ' [active]';
+        if (detail === 'locator') {
+          var locStr = buildCompactLocator(el, role, lbl, safeHref);
+          if (locStr) extra += ' ' + locStr;
+        }
         lines.push(key + ' [' + role + '] ' + JSON.stringify(lbl) + extra + ' [' + Math.round(r.left + r.width / 2) + ',' + Math.round(r.top + r.height / 2) + ']');
       };
-      for (var i = 0; i < nodes.length && st.next <= maxItems; i++) {
+      for (var i = 0; i < nodes.length; i++) {
         emitNode(nodes[i], false);
       }
-      if (st.next <= maxItems) {
-        var semNodes = collectAllElements(rootEl, semanticSel);
-        for (var j = 0; j < semNodes.length && st.next <= maxItems; j++) {
-          emitNode(semNodes[j], true);
-        }
+      var semNodes = collectAllElements(rootEl, semanticSel);
+      for (var j = 0; j < semNodes.length; j++) {
+        emitNode(semNodes[j], true);
+      }
+      if (omittedCount > 0) {
+        lines.push('[omitted: ' + omittedCount + ' additional nodes — narrow with scope="subtree" + root or describe("@eN")]');
       }
       if (belowFold > 0) {
         lines.push('[more content below the viewport: ' + belowFold + ' nodes — scroll or use scope="full_page"]');
@@ -689,8 +866,41 @@ export function buildPageHelperBootstrap(): string {
         authGate: gate,
         text: text,
         lines: lines,
+        omittedCount: omittedCount,
+        belowFold: belowFold,
         viewportW: window.innerWidth || 1280,
         viewportH: window.innerHeight || 820,
+      };
+    }
+
+    function describeTarget(target) {
+      var res = resolveSelectorDetail(target, false);
+      var el = res && res.el;
+      if (!el) {
+        return { found: false, ambiguous: Boolean(res && res.ambiguous), count: res && res.count || 0, error: (res && res.error) || '未找到目标元素' };
+      }
+      var tag = (el.tagName || '').toLowerCase();
+      var role = elemRole(el);
+      var lbl = elemLabel(el, 160) || ((tag === 'button' || role === 'button') ? '未命名按钮' : '');
+      var r = getTopRect(el);
+      var safeHref = tag === 'a' ? compactSafeHref(el.getAttribute && el.getAttribute('href')) : '';
+      var locStr = buildCompactLocator(el, role, lbl, safeHref);
+      var containerHdr = containerHeaderFor(el);
+      var refKey = '';
+      st.refs.forEach(function(v, k) { if (!refKey && v === el) refKey = k; });
+      return {
+        found: true,
+        ref: refKey || undefined,
+        tag: tag,
+        role: role,
+        name: lbl,
+        href: safeHref || undefined,
+        loc: locStr || undefined,
+        container: containerHdr || undefined,
+        disabled: Boolean(el.disabled),
+        active: Boolean(el.getAttribute && (el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-current'))),
+        rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
+        url: location.href,
       };
     }
 
@@ -896,7 +1106,9 @@ export function buildPageHelperBootstrap(): string {
 
     window.__hpCdpHelper = {
       __v: 6,
+      __rev: 7,
       snapshot: snapshot,
+      describeTarget: describeTarget,
       locateForAction: locateForAction,
       ensureInputCleared: ensureInputCleared,
       selectOption: selectOption,
@@ -950,10 +1162,17 @@ export class AiBrowserEngine {
   private attachingPopupTargets = new Set<string>();
   private unsubPopup: () => void;
   private unsubDestroyed: () => void;
+  private readonly profileRoot: string;
+  private readonly createIsolatedProfilePool?: (safeProfileId: string, profileDir: string) => CdpBrowserPool;
+  private readonly supportsIsolatedWorkProfiles: boolean;
+  private workProfilePools = new Map<string, { pool: CdpBrowserPool; unsubPopup: () => void; unsubDestroyed: () => void }>();
+  private profileReadyBarriers = new Map<string, Promise<BrowserSpaceAuthState>>();
+  private prewarmedClaimBySpace = new Map<string, CdpSession>();
 
   constructor(opts?: {
     pool?: CdpBrowserPool;
     profileRoot?: string;
+    createIsolatedProfilePool?: (safeProfileId: string, profileDir: string) => CdpBrowserPool;
     hooks?: AiBrowserEngineHooks;
     onLog?: AiBrowserLogFn;
     logBuffer?: LogBuffer;
@@ -961,9 +1180,14 @@ export class AiBrowserEngine {
     this.hooks = opts?.hooks ?? {};
     this.logFn = opts?.onLog ?? null;
     this.logBuffer = opts?.logBuffer ?? null;
+    this.profileRoot = opts?.profileRoot ?? join(stateDir(), "ai-browser");
+    this.createIsolatedProfilePool = opts?.createIsolatedProfilePool;
+    // Allow dedicated OS-isolated persistent work profiles only when a real per-profile pool factory exists
+    // (production default or explicit injected factory); single-pool mocks without a factory fail closed.
+    this.supportsIsolatedWorkProfiles = !opts?.pool || Boolean(opts?.createIsolatedProfilePool);
     this.pool =
       opts?.pool ??
-      new CdpBrowserPool(opts?.profileRoot ?? join(stateDir(), "ai-browser"), {
+      new CdpBrowserPool(this.profileRoot, {
         preferHeadlessShell: true,
         persistentProfile: true,
       });
@@ -973,6 +1197,100 @@ export class AiBrowserEngine {
     this.unsubDestroyed = this.pool.onTargetDestroyed((targetId) => {
       this.handleTargetDestroyed(targetId);
     });
+  }
+
+  private getOrCreateWorkProfilePool(safeProfileId: string): CdpBrowserPool {
+    const existing = this.workProfilePools.get(safeProfileId);
+    if (existing) return existing.pool;
+    const profileSubdir = join("profiles", safeProfileId);
+    const profileDir = join(this.profileRoot, profileSubdir);
+    mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+    const pool = this.createIsolatedProfilePool
+      ? this.createIsolatedProfilePool(safeProfileId, profileDir)
+      : new CdpBrowserPool(this.profileRoot, {
+          preferHeadlessShell: true,
+          persistentProfile: true,
+          profileSubdir,
+        });
+    const unsubPopup = pool.onPopupCreated((info) => {
+      void this.handlePopupTarget(info).catch(() => {});
+    });
+    const unsubDestroyed = pool.onTargetDestroyed((targetId) => {
+      this.handleTargetDestroyed(targetId);
+    });
+    this.workProfilePools.set(safeProfileId, { pool, unsubPopup, unsubDestroyed });
+    return pool;
+  }
+
+  /**
+   * Host-side single-flight readiness barrier for authenticated spaces:
+   * - Never downgrades `auth: "required"` onto an anonymous/ephemeral space (`denied`).
+   * - Returns `"needs_human"` when the space is currently waiting on private human auth handoff.
+   * - Coalesces concurrent profile initialization so CLI/remote/desktop callers never race on profile startup.
+   */
+  private async ensureProfileReady(
+    sp: ManagedSpace,
+    authMode: "optional" | "required" = "optional",
+  ): Promise<BrowserSpaceAuthState> {
+    if (sp.browserContextId) {
+      sp.authState = authMode === "required" ? "denied" : "anonymous";
+      return sp.authState;
+    }
+    if (sp.authBlackout || sp.ownership === "agentHandoff") {
+      sp.authState = "needs_human";
+      return sp.authState;
+    }
+    const barrierKey = sp.profileId;
+    const inflight = this.profileReadyBarriers.get(barrierKey);
+    if (inflight) {
+      const state = await inflight;
+      sp.authState = state;
+      return state;
+    }
+    sp.authState = "opening";
+    const task = (async (): Promise<BrowserSpaceAuthState> => {
+      try {
+        if (typeof sp.pool.resolveBinaryInfo === "function") {
+          await sp.pool.resolveBinaryInfo().catch(() => null);
+        }
+        return "ready";
+      } catch {
+        return "denied";
+      }
+    })().finally(() => {
+      if (this.profileReadyBarriers.get(barrierKey) === task) {
+        this.profileReadyBarriers.delete(barrierKey);
+      }
+    });
+    this.profileReadyBarriers.set(barrierKey, task);
+    const nextState = await task;
+    sp.authState = nextState;
+    return nextState;
+  }
+
+  private setSpaceAuthBlackout(sp: ManagedSpace, enabled: boolean): void {
+    sp.authBlackout = enabled;
+    for (const pg of sp.pages) {
+      const sess = sp.pool.get(pg.portalKey);
+      if (sess && typeof sess.setAuthBlackout === "function") {
+        sess.setAuthBlackout(enabled);
+      }
+    }
+  }
+
+  private recordTimelineEntry(
+    sp: ManagedSpace,
+    entry: Omit<BrowserTimelineEntry, "actionId">,
+  ): BrowserTimelineEntry {
+    const full: BrowserTimelineEntry = {
+      actionId: `act-${++sp.nextActionSeq}`,
+      ...entry,
+    };
+    sp.timeline.push(full);
+    if (sp.timeline.length > MAX_TIMELINE_ENTRIES) {
+      sp.timeline.splice(0, sp.timeline.length - MAX_TIMELINE_ENTRIES);
+    }
+    return full;
   }
 
   setHooks(hooks: AiBrowserEngineHooks): void {
@@ -1061,7 +1379,7 @@ export class AiBrowserEngine {
   private clearSpaceCursors(sp: ManagedSpace): void {
     sp.cursor = undefined;
     for (const pg of sp.pages) {
-      const pgSess = this.pool.get(pg.portalKey);
+      const pgSess = sp.pool.get(pg.portalKey);
       if (pgSess && typeof pgSess.setCursorOverlay === "function") {
         pgSess.setCursorOverlay(null);
       }
@@ -1071,7 +1389,7 @@ export class AiBrowserEngine {
   private hasAnySessionCursor(sp: ManagedSpace): boolean {
     if (sp.cursor) return true;
     for (const pg of sp.pages) {
-      const pgSess = this.pool.get(pg.portalKey);
+      const pgSess = sp.pool.get(pg.portalKey);
       if (pgSess && typeof pgSess.getCursorOverlay === "function" && pgSess.getCursorOverlay()) {
         return true;
       }
@@ -1253,7 +1571,9 @@ export class AiBrowserEngine {
   }
 
   private captureThumbnailAsync(sp: ManagedSpace, sess: CdpSession): void {
+    if (sp.authBlackout) return;
     const capture = async (): Promise<void> => {
+      if (sp.authBlackout) return;
       if (typeof sess.captureThumbnail === "function") {
         const thumb = await sess.captureThumbnail(560, 54, 3_000).catch(() => null);
         if (thumb && thumb.length <= MAX_PREVIEW_DATA_CHARS + 64) {
@@ -1281,32 +1601,73 @@ export class AiBrowserEngine {
     createKey?: string;
     profileMode?: "persistent" | "ephemeral";
     profileId?: string;
+    auth?: "optional" | "required";
   }): Promise<ManagedSpace> {
     const isUser = opts.actor === "user";
     const isEphemeral = opts.profileMode === "ephemeral";
     const rawProfileId = opts.profileId?.trim() || "";
-    if (!isEphemeral && rawProfileId && rawProfileId !== "default") {
-      throw new Error(
-        "当前仅支持 default 持久 Profile 或 profileMode=ephemeral 临时隔离，暂不支持未隔离的自定义持久 Profile",
+    if (isEphemeral && opts.auth === "required") {
+      throw makeEngineError(
+        "AUTH_PROFILE_REQUIRED",
+        "auth=required 需要持久工作 Profile，已拒绝在匿名临时隔离空间中继续导航 [AUTH_PROFILE_REQUIRED]",
       );
     }
+
+    let targetPool: CdpBrowserPool = this.pool;
+    let resolvedWorkProfileId: string | null = null;
+    if (!isEphemeral && rawProfileId && rawProfileId !== "default") {
+      if (!this.supportsIsolatedWorkProfiles) {
+        throw new Error(
+          "当前仅支持 default 持久 Profile 或 profileMode=ephemeral 临时隔离，暂不支持未隔离的自定义持久 Profile",
+        );
+      }
+      const safeId = sanitizeWorkProfileId(rawProfileId);
+      if (!safeId) {
+        throw makeEngineError(
+          "INVALID_PROFILE_ID",
+          `无效的工作 Profile 标识 "${rawProfileId}"（仅允许小写字母、数字、点、横线与下划线）`,
+        );
+      }
+      resolvedWorkProfileId = safeId;
+      targetPool = this.getOrCreateWorkProfilePool(safeId);
+    }
+
+    const id = opts.id?.trim() || `ai-${this.nextSpaceSeq++}`;
     let browserContextId: string | undefined;
+    let claimedStandby: CdpSession | null = null;
     if (isEphemeral) {
-      if (typeof this.pool.createBrowserContext !== "function") {
-        throw new Error("无法创建独立的临时隔离上下文（BrowserContext），已拒绝降级到持久 Profile");
-      }
-      try {
-        browserContextId = await this.pool.createBrowserContext();
-      } catch {
-        throw new Error("无法创建独立的临时隔离上下文（BrowserContext），已拒绝降级到持久 Profile");
-      }
-      if (!browserContextId) {
-        throw new Error("无法创建独立的临时隔离上下文（BrowserContext），已拒绝降级到持久 Profile");
+      // Fast path: claim a strictly unused pre-warmed anonymous BrowserContext+Target pair (never recycles dirty pages).
+      const warm =
+        typeof targetPool.claimEphemeralStandby === "function"
+          ? targetPool.claimEphemeralStandby(`ai-${id}-p1`)
+          : null;
+      if (warm) {
+        browserContextId = warm.browserContextId;
+        claimedStandby = warm.session;
+      } else {
+        if (typeof targetPool.createBrowserContext !== "function") {
+          throw new Error("无法创建独立的临时隔离上下文（BrowserContext），已拒绝降级到持久 Profile");
+        }
+        try {
+          browserContextId = await targetPool.createBrowserContext();
+        } catch {
+          throw new Error("无法创建独立的临时隔离上下文（BrowserContext），已拒绝降级到持久 Profile");
+        }
+        if (!browserContextId) {
+          throw new Error("无法创建独立的临时隔离上下文（BrowserContext），已拒绝降级到持久 Profile");
+        }
       }
     }
-    const id = opts.id?.trim() || `ai-${this.nextSpaceSeq++}`;
-    const profileId = isEphemeral ? `ephemeral:${id}` : "default";
-    const profileLabel = isEphemeral ? "临时隔离" : "Pocket 持久";
+    const profileId = isEphemeral
+      ? `ephemeral:${id}`
+      : resolvedWorkProfileId
+        ? resolvedWorkProfileId
+        : "default";
+    const profileLabel = isEphemeral
+      ? "临时隔离"
+      : resolvedWorkProfileId
+        ? `独立工作 Profile · ${resolvedWorkProfileId}`
+        : "Pocket 持久";
     const now = Date.now();
     const sp: ManagedSpace = {
       id,
@@ -1322,15 +1683,26 @@ export class AiBrowserEngine {
       ...(opts.createKey ? { createKey: opts.createKey } : {}),
       profileId,
       profileLabel,
+      pool: targetPool,
+      authState: isEphemeral ? "anonymous" : "opening",
+      authBlackout: false,
+      timeline: [],
+      nextActionSeq: 0,
       revision: 1,
       createdAt: now,
       updatedAt: now,
       pages: [],
       nextPageNum: 1,
     };
+    if (claimedStandby) {
+      this.prewarmedClaimBySpace.set(sp.id, claimedStandby);
+    }
+    if (!isEphemeral) {
+      await this.ensureProfileReady(sp, opts.auth ?? "optional");
+    }
     this.spaces.set(sp.id, sp);
     this.activeSpaceId = sp.id;
-    this.emitSpaceLifecycleLog("created", sp, { profileId: sp.profileId });
+    this.emitSpaceLifecycleLog("created", sp, { profileId: sp.profileId, authState: sp.authState });
     return sp;
   }
 
@@ -1448,11 +1820,16 @@ export class AiBrowserEngine {
   }
 
   private closeSpacePages(sp: ManagedSpace, pages: ManagedPage[]): void {
+    const prewarmed = this.prewarmedClaimBySpace.get(sp.id);
+    if (prewarmed && pages === sp.pages) {
+      this.prewarmedClaimBySpace.delete(sp.id);
+      sp.pool.close(prewarmed.portalId);
+    }
     for (const pg of pages) {
-      const pgSess = this.pool.get(pg.portalKey);
+      const pgSess = sp.pool.get(pg.portalKey);
       if (pgSess && typeof pgSess.setCursorOverlay === "function") pgSess.setCursorOverlay(null);
       pg.unsubNet?.();
-      this.pool.close(pg.portalKey);
+      sp.pool.close(pg.portalKey);
     }
     if (pages === sp.pages) {
       sp.pages = [];
@@ -1485,11 +1862,17 @@ export class AiBrowserEngine {
 
   private teardownSpace(sp: ManagedSpace, reason?: string): void {
     this.clearSpaceCursors(sp);
+    this.setSpaceAuthBlackout(sp, false);
+    const unusedClaim = this.prewarmedClaimBySpace.get(sp.id);
+    if (unusedClaim) {
+      this.prewarmedClaimBySpace.delete(sp.id);
+      sp.pool.close(unusedClaim.portalId);
+    }
     sp.lastPreviewDataUrl = undefined;
     sp.lastPreviewAt = undefined;
     sp.pendingViewport = undefined;
     sp.revision += 1;
-    if (sp.browserContextId) void this.pool.disposeBrowserContext(sp.browserContextId);
+    if (sp.browserContextId) void sp.pool.disposeBrowserContext(sp.browserContextId);
     this.spaces.delete(sp.id);
     this.recentPopupsBySpace.delete(sp.id);
     this.rejectPopupWaiters(sp.id, `浏览器空间 ${sp.id} 已关闭`);
@@ -1575,7 +1958,7 @@ export class AiBrowserEngine {
       (info.openerId ? ownerSpace.pages.find((p) => p.targetId === info.openerId) : undefined) ??
       ownerSpace.pages.find((p) => p.label === ownerSpace!.activePage) ??
       ownerSpace.pages[0];
-    const openerSess = openerPg ? this.pool.get(openerPg.portalKey) ?? null : null;
+    const openerSess = openerPg ? ownerSpace.pool.get(openerPg.portalKey) ?? null : null;
     const popupInitialViewport =
       ownerSpace.lastViewport ??
       ownerSpace.pendingViewport ??
@@ -1586,7 +1969,7 @@ export class AiBrowserEngine {
     const label = `p${ownerSpace.nextPageNum++}`;
     const portalKey = `ai-${ownerSpace.id}-${label}`;
     try {
-      const sess = await this.pool.attachExistingTarget(
+      const sess = await ownerSpace.pool.attachExistingTarget(
         portalKey,
         info.targetId,
         info.url,
@@ -1599,8 +1982,8 @@ export class AiBrowserEngine {
       if (typeof sess.markTransitionStart === "function") {
         sess.markTransitionStart(Boolean(openerSess?.getLatestFrame?.()));
       }
-      if (typeof this.pool.activateTarget === "function") {
-        await this.pool.activateTarget(info.targetId);
+      if (typeof ownerSpace.pool.activateTarget === "function") {
+        await ownerSpace.pool.activateTarget(info.targetId);
       }
       if (typeof sess.bringToFront === "function") {
         await sess.bringToFront();
@@ -1673,7 +2056,7 @@ export class AiBrowserEngine {
   private summarizeSpace(sp: ManagedSpace, includePreviews = false): BrowserSpaceSummary {
     let totalNet = 0;
     const pages: BrowserSpacePageSummary[] = sp.pages.map((p) => {
-      const sess = this.pool.get(p.portalKey);
+      const sess = sp.pool.get(p.portalKey);
       if (sess?.url && sess.url !== p.url) {
         this.observePageUrl(p, sess.url, sess.title);
       }
@@ -1700,9 +2083,9 @@ export class AiBrowserEngine {
     });
 
     let previewDataUrl: string | undefined;
-    if (includePreviews) {
+    if (includePreviews && !sp.authBlackout) {
       const activePg = sp.pages.find((p) => p.label === sp.activePage) ?? sp.pages[0];
-      const activeSess = activePg ? this.pool.get(activePg.portalKey) : undefined;
+      const activeSess = activePg ? sp.pool.get(activePg.portalKey) : undefined;
       const latestFrame = activeSess?.getLatestFrame?.() ?? null;
       if (latestFrame?.data && latestFrame.data.length <= MAX_PREVIEW_DATA_CHARS) {
         previewDataUrl = `data:${latestFrame.mime || "image/jpeg"};base64,${latestFrame.data}`;
@@ -1723,6 +2106,8 @@ export class AiBrowserEngine {
       ...(sp.portalId ? { portalId: sp.portalId } : {}),
       profileId: sp.profileId,
       profileLabel: sp.profileLabel,
+      authState: sp.authState,
+      ...(sp.authBlackout ? { authBlackout: true } : {}),
       ...(sp.ownerAgentId ? { ownerAgentId: sp.ownerAgentId } : {}),
       revision: sp.revision,
       ...(previewDataUrl ? { previewDataUrl } : {}),
@@ -1737,7 +2122,7 @@ export class AiBrowserEngine {
 
   private emitSpaceChanged(sp: ManagedSpace): void {
     const activePg = sp.pages.find((p) => p.label === sp.activePage) ?? sp.pages[0];
-    const sess = activePg ? this.pool.get(activePg.portalKey) ?? null : null;
+    const sess = activePg ? sp.pool.get(activePg.portalKey) ?? null : null;
     this.hooks.onSpaceChanged?.(this.summarizeSpace(sp, false), sess, sp.agentKey);
   }
 
@@ -1751,7 +2136,7 @@ export class AiBrowserEngine {
     if (!sp) return null;
     const label = pageLabel?.trim() || sp.activePage;
     const pg = sp.pages.find((p) => p.label === label) ?? sp.pages[0];
-    return pg ? this.pool.get(pg.portalKey) ?? null : null;
+    return pg ? sp.pool.get(pg.portalKey) ?? null : null;
   }
 
   async dispatchPortalInput(spaceId: string, input: PortalInputAction): Promise<{ url?: string; title?: string }> {
@@ -1797,7 +2182,7 @@ export class AiBrowserEngine {
       sp.cursor = undefined;
       if (typeof sess.setCursorOverlay === "function") sess.setCursorOverlay(null);
       for (const pg of sp.pages) {
-        const pgSess = this.pool.get(pg.portalKey);
+        const pgSess = sp.pool.get(pg.portalKey);
         if (pgSess && pgSess !== sess && typeof pgSess.setCursorOverlay === "function") {
           pgSess.setCursorOverlay(null);
         }
@@ -1845,8 +2230,9 @@ export class AiBrowserEngine {
       const start = count > 0 ? this.previewScanCursor % count : 0;
       for (let step = 0; step < count; step += 1) {
         const sp = list[(start + step) % count]!;
+        if (sp.authBlackout) continue;
         const activePg = sp.pages.find((p) => p.label === sp.activePage) ?? sp.pages[0];
-        const activeSess = activePg ? this.pool.get(activePg.portalKey) : undefined;
+        const activeSess = activePg ? sp.pool.get(activePg.portalKey) : undefined;
         if (!activeSess || activeSess.closed) continue;
         const latestFrame = activeSess.getLatestFrame?.() ?? null;
         const hasFreshSmallFrame = Boolean(
@@ -1919,7 +2305,7 @@ export class AiBrowserEngine {
     const label = reqPage?.trim() || sp.activePage || "p1";
     const existing = sp.pages.find((p) => p.label === label);
     if (existing) {
-      const sess = this.pool.get(existing.portalKey);
+      const sess = sp.pool.get(existing.portalKey);
       if (sess) {
         sp.activePage = existing.label;
         return { page: existing, sess, created: false };
@@ -1930,25 +2316,51 @@ export class AiBrowserEngine {
 
     const portalKey = `ai-${sp.id}-${label}`;
     const effectiveViewport = opts?.viewport ?? sp.lastViewport ?? sp.pendingViewport;
-    const opened = await this.pool.open(portalKey, url, {
-      ...(sp.browserContextId ? { browserContextId: sp.browserContextId } : {}),
-      spaceId: sp.id,
-      ...(opts?.fastOpen ? { fastOpen: true } : {}),
-      ...(effectiveViewport ? { viewport: effectiveViewport } : {}),
-    });
-    const sess = this.pool.get(portalKey);
+    let sess: CdpSession | undefined;
+    let openedTargetId = "";
+    let openedUrl = url;
+    let openedTitle = url;
+
+    const claimed = label === "p1" ? this.prewarmedClaimBySpace.get(sp.id) : undefined;
+    if (claimed && !claimed.closed) {
+      this.prewarmedClaimBySpace.delete(sp.id);
+      sess = claimed;
+      openedTargetId = claimed.targetId;
+      if (effectiveViewport && typeof claimed.setViewport === "function") {
+        await claimed.setViewport(effectiveViewport.width, effectiveViewport.height, effectiveViewport.dpr ?? 1).catch(() => {});
+      }
+      if (url && url !== "about:blank") {
+        const nav = await claimed.navigateTo(url, 15_000, { fastOpen: opts?.fastOpen });
+        openedUrl = nav.url || url;
+        openedTitle = nav.title || openedUrl;
+      }
+    } else {
+      const opened = await sp.pool.open(portalKey, url, {
+        ...(sp.browserContextId ? { browserContextId: sp.browserContextId } : {}),
+        spaceId: sp.id,
+        ...(opts?.fastOpen ? { fastOpen: true } : {}),
+        ...(effectiveViewport ? { viewport: effectiveViewport } : {}),
+      });
+      sess = sp.pool.get(portalKey);
+      openedTargetId = opened.targetId;
+      openedUrl = opened.url || url;
+      openedTitle = opened.title || openedUrl;
+    }
     if (!sess) throw new Error("创建浏览器会话失败");
+    if (sp.authBlackout && typeof sess.setAuthBlackout === "function") {
+      sess.setAuthBlackout(true);
+    }
     const numMatch = /^p(\d+)$/.exec(label);
     if (numMatch) sp.nextPageNum = Math.max(sp.nextPageNum, Number(numMatch[1]) + 1);
     else sp.nextPageNum = Math.max(sp.nextPageNum, sp.pages.length + 2);
 
-    const pgUrl = opened.url || url;
+    const pgUrl = openedUrl;
     const pg: ManagedPage = {
       label,
-      pageId: `${sp.id}:${label}:${opened.targetId}`,
+      pageId: `${sp.id}:${label}:${openedTargetId}`,
       portalKey,
-      targetId: opened.targetId,
-      title: opened.title || pgUrl,
+      targetId: openedTargetId,
+      title: openedTitle,
       url: pgUrl,
       origin: extractOrigin(pgUrl),
       openedBy,
@@ -2020,18 +2432,23 @@ export class AiBrowserEngine {
     });
   }
 
-  async inspectNetwork(params: RpcMethods["browser.net"]["params"]): Promise<RpcResult<"browser.net">> {
+  async inspectNetwork(
+    params: RpcMethods["browser.net"]["params"] & { method?: string; status?: number; hasPostData?: boolean },
+  ): Promise<RpcResult<"browser.net"> & { totalBuffered?: number; truncated?: boolean }> {
     const sp = this.resolveSpace(params.spaceId);
     const label = params.page?.trim() || sp.activePage || "p1";
     const pg = sp.pages.find((p) => p.label === label) ?? sp.pages[0];
-    const sess = pg ? this.pool.get(pg.portalKey) : undefined;
+    const sess = pg ? sp.pool.get(pg.portalKey) : undefined;
     if (!pg || !sess) throw new Error(`页面 ${sp.id}/${label} 未打开`);
 
     if (params.action === "clear") {
       sess.clearNetwork();
-      return { spaceId: sp.id, page: pg.label, requests: [], total: 0 };
+      return { spaceId: sp.id, page: pg.label, requests: [], total: 0, totalBuffered: 0, truncated: false };
     }
     if (params.action === "body") {
+      if (sp.authBlackout) {
+        throw makeEngineError("AUTH_BLACKOUT", "私密登录/认证交接期间已暂停读取网络响应体");
+      }
       if (!params.requestId) throw new Error("需要提供 requestId");
       if (params.saveAs !== undefined && (!params.saveAs.trim() || !isAbsolute(params.saveAs.trim()))) {
         throw new Error("net_body saveAs 必须是绝对路径");
@@ -2042,12 +2459,25 @@ export class AiBrowserEngine {
       });
       return { spaceId: sp.id, page: pg.label, body };
     }
-    const rawRequests = sess.listNetwork({
+    const listOpts = {
       filter: params.filter,
       resourceTypes: params.resourceTypes,
+      method: params.method,
+      status: params.status,
+      hasPostData: params.hasPostData,
       limit: params.limit,
-    });
-    const shouldRedactCookies = Boolean(sp.profileLabel && sp.profileLabel.includes("登录态"));
+    };
+    const metaList =
+      typeof sess.listNetworkWithMeta === "function"
+        ? sess.listNetworkWithMeta(listOpts)
+        : (() => {
+            const reqs = sess.listNetwork(listOpts);
+            const tot = sess.getNetworkCount();
+            return { requests: reqs, totalBuffered: tot, totalMatched: reqs.length, truncated: tot > reqs.length };
+          })();
+    const shouldRedactCookies = Boolean(
+      sp.authBlackout || (sp.profileLabel && (sp.profileLabel.includes("登录态") || sp.profileLabel.includes("工作 Profile"))),
+    );
     const redactHeaders = (hdrs?: Record<string, string>) => {
       if (!hdrs) return hdrs;
       const out: Record<string, string> = {};
@@ -2057,13 +2487,20 @@ export class AiBrowserEngine {
       return out;
     };
     const requests = shouldRedactCookies
-      ? rawRequests.map((r) => ({
+      ? metaList.requests.map((r) => ({
           ...r,
           ...(r.requestHeaders ? { requestHeaders: redactHeaders(r.requestHeaders) } : {}),
           ...(r.responseHeaders ? { responseHeaders: redactHeaders(r.responseHeaders) } : {}),
         }))
-      : rawRequests;
-    return { spaceId: sp.id, page: pg.label, requests, total: sess.getNetworkCount() };
+      : metaList.requests;
+    return {
+      spaceId: sp.id,
+      page: pg.label,
+      requests,
+      total: sess.getNetworkCount(),
+      totalBuffered: metaList.totalBuffered,
+      truncated: metaList.truncated,
+    };
   }
 
   async act(params: RpcMethods["browser.act"]["params"]): Promise<RpcResult<"browser.act">> {
@@ -2166,6 +2603,7 @@ export class AiBrowserEngine {
               createKey,
               profileMode: params.profileMode,
               profileId: params.profileId,
+              auth: params.auth,
             }),
         );
         sp = createdOrFound.sp;
@@ -2182,6 +2620,7 @@ export class AiBrowserEngine {
             agentKey: reqAgentKey,
             profileMode: params.profileMode,
             profileId: params.profileId,
+            auth: params.auth,
           });
           isNewSpace = true;
         } else {
@@ -2196,6 +2635,7 @@ export class AiBrowserEngine {
                 agentKey: reqAgentKey,
                 profileMode: params.profileMode,
                 profileId: params.profileId,
+                auth: params.auth,
               }),
           );
           sp = createdOrFound.sp;
@@ -2212,6 +2652,7 @@ export class AiBrowserEngine {
           agentKey: reqAgentKey,
           profileMode: params.profileMode,
           profileId: params.profileId,
+          auth: params.auth,
         });
         isNewSpace = true;
       } else {
@@ -2224,7 +2665,8 @@ export class AiBrowserEngine {
           candidate !== undefined &&
           params.profileMode !== "ephemeral" &&
           (!params.profileMode || candidateMode === params.profileMode) &&
-          (!params.profileId?.trim() || candidate.profileId === params.profileId.trim());
+          (!params.profileId?.trim() || candidate.profileId === params.profileId.trim()) &&
+          !(params.auth === "required" && Boolean(candidate.browserContextId));
         if (canReuseCandidate) {
           sp = candidate;
         } else {
@@ -2234,8 +2676,43 @@ export class AiBrowserEngine {
             agentKey: reqAgentKey,
             profileMode: params.profileMode,
             profileId: params.profileId,
+            auth: params.auth,
           });
           isNewSpace = true;
+        }
+      }
+
+      if (params.auth === "required") {
+        const authState = await this.ensureProfileReady(sp, "required");
+        if (authState === "denied") {
+          return {
+            ok: false,
+            code: "AUTH_PROFILE_REQUIRED",
+            spaceId: sp.id,
+            page: params.page?.trim() || sp.activePage || "p1",
+            portalId: sp.portalId,
+            ownership: sp.ownership,
+            authState,
+            revision: sp.revision,
+            profileId: sp.profileId,
+            profileLabel: sp.profileLabel,
+            note: "auth=required 要求已就绪的持久工作 Profile，已拒绝降级匿名导航",
+          };
+        }
+        if (authState === "needs_human") {
+          return {
+            ok: false,
+            code: "AUTH_NEEDS_HUMAN",
+            spaceId: sp.id,
+            page: params.page?.trim() || sp.activePage || "p1",
+            portalId: sp.portalId,
+            ownership: sp.ownership,
+            authState,
+            revision: sp.revision,
+            profileId: sp.profileId,
+            profileLabel: sp.profileLabel,
+            note: "该工作 Profile 正在等待人工完成登录/验证交接，请完成后再继续导航",
+          };
         }
       }
 
@@ -2339,11 +2816,12 @@ export class AiBrowserEngine {
             documentGeneration: pg.documentGeneration,
             profileId: spaceRef.profileId,
             profileLabel: spaceRef.profileLabel,
+            authState: spaceRef.authState,
           };
         });
       } catch (err) {
         if (isNewSpace && spaceRef.pages.length === 0) {
-          if (spaceRef.browserContextId) void this.pool.disposeBrowserContext(spaceRef.browserContextId);
+          if (spaceRef.browserContextId) void spaceRef.pool.disposeBrowserContext(spaceRef.browserContextId);
           this.spaces.delete(spaceRef.id);
           this.recentPopupsBySpace.delete(spaceRef.id);
           this.popupWaiters.delete(spaceRef.id);
@@ -2397,7 +2875,7 @@ export class AiBrowserEngine {
           sp.ownerAgentId = undefined;
           sp.statusText = undefined;
           sp.handoffReason = undefined;
-          for (const pg of sp.pages) { const s = this.pool.get(pg.portalKey); if (s?.setCursorOverlay) s.setCursorOverlay(null); }
+          for (const pg of sp.pages) { const s = sp.pool.get(pg.portalKey); if (s?.setCursorOverlay) s.setCursorOverlay(null); }
           sp.revision += 1;
           if (!sp.pages.some((p) => p.label === sp.activePage)) sp.activePage = sp.pages[0]!.label;
           await this.flushPendingViewport(sp);
@@ -2424,16 +2902,36 @@ export class AiBrowserEngine {
         if (freezeErr) return freezeErr;
       }
       const prevOwnership = sp.ownership;
+      const reason = params.reason || "需要用户手动完成当前操作";
+      const isPrivateAuthHandoff = Boolean(params.privateAuth || AUTH_HANDOFF_REASON_RE.test(reason));
       sp.ownership = "agentHandoff";
-      sp.handoffReason = params.reason || "需要用户手动完成当前操作";
-      sp.statusText = "等待你的操作";
+      sp.handoffReason = reason;
+      sp.statusText = isPrivateAuthHandoff ? "等待你完成私密登录/认证" : "等待你的操作";
+      if (isPrivateAuthHandoff) {
+        sp.authState = "needs_human";
+        this.setSpaceAuthBlackout(sp, true);
+      }
       this.clearSpaceCursors(sp);
       await this.flushPendingViewport(sp);
       sp.revision += 1;
       sp.updatedAt = Date.now();
+      this.recordTimelineEntry(sp, {
+        op: "handoff",
+        page: sp.activePage,
+        pageEpoch: sp.pages.find((p) => p.label === sp.activePage)?.documentGeneration ?? 1,
+        startedAt: Date.now(),
+        durationMs: 0,
+        ok: true,
+        ownership: sp.ownership,
+        networkCount: 0,
+        networkFailedCount: 0,
+        networkSample: [],
+        consoleErrors: [],
+      });
       this.emitOwnershipTransitionLog("handoff", sp, prevOwnership, "agentHandoff", {
         actor: isUserActor ? "user" : "agent",
         reason: sp.handoffReason,
+        privateAuth: isPrivateAuthHandoff,
       });
       this.emitSpaceChanged(sp);
       const curPg = sp.pages.find((p) => p.label === sp.activePage);
@@ -2445,6 +2943,7 @@ export class AiBrowserEngine {
         url: curPg?.url,
         title: curPg?.title,
         ownership: sp.ownership,
+        authState: sp.authState,
         revision: sp.revision,
         ...(curPg ? { documentGeneration: curPg.documentGeneration } : {}),
         handoffReason: sp.handoffReason,
@@ -2462,7 +2961,7 @@ export class AiBrowserEngine {
       sp.handoffReason = undefined;
       sp.statusText = "已由你接管";
       sp.cursor = undefined;
-      for (const pg of sp.pages) { const s = this.pool.get(pg.portalKey); if (s?.setCursorOverlay) s.setCursorOverlay(null); }
+      for (const pg of sp.pages) { const s = sp.pool.get(pg.portalKey); if (s?.setCursorOverlay) s.setCursorOverlay(null); }
       await this.flushPendingViewport(sp);
       sp.revision += 1;
       sp.updatedAt = Date.now();
@@ -2490,6 +2989,10 @@ export class AiBrowserEngine {
       const prevOwnership = sp.ownership;
       sp.ownership = "agentWorking";
       sp.handoffReason = undefined;
+      if (sp.authBlackout) {
+        this.setSpaceAuthBlackout(sp, false);
+        sp.authState = sp.browserContextId ? "anonymous" : "ready";
+      }
       if (reqAgentKey && (!sp.ownerAgentId || !isUserActor)) {
         sp.ownerAgentId = reqAgentKey;
       }
@@ -2497,6 +3000,19 @@ export class AiBrowserEngine {
       sp.statusText = params.label || "已交还 AI 继续";
       sp.revision += 1;
       sp.updatedAt = Date.now();
+      this.recordTimelineEntry(sp, {
+        op: "resume",
+        page: sp.activePage,
+        pageEpoch: sp.pages.find((p) => p.label === sp.activePage)?.documentGeneration ?? 1,
+        startedAt: Date.now(),
+        durationMs: 0,
+        ok: true,
+        ownership: sp.ownership,
+        networkCount: 0,
+        networkFailedCount: 0,
+        networkSample: [],
+        consoleErrors: [],
+      });
       this.emitOwnershipTransitionLog("resume", sp, prevOwnership, "agentWorking", { actor: isUserActor ? "user" : "agent" });
       this.emitSpaceChanged(sp);
       return {
@@ -2505,6 +3021,7 @@ export class AiBrowserEngine {
         page: label,
         portalId: sp.portalId,
         ownership: "agentWorking",
+        authState: sp.authState,
         revision: sp.revision,
         note: "AI 已恢复操作权",
       };
@@ -2549,10 +3066,10 @@ export class AiBrowserEngine {
           }
           const hit = sp.pages.find((p) => p.label === want || p.targetId === want);
           if (hit) {
-            const hitSess = this.pool.get(hit.portalKey);
+            const hitSess = sp.pool.get(hit.portalKey);
             if (hitSess && typeof hitSess.setCursorOverlay === "function") hitSess.setCursorOverlay(null);
             hit.unsubNet?.();
-            this.pool.close(hit.portalKey);
+            sp.pool.close(hit.portalKey);
             sp.pages = sp.pages.filter((p) => p !== hit);
             if (sp.pages.length === 0) {
               this.teardownSpace(sp, "last_tab_closed");
@@ -2612,8 +3129,8 @@ export class AiBrowserEngine {
               targetUrl,
               isUserActor ? "user" : "agent",
             );
-            if (typeof this.pool.activateTarget === "function") {
-              await this.pool.activateTarget(npg.targetId);
+            if (typeof sp.pool.activateTarget === "function") {
+              await sp.pool.activateTarget(npg.targetId);
             }
             if (typeof sess.bringToFront === "function") {
               await sess.bringToFront();
@@ -2646,10 +3163,10 @@ export class AiBrowserEngine {
             this.clearSpaceCursors(sp);
             sp.revision += 1;
             sp.updatedAt = Date.now();
-            const sess = this.pool.get(hit.portalKey);
+            const sess = sp.pool.get(hit.portalKey);
             if (sess) {
-              if (typeof this.pool.activateTarget === "function") {
-                await this.pool.activateTarget(hit.targetId);
+              if (typeof sp.pool.activateTarget === "function") {
+                await sp.pool.activateTarget(hit.targetId);
               }
               if (typeof sess.bringToFront === "function") {
                 await sess.bringToFront();
@@ -2696,7 +3213,7 @@ export class AiBrowserEngine {
     }
 
     const pg = sp.pages.find((p) => p.label === label) ?? sp.pages[0];
-    const sess = pg ? this.pool.get(pg.portalKey) : undefined;
+    const sess = pg ? sp.pool.get(pg.portalKey) : undefined;
     if (!pg || !sess) {
       throw makeEngineError("not_found", `页面 ${sp.id}/${label} 尚未打开，请先执行 open`);
     }
@@ -2712,7 +3229,7 @@ export class AiBrowserEngine {
 
     const runPageOp = async (curPg: ManagedPage, curSess: CdpSession): Promise<RpcResult<"browser.act">> => {
       if (op === "popout") {
-        const pop = await this.pool.popoutUrl(curSess.url);
+        const pop = await sp.pool.popoutUrl(curSess.url);
         sp.headed = pop.launched;
         this.emitSpaceChanged(sp);
         return {
@@ -2854,6 +3371,9 @@ export class AiBrowserEngine {
           requestId: params.requestId,
           filter: params.filter,
           resourceTypes: params.resourceTypes,
+          method: params.method,
+          status: params.status,
+          hasPostData: params.hasPostData,
           limit: params.limit,
           ...(params.maxBytes !== undefined ? { maxBytes: params.maxBytes } : {}),
           ...(params.saveAs !== undefined ? { saveAs: params.saveAs } : {}),
@@ -2869,6 +3389,8 @@ export class AiBrowserEngine {
           revision: sp.revision,
           documentGeneration: curPg.documentGeneration,
           requests: netRes.requests,
+          ...(netRes.totalBuffered !== undefined ? { totalBuffered: netRes.totalBuffered } : {}),
+          ...(netRes.truncated !== undefined ? { truncated: netRes.truncated } : {}),
           networkBody: netRes.body,
         };
       }
@@ -3033,10 +3555,19 @@ export class AiBrowserEngine {
             ...(typeof scale === "number" && Number.isFinite(scale) && scale > 0 ? { scale } : {}),
           };
         }
-        const b64 = await curSess.capturePng({
-          ...(params.fullPage !== undefined ? { fullPage: params.fullPage } : {}),
-          ...(clip ? { clip } : {}),
-        });
+        const shotFormat: "png" | "jpeg" = params.format === "jpeg" ? "jpeg" : "png";
+        const b64 =
+          typeof curSess.captureScreenshot === "function"
+            ? await curSess.captureScreenshot({
+                format: shotFormat,
+                ...(params.quality !== undefined ? { quality: params.quality } : {}),
+                ...(params.fullPage !== undefined ? { fullPage: params.fullPage } : {}),
+                ...(clip ? { clip } : {}),
+              })
+            : await curSess.capturePng({
+                ...(params.fullPage !== undefined ? { fullPage: params.fullPage } : {}),
+                ...(clip ? { clip } : {}),
+              });
         let savedPath: string | undefined;
         if (params.path) {
           if (!isAbsolute(params.path)) throw new Error("screenshot path 必须是绝对路径");
@@ -3264,6 +3795,7 @@ export class AiBrowserEngine {
         const snapOpts = JSON.stringify({
           scope: params.scope || "viewport",
           root: params.root,
+          detail: params.detail || "compact",
           maxChars: params.maxChars || 16_000,
         });
         const res = await curSess.evalJson<SnapshotEvalResult>(`(${buildPageHelperBootstrap()}).snapshot(${snapOpts})`);
@@ -3288,7 +3820,45 @@ export class AiBrowserEngine {
           documentGeneration: curPg.documentGeneration,
           snapshotId: sid,
           snapshot: diffText,
+          ...(typeof res.omittedCount === "number" ? { omittedCount: res.omittedCount } : {}),
           ...(curSess.getDialog() ? { dialog: curSess.getDialog()! } : {}),
+        };
+      }
+
+      if (op === "describe") {
+        const target = params.target?.trim();
+        if (!target) throw new Error("describe 需要提供 target（如 @e7 或选择器）");
+        const desc = await curSess.evalJson<Record<string, unknown>>(
+          `(${buildPageHelperBootstrap()}).describeTarget(${JSON.stringify(target)})`,
+        );
+        return {
+          ok: Boolean(desc?.found),
+          spaceId: sp.id,
+          page: curPg.label,
+          portalId: sp.portalId,
+          url: curSess.url,
+          title: curSess.title,
+          ownership: sp.ownership,
+          revision: sp.revision,
+          documentGeneration: curPg.documentGeneration,
+          value: desc,
+          ...(desc?.found ? {} : { code: desc?.ambiguous ? "AMBIGUOUS_TARGET" : "not_found", note: String(desc?.error || "未找到目标元素") }),
+        };
+      }
+
+      if (op === "timeline") {
+        const limit = Math.max(1, Math.min(MAX_TIMELINE_ENTRIES, params.limit ?? 50));
+        return {
+          ok: true,
+          spaceId: sp.id,
+          page: curPg.label,
+          portalId: sp.portalId,
+          url: curSess.url,
+          title: curSess.title,
+          ownership: sp.ownership,
+          revision: sp.revision,
+          documentGeneration: curPg.documentGeneration,
+          timeline: sp.timeline.slice(-limit),
         };
       }
 
@@ -3298,7 +3868,15 @@ export class AiBrowserEngine {
         if (kind === "timeout") {
           await delay(Math.min(timeoutMs, 15_000));
         } else if (kind === "load") {
-          await curSess.waitForLoadSignal(timeoutMs);
+          const wantState: BrowserLoadState =
+            params.loadState === "domcontentloaded" || params.loadState === "networkidle"
+              ? params.loadState
+              : "load";
+          if (typeof curSess.waitForLoadState === "function") {
+            await curSess.waitForLoadState(wantState, timeoutMs);
+          } else {
+            await curSess.waitForLoadSignal(timeoutMs);
+          }
           await curSess.refreshNavState();
         } else if (kind === "response") {
           const filter = params.filter || params.url || params.target || "";
@@ -3824,10 +4402,59 @@ export class AiBrowserEngine {
       };
     };
 
+    const shouldTrackTimeline =
+      op !== "timeline" && op !== "net_list" && op !== "net_body" && op !== "net_clear" && op !== "describe";
+
     const runPageOpGuarded = async (curPg: ManagedPage, curSess: CdpSession): Promise<RpcResult<"browser.act">> => {
+      const actionT0 = Date.now();
+      const beforeNetSeq = typeof curSess.getNetworkSeq === "function" ? curSess.getNetworkSeq() : 0;
+      const beforeEvtSeq =
+        typeof curSess.getPageEvents === "function" ? (curSess.getPageEvents({ limit: 1 }).at(-1)?.seq ?? 0) : 0;
+      const emitTimeline = (ok: boolean, code?: string, error?: string) => {
+        if (!shouldTrackTimeline || !this.spaces.has(sp.id)) return;
+        const deltaNet =
+          typeof curSess.getNetworkSinceSeq === "function" ? curSess.getNetworkSinceSeq(beforeNetSeq) : [];
+        const netFailed = deltaNet.filter((r) => Boolean(r.failed) || (typeof r.status === "number" && r.status >= 400)).length;
+        const consoleErrs =
+          typeof curSess.getPageEvents === "function"
+            ? curSess
+                .getPageEvents({ sinceSeq: beforeEvtSeq, kinds: ["console", "pageerror"], limit: 10 })
+                .filter((e) => e.kind === "pageerror" || e.level === "error")
+                .map((e) => e.text.slice(0, 180))
+            : [];
+        this.recordTimelineEntry(sp, {
+          op,
+          page: curPg.label,
+          pageEpoch: curPg.documentGeneration,
+          startedAt: actionT0,
+          durationMs: Math.max(0, Date.now() - actionT0),
+          ok,
+          ...(code ? { code } : {}),
+          ...(error ? { error: error.slice(0, 200) } : {}),
+          ...(params.target ? { target: params.target.slice(0, 120) } : {}),
+          url: sanitizeNetworkUrl(curSess.url || curPg.url || ""),
+          ...(typeof curSess.getFrameSeq === "function" ? { frameSeq: curSess.getFrameSeq() } : {}),
+          ownership: sp.ownership,
+          networkCount: deltaNet.length,
+          networkFailedCount: netFailed,
+          networkSample: deltaNet.slice(-MAX_TIMELINE_NETWORK_SAMPLE).map((r) => ({
+            method: r.method,
+            url: sanitizeNetworkUrl(r.url),
+            ...(r.status !== undefined ? { status: r.status } : {}),
+            ...(r.durationMs !== undefined ? { durationMs: r.durationMs } : {}),
+            ...(r.failed ? { failed: true } : {}),
+            ...(r.resourceType ? { resourceType: r.resourceType } : {}),
+          })),
+          consoleErrors: consoleErrs,
+        });
+      };
+
       try {
-        return await runPageOp(curPg, curSess);
+        const res = await runPageOp(curPg, curSess);
+        emitTimeline(res.ok, res.code, res.ok ? undefined : res.note);
+        return res;
       } catch (err) {
+        emitTimeline(false, (err as { code?: string })?.code, err instanceof Error ? err.message : String(err));
         if (this.hasAnySessionCursor(sp)) {
           this.clearSpaceCursors(sp);
           if (this.spaces.has(sp.id)) {
@@ -3852,7 +4479,7 @@ export class AiBrowserEngine {
         throw makeEngineError("not_found", `浏览器空间 ${sp.id} 不存在`);
       }
       const curPg = sp.pages.find((p) => p.label === pg.label);
-      const curSess = curPg ? this.pool.get(curPg.portalKey) : undefined;
+      const curSess = curPg ? sp.pool.get(curPg.portalKey) : undefined;
       if (!curPg || !curSess) {
         throw makeEngineError("not_found", `页面 ${sp.id}/${pg.label} 尚未打开，请先执行 open`);
       }
@@ -3877,6 +4504,7 @@ export class AiBrowserEngine {
   async runScript(params: RpcMethods["browser.run"]["params"]): Promise<RpcResult<"browser.run">> {
     const t0 = Date.now();
     const timeoutMs = Math.max(1000, Math.min(115_000, params.timeoutMs ?? 60_000));
+    const scriptApi: "v1" | "v2" = params.scriptApi === "v2" ? "v2" : "v1";
     const stdoutLines: string[] = [];
     const stderrLines: string[] = [];
     let lastSpaceId = params.spaceId;
@@ -3884,6 +4512,38 @@ export class AiBrowserEngine {
     if (params.spaceId?.trim()) touchedSpaceIds.add(params.spaceId.trim());
     const scriptAgentKey = params.agentKey?.trim() || undefined;
     let leaseAborted = false;
+
+    const assertStrictV2Result = (
+      opName: string,
+      target: string | undefined,
+      r: RpcResult<"browser.act">,
+    ): RpcResult<"browser.act"> => {
+      if (r.ok) return r;
+      if (scriptApi !== "v2") {
+        // Legacy v1 preserves historical behavior: only throw INTERCEPTED_BY_ELEMENT on click/dblclick.
+        if ((opName === "click" || opName === "dblclick") && r.code === "INTERCEPTED_BY_ELEMENT") {
+          throw makeEngineError("INTERCEPTED_BY_ELEMENT", r.note || "INTERCEPTED_BY_ELEMENT");
+        }
+        return r;
+      }
+      const code = r.code || "ACTION_FAILED";
+      const nonRetryable = code === "TAKEN_OVER" || code === "AGENT_HANDOFF_PENDING" || code === "AUTH_NEEDS_HUMAN" || code === "AUTH_PROFILE_REQUIRED";
+      const candHint = r.ambiguousCandidates?.length
+        ? `（候选 ${r.ambiguousCandidates.length} 项：${r.ambiguousCandidates
+            .slice(0, 4)
+            .map((c) => `${c.ref ?? c.selectorHint ?? c.role} ${JSON.stringify(c.label)}`)
+            .join(", ")}）`
+        : "";
+      throw new BrowserActionError({
+        code,
+        op: opName,
+        target,
+        pageEpoch: r.documentGeneration ?? 0,
+        candidates: r.ambiguousCandidates,
+        nonRetryable,
+        message: `${r.note || `${opName} 失败`}${candHint} [${code}]`,
+      });
+    };
 
     const clearTouchedScriptCursors = () => {
       for (const sid of touchedSpaceIds) {
@@ -3998,7 +4658,7 @@ export class AiBrowserEngine {
     const ensureDownloadDir = async (sp: ManagedSpace): Promise<string> => {
       if (!downloadDir) downloadDir = mkdtempSync(join(tmpdir(), "hp-dl-"));
       if (!downloadBehaviorSet) {
-        await this.pool.browserCdp("Browser.setDownloadBehavior", {
+        await sp.pool.browserCdp("Browser.setDownloadBehavior", {
           behavior: "allowAndName",
           downloadPath: downloadDir,
           eventsEnabled: true,
@@ -4006,7 +4666,7 @@ export class AiBrowserEngine {
         });
         downloadBehaviorSet = true;
         roundDisposers.push(() => {
-          void this.pool
+          void sp.pool
             .browserCdp("Browser.setDownloadBehavior", {
               behavior: "default",
               ...(sp.browserContextId ? { browserContextId: sp.browserContextId } : {}),
@@ -4026,7 +4686,7 @@ export class AiBrowserEngine {
       // Record progress from the start: a small file can finish in the same tick it begins.
       const finalStates = new Map<string, "completed" | "canceled">();
       const settleWaiters = new Set<() => void>();
-      const offProgress = this.pool.onBrowserEvent((method, p) => {
+      const offProgress = sp.pool.onBrowserEvent((method, p) => {
         if (method !== "Browser.downloadProgress" || typeof p?.guid !== "string") return;
         if (p.state === "completed" || p.state === "canceled") {
           finalStates.set(p.guid, p.state);
@@ -4044,7 +4704,7 @@ export class AiBrowserEngine {
           reject(makeEngineError("timeout", `等待下载开始超时（${timeoutMs}ms）`));
         }, timeoutMs);
         timer.unref?.();
-        off = this.pool.onBrowserEvent((method, p) => {
+        off = sp.pool.onBrowserEvent((method, p) => {
           if (settled || method !== "Browser.downloadWillBegin") return;
           if (targetId && typeof p?.frameId === "string" && p.frameId !== targetId && p.frameId.length === targetId.length) return;
           settled = true;
@@ -4113,7 +4773,7 @@ export class AiBrowserEngine {
         },
         cancel: async () => {
           if (stateOf() !== "inProgress") return;
-          await this.pool
+          await sp.pool
             .browserCdp("Browser.cancelDownload", {
               guid: begun.guid,
               ...(sp.browserContextId ? { browserContextId: sp.browserContextId } : {}),
@@ -4132,6 +4792,27 @@ export class AiBrowserEngine {
         assertLeaseActive();
         touchedSpaceIds.add(spaceId);
         return this.act({ ...extra, op, spaceId, page: pageLabel, agentKey: params.agentKey, actor: "agent" });
+      };
+      const tryActOn = async (
+        op: RpcMethods["browser.act"]["params"]["op"],
+        extra: Partial<RpcMethods["browser.act"]["params"]> = {},
+      ): Promise<RpcResult<"browser.act">> => {
+        try {
+          return await actOn(op, extra);
+        } catch (err) {
+          const code = typeof (err as { code?: unknown })?.code === "string" ? (err as { code: string }).code : "ACTION_FAILED";
+          if (code === "LEASE_ABORTED") throw err;
+          const curSp = this.spaces.get(spaceId);
+          return {
+            ok: false,
+            code,
+            spaceId,
+            page: pageLabel,
+            ownership: curSp?.ownership ?? "agentWorking",
+            ...(curSp ? { revision: curSp.revision } : {}),
+            note: err instanceof Error ? err.message : String(err),
+          };
+        }
       };
       const getSess = () => this.getActiveSession(spaceId, pageLabel);
 
@@ -4180,11 +4861,13 @@ export class AiBrowserEngine {
         scope?: "viewport" | "only_within_viewport" | "full_page" | "subtree";
         root?: string;
         diff?: boolean;
+        detail?: "compact" | "locator";
         maxChars?: number;
       }) => ({
         ...(opts?.scope ? { scope: opts.scope } : {}),
         ...(opts?.root ? { root: opts.root } : {}),
         ...(opts?.diff !== undefined ? { diff: opts.diff } : {}),
+        ...(opts?.detail ? { detail: opts.detail } : {}),
         ...(opts?.maxChars !== undefined ? { maxChars: opts.maxChars } : {}),
       });
 
@@ -4227,6 +4910,7 @@ export class AiBrowserEngine {
           scope?: "viewport" | "only_within_viewport" | "full_page" | "subtree";
           root?: string;
           diff?: boolean;
+          detail?: "compact" | "locator";
           maxChars?: number;
         }) => {
           const r = await actOn("snapshot", pickSnapshotOpts(opts));
@@ -4236,17 +4920,31 @@ export class AiBrowserEngine {
           scope?: "viewport" | "only_within_viewport" | "full_page" | "subtree";
           root?: string;
           diff?: boolean;
+          detail?: "compact" | "locator";
           maxChars?: number;
         }) => actOn("snapshot", pickSnapshotOpts(opts)),
+        describe: async (target: string) => {
+          const r = await actOn("describe", { target });
+          return r.value;
+        },
+        timeline: async (opts?: { limit?: number }) => {
+          const r = await actOn("timeline", { ...(opts?.limit !== undefined ? { limit: opts.limit } : {}) });
+          return r.timeline ?? [];
+        },
         screenshot: async (opts?: {
           path?: string;
           fullPage?: boolean;
+          format?: "png" | "jpeg";
+          quality?: number;
           clip?: { x: number; y: number; width: number; height: number; scale?: number };
         }) => {
           if (opts?.path !== undefined) requireAbsolute(opts.path, "page.screenshot({ path })");
-          const outPath = opts?.path ?? join(tmpdir(), `hp-shot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`);
+          const ext = opts?.format === "jpeg" ? "jpg" : "png";
+          const outPath = opts?.path ?? join(tmpdir(), `hp-shot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`);
           const r = await actOn("screenshot", {
             path: outPath,
+            ...(opts?.format ? { format: opts.format } : {}),
+            ...(opts?.quality !== undefined ? { quality: opts.quality } : {}),
             ...(opts?.fullPage !== undefined ? { fullPage: opts.fullPage } : {}),
             ...(opts?.clip ? { clip: opts.clip } : {}),
           });
@@ -4259,11 +4957,15 @@ export class AiBrowserEngine {
             ...(opts?.snapshotId ? { snapshotId: opts.snapshotId } : {}),
             ...(opts?.force !== undefined ? { force: opts.force } : {}),
           });
-          if (!r.ok && r.code === "INTERCEPTED_BY_ELEMENT") {
-            throw makeEngineError("INTERCEPTED_BY_ELEMENT", r.note || "INTERCEPTED_BY_ELEMENT");
-          }
-          return r;
+          return assertStrictV2Result("click", target, r);
         },
+        tryClick: async (target: string, opts?: { label?: string; snapshotId?: string; force?: boolean }) =>
+          tryActOn("click", {
+            target,
+            ...(opts?.label ? { label: opts.label } : {}),
+            ...(opts?.snapshotId ? { snapshotId: opts.snapshotId } : {}),
+            ...(opts?.force !== undefined ? { force: opts.force } : {}),
+          }),
         dblclick: async (target: string, opts?: { label?: string; snapshotId?: string; force?: boolean }) => {
           const r = await actOn("dblclick", {
             target,
@@ -4271,24 +4973,48 @@ export class AiBrowserEngine {
             ...(opts?.snapshotId ? { snapshotId: opts.snapshotId } : {}),
             ...(opts?.force !== undefined ? { force: opts.force } : {}),
           });
-          if (!r.ok && r.code === "INTERCEPTED_BY_ELEMENT") {
-            throw makeEngineError("INTERCEPTED_BY_ELEMENT", r.note || "INTERCEPTED_BY_ELEMENT");
-          }
-          return r;
+          return assertStrictV2Result("dblclick", target, r);
         },
-        hover: async (target: string, opts?: { label?: string; snapshotId?: string }) =>
-          actOn("hover", {
+        tryDblclick: async (target: string, opts?: { label?: string; snapshotId?: string; force?: boolean }) =>
+          tryActOn("dblclick", {
+            target,
+            ...(opts?.label ? { label: opts.label } : {}),
+            ...(opts?.snapshotId ? { snapshotId: opts.snapshotId } : {}),
+            ...(opts?.force !== undefined ? { force: opts.force } : {}),
+          }),
+        hover: async (target: string, opts?: { label?: string; snapshotId?: string }) => {
+          const r = await actOn("hover", {
+            target,
+            ...(opts?.label ? { label: opts.label } : {}),
+            ...(opts?.snapshotId ? { snapshotId: opts.snapshotId } : {}),
+          });
+          return assertStrictV2Result("hover", target, r);
+        },
+        tryHover: async (target: string, opts?: { label?: string; snapshotId?: string }) =>
+          tryActOn("hover", {
             target,
             ...(opts?.label ? { label: opts.label } : {}),
             ...(opts?.snapshotId ? { snapshotId: opts.snapshotId } : {}),
           }),
-        fill: async (target: string, value: string, opts?: { snapshotId?: string }) =>
-          actOn("fill", {
+        fill: async (target: string, value: string, opts?: { snapshotId?: string }) => {
+          const r = await actOn("fill", {
+            target,
+            value,
+            ...(opts?.snapshotId ? { snapshotId: opts.snapshotId } : {}),
+          });
+          return assertStrictV2Result("fill", target, r);
+        },
+        tryFill: async (target: string, value: string, opts?: { snapshotId?: string }) =>
+          tryActOn("fill", {
             target,
             value,
             ...(opts?.snapshotId ? { snapshotId: opts.snapshotId } : {}),
           }),
-        type: async (target: string, value: string) => actOn("type", { target, value }),
+        type: async (target: string, value: string) => {
+          const r = await actOn("type", { target, value });
+          return assertStrictV2Result("type", target, r);
+        },
+        tryType: async (target: string, value: string) => tryActOn("type", { target, value }),
         selectOption: async (
           target: string,
           value: string | { label?: string; value?: string; index?: number } | Array<string | { label?: string; value?: string; index?: number }> | null,
@@ -4296,7 +5022,17 @@ export class AiBrowserEngine {
           const list = value === null ? [] : Array.isArray(value) ? value : [value];
           const first = list[0];
           const legacy = typeof first === "string" ? first : (first?.value ?? first?.label ?? (first?.index !== undefined ? String(first.index) : ""));
-          return actOn("select", { target, value: legacy, selectOptions: list });
+          const r = await actOn("select", { target, value: legacy, selectOptions: list });
+          return assertStrictV2Result("select", target, r);
+        },
+        trySelectOption: async (
+          target: string,
+          value: string | { label?: string; value?: string; index?: number } | Array<string | { label?: string; value?: string; index?: number }> | null,
+        ) => {
+          const list = value === null ? [] : Array.isArray(value) ? value : [value];
+          const first = list[0];
+          const legacy = typeof first === "string" ? first : (first?.value ?? first?.label ?? (first?.index !== undefined ? String(first.index) : ""));
+          return tryActOn("select", { target, value: legacy, selectOptions: list });
         },
         focus: async (target: string) => {
           const r = await actOn("eval", {
@@ -4429,8 +5165,15 @@ export class AiBrowserEngine {
             ...(pollingMs !== undefined ? ({ pollingMs } as Record<string, unknown>) : {}),
           });
         },
-        waitForLoadState: async (_state?: string, opts?: { timeout?: number }) =>
-          actOn("wait", { waitKind: "load", ...(opts?.timeout !== undefined ? { timeoutMs: opts.timeout } : {}) }),
+        waitForLoadState: async (state?: BrowserLoadState, opts?: { timeout?: number }) => {
+          const loadState: BrowserLoadState =
+            state === "domcontentloaded" || state === "networkidle" ? state : "load";
+          return actOn("wait", {
+            waitKind: "load",
+            loadState,
+            ...(opts?.timeout !== undefined ? { timeoutMs: opts.timeout } : {}),
+          });
+        },
         waitForTimeout: async (ms: number) => delay(Math.min(ms, 15_000)),
         waitForEvent: async (event: "popup" | "dialog" | "download" | "console" | "pageerror", opts?: { timeout?: number }) => {
           assertLeaseActive();
@@ -4606,7 +5349,14 @@ export class AiBrowserEngine {
           },
         },
         network: {
-          list: async (opts?: { filter?: string; resourceTypes?: string[]; limit?: number }) =>
+          list: async (opts?: {
+            filter?: string;
+            resourceTypes?: string[];
+            method?: string;
+            status?: number;
+            hasPostData?: boolean;
+            limit?: number;
+          }) =>
             (
               await this.inspectNetwork({
                 spaceId,
@@ -4614,9 +5364,38 @@ export class AiBrowserEngine {
                 action: "list",
                 ...(opts?.filter ? { filter: opts.filter } : {}),
                 ...(opts?.resourceTypes ? { resourceTypes: opts.resourceTypes } : {}),
+                ...(opts?.method ? { method: opts.method } : {}),
+                ...(opts?.status !== undefined ? { status: opts.status } : {}),
+                ...(opts?.hasPostData !== undefined ? { hasPostData: opts.hasPostData } : {}),
                 ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
               })
             ).requests ?? [],
+          summary: async (opts?: {
+            filter?: string;
+            resourceTypes?: string[];
+            method?: string;
+            status?: number;
+            hasPostData?: boolean;
+            limit?: number;
+          }) => {
+            const r = await this.inspectNetwork({
+              spaceId,
+              page: pageLabel,
+              action: "list",
+              ...(opts?.filter ? { filter: opts.filter } : {}),
+              ...(opts?.resourceTypes ? { resourceTypes: opts.resourceTypes } : {}),
+              ...(opts?.method ? { method: opts.method } : {}),
+              ...(opts?.status !== undefined ? { status: opts.status } : {}),
+              ...(opts?.hasPostData !== undefined ? { hasPostData: opts.hasPostData } : {}),
+              ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
+            });
+            return {
+              requests: r.requests ?? [],
+              totalBuffered: r.totalBuffered ?? r.total ?? 0,
+              returned: r.requests?.length ?? 0,
+              truncated: Boolean(r.truncated),
+            };
+          },
           body: async (requestId: string, opts?: { maxBytes?: number; saveAs?: string }) => {
             const saveAs = opts?.saveAs !== undefined ? requireAbsolute(opts.saveAs, "page.network.body({ saveAs })") : undefined;
             return (
@@ -4732,9 +5511,30 @@ export class AiBrowserEngine {
           }
           return makePageHandle(sp.id, res.page);
         },
-        handOff: async (reason?: string) => {
+        handOff: async (reason?: string, opts?: { privateAuth?: boolean }) => {
           assertLeaseActive();
-          return this.act({ op: "handoff", spaceId: sp.id, reason, agentKey: params.agentKey, actor: "agent" });
+          return this.act({
+            op: "handoff",
+            spaceId: sp.id,
+            reason,
+            ...(opts?.privateAuth !== undefined ? { privateAuth: opts.privateAuth } : {}),
+            agentKey: params.agentKey,
+            actor: "agent",
+          });
+        },
+        timeline: async (opts?: { limit?: number }) => {
+          assertLeaseActive();
+          const r = await this.act({
+            op: "timeline",
+            spaceId: sp.id,
+            ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
+            agentKey: params.agentKey,
+            actor: "agent",
+          });
+          return r.timeline ?? [];
+        },
+        get authState() {
+          return sp.authState;
         },
         finish: async (opts?: { keep?: string[] }) => {
           assertLeaseActive();
@@ -4748,7 +5548,7 @@ export class AiBrowserEngine {
           if (leaseErr) throw makeEngineError("SPACE_LEASE_CONFLICT", leaseErr.note || "SPACE_LEASE_CONFLICT");
           const freezeErr = this.checkTakeoverFreeze(curSp, curSp.activePage || "p1", "agent");
           if (freezeErr) throw makeEngineError("TAKEN_OVER", freezeErr.note || "TAKEN_OVER");
-          return this.pool.browserCdp(method, cdpParams);
+          return curSp.pool.browserCdp(method, cdpParams);
         },
       };
     };
@@ -4793,6 +5593,7 @@ export class AiBrowserEngine {
               createKey: ck,
               profileMode: params.profileMode,
               profileId: params.profileId,
+              auth: params.auth,
             }),
         );
         sp = res.sp;
@@ -4807,6 +5608,7 @@ export class AiBrowserEngine {
           agentKey: reqAgentKey,
           profileMode: params.profileMode,
           profileId: params.profileId,
+          auth: params.auth,
         });
       }
       if (!sp.pages.length) {
@@ -4814,7 +5616,7 @@ export class AiBrowserEngine {
           await this.ensurePage(sp, "p1", "about:blank", "agent");
         } catch (err) {
           if (isNewSpace && sp.pages.length === 0) {
-            if (sp.browserContextId) void this.pool.disposeBrowserContext(sp.browserContextId);
+            if (sp.browserContextId) void sp.pool.disposeBrowserContext(sp.browserContextId);
             this.spaces.delete(sp.id);
             this.recentPopupsBySpace.delete(sp.id);
             this.rejectPopupWaiters(sp.id, `浏览器空间 ${sp.id} 已关闭`);
@@ -4929,20 +5731,26 @@ export class AiBrowserEngine {
         ...(result !== undefined ? { result } : {}),
         ...(lastSpaceId ? { spaceId: lastSpaceId } : {}),
         ...(sp?.portalId ? { portalId: sp.portalId } : {}),
+        scriptApi,
+        ...(sp?.authState ? { authState: sp.authState } : {}),
         durationMs: Date.now() - t0,
       };
     } catch (err) {
       scriptFailed = true;
       clearTouchedScriptCursors();
       const sp = lastSpaceId ? this.spaces.get(lastSpaceId) : undefined;
+      const errCode = typeof (err as { code?: unknown })?.code === "string" ? (err as { code: string }).code : undefined;
       return {
         ok: false,
         stdout: stdoutLines.join("\n"),
         stderr: stderrLines.join("\n"),
         ...(lastSpaceId ? { spaceId: lastSpaceId } : {}),
         ...(sp?.portalId ? { portalId: sp.portalId } : {}),
+        scriptApi,
+        ...(sp?.authState ? { authState: sp.authState } : {}),
         durationMs: Date.now() - t0,
         ...(timedOut ? { timedOut: true } : {}),
+        ...(errCode ? { errorCode: errCode } : {}),
         error: err instanceof Error ? err.message : String(err),
       };
     } finally {
@@ -4969,7 +5777,7 @@ export class AiBrowserEngine {
     for (const sp of this.spaces.values()) {
       sp.cursor = undefined;
       for (const pg of sp.pages) {
-        const pgSess = this.pool.get(pg.portalKey);
+        const pgSess = sp.pool.get(pg.portalKey);
         if (pgSess && typeof pgSess.setCursorOverlay === "function") pgSess.setCursorOverlay(null);
         pg.unsubNet?.();
       }
@@ -4978,10 +5786,18 @@ export class AiBrowserEngine {
       this.rejectPopupWaiters(spaceId, "浏览器引擎已关闭");
     }
     this.spaces.clear();
+    this.prewarmedClaimBySpace.clear();
+    this.profileReadyBarriers.clear();
     this.pageWriteLocks.clear();
     this.creatingByKey.clear();
     this.activeSpaceId = null;
     this.pool.closeAll();
+    for (const entry of this.workProfilePools.values()) {
+      entry.unsubPopup();
+      entry.unsubDestroyed();
+      entry.pool.closeAll();
+    }
+    this.workProfilePools.clear();
   }
 }
 
@@ -4989,14 +5805,15 @@ const SCRIPT_HELP: Record<string, string> = {
   overview: [
     "herdr-pocket browser run: script API (Node.js ESM, async; not Playwright).",
     "Globals: taskSpace(nameOrId?), listTaskSpaces(), claimTaskSpace(id), takeOverTaskSpace(id), help(topic?), console.",
-    "TaskSpace: spaceId, name, ownership, page(label), userPage(), pages(), tabs(), newPage(url?), adopt(labelOrTargetId,{as?}), release(label), waitForControl({timeout}), handOff(reason?), finish({keep}), cdp(method,params).",
-    "Page: url() title() info() snapshot(opts?) screenshot({path?,fullPage?}) goto(url,{timeout}) reload() goBack() goForward()",
-    "      click/dblclick/hover(target,{label?}) fill(target,value) type(target,text) press([target,]key) focus(target)",
+    "TaskSpace: spaceId, name, ownership, authState, page(label), userPage(), pages(), tabs(), newPage(url?), adopt(labelOrTargetId,{as?}), release(label), waitForControl({timeout}), handOff(reason?,{privateAuth?}), timeline({limit?}), finish({keep}), cdp(method,params).",
+    "Page: url() title() info() snapshot(opts?) describe(target) timeline({limit?}) screenshot({path?,fullPage?,format?,quality?}) goto(url,{timeout}) reload() goBack() goForward()",
+    "      click/dblclick/hover(target,{label?}) tryClick/tryDblclick/tryHover/tryFill/tryType/trySelectOption (non-throwing in scriptApi v2)",
+    "      fill(target,value) type(target,text) press([target,]key) focus(target)",
     "      selectOption(target, value|{value,label,index}|array|null) dragAndDrop(source,target,{label?}) setInputFiles(target,[abs])",
-    "      waitForURL/waitForSelector/waitForLoadState/waitForFunction/waitForTimeout/waitForResponse(filter)/waitForHuman()",
+    "      waitForURL/waitForSelector/waitForLoadState('domcontentloaded'|'load'|'networkidle')/waitForFunction/waitForTimeout/waitForResponse(filter)/waitForHuman()",
     "      waitForEvent('popup'|'dialog'|'download'|'console'|'pageerror',{timeout}) waitForFileChooser({timeout})",
     "      acceptDialog(text?) dismissDialog() evaluate(fn,arg) fetch(url,{method,headers,body,timeout,saveAs}) cdp(method,params)",
-    "      events({since,kinds,limit}) console({since,limit}) network.list/body/wait/clear verify(expect) close()",
+    "      events({since,kinds,limit}) console({since,limit}) network.list/summary/body/wait/clear verify(expect) close()",
     "      mouse.click/move(x,y,{label?}) mouse.down/up({button?}) mouse.wheel(dx,dy,{label?}) mouse.drag(x,y,toX,toY)",
     "      keyboard.press(key) keyboard.down/up(key) keyboard.type/insertText(text) keyboard.paste(text|{text,html})",
     "Topics: help('selectors') help('downloads') help('files') help('events') help('control') help('page.selectOption')",

@@ -1,5 +1,6 @@
 import {
   buildChoiceSelectKeys,
+  choicesMatchAgentStepList,
   extractAskQuestionAnswers,
   isAskQuestionResultOutput,
   isQuestionToolName,
@@ -188,7 +189,12 @@ export function buildAskQuestionDeck(params: {
   const hasInteractiveChoices = hasQuestionInteraction || hasPermissionOrAuthChoices;
   const interactionChoices =
     hasInteractiveChoices && Array.isArray(interaction?.choices) ? interaction.choices : [];
-  const effectiveChoices = choices.length > 0 ? choices : interactionChoices;
+  const rawEffectiveChoices = choices.length > 0 ? choices : interactionChoices;
+  // Never mistake the agent's own rendered progress checklist (`update_steps` / `TodoWrite`) for a confirmation prompt.
+  const effectiveChoices =
+    !openCall && !hasPermissionOrAuthChoices && choicesMatchAgentStepList(events, rawEffectiveChoices)
+      ? []
+      : rawEffectiveChoices;
 
   // Respect explicit user dismissal for this exact tool call (or non-call interaction) when no live terminal menu overrides it
   if (dismissedCallId && choices.length === 0) {

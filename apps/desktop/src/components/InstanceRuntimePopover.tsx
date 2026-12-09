@@ -1316,8 +1316,6 @@ export function InstanceRuntimePopover({
   const [displayedFacetKind, setDisplayedFacetKind] = useState<RuntimeTab | null>(
     () => dynamicFacets[0]?.kind ?? null,
   );
-  const [hasMorphed, setHasMorphed] = useState(false);
-  const [capsulePaused, setCapsulePaused] = useState(false);
   const [capsulePulsing, setCapsulePulsing] = useState(false);
   const prevFacetSigsRef = useRef<Partial<Record<RuntimeTab, string>>>({});
   const pulseTimerRef = useRef<number | null>(null);
@@ -1325,9 +1323,8 @@ export function InstanceRuntimePopover({
   useEffect(() => {
     prevFacetSigsRef.current = {};
     setDisplayedFacetKind(dynamicFacets[0]?.kind ?? null);
-    setHasMorphed(false);
     setCapsulePulsing(false);
-    // Reset dynamic ticker cleanly on agent switch
+    // Reset highlight cleanly on agent switch
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agent.key]);
 
@@ -1342,7 +1339,6 @@ export function InstanceRuntimePopover({
     prevFacetSigsRef.current = nextSigs;
 
     if (kind !== displayedFacetKind) {
-      setHasMorphed(true);
       setDisplayedFacetKind(kind);
     }
     if (changed && typeof window !== "undefined") {
@@ -1366,24 +1362,6 @@ export function InstanceRuntimePopover({
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    if (dynamicFacets.length <= 1 || capsulePaused || open) return;
-    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
-    if (reduced) return;
-    const timer = window.setInterval(() => {
-      if (typeof document !== "undefined" && document.hidden) return;
-      setHasMorphed(true);
-      setDisplayedFacetKind((prev) => {
-        if (dynamicFacets.length <= 1) return dynamicFacets[0]?.kind ?? null;
-        const curIdx = dynamicFacets.findIndex((f) => f.kind === prev);
-        const nextIdx = curIdx >= 0 ? (curIdx + 1) % dynamicFacets.length : 0;
-        return dynamicFacets[nextIdx]?.kind ?? dynamicFacets[0]?.kind ?? null;
-      });
-    }, DYNAMIC_CAPSULE_ROTATE_MS);
-    return () => window.clearInterval(timer);
-  }, [capsulePaused, dynamicFacets, open]);
-
-  useEffect(() => {
-    if (typeof window === "undefined") return;
     const onOpenInspector = (ev: Event) => {
       const detail = (ev as CustomEvent<{ agentKey?: string; tab?: RuntimeTab }>).detail;
       if (!detail || detail.agentKey !== agent.key) return;
@@ -1403,9 +1381,16 @@ export function InstanceRuntimePopover({
   const canNarrowFold = !foldRuntimeTriggers && activeCategoryCount >= 2;
   const currentFacet =
     dynamicFacets.find((f) => f.kind === displayedFacetKind) ?? dynamicFacets[0] ?? null;
+  // Fixed spatial left-to-right order so the user's muscle memory always hits the exact category directly.
+  const RAIL_ORDER: readonly RuntimeTab[] = ["ports", "processes", "todos", "subs"];
+  const railFacets: DynamicCapsuleFacet[] = [];
+  for (const kind of RAIL_ORDER) {
+    const found = dynamicFacets.find((f) => f.kind === kind);
+    if (found) railFacets.push(found);
+  }
   const capsuleSummaryTitle =
-    dynamicFacets.length > 0
-      ? `${dynamicFacets.map((f) => f.summaryText).join(" · ")}（点击展开实例检查器）`
+    railFacets.length > 0
+      ? `${railFacets.map((f) => f.summaryText).join(" · ")}（点击对应分格直达）`
       : "查看本实例端口、运行进程、任务清单与子 Agent";
 
   const refreshing =
@@ -1418,73 +1403,79 @@ export function InstanceRuntimePopover({
   const renderFacetIcon = (facet: DynamicCapsuleFacet) => {
     switch (facet.kind) {
       case "ports":
-        return <Radio size={11.5} aria-hidden className={facet.urgent ? "spin" : undefined} />;
+        return <Radio size={11} aria-hidden className={facet.urgent ? "spin" : undefined} />;
       case "processes":
-        return <Activity size={11.5} aria-hidden />;
+        return <Activity size={11} aria-hidden />;
       case "todos":
-        return <ListChecks size={11.5} aria-hidden />;
+        return <ListChecks size={11} aria-hidden />;
       case "subs":
-        return <Bot size={12} aria-hidden />;
+        return <Bot size={11.5} aria-hidden />;
     }
   };
 
-  const renderDynamicCapsule = () => {
-    if (!currentFacet) return null;
+  const compactRailValue = (facet: DynamicCapsuleFacet): string => {
+    if (facet.kind === "ports") {
+      if (portOpenUi.openingPort !== null) return `:${portOpenUi.openingPort}…`;
+      if (ports.length === 1 && ports[0]) return `:${ports[0].port}`;
+      return `${ports.length}`;
+    }
+    return facet.value;
+  };
+
+  const renderRuntimeRail = () => {
+    if (railFacets.length === 0 || !currentFacet) return null;
     const testId = foldRuntimeTriggers
       ? "inst-summary-folded"
       : canNarrowFold
         ? "inst-summary-narrow"
         : "inst-summary-single";
     return (
-      <button
-        type="button"
-        className={`inst-btn summary inst-dyn-capsule is-tone-${currentFacet.tone}${
-          currentFacet.active ? " is-live" : ""
-        }${currentFacet.urgent ? " is-connecting" : ""}${capsulePulsing ? " is-pulsing" : ""}${
-          open ? " open" : ""
-        }`}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        aria-controls={open ? popId : undefined}
+      <div
+        role="group"
         aria-label={capsuleSummaryTitle}
+        className={`inst-btn summary inst-dyn-capsule inst-seg-rail${
+          open ? " open" : ""
+        }${capsulePulsing ? " is-pulsing" : ""}`}
         data-testid={testId}
         data-active-facet={currentFacet.kind}
-        data-facet-count={dynamicFacets.length}
-        title={capsuleSummaryTitle}
-        onMouseEnter={() => setCapsulePaused(true)}
-        onMouseLeave={() => setCapsulePaused(false)}
-        onFocus={() => setCapsulePaused(true)}
-        onBlur={() => setCapsulePaused(false)}
-        onClick={() => openOn(open ? activeTab : currentFacet.kind)}
+        data-facet-count={railFacets.length}
       >
-        <span className="inst-dyn-viewport">
-          <span key={currentFacet.kind} className={`inst-dyn-slot${hasMorphed ? " is-morphing" : ""}`}>
-            {currentFacet.active ? <span className="inst-dyn-live-dot" aria-hidden /> : null}
-            <span className="inst-dyn-ic" aria-hidden>
-              {renderFacetIcon(currentFacet)}
+        {railFacets.map((facet, idx) => {
+          const isOpenTab = open && activeTab === facet.kind;
+          const val = compactRailValue(facet);
+          const itemTitle = `${facet.summaryText} · 点击直达`;
+          return (
+            <span key={facet.kind} className="inst-rail-cell">
+              {idx > 0 ? <span className="inst-dyn-dots inst-rail-sep" aria-hidden /> : null}
+              <button
+                type="button"
+                className={`inst-rail-btn is-tone-${facet.tone}${
+                  facet.active ? " is-live" : ""
+                }${facet.urgent ? " is-connecting" : ""}${isOpenTab ? " is-open" : ""}`}
+                aria-haspopup="dialog"
+                aria-expanded={isOpenTab}
+                aria-controls={isOpenTab ? popId : undefined}
+                aria-label={itemTitle}
+                title={itemTitle}
+                data-testid={`inst-tab-btn-${facet.kind}`}
+                data-facet-kind={facet.kind}
+                onClick={() => openOn(facet.kind)}
+              >
+                {facet.active ? <span className="inst-dyn-live-dot" aria-hidden /> : null}
+                <span className="inst-dyn-ic" aria-hidden>
+                  {renderFacetIcon(facet)}
+                </span>
+                <span className="inst-dyn-val mono num">{val}</span>
+                {facet.kind === "todos" && typeof facet.progressPct === "number" ? (
+                  <span className="inst-dyn-progress" aria-hidden>
+                    <span className="inst-dyn-progress-fill" style={{ width: `${facet.progressPct}%` }} />
+                  </span>
+                ) : null}
+              </button>
             </span>
-            {currentFacet.label ? <span className="inst-dyn-label">{currentFacet.label}</span> : null}
-            <span className="inst-dyn-val mono num">{currentFacet.value}</span>
-          </span>
-        </span>
-        {dynamicFacets.length > 1 ? (
-          <span className="inst-dyn-dots" aria-hidden>
-            {dynamicFacets.map((facet) => (
-              <span
-                key={facet.kind}
-                className={`inst-dyn-dot is-tone-${facet.tone}${
-                  facet.kind === currentFacet.kind ? " is-active" : ""
-                }`}
-              />
-            ))}
-          </span>
-        ) : null}
-        {currentFacet.kind === "todos" && typeof currentFacet.progressPct === "number" ? (
-          <span className="inst-dyn-progress" aria-hidden>
-            <span className="inst-dyn-progress-fill" style={{ width: `${currentFacet.progressPct}%` }} />
-          </span>
-        ) : null}
-      </button>
+          );
+        })}
+      </div>
     );
   };
 
@@ -1509,7 +1500,7 @@ export function InstanceRuntimePopover({
           </button>
         ) : null}
 
-        {renderDynamicCapsule()}
+        {renderRuntimeRail()}
       </div>
 
       {open && coords && typeof document !== "undefined"

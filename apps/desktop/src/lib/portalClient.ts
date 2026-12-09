@@ -181,6 +181,47 @@ const NON_INTERACTIVE_PORTAL_INPUT_TYPES = new Set<PortalInputAction["type"]>([
  * portal, whereas user input actions on OpenCU `computerUse` portals strictly require
  * `ownership === "user"` so agent-controlled / handoff / stopped sessions never fire doomed RPCs.
  */
+export interface PortalLocalControlPolicy {
+  /** True when viewing a physical OS window on the exact same computer as this Pocket desktop app. */
+  isLocalPhysicalWindow: boolean;
+  /** Safe initial control mode ("view" on local physical windows so pointer move never hijacks the OS mouse). */
+  defaultControlMode: "view" | "pointer" | "trackpad";
+  /** Whether pointer forwarding should be active automatically without explicit opt-in. */
+  allowPointerPassthroughByDefault: boolean;
+}
+
+/**
+ * Unified local-window read-only decision shared by PortalTabPane, PortalViewerModal, and FloatingPiP.
+ * Viewing a physical OS window on the same computer MUST default to read-only ("view") so moving the
+ * cursor across Pocket never warps the user's own hardware mouse cursor back onto the target window.
+ */
+export function resolvePortalLocalControlPolicy(opts: {
+  isRemoteHost: boolean;
+  item: Pick<PortalItem, "kind" | "computerUse"> | null | undefined;
+  narrowViewport?: boolean;
+}): PortalLocalControlPolicy {
+  const item = opts.item;
+  const isLocalPhysicalWindow = Boolean(
+    !opts.isRemoteHost &&
+      item &&
+      item.kind === "window" &&
+      item.computerUse?.platform !== "android" &&
+      item.computerUse?.mode !== "agent-desktop",
+  );
+  if (isLocalPhysicalWindow) {
+    return {
+      isLocalPhysicalWindow: true,
+      defaultControlMode: "view",
+      allowPointerPassthroughByDefault: false,
+    };
+  }
+  return {
+    isLocalPhysicalWindow: false,
+    defaultControlMode: opts.narrowViewport ? "trackpad" : "pointer",
+    allowPointerPassthroughByDefault: true,
+  };
+}
+
 export function canSendPortalInputForItem(
   item: Pick<PortalItem, "canInteract" | "computerUse"> | null | undefined,
   input?: Pick<PortalInputAction, "type">,

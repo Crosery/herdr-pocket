@@ -87,102 +87,152 @@
   color: var(--accent-text);
 }
 
-/* Single-focus Dynamic Morphing Runtime Capsule --------------------------------------- */
+/* Unified 4-Cell Segmented Telemetry Rail (Direct-Click Per Category) ----------------- */
 
-.inst-btn.inst-dyn-capsule {
-  height: 22px;
-  padding: 0 8px;
+.inst-btn.inst-dyn-capsule.inst-seg-rail {
+  height: 24px;
+  padding: 2px;
   border-radius: 999px;
-  gap: 6px;
-  max-width: 196px;
+  gap: 0;
+  max-width: none;
+  border: 1px solid var(--divider);
+  background: color-mix(in srgb, var(--surface-alt) 84%, var(--surface));
+  color: var(--ink-muted);
+  cursor: default;
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--surface) 60%, transparent);
 }
 
-.inst-btn.inst-dyn-capsule.is-tone-port {
-  border-color: color-mix(in srgb, var(--mint-text) 28%, var(--divider));
-  background: color-mix(in srgb, var(--mint-soft) 44%, var(--surface));
-  color: var(--mint-text);
+.inst-btn.inst-dyn-capsule.inst-seg-rail:hover {
+  border-color: color-mix(in srgb, var(--ink-muted) 26%, var(--divider));
+  background: color-mix(in srgb, var(--surface-alt) 92%, var(--surface));
+  color: var(--ink-muted);
 }
 
-.inst-btn.inst-dyn-capsule.is-tone-port:hover,
-.inst-btn.inst-dyn-capsule.is-tone-port.open {
-  border-color: color-mix(in srgb, var(--mint-text) 56%, var(--divider));
-  background: color-mix(in srgb, var(--mint-soft) 72%, var(--surface));
-}
-
-.inst-btn.inst-dyn-capsule.is-tone-proc {
-  border-color: color-mix(in srgb, var(--sky-text) 26%, var(--divider));
-  background: color-mix(in srgb, var(--sky-soft) 40%, var(--surface));
-  color: var(--sky-text);
-}
-
-.inst-btn.inst-dyn-capsule.is-tone-proc:hover,
-.inst-btn.inst-dyn-capsule.is-tone-proc.open {
-  border-color: color-mix(in srgb, var(--sky-text) 52%, var(--divider));
-  background: color-mix(in srgb, var(--sky-soft) 68%, var(--surface));
-}
-
-.inst-btn.inst-dyn-capsule.is-tone-todo {
-  border-color: color-mix(in srgb, var(--lav-text) 28%, var(--divider));
-  background: color-mix(in srgb, var(--lav-soft) 46%, var(--surface));
-  color: var(--lav-text);
-}
-
-.inst-btn.inst-dyn-capsule.is-tone-todo:hover,
-.inst-btn.inst-dyn-capsule.is-tone-todo.open {
-  border-color: color-mix(in srgb, var(--lav-text) 54%, var(--divider));
-  background: color-mix(in srgb, var(--lav-soft) 72%, var(--surface));
-}
-
-.inst-btn.inst-dyn-capsule.is-tone-sub {
-  border-color: color-mix(in srgb, var(--accent-text) 28%, var(--divider));
-  background: color-mix(in srgb, var(--accent-soft) 48%, var(--surface));
-  color: var(--accent-text);
-}
-
-.inst-btn.inst-dyn-capsule.is-tone-sub:hover,
-.inst-btn.inst-dyn-capsule.is-tone-sub.open {
+.inst-btn.inst-dyn-capsule.inst-seg-rail.open {
   border-color: var(--line-pink);
-  background: color-mix(in srgb, var(--accent-soft) 76%, var(--surface));
+  background: color-mix(in srgb, var(--surface-alt) 92%, var(--surface));
 }
 
 .inst-btn.inst-dyn-capsule.is-pulsing {
-  box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 18%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
 }
 
-.inst-dyn-viewport {
+.inst-rail-cell {
   display: inline-flex;
   align-items: center;
-  height: 16px;
+  height: 100%;
   min-width: 0;
-  overflow: hidden;
 }
 
-.inst-dyn-slot {
+.inst-dyn-dots.inst-rail-sep {
+  display: inline-block;
+  width: 1px;
+  height: 10px;
+  margin: 0 1px;
+  padding: 0;
+  border: 0;
+  background: color-mix(in srgb, var(--ink-muted) 20%, transparent);
+  flex: none;
+}
+
+.inst-rail-btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  min-width: 0;
+  justify-content: center;
+  gap: 3.5px;
+  height: 18px;
+  padding: 0 6.5px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: inherit;
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 600;
+  line-height: 1;
   white-space: nowrap;
+  cursor: pointer;
+  overflow: hidden;
+  transition:
+    background 140ms ease,
+    color 140ms ease,
+    box-shadow 140ms ease;
 }
 
-.inst-dyn-slot.is-morphing {
-  animation: instDynSlotEnter 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
+.inst-rail-btn .inst-dyn-val {
+  color: var(--ink);
+  transition: color 140ms ease;
 }
 
-@keyframes instDynSlotEnter {
-  from {
-    opacity: 0.58;
-    transform: translateY(3px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
+.inst-rail-btn:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1px;
+}
+
+/* Subtle semantic tint ONLY on hover, open, or actively-running status */
+.inst-rail-btn.is-tone-port:hover,
+.inst-rail-btn.is-tone-port.is-open,
+.inst-rail-btn.is-tone-port.is-connecting {
+  background: color-mix(in srgb, var(--mint-soft) 84%, var(--surface));
+  color: var(--mint-text);
+}
+
+.inst-rail-btn.is-tone-port:hover .inst-dyn-val,
+.inst-rail-btn.is-tone-port.is-open .inst-dyn-val,
+.inst-rail-btn.is-tone-port.is-connecting .inst-dyn-val {
+  color: var(--mint-text);
+}
+
+.inst-rail-btn.is-tone-proc:hover,
+.inst-rail-btn.is-tone-proc.is-open {
+  background: color-mix(in srgb, var(--sky-soft) 84%, var(--surface));
+  color: var(--sky-text);
+}
+
+.inst-rail-btn.is-tone-proc:hover .inst-dyn-val,
+.inst-rail-btn.is-tone-proc.is-open .inst-dyn-val {
+  color: var(--sky-text);
+}
+
+.inst-rail-btn.is-tone-todo:hover,
+.inst-rail-btn.is-tone-todo.is-open {
+  background: color-mix(in srgb, var(--lav-soft) 86%, var(--surface));
+  color: var(--lav-text);
+}
+
+.inst-rail-btn.is-tone-todo:hover .inst-dyn-val,
+.inst-rail-btn.is-tone-todo.is-open .inst-dyn-val {
+  color: var(--lav-text);
+}
+
+.inst-rail-btn.is-tone-todo.is-live .inst-dyn-live-dot,
+.inst-rail-btn.is-tone-todo .inst-dyn-progress-fill {
+  background: var(--lav-text);
+}
+
+.inst-rail-btn.is-tone-sub:hover,
+.inst-rail-btn.is-tone-sub.is-open {
+  background: color-mix(in srgb, var(--accent-soft) 86%, var(--surface));
+  color: var(--accent-text);
+}
+
+.inst-rail-btn.is-tone-sub:hover .inst-dyn-val,
+.inst-rail-btn.is-tone-sub.is-open .inst-dyn-val {
+  color: var(--accent-text);
+}
+
+.inst-rail-btn.is-tone-sub.is-live .inst-dyn-live-dot {
+  background: var(--accent);
+}
+
+.inst-rail-btn.is-tone-port.is-live .inst-dyn-live-dot {
+  background: var(--mint-text);
 }
 
 .inst-dyn-live-dot {
-  width: 5px;
-  height: 5px;
+  width: 4.5px;
+  height: 4.5px;
   border-radius: 999px;
   background: currentColor;
   flex: none;
@@ -208,72 +258,37 @@
   flex: none;
 }
 
-.inst-dyn-label {
-  font-size: calc(10.5px * var(--ts, 1));
-  font-weight: 600;
-  opacity: 0.88;
-}
-
 .inst-dyn-val {
-  font-size: calc(11px * var(--ts, 1));
-  font-weight: 700;
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 650;
   letter-spacing: -0.01em;
-}
-
-.inst-dyn-dots {
-  display: inline-flex;
-  align-items: center;
-  gap: 2.5px;
-  padding-left: 3px;
-  margin-left: 1px;
-  border-left: 1px solid color-mix(in srgb, currentColor 18%, transparent);
-  flex: none;
-}
-
-.inst-dyn-dot {
-  width: 3.5px;
-  height: 3.5px;
-  border-radius: 999px;
-  background: currentColor;
-  opacity: 0.28;
-  transition:
-    width 200ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 180ms ease;
-}
-
-.inst-dyn-dot.is-active {
-  width: 9px;
-  opacity: 0.88;
 }
 
 .inst-dyn-progress {
   position: absolute;
-  left: 0;
-  right: 0;
+  left: 5px;
+  right: 5px;
   bottom: 0;
-  height: 2px;
-  background: color-mix(in srgb, currentColor 14%, transparent);
+  height: 1.5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink-muted) 16%, transparent);
   pointer-events: none;
 }
 
 .inst-dyn-progress-fill {
   display: block;
   height: 100%;
-  background: currentColor;
-  opacity: 0.72;
+  border-radius: 999px;
+  background: var(--lav-text);
+  opacity: 0.78;
   transition: width 240ms var(--ease-out);
 }
 
-/* Keep narrow split pane heads crisp by dropping verbose labels inside the dynamic capsule
-   while preserving the semantic icon, tabular metric, and micro pager dots. */
+/* Keep narrow split pane heads crisp while preserving all 4 direct-click targets. */
 @container panehead (max-width: 440px) {
-  .inst-btn.inst-dyn-capsule {
-    padding: 0 7px;
-    gap: 5px;
-  }
-
-  .inst-btn.inst-dyn-capsule .inst-dyn-label {
-    display: none;
+  .inst-rail-btn {
+    padding: 0 5px;
+    gap: 2.5px;
   }
 }
 

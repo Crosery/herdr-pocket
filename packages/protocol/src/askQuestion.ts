@@ -319,6 +319,138 @@ const POINTER_ONLY_OPTION_RE = /^(\s*)([❯›▶▸]|>\s)(.+?)\s*$/;
 const NON_CHOICE_LINE_RE =
   /(?:alt\+m\s+to\s+send|ctrl\+[a-z]\s+to\s+|enter\s+to\s+select|esc\s+to\s+|use\s+arrow|↑\/↓|←\/→|^\s*[●○◉◯]\s*\[\d{2}:\d{2}(?::\d{2})?\]|^\s*[●○◉◯]\s*(?:Thought\s+for|Ran\b|Explored\b|Read\b|Reading\b|Edited\b|Editing\b|Wrote\b|Writing\b|Updated\b|Updating\b|Created\b|Creating\b|Checked\b|Checking\b|Waiting\b|Working\b|Swarm\b|Scheduling\b|Running\b|Searching\b|Listing\b|Calling\b|Fetching\b)|^\s*\d+\/\d+\s+steps\b|\b\d+\s+artifacts?\s*·\s*\/artifact\s+to\s+review\b|\bctx\s*·\s*(?:working|idle|done|reviewing)\b|^\s*[─━═┄┈-]{4,}\s*$)/i;
 const CLEAN_TRAILING_HINT_RE = /\s+\((?:esc|y|n|a|p|shift\+tab|tab)\)$/i;
+const CHECKLIST_STEP_HEADER_RE =
+  /^\s*(?:\d+\/\d+\s+steps\b|(?:tasks?|steps?|checklist|todo)\s*[:：]?\s*\(?\d+\/\d+\)?|任务\s*\d+\/\d+)/i;
+const COMPLETED_CHECKLIST_ITEM_RE = /^\s*[✓✔☑✗✘×]\s+\S/;
+const COMPOSER_EMPTY_PROMPT_RE = /^\s*[❯›>▌]\s*$/;
+const WORKING_OR_IDLE_FOOTER_RE =
+  /\bctx\s*·\s*(?:working|idle|done|reviewing)\b|\b\d+\s+artifacts?\s*·\s*\/artifact\s+to\s+review\b/i;
+
+function hasNonMenuScreenBelow(cleaned: readonly string[], endIdx: number): boolean {
+  if (endIdx < 0 || endIdx >= cleaned.length - 1) return false;
+  const after = cleaned.slice(endIdx + 1);
+  if (after.some((line) => INTERACTIVE_PROMPT_CHROME_RE.test(line))) {
+    return false;
+  }
+  for (const line of after) {
+    if (COMPOSER_EMPTY_PROMPT_RE.test(line)) return true;
+    if (ACTIVE_SPINNER_LINE_RE.test(line)) return true;
+    if (WORKING_OR_IDLE_FOOTER_RE.test(line)) return true;
+  }
+  return false;
+}
+
+const PLAN_STEP_TOOL_NAMES = new Set([
+  "update_steps",
+  "todowrite",
+  "todo_write",
+  "update_plan",
+  "write_todos",
+  "set_todos",
+]);
+
+function extractStepTitlesFromToolInput(input: unknown): string[] {
+  let obj: unknown = input;
+  if (typeof obj === "string") {
+    const trimmed = obj.trim();
+    if (!trimmed) return [];
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return [];
+    }
+  }
+  if (!obj || typeof obj !== "object") return [];
+  const rec = obj as Record<string, unknown>;
+  const list = Array.isArray(rec.steps)
+    ? rec.steps
+    : Array.isArray(rec.todos)
+      ? rec.todos
+      : Array.isArray(rec.plan)
+        ? rec.plan
+        : Array.isArray(rec.items)
+          ? rec.items
+          : null;
+  if (!list) return [];
+  const out: string[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const r = item as Record<string, unknown>;
+    const raw =
+      typeof r.title === "string"
+        ? r.title
+        : typeof r.content === "string"
+          ? r.content
+          : typeof r.step === "string"
+            ? r.step
+            : typeof r.text === "string"
+              ? r.text
+              : typeof r.label === "string"
+                ? r.label
+                : "";
+    const norm = normAskMatch(raw);
+    if (norm.length >= 2) out.push(norm);
+  }
+  return out;
+}
+
+/**
+ * Deterministic structural guard: returns true when terminal-parsed choices match
+ * the agent's own latest progress checklist (`update_steps` / `TodoWrite` / `update_plan`),
+ * preventing rendered todo/step lists from ever popping up as fake "需要你确认" choice prompts.
+ */
+export function choicesMatchAgentStepList(
+  events: readonly { kind: string; name?: string; input?: unknown }[],
+  choices: readonly { label: string }[],
+): boolean {
+  if (!Array.isArray(events) || events.length === 0 || !Array.isArray(choices) || choices.length < 2) {
+    return false;
+  }
+  let latestStepTitles: string[] = [];
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i]!;
+    if (ev.kind !== "tool_call" || !ev.name) continue;
+    if (!PLAN_STEP_TOOL_NAMES.has(ev.name.trim().toLowerCase())) continue;
+    const titles = extractStepTitlesFromToolInput(ev.input);
+    if (titles.length >= 2) {
+      latestStepTitles = titles;
+      break;
+    }
+  }
+  if (latestStepTitles.length < 2) return false;
+  let matched = 0;
+  for (const c of choices) {
+    const normLabel = normAskMatch(normalizeChoiceLabel(c.label).title || c.label);
+    if (!normLabel) continue;
+    const hit = latestStepTitles.some(
+      (stepNorm) =>
+        stepNorm === normLabel ||
+        (Math.min(stepNorm.length, normLabel.length) >= 6 &&
+          (stepNorm.includes(normLabel) || normLabel.includes(stepNorm))),
+    );
+    if (hit) matched += 1;
+  }
+  return matched >= 2 && matched * 5 >= choices.length * 4;
+}
+
+function isPrecededByChecklistHeader(cleaned: readonly string[], startIdx: number): boolean {
+  const minIdx = Math.max(0, startIdx - 5);
+  for (let i = startIdx - 1; i >= minIdx; i -= 1) {
+    if (CHECKLIST_STEP_HEADER_RE.test(cleaned[i]!)) return true;
+  }
+  return false;
+}
+
+function isPrecededByChecklistContext(cleaned: readonly string[], startIdx: number): boolean {
+  const minIdx = Math.max(0, startIdx - 5);
+  for (let i = startIdx - 1; i >= minIdx; i -= 1) {
+    const line = cleaned[i]!;
+    if (CHECKLIST_STEP_HEADER_RE.test(line)) return true;
+    if (COMPLETED_CHECKLIST_ITEM_RE.test(line)) return true;
+    if (ACTIVE_SPINNER_LINE_RE.test(line)) return true;
+  }
+  return false;
+}
 
 /**
  * Parses live interactive choice menus from captured terminal screen lines across
@@ -342,8 +474,10 @@ export function parseTerminalChoices(lines: readonly string[], lookback = 36): T
 
   // 1. Numbered cursor option run (1, 2, 3...)
   let bestNum: TerminalChoiceOption[] = [];
+  let bestNumEndIdx = -1;
   let runNum: TerminalChoiceOption[] = [];
-  for (const line of cleaned) {
+  for (let idx = 0; idx < cleaned.length; idx += 1) {
+    const line = cleaned[idx]!;
     if (NON_CHOICE_LINE_RE.test(line)) continue;
     const m = NUMBERED_OPTION_RE.exec(line);
     if (!m) continue;
@@ -361,9 +495,17 @@ export function parseTerminalChoices(lines: readonly string[], lookback = 36): T
       selected: Boolean(m[1]),
       ...(checked !== undefined ? { checked } : {}),
     });
-    if (runNum.length >= 2) bestNum = [...runNum];
+    if (runNum.length >= 2) {
+      bestNum = [...runNum];
+      bestNumEndIdx = idx;
+    }
   }
-  if (bestNum.length >= 2 && bestNum.length <= 9 && bestNum.some((c) => c.selected)) {
+  if (
+    bestNum.length >= 2 &&
+    bestNum.length <= 9 &&
+    bestNum.some((c) => c.selected) &&
+    !hasNonMenuScreenBelow(cleaned, bestNumEndIdx)
+  ) {
     return bestNum;
   }
 
@@ -373,30 +515,50 @@ export function parseTerminalChoices(lines: readonly string[], lookback = 36): T
     isBox: boolean;
     isUnfilledRadio: boolean;
   }
-  const acceptRadioRun = (run: readonly RadioCandidate[]): TerminalChoiceOption[] | null => {
+  const acceptRadioRun = (
+    run: readonly RadioCandidate[],
+    startIdx: number,
+    endIdx: number,
+  ): TerminalChoiceOption[] | null => {
     if (run.length < 2 || run.length > 9) return null;
     if (!run.some((c) => c.selected)) return null;
+    if (hasNonMenuScreenBelow(cleaned, endIdx)) return null;
+    if (isPrecededByChecklistHeader(cleaned, startIdx)) return null;
     const hasPointerOrBox = run.some((c) => c.hasPointer || c.isBox);
-    // Reject pure all-filled bullet lists (`● task 1`, `● task 2`) with no cursor pointer and no unfilled `○`/`◯`.
-    if (!hasPointerOrBox && !run.some((c) => c.isUnfilledRadio)) return null;
+    if (!hasPointerOrBox) {
+      // Reject pure all-filled bullet lists (`● task 1`, `● task 2`) with no cursor pointer and no unfilled `○`/`◯`.
+      if (!run.some((c) => c.isUnfilledRadio)) return null;
+      // Reject progress checklists (`2/7 steps`, `✓ done`, `● active`, `○ pending`) that lack cursor pointers/checkboxes.
+      if (isPrecededByChecklistContext(cleaned, startIdx)) return null;
+      // A genuine bare radio group has strictly 1 active filled circle; multiple filled bullets indicate a status/todo list.
+      const filledCount = run.filter((c) => c.selected).length;
+      if (filledCount !== 1) return null;
+    }
     return run.map(({ hasPointer: _p, isBox: _b, isUnfilledRadio: _u, ...opt }) => opt);
   };
   let bestRadio: TerminalChoiceOption[] = [];
   let runRadio: RadioCandidate[] = [];
-  for (const line of cleaned) {
+  let runRadioStart = -1;
+  let runRadioEnd = -1;
+  for (let idx = 0; idx < cleaned.length; idx += 1) {
+    const line = cleaned[idx]!;
     if (NON_CHOICE_LINE_RE.test(line)) {
-      const accepted = acceptRadioRun(runRadio);
+      const accepted = acceptRadioRun(runRadio, runRadioStart, runRadioEnd);
       if (accepted) bestRadio = accepted;
       runRadio = [];
+      runRadioStart = -1;
+      runRadioEnd = -1;
       continue;
     }
     const m = RADIO_CHECK_OPTION_RE.exec(line);
     if (!m) {
       // Allow a single indented description line inside a cluster without breaking it immediately
       if (runRadio.length > 0 && /^\s{4,}\S/.test(line)) continue;
-      const accepted = acceptRadioRun(runRadio);
+      const accepted = acceptRadioRun(runRadio, runRadioStart, runRadioEnd);
       if (accepted) bestRadio = accepted;
       runRadio = [];
+      runRadioStart = -1;
+      runRadioEnd = -1;
       continue;
     }
     const pointer = Boolean(m[1]);
@@ -406,6 +568,8 @@ export function parseTerminalChoices(lines: readonly string[], lookback = 36): T
     if (!label) continue;
     const checked = box ? box[1] !== " " : radio === "●" || radio === "◉";
     const selected = pointer || (!box && (radio === "●" || radio === "◉"));
+    if (runRadio.length === 0) runRadioStart = idx;
+    runRadioEnd = idx;
     runRadio.push({
       key: String(runRadio.length + 1),
       label,
@@ -416,7 +580,7 @@ export function parseTerminalChoices(lines: readonly string[], lookback = 36): T
       isUnfilledRadio: !box && (radio === "○" || radio === "◯"),
     });
   }
-  const trailingAccepted = acceptRadioRun(runRadio);
+  const trailingAccepted = acceptRadioRun(runRadio, runRadioStart, runRadioEnd);
   if (trailingAccepted) bestRadio = trailingAccepted;
   if (bestRadio.length >= 2 && bestRadio.length <= 9) {
     return bestRadio;
@@ -431,10 +595,11 @@ export function parseTerminalChoices(lines: readonly string[], lookback = 36): T
     }
   }
   if (qIdx >= 0 && qIdx < cleaned.length - 1) {
-    const afterQ = cleaned.slice(qIdx + 1);
     const items: TerminalChoiceOption[] = [];
     let pointerIndent: number | null = null;
-    for (const line of afterQ) {
+    let lastArrowIdx = -1;
+    for (let idx = qIdx + 1; idx < cleaned.length; idx += 1) {
+      const line = cleaned[idx]!;
       if (NON_CHOICE_LINE_RE.test(line)) break;
       if (/^\s*[?？]\s+\S/.test(line)) break;
       const pm = POINTER_ONLY_OPTION_RE.exec(line);
@@ -442,16 +607,25 @@ export function parseTerminalChoices(lines: readonly string[], lookback = 36): T
         const label = pm[3]!.replace(CLEAN_TRAILING_HINT_RE, "").trim();
         if (!label) continue;
         pointerIndent = pm[1]!.length;
+        lastArrowIdx = idx;
         items.push({ key: String(items.length + 1), label, selected: true });
         continue;
       }
       const indentMatch = /^(\s+)(\S.*?)\s*$/.exec(line);
       if (indentMatch && (pointerIndent === null || indentMatch[1]!.length <= pointerIndent + 4)) {
         const label = indentMatch[2]!.replace(CLEAN_TRAILING_HINT_RE, "").trim();
-        if (label) items.push({ key: String(items.length + 1), label, selected: false });
+        if (label) {
+          lastArrowIdx = idx;
+          items.push({ key: String(items.length + 1), label, selected: false });
+        }
       }
     }
-    if (items.length >= 2 && items.length <= 9 && items.some((c) => c.selected)) {
+    if (
+      items.length >= 2 &&
+      items.length <= 9 &&
+      items.some((c) => c.selected) &&
+      !hasNonMenuScreenBelow(cleaned, lastArrowIdx)
+    ) {
       return items;
     }
   }
