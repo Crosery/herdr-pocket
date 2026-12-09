@@ -143,6 +143,106 @@ function normalizeFuzzyText(s: string): string {
     .replace(/[‘’]/g, "'");
 }
 
+const ELLIPSIS_SUFFIX_RE = /(?:\.{3,}|…)\s*$/;
+const MIN_ELLIPSIZED_PREVIEW_NORM_LEN = 10;
+const MIN_COALESCED_SEGMENT_NORM_LEN = 8;
+const BOUNDARY_CHAR_RE = /[。！？.!?；;：:\n\r]/;
+
+type TextSpan = readonly [number, number];
+
+function spansOverlap(a: TextSpan, b: TextSpan): boolean {
+  return a[0] < b[1] && b[0] < a[1];
+}
+
+function findUnclaimedSpan(
+  hayNorm: string,
+  needleNorm: string,
+  existingSpans: readonly TextSpan[] | undefined,
+  requireBoundary: boolean,
+): TextSpan | null {
+  if (!hayNorm || !needleNorm || needleNorm.length >= hayNorm.length) return null;
+  let from = 0;
+  while (from <= hayNorm.length - needleNorm.length) {
+    const idx = hayNorm.indexOf(needleNorm, from);
+    if (idx < 0) return null;
+    const end = idx + needleNorm.length;
+    const candidate: TextSpan = [idx, end];
+    const atStart = idx === 0;
+    const atEnd = end === hayNorm.length;
+    const prevBoundary = atStart || BOUNDARY_CHAR_RE.test(hayNorm[idx - 1]!);
+    const nextBoundary = atEnd || BOUNDARY_CHAR_RE.test(hayNorm[end]!);
+    const boundaryOk = !requireBoundary || atStart || atEnd || (prevBoundary && nextBoundary);
+    if (boundaryOk && !(existingSpans?.some((s) => spansOverlap(s, candidate)))) {
+      return candidate;
+    }
+    from = idx + 1;
+  }
+  return null;
+}
+
+/**
+ * Matches an ellipsized TUI-queued preview (`...` / `…`) or a queued message that the agent TUI
+ * concatenated together with sibling queued messages into one persisted `user_message`.
+ * Returns the exact unclaimed character span in `normalizeFuzzyText(rowText)` so multiple
+ * distinct sends merged into one turn all reconcile cleanly while intentional duplicates (`继续` x2)
+ * never double-claim the same span.
+ */
+export function matchCoalescedOrEllipsizedSpan(
+  rowText: string,
+  candidateText: string,
+  existingSpans?: readonly TextSpan[],
+): TextSpan | null {
+  const trimmedCand = candidateText.trim();
+  if (!trimmedCand || trimmedCand.startsWith("/")) return null;
+  const hayNorm = normalizeFuzzyText(rowText);
+  if (!hayNorm) return null;
+
+  if (ELLIPSIS_SUFFIX_RE.test(trimmedCand)) {
+    const strippedPrefix = trimmedCand.replace(ELLIPSIS_SUFFIX_RE, "").trim();
+    const prefixNorm = normalizeFuzzyText(strippedPrefix);
+    if (prefixNorm.length >= MIN_ELLIPSIZED_PREVIEW_NORM_LEN) {
+      if (hayNorm === prefixNorm && !(existingSpans?.some((s) => spansOverlap(s, [0, hayNorm.length])))) {
+        return [0, hayNorm.length];
+      }
+      const span = findUnclaimedSpan(hayNorm, prefixNorm, existingSpans, false);
+      if (span && (span[0] === 0 || BOUNDARY_CHAR_RE.test(hayNorm[span[0] - 1]!))) {
+        return span;
+      }
+    }
+  }
+
+  const candNorm = normalizeFuzzyText(trimmedCand);
+  if (candNorm.length < MIN_COALESCED_SEGMENT_NORM_LEN) return null;
+  return findUnclaimedSpan(hayNorm, candNorm, existingSpans, true);
+}
+
+function matchOutgoingSpanInUserRow(
+  row: Extract<ChatRow, { kind: "user" }>,
+  send: OutgoingSendLike,
+  isAttachmentOnly: boolean,
+  existingSpans: readonly TextSpan[] | undefined,
+): TextSpan | null {
+  const said = transcriptForm(row);
+  const hayNorm = normalizeFuzzyText(said);
+  const fullSpan: TextSpan = [0, Math.max(1, hayNorm.length)];
+  const fullFree = !(existingSpans?.some((s) => spansOverlap(s, fullSpan)));
+
+  if (fullFree && (outgoingMatchesUserRow(row, send) || (isAttachmentOnly && attachmentOnlyCanMatchRow(row, send)))) {
+    return fullSpan;
+  }
+
+  // Coalesced / ellipsized match across multi-message flushes (e.g. Antigravity / Claude concatenating
+  // two queued prompts into one persisted `user_message`, or TUI-truncated `...` queue previews).
+  const candidates = [send.text, send.deliveredText, stripMediaAndFilePaths(send.text, send.uploadedPaths)].filter(
+    (c): c is string => typeof c === "string" && c.trim().length > 0,
+  );
+  for (const cand of candidates) {
+    const span = matchCoalescedOrEllipsizedSpan(said, cand, existingSpans);
+    if (span) return span;
+  }
+  return null;
+}
+
 function approxSameLongText(aRaw: string, bRaw: string): boolean {
   const a = normalizeFuzzyText(aRaw);
   const b = normalizeFuzzyText(bRaw);
@@ -461,6 +561,15 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
   hostClockOffsetMs?: number,
 ): ReconcileOutgoingResult<T> {
   const claimed = new Set<number>();
+  const claimedSpansByRow = new Map<number, TextSpan[]>();
+  const recordRowClaim = (rowIdx: number, span: TextSpan, fullLen: number) => {
+    const list = claimedSpansByRow.get(rowIdx);
+    if (list) list.push(span);
+    else claimedSpansByRow.set(rowIdx, [span]);
+    if (span[0] === 0 && span[1] >= Math.max(1, fullLen)) {
+      claimed.add(rowIdx);
+    }
+  };
   const matchedIds: string[] = [];
   const expiredIds: string[] = [];
   const unmatched: T[] = [];
@@ -497,18 +606,18 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
     const isSlash = send.text.trim().startsWith("/");
     const isAttachmentOnly = !stripMediaAndFilePaths(send.text, send.uploadedPaths) && (send.attachedCount > 0 || Boolean(send.uploadedPaths?.length));
     let hitIdx = -1;
+    let hitSpan: TextSpan | null = null;
+    let hitFullLen = 1;
     const userHit = users.find(({ r, i }) => {
       if (claimed.has(i)) return false;
       if (baselineSet?.has(r.id)) return false;
       if (send.baselineEventId && rowTouchesEventId(r, send.baselineEventId)) return false;
       if (hasServerPos) {
         const rp = parseChatRowPosRange(r).start;
-        if (rp !== null) {
-          if (rp <= send.baselinePos!) return false;
-          return outgoingMatchesUserRow(r, send) || (isAttachmentOnly && attachmentOnlyCanMatchRow(r, send));
-        }
+        if (rp !== null && rp <= send.baselinePos!) return false;
+      } else if (baseEventIdx >= 0 && i <= baseEventIdx) {
+        return false;
       }
-      if (baseEventIdx >= 0 && i <= baseEventIdx) return false;
       if (!hasPositionalBaseline) {
         if (
           !canLegacyDesktopRowMatchSend({
@@ -522,7 +631,11 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
           return false;
         }
       }
-      return outgoingMatchesUserRow(r, send) || (isAttachmentOnly && attachmentOnlyCanMatchRow(r, send));
+      const span = matchOutgoingSpanInUserRow(r, send, isAttachmentOnly, claimedSpansByRow.get(i));
+      if (!span) return false;
+      hitSpan = span;
+      hitFullLen = Math.max(1, normalizeFuzzyText(transcriptForm(r)).length);
+      return true;
     });
     if (userHit) {
       hitIdx = userHit.i;
@@ -582,7 +695,11 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
     }
 
     if (hitIdx >= 0) {
-      claimed.add(hitIdx);
+      if (hitSpan) {
+        recordRowClaim(hitIdx, hitSpan, hitFullLen);
+      } else {
+        claimed.add(hitIdx);
+      }
       matchedIds.push(send.id);
       matchedRowIdx.set(send.id, hitIdx);
       continue;
@@ -739,6 +856,7 @@ export function interleaveOptimisticSends<T extends OutgoingSendLike>(
     .map((r, i) => ({ r, i }))
     .filter((x): x is { r: Extract<ChatRow, { kind: "user" }>; i: number } => x.r.kind === "user");
   const renderClaimedUsers = new Set<string>(alreadyClaimedUserRowIds ?? []);
+  const renderClaimedSpans = new Map<string, TextSpan[]>();
   const guardedUnmatched = unmatched.filter((send) => {
     if (send.state === "failed") return true;
     const baselineSet = resolveBaselineSet(send);
@@ -749,37 +867,43 @@ export function interleaveOptimisticSends<T extends OutgoingSendLike>(
     const isAttachmentOnly =
       !stripMediaAndFilePaths(send.text, send.uploadedPaths) &&
       (send.attachedCount > 0 || Boolean(send.uploadedPaths?.length));
-    const dupRow = userRows.find(({ r, i }) => {
-      if (renderClaimedUsers.has(r.id)) return false;
-      if (baselineSet?.has(r.id)) return false;
-      if (send.baselineEventId && rowTouchesEventId(r, send.baselineEventId)) return false;
+    for (const { r, i } of userRows) {
+      if (renderClaimedUsers.has(r.id)) continue;
+      if (baselineSet?.has(r.id)) continue;
+      if (send.baselineEventId && rowTouchesEventId(r, send.baselineEventId)) continue;
       if (hasServerPos) {
         const rp = parseChatRowPosRange(r).start;
         if (rp !== null) {
-          if (rp <= send.baselinePos!) return false;
+          if (rp <= send.baselinePos!) continue;
         } else if (baseEventIdx >= 0 && i <= baseEventIdx) {
-          return false;
+          continue;
         } else if (!baselineSet && baseEventIdx < 0 && hasHostTs) {
           const rTs = r.ts ?? 0;
           if (rTs > 0 && (rTs < send.hostTs! - ECHO_PRE_SLACK_MS || isHistoricalCompletedUserRow(rows, i, send.hostTs!))) {
-            return false;
+            continue;
           }
         } else if (!baselineSet && baseEventIdx < 0) {
-          return false;
+          continue;
         }
       } else if (baseEventIdx >= 0) {
-        if (i <= baseEventIdx) return false;
+        if (i <= baseEventIdx) continue;
       } else if (!baselineSet && hasHostTs) {
         const rTs = r.ts ?? 0;
         if (rTs > 0 && (rTs < send.hostTs! - ECHO_PRE_SLACK_MS || isHistoricalCompletedUserRow(rows, i, send.hostTs!))) {
-          return false;
+          continue;
         }
       }
-      return outgoingMatchesUserRow(r, send) || (isAttachmentOnly && attachmentOnlyCanMatchRow(r, send));
-    });
-    if (dupRow) {
-      renderClaimedUsers.add(dupRow.r.id);
-      return false;
+      const span = matchOutgoingSpanInUserRow(r, send, isAttachmentOnly, renderClaimedSpans.get(r.id));
+      if (span) {
+        const list = renderClaimedSpans.get(r.id);
+        if (list) list.push(span);
+        else renderClaimedSpans.set(r.id, [span]);
+        const fullLen = Math.max(1, normalizeFuzzyText(transcriptForm(r)).length);
+        if (span[0] === 0 && span[1] >= fullLen) {
+          renderClaimedUsers.add(r.id);
+        }
+        return false;
+      }
     }
     return true;
   });
@@ -993,10 +1117,17 @@ export function filterTerminalQueuedItems<T extends OutgoingSendLike>(
     // Older hostd versions could format a path+prose wait preview as bare `附件 ×1` / `图片 ×1`;
     // drop that duplicate generic stub once a matching user attachment turn is already visible.
     if (/^(?:图片|附件)\s*[×x]\s*\d+$/i.test(trimmed) && hasRecentImageOrAttach) return false;
-    if (unmatched.some((u) => outgoingMatchesUserText(qText, u))) return false;
-    if (queuedTexts.some((q) => sameMessage(qText, q))) return false;
-    if (injectedList.some((inj) => sameMessage(qText, inj))) return false;
-    if (recentUsers.some((r) => sameMessage(qText, transcriptForm(r)))) return false;
+    if (unmatched.some((u) => outgoingMatchesUserText(qText, u) || Boolean(matchCoalescedOrEllipsizedSpan(u.text, qText)))) return false;
+    if (queuedTexts.some((q) => sameMessage(qText, q) || Boolean(matchCoalescedOrEllipsizedSpan(q, qText)))) return false;
+    if (injectedList.some((inj) => sameMessage(qText, inj) || Boolean(matchCoalescedOrEllipsizedSpan(inj, qText)))) return false;
+    if (
+      recentUsers.some((r) => {
+        const tf = transcriptForm(r);
+        return sameMessage(qText, tf) || Boolean(matchCoalescedOrEllipsizedSpan(tf, qText));
+      })
+    ) {
+      return false;
+    }
     return true;
   });
 }

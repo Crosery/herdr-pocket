@@ -1280,12 +1280,28 @@ function splitInlineThinkingInternal(
   return { thoughts, answer, unclosedThinking };
 }
 
+const INTERNAL_MEMORY_XML_TAG_RE = /<(?:citation_entries|rollout_ids)>[\s\S]*?<\/(?:citation_entries|rollout_ids)>/gi;
+
+/**
+ * Strips internal harness memory/rollout XML tags (`<citation_entries>...</citation_entries>`,
+ * `<rollout_ids>...</rollout_ids>`) emitted by Codex outside fenced code blocks so internal
+ * metadata never pollutes ChatUI prose.
+ */
+export function stripInternalAssistantMetaTags(raw: string): string {
+  if (!raw || (!raw.includes("<citation_entries>") && !raw.includes("<rollout_ids>"))) return raw;
+  const parts = raw.split(/(```[\s\S]*?```|~~~[\s\S]*?~~~)/g);
+  for (let i = 0; i < parts.length; i += 2) {
+    parts[i] = parts[i]!.replace(INTERNAL_MEMORY_XML_TAG_RE, "");
+  }
+  return parts.join("").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
 export function splitInlineThinking(
   text: string,
   opts?: { partial?: boolean },
 ): InlineThinkingSplit {
   const { thoughts, answer } = splitInlineThinkingInternal(text, opts);
-  return { thoughts, answer };
+  return { thoughts, answer: stripInternalAssistantMetaTags(answer) };
 }
 
 export interface EditDiffLine {
@@ -1726,7 +1742,10 @@ function foldConvEventsInternal(
       }
       case "assistant_message": {
         if (!e.text.trim()) break;
-        const { thoughts, answer, unclosedThinking } = splitInlineThinkingInternal(e.text, { partial: e.partial });
+        const splitRes = splitInlineThinkingInternal(e.text, { partial: e.partial });
+        const thoughts = splitRes.thoughts;
+        const answer = stripInternalAssistantMetaTags(splitRes.answer);
+        const unclosedThinking = splitRes.unclosedThinking;
         if (thoughts.length === 0 && !answer.trim()) break;
         clearPriorStreaming();
         finalizeOpenSteps();

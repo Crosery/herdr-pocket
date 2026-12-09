@@ -721,7 +721,10 @@ export function foldEventsWithStats(
       }
       case "assistant_message": {
         if (!e.text.trim()) break;
-        const { thoughts, answer, unclosedThinking } = splitMobileInlineThinkingInternal(e.text, { partial: e.partial });
+        const splitRes = splitMobileInlineThinkingInternal(e.text, { partial: e.partial });
+        const thoughts = splitRes.thoughts;
+        const answer = stripMobileInternalAssistantMetaTags(splitRes.answer);
+        const unclosedThinking = splitRes.unclosedThinking;
         if (thoughts.length === 0 && !answer.trim()) break;
         clearPriorStreaming();
         finalizeOpenTools();
@@ -1421,6 +1424,38 @@ function pendingMatchesTerminalText(qText: string, send: PendingSend): boolean {
   return false;
 }
 
+const MOBILE_INTERNAL_META_XML_RE = /<(?:citation_entries|rollout_ids)>[\s\S]*?<\/(?:citation_entries|rollout_ids)>/gi;
+
+function stripMobileInternalAssistantMetaTags(raw: string): string {
+  if (!raw || (!raw.includes("<citation_entries>") && !raw.includes("<rollout_ids>"))) return raw;
+  const parts = raw.split(/(```[\s\S]*?```|~~~[\s\S]*?~~~)/g);
+  for (let i = 0; i < parts.length; i += 2) {
+    parts[i] = parts[i]!.replace(MOBILE_INTERNAL_META_XML_RE, "");
+  }
+  return parts.join("").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function matchesMobileEllipsizedOrCoalesced(rowText: string, candidateText: string): boolean {
+  const trimmed = candidateText.trim();
+  if (!trimmed || trimmed.startsWith("/")) return false;
+  const norm = (s: string) => s.replace(/[\s\u200B-\u200D\uFEFF\u2060\u00AD]+/g, "").replace(/[“”]/g, '"').replace(/[‘’]/g, "'");
+  const hay = norm(rowText);
+  if (!hay) return false;
+  if (/(?:\.{3,}|…)\s*$/.test(trimmed)) {
+    const prefix = norm(trimmed.replace(/(?:\.{3,}|…)\s*$/, "").trim());
+    if (prefix.length >= 10) {
+      const idx = hay.indexOf(prefix);
+      if (idx === 0 || (idx > 0 && /[。！？.!?；;：:\n\r]/.test(hay[idx - 1]!))) return true;
+    }
+  }
+  const needle = norm(trimmed);
+  if (needle.length >= 8 && hay.length > needle.length) {
+    const idx = hay.indexOf(needle);
+    if (idx === 0 || idx + needle.length === hay.length) return true;
+  }
+  return false;
+}
+
 /**
  * Filters terminal-side queued items (`agent.queuedItems`) that are already visible as an
  * active pending bubble, in the app queue, or in recent persisted user turns (exact PC
@@ -1474,7 +1509,8 @@ export function filterMobileTerminalQueuedItems(
         (r) =>
           sameMessage(qText, r.text) ||
           sameMessage(unescapeMobileShellPath(qText), r.text) ||
-          approxSameMobileLongText(qText, r.text),
+          approxSameMobileLongText(qText, r.text) ||
+          matchesMobileEllipsizedOrCoalesced(r.text, qText),
       )
     ) {
       return false;
@@ -2053,13 +2089,13 @@ export function extractMobileInlineEditDiff(call: Pick<ToolCall, "name" | "input
 export function extractMobileTodoEntries(input: unknown): MobileParsedTodoEntry[] {
   const inp = parseMobileToolInputObject(input);
   if (!inp) return [];
-  const todos = parseMobileToolInputArray(inp.todos);
+  const todos = parseMobileToolInputArray(inp.todos ?? inp.steps ?? inp.plan ?? inp.items);
   if (!todos) return [];
   const out: MobileParsedTodoEntry[] = [];
   for (const raw of todos) {
     const rec = parseMobileToolInputObject(raw);
     if (!rec) continue;
-    const text = String(rec.content ?? rec.subject ?? rec.task ?? rec.title ?? "").trim();
+    const text = String(rec.content ?? rec.subject ?? rec.step ?? rec.task ?? rec.title ?? "").trim();
     if (!text) continue;
     const status = String(rec.status ?? "").toLowerCase();
     out.push({

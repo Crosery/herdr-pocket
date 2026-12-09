@@ -106,9 +106,42 @@ export function shallowEqualAgent(a: Agent, b: Agent): boolean {
     a.harness !== b.harness ||
     a.isShell !== b.isShell ||
     a.programPid !== b.programPid ||
+    a.runtimeRevision !== b.runtimeRevision ||
     a.updatedAt !== b.updatedAt
   ) {
     return false;
+  }
+  if (a.runtime !== b.runtime) {
+    if (!a.runtime || !b.runtime) return false;
+    const at = a.runtime.todoList;
+    const bt = b.runtime.todoList;
+    if (
+      a.runtime.processes.length !== b.runtime.processes.length ||
+      at?.updatedAt !== bt?.updatedAt ||
+      at?.summary.total !== bt?.summary.total ||
+      at?.summary.completed !== bt?.summary.completed ||
+      at?.summary.inProgress !== bt?.summary.inProgress ||
+      at?.summary.pending !== bt?.summary.pending ||
+      (at?.items.length ?? 0) !== (bt?.items.length ?? 0)
+    ) {
+      return false;
+    }
+    if (at && bt && at !== bt) {
+      for (let i = 0; i < at.items.length; i += 1) {
+        const ai = at.items[i]!;
+        const bi = bt.items[i]!;
+        if (ai.id !== bi.id || ai.status !== bi.status || ai.content !== bi.content || ai.activeForm !== bi.activeForm) {
+          return false;
+        }
+      }
+    }
+    for (let i = 0; i < a.runtime.processes.length; i += 1) {
+      const x = a.runtime.processes[i]!;
+      const y = b.runtime.processes[i]!;
+      if (x.pid !== y.pid || x.state !== y.state || x.cpuPct !== y.cpuPct || x.rssKb !== y.rssKb) {
+        return false;
+      }
+    }
   }
   if (!shallowEqualInteraction(a.interaction, b.interaction)) {
     return false;

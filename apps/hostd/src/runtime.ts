@@ -49,6 +49,9 @@ const status = (v: unknown): AgentTodoItem["status"] => {
     case "abandoned":
     case "cancelled":
     case "canceled":
+    case "skipped":
+    case "failed":
+    case "aborted":
     case "deleted":
       return "cancelled";
     default:
@@ -126,9 +129,9 @@ export class TodoProjection {
         )
           return false;
         let rows = v.todos ?? v.plan ?? v.steps ?? v.items;
-        if (typeof rows === "string") {
+        for (let depth = 0; depth < 3 && typeof rows === "string"; depth += 1) {
           const text = rows.trim();
-          if (text.startsWith("[")) {
+          if (text.startsWith("[") || text.startsWith('"')) {
             try {
               rows = JSON.parse(text);
             } catch {
@@ -138,6 +141,7 @@ export class TodoProjection {
             const checks = markdownTasks(text);
             if (!checks.length) return false;
             rows = checks;
+            break;
           }
         }
         if (!Array.isArray(rows)) return false;

@@ -654,6 +654,7 @@ const TERMINAL_EFFORT_ALIASES: Record<string, string> = {
   none: "none",
   minimal: "minimal",
   min: "minimal",
+  light: "low",
   low: "low",
   lo: "low",
   medium: "medium",
@@ -662,8 +663,11 @@ const TERMINAL_EFFORT_ALIASES: Record<string, string> = {
   hi: "high",
   xhigh: "xhigh",
   xhi: "xhigh",
+  "extra high": "xhigh",
+  "extra-high": "xhigh",
   max: "max",
   ultra: "ultra",
+  persistent: "persistent",
   auto: "auto",
   default: "default",
   normal: "normal",
@@ -1158,7 +1162,57 @@ function parseCodexOrGeminiStatusLine(
   if (!cleanLine) return null;
 
   if (hNorm === "codex") {
-    const m = /\b((?:gpt-[a-z0-9._-]+|o[134](?:-[a-z0-9._-]+)?|codex-[a-z0-9._-]+))\b(?:\s*(?:\(([^)]+)\)|[·•|]?\s*(minimal|min|low|lo|medium|med|high|hi|xhigh|xhi|max)\b))?/i.exec(
+    // Ignore composer prompt placeholders (`› Ask Codex to do anything`, `» Ask Codex...`) and warning banners.
+    const rawTrim = line.trim();
+    if (/^[›»>❯]\s/.test(rawTrim) || /\bAsk\s+Codex\b/i.test(cleanLine)) {
+      return null;
+    }
+    // Codex prints `• Model changed to gpt-6.2-sol ultra` (also useful while the animated `U L T R A` banner hides the footer).
+    const changed = /\bModel\s+changed\s+to\s+([a-z0-9._/-]+)(?:\s+(extra[\s-]+high|minimal|min|light|low|lo|medium|med|high|hi|xhigh|xhi|max|ultra|none|persistent))?/i.exec(
+      cleanLine,
+    );
+    if (changed?.[1]) {
+      const eff = changed[2] ? parseTerminalEffortToken(changed[2], { allowAuto: false }) : undefined;
+      const hit = matchCatalogOption(catalog, changed[1], { effort: eff });
+      return {
+        currentModel: hit?.id ?? changed[1].toLowerCase(),
+        ...(eff ? { currentThinking: eff } : {}),
+      };
+    }
+    // Real Codex status bar: `  GPT-6.1 Terra low · ~/work_file/herdr-pocket`
+    // or `  GPT-6.2-Astra extra high · ~/...` or `  Claude Opus 5.5 high · ~/...`
+    for (const segs of splitStatusColumnsAndSegments(line)) {
+      const lead = segs[0]?.trim();
+      if (!lead || isNonModelStatusSegment(lead)) continue;
+      if (/^[›»>❯]\s/.test(lead) || /\bAsk\s+Codex\b/i.test(lead)) continue;
+      // Only treat as Codex status line when followed by path/context/branch segment OR matches known model display.
+      const hasFooterPeer = segs.length >= 2 && segs.slice(1).some((s) => isNonModelStatusSegment(s) || /^[\w./~-]+$/.test(s));
+      const cleanLead = stripTerminalIcons(lead).replace(/\s+/g, " ").trim();
+      const tailEffMatch =
+        /^(.+?)\s+(?:\(([^)]+)\)|(extra[\s-]+high|minimal|min|light|low|lo|medium|med|high|hi|xhigh|xhi|max|ultra|none|persistent))$/i.exec(
+          cleanLead,
+        );
+      if (tailEffMatch?.[1]) {
+        const display = tailEffMatch[1].trim();
+        const eff = parseTerminalEffortToken(tailEffMatch[2] ?? tailEffMatch[3] ?? "", { allowAuto: false });
+        if (eff && (hasFooterPeer || looksLikeModelDisplayOrId(display))) {
+          const hit = matchCatalogOption(catalog, display, { effort: eff });
+          if (hit) {
+            return { currentModel: hit.id, currentThinking: eff };
+          }
+          if (looksLikeModelDisplayOrId(display)) {
+            return { currentModel: toModelSlug(display), currentThinking: eff };
+          }
+        }
+      }
+      if (hasFooterPeer && looksLikeModelDisplayOrId(cleanLead)) {
+        const hit = matchCatalogOption(catalog, cleanLead);
+        if (hit) {
+          return { currentModel: hit.id };
+        }
+      }
+    }
+    const m = /\b((?:gpt-[a-z0-9._-]+|o[134](?:-[a-z0-9._-]+)?|codex-[a-z0-9._-]+))\b(?:\s*(?:\(([^)]+)\)|[·•|]?\s*(extra[\s-]+high|minimal|min|light|low|lo|medium|med|high|hi|xhigh|xhi|max|ultra|none|persistent)\b))?/i.exec(
       cleanLine,
     );
     if (m?.[1]) {
@@ -1251,6 +1305,27 @@ export function parseTerminalModelAndThinking(
       continue;
     } else if (hNorm === "codex" || hNorm === "gemini") {
       parsed = parseCodexOrGeminiStatusLine(hNorm, line, catalog);
+    } else if (hNorm === "opencode") {
+      // OpenCode footer renders e.g. `┃  Build · Claude Opus 5.5 Acme` or `Plan · gemini-4-argon`
+      const ocLine = stripTerminalIcons(line).replace(/[┃│]/g, " ").replace(/\s+/g, " ").trim();
+      const ocMatch = /^(?:Build|Plan|Ask|Agent)\s*[·•|]\s*(.+)$/i.exec(ocLine);
+      if (ocMatch?.[1]) {
+        const display = ocMatch[1].trim();
+        let hit = matchCatalogOption(catalog, display);
+        if (!hit && catalog?.length) {
+          // OpenCode appends the provider display name after the model label (`<Model Label> <Provider>`).
+          const tokens = display.split(/\s+/);
+          for (let drop = 1; drop <= 2 && tokens.length - drop >= 1 && !hit; drop++) {
+            hit = matchCatalogOption(catalog, tokens.slice(0, tokens.length - drop).join(" "));
+          }
+        }
+        if (hit) {
+          parsed = { currentModel: hit.id };
+        } else if (looksLikeModelDisplayOrId(display)) {
+          parsed = { currentModel: display };
+        }
+      }
+      if (!parsed) parsed = parseOmpStatusLine(line, catalog);
     } else {
       parsed =
         parseClaudeStatusLine(line, catalog) ??

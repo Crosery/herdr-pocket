@@ -431,6 +431,17 @@ export class Host {
   private falseReviewBlockedByAgent = new Map<string, string>();
   /** Keys whose raw `hc` `antigravity` "working" state was verified against live screen as idle/finished (background tasks only). */
   private falseWorkingByAgent = new Map<string, string>();
+  /**
+   * Monotonic foreground-activity generation per agent incremented on same-session live events
+   * (`turn_start` / `user_message` / `reasoning` / `tool_call` / `tool_result` / `turn_end`) and
+   * outbound prompt sends. Rejects late-arriving stale screen scans from demoting fresh work.
+   */
+  private liveForegroundGenByAgent = new Map<string, number>();
+  /**
+   * Structural same-session foreground-turn state: active from `turn_start`/`user_message`/
+   * `reasoning`/`tool_call`/`tool_result` until `turn_end` or raw non-working transition.
+   */
+  private foregroundTurnActiveByAgent = new Map<string, { sessionKey: string; openToolCallIds: Set<string> }>();
   /** Screen-verified active interactive prompt (Ask menu / approval / auth) bound to its CAS raw state signature. */
   private activeInteractionByAgent = new Map<string, { rawSig: string; interaction: AgentInteraction }>();
   /** Live structured question tool calls observed from Uniflo, promoting Chat UI before screen scan catches up. */
@@ -524,8 +535,9 @@ export class Host {
     return this.runtimeReads.get(binding(a), async () => {
       const todo = this.todoFor(a);
       if (!todo || !a.sessionKey) return;
+      const TODO_HISTORY_FETCH_LIMIT = 300;
       const [page, native] = await Promise.all([
-        this.sources.includes("uniflo") ? this.uniflo.events(a.sessionKey).catch(() => undefined) : undefined,
+        this.sources.includes("uniflo") ? this.uniflo.events(a.sessionKey, TODO_HISTORY_FETCH_LIMIT).catch(() => undefined) : undefined,
         /^(?:omp|pi):/.test(a.sessionKey) ? this.uniflo.sessionSourcePath(a.sessionKey).then(path => readOmpPlan(a.sessionKey!, path)).catch(() => undefined) : nativeTodoEvent(a.sessionKey),
       ]);
       for (const ev of page?.events ?? []) todo.observe(ev);
@@ -1262,6 +1274,8 @@ export class Host {
       this.subscreenByAgent.size ||
       this.falseReviewBlockedByAgent.size ||
       this.falseWorkingByAgent.size ||
+      this.liveForegroundGenByAgent.size ||
+      this.foregroundTurnActiveByAgent.size ||
       this.activeInteractionByAgent.size ||
       this.liveQuestionToolByAgent.size ||
       this.lastRawStatusByAgent.size ||
@@ -1280,6 +1294,12 @@ export class Host {
       }
       for (const k of [...this.falseWorkingByAgent.keys()]) {
         if (!liveKeys.has(k)) this.falseWorkingByAgent.delete(k);
+      }
+      for (const k of [...this.liveForegroundGenByAgent.keys()]) {
+        if (!liveKeys.has(k)) this.liveForegroundGenByAgent.delete(k);
+      }
+      for (const k of [...this.foregroundTurnActiveByAgent.keys()]) {
+        if (!liveKeys.has(k)) this.foregroundTurnActiveByAgent.delete(k);
       }
       for (const k of [...this.activeInteractionByAgent.keys()]) {
         if (!liveKeys.has(k)) this.activeInteractionByAgent.delete(k);
@@ -1425,14 +1445,21 @@ export class Host {
         this.falseReviewBlockedByAgent.delete(next.key);
       }
       if (next.status === "working" && next.harness.toLowerCase() === "antigravity") {
-        const demotedSig = this.falseWorkingByAgent.get(next.key);
-        if (demotedSig === rawSig) {
-          next = { ...next, status: demotedFinishedStatus(rawTerm) };
-        } else if (demotedSig !== undefined) {
+        if (this.hasActiveForegroundTurn(next.key, next.sessionKey)) {
           this.falseWorkingByAgent.delete(next.key);
+        } else {
+          const demotedSig = this.falseWorkingByAgent.get(next.key);
+          if (demotedSig === rawSig) {
+            next = { ...next, status: demotedFinishedStatus(rawTerm) };
+          } else if (demotedSig !== undefined) {
+            this.falseWorkingByAgent.delete(next.key);
+          }
         }
       } else {
         this.falseWorkingByAgent.delete(next.key);
+        if (next.status !== "blocked") {
+          this.foregroundTurnActiveByAgent.delete(next.key);
+        }
       }
       return next;
     });
@@ -1526,13 +1553,53 @@ export class Host {
     return `hc:${status}:${rawTerm.status_ms ?? 0}:${rawTerm.turn ?? 0}:${statusKind}:${statusNote}:${errored}`;
   }
 
-  /** Processes live Uniflo session events for Portal detection and cross-harness Ask tool promotion. */
+  private bumpForegroundGen(agentKey: string): number {
+    const next = (this.liveForegroundGenByAgent.get(agentKey) ?? 0) + 1;
+    this.liveForegroundGenByAgent.set(agentKey, next);
+    return next;
+  }
+
+  private hasActiveForegroundTurn(agentKey: string, sessionKey: string | undefined): boolean {
+    if (!sessionKey) return false;
+    return this.foregroundTurnActiveByAgent.get(agentKey)?.sessionKey === sessionKey;
+  }
+
+  /** Processes live Uniflo session events for Portal detection, foreground turn arbitration, and cross-harness Ask tool promotion. */
   private observeLiveSessionEvent(sessionKey: string, ev: ConvEvent): void {
     const rootKey = this.uniflo.rootSessionKey(sessionKey);
     const agent = this.agents.find((x) => x.sessionKey === sessionKey || x.sessionKey === rootKey);
     if (!agent) return;
     if (agent.sessionKey === sessionKey) {
       if (this.todoFor(agent)?.observe(ev)) this.publish();
+      const isForegroundWorkEvent =
+        ev.kind === "turn_start" ||
+        ev.kind === "user_message" ||
+        ev.kind === "reasoning" ||
+        ev.kind === "tool_call" ||
+        ev.kind === "tool_result" ||
+        (ev.kind === "assistant_message" && ev.partial === true);
+      if (isForegroundWorkEvent) {
+        this.bumpForegroundGen(agent.key);
+        let entry = this.foregroundTurnActiveByAgent.get(agent.key);
+        if (!entry || entry.sessionKey !== sessionKey) {
+          entry = { sessionKey, openToolCallIds: new Set() };
+          this.foregroundTurnActiveByAgent.set(agent.key, entry);
+        }
+        if (ev.kind === "tool_call" && ev.call_id) {
+          entry.openToolCallIds.add(ev.call_id);
+        } else if (ev.kind === "tool_result" && ev.call_id) {
+          entry.openToolCallIds.delete(ev.call_id);
+        }
+        const clearedFalseWorking = this.falseWorkingByAgent.delete(agent.key);
+        const clearedFalseBlock = this.falseReviewBlockedByAgent.delete(agent.key);
+        if (clearedFalseWorking || clearedFalseBlock) {
+          this.publish();
+          this.scheduleInteractionRescan(300);
+        }
+      } else if (ev.kind === "turn_end") {
+        this.foregroundTurnActiveByAgent.delete(agent.key);
+        this.bumpForegroundGen(agent.key);
+      }
       if (ev.kind === "system" && ev.subtype === "model_switch" && !ev.partial && !ev.truncated) {
         this.modelReads.drop(this.modelReadKey(agent));
         // A slash command echoed as a system event is intent, not an acknowledgement.
@@ -1573,6 +1640,9 @@ export class Host {
     if (ev.kind === "turn_end" && agent.sessionKey === sessionKey) {
       if (this.liveQuestionToolByAgent.delete(agent.key)) {
         this.publish();
+      }
+      if (agent.status === "working" && agent.harness.toLowerCase() === "antigravity") {
+        this.scheduleInteractionRescan(300);
       }
     }
   }
@@ -3113,7 +3183,11 @@ export class Host {
             }
           }
 
+          let todoUpdated = false;
+          const liveAgentForTodo = !p.sub && a.sessionKey === curKey ? a : undefined;
+          const todoProj = liveAgentForTodo ? this.todoFor(liveAgentForTodo) : undefined;
           for (const e of r.events) {
+            if (todoProj?.observe(e)) todoUpdated = true;
             if ((liveAt.get(e.id) ?? 0) <= at) {
               const isFresh = initialLoaded && !seen.has(e.id);
               forward(e, false);
@@ -3122,6 +3196,7 @@ export class Host {
               }
             }
           }
+          if (todoUpdated) this.publish();
           if (r.events.length > 0 || !r.more) {
             lastPageSnap = buildSessionPageSnapshot(r.events, r.more);
           }
@@ -3306,6 +3381,8 @@ export class Host {
     this.uniflo.clearNamedNegativeCache();
     this.uniflo.triggerRefreshSoon(true);
     this.falseWorkingByAgent.delete(a.key);
+    this.foregroundTurnActiveByAgent.delete(a.key);
+    this.bumpForegroundGen(a.key);
     this.liveQuestionToolByAgent.delete(a.key);
     this.subscreenByAgent.delete(a.key);
 
@@ -3740,6 +3817,7 @@ export class Host {
         try {
           if (!this.hc.terminals.has(a.localId)) return;
           const beforeRawSig = this.rawHcSig(a.localId, a);
+          const beforeForegroundGen = this.liveForegroundGenByAgent.get(a.key) ?? 0;
           const modelVersion = this.observedModels.version(a);
           const snap = await this.hc.snapshotWithMeta(a.localId, 60);
           const text = snap?.text ?? (await this.hc.read(a.localId, 60)).text;
@@ -3748,6 +3826,8 @@ export class Host {
           const afterRawSig = this.rawHcSig(a.localId, a);
           // CAS guard: discard stale screen scan results when raw terminal state transitioned mid-read.
           if (afterRawSig !== beforeRawSig) return;
+          const afterForegroundGen = this.liveForegroundGenByAgent.get(a.key) ?? 0;
+          const scanStaleByForeground = afterForegroundGen !== beforeForegroundGen;
 
           if (!endsInPanel(text) && this.observedModels.observe(a, parseTerminalModelAndThinking(a.harness, text.trimEnd().split("\n").slice(-MODEL_FOOTER_LINES).join("\n")), modelVersion)) {
             this.modelReads.drop(this.modelReadKey(a));
@@ -3804,7 +3884,9 @@ export class Host {
                 screen: text,
               });
               if (isFalseBlock) {
-                if (this.falseReviewBlockedByAgent.get(a.key) !== beforeRawSig) {
+                if (scanStaleByForeground) {
+                  this.scheduleInteractionRescan(300);
+                } else if (this.falseReviewBlockedByAgent.get(a.key) !== beforeRawSig) {
                   this.falseReviewBlockedByAgent.set(a.key, beforeRawSig);
                   changed = true;
                   this.note(
@@ -3821,24 +3903,31 @@ export class Host {
               changed = true;
             }
             if (rawStatus === "working" && rawHarness.toLowerCase() === "antigravity") {
-              const isFalseWork = isFalseAntigravityWorkingState({
-                harness: rawHarness,
-                status: rawStatus,
-                screen: text,
-              });
-              if (isFalseWork) {
-                if (this.falseWorkingByAgent.get(a.key) !== beforeRawSig) {
-                  this.falseWorkingByAgent.set(a.key, beforeRawSig);
+              const currentSessionKey = this.selfByKey.get(a.key)?.sessionKey ?? a.sessionKey;
+              if (this.hasActiveForegroundTurn(a.key, currentSessionKey)) {
+                if (this.falseWorkingByAgent.delete(a.key)) changed = true;
+              } else {
+                const isFalseWork = isFalseAntigravityWorkingState({
+                  harness: rawHarness,
+                  status: rawStatus,
+                  screen: text,
+                });
+                if (isFalseWork) {
+                  if (scanStaleByForeground) {
+                    this.scheduleInteractionRescan(300);
+                  } else if (this.falseWorkingByAgent.get(a.key) !== beforeRawSig) {
+                    this.falseWorkingByAgent.set(a.key, beforeRawSig);
+                    changed = true;
+                    this.note(
+                      "info",
+                      "hc.false_working",
+                      `demoted false antigravity "working" state (footer idle) on ${a.localId} -> ${demotedFinishedStatus(rawTerm)}`,
+                      { agent: a.key },
+                    );
+                  }
+                } else if (this.falseWorkingByAgent.delete(a.key)) {
                   changed = true;
-                  this.note(
-                    "info",
-                    "hc.false_working",
-                    `demoted false antigravity "working" state (footer idle) on ${a.localId} -> ${demotedFinishedStatus(rawTerm)}`,
-                    { agent: a.key },
-                  );
                 }
-              } else if (this.falseWorkingByAgent.delete(a.key)) {
-                changed = true;
               }
             } else if (this.falseWorkingByAgent.delete(a.key)) {
               changed = true;
@@ -4319,6 +4408,7 @@ export class Host {
       }
       // In a turn, the program keeps typed text in its input box until the turn ends.
       const waiting = p.enter !== false && status === "working";
+      if (p.enter !== false) this.bumpForegroundGen(a.key);
       const clearedFalseWorking = p.enter !== false && this.falseWorkingByAgent.delete(a.key);
       if (waiting) {
         this.waits.add(a.key, queued.id, p.text, hostTs);
@@ -4525,6 +4615,18 @@ export class Host {
       const key = await this.sessionOf(p.agent, p.sub);
       if (!key) return { sessionKey: null, events: [], more: false, nextBefore: null };
       const r = await this.uniflo.events(key, p.limit ?? 80, p.before);
+      if (!p.sub && !p.before) {
+        const target = this.agents.find((x) => x.key === p.agent && x.sessionKey === key);
+        if (target) {
+          this.runtimeDemand.add(binding(target));
+          const todoProj = this.todoFor(target);
+          let todoUpdated = false;
+          for (const ev of r.events) {
+            if (todoProj?.observe(ev)) todoUpdated = true;
+          }
+          if (todoUpdated) this.publish();
+        }
+      }
       return { sessionKey: key, events: r.events, more: r.more, nextBefore: r.nextBefore };
     },
     "direct.offer": async (_p, from) => {
@@ -5105,8 +5207,8 @@ export class Host {
           currentModelOverride: selection?.currentModel, currentThinkingOverride: selection?.currentThinking,
           readTerminalTail: () => this.readModelText(a), onObserved: (value) => { observed = value; },
         });
-        if (this.modelReadKey(this.resolve(p.agent)) !== key || version !== this.observedModels.version(a)) throw new RpcFailure("conflict", "模型状态已更新，请刷新");
-        if (this.observedModels.observe(a, observed, version)) this.publishNow();
+        if (this.modelReadKey(this.resolve(p.agent)) !== key) throw new RpcFailure("conflict", "模型状态已更新，请刷新");
+        if (version === this.observedModels.version(a) && this.observedModels.observe(a, observed, version)) this.publishNow();
         const active = this.resolve(p.agent);
         // The catalog can contain a plausible alias/default that is not the selected provider.
         const rest = result.models.filter(m => m.id !== active.model).map(m => m.source === "current" ? { ...m, source: "catalog" as const } : m);
@@ -6024,6 +6126,7 @@ export class Host {
       const status = a.status;
       const queued = this.enqueueSend(a, relay.payload, true, "auto");
       const waiting = status === "working";
+      this.bumpForegroundGen(a.key);
       const clearedFalseWorking = this.falseWorkingByAgent.delete(a.key);
       if (waiting) {
         this.waits.add(a.key, queued.id, relay.payload, Date.now());

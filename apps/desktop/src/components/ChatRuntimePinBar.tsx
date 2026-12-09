@@ -15,6 +15,7 @@ import { rpcCall } from "../lib/relay";
 import { liveStore } from "../lib/store";
 import { requestOpenProcessDetail } from "./ProcessDetailModal";
 import {
+  clientFallbackTodoStore,
   reconcileAgentTodoList,
   type AgentProcessInfo,
   type AgentRuntimeInfo,
@@ -119,6 +120,23 @@ function parseMaybeObject(input: unknown): Record<string, unknown> | unknown[] |
     return input as Record<string, unknown> | unknown[];
   }
   return null;
+}
+
+const MAX_JSON_UNWRAP_DEPTH = 3;
+
+/** Unwraps raw arrays or JSON-encoded array strings (e.g. Antigravity `update_steps` `{ steps: "[...]" }`). */
+function parseMaybeArray(value: unknown): unknown[] | null {
+  let cur: unknown = value;
+  for (let depth = 0; depth < MAX_JSON_UNWRAP_DEPTH && typeof cur === "string"; depth += 1) {
+    const trimmed = cur.trim();
+    if (!trimmed || (trimmed[0] !== "[" && trimmed[0] !== '"')) return null;
+    try {
+      cur = JSON.parse(trimmed) as unknown;
+    } catch {
+      return null;
+    }
+  }
+  return Array.isArray(cur) ? cur : null;
 }
 
 function asNonEmptyString(value: unknown): string | undefined {
@@ -244,11 +262,9 @@ export function extractClientFallbackTodoList(
 
     // 1. Claude Code TodoWrite / todo_write / OpenCode todowrite
     if (norm === "todowrite" || norm === "todo_write") {
-      const arr = Array.isArray(parsed)
-        ? parsed
-        : parsed && Array.isArray((parsed as Record<string, unknown>).todos)
-          ? ((parsed as Record<string, unknown>).todos as unknown[])
-          : null;
+      const arr =
+        parseMaybeArray(parsed) ??
+        (parsed && !Array.isArray(parsed) ? parseMaybeArray((parsed as Record<string, unknown>).todos) : null);
       if (arr) {
         const items = parseStructuredTodoArray(arr, "todo");
         latestSnapshot = {
@@ -263,11 +279,9 @@ export function extractClientFallbackTodoList(
 
     // 2. Codex update_plan
     if (norm === "update_plan") {
-      const arr = Array.isArray(parsed)
-        ? parsed
-        : parsed && Array.isArray((parsed as Record<string, unknown>).plan)
-          ? ((parsed as Record<string, unknown>).plan as unknown[])
-          : null;
+      const arr =
+        parseMaybeArray(parsed) ??
+        (parsed && !Array.isArray(parsed) ? parseMaybeArray((parsed as Record<string, unknown>).plan) : null);
       if (arr) {
         const items = parseStructuredTodoArray(arr, "plan");
         latestSnapshot = {
@@ -280,13 +294,11 @@ export function extractClientFallbackTodoList(
       continue;
     }
 
-    // 3. Antigravity update_steps
+    // 3. Antigravity update_steps (steps may arrive as an array or a JSON-encoded string)
     if (norm === "update_steps") {
-      const arr = Array.isArray(parsed)
-        ? parsed
-        : parsed && Array.isArray((parsed as Record<string, unknown>).steps)
-          ? ((parsed as Record<string, unknown>).steps as unknown[])
-          : null;
+      const arr =
+        parseMaybeArray(parsed) ??
+        (parsed && !Array.isArray(parsed) ? parseMaybeArray((parsed as Record<string, unknown>).steps) : null);
       if (arr) {
         const items = parseStructuredTodoArray(arr, "step");
         latestSnapshot = {
@@ -301,11 +313,9 @@ export function extractClientFallbackTodoList(
 
     // 4. Gemini CLI write_todos
     if (norm === "write_todos") {
-      const arr = Array.isArray(parsed)
-        ? parsed
-        : parsed && Array.isArray((parsed as Record<string, unknown>).todos)
-          ? ((parsed as Record<string, unknown>).todos as unknown[])
-          : null;
+      const arr =
+        parseMaybeArray(parsed) ??
+        (parsed && !Array.isArray(parsed) ? parseMaybeArray((parsed as Record<string, unknown>).todos) : null);
       if (arr) {
         const items = parseStructuredTodoArray(arr, "gemini");
         latestSnapshot = {
@@ -318,17 +328,18 @@ export function extractClientFallbackTodoList(
       continue;
     }
 
-    // 5. Cline / Roo Code update_todo_list (Markdown string OR array)
+    // 5. Cline / Roo Code update_todo_list (Markdown string OR array / JSON-encoded array)
     if (norm === "update_todo_list") {
       let items: AgentTodoItem[] | null = null;
       if (typeof ev.input === "string" && !parsed) {
         items = parseMarkdownChecklist(ev.input);
       } else if (parsed && !Array.isArray(parsed)) {
         const todosVal = (parsed as Record<string, unknown>).todos;
-        if (typeof todosVal === "string") {
+        const asArr = parseMaybeArray(todosVal);
+        if (asArr) {
+          items = parseStructuredTodoArray(asArr, "todo");
+        } else if (typeof todosVal === "string") {
           items = parseMarkdownChecklist(todosVal);
-        } else if (Array.isArray(todosVal)) {
-          items = parseStructuredTodoArray(todosVal, "todo");
         }
       } else if (Array.isArray(parsed)) {
         items = parseStructuredTodoArray(parsed, "todo");
@@ -487,17 +498,20 @@ export function formatProcessCpu(cpuPct?: number): string | null {
 
 export const RADIAL_RING_RADIUS = 5.6;
 export const RADIAL_RING_CIRCUMFERENCE = Number((2 * Math.PI * RADIAL_RING_RADIUS).toFixed(2));
-const RADIAL_RING_INDETERMINATE_DASH = "11 25";
-const RADIAL_RING_ORBIT_DASH = "9 27";
+const RADIAL_RING_INDETERMINATE_DASH = "10.5 25";
 const RADIAL_RING_MIN_VISIBLE_PCT = 6;
+const RADIAL_RING_LIVE_MIN_VISIBLE_PCT = 10;
+const RADIAL_RING_LIVE_MAX_PCT = 85;
 
 /**
  * Compact SVG radial progress ring rendered directly to the LEFT of `N/M` task counters.
- * Replaces awkward horizontal underline bars with a clean, animated circular indicator:
- * - Live `0/N`: continuous GPU-composited orbital arc (`rt-pin-spin`)
- * - Live partial `k/N`: determinate progress stroke + subtle live orbiting rim
- * - All done `N/N`: crisp filled mint ring + checkmark
- * - Paused/pending: calm static radial progress arc
+ * Uses a SINGLE cohesive arc per state (never a fixed arc colliding with a separate moving piece):
+ * - Live (`0/N` indeterminate): one clean ~30% orbital spinner arc rotating smoothly around `(50%, 50%)`.
+ * - Live partial (`k/N`, e.g. `1/6` = 17%, `2/5` = 40%): one unified proportional blue sweep arc
+ *   (honest completion ratio, floored only at 10% for tiny fractions like 1/20) rotating smoothly
+ *   around the exact `(50%, 50%)` square SVG center via `rt-radial-spin-layer rt-radial-orbit rt-pin-spin`.
+ * - All done (`N/N`): calm static mint ring + checkmark (zero motion).
+ * - Paused/pending (`!live && !done`): calm static determinate arc from 12 o'clock clockwise.
  */
 export function RadialTodoRing({
   size = 14,
@@ -522,42 +536,31 @@ export function RadialTodoRing({
   const toneCls = done ? " is-done" : live ? " is-live" : "";
   const indetCls = indeterminate ? " is-indeterminate" : "";
   const arcExtra = arcClassName ? ` ${arcClassName}` : "";
+  const isOrbiting = live && !done;
+  const liveSweepPct = Math.max(RADIAL_RING_LIVE_MIN_VISIBLE_PCT, Math.min(RADIAL_RING_LIVE_MAX_PCT, clampedPct));
+  const liveArcLen = Number(((RADIAL_RING_CIRCUMFERENCE * liveSweepPct) / 100).toFixed(2));
+  const liveGapLen = Number((RADIAL_RING_CIRCUMFERENCE - liveArcLen + 1).toFixed(2));
+  const liveDashArray = indeterminate ? RADIAL_RING_INDETERMINATE_DASH : `${liveArcLen} ${liveGapLen}`;
 
   return (
-    <span className={`rt-radial-ring${toneCls}${indetCls}${className ? ` ${className}` : ""}`} aria-hidden>
+    <span
+      className={`rt-radial-ring${toneCls}${indetCls}${className ? ` ${className}` : ""}`}
+      style={{ width: size, height: size }}
+      aria-hidden
+    >
       <svg className="rt-radial-svg" viewBox="0 0 16 16" width={size} height={size}>
         <circle className="rt-radial-track" cx="8" cy="8" r={RADIAL_RING_RADIUS} />
-        {indeterminate ? (
+        {!isOrbiting ? (
           <circle
-            className={`rt-radial-arc rt-pin-spin${toneCls}${indetCls}${arcExtra}`}
+            className={`rt-radial-arc${toneCls}${arcExtra}`}
             cx="8"
             cy="8"
             r={RADIAL_RING_RADIUS}
-            strokeDasharray={RADIAL_RING_INDETERMINATE_DASH}
-            strokeDashoffset={0}
+            transform="rotate(-90 8 8)"
+            strokeDasharray={RADIAL_RING_CIRCUMFERENCE}
+            strokeDashoffset={dashOffset}
           />
-        ) : (
-          <>
-            <circle
-              className={`rt-radial-arc${toneCls}${arcExtra}`}
-              cx="8"
-              cy="8"
-              r={RADIAL_RING_RADIUS}
-              strokeDasharray={RADIAL_RING_CIRCUMFERENCE}
-              strokeDashoffset={dashOffset}
-            />
-            {live && !done ? (
-              <circle
-                className="rt-radial-orbit rt-pin-spin"
-                cx="8"
-                cy="8"
-                r={RADIAL_RING_RADIUS}
-                strokeDasharray={RADIAL_RING_ORBIT_DASH}
-                strokeDashoffset={0}
-              />
-            ) : null}
-          </>
-        )}
+        ) : null}
         {done ? (
           <path
             className="rt-radial-check"
@@ -568,6 +571,23 @@ export function RadialTodoRing({
           />
         ) : null}
       </svg>
+      {isOrbiting ? (
+        <svg
+          className={`rt-radial-spin-layer rt-radial-orbit rt-pin-spin${toneCls}${indetCls}`}
+          viewBox="0 0 16 16"
+          width={size}
+          height={size}
+        >
+          <circle
+            className={`rt-radial-arc${toneCls}${indetCls}${arcExtra}`}
+            cx="8"
+            cy="8"
+            r={RADIAL_RING_RADIUS}
+            strokeDasharray={liveDashArray}
+            strokeDashoffset={0}
+          />
+        </svg>
+      ) : null}
     </span>
   );
 }
@@ -649,14 +669,20 @@ export function ChatRuntimePinBar({
   const runtimeRevision = (agent as Agent & { runtimeRevision?: number }).runtimeRevision;
   const [fetchedRuntime, setFetchedRuntime] = useState<AgentRuntimeInfo | null>(null);
   const hostOnline = liveStore.use((s) => Boolean(s.devices[agent.deviceId]?.online));
+  const storeFallbackTodo = clientFallbackTodoStore.use((s) => s.byAgent[agent.key] ?? null);
+  const needsRuntimeFetch =
+    (!snapshotRuntime && runtimeRevision !== undefined) ||
+    (!snapshotRuntime?.todoList && Boolean(agent.sessionKey) && !agent.isShell);
 
   useEffect(() => {
     setFetchedRuntime(null);
-  }, [agent.key]);
+  }, [agent.key, agent.sessionKey]);
 
   useEffect(() => {
-    // Under large-fleet snapshot pressure, hostd omits inline `agent.runtime` and bumps `runtimeRevision`.
-    if (snapshotRuntime || !hostOnline || runtimeRevision === undefined) return;
+    // Under large-fleet snapshot pressure, hostd omits inline `agent.runtime` and bumps `runtimeRevision`;
+    // also fetch once when a live session has processes but no inline `todoList` yet so hostd registers
+    // `runtimeDemand` and seeds historical todos without requiring the user to open the top popover first.
+    if (!hostOnline || !needsRuntimeFetch) return;
     let alive = true;
     void rpcCall(agent.deviceId, "agent.runtime", { agent: agent.key }, RUNTIME_PIN_FETCH_TIMEOUT_MS)
       .then((res) => {
@@ -666,13 +692,19 @@ export function ChatRuntimePinBar({
     return () => {
       alive = false;
     };
-  }, [agent.deviceId, agent.key, hostOnline, runtimeRevision, snapshotRuntime]);
+  }, [agent.deviceId, agent.key, agent.sessionKey, hostOnline, needsRuntimeFetch, runtimeRevision]);
 
   const effectiveRuntime = snapshotRuntime ?? fetchedRuntime ?? undefined;
   const processes = effectiveRuntime?.processes ?? [];
   const todoList = useMemo(
-    () => reconcileAgentTodoList(effectiveRuntime?.todoList, fallbackTodoList),
-    [effectiveRuntime?.todoList, fallbackTodoList],
+    () =>
+      reconcileAgentTodoList(
+        snapshotRuntime?.todoList,
+        fetchedRuntime?.todoList,
+        fallbackTodoList,
+        storeFallbackTodo,
+      ),
+    [fallbackTodoList, fetchedRuntime?.todoList, snapshotRuntime?.todoList, storeFallbackTodo],
   );
 
   const hasTodos = Boolean(todoList && todoList.items.length > 0);

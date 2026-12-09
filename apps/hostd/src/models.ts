@@ -7,7 +7,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
-import { chooseVisible } from "./modelPicker.ts";
+import { chooseOpenCodeModel, chooseVisible } from "./modelPicker.ts";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -1073,6 +1073,7 @@ function readLocalConfiguredDetails(homeDir = homedir()): {
     }
   }
 
+  const codexCatalogFiles: string[] = [];
   const codexToml = join(homeDir, ".codex", "config.toml");
   if (existsSync(codexToml)) {
     try {
@@ -1084,6 +1085,50 @@ function readLocalConfiguredDetails(homeDir = homedir()): {
       const e = /^\s*model_reasoning_effort\s*=\s*["']([^"'\n]+)["']/m.exec(raw);
       if (e?.[1]?.trim()) {
         thinkingByHarness.codex = e[1].trim().toLowerCase();
+      }
+      const cat = /^\s*model_catalog_json\s*=\s*["']([^"'\n]+)["']/m.exec(raw);
+      if (cat?.[1]?.trim()) {
+        const catPath = cat[1].trim().startsWith("~/") ? join(homeDir, cat[1].trim().slice(2)) : cat[1].trim();
+        codexCatalogFiles.push(catPath);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  codexCatalogFiles.push(join(homeDir, ".codex", "models_cache.json"));
+  const seenCodexSlugs = new Set<string>();
+  for (const catFile of codexCatalogFiles) {
+    if (!existsSync(catFile)) continue;
+    try {
+      const json = JSON.parse(readFileSync(catFile, "utf8")) as {
+        models?: Array<{
+          slug?: unknown;
+          display_name?: unknown;
+          default_reasoning_level?: unknown;
+          supported_reasoning_levels?: Array<{ effort?: unknown }>;
+        }>;
+      };
+      if (!Array.isArray(json?.models)) continue;
+      for (const entry of json.models) {
+        if (!entry || typeof entry !== "object") continue;
+        const slug = typeof entry.slug === "string" ? entry.slug.trim() : "";
+        if (!slug) continue;
+        const slugKey = slug.toLowerCase();
+        if (seenCodexSlugs.has(slugKey)) continue;
+        seenCodexSlugs.add(slugKey);
+        const label = typeof entry.display_name === "string" && entry.display_name.trim() ? entry.display_name.trim() : slug;
+        const levels = Array.isArray(entry.supported_reasoning_levels)
+          ? entry.supported_reasoning_levels
+              .map((lv) => (typeof lv?.effort === "string" ? lv.effort.trim().toLowerCase() : ""))
+              .filter(Boolean)
+          : [];
+        out.push({
+          id: slug,
+          label,
+          provider: "codex",
+          ...(levels.length > 0 ? { reasoning: true, thinkingLevels: [...new Set(levels)] } : {}),
+          source: "catalog",
+        });
       }
     } catch {
       /* ignore */
@@ -1940,6 +1985,27 @@ export async function getAgentModels(
       combinedCatalog.push(yItem);
     }
   }
+  if (hNorm === "codex") {
+    for (const lItem of localCfg.models) {
+      if (lItem.provider && lItem.provider !== "codex") continue;
+      const lKey = lItem.id.toLowerCase();
+      const existingIdx = catIdx.get(lKey);
+      if (existingIdx !== undefined) {
+        const cur = combinedCatalog[existingIdx]!;
+        combinedCatalog[existingIdx] = {
+          ...cur,
+          ...(cur.label === cur.id && lItem.label && lItem.label !== lItem.id ? { label: lItem.label } : {}),
+          ...(cur.provider ? {} : lItem.provider ? { provider: lItem.provider } : {}),
+          ...(cur.contextWindow ? {} : lItem.contextWindow ? { contextWindow: lItem.contextWindow } : {}),
+          ...(cur.reasoning !== undefined ? {} : lItem.reasoning !== undefined ? { reasoning: lItem.reasoning } : {}),
+          ...(!cur.thinkingLevels?.length && lItem.thinkingLevels?.length ? { thinkingLevels: lItem.thinkingLevels } : {}),
+        };
+      } else {
+        catIdx.set(lKey, combinedCatalog.length);
+        combinedCatalog.push(lItem);
+      }
+    }
+  }
 
   let rawModel = opts.currentModelOverride?.trim() || "";
   if (!rawModel) {
@@ -2102,7 +2168,7 @@ export async function getAgentModels(
     finalModel,
   );
   // Apply declared CLAUDE_CODE_MODEL_CAPABILITIES and never clamp away an explicit live effort level.
-  const canonicalOrder = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"];
+  const canonicalOrder = ["none", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "auto"];
   const sortThinkingLevels = (levels: string[]) =>
     levels.sort((a, b) => {
       const ia = canonicalOrder.indexOf(a);
@@ -2127,7 +2193,7 @@ export async function getAgentModels(
     explicitLiveThinking &&
     mergedThinkingLevels.length > 0 &&
     !mergedThinkingLevels.includes(explicitLiveThinking) &&
-    /^(?:off|minimal|low|medium|high|xhigh|max|auto)$/.test(explicitLiveThinking)
+    /^(?:none|off|minimal|low|medium|high|xhigh|max|ultra|persistent|auto)$/.test(explicitLiveThinking)
   ) {
     mergedThinkingLevels.push(explicitLiveThinking);
     sortThinkingLevels(mergedThinkingLevels);
@@ -2276,11 +2342,42 @@ export async function setAgentModelAndThinking(
     // Never write a process-global default to stand in for a live instance change.
     if (thinkingLevel && !["codex", "dsh", "factory"].includes(hNorm)) throw new Error("该选择器没有可精确寻址的思考档位");
     if (!modelId && !agent.model) throw new Error("无法核实当前模型");
+    const targetModelId = modelId ?? agent.model;
+    const modelAliases: string[] = [];
+    if (hNorm === "codex" && targetModelId) {
+      const localCodex = readLocalConfiguredDetails(home).models.filter((m) => m.provider === "codex");
+      const found = localCodex.find(
+        (m) => m.id.toLowerCase() === targetModelId.toLowerCase() || m.label.toLowerCase() === targetModelId.toLowerCase(),
+      );
+      if (found) {
+        if (found.label && found.label !== targetModelId) modelAliases.push(found.label);
+        if (found.id && found.id !== targetModelId) modelAliases.push(found.id);
+      }
+    }
     await sendLine(hNorm === "opencode" ? "/models" : "/model");
-    await chooseVisible("model", modelId ?? agent.model, readPicker, sendKeys);
-    if (hNorm === "codex" || hNorm === "dsh") await chooseVisible("effort", thinkingLevel, readPicker, sendKeys);
+    if (hNorm === "opencode" && targetModelId) {
+      const typeFilter = async (text: string) => {
+        if (agent.source === "hc") await transport.hc.send(agent.localId, text, false);
+        else if (transport.herdr) await transport.herdr.send(agent.localId, text, false);
+      };
+      await chooseOpenCodeModel(targetModelId, readPicker, typeFilter, sendKeys);
+    } else {
+      await chooseVisible("model", targetModelId, readPicker, sendKeys, {
+        aliases: modelAliases,
+        preferSessionKey: false,
+      });
+    }
+    if (hNorm === "codex" || hNorm === "dsh") {
+      await chooseVisible("effort", thinkingLevel, readPicker, sendKeys, {
+        preferSessionKey: hNorm === "codex",
+      });
+    }
     if (hNorm === "factory" && thinkingLevel) for (const cmd of plan.commands) await sendLine(cmd);
-    return { note: "已通过终端模型选择器提交" };
+    return {
+      ...(targetModelId ? { currentModel: targetModelId } : {}),
+      ...(thinkingLevel ? { currentThinking: thinkingLevel } : {}),
+      note: hNorm === "codex" ? "已通过终端模型选择器提交（仅当前会话）" : "已通过终端模型选择器提交",
+    };
   }
   if (hNorm === "opencode" && thinkingLevel) throw new Error("不能通过循环快捷键保证选中指定思考档位");
   if (thinkingLevel && !["amp", "factory"].includes(hNorm) && !builtin.some(c => ["/effort", "/thinking", "/reasoning", "/reasoning-effort"].includes(c.name)) && hNorm !== "gemini")

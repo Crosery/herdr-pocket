@@ -243,26 +243,68 @@ export function matchMobilePendingUserText(
   return false;
 }
 
+const MOBILE_ELLIPSIS_SUFFIX_RE = /(?:\.{3,}|…)\s*$/;
+const MOBILE_COALESCED_BOUNDARY_RE = /[。！？.!?；;：:\n\r]/;
+const MOBILE_MIN_ELLIPSIZED_NORM_LEN = 10;
+const MOBILE_MIN_COALESCED_NORM_LEN = 8;
+
 /**
- * Matches a pending send that was concatenated by a harness TUI into a multi-line/multi-paragraph
- * persisted `user_message` together with another queued prompt.
+ * Matches a pending send (or TUI-ellipsized preview ending in `...`/`…`) that was concatenated
+ * by a harness TUI into a multi-line OR same-line persisted `user_message` together with another
+ * queued prompt.
  */
 export function matchMobilePendingMergedUserText(
   said: string,
   x: Pick<PendingSend, "text" | "pictures" | "deliveredText" | "uploadedPaths">,
 ): boolean {
-  if (!said || !said.includes("\n")) return false;
+  if (!said) return false;
   if (isMobileSlashText(x.text)) return false;
+  const hayNorm = normalizeFuzzyText(said);
+  if (!hayNorm) return false;
+
+  const trimmed = x.text.trim();
+  if (MOBILE_ELLIPSIS_SUFFIX_RE.test(trimmed)) {
+    const prefixNorm = normalizeFuzzyText(trimmed.replace(MOBILE_ELLIPSIS_SUFFIX_RE, "").trim());
+    if (prefixNorm.length >= MOBILE_MIN_ELLIPSIZED_NORM_LEN) {
+      const idx = hayNorm.indexOf(prefixNorm);
+      if (idx === 0 || (idx > 0 && MOBILE_COALESCED_BOUNDARY_RE.test(hayNorm[idx - 1]!))) {
+        return true;
+      }
+    }
+  }
+
   const targetNorm = normalizeFuzzyText(x.text);
-  if (targetNorm.length < 8) return false;
-  const segments = said
-    .split(/\n+/)
-    .map((seg) => seg.trim())
-    .filter(Boolean);
-  if (segments.length < 2) return false;
-  for (const seg of segments) {
-    if (normalizeFuzzyText(seg) === targetNorm || matchMobilePendingUserText(seg, x)) {
-      return true;
+  if (targetNorm.length < MOBILE_MIN_COALESCED_NORM_LEN) return false;
+
+  if (said.includes("\n")) {
+    const segments = said
+      .split(/\n+/)
+      .map((seg) => seg.trim())
+      .filter(Boolean);
+    if (segments.length >= 2) {
+      for (const seg of segments) {
+        if (normalizeFuzzyText(seg) === targetNorm || matchMobilePendingUserText(seg, x)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  // Same-line concatenation without newline (e.g. Antigravity flushing `M1。M2` into one user_message).
+  if (hayNorm.length > targetNorm.length) {
+    let from = 0;
+    while (from <= hayNorm.length - targetNorm.length) {
+      const idx = hayNorm.indexOf(targetNorm, from);
+      if (idx < 0) break;
+      const end = idx + targetNorm.length;
+      const atStart = idx === 0;
+      const atEnd = end === hayNorm.length;
+      const prevBoundary = atStart || MOBILE_COALESCED_BOUNDARY_RE.test(hayNorm[idx - 1]!);
+      const nextBoundary = atEnd || MOBILE_COALESCED_BOUNDARY_RE.test(hayNorm[end]!);
+      if (atStart || atEnd || (prevBoundary && nextBoundary)) {
+        return true;
+      }
+      from = idx + 1;
     }
   }
   return false;

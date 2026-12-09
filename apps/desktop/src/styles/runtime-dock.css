@@ -343,12 +343,26 @@
 
 .rt-radial-svg {
   display: block;
+  width: 100%;
+  height: 100%;
   overflow: visible;
+}
+
+/* Rotate the entire square SVG element around 50% 50% (zero WebKit fill-box pivot drift) */
+.rt-radial-spin-layer {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  transform-origin: 50% 50%;
+  pointer-events: none;
 }
 
 .rt-radial-track {
   fill: none;
-  stroke: color-mix(in srgb, currentColor 20%, var(--divider));
+  stroke: color-mix(in srgb, currentColor 22%, var(--divider));
   stroke-width: 1.7;
 }
 
@@ -357,24 +371,15 @@
   stroke: currentColor;
   stroke-width: 1.85;
   stroke-linecap: round;
-  transform-box: fill-box;
-  transform-origin: center;
-  transform: rotate(-90deg);
   transition: stroke-dashoffset 280ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.rt-radial-arc.is-indeterminate {
-  transform: none;
-  transform-origin: 8px 8px;
-}
-
-.rt-radial-orbit {
+.rt-radial-orbit-arc {
   fill: none;
   stroke: color-mix(in srgb, var(--lav-text) 72%, currentColor);
   stroke-width: 1.5;
   stroke-linecap: round;
-  opacity: 0.62;
-  transform-origin: 8px 8px;
+  opacity: 0.65;
 }
 
 .rt-radial-check {
@@ -556,16 +561,17 @@
   display: flex;
   flex-direction: column;
   gap: 5px;
+  flex: 0 0 auto;
   min-width: 0;
   width: 100%;
   max-width: 100%;
-  overflow-x: hidden;
 }
 
 .rt-proc-row {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  flex: 0 0 auto;
   padding: 7px 9px;
   border-radius: 9px;
   border: 1px solid var(--divider);
@@ -613,6 +619,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  flex: 0 0 auto;
   min-width: 0;
   width: 100%;
   max-width: 100%;
@@ -641,6 +648,7 @@
 .rt-proc-name {
   font-size: calc(12px * var(--ts, 1));
   font-weight: 650;
+  line-height: 1.4;
   color: var(--ink);
   min-width: 0;
   max-width: 100%;
@@ -651,6 +659,7 @@
 
 .rt-proc-pid {
   font-size: calc(10.5px * var(--ts, 1));
+  line-height: 1.4;
   color: var(--faint);
   flex: none;
 }
@@ -674,12 +683,16 @@
   align-items: center;
   gap: 6px;
   font-size: calc(10.5px * var(--ts, 1));
+  line-height: 1.4;
   color: var(--muted);
   flex: none;
 }
 
 .rt-proc-cmd {
+  flex: 0 0 auto;
   font-size: calc(11px * var(--ts, 1));
+  line-height: 1.45;
+  padding-bottom: 1px;
   color: var(--muted);
   min-width: 0;
   width: 100%;
@@ -776,12 +789,16 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
+  flex: 0 0 auto;
+  min-width: 0;
+  width: 100%;
 }
 
 .rt-todo-row {
   display: flex;
   align-items: flex-start;
   gap: 7px;
+  flex: 0 0 auto;
   padding: 6px 8px;
   border-radius: 8px;
   border: 1px solid var(--divider);
@@ -1174,11 +1191,10 @@
   overflow-x: hidden;
   overflow-y: auto;
   scrollbar-width: thin;
-  padding: 7px 8px 8px;
+  padding: 0 0 8px;
   border-radius: 14px;
   border: 1px solid color-mix(in srgb, var(--divider) 92%, var(--line-pink));
-  background: color-mix(in srgb, var(--surface) 97%, var(--surface-2));
-  backdrop-filter: blur(18px);
+  background: var(--surface);
   box-shadow: var(--shadow-lg, var(--shadow));
   min-width: 0;
   max-width: 100%;
@@ -1213,15 +1229,20 @@
 }
 
 .rt-pin-drawer-head {
+  position: sticky;
+  top: 0;
+  z-index: 3;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 0 2px 6px;
-  border-bottom: 1px solid color-mix(in srgb, var(--divider) 72%, transparent);
+  padding: 7px 10px 6px;
+  border-bottom: 1px solid color-mix(in srgb, var(--divider) 76%, transparent);
+  background: var(--surface);
   min-width: 0;
-  max-width: 100%;
-  flex: none;
+  width: 100%;
+  box-sizing: border-box;
+  flex: 0 0 auto;
 }
 
 .rt-pin-drawer-meta {
@@ -1244,18 +1265,20 @@
 .rt-pin-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
+  flex: 0 0 auto;
   min-width: 0;
   width: 100%;
   max-width: 100%;
-  overflow-x: hidden;
-  padding-top: 2px;
+  padding: 2px 8px 0;
+  box-sizing: border-box;
 }
 
 .rt-pin-todo-row {
   display: flex;
   align-items: flex-start;
   gap: 9px;
+  flex: 0 0 auto;
   padding: 5.5px 8px;
   border-radius: 8px;
   border: 1px solid transparent;
@@ -1304,7 +1327,8 @@
   display: flex;
   flex-direction: column;
   gap: 3px;
-  padding: 6px 8px;
+  flex: 0 0 auto;
+  padding: 7px 9px;
   border-radius: 8px;
   border: 1px solid transparent;
   background: color-mix(in srgb, var(--surface-2) 66%, transparent);
