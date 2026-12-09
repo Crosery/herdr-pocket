@@ -2743,6 +2743,9 @@ async function talk(cmd: "read" | "send" | "keys" | "stop", argv: string[], lead
   const s = await state();
   const d = s.devices.find((x) => x.id === devName) ?? s.devices.find((x) => x.name === devName);
   if (!d) failCtx(ctx, `agents ${cmd}`, "not_found", `no device "${devName}". Try \`hrp devices\`.`, EXIT_FAIL, ["hrp devices"]);
+  if (cmd === "read" && d.id === s.deviceId) {
+    failCtx(ctx, `agents ${cmd}`, "local_target", "that is this computer: use `hc read` directly (or `--view thread` for conversation history).", EXIT_FAIL);
+  }
   const agent = `${d.id}/${local.includes(":") ? local : `hc:${local}`}`;
   let method: RpcMethod;
   let params: unknown;
