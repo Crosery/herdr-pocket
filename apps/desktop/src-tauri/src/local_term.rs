@@ -1366,43 +1366,67 @@ fn spawn_warm_pool_refill(client: Arc<ClientHandle>) {
     let _ = thread::Builder::new()
         .name("hc-warm-pool".into())
         .spawn(move || {
-            let _ = set_current_thread_qos(QosClass::Background);
-            for _ in 0..WARM_POOL_TARGET {
-                let (alive, expired, need_more) = {
+            // Utility QoS keeps warm shell refills fast on Apple Silicon without competing with UserInteractive UI.
+            let _ = set_current_thread_qos(QosClass::Utility);
+            const MAX_REFILL_PASSES: usize = 2;
+            for _pass in 0..MAX_REFILL_PASSES {
+                for _ in 0..WARM_POOL_TARGET {
+                    let (alive, expired, need_more) = {
+                        let Ok(mut s) = client.state.lock() else {
+                            break;
+                        };
+                        let now = Instant::now();
+                        let expired = s.warm_pool.prune_expired(now);
+                        let needs_hint_cwd = s
+                            .warm_hint
+                            .as_ref()
+                            .is_some_and(|h| !h.cwd.is_empty() && !s.warm_pool.has_fresh_for_cwd(&h.cwd, now));
+                        let need = s.alive && (s.warm_pool.needs_refill(now) || needs_hint_cwd);
+                        (s.alive, expired, need)
+                    };
+                    for old in expired {
+                        kill_standby_entry(&client, old);
+                    }
+                    if !alive || !need_more {
+                        break;
+                    }
+                    let Some(entry) = spawn_one_warm_shell(&client) else {
+                        break;
+                    };
+                    let overflow = {
+                        let Ok(mut s) = client.state.lock() else {
+                            kill_standby_entry(&client, entry);
+                            break;
+                        };
+                        if !s.alive {
+                            Some(entry)
+                        } else {
+                            s.warm_pool.push(entry)
+                        }
+                    };
+                    if let Some(evicted) = overflow {
+                        kill_standby_entry(&client, evicted);
+                    }
+                }
+                // Re-check once if warm_hint changed mid-refill so a newly selected workspace CWD is never missed.
+                let needs_another_pass = {
                     let Ok(mut s) = client.state.lock() else {
                         break;
                     };
                     let now = Instant::now();
-                    let expired = s.warm_pool.prune_expired(now);
-                    let needs_hint_cwd = s
+                    let still_needs_hint = s
                         .warm_hint
                         .as_ref()
                         .is_some_and(|h| !h.cwd.is_empty() && !s.warm_pool.has_fresh_for_cwd(&h.cwd, now));
-                    let need = s.alive && (s.warm_pool.needs_refill(now) || needs_hint_cwd);
-                    (s.alive, expired, need)
-                };
-                for old in expired {
-                    kill_standby_entry(&client, old);
-                }
-                if !alive || !need_more {
-                    break;
-                }
-                let Some(entry) = spawn_one_warm_shell(&client) else {
-                    break;
-                };
-                let overflow = {
-                    let Ok(mut s) = client.state.lock() else {
-                        kill_standby_entry(&client, entry);
-                        break;
-                    };
-                    if !s.alive {
-                        Some(entry)
+                    if s.alive && (s.warm_pool.needs_refill(now) || still_needs_hint) {
+                        true
                     } else {
-                        s.warm_pool.push(entry)
+                        s.warm_refilling = false;
+                        false
                     }
                 };
-                if let Some(evicted) = overflow {
-                    kill_standby_entry(&client, evicted);
+                if !needs_another_pass {
+                    return;
                 }
             }
             if let Ok(mut s) = client.state.lock() {

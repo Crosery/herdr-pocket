@@ -26,6 +26,7 @@ import {
   listComputerUseDevices,
   resolveHostPlatform,
   runComputerUseDoctor,
+  runOpenCuSetup,
   type ComputerUseRuntimeDeps,
 } from "./computerUseRuntime.ts";
 import { CONFIG_DIR, loadConfig } from "./config.ts";
@@ -74,6 +75,8 @@ const HUMAN_ONLY_TOOLS = new Set([
   "cu.resume",
   "cu.stop",
   "cu.install",
+  "cu.setup",
+  "setup",
 ]);
 
 export const HOSTD_CU_BRIDGE_FILE = join(CONFIG_DIR, "hostd-cu.json");
@@ -636,7 +639,8 @@ export async function startResidentComputerUseBridge(
         urlPath === "/v1/cu/takeover" ||
         urlPath === "/v1/cu/resume" ||
         urlPath === "/v1/cu/stop" ||
-        urlPath === "/v1/cu/install"
+        urlPath === "/v1/cu/install" ||
+        urlPath === "/v1/cu/setup"
       ) {
         sendJson(res, 403, {
           code: "forbidden",
@@ -813,6 +817,28 @@ export async function runComputerUseInstall(
       },
       opts?.runtimeDeps,
     );
+  } catch (err) {
+    if (err instanceof ComputerUsePluginError) throw err;
+    throw new ComputerUsePluginError("internal", err instanceof Error ? err.message : String(err));
+  }
+}
+
+export async function runComputerUseSetup(
+  params: RpcMethods["cu.setup"]["params"],
+  opts?: ComputerUsePluginOptions,
+): Promise<RpcResult<"cu.setup">> {
+  if (params.actor !== "user") {
+    throw new ComputerUsePluginError("forbidden", "运行 OpenCU 权限授权与初始化仅限人工操作执行 (actor=user)");
+  }
+  const enabled = isComputerUseEnabled(opts);
+  try {
+    return await runOpenCuSetup({
+      target: params.target,
+      action: params.action,
+      openSettings: params.openSettings,
+      enabled,
+      deps: opts?.runtimeDeps,
+    });
   } catch (err) {
     if (err instanceof ComputerUsePluginError) throw err;
     throw new ComputerUsePluginError("internal", err instanceof Error ? err.message : String(err));

@@ -67,6 +67,9 @@ const PIP_MIN_H = 188;
 const PIP_MAX_W = 720;
 const PIP_MAX_H = 560;
 const PIP_MARGIN = 10;
+const PIP_STREAM_FPS = 15;
+const PIP_STREAM_MAX_WIDTH = 960;
+const PIP_STREAM_QUALITY = 72;
 const ZERO_PAN = { x: 0, y: 0 };
 const EMPTY_MODS: string[] = [];
 const NOOP = () => {};
@@ -397,9 +400,9 @@ export function AiBrowserFloatingPiP() {
   useEffect(() => {
     if (!activeItem || collapsed || isTucked || selection.occludedByNative || docHidden) return;
     return subscribePortalFrames(activeItem.hostId, activeItem.id, {
-      fps: 15,
-      maxWidth: 640,
-      quality: 55,
+      fps: PIP_STREAM_FPS,
+      maxWidth: PIP_STREAM_MAX_WIDTH,
+      quality: PIP_STREAM_QUALITY,
     });
   }, [activeItem?.hostId, activeItem?.id, collapsed, docHidden, isTucked, selection.occludedByNative]);
 

@@ -510,6 +510,12 @@ export function clampMaxBodyBytes(maxBytes?: number): number {
 }
 const BLANK_TRANSITION_MAX_MS = 8_000;
 const BLANK_JPEG_BYTES_PER_PIXEL_THRESHOLD = 0.014;
+const IDLE_SHARP_HIGH_QUALITY_THRESHOLD = 72;
+const IDLE_SHARP_PNG_DELAY_MS = 220;
+const IDLE_SHARP_JPEG_DELAY_MS = 450;
+const IDLE_SHARP_FALLBACK_JPEG_QUALITY = 84;
+const IDLE_SHARP_PNG_MAX_DIM = 3200;
+const IDLE_SHARP_RETINA_WIDTH_RATIO = 1.5;
 
 /**
  * Pure blank-frame transition gate: detects degenerate pure-white / solid-color JPEG frames
@@ -1291,14 +1297,28 @@ export class CdpSession {
   }
 
   private scheduleIdleSharpFrame(): void {
-    // Only sharpen low-quality remote streams after true idle; never stall local/high-quality motion with synchronous captureScreenshot.
-    if (this.closed || this.listeners.size === 0 || this.screencastQuality >= 72) return;
+    if (this.closed || this.listeners.size === 0) return;
     if (this.settleSharpTimer) clearTimeout(this.settleSharpTimer);
+    const highQuality = this.screencastQuality >= IDLE_SHARP_HIGH_QUALITY_THRESHOLD;
+    const delayMs = highQuality ? IDLE_SHARP_PNG_DELAY_MS : IDLE_SHARP_JPEG_DELAY_MS;
     this.settleSharpTimer = setTimeout(() => {
       this.settleSharpTimer = null;
       if (this.closed || this.listeners.size === 0) return;
-      void this.captureOnce(true, 80).catch(() => {});
-    }, 550);
+      if (this.screencastQuality >= IDLE_SHARP_HIGH_QUALITY_THRESHOLD) {
+        // Local loopback / high-quality direct LAN: settle to a lossless PNG (2x Retina clip
+        // when the viewer requested HiDPI width on a 1x headless viewport) so thin UI fonts
+        // render with zero 4:2:0 JPEG chroma blur and zero macOS headless 1/4-frame shrink.
+        const maxViewportDim = Math.max(this.viewportW, this.viewportH);
+        const wantsRetinaPng =
+          this.viewportDpr <= 1 &&
+          this.screencastMaxW >= Math.round(this.viewportW * IDLE_SHARP_RETINA_WIDTH_RATIO) &&
+          maxViewportDim > 0 &&
+          maxViewportDim * 2 <= IDLE_SHARP_PNG_MAX_DIM;
+        void this.captureOnce(true, undefined, "png", wantsRetinaPng ? 2 : 1).catch(() => {});
+        return;
+      }
+      void this.captureOnce(true, IDLE_SHARP_FALLBACK_JPEG_QUALITY, "jpeg").catch(() => {});
+    }, delayMs);
     this.settleSharpTimer.unref?.();
   }
 
@@ -2825,20 +2845,54 @@ export class CdpSession {
       await this.cdp("Page.stopScreencast", {}).catch(() => {});
       await this.startScreencastNow();
     }
+    if ((nextQ > prevQ || nextW > prevW) && this.listeners.size > 0) {
+      // Deferred idle settle sharpen (never synchronous captureScreenshot) so upgrading from PiP
+      // to an expanded full tab sharpens static pages immediately without stalling live motion.
+      this.scheduleIdleSharpFrame();
+    }
   }
 
-  async captureOnce(force = false, qualityOverride?: number): Promise<PortalFramePayload | null> {
+  async captureOnce(
+    force = false,
+    qualityOverride?: number,
+    formatOverride: "jpeg" | "png" = "jpeg",
+    scaleOverride?: number,
+  ): Promise<PortalFramePayload | null> {
     if (!force && this.latestFrame && Date.now() - this.latestFrame.at < 220) {
       return this.latestFrame;
     }
     if (this.captureInflight) return this.captureInflight;
     const q = Math.min(92, Math.max(40, Math.round(qualityOverride ?? this.screencastQuality)));
+    const wantPng = formatOverride === "png";
+    const safeScale =
+      typeof scaleOverride === "number" && Number.isFinite(scaleOverride) && scaleOverride > 1
+        ? Math.min(2, scaleOverride)
+        : 1;
     const run = this.enqueueCapture(async () => {
       if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return this.latestFrame;
       try {
-        const r = await this.cdp("Page.captureScreenshot", { format: "jpeg", quality: q, fromSurface: true }).catch(() =>
-          this.cdp("Page.captureScreenshot", { format: "jpeg", quality: q }),
-        );
+        let mime: "image/jpeg" | "image/png" = wantPng ? "image/png" : "image/jpeg";
+        let r: { data?: string } | undefined;
+        if (wantPng) {
+          const clip =
+            safeScale > 1 && this.viewportW > 0 && this.viewportH > 0
+              ? { x: 0, y: 0, width: this.viewportW, height: this.viewportH, scale: safeScale }
+              : undefined;
+          r = await this.cdp("Page.captureScreenshot", {
+            format: "png",
+            fromSurface: true,
+            ...(clip ? { clip } : {}),
+          })
+            .catch(() => this.cdp("Page.captureScreenshot", { format: "png", fromSurface: true }))
+            .catch(() => {
+              mime = "image/jpeg";
+              return this.cdp("Page.captureScreenshot", { format: "jpeg", quality: q });
+            });
+        } else {
+          r = await this.cdp("Page.captureScreenshot", { format: "jpeg", quality: q, fromSurface: true }).catch(() =>
+            this.cdp("Page.captureScreenshot", { format: "jpeg", quality: q }),
+          );
+        }
         if (typeof r?.data === "string" && r.data) {
           const rawBytes = Buffer.from(r.data, "base64");
           const now = Date.now();
@@ -2867,7 +2921,7 @@ export class CdpSession {
           const frame: PortalFramePayload = {
             portalId: this.portalId,
             seq: ++this.seq,
-            mime: "image/jpeg",
+            mime,
             data: r.data,
             rawBytes,
             byteLength: rawBytes.byteLength,

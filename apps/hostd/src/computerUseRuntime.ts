@@ -1782,6 +1782,18 @@ export async function installOpenCuRuntime(
       throw swapErr;
     }
 
+    let postDoctor: RpcResult<"cu.doctor"> | undefined;
+    let needsSetup: boolean | undefined;
+    try {
+      postDoctor = await runComputerUseDoctor({
+        enabled: true,
+        deps: { ...deps, installDir: targetDir },
+      });
+      needsSetup = computeOpenCuNeedsSetup(postDoctor);
+    } catch {
+      // Doctor failure must never invalidate a verified runtime installation.
+    }
+
     return {
       ok: true,
       version,
@@ -1791,6 +1803,8 @@ export async function installOpenCuRuntime(
       ...(primaryMirror ? { mirror: primaryMirror } : {}),
       androidReady,
       upstream: { ...OPENCU_UPSTREAM, version },
+      ...(postDoctor ? { doctor: postDoctor } : {}),
+      ...(needsSetup !== undefined ? { needsSetup } : {}),
       ...(notes.length > 0 ? { note: notes.join("；") } : {}),
     };
   } finally {
@@ -2330,5 +2344,200 @@ export async function runComputerUseDoctor(opts?: {
     arch,
     upstream: { ...OPENCU_UPSTREAM, version: install.version || OPENCU_VERSION },
     checks,
+  };
+}
+
+const OPENCU_SETUP_CHECK_IDS = new Set([
+  "macos_permissions",
+  "macos_codesign",
+  "windows_agent_desktop",
+  "windows_engine_doctor",
+  "linux_engine_doctor",
+]);
+
+const MACOS_ACCESSIBILITY_SETTINGS_URL =
+  "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+const MACOS_SCREEN_CAPTURE_SETTINGS_URL =
+  "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+const OPENCU_SETUP_EXEC_TIMEOUT_MS = 15_000;
+
+/** Returns true when `cu.doctor` reports missing runtime installation or pending OS permission/setup steps. */
+export function computeOpenCuNeedsSetup(doctor: RpcResult<"cu.doctor">): boolean {
+  if (!doctor.installed) return true;
+  for (const chk of doctor.checks) {
+    if (OPENCU_SETUP_CHECK_IDS.has(chk.id) && chk.status !== "ok") {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Triggers OpenCU's native platform setup & permission authorization flow:
+ * - macOS: launches upstream `OpenCU.app --setup` (`/usr/bin/open -n OpenCU.app --args --setup`)
+ *   or opens exact macOS Privacy & Security panes (`Privacy_Accessibility` / `Privacy_ScreenCapture`)
+ *   or reveals `OpenCU.app` in Finder, then re-runs `runComputerUseDoctor`.
+ * - Windows: invokes `opencu.cmd setup agent-desktop` (or returns exact PowerShell guidance).
+ * - Linux: verifies X11 / AT-SPI2 (no GUI setup required by upstream OpenCU).
+ */
+export async function runOpenCuSetup(opts?: {
+  target?: string;
+  action?: "all" | "accessibility" | "screen_recording" | "reveal_app" | "agent_desktop";
+  openSettings?: boolean;
+  enabled?: boolean;
+  deps?: ComputerUseRuntimeDeps;
+}): Promise<RpcResult<"cu.setup">> {
+  const deps = opts?.deps;
+  const platform = deps?.platform ?? process.platform;
+  const arch = deps?.arch ?? process.arch;
+  const env = deps?.env ?? process.env;
+  const execBin = deps?.execBin ?? defaultRuntimeExec;
+  const action = opts?.action ?? "all";
+  const shouldOpen = opts?.openSettings !== false;
+  const enabled = opts?.enabled ?? true;
+
+  const install = discoverOpenCuRuntime(deps);
+  const hostCaps = getHostPlatformCapabilities(platform, arch);
+  const initialDoctor = await runComputerUseDoctor({ target: opts?.target, enabled, deps });
+
+  if (!install.installed || !install.installPath) {
+    return {
+      ok: false,
+      installed: false,
+      needsSetup: true,
+      platform: initialDoctor.platform,
+      arch,
+      openedSettings: [],
+      doctor: initialDoctor,
+      note: "尚未安装 OpenCU 运行时，请先点击「安装 OpenCU 运行时」或运行 hrp cu install。",
+    };
+  }
+
+  const openedSettings: string[] = [];
+  let appPath: string | undefined;
+  let command: string | undefined;
+  let stdout: string | undefined;
+  let stderr: string | undefined;
+  let note = "";
+
+  if (platform === "darwin") {
+    const candidateApp = join(install.installPath, ".build", "OpenCU.app");
+    const candidateBin = join(install.installPath, "bin", "opencu");
+    if (existsSync(candidateApp)) appPath = candidateApp;
+    command = existsSync(candidateBin)
+      ? `${candidateBin} setup`
+      : appPath
+        ? `/usr/bin/open -n "${appPath}" --args --setup`
+        : undefined;
+
+    const needsSetupNow = computeOpenCuNeedsSetup(initialDoctor);
+    if (shouldOpen) {
+      if (action === "reveal_app") {
+        if (appPath) {
+          const r = await execBin("/usr/bin/open", ["-R", appPath], OPENCU_SETUP_EXEC_TIMEOUT_MS, env);
+          if (r.code === 0) openedSettings.push("reveal_app");
+          if (r.stdout.trim()) stdout = r.stdout.trim();
+          if (r.stderr.trim()) stderr = r.stderr.trim();
+          note = r.code === 0 ? "已在 Finder 中定位 OpenCU.app。" : `定位 OpenCU.app 失败：${r.stderr.trim() || "unknown"}`;
+        } else {
+          note = "未找到 OpenCU.app，请先重新安装 OpenCU 运行时。";
+        }
+      } else if (action === "accessibility") {
+        const r = await execBin("/usr/bin/open", [MACOS_ACCESSIBILITY_SETTINGS_URL], OPENCU_SETUP_EXEC_TIMEOUT_MS, env);
+        if (r.code === 0) openedSettings.push("Privacy_Accessibility");
+        note =
+          r.code === 0
+            ? "已打开「系统设置 › 隐私与安全性 › 辅助功能」，请勾选或拖入 OpenCU.app。"
+            : `打开辅助功能设置失败：${r.stderr.trim() || "unknown"}`;
+      } else if (action === "screen_recording") {
+        const r = await execBin("/usr/bin/open", [MACOS_SCREEN_CAPTURE_SETTINGS_URL], OPENCU_SETUP_EXEC_TIMEOUT_MS, env);
+        if (r.code === 0) openedSettings.push("Privacy_ScreenCapture");
+        note =
+          r.code === 0
+            ? "已打开「系统设置 › 隐私与安全性 › 屏幕录制」，请勾选或拖入 OpenCU.app。"
+            : `打开屏幕录制设置失败：${r.stderr.trim() || "unknown"}`;
+      } else if (needsSetupNow || action === "all") {
+        // Prefer upstream OpenCU native macOS setup wizard (`open -n OpenCU.app --args --setup`),
+        // matching `bin/opencu setup`, and fall back to System Settings privacy panes if needed.
+        let wizardOpened = false;
+        if (appPath) {
+          const r = await execBin("/usr/bin/open", ["-n", appPath, "--args", "--setup"], OPENCU_SETUP_EXEC_TIMEOUT_MS, env);
+          if (r.stdout.trim()) stdout = r.stdout.trim();
+          if (r.stderr.trim()) stderr = r.stderr.trim();
+          if (r.code === 0) {
+            wizardOpened = true;
+            openedSettings.push("opencu_setup_wizard");
+          }
+        } else if (existsSync(candidateBin)) {
+          const r = await execBin(candidateBin, ["setup"], OPENCU_SETUP_EXEC_TIMEOUT_MS, env);
+          if (r.stdout.trim()) stdout = r.stdout.trim();
+          if (r.stderr.trim()) stderr = r.stderr.trim();
+          if (r.code === 0) {
+            wizardOpened = true;
+            openedSettings.push("opencu_setup_wizard");
+          }
+        }
+        if (!wizardOpened) {
+          const ax = await execBin("/usr/bin/open", [MACOS_ACCESSIBILITY_SETTINGS_URL], OPENCU_SETUP_EXEC_TIMEOUT_MS, env);
+          if (ax.code === 0) openedSettings.push("Privacy_Accessibility");
+          const sr = await execBin("/usr/bin/open", [MACOS_SCREEN_CAPTURE_SETTINGS_URL], OPENCU_SETUP_EXEC_TIMEOUT_MS, env);
+          if (sr.code === 0) openedSettings.push("Privacy_ScreenCapture");
+        }
+        note = wizardOpened
+          ? "已启动 OpenCU macOS 权限授权向导（OpenCU.app --setup），请在弹出的系统设置中为 OpenCU.app 授予「辅助功能」与「屏幕录制」权限；授权完成后状态将自动变绿。"
+          : openedSettings.length > 0
+            ? "已打开 macOS 隐私与安全性设置，请为 OpenCU.app 授予「辅助功能」与「屏幕录制」权限。"
+            : "无法自动打开系统授权窗口，请手动在终端运行 opencu setup 或前往「系统设置 › 隐私与安全性」。";
+      }
+    } else {
+      note = needsSetupNow
+        ? `检测到 macOS 权限尚未就绪，请运行 ${command || "opencu setup"} 完成授权。`
+        : "OpenCU macOS 权限均已就绪。";
+    }
+  } else if (platform === "win32") {
+    const opencuCmd = join(install.installPath, "bin", "opencu.cmd");
+    command = `& '${opencuCmd}' setup agent-desktop`;
+    const needsSetupNow = computeOpenCuNeedsSetup(initialDoctor);
+    if (shouldOpen && (action === "agent_desktop" || (action === "all" && needsSetupNow)) && existsSync(opencuCmd)) {
+      const r = await execBin(
+        "powershell",
+        ["-NoProfile", "-Command", `Start-Process -FilePath '${opencuCmd.replace(/'/g, "''")}' -ArgumentList 'setup','agent-desktop'`],
+        OPENCU_SETUP_EXEC_TIMEOUT_MS,
+        env,
+      );
+      if (r.stdout.trim()) stdout = r.stdout.trim();
+      if (r.stderr.trim()) stderr = r.stderr.trim();
+      if (r.code === 0) openedSettings.push("windows_agent_desktop_setup");
+      note =
+        r.code === 0
+          ? "已启动 Windows OpenCU Agent Desktop 一次性 UAC 隔离桌面初始化向导，请按系统提示完成授权。"
+          : `启动 Windows Setup 失败，请在普通 PowerShell 中手动运行：${command}`;
+    } else {
+      note = needsSetupNow
+        ? `Windows 独立虚拟桌面尚未初始化（主桌面模式可直接使用）；如需隔离桌面请运行：${command}`
+        : "Windows OpenCU 运行时与 Agent Desktop 已就绪。";
+    }
+  } else {
+    note =
+      initialDoctor.ok
+        ? "Linux OpenCU 无需额外图形授权步骤，X11 与 AT-SPI2 环境已就绪。"
+        : "Linux OpenCU 无需独立 setup 向导，请按诊断提示确保处于原生 X11 会话并启用 GNOME_ACCESSIBILITY=1 / at-spi2-core。";
+  }
+
+  const freshDoctor = await runComputerUseDoctor({ target: opts?.target, enabled, deps });
+  const needsSetup = computeOpenCuNeedsSetup(freshDoctor);
+  return {
+    ok: !needsSetup || openedSettings.length > 0,
+    installed: true,
+    needsSetup,
+    platform: freshDoctor.platform || hostCaps.platform,
+    arch,
+    openedSettings,
+    ...(appPath ? { appPath } : {}),
+    ...(command ? { command } : {}),
+    ...(stdout ? { stdout } : {}),
+    ...(stderr ? { stderr } : {}),
+    doctor: freshDoctor,
+    note,
   };
 }

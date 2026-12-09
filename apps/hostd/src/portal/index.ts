@@ -237,6 +237,8 @@ export class PortalManager {
   private inputMoveQueued = new Map<string, PortalInputAction>();
   private capsCache: { value: HostPortalCapabilities; at: number } | null = null;
   private capsInFlight: Promise<HostPortalCapabilities> | null = null;
+  private windowsCache: { value: RemoteWindowInfo[]; at: number } | null = null;
+  private windowsInFlight: Promise<RemoteWindowInfo[]> | null = null;
   private aiBrowserEngine: AiBrowserEngine | null = null;
   private aiBrowserSessionByPortal = new Map<string, CdpSession | null>();
   private aiBrowserNetEmitAt = new Map<string, number>();
@@ -981,6 +983,25 @@ export class PortalManager {
     return p;
   }
 
+  private computeBestBrowserScreencastConfig(portalId: string): { maxWidth: number; quality: number } | null {
+    let bestW = 0;
+    let bestQ = 0;
+    for (const w of this.streamWatchers.values()) {
+      if (w.portalId !== portalId) continue;
+      if (w.effectiveMaxWidth > bestW) bestW = w.effectiveMaxWidth;
+      if (w.effectiveQuality > bestQ) bestQ = w.effectiveQuality;
+    }
+    return bestW > 0 && bestQ > 0 ? { maxWidth: bestW, quality: bestQ } : null;
+  }
+
+  private syncBestBrowserScreencastConfig(portalId: string): void {
+    const sess = this.resolveBrowserSession(portalId);
+    if (!sess) return;
+    const best = this.computeBestBrowserScreencastConfig(portalId);
+    if (!best) return;
+    void sess.updateScreencastConfig(best);
+  }
+
   private attachBrowserToWatcher(wId: string): void {
     const w = this.streamWatchers.get(wId);
     if (!w?.portalId) return;
@@ -989,10 +1010,7 @@ export class PortalManager {
     const sess = this.resolveBrowserSession(w.portalId);
     if (sess) {
       const portalId = w.portalId;
-      void sess.updateScreencastConfig({
-        maxWidth: w.effectiveMaxWidth,
-        quality: w.effectiveQuality,
-      });
+      this.syncBestBrowserScreencastConfig(portalId);
       let initialSync = true;
       w.offBrowser = sess.onFrame((frame) => {
         const boundFrame = frame.portalId === portalId ? frame : { ...frame, portalId };
@@ -1222,8 +1240,24 @@ export class PortalManager {
     return (agentKey ? all.filter((i) => i.agentKey === agentKey) : all).sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
-  async listWindows(): Promise<RemoteWindowInfo[]> {
-    return this.capture.listWindows();
+  async listWindows(force = false): Promise<RemoteWindowInfo[]> {
+    const WINDOW_LIST_CACHE_TTL_MS = 1_500;
+    const now = Date.now();
+    if (!force && this.windowsCache && now - this.windowsCache.at < WINDOW_LIST_CACHE_TTL_MS) {
+      return this.windowsCache.value;
+    }
+    if (this.windowsInFlight) return this.windowsInFlight;
+    const req = this.capture
+      .listWindows()
+      .then((list) => {
+        this.windowsCache = { value: list, at: Date.now() };
+        return list;
+      })
+      .finally(() => {
+        if (this.windowsInFlight === req) this.windowsInFlight = null;
+      });
+    this.windowsInFlight = req;
+    return req;
   }
 
   async captureFrame(
@@ -1540,10 +1574,7 @@ export class PortalManager {
             w.slowStreak = 0;
           }
           if (abrChanged && item.kind === "browser") {
-            void this.resolveBrowserSession(portalId)?.updateScreencastConfig({
-              maxWidth: w.effectiveMaxWidth,
-              quality: w.effectiveQuality,
-            });
+            this.syncBestBrowserScreencastConfig(portalId);
           }
         }
       }
@@ -1574,10 +1605,7 @@ export class PortalManager {
         if (item.kind === "window") {
           this.startWindowWatcherLoop(streamId, w);
         } else if (item.kind === "browser") {
-          void this.resolveBrowserSession(portalId)?.updateScreencastConfig({
-            maxWidth: w.effectiveMaxWidth,
-            quality: w.effectiveQuality,
-          });
+          this.syncBestBrowserScreencastConfig(portalId);
         }
       }
       if (item.kind === "browser") {
@@ -1815,6 +1843,12 @@ export class PortalManager {
     if (w.heartbeatTimer) clearInterval(w.heartbeatTimer);
     if (w.initialCaptureTimer) clearTimeout(w.initialCaptureTimer);
     w.offBrowser?.();
+    if (w.portalId) {
+      const item = this.items.get(w.portalId);
+      if (item?.kind === "browser") {
+        this.syncBestBrowserScreencastConfig(w.portalId);
+      }
+    }
   }
 
   private markAutoDedup(key: string): void {

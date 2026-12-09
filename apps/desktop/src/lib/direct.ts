@@ -141,6 +141,7 @@ export const WEBRTC_LONG_SERVER_METHODS = new Set<RpcMethod>([
   "sessions.resume",
   "cu.act",
   "cu.install",
+  "cu.setup",
   "cu.doctor",
 ]);
 

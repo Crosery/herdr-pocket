@@ -1981,7 +1981,32 @@ export interface RpcMethods {
       mirror?: string;
       androidReady?: boolean;
       upstream: ComputerUseUpstreamInfo;
+      doctor?: RpcMethods["cu.doctor"]["result"];
+      needsSetup?: boolean;
       note?: string;
+    };
+  };
+  /** Run platform-specific OpenCU setup & permission authorization guidance (actor="user" only). */
+  "cu.setup": {
+    params: {
+      target?: string;
+      action?: "all" | "accessibility" | "screen_recording" | "reveal_app" | "agent_desktop";
+      openSettings?: boolean;
+      actor: "user";
+    };
+    result: {
+      ok: boolean;
+      installed: boolean;
+      needsSetup: boolean;
+      platform: ComputerUsePlatform;
+      arch: string;
+      openedSettings: string[];
+      appPath?: string;
+      command?: string;
+      stdout?: string;
+      stderr?: string;
+      doctor: RpcMethods["cu.doctor"]["result"];
+      note: string;
     };
   };
   /** Toggle plugins.computerUse on a target host from an authenticated viewer (actor="user" only). */

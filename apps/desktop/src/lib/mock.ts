@@ -3261,12 +3261,41 @@ export const mockApi = {
         installPath: "~/.local/share/herdr-pocket/plugins/computer-use/opencu",
         source: "managed" as const,
         androidReady: true,
+        needsSetup: false,
         upstream: {
           name: "Daily-AC/opencu",
           author: "OpenCU contributors (Daily-AC)",
           repoUrl: "https://github.com/Daily-AC/opencu",
           license: "MIT",
           version: "0.9.2",
+        },
+      };
+    }
+    if (method === "cu.setup") {
+      return {
+        ok: true,
+        installed: true,
+        needsSetup: false,
+        platform: "macos" as const,
+        arch: "arm64",
+        openedSettings: ["opencu_setup_wizard"],
+        note: "演示模式：OpenCU 权限与初始化已就绪",
+        doctor: {
+          ok: true,
+          enabled: true,
+          installed: true,
+          platform: "macos" as const,
+          arch: "arm64",
+          upstream: {
+            name: "Daily-AC/opencu",
+            author: "OpenCU contributors (Daily-AC)",
+            repoUrl: "https://github.com/Daily-AC/opencu",
+            license: "MIT",
+            version: "0.9.2",
+          },
+          checks: [
+            { id: "macos_permissions", label: "macOS 辅助功能与录屏权限", status: "ok" as const, detail: "演示模式已就绪" },
+          ],
         },
       };
     }

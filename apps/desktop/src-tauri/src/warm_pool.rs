@@ -7,7 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-pub const WARM_POOL_TARGET: usize = 2;
+pub const WARM_POOL_TARGET: usize = 3;
 pub const WARM_POOL_MAX_AGE: Duration = Duration::from_secs(600);
 pub const STANDBY_LABEL_KEY: &str = "pocket.standby";
 pub const STANDBY_LABEL_VAL: &str = "1";

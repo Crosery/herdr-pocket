@@ -232,6 +232,14 @@ function prettyBody(body: BrowserNetworkBodyResult): string {
 }
 
 const SITE_SCHEMES_STORAGE_KEY = "herdr-pocket:browser-site-schemes:v1";
+const AIB_LOCAL_STREAM_MAX_WIDTH = 3840;
+const AIB_LOCAL_STREAM_QUALITY = 88;
+const AIB_DIRECT_STREAM_FPS = 24;
+const AIB_DIRECT_STREAM_MAX_WIDTH = 2560;
+const AIB_DIRECT_STREAM_QUALITY = 82;
+const AIB_RELAY_STREAM_FPS = 10;
+const AIB_RELAY_STREAM_MAX_WIDTH = 1280;
+const AIB_RELAY_STREAM_QUALITY = 62;
 
 function loadSiteColorSchemes(): Record<string, SiteColorScheme> {
   if (typeof window === "undefined") return {};
@@ -945,10 +953,20 @@ export function AiBrowserTabPane({
     if (!portalItem && !hasSpacePages) return;
     const localFps = Math.max(60, displayHz);
     const opts = isLocalHost
-      ? { fps: localFps, maxWidth: 3840, quality: 74, showCursor: true }
+      ? { fps: localFps, maxWidth: AIB_LOCAL_STREAM_MAX_WIDTH, quality: AIB_LOCAL_STREAM_QUALITY, showCursor: true }
       : isDirectLink
-        ? { fps: 24, maxWidth: 1920, quality: 72, showCursor: true }
-        : { fps: 10, maxWidth: 1280, quality: 58, showCursor: true };
+        ? {
+            fps: AIB_DIRECT_STREAM_FPS,
+            maxWidth: AIB_DIRECT_STREAM_MAX_WIDTH,
+            quality: AIB_DIRECT_STREAM_QUALITY,
+            showCursor: true,
+          }
+        : {
+            fps: AIB_RELAY_STREAM_FPS,
+            maxWidth: AIB_RELAY_STREAM_MAX_WIDTH,
+            quality: AIB_RELAY_STREAM_QUALITY,
+            showCursor: true,
+          };
     return subscribePortalFrames(hostId, resolvedPortalId, opts);
   }, [active, cefTab, displayHz, docHidden, hasSpacePages, hostId, isDirectLink, isLocalHost, portalItem?.id, resolvedPortalId]);
 

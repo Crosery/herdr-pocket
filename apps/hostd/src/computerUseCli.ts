@@ -29,6 +29,7 @@ import {
   runComputerUseAct,
   runComputerUseDoctorPlugin,
   runComputerUseInstall,
+  runComputerUseSetup,
   sendComputerUseMcpNotification,
   shutdownComputerUsePlugin,
   subscribeComputerUseNotifications,
@@ -947,9 +948,18 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
         includeAndroid: !values["no-android"],
         actor: "user",
       });
-      const next = [`${cctx.prefix} doctor`, "hrp config set plugins.computerUse true", `${cctx.prefix} devices`];
+      let setupResult: Awaited<ReturnType<typeof runComputerUseSetup>> | undefined;
+      if (res.ok && res.needsSetup) {
+        setupResult = await runComputerUseSetup({ action: "all", openSettings: true, actor: "user" }).catch(() => undefined);
+      }
+      const next = [
+        ...(res.needsSetup ? [`${cctx.prefix} setup`] : []),
+        `${cctx.prefix} doctor`,
+        "hrp config set plugins.computerUse true",
+        `${cctx.prefix} devices`,
+      ];
       if (wantJson) {
-        emitJson(res, { ok: res.ok, next });
+        emitJson({ ...res, ...(setupResult ? { setup: setupResult } : {}) }, { ok: res.ok, next });
         return;
       }
       if (ctx.mode === "human") {
@@ -961,6 +971,7 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
           st.kvRow("镜像源", res.mirror || "-"),
           st.kvRow("Android", res.androidReady ? `${st.dot("ok")} 已就绪 (ADB JAR + launcher)` : `${st.dot("off")} 未安装`),
           st.kvRow("上游项目", `${res.upstream.name} v${res.upstream.version} (${res.upstream.license}) · ${st.cyan(res.upstream.repoUrl)}`),
+          ...(setupResult ? [st.kvRow("权限授权", setupResult.note)] : []),
           ...(res.note ? [st.kvRow("说明", res.note)] : []),
           "",
           `${st.dim("下一步")}  ${next.map((c) => st.cyan(c)).join(st.dim("  ·  "))}`,
@@ -973,6 +984,62 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
           `hrp plugin computer-use install · ok · v${res.version} · path=${res.installPath} · android=${res.androidReady ? "yes" : "no"}`,
           `upstream: ${res.upstream.name} v${res.upstream.version} (${res.upstream.license}) · ${res.upstream.repoUrl}`,
           ...(res.sha256 ? [`sha256: ${res.sha256}`] : []),
+          ...(setupResult ? [`setup: ${setupResult.note}`] : []),
+          `next: ${next.join(" | ")}`,
+        ].join("\n") + "\n",
+      );
+      return;
+    }
+
+    if (sub === "setup") {
+      const setupGate = isInteractiveHumanInstallAllowed();
+      if (!setupGate.allowed) {
+        exitCliError(
+          ctx,
+          cmdName,
+          "forbidden",
+          setupGate.reason || "运行 OpenCU 权限授权与初始化仅限人类交互确认执行",
+          EXIT_FAIL,
+          ["在桌面/移动端「设置 › 插件中心」打开 OpenCU 详情点击「一键 Setup 并打开系统授权」"],
+        );
+      }
+      const actionArg = positionals[1]?.trim().toLowerCase();
+      const setupAction =
+        actionArg === "accessibility" ||
+        actionArg === "screen_recording" ||
+        actionArg === "reveal_app" ||
+        actionArg === "agent_desktop" ||
+        actionArg === "agent-desktop"
+          ? (actionArg === "agent-desktop" ? "agent_desktop" : actionArg)
+          : "all";
+      const setupRes = await runComputerUseSetup({
+        action: setupAction,
+        openSettings: true,
+        actor: "user",
+      });
+      const next = [`${cctx.prefix} doctor`, `${cctx.prefix} status`];
+      if (wantJson) {
+        emitJson(setupRes, { ok: setupRes.ok, next });
+        return;
+      }
+      if (ctx.mode === "human") {
+        const st = createStyle(ctx);
+        const lines = [
+          st.section("OpenCU 权限授权与初始化", setupRes.needsSetup ? "amber" : "emerald", `${setupRes.platform}/${setupRes.arch}`),
+          st.kvRow("状态", setupRes.needsSetup ? `${st.dot("warn")} 等待系统权限授权` : `${st.dot("ok")} 权限已全部就绪`),
+          st.kvRow("说明", setupRes.note),
+          ...(setupRes.command ? [st.kvRow("命令", st.cyan(setupRes.command))] : []),
+          "",
+          `${st.dim("下一步")}  ${next.map((c) => st.cyan(c)).join(st.dim("  ·  "))}`,
+        ];
+        process.stdout.write(`${lines.join("\n")}\n`);
+        return;
+      }
+      process.stdout.write(
+        [
+          `hrp plugin computer-use setup · ${setupRes.needsSetup ? "needs-setup" : "ready"} · ${setupRes.platform}/${setupRes.arch}`,
+          `note: ${setupRes.note}`,
+          ...(setupRes.command ? [`command: ${setupRes.command}`] : []),
           `next: ${next.join(" | ")}`,
         ].join("\n") + "\n",
       );

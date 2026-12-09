@@ -150,6 +150,7 @@ import {
   runComputerUseDoctorPlugin,
   runComputerUseInstall,
   runComputerUseResume,
+  runComputerUseSetup,
   runComputerUseStop,
   runComputerUseTakeover,
   shutdownComputerUsePlugin,
@@ -207,6 +208,7 @@ const MUTATING = new Set([
   "cu.resume",
   "cu.stop",
   "cu.install",
+  "cu.setup",
   "cu.setEnabled",
 ]);
 
@@ -331,6 +333,9 @@ const MAX_CODEX_SCREEN_PROBES = 4;
  */
 const HERDR_WINDOW_CLOSED_BACKOFF_MS = 15_000;
 const HERDR_WORKSPACES_REFRESH_TTL_MS = 5_000;
+const APP_SPACES_READ_TTL_MS = 4_000;
+const AGENT_USAGE_READ_TTL_MS = 2_000;
+const SESSION_CHILDREN_READ_TTL_MS = 1_500;
 
 export class Host {
   hc = new HcAdapter();
@@ -464,6 +469,16 @@ export class Host {
   private observedModels = new ObservedModels();
   // Match one normal screen scan. Selection changes explicitly invalidate rather than waiting for TTL.
   private modelReads = new HotRead<AgentModelsResult>(MODEL_READ_TTL_MS);
+  private appSpacesReads = new HotRead<Awaited<ReturnType<HerdrApp["spaces"]>>>(APP_SPACES_READ_TTL_MS);
+  private usageReads = new HotRead<Awaited<ReturnType<typeof getAgentUsageReport>>>(AGENT_USAGE_READ_TTL_MS);
+  private childrenReads = new HotRead<Awaited<ReturnType<UnifloAdapter["children"]>>>(SESSION_CHILDREN_READ_TTL_MS);
+  private appSpacesKey(): string {
+    if (this.hc.terminals.size === 0) return "empty";
+    return [...this.hc.terminals.entries()]
+      .map(([k, t]) => `${k}:${t.cwd ?? ""}:${t.labels?.["herdr.space"] ?? ""}:${t.labels?.["herdr.tab"] ?? ""}`)
+      .sort()
+      .join("|");
+  }
   private modelEventPos = new Map<string, number>();
   private processReads = new HotRead<Awaited<ReturnType<typeof defaultListProcessParents>>>(5_000); // coalesce inspector refreshes
   private processViews = new Map<string, { identity: string; processes: AgentProcessInfo[] }>();
@@ -4351,7 +4366,10 @@ export class Host {
     },
     "session.children": async (p) => {
       const key = await this.sessionOf(p.agent, p.sub);
-      return { sessions: key ? await this.uniflo.children(key) : [] };
+      if (!key) return { sessions: [] };
+      const cacheKey = `${p.agent}:${p.sub ?? ""}:${key}`;
+      const sessions = await this.childrenReads.get(cacheKey, () => this.uniflo.children(key));
+      return { sessions };
     },
     "spaces.list": async () => {
       const launchers = await this.launchers;
@@ -4376,7 +4394,7 @@ export class Host {
           ? Promise.resolve(this.herdr.workspaces)
           : null;
       try {
-        spaces = await this.app.spaces(this.hc.terminals);
+        spaces = await this.appSpacesReads.get(this.appSpacesKey(), () => this.app.spaces(this.hc.terminals));
       } catch (e) {
         // Without the desktop app (Windows, servers) or when its window is closed, hc still runs terminals.
         if (e instanceof NoDesktopApp) {
@@ -4481,6 +4499,7 @@ export class Host {
         herdrAvailable,
         mirrorToHerdr: true,
       });
+      this.appSpacesReads.clear();
       let syncedAgentsToHerdr = 0;
       let migratedAgents = 0;
       if (hasCore && herdrAvailable && syncAgents) {
@@ -4627,6 +4646,7 @@ export class Host {
         },
       );
       const hostSpawnMs = Math.max(0, Date.now() - spawnStartedAt);
+      this.appSpacesReads.clear();
       const made = {
         agent: agentKey(this.deviceId, "hc", r.terminal),
         space: r.space,
@@ -4781,12 +4801,15 @@ export class Host {
     "agent.usage": async (p) => {
       const a = this.resolve(p.agent);
       const key = (await this.sessionOf(p.agent, undefined).catch(() => null)) ?? a.sessionKey;
-      return getAgentUsageReport(a, {
-        uniflo: this.uniflo,
-        unifloReady: this.sources.includes("uniflo"),
-        sessionKey: key ?? undefined,
-        lite: p.lite === true,
-      });
+      const cacheKey = `${binding(a)}:${key ?? ""}:${p.lite === true ? "lite" : "full"}`;
+      return this.usageReads.get(cacheKey, () =>
+        getAgentUsageReport(a, {
+          uniflo: this.uniflo,
+          unifloReady: this.sources.includes("uniflo"),
+          sessionKey: key ?? undefined,
+          lite: p.lite === true,
+        }),
+      );
     },
     "agent.peerMessage": async (p, device) => {
       this.writable();
@@ -5030,6 +5053,7 @@ export class Host {
         { names: this.names, herdr: this.herdr },
       );
       this.sessionRestorer.forgetSpace(p.spaceId, p.spaceName);
+      this.appSpacesReads.clear();
       await Promise.all([
         this.hc.list().catch(() => undefined),
         this.refreshNames().catch(() => undefined),
@@ -5177,6 +5201,7 @@ export class Host {
         await this.hc.rm(a.localId).catch(() => {});
       }
       this.hc.terminals.delete(a.localId);
+      this.appSpacesReads.clear();
       this.sessionRestorer.forgetTerminal(a.localId);
       this.closeStreamsForAgent(a.key, "终端已被关闭");
       await Promise.all([this.hc.list().catch(() => undefined), this.refreshNames().catch(() => undefined)]);
@@ -5267,6 +5292,7 @@ export class Host {
       }
       const res = await this.hc.docSetCas("herdr-app", p.value, p.version);
       if (res.ok) {
+        this.appSpacesReads.clear();
         await Promise.all([this.hc.list().catch(() => undefined), this.refreshNames().catch(() => undefined)]);
         this.publishNow();
       }
@@ -5313,6 +5339,7 @@ export class Host {
           throw new RpcFailure("unsupported", (e as Error).message);
         }
       }
+      this.appSpacesReads.clear();
       await Promise.all([this.hc.list(), this.refreshNames()]);
       this.publishNow();
       return { ok: true as const, result: result ?? undefined };
@@ -5451,7 +5478,7 @@ export class Host {
       const a = p.agent ? this.resolve(p.agent) : undefined;
       const [windows, capabilities] = await Promise.all([
         p.includeWindows ? this.portal.listWindows() : Promise.resolve(undefined),
-        p.includeWindows ? this.portal.capabilities(true) : this.portal.fastCapabilities(),
+        p.includeWindows ? this.portal.capabilities(false) : this.portal.fastCapabilities(),
       ]);
       return {
         items: this.portal.listPortals(a?.key),
@@ -5628,6 +5655,26 @@ export class Host {
       }
       try {
         const res = await runComputerUseInstall({ ...p, actor: "user" }, { inHostd: true });
+        this.ensureResidentComputerUseBridge();
+        return res;
+      } catch (err) {
+        if (err instanceof ComputerUsePluginError) {
+          throw new RpcFailure(err.code, err.message);
+        }
+        throw err;
+      }
+    },
+    "cu.setup": async (p, from) => {
+      this.writable();
+      const caller = this.devices.get(from);
+      if (caller?.kind !== "viewer") {
+        throw new RpcFailure("forbidden", "仅人类操控端 (viewer) 允许运行 OpenCU 权限授权与初始化");
+      }
+      if (p?.actor !== "user") {
+        throw new RpcFailure("forbidden", 'cu.setup 仅允许 actor="user" 显式触发');
+      }
+      try {
+        const res = await runComputerUseSetup({ ...p, actor: "user" }, { inHostd: true });
         this.ensureResidentComputerUseBridge();
         return res;
       } catch (err) {

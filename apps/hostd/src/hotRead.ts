@@ -9,6 +9,9 @@ export class HotRead<T> {
   drop(key: string) {
     this.entries.delete(key);
   }
+  clear() {
+    this.entries.clear();
+  }
   get(key: string, load: () => Promise<T>): Promise<T> {
     const hit = this.entries.get(key);
     if (hit && performance.now() < hit.until) return hit.promise;

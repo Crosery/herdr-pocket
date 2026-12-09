@@ -713,6 +713,8 @@
 /* ChatRuntimePinBar (Docked Composer Tray for ChatUI) --------------------------------- */
 
 .rt-pin-wrap {
+  position: relative;
+  z-index: 22;
   display: flex;
   flex-direction: column;
   margin: 0 0 6px;
@@ -720,7 +722,7 @@
   border: 1px solid var(--divider);
   background: color-mix(in srgb, var(--surface) 88%, var(--surface-2));
   color: var(--ink);
-  overflow: hidden;
+  overflow: visible;
   flex: none;
   min-width: 0;
   transition: border-color 140ms ease, background 140ms ease;
@@ -740,25 +742,142 @@
   height: 28px;
   min-height: 28px;
   padding: 0 10px;
+  border-radius: 12px;
+  overflow: hidden;
   min-width: 0;
 }
 
+/* Native-vsync GPU-composited unlimited-FPS vertical roll & spin motion */
+.rt-pin-spin {
+  will-change: transform;
+  animation: rtPinSpin 900ms linear infinite;
+}
+
+@keyframes rtPinSpin {
+  from {
+    transform: rotate3d(0, 0, 1, 0deg);
+  }
+  to {
+    transform: rotate3d(0, 0, 1, 360deg);
+  }
+}
+
+.rt-pin-roll-viewport {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  overflow: hidden;
+  vertical-align: middle;
+}
+
+.rt-pin-roll-item {
+  display: inline-block;
+  max-width: 100%;
+  will-change: transform, opacity;
+  animation: rtPinRollIn 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes rtPinRollIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 82%, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* Luminous silk-aurora progress bar (determinate sheen + indeterminate glide at 0/N) */
 .rt-pin-bar-progress {
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 2px;
-  background: color-mix(in srgb, var(--divider) 72%, transparent);
+  left: 12px;
+  right: 12px;
+  bottom: 1.5px;
+  height: 2.5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--divider) 65%, transparent);
+  overflow: hidden;
   pointer-events: none;
 }
 
 .rt-pin-bar-progress-fill {
+  position: relative;
   display: block;
   height: 100%;
-  background: var(--mint-text);
-  opacity: 0.72;
-  transition: width 220ms var(--ease-out);
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    var(--lav-text),
+    var(--accent-text)
+  );
+  transition: width 360ms cubic-bezier(0.22, 1, 0.36, 1);
+  overflow: hidden;
+  will-change: width, transform;
+}
+
+.rt-pin-bar-progress-fill.is-live {
+  background: linear-gradient(
+    90deg,
+    var(--accent),
+    var(--lav-text) 52%,
+    var(--sky-text)
+  );
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 42%, transparent);
+}
+
+.rt-pin-bar-progress-fill.is-done {
+  background: linear-gradient(
+    90deg,
+    var(--mint-text),
+    color-mix(in srgb, var(--sky-text) 72%, var(--mint-text))
+  );
+  opacity: 0.88;
+}
+
+.rt-pin-bar-progress-fill.is-live::after,
+.rt-pin-progress-fill.is-live::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 44%;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--surface) 78%, transparent) 50%,
+    transparent
+  );
+  will-change: transform;
+  animation: rtPinProgressSheen 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.rt-pin-bar-progress-fill.is-indeterminate,
+.rt-pin-progress-fill.is-indeterminate {
+  width: 38%;
+  will-change: transform;
+  animation: rtPinProgressIndeterminate 1.45s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes rtPinProgressSheen {
+  from {
+    transform: translate3d(-130%, 0, 0);
+  }
+  to {
+    transform: translate3d(320%, 0, 0);
+  }
+}
+
+@keyframes rtPinProgressIndeterminate {
+  0% {
+    transform: translate3d(-115%, 0, 0) scaleX(0.75);
+  }
+  50% {
+    transform: translate3d(95%, 0, 0) scaleX(1.15);
+  }
+  100% {
+    transform: translate3d(280%, 0, 0) scaleX(0.75);
+  }
 }
 
 .rt-pin-trigger {
@@ -861,16 +980,38 @@
   flex: none;
 }
 
+/* Float the expanded task/process drawer over chat text without shoving messages upward */
 .rt-pin-drawer {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 30;
   display: flex;
   flex-direction: column;
   gap: 5px;
   max-height: 184px;
   overflow-y: auto;
-  padding: 6px 10px 8px;
-  border-top: 1px solid var(--divider);
-  background: var(--surface);
+  padding: 7px 10px 9px;
+  border-radius: 13px;
+  border: 1px solid color-mix(in srgb, var(--line-pink) 48%, var(--divider));
+  background: color-mix(in srgb, var(--surface) 96%, var(--surface-2));
+  backdrop-filter: blur(14px);
+  box-shadow: var(--shadow-lg, var(--shadow));
   min-width: 0;
+  will-change: transform, opacity;
+  animation: rtPinDrawerFloatUp 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes rtPinDrawerFloatUp {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
 }
 
 .rt-pin-drawer-head {
@@ -898,18 +1039,33 @@
 
 .rt-pin-progress-rail {
   width: 100%;
-  height: 3px;
+  height: 3.5px;
   border-radius: 999px;
-  background: var(--surface-3);
+  background: color-mix(in srgb, var(--surface-3) 82%, transparent);
   overflow: hidden;
   flex: none;
 }
 
 .rt-pin-progress-fill {
+  position: relative;
   height: 100%;
   border-radius: 999px;
-  background: var(--mint-text);
-  transition: width 200ms var(--ease-out);
+  background: linear-gradient(90deg, var(--lav-text), var(--accent-text));
+  transition: width 340ms cubic-bezier(0.22, 1, 0.36, 1);
+  overflow: hidden;
+  will-change: width, transform;
+}
+
+.rt-pin-progress-fill.is-live {
+  background: linear-gradient(90deg, var(--accent), var(--lav-text) 52%, var(--sky-text));
+}
+
+.rt-pin-progress-fill.is-done {
+  background: linear-gradient(
+    90deg,
+    var(--mint-text),
+    color-mix(in srgb, var(--sky-text) 72%, var(--mint-text))
+  );
 }
 
 .rt-pin-list {
@@ -1428,6 +1584,13 @@
 @media (prefers-reduced-motion: reduce) {
   .rt-todo-ic.spin,
   .rt-pin-pill .spin,
+  .rt-pin-spin,
+  .rt-pin-roll-item,
+  .rt-pin-drawer,
+  .rt-pin-bar-progress-fill.is-live::after,
+  .rt-pin-progress-fill.is-live::after,
+  .rt-pin-bar-progress-fill.is-indeterminate,
+  .rt-pin-progress-fill.is-indeterminate,
   .inst-btn.port.is-connecting .spin,
   .inst-dyn-slot,
   .inst-dyn-live-dot,
@@ -1439,7 +1602,11 @@
 
 html[data-app-focused="false"] .proc-modal-overlay,
 html[data-app-focused="false"] .proc-modal-card,
+html[data-app-focused="false"] .rt-pin-roll-item,
+html[data-app-focused="false"] .rt-pin-drawer,
 :root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .proc-modal-overlay,
-:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .proc-modal-card {
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .proc-modal-card,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .rt-pin-roll-item,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .rt-pin-drawer {
   animation: none !important;
 }

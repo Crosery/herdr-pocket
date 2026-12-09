@@ -18,11 +18,13 @@ import {
   RefreshCw,
   Search,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Stethoscope,
   Terminal,
   Trash2,
   Webhook,
+  Wrench,
 } from "lucide-react";
 import type { AssistantPluginId, AssistantWebhookTool, PluginIconName, RpcResult } from "@herdr-pocket/protocol";
 import {
@@ -120,6 +122,26 @@ const BASE_ASSISTANT_PLUGINS: Array<{
   { id: "webhooks", title: "Webhook", about: "通知外部服务", icon: Webhook },
 ];
 
+const CU_PERMISSION_POLL_INTERVAL_MS = 2_500;
+const CU_INSTALL_RPC_TIMEOUT_MS = 180_000;
+const CU_DOCTOR_RPC_TIMEOUT_MS = 30_000;
+const CU_SETUP_RPC_TIMEOUT_MS = 30_000;
+const CU_SETUP_CHECK_IDS = new Set([
+  "macos_permissions",
+  "macos_codesign",
+  "windows_agent_desktop",
+  "windows_engine_doctor",
+  "linux_engine_doctor",
+]);
+
+function hasPendingCuSetup(doctor: RpcResult<"cu.doctor"> | null): boolean {
+  if (!doctor) return false;
+  if (!doctor.installed) return true;
+  return (Array.isArray(doctor.checks) ? doctor.checks : []).some(
+    (chk) => CU_SETUP_CHECK_IDS.has(chk.id) && chk.status !== "ok",
+  );
+}
+
 function slugifyHookId(raw: string, existing: AssistantWebhookTool[]): string {
   const base =
     raw
@@ -156,9 +178,11 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
   const [cuStatus, setCuStatus] = useState<RpcResult<"cu.status"> | null>(null);
   const [cuStatusError, setCuStatusError] = useState<string | null>(null);
   const [cuDoctor, setCuDoctor] = useState<RpcResult<"cu.doctor"> | null>(null);
-  const [cuBusy, setCuBusy] = useState<"status" | "install" | "doctor" | "toggle" | null>(null);
+  const [cuSetupNote, setCuSetupNote] = useState<string | null>(null);
+  const [cuBusy, setCuBusy] = useState<"status" | "install" | "doctor" | "setup" | "toggle" | null>(null);
   const [cuModalOpen, setCuModalOpen] = useState(false);
   const cuStatusSeqRef = useRef(0);
+  const prevCuNeedsSetupRef = useRef(false);
   const [addingHook, setAddingHook] = useState(false);
   const [hookName, setHookName] = useState("");
   const [hookDesc, setHookDesc] = useState("");
@@ -407,6 +431,24 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
       }
       if (isComputerUse) {
         await syncComputerUseState(true);
+        if (targetCuHostId && targetCuHostOnline) {
+          setCuModalOpen(true);
+          if (!cuStatus?.installed) {
+            toast(`已启用「${name}」，正在自动安装 OpenCU 运行时并引导权限授权…`);
+            void handleInstallOpenCuRuntime(false);
+            return;
+          }
+          // Already installed: inspect permissions and auto-trigger setup wizard if missing.
+          const doc = await rpcCall(targetCuHostId, "cu.doctor", {}, CU_DOCTOR_RPC_TIMEOUT_MS).catch(() => null);
+          if (doc) {
+            setCuDoctor(doc);
+            if (!isRemoteCuHost && hasPendingCuSetup(doc)) {
+              toast(`已启用「${name}」，检测到系统权限待授权，正在自动启动 OpenCU Setup…`);
+              void handleSetupOpenCu("all", true);
+              return;
+            }
+          }
+        }
       }
       toast(`${item.installed ? "已更新" : "已安装"}「${name}」`);
     } catch (e) {
@@ -491,6 +533,37 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
     await handleTogglePlugin(cuCard, enabled);
   };
 
+  const handleSetupOpenCu = useCallback(
+    async (
+      action: "all" | "accessibility" | "screen_recording" | "reveal_app" | "agent_desktop" = "all",
+      openSettings = true,
+    ) => {
+      if (!targetCuHostId || !targetCuHostOnline) {
+        toast("请先连接在线主机再运行权限授权向导", true);
+        return;
+      }
+      setCuBusy("setup");
+      try {
+        const res = await rpcCall(
+          targetCuHostId,
+          "cu.setup",
+          { actor: "user", action, openSettings },
+          CU_SETUP_RPC_TIMEOUT_MS,
+        );
+        if (res.doctor) setCuDoctor(res.doctor);
+        setCuSetupNote(res.note || null);
+        setCuModalOpen(true);
+        toast(res.note || (res.needsSetup ? "请按系统提示完成权限授权" : "OpenCU 权限与初始化已就绪"), !res.ok);
+        await refreshCuStatus(targetCuHostId, true);
+      } catch (e) {
+        toast((e as Error).message || "启动 OpenCU 权限授权向导失败", true);
+      } finally {
+        setCuBusy(null);
+      }
+    },
+    [refreshCuStatus, targetCuHostId, targetCuHostOnline, toast],
+  );
+
   const handleInstallOpenCuRuntime = async (force = false) => {
     if (!targetCuHostId || !targetCuHostOnline) {
       toast("请先连接在线主机再安装 OpenCU 运行时", true);
@@ -498,12 +571,48 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
     }
     setCuBusy("install");
     try {
-      const res = await rpcCall(targetCuHostId, "cu.install", { actor: "user", ...(force ? { force: true } : {}) }, 180_000);
+      const res = await rpcCall(
+        targetCuHostId,
+        "cu.install",
+        { actor: "user", ...(force ? { force: true } : {}) },
+        CU_INSTALL_RPC_TIMEOUT_MS,
+      );
       if (!isRemoteCuHost && !clientConfigStore.get().config.plugins.computerUse) {
         await syncComputerUseState(true).catch(() => undefined);
       }
       await refreshCuStatus(targetCuHostId, true);
-      toast(res.ok ? `OpenCU v${res.version} 运行时已就绪` : res.note || "安装 OpenCU 运行时失败", !res.ok);
+      let doctor = res.doctor ?? null;
+      if (res.ok && !doctor) {
+        doctor = await rpcCall(targetCuHostId, "cu.doctor", {}, CU_DOCTOR_RPC_TIMEOUT_MS).catch(() => null);
+      }
+      if (doctor) setCuDoctor(doctor);
+      const needsSetup = res.needsSetup ?? hasPendingCuSetup(doctor);
+      if (res.ok) {
+        setCuModalOpen(true);
+        if (needsSetup && !isRemoteCuHost) {
+          toast(`OpenCU v${res.version} 安装完成，正在自动启动系统权限授权向导 (Setup)…`);
+          try {
+            const setupRes = await rpcCall(
+              targetCuHostId,
+              "cu.setup",
+              { actor: "user", action: "all", openSettings: true },
+              CU_SETUP_RPC_TIMEOUT_MS,
+            );
+            if (setupRes.doctor) setCuDoctor(setupRes.doctor);
+            setCuSetupNote(setupRes.note || null);
+          } catch (setupErr) {
+            setCuSetupNote((setupErr as Error).message || "请点击下方「一键 Setup 并打开系统授权」完成授权");
+          }
+        } else if (needsSetup) {
+          setCuSetupNote("远端主机 OpenCU 已安装，请在该主机桌面完成系统权限授权，或点击下方一键启动授权向导。");
+          toast(`OpenCU v${res.version} 已安装，请在目标主机完成权限授权`);
+        } else {
+          setCuSetupNote("OpenCU 运行时与系统权限已全部就绪。");
+          toast(`OpenCU v${res.version} 运行时与权限已全部就绪`);
+        }
+      } else {
+        toast(res.note || "安装 OpenCU 运行时失败", true);
+      }
     } catch (e) {
       toast((e as Error).message || "安装 OpenCU 运行时失败", true);
     } finally {
@@ -518,7 +627,7 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
     }
     setCuBusy("doctor");
     try {
-      const res = await rpcCall(targetCuHostId, "cu.doctor", {}, 30_000);
+      const res = await rpcCall(targetCuHostId, "cu.doctor", {}, CU_DOCTOR_RPC_TIMEOUT_MS);
       setCuDoctor(res);
       setCuModalOpen(true);
       toast(res.ok ? "OpenCU 环境诊断通过" : "OpenCU 环境诊断发现待处理项", !res.ok);
@@ -528,6 +637,52 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
       setCuBusy(null);
     }
   };
+
+  const cuNeedsSetup = useMemo(() => hasPendingCuSetup(cuDoctor), [cuDoctor]);
+
+  // Automatically inspect OpenCU permissions when opening the modal on an installed host.
+  useEffect(() => {
+    if (!cuModalOpen || !targetCuHostId || !targetCuHostOnline || !cuStatus?.installed || cuDoctor) return;
+    let alive = true;
+    void rpcCall(targetCuHostId, "cu.doctor", {}, CU_DOCTOR_RPC_TIMEOUT_MS)
+      .then((res) => {
+        if (alive) setCuDoctor(res);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [cuDoctor, cuModalOpen, cuStatus?.installed, targetCuHostId, targetCuHostOnline]);
+
+  // Live auto-polling while waiting for OS permissions so badges turn green immediately once granted.
+  useEffect(() => {
+    const wasPending = prevCuNeedsSetupRef.current;
+    prevCuNeedsSetupRef.current = cuNeedsSetup;
+    if (wasPending && !cuNeedsSetup && cuModalOpen && cuDoctor?.installed) {
+      setCuSetupNote("OpenCU 系统权限已全部授权就绪！");
+      toast("OpenCU 系统权限已全部授权就绪");
+      if (targetCuHostId && targetCuHostOnline) {
+        void refreshCuStatus(targetCuHostId, true);
+      }
+    }
+  }, [cuDoctor?.installed, cuModalOpen, cuNeedsSetup, refreshCuStatus, targetCuHostId, targetCuHostOnline, toast]);
+
+  useEffect(() => {
+    if (!cuModalOpen || !targetCuHostId || !targetCuHostOnline || !cuStatus?.installed || !cuNeedsSetup) return;
+    let alive = true;
+    const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void rpcCall(targetCuHostId, "cu.doctor", {}, CU_DOCTOR_RPC_TIMEOUT_MS)
+        .then((res) => {
+          if (alive) setCuDoctor(res);
+        })
+        .catch(() => {});
+    }, CU_PERMISSION_POLL_INTERVAL_MS);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [cuModalOpen, cuNeedsSetup, cuStatus?.installed, targetCuHostId, targetCuHostOnline]);
 
   const handleInstallCefRuntime = async () => {
     setCefBusy(true);
@@ -1183,6 +1338,17 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
                       ? "更新 OpenCU 运行时"
                       : "安装 OpenCU 运行时"}
                 </PocketButton>
+                {cuStatus?.installed ? (
+                  <PocketButton
+                    size="sm"
+                    variant={cuNeedsSetup ? "primary" : "soft"}
+                    disabled={cuBusy !== null || !targetCuHostOnline}
+                    onClick={() => void handleSetupOpenCu("all", true)}
+                  >
+                    <Wrench size={13} />
+                    {cuBusy === "setup" ? "启动授权中…" : "权限授权 / Setup"}
+                  </PocketButton>
+                ) : null}
                 <PocketButton
                   size="sm"
                   variant="soft"
@@ -1204,6 +1370,80 @@ export function PluginsPane({ embedded = false, initialTab = "all" }: { embedded
               </div>
             </div>
           </PocketCard>
+
+          {cuStatus?.installed && (cuStatus.platform === "macos" || cuStatus.platform === "windows" || cuNeedsSetup) ? (
+            <PocketCard soft>
+              <div data-testid="opencu-setup-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 600, color: "var(--ink)" }}>
+                    {cuNeedsSetup ? <ShieldAlert size={14} style={{ color: "var(--accent-text)" }} /> : <ShieldCheck size={14} style={{ color: "var(--mint-text)" }} />}
+                    权限授权与初始化 (Setup)
+                  </span>
+                  <PocketBadge tone={cuNeedsSetup ? "warn" : "mint"}>
+                    {cuNeedsSetup ? "等待系统授权 · 自动检测中" : "权限已就绪"}
+                  </PocketBadge>
+                </div>
+                <div style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--muted)", lineHeight: 1.5 }}>
+                  {cuSetupNote ||
+                    (cuStatus.platform === "macos"
+                      ? "首次安装 OpenCU 后需在「系统设置 › 隐私与安全性」为 OpenCU.app 授予「辅助功能」和「屏幕录制」权限；点击下方一键运行 Setup 即可拉起授权向导，授权后状态会自动刷新变绿。"
+                      : cuStatus.platform === "windows"
+                        ? "如需使用 Windows 独立虚拟桌面隔离操控，点击下方按钮执行一次性 Agent Desktop UAC 初始化向导。"
+                        : "请结合下方环境诊断结果完成系统权限配置。")}
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <PocketButton
+                    size="sm"
+                    variant={cuNeedsSetup ? "primary" : "soft"}
+                    disabled={cuBusy !== null || !targetCuHostOnline}
+                    onClick={() => void handleSetupOpenCu("all", true)}
+                  >
+                    <Wrench size={12.5} />
+                    {cuBusy === "setup" ? "正在启动…" : "一键运行 Setup 并打开授权"}
+                  </PocketButton>
+                  {cuStatus.platform === "macos" ? (
+                    <>
+                      <PocketButton
+                        size="sm"
+                        variant="soft"
+                        disabled={cuBusy !== null || !targetCuHostOnline}
+                        onClick={() => void handleSetupOpenCu("accessibility", true)}
+                      >
+                        打开辅助功能设置
+                      </PocketButton>
+                      <PocketButton
+                        size="sm"
+                        variant="soft"
+                        disabled={cuBusy !== null || !targetCuHostOnline}
+                        onClick={() => void handleSetupOpenCu("screen_recording", true)}
+                      >
+                        打开屏幕录制设置
+                      </PocketButton>
+                      <PocketButton
+                        size="sm"
+                        variant="ghost"
+                        disabled={cuBusy !== null || !targetCuHostOnline}
+                        onClick={() => void handleSetupOpenCu("reveal_app", true)}
+                      >
+                        <FolderSearch size={12.5} />
+                        Finder 定位 OpenCU.app
+                      </PocketButton>
+                    </>
+                  ) : null}
+                  {cuStatus.platform === "windows" ? (
+                    <PocketButton
+                      size="sm"
+                      variant="soft"
+                      disabled={cuBusy !== null || !targetCuHostOnline}
+                      onClick={() => void handleSetupOpenCu("agent_desktop", true)}
+                    >
+                      初始化 Agent Desktop
+                    </PocketButton>
+                  ) : null}
+                </div>
+              </div>
+            </PocketCard>
+          ) : null}
 
           {cuDoctor ? (
             <PocketCard>

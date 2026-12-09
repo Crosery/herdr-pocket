@@ -298,6 +298,8 @@ function closeWholeActiveTabNow() {
   if (ref) requestCloseShellTab(ref.tab);
 }
 
+const WARM_HINT_DEBOUNCE_MS = 100;
+
 /**
  * Isolated zero-DOM subscriber owning liveStore/space/portal/doc background sync effects so
  * root `DesktopShell` never re-renders on `liveStore` heartbeats or `Cmd+T` optimistic agent pushes.
@@ -308,6 +310,7 @@ const DesktopShellLiveSync = memo(function DesktopShellLiveSync() {
   const spacesMap = liveStore.use((s) => s.spaces);
   const selectedSpace = shellStore.use((s) => s.selectedSpace);
   const showShells = settingsStore.use((s) => s.showShells);
+  const localId = localHostIdStore.use((s) => s);
 
   useHerdrDocSync();
 
@@ -315,7 +318,6 @@ const DesktopShellLiveSync = memo(function DesktopShellLiveSync() {
   // Keep a warm standby shell pre-positioned in the active local workspace's cwd & exact grid so Cmd+T is instant (0ms cd/Starship).
   useEffect(() => {
     if (!isTauri() || !native.available()) return;
-    const localId = localHostIdStore.get();
     if (!localId) return;
     let targetFolder: string | undefined;
     if (selectedSpace) {
@@ -341,9 +343,9 @@ const DesktopShellLiveSync = memo(function DesktopShellLiveSync() {
       if (lastWarmHintKeyRef.current === nextKey) return;
       lastWarmHintKeyRef.current = nextKey;
       void native.localTermSetWarmHint({ cwd: targetFolder, cols: nextGrid.cols, rows: nextGrid.rows });
-    }, 160);
+    }, WARM_HINT_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
-  }, [agentsMap, selectedSpace, spacesMap]);
+  }, [agentsMap, localId, selectedSpace, spacesMap]);
 
   // Subscribe to host portals for all online hosts & auto-open full-width AI Browser tabs in the main workspace tab bar.
   const onlineHostIdsKey = useMemo(

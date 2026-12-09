@@ -190,9 +190,23 @@ export function PortalRemoteStage({
       ctx.fillStyle = pageBg && pageBg !== "rgba(0, 0, 0, 0)" ? pageBg : "rgb(24, 18, 30)";
       ctx.fillRect(0, 0, w, h);
     }
-    const isNativeFit = coversFullStage && Math.abs(zoom - 1) <= 0.005;
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = isNativeFit ? "low" : "high";
+    const srcW = "naturalWidth" in src ? src.naturalWidth : src.width;
+    const srcH = "naturalHeight" in src ? src.naturalHeight : src.height;
+    const destPxW = Math.round(frameRect.width * dpr);
+    const destPxH = Math.round(frameRect.height * dpr);
+    const isPixelExact =
+      srcW > 0 &&
+      srcH > 0 &&
+      Math.abs(srcW - destPxW) <= 2 &&
+      Math.abs(srcH - destPxH) <= 2 &&
+      Math.abs(zoom - 1) <= 0.005;
+    if (isPixelExact) {
+      // Exact 1:1 physical Retina/HiDPI pixel match: disable interpolation for razor-sharp text.
+      ctx.imageSmoothingEnabled = false;
+    } else {
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+    }
     ctx.drawImage(src, frameRect.left, frameRect.top, frameRect.width, frameRect.height);
   }, [imgH, imgW, pan.x, pan.y, stageSize.height, stageSize.width, zoom]);
 

@@ -1969,13 +1969,23 @@ export class AiBrowserEngine {
     const label = `p${ownerSpace.nextPageNum++}`;
     const portalKey = `ai-${ownerSpace.id}-${label}`;
     try {
-      const sess = await ownerSpace.pool.attachExistingTarget(
-        portalKey,
-        info.targetId,
-        info.url,
-        ownerSpace.browserContextId,
-        popupInitialViewport ? { initialViewport: popupInitialViewport } : undefined,
-      );
+      const attachOpts = popupInitialViewport ? { initialViewport: popupInitialViewport } : undefined;
+      const sess =
+        ownerSpace.pool === this.pool
+          ? await this.pool.attachExistingTarget(
+              portalKey,
+              info.targetId,
+              info.url,
+              ownerSpace.browserContextId,
+              attachOpts,
+            )
+          : await ownerSpace.pool.attachExistingTarget(
+              portalKey,
+              info.targetId,
+              info.url,
+              ownerSpace.browserContextId,
+              attachOpts,
+            );
       if (ownerSpace.pages.some((p) => p.targetId === info.targetId)) return;
       // Hold previous page's rendered frame during popup startup so clicking target="_blank" (e.g. Bilibili video)
       // never flashes 5-7 seconds of pure white while the new document loads.
@@ -4927,6 +4937,153 @@ export class AiBrowserEngine {
           const r = await actOn("describe", { target });
           return r.value;
         },
+        text: async (selector?: string, opts?: { maxChars?: number }) => {
+          const maxChars = Math.max(200, Math.min(120_000, Math.round(opts?.maxChars ?? 24_000)));
+          const selJson = JSON.stringify(selector?.trim() || "");
+          const r = await actOn("eval", {
+            readOnly: true,
+            expression: `(function(){
+              var root = document.body || document.documentElement;
+              var sel = ${selJson};
+              if (sel) {
+                var found = null;
+                try { found = document.querySelector(sel); } catch (_) {}
+                if (!found && window.__hpCdpHelper && typeof window.__hpCdpHelper.locateForAction === 'function') {
+                  var loc = window.__hpCdpHelper.locateForAction(sel, false);
+                  if (loc && loc.found && loc.ref && window.__hpCdpHelper.refs) {
+                    found = window.__hpCdpHelper.refs.get(loc.ref) || null;
+                  }
+                }
+                if (!found) return '';
+                root = found;
+              }
+              if (!root) return '';
+              var raw = String(root.innerText || root.textContent || '');
+              var cleaned = raw.replace(/\\r\\n?/g, '\\n').replace(/[ \\t]+\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();
+              return cleaned.length > ${maxChars} ? cleaned.slice(0, ${maxChars}) + '\\n...[truncated]' : cleaned;
+            })()`,
+          });
+          return typeof r.value === "string" ? r.value : "";
+        },
+        links: async (opts?: { root?: string; limit?: number; includeHash?: boolean }) => {
+          const limit = Math.max(1, Math.min(500, Math.round(opts?.limit ?? 120)));
+          const rootJson = JSON.stringify(opts?.root?.trim() || "");
+          const includeHash = Boolean(opts?.includeHash);
+          const r = await actOn("eval", {
+            readOnly: true,
+            expression: `(function(){
+              var root = document;
+              var rootSel = ${rootJson};
+              if (rootSel) {
+                try { root = document.querySelector(rootSel) || document; } catch (_) {}
+              }
+              var nodes = [];
+              var walk = function(container){
+                if (!container || !container.querySelectorAll) return;
+                var list = container.querySelectorAll('a[href], [role="link"][href]');
+                for (var i = 0; i < list.length; i++) nodes.push(list[i]);
+                var all = container.querySelectorAll('*');
+                for (var j = 0; j < all.length; j++) {
+                  if (all[j].shadowRoot) walk(all[j].shadowRoot);
+                }
+              };
+              walk(root);
+              var seen = new Set();
+              var out = [];
+              for (var k = 0; k < nodes.length && out.length < ${limit}; k++) {
+                var el = nodes[k];
+                var cs = getComputedStyle(el);
+                if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) continue;
+                var rect = el.getBoundingClientRect();
+                if (rect.width < 2 || rect.height < 2) continue;
+                var rawHref = (el.getAttribute('href') || '').trim();
+                if (!rawHref || /^javascript:/i.test(rawHref)) continue;
+                if (!${includeHash ? "true" : "false"} && rawHref.startsWith('#')) continue;
+                var href = '';
+                try { href = new URL(rawHref, location.href).toString(); } catch (_) { href = rawHref; }
+                if (!href || seen.has(href)) continue;
+                seen.add(href);
+                var label = String(el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\\s+/g, ' ').trim().slice(0, 140);
+                out.push({ text: label, href: href });
+              }
+              return out;
+            })()`,
+          });
+          const raw = Array.isArray(r.value) ? (r.value as Array<{ text?: unknown; href?: unknown }>) : [];
+          return raw.map((item) => ({
+            text: typeof item.text === "string" ? item.text : "",
+            href: typeof item.href === "string" ? sanitizeNetworkUrl(item.href) : "",
+          }));
+        },
+        forms: async (opts?: { root?: string; limit?: number }) => {
+          const limit = Math.max(1, Math.min(200, Math.round(opts?.limit ?? 80)));
+          const rootJson = JSON.stringify(opts?.root?.trim() || "");
+          const r = await actOn("eval", {
+            readOnly: true,
+            expression: `(function(){
+              var root = document;
+              var rootSel = ${rootJson};
+              if (rootSel) {
+                try { root = document.querySelector(rootSel) || document; } catch (_) {}
+              }
+              var nodes = [];
+              var walk = function(container){
+                if (!container || !container.querySelectorAll) return;
+                var list = container.querySelectorAll('input, textarea, select, [role="textbox"], [role="combobox"], [contenteditable="true"]');
+                for (var i = 0; i < list.length; i++) nodes.push(list[i]);
+                var all = container.querySelectorAll('*');
+                for (var j = 0; j < all.length; j++) {
+                  if (all[j].shadowRoot) walk(all[j].shadowRoot);
+                }
+              };
+              walk(root);
+              var out = [];
+              for (var k = 0; k < nodes.length && out.length < ${limit}; k++) {
+                var el = nodes[k];
+                var tag = String(el.tagName || '').toLowerCase();
+                var type = tag === 'input' ? String(el.getAttribute('type') || 'text').toLowerCase() : tag;
+                if (type === 'hidden') continue;
+                var cs = getComputedStyle(el);
+                if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) continue;
+                var rect = el.getBoundingClientRect();
+                if (rect.width < 2 || rect.height < 2) continue;
+                var label = String(el.getAttribute('aria-label') || '').trim();
+                if (!label && el.labels && el.labels.length > 0) {
+                  label = String(el.labels[0].innerText || el.labels[0].textContent || '').replace(/\\s+/g, ' ').trim();
+                }
+                if (!label && el.id) {
+                  var forLbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+                  if (forLbl) label = String(forLbl.innerText || forLbl.textContent || '').replace(/\\s+/g, ' ').trim();
+                }
+                var isPwd = type === 'password';
+                var rawVal = tag === 'select' || tag === 'input' || tag === 'textarea'
+                  ? String(el.value ?? '')
+                  : String(el.innerText || el.textContent || '');
+                var val = isPwd ? (rawVal ? '[REDACTED]' : '') : rawVal.slice(0, 200);
+                var entry = {
+                  tag: tag,
+                  type: type,
+                  name: String(el.getAttribute('name') || ''),
+                  id: String(el.id || ''),
+                  label: label.slice(0, 120),
+                  placeholder: String(el.getAttribute('placeholder') || '').slice(0, 120),
+                  value: val,
+                  disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
+                  required: Boolean(el.required || el.getAttribute('aria-required') === 'true'),
+                };
+                if (type === 'checkbox' || type === 'radio') entry.checked = Boolean(el.checked);
+                if (tag === 'select' && el.options) {
+                  entry.options = Array.from(el.options).slice(0, 30).map(function(o){
+                    return { value: String(o.value || ''), label: String(o.text || '').trim(), selected: Boolean(o.selected) };
+                  });
+                }
+                out.push(entry);
+              }
+              return out;
+            })()`,
+          });
+          return Array.isArray(r.value) ? r.value : [];
+        },
         timeline: async (opts?: { limit?: number }) => {
           const r = await actOn("timeline", { ...(opts?.limit !== undefined ? { limit: opts.limit } : {}) });
           return r.timeline ?? [];
@@ -5806,7 +5963,8 @@ const SCRIPT_HELP: Record<string, string> = {
     "herdr-pocket browser run: script API (Node.js ESM, async; not Playwright).",
     "Globals: taskSpace(nameOrId?), listTaskSpaces(), claimTaskSpace(id), takeOverTaskSpace(id), help(topic?), console.",
     "TaskSpace: spaceId, name, ownership, authState, page(label), userPage(), pages(), tabs(), newPage(url?), adopt(labelOrTargetId,{as?}), release(label), waitForControl({timeout}), handOff(reason?,{privateAuth?}), timeline({limit?}), finish({keep}), cdp(method,params).",
-    "Page: url() title() info() snapshot(opts?) describe(target) timeline({limit?}) screenshot({path?,fullPage?,format?,quality?}) goto(url,{timeout}) reload() goBack() goForward()",
+    "Page: url() title() info() snapshot(opts?) describe(target) text(selector?,{maxChars?}) links({root?,limit?,includeHash?}) forms({root?,limit?}) timeline({limit?}) screenshot({path?,fullPage?,format?,quality?})",
+    "      goto(url,{timeout}) reload() goBack() goForward()",
     "      click/dblclick/hover(target,{label?}) tryClick/tryDblclick/tryHover/tryFill/tryType/trySelectOption (non-throwing in scriptApi v2)",
     "      fill(target,value) type(target,text) press([target,]key) focus(target)",
     "      selectOption(target, value|{value,label,index}|array|null) dragAndDrop(source,target,{label?}) setInputFiles(target,[abs])",
@@ -5816,18 +5974,22 @@ const SCRIPT_HELP: Record<string, string> = {
     "      events({since,kinds,limit}) console({since,limit}) network.list/summary/body/wait/clear verify(expect) close()",
     "      mouse.click/move(x,y,{label?}) mouse.down/up({button?}) mouse.wheel(dx,dy,{label?}) mouse.drag(x,y,toX,toY)",
     "      keyboard.press(key) keyboard.down/up(key) keyboard.type/insertText(text) keyboard.paste(text|{text,html})",
-    "Topics: help('selectors') help('downloads') help('files') help('events') help('control') help('page.selectOption')",
+    "Topics: help('selectors') help('extract') help('profiles') help('downloads') help('files') help('events') help('control') help('page.selectOption')",
   ].join("\n"),
   selectors:
     "Targets: @12 / @e12 / ref=12 (snapshot refs), text=foo (case-insensitive substring), text=\"Exact\" (exact), css=... or raw CSS (open shadow DOM searched), loc=css:..., loc=role:button[name='Save'] / [name*='sav'], loc=href:/path, xpath=//a, terminal :has-text(\"x\") / :text-is(\"x\"), suffix >> nth=N (N may be -1). Ambiguous matches fail with candidates; targets scroll into view automatically.",
+  extract:
+    "Ego-style fast read-only extractors (no active-tab steal): await page.text('main', { maxChars: 16000 }) -> clean visible text; await page.links({ root: 'nav', limit: 50 }) -> deduplicated [{ text, href }] with query secrets redacted; await page.forms() -> visible form fields with labels/options (password values redacted); await page.describe('@e3') -> full element geometry/ARIA/selector diagnostics.",
+  profiles:
+    "Dedicated persistent work profiles: pass --profile-id work (or --auth required) on open/run so login state is isolated on disk and never mixed with ephemeral spaces (PROFILE_MISMATCH). On login/2FA, call task.handOff('reason', { privateAuth: true }) to pause spectator frames & header/body capture during authentication.",
   downloads:
     "const dl = page.waitForEvent('download', { timeout: 30000 }); await page.click('text=Export'); const d = await dl;\nd.url() d.suggestedFilename() await d.path() await d.saveAs('/abs/out.csv') await d.failure() await d.cancel() await d.delete(). Files not saved are removed when the script ends.",
   files:
     "Existing input: await page.setInputFiles('input[type=file]', ['/abs/a.pdf']).\nInput created by a click: const fc = page.waitForFileChooser({ timeout: 10000 }); await page.click('text=Upload'); await (await fc).setFiles('/abs/a.pdf'). Paths must be absolute.",
   events:
-    "page.console() -> console + uncaught page errors; page.events({ kinds: ['dialog','popup'] }); page.waitForEvent('console'|'pageerror'|'dialog'|'popup'). Action receipts carry popups[] when a click opened tabs; page.info().dialog shows an open JS dialog.",
+    "page.console() -> console + uncaught page errors; page.events({ kinds: ['dialog','popup'] }); page.waitForEvent('console'|'pageerror'|'dialog'|'popup'); page.timeline({ limit: 30 }) -> action-correlated network/console evidence.",
   control:
-    "Login / 2FA / CAPTCHA: await task.handOff('reason') and stop. Only the user can hand control back (button in the app). Next script: const task = await taskSpace(ID); await task.waitForControl({ timeout: 60000 }); const page = task.userPage();",
+    "Login / 2FA / CAPTCHA: await task.handOff('reason', { privateAuth: true }) and stop. Only the user can hand control back (button in the app). Next script: const task = await taskSpace(ID); await task.waitForControl({ timeout: 60000 }); const page = task.userPage();",
   "page.selectOption":
     "page.selectOption(target, 'October') matches value or label; { label: 'October' } / { value: '10' } / { index: 9 }; ['a','b'] for <select multiple>; null or [] clears.",
 };
@@ -5877,10 +6039,11 @@ Only pointer actions accept \`{ label }\` (3–6 word cursor caption): \`click\`
 - Tab API: \`task.page(label)\`, \`task.newPage(url?)\`, \`task.pages()\`, \`task.tabs()\` (\`label\`, \`targetId\`, \`url\`, \`active\`, \`openedBy\`), \`task.adopt(labelOrTargetId, { as? })\`, \`task.release(label)\` (survives \`finish\`). Times are in ms.
 
 ## Page API & Selectors
-- State: \`url()\`, \`title()\`, \`info()\` (includes open JS \`dialog\`), \`snapshot()\`, \`screenshot({ path?, fullPage? })\`.
-- Navigation & waits: \`goto()\`, \`reload()\`, \`goBack()\`, \`goForward()\`, \`waitForURL()\`, \`waitForSelector()\`, \`waitForLoadState()\`, \`waitForFunction()\`, \`waitForTimeout()\`, \`waitForResponse(urlPart)\`, \`waitForEvent()\`, \`waitForFileChooser()\`, \`waitForHuman()\`.
-- Actions: \`click()\`, \`dblclick()\`, \`hover()\`, \`fill()\`, \`type()\`, \`press()\`, \`focus()\`, \`selectOption()\`, \`dragAndDrop()\`, \`setInputFiles()\`, \`acceptDialog(text?)\`, \`dismissDialog()\`.
-- Low-level & protocol: \`mouse.click/move/down/up/wheel/drag\`, \`keyboard.press/down/up/type/insertText/paste\` (\`ControlOrMeta\` is portable; \`paste({ text, html })\` skips OS clipboard), \`evaluate(fn, arg)\`, \`fetch(url, { method, headers, body, timeout, saveAs })\`, \`cdp(method, params)\`, \`network.list/body/wait/clear\`, \`events()\`, \`console({ since })\`, \`verify(expect)\`.
+- State & Ego-style extractors: \`url()\`, \`title()\`, \`info()\` (includes open JS \`dialog\`), \`snapshot()\`, \`describe(target)\`, \`text(selector?, { maxChars? })\`, \`links({ root?, limit? })\` (redacted query tokens), \`forms({ root?, limit? })\` (redacted passwords), \`timeline({ limit? })\`, \`screenshot({ path?, fullPage? })\`.
+- Navigation & waits: \`goto()\`, \`reload()\`, \`goBack()\`, \`goForward()\`, \`waitForURL()\`, \`waitForSelector()\`, \`waitForLoadState("domcontentloaded" | "load" | "networkidle")\`, \`waitForFunction()\`, \`waitForTimeout()\`, \`waitForResponse(urlPart)\`, \`waitForEvent()\`, \`waitForFileChooser()\`, \`waitForHuman()\`.
+- Actions (use \`--script-api v2\` for fail-fast \`BrowserActionError\` + non-throwing \`tryClick\`/\`tryFill\`/\`tryType\`/\`trySelectOption\`): \`click()\`, \`dblclick()\`, \`hover()\`, \`fill()\`, \`type()\`, \`press()\`, \`focus()\`, \`selectOption()\`, \`dragAndDrop()\`, \`setInputFiles()\`, \`acceptDialog(text?)\`, \`dismissDialog()\`.
+- Low-level & protocol: \`mouse.click/move/down/up/wheel/drag\`, \`keyboard.press/down/up/type/insertText/paste\` (\`ControlOrMeta\` is portable; \`paste({ text, html })\` skips OS clipboard), \`evaluate(fn, arg)\`, \`fetch(url, { method, headers, body, timeout, saveAs })\`, \`cdp(method, params)\`, \`network.list/summary/body/wait/clear\`, \`events()\`, \`console({ since })\`, \`verify(expect)\`.
+- Work profiles & private auth: pass \`--profile-id <id>\` / \`--auth required\` on \`open\`/\`run\` for persistent authenticated profiles; call \`task.handOff("reason", { privateAuth: true })\` on login/MFA gates to blackout spectator frames during authentication.
 - Targets (auto-scroll into view; must match one element or fail with \`>> nth=\` candidates): \`@12\` / \`@e12\` / \`ref=12\`, \`text=Sign in\` (substring) / \`text="Sign in"\` (exact), \`loc=css:...\`, \`css=...\` / raw CSS (searches open shadow roots), \`loc=role:button[name='Save']\`, \`loc=role:link[name*="pricing"]\`, \`loc=href:/docs\`, \`xpath=//main//a\`, \`:has-text("...")\`, \`:text-is("...")\`, \`>> nth=N\` (\`-1\` = last).
 - Snapshot options: default viewport (prints \`[more content below the viewport: ...]\` if clipped); use \`{ scope: "full_page" }\`, \`{ scope: "subtree", root: "@12" }\`, or \`{ diff: true }\`.
 - \`selectOption(target, val)\`: matches value/label, accepts \`{ label }\` / \`{ value }\` / \`{ index }\`, array for multiple, \`null\`/\`[]\` to clear.

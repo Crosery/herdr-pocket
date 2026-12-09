@@ -632,11 +632,17 @@ export function ChatRuntimePinBar({
   const total = todoList?.summary.total ?? 0;
   const inProgressCount = todoList?.summary.inProgress ?? 0;
   const allTodosDone = hasTodos && completed >= total;
+  const isLiveRunning = inProgressCount > 0;
+  const isIndeterminateProgress = hasTodos && completed === 0 && isLiveRunning;
   const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
+  const countSignature = `${completed}/${total}`;
+  const headlineSignature = `${countSignature}:${activeTodoHeadline}`;
+  const progressToneClass = allTodosDone ? " is-done" : isLiveRunning ? " is-live" : "";
+  const progressIndeterminateClass = isIndeterminateProgress ? " is-indeterminate" : "";
 
   return (
     <section
-      className={`rt-pin-wrap${expanded ? " is-expanded" : ""}${allTodosDone ? " is-all-done" : ""}`}
+      className={`rt-pin-wrap${expanded ? " is-expanded" : ""}${allTodosDone ? " is-all-done" : ""}${isLiveRunning ? " is-live" : ""}`}
       aria-label="实例任务与进程状态条"
       data-testid="chat-runtime-pin-bar"
     >
@@ -650,17 +656,19 @@ export function ChatRuntimePinBar({
         >
           {hasTodos ? (
             <>
-              <span className={`rt-pin-pill is-todo${inProgressCount > 0 ? " is-live" : allTodosDone ? " is-done" : ""}`}>
-                {inProgressCount > 0 ? (
-                  <Loader2 size={11.5} className="spin" aria-hidden />
+              <span className={`rt-pin-pill is-todo${isLiveRunning ? " is-live" : allTodosDone ? " is-done" : ""}`}>
+                {isLiveRunning ? (
+                  <Loader2 size={11.5} className="rt-pin-spin spin" aria-hidden />
                 ) : allTodosDone ? (
                   <CheckCircle2 size={11.5} aria-hidden />
                 ) : (
                   <ListChecks size={11.5} aria-hidden />
                 )}
                 <span>任务</span>
-                <span className="mono num">
-                  {completed}/{total}
+                <span className="rt-pin-roll-viewport mono num">
+                  <span key={countSignature} className="rt-pin-roll-item">
+                    {countSignature}
+                  </span>
                 </span>
               </span>
               {activeTodoHeadline ? (
@@ -668,8 +676,10 @@ export function ChatRuntimePinBar({
                   <span className="rt-pin-sep" aria-hidden>
                     ·
                   </span>
-                  <span className="rt-pin-active truncate" title={activeTodoHeadline}>
-                    {activeTodoHeadline}
+                  <span className="rt-pin-active rt-pin-roll-viewport" title={activeTodoHeadline}>
+                    <span key={headlineSignature} className="rt-pin-roll-item truncate">
+                      {activeTodoHeadline}
+                    </span>
                   </span>
                 </>
               ) : null}
@@ -680,7 +690,11 @@ export function ChatRuntimePinBar({
             <span className={`rt-pin-pill is-proc${hasTodos ? " is-subtle" : ""}`}>
               <Activity size={11.5} aria-hidden />
               <span>进程</span>
-              <span className="mono num">{processes.length}</span>
+              <span className="rt-pin-roll-viewport mono num">
+                <span key={processes.length} className="rt-pin-roll-item">
+                  {processes.length}
+                </span>
+              </span>
             </span>
           ) : null}
 
@@ -706,8 +720,11 @@ export function ChatRuntimePinBar({
         ) : null}
 
         {!expanded && hasTodos ? (
-          <span className="rt-pin-bar-progress" aria-hidden>
-            <span className="rt-pin-bar-progress-fill" style={{ width: `${pct}%` }} />
+          <span className={`rt-pin-bar-progress${progressToneClass}${progressIndeterminateClass}`} aria-hidden>
+            <span
+              className={`rt-pin-bar-progress-fill${progressToneClass}${progressIndeterminateClass}`}
+              style={isIndeterminateProgress ? undefined : { width: `${pct}%` }}
+            />
           </span>
         ) : null}
       </div>
@@ -764,8 +781,11 @@ export function ChatRuntimePinBar({
 
           {activeTab === "todos" && todoList ? (
             <>
-              <div className="rt-pin-progress-rail" aria-hidden>
-                <div className="rt-pin-progress-fill" style={{ width: `${pct}%` }} />
+              <div className={`rt-pin-progress-rail${progressToneClass}${progressIndeterminateClass}`} aria-hidden>
+                <div
+                  className={`rt-pin-progress-fill${progressToneClass}${progressIndeterminateClass}`}
+                  style={isIndeterminateProgress ? undefined : { width: `${pct}%` }}
+                />
               </div>
               <div className="rt-pin-list" role="list" aria-label="任务清单">
                 {todoList.items.map((item) => (

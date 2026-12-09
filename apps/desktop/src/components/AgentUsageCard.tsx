@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Gauge, RefreshCw, Terminal, Timer, X, Zap } from "lucide-react";
 import { resolveModelBrand, type Agent, type AgentUsageReport, type ConvEvent } from "@herdr-pocket/protocol";
 import {
@@ -302,9 +302,30 @@ export function AgentUsageCard({
     : "未识别模型";
 
   const showVialColumn = hasContext;
+  const cardRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (cardRef.current?.contains(target)) return;
+      if (target instanceof Element && target.closest(".composer-hud-pill")) return;
+      onClose();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [onClose]);
 
   return (
-    <section className="usage-card" aria-label="上下文与用量仪表盘">
+    <section ref={cardRef} className="usage-card" aria-label="上下文与用量仪表盘">
       <div className="usage-card-head">
         <div className="usage-card-title">
           <Gauge size={14} className="usage-head-ic" />

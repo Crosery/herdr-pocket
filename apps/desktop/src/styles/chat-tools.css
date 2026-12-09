@@ -2169,6 +2169,8 @@
 }
 
 .t3-composer-shell {
+  position: relative;
+  z-index: 8;
   width: 100%;
   max-width: 48rem;
   margin: 0 auto;
