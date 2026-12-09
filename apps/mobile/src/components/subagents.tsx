@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
-import { FlatList, Pressable, View } from "react-native";
+import { FlatList, Modal, Pressable, ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
 import { router } from "expo-router";
 import * as Clipboard from "expo-clipboard";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useQuery } from "@tanstack/react-query";
-import type { Agent, AgentListeningPort, PortalItem, SubSession } from "@herdr-pocket/protocol";
+import type { Agent, AgentListeningPort, AgentProcessDetail, PortalItem, SubSession } from "@herdr-pocket/protocol";
 import { call } from "../lib/relay";
 import { agentTitle, relTime } from "../lib/format";
 import { openSub, SUB_STATUS, subLabel, type Crumb } from "../lib/subnav";
@@ -86,6 +86,28 @@ export function SubagentList({
   const [todosCollapsed, setTodosCollapsed] = useState(false);
   const [procsCollapsed, setProcsCollapsed] = useState(false);
   const [portsCollapsed, setPortsCollapsed] = useState(false);
+  const [selectedProc, setSelectedProc] = useState<MobileProcessInfo | null>(null);
+  const [procDetail, setProcDetail] = useState<AgentProcessDetail | null>(null);
+  const [procDetailLoading, setProcDetailLoading] = useState(false);
+  const [procDetailError, setProcDetailError] = useState<string | null>(null);
+
+  const openProcessDetail = useCallback(
+    async (proc: MobileProcessInfo) => {
+      setSelectedProc(proc);
+      setProcDetail(null);
+      setProcDetailError(null);
+      setProcDetailLoading(true);
+      try {
+        const res = await call(agent.deviceId, "agent.process.detail", { agent: agent.key, pid: proc.pid });
+        setProcDetail(res);
+      } catch (e) {
+        setProcDetailError((e as Error)?.message || "读取进程执行详情失败");
+      } finally {
+        setProcDetailLoading(false);
+      }
+    },
+    [agent.deviceId, agent.key],
+  );
 
   useEffect(() => {
     setLivePorts(null);
@@ -280,14 +302,29 @@ export function SubagentList({
                 return (
                   <View key={`${proc.pid}-${idx}`}>
                     {idx > 0 ? <View style={{ height: 1, backgroundColor: p.divider, marginHorizontal: space.md }} /> : null}
-                    <View style={{ paddingHorizontal: space.md, paddingVertical: 9, gap: 2 }}>
-                      <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.ink }}>
-                        {proc.name}
-                      </Text>
-                      <Text numberOfLines={1} style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>
-                        {metaParts.join(" · ")}
-                      </Text>
-                    </View>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`查看进程 ${proc.name} PID ${proc.pid} 详情`}
+                      onPress={() => void openProcessDetail(proc)}
+                      style={({ pressed }) => ({
+                        flexDirection: "row",
+                        alignItems: "center",
+                        paddingHorizontal: space.md,
+                        paddingVertical: 9,
+                        gap: 8,
+                        opacity: pressed ? 0.72 : 1,
+                      })}
+                    >
+                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                        <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: p.ink }}>
+                          {proc.name}
+                        </Text>
+                        <Text numberOfLines={1} style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>
+                          {metaParts.join(" · ")}
+                        </Text>
+                      </View>
+                      <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
+                    </Pressable>
                   </View>
                 );
               })}
@@ -447,25 +484,158 @@ export function SubagentList({
   }
 
   return (
-    <FlatList
-      data={list}
-      keyExtractor={(s) => s.key}
-      ListHeaderComponent={header ?? undefined}
-      renderItem={({ item }) => <SubRow s={item} onPress={() => openSub(agent.key, trail, item)} />}
-      ItemSeparatorComponent={() => <View style={{ height: space.sm }} />}
-      ListEmptyComponent={
-        ports.length > 0 ? (
-          <Card style={{ paddingHorizontal: space.md, paddingVertical: 14 }}>
-            <Text style={{ fontSize: 13, color: p.muted }}>
-              {q.isLoading ? "正在读取子 Agent 列表…" : q.isError ? `子 Agent 列表暂未拿到：${(q.error as Error).message}` : "这个实例还没有派出子 Agent。"}
-            </Text>
-          </Card>
-        ) : (
-          <EmptyState mood="sleepy" title="还没有子 agent" body="它派出子 agent 干活时，会出现在这里。" />
-        )
-      }
-      contentContainerStyle={{ padding: space.lg, paddingBottom: bottomInset + space.xxl }}
-    />
+    <>
+      <FlatList
+        data={list}
+        keyExtractor={(s) => s.key}
+        ListHeaderComponent={header ?? undefined}
+        renderItem={({ item }) => <SubRow s={item} onPress={() => openSub(agent.key, trail, item)} />}
+        ItemSeparatorComponent={() => <View style={{ height: space.sm }} />}
+        ListEmptyComponent={
+          ports.length > 0 ? (
+            <Card style={{ paddingHorizontal: space.md, paddingVertical: 14 }}>
+              <Text style={{ fontSize: 13, color: p.muted }}>
+                {q.isLoading ? "正在读取子 Agent 列表…" : q.isError ? `子 Agent 列表暂未拿到：${(q.error as Error).message}` : "这个实例还没有派出子 Agent。"}
+              </Text>
+            </Card>
+          ) : (
+            <EmptyState mood="sleepy" title="还没有子 agent" body="它派出子 agent 干活时，会出现在这里。" />
+          )
+        }
+        contentContainerStyle={{ padding: space.lg, paddingBottom: bottomInset + space.xxl }}
+      />
+
+      <Modal
+        visible={selectedProc !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSelectedProc(null)}
+      >
+        <Pressable
+          onPress={() => setSelectedProc(null)}
+          style={{
+            flex: 1,
+            backgroundColor: "rgba(18, 12, 20, 0.52)",
+            justifyContent: "center",
+            alignItems: "center",
+            padding: space.lg,
+          }}
+        >
+          <Pressable
+            onPress={(e) => e.stopPropagation()}
+            style={{
+              width: "100%",
+              maxWidth: 460,
+              maxHeight: "78%",
+              backgroundColor: p.surface,
+              borderRadius: radius.card,
+              borderWidth: 1,
+              borderColor: p.divider,
+              overflow: "hidden",
+            }}
+          >
+            {selectedProc ? (
+              <>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    paddingHorizontal: space.md,
+                    paddingVertical: 12,
+                    borderBottomWidth: 1,
+                    borderBottomColor: p.divider,
+                    gap: 8,
+                  }}
+                >
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>
+                      {procDetail?.name || selectedProc.name}
+                    </Text>
+                    <Text numberOfLines={1} style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
+                      PID {procDetail?.pid ?? selectedProc.pid} · PPID {procDetail?.ppid ?? selectedProc.ppid}
+                      {procDetail?.alive === false ? " · 已结束" : " · 运行中"}
+                    </Text>
+                  </View>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="刷新进程详情"
+                    onPress={() => void openProcessDetail(selectedProc)}
+                    hitSlop={8}
+                    style={{ padding: 6 }}
+                  >
+                    <MaterialCommunityIcons name="refresh" size={18} color={p.muted} />
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="关闭进程详情弹窗"
+                    onPress={() => setSelectedProc(null)}
+                    hitSlop={8}
+                    style={{ padding: 6 }}
+                  >
+                    <MaterialCommunityIcons name="close" size={19} color={p.ink} />
+                  </Pressable>
+                </View>
+
+                <ScrollView contentContainerStyle={{ padding: space.md, gap: space.md }}>
+                  <View style={{ gap: 4 }}>
+                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                      <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.muted }}>完整命令</Text>
+                      <Pressable
+                        onPress={() => {
+                          void Clipboard.setStringAsync(procDetail?.command || selectedProc.command || selectedProc.name);
+                          showAppToast("已复制命令");
+                        }}
+                      >
+                        <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.accentText }}>复制</Text>
+                      </Pressable>
+                    </View>
+                    <View style={{ backgroundColor: p.surface2, borderRadius: radius.md, padding: 10 }}>
+                      <Text selectable style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.ink }}>
+                        {procDetail?.command || selectedProc.command || selectedProc.name}
+                      </Text>
+                    </View>
+                  </View>
+
+                  <View style={{ gap: 4 }}>
+                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                      <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.muted }}>
+                        {procDetail?.outputSource ? `进程执行结果 · ${procDetail.outputSource}` : "进程执行结果"}
+                      </Text>
+                      {procDetail?.output ? (
+                        <Pressable
+                          onPress={() => {
+                            void Clipboard.setStringAsync(procDetail.output ?? "");
+                            showAppToast("已复制输出");
+                          }}
+                        >
+                          <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.accentText }}>复制输出</Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                    <View style={{ backgroundColor: p.surface2, borderRadius: radius.md, padding: 10, minHeight: 72 }}>
+                      {procDetailLoading && !procDetail?.output ? (
+                        <View style={{ alignItems: "center", paddingVertical: 14 }}>
+                          <PocketSpinner size={20} />
+                        </View>
+                      ) : procDetail?.output ? (
+                        <Text selectable style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.ink }}>
+                          {procDetail.output}
+                        </Text>
+                      ) : (
+                        <Text style={{ fontSize: 12.5, color: p.muted }}>
+                          {procDetailError || "当前进程直接输出到交互终端或管道，暂无独立的落盘日志输出。"}
+                        </Text>
+                      )}
+                    </View>
+                  </View>
+                </ScrollView>
+              </>
+            ) : null}
+          </Pressable>
+        </Pressable>
+      </Modal>
+    </>
   );
 }
 

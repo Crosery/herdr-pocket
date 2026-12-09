@@ -455,6 +455,117 @@ export function hydrateFloatingDockFromStorage(): void {
   });
 }
 
+export const CLIENT_FALLBACK_TODO_MAX_ENTRIES = 64;
+
+export interface ClientFallbackTodoState {
+  byAgent: Record<string, AgentTodoList>;
+}
+
+export const clientFallbackTodoStore = createStore<ClientFallbackTodoState>({ byAgent: {} });
+
+/** Structural equality check preventing redundant store notifications on unchanged Todo lists. */
+export function areAgentTodoListsEqual(
+  a: AgentTodoList | null | undefined,
+  b: AgentTodoList | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (
+    a.source !== b.source ||
+    a.harness !== b.harness ||
+    a.updatedAt !== b.updatedAt ||
+    a.summary.total !== b.summary.total ||
+    a.summary.completed !== b.summary.completed ||
+    a.summary.inProgress !== b.summary.inProgress ||
+    a.summary.pending !== b.summary.pending ||
+    a.items.length !== b.items.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.items.length; i += 1) {
+    const ia = a.items[i]!;
+    const ib = b.items[i]!;
+    if (
+      ia.id !== ib.id ||
+      ia.content !== ib.content ||
+      ia.status !== ib.status ||
+      ia.priority !== ib.priority ||
+      ia.activeForm !== ib.activeForm
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Publishes the live ChatUI-extracted Todo list for an agent so the pane header capsule
+ * (`InstanceRuntimePopover`) and bottom docked tray (`ChatRuntimePinBar`) stay in exact sync.
+ */
+export function publishClientFallbackTodoList(
+  agentKey: string | null | undefined,
+  todoList: AgentTodoList | null | undefined,
+): void {
+  const key = agentKey?.trim();
+  if (!key) return;
+  const prev = clientFallbackTodoStore.get().byAgent;
+  const existing = prev[key];
+  if (!todoList || todoList.items.length === 0) {
+    if (!existing) return;
+    const next = { ...prev };
+    delete next[key];
+    clientFallbackTodoStore.set({ byAgent: next });
+    return;
+  }
+  if (areAgentTodoListsEqual(existing, todoList)) return;
+  const next: Record<string, AgentTodoList> = { ...prev, [key]: todoList };
+  const keys = Object.keys(next);
+  if (keys.length > CLIENT_FALLBACK_TODO_MAX_ENTRIES) {
+    const oldest = keys[0];
+    if (oldest && oldest !== key) delete next[oldest];
+  }
+  clientFallbackTodoStore.set({ byAgent: next });
+}
+
+/**
+ * Reconciles live RPC, agent snapshot, and client-stream fallback Todo lists deterministically
+ * so the header capsule and bottom tray never disagree (e.g. `0/5` vs `1/5`).
+ * Priority: freshest positive `updatedAt`; when timestamps tie or are absent, higher completed
+ * then in-progress count wins; final tie-breaker preserves caller priority order.
+ */
+export function reconcileAgentTodoList(
+  ...candidates: Array<AgentTodoList | null | undefined>
+): AgentTodoList | null {
+  let best: AgentTodoList | null = null;
+  for (const cand of candidates) {
+    if (!cand || !Array.isArray(cand.items) || cand.items.length === 0) continue;
+    if (!best) {
+      best = cand;
+      continue;
+    }
+    const candTs = Number.isFinite(cand.updatedAt) ? cand.updatedAt : 0;
+    const bestTs = Number.isFinite(best.updatedAt) ? best.updatedAt : 0;
+    if (candTs > 0 && bestTs > 0 && candTs !== bestTs) {
+      if (candTs > bestTs) best = cand;
+      continue;
+    }
+    // Same timestamp (or one source lacks a timestamp): prefer strictly more progressed state
+    // when both describe the same list length or when one has fresher progress.
+    if (cand.summary.completed !== best.summary.completed) {
+      if (cand.summary.completed > best.summary.completed) best = cand;
+      continue;
+    }
+    if (cand.summary.inProgress !== best.summary.inProgress) {
+      if (cand.summary.inProgress > best.summary.inProgress) best = cand;
+      continue;
+    }
+    if (candTs > bestTs) {
+      best = cand;
+    }
+  }
+  return best;
+}
+
 /** Resets in-memory and sessionStorage floating dock state cleanly for unit tests. */
 export function resetFloatingDockForTest(): void {
   const empty: FloatingDockState = {
@@ -463,5 +574,6 @@ export function resetFloatingDockForTest(): void {
     layersByAgent: {},
   };
   floatingDockStore.set(empty);
+  clientFallbackTodoStore.set({ byAgent: {} });
   persistDockPrefs(empty);
 }

@@ -27,7 +27,9 @@ import {
 import type { Agent, AgentListeningPort, SubSession } from "@herdr-pocket/protocol";
 import { copyToClipboard, isTauri } from "../lib/bridge";
 import {
+  clientFallbackTodoStore,
   floatingDockStore,
+  reconcileAgentTodoList,
   selectFloatingOverlaySummary,
   toggleTuck,
   type AgentProcessInfo,
@@ -50,6 +52,7 @@ import {
   renderTodoStatusIcon,
 } from "./ChatRuntimePinBar";
 import { overlayStore, useToast } from "./PocketUI";
+import { requestOpenProcessDetail } from "./ProcessDetailModal";
 import { SubTreeRows, clampPopoverPos, parseSubagentDisplay } from "./SubagentNav";
 import "../styles/runtime-dock.css";
 
@@ -67,7 +70,167 @@ const CROWDED_PORTS_AUTO_COLLAPSE_CWD_TOTAL = 8;
 export const CROWDED_PROCESSES_THRESHOLD = 5;
 const CROWDED_SUBS_SEARCH_THRESHOLD = 3;
 export const CROWDED_TRIGGER_FOLD_THRESHOLD = 3;
+export const DYNAMIC_CAPSULE_ROTATE_MS = 3_800;
+export const DYNAMIC_CAPSULE_PULSE_MS = 650;
 const PERCENT_FULL = 100;
+
+export type DynamicCapsuleTone = "port" | "proc" | "todo" | "sub";
+
+export interface DynamicCapsuleFacet {
+  kind: RuntimeTab;
+  tone: DynamicCapsuleTone;
+  label: string;
+  value: string;
+  summaryText: string;
+  signature: string;
+  active: boolean;
+  progressPct?: number;
+  urgent?: boolean;
+}
+
+/**
+ * Builds the ordered list of active runtime facets for the single-focus Dynamic Capsule.
+ * Never returns empty categories; ranks live/urgent activity (connecting port, in-progress todos,
+ * active subagents) ahead of steady-state telemetry so the most meaningful signal leads.
+ */
+export function buildDynamicCapsuleFacets(input: {
+  ports: readonly AgentListeningPort[];
+  openingPort: number | null;
+  processesCount: number;
+  todoCompleted: number;
+  todoTotal: number;
+  todoInProgress: number;
+  subTotalCount: number;
+  workingSubCount: number;
+}): DynamicCapsuleFacet[] {
+  const facets: DynamicCapsuleFacet[] = [];
+  const firstPort = input.ports[0];
+  const extraPorts = Math.max(0, input.ports.length - 1);
+  const hasPorts = input.ports.length > 0 || input.openingPort !== null;
+  const hasTodos = input.todoTotal > 0;
+  const hasProcesses = input.processesCount > 0;
+  const hasSubs = input.subTotalCount > 0;
+  const todoPct =
+    hasTodos ? Math.min(PERCENT_FULL, Math.round((input.todoCompleted / input.todoTotal) * PERCENT_FULL)) : 0;
+
+  const makePortFacet = (): DynamicCapsuleFacet => {
+    const connecting = input.openingPort !== null;
+    const portVal = connecting
+      ? `连接 :${input.openingPort}…`
+      : firstPort
+        ? extraPorts > 0
+          ? `:${firstPort.port} +${extraPorts}`
+          : `:${firstPort.port}`
+        : `${input.ports.length}`;
+    return {
+      kind: "ports",
+      tone: "port",
+      label: "",
+      value: portVal,
+      summaryText: connecting
+        ? `正在连接 :${input.openingPort}`
+        : `端口 ${input.ports.map((p) => `:${p.port}`).join("、")}`,
+      signature: connecting
+        ? `connecting:${input.openingPort}`
+        : `ports:${input.ports.map((p) => p.port).join(",")}`,
+      active: connecting,
+      urgent: connecting,
+    };
+  };
+
+  const makeTodoFacet = (): DynamicCapsuleFacet => ({
+    kind: "todos",
+    tone: "todo",
+    label: "任务",
+    value: `${input.todoCompleted}/${input.todoTotal}`,
+    summaryText:
+      input.todoInProgress > 0
+        ? `任务 ${input.todoCompleted}/${input.todoTotal}（进行中 ${input.todoInProgress}）`
+        : `任务 ${input.todoCompleted}/${input.todoTotal}`,
+    signature: `todos:${input.todoCompleted}/${input.todoTotal}:${input.todoInProgress}`,
+    active: input.todoInProgress > 0,
+    progressPct: todoPct,
+  });
+
+  const makeSubFacet = (): DynamicCapsuleFacet => ({
+    kind: "subs",
+    tone: "sub",
+    label: "子代理",
+    value: input.workingSubCount > 0 ? `${input.workingSubCount}/${input.subTotalCount}` : `${input.subTotalCount}`,
+    summaryText:
+      input.workingSubCount > 0
+        ? `子 Agent ${input.workingSubCount}/${input.subTotalCount} 运行中`
+        : `子 Agent ${input.subTotalCount}`,
+    signature: `subs:${input.workingSubCount}/${input.subTotalCount}`,
+    active: input.workingSubCount > 0,
+  });
+
+  const makeProcFacet = (): DynamicCapsuleFacet => ({
+    kind: "processes",
+    tone: "proc",
+    label: "进程",
+    value: `${input.processesCount}`,
+    summaryText: `运行进程 ${input.processesCount}`,
+    signature: `procs:${input.processesCount}`,
+    active: false,
+  });
+
+  // Tier 1: Actively changing / live signals lead immediately
+  if (input.openingPort !== null) facets.push(makePortFacet());
+  if (hasTodos && input.todoInProgress > 0) facets.push(makeTodoFacet());
+  if (hasSubs && input.workingSubCount > 0) facets.push(makeSubFacet());
+
+  // Tier 2: Steady-state telemetry (ports -> todos -> processes -> idle subagents)
+  if (hasPorts && input.openingPort === null) facets.push(makePortFacet());
+  if (hasTodos && input.todoInProgress === 0) facets.push(makeTodoFacet());
+  if (hasProcesses) facets.push(makeProcFacet());
+  if (hasSubs && input.workingSubCount === 0) facets.push(makeSubFacet());
+
+  return facets;
+}
+
+/**
+ * Event-driven focus resolver for the Dynamic Capsule:
+ * jumps immediately to any facet whose live signature just changed (or a newly arrived urgent/active facet),
+ * otherwise keeps the current facet pinned if still valid.
+ */
+export function resolveNextDynamicFacetKind(
+  facets: readonly DynamicCapsuleFacet[],
+  currentKind: RuntimeTab | null,
+  prevSignatures: Readonly<Partial<Record<RuntimeTab, string>>>,
+): { kind: RuntimeTab | null; changed: boolean } {
+  if (facets.length === 0) return { kind: null, changed: false };
+
+  // 1. Urgent facet (e.g. connecting port) always surfaces immediately
+  const urgent = facets.find((f) => f.urgent);
+  if (urgent) {
+    const prevSig = prevSignatures[urgent.kind];
+    return { kind: urgent.kind, changed: prevSig !== urgent.signature };
+  }
+
+  // 2. If any existing facet's signature changed (e.g. todo 1/5 -> 2/5, port added, proc changed), jump to it
+  const hasPrevState = Object.keys(prevSignatures).length > 0;
+  if (hasPrevState) {
+    for (const facet of facets) {
+      const prevSig = prevSignatures[facet.kind];
+      if (prevSig !== undefined && prevSig !== facet.signature) {
+        return { kind: facet.kind, changed: true };
+      }
+    }
+    // Newly appeared active facet (e.g. first todo or working subagent) surfaces immediately
+    for (const facet of facets) {
+      if (prevSignatures[facet.kind] === undefined && facet.active) {
+        return { kind: facet.kind, changed: true };
+      }
+    }
+  }
+
+  // 3. Preserve current facet when still present; otherwise fall back to lead facet
+  if (currentKind && facets.some((f) => f.kind === currentKind)) {
+    return { kind: currentKind, changed: false };
+  }
+  return { kind: facets[0]!.kind, changed: false };
+}
 
 export interface GroupedPortsResult {
   allFiltered: AgentListeningPort[];
@@ -524,7 +687,17 @@ export function InstanceRuntimePopoverContent({
                   const cpu = formatProcessCpu(proc.cpuPct);
                   const rss = formatProcessRss(proc.rssKb);
                   return (
-                    <div key={`${proc.pid}-${proc.ppid}`} role="listitem" className="rt-proc-row">
+                    <button
+                      key={`${proc.pid}-${proc.ppid}`}
+                      type="button"
+                      role="listitem"
+                      className="rt-proc-row is-clickable"
+                      title={`点击查看 ${proc.name}（PID ${proc.pid}）详细执行结果`}
+                      onClick={() => {
+                        closeMenu();
+                        requestOpenProcessDetail(agent.key, proc);
+                      }}
+                    >
                       <div className="rt-proc-top">
                         <div className="rt-proc-ident">
                           <span className="rt-proc-name truncate" title={proc.name}>
@@ -537,6 +710,7 @@ export function InstanceRuntimePopoverContent({
                           {elapsed ? <span>{elapsed}</span> : null}
                           {cpu ? <span>{cpu}</span> : null}
                           {rss ? <span>{rss}</span> : null}
+                          <ChevronRight size={12} className="rt-proc-chev" aria-hidden />
                         </div>
                       </div>
                       {proc.command ? (
@@ -553,7 +727,7 @@ export function InstanceRuntimePopoverContent({
                           ))}
                         </div>
                       ) : null}
-                    </div>
+                    </button>
                   );
                 })}
               </div>
@@ -794,6 +968,7 @@ export function InstanceRuntimePopover({
   const popId = useId();
 
   const floatingDockState = floatingDockStore.use((s) => s);
+  const storeFallbackTodo = clientFallbackTodoStore.use((s) => s.byAgent[agent.key] ?? null);
   const overlaySummary = useMemo(
     () => selectFloatingOverlaySummary(floatingDockState, agent.key),
     [floatingDockState, agent.key],
@@ -803,12 +978,10 @@ export function InstanceRuntimePopover({
   const snapshotRuntime = (agent as AgentWithRuntime).runtime;
   const ports = livePorts ?? agent.listeningPorts ?? [];
   const processes = liveRuntime?.processes ?? snapshotRuntime?.processes ?? [];
-  const todoList = useMemo(() => {
-    if (liveRuntime?.todoList && liveRuntime.todoList.items.length > 0) return liveRuntime.todoList;
-    if (snapshotRuntime?.todoList && snapshotRuntime.todoList.items.length > 0) return snapshotRuntime.todoList;
-    if (fallbackTodoList && fallbackTodoList.items.length > 0) return fallbackTodoList;
-    return null;
-  }, [fallbackTodoList, liveRuntime?.todoList, snapshotRuntime?.todoList]);
+  const todoList = useMemo(
+    () => reconcileAgentTodoList(liveRuntime?.todoList, snapshotRuntime?.todoList, fallbackTodoList, storeFallbackTodo),
+    [fallbackTodoList, liveRuntime?.todoList, snapshotRuntime?.todoList, storeFallbackTodo],
+  );
 
   const subs = useMemo(
     () => (subHead?.rootSubs.length ? subHead.rootSubs : fetchedSubs ?? []),
@@ -1118,25 +1291,122 @@ export function InstanceRuntimePopover({
 
   const todoTotal = todoList?.summary.total ?? 0;
   const todoCompleted = todoList?.summary.completed ?? 0;
+  const todoInProgress = todoList?.summary.inProgress ?? 0;
   const hasPorts = ports.length > 0;
   const hasProcesses = processes.length > 0;
   const hasTodos = todoTotal > 0;
   const hasSubs = subTotalCount > 0;
   const activeCategoryCount = [hasPorts, hasProcesses, hasTodos, hasSubs].filter(Boolean).length;
 
+  const dynamicFacets = useMemo(
+    () =>
+      buildDynamicCapsuleFacets({
+        ports,
+        openingPort: portOpenUi.openingPort,
+        processesCount: processes.length,
+        todoCompleted,
+        todoTotal,
+        todoInProgress,
+        subTotalCount,
+        workingSubCount: workingCount,
+      }),
+    [ports, portOpenUi.openingPort, processes.length, todoCompleted, todoTotal, todoInProgress, subTotalCount, workingCount],
+  );
+
+  const [displayedFacetKind, setDisplayedFacetKind] = useState<RuntimeTab | null>(
+    () => dynamicFacets[0]?.kind ?? null,
+  );
+  const [hasMorphed, setHasMorphed] = useState(false);
+  const [capsulePaused, setCapsulePaused] = useState(false);
+  const [capsulePulsing, setCapsulePulsing] = useState(false);
+  const prevFacetSigsRef = useRef<Partial<Record<RuntimeTab, string>>>({});
+  const pulseTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    prevFacetSigsRef.current = {};
+    setDisplayedFacetKind(dynamicFacets[0]?.kind ?? null);
+    setHasMorphed(false);
+    setCapsulePulsing(false);
+    // Reset dynamic ticker cleanly on agent switch
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agent.key]);
+
+  useEffect(() => {
+    const { kind, changed } = resolveNextDynamicFacetKind(
+      dynamicFacets,
+      displayedFacetKind,
+      prevFacetSigsRef.current,
+    );
+    const nextSigs: Partial<Record<RuntimeTab, string>> = {};
+    for (const f of dynamicFacets) nextSigs[f.kind] = f.signature;
+    prevFacetSigsRef.current = nextSigs;
+
+    if (kind !== displayedFacetKind) {
+      setHasMorphed(true);
+      setDisplayedFacetKind(kind);
+    }
+    if (changed && typeof window !== "undefined") {
+      setCapsulePulsing(true);
+      if (pulseTimerRef.current !== null) window.clearTimeout(pulseTimerRef.current);
+      pulseTimerRef.current = window.setTimeout(() => {
+        pulseTimerRef.current = null;
+        setCapsulePulsing(false);
+      }, DYNAMIC_CAPSULE_PULSE_MS);
+    }
+  }, [displayedFacetKind, dynamicFacets]);
+
+  useEffect(() => {
+    return () => {
+      if (pulseTimerRef.current !== null) {
+        window.clearTimeout(pulseTimerRef.current);
+        pulseTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (dynamicFacets.length <= 1 || capsulePaused || open) return;
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+    if (reduced) return;
+    const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      setHasMorphed(true);
+      setDisplayedFacetKind((prev) => {
+        if (dynamicFacets.length <= 1) return dynamicFacets[0]?.kind ?? null;
+        const curIdx = dynamicFacets.findIndex((f) => f.kind === prev);
+        const nextIdx = curIdx >= 0 ? (curIdx + 1) % dynamicFacets.length : 0;
+        return dynamicFacets[nextIdx]?.kind ?? dynamicFacets[0]?.kind ?? null;
+      });
+    }, DYNAMIC_CAPSULE_ROTATE_MS);
+    return () => window.clearInterval(timer);
+  }, [capsulePaused, dynamicFacets, open]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onOpenInspector = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ agentKey?: string; tab?: RuntimeTab }>).detail;
+      if (!detail || detail.agentKey !== agent.key) return;
+      const targetTab: RuntimeTab = detail.tab ?? "todos";
+      const el = wrapRef.current;
+      if (el) setCoords(clampPopoverPos(el.getBoundingClientRect(), RUNTIME_POPOVER_WIDTH_PX));
+      setOpen(true);
+      selectTabInPopover(targetTab);
+    };
+    window.addEventListener("pocket:open-runtime-inspector", onOpenInspector);
+    return () => window.removeEventListener("pocket:open-runtime-inspector", onOpenInspector);
+  }, [agent.key, selectTabInPopover]);
+
   if (activeCategoryCount === 0 && activeOverlayCount === 0) return null;
 
-  const firstPort = ports[0];
-  const extraPorts = Math.max(0, ports.length - 1);
   const foldRuntimeTriggers = activeCategoryCount >= CROWDED_TRIGGER_FOLD_THRESHOLD;
   const canNarrowFold = !foldRuntimeTriggers && activeCategoryCount >= 2;
-  const defaultSummaryTab: RuntimeTab = hasPorts
-    ? "ports"
-    : hasTodos
-      ? "todos"
-      : hasProcesses
-        ? "processes"
-        : "subs";
+  const currentFacet =
+    dynamicFacets.find((f) => f.kind === displayedFacetKind) ?? dynamicFacets[0] ?? null;
+  const capsuleSummaryTitle =
+    dynamicFacets.length > 0
+      ? `${dynamicFacets.map((f) => f.summaryText).join(" · ")}（点击展开实例检查器）`
+      : "查看本实例端口、运行进程、任务清单与子 Agent";
 
   const refreshing =
     activeTab === "ports"
@@ -1145,45 +1415,78 @@ export function InstanceRuntimePopover({
         ? subsLoading
         : runtimeLoading;
 
-  const renderSummaryButton = (extraCls = "") => (
-    <button
-      type="button"
-      className={`inst-btn summary${open ? " open" : ""}${extraCls ? ` ${extraCls}` : ""}`}
-      aria-haspopup="dialog"
-      aria-expanded={open}
-      aria-controls={open ? popId : undefined}
-      data-testid={extraCls ? "inst-summary-narrow" : "inst-summary-folded"}
-      title="查看本实例端口、运行进程、任务清单与子 Agent"
-      onClick={() => openOn(open ? activeTab : defaultSummaryTab)}
-    >
-      {hasPorts ? (
-        <span className="inst-summary-seg is-port mono num">
-          <Radio size={11.5} aria-hidden />
-          <span>{ports.length}</span>
-        </span>
-      ) : null}
-      {hasProcesses ? (
-        <span className="inst-summary-seg is-proc mono num">
-          <Activity size={11.5} aria-hidden />
-          <span>{processes.length}</span>
-        </span>
-      ) : null}
-      {hasTodos ? (
-        <span className="inst-summary-seg is-todo mono num">
-          <ListChecks size={11.5} aria-hidden />
-          <span>
-            {todoCompleted}/{todoTotal}
+  const renderFacetIcon = (facet: DynamicCapsuleFacet) => {
+    switch (facet.kind) {
+      case "ports":
+        return <Radio size={11.5} aria-hidden className={facet.urgent ? "spin" : undefined} />;
+      case "processes":
+        return <Activity size={11.5} aria-hidden />;
+      case "todos":
+        return <ListChecks size={11.5} aria-hidden />;
+      case "subs":
+        return <Bot size={12} aria-hidden />;
+    }
+  };
+
+  const renderDynamicCapsule = () => {
+    if (!currentFacet) return null;
+    const testId = foldRuntimeTriggers
+      ? "inst-summary-folded"
+      : canNarrowFold
+        ? "inst-summary-narrow"
+        : "inst-summary-single";
+    return (
+      <button
+        type="button"
+        className={`inst-btn summary inst-dyn-capsule is-tone-${currentFacet.tone}${
+          currentFacet.active ? " is-live" : ""
+        }${currentFacet.urgent ? " is-connecting" : ""}${capsulePulsing ? " is-pulsing" : ""}${
+          open ? " open" : ""
+        }`}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-controls={open ? popId : undefined}
+        aria-label={capsuleSummaryTitle}
+        data-testid={testId}
+        data-active-facet={currentFacet.kind}
+        data-facet-count={dynamicFacets.length}
+        title={capsuleSummaryTitle}
+        onMouseEnter={() => setCapsulePaused(true)}
+        onMouseLeave={() => setCapsulePaused(false)}
+        onFocus={() => setCapsulePaused(true)}
+        onBlur={() => setCapsulePaused(false)}
+        onClick={() => openOn(open ? activeTab : currentFacet.kind)}
+      >
+        <span className="inst-dyn-viewport">
+          <span key={currentFacet.kind} className={`inst-dyn-slot${hasMorphed ? " is-morphing" : ""}`}>
+            {currentFacet.active ? <span className="inst-dyn-live-dot" aria-hidden /> : null}
+            <span className="inst-dyn-ic" aria-hidden>
+              {renderFacetIcon(currentFacet)}
+            </span>
+            {currentFacet.label ? <span className="inst-dyn-label">{currentFacet.label}</span> : null}
+            <span className="inst-dyn-val mono num">{currentFacet.value}</span>
           </span>
         </span>
-      ) : null}
-      {hasSubs ? (
-        <span className="inst-summary-seg is-sub mono num">
-          <Bot size={12} aria-hidden />
-          <span>{workingCount > 0 ? `${workingCount}/${subTotalCount}` : `${subTotalCount}`}</span>
-        </span>
-      ) : null}
-    </button>
-  );
+        {dynamicFacets.length > 1 ? (
+          <span className="inst-dyn-dots" aria-hidden>
+            {dynamicFacets.map((facet) => (
+              <span
+                key={facet.kind}
+                className={`inst-dyn-dot is-tone-${facet.tone}${
+                  facet.kind === currentFacet.kind ? " is-active" : ""
+                }`}
+              />
+            ))}
+          </span>
+        ) : null}
+        {currentFacet.kind === "todos" && typeof currentFacet.progressPct === "number" ? (
+          <span className="inst-dyn-progress" aria-hidden>
+            <span className="inst-dyn-progress-fill" style={{ width: `${currentFacet.progressPct}%` }} />
+          </span>
+        ) : null}
+      </button>
+    );
+  };
 
   return (
     <>
@@ -1206,89 +1509,7 @@ export function InstanceRuntimePopover({
           </button>
         ) : null}
 
-        {foldRuntimeTriggers ? (
-          renderSummaryButton()
-        ) : (
-          <>
-            {canNarrowFold ? renderSummaryButton("is-narrow-fallback") : null}
-            <div className="inst-triggers-expanded">
-              {firstPort ? (
-                <button
-                  type="button"
-                  className={`inst-btn port${open && activeTab === "ports" ? " open" : ""}${portOpenUi.openingPort !== null ? " is-connecting" : ""}`}
-                  aria-haspopup="dialog"
-                  aria-expanded={open && activeTab === "ports"}
-                  aria-controls={open ? popId : undefined}
-                  title={
-                    portOpenUi.statusText ||
-                    `本实例监听端口 ${ports.map((p) => `:${p.port}`).join("、")}（点击预览或管理）`
-                  }
-                  onClick={() => openOn("ports")}
-                >
-                  <Radio size={12} aria-hidden className={portOpenUi.openingPort !== null ? "spin" : undefined} />
-                  <span className="mono num">
-                    {portOpenUi.openingPort !== null ? `连接 :${portOpenUi.openingPort}…` : `:${firstPort.port}`}
-                  </span>
-                  {portOpenUi.openingPort === null && extraPorts > 0 ? (
-                    <span className="port-pill-extra mono num">+{extraPorts}</span>
-                  ) : null}
-                </button>
-              ) : null}
-
-              {hasProcesses ? (
-                <button
-                  type="button"
-                  className={`inst-btn proc${open && activeTab === "processes" ? " open" : ""}`}
-                  aria-haspopup="dialog"
-                  aria-expanded={open && activeTab === "processes"}
-                  aria-controls={open ? popId : undefined}
-                  title={`查看本实例的 ${processes.length} 个运行中进程`}
-                  onClick={() => openOn("processes")}
-                >
-                  <Activity size={12} aria-hidden />
-                  <span className="mono num">{processes.length}</span>
-                </button>
-              ) : null}
-
-              {hasTodos ? (
-                <button
-                  type="button"
-                  className={`inst-btn todo${open && activeTab === "todos" ? " open" : ""}`}
-                  aria-haspopup="dialog"
-                  aria-expanded={open && activeTab === "todos"}
-                  aria-controls={open ? popId : undefined}
-                  title={`查看本实例任务进度 ${todoCompleted}/${todoTotal}`}
-                  onClick={() => openOn("todos")}
-                >
-                  <ListChecks size={12} aria-hidden />
-                  <span className="mono num">
-                    {todoCompleted}/{todoTotal}
-                  </span>
-                </button>
-              ) : null}
-
-              {hasSubs ? (
-                <button
-                  type="button"
-                  className={`inst-btn sub${workingCount > 0 ? " working" : ""}${open && activeTab === "subs" ? " open" : ""}`}
-                  aria-haspopup="dialog"
-                  aria-expanded={open && activeTab === "subs"}
-                  aria-controls={open ? popId : undefined}
-                  title={`查看本实例的 ${subTotalCount} 个子 Agent`}
-                  onClick={() => openOn("subs")}
-                >
-                  <span className="inst-ic-wrap" aria-hidden>
-                    <Bot size={13} />
-                    {workingCount > 0 ? <span className="inst-ic-dot" /> : null}
-                  </span>
-                  <span className="num">
-                    {workingCount > 0 ? `${workingCount}/${subTotalCount}` : `${subTotalCount}`}
-                  </span>
-                </button>
-              ) : null}
-            </div>
-          </>
-        )}
+        {renderDynamicCapsule()}
       </div>
 
       {open && coords && typeof document !== "undefined"

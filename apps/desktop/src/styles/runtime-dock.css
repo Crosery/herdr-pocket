@@ -67,55 +67,213 @@
 }
 
 .inst-btn.summary {
+  position: relative;
   gap: 5px;
   border-color: var(--divider);
-  background: var(--surface-2);
+  background: color-mix(in srgb, var(--surface-2) 86%, var(--surface));
   color: var(--ink);
+  overflow: hidden;
+  transition:
+    background 180ms ease,
+    border-color 180ms ease,
+    color 180ms ease,
+    box-shadow 180ms ease;
 }
 
 .inst-btn.summary:hover,
 .inst-btn.summary.open {
   border-color: var(--line-pink);
-  background: color-mix(in srgb, var(--accent-soft) 70%, var(--surface));
+  background: color-mix(in srgb, var(--accent-soft) 62%, var(--surface));
   color: var(--accent-text);
 }
 
-.inst-btn.summary.is-narrow-fallback {
-  display: none;
+/* Single-focus Dynamic Morphing Runtime Capsule --------------------------------------- */
+
+.inst-btn.inst-dyn-capsule {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  gap: 6px;
+  max-width: 196px;
 }
 
-.inst-summary-seg {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  font-size: calc(10.5px * var(--ts, 1));
-}
-
-.inst-summary-seg.is-port {
+.inst-btn.inst-dyn-capsule.is-tone-port {
+  border-color: color-mix(in srgb, var(--mint-text) 28%, var(--divider));
+  background: color-mix(in srgb, var(--mint-soft) 44%, var(--surface));
   color: var(--mint-text);
 }
 
-.inst-summary-seg.is-proc {
+.inst-btn.inst-dyn-capsule.is-tone-port:hover,
+.inst-btn.inst-dyn-capsule.is-tone-port.open {
+  border-color: color-mix(in srgb, var(--mint-text) 56%, var(--divider));
+  background: color-mix(in srgb, var(--mint-soft) 72%, var(--surface));
+}
+
+.inst-btn.inst-dyn-capsule.is-tone-proc {
+  border-color: color-mix(in srgb, var(--sky-text) 26%, var(--divider));
+  background: color-mix(in srgb, var(--sky-soft) 40%, var(--surface));
   color: var(--sky-text);
 }
 
-.inst-summary-seg.is-todo {
+.inst-btn.inst-dyn-capsule.is-tone-proc:hover,
+.inst-btn.inst-dyn-capsule.is-tone-proc.open {
+  border-color: color-mix(in srgb, var(--sky-text) 52%, var(--divider));
+  background: color-mix(in srgb, var(--sky-soft) 68%, var(--surface));
+}
+
+.inst-btn.inst-dyn-capsule.is-tone-todo {
+  border-color: color-mix(in srgb, var(--lav-text) 28%, var(--divider));
+  background: color-mix(in srgb, var(--lav-soft) 46%, var(--surface));
   color: var(--lav-text);
 }
 
-.inst-summary-seg.is-sub {
+.inst-btn.inst-dyn-capsule.is-tone-todo:hover,
+.inst-btn.inst-dyn-capsule.is-tone-todo.open {
+  border-color: color-mix(in srgb, var(--lav-text) 54%, var(--divider));
+  background: color-mix(in srgb, var(--lav-soft) 72%, var(--surface));
+}
+
+.inst-btn.inst-dyn-capsule.is-tone-sub {
+  border-color: color-mix(in srgb, var(--accent-text) 28%, var(--divider));
+  background: color-mix(in srgb, var(--accent-soft) 48%, var(--surface));
   color: var(--accent-text);
 }
 
-/* Fold multi-category runtime triggers into 1 crisp summary capsule on narrow pane heads
-   while keeping the Floating Overlay Dock capsule always 1-click reachable. */
+.inst-btn.inst-dyn-capsule.is-tone-sub:hover,
+.inst-btn.inst-dyn-capsule.is-tone-sub.open {
+  border-color: var(--line-pink);
+  background: color-mix(in srgb, var(--accent-soft) 76%, var(--surface));
+}
+
+.inst-btn.inst-dyn-capsule.is-pulsing {
+  box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 18%, transparent);
+}
+
+.inst-dyn-viewport {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.inst-dyn-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.inst-dyn-slot.is-morphing {
+  animation: instDynSlotEnter 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes instDynSlotEnter {
+  from {
+    opacity: 0.58;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.inst-dyn-live-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: currentColor;
+  flex: none;
+  animation: instDynPulse 1.8s ease-in-out infinite;
+}
+
+@keyframes instDynPulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.76);
+  }
+}
+
+.inst-dyn-ic {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.inst-dyn-label {
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
+  opacity: 0.88;
+}
+
+.inst-dyn-val {
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.inst-dyn-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  padding-left: 3px;
+  margin-left: 1px;
+  border-left: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  flex: none;
+}
+
+.inst-dyn-dot {
+  width: 3.5px;
+  height: 3.5px;
+  border-radius: 999px;
+  background: currentColor;
+  opacity: 0.28;
+  transition:
+    width 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms ease;
+}
+
+.inst-dyn-dot.is-active {
+  width: 9px;
+  opacity: 0.88;
+}
+
+.inst-dyn-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+  pointer-events: none;
+}
+
+.inst-dyn-progress-fill {
+  display: block;
+  height: 100%;
+  background: currentColor;
+  opacity: 0.72;
+  transition: width 240ms var(--ease-out);
+}
+
+/* Keep narrow split pane heads crisp by dropping verbose labels inside the dynamic capsule
+   while preserving the semantic icon, tabular metric, and micro pager dots. */
 @container panehead (max-width: 440px) {
-  .inst-triggers.can-narrow-fold .inst-triggers-expanded {
-    display: none;
+  .inst-btn.inst-dyn-capsule {
+    padding: 0 7px;
+    gap: 5px;
   }
 
-  .inst-triggers.can-narrow-fold .inst-btn.summary.is-narrow-fallback {
-    display: inline-flex;
+  .inst-btn.inst-dyn-capsule .inst-dyn-label {
+    display: none;
   }
 }
 
@@ -258,6 +416,33 @@
   border: 1px solid var(--divider);
   background: var(--surface);
   min-width: 0;
+  width: 100%;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+}
+
+.rt-proc-row.is-clickable,
+.rt-pin-proc-row.is-clickable {
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, transform 120ms ease;
+}
+
+.rt-proc-row.is-clickable:active,
+.rt-pin-proc-row.is-clickable:active {
+  transform: scale(0.992);
+}
+
+.rt-proc-chev {
+  color: var(--faint);
+  flex: none;
+  transition: transform 120ms ease, color 120ms ease;
+}
+
+.rt-proc-row.is-clickable:hover .rt-proc-chev,
+.rt-pin-proc-row.is-clickable:hover .rt-proc-chev {
+  color: var(--sky-text);
+  transform: translateX(1.5px);
 }
 
 .rt-proc-row:hover {
@@ -510,19 +695,29 @@
   color: var(--blush-text);
 }
 
-/* ChatRuntimePinBar (Ready-to-Mount Collapsible 28px Bar for ChatUI) ------------------ */
+/* ChatRuntimePinBar (Docked Composer Tray for ChatUI) --------------------------------- */
 
 .rt-pin-wrap {
   display: flex;
   flex-direction: column;
-  border-bottom: 1px solid var(--divider);
-  background: var(--surface-2);
+  margin: 0 0 6px;
+  border-radius: 13px;
+  border: 1px solid var(--divider);
+  background: color-mix(in srgb, var(--surface) 88%, var(--surface-2));
   color: var(--ink);
+  overflow: hidden;
   flex: none;
   min-width: 0;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.rt-pin-wrap:hover,
+.rt-pin-wrap.is-expanded {
+  border-color: color-mix(in srgb, var(--line-pink) 58%, var(--divider));
 }
 
 .rt-pin-bar {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -531,6 +726,24 @@
   min-height: 28px;
   padding: 0 10px;
   min-width: 0;
+}
+
+.rt-pin-bar-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: color-mix(in srgb, var(--divider) 72%, transparent);
+  pointer-events: none;
+}
+
+.rt-pin-bar-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--mint-text);
+  opacity: 0.72;
+  transition: width 220ms var(--ease-out);
 }
 
 .rt-pin-trigger {
@@ -567,8 +780,27 @@
   color: var(--lav-text);
 }
 
+.rt-pin-pill.is-todo.is-live {
+  color: var(--accent-text);
+}
+
+.rt-pin-pill.is-todo.is-done {
+  color: var(--mint-text);
+}
+
 .rt-pin-pill.is-proc {
   color: var(--sky-text);
+}
+
+.rt-pin-pill.is-proc.is-subtle {
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
 }
 
 .rt-pin-sep {
@@ -596,7 +828,7 @@
   width: 20px;
   height: 20px;
   padding: 0;
-  border-radius: 5px;
+  border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
@@ -617,7 +849,7 @@
 .rt-pin-drawer {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   max-height: 184px;
   overflow-y: auto;
   padding: 6px 10px 8px;
@@ -632,12 +864,104 @@
   justify-content: space-between;
   gap: 8px;
   min-width: 0;
+  flex: none;
+}
+
+.rt-pin-drawer-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: none;
+}
+
+.rt-pin-drawer-source {
+  font-size: calc(10px * var(--ts, 1));
+  color: var(--faint);
+  white-space: nowrap;
+}
+
+.rt-pin-progress-rail {
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  overflow: hidden;
+  flex: none;
+}
+
+.rt-pin-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--mint-text);
+  transition: width 200ms var(--ease-out);
+}
+
+.rt-pin-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rt-pin-todo-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 4px 7px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  min-width: 0;
+  transition: background 120ms ease;
+}
+
+.rt-pin-todo-row:hover {
+  background: var(--surface-2);
+}
+
+.rt-pin-todo-row.is-active {
+  border-color: color-mix(in srgb, var(--accent-text) 24%, transparent);
+  background: color-mix(in srgb, var(--accent-soft) 52%, transparent);
+}
+
+.rt-pin-todo-row.is-done .rt-todo-text {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.rt-pin-todo-row.is-cancelled {
+  opacity: 0.7;
+}
+
+.rt-pin-todo-row.is-cancelled .rt-todo-text {
+  color: var(--faint);
+  text-decoration: line-through;
+}
+
+.rt-pin-proc-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 5px 7px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: var(--surface-2);
+  min-width: 0;
+  width: 100%;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+}
+
+.rt-pin-proc-row:hover {
+  border-color: color-mix(in srgb, var(--sky-text) 28%, var(--divider));
 }
 
 .rt-pin-tabs {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
   padding: 2px;
   border-radius: 7px;
   border: 1px solid var(--divider);
@@ -648,14 +972,14 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 22px;
-  padding: 0 8px;
+  height: 20px;
+  padding: 0 7px;
   border: 0;
   border-radius: 5px;
   background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: calc(11px * var(--ts, 1));
+  font-size: calc(10.5px * var(--ts, 1));
   font-weight: 700;
   cursor: pointer;
   white-space: nowrap;
@@ -675,14 +999,14 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 22px;
+  height: 20px;
   padding: 0 7px;
   border-radius: 6px;
   border: 1px solid var(--divider);
   background: var(--surface-2);
   color: var(--muted);
   font: inherit;
-  font-size: calc(10.5px * var(--ts, 1));
+  font-size: calc(10px * var(--ts, 1));
   font-weight: 700;
   cursor: pointer;
   white-space: nowrap;
@@ -694,9 +1018,413 @@
   color: var(--accent-text);
 }
 
+/* Pane-Centered Process Execution Detail Modal ---------------------------------------- */
+
+.proc-modal-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 48;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px;
+  background: color-mix(in srgb, var(--page) 58%, transparent);
+  backdrop-filter: blur(4px);
+  animation: procModalFadeIn 130ms ease-out;
+}
+
+@keyframes procModalFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.proc-modal-card {
+  width: min(560px, 100%);
+  max-height: min(520px, 100%);
+  display: flex;
+  flex-direction: column;
+  border-radius: 15px;
+  border: 1px solid color-mix(in srgb, var(--line-pink) 42%, var(--divider));
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-lg, var(--shadow));
+  overflow: hidden;
+  min-width: 0;
+  animation: procModalPopIn 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes procModalPopIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.proc-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--divider);
+  background: color-mix(in srgb, var(--surface-2) 72%, var(--surface));
+  flex: none;
+  min-width: 0;
+}
+
+.proc-modal-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.proc-modal-ic {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  background: var(--sky-soft);
+  color: var(--sky-text);
+  border: 1px solid color-mix(in srgb, var(--sky-text) 24%, transparent);
+  flex: none;
+}
+
+.proc-modal-ic.is-exited {
+  background: var(--surface-2);
+  color: var(--muted);
+  border-color: var(--divider);
+}
+
+.proc-modal-title-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.proc-modal-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.proc-modal-name {
+  font-size: calc(13px * var(--ts, 1));
+  font-weight: 800;
+  color: var(--ink);
+  min-width: 0;
+}
+
+.proc-modal-pid {
+  font-size: calc(10.5px * var(--ts, 1));
+  color: var(--muted);
+  flex: none;
+}
+
+.proc-modal-state {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 700;
+  flex: none;
+}
+
+.proc-modal-state.is-alive {
+  background: var(--mint-soft);
+  color: var(--mint-text);
+}
+
+.proc-modal-state.is-exited {
+  background: var(--surface-2);
+  color: var(--muted);
+  border: 1px solid var(--divider);
+}
+
+.proc-modal-sub {
+  font-size: calc(10.5px * var(--ts, 1));
+  color: var(--faint);
+}
+
+.proc-modal-head-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.proc-modal-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--muted);
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.proc-modal-icon-btn:hover {
+  border-color: var(--line-pink);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.proc-modal-icon-btn.is-close:hover {
+  border-color: color-mix(in srgb, var(--blush-text) 42%, var(--divider));
+  background: var(--blush-soft);
+  color: var(--blush-text);
+}
+
+.proc-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px 12px;
+  overflow-y: auto;
+  min-height: 0;
+  min-width: 0;
+}
+
+.proc-modal-metrics {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.proc-modal-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
+}
+
+.proc-modal-chip.is-port {
+  border-color: color-mix(in srgb, var(--mint-text) 32%, transparent);
+  background: var(--mint-soft);
+  color: var(--mint-text);
+}
+
+.proc-modal-cwd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: calc(11px * var(--ts, 1));
+  min-width: 0;
+}
+
+.proc-modal-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.proc-modal-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.proc-modal-sec-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--muted);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.proc-modal-source-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--sky-text) 28%, var(--divider));
+  background: var(--sky-soft);
+  color: var(--sky-text);
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 600;
+}
+
+.proc-modal-trunc-tag {
+  font-size: calc(10px * var(--ts, 1));
+  color: var(--faint);
+  font-weight: 600;
+}
+
+.proc-modal-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  font: inherit;
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
+  cursor: pointer;
+  flex: none;
+}
+
+.proc-modal-copy-btn:hover {
+  border-color: var(--line-pink);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.proc-modal-cmd {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+  font-size: calc(11px * var(--ts, 1));
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 76px;
+  overflow-y: auto;
+}
+
+.proc-modal-output {
+  margin: 0;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: color-mix(in srgb, var(--surface-2) 76%, var(--page));
+  color: var(--ink);
+  font-size: calc(11.5px * var(--ts, 1));
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-height: 84px;
+  max-height: 210px;
+  overflow-y: auto;
+}
+
+.proc-modal-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 10px;
+  border-radius: 10px;
+  border: 1px dashed var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: calc(11.5px * var(--ts, 1));
+  line-height: 1.5;
+}
+
+.proc-modal-stdio {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.proc-modal-stdio-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--faint);
+  font-size: calc(10px * var(--ts, 1));
+}
+
+.proc-modal-children {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.proc-modal-child-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+  font: inherit;
+  font-size: calc(11.5px * var(--ts, 1));
+  cursor: pointer;
+  text-align: left;
+}
+
+.proc-modal-child-btn:hover {
+  border-color: color-mix(in srgb, var(--sky-text) 40%, var(--divider));
+  background: color-mix(in srgb, var(--sky-soft) 32%, var(--surface));
+}
+
+.proc-modal-child-name {
+  font-weight: 700;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .rt-todo-ic.spin,
-  .inst-btn.port.is-connecting .spin {
+  .rt-pin-pill .spin,
+  .inst-btn.port.is-connecting .spin,
+  .inst-dyn-slot,
+  .inst-dyn-live-dot,
+  .proc-modal-overlay,
+  .proc-modal-card {
     animation: none;
   }
+}
+
+html[data-app-focused="false"] .proc-modal-overlay,
+html[data-app-focused="false"] .proc-modal-card,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .proc-modal-overlay,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .proc-modal-card {
+  animation: none !important;
 }

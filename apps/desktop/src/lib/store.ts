@@ -199,17 +199,35 @@ export function createStore<T>(initial: T) {
   const listeners = new Set<() => void>();
   const get = () => state;
   const set = (patch: Partial<T> | ((prev: T) => T)) => {
-    const next =
-      typeof patch === "function"
-        ? patch(state)
-        : state !== null &&
-            typeof state === "object" &&
-            !Array.isArray(state) &&
-            patch !== null &&
-            typeof patch === "object" &&
-            !Array.isArray(patch)
-          ? { ...state, ...patch }
-          : (patch as T);
+    let next: T;
+    if (typeof patch === "function") {
+      next = (patch as (prev: T) => T)(state);
+      if (Object.is(next, state)) return;
+    } else if (
+      state !== null &&
+      typeof state === "object" &&
+      !Array.isArray(state) &&
+      patch !== null &&
+      typeof patch === "object" &&
+      !Array.isArray(patch)
+    ) {
+      const recState = state as Record<string, unknown>;
+      const recPatch = patch as Record<string, unknown>;
+      const keys = Object.keys(recPatch);
+      let changed = false;
+      for (let i = 0; i < keys.length; i += 1) {
+        const k = keys[i]!;
+        if (!Object.is(recState[k], recPatch[k])) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return;
+      next = { ...state, ...patch };
+    } else {
+      next = patch as T;
+      if (Object.is(next, state)) return;
+    }
     state = next;
     for (const l of listeners) l();
   };
@@ -364,33 +382,44 @@ export const liveStore = createStore<LiveState>({
   rev: 0,
 });
 
+const agentIndexCache = new WeakMap<Record<string, Agent[]>, ReadonlyMap<string, Agent>>();
+const sortedAgentsCache = new WeakMap<Record<string, Agent[]>, readonly Agent[]>();
+
+/** WeakMap-cached O(1) key -> Agent index shared across ShellMain, ShellTabs, ShellStatus, and lookups. */
+export function getAgentByKeyIndex(byHost: Record<string, Agent[]>): ReadonlyMap<string, Agent> {
+  const cached = agentIndexCache.get(byHost);
+  if (cached) return cached;
+  const map = new Map<string, Agent>();
+  for (const list of Object.values(byHost)) {
+    for (let i = 0; i < list.length; i += 1) {
+      const a = list[i]!;
+      map.set(a.key, a);
+    }
+  }
+  agentIndexCache.set(byHost, map);
+  return map;
+}
+
 export function allAgents(byHost: Record<string, Agent[]>): Agent[] {
+  const cached = sortedAgentsCache.get(byHost);
+  if (cached) return cached.slice();
   const out = Object.values(byHost).flat();
   out.sort(
     (a, b) =>
       STATUS_ORDER[a.status] - STATUS_ORDER[b.status] ||
       (b.statusSince ?? b.updatedAt) - (a.statusSince ?? a.updatedAt),
   );
-  return out;
+  sortedAgentsCache.set(byHost, out);
+  return out.slice();
 }
 
-/** O(1)-host-indexed lookup of a single agent key without flattening/sorting all hosts. */
+/** O(1) cached key lookup without flattening/sorting or scanning all hosts on misses. */
 export function lookupAgentByKey(
   byHost: Record<string, Agent[]>,
   key: string | null | undefined,
 ): Agent | undefined {
   if (!key) return undefined;
-  const slash = key.indexOf("/");
-  if (slash > 0) {
-    const host = key.slice(0, slash);
-    const hit = byHost[host]?.find((a) => a.key === key);
-    if (hit) return hit;
-  }
-  for (const list of Object.values(byHost)) {
-    const hit = list.find((a) => a.key === key);
-    if (hit) return hit;
-  }
-  return undefined;
+  return getAgentByKeyIndex(byHost).get(key);
 }
 
 export function findAgent(key: string): Agent | undefined {

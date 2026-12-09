@@ -466,6 +466,7 @@ export interface CmdTTraceRecord {
   linkKind: string;
   agentKey: string | null;
   startedAt: number;
+  jsCommitMs: number | null;
   optimisticPaintMs: number | null;
   spacesRpcMs: number;
   rpcMs: number | null;
@@ -518,6 +519,7 @@ function flushCmdTTrace(entry: ActiveCmdTTrace, ok: boolean, error?: string): Cm
   const r = entry.record;
   const payload = {
     totalMs: r.totalMs,
+    jsCommitMs: r.jsCommitMs,
     optimisticPaintMs: r.optimisticPaintMs,
     spacesRpcMs: r.spacesRpcMs,
     rpcMs: r.rpcMs,
@@ -531,7 +533,7 @@ function flushCmdTTrace(entry: ActiveCmdTTrace, ok: boolean, error?: string): Cm
     ok: r.ok,
     ...(r.error ? { error: r.error } : {}),
   };
-  const msg = `cmd_t ${r.remote ? "remote" : "local"} total=${r.totalMs}ms (opt=${r.optimisticPaintMs ?? "n/a"}ms, rpc=${r.rpcMs ?? "n/a"}ms, attach=${r.attachMs ?? "n/a"}ms, paint=${r.firstPaintMs ?? "n/a"}ms, link=${r.linkKind})`;
+  const msg = `cmd_t ${r.remote ? "remote" : "local"} total=${r.totalMs}ms (js=${r.jsCommitMs ?? "n/a"}ms, opt=${r.optimisticPaintMs ?? "n/a"}ms, rpc=${r.rpcMs ?? "n/a"}ms, host=${r.hostSpawnMs ?? "n/a"}ms, attach=${r.attachMs ?? "n/a"}ms, paint=${r.firstPaintMs ?? "n/a"}ms, link=${r.linkKind})`;
   if (!r.ok || r.totalMs >= 800) {
     logger.warn("perf.cmd_t", msg, payload);
   } else {
@@ -559,6 +561,7 @@ export function startCmdTTrace(opts: {
       linkKind: opts.linkKind,
       agentKey: null,
       startedAt,
+      jsCommitMs: null,
       optimisticPaintMs: null,
       spacesRpcMs: 0,
       rpcMs: null,
@@ -574,10 +577,18 @@ export function startCmdTTrace(opts: {
     safetyTimer: null,
   };
   entry.safetyTimer = setTimeout(() => {
-    flushCmdTTrace(entry, Boolean(entry.record.agentKey), entry.record.agentKey ? undefined : "first_paint_timeout");
+    // A trace that timed out waiting for its first terminal paint must NEVER be recorded as `ok: true`.
+    flushCmdTTrace(entry, false, "first_paint_timeout");
   }, CMD_T_SAFETY_FLUSH_MS);
   activeCmdTById.set(traceId, entry);
   return traceId;
+}
+
+/** Records synchronous JS store/placement completion before the next animation frame. */
+export function markCmdTJsCommit(traceId: string, now?: number): void {
+  const entry = activeCmdTById.get(traceId);
+  if (!entry || entry.flushed || entry.record.jsCommitMs !== null) return;
+  entry.record.jsCommitMs = Math.max(0, Math.round((now ?? perfNowMs()) - entry.record.startedAt));
 }
 
 /** Records when the optimistic tab/pane appeared on screen (target <16ms). */

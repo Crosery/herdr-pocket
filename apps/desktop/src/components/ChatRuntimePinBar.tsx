@@ -3,6 +3,7 @@ import {
   Activity,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   Circle,
   ExternalLink,
@@ -13,14 +14,16 @@ import {
 import type { Agent, ConvEvent } from "@herdr-pocket/protocol";
 import { rpcCall } from "../lib/relay";
 import { liveStore } from "../lib/store";
-import type {
-  AgentProcessInfo,
-  AgentRuntimeInfo,
-  AgentTodoItem,
-  AgentTodoList,
-  AgentTodoStatus,
-  AgentTodoSummary,
-  AgentWithRuntime,
+import { requestOpenProcessDetail } from "./ProcessDetailModal";
+import {
+  reconcileAgentTodoList,
+  type AgentProcessInfo,
+  type AgentRuntimeInfo,
+  type AgentTodoItem,
+  type AgentTodoList,
+  type AgentTodoStatus,
+  type AgentTodoSummary,
+  type AgentWithRuntime,
 } from "../lib/floatingDock";
 import "../styles/runtime-dock.css";
 
@@ -581,12 +584,10 @@ export function ChatRuntimePinBar({
 
   const effectiveRuntime = snapshotRuntime ?? fetchedRuntime ?? undefined;
   const processes = effectiveRuntime?.processes ?? [];
-  const todoList =
-    effectiveRuntime?.todoList && effectiveRuntime.todoList.items.length > 0
-      ? effectiveRuntime.todoList
-      : fallbackTodoList && fallbackTodoList.items.length > 0
-        ? fallbackTodoList
-        : null;
+  const todoList = useMemo(
+    () => reconcileAgentTodoList(effectiveRuntime?.todoList, fallbackTodoList),
+    [effectiveRuntime?.todoList, fallbackTodoList],
+  );
 
   const hasTodos = Boolean(todoList && todoList.items.length > 0);
   const hasProcesses = processes.length > 0;
@@ -629,11 +630,13 @@ export function ChatRuntimePinBar({
 
   const completed = todoList?.summary.completed ?? 0;
   const total = todoList?.summary.total ?? 0;
+  const inProgressCount = todoList?.summary.inProgress ?? 0;
+  const allTodosDone = hasTodos && completed >= total;
   const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
 
   return (
     <section
-      className={`rt-pin-wrap${expanded ? " is-expanded" : ""}`}
+      className={`rt-pin-wrap${expanded ? " is-expanded" : ""}${allTodosDone ? " is-all-done" : ""}`}
       aria-label="实例任务与进程状态条"
       data-testid="chat-runtime-pin-bar"
     >
@@ -647,8 +650,14 @@ export function ChatRuntimePinBar({
         >
           {hasTodos ? (
             <>
-              <span className="rt-pin-pill is-todo">
-                <ListChecks size={12} aria-hidden />
+              <span className={`rt-pin-pill is-todo${inProgressCount > 0 ? " is-live" : allTodosDone ? " is-done" : ""}`}>
+                {inProgressCount > 0 ? (
+                  <Loader2 size={11.5} className="spin" aria-hidden />
+                ) : allTodosDone ? (
+                  <CheckCircle2 size={11.5} aria-hidden />
+                ) : (
+                  <ListChecks size={11.5} aria-hidden />
+                )}
                 <span>任务</span>
                 <span className="mono num">
                   {completed}/{total}
@@ -668,8 +677,8 @@ export function ChatRuntimePinBar({
           ) : null}
 
           {hasProcesses ? (
-            <span className="rt-pin-pill is-proc">
-              <Activity size={12} aria-hidden />
+            <span className={`rt-pin-pill is-proc${hasTodos ? " is-subtle" : ""}`}>
+              <Activity size={11.5} aria-hidden />
               <span>进程</span>
               <span className="mono num">{processes.length}</span>
             </span>
@@ -695,6 +704,12 @@ export function ChatRuntimePinBar({
             </button>
           </div>
         ) : null}
+
+        {!expanded && hasTodos ? (
+          <span className="rt-pin-bar-progress" aria-hidden>
+            <span className="rt-pin-bar-progress-fill" style={{ width: `${pct}%` }} />
+          </span>
+        ) : null}
       </div>
 
       {expanded ? (
@@ -709,7 +724,7 @@ export function ChatRuntimePinBar({
                   className={`rt-pin-tab${activeTab === "todos" ? " is-active" : ""}`}
                   onClick={() => setActiveTab("todos")}
                 >
-                  <ListChecks size={11.5} aria-hidden />
+                  <ListChecks size={11} aria-hidden />
                   <span>任务清单</span>
                   <span className="mono num">
                     {completed}/{total}
@@ -724,50 +739,40 @@ export function ChatRuntimePinBar({
                   className={`rt-pin-tab${activeTab === "processes" ? " is-active" : ""}`}
                   onClick={() => setActiveTab("processes")}
                 >
-                  <Activity size={11.5} aria-hidden />
+                  <Activity size={11} aria-hidden />
                   <span>运行进程</span>
                   <span className="mono num">{processes.length}</span>
                 </button>
               ) : null}
             </div>
-            {onOpenInspector ? (
-              <button
-                type="button"
-                className="rt-pin-inspect-link"
-                onClick={() => onOpenInspector(activeTab)}
-              >
-                <ExternalLink size={11} aria-hidden />
-                <span>详细视图</span>
-              </button>
-            ) : null}
+            <div className="rt-pin-drawer-meta">
+              {activeTab === "todos" && todoList ? (
+                <span className="rt-pin-drawer-source mono">{todoList.source}</span>
+              ) : null}
+              {onOpenInspector ? (
+                <button
+                  type="button"
+                  className="rt-pin-inspect-link"
+                  onClick={() => onOpenInspector(activeTab)}
+                >
+                  <ExternalLink size={10.5} aria-hidden />
+                  <span>详细视图</span>
+                </button>
+              ) : null}
+            </div>
           </div>
 
           {activeTab === "todos" && todoList ? (
             <>
-              <div className="rt-todo-summary">
-                <div className="rt-todo-summary-top">
-                  <div className="rt-todo-summary-left">
-                    <span className="rt-todo-source-pill mono">{todoList.source}</span>
-                    {todoList.summary.inProgress > 0 ? (
-                      <span className="muted" style={{ fontSize: "calc(10.5px * var(--ts, 1))" }}>
-                        进行中 {todoList.summary.inProgress}
-                      </span>
-                    ) : null}
-                  </div>
-                  <span className="rt-todo-progress-text mono num">
-                    {completed}/{total}
-                  </span>
-                </div>
-                <div className="rt-todo-bar" aria-hidden>
-                  <div className="rt-todo-bar-fill" style={{ width: `${pct}%` }} />
-                </div>
+              <div className="rt-pin-progress-rail" aria-hidden>
+                <div className="rt-pin-progress-fill" style={{ width: `${pct}%` }} />
               </div>
-              <div className="rt-todo-list" role="list" aria-label="任务清单">
+              <div className="rt-pin-list" role="list" aria-label="任务清单">
                 {todoList.items.map((item) => (
                   <div
                     key={item.id}
                     role="listitem"
-                    className={`rt-todo-row${
+                    className={`rt-pin-todo-row${
                       item.status === "completed"
                         ? " is-done"
                         : item.status === "in_progress"
@@ -802,13 +807,20 @@ export function ChatRuntimePinBar({
           ) : null}
 
           {activeTab === "processes" && hasProcesses ? (
-            <div className="rt-proc-list" role="list" aria-label="运行中进程">
+            <div className="rt-pin-list" role="list" aria-label="运行中进程">
               {processes.map((proc) => {
                 const elapsed = formatProcessElapsed(proc.elapsedSec);
                 const cpu = formatProcessCpu(proc.cpuPct);
                 const rss = formatProcessRss(proc.rssKb);
                 return (
-                  <div key={`${proc.pid}-${proc.ppid}`} role="listitem" className="rt-proc-row">
+                  <button
+                    key={`${proc.pid}-${proc.ppid}`}
+                    type="button"
+                    role="listitem"
+                    className="rt-pin-proc-row is-clickable"
+                    title={`点击查看 ${proc.name}（PID ${proc.pid}）详细执行结果`}
+                    onClick={() => requestOpenProcessDetail(agent.key, proc)}
+                  >
                     <div className="rt-proc-top">
                       <div className="rt-proc-ident">
                         <span className="rt-proc-name truncate" title={proc.name}>
@@ -821,6 +833,7 @@ export function ChatRuntimePinBar({
                         {elapsed ? <span>{elapsed}</span> : null}
                         {cpu ? <span>{cpu}</span> : null}
                         {rss ? <span>{rss}</span> : null}
+                        <ChevronRight size={11.5} className="rt-proc-chev" aria-hidden />
                       </div>
                     </div>
                     {proc.command ? (
@@ -837,7 +850,7 @@ export function ChatRuntimePinBar({
                         ))}
                       </div>
                     ) : null}
-                  </div>
+                  </button>
                 );
               })}
             </div>

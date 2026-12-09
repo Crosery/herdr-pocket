@@ -17,7 +17,7 @@ import { LARGE_PUT_LIMITS, PUT_LIMITS, applyRows, configKeySpec, type Agent, typ
 import { copyToClipboard, detectPlatform, openExternalUrl } from "../lib/bridge";
 import { hasFileJumpModifier, openAgentFileTarget } from "../lib/openFileTarget";
 import { setConfig, useClientConfig } from "../lib/config";
-import { recordMeasuredTerminalCellCss } from "../lib/terminalGrid";
+import { recordActiveTerminalPaneBox, recordMeasuredTerminalCellCss } from "../lib/terminalGrid";
 import {
   COMPOSITION_FINALIZE_DELAY_MS,
   attachTerminalImeBridge,
@@ -1760,17 +1760,26 @@ export function TerminalSurface({
     });
     const fitAddon = new FitAddon();
     const unicode11 = new Unicode11Addon();
-    const imageAddon = new ImageAddon({
-      enableSizeReports: true,
-      storageLimit: 32,
-      showPlaceholder: true,
-      sixelSupport: true,
-      iipSupport: true,
-    });
+    let imageAddonLoaded = false;
+    const ensureImageAddonLoaded = () => {
+      if (imageAddonLoaded || !alive || termRef.current !== term) return;
+      imageAddonLoaded = true;
+      try {
+        const imageAddon = new ImageAddon({
+          enableSizeReports: true,
+          storageLimit: 12,
+          showPlaceholder: true,
+          sixelSupport: true,
+          iipSupport: true,
+        });
+        term.loadAddon(imageAddon);
+      } catch {
+        // ignore if terminal is tearing down or ImageAddon unsupported
+      }
+    };
     term.loadAddon(fitAddon);
     term.loadAddon(unicode11);
     term.unicode.activeVersion = "11";
-    term.loadAddon(imageAddon);
 
     const isAlt = () => term.buffer.active === term.buffer.alternate;
     const numParam = (p: number | number[] | undefined, def = 0): number =>
@@ -1798,12 +1807,34 @@ export function TerminalSurface({
       const now = typeof performance !== "undefined" ? performance.now() : Date.now();
       trackTerminalReveal(now - mountStartedAt, mode);
     };
+    let lastFittedBox: { w: number; h: number } | null = null;
+    const fitIfNeeded = (force = false) => {
+      const w = hostEl.clientWidth;
+      const h = hostEl.clientHeight;
+      if (
+        !force &&
+        lastFittedBox &&
+        w > 0 &&
+        h > 0 &&
+        Math.abs(lastFittedBox.w - w) <= 1 &&
+        Math.abs(lastFittedBox.h - h) <= 1
+      ) {
+        return;
+      }
+      fitAddon.fit();
+      if (w > 0 && h > 0) {
+        lastFittedBox = { w, h };
+        if (activeRef.current && focusedRef.current) {
+          recordActiveTerminalPaneBox(w, h);
+        }
+      }
+      refreshCachedCellSize(term);
+      centerScreenVerticalGap(hostEl, term);
+    };
     term.open(hostEl);
     prevActiveRef.current = activeRef.current;
     appliedVisualSigRef.current = visualSig(fontFamily);
-    fitAddon.fit();
-    refreshCachedCellSize(term);
-    centerScreenVerticalGap(hostEl, term);
+    fitIfNeeded(true);
     bracketedPasteRef.current = false;
 
     // GPU WebGL rendering uses a warm LRU pool (MAX_WEBGL_POOL = 14) so tab switches
@@ -1923,10 +1954,10 @@ export function TerminalSurface({
     const imageNumberToId = new Map<number, number>();
     const pendingKittyAssets = new Map<number, Promise<KittyImageAsset | null>>();
     const scheduleOrphanVirtualNudge = () => {
-      if (didOrphanNudge || orphanNudgeTimer || !alive || !localConnRef.current) return;
+      if (didOrphanNudge || orphanNudgeTimer || !alive || !activeRef.current || !localConnRef.current) return;
       orphanNudgeTimer = window.setTimeout(() => {
         orphanNudgeTimer = 0;
-        if (!alive || didOrphanNudge || termRef.current !== term) return;
+        if (!alive || !activeRef.current || didOrphanNudge || termRef.current !== term) return;
         const buf = term.buffer.active;
         const scratch = buf.getNullCell();
         const blocks = collectVirtualSpriteBlocks(buf.viewportY, buf.viewportY + term.rows, term.cols, (absY, x, out) => {
@@ -3009,6 +3040,9 @@ export function TerminalSurface({
 
     // PTY Stream: prefer direct `hc connect` for local mac/pc hc terminals, with Relay fallback.
     const writeSegmented = (rawText: string) => {
+      if (!imageAddonLoaded && (rawText.includes("\x1bP") || rawText.includes("\x1b]1337;File="))) {
+        ensureImageAddonLoaded();
+      }
       const segments = splitter.push(rawText);
       for (const seg of segments) {
         if (seg.kind === "vt") {
@@ -3669,9 +3703,7 @@ export function TerminalSurface({
 
     const waitLayoutAndFonts = async () => {
       if (hostEl.clientWidth > 0 && hostEl.clientHeight > 0 && fontCatalogStore.get() !== null) {
-        fitAddon.fit();
-        refreshCachedCellSize(term);
-        centerScreenVerticalGap(hostEl, term);
+        fitIfNeeded(false);
         return;
       }
       if (hostEl.clientWidth <= 0 || hostEl.clientHeight <= 0) {
@@ -3689,9 +3721,7 @@ export function TerminalSurface({
         }),
       ]);
       if (!alive || termRef.current !== term) return;
-      fitAddon.fit();
-      refreshCachedCellSize(term);
-      centerScreenVerticalGap(hostEl, term);
+      fitIfNeeded(false);
     };
 
     let lastRawSeq: number | null = null;
@@ -3876,9 +3906,7 @@ export function TerminalSurface({
         if (!initialReadyDone && !hostReadyFallback) {
           hostReadyFallback = window.setTimeout(() => markHostReady("local"), LOCAL_HOST_READY_FALLBACK_MS);
         }
-        fitAddon.fit();
-        refreshCachedCellSize(term);
-        centerScreenVerticalGap(hostEl, term);
+        fitIfNeeded(false);
         const reqCols = term.cols;
         const reqRows = term.rows;
         const connId = `${localTermId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -4216,8 +4244,15 @@ export function TerminalSurface({
         pendingRectW = last.contentRect.width;
         pendingRectH = last.contentRect.height;
       }
+      if (activeRef.current && focusedRef.current && pendingRectW >= 120 && pendingRectH >= 80) {
+        recordActiveTerminalPaneBox(pendingRectW, pendingRectH);
+      }
       if (pendingRectW >= 60 && pendingRectH >= 40) {
         notifyAttachReady();
+      }
+      if (!activeRef.current && initialReadyDone) {
+        pendingViewportSyncRef.current = true;
+        return;
       }
       if (isSplitMotionActive()) {
         if (!offSplitSettle) {

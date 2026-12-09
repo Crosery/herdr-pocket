@@ -1303,13 +1303,14 @@ export const ShellSidebar = memo(function ShellSidebar({
                 </button>
               ) : null}
               <button
-                className="v3-icon-btn small"
+                className="v3-icon-btn small has-hint"
                 aria-label="新建空间"
                 title={`新建空间（${shortcutText("newSpace")}）`}
                 data-tour="sidebar-new-space"
                 onClick={() => onNewSpace(null)}
               >
                 <Plus size={14} />
+                <SpatialHint shortcut="newSpace" corner="center" />
               </button>
             </div>
           )}
@@ -1676,7 +1677,7 @@ export const ShellSidebar = memo(function ShellSidebar({
           <Settings size={14} />
           {collapsed ? null : <span className="grow truncate">设置</span>}
           {updateReady ? <span className="v3-update-dot" aria-label="有新版本" /> : null}
-          {!collapsed ? <SpatialHint text={shortcutText("settings")} corner="right" /> : null}
+          <SpatialHint text={shortcutText("settings")} corner={collapsed ? "center" : "right"} />
         </button>
         <button
           className="v3-foot-row"

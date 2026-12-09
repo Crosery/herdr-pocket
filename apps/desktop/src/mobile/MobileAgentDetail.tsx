@@ -1,9 +1,10 @@
 import { Suspense, lazy, useEffect, useRef, useState } from "react";
-import { Activity, Bot, CheckCircle2, ChevronLeft, Circle, Copy, FolderOpen, Keyboard, Laptop, ListChecks, Loader2, Power, Radio, ScreenShare, Square, XCircle } from "lucide-react";
+import { Activity, Bot, CheckCircle2, ChevronLeft, ChevronRight, Circle, Copy, FolderOpen, Keyboard, Laptop, ListChecks, Loader2, Power, Radio, ScreenShare, Square, XCircle } from "lucide-react";
 import type { Agent, AgentListeningPort, SubSession } from "@herdr-pocket/protocol";
 import { VendorAvatar, XiaoyangOrb, statusTone } from "../components/MascotAndVendor";
 import { ModelBrandIcon } from "../components/ModelBrandIcon";
 import { EmptyState, PocketBadge, PocketButton, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
+import { ProcessDetailModalHost, requestOpenProcessDetail } from "../components/ProcessDetailModal";
 import { parseSubagentDisplay } from "../components/SubagentNav";
 import { copyToClipboard } from "../lib/bridge";
 import { openPortalSurface } from "../lib/portalClient";
@@ -164,7 +165,7 @@ export function MobileAgentDetail({
   const costText = money(agent.costUsd);
 
   return (
-    <div className="mp-detail-root">
+    <div className="mp-detail-root" style={{ position: "relative" }}>
       <div className="mp-detail-header">
         <div className="mp-detail-top">
           <PocketIconButton size="sm" tooltip="返回列表" onClick={onBack}>
@@ -345,7 +346,13 @@ export function MobileAgentDetail({
                 </div>
                 <div className="mp-card-list" style={{ marginBottom: 12 }}>
                   {processes.map((proc, idx) => (
-                    <div key={`${proc.pid}:${idx}`} className="mp-setting-row" style={{ cursor: "default", gap: 8 }}>
+                    <button
+                      key={`${proc.pid}:${idx}`}
+                      type="button"
+                      className="mp-setting-row"
+                      style={{ cursor: "pointer", gap: 8, width: "100%", textAlign: "left", background: "transparent", border: 0 }}
+                      onClick={() => requestOpenProcessDetail(agent.key, proc)}
+                    >
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <div className="truncate" style={{ fontWeight: 700, fontSize: fs(12.5), color: "var(--mp-ink)" }}>
                           {proc.name}
@@ -356,7 +363,8 @@ export function MobileAgentDetail({
                           {proc.ports && proc.ports.length > 0 ? ` · ${proc.ports.map((pt) => `:${pt}`).join(" ")}` : ""}
                         </div>
                       </div>
-                    </div>
+                      <ChevronRight size={14} style={{ color: "var(--mp-faint)", flexShrink: 0 }} />
+                    </button>
                   ))}
                 </div>
               </>
@@ -612,6 +620,7 @@ export function MobileAgentDetail({
           </PocketButton>
         </div>
       </PocketModal>
+      <ProcessDetailModalHost agent={agent} />
     </div>
   );
 }

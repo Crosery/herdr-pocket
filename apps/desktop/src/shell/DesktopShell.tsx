@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   ArrowDown,
   ArrowLeft,
@@ -45,7 +45,6 @@ import {
   X,
 } from "lucide-react";
 import type { Agent } from "@herdr-pocket/protocol";
-import { VendorIcon } from "../components/MascotAndVendor";
 import { AiBrowserPluginNotice } from "../components/AiBrowserPluginNotice";
 import { BrowserSpacesHub, browserHubCacheStore, getDeletedHubSpaceKeys, pollBrowserHubHosts } from "../components/BrowserSpacesHub";
 import {
@@ -75,15 +74,20 @@ import { jumpToNextAttentionItem, startAttentionCenter } from "../lib/attentionC
 import { refreshHostSpaces, rpcCall } from "../lib/relay";
 import {
   failCmdTTrace,
+  markCmdTJsCommit,
   markCmdTOptimisticPaint,
   markCmdTRpcDone,
   startCmdTTrace,
 } from "../lib/perfTelemetry";
 import { registerOptimisticAgent } from "../lib/optimisticAgents";
 import { checkForUpdate } from "../lib/updates";
-import { agentSpace, allAgents, liveStore, settingsStore, spacedTitle, updateSettings, agentTitle } from "../lib/store";
+import { agentSpace, allAgents, getAgentByKeyIndex, liveStore, settingsStore, spacedTitle, updateSettings, agentTitle } from "../lib/store";
 import { terminalOwnsCtrlK } from "../lib/termKeys";
-import { computeExactTerminalGrid } from "../lib/terminalGrid";
+import {
+  computeExactTerminalGrid,
+  getCachedActiveTerminalPaneBox,
+  invalidateActiveTerminalPaneBox,
+} from "../lib/terminalGrid";
 import { listCachedSessionEvents, trimSessionEventsCacheForBackground } from "../lib/sessionEventsCache";
 import { releaseInactiveWebglOnHide } from "../lib/terminalWebglPool";
 import { getTerminalThemeSpec, resolveTerminalAppearance } from "../lib/terminalTheme";
@@ -135,7 +139,6 @@ import {
   setPaneAgentMode,
   setSelectedSpace,
   shellStore,
-  showPanel,
   splitTabPane,
   swapPaneDirection,
   tabLeaves,
@@ -145,7 +148,6 @@ import {
   unsplitTabToTabs,
   visibleTabsForSpace,
   type FrameSection,
-  type ShellTab,
   type SplitDirection,
 } from "./shellStore";
 import { IS_MAC, matchShortcut } from "./shortcuts";
@@ -154,12 +156,9 @@ import { buildHostSpaces } from "./spaceSync";
 import { useModifierHoldHints } from "./useModifierHoldHints";
 import "../styles/shell.css";
 
-const EMPTY_TABS: ShellTab[] = [];
 const PALETTE_DEEP_SEARCH_TIMEOUT_MS = 2_500;
 const PALETTE_DEEP_SEARCH_PER_HOST_LIMIT = 12;
 const PALETTE_DEEP_SEARCH_MAX_RESULTS = 24;
-
-const EMPTY_PALETTE_ITEMS: PaletteItem[] = [];
 
 const FRAME_ITEMS: Array<{ id: FrameSection; label: string; icon: PaletteItem["icon"] }> = [
   { id: "look", label: "外观", icon: PaletteIcon },
@@ -185,14 +184,22 @@ function measureTerminalGrid(splitDirection?: SplitDirection): {
   const termCfg = clientConfigStore.get().config.terminal;
   const fs = Math.max(9, Number(termCfg.fontSize) || 14);
   const lh = Math.max(1.0, (Number(termCfg.lineHeight) || 115) / 100);
-  const pane =
-    (document.querySelector(".v3-pane.is-focused .tp-term-host") as HTMLElement | null) ??
-    (document.querySelector(".v3-main .tp-term-host") as HTMLElement | null) ??
-    (document.querySelector(".v3-main") as HTMLElement | null);
-  const rect = pane?.getBoundingClientRect();
-  const isHost = Boolean(pane?.classList.contains("tp-term-host"));
-  const rawW = Math.max(320, isHost && rect ? rect.width - 14 : (rect?.width ?? window.innerWidth - 300) - 36);
-  const rawH = Math.max(180, isHost && rect ? rect.height : (rect?.height ?? window.innerHeight - 100) - 70);
+  const cachedBox = getCachedActiveTerminalPaneBox();
+  let rawW: number;
+  let rawH: number;
+  if (cachedBox) {
+    rawW = Math.max(320, cachedBox.width - 14);
+    rawH = Math.max(180, cachedBox.height);
+  } else {
+    const pane =
+      (document.querySelector(".v3-tab-layer.is-active .v3-pane.is-focused .tp-term-host") as HTMLElement | null) ??
+      (document.querySelector(".v3-tab-layer.is-active .tp-term-host") as HTMLElement | null) ??
+      (document.querySelector(".v3-main") as HTMLElement | null);
+    const rect = pane?.getBoundingClientRect();
+    const isHost = Boolean(pane?.classList.contains("tp-term-host"));
+    rawW = Math.max(320, isHost && rect ? rect.width - 14 : (rect?.width ?? window.innerWidth - 300) - 36);
+    rawH = Math.max(180, isHost && rect ? rect.height : (rect?.height ?? window.innerHeight - 100) - 70);
+  }
   const availW = splitDirection === "left" || splitDirection === "right" ? Math.max(200, rawW * 0.5) : rawW;
   const availH = splitDirection === "up" || splitDirection === "down" ? Math.max(110, rawH * 0.5) : rawH;
   const { cols, rows, cellW, cellH } = computeExactTerminalGrid({
@@ -217,46 +224,94 @@ function measureTerminalGrid(splitDirection?: SplitDirection): {
   };
 }
 
+function currentVisibleTabs() {
+  const s = shellStore.get();
+  const map = getAgentByKeyIndex(liveStore.get().agents);
+  return visibleTabsForSpace(s.tabs, s.selectedSpace, (k) => map.get(k), liveStore.get().spaces);
+}
+
+function currentFocusedPane() {
+  const s = shellStore.get();
+  const map = getAgentByKeyIndex(liveStore.get().agents);
+  const activeId = activeTabIdForSpace(s, (k) => map.get(k), liveStore.get().spaces);
+  const tab = s.tabs.find((x) => x.id === activeId);
+  if (!tab) return null;
+  const focused = focusedLeafOfTab(tab);
+  return { tab, paneId: focused.id };
+}
+
+function toggleFocusedAgentMode() {
+  const ref = currentFocusedPane();
+  if (!ref) return;
+  const content = focusedLeafOfTab(ref.tab).content;
+  if (content.kind !== "agent") return;
+  const targetAgent = getAgentByKeyIndex(liveStore.get().agents).get(content.agentKey);
+  const cur = content.mode ?? "term";
+  const next = cur === "chat" ? "term" : "chat";
+  if (next === "chat" && !canUseChatUi(targetAgent)) return;
+  logAction("ui", "ui.mode", { mode: next, via: "shortcut" });
+  setPaneAgentMode(ref.tab.id, ref.paneId, next);
+}
+
+function dispatchFocusedAgentAction(
+  action: "focusComposer" | "openModelPicker" | "openThinkingPicker" | "openUsageCard" | "interruptAgent",
+) {
+  const ref = currentFocusedPane();
+  if (!ref) return;
+  const content = focusedLeafOfTab(ref.tab).content;
+  if (content.kind === "agent" && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("pocket:agent-action", { detail: { agentKey: content.agentKey, action } }));
+  }
+}
+
+function cycleSpace(step: 1 | -1) {
+  const live = liveStore.get();
+  const visible = allAgents(live.agents).filter((a) => settingsStore.get().showShells || !a.isShell);
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const hostsList = Object.values(live.devices)
+    .filter((d) => d.kind === "host")
+    .sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
+  for (const h of hostsList) {
+    for (const sp of buildHostSpaces(h.id, live.spaces[h.id], visible, live.devices)) {
+      if (!seen.has(sp.id)) {
+        seen.add(sp.id);
+        ordered.push(sp.id);
+      }
+    }
+  }
+  if (!ordered.length) return;
+  const cur = shellStore.get().selectedSpace;
+  const idx = cur ? ordered.indexOf(cur) : -1;
+  const nextIdx = idx < 0 ? (step > 0 ? 0 : ordered.length - 1) : (idx + step + ordered.length) % ordered.length;
+  const lookup = getAgentByKeyIndex(live.agents);
+  setSelectedSpace(ordered[nextIdx]!, (k) => lookup.get(k), live.spaces, { trigger: "shortcut" });
+}
+
+function closeActivePaneOrTab() {
+  const ref = currentFocusedPane();
+  if (ref) requestClosePane(ref.tab.id, ref.paneId);
+}
+
+function closeWholeActiveTabNow() {
+  const ref = currentFocusedPane();
+  if (ref) requestCloseShellTab(ref.tab);
+}
+
 /**
- * Desktop shell v3 (R36): Herdr's window skeleton with our colours and words.
- * sidebar 268 (rail 44) | tabs 42 / body (padding 8, gap 8: pane + panel 368) / status 28.
- * Narrow windows and HarmonyOS keep the phone layout in App.tsx.
+ * Isolated zero-DOM subscriber owning liveStore/space/portal/doc background sync effects so
+ * root `DesktopShell` never re-renders on `liveStore` heartbeats or `Cmd+T` optimistic agent pushes.
  */
-export function DesktopShell({
-  collapsed,
-  canToggleSidebar,
-  onToggleSidebar,
-  onPairPhone,
-  onConnectRelay,
-  onReopenGuide,
-}: {
-  collapsed: boolean;
-  canToggleSidebar: boolean;
-  onToggleSidebar: () => void;
-  onPairPhone: () => void;
-  onConnectRelay: () => void;
-  onReopenGuide: () => void;
-}) {
-  const toast = useToast();
-  const palette = shellStore.use((s) => s.palette);
-  const browserHubOpen = shellStore.use((s) => s.browserHubOpen);
-  const paletteTabs = shellStore.use((s) => (s.palette ? s.tabs : EMPTY_TABS));
+const DesktopShellLiveSync = memo(function DesktopShellLiveSync() {
   const agentsMap = liveStore.use((s) => s.agents);
   const devices = liveStore.use((s) => s.devices);
   const spacesMap = liveStore.use((s) => s.spaces);
   const selectedSpace = shellStore.use((s) => s.selectedSpace);
   const showShells = settingsStore.use((s) => s.showShells);
-  const sidebarWidth = settingsStore.use((s) => s.sidebarWidth);
-  const theme = settingsStore.use((s) => s.theme);
-  const homePage = useClientConfig().browser.homePage;
-  const [create, setCreate] = useState<{ host: string | null; space: string | null; preferNewSpace?: boolean } | null>(null);
-  const [addComputer, setAddComputer] = useState(false);
-  const [helpOpen, setHelpOpen] = useState(false);
 
-  useModifierHoldHints();
   useHerdrDocSync();
-  useEffect(() => startAttentionCenter(), []);
-  useEffect(() => installWindowFocusTelemetry(), []);
+
+  const lastWarmHintKeyRef = useRef<string>("");
   // Keep a warm standby shell pre-positioned in the active local workspace's cwd & exact grid so Cmd+T is instant (0ms cd/Starship).
   useEffect(() => {
     if (!isTauri() || !native.available()) return;
@@ -277,26 +332,18 @@ export function DesktopShell({
       targetFolder = localSpaces.find((x) => x.active)?.folder ?? localSpaces[0]?.folder;
     }
     if (!targetFolder) return;
+    const grid = measureTerminalGrid();
+    const hintKey = `${targetFolder}:${grid.cols}x${grid.rows}`;
+    if (lastWarmHintKeyRef.current === hintKey) return;
     const timer = window.setTimeout(() => {
-      const grid = measureTerminalGrid();
-      void native.localTermSetWarmHint({ cwd: targetFolder, cols: grid.cols, rows: grid.rows });
+      const nextGrid = measureTerminalGrid();
+      const nextKey = `${targetFolder}:${nextGrid.cols}x${nextGrid.rows}`;
+      if (lastWarmHintKeyRef.current === nextKey) return;
+      lastWarmHintKeyRef.current = nextKey;
+      void native.localTermSetWarmHint({ cwd: targetFolder, cols: nextGrid.cols, rows: nextGrid.rows });
     }, 160);
     return () => window.clearTimeout(timer);
   }, [agentsMap, selectedSpace, spacesMap]);
-  useEffect(
-    () =>
-      installBrowserAiBridgeListeners(() => {
-        // Open the native WebView browser space directly as a full-width topbar Tab (never the removed right drawer).
-        const st = browserSpacesStore.get();
-        const activeSp = st.spaces.find((sp) => sp.id === st.activeSpaceId) ?? st.spaces[0];
-        if (!activeSp) return;
-        const activePg = activeSp.tabs.find((t) => t.id === activeSp.activeTabId) ?? activeSp.tabs[0];
-        openNativeBrowserSpaceTab(activeSp.id, activePg?.url || "about:blank", activeSp.name, {
-          webId: activePg?.id,
-        });
-      }),
-    [],
-  );
 
   // Subscribe to host portals for all online hosts & auto-open full-width AI Browser tabs in the main workspace tab bar.
   const onlineHostIdsKey = useMemo(
@@ -428,6 +475,670 @@ export function DesktopShell({
     }
   }, [onlineHostIdsKey, portalAiSyncKey]);
 
+  const seenUnknownSpacesRef = useRef<Map<string, number>>(new Map());
+  // Only refresh spaces when a host introduces a previously unseen space name (60s TTL for CLI-only spaces).
+  useEffect(() => {
+    const now = Date.now();
+    const spacesByHost = liveStore.get().spaces;
+    for (const [hostId, list] of Object.entries(agentsMap)) {
+      if (devices[hostId]?.online === false) continue;
+      const known = new Set((spacesByHost[hostId] ?? []).map((s) => s.name));
+      const unknown: string[] = [];
+      for (const a of list) {
+        const sp = agentSpace(a);
+        if (sp && !known.has(sp)) unknown.push(sp);
+      }
+      if (unknown.length === 0) continue;
+      unknown.sort();
+      const cacheKey = `${hostId}:${unknown.join("|")}`;
+      const lastAskedAt = seenUnknownSpacesRef.current.get(cacheKey) ?? 0;
+      if (now - lastAskedAt < 60_000) continue;
+      seenUnknownSpacesRef.current.set(cacheKey, now);
+      if (seenUnknownSpacesRef.current.size > 64) {
+        seenUnknownSpacesRef.current.clear();
+        seenUnknownSpacesRef.current.set(cacheKey, now);
+      }
+      refreshHostSpaces(hostId);
+    }
+  }, [agentsMap, devices]);
+
+  const hosts = useMemo(() => Object.values(devices).filter((d) => d.kind === "host"), [devices]);
+  // Keep a valid Space selected whenever host spaces or agents exist so the tab bar stays Space-scoped like Herdr.app.
+  useEffect(() => {
+    const curSel = shellStore.get().selectedSpace;
+    const all = allAgents(agentsMap);
+    const agentByKey = getAgentByKeyIndex(agentsMap);
+    if (curSel) {
+      const sep = curSel.indexOf("\u0000");
+      const selHost = sep >= 0 ? curSel.slice(0, sep) : "";
+      const selName = sep >= 0 ? curSel.slice(sep + 1) : curSel;
+      const stillExists =
+        Boolean(spacesMap[selHost]?.some((sp) => sp.name === selName)) ||
+        all.some((a) => a.deviceId === selHost && (agentSpace(a) ?? "") === selName);
+      if (stillExists) return;
+      const prevDocSpaceIds = new Set(
+        shellStore
+          .get()
+          .tabs.filter((t) => t.docHostId === selHost && t.docSpaceName === selName && t.docSpaceId)
+          .map((t) => t.docSpaceId!),
+      );
+      const renamedSpace = spacesMap[selHost]?.find((sp) => sp.id && prevDocSpaceIds.has(sp.id) && sp.name);
+      if (renamedSpace) {
+        setSelectedSpace(`${selHost}\u0000${renamedSpace.name}`, (k) => agentByKey.get(k), spacesMap, { trigger: "auto" });
+        return;
+      }
+    }
+
+    const localId = localHostIdStore.get();
+    const candidateHosts = [
+      ...(localId ? [localId] : []),
+      ...hosts.filter((h) => h.online && h.id !== localId).map((h) => h.id),
+      ...Object.keys(spacesMap),
+      ...hosts.filter((h) => !h.online && h.id !== localId).map((h) => h.id),
+    ];
+    for (const hid of candidateHosts) {
+      const list = spacesMap[hid];
+      if (list?.length) {
+        const pick = list.find((sp) => sp.active) ?? list.find((sp) => sp.terminals > 0) ?? list[0];
+        if (pick) {
+          setSelectedSpace(`${hid}\u0000${pick.name}`, (k) => agentByKey.get(k), spacesMap, { trigger: "auto" });
+          return;
+        }
+      }
+      const fallbackAgent = all.find((a) => a.deviceId === hid && agentSpace(a));
+      const fallbackSpace = fallbackAgent ? agentSpace(fallbackAgent) : undefined;
+      if (fallbackSpace) {
+        setSelectedSpace(`${hid}\u0000${fallbackSpace}`, (k) => agentByKey.get(k), spacesMap, { trigger: "auto" });
+        return;
+      }
+    }
+  }, [agentsMap, hosts, spacesMap]);
+
+  const agents = useMemo(() => allAgents(agentsMap).filter((a) => showShells || !a.isShell), [agentsMap, showShells]);
+  // The first time agents arrive with nothing open, open the most urgent one, so the work
+  // area shows something useful. Closing every tab afterwards leaves it empty.
+  const autoOpened = useRef(shellStore.get().tabs.length > 0);
+  useEffect(() => {
+    if (autoOpened.current || !agents.length) return;
+    autoOpened.current = true;
+    const pick = [...agents].sort(
+      (x, y) => GROUP_RANK[listGroup(x, devices)] - GROUP_RANK[listGroup(y, devices)] || lastChange(y) - lastChange(x),
+    )[0];
+    if (pick && shellStore.get().tabs.length === 0) openAgentTab(pick.key, "term", { trigger: "auto" });
+  }, [agents, devices]);
+
+  return null;
+});
+
+/** Mounted ONLY while the Command/Jump Palette is open so closed state pays zero liveStore/tab subscription cost. */
+const DesktopPaletteHost = memo(function DesktopPaletteHost({
+  mode,
+  collapsed,
+  onClose,
+  onToggleSidebar,
+  onPairPhone,
+  onConnectRelay,
+  onReopenGuide,
+  onAddComputer,
+  onOpenHelp,
+  onNewAgent,
+  onNewSpace,
+  onSpawnTerminal,
+  onSplitFocusedTerminal,
+  onJumpUrgent,
+  cachedContentSearch,
+  onDeepSearch,
+}: {
+  mode: "command" | "jump";
+  collapsed: boolean;
+  onClose: () => void;
+  onToggleSidebar: () => void;
+  onPairPhone: () => void;
+  onConnectRelay: () => void;
+  onReopenGuide: () => void;
+  onAddComputer: () => void;
+  onOpenHelp: () => void;
+  onNewAgent: (host?: string | null, space?: string | null) => void;
+  onNewSpace: (host?: string | null) => void;
+  onSpawnTerminal: () => void;
+  onSplitFocusedTerminal: (direction: SplitDirection) => void;
+  onJumpUrgent: () => void;
+  cachedContentSearch: (query: string) => PaletteContentHit[];
+  onDeepSearch: (
+    query: string,
+    opts: { scope: PaletteDeepSearchScope; signal: AbortSignal },
+  ) => Promise<PaletteDeepSearchResult>;
+}) {
+  const paletteTabs = shellStore.use((s) => s.tabs);
+  const agentsMap = liveStore.use((s) => s.agents);
+  const devices = liveStore.use((s) => s.devices);
+  const spacesMap = liveStore.use((s) => s.spaces);
+  const showShells = settingsStore.use((s) => s.showShells);
+  const theme = settingsStore.use((s) => s.theme);
+  const homePage = useClientConfig().browser.homePage;
+  const agents = useMemo(() => allAgents(agentsMap).filter((a) => showShells || !a.isShell), [agentsMap, showShells]);
+  const isDark = theme === "dark" || (theme === "system" && document.documentElement.getAttribute("data-theme") === "dark");
+
+  const items = useMemo<PaletteItem[]>(() => {
+    const list: PaletteItem[] = [];
+    const byKey = getAgentByKeyIndex(agentsMap);
+    const topology = computeWorkspaceTopology(paletteTabs, shellStore.get().active, (k) => byKey.get(k), spacesMap, agents);
+    for (const entry of buildPaletteAgentEntries(agents, devices, {
+      localHostId: localHostIdStore.get(),
+      pageNumberOf: (a) => getAgentPlacement(a, topology, spacesMap).pageNumber,
+    })) {
+      const key = entry.meta.agentKey;
+      list.push({
+        id: entry.id,
+        group: entry.group,
+        kind: "agent",
+        label: entry.meta.title,
+        terms: entry.terms,
+        agent: entry.meta,
+        run: () => openAgentTab(key),
+      });
+    }
+    for (const t of paletteTabs) {
+      const focusedContent = focusedLeafOfTab(t).content;
+      const leaves = tabLeaves(t);
+      if (focusedContent.kind === "agent" && leaves.length <= 1 && byKey.has(focusedContent.agentKey)) continue;
+      const a = focusedContent.kind === "agent" ? byKey.get(focusedContent.agentKey) : undefined;
+      const waitingInitialSync = !liveStore.get().hasSnapshot && (liveStore.get().link === "connecting" || liveStore.get().link === "idle");
+      const baseLabel =
+        focusedContent.kind === "agent"
+          ? a
+            ? agentTitle(a)
+            : waitingInitialSync
+              ? "正在连接…"
+              : "已结束的 Agent"
+          : focusedContent.title === "about:blank"
+            ? "新网页"
+            : focusedContent.title;
+      const label = leaves.length > 1 ? `${baseLabel}（${leaves.length} 分屏）` : baseLabel;
+      list.push({
+        id: `tab:${t.id}`,
+        group: PALETTE_TAB_GROUP,
+        kind: "tab",
+        label,
+        hint:
+          focusedContent.kind === "file" || focusedContent.kind === "diff"
+            ? focusedContent.path
+            : focusedContent.kind === "web"
+              ? focusedContent.url
+              : a
+                ? devices[a.deviceId]?.name
+                : undefined,
+        icon:
+          leaves.length > 1
+            ? Columns2
+            : focusedContent.kind === "agent"
+              ? SquareStack
+              : focusedContent.kind === "file"
+                ? FolderTree
+                : focusedContent.kind === "diff"
+                  ? GitBranch
+                  : Globe,
+        terms: label,
+        run: () => setActiveTab(t.id),
+      });
+    }
+    list.push(
+      { id: "new-terminal", group: "标签", label: "新建终端", keys: ["Mod", "T"], icon: Terminal, terms: "new terminal shell 终端", run: onSpawnTerminal },
+      { id: "new-agent", group: "标签", label: "新建 Agent…", keys: ["Mod", "N"], icon: Plus, terms: "new agent claude codex", run: () => onNewAgent() },
+      { id: "restore-sessions", group: "标签", label: "恢复中断 / 历史 Agent 会话…", icon: RotateCcw, terms: "restore resume uniflo crash reboot 恢复 续接 重启", run: () => openRecoveryModal() },
+      { id: "new-space", group: "空间", label: "新建工作空间…", keys: ["Mod", "Shift", "N"], icon: Layers, terms: "space workspace new 空间", run: () => onNewSpace() },
+      { id: "prev-space", group: "空间", label: "切换到上一个空间", keys: ["Mod", "Alt", "["], icon: Layers, terms: "space prev 空间", run: () => cycleSpace(-1) },
+      { id: "next-space", group: "空间", label: "切换到下一个空间", keys: ["Mod", "Alt", "]"], icon: Layers, terms: "space next 空间", run: () => cycleSpace(1) },
+      { id: "all-spaces", group: "空间", label: "显示全部空间", keys: ["Mod", "Alt", "0"], icon: Layers, terms: "space all 全部空间", run: () => setSelectedSpace(null) },
+      { id: "new-web", group: "标签", label: "打开网页", icon: Globe, terms: "browser web", run: () => openWebTab(homePage || "about:blank") },
+      { id: "close-tab", group: "标签", label: "关闭当前分屏或标签", keys: ["Mod", "W"], icon: X, run: () => closeActivePaneOrTab() },
+      { id: "close-whole-tab", group: "标签", label: "关闭整个标签页", keys: ["Mod", "Shift", "W"], icon: X, run: () => closeWholeActiveTabNow() },
+      { id: "next-tab", group: "标签", label: "下一个标签", keys: ["Mod", "Shift", "]"], run: () => cycleTab(1, currentVisibleTabs()) },
+      { id: "prev-tab", group: "标签", label: "上一个标签", keys: ["Mod", "Shift", "["], run: () => cycleTab(-1, currentVisibleTabs()) },
+      {
+        id: "split-right",
+        group: "分屏",
+        label: "向右分屏新建终端",
+        keys: IS_MAC ? ["Mod", "D"] : ["Mod", "Shift", "O"],
+        icon: Columns2,
+        terms: "split pane right column 分屏 右侧",
+        run: () => onSplitFocusedTerminal("right"),
+      },
+      {
+        id: "split-down",
+        group: "分屏",
+        label: "向下分屏新建终端",
+        keys: ["Mod", "Shift", "D"],
+        icon: Rows2,
+        terms: "split pane down row 分屏 下方",
+        run: () => onSplitFocusedTerminal("down"),
+      },
+      {
+        id: "pane-zoom",
+        group: "分屏",
+        label: "最大化 / 还原当前分屏",
+        keys: ["Mod", "Shift", "Enter"],
+        icon: Maximize2,
+        terms: "pane zoom maximize restore 放大 还原",
+        run: () => {
+          const ref = currentFocusedPane();
+          if (ref) toggleZoomTabPane(ref.tab.id, ref.paneId);
+        },
+      },
+      {
+        id: "pane-equalize",
+        group: "分屏",
+        label: "均分当前标签的分屏尺寸",
+        keys: ["Mod", "Alt", "="],
+        icon: Equal,
+        terms: "equalize split balance 均分",
+        run: () => {
+          const ref = currentFocusedPane();
+          if (ref) equalizeTabSplits(ref.tab.id);
+        },
+      },
+      {
+        id: "pane-rebalance",
+        group: "分屏",
+        label: "规整当前页签分屏（等分网格）",
+        icon: LayoutGrid,
+        terms: "rebalance grid equal area split pane 规整 等分 网格 分屏",
+        run: () => {
+          const ref = currentFocusedPane();
+          if (ref) rebalanceTabSplits(ref.tab.id);
+        },
+      },
+      {
+        id: "pane-detach",
+        group: "分屏",
+        label: "拆分当前分屏为独立标签",
+        icon: SquareArrowOutUpRight,
+        terms: "detach split pane tab 拆分",
+        run: () => {
+          const ref = currentFocusedPane();
+          if (ref) detachPaneToTab(ref.tab.id, ref.paneId);
+        },
+      },
+      {
+        id: "pane-unsplit",
+        group: "分屏",
+        label: "将当前标签的所有分屏拆为独立标签",
+        keys: ["Mod", "Alt", "Shift", "W"],
+        icon: SquareArrowOutUpRight,
+        terms: "unsplit split panes tabs 拆分全部",
+        run: () => {
+          const ref = currentFocusedPane();
+          if (ref) unsplitTabToTabs(ref.tab.id);
+        },
+      },
+      {
+        id: "pane-focus-left",
+        group: "分屏",
+        label: "焦点移到左侧分屏",
+        keys: ["Mod", "Alt", "ArrowLeft"],
+        icon: ArrowLeft,
+        terms: "pane go focus left",
+        run: () => {
+          const ref = currentFocusedPane();
+          if (ref) focusPaneDirection(ref.tab.id, "left");
+        },
+      },
+      {
+        id: "pane-focus-right",
+        group: "分屏",
+        label: "焦点移到右侧分屏",
+        keys: ["Mod", "Alt", "ArrowRight"],
+        icon: ArrowRight,
+        terms: "pane go focus right",
+        run: () => {
+          const ref = currentFocusedPane();
+          if (ref) focusPaneDirection(ref.tab.id, "right");
+        },
+      },
+      {
+        id: "pane-focus-up",
+        group: "分屏",
+        label: "焦点移到上方分屏",
+        keys: ["Mod", "Alt", "ArrowUp"],
+        icon: ArrowUp,
+        terms: "pane go focus up",
+        run: () => {
+          const ref = currentFocusedPane();
+          if (ref) focusPaneDirection(ref.tab.id, "up");
+        },
+      },
+      {
+        id: "pane-focus-down",
+        group: "分屏",
+        label: "焦点移到下方分屏",
+        keys: ["Mod", "Alt", "ArrowDown"],
+        icon: ArrowDown,
+        terms: "pane go focus down",
+        run: () => {
+          const ref = currentFocusedPane();
+          if (ref) focusPaneDirection(ref.tab.id, "down");
+        },
+      },
+      {
+        id: "pane-swap-left",
+        group: "分屏",
+        label: "与左侧分屏交换位置",
+        keys: ["Mod", "Alt", "Shift", "ArrowLeft"],
+        icon: ArrowLeftRight,
+        terms: "pane swap left 交换",
+        run: () => {
+          const ref = currentFocusedPane();
+          if (ref) swapPaneDirection(ref.tab.id, "left");
+        },
+      },
+      {
+        id: "pane-swap-right",
+        group: "分屏",
+        label: "与右侧分屏交换位置",
+        keys: ["Mod", "Alt", "Shift", "ArrowRight"],
+        icon: ArrowLeftRight,
+        terms: "pane swap right 交换",
+        run: () => {
+          const ref = currentFocusedPane();
+          if (ref) swapPaneDirection(ref.tab.id, "right");
+        },
+      },
+      {
+        id: "pane-swap-up",
+        group: "分屏",
+        label: "与上方分屏交换位置",
+        keys: ["Mod", "Alt", "Shift", "ArrowUp"],
+        icon: ArrowUpDown,
+        terms: "pane swap up 交换",
+        run: () => {
+          const ref = currentFocusedPane();
+          if (ref) swapPaneDirection(ref.tab.id, "up");
+        },
+      },
+      {
+        id: "pane-swap-down",
+        group: "分屏",
+        label: "与下方分屏交换位置",
+        keys: ["Mod", "Alt", "Shift", "ArrowDown"],
+        icon: ArrowUpDown,
+        terms: "pane swap down 交换",
+        run: () => {
+          const ref = currentFocusedPane();
+          if (ref) swapPaneDirection(ref.tab.id, "down");
+        },
+      },
+      {
+        id: "term-search",
+        group: "分屏",
+        label: "在当前终端输出中搜索",
+        keys: IS_MAC ? ["Mod", "F"] : ["Mod", "Shift", "F"],
+        icon: Search,
+        terms: "find search terminal output 查找 搜索",
+        run: () => {
+          const ref = currentFocusedPane();
+          const content = ref ? focusedLeafOfTab(ref.tab).content : null;
+          if (content?.kind === "agent") {
+            window.dispatchEvent(new CustomEvent("pocket:term-search", { detail: { agentKey: content.agentKey } }));
+          }
+        },
+      },
+      { id: "panel-files", group: "面板", label: "显示或隐藏文件", keys: ["Mod", "J"], icon: FolderTree, terms: "files", run: () => togglePanel("files") },
+      { id: "panel-git", group: "面板", label: "显示或隐藏 Git 管理", keys: ["Mod", "Shift", "G"], icon: GitBranch, terms: "git diff commit branch", run: () => togglePanel("git") },
+      { id: "ai-browser-hub", group: "面板", label: "打开或关闭浏览器空间总览", keys: ["Mod", "Alt", "B"], icon: LayoutGrid, terms: "browser web webview ai spaces hub 浏览器 网页 空间", run: () => toggleBrowserHub() },
+      { id: "panel-assistant", group: "面板", label: "和小羊说话", keys: ["Mod", "Shift", "A"], icon: Sparkles, terms: "assistant 助理", run: () => togglePanel("assistant") },
+      { id: "sidebar", group: "面板", label: collapsed ? "展开侧栏" : "收起侧栏", keys: ["Mod", "B"], icon: PanelLeft, run: onToggleSidebar },
+      { id: "shortcut-help", group: "应用", label: "快捷键指南与帮助", keys: ["Mod", "/"], icon: Keyboard, terms: "shortcut help keymap 快捷键", run: onOpenHelp },
+      { id: "jump-agent", group: "应用", label: "快速跳转到 Agent 或标签", keys: ["Mod", "O"], icon: Search, terms: "jump switch agent 跳转", run: () => setPalette("jump") },
+      { id: "jump-urgent", group: "应用", label: "跳转到下一个需要你的 Agent", keys: ["Mod", "Shift", "U"], icon: Bell, terms: "urgent blocked waiting 阻塞 需要你", run: onJumpUrgent },
+      { id: "agent-toggle-mode", group: "Agent 操作", label: "切换当前 Agent 对话 / 终端视图", keys: ["Mod", "E"], icon: MessageSquare, terms: "chat terminal mode toggle 切换视图", run: () => toggleFocusedAgentMode() },
+      { id: "agent-focus-composer", group: "Agent 操作", label: "聚焦对话输入框", keys: ["Mod", "L"], icon: MessageSquare, terms: "focus composer input 输入框", run: () => dispatchFocusedAgentAction("focusComposer") },
+      { id: "agent-model", group: "Agent 操作", label: "切换当前 Agent 模型", keys: ["Mod", "Alt", "M"], icon: Bot, terms: "model switch 模型", run: () => dispatchFocusedAgentAction("openModelPicker") },
+      { id: "agent-thinking", group: "Agent 操作", label: "调整思考强度", keys: ["Mod", "Alt", "T"], icon: Cpu, terms: "thinking effort 思考", run: () => dispatchFocusedAgentAction("openThinkingPicker") },
+      { id: "agent-usage", group: "Agent 操作", label: "查看会话用量统计", keys: ["Mod", "Alt", "U"], icon: BarChart2, terms: "usage cost 费用 用量", run: () => dispatchFocusedAgentAction("openUsageCard") },
+      { id: "agent-interrupt", group: "Agent 操作", label: "中断当前 Agent 回复", keys: ["Mod", "."], icon: OctagonX, terms: "stop interrupt cancel 停止 中断", run: () => dispatchFocusedAgentAction("interruptAgent") },
+      isH5Web()
+        ? { id: "check-update", group: "应用", label: "刷新载入最新网页版", icon: RefreshCw, terms: "update upgrade reload 更新 版本 刷新", run: () => void refreshH5Bundle() }
+        : { id: "check-update", group: "应用", label: "检查软件更新", icon: RefreshCw, terms: "update upgrade 更新 版本", run: () => void checkForUpdate("manual") },
+    );
+    list.push(
+      { id: "pair", group: "操作", label: "扫码连接手机", icon: QrCode, terms: "phone qr", run: onPairPhone },
+      { id: "relay", group: "操作", label: "连接中转服务器", icon: Server, terms: "relay server", run: onConnectRelay },
+      { id: "add-computer", group: "操作", label: "添加电脑", icon: Plus, terms: "computer machine", run: onAddComputer },
+      {
+        id: "theme",
+        group: "操作",
+        label: isDark ? "切换到浅色" : "切换到暗色",
+        keys: ["Mod", "Shift", "L"],
+        icon: isDark ? Sun : Moon,
+        terms: "theme dark light 外观",
+        run: () => updateSettings({ theme: isDark ? "light" : "dark" }),
+      },
+      { id: "tutorial-replay", group: "操作", label: "重温新手引导", icon: BookOpen, terms: "tutorial onboarding 教程 引导 新手", run: openInteractiveTutorialReplay },
+      { id: "guide", group: "操作", label: "重新打开首次接入向导", icon: BookOpen, run: onReopenGuide },
+    );
+    for (const f of FRAME_ITEMS) {
+      list.push({
+        id: `settings:${f.id}`,
+        group: "设置",
+        label: `设置：${f.label}`,
+        icon: f.icon,
+        keys: f.id === "look" ? ["Mod", ","] : undefined,
+        terms: "settings",
+        run: () => openSettingsFrame(f.id),
+      });
+    }
+    list.push({
+      id: "term-font",
+      group: "设置",
+      label: "切换终端字体与字号…",
+      icon: Terminal,
+      terms: "font terminal 字体 字号 终端",
+      run: () => openSettingsFrame("look"),
+    });
+    return list;
+  }, [
+    agents,
+    agentsMap,
+    collapsed,
+    devices,
+    homePage,
+    isDark,
+    onAddComputer,
+    onConnectRelay,
+    onJumpUrgent,
+    onNewAgent,
+    onNewSpace,
+    onOpenHelp,
+    onPairPhone,
+    onReopenGuide,
+    onSpawnTerminal,
+    onSplitFocusedTerminal,
+    onToggleSidebar,
+    paletteTabs,
+    spacesMap,
+  ]);
+
+  return (
+    <Palette
+      mode={mode}
+      onClose={onClose}
+      items={items}
+      cachedContentSearch={cachedContentSearch}
+      onDeepSearch={onDeepSearch}
+    />
+  );
+});
+
+/** Mounted ONLY while CreateAgentModal is open so root DesktopShell stays free of device subscriptions. */
+const DesktopCreateAgentHost = memo(function DesktopCreateAgentHost({
+  create,
+  onClose,
+}: {
+  create: { host: string | null; space: string | null; preferNewSpace?: boolean };
+  onClose: () => void;
+}) {
+  const toast = useToast();
+  const devices = liveStore.use((s) => s.devices);
+  const hosts = useMemo(() => Object.values(devices).filter((d) => d.kind === "host"), [devices]);
+
+  return (
+    <CreateAgentModal
+      open
+      onOpenChange={(v) => {
+        if (!v) onClose();
+      }}
+      hosts={hosts}
+      defaultHost={create.host ?? null}
+      defaultSpace={create.space ?? null}
+      preferNewSpace={Boolean(create.preferNewSpace)}
+      onOpenExistingSpace={(existingHostId, sp) => {
+        const targetSpaceKey = `${existingHostId}\u0000${sp.name}`;
+        const lookupNow = (k: string) => getAgentByKeyIndex(liveStore.get().agents).get(k);
+        setSelectedSpace(targetSpaceKey, lookupNow, liveStore.get().spaces);
+      }}
+      onCreated={(info) => {
+        const isShell = info.launcher === "shell";
+        const folderBase = (info.folder ?? "").replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() || "";
+        const resolvedSpaceName = info.spaceName?.trim() || folderBase || "workspace";
+        const localId = info.terminalId || info.agentKey.split("/").pop()?.replace(/^hc:/, "") || info.agentKey;
+        const optimisticCreatedAgent: Agent = {
+          key: info.agentKey,
+          deviceId: info.hostId,
+          source: "hc" as const,
+          localId,
+          harness: isShell ? "zsh" : info.launcher,
+          title: isShell ? "终端" : "新建 Agent",
+          where: resolvedSpaceName,
+          cwd: info.folder,
+          status: isShell ? ("idle" as const) : ("working" as const),
+          statusSince: Date.now(),
+          isShell,
+          updatedAt: Date.now(),
+        };
+        registerOptimisticAgent(optimisticCreatedAgent);
+        liveStore.set((prev) => {
+          const curAgents = prev.agents[info.hostId] ?? [];
+          const nextAgents = curAgents.some((a) => a.key === info.agentKey)
+            ? curAgents
+            : [optimisticCreatedAgent, ...curAgents];
+          const curSpaces = prev.spaces[info.hostId] ?? [];
+          const hasSpace = curSpaces.some(
+            (sp) => (info.spaceId && sp.id === info.spaceId) || sp.name === resolvedSpaceName,
+          );
+          const nextSpaces = hasSpace
+            ? curSpaces.map((sp) => ({
+                ...sp,
+                active: (info.spaceId && sp.id === info.spaceId) || sp.name === resolvedSpaceName,
+              }))
+            : [
+                ...curSpaces.map((sp) => ({ ...sp, active: false })),
+                {
+                  id: info.spaceId || `sp-opt-${Date.now().toString(36)}`,
+                  name: resolvedSpaceName,
+                  ...(info.folder ? { folder: info.folder } : {}),
+                  tabs: 1,
+                  terminals: 1,
+                  active: true,
+                },
+              ];
+          return {
+            ...prev,
+            agents: { ...prev.agents, [info.hostId]: nextAgents },
+            spaces: { ...prev.spaces, [info.hostId]: nextSpaces },
+            rev: prev.rev + 1,
+          };
+        });
+        const targetSpaceKey = `${info.hostId}\u0000${resolvedSpaceName}`;
+        const lookupNow = (k: string) => getAgentByKeyIndex(liveStore.get().agents).get(k);
+        if (shellStore.get().selectedSpace !== targetSpaceKey) {
+          setSelectedSpace(targetSpaceKey, lookupNow, liveStore.get().spaces);
+        }
+        if (localId) {
+          registerPendingTabPlacement(info.hostId, {
+            terminalId: localId,
+            agentKey: info.agentKey,
+            ...(info.spaceId ? { docSpaceId: info.spaceId } : {}),
+            docSpaceName: resolvedSpaceName,
+            ...(info.tabId ? { docTabId: info.tabId } : {}),
+            mode: "term",
+          });
+        }
+        openAgentTab(info.agentKey, "term", {
+          followSpace: true,
+          lookupAgent: lookupNow,
+          ...(info.spaceId
+            ? {
+                docMeta: {
+                  docHostId: info.hostId,
+                  docSpaceId: info.spaceId,
+                  docSpaceName: resolvedSpaceName,
+                  ...(info.tabId ? { docTabId: info.tabId } : {}),
+                },
+              }
+            : {}),
+        });
+        void pullHostDocNow(info.hostId);
+        void rpcCall(info.hostId, "spaces.list", {})
+          .then((res) => {
+            liveStore.set((prev) => ({ ...prev, spaces: { ...prev.spaces, [info.hostId]: res.spaces } }));
+            const serverSpace = info.spaceId ? res.spaces.find((sp) => sp.id === info.spaceId) : undefined;
+            if (serverSpace && serverSpace.name && serverSpace.name !== resolvedSpaceName) {
+              renameSpaceInShellStore(info.hostId, serverSpace.id, resolvedSpaceName, serverSpace.name);
+            }
+          })
+          .catch(() => {});
+        toast(isShell ? "已创建并打开终端" : "已创建并在终端中启动 Agent");
+      }}
+    />
+  );
+});
+
+/**
+ * Desktop shell v3 (R36): Herdr's window skeleton with our colours and words.
+ * sidebar 268 (rail 44) | tabs 42 / body (padding 8, gap 8: pane + panel 368) / status 28.
+ * Narrow windows and HarmonyOS keep the phone layout in App.tsx.
+ */
+export function DesktopShell({
+  collapsed,
+  canToggleSidebar,
+  onToggleSidebar,
+  onPairPhone,
+  onConnectRelay,
+  onReopenGuide,
+}: {
+  collapsed: boolean;
+  canToggleSidebar: boolean;
+  onToggleSidebar: () => void;
+  onPairPhone: () => void;
+  onConnectRelay: () => void;
+  onReopenGuide: () => void;
+}) {
+  const toast = useToast();
+  const palette = shellStore.use((s) => s.palette);
+  const browserHubOpen = shellStore.use((s) => s.browserHubOpen);
+  const sidebarWidth = settingsStore.use((s) => s.sidebarWidth);
+  const [create, setCreate] = useState<{ host: string | null; space: string | null; preferNewSpace?: boolean } | null>(null);
+  const [addComputer, setAddComputer] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+
+  useModifierHoldHints();
+  useEffect(() => startAttentionCenter(), []);
+  useEffect(() => installWindowFocusTelemetry(), []);
+  useEffect(
+    () =>
+      installBrowserAiBridgeListeners(() => {
+        // Open the native WebView browser space directly as a full-width topbar Tab (never the removed right drawer).
+        const st = browserSpacesStore.get();
+        const activeSp = st.spaces.find((sp) => sp.id === st.activeSpaceId) ?? st.spaces[0];
+        if (!activeSp) return;
+        const activePg = activeSp.tabs.find((t) => t.id === activeSp.activeTabId) ?? activeSp.tabs[0];
+        openNativeBrowserSpaceTab(activeSp.id, activePg?.url || "about:blank", activeSp.name, {
+          webId: activePg?.id,
+        });
+      }),
+    [],
+  );
+
   // AI browser spaces an agent opens run in the background: the topbar 浏览器 button counts them, and a space
   // becomes a tab only when the user picks it in the Browser Hub (never auto-opened, never steals focus).
   useEffect(() => {
@@ -457,8 +1168,6 @@ export function DesktopShell({
     return () => window.removeEventListener("pocket:tour-command", onTourCommand);
   }, []);
 
-  const agents = useMemo(() => allAgents(agentsMap).filter((a) => showShells || !a.isShell), [agentsMap, showShells]);
-  const hosts = useMemo(() => Object.values(devices).filter((d) => d.kind === "host"), [devices]);
   const newSpace = useCallback((host?: string | null) => {
     setCreate({ host: host ?? null, space: null, preferNewSpace: true });
   }, []);
@@ -477,8 +1186,6 @@ export function DesktopShell({
       setCreate({ host: null, space: null });
     }
   }, []);
-
-  const seenUnknownSpacesRef = useRef<Map<string, number>>(new Map());
 
   // Track window focus & visibility to pause background GPU animations cleanly,
   // release idle WebGL VRAM / trim session caches after 30s hidden, and keep spaces synced gently.
@@ -516,41 +1223,17 @@ export function DesktopShell({
     const timer = window.setInterval(syncSpaces, 45_000);
     window.addEventListener("focus", onVisOrFocus);
     window.addEventListener("blur", syncFocusAttr);
+    window.addEventListener("resize", invalidateActiveTerminalPaneBox);
     document.addEventListener("visibilitychange", onVisOrFocus);
     return () => {
       if (hiddenCleanupTimer !== null) window.clearTimeout(hiddenCleanupTimer);
       window.clearInterval(timer);
       window.removeEventListener("focus", onVisOrFocus);
       window.removeEventListener("blur", syncFocusAttr);
+      window.removeEventListener("resize", invalidateActiveTerminalPaneBox);
       document.removeEventListener("visibilitychange", onVisOrFocus);
     };
   }, []);
-
-  // Only refresh spaces when a host introduces a previously unseen space name (60s TTL for CLI-only spaces).
-  useEffect(() => {
-    const now = Date.now();
-    const spacesByHost = liveStore.get().spaces;
-    for (const [hostId, list] of Object.entries(agentsMap)) {
-      if (devices[hostId]?.online === false) continue;
-      const known = new Set((spacesByHost[hostId] ?? []).map((s) => s.name));
-      const unknown: string[] = [];
-      for (const a of list) {
-        const sp = agentSpace(a);
-        if (sp && !known.has(sp)) unknown.push(sp);
-      }
-      if (unknown.length === 0) continue;
-      unknown.sort();
-      const cacheKey = `${hostId}:${unknown.join("|")}`;
-      const lastAskedAt = seenUnknownSpacesRef.current.get(cacheKey) ?? 0;
-      if (now - lastAskedAt < 60_000) continue;
-      seenUnknownSpacesRef.current.set(cacheKey, now);
-      if (seenUnknownSpacesRef.current.size > 64) {
-        seenUnknownSpacesRef.current.clear();
-        seenUnknownSpacesRef.current.set(cacheKey, now);
-      }
-      refreshHostSpaces(hostId);
-    }
-  }, [agentsMap, devices]);
 
   const spawnTerminalNow = useCallback(
     async (
@@ -559,9 +1242,9 @@ export function DesktopShell({
       splitTarget?: { tabId: string; paneId: string | null; direction: SplitDirection },
     ) => {
       const { devices: devs, agents: agMap, spaces: spMap } = liveStore.get();
-      const all = allAgents(agMap);
-      const allMap = new Map(all.map((a) => [a.key, a] as const));
+      const allMap = getAgentByKeyIndex(agMap);
       const lookup = (k: string) => allMap.get(k);
+      const all = allAgents(agMap);
       const s = shellStore.get();
       const activeSpaceTabId = activeTabIdForSpace(s, lookup, spMap);
       const targetTab = splitTarget
@@ -774,6 +1457,7 @@ export function DesktopShell({
             const splitRpcMs = (typeof performance !== "undefined" ? performance.now() : Date.now()) - splitRpcT0;
             addOptimisticShell(key, termId, spaceName || undefined, folder || undefined);
             placePane(key, spaceName || undefined, newPaneId, termId);
+            markCmdTJsCommit(cmdTTraceId);
             scheduleOptimisticPaintMark();
             markCmdTRpcDone(cmdTTraceId, {
               agentKey: key,
@@ -817,8 +1501,9 @@ export function DesktopShell({
             created.terminal,
             spaceId ? { spaceId, ...(localDocTabId ? { tabId: localDocTabId } : {}) } : undefined,
           );
+          markCmdTJsCommit(cmdTTraceId);
           scheduleOptimisticPaintMark();
-          markCmdTRpcDone(cmdTTraceId, { agentKey: key, rpcMs: localRpcMs, linkKind: "local" });
+          markCmdTRpcDone(cmdTTraceId, { agentKey: key, rpcMs: localRpcMs, hostSpawnMs: localRpcMs, linkKind: "local" });
           if (!splitTarget && spaceId) {
             void flushHostNow(hostId);
           }
@@ -869,6 +1554,7 @@ export function DesktopShell({
               }
             : {}),
         });
+        markCmdTJsCommit(cmdTTraceId);
         scheduleOptimisticPaintMark();
       }
 
@@ -898,6 +1584,7 @@ export function DesktopShell({
             // Always forward known `folder` even when `spaceId` is set so hostd skips `herdr-app ls` folder lookup.
             folder: resolvedFolder || undefined,
             launcher: "shell",
+            includeTiming: true,
           },
           20_000,
         );
@@ -940,6 +1627,7 @@ export function DesktopShell({
         markCmdTRpcDone(cmdTTraceId, {
           agentKey: created.agent,
           rpcMs: createRpcMs,
+          hostSpawnMs: typeof created.hostSpawnMs === "number" ? created.hostSpawnMs : undefined,
           spacesRpcMs,
           linkKind: liveStore.get().directMeta[hostId]?.linkKind ?? linkKind,
         });
@@ -959,466 +1647,15 @@ export function DesktopShell({
     [toast],
   );
 
-  // Keep a valid Space selected whenever host spaces or agents exist so the tab bar stays Space-scoped like Herdr.app.
-  useEffect(() => {
-    const curSel = shellStore.get().selectedSpace;
-    const all = allAgents(agentsMap);
-    const agentByKey = new Map(all.map((a) => [a.key, a] as const));
-    if (curSel) {
-      const sep = curSel.indexOf("\u0000");
-      const selHost = sep >= 0 ? curSel.slice(0, sep) : "";
-      const selName = sep >= 0 ? curSel.slice(sep + 1) : curSel;
-      const stillExists =
-        Boolean(spacesMap[selHost]?.some((sp) => sp.name === selName)) ||
-        all.some((a) => a.deviceId === selHost && (agentSpace(a) ?? "") === selName);
-      if (stillExists) return;
-      const prevDocSpaceIds = new Set(
-        shellStore
-          .get()
-          .tabs.filter((t) => t.docHostId === selHost && t.docSpaceName === selName && t.docSpaceId)
-          .map((t) => t.docSpaceId!),
-      );
-      const renamedSpace = spacesMap[selHost]?.find((sp) => sp.id && prevDocSpaceIds.has(sp.id) && sp.name);
-      if (renamedSpace) {
-        setSelectedSpace(`${selHost}\u0000${renamedSpace.name}`, (k) => agentByKey.get(k), spacesMap, { trigger: "auto" });
-        return;
-      }
-    }
+  const splitFocusedTerminal = useCallback(
+    (direction: SplitDirection) => {
+      const ref = currentFocusedPane();
+      void spawnTerminalNow(null, null, ref ? { tabId: ref.tab.id, paneId: ref.paneId, direction } : undefined);
+    },
+    [spawnTerminalNow],
+  );
 
-    const localId = localHostIdStore.get();
-    const candidateHosts = [
-      ...(localId ? [localId] : []),
-      ...hosts.filter((h) => h.online && h.id !== localId).map((h) => h.id),
-      ...Object.keys(spacesMap),
-      ...hosts.filter((h) => !h.online && h.id !== localId).map((h) => h.id),
-    ];
-    for (const hid of candidateHosts) {
-      const list = spacesMap[hid];
-      if (list?.length) {
-        const pick = list.find((sp) => sp.active) ?? list.find((sp) => sp.terminals > 0) ?? list[0];
-        if (pick) {
-          setSelectedSpace(`${hid}\u0000${pick.name}`, (k) => agentByKey.get(k), spacesMap, { trigger: "auto" });
-          return;
-        }
-      }
-      const fallbackAgent = all.find((a) => a.deviceId === hid && agentSpace(a));
-      const fallbackSpace = fallbackAgent ? agentSpace(fallbackAgent) : undefined;
-      if (fallbackSpace) {
-        setSelectedSpace(`${hid}\u0000${fallbackSpace}`, (k) => agentByKey.get(k), spacesMap, { trigger: "auto" });
-        return;
-      }
-    }
-  }, [agentsMap, hosts, spacesMap]);
-
-  // The first time agents arrive with nothing open, open the most urgent one, so the work
-  // area shows something useful. Closing every tab afterwards leaves it empty.
-  const autoOpened = useRef(shellStore.get().tabs.length > 0);
-  useEffect(() => {
-    if (autoOpened.current || !agents.length) return;
-    autoOpened.current = true;
-    const pick = [...agents].sort(
-      (x, y) => GROUP_RANK[listGroup(x, devices)] - GROUP_RANK[listGroup(y, devices)] || lastChange(y) - lastChange(x),
-    )[0];
-    if (pick && shellStore.get().tabs.length === 0) openAgentTab(pick.key, "term", { trigger: "auto" });
-  }, [agents, devices]);
-
-  const isDark = theme === "dark" || (theme === "system" && document.documentElement.getAttribute("data-theme") === "dark");
-
-  const items = useMemo<PaletteItem[]>(() => {
-    if (!palette) return EMPTY_PALETTE_ITEMS;
-    const list: PaletteItem[] = [];
-    const allByAgentKey = allAgents(agentsMap);
-    // Agents first, as the left sidebar shows them: grouped 待处理 / 运行中 / 空闲 (…).
-    const byKey = new Map(allByAgentKey.map((x) => [x.key, x]));
-    const topology = computeWorkspaceTopology(paletteTabs, shellStore.get().active, (k) => byKey.get(k), spacesMap, agents);
-    for (const entry of buildPaletteAgentEntries(agents, devices, {
-      localHostId: localHostIdStore.get(),
-      pageNumberOf: (a) => getAgentPlacement(a, topology, spacesMap).pageNumber,
-    })) {
-      const key = entry.meta.agentKey;
-      list.push({
-        id: entry.id,
-        group: entry.group,
-        kind: "agent",
-        label: entry.meta.title,
-        terms: entry.terms,
-        agent: entry.meta,
-        run: () => openAgentTab(key),
-      });
-    }
-    for (const t of paletteTabs) {
-      const focusedContent = focusedLeafOfTab(t).content;
-      const leaves = tabLeaves(t);
-      // A single-agent tab is already reachable through its Agent row above.
-      if (focusedContent.kind === "agent" && leaves.length <= 1 && byKey.has(focusedContent.agentKey)) continue;
-      const a = focusedContent.kind === "agent" ? allByAgentKey.find((x) => x.key === focusedContent.agentKey) : undefined;
-      const waitingInitialSync = !liveStore.get().hasSnapshot && (liveStore.get().link === "connecting" || liveStore.get().link === "idle");
-      const baseLabel =
-        focusedContent.kind === "agent"
-          ? a
-            ? agentTitle(a)
-            : waitingInitialSync
-              ? "正在连接…"
-              : "已结束的 Agent"
-          : focusedContent.title === "about:blank"
-            ? "新网页"
-            : focusedContent.title;
-      const label = leaves.length > 1 ? `${baseLabel}（${leaves.length} 分屏）` : baseLabel;
-      list.push({
-        id: `tab:${t.id}`,
-        group: PALETTE_TAB_GROUP,
-        kind: "tab",
-        label,
-        hint:
-          focusedContent.kind === "file" || focusedContent.kind === "diff"
-            ? focusedContent.path
-            : focusedContent.kind === "web"
-              ? focusedContent.url
-              : a
-                ? devices[a.deviceId]?.name
-                : undefined,
-        icon:
-          leaves.length > 1
-            ? Columns2
-            : focusedContent.kind === "agent"
-              ? SquareStack
-              : focusedContent.kind === "file"
-                ? FolderTree
-                : focusedContent.kind === "diff"
-                  ? GitBranch
-                  : Globe,
-        terms: label,
-        run: () => setActiveTab(t.id),
-      });
-    }
-    list.push(
-      { id: "new-terminal", group: "标签", label: "新建终端", keys: ["Mod", "T"], icon: Terminal, terms: "new terminal shell 终端", run: () => void spawnTerminalNow() },
-      { id: "new-agent", group: "标签", label: "新建 Agent…", keys: ["Mod", "N"], icon: Plus, terms: "new agent claude codex", run: () => newAgent() },
-      { id: "restore-sessions", group: "标签", label: "恢复中断 / 历史 Agent 会话…", icon: RotateCcw, terms: "restore resume uniflo crash reboot 恢复 续接 重启", run: () => openRecoveryModal() },
-      { id: "new-space", group: "空间", label: "新建工作空间…", keys: ["Mod", "Shift", "N"], icon: Layers, terms: "space workspace new 空间", run: () => newSpace() },
-      { id: "prev-space", group: "空间", label: "切换到上一个空间", keys: ["Mod", "Alt", "["], icon: Layers, terms: "space prev 空间", run: () => cycleSpace(-1) },
-      { id: "next-space", group: "空间", label: "切换到下一个空间", keys: ["Mod", "Alt", "]"], icon: Layers, terms: "space next 空间", run: () => cycleSpace(1) },
-      { id: "all-spaces", group: "空间", label: "显示全部空间", keys: ["Mod", "Alt", "0"], icon: Layers, terms: "space all 全部空间", run: () => setSelectedSpace(null) },
-      { id: "new-web", group: "标签", label: "打开网页", icon: Globe, terms: "browser web", run: () => openWebTab(homePage || "about:blank") },
-      { id: "close-tab", group: "标签", label: "关闭当前分屏或标签", keys: ["Mod", "W"], icon: X, run: () => closeActive() },
-      { id: "close-whole-tab", group: "标签", label: "关闭整个标签页", keys: ["Mod", "Shift", "W"], icon: X, run: () => closeWholeActiveTab() },
-      { id: "next-tab", group: "标签", label: "下一个标签", keys: ["Mod", "Shift", "]"], run: () => cycleTab(1, currentVisibleTabs()) },
-      { id: "prev-tab", group: "标签", label: "上一个标签", keys: ["Mod", "Shift", "["], run: () => cycleTab(-1, currentVisibleTabs()) },
-      {
-        id: "split-right",
-        group: "分屏",
-        label: "向右分屏新建终端",
-        keys: IS_MAC ? ["Mod", "D"] : ["Mod", "Shift", "O"],
-        icon: Columns2,
-        terms: "split pane right column 分屏 右侧",
-        run: () => splitFocusedTerminal("right"),
-      },
-      {
-        id: "split-down",
-        group: "分屏",
-        label: "向下分屏新建终端",
-        keys: ["Mod", "Shift", "D"],
-        icon: Rows2,
-        terms: "split pane down row 分屏 下方",
-        run: () => splitFocusedTerminal("down"),
-      },
-      {
-        id: "pane-zoom",
-        group: "分屏",
-        label: "最大化 / 还原当前分屏",
-        keys: ["Mod", "Shift", "Enter"],
-        icon: Maximize2,
-        terms: "pane zoom maximize restore 放大 还原",
-        run: () => {
-          const ref = currentFocusedPane();
-          if (ref) toggleZoomTabPane(ref.tab.id, ref.paneId);
-        },
-      },
-      {
-        id: "pane-equalize",
-        group: "分屏",
-        label: "均分当前标签的分屏尺寸",
-        keys: ["Mod", "Alt", "="],
-        icon: Equal,
-        terms: "equalize split balance 均分",
-        run: () => {
-          const ref = currentFocusedPane();
-          if (ref) equalizeTabSplits(ref.tab.id);
-        },
-      },
-      {
-        id: "pane-rebalance",
-        group: "分屏",
-        label: "规整当前页签分屏（等分网格）",
-        icon: LayoutGrid,
-        terms: "rebalance grid equal area split pane 规整 等分 网格 分屏",
-        run: () => {
-          const ref = currentFocusedPane();
-          if (ref) rebalanceTabSplits(ref.tab.id);
-        },
-      },
-      {
-        id: "pane-detach",
-        group: "分屏",
-        label: "拆分当前分屏为独立标签",
-        icon: SquareArrowOutUpRight,
-        terms: "detach split pane tab 拆分",
-        run: () => {
-          const ref = currentFocusedPane();
-          if (ref) detachPaneToTab(ref.tab.id, ref.paneId);
-        },
-      },
-      {
-        id: "pane-unsplit",
-        group: "分屏",
-        label: "将当前标签的所有分屏拆为独立标签",
-        keys: ["Mod", "Alt", "Shift", "W"],
-        icon: SquareArrowOutUpRight,
-        terms: "unsplit split panes tabs 拆分全部",
-        run: () => {
-          const ref = currentFocusedPane();
-          if (ref) unsplitTabToTabs(ref.tab.id);
-        },
-      },
-      {
-        id: "pane-focus-left",
-        group: "分屏",
-        label: "焦点移到左侧分屏",
-        keys: ["Mod", "Alt", "ArrowLeft"],
-        icon: ArrowLeft,
-        terms: "pane go focus left",
-        run: () => {
-          const ref = currentFocusedPane();
-          if (ref) focusPaneDirection(ref.tab.id, "left");
-        },
-      },
-      {
-        id: "pane-focus-right",
-        group: "分屏",
-        label: "焦点移到右侧分屏",
-        keys: ["Mod", "Alt", "ArrowRight"],
-        icon: ArrowRight,
-        terms: "pane go focus right",
-        run: () => {
-          const ref = currentFocusedPane();
-          if (ref) focusPaneDirection(ref.tab.id, "right");
-        },
-      },
-      {
-        id: "pane-focus-up",
-        group: "分屏",
-        label: "焦点移到上方分屏",
-        keys: ["Mod", "Alt", "ArrowUp"],
-        icon: ArrowUp,
-        terms: "pane go focus up",
-        run: () => {
-          const ref = currentFocusedPane();
-          if (ref) focusPaneDirection(ref.tab.id, "up");
-        },
-      },
-      {
-        id: "pane-focus-down",
-        group: "分屏",
-        label: "焦点移到下方分屏",
-        keys: ["Mod", "Alt", "ArrowDown"],
-        icon: ArrowDown,
-        terms: "pane go focus down",
-        run: () => {
-          const ref = currentFocusedPane();
-          if (ref) focusPaneDirection(ref.tab.id, "down");
-        },
-      },
-      {
-        id: "pane-swap-left",
-        group: "分屏",
-        label: "与左侧分屏交换位置",
-        keys: ["Mod", "Alt", "Shift", "ArrowLeft"],
-        icon: ArrowLeftRight,
-        terms: "pane swap left 交换",
-        run: () => {
-          const ref = currentFocusedPane();
-          if (ref) swapPaneDirection(ref.tab.id, "left");
-        },
-      },
-      {
-        id: "pane-swap-right",
-        group: "分屏",
-        label: "与右侧分屏交换位置",
-        keys: ["Mod", "Alt", "Shift", "ArrowRight"],
-        icon: ArrowLeftRight,
-        terms: "pane swap right 交换",
-        run: () => {
-          const ref = currentFocusedPane();
-          if (ref) swapPaneDirection(ref.tab.id, "right");
-        },
-      },
-      {
-        id: "pane-swap-up",
-        group: "分屏",
-        label: "与上方分屏交换位置",
-        keys: ["Mod", "Alt", "Shift", "ArrowUp"],
-        icon: ArrowUpDown,
-        terms: "pane swap up 交换",
-        run: () => {
-          const ref = currentFocusedPane();
-          if (ref) swapPaneDirection(ref.tab.id, "up");
-        },
-      },
-      {
-        id: "pane-swap-down",
-        group: "分屏",
-        label: "与下方分屏交换位置",
-        keys: ["Mod", "Alt", "Shift", "ArrowDown"],
-        icon: ArrowUpDown,
-        terms: "pane swap down 交换",
-        run: () => {
-          const ref = currentFocusedPane();
-          if (ref) swapPaneDirection(ref.tab.id, "down");
-        },
-      },
-      {
-        id: "term-search",
-        group: "分屏",
-        label: "在当前终端输出中搜索",
-        keys: IS_MAC ? ["Mod", "F"] : ["Mod", "Shift", "F"],
-        icon: Search,
-        terms: "find search terminal output 查找 搜索",
-        run: () => {
-          const ref = currentFocusedPane();
-          const content = ref ? focusedLeafOfTab(ref.tab).content : null;
-          if (content?.kind === "agent") {
-            window.dispatchEvent(new CustomEvent("pocket:term-search", { detail: { agentKey: content.agentKey } }));
-          }
-        },
-      },
-      { id: "panel-files", group: "面板", label: "显示或隐藏文件", keys: ["Mod", "J"], icon: FolderTree, terms: "files", run: () => togglePanel("files") },
-      { id: "panel-git", group: "面板", label: "显示或隐藏 Git 管理", keys: ["Mod", "Shift", "G"], icon: GitBranch, terms: "git diff commit branch", run: () => togglePanel("git") },
-      { id: "ai-browser-hub", group: "面板", label: "打开或关闭浏览器空间总览", keys: ["Mod", "Alt", "B"], icon: LayoutGrid, terms: "browser web webview ai spaces hub 浏览器 网页 空间", run: () => toggleBrowserHub() },
-      { id: "panel-assistant", group: "面板", label: "和小羊说话", keys: ["Mod", "Shift", "A"], icon: Sparkles, terms: "assistant 助理", run: () => togglePanel("assistant") },
-      { id: "sidebar", group: "面板", label: collapsed ? "展开侧栏" : "收起侧栏", keys: ["Mod", "B"], icon: PanelLeft, run: onToggleSidebar },
-      { id: "shortcut-help", group: "应用", label: "快捷键指南与帮助", keys: ["Mod", "/"], icon: Keyboard, terms: "shortcut help keymap 快捷键", run: () => setHelpOpen(true) },
-      { id: "jump-agent", group: "应用", label: "快速跳转到 Agent 或标签", keys: ["Mod", "O"], icon: Search, terms: "jump switch agent 跳转", run: () => setPalette("jump") },
-      { id: "jump-urgent", group: "应用", label: "跳转到下一个需要你的 Agent", keys: ["Mod", "Shift", "U"], icon: Bell, terms: "urgent blocked waiting 阻塞 需要你", run: () => jumpUrgentAgent() },
-      { id: "agent-toggle-mode", group: "Agent 操作", label: "切换当前 Agent 对话 / 终端视图", keys: ["Mod", "E"], icon: MessageSquare, terms: "chat terminal mode toggle 切换视图", run: () => toggleFocusedAgentMode() },
-      { id: "agent-focus-composer", group: "Agent 操作", label: "聚焦对话输入框", keys: ["Mod", "L"], icon: MessageSquare, terms: "focus composer input 输入框", run: () => dispatchFocusedAgentAction("focusComposer") },
-      { id: "agent-model", group: "Agent 操作", label: "切换当前 Agent 模型", keys: ["Mod", "Alt", "M"], icon: Bot, terms: "model switch 模型", run: () => dispatchFocusedAgentAction("openModelPicker") },
-      { id: "agent-thinking", group: "Agent 操作", label: "调整思考强度", keys: ["Mod", "Alt", "T"], icon: Cpu, terms: "thinking effort 思考", run: () => dispatchFocusedAgentAction("openThinkingPicker") },
-      { id: "agent-usage", group: "Agent 操作", label: "查看会话用量统计", keys: ["Mod", "Alt", "U"], icon: BarChart2, terms: "usage cost 费用 用量", run: () => dispatchFocusedAgentAction("openUsageCard") },
-      { id: "agent-interrupt", group: "Agent 操作", label: "中断当前 Agent 回复", keys: ["Mod", "."], icon: OctagonX, terms: "stop interrupt cancel 停止 中断", run: () => dispatchFocusedAgentAction("interruptAgent") },
-      isH5Web()
-        ? { id: "check-update", group: "应用", label: "刷新载入最新网页版", icon: RefreshCw, terms: "update upgrade reload 更新 版本 刷新", run: () => void refreshH5Bundle() }
-        : { id: "check-update", group: "应用", label: "检查软件更新", icon: RefreshCw, terms: "update upgrade 更新 版本", run: () => void checkForUpdate("manual") },
-    );
-    list.push(
-      { id: "pair", group: "操作", label: "扫码连接手机", icon: QrCode, terms: "phone qr", run: onPairPhone },
-      { id: "relay", group: "操作", label: "连接中转服务器", icon: Server, terms: "relay server", run: onConnectRelay },
-      { id: "add-computer", group: "操作", label: "添加电脑", icon: Plus, terms: "computer machine", run: () => setAddComputer(true) },
-      {
-        id: "theme",
-        group: "操作",
-        label: isDark ? "切换到浅色" : "切换到暗色",
-        keys: ["Mod", "Shift", "L"],
-        icon: isDark ? Sun : Moon,
-        terms: "theme dark light 外观",
-        run: () => updateSettings({ theme: isDark ? "light" : "dark" }),
-      },
-      { id: "tutorial-replay", group: "操作", label: "重温新手引导", icon: BookOpen, terms: "tutorial onboarding 教程 引导 新手", run: openInteractiveTutorialReplay },
-      { id: "guide", group: "操作", label: "重新打开首次接入向导", icon: BookOpen, run: onReopenGuide },
-    );
-    for (const f of FRAME_ITEMS) {
-      list.push({
-        id: `settings:${f.id}`,
-        group: "设置",
-        label: `设置：${f.label}`,
-        icon: f.icon,
-        keys: f.id === "look" ? ["Mod", ","] : undefined,
-        terms: "settings",
-        run: () => openSettingsFrame(f.id),
-      });
-    }
-    list.push({
-      id: "term-font",
-      group: "设置",
-      label: "切换终端字体与字号…",
-      icon: Terminal,
-      terms: "font terminal 字体 字号 终端",
-      run: () => openSettingsFrame("look"),
-    });
-    return list;
-    // closeActive reads the store when it runs.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agents, agentsMap, collapsed, devices, homePage, isDark, newAgent, onConnectRelay, onPairPhone, onReopenGuide, onToggleSidebar, palette, paletteTabs, spacesMap, spawnTerminalNow]);
-
-  function currentVisibleTabs() {
-    const s = shellStore.get();
-    const map = new Map(allAgents(liveStore.get().agents).map((x) => [x.key, x] as const));
-    return visibleTabsForSpace(s.tabs, s.selectedSpace, (k) => map.get(k), liveStore.get().spaces);
-  }
-
-  function currentFocusedPane() {
-    const s = shellStore.get();
-    const map = new Map(allAgents(liveStore.get().agents).map((x) => [x.key, x] as const));
-    const activeId = activeTabIdForSpace(s, (k) => map.get(k), liveStore.get().spaces);
-    const tab = s.tabs.find((x) => x.id === activeId);
-    if (!tab) return null;
-    const focused = focusedLeafOfTab(tab);
-    return { tab, paneId: focused.id };
-  }
-
-  function splitFocusedTerminal(direction: SplitDirection) {
-    const ref = currentFocusedPane();
-    void spawnTerminalNow(null, null, ref ? { tabId: ref.tab.id, paneId: ref.paneId, direction } : undefined);
-  }
-
-  function toggleFocusedAgentMode() {
-    const ref = currentFocusedPane();
-    if (!ref) return;
-    const content = focusedLeafOfTab(ref.tab).content;
-    if (content.kind !== "agent") return;
-    const targetAgent = allAgents(liveStore.get().agents).find((a) => a.key === content.agentKey);
-    const cur = content.mode ?? "term";
-    const next = cur === "chat" ? "term" : "chat";
-    if (next === "chat" && !canUseChatUi(targetAgent)) return;
-    logAction("ui", "ui.mode", { mode: next, via: "shortcut" });
-    setPaneAgentMode(ref.tab.id, ref.paneId, next);
-  }
-
-  function dispatchFocusedAgentAction(
-    action: "focusComposer" | "openModelPicker" | "openThinkingPicker" | "openUsageCard" | "interruptAgent",
-  ) {
-    const ref = currentFocusedPane();
-    if (!ref) return;
-    const content = focusedLeafOfTab(ref.tab).content;
-    if (content.kind === "agent" && typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("pocket:agent-action", { detail: { agentKey: content.agentKey, action } }));
-    }
-  }
-
-  function cycleSpace(step: 1 | -1) {
-    const live = liveStore.get();
-    const visible = allAgents(live.agents).filter((a) => settingsStore.get().showShells || !a.isShell);
-    const ordered: string[] = [];
-    const seen = new Set<string>();
-    const hostsList = Object.values(live.devices)
-      .filter((d) => d.kind === "host")
-      .sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
-    for (const h of hostsList) {
-      for (const sp of buildHostSpaces(h.id, live.spaces[h.id], visible, live.devices)) {
-        if (!seen.has(sp.id)) {
-          seen.add(sp.id);
-          ordered.push(sp.id);
-        }
-      }
-    }
-    if (!ordered.length) return;
-    const cur = shellStore.get().selectedSpace;
-    const idx = cur ? ordered.indexOf(cur) : -1;
-    const nextIdx = idx < 0 ? (step > 0 ? 0 : ordered.length - 1) : (idx + step + ordered.length) % ordered.length;
-    const lookup = new Map(allAgents(live.agents).map((x) => [x.key, x] as const));
-    setSelectedSpace(ordered[nextIdx]!, (k) => lookup.get(k), live.spaces, { trigger: "shortcut" });
-  }
-
-  function jumpUrgentAgent() {
+  const jumpUrgentAgent = useCallback(() => {
     if (jumpToNextAttentionItem()) return;
     const live = liveStore.get();
     const list = allAgents(live.agents)
@@ -1429,23 +1666,23 @@ export function DesktopShell({
       return;
     }
     const ref = currentFocusedPane();
-    const curKey = ref && focusedLeafOfTab(ref.tab).content.kind === "agent"
-      ? (focusedLeafOfTab(ref.tab).content as { agentKey: string }).agentKey
-      : null;
+    const curKey =
+      ref && focusedLeafOfTab(ref.tab).content.kind === "agent"
+        ? (focusedLeafOfTab(ref.tab).content as { agentKey: string }).agentKey
+        : null;
     const curIdx = curKey ? list.findIndex((a) => a.key === curKey) : -1;
     const picked = list[(curIdx + 1) % list.length]!;
     openAgentTab(picked.key, undefined, { trigger: "shortcut" });
-  }
+  }, [toast]);
 
-  function closeActive() {
-    const ref = currentFocusedPane();
-    if (ref) requestClosePane(ref.tab.id, ref.paneId);
-  }
-
-  function closeWholeActiveTab() {
-    const ref = currentFocusedPane();
-    if (ref) requestCloseShellTab(ref.tab);
-  }
+  const handleClosePalette = useCallback(() => setPalette(false), []);
+  const handleCloseCreate = useCallback(() => setCreate(null), []);
+  const handleOpenAddComputer = useCallback(() => setAddComputer(true), []);
+  const handleOpenHelp = useCallback(() => setHelpOpen(true), []);
+  const handleReopenGuideFromSettings = useCallback(() => {
+    closeSettingsFrame();
+    onReopenGuide();
+  }, [onReopenGuide]);
 
   const jumpUrgentRef = useRef(jumpUrgentAgent);
   jumpUrgentRef.current = jumpUrgentAgent;
@@ -1570,7 +1807,7 @@ export function DesktopShell({
           newAgent();
           break;
         case "closeWholeTab":
-          closeWholeActiveTab();
+          closeWholeActiveTabNow();
           break;
         case "equalizeSplits": {
           const ref = currentFocusedPane();
@@ -1622,7 +1859,7 @@ export function DesktopShell({
           void spawnTerminalNow();
           break;
         case "closeTab":
-          closeActive();
+          closeActivePaneOrTab();
           break;
         case "nextTab":
           cycleTab(1, currentVisibleTabs());
@@ -1697,7 +1934,7 @@ export function DesktopShell({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [canToggleSidebar, newAgent, newSpace, onToggleSidebar, spawnTerminalNow]);
+  }, [canToggleSidebar, newAgent, newSpace, onToggleSidebar, spawnTerminalNow, splitFocusedTerminal]);
 
   const handleShellNewTerminal = useCallback(() => {
     void spawnTerminalNow();
@@ -1725,7 +1962,7 @@ export function DesktopShell({
       if (cached.length === 0) return [];
       const live = liveStore.get();
       const localHostId = localHostIdStore.get();
-      const byAgentKey = new Map(allAgents(live.agents).map((a) => [a.key, a] as const));
+      const byAgentKey = getAgentByKeyIndex(live.agents);
       const entries = cached.map((c) => {
         const a = byAgentKey.get(c.agentKey);
         const deviceId = a?.deviceId ?? c.agentKey.split("/")[0] ?? "";
@@ -1786,7 +2023,7 @@ export function DesktopShell({
         return { contentHits: [], fileHits: [], elapsedMs: 0, engine: "offline" };
       }
 
-      const byAgentKey = new Map(allAgents(live.agents).map((a) => [a.key, a] as const));
+      const byAgentKey = getAgentByKeyIndex(live.agents);
       const allContent: PaletteContentHit[] = [];
       const allFiles: PaletteFileHit[] = [];
       const engines = new Set<string>();
@@ -1902,135 +2139,41 @@ export function DesktopShell({
         <ShellStatus onConnectRelay={onConnectRelay} />
       </div>
 
-      <Palette
-        mode={palette}
-        onClose={() => setPalette(false)}
-        items={items}
-        cachedContentSearch={cachedContentSearch}
-        onDeepSearch={handleDeepPaletteSearch}
-      />
+      <DesktopShellLiveSync />
+      {palette ? (
+        <DesktopPaletteHost
+          mode={palette}
+          collapsed={collapsed}
+          onClose={handleClosePalette}
+          onToggleSidebar={onToggleSidebar}
+          onPairPhone={onPairPhone}
+          onConnectRelay={onConnectRelay}
+          onReopenGuide={onReopenGuide}
+          onAddComputer={handleOpenAddComputer}
+          onOpenHelp={handleOpenHelp}
+          onNewAgent={newAgent}
+          onNewSpace={newSpace}
+          onSpawnTerminal={handleShellNewTerminal}
+          onSplitFocusedTerminal={splitFocusedTerminal}
+          onJumpUrgent={jumpUrgentAgent}
+          cachedContentSearch={cachedContentSearch}
+          onDeepSearch={handleDeepPaletteSearch}
+        />
+      ) : null}
       {browserHubOpen ? <BrowserSpacesHub /> : null}
       <AiBrowserPluginNotice />
       <SessionRecoveryModal />
       <ModifierChordHud />
       <PocketDroplet />
-      <ShortcutHelpModal open={helpOpen} onOpenChange={setHelpOpen} />
+      {helpOpen ? <ShortcutHelpModal open={helpOpen} onOpenChange={setHelpOpen} /> : null}
       <SettingsFrame
         onPairPhone={onPairPhone}
         onConnectRelay={onConnectRelay}
-        onAddComputer={() => setAddComputer(true)}
-        onReopenGuide={() => {
-          closeSettingsFrame();
-          onReopenGuide();
-        }}
+        onAddComputer={handleOpenAddComputer}
+        onReopenGuide={handleReopenGuideFromSettings}
       />
-      <CreateAgentModal
-        open={create !== null}
-        onOpenChange={(v) => !v && setCreate(null)}
-        hosts={hosts}
-        defaultHost={create?.host ?? null}
-        defaultSpace={create?.space ?? null}
-        preferNewSpace={Boolean(create?.preferNewSpace)}
-        onOpenExistingSpace={(existingHostId, sp) => {
-          const targetSpaceKey = `${existingHostId}\u0000${sp.name}`;
-          const lookupNow = (k: string) => liveStore.get().agents[existingHostId]?.find((a) => a.key === k);
-          setSelectedSpace(targetSpaceKey, lookupNow, liveStore.get().spaces);
-        }}
-        onCreated={(info) => {
-          const isShell = info.launcher === "shell";
-          const folderBase = (info.folder ?? "").replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() || "";
-          const resolvedSpaceName = info.spaceName?.trim() || folderBase || "workspace";
-          const localId = info.terminalId || info.agentKey.split("/").pop()?.replace(/^hc:/, "") || info.agentKey;
-          const optimisticCreatedAgent: Agent = {
-            key: info.agentKey,
-            deviceId: info.hostId,
-            source: "hc" as const,
-            localId,
-            harness: isShell ? "zsh" : info.launcher,
-            title: isShell ? "终端" : "新建 Agent",
-            where: resolvedSpaceName,
-            cwd: info.folder,
-            status: isShell ? ("idle" as const) : ("working" as const),
-            statusSince: Date.now(),
-            isShell,
-            updatedAt: Date.now(),
-          };
-          registerOptimisticAgent(optimisticCreatedAgent);
-          liveStore.set((prev) => {
-            const curAgents = prev.agents[info.hostId] ?? [];
-            const nextAgents = curAgents.some((a) => a.key === info.agentKey)
-              ? curAgents
-              : [optimisticCreatedAgent, ...curAgents];
-            const curSpaces = prev.spaces[info.hostId] ?? [];
-            const hasSpace = curSpaces.some(
-              (sp) => (info.spaceId && sp.id === info.spaceId) || sp.name === resolvedSpaceName,
-            );
-            const nextSpaces = hasSpace
-              ? curSpaces.map((sp) => ({
-                  ...sp,
-                  active: (info.spaceId && sp.id === info.spaceId) || sp.name === resolvedSpaceName,
-                }))
-              : [
-                  ...curSpaces.map((sp) => ({ ...sp, active: false })),
-                  {
-                    id: info.spaceId || `sp-opt-${Date.now().toString(36)}`,
-                    name: resolvedSpaceName,
-                    ...(info.folder ? { folder: info.folder } : {}),
-                    tabs: 1,
-                    terminals: 1,
-                    active: true,
-                  },
-                ];
-            return {
-              ...prev,
-              agents: { ...prev.agents, [info.hostId]: nextAgents },
-              spaces: { ...prev.spaces, [info.hostId]: nextSpaces },
-              rev: prev.rev + 1,
-            };
-          });
-          const targetSpaceKey = `${info.hostId}\u0000${resolvedSpaceName}`;
-          const lookupNow = (k: string) => liveStore.get().agents[info.hostId]?.find((a) => a.key === k);
-          if (shellStore.get().selectedSpace !== targetSpaceKey) {
-            setSelectedSpace(targetSpaceKey, lookupNow, liveStore.get().spaces);
-          }
-          if (localId) {
-            registerPendingTabPlacement(info.hostId, {
-              terminalId: localId,
-              agentKey: info.agentKey,
-              ...(info.spaceId ? { docSpaceId: info.spaceId } : {}),
-              docSpaceName: resolvedSpaceName,
-              ...(info.tabId ? { docTabId: info.tabId } : {}),
-              mode: "term",
-            });
-          }
-          openAgentTab(info.agentKey, "term", {
-            followSpace: true,
-            lookupAgent: lookupNow,
-            ...(info.spaceId
-              ? {
-                  docMeta: {
-                    docHostId: info.hostId,
-                    docSpaceId: info.spaceId,
-                    docSpaceName: resolvedSpaceName,
-                    ...(info.tabId ? { docTabId: info.tabId } : {}),
-                  },
-                }
-              : {}),
-          });
-          void pullHostDocNow(info.hostId);
-          void rpcCall(info.hostId, "spaces.list", {})
-            .then((res) => {
-              liveStore.set((prev) => ({ ...prev, spaces: { ...prev.spaces, [info.hostId]: res.spaces } }));
-              const serverSpace = info.spaceId ? res.spaces.find((sp) => sp.id === info.spaceId) : undefined;
-              if (serverSpace && serverSpace.name && serverSpace.name !== resolvedSpaceName) {
-                renameSpaceInShellStore(info.hostId, serverSpace.id, resolvedSpaceName, serverSpace.name);
-              }
-            })
-            .catch(() => {});
-          toast(isShell ? "已创建并打开终端" : "已创建并在终端中启动 Agent");
-        }}
-      />
-      <AddDeviceModal open={addComputer} onOpenChange={setAddComputer} />
+      {create !== null ? <DesktopCreateAgentHost create={create} onClose={handleCloseCreate} /> : null}
+      {addComputer ? <AddDeviceModal open={addComputer} onOpenChange={setAddComputer} /> : null}
     </div>
   );
 }

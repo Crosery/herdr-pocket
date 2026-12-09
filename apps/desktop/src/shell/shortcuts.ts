@@ -105,6 +105,8 @@ export type ShortcutId =
   | "assistant"
   | "togglePaneMode"
   | "terminalSearch"
+  | "terminalZoom"
+  | "saveFile"
   | "focusComposer"
   | "openModelPicker"
   | "openThinkingPicker"
@@ -199,6 +201,8 @@ export const SHORTCUTS: Shortcut[] = [
     when: "终端模式",
     keys: IS_MAC ? ["Mod", "F"] : ["Mod", "Shift", "F"],
   },
+  { id: "terminalZoom", category: "agent", label: "缩放终端字号", when: "终端模式", helpOnly: true, keys: ["Mod", "+/-/0"] },
+  { id: "saveFile", category: "agent", label: "保存正在编辑的文件", when: "文件编辑", helpOnly: true, keys: ["Mod", "S"] },
   { id: "focusComposer", category: "agent", label: "聚焦对话输入框", when: "对话模式", keys: ["Mod", "L"] },
   { id: "openModelPicker", category: "agent", label: "切换模型", when: "对话模式", keys: ["Mod", "Alt", "M"] },
   { id: "openThinkingPicker", category: "agent", label: "调整思考强度", when: "对话模式", keys: ["Mod", "Alt", "T"] },

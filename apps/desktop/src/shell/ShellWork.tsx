@@ -4,6 +4,7 @@ import { AlertTriangle, Bell, Check, ChevronDown, ChevronRight, Columns2, Copy, 
 import type { Agent, ConvEvent, SpaceInfo, SubSession } from "@herdr-pocket/protocol";
 import { PocketButton, PocketErrorBoundary, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
 import { InstanceRuntimePopover } from "../components/InstanceRuntimePopover";
+import { ProcessDetailModalHost } from "../components/ProcessDetailModal";
 import { ChatTimelineRows } from "../components/ChatTimeline";
 import { DiffTabView, GitPanel } from "../components/GitPanel";
 import { FileTypeIcon } from "../components/FileTypeIcon";
@@ -91,7 +92,7 @@ import {
 } from "../lib/optimisticAgents";
 import { portalStore } from "../lib/portalClient";
 import { pingRelay, refreshHostSpaces, rpcCall, subscribeStream } from "../lib/relay";
-import { agentSpace, agentTitle, allAgents, createStore, findAgent, liveStore, lookupAgentByKey, settingsStore, spacedTitle } from "../lib/store";
+import { agentSpace, agentTitle, allAgents, createStore, findAgent, getAgentByKeyIndex, liveStore, lookupAgentByKey, settingsStore, spacedTitle } from "../lib/store";
 import { dismissVoiceMessage, hangupVoiceCall, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
 import { canUseChatUi, homeFolder, listGroup, type ListGroup } from "./agentInfo";
 import { formatHerdrTabLabel } from "./herdrDoc";
@@ -668,7 +669,7 @@ const TabChip = memo(function TabChip({
         corner="left"
         className="v3-tab-hint"
       />
-      {active ? <SpatialHint shortcut="closeWholeTab" corner="right" className="hide-on-bare-mod" /> : null}
+      {active ? <SpatialHint shortcut="closeWholeTab" corner="right" /> : null}
       <button
         className="v3-tab-x"
         aria-label={`关闭 ${title}`}
@@ -737,6 +738,45 @@ function MenuItem({ label, keys, icon: Icon, onClick, disabled }: { label: strin
       {keys ? <span className="v3-keys-text">{keys}</span> : null}
     </button>
   );
+}
+
+/** Maximum visible tabs eligible for synchronous FLIP layout animation on reorder/mid-close. */
+export const TAB_FLIP_MAX_ANIMATED_TABS = 20;
+
+/**
+ * Returns true when tab-strip FLIP layout reads/animations can be skipped with zero visual loss:
+ * - tail-append (`Cmd+T` / opening a new tab at the end moves zero existing chips),
+ * - tail-removal (closing the rightmost tab moves zero remaining chips), or
+ * - large tab strips (`> maxAnimatedTabs`) where synchronous `getBoundingClientRect()` causes reflow jank.
+ */
+export function shouldSkipTabStripFlip(
+  prevIds: readonly string[],
+  nextIds: readonly string[],
+  maxAnimatedTabs = TAB_FLIP_MAX_ANIMATED_TABS,
+): boolean {
+  if (prevIds.length === 0 || nextIds.length === 0) return true;
+  if (nextIds.length > maxAnimatedTabs) return true;
+  if (nextIds.length === prevIds.length + 1) {
+    let prefixMatch = true;
+    for (let i = 0; i < prevIds.length; i += 1) {
+      if (prevIds[i] !== nextIds[i]) {
+        prefixMatch = false;
+        break;
+      }
+    }
+    if (prefixMatch) return true;
+  }
+  if (prevIds.length === nextIds.length + 1) {
+    let prefixMatch = true;
+    for (let i = 0; i < nextIds.length; i += 1) {
+      if (prevIds[i] !== nextIds[i]) {
+        prefixMatch = false;
+        break;
+      }
+    }
+    if (prefixMatch) return true;
+  }
+  return false;
 }
 
 export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, padForLights }: { onNewTerminal: () => void; onNewAgent: () => void; padForLights: boolean }) {
@@ -895,10 +935,11 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
   const tabElsRef = useRef(new Map<string, HTMLDivElement>());
   const prevRectsRef = useRef(new Map<string, number>());
   const prevTabSpaceRef = useRef<string | null>(selectedSpace);
+  const prevTabIdsRef = useRef<string[]>([]);
   const prevTabIdsKeyRef = useRef<string>("");
   const tabAnimsRef = useRef(new WeakMap<HTMLDivElement, Animation>());
 
-  const agentByKey = useMemo(() => new Map(allAgents(agentsMap).map((a) => [a.key, a] as const)), [agentsMap]);
+  const agentByKey = getAgentByKeyIndex(agentsMap);
   const lookupAgent = useCallback((k: string) => agentByKey.get(k), [agentByKey]);
   const visibleTabs = useMemo(
     () => visibleTabsForSpace(tabs, selectedSpace, lookupAgent, spacesMap),
@@ -932,26 +973,45 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
     return map;
   }, [agentByKey, devices, visibleTabs]);
 
-  // Keep the active chip in view on tab switch and tab-strip resize, matching Herdr.app.
+  // Keep the active chip in view via container-local scrollLeft (never scrollIntoView walking ancestors).
   useEffect(() => {
     const scroller = scrollRef.current;
     if (!scroller) return;
+    let revealRaf = 0;
     const revealActive = () => {
-      scroller.querySelector<HTMLElement>(".v3-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      const activeEl = active ? tabElsRef.current.get(active) : scroller.querySelector<HTMLElement>(".v3-tab.active");
+      if (!activeEl) return;
+      const chipLeft = activeEl.offsetLeft;
+      const chipRight = chipLeft + activeEl.offsetWidth;
+      const viewLeft = scroller.scrollLeft;
+      const viewRight = viewLeft + scroller.clientWidth;
+      if (chipLeft < viewLeft) {
+        scroller.scrollLeft = chipLeft;
+      } else if (chipRight > viewRight) {
+        scroller.scrollLeft = Math.max(0, chipRight - scroller.clientWidth);
+      }
     };
-    revealActive();
-    if (typeof ResizeObserver === "undefined") return;
-    let raf = 0;
+    revealRaf = requestAnimationFrame(() => {
+      revealRaf = 0;
+      revealActive();
+    });
+    if (typeof ResizeObserver === "undefined") {
+      return () => {
+        if (revealRaf) cancelAnimationFrame(revealRaf);
+      };
+    }
+    let roRaf = 0;
     const ro = new ResizeObserver(() => {
-      if (raf) cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(() => {
-        raf = 0;
+      if (roRaf) cancelAnimationFrame(roRaf);
+      roRaf = requestAnimationFrame(() => {
+        roRaf = 0;
         revealActive();
       });
     });
     ro.observe(scroller);
     return () => {
-      if (raf) cancelAnimationFrame(raf);
+      if (revealRaf) cancelAnimationFrame(revealRaf);
+      if (roRaf) cancelAnimationFrame(roRaf);
       ro.disconnect();
     };
   }, [active, visibleTabs.length]);
@@ -963,19 +1023,27 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
     };
   }, [toast]);
 
-  // Smooth FLIP slide animation via Web Animations API only on intra-space tab list additions/removals/reorders.
+  // Smooth FLIP slide animation only when intra-space chips actually shift (skips Cmd+T tail-append & huge strips).
   useLayoutEffect(() => {
-    const nextTabIdsKey = visibleTabs.map((t) => t.id).join("\u0001");
+    const nextTabIds = visibleTabs.map((t) => t.id);
+    const nextTabIdsKey = nextTabIds.join("\u0001");
+    const prevTabIds = prevTabIdsRef.current;
     const sameSpace = prevTabSpaceRef.current === selectedSpace;
     const idsChanged = prevTabIdsKeyRef.current !== "" && nextTabIdsKey !== prevTabIdsKeyRef.current;
     prevTabSpaceRef.current = selectedSpace;
+    prevTabIdsRef.current = nextTabIds;
     prevTabIdsKeyRef.current = nextTabIdsKey;
 
     const reduced = typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const shouldAnimate = !reduced && sameSpace && idsChanged && prevRectsRef.current.size > 0;
+    const skipFlip = shouldSkipTabStripFlip(prevTabIds, nextTabIds);
+    const shouldAnimate = !reduced && sameSpace && idsChanged && !skipFlip && prevRectsRef.current.size > 0;
     if (!shouldAnimate) {
       if (idsChanged || !sameSpace || prevRectsRef.current.size === 0) {
         const raf = requestAnimationFrame(() => {
+          if (visibleTabs.length > TAB_FLIP_MAX_ANIMATED_TABS) {
+            prevRectsRef.current = new Map();
+            return;
+          }
           const nextRects = new Map<string, number>();
           for (const t of visibleTabs) {
             const el = tabElsRef.current.get(t.id);
@@ -988,6 +1056,8 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
       return;
     }
 
+    const scroller = scrollRef.current;
+    const stripRect = scroller ? scroller.getBoundingClientRect() : null;
     const nextRects = new Map<string, number>();
     for (const t of visibleTabs) {
       const el = tabElsRef.current.get(t.id);
@@ -1001,6 +1071,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
       const prevLeft = prevRectsRef.current.get(t.id);
       const nextLeft = nextRects.get(t.id);
       if (!el || prevLeft === undefined || nextLeft === undefined) continue;
+      if (stripRect && (nextLeft > stripRect.right + 220 || nextLeft + 220 < stripRect.left)) continue;
       const dx = prevLeft - nextLeft;
       if (Math.abs(dx) < 1 || typeof el.animate !== "function") continue;
       const anim = el.animate(
@@ -1336,7 +1407,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
       {newMenu ? (
         <Popup x={newMenu.x} y={newMenu.y} onClose={() => setNewMenu(null)} dataTour="tabs-new-popup" telemetrySurface="popover:new-tab">
           <MenuItem label="新建终端" icon={Terminal} keys={shortcutText("newAgent")} onClick={() => (setNewMenu(null), onNewTerminal())} />
-          <MenuItem label="新建 Agent…" icon={Plus} onClick={() => (setNewMenu(null), onNewAgent())} />
+          <MenuItem label="新建 Agent…" icon={Plus} keys={shortcutText("newAgentDialog")} onClick={() => (setNewMenu(null), onNewAgent())} />
           <MenuItem label="恢复中断 / 历史会话…" icon={RotateCcw} onClick={() => (setNewMenu(null), openRecoveryModal())} />
           <MenuItem
             label="浏览器空间总览…"
@@ -2098,7 +2169,7 @@ function PaneHead({
               {oppositeMode === "term" && (Boolean(agent.subscreen) || agent.status === "blocked") ? (
                 <span className="term-attn-dot" aria-hidden />
               ) : null}
-              {isFocused ? <SpatialHint text={shortcutText("togglePaneMode")} corner="center" className="hide-on-bare-mod" /> : null}
+              {isFocused ? <SpatialHint text={shortcutText("togglePaneMode")} corner="center" /> : null}
             </button>
           ) : null}
           {content.kind === "agent" && agent ? (
@@ -2123,7 +2194,7 @@ function PaneHead({
           {content.kind === "agent" && agent && mode === "term" ? (
             <button
               type="button"
-              className="v3-icon-btn small v3-act-secondary"
+              className="v3-icon-btn small has-hint v3-act-secondary"
               aria-label="在终端中搜索"
               title={`在终端中搜索（${shortcutText("terminalSearch")}）`}
               onClick={() => {
@@ -2133,6 +2204,7 @@ function PaneHead({
               }}
             >
               <Search size={13} />
+              {isFocused ? <SpatialHint shortcut="terminalSearch" corner="center" /> : null}
             </button>
           ) : null}
           {content.kind === "file" ? (
@@ -2166,7 +2238,7 @@ function PaneHead({
             onClick={() => onSplitNewTerminal(tabId, paneId, "down")}
           >
             <Rows2 size={13} />
-            {isFocused ? <SpatialHint text={shortcutText("splitDown")} corner="center" className="hide-on-bare-mod" /> : null}
+            {isFocused ? <SpatialHint text={shortcutText("splitDown")} corner="center" /> : null}
           </button>
           {isSplit || isZoomed ? (
             <button
@@ -2177,7 +2249,7 @@ function PaneHead({
               onClick={onToggleZoom}
             >
               {isZoomed ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-              {isFocused ? <SpatialHint shortcut="zoomPane" corner="center" className="hide-on-bare-mod" /> : null}
+              {isFocused ? <SpatialHint shortcut="zoomPane" corner="center" /> : null}
             </button>
           ) : null}
           <button
@@ -2966,6 +3038,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
             <SpatialHint shortcut={navPair[1]} corner="stack" className="v3-pane-nav-hint" />
           </div>
         ) : null}
+        {content.kind === "agent" && agent ? <ProcessDetailModalHost agent={agent} /> : null}
       </section>
       {expandedPortalModal ? (
         <PortalViewerModal
@@ -2990,7 +3063,7 @@ function EmptyMain({ onNewTerminal, onNewAgent }: { onNewTerminal: () => void; o
   const [dropOver, setDropOver] = useState(false);
   const rows: Array<{ label: string; keys?: string; run: () => void }> = [
     { label: "新建终端", keys: shortcutText("newAgent"), run: onNewTerminal },
-    { label: "新建 Agent…", run: onNewAgent },
+    { label: "新建 Agent…", keys: shortcutText("newAgentDialog"), run: onNewAgent },
     { label: "打开网页", run: () => openWebTab(homePage || "about:blank") },
     { label: "命令面板", keys: shortcutText("palette"), run: () => setPalette("command") },
   ];
@@ -3038,9 +3111,54 @@ function EmptyMain({ onNewTerminal, onNewAgent }: { onNewTerminal: () => void; o
 }
 
 const MAX_KEPT_AGENT_TABS = 64;
-const MAX_KEPT_NON_AGENT_TABS = 12;
-const MAX_PREWARMED_AGENT_TABS = 8;
+export const MAX_HOT_MOUNTED_AGENT_TABS = 8;
+export const MAX_HOT_MOUNTED_NON_AGENT_TABS = 6;
+const MAX_KEPT_NON_AGENT_TABS = 6;
+const MAX_PREWARMED_AGENT_TABS = 2;
 const BOOT_HYDRATE_IDLE_MS = 300;
+
+/**
+ * Selects the bounded hot-DOM mounted tab set inside the 64-tab logical keep-alive history:
+ * - Always mounts `activeId` (zero-flash foreground).
+ * - Keeps at most `maxHotAgentTabs` most-recently-active agent tabs + `maxHotNonAgentTabs` non-agent tabs
+ *   live in the DOM so long-running sessions (50+ tabs / 12h+) stay strictly O(1) in DOM nodes, xterm/PTY streams,
+ *   ResizeObservers, store subscriptions, and WebKit memory footprint.
+ * - Logical tabs ranked beyond the hot window remain tracked in `keptAgentIds` (up to `MAX_KEPT_AGENT_TABS = 64`)
+ *   and rehydrate ChatUI synchronously from `sessionEventsCache` on Frame 0 when re-entered.
+ */
+export function selectHotMountedTabIds(opts: {
+  activeId: string | null;
+  bootHydrated: boolean;
+  keptAgentIds: readonly string[];
+  keptNonAgentIds: readonly string[];
+  maxHotAgentTabs?: number;
+  maxHotNonAgentTabs?: number;
+}): Set<string> {
+  if (!opts.bootHydrated && opts.activeId) return new Set([opts.activeId]);
+  const agentCap = Math.max(1, opts.maxHotAgentTabs ?? MAX_HOT_MOUNTED_AGENT_TABS);
+  const nonAgentCap = Math.max(1, opts.maxHotNonAgentTabs ?? MAX_HOT_MOUNTED_NON_AGENT_TABS);
+  const set = new Set<string>();
+  let agentCount = 0;
+  let nonAgentCount = 0;
+  if (opts.activeId) {
+    set.add(opts.activeId);
+    if (opts.keptAgentIds.includes(opts.activeId)) agentCount += 1;
+    else if (opts.keptNonAgentIds.includes(opts.activeId)) nonAgentCount += 1;
+  }
+  for (const id of opts.keptAgentIds) {
+    if (set.has(id)) continue;
+    if (agentCount >= agentCap) break;
+    set.add(id);
+    agentCount += 1;
+  }
+  for (const id of opts.keptNonAgentIds) {
+    if (set.has(id)) continue;
+    if (nonAgentCount >= nonAgentCap) break;
+    set.add(id);
+    nonAgentCount += 1;
+  }
+  return set;
+}
 
 const TabStage = memo(function TabStage({
   tab,
@@ -3315,7 +3433,7 @@ export const ShellMain = memo(function ShellMain({
   const activeBySpace = shellStore.use((s) => s.activeBySpace);
   const agentsMap = liveStore.use((s) => s.agents);
   const spacesMap = liveStore.use((s) => s.spaces);
-  const agentByKey = useMemo(() => new Map(allAgents(agentsMap).map((a) => [a.key, a] as const)), [agentsMap]);
+  const agentByKey = getAgentByKeyIndex(agentsMap);
   const lookupAgent = useCallback((k: string) => agentByKey.get(k), [agentByKey]);
   const activeId = useMemo(
     () => activeTabIdForSpace({ tabs, active: rawActive, selectedSpace, activeBySpace }, lookupAgent, spacesMap),
@@ -3380,7 +3498,7 @@ export const ShellMain = memo(function ShellMain({
     let timer = 0;
     const activeSet = new Set(keptAgentIds);
     const livePrewarmCount = prewarmedIds.filter((id) => agentTabIds.has(id)).length;
-    if (livePrewarmCount >= MAX_PREWARMED_AGENT_TABS || activeSet.size >= MAX_KEPT_AGENT_TABS) {
+    if (livePrewarmCount >= MAX_PREWARMED_AGENT_TABS || activeSet.size >= MAX_HOT_MOUNTED_AGENT_TABS) {
       return;
     }
 
@@ -3437,12 +3555,16 @@ export const ShellMain = memo(function ShellMain({
     };
   }, [agentTabIds, bootHydrated, keptAgentIds, lookupAgent, prewarmedIds, selectedSpace, spacesMap, tabs]);
 
-  const mountedTabIds = useMemo(() => {
-    if (!bootHydrated && activeId) return new Set([activeId]);
-    const set = new Set([...keptAgentIds, ...keptNonAgentIds]);
-    if (activeId) set.add(activeId);
-    return set;
-  }, [activeId, bootHydrated, keptAgentIds, keptNonAgentIds]);
+  const mountedTabIds = useMemo(
+    () =>
+      selectHotMountedTabIds({
+        activeId,
+        bootHydrated,
+        keptAgentIds,
+        keptNonAgentIds,
+      }),
+    [activeId, bootHydrated, keptAgentIds, keptNonAgentIds],
+  );
 
   const mountedTabs = useMemo(
     () => tabs.filter((t) => mountedTabIds.has(t.id)),
@@ -4384,7 +4506,7 @@ function UpdateStatusSegment() {
   );
 }
 
-export function ShellStatus({ onConnectRelay }: { onConnectRelay: () => void }) {
+export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onConnectRelay: () => void }) {
   const toast = useToast();
   const link = liveStore.use((s) => s.link);
   const devices = liveStore.use((s) => s.devices);
@@ -4396,7 +4518,7 @@ export function ShellStatus({ onConnectRelay }: { onConnectRelay: () => void }) 
   const rawActive = shellStore.use((s) => s.active);
   const selectedSpace = shellStore.use((s) => s.selectedSpace);
   const activeBySpace = shellStore.use((s) => s.activeBySpace);
-  const statusAgentByKey = useMemo(() => new Map(allAgents(agentsMap).map((a) => [a.key, a] as const)), [agentsMap]);
+  const statusAgentByKey = getAgentByKeyIndex(agentsMap);
   const statusActiveId = useMemo(
     () => activeTabIdForSpace({ tabs, active: rawActive, selectedSpace, activeBySpace }, (k) => statusAgentByKey.get(k), spacesMap),
     [activeBySpace, rawActive, selectedSpace, spacesMap, statusAgentByKey, tabs],
@@ -4761,12 +4883,12 @@ export function ShellStatus({ onConnectRelay }: { onConnectRelay: () => void }) 
       </button>
     </footer>
   );
-}
+});
 
 // Peek -----------------------------------------------------------------------------
 
 /** An agent shown over the work area without opening a tab (Herdr's peek). */
-export function PeekOverlay() {
+export const PeekOverlay = memo(function PeekOverlay() {
   const key = shellStore.use((s) => s.peek);
   const agent = useAgent(key);
   const [peekMode, setPeekMode] = useState<AgentPaneMode | undefined>(undefined);
@@ -4871,7 +4993,8 @@ export function PeekOverlay() {
             />
           ) : null}
         </div>
+        {agent ? <ProcessDetailModalHost agent={agent} /> : null}
       </section>
     </div>
   );
-}
+});

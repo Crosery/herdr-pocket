@@ -20,6 +20,7 @@ export const COALESCED_READ_METHODS: ReadonlySet<string> = new Set([
   "session.children",
   "spaces.list",
   "agent.runtime",
+  "agent.process.detail",
   "palette.search",
   "agent.models",
   "agent.usage",

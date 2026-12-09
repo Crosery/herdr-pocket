@@ -70,6 +70,8 @@ import {
 import { AgentUsageCard } from "../components/AgentUsageCard";
 import { BtwSideDrawer, executeAgentBtw, type BtwTurn } from "../components/BtwSideDrawer";
 import { ChatRuntimePinBar, extractClientFallbackTodoList } from "../components/ChatRuntimePinBar";
+import { publishAgentRecentEventsForProcessDetail } from "../components/ProcessDetailModal";
+import { publishClientFallbackTodoList } from "../lib/floatingDock";
 import {
   ChatInlineImageThumb,
   ChatInlineVideoCard,
@@ -661,8 +663,9 @@ export function shouldTriggerChatReturnCatchup({
   return true;
 }
 
-const CHAT_DOM_HIBERNATE_MIN_EVENTS = 240;
-const STREAM_HIBERNATE_IDLE_MS = 180_000;
+const CHAT_DOM_HIBERNATE_MIN_EVENTS = 120;
+const CHAT_DOM_HIBERNATE_IDLE_MS = 300_000;
+const STREAM_HIBERNATE_IDLE_MS = 60_000;
 
 export const AgentDetailPanel = memo(function AgentDetailPanel({
   agent,
@@ -1003,7 +1006,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               return { sessionKey: prev.sessionKey, events: sliced };
             });
             setOlderCursor((prev) => (eventsOwnerRef.current.sessionKey === sid ? nextOlderPos : prev));
-          }, 300_000)
+          }, CHAT_DOM_HIBERNATE_IDLE_MS)
         : undefined;
     const streamTimer =
       agent.status !== "working" && agent.status !== "blocked"
@@ -2167,6 +2170,14 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     () => (activeSub || agent.isShell ? null : extractClientFallbackTodoList(displayedEvents, agent.harness)),
     [activeSub, agent.harness, agent.isShell, displayedEvents],
   );
+  useEffect(() => {
+    if (activeSub || agent.isShell) return;
+    publishClientFallbackTodoList(agent.key, fallbackTodoList);
+  }, [activeSub, agent.isShell, agent.key, fallbackTodoList]);
+  useEffect(() => {
+    if (activeSub) return;
+    publishAgentRecentEventsForProcessDetail(agent.key, displayedEvents);
+  }, [activeSub, agent.key, displayedEvents]);
   const activeSubOptimistic = useMemo(
     () => (activeSub ? subOptimisticNotices.filter((n) => n.subKey === activeSub.key) : []),
     [activeSub, subOptimisticNotices],
@@ -4233,7 +4244,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                     <span className="term-attn-dot" aria-hidden />
                   ) : null}
                 </button>
-                <SpatialHint shortcut="togglePaneMode" corner="bottom" className="hide-on-bare-mod" />
+                <SpatialHint shortcut="togglePaneMode" corner="bottom" />
               </div>
             ) : null}
             {onOpenWorkbench && agent.cwd && !agent.isShell ? (
@@ -4853,6 +4864,15 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           <ChatRuntimePinBar
             agent={agent}
             fallbackTodoList={fallbackTodoList}
+            onOpenInspector={(tab) => {
+              if (typeof window !== "undefined") {
+                window.dispatchEvent(
+                  new CustomEvent("pocket:open-runtime-inspector", {
+                    detail: { agentKey: agent.key, tab },
+                  }),
+                );
+              }
+            }}
           />
         ) : null}
         {agent.subscreen ? (
@@ -5008,7 +5028,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             onOpenTerminal={() => selectMode("term")}
           />
         ) : null}
-        <div ref={composerCardRef} className={`composer-card${dragOver ? " drop-over" : ""}${isTurnBusy ? " is-busy" : ""}`} style={{ position: "relative" }}>
+        <div ref={composerCardRef} className={`composer-card has-hint${dragOver ? " drop-over" : ""}${isTurnBusy ? " is-busy" : ""}`} style={{ position: "relative" }}>
+          {focused ? <SpatialHint shortcut="focusComposer" corner="top-right" /> : null}
           {slashOpen ? (
             <SlashCommandPopup
               commands={matchedSlash}
@@ -5493,7 +5514,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                     <ModelBrandIcon model={modelMeta.currentModel || agent.model} size={13} />
                     <span className="truncate mono">{(modelMeta.currentModel || agent.model) ? (modelMeta.currentModel || agent.model)!.split("/").pop() : "切换模型"}</span>
                     <ChevronDown size={11} />
-                    <SpatialHint shortcut="openModelPicker" corner="top" className="hide-on-bare-mod" />
+                    {focused ? <SpatialHint shortcut="openModelPicker" corner="top" /> : null}
                   </button>
                   {effectiveThinkingLevels.length > 0 ? (() => {
                     const displayThinking = modelMeta.currentThinking || agent.thinkingLevel;
@@ -5522,7 +5543,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                           )}
                         </span>
                         <ChevronDown size={11} />
-                        <SpatialHint shortcut="openThinkingPicker" corner="top" className="hide-on-bare-mod" />
+                        {focused ? <SpatialHint shortcut="openThinkingPicker" corner="top" /> : null}
                       </button>
                     );
                   })() : null}
@@ -5564,14 +5585,14 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               if (cachePct !== null) titleBits.push(`缓存命中 ${fmtPctClean(cachePct)}`);
               if (ttftMs !== null) titleBits.push(`首字延迟 ${fmtLatencyClean(ttftMs)}`);
               if (tps !== null) titleBits.push(`生成 ${tps.toFixed(1)} tok/s`);
-              titleBits.push("点击展开上下文详情");
+              titleBits.push(`点击展开上下文详情（${shortcutText("openUsageCard")}）`);
               const titleText = titleBits.join(" · ");
 
               return (
                 <div className="composer-telemetry-group">
                   <button
                     type="button"
-                    className={`composer-hud-pill mono${usageOpen ? " open" : ""}`}
+                    className={`composer-hud-pill has-hint mono${usageOpen ? " open" : ""}`}
                     aria-expanded={usageOpen}
                     aria-label={titleText}
                     title={titleText}
@@ -5580,6 +5601,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       else openUsageView();
                     }}
                   >
+                    {focused ? <SpatialHint shortcut="openUsageCard" corner="top" /> : null}
                     <span className="composer-hud-ctx">
                       <svg className="composer-ctx-ring" width="13" height="13" viewBox="0 0 13 13" aria-hidden="true">
                         <circle cx="6.5" cy="6.5" r={r} fill="none" stroke="currentColor" strokeOpacity="0.2" strokeWidth="1.75" />
@@ -5648,27 +5670,29 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                     </PocketButton>
                     <button
                       type="button"
-                      className="composer-stop-btn"
+                      className="composer-stop-btn has-hint"
                       aria-label="中断当前轮"
-                      title="中断当前轮"
+                      title={`中断当前轮（${shortcutText("interruptAgent")}）`}
                       onClick={interruptTurn}
                     >
                       <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
                         <rect x="2" y="2" width="8" height="8" rx="1.5" />
                       </svg>
+                      {focused ? <SpatialHint shortcut="interruptAgent" corner="center" /> : null}
                     </button>
                   </>
                 ) : (
                   <button
                     type="button"
-                    className="composer-stop-btn"
+                    className="composer-stop-btn has-hint"
                     aria-label="中断当前轮"
-                    title="中断当前轮"
+                    title={`中断当前轮（${shortcutText("interruptAgent")}）`}
                     onClick={interruptTurn}
                   >
                     <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
                       <rect x="2" y="2" width="8" height="8" rx="1.5" />
                     </svg>
+                    {focused ? <SpatialHint shortcut="interruptAgent" corner="center" /> : null}
                   </button>
                 )
               ) : (

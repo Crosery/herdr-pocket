@@ -13,7 +13,58 @@ interface MeasuredCellRecord {
   cellH: number;
 }
 
+interface CachedActivePaneBox {
+  width: number;
+  height: number;
+  viewportWidth: number;
+  viewportHeight: number;
+}
+
 let lastMeasuredCell: MeasuredCellRecord | null = null;
+let cachedActivePaneBox: CachedActivePaneBox | null = null;
+
+/** Passively records the active focused terminal host dimensions so Cmd+T skips forced DOM getBoundingClientRect(). */
+export function recordActiveTerminalPaneBox(
+  width: number,
+  height: number,
+  viewportWidth = typeof window !== "undefined" ? window.innerWidth : 0,
+  viewportHeight = typeof window !== "undefined" ? window.innerHeight : 0,
+): void {
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width < 120 ||
+    height < 80
+  ) {
+    return;
+  }
+  cachedActivePaneBox = {
+    width,
+    height,
+    viewportWidth,
+    viewportHeight,
+  };
+}
+
+/** Returns cached active terminal host dimensions when the window viewport size still matches. */
+export function getCachedActiveTerminalPaneBox(
+  viewportWidth = typeof window !== "undefined" ? window.innerWidth : 0,
+  viewportHeight = typeof window !== "undefined" ? window.innerHeight : 0,
+): { width: number; height: number } | null {
+  if (!cachedActivePaneBox) return null;
+  if (
+    cachedActivePaneBox.viewportWidth !== viewportWidth ||
+    cachedActivePaneBox.viewportHeight !== viewportHeight
+  ) {
+    return null;
+  }
+  return { width: cachedActivePaneBox.width, height: cachedActivePaneBox.height };
+}
+
+/** Clears cached active pane box (used on resize or in tests). */
+export function invalidateActiveTerminalPaneBox(): void {
+  cachedActivePaneBox = null;
+}
 
 /** Records the real CSS cell dimensions measured by `TerminalSurface` (`xterm` + `FitAddon`). */
 export function recordMeasuredTerminalCellCss(

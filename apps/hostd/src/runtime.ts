@@ -1,7 +1,31 @@
+import { execFile } from "node:child_process";
+import { open as openFile, readlink, stat } from "node:fs/promises";
+import { basename } from "node:path";
+import { promisify } from "node:util";
 import { compareConvEvents } from "@herdr-pocket/protocol";
 import { markdownTasks } from "./nativeTodo.ts";
-import type { Agent, AgentProcessInfo, AgentTodoItem, AgentTodoList, ConvEvent } from "@herdr-pocket/protocol";
+import type {
+  Agent,
+  AgentProcessDetail,
+  AgentProcessInfo,
+  AgentProcessStdioTarget,
+  AgentTodoItem,
+  AgentTodoList,
+  ConvEvent,
+} from "@herdr-pocket/protocol";
 import type { ProcessInfo } from "./ports.ts";
+
+const execFileAsync = promisify(execFile);
+
+export const PROCESS_DETAIL_CMD_TIMEOUT_MS = 2_000;
+export const PROCESS_DETAIL_OUTPUT_MAX_BYTES = 16_384;
+export const PROCESS_DETAIL_CMD_MAX_CHARS = 2_048;
+export const PROCESS_DETAIL_MAX_CHILDREN = 32;
+const PROCESS_EXEC_MAX_BUFFER_BYTES = 256 * 1024;
+const SECONDS_PER_MINUTE = 60;
+const SECONDS_PER_HOUR = 3_600;
+const SECONDS_PER_DAY = 86_400;
+const BYTES_PER_KB = 1_024;
 
 // Bound per-agent snapshot size; never transmit arbitrary argv, environments or files.
 const MAX_PROCESSES = 128,
@@ -233,4 +257,481 @@ export class RuntimeSnapshotBudget {
       }
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Single-Process Execution Detail Inspection (Strict Ownership + Redaction)
+// ---------------------------------------------------------------------------
+
+const REDACT_PATTERNS: ReadonlyArray<[RegExp, string]> = [
+  [/(\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[REDACTED]"],
+  [/(\bBasic\s+)[A-Za-z0-9+/=]{8,}/gi, "$1[REDACTED]"],
+  [/\b((?:sk|pk|ghp|gho|ghu|ghs|glpat|xoxb|xoxp|AKIA)[-_A-Za-z0-9]{10,})\b/g, "[REDACTED]"],
+  [
+    /((?:API_KEY|ACCESS_KEY|SECRET_KEY|AUTH_TOKEN|ACCESS_TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|COOKIE|AUTHORIZATION)\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+    "$1[REDACTED]",
+  ],
+];
+
+const SENSITIVE_LOG_PATH_RE =
+  /(?:^|[\\/])(?:\.ssh|\.aws|\.gnupg|\.env(?:\.[^\\/]*)?|keychain|cookies?|secrets?|credentials?|tokens?|passwords?)(?:$|[\\/])|\.(?:pem|key|p12|pfx|jks|keystore)$/i;
+
+const COMMAND_TOOL_NAMES = new Set([
+  "run_command",
+  "runcommand",
+  "bash",
+  "exec",
+  "shell",
+  "command",
+  "execute_command",
+  "run_shell_command",
+  "terminal",
+]);
+
+/** Redacts tokens, passwords, and API keys from process command lines and output tails. */
+export function redactProcessText(raw: string, maxChars = PROCESS_DETAIL_OUTPUT_MAX_BYTES): string {
+  if (!raw) return "";
+  let out = raw;
+  for (const [re, replacement] of REDACT_PATTERNS) {
+    out = out.replace(re, replacement);
+  }
+  return out.length > maxChars ? out.slice(-maxChars) : out;
+}
+
+function parseElapsedSec(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const dayMatch = /^(\d+)-(\d+):(\d+):(\d+)$/.exec(trimmed);
+  if (dayMatch) {
+    return (
+      Number(dayMatch[1]) * SECONDS_PER_DAY +
+      Number(dayMatch[2]) * SECONDS_PER_HOUR +
+      Number(dayMatch[3]) * SECONDS_PER_MINUTE +
+      Number(dayMatch[4])
+    );
+  }
+  const parts = trimmed.split(":").map((p) => Number.parseInt(p, 10));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return undefined;
+  if (parts.length === 3) return parts[0]! * SECONDS_PER_HOUR + parts[1]! * SECONDS_PER_MINUTE + parts[2]!;
+  if (parts.length === 2) return parts[0]! * SECONDS_PER_MINUTE + parts[1]!;
+  if (parts.length === 1) return parts[0]!;
+  return undefined;
+}
+
+export interface ParsedPosixPsDetail {
+  pid: number;
+  ppid: number;
+  state: string;
+  elapsedSec?: number;
+  cpuPct?: number;
+  rssKb?: number;
+  command: string;
+}
+
+/** Parses one line from `ps -o pid=,ppid=,stat=,etime=,%cpu=,rss=,args= -p <pid>`. */
+export function parsePosixPsDetailLine(line: string): ParsedPosixPsDetail | null {
+  const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+([\d.]+)\s+(\d+)\s*(.*)$/.exec(line.trim());
+  if (!m) return null;
+  const pid = Number.parseInt(m[1]!, 10);
+  const ppid = Number.parseInt(m[2]!, 10);
+  const state = m[3]!;
+  const elapsedSec = parseElapsedSec(m[4]!);
+  const cpuPct = Number.parseFloat(m[5]!);
+  const rssKb = Number.parseInt(m[6]!, 10);
+  const command = (m[7] ?? "").trim();
+  if (!Number.isFinite(pid) || pid <= 0) return null;
+  return {
+    pid,
+    ppid: Number.isFinite(ppid) ? ppid : 0,
+    state,
+    ...(elapsedSec !== undefined ? { elapsedSec } : {}),
+    ...(Number.isFinite(cpuPct) ? { cpuPct } : {}),
+    ...(Number.isFinite(rssKb) && rssKb >= 0 ? { rssKb } : {}),
+    command,
+  };
+}
+
+export interface ParsedLsofDetail {
+  cwd?: string;
+  stdioTargets: AgentProcessStdioTarget[];
+}
+
+/** Parses `lsof -n -P -a -p <pid> -d cwd,1,2 -F fn` field output cleanly. */
+export function parseLsofStdioAndCwd(raw: string): ParsedLsofDetail {
+  let currentFd: string | null = null;
+  let cwd: string | undefined;
+  const stdioTargets: AgentProcessStdioTarget[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line) continue;
+    const tag = line[0];
+    const value = line.slice(1).trim();
+    if (tag === "f") {
+      currentFd = value;
+    } else if (tag === "n" && value) {
+      if (currentFd === "cwd" && !cwd) {
+        cwd = value;
+      } else if (currentFd === "1") {
+        stdioTargets.push({ fd: "stdout", target: value });
+      } else if (currentFd === "2") {
+        stdioTargets.push({ fd: "stderr", target: value });
+      }
+    }
+  }
+  return { ...(cwd ? { cwd } : {}), stdioTargets };
+}
+
+/** Returns true only for safe regular non-device, non-sensitive log file paths. */
+export function isReadableRegularLogTarget(targetPath: string): boolean {
+  const t = targetPath.trim();
+  if (!t || (!t.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(t))) return false;
+  if (
+    t.startsWith("/dev/") ||
+    t.startsWith("/proc/") ||
+    t.startsWith("/sys/") ||
+    t.startsWith("pipe:") ||
+    t.startsWith("socket:") ||
+    t.startsWith("anon_inode:") ||
+    t.startsWith("->")
+  ) {
+    return false;
+  }
+  if (SENSITIVE_LOG_PATH_RE.test(t)) return false;
+  return true;
+}
+
+async function readLogFileTailSafe(
+  filePath: string,
+  maxBytes = PROCESS_DETAIL_OUTPUT_MAX_BYTES,
+): Promise<{ text: string; truncated: boolean } | null> {
+  if (!isReadableRegularLogTarget(filePath)) return null;
+  try {
+    const info = await stat(filePath);
+    if (!info.isFile() || info.size <= 0) return null;
+    const readLen = Math.min(info.size, maxBytes);
+    const offset = Math.max(0, info.size - readLen);
+    const fh = await openFile(filePath, "r");
+    try {
+      const buf = Buffer.alloc(readLen);
+      const { bytesRead } = await fh.read(buf, 0, readLen, offset);
+      if (bytesRead <= 0) return null;
+      const rawText = buf.subarray(0, bytesRead).toString("utf8");
+      const text = redactProcessText(rawText, maxBytes);
+      return { text, truncated: info.size > readLen };
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+function extractCommandStringFromToolInput(input: unknown): string {
+  if (typeof input === "string") {
+    const trimmed = input.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        return extractCommandStringFromToolInput(JSON.parse(trimmed));
+      } catch {
+        return trimmed;
+      }
+    }
+    return trimmed;
+  }
+  if (input && typeof input === "object" && !Array.isArray(input)) {
+    const rec = input as Record<string, unknown>;
+    const val =
+      rec.CommandLine ??
+      rec.command ??
+      rec.cmd ??
+      rec.script ??
+      rec.input ??
+      (Array.isArray(rec.argv) ? rec.argv.join(" ") : undefined);
+    if (typeof val === "string") return val.trim();
+  }
+  return "";
+}
+
+function tokenizeProcessNeedle(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/[\s/\\:=,"'`()[\]{};|&]+/)
+    .filter((tok) => tok.length >= 3 && !["node", "bash", "zsh", "sh", "env", "usr", "bin", "opt", "local", "lib", "var", "tmp", "users", "home"].includes(tok));
+}
+
+/**
+ * Correlates a running process with the most relevant recent shell/command tool execution
+ * from ChatUI / Uniflo `ConvEvent[]` when OS stdout is bound to a PTY/pipe rather than a file.
+ */
+export function matchCommandOutputFromEvents(
+  proc: Pick<AgentProcessInfo, "name" | "command" | "pid">,
+  events: readonly ConvEvent[],
+): { output: string; outputSource: string; outputTruncated: boolean } | null {
+  if (!Array.isArray(events) || events.length === 0) return null;
+  const resultByCallId = new Map<string, { output: string; isError: boolean }>();
+  for (const ev of events) {
+    if (ev.kind === "tool_result" && ev.call_id && typeof ev.output === "string") {
+      resultByCallId.set(ev.call_id, { output: ev.output, isError: Boolean(ev.is_error) });
+    }
+  }
+
+  const procTokens = new Set<string>([
+    ...tokenizeProcessNeedle(proc.name),
+    ...tokenizeProcessNeedle(proc.command),
+  ]);
+  if (procTokens.size === 0 && proc.name) {
+    procTokens.add(proc.name.toLowerCase());
+  }
+
+  let best: { score: number; idx: number; toolName: string; cmd: string; output: string } | null = null;
+  for (let i = 0; i < events.length; i += 1) {
+    const ev = events[i]!;
+    if (ev.kind !== "tool_call") continue;
+    const normTool = (ev.name ?? "").trim().split(/[:.]|__/).pop()?.toLowerCase() ?? "";
+    if (!COMMAND_TOOL_NAMES.has(normTool)) continue;
+    const cmdText = extractCommandStringFromToolInput(ev.input);
+    if (!cmdText) continue;
+    const res = ev.call_id ? resultByCallId.get(ev.call_id) : undefined;
+    const cmdLower = cmdText.toLowerCase();
+    let score = 0;
+    if (proc.pid > 0 && cmdLower.includes(String(proc.pid))) score += 8;
+    for (const tok of procTokens) {
+      if (cmdLower.includes(tok)) score += tok.length >= 6 ? 3 : 2;
+    }
+    if (score === 0) continue;
+    if (res && res.output.trim().length > 0) score += 2;
+    if (!best || score > best.score || (score === best.score && i > best.idx)) {
+      best = {
+        score,
+        idx: i,
+        toolName: ev.name || normTool,
+        cmd: cmdText,
+        output: res?.output ?? "",
+      };
+    }
+  }
+
+  if (!best) return null;
+  const header = `$ ${redactProcessText(best.cmd, PROCESS_DETAIL_CMD_MAX_CHARS)}`;
+  const body = best.output.trim()
+    ? redactProcessText(best.output, PROCESS_DETAIL_OUTPUT_MAX_BYTES)
+    : "（命令正在运行中，尚无落盘输出结果）";
+  const combined = `${header}\n\n${body}`;
+  const truncated = best.output.length > PROCESS_DETAIL_OUTPUT_MAX_BYTES;
+  return {
+    output: combined,
+    outputSource: `命令执行记录 · ${best.toolName}`,
+    outputTruncated: truncated,
+  };
+}
+
+export interface InspectProcessDetailOptions {
+  agent: Agent;
+  pid: number;
+  knownProcess?: AgentProcessInfo;
+  allAgentProcesses: readonly AgentProcessInfo[];
+  recentEvents?: readonly ConvEvent[];
+  readTerminalTail?: () => Promise<string>;
+  platform?: NodeJS.Platform;
+}
+
+/**
+ * Collects live process metadata, direct children, listening ports, and redacted execution output
+ * (preferring regular redirected stdout/stderr logs, then matched command tool output, then terminal tail).
+ */
+export async function inspectAgentProcessDetail(
+  opts: InspectProcessDetailOptions,
+): Promise<AgentProcessDetail> {
+  const { agent, pid, knownProcess, allAgentProcesses, recentEvents = [], readTerminalTail } = opts;
+  const plat = opts.platform ?? process.platform;
+  const capturedAt = Date.now();
+
+  let parsedPs: ParsedPosixPsDetail | null = null;
+  let startedAt: string | undefined;
+  let cwd: string | undefined;
+  let stdioTargets: AgentProcessStdioTarget[] = [];
+  let alive = Boolean(knownProcess);
+
+  if (plat === "win32") {
+    try {
+      const psScript = `Get-CimInstance Win32_Process -Filter "ProcessId=${Math.floor(pid)}" | Select-Object ProcessId,ParentProcessId,Name,CommandLine,WorkingSetSize | ConvertTo-Json -Compress`;
+      const { stdout } = await execFileAsync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", psScript],
+        { timeout: PROCESS_DETAIL_CMD_TIMEOUT_MS, maxBuffer: PROCESS_EXEC_MAX_BUFFER_BYTES },
+      );
+      const raw = stdout.trim();
+      if (raw) {
+        const rec = JSON.parse(raw) as Record<string, unknown>;
+        alive = true;
+        const ws = typeof rec.WorkingSetSize === "number" ? Math.round(rec.WorkingSetSize / BYTES_PER_KB) : undefined;
+        parsedPs = {
+          pid: Number(rec.ProcessId ?? pid),
+          ppid: Number(rec.ParentProcessId ?? knownProcess?.ppid ?? 0),
+          state: "R",
+          ...(ws !== undefined ? { rssKb: ws } : {}),
+          command: typeof rec.CommandLine === "string" && rec.CommandLine.trim()
+            ? rec.CommandLine.trim()
+            : knownProcess?.command ?? String(rec.Name ?? ""),
+        };
+      } else {
+        alive = false;
+      }
+    } catch {
+      // Keep knownProcess snapshot fallback
+    }
+  } else {
+    try {
+      const { stdout } = await execFileAsync(
+        "ps",
+        ["-o", "pid=,ppid=,stat=,etime=,%cpu=,rss=,args=", "-p", String(Math.floor(pid))],
+        { timeout: PROCESS_DETAIL_CMD_TIMEOUT_MS, maxBuffer: PROCESS_EXEC_MAX_BUFFER_BYTES },
+      );
+      const line = stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find(Boolean);
+      if (line) {
+        parsedPs = parsePosixPsDetailLine(line);
+        alive = Boolean(parsedPs);
+      } else {
+        alive = false;
+      }
+    } catch {
+      alive = false;
+    }
+
+    if (alive) {
+      try {
+        const { stdout } = await execFileAsync("ps", ["-o", "lstart=", "-p", String(Math.floor(pid))], {
+          timeout: PROCESS_DETAIL_CMD_TIMEOUT_MS,
+          maxBuffer: PROCESS_EXEC_MAX_BUFFER_BYTES,
+        });
+        const lstart = stdout.trim();
+        if (lstart) startedAt = lstart;
+      } catch {
+        // Optional start timestamp
+      }
+
+      if (plat === "linux") {
+        try {
+          cwd = await readlink(`/proc/${Math.floor(pid)}/cwd`);
+        } catch {
+          // ignore
+        }
+        for (const [fdNum, fdName] of [
+          ["1", "stdout"],
+          ["2", "stderr"],
+        ] as const) {
+          try {
+            const target = await readlink(`/proc/${Math.floor(pid)}/fd/${fdNum}`);
+            if (target) stdioTargets.push({ fd: fdName, target });
+          } catch {
+            // ignore
+          }
+        }
+      } else {
+        try {
+          const { stdout } = await execFileAsync(
+            "lsof",
+            ["-n", "-P", "-a", "-p", String(Math.floor(pid)), "-d", "cwd,1,2", "-F", "fn"],
+            { timeout: PROCESS_DETAIL_CMD_TIMEOUT_MS, maxBuffer: PROCESS_EXEC_MAX_BUFFER_BYTES },
+          );
+          const lsof = parseLsofStdioAndCwd(stdout);
+          cwd = lsof.cwd;
+          stdioTargets = lsof.stdioTargets;
+        } catch {
+          // Optional lsof inspection
+        }
+      }
+    }
+  }
+
+  const fullCommand = redactProcessText(
+    parsedPs?.command || knownProcess?.command || knownProcess?.name || `PID ${pid}`,
+    PROCESS_DETAIL_CMD_MAX_CHARS,
+  );
+  const name = knownProcess?.name || basename(fullCommand.split(/\s+/)[0] || "") || `pid-${pid}`;
+  const ppid = parsedPs?.ppid ?? knownProcess?.ppid ?? 0;
+
+  // Direct child processes belonging to this PID inside the agent's process tree
+  const children = allAgentProcesses
+    .filter((p) => p.ppid === pid && p.pid !== pid)
+    .slice(0, PROCESS_DETAIL_MAX_CHILDREN);
+
+  // Listening ports owned by this PID
+  const portSet = new Set<number>(knownProcess?.ports ?? []);
+  for (const lp of agent.listeningPorts ?? []) {
+    if (lp.pid === pid) portSet.add(lp.port);
+  }
+  const ports = [...portSet].sort((a, b) => a - b);
+
+  // Resolve detailed execution output (1: redirected regular log file -> 2: matched command tool output -> 3: terminal tail)
+  let output: string | undefined;
+  let outputSource: string | undefined;
+  let outputTruncated = false;
+
+  const uniqueLogTargets = new Set<string>();
+  for (const st of stdioTargets) {
+    if (!isReadableRegularLogTarget(st.target) || uniqueLogTargets.has(st.target)) continue;
+    uniqueLogTargets.add(st.target);
+    const tail = await readLogFileTailSafe(st.target);
+    if (tail && tail.text.trim()) {
+      output = tail.text;
+      outputSource = `${st.fd} 日志 · ${basename(st.target)}`;
+      outputTruncated = tail.truncated;
+      break;
+    }
+  }
+
+  if (!output && recentEvents.length > 0) {
+    const matched = matchCommandOutputFromEvents({ pid, name, command: fullCommand }, recentEvents);
+    if (matched) {
+      output = matched.output;
+      outputSource = matched.outputSource;
+      outputTruncated = matched.outputTruncated;
+    }
+  }
+
+  if (!output && readTerminalTail && (pid === agent.programPid || ppid === agent.programPid || !alive)) {
+    try {
+      const termTail = (await readTerminalTail()).trim();
+      if (termTail) {
+        output = redactProcessText(termTail, PROCESS_DETAIL_OUTPUT_MAX_BYTES);
+        outputSource = "终端最近输出";
+        outputTruncated = termTail.length > PROCESS_DETAIL_OUTPUT_MAX_BYTES;
+      }
+    } catch {
+      // Optional terminal tail fallback
+    }
+  }
+
+  const safeStdioTargets = stdioTargets.map((st) => ({
+    fd: st.fd,
+    target: redactProcessText(st.target, MAX_TEXT),
+  }));
+
+  return {
+    pid,
+    ppid,
+    name,
+    command: fullCommand,
+    ...(cwd ? { cwd } : {}),
+    ...(parsedPs?.state ?? knownProcess?.state ? { state: parsedPs?.state ?? knownProcess?.state } : {}),
+    ...(parsedPs?.elapsedSec ?? knownProcess?.elapsedSec !== undefined
+      ? { elapsedSec: parsedPs?.elapsedSec ?? knownProcess?.elapsedSec }
+      : {}),
+    ...(startedAt ? { startedAt } : {}),
+    ...(parsedPs?.cpuPct ?? knownProcess?.cpuPct !== undefined
+      ? { cpuPct: parsedPs?.cpuPct ?? knownProcess?.cpuPct }
+      : {}),
+    ...(parsedPs?.rssKb ?? knownProcess?.rssKb !== undefined
+      ? { rssKb: parsedPs?.rssKb ?? knownProcess?.rssKb }
+      : {}),
+    alive,
+    ...(ports.length > 0 ? { ports } : {}),
+    ...(children.length > 0 ? { children } : {}),
+    ...(output ? { output, outputSource, outputTruncated } : {}),
+    ...(safeStdioTargets.length > 0 ? { stdioTargets: safeStdioTargets } : {}),
+    capturedAt,
+  };
 }

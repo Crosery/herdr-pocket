@@ -85,7 +85,7 @@ import { scanAgentSlashCommands } from "./slash.ts";
 import { askAgentBtw } from "./btw.ts";
 import { boundedMap, FS_READ_WIDTH } from "./boundedMap.ts";
 import { nativeTodoEvent, readOmpPlan } from "./nativeTodo.ts";
-import { buildProcessTrees, RuntimeSnapshotBudget, TodoProjection } from "./runtime.ts";
+import { buildProcessTrees, inspectAgentProcessDetail, RuntimeSnapshotBudget, TodoProjection } from "./runtime.ts";
 import {
   PEER_STEER_POST_SEND_SETTLE_MS,
   PeerInbox,
@@ -329,6 +329,9 @@ const MAX_CODEX_SCREEN_PROBES = 4;
  * Runs on each computer: publishes its herdr agents to the relay and answers
  * rpc calls from phones and other computers.
  */
+const HERDR_WINDOW_CLOSED_BACKOFF_MS = 15_000;
+const HERDR_WORKSPACES_REFRESH_TTL_MS = 5_000;
+
 export class Host {
   hc = new HcAdapter();
   herdr = new HerdrAdapter();
@@ -426,6 +429,8 @@ export class Host {
   private herdrSeenDoneKeys = new Set<string>();
   /** Short-lived cache when desktop Herdr window is closed so repeated creates skip redundant IPC failures. */
   private herdrWindowClosedUntil = 0;
+  private lastHerdrWorkspacesAt = 0;
+  private postCreateRefreshInFlight: Promise<void> | null = null;
   private stopped = false;
   private reconnectAttempt = 0;
   /** How often the relay link is pinged; 2 consecutive unanswered pings drop the link cleanly. */
@@ -3833,7 +3838,7 @@ export class Host {
         if (e instanceof NoDesktopApp) {
           // Standalone herdr-core (Windows / servers) without a desktop app.
         } else if (isHerdrWindowClosedError(e)) {
-          this.herdrWindowClosedUntil = Date.now() + 3_000;
+          this.herdrWindowClosedUntil = Date.now() + HERDR_WINDOW_CLOSED_BACKOFF_MS;
           closedWindowFallback = true;
         } else {
           throw new RpcFailure("unsupported", (e as Error).message);
@@ -4356,9 +4361,20 @@ export class Host {
       if (this.opts.readOnly) reason = "这台电脑开了只读模式";
       else if (!this.sources.includes("hc")) reason = "这台电脑没有装桌面 herdr";
       else if (this.hc.terminals.size === 0) await this.hc.list().catch(() => undefined);
-      const herdrWsPromise = this.sources.includes("herdr")
-        ? this.herdr.refreshWorkspaces().catch(() => [])
-        : null;
+      const needsHerdrWsRefresh =
+        this.sources.includes("herdr") &&
+        (this.herdr.workspaces.length === 0 || Date.now() - this.lastHerdrWorkspacesAt >= HERDR_WORKSPACES_REFRESH_TTL_MS);
+      const herdrWsPromise = needsHerdrWsRefresh
+        ? this.herdr
+            .refreshWorkspaces()
+            .then((ws) => {
+              this.lastHerdrWorkspacesAt = Date.now();
+              return ws;
+            })
+            .catch(() => [])
+        : this.sources.includes("herdr")
+          ? Promise.resolve(this.herdr.workspaces)
+          : null;
       try {
         spaces = await this.app.spaces(this.hc.terminals);
       } catch (e) {
@@ -4590,6 +4606,7 @@ export class Host {
         }
       }
       const task = str(p.task, 20_000);
+      const spawnStartedAt = Date.now();
       const r = await this.newTerminal(
         () =>
           this.app.create({
@@ -4609,19 +4626,28 @@ export class Host {
           tabName: str(p.tabName, 60),
         },
       );
+      const hostSpawnMs = Math.max(0, Date.now() - spawnStartedAt);
       const made = {
         agent: agentKey(this.deviceId, "hc", r.terminal),
         space: r.space,
         ...(r.tab ? { tab: r.tab } : {}),
         terminal: r.terminal,
         ...(folder ? { folder: shortHome(folder) ?? folder } : {}),
+        ...(p.includeTiming === true ? { hostSpawnMs } : {}),
       };
-      const refreshPostCreate = () =>
-        Promise.all([this.hc.list(), this.refreshNames()])
+      const refreshPostCreate = () => {
+        if (this.postCreateRefreshInFlight) return this.postCreateRefreshInFlight;
+        const p = Promise.all([this.hc.list(), this.refreshNames()])
           .then(() => {
             this.publishNow();
           })
-          .catch(() => {});
+          .catch(() => {})
+          .finally(() => {
+            if (this.postCreateRefreshInFlight === p) this.postCreateRefreshInFlight = null;
+          });
+        this.postCreateRefreshInFlight = p;
+        return p;
+      };
       if (!task) {
         void refreshPostCreate();
         return made;
@@ -4864,6 +4890,42 @@ export class Host {
       if (binding(this.resolve(p.agent)) !== identity) throw new RpcFailure("not_found", "会话已更换");
       this.publish();
       return this.runtimeView(a);
+    },
+    "agent.process.detail": async (p) => {
+      const pid = typeof p.pid === "number" && Number.isSafeInteger(p.pid) ? p.pid : 0;
+      if (pid <= 1) throw new RpcFailure("bad_request", "无效的进程 PID");
+      const a = this.resolve(p.agent), identity = binding(a);
+      let view = this.runtimeView(a);
+      let knownProcess = view.processes.find((proc) => proc.pid === pid);
+      if (!knownProcess && a.programPid !== pid) {
+        await this.refreshProcessViews();
+        if (binding(this.resolve(p.agent)) !== identity) throw new RpcFailure("not_found", "会话已更换");
+        view = this.runtimeView(a);
+        knownProcess = view.processes.find((proc) => proc.pid === pid);
+      }
+      if (!knownProcess && a.programPid !== pid) {
+        throw new RpcFailure("not_found", "该进程不属于当前实例或已结束");
+      }
+      const recentEvents =
+        a.sessionKey && this.sources.includes("uniflo")
+          ? (await this.uniflo.events(a.sessionKey).catch(() => undefined))?.events ?? []
+          : [];
+      const readTerminalTail = a.localId
+        ? async () =>
+            a.source === "hc"
+              ? await this.hc.snapshotText(a.localId, 160).catch(() => "")
+              : a.source === "herdr" && this.sources.includes("herdr")
+                ? await this.herdr.read(a.localId, 160).then((r) => r.text).catch(() => "")
+                : ""
+        : undefined;
+      return inspectAgentProcessDetail({
+        agent: a,
+        pid,
+        knownProcess,
+        allAgentProcesses: view.processes,
+        recentEvents,
+        readTerminalTail,
+      });
     },
     "agent.models": async (p) => {
       const a = this.resolve(p.agent), key = this.modelReadKey(a);

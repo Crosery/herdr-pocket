@@ -82,6 +82,34 @@ export interface AgentProcessInfo {
   pid: number; ppid: number; name: string; command: string;
   elapsedSec?: number; cpuPct?: number; rssKb?: number; state?: string; ports?: number[];
 }
+export interface AgentProcessStdioTarget {
+  fd: "stdout" | "stderr";
+  target: string;
+}
+export interface AgentProcessDetail {
+  pid: number;
+  ppid: number;
+  name: string;
+  /** Redacted full command line (bounded length). */
+  command: string;
+  cwd?: string;
+  state?: string;
+  elapsedSec?: number;
+  startedAt?: string;
+  cpuPct?: number;
+  rssKb?: number;
+  alive: boolean;
+  ports?: number[];
+  children?: AgentProcessInfo[];
+  /** Redacted stdout/stderr tail or matched command execution output. */
+  output?: string;
+  /** Human-readable label of where `output` was read from (e.g. log file, command result, terminal tail). */
+  outputSource?: string;
+  /** Whether `output` was truncated to fit the wire byte budget. */
+  outputTruncated?: boolean;
+  stdioTargets?: AgentProcessStdioTarget[];
+  capturedAt: number;
+}
 export interface AgentTodoItem {
   id: string; content: string; status: "pending" | "in_progress" | "completed" | "cancelled";
   priority?: string; activeForm?: string;
@@ -1331,8 +1359,8 @@ export interface RpcMethods {
    * isolated Git worktree inside the repo before launching. Shown at once in the desktop app.
    */
   "agent.create": {
-    params: { space?: string; spaceName?: string; tabName?: string; folder?: string; launcher: string; task?: string; worktreeBranch?: string };
-    result: { agent: string; space: string; tab?: string; terminal: string; task?: FirstTask; taskNote?: string; folder?: string };
+    params: { space?: string; spaceName?: string; tabName?: string; folder?: string; launcher: string; task?: string; worktreeBranch?: string; includeTiming?: boolean };
+    result: { agent: string; space: string; tab?: string; terminal: string; task?: FirstTask; taskNote?: string; folder?: string; hostSpawnMs?: number };
   };
   "host.info": {
     params: Record<string, never>;
@@ -1496,6 +1524,8 @@ export interface RpcMethods {
     };
   };
   "agent.runtime": { params: { agent: string }; result: AgentRuntimeInfo };
+  /** Detailed live telemetry and redacted stdout/stderr or matched command output for one process owned by an agent. */
+  "agent.process.detail": { params: { agent: string; pid: number }; result: AgentProcessDetail };
   /** Fast Cmd+K deep search across live/recent conversation transcripts (`rg` + scoped Uniflo) and active workspace files (`fd` + `fzf`). */
   "palette.search": {
     params: { q: string; scope?: "all" | "content" | "files"; limit?: number; agentKeys?: string[] };

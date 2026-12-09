@@ -1,7 +1,7 @@
 {
   "name": "@herdr-pocket/desktop",
   "private": true,
-  "version": "0.3.13-beta.1",
+  "version": "0.3.13-beta.2",
   "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {

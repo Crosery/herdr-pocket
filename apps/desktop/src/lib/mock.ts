@@ -2642,6 +2642,30 @@ export const mockApi = {
       };
     }
     if (method === "agent.runtime") return DEMO_AGENTS.find((a) => a.key === params?.agent)?.runtime ?? { processes: [] };
+    if (method === "agent.process.detail") {
+      const ag = DEMO_AGENTS.find((a) => a.key === params?.agent);
+      const procs = ag?.runtime?.processes ?? [];
+      const pid = Number(params?.pid ?? 0);
+      const proc = procs.find((p) => p.pid === pid) ?? procs[0];
+      return {
+        pid: proc?.pid ?? pid,
+        ppid: proc?.ppid ?? 1,
+        name: proc?.name ?? "node",
+        command: proc?.command ?? "node --watch",
+        cwd: ag?.cwd ?? "~/work/demo-app",
+        state: proc?.state ?? "S",
+        elapsedSec: proc?.elapsedSec ?? 120,
+        cpuPct: proc?.cpuPct ?? 1.8,
+        rssKb: proc?.rssKb ?? 98_304,
+        alive: true,
+        ports: proc?.ports ?? [],
+        children: procs.filter((p) => p.ppid === (proc?.pid ?? pid)),
+        output: `$ ${proc?.command ?? "node --watch"}\n\n[ready] Process PID ${proc?.pid ?? pid} healthy · listening and processing requests\n[info] 0 errors · memory steady`,
+        outputSource: "演示进程输出 · stdout",
+        outputTruncated: false,
+        capturedAt: Date.now(),
+      };
+    }
     if (method === "palette.search") {
       const q = String(params?.q ?? "").trim().toLowerCase();
       if (!q) return { contentHits: [], fileHits: [], engine: "fd+fzf+rg", tookMs: 4 };

@@ -3102,13 +3102,18 @@
 .v3-panel-btn.has-hint,
 .v3-status-btn.has-hint,
 .v3-foot-row.has-hint,
+.composer-card.has-hint,
 .composer-model-btn.has-hint,
+.composer-hud-pill.has-hint,
+.composer-stop-btn.has-hint,
 .segmented.has-hint,
 .v3-block-head.has-hint {
   position: relative;
 }
 
-.composer-model-btn.has-hint {
+.composer-model-btn.has-hint,
+.composer-hud-pill.has-hint,
+.composer-stop-btn.has-hint {
   overflow: visible;
 }
 
@@ -3370,9 +3375,17 @@
   pointer-events: none;
 }
 
+:root[data-shortcut-hints="Mod"] .v3-tab.active:has(.v3-spatial-hint[data-chord="Mod+Shift"]:not(.hide-on-bare-mod)) .v3-tab-x,
 :root[data-shortcut-hints="Mod+Shift"] .v3-tab.active:has(.v3-spatial-hint[data-chord="Mod+Shift"]) .v3-tab-x {
   opacity: 0;
   pointer-events: none;
+}
+
+.composer-hud-pill.has-hint,
+.composer-stop-btn.has-hint,
+.v3-block-head .v3-icon-btn.has-hint {
+  position: relative;
+  overflow: visible;
 }
 
 /*
@@ -3382,8 +3395,10 @@
  * and overhang into sibling buttons, portal bars, pane headers, and docked PiP cards.
  */
 .v3-brand .v3-icon-btn.has-hint > .v3-spatial-hint,
+.v3-block-head .v3-icon-btn.has-hint > .v3-spatial-hint,
 .v3-tabs-new-group .v3-icon-btn.has-hint > .v3-spatial-hint,
 .v3-pane-actions .v3-icon-btn.has-hint > .v3-spatial-hint,
+.composer-stop-btn.has-hint > .v3-spatial-hint,
 .detail-toolbar .has-hint:not(.segmented) > .v3-spatial-hint {
   top: 50%;
   left: 50%;
@@ -3412,34 +3427,47 @@
 }
 
 .composer-model-btn.has-hint > .v3-spatial-hint {
-  top: 50%;
-  left: 14.5px;
+  bottom: calc(100% + 4px);
+  top: auto;
+  left: 50%;
   right: auto;
-  bottom: auto;
   min-width: 16px;
   height: 16px;
-  padding: 0 3.5px;
-  transform: translate(-50%, -50%) scale(0.92);
+  padding: 0 4px;
+  transform: translateX(-50%) scale(0.92);
+}
+
+:root[data-shortcut-hints="Mod+Alt"] .composer-model-btn.has-hint > .v3-spatial-hint[data-chord="Mod+Alt"]:not([data-wide-alt="1"]) {
+  top: 50%;
+  bottom: auto;
+  left: 14.5px;
+  transform: translate(-50%, -50%) scale(1);
 }
 
 @container composer (max-width: 280px) {
-  .composer-effort-btn.has-hint > .v3-spatial-hint {
+  :root[data-shortcut-hints="Mod+Alt"] .composer-effort-btn.has-hint > .v3-spatial-hint[data-chord="Mod+Alt"]:not([data-wide-alt="1"]) {
     left: 50%;
   }
 }
 
 @container composer (max-width: 235px) {
-  .composer-model-btn.has-hint > .v3-spatial-hint {
+  :root[data-shortcut-hints="Mod+Alt"] .composer-model-btn.has-hint > .v3-spatial-hint[data-chord="Mod+Alt"]:not([data-wide-alt="1"]) {
     left: 50%;
   }
 }
 
-:root[data-shortcut-hints="Mod"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint, .composer-model-btn.has-hint, .detail-toolbar .has-hint:not(.segmented)) > .v3-spatial-hint[data-chord^="Mod"],
-:root[data-shortcut-hints="Mod+Shift"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint, .composer-model-btn.has-hint, .detail-toolbar .has-hint:not(.segmented)) > .v3-spatial-hint:is([data-chord="Mod+Shift"], [data-chord="Mod+Alt+Shift"]),
-:root[data-shortcut-hints="Mod+Alt"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint, .composer-model-btn.has-hint, .detail-toolbar .has-hint:not(.segmented)) > .v3-spatial-hint:is([data-chord="Mod+Alt"], [data-chord="Mod+Alt+Shift"]),
-:root[data-shortcut-hints="Mod+Alt+Shift"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint, .composer-model-btn.has-hint, .detail-toolbar .has-hint:not(.segmented)) > .v3-spatial-hint[data-chord="Mod+Alt+Shift"] {
+:root[data-shortcut-hints="Mod"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-block-head .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint, .composer-stop-btn.has-hint, .detail-toolbar .has-hint:not(.segmented)) > .v3-spatial-hint[data-chord^="Mod"],
+:root[data-shortcut-hints="Mod+Shift"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-block-head .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint, .composer-stop-btn.has-hint, .detail-toolbar .has-hint:not(.segmented)) > .v3-spatial-hint:is([data-chord="Mod+Shift"], [data-chord="Mod+Alt+Shift"]),
+:root[data-shortcut-hints="Mod+Alt"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-block-head .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint, .composer-stop-btn.has-hint, .detail-toolbar .has-hint:not(.segmented)) > .v3-spatial-hint:is([data-chord="Mod+Alt"], [data-chord="Mod+Alt+Shift"]),
+:root[data-shortcut-hints="Mod+Alt+Shift"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-block-head .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint, .composer-stop-btn.has-hint, .detail-toolbar .has-hint:not(.segmented)) > .v3-spatial-hint[data-chord="Mod+Alt+Shift"] {
   opacity: 1;
   transform: translate(-50%, -50%) scale(1);
+}
+
+:root[data-shortcut-hints="Mod"] .composer-model-btn.has-hint > .v3-spatial-hint[data-chord^="Mod"],
+:root[data-shortcut-hints="Mod+Alt"] .composer-model-btn.has-hint > .v3-spatial-hint[data-chord="Mod+Alt"][data-wide-alt="1"] {
+  opacity: 1;
+  transform: translateX(-50%) scale(1);
 }
 
 /* Non-macOS wide chips (e.g. Shift+G / Alt+B / Alt+W) tuck into the clear channel below the button instead of overflowing into label text. */
@@ -3488,10 +3516,10 @@
 }
 
 /* Fade underlying icon cleanly only when an in-place compact hint is actively shown inside that control. */
-:root[data-shortcut-hints="Mod"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint):has(> .v3-spatial-hint[data-chord^="Mod"]:not(.hide-on-bare-mod):not([data-wide-mod="1"])) > :is(svg, .term-attn-dot),
-:root[data-shortcut-hints="Mod+Shift"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint):has(> .v3-spatial-hint:is([data-chord="Mod+Shift"], [data-chord="Mod+Alt+Shift"]):not([data-wide-shift="1"])) > :is(svg, .term-attn-dot),
-:root[data-shortcut-hints="Mod+Alt"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint):has(> .v3-spatial-hint:is([data-chord="Mod+Alt"], [data-chord="Mod+Alt+Shift"]):not([data-wide-alt="1"])) > :is(svg, .term-attn-dot),
-:root[data-shortcut-hints="Mod+Alt+Shift"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint):has(> .v3-spatial-hint[data-chord="Mod+Alt+Shift"]:not([data-wide-alt-shift="1"])) > :is(svg, .term-attn-dot) {
+:root[data-shortcut-hints="Mod"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-block-head .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint, .composer-stop-btn.has-hint):has(> .v3-spatial-hint[data-chord^="Mod"]:not(.hide-on-bare-mod):not([data-wide-mod="1"])) > :is(svg, .term-attn-dot),
+:root[data-shortcut-hints="Mod+Shift"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-block-head .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint):has(> .v3-spatial-hint:is([data-chord="Mod+Shift"], [data-chord="Mod+Alt+Shift"]):not([data-wide-shift="1"])) > :is(svg, .term-attn-dot),
+:root[data-shortcut-hints="Mod+Alt"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-block-head .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint):has(> .v3-spatial-hint:is([data-chord="Mod+Alt"], [data-chord="Mod+Alt+Shift"]):not([data-wide-alt="1"])) > :is(svg, .term-attn-dot),
+:root[data-shortcut-hints="Mod+Alt+Shift"] :is(.v3-brand .v3-icon-btn.has-hint, .v3-block-head .v3-icon-btn.has-hint, .v3-tabs-new-group .v3-icon-btn.has-hint, .v3-tabs-right .v3-panel-btn.has-hint, .v3-pane-actions .v3-icon-btn.has-hint):has(> .v3-spatial-hint[data-chord="Mod+Alt+Shift"]:not([data-wide-alt-shift="1"])) > :is(svg, .term-attn-dot) {
   opacity: 0.12;
   transition: opacity 110ms ease-out;
 }
@@ -3504,6 +3532,145 @@
 :root[data-shortcut-hints="Mod"] .detail-toolbar .has-hint:not(.segmented):has(> .v3-spatial-hint[data-chord^="Mod"]:not(.hide-on-bare-mod)) svg {
   opacity: 0.12;
   transition: opacity 110ms ease-out;
+}
+
+/* Complete grouped cheat sheet floating above the 28px chord HUD rail while holding ⌘ / Ctrl. */
+.v3-chord-sheet {
+  position: fixed;
+  left: var(--v3-sidebar-effective, 0px);
+  right: 0;
+  bottom: 36px;
+  z-index: 60;
+  pointer-events: none;
+  display: flex;
+  justify-content: center;
+  padding: 0 14px;
+  animation: v3ChordSheetIn 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes v3ChordSheetIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.v3-chord-sheet-card {
+  width: 100%;
+  max-width: 880px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 13px 11px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--line-pink) 42%, var(--v3-border));
+  background: color-mix(in srgb, var(--surface) 92%, var(--v3-bg));
+  backdrop-filter: blur(14px);
+  box-shadow: 0 10px 30px rgba(24, 14, 22, 0.14);
+  color: var(--v3-fg);
+}
+
+:root[data-theme="dark"] .v3-chord-sheet-card {
+  background: color-mix(in srgb, var(--surface) 94%, var(--v3-bg));
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.44);
+}
+
+.v3-chord-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--v3-border);
+}
+
+.v3-chord-sheet-title {
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.v3-chord-sheet-count {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 700;
+}
+
+.v3-chord-sheet-layers {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  color: var(--v3-dim);
+}
+
+.v3-chord-layer-count {
+  font-size: calc(10px * var(--ts, 1));
+  opacity: 0.72;
+}
+
+.v3-chord-sheet-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px 14px;
+}
+
+.v3-chord-sheet-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.v3-chord-sheet-cat {
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--faint);
+  letter-spacing: 0.02em;
+}
+
+.v3-chord-sheet-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.v3-chord-sheet-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--ink);
+}
+
+.v3-chord-sheet-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .v3-chord-sheet {
+    animation: none;
+  }
+}
+
+html[data-app-focused="false"] .v3-chord-sheet,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .v3-chord-sheet {
+  animation: none !important;
 }
 
 .v3-chord-hud {

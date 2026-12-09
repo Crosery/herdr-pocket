@@ -74,6 +74,7 @@ export const SAFE_AGAIN = new Set<RpcMethod>([
   "agent.seen",
   "agent.ports",
   "agent.runtime",
+  "agent.process.detail",
   "palette.search",
   "files.list",
   "files.read",
@@ -163,6 +164,7 @@ export const WEBRTC_FAST_LANE_METHODS = new Set<RpcMethod>([
   "folders.list",
   "palette.search",
   "agent.runtime",
+  "agent.process.detail",
   "agent.ports",
 ]);
 

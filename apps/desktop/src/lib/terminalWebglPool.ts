@@ -1,7 +1,7 @@
 export const MAX_WEBGL_POOL = 14;
 export const MAX_MOBILE_WEBGL_POOL = 2;
 export const MAX_IDLE_WARM_SLOTS = 3;
-export const IDLE_WARM_DECAY_MS = 45_000;
+export const IDLE_WARM_DECAY_MS = 15_000;
 
 /**
  * Mobile / H5 / HarmonyOS GPUs hit context limits at 2–4 WebGL contexts;

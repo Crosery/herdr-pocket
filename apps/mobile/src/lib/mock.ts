@@ -995,6 +995,31 @@ export function mockLink(): Link {
           publish();
           return { ok: true };
         case "agent.runtime": return agents.find((a) => a.key === p.agent)?.runtime ?? { processes: [] };
+        case "agent.process.detail": {
+          const ap = (params ?? {}) as { agent?: string; pid?: number };
+          const hit = agents.find((a) => a.key === ap.agent);
+          const procs = hit?.runtime?.processes ?? [];
+          const pid = Number(ap.pid ?? 0);
+          const proc = procs.find((item) => item.pid === pid) ?? procs[0];
+          return {
+            pid: proc?.pid ?? pid,
+            ppid: proc?.ppid ?? 1,
+            name: proc?.name ?? "node",
+            command: proc?.command ?? "node --watch",
+            cwd: hit?.cwd ?? "~/work/demo-app",
+            state: proc?.state ?? "S",
+            elapsedSec: proc?.elapsedSec ?? 120,
+            cpuPct: proc?.cpuPct ?? 1.8,
+            rssKb: proc?.rssKb ?? 98_304,
+            alive: true,
+            ports: proc?.ports ?? [],
+            children: procs.filter((item) => item.ppid === (proc?.pid ?? pid)),
+            output: `$ ${proc?.command ?? "node --watch"}\n\n[ready] Process PID ${proc?.pid ?? pid} healthy`,
+            outputSource: "演示进程输出 · stdout",
+            outputTruncated: false,
+            capturedAt: Date.now(),
+          };
+        }
         case "palette.search": return { contentHits: [], fileHits: [], engine: "mock", tookMs: 1 };
         case "agent.ports": {
           const ap = (params ?? {}) as { agent?: string; action?: "list" | "stop"; pid?: number; port?: number };
