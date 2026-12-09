@@ -91,6 +91,11 @@ import {
   type DualLogEntry,
 } from "./dualLogs.ts";
 import {
+  PEER_INTERRUPT_POLL_INTERVAL_MS,
+  PEER_INTERRUPT_SETTLE_POLLS,
+  resolvePeerDeliveryFlags,
+} from "./peers.ts";
+import {
   MAX_SPLIT_PANES,
   ONE_PANE,
   SPATIAL_ERROR_CODES,
@@ -1688,11 +1693,11 @@ function printAgentsHelp(ctx: OutputContext): void {
         "hrp where",
         "hrp agents find <text>",
         "hrp agents read TARGET [--view terminal|thread] [--lines N] [--max-bytes B] [--before CURSOR]",
-        "hrp agents tell [--queue] [--interrupt] [--wait] <agent-key> <text>",
+        "hrp agents tell [--mode auto|steer|restart|queue] [--interrupt|--restart] [--queue] [--wait] <agent-key> <text>",
         "hrp agents reply <message-id> <text>",
         "hrp agents receipt <message-id>",
         "hrp agents [list] [--all] [--device <name|id>]",
-        "hrp agents send <device>/<agent> <text...>",
+        "hrp agents send [--mode auto|steer|restart|queue] [--interrupt|--restart] [--queue] <device>/<agent> <text...>",
         "hrp agents keys <device>/<agent> <key...>",
         "hrp agents stop <device>/<agent> [--kill]",
       ],
@@ -1703,10 +1708,10 @@ function printAgentsHelp(ctx: OutputContext): void {
     "usage:",
     "  hrp where | hrp agents find <text>",
     "  hrp agents read TARGET [--view terminal|thread] [--lines N] [--max-bytes B] [--before CURSOR]",
-    "  hrp agents tell [--queue] [--interrupt] [--wait] <agent-key> <text>  (auto-steers busy peers mid-turn; --queue waits until turn ends)",
+    "  hrp agents tell [--mode auto|steer|restart|queue] [--interrupt|--restart] [--queue] [--wait] <agent-key> <text>  (auto-steers busy peers mid-turn; --interrupt/--mode restart interrupts & sends immediately; --queue waits until turn ends)",
     "  hrp agents reply <message-id> <text> | hrp agents receipt <message-id>",
     "  hrp agents [list] [--all] [--device <name|id>] [--json|--ai|--human]",
-    "  hrp agents send <device>/<agent> <text...>",
+    "  hrp agents send [--mode auto|steer|restart|queue] [--interrupt|--restart] [--queue] <device>/<agent> <text...>",
     "  hrp agents keys <device>/<agent> <key...>",
     "  hrp agents stop <device>/<agent> [--kill]",
   ];
@@ -2026,7 +2031,10 @@ async function peerCommand(
       args: extracted.rest,
       allowPositionals: true,
       options: {
+        mode: { type: "string", short: "m" },
         interrupt: { type: "boolean" },
+        restart: { type: "boolean" },
+        steer: { type: "boolean" },
         queue: { type: "boolean" },
         wait: { type: "boolean" },
         help: { type: "boolean", short: "h", default: false },
@@ -2115,12 +2123,24 @@ async function peerCommand(
     return emit(await callLocalPeerControl(ctx, cmdName, "status", { id: target, includeMeta: true }));
   }
   if (!words.length) failCtx(ctx, cmdName, "usage", "missing peer message text", EXIT_USAGE);
+  let deliveryFlags: ReturnType<typeof resolvePeerDeliveryFlags>;
+  try {
+    deliveryFlags = resolvePeerDeliveryFlags({
+      mode: values.mode,
+      interrupt: values.interrupt,
+      restart: values.restart,
+      steer: values.steer,
+      queue: values.queue,
+    });
+  } catch (err) {
+    failCtx(ctx, cmdName, "usage", (err as Error).message, EXIT_USAGE, ["hrp agents --help"]);
+  }
   const result = await callLocalPeerControl(ctx, cmdName, action, {
     target,
     id: target,
     text: words.join(" "),
-    interrupt: values.interrupt,
-    ...(action === "tell" && values.queue ? { queueOnly: true } : {}),
+    ...(deliveryFlags.interrupt ? { interrupt: true } : {}),
+    ...(action === "tell" && deliveryFlags.queueOnly ? { queueOnly: true } : {}),
   });
   if (values.wait && action === "tell") {
     const deadline = performance.now() + PEER_WAIT_MS;
@@ -2135,11 +2155,37 @@ async function peerCommand(
   return emit(result);
 }
 
+function hasPeerSendFlag(args: readonly string[]): boolean {
+  for (const a of args) {
+    if (a === "--") break;
+    if (
+      a === "--interrupt" ||
+      a === "--restart" ||
+      a === "--steer" ||
+      a === "--queue" ||
+      a === "--wait" ||
+      a === "--mode" ||
+      a === "-m" ||
+      a.startsWith("--mode=")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function agentsCommand(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
   const first = argv[0];
   if (first === "self") return peerCommand("where", argv.slice(1), leadingFlags, "agents self");
   if (first && ["find", "tell", "reply", "receipt"].includes(first)) return peerCommand(first, argv.slice(1), leadingFlags);
-  if (first === "send" && ["--interrupt", "--wait", "--queue"].includes(argv[1] ?? "")) return peerCommand("tell", argv.slice(1), leadingFlags);
+  if (first === "send") {
+    const sendArgs = argv.slice(1);
+    const hint = selfHintFromEnv();
+    const hasPeerSelf = Boolean(hint.terminal || hint.session || hint.pane);
+    if (hasPeerSelf && hasPeerSendFlag(sendArgs)) {
+      return peerCommand("tell", sendArgs, leadingFlags);
+    }
+  }
   if (first === "read" || first === "send" || first === "keys" || first === "stop") {
     return talk(first, argv.slice(1), leadingFlags);
   }
@@ -2540,6 +2586,11 @@ async function talk(cmd: "read" | "send" | "keys" | "stop", argv: string[], lead
         view: { type: "string" },
         "max-bytes": { type: "string" },
         before: { type: "string" },
+        mode: { type: "string", short: "m" },
+        interrupt: { type: "boolean", default: false },
+        restart: { type: "boolean", default: false },
+        steer: { type: "boolean", default: false },
+        queue: { type: "boolean", default: false },
         kill: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -2692,19 +2743,43 @@ async function talk(cmd: "read" | "send" | "keys" | "stop", argv: string[], lead
   const s = await state();
   const d = s.devices.find((x) => x.id === devName) ?? s.devices.find((x) => x.name === devName);
   if (!d) failCtx(ctx, `agents ${cmd}`, "not_found", `no device "${devName}". Try \`hrp devices\`.`, EXIT_FAIL, ["hrp devices"]);
-  if (d.id === s.deviceId) {
-    failCtx(ctx, `agents ${cmd}`, "local_target", "that is this computer: use `hc read/send/keys` directly.", EXIT_FAIL);
-  }
   const agent = `${d.id}/${local.includes(":") ? local : `hc:${local}`}`;
   let method: RpcMethod;
   let params: unknown;
+  let interrupted = false;
   if (cmd === "read") {
     method = "terminal.read";
     params = { agent, lines: Number(values.lines ?? DEFAULT_TERMINAL_READ_LINES) };
   } else if (cmd === "send") {
     if (!words.length) failCtx(ctx, "agents send", "usage", "nothing to send", EXIT_USAGE);
+    let deliveryFlags: ReturnType<typeof resolvePeerDeliveryFlags>;
+    try {
+      deliveryFlags = resolvePeerDeliveryFlags({
+        mode: values.mode,
+        interrupt: values.interrupt,
+        restart: values.restart,
+        steer: values.steer,
+        queue: values.queue,
+      });
+    } catch (err) {
+      failCtx(ctx, "agents send", "usage", (err as Error).message, EXIT_USAGE, ["hrp agents --help"]);
+    }
+    if (deliveryFlags.interrupt) {
+      await callRemote(d.id, "terminal.interrupt", { agent });
+      interrupted = true;
+      for (let poll = 0; poll < PEER_INTERRUPT_SETTLE_POLLS; poll += 1) {
+        const latest = await state().catch(() => null);
+        const live = latest?.agents.find((x) => x.key === agent);
+        if (!live || live.status !== "working") break;
+        await new Promise((r) => setTimeout(r, PEER_INTERRUPT_POLL_INTERVAL_MS));
+      }
+    }
     method = "terminal.send";
-    params = { agent, text: words.join(" ") };
+    params = {
+      agent,
+      text: words.join(" "),
+      ...(deliveryFlags.queueOnly || deliveryFlags.interrupt ? {} : { delivery: "steer" as const }),
+    };
   } else if (cmd === "keys") {
     if (!words.length) failCtx(ctx, "agents keys", "usage", "give at least one key", EXIT_USAGE);
     method = "terminal.keys";
@@ -2715,7 +2790,7 @@ async function talk(cmd: "read" | "send" | "keys" | "stop", argv: string[], lead
   }
   const result = (await callRemote(d.id, method, params)) as { text?: string; report?: string };
   if (ctx.mode === "json") {
-    printJsonEnvelope(`agents ${cmd}`, { target, deviceId: d.id, agent, method, result });
+    printJsonEnvelope(`agents ${cmd}`, { target, deviceId: d.id, agent, method, ...(interrupted ? { interrupted: true } : {}), result });
     return;
   }
   if (cmd === "read") {
@@ -2723,7 +2798,7 @@ async function talk(cmd: "read" | "send" | "keys" | "stop", argv: string[], lead
   } else if (cmd === "stop") {
     console.log(values.kill ? `✓ killed ${target}` : `✓ interrupted ${target}${result?.report ? ` (${result.report})` : ""}`);
   } else {
-    console.log("✓ sent");
+    console.log(interrupted ? "✓ interrupted & sent" : "✓ sent");
   }
 }
 

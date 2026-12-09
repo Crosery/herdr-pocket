@@ -147,6 +147,8 @@ const EMPTY_CAPTURED: CapturedCommandEntry[] = [];
 const EMPTY_INJECTED: InjectedTerminalRecord[] = [];
 const DRAIN_COOLDOWN_MS = 3500;
 const STEER_SETTLE_MS = 180;
+const INTERRUPT_SETTLE_POLL_MS = 60;
+const INTERRUPT_SETTLE_MAX_MS = 1_200;
 const INJECTED_TERMINAL_TTL_MS = 15_000;
 const INTERRUPTED_SEND_ERROR = "应用重启前发送中断，点击可重试";
 
@@ -982,6 +984,26 @@ async function fastInterruptAgent(agent: Pick<Agent, "key" | "deviceId"> & Parti
   await rpcCall(agent.deviceId, "terminal.interrupt", { agent: agent.key }).catch(() => {});
 }
 
+/**
+ * After interrupting a busy turn, waits cleanly for `liveStore` to observe the target exit
+ * `"working"` (exiting immediately once settled instead of blindly sending into an unwinding tool),
+ * falling back to `STEER_SETTLE_MS` when the agent is not yet tracked in `liveStore`.
+ */
+async function awaitInterruptSettle(agentKey: string): Promise<void> {
+  const findLive = () => allAgents(liveStore.get().agents).find((a) => a.key === agentKey);
+  const initial = findLive();
+  if (!initial) {
+    await waitMs(STEER_SETTLE_MS);
+    return;
+  }
+  const deadline = Date.now() + INTERRUPT_SETTLE_MAX_MS;
+  while (Date.now() < deadline) {
+    const live = findLive();
+    if (!live || live.status !== "working") return;
+    await waitMs(INTERRUPT_SETTLE_POLL_MS);
+  }
+}
+
 export async function interruptAndSendQueuedPrompt(
   agent: Pick<Agent, "key" | "deviceId" | "status"> & Partial<Pick<Agent, "source" | "localId">>,
   id: string,
@@ -996,7 +1018,7 @@ export async function interruptAndSendQueuedPrompt(
     updateOutgoing(agent.key, (list) => [...list, entry]);
     if (agent.status === "working") {
       await fastInterruptAgent(agent);
-      await waitMs(STEER_SETTLE_MS);
+      await awaitInterruptSettle(agent.key);
     }
     await deliverOutgoing(entry, "interrupt");
   } finally {
@@ -1022,7 +1044,7 @@ export async function interruptComposerNow(
     updateOutgoing(agent.key, (list) => [...list, entry]);
     if (agent.status === "working") {
       await fastInterruptAgent(agent);
-      await waitMs(STEER_SETTLE_MS);
+      await awaitInterruptSettle(agent.key);
     }
     return await deliverOutgoing(entry, "interrupt");
   } finally {

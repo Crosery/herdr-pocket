@@ -7,7 +7,6 @@ import {
   ChevronUp,
   Circle,
   ExternalLink,
-  ListChecks,
   Loader2,
   XCircle,
 } from "lucide-react";
@@ -486,16 +485,103 @@ export function formatProcessCpu(cpuPct?: number): string | null {
   return `${rounded}%`;
 }
 
+export const RADIAL_RING_RADIUS = 5.6;
+export const RADIAL_RING_CIRCUMFERENCE = Number((2 * Math.PI * RADIAL_RING_RADIUS).toFixed(2));
+const RADIAL_RING_INDETERMINATE_DASH = "11 25";
+const RADIAL_RING_ORBIT_DASH = "9 27";
+const RADIAL_RING_MIN_VISIBLE_PCT = 6;
+
+/**
+ * Compact SVG radial progress ring rendered directly to the LEFT of `N/M` task counters.
+ * Replaces awkward horizontal underline bars with a clean, animated circular indicator:
+ * - Live `0/N`: continuous GPU-composited orbital arc (`rt-pin-spin`)
+ * - Live partial `k/N`: determinate progress stroke + subtle live orbiting rim
+ * - All done `N/N`: crisp filled mint ring + checkmark
+ * - Paused/pending: calm static radial progress arc
+ */
+export function RadialTodoRing({
+  size = 14,
+  pct,
+  live,
+  done,
+  indeterminate,
+  arcClassName,
+  className,
+}: {
+  size?: number;
+  pct: number;
+  live: boolean;
+  done: boolean;
+  indeterminate?: boolean;
+  arcClassName?: string;
+  className?: string;
+}) {
+  const clampedPct = Math.max(0, Math.min(100, pct));
+  const visiblePct = done ? 100 : clampedPct > 0 ? Math.max(RADIAL_RING_MIN_VISIBLE_PCT, clampedPct) : 0;
+  const dashOffset = Number((RADIAL_RING_CIRCUMFERENCE * (1 - visiblePct / 100)).toFixed(2));
+  const toneCls = done ? " is-done" : live ? " is-live" : "";
+  const indetCls = indeterminate ? " is-indeterminate" : "";
+  const arcExtra = arcClassName ? ` ${arcClassName}` : "";
+
+  return (
+    <span className={`rt-radial-ring${toneCls}${indetCls}${className ? ` ${className}` : ""}`} aria-hidden>
+      <svg className="rt-radial-svg" viewBox="0 0 16 16" width={size} height={size}>
+        <circle className="rt-radial-track" cx="8" cy="8" r={RADIAL_RING_RADIUS} />
+        {indeterminate ? (
+          <circle
+            className={`rt-radial-arc rt-pin-spin${toneCls}${indetCls}${arcExtra}`}
+            cx="8"
+            cy="8"
+            r={RADIAL_RING_RADIUS}
+            strokeDasharray={RADIAL_RING_INDETERMINATE_DASH}
+            strokeDashoffset={0}
+          />
+        ) : (
+          <>
+            <circle
+              className={`rt-radial-arc${toneCls}${arcExtra}`}
+              cx="8"
+              cy="8"
+              r={RADIAL_RING_RADIUS}
+              strokeDasharray={RADIAL_RING_CIRCUMFERENCE}
+              strokeDashoffset={dashOffset}
+            />
+            {live && !done ? (
+              <circle
+                className="rt-radial-orbit rt-pin-spin"
+                cx="8"
+                cy="8"
+                r={RADIAL_RING_RADIUS}
+                strokeDasharray={RADIAL_RING_ORBIT_DASH}
+                strokeDashoffset={0}
+              />
+            ) : null}
+          </>
+        )}
+        {done ? (
+          <path
+            className="rt-radial-check"
+            d="M5.4 8.2L7.25 10.05L10.7 6.3"
+            fill="none"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        ) : null}
+      </svg>
+    </span>
+  );
+}
+
 export function renderTodoStatusIcon(status: AgentTodoStatus) {
   switch (status) {
     case "completed":
-      return <CheckCircle2 size={13} className="rt-todo-ic is-done" aria-hidden />;
+      return <CheckCircle2 size={14} className="rt-todo-ic is-done" aria-hidden />;
     case "in_progress":
-      return <Loader2 size={13} className="rt-todo-ic is-active spin" aria-hidden />;
+      return <Loader2 size={14} className="rt-todo-ic is-active rt-pin-spin spin" aria-hidden />;
     case "cancelled":
-      return <XCircle size={13} className="rt-todo-ic is-cancelled" aria-hidden />;
+      return <XCircle size={14} className="rt-todo-ic is-cancelled" aria-hidden />;
     default:
-      return <Circle size={13} className="rt-todo-ic is-pending" aria-hidden />;
+      return <Circle size={14} className="rt-todo-ic is-pending" aria-hidden />;
   }
 }
 
@@ -657,14 +743,14 @@ export function ChatRuntimePinBar({
           {hasTodos ? (
             <>
               <span className={`rt-pin-pill is-todo${isLiveRunning ? " is-live" : allTodosDone ? " is-done" : ""}`}>
-                {isLiveRunning ? (
-                  <Loader2 size={11.5} className="rt-pin-spin spin" aria-hidden />
-                ) : allTodosDone ? (
-                  <CheckCircle2 size={11.5} aria-hidden />
-                ) : (
-                  <ListChecks size={11.5} aria-hidden />
-                )}
-                <span>任务</span>
+                <RadialTodoRing
+                  size={14}
+                  pct={pct}
+                  live={isLiveRunning}
+                  done={allTodosDone}
+                  indeterminate={isIndeterminateProgress}
+                />
+                <span className="rt-pin-label">任务</span>
                 <span className="rt-pin-roll-viewport mono num">
                   <span key={countSignature} className="rt-pin-roll-item">
                     {countSignature}
@@ -687,8 +773,8 @@ export function ChatRuntimePinBar({
           ) : null}
 
           {hasProcesses ? (
-            <span className={`rt-pin-pill is-proc${hasTodos ? " is-subtle" : ""}`}>
-              <Activity size={11.5} aria-hidden />
+            <span className={`rt-pin-pill is-proc is-running${hasTodos ? " is-subtle" : ""}`}>
+              <Activity size={11.5} className="rt-ic-live-proc" aria-hidden />
               <span>进程</span>
               <span className="rt-pin-roll-viewport mono num">
                 <span key={processes.length} className="rt-pin-roll-item">
@@ -720,7 +806,7 @@ export function ChatRuntimePinBar({
         ) : null}
 
         {!expanded && hasTodos ? (
-          <span className={`rt-pin-bar-progress${progressToneClass}${progressIndeterminateClass}`} aria-hidden>
+          <span className="rt-pin-sr-meter" aria-hidden>
             <span
               className={`rt-pin-bar-progress-fill${progressToneClass}${progressIndeterminateClass}`}
               style={isIndeterminateProgress ? undefined : { width: `${pct}%` }}
@@ -738,12 +824,27 @@ export function ChatRuntimePinBar({
                   type="button"
                   role="tab"
                   aria-selected={activeTab === "todos"}
-                  className={`rt-pin-tab${activeTab === "todos" ? " is-active" : ""}`}
+                  className={`rt-pin-tab is-todo${activeTab === "todos" ? " is-active" : ""}${isLiveRunning ? " is-live" : allTodosDone ? " is-done" : ""}`}
+                  title={todoList?.source ? `任务清单（来源 ${todoList.source}）` : "任务清单"}
                   onClick={() => setActiveTab("todos")}
                 >
-                  <ListChecks size={11} aria-hidden />
+                  <span className={`rt-pin-progress-rail${progressToneClass}${progressIndeterminateClass}`} aria-hidden>
+                    <RadialTodoRing
+                      size={13}
+                      pct={pct}
+                      live={isLiveRunning}
+                      done={allTodosDone}
+                      indeterminate={isIndeterminateProgress}
+                    />
+                    <span className="rt-pin-sr-meter">
+                      <span
+                        className={`rt-pin-progress-fill${progressToneClass}${progressIndeterminateClass}`}
+                        style={isIndeterminateProgress ? undefined : { width: `${pct}%` }}
+                      />
+                    </span>
+                  </span>
                   <span>任务清单</span>
-                  <span className="mono num">
+                  <span className="rt-pin-tab-count mono num">
                     {completed}/{total}
                   </span>
                 </button>
@@ -753,77 +854,67 @@ export function ChatRuntimePinBar({
                   type="button"
                   role="tab"
                   aria-selected={activeTab === "processes"}
-                  className={`rt-pin-tab${activeTab === "processes" ? " is-active" : ""}`}
+                  className={`rt-pin-tab is-proc is-running${activeTab === "processes" ? " is-active" : ""}`}
                   onClick={() => setActiveTab("processes")}
                 >
-                  <Activity size={11} aria-hidden />
+                  <Activity size={11.5} className="rt-ic-live-proc" aria-hidden />
                   <span>运行进程</span>
-                  <span className="mono num">{processes.length}</span>
+                  <span className="rt-pin-tab-count mono num">{processes.length}</span>
                 </button>
               ) : null}
             </div>
             <div className="rt-pin-drawer-meta">
-              {activeTab === "todos" && todoList ? (
-                <span className="rt-pin-drawer-source mono">{todoList.source}</span>
-              ) : null}
               {onOpenInspector ? (
                 <button
                   type="button"
                   className="rt-pin-inspect-link"
+                  title="在实例检查器中打开详细视图"
                   onClick={() => onOpenInspector(activeTab)}
                 >
-                  <ExternalLink size={10.5} aria-hidden />
-                  <span>详细视图</span>
+                  <ExternalLink size={11} aria-hidden />
+                  <span>详细</span>
                 </button>
               ) : null}
             </div>
           </div>
 
           {activeTab === "todos" && todoList ? (
-            <>
-              <div className={`rt-pin-progress-rail${progressToneClass}${progressIndeterminateClass}`} aria-hidden>
+            <div className="rt-pin-list" role="list" aria-label="任务清单">
+              {todoList.items.map((item) => (
                 <div
-                  className={`rt-pin-progress-fill${progressToneClass}${progressIndeterminateClass}`}
-                  style={isIndeterminateProgress ? undefined : { width: `${pct}%` }}
-                />
-              </div>
-              <div className="rt-pin-list" role="list" aria-label="任务清单">
-                {todoList.items.map((item) => (
-                  <div
-                    key={item.id}
-                    role="listitem"
-                    className={`rt-pin-todo-row${
-                      item.status === "completed"
-                        ? " is-done"
-                        : item.status === "in_progress"
-                          ? " is-active"
-                          : item.status === "cancelled"
-                            ? " is-cancelled"
-                            : ""
-                    }`}
-                  >
-                    {renderTodoStatusIcon(item.status)}
-                    <div className="rt-todo-copy">
-                      <span className="rt-todo-text">{item.content}</span>
-                      {item.status === "in_progress" && item.activeForm && item.activeForm !== item.content ? (
-                        <span className="rt-todo-active-form truncate" title={item.activeForm}>
-                          {item.activeForm}
-                        </span>
-                      ) : null}
-                    </div>
-                    {item.priority ? (
-                      <span
-                        className={`rt-todo-priority mono${
-                          /^high|p0|p1|urgent$/i.test(item.priority) ? " is-high" : ""
-                        }`}
-                      >
-                        {item.priority}
+                  key={item.id}
+                  role="listitem"
+                  className={`rt-pin-todo-row${
+                    item.status === "completed"
+                      ? " is-done"
+                      : item.status === "in_progress"
+                        ? " is-active"
+                        : item.status === "cancelled"
+                          ? " is-cancelled"
+                          : ""
+                  }`}
+                >
+                  {renderTodoStatusIcon(item.status)}
+                  <div className="rt-todo-copy">
+                    <span className="rt-todo-text">{item.content}</span>
+                    {item.status === "in_progress" && item.activeForm && item.activeForm !== item.content ? (
+                      <span className="rt-todo-active-form truncate" title={item.activeForm}>
+                        {item.activeForm}
                       </span>
                     ) : null}
                   </div>
-                ))}
-              </div>
-            </>
+                  {item.priority ? (
+                    <span
+                      className={`rt-todo-priority mono${
+                        /^high|p0|p1|urgent$/i.test(item.priority) ? " is-high" : ""
+                      }`}
+                    >
+                      {item.priority}
+                    </span>
+                  ) : null}
+                </div>
+              ))}
+            </div>
           ) : null}
 
           {activeTab === "processes" && hasProcesses ? (
@@ -843,6 +934,7 @@ export function ChatRuntimePinBar({
                   >
                     <div className="rt-proc-top">
                       <div className="rt-proc-ident">
+                        <span className="rt-proc-live-dot" aria-hidden />
                         <span className="rt-proc-name truncate" title={proc.name}>
                           {proc.name}
                         </span>

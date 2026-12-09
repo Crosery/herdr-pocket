@@ -9,6 +9,53 @@ import { canonicalUnifloHarnessId, parseAgentKey, type Agent, type AgentStatus, 
  */
 export const PEER_STEER_POST_SEND_SETTLE_MS = 120;
 
+/** Max screen-verified retries when a steer chord (`alt+m`) has not yet drained the terminal queue. */
+export const PEER_STEER_VERIFY_MAX_RETRIES = 3;
+
+/** Poll cadence (ms) between screen-verified steer-drain retries. */
+export const PEER_STEER_VERIFY_INTERVAL_MS = 160;
+
+/** Max interrupt escalation rounds when stopping a busy peer before immediate delivery (`--interrupt` / `--mode restart`). */
+export const PEER_INTERRUPT_MAX_ROUNDS = 2;
+
+/** Max status/screen settlement polls per interrupt round waiting for `"working"` to clear. */
+export const PEER_INTERRUPT_SETTLE_POLLS = 12;
+
+/** Poll cadence (ms) while awaiting a busy peer's interrupt unwind. */
+export const PEER_INTERRUPT_POLL_INTERVAL_MS = 150;
+
+/** T3Code-parity delivery modes for `hrp agents tell` / `hrp agents send`. */
+export type PeerDeliveryMode = "auto" | "steer" | "restart" | "queue";
+
+export function parsePeerDeliveryMode(raw: string | undefined): PeerDeliveryMode {
+  if (raw === undefined) return "auto";
+  const norm = raw.trim().toLowerCase();
+  if (norm === "auto" || norm === "steer" || norm === "restart" || norm === "queue") {
+    return norm;
+  }
+  throw new Error(`invalid --mode "${raw}" (expected auto|steer|restart|queue)`);
+}
+
+export function resolvePeerDeliveryFlags(opts: {
+  mode?: string;
+  interrupt?: boolean;
+  restart?: boolean;
+  steer?: boolean;
+  queue?: boolean;
+}): { mode: PeerDeliveryMode; interrupt: boolean; queueOnly: boolean } {
+  const mode = parsePeerDeliveryMode(opts.mode);
+  if (opts.interrupt || opts.restart || mode === "restart") {
+    return { mode: "restart", interrupt: true, queueOnly: false };
+  }
+  if (opts.queue || mode === "queue") {
+    return { mode: "queue", interrupt: false, queueOnly: true };
+  }
+  if (opts.steer || mode === "steer") {
+    return { mode: "steer", interrupt: false, queueOnly: false };
+  }
+  return { mode: "auto", interrupt: false, queueOnly: false };
+}
+
 export type PeerSteerMode =
   | "steer_active"
   | "native_active"

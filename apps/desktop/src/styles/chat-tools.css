@@ -1420,10 +1420,12 @@
 
 .sub-pop-body {
   padding: 7px;
+  overflow-x: hidden;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
 }
 
 .sub-pop-notice {

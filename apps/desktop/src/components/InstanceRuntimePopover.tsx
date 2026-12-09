@@ -46,6 +46,7 @@ import { rpcCall } from "../lib/relay";
 import { openSubagentAside, openWebTab, shellStore, splitTabPane } from "../shell/shellStore";
 import type { SubagentHeadInfo } from "../views/AgentsView";
 import {
+  RadialTodoRing,
   formatProcessCpu,
   formatProcessElapsed,
   formatProcessRss,
@@ -700,6 +701,7 @@ export function InstanceRuntimePopoverContent({
                     >
                       <div className="rt-proc-top">
                         <div className="rt-proc-ident">
+                          <span className="rt-proc-live-dot" aria-hidden />
                           <span className="rt-proc-name truncate" title={proc.name}>
                             {proc.name}
                           </span>
@@ -988,7 +990,8 @@ export function InstanceRuntimePopover({
     [fetchedSubs, subHead?.rootSubs],
   );
   const subTotalCount = Math.max(subHead?.knownCount ?? agent.subagents ?? 0, subs.length);
-  const workingCount = subs.filter((s) => s.status === "working").length;
+  const workingCount =
+    subs.length > 0 ? subs.filter((s) => s.status === "working").length : (agent.subagentsWorking ?? 0);
   const isLocalHost = Boolean(isTauri() && localHostId && agent.deviceId === localHostId);
 
   const activeTabId = shellStore.use((s) => s.active);
@@ -1403,13 +1406,32 @@ export function InstanceRuntimePopover({
   const renderFacetIcon = (facet: DynamicCapsuleFacet) => {
     switch (facet.kind) {
       case "ports":
-        return <Radio size={11} aria-hidden className={facet.urgent ? "spin" : undefined} />;
+        return (
+          <Radio
+            size={11}
+            aria-hidden
+            className={facet.urgent ? "rt-pin-spin spin" : ports.length > 0 ? "rt-ic-live-port" : undefined}
+          />
+        );
       case "processes":
-        return <Activity size={11} aria-hidden />;
-      case "todos":
-        return <ListChecks size={11} aria-hidden />;
+        return <Activity size={11} aria-hidden className={processes.length > 0 ? "rt-ic-live-proc" : undefined} />;
+      case "todos": {
+        const todoDone = todoTotal > 0 && todoCompleted >= todoTotal;
+        const todoLive = todoInProgress > 0;
+        const todoIndeterminate = todoLive && todoCompleted === 0;
+        return (
+          <RadialTodoRing
+            size={12}
+            pct={facet.progressPct ?? 0}
+            live={todoLive}
+            done={todoDone}
+            indeterminate={todoIndeterminate}
+            arcClassName="inst-dyn-progress-fill"
+          />
+        );
+      }
       case "subs":
-        return <Bot size={11.5} aria-hidden />;
+        return <Bot size={11.5} aria-hidden className={facet.active ? "rt-ic-live-sub" : undefined} />;
     }
   };
 
@@ -1444,6 +1466,11 @@ export function InstanceRuntimePopover({
           const isOpenTab = open && activeTab === facet.kind;
           const val = compactRailValue(facet);
           const itemTitle = `${facet.summaryText} · 点击直达`;
+          const isTodoDone = facet.kind === "todos" && todoTotal > 0 && todoCompleted >= todoTotal;
+          const isRunningState =
+            facet.active ||
+            (facet.kind === "ports" && ports.length > 0) ||
+            (facet.kind === "processes" && processes.length > 0);
           return (
             <span key={facet.kind} className="inst-rail-cell">
               {idx > 0 ? <span className="inst-dyn-dots inst-rail-sep" aria-hidden /> : null}
@@ -1451,6 +1478,8 @@ export function InstanceRuntimePopover({
                 type="button"
                 className={`inst-rail-btn is-tone-${facet.tone}${
                   facet.active ? " is-live" : ""
+                }${isRunningState ? " is-running" : " is-idle"}${
+                  isTodoDone ? " is-done" : ""
                 }${facet.urgent ? " is-connecting" : ""}${isOpenTab ? " is-open" : ""}`}
                 aria-haspopup="dialog"
                 aria-expanded={isOpenTab}
@@ -1459,18 +1488,13 @@ export function InstanceRuntimePopover({
                 title={itemTitle}
                 data-testid={`inst-tab-btn-${facet.kind}`}
                 data-facet-kind={facet.kind}
+                data-state={isTodoDone ? "done" : isRunningState ? "running" : "idle"}
                 onClick={() => openOn(facet.kind)}
               >
-                {facet.active ? <span className="inst-dyn-live-dot" aria-hidden /> : null}
                 <span className="inst-dyn-ic" aria-hidden>
                   {renderFacetIcon(facet)}
                 </span>
                 <span className="inst-dyn-val mono num">{val}</span>
-                {facet.kind === "todos" && typeof facet.progressPct === "number" ? (
-                  <span className="inst-dyn-progress" aria-hidden>
-                    <span className="inst-dyn-progress-fill" style={{ width: `${facet.progressPct}%` }} />
-                  </span>
-                ) : null}
               </button>
             </span>
           );

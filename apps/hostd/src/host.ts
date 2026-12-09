@@ -87,7 +87,12 @@ import { boundedMap, FS_READ_WIDTH } from "./boundedMap.ts";
 import { nativeTodoEvent, readOmpPlan } from "./nativeTodo.ts";
 import { buildProcessTrees, inspectAgentProcessDetail, RuntimeSnapshotBudget, TodoProjection } from "./runtime.ts";
 import {
+  PEER_INTERRUPT_MAX_ROUNDS,
+  PEER_INTERRUPT_POLL_INTERVAL_MS,
+  PEER_INTERRUPT_SETTLE_POLLS,
   PEER_STEER_POST_SEND_SETTLE_MS,
+  PEER_STEER_VERIFY_INTERVAL_MS,
+  PEER_STEER_VERIFY_MAX_RETRIES,
   PeerInbox,
   checkPeerText,
   decidePeerDeliveryMode,
@@ -307,6 +312,10 @@ export interface HostOptions {
   updateHostd?: ToolUpdateDeps["updateHostd"];
   /** Override settle delay (ms) between `hc.send` and active-steer chord (`alt+m`) in peer steering (tests set `0`). */
   peerSteerSettleMs?: number;
+  /** Override poll interval (ms) between screen-verified steer-drain retries (tests set `0`). */
+  peerSteerVerifyIntervalMs?: number;
+  /** Override poll interval (ms) while awaiting interrupt unwind before delivery (tests set `0`). */
+  peerInterruptPollMs?: number;
   log?: (msg: string) => void;
 }
 
@@ -1807,8 +1816,11 @@ export class Host {
     return this.ws?.readyState === WebSocket.OPEN;
   }
 
-  /** Calls a method on another computer through the relay. */
+  /** Calls a method on another computer through the relay, or directly on this host when `to === this.deviceId`. */
   call<M extends RpcMethod>(to: string, method: M, params: RpcMethods[M]["params"], timeoutMs = 35_000): Promise<RpcMethods[M]["result"]> {
+    if (to === this.deviceId) {
+      return this.callLocal(method, params);
+    }
     if (!this.connected) return Promise.reject(new Error("offline: not connected to the relay"));
     const id = `h${++this.callSeq}`;
     return new Promise((resolve, reject) => {
@@ -1819,6 +1831,21 @@ export class Host {
       this.calls.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
       this.send({ type: "rpc", id, to, method, params });
     });
+  }
+
+  /** Invokes a local RPC handler directly on this host without requiring Relay connectivity. */
+  async callLocal<M extends RpcMethod>(method: M, params: RpcMethods[M]["params"]): Promise<RpcMethods[M]["result"]> {
+    let out: { result?: unknown; error?: RpcError } | null = null;
+    await this.handleRpc(
+      { type: "rpc", id: `local-${++this.callSeq}`, from: this.deviceId, method, params },
+      (reply) => {
+        if (reply.type === "rpc_result") out = { result: reply.result, error: reply.error };
+      },
+    );
+    if (!out) throw new Error(`local rpc ${method} returned no reply`);
+    const resolved = out as { result?: unknown; error?: RpcError };
+    if (resolved.error) throw new Error(`${resolved.error.code}: ${resolved.error.message}`);
+    return resolved.result as RpcMethods[M]["result"];
   }
 
   private send(f: ClientFrame): void {
@@ -3406,6 +3433,129 @@ export class Host {
     });
   }
 
+  /**
+   * Sends a verified active-steer key chord (e.g. Antigravity `alt+m`) after a message has been
+   * pasted into a busy `hc` terminal, then inspects the live terminal viewport when available to
+   * confirm the terminal queue (`extractTerminalQueuedMessages`) actually drained (retrying cleanly
+   * up to `PEER_STEER_VERIFY_MAX_RETRIES` while re-verifying the target stayed working and unblocked).
+   */
+  private async steerHcTerminalActive(
+    checkTarget: () => Agent,
+    steerKey: "alt+m",
+  ): Promise<{ steered: boolean; steerMode: PeerSteerMode }> {
+    const rawSettle = this.opts.peerSteerSettleMs;
+    const settleMs =
+      typeof rawSettle === "number" && Number.isFinite(rawSettle)
+        ? Math.max(0, rawSettle)
+        : PEER_STEER_POST_SEND_SETTLE_MS;
+    if (settleMs > 0) {
+      await new Promise((r) => setTimeout(r, settleMs));
+    }
+
+    const rawVerifyInterval = this.opts.peerSteerVerifyIntervalMs;
+    const verifyIntervalMs =
+      typeof rawVerifyInterval === "number" && Number.isFinite(rawVerifyInterval)
+        ? Math.max(0, rawVerifyInterval)
+        : PEER_STEER_VERIFY_INTERVAL_MS;
+
+    let agentKeyForLog = "";
+    let harnessForLog = "";
+    try {
+      const stillTarget = checkTarget();
+      agentKeyForLog = stillTarget.key;
+      harnessForLog = stillTarget.harness;
+      if (stillTarget.status !== "working") {
+        return { steered: false, steerMode: "idle" };
+      }
+
+      await this.hc.keys(stillTarget.localId, [steerKey]);
+
+      // Deterministic live-screen verification: when a live viewport is attached, confirm the
+      // pending terminal queue actually drained instead of assuming a single blind sleep worked.
+      const readQueuedCount = async (localId: string, harness: string): Promise<number | null> => {
+        const screen = await this.hc.snapshotText(localId, 0).catch(() => "");
+        if (!screen) return null;
+        return extractTerminalQueuedMessages(screen, harness).length;
+      };
+
+      let queuedCount = await readQueuedCount(stillTarget.localId, stillTarget.harness);
+      for (let retry = 0; retry < PEER_STEER_VERIFY_MAX_RETRIES && queuedCount !== null && queuedCount > 0; retry += 1) {
+        if (verifyIntervalMs > 0) {
+          await new Promise((r) => setTimeout(r, verifyIntervalMs));
+        }
+        const rechecked = checkTarget();
+        if (rechecked.status !== "working") {
+          return { steered: false, steerMode: "idle" };
+        }
+        // Re-check once after the brief settle before firing another chord (a slow TUI paint may have just drained).
+        queuedCount = await readQueuedCount(rechecked.localId, rechecked.harness);
+        if (queuedCount === null || queuedCount === 0) break;
+        await this.hc.keys(rechecked.localId, [steerKey]);
+        queuedCount = await readQueuedCount(rechecked.localId, rechecked.harness);
+      }
+
+      if (queuedCount !== null && queuedCount > 0) {
+        this.note("warn", "peer", `active steer (${steerKey}) did not drain terminal queue; peer message left queued`, {
+          agent: agentKeyForLog,
+          harness: harnessForLog,
+          remainingQueued: queuedCount,
+        });
+        return { steered: false, steerMode: "queued_after_turn" };
+      }
+
+      return { steered: true, steerMode: "steer_active" };
+    } catch (err) {
+      this.note("warn", "peer", `active steer (${steerKey}) failed; peer message left queued`, {
+        agent: agentKeyForLog,
+        harness: harnessForLog,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return { steered: false, steerMode: "queued_after_turn" };
+    }
+  }
+
+  /**
+   * Interrupts a busy `hc` terminal and deterministically verifies that it exited `"working"`
+   * (checking both `hc.list()` status and live idle-composer screen detection) with bounded
+   * escalation for harnesses whose active child tools take multiple frames or a second stop signal to unwind.
+   */
+  private async interruptHcTerminalAndAwaitIdle(checkTarget: () => Agent): Promise<void> {
+    const rawPollMs = this.opts.peerInterruptPollMs;
+    const pollMs =
+      typeof rawPollMs === "number" && Number.isFinite(rawPollMs)
+        ? Math.max(0, rawPollMs)
+        : PEER_INTERRUPT_POLL_INTERVAL_MS;
+
+    const isSettledIdle = async (live: Agent): Promise<boolean> => {
+      if (live.status !== "working") return true;
+      const screen = await this.hc.snapshotText(live.localId, 0).catch(() => "");
+      return Boolean(screen && hasIdleComposerScreen(screen, live.harness));
+    };
+
+    for (let round = 0; round < PEER_INTERRUPT_MAX_ROUNDS; round += 1) {
+      const target = checkTarget();
+      if (target.status !== "working") return;
+      await this.hc.interrupt(target.localId);
+      await this.hc.list();
+      this.publishNow();
+      if (await isSettledIdle(checkTarget())) return;
+
+      for (let poll = 0; poll < PEER_INTERRUPT_SETTLE_POLLS; poll += 1) {
+        if (pollMs > 0) {
+          await new Promise((r) => setTimeout(r, pollMs));
+        }
+        await this.hc.list();
+        const after = checkTarget();
+        if (await isSettledIdle(after)) {
+          this.publishNow();
+          return;
+        }
+      }
+    }
+
+    throw new Error("interrupt not acknowledged by target");
+  }
+
   private enqueueSend(
     a: Agent,
     text: string,
@@ -3450,8 +3600,31 @@ export class Host {
       }
       this.queueEvent(a.key, { queueId: item.id, status: "sending", position: 0 });
       try {
-        if (a.source === "hc") await this.hc.send(a.localId, item.text, item.enter, { harness: a.harness });
-        else await this.herdr.send(a.localId, item.text, item.enter);
+        const wasWorking = a.status === "working";
+        if (a.source === "hc") {
+          await this.hc.send(a.localId, item.text, item.enter, { harness: a.harness });
+          if (item.enter && item.delivery === "steer" && wasWorking) {
+            const cap = getHarnessPeerSteerCapability(a.harness);
+            if (cap.supportsActiveSteering && !cap.activeSteeringInterruptsTools && cap.steerKey) {
+              await this.steerHcTerminalActive(
+                () => {
+                  const live = this.resolve(a.key);
+                  if (live.status === "blocked" || live.interaction || live.subscreen || live.status === "unknown") {
+                    throw new Error("agent is not accepting steer input");
+                  }
+                  const terminal = this.hc.terminals.get(live.localId);
+                  if (terminal && HcAdapter.status(terminal) === "blocked") {
+                    throw new Error("foreground agent blocked");
+                  }
+                  return live;
+                },
+                cap.steerKey,
+              );
+            }
+          }
+        } else {
+          await this.herdr.send(a.localId, item.text, item.enter);
+        }
         if (this.subscreenByAgent.delete(a.key)) this.publish();
         this.queueEvent(a.key, { queueId: item.id, status: "sent", position: 0 });
       } catch (e) {
@@ -4854,43 +5027,15 @@ export class Host {
           const cap = getHarnessPeerSteerCapability(target.harness);
           if (p.interrupt && target.status === "working") {
             if (target.source !== "hc") throw new Error("busy harness has no verified interrupt transport");
-            await this.hc.interrupt(target.localId);
-            await this.hc.list();
-            this.publishNow();
-            if (checkTarget().status === "working") throw new Error("interrupt not acknowledged by target");
+            await this.interruptHcTerminalAndAwaitIdle(checkTarget);
           }
           const envelope = JSON.stringify({ type: "peer_message", id: p.id, from: p.from.agent, text: p.text, replyVia: "hrp agents reply " + p.id + " <text>" });
           if (target.source === "hc") {
             await this.hc.send(target.localId, envelope, true, { harness: target.harness });
             if (deliveryMode === "steer_active" && cap.steerKey) {
-              const rawSettle = this.opts.peerSteerSettleMs;
-              const settleMs =
-                typeof rawSettle === "number" && Number.isFinite(rawSettle)
-                  ? Math.max(0, rawSettle)
-                  : PEER_STEER_POST_SEND_SETTLE_MS;
-              if (settleMs > 0) {
-                await new Promise((r) => setTimeout(r, settleMs));
-              }
-              try {
-                // Re-verify the target stayed busy on the same foreground agent across the settle delay before firing the chord.
-                const stillTarget = checkTarget();
-                if (stillTarget.status === "working") {
-                  await this.hc.keys(stillTarget.localId, [cap.steerKey]);
-                  steered = true;
-                  steerMode = "steer_active";
-                } else {
-                  steered = false;
-                  steerMode = "idle";
-                }
-              } catch (err) {
-                this.note("warn", "peer", `active steer (${cap.steerKey}) failed; peer message left queued`, {
-                  agent: target.key,
-                  harness: target.harness,
-                  error: err instanceof Error ? err.message : String(err),
-                });
-                steered = false;
-                steerMode = "queued_after_turn";
-              }
+              const steerOutcome = await this.steerHcTerminalActive(checkTarget, cap.steerKey);
+              steered = steerOutcome.steered;
+              steerMode = steerOutcome.steerMode;
             } else {
               steered = deliveryMode === "native_active";
               steerMode = deliveryMode;

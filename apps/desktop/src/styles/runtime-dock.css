@@ -170,7 +170,11 @@
   outline-offset: -1px;
 }
 
-/* Subtle semantic tint ONLY on hover, open, or actively-running status */
+/* Semantic live vs idle states across all 4 top-rail categories ----------------------- */
+.inst-rail-btn.is-tone-port.is-running {
+  color: var(--mint-text);
+}
+
 .inst-rail-btn.is-tone-port:hover,
 .inst-rail-btn.is-tone-port.is-open,
 .inst-rail-btn.is-tone-port.is-connecting {
@@ -184,6 +188,10 @@
   color: var(--mint-text);
 }
 
+.inst-rail-btn.is-tone-proc.is-running {
+  color: var(--sky-text);
+}
+
 .inst-rail-btn.is-tone-proc:hover,
 .inst-rail-btn.is-tone-proc.is-open {
   background: color-mix(in srgb, var(--sky-soft) 84%, var(--surface));
@@ -193,6 +201,23 @@
 .inst-rail-btn.is-tone-proc:hover .inst-dyn-val,
 .inst-rail-btn.is-tone-proc.is-open .inst-dyn-val {
   color: var(--sky-text);
+}
+
+.inst-rail-btn.is-tone-todo.is-live {
+  background: color-mix(in srgb, var(--lav-soft) 54%, transparent);
+  color: var(--lav-text);
+}
+
+.inst-rail-btn.is-tone-todo.is-live .inst-dyn-val {
+  color: var(--lav-text);
+}
+
+.inst-rail-btn.is-tone-todo.is-done {
+  color: var(--mint-text);
+}
+
+.inst-rail-btn.is-tone-todo.is-done .inst-dyn-val {
+  color: var(--mint-text);
 }
 
 .inst-rail-btn.is-tone-todo:hover,
@@ -206,9 +231,17 @@
   color: var(--lav-text);
 }
 
-.inst-rail-btn.is-tone-todo.is-live .inst-dyn-live-dot,
-.inst-rail-btn.is-tone-todo .inst-dyn-progress-fill {
-  background: var(--lav-text);
+.inst-rail-btn.is-tone-sub.is-live {
+  background: color-mix(in srgb, var(--accent-soft) 68%, transparent);
+  color: var(--accent-text);
+}
+
+.inst-rail-btn.is-tone-sub.is-live .inst-dyn-val {
+  color: var(--accent-text);
+}
+
+.inst-rail-btn.is-tone-sub.is-idle {
+  color: var(--ink-muted);
 }
 
 .inst-rail-btn.is-tone-sub:hover,
@@ -228,6 +261,125 @@
 
 .inst-rail-btn.is-tone-port.is-live .inst-dyn-live-dot {
   background: var(--mint-text);
+}
+
+/* Live GPU-composited micro-animations for active icons (zero motion when idle) ------- */
+.rt-ic-live-port {
+  color: var(--mint-text);
+  will-change: transform, opacity;
+  animation: instRailBeacon 2.6s ease-in-out infinite;
+}
+
+.rt-ic-live-proc {
+  color: var(--sky-text);
+  will-change: transform, opacity;
+  animation: instRailWave 1.85s ease-in-out infinite;
+}
+
+.rt-ic-live-sub {
+  color: var(--accent-text);
+  will-change: transform, opacity;
+  animation: instRailAgentLive 1.7s ease-in-out infinite;
+}
+
+@keyframes instRailBeacon {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale3d(1, 1, 1);
+  }
+  50% {
+    opacity: 0.62;
+    transform: scale3d(0.9, 0.9, 1);
+  }
+}
+
+@keyframes instRailWave {
+  0%,
+  100% {
+    opacity: 0.95;
+    transform: scale3d(1, 1, 1);
+  }
+  35% {
+    opacity: 1;
+    transform: scale3d(1.12, 0.88, 1);
+  }
+  65% {
+    opacity: 0.72;
+    transform: scale3d(0.94, 1.06, 1);
+  }
+}
+
+@keyframes instRailAgentLive {
+  0%,
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+  }
+  50% {
+    opacity: 0.74;
+    transform: translate3d(0, -0.8px, 0) scale3d(1.08, 1.08, 1);
+  }
+}
+
+/* Compact SVG Radial Progress Ring (replaces awkward top/bottom horizontal lines) ----- */
+.rt-radial-ring {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  line-height: 0;
+  color: var(--lav-text);
+}
+
+.rt-radial-ring.is-live {
+  color: var(--accent-text);
+}
+
+.rt-radial-ring.is-done {
+  color: var(--mint-text);
+}
+
+.rt-radial-svg {
+  display: block;
+  overflow: visible;
+}
+
+.rt-radial-track {
+  fill: none;
+  stroke: color-mix(in srgb, currentColor 20%, var(--divider));
+  stroke-width: 1.7;
+}
+
+.rt-radial-arc {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.85;
+  stroke-linecap: round;
+  transform-box: fill-box;
+  transform-origin: center;
+  transform: rotate(-90deg);
+  transition: stroke-dashoffset 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.rt-radial-arc.is-indeterminate {
+  transform: none;
+  transform-origin: 8px 8px;
+}
+
+.rt-radial-orbit {
+  fill: none;
+  stroke: color-mix(in srgb, var(--lav-text) 72%, currentColor);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  opacity: 0.62;
+  transform-origin: 8px 8px;
+}
+
+.rt-radial-check {
+  stroke: var(--mint-text);
+  stroke-width: 1.85;
 }
 
 .inst-dyn-live-dot {
@@ -264,24 +416,8 @@
   letter-spacing: -0.01em;
 }
 
-.inst-dyn-progress {
-  position: absolute;
-  left: 5px;
-  right: 5px;
-  bottom: 0;
-  height: 1.5px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--ink-muted) 16%, transparent);
-  pointer-events: none;
-}
-
 .inst-dyn-progress-fill {
-  display: block;
-  height: 100%;
-  border-radius: 999px;
-  background: var(--lav-text);
-  opacity: 0.78;
-  transition: width 240ms var(--ease-out);
+  transition: stroke-dashoffset 260ms var(--ease-out);
 }
 
 /* Keep narrow split pane heads crisp while preserving all 4 direct-click targets. */
@@ -420,6 +556,10 @@
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: hidden;
 }
 
 .rt-proc-row {
@@ -432,6 +572,9 @@
   background: var(--surface);
   min-width: 0;
   width: 100%;
+  max-width: 100%;
+  overflow: hidden;
+  box-sizing: border-box;
   font: inherit;
   color: inherit;
   text-align: left;
@@ -471,6 +614,9 @@
   justify-content: space-between;
   gap: 6px;
   min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .rt-proc-ident {
@@ -478,14 +624,29 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 1 0%;
+  overflow: hidden;
+}
+
+.rt-proc-live-dot {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 999px;
+  background: var(--sky-text);
+  flex: none;
+  opacity: 0.85;
+  animation: instRailBeacon 2.2s ease-in-out infinite;
 }
 
 .rt-proc-name {
   font-size: calc(12px * var(--ts, 1));
-  font-weight: 700;
+  font-weight: 650;
   color: var(--ink);
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .rt-proc-pid {
@@ -521,6 +682,11 @@
   font-size: calc(11px * var(--ts, 1));
   color: var(--muted);
   min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .rt-proc-ports {
@@ -624,8 +790,50 @@
 }
 
 .rt-todo-row.is-active {
-  border-color: color-mix(in srgb, var(--accent-text) 36%, var(--divider));
-  background: color-mix(in srgb, var(--accent-soft) 58%, var(--surface));
+  position: relative;
+  overflow: hidden;
+  border-color: color-mix(in srgb, var(--accent-text) 32%, var(--divider));
+  background: color-mix(in srgb, var(--accent-soft) 52%, var(--surface));
+}
+
+.rt-todo-row.is-active::before,
+.rt-pin-todo-row.is-active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 5px;
+  bottom: 5px;
+  width: 2.5px;
+  border-radius: 999px;
+  background: var(--accent-text);
+  will-change: opacity, transform;
+  animation: instRailBeacon 1.6s ease-in-out infinite;
+}
+
+.rt-todo-row.is-active::after,
+.rt-pin-todo-row.is-active::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 48%;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--accent) 12%, transparent) 50%,
+    transparent
+  );
+  will-change: transform;
+  animation: rtTodoRowSheen 2.1s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes rtTodoRowSheen {
+  from {
+    transform: translate3d(-120%, 0, 0);
+  }
+  to {
+    transform: translate3d(260%, 0, 0);
+  }
 }
 
 .rt-todo-row.is-done {
@@ -646,8 +854,16 @@
   color: var(--mint-text);
 }
 
-.rt-todo-ic.is-active {
+.rt-todo-ic.is-active,
+.rt-todo-ic.spin,
+.inst-btn.port.is-connecting .spin {
   color: var(--accent-text);
+  will-change: transform;
+  animation: rtPinSpin 900ms linear infinite;
+}
+
+.inst-btn.port.is-connecting .spin {
+  color: var(--mint-text);
 }
 
 .rt-todo-ic.is-pending {
@@ -667,20 +883,22 @@
 }
 
 .rt-todo-text {
-  font-size: calc(12px * var(--ts, 1));
-  line-height: 1.4;
+  font-family: var(--font-body);
+  font-size: calc(12.5px * var(--ts, 1));
+  line-height: 1.44;
+  letter-spacing: -0.005em;
   color: var(--ink);
   overflow-wrap: anywhere;
 }
 
 .rt-todo-row.is-done .rt-todo-text {
   color: var(--muted);
-  text-decoration: line-through;
+  opacity: 0.72;
 }
 
 .rt-todo-row.is-cancelled .rt-todo-text {
   color: var(--faint);
-  text-decoration: line-through;
+  opacity: 0.68;
 }
 
 .rt-todo-active-form {
@@ -788,73 +1006,31 @@
   }
 }
 
-/* Luminous silk-aurora progress bar (determinate sheen + indeterminate glide at 0/N) */
-.rt-pin-bar-progress {
+/* Screen-reader / DOM telemetry meter (zero visual horizontal underline) */
+.rt-pin-sr-meter {
   position: absolute;
-  left: 12px;
-  right: 12px;
-  bottom: 1.5px;
-  height: 2.5px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--divider) 65%, transparent);
+  width: 0;
+  height: 0;
   overflow: hidden;
+  opacity: 0;
   pointer-events: none;
 }
 
-.rt-pin-bar-progress-fill {
-  position: relative;
+/* Kept for GPU-composited indeterminate/sheen keyframes used by radial/bar telemetry */
+.rt-pin-bar-progress-fill,
+.rt-pin-progress-fill {
   display: block;
-  height: 100%;
-  border-radius: 999px;
-  background: linear-gradient(
-    90deg,
-    var(--lav-text),
-    var(--accent-text)
-  );
-  transition: width 360ms cubic-bezier(0.22, 1, 0.36, 1);
-  overflow: hidden;
-  will-change: width, transform;
-}
-
-.rt-pin-bar-progress-fill.is-live {
-  background: linear-gradient(
-    90deg,
-    var(--accent),
-    var(--lav-text) 52%,
-    var(--sky-text)
-  );
-  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 42%, transparent);
-}
-
-.rt-pin-bar-progress-fill.is-done {
-  background: linear-gradient(
-    90deg,
-    var(--mint-text),
-    color-mix(in srgb, var(--sky-text) 72%, var(--mint-text))
-  );
-  opacity: 0.88;
 }
 
 .rt-pin-bar-progress-fill.is-live::after,
 .rt-pin-progress-fill.is-live::after {
   content: "";
-  position: absolute;
-  inset: 0;
-  width: 44%;
-  border-radius: 999px;
-  background: linear-gradient(
-    90deg,
-    transparent,
-    color-mix(in srgb, var(--surface) 78%, transparent) 50%,
-    transparent
-  );
   will-change: transform;
   animation: rtPinProgressSheen 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
 .rt-pin-bar-progress-fill.is-indeterminate,
 .rt-pin-progress-fill.is-indeterminate {
-  width: 38%;
   will-change: transform;
   animation: rtPinProgressIndeterminate 1.45s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
@@ -904,10 +1080,14 @@
 .rt-pin-pill {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   flex: none;
-  font-weight: 700;
+  font-weight: 650;
   white-space: nowrap;
+}
+
+.rt-pin-label {
+  font-weight: 600;
 }
 
 .rt-pin-pill.is-todo {
@@ -928,11 +1108,11 @@
 
 .rt-pin-pill.is-proc.is-subtle {
   height: 19px;
-  padding: 0 6px;
+  padding: 0 7px;
   border-radius: 999px;
-  border: 1px solid var(--divider);
-  background: var(--surface-2);
-  color: var(--muted);
+  border: 1px solid color-mix(in srgb, var(--sky-text) 20%, var(--divider));
+  background: color-mix(in srgb, var(--sky-soft) 45%, var(--surface-2));
+  color: var(--sky-text);
   font-size: calc(10.5px * var(--ts, 1));
   font-weight: 600;
 }
@@ -980,7 +1160,7 @@
   flex: none;
 }
 
-/* Float the expanded task/process drawer over chat text without shoving messages upward */
+/* Float the expanded task/process drawer over chat text (T3Code/Codex/DeepSeek calm craft) */
 .rt-pin-drawer {
   position: absolute;
   left: 0;
@@ -989,18 +1169,36 @@
   z-index: 30;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
   max-height: 184px;
+  overflow-x: hidden;
   overflow-y: auto;
-  padding: 7px 10px 9px;
-  border-radius: 13px;
-  border: 1px solid color-mix(in srgb, var(--line-pink) 48%, var(--divider));
-  background: color-mix(in srgb, var(--surface) 96%, var(--surface-2));
-  backdrop-filter: blur(14px);
+  scrollbar-width: thin;
+  padding: 7px 8px 8px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--divider) 92%, var(--line-pink));
+  background: color-mix(in srgb, var(--surface) 97%, var(--surface-2));
+  backdrop-filter: blur(18px);
   box-shadow: var(--shadow-lg, var(--shadow));
   min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   will-change: transform, opacity;
   animation: rtPinDrawerFloatUp 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.rt-pin-drawer::-webkit-scrollbar {
+  width: 4px;
+  height: 0;
+}
+
+.rt-pin-drawer::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 28%, transparent);
+}
+
+.rt-pin-drawer::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 @keyframes rtPinDrawerFloatUp {
@@ -1019,53 +1217,28 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  padding: 0 2px 6px;
+  border-bottom: 1px solid color-mix(in srgb, var(--divider) 72%, transparent);
   min-width: 0;
+  max-width: 100%;
   flex: none;
 }
 
 .rt-pin-drawer-meta {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
   flex: none;
 }
 
-.rt-pin-drawer-source {
-  font-size: calc(10px * var(--ts, 1));
-  color: var(--faint);
-  white-space: nowrap;
-}
-
+/* Compact radial progress wrapper inside the drawer tab (zero horizontal bar) */
 .rt-pin-progress-rail {
-  width: 100%;
-  height: 3.5px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--surface-3) 82%, transparent);
-  overflow: hidden;
-  flex: none;
-}
-
-.rt-pin-progress-fill {
   position: relative;
-  height: 100%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, var(--lav-text), var(--accent-text));
-  transition: width 340ms cubic-bezier(0.22, 1, 0.36, 1);
-  overflow: hidden;
-  will-change: width, transform;
-}
-
-.rt-pin-progress-fill.is-live {
-  background: linear-gradient(90deg, var(--accent), var(--lav-text) 52%, var(--sky-text));
-}
-
-.rt-pin-progress-fill.is-done {
-  background: linear-gradient(
-    90deg,
-    var(--mint-text),
-    color-mix(in srgb, var(--sky-text) 72%, var(--mint-text))
-  );
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
 }
 
 .rt-pin-list {
@@ -1073,120 +1246,160 @@
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: hidden;
+  padding-top: 2px;
 }
 
 .rt-pin-todo-row {
   display: flex;
   align-items: flex-start;
-  gap: 7px;
-  padding: 4px 7px;
-  border-radius: 7px;
+  gap: 9px;
+  padding: 5.5px 8px;
+  border-radius: 8px;
   border: 1px solid transparent;
   background: transparent;
   min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
   transition: background 120ms ease;
 }
 
 .rt-pin-todo-row:hover {
-  background: var(--surface-2);
+  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
 }
 
 .rt-pin-todo-row.is-active {
-  border-color: color-mix(in srgb, var(--accent-text) 24%, transparent);
-  background: color-mix(in srgb, var(--accent-soft) 52%, transparent);
+  position: relative;
+  overflow: hidden;
+  padding-left: 10px;
+  background: color-mix(in srgb, var(--accent-soft) 44%, transparent);
+}
+
+.rt-pin-todo-row.is-active .rt-todo-text {
+  color: var(--ink);
+  font-weight: 560;
+}
+
+.rt-pin-todo-row.is-done .rt-todo-ic {
+  opacity: 0.85;
 }
 
 .rt-pin-todo-row.is-done .rt-todo-text {
   color: var(--muted);
-  text-decoration: line-through;
+  opacity: 0.72;
 }
 
 .rt-pin-todo-row.is-cancelled {
-  opacity: 0.7;
+  opacity: 0.68;
 }
 
 .rt-pin-todo-row.is-cancelled .rt-todo-text {
   color: var(--faint);
-  text-decoration: line-through;
 }
 
 .rt-pin-proc-row {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  padding: 5px 7px;
-  border-radius: 7px;
+  padding: 6px 8px;
+  border-radius: 8px;
   border: 1px solid transparent;
-  background: var(--surface-2);
+  background: color-mix(in srgb, var(--surface-2) 66%, transparent);
   min-width: 0;
   width: 100%;
+  max-width: 100%;
+  overflow: hidden;
+  box-sizing: border-box;
   font: inherit;
   color: inherit;
   text-align: left;
 }
 
 .rt-pin-proc-row:hover {
-  border-color: color-mix(in srgb, var(--sky-text) 28%, var(--divider));
+  border-color: color-mix(in srgb, var(--sky-text) 26%, var(--divider));
+  background: color-mix(in srgb, var(--sky-soft) 24%, var(--surface-2));
 }
 
 .rt-pin-tabs {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border-radius: 7px;
-  border: 1px solid var(--divider);
-  background: var(--surface-2);
+  gap: 3px;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .rt-pin-tab {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 20px;
-  padding: 0 7px;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
   border: 0;
-  border-radius: 5px;
+  border-radius: 7px;
   background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: calc(10.5px * var(--ts, 1));
-  font-weight: 700;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease;
 }
 
 .rt-pin-tab:hover {
+  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
   color: var(--ink);
 }
 
 .rt-pin-tab.is-active {
-  background: var(--surface);
+  background: color-mix(in srgb, var(--surface-2) 95%, var(--surface));
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.rt-pin-tab.is-todo.is-active.is-live {
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface));
   color: var(--accent-text);
-  box-shadow: var(--shadow-sm);
+}
+
+.rt-pin-tab.is-todo.is-active.is-done {
+  color: var(--mint-text);
+}
+
+.rt-pin-tab.is-proc.is-active {
+  background: color-mix(in srgb, var(--sky-soft) 52%, var(--surface));
+  color: var(--sky-text);
+}
+
+.rt-pin-tab-count {
+  font-size: calc(10.5px * var(--ts, 1));
+  opacity: 0.78;
 }
 
 .rt-pin-inspect-link {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 20px;
-  padding: 0 7px;
+  height: 22px;
+  padding: 0 6px;
   border-radius: 6px;
-  border: 1px solid var(--divider);
-  background: var(--surface-2);
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: calc(10px * var(--ts, 1));
-  font-weight: 700;
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 550;
   cursor: pointer;
   white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease;
 }
 
 .rt-pin-inspect-link:hover {
-  border-color: var(--line-pink);
-  background: var(--accent-soft);
-  color: var(--accent-text);
+  background: color-mix(in srgb, var(--surface-2) 85%, transparent);
+  color: var(--ink);
 }
 
 /* Pane-Centered Process Execution Detail Modal ---------------------------------------- */
@@ -1583,8 +1796,17 @@
 
 @media (prefers-reduced-motion: reduce) {
   .rt-todo-ic.spin,
+  .rt-todo-ic.is-active,
+  .rt-todo-row.is-active::before,
+  .rt-todo-row.is-active::after,
+  .rt-pin-todo-row.is-active::before,
+  .rt-pin-todo-row.is-active::after,
   .rt-pin-pill .spin,
   .rt-pin-spin,
+  .rt-ic-live-port,
+  .rt-ic-live-proc,
+  .rt-ic-live-sub,
+  .rt-proc-live-dot,
   .rt-pin-roll-item,
   .rt-pin-drawer,
   .rt-pin-bar-progress-fill.is-live::after,

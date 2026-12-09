@@ -785,6 +785,48 @@ const KEY_ALIASES: Record<string, string> = {
 };
 
 /**
+ * Direct VT/ANSI byte sequences for common control chords sent over the already-open
+ * `HcScreens` PTY channel (~1-5ms) instead of spawning a cold `hc keys` subprocess (~1-2s).
+ */
+const FAST_PTY_KEY_SEQUENCES: Readonly<Record<string, string>> = {
+  enter: "\r",
+  esc: "\x1b",
+  up: "\x1b[A",
+  down: "\x1b[B",
+  right: "\x1b[C",
+  left: "\x1b[D",
+  tab: "\t",
+  "shift+tab": "\x1b[Z",
+  backspace: "\x7f",
+  space: " ",
+  "ctrl+c": "\x03",
+  "ctrl+d": "\x04",
+  "ctrl+l": "\x0c",
+  "ctrl+o": "\x0f",
+  "ctrl+t": "\x14",
+  "alt+m": "\x1bm",
+  "alt+enter": "\x1b\r",
+};
+
+export function encodeFastPtyKeys(mappedKeys: readonly string[]): string | null {
+  if (mappedKeys.length === 0) return null;
+  let seq = "";
+  for (const k of mappedKeys) {
+    const direct = FAST_PTY_KEY_SEQUENCES[k];
+    if (direct !== undefined) {
+      seq += direct;
+      continue;
+    }
+    if (k.length === 1 && k.charCodeAt(0) >= 0x20 && k.charCodeAt(0) <= 0x7e) {
+      seq += k;
+      continue;
+    }
+    return null;
+  }
+  return seq;
+}
+
+/**
  * Bridges the herdr GUI runtime (herdr-core). Keeps one `hc connect` JSON-RPC
  * session open for live events and the full terminal list; uses the `hc` CLI
  * for read/send/keys.
@@ -1725,7 +1767,18 @@ export class HcAdapter extends EventEmitter {
   async keys(address: string, keys: string[]): Promise<void> {
     const mapped = keys.map((k) => KEY_ALIASES[k.toLowerCase()] ?? (k.length === 1 ? k : null));
     if (mapped.some((k) => k === null)) throw new Error(`unknown key in ${JSON.stringify(keys)}`);
-    await run(this.hcBin, ["keys", address, ...(mapped as string[])]);
+    const resolved = mapped as string[];
+    const fastSeq = encodeFastPtyKeys(resolved);
+    const t = this.terminals.get(address);
+    if (fastSeq !== null && t) {
+      try {
+        await this.screens.input(address, fastSeq, t.cols, t.rows, false);
+        return;
+      } catch {
+        // Fall through to `hc keys` CLI fallback for non-attachable or remote terminals.
+      }
+    }
+    await run(this.hcBin, ["keys", address, ...resolved]);
   }
 
   /**
