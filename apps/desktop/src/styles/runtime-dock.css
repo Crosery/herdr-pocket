@@ -1883,29 +1883,74 @@
   }
 }
 
-/* Keep active runtime work indicators alive while the window is visible (even after 45s user-idle
-   or side-by-side blur); still pause cleanly under hidden/minimized (data-idle), low-power (data-calm),
-   and prefers-reduced-motion: reduce. Keep ::before/::after outside :is() for macOS WebKit parity. */
-:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-radial-spin-layer,
-:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-spin,
-:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-todo-ic.spin,
-:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-todo-ic.is-active,
-:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-pill .spin,
-:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-ic-live-port,
-:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-ic-live-proc,
-:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-ic-live-sub,
-:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-proc-live-dot,
-:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .inst-dyn-live-dot,
-:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .inst-btn.port.is-connecting .spin,
-:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-todo-row.is-active::before,
-:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-todo-row.is-active::after,
-:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-todo-row.is-active::before,
-:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-todo-row.is-active::after,
-:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-bar-progress-fill.is-live::after,
-:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-progress-fill.is-live::after,
-:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-bar-progress-fill.is-indeterminate,
-:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-progress-fill.is-indeterminate {
+/* Keep active runtime work indicators alive while the focused window is visible (even after
+   45s user-idle); disable infinite animations completely when unfocused (data-app-focused="false"),
+   hidden (.chat-pane-layer.is-hidden), minimized (data-idle), or low-power (data-calm) so
+   Linux WebKit2GTK does not burn idle compositor wakeups. Keep ::before/::after outside :is()
+   for macOS WebKit parity. */
+:root:is([data-blurred], [data-user-idle]):not([data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-radial-spin-layer,
+:root:is([data-blurred], [data-user-idle]):not([data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-spin,
+:root:is([data-blurred], [data-user-idle]):not([data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-todo-ic.spin,
+:root:is([data-blurred], [data-user-idle]):not([data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-todo-ic.is-active,
+:root:is([data-blurred], [data-user-idle]):not([data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-pill .spin,
+:root:is([data-blurred], [data-user-idle]):not([data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-ic-live-port,
+:root:is([data-blurred], [data-user-idle]):not([data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-ic-live-proc,
+:root:is([data-blurred], [data-user-idle]):not([data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-ic-live-sub,
+:root:is([data-blurred], [data-user-idle]):not([data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-proc-live-dot,
+:root:is([data-blurred], [data-user-idle]):not([data-app-focused="false"]):not([data-idle]):not([data-calm]) .inst-dyn-live-dot,
+:root:is([data-blurred], [data-user-idle]):not([data-app-focused="false"]):not([data-idle]):not([data-calm]) .inst-btn.port.is-connecting .spin,
+:root:is([data-blurred], [data-user-idle]):not([data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-todo-row.is-active::before,
+:root:is([data-blurred], [data-user-idle]):not([data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-todo-row.is-active::after,
+:root:is([data-blurred], [data-user-idle]):not([data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-todo-row.is-active::before,
+:root:is([data-blurred], [data-user-idle]):not([data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-todo-row.is-active::after,
+:root:is([data-blurred], [data-user-idle]):not([data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-bar-progress-fill.is-live::after,
+:root:is([data-blurred], [data-user-idle]):not([data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-progress-fill.is-live::after,
+:root:is([data-blurred], [data-user-idle]):not([data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-bar-progress-fill.is-indeterminate,
+:root:is([data-blurred], [data-user-idle]):not([data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-progress-fill.is-indeterminate {
   animation-play-state: running !important;
+}
+
+/* Disable infinite runtime-dock animations when window is unfocused or chat pane is hidden
+   so WebKit2GTK tears down the compositor timer cleanly (0 idle wakeups/sec). */
+:root[data-app-focused="false"] .rt-radial-spin-layer,
+:root[data-app-focused="false"] .rt-pin-spin,
+:root[data-app-focused="false"] .rt-todo-ic.spin,
+:root[data-app-focused="false"] .rt-todo-ic.is-active,
+:root[data-app-focused="false"] .rt-pin-pill .spin,
+:root[data-app-focused="false"] .rt-ic-live-port,
+:root[data-app-focused="false"] .rt-ic-live-proc,
+:root[data-app-focused="false"] .rt-ic-live-sub,
+:root[data-app-focused="false"] .rt-proc-live-dot,
+:root[data-app-focused="false"] .inst-dyn-live-dot,
+:root[data-app-focused="false"] .inst-btn.port.is-connecting .spin,
+:root[data-app-focused="false"] .rt-pin-todo-row.is-active::before,
+:root[data-app-focused="false"] .rt-pin-todo-row.is-active::after,
+:root[data-app-focused="false"] .rt-todo-row.is-active::before,
+:root[data-app-focused="false"] .rt-todo-row.is-active::after,
+:root[data-app-focused="false"] .rt-pin-bar-progress-fill.is-live::after,
+:root[data-app-focused="false"] .rt-pin-progress-fill.is-live::after,
+:root[data-app-focused="false"] .rt-pin-bar-progress-fill.is-indeterminate,
+:root[data-app-focused="false"] .rt-pin-progress-fill.is-indeterminate,
+.chat-pane-layer.is-hidden .rt-radial-spin-layer,
+.chat-pane-layer.is-hidden .rt-pin-spin,
+.chat-pane-layer.is-hidden .rt-todo-ic.spin,
+.chat-pane-layer.is-hidden .rt-todo-ic.is-active,
+.chat-pane-layer.is-hidden .rt-pin-pill .spin,
+.chat-pane-layer.is-hidden .rt-ic-live-port,
+.chat-pane-layer.is-hidden .rt-ic-live-proc,
+.chat-pane-layer.is-hidden .rt-ic-live-sub,
+.chat-pane-layer.is-hidden .rt-proc-live-dot,
+.chat-pane-layer.is-hidden .inst-dyn-live-dot,
+.chat-pane-layer.is-hidden .inst-btn.port.is-connecting .spin,
+.chat-pane-layer.is-hidden .rt-pin-todo-row.is-active::before,
+.chat-pane-layer.is-hidden .rt-pin-todo-row.is-active::after,
+.chat-pane-layer.is-hidden .rt-todo-row.is-active::before,
+.chat-pane-layer.is-hidden .rt-todo-row.is-active::after,
+.chat-pane-layer.is-hidden .rt-pin-bar-progress-fill.is-live::after,
+.chat-pane-layer.is-hidden .rt-pin-progress-fill.is-live::after,
+.chat-pane-layer.is-hidden .rt-pin-bar-progress-fill.is-indeterminate,
+.chat-pane-layer.is-hidden .rt-pin-progress-fill.is-indeterminate {
+  animation: none !important;
 }
 
 html[data-app-focused="false"] .proc-modal-overlay,

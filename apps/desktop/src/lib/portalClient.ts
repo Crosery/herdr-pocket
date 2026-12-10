@@ -532,7 +532,19 @@ export function getPortalWatcherSnapshotForTest(
 }
 
 const CURSOR_CLOCK_SKEW_CLAMP_MS = 500;
+/** Hard cap on per-portal cursor clock caches so 7x24h portal churn stays bounded. */
+const MAX_PORTAL_CURSOR_CACHE_ENTRIES = 512;
 const lastRawCursorByKey = new Map<string, { sig: string; normalizedAt: number }>();
+
+function setPortalCursorCacheEntry(cacheKey: string, value: { sig: string; normalizedAt: number }): void {
+  lastRawCursorByKey.delete(cacheKey);
+  lastRawCursorByKey.set(cacheKey, value);
+  while (lastRawCursorByKey.size > MAX_PORTAL_CURSOR_CACHE_ENTRIES) {
+    const oldest = lastRawCursorByKey.keys().next().value;
+    if (oldest === undefined) break;
+    lastRawCursorByKey.delete(oldest);
+  }
+}
 
 function rawCursorSignature(c: BrowserCursorOverlay): string {
   return `${c.at}|${c.x}|${c.y}|${c.op ?? ""}|${c.label ?? ""}|${c.fromX ?? ""}|${c.fromY ?? ""}`;
@@ -572,12 +584,12 @@ export function normalizePortalCursorClock(
     prevNormalizedCursor.y === cursor.y &&
     (prevNormalizedCursor.op ?? "") === (cursor.op ?? "")
   ) {
-    lastRawCursorByKey.set(cacheKey, { sig, normalizedAt: prevNormalizedCursor.at });
+    setPortalCursorCacheEntry(cacheKey, { sig, normalizedAt: prevNormalizedCursor.at });
     return cursor;
   }
   const skew = Math.abs(nowMs - cursor.at);
   const normalizedAt = !Number.isFinite(cursor.at) || skew > CURSOR_CLOCK_SKEW_CLAMP_MS ? nowMs : cursor.at;
-  lastRawCursorByKey.set(cacheKey, { sig, normalizedAt });
+  setPortalCursorCacheEntry(cacheKey, { sig, normalizedAt });
   return normalizedAt === cursor.at ? cursor : { ...cursor, at: normalizedAt };
 }
 
@@ -1223,6 +1235,9 @@ export function capturePortalFrameOnce(
 
 const PORTAL_CLOSED_RE = /回传窗口不存在或已关闭|portal (?:window )?(?:not found|closed)/i;
 const CLOSED_PORTAL_TOMBSTONE_TTL_MS = 60_000;
+/** Hard FIFO cap on remembered closed portal IDs so 7x24h sessions never accumulate unbounded keys. */
+export const MAX_CLOSED_PORTALS = 512;
+const MAX_CLOSED_PORTAL_TOMBSTONES = 256;
 const closedPortals = new Set<string>();
 const closedPortalTombstones = new Map<string, number>();
 const portalClosedListeners = new Set<(item: PortalItem) => void>();
@@ -1249,14 +1264,22 @@ function notifyPortalClosed(item: PortalItem): void {
 
 function recordPortalClosedTombstone(hostId: string, portalId: string, now = Date.now()): void {
   const key = closedKey(hostId, portalId);
+  closedPortals.delete(key);
   closedPortals.add(key);
+  while (closedPortals.size > MAX_CLOSED_PORTALS) {
+    const oldestClosed = closedPortals.values().next().value;
+    if (oldestClosed === undefined) break;
+    closedPortals.delete(oldestClosed);
+  }
+  closedPortalTombstones.delete(key);
   closedPortalTombstones.set(key, now);
-  if (closedPortalTombstones.size > 256) {
+  if (closedPortalTombstones.size > MAX_CLOSED_PORTAL_TOMBSTONES) {
     const cutoff = now - CLOSED_PORTAL_TOMBSTONE_TTL_MS;
     for (const [k, ts] of closedPortalTombstones) {
       if (ts < cutoff) closedPortalTombstones.delete(k);
+      else break;
     }
-    while (closedPortalTombstones.size > 256) {
+    while (closedPortalTombstones.size > MAX_CLOSED_PORTAL_TOMBSTONES) {
       const oldest = closedPortalTombstones.keys().next().value;
       if (oldest === undefined) break;
       closedPortalTombstones.delete(oldest);

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -15,15 +15,25 @@ import {
   Plus,
   RotateCcw,
   RotateCw,
+  Search,
   Undo2,
 } from "lucide-react";
 import type { Agent, GitFileChange, GitFileStatusCode, GitStatusResult, RpcResult } from "@herdr-pocket/protocol";
 import { rpcCall } from "../lib/relay";
 import { buildSplitDiffRows, parseUnifiedPatch } from "../lib/gitDiff";
 import { useImeKeyGuard } from "../lib/composerKeys";
-import { detectCodeLanguage, highlightSingleLine } from "../lib/syntaxHighlight";
+import {
+  buildSafeSearchMatcher,
+  DEFAULT_PANE_FIND_OPTIONS,
+  isPaneElementActive,
+  PANE_FIND_EVENT,
+  type PaneFindEventDetail,
+  type PaneFindOptions,
+} from "../lib/paneFind";
+import { detectCodeLanguage, highlightSingleLine, type CodeLanguage } from "../lib/syntaxHighlight";
 import { liveStore } from "../lib/store";
 import { openDiffTab, openFileTab, type DiffTab } from "../shell/shellStore";
+import { PaneFindBar } from "./PaneFindBar";
 import { PocketSelect, useToast } from "./PocketUI";
 import { FileTypeIcon } from "./FileTypeIcon";
 import "../styles/git.css";
@@ -517,12 +527,119 @@ export function GitPanel({
   );
 }
 
+const MAX_DIFF_SEARCH_MATCHES = 2_000;
+const MAX_DIFF_LINE_SCAN_CHARS = 20_000;
+
+interface DiffSearchMatch {
+  rowIdx: number;
+  side: "unified" | "left" | "right";
+  start: number;
+  end: number;
+}
+
+function collectDiffMatches(
+  text: string,
+  regex: RegExp,
+  rowIdx: number,
+  side: "unified" | "left" | "right",
+  out: DiffSearchMatch[],
+  byCell: Map<string, DiffSearchMatch[]>,
+): void {
+  if (!text || out.length >= MAX_DIFF_SEARCH_MATCHES) return;
+  const haystack = text.length > MAX_DIFF_LINE_SCAN_CHARS ? text.slice(0, MAX_DIFF_LINE_SCAN_CHARS) : text;
+  regex.lastIndex = 0;
+  const key = `${rowIdx}:${side}`;
+  let cellHits: DiffSearchMatch[] | undefined;
+  while (out.length < MAX_DIFF_SEARCH_MATCHES) {
+    const m = regex.exec(haystack);
+    if (!m) break;
+    const len = m[0].length;
+    if (len === 0) {
+      regex.lastIndex += 1;
+      if (regex.lastIndex > haystack.length) break;
+      continue;
+    }
+    const hit: DiffSearchMatch = {
+      rowIdx,
+      side,
+      start: m.index,
+      end: m.index + len,
+    };
+    out.push(hit);
+    if (!cellHits) {
+      cellHits = [];
+      byCell.set(key, cellHits);
+    }
+    cellHits.push(hit);
+  }
+}
+
+function renderDiffLineWithMatches(
+  text: string,
+  lang: CodeLanguage,
+  cellMatches: readonly DiffSearchMatch[] | undefined,
+  activeMatch: DiffSearchMatch | undefined,
+): ReactNode {
+  if (!cellMatches || cellMatches.length === 0) {
+    return highlightSingleLine(text, lang);
+  }
+  const nodes: ReactNode[] = [];
+  let cursor = 0;
+  for (let i = 0; i < cellMatches.length; i += 1) {
+    const m = cellMatches[i]!;
+    if (m.start > cursor) {
+      nodes.push(<Fragment key={`p:${i}`}>{text.slice(cursor, m.start)}</Fragment>);
+    }
+    const isActive =
+      activeMatch !== undefined &&
+      activeMatch.rowIdx === m.rowIdx &&
+      activeMatch.side === m.side &&
+      activeMatch.start === m.start &&
+      activeMatch.end === m.end;
+    nodes.push(
+      <mark
+        key={`m:${i}`}
+        data-diff-active-match={isActive ? "true" : undefined}
+        style={
+          isActive
+            ? {
+                background: "color-mix(in srgb, var(--syn-tag) 34%, var(--warn-soft))",
+                color: "inherit",
+                borderRadius: 3,
+                boxShadow: "inset 0 0 0 1.5px var(--syn-tag)",
+              }
+            : {
+                background: "color-mix(in srgb, var(--warn-text) 24%, transparent)",
+                color: "inherit",
+                borderRadius: 3,
+                boxShadow: "inset 0 0 0 1px color-mix(in srgb, var(--warn-text) 42%, transparent)",
+              }
+        }
+      >
+        {text.slice(m.start, m.end)}
+      </mark>,
+    );
+    cursor = m.end;
+  }
+  if (cursor < text.length) {
+    nodes.push(<Fragment key="tail">{text.slice(cursor)}</Fragment>);
+  }
+  return nodes;
+}
+
 export function DiffTabView({ tab }: { tab: DiffTab }) {
   const toast = useToast();
+  const rootRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
   const [diff, setDiff] = useState<RpcResult<"git.diff"> | null>(null);
   const [mode, setMode] = useState<"split" | "unified">("split");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findOptions, setFindOptions] = useState<PaneFindOptions>(DEFAULT_PANE_FIND_OPTIONS);
+  const [activeMatchIdx, setActiveMatchIdx] = useState(0);
+  const [findFocusSeq, setFindFocusSeq] = useState(0);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -550,6 +667,98 @@ export function DiffTabView({ tab }: { tab: DiffTab }) {
   const splitRows = useMemo(() => (diff?.patch ? buildSplitDiffRows(diff.patch) : []), [diff?.patch]);
   const diffLang = useMemo(() => detectCodeLanguage(null, tab.path), [tab.path]);
 
+  const diffSearch = useMemo(() => {
+    const empty = {
+      matches: [] as DiffSearchMatch[],
+      byCell: new Map<string, DiffSearchMatch[]>(),
+      error: undefined as string | undefined,
+    };
+    if (!findOpen || !findQuery) return empty;
+    const compiled = buildSafeSearchMatcher(findQuery, findOptions);
+    if (compiled.error) {
+      return { matches: [] as DiffSearchMatch[], byCell: new Map<string, DiffSearchMatch[]>(), error: compiled.error };
+    }
+    if (!compiled.regex) return empty;
+    const matches: DiffSearchMatch[] = [];
+    const byCell = new Map<string, DiffSearchMatch[]>();
+    if (mode === "unified") {
+      for (let idx = 0; idx < unifiedLines.length; idx += 1) {
+        collectDiffMatches(unifiedLines[idx]!.text, compiled.regex, idx, "unified", matches, byCell);
+        if (matches.length >= MAX_DIFF_SEARCH_MATCHES) break;
+      }
+    } else {
+      for (let idx = 0; idx < splitRows.length; idx += 1) {
+        const r = splitRows[idx]!;
+        if (r.kind === "hunk") {
+          collectDiffMatches(r.header ?? "", compiled.regex, idx, "unified", matches, byCell);
+        } else {
+          if (r.left.kind !== "empty") {
+            collectDiffMatches(r.left.text, compiled.regex, idx, "left", matches, byCell);
+          }
+          if (r.right.kind !== "empty") {
+            collectDiffMatches(r.right.text, compiled.regex, idx, "right", matches, byCell);
+          }
+        }
+        if (matches.length >= MAX_DIFF_SEARCH_MATCHES) break;
+      }
+    }
+    return { matches, byCell, error: undefined };
+  }, [findOpen, findOptions, findQuery, mode, splitRows, unifiedLines]);
+
+  useEffect(() => {
+    setActiveMatchIdx(0);
+  }, [diff?.patch, findOpen, findOptions, findQuery, mode]);
+
+  const activeMatch =
+    diffSearch.matches.length > 0
+      ? diffSearch.matches[activeMatchIdx % diffSearch.matches.length]
+      : undefined;
+
+  useEffect(() => {
+    if (!findOpen || !activeMatch) return;
+    const container = bodyRef.current;
+    if (!container) return;
+    const markEl =
+      container.querySelector<HTMLElement>('[data-diff-active-match="true"]') ??
+      container.querySelector<HTMLElement>(`[data-diff-row="${activeMatch.rowIdx}"]`);
+    markEl?.scrollIntoView({ block: "center", inline: "nearest" });
+  }, [activeMatch, findOpen]);
+
+  const stepMatch = useCallback(
+    (delta: 1 | -1) => {
+      const count = diffSearch.matches.length;
+      if (count === 0) return;
+      setActiveMatchIdx((prev) => (prev + delta + count) % count);
+    },
+    [diffSearch.matches.length],
+  );
+
+  const findOpenRef = useRef(findOpen);
+  findOpenRef.current = findOpen;
+  const stepMatchRef = useRef(stepMatch);
+  stepMatchRef.current = stepMatch;
+
+  useEffect(() => {
+    const onPaneFind = (ev: Event) => {
+      const detail = (ev as CustomEvent<PaneFindEventDetail>).detail;
+      if (!detail) return;
+      if (!isPaneElementActive(rootRef.current)) return;
+      if (detail.action === "open") {
+        if (detail.seedQuery) setFindQuery(detail.seedQuery);
+        setFindOpen(true);
+        setFindFocusSeq((n) => n + 1);
+      } else if (detail.action === "next") {
+        if (findOpenRef.current) stepMatchRef.current(1);
+      } else if (detail.action === "prev") {
+        if (findOpenRef.current) stepMatchRef.current(-1);
+      } else if (detail.action === "close") {
+        if (findOpenRef.current) setFindOpen(false);
+      }
+    };
+    window.addEventListener(PANE_FIND_EVENT, onPaneFind);
+    return () => window.removeEventListener(PANE_FIND_EVENT, onPaneFind);
+  }, []);
+
   const toggleStage = async () => {
     try {
       if (tab.staged) {
@@ -566,7 +775,7 @@ export function DiffTabView({ tab }: { tab: DiffTab }) {
   };
 
   return (
-    <div className="diff-view">
+    <div ref={rootRef} className="diff-view">
       <div className="diff-bar">
         <span className="diff-path" title={tab.path}>{tab.path}</span>
         <span className={`diff-pill${tab.staged ? " staged" : ""}`}>
@@ -611,12 +820,58 @@ export function DiffTabView({ tab }: { tab: DiffTab }) {
           <FileText size={12} />
           <span>打开文件</span>
         </button>
+        <button
+          type="button"
+          className={`git-btn icon${findOpen ? " primary" : ""}`}
+          title="在 Diff 中查找"
+          aria-label="在 Diff 中查找"
+          aria-pressed={findOpen}
+          onClick={() => {
+            if (findOpen) {
+              setFindOpen(false);
+            } else {
+              setFindOpen(true);
+              setFindFocusSeq((n) => n + 1);
+            }
+          }}
+        >
+          <Search size={12} />
+        </button>
         <button type="button" className="git-btn icon" aria-label="刷新" onClick={() => void load()}>
           <RotateCcw size={12} />
         </button>
       </div>
 
-      <div className="diff-body">
+      {findOpen ? (
+        <div
+          style={{
+            flex: "none",
+            display: "flex",
+            justifyContent: "flex-end",
+            padding: "6px 12px",
+            borderBottom: "1px solid var(--divider)",
+            background: "var(--surface-2)",
+          }}
+        >
+          <PaneFindBar
+            open={findOpen}
+            query={findQuery}
+            onQueryChange={setFindQuery}
+            options={findOptions}
+            onOptionsChange={setFindOptions}
+            matchCount={diffSearch.matches.length}
+            activeIndex={activeMatchIdx}
+            error={diffSearch.error}
+            onNext={() => stepMatch(1)}
+            onPrev={() => stepMatch(-1)}
+            onClose={() => setFindOpen(false)}
+            placeholder="在 Diff 中查找…"
+            focusSeq={findFocusSeq}
+          />
+        </div>
+      ) : null}
+
+      <div ref={bodyRef} className="diff-body">
         {error ? (
           <div className="inline-alert" style={{ margin: 16 }}>{error}</div>
         ) : loading ? (
@@ -635,16 +890,24 @@ export function DiffTabView({ tab }: { tab: DiffTab }) {
             <tbody>
               {unifiedLines.map((ln, idx) =>
                 ln.kind === "hunk" ? (
-                  <tr key={idx} className="diff-hunk">
-                    <td colSpan={3}>{ln.text}</td>
+                  <tr key={idx} data-diff-row={idx} className="diff-hunk">
+                    <td colSpan={3}>
+                      {diffSearch.byCell.has(`${idx}:unified`)
+                        ? renderDiffLineWithMatches(ln.text, "plain", diffSearch.byCell.get(`${idx}:unified`), activeMatch)
+                        : ln.text}
+                    </td>
                   </tr>
                 ) : (
-                  <tr key={idx} className={ln.kind === "add" ? "diff-line-add" : ln.kind === "del" ? "diff-line-del" : undefined}>
+                  <tr
+                    key={idx}
+                    data-diff-row={idx}
+                    className={ln.kind === "add" ? "diff-line-add" : ln.kind === "del" ? "diff-line-del" : undefined}
+                  >
                     <td className="diff-ln">{ln.oldNo ?? ""}</td>
                     <td className="diff-ln">{ln.newNo ?? ""}</td>
                     <td className="diff-code">
                       {ln.kind === "add" ? "+" : ln.kind === "del" ? "-" : " "}
-                      {highlightSingleLine(ln.text, diffLang)}
+                      {renderDiffLineWithMatches(ln.text, diffLang, diffSearch.byCell.get(`${idx}:unified`), activeMatch)}
                     </td>
                   </tr>
                 ),
@@ -662,22 +925,30 @@ export function DiffTabView({ tab }: { tab: DiffTab }) {
             <tbody>
               {splitRows.map((r, idx) =>
                 r.kind === "hunk" ? (
-                  <tr key={idx} className="diff-hunk">
-                    <td colSpan={4}>{r.header}</td>
+                  <tr key={idx} data-diff-row={idx} className="diff-hunk">
+                    <td colSpan={4}>
+                      {diffSearch.byCell.has(`${idx}:unified`)
+                        ? renderDiffLineWithMatches(r.header ?? "", "plain", diffSearch.byCell.get(`${idx}:unified`), activeMatch)
+                        : r.header}
+                    </td>
                   </tr>
                 ) : (
-                  <tr key={idx}>
+                  <tr key={idx} data-diff-row={idx}>
                     <td className={`diff-ln${r.left.kind === "del" ? " diff-line-del" : r.left.kind === "empty" ? " diff-line-empty" : ""}`}>
                       {r.left.no ?? ""}
                     </td>
                     <td className={`diff-code diff-split-sep${r.left.kind === "del" ? " diff-line-del" : r.left.kind === "empty" ? " diff-line-empty" : ""}`}>
-                      {r.left.kind === "empty" ? "" : highlightSingleLine(r.left.text, diffLang)}
+                      {r.left.kind === "empty"
+                        ? ""
+                        : renderDiffLineWithMatches(r.left.text, diffLang, diffSearch.byCell.get(`${idx}:left`), activeMatch)}
                     </td>
                     <td className={`diff-ln${r.right.kind === "add" ? " diff-line-add" : r.right.kind === "empty" ? " diff-line-empty" : ""}`}>
                       {r.right.no ?? ""}
                     </td>
                     <td className={`diff-code${r.right.kind === "add" ? " diff-line-add" : r.right.kind === "empty" ? " diff-line-empty" : ""}`}>
-                      {r.right.kind === "empty" ? "" : highlightSingleLine(r.right.text, diffLang)}
+                      {r.right.kind === "empty"
+                        ? ""
+                        : renderDiffLineWithMatches(r.right.text, diffLang, diffSearch.byCell.get(`${idx}:right`), activeMatch)}
                     </td>
                   </tr>
                 ),

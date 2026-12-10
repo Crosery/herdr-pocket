@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   Activity,
@@ -144,6 +144,13 @@ import {
   type StageFrameMetrics,
 } from "../lib/portalStageCoords";
 import { ensureDirectLinkNow, rpcCall } from "../lib/relay";
+import {
+  extractSingleLineSelection,
+  isPaneElementActive,
+  PANE_FIND_EVENT,
+  registerActivePaneFind,
+  type PaneFindEventDetail,
+} from "../lib/paneFind";
 import { liveStore } from "../lib/store";
 import { openBrowserHub, openNativeBrowserSpaceTab } from "../shell/shellStore";
 import {
@@ -745,6 +752,7 @@ export function AiBrowserTabPane({
   const historyState = sharedBrowserHistoryStore.use((s) => s);
   const [historyPos, setHistoryPos] = useState<{ left: number; top: number } | null>(null);
   const [findState, setFindState] = useState(() => createFindInPageState(0));
+  const findRegId = useId();
   const findRequestSeqRef = useRef(0);
   const [viewportPresetId, setViewportPresetId] = useState<string>("default");
   const [siteColorSchemes, setSiteColorSchemes] = useState<Record<string, SiteColorScheme>>(loadSiteColorSchemes);
@@ -2852,9 +2860,19 @@ export function AiBrowserTabPane({
           input?.select();
           break;
         }
-        case "browser.find":
-          setFindState((prev) => openFindInPage(prev));
+        case "browser.find": {
+          const seed = extractSingleLineSelection();
+          setFindState((prev) => {
+            const opened = openFindInPage(prev);
+            return seed ? setFindQuery(opened, seed) : opened;
+          });
+          requestAnimationFrame(() => {
+            const input = rootRef.current?.querySelector<HTMLInputElement>('[data-testid="browser-find-bar"] input');
+            input?.focus();
+            input?.select();
+          });
           break;
+        }
         case "browser.reload":
         case "browser.hardReload":
           if (cefTab) void handleCefNav("reload", { reload: true });
@@ -2904,6 +2922,59 @@ export function AiBrowserTabPane({
     runAct,
     toggleHistoryPopover,
   ]);
+
+  // Register active browser find bar globally so Mod+G / Mod+Shift+G step page matches.
+  useEffect(() => {
+    if (!findState.open) return;
+    return registerActivePaneFind(`ai-browser:${findRegId}`);
+  }, [findRegId, findState.open]);
+
+  const activePaneRef = useRef(active);
+  activePaneRef.current = active;
+  const markupActiveRef = useRef(effectiveMarkupActive);
+  markupActiveRef.current = effectiveMarkupActive;
+  const findStateRef = useRef(findState);
+  findStateRef.current = findState;
+  const runFindInPageRef = useRef(runFindInPage);
+  runFindInPageRef.current = runFindInPage;
+  const handleCloseFindRef = useRef(handleCloseFind);
+  handleCloseFindRef.current = handleCloseFind;
+
+  // Listen to unified PANE_FIND_EVENT when this browser pane is visible/active so Cmd/Ctrl+F
+  // works without focus traps (e.g. when focus sits on neutral body or a native CEF surface).
+  useEffect(() => {
+    const onPaneFind = (ev: Event) => {
+      const detail = (ev as CustomEvent<PaneFindEventDetail>).detail;
+      if (!detail) return;
+      if (!activePaneRef.current || markupActiveRef.current) return;
+      if (!isPaneElementActive(rootRef.current)) return;
+      if (detail.action === "open") {
+        setFindState((prev) => {
+          const opened = openFindInPage(prev);
+          return detail.seedQuery ? setFindQuery(opened, detail.seedQuery) : opened;
+        });
+        requestAnimationFrame(() => {
+          const input = rootRef.current?.querySelector<HTMLInputElement>('[data-testid="browser-find-bar"] input');
+          input?.focus();
+          input?.select();
+        });
+      } else if (detail.action === "next") {
+        if (findStateRef.current.open && findStateRef.current.query.trim()) {
+          void runFindInPageRef.current(findStateRef.current.query, 1);
+        }
+      } else if (detail.action === "prev") {
+        if (findStateRef.current.open && findStateRef.current.query.trim()) {
+          void runFindInPageRef.current(findStateRef.current.query, -1);
+        }
+      } else if (detail.action === "close") {
+        if (findStateRef.current.open) {
+          handleCloseFindRef.current();
+        }
+      }
+    };
+    window.addEventListener(PANE_FIND_EVENT, onPaneFind);
+    return () => window.removeEventListener(PANE_FIND_EVENT, onPaneFind);
+  }, []);
 
   const inputQueueRef = useRef<Promise<void>>(Promise.resolve());
   const handleSendInput = useCallback(

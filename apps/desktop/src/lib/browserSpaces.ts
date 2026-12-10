@@ -36,6 +36,10 @@ export interface BrowserSpacesState {
 
 const STORAGE_KEY = "hp-browser-spaces-v1";
 const DEFAULT_SPACE_ID = "default";
+/** Maximum recently deleted AI space tombstones retained to suppress stale native snapshots (FIFO). */
+export const MAX_DELETED_SPACE_IDS = 128;
+/** Leading+trailing localStorage write coalescing window for rapid browser space/tab toggles. */
+const BROWSER_SPACES_PERSIST_COALESCE_MS = 120;
 
 function defaultTab(id = "panel-web", url = "about:blank", title = "新标签页"): BrowserSpaceTab {
   return { id, label: "p1", title, url, openedBy: "user" };
@@ -165,7 +169,11 @@ function loadInitial(): BrowserSpacesState {
   }
 }
 
-function persistState(s: BrowserSpacesState): void {
+let browserSpacesPersistTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingBrowserSpacesPersist: BrowserSpacesState | null = null;
+let lastBrowserSpacesPersistAt = 0;
+
+function writeBrowserSpacesStorageNow(s: BrowserSpacesState): void {
   try {
     if (typeof localStorage === "undefined") return;
     // Keep only persistent user spaces & bookmarks across restarts (strip transient previewDataUrl).
@@ -177,6 +185,61 @@ function persistState(s: BrowserSpacesState): void {
   } catch {
     // ignore storage errors
   }
+}
+
+/** Flushes any coalesced browser spaces localStorage write immediately (also invoked on pagehide/beforeunload). */
+export function flushBrowserSpacesPersistNow(): void {
+  if (browserSpacesPersistTimer !== null) {
+    clearTimeout(browserSpacesPersistTimer);
+    browserSpacesPersistTimer = null;
+  }
+  const next = pendingBrowserSpacesPersist;
+  pendingBrowserSpacesPersist = null;
+  if (!next) return;
+  lastBrowserSpacesPersistAt = Date.now();
+  writeBrowserSpacesStorageNow(next);
+}
+
+function persistState(s: BrowserSpacesState): void {
+  if (typeof localStorage === "undefined") return;
+  const now = Date.now();
+  if (
+    browserSpacesPersistTimer === null &&
+    (lastBrowserSpacesPersistAt === 0 || now - lastBrowserSpacesPersistAt >= BROWSER_SPACES_PERSIST_COALESCE_MS)
+  ) {
+    // Leading edge: persist immediately on first change after an idle window so single toggles stay synchronous.
+    lastBrowserSpacesPersistAt = now;
+    pendingBrowserSpacesPersist = null;
+    writeBrowserSpacesStorageNow(s);
+    return;
+  }
+  // Trailing edge: coalesce rapid toggles within the 120ms window into a single localStorage write.
+  pendingBrowserSpacesPersist = s;
+  if (browserSpacesPersistTimer === null) {
+    const remaining = Math.max(1, BROWSER_SPACES_PERSIST_COALESCE_MS - (now - lastBrowserSpacesPersistAt));
+    browserSpacesPersistTimer = setTimeout(() => {
+      browserSpacesPersistTimer = null;
+      flushBrowserSpacesPersistNow();
+    }, remaining);
+    if (
+      typeof browserSpacesPersistTimer === "object" &&
+      browserSpacesPersistTimer !== null &&
+      "unref" in browserSpacesPersistTimer &&
+      typeof (browserSpacesPersistTimer as { unref?: () => void }).unref === "function"
+    ) {
+      (browserSpacesPersistTimer as { unref: () => void }).unref();
+    }
+  }
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("pagehide", flushBrowserSpacesPersistNow);
+  window.addEventListener("beforeunload", flushBrowserSpacesPersistNow);
+}
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") flushBrowserSpacesPersistNow();
+  });
 }
 
 export const browserSpacesStore = createStore<BrowserSpacesState>(loadInitial());
@@ -194,8 +257,20 @@ export function removeBrowserBookmark(url: string): void {
 
 let tabCounter = 1;
 let spaceCounter = 1;
-/** Recently deleted space IDs suppressed from stale native AI snapshots until absent from a snapshot. */
+/** Recently deleted AI-browser space IDs suppressed from stale native AI snapshots until absent (FIFO-bounded). */
 const deletedSpaceIds = new Set<string>();
+
+function recordDeletedAiSpaceId(spaceId: string): void {
+  if (deletedSpaceIds.has(spaceId)) {
+    deletedSpaceIds.delete(spaceId);
+  }
+  deletedSpaceIds.add(spaceId);
+  while (deletedSpaceIds.size > MAX_DELETED_SPACE_IDS) {
+    const oldest = deletedSpaceIds.values().next().value;
+    if (oldest === undefined) break;
+    deletedSpaceIds.delete(oldest);
+  }
+}
 
 function nextTabId(spaceId: string): string {
   const clean = spaceId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 10) || "u";
@@ -335,7 +410,9 @@ export function deleteBrowserSpace(spaceId: string): void {
   const cur = browserSpacesStore.get();
   const victim = cur.spaces.find((s) => s.id === spaceId);
   if (!victim) return;
-  deletedSpaceIds.add(spaceId);
+  if (victim.kind === "ai") {
+    recordDeletedAiSpaceId(spaceId);
+  }
   for (const t of victim.tabs) void native.browserClose(t.id);
   const spaces = cur.spaces.filter((s) => s.id !== spaceId);
   const activeSpaceId = cur.activeSpaceId === spaceId ? (spaces[0]?.id ?? "") : cur.activeSpaceId;
@@ -634,6 +711,7 @@ export function installBrowserAiBridgeListeners(onOpenBrowserPanel: () => void):
 
   const offCmd = native.onBrowserAiCommand((cmd) => {
     if (cmd.kind === "open_space" && cmd.spaceId && cmd.panelId) {
+      deletedSpaceIds.delete(cmd.spaceId);
       const cur = browserSpacesStore.get();
       const url = cmd.url || "about:blank";
       const tab: BrowserSpaceTab = {

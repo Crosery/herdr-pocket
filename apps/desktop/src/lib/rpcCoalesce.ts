@@ -31,6 +31,8 @@ export const COALESCED_READ_METHODS: ReadonlySet<string> = new Set([
 
 const COOLDOWN_BASE_MS = 1_000;
 const COOLDOWN_MAX_MS = 15_000;
+/** Hard upper bound on retained RPC cool-down entries so 7x24h / 10M bursts stay strictly O(1) bounded. */
+export const MAX_RPC_COOLDOWN_ENTRIES = 512;
 
 export interface CoalescerError extends Error {
   code?: string;
@@ -58,24 +60,67 @@ function isBackoffError(err: unknown): boolean {
 export function createReadCoalescer(now: () => number = Date.now) {
   const inflight = new Map<string, Promise<unknown>>();
   const cooldown = new Map<string, { until: number; delay: number; err: unknown }>();
+  let minCooldownUntil = Number.POSITIVE_INFINITY;
+
+  function pruneExpiredCooldowns(currentNow: number): void {
+    if (cooldown.size === 0 || currentNow < minCooldownUntil) return;
+    let nextMin = Number.POSITIVE_INFINITY;
+    for (const [k, entry] of cooldown) {
+      if (currentNow >= entry.until) {
+        cooldown.delete(k);
+      } else if (entry.until < nextMin) {
+        nextMin = entry.until;
+      }
+    }
+    minCooldownUntil = nextMin;
+  }
+
+  function recordCooldown(key: string, delay: number, err: unknown, currentNow: number): void {
+    cooldown.delete(key);
+    if (cooldown.size > 0 && currentNow >= minCooldownUntil) {
+      pruneExpiredCooldowns(currentNow);
+    }
+    while (cooldown.size >= MAX_RPC_COOLDOWN_ENTRIES) {
+      const oldest = cooldown.keys().next().value;
+      if (oldest === undefined) break;
+      cooldown.delete(oldest);
+    }
+    const until = currentNow + delay;
+    cooldown.set(key, { until, delay, err });
+    if (until < minCooldownUntil) {
+      minCooldownUntil = until;
+    }
+  }
 
   function run<T>(to: string, method: string, params: unknown, exec: () => Promise<T>): Promise<T> {
     if (!COALESCED_READ_METHODS.has(method)) return exec();
     const key = stableKey(to, method, params);
     const pending = inflight.get(key);
     if (pending) return pending as Promise<T>;
+    const currentNow = now();
     const cd = cooldown.get(key);
-    if (cd && now() < cd.until) return Promise.reject(cd.err);
+    let prevDelay = 0;
+    if (cd) {
+      if (currentNow < cd.until) return Promise.reject(cd.err);
+      // Cooldown expired: capture delay for consecutive retry doubling and immediately release the old Error.
+      prevDelay = cd.delay;
+      cooldown.delete(key);
+    }
+    if (cooldown.size > 0 && currentNow >= minCooldownUntil) {
+      pruneExpiredCooldowns(currentNow);
+    }
     const p = exec().then(
       (res) => {
         cooldown.delete(key);
+        if (cooldown.size === 0) minCooldownUntil = Number.POSITIVE_INFINITY;
         return res;
       },
       (err: unknown) => {
         if (isBackoffError(err)) {
           const prev = cooldown.get(key);
-          const delay = prev ? Math.min(COOLDOWN_MAX_MS, prev.delay * 2) : COOLDOWN_BASE_MS;
-          cooldown.set(key, { until: now() + delay, delay, err });
+          const baseDelay = prev ? prev.delay : prevDelay;
+          const delay = baseDelay > 0 ? Math.min(COOLDOWN_MAX_MS, baseDelay * 2) : COOLDOWN_BASE_MS;
+          recordCooldown(key, delay, err, now());
         }
         throw err;
       },
@@ -90,16 +135,21 @@ export function createReadCoalescer(now: () => number = Date.now) {
   /** Forget cool-downs for a host (link came back online / network changed). */
   function resetHost(to: string): void {
     const prefix = `${to}\u0000`;
-    for (const k of [...cooldown.keys()]) if (k.startsWith(prefix)) cooldown.delete(k);
+    for (const k of cooldown.keys()) {
+      if (k.startsWith(prefix)) cooldown.delete(k);
+    }
+    if (cooldown.size === 0) minCooldownUntil = Number.POSITIVE_INFINITY;
   }
 
   return {
     run,
     resetHost,
     inflightCount: () => inflight.size,
+    cooldownCount: () => cooldown.size,
     reset: () => {
       inflight.clear();
       cooldown.clear();
+      minCooldownUntil = Number.POSITIVE_INFINITY;
     },
   };
 }

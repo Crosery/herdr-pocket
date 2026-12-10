@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   ArrowDown,
   ArrowLeft,
@@ -84,6 +84,14 @@ import { checkForUpdate } from "../lib/updates";
 import { agentSpace, allAgents, getAgentByKeyIndex, liveStore, settingsStore, spacedTitle, updateSettings, agentTitle } from "../lib/store";
 import { terminalOwnsCtrlK } from "../lib/termKeys";
 import {
+  dispatchPaneFind,
+  extractSingleLineSelection,
+  isAnyPaneFindOpen,
+  pushFocusRestore,
+  restoreSavedFocus,
+  setPendingChatJump,
+} from "../lib/paneFind";
+import {
   computeExactTerminalGrid,
   getCachedActiveTerminalPaneBox,
   invalidateActiveTerminalPaneBox,
@@ -159,6 +167,19 @@ import "../styles/shell.css";
 const PALETTE_DEEP_SEARCH_TIMEOUT_MS = 2_500;
 const PALETTE_DEEP_SEARCH_PER_HOST_LIMIT = 12;
 const PALETTE_DEEP_SEARCH_MAX_RESULTS = 24;
+/** Caps concurrent PTY/terminal spawns so rapid Cmd+T/Cmd+D bursts cannot trigger a fork-bomb. */
+const MAX_INFLIGHT_SPAWNS = 2;
+
+function isInsideXtermTextarea(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el) return false;
+  if (el.classList?.contains("xterm-helper-textarea")) return true;
+  return Boolean(
+    el.tagName === "TEXTAREA" &&
+      typeof el.closest === "function" &&
+      el.closest(".xterm, .term-box, .tp-term"),
+  );
+}
 
 const FRAME_ITEMS: Array<{ id: FrameSection; label: string; icon: PaletteItem["icon"] }> = [
   { id: "look", label: "外观", icon: PaletteIcon },
@@ -872,16 +893,20 @@ const DesktopPaletteHost = memo(function DesktopPaletteHost({
       {
         id: "term-search",
         group: "分屏",
-        label: "在当前终端输出中搜索",
+        label: "在当前面板中查找",
         keys: IS_MAC ? ["Mod", "F"] : ["Mod", "Shift", "F"],
         icon: Search,
-        terms: "find search terminal output 查找 搜索",
+        terms: "find search terminal chat file diff browser output 查找 搜索",
         run: () => {
           const ref = currentFocusedPane();
           const content = ref ? focusedLeafOfTab(ref.tab).content : null;
-          if (content?.kind === "agent") {
-            window.dispatchEvent(new CustomEvent("pocket:term-search", { detail: { agentKey: content.agentKey } }));
-          }
+          const seedQuery = extractSingleLineSelection();
+          dispatchPaneFind({
+            action: "open",
+            ...(ref ? { targetTabId: ref.tab.id, targetPaneId: ref.paneId } : {}),
+            ...(content?.kind === "agent" ? { targetAgentKey: content.agentKey } : {}),
+            ...(seedQuery ? { seedQuery } : {}),
+          });
         },
       },
       { id: "panel-files", group: "面板", label: "显示或隐藏文件", keys: ["Mod", "J"], icon: FolderTree, terms: "files", run: () => togglePanel("files") },
@@ -1117,11 +1142,48 @@ export function DesktopShell({
 }) {
   const toast = useToast();
   const palette = shellStore.use((s) => s.palette);
+  const settingsOpen = shellStore.use((s) => s.settings !== null);
   const browserHubOpen = shellStore.use((s) => s.browserHubOpen);
   const sidebarWidth = settingsStore.use((s) => s.sidebarWidth);
   const [create, setCreate] = useState<{ host: string | null; space: string | null; preferNewSpace?: boolean } | null>(null);
   const [addComputer, setAddComputer] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+  const inflightSpawnsRef = useRef(0);
+  const paletteFocusRestoreRef = useRef<(() => void) | null>(null);
+  const settingsFocusRestoreRef = useRef<(() => void) | null>(null);
+  const prevPaletteOpenRef = useRef(Boolean(palette));
+  const prevSettingsOpenRef = useRef(settingsOpen);
+
+  useLayoutEffect(() => {
+    const isOpen = Boolean(palette);
+    const wasOpen = prevPaletteOpenRef.current;
+    prevPaletteOpenRef.current = isOpen;
+    if (isOpen && !wasOpen) {
+      if (!paletteFocusRestoreRef.current) {
+        paletteFocusRestoreRef.current = pushFocusRestore();
+      }
+    } else if (!isOpen && wasOpen) {
+      const restore = paletteFocusRestoreRef.current;
+      paletteFocusRestoreRef.current = null;
+      if (restore) restore();
+      else restoreSavedFocus();
+    }
+  }, [palette]);
+
+  useLayoutEffect(() => {
+    const wasOpen = prevSettingsOpenRef.current;
+    prevSettingsOpenRef.current = settingsOpen;
+    if (settingsOpen && !wasOpen) {
+      if (!settingsFocusRestoreRef.current) {
+        settingsFocusRestoreRef.current = pushFocusRestore();
+      }
+    } else if (!settingsOpen && wasOpen) {
+      const restore = settingsFocusRestoreRef.current;
+      settingsFocusRestoreRef.current = null;
+      if (restore) restore();
+      else restoreSavedFocus();
+    }
+  }, [settingsOpen]);
 
   useModifierHoldHints();
   useEffect(() => startAttentionCenter(), []);
@@ -1190,23 +1252,26 @@ export function DesktopShell({
   }, []);
 
   // Track window focus & visibility to pause background GPU animations cleanly,
-  // release idle WebGL VRAM / trim session caches after 30s hidden, and keep spaces synced gently.
+  // release idle WebGL VRAM / trim session caches after 30s inactive (hidden or unfocused,
+  // including Linux X11/Wayland screen-off), handle native memory-pressure events, and keep spaces synced gently.
   useEffect(() => {
+    const WINDOW_IDLE_CLEANUP_MS = 30_000;
     let hiddenCleanupTimer: number | null = null;
     const syncFocusAttr = () => {
       if (typeof document === "undefined") return;
       const isHidden = document.hidden;
-      document.documentElement.dataset.appFocused =
-        !isHidden && document.hasFocus() ? "true" : "false";
-      if (isHidden) {
+      const isInactive = isHidden || !document.hasFocus();
+      document.documentElement.dataset.appFocused = isInactive ? "false" : "true";
+      if (isInactive) {
         if (hiddenCleanupTimer === null) {
           hiddenCleanupTimer = window.setTimeout(() => {
             hiddenCleanupTimer = null;
-            if (typeof document !== "undefined" && document.hidden) {
+            if (typeof document !== "undefined" && (document.hidden || !document.hasFocus())) {
               releaseInactiveWebglOnHide();
               trimSessionEventsCacheForBackground();
+              window.dispatchEvent(new CustomEvent("pocket:window-idle"));
             }
-          }, 30_000);
+          }, WINDOW_IDLE_CLEANUP_MS);
         }
       } else if (hiddenCleanupTimer !== null) {
         window.clearTimeout(hiddenCleanupTimer);
@@ -1227,7 +1292,32 @@ export function DesktopShell({
     window.addEventListener("blur", syncFocusAttr);
     window.addEventListener("resize", invalidateActiveTerminalPaneBox);
     document.addEventListener("visibilitychange", onVisOrFocus);
+
+    let cancelled = false;
+    let unlistenMemoryPressure: (() => void) | null = null;
+    if (native.available()) {
+      void import("@tauri-apps/api/event")
+        .then(({ listen }) =>
+          listen("pocket:memory-pressure", (ev) => {
+            releaseInactiveWebglOnHide();
+            trimSessionEventsCacheForBackground();
+            window.dispatchEvent(new CustomEvent("pocket:memory-pressure", { detail: ev.payload }));
+          }),
+        )
+        .then((unlisten) => {
+          if (cancelled) {
+            unlisten();
+          } else {
+            unlistenMemoryPressure = unlisten;
+          }
+        })
+        .catch(() => {});
+    }
+
     return () => {
+      cancelled = true;
+      unlistenMemoryPressure?.();
+      unlistenMemoryPressure = null;
       if (hiddenCleanupTimer !== null) window.clearTimeout(hiddenCleanupTimer);
       window.clearInterval(timer);
       window.removeEventListener("focus", onVisOrFocus);
@@ -1243,6 +1333,11 @@ export function DesktopShell({
       preferredSpace: string | null = null,
       splitTarget?: { tabId: string; paneId: string | null; direction: SplitDirection },
     ) => {
+      if (inflightSpawnsRef.current >= MAX_INFLIGHT_SPAWNS) {
+        return;
+      }
+      inflightSpawnsRef.current += 1;
+      try {
       const { devices: devs, agents: agMap, spaces: spMap } = liveStore.get();
       const allMap = getAgentByKeyIndex(agMap);
       const lookup = (k: string) => allMap.get(k);
@@ -1648,6 +1743,9 @@ export function DesktopShell({
         failCmdTTrace(cmdTTraceId, (e as Error)?.message || "create_failed");
         toast((e as Error).message, true);
       }
+      } finally {
+        inflightSpawnsRef.current = Math.max(0, inflightSpawnsRef.current - 1);
+      }
     },
     [toast],
   );
@@ -1772,6 +1870,62 @@ export function DesktopShell({
           }
         }
       }
+      const lowerKey = e.key.toLowerCase();
+      const imeBusy = e.isComposing || e.keyCode === 229 || e.key === "Process" || e.key === "Dead";
+      const dispatchOpenPaneFind = () => {
+        const cur = shellStore.get();
+        if (cur.palette) return;
+        const seedQuery = extractSingleLineSelection();
+        if (cur.settings) {
+          dispatchPaneFind({
+            action: "open",
+            ...(seedQuery ? { seedQuery } : {}),
+          });
+          return;
+        }
+        const ref = currentFocusedPane();
+        const content = ref ? focusedLeafOfTab(ref.tab).content : null;
+        dispatchPaneFind({
+          action: "open",
+          ...(ref ? { targetTabId: ref.tab.id, targetPaneId: ref.paneId } : {}),
+          ...(content?.kind === "agent" ? { targetAgentKey: content.agentKey } : {}),
+          ...(seedQuery ? { seedQuery } : {}),
+        });
+      };
+
+      // Global Find Next / Prev when any pane FindBar is open (Mod+Shift+G falls through to Git panel when closed).
+      if (!imeBusy && mod && !e.altKey && lowerKey === "g" && isAnyPaneFindOpen()) {
+        const cur = shellStore.get();
+        const dialogUp = Boolean(document.querySelector("[role=dialog][data-state=open]")) && !cur.settings && !cur.palette;
+        if (!dialogUp && !cur.palette) {
+          e.preventDefault();
+          logAction("ui", "ui.shortcut", { id: e.shiftKey ? "paneFindPrev" : "paneFindNext" });
+          dispatchPaneFind({ action: e.shiftKey ? "prev" : "next" });
+          return;
+        }
+      }
+
+      // Windows/Linux bare Ctrl+F opens unified pane find everywhere EXCEPT inside xterm (keeps readline ^F intact).
+      if (
+        !imeBusy &&
+        !IS_MAC &&
+        mod &&
+        !e.shiftKey &&
+        !e.altKey &&
+        lowerKey === "f" &&
+        !isInsideXtermTextarea(e.target) &&
+        !terminalOwnsCtrlK(e.target)
+      ) {
+        const cur = shellStore.get();
+        const dialogUp = Boolean(document.querySelector("[role=dialog][data-state=open]")) && !cur.settings && !cur.palette;
+        if (!dialogUp && !cur.palette) {
+          e.preventDefault();
+          logAction("ui", "ui.shortcut", { id: "terminalSearch" });
+          dispatchOpenPaneFind();
+          return;
+        }
+      }
+
       const id = matchShortcut(e);
       if (!id) return;
       if (!IS_MAC && !e.shiftKey && !e.altKey && /^[a-z]$/i.test(e.key) && terminalOwnsCtrlK(e.target)) return;
@@ -1786,7 +1940,14 @@ export function DesktopShell({
           setHelpOpen((prev) => !prev);
           break;
         case "jumpAgent":
-          setPalette(s.palette === "jump" ? false : "jump");
+          if (s.palette === "jump") {
+            setPalette(false);
+          } else {
+            if (!s.palette && !paletteFocusRestoreRef.current) {
+              paletteFocusRestoreRef.current = pushFocusRestore();
+            }
+            setPalette("jump");
+          }
           break;
         case "jumpUrgent":
           jumpUrgentRef.current();
@@ -1846,21 +2007,31 @@ export function DesktopShell({
           dispatchFocusedAgentAction("interruptAgent");
           break;
         case "terminalSearch": {
-          const ref = currentFocusedPane();
-          const content = ref ? focusedLeafOfTab(ref.tab).content : null;
-          if (content?.kind === "agent") {
-            window.dispatchEvent(new CustomEvent("pocket:term-search", { detail: { agentKey: content.agentKey } }));
-          }
+          dispatchOpenPaneFind();
           break;
         }
         case "palette":
-          setPalette(s.palette ? false : "command");
+          if (s.palette) {
+            setPalette(false);
+          } else {
+            if (!paletteFocusRestoreRef.current) {
+              paletteFocusRestoreRef.current = pushFocusRestore();
+            }
+            setPalette("command");
+          }
           break;
         case "settings":
-          if (s.settings) closeSettingsFrame();
-          else openSettingsFrame("look");
+          if (s.settings) {
+            closeSettingsFrame();
+          } else {
+            if (!settingsFocusRestoreRef.current) {
+              settingsFocusRestoreRef.current = pushFocusRestore();
+            }
+            openSettingsFrame("look");
+          }
           break;
         case "newAgent":
+          if (e.repeat) return;
           void spawnTerminalNow();
           break;
         case "closeTab":
@@ -1873,9 +2044,11 @@ export function DesktopShell({
           cycleTab(-1, currentVisibleTabs());
           break;
         case "splitRight":
+          if (e.repeat) return;
           splitFocusedTerminal("right");
           break;
         case "splitDown":
+          if (e.repeat) return;
           splitFocusedTerminal("down");
           break;
         case "zoomPane": {
@@ -2006,7 +2179,23 @@ export function DesktopShell({
         run: () => {
           if (!hit.agentKey) return;
           const target = byAgentKey.get(hit.agentKey);
-          openAgentTab(hit.agentKey, canUseChatUi(target) ? "chat" : "term", { trigger: "shortcut" });
+          const useChat = canUseChatUi(target);
+          const jumpQuery = query.trim().replace(/^chat:\s*/i, "").trim() || query.trim();
+          if (jumpQuery) {
+            setPendingChatJump(hit.agentKey, {
+              query: jumpQuery,
+              ...(hit.eventId ? { eventId: hit.eventId } : {}),
+            });
+          }
+          openAgentTab(hit.agentKey, useChat ? "chat" : "term", { trigger: "shortcut" });
+          if (jumpQuery) {
+            dispatchPaneFind({
+              action: "open",
+              targetAgentKey: hit.agentKey,
+              seedQuery: jumpQuery,
+              ...(hit.eventId ? { targetEventId: hit.eventId } : {}),
+            });
+          }
         },
       }));
     },
@@ -2070,7 +2259,23 @@ export function DesktopShell({
                 source: ch.source === "live_rg" ? "live" : "uniflo",
                 run: () => {
                   if (ch.agentKey && byAgentKey.has(ch.agentKey)) {
-                    openAgentTab(ch.agentKey, canUseChatUi(target) ? "chat" : "term", { trigger: "shortcut" });
+                    const useChat = canUseChatUi(target);
+                    const jumpQuery = query.trim().replace(/^chat:\s*/i, "").trim() || query.trim();
+                    if (jumpQuery) {
+                      setPendingChatJump(ch.agentKey, {
+                        query: jumpQuery,
+                        ...(ch.eventId ? { eventId: ch.eventId } : {}),
+                      });
+                    }
+                    openAgentTab(ch.agentKey, useChat ? "chat" : "term", { trigger: "shortcut" });
+                    if (jumpQuery) {
+                      dispatchPaneFind({
+                        action: "open",
+                        targetAgentKey: ch.agentKey,
+                        seedQuery: jumpQuery,
+                        ...(ch.eventId ? { targetEventId: ch.eventId } : {}),
+                      });
+                    }
                   } else {
                     toast(`历史会话「${ch.title || ch.sessionKey}」当前未在运行中`);
                   }

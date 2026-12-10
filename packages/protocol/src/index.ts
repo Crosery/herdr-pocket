@@ -5088,11 +5088,36 @@ export function parseClientConfig(raw: unknown): { config: ClientConfig; problem
   return { config: config as unknown as ClientConfig, problems };
 }
 
+const FORBIDDEN_CONFIG_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function isForbiddenConfigKey(segment: string): boolean {
+  return FORBIDDEN_CONFIG_KEYS.has(segment);
+}
+
+function cloneSafeConfigValue(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return undefined;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => cloneSafeConfigValue(item, seen));
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (isForbiddenConfigKey(k)) continue;
+      out[k] = cloneSafeConfigValue(v, seen);
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
 export function getConfigValue(config: ClientConfig, key: string): ConfigValue | undefined {
   const parts = key.split(".");
   if (parts.length !== 2) return undefined;
   const [section, name] = parts as [string, string];
-  if (!section || !name) return undefined;
+  if (!section || !name || isForbiddenConfigKey(section) || isForbiddenConfigKey(name)) return undefined;
   const root = config as unknown as Record<string, unknown>;
   if (!Object.hasOwn(root, section)) return undefined;
   const sec = root[section];
@@ -5106,15 +5131,33 @@ export function getConfigValue(config: ClientConfig, key: string): ConfigValue |
  * everything else as it was, and `version` written. Validate first (`parseConfigText`, `configValueError`).
  */
 export function withConfigValue(raw: unknown, key: string, value: ConfigValue | undefined): Record<string, unknown> {
-  const file: Record<string, unknown> = raw && typeof raw === "object" && !Array.isArray(raw) ? structuredClone(raw as Record<string, unknown>) : {};
-  const [section, name] = key.split(".") as [string, string];
+  const file: Record<string, unknown> =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (cloneSafeConfigValue(raw) as Record<string, unknown>)
+      : {};
+  const v = file.version;
+  const out: Record<string, unknown> = {
+    version: typeof v === "number" && Number.isInteger(v) && v > CLIENT_CONFIG_VERSION ? v : CLIENT_CONFIG_VERSION,
+  };
+  for (const [k, x] of Object.entries(file)) {
+    if (k === "version" || isForbiddenConfigKey(k)) continue;
+    out[k] = x;
+  }
+  if (typeof key !== "string") return out;
+  const parts = key.split(".");
+  if (parts.length !== 2) return out;
+  const [section, name] = parts as [string, string];
+  if (!section || !name || isForbiddenConfigKey(section) || isForbiddenConfigKey(name)) return out;
   const spec = configKeySpec(key);
   if (spec && value !== undefined) value = normalizeConfigValue(spec, value);
-  const v = file.version;
-  const out: Record<string, unknown> = { version: typeof v === "number" && Number.isInteger(v) && v > CLIENT_CONFIG_VERSION ? v : CLIENT_CONFIG_VERSION };
-  for (const [k, x] of Object.entries(file)) if (k !== "version") out[k] = x;
   const cur = Object.hasOwn(out, section) ? out[section] : undefined;
-  const sec: Record<string, unknown> = cur && typeof cur === "object" && !Array.isArray(cur) ? { ...(cur as Record<string, unknown>) } : {};
+  const sec: Record<string, unknown> = {};
+  if (cur && typeof cur === "object" && !Array.isArray(cur)) {
+    for (const [k, x] of Object.entries(cur as Record<string, unknown>)) {
+      if (isForbiddenConfigKey(k)) continue;
+      sec[k] = x;
+    }
+  }
   if (value === undefined) delete sec[name];
   else sec[name] = Array.isArray(value) ? [...value] : value;
   if (Object.keys(sec).length) out[section] = sec;
@@ -6018,13 +6061,76 @@ export function utf8Encode(s: string): Uint8Array {
   return Uint8Array.from(out);
 }
 
+interface Utf8BoundaryState {
+  expectedContBytes: number;
+  contLower: number;
+  contUpper: number;
+}
+
+const UTF8_CONT_MIN = 0x80;
+const UTF8_CONT_MAX = 0xbf;
+
+function advanceUtf8BoundaryState(state: Utf8BoundaryState, chunk: Uint8Array): void {
+  let needed = state.expectedContBytes;
+  let lower = state.contLower;
+  let upper = state.contUpper;
+  const len = chunk.length;
+  for (let i = 0; i < len; i += 1) {
+    const b = chunk[i]!;
+    if (needed === 0) {
+      if (b < 0x80) continue;
+      if (b >= 0xc2 && b <= 0xdf) {
+        needed = 1;
+        lower = UTF8_CONT_MIN;
+        upper = UTF8_CONT_MAX;
+      } else if (b >= 0xe0 && b <= 0xef) {
+        needed = 2;
+        lower = b === 0xe0 ? 0xa0 : UTF8_CONT_MIN;
+        upper = b === 0xed ? 0x9f : UTF8_CONT_MAX;
+      } else if (b >= 0xf0 && b <= 0xf4) {
+        needed = 3;
+        lower = b === 0xf0 ? 0x90 : UTF8_CONT_MIN;
+        upper = b === 0xf4 ? 0x8f : UTF8_CONT_MAX;
+      }
+      continue;
+    }
+    if (b >= lower && b <= upper) {
+      needed -= 1;
+      lower = UTF8_CONT_MIN;
+      upper = UTF8_CONT_MAX;
+      continue;
+    }
+    // Invalid continuation byte aborts the pending sequence and re-processes `b` as a fresh byte
+    // per the WHATWG UTF-8 decoder algorithm.
+    needed = 0;
+    lower = UTF8_CONT_MIN;
+    upper = UTF8_CONT_MAX;
+    if (b < 0x80) continue;
+    if (b >= 0xc2 && b <= 0xdf) {
+      needed = 1;
+    } else if (b >= 0xe0 && b <= 0xef) {
+      needed = 2;
+      lower = b === 0xe0 ? 0xa0 : UTF8_CONT_MIN;
+      upper = b === 0xed ? 0x9f : UTF8_CONT_MAX;
+    } else if (b >= 0xf0 && b <= 0xf4) {
+      needed = 3;
+      lower = b === 0xf0 ? 0x90 : UTF8_CONT_MIN;
+      upper = b === 0xf4 ? 0x8f : UTF8_CONT_MAX;
+    }
+  }
+  state.expectedContBytes = needed;
+  state.contLower = lower;
+  state.contUpper = upper;
+}
+
 /**
  * True when `b` does not end inside an incomplete trailing UTF-8 multibyte sequence,
  * so a streaming `TextDecoder` has zero buffered lead bytes and can be rotated safely.
  */
-export function endsOnCompleteUtf8Boundary(b: Uint8Array): boolean {
+export function endsOnCompleteUtf8Boundary(b: Uint8Array, priorPendingCont = 0): boolean {
+  const pending = Number.isInteger(priorPendingCont) && priorPendingCont > 0 ? Math.min(priorPendingCont, 3) : 0;
   const len = b.length;
-  if (len === 0) return true;
+  if (len === 0) return pending === 0;
   const last = b[len - 1]!;
   if (last < 0x80) return true;
   let cont = 0;
@@ -6033,7 +6139,7 @@ export function endsOnCompleteUtf8Boundary(b: Uint8Array): boolean {
     cont += 1;
     idx -= 1;
   }
-  if (idx < 0) return true; // stray continuation bytes only: invalid, never pending
+  if (idx < 0) return pending === 0 || cont >= pending;
   const lead = b[idx]!;
   if (lead >= 0xc2 && lead <= 0xdf) return cont >= 1;
   if (lead >= 0xe0 && lead <= 0xef) {
@@ -6061,7 +6167,16 @@ export function createRotatingUtf8StreamDecoder(rotateBytes = TEXT_DECODER_ROTAT
 } {
   let decoder: { decode(b: Uint8Array, options?: { stream?: boolean }): string } | null = null;
   let bytesDecoded = 0;
-  let pendingIncomplete = false;
+  const utf8State: Utf8BoundaryState = {
+    expectedContBytes: 0,
+    contLower: UTF8_CONT_MIN,
+    contUpper: UTF8_CONT_MAX,
+  };
+  const resetUtf8State = () => {
+    utf8State.expectedContBytes = 0;
+    utf8State.contLower = UTF8_CONT_MIN;
+    utf8State.contUpper = UTF8_CONT_MAX;
+  };
   const makeDecoder = () => {
     const Ctor = codecs.TextDecoder;
     if (!Ctor) return null;
@@ -6075,19 +6190,19 @@ export function createRotatingUtf8StreamDecoder(rotateBytes = TEXT_DECODER_ROTAT
     reset() {
       decoder = null;
       bytesDecoded = 0;
-      pendingIncomplete = false;
+      resetUtf8State();
     },
     decode(chunk: Uint8Array): string {
       if (chunk.byteLength === 0) return "";
       if (!decoder) {
         decoder = makeDecoder();
         bytesDecoded = 0;
-        pendingIncomplete = false;
+        resetUtf8State();
       }
       if (!decoder) {
         return utf8Decode(chunk);
       }
-      if (!pendingIncomplete && bytesDecoded + chunk.byteLength > rotateBytes) {
+      if (utf8State.expectedContBytes === 0 && bytesDecoded + chunk.byteLength > rotateBytes) {
         decoder = makeDecoder();
         bytesDecoded = 0;
         if (!decoder) return utf8Decode(chunk);
@@ -6095,8 +6210,8 @@ export function createRotatingUtf8StreamDecoder(rotateBytes = TEXT_DECODER_ROTAT
       try {
         const out = decoder.decode(chunk, { stream: true });
         bytesDecoded += chunk.byteLength;
-        pendingIncomplete = !endsOnCompleteUtf8Boundary(chunk);
-        if (!pendingIncomplete && bytesDecoded >= rotateBytes) {
+        advanceUtf8BoundaryState(utf8State, chunk);
+        if (utf8State.expectedContBytes === 0 && bytesDecoded >= rotateBytes) {
           decoder = makeDecoder();
           bytesDecoded = 0;
         }
@@ -6104,15 +6219,20 @@ export function createRotatingUtf8StreamDecoder(rotateBytes = TEXT_DECODER_ROTAT
       } catch {
         decoder = makeDecoder();
         bytesDecoded = 0;
-        pendingIncomplete = false;
+        resetUtf8State();
         if (decoder) {
           try {
             const out = decoder.decode(chunk, { stream: true });
             bytesDecoded = chunk.byteLength;
-            pendingIncomplete = !endsOnCompleteUtf8Boundary(chunk);
+            advanceUtf8BoundaryState(utf8State, chunk);
+            if (utf8State.expectedContBytes === 0 && bytesDecoded >= rotateBytes) {
+              decoder = makeDecoder();
+              bytesDecoded = 0;
+            }
             return out;
           } catch {
             decoder = null;
+            resetUtf8State();
           }
         }
         return utf8Decode(chunk);
@@ -6395,10 +6515,21 @@ function compareStringPrefix(a: string, aLen: number, b: string, bLen: number): 
   return aLen < bLen ? -1 : aLen > bLen ? 1 : 0;
 }
 
+function convToolSamePosSubRank(kind: ConvEvent["kind"]): number {
+  return kind === "tool_call" ? 0 : kind === "tool_result" ? 1 : 2;
+}
+
 function compareConvSamePos(a: ConvEvent, b: ConvEvent): number {
-  const aRank = CONV_KIND_RANK[a.kind] ?? 99;
-  const bRank = CONV_KIND_RANK[b.kind] ?? 99;
+  const aIsTool = a.kind === "tool_call" || a.kind === "tool_result";
+  const bIsTool = b.kind === "tool_call" || b.kind === "tool_result";
+  const aRank = aIsTool ? (CONV_KIND_RANK.tool_call ?? 2) : (CONV_KIND_RANK[a.kind] ?? 99);
+  const bRank = bIsTool ? (CONV_KIND_RANK.tool_call ?? 2) : (CONV_KIND_RANK[b.kind] ?? 99);
   if (aRank !== bRank) return aRank - bRank;
+  if (aIsTool && bIsTool) {
+    if (a.ts !== b.ts) return a.ts - b.ts;
+    const subRankCmp = convToolSamePosSubRank(a.kind) - convToolSamePosSubRank(b.kind);
+    if (subRankCmp !== 0) return subRankCmp;
+  }
 
   const aId = a.id;
   const bId = b.id;
@@ -6940,3 +7071,4 @@ export * from "./modelErrors.ts";
 export * from "./terminalChat.ts";
 export * from "./slashPresentation.ts";
 export * from "./fileIconThemes.ts";
+export * from "./todoProjection.ts";

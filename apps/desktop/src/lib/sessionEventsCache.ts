@@ -496,6 +496,7 @@ export function createSessionPrefetcher(
     const startGlobalEpoch = globalEpoch;
     const startAgentEpoch = getAgentEpoch(ak);
     const startKeyEpoch = getKeyEpoch(key);
+    const startSeq = epochSeq;
 
     const task = new Promise<void>((resolve) => {
       const run = () => {
@@ -517,7 +518,13 @@ export function createSessionPrefetcher(
                 : (sessionKey ?? "").trim();
             if (!resolvedSession) return;
             const resolvedKey = cacheKey(agentKey, resolvedSession);
-            if (resolvedKey && resolvedKey !== key && getKeyEpoch(resolvedKey) > startKeyEpoch) {
+            if (
+              resolvedKey &&
+              resolvedKey !== key &&
+              (cache.has(resolvedKey) || sessionEpochs.has(resolvedKey) || getKeyEpoch(resolvedKey) > startSeq)
+            ) {
+              // Never compare another session's epoch against `startKeyEpoch` of `key`:
+              // refuse to clobber any already-cached, previously-touched, or in-flight-updated `resolvedKey`.
               return;
             }
             const olderCursor =

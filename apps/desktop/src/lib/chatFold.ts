@@ -136,7 +136,15 @@ function sameToolInput(a: unknown, b: unknown): boolean {
 
 function sameEvent(a: ConvEvent, b: ConvEvent): boolean {
   if (a === b) return true;
-  if (a.kind !== b.kind || a.ts !== b.ts || a.pos !== b.pos || a.partial !== b.partial || a.truncated !== b.truncated) {
+  if (
+    a.id !== b.id ||
+    a.session !== b.session ||
+    a.kind !== b.kind ||
+    a.ts !== b.ts ||
+    a.pos !== b.pos ||
+    a.partial !== b.partial ||
+    a.truncated !== b.truncated
+  ) {
     return false;
   }
   switch (a.kind) {
@@ -151,7 +159,23 @@ function sameEvent(a: ConvEvent, b: ConvEvent): boolean {
     case "tool_call":
       return b.kind === "tool_call" && a.name === b.name && a.call_id === b.call_id && sameToolInput(a.input, b.input);
     case "tool_result":
-      return b.kind === "tool_result" && a.call_id === b.call_id && a.is_error === b.is_error && a.output === b.output;
+      return (
+        b.kind === "tool_result" &&
+        a.call_id === b.call_id &&
+        a.name === b.name &&
+        a.is_error === b.is_error &&
+        a.output === b.output
+      );
+    case "turn_end":
+      return b.kind === "turn_end" && a.reason === b.reason;
+    case "usage":
+      return (
+        b.kind === "usage" &&
+        a.input === b.input &&
+        a.output === b.output &&
+        a.cost_usd === b.cost_usd &&
+        a.model === b.model
+      );
     default:
       return true;
   }
@@ -479,7 +503,10 @@ export function reconcileSessionEventsBatch(
 }
 
 export interface BufferedEventMerger {
-  onInitialPage: (events: ConvEvent[], options?: { replace?: boolean }) => void;
+  onInitialPage: (
+    events: ConvEvent[],
+    options?: { replace?: boolean; sessionKey?: string | null; clearBoundaryTs?: number },
+  ) => void;
   onInitialReady: () => void;
   onStreamEvent: (ev: ConvEvent) => void;
   reset: () => void;
@@ -522,7 +549,10 @@ export function createBufferedEventMerger(
     liveBatch = [];
   };
 
-  const onInitialPage = (events: ConvEvent[], options?: { replace?: boolean }) => {
+  const onInitialPage = (
+    events: ConvEvent[],
+    options?: { replace?: boolean; sessionKey?: string | null; clearBoundaryTs?: number },
+  ) => {
     if (disposed) return;
     clearFallback();
     pageReady = true;
@@ -533,9 +563,75 @@ export function createBufferedEventMerger(
         clearTimeout(flushTimer);
         flushTimer = null;
       }
+      const pendingLive = liveBatch;
       liveBatch = [];
-      // Never concatenate pre-switch buffered frames onto a session replacement snapshot.
-      applyMerge(events, options);
+      const queued =
+        buffered.length && pendingLive.length
+          ? [...buffered, ...pendingLive]
+          : buffered.length
+            ? buffered
+            : pendingLive;
+      if (!queued.length) {
+        applyMerge(events, options);
+        return;
+      }
+      const pageSession =
+        normalizeSessionKey(options.sessionKey) ??
+        events.reduce<string | null>((acc, ev) => acc ?? normalizeSessionKey(ev.session), null);
+      if (!pageSession) {
+        // Empty replacement without an explicit session key: cleanly drop all pre-switch frames.
+        applyMerge(events, options);
+        return;
+      }
+      const clearBoundaryTs =
+        typeof options.clearBoundaryTs === "number" &&
+        Number.isFinite(options.clearBoundaryTs) &&
+        options.clearBoundaryTs > 0
+          ? options.clearBoundaryTs
+          : 0;
+      const latestById = new Map<string, ConvEvent>();
+      for (const ev of events) latestById.set(ev.id, ev);
+      const preserved: ConvEvent[] = [];
+      for (const ev of queued) {
+        if (normalizeSessionKey(ev.session) !== pageSession) continue;
+        if (clearBoundaryTs > 0 && ev.ts > 0 && ev.ts <= clearBoundaryTs) continue;
+        const existing = latestById.get(ev.id);
+        if (!existing) {
+          latestById.set(ev.id, ev);
+          preserved.push(ev);
+          continue;
+        }
+        if (sameEvent(existing, ev)) continue;
+        if (!existing.partial && ev.partial) continue;
+        if (existing.partial && !ev.partial) {
+          latestById.set(ev.id, ev);
+          preserved.push(ev);
+          continue;
+        }
+        const cmp = compareConvEventsSafe(ev, existing);
+        if (cmp > 0) {
+          latestById.set(ev.id, ev);
+          preserved.push(ev);
+          continue;
+        }
+        if (
+          cmp === 0 &&
+          ev.partial &&
+          existing.partial &&
+          "text" in ev &&
+          "text" in existing &&
+          typeof ev.text === "string" &&
+          typeof existing.text === "string" &&
+          ev.text.length > existing.text.length
+        ) {
+          latestById.set(ev.id, ev);
+          preserved.push(ev);
+        }
+      }
+      // Preserve same-session live frames absent from or fresher than the replacement page,
+      // while discarding frames from any other session (or older than an explicit clear boundary).
+      const combined = preserved.length ? [...events, ...preserved] : events;
+      applyMerge(combined, options);
       return;
     }
     const combined = buffered.length ? [...events, ...buffered] : events;
@@ -970,6 +1066,7 @@ interface InternalFoldResult {
   lastBarrierRowCount: number;
   barrierCallIds: Set<string>;
   barrierResultIds: Set<string>;
+  mutatedPriorAssistant?: boolean;
 }
 
 export interface InlineThinkingSplit {
@@ -1461,6 +1558,7 @@ function foldConvEventsInternal(
   mode: ChatDisplayMode,
   hasPriorNonTurnEndRow: boolean,
   collectBarrierCallIds = true,
+  priorAssistant?: Extract<ChatRow, { kind: "assistant" }>,
 ): InternalFoldResult {
   const rows: ChatRow[] = [];
   const openByCallId = new Map<string, ToolStep[]>();
@@ -1477,6 +1575,7 @@ function foldConvEventsInternal(
   let lastBarrierResultIdCount = 0;
   let activeStreamingRowIdx = -1;
   let pendingHasStreamingThinking = false;
+  let mutatedPriorAssistant = false;
 
   const clearPriorStreaming = () => {
     if (pendingHasStreamingThinking) {
@@ -1811,7 +1910,7 @@ function foldConvEventsInternal(
         }
         if (!answer.trim()) break;
         flushPending();
-        const prevAsst = rows[rows.length - 1];
+        const prevAsst = rows.length > 0 ? rows[rows.length - 1] : priorAssistant;
         if (
           prevAsst?.kind === "assistant" &&
           !e.partial &&
@@ -1820,7 +1919,21 @@ function foldConvEventsInternal(
           Math.abs((e.ts || 0) - (prevAsst.ts || 0)) <= 15_000 &&
           prevAsst.text.replace(/[\s\u200B-\u200D\uFEFF]+/g, "") === answer.replace(/[\s\u200B-\u200D\uFEFF]+/g, "")
         ) {
-          if (e.model && !prevAsst.model) prevAsst.model = e.model;
+          if (e.model && !prevAsst.model) {
+            if (rows.length > 0) {
+              prevAsst.model = e.model;
+              if (rows.length === lastBarrierRowCount) {
+                // Post-barrier event mutated the barrier row's model: invalidate barrier so rewind stays exact.
+                lastBarrierEventIdx = -1;
+                lastBarrierRowCount = 0;
+                lastBarrierCallIdCount = 0;
+                lastBarrierResultIdCount = 0;
+              }
+            } else {
+              // Avoid mutating the frozen prefix barrier row; caller will fall back to full fold.
+              mutatedPriorAssistant = true;
+            }
+          }
           break;
         }
         rows.push({
@@ -2063,7 +2176,14 @@ function foldConvEventsInternal(
   if (barrierResultIds.size && seenResultIdsList.slice(lastBarrierResultIdCount).some((id) => barrierResultIds.has(id))) {
     lastBarrierEventIdx = -1;
   }
-  return { rows, lastBarrierEventIdx, lastBarrierRowCount, barrierCallIds, barrierResultIds };
+  return {
+    rows,
+    lastBarrierEventIdx,
+    lastBarrierRowCount,
+    barrierCallIds,
+    barrierResultIds,
+    ...(mutatedPriorAssistant ? { mutatedPriorAssistant: true } : {}),
+  };
 }
 
 /**
@@ -2115,44 +2235,48 @@ export function foldConvEventsIncremental(
     }
     if (canReuse) {
       const tailEvents = events.slice(prevCache.prefixEventCount);
-      const tailRes = foldConvEventsInternal(tailEvents, mode, true);
-      const combinedRows = tailRes.rows.length
-        ? [...prevCache.prefixRows, ...tailRes.rows]
-        : prevCache.prefixRows;
+      const lastPrefixRow = prevCache.prefixRows[prevCache.prefixRows.length - 1];
+      const priorAssistant = lastPrefixRow?.kind === "assistant" ? lastPrefixRow : undefined;
+      const tailRes = foldConvEventsInternal(tailEvents, mode, true, true, priorAssistant);
+      if (!tailRes.mutatedPriorAssistant) {
+        const combinedRows = tailRes.rows.length
+          ? [...prevCache.prefixRows, ...tailRes.rows]
+          : prevCache.prefixRows;
 
-      let nextCache: IncrementalFoldCache;
-      if (tailRes.lastBarrierEventIdx >= 0) {
-        const newPrefixEventCount = prevCache.prefixEventCount + tailRes.lastBarrierEventIdx + 1;
-        const newPrefixRows = [
-          ...prevCache.prefixRows,
-          ...tailRes.rows.slice(0, tailRes.lastBarrierRowCount),
-        ];
-        let mergedCallIds = prevCache.prefixCallIds;
-        if (tailRes.barrierCallIds.size > 0) {
-          mergedCallIds = new Set(prevCache.prefixCallIds);
-          for (const cid of tailRes.barrierCallIds) mergedCallIds.add(cid);
+        let nextCache: IncrementalFoldCache;
+        if (tailRes.lastBarrierEventIdx >= 0) {
+          const newPrefixEventCount = prevCache.prefixEventCount + tailRes.lastBarrierEventIdx + 1;
+          const newPrefixRows = [
+            ...prevCache.prefixRows,
+            ...tailRes.rows.slice(0, tailRes.lastBarrierRowCount),
+          ];
+          let mergedCallIds = prevCache.prefixCallIds;
+          if (tailRes.barrierCallIds.size > 0) {
+            mergedCallIds = new Set(prevCache.prefixCallIds);
+            for (const cid of tailRes.barrierCallIds) mergedCallIds.add(cid);
+          }
+          let mergedResultIds = prevCache.prefixResultIds;
+          if (tailRes.barrierResultIds.size > 0) {
+            mergedResultIds = new Set(prevCache.prefixResultIds);
+            for (const rid of tailRes.barrierResultIds) mergedResultIds.add(rid);
+          }
+          nextCache = {
+            mode,
+            prefixEventCount: newPrefixEventCount,
+            prefixEvents: events.slice(0, newPrefixEventCount),
+            prefixRows: newPrefixRows,
+            prefixCallIds: mergedCallIds,
+            prefixResultIds: mergedResultIds,
+          };
+        } else {
+          nextCache = prevCache;
         }
-        let mergedResultIds = prevCache.prefixResultIds;
-        if (tailRes.barrierResultIds.size > 0) {
-          mergedResultIds = new Set(prevCache.prefixResultIds);
-          for (const rid of tailRes.barrierResultIds) mergedResultIds.add(rid);
-        }
-        nextCache = {
-          mode,
-          prefixEventCount: newPrefixEventCount,
-          prefixEvents: events.slice(0, newPrefixEventCount),
-          prefixRows: newPrefixRows,
-          prefixCallIds: mergedCallIds,
-          prefixResultIds: mergedResultIds,
+        return {
+          rows: combinedRows,
+          cache: nextCache,
+          reusedPrefixRows: prevCache.prefixRows.length,
         };
-      } else {
-        nextCache = prevCache;
       }
-      return {
-        rows: combinedRows,
-        cache: nextCache,
-        reusedPrefixRows: prevCache.prefixRows.length,
-      };
     }
   }
 

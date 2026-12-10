@@ -3,6 +3,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -22,6 +23,15 @@ import {
   X,
 } from "lucide-react";
 import { copyToClipboard, detectPlatform } from "../lib/bridge";
+import { useImeKeyGuard } from "../lib/composerKeys";
+import {
+  isAnyPaneFindOpen,
+  isPaneElementActive,
+  PANE_FIND_EVENT,
+  pushFocusRestore,
+  registerActivePaneFind,
+  type PaneFindEventDetail,
+} from "../lib/paneFind";
 import { IS_MAC } from "../shell/shortcuts";
 import {
   computeGutterWidthPx,
@@ -242,6 +252,9 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
   highlightEndLine,
 }: VirtualizedCodeViewerProps) {
   const toast = useToast();
+  const findRegId = useId();
+  const findIme = useImeKeyGuard();
+  const gotoIme = useImeKeyGuard();
   const platform = useMemo(() => detectPlatform(), []);
   const normalizedLines = useMemo(() => normalizeCodeViewerLines(lines), [lines]);
   const totalLines = normalizedLines.length;
@@ -251,6 +264,7 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
   const probeRef = useRef<HTMLDivElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
   const gotoInputRef = useRef<HTMLInputElement>(null);
+  const restoreFindFocusRef = useRef<(() => void) | null>(null);
   const rafScrollRef = useRef<number | null>(null);
   const restoredForKeyRef = useRef<string>("");
   const lastAppliedHighlightRef = useRef<string>("");
@@ -446,13 +460,38 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
     [activeMatchIdx, scrollToLine, searchResult.matches],
   );
 
-  const openFindBar = useCallback(() => {
+  const findOpenRef = useRef(findOpen);
+  findOpenRef.current = findOpen;
+  const stepMatchRef = useRef(stepMatch);
+  stepMatchRef.current = stepMatch;
+
+  const openFindBar = useCallback((seedQuery?: string) => {
+    if (!restoreFindFocusRef.current && typeof document !== "undefined") {
+      const activeEl = document.activeElement;
+      if (activeEl !== findInputRef.current) {
+        restoreFindFocusRef.current = pushFocusRestore(activeEl);
+      }
+    }
+    if (seedQuery) {
+      setFindQuery(seedQuery);
+    }
     setGotoOpen(false);
     setFindOpen(true);
     requestAnimationFrame(() => {
       findInputRef.current?.focus();
       findInputRef.current?.select();
     });
+  }, []);
+
+  const closeFindBar = useCallback(() => {
+    setFindOpen(false);
+    const restore = restoreFindFocusRef.current;
+    restoreFindFocusRef.current = null;
+    if (restore) {
+      restore();
+    } else {
+      shellRef.current?.focus();
+    }
   }, []);
 
   const openGotoBar = useCallback(() => {
@@ -464,17 +503,53 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
     });
   }, []);
 
-  // Scoped Mod+F / Mod+G keyboard listener when this file viewer is visible & active
+  // Register active Find bar globally so Mod+G / Mod+Shift+G navigate matches.
+  useEffect(() => {
+    if (!findOpen) return;
+    return registerActivePaneFind(`code-viewer:${findRegId}`);
+  }, [findOpen, findRegId]);
+
+  // Restore captured focus if unmounted while Find bar is open.
+  useEffect(() => {
+    return () => {
+      const restore = restoreFindFocusRef.current;
+      restoreFindFocusRef.current = null;
+      restore?.();
+    };
+  }, []);
+
+  // Unified PANE_FIND_EVENT listener (replaces local Mod+F capture and wires Mod+G / Mod+Shift+G).
+  useEffect(() => {
+    const onPaneFind = (ev: Event) => {
+      const detail = (ev as CustomEvent<PaneFindEventDetail>).detail;
+      if (!detail) return;
+      if (!isPaneElementActive(shellRef.current)) return;
+      if (detail.action === "open") {
+        openFindBar(detail.seedQuery);
+      } else if (detail.action === "next") {
+        if (findOpenRef.current) stepMatchRef.current(1);
+      } else if (detail.action === "prev") {
+        if (findOpenRef.current) stepMatchRef.current(-1);
+      } else if (detail.action === "close") {
+        if (findOpenRef.current) closeFindBar();
+      }
+    };
+    window.addEventListener(PANE_FIND_EVENT, onPaneFind);
+    return () => window.removeEventListener(PANE_FIND_EVENT, onPaneFind);
+  }, [closeFindBar, openFindBar]);
+
+  // Scoped Ctrl+G Go-to-Line keyboard listener (frees Mod+G for Find Next across all views).
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
-      const mod = isCodeViewerModShortcut(ev, platform, IS_MAC);
-      if (!mod || ev.shiftKey || ev.altKey) return;
-      const key = ev.key.toLowerCase();
-      if (key !== "f" && key !== "g") return;
+      if (ev.isComposing || ev.keyCode === 229 || ev.key === "Process") return;
+      const isCtrlG = ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === "g";
+      if (!isCtrlG) return;
+      // On non-Mac, Ctrl+G equals Mod+G: let Find Next handle it whenever a find bar is open.
+      if (!IS_MAC && isAnyPaneFindOpen()) return;
       const shell = shellRef.current;
-      if (!shell || shell.offsetParent === null) return;
+      if (!isPaneElementActive(shell)) return;
       const active = document.activeElement as HTMLElement | null;
-      const inOwnShell = active !== null && shell.contains(active);
+      const inOwnShell = active !== null && shell !== null && shell.contains(active);
       const inOtherInput =
         !inOwnShell &&
         active !== null &&
@@ -483,26 +558,24 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
           active.isContentEditable);
       if (inOtherInput) return;
       // Only claim shortcut if focused inside this file pane or on neutral body
-      const paneEl = shell.closest(".v3-pane");
+      const paneEl = shell?.closest(".v3-pane");
       if (!inOwnShell && active !== document.body && !(paneEl && active && paneEl.contains(active))) {
         return;
       }
       ev.preventDefault();
       ev.stopPropagation();
-      if (key === "f") openFindBar();
-      else openGotoBar();
+      openGotoBar();
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [openFindBar, openGotoBar, platform]);
+  }, [openGotoBar]);
 
   const handleShellKeyDown = useCallback(
     (ev: ReactKeyboardEvent<HTMLDivElement>) => {
       if (ev.key === "Escape") {
         if (findOpen) {
           ev.stopPropagation();
-          setFindOpen(false);
-          shellRef.current?.focus();
+          closeFindBar();
         } else if (gotoOpen) {
           ev.stopPropagation();
           setGotoOpen(false);
@@ -514,7 +587,7 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
         }
       }
     },
-    [findOpen, gotoOpen, selection],
+    [closeFindBar, findOpen, gotoOpen, selection],
   );
 
   // Coalesced rAF scroll handler -> zero wasted React renders per subpixel (and zero setScrollTop in softWrap)
@@ -753,15 +826,18 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
               value={findQuery}
               placeholder="文件内查找…"
               aria-label="查找文本"
+              {...findIme.compositionProps}
+              onBlur={findIme.onBlur}
               onChange={(ev) => setFindQuery(ev.target.value)}
               onKeyDown={(ev) => {
+                if (findIme.isBlocked(ev)) return;
                 if (ev.key === "Enter") {
                   ev.preventDefault();
                   stepMatch(ev.shiftKey ? -1 : 1);
                 } else if (ev.key === "Escape") {
                   ev.preventDefault();
-                  setFindOpen(false);
-                  shellRef.current?.focus();
+                  ev.stopPropagation();
+                  closeFindBar();
                 }
               }}
             />
@@ -823,17 +899,14 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
             className="cv-chip-btn"
             title="关闭查找 (Esc)"
             aria-label="关闭查找"
-            onClick={() => {
-              setFindOpen(false);
-              shellRef.current?.focus();
-            }}
+            onClick={closeFindBar}
           >
             <X size={13} />
           </button>
         </div>
       ) : null}
 
-      {/* Go-to-Line overlay bar (Mod+G) */}
+      {/* Go-to-Line overlay bar (Ctrl+G) */}
       {gotoOpen ? (
         <div className="cv-overlay-bar" role="dialog" aria-label="跳转到指定行">
           <div className="cv-overlay-input-wrap">
@@ -845,8 +918,11 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
               value={gotoText}
               placeholder={`跳至行号 1–${totalLines}（如 120 或 120-140）`}
               aria-label="目标行号"
+              {...gotoIme.compositionProps}
+              onBlur={gotoIme.onBlur}
               onChange={(ev) => setGotoText(ev.target.value)}
               onKeyDown={(ev) => {
+                if (gotoIme.isBlocked(ev)) return;
                 if (ev.key === "Enter") {
                   ev.preventDefault();
                   submitGoto();
@@ -1007,7 +1083,7 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
           <button
             type="button"
             className="cv-footer-btn mono"
-            title={`点击跳转到指定行 (${modLabel}G)`}
+            title="点击跳转到指定行 (Ctrl+G)"
             onClick={openGotoBar}
           >
             {totalLines > 0
@@ -1048,7 +1124,7 @@ export const VirtualizedCodeViewer = memo(function VirtualizedCodeViewer({
             type="button"
             className={`cv-footer-btn${findOpen ? " is-active" : ""}`}
             title={`文件内查找 (${modLabel}F)`}
-            onClick={() => (findOpen ? setFindOpen(false) : openFindBar())}
+            onClick={() => (findOpen ? closeFindBar() : openFindBar())}
           >
             <Search size={12} />
             <span>查找</span>

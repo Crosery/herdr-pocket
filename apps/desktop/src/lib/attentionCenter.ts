@@ -45,6 +45,8 @@ const APPROVAL_NOTE_RE = /\b(?:allow|permission|approve|auth|confirm|consent)\b|
 const LONG_TASK_MS = 45_000;
 const PEEK_DURATION_MS = 5_600;
 const DEMO_HOLD_MS = 12_000;
+/** Hard upper bound on per-agent attention tracker Maps so 7x24h churn stays bounded. */
+export const MAX_TRACKED_AGENTS = 2_000;
 
 export function classifyAttentionCategory(
   agent: Pick<Agent, "status" | "statusKind" | "statusNote" | "errored" | "interaction">,
@@ -148,6 +150,24 @@ function defaultSubtitleFor(
   return agent.statusNote?.trim() || "本轮任务已完成";
 }
 
+function pruneExitedKeys<V>(map: Map<string, V> | undefined, liveByKey: ReadonlyMap<string, Agent>): void {
+  if (!map || map.size === 0) return;
+  for (const key of map.keys()) {
+    if (!liveByKey.has(key)) {
+      map.delete(key);
+    }
+  }
+}
+
+function capTrackedMap<V>(map: Map<string, V> | undefined, maxSize = MAX_TRACKED_AGENTS): void {
+  if (!map || map.size <= maxSize) return;
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
 /**
  * Pure Ovis-style state reconciler computing categorized queue items, alert chimes,
  * and transient popup peeks without firing noisy alerts while focused on that agent.
@@ -162,6 +182,12 @@ export function reconcileAttentionSnapshot(
 ): ReconcileResult {
   const byKey = new Map<string, Agent>();
   for (const a of agents) byKey.set(a.key, a);
+
+  // Evict exited agents from all 4 per-agent tracker Maps on every snapshot so memory stays O(live).
+  pruneExitedKeys(tracker.prevStatus, byKey);
+  pruneExitedKeys(tracker.prevErrored, byKey);
+  pruneExitedKeys(tracker.prevInteractionKind, byKey);
+  pruneExitedKeys(tracker.workStartedAt, byKey);
 
   const itemMap = new Map<string, AttentionItem>();
   for (const item of prevItems) {
@@ -291,6 +317,12 @@ export function reconcileAttentionSnapshot(
       }
     }
   }
+
+  // Enforce hard upper bound on every tracker Map even under extreme >MAX_TRACKED_AGENTS snapshots.
+  capTrackedMap(tracker.prevStatus);
+  capTrackedMap(tracker.prevErrored);
+  capTrackedMap(tracker.prevInteractionKind);
+  capTrackedMap(tracker.workStartedAt);
 
   return {
     items: sortAttentionItems([...itemMap.values()]),

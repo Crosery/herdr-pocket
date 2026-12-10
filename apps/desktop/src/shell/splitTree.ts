@@ -111,6 +111,12 @@ export interface SplitLayoutResult {
 }
 
 export const SPLIT_GAP_PX = 8;
+/** Hard upper bound on split panes inside a single tab to prevent 0px sliver explosions. */
+export const MAX_SPLIT_LEAVES_PER_TAB = 16;
+/** Hard upper bound on split-branch nesting depth to prevent pathological recursion / stack overflow. */
+export const MAX_SPLIT_DEPTH = 6;
+/** Maximum branch nesting depth allowed when hydrating persisted split trees from disk/localStorage. */
+export const MAX_PERSISTED_SPLIT_DEPTH = 16;
 
 const WEIGHT_MIN = 0.08;
 const WEIGHT_MAX = 20;
@@ -201,6 +207,17 @@ export function listLeaves(node: SplitNode): SplitLeafNode[] {
   return out;
 }
 
+/** Maximum nesting depth of split branches (0 for a single leaf, 1 for a flat split of leaves, etc.). */
+export function getSplitTreeDepth(node: SplitNode): number {
+  if (node.type === "leaf") return 0;
+  let maxChild = 0;
+  for (const child of node.children) {
+    const childDepth = getSplitTreeDepth(child);
+    if (childDepth > maxChild) maxChild = childDepth;
+  }
+  return 1 + maxChild;
+}
+
 export function findLeaf(node: SplitNode, paneId: string): SplitLeafNode | undefined {
   if (node.type === "leaf") return node.id === paneId ? node : undefined;
   for (const child of node.children) {
@@ -228,11 +245,13 @@ function insertIntoTree(
   targetPaneId: string,
   direction: SplitDirection,
   newLeaf: SplitLeafNode,
+  depth = 0,
 ): { node: SplitNode; inserted: boolean } {
   const axis = directionToAxis(direction);
   const before = direction === "left" || direction === "up";
   if (node.type === "leaf") {
     if (node.id !== targetPaneId) return { node, inserted: false };
+    if (depth >= MAX_SPLIT_DEPTH) return { node, inserted: false };
     const halfWeight = clampWeight(node.weight) / 2;
     const oldHalf: SplitLeafNode = { ...node, weight: halfWeight };
     const insertedLeaf: SplitLeafNode = { ...newLeaf, weight: halfWeight };
@@ -253,7 +272,7 @@ function insertIntoTree(
       nextChildren.push(child);
       continue;
     }
-    if (child.type === "leaf" && child.id === targetPaneId && node.axis === axis) {
+    if (child.type === "leaf" && child.id === targetPaneId && (node.axis === axis || depth + 1 >= MAX_SPLIT_DEPTH)) {
       const halfWeight = clampWeight(child.weight) / 2;
       const oldHalf: SplitLeafNode = { ...child, weight: halfWeight };
       const insertedLeaf: SplitLeafNode = { ...newLeaf, weight: halfWeight };
@@ -261,7 +280,7 @@ function insertIntoTree(
       else nextChildren.push(oldHalf, insertedLeaf);
       inserted = true;
     } else {
-      const res = insertIntoTree(child, targetPaneId, direction, newLeaf);
+      const res = insertIntoTree(child, targetPaneId, direction, newLeaf, depth + 1);
       nextChildren.push(res.node);
       if (res.inserted) inserted = true;
     }
@@ -276,12 +295,17 @@ export function insertSplitLeaf(
   direction: SplitDirection,
   newLeaf: SplitLeafNode,
 ): SplitNode {
-  const res = insertIntoTree(root, targetPaneId, direction, newLeaf);
+  const leaves = listLeaves(root);
+  if (leaves.length >= MAX_SPLIT_LEAVES_PER_TAB) {
+    return root;
+  }
+  const res = insertIntoTree(root, targetPaneId, direction, newLeaf, 0);
   if (!res.inserted) {
-    const leaves = listLeaves(root);
     const fallbackTarget = leaves[0]?.id;
     if (!fallbackTarget) return newLeaf;
-    const retry = insertIntoTree(root, fallbackTarget, direction, newLeaf);
+    if (fallbackTarget === targetPaneId) return root;
+    const retry = insertIntoTree(root, fallbackTarget, direction, newLeaf, 0);
+    if (!retry.inserted) return root;
     return normalizeSplitNode(retry.node);
   }
   return normalizeSplitNode(res.node);
@@ -768,12 +792,18 @@ function isValidPaneContent(raw: unknown): raw is PaneContent {
   return false;
 }
 
-function parseSplitNode(raw: unknown): SplitNode | null {
+function parseSplitNode(
+  raw: unknown,
+  depth = 0,
+  leafBudget: { remaining: number } = { remaining: MAX_SPLIT_LEAVES_PER_TAB },
+): SplitNode | null {
+  if (depth > MAX_PERSISTED_SPLIT_DEPTH || leafBudget.remaining <= 0) return null;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
   const weight = clampWeight(Number(rec.weight ?? 1));
   if (rec.type === "leaf") {
     if (typeof rec.id !== "string" || !rec.id || !isValidPaneContent(rec.content)) return null;
+    leafBudget.remaining -= 1;
     const content = rec.content;
     const cleanContent: PaneContent =
       content.kind === "agent"
@@ -786,9 +816,11 @@ function parseSplitNode(raw: unknown): SplitNode | null {
     return { type: "leaf", id: rec.id, weight, content: cleanContent };
   }
   if (rec.type === "split" && (rec.axis === "row" || rec.axis === "column") && Array.isArray(rec.children)) {
+    if (depth >= MAX_PERSISTED_SPLIT_DEPTH) return null;
     const children: SplitNode[] = [];
     for (const childRaw of rec.children) {
-      const child = parseSplitNode(childRaw);
+      if (leafBudget.remaining <= 0) break;
+      const child = parseSplitNode(childRaw, depth + 1, leafBudget);
       if (child) children.push(child);
     }
     if (children.length === 0) return null;
@@ -806,7 +838,7 @@ function parseSplitNode(raw: unknown): SplitNode | null {
 export function parsePersistedSplitState(raw: unknown): TabSplitState | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const rec = raw as Record<string, unknown>;
-  const parsedRoot = parseSplitNode(rec.root);
+  const parsedRoot = parseSplitNode(rec.root, 0, { remaining: MAX_SPLIT_LEAVES_PER_TAB });
   if (!parsedRoot) return undefined;
   const root = normalizeSplitNode(parsedRoot);
   const leaves = listLeaves(root);

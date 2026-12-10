@@ -336,6 +336,11 @@ const PUT_OPEN_TIMEOUT_MS = 8_000;
 const PUT_IDLE_TIMEOUT_MS = 20_000;
 const RPC_MAX_UTF8_BYTES = 44 * 1024;
 const RPC_MAX_PARTIAL_BYTES = 32 * 1024 * 1024;
+/** Maximum concurrent incomplete WebRTC `__chunk` assemblies kept in memory. */
+export const MAX_WEBRTC_PARTIALS = 64;
+/** Maximum aggregate bytes held across all incomplete WebRTC `__chunk` assemblies. */
+export const MAX_WEBRTC_PARTIALS_BYTES = 8 * 1024 * 1024;
+const WEBRTC_PARTIAL_TTL_MS = 30_000;
 const DC_HIGH_WATER = 512 * 1024;
 const DC_LOW_WATER = 256 * 1024;
 
@@ -570,6 +575,7 @@ function dialCandidate(
   timeoutMs: number,
   displayAddr = addr,
   authQuery?: string,
+  expectedDevice?: string,
 ): Promise<WsDialWinner> {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -620,9 +626,13 @@ function dialCandidate(
           fail("bad encrypted welcome frame");
           return;
         }
-        const frame = JSON.parse(text) as { type?: string } | null;
+        const frame = JSON.parse(text) as { type?: string; device?: unknown } | null;
         if (!frame || typeof frame !== "object" || frame.type !== "welcome") {
           fail("unexpected first frame");
+          return;
+        }
+        if (expectedDevice && frame.device !== undefined && frame.device !== expectedDevice) {
+          fail(`unexpected direct peer device (${String(frame.device)})`);
           return;
         }
         settled = true;
@@ -747,7 +757,7 @@ async function dialWebRtcOnce(
           dualChannel?: unknown;
         };
         if (frame.type === "welcome") {
-          if (frame.device && frame.device !== to) {
+          if (frame.device !== undefined && frame.device !== to) {
             fail(new DirectError("offline", "WebRTC 对端设备不匹配"));
             return;
           }
@@ -945,6 +955,7 @@ export class DirectLink {
   private bulkDcConfirmed = false;
   private portalDc: RTCDataChannel | null = null;
   private partials = new Map<string, PartialRpcChunk>();
+  private partialsBytes = 0;
   private binPartials = new Map<number, PartialBinaryFrame>();
   private handlers: DirectHandlers;
   private pending = new Map<string, Pending>();
@@ -983,6 +994,7 @@ export class DirectLink {
   private closing = false;
   private pongWaiters: Array<(rttMs: number | null) => void> = [];
   private rxChain: Promise<void> = Promise.resolve();
+  private rxInFlight = 0;
   private closed = false;
 
   private constructor(
@@ -1516,6 +1528,7 @@ export class DirectLink {
       DIAL_LOCAL_MS,
       "127.0.0.1",
       localDirectQuery(deviceId, auth),
+      to,
     );
     return new DirectLink(to, win, handlers);
   }
@@ -1539,7 +1552,16 @@ export class DirectLink {
       const key = decodeBase64(offer.key);
       const candidates = ["127.0.0.1", ...offer.addrs.filter((a) => a !== "127.0.0.1")];
       if (!candidates.length) throw new DirectError("offline", "没有可直连的本地地址");
-      const win = await dialCandidate(candidates[0]!, offer.port, offer.ticket, key, DIAL_LOCAL_MS, "127.0.0.1");
+      const win = await dialCandidate(
+        candidates[0]!,
+        offer.port,
+        offer.ticket,
+        key,
+        DIAL_LOCAL_MS,
+        "127.0.0.1",
+        undefined,
+        to,
+      );
       return new DirectLink(to, win, handlers);
     }
 
@@ -1587,7 +1609,16 @@ export class DirectLink {
           if (settled || !tunnel || tunnel.localPort <= 0) {
             throw new DirectError("offline", `native tunnel unavailable for ${candidates.join(", ")}`);
           }
-          const win = await dialCandidate("127.0.0.1", tunnel.localPort, offer.ticket, key, DIAL_LOCAL_MS, tunnel.remoteAddr);
+          const win = await dialCandidate(
+            "127.0.0.1",
+            tunnel.localPort,
+            offer.ticket,
+            key,
+            DIAL_LOCAL_MS,
+            tunnel.remoteAddr,
+            undefined,
+            to,
+          );
           logger.info("link.direct", `tunnel connected -> ${tunnel.remoteAddr}:${offer.port} (local:${tunnel.localPort})`);
           return win;
         });
@@ -1597,7 +1628,7 @@ export class DirectLink {
             if (idx > 0) await stagger(idx * 120);
             if (settled) throw new DirectError("offline", "cancelled");
             const timeoutMs = addr === "127.0.0.1" ? DIAL_LOCAL_MS : DIAL_REMOTE_MS;
-            return await dialCandidate(addr, offer.port, offer.ticket, key, timeoutMs, addr);
+            return await dialCandidate(addr, offer.port, offer.ticket, key, timeoutMs, addr, undefined, to);
           });
         });
       }
@@ -1648,14 +1679,18 @@ export class DirectLink {
   private enqueueWsMessage(data: unknown): void {
     if (this.closed) return;
     const syncBytes = rawToBytesSync(data);
-    if (syncBytes) {
+    // Zero-overhead synchronous fast path when no async Blob decode is in flight.
+    // Once a Blob is queued, subsequent ArrayBuffer frames MUST wait in strict FIFO order
+    // so ChaCha20-Poly1305 monotonic receive nonces never decrypt out of order.
+    if (syncBytes && this.rxInFlight === 0) {
       this.processWsBytes(syncBytes);
       return;
     }
+    this.rxInFlight += 1;
     this.rxChain = this.rxChain.then(async () => {
-      if (this.closed) return;
       try {
-        const bytes = await rawToBytes(data);
+        if (this.closed) return;
+        const bytes = syncBytes ?? (await rawToBytes(data));
         if (this.closed) return;
         if (!bytes) {
           logger.warn("link.direct", `unexpected non-binary direct frame on ${this.displayAddr}`);
@@ -1666,6 +1701,8 @@ export class DirectLink {
       } catch (err) {
         logger.warn("link.direct", `direct frame rx error on ${this.displayAddr}: ${String(err)}`);
         this.close();
+      } finally {
+        this.rxInFlight = Math.max(0, this.rxInFlight - 1);
       }
     });
   }
@@ -1819,8 +1856,14 @@ export class DirectLink {
     }
     if (frame.type === "__chunk") {
       const now = Date.now();
+      const deletePartial = (key: string) => {
+        const existing = this.partials.get(key);
+        if (!existing) return;
+        this.partialsBytes = Math.max(0, this.partialsBytes - existing.bytes);
+        this.partials.delete(key);
+      };
       for (const [k, v] of this.partials) {
-        if (v.expiresAt < now) this.partials.delete(k);
+        if (v.expiresAt < now) deletePartial(k);
       }
       const id = typeof frame.id === "string" ? frame.id : "";
       const idx = typeof frame.idx === "number" ? frame.idx : -1;
@@ -1829,24 +1872,50 @@ export class DirectLink {
       if (!id || !Number.isInteger(idx) || !Number.isInteger(total) || total <= 0 || total > 2048 || idx < 0 || idx >= total || part === null) {
         return;
       }
+      const chunkBytes = part.length * 2;
+      const singleEntryByteCap = Math.min(RPC_MAX_PARTIAL_BYTES, MAX_WEBRTC_PARTIALS_BYTES);
+      if (chunkBytes > singleEntryByteCap) {
+        deletePartial(id);
+        return;
+      }
       let entry = this.partials.get(id);
       if (!entry) {
-        entry = { total, parts: new Array(total), received: 0, bytes: 0, expiresAt: now + 30_000 };
+        while (this.partials.size >= MAX_WEBRTC_PARTIALS) {
+          const oldestKey = this.partials.keys().next().value;
+          if (oldestKey === undefined) break;
+          deletePartial(oldestKey);
+        }
+        entry = { total, parts: new Array(total), received: 0, bytes: 0, expiresAt: now + WEBRTC_PARTIAL_TTL_MS };
         this.partials.set(id, entry);
       }
       if (entry.total !== total) return;
       if (entry.parts[idx] === undefined) {
-        entry.bytes += part.length * 2;
-        if (entry.bytes > RPC_MAX_PARTIAL_BYTES) {
-          this.partials.delete(id);
+        if (entry.bytes + chunkBytes > singleEntryByteCap) {
+          deletePartial(id);
           return;
         }
+        while (this.partialsBytes + chunkBytes > MAX_WEBRTC_PARTIALS_BYTES) {
+          let evicted = false;
+          for (const oldestKey of this.partials.keys()) {
+            if (oldestKey === id) continue;
+            deletePartial(oldestKey);
+            evicted = true;
+            break;
+          }
+          if (!evicted) break;
+        }
+        if (this.partialsBytes + chunkBytes > MAX_WEBRTC_PARTIALS_BYTES) {
+          deletePartial(id);
+          return;
+        }
+        entry.bytes += chunkBytes;
+        this.partialsBytes += chunkBytes;
         entry.parts[idx] = part;
         entry.received += 1;
       }
-      entry.expiresAt = now + 30_000;
+      entry.expiresAt = now + WEBRTC_PARTIAL_TTL_MS;
       if (entry.received < entry.total) return;
-      this.partials.delete(id);
+      deletePartial(id);
       try {
         const parsed = JSON.parse(entry.parts.join("")) as unknown;
         if (!parsed || typeof parsed !== "object") return;
@@ -2334,6 +2403,7 @@ export class DirectLink {
     this.clearPongTimers();
     for (const w of this.pongWaiters.splice(0)) w(null);
     this.partials.clear();
+    this.partialsBytes = 0;
     this.binPartials.clear();
     if (this.ws) {
       this.ws.onopen = this.ws.onmessage = this.ws.onclose = this.ws.onerror = null;

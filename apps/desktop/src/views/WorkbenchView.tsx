@@ -68,8 +68,17 @@ import {
 import { RichMarkdown } from "../lib/markdown";
 import { detectCodeLanguage, tokenizeCodeLines } from "../lib/syntaxHighlight";
 import { VirtualizedCodeViewer } from "../components/VirtualizedCodeViewer";
+import { PaneFindBar } from "../components/PaneFindBar";
 import { FileTypeIcon } from "../components/FileTypeIcon";
 import { copyToClipboard, detectPlatform, openExternalUrl } from "../lib/bridge";
+import {
+  buildSafeSearchMatcher,
+  DEFAULT_PANE_FIND_OPTIONS,
+  isPaneElementActive,
+  PANE_FIND_EVENT,
+  type PaneFindEventDetail,
+  type PaneFindOptions,
+} from "../lib/paneFind";
 import {
   FILE_FULL_LOAD_CHUNK_BYTES,
   FILE_FULL_LOAD_MAX_BYTES,
@@ -1492,6 +1501,18 @@ export interface FileViewerHeadState {
   cancelEdit?: () => void;
 }
 
+const MAX_VIEWER_FIND_MATCHES = 2_000;
+const MAX_MD_HIGHLIGHT_RECTS = 400;
+const DEFAULT_EDITOR_LINE_HEIGHT_PX = 20;
+
+interface ViewerMdHighlightRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  active: boolean;
+}
+
 export function FileViewer({
   tab,
   agent,
@@ -1528,7 +1549,20 @@ export function FileViewer({
   const savingRef = useRef(false);
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
   const editorGutterRef = useRef<HTMLPreElement | null>(null);
+  const viewerRootRef = useRef<HTMLDivElement | null>(null);
+  const mdContainerRef = useRef<HTMLDivElement | null>(null);
   const pendingExitPreviewRef = useRef<boolean | null>(null);
+  const [viewerFindOpen, setViewerFindOpen] = useState(false);
+  const [viewerFindQuery, setViewerFindQuery] = useState("");
+  const [viewerFindOptions, setViewerFindOptions] = useState<PaneFindOptions>(DEFAULT_PANE_FIND_OPTIONS);
+  const [viewerFindIdx, setViewerFindIdx] = useState(0);
+  const [viewerFindFocusSeq, setViewerFindFocusSeq] = useState(0);
+  const [mdFindState, setMdFindState] = useState<{ count: number; error?: string }>({ count: 0 });
+  const [mdHighlightRects, setMdHighlightRects] = useState<ViewerMdHighlightRect[]>([]);
+  const mdRangesRef = useRef<Array<{ node: Text; start: number; end: number }>>([]);
+  const lastEditorMatchRef = useRef<{ start: number; end: number } | null>(null);
+  const viewerFindOpenRef = useRef(viewerFindOpen);
+  viewerFindOpenRef.current = viewerFindOpen;
   const [loadWarning, setLoadWarning] = useState<{
     cappedBySafetyCeiling: boolean;
     stalled: boolean;
@@ -2409,6 +2443,10 @@ export function FileViewer({
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
+        if (viewerFindOpenRef.current) {
+          setViewerFindOpen(false);
+          return;
+        }
         cancelEdit();
         return;
       }
@@ -2707,6 +2745,255 @@ export function FileViewer({
       !(preview && isTextTable && textTableData),
   );
   const codeViewerKey = `${agent?.key ?? "local"}:${tab.absPath || tab.path}:${preview && prettyJson !== null ? "pretty" : "raw"}`;
+  const isMarkdownPreviewActive = Boolean(
+    !editing &&
+      !error &&
+      preview &&
+      isMd &&
+      Boolean(data || fetchedBytes) &&
+      !(data?.binary && !data.text) &&
+      !(effectiveMediaSrc && (isVideo || isVideoExt || isAudio || isAudioExt || isImage || isImageExt)),
+  );
+  const supportsViewerFind = editing || isMarkdownPreviewActive;
+
+  useEffect(() => {
+    if (!supportsViewerFind && viewerFindOpen) {
+      setViewerFindOpen(false);
+    }
+  }, [supportsViewerFind, viewerFindOpen]);
+
+  // Editor-mode in-file search over `draft`.
+  const editorFindResult = useMemo(() => {
+    if (!viewerFindOpen || !editing || !viewerFindQuery) {
+      return { matches: [] as Array<{ start: number; end: number }>, error: undefined as string | undefined };
+    }
+    const compiled = buildSafeSearchMatcher(viewerFindQuery, viewerFindOptions);
+    if (compiled.error) {
+      return { matches: [] as Array<{ start: number; end: number }>, error: compiled.error };
+    }
+    if (!compiled.regex) {
+      return { matches: [] as Array<{ start: number; end: number }>, error: undefined };
+    }
+    const hits: Array<{ start: number; end: number }> = [];
+    compiled.regex.lastIndex = 0;
+    while (hits.length < MAX_VIEWER_FIND_MATCHES) {
+      const m = compiled.regex.exec(draft);
+      if (!m) break;
+      const len = m[0].length;
+      if (len === 0) {
+        compiled.regex.lastIndex += 1;
+        if (compiled.regex.lastIndex > draft.length) break;
+        continue;
+      }
+      hits.push({ start: m.index, end: m.index + len });
+    }
+    return { matches: hits, error: undefined };
+  }, [draft, editing, viewerFindOpen, viewerFindOptions, viewerFindQuery]);
+
+  // Reset match index whenever query, options, or active find mode change.
+  useEffect(() => {
+    setViewerFindIdx(0);
+  }, [editing, isMarkdownPreviewActive, viewerFindOptions, viewerFindQuery]);
+
+  // Scroll the editor textarea (and synced gutter) to the active match without stealing FindBar focus.
+  useEffect(() => {
+    if (!viewerFindOpen || !editing) {
+      lastEditorMatchRef.current = null;
+      return;
+    }
+    const count = editorFindResult.matches.length;
+    if (count === 0) {
+      lastEditorMatchRef.current = null;
+      return;
+    }
+    const clampedIdx = ((viewerFindIdx % count) + count) % count;
+    const hit = editorFindResult.matches[clampedIdx]!;
+    lastEditorMatchRef.current = hit;
+    const ta = editorRef.current;
+    if (!ta) return;
+    let lineIndex = 0;
+    for (let i = 0; i < hit.start && i < draft.length; i += 1) {
+      if (draft.charCodeAt(i) === 10) lineIndex += 1;
+    }
+    const computedLh =
+      typeof window !== "undefined" && typeof window.getComputedStyle === "function"
+        ? Number.parseFloat(window.getComputedStyle(ta).lineHeight)
+        : Number.NaN;
+    const lineHeight = Number.isFinite(computedLh) && computedLh > 0 ? computedLh : DEFAULT_EDITOR_LINE_HEIGHT_PX;
+    const targetTop = Math.max(0, Math.round(lineIndex * lineHeight - (ta.clientHeight || 300) * 0.4));
+    ta.scrollTop = targetTop;
+    if (editorGutterRef.current) {
+      editorGutterRef.current.scrollTop = targetTop;
+    }
+  }, [draft, editing, editorFindResult.matches, viewerFindIdx, viewerFindOpen]);
+
+  // Measure non-destructive Range highlight rects over Markdown preview DOM (zero React DOM mutation).
+  const syncMarkdownHighlights = useCallback((shouldScrollActive: boolean) => {
+    const container = mdContainerRef.current;
+    const hits = mdRangesRef.current;
+    if (!container || hits.length === 0 || typeof document === "undefined" || typeof document.createRange !== "function") {
+      setMdHighlightRects([]);
+      return;
+    }
+    const count = hits.length;
+    const activeIdx = ((viewerFindIdx % count) + count) % count;
+    const containerRect = container.getBoundingClientRect();
+    const rects: ViewerMdHighlightRect[] = [];
+    const appendHitRects = (hit: { node: Text; start: number; end: number }, active: boolean) => {
+      if (!hit.node.isConnected) return null;
+      try {
+        const range = document.createRange();
+        const maxLen = hit.node.nodeValue?.length ?? 0;
+        const start = Math.max(0, Math.min(maxLen, hit.start));
+        const end = Math.max(start, Math.min(maxLen, hit.end));
+        if (end <= start) return null;
+        range.setStart(hit.node, start);
+        range.setEnd(hit.node, end);
+        const clientRects = range.getClientRects();
+        for (let r = 0; r < clientRects.length; r += 1) {
+          const box = clientRects[r]!;
+          if (box.width <= 0 || box.height <= 0) continue;
+          rects.push({
+            left: box.left - containerRect.left + container.scrollLeft,
+            top: box.top - containerRect.top + container.scrollTop,
+            width: box.width,
+            height: box.height,
+            active,
+          });
+        }
+        return hit.node.parentElement;
+      } catch {
+        return null;
+      }
+    };
+
+    for (let i = 0; i < count; i += 1) {
+      if (i === activeIdx) continue;
+      if (rects.length >= MAX_MD_HIGHLIGHT_RECTS) break;
+      appendHitRects(hits[i]!, false);
+    }
+    const activeEl = appendHitRects(hits[activeIdx]!, true);
+    setMdHighlightRects(rects);
+    if (shouldScrollActive && activeEl) {
+      activeEl.scrollIntoView({ block: "center", inline: "nearest" });
+    }
+  }, [viewerFindIdx]);
+
+  // Scan rendered Markdown text nodes whenever query/options/text change.
+  useEffect(() => {
+    if (!viewerFindOpen || !isMarkdownPreviewActive || !viewerFindQuery) {
+      mdRangesRef.current = [];
+      setMdFindState({ count: 0 });
+      setMdHighlightRects([]);
+      return;
+    }
+    const compiled = buildSafeSearchMatcher(viewerFindQuery, viewerFindOptions);
+    if (compiled.error) {
+      mdRangesRef.current = [];
+      setMdFindState({ count: 0, error: compiled.error });
+      setMdHighlightRects([]);
+      return;
+    }
+    if (!compiled.regex || typeof document === "undefined" || typeof document.createTreeWalker !== "function") {
+      mdRangesRef.current = [];
+      setMdFindState({ count: 0 });
+      setMdHighlightRects([]);
+      return;
+    }
+    const container = mdContainerRef.current;
+    if (!container) return;
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+    const hits: Array<{ node: Text; start: number; end: number }> = [];
+    let current: Node | null;
+    while ((current = walker.nextNode()) && hits.length < MAX_VIEWER_FIND_MATCHES) {
+      const textNode = current as Text;
+      const val = textNode.nodeValue;
+      if (!val) continue;
+      compiled.regex.lastIndex = 0;
+      while (hits.length < MAX_VIEWER_FIND_MATCHES) {
+        const m = compiled.regex.exec(val);
+        if (!m) break;
+        const len = m[0].length;
+        if (len === 0) {
+          compiled.regex.lastIndex += 1;
+          if (compiled.regex.lastIndex > val.length) break;
+          continue;
+        }
+        hits.push({ node: textNode, start: m.index, end: m.index + len });
+      }
+    }
+    mdRangesRef.current = hits;
+    setMdFindState({ count: hits.length });
+  }, [isMarkdownPreviewActive, text, viewerFindOpen, viewerFindOptions, viewerFindQuery]);
+
+  // Re-measure Markdown overlay rects on active index change and container resize.
+  useEffect(() => {
+    if (!viewerFindOpen || !isMarkdownPreviewActive || mdFindState.count === 0) {
+      setMdHighlightRects([]);
+      return;
+    }
+    syncMarkdownHighlights(true);
+    const container = mdContainerRef.current;
+    if (!container || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => syncMarkdownHighlights(false));
+    ro.observe(container);
+    return () => ro.disconnect();
+  }, [isMarkdownPreviewActive, mdFindState.count, syncMarkdownHighlights, text, viewerFindOpen, viewerFindOptions, viewerFindQuery]);
+
+  const activeViewerFindCount = editing ? editorFindResult.matches.length : mdFindState.count;
+  const activeViewerFindError = editing ? editorFindResult.error : mdFindState.error;
+
+  const stepViewerFindMatch = useCallback(
+    (delta: 1 | -1) => {
+      if (activeViewerFindCount === 0) return;
+      setViewerFindIdx((prev) => (prev + delta + activeViewerFindCount) % activeViewerFindCount);
+    },
+    [activeViewerFindCount],
+  );
+
+  const handleCloseViewerFind = useCallback(() => {
+    const pendingHit = editing ? lastEditorMatchRef.current : null;
+    setViewerFindOpen(false);
+    if (pendingHit && editorRef.current) {
+      requestAnimationFrame(() => {
+        const ta = editorRef.current;
+        if (!ta || !ta.isConnected) return;
+        ta.focus();
+        ta.setSelectionRange(pendingHit.start, pendingHit.end);
+      });
+    }
+  }, [editing]);
+
+  const supportsViewerFindRef = useRef(supportsViewerFind);
+  supportsViewerFindRef.current = supportsViewerFind;
+  const stepViewerFindMatchRef = useRef(stepViewerFindMatch);
+  stepViewerFindMatchRef.current = stepViewerFindMatch;
+  const handleCloseViewerFindRef = useRef(handleCloseViewerFind);
+  handleCloseViewerFindRef.current = handleCloseViewerFind;
+
+  // Listen to unified PANE_FIND_EVENT when file editor or Markdown preview is active/visible.
+  useEffect(() => {
+    const onPaneFind = (ev: Event) => {
+      const detail = (ev as CustomEvent<PaneFindEventDetail>).detail;
+      if (!detail) return;
+      if (!supportsViewerFindRef.current) return;
+      if (!isPaneElementActive(viewerRootRef.current)) return;
+      if (detail.action === "open") {
+        if (detail.seedQuery) setViewerFindQuery(detail.seedQuery);
+        setViewerFindOpen(true);
+        setViewerFindFocusSeq((n) => n + 1);
+      } else if (detail.action === "next") {
+        if (viewerFindOpenRef.current) stepViewerFindMatchRef.current(1);
+      } else if (detail.action === "prev") {
+        if (viewerFindOpenRef.current) stepViewerFindMatchRef.current(-1);
+      } else if (detail.action === "close") {
+        if (viewerFindOpenRef.current) handleCloseViewerFindRef.current();
+      }
+    };
+    window.addEventListener(PANE_FIND_EVENT, onPaneFind);
+    return () => window.removeEventListener(PANE_FIND_EVENT, onPaneFind);
+  }, []);
+
   const showTextTruncationNotice =
     !editing &&
     shouldShowTextTruncationNotice({
@@ -2718,7 +3005,7 @@ export function FileViewer({
     });
 
   return (
-    <div className="viewer">
+    <div ref={viewerRootRef} className="viewer">
       {!embedded ? (
         <div className="viewer-head">
           <span className="mono truncate grow" title={tab.absPath || tab.path}>{tab.path}</span>
@@ -2833,6 +3120,34 @@ export function FileViewer({
           </button>
         </div>
       ) : null}
+      {isMarkdownPreviewActive && viewerFindOpen ? (
+        <div
+          style={{
+            flex: "none",
+            display: "flex",
+            justifyContent: "flex-end",
+            padding: "6px 12px",
+            borderBottom: "1px solid var(--divider)",
+            background: "var(--surface-2)",
+          }}
+        >
+          <PaneFindBar
+            open={viewerFindOpen}
+            query={viewerFindQuery}
+            onQueryChange={setViewerFindQuery}
+            options={viewerFindOptions}
+            onOptionsChange={setViewerFindOptions}
+            matchCount={activeViewerFindCount}
+            activeIndex={viewerFindIdx}
+            error={activeViewerFindError}
+            onNext={() => stepViewerFindMatch(1)}
+            onPrev={() => stepViewerFindMatch(-1)}
+            onClose={handleCloseViewerFind}
+            placeholder="在 Markdown 中查找…"
+            focusSeq={viewerFindFocusSeq}
+          />
+        </div>
+      ) : null}
       <div className={`viewer-body${editing ? " is-editing" : isFullFrameBody || isVirtualizedCodeBody ? " is-frame" : ""}`}>
         {error ? (
           <div className="inline-alert" style={{ margin: 16 }}>{error}</div>
@@ -2866,6 +3181,34 @@ export function FileViewer({
                 </span>
               )}
             </div>
+            {viewerFindOpen ? (
+              <div
+                style={{
+                  flex: "none",
+                  display: "flex",
+                  justifyContent: "flex-end",
+                  padding: "6px 12px",
+                  borderBottom: "1px solid var(--divider)",
+                  background: "var(--surface-2)",
+                }}
+              >
+                <PaneFindBar
+                  open={viewerFindOpen}
+                  query={viewerFindQuery}
+                  onQueryChange={setViewerFindQuery}
+                  options={viewerFindOptions}
+                  onOptionsChange={setViewerFindOptions}
+                  matchCount={activeViewerFindCount}
+                  activeIndex={viewerFindIdx}
+                  error={activeViewerFindError}
+                  onNext={() => stepViewerFindMatch(1)}
+                  onPrev={() => stepViewerFindMatch(-1)}
+                  onClose={handleCloseViewerFind}
+                  placeholder="在编辑器中查找…"
+                  focusSeq={viewerFindFocusSeq}
+                />
+              </div>
+            ) : null}
             <div className="viewer-editor-wrap">
               <pre ref={editorGutterRef} className="viewer-editor-gutter mono" aria-hidden="true">
                 {editorLineNumbers}
@@ -2975,7 +3318,7 @@ export function FileViewer({
             {binaryActions}
           </div>
         ) : preview && isMd ? (
-          <div className="viewer-md">
+          <div ref={mdContainerRef} className="viewer-md" style={{ position: "relative" }}>
             <RichMarkdown
               text={text}
               variant="document"
@@ -2984,6 +3327,38 @@ export function FileViewer({
               loadRelativeAsset={loadMarkdownRelativeAsset}
               onOpenFile={(target) => void openAgentFileTarget(agent, target)}
             />
+            {viewerFindOpen && mdHighlightRects.length > 0 ? (
+              <div
+                aria-hidden="true"
+                data-testid="md-find-highlights"
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  pointerEvents: "none",
+                  zIndex: 2,
+                }}
+              >
+                {mdHighlightRects.map((r, i) => (
+                  <span
+                    key={i}
+                    style={{
+                      position: "absolute",
+                      left: r.left,
+                      top: r.top,
+                      width: r.width,
+                      height: r.height,
+                      borderRadius: 3,
+                      background: r.active
+                        ? "color-mix(in srgb, var(--syn-tag) 34%, var(--warn-soft))"
+                        : "color-mix(in srgb, var(--warn-text) 24%, transparent)",
+                      boxShadow: r.active
+                        ? "inset 0 0 0 1.5px var(--syn-tag)"
+                        : "inset 0 0 0 1px color-mix(in srgb, var(--warn-text) 42%, transparent)",
+                    }}
+                  />
+                ))}
+              </div>
+            ) : null}
           </div>
         ) : preview && isSvg ? (
           <PocketImageViewer

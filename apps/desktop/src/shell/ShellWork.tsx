@@ -84,6 +84,7 @@ import { popL3Surface, pushL3Surface } from "../lib/pageTelemetry";
 import { resizeSplitPair, type CssRect, type SplitNode, type UnitRect } from "./splitTree";
 import { native } from "../lib/native";
 import { openAgentFileTarget } from "../lib/openFileTarget";
+import { dispatchPaneFind } from "../lib/paneFind";
 import {
   clearOptimisticAgent,
   getOptimisticAgentsVersion,
@@ -93,6 +94,7 @@ import {
 import { portalStore } from "../lib/portalClient";
 import { pingRelay, refreshHostSpaces, rpcCall, subscribeStream } from "../lib/relay";
 import { agentSpace, agentTitle, allAgents, createStore, findAgent, getAgentByKeyIndex, liveStore, lookupAgentByKey, settingsStore, spacedTitle } from "../lib/store";
+import { isLinuxWebKitUserAgent } from "../lib/terminalWebglPool";
 import { dismissVoiceMessage, hangupVoiceCall, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
 import { canUseChatUi, homeFolder, listGroup, type ListGroup } from "./agentInfo";
 import { formatHerdrTabLabel } from "./herdrDoc";
@@ -2191,22 +2193,43 @@ function PaneHead({
               <ScreenShare size={13} />
             </button>
           ) : null}
-          {content.kind === "agent" && agent && mode === "term" ? (
-            <button
-              type="button"
-              className="v3-icon-btn small has-hint v3-act-secondary"
-              aria-label="在终端中搜索"
-              title={`在终端中搜索（${shortcutText("terminalSearch")}）`}
-              onClick={() => {
-                if (typeof window !== "undefined") {
-                  window.dispatchEvent(new CustomEvent("pocket:term-search", { detail: { agentKey: agent.key } }));
-                }
-              }}
-            >
-              <Search size={13} />
-              {isFocused ? <SpatialHint shortcut="terminalSearch" corner="center" /> : null}
-            </button>
-          ) : null}
+          {((content.kind === "agent" && Boolean(agent)) || content.kind === "file" || content.kind === "diff") ? (() => {
+            const searchLabel =
+              content.kind === "agent"
+                ? mode === "term"
+                  ? "在终端中搜索"
+                  : "在对话中搜索"
+                : content.kind === "diff"
+                  ? "在差异中搜索"
+                  : "在文件中搜索";
+            return (
+              <button
+                type="button"
+                className="v3-icon-btn small has-hint v3-act-secondary"
+                aria-label={searchLabel}
+                title={`${searchLabel}（${shortcutText("terminalSearch")}）`}
+                onClick={() => {
+                  if (!isFocused) focusTabPane(tabId, paneId);
+                  const emit = () => {
+                    dispatchPaneFind({
+                      action: "open",
+                      targetPaneId: paneId,
+                      targetTabId: tabId,
+                      ...(content.kind === "agent" && agent ? { targetAgentKey: agent.key } : {}),
+                    });
+                  };
+                  if (!isFocused && typeof requestAnimationFrame === "function") {
+                    requestAnimationFrame(emit);
+                  } else {
+                    emit();
+                  }
+                }}
+              >
+                <Search size={13} />
+                {isFocused ? <SpatialHint shortcut="terminalSearch" corner="center" /> : null}
+              </button>
+            );
+          })() : null}
           {content.kind === "file" ? (
             <button
               type="button"
@@ -2863,6 +2886,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
     >
       <section
         className={`v3-pane${isSplit ? " is-split" : ""}${isFocused ? " is-focused" : ""}${isZoomed ? " is-zoomed" : ""}`}
+        data-pane-id={leaf.id}
         aria-label={label}
       >
         {(content.kind === "ai-browser" || content.kind === "web") && !isSplit ? null : (
@@ -3112,17 +3136,34 @@ function EmptyMain({ onNewTerminal, onNewAgent }: { onNewTerminal: () => void; o
 
 const MAX_KEPT_AGENT_TABS = 64;
 export const MAX_HOT_MOUNTED_AGENT_TABS = 10;
+export const MAX_LINUX_WEBKIT_HOT_AGENT_TABS = 3;
+export const MEMORY_PRESSURE_HOT_AGENT_TABS = 1;
+export const MAX_HOT_MOUNTED_TOTAL_PANES = 16;
+export const MAX_LINUX_WEBKIT_HOT_TOTAL_PANES = 6;
+export const MEMORY_PRESSURE_HOT_TOTAL_PANES = 1;
 export const MAX_HOT_MOUNTED_NON_AGENT_TABS = 6;
 const MAX_KEPT_NON_AGENT_TABS = 6;
 const MAX_PREWARMED_AGENT_TABS = 2;
 const BOOT_HYDRATE_IDLE_MS = 300;
 
+export function resolveHotAgentTabCap(opts?: { userAgent?: string; platform?: string; memoryPressure?: boolean }): number {
+  if (opts?.memoryPressure) return MEMORY_PRESSURE_HOT_AGENT_TABS;
+  if (isLinuxWebKitUserAgent(opts?.userAgent, opts?.platform)) return MAX_LINUX_WEBKIT_HOT_AGENT_TABS;
+  return MAX_HOT_MOUNTED_AGENT_TABS;
+}
+
+export function resolveHotTotalPaneCap(opts?: { userAgent?: string; platform?: string; memoryPressure?: boolean }): number {
+  if (opts?.memoryPressure) return MEMORY_PRESSURE_HOT_TOTAL_PANES;
+  if (isLinuxWebKitUserAgent(opts?.userAgent, opts?.platform)) return MAX_LINUX_WEBKIT_HOT_TOTAL_PANES;
+  return MAX_HOT_MOUNTED_TOTAL_PANES;
+}
+
 /**
  * Selects the bounded hot-DOM mounted tab set inside the 64-tab logical keep-alive history:
- * - Always mounts `activeId` (zero-flash foreground).
+ * - Always mounts `activeId` (zero-flash foreground), regardless of its split pane count.
  * - Keeps at most `maxHotAgentTabs` most-recently-active agent tabs + `maxHotNonAgentTabs` non-agent tabs
- *   live in the DOM so long-running sessions (50+ tabs / 12h+) stay strictly O(1) in DOM nodes, xterm/PTY streams,
- *   ResizeObservers, store subscriptions, and WebKit memory footprint.
+ *   live in the DOM, and when `paneCountByTab` / `maxHotTotalPanes` is provided, stops mounting background
+ *   tabs once `totalPanes + tabPaneCount > paneCap` so split-heavy tabs cannot blow past the total pane budget.
  * - Logical tabs ranked beyond the hot window remain tracked in `keptAgentIds` (up to `MAX_KEPT_AGENT_TABS = 64`)
  *   and rehydrate ChatUI synchronously from `sessionEventsCache` on Frame 0 when re-entered.
  */
@@ -3133,29 +3174,47 @@ export function selectHotMountedTabIds(opts: {
   keptNonAgentIds: readonly string[];
   maxHotAgentTabs?: number;
   maxHotNonAgentTabs?: number;
+  paneCountByTab?: ReadonlyMap<string, number>;
+  maxHotTotalPanes?: number;
 }): Set<string> {
   if (!opts.bootHydrated && opts.activeId) return new Set([opts.activeId]);
   const agentCap = Math.max(1, opts.maxHotAgentTabs ?? MAX_HOT_MOUNTED_AGENT_TABS);
   const nonAgentCap = Math.max(1, opts.maxHotNonAgentTabs ?? MAX_HOT_MOUNTED_NON_AGENT_TABS);
+  const enforcePaneCap = opts.paneCountByTab !== undefined || opts.maxHotTotalPanes !== undefined;
+  const rawPaneCap = opts.maxHotTotalPanes ?? MAX_HOT_MOUNTED_TOTAL_PANES;
+  const paneCap = Number.isFinite(rawPaneCap) ? Math.max(1, Math.floor(rawPaneCap)) : MAX_HOT_MOUNTED_TOTAL_PANES;
+  const paneCountOf = (id: string): number => {
+    const raw = opts.paneCountByTab?.get(id);
+    if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 1) return 1;
+    return Math.floor(raw);
+  };
   const set = new Set<string>();
   let agentCount = 0;
   let nonAgentCount = 0;
+  let totalPanes = 0;
   if (opts.activeId) {
     set.add(opts.activeId);
     if (opts.keptAgentIds.includes(opts.activeId)) agentCount += 1;
     else if (opts.keptNonAgentIds.includes(opts.activeId)) nonAgentCount += 1;
+    totalPanes += paneCountOf(opts.activeId);
   }
   for (const id of opts.keptAgentIds) {
     if (set.has(id)) continue;
     if (agentCount >= agentCap) break;
+    const panes = paneCountOf(id);
+    if (enforcePaneCap && totalPanes + panes > paneCap) break;
     set.add(id);
     agentCount += 1;
+    totalPanes += panes;
   }
   for (const id of opts.keptNonAgentIds) {
     if (set.has(id)) continue;
     if (nonAgentCount >= nonAgentCap) break;
+    const panes = paneCountOf(id);
+    if (enforcePaneCap && totalPanes + panes > paneCap) break;
     set.add(id);
     nonAgentCount += 1;
+    totalPanes += panes;
   }
   return set;
 }
@@ -3444,8 +3503,25 @@ export const ShellMain = memo(function ShellMain({
   const keptAgentIdsRef = useRef<string[]>([]);
   const keptNonAgentIdsRef = useRef<string[]>([]);
   const [prewarmedIds, setPrewarmedIds] = useState<string[]>([]);
+  const [pressureTrimNonce, setPressureTrimNonce] = useState(0);
   const [bootHydrated, setBootHydrated] = useState(false);
   const mountedCountRef = useRef(0);
+  const activeIdRef = useRef(activeId);
+  activeIdRef.current = activeId;
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onMemoryPressure = () => {
+      const curActive = activeIdRef.current;
+      keptAgentIdsRef.current = curActive ? [curActive] : [];
+      setPrewarmedIds([]);
+      setPressureTrimNonce((n) => n + 1);
+    };
+    window.addEventListener("pocket:memory-pressure", onMemoryPressure);
+    return () => {
+      window.removeEventListener("pocket:memory-pressure", onMemoryPressure);
+    };
+  }, []);
 
   useEffect(() => {
     const id = window.setTimeout(() => setBootHydrated(true), BOOT_HYDRATE_IDLE_MS);
@@ -3480,7 +3556,7 @@ export const ShellMain = memo(function ShellMain({
     const next = ordered.slice(0, MAX_KEPT_AGENT_TABS);
     keptAgentIdsRef.current = next;
     return next;
-  }, [activeId, agentTabIds, prewarmedIds]);
+  }, [activeId, agentTabIds, prewarmedIds, pressureTrimNonce]);
 
   const keptNonAgentIds = useMemo(() => {
     const pruned = keptNonAgentIdsRef.current.filter((id) => nonAgentTabIds.has(id));
@@ -3493,12 +3569,12 @@ export const ShellMain = memo(function ShellMain({
   }, [activeId, nonAgentTabIds]);
 
   useEffect(() => {
-    if (!bootHydrated || tabs.length <= 1) return;
+    if (!bootHydrated || tabs.length <= 1 || isLinuxWebKitUserAgent()) return;
     let alive = true;
     let timer = 0;
     const activeSet = new Set(keptAgentIds);
     const livePrewarmCount = prewarmedIds.filter((id) => agentTabIds.has(id)).length;
-    if (livePrewarmCount >= MAX_PREWARMED_AGENT_TABS || activeSet.size >= MAX_HOT_MOUNTED_AGENT_TABS) {
+    if (livePrewarmCount >= MAX_PREWARMED_AGENT_TABS || activeSet.size >= resolveHotAgentTabCap()) {
       return;
     }
 
@@ -3525,7 +3601,7 @@ export const ShellMain = memo(function ShellMain({
     let idleHandle = 0;
     const scheduleTick = () => {
       const runIdlePrewarm = () => {
-        if (!alive) return;
+        if (!alive || isLinuxWebKitUserAgent()) return;
         if (isSplitMotionActive() || isInteractiveResizeActive()) {
           scheduleTick();
           return;
@@ -3555,6 +3631,14 @@ export const ShellMain = memo(function ShellMain({
     };
   }, [agentTabIds, bootHydrated, keptAgentIds, lookupAgent, prewarmedIds, selectedSpace, spacesMap, tabs]);
 
+  const paneCountByTab = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const t of tabs) {
+      map.set(t.id, Math.max(1, tabLeaves(t).length));
+    }
+    return map;
+  }, [tabs]);
+
   const mountedTabIds = useMemo(
     () =>
       selectHotMountedTabIds({
@@ -3562,8 +3646,11 @@ export const ShellMain = memo(function ShellMain({
         bootHydrated,
         keptAgentIds,
         keptNonAgentIds,
+        maxHotAgentTabs: resolveHotAgentTabCap(),
+        paneCountByTab,
+        maxHotTotalPanes: resolveHotTotalPaneCap(),
       }),
-    [activeId, bootHydrated, keptAgentIds, keptNonAgentIds],
+    [activeId, bootHydrated, keptAgentIds, keptNonAgentIds, paneCountByTab, pressureTrimNonce],
   );
 
   const mountedTabs = useMemo(

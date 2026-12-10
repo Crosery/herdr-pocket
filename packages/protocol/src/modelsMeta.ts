@@ -648,6 +648,8 @@ const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 const ANSI_ESC_RE = /\x1b[@-Z\\-_]/g;
 const TERMINAL_PUA_RE = /[\uE000-\uF8FF\uFE0E\uFE0F\u200B-\u200D\uFEFF]|\p{Private_Use}/gu;
+const TERMINAL_DECOR_ICONS_RE = /[\u2800-\u28FF\u25D0-\u25D3\u238B\u2B21\u2B22\u25C9\u25CF\u25CB\u25C6\u25C7\u25AA\u25AB]/g;
+const TERMINAL_GAUGE_DELIM_RE = /[▶▸]|[\u2500-\u257F]+/g;
 
 const TERMINAL_EFFORT_ALIASES: Record<string, string> = {
   off: "off",
@@ -687,7 +689,7 @@ function stripAnsiEscapes(raw: string): string {
 }
 
 function stripTerminalIcons(raw: string): string {
-  return raw.replace(TERMINAL_PUA_RE, " ");
+  return raw.replace(TERMINAL_PUA_RE, " ").replace(TERMINAL_DECOR_ICONS_RE, " ");
 }
 
 function parseTerminalEffortToken(raw: string, opts?: { allowAuto?: boolean }): string | undefined {
@@ -713,8 +715,16 @@ function looseMatchKey(raw: string): string {
 }
 
 function toModelSlug(raw: string): string {
-  return raw
-    .trim()
+  const trimmed = raw.trim();
+  if (trimmed.includes("/") && /^[a-z0-9._-]+(?:\/[a-z0-9._:-]+)+$/i.test(trimmed)) {
+    return trimmed
+      .toLowerCase()
+      .split("/")
+      .map((part) => part.replace(/[^a-z0-9.:_-]+/g, "-").replace(/^[.-]+|[.-]+$/g, ""))
+      .filter(Boolean)
+      .join("/");
+  }
+  return trimmed
     .toLowerCase()
     .replace(/[^a-z0-9.]+/g, "-")
     .replace(/\.-|-\./g, "-")
@@ -729,7 +739,11 @@ function isNonModelStatusSegment(seg: string): boolean {
   if (/^\$[\d.,]+$/.test(s)) return true;
   if (/^\d+(?:\.\d+)?%$/.test(s)) return true;
   if (/^\d+(?:\.\d+)?[kmgt]?\s*\/\s*\d+(?:\.\d+)?[kmgt]?(?:\s*\([^)]*\))?$/i.test(s)) return true;
-  if (/^\d+(?:\.\d+)?\s*(?:ms|s|m|tok|tokens|ctx|left)\b/i.test(s)) return true;
+  if (/^\d+(?:\.\d+)?\s*(?:ms|s|m|h|d|tok|tokens|ctx|left)\b/i.test(s)) return true;
+  if (/^(?:\d+(?:\.\d+)?\s*[dhms])+$/i.test(s)) return true;
+  if (/^\d+(?:\.\d+)?\s*[kmgt](?:\s*[×x]\s*\d+(?:\.\d+)?)?$/i.test(s)) return true;
+  if (/^[×x]\s*\d+(?:\.\d+)?$/i.test(s)) return true;
+  if (/^(?:π|omp|pi)$/i.test(s)) return true;
   if (/^(?:esc|tab|ctrl|shift|enter)\b/i.test(s)) return true;
   return false;
 }
@@ -741,6 +755,144 @@ function looksLikeModelDisplayOrId(seg: string): boolean {
   return /(?:gpt|claude|opus|sonnet|haiku|gemini|gemma|deepseek|minimax|mimo|kimi|qwen|grok|glm|llama|mistral|codex|orchestrator|worker|o[134](?:\b|-)|k3\b)/i.test(
     s,
   );
+}
+
+interface CatalogIndexedOption {
+  readonly idx: number;
+  readonly opt: AgentModelOption;
+  readonly idLow: string;
+  readonly providerLow: string | undefined;
+  readonly idLoose: string;
+  readonly leafLoose: string;
+  readonly labelLow: string;
+  readonly labelLoose: string;
+}
+
+interface CatalogMatchIndex {
+  readonly length: number;
+  readonly first: AgentModelOption | undefined;
+  readonly last: AgentModelOption | undefined;
+  readonly byIdLow: Map<string, CatalogIndexedOption>;
+  readonly byIdLoose: Map<string, CatalogIndexedOption>;
+  readonly byLabelLow: Map<string, CatalogIndexedOption[]>;
+  readonly byLabelLoose: Map<string, CatalogIndexedOption[]>;
+  readonly byLeafLoose: Map<string, CatalogIndexedOption[]>;
+  readonly byDashSuffix: Map<string, CatalogIndexedOption>;
+}
+
+const catalogMatchIndexCache = new WeakMap<readonly AgentModelOption[], CatalogMatchIndex>();
+
+function pushIndexedBucket(
+  map: Map<string, CatalogIndexedOption[]>,
+  key: string,
+  entry: CatalogIndexedOption,
+): void {
+  const bucket = map.get(key);
+  if (bucket) bucket.push(entry);
+  else map.set(key, [entry]);
+}
+
+function addDashSuffixes(
+  map: Map<string, CatalogIndexedOption>,
+  key: string,
+  entry: CatalogIndexedOption,
+): void {
+  let pos = key.indexOf("-");
+  while (pos !== -1) {
+    const suffix = key.slice(pos + 1);
+    if (suffix.includes("-") && !map.has(suffix)) {
+      map.set(suffix, entry);
+    }
+    pos = key.indexOf("-", pos + 1);
+  }
+}
+
+function getCatalogMatchIndex(catalog: readonly AgentModelOption[]): CatalogMatchIndex {
+  const len = catalog.length;
+  const first = catalog[0];
+  const last = catalog[len - 1];
+  const cached = catalogMatchIndexCache.get(catalog);
+  if (cached && cached.length === len && cached.first === first && cached.last === last) {
+    return cached;
+  }
+
+  const byIdLow = new Map<string, CatalogIndexedOption>();
+  const byIdLoose = new Map<string, CatalogIndexedOption>();
+  const byLabelLow = new Map<string, CatalogIndexedOption[]>();
+  const byLabelLoose = new Map<string, CatalogIndexedOption[]>();
+  const byLeafLoose = new Map<string, CatalogIndexedOption[]>();
+  const byDashSuffix = new Map<string, CatalogIndexedOption>();
+
+  for (let idx = 0; idx < len; idx += 1) {
+    const opt = catalog[idx]!;
+    const idLow = opt.id.toLowerCase();
+    const idLeaf = idLow.split("/").pop() ?? idLow;
+    const idLoose = looseMatchKey(opt.id);
+    const leafLoose = looseMatchKey(idLeaf);
+    const labelLow = opt.label.trim().toLowerCase();
+    const labelLoose = looseMatchKey(opt.label);
+    const entry: CatalogIndexedOption = {
+      idx,
+      opt,
+      idLow,
+      providerLow: opt.provider?.toLowerCase(),
+      idLoose,
+      leafLoose,
+      labelLow,
+      labelLoose,
+    };
+
+    if (!byIdLow.has(idLow)) byIdLow.set(idLow, entry);
+    if (!byIdLoose.has(idLoose)) byIdLoose.set(idLoose, entry);
+    pushIndexedBucket(byLabelLow, labelLow, entry);
+    pushIndexedBucket(byLabelLoose, labelLoose, entry);
+    pushIndexedBucket(byLeafLoose, leafLoose, entry);
+    addDashSuffixes(byDashSuffix, leafLoose, entry);
+    addDashSuffixes(byDashSuffix, labelLoose, entry);
+  }
+
+  const built: CatalogMatchIndex = {
+    length: len,
+    first,
+    last,
+    byIdLow,
+    byIdLoose,
+    byLabelLow,
+    byLabelLoose,
+    byLeafLoose,
+    byDashSuffix,
+  };
+  catalogMatchIndexCache.set(catalog, built);
+  return built;
+}
+
+function matchesCatalogProvider(entry: CatalogIndexedOption, prov: string): boolean {
+  return (
+    entry.providerLow === prov ||
+    entry.idLow.startsWith(`${prov}/`) ||
+    entry.idLow.includes(`/${prov}/`)
+  );
+}
+
+function pickEarlierIndexed(
+  a: CatalogIndexedOption | undefined,
+  b: CatalogIndexedOption | undefined,
+): CatalogIndexedOption | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return a.idx <= b.idx ? a : b;
+}
+
+function firstMatchingProv(
+  entries: readonly CatalogIndexedOption[] | undefined,
+  prov: string,
+): CatalogIndexedOption | undefined {
+  if (!entries) return undefined;
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    if (matchesCatalogProvider(entry, prov)) return entry;
+  }
+  return undefined;
 }
 
 function matchCatalogOption(
@@ -762,57 +914,75 @@ function matchCatalogOption(
   const looseWithEffort = effort ? looseMatchKey(`${trimmed} ${effort}`) : "";
   const prov = opts?.providerHint?.trim().toLowerCase();
 
-  let best: AgentModelOption | undefined;
-  let bestScore = 0;
+  const index = getCatalogMatchIndex(catalog);
+  let matched: CatalogIndexedOption | undefined;
 
-  for (const opt of catalog) {
-    const idLow = opt.id.toLowerCase();
-    const idLeaf = idLow.split("/").pop() ?? idLow;
-    const idLoose = looseMatchKey(opt.id);
-    const leafLoose = looseMatchKey(idLeaf);
-    const labelLow = opt.label.trim().toLowerCase();
-    const labelLoose = looseMatchKey(opt.label);
-    const provMatches = prov
-      ? opt.provider?.toLowerCase() === prov || idLow.startsWith(`${prov}/`) || idLow.includes(`/${prov}/`)
-      : false;
-
-    let score = 0;
-    if (slugWithEffort && idLow === slugWithEffort) {
-      score = 100;
-    } else if (idLow === rawLow || (slug && idLow === slug)) {
-      score = 95;
-    } else if (prov && idLow === `${prov}/${slug}`) {
-      score = 94;
-    } else if (looseWithEffort && labelLoose === looseWithEffort) {
-      score = 90;
-    } else if (labelLow === rawLow || labelLoose === loose) {
-      score = provMatches ? 88 : 78;
-    } else if (provMatches && (leafLoose === loose || (looseWithEffort && leafLoose === looseWithEffort))) {
-      score = 86;
-    } else if (leafLoose === loose || (looseWithEffort && leafLoose === looseWithEffort)) {
-      score = 72;
-    } else if (idLoose === loose || (looseWithEffort && idLoose === looseWithEffort)) {
-      score = 70;
-    } else if (loose.includes("-") && (leafLoose.endsWith(`-${loose}`) || labelLoose.endsWith(`-${loose}`))) {
-      score = 62;
-    }
-
-    if (score > bestScore) {
-      bestScore = score;
-      best = opt;
-    }
+  if (slugWithEffort) {
+    matched = index.byIdLow.get(slugWithEffort);
+  }
+  if (!matched) {
+    matched = pickEarlierIndexed(
+      index.byIdLow.get(rawLow),
+      slug && slug !== rawLow ? index.byIdLow.get(slug) : undefined,
+    );
+  }
+  if (!matched && prov) {
+    matched = index.byIdLow.get(`${prov}/${slug}`);
+  }
+  if (!matched && looseWithEffort) {
+    matched = index.byLabelLoose.get(looseWithEffort)?.[0];
+  }
+  if (!matched && prov) {
+    matched = pickEarlierIndexed(
+      firstMatchingProv(index.byLabelLow.get(rawLow), prov),
+      firstMatchingProv(index.byLabelLoose.get(loose), prov),
+    );
+  }
+  if (!matched && prov) {
+    matched = pickEarlierIndexed(
+      firstMatchingProv(index.byLeafLoose.get(loose), prov),
+      looseWithEffort && looseWithEffort !== loose
+        ? firstMatchingProv(index.byLeafLoose.get(looseWithEffort), prov)
+        : undefined,
+    );
+  }
+  if (!matched) {
+    matched = pickEarlierIndexed(
+      index.byLabelLow.get(rawLow)?.[0],
+      index.byLabelLoose.get(loose)?.[0],
+    );
+  }
+  if (!matched) {
+    matched = pickEarlierIndexed(
+      index.byLeafLoose.get(loose)?.[0],
+      looseWithEffort && looseWithEffort !== loose
+        ? index.byLeafLoose.get(looseWithEffort)?.[0]
+        : undefined,
+    );
+  }
+  if (!matched) {
+    matched = pickEarlierIndexed(
+      index.byIdLoose.get(loose),
+      looseWithEffort && looseWithEffort !== loose ? index.byIdLoose.get(looseWithEffort) : undefined,
+    );
+  }
+  if (!matched && loose.includes("-")) {
+    matched = index.byDashSuffix.get(loose);
   }
 
-  if (!best) return undefined;
+  if (!matched) return undefined;
+  const best = matched.opt;
   const targetId = effort ? ownGet(best.effortModelMap, effort) : undefined;
   if (typeof targetId === "string" && targetId) {
-    return catalog.find((m) => m.id.toLowerCase() === targetId.toLowerCase()) ?? { ...best, id: targetId };
+    return index.byIdLow.get(targetId.toLowerCase())?.opt ?? { ...best, id: targetId };
   }
   return best;
 }
 
 function splitStatusColumnsAndSegments(line: string): string[][] {
   const noIcons = stripTerminalIcons(line)
+    .replace(TERMINAL_GAUGE_DELIM_RE, " | ")
+    .replace(/\s+(?<!-)>\s+/g, " | ")
     .replace(/\s*([·•|])\s*/g, " $1 ")
     .trim();
   if (!noIcons) return [];

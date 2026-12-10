@@ -80,7 +80,7 @@ const TABBED_VIEWER_HEADER_RE = /(?:^|\s)(?:Settings\s+Status\s+(?:Config|Usage)
  * human approval, permission decision, auth check, or question picker.
  */
 export function isInteractiveApprovalOrQuestion(screen: string): boolean {
-  const tail = screen.split("\n").map((l) => l.trim()).filter(Boolean).slice(-14).join("\n");
+  const tail = stripTerminalAnsi(screen).split("\n").map((l) => l.trim()).filter(Boolean).slice(-14).join("\n");
   return INTERACTIVE_APPROVAL_RE.test(tail);
 }
 
@@ -90,9 +90,7 @@ export function isInteractiveApprovalOrQuestion(screen: string): boolean {
  * dismissable Swarm overlay.
  */
 function hasFramedAgyComposer(screen: string): boolean {
-  const nonEmpty = screen
-    .replace(/\r\n?/g, "\n")
-    .replace(ANSI_ESCAPE_RE, "")
+  const nonEmpty = stripTerminalAnsi(screen)
     .split("\n")
     .map((l) => l.trim())
     .filter(Boolean);
@@ -126,7 +124,7 @@ function hasFramedAgyComposer(screen: string): boolean {
  */
 export function isSwarmSubscreen(screen: string): boolean {
   if (!screen) return false;
-  const plain = screen.replace(/\r\n?/g, "\n").replace(ANSI_ESCAPE_RE, "");
+  const plain = stripTerminalAnsi(screen);
   if (isInteractiveApprovalOrQuestion(plain)) return false;
   if (hasFramedAgyComposer(plain)) return false;
   if (/^Swarm board\b/im.test(plain)) return true;
@@ -142,10 +140,11 @@ export function isSwarmSubscreen(screen: string): boolean {
  * while the agent is `"working"`. Explicitly never matches `"esc to interrupt"` or `"esc to cancel"`.
  */
 export function isViewerSubscreen(screen: string): boolean {
-  if (isInteractiveApprovalOrQuestion(screen)) return false;
-  if (hasFramedAgyComposer(screen)) return false;
-  if (isSwarmSubscreen(screen)) return true;
-  const lines = screen.split("\n").map((l) => l.trim()).filter(Boolean);
+  const plain = stripTerminalAnsi(screen);
+  if (isInteractiveApprovalOrQuestion(plain)) return false;
+  if (hasFramedAgyComposer(plain)) return false;
+  if (isSwarmSubscreen(plain)) return true;
+  const lines = plain.split("\n").map((l) => l.trim()).filter(Boolean);
   if (lines.slice(0, 8).some((l) => TABBED_VIEWER_HEADER_RE.test(l)) && !/shift\+tab\s+to\s+cycle/i.test(lines.slice(-4).join("\n"))) {
     return true;
   }
@@ -159,8 +158,9 @@ export function isViewerSubscreen(screen: string): boolean {
  * ("Esc to cancel", "Enter to confirm · Esc to exit"…), i.e. typed text would go into the panel.
  */
 export function endsInPanel(screen: string): boolean {
-  if (isViewerSubscreen(screen)) return true;
-  const tail = screen.split("\n").map((l) => l.trim()).filter(Boolean).slice(-6);
+  const plain = stripTerminalAnsi(screen);
+  if (isViewerSubscreen(plain)) return true;
+  const tail = plain.split("\n").map((l) => l.trim()).filter(Boolean).slice(-6);
   return tail.some((l) => {
     if (WORKING_INLINE_HINT_RE.test(l) || WORKING_SPINNER_PREFIX_RE.test(l)) return false;
     return MODAL_PICKER_TAIL_PATTERNS.some((re) => re.test(l));
@@ -175,8 +175,17 @@ export interface SubscreenDetection {
 }
 
 const ACTIVE_INPUT_PROMPT_RE = /^(?:[❯›>](?:\s|$).*|.*\bshift\+tab\s+to\s+cycle\b.*|.*\?\s+for\s+shortcuts\b.*)$/i;
-const ANSI_SGR_RE = /\x1b\[[0-9;]*m/g;
+const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const ANSI_ESCAPE_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]/g;
+
+function stripTerminalAnsi(screen: string): string {
+  return screen
+    .replace(/\r\n?/g, "\n")
+    .replace(ANSI_OSC_RE, "")
+    .replace(ANSI_CSI_RE, "")
+    .replace(ANSI_ESCAPE_RE, "");
+}
 const AGY_REVIEW_STATUS_RE = /\bctx\s*·\s*reviewing\b/i;
 const AGY_NON_WORKING_FOOTER_RE = /\bctx\s*·\s*(?:idle|done|reviewing)\b/i;
 const AGY_WORKING_FOOTER_RE = /\bctx\s*·\s*workin/i;
@@ -286,7 +295,7 @@ export function detectScreenInteraction(
   opts?: { harness?: string; rawStatusKind?: Agent["statusKind"] },
 ): AgentInteraction | null {
   if (!screen) return null;
-  const plain = screen.replace(/\r\n?/g, "\n").replace(ANSI_ESCAPE_RE, "");
+  const plain = stripTerminalAnsi(screen);
   const cleanLines = plain.split("\n").map((l) => l.trimEnd());
   const nonEmpty = cleanLines.map((l) => l.trim()).filter(Boolean);
   if (nonEmpty.length === 0) return null;
@@ -406,9 +415,7 @@ export function detectScreenInteraction(
  */
 export function hasIdleComposerScreen(screen: string, harness: string): boolean {
   if (!screen) return false;
-  const nonEmpty = screen
-    .replace(/\r\n?/g, "\n")
-    .replace(ANSI_ESCAPE_RE, "")
+  const nonEmpty = stripTerminalAnsi(screen)
     .split("\n")
     .map((l) => l.trim())
     .filter(Boolean);
@@ -498,9 +505,9 @@ export function isFalseAntigravityWorkingState(opts: {
   if (opts.status !== "working") return false;
   if (opts.harness.toLowerCase() !== "antigravity") return false;
 
-  const nonEmpty = opts.screen
+  const nonEmpty = stripTerminalAnsi(opts.screen)
     .split("\n")
-    .map((l) => l.replace(ANSI_SGR_RE, "").trim())
+    .map((l) => l.trim())
     .filter(Boolean);
   if (nonEmpty.length === 0) return false;
 
@@ -530,6 +537,61 @@ export function isFalseAntigravityWorkingState(opts: {
   return true;
 }
 
+const OMP_ACTIVE_SPINNER_OR_TIMER_RE =
+  /[\u2800-\u28FF\u25D0-\u25D3\u238B]|\besc\s+to\s+(?:interrupt|cancel|abort|stop)\b|\b\d+(?:\.\d+)?\s*[dhms]\s*>/i;
+const OMP_IDLE_STATUS_BAR_RE = /^(?:π|pi)\s*(?:>|[·•|])/i;
+const OMP_COMPOSER_FRAME_RE = /(?:[╰└]─{4,}|^─{12,}$|^│\s*(?:[>›❯](?:\s|$)|$)|^[>›❯](?:\s|$))/;
+
+export function isFalseWorkingCandidateHarness(harness: string): boolean {
+  const h = harness.toLowerCase();
+  return h === "antigravity" || h === "omp" || h === "pi";
+}
+
+/**
+ * `hc` can keep reporting idle OMP / Pi terminals as `status: "working"` after a turn finishes
+ * (or while a background title/status line lingers), blocking ChatUI model switches with
+ * `bad_request`. Returns true ONLY when the live screen unambiguously shows OMP/Pi's idle
+ * `π >` status bar + composer frame with zero active spinner, elapsed timer, interrupt hint,
+ * or interactive modal.
+ */
+export function isFalseOmpWorkingState(opts: {
+  harness: string;
+  status: AgentStatus;
+  screen: string;
+}): boolean {
+  if (opts.status !== "working") return false;
+  const h = opts.harness.toLowerCase();
+  if (h !== "omp" && h !== "pi") return false;
+
+  const nonEmpty = stripTerminalAnsi(opts.screen)
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (nonEmpty.length === 0) return false;
+
+  const tail24 = nonEmpty.slice(-24);
+  const footerLines = tail24.slice(-6);
+  if (!footerLines.some((l) => OMP_IDLE_STATUS_BAR_RE.test(l))) return false;
+  if (!tail24.slice(-10).some((l) => OMP_COMPOSER_FRAME_RE.test(l))) return false;
+
+  // Hard veto: any spinner glyph, interrupt hint, elapsed turn timer, or interactive prompt means genuinely active.
+  if (tail24.some((l) => OMP_ACTIVE_SPINNER_OR_TIMER_RE.test(l))) return false;
+  if (detectScreenInteraction(opts.screen, { harness: opts.harness })) return false;
+
+  return true;
+}
+
+export function isFalseWorkingState(opts: {
+  harness: string;
+  status: AgentStatus;
+  screen: string;
+}): boolean {
+  const h = opts.harness.toLowerCase();
+  if (h === "antigravity") return isFalseAntigravityWorkingState(opts);
+  if (h === "omp" || h === "pi") return isFalseOmpWorkingState(opts);
+  return false;
+}
+
 /**
  * `hc` 0.1.x can misclassify Antigravity's footer status `· reviewing` (left on screen after
  * an artifact was produced earlier in the session) as `blocked / permission / "Approve plan"`.
@@ -546,7 +608,7 @@ export function isFalseAntigravityReviewBlock(opts: {
 }): boolean {
   if (!isAntigravityReviewBlockCandidate(opts)) return false;
 
-  const rawLines = opts.screen.split("\n").map((l) => l.replace(ANSI_SGR_RE, "").trimEnd());
+  const rawLines = stripTerminalAnsi(opts.screen).split("\n").map((l) => l.trimEnd());
   const nonEmpty = rawLines.map((l) => l.trim()).filter(Boolean);
   if (nonEmpty.length === 0) return false;
 
@@ -614,7 +676,7 @@ export function isFalseBlockedState(opts: {
 }): boolean {
   if (!isFalseBlockedCandidate(opts)) return false;
 
-  const rawLines = opts.screen.split("\n").map((l) => l.replace(ANSI_SGR_RE, "").trimEnd());
+  const rawLines = stripTerminalAnsi(opts.screen).split("\n").map((l) => l.trimEnd());
   const nonEmpty = rawLines.map((l) => l.trim()).filter(Boolean);
   if (nonEmpty.length === 0) return false;
 
@@ -691,7 +753,7 @@ export function isFalseBlockedState(opts: {
  * prompt must never be mistaken for a modal blocker.
  */
 export function hasActiveInputPrompt(screen: string): boolean {
-  const tail = screen.split("\n").map((l) => l.trim()).filter(Boolean).slice(-6);
+  const tail = stripTerminalAnsi(screen).split("\n").map((l) => l.trim()).filter(Boolean).slice(-6);
   return tail.some((l) => ACTIVE_INPUT_PROMPT_RE.test(l));
 }
 
@@ -709,13 +771,14 @@ export function detectDismissableSubscreen(opts: {
   argv0?: string | null;
 }): SubscreenDetection | null {
   if (opts.status === "blocked" || opts.statusKind) return null;
-  if (isInteractiveApprovalOrQuestion(opts.screen)) return null;
-  const swarmOverlay = isSwarmSubscreen(opts.screen);
-  if (!opts.altScreen && !swarmOverlay && hasActiveInputPrompt(opts.screen)) {
+  const plain = stripTerminalAnsi(opts.screen);
+  if (isInteractiveApprovalOrQuestion(plain)) return null;
+  const swarmOverlay = isSwarmSubscreen(plain);
+  if (!opts.altScreen && !swarmOverlay && hasActiveInputPrompt(plain)) {
     return null;
   }
 
-  const lines = opts.screen.split("\n").map((l) => l.trim()).filter(Boolean);
+  const lines = plain.split("\n").map((l) => l.trim()).filter(Boolean);
   const head = lines.slice(0, 6);
   const tail = lines.slice(-6);
   const fg = (opts.fgName?.trim() || programName(base(opts.argv0 ?? undefined)) || "").toLowerCase();
@@ -1363,6 +1426,9 @@ export class HcAdapter extends EventEmitter {
         next.set(t.address, t);
         continue;
       }
+      const prevRootPid = typeof prev.pid === "number" ? prev.pid : undefined;
+      const nextRootPid = typeof t.pid === "number" ? t.pid : undefined;
+      const processRestarted = prevRootPid !== undefined && nextRootPid !== undefined && prevRootPid !== nextRootPid;
       const prevPid = typeof prev.foreground?.pid === "number" ? prev.foreground.pid : undefined;
       const nextPid = typeof t.foreground?.pid === "number" ? t.foreground.pid : undefined;
       const pidChanged = prevPid !== undefined && nextPid !== undefined && prevPid !== nextPid;
@@ -1371,20 +1437,13 @@ export class HcAdapter extends EventEmitter {
       const appChanged = prevApp !== nextApp;
       const prevSeenVal = parseFiniteSeen(prev.labels);
       const nextSeenRaw = parseFiniteSeen(t.labels);
-      const isAgentReplaced =
-        appChanged ||
-        (pidChanged &&
-          ((typeof prev.turn === "number" && typeof t.turn === "number" && t.turn < prev.turn) ||
-            (prevApp !== null &&
-              nextApp !== null &&
-              prev.status?.state === "idle" &&
-              normalizeStatus(t.status?.state) === "done" &&
-              prevSeenVal !== null &&
-              typeof t.turn === "number" &&
-              t.turn <= prevSeenVal)));
+      // Whenever the foreground PID, terminal root PID, or app changes, a new agent/process owns
+      // this terminal: NEVER inherit the prior process's `turn` or `herdr.seen` (even if the new
+      // PID is first sampled while `working` with `t.turn === undefined`).
+      const isAgentReplaced = appChanged || pidChanged || processRestarted;
 
       if (isAgentReplaced) {
-        const staleSeen = prevSeenVal ?? nextSeenRaw ?? this.ignoredStaleSeen.get(t.address);
+        const staleSeen = nextSeenRaw ?? prevSeenVal ?? this.ignoredStaleSeen.get(t.address);
         if (staleSeen !== undefined && staleSeen !== null) {
           this.ignoredStaleSeen.set(t.address, staleSeen);
         }

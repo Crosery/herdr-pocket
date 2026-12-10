@@ -1,28 +1,68 @@
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, realpath } from "node:fs/promises";
+import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, relative, sep } from "node:path";
+import { markdownTasks } from "@herdr-pocket/protocol";
 import type { ConvEvent } from "@herdr-pocket/protocol";
+
+export { markdownTasks };
 
 // User-owned harness state only. Never read cwd/task.md, another worker's todo file, or arbitrary paths.
 const MAX_NATIVE_BYTES = 128 * 1024;
-export function markdownTasks(markdown: string) {
-  return markdown.split(/\r?\n/).flatMap((line) => {
-    const m = /^\s*(?:[-*+]|\d+[.)])\s+\[([ xX/~-])\]\s+(.+?)\s*$/.exec(line);
-    if (!m) return [];
-    return [
-      {
-        content: m[2]!,
-        status: /x/i.test(m[1]!) ? "completed" : m[1] === "/" ? "in_progress" : m[1] === " " ? "pending" : "cancelled",
-      },
-    ];
-  });
+const MAX_CLAUDE_TASK_FILES = 96;
+const CLAUDE_TASK_DIGEST_HEX_LEN = 16;
+
+function isDeletedNativeTaskStatus(v: unknown): boolean {
+  if (typeof v !== "string") return false;
+  const norm = v.trim().toLowerCase();
+  return norm === "deleted" || norm === "delete" || norm === "removed";
 }
-export async function nativeTodoEvent(session: string, home = homedir()): Promise<ConvEvent | undefined> {
-  const m = /^(claude|claude-code|antigravity|agy):([a-zA-Z0-9][a-zA-Z0-9_-]{0,127})$/.exec(session);
-  if (!m) return;
-  const id = m[2]!,
-    claude = m[1]!.startsWith("claude");
+
+function parseNumericOrder(v: unknown): number | null {
+  if (typeof v === "number" && Number.isSafeInteger(v)) return v;
+  if (typeof v === "string") {
+    const trimmed = v.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isSafeInteger(n)) return n;
+    }
+  }
+  return null;
+}
+
+function compareTaskFileNames(a: string, b: string): number {
+  const an = parseNumericOrder(basename(a, ".json"));
+  const bn = parseNumericOrder(basename(b, ".json"));
+  if (an !== null && bn !== null && an !== bn) return an - bn;
+  if (an !== null && bn === null) return -1;
+  if (an === null && bn !== null) return 1;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function compareParsedClaudeTasks(
+  a: { row: Record<string, unknown>; fileName: string },
+  b: { row: Record<string, unknown>; fileName: string },
+): number {
+  const aId = a.row.id ?? a.row.taskId;
+  const bId = b.row.id ?? b.row.taskId;
+  const aNum = parseNumericOrder(aId) ?? parseNumericOrder(basename(a.fileName, ".json"));
+  const bNum = parseNumericOrder(bId) ?? parseNumericOrder(basename(b.fileName, ".json"));
+  if (aNum !== null && bNum !== null && aNum !== bNum) return aNum - bNum;
+  if (aNum !== null && bNum === null) return -1;
+  if (aNum === null && bNum !== null) return 1;
+  const aStr = String(aId ?? a.fileName);
+  const bStr = String(bId ?? b.fileName);
+  if (aStr !== bStr) return aStr < bStr ? -1 : 1;
+  return a.fileName < b.fileName ? -1 : a.fileName > b.fileName ? 1 : 0;
+}
+
+async function readNativeTodoFile(
+  session: string,
+  home: string,
+  claude: boolean,
+  id: string,
+): Promise<ConvEvent | undefined> {
   const root = claude ? join(home, ".claude", "todos") : join(home, ".gemini", "antigravity-cli", "brain");
   const candidates = claude ? [id + "-agent-" + id + ".json", id + ".json"] : [join(id, "task.md")];
   for (const name of candidates) {
@@ -66,6 +106,111 @@ export async function nativeTodoEvent(session: string, home = homedir()): Promis
   }
 }
 
+async function readClaudeTasksDirEvent(
+  session: string,
+  id: string,
+  home: string,
+): Promise<ConvEvent | undefined> {
+  const tasksRoot = join(home, ".claude", "tasks");
+  const dirPath = join(tasksRoot, id);
+  try {
+    const dirSt = await lstat(dirPath);
+    if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) return undefined;
+    const [realHome, realTasksRoot, realDir] = await Promise.all([
+      realpath(home),
+      realpath(tasksRoot),
+      realpath(dirPath),
+    ]);
+    if (realTasksRoot !== resolve(realHome, ".claude", "tasks")) return undefined;
+    if (realDir !== join(realTasksRoot, id)) return undefined;
+
+    const jsonFiles = (await readdir(realDir))
+      .filter((n) => n.endsWith(".json") && !n.startsWith("."))
+      .sort(compareTaskFileNames)
+      .slice(0, MAX_CLAUDE_TASK_FILES);
+    if (!jsonFiles.length) return undefined;
+
+    const collected: Array<{ row: Record<string, unknown>; fileName: string }> = [];
+    const sigParts: string[] = [];
+    let validFileCount = 0;
+    let maxMtimeMs = 0;
+
+    for (const fileName of jsonFiles) {
+      const filePath = join(realDir, fileName);
+      let fh;
+      try {
+        const st = await lstat(filePath);
+        if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > MAX_NATIVE_BYTES) continue;
+        if ((await realpath(filePath)) !== join(realDir, fileName)) continue;
+        fh = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+        const snap = await fh.stat();
+        if (!snap.isFile() || snap.ino !== st.ino || snap.dev !== st.dev || snap.size > MAX_NATIVE_BYTES) continue;
+        const buf = Buffer.alloc(snap.size);
+        let offset = 0;
+        while (offset < snap.size) {
+          const r = await fh.read(buf, offset, snap.size - offset, offset);
+          if (!r.bytesRead) break;
+          offset += r.bytesRead;
+        }
+        const after = await fh.stat();
+        if (offset !== snap.size || after.size !== snap.size || after.mtimeMs !== snap.mtimeMs) continue;
+        const parsed: unknown = JSON.parse(buf.toString("utf8"));
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+        const rec = parsed as Record<string, unknown>;
+        validFileCount += 1;
+        if (snap.mtimeMs > maxMtimeMs) maxMtimeMs = snap.mtimeMs;
+        sigParts.push(`${fileName}:${snap.ino}:${snap.mtimeMs}:${snap.size}`);
+        if (isDeletedNativeTaskStatus(rec.status)) continue;
+        const row =
+          rec.id === undefined && rec.taskId === undefined
+            ? { ...rec, id: basename(fileName, ".json") }
+            : rec;
+        collected.push({ row, fileName });
+      } catch {
+        /* Skip individual malformed, symlinked, or mid-write task files. */
+      } finally {
+        await fh?.close().catch(() => {});
+      }
+    }
+
+    if (validFileCount === 0) return undefined;
+    collected.sort(compareParsedClaudeTasks);
+    const rows = collected.map((entry) => entry.row);
+    const digest = createHash("sha256")
+      .update(sigParts.join("|"))
+      .digest("hex")
+      .slice(0, CLAUDE_TASK_DIGEST_HEX_LEN);
+    const eventId = `tasks-dir:${maxMtimeMs}:${digest}`;
+    return {
+      id: eventId,
+      session,
+      ts: maxMtimeMs,
+      kind: "tool_call",
+      name: "claude.tasks.TodoWrite",
+      call_id: eventId,
+      input: { items: rows },
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export async function nativeTodoEvent(session: string, home = homedir()): Promise<ConvEvent | undefined> {
+  const m = /^(claude|claude-code|antigravity|agy):([a-zA-Z0-9][a-zA-Z0-9_-]{0,127})$/.exec(session);
+  if (!m) return;
+  const id = m[2]!,
+    claude = m[1]!.startsWith("claude");
+  if (!claude) {
+    return readNativeTodoFile(session, home, false, id);
+  }
+  const [todosEv, tasksEv] = await Promise.all([
+    readNativeTodoFile(session, home, true, id),
+    readClaudeTasksDirEvent(session, id, home),
+  ]);
+  if (todosEv && tasksEv) return tasksEv.ts >= todosEv.ts ? tasksEv : todosEv;
+  return tasksEv ?? todosEv;
+}
+
 const OMP_PLAN_SCAN_CHUNK_BYTES = 256 * 1024;
 const OMP_PLAN_SCAN_MAX_BYTES = 8 * 1024 * 1024;
 const OMP_PLAN_LINE_MAX_BYTES = 2 * 1024 * 1024;
@@ -107,21 +252,33 @@ export async function readOmpPlan(
       let cursorId: string | undefined;
       let filePos = st.size;
       let scanned = 0;
-      let carry = "";
+      let carryBuf: Buffer = Buffer.alloc(0);
+      const readBuf = Buffer.allocUnsafe(Math.min(OMP_PLAN_SCAN_CHUNK_BYTES, st.size));
 
       while (filePos > 0 && scanned < OMP_PLAN_SCAN_MAX_BYTES) {
-        const readLen = Math.min(OMP_PLAN_SCAN_CHUNK_BYTES, filePos);
+        const readLen = Math.min(readBuf.length, filePos);
         const readOff = filePos - readLen;
-        const buf = Buffer.allocUnsafe(readLen);
-        const res = await fh.read(buf, 0, readLen, readOff);
+        const res = await fh.read(readBuf, 0, readLen, readOff);
         if (res.bytesRead <= 0) break;
         filePos = readOff;
         scanned += res.bytesRead;
 
-        const text = buf.toString("utf8", 0, res.bytesRead) + carry;
-        const lines = text.split("\n");
-        carry = filePos > 0 ? (lines.shift() ?? "") : "";
-        if (carry.length > OMP_PLAN_LINE_MAX_BYTES) carry = "";
+        const chunk = readBuf.subarray(0, res.bytesRead);
+        const combined = carryBuf.length > 0 ? Buffer.concat([chunk, carryBuf]) : chunk;
+        const firstNl = filePos > 0 ? combined.indexOf(0x0a) : -1;
+        let decodeBuf: Buffer;
+        if (filePos > 0) {
+          if (firstNl < 0) {
+            carryBuf = combined.length <= OMP_PLAN_LINE_MAX_BYTES ? Buffer.from(combined) : Buffer.alloc(0);
+            continue;
+          }
+          carryBuf = firstNl <= OMP_PLAN_LINE_MAX_BYTES ? Buffer.from(combined.subarray(0, firstNl)) : Buffer.alloc(0);
+          decodeBuf = combined.subarray(firstNl + 1);
+        } else {
+          carryBuf = Buffer.alloc(0);
+          decodeBuf = combined;
+        }
+        const lines = decodeBuf.toString("utf8").split("\n");
 
         for (let i = lines.length - 1; i >= 0; i -= 1) {
           const line = lines[i]?.trim();
@@ -191,6 +348,20 @@ export async function readOmpPlan(
 const ANTIGRAVITY_STEPS_SCAN_CHUNK_BYTES = 256 * 1024;
 const ANTIGRAVITY_STEPS_SCAN_MAX_BYTES = 16 * 1024 * 1024;
 const ANTIGRAVITY_STEPS_LINE_MAX_BYTES = 2 * 1024 * 1024;
+const MARKER_UPDATE_STEPS = Buffer.from("update_steps", "utf8");
+const MARKER_CHECKPOINT = Buffer.from("CHECKPOINT", "utf8");
+const MARKER_USER_INPUT = Buffer.from("USER_INPUT", "utf8");
+const MARKER_SEAM_OVERLAP_BYTES =
+  Math.max(MARKER_UPDATE_STEPS.length, MARKER_CHECKPOINT.length, MARKER_USER_INPUT.length) - 1;
+const EMPTY_SCAN_BUF = Buffer.alloc(0);
+
+function bufferHasAntigravityMarker(buf: Buffer): boolean {
+  return (
+    buf.indexOf(MARKER_UPDATE_STEPS) !== -1 ||
+    buf.indexOf(MARKER_CHECKPOINT) !== -1 ||
+    buf.indexOf(MARKER_USER_INPUT) !== -1
+  );
+}
 
 /**
  * Reverse-tail scans an Antigravity session's `transcript_full.jsonl` (or `transcript.jsonl`)
@@ -223,49 +394,46 @@ export async function readAntigravityLatestStepsEvent(
         const snap = await fh.stat();
         if (!snap.isFile() || snap.size <= 0) continue;
 
-        let cursor = snap.size;
-        let scanned = 0;
-        let carry = "";
-        while (cursor > 0 && scanned < ANTIGRAVITY_STEPS_SCAN_MAX_BYTES) {
-          const readLen = Math.min(ANTIGRAVITY_STEPS_SCAN_CHUNK_BYTES, cursor);
-          const readOff = cursor - readLen;
-          const buf = Buffer.allocUnsafe(readLen);
-          const res = await fh.read(buf, 0, readLen, readOff);
-          if (res.bytesRead <= 0) break;
-          cursor = readOff;
-          scanned += res.bytesRead;
+        type StepsScanOutcome =
+          | { kind: "event"; event: ConvEvent }
+          | { kind: "boundary" }
+          | { kind: "continue" };
 
-          const text = buf.toString("utf8", 0, res.bytesRead) + carry;
-          const parts = text.split("\n");
-          carry = cursor > 0 ? (parts.shift() ?? "") : "";
-          if (carry.length > ANTIGRAVITY_STEPS_LINE_MAX_BYTES) carry = "";
-
-          for (let i = parts.length - 1; i >= 0; i -= 1) {
-            const line = parts[i];
-            if (!line || !line.includes("update_steps")) continue;
-            let row: {
-              step_index?: unknown;
-              created_at?: unknown;
-              tool_calls?: Array<{ name?: unknown; args?: Record<string, unknown> }>;
-            };
-            try {
-              row = JSON.parse(line) as typeof row;
-            } catch {
-              continue;
-            }
-            if (!Array.isArray(row.tool_calls)) continue;
-            for (let j = row.tool_calls.length - 1; j >= 0; j -= 1) {
-              const tc = row.tool_calls[j];
-              if (!tc || typeof tc.name !== "string") continue;
-              const norm = tc.name.toLowerCase().split(/[.:/]|__/).pop()?.replace(/_/g, "");
-              if (norm !== "updatesteps") continue;
-              const steps = tc.args?.steps;
-              if (steps === undefined) continue;
-              const stepIdx = typeof row.step_index === "number" && Number.isFinite(row.step_index) ? row.step_index : 0;
-              const parsedTs = typeof row.created_at === "string" ? Date.parse(row.created_at) : NaN;
-              const ts = Number.isFinite(parsedTs) ? parsedTs : snap.mtimeMs;
-              const id = `s${stepIdx}:c${j}`;
-              return {
+        const inspectLine = (line: string): StepsScanOutcome => {
+          if (!line) return { kind: "continue" };
+          const hasSteps = line.includes("update_steps");
+          const hasBoundary = line.includes("CHECKPOINT") || line.includes("USER_INPUT");
+          if (!hasSteps && !hasBoundary) return { kind: "continue" };
+          let row: {
+            type?: unknown;
+            step_index?: unknown;
+            created_at?: unknown;
+            tool_calls?: Array<{ name?: unknown; args?: Record<string, unknown> }>;
+          };
+          try {
+            row = JSON.parse(line) as typeof row;
+          } catch {
+            return { kind: "continue" };
+          }
+          if (!row || typeof row !== "object") return { kind: "continue" };
+          if (row.type === "CHECKPOINT" || row.type === "USER_INPUT") {
+            return { kind: "boundary" };
+          }
+          if (!hasSteps || !Array.isArray(row.tool_calls)) return { kind: "continue" };
+          for (let j = row.tool_calls.length - 1; j >= 0; j -= 1) {
+            const tc = row.tool_calls[j];
+            if (!tc || typeof tc.name !== "string") continue;
+            const norm = tc.name.toLowerCase().split(/[.:/]|__/).pop()?.replace(/_/g, "");
+            if (norm !== "updatesteps") continue;
+            const steps = tc.args?.steps;
+            if (steps === undefined) continue;
+            const stepIdx = typeof row.step_index === "number" && Number.isFinite(row.step_index) ? row.step_index : 0;
+            const parsedTs = typeof row.created_at === "string" ? Date.parse(row.created_at) : NaN;
+            const ts = Number.isFinite(parsedTs) ? parsedTs : snap.mtimeMs;
+            const id = `s${stepIdx}:c${j}`;
+            return {
+              kind: "event",
+              event: {
                 id,
                 session,
                 ts,
@@ -273,8 +441,114 @@ export async function readAntigravityLatestStepsEvent(
                 name: "update_steps",
                 call_id: `s${stepIdx}:${j}`,
                 input: { steps },
-              };
+              },
+            };
+          }
+          return { kind: "continue" };
+        };
+
+        // Allocate ONE reusable chunk buffer and ONE tiny seam buffer per file scan to avoid per-iteration allocations.
+        const chunkStorage = Buffer.allocUnsafe(Math.min(ANTIGRAVITY_STEPS_SCAN_CHUNK_BYTES, snap.size));
+        const seamBuf = Buffer.allocUnsafe(MARKER_SEAM_OVERLAP_BYTES * 2);
+        let cursor = snap.size;
+        let scanned = 0;
+        let carryBuf: Buffer = EMPTY_SCAN_BUF;
+
+        while (cursor > 0 && scanned < ANTIGRAVITY_STEPS_SCAN_MAX_BYTES) {
+          const readLen = Math.min(chunkStorage.length, cursor);
+          const readOff = cursor - readLen;
+          const res = await fh.read(chunkStorage, 0, readLen, readOff);
+          if (res.bytesRead <= 0) break;
+          cursor = readOff;
+          scanned += res.bytesRead;
+
+          const chunkBuf = chunkStorage.subarray(0, res.bytesRead);
+          const firstNl = chunkBuf.indexOf(0x0a);
+
+          if (firstNl === -1) {
+            if (cursor === 0) {
+              const fullLine = carryBuf.length > 0 ? Buffer.concat([chunkBuf, carryBuf]) : chunkBuf;
+              if (bufferHasAntigravityMarker(fullLine)) {
+                const outcome = inspectLine(fullLine.toString("utf8"));
+                if (outcome.kind === "boundary") return undefined;
+                if (outcome.kind === "event") return outcome.event;
+              }
+              carryBuf = EMPTY_SCAN_BUF;
+            } else if (chunkBuf.length + carryBuf.length > ANTIGRAVITY_STEPS_LINE_MAX_BYTES) {
+              carryBuf = EMPTY_SCAN_BUF;
+            } else {
+              carryBuf = carryBuf.length > 0 ? Buffer.concat([chunkBuf, carryBuf]) : Buffer.from(chunkBuf);
             }
+            continue;
+          }
+
+          const chunkHasMarker = bufferHasAntigravityMarker(chunkBuf);
+
+          if (chunkHasMarker || carryBuf.length > 0) {
+            const lastNl = chunkBuf.lastIndexOf(0x0a);
+            const trailingBuf = chunkBuf.subarray(lastNl + 1);
+
+            // Inspect the boundary-straddling line (`trailingBuf + carryBuf`) first (newest line in this chunk).
+            let pieceCHasMarker = false;
+            if (carryBuf.length > 0) {
+              if (bufferHasAntigravityMarker(carryBuf)) {
+                pieceCHasMarker = true;
+              } else if (trailingBuf.length > 0) {
+                if (chunkHasMarker && bufferHasAntigravityMarker(trailingBuf)) {
+                  pieceCHasMarker = true;
+                } else {
+                  const leftTail = trailingBuf.subarray(Math.max(0, trailingBuf.length - MARKER_SEAM_OVERLAP_BYTES));
+                  const rightHead = carryBuf.subarray(0, Math.min(carryBuf.length, MARKER_SEAM_OVERLAP_BYTES));
+                  leftTail.copy(seamBuf, 0);
+                  rightHead.copy(seamBuf, leftTail.length);
+                  pieceCHasMarker = bufferHasAntigravityMarker(seamBuf.subarray(0, leftTail.length + rightHead.length));
+                }
+              }
+            } else if (trailingBuf.length > 0 && chunkHasMarker && bufferHasAntigravityMarker(trailingBuf)) {
+              pieceCHasMarker = true;
+            }
+
+            if (pieceCHasMarker) {
+              const pieceC =
+                trailingBuf.length > 0 && carryBuf.length > 0
+                  ? Buffer.concat([trailingBuf, carryBuf])
+                  : trailingBuf.length > 0
+                    ? trailingBuf
+                    : carryBuf;
+              const outcome = inspectLine(pieceC.toString("utf8"));
+              if (outcome.kind === "boundary") return undefined;
+              if (outcome.kind === "event") return outcome.event;
+            }
+
+            if (chunkHasMarker) {
+              // Walk complete lines strictly inside `chunkBuf` backwards, decoding only lines matching an ASCII marker.
+              let lineEnd = lastNl;
+              while (lineEnd > firstNl) {
+                const prevNl = chunkBuf.lastIndexOf(0x0a, lineEnd - 1);
+                const lineBuf = chunkBuf.subarray(prevNl + 1, lineEnd);
+                if (lineBuf.length > 0 && bufferHasAntigravityMarker(lineBuf)) {
+                  const outcome = inspectLine(lineBuf.toString("utf8"));
+                  if (outcome.kind === "boundary") return undefined;
+                  if (outcome.kind === "event") return outcome.event;
+                }
+                lineEnd = prevNl;
+              }
+
+              if (cursor === 0 && firstNl > 0) {
+                const leadBuf = chunkBuf.subarray(0, firstNl);
+                if (bufferHasAntigravityMarker(leadBuf)) {
+                  const outcome = inspectLine(leadBuf.toString("utf8"));
+                  if (outcome.kind === "boundary") return undefined;
+                  if (outcome.kind === "event") return outcome.event;
+                }
+              }
+            }
+          }
+
+          if (cursor > 0 && firstNl > 0 && firstNl <= ANTIGRAVITY_STEPS_LINE_MAX_BYTES) {
+            carryBuf = Buffer.from(chunkBuf.subarray(0, firstNl));
+          } else {
+            carryBuf = EMPTY_SCAN_BUF;
           }
         }
       } catch {

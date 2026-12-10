@@ -117,6 +117,20 @@ export interface SidebarAgentSection {
 }
 
 const UNASSIGNED_SPACE_KEY = "__unassigned__";
+/** Maximum sibling agent keys materialized per pane so giant split tabs stay O(N) instead of O(P^2). */
+const MAX_SIBLING_AGENT_KEYS = 16;
+/** Sentinel sort rank ensuring unpaged tabs sort after all real pages even past 10k+ tabs. */
+const UNPAGED_SORT_ORDER = Number.MAX_SAFE_INTEGER;
+
+function collectSiblingAgentKeys(allKeys: readonly string[], selfKey: string): string[] {
+  if (allKeys.length <= 1) return [];
+  const out: string[] = [];
+  for (let i = 0; i < allKeys.length && out.length < MAX_SIBLING_AGENT_KEYS; i++) {
+    const k = allKeys[i]!;
+    if (k !== selfKey) out.push(k);
+  }
+  return out;
+}
 
 function parseSpaceKey(spaceKey: string | null | undefined): { deviceId: string; spaceName: string } | null {
   if (!spaceKey) return null;
@@ -223,6 +237,7 @@ export function computeWorkspaceTopology(
     spaceKey: string | null;
     spaceName: string | undefined;
     panes: PaneTopologyEntry[];
+    focusedPaneId: string | null;
     agentLeaves: Array<{ agentKey: string; paneId: string; paneIndex: number }>;
     allAgentKeys: string[];
     hasBlocked: boolean;
@@ -260,14 +275,19 @@ export function computeWorkspaceTopology(
     const panes: PaneTopologyEntry[] = [];
     const agentLeaves: Array<{ agentKey: string; paneId: string; paneIndex: number }> = [];
     const allAgentKeys: string[] = [];
+    const seenAgentKeys = new Set<string>();
+    let focusedPaneId: string | null = null;
     let hasBlocked = false;
     let hasWorking = false;
 
-    leaves.forEach((leaf, idx) => {
+    for (let idx = 0; idx < leaves.length; idx++) {
+      const leaf = leaves[idx]!;
       const paneIndex = idx + 1;
       const { title, agent } = paneEntryTitle(leaf.content, lookupAgent, spaceName);
       const agentKey = leaf.content.kind === "agent" ? leaf.content.agentKey : null;
       const status = agent?.status ?? null;
+      const isFocused = leaf.id === focusedLeaf.id;
+      if (isFocused && focusedPaneId === null) focusedPaneId = leaf.id;
       if (status === "blocked") hasBlocked = true;
       else if (status === "working") hasWorking = true;
       panes.push({
@@ -277,16 +297,22 @@ export function computeWorkspaceTopology(
         kind: leaf.content.kind,
         agentKey,
         title,
-        focused: leaf.id === focusedLeaf.id,
+        focused: isFocused,
         status,
         harness: agent?.harness ?? null,
         isShell: Boolean(agent?.isShell),
       });
       if (agentKey) {
         agentLeaves.push({ agentKey, paneId: leaf.id, paneIndex });
-        if (!allAgentKeys.includes(agentKey)) allAgentKeys.push(agentKey);
+        if (!seenAgentKeys.has(agentKey)) {
+          seenAgentKeys.add(agentKey);
+          allAgentKeys.push(agentKey);
+        }
       }
-    });
+    }
+    if (focusedPaneId === null) {
+      focusedPaneId = panes[0]?.paneId ?? null;
+    }
 
     const explicitName = tab.docTabName?.trim();
     const tabName =
@@ -298,6 +324,7 @@ export function computeWorkspaceTopology(
       spaceKey,
       spaceName,
       panes,
+      focusedPaneId,
       agentLeaves,
       allAgentKeys,
       hasBlocked,
@@ -312,6 +339,7 @@ export function computeWorkspaceTopology(
     }
   }
 
+  const pagesByTabId = new Map<string, SpacePageTopology>();
   for (const [spaceKey, list] of tabsBySpace.entries()) {
     const sp = bySpace.get(spaceKey)!;
     const pageTotal = list.length;
@@ -320,7 +348,7 @@ export function computeWorkspaceTopology(
       const isSplit = entry.panes.length > 1;
       if (isSplit) sp.splitPageCount += 1;
       sp.paneCount += entry.panes.length;
-      return {
+      const page: SpacePageTopology = {
         tabId: entry.tab.id,
         pageNumber: idx + 1,
         pageTotal,
@@ -332,20 +360,24 @@ export function computeWorkspaceTopology(
         hasBlocked: entry.hasBlocked,
         hasWorking: entry.hasWorking,
       };
+      pagesByTabId.set(entry.tab.id, page);
+      return page;
     });
   }
 
-  for (const entry of rawTabs) {
+  for (let i = 0; i < rawTabs.length; i++) {
+    const entry = rawTabs[i]!;
     const spaceTopo = entry.spaceKey ? bySpace.get(entry.spaceKey) : undefined;
-    const pageInfo = spaceTopo?.pages.find((p) => p.tabId === entry.tab.id);
+    const pageInfo = entry.spaceKey ? pagesByTabId.get(entry.tab.id) : undefined;
     const pageNumber = pageInfo?.pageNumber ?? null;
     const pageTotal = spaceTopo?.pageCount ?? 1;
     const spaceName = spaceTopo?.spaceName ?? entry.spaceName ?? null;
     const spaceColor = spaceTopo?.color;
     const isActiveTab = entry.tab.id === activeTabId;
-    const focusedPaneId = entry.panes.find((p) => p.focused)?.paneId ?? entry.panes[0]?.paneId ?? null;
+    const focusedPaneId = entry.focusedPaneId;
 
-    for (const al of entry.agentLeaves) {
+    for (let j = 0; j < entry.agentLeaves.length; j++) {
+      const al = entry.agentLeaves[j]!;
       const nextPlacement: AgentTopologyPlacement = {
         agentKey: al.agentKey,
         tabId: entry.tab.id,
@@ -361,7 +393,7 @@ export function computeWorkspaceTopology(
         isBackground: false,
         isActiveTab,
         isFocusedPane: isActiveTab && al.paneId === focusedPaneId,
-        siblingAgentKeys: entry.allAgentKeys.filter((k) => k !== al.agentKey),
+        siblingAgentKeys: collectSiblingAgentKeys(entry.allAgentKeys, al.agentKey),
       };
       const existing = byAgent.get(al.agentKey);
       // Prefer active tab placement when the same agent is referenced twice.
@@ -528,7 +560,7 @@ function clusterRowsBySpaceAndSplit(
       const py = y.placement;
       if (px.isBackground !== py.isBackground) return px.isBackground ? 1 : -1;
       if (!px.isBackground && !py.isBackground) {
-        const pageDiff = (px.pageNumber ?? 9999) - (py.pageNumber ?? 9999);
+        const pageDiff = (px.pageNumber ?? UNPAGED_SORT_ORDER) - (py.pageNumber ?? UNPAGED_SORT_ORDER);
         if (pageDiff !== 0) return pageDiff;
         if (px.tabId && py.tabId) {
           if (px.tabId === py.tabId) return px.paneIndex - py.paneIndex;
@@ -537,7 +569,9 @@ function clusterRowsBySpaceAndSplit(
       }
       return lastChange(y.agent) - lastChange(x.agent) || x.agent.key.localeCompare(y.agent.key);
     });
-    out.push(...cl.rows);
+    for (let i = 0; i < cl.rows.length; i++) {
+      out.push(cl.rows[i]!);
+    }
   }
   return out;
 }
@@ -677,7 +711,7 @@ export function buildSidebarAgentSections(opts: {
         const py = y.placement;
         if (px.isBackground !== py.isBackground) return px.isBackground ? 1 : -1;
         if (!px.isBackground && !py.isBackground) {
-          const pageDiff = (px.pageNumber ?? 9999) - (py.pageNumber ?? 9999);
+          const pageDiff = (px.pageNumber ?? UNPAGED_SORT_ORDER) - (py.pageNumber ?? UNPAGED_SORT_ORDER);
           if (pageDiff !== 0) return pageDiff;
           if (px.tabId === py.tabId) {
             return px.paneIndex - py.paneIndex;
@@ -780,7 +814,9 @@ export function buildSidebarAgentSections(opts: {
               count: devItems.length,
             },
           };
-          items.push(...devItems);
+          for (let i = 0; i < devItems.length; i++) {
+            items.push(devItems[i]!);
+          }
         }
       }
       return {

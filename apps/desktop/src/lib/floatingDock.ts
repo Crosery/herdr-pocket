@@ -71,6 +71,10 @@ export const PANE_HEAD_HEIGHT_PX = 30;
 export const SESSION_PORTAL_BASE_TOP_PX = 14;
 /** Height of the collapsed `.aib-pip.is-collapsed` pill when left on canvas. */
 export const AIB_PIP_COLLAPSED_HEIGHT_PX = 38;
+/** LRU entry cap on per-agent dock/fallback state maps so ephemeral agent keys never leak. */
+export const MAX_DOCK_AGENT_ENTRIES = 128;
+/** Leading+trailing sessionStorage persist coalescing window for rapid floating dock toggles. */
+export const FLOATING_DOCK_PERSIST_COALESCE_MS = 120;
 
 export interface FloatingOverlayLayer {
   aiBrowserCount: number;
@@ -109,6 +113,35 @@ function normalizeDockKey(agentKey?: string | null): string {
   return trimmed ? trimmed : FLOATING_DOCK_WORKSPACE_KEY;
 }
 
+function capRecordLru<V>(
+  record: Record<string, V>,
+  maxEntries: number,
+  keepKey?: string,
+): Record<string, V> {
+  const keys = Object.keys(record);
+  if (keys.length <= maxEntries) return record;
+  let excess = keys.length - maxEntries;
+  for (let i = 0; i < keys.length && excess > 0; i += 1) {
+    const candidate = keys[i]!;
+    if (candidate === keepKey) continue;
+    delete record[candidate];
+    excess -= 1;
+  }
+  return record;
+}
+
+function setLruEntry<V>(
+  prev: Record<string, V>,
+  key: string,
+  value: V,
+  maxEntries: number,
+): Record<string, V> {
+  const next: Record<string, V> = { ...prev };
+  if (key in next) delete next[key];
+  next[key] = value;
+  return capRecordLru(next, maxEntries, key);
+}
+
 function readSessionBoolMap(storageKey: string): Record<string, boolean> {
   if (typeof sessionStorage === "undefined") return {};
   try {
@@ -120,7 +153,7 @@ function readSessionBoolMap(storageKey: string): Record<string, boolean> {
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
       if (typeof v === "boolean") out[k] = v;
     }
-    return out;
+    return capRecordLru(out, MAX_DOCK_AGENT_ENTRIES);
   } catch {
     return {};
   }
@@ -139,9 +172,68 @@ function writeSessionBoolMap(storageKey: string, map: Record<string, boolean>): 
   }
 }
 
-function persistDockPrefs(state: FloatingDockState): void {
+let dockPersistTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingDockPersistState: FloatingDockState | null = null;
+let lastDockPersistAt = 0;
+
+function writeDockPrefsNow(state: FloatingDockState): void {
   writeSessionBoolMap(FLOATING_DOCK_STORAGE_KEY, state.tuckedByAgent);
   writeSessionBoolMap(FLOATING_DOCK_PINNED_STORAGE_KEY, state.pinnedOpenByAgent);
+}
+
+/** Flushes any coalesced floating dock sessionStorage write immediately (also invoked on pagehide/beforeunload). */
+export function flushFloatingDockPersistNow(): void {
+  if (dockPersistTimer !== null) {
+    clearTimeout(dockPersistTimer);
+    dockPersistTimer = null;
+  }
+  const next = pendingDockPersistState;
+  pendingDockPersistState = null;
+  if (!next) return;
+  lastDockPersistAt = Date.now();
+  writeDockPrefsNow(next);
+}
+
+function persistDockPrefs(state: FloatingDockState): void {
+  if (typeof sessionStorage === "undefined") return;
+  const now = Date.now();
+  if (
+    dockPersistTimer === null &&
+    (lastDockPersistAt === 0 || now - lastDockPersistAt >= FLOATING_DOCK_PERSIST_COALESCE_MS)
+  ) {
+    // Leading edge: persist immediately on first toggle after idle so single-call storage checks stay synchronous.
+    lastDockPersistAt = now;
+    pendingDockPersistState = null;
+    writeDockPrefsNow(state);
+    return;
+  }
+  // Trailing edge: coalesce rapid dock toggles within the 120ms window into a single sessionStorage write.
+  pendingDockPersistState = state;
+  if (dockPersistTimer === null) {
+    const remaining = Math.max(1, FLOATING_DOCK_PERSIST_COALESCE_MS - (now - lastDockPersistAt));
+    dockPersistTimer = setTimeout(() => {
+      dockPersistTimer = null;
+      flushFloatingDockPersistNow();
+    }, remaining);
+    if (
+      typeof dockPersistTimer === "object" &&
+      dockPersistTimer !== null &&
+      "unref" in dockPersistTimer &&
+      typeof (dockPersistTimer as { unref?: () => void }).unref === "function"
+    ) {
+      (dockPersistTimer as { unref: () => void }).unref();
+    }
+  }
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("pagehide", flushFloatingDockPersistNow);
+  window.addEventListener("beforeunload", flushFloatingDockPersistNow);
+}
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") flushFloatingDockPersistNow();
+  });
 }
 
 /**
@@ -243,22 +335,22 @@ function applyLayerPatch(
 
   if (nextLayer.urgentHandoff && !existing.urgentHandoff && prev.tuckedByAgent[key]) {
     // Urgent agentHandoff surfaces immediately so the user never misses a takeover request.
-    nextTucked = { ...prev.tuckedByAgent, [key]: false };
+    nextTucked = setLruEntry(prev.tuckedByAgent, key, false, MAX_DOCK_AGENT_ENTRIES);
   } else if (
     !hasExplicitTuck &&
     shouldAutoTuckFloatingOverlays(nextLayer, paneWidth, { pinnedOpen })
   ) {
-    nextTucked = { ...prev.tuckedByAgent, [key]: true };
+    nextTucked = setLruEntry(prev.tuckedByAgent, key, true, MAX_DOCK_AGENT_ENTRIES);
   }
 
   if (layersEqual(prev.layersByAgent[key], nextLayer) && nextTucked === prev.tuckedByAgent) {
     return;
   }
 
-  nextLayers[key] = nextLayer;
+  const boundedLayers = setLruEntry(nextLayers, key, nextLayer, MAX_DOCK_AGENT_ENTRIES);
   const nextState: FloatingDockState = {
     ...prev,
-    layersByAgent: nextLayers,
+    layersByAgent: boundedLayers,
     tuckedByAgent: nextTucked,
   };
   floatingDockStore.set(nextState);
@@ -331,12 +423,14 @@ export function setAgentFloatingTucked(
 ): void {
   const key = normalizeDockKey(agentKey);
   const prev = floatingDockStore.get();
-  const nextTucked = { ...prev.tuckedByAgent, [key]: tucked };
-  const nextPinned = { ...prev.pinnedOpenByAgent };
+  const nextTucked = setLruEntry(prev.tuckedByAgent, key, tucked, MAX_DOCK_AGENT_ENTRIES);
+  let nextPinned: Record<string, boolean>;
   if (tucked) {
+    nextPinned = { ...prev.pinnedOpenByAgent };
     delete nextPinned[key];
+    capRecordLru(nextPinned, MAX_DOCK_AGENT_ENTRIES);
   } else {
-    nextPinned[key] = true;
+    nextPinned = setLruEntry(prev.pinnedOpenByAgent, key, true, MAX_DOCK_AGENT_ENTRIES);
   }
   const nextState: FloatingDockState = {
     ...prev,
@@ -370,6 +464,8 @@ export function tuckAll(): void {
     nextTucked[k] = true;
     delete nextPinned[k];
   }
+  capRecordLru(nextTucked, MAX_DOCK_AGENT_ENTRIES);
+  capRecordLru(nextPinned, MAX_DOCK_AGENT_ENTRIES);
   const nextState: FloatingDockState = {
     ...prev,
     tuckedByAgent: nextTucked,
@@ -392,6 +488,8 @@ export function expandAll(): void {
     nextTucked[k] = false;
     nextPinned[k] = true;
   }
+  capRecordLru(nextTucked, MAX_DOCK_AGENT_ENTRIES);
+  capRecordLru(nextPinned, MAX_DOCK_AGENT_ENTRIES);
   const nextState: FloatingDockState = {
     ...prev,
     tuckedByAgent: nextTucked,
@@ -447,6 +545,12 @@ export function countTotalActiveFloatingOverlays(state: FloatingDockState): numb
 
 /** Re-reads persisted tuck/pin preferences from `sessionStorage` (useful for hydration & tests). */
 export function hydrateFloatingDockFromStorage(): void {
+  if (dockPersistTimer !== null) {
+    clearTimeout(dockPersistTimer);
+    dockPersistTimer = null;
+  }
+  pendingDockPersistState = null;
+  lastDockPersistAt = 0;
   const prev = floatingDockStore.get();
   floatingDockStore.set({
     ...prev,
@@ -525,10 +629,11 @@ export function syncClientFallbackTodoScope(
   }
   const nextByAgent = { ...state.byAgent };
   delete nextByAgent[key];
-  const nextSessionByAgent = { ...state.sessionByAgent };
+  let nextSessionByAgent: Record<string, string>;
   if (scope) {
-    nextSessionByAgent[key] = scope;
+    nextSessionByAgent = setLruEntry(state.sessionByAgent, key, scope, MAX_DOCK_AGENT_ENTRIES);
   } else {
+    nextSessionByAgent = { ...state.sessionByAgent };
     delete nextSessionByAgent[key];
   }
   clientFallbackTodoStore.set({
@@ -608,25 +713,31 @@ export function publishClientFallbackTodoList(
     return;
   }
   if (areAgentTodoListsEqual(existing, todoList)) return;
-  const next: Record<string, AgentTodoList> = { ...prev, [key]: todoList };
+  const next: Record<string, AgentTodoList> = { ...prev };
+  if (key in next) delete next[key];
+  next[key] = todoList;
   const nextSessionByAgent = { ...state.sessionByAgent };
   const keys = Object.keys(next);
-  if (keys.length > CLIENT_FALLBACK_TODO_MAX_ENTRIES) {
-    const oldest = keys[0];
-    if (oldest && oldest !== key) {
-      delete next[oldest];
-      delete nextSessionByAgent[oldest];
-    }
+  let excess = keys.length - CLIENT_FALLBACK_TODO_MAX_ENTRIES;
+  for (let i = 0; i < keys.length && excess > 0; i += 1) {
+    const oldest = keys[i]!;
+    if (oldest === key) continue;
+    delete next[oldest];
+    delete nextSessionByAgent[oldest];
+    excess -= 1;
   }
+  capRecordLru(nextSessionByAgent, MAX_DOCK_AGENT_ENTRIES, key);
   clientFallbackTodoStore.set({ byAgent: next, sessionByAgent: nextSessionByAgent });
 }
 
 /**
  * Reconciles live RPC, agent snapshot, and client-stream fallback Todo lists deterministically
- * so the header capsule and bottom tray never disagree (e.g. `0/5` vs `1/5`) and newer explicit
- * empty clears (`items: []` with `updatedAt > 0`) are never resurrected by stale snapshots.
- * Priority: freshest positive `updatedAt`; when timestamps tie or are absent, non-empty beats
- * empty and higher completed then in-progress count wins; final tie-breaker preserves caller order.
+ * so the header capsule and bottom tray never disagree (e.g. `0/5` vs `1/5`) and explicit
+ * empty clears (`items: []` with `updatedAt > 0`) are never resurrected by stale snapshots
+ * (including when both share the exact same `updatedAt` timestamp).
+ * Priority: freshest positive `updatedAt`; when positive timestamps tie, explicit empty clear
+ * (`items.length === 0`) beats stale non-empty lists and higher completed then in-progress count
+ * wins among non-empty lists; final tie-breaker preserves caller order.
  */
 export function reconcileAgentTodoList(
   ...candidates: Array<AgentTodoList | null | undefined>
@@ -653,7 +764,14 @@ export function reconcileAgentTodoList(
       continue;
     }
     if (cand.items.length === 0 || best.items.length === 0) {
-      if (cand.items.length > best.items.length) best = cand;
+      // Same positive timestamp: an explicit empty clear (`items: []`, e.g. from `TodoWrite([])`,
+      // `todo clear`, or Antigravity `CHECKPOINT`/`user_message` retirement) MUST beat a stale
+      // non-empty list at the exact same `updatedAt` (untimestamped empties were filtered above).
+      if (candTs > 0 && bestTs > 0) {
+        if (cand.items.length === 0 && best.items.length > 0) best = cand;
+      } else if (cand.items.length > best.items.length) {
+        best = cand;
+      }
       continue;
     }
     // Same timestamp (or both lack timestamps): prefer strictly more progressed state.
@@ -671,6 +789,12 @@ export function reconcileAgentTodoList(
 
 /** Resets in-memory and sessionStorage floating dock state cleanly for unit tests. */
 export function resetFloatingDockForTest(): void {
+  if (dockPersistTimer !== null) {
+    clearTimeout(dockPersistTimer);
+    dockPersistTimer = null;
+  }
+  pendingDockPersistState = null;
+  lastDockPersistAt = 0;
   const empty: FloatingDockState = {
     tuckedByAgent: {},
     pinnedOpenByAgent: {},
@@ -678,5 +802,5 @@ export function resetFloatingDockForTest(): void {
   };
   floatingDockStore.set(empty);
   clientFallbackTodoStore.set({ byAgent: {}, sessionByAgent: {} });
-  persistDockPrefs(empty);
+  writeDockPrefsNow(empty);
 }

@@ -1,5 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { lstat, open as openAsync, realpath as realpathAsync, stat as statAsync } from "node:fs/promises";
+import http from "node:http";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import {
@@ -68,6 +69,220 @@ export function computeSessionCacheHitPct(u: UnifloSession["usage"]): number | u
 
 /** Clock slack between a terminal's creation (hc) and a session's start (Uniflo), same machine. */
 const BORN_SLACK_MS = 2000;
+/** Freshness window for SWR-cached `recentModels()` 30-day usage queries. */
+const RECENT_MODELS_SWR_TTL_MS = 60_000;
+/** Maximum direct child sessions returned by `children()`. */
+const CHILDREN_RESULT_LIMIT = 100;
+/** Maximum per-session seen watermark event IDs retained for BARGEIN-03 rewrite deduplication. */
+const MAX_SEEN_WATERMARK_IDS_PER_SESSION = 512;
+/** Maximum sessions tracked in causal watermark maps. */
+const MAX_WATERMARK_SESSIONS = 512;
+/** Default timeout for Uniflo JSON GET requests. */
+const UNIFLO_GET_TIMEOUT_MS = 8_000;
+/** Default timeout for Uniflo harness SVG icon requests. */
+const UNIFLO_ICON_TIMEOUT_MS = 5_000;
+
+/** Captured at module load so unit tests overriding `globalThis.fetch` keep intercepting cleanly. */
+const NATIVE_FETCH = globalThis.fetch;
+
+/**
+ * Shared HTTP/1.1 keep-alive agent for local `http://` Uniflo traffic.
+ * Avoids Node v26 undici loopback `fetch()` stalls (~449ms p50 -> ~0.5ms p50).
+ * Node's `http.Agent.keepSocketAlive()` unrefs idle sockets automatically, and `UnifloAdapter.stop()`
+ * destroys sockets matching the adapter's origin so test servers close immediately.
+ */
+const LOOPBACK_HTTP_AGENT = new http.Agent({
+  keepAlive: true,
+  maxSockets: 16,
+  keepAliveMsecs: 30_000,
+});
+LOOPBACK_HTTP_AGENT.on("free", (socket) => {
+  socket.unref?.();
+});
+
+function shouldUseKeepAliveHttp(url: string): boolean {
+  return url.startsWith("http://") && globalThis.fetch === NATIVE_FETCH;
+}
+
+function destroyLoopbackAgentSocketsForBase(agent: http.Agent, baseUrl: string): void {
+  let prefix: string | null = null;
+  try {
+    const u = new URL(baseUrl);
+    if (u.protocol !== "http:") return;
+    const host = u.hostname.replace(/^\[|\]$/g, "");
+    const port = u.port || "80";
+    prefix = `${host}:${port}:`;
+  } catch {
+    return;
+  }
+  for (const bucket of [agent.freeSockets, agent.sockets]) {
+    for (const [name, sockets] of Object.entries(bucket)) {
+      if (!name.startsWith(prefix) || !sockets) continue;
+      for (const sock of [...sockets]) {
+        sock.destroy();
+      }
+    }
+  }
+}
+
+function httpGetText(
+  url: string,
+  opts: { headers?: Record<string, string>; timeoutMs?: number; signal?: AbortSignal },
+  retried = false,
+): Promise<{ ok: boolean; status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    if (opts.signal?.aborted) {
+      const err = new Error("This operation was aborted");
+      err.name = "AbortError";
+      reject(err);
+      return;
+    }
+    let settled = false;
+    let timer: NodeJS.Timeout | null = null;
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (opts.signal) {
+        opts.signal.removeEventListener("abort", onAbort);
+      }
+    };
+    const finishResolve = (val: { ok: boolean; status: number; body: string }) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(val);
+    };
+    const finishReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const req = http.request(
+      url,
+      {
+        method: "GET",
+        agent: LOOPBACK_HTTP_AGENT,
+        headers: opts.headers,
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer | string) => {
+          chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+        });
+        res.on("end", () => {
+          finishResolve({
+            ok: status >= 200 && status < 300,
+            status,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+        res.on("error", (err) => {
+          finishReject(err);
+        });
+        res.on("close", () => {
+          if (!settled && !res.complete) {
+            const err = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+            finishReject(err);
+          }
+        });
+      },
+    );
+    const onAbort = () => {
+      const err = new Error("This operation was aborted");
+      err.name = "AbortError";
+      req.destroy();
+      finishReject(err);
+    };
+    if (opts.signal) {
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
+    if (opts.timeoutMs && opts.timeoutMs > 0) {
+      timer = setTimeout(() => {
+        const err = new Error(`Request timed out after ${opts.timeoutMs}ms`);
+        err.name = "TimeoutError";
+        req.destroy();
+        finishReject(err);
+      }, opts.timeoutMs);
+      timer.unref?.();
+    }
+    req.on("error", (err: NodeJS.ErrnoException) => {
+      if (
+        !settled &&
+        !retried &&
+        req.reusedSocket &&
+        !opts.signal?.aborted &&
+        (err.code === "ECONNRESET" || err.code === "EPIPE" || err.code === "HPE_INVALID_EOF_STATE")
+      ) {
+        settled = true;
+        cleanup();
+        httpGetText(url, opts, true).then(resolve, reject);
+        return;
+      }
+      finishReject(err);
+    });
+    req.end();
+  });
+}
+
+function httpOpenStream(
+  url: string,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+): Promise<{ ok: boolean; status: number; stream: AsyncIterable<Uint8Array>; close: () => void }> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      const err = new Error("This operation was aborted");
+      err.name = "AbortError";
+      reject(err);
+      return;
+    }
+    let settled = false;
+    let activeRes: http.IncomingMessage | null = null;
+    const req = http.request(url, { method: "GET", agent: false, headers }, (res) => {
+      activeRes = res;
+      const status = res.statusCode ?? 0;
+      if (settled) {
+        res.destroy();
+        return;
+      }
+      settled = true;
+      const close = () => {
+        signal.removeEventListener("abort", onAbort);
+        res.destroy();
+        req.destroy();
+      };
+      resolve({
+        ok: status >= 200 && status < 300,
+        status,
+        stream: res,
+        close,
+      });
+    });
+    const onAbort = () => {
+      req.destroy();
+      activeRes?.destroy();
+      if (!settled) {
+        settled = true;
+        const err = new Error("This operation was aborted");
+        err.name = "AbortError";
+        reject(err);
+      }
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    req.on("error", (err) => {
+      signal.removeEventListener("abort", onAbort);
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+    req.end();
+  });
+}
 
 /** The parts of a session that change what agents show: a new one, its status, process or title. */
 const sessionSig = (s: UnifloSession): string => `${s.status}|${s.pid ?? ""}|${s.title ?? ""}|${s.parent ?? ""}`;
@@ -1538,6 +1753,10 @@ export class UnifloAdapter {
   private parentBySession = new Map<string, string>();
   /** parent session key -> (child session key -> status) for live + periodic subagent counts. */
   private childByParent = new Map<string, Map<string, "idle" | "work">>();
+  /** Full sub-session records hydrated by `is:sub` + live SSE `session` frames for O(1) in-memory `children()`. */
+  private subSessionsByKey = new Map<string, UnifloSession>();
+  /** True once `is:sub` has been loaded while live SSE tracking is active. */
+  private subSessionsLoaded = false;
   private lastSubRefreshAt = 0;
   private lastNamedRefreshAt = 0;
   /** Sessions named by a running agent (see SessionHints) that the recent list doesn't hold. */
@@ -1581,7 +1800,7 @@ export class UnifloAdapter {
   >();
   private transcriptMetaInflight = new Set<string>();
   /** Recent per-session command echo for live SSE `<local-command-stdout>` title coalescing (bounded LRU). */
-  private recentCommandBySession = new Map<string, { label: string; ts: number; isModelCmd: boolean; id: string }>();
+  private recentCommandBySession = new Map<string, { label: string; ts: number; isModelCmd: boolean; id: string; pos?: string }>();
   private recentModelsCache = new Map<string, { at: number; models: string[] }>();
   private recentModelsInflight = new Map<string, Promise<string[]>>();
   /** Bounded hot-read cache + single-flight map + epoch guard for `events()` (invalidated instantly on SSE). */
@@ -1592,8 +1811,14 @@ export class UnifloAdapter {
   private eventsInflight = new Map<string, Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }>>();
   private eventsEpoch = new Map<string, number>();
   private sourcePathCache = new Map<string, string>();
+  /** Last numeric sequence number observed on `/v1/stream` SSE for `?since=<seq>` reconnect resume. */
+  private lastStreamSeq = 0;
   /** O(1) in-memory causal watermark per session (`id` + monotonic numeric `pos`) for zero-I/O `terminal.send` anchoring. */
   private latestWatermarkBySession = new Map<string, { eventId?: string; pos?: number; ts?: number }>();
+  /** Bounded per-session first-seen finalized event IDs (BARGEIN-03: prevents rewritten SSE `pos` from clobbering canonical `dedupe_events` `pos`). */
+  private seenWatermarkEventIds = new Map<string, Set<string>>();
+  /** Bounded per-session earliest `pos` seen on `partial: true` frames so a later finalized rewrite anchors at first-seen `pos`. */
+  private partialWatermarkFirstPos = new Map<string, Map<string, number>>();
 
   constructor(base = process.env.UNIFLO_URL ?? "http://127.0.0.1:7311", token = process.env.UNIFLO_TOKEN) {
     this.base = base.replace(/\/+$/, "");
@@ -1686,24 +1911,101 @@ export class UnifloAdapter {
     this.liveAbort?.abort();
     this.liveAbort = null;
     this.live = false;
+    this.lastStreamSeq = 0;
+    this.subSessionsLoaded = false;
     this.eventsCache.clear();
     this.eventsInflight.clear();
     this.eventsEpoch.clear();
     this.sourcePathCache.clear();
     this.latestWatermarkBySession.clear();
+    this.seenWatermarkEventIds.clear();
+    this.partialWatermarkFirstPos.clear();
+    destroyLoopbackAgentSocketsForBase(LOOPBACK_HTTP_AGENT, this.base);
   }
 
-  /** Updates the in-memory O(1) causal watermark (`eventId` + numeric `pos`) for `sessionKey`. */
+  private getOrCreateSeenWatermarkSet(sessionKey: string): Set<string> {
+    let seen = this.seenWatermarkEventIds.get(sessionKey);
+    if (seen) {
+      this.seenWatermarkEventIds.delete(sessionKey);
+      this.seenWatermarkEventIds.set(sessionKey, seen);
+      return seen;
+    }
+    seen = new Set<string>();
+    this.seenWatermarkEventIds.set(sessionKey, seen);
+    if (this.seenWatermarkEventIds.size > MAX_WATERMARK_SESSIONS) {
+      const oldest = this.seenWatermarkEventIds.keys().next().value;
+      if (oldest !== undefined) this.seenWatermarkEventIds.delete(oldest);
+    }
+    return seen;
+  }
+
+  private rememberSeenWatermarkId(sessionKey: string, id: string): void {
+    const seen = this.getOrCreateSeenWatermarkSet(sessionKey);
+    if (seen.has(id)) return;
+    seen.add(id);
+    if (seen.size > MAX_SEEN_WATERMARK_IDS_PER_SESSION) {
+      const oldest = seen.values().next().value;
+      if (oldest !== undefined) seen.delete(oldest);
+    }
+  }
+
+  private recordPartialWatermarkPos(sessionKey: string, id: string, pos: number): void {
+    let byId = this.partialWatermarkFirstPos.get(sessionKey);
+    if (!byId) {
+      byId = new Map<string, number>();
+      this.partialWatermarkFirstPos.set(sessionKey, byId);
+      if (this.partialWatermarkFirstPos.size > MAX_WATERMARK_SESSIONS) {
+        const oldest = this.partialWatermarkFirstPos.keys().next().value;
+        if (oldest !== undefined) this.partialWatermarkFirstPos.delete(oldest);
+      }
+    }
+    const existing = byId.get(id);
+    if (existing === undefined || pos < existing) {
+      byId.set(id, pos);
+      if (byId.size > MAX_SEEN_WATERMARK_IDS_PER_SESSION) {
+        const oldest = byId.keys().next().value;
+        if (oldest !== undefined) byId.delete(oldest);
+      }
+    }
+  }
+
+  /**
+   * Updates the in-memory O(1) causal watermark (`eventId` + numeric `pos`) for `sessionKey`.
+   * BARGEIN-03: ignores `usage` and `partial` frames, and ignores already-seen event IDs on
+   * incremental SSE updates so rewritten SSE `pos` values can never clobber HTTP `/events`
+   * (`dedupe_events`) first-seen `pos`.
+   */
   recordSessionWatermark(
     sessionKey: string,
-    ev: { id?: unknown; pos?: unknown; ts?: unknown },
+    ev: { id?: unknown; pos?: unknown; ts?: unknown; kind?: unknown; partial?: unknown },
     opts?: { allowRegression?: boolean },
   ): void {
     if (!sessionKey) return;
+    if (ev.kind === "usage") return;
     const id = typeof ev.id === "string" && ev.id.trim() ? ev.id.trim() : undefined;
-    const pos = parseConvPos(ev.pos);
+    const rawPos = parseConvPos(ev.pos);
+    if (ev.partial === true) {
+      if (id && rawPos !== null) this.recordPartialWatermarkPos(sessionKey, id, rawPos);
+      return;
+    }
     const ts = typeof ev.ts === "number" && Number.isFinite(ev.ts) && ev.ts > 0 ? ev.ts : undefined;
-    if (!id && pos === null) return;
+    if (!id && rawPos === null) return;
+
+    let pos = rawPos;
+    if (id) {
+      const partialMap = this.partialWatermarkFirstPos.get(sessionKey);
+      const firstPartialPos = partialMap?.get(id);
+      if (firstPartialPos !== undefined) {
+        partialMap?.delete(id);
+        if (pos === null || firstPartialPos < pos) pos = firstPartialPos;
+      }
+      if (!opts?.allowRegression) {
+        const seen = this.seenWatermarkEventIds.get(sessionKey);
+        if (seen?.has(id)) return;
+      }
+      this.rememberSeenWatermarkId(sessionKey, id);
+    }
+
     const prev = this.latestWatermarkBySession.get(sessionKey);
     if (prev && !opts?.allowRegression) {
       if (pos !== null && prev.pos !== undefined && pos < prev.pos) return;
@@ -1720,9 +2022,13 @@ export class UnifloAdapter {
       ...(nextPos !== undefined ? { pos: nextPos } : {}),
       ...(nextTs !== undefined ? { ts: nextTs } : {}),
     });
-    if (this.latestWatermarkBySession.size > 512) {
+    if (this.latestWatermarkBySession.size > MAX_WATERMARK_SESSIONS) {
       const oldest = this.latestWatermarkBySession.keys().next().value;
-      if (oldest !== undefined) this.latestWatermarkBySession.delete(oldest);
+      if (oldest !== undefined) {
+        this.latestWatermarkBySession.delete(oldest);
+        this.seenWatermarkEventIds.delete(oldest);
+        this.partialWatermarkFirstPos.delete(oldest);
+      }
     }
   }
 
@@ -1730,9 +2036,13 @@ export class UnifloAdapter {
   clearSessionWatermark(sessionKey?: string): void {
     if (!sessionKey) return;
     this.latestWatermarkBySession.delete(sessionKey);
+    this.seenWatermarkEventIds.delete(sessionKey);
+    this.partialWatermarkFirstPos.delete(sessionKey);
     const resolved = this.named.get(sessionKey)?.key;
     if (resolved && resolved !== sessionKey) {
       this.latestWatermarkBySession.delete(resolved);
+      this.seenWatermarkEventIds.delete(resolved);
+      this.partialWatermarkFirstPos.delete(resolved);
     }
   }
 
@@ -1762,6 +2072,7 @@ export class UnifloAdapter {
       if (!evs.length) continue;
       for (let i = evs.length - 1; i >= 0; i -= 1) {
         const e = evs[i]!;
+        if (e.partial === true) continue;
         const p = parseConvPos(e.pos);
         if (p !== null && (bestPos === undefined || p >= bestPos)) {
           bestPos = p;
@@ -1809,17 +2120,34 @@ export class UnifloAdapter {
   /** Follows Uniflo's live stream (server-sent events) until stopped, reconnecting after a drop. */
   private async watch(signal: AbortSignal): Promise<void> {
     while (!signal.aborted) {
+      let closeStream: (() => void) | null = null;
       try {
-        const res = await fetch(`${this.base}/v1/stream`, {
-          headers: { Accept: "text/event-stream", ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}) },
-          signal,
-        });
+        const streamUrl = `${this.base}/v1/stream${this.lastStreamSeq > 0 ? `?since=${this.lastStreamSeq}` : ""}`;
+        const headers: Record<string, string> = {
+          Accept: "text/event-stream",
+          ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+        };
+        let status: number;
+        let ok: boolean;
+        let body: AsyncIterable<Uint8Array> | null;
+        if (shouldUseKeepAliveHttp(streamUrl)) {
+          const opened = await httpOpenStream(streamUrl, headers, signal);
+          closeStream = opened.close;
+          status = opened.status;
+          ok = opened.ok;
+          body = opened.stream;
+        } else {
+          const res = await fetch(streamUrl, { headers, signal });
+          status = res.status;
+          ok = res.ok;
+          body = (res.body as unknown as AsyncIterable<Uint8Array> | null) ?? null;
+        }
         // An older Uniflo without the live stream: polling covers it; look again now and then.
-        if (res.status === 404) this.liveBackoff = 300_000;
-        if (!res.ok || !res.body) throw new Error(`uniflo /v1/stream: ${res.status}`);
+        if (status === 404) this.liveBackoff = 300_000;
+        if (!ok || !body) throw new Error(`uniflo /v1/stream: ${status}`);
         const text = new TextDecoder();
         let buf = "";
-        for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+        for await (const chunk of body) {
           // JSON escapes a carriage return inside a string, so a raw one only ends a line.
           buf += text.decode(chunk, { stream: true }).replace(/\r/g, "");
           // H4: cursor-based scanner eliminates O(K^2) buf.slice() copying on multi-event chunks.
@@ -1836,9 +2164,12 @@ export class UnifloAdapter {
         }
       } catch {
         /* down, refused or stopped */
+      } finally {
+        closeStream?.();
       }
       if (this.live) {
         this.live = false;
+        this.subSessionsLoaded = false;
         // Polling takes over at its quick pace; one look now covers the gap.
         this.wakeAll();
       }
@@ -1863,9 +2194,20 @@ export class UnifloAdapter {
 
   private onLiveFrame(frame: string): void {
     let data = "";
-    for (const line of frame.split("\n")) if (line.startsWith("data:")) data += (data ? "\n" : "") + line.slice(line[5] === " " ? 6 : 5);
+    let frameIdSeq: number | undefined;
+    for (const line of frame.split("\n")) {
+      if (line.startsWith("data:")) {
+        data += (data ? "\n" : "") + line.slice(line[5] === " " ? 6 : 5);
+      } else if (line.startsWith("id:")) {
+        const rawId = line.slice(line[3] === " " ? 4 : 3).trim();
+        if (/^\d+$/.test(rawId)) {
+          const parsedId = Number(rawId);
+          if (Number.isSafeInteger(parsedId) && parsedId > 0) frameIdSeq = parsedId;
+        }
+      }
+    }
     if (!data) return;
-    let j: { type?: string; event?: ConvEvent & Record<string, unknown>; session?: UnifloSession };
+    let j: { type?: string; seq?: unknown; event?: ConvEvent & Record<string, unknown>; session?: UnifloSession };
     try {
       const parsed = JSON.parse(data) as unknown;
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
@@ -1873,15 +2215,33 @@ export class UnifloAdapter {
     } catch {
       return;
     }
+    const jsonSeq = typeof j.seq === "number" && Number.isSafeInteger(j.seq) && j.seq > 0 ? j.seq : undefined;
+    const seq = jsonSeq ?? frameIdSeq;
+    if (seq !== undefined) {
+      if (j.type === "hello" || seq > this.lastStreamSeq) {
+        this.lastStreamSeq = seq;
+      }
+    }
     if (j.type === "hello") {
       this.live = true;
       this.liveBackoff = 1000;
       // Whatever came while the stream was down is read once from the page.
       this.wakeAll();
+    } else if (j.type === "lagged") {
+      // Broadcast ring buffer dropped frames: invalidate hot caches & refresh sessions/streams cleanly.
+      for (const [k, epoch] of this.eventsEpoch) {
+        this.eventsEpoch.set(k, epoch + 1);
+      }
+      this.eventsCache.clear();
+      this.eventsInflight.clear();
+      this.refreshSoon();
+      this.wakeAll();
     } else if (j.type === "event" && j.event && typeof j.event.session === "string") {
       const eventSession = j.event.session;
       this.invalidateSessionEventsCache(eventSession);
-      this.recordSessionWatermark(eventSession, j.event);
+      if (j.event.kind !== "usage") {
+        this.recordSessionWatermark(eventSession, j.event);
+      }
       const targets = new Set<LiveListener>();
       // EB-11: route strictly to exact key match or explicitly resolved short-ID aliases (never arbitrary prefix match!).
       const exactSet = this.liveListeners.get(eventSession);
@@ -1907,7 +2267,15 @@ export class UnifloAdapter {
         this.markChildActive(eventSession);
       }
       const needsToolHook = Boolean(
-        this.onLiveToolCall && (kind === "tool_call" || kind === "tool_result" || kind === "turn_end" || kind === "system" || kind === "user_message"),
+        this.onLiveToolCall &&
+          (kind === "tool_call" ||
+            kind === "tool_result" ||
+            kind === "turn_start" ||
+            kind === "turn_end" ||
+            kind === "system" ||
+            kind === "user_message" ||
+            kind === "reasoning" ||
+            kind === "assistant_message"),
       );
       if (!targets.size && !needsToolHook) return;
       let e = sameAsPage(j.event) ? toConvEvent(j.event) : undefined;
@@ -1929,6 +2297,7 @@ export class UnifloAdapter {
             ts: e.ts ?? Date.now(),
             isModelCmd,
             id: e.id,
+            pos: e.pos,
           });
         } else if (e.subtype === "command_output" || e.subtype === "command_error") {
           const recent = this.recentCommandBySession.get(eventSession);
@@ -1939,6 +2308,9 @@ export class UnifloAdapter {
             const isErr = e.subtype === "command_error" || isCommandErrorOutput(cleanBody);
             e = {
               ...e,
+              id: recent.id,
+              ts: recent.ts,
+              pos: recent.pos ?? e.pos,
               subtype: isErr ? "command_error" : "command_output",
               summary: recent.label,
               text: cleanBody,
@@ -1951,8 +2323,13 @@ export class UnifloAdapter {
         hookEvent &&
         (hookEvent.kind === "tool_call" ||
           hookEvent.kind === "tool_result" ||
+          hookEvent.kind === "turn_start" ||
           hookEvent.kind === "turn_end" ||
-          (hookEvent.kind === "system" && hookEvent.subtype === "model_switch")) &&
+          hookEvent.kind === "user_message" ||
+          hookEvent.kind === "reasoning" ||
+          (hookEvent.kind === "assistant_message" && hookEvent.partial === true) ||
+          (hookEvent.kind === "system" &&
+            (hookEvent.subtype === "model_switch" || hookEvent.subtype === "compact"))) &&
         this.onLiveToolCall
       ) {
         this.onLiveToolCall(eventSession, hookEvent);
@@ -2023,6 +2400,10 @@ export class UnifloAdapter {
     if (kids.get(childKey) === "work") return;
     const before = this.sig();
     kids.set(childKey, "work");
+    const existingSub = this.subSessionsByKey.get(childKey);
+    if (existingSub && existingSub.status !== "work") {
+      this.subSessionsByKey.set(childKey, { ...existingSub, status: "work" });
+    }
     this.recomputeAncestors(parentKey);
     if (this.sig() !== before) this.onChange();
   }
@@ -2039,6 +2420,7 @@ export class UnifloAdapter {
       if (!deferRecompute) this.recomputeAncestors(prevParent);
     }
     this.parentBySession.set(s.key, s.parent);
+    this.subSessionsByKey.set(s.key, s);
     let kids = this.childByParent.get(s.parent);
     if (!kids) {
       kids = new Map();
@@ -2060,6 +2442,7 @@ export class UnifloAdapter {
       const prevParent = this.parentBySession.get(s.key);
       if (prevParent) {
         this.parentBySession.delete(s.key);
+        this.subSessionsByKey.delete(s.key);
         const prevKids = this.childByParent.get(prevParent);
         if (prevKids) {
           prevKids.delete(s.key);
@@ -2182,6 +2565,7 @@ export class UnifloAdapter {
         this.childCounts = new Map();
         this.parentBySession = new Map();
         this.childByParent = new Map();
+        this.subSessionsByKey = new Map();
         for (const s of subsSource) {
           this.recordChildSession(s, true);
           nextKnown.set(s.key, sessionSig(s));
@@ -2189,6 +2573,7 @@ export class UnifloAdapter {
         for (const parentKey of this.childByParent.keys()) {
           this.recomputeSubtreeCount(parentKey);
         }
+        this.subSessionsLoaded = true;
       } else {
         for (const key of this.parentBySession.keys()) {
           const prevSig = this.known.get(key);
@@ -2245,13 +2630,30 @@ export class UnifloAdapter {
     );
   }
 
+  private async requestText(
+    url: string,
+    opts: { headers?: Record<string, string>; timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<{ ok: boolean; status: number; body: string }> {
+    if (shouldUseKeepAliveHttp(url)) {
+      return httpGetText(url, opts);
+    }
+    const signal =
+      opts.signal ?? (opts.timeoutMs && opts.timeoutMs > 0 ? AbortSignal.timeout(opts.timeoutMs) : undefined);
+    const res = await fetch(url, {
+      headers: opts.headers,
+      signal,
+    });
+    const body = await res.text();
+    return { ok: res.ok, status: res.status, body };
+  }
+
   private async get(path: string): Promise<any> {
-    const res = await fetch(this.base + path, {
+    const res = await this.requestText(this.base + path, {
       headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
-      signal: AbortSignal.timeout(8000),
+      timeoutMs: UNIFLO_GET_TIMEOUT_MS,
     });
     if (!res.ok) throw new Error(`uniflo ${path}: ${res.status}`);
-    return res.json();
+    return JSON.parse(res.body);
   }
 
   /** Exact key lookup first, falling back to short-ID prefix match (never crossing `:` subagent boundaries). */
@@ -2453,7 +2855,9 @@ export class UnifloAdapter {
     const isBlockedByClear = (a: Agent, s: UnifloSession): boolean => {
       const cleared = clearedSessions?.get(a.key);
       if (!cleared) return false;
-      if (cleared.prevSessionKey && s.key === cleared.prevSessionKey && s.updated_at <= cleared.at + 500) {
+      // Structural exclusion: once `/clear` records `prevSessionKey`, that cleared session key
+      // can never re-bind to this agent regardless of late summary flushes after `cleared.at`.
+      if (cleared.prevSessionKey && s.key === cleared.prevSessionKey) {
         return true;
       }
       if (s.updated_at <= cleared.at && (s.started_at ?? 0) < cleared.at - 2000) {
@@ -2850,12 +3254,12 @@ export class UnifloAdapter {
       [...new Set(ids)].filter((id) => /^[a-z0-9][a-z0-9_-]{0,31}$/.test(id)).map(async (id) => {
         if (!this.iconCache.has(id)) {
           try {
-            const res = await fetch(`${this.base}/v1/harnesses/${id}/icon.svg`, {
+            const res = await this.requestText(`${this.base}/v1/harnesses/${id}/icon.svg`, {
               headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
-              signal: AbortSignal.timeout(5000),
+              timeoutMs: UNIFLO_ICON_TIMEOUT_MS,
             });
             // A 404 is final; a failed request is asked again next time.
-            if (res.ok) this.iconCache.set(id, safeIconSvg(await res.text()) ?? null);
+            if (res.ok) this.iconCache.set(id, safeIconSvg(res.body) ?? null);
             else if (res.status === 404) this.iconCache.set(id, null);
           } catch {
             /* uniflo down: nothing now */
@@ -2909,7 +3313,9 @@ export class UnifloAdapter {
       }
     } catch (err) {
       const name = err instanceof Error ? err.name : "";
-      const code = (err as { cause?: { code?: string } } | undefined)?.cause?.code;
+      const code =
+        (err as { code?: string; cause?: { code?: string } } | undefined)?.code ??
+        (err as { cause?: { code?: string } } | undefined)?.cause?.code;
       if (name === "TimeoutError" || name === "AbortError" || code === "ECONNREFUSED") {
         return null;
       }
@@ -2994,38 +3400,47 @@ export class UnifloAdapter {
     return { since: r.since ?? undefined, rows: rows.slice(0, 15), total: toUsage(r.totals ?? {}) };
   }
 
-  /** Recent distinct model IDs used in the last 30 days, ordered by steps/usage (30s cache + inflight dedup). */
+  /** Recent distinct model IDs used in the last 30 days, ordered by steps/usage (60s SWR cache + inflight dedup). */
   async recentModels(harness?: string): Promise<string[]> {
     const cacheKey = harness?.trim() || "*";
     const cached = this.recentModelsCache.get(cacheKey);
-    if (cached && Date.now() - cached.at < 30_000) return cached.models;
-    const existing = this.recentModelsInflight.get(cacheKey);
-    if (existing) return existing;
+    if (cached && Date.now() - cached.at < RECENT_MODELS_SWR_TTL_MS) return cached.models;
 
-    const p = (async () => {
-      const query = new URLSearchParams({ group_by: "model", since: "30d" });
-      if (harness?.trim()) query.set("q", `h:${harness.trim()}`);
-      const r = (await this.get(`/v1/usage?${query}`)) as { rows?: Array<Record<string, unknown>> };
-      const rows = Array.isArray(r.rows) ? r.rows : [];
-      const sorted = [...rows].sort((a, b) => {
-        const sa = typeof a.steps === "number" ? a.steps : 0;
-        const sb = typeof b.steps === "number" ? b.steps : 0;
-        return sb - sa;
+    let p = this.recentModelsInflight.get(cacheKey);
+    if (!p) {
+      p = (async () => {
+        const query = new URLSearchParams({ group_by: "model", since: "30d" });
+        if (harness?.trim()) query.set("q", `h:${harness.trim()}`);
+        const r = (await this.get(`/v1/usage?${query}`)) as { rows?: Array<Record<string, unknown>> };
+        const rows = Array.isArray(r.rows) ? r.rows : [];
+        const sorted = [...rows].sort((a, b) => {
+          const sa = typeof a.steps === "number" ? a.steps : 0;
+          const sb = typeof b.steps === "number" ? b.steps : 0;
+          return sb - sa;
+        });
+        const out: string[] = [];
+        const seen = new Set<string>();
+        for (const row of sorted) {
+          const id = String(row.key || row.label || "").trim();
+          if (!id || id === "(other)" || seen.has(id.toLowerCase())) continue;
+          seen.add(id.toLowerCase());
+          out.push(id);
+        }
+        this.recentModelsCache.set(cacheKey, { at: Date.now(), models: out });
+        return out;
+      })().finally(() => {
+        if (this.recentModelsInflight.get(cacheKey) === p) {
+          this.recentModelsInflight.delete(cacheKey);
+        }
       });
-      const out: string[] = [];
-      const seen = new Set<string>();
-      for (const row of sorted) {
-        const id = String(row.key || row.label || "").trim();
-        if (!id || id === "(other)" || seen.has(id.toLowerCase())) continue;
-        seen.add(id.toLowerCase());
-        out.push(id);
-      }
-      this.recentModelsCache.set(cacheKey, { at: Date.now(), models: out });
-      return out;
-    })().finally(() => {
-      this.recentModelsInflight.delete(cacheKey);
-    });
-    this.recentModelsInflight.set(cacheKey, p);
+      this.recentModelsInflight.set(cacheKey, p);
+    }
+
+    if (cached) {
+      // Stale-while-revalidate: serve warm list immediately while refreshing in the background.
+      void p.catch(() => {});
+      return cached.models;
+    }
     return p;
   }
 
@@ -3348,11 +3763,8 @@ export class UnifloAdapter {
     }
   }
 
-  /** Direct children of a session, newest first. */
-  async children(parentKey: string): Promise<SubSession[]> {
-    const q = new URLSearchParams({ q: `parent:${parentKey}`, limit: "100" });
-    const list = (await this.get(`/v1/sessions?${q}`)) as UnifloSession[];
-    return list.map((s) => ({
+  private toSubSession(s: UnifloSession, parentKey: string): SubSession {
+    return {
       key: s.key,
       parent: s.parent ?? parentKey,
       parentCall: s.parent_call,
@@ -3367,7 +3779,25 @@ export class UnifloAdapter {
       costUsd: typeof s.usage?.cost_usd === "number" ? s.usage.cost_usd : undefined,
       ...(typeof s.usage?.steps === "number" && s.usage.steps > 0 ? { steps: s.usage.steps } : {}),
       children: this.childCounts.get(s.key)?.[0] ?? 0,
-    }));
+    };
+  }
+
+  /** Direct children of a session, newest first. */
+  async children(parentKey: string): Promise<SubSession[]> {
+    if (this.live && this.subSessionsLoaded) {
+      const direct = this.childByParent.get(parentKey);
+      if (!direct || direct.size === 0) return [];
+      const rows: UnifloSession[] = [];
+      for (const childKey of direct.keys()) {
+        const sub = this.subSessionsByKey.get(childKey);
+        if (sub) rows.push(sub);
+      }
+      rows.sort((a, b) => b.updated_at - a.updated_at);
+      return rows.slice(0, CHILDREN_RESULT_LIMIT).map((s) => this.toSubSession(s, parentKey));
+    }
+    const q = new URLSearchParams({ q: `parent:${parentKey}`, limit: String(CHILDREN_RESULT_LIMIT) });
+    const list = (await this.get(`/v1/sessions?${q}`)) as UnifloSession[];
+    return list.map((s) => this.toSubSession(s, parentKey));
   }
 
   /** True when `key` is `root` or a descendant of it (walks up at most 8 parents). */
@@ -3474,23 +3904,25 @@ export class UnifloAdapter {
       };
       if (cacheable && (this.eventsEpoch.get(sessionKey) ?? 0) === startEpoch) {
         if (result.events.length > 0) {
-          let tailEvent = result.events[result.events.length - 1]!;
-          let tailPos = parseConvPos(tailEvent.pos);
-          if (tailPos === null) {
-            for (let i = result.events.length - 2; i >= 0; i -= 1) {
-              const cand = result.events[i]!;
-              const p = parseConvPos(cand.pos);
-              if (p !== null) {
-                tailPos = p;
-                break;
-              }
-            }
+          // Seed canonical HTTP `/events` (`dedupe_events`) IDs so subsequent rewritten SSE frames
+          // for any already-indexed event cannot advance `latestWatermarkBySession` past first-seen `pos`.
+          let tailEvent: ConvEvent | undefined;
+          let tailPos: number | null = null;
+          for (let i = 0; i < result.events.length; i += 1) {
+            const ev = result.events[i]!;
+            if (ev.partial === true) continue;
+            if (ev.id) this.rememberSeenWatermarkId(sessionKey, ev.id);
+            tailEvent = ev;
+            const p = parseConvPos(ev.pos);
+            if (p !== null) tailPos = p;
           }
-          this.recordSessionWatermark(
-            sessionKey,
-            { id: tailEvent.id, pos: tailPos ?? tailEvent.pos, ts: tailEvent.ts },
-            { allowRegression: true },
-          );
+          if (tailEvent) {
+            this.recordSessionWatermark(
+              sessionKey,
+              { id: tailEvent.id, pos: tailPos ?? tailEvent.pos, ts: tailEvent.ts, kind: tailEvent.kind, partial: tailEvent.partial },
+              { allowRegression: true },
+            );
+          }
         } else if (!result.more) {
           this.clearSessionWatermark(sessionKey);
         }

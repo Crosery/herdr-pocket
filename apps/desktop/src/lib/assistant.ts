@@ -89,13 +89,43 @@ export const assistantConfigStore = createStore<AssistantConfigState>({
   loading: false,
 });
 
-let watching = false;
+const ASSISTANT_API_TIMEOUT_MS = 15_000;
+/** Minimum cooldown between non-forced GET /v1/assistant refreshes (live updates arrive via WebSocket frames). */
+export const ASSISTANT_LOAD_MIN_COOLDOWN_MS = 1_500;
+
+let watchRefCount = 0;
+
+export function isAssistantWatching(): boolean {
+  return watchRefCount > 0;
+}
+
+export function getAssistantWatchRefCount(): number {
+  return watchRefCount;
+}
 
 export function setAssistantWatching(on: boolean): void {
-  watching = on;
-  if (on && assistantStore.get().unread) {
-    assistantStore.set({ unread: 0 });
+  if (on) {
+    watchRefCount += 1;
+    if (assistantStore.get().unread) {
+      assistantStore.set({ unread: 0 });
+    }
+  } else {
+    watchRefCount = Math.max(0, watchRefCount - 1);
   }
+}
+
+/**
+ * Acquires a reference-counted assistant watcher lease and returns an idempotent
+ * disposer so concurrent mounts or rapid toggles never drop or underflow watchers.
+ */
+export function acquireAssistantWatch(): () => void {
+  setAssistantWatching(true);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    setAssistantWatching(false);
+  };
 }
 
 function byTime(items: AssistantItem[]): AssistantItem[] {
@@ -129,7 +159,7 @@ export function upsertAssistantItem(item: AssistantItem): void {
     return {
       ...prev,
       items,
-      unread: item.role === "notice" && !watching ? prev.unread + 1 : prev.unread,
+      unread: item.role === "notice" && watchRefCount === 0 ? prev.unread + 1 : prev.unread,
     };
   });
 }
@@ -141,7 +171,7 @@ async function assistantApi<T>(path: string, init: { method?: string; body?: unk
   return restRequest<T>(server, path, {
     method: init.method ?? (init.body !== undefined ? "POST" : "GET"),
     token,
-    timeoutMs: init.timeoutMs ?? 15_000,
+    timeoutMs: init.timeoutMs ?? ASSISTANT_API_TIMEOUT_MS,
     body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
   });
 }
@@ -155,7 +185,7 @@ export function onAssistantFrame(f: ServerFrame): boolean {
       assistantStore.set({ busy: f.busy, busyLabel: f.label ?? null });
       return true;
     case "assistant_reset":
-      void loadAssistant();
+      void loadAssistant({ force: true });
       return true;
     case "assistant_config":
       void loadAssistantConfig();
@@ -165,18 +195,174 @@ export function onAssistantFrame(f: ServerFrame): boolean {
   }
 }
 
-export async function loadAssistant(): Promise<void> {
+export interface LoadAssistantOptions {
+  /** Bypass the short refresh cooldown and supersede any stale in-flight request. */
+  force?: boolean;
+  /** Optional caller AbortSignal; skips starting if already aborted and detaches waiting on abort. */
+  signal?: AbortSignal;
+}
+
+interface InFlightAssistantLoad {
+  server: string;
+  seq: number;
+  controller: AbortController;
+  canceled: boolean;
+  promise: Promise<void>;
+}
+
+let assistantLoadSeq = 0;
+let inFlightAssistantLoad: InFlightAssistantLoad | null = null;
+let lastAssistantLoadAt = 0;
+let lastAssistantLoadServer: string | null = null;
+let lastObservedAssistantServer = settingsStore.get().server;
+
+function cancelInFlightAssistantLoad(): void {
+  if (!inFlightAssistantLoad) return;
+  inFlightAssistantLoad.canceled = true;
+  inFlightAssistantLoad.controller.abort();
+  inFlightAssistantLoad = null;
+}
+
+/** Aborts any in-flight GET /v1/assistant request without recording a spurious error. */
+export function abortAssistantLoad(): void {
+  cancelInFlightAssistantLoad();
+}
+
+settingsStore.subscribe(() => {
+  const nextServer = settingsStore.get().server;
+  if (nextServer !== lastObservedAssistantServer) {
+    lastObservedAssistantServer = nextServer;
+    if (inFlightAssistantLoad && inFlightAssistantLoad.server !== nextServer) {
+      cancelInFlightAssistantLoad();
+    }
+    if (lastAssistantLoadServer !== nextServer) {
+      lastAssistantLoadAt = 0;
+      lastAssistantLoadServer = null;
+    }
+  }
+});
+
+function awaitWithAbortSignal(promise: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => resolve();
+    signal.addEventListener("abort", onAbort, { once: true });
+    void promise.finally(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    });
+  });
+}
+
+async function fetchAssistantStateAbortable(
+  server: string,
+  token: string | undefined,
+  controller: AbortController,
+  timeoutMs = ASSISTANT_API_TIMEOUT_MS,
+): Promise<AssistantState> {
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (token) headers.authorization = `Bearer ${token}`;
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  if (
+    typeof timer === "object" &&
+    timer !== null &&
+    "unref" in timer &&
+    typeof (timer as { unref?: () => void }).unref === "function"
+  ) {
+    (timer as { unref: () => void }).unref();
+  }
+  let res: Response;
+  try {
+    res = await fetch(`${server}/v1/assistant`, {
+      method: "GET",
+      credentials: "same-origin",
+      signal: controller.signal,
+      headers,
+    });
+  } catch (err) {
+    if (controller.signal.aborted && !timedOut) {
+      throw err;
+    }
+    throw new Error(
+      `连不上 ${server.replace(/^https?:\/\//i, "")}：检查地址是否写对、服务器是否在运行；公司网络可能需要代理`,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  const body = (await res.json().catch(() => ({}))) as { error?: { message?: string } } & AssistantState;
+  if (!res.ok) {
+    throw new Error(body.error?.message ?? `HTTP ${res.status}`);
+  }
+  return body;
+}
+
+export async function loadAssistant(opts: LoadAssistantOptions = {}): Promise<void> {
+  if (opts.signal?.aborted) return;
   const server = settingsStore.get().server;
-  if (!server) return;
+  if (!server) {
+    cancelInFlightAssistantLoad();
+    return;
+  }
   if (isMockServer(server)) {
     applyAssistantState(mockApi.assistantState());
     return;
   }
-  try {
-    applyAssistantState(await assistantApi<AssistantState>("/v1/assistant"));
-  } catch (e) {
-    assistantStore.set({ loaded: true, error: (e as Error).message });
+  if (inFlightAssistantLoad && inFlightAssistantLoad.server !== server) {
+    cancelInFlightAssistantLoad();
   }
+  const force = opts.force === true;
+  if (!force) {
+    // Single-flight coalescing: share the active GET /v1/assistant request across rapid toggles.
+    if (inFlightAssistantLoad && inFlightAssistantLoad.server === server) {
+      return awaitWithAbortSignal(inFlightAssistantLoad.promise, opts.signal);
+    }
+    if (
+      lastAssistantLoadServer === server &&
+      lastAssistantLoadAt > 0 &&
+      Date.now() - lastAssistantLoadAt < ASSISTANT_LOAD_MIN_COOLDOWN_MS
+    ) {
+      return;
+    }
+  } else if (inFlightAssistantLoad) {
+    // Explicit force refresh supersedes any older in-flight load via AbortController.
+    cancelInFlightAssistantLoad();
+  }
+
+  const seq = ++assistantLoadSeq;
+  const controller = new AbortController();
+  const entry: InFlightAssistantLoad = {
+    server,
+    seq,
+    controller,
+    canceled: false,
+    promise: Promise.resolve(),
+  };
+  const token = getActiveToken() ?? undefined;
+  entry.promise = (async () => {
+    try {
+      const state = await fetchAssistantStateAbortable(server, token, controller, ASSISTANT_API_TIMEOUT_MS);
+      if (entry.canceled || seq !== assistantLoadSeq || settingsStore.get().server !== server) return;
+      applyAssistantState(state);
+      lastAssistantLoadAt = Date.now();
+      lastAssistantLoadServer = server;
+    } catch (e) {
+      if (entry.canceled || seq !== assistantLoadSeq || settingsStore.get().server !== server) return;
+      assistantStore.set({ loaded: true, error: (e as Error).message });
+      lastAssistantLoadAt = Date.now();
+      lastAssistantLoadServer = server;
+    } finally {
+      if (inFlightAssistantLoad?.seq === seq) {
+        inFlightAssistantLoad = null;
+      }
+    }
+  })();
+  inFlightAssistantLoad = entry;
+  return awaitWithAbortSignal(entry.promise, opts.signal);
 }
 
 export async function sendToAssistant(text: string): Promise<void> {

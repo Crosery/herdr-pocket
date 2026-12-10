@@ -927,6 +927,26 @@ const RUNTIME_CACHE_MAX_ENTRIES = 64;
 const cachedRuntimeByAgent = new Map<string, AgentRuntimeInfo>();
 const cachedPortsByAgent = new Map<string, AgentListeningPort[]>();
 
+/**
+ * Builds a session- and shell-scoped cache key for `cachedRuntimeByAgent` so `/clear`,
+ * agent restarts, harness swaps, or exits to a bare shell never hydrate stale zombie todos/runtime.
+ */
+export function buildRuntimeCacheKey(
+  agent: Pick<Agent, "key" | "sessionKey" | "isShell" | "harness" | "sessionClearedAt"> & {
+    exitedToShell?: boolean;
+  },
+): string {
+  const sessionKey = typeof agent.sessionKey === "string" ? agent.sessionKey.trim() : "";
+  const isShell = agent.isShell ? "1" : "0";
+  const exitedToShell = agent.exitedToShell ? "1" : "0";
+  const harness = typeof agent.harness === "string" ? agent.harness.trim().toLowerCase() : "";
+  const clearedAt =
+    typeof agent.sessionClearedAt === "number" && Number.isFinite(agent.sessionClearedAt)
+      ? String(agent.sessionClearedAt)
+      : "0";
+  return `${agent.key}\u0000${sessionKey}\u0000${isShell}\u0000${exitedToShell}\u0000${harness}\u0000${clearedAt}`;
+}
+
 function writeBoundedCache<T>(map: Map<string, T>, key: string, value: T): void {
   map.delete(key);
   map.set(key, value);
@@ -951,6 +971,18 @@ export function InstanceRuntimePopover({
 }) {
   const toast = useToast();
   const localHostId = useLocalHostDeviceId();
+  const exitedToShell = Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
+  const runtimeCacheKey = buildRuntimeCacheKey({
+    key: agent.key,
+    sessionKey: agent.sessionKey,
+    isShell: Boolean(agent.isShell),
+    exitedToShell,
+    harness: agent.harness,
+    sessionClearedAt: agent.sessionClearedAt,
+  });
+  const runtimeCacheKeyRef = useRef(runtimeCacheKey);
+  runtimeCacheKeyRef.current = runtimeCacheKey;
+
   const [open, setOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<RuntimeTab>("ports");
   const [coords, setCoords] = useState<{ top: number; left: number; maxWidth: number } | null>(null);
@@ -965,8 +997,18 @@ export function InstanceRuntimePopover({
   const [cwdGroupOpen, setCwdGroupOpen] = useState(true);
   const [portOpenUi, setPortOpenUi] = useState<PortOpenUiState>({ openingPort: null, statusText: null });
 
-  // Runtime (processes + todos) state
-  const [liveRuntime, setLiveRuntime] = useState<AgentRuntimeInfo | null>(() => cachedRuntimeByAgent.get(agent.key) ?? null);
+  // Runtime (processes + todos) state scoped to session/shell/harness/clear identity
+  const [liveRuntimeState, setLiveRuntime] = useState<{
+    scopeKey: string;
+    runtime: AgentRuntimeInfo | null;
+  }>(() => ({
+    scopeKey: runtimeCacheKey,
+    runtime: cachedRuntimeByAgent.get(runtimeCacheKey) ?? null,
+  }));
+  const liveRuntime =
+    liveRuntimeState.scopeKey === runtimeCacheKey
+      ? liveRuntimeState.runtime
+      : (cachedRuntimeByAgent.get(runtimeCacheKey) ?? null);
   const [runtimeLoading, setRuntimeLoading] = useState(false);
   const [runtimeUnsupported, setRuntimeUnsupported] = useState(false);
   const [procQuery, setProcQuery] = useState("");
@@ -987,7 +1029,6 @@ export function InstanceRuntimePopover({
   const popId = useId();
 
   const floatingDockState = floatingDockStore.use((s) => s);
-  const exitedToShell = Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
   const storeFallbackTodo = clientFallbackTodoStore.use((s) =>
     selectClientFallbackTodoForAgent(s, agent.key, agent.sessionKey, {
       harness: agent.harness,
@@ -1005,8 +1046,11 @@ export function InstanceRuntimePopover({
   const ports = livePorts ?? agent.listeningPorts ?? [];
   const processes = liveRuntime?.processes ?? snapshotRuntime?.processes ?? [];
   const todoList = useMemo(
-    () => reconcileAgentTodoList(liveRuntime?.todoList, snapshotRuntime?.todoList, fallbackTodoList, storeFallbackTodo),
-    [fallbackTodoList, liveRuntime?.todoList, snapshotRuntime?.todoList, storeFallbackTodo],
+    () =>
+      agent.isShell || exitedToShell
+        ? null
+        : reconcileAgentTodoList(liveRuntime?.todoList, snapshotRuntime?.todoList, fallbackTodoList, storeFallbackTodo),
+    [agent.isShell, exitedToShell, fallbackTodoList, liveRuntime?.todoList, snapshotRuntime?.todoList, storeFallbackTodo],
   );
 
   const subs = useMemo(
@@ -1042,7 +1086,11 @@ export function InstanceRuntimePopover({
     setPortQuery("");
     setPortProtocolFilter("all");
     setCwdGroupOpen((agent.listeningPorts?.length ?? 0) <= CROWDED_PORTS_AUTO_COLLAPSE_CWD_TOTAL);
-    setLiveRuntime(cachedRuntimeByAgent.get(agent.key) ?? null);
+    setLiveRuntime({
+      scopeKey: runtimeCacheKey,
+      runtime: cachedRuntimeByAgent.get(runtimeCacheKey) ?? null,
+    });
+    setRuntimeLoading(false);
     setRuntimeUnsupported(false);
     setProcQuery("");
     setTodoFilter("all");
@@ -1051,9 +1099,9 @@ export function InstanceRuntimePopover({
     setExpanded(new Set());
     setOnlyWorking(false);
     setQuery("");
-    // Only reset per-agent state when switching to a different agent key — never wipe on snapshot polls.
+    // Reset per-agent/session state on agent switch, session rotation, /clear, harness swap, or exit to shell — never wipe on routine snapshot polls.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agent.key]);
+  }, [agent.key, agent.sessionKey, agent.isShell, exitedToShell, agent.harness, agent.sessionClearedAt]);
 
   useEffect(() => {
     setOpen(false);
@@ -1088,6 +1136,7 @@ export function InstanceRuntimePopover({
 
   const refreshRuntime = useCallback(
     async (opts?: { silent?: boolean }) => {
+      const reqScopeKey = runtimeCacheKey;
       setRuntimeLoading(true);
       try {
         const dynamicRpc = rpcCall as (
@@ -1097,13 +1146,15 @@ export function InstanceRuntimePopover({
           timeoutMs?: number,
         ) => Promise<unknown>;
         const raw = await dynamicRpc(agent.deviceId, "agent.runtime", { agent: agent.key }, RUNTIME_RPC_TIMEOUT_MS);
+        if (runtimeCacheKeyRef.current !== reqScopeKey) return;
         setRuntimeUnsupported(false);
         const parsed = parseRuntimeRpcResponse(raw);
         if (parsed) {
-          writeBoundedCache(cachedRuntimeByAgent, agent.key, parsed);
-          setLiveRuntime(parsed);
+          writeBoundedCache(cachedRuntimeByAgent, reqScopeKey, parsed);
+          setLiveRuntime({ scopeKey: reqScopeKey, runtime: parsed });
         }
       } catch (e) {
+        if (runtimeCacheKeyRef.current !== reqScopeKey) return;
         if (isUnsupportedRpcError(e)) {
           setRuntimeUnsupported(true);
         } else if (!opts?.silent) {
@@ -1113,10 +1164,12 @@ export function InstanceRuntimePopover({
           });
         }
       } finally {
-        setRuntimeLoading(false);
+        if (runtimeCacheKeyRef.current === reqScopeKey) {
+          setRuntimeLoading(false);
+        }
       }
     },
-    [agent.deviceId, agent.key],
+    [agent.deviceId, agent.key, runtimeCacheKey],
   );
 
   const refreshSubs = useCallback(async () => {

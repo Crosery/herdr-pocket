@@ -31,6 +31,7 @@ import { planStreamRetry } from "../lib/streamRetry";
 import { splitPictures } from "../lib/attach";
 import { classifyMobileAttachmentLines, isPseudoMediaPath } from "../lib/videoAttachments";
 import { followSends, forget, forgetAllForAgent, useCapturedCommands } from "../lib/outbox";
+import { isMobileSlashText } from "../lib/mobileChatDedup";
 import { clearMobileQueueForAgent, recordMobileSessionEvents, useMobileQueue, type MobileQueuedPrompt } from "../lib/chatQueue";
 import {
   getMobileSessionReset,
@@ -45,6 +46,7 @@ import {
   extractMobileTodoEntries,
   filterMobileTerminalQueuedItems,
   foldEvents,
+  foldMobileConvEventsIncremental,
   interleaveMobileRows,
   applyMobileSingleTailFreshLive,
   markMobileTailStreaming,
@@ -58,6 +60,8 @@ import {
   toolCategory,
   toolInputFilePath,
   toolSummary,
+  type FoldEventsOptions,
+  type MobileIncrementalFoldCache,
   type MobileParsedTodoEntry,
   type MobileTurnEntry,
   type Row,
@@ -1885,7 +1889,6 @@ type EndRow = {
   id: string;
   working: boolean;
   since?: number;
-  now: number;
   awaiting: boolean;
   inset: number;
   onStop?: () => void;
@@ -2003,7 +2006,7 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
     case "end":
       return (
         <View style={{ paddingBottom: item.inset }}>
-          {item.working ? <WorkingBadge since={item.since} now={item.now} onStop={item.onStop} stopping={item.stopping} /> : item.awaiting ? <ReplyDots /> : null}
+          {item.working ? <WorkingBadge since={item.since} onStop={item.onStop} stopping={item.stopping} /> : item.awaiting ? <ReplyDots /> : null}
         </View>
       );
     case "user":
@@ -2718,22 +2721,25 @@ function SessionChatView({
   const sendsAll = usePending((s) => (sub ? undefined : s.byAgent[agent.key]));
   const hasSends = Boolean(sendsAll?.length);
   const patchSend = usePending((s) => s.update);
-  const [nowTick, setNowTick] = useState(() => Date.now());
-  useEffect(() => {
-    if (!hasSends && agent.status !== "working") return;
-    const intervalMs = hasSends ? 1000 : 5000;
-    const t = setInterval(() => setNowTick(Date.now()), intervalMs);
-    return () => clearInterval(t);
-  }, [hasSends, agent.status]);
+  const [followClock, setFollowClock] = useState(() => Date.now());
+  const latestSendTs = useMemo(() => {
+    if (!sendsAll?.length) return 0;
+    let max = 0;
+    for (let i = 0; i < sendsAll.length; i += 1) {
+      const item = sendsAll[i]!;
+      if (item.ts > max) max = item.ts;
+      if (item.sentAt && item.sentAt > max) max = item.sentAt;
+    }
+    return max;
+  }, [sendsAll]);
   const chatDisplayMode = useSettings((s) => s.chatDisplayMode);
   const capturedCommands = useCapturedCommands((s) => s.byAgent[agent.key]);
-  const folded = useMemo(
-    () =>
-      foldEvents(events, chatDisplayMode, {
-        isAskResult: (output, questions) => isAskQuestionResultOutput(output, questions),
-      }),
-    [events, chatDisplayMode],
-  );
+  const foldCacheRef = useRef<MobileIncrementalFoldCache | null>(null);
+  const folded = useMemo(() => {
+    const res = foldMobileConvEventsIncremental(foldCacheRef.current, events, chatDisplayMode, MOBILE_FOLD_OPTS);
+    foldCacheRef.current = res.cache;
+    return res.rows;
+  }, [events, chatDisplayMode]);
   const convForFollow = useMemo(
     () =>
       folded.map((r) => ({
@@ -2761,7 +2767,7 @@ function SessionChatView({
       })),
     [folded],
   );
-  const followNow = hasSends ? nowTick : 0;
+  const followNow = hasSends ? Math.max(followClock, latestSendTs) : 0;
   const hostClockOffsetMs = hostClockOffsetMsRef.current;
   const sends = useMemo(
     () =>
@@ -2773,6 +2779,17 @@ function SessionChatView({
       ),
     [sendsAll, convForFollow, agent.status, agent.queued, agent.harness, hostClockOffsetMs, followNow],
   );
+  useEffect(() => {
+    if (!hasSends) return;
+    const nextDeadline = computeNextPendingFollowDeadlineMs(sendsAll, sends.awaiting, agent.status, followNow);
+    if (nextDeadline === null) return;
+    const delayMs = Math.max(
+      0,
+      Math.min(FOLLOW_MAX_TIMER_DELAY_MS, nextDeadline - Date.now() + FOLLOW_DEADLINE_MARGIN_MS),
+    );
+    const t = setTimeout(() => setFollowClock(Date.now()), delayMs);
+    return () => clearTimeout(t);
+  }, [hasSends, sendsAll, sends.awaiting, agent.status, followNow]);
   useEffect(() => {
     for (const x of sends.patches) patchSend(agent.key, x.id, x.patch);
     if (sends.drop.length) forget(agent.key, sends.drop);
@@ -2860,13 +2877,12 @@ function SessionChatView({
       id: END_ID,
       working,
       since: agent.statusSince,
-      now: working ? nowTick : 0,
       awaiting: !working && !!sends.awaiting,
       inset: bottomInset + space.md,
       onStop: !sub ? stopTurn : undefined,
       stopping,
     }),
-    [working, agent.statusSince, nowTick, sends.awaiting, bottomInset, sub, stopTurn, stopping],
+    [working, agent.statusSince, sends.awaiting, bottomInset, sub, stopTurn, stopping],
   );
   const more = olderCursor === undefined ? q.data?.more : olderCursor !== null;
 
@@ -3294,6 +3310,65 @@ function SessionChatView({
 }
 
 const JUMP_CAP = 5000;
+/** Named TTL / grace boundaries mirroring `mobileChatDedup.ts` for precision one-shot followSends deadlines. */
+const FOLLOW_DEADLINE_MARGIN_MS = 100;
+const FOLLOW_MAX_TIMER_DELAY_MS = 2 * 3_600_000;
+const FOLLOW_SLASH_SENT_TTL_MS = 8_000;
+const FOLLOW_WAIT_GRACE_MS = 10_000;
+const FOLLOW_SHORT_GRACE_MS = 15_000;
+const FOLLOW_AWAIT_MS = 60_000;
+const FOLLOW_SENT_TTL_MS = 3 * 60_000;
+const FOLLOW_ECHO_KEEP_MS = 15 * 60_000;
+const FOLLOW_FAILED_TTL_MS = 30 * 60_000;
+const FOLLOW_QUEUED_TTL_MS = 2 * 3_600_000;
+/** Refresh interval for the isolated working elapsed leaf ticker (0 parent Chat re-renders). */
+const WORKING_ELAPSED_TICK_MS = 1_000;
+const MOBILE_FOLD_OPTS: FoldEventsOptions = {
+  isAskResult: (output, questions) => isAskQuestionResultOutput(output, questions),
+};
+
+function computeNextPendingFollowDeadlineMs(
+  sendsAll: readonly PendingSend[] | undefined,
+  awaiting: boolean,
+  agentStatus: Agent["status"],
+  nowMs: number,
+): number | null {
+  if (!sendsAll?.length) return null;
+  let earliest = Infinity;
+  const consider = (ts: number) => {
+    if (ts > nowMs && ts < earliest) earliest = ts;
+  };
+  let latestNonFailedTs = 0;
+  for (let i = 0; i < sendsAll.length; i += 1) {
+    const x = sendsAll[i]!;
+    if (x.state !== "failed" && x.ts > latestNonFailedTs) latestNonFailedTs = x.ts;
+    if (x.echo) {
+      consider(x.ts + FOLLOW_ECHO_KEEP_MS);
+      continue;
+    }
+    const sinceSent = x.sentAt ?? x.ts;
+    if (x.state === "queued") {
+      if (x.waiting && agentStatus !== "working") consider(sinceSent + FOLLOW_WAIT_GRACE_MS);
+      consider(x.ts + FOLLOW_QUEUED_TTL_MS);
+    } else if (x.state === "sent") {
+      if (isMobileSlashText(x.text)) {
+        consider(sinceSent + FOLLOW_SLASH_SENT_TTL_MS);
+      } else {
+        if (!x.waiting) consider(sinceSent + FOLLOW_SHORT_GRACE_MS);
+        consider(sinceSent + FOLLOW_SENT_TTL_MS);
+      }
+    } else if (x.state === "uncertain") {
+      if (isMobileSlashText(x.text)) consider(x.ts + FOLLOW_SHORT_GRACE_MS);
+      consider(x.ts + FOLLOW_FAILED_TTL_MS);
+    } else if (x.state === "failed") {
+      consider(x.ts + FOLLOW_FAILED_TTL_MS);
+    }
+  }
+  if (awaiting && latestNonFailedTs > 0) {
+    consider(latestNonFailedTs + (agentStatus === "blocked" ? FOLLOW_SHORT_GRACE_MS : FOLLOW_AWAIT_MS));
+  }
+  return Number.isFinite(earliest) ? earliest : null;
+}
 
 function workedFor(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));
@@ -3302,15 +3377,37 @@ function workedFor(ms: number): string {
   return m < 60 ? `${m} 分钟` : m % 60 ? `${Math.floor(m / 60)} 小时 ${m % 60} 分` : `${Math.floor(m / 60)} 小时`;
 }
 
+/** Isolated 1Hz elapsed ticker leaf component so `SessionChatView` never re-renders on timer ticks. */
+const WorkingElapsedText = memo(function WorkingElapsedText({ since }: { since?: number }) {
+  const p = usePalette();
+  const [label, setLabel] = useState(() => (since ? workedFor(Date.now() - since) : "刚开始"));
+  useEffect(() => {
+    if (!since) {
+      setLabel("刚开始");
+      return;
+    }
+    const update = () => {
+      const next = workedFor(Date.now() - since);
+      setLabel((prev) => (prev === next ? prev : next));
+    };
+    update();
+    const t = setInterval(update, WORKING_ELAPSED_TICK_MS);
+    return () => clearInterval(t);
+  }, [since]);
+  return (
+    <Text style={{ color: p.muted, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
+      正在思考 · {label}
+    </Text>
+  );
+});
+
 /** Flat one-line working status matching t3code WorkingTimelineRow (no bulky card). */
-function WorkingBadge({
+const WorkingBadge = memo(function WorkingBadge({
   since,
-  now,
   onStop,
   stopping,
 }: {
   since?: number;
-  now: number;
   onStop?: () => void;
   stopping?: boolean;
 }) {
@@ -3332,9 +3429,7 @@ function WorkingBadge({
       >
         <PocketSpinner size={12} color={p.primary} />
       </View>
-      <Text style={{ color: p.muted, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
-        正在思考 · {since ? workedFor(now - since) : "刚开始"}
-      </Text>
+      <WorkingElapsedText since={since} />
       {onStop ? (
         <Pressable
           accessibilityRole="button"
@@ -3360,7 +3455,7 @@ function WorkingBadge({
       ) : null}
     </View>
   );
-}
+});
 
 /** Small translucent round floating button for the chat's "到开头 / 到最新" jumps. */
 function JumpButton({ icon, label, badge, onPress }: { icon: "arrow-collapse-up" | "arrow-collapse-down"; label: string; badge?: number; onPress: () => void }) {

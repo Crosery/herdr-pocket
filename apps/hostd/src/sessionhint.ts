@@ -65,6 +65,35 @@ export function firstJsonObject(s: string): Record<string, unknown> | undefined 
 
 const ID = /^[0-9A-Za-z][0-9A-Za-z_-]{7,}$/;
 const FLAGS = new Set(["--resume", "-r", "--session-id", "--session", "--continue-session"]);
+const CODEX_VALUE_FLAGS = new Set([
+  "-c",
+  "--config",
+  "-m",
+  "--model",
+  "-C",
+  "--cd",
+  "-p",
+  "--profile",
+  "-s",
+  "--sandbox",
+  "-a",
+  "--ask-for-approval",
+  "-i",
+  "--image",
+  "--enable",
+  "--disable",
+  "--local-provider",
+  "--add-dir",
+  "--color",
+]);
+const CODEX_BOOL_FLAGS = new Set([
+  "--full-auto",
+  "--oss",
+  "--search",
+  "--yolo",
+  "--dangerously-bypass-approvals-and-sandbox",
+  "--no-alt-screen",
+]);
 const UUID_ONLY = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const SUFFIX_UUID_UNDERSCORE = /^.+_([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
 const SUFFIX_UUID_SEP = /^.+[_-]([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
@@ -87,32 +116,76 @@ const ANTIGRAVITY_CONVERSATION_DB_RE =
 /** Subcommands whose next word is a session id (`codex resume <id>`, `claude attach <short id>`). */
 const SUBCOMMANDS = new Set(["resume", "attach"]);
 
+function normalizeArgvHarness(harness: string | undefined, argv0: string | undefined): string | undefined {
+  const fromArgv0 = argv0
+    ? argv0.replace(/\\/g, "/").split("/").pop()?.replace(/\.(?:exe|cmd|bat)$/i, "")
+    : undefined;
+  const raw = (harness?.trim() || fromArgv0?.trim())?.toLowerCase();
+  if (!raw) return undefined;
+  if (raw === "codex") return "codex";
+  if (raw === "opencode" || raw === "open-code" || raw === "opencode-cli") return "opencode";
+  if (raw === "antigravity" || raw === "agy") return "antigravity";
+  if (raw === "omp" || raw === "oh-my-pi") return "omp";
+  return raw;
+}
+
+function skipCodexLeadingFlags(argv: readonly string[], startIdx: number): number {
+  let idx = startIdx;
+  while (idx < argv.length) {
+    const tok = argv[idx]!;
+    if (tok === "--") break;
+    if (CODEX_VALUE_FLAGS.has(tok)) {
+      idx += 2;
+      continue;
+    }
+    if (CODEX_BOOL_FLAGS.has(tok)) {
+      idx += 1;
+      continue;
+    }
+    const eq = /^(--?[\w-]+)=/.exec(tok);
+    if (eq && CODEX_VALUE_FLAGS.has(eq[1]!)) {
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+  return idx;
+}
+
 /**
  * Session id named on a command line (`--resume <id>`, `--resume=<id>`,
- * `codex resume <id>`, `claude attach <id>`). May be a short prefix of the id.
+ * `codex resume <id>`, `claude attach <id>`, `opencode -s <id>`). May be a short prefix of the id.
  */
 export function argvSessionId(argv: readonly string[] | undefined, harness?: string): string | undefined {
   if (!argv?.length) return undefined;
-  // Recovery prepends `-c tui.resume_cwd=current` before the Codex subcommand.
+  const effectiveHarness = normalizeArgvHarness(harness, argv[0]);
+  // Recovery or user launches can place Codex global flags (`-c`, `--model`, `-C`, `-p`, `-s`, `-a`, …) before `resume`.
   let subcommandAt = 1;
-  if (harness === "codex") {
-    while (argv[subcommandAt] === "-c" || argv[subcommandAt] === "--config") subcommandAt += 2;
+  if (effectiveHarness === "codex") {
+    subcommandAt = skipCodexLeadingFlags(argv, 1);
   }
-  const isFlag = (flag: string) => FLAGS.has(flag) ||
-    (harness === "antigravity" && flag === "--conversation") ||
-    (harness === "omp" && flag === "--restore");
+  const isFlag = (flag: string) =>
+    FLAGS.has(flag) ||
+    (effectiveHarness === "antigravity" && flag === "--conversation") ||
+    (effectiveHarness === "omp" && flag === "--restore") ||
+    (effectiveHarness === "opencode" && flag === "-s");
   for (let i = subcommandAt; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--") break;
-    const eq = /^(--[\w-]+)=(.+)$/.exec(a);
+    const eq = /^(--?[\w-]+)=(.+)$/.exec(a);
     if (eq && isFlag(eq[1]!) && ID.test(eq[2]!)) return eq[2];
     const next = argv[i + 1];
-    if ((isFlag(a) || (SUBCOMMANDS.has(a) && i === subcommandAt)) && next && ID.test(next)) return next;
+    if (isFlag(a) && next && ID.test(next)) return next;
+    if (SUBCOMMANDS.has(a) && i === subcommandAt) {
+      const targetIdx = effectiveHarness === "codex" ? skipCodexLeadingFlags(argv, i + 1) : i + 1;
+      const cand = argv[targetIdx];
+      if (cand && ID.test(cand)) return cand;
+    }
   }
   return undefined;
 }
 
-type FdSupportedHarness = "omp" | "codex" | "claude" | "antigravity";
+type FdSupportedHarness = "omp" | "pi" | "codex" | "claude" | "antigravity";
 
 interface FdSessionMatch {
   id: string;
@@ -122,6 +195,7 @@ interface FdSessionMatch {
 function normalizeFdHarness(harness: string | undefined): FdSupportedHarness | undefined {
   const h = harness?.trim().toLowerCase();
   if (h === "omp" || h === "oh-my-pi") return "omp";
+  if (h === "pi" || h === "pi-mono" || h === "pi-coding-agent" || h === "pi-cli") return "pi";
   if (h === "codex") return "codex";
   if (h === "claude" || h === "claude-code") return "claude";
   if (h === "antigravity" || h === "agy") return "antigravity";
@@ -167,11 +241,12 @@ function matchFdSessionPath(harness: string | undefined, targetPath: string | un
 
   const file = segs[segs.length - 1]!;
 
-  if (canon === "omp") {
-    // `~/.omp/run/session-owners/<id>.lock` — exclusive ownership lock (highest priority).
+  if (canon === "omp" || canon === "pi") {
+    const rootDir = canon === "omp" ? ".omp" : ".pi";
+    // `~/.omp/run/session-owners/<id>.lock` (or `~/.pi/run/session-owners/<id>.lock`) — exclusive ownership lock (highest priority).
     if (
       segs.length >= 4 &&
-      segs[segs.length - 4] === ".omp" &&
+      segs[segs.length - 4] === rootDir &&
       segs[segs.length - 3] === "run" &&
       segs[segs.length - 2] === "session-owners" &&
       file.endsWith(".lock")
@@ -180,8 +255,8 @@ function matchFdSessionPath(harness: string | undefined, targetPath: string | un
       return ID.test(id) ? { id, priority: 2 } : undefined;
     }
 
-    // `~/.omp/agent/sessions/..._<id>.jsonl` — root transcript file (never nested subagent transcripts).
-    const idx = findLastMarker(segs, [".omp", "agent", "sessions"], 1);
+    // `~/.omp/agent/sessions/..._<id>.jsonl` / `~/.pi/agent/sessions/..._<id>.jsonl` — root transcript file (never nested subagent transcripts).
+    const idx = findLastMarker(segs, [rootDir, "agent", "sessions"], 1);
     if (idx >= 0 && file.endsWith(".jsonl")) {
       const mid = segs.slice(idx + 3, -1);
       if (mid.some((seg) => seg === "subagents" || OMP_SESSION_DIR_SEG.test(seg))) return undefined;
@@ -313,7 +388,7 @@ function selectBestFdSession(
   }
   if (!matches.length) return undefined;
 
-  if (canon === "omp") {
+  if (canon === "omp" || canon === "pi") {
     const rootTranscripts = new Set(matches.filter((m) => m.priority === 1).map((m) => m.id));
     for (const match of matches) {
       if (match.priority === 2 && rootTranscripts.has(match.id)) match.priority = 3;
