@@ -23,13 +23,13 @@ import type { AssistantItem, Notice } from "@herdr-pocket/protocol";
 import { EmptyState, PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
 import { XiaoyangOrb, resolveCallMascotMood } from "../components/MascotAndVendor";
 import {
+  acquireAssistantWatch,
   assistantStore,
   clearAssistantThread,
   decideAssistantAction,
   deleteAssistantReminder,
   loadAssistant,
   sendToAssistant,
-  setAssistantWatching,
 } from "../lib/assistant";
 import { RichMarkdown } from "../lib/markdown";
 import { dismissVoiceMessage, hangupVoiceCall, setVoiceMuted, startVoiceCall, voiceCallStore, type VoiceCallState } from "../lib/voiceCall";
@@ -163,14 +163,13 @@ export function AssistantView({
   const [callExpanded, setCallExpanded] = useState(initialCallExpanded);
   const listRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    setAssistantWatching(true);
-    return () => setAssistantWatching(false);
-  }, []);
+  useEffect(() => acquireAssistantWatch(), []);
 
   useEffect(() => {
     if (link === "online" || isMockServer(server)) {
-      void loadAssistant();
+      const controller = new AbortController();
+      void loadAssistant({ signal: controller.signal });
+      return () => controller.abort();
     }
   }, [link, server]);
 

@@ -37,6 +37,8 @@ export interface OutgoingSendLike {
   baselinePos?: number;
   /** Uniflo session key bound on the host immediately before PTY injection. */
   sessionKey?: string;
+  /** Delivery mode chosen at send time (`"steer"` = mid-turn soft steer without interrupting the active turn). */
+  delivery?: "auto" | "steer" | "interrupt";
   ts: number;
   state: "sending" | "sent" | "queued_terminal" | "failed";
 }
@@ -146,13 +148,37 @@ function normalizeFuzzyText(s: string): string {
 const ELLIPSIS_SUFFIX_RE = /(?:\.{3,}|…)\s*$/;
 const MIN_ELLIPSIZED_PREVIEW_NORM_LEN = 10;
 const MIN_COALESCED_SEGMENT_NORM_LEN = 8;
+const MIN_EXACT_COALESCED_SEGMENT_NORM_LEN = 2;
 const BOUNDARY_CHAR_RE = /[。！？.!?；;：:\n\r]/;
+const COALESCED_SENTENCE_SPLIT_RE = /([。！？；;]+)/;
+const COALESCED_SENTENCE_DELIM_ONLY_RE = /^[。！？；;]+$/;
 
-type TextSpan = readonly [number, number];
+export type TextSpan = readonly [number, number];
 
 function spansOverlap(a: TextSpan, b: TextSpan): boolean {
   return a[0] < b[1] && b[0] < a[1];
 }
+
+function spansCoverFullRange(spans: readonly TextSpan[], fullNorm: string): boolean {
+  const target = Math.max(1, fullNorm.length);
+  if (!spans.length) return false;
+  const sorted = spans.slice().sort((a, b) => a[0] - b[0]);
+  let coveredEnd = 0;
+  for (const [start, end] of sorted) {
+    while (coveredEnd < start && coveredEnd < fullNorm.length && BOUNDARY_CHAR_RE.test(fullNorm[coveredEnd]!)) {
+      coveredEnd += 1;
+    }
+    if (start > coveredEnd) return false;
+    if (end > coveredEnd) coveredEnd = end;
+    if (coveredEnd >= target) return true;
+  }
+  while (coveredEnd < fullNorm.length && BOUNDARY_CHAR_RE.test(fullNorm[coveredEnd]!)) {
+    coveredEnd += 1;
+  }
+  return coveredEnd >= target;
+}
+
+const claimedSpansByClaimedIdsRef = new WeakMap<object, Readonly<Record<string, readonly TextSpan[]>>>();
 
 function findUnclaimedSpan(
   hayNorm: string,
@@ -176,6 +202,89 @@ function findUnclaimedSpan(
       return candidate;
     }
     from = idx + 1;
+  }
+  return null;
+}
+
+/**
+ * Matches a candidate against an exact newline-delimited line OR sentence-boundary-delimited
+ * segment (`。`/`！`/`？`/`；`/`;`) of a coalesced multi-message transcript row, allowing short
+ * CJK/ASCII prompts (`>= MIN_EXACT_COALESCED_SEGMENT_NORM_LEN`) without weakening the
+ * `>= MIN_COALESCED_SEGMENT_NORM_LEN` floor for general non-delimited substring searches.
+ */
+function findExactCoalescedSegmentSpan(
+  rowText: string,
+  candNorm: string,
+  existingSpans?: readonly TextSpan[],
+): TextSpan | null {
+  if (candNorm.length < MIN_EXACT_COALESCED_SEGMENT_NORM_LEN) return null;
+
+  // Pass 1: exact newline-delimited line segments (e.g. `"快点\n别改测试"`).
+  if (/[\r\n]/.test(rowText)) {
+    const lineNorms = rowText
+      .split(/\r?\n+/)
+      .map((seg) => normalizeFuzzyText(seg))
+      .filter(Boolean);
+    if (lineNorms.length >= 2) {
+      let offset = 0;
+      for (const segNorm of lineNorms) {
+        const span: TextSpan = [offset, offset + segNorm.length];
+        offset += segNorm.length;
+        if (segNorm === candNorm && !(existingSpans?.some((s) => spansOverlap(s, span)))) {
+          return span;
+        }
+      }
+    }
+  }
+
+  // Pass 2: exact sentence-boundary punctuation segments (e.g. `"快点。别改测试"`).
+  const lines = rowText.split(/\r?\n+/);
+  const sentenceSegments: Array<{
+    content: string;
+    span: TextSpan;
+    delim?: string;
+  }> = [];
+  let offset = 0;
+  for (const rawLine of lines) {
+    const lineNorm = normalizeFuzzyText(rawLine);
+    if (!lineNorm) continue;
+    const parts = lineNorm.split(COALESCED_SENTENCE_SPLIT_RE);
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i]!;
+      if (!part) continue;
+      if (COALESCED_SENTENCE_DELIM_ONLY_RE.test(part)) {
+        offset += part.length;
+        continue;
+      }
+      const start = offset;
+      const end = start + part.length;
+      offset = end;
+      const nextPart = parts[i + 1];
+      const delim = nextPart && COALESCED_SENTENCE_DELIM_ONLY_RE.test(nextPart) ? nextPart : undefined;
+      sentenceSegments.push({ content: part, span: [start, end], delim });
+    }
+  }
+  if (sentenceSegments.length >= 2) {
+    for (const seg of sentenceSegments) {
+      if (seg.content.length < MIN_EXACT_COALESCED_SEGMENT_NORM_LEN) continue;
+      if (seg.content === candNorm && !(existingSpans?.some((s) => spansOverlap(s, seg.span)))) {
+        return seg.span;
+      }
+      if (seg.delim) {
+        const withFullDelim = seg.content + seg.delim;
+        const fullDelimSpan: TextSpan = [seg.span[0], seg.span[1] + seg.delim.length];
+        if (withFullDelim === candNorm && !(existingSpans?.some((s) => spansOverlap(s, fullDelimSpan)))) {
+          return fullDelimSpan;
+        }
+        if (seg.delim.length > 1) {
+          const withOneDelim = seg.content + seg.delim[0]!;
+          const oneDelimSpan: TextSpan = [seg.span[0], seg.span[1] + 1];
+          if (withOneDelim === candNorm && !(existingSpans?.some((s) => spansOverlap(s, oneDelimSpan)))) {
+            return oneDelimSpan;
+          }
+        }
+      }
+    }
   }
   return null;
 }
@@ -212,6 +321,9 @@ export function matchCoalescedOrEllipsizedSpan(
   }
 
   const candNorm = normalizeFuzzyText(trimmedCand);
+  if (!candNorm) return null;
+  const exactSegmentSpan = findExactCoalescedSegmentSpan(rowText, candNorm, existingSpans);
+  if (exactSegmentSpan) return exactSegmentSpan;
   if (candNorm.length < MIN_COALESCED_SEGMENT_NORM_LEN) return null;
   return findUnclaimedSpan(hayNorm, candNorm, existingSpans, true);
 }
@@ -391,6 +503,8 @@ export interface ReconcileOutgoingResult<T extends OutgoingSendLike> {
   expiredIds: string[];
   /** Persisted user row IDs already matched 1:1 to a send in this pass (prevents double-claiming on intentional repeats). */
   claimedRowIds?: string[];
+  /** Per-row claimed normalized character spans for partially or coalesced-claimed persisted user rows. */
+  claimedSpansByRow?: Record<string, TextSpan[]>;
   awaitingReply: boolean;
 }
 
@@ -562,11 +676,11 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
 ): ReconcileOutgoingResult<T> {
   const claimed = new Set<number>();
   const claimedSpansByRow = new Map<number, TextSpan[]>();
-  const recordRowClaim = (rowIdx: number, span: TextSpan, fullLen: number) => {
+  const recordRowClaim = (rowIdx: number, span: TextSpan, fullNorm: string) => {
     const list = claimedSpansByRow.get(rowIdx);
     if (list) list.push(span);
     else claimedSpansByRow.set(rowIdx, [span]);
-    if (span[0] === 0 && span[1] >= Math.max(1, fullLen)) {
+    if (spansCoverFullRange(claimedSpansByRow.get(rowIdx)!, fullNorm)) {
       claimed.add(rowIdx);
     }
   };
@@ -607,14 +721,18 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
     const isAttachmentOnly = !stripMediaAndFilePaths(send.text, send.uploadedPaths) && (send.attachedCount > 0 || Boolean(send.uploadedPaths?.length));
     let hitIdx = -1;
     let hitSpan: TextSpan | null = null;
-    let hitFullLen = 1;
+    let hitFullNorm = "";
     const userHit = users.find(({ r, i }) => {
       if (claimed.has(i)) return false;
       if (baselineSet?.has(r.id)) return false;
       if (send.baselineEventId && rowTouchesEventId(r, send.baselineEventId)) return false;
       if (hasServerPos) {
         const rp = parseChatRowPosRange(r).start;
-        if (rp !== null && rp <= send.baselinePos!) return false;
+        if (rp !== null) {
+          if (rp <= send.baselinePos!) return false;
+        } else if (baseEventIdx >= 0 && i <= baseEventIdx) {
+          return false;
+        }
       } else if (baseEventIdx >= 0 && i <= baseEventIdx) {
         return false;
       }
@@ -634,7 +752,7 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
       const span = matchOutgoingSpanInUserRow(r, send, isAttachmentOnly, claimedSpansByRow.get(i));
       if (!span) return false;
       hitSpan = span;
-      hitFullLen = Math.max(1, normalizeFuzzyText(transcriptForm(r)).length);
+      hitFullNorm = normalizeFuzzyText(transcriptForm(r));
       return true;
     });
     if (userHit) {
@@ -696,7 +814,7 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
 
     if (hitIdx >= 0) {
       if (hitSpan) {
-        recordRowClaim(hitIdx, hitSpan, hitFullLen);
+        recordRowClaim(hitIdx, hitSpan, hitFullNorm);
       } else {
         claimed.add(hitIdx);
       }
@@ -774,7 +892,26 @@ export function reconcileOutgoingSends<T extends OutgoingSendLike>(
   const claimedRowIds = [...claimed]
     .map((idx) => rows[idx]?.id)
     .filter((id): id is string => Boolean(id));
-  return { unmatched, matchedIds, expiredIds, claimedRowIds, awaitingReply };
+  const claimedSpansByRowId: Record<string, TextSpan[]> = {};
+  let hasClaimedSpans = false;
+  for (const [idx, spans] of claimedSpansByRow.entries()) {
+    const id = rows[idx]?.id;
+    if (id && spans.length > 0) {
+      claimedSpansByRowId[id] = spans.slice();
+      hasClaimedSpans = true;
+    }
+  }
+  if (hasClaimedSpans) {
+    claimedSpansByClaimedIdsRef.set(claimedRowIds, claimedSpansByRowId);
+  }
+  return {
+    unmatched,
+    matchedIds,
+    expiredIds,
+    claimedRowIds,
+    ...(hasClaimedSpans ? { claimedSpansByRow: claimedSpansByRowId } : {}),
+    awaitingReply,
+  };
 }
 
 /**
@@ -819,6 +956,140 @@ export type TimelineItem<T extends OutgoingSendLike> =
   | { kind: "outgoing"; send: T };
 
 /**
+ * Resolves the deterministic causal insertion index for an optimistic send using ALL available
+ * structural watermarks (`baselinePos`, `baselineEventId`, `baselineRowIds`).
+ * Combines every present anchor via `Math.max` so a baseline row without `pos` is never skipped
+ * or jumped over when other rows carry numeric `pos` (ZERO time comparisons, clock-skew-proof).
+ */
+function resolveCausalBaselineTargetIdx(
+  rows: readonly ChatRow[],
+  send: OutgoingSendLike,
+  anyRowHasNumericPos: boolean,
+): number | null {
+  let targetIdx: number | null = null;
+
+  if (typeof send.baselinePos === "number" && Number.isFinite(send.baselinePos) && anyRowHasNumericPos) {
+    let lastPosIdx = -1;
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const range = parseChatRowPosRange(rows[i]!);
+      const rowEnd = range.end ?? range.start;
+      if (rowEnd !== null && rowEnd <= send.baselinePos) {
+        lastPosIdx = i;
+        break;
+      }
+    }
+    while (
+      lastPosIdx >= 0 &&
+      lastPosIdx + 1 < rows.length &&
+      rows[lastPosIdx + 1]!.kind === "turn_end" &&
+      parseChatRowPosRange(rows[lastPosIdx + 1]!).start === null
+    ) {
+      lastPosIdx += 1;
+    }
+    targetIdx = lastPosIdx >= 0 ? lastPosIdx + 1 : 0;
+  }
+
+  if (send.baselineEventId) {
+    const baseEventIdx = findRowIdxByEventId(rows, send.baselineEventId);
+    if (baseEventIdx >= 0) {
+      targetIdx = targetIdx === null ? baseEventIdx + 1 : Math.max(targetIdx, baseEventIdx + 1);
+    }
+  }
+
+  if (send.baselineRowIds !== undefined) {
+    const lastBaseIdx = findLastDesktopBaselineIdx(rows, send.baselineRowIds);
+    if (lastBaseIdx >= 0) {
+      targetIdx = targetIdx === null ? lastBaseIdx + 1 : Math.max(targetIdx, lastBaseIdx + 1);
+    } else if (targetIdx === null) {
+      targetIdx = 0;
+    }
+  }
+
+  return targetIdx;
+}
+
+/**
+ * True when `rawTargetIdx` sits inside an open, unfinished turn (i.e. the most recent substantive
+ * row before `rawTargetIdx` is a `user` turn, live thinking/tool activity, or a partial streaming
+ * `assistant` reply rather than a completed `assistant` reply, `turn_end`, or `session_reset`).
+ */
+function isMidTurnDesktopBaseline(rows: readonly ChatRow[], rawTargetIdx: number): boolean {
+  if (rawTargetIdx <= 0) return false;
+  for (let j = Math.min(rawTargetIdx - 1, rows.length - 1); j >= 0; j -= 1) {
+    const r = rows[j]!;
+    if (
+      r.kind === "system" ||
+      r.kind === "model_switch" ||
+      r.kind === "compact_notice" ||
+      r.kind === "command_result"
+    ) {
+      continue;
+    }
+    if (r.kind === "turn_end" || r.kind === "session_reset") return false;
+    if (r.kind === "assistant") return Boolean(r.partial);
+    return true;
+  }
+  return false;
+}
+
+function isMidTurnStepBaseline(rows: readonly ChatRow[], rawTargetIdx: number): boolean {
+  if (rawTargetIdx <= 0) return false;
+  for (let j = Math.min(rawTargetIdx - 1, rows.length - 1); j >= 0; j -= 1) {
+    const r = rows[j]!;
+    if (
+      r.kind === "system" ||
+      r.kind === "model_switch" ||
+      r.kind === "compact_notice" ||
+      r.kind === "command_result"
+    ) {
+      continue;
+    }
+    if (r.kind === "turn_end" || r.kind === "session_reset" || r.kind === "user") return false;
+    if (r.kind === "assistant") return Boolean(r.partial);
+    return true;
+  }
+  return false;
+}
+
+function hasTurnCloseAfter(rows: readonly ChatRow[], rawTargetIdx: number): boolean {
+  for (let i = rawTargetIdx; i < rows.length; i += 1) {
+    const r = rows[i]!;
+    if (r.kind === "user" || r.kind === "session_reset") return false;
+    if (r.kind === "turn_end" || (r.kind === "assistant" && !r.partial)) return true;
+  }
+  return false;
+}
+
+function shouldAdvanceMidTurnSend(
+  send: OutgoingSendLike,
+  rows: readonly ChatRow[],
+  rawTargetIdx: number,
+): boolean {
+  if (send.delivery === "interrupt") return false;
+  if (send.delivery === "steer") return isMidTurnDesktopBaseline(rows, rawTargetIdx);
+  return isMidTurnStepBaseline(rows, rawTargetIdx) && hasTurnCloseAfter(rows, rawTargetIdx);
+}
+
+/**
+ * Anchors a mid-turn `delivery === "steer"` optimistic send at the end of the open turn it was
+ * injected into (below that turn's in-progress steps/reply and closing `turn_end`, but still above
+ * any subsequent turn's rows) so the steer bubble never jumps above Turn 1's reply and teleports on echo.
+ */
+function advanceDesktopSteerPastOpenTurn(rows: readonly ChatRow[], rawTargetIdx: number): number {
+  for (let i = rawTargetIdx; i < rows.length; i += 1) {
+    const r = rows[i]!;
+    if (r.kind === "user" || r.kind === "session_reset") break;
+    if (r.kind === "turn_end") return i + 1;
+  }
+  for (let i = rawTargetIdx; i < rows.length; i += 1) {
+    const r = rows[i]!;
+    if (r.kind === "user" || r.kind === "session_reset") return i;
+    if (r.kind === "assistant" && !r.partial) return i + 1;
+  }
+  return rows.length;
+}
+
+/**
  * Interleaves unconfirmed optimistic `outgoing` sends chronologically/causally inside the timeline
  * so live assistant steps/thinking/replies NEVER render above the triggering prompt under arbitrary
  * cross-machine clock skew (including ±24 hours and ±1 year).
@@ -832,6 +1103,7 @@ export function interleaveOptimisticSends<T extends OutgoingSendLike>(
   unmatched: T[],
   alreadyClaimedUserRowIds?: readonly string[] | ReadonlySet<string>,
   hostClockOffsetMs?: number,
+  alreadyClaimedSpansByRow?: ReadonlyMap<string, readonly TextSpan[]> | Readonly<Record<string, readonly TextSpan[]>>,
 ): TimelineItem<T>[] {
   if (!unmatched.length) {
     return rows.map((row) => ({ kind: "row", row }));
@@ -850,13 +1122,25 @@ export function interleaveOptimisticSends<T extends OutgoingSendLike>(
       : 0;
 
   // Final render-layer hard invariant: drop any non-failed pending send whose post-watermark
-  // persisted user echo is already present in `rows` (1:1 claim, excluding rows already claimed
-  // by earlier matched sends so intentional consecutive duplicates like "继续" x2 stay intact).
+  // persisted user echo is already present in `rows` (1:1 claim, excluding rows and spans already
+  // claimed by earlier matched sends so intentional consecutive repeats or coalesced rows stay intact).
   const userRows = rows
     .map((r, i) => ({ r, i }))
     .filter((x): x is { r: Extract<ChatRow, { kind: "user" }>; i: number } => x.r.kind === "user");
   const renderClaimedUsers = new Set<string>(alreadyClaimedUserRowIds ?? []);
   const renderClaimedSpans = new Map<string, TextSpan[]>();
+  const seededSpansSource =
+    alreadyClaimedSpansByRow ??
+    (alreadyClaimedUserRowIds ? claimedSpansByClaimedIdsRef.get(alreadyClaimedUserRowIds) : undefined);
+  if (seededSpansSource instanceof Map) {
+    for (const [rowId, spans] of seededSpansSource.entries()) {
+      if (spans.length > 0) renderClaimedSpans.set(rowId, spans.slice());
+    }
+  } else if (seededSpansSource) {
+    for (const [rowId, spans] of Object.entries(seededSpansSource)) {
+      if (spans && spans.length > 0) renderClaimedSpans.set(rowId, spans.slice());
+    }
+  }
   const guardedUnmatched = unmatched.filter((send) => {
     if (send.state === "failed") return true;
     const baselineSet = resolveBaselineSet(send);
@@ -898,8 +1182,8 @@ export function interleaveOptimisticSends<T extends OutgoingSendLike>(
         const list = renderClaimedSpans.get(r.id);
         if (list) list.push(span);
         else renderClaimedSpans.set(r.id, [span]);
-        const fullLen = Math.max(1, normalizeFuzzyText(transcriptForm(r)).length);
-        if (span[0] === 0 && span[1] >= fullLen) {
+        const fullNorm = normalizeFuzzyText(transcriptForm(r));
+        if (spansCoverFullRange(renderClaimedSpans.get(r.id)!, fullNorm)) {
           renderClaimedUsers.add(r.id);
         }
         return false;
@@ -938,22 +1222,9 @@ export function interleaveOptimisticSends<T extends OutgoingSendLike>(
     const appendAtEnd: T[] = [];
     let minInsertIdx = 0;
     for (const send of activeSends) {
-      let rawTargetIdx: number;
-      if (typeof send.baselinePos === "number" && Number.isFinite(send.baselinePos) && anyRowHasNumericPos) {
-        let lastPosIdx = -1;
-        for (let i = rows.length - 1; i >= 0; i -= 1) {
-          const range = parseChatRowPosRange(rows[i]!);
-          const rowEnd = range.end ?? range.start;
-          if (rowEnd !== null && rowEnd <= send.baselinePos) {
-            lastPosIdx = i;
-            break;
-          }
-        }
-        rawTargetIdx = lastPosIdx >= 0 ? lastPosIdx + 1 : 0;
-      } else if (send.baselineEventId && findRowIdxByEventId(rows, send.baselineEventId) >= 0) {
-        rawTargetIdx = findRowIdxByEventId(rows, send.baselineEventId) + 1;
-      } else {
-        rawTargetIdx = findLastDesktopBaselineIdx(rows, send.baselineRowIds ?? []) + 1;
+      let rawTargetIdx = resolveCausalBaselineTargetIdx(rows, send, anyRowHasNumericPos) ?? 0;
+      if (shouldAdvanceMidTurnSend(send, rows, rawTargetIdx)) {
+        rawTargetIdx = advanceDesktopSteerPastOpenTurn(rows, rawTargetIdx);
       }
       const targetIdx = Math.max(minInsertIdx, Math.min(rows.length, rawTargetIdx));
       minInsertIdx = targetIdx;
@@ -1001,32 +1272,7 @@ export function interleaveOptimisticSends<T extends OutgoingSendLike>(
   let minInsertIdx = 0;
 
   for (const send of activeSends) {
-    let targetIdx: number | null = null;
-
-    if (typeof send.baselinePos === "number" && Number.isFinite(send.baselinePos) && anyRowHasNumericPos) {
-      let lastPosIdx = -1;
-      for (let i = rows.length - 1; i >= 0; i -= 1) {
-        const range = parseChatRowPosRange(rows[i]!);
-        const rowEnd = range.end ?? range.start;
-        if (rowEnd !== null && rowEnd <= send.baselinePos) {
-          lastPosIdx = i;
-          break;
-        }
-      }
-      targetIdx = lastPosIdx >= 0 ? lastPosIdx + 1 : 0;
-    }
-
-    if (targetIdx === null && send.baselineEventId) {
-      const baseEventIdx = findRowIdxByEventId(rows, send.baselineEventId);
-      if (baseEventIdx >= 0) {
-        targetIdx = baseEventIdx + 1;
-      }
-    }
-
-    if (targetIdx === null && send.baselineRowIds !== undefined) {
-      const lastBaseIdx = findLastDesktopBaselineIdx(rows, send.baselineRowIds);
-      targetIdx = lastBaseIdx + 1;
-    }
+    let targetIdx: number | null = resolveCausalBaselineTargetIdx(rows, send, anyRowHasNumericPos);
 
     if (targetIdx === null) {
       const effSendTs = send === activeSends[0] ? firstSendTs : effectiveSendTsOf(send);
@@ -1063,6 +1309,10 @@ export function interleaveOptimisticSends<T extends OutgoingSendLike>(
           break;
         }
       }
+    }
+
+    if (shouldAdvanceMidTurnSend(send, rows, targetIdx)) {
+      targetIdx = advanceDesktopSteerPastOpenTurn(rows, targetIdx);
     }
 
     const clamped = Math.max(minInsertIdx, Math.min(rows.length, targetIdx));
@@ -1117,14 +1367,38 @@ export function filterTerminalQueuedItems<T extends OutgoingSendLike>(
     // Older hostd versions could format a path+prose wait preview as bare `附件 ×1` / `图片 ×1`;
     // drop that duplicate generic stub once a matching user attachment turn is already visible.
     if (/^(?:图片|附件)\s*[×x]\s*\d+$/i.test(trimmed) && hasRecentImageOrAttach) return false;
-    if (unmatched.some((u) => outgoingMatchesUserText(qText, u) || Boolean(matchCoalescedOrEllipsizedSpan(u.text, qText)))) return false;
-    if (queuedTexts.some((q) => sameMessage(qText, q) || Boolean(matchCoalescedOrEllipsizedSpan(q, qText)))) return false;
-    if (injectedList.some((inj) => sameMessage(qText, inj) || Boolean(matchCoalescedOrEllipsizedSpan(inj, qText)))) return false;
+    // `InputWaits.formatWaitPreview` appends ` · 图片 ×N` / ` · 附件 ×N` to prose+attachment waits;
+    // match both the raw preview and its stripped prose prefix so attachments never dual-display.
+    const strippedPreview = trimmed.replace(/\s*·\s*(?:图片|附件)\s*[×x]\s*\d+$/i, "").trim();
+    const candidates = strippedPreview && strippedPreview !== trimmed ? [qText, strippedPreview] : [qText];
     if (
-      recentUsers.some((r) => {
-        const tf = transcriptForm(r);
-        return sameMessage(qText, tf) || Boolean(matchCoalescedOrEllipsizedSpan(tf, qText));
-      })
+      candidates.some((cand) =>
+        unmatched.some((u) => outgoingMatchesUserText(cand, u) || Boolean(matchCoalescedOrEllipsizedSpan(u.text, cand))),
+      )
+    ) {
+      return false;
+    }
+    if (
+      candidates.some((cand) =>
+        queuedTexts.some((q) => sameMessage(cand, q) || Boolean(matchCoalescedOrEllipsizedSpan(q, cand))),
+      )
+    ) {
+      return false;
+    }
+    if (
+      candidates.some((cand) =>
+        injectedList.some((inj) => sameMessage(cand, inj) || Boolean(matchCoalescedOrEllipsizedSpan(inj, cand))),
+      )
+    ) {
+      return false;
+    }
+    if (
+      candidates.some((cand) =>
+        recentUsers.some((r) => {
+          const tf = transcriptForm(r);
+          return sameMessage(cand, tf) || Boolean(matchCoalescedOrEllipsizedSpan(tf, cand));
+        }),
+      )
     ) {
       return false;
     }

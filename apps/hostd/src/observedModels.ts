@@ -1,10 +1,130 @@
-import type { Agent } from "@herdr-pocket/protocol";
+import { stripModelEffortSuffix, type Agent } from "@herdr-pocket/protocol";
 
 export const binding = (a: Agent) =>
   JSON.stringify([a.key, a.harness, a.programPid, a.sessionKey, a.sessionClearedAt, a.isShell, a.exitedToShell]);
 
 type Selection = { currentModel?: string; currentThinking?: string };
-type RecordEntry = { identity: string; rawModel?: string; rawThinking?: string; screen: Selection; generation: symbol };
+type RecordEntry = {
+  identity: string;
+  rawModel?: string;
+  rawThinking?: string;
+  lastRawModel?: string;
+  lastRawThinking?: string;
+  rawModelAtObserve?: string;
+  rawThinkingAtObserve?: string;
+  screen: Selection;
+  generation: symbol;
+};
+
+function modelLeafId(id: string): string {
+  const clean = stripModelEffortSuffix(id);
+  const idx = clean.lastIndexOf("/");
+  return idx >= 0 ? clean.slice(idx + 1) : clean;
+}
+
+function modelProviderPrefix(id: string | undefined): string | undefined {
+  if (!id) return undefined;
+  const clean = stripModelEffortSuffix(id);
+  const idx = clean.lastIndexOf("/");
+  return idx > 0 ? clean.slice(0, idx).toLowerCase() : undefined;
+}
+
+function isSameRawModel(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return false;
+  const ca = stripModelEffortSuffix(a).toLowerCase();
+  const cb = stripModelEffortSuffix(b).toLowerCase();
+  if (!ca || !cb) return false;
+  if (ca === cb) return true;
+  if (!sameModelLeaf(ca, cb)) return false;
+  // Bare vs provider-qualified echoes refer to the same underlying model;
+  // two distinct explicit providers (`provA/slug` vs `provB/slug`) do NOT.
+  return !ca.includes("/") || !cb.includes("/");
+}
+
+export function sameModelLeaf(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return false;
+  const la = modelLeafId(a).toLowerCase();
+  const lb = modelLeafId(b).toLowerCase();
+  return Boolean(la) && la === lb;
+}
+
+/**
+ * Keeps an already-known provider-qualified model ID (`provider/slug`) when a catalog-less
+ * terminal status scan observes only the bare leaf slug (`slug`), preventing background
+ * scans from stripping the provider prefix, clearing `currentThinking`, or triggering a
+ * `provider/slug <-> slug` publish loop.
+ */
+export function preserveProviderQualifiedModel(
+  incoming: string | undefined,
+  existing: string | undefined,
+): string | undefined {
+  if (!incoming) return existing;
+  if (!existing) return incoming;
+  if (!incoming.includes("/") && existing.includes("/") && sameModelLeaf(incoming, existing)) {
+    return existing;
+  }
+  return incoming;
+}
+
+/**
+ * Reconciles an immediate post-switch terminal footer observation right after `agent.setModel`
+ * submits a switch command:
+ * 1. Upgrades a bare observed leaf slug to the requested provider-qualified `requestedModel`
+ *    when the terminal confirmed that exact leaf model.
+ * 2. Drops a stale observation that still echoes the pre-switch model/thinking before the TUI
+ *    finishes repainting so `agent.setModel` does not flash back to the previous model.
+ */
+export function reconcilePostSwitchObservedModel(opts: {
+  observed: Selection;
+  requestedModel?: string;
+  requestedThinking?: string;
+  previousModel?: string;
+  previousThinking?: string;
+}): Selection {
+  const { observed, requestedModel, requestedThinking, previousModel, previousThinking } = opts;
+  const observedWasBare = Boolean(observed.currentModel && !observed.currentModel.includes("/"));
+  let currentModel = preserveProviderQualifiedModel(observed.currentModel, requestedModel);
+  let currentThinking = observed.currentThinking;
+
+  const reqClean = requestedModel ? stripModelEffortSuffix(requestedModel).toLowerCase() : "";
+  const prevClean = previousModel ? stripModelEffortSuffix(previousModel).toLowerCase() : "";
+  const curClean = currentModel ? stripModelEffortSuffix(currentModel).toLowerCase() : "";
+  const reqProv = modelProviderPrefix(requestedModel);
+  const prevProv = modelProviderPrefix(previousModel);
+
+  const requestedDifferentLeaf = Boolean(
+    requestedModel && previousModel && reqClean !== prevClean && !sameModelLeaf(requestedModel, previousModel),
+  );
+  const isPureProviderSwitch = Boolean(
+    reqProv && prevProv && reqProv !== prevProv && sameModelLeaf(requestedModel, previousModel),
+  );
+  const requestedDifferentModel = requestedDifferentLeaf || isPureProviderSwitch;
+
+  const observedStillPreviousModel =
+    Boolean(currentModel) &&
+    ((requestedDifferentLeaf && (curClean === prevClean || sameModelLeaf(currentModel, previousModel))) ||
+      (isPureProviderSwitch && curClean === prevClean));
+
+  const stalePreviousThinking =
+    Boolean(requestedThinking) &&
+    Boolean(previousThinking) &&
+    requestedThinking!.toLowerCase() !== previousThinking!.toLowerCase() &&
+    currentThinking?.toLowerCase() === previousThinking!.toLowerCase();
+
+  if (observedStillPreviousModel) {
+    currentModel = undefined;
+    if (stalePreviousThinking) {
+      currentThinking = undefined;
+    }
+  } else if ((!requestedDifferentModel || (isPureProviderSwitch && observedWasBare)) && stalePreviousThinking) {
+    currentThinking = undefined;
+  }
+
+  return {
+    ...(currentModel ? { currentModel } : {}),
+    ...(currentThinking ? { currentThinking } : {}),
+  };
+}
 
 /** Raw session metadata is the baseline. Only observations, never requested commands, override it. */
 export class ObservedModels {
@@ -33,12 +153,21 @@ export class ObservedModels {
   observe(a: Agent, value: Selection, expected = this.version(a)): boolean {
     const r = this.record(a);
     if (!r || r.generation !== expected) return false;
-    const model = value.currentModel ?? r.screen.currentModel;
-    const thinking =
-      value.currentThinking ??
-      (value.currentModel && model !== r.screen.currentModel ? undefined : r.screen.currentThinking);
-    if (model === r.screen.currentModel && thinking === r.screen.currentThinking) return false;
+    const prevModel = r.screen.currentModel;
+    const prevThinking = r.screen.currentThinking;
+    const incomingModel = value.currentModel
+      ? preserveProviderQualifiedModel(
+          preserveProviderQualifiedModel(value.currentModel, prevModel),
+          r.rawModel ?? r.lastRawModel,
+        )
+      : undefined;
+    const model = incomingModel ?? prevModel;
+    const modelChanged = Boolean(incomingModel && model !== prevModel);
+    const thinking = value.currentThinking ?? (modelChanged ? undefined : prevThinking);
+    if (model === prevModel && thinking === prevThinking) return false;
     r.screen = { currentModel: model, currentThinking: thinking };
+    if (model !== prevModel) r.rawModelAtObserve = r.lastRawModel;
+    if (thinking !== prevThinking) r.rawThinkingAtObserve = r.lastRawThinking;
     r.generation = Symbol();
     return true;
   }
@@ -50,11 +179,55 @@ export class ObservedModels {
       r = { identity, screen: {}, generation: Symbol() };
       this.records.set(a.key, r);
     }
-    if (r.rawModel !== a.model || r.rawThinking !== a.thinkingLevel) r.generation = Symbol();
-    if (r.rawModel !== a.model && a.model && a.model !== r.screen.currentModel) r.screen = {};
-    if (r.rawThinking !== a.thinkingLevel && a.thinkingLevel) delete r.screen.currentThinking;
+    const rawModelChanged = r.rawModel !== a.model;
+    const rawThinkingChanged = r.rawThinking !== a.thinkingLevel;
+    if (rawModelChanged || rawThinkingChanged) r.generation = Symbol();
+    if (a.model) {
+      const screenModel = r.screen.currentModel;
+      if (screenModel) {
+        if (a.model === screenModel) {
+          r.rawModelAtObserve = undefined;
+        } else {
+          const sameBareToQualified =
+            !a.model.includes("/") && screenModel.includes("/") && sameModelLeaf(a.model, screenModel);
+          const sameQualifiedToBare =
+            a.model.includes("/") && !screenModel.includes("/") && sameModelLeaf(a.model, screenModel);
+          const sameNormalizedModel =
+            stripModelEffortSuffix(a.model).toLowerCase() === stripModelEffortSuffix(screenModel).toLowerCase();
+          if (sameBareToQualified || sameNormalizedModel) {
+            // Keep provider-qualified screen model when raw metadata reports bare leaf or :effort variant.
+            r.rawModelAtObserve = undefined;
+          } else if (sameQualifiedToBare) {
+            r.screen = { ...r.screen, currentModel: a.model };
+            r.rawModelAtObserve = undefined;
+          } else if (
+            rawModelChanged &&
+            r.lastRawModel !== undefined &&
+            !isSameRawModel(a.model, r.lastRawModel) &&
+            !isSameRawModel(a.model, r.rawModelAtObserve)
+          ) {
+            // Genuine new raw model replaces prior screen observation; initial undefined -> rawModel catch-up
+            // and late echoes of prior rawModel do not wipe an already-observed screen model.
+            r.screen = {};
+            r.rawModelAtObserve = undefined;
+            r.rawThinkingAtObserve = undefined;
+          }
+        }
+      }
+    }
+    if (
+      rawThinkingChanged &&
+      a.thinkingLevel &&
+      a.thinkingLevel.toLowerCase() !== r.lastRawThinking?.toLowerCase() &&
+      a.thinkingLevel.toLowerCase() !== r.rawThinkingAtObserve?.toLowerCase()
+    ) {
+      delete r.screen.currentThinking;
+      r.rawThinkingAtObserve = undefined;
+    }
     r.rawModel = a.model;
     r.rawThinking = a.thinkingLevel;
+    if (a.model) r.lastRawModel = a.model;
+    if (a.thinkingLevel) r.lastRawThinking = a.thinkingLevel;
     return {
       ...a,
       ...(r.screen.currentModel ? { model: r.screen.currentModel } : {}),

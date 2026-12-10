@@ -9,6 +9,7 @@ import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import {
   buildHarnessSwitchCommands,
+  canonicalUnifloHarnessId,
   classifySlashAction,
   isStaleWorkingAfterTurnEnd,
   parseModelSwitchText,
@@ -17,6 +18,7 @@ import {
   type ConvEvent,
 } from "@herdr-pocket/protocol";
 import type { Attachment } from "./attach";
+import { markMobilePendingDelivery } from "./mobileChatDedup";
 import { forgetAllForAgent, sendOut, useCapturedCommands, type SendResult } from "./outbox";
 import { call } from "./relay";
 import {
@@ -389,15 +391,67 @@ export function enqueueMobilePrompt(
   return item;
 }
 
+const SHELL_HARNESS_NAMES = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "fish",
+  "dash",
+  "ksh",
+  "csh",
+  "tcsh",
+  "ash",
+  "pwsh",
+  "powershell",
+  "cmd",
+  "shell",
+]);
+
+function normalizeHarnessKey(harness?: string): string {
+  const raw = harness?.trim();
+  if (!raw) return "";
+  return canonicalUnifloHarnessId(raw) ?? raw.toLowerCase();
+}
+
+function isShellHarnessName(harness?: string): boolean {
+  const norm = normalizeHarnessKey(harness);
+  return Boolean(norm && SHELL_HARNESS_NAMES.has(norm));
+}
+
+function isSameHarness(a?: string, b?: string): boolean {
+  const na = normalizeHarnessKey(a);
+  const nb = normalizeHarnessKey(b);
+  if (!na || !nb) return true;
+  return na === nb;
+}
+
+function isPendingSwitchStaleForAgent(
+  sw: Pick<MobilePendingSwitch, "harness">,
+  agent: Partial<Pick<Agent, "harness" | "isShell" | "exitedToShell">> | undefined,
+): boolean {
+  if (isShellHarnessName(sw.harness)) return true;
+  if (!agent) return false;
+  if (agent.isShell || agent.exitedToShell || isShellHarnessName(agent.harness)) return true;
+  const swH = normalizeHarnessKey(sw.harness);
+  const agH = normalizeHarnessKey(agent.harness);
+  if (swH && agH && swH !== agH) return true;
+  return false;
+}
+
 export function scheduleMobilePendingSwitch(
-  agent: Pick<Agent, "key" | "deviceId" | "harness">,
+  agent: Pick<Agent, "key" | "deviceId" | "harness"> & Partial<Pick<Agent, "isShell" | "exitedToShell">>,
   patch: { modelId?: string; thinkingLevel?: string; label?: string },
 ): MobilePendingSwitch | null {
+  if (agent.isShell || agent.exitedToShell || isShellHarnessName(agent.harness)) {
+    useMobileQueue.getState().clearPendingSwitch(agent.key);
+    return null;
+  }
   const modelId = patch.modelId?.trim() || undefined;
   const thinkingLevel = patch.thinkingLevel?.trim().toLowerCase() || undefined;
   if (!modelId && !thinkingLevel) return null;
   const store = useMobileQueue.getState();
-  const prev = store.pendingSwitchByAgent[agent.key];
+  const rawPrev = store.pendingSwitchByAgent[agent.key];
+  const prev = rawPrev && isSameHarness(rawPrev.harness, agent.harness) ? rawPrev : undefined;
   const nextModel = modelId ?? prev?.modelId;
   const nextThinking = thinkingLevel ?? prev?.thinkingLevel;
   const baseLabel = nextModel ? stripModelEffortSuffix(nextModel) : "";
@@ -423,7 +477,17 @@ export function cancelMobilePendingSwitch(agentKey: string): void {
   useMobileQueue.getState().clearPendingSwitch(agentKey);
 }
 
-async function deliverMobilePendingSwitch(sw: MobilePendingSwitch): Promise<void> {
+async function deliverMobilePendingSwitch(
+  sw: MobilePendingSwitch,
+  agentHint?: Partial<Pick<Agent, "harness" | "isShell" | "exitedToShell">>,
+): Promise<void> {
+  const resolveLiveAgent = () =>
+    Object.values(useLive.getState().agents)
+      .flat()
+      .find((a) => a.key === sw.agentKey) ?? agentHint;
+  if (isPendingSwitchStaleForAgent(sw, resolveLiveAgent())) {
+    return;
+  }
   try {
     await call(sw.deviceId, "agent.setModel", {
       agent: sw.agentKey,
@@ -432,16 +496,19 @@ async function deliverMobilePendingSwitch(sw: MobilePendingSwitch): Promise<void
     });
   } catch (e: unknown) {
     const err = e as { code?: string; message?: string };
-    const unsupported =
-      err?.code === "unsupported" ||
-      err?.code === "bad_request" ||
-      /unknown|unsupported|不支持/i.test(err?.message ?? "");
-    if (unsupported) {
+    const liveAgent = resolveLiveAgent();
+    const canFallbackToTerminal =
+      err?.code === "unsupported" &&
+      !liveAgent?.isShell &&
+      !liveAgent?.exitedToShell &&
+      !isPendingSwitchStaleForAgent(sw, liveAgent);
+    if (canFallbackToTerminal) {
       const plan = buildHarnessSwitchCommands(sw.harness, {
         modelId: sw.modelId,
         thinkingLevel: sw.thinkingLevel,
       });
       for (const cmd of plan.commands) {
+        if (isPendingSwitchStaleForAgent(sw, resolveLiveAgent())) break;
         await call(sw.deviceId, "terminal.send", { agent: sw.agentKey, text: cmd, enter: true }).catch(() => undefined);
       }
     }
@@ -490,25 +557,29 @@ async function deliverControlSlashCommand(agent: Agent, raw: string, actionKind:
 }
 
 async function deliverQueuedItem(agent: Agent, text: string, pictures: Attachment[]): Promise<SendResult> {
-  const parsed = !agent.isShell
-    ? classifySlashAction(text, agent.harness, {
-        hasAttachments: pictures.length > 0,
-        normalizeBackslash: true,
-      })
-    : null;
+  const parsed =
+    !agent.isShell && !agent.exitedToShell && !isShellHarnessName(agent.harness)
+      ? classifySlashAction(text, agent.harness, {
+          hasAttachments: pictures.length > 0,
+          normalizeBackslash: true,
+        })
+      : null;
   if (parsed) {
     if (parsed.actionKind === "model_switch") {
       const sw = parseModelSwitchText(parsed.raw);
       if (sw && (sw.model || sw.thinking)) {
-        await deliverMobilePendingSwitch({
-          agentKey: agent.key,
-          deviceId: agent.deviceId,
-          harness: agent.harness,
-          ...(sw.model ? { modelId: sw.model } : {}),
-          ...(sw.thinking ? { thinkingLevel: sw.thinking } : {}),
-          label: sw.model || sw.thinking || parsed.raw,
-          createdAt: Date.now(),
-        });
+        await deliverMobilePendingSwitch(
+          {
+            agentKey: agent.key,
+            deviceId: agent.deviceId,
+            harness: agent.harness,
+            ...(sw.model ? { modelId: sw.model } : {}),
+            ...(sw.thinking ? { thinkingLevel: sw.thinking } : {}),
+            label: sw.model || sw.thinking || parsed.raw,
+            createdAt: Date.now(),
+          },
+          agent,
+        );
         return { ok: true };
       }
     }
@@ -601,7 +672,14 @@ async function softSteerSend(agent: Agent, text: string, pictures: Attachment[])
   inFlight.add(agent.key);
   store.setSteering(agent.key, true);
   try {
-    return await sendOut(agent, text, pictures, "steer");
+    const beforeIds = new Set((usePending.getState().byAgent[agent.key] ?? []).map((x) => x.id));
+    const promise = sendOut(agent, text, pictures, "steer");
+    for (const item of usePending.getState().byAgent[agent.key] ?? []) {
+      if (!beforeIds.has(item.id)) {
+        markMobilePendingDelivery(item.id, "steer");
+      }
+    }
+    return await promise;
   } finally {
     inFlight.delete(agent.key);
     store.setSteering(agent.key, false);
@@ -662,6 +740,10 @@ function runDrainTick(): void {
   for (const [key, sw] of Object.entries(qState.pendingSwitchByAgent)) {
     const agent = byKey.get(key);
     if (!agent) continue;
+    if (isPendingSwitchStaleForAgent(sw, agent)) {
+      useMobileQueue.getState().clearPendingSwitch(key);
+      continue;
+    }
     const online = Boolean(live.devices[agent.deviceId]?.online);
     if (!online || inFlight.has(key) || qState.steering[key]) continue;
     const staleWorking = agent.status === "working" && !isMobileAgentEffectivelyWorking(agent, undefined, now);
@@ -673,7 +755,7 @@ function runDrainTick(): void {
     useMobileQueue.getState().clearPendingSwitch(key);
     inFlight.add(key);
     dispatchState.set(key, { lastDispatchedAt: now, sawWorking: false });
-    void deliverMobilePendingSwitch(sw).finally(() => {
+    void deliverMobilePendingSwitch(sw, agent).finally(() => {
       inFlight.delete(key);
       if ((useMobileQueue.getState().byAgent[key]?.length ?? 0) > 0) {
         dispatchState.set(key, { lastDispatchedAt: Date.now() - DRAIN_COOLDOWN_MS + 300, sawWorking: false });

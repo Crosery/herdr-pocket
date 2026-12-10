@@ -8,12 +8,30 @@
  * again (it took the waiting input), after it has stayed stopped for a while
  * without a conversation to check, or when it is very old or the agent is gone.
  */
-import { sameMessage, splitFiles, type Agent, type ConvEvent } from "@herdr-pocket/protocol";
+import { parseConvPos, sameMessage, splitFiles, type Agent, type ConvEvent } from "@herdr-pocket/protocol";
+
+/** Default settle delay before checking whether typed text disappeared from the terminal screen. */
+const DEFAULT_WAIT_LAND_MS = 8_000;
+/** Default idle grace period when a Uniflo conversation exists to verify whether queued input was taken. */
+const DEFAULT_SESSION_GRACE_MS = 90_000;
+/** Default idle grace period when no Uniflo conversation exists to inspect. */
+const DEFAULT_IDLE_GRACE_MS = 20_000;
+/** Upper age bound for pruning stale waiting entries that never settled. */
+const DEFAULT_WAIT_MAX_AGE_MS = 2 * 3_600_000;
+/**
+ * Same-host timestamp quantization slack used ONLY as a legacy fallback when a waiting entry
+ * lacks a structural Uniflo causal anchor (`baselinePos` / `baselineEventId`), e.g. second-rounded
+ * JSONL timestamps compared against millisecond `Date.now()`.
+ */
+const SAME_HOST_TRANSCRIPT_TS_SLACK_MS = 10_000;
 
 export interface Waiting {
   id: string;
   text: string;
   at: number;
+  /** Host-captured causal watermark at enqueue time for clock-skew-proof settling. */
+  baselinePos?: number;
+  baselineEventId?: string;
   /** When the agent was first seen stopped after this was typed. */
   stoppedAt?: number;
 }
@@ -85,9 +103,21 @@ export class InputWaits {
   }
 
   /** Records text typed while the agent was working; returns how many now wait there. */
-  add(agentKey: string, id: string, text: string, at: number): number {
+  add(
+    agentKey: string,
+    id: string,
+    text: string,
+    at: number,
+    baseline?: { baselinePos?: number; baselineEventId?: string },
+  ): number {
     const list = this.byAgent.get(agentKey) ?? [];
-    list.push({ id, text: text.slice(0, 2000), at });
+    list.push({
+      id,
+      text: text.slice(0, 2000),
+      at,
+      ...(typeof baseline?.baselinePos === "number" ? { baselinePos: baseline.baselinePos } : {}),
+      ...(baseline?.baselineEventId ? { baselineEventId: baseline.baselineEventId } : {}),
+    });
     this.byAgent.set(agentKey, list);
     return list.length;
   }
@@ -160,23 +190,39 @@ export class InputWaits {
         changed = true;
         continue;
       }
-      let said: Array<{ raw: string; folded: string }> = [];
+      let said: Array<{ idx: number; pos: number | null; ts?: number; raw: string; folded: string }> = [];
+      const indexByEventId = new Map<string, number>();
       if (a.sessionKey) {
         try {
-          const oldest = Math.min(...list.map((w) => w.at));
-          said = (await events(a.sessionKey))
-            .filter((e) => (e.kind === "user_message" || e.kind === "system") && (!e.ts || e.ts >= oldest - 10_000))
-            .map((e) => {
-              const raw = e.kind === "user_message" ? `${e.text}${e.injected ?? ""}` : e.kind === "system" ? e.text : "";
-              return { raw, folded: fold(raw) };
-            });
+          const page = await events(a.sessionKey);
+          for (let i = 0; i < page.length; i += 1) {
+            const e = page[i]!;
+            if (e.id) indexByEventId.set(e.id, i);
+            if (e.kind !== "user_message" && e.kind !== "system") continue;
+            const raw = e.kind === "user_message" ? `${e.text}${e.injected ?? ""}` : e.text;
+            said.push({ idx: i, pos: parseConvPos(e.pos), ts: e.ts, raw, folded: fold(raw) });
+          }
         } catch {
           said = [];
         }
       }
+      const isAfterWaitBaseline = (
+        s: { idx: number; pos: number | null; ts?: number },
+        w: Waiting,
+      ): boolean => {
+        if (w.baselinePos !== undefined && s.pos !== null) {
+          return s.pos > w.baselinePos;
+        }
+        if (w.baselineEventId) {
+          const baseIdx = indexByEventId.get(w.baselineEventId);
+          if (baseIdx !== undefined) return s.idx > baseIdx;
+        }
+        return !s.ts || s.ts >= w.at - SAME_HOST_TRANSCRIPT_TS_SLACK_MS;
+      };
+      const landMs = this.opts.landMs ?? DEFAULT_WAIT_LAND_MS;
       let shown: string | undefined;
       // Only once the text had time to land (the send queue types it in after this was recorded).
-      if (screen && list.some((w) => now - w.at > (this.opts.landMs ?? 8_000))) {
+      if (screen && list.some((w) => now - w.at > landMs)) {
         try {
           const s = await screen(a);
           shown = s === undefined ? undefined : fold(s);
@@ -186,17 +232,28 @@ export class InputWaits {
           shown = undefined;
         }
       }
-      const grace = a.sessionKey ? (this.opts.sessionGraceMs ?? 90_000) : (this.opts.idleGraceMs ?? 20_000);
+      const grace = a.sessionKey
+        ? (this.opts.sessionGraceMs ?? DEFAULT_SESSION_GRACE_MS)
+        : (this.opts.idleGraceMs ?? DEFAULT_IDLE_GRACE_MS);
+      const maxAgeMs = this.opts.maxAgeMs ?? DEFAULT_WAIT_MAX_AGE_MS;
       const keep = list.filter((w) => {
         const parsed = splitFiles(w.text);
         const head = fold(parsed.text).slice(0, 30);
-        if (said.some((s) => (parsed.count > 0 && sameMessage(s.raw, w.text, true)) || (head && s.folded.includes(head)))) return false;
+        if (
+          said.some(
+            (s) =>
+              isAfterWaitBaseline(s, w) &&
+              ((parsed.count > 0 && sameMessage(s.raw, w.text, true)) || (head && s.folded.includes(head))),
+          )
+        ) {
+          return false;
+        }
         // Programs clip long input in their box: look for its start only.
         const screenHead = fold(parsed.text).slice(0, 12);
-        if (shown !== undefined && now - w.at > (this.opts.landMs ?? 8_000)) {
+        if (shown !== undefined && now - w.at > landMs) {
           if (screenHead ? !shown.includes(screenHead) : !shown.includes("[Image#") && !shown.includes(fold(w.text).slice(0, 12))) return false;
         }
-        if (now - w.at > (this.opts.maxAgeMs ?? 2 * 3_600_000)) return false;
+        if (now - w.at > maxAgeMs) return false;
         if (a.status === "working") {
           // Stopped and then working again: the program took what was waiting.
           if (w.stoppedAt !== undefined) return false;

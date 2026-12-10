@@ -51,6 +51,29 @@ const PING_EVERY_MS = 20_000;
 const PONG_WAIT_MS = 10_000;
 const MISSED_PONG_LIMIT = 2;
 const TIMEOUT_EVICT_LIMIT = 2;
+/** Wall-clock timer overrun threshold indicating OS lockscreen/background timer suspension (matches Desktop direct.ts). */
+export const WAKE_TIMER_GAP_MS = 6_000;
+/** Single-shot wake grace granted when an RPC timeout fires late after lockscreen/background timer suspension. */
+export const WAKE_RPC_GRACE_MS = 6_000;
+
+export interface DirectRpcTimeoutInput {
+  firedAt: number;
+  dueAt: number;
+  wakeExtended: boolean;
+  timerGapMs?: number;
+}
+
+/**
+ * Classifies whether a fired RPC timeout timer represents a real timeout or an OS lockscreen/background
+ * timer suspension that warrants a single wake-grace extension before evicting a healthy direct link.
+ */
+export function directRpcTimeoutVerdict(i: DirectRpcTimeoutInput): "extend_wake_grace" | "timeout" {
+  const gapMs = i.timerGapMs ?? WAKE_TIMER_GAP_MS;
+  if (!i.wakeExtended && i.firedAt - i.dueAt > gapMs) {
+    return "extend_wake_grace";
+  }
+  return "timeout";
+}
 
 export function classifyDirectAddr(addr: string): { kind: "local" | "lan-p2p" | "vpn-p2p"; label: string } {
   const host = addr.trim().toLowerCase().replace(/^\[|\]$/g, "");
@@ -69,10 +92,13 @@ export function classifyDirectAddr(addr: string): { kind: "local" | "lan-p2p" | 
 export class DirectError extends Error {
   code: RpcError["code"];
   readonly uncertain: boolean;
-  constructor(code: RpcError["code"], message: string, uncertain = false) {
+  /** True when the timeout timer fired late due to OS lockscreen/background timer suspension. */
+  readonly timerThrottled?: boolean;
+  constructor(code: RpcError["code"], message: string, uncertain = false, timerThrottled?: boolean) {
     super(message);
     this.code = code;
     this.uncertain = uncertain;
+    if (timerThrottled) this.timerThrottled = true;
   }
 }
 
@@ -93,7 +119,10 @@ export class DirectLink {
   private ws: WebSocket;
   private cipher: DirectCipher;
   private handlers: DirectHandlers;
-  private pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
+  private pending = new Map<
+    string,
+    { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout>; wakeExtended?: boolean }
+  >();
   private seq = 0;
   private pingTimer: ReturnType<typeof setInterval>;
   private initPingTimer: ReturnType<typeof setTimeout> | null = null;
@@ -233,11 +262,26 @@ export class DirectLink {
     return !this.closed && this.ws.readyState === WebSocket.OPEN;
   }
 
+  private sendFrame(frame: object, closeOnThrow = true): "sent" | "not_open" | "encode_error" | "send_error" {
+    if (!this.open) return "not_open";
+    let payload: ArrayBuffer;
+    try {
+      const sealed = this.cipher.seal(JSON.stringify(frame));
+      payload = sealed.buffer.slice(sealed.byteOffset, sealed.byteOffset + sealed.byteLength) as ArrayBuffer;
+    } catch {
+      return "encode_error";
+    }
+    try {
+      this.ws.send(payload);
+      return "sent";
+    } catch {
+      if (closeOnThrow) this.close();
+      return "send_error";
+    }
+  }
+
   private send(frame: object): boolean {
-    if (!this.open) return false;
-    const sealed = this.cipher.seal(JSON.stringify(frame));
-    this.ws.send(sealed.buffer.slice(sealed.byteOffset, sealed.byteOffset + sealed.byteLength) as ArrayBuffer);
-    return true;
+    return this.sendFrame(frame, true) === "sent";
   }
 
   private onFrame(f: Frame) {
@@ -305,23 +349,53 @@ export class DirectLink {
       return Promise.reject(new DirectError("offline", "直连断开了", false));
     }
     const id = `d${Date.now().toString(36)}${(this.seq++).toString(36)}`;
+    const startedAt = Date.now();
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      let dueAt = startedAt + timeoutMs;
+      let wakeExtended = false;
+      const entry = {
+        resolve,
+        reject,
+        timer: 0 as unknown as ReturnType<typeof setTimeout>,
+        wakeExtended: false,
+      };
+      const onTimeout = () => {
+        if (this.pending.get(id) !== entry) return;
+        const firedAt = Date.now();
+        if (directRpcTimeoutVerdict({ firedAt, dueAt, wakeExtended }) === "extend_wake_grace") {
+          wakeExtended = true;
+          entry.wakeExtended = true;
+          dueAt = firedAt + WAKE_RPC_GRACE_MS;
+          this.ping();
+          if (this.closed || this.pending.get(id) !== entry) return;
+          entry.timer = setTimeout(onTimeout, WAKE_RPC_GRACE_MS);
+          return;
+        }
         this.pending.delete(id);
+        const timerThrottled = wakeExtended;
         this.consecutiveTimeouts += 1;
-        const staleBidirectional = Date.now() - this.lastBidirectionalRxAt > PING_EVERY_MS + PONG_WAIT_MS;
-        reject(new DirectError("timeout", "电脑那边没有及时回应", true));
+        const staleBidirectional =
+          !timerThrottled && firedAt - this.lastBidirectionalRxAt > PING_EVERY_MS + PONG_WAIT_MS;
+        reject(new DirectError("timeout", "电脑那边没有及时回应", true, timerThrottled || undefined));
         if (this.consecutiveTimeouts >= TIMEOUT_EVICT_LIMIT || staleBidirectional) {
           this.close();
         } else {
           this.ping();
         }
-      }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
-      if (!this.send({ type: "rpc", id, to: this.to, method, params })) {
-        clearTimeout(timer);
-        this.pending.delete(id);
-        reject(new DirectError("offline", "直连断开了", false));
+      };
+      entry.timer = setTimeout(onTimeout, timeoutMs);
+      this.pending.set(id, entry);
+      const status = this.sendFrame({ type: "rpc", id, to: this.to, method, params }, false);
+      if (status !== "sent") {
+        if (this.pending.get(id) === entry) {
+          this.pending.delete(id);
+          clearTimeout(entry.timer);
+        }
+        const msg = status === "encode_error" ? "直连消息编码失败" : "直连断开了";
+        reject(new DirectError("offline", msg, false));
+        if (status === "send_error") {
+          this.close();
+        }
       }
     });
   }

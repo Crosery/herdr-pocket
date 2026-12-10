@@ -83,6 +83,8 @@ export function shallowEqualAgent(a: Agent, b: Agent): boolean {
   if (a === b) return true;
   if (
     a.key !== b.key ||
+    a.deviceId !== b.deviceId ||
+    a.localId !== b.localId ||
     a.status !== b.status ||
     a.statusKind !== b.statusKind ||
     a.statusSince !== b.statusSince ||
@@ -92,6 +94,7 @@ export function shallowEqualAgent(a: Agent, b: Agent): boolean {
     a.turn !== b.turn ||
     a.title !== b.title ||
     a.name !== b.name ||
+    a.preview !== b.preview ||
     a.where !== b.where ||
     a.cwd !== b.cwd ||
     a.model !== b.model ||
@@ -106,8 +109,10 @@ export function shallowEqualAgent(a: Agent, b: Agent): boolean {
     a.queuedText !== b.queuedText ||
     a.queuedSince !== b.queuedSince ||
     a.sessionKey !== b.sessionKey ||
+    a.sessionClearedAt !== b.sessionClearedAt ||
     a.harness !== b.harness ||
     a.isShell !== b.isShell ||
+    a.exitedToShell !== b.exitedToShell ||
     a.programPid !== b.programPid ||
     a.runtimeRevision !== b.runtimeRevision ||
     a.updatedAt !== b.updatedAt
@@ -417,6 +422,8 @@ interface Sub {
   needsFullResync?: boolean;
   /** Last observed `terminal_data` sequence number for gap detection. */
   lastTermSeq?: number;
+  /** Relay `wsGen` on which a `stream_subscribe` is already in flight awaiting `stream_open` (prevents welcome+snapshot duplicate unsub+sub). */
+  openRequestedWsGen?: number;
 }
 
 interface DirectTryState {
@@ -705,12 +712,13 @@ class SocketClient {
       if (!s.via) {
         s.needsFullResync = true;
         s.lastTermSeq = undefined;
+        s.openRequestedWsGen = undefined;
         safely(() => s.onState?.({ kind: "stale", error: "连接断开" }));
       }
     }
     for (const p of pending) {
       clearTimeout(p.timer);
-      safely(() => p.reject(new RelayError("offline", "连接断开")));
+      safely(() => p.reject(new RelayError("offline", "连接断开", true)));
     }
     // Open direct links stay up; make sure this computer's own loopback link is (re)dialed now.
     if (!this.closed) setTimeout(() => this.tryLocalDirect(), 0);
@@ -1055,6 +1063,7 @@ class SocketClient {
               if (s.to === f.device.id && (!survivingLink || !s.via)) {
                 s.needsFullResync = true;
                 s.lastTermSeq = undefined;
+                s.openRequestedWsGen = undefined;
               }
             }
             this.closeDirectForOfflineHost(f.device.id);
@@ -1092,7 +1101,10 @@ class SocketClient {
           } else {
             logger.warn("rpc", `${f.id} ${f.error.code}: ${f.error.message}`);
           }
-          p.reject(new RelayError(f.error.code, f.error.message));
+          const uncertain =
+            f.error.code === "timeout" ||
+            (f.error.code === "offline" && f.error.message === "电脑端断开了连接");
+          p.reject(new RelayError(f.error.code, f.error.message, uncertain || undefined));
         }
         else p.resolve(f.result);
         break;
@@ -1100,6 +1112,7 @@ class SocketClient {
       case "stream_open": {
         const s = this.subs.get(f.id);
         if (!s) break;
+        s.openRequestedWsGen = undefined;
         if (f.error) {
           if (
             f.error.code === "not_found" ||
@@ -1220,7 +1233,12 @@ class SocketClient {
     const sent = s.via
       ? s.via.subscribe(s.id, s.stream, params)
       : this.send({ type: "stream_subscribe", id: s.id, to: s.to, stream: s.stream, params });
-    if (!sent) s.onState?.({ kind: "stale", error: "连接断开" });
+    if (!sent) {
+      s.openRequestedWsGen = undefined;
+      s.onState?.({ kind: "stale", error: "连接断开" });
+    } else {
+      s.openRequestedWsGen = s.via ? undefined : this.wsGen;
+    }
   }
 
   private resubscribeSingleStream(s: Sub): void {
@@ -1236,6 +1254,7 @@ class SocketClient {
     s.via = activeDirect;
     s.needsFullResync = true;
     s.lastTermSeq = undefined;
+    s.openRequestedWsGen = undefined;
     this.subs.set(s.id, s);
     if (s.via || relayReady) {
       this.openStream(s);
@@ -1251,6 +1270,8 @@ class SocketClient {
     for (const s of [...this.subs.values()]) {
       if (s.to !== hostId) continue;
       if (!forceAll && !s.needsFullResync) continue;
+      // Avoid duplicate unsub+sub when `welcome` just opened this relay stream on the current socket.
+      if (!forceAll && !s.via && !activeDirect && s.openRequestedWsGen === this.wsGen) continue;
       if (s.via) s.via.unsubscribe(s.id);
       else if (relayReady) this.send({ type: "stream_unsubscribe", id: s.id, to: hostId });
       this.subs.delete(s.id);
@@ -1258,6 +1279,7 @@ class SocketClient {
       s.via = activeDirect;
       s.needsFullResync = true;
       s.lastTermSeq = undefined;
+      s.openRequestedWsGen = undefined;
       this.subs.set(s.id, s);
       this.openStream(s);
     }
@@ -1279,6 +1301,7 @@ class SocketClient {
       this.subs.delete(s.id);
       s.id = `s${++this.seq}`;
       s.via = active;
+      s.openRequestedWsGen = undefined;
       this.subs.set(s.id, s);
       this.openStream(s);
     }
@@ -1817,6 +1840,7 @@ class SocketClient {
       if (s.to === link.to && s.via === link) {
         s.needsFullResync = true;
         s.lastTermSeq = undefined;
+        s.openRequestedWsGen = undefined;
       }
     }
     this.rehome(link.to);
@@ -1851,7 +1875,7 @@ class SocketClient {
           return;
         }
         this.pending.delete(id);
-        reject(new RelayError("timeout", "电脑久久没有响应", undefined, wakeExtended || undefined));
+        reject(new RelayError("timeout", "电脑久久没有响应", true, wakeExtended || undefined));
       };
       entry.timer = setTimeout(onTimeout, timeoutMs);
       this.pending.set(id, entry);
@@ -2145,7 +2169,7 @@ class SocketClient {
     this.closeNotifySocket();
     for (const p of this.pending.values()) {
       clearTimeout(p.timer);
-      p.reject(new RelayError("offline", "已断开连接"));
+      p.reject(new RelayError("offline", "已断开连接", true));
     }
     this.pending.clear();
   }

@@ -17,6 +17,12 @@ import {
 } from "@herdr-pocket/protocol";
 import type { PendingSend, SendState } from "./store";
 
+export type MobileSendDelivery = "auto" | "steer" | "interrupt";
+export type MobilePendingSendLike = PendingSend & { delivery?: MobileSendDelivery };
+
+const MAX_TRACKED_MOBILE_DELIVERY_IDS = 256;
+const mobileDeliveryBySendId = new Map<string, MobileSendDelivery>();
+
 /** The conversation rows reconciled against pending sends. */
 export interface MobileConvRowLike {
   type: string;
@@ -58,8 +64,6 @@ const LEGACY_UNANCHORED_TRAILING_SKEW_MS = 12 * 60_000;
 const LEGACY_UNANCHORED_ECHO_WINDOW_MS = 15_000;
 /** Legacy unanchored ordering jitter tolerance when `baselineIds` was never captured. */
 const LEGACY_UNANCHORED_ORDER_JITTER_MS = 1_000;
-/** Phone-clock window for reconciling duplicate optimistic copies against an already-claimed echo. */
-const DUP_CLAIMED_PHONE_WINDOW_MS = 30_000;
 /** Phone-clock window for collapsing duplicate unmatched optimistic sends (double-tap / queue race). */
 const DUP_UNMATCHED_WINDOW_MS = 3_000;
 /** Grace period before retiring an unmatched non-queued `sent` send superseded by a newer completed turn. */
@@ -86,6 +90,22 @@ const STATE_PROGRESS_RANK: Record<SendState, number> = {
   queued: 3,
   sent: 4,
 };
+
+/** Records the delivery mode of a mobile optimistic send (e.g. mid-turn `"steer"`) without mutating persisted store schema. */
+export function markMobilePendingDelivery(sendId: string, delivery: MobileSendDelivery): void {
+  if (!sendId) return;
+  mobileDeliveryBySendId.delete(sendId);
+  mobileDeliveryBySendId.set(sendId, delivery);
+  while (mobileDeliveryBySendId.size > MAX_TRACKED_MOBILE_DELIVERY_IDS) {
+    const oldest = mobileDeliveryBySendId.keys().next().value;
+    if (oldest === undefined) break;
+    mobileDeliveryBySendId.delete(oldest);
+  }
+}
+
+function resolveMobileSendDelivery(send: MobilePendingSendLike): MobileSendDelivery | undefined {
+  return send.delivery ?? mobileDeliveryBySendId.get(send.id);
+}
 
 export function isMobileSlashText(text: string): boolean {
   const t = text.trim();
@@ -245,8 +265,236 @@ export function matchMobilePendingUserText(
 
 const MOBILE_ELLIPSIS_SUFFIX_RE = /(?:\.{3,}|…)\s*$/;
 const MOBILE_COALESCED_BOUNDARY_RE = /[。！？.!?；;：:\n\r]/;
+const MOBILE_COALESCED_SENTENCE_SPLIT_RE = /([。！？；;]+)/;
+const MOBILE_COALESCED_SENTENCE_DELIM_ONLY_RE = /^[。！？；;]+$/;
 const MOBILE_MIN_ELLIPSIZED_NORM_LEN = 10;
 const MOBILE_MIN_COALESCED_NORM_LEN = 8;
+const MOBILE_MIN_EXACT_COALESCED_NORM_LEN = 2;
+
+type MobileTextSpan = readonly [number, number];
+
+function spansOverlap(a: MobileTextSpan, b: MobileTextSpan): boolean {
+  return a[0] < b[1] && b[0] < a[1];
+}
+
+function spansCoverFullRange(spans: readonly MobileTextSpan[], fullNorm: string): boolean {
+  const target = Math.max(1, fullNorm.length);
+  if (!spans.length) return false;
+  const sorted = spans.slice().sort((a, b) => a[0] - b[0]);
+  let coveredEnd = 0;
+  for (const [start, end] of sorted) {
+    while (coveredEnd < start && coveredEnd < fullNorm.length && MOBILE_COALESCED_BOUNDARY_RE.test(fullNorm[coveredEnd]!)) {
+      coveredEnd += 1;
+    }
+    if (start > coveredEnd) return false;
+    if (end > coveredEnd) coveredEnd = end;
+    if (coveredEnd >= target) return true;
+  }
+  while (coveredEnd < fullNorm.length && MOBILE_COALESCED_BOUNDARY_RE.test(fullNorm[coveredEnd]!)) {
+    coveredEnd += 1;
+  }
+  return coveredEnd >= target;
+}
+
+/**
+ * Matches a coalesced short/long mobile send against an exact newline-delimited line OR
+ * sentence-boundary punctuation (`。`/`！`/`？`/`；`/`;`) segment of `said`, preserving exact
+ * normalized offsets in `normalizeFuzzyText(said)` while keeping `MOBILE_MIN_COALESCED_NORM_LEN`
+ * for arbitrary non-delimited substring searches.
+ */
+function findExactMobileCoalescedSegmentSpan(
+  said: string,
+  targetNorm: string,
+  x: Pick<PendingSend, "text" | "pictures" | "deliveredText" | "uploadedPaths">,
+  existingSpans?: readonly MobileTextSpan[],
+): MobileTextSpan | null {
+  if (targetNorm.length < MOBILE_MIN_EXACT_COALESCED_NORM_LEN) return null;
+
+  // Pass 1: exact newline-delimited line segments (e.g. `"快点\n别改测试"`).
+  if (/[\r\n]/.test(said)) {
+    const rawLines = said
+      .split(/\r?\n+/)
+      .map((seg) => ({ raw: seg.trim(), norm: normalizeFuzzyText(seg) }))
+      .filter((seg) => seg.norm.length > 0);
+    if (rawLines.length >= 2) {
+      let offset = 0;
+      for (const seg of rawLines) {
+        const span: MobileTextSpan = [offset, offset + seg.norm.length];
+        offset += seg.norm.length;
+        if (
+          seg.norm.length >= MOBILE_MIN_EXACT_COALESCED_NORM_LEN &&
+          (seg.norm === targetNorm || matchMobilePendingUserText(seg.raw, x)) &&
+          !(existingSpans?.some((s) => spansOverlap(s, span)))
+        ) {
+          return span;
+        }
+      }
+    }
+  }
+
+  // Pass 2: exact sentence-boundary punctuation segments (e.g. `"快点。别改测试"`, `"ok; fix it"`).
+  const lines = said.split(/\r?\n+/);
+  const sentenceSegments: Array<{
+    content: string;
+    span: MobileTextSpan;
+    delim?: string;
+  }> = [];
+  let offset = 0;
+  for (const rawLine of lines) {
+    const lineNorm = normalizeFuzzyText(rawLine);
+    if (!lineNorm) continue;
+    const parts = lineNorm.split(MOBILE_COALESCED_SENTENCE_SPLIT_RE);
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i]!;
+      if (!part) continue;
+      if (MOBILE_COALESCED_SENTENCE_DELIM_ONLY_RE.test(part)) {
+        offset += part.length;
+        continue;
+      }
+      const start = offset;
+      const end = start + part.length;
+      offset = end;
+      const nextPart = parts[i + 1];
+      const delim = nextPart && MOBILE_COALESCED_SENTENCE_DELIM_ONLY_RE.test(nextPart) ? nextPart : undefined;
+      sentenceSegments.push({ content: part, span: [start, end], delim });
+    }
+  }
+  if (sentenceSegments.length >= 2) {
+    for (const seg of sentenceSegments) {
+      if (seg.content.length < MOBILE_MIN_EXACT_COALESCED_NORM_LEN) continue;
+      if (seg.content === targetNorm && !(existingSpans?.some((s) => spansOverlap(s, seg.span)))) {
+        return seg.span;
+      }
+      if (seg.delim) {
+        const withFullDelim = seg.content + seg.delim;
+        const fullDelimSpan: MobileTextSpan = [seg.span[0], seg.span[1] + seg.delim.length];
+        if (withFullDelim === targetNorm && !(existingSpans?.some((s) => spansOverlap(s, fullDelimSpan)))) {
+          return fullDelimSpan;
+        }
+        if (seg.delim.length > 1) {
+          const withOneDelim = seg.content + seg.delim[0]!;
+          const oneDelimSpan: MobileTextSpan = [seg.span[0], seg.span[1] + 1];
+          if (withOneDelim === targetNorm && !(existingSpans?.some((s) => spansOverlap(s, oneDelimSpan)))) {
+            return oneDelimSpan;
+          }
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function findUnclaimedMobileSpan(
+  hayNorm: string,
+  needleNorm: string,
+  existingSpans: readonly MobileTextSpan[] | undefined,
+  requireBoundary: boolean,
+): MobileTextSpan | null {
+  if (!hayNorm || !needleNorm || needleNorm.length >= hayNorm.length) return null;
+  let from = 0;
+  while (from <= hayNorm.length - needleNorm.length) {
+    const idx = hayNorm.indexOf(needleNorm, from);
+    if (idx < 0) return null;
+    const end = idx + needleNorm.length;
+    const candidate: MobileTextSpan = [idx, end];
+    const atStart = idx === 0;
+    const atEnd = end === hayNorm.length;
+    const prevBoundary = atStart || MOBILE_COALESCED_BOUNDARY_RE.test(hayNorm[idx - 1]!);
+    const nextBoundary = atEnd || MOBILE_COALESCED_BOUNDARY_RE.test(hayNorm[end]!);
+    const boundaryOk = !requireBoundary || atStart || atEnd || (prevBoundary && nextBoundary);
+    if (boundaryOk && !(existingSpans?.some((s) => spansOverlap(s, candidate)))) {
+      return candidate;
+    }
+    from = idx + 1;
+  }
+  return null;
+}
+
+/**
+ * Deterministic 1-to-1 span matcher for persisted `user` rows:
+ * - Full-row match claims `[0, Math.max(1, hayNorm.length)]` ONLY when no overlapping span is claimed yet.
+ * - Multi-message coalesced / ellipsized flushes claim their exact disjoint character span so distinct
+ *   merged prompts reconcile cleanly while identical consecutive sends (`"继续"` x2) NEVER double-claim
+ *   the same single persisted `user` row.
+ */
+export function matchMobilePendingUserSpan(
+  said: string,
+  x: Pick<PendingSend, "text" | "pictures" | "deliveredText" | "uploadedPaths">,
+  existingSpans?: readonly MobileTextSpan[],
+): MobileTextSpan | null {
+  const hayNorm = normalizeFuzzyText(said);
+  const fullSpan: MobileTextSpan = [0, Math.max(1, hayNorm.length)];
+  const fullFree = !(existingSpans?.some((s) => spansOverlap(s, fullSpan)));
+
+  if (fullFree && matchMobilePendingUserText(said, x)) {
+    return fullSpan;
+  }
+
+  if (!said || isMobileSlashText(x.text) || !hayNorm) return null;
+
+  const strippedSent = stripMediaAttachmentsFromUserText(x.text).text;
+  const candidates: string[] = [];
+  for (const c of [x.text, x.deliveredText, strippedSent]) {
+    if (typeof c === "string" && c.trim().length > 0 && !candidates.includes(c)) {
+      candidates.push(c);
+    }
+  }
+
+  for (const cand of candidates) {
+    const trimmed = cand.trim();
+    if (MOBILE_ELLIPSIS_SUFFIX_RE.test(trimmed)) {
+      const prefixNorm = normalizeFuzzyText(trimmed.replace(MOBILE_ELLIPSIS_SUFFIX_RE, "").trim());
+      if (prefixNorm.length >= MOBILE_MIN_ELLIPSIZED_NORM_LEN) {
+        if (hayNorm === prefixNorm && fullFree) return fullSpan;
+        const span = findUnclaimedMobileSpan(hayNorm, prefixNorm, existingSpans, false);
+        if (span && (span[0] === 0 || MOBILE_COALESCED_BOUNDARY_RE.test(hayNorm[span[0] - 1]!))) {
+          return span;
+        }
+      }
+    }
+
+    const targetNorm = normalizeFuzzyText(cand);
+    if (!targetNorm) continue;
+
+    const exactSegmentSpan = findExactMobileCoalescedSegmentSpan(said, targetNorm, x, existingSpans);
+    if (exactSegmentSpan) return exactSegmentSpan;
+
+    if (targetNorm.length >= MOBILE_MIN_COALESCED_NORM_LEN) {
+      const span = findUnclaimedMobileSpan(hayNorm, targetNorm, existingSpans, true);
+      if (span) return span;
+    }
+  }
+
+  return null;
+}
+
+function samePendingPayload(a: PendingSend, b: PendingSend): boolean {
+  const aPics = a.pictures?.length ?? 0;
+  const bPics = b.pictures?.length ?? 0;
+  if (aPics !== bPics) return false;
+  if (!a.text.trim() && !b.text.trim() && aPics > 0) {
+    return (a.pictures ?? []).every((uri, idx) => uri === b.pictures?.[idx]);
+  }
+  return matchMobilePendingUserText(a.text, b) && matchMobilePendingUserText(b.text, a);
+}
+
+function sameBaselineSnapshot(a: PendingSend, b: PendingSend): boolean {
+  if (!Array.isArray(a.baselineIds) || !Array.isArray(b.baselineIds)) return false;
+  if (a.baselineIds.length !== b.baselineIds.length) return false;
+  for (let i = 0; i < a.baselineIds.length; i += 1) {
+    if (a.baselineIds[i] !== b.baselineIds[i]) return false;
+  }
+  return true;
+}
+
+function hasServerSendWatermark(x: PendingSend): boolean {
+  return (
+    (typeof x.baselinePos === "number" && Number.isFinite(x.baselinePos)) ||
+    Boolean(x.baselineEventId) ||
+    (typeof x.hostTs === "number" && Number.isFinite(x.hostTs) && x.hostTs > 0)
+  );
+}
 
 /**
  * Matches a pending send (or TUI-ellipsized preview ending in `...`/`…`) that was concatenated
@@ -274,21 +522,13 @@ export function matchMobilePendingMergedUserText(
   }
 
   const targetNorm = normalizeFuzzyText(x.text);
-  if (targetNorm.length < MOBILE_MIN_COALESCED_NORM_LEN) return false;
+  if (!targetNorm) return false;
 
-  if (said.includes("\n")) {
-    const segments = said
-      .split(/\n+/)
-      .map((seg) => seg.trim())
-      .filter(Boolean);
-    if (segments.length >= 2) {
-      for (const seg of segments) {
-        if (normalizeFuzzyText(seg) === targetNorm || matchMobilePendingUserText(seg, x)) {
-          return true;
-        }
-      }
-    }
+  if (findExactMobileCoalescedSegmentSpan(said, targetNorm, x)) {
+    return true;
   }
+
+  if (targetNorm.length < MOBILE_MIN_COALESCED_NORM_LEN) return false;
 
   // Same-line concatenation without newline (e.g. Antigravity flushing `M1。M2` into one user_message).
   if (hayNorm.length > targetNorm.length) {
@@ -564,6 +804,7 @@ export function reconcileMobilePendingSends(
   const drop: string[] = [];
   const dropSet = new Set<string>();
   const markDrop = (id: string) => {
+    mobileDeliveryBySendId.delete(id);
     if (!dropSet.has(id)) {
       dropSet.add(id);
       drop.push(id);
@@ -574,15 +815,34 @@ export function reconcileMobilePendingSends(
   const echoAt = new Map<string, number>();
   const index = new Map(rows.map((r, i) => [r.id, i]));
   const claimed = new Set<number>();
+  const claimedSpansByRow = new Map<number, MobileTextSpan[]>();
+  const recordRowClaim = (rowIdx: number, span: MobileTextSpan, fullNorm: string) => {
+    const list = claimedSpansByRow.get(rowIdx);
+    if (list) list.push(span);
+    else claimedSpansByRow.set(rowIdx, [span]);
+    if (spansCoverFullRange(claimedSpansByRow.get(rowIdx)!, fullNorm)) {
+      claimed.add(rowIdx);
+    }
+  };
   const skewSamples: number[] = [];
 
   for (const x of sends) {
     const i = x.echo ? index.get(x.echo) : undefined;
     if (i !== undefined && rowMatchesPendingEcho(x, rows[i]!)) {
-      claimed.add(i);
+      const r = rows[i]!;
+      if (r.type === "user") {
+        const span = matchMobilePendingUserSpan(r.text ?? "", x, claimedSpansByRow.get(i));
+        if (span) {
+          recordRowClaim(i, span, normalizeFuzzyText(r.text ?? ""));
+        } else {
+          claimed.add(i);
+        }
+      } else {
+        claimed.add(i);
+      }
       if (!echoes.has(x.echo!)) echoes.set(x.echo!, x);
       echoAt.set(x.id, i);
-      const rTs = rows[i]!.ts ?? 0;
+      const rTs = r.ts ?? 0;
       if (rTs > 0 && x.ts > 0) skewSamples.push(x.ts - rTs);
     }
   }
@@ -609,10 +869,15 @@ export function reconcileMobilePendingSends(
     const lastBaselineIdx = baselineSet ? findLastBaselineRowIndex(rows, baselineSet) : -1;
     const baselineEventIdIdx = findEventIdRowIndex(rows, x.baselineEventId);
 
-    const hitIdx = users.findIndex(
-      ({ r, i }) =>
-        !claimed.has(i) &&
-        canMatchPendingCandidateRow({
+    // Deterministic 1-to-1 row & non-overlapping span claiming: merged multi-message rows
+    // claim disjoint character spans while identical consecutive sends NEVER double-claim one row.
+    let matchedRowIdx = -1;
+    let matchedSpan: MobileTextSpan | null = null;
+    let matchedFullNorm = "";
+    for (const { r, i } of users) {
+      if (claimed.has(i)) continue;
+      if (
+        !canMatchPendingCandidateRow({
           send: x,
           rows,
           rowIdx: i,
@@ -621,45 +886,16 @@ export function reconcileMobilePendingSends(
           baselineEventIdIdx,
           agentStatus: agent.status,
           inferredSkewMs,
-        }) &&
-        (matchMobilePendingUserText(r.text ?? "", x) || matchMobilePendingMergedUserText(r.text ?? "", x)),
-    );
-    let matchedRowIdx = hitIdx >= 0 ? users[hitIdx]!.i : -1;
-
-    if (matchedRowIdx < 0) {
-      // Broadened duplicate-claim reconciliation: covers ALL non-failed states (`sending`/`sent`/`queued`/`uncertain`)
-      // and matches via server `baselinePos`/`baselineEventId`/`hostTs`, client baseline position, phone-to-phone claimer ts, or skew-adjusted row ts.
-      const dupClaimed = users.find(({ r, i }) => {
-        if (!claimed.has(i)) return false;
-        if (baselineSet?.has(r.id)) return false;
-        if (x.baselineEventId && r.id === x.baselineEventId) return false;
-        const rPos = parseMobileRowPosRange(r).start;
-        if (typeof x.baselinePos === "number" && Number.isFinite(x.baselinePos) && rPos !== null) {
-          if (rPos <= x.baselinePos) return false;
-        }
-        if (!matchMobilePendingUserText(r.text ?? "", x) && !matchMobilePendingMergedUserText(r.text ?? "", x)) {
-          return false;
-        }
-        const postServerWatermark =
-          (typeof x.baselinePos === "number" && Number.isFinite(x.baselinePos) && rPos !== null && rPos > x.baselinePos) ||
-          (baselineEventIdIdx >= 0 && i > baselineEventIdIdx);
-        const postBaseline =
-          postServerWatermark ||
-          (Array.isArray(x.baselineIds) && x.baselineIds.length === 0) ||
-          (lastBaselineIdx >= 0 && i > lastBaselineIdx) ||
-          (baselineSet !== undefined && x.state !== "queued");
-        if (postBaseline) return true;
-        const claimer = echoes.get(r.id);
-        if (claimer && Math.abs(claimer.ts - x.ts) <= DUP_CLAIMED_PHONE_WINDOW_MS) return true;
-        const rTs = r.ts ?? 0;
-        const effSendTs = typeof x.hostTs === "number" && Number.isFinite(x.hostTs) && x.hostTs > 0 ? x.hostTs : x.ts - inferredSkewMs;
-        return rTs === 0 || Math.abs(rTs - effSendTs) <= LEGACY_UNANCHORED_ECHO_WINDOW_MS;
-      });
-      if (dupClaimed) {
-        echoAt.set(x.id, dupClaimed.i);
-        patches.push({ id: x.id, patch: { echo: dupClaimed.r.id, state: "sent", error: undefined } });
+        })
+      ) {
         continue;
       }
+      const span = matchMobilePendingUserSpan(r.text ?? "", x, claimedSpansByRow.get(i));
+      if (!span) continue;
+      matchedRowIdx = i;
+      matchedSpan = span;
+      matchedFullNorm = normalizeFuzzyText(r.text ?? "");
+      break;
     }
 
     if (matchedRowIdx < 0 && isSlash) {
@@ -682,7 +918,11 @@ export function reconcileMobilePendingSends(
 
     if (matchedRowIdx < 0) continue;
     const hitRow = rows[matchedRowIdx]!;
-    claimed.add(matchedRowIdx);
+    if (matchedSpan) {
+      recordRowClaim(matchedRowIdx, matchedSpan, matchedFullNorm);
+    } else {
+      claimed.add(matchedRowIdx);
+    }
     if (!echoes.has(hitRow.id)) echoes.set(hitRow.id, x);
     echoAt.set(x.id, matchedRowIdx);
     patches.push({ id: x.id, patch: { echo: hitRow.id, state: "sent", error: undefined } });
@@ -757,18 +997,34 @@ export function reconcileMobilePendingSends(
       continue;
     }
 
-    // Collapse accidental duplicate unmatched non-failed pending sends (same text & picture count, including image-only).
+    // Collapse accidental duplicate optimistic copies (double-tap / in-flight retry race) while
+    // NEVER letting a distinct user send (queued, server-watermarked, >DUP_UNMATCHED_WINDOW_MS apart,
+    // or sent after `rowId` entered baseline) get swallowed by an already-claimed row.
     if (x.state !== "failed") {
+      const xHasServerWatermark = hasServerSendWatermark(x);
+      if (x.state !== "queued" && !xHasServerWatermark) {
+        const isUnconfirmedCopy = x.state === "sending" || x.state === "uncertain";
+        let dupOfClaimed = false;
+        for (const [rowId, claimer] of echoes.entries()) {
+          if (x.baselineIds?.includes(rowId)) continue;
+          if (!samePendingPayload(x, claimer)) continue;
+          if (Math.abs(x.ts - claimer.ts) > DUP_UNMATCHED_WINDOW_MS) continue;
+          if (isUnconfirmedCopy || sameBaselineSnapshot(x, claimer)) {
+            dupOfClaimed = true;
+            break;
+          }
+        }
+        if (dupOfClaimed) {
+          markDrop(x.id);
+          continue;
+        }
+      }
+
       const dupIdx = shown.findIndex((prev) => {
         if (prev.state === "failed") return false;
+        if (xHasServerWatermark && hasServerSendWatermark(prev)) return false;
         if (Math.abs(x.ts - prev.ts) > DUP_UNMATCHED_WINDOW_MS) return false;
-        const prevPics = prev.pictures?.length ?? 0;
-        const xPics = x.pictures?.length ?? 0;
-        if (prevPics !== xPics) return false;
-        if (!x.text.trim() && !prev.text.trim() && xPics > 0) {
-          return (prev.pictures ?? []).every((uri, idx) => uri === x.pictures?.[idx]);
-        }
-        return matchMobilePendingUserText(x.text, prev) && matchMobilePendingUserText(prev.text, x);
+        return samePendingPayload(x, prev);
       });
       if (dupIdx >= 0) {
         const prev = shown[dupIdx]!;
@@ -849,8 +1105,52 @@ export interface InterleaveRowLike {
   items?: readonly { id: string; result?: unknown; orphaned?: boolean; call?: { pos?: string } }[];
   entries?: readonly { kind: string; id?: string; item?: { id: string } }[];
   streamingThinking?: boolean;
+  partial?: boolean;
   result?: unknown;
   orphaned?: boolean;
+}
+
+/**
+ * True when `insertAt` sits mid-turn inside an open, unfinished turn (i.e. the most recent
+ * substantive row before `insertAt` is a `user` turn, live thinking/tool activity, or a partial
+ * streaming `assistant` reply rather than a completed `assistant` reply, `turn_end`, or `session_cleared`).
+ */
+function isMidTurnMobileBaseline(rows: readonly InterleaveRowLike[], insertAt: number): boolean {
+  if (insertAt <= 0) return false;
+  for (let j = Math.min(insertAt - 1, rows.length - 1); j >= 0; j -= 1) {
+    const r = rows[j]!;
+    if (
+      r.type === "system" ||
+      r.type === "model_switch" ||
+      r.type === "compact_notice" ||
+      r.type === "command_result"
+    ) {
+      continue;
+    }
+    if (r.type === "turn_end" || r.type === "session_cleared") return false;
+    if (r.type === "assistant") return Boolean(r.partial);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Anchors a mid-turn `delivery === "steer"` (or waiting) send at the end of the open turn it was
+ * injected into (aligned with Desktop `advanceDesktopSteerPastOpenTurn`) so the steer bubble never
+ * jumps above Turn 1's reply and teleports on echo.
+ */
+function advanceMobileSteerPastOpenTurn(rows: readonly InterleaveRowLike[], insertAt: number): number {
+  for (let i = insertAt; i < rows.length; i += 1) {
+    const r = rows[i]!;
+    if (r.type === "user" || r.type === "session_cleared") break;
+    if (r.type === "turn_end") return i + 1;
+  }
+  for (let i = insertAt; i < rows.length; i += 1) {
+    const r = rows[i]!;
+    if (r.type === "user" || r.type === "session_cleared") return i;
+    if (r.type === "assistant" && !r.partial) return i + 1;
+  }
+  return rows.length;
 }
 
 /**
@@ -866,7 +1166,7 @@ export interface InterleaveRowLike {
  */
 export function interleaveMobilePendingSends<R extends InterleaveRowLike>(args: {
   interleaved: readonly R[];
-  shown: readonly PendingSend[];
+  shown: readonly MobilePendingSendLike[];
   echoes: ReadonlyMap<string, PendingSend>;
   rowTimestamp: (row: R) => number;
   toPendingRow: (send: PendingSend) => R;
@@ -907,16 +1207,43 @@ export function interleaveMobilePendingSends<R extends InterleaveRowLike>(args: 
   const inferredSkewMs = skewSamples.length > 0 ? estimateHostClockSkewMs(skewSamples) : fallbackOffset;
 
   // Final render-layer hard invariant: NEVER emit a non-failed pending send if an unclaimed
-  // post-watermark persisted `user` row with the same normalized message (post-attachment-strip)
-  // already exists in `interleaved` (clock-skew-independent), while preserving intentional
-  // repeated sends (e.g. two queued "继续" messages where only one has landed so far).
+  // post-watermark persisted `user` row (or disjoint span of a coalesced row) with the same
+  // normalized message already exists in `interleaved` (1-to-1 claim, clock-skew-independent),
+  // while preserving intentional repeated sends (e.g. two `"继续"` messages where only 1 has echoed).
   const echoedRowIds = new Set<string>();
   const echoedSendIds = new Set<string>();
+  const echoBySendId = new Map<string, PendingSend>();
   for (const [rowId, send] of echoes.entries()) {
     echoedRowIds.add(rowId);
     echoedSendIds.add(send.id);
+    if (!echoBySendId.has(send.id)) echoBySendId.set(send.id, send);
   }
   const consumedUnclaimedRows = new Set<number>();
+  const consumedSpansByRow = new Map<number, MobileTextSpan[]>();
+  const recordRenderClaim = (rowIdx: number, span: MobileTextSpan, fullNorm: string) => {
+    const list = consumedSpansByRow.get(rowIdx);
+    if (list) list.push(span);
+    else consumedSpansByRow.set(rowIdx, [span]);
+    if (spansCoverFullRange(consumedSpansByRow.get(rowIdx)!, fullNorm)) {
+      consumedUnclaimedRows.add(rowIdx);
+    }
+  };
+  for (let i = 0; i < interleaved.length; i += 1) {
+    const r = interleaved[i]!;
+    if (r.type !== "user") continue;
+    const rowAlreadyEchoed =
+      echoedRowIds.has(r.id) || (r.eventId !== undefined && echoedRowIds.has(r.eventId)) || echoedSendIds.has(r.id);
+    if (!rowAlreadyEchoed) continue;
+    const claimer = echoes.get(r.id) ?? (r.eventId ? echoes.get(r.eventId) : undefined) ?? echoBySendId.get(r.id);
+    if (claimer) {
+      const span = matchMobilePendingUserSpan(r.text ?? "", claimer, consumedSpansByRow.get(i));
+      if (span) {
+        recordRenderClaim(i, span, normalizeFuzzyText(r.text ?? ""));
+        continue;
+      }
+    }
+    consumedUnclaimedRows.add(i);
+  }
 
   const dedupedShown = shown.filter((s) => {
     if (s.state === "failed") return true;
@@ -939,6 +1266,7 @@ export function interleaveMobilePendingSends<R extends InterleaveRowLike>(args: 
       for (let i = startIdx; i < interleaved.length; i += 1) {
         const r = interleaved[i]!;
         if (r.type !== "user") continue;
+        if (consumedUnclaimedRows.has(i)) continue;
         if (baselineSet && rowTouchesBaseline(r, baselineSet)) continue;
         if (s.baselineEventId && (r.id === s.baselineEventId || r.eventId === s.baselineEventId)) continue;
         if (hasServerBaselinePos) {
@@ -952,21 +1280,10 @@ export function interleaveMobilePendingSends<R extends InterleaveRowLike>(args: 
             continue;
           }
         }
-        if (!matchMobilePendingUserText(r.text ?? "", s) && !matchMobilePendingMergedUserText(r.text ?? "", s)) {
-          continue;
-        }
-        const rowAlreadyEchoed =
-          echoedRowIds.has(r.id) || (r.eventId !== undefined && echoedRowIds.has(r.eventId)) || echoedSendIds.has(r.id);
-        if (!rowAlreadyEchoed && !consumedUnclaimedRows.has(i)) {
-          consumedUnclaimedRows.add(i);
+        const span = matchMobilePendingUserSpan(r.text ?? "", s, consumedSpansByRow.get(i));
+        if (span) {
+          recordRenderClaim(i, span, normalizeFuzzyText(r.text ?? ""));
           return false;
-        }
-        // Also collapse non-queued duplicate optimistic copies of an already-echoed row within phone window.
-        if (rowAlreadyEchoed && s.state !== "queued") {
-          const claimer = echoes.get(r.id) ?? (r.eventId ? echoes.get(r.eventId) : undefined);
-          if (!claimer || Math.abs(s.ts - claimer.ts) <= DUP_CLAIMED_PHONE_WINDOW_MS) {
-            return false;
-          }
         }
       }
       if (baselineSet !== undefined || baseEventIdx >= 0) {
@@ -979,7 +1296,7 @@ export function interleaveMobilePendingSends<R extends InterleaveRowLike>(args: 
       }
     }
 
-    // Host-clock (`hostTs`) or legacy unanchored fallback: check clock-skew-adjusted window.
+    // Host-clock (`hostTs`) or legacy unanchored fallback: check clock-skew-adjusted window (strictly 1-to-1).
     const hasHostTs = typeof s.hostTs === "number" && Number.isFinite(s.hostTs) && s.hostTs > 0;
     const effSendTs = hasHostTs ? s.hostTs! : s.ts - inferredSkewMs;
     for (let i = interleaved.length - 1; i >= 0; i -= 1) {
@@ -987,15 +1304,11 @@ export function interleaveMobilePendingSends<R extends InterleaveRowLike>(args: 
       if (r.type !== "user") continue;
       if (consumedUnclaimedRows.has(i)) continue;
       const rTs = rowTimestamp(r);
-      const rowAlreadyEchoed =
-        echoedRowIds.has(r.id) || (r.eventId !== undefined && echoedRowIds.has(r.eventId)) || echoedSendIds.has(r.id);
       if (rTs > 0 && Math.abs(rTs - effSendTs) <= LEGACY_UNANCHORED_ECHO_WINDOW_MS) {
-        if (matchMobilePendingUserText(r.text ?? "", s) || matchMobilePendingMergedUserText(r.text ?? "", s)) {
-          if (!rowAlreadyEchoed) {
-            consumedUnclaimedRows.add(i);
-            return false;
-          }
-          if (s.state !== "queued") return false;
+        const span = matchMobilePendingUserSpan(r.text ?? "", s, consumedSpansByRow.get(i));
+        if (span) {
+          recordRenderClaim(i, span, normalizeFuzzyText(r.text ?? ""));
+          return false;
         }
       }
     }
@@ -1115,6 +1428,13 @@ export function interleaveMobilePendingSends<R extends InterleaveRowLike>(args: 
           break;
         }
       }
+    }
+
+    if (
+      (resolveMobileSendDelivery(send) === "steer" || Boolean(send.waiting)) &&
+      isMidTurnMobileBaseline(interleaved, insertAt)
+    ) {
+      insertAt = advanceMobileSteerPastOpenTurn(interleaved, insertAt);
     }
 
     const clamped = Math.max(minInsertAt, Math.min(interleaved.length, insertAt));

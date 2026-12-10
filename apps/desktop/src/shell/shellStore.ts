@@ -1,7 +1,7 @@
 import type { HerdrDoc, SpaceInfo, SubSession } from "@herdr-pocket/protocol";
 import { browserSpacesStore, ensureUserBrowserSpaceForWebTab } from "../lib/browserSpaces";
 import { logAction } from "../lib/log";
-import { allAgents, createStore, liveStore } from "../lib/store";
+import { createStore, getAgentByKeyIndex, liveStore } from "../lib/store";
 import { registerWorkspaceSection, scheduleWorkspacePersist } from "../lib/workspacePersist";
 import type { SettingsSection } from "../views/SettingsView";
 import { herdrRootToSplitNode, splitNodeToHerdrRoot, syncedHerdrTabId } from "./herdrDoc";
@@ -11,9 +11,12 @@ import {
   equalizeSplitWeights,
   findLeaf,
   findPaneInDirection,
+  getSplitTreeDepth,
   insertSplitLeaf,
   listLeaves,
   makeSplitId,
+  MAX_SPLIT_DEPTH,
+  MAX_SPLIT_LEAVES_PER_TAB,
   moveSplitLeaf,
   normalizeSplitNode,
   parsePersistedSplitState,
@@ -44,9 +47,12 @@ export {
   equalizeSplitWeights,
   findLeaf,
   findPaneInDirection,
+  getSplitTreeDepth,
   insertSplitLeaf,
   listLeaves,
   makeSplitId,
+  MAX_SPLIT_DEPTH,
+  MAX_SPLIT_LEAVES_PER_TAB,
   moveSplitLeaf,
   normalizeSplitNode,
   parsePersistedSplitState,
@@ -191,13 +197,45 @@ export interface AgentSpaceRef {
 }
 
 export const ALL_SPACES_KEY = "__all__";
+/** Hard upper bound on open desktop tabs so burst opens (e.g. rapid Cmd+T) stay bounded in React & localStorage. */
+export const MAX_OPEN_TABS = 200;
 const MAX_SPACE_NAV_HISTORY = 64;
+const MAX_PANEL_BY_SPACE_ENTRIES = 128;
+const MAX_FOCUS_HISTORY_PER_TAB = MAX_SPLIT_LEAVES_PER_TAB * 2;
 
 const focusHistoryByTab = new Map<string, string[]>();
 
 function recordPaneFocus(tabId: string, paneId: string): void {
   const prev = focusHistoryByTab.get(tabId) ?? [];
-  focusHistoryByTab.set(tabId, [...prev.filter((x) => x !== paneId), paneId]);
+  const next = [...prev.filter((x) => x !== paneId), paneId];
+  focusHistoryByTab.set(tabId, next.length > MAX_FOCUS_HISTORY_PER_TAB ? next.slice(-MAX_FOCUS_HISTORY_PER_TAB) : next);
+}
+
+function pruneStaleFocusHistory(tabs: readonly ShellTab[]): void {
+  if (focusHistoryByTab.size === 0) return;
+  const liveIds = new Set<string>();
+  for (const t of tabs) liveIds.add(t.id);
+  for (const key of focusHistoryByTab.keys()) {
+    if (!liveIds.has(key)) focusHistoryByTab.delete(key);
+  }
+}
+
+function prunePanelBySpace(
+  panelBySpace: Record<string, PanelId | null> | undefined,
+  keepKeys?: ReadonlySet<string>,
+): Record<string, PanelId | null> {
+  if (!panelBySpace) return {};
+  const entries = Object.entries(panelBySpace);
+  if (entries.length <= MAX_PANEL_BY_SPACE_ENTRIES) return panelBySpace;
+  const kept: Record<string, PanelId | null> = {};
+  const overflowStart = entries.length - MAX_PANEL_BY_SPACE_ENTRIES;
+  for (let i = 0; i < entries.length; i += 1) {
+    const [k, v] = entries[i]!;
+    if (k === ALL_SPACES_KEY || keepKeys?.has(k) || i >= overflowStart) {
+      kept[k] = v;
+    }
+  }
+  return kept;
 }
 
 function pushSpaceNavHistory(
@@ -258,10 +296,7 @@ export function resolveAgentSpaceKey(
 }
 
 function makeLiveAgentLookup(): (agentKey: string) => AgentSpaceRef | undefined {
-  const byKey = new Map<string, AgentSpaceRef>();
-  for (const a of allAgents(liveStore.get().agents)) {
-    byKey.set(a.key, a);
-  }
+  const byKey = getAgentByKeyIndex(liveStore.get().agents);
   return (k) => byKey.get(k);
 }
 
@@ -645,16 +680,62 @@ function isValidPersistedTab(rawTab: unknown): rawTab is ShellTab {
   }
 }
 
+function isTabPinned(tab: ShellTab): boolean {
+  if ((tab.kind === "web" || tab.kind === "ai-browser") && tab.globalPinned) return true;
+  if (!tab.split) return false;
+  return tabLeaves(tab).some(
+    (leaf) => (leaf.content.kind === "web" || leaf.content.kind === "ai-browser") && Boolean(leaf.content.globalPinned),
+  );
+}
+
+const EMPTY_REMOVED_TAB_IDS: ReadonlySet<string> = new Set();
+
+function pruneTabsToCap(
+  tabs: ShellTab[],
+  activeId: string | null | undefined,
+  maxTabs = MAX_OPEN_TABS,
+): { tabs: ShellTab[]; removedIds: ReadonlySet<string> } {
+  if (tabs.length <= maxTabs) {
+    return { tabs, removedIds: EMPTY_REMOVED_TAB_IDS };
+  }
+  const excess = tabs.length - maxTabs;
+  const removed = new Set<string>();
+  // Pass 1: evict oldest inactive, unpinned, non-active tabs first.
+  for (let i = 0; i < tabs.length && removed.size < excess; i += 1) {
+    const t = tabs[i]!;
+    if (t.id === activeId || isTabPinned(t)) continue;
+    removed.add(t.id);
+  }
+  // Pass 2: if pinned tabs alone still exceed maxTabs, evict oldest non-active tabs so the cap holds strictly.
+  for (let i = 0; i < tabs.length && removed.size < excess; i += 1) {
+    const t = tabs[i]!;
+    if (t.id === activeId || removed.has(t.id)) continue;
+    removed.add(t.id);
+  }
+  if (removed.size === 0) {
+    return { tabs, removedIds: EMPTY_REMOVED_TAB_IDS };
+  }
+  return {
+    tabs: tabs.filter((t) => !removed.has(t.id)),
+    removedIds: removed,
+  };
+}
+
 function normalizePersistedShellState(rawInput: unknown): PersistedShellState | null {
   if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return null;
   const raw = rawInput as Partial<ShellState>;
   if (!Array.isArray(raw.tabs)) return null;
-  const tabs = raw.tabs.filter(isValidPersistedTab).map(normalizePersistedTab);
-  const activeBySpace =
-    raw.activeBySpace && typeof raw.activeBySpace === "object" && !Array.isArray(raw.activeBySpace)
-      ? raw.activeBySpace
-      : {};
+  const parsedTabs = raw.tabs.filter(isValidPersistedTab).map(normalizePersistedTab);
+  const { tabs } = pruneTabsToCap(parsedTabs, typeof raw.active === "string" ? raw.active : null, MAX_OPEN_TABS);
   const validTabIds = new Set(tabs.map((t) => t.id));
+  const activeBySpace: Record<string, string | null> = {};
+  if (raw.activeBySpace && typeof raw.activeBySpace === "object" && !Array.isArray(raw.activeBySpace)) {
+    for (const [k, v] of Object.entries(raw.activeBySpace)) {
+      if (v === null || (typeof v === "string" && validTabIds.has(v))) {
+        activeBySpace[k] = v;
+      }
+    }
+  }
   const navHistoryBySpace: Record<string, string[]> = {};
   if (raw.navHistoryBySpace && typeof raw.navHistoryBySpace === "object" && !Array.isArray(raw.navHistoryBySpace)) {
     for (const [k, v] of Object.entries(raw.navHistoryBySpace)) {
@@ -677,14 +758,18 @@ function normalizePersistedShellState(rawInput: unknown): PersistedShellState | 
     raw.panel === "files" || raw.panel === "git" || raw.panel === "assistant"
       ? raw.panel
       : null;
-  const panelBySpace: Record<string, PanelId | null> = {};
+  const rawPanelBySpace: Record<string, PanelId | null> = {};
   if (raw.panelBySpace && typeof raw.panelBySpace === "object" && !Array.isArray(raw.panelBySpace)) {
     for (const [k, v] of Object.entries(raw.panelBySpace)) {
       if (v === null || v === "files" || v === "git" || v === "assistant") {
-        panelBySpace[k] = v;
+        rawPanelBySpace[k] = v;
       }
     }
   }
+  const panelBySpace = prunePanelBySpace(
+    rawPanelBySpace,
+    typeof raw.selectedSpace === "string" ? new Set([raw.selectedSpace]) : undefined,
+  );
   return {
     tabs,
     active: tabs.some((t) => t.id === raw.active) ? raw.active! : (tabs[0]?.id ?? null),
@@ -841,7 +926,79 @@ registerWorkspaceSection("shellState", {
   },
 });
 
-const set = shellStore.set;
+function enforceOpenTabsCap(state: ShellState): ShellState {
+  if (state.tabs.length <= MAX_OPEN_TABS) return state;
+  const pruned = pruneTabsToCap(state.tabs, state.active, MAX_OPEN_TABS);
+  if (pruned.removedIds.size === 0) return state;
+  for (const id of pruned.removedIds) focusHistoryByTab.delete(id);
+  const cleanedActiveBySpace: Record<string, string | null> = {};
+  for (const [k, v] of Object.entries(state.activeBySpace)) {
+    if (v === null || !pruned.removedIds.has(v)) cleanedActiveBySpace[k] = v;
+  }
+  let cleanedPeekReturn = state.peekReturnByTab;
+  if (state.peekReturnByTab) {
+    let peekChanged = false;
+    const nextPeek: Record<string, string> = {};
+    for (const [k, v] of Object.entries(state.peekReturnByTab)) {
+      if (pruned.removedIds.has(k) || pruned.removedIds.has(v)) {
+        peekChanged = true;
+      } else {
+        nextPeek[k] = v;
+      }
+    }
+    if (peekChanged) cleanedPeekReturn = nextPeek;
+  }
+  return {
+    ...state,
+    tabs: pruned.tabs,
+    activeBySpace: cleanedActiveBySpace,
+    navHistoryBySpace: removeTabIdsFromNavHistory(state.navHistoryBySpace, pruned.removedIds),
+    ...(cleanedPeekReturn !== state.peekReturnByTab ? { peekReturnByTab: cleanedPeekReturn } : {}),
+  };
+}
+
+const set: typeof shellStore.set = (patch) => {
+  if (typeof patch === "function") {
+    shellStore.set((prev) => {
+      const next = patch(prev);
+      if (Object.is(next, prev)) return prev;
+      const bounded = enforceOpenTabsCap(next);
+      if (bounded.tabs !== prev.tabs && focusHistoryByTab.size > bounded.tabs.length) {
+        pruneStaleFocusHistory(bounded.tabs);
+      }
+      return bounded;
+    });
+    return;
+  }
+  if (patch.tabs && patch.tabs.length > MAX_OPEN_TABS) {
+    const cur = shellStore.get();
+    const nextActive = patch.active !== undefined ? patch.active : cur.active;
+    const pruned = pruneTabsToCap(patch.tabs, nextActive, MAX_OPEN_TABS);
+    if (pruned.removedIds.size > 0) {
+      for (const id of pruned.removedIds) focusHistoryByTab.delete(id);
+      const baseNav = patch.navHistoryBySpace !== undefined ? patch.navHistoryBySpace : cur.navHistoryBySpace;
+      const baseActiveBySpace = patch.activeBySpace !== undefined ? patch.activeBySpace : cur.activeBySpace;
+      const cleanedActiveBySpace: Record<string, string | null> = {};
+      for (const [k, v] of Object.entries(baseActiveBySpace)) {
+        if (v === null || !pruned.removedIds.has(v)) cleanedActiveBySpace[k] = v;
+      }
+      shellStore.set({
+        ...patch,
+        tabs: pruned.tabs,
+        activeBySpace: cleanedActiveBySpace,
+        navHistoryBySpace: removeTabIdsFromNavHistory(baseNav, pruned.removedIds),
+      });
+      if (focusHistoryByTab.size > pruned.tabs.length) {
+        pruneStaleFocusHistory(pruned.tabs);
+      }
+      return;
+    }
+  }
+  shellStore.set(patch);
+  if (patch.tabs && focusHistoryByTab.size > patch.tabs.length) {
+    pruneStaleFocusHistory(patch.tabs);
+  }
+};
 
 function spacePanelTransition(
   s: ShellState,
@@ -853,7 +1010,10 @@ function spacePanelTransition(
   const prevScope = s.selectedSpace ?? ALL_SPACES_KEY;
   const nextScope = nextSpace ?? ALL_SPACES_KEY;
   const savedPanel: PanelId | null = s.panel === "subagent" ? null : s.panel;
-  const panelBySpace: Record<string, PanelId | null> = { ...(s.panelBySpace ?? {}), [prevScope]: savedPanel };
+  const panelBySpace = prunePanelBySpace(
+    { ...(s.panelBySpace ?? {}), [prevScope]: savedPanel },
+    new Set([prevScope, nextScope]),
+  );
   return {
     panel: panelBySpace[nextScope] ?? null,
     panelBySpace,
@@ -2185,6 +2345,7 @@ export function splitTabPane(
       weight: 1,
       content,
     });
+    if (nextRoot === root) return s;
     inserted = true;
     logAction("ui", "ui.split.open", {
       direction,
@@ -2547,6 +2708,7 @@ export function mergeTabIntoSplit(
     const toLeaves = listLeaves(toRoot);
     const anchorId = targetPaneId && toLeaves.some((l) => l.id === targetPaneId) ? targetPaneId : focusedLeafOfTab(toTab).id;
     const nextToRoot = insertSplitLeaf(toRoot, anchorId, direction, { ...insertLeaf });
+    if (nextToRoot === toRoot) return s;
     recordPaneFocus(toTabId, insertLeaf.id);
 
     const nextTabs: ShellTab[] = [];
@@ -2593,9 +2755,12 @@ export function closeTabsForSpace(
       }
       return true;
     });
+    for (const rid of removedIds) focusHistoryByTab.delete(rid);
     const selectedSpace = s.selectedSpace === spaceKey ? null : s.selectedSpace;
     const nextBySpace = { ...s.activeBySpace };
     delete nextBySpace[spaceKey];
+    const nextPanelBySpace = { ...(s.panelBySpace ?? {}) };
+    delete nextPanelBySpace[spaceKey];
     const nextNavHistory = removeTabIdsFromNavHistory(s.navHistoryBySpace, removedIds);
     delete nextNavHistory[spaceKey];
     const nextPeekReturn = { ...(s.peekReturnByTab ?? {}) };
@@ -2610,6 +2775,7 @@ export function closeTabsForSpace(
       active,
       selectedSpace,
       activeBySpace: nextBySpace,
+      panelBySpace: nextPanelBySpace,
       navHistoryBySpace: nextNavHistory,
       peekReturnByTab: nextPeekReturn,
     };
@@ -2678,7 +2844,7 @@ export function togglePanel(id: PanelId): void {
     return {
       ...s,
       panel: nextPanel,
-      panelBySpace: { ...(s.panelBySpace ?? {}), [scope]: nextPanel },
+      panelBySpace: prunePanelBySpace({ ...(s.panelBySpace ?? {}), [scope]: nextPanel }, new Set([scope])),
     };
   });
 }
@@ -2689,7 +2855,9 @@ export function showPanel(id: PanelId | null): void {
     return {
       ...s,
       panel: id,
-      ...(id !== "subagent" ? { panelBySpace: { ...(s.panelBySpace ?? {}), [scope]: id } } : {}),
+      ...(id !== "subagent"
+        ? { panelBySpace: prunePanelBySpace({ ...(s.panelBySpace ?? {}), [scope]: id }, new Set([scope])) }
+        : {}),
     };
   });
 }

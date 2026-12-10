@@ -217,9 +217,14 @@ interface StreamPending {
 
 const MAX_BODY = 64 * 1024;
 const MAX_AGENTS = 2000;
+const MAX_GLOBAL_SNAPSHOT_AGENTS = 4_000;
+const MAX_RELAY_PENDING_RPCS = 4_096;
+const MAX_RELAY_ACTIVE_STREAMS = 2_048;
+const MAX_STREAMS_PER_CALLER = 256;
 const MAX_VIEWER_CONNS_PER_DEVICE = 8;
 const PAIR_FAIL_LIMIT = 10;
 const PAIR_FAIL_WINDOW_MS = 10 * 60 * 1000;
+const MAX_PAIR_FAIL_ENTRIES = 10_000;
 const CHALLENGE_IP_LIMIT = 30;
 const CHALLENGE_IP_WINDOW_MS = 60_000;
 const CHALLENGE_IP_MAP_MAX = 4096;
@@ -1639,9 +1644,24 @@ export class Relay {
   }
 
   private pairFailed(ip: string): void {
+    const now = Date.now();
     const f = this.pairFails.get(ip);
-    if (!f || Date.now() - f.since > PAIR_FAIL_WINDOW_MS) this.pairFails.set(ip, { n: 1, since: Date.now() });
-    else f.n++;
+    if (f && now - f.since <= PAIR_FAIL_WINDOW_MS) {
+      f.n++;
+      return;
+    }
+    if (f) this.pairFails.delete(ip);
+    if (this.pairFails.size >= MAX_PAIR_FAIL_ENTRIES) {
+      for (const [k, v] of this.pairFails) {
+        if (now - v.since > PAIR_FAIL_WINDOW_MS) this.pairFails.delete(k);
+      }
+      while (this.pairFails.size >= MAX_PAIR_FAIL_ENTRIES) {
+        const oldest = this.pairFails.keys().next().value;
+        if (oldest === undefined) break;
+        this.pairFails.delete(oldest);
+      }
+    }
+    this.pairFails.set(ip, { n: 1, since: now });
   }
 
   private challengeRateLimited(ip: string, now = Date.now()): boolean {
@@ -1795,7 +1815,11 @@ export class Relay {
         this.send(conn, { type: "error", error: { code: "bad_request", message: "invalid frame" } });
         return;
       }
-      this.onFrame(conn, raw as ClientFrame, rawText);
+      try {
+        this.onFrame(conn, raw as ClientFrame, rawText);
+      } catch {
+        this.send(conn, { type: "error", error: { code: "bad_request", message: "invalid frame" } });
+      }
     });
     ws.on("close", () => {
       if (this.closing) return;
@@ -1945,7 +1969,7 @@ export class Relay {
   }
 
   private routeStreamSubscribe(caller: Conn, frame: Extract<ClientFrame, { type: "stream_subscribe" }>): void {
-    const fail = (error: RpcError) => this.send(caller, { type: "stream_open", id: frame.id, error });
+    const fail = (error: RpcError) => this.send(caller, { type: "stream_open", id: safeFrameId(frame.id), error });
     if (
       typeof frame.id !== "string" ||
       typeof frame.to !== "string" ||
@@ -1970,6 +1994,14 @@ export class Relay {
     let byCaller = this.callerStreams.get(caller);
     if (byCaller?.has(frame.id)) {
       fail({ code: "bad_request", message: "重复的流 id" });
+      return;
+    }
+    if (byCaller && byCaller.size >= MAX_STREAMS_PER_CALLER) {
+      fail({ code: "bad_request", message: "单连接活跃流数量已达上限" });
+      return;
+    }
+    if (this.streams.size >= MAX_RELAY_ACTIVE_STREAMS) {
+      fail({ code: "bad_request", message: "中继活跃流数量已达上限" });
       return;
     }
     if (!byCaller) {
@@ -2029,9 +2061,13 @@ export class Relay {
   }
 
   private routeRpc(caller: Conn, frame: Extract<ClientFrame, { type: "rpc" }>): void {
-    const fail = (error: RpcError) => this.send(caller, { type: "rpc_result", id: String(frame.id), error });
+    const fail = (error: RpcError) => this.send(caller, { type: "rpc_result", id: safeFrameId(frame.id), error });
     if (typeof frame.id !== "string" || typeof frame.to !== "string" || typeof frame.method !== "string") {
       fail({ code: "bad_request", message: "rpc needs id, to and method" });
+      return;
+    }
+    if (this.pending.size >= MAX_RELAY_PENDING_RPCS) {
+      fail({ code: "bad_request", message: "中继并发请求队列已满，请稍后重试" });
       return;
     }
     if (VIEWER_ONLY_RPC.has(frame.method) && caller?.device?.kind !== "viewer") {
@@ -2131,7 +2167,14 @@ export class Relay {
   }
 
   private allAgents(): Agent[] {
-    return [...this.agents.values()].flat();
+    const out: Agent[] = [];
+    for (const list of this.agents.values()) {
+      for (const a of list) {
+        out.push(a);
+        if (out.length >= MAX_GLOBAL_SNAPSHOT_AGENTS) return out;
+      }
+    }
+    return out;
   }
 
   private send(conn: Conn, frame: ServerFrame): void {
@@ -2204,6 +2247,10 @@ function plainEvent(m: string): EventInput {
   return { kind, level, msg };
 }
 
+function safeFrameId(id: unknown): string {
+  return typeof id === "string" ? id : typeof id === "number" && Number.isFinite(id) ? String(id) : "";
+}
+
 /** What a mutating call was about, short; message text clipped. */
 function rpcSummary(method: string, params: unknown): Record<string, unknown> | undefined {
   if (method === "agent.peerMessage" || !params || typeof params !== "object") return undefined;
@@ -2212,8 +2259,18 @@ function rpcSummary(method: string, params: unknown): Record<string, unknown> | 
   for (const k of ["agent", "launcher", "space", "spaceId", "spaceName", "tabName", "folder", "command", "session", "path", "modelId", "thinkingLevel"]) if (typeof p[k] === "string") out[k] = p[k];
   if (typeof p.text === "string") out.text = p.text.length <= 200 ? p.text : Array.from(p.text).slice(0, 200).join("");
   if (typeof p.task === "string") out.task = p.task.length <= 200 ? p.task : Array.from(p.task).slice(0, 200).join("");
-  if (Array.isArray(p.keys)) out.keys = p.keys.slice(0, 16).join(" ");
-  if (method === "herdr.command" && p.args && typeof p.args === "object") out.args = JSON.stringify(p.args).slice(0, 200);
+  if (Array.isArray(p.keys)) {
+    const ks = p.keys.slice(0, 16).filter((k): k is string => typeof k === "string");
+    if (ks.length) out.keys = ks.join(" ");
+  }
+  if (method === "herdr.command" && p.args && typeof p.args === "object") {
+    try {
+      const encoded = JSON.stringify(p.args);
+      if (typeof encoded === "string") out.args = encoded.slice(0, 200);
+    } catch {
+      // ignore unserializable args in audit summary
+    }
+  }
   return Object.keys(out).length ? out : undefined;
 }
 

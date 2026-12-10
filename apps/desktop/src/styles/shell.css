@@ -2407,12 +2407,120 @@
   display: flex;
   flex-direction: column;
   position: relative;
+  overflow: hidden;
   contain: layout paint style;
 }
 
 .v3-pane-body > * {
   flex: 1;
   min-height: 0;
+}
+
+/* Keep Chat pane flex column & composer strictly inside `.v3-pane-body` bounds in compact splits
+   so `.ask-deck` / tall composer accessories scroll instead of clipping `.composer-model-btn` / `.composer-effort-btn`. */
+.v3-pane-body .chat-pane-layer.is-active {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.v3-pane-body .chat-scroll-wrap {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.v3-pane-body .chat-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.v3-pane-body .t3-composer-shell {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 100%;
+  box-sizing: border-box;
+}
+
+.v3-pane-body .t3-composer-shell:not(:has(> .usage-card)):not(:has(.rt-pin-wrap.is-expanded)):not(:has(.slash-pop)) {
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.v3-pane-body .t3-composer-shell .ask-deck {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: min(180px, 34vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.v3-pane-body .t3-composer-shell .btw-drawer {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.v3-pane.is-split .v3-pane-body .t3-composer-shell {
+  padding: 2px 10px 4px;
+}
+
+.v3-pane.is-split .v3-pane-body .rt-pin-wrap {
+  margin: 0 0 3px;
+}
+
+.v3-pane.is-split .v3-pane-body .rt-pin-bar {
+  padding-top: 3px;
+  padding-bottom: 3px;
+  min-height: 26px;
+}
+
+.v3-pane.is-split .v3-pane-body .composer-card {
+  padding: 5px 9px 4px;
+  gap: 3px;
+  border-radius: 13px;
+}
+
+.v3-pane.is-split .v3-pane-body .t3-composer-shell .ask-deck {
+  max-height: min(64px, 14vh);
+}
+
+.v3-pane.is-split .v3-pane-body .composer-input-wrap textarea {
+  height: 24px;
+  min-height: 24px;
+  max-height: 84px;
+  padding: 1px 2px;
+  line-height: calc(20px * var(--ts, 1));
+}
+
+.v3-pane.is-split .v3-pane-body .composer-foot {
+  min-height: 24px;
+  padding-top: 0;
+}
+
+.v3-pane.is-split .v3-pane-body .composer-tool-btn {
+  width: 24px;
+  height: 24px;
+}
+
+.v3-pane.is-split .v3-pane-body .composer-switch-banner {
+  padding: 2px 6px;
+  min-height: 22px;
+}
+
+.v3-pane.is-split .v3-pane-body .composer-queue-shelf {
+  max-height: 44px;
+}
+
+.v3-pane.is-split .v3-pane-body .rt-pin-drawer {
+  max-height: min(160px, 34vh);
 }
 
 .v3-pane-empty {
@@ -3088,12 +3196,16 @@
   color: var(--v3-dim);
 }
 
-/* Desktop toasts sit just under the tabs bar, clear of the composer at the bottom of a pane
-   (the phone layout keeps them above its tab bar). */
+/* Desktop toasts dock at bottom-right, clear of the top tabs bar and split `.v3-pane-head` toolbars
+   (the phone layout keeps them centered above its tab bar). */
 .v3-root ~ .toast-viewport {
-  top: 52px;
-  bottom: auto;
-  max-width: calc(100vw - 32px);
+  top: auto;
+  bottom: 20px;
+  left: auto;
+  right: 20px;
+  transform: none;
+  align-items: flex-end;
+  max-width: calc(100vw - 40px);
 }
 
 /* Spatial hold-⌘ progressive shortcut hints (zero layout shift) ---------------------------------------------------------------------------- */

@@ -39,6 +39,41 @@ export function spaceColorVars(color?: string): { fg: string; bg: string } | nul
   };
 }
 
+function summarizeSpaceAgents(
+  list: readonly Agent[],
+  hostOnline: boolean,
+  devices: Record<string, Device>,
+): { blocked: number; best: ListGroup; latest: number } {
+  if (list.length === 0) {
+    return {
+      blocked: 0,
+      best: hostOnline ? "idle" : "offline",
+      latest: 0,
+    };
+  }
+  let blocked = 0;
+  let best: ListGroup = "offline";
+  let bestRank = GROUP_RANK.offline;
+  let latest = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < list.length; i++) {
+    const agent = list[i]!;
+    const group = listGroup(agent, devices);
+    if (group === "blocked") blocked += 1;
+    const rank = GROUP_RANK[group];
+    if (rank < bestRank) {
+      bestRank = rank;
+      best = group;
+    }
+    const ts = lastChange(agent);
+    if (ts > latest) latest = ts;
+  }
+  return {
+    blocked,
+    best,
+    latest: Number.isFinite(latest) ? latest : 0,
+  };
+}
+
 /**
  * Builds the sidebar spaces list for one computer:
  * 1. Exact order from Herdr App's `spaces.list` (including 0-agent / empty spaces and `color`).
@@ -51,7 +86,8 @@ export function buildHostSpaces(
   devices: Record<string, Device>,
 ): SidebarSpace[] {
   const per = new Map<string, Agent[]>();
-  for (const a of hostAgents) {
+  for (let i = 0; i < hostAgents.length; i++) {
+    const a = hostAgents[i]!;
     if (a.deviceId !== hostId) continue;
     const sp = agentSpace(a)?.trim() ?? "";
     if (!sp) continue;
@@ -64,8 +100,10 @@ export function buildHostSpaces(
   const consumed = new Set<string>();
   const rawSpaces = hostSpaces ?? [];
   const hasNamedSpaces = rawSpaces.some((s) => s.name.trim() !== "" && s.name.trim() !== "~");
+  const hostOnline = devices[hostId]?.online !== false;
 
-  for (const sp of rawSpaces) {
+  for (let i = 0; i < rawSpaces.length; i++) {
+    const sp = rawSpaces[i]!;
     const name = sp.name.trim();
     if (!name) continue;
     const list = per.get(name) ?? [];
@@ -75,14 +113,7 @@ export function buildHostSpaces(
     if (name === "~" && hasNamedSpaces && !list.some((a) => !a.isShell)) {
       continue;
     }
-    const groups = list.map((a) => listGroup(a, devices));
-    const blocked = groups.filter((g) => g === "blocked").length;
-    const best = list.length
-      ? groups.reduce<ListGroup>((b, g) => (GROUP_RANK[g] < GROUP_RANK[b] ? g : b), "offline")
-      : devices[hostId]?.online === false
-        ? "offline"
-        : "idle";
-    const latest = list.length ? Math.max(...list.map(lastChange)) : 0;
+    const { blocked, best, latest } = summarizeSpaceAgents(list, hostOnline, devices);
     out.push({
       id: `${hostId}\u0000${name}`,
       deviceId: hostId,
@@ -103,9 +134,7 @@ export function buildHostSpaces(
   for (const [name, list] of per.entries()) {
     if (!name.trim() || consumed.has(name)) continue;
     if (name.trim() === "~" && out.length > 0 && !list.some((a) => !a.isShell)) continue;
-    const groups = list.map((a) => listGroup(a, devices));
-    const blocked = groups.filter((g) => g === "blocked").length;
-    const best = groups.reduce<ListGroup>((b, g) => (GROUP_RANK[g] < GROUP_RANK[b] ? g : b), "offline");
+    const { blocked, best, latest } = summarizeSpaceAgents(list, hostOnline, devices);
     orphans.push({
       id: `${hostId}\u0000${name}`,
       deviceId: hostId,
@@ -113,10 +142,13 @@ export function buildHostSpaces(
       count: list.length,
       blocked,
       best,
-      latest: Math.max(...list.map(lastChange)),
+      latest,
     });
   }
   orphans.sort((x, y) => y.blocked - x.blocked || GROUP_RANK[x.best] - GROUP_RANK[y.best] || y.latest - x.latest);
 
-  return [...out, ...orphans];
+  for (let i = 0; i < orphans.length; i++) {
+    out.push(orphans[i]!);
+  }
+  return out;
 }

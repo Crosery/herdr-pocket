@@ -26,6 +26,7 @@ import { appVersion, detectPlatform, isH5Web } from "../../lib/bridge";
 import { native } from "../../lib/native";
 import { isMockServer } from "../../lib/mock";
 import { liveStore, settingsStore } from "../../lib/store";
+import { PANE_FIND_EVENT, restoreSavedFocus, type PaneFindEventDetail } from "../../lib/paneFind";
 import { isDesktopUpdateBadgeVisible, updateStore } from "../../lib/updates";
 import { closeSettingsFrame, openSettingsFrame, shellStore, type FrameSection } from "../../shell/shellStore";
 import { AboutPane, BrowserPane, NotificationsPane, PerformancePane, UpdatesPane } from "./Panes";
@@ -92,6 +93,7 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
   const open = section !== null;
   const bodyRef = useRef<HTMLDivElement>(null);
   const navRef = useRef<HTMLElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   // Kept while the frame is closed, so 小羊助理 reopens on the same sub-tab.
   const [assistantTab, setAssistantTab] = useState<AssistantTab>("models");
   const [navQuery, setNavQuery] = useState("");
@@ -101,6 +103,24 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
     if (!open) return;
     overlayStore.set((p) => ({ open: p.open + 1 }));
     return () => overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
+  }, [open]);
+
+  // Listen to unified Cmd/Ctrl+F while SettingsFrame is open and focus + select the search input.
+  useEffect(() => {
+    if (!open) return;
+    const onPaneFind = (ev: Event) => {
+      const detail = (ev as CustomEvent<PaneFindEventDetail>).detail;
+      if (!detail || detail.action !== "open") return;
+      if (detail.seedQuery) {
+        setNavQuery(detail.seedQuery);
+      }
+      requestAnimationFrame(() => {
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      });
+    };
+    window.addEventListener(PANE_FIND_EVENT, onPaneFind);
+    return () => window.removeEventListener(PANE_FIND_EVENT, onPaneFind);
   }, [open]);
 
   useEffect(() => {
@@ -259,12 +279,18 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
             e.preventDefault();
             navRef.current?.querySelector<HTMLButtonElement>(".sf-nav-item.active")?.focus();
           }}
+          onCloseAutoFocus={(e) => {
+            if (restoreSavedFocus()) {
+              e.preventDefault();
+            }
+          }}
         >
           <nav className="sf-nav" ref={navRef} aria-label="设置分类" onKeyDown={onNavKey}>
             <Dialog.Title className="sf-title">设置</Dialog.Title>
             <div className="sf-search-wrap">
               <Search size={12} className="sf-search-ic" aria-hidden />
               <input
+                ref={searchInputRef}
                 type="text"
                 className="sf-search-input"
                 value={navQuery}

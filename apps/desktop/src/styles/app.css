@@ -2216,7 +2216,7 @@ html[data-app-focused="false"] *::after {
 }
 
 .toast-item {
-  pointer-events: auto;
+  pointer-events: none;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -2227,6 +2227,11 @@ html[data-app-focused="false"] *::after {
   box-shadow: var(--shadow-lg);
   font-weight: 700;
   font-size: calc(13px * var(--ts, 1));
+}
+
+.toast-item button,
+.toast-item a {
+  pointer-events: auto;
   cursor: pointer;
 }
 
@@ -7431,6 +7436,47 @@ html[data-app-focused="false"] .usage-vial-bubble,
 .session-portal-pip.has-aib-clear,
 .session-portal-pip.in-term.has-aib-clear {
   top: calc(14px + var(--aib-pip-clear-y, 0px));
+}
+
+/* Keep Chat-mode SessionPortalPiP clear of docked ChatRuntimePinBar & composer in vertical splits
+   (Terminal `.in-term` and user-dragged PiPs with inline `left:` keep their own anchor). */
+.chat-pane-layer.is-active:has(.rt-pin-wrap) ~ .session-portal-pip:not(.in-term):not(.has-aib-clear):not([style*="left:"]) {
+  top: 10px;
+  right: 14px;
+}
+
+.chat-pane-layer.is-active:has(.rt-pin-wrap) ~ .session-portal-pip:not(.in-term):not(.is-collapsed):not([style*="left:"]) {
+  min-height: 0;
+  max-height: max(36px, calc(100% - 172px)) !important;
+}
+
+.chat-pane-layer.is-active:has(.rt-pin-wrap) ~ .session-portal-pip.has-aib-clear:not(.in-term):not(.is-collapsed):not([style*="left:"]) {
+  max-height: max(36px, calc(100% - 176px - var(--aib-pip-clear-y, 0px))) !important;
+}
+
+.chat-pane-layer.is-active:has(.rt-pin-wrap) ~ .session-portal-pip:not(.in-term):not(.is-collapsed):not([style*="left:"]) .session-portal-deck-stage.has-back {
+  min-height: 0;
+}
+
+.chat-pane-layer.is-active:has(.rt-pin-wrap):has(.ask-deck) ~ .session-portal-pip:not(.in-term):not(.has-aib-clear):not([style*="left:"]) {
+  top: 6px;
+  right: 14px;
+}
+
+.chat-pane-layer.is-active:has(.rt-pin-wrap):has(.ask-deck) ~ .session-portal-pip:not(.in-term):not(.is-collapsed):not([style*="left:"]) {
+  max-height: max(32px, calc(100% - 298px)) !important;
+}
+
+/* If a runtime pin bar is ever docked above `.session-portal-pip` as a sibling, offset clear below it. */
+.rt-pin-wrap ~ .session-portal-pip:not(.in-term):not(.has-aib-clear):not([style*="left:"]) {
+  top: 52px;
+}
+
+/* Keep interactive composer popovers (expanded task drawer, usage card, slash popup) above SessionPortalPiP. */
+.chat-pane-layer.is-active:has(.rt-pin-wrap.is-expanded),
+.chat-pane-layer.is-active:has(.t3-composer-shell > .usage-card),
+.chat-pane-layer.is-active:has(.slash-pop) {
+  z-index: 45;
 }
 
 .session-portal-pip.is-collapsed {

@@ -333,11 +333,22 @@ function collectShellContext(): Record<string, unknown> {
   };
 }
 
+function isDocumentActiveForRafSampling(): boolean {
+  if (typeof document === "undefined") return true;
+  if (document.hidden || document.visibilityState !== "visible") return false;
+  if (typeof document.hasFocus === "function" && !document.hasFocus()) return false;
+  return true;
+}
+
 function sampleRafWindow(
   durationMs: number,
   onDone: (stats: FrameStats) => void,
 ): () => void {
-  if (typeof window === "undefined" || typeof requestAnimationFrame !== "function") {
+  if (
+    typeof window === "undefined" ||
+    typeof requestAnimationFrame !== "function" ||
+    !isDocumentActiveForRafSampling()
+  ) {
     return () => {};
   }
   let cancelled = false;
@@ -352,17 +363,23 @@ function sampleRafWindow(
       cancelAnimationFrame(rafId);
       rafId = 0;
     }
-    document.removeEventListener("visibilitychange", onHide);
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onInactive);
+    }
+    window.removeEventListener("blur", onInactive);
   };
 
-  const onHide = () => {
-    if (document.hidden) cleanup();
+  const onInactive = () => {
+    if (!isDocumentActiveForRafSampling()) cleanup();
   };
-  document.addEventListener("visibilitychange", onHide);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onInactive);
+  }
+  window.addEventListener("blur", onInactive);
 
   const step = (now: number) => {
     if (cancelled) return;
-    if (document.visibilityState !== "visible") {
+    if (!isDocumentActiveForRafSampling()) {
       cleanup();
       return;
     }
@@ -392,7 +409,7 @@ function isLowFpsStats(stats: FrameStats): boolean {
 
 /** Captures a 1.2s RAF window across split open/close/sash drag transitions and emits `perf.split`. */
 export function reportSplitTransitionPerf(trigger: "open" | "close" | "sash", panes: number): void {
-  if (typeof window === "undefined" || typeof document === "undefined" || document.visibilityState !== "visible") {
+  if (typeof window === "undefined" || typeof document === "undefined" || !isDocumentActiveForRafSampling()) {
     return;
   }
   splitSamplerCancel?.();
@@ -469,12 +486,21 @@ export function startDesktopPerfTelemetry(): () => void {
   window.addEventListener("wheel", markActivity, { capture: true, passive: true });
 
   let activeWindowCancel: (() => void) | null = null;
+  const stopActiveSampleOnBackground = () => {
+    if (!isDocumentActiveForRafSampling() && activeWindowCancel) {
+      activeWindowCancel();
+      activeWindowCancel = null;
+    }
+  };
+  window.addEventListener("blur", stopActiveSampleOnBackground);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", stopActiveSampleOnBackground);
+  }
+
   const runSample = () => {
     if (
-      typeof document !== "undefined" &&
-      (document.visibilityState !== "visible" ||
-        (typeof document.hasFocus === "function" && !document.hasFocus()) ||
-        Date.now() - lastUserInputAt > IDLE_RAF_CUTOFF_MS)
+      !isDocumentActiveForRafSampling() ||
+      Date.now() - lastUserInputAt > IDLE_RAF_CUTOFF_MS
     ) {
       return;
     }
@@ -514,6 +540,10 @@ export function startDesktopPerfTelemetry(): () => void {
     window.removeEventListener("pointerdown", markActivity, true);
     window.removeEventListener("keydown", markActivity, true);
     window.removeEventListener("wheel", markActivity, true);
+    window.removeEventListener("blur", stopActiveSampleOnBackground);
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", stopActiveSampleOnBackground);
+    }
     window.clearTimeout(startupTimer);
     window.clearInterval(intervalTimer);
     activeWindowCancel?.();
@@ -551,6 +581,7 @@ export interface CmdTTraceRecord {
 
 interface ActiveCmdTTrace {
   record: CmdTTraceRecord;
+  insertedAt: number;
   rpcDoneAt: number | null;
   attachedAt: number | null;
   flushed: boolean;
@@ -558,6 +589,10 @@ interface ActiveCmdTTrace {
 }
 
 const CMD_T_SAFETY_FLUSH_MS = 12_000;
+/** Hard TTL (2x safety flush) for lazily purging abandoned in-flight Cmd+T traces on insert. */
+const CMD_T_ACTIVE_TTL_MS = CMD_T_SAFETY_FLUSH_MS * 2;
+/** Hard cap on concurrent in-flight Cmd+T trace entries so abandoned traces never leak memory or timers. */
+export const MAX_ACTIVE_CMD_T_TRACES = 256;
 const CMD_T_HISTORY_CAP = 40;
 let cmdTSeq = 0;
 const activeCmdTById = new Map<string, ActiveCmdTTrace>();
@@ -566,6 +601,43 @@ const recentCmdTTraces: CmdTTraceRecord[] = [];
 
 function perfNowMs(): number {
   return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+}
+
+function dropActiveCmdTEntry(entry: ActiveCmdTTrace): void {
+  entry.flushed = true;
+  if (entry.safetyTimer) {
+    clearTimeout(entry.safetyTimer);
+    entry.safetyTimer = null;
+  }
+  activeCmdTById.delete(entry.record.traceId);
+  if (entry.record.agentKey && activeCmdTByAgent.get(entry.record.agentKey) === entry) {
+    activeCmdTByAgent.delete(entry.record.agentKey);
+  }
+}
+
+function pruneActiveCmdTMaps(nowMs: number, maxEntries = MAX_ACTIVE_CMD_T_TRACES): void {
+  const cutoff = nowMs - CMD_T_ACTIVE_TTL_MS;
+  for (const entry of activeCmdTById.values()) {
+    if (entry.insertedAt >= cutoff) break;
+    dropActiveCmdTEntry(entry);
+  }
+  for (const [agentKey, entry] of activeCmdTByAgent) {
+    if (entry.flushed || !activeCmdTById.has(entry.record.traceId) || entry.insertedAt < cutoff) {
+      activeCmdTByAgent.delete(agentKey);
+    } else {
+      break;
+    }
+  }
+  while (activeCmdTById.size > maxEntries) {
+    const oldest = activeCmdTById.values().next().value;
+    if (!oldest) break;
+    dropActiveCmdTEntry(oldest);
+  }
+  while (activeCmdTByAgent.size > maxEntries) {
+    const oldestKey = activeCmdTByAgent.keys().next().value;
+    if (oldestKey === undefined) break;
+    activeCmdTByAgent.delete(oldestKey);
+  }
 }
 
 function flushCmdTTrace(entry: ActiveCmdTTrace, ok: boolean, error?: string): CmdTTraceRecord {
@@ -621,8 +693,10 @@ export function startCmdTTrace(opts: {
   linkKind: string;
   startedAt?: number;
 }): string {
+  const nowMs = perfNowMs();
+  pruneActiveCmdTMaps(nowMs, MAX_ACTIVE_CMD_T_TRACES - 1);
   const traceId = `cmdt-${++cmdTSeq}`;
-  const startedAt = opts.startedAt ?? perfNowMs();
+  const startedAt = opts.startedAt ?? nowMs;
   const entry: ActiveCmdTTrace = {
     record: {
       traceId,
@@ -642,6 +716,7 @@ export function startCmdTTrace(opts: {
       totalMs: 0,
       ok: false,
     },
+    insertedAt: nowMs,
     rpcDoneAt: null,
     attachedAt: null,
     flushed: false,
@@ -651,6 +726,7 @@ export function startCmdTTrace(opts: {
     // A trace that timed out waiting for its first terminal paint must NEVER be recorded as `ok: true`.
     flushCmdTTrace(entry, false, "first_paint_timeout");
   }, CMD_T_SAFETY_FLUSH_MS);
+  (entry.safetyTimer as { unref?: () => void }).unref?.();
   activeCmdTById.set(traceId, entry);
   return traceId;
 }
@@ -676,7 +752,11 @@ export function markCmdTRpcDone(
 ): void {
   const entry = activeCmdTById.get(traceId);
   if (!entry || entry.flushed) return;
-  entry.rpcDoneAt = perfNowMs();
+  const nowMs = perfNowMs();
+  entry.rpcDoneAt = nowMs;
+  if (entry.record.agentKey && entry.record.agentKey !== opts.agentKey && activeCmdTByAgent.get(entry.record.agentKey) === entry) {
+    activeCmdTByAgent.delete(entry.record.agentKey);
+  }
   entry.record.agentKey = opts.agentKey;
   entry.record.rpcMs = Math.max(0, Math.round(opts.rpcMs));
   if (opts.hostSpawnMs !== undefined) {
@@ -686,7 +766,16 @@ export function markCmdTRpcDone(
     entry.record.spacesRpcMs = Math.max(0, Math.round(opts.spacesRpcMs));
   }
   if (opts.linkKind) entry.record.linkKind = opts.linkKind;
-  activeCmdTByAgent.set(opts.agentKey, entry);
+  activeCmdTByAgent.delete(opts.agentKey);
+  pruneActiveCmdTMaps(nowMs, MAX_ACTIVE_CMD_T_TRACES);
+  if (activeCmdTById.has(traceId) && !entry.flushed) {
+    while (activeCmdTByAgent.size >= MAX_ACTIVE_CMD_T_TRACES) {
+      const oldestKey = activeCmdTByAgent.keys().next().value;
+      if (oldestKey === undefined) break;
+      activeCmdTByAgent.delete(oldestKey);
+    }
+    activeCmdTByAgent.set(opts.agentKey, entry);
+  }
 }
 
 /** Records when `TerminalSurface` attaches to the live PTY stream for `agentKey`. */

@@ -120,6 +120,10 @@ export interface LiveState {
 }
 
 const PREF_KEY = "herdr-pocket-client-prefs-v1";
+/** Leading-burst + trailing localStorage coalescing window for rapid preference toggles. */
+const PREFS_PERSIST_COALESCE_MS = 120;
+/** Allow up to 2 immediate synchronous writes per idle window (toggle + instant rollback) before coalescing storms. */
+const PREFS_PERSIST_BURST_BUDGET = 2;
 
 type PersistedPrefs = Partial<AppSettings> & {
   sidebarWidthV2?: boolean;
@@ -148,7 +152,12 @@ function loadPrefs(): PersistedPrefs {
 
 let modifierHintsExplicit = Boolean(loadPrefs().modifierHintsExplicit);
 
-function persistPrefs(s: AppSettings): void {
+let prefsPersistTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingPrefsState: AppSettings | null = null;
+let prefsWindowStartAt = 0;
+let prefsWindowWrites = 0;
+
+function writePrefsNow(s: AppSettings): void {
   const payload = JSON.stringify({
     lastServer: s.lastServer,
     theme: s.theme,
@@ -183,15 +192,84 @@ function persistPrefs(s: AppSettings): void {
     mobileUiV3: s.mobileUiV3,
   });
   try {
-    window.PocketHarmony?.setPref?.(PREF_KEY, payload);
+    if (typeof window !== "undefined") {
+      window.PocketHarmony?.setPref?.(PREF_KEY, payload);
+    }
   } catch {
     // ignore
   }
   try {
-    localStorage.setItem(PREF_KEY, payload);
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(PREF_KEY, payload);
+    }
   } catch {
     // ignore
   }
+}
+
+/** Flushes any coalesced client preference write immediately (also invoked on pagehide/beforeunload). */
+export function flushSettingsPersistenceNow(): void {
+  if (prefsPersistTimer !== null) {
+    clearTimeout(prefsPersistTimer);
+    prefsPersistTimer = null;
+  }
+  const next = pendingPrefsState;
+  pendingPrefsState = null;
+  if (!next) return;
+  prefsWindowStartAt = Date.now();
+  prefsWindowWrites = PREFS_PERSIST_BURST_BUDGET;
+  writePrefsNow(next);
+}
+
+function persistPrefs(s: AppSettings): void {
+  const hasHarmonyPref = typeof window !== "undefined" && typeof window.PocketHarmony?.setPref === "function";
+  if (typeof localStorage === "undefined" && !hasHarmonyPref) return;
+  const now = Date.now();
+  if (
+    prefsPersistTimer === null &&
+    (prefsWindowStartAt === 0 || now - prefsWindowStartAt >= PREFS_PERSIST_COALESCE_MS)
+  ) {
+    // Leading edge after idle window: persist immediately.
+    prefsWindowStartAt = now;
+    prefsWindowWrites = 1;
+    pendingPrefsState = null;
+    writePrefsNow(s);
+    return;
+  }
+  if (prefsPersistTimer === null && prefsWindowWrites < PREFS_PERSIST_BURST_BUDGET) {
+    // Allow immediate follow-up toggle (e.g., 1-tap rollback) before storm coalescing engages.
+    prefsWindowWrites += 1;
+    pendingPrefsState = null;
+    writePrefsNow(s);
+    return;
+  }
+  // Trailing edge: coalesce rapid setting toggle storms into one write per 120ms window.
+  pendingPrefsState = s;
+  if (prefsPersistTimer === null) {
+    const remaining = Math.max(1, PREFS_PERSIST_COALESCE_MS - (now - prefsWindowStartAt));
+    prefsPersistTimer = setTimeout(() => {
+      prefsPersistTimer = null;
+      flushSettingsPersistenceNow();
+    }, remaining);
+    if (
+      typeof prefsPersistTimer === "object" &&
+      prefsPersistTimer !== null &&
+      "unref" in prefsPersistTimer &&
+      typeof (prefsPersistTimer as { unref?: () => void }).unref === "function"
+    ) {
+      (prefsPersistTimer as { unref: () => void }).unref();
+    }
+  }
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("pagehide", flushSettingsPersistenceNow);
+  window.addEventListener("beforeunload", flushSettingsPersistenceNow);
+}
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") flushSettingsPersistenceNow();
+  });
 }
 
 export function createStore<T>(initial: T) {

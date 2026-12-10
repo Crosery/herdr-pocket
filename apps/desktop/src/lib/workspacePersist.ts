@@ -1,4 +1,5 @@
 import { isTauri, loadWorkspaceStateRaw, saveWorkspaceStateRaw } from "./bridge";
+import { isLinuxWebKitUserAgent } from "./terminalWebglPool";
 
 export const WORKSPACE_STATE_KEY = "herdr-pocket-workspace-state-v1";
 const LOCAL_MIRROR_MAX_CHARS = 4 * 1024 * 1024;
@@ -173,6 +174,20 @@ export async function hydrateWorkspaceState(): Promise<void> {
   return hydratingPromise;
 }
 
+function writeLocalStorageMirror(raw: string): void {
+  try {
+    if (typeof localStorage !== "undefined") {
+      if (raw.length <= LOCAL_MIRROR_MAX_CHARS) {
+        localStorage.setItem(WORKSPACE_STATE_KEY, raw);
+      } else {
+        localStorage.removeItem(WORKSPACE_STATE_KEY);
+      }
+    }
+  } catch {
+    /* ignore quota/private-mode errors */
+  }
+}
+
 async function performFlush(): Promise<void> {
   const body = collectSections();
   const bodyJson = JSON.stringify(body);
@@ -188,20 +203,17 @@ async function performFlush(): Promise<void> {
     return;
   }
 
-  try {
-    if (typeof localStorage !== "undefined") {
-      if (raw.length <= LOCAL_MIRROR_MAX_CHARS) {
-        localStorage.setItem(WORKSPACE_STATE_KEY, raw);
-      } else {
-        localStorage.removeItem(WORKSPACE_STATE_KEY);
-      }
+  if (isTauri() && isLinuxWebKitUserAgent()) {
+    try {
+      await saveWorkspaceStateRaw(raw);
+    } catch {
+      writeLocalStorageMirror(raw);
     }
-  } catch {
-    /* ignore quota/private-mode errors */
-  }
-
-  if (isTauri()) {
-    await saveWorkspaceStateRaw(raw).catch(() => {});
+  } else {
+    writeLocalStorageMirror(raw);
+    if (isTauri()) {
+      await saveWorkspaceStateRaw(raw).catch(() => {});
+    }
   }
   lastBodyJson = bodyJson;
 }

@@ -1,4 +1,4 @@
-import { createStore } from "./store";
+import { useSyncExternalStore } from "react";
 import { native } from "./native";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
@@ -13,11 +13,120 @@ export interface LogEntry {
   data?: Record<string, unknown>;
 }
 
-const MAX = 2000;
-const WEB_RELAY_MAX = 2000;
+export interface LogStoreState {
+  entries: LogEntry[];
+}
+
+export const MAX_LOG_ENTRIES = 2_000;
+export const MAX_PENDING_LOG_ENTRIES = 2_000;
+const WEB_RELAY_MAX = 2_000;
+const WEB_RELAY_BATCH_SIZE = 200;
+const WEB_UPLOAD_INTERVAL_MS = 5_000;
+const LOG_FLUSH_INTERVAL_MS = 400;
+const MAX_LOG_MSG_CHARS = 2_000;
+const MAX_WEB_RELAY_SCOPE_CHARS = 40;
+const MAX_WEB_RELAY_MSG_CHARS = 500;
+
 let seq = 0;
-let pending: LogEntry[] = [];
+
+// Fixed-size O(1) circular buffer backing logStore — avoids O(MAX) array copy on every logAction() call.
+const ring: Array<LogEntry | undefined> = new Array(MAX_LOG_ENTRIES);
+let ringHead = 0;
+let ringSize = 0;
+let ringSnapshot: LogStoreState | null = { entries: [] };
+let uiSnapshot: LogStoreState = { entries: [] };
+let uiDirty = false;
+let lastUiNotifyAt = 0;
+let uiNotifyTimer: ReturnType<typeof setTimeout> | null = null;
+const directListeners = new Set<() => void>();
+const uiListeners = new Set<() => void>();
+
+// Bounded O(1) ring buffer for pending native log flushes.
+const pendingRing: Array<LogEntry | undefined> = new Array(MAX_PENDING_LOG_ENTRIES);
+let pendingHead = 0;
+let pendingSize = 0;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
+let microtaskFlushQueued = false;
+
+function unrefTimer(timer: ReturnType<typeof setTimeout> | ReturnType<typeof setInterval>): void {
+  if (
+    typeof timer === "object" &&
+    timer !== null &&
+    "unref" in timer &&
+    typeof (timer as { unref?: () => void }).unref === "function"
+  ) {
+    (timer as { unref: () => void }).unref();
+  }
+}
+
+function pushRingEntry(entry: LogEntry): void {
+  if (ringSize < MAX_LOG_ENTRIES) {
+    ring[(ringHead + ringSize) % MAX_LOG_ENTRIES] = entry;
+    ringSize += 1;
+  } else {
+    ring[ringHead] = entry;
+    ringHead = (ringHead + 1) % MAX_LOG_ENTRIES;
+  }
+  ringSnapshot = null;
+  uiDirty = true;
+}
+
+function materializeRingSnapshot(): LogStoreState {
+  if (ringSnapshot !== null) return ringSnapshot;
+  const entries = new Array<LogEntry>(ringSize);
+  for (let i = 0; i < ringSize; i += 1) {
+    entries[i] = ring[(ringHead + i) % MAX_LOG_ENTRIES]!;
+  }
+  ringSnapshot = { entries };
+  return ringSnapshot;
+}
+
+function publishUiSnapshot(immediate = false): void {
+  if (!uiDirty || uiListeners.size === 0) return;
+  const now = Date.now();
+  if (!immediate && lastUiNotifyAt > 0 && now - lastUiNotifyAt < LOG_FLUSH_INTERVAL_MS) {
+    if (uiNotifyTimer === null) {
+      const remaining = Math.max(1, LOG_FLUSH_INTERVAL_MS - (now - lastUiNotifyAt));
+      uiNotifyTimer = setTimeout(() => {
+        uiNotifyTimer = null;
+        publishUiSnapshot(true);
+      }, remaining);
+      unrefTimer(uiNotifyTimer);
+    }
+    return;
+  }
+  if (uiNotifyTimer !== null) {
+    clearTimeout(uiNotifyTimer);
+    uiNotifyTimer = null;
+  }
+  uiSnapshot = materializeRingSnapshot();
+  uiDirty = false;
+  lastUiNotifyAt = now;
+  for (const l of uiListeners) l();
+}
+
+function enqueuePending(entry: LogEntry): void {
+  if (pendingSize < MAX_PENDING_LOG_ENTRIES) {
+    pendingRing[(pendingHead + pendingSize) % MAX_PENDING_LOG_ENTRIES] = entry;
+    pendingSize += 1;
+  } else {
+    pendingRing[pendingHead] = entry;
+    pendingHead = (pendingHead + 1) % MAX_PENDING_LOG_ENTRIES;
+  }
+}
+
+function drainPending(): LogEntry[] {
+  if (pendingSize === 0) return [];
+  const batch = new Array<LogEntry>(pendingSize);
+  for (let i = 0; i < pendingSize; i += 1) {
+    const idx = (pendingHead + i) % MAX_PENDING_LOG_ENTRIES;
+    batch[i] = pendingRing[idx]!;
+    pendingRing[idx] = undefined;
+  }
+  pendingHead = 0;
+  pendingSize = 0;
+  return batch;
+}
 
 export interface WebRelayLogEntry {
   ts: number;
@@ -32,22 +141,49 @@ function isWebRelayWorthy(_level: LogLevel, _scope: string): boolean {
 }
 
 let webRelayQueue: WebRelayLogEntry[] = [];
+let webRelayHead = 0;
 let webUploader: ((batch: WebRelayLogEntry[]) => Promise<boolean>) | null = null;
 let webUploadTimer: ReturnType<typeof setInterval> | null = null;
 let webUploading = false;
 
+function webRelayLength(): number {
+  return webRelayQueue.length - webRelayHead;
+}
+
+function compactWebRelayQueueIfNeeded(): void {
+  if (webRelayHead === 0) return;
+  if (webRelayHead >= webRelayQueue.length) {
+    webRelayQueue = [];
+    webRelayHead = 0;
+  } else if (webRelayHead >= WEB_RELAY_MAX) {
+    webRelayQueue = webRelayQueue.slice(webRelayHead);
+    webRelayHead = 0;
+  }
+}
+
+function enqueueWebRelay(entry: WebRelayLogEntry): void {
+  webRelayQueue.push(entry);
+  if (webRelayLength() > WEB_RELAY_MAX) {
+    webRelayHead = webRelayQueue.length - WEB_RELAY_MAX;
+    compactWebRelayQueueIfNeeded();
+  }
+}
+
 export async function flushWebRelayLogs(): Promise<void> {
-  if (webUploading || !webUploader || webRelayQueue.length === 0) return;
+  if (webUploading || !webUploader || webRelayLength() === 0) return;
   webUploading = true;
   try {
-    while (webRelayQueue.length > 0 && webUploader) {
-      const batch = webRelayQueue.splice(0, 200);
+    while (webRelayLength() > 0 && webUploader) {
+      const end = Math.min(webRelayQueue.length, webRelayHead + WEB_RELAY_BATCH_SIZE);
+      const batch = webRelayQueue.slice(webRelayHead, end);
+      webRelayHead = end;
+      compactWebRelayQueueIfNeeded();
       const ok = await webUploader(batch).catch(() => false);
       if (!ok) {
-        webRelayQueue.unshift(...batch);
-        if (webRelayQueue.length > WEB_RELAY_MAX) {
-          webRelayQueue.splice(0, webRelayQueue.length - WEB_RELAY_MAX);
-        }
+        const remaining = webRelayQueue.slice(webRelayHead);
+        const combined = [...batch, ...remaining];
+        webRelayQueue = combined.length > WEB_RELAY_MAX ? combined.slice(-WEB_RELAY_MAX) : combined;
+        webRelayHead = 0;
         break;
       }
     }
@@ -65,14 +201,72 @@ export function registerWebLogUploader(fn: ((batch: WebRelayLogEntry[]) => Promi
   if (fn && !webUploadTimer && typeof window !== "undefined") {
     webUploadTimer = setInterval(() => {
       void flushWebRelayLogs();
-    }, 5_000);
+    }, WEB_UPLOAD_INTERVAL_MS);
+    unrefTimer(webUploadTimer);
   }
-  if (fn && webRelayQueue.length > 0) {
+  if (fn && webRelayLength() > 0) {
     void flushWebRelayLogs();
   }
 }
 
-export const logStore = createStore<{ entries: LogEntry[] }>({ entries: [] });
+export const logStore = {
+  get: (): LogStoreState => materializeRingSnapshot(),
+  set: (patch: Partial<LogStoreState> | ((prev: LogStoreState) => LogStoreState)): void => {
+    const prev = materializeRingSnapshot();
+    let next: LogStoreState;
+    if (typeof patch === "function") {
+      next = patch(prev);
+      if (Object.is(next, prev)) return;
+    } else if (patch.entries !== undefined) {
+      if (Object.is(patch.entries, prev.entries)) return;
+      next = { entries: patch.entries };
+    } else {
+      return;
+    }
+    const bounded =
+      next.entries.length > MAX_LOG_ENTRIES ? next.entries.slice(-MAX_LOG_ENTRIES) : next.entries.slice();
+    ring.fill(undefined);
+    for (let i = 0; i < bounded.length; i += 1) {
+      ring[i] = bounded[i];
+    }
+    ringHead = 0;
+    ringSize = bounded.length;
+    const snap: LogStoreState = { entries: bounded };
+    ringSnapshot = snap;
+    uiSnapshot = snap;
+    uiDirty = false;
+    if (uiNotifyTimer !== null) {
+      clearTimeout(uiNotifyTimer);
+      uiNotifyTimer = null;
+    }
+    lastUiNotifyAt = Date.now();
+    for (const l of directListeners) l();
+    for (const l of uiListeners) l();
+  },
+  subscribe: (fn: () => void): (() => void) => {
+    directListeners.add(fn);
+    return () => {
+      directListeners.delete(fn);
+    };
+  },
+  use: <U,>(selector: (s: LogStoreState) => U): U =>
+    useSyncExternalStore(
+      (onStoreChange) => {
+        const wasEmpty = uiListeners.size === 0;
+        uiListeners.add(onStoreChange);
+        if (wasEmpty && uiDirty) {
+          uiSnapshot = materializeRingSnapshot();
+          uiDirty = false;
+          lastUiNotifyAt = Date.now();
+        }
+        return () => {
+          uiListeners.delete(onStoreChange);
+        };
+      },
+      () => selector(uiSnapshot),
+      () => selector(uiSnapshot),
+    ),
+};
 
 /**
  * The same rules, in the same order, as the native redactor (src-tauri/src/redact.rs `rules()`),
@@ -140,27 +334,36 @@ export function sanitizeLogData(data: Record<string, unknown> | undefined): Reco
 
 // The desktop app's native side owns the log files and the upload to the relay
 // (src-tauri/src/logging.rs, relaylog.rs): lines are handed over in small batches.
-function flush(): void {
+function flush(forceUi = false): void {
   if (flushTimer) {
     clearTimeout(flushTimer);
     flushTimer = null;
   }
-  const batch = pending;
-  pending = [];
+  microtaskFlushQueued = false;
+  const batch = drainPending();
   if (batch.length) {
     for (const e of batch) {
       void native.writeLog(e.level, e.scope, e.msg, e.data);
     }
   }
+  publishUiSnapshot(forceUi);
   if (!native.available()) {
     void flushWebRelayLogs();
   }
 }
 
-if (typeof window !== "undefined") {
-  window.addEventListener("pagehide", flush);
+/** Flushes buffered native logs and batched UI log snapshots immediately. */
+export function flushLogsNow(): void {
+  flush(true);
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("pagehide", () => flush(true));
+  window.addEventListener("beforeunload", () => flush(true));
+}
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden") flush();
+    if (document.visibilityState === "hidden") flush(true);
   });
 }
 
@@ -171,35 +374,35 @@ export function log(level: LogLevel, scope: string, msg: string, data?: Record<s
     ts: Date.now(),
     level,
     scope,
-    msg: redact(msg).slice(0, 2000),
+    msg: redact(msg).slice(0, MAX_LOG_MSG_CHARS),
     ...(cleanData ? { data: cleanData } : {}),
   };
-  logStore.set((prev) => {
-    const entries = prev.entries.length >= MAX ? prev.entries.slice(-(MAX - 1)) : prev.entries.slice();
-    entries.push(entry);
-    return { entries };
-  });
-  pending.push(entry);
+  pushRingEntry(entry);
+  if (directListeners.size > 0) {
+    for (const l of directListeners) l();
+  }
+  enqueuePending(entry);
   if (!native.available() && isWebRelayWorthy(level, scope)) {
-    webRelayQueue.push({
+    enqueueWebRelay({
       ts: entry.ts,
       level,
-      kind: scope.slice(0, 40) || "web",
-      msg: entry.msg.slice(0, 500),
+      kind: scope.slice(0, MAX_WEB_RELAY_SCOPE_CHARS) || "web",
+      msg: entry.msg.slice(0, MAX_WEB_RELAY_MSG_CHARS),
       ...(cleanData ? { data: cleanData } : {}),
     });
-    if (webRelayQueue.length > WEB_RELAY_MAX) {
-      webRelayQueue.splice(0, webRelayQueue.length - WEB_RELAY_MAX);
-    }
   }
   if (level === "warn" || level === "error") {
     if (flushTimer) {
       clearTimeout(flushTimer);
       flushTimer = null;
     }
-    queueMicrotask(flush);
-  } else if (!flushTimer) {
-    flushTimer = setTimeout(flush, 400);
+    if (!microtaskFlushQueued) {
+      microtaskFlushQueued = true;
+      queueMicrotask(() => flush(false));
+    }
+  } else if (!flushTimer && !microtaskFlushQueued) {
+    flushTimer = setTimeout(() => flush(true), LOG_FLUSH_INTERVAL_MS);
+    unrefTimer(flushTimer);
   }
   if (level === "error") console.error(`[${scope}] ${entry.msg}`);
 }

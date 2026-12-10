@@ -52,6 +52,8 @@ import {
   detectScreenInteraction,
   hasIdleComposerScreen,
   isFalseAntigravityWorkingState,
+  isFalseWorkingCandidateHarness,
+  isFalseWorkingState,
   isFalseBlockedCandidate,
   isFalseBlockedState,
   type AppNames,
@@ -127,7 +129,7 @@ import {
   type SpatialTabLayout,
 } from "./spatialLayout.ts";
 import { HotRead } from "./hotRead.ts";
-import { binding, ObservedModels } from "./observedModels.ts";
+import { binding, ObservedModels, reconcilePostSwitchObservedModel } from "./observedModels.ts";
 import { defaultListProcessParents } from "./ports.ts";
 import { getAgentModels, setAgentModelAndThinking } from "./models.ts";
 import { getAgentUsageReport } from "./usage.ts";
@@ -234,6 +236,65 @@ export function computeJitteredBackoff(
 }
 
 const QUIET_READ_RPCS = new Set(["portal.frame", "terminal.read", "session.events", "terminal.putChunk"]);
+
+/** Maximum live PTY terminals allowed on a single host to prevent Cmd+T / RPC fork-bombs. */
+export const MAX_CONCURRENT_PTYS = 128;
+const MAX_SPACE_FOLDERS_CACHE = 512;
+
+/** Minimum interval between forwarding pure OSC-0/1/2 title-only spinner chunks on raw terminal streams. */
+export const OSC_ONLY_TITLE_MIN_INTERVAL_MS = 1_000;
+
+/** Maximum payload size accepted by `terminal.input` RPC (256 KiB). */
+const MAX_TERMINAL_INPUT_BYTES = 262_144;
+/** Maximum number of completed `terminal.input` `inputId` entries retained per agent for retry dedup. */
+const MAX_RECENT_TERMINAL_INPUT_IDS = 256;
+/** Threshold above which a slow `terminal.input` PTY write emits a perf warning log. */
+const SLOW_TERMINAL_INPUT_WARN_MS = 250;
+/** Initial sequence number emitted by a newly mounted terminal surface (`++resizeSeqRef.current` from 0). */
+const INITIAL_TERMINAL_RESIZE_SEQ = 1;
+/** Maximum distinct client caller IDs tracked per agent in `lastTerminalResizeSeq`. */
+const MAX_RESIZE_CALLERS_PER_AGENT = 32;
+
+/**
+ * Returns true iff `chunk` is non-empty and consists strictly of complete OSC 0/1/2 terminal
+ * title sequences (`ESC ] 0|1|2 ; ... (BEL | ESC \)`) with zero visible text, CSI/SGR codes,
+ * or unterminated escapes. Used to throttle 12.5 Hz title spinner floods without delaying real output.
+ */
+export function isPureOscTitleChunk(chunk: Buffer | Uint8Array): boolean {
+  const len = chunk.length;
+  if (len < 5) return false;
+  let i = 0;
+  let sequences = 0;
+  while (i < len) {
+    if (i + 4 >= len) return false;
+    if (chunk[i] !== 0x1b || chunk[i + 1] !== 0x5d) return false;
+    const code = chunk[i + 2]!;
+    if (code !== 0x30 && code !== 0x31 && code !== 0x32) return false;
+    if (chunk[i + 3] !== 0x3b) return false;
+    i += 4;
+    let closed = false;
+    while (i < len) {
+      const b = chunk[i]!;
+      if (b === 0x07) {
+        i += 1;
+        closed = true;
+        break;
+      }
+      if (b === 0x1b) {
+        if (i + 1 < len && chunk[i + 1] === 0x5c) {
+          i += 2;
+          closed = true;
+          break;
+        }
+        return false;
+      }
+      i += 1;
+    }
+    if (!closed) return false;
+    sequences += 1;
+  }
+  return sequences > 0;
+}
 
 /** Cooldown per agent key for unresolved session-binding diagnostic notes (avoids log spam). */
 export const SESSION_BIND_DIAG_COOLDOWN_MS = 60_000;
@@ -583,11 +644,23 @@ export class Host {
           ? this.uniflo.sessionSourcePath(a.sessionKey).then((path) => readOmpPlan(a.sessionKey!, path)).catch(() => undefined)
           : nativeTodoEvent(a.sessionKey),
       ]);
-      for (const ev of page?.events ?? []) todo.observe(ev);
+      const pageEvents = page?.events ?? [];
+      for (const ev of pageEvents) todo.observe(ev);
       if (native) todo.observe(native);
-      if (!todo.list && canUseUniflo && page?.more && page.nextBefore) {
+      const isAgySession = /^(?:antigravity|agy):/.test(a.sessionKey);
+      const stopBackfillAtBoundary =
+        isAgySession &&
+        typeof todo.hasTurnBoundary === "function" &&
+        todo.hasTurnBoundary();
+      const needsHistoryBackfill =
+        !todo.hasFullSnapshot() &&
+        !stopBackfillAtBoundary &&
+        canUseUniflo &&
+        Boolean(page?.more && page.nextBefore);
+      if (needsHistoryBackfill && page?.nextBefore) {
         const olderPages: ConvEvent[][] = [];
         let cursor: string | null = page.nextBefore;
+        let bestProbe: TodoProjection | undefined;
         for (let step = 0; step < TODO_HISTORY_BACKFILL_MAX_PAGES && cursor; step += 1) {
           const older: { events: ConvEvent[]; more: boolean; nextBefore: string | null } | undefined = await this.uniflo
             .events(a.sessionKey, TODO_HISTORY_FETCH_LIMIT, cursor)
@@ -598,19 +671,53 @@ export class Host {
           for (let p = olderPages.length - 1; p >= 0; p -= 1) {
             for (const ev of olderPages[p]!) probe.observe(ev);
           }
-          if (probe.list) {
-            for (let p = olderPages.length - 1; p >= 0; p -= 1) {
-              for (const ev of olderPages[p]!) todo.observe(ev);
-            }
-            for (const ev of page.events) todo.observe(ev);
-            if (native) todo.observe(native);
+          for (const ev of pageEvents) probe.observe(ev);
+          if (native) probe.observe(native);
+          bestProbe = probe;
+          if (probe.hasFullSnapshot() || (typeof probe.hasTurnBoundary === "function" && probe.hasTurnBoundary())) {
             break;
           }
           if (!older.more || !older.nextBefore || older.nextBefore === cursor) break;
           cursor = older.nextBefore;
         }
+        if (bestProbe && (bestProbe.list || (typeof bestProbe.hasTurnBoundary === "function" && bestProbe.hasTurnBoundary()))) {
+          todo.adoptFrom(bestProbe);
+        }
       }
-      if (!todo.list && /^(?:antigravity|agy):/.test(a.sessionKey)) {
+      let hasTruncatedAgySteps = false;
+      if (isAgySession && !stopBackfillAtBoundary) {
+        for (let i = pageEvents.length - 1; i >= 0; i -= 1) {
+          const ev = pageEvents[i]!;
+          if (ev.kind === "user_message") break;
+          if (ev.kind === "system") {
+            const sub = (ev.subtype ?? "").toLowerCase();
+            if (sub === "checkpoint" || sub === "compact" || sub === "compaction") break;
+          }
+          if (ev.kind === "tool_call" && /^update_steps$/i.test((ev.name ?? "").replace(/^default_api:/i, ""))) {
+            if (ev.truncated) {
+              hasTruncatedAgySteps = true;
+              break;
+            }
+            const rawSteps =
+              ev.input && typeof ev.input === "object" && !Array.isArray(ev.input)
+                ? (ev.input as Record<string, unknown>).steps
+                : ev.input;
+            if (typeof rawSteps === "string") {
+              if (rawSteps.includes("<truncated")) {
+                hasTruncatedAgySteps = true;
+                break;
+              }
+              try {
+                JSON.parse(rawSteps);
+              } catch {
+                hasTruncatedAgySteps = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+      if ((!todo.list || hasTruncatedAgySteps) && !stopBackfillAtBoundary && isAgySession) {
         const sourcePath = await this.uniflo.sessionSourcePath(a.sessionKey).catch(() => undefined);
         const tailSteps = await readAntigravityLatestStepsEvent(a.sessionKey, sourcePath).catch(() => undefined);
         if (tailSteps) todo.observe(tailSteps);
@@ -621,7 +728,14 @@ export class Host {
     if (this.stopped || this.backgroundRuntimeBusy || !this.agents.length) return;
     this.backgroundRuntimeBusy = true;
     try {
-      await Promise.all([this.refreshProcessViews(), boundedMap(this.agents.filter(a => this.runtimeDemand.has(binding(a))), FS_READ_WIDTH, a => this.readTodos(a))]);
+      const todoTargets = this.agents.filter(
+        (a) =>
+          Boolean(a.sessionKey) &&
+          !a.isShell &&
+          !a.exitedToShell &&
+          (this.runtimeDemand.has(binding(a)) || a.status === "working" || !this.todos.has(a.sessionKey!)),
+      );
+      await Promise.all([this.refreshProcessViews(), boundedMap(todoTargets, FS_READ_WIDTH, (a) => this.readTodos(a))]);
       if (!this.stopped) this.publish();
     } finally { this.backgroundRuntimeBusy = false; }
   }
@@ -633,10 +747,28 @@ export class Host {
     const text = a.source === "hc" ? await this.hc.snapshotText(a.localId, 20) : a.source === "herdr" ? (await this.herdr.read(a.localId, 20)).text : "";
     return endsInPanel(text) ? "" : text.trimEnd().split("\n").slice(-MODEL_FOOTER_LINES).join("\n");
   }
-  /** Bounded per-agent dedup sets for `terminal.input` `inputId` retries. */
+  /** Bounded per-agent dedup sets of completed `terminal.input` `inputId` retries. */
   private recentTerminalInputIds = new Map<string, Set<string>>();
-  /** Highest applied `resizeSeq` per agent so out-of-order resizes never overwrite newer sizes. */
-  private lastTerminalResizeSeq = new Map<string, number>();
+  /** In-flight `terminal.input` promises keyed by `${agentKey}\0${inputId}` so retries await the true outcome. */
+  private inflightTerminalInputIds = new Map<string, Promise<{ ok: true }>>();
+  /** Per-agent, per-caller resize watermark (`mountGen` + monotonic `seq`) so out-of-order resizes never overwrite newer sizes without stalling remounts or other clients. */
+  private lastTerminalResizeSeq = new Map<string, Map<string, { mountGen: number; seq: number }>>();
+  /** Per-agent serialization chain for `hc.resize` so concurrent resizes never race out of order. */
+  private resizeChains = new Map<string, Promise<void>>();
+
+  private recordRecentTerminalInputId(agentKey: string, inputId: string): void {
+    let seen = this.recentTerminalInputIds.get(agentKey);
+    if (!seen) {
+      seen = new Set();
+      this.recentTerminalInputIds.set(agentKey, seen);
+    }
+    seen.add(inputId);
+    while (seen.size > MAX_RECENT_TERMINAL_INPUT_IDS) {
+      const oldest = seen.values().next().value;
+      if (oldest === undefined) break;
+      seen.delete(oldest);
+    }
+  }
   /** Single-flight coalescing for concurrent on-demand `sessionOf()` refreshes. */
   private sessionBindInflight: Promise<void> | null = null;
   /** Per-agent last emission timestamp for unresolved session-binding diagnostics (throttled). */
@@ -1521,7 +1653,7 @@ export class Host {
       } else {
         this.falseReviewBlockedByAgent.delete(next.key);
       }
-      if (next.status === "working" && next.harness.toLowerCase() === "antigravity") {
+      if (next.status === "working" && isFalseWorkingCandidateHarness(next.harness)) {
         if (this.hasActiveForegroundTurn(next.key, next.sessionKey)) {
           this.falseWorkingByAgent.delete(next.key);
         } else {
@@ -1551,6 +1683,9 @@ export class Host {
     for (const k of this.modelEventPos.keys()) if (!sessions.has(k)) this.modelEventPos.delete(k);
     for (const k of this.todos.keys()) if (!sessions.has(k)) this.todos.delete(k);
     for (const k of this.processViews.keys()) if (!liveKeys.has(k)) this.processViews.delete(k);
+    for (const k of this.recentTerminalInputIds.keys()) if (!liveKeys.has(k)) this.recentTerminalInputIds.delete(k);
+    for (const k of this.lastTerminalResizeSeq.keys()) if (!liveKeys.has(k)) this.lastTerminalResizeSeq.delete(k);
+    for (const k of this.resizeChains.keys()) if (!liveKeys.has(k)) this.resizeChains.delete(k);
     const projected = enriched.map((raw) => {
       const a = this.observedModels.project(raw);
 
@@ -3009,7 +3144,12 @@ export class Host {
     }
     if (e.kind === "tool_call") {
       const inp = typeof e.input === "string" ? e.input : e.input ? JSON.stringify(e.input) : "";
-      return `${base}|${e.call_id ?? ""}|${e.name}|${inp.length}|${inp.slice(0, 120)}`;
+      let h = 2166136261;
+      for (let i = 0; i < inp.length; i += 1) {
+        h ^= inp.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return `${base}|${e.call_id ?? ""}|${e.name}|${e.partial ? 1 : 0}|${e.truncated ? 1 : 0}|${inp.length}|${h >>> 0}`;
     }
     return JSON.stringify(e);
   }
@@ -3103,6 +3243,13 @@ export class Host {
       if (reply) this.streamReply.set(f.id, reply);
       if (bufferedBytes) this.streamPeerBufferedBytes.set(f.id, bufferedBytes);
       if (f.stream === "terminal") {
+        // Fresh terminal stream subscription resets this caller's resize sequence watermark so remounts start cleanly.
+        const resizeCallerKey = f.from || "_default";
+        const resizeByCaller = this.lastTerminalResizeSeq.get(a.key);
+        if (resizeByCaller) {
+          resizeByCaller.delete(resizeCallerKey);
+          if (resizeByCaller.size === 0) this.lastTerminalResizeSeq.delete(a.key);
+        }
         let stop: () => void = () => undefined;
         let openedRaw = false;
         let opened = false;
@@ -3129,18 +3276,35 @@ export class Host {
             const rawHistory = p.history === undefined ? 2000 : Number(p.history);
             const history = Math.min(Math.max(Number.isFinite(rawHistory) ? Math.floor(rawHistory) : 2000, 0), 4000);
             const display = p.display && typeof p.display === "object" ? (p.display as TerminalDisplay) : undefined;
+            let lastOscOnlyEmitAt = 0;
+            let lastEmitCols = cols;
+            let lastEmitRows = rows;
             stop = await this.hc.watchRaw(
               a.localId,
               { cols, rows, history, display },
               (chunk, curCols, curRows) => {
                 if (this.streamMeta.get(f.id) !== meta) return;
+                const nowMs = Date.now();
+                if (
+                  curCols === lastEmitCols &&
+                  curRows === lastEmitRows &&
+                  isPureOscTitleChunk(chunk) &&
+                  nowMs - lastOscOnlyEmitAt < OSC_ONLY_TITLE_MIN_INTERVAL_MS
+                ) {
+                  return;
+                }
+                if (isPureOscTitleChunk(chunk)) {
+                  lastOscOnlyEmitAt = nowMs;
+                }
+                lastEmitCols = curCols;
+                lastEmitRows = curRows;
                 const ev: TerminalDataEvent = {
                   kind: "terminal_data",
                   seq: ++seq,
                   data: chunk.toString("base64"),
                   cols: curCols,
                   rows: curRows,
-                  at: Date.now(),
+                  at: nowMs,
                 };
                 this.sendStream(f.id, ev);
               },
@@ -3155,7 +3319,8 @@ export class Host {
               const footer = screen.lines.slice(-MODEL_FOOTER_LINES).join("\n");
               if (footer === lastFooter) return;
               lastFooter = footer;
-              if (!endsInPanel(footer) && this.observedModels.observe(a, parseTerminalModelAndThinking(a.harness, footer))) this.publish();
+              const liveA = this.selfByKey.get(a.key) ?? a;
+              if (!endsInPanel(footer) && this.observedModels.observe(liveA, parseTerminalModelAndThinking(liveA.harness, footer))) this.publish();
             };
             if (a.source === "hc") {
               const history = Math.min(Math.max(Number(p.history ?? 120) || 120, 0), 600);
@@ -3231,6 +3396,7 @@ export class Host {
       let failing = false;
       let initialLoaded = false;
       let pendingReplaceReason: "rotate" | null = null;
+      const pendingRotateLive: ConvEvent[] = [];
       const tick = async () => {
         if (stopped || !activeSessionKey) return;
         if (busy) {
@@ -3253,15 +3419,26 @@ export class Host {
           if (pendingReplaceReason) {
             const reason = pendingReplaceReason;
             pendingReplaceReason = null;
+            const liveDuringRotate = pendingRotateLive.splice(0, pendingRotateLive.length);
+            const mergedEvents = r.events.slice();
+            if (liveDuringRotate.length > 0) {
+              const seenReplaceIds = new Set(mergedEvents.map((ev) => ev.id));
+              for (const ev of liveDuringRotate) {
+                if (ev.session === curKey && !seenReplaceIds.has(ev.id)) {
+                  seenReplaceIds.add(ev.id);
+                  mergedEvents.push(ev);
+                }
+              }
+            }
             seen.clear();
             liveAt.clear();
-            for (const e of r.events) seen.set(e.id, this.eventFastSig(e));
-            lastPageSnap = buildSessionPageSnapshot(r.events, r.more);
+            for (const e of mergedEvents) seen.set(e.id, this.eventFastSig(e));
+            lastPageSnap = buildSessionPageSnapshot(mergedEvents, r.more);
             initialLoaded = true;
             this.sendStream(f.id, {
               kind: "session_replace",
               sessionKey: curKey,
-              events: r.events,
+              events: mergedEvents,
               more: r.more,
               nextBefore: r.nextBefore,
               reason,
@@ -3307,7 +3484,12 @@ export class Host {
           }
 
           let todoUpdated = false;
-          const liveAgentForTodo = !p.sub && a.sessionKey === curKey ? a : undefined;
+          const liveAgent = this.agents.find((x) => x.key === a.key) ?? this.selfByKey.get(a.key) ?? a;
+          const liveAgentForTodo = !p.sub
+            ? liveAgent.sessionKey === curKey
+              ? liveAgent
+              : { ...liveAgent, sessionKey: curKey }
+            : undefined;
           const todoProj = liveAgentForTodo ? this.todoFor(liveAgentForTodo) : undefined;
           for (const e of r.events) {
             if (todoProj?.observe(e)) todoUpdated = true;
@@ -3343,8 +3525,14 @@ export class Host {
         offLive?.();
         offLive = this.uniflo.onEvents(key, (e) => {
           if (stopped || activeSessionKey !== key) return;
-          if (e) forward(e, true);
-          else void tick();
+          if (e) {
+            if (pendingReplaceReason) {
+              if (pendingRotateLive.length < 200) pendingRotateLive.push(e);
+            }
+            forward(e, true);
+          } else {
+            void tick();
+          }
         });
       };
       attachLive(sessionKey);
@@ -3354,6 +3542,7 @@ export class Host {
         offLive = null;
         seen.clear();
         liveAt.clear();
+        pendingRotateLive.length = 0;
         lastPageSnap = null;
         initialLoaded = false;
         pendingReplaceReason = null;
@@ -3365,6 +3554,7 @@ export class Host {
         meta.agentSessionKey = nextKey;
         seen.clear();
         liveAt.clear();
+        pendingRotateLive.length = 0;
         lastPageSnap = null;
         initialLoaded = false;
         pendingReplaceReason = "rotate";
@@ -3769,9 +3959,6 @@ export class Host {
       // Insert soft-steer right behind the currently draining head so it cuts ahead without killing the turn.
       q.splice(1, 0, { id, text, enter, delivery });
       position = 1;
-      for (let i = 2; i < q.length; i++) {
-        this.queueEvent(a.key, { queueId: q[i]!.id, status: "queued", position: i });
-      }
     } else {
       q.push({ id, text, enter, delivery });
     }
@@ -3793,18 +3980,16 @@ export class Host {
           /* surfaced to caller promise */
         }
         q.shift();
-        for (let i = 0; i < q.length; i++) {
-          if (!q[i]!.run) this.queueEvent(a.key, { queueId: q[i]!.id, status: "queued", position: i });
-        }
         continue;
       }
       this.queueEvent(a.key, { queueId: item.id, status: "sending", position: 0 });
       try {
-        const wasWorking = a.status === "working";
-        if (a.source === "hc") {
-          await this.hc.send(a.localId, item.text, item.enter, { harness: a.harness });
+        const liveA = this.selfByKey.get(a.key) ?? this.agents.find((x) => x.key === a.key) ?? a;
+        const wasWorking = liveA.status === "working";
+        if (liveA.source === "hc") {
+          await this.hc.send(liveA.localId, item.text, item.enter, { harness: liveA.harness });
           if (item.enter && item.delivery === "steer" && wasWorking) {
-            const cap = getHarnessPeerSteerCapability(a.harness);
+            const cap = getHarnessPeerSteerCapability(liveA.harness);
             if (cap.supportsActiveSteering && !cap.activeSteeringInterruptsTools && cap.steerKey) {
               await this.steerHcTerminalActive(
                 () => {
@@ -3823,7 +4008,7 @@ export class Host {
             }
           }
         } else {
-          await this.herdr.send(a.localId, item.text, item.enter);
+          await this.herdr.send(liveA.localId, item.text, item.enter);
         }
         if (this.subscreenByAgent.delete(a.key)) this.publish();
         this.queueEvent(a.key, { queueId: item.id, status: "sent", position: 0 });
@@ -3831,9 +4016,6 @@ export class Host {
         this.queueEvent(a.key, { queueId: item.id, status: "failed", position: 0, message: (e as Error).message });
       }
       q.shift();
-      for (let i = 0; i < q.length; i++) {
-        if (!q[i]!.run) this.queueEvent(a.key, { queueId: q[i]!.id, status: "queued", position: i });
-      }
     }
     this.sendQueues.delete(a.key);
   }
@@ -4025,12 +4207,12 @@ export class Host {
             } else if (this.falseReviewBlockedByAgent.delete(a.key)) {
               changed = true;
             }
-            if (rawStatus === "working" && rawHarness.toLowerCase() === "antigravity") {
+            if (rawStatus === "working" && isFalseWorkingCandidateHarness(rawHarness)) {
               const currentSessionKey = this.selfByKey.get(a.key)?.sessionKey ?? a.sessionKey;
               if (this.hasActiveForegroundTurn(a.key, currentSessionKey)) {
                 if (this.falseWorkingByAgent.delete(a.key)) changed = true;
               } else {
-                const isFalseWork = isFalseAntigravityWorkingState({
+                const isFalseWork = isFalseWorkingState({
                   harness: rawHarness,
                   status: rawStatus,
                   screen: text,
@@ -4044,7 +4226,7 @@ export class Host {
                     this.note(
                       "info",
                       "hc.false_working",
-                      `demoted false antigravity "working" state (footer idle) on ${a.localId} -> ${demotedFinishedStatus(rawTerm)}`,
+                      `demoted false ${rawHarness} "working" state (footer idle) on ${a.localId} -> ${demotedFinishedStatus(rawTerm)}`,
                       { agent: a.key },
                     );
                   }
@@ -4589,12 +4771,13 @@ export class Host {
       if (p.enter !== false) {
         this.portal.observeSubmittedCommand(a, p.text, "user_send");
       }
-      // In a turn, the program keeps typed text in its input box until the turn ends.
-      const waiting = p.enter !== false && status === "working";
+      // In a turn, the program keeps typed text in its input box until the turn ends;
+      // mid-turn steer (`delivery === "steer"`) injects directly and is not registered in `this.waits`.
+      const waiting = p.enter !== false && status === "working" && delivery !== "steer";
       if (p.enter !== false) this.bumpForegroundGen(a.key);
       const clearedFalseWorking = p.enter !== false && this.falseWorkingByAgent.delete(a.key);
       if (waiting) {
-        this.waits.add(a.key, queued.id, p.text, hostTs);
+        this.waits.add(a.key, queued.id, p.text, hostTs, watermark ?? undefined);
         this.watchWaits();
         this.publish();
       } else if (clearedFalseWorking) {
@@ -4621,31 +4804,27 @@ export class Host {
       const t0 = Date.now();
       this.writable();
       const a = this.resolve(p.agent);
-      if (typeof p.data !== "string" || !p.data || p.data.length > 262_144) throw new RpcFailure("bad_request", "data is required");
+      if (typeof p.data !== "string" || !p.data || p.data.length > MAX_TERMINAL_INPUT_BYTES) {
+        throw new RpcFailure("bad_request", "data is required");
+      }
       const inputId = typeof p.inputId === "string" && p.inputId ? p.inputId : "";
-      let seen: Set<string> | undefined;
+      const inflightKey = inputId ? `${a.key}\0${inputId}` : "";
       if (inputId) {
-        seen = this.recentTerminalInputIds.get(a.key);
-        if (!seen) {
-          seen = new Set();
-          this.recentTerminalInputIds.set(a.key, seen);
-        }
-        if (seen.has(inputId)) {
+        if (this.recentTerminalInputIds.get(a.key)?.has(inputId)) {
           return { ok: true as const };
         }
-        seen.add(inputId);
-        if (seen.size > 256) {
-          const oldest = seen.values().next().value;
-          if (oldest !== undefined) seen.delete(oldest);
+        const existing = this.inflightTerminalInputIds.get(inflightKey);
+        if (existing) {
+          return await existing;
         }
       }
-      try {
+      const deliver = async (): Promise<{ ok: true }> => {
         if (a.source === "hc" || (a.source === "herdr" && this.hc.terminals.has(a.localId))) {
           const ptyStart = Date.now();
           await this.hc.input(a.localId, p.data, Boolean(p.auto));
           const ptyMs = Date.now() - ptyStart;
           const totalMs = Date.now() - t0;
-          if (totalMs >= 250) {
+          if (totalMs >= SLOW_TERMINAL_INPUT_WARN_MS) {
             this.note("warn", "perf.input", `slow terminal.input ${a.localId} (${totalMs}ms)`, {
               agent: a.localId,
               bytes: p.data.length,
@@ -4660,19 +4839,38 @@ export class Host {
               this.scheduleInteractionRescan();
             }
           }
+          if (inputId) this.recordRecentTerminalInputId(a.key, inputId);
           return { ok: true as const };
         }
         if (a.source === "herdr" && (p.data === "\x1b[13;2u" || p.data === "\x1b[27;2;13~" || p.data === "\x1b\r")) {
           await this.herdr.keys(a.localId, ["shift+enter"]);
+          if (inputId) this.recordRecentTerminalInputId(a.key, inputId);
           return { ok: true as const };
         }
         throw new RpcFailure("unsupported", "这个 agent 不是桌面 herdr 开的，只能用输入框发送");
-      } catch (err) {
-        if (inputId) seen?.delete(inputId);
-        throw err;
+      };
+
+      let runPromise: Promise<{ ok: true }> | undefined;
+      runPromise = (async (): Promise<{ ok: true }> => {
+        try {
+          // Fast path: when no serialized task (e.g. `/model` switch, slash capture, rewind) is active on this agent,
+          // write directly with zero queue overhead; otherwise queue behind it so keystrokes never corrupt CLI commands.
+          if ((this.sendQueues.get(a.key)?.length ?? 0) > 0) {
+            return await this.enqueueSerializedTask(a, "terminal.input", deliver);
+          }
+          return await deliver();
+        } finally {
+          if (inflightKey && this.inflightTerminalInputIds.get(inflightKey) === runPromise) {
+            this.inflightTerminalInputIds.delete(inflightKey);
+          }
+        }
+      })();
+      if (inflightKey) {
+        this.inflightTerminalInputIds.set(inflightKey, runPromise);
       }
+      return await runPromise;
     },
-    "terminal.resize": async (p) => {
+    "terminal.resize": async (p, from) => {
       this.writable();
       const a = this.resolve(p.agent);
       const cols = Number(p.cols);
@@ -4680,16 +4878,73 @@ export class Host {
       if (!Number.isFinite(cols) || !Number.isFinite(rows) || cols < 10 || cols > 500 || rows < 2 || rows > 200) {
         throw new RpcFailure("bad_request", "cols and rows must be valid terminal dimensions");
       }
-      if (typeof p.resizeSeq === "number" && Number.isFinite(p.resizeSeq)) {
-        const prevSeq = this.lastTerminalResizeSeq.get(a.key) ?? 0;
-        if (p.resizeSeq <= prevSeq) {
+      const hasSeq = typeof p.resizeSeq === "number" && Number.isFinite(p.resizeSeq);
+      const callerKey = from || "_default";
+      let byCaller: Map<string, { mountGen: number; seq: number }> | undefined;
+      let myGen = 0;
+      let mySeq = 0;
+      let rollbackSeq = 0;
+      if (hasSeq) {
+        mySeq = p.resizeSeq!;
+        byCaller = this.lastTerminalResizeSeq.get(a.key);
+        if (!byCaller) {
+          byCaller = new Map();
+          this.lastTerminalResizeSeq.set(a.key, byCaller);
+        }
+        const cur = byCaller.get(callerKey);
+        const isFreshMount = mySeq === INITIAL_TERMINAL_RESIZE_SEQ;
+        if (!isFreshMount && mySeq <= (cur?.seq ?? 0)) {
           return { ok: true as const };
         }
-        this.lastTerminalResizeSeq.set(a.key, p.resizeSeq);
+        if (isFreshMount) {
+          myGen = (cur?.mountGen ?? 0) + 1;
+          rollbackSeq = 0;
+        } else {
+          myGen = cur?.mountGen ?? 1;
+          rollbackSeq = cur?.seq ?? 0;
+        }
+        if (!byCaller.has(callerKey) && byCaller.size >= MAX_RESIZE_CALLERS_PER_AGENT) {
+          const oldestCaller = byCaller.keys().next().value;
+          if (oldestCaller !== undefined) byCaller.delete(oldestCaller);
+        }
+        byCaller.set(callerKey, { mountGen: myGen, seq: mySeq });
       }
       if (a.source === "hc" || (a.source === "herdr" && this.hc.terminals.has(a.localId))) {
         const display = p.display && typeof p.display === "object" ? p.display : undefined;
-        await this.hc.resize(a.localId, Math.round(cols), Math.round(rows), display);
+        const prevChain = this.resizeChains.get(a.key) ?? Promise.resolve();
+        let releaseChain!: () => void;
+        const myChain = new Promise<void>((resolve) => {
+          releaseChain = resolve;
+        });
+        this.resizeChains.set(a.key, myChain);
+        try {
+          await prevChain;
+          if (hasSeq && byCaller) {
+            const latest = byCaller.get(callerKey);
+            if (latest && (latest.mountGen !== myGen || latest.seq !== mySeq)) {
+              return { ok: true as const };
+            }
+          }
+          await this.hc.resize(a.localId, Math.round(cols), Math.round(rows), display);
+        } catch (err) {
+          if (hasSeq && byCaller) {
+            const latest = byCaller.get(callerKey);
+            if (latest && latest.mountGen === myGen && latest.seq === mySeq) {
+              if (rollbackSeq > 0) {
+                latest.seq = rollbackSeq;
+              } else {
+                byCaller.delete(callerKey);
+                if (byCaller.size === 0) this.lastTerminalResizeSeq.delete(a.key);
+              }
+            }
+          }
+          throw err;
+        } finally {
+          releaseChain();
+          if (this.resizeChains.get(a.key) === myChain) {
+            this.resizeChains.delete(a.key);
+          }
+        }
       }
       return { ok: true as const };
     },
@@ -4934,7 +5189,13 @@ export class Host {
         });
       }
       for (const s of spaces) {
-        if (s.folder) this.spaceFolders.set(s.id, s.folder);
+        if (s.folder) {
+          if (this.spaceFolders.size >= MAX_SPACE_FOLDERS_CACHE && !this.spaceFolders.has(s.id)) {
+            const oldest = this.spaceFolders.keys().next().value;
+            if (oldest !== undefined) this.spaceFolders.delete(oldest);
+          }
+          this.spaceFolders.set(s.id, s.folder);
+        }
       }
       return {
         spaces,
@@ -5037,6 +5298,9 @@ export class Host {
     "agent.create": async (p) => {
       this.writable();
       if (!this.sources.includes("hc")) throw new RpcFailure("unsupported", "这台电脑没有装桌面 herdr");
+      if (this.hc.terminals.size >= MAX_CONCURRENT_PTYS) {
+        throw new RpcFailure("bad_request", `当前主机活跃终端数已达上限 (${MAX_CONCURRENT_PTYS})，请先关闭闲置终端后再新建`);
+      }
       const launcher = typeof p.launcher === "string" ? (await this.launchers).find((l) => l.id === p.launcher) : undefined;
       if (!launcher) throw new RpcFailure("bad_request", "这台电脑上没有这个程序");
       const str = (v: unknown, max: number) => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : undefined);
@@ -5421,17 +5685,42 @@ export class Host {
       const a = this.resolve(p.agent);
       return this.enqueueSerializedTask(a, "/model", async () => {
         const current = this.resolve(p.agent);
-        if (binding(current) !== binding(a) || current.isShell || current.exitedToShell || current.interaction || current.subscreen || !["idle", "done"].includes(current.status))
+        let canSwitchStatus = ["idle", "done"].includes(current.status);
+        if (
+          !canSwitchStatus &&
+          current.status === "working" &&
+          current.source === "hc" &&
+          isFalseWorkingCandidateHarness(current.harness) &&
+          !this.hasActiveForegroundTurn(current.key, current.sessionKey)
+        ) {
+          const liveScreen = await this.hc.snapshotText(current.localId, 40).catch(() => "");
+          if (
+            liveScreen &&
+            isFalseWorkingState({ harness: current.harness, status: current.status, screen: liveScreen })
+          ) {
+            canSwitchStatus = true;
+          }
+        }
+        if (binding(current) !== binding(a) || current.isShell || current.exitedToShell || current.interaction || current.subscreen || !canSwitchStatus)
           throw new RpcFailure("bad_request", "请在同一 Agent 的空闲输入框中切换模型");
+        const previousModel = current.model;
+        const previousThinking = current.thinkingLevel;
         this.observedModels.invalidate(a);
         this.modelReads.drop(this.modelReadKey(current));
         const submitted = await setAgentModelAndThinking(current, p, { hc: this.hc, herdr: this.herdr });
         this.modelReads.drop(this.modelReadKey(current));
         if (binding(this.resolve(p.agent)) !== binding(a)) throw new RpcFailure("not_found", "会话已更换");
         const version = this.observedModels.version(a);
-        const observed = parseTerminalModelAndThinking(a.harness, await this.readModelText(a).catch(() => ""));
+        const rawObserved = parseTerminalModelAndThinking(a.harness, await this.readModelText(a).catch(() => ""));
+        const observed = reconcilePostSwitchObservedModel({
+          observed: rawObserved,
+          requestedModel: p.modelId,
+          requestedThinking: p.thinkingLevel,
+          previousModel,
+          previousThinking,
+        });
         if (binding(this.resolve(p.agent)) !== binding(a)) throw new RpcFailure("not_found", "会话已更换");
-        if (this.observedModels.observe(a, observed, version)) this.publishNow();
+        if ((observed.currentModel || observed.currentThinking) && this.observedModels.observe(a, observed, version)) this.publishNow();
         const active = this.resolve(p.agent);
         const matched = (!p.modelId || active.model === p.modelId) && (!p.thinkingLevel || active.thinkingLevel === p.thinkingLevel);
         return {

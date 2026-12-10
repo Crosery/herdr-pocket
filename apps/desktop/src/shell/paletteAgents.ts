@@ -3,6 +3,7 @@ import { GROUP_RANK, homeFolder, lastChange, listGroup, shortAgo, type ListGroup
 import {
   fzfScoreMultiToken,
   hasCjkChars,
+  isCjkCharCode,
   PALETTE_SEARCH_TIMINGS,
   parsePaletteQuery,
   type FuzzyField,
@@ -48,6 +49,9 @@ export const PALETTE_DEDUP_CONFIG = {
   MIN_SNIPPET_OVERLAP_CHARS: 18,
   SNIPPET_KEY_PREFIX_CHARS: 96,
 } as const;
+
+/** Maximum ranked rows returned by `rankPaletteItems` so 10k+ agent workspaces stay sub-frame per keystroke. */
+export const MAX_PALETTE_RESULTS = 200;
 
 export type PaletteSearchScope = "all" | "agent" | "content" | "files";
 export type PaletteDeepSearchScope = "all" | "content" | "files";
@@ -377,6 +381,320 @@ function buildItemFields(item: FilterablePaletteItem): FuzzyField[] {
   return fields;
 }
 
+const ASCII_LOWER_A = 97;
+const ASCII_LOWER_Z = 122;
+const ALL_ASCII_LETTERS_MASK = (1 << 26) - 1;
+const MAX_PINYIN_BIT_CACHE = 4_096;
+
+const PINYIN_INITIAL_BOUNDARIES: ReadonlyArray<readonly [number, string]> = [
+  [1 << 0, "阿"], // a
+  [1 << 1, "八"], // b
+  [1 << 2, "嚓"], // c
+  [1 << 3, "哒"], // d
+  [1 << 4, "妸"], // e
+  [1 << 5, "发"], // f
+  [1 << 6, "旮"], // g
+  [1 << 7, "哈"], // h
+  [1 << 9, "讥"], // j
+  [1 << 10, "咔"], // k
+  [1 << 11, "垃"], // l
+  [1 << 12, "妈"], // m
+  [1 << 13, "拿"], // n
+  [1 << 14, "喔"], // o
+  [1 << 15, "妑"], // p
+  [1 << 16, "七"], // q
+  [1 << 17, "呥"], // r
+  [1 << 18, "撒"], // s
+  [1 << 19, "他"], // t
+  [1 << 22, "屲"], // w
+  [1 << 23, "夕"], // x
+  [1 << 24, "丫"], // y
+  [1 << 25, "帀"], // z
+];
+
+let palettePinyinCollator: Intl.Collator | null | undefined;
+const pinyinBitCache = new Map<number, number>();
+
+function getPalettePinyinCollator(): Intl.Collator | null {
+  if (palettePinyinCollator !== undefined) return palettePinyinCollator;
+  try {
+    const collator = new Intl.Collator("zh-Hans-CN-u-co-pinyin");
+    if (
+      collator.compare("阿", "八") < 0 &&
+      collator.compare("八", "嚓") < 0 &&
+      collator.compare("夕", "丫") < 0
+    ) {
+      palettePinyinCollator = collator;
+    } else {
+      palettePinyinCollator = null;
+    }
+  } catch {
+    palettePinyinCollator = null;
+  }
+  return palettePinyinCollator;
+}
+
+function cjkPinyinInitialBit(code: number): number {
+  const cached = pinyinBitCache.get(code);
+  if (cached !== undefined) return cached;
+  const collator = getPalettePinyinCollator();
+  if (!collator) return ALL_ASCII_LETTERS_MASK;
+  const ch = String.fromCharCode(code);
+  let bit = 0;
+  if (collator.compare(ch, PINYIN_INITIAL_BOUNDARIES[0]![1]) >= 0) {
+    let lo = 0;
+    let hi = PINYIN_INITIAL_BOUNDARIES.length - 1;
+    let best = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (collator.compare(ch, PINYIN_INITIAL_BOUNDARIES[mid]![1]) >= 0) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    bit = PINYIN_INITIAL_BOUNDARIES[best]![0];
+  }
+  if (pinyinBitCache.size >= MAX_PINYIN_BIT_CACHE) {
+    pinyinBitCache.clear();
+  }
+  pinyinBitCache.set(code, bit);
+  return bit;
+}
+
+interface CachedPaletteItemIndex {
+  label: string;
+  hint: string | undefined;
+  terms: string | undefined;
+  kind: FilterablePaletteItem["kind"];
+  agent: PaletteAgentMeta | undefined;
+  fields: FuzzyField[];
+  combinedLower: string;
+  asciiLetterMask: number;
+  hasCjk: boolean;
+  maxFieldLen: number;
+  maxCjkFieldLen: number;
+}
+
+interface CachedPalettePoolIndex {
+  length: number;
+  firstItem: FilterablePaletteItem | undefined;
+  lastItem: FilterablePaletteItem | undefined;
+  allEntries: CachedPaletteItemIndex[];
+  jumpItems: FilterablePaletteItem[];
+  jumpEntries: CachedPaletteItemIndex[];
+}
+
+const paletteItemIndexCache = new WeakMap<FilterablePaletteItem, CachedPaletteItemIndex>();
+const palettePoolIndexCache = new WeakMap<readonly FilterablePaletteItem[], CachedPalettePoolIndex>();
+
+function getOrBuildItemIndex(item: FilterablePaletteItem): CachedPaletteItemIndex {
+  const cached = paletteItemIndexCache.get(item);
+  if (
+    cached &&
+    cached.label === item.label &&
+    cached.hint === item.hint &&
+    cached.terms === item.terms &&
+    cached.kind === item.kind &&
+    cached.agent === item.agent
+  ) {
+    return cached;
+  }
+
+  const fields = buildItemFields(item);
+  let asciiLetterMask = 0;
+  let hasCjk = false;
+  let maxFieldLen = 0;
+  let maxCjkFieldLen = 0;
+  const lowerParts: string[] = [];
+
+  for (let i = 0; i < fields.length; i++) {
+    const text = fields[i]!.text;
+    const len = text.length;
+    if (len === 0) continue;
+    if (len > maxFieldLen) maxFieldLen = len;
+    const lower = text.toLowerCase();
+    lowerParts.push(lower);
+    let fieldHasCjk = false;
+    for (let j = 0; j < lower.length; j++) {
+      const code = lower.charCodeAt(j);
+      if (code >= ASCII_LOWER_A && code <= ASCII_LOWER_Z) {
+        asciiLetterMask |= 1 << (code - ASCII_LOWER_A);
+      } else if (isCjkCharCode(code)) {
+        fieldHasCjk = true;
+        asciiLetterMask |= cjkPinyinInitialBit(code);
+      }
+    }
+    if (fieldHasCjk) {
+      hasCjk = true;
+      if (len > maxCjkFieldLen) maxCjkFieldLen = len;
+    }
+  }
+
+  const built: CachedPaletteItemIndex = {
+    label: item.label,
+    hint: item.hint,
+    terms: item.terms,
+    kind: item.kind,
+    agent: item.agent,
+    fields,
+    combinedLower: lowerParts.join("\u0000"),
+    asciiLetterMask,
+    hasCjk,
+    maxFieldLen,
+    maxCjkFieldLen,
+  };
+  paletteItemIndexCache.set(item, built);
+  return built;
+}
+
+function getOrBuildPoolIndex<T extends FilterablePaletteItem>(items: readonly T[]): CachedPalettePoolIndex {
+  const firstItem = items[0];
+  const lastItem = items.length > 0 ? items[items.length - 1] : undefined;
+  const cached = palettePoolIndexCache.get(items);
+  if (
+    cached &&
+    cached.length === items.length &&
+    cached.firstItem === firstItem &&
+    cached.lastItem === lastItem
+  ) {
+    return cached;
+  }
+  const allEntries = new Array<CachedPaletteItemIndex>(items.length);
+  const jumpItems: FilterablePaletteItem[] = [];
+  const jumpEntries: CachedPaletteItemIndex[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!;
+    const entry = getOrBuildItemIndex(item);
+    allEntries[i] = entry;
+    if (item.kind === "agent" || item.kind === "tab") {
+      jumpItems.push(item);
+      jumpEntries.push(entry);
+    }
+  }
+  const built: CachedPalettePoolIndex = {
+    length: items.length,
+    firstItem,
+    lastItem,
+    allEntries,
+    jumpItems,
+    jumpEntries,
+  };
+  palettePoolIndexCache.set(items, built);
+  return built;
+}
+
+interface CompiledQueryTokenCheck {
+  pLower: string;
+  len: number;
+  letterMask: number;
+  pureAsciiLetters: boolean;
+  firstChar: string;
+  canFastFilter: boolean;
+}
+
+function compileQueryTokenChecks(tokens: readonly { pattern: string }[]): CompiledQueryTokenCheck[] {
+  const checks: CompiledQueryTokenCheck[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const pattern = tokens[i]!.pattern;
+    if (pattern.length === 0) continue;
+    const pLower = pattern.toLowerCase();
+    // Skip fast pre-filter on rare Unicode length-expanding lowercase (e.g. Turkish dotted capital İ).
+    const canFastFilter = pLower.length === pattern.length;
+    let letterMask = 0;
+    let pureAsciiLetters = true;
+    for (let j = 0; j < pLower.length; j++) {
+      const code = pLower.charCodeAt(j);
+      if (code >= ASCII_LOWER_A && code <= ASCII_LOWER_Z) {
+        letterMask |= 1 << (code - ASCII_LOWER_A);
+      } else {
+        pureAsciiLetters = false;
+      }
+    }
+    checks.push({
+      pLower,
+      len: pLower.length,
+      letterMask,
+      pureAsciiLetters,
+      firstChar: pLower[0]!,
+      canFastFilter,
+    });
+  }
+  return checks;
+}
+
+function isSubsequenceInCombined(combinedLower: string, check: CompiledQueryTokenCheck): boolean {
+  let pos = combinedLower.indexOf(check.firstChar);
+  if (pos === -1) return false;
+  const pLower = check.pLower;
+  const m = check.len;
+  if (m === 1) return true;
+  const n = combinedLower.length;
+  let pi = 1;
+  let targetCode = pLower.charCodeAt(1);
+  for (let ti = pos + 1; ti < n; ti++) {
+    if (combinedLower.charCodeAt(ti) === targetCode) {
+      pi += 1;
+      if (pi === m) return true;
+      targetCode = pLower.charCodeAt(pi);
+    }
+  }
+  return false;
+}
+
+function passesItemPreFilter(entry: CachedPaletteItemIndex, checks: readonly CompiledQueryTokenCheck[]): boolean {
+  for (let i = 0; i < checks.length; i++) {
+    const check = checks[i]!;
+    if (!check.canFastFilter) continue;
+    if (check.len > entry.maxFieldLen) return false;
+    if ((entry.asciiLetterMask & check.letterMask) !== check.letterMask) return false;
+    if (!check.pureAsciiLetters || !entry.hasCjk || check.len > entry.maxCjkFieldLen) {
+      if (!isSubsequenceInCombined(entry.combinedLower, check)) return false;
+    }
+  }
+  return true;
+}
+
+interface HeapScoredItem<T extends FilterablePaletteItem> extends RankedPaletteItem<T> {
+  originalIdx: number;
+}
+
+/** Returns true when `a` is strictly worse than `b` (min-heap root holds the worst retained top-K entry). */
+function isWorseScored<T extends FilterablePaletteItem>(a: HeapScoredItem<T>, b: HeapScoredItem<T>): boolean {
+  return a.score < b.score || (a.score === b.score && a.originalIdx > b.originalIdx);
+}
+
+function heapPush<T extends FilterablePaletteItem>(heap: HeapScoredItem<T>[], node: HeapScoredItem<T>): void {
+  let idx = heap.length;
+  heap.push(node);
+  while (idx > 0) {
+    const parent = (idx - 1) >> 1;
+    if (!isWorseScored(node, heap[parent]!)) break;
+    heap[idx] = heap[parent]!;
+    idx = parent;
+  }
+  heap[idx] = node;
+}
+
+function heapReplaceRoot<T extends FilterablePaletteItem>(heap: HeapScoredItem<T>[], node: HeapScoredItem<T>): void {
+  const len = heap.length;
+  let idx = 0;
+  while (true) {
+    const left = (idx << 1) + 1;
+    if (left >= len) break;
+    const right = left + 1;
+    let worstChild = left;
+    if (right < len && isWorseScored(heap[right]!, heap[left]!)) {
+      worstChild = right;
+    }
+    if (!isWorseScored(heap[worstChild]!, node)) break;
+    heap[idx] = heap[worstChild]!;
+    idx = worstChild;
+  }
+  heap[idx] = node;
+}
+
 /**
  * Ranks and filters palette rows with fzf-v2 multi-token scoring and highlight positions.
  * Empty queries preserve sidebar status-group order (and recent commands first in `command` mode).
@@ -386,62 +704,116 @@ export function rankPaletteItems<T extends FilterablePaletteItem>(
   mode: "command" | "jump",
   query: string,
   recent: readonly string[] = [],
+  limit = MAX_PALETTE_RESULTS,
 ): RankedPaletteItem<T>[] {
-  const pool = mode === "jump" ? items.filter((i) => i.kind === "agent" || i.kind === "tab") : [...items];
+  const maxResults = Math.max(0, limit);
+  if (maxResults === 0) return [];
   const trimmed = query.trim();
 
   if (!trimmed) {
     if (mode === "jump") {
-      return pool.map((item) => ({
-        item,
+      const out: RankedPaletteItem<T>[] = [];
+      for (let i = 0; i < items.length && out.length < maxResults; i++) {
+        const item = items[i]!;
+        if (item.kind !== "agent" && item.kind !== "tab") continue;
+        out.push({
+          item,
+          score: 0,
+          labelPositions: [],
+          hintPositions: [],
+          spacePositions: [],
+          cwdPositions: [],
+        });
+      }
+      return out;
+    }
+    const out: RankedPaletteItem<T>[] = [];
+    if (recent.length > 0) {
+      const wanted = new Set(recent);
+      const foundById = new Map<string, T>();
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i]!;
+        if (wanted.has(item.id) && item.kind !== "agent" && !foundById.has(item.id)) {
+          foundById.set(item.id, item);
+          if (foundById.size === wanted.size) break;
+        }
+      }
+      for (let i = 0; i < recent.length && out.length < maxResults; i++) {
+        const hit = foundById.get(recent[i]!);
+        if (!hit) continue;
+        out.push({
+          item: { ...hit, group: "最近", id: `recent:${hit.id}` },
+          score: 0,
+          labelPositions: [],
+          hintPositions: [],
+          spacePositions: [],
+          cwdPositions: [],
+        });
+      }
+    }
+    for (let i = 0; i < items.length && out.length < maxResults; i++) {
+      out.push({
+        item: items[i]!,
         score: 0,
         labelPositions: [],
         hintPositions: [],
         spacePositions: [],
         cwdPositions: [],
-      }));
+      });
     }
-    const byId = new Map(items.map((i) => [i.id, i]));
-    const head = recent
-      .map((id) => byId.get(id))
-      .filter((i): i is T => Boolean(i) && i!.kind !== "agent")
-      .map((i) => ({ ...i, group: "最近", id: `recent:${i.id}` }));
-    return [...head, ...pool].map((item) => ({
-      item,
-      score: 0,
-      labelPositions: [],
-      hintPositions: [],
-      spacePositions: [],
-      cwdPositions: [],
-    }));
+    return out;
   }
 
+  const poolIndex = getOrBuildPoolIndex(items);
+  const poolItems = (mode === "jump" ? poolIndex.jumpItems : items) as readonly T[];
+  const poolEntries = mode === "jump" ? poolIndex.jumpEntries : poolIndex.allEntries;
   const parsedTokens = parsePaletteQuery(trimmed);
-  const scored: Array<RankedPaletteItem<T> & { originalIdx: number }> = [];
-  for (let idx = 0; idx < pool.length; idx++) {
-    const item = pool[idx]!;
-    const match = fzfScoreMultiToken(parsedTokens, buildItemFields(item));
+  const tokenChecks = compileQueryTokenChecks(parsedTokens);
+
+  const bounded = Number.isFinite(maxResults) && maxResults < poolItems.length;
+  const heap: HeapScoredItem<T>[] = [];
+
+  for (let idx = 0; idx < poolItems.length; idx++) {
+    const entry = poolEntries[idx]!;
+    if (!passesItemPreFilter(entry, tokenChecks)) continue;
+    const match = fzfScoreMultiToken(parsedTokens, entry.fields);
     if (!match) continue;
-    scored.push({
-      item,
+    // Since `idx` increases monotonically, a candidate at capacity can only displace root with a strictly higher score.
+    if (bounded && heap.length >= maxResults && match.score <= heap[0]!.score) {
+      continue;
+    }
+    const candidate: HeapScoredItem<T> = {
+      item: poolItems[idx]!,
       score: match.score,
       labelPositions: match.positionsByField.get(FIXED_FIELD_INDEX.LABEL) ?? [],
       hintPositions: match.positionsByField.get(FIXED_FIELD_INDEX.HINT) ?? [],
       spacePositions: match.positionsByField.get(FIXED_FIELD_INDEX.SPACE) ?? [],
       cwdPositions: match.positionsByField.get(FIXED_FIELD_INDEX.CWD) ?? [],
       originalIdx: idx,
-    });
+    };
+    if (!bounded) {
+      heap.push(candidate);
+    } else if (heap.length < maxResults) {
+      heapPush(heap, candidate);
+    } else {
+      heapReplaceRoot(heap, candidate);
+    }
   }
 
-  scored.sort((a, b) => b.score - a.score || a.originalIdx - b.originalIdx);
-  return scored.map(({ item, score, labelPositions, hintPositions, spacePositions, cwdPositions }) => ({
-    item,
-    score,
-    labelPositions,
-    hintPositions,
-    spacePositions,
-    cwdPositions,
-  }));
+  heap.sort((a, b) => b.score - a.score || a.originalIdx - b.originalIdx);
+  const out = new Array<RankedPaletteItem<T>>(heap.length);
+  for (let i = 0; i < heap.length; i++) {
+    const r = heap[i]!;
+    out[i] = {
+      item: r.item,
+      score: r.score,
+      labelPositions: r.labelPositions,
+      hintPositions: r.hintPositions,
+      spacePositions: r.spacePositions,
+      cwdPositions: r.cwdPositions,
+    };
+  }
+  return out;
 }
 
 /**

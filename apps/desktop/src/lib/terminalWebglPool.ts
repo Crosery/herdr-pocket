@@ -1,11 +1,32 @@
 export const MAX_WEBGL_POOL = 14;
 export const MAX_MOBILE_WEBGL_POOL = 2;
+export const MAX_LINUX_WEBKIT_WEBGL_POOL = 2;
 export const MAX_IDLE_WARM_SLOTS = 3;
 export const IDLE_WARM_DECAY_MS = 15_000;
+const LINUX_WEBKIT_IDLE_DECAY_MS = 3_000;
 
 /**
- * Mobile / H5 / HarmonyOS GPUs hit context limits at 2–4 WebGL contexts;
- * keep desktop `MAX_WEBGL_POOL = 14` while capping mobile viewports to <= 2.
+ * Identifies Linux WebKit2GTK (Tauri desktop on Linux) where WebKitWebProcess retains large
+ * glibc [heap] arenas and GPU/WebGL2 backing stores aggressively.
+ */
+export function isLinuxWebKitUserAgent(uaOverride?: string, platformOverride?: string): boolean {
+  try {
+    const nav = typeof navigator !== "undefined" ? navigator : undefined;
+    const ua = uaOverride ?? (typeof nav?.userAgent === "string" ? nav.userAgent : "");
+    const plat = platformOverride ?? (typeof nav?.platform === "string" ? nav.platform : "");
+    const isLinux = /\bLinux\b/i.test(ua) || /\bLinux\b/i.test(plat);
+    const isMobile = /Android|iPhone|iPad|iPod|Mobile|OpenHarmony|HarmonyOS|ArkWeb/i.test(ua);
+    const isWebKit = /AppleWebKit/i.test(ua) && !/(?:Chrome|Chromium|Edg|CriOS)\//i.test(ua);
+    return isLinux && !isMobile && isWebKit;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Mobile / H5 / HarmonyOS GPUs hit context limits at 2–4 WebGL contexts, and Linux WebKit2GTK
+ * retains large GPU/heap allocations per WebGL2 terminal context; keep macOS/Windows desktop
+ * `MAX_WEBGL_POOL = 14` while capping mobile and Linux WebKit2GTK to <= 2.
  */
 export function resolveWebglPoolLimit(): number {
   try {
@@ -19,10 +40,18 @@ export function resolveWebglPoolLimit(): number {
     if (isMobileUa || (coarsePointer && narrowViewport) || (maxTouch > 0 && narrowViewport)) {
       return MAX_MOBILE_WEBGL_POOL;
     }
+    if (isLinuxWebKitUserAgent(ua)) {
+      return MAX_LINUX_WEBKIT_WEBGL_POOL;
+    }
   } catch {
     // ignore environment probe failures
   }
   return MAX_WEBGL_POOL;
+}
+
+export function resolveIdleWarmWebglCap(activeCount: number, linuxWebKit = isLinuxWebKitUserAgent()): number {
+  if (linuxWebKit || activeCount === 0) return 0;
+  return Math.min(MAX_IDLE_WARM_SLOTS, Math.max(1, resolveWebglPoolLimit() - 1));
 }
 
 interface WebglPoolEntry {
@@ -47,10 +76,12 @@ function cancelIdleDecay(key: symbol): void {
 
 function pruneExcessWarmSlots(): void {
   const inactive: WebglPoolEntry[] = [];
+  let activeCount = 0;
   for (const entry of pool.values()) {
-    if (!entry.active) inactive.push(entry);
+    if (entry.active) activeCount += 1;
+    else inactive.push(entry);
   }
-  const maxIdle = Math.min(MAX_IDLE_WARM_SLOTS, Math.max(1, resolveWebglPoolLimit() - 1));
+  const maxIdle = resolveIdleWarmWebglCap(activeCount);
   if (inactive.length <= maxIdle) return;
   inactive.sort((a, b) => a.lastTouched - b.lastTouched);
   const toEvict = inactive.slice(0, inactive.length - maxIdle);
@@ -99,6 +130,7 @@ export function acquireWebglSlot(key: symbol, evict: () => void): boolean {
       return false;
     }
     pool.delete(victim.key);
+    cancelIdleDecay(victim.key);
     const victimKey = victim.key;
     const victimEvict = victim.evict;
     const oldTimer = pendingEvictTimers.get(victimKey);
@@ -136,12 +168,13 @@ export function markWebglSlotInactive(key: symbol): void {
   entry.active = false;
   entry.lastTouched = ++touchSeq;
   cancelIdleDecay(key);
+  const decayMs = isLinuxWebKitUserAgent() ? LINUX_WEBKIT_IDLE_DECAY_MS : IDLE_WARM_DECAY_MS;
   const timer = setTimeout(() => {
     idleDecayTimers.delete(key);
     const cur = pool.get(key);
     if (!cur || cur.active) return;
     pruneExcessWarmSlots();
-  }, IDLE_WARM_DECAY_MS);
+  }, decayMs);
   (timer as { unref?: () => void }).unref?.();
   idleDecayTimers.set(key, timer);
 }

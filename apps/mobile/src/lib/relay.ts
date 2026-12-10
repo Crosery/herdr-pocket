@@ -100,9 +100,58 @@ export function shallowEqualAgent(a: Agent, b: Agent): boolean {
     a.isShell !== b.isShell ||
     a.exitedToShell !== b.exitedToShell ||
     a.programPid !== b.programPid ||
+    a.runtimeRevision !== b.runtimeRevision ||
     a.updatedAt !== b.updatedAt
   ) {
     return false;
+  }
+  if (a.runtime !== b.runtime) {
+    if (!a.runtime || !b.runtime) return false;
+    const at = a.runtime.todoList;
+    const bt = b.runtime.todoList;
+    if (
+      a.runtime.processes.length !== b.runtime.processes.length ||
+      at?.updatedAt !== bt?.updatedAt ||
+      at?.source !== bt?.source ||
+      at?.harness !== bt?.harness ||
+      at?.summary.total !== bt?.summary.total ||
+      at?.summary.completed !== bt?.summary.completed ||
+      at?.summary.inProgress !== bt?.summary.inProgress ||
+      at?.summary.pending !== bt?.summary.pending ||
+      (at?.items.length ?? 0) !== (bt?.items.length ?? 0)
+    ) {
+      return false;
+    }
+    if (at && bt && at !== bt) {
+      for (let i = 0; i < at.items.length; i += 1) {
+        const ai = at.items[i]!;
+        const bi = bt.items[i]!;
+        if (
+          ai.id !== bi.id ||
+          ai.status !== bi.status ||
+          ai.content !== bi.content ||
+          ai.priority !== bi.priority ||
+          ai.activeForm !== bi.activeForm
+        ) {
+          return false;
+        }
+      }
+    }
+    for (let i = 0; i < a.runtime.processes.length; i += 1) {
+      const x = a.runtime.processes[i]!;
+      const y = b.runtime.processes[i]!;
+      if (
+        x.pid !== y.pid ||
+        x.ppid !== y.ppid ||
+        x.name !== y.name ||
+        x.command !== y.command ||
+        x.state !== y.state ||
+        x.cpuPct !== y.cpuPct ||
+        x.rssKb !== y.rssKb
+      ) {
+        return false;
+      }
+    }
   }
   if (!shallowEqualInteraction(a.interaction, b.interaction)) {
     return false;
@@ -122,7 +171,16 @@ export function shallowEqualAgent(a: Agent, b: Agent): boolean {
   for (let i = 0; i < ap.length; i += 1) {
     const x = ap[i]!;
     const y = bp[i]!;
-    if (x.port !== y.port || x.pid !== y.pid || x.protocol !== y.protocol || x.title !== y.title || x.url !== y.url) {
+    if (
+      x.port !== y.port ||
+      x.pid !== y.pid ||
+      x.processName !== y.processName ||
+      x.host !== y.host ||
+      x.protocol !== y.protocol ||
+      x.title !== y.title ||
+      x.url !== y.url ||
+      x.source !== y.source
+    ) {
       return false;
     }
   }

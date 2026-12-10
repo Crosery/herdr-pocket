@@ -19,6 +19,7 @@ import {
   applyRows,
   configKeySpec,
   createRotatingUtf8StreamDecoder,
+  utf8Decode,
   type Agent,
   type TerminalDisplay,
 } from "@herdr-pocket/protocol";
@@ -70,7 +71,51 @@ import {
   resolveBareTerminalFileLink,
 } from "../lib/terminalLinks";
 import { searchTerminalBuffer, type TerminalSearchMatch } from "../lib/terminalSearch";
+import {
+  DEFAULT_PANE_FIND_OPTIONS,
+  DEFAULT_SELECTION_SEED_MAX_CHARS,
+  PANE_FIND_EVENT,
+  TERM_SEARCH_EVENT,
+  buildSafeSearchMatcher,
+  isPaneElementActive,
+  pushFocusRestore,
+  registerActivePaneFind,
+  type PaneFindEventDetail,
+  type PaneFindOptions,
+} from "../lib/paneFind";
+import { useImeKeyGuard } from "../lib/composerKeys";
 import { extractPromptCommandFromXterm, feedLocalCommandLineBuffer } from "../lib/terminalCommandExtract";
+
+/** Debounce interval for recomputing terminal search matches while live PTY output streams. */
+const TERM_SEARCH_LIVE_RECOMPUTE_DEBOUNCE_MS = 150;
+let termSearchInstanceSeq = 0;
+
+const TERM_SEARCH_TOGGLE_BASE: CSSProperties = {
+  display: "inline-flex",
+  alignItems: "center",
+  justifyContent: "center",
+  height: 22,
+  minWidth: 22,
+  padding: "0 4px",
+  borderRadius: 5,
+  border: "1px solid transparent",
+  background: "transparent",
+  color: "var(--muted)",
+  fontFamily: "var(--font-mono)",
+  fontSize: "calc(11px * var(--ts, 1))",
+  fontWeight: 600,
+  lineHeight: 1,
+  cursor: "pointer",
+  whiteSpace: "nowrap",
+  flex: "none",
+};
+
+const TERM_SEARCH_TOGGLE_ACTIVE: CSSProperties = {
+  ...TERM_SEARCH_TOGGLE_BASE,
+  background: "var(--accent-soft)",
+  border: "1px solid var(--line-pink, var(--accent, var(--accent-text)))",
+  color: "var(--accent, var(--accent-text))",
+};
 export { extractPromptCommandFromXterm };
 import {
   endWorkspaceDrag,
@@ -128,6 +173,7 @@ import { completeCmdTFirstPaint, markCmdTTerminalAttached, registerWebglCounter 
 import {
   acquireWebglSlot,
   getActiveWebglPoolCount,
+  isLinuxWebKitUserAgent,
   markWebglSlotInactive,
   releaseWebglSlot,
 } from "../lib/terminalWebglPool";
@@ -183,8 +229,31 @@ export function getActiveWebglTerminalCount(): number {
   return getActiveWebglPoolCount();
 }
 
+export const LOCAL_ATTACH_HISTORY_DEFAULT_MIN = 160;
+export const LOCAL_ATTACH_HISTORY_DEFAULT_MAX = 400;
+export const LOCAL_ATTACH_HISTORY_LINUX_MIN = 96;
+export const LOCAL_ATTACH_HISTORY_LINUX_MAX = 200;
+export const TERMINAL_SCROLLBACK_DEFAULT = 1500;
+export const TERMINAL_SCROLLBACK_LINUX_WEBKIT = 500;
+const INACTIVE_RELAY_SUSPEND_MS = 30_000;
+
+export function resolveTerminalScrollback(opts?: { linuxWebKit?: boolean }): number {
+  return (opts?.linuxWebKit ?? isLinuxWebKitUserAgent())
+    ? TERMINAL_SCROLLBACK_LINUX_WEBKIT
+    : TERMINAL_SCROLLBACK_DEFAULT;
+}
+
+export function resolveInitialLocalAttachHistory(rows: number, opts?: { linuxWebKit?: boolean }): number {
+  const safeRows = Number.isFinite(rows) && rows > 0 ? Math.floor(rows) : 24;
+  if (opts?.linuxWebKit ?? isLinuxWebKitUserAgent()) {
+    return Math.min(LOCAL_ATTACH_HISTORY_LINUX_MAX, Math.max(LOCAL_ATTACH_HISTORY_LINUX_MIN, safeRows * 2));
+  }
+  return Math.min(LOCAL_ATTACH_HISTORY_DEFAULT_MAX, Math.max(LOCAL_ATTACH_HISTORY_DEFAULT_MIN, safeRows * 4));
+}
+
 const RELAY_INPUT_COALESCE_MAX_BYTES = 512;
 const RELAY_INPUT_MAX_IN_FLIGHT = 2;
+const RELAY_PENDING_COMPACT_THRESHOLD = 64;
 // Frame-anchored pacing (~39ms) + idle flush (16ms) while pipelining on a single ordered TCP socket:
 // coalesces rapid bursts without accumulating setTimeout drift while flushing short pauses quickly.
 const RELAY_INPUT_PIPELINE_PACE_MS = 39;
@@ -294,32 +363,107 @@ interface KittyPlacement {
 const IS_WINDOWS = detectPlatform() === "windows";
 const SYNC_OPEN_BYTES = [0x1b, 0x5b, 0x3f, 0x32, 0x30, 0x32, 0x36, 0x68] as const;
 const SYNC_CLOSE_BYTES = [0x1b, 0x5b, 0x3f, 0x32, 0x30, 0x32, 0x36, 0x6c] as const;
+const SYNC_PREFIX_LEN = SYNC_OPEN_BYTES.length - 1;
+const SYNC_ESC_BYTE = SYNC_OPEN_BYTES[0];
+const SYNC_OPEN_TAIL = SYNC_OPEN_BYTES[SYNC_PREFIX_LEN];
+const SYNC_CLOSE_TAIL = SYNC_CLOSE_BYTES[SYNC_PREFIX_LEN];
+
+export interface SyncOutputTracker {
+  feed(chunk: Uint8Array): boolean;
+  isOpen(): boolean;
+  reset(): void;
+}
+
+/**
+ * O(N) incremental DEC 2026 synchronized output tracker (`\x1b[?2026h` open vs `\x1b[?2026l` close)
+ * with cross-chunk boundary carry and `indexOf(0x1b)` fast-skip.
+ */
+export function createSyncOutputTracker(): SyncOutputTracker {
+  let matched = 0;
+  let open = false;
+  return {
+    feed(chunk: Uint8Array): boolean {
+      const len = chunk.length;
+      let i = 0;
+      while (i < len) {
+        if (matched === 0) {
+          const escIdx = chunk.indexOf(SYNC_ESC_BYTE, i);
+          if (escIdx === -1) break;
+          matched = 1;
+          i = escIdx + 1;
+          continue;
+        }
+        const b = chunk[i]!;
+        i += 1;
+        if (matched === SYNC_PREFIX_LEN) {
+          if (b === SYNC_OPEN_TAIL) {
+            open = true;
+            matched = 0;
+          } else if (b === SYNC_CLOSE_TAIL) {
+            open = false;
+            matched = 0;
+          } else {
+            matched = b === SYNC_ESC_BYTE ? 1 : 0;
+          }
+        } else if (b === SYNC_OPEN_BYTES[matched]) {
+          matched += 1;
+        } else {
+          matched = b === SYNC_ESC_BYTE ? 1 : 0;
+        }
+      }
+      return open;
+    },
+    isOpen(): boolean {
+      return open;
+    },
+    reset(): void {
+      matched = 0;
+      open = false;
+    },
+  };
+}
+
+function matchSyncPrefixBackward(chunks: Uint8Array[], chunkIdx: number, tailPos: number): boolean {
+  if (tailPos >= SYNC_PREFIX_LEN) {
+    const chunk = chunks[chunkIdx]!;
+    const base = tailPos - SYNC_PREFIX_LEN;
+    return (
+      chunk[base] === SYNC_OPEN_BYTES[0] &&
+      chunk[base + 1] === SYNC_OPEN_BYTES[1] &&
+      chunk[base + 2] === SYNC_OPEN_BYTES[2] &&
+      chunk[base + 3] === SYNC_OPEN_BYTES[3] &&
+      chunk[base + 4] === SYNC_OPEN_BYTES[4] &&
+      chunk[base + 5] === SYNC_OPEN_BYTES[5] &&
+      chunk[base + 6] === SYNC_OPEN_BYTES[6]
+    );
+  }
+  let c = chunkIdx;
+  let pos = tailPos - 1;
+  for (let p = SYNC_PREFIX_LEN - 1; p >= 0; p -= 1) {
+    while (pos < 0) {
+      c -= 1;
+      if (c < 0) return false;
+      pos = chunks[c]!.length - 1;
+    }
+    if (chunks[c]![pos] !== SYNC_OPEN_BYTES[p]) return false;
+    pos -= 1;
+  }
+  return true;
+}
 
 /**
  * Reverse-scan queued terminal chunks for the newest DEC 2026 synchronized output
- * marker (`\x1b[?2026h` open vs `\x1b[?2026l` close) in a single pass with immediate
- * early exit on the latest marker.
+ * marker (`\x1b[?2026h` open vs `\x1b[?2026l` close) in a single O(total bytes) pass
+ * with cross-chunk boundary detection and immediate early exit on the latest marker.
  */
 export function chunksHaveOpenSyncOutput(chunks: Uint8Array[]): boolean {
-  const n = SYNC_OPEN_BYTES.length; // 8; both sequences share the 7-byte prefix `\x1b[?2026`
-  const openTail = SYNC_OPEN_BYTES[n - 1];
-  const closeTail = SYNC_CLOSE_BYTES[n - 1];
   for (let c = chunks.length - 1; c >= 0; c -= 1) {
     const chunk = chunks[c]!;
-    if (chunk.length < n) continue;
-    for (let i = chunk.length - n; i >= 0; i -= 1) {
-      const tail = chunk[i + 7];
-      if (tail !== openTail && tail !== closeTail) continue;
-      if (
-        chunk[i] === SYNC_OPEN_BYTES[0] &&
-        chunk[i + 1] === SYNC_OPEN_BYTES[1] &&
-        chunk[i + 2] === SYNC_OPEN_BYTES[2] &&
-        chunk[i + 3] === SYNC_OPEN_BYTES[3] &&
-        chunk[i + 4] === SYNC_OPEN_BYTES[4] &&
-        chunk[i + 5] === SYNC_OPEN_BYTES[5] &&
-        chunk[i + 6] === SYNC_OPEN_BYTES[6]
-      ) {
-        return tail === openTail;
+    for (let i = chunk.length - 1; i >= 0; i -= 1) {
+      const tail = chunk[i];
+      if (tail !== SYNC_OPEN_TAIL && tail !== SYNC_CLOSE_TAIL) continue;
+      if (matchSyncPrefixBackward(chunks, c, i)) {
+        return tail === SYNC_OPEN_TAIL;
       }
     }
   }
@@ -526,6 +670,7 @@ export function TerminalSurface({
   const localAttachPendingRef = useRef(false);
   const relayActiveRef = useRef(false);
   const relayPendingRef = useRef<RelayInputQueueItem[]>([]);
+  const relayPendingHeadRef = useRef(0);
   const relayInFlightRef = useRef(0);
   const relayInFlightRouteRef = useRef<string | null>(null);
   const relayPipelineTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -568,9 +713,30 @@ export function TerminalSurface({
   } | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [searchOptions, setSearchOptions] = useState<PaneFindOptions>(DEFAULT_PANE_FIND_OPTIONS);
   const [searchMatches, setSearchMatches] = useState<TerminalSearchMatch[]>([]);
   const [searchIdx, setSearchIdx] = useState(0);
+  const [searchError, setSearchError] = useState<string | undefined>(undefined);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const searchOpenRef = useRef(searchOpen);
+  searchOpenRef.current = searchOpen;
+  const searchQueryRef = useRef(searchQuery);
+  searchQueryRef.current = searchQuery;
+  const searchOptionsRef = useRef(searchOptions);
+  searchOptionsRef.current = searchOptions;
+  const searchMatchesRef = useRef(searchMatches);
+  searchMatchesRef.current = searchMatches;
+  const searchIdxRef = useRef(searchIdx);
+  searchIdxRef.current = searchIdx;
+  const searchInstanceIdRef = useRef("");
+  if (!searchInstanceIdRef.current) {
+    termSearchInstanceSeq += 1;
+    searchInstanceIdRef.current = `term-find:${termSearchInstanceSeq}`;
+  }
+  const searchRestoreFocusRef = useRef<(() => void) | null>(null);
+  const searchLiveRecomputeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scheduleLiveSearchRecomputeRef = useRef<() => void>(() => {});
+  const searchIme = useImeKeyGuard();
   const dragDepthRef = useRef(0);
   const lastInputAtRef = useRef(0);
   const lastInputLenRef = useRef(0);
@@ -724,7 +890,7 @@ export function TerminalSurface({
     toastRef.current(msg, true);
   }, []);
   const scheduleRelayCoalesceTimer = useCallback(() => {
-    if (relayPendingRef.current.length === 0) {
+    if (relayPendingHeadRef.current >= relayPendingRef.current.length) {
       clearRelayPipelineTimer();
       return;
     }
@@ -754,7 +920,7 @@ export function TerminalSurface({
     }
     relayPipelineTimerRef.current = setTimeout(() => {
       relayPipelineTimerRef.current = null;
-      if (relayPendingRef.current.length === 0) return;
+      if (relayPendingHeadRef.current >= relayPendingRef.current.length) return;
       dispatchRelayBatchRef.current();
     }, delayMs);
   }, [agent.deviceId, clearRelayPipelineTimer]);
@@ -762,7 +928,12 @@ export function TerminalSurface({
   const dispatchRelayBatch = useCallback(() => {
     clearRelayPipelineTimer();
     const queue = relayPendingRef.current;
-    if (queue.length === 0) {
+    let head = relayPendingHeadRef.current;
+    if (head >= queue.length) {
+      if (queue.length > 0) {
+        queue.length = 0;
+        relayPendingHeadRef.current = 0;
+      }
       return;
     }
     const curRoute = getInteractiveRpcRoute(agent.deviceId);
@@ -776,21 +947,33 @@ export function TerminalSurface({
       }
     }
 
-    const first = queue.shift()!;
+    const first = queue[head]!;
+    queue[head] = undefined as unknown as RelayInputQueueItem;
+    head += 1;
     const isAuto = Boolean(first.auto);
     let batch = first.data;
     let batchBytes = relayInputByteLen(batch);
     const resolvers: Array<() => void> = [];
     if (first.resolve) resolvers.push(first.resolve);
     // Coalesce all contiguous queued keystrokes with matching auto flag up to 512 UTF-8 bytes (Darwin PTY safe).
-    while (queue.length > 0 && Boolean(queue[0]!.auto) === isAuto) {
-      const next = queue[0]!;
+    while (head < queue.length && Boolean(queue[head]!.auto) === isAuto) {
+      const next = queue[head]!;
       const nextBytes = relayInputByteLen(next.data);
       if (batchBytes + nextBytes > RELAY_INPUT_COALESCE_MAX_BYTES) break;
-      queue.shift();
+      queue[head] = undefined as unknown as RelayInputQueueItem;
+      head += 1;
       batch += next.data;
       batchBytes += nextBytes;
       if (next.resolve) resolvers.push(next.resolve);
+    }
+    if (head >= queue.length) {
+      queue.length = 0;
+      relayPendingHeadRef.current = 0;
+    } else if (head >= RELAY_PENDING_COMPACT_THRESHOLD && head * 2 >= queue.length) {
+      relayPendingRef.current = queue.slice(head);
+      relayPendingHeadRef.current = 0;
+    } else {
+      relayPendingHeadRef.current = head;
     }
     const directBefore = curRoute.startsWith("ws:") || curRoute.startsWith("webrtc:");
     const wasIdle = relayInFlightRef.current === 0;
@@ -848,7 +1031,7 @@ export function TerminalSurface({
         for (const done of resolvers) done();
         // Zero artificial setTimeout(4) pacing: when the channel is idle (`inFlight === 0`),
         // immediately drain any keystrokes that already coalesced during the previous RTT.
-        if (relayPendingRef.current.length > 0) {
+        if (relayPendingHeadRef.current < relayPendingRef.current.length) {
           if (relayInFlightRef.current === 0) {
             dispatchRelayBatchRef.current();
           } else {
@@ -1263,8 +1446,9 @@ export function TerminalSurface({
         return true;
       });
     }
-    if (osc66Ref.current.length > 0 && osc66Ref.current[0]!.bufferY < buf.length - (term.options.scrollback ?? 1500) - term.rows) {
-      osc66Ref.current = osc66Ref.current.filter((r) => r.alt || r.bufferY >= Math.max(0, maxBufLines - 1500));
+    const termScrollback = term.options.scrollback ?? resolveTerminalScrollback();
+    if (osc66Ref.current.length > 0 && osc66Ref.current[0]!.bufferY < buf.length - termScrollback - term.rows) {
+      osc66Ref.current = osc66Ref.current.filter((r) => r.alt || r.bufferY >= Math.max(0, maxBufLines - termScrollback));
     }
 
     const nodeMap = overlayNodesRef.current;
@@ -1745,6 +1929,7 @@ export function TerminalSurface({
     const splitter = new KittyApcSplitter();
     const placeholderRewriter = new KittyUnicodePlaceholderRewriter();
     const textDecoder = createRotatingUtf8StreamDecoder();
+    const syncOutputTracker = createSyncOutputTracker();
     let pendingBytes: Uint8Array[] = [];
     let flushRaf = 0;
 
@@ -1778,7 +1963,7 @@ export function TerminalSurface({
       lineHeight,
       fontWeight: termCfg.fontWeight as 300 | 400 | 500 | 600 | 700,
       fontWeightBold: Math.min(900, Math.max(700, termCfg.fontWeight + 200)) as 700 | 800 | 900,
-      scrollback: 1500,
+      scrollback: resolveTerminalScrollback(),
       scrollOnUserInput: false,
       minimumContrastRatio: activeSpec.minimumContrastRatio,
       macOptionIsMeta: true,
@@ -2163,6 +2348,9 @@ export function TerminalSurface({
       }
       syncBottomSticky();
       flushOverlaySoon();
+      if (searchOpenRef.current && searchQueryRef.current) {
+        scheduleLiveSearchRecomputeRef.current();
+      }
     });
     const clearOverlayMarkers = (altOnly = false) => {
       osc66Ref.current = osc66Ref.current.filter((r) => {
@@ -2287,7 +2475,7 @@ export function TerminalSurface({
       if (!b64 || b64 === "?") return true;
       try {
         const bytes = decodeBase64Bytes(b64);
-        const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+        const text = utf8Decode(bytes);
         if (text) void copyToClipboard(text);
       } catch {
         /* ignore malformed OSC 52 payload */
@@ -2394,6 +2582,7 @@ export function TerminalSurface({
     };
 
     const handleEraseLine = (ps: number, isEch: boolean) => {
+      if (osc66Ref.current.length === 0) return false;
       const curAlt = isAlt();
       const buf = term.buffer.active;
       const eraseCount = isEch ? Math.max(1, ps || 1) : null;
@@ -3488,7 +3677,7 @@ export function TerminalSurface({
           firstCmd.medium === "d"
             ? decodeKittyAsset(firstCmd, rawData, imgId)
             : (() => {
-                const decodedPath = new TextDecoder("utf-8").decode(rawData).trim();
+                const decodedPath = utf8Decode(rawData).trim();
                 if (firstCmd.format === 100) {
                   return localTermStatImage(decodedPath, firstCmd.medium === "t").then((stat) => {
                     if (!stat) return null;
@@ -3580,14 +3769,20 @@ export function TerminalSurface({
         flushRaf = 0;
       }
       if (!pendingBytes.length) return;
-      const merged = new Uint8Array(pendingByteCount);
-      let off = 0;
-      for (const chunk of pendingBytes) {
-        merged.set(chunk, off);
-        off += chunk.length;
+      let merged: Uint8Array;
+      if (pendingBytes.length === 1) {
+        merged = pendingBytes[0]!;
+      } else {
+        merged = new Uint8Array(pendingByteCount);
+        let off = 0;
+        for (const chunk of pendingBytes) {
+          merged.set(chunk, off);
+          off += chunk.length;
+        }
       }
       pendingBytes = [];
       pendingByteCount = 0;
+      syncOutputTracker.reset();
       if (alive) {
         const needsInitialReveal = !initialReadyDone;
         const resetForRaw = pendingResetBeforeRawFlush;
@@ -3631,6 +3826,7 @@ export function TerminalSurface({
       if (!bytes.length) return;
       pendingBytes.push(bytes);
       pendingByteCount += bytes.length;
+      const hasOpenSyncOutput = syncOutputTracker.feed(bytes);
       if (!activeRef.current && pendingByteCount > HIDDEN_PENDING_CAP) {
         // Never drop head VT chunks (e.g. ?1049h or initial screen draw) on hidden tabs;
         // xterm's RenderService is paused while hidden, so flushing parses full VT state without painting.
@@ -3661,7 +3857,7 @@ export function TerminalSurface({
           if (flushTimer) window.clearTimeout(flushTimer);
           const quietMs = initialAttachPending
             ? 40
-            : chunksHaveOpenSyncOutput(pendingBytes)
+            : hasOpenSyncOutput
               ? 24
               : activeLocalConnId
                 ? 4
@@ -3692,7 +3888,7 @@ export function TerminalSurface({
 
       // DEC ?2026 synchronized output: hold briefly (<= 32ms) so full-screen TUI / SIGWINCH
       // redraws commit atomically on a single VSync frame without mid-frame blanking or tearing.
-      if (!hitCap && chunksHaveOpenSyncOutput(pendingBytes)) {
+      if (!hitCap && hasOpenSyncOutput) {
         if (!syncHoldDeadline) syncHoldDeadline = nowMs + SYNC_HOLD_MAX_MS;
         const remainMs = syncHoldDeadline - nowMs;
         if (remainMs > 2) {
@@ -3752,7 +3948,7 @@ export function TerminalSurface({
     };
 
     const waitLayoutAndFonts = async () => {
-      if (hostEl.clientWidth > 0 && hostEl.clientHeight > 0 && fontCatalogStore.get() !== null) {
+      if (hostEl.clientWidth > 0 && hostEl.clientHeight > 0 && (fontCatalogStore.get() !== null || !termCfg.fontFamily)) {
         fitIfNeeded(false);
         return;
       }
@@ -3843,6 +4039,7 @@ export function TerminalSurface({
                 lastRawSeq = null;
                 pendingBytes = [];
                 pendingByteCount = 0;
+                syncOutputTracker.reset();
                 pendingResetBeforeRawFlush = true;
                 startRelayStream();
                 return;
@@ -3936,7 +4133,45 @@ export function TerminalSurface({
 
     let readyToAttachResolve: (() => void) | null = null;
     const isLayoutAttachable = () =>
-      activeRef.current && hostEl.clientWidth >= 60 && hostEl.clientHeight >= 40;
+      activeRef.current && hostEl.clientWidth >= 60
+        ? hostEl.clientHeight > 0
+        : activeRef.current && hostEl.clientWidth > 0 && hostEl.clientHeight > 0;
+    let inactiveRelaySuspendTimer = 0;
+    const clearInactiveRelaySuspendTimer = () => {
+      if (inactiveRelaySuspendTimer) {
+        window.clearTimeout(inactiveRelaySuspendTimer);
+        inactiveRelaySuspendTimer = 0;
+      }
+    };
+    const suspendInactiveRelayStream = () => {
+      clearInactiveRelaySuspendTimer();
+      if (!alive || activeRef.current || !unsubRelay) return;
+      const oldUnsub = unsubRelay;
+      unsubRelay = null;
+      relayActiveRef.current = false;
+      sawRaw = false;
+      lastRawSeq = null;
+      pendingBytes = [];
+      pendingByteCount = 0;
+      syncOutputTracker.reset();
+      pendingResetBeforeRawFlush = true;
+      pendingRelayOnActivate = true;
+      if (relayFallback) {
+        relayFallback.dispose();
+        relayFallback = null;
+      }
+      pendingRelayFallbackOnActivate = false;
+      oldUnsub();
+    };
+    const onWindowIdleOrMemoryPressure = () => {
+      if (!activeRef.current && unsubRelay) {
+        suspendInactiveRelayStream();
+      }
+    };
+    if (typeof window !== "undefined") {
+      window.addEventListener("pocket:window-idle", onWindowIdleOrMemoryPressure);
+      window.addEventListener("pocket:memory-pressure", onWindowIdleOrMemoryPressure);
+    }
     const pauseInactiveRelay = () => {
       if (!alive || activeRef.current) return;
       if (relayFallback) {
@@ -3946,8 +4181,17 @@ export function TerminalSurface({
           pendingRelayFallbackOnActivate = true;
         }
       }
+      if (unsubRelay && !inactiveRelaySuspendTimer) {
+        inactiveRelaySuspendTimer = window.setTimeout(() => {
+          inactiveRelaySuspendTimer = 0;
+          suspendInactiveRelayStream();
+        }, INACTIVE_RELAY_SUSPEND_MS);
+      }
     };
     const notifyAttachReady = () => {
+      if (activeRef.current) {
+        clearInactiveRelaySuspendTimer();
+      }
       if (activeRef.current && !initialReadyDone) {
         armSafetyReveal();
       }
@@ -4004,7 +4248,7 @@ export function TerminalSurface({
             terminal: localTermId,
             cols: reqCols,
             rows: reqRows,
-            history: 1200,
+            history: resolveInitialLocalAttachHistory(reqRows),
             focused: activeRef.current && focusedRef.current,
             display: currentDisplay(term) as unknown as Record<string, unknown>,
             onData: (bytes) => {
@@ -4143,6 +4387,7 @@ export function TerminalSurface({
         orphanNudgeTimer = 0;
         pendingBytes = [];
         pendingByteCount = 0;
+        syncOutputTracker.reset();
         lastResizeSigRef.current = "";
         localCmdBufRef.current = "";
         splitter.reset();
@@ -4423,6 +4668,11 @@ export function TerminalSurface({
       window.clearTimeout(hostReadyFallback);
       window.clearTimeout(safetyRevealTimer);
       safetyRevealTimer = 0;
+      clearInactiveRelaySuspendTimer();
+      if (typeof window !== "undefined") {
+        window.removeEventListener("pocket:window-idle", onWindowIdleOrMemoryPressure);
+        window.removeEventListener("pocket:memory-pressure", onWindowIdleOrMemoryPressure);
+      }
       prevActiveRef.current = false;
       relayFallback?.dispose();
       relayFallback = null;
@@ -4457,6 +4707,7 @@ export function TerminalSurface({
       }
       pendingBytes = [];
       pendingByteCount = 0;
+      syncOutputTracker.reset();
       if (rafOverlay) cancelAnimationFrame(rafOverlay);
       unwatchDpr?.();
       ro.disconnect();
@@ -4474,8 +4725,12 @@ export function TerminalSurface({
       relayActiveRef.current = false;
       lastResizeSigRef.current = "";
       clearRelayPipelineTimer();
-      for (const pendingItem of relayPendingRef.current.splice(0)) {
-        pendingItem.resolve?.();
+      const pendingStart = relayPendingHeadRef.current;
+      const pendingQueue = relayPendingRef.current;
+      relayPendingRef.current = [];
+      relayPendingHeadRef.current = 0;
+      for (let i = pendingStart; i < pendingQueue.length; i += 1) {
+        pendingQueue[i]?.resolve?.();
       }
       relayInFlightRef.current = 0;
       relayInFlightRouteRef.current = null;
@@ -4790,43 +5045,189 @@ export function TerminalSurface({
     setSearchIdx(clamped);
   }, []);
 
+  const readTerminalSingleLineSelection = useCallback((): string => {
+    const term = termRef.current;
+    if (!term || typeof term.getSelection !== "function") return "";
+    let raw = "";
+    try {
+      raw = term.getSelection() ?? "";
+    } catch {
+      return "";
+    }
+    if (!raw || /[\r\n]/.test(raw)) return "";
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > DEFAULT_SELECTION_SEED_MAX_CHARS) return "";
+    return trimmed;
+  }, []);
+
+  const clearLiveSearchRecomputeTimer = useCallback(() => {
+    if (searchLiveRecomputeTimerRef.current !== null) {
+      clearTimeout(searchLiveRecomputeTimerRef.current);
+      searchLiveRecomputeTimerRef.current = null;
+    }
+  }, []);
+
+  const openSearch = useCallback(
+    (seedQuery?: string) => {
+      if (!searchRestoreFocusRef.current) {
+        const priorEl =
+          termRef.current?.textarea ??
+          (typeof document !== "undefined" ? document.activeElement : null);
+        searchRestoreFocusRef.current = pushFocusRestore(priorEl);
+      }
+      if (seedQuery !== undefined && seedQuery.length > 0) {
+        setSearchQuery(seedQuery);
+      } else if (!searchOpenRef.current) {
+        const selected = readTerminalSingleLineSelection();
+        if (selected) setSearchQuery(selected);
+      }
+      setSearchOpen(true);
+      requestAnimationFrame(() => {
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      });
+    },
+    [readTerminalSingleLineSelection],
+  );
+  const openSearchRef = useRef(openSearch);
+  openSearchRef.current = openSearch;
+
+  const closeSearch = useCallback(() => {
+    clearLiveSearchRecomputeTimer();
+    setSearchOpen(false);
+    termRef.current?.clearSelection();
+    const restore = searchRestoreFocusRef.current;
+    searchRestoreFocusRef.current = null;
+    restore?.();
+    requestAnimationFrame(() => {
+      if (activeRef.current && focusedRef.current) {
+        focusTerminalWithoutScroll(termRef.current);
+      }
+    });
+  }, [clearLiveSearchRecomputeTimer]);
+  const closeSearchRef = useRef(closeSearch);
+  closeSearchRef.current = closeSearch;
+
+  const runTerminalSearch = useCallback(
+    (mode: "jump_latest" | "preserve_index") => {
+      const term = termRef.current;
+      const query = searchQueryRef.current;
+      const opts = searchOptionsRef.current;
+      if (!term || !query) {
+        setSearchError(undefined);
+        setSearchMatches([]);
+        setSearchIdx(0);
+        if (!query) term?.clearSelection();
+        return;
+      }
+      if (opts.regex) {
+        const check = buildSafeSearchMatcher(query, opts);
+        if (check.error) {
+          setSearchError(check.error);
+          setSearchMatches([]);
+          setSearchIdx(0);
+          term.clearSelection();
+          return;
+        }
+      }
+      setSearchError(undefined);
+      const found = searchTerminalBuffer(term.buffer.active, query, term.cols, opts);
+      setSearchMatches(found);
+      if (found.length === 0) {
+        setSearchIdx(0);
+        term.clearSelection();
+        return;
+      }
+      if (mode === "jump_latest") {
+        jumpToSearchMatch(found, found.length - 1);
+        return;
+      }
+      // Keep the user's current match index stable during streaming output recomputation.
+      const clamped = Math.min(searchIdxRef.current, found.length - 1);
+      setSearchIdx(clamped);
+    },
+    [jumpToSearchMatch],
+  );
+
+  scheduleLiveSearchRecomputeRef.current = () => {
+    clearLiveSearchRecomputeTimer();
+    searchLiveRecomputeTimerRef.current = setTimeout(() => {
+      searchLiveRecomputeTimerRef.current = null;
+      if (!searchOpenRef.current || !searchQueryRef.current) return;
+      runTerminalSearch("preserve_index");
+    }, TERM_SEARCH_LIVE_RECOMPUTE_DEBOUNCE_MS);
+  };
+
+  // Register active terminal find bar globally so Mod+G / Mod+Shift+G navigate matches.
   useEffect(() => {
-    const onOpenSearch = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ agentKey?: string }>).detail;
+    if (!searchOpen || !active) return;
+    return registerActivePaneFind(searchInstanceIdRef.current);
+  }, [active, searchOpen]);
+
+  useEffect(() => {
+    if (!searchOpen) {
+      clearLiveSearchRecomputeTimer();
+    }
+  }, [clearLiveSearchRecomputeTimer, searchOpen]);
+
+  useEffect(() => () => clearLiveSearchRecomputeTimer(), [clearLiveSearchRecomputeTimer]);
+
+  useEffect(() => {
+    const onPaneFind = (ev: Event) => {
+      const detail = (ev as CustomEvent<PaneFindEventDetail>).detail;
+      if (!detail || !activeRef.current) return;
+      const hostEl = hostRef.current;
+      if (!hostEl) return;
+      if (detail.targetPaneId) {
+        const paneEl = hostEl.closest<HTMLElement>(".v3-pane");
+        const ownPaneId = paneEl?.getAttribute("data-pane-id");
+        if (ownPaneId && ownPaneId !== detail.targetPaneId) return;
+      }
+      const matchesTarget = detail.targetAgentKey
+        ? detail.targetAgentKey === agentRef.current.key &&
+          (Boolean(detail.targetPaneId) || focusedRef.current || isPaneElementActive(hostEl))
+        : isPaneElementActive(hostEl);
+      if (!matchesTarget) return;
+      if (detail.action === "open") {
+        openSearchRef.current(detail.seedQuery);
+      } else if (detail.action === "next") {
+        if (searchOpenRef.current && searchMatchesRef.current.length > 0) {
+          jumpToSearchMatch(searchMatchesRef.current, searchIdxRef.current + 1);
+        }
+      } else if (detail.action === "prev") {
+        if (searchOpenRef.current && searchMatchesRef.current.length > 0) {
+          jumpToSearchMatch(searchMatchesRef.current, searchIdxRef.current - 1);
+        }
+      } else if (detail.action === "close") {
+        if (searchOpenRef.current) {
+          closeSearchRef.current();
+        }
+      }
+    };
+    const onLegacyOpenSearch = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ agentKey?: string; seedQuery?: string; fromPaneFind?: boolean }>).detail;
+      if (detail?.fromPaneFind) return;
+      if (!activeRef.current) return;
       const matchesAgent = detail?.agentKey
         ? detail.agentKey === agentRef.current.key
         : activeRef.current && focusedRef.current;
       if (!matchesAgent) return;
       const hostEl = hostRef.current;
       if (!hostEl || hostEl.offsetParent === null) return;
-      setSearchOpen(true);
-      requestAnimationFrame(() => {
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
-      });
+      openSearchRef.current(detail?.seedQuery);
     };
-    window.addEventListener("pocket:term-search", onOpenSearch);
-    return () => window.removeEventListener("pocket:term-search", onOpenSearch);
-  }, []);
+    window.addEventListener(PANE_FIND_EVENT, onPaneFind);
+    window.addEventListener(TERM_SEARCH_EVENT, onLegacyOpenSearch);
+    return () => {
+      window.removeEventListener(PANE_FIND_EVENT, onPaneFind);
+      window.removeEventListener(TERM_SEARCH_EVENT, onLegacyOpenSearch);
+    };
+  }, [jumpToSearchMatch]);
 
   useEffect(() => {
     if (!searchOpen) return;
-    const term = termRef.current;
-    if (!term || !searchQuery) {
-      setSearchMatches([]);
-      setSearchIdx(0);
-      if (!searchQuery) term?.clearSelection();
-      return;
-    }
-    const found = searchTerminalBuffer(term.buffer.active, searchQuery, term.cols);
-    setSearchMatches(found);
-    if (found.length > 0) {
-      jumpToSearchMatch(found, found.length - 1);
-    } else {
-      setSearchIdx(0);
-      term.clearSelection();
-    }
-  }, [jumpToSearchMatch, searchOpen, searchQuery]);
+    runTerminalSearch("jump_latest");
+  }, [runTerminalSearch, searchOpen, searchOptions, searchQuery]);
 
   const isSplitOnlyDrag = (e: DragEvent<HTMLDivElement>): boolean =>
     hasTabDrag(e) || hasPanelDrag(e) || hasPaneDrag(e) || (hasWorkspaceDrag(e) && e.altKey);
@@ -4985,6 +5386,7 @@ export function TerminalSurface({
           className="tp-term-search"
           role="search"
           aria-label="搜索终端输出"
+          data-testid="terminal-find-bar"
           onMouseDown={(e) => e.stopPropagation()}
         >
           <input
@@ -4992,13 +5394,19 @@ export function TerminalSurface({
             type="text"
             placeholder="搜索终端输出…"
             value={searchQuery}
+            spellCheck={false}
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            {...searchIme.compositionProps}
+            onBlur={searchIme.onBlur}
             onChange={(e) => setSearchQuery(e.target.value)}
             onKeyDown={(e) => {
+              if (searchIme.isBlocked(e)) return;
               if (e.key === "Escape") {
                 e.preventDefault();
                 e.stopPropagation();
-                setSearchOpen(false);
-                requestAnimationFrame(() => termRef.current?.focus());
+                closeSearch();
               } else if (e.key === "Enter") {
                 e.preventDefault();
                 e.stopPropagation();
@@ -5008,19 +5416,61 @@ export function TerminalSurface({
               }
             }}
           />
-          <span className="tp-term-search-count">
-            {searchQuery
-              ? searchMatches.length > 0
-                ? `${searchIdx + 1}/${searchMatches.length}`
-                : "无结果"
-              : ""}
+          <span
+            className="tp-term-search-count"
+            title={searchError}
+            style={searchError ? { color: "var(--blush-text)" } : undefined}
+          >
+            {searchError
+              ? "正则无效"
+              : searchQuery
+                ? searchMatches.length > 0
+                  ? `${searchIdx + 1}/${searchMatches.length}`
+                  : "无结果"
+                : ""}
           </span>
+          <button
+            type="button"
+            title="区分大小写"
+            aria-label="区分大小写"
+            aria-pressed={searchOptions.caseSensitive}
+            style={searchOptions.caseSensitive ? TERM_SEARCH_TOGGLE_ACTIVE : TERM_SEARCH_TOGGLE_BASE}
+            onClick={() =>
+              setSearchOptions((prev) => ({ ...prev, caseSensitive: !prev.caseSensitive }))
+            }
+          >
+            Aa
+          </button>
+          <button
+            type="button"
+            title="全词匹配"
+            aria-label="全词匹配"
+            aria-pressed={searchOptions.wholeWord}
+            style={searchOptions.wholeWord ? TERM_SEARCH_TOGGLE_ACTIVE : TERM_SEARCH_TOGGLE_BASE}
+            onClick={() =>
+              setSearchOptions((prev) => ({ ...prev, wholeWord: !prev.wholeWord }))
+            }
+          >
+            Ab
+          </button>
+          <button
+            type="button"
+            title="正则表达式"
+            aria-label="正则表达式"
+            aria-pressed={searchOptions.regex}
+            style={searchOptions.regex ? TERM_SEARCH_TOGGLE_ACTIVE : TERM_SEARCH_TOGGLE_BASE}
+            onClick={() =>
+              setSearchOptions((prev) => ({ ...prev, regex: !prev.regex }))
+            }
+          >
+            .*
+          </button>
           <button
             type="button"
             className="v3-icon-btn small"
             aria-label="上一处"
             title="上一处 (Shift+Enter)"
-            disabled={searchMatches.length === 0}
+            disabled={searchMatches.length === 0 || Boolean(searchError)}
             onClick={() => jumpToSearchMatch(searchMatches, searchIdx - 1)}
           >
             <ChevronUp size={13} />
@@ -5030,7 +5480,7 @@ export function TerminalSurface({
             className="v3-icon-btn small"
             aria-label="下一处"
             title="下一处 (Enter)"
-            disabled={searchMatches.length === 0}
+            disabled={searchMatches.length === 0 || Boolean(searchError)}
             onClick={() => jumpToSearchMatch(searchMatches, searchIdx + 1)}
           >
             <ChevronDown size={13} />
@@ -5040,10 +5490,7 @@ export function TerminalSurface({
             className="v3-icon-btn small"
             aria-label="关闭搜索"
             title="关闭 (Esc)"
-            onClick={() => {
-              setSearchOpen(false);
-              requestAnimationFrame(() => termRef.current?.focus());
-            }}
+            onClick={closeSearch}
           >
             <X size={13} />
           </button>

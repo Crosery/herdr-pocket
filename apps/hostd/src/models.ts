@@ -42,11 +42,17 @@ const CATALOG_CACHE_MS = 5 * 60_000;
 const CLI_FAIL_COOLDOWN_MS = 60_000;
 const BRAIN_DIR_CACHE_MS = 15_000;
 const OMP_CLI_TIMEOUT_MS = 4_000;
+/** Freshness window for SWR-cached `uniflo.recentModels()` lookups inside `getAgentModels`. */
+const RECENT_MODELS_SWR_TTL_MS = 60_000;
+/** Max wait budget on a cold `uniflo.recentModels()` query before serving fast local/catalog data while refreshing in the background. */
+const RECENT_MODELS_COLD_BUDGET_MS = 20;
 const MAX_MODELS = 500;
 const SESSION_TAIL_BYTES = 128 * 1024;
 const cliCatalogCache = new Map<string, { at: number; models: AgentModelOption[] }>();
 const cliCatalogInflight = new Map<string, Promise<AgentModelOption[]>>();
 const cliCatalogFailUntil = new Map<string, number>();
+let recentModelsSwrCache = new WeakMap<ModelsUnifloLike, Map<string, { at: number; models: string[] }>>();
+let recentModelsSwrInflight = new WeakMap<ModelsUnifloLike, Map<string, Promise<string[]>>>();
 let brainDirCache: { root: string; at: number; dirs: string[] } | null = null;
 let ompRefreshInflight: Promise<AgentModelOption[]> | null = null;
 
@@ -1323,8 +1329,70 @@ export function clearModelsCacheForTest(): void {
   localConfiguredCache.clear();
   ompLocalConfigCache.clear();
   sessionJsonlPathCache.clear();
+  recentModelsSwrCache = new WeakMap();
+  recentModelsSwrInflight = new WeakMap();
   brainDirCache = null;
   ompRefreshInflight = null;
+}
+
+/**
+ * Stale-while-revalidate wrapper around `uniflo.recentModels(harness)` so `agent.models`
+ * never stalls for seconds on a 30-day SQLite scan. Fresh entries return immediately;
+ * stale entries return cached data while refreshing in the background; cold queries wait
+ * at most `RECENT_MODELS_COLD_BUDGET_MS` before returning `[]` and populating the cache asynchronously.
+ */
+async function readRecentModelsSwr(uniflo: ModelsUnifloLike, harness?: string): Promise<string[]> {
+  let cache = recentModelsSwrCache.get(uniflo);
+  if (!cache) {
+    cache = new Map();
+    recentModelsSwrCache.set(uniflo, cache);
+  }
+  const cacheKey = harness?.trim() || "*";
+  const cached = cache.get(cacheKey);
+  if (cached && Date.now() - cached.at < RECENT_MODELS_SWR_TTL_MS) {
+    return cached.models;
+  }
+
+  let inflight = recentModelsSwrInflight.get(uniflo);
+  if (!inflight) {
+    inflight = new Map();
+    recentModelsSwrInflight.set(uniflo, inflight);
+  }
+  let p = inflight.get(cacheKey);
+  if (!p) {
+    const cacheRef = cache;
+    const inflightRef = inflight;
+    p = Promise.resolve()
+      .then(() => uniflo.recentModels(harness))
+      .then((models) => {
+        const clean = Array.isArray(models) ? models : [];
+        cacheRef.set(cacheKey, { at: Date.now(), models: clean });
+        return clean;
+      })
+      .catch(() => cached?.models ?? [])
+      .finally(() => {
+        if (inflightRef.get(cacheKey) === p) {
+          inflightRef.delete(cacheKey);
+        }
+      });
+    inflight.set(cacheKey, p);
+  }
+
+  if (cached) {
+    // Stale hit: return immediately while background refresh runs.
+    return cached.models;
+  }
+
+  let timer: NodeJS.Timeout | undefined;
+  const raced = await Promise.race([
+    p,
+    new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), RECENT_MODELS_COLD_BUDGET_MS);
+      timer.unref?.();
+    }),
+  ]);
+  if (timer) clearTimeout(timer);
+  return raced ?? [];
 }
 
 type SpeedTierCode = 0 | 1 | 2; // 0 = "", 1 = "fast", 2 = "ultrafast"
@@ -1895,12 +1963,16 @@ export async function getAgentModels(
   const uniflo = opts.unifloReady === false ? undefined : opts.uniflo;
   const localCfg = readLocalConfiguredDetails(opts.homeDir);
 
+  const hasCompleteOverride = Boolean(opts.currentModelOverride?.trim() && opts.currentThinkingOverride?.trim());
+
   const sessionSourcePromise =
-    opts.sessionSourcePath !== undefined
-      ? Promise.resolve(opts.sessionSourcePath)
-      : uniflo?.sessionSourcePath && agent.sessionKey
-        ? uniflo.sessionSourcePath(agent.sessionKey).catch(() => undefined)
-        : Promise.resolve(undefined);
+    hasCompleteOverride
+      ? Promise.resolve(undefined)
+      : opts.sessionSourcePath !== undefined
+        ? Promise.resolve(opts.sessionSourcePath)
+        : uniflo?.sessionSourcePath && agent.sessionKey
+          ? uniflo.sessionSourcePath(agent.sessionKey).catch(() => undefined)
+          : Promise.resolve(undefined);
 
   // Read local OMP config/models/agent.db first (<10ms) so configured OMP hosts never block 15-30s on CLI catalog.
   const [ompLocal, ymlCatalog] =
@@ -1924,13 +1996,14 @@ export async function getAgentModels(
       return cached?.models ?? [];
     }
     if (cached && Date.now() - cached.at < CATALOG_CACHE_MS) return cached.models;
+    if (!opts.refreshOmpCatalog) return getOmpCatalog();
     const loaded = await triggerRefresh().catch(() => []);
     return loaded.length ? loaded : (cached?.models ?? []);
   };
 
   const [harnessRecent, allRecent, catalog, resolvedSourcePath] = await Promise.all([
-    uniflo && hQuery ? uniflo.recentModels(hQuery).catch(() => []) : Promise.resolve([]),
-    uniflo ? uniflo.recentModels().catch(() => []) : Promise.resolve([]),
+    uniflo && hQuery ? readRecentModelsSwr(uniflo, hQuery).catch(() => []) : Promise.resolve([]),
+    uniflo ? readRecentModelsSwr(uniflo).catch(() => []) : Promise.resolve([]),
     opts.readCatalog
       ? opts.readCatalog().catch(() => [])
       : hNorm === "omp"
@@ -1946,7 +2019,7 @@ export async function getAgentModels(
   ]);
 
   const liveSession =
-    agent.sessionKey || resolvedSourcePath
+    !hasCompleteOverride && (agent.sessionKey || resolvedSourcePath)
       ? await readSessionLiveModelAndThinking({
           sessionKey: agent.sessionKey,
           harness: agent.harness,
@@ -2043,15 +2116,25 @@ export async function getAgentModels(
     (liveOpt !== undefined && liveOpt.thinkingLevels !== undefined && liveOpt.thinkingLevels.length === 0) ||
     (liveModel ? isNonReasoningModelName(liveModel) : false);
 
-  const preferClaudeLiveScreen = !!opts.onObserved || (hNorm === "claude" && !opts.currentModelOverride?.trim());
-  if (!agent.isShell && opts.readTerminalTail && (preferClaudeLiveScreen || !liveModel || (!liveThinking && !liveIsNonReasoning))) {
+  const hasObservedOverride = Boolean(
+    opts.currentModelOverride?.trim() && (opts.currentThinkingOverride?.trim() || liveIsNonReasoning),
+  );
+  // Only prefer a live terminal statusbar read for Claude when no live override has been observed yet,
+  // avoiding expensive `HcScreens.snapshot()` stalls on already-observed OMP/Antigravity/Codex/other harnesses.
+  const preferClaudeLiveScreen = hNorm === "claude" && !opts.currentModelOverride?.trim();
+  if (
+    !agent.isShell &&
+    opts.readTerminalTail &&
+    !hasObservedOverride &&
+    (preferClaudeLiveScreen || !liveModel || (!liveThinking && !liveIsNonReasoning))
+  ) {
     const screenText = await opts.readTerminalTail().catch(() => "");
     if (screenText && !endsInPanel(screenText)) {
       const termParsed = parseTerminalModelAndThinking(agent.harness, screenText, combinedCatalog);
       if (termParsed.currentModel && (!liveModel || preferClaudeLiveScreen)) {
         liveModel = termParsed.currentModel;
       }
-      if (termParsed.currentThinking && (!liveThinking || (preferClaudeLiveScreen && (!opts.currentThinkingOverride?.trim() || !!opts.onObserved)))) {
+      if (termParsed.currentThinking && (!liveThinking || (preferClaudeLiveScreen && !opts.currentThinkingOverride?.trim()))) {
         liveThinking = termParsed.currentThinking;
       }
     }

@@ -42,6 +42,101 @@ pub const PTY_WRITER_BUF_CAPACITY: usize = 64 * 1024;
 pub const PTY_COALESCE_CAP_BYTES: usize = 256 * 1024;
 pub const MAX_HELLO_LINE_BYTES: usize = 64 * 1024;
 pub const HELLO_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Minimum interval between forwarding consecutive pure OSC-0/1/2 title-only spinner chunks.
+pub(crate) const OSC_ONLY_TITLE_MIN_INTERVAL: Duration = Duration::from_millis(1_000);
+/// Bounded scrollback history requested when preattaching a freshly spawned shell or warm-pool PTY.
+pub(crate) const PREATTACH_HISTORY_LINES: u32 = 600;
+/// Upper bound on caller-supplied scrollback history lines in `local_term_attach`.
+pub(crate) const MAX_ATTACH_HISTORY_LINES: u32 = 4_000;
+
+/// Returns true iff `chunk` is non-empty and consists strictly of complete OSC 0/1/2 terminal
+/// title sequences (`ESC ] 0|1|2 ; ... (BEL | ESC \)`) with zero visible text, CSI/SGR codes,
+/// or unterminated escapes. Matches `apps/hostd/src/host.ts::isPureOscTitleChunk`.
+pub(crate) fn is_pure_osc_title_chunk(chunk: &[u8]) -> bool {
+    let len = chunk.len();
+    if len < 5 {
+        return false;
+    }
+    let mut i = 0usize;
+    let mut sequences = 0usize;
+    while i < len {
+        if i + 4 >= len {
+            return false;
+        }
+        if chunk[i] != 0x1b || chunk[i + 1] != 0x5d {
+            return false;
+        }
+        let code = chunk[i + 2];
+        if code != b'0' && code != b'1' && code != b'2' {
+            return false;
+        }
+        if chunk[i + 3] != b';' {
+            return false;
+        }
+        i += 4;
+        let mut closed = false;
+        while i < len {
+            let b = chunk[i];
+            if b == 0x07 {
+                i += 1;
+                closed = true;
+                break;
+            }
+            if b == 0x1b {
+                if i + 1 < len && chunk[i + 1] == b'\\' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                return false;
+            }
+            i += 1;
+        }
+        if !closed {
+            return false;
+        }
+        sequences += 1;
+    }
+    sequences > 0
+}
+
+/// Per-channel state throttling consecutive pure OSC-0/1/2 title-only chunks to at most once
+/// per `OSC_ONLY_TITLE_MIN_INTERVAL` unless terminal dimensions changed.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct OscTitleThrottleState {
+    last_osc_emit_at: Option<Instant>,
+    last_dims: Option<(u16, u16)>,
+}
+
+impl OscTitleThrottleState {
+    pub(crate) fn should_emit(
+        &mut self,
+        chunk: &[u8],
+        dims: Option<(u16, u16)>,
+        now: Instant,
+        min_interval: Duration,
+    ) -> bool {
+        let dims_changed = dims.is_some() && dims != self.last_dims;
+        if is_pure_osc_title_chunk(chunk) {
+            if !dims_changed {
+                if let Some(last) = self.last_osc_emit_at {
+                    if now.saturating_duration_since(last) < min_interval {
+                        return false;
+                    }
+                }
+            }
+            self.last_osc_emit_at = Some(now);
+            if dims.is_some() {
+                self.last_dims = dims;
+            }
+            return true;
+        }
+        if dims.is_some() {
+            self.last_dims = dims;
+        }
+        true
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -591,6 +686,7 @@ struct SharedState {
     events_channel: Option<u32>,
     events_channel_atomic: Arc<AtomicU32>,
     attachments: AttachmentBook<Option<Channel<InvokeResponseBody>>>,
+    channel_dims: HashMap<u32, (u16, u16)>,
     preattached: HashMap<String, PreattachedChannel>,
     early: HashMap<u32, EarlyBuffer>,
     warm_pool: WarmShellPool,
@@ -651,7 +747,7 @@ fn parse_size_event(msg: &Value) -> Option<SizeEvent> {
     })
 }
 
-fn process_event_lines(buf: &mut Vec<u8>, bytes: &[u8], app: &AppHandle) {
+fn process_event_lines(buf: &mut Vec<u8>, bytes: &[u8], app: &AppHandle) -> Vec<SizeEvent> {
     buf.extend_from_slice(bytes);
     let mut consumed = 0usize;
     let mut emit_doc = false;
@@ -698,9 +794,10 @@ fn process_event_lines(buf: &mut Vec<u8>, bytes: &[u8], app: &AppHandle) {
     if emit_terms {
         let _ = app.emit("local-term://terminals-changed", json!({}));
     }
-    for ev in size_events {
-        let _ = app.emit("local-term://size", ev);
+    for ev in &size_events {
+        let _ = app.emit("local-term://size", ev.clone());
     }
+    size_events
 }
 
 struct ClientHandle {
@@ -843,7 +940,7 @@ fn spawn_events_subscriber(sub_handle: Arc<ClientHandle>, delay: Option<Duration
                 let mut early_closed = false;
                 for (k, bytes) in early {
                     if k == KIND_DATA {
-                        process_event_lines(&mut early_buf, &bytes, &sub_handle.app);
+                        let _ = process_event_lines(&mut early_buf, &bytes, &sub_handle.app);
                     } else if k == KIND_CLOSE {
                         early_closed = true;
                     }
@@ -930,6 +1027,7 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
         events_channel: None,
         events_channel_atomic: Arc::clone(&events_channel_atomic),
         attachments: AttachmentBook::default(),
+        channel_dims: HashMap::new(),
         preattached: HashMap::new(),
         early: HashMap::new(),
         warm_pool: WarmShellPool::default(),
@@ -977,6 +1075,7 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
             let _ = set_current_thread_qos(QosClass::UserInteractive);
             let mut hdr = [0u8; HEADER_LEN];
             let mut apc_parsers: HashMap<u32, ChannelApcStream> = HashMap::new();
+            let mut osc_throttles: HashMap<u32, OscTitleThrottleState> = HashMap::new();
             let mut events_buf: Vec<u8> = Vec::new();
             let mut events_consumed: usize = 0;
             loop {
@@ -1060,7 +1159,24 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                                 let _ = s.write_frame(channel, KIND_CREDIT, &ack.to_le_bytes());
                             }
                         }
-                        process_event_lines(&mut events_buf, &payload, &app_clone);
+                        let size_events =
+                            process_event_lines(&mut events_buf, &payload, &app_clone);
+                        if !size_events.is_empty() {
+                            if let Ok(mut s) = state.lock() {
+                                for ev in &size_events {
+                                    let matching: Vec<u32> = s
+                                        .attachments
+                                        .by_id
+                                        .values()
+                                        .filter(|att| att.terminal == ev.terminal)
+                                        .map(|att| att.channel)
+                                        .collect();
+                                    for ch in matching {
+                                        s.channel_dims.insert(ch, (ev.cols, ev.rows));
+                                    }
+                                }
+                            }
+                        }
                     }
                     continue;
                 }
@@ -1073,6 +1189,7 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                 } else {
                     if kind == KIND_CLOSE {
                         apc_parsers.remove(&channel);
+                        osc_throttles.remove(&channel);
                     }
                     (payload, Vec::new())
                 };
@@ -1134,9 +1251,22 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                                         &(ack as u32).to_le_bytes(),
                                     );
                                 }
-                                Action::EmitData(att_id, out_payload, sink)
+                                let cur_dims = s.channel_dims.get(&channel).copied();
+                                let should_emit = out_payload.is_empty()
+                                    || osc_throttles.entry(channel).or_default().should_emit(
+                                        &out_payload,
+                                        cur_dims,
+                                        Instant::now(),
+                                        OSC_ONLY_TITLE_MIN_INTERVAL,
+                                    );
+                                if should_emit {
+                                    Action::EmitData(att_id, out_payload, sink)
+                                } else {
+                                    Action::None
+                                }
                             }
                             KIND_CLOSE => {
+                                s.channel_dims.remove(&channel);
                                 if let Some((closed_id, att)) = s.attachments.close_channel(channel) {
                                     Action::EmitClose(closed_id, att.sink)
                                 } else {
@@ -1146,6 +1276,9 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                             _ => Action::None,
                         }
                     } else {
+                        if kind == KIND_CLOSE {
+                            s.channel_dims.remove(&channel);
+                        }
                         if kind == KIND_CLOSE && s.warm_pool.remove_by_channel(channel).is_some() {
                             s.early.remove(&channel);
                             Action::None
@@ -1197,6 +1330,7 @@ fn spawn_client(app: &AppHandle) -> Result<Arc<ClientHandle>, String> {
                     s.events_channel_atomic.store(0, Ordering::Release);
                     s.preattached.clear();
                     s.early.clear();
+                    s.channel_dims.clear();
                     let _ = s.warm_pool.drain_all();
                     s.warm_refilling = false;
                     (s.attachments.clear_and_drain(), s.child.take())
@@ -1300,7 +1434,7 @@ fn spawn_one_warm_shell(client: &ClientHandle) -> Option<WarmShellEntry> {
             "terminal": terminal,
             "cols": ret_cols,
             "rows": ret_rows,
-            "history": 1000,
+            "history": PREATTACH_HISTORY_LINES,
             "observe": false,
         }),
     ) {
@@ -1756,7 +1890,7 @@ pub async fn local_term_create_shell(
         attach_params.insert("terminal".into(), json!(terminal));
         attach_params.insert("cols".into(), json!(ret_cols));
         attach_params.insert("rows".into(), json!(ret_rows));
-        attach_params.insert("history".into(), json!(4000));
+        attach_params.insert("history".into(), json!(PREATTACH_HISTORY_LINES));
         attach_params.insert("observe".into(), json!(false));
         if let Some(d) = sanitized_display {
             attach_params.insert("display".into(), d);
@@ -1891,6 +2025,7 @@ pub async fn local_term_attach(
                     )?;
                     let drained = registered.early_frames;
                     if let Some(old_ch) = registered.replaced_channel {
+                        s.channel_dims.remove(&old_ch);
                         let _ = s.write_frame(old_ch, KIND_CLOSE, &[]);
                     }
                     if let Some(ref d) = sanitized_display {
@@ -1910,6 +2045,7 @@ pub async fn local_term_attach(
                         let _ = s.write_frame(pre.channel, KIND_RESIZE, &size);
                     }
                     let (ret_cols, ret_rows) = (plan.ret_cols, plan.ret_rows);
+                    s.channel_dims.insert(pre.channel, (ret_cols, ret_rows));
                     let _ = s.write_frame(pre.channel, KIND_FOCUS, &[initial_focus]);
                     Some((pre.channel, ret_cols, ret_rows, drained))
                 } else {
@@ -1929,7 +2065,7 @@ pub async fn local_term_attach(
             params.insert("terminal".into(), json!(terminal));
             params.insert("cols".into(), json!(c));
             params.insert("rows".into(), json!(r));
-            params.insert("history".into(), json!(history.min(10_000)));
+            params.insert("history".into(), json!(history.min(MAX_ATTACH_HISTORY_LINES)));
             params.insert("observe".into(), json!(false));
             if let Some(d) = sanitized_display {
                 params.insert("display".into(), d);
@@ -1991,8 +2127,10 @@ pub async fn local_term_attach(
                 )?;
                 let drained = registered.early_frames;
                 if let Some(old_ch) = registered.replaced_channel {
+                    s.channel_dims.remove(&old_ch);
                     let _ = s.write_frame(old_ch, KIND_CLOSE, &[]);
                 }
+                s.channel_dims.insert(channel, (ret_cols, ret_rows));
                 let _ = s.write_frame(channel, KIND_FOCUS, &[initial_focus]);
                 drained
             };
@@ -2084,7 +2222,7 @@ pub async fn local_term_resize(
             .cloned()
             .ok_or_else(|| "本地终端未连接".to_string())?
     };
-    let s = client
+    let mut s = client
         .state
         .lock()
         .map_err(|_| "hc state lock poisoned".to_string())?;
@@ -2096,6 +2234,7 @@ pub async fn local_term_resize(
             s.write_frame(ch, KIND_FACTS, &bytes)?;
         }
     }
+    s.channel_dims.insert(ch, (c, r));
     let size = encode_resize_payload(c, r);
     s.write_frame(ch, KIND_RESIZE, &size)
 }
@@ -2395,6 +2534,7 @@ pub async fn local_term_detach(id: String) -> Result<(), String> {
         let Some(client) = client else { return };
         if let Ok(mut s) = client.state.lock() {
             if let Some(att) = s.attachments.detach_by_id(&id) {
+                s.channel_dims.remove(&att.channel);
                 let _ = s.write_frame(att.channel, KIND_CLOSE, &[]);
             }
         };
@@ -5056,5 +5196,113 @@ mod tests {
         assert_eq!(events_channel, None);
         assert!(events_buf.is_empty());
         assert_eq!(events_consumed, 0);
+    }
+
+    #[test]
+    fn pure_osc_title_chunk_scanner_matches_hostd_contract() {
+        use super::is_pure_osc_title_chunk;
+
+        // Valid pure OSC 0/1/2 title sequences (BEL and ST terminators, multi-sequence, empty title).
+        assert!(is_pure_osc_title_chunk("\x1b]0;⠋ working\x07".as_bytes()));
+        assert!(is_pure_osc_title_chunk(b"\x1b]1;tab title\x07"));
+        assert!(is_pure_osc_title_chunk(b"\x1b]2;title\x1b\\"));
+        assert!(is_pure_osc_title_chunk(
+            "\x1b]0;⠋ step 1\x07\x1b]2;step 2\x1b\\".as_bytes()
+        ));
+        assert!(is_pure_osc_title_chunk(b"\x1b]0;\x07"));
+        assert!(is_pure_osc_title_chunk(b"\x1b]2;\x1b\\"));
+
+        // Non-title output, mixed payloads, CSI, non-0/1/2 OSC, malformed/unterminated escapes.
+        assert!(!is_pure_osc_title_chunk(b""));
+        assert!(!is_pure_osc_title_chunk(b"\x1b]0;"));
+        assert!(!is_pure_osc_title_chunk(b"hello world\r\n"));
+        assert!(!is_pure_osc_title_chunk(
+            "\x1b]0;⠋ working\x07real output".as_bytes()
+        ));
+        assert!(!is_pure_osc_title_chunk(
+            "prefix\x1b]0;⠋ working\x07".as_bytes()
+        ));
+        assert!(!is_pure_osc_title_chunk(b"\x1b[2J\x1b[H"));
+        assert!(!is_pure_osc_title_chunk(
+            "\x1b]0;⠋ working\x07\x1b[32mok\x1b[0m".as_bytes()
+        ));
+        assert!(!is_pure_osc_title_chunk(
+            b"\x1b]8;;https://example.com\x07"
+        ));
+        assert!(!is_pure_osc_title_chunk(b"\x1b]52;c;YWJj\x07"));
+        assert!(!is_pure_osc_title_chunk(b"\x1b]0;unterminated title"));
+        assert!(!is_pure_osc_title_chunk(b"\x1b]0;bad\x1b[31m\x07"));
+        assert!(!is_pure_osc_title_chunk(b"\x1b]0;ok\x07\x1b]"));
+    }
+
+    #[test]
+    fn osc_title_throttle_caps_12hz_spinner_burst_without_delaying_output_or_resizes() {
+        use super::{
+            OscTitleThrottleState, MAX_ATTACH_HISTORY_LINES, OSC_ONLY_TITLE_MIN_INTERVAL,
+            PREATTACH_HISTORY_LINES,
+        };
+        use std::time::{Duration, Instant};
+
+        assert_eq!(OSC_ONLY_TITLE_MIN_INTERVAL, Duration::from_millis(1_000));
+        assert!(PREATTACH_HISTORY_LINES <= 1_000 && PREATTACH_HISTORY_LINES > 0);
+        assert!(MAX_ATTACH_HISTORY_LINES <= 4_000 && MAX_ATTACH_HISTORY_LINES >= PREATTACH_HISTORY_LINES);
+
+        let mut throttle = OscTitleThrottleState::default();
+        let t0 = Instant::now();
+        let dims = Some((120u16, 36u16));
+        let osc = "\x1b]0;⠋ working\x07".as_bytes();
+
+        // Simulate 12.5 Hz (every 80ms) pure OSC spinner flood for 1 second -> only 1st emits!
+        let mut emitted = 0usize;
+        for step in 0..12 {
+            let now = t0 + Duration::from_millis(step * 80);
+            if throttle.should_emit(osc, dims, now, OSC_ONLY_TITLE_MIN_INTERVAL) {
+                emitted += 1;
+            }
+        }
+        assert_eq!(emitted, 1, "12.5 Hz pure OSC burst within 1s must emit exactly once");
+
+        // Real output inside the throttle window MUST pass immediately.
+        assert!(throttle.should_emit(
+            b"real terminal output\r\n",
+            dims,
+            t0 + Duration::from_millis(200),
+            OSC_ONLY_TITLE_MIN_INTERVAL,
+        ));
+        // Mixed title + visible text MUST pass immediately.
+        assert!(throttle.should_emit(
+            "\x1b]0;⠋\x07visible".as_bytes(),
+            dims,
+            t0 + Duration::from_millis(240),
+            OSC_ONLY_TITLE_MIN_INTERVAL,
+        ));
+        // Another pure OSC title inside the same 1s window is still throttled.
+        assert!(!throttle.should_emit(
+            osc,
+            dims,
+            t0 + Duration::from_millis(500),
+            OSC_ONLY_TITLE_MIN_INTERVAL,
+        ));
+        // Dimension change bypasses the throttle window immediately.
+        let resized = Some((140u16, 40u16));
+        assert!(throttle.should_emit(
+            osc,
+            resized,
+            t0 + Duration::from_millis(550),
+            OSC_ONLY_TITLE_MIN_INTERVAL,
+        ));
+        // Subsequent pure OSC at new dims within 1s is throttled again, then allowed at +1000ms.
+        assert!(!throttle.should_emit(
+            osc,
+            resized,
+            t0 + Duration::from_millis(1_500),
+            OSC_ONLY_TITLE_MIN_INTERVAL,
+        ));
+        assert!(throttle.should_emit(
+            osc,
+            resized,
+            t0 + Duration::from_millis(1_550),
+            OSC_ONLY_TITLE_MIN_INTERVAL,
+        ));
     }
 }

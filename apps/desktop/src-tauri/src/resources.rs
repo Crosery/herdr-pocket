@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 static VISIBLE: AtomicBool = AtomicBool::new(true);
 
@@ -205,17 +205,129 @@ fn process_usage() -> ProcessUsage {
     out
 }
 
+/// Memory-pressure threshold (MB) for WebView RSS or process footprint that triggers
+/// frontend background-tab & idle-cache eviction (`pocket:memory-pressure`).
+const WEBVIEW_MEMORY_PRESSURE_MB: u64 = 700;
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+const MAX_LINUX_PROC_DESCENDANTS: usize = 128;
+
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+pub(crate) fn parse_proc_statm_rss_bytes(statm: &str, page_size: u64) -> u64 {
+    let pages: u64 = statm
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    pages.saturating_mul(page_size)
+}
+
+/// Parses `(ppid, utime + stime ticks, comm)` from a Linux `/proc/<pid>/stat` line.
+/// Uses `rfind(')')` so process names containing spaces or parentheses never shift field indices.
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+pub(crate) fn parse_proc_stat_fields(stat: &str) -> Option<(u32, u64, String)> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let comm = stat[open + 1..close].to_string();
+    let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+    // After `)`, fields are: [0]=state, [1]=ppid, ..., [11]=utime, [12]=stime.
+    if rest.len() <= 12 {
+        return None;
+    }
+    let ppid = rest[1].parse::<u32>().ok()?;
+    let utime = rest[11].parse::<u64>().unwrap_or(0);
+    let stime = rest[12].parse::<u64>().unwrap_or(0);
+    Some((ppid, utime.saturating_add(stime), comm))
+}
+
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+pub(crate) fn is_linux_webview_comm(comm: &str) -> bool {
+    let low = comm.to_ascii_lowercase();
+    low.contains("webkit") || low.contains("wpe") || low.contains("bwrap")
+}
+
+/// Walks descendant PIDs of `root_pid` (breadth-first, cycle-safe) and sums
+/// `(webview_rss_bytes, descendant_cpu_ticks)` across Linux WebKit2GTK child processes.
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
+pub(crate) fn sum_linux_descendant_webview_usage(
+    root_pid: u32,
+    procs: &[(u32, u32, String, u64, u64)],
+) -> (u64, u64) {
+    let mut visited = vec![root_pid];
+    let mut idx = 0usize;
+    let mut webview_rss = 0u64;
+    let mut webview_ticks = 0u64;
+    while idx < visited.len() && visited.len() < MAX_LINUX_PROC_DESCENDANTS {
+        let parent = visited[idx];
+        idx += 1;
+        for (pid, ppid, comm, rss_bytes, ticks) in procs {
+            if *ppid == parent && *pid != parent && !visited.contains(pid) {
+                if visited.len() >= MAX_LINUX_PROC_DESCENDANTS {
+                    break;
+                }
+                visited.push(*pid);
+                if is_linux_webview_comm(comm) {
+                    webview_rss = webview_rss.saturating_add(*rss_bytes);
+                    webview_ticks = webview_ticks.saturating_add(*ticks);
+                }
+            }
+        }
+    }
+    (webview_rss, webview_ticks)
+}
+
 #[cfg(all(not(target_os = "macos"), not(windows)))]
 fn process_usage() -> ProcessUsage {
     let mut out = ProcessUsage::default();
+    let page_size = unsafe {
+        let sz = libc::sysconf(libc::_SC_PAGESIZE);
+        if sz > 0 { sz as u64 } else { 4096 }
+    };
+    let clk_tck = unsafe {
+        let tck = libc::sysconf(libc::_SC_CLK_TCK);
+        if tck > 0 { tck as f64 } else { 100.0 }
+    };
     if let Ok(s) = std::fs::read_to_string("/proc/self/statm") {
-        let pages: u64 = s
-            .split_whitespace()
-            .nth(1)
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        out.rss_bytes = pages * 4096;
+        out.rss_bytes = parse_proc_statm_rss_bytes(&s, page_size);
     }
+    let self_ticks = std::fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|s| parse_proc_stat_fields(&s))
+        .map(|(_, ticks, _)| ticks)
+        .unwrap_or(0);
+
+    let mut procs: Vec<(u32, u32, String, u64, u64)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let stat_path = entry.path().join("stat");
+            let Ok(stat_raw) = std::fs::read_to_string(&stat_path) else {
+                continue;
+            };
+            let Some((ppid, ticks, comm)) = parse_proc_stat_fields(&stat_raw) else {
+                continue;
+            };
+            let rss_bytes = if is_linux_webview_comm(&comm) {
+                std::fs::read_to_string(entry.path().join("statm"))
+                    .map(|m| parse_proc_statm_rss_bytes(&m, page_size))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            procs.push((pid, ppid, comm, rss_bytes, ticks));
+        }
+    }
+    let (wv_rss, wv_ticks) = sum_linux_descendant_webview_usage(std::process::id(), &procs);
+    out.webview_bytes = Some(wv_rss);
+    out.cpu_seconds = (self_ticks.saturating_add(wv_ticks)) as f64 / clk_tck;
     out
 }
 
@@ -460,21 +572,28 @@ pub fn snapshot_value(app: &AppHandle) -> Value {
     serde_json::to_value(usage(app)).unwrap_or(Value::Null)
 }
 
+const TELEMETRY_INTERVAL_SECS: u64 = 60;
+const BYTES_PER_MIB: u64 = 1024 * 1024;
+
 pub fn start_telemetry(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        let mut tick =
+            tokio::time::interval(std::time::Duration::from_secs(TELEMETRY_INTERVAL_SECS));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tick.tick().await;
         loop {
             tick.tick().await;
-            let u = usage(&app);
-            let rss_mb = u.process.rss_bytes / (1024 * 1024);
+            let app_clone = app.clone();
+            let Ok(u) = tokio::task::spawn_blocking(move || usage(&app_clone)).await else {
+                continue;
+            };
+            let rss_mb = u.process.rss_bytes / BYTES_PER_MIB;
             let footprint_mb = u
                 .process
                 .footprint_bytes
-                .map(|b| b / (1024 * 1024))
+                .map(|b| b / BYTES_PER_MIB)
                 .unwrap_or(rss_mb);
-            let wv_mb = u.process.webview_bytes.map(|b| b / (1024 * 1024));
+            let wv_mb = u.process.webview_bytes.map(|b| b / BYTES_PER_MIB);
             crate::logging::info(
                 "sys.resources",
                 &format!("desktop pulse mem={}MB visible={}", footprint_mb, u.window_visible),
@@ -488,6 +607,19 @@ pub fn start_telemetry(app: AppHandle) {
                     "windowVisible": u.window_visible,
                 }),
             );
+            if wv_mb.unwrap_or(0) >= WEBVIEW_MEMORY_PRESSURE_MB
+                || footprint_mb >= WEBVIEW_MEMORY_PRESSURE_MB
+            {
+                let _ = app.emit(
+                    "pocket:memory-pressure",
+                    serde_json::json!({
+                        "rssMb": rss_mb,
+                        "footprintMb": footprint_mb,
+                        "wvRssMb": wv_mb,
+                        "thresholdMb": WEBVIEW_MEMORY_PRESSURE_MB,
+                    }),
+                );
+            }
         }
     });
 }
@@ -509,5 +641,42 @@ mod tests {
     fn process_usage_reads_something() {
         let u = process_usage();
         assert!(u.rss_bytes > 0);
+    }
+
+    #[test]
+    fn linux_proc_statm_and_stat_parsers_handle_spaces_and_parens() {
+        assert_eq!(parse_proc_statm_rss_bytes("10000 4096 1024 0 0 0 0", 4096), 4096 * 4096);
+        assert_eq!(parse_proc_statm_rss_bytes("malformed", 4096), 0);
+
+        let line = "4242 (WebKitWeb (GPU)) S 1001 4242 1001 0 -1 4194304 1 0 0 0 120 35 0 0 20 0 4 0 999";
+        let (ppid, ticks, comm) = parse_proc_stat_fields(line).expect("valid /proc/stat line");
+        assert_eq!(ppid, 1001);
+        assert_eq!(ticks, 155);
+        assert_eq!(comm, "WebKitWeb (GPU)");
+        assert!(is_linux_webview_comm(&comm));
+        assert!(is_linux_webview_comm("WebKitNetworkProcess"));
+        assert!(!is_linux_webview_comm("bash"));
+    }
+
+    #[test]
+    fn linux_descendant_webview_usage_sums_tree_ignores_unrelated_and_survives_cycles() {
+        let procs = vec![
+            (100, 1, "herdr-pocket".to_string(), 100_000, 10),
+            (200, 100, "WebKitWebProcess".to_string(), 512_000_000, 300),
+            (201, 100, "WebKitNetworkProcess".to_string(), 64_000_000, 50),
+            // Grandchild under bubblewrap sandbox
+            (202, 100, "bwrap".to_string(), 4_000_000, 5),
+            (203, 202, "WebKitWebProcess".to_string(), 256_000_000, 120),
+            // Non-webview helper child (must not count toward webview_rss)
+            (204, 100, "hc".to_string(), 12_000_000, 20),
+            // Unrelated WebKit process owned by another app
+            (999, 1, "WebKitWebProcess".to_string(), 900_000_000, 999),
+            // Adversarial cycle between two descendants
+            (300, 301, "WebKitWebProcess".to_string(), 10_000, 1),
+            (301, 300, "WebKitWebProcess".to_string(), 10_000, 1),
+        ];
+        let (rss, ticks) = sum_linux_descendant_webview_usage(100, &procs);
+        assert_eq!(rss, 512_000_000 + 64_000_000 + 4_000_000 + 256_000_000);
+        assert_eq!(ticks, 300 + 50 + 5 + 120);
     }
 }

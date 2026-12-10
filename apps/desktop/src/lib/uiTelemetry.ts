@@ -10,11 +10,33 @@ export interface TelemetryModifierState {
 
 const FOCUS_FLIP_WINDOW_MS = 5_000;
 const FOCUS_FLIP_WARN_THRESHOLD = 3;
+/** Power-of-2 capacity for the O(1) FocusFlipTracker ring buffer (handles >200 flips/sec within 5s in 8 KiB). */
+const FOCUS_FLIP_RING_CAPACITY = 1_024;
+const FOCUS_FLIP_RING_MASK = FOCUS_FLIP_RING_CAPACITY - 1;
 const THROTTLE_MS = 1_500;
 const SESSION_UNBOUND_TELEMETRY_COOLDOWN_MS = 30_000;
+/** Hard cap on throttle keys retained by `lastEmittedAt` so high-cardinality tags never leak. */
+export const MAX_TELEMETRY_KEYS = 512;
+/** Idle expiry horizon (2x longest throttle window) for pruning stale throttle keys from the Map head. */
+const TELEMETRY_KEY_EXPIRE_MS = SESSION_UNBOUND_TELEMETRY_COOLDOWN_MS * 2;
 export const TERMINAL_LAYOUT_JUMP_MIN_COL_DELTA = 20;
 export const TERMINAL_LAYOUT_JUMP_MAX_BOX_DELTA_PX = 4;
 const lastEmittedAt = new Map<string, number>();
+
+function evictStaleTelemetryKeys(now: number): void {
+  if (lastEmittedAt.size === 0) return;
+  const cutoff = now - TELEMETRY_KEY_EXPIRE_MS;
+  // Keys are refreshed via delete+set on emit, so expired entries sit monotonically at the Map head.
+  for (const [key, ts] of lastEmittedAt) {
+    if (ts >= cutoff) break;
+    lastEmittedAt.delete(key);
+  }
+  while (lastEmittedAt.size >= MAX_TELEMETRY_KEYS) {
+    const oldest = lastEmittedAt.keys().next().value;
+    if (oldest === undefined) break;
+    lastEmittedAt.delete(oldest);
+  }
+}
 
 function emitThrottled(
   throttleKey: string,
@@ -25,9 +47,19 @@ function emitThrottled(
   minIntervalMs = THROTTLE_MS,
 ): boolean {
   const now = Date.now();
-  const prev = lastEmittedAt.get(throttleKey) ?? 0;
-  if (minIntervalMs > 0 && now - prev < minIntervalMs) {
+  const prev = lastEmittedAt.get(throttleKey);
+  if (prev !== undefined && minIntervalMs > 0 && now - prev < minIntervalMs) {
     return false;
+  }
+  if (prev !== undefined) {
+    lastEmittedAt.delete(throttleKey);
+  } else if (lastEmittedAt.size >= MAX_TELEMETRY_KEYS) {
+    evictStaleTelemetryKeys(now);
+  } else if (lastEmittedAt.size > 0) {
+    const head = lastEmittedAt.entries().next();
+    if (!head.done && head.value[1] < now - TELEMETRY_KEY_EXPIRE_MS) {
+      evictStaleTelemetryKeys(now);
+    }
   }
   lastEmittedAt.set(throttleKey, now);
   log(level, scope, msg, data);
@@ -196,17 +228,32 @@ export function trackTerminalLayoutJump(meta: {
 
 /** Stateful detector for rapid unintended window focus/blur oscillation (e.g. non-panel steals). */
 export class FocusFlipTracker {
-  private readonly transitionTimestamps: number[] = [];
+  private readonly ring = new Float64Array(FOCUS_FLIP_RING_CAPACITY);
+  private head = 0;
+  private count = 0;
   private lastWarnAt: number | null = null;
 
-  recordBlurOrFlip(now = Date.now()): boolean {
-    this.transitionTimestamps.push(now);
+  private pruneExpired(now: number): void {
     const cutoff = now - FOCUS_FLIP_WINDOW_MS;
-    while (this.transitionTimestamps.length > 0 && this.transitionTimestamps[0]! < cutoff) {
-      this.transitionTimestamps.shift();
+    while (this.count > 0 && this.ring[this.head]! < cutoff) {
+      this.head = (this.head + 1) & FOCUS_FLIP_RING_MASK;
+      this.count -= 1;
+    }
+  }
+
+  recordBlurOrFlip(now = Date.now()): boolean {
+    this.pruneExpired(now);
+    if (this.count === FOCUS_FLIP_RING_CAPACITY) {
+      // Overwrite oldest slot in O(1) so memory stays strictly O(1) under extreme focus-flip storms.
+      this.ring[this.head] = now;
+      this.head = (this.head + 1) & FOCUS_FLIP_RING_MASK;
+    } else {
+      const tail = (this.head + this.count) & FOCUS_FLIP_RING_MASK;
+      this.ring[tail] = now;
+      this.count += 1;
     }
     if (
-      this.transitionTimestamps.length >= FOCUS_FLIP_WARN_THRESHOLD &&
+      this.count >= FOCUS_FLIP_WARN_THRESHOLD &&
       (this.lastWarnAt === null || now - this.lastWarnAt >= FOCUS_FLIP_WINDOW_MS)
     ) {
       this.lastWarnAt = now;
@@ -216,11 +263,8 @@ export class FocusFlipTracker {
   }
 
   recentCount(now = Date.now()): number {
-    const cutoff = now - FOCUS_FLIP_WINDOW_MS;
-    while (this.transitionTimestamps.length > 0 && this.transitionTimestamps[0]! < cutoff) {
-      this.transitionTimestamps.shift();
-    }
-    return this.transitionTimestamps.length;
+    this.pruneExpired(now);
+    return this.count;
   }
 }
 

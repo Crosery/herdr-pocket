@@ -9,6 +9,8 @@ import { registerWorkspaceSection, scheduleWorkspacePersist } from "./workspaceP
 
 const STORAGE_KEY = "herdr-pocket-composer-drafts-v1";
 const MAX_STORED_DRAFTS = 200;
+/** Hard in-memory upper bound on cached drafts and dirty-key markers so 7x24h sessions never leak. */
+export const MAX_COMPOSER_DRAFTS = 256;
 const LOCAL_STORAGE_MAX_CHARS = 3_500_000;
 
 interface StoredTextDraft {
@@ -27,6 +29,33 @@ const attachmentsCache = new Map<string, { items: StagedAttachment[]; updatedAt:
 const dirtyKeys = new Set<string>();
 const listeners = new Set<() => void>();
 let loadedFromStorage = false;
+
+function markDirtyKey(agentKey: string): void {
+  dirtyKeys.delete(agentKey);
+  dirtyKeys.add(agentKey);
+  while (dirtyKeys.size > MAX_COMPOSER_DRAFTS) {
+    const oldest = dirtyKeys.values().next().value;
+    if (oldest === undefined) break;
+    dirtyKeys.delete(oldest);
+  }
+}
+
+function enforceInMemoryDraftCaps(): void {
+  while (textCache.size > MAX_COMPOSER_DRAFTS) {
+    const oldest = textCache.keys().next().value;
+    if (oldest === undefined) break;
+    textCache.delete(oldest);
+    if (!attachmentsCache.has(oldest)) dirtyKeys.delete(oldest);
+  }
+  while (attachmentsCache.size > MAX_COMPOSER_DRAFTS) {
+    const oldest = attachmentsCache.keys().next().value;
+    if (oldest === undefined) break;
+    const prev = attachmentsCache.get(oldest);
+    attachmentsCache.delete(oldest);
+    if (prev) for (const item of prev.items) revokeAttachment(item);
+    if (!textCache.has(oldest)) dirtyKeys.delete(oldest);
+  }
+}
 
 function notifyDraftListeners(): void {
   for (const fn of listeners) {
@@ -71,6 +100,7 @@ function ensureLoaded(): void {
         attachmentsCache.set(key, { items: atts, updatedAt });
       }
     }
+    enforceInMemoryDraftCaps();
   } catch {
     /* ignore storage errors */
   }
@@ -101,6 +131,7 @@ function buildSerializedDrafts(includeAttachments: boolean): Record<string, Stor
     for (let i = 0; i < dropCount; i++) {
       const k = entries[i]![0];
       textCache.delete(k);
+      dirtyKeys.delete(k);
       const prev = attachmentsCache.get(k);
       attachmentsCache.delete(k);
       if (prev) for (const item of prev.items) revokeAttachment(item);
@@ -141,6 +172,7 @@ function persistLocalStorage(): void {
 function serializeComposerDrafts(): Record<string, StoredDraftPayload> | undefined {
   ensureLoaded();
   const full = buildSerializedDrafts(true);
+  dirtyKeys.clear();
   return Object.keys(full).length ? full : undefined;
 }
 
@@ -177,6 +209,8 @@ function hydrateComposerDrafts(raw: unknown): void {
     }
   }
 
+  enforceInMemoryDraftCaps();
+  dirtyKeys.clear();
   persistLocalStorage();
   notifyDraftListeners();
 }
@@ -204,9 +238,12 @@ export function getComposerDraft(agentKey: string): { text: string; attachments:
 export function setComposerDraftText(agentKey: string, text: string): void {
   ensureLoaded();
   if (!agentKey) return;
-  dirtyKeys.add(agentKey);
-  if (!text) textCache.delete(agentKey);
-  else textCache.set(agentKey, { text, updatedAt: Date.now() });
+  markDirtyKey(agentKey);
+  textCache.delete(agentKey);
+  if (text) {
+    textCache.set(agentKey, { text, updatedAt: Date.now() });
+    enforceInMemoryDraftCaps();
+  }
   persistLocalStorage();
   scheduleWorkspacePersist();
 }
@@ -214,16 +251,19 @@ export function setComposerDraftText(agentKey: string, text: string): void {
 export function setComposerDraftAttachments(agentKey: string, attachments: StagedAttachment[]): void {
   ensureLoaded();
   if (!agentKey) return;
-  dirtyKeys.add(agentKey);
-  if (!attachments.length) attachmentsCache.delete(agentKey);
-  else attachmentsCache.set(agentKey, { items: [...attachments], updatedAt: Date.now() });
+  markDirtyKey(agentKey);
+  attachmentsCache.delete(agentKey);
+  if (attachments.length) {
+    attachmentsCache.set(agentKey, { items: [...attachments], updatedAt: Date.now() });
+    enforceInMemoryDraftCaps();
+  }
   persistLocalStorage();
   scheduleWorkspacePersist();
 }
 
 export function clearComposerDraft(agentKey: string, opts: { revoke?: boolean } = {}): void {
   ensureLoaded();
-  if (agentKey) dirtyKeys.add(agentKey);
+  if (agentKey) markDirtyKey(agentKey);
   textCache.delete(agentKey);
   const prev = attachmentsCache.get(agentKey);
   attachmentsCache.delete(agentKey);
