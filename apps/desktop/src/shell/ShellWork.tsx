@@ -3297,10 +3297,10 @@ const TabStage = memo(function TabStage({
     if (stageEl) delete stageEl.dataset.splitAnimating;
 
     const applyRect = (el: HTMLDivElement, css: CssRect) => {
-      el.style.left = css.left;
-      el.style.top = css.top;
-      el.style.width = css.width;
-      el.style.height = css.height;
+      if (el.style.left !== css.left) el.style.left = css.left;
+      if (el.style.top !== css.top) el.style.top = css.top;
+      if (el.style.width !== css.width) el.style.width = css.width;
+      if (el.style.height !== css.height) el.style.height = css.height;
     };
 
     const syncAuthoritativeCss = () => {
@@ -3575,7 +3575,8 @@ export const ShellMain = memo(function ShellMain({
   useEffect(() => {
     if (typeof window !== "undefined") {
       try {
-        window.getSelection()?.removeAllRanges();
+        const sel = window.getSelection();
+        if (sel && sel.rangeCount > 0) sel.removeAllRanges();
       } catch {
         // ignore selection reset edge cases
       }

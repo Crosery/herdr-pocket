@@ -1527,6 +1527,110 @@ function renderAstNode(node: HtmlAstNode, ctx: RenderContext, key: string): Reac
   );
 }
 
+const MARKDOWN_PARSE_CACHE_MAX = 512;
+const MARKDOWN_PARSE_CACHE_MAX_CHARS = 120_000;
+
+interface ParsedRichMarkdownEntry {
+  ast: HtmlAstNode[];
+  fences: Array<{ lang: string; code: string }>;
+  footnotes: Array<{ num: number; id: string; ast: HtmlAstNode[] }>;
+}
+
+const markdownParseCache = new Map<string, ParsedRichMarkdownEntry>();
+let markdownParseCacheHits = 0;
+let markdownParseCacheMisses = 0;
+
+let activeMarkdownNonce = "";
+let activeMarkdownFences: Array<{ lang: string; code: string }> = [];
+
+function createSharedRichMarked(breaks: boolean): Marked {
+  return new Marked({
+    gfm: true,
+    breaks,
+    renderer: {
+      code({ text: codeText, lang }) {
+        const idx = activeMarkdownFences.length;
+        activeMarkdownFences.push({ lang: (lang ?? "").trim().split(/\s+/)[0] ?? "", code: codeText });
+        return `<div data-hp-nonce="${activeMarkdownNonce}" data-hp-fence="${idx}"></div>\n`;
+      },
+    },
+  });
+}
+
+const sharedChatMarked = createSharedRichMarked(true);
+const sharedDocumentMarked = createSharedRichMarked(false);
+
+function parseRichMarkdownCached(text: string, variant: "chat" | "document"): ParsedRichMarkdownEntry {
+  const canCache = text.length <= MARKDOWN_PARSE_CACHE_MAX_CHARS;
+  const cacheKey = canCache ? `${variant}\u0000${text}` : "";
+  if (canCache) {
+    const hit = markdownParseCache.get(cacheKey);
+    if (hit) {
+      markdownParseCacheHits += 1;
+      // Refresh LRU recency in O(1).
+      markdownParseCache.delete(cacheKey);
+      markdownParseCache.set(cacheKey, hit);
+      return hit;
+    }
+  }
+  markdownParseCacheMisses += 1;
+
+  const nonce = createInternalNonce(text);
+  const { markdown, footnotes } = preprocessHerdrMarkdown(text, nonce);
+  const fences: Array<{ lang: string; code: string }> = [];
+  const parser = variant === "document" ? sharedDocumentMarked : sharedChatMarked;
+
+  const prevNonce = activeMarkdownNonce;
+  const prevFences = activeMarkdownFences;
+  activeMarkdownNonce = nonce;
+  activeMarkdownFences = fences;
+  let rawHtml: string | Promise<string>;
+  let parsedFootnotes: Array<{ num: number; id: string; ast: HtmlAstNode[] }> = [];
+  try {
+    rawHtml = parser.parse(markdown);
+    if (footnotes.length > 0) {
+      parsedFootnotes = footnotes.map((fn) => {
+        const fnHtml = parser.parseInline(fixCjkEmphasisLine(fn.body));
+        const fnAst = parseSafeHtml(typeof fnHtml === "string" ? fnHtml : fn.body, { internalNonce: nonce });
+        return { num: fn.num, id: fn.id, ast: fnAst };
+      });
+    }
+  } finally {
+    activeMarkdownNonce = prevNonce;
+    activeMarkdownFences = prevFences;
+  }
+
+  const htmlWithCells = typeof rawHtml === "string" ? renderMarkdownInsideHtmlTableCells(rawHtml) : "";
+  const ast = parseSafeHtml(htmlWithCells, { internalNonce: nonce });
+  const entry: ParsedRichMarkdownEntry = { ast, fences, footnotes: parsedFootnotes };
+
+  if (canCache) {
+    markdownParseCache.set(cacheKey, entry);
+    if (markdownParseCache.size > MARKDOWN_PARSE_CACHE_MAX) {
+      const oldestKey = markdownParseCache.keys().next().value;
+      if (oldestKey !== undefined) markdownParseCache.delete(oldestKey);
+    }
+  }
+  return entry;
+}
+
+/** Exposes Markdown parse LRU cache stats for performance regression tests. */
+export function getMarkdownParseCacheStatsForTest(): { size: number; max: number; hits: number; misses: number } {
+  return {
+    size: markdownParseCache.size,
+    max: MARKDOWN_PARSE_CACHE_MAX,
+    hits: markdownParseCacheHits,
+    misses: markdownParseCacheMisses,
+  };
+}
+
+/** Clears the Markdown parse LRU cache (for deterministic tests). */
+export function clearMarkdownParseCacheForTest(): void {
+  markdownParseCache.clear();
+  markdownParseCacheHits = 0;
+  markdownParseCacheMisses = 0;
+}
+
 export const RichMarkdown = memo(function RichMarkdown({
   text,
   onOpenFile,
@@ -1537,25 +1641,7 @@ export const RichMarkdown = memo(function RichMarkdown({
 }: RichMarkdownProps) {
   const rendered = useMemo(() => {
     if (!text) return null;
-    const nonce = createInternalNonce(text);
-    const { markdown, footnotes } = preprocessHerdrMarkdown(text, nonce);
-    const fences: Array<{ lang: string; code: string }> = [];
-
-    const parser = new Marked({
-      gfm: true,
-      breaks: variant !== "document",
-      renderer: {
-        code({ text: codeText, lang }) {
-          const idx = fences.length;
-          fences.push({ lang: (lang ?? "").trim().split(/\s+/)[0] ?? "", code: codeText });
-          return `<div data-hp-nonce="${nonce}" data-hp-fence="${idx}"></div>\n`;
-        },
-      },
-    });
-
-    const rawHtml = parser.parse(markdown);
-    const htmlWithCells = typeof rawHtml === "string" ? renderMarkdownInsideHtmlTableCells(rawHtml) : "";
-    const ast = parseSafeHtml(htmlWithCells, { internalNonce: nonce });
+    const { ast, fences, footnotes } = parseRichMarkdownCached(text, variant);
 
     const ctx: RenderContext = {
       fences,
@@ -1573,12 +1659,10 @@ export const RichMarkdown = memo(function RichMarkdown({
     if (footnotes.length === 0) return mainNodes;
 
     const footnoteItems = footnotes.map((fn) => {
-      const fnHtml = parser.parseInline(fixCjkEmphasisLine(fn.body));
-      const fnAst = parseSafeHtml(typeof fnHtml === "string" ? fnHtml : fn.body, { internalNonce: nonce });
       const safeId = slugifyHeading(fn.id) || String(fn.num);
       return (
         <li key={`fn-${fn.num}`} id={`md-fn-${safeId}`} className="md-li md-fn-item">
-          {renderAstNodes(fnAst, ctx, `fn-${fn.num}`)}
+          {renderAstNodes(fn.ast, ctx, `fn-${fn.num}`)}
         </li>
       );
     });

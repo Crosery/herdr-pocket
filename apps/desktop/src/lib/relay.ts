@@ -22,10 +22,13 @@ import {
   type WebRtcOfferParams,
 } from "@herdr-pocket/protocol";
 import {
+  DIRECT_RPC_TIMER_GAP_MS,
+  DIRECT_RPC_WAKE_GRACE_MS,
   DirectError,
   DirectLink,
   chooseRpcRoute,
   directFailureLogLevel,
+  directRpcTimeoutVerdict,
   isHttpsOrigin,
   isSafeToRetryOnRelay,
   resolveDirectCallTimeoutMs,
@@ -221,10 +224,13 @@ export class RelayError extends Error {
   code: RpcError["code"];
   /** True when the request may already have reached the host (e.g. reliable transport timeout). */
   uncertain?: boolean;
-  constructor(code: RpcError["code"], message: string, uncertain?: boolean) {
+  /** True when the timeout timer fired late due to OS App Nap / hidden-window timer throttling. */
+  timerThrottled?: boolean;
+  constructor(code: RpcError["code"], message: string, uncertain?: boolean, timerThrottled?: boolean) {
     super(message);
     this.code = code;
     this.uncertain = uncertain;
+    if (timerThrottled) this.timerThrottled = true;
   }
 }
 
@@ -436,12 +442,32 @@ export function webrtcStallBackoffMs(evictions: number): number {
   return WEBRTC_STALL_BACKOFF_STEPS_MS[idx]!;
 }
 
+/** Long-horizon backoff for persistently unreachable remote LAN/VPN hosts (5s..30m); resets on network online or host reconnect. */
+export const REMOTE_DIRECT_BACKOFF_STEPS_MS = [
+  5_000,
+  10_000,
+  20_000,
+  40_000,
+  60_000,
+  2 * 60_000,
+  5 * 60_000,
+  10 * 60_000,
+  15 * 60_000,
+  30 * 60_000,
+] as const;
+
 /** Backoff between failed direct-link attempts: local loopback retries rapidly (200ms..5s), remote peers back off gently (5s..60s). */
 export function directRetryBackoffMs(fails: number, isLocal: boolean): number {
   const step = Math.max(0, Math.min(5, Math.floor(fails) - 1));
   const baseMs = isLocal ? 200 : 5_000;
   const capMs = isLocal ? 5_000 : 60_000;
   return Math.min(capMs, baseMs * 2 ** step);
+}
+
+/** Long-horizon remote direct probe backoff (5s -> 10s -> 20s -> 40s -> 60s -> 2m -> 5m -> 10m -> 15m -> 30m). */
+export function remoteDirectRetryBackoffMs(fails: number): number {
+  const idx = Math.max(0, Math.min(REMOTE_DIRECT_BACKOFF_STEPS_MS.length - 1, Math.floor(fails) - 1));
+  return REMOTE_DIRECT_BACKOFF_STEPS_MS[idx]!;
 }
 
 const LOCAL_DIRECT_WAIT_MS = 350;
@@ -1600,6 +1626,12 @@ class SocketClient {
     this.directTry.set(to, t);
     if (t.busy) return this.directInflight.get(to) ?? Promise.resolve(null);
     if (t.next === Infinity || (!now && Date.now() < t.next)) return Promise.resolve(null);
+    if (now && t.fails > 0) {
+      // Explicit network change, host online transition, or manual retry starts a fresh probe ladder.
+      t.fails = 0;
+      t.next = 0;
+      t.lastError = null;
+    }
     t.busy = true;
     let job: Promise<DirectLink | null> | null = null;
     job = (async (): Promise<DirectLink | null> => {
@@ -1636,7 +1668,11 @@ class SocketClient {
             ? undefined
             : (webrtcOffer: WebRtcOfferParams) =>
                 this.relayCall(to, "webrtc.offer", webrtcOffer, 12_000) as Promise<WebRtcAnswerResult>;
-          link = await DirectLink.open(to, offer, handlers, { preferLoopback, signalWebRtc });
+          link = await DirectLink.open(to, offer, handlers, {
+            preferLoopback,
+            signalWebRtc,
+            quietProbe: !preferLoopback && t.fails > 0,
+          });
         }
         if (this.closed) {
           link.close();
@@ -1701,7 +1737,7 @@ class SocketClient {
         if (e instanceof RelayError && (e.code === "unsupported" || e.code === "forbidden")) {
           t.next = Infinity;
         } else {
-          t.next = Date.now() + directRetryBackoffMs(t.fails, isLocal);
+          t.next = Date.now() + (isLocal ? directRetryBackoffMs(t.fails, true) : remoteDirectRetryBackoffMs(t.fails));
         }
         return null;
       } finally {
@@ -1791,15 +1827,37 @@ class SocketClient {
       return Promise.reject(new RelayError("offline", "当前未连上服务器"));
     }
     const id = `r${++this.seq}`;
+    const startedAt = Date.now();
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      let dueAt = startedAt + timeoutMs;
+      let wakeExtended = false;
+      const entry: PendingRpc = {
+        resolve,
+        reject,
+        timer: 0 as unknown as ReturnType<typeof setTimeout>,
+      };
+      const onTimeout = () => {
+        if (this.pending.get(id) !== entry) return;
+        const firedAt = Date.now();
+        if (directRpcTimeoutVerdict({ firedAt, dueAt, wakeExtended }) === "extend_wake_grace") {
+          const overrunS = Math.max(1, Math.round((firedAt - dueAt) / 1000));
+          wakeExtended = true;
+          dueAt = firedAt + DIRECT_RPC_WAKE_GRACE_MS;
+          logger.info(
+            "link",
+            `relay ${method} timer delayed by ${overrunS}s (timers throttled); granting ${DIRECT_RPC_WAKE_GRACE_MS}ms wake grace`,
+          );
+          entry.timer = setTimeout(onTimeout, DIRECT_RPC_WAKE_GRACE_MS);
+          return;
+        }
         this.pending.delete(id);
-        reject(new RelayError("timeout", "电脑久久没有响应"));
-      }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+        reject(new RelayError("timeout", "电脑久久没有响应", undefined, wakeExtended || undefined));
+      };
+      entry.timer = setTimeout(onTimeout, timeoutMs);
+      this.pending.set(id, entry);
       if (!this.send({ type: "rpc", id, to, method, params })) {
         this.pending.delete(id);
-        clearTimeout(timer);
+        clearTimeout(entry.timer);
         reject(new RelayError("offline", "连接刚断开了"));
       }
     });
@@ -1848,33 +1906,59 @@ class SocketClient {
     if (route === "relay" || !link) {
       try {
         const out = await this.relayCall(to, method, params, timeoutMs);
-        recordClientRpcSample(method, elapsed(), false, true, { local: isLocalTarget, linkKind: "relay" });
+        const dur = elapsed();
+        recordClientRpcSample(method, dur, false, true, {
+          local: isLocalTarget,
+          linkKind: "relay",
+          timerThrottled: dur > timeoutMs + DIRECT_RPC_TIMER_GAP_MS,
+        });
         return out;
       } catch (err) {
-        recordClientRpcSample(method, elapsed(), false, false, { local: isLocalTarget, linkKind: "relay" });
+        const dur = elapsed();
+        const timerThrottled =
+          (err instanceof RelayError && Boolean(err.timerThrottled)) || dur > timeoutMs + DIRECT_RPC_TIMER_GAP_MS;
+        recordClientRpcSample(method, dur, false, false, {
+          local: isLocalTarget,
+          linkKind: "relay",
+          timerThrottled,
+        });
         throw err;
       }
     }
     const directTimeoutMs = resolveDirectCallTimeoutMs(link.transportKind, method, params, timeoutMs, relayReady);
     try {
       const out = await link.call(method, params, directTimeoutMs);
-      recordClientRpcSample(method, elapsed(), true, true, { local: isLocalTarget, linkKind: link.linkKind });
+      const dur = elapsed();
+      recordClientRpcSample(method, dur, true, true, {
+        local: isLocalTarget,
+        linkKind: link.linkKind,
+        timerThrottled: dur > directTimeoutMs + DIRECT_RPC_TIMER_GAP_MS,
+      });
       return out;
     } catch (err: unknown) {
       const directElapsedMs = elapsed();
-      recordClientRpcSample(method, directElapsedMs, true, false, { local: isLocalTarget, linkKind: link.linkKind });
+      const timerThrottled =
+        (err instanceof DirectError && Boolean(err.timerThrottled)) ||
+        directElapsedMs > directTimeoutMs + DIRECT_RPC_TIMER_GAP_MS;
+      recordClientRpcSample(method, directElapsedMs, true, false, {
+        local: isLocalTarget,
+        linkKind: link.linkKind,
+        timerThrottled,
+      });
       if (!(err instanceof DirectError)) {
         throw err;
       }
       if ((err.code === "offline" || err.code === "timeout") && (isSafeToRetryOnRelay(method, params) || err.uncertain === false)) {
         const MIN_RELAY_FAILOVER_TIMEOUT_MS = 3_000;
-        const failoverTimeoutMs = Math.max(
-          MIN_RELAY_FAILOVER_TIMEOUT_MS,
-          Math.min(timeoutMs, timeoutMs - Math.round(directElapsedMs)),
-        );
-        logger.warn(
+        const failoverTimeoutMs = timerThrottled
+          ? Math.max(MIN_RELAY_FAILOVER_TIMEOUT_MS, Math.min(timeoutMs, DIRECT_RPC_WAKE_GRACE_MS))
+          : Math.max(
+              MIN_RELAY_FAILOVER_TIMEOUT_MS,
+              Math.min(timeoutMs, timeoutMs - Math.round(directElapsedMs)),
+            );
+        logger[timerThrottled ? "info" : "warn"](
           "link.direct",
-          `${method} ${err.code} on ${link.displayAddr} (${Math.round(directElapsedMs)}ms); failing over to relay`,
+          `${method} ${err.code} on ${link.displayAddr} (${Math.round(directElapsedMs)}ms${timerThrottled ? ", timer throttled" : ""}); failing over to relay`,
         );
         const fallbackT0 = nowMs();
         try {
@@ -1882,11 +1966,19 @@ class SocketClient {
           recordClientRpcSample(method, elapsed(fallbackT0), false, true, { local: isLocalTarget, linkKind: "relay" });
           return fallback;
         } catch (err2) {
-          recordClientRpcSample(method, elapsed(fallbackT0), false, false, { local: isLocalTarget, linkKind: "relay" });
+          const fallbackDur = elapsed(fallbackT0);
+          const fallbackThrottled =
+            (err2 instanceof RelayError && Boolean(err2.timerThrottled)) ||
+            fallbackDur > failoverTimeoutMs + DIRECT_RPC_TIMER_GAP_MS;
+          recordClientRpcSample(method, fallbackDur, false, false, {
+            local: isLocalTarget,
+            linkKind: "relay",
+            timerThrottled: fallbackThrottled,
+          });
           throw err2;
         }
       }
-      throw new RelayError(err.code, err.message, err.uncertain);
+      throw new RelayError(err.code, err.message, err.uncertain, timerThrottled || undefined);
     }
   }
 

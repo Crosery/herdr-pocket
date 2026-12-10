@@ -25,7 +25,7 @@ import type {
   ToolUpdateJobSnapshot,
 } from "@herdr-pocket/protocol";
 import { CONFIG_DIR, CONFIG_PATH, CONTROL_SOCKET, loadConfig, saveConfig, type HostConfig } from "./config.ts";
-import { Host, HOSTD_VERSION } from "./host.ts";
+import { Host, HOSTD_VERSION, formatHostdLogLine } from "./host.ts";
 import { clipChars, redactLine } from "./logbuf.ts";
 import { IS_WINDOWS } from "./platform.ts";
 import { lineSplitter } from "./util.ts";
@@ -1139,20 +1139,20 @@ async function runDaemon(argv: string[]): Promise<void> {
   await host.start();
   process.on("uncaughtException", (err) => {
     const msg = err instanceof Error ? err.stack || err.message : String(err);
-    console.error(`[hostd] uncaughtException: ${msg}`);
+    console.error(formatHostdLogLine(`uncaughtException: ${msg}`));
     host.note("error", "host.crash_guard", `uncaughtException: ${msg.slice(0, 400)}`);
     host.flushLogs();
   });
   process.on("unhandledRejection", (reason) => {
     const msg = reason instanceof Error ? reason.stack || reason.message : String(reason);
-    console.error(`[hostd] unhandledRejection: ${msg}`);
+    console.error(formatHostdLogLine(`unhandledRejection: ${msg}`));
     host.note("error", "host.crash_guard", `unhandledRejection: ${msg.slice(0, 400)}`);
     host.flushLogs();
   });
   const region = currentRegion();
   host.note("info", "update", `downloads: region ${region.region} by ${region.reason}${region.timeZone ? ` (${region.timeZone})` : ""}`, { ...region });
   watchForUpdates((m, data, level) => {
-    console.log(`[hostd] ${m}`);
+    console.log(formatHostdLogLine(m));
     host.note(level ?? "info", "update", m, data);
     const latest = data && typeof data.latest === "string" ? data.latest : undefined;
     if (latest) host.recordRelayRelease(latest);

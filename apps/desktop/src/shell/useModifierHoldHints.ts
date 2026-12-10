@@ -68,15 +68,23 @@ export interface ModifierPointerLike {
   shiftKey: boolean;
 }
 
+export interface ModifierHudTriggerMeta {
+  trigger: "keydown" | "os_poll";
+  lastInputEvent: "clipboard" | "ime" | "none";
+  sinceLastPasteOrImeMs: number | null;
+}
+
 export interface ModifierHoldControllerDeps {
   isMac?: boolean;
   holdDelayMs?: number;
   pollIntervalMs?: number;
+  /** Wall-clock reader used strictly for telemetry context reporting (never for gating decisions). */
+  nowFn?: () => number;
   hasOpenDialog: () => boolean;
   isWindowActive: () => boolean;
   nativeAvailable: () => boolean;
   queryOsModifiers: () => Promise<OsModifierState>;
-  onChordChange: (next: ShortcutModifierChord | null, reason?: string) => void;
+  onChordChange: (next: ShortcutModifierChord | null, reason?: string, meta?: ModifierHudTriggerMeta) => void;
   onGhostBlocked: (
     expected: ShortcutModifierChord,
     os: OsModifierState,
@@ -119,6 +127,7 @@ export function createModifierHoldController(deps: ModifierHoldControllerDeps): 
   const isMac = deps.isMac ?? IS_MAC;
   const holdDelayMs = deps.holdDelayMs ?? HOLD_DELAY_MS;
   const pollIntervalMs = deps.pollIntervalMs ?? OS_MODIFIER_POLL_MS;
+  const nowFn = deps.nowFn ?? Date.now;
   const scheduleTimeout = deps.setTimeoutFn ?? ((fn, ms) => setTimeout(fn, ms));
   const cancelTimeout = deps.clearTimeoutFn ?? ((id) => clearTimeout(id));
   const scheduleInterval = deps.setIntervalFn ?? ((fn, ms) => setInterval(fn, ms));
@@ -132,6 +141,14 @@ export function createModifierHoldController(deps: ModifierHoldControllerDeps): 
   let activeChord: ShortcutModifierChord | null = null;
   let pendingChord: ShortcutModifierChord | null = null;
   let chordConsumed = false;
+  let lastInputEvent: "clipboard" | "ime" | "none" = "none";
+  let lastInputAt: number | null = null;
+
+  const buildTriggerMeta = (trigger: "keydown" | "os_poll"): ModifierHudTriggerMeta => ({
+    trigger,
+    lastInputEvent,
+    sinceLastPasteOrImeMs: lastInputAt !== null ? Math.max(0, Math.round(nowFn() - lastInputAt)) : null,
+  });
 
   const stopPolling = () => {
     if (pollTimer !== null) {
@@ -140,7 +157,11 @@ export function createModifierHoldController(deps: ModifierHoldControllerDeps): 
     }
   };
 
-  const applyChord = (next: ShortcutModifierChord | null, reason?: string) => {
+  const applyChord = (
+    next: ShortcutModifierChord | null,
+    reason?: string,
+    trigger: "keydown" | "os_poll" = "keydown",
+  ) => {
     if (activeChord === next) return;
     const prev = activeChord;
     activeChord = next;
@@ -149,7 +170,7 @@ export function createModifierHoldController(deps: ModifierHoldControllerDeps): 
     } else {
       stopPolling();
     }
-    deps.onChordChange(next, reason);
+    deps.onChordChange(next, reason, next ? buildTriggerMeta(trigger) : undefined);
   };
 
   const cancel = (reason = "cancelled") => {
@@ -194,7 +215,7 @@ export function createModifierHoldController(deps: ModifierHoldControllerDeps): 
           }
           if (osChord !== activeChord) {
             pendingChord = osChord;
-            applyChord(osChord);
+            applyChord(osChord, undefined, "os_poll");
           }
         })
         .finally(() => {
@@ -240,10 +261,10 @@ export function createModifierHoldController(deps: ModifierHoldControllerDeps): 
             return;
           }
           pendingChord = osChord;
-          applyChord(osChord);
+          applyChord(osChord, undefined, "os_poll");
           return;
         }
-        applyChord(expected);
+        applyChord(expected, undefined, "keydown");
       });
     }, holdDelayMs);
   };
@@ -303,10 +324,14 @@ export function createModifierHoldController(deps: ModifierHoldControllerDeps): 
     },
 
     onClipboard() {
+      lastInputEvent = "clipboard";
+      lastInputAt = nowFn();
       consumeAndCancel("clipboard");
     },
 
     onImeOrInput() {
+      lastInputEvent = "ime";
+      lastInputAt = nowFn();
       consumeAndCancel("ime");
     },
 
@@ -455,11 +480,11 @@ export function useModifierHoldHints(): void {
       isWindowActive: () => !document.hidden && document.hasFocus(),
       nativeAvailable: () => native.available(),
       queryOsModifiers: () => native.queryOsModifiers(),
-      onChordChange: (next, reason) => {
+      onChordChange: (next, reason, meta) => {
         if (next) {
           if (!prevChord) {
             shownAt = Date.now();
-            trackModifierHudShow(next);
+            trackModifierHudShow(next, meta);
           }
           document.documentElement.dataset.shortcutHints = next;
         } else {

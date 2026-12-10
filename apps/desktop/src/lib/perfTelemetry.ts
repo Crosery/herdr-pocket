@@ -14,6 +14,10 @@ export interface FrameStats {
   droppedFrames: number;
   jankFrames: number;
   severeFreezeFrames: number;
+  /** RAF frame-drop buckets (`>=50ms`, `>=100ms`, `>=250ms`) so WKWebView without `longtask` reports jank accurately. */
+  rafLongFrames50ms: number;
+  rafLongFrames100ms: number;
+  rafLongFrames250ms: number;
 }
 
 interface RpcSample {
@@ -37,6 +41,11 @@ const PERIODIC_INTERVAL_MS = 30_000;
 const PERIODIC_WINDOW_MS = 5000;
 const SPLIT_WINDOW_MS = 1200;
 const IDLE_RAF_CUTOFF_MS = 35_000;
+const RAF_DROPPED_FRAME_MS = 25;
+const RAF_JANK_FRAME_MS = 33.4;
+export const RAF_LONG_FRAME_50_MS = 50;
+export const RAF_LONG_FRAME_100_MS = 100;
+export const RAF_LONG_FRAME_250_MS = 250;
 
 let webglCountProvider: () => number = () => 0;
 let mountedTabsCountProvider: (() => number) | null = null;
@@ -44,10 +53,23 @@ let started = false;
 let rpcSamples: RpcSample[] = [];
 let clickPaintSamples: number[] = [];
 let keyPaintSamples: number[] = [];
+let longTaskSupported = false;
 let longTasks = 0;
 let longTaskMaxMs = 0;
 let lastUserInputAt = 0;
 let splitSamplerCancel: (() => void) | null = null;
+
+/** Checks whether the current WebView/browser exposes PerformanceObserver `longtask` entries (false on macOS WKWebView). */
+export function detectLongTaskSupport(
+  obs: { supportedEntryTypes?: readonly string[] } | null | undefined =
+    typeof PerformanceObserver === "function" ? PerformanceObserver : null,
+): boolean {
+  try {
+    return Array.isArray(obs?.supportedEntryTypes) && obs.supportedEntryTypes.includes("longtask");
+  } catch {
+    return false;
+  }
+}
 
 function round1(n: number): number {
   return Math.round(n * 10) / 10;
@@ -75,17 +97,28 @@ export function computeFrameStats(deltasMs: readonly number[]): FrameStats {
       droppedFrames: 0,
       jankFrames: 0,
       severeFreezeFrames: 0,
+      rafLongFrames50ms: 0,
+      rafLongFrames100ms: 0,
+      rafLongFrames250ms: 0,
     };
   }
   let sum = 0;
   let droppedFrames = 0;
   let jankFrames = 0;
   let severeFreezeFrames = 0;
+  let rafLongFrames50ms = 0;
+  let rafLongFrames100ms = 0;
+  let rafLongFrames250ms = 0;
   for (const d of valid) {
     sum += d;
-    if (d > 25) droppedFrames += 1;
-    if (d > 33.4) jankFrames += 1;
-    if (d >= 100) severeFreezeFrames += 1;
+    if (d > RAF_DROPPED_FRAME_MS) droppedFrames += 1;
+    if (d > RAF_JANK_FRAME_MS) jankFrames += 1;
+    if (d >= RAF_LONG_FRAME_50_MS) rafLongFrames50ms += 1;
+    if (d >= RAF_LONG_FRAME_100_MS) {
+      severeFreezeFrames += 1;
+      rafLongFrames100ms += 1;
+    }
+    if (d >= RAF_LONG_FRAME_250_MS) rafLongFrames250ms += 1;
   }
   const sorted = [...valid].sort((a, b) => a - b);
   const frameP50Ms = round1(quantile(sorted, 0.5));
@@ -103,6 +136,9 @@ export function computeFrameStats(deltasMs: readonly number[]): FrameStats {
     droppedFrames,
     jankFrames,
     severeFreezeFrames,
+    rafLongFrames50ms,
+    rafLongFrames100ms,
+    rafLongFrames250ms,
   };
 }
 
@@ -154,9 +190,22 @@ export function recordClientRpcSample(
   ms: number,
   viaDirect: boolean,
   ok: boolean,
-  meta?: { local?: boolean; linkKind?: string },
+  meta?: { local?: boolean; linkKind?: string; timerThrottled?: boolean },
 ): void {
   if (!Number.isFinite(ms) || ms < 0) return;
+  if (meta?.timerThrottled) {
+    // Wall-clock inflation from OS App Nap / hidden-window timer throttling must not pollute perf.rpc slow warnings.
+    logger.info("perf.rpc", `timer-throttled rpc ${method} (${Math.round(ms)}ms)`, {
+      method,
+      ms: Math.round(ms),
+      direct: viaDirect,
+      ok,
+      timerThrottled: true,
+      ...(meta.local !== undefined ? { local: meta.local } : {}),
+      ...(meta.linkKind ? { linkKind: meta.linkKind } : {}),
+    });
+    return;
+  }
   rpcSamples.push({
     method,
     ms,
@@ -184,6 +233,7 @@ export function resetPerfTelemetryForTest(): void {
   rpcSamples = [];
   clickPaintSamples = [];
   keyPaintSamples = [];
+  longTaskSupported = false;
   longTasks = 0;
   longTaskMaxMs = 0;
   lastUserInputAt = 0;
@@ -361,36 +411,54 @@ export function reportSplitTransitionPerf(trigger: "open" | "close" | "sash", pa
   });
 }
 
+/** Builds the structured `perf.fps` payload with explicit `longTaskSupported` and RAF `>=50ms` buckets. */
+export function buildPerfFpsPayload(opts: {
+  stats: FrameStats;
+  longTaskSupported: boolean;
+  longTasks: number;
+  longTaskMaxMs: number;
+  extra?: Record<string, unknown>;
+}): Record<string, unknown> {
+  return {
+    ...opts.stats,
+    longTaskSupported: opts.longTaskSupported,
+    longTasks: opts.longTaskSupported ? opts.longTasks : null,
+    longTaskMaxMs: opts.longTaskSupported ? opts.longTaskMaxMs : null,
+    ...(opts.extra ?? {}),
+  };
+}
+
 /** Starts periodic client FPS, long-task, and RPC latency telemetry when the window is visible. */
 export function startDesktopPerfTelemetry(): () => void {
   if (started || typeof window === "undefined") return () => {};
   started = true;
 
   const nav = navigator as Navigator & { deviceMemory?: number };
+  longTaskSupported = false;
+  let longTaskObserver: PerformanceObserver | null = null;
+  if (typeof PerformanceObserver === "function" && detectLongTaskSupport(PerformanceObserver)) {
+    try {
+      longTaskObserver = new PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) {
+          longTasks += 1;
+          if (entry.duration > longTaskMaxMs) longTaskMaxMs = Math.round(entry.duration);
+        }
+      });
+      longTaskObserver.observe({ entryTypes: ["longtask"] });
+      longTaskSupported = true;
+    } catch {
+      longTaskObserver = null;
+      longTaskSupported = false;
+    }
+  }
+
   logger.info("sys.info", "web client profile", {
     viewport: `${window.innerWidth}x${window.innerHeight}`,
     dpr: window.devicePixelRatio || 1,
     cores: navigator.hardwareConcurrency || undefined,
     memoryGb: nav.deviceMemory || undefined,
+    longTaskSupported,
   });
-
-  let longTaskObserver: PerformanceObserver | null = null;
-  if (typeof PerformanceObserver === "function") {
-    try {
-      const supported = PerformanceObserver.supportedEntryTypes ?? [];
-      if (supported.includes("longtask")) {
-        longTaskObserver = new PerformanceObserver((list) => {
-          for (const entry of list.getEntries()) {
-            longTasks += 1;
-            if (entry.duration > longTaskMaxMs) longTaskMaxMs = Math.round(entry.duration);
-          }
-        });
-        longTaskObserver.observe({ entryTypes: ["longtask"] });
-      }
-    } catch {
-      longTaskObserver = null;
-    }
-  }
 
   const markActivity = () => {
     lastUserInputAt = Date.now();
@@ -418,15 +486,18 @@ export function startDesktopPerfTelemetry(): () => void {
       const ltMax = longTaskMaxMs;
       longTasks = 0;
       longTaskMaxMs = 0;
-      const payload = {
-        ...stats,
+      const payload = buildPerfFpsPayload({
+        stats,
+        longTaskSupported,
         longTasks: ltCount,
         longTaskMaxMs: ltMax,
-        ...collectShellContext(),
-        ...summarizeRpcWindow(),
-        ...summarizeClickWindow(),
-        ...summarizeKeyWindow(),
-      };
+        extra: {
+          ...collectShellContext(),
+          ...summarizeRpcWindow(),
+          ...summarizeClickWindow(),
+          ...summarizeKeyWindow(),
+        },
+      });
       if (isLowFpsStats(stats)) {
         logger.warn("perf.fps", `low client fps (${stats.fpsAvg} fps, p95 ${stats.frameP95Ms}ms)`, payload);
       } else {

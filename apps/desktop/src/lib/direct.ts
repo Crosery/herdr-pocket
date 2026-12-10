@@ -45,11 +45,38 @@ export function classifyDirectLinkKind(displayAddr: string, transportKind: "ws" 
 export class DirectError extends Error {
   code: RpcError["code"];
   uncertain?: boolean;
-  constructor(code: RpcError["code"], message: string, uncertain?: boolean) {
+  /** True when the timeout timer fired late due to OS App Nap / hidden-window timer throttling. */
+  timerThrottled?: boolean;
+  constructor(code: RpcError["code"], message: string, uncertain?: boolean, timerThrottled?: boolean) {
     super(message);
     this.code = code;
     this.uncertain = uncertain;
+    if (timerThrottled) this.timerThrottled = true;
   }
+}
+
+/** Wall-clock timer overrun threshold indicating OS App Nap / hidden-window timer throttling (matches relay.ts). */
+export const DIRECT_RPC_TIMER_GAP_MS = 6_000;
+/** Single-shot wake grace granted when an RPC timeout fires late after timer throttling. */
+export const DIRECT_RPC_WAKE_GRACE_MS = 6_000;
+
+export interface DirectRpcTimeoutInput {
+  firedAt: number;
+  dueAt: number;
+  wakeExtended: boolean;
+  timerGapMs?: number;
+}
+
+/**
+ * Classifies whether a fired RPC timeout timer represents a real timeout or an OS App Nap timer stall
+ * that warrants a single wake-grace extension before failing over or evicting a healthy direct link.
+ */
+export function directRpcTimeoutVerdict(i: DirectRpcTimeoutInput): "extend_wake_grace" | "timeout" {
+  const gapMs = i.timerGapMs ?? DIRECT_RPC_TIMER_GAP_MS;
+  if (!i.wakeExtended && i.firedAt - i.dueAt > gapMs) {
+    return "extend_wake_grace";
+  }
+  return "timeout";
 }
 
 /** Read-only or idempotent RPCs safe to replay over the relay if the direct socket drops mid-flight. */
@@ -128,6 +155,7 @@ interface Pending {
   timer: ReturnType<typeof setTimeout>;
   startedAt: number;
   method: RpcMethod;
+  wakeExtended?: boolean;
 }
 
 /** Dual DataChannel labels negotiated on top of `hp-rpc` (gracefully falls back to `hp-rpc` on older hosts). */
@@ -1496,10 +1524,11 @@ export class DirectLink {
     to: string,
     offer: DirectOffer | null,
     handlers: DirectHandlers,
-    opts?: boolean | { preferLoopback?: boolean; signalWebRtc?: WebRtcSignaler },
+    opts?: boolean | { preferLoopback?: boolean; signalWebRtc?: WebRtcSignaler; quietProbe?: boolean },
   ): Promise<DirectLink> {
     const preferLoopback = typeof opts === "boolean" ? opts : Boolean(opts?.preferLoopback);
     const signalWebRtc = typeof opts === "object" && opts !== null ? opts.signalWebRtc : undefined;
+    const quietProbe = typeof opts === "object" && opts !== null ? Boolean(opts.quietProbe) : false;
     const httpsBrowser = !native.available() && isHttpsOrigin();
 
     if (preferLoopback) {
@@ -1550,7 +1579,10 @@ export class DirectLink {
       const key = decodeBase64(offer.key);
       if (native.available()) {
         racers.push(async () => {
-          logger.info("link.direct", `probing ${candidates.join(", ")}:${offer.port} via native tunnel`);
+          logger[quietProbe ? "debug" : "info"](
+            "link.direct",
+            `probing ${candidates.join(", ")}:${offer.port} via native tunnel`,
+          );
           const tunnel = await native.openDirectTunnel(candidates, offer.port, to);
           if (settled || !tunnel || tunnel.localPort <= 0) {
             throw new DirectError("offline", `native tunnel unavailable for ${candidates.join(", ")}`);
@@ -1880,7 +1912,7 @@ export class DirectLink {
       if (!p) return;
       this.pending.delete(frame.id);
       clearTimeout(p.timer);
-      if (this.transportKind === "webrtc" && !WEBRTC_LONG_SERVER_METHODS.has(p.method)) {
+      if (!p.wakeExtended && this.transportKind === "webrtc" && !WEBRTC_LONG_SERVER_METHODS.has(p.method)) {
         const dur = now - p.startedAt;
         this.recordAppRttSample(dur);
         if (dur >= WEBRTC_SLOW_RPC_MS) {
@@ -2194,11 +2226,42 @@ export class DirectLink {
             : null
         : null;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      let dueAt = startedAt + timeoutMs;
+      let wakeExtended = false;
+      const entry: Pending = {
+        resolve,
+        reject,
+        timer: 0 as unknown as ReturnType<typeof setTimeout>,
+        startedAt,
+        method,
+        wakeExtended: false,
+      };
+      const onTimeout = () => {
+        if (this.pending.get(id) !== entry) return;
+        const firedAt = Date.now();
+        if (directRpcTimeoutVerdict({ firedAt, dueAt, wakeExtended }) === "extend_wake_grace") {
+          const overrunS = Math.max(1, Math.round((firedAt - dueAt) / 1000));
+          wakeExtended = true;
+          entry.wakeExtended = true;
+          dueAt = firedAt + DIRECT_RPC_WAKE_GRACE_MS;
+          logger.info(
+            "link.direct",
+            `${method} timer delayed by ${overrunS}s on ${this.displayAddr} (timers throttled); granting ${DIRECT_RPC_WAKE_GRACE_MS}ms wake grace`,
+          );
+          this.sendPing(false);
+          entry.timer = setTimeout(onTimeout, DIRECT_RPC_WAKE_GRACE_MS);
+          return;
+        }
         this.pending.delete(id);
+        const timerThrottled = wakeExtended;
+        if (timerThrottled && this.linkKind === "local") {
+          reject(new DirectError("timeout", "直连请求超时", true, true));
+          this.sendPing(false);
+          return;
+        }
         this.consecutiveTimeouts += 1;
         this.slowRpcCount += 1;
-        this.lastSlowRpcAt = Date.now();
+        this.lastSlowRpcAt = firedAt;
         if (sentAuxChannel === "fast") {
           this.fastDcConfirmed = false;
         } else if (sentAuxChannel === "bulk") {
@@ -2207,7 +2270,7 @@ export class DirectLink {
         const isWebRtc = this.transportKind === "webrtc";
         const isInteractiveFast = WEBRTC_INTERACTIVE_INPUT_METHODS.has(method);
         const bidirectionalStaleMs = isWebRtc ? WEBRTC_BIDIRECTIONAL_STALE_MS : WS_BIDIRECTIONAL_STALE_MS;
-        const staleBidirectional = Date.now() - this.lastBidirectionalRxAt > bidirectionalStaleMs;
+        const staleBidirectional = !timerThrottled && firedAt - this.lastBidirectionalRxAt > bidirectionalStaleMs;
         const noBidirectionalSinceStart = this.lastBidirectionalRxAt < startedAt;
         const buffered = this.getBufferedAmount();
         // On WebRTC P2P, a timed-out interactive fast-lane RPC (e.g. terminal.input) with zero
@@ -2221,7 +2284,7 @@ export class DirectLink {
           interactiveWebRtcStall ||
           (isWebRtc && buffered > WEBRTC_CONGESTED_BYTES) ||
           staleBidirectional;
-        reject(new DirectError("timeout", "直连请求超时", true));
+        reject(new DirectError("timeout", "直连请求超时", true, timerThrottled || undefined));
         if (shouldEvict) {
           logger.warn(
             "link.direct",
@@ -2231,12 +2294,13 @@ export class DirectLink {
         } else {
           this.sendPing(isWebRtc);
         }
-      }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer, startedAt, method });
+      };
+      entry.timer = setTimeout(onTimeout, timeoutMs);
+      this.pending.set(id, entry);
       const status = this.sendFrame({ type: "rpc", id, to: this.to, method, params }, lane);
       if (status !== "sent") {
         this.pending.delete(id);
-        clearTimeout(timer);
+        clearTimeout(entry.timer);
         reject(new DirectError("offline", "直连已断开", status === "failed_midway"));
       }
     });

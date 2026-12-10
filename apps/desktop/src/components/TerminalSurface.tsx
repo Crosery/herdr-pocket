@@ -25,7 +25,12 @@ import {
 import { copyToClipboard, detectPlatform, openExternalUrl } from "../lib/bridge";
 import { hasFileJumpModifier, openAgentFileTarget } from "../lib/openFileTarget";
 import { setConfig, useClientConfig } from "../lib/config";
-import { recordActiveTerminalPaneBox, recordMeasuredTerminalCellCss } from "../lib/terminalGrid";
+import {
+  computeExactTerminalGrid,
+  getCachedActiveTerminalPaneBox,
+  recordActiveTerminalPaneBox,
+  recordMeasuredTerminalCellCss,
+} from "../lib/terminalGrid";
 import {
   COMPOSITION_FINALIZE_DELAY_MS,
   attachTerminalImeBridge,
@@ -51,7 +56,12 @@ import {
   snapTerminalViewportImmediate,
   wakeTerminalRendererImmediate,
 } from "../lib/terminalScroll";
-import { trackTerminalImeEvent, trackTerminalLayoutJump, trackTerminalReveal } from "../lib/uiTelemetry";
+import {
+  shouldReportTerminalLayoutJump,
+  trackTerminalImeEvent,
+  trackTerminalLayoutJump,
+  trackTerminalReveal,
+} from "../lib/uiTelemetry";
 import {
   findLinkAtCell,
   findTerminalLinksForBufferLine,
@@ -441,7 +451,10 @@ function centerScreenVerticalGap(hostEl: HTMLElement | null, term: XTerm): void 
   if (!hostEl || !screen || term.rows <= 0) return;
   const [, cellH] = measureTerminalCellCss(hostEl, term);
   const margin = computeVerticalCenterMarginPx(hostEl.clientHeight, screen.clientHeight, term.rows, cellH);
-  screen.style.marginTop = margin > 0 ? `${margin}px` : "";
+  const nextMargin = margin > 0 ? `${margin}px` : "";
+  if (screen.style.marginTop !== nextMargin) {
+    screen.style.marginTop = nextMargin;
+  }
 }
 
 export function TerminalSurface({
@@ -533,6 +546,8 @@ export function TerminalSurface({
   const ptySizeRef = useRef<{ cols: number; rows: number } | null>(null);
   const lastPtyBoxRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
   const externalSizeOverrideRef = useRef(false);
+  /** True while `ptySizeRef` reflects an external client resize (e.g. mobile), cleared on desktop's next PTY resize send. */
+  const ptySizeFromExternalRef = useRef(false);
   const lastObservedBoxRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
   const resizeHudTimerRef = useRef<number>(0);
   const [resizeHud, setResizeHud] = useState<{ cols: number; rows: number } | null>(null);
@@ -1103,15 +1118,21 @@ export function TerminalSurface({
       const curBoxW = hostRef.current?.clientWidth ?? 0;
       const curBoxH = hostRef.current?.clientHeight ?? 0;
       const prevPtyBox = lastPtyBoxRef.current;
+      const wasExternalResize = ptySizeFromExternalRef.current || externalSizeOverrideRef.current;
+      ptySizeFromExternalRef.current = false;
       ptySizeRef.current = { cols: term.cols, rows: term.rows };
       lastPtyBoxRef.current = { w: curBoxW, h: curBoxH };
       if (!prevPty || prevPty.cols !== term.cols || prevPty.rows !== term.rows) {
         logger.debug("term", "term.resize", { cols: term.cols, rows: term.rows });
         if (
           prevPty &&
-          Math.abs(term.cols - prevPty.cols) > 20 &&
-          prevPtyBox.w > 0 &&
-          Math.abs(curBoxW - prevPtyBox.w) <= 4
+          shouldReportTerminalLayoutJump({
+            prevCols: prevPty.cols,
+            nextCols: term.cols,
+            prevBoxW: prevPtyBox.w,
+            curBoxW,
+            wasExternalResize,
+          })
         ) {
           trackTerminalLayoutJump({
             prevCols: prevPty.cols,
@@ -1727,8 +1748,22 @@ export function TerminalSurface({
     let pendingBytes: Uint8Array[] = [];
     let flushRaf = 0;
 
+    const initialBox =
+      hostEl.clientWidth >= 120 && hostEl.clientHeight >= 80
+        ? { width: hostEl.clientWidth, height: hostEl.clientHeight }
+        : getCachedActiveTerminalPaneBox();
+    const preSizedGrid = initialBox
+      ? computeExactTerminalGrid({
+          availWidthPx: Math.max(120, initialBox.width - 16),
+          availHeightPx: initialBox.height,
+          fontSize: termCfg.fontSize,
+          lineHeightRatio: lineHeight,
+        })
+      : null;
+
     const term = new XTerm({
       allowProposedApi: true,
+      ...(preSizedGrid ? { cols: preSizedGrid.cols, rows: preSizedGrid.rows } : {}),
       cursorBlink: shouldEnableTerminalCursorBlink({
         configBlink: termCfg.cursorBlink,
         active: activeRef.current,
@@ -1831,7 +1866,10 @@ export function TerminalSurface({
       ) {
         return;
       }
-      fitAddon.fit();
+      const proposed = fitAddon.proposeDimensions();
+      if (!proposed || proposed.cols !== term.cols || proposed.rows !== term.rows) {
+        fitAddon.fit();
+      }
       if (w > 0 && h > 0) {
         lastFittedBox = { w, h };
         if (activeRef.current && focusedRef.current) {
@@ -1916,7 +1954,9 @@ export function TerminalSurface({
         });
         wakeTerminalRendererImmediate(term);
         if (wasAtBottomRef.current) snapTerminalViewportImmediate(term, true, 0);
-        paintTerminalViewportImmediate(term);
+        if (initialReadyDone || sawRaw) {
+          paintTerminalViewportImmediate(term);
+        }
       } catch {
         removeWebglContextLostListener?.();
         removeWebglContextLostListener = null;
@@ -3830,6 +3870,7 @@ export function TerminalSurface({
               }
               if (evCols > 0 && evRows > 0 && (evCols !== term.cols || evRows !== term.rows)) {
                 ptySizeRef.current = { cols: evCols, rows: evRows };
+                ptySizeFromExternalRef.current = true;
                 term.resize(evCols, evRows);
                 refreshCachedCellSize(term);
                 if (paneOwnsFocus() || windowOwnsActivePane()) {
@@ -3847,6 +3888,7 @@ export function TerminalSurface({
             ) {
               flushPendingBytes();
               ptySizeRef.current = { cols: evCols, rows: evRows };
+              ptySizeFromExternalRef.current = true;
               lastResizeSigRef.current = "";
               externalSizeOverrideRef.current = true;
               term.resize(evCols, evRows);
@@ -4007,14 +4049,17 @@ export function TerminalSurface({
                 flushPendingBytes();
                 term.write("", () => {
                   if (!alive || termRef.current !== term || activeLocalConnId !== connId) return;
+                  ptySizeFromExternalRef.current = true;
                   externalSizeOverrideRef.current = false;
                   syncResize(term, true);
                 });
               } else {
                 flushPendingBytes();
+                ptySizeFromExternalRef.current = true;
                 externalSizeOverrideRef.current = true;
               }
             } else if (ownsInitialSize) {
+              ptySizeFromExternalRef.current = false;
               externalSizeOverrideRef.current = false;
               fitAddon.fit();
               if (wasAtBottomRef.current) snapTerminalViewportImmediate(term, true, 0);
@@ -4024,6 +4069,7 @@ export function TerminalSurface({
               ptySizeRef.current = { cols: term.cols, rows: term.rows };
               void native.localTermResize(connId, term.cols, term.rows, display as unknown as Record<string, unknown>).catch(() => {});
             } else {
+              ptySizeFromExternalRef.current = true;
               externalSizeOverrideRef.current = true;
               term.resize(attRes.cols, attRes.rows);
               if (wasAtBottomRef.current) snapTerminalViewportImmediate(term, true, 0);
@@ -4138,6 +4184,7 @@ export function TerminalSurface({
             if (!alive || payload.terminal !== localTermId) return;
             const { cols, rows } = payload;
             ptySizeRef.current = { cols, rows };
+            ptySizeFromExternalRef.current = true;
             lastResizeSigRef.current = "";
             if (cols === term.cols && rows === term.rows) return;
             if (ptyResizeTimerRef.current !== null && windowOwnsActivePane()) return;

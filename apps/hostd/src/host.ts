@@ -235,6 +235,43 @@ export function computeJitteredBackoff(
 
 const QUIET_READ_RPCS = new Set(["portal.frame", "terminal.read", "session.events", "terminal.putChunk"]);
 
+/** Cooldown per agent key for unresolved session-binding diagnostic notes (avoids log spam). */
+export const SESSION_BIND_DIAG_COOLDOWN_MS = 60_000;
+
+export type SessionUnboundReason =
+  | "uniflo_offline"
+  | "cleared_waiting_new_turn"
+  | "no_pid"
+  | "same_cwd_ambiguous"
+  | "no_fd_hit"
+  | "no_matching_session";
+
+/** Formats a daemon console line with an ISO-8601 UTC timestamp prefix matching `dualLogs.ts` `HOST_TS_RE`. */
+export function formatHostdLogLine(message: string, now: Date | number = new Date()): string {
+  const d = typeof now === "number" ? new Date(now) : now;
+  const iso = Number.isFinite(d.getTime()) ? d.toISOString() : new Date(0).toISOString();
+  return `${iso} [hostd] ${message}`;
+}
+
+/** Privacy-safe classifier explaining why an active non-shell agent has no bound Uniflo session. */
+export function diagnoseSessionUnboundReason(opts: {
+  unifloAvailable: boolean;
+  clearedRecently: boolean;
+  hasPid: boolean;
+  fdSupported: boolean;
+  hasFdHit: boolean;
+  sameHarnessCwdLivePeers: number;
+  unifloCandidatesForHarnessCwd: number;
+}): SessionUnboundReason {
+  if (!opts.unifloAvailable) return "uniflo_offline";
+  if (opts.clearedRecently) return "cleared_waiting_new_turn";
+  if (!opts.hasPid) return "no_pid";
+  if (opts.sameHarnessCwdLivePeers > 1 && !opts.hasFdHit) return "same_cwd_ambiguous";
+  if (opts.fdSupported && !opts.hasFdHit) return "no_fd_hit";
+  if (opts.unifloCandidatesForHarnessCwd === 0) return "no_matching_session";
+  return "no_matching_session";
+}
+
 /**
  * Lower layers throw plain Errors when the thing a call targets is already gone: hc's
  * `agent target term_… not found` for an exited terminal, or the portal manager's
@@ -602,6 +639,8 @@ export class Host {
   private lastTerminalResizeSeq = new Map<string, number>();
   /** Single-flight coalescing for concurrent on-demand `sessionOf()` refreshes. */
   private sessionBindInflight: Promise<void> | null = null;
+  /** Per-agent last emission timestamp for unresolved session-binding diagnostics (throttled). */
+  private sessionBindDiagAt = new Map<string, number>();
   private codexScreenHints = new Map<string, CodexScreenHint>();
   private codexScreenProbes = 0;
   /**
@@ -658,7 +697,7 @@ export class Host {
     this.opts = opts;
     // H1: never block Host's 100ms publishNow() event loop with synchronous JSONL tail reads.
     this.uniflo.asyncTranscriptMeta = true;
-    const out = opts.log ?? ((m: string) => console.log(`[hostd] ${m}`));
+    const out = opts.log ?? ((m: string) => console.log(formatHostdLogLine(m)));
     this.logOut = out;
     // Every plain line also goes to the relay's log, so trouble here can be seen from there.
     this.log = (m) => {
@@ -884,6 +923,7 @@ export class Host {
       level === "error" ||
       kind === "files" ||
       kind === "browser" ||
+      kind === "session.bind" ||
       ((kind === "rpc" || kind === "rpc.read") && ms >= 1000);
     if (shouldMirror) {
       const suffix = data && Object.keys(data).length > 0 ? ` ${JSON.stringify(data)}` : "";
@@ -1267,6 +1307,7 @@ export class Host {
     }
     const hcAgentKeys = new Set(agents.map((a) => a.key));
     for (const key of this.codexScreenHints.keys()) if (!hcAgentKeys.has(key)) this.codexScreenHints.delete(key);
+    for (const key of this.sessionBindDiagAt.keys()) if (!hcAgentKeys.has(key)) this.sessionBindDiagAt.delete(key);
     this.sessionHints.prune(live, hcAgentKeys);
     this.procStarts.observe(live);
     const herdrLabels = {
@@ -1781,6 +1822,18 @@ export class Host {
       .refreshDarwinFds(targets, { force })
       .then((changed) => {
         if (changed && !this.stopped) {
+          let bound = 0;
+          const harnesses = new Set<string>();
+          for (const t of targets) {
+            if (t.harness) harnesses.add(t.harness);
+            if (this.sessionHints.fdSession(t.harness, t.pid)) bound += 1;
+          }
+          this.note("info", "session.bind", "darwin lsof fd probe updated bindings", {
+            targets: targets.length,
+            bound,
+            harnesses: [...harnesses].sort().join(","),
+            force,
+          });
           this.uniflo.clearNamedWait();
           this.publish();
         }
@@ -4129,7 +4182,52 @@ export class Host {
         a = this.resolve(agent);
       }
     }
-    if (!a.sessionKey) return null;
+    if (!a.sessionKey) {
+      if (!a.isShell && !isExitedToShell(a) && !this.stopped) {
+        const now = Date.now();
+        const prevDiag = this.sessionBindDiagAt.get(a.key) ?? 0;
+        if (now - prevDiag >= SESSION_BIND_DIAG_COOLDOWN_MS) {
+          this.sessionBindDiagAt.set(a.key, now);
+          const h = harnessId(a.harness);
+          const rawPid =
+            (a.source === "hc" ? this.hc.terminals.get(a.localId)?.foreground?.pid : undefined) ?? a.programPid;
+          const fdSupported = isFdSupportedHarness(h);
+          const hasFdHit = Boolean(fdSupported && rawPid && this.sessionHints.fdSession(h, rawPid));
+          const sameHarnessCwdLivePeers =
+            h && a.cwd
+              ? this.agents.filter(
+                  (x) => !x.isShell && !isExitedToShell(x) && harnessId(x.harness) === h && x.cwd === a.cwd,
+                ).length
+              : 0;
+          const unifloCandidatesForHarnessCwd =
+            h && a.cwd
+              ? this.uniflo.sessions.filter((s) => !s.parent && harnessId(s.harness) === h && s.cwd === a.cwd).length
+              : 0;
+          const clearedRecently = this.sessionClearedByAgent.has(a.key);
+          const reason = diagnoseSessionUnboundReason({
+            unifloAvailable: this.sources.includes("uniflo"),
+            clearedRecently,
+            hasPid: Boolean(rawPid),
+            fdSupported,
+            hasFdHit,
+            sameHarnessCwdLivePeers,
+            unifloCandidatesForHarnessCwd,
+          });
+          this.note("warn", "session.bind", "session bind unresolved", {
+            agent: a.localId,
+            harness: h ?? "unknown",
+            status: a.status,
+            hasPid: Boolean(rawPid),
+            fdSupported,
+            hasFdHit,
+            sameCwdPeers: sameHarnessCwdLivePeers,
+            candidates: unifloCandidatesForHarnessCwd,
+            reason,
+          });
+        }
+      }
+      return null;
+    }
     if (sub === undefined || sub === null || sub === "") return a.sessionKey;
     if (typeof sub !== "string") throw new RpcFailure("bad_request", "sub must be a session key");
     let ok = false;

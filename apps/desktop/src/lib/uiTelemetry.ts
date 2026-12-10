@@ -11,6 +11,9 @@ export interface TelemetryModifierState {
 const FOCUS_FLIP_WINDOW_MS = 5_000;
 const FOCUS_FLIP_WARN_THRESHOLD = 3;
 const THROTTLE_MS = 1_500;
+const SESSION_UNBOUND_TELEMETRY_COOLDOWN_MS = 30_000;
+export const TERMINAL_LAYOUT_JUMP_MIN_COL_DELTA = 20;
+export const TERMINAL_LAYOUT_JUMP_MAX_BOX_DELTA_PX = 4;
 const lastEmittedAt = new Map<string, number>();
 
 function emitThrottled(
@@ -31,9 +34,66 @@ function emitThrottled(
   return true;
 }
 
-/** Records when the modifier shortcut hint HUD becomes visible. */
-export function trackModifierHudShow(chord: string): void {
-  log("info", "ui", "ui.modifier.show", { chord });
+export interface ModifierHudShowMeta {
+  trigger?: "keydown" | "os_poll";
+  lastInputEvent?: "clipboard" | "ime" | "none";
+  sinceLastPasteOrImeMs?: number | null;
+}
+
+/** Records when the modifier shortcut hint HUD becomes visible, with causal trigger & input context. */
+export function trackModifierHudShow(chord: string, meta?: ModifierHudShowMeta): void {
+  log("info", "ui", "ui.modifier.show", {
+    chord,
+    ...(meta?.trigger ? { trigger: meta.trigger } : {}),
+    ...(meta?.lastInputEvent ? { lastInputEvent: meta.lastInputEvent } : {}),
+    ...(meta && "sinceLastPasteOrImeMs" in meta
+      ? {
+          sinceLastPasteOrImeMs:
+            typeof meta.sinceLastPasteOrImeMs === "number" && Number.isFinite(meta.sinceLastPasteOrImeMs)
+              ? Math.max(0, Math.round(meta.sinceLastPasteOrImeMs))
+              : null,
+        }
+      : {}),
+  });
+}
+
+/** Records throttled privacy-safe diagnostics when a visible chat pane shows `session_unbound`. */
+export function trackSessionUnbound(meta: {
+  harness?: string;
+  status?: string;
+  source?: string;
+  bindAttempt?: number;
+}): void {
+  const harness = meta.harness?.trim() || "unknown";
+  const status = meta.status?.trim() || "unknown";
+  emitThrottled(
+    `session:unbound:${harness}:${status}`,
+    "info",
+    "session",
+    "session.unbound",
+    {
+      harness,
+      status,
+      ...(meta.source ? { source: meta.source } : {}),
+      ...(typeof meta.bindAttempt === "number" ? { bindAttempt: meta.bindAttempt } : {}),
+    },
+    SESSION_UNBOUND_TELEMETRY_COOLDOWN_MS,
+  );
+}
+
+/** Records when the user clicks "重试关联" on an unbound chat pane. */
+export function trackSessionBindRetry(meta: {
+  harness?: string;
+  status?: string;
+  source?: string;
+  attempt: number;
+}): void {
+  log("info", "session", "session.bind.retry", {
+    harness: meta.harness?.trim() || "unknown",
+    status: meta.status?.trim() || "unknown",
+    ...(meta.source ? { source: meta.source } : {}),
+    attempt: meta.attempt,
+  });
 }
 
 /** Records why and after how long the modifier shortcut hint HUD closed. */
@@ -94,6 +154,30 @@ export function trackTerminalReveal(ms: number, mode: "local" | "relay" | "fallb
       mode,
     },
     2_000,
+  );
+}
+
+/**
+ * Returns whether a PTY column change qualifies as an unexpected layout jump.
+ * Suppresses false positives when desktop legitimately reclaims size after an external client
+ * (e.g. mobile) temporarily shrank the shared PTY (`wasExternalResize === true`).
+ */
+export function shouldReportTerminalLayoutJump(opts: {
+  prevCols: number;
+  nextCols: number;
+  prevBoxW: number;
+  curBoxW: number;
+  wasExternalResize: boolean;
+  minColDelta?: number;
+  maxBoxDeltaPx?: number;
+}): boolean {
+  if (opts.wasExternalResize) return false;
+  const minDelta = opts.minColDelta ?? TERMINAL_LAYOUT_JUMP_MIN_COL_DELTA;
+  const maxBoxDelta = opts.maxBoxDeltaPx ?? TERMINAL_LAYOUT_JUMP_MAX_BOX_DELTA_PX;
+  return (
+    Math.abs(opts.nextCols - opts.prevCols) > minDelta &&
+    opts.prevBoxW > 0 &&
+    Math.abs(opts.curBoxW - opts.prevBoxW) <= maxBoxDelta
   );
 }
 

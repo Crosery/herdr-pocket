@@ -245,6 +245,7 @@ import { openFileTab, openRecoveryModal, openSubagentAside, shellStore } from ".
 import { shortcutText } from "../shell/shortcuts";
 import { SpatialHint } from "../shell/useModifierHoldHints";
 import { logAction } from "../lib/log";
+import { trackSessionBindRetry, trackSessionUnbound } from "../lib/uiTelemetry";
 import { native } from "../lib/native";
 import { RichMarkdown, parseChoices } from "../lib/markdown";
 import { getInstalledPluginCommands, pluginStore } from "../lib/extensions";
@@ -4195,6 +4196,15 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     hasSending,
   });
   const showEmptyState = emptyNoticeKind !== "none";
+  useEffect(() => {
+    if (!visible || activeMode !== "chat" || emptyNoticeKind !== "session_unbound") return;
+    trackSessionUnbound({
+      harness: agent.harness,
+      status: agent.status,
+      source: agent.source,
+      bindAttempt: bindAttemptNonce,
+    });
+  }, [activeMode, agent.harness, agent.source, agent.status, bindAttemptNonce, emptyNoticeKind, visible]);
   const terminalQueueBadgeCount =
     rawTerminalQueued.length > 0
       ? terminalQueuedItems.length
@@ -4439,7 +4449,20 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 body="若刚在终端恢复了会话、切换了目录或尚未产生新轮次，可重试关联，或在下方发送消息 / 切到终端查看。"
                 action={
                   <div className="row" style={{ gap: 8, justifyContent: "center", flexWrap: "wrap" }}>
-                    <PocketButton size="sm" variant="primary" onClick={() => setBindAttemptNonce((n) => n + 1)}>
+                    <PocketButton
+                      size="sm"
+                      variant="primary"
+                      onClick={() => {
+                        const nextAttempt = bindAttemptNonce + 1;
+                        trackSessionBindRetry({
+                          harness: agent.harness,
+                          status: agent.status,
+                          source: agent.source,
+                          attempt: nextAttempt,
+                        });
+                        setBindAttemptNonce(nextAttempt);
+                      }}
+                    >
                       重试关联
                     </PocketButton>
                     <PocketButton size="sm" variant="soft" onClick={() => selectMode("term")}>
