@@ -179,18 +179,20 @@ mod platform {
     }
 
     fn key(code: u16, down: bool, flags: CGEventFlags) {
-        let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+        // Use a Private event source posted at Session tap so synthetic keystrokes
+        // never contaminate global HIDSystemState modifier flags.
+        let Ok(src) = CGEventSource::new(CGEventSourceStateID::Private) else {
             return;
         };
         if let Ok(ev) = CGEvent::new_keyboard_event(src, code, down) {
             ev.set_flags(flags);
-            ev.post(CGEventTapLocation::HID);
+            ev.post(CGEventTapLocation::Session);
         }
     }
 
     pub fn paste_keystroke() {
         key(KEY_V, true, CGEventFlags::CGEventFlagCommand);
-        key(KEY_V, false, CGEventFlags::CGEventFlagCommand);
+        key(KEY_V, false, CGEventFlags::CGEventFlagNull);
     }
 
     pub fn type_text(text: &str) {
@@ -198,13 +200,13 @@ mod platform {
         // CGEventKeyboardSetUnicodeString takes at most 20 UTF-16 units per event.
         for chunk in units.chunks(20) {
             for down in [true, false] {
-                let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+                let Ok(src) = CGEventSource::new(CGEventSourceStateID::Private) else {
                     return;
                 };
                 if let Ok(ev) = CGEvent::new_keyboard_event(src, 0, down) {
                     ev.set_flags(CGEventFlags::CGEventFlagNull);
                     ev.set_string_from_utf16_unchecked(chunk);
-                    ev.post(CGEventTapLocation::HID);
+                    ev.post(CGEventTapLocation::Session);
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(4));

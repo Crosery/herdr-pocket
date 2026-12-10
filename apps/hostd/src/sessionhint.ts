@@ -17,7 +17,8 @@
  *   resets the session, `markSessionReset()` suppresses that startup argv pin
  *   so it cannot pin the old session forever.
  */
-import { constants, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { constants, existsSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -73,8 +74,15 @@ const OMP_SESSION_DIR_SEG = /^\d{4}-\d{2}-\d{2}T[\d-]+Z_[0-9A-Za-z][0-9A-Za-z_-]
 const FILENAME_TS_RE = /(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})(?:-(\d{3}))?Z?/;
 const DEFAULT_FD_CACHE_TTL_MS = 1_500;
 const DEFAULT_FD_MISS_TTL_MS = 0;
+const DEFAULT_DARWIN_FD_HIT_TTL_MS = 15_000;
+const DEFAULT_DARWIN_FD_MISS_TTL_MS = 2_500;
+const DARWIN_LSOF_TIMEOUT_MS = 4_000;
+const DARWIN_LSOF_MAX_BUFFER = 8 * 1024 * 1024;
 const MAX_FD_SCAN = 2048;
+const MAX_LSOF_PATHS_PER_PID = 8_192;
 const MAX_CODEX_INDEX_BYTES = 4 * 1024 * 1024;
+const ANTIGRAVITY_CONVERSATION_DB_RE =
+  /^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.db(?:-(?:wal|shm))?$/;
 
 /** Subcommands whose next word is a session id (`codex resume <id>`, `claude attach <short id>`). */
 const SUBCOMMANDS = new Set(["resume", "attach"]);
@@ -104,7 +112,7 @@ export function argvSessionId(argv: readonly string[] | undefined, harness?: str
   return undefined;
 }
 
-type FdSupportedHarness = "omp" | "codex" | "claude";
+type FdSupportedHarness = "omp" | "codex" | "claude" | "antigravity";
 
 interface FdSessionMatch {
   id: string;
@@ -113,9 +121,15 @@ interface FdSessionMatch {
 
 function normalizeFdHarness(harness: string | undefined): FdSupportedHarness | undefined {
   const h = harness?.trim().toLowerCase();
-  if (h === "omp" || h === "codex" || h === "claude") return h;
-  if (h === "claude-code") return "claude";
+  if (h === "omp" || h === "oh-my-pi") return "omp";
+  if (h === "codex") return "codex";
+  if (h === "claude" || h === "claude-code") return "claude";
+  if (h === "antigravity" || h === "agy") return "antigravity";
   return undefined;
+}
+
+export function isFdSupportedHarness(harness: string | undefined): boolean {
+  return normalizeFdHarness(harness) !== undefined;
 }
 
 function findLastMarker(segs: string[], marker: readonly string[], minAfter: number): number {
@@ -208,6 +222,24 @@ function matchFdSessionPath(harness: string | undefined, targetPath: string | un
     return undefined;
   }
 
+  if (canon === "antigravity") {
+    // `~/.gemini/antigravity-cli/presence/<uuid>.lock` — exclusive root conversation lock (highest priority).
+    const isAgyRoot =
+      segs.length >= 4 &&
+      segs[segs.length - 4] === ".gemini" &&
+      (segs[segs.length - 3] === "antigravity-cli" || segs[segs.length - 3] === "antigravity");
+    if (isAgyRoot && segs[segs.length - 2] === "presence" && file.endsWith(".lock")) {
+      const id = file.slice(0, -".lock".length);
+      return UUID_ONLY.test(id) ? { id, priority: 3 } : undefined;
+    }
+    // `~/.gemini/antigravity-cli/conversations/<uuid>.db(.db-wal|.db-shm)` — low-priority fallback when unambiguous.
+    if (isAgyRoot && segs[segs.length - 2] === "conversations") {
+      const dbMatch = ANTIGRAVITY_CONVERSATION_DB_RE.exec(file);
+      if (dbMatch?.[1]) return { id: dbMatch[1], priority: 1 };
+    }
+    return undefined;
+  }
+
   // `canon === "claude"`: `~/.claude/projects/.../<id>.jsonl` (never `/subagents/`).
   const idx = findLastMarker(segs, [".claude", "projects"], 1);
   if (idx >= 0 && file.endsWith(".jsonl")) {
@@ -218,6 +250,144 @@ function matchFdSessionPath(harness: string | undefined, targetPath: string | un
   }
   return undefined;
 }
+
+export interface FdPathEntry {
+  target: string;
+  fdNum: number;
+}
+
+/**
+ * Parses `lsof -nP -Fn -p <pids>` (or `-Ffn`) output into per-PID open path lists.
+ */
+export function parseLsofFdOutput(stdout: string): Map<number, FdPathEntry[]> {
+  const byPid = new Map<number, FdPathEntry[]>();
+  if (!stdout) return byPid;
+  let currentPid: number | undefined;
+  let currentList: FdPathEntry[] | undefined;
+  let currentFdNum = -1;
+  let seq = 0;
+  for (const rawLine of stdout.split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (!line) continue;
+    const tag = line[0];
+    const value = line.slice(1);
+    if (tag === "p") {
+      const pid = Number.parseInt(value, 10);
+      if (Number.isInteger(pid) && pid > 0) {
+        currentPid = pid;
+        currentList = byPid.get(pid);
+        if (!currentList) {
+          currentList = [];
+          byPid.set(pid, currentList);
+        }
+      } else {
+        currentPid = undefined;
+        currentList = undefined;
+      }
+      currentFdNum = -1;
+      seq = 0;
+    } else if (tag === "f" && currentPid !== undefined) {
+      currentFdNum = /^\d+$/.test(value) ? Number.parseInt(value, 10) : -1;
+    } else if (tag === "n" && currentList !== undefined) {
+      if (currentList.length < MAX_LSOF_PATHS_PER_PID && (value.startsWith("/") || value.startsWith("~/"))) {
+        const fdNum = currentFdNum >= 0 ? currentFdNum : seq;
+        currentList.push({ target: value, fdNum });
+      }
+      seq += 1;
+      currentFdNum = -1;
+    }
+  }
+  return byPid;
+}
+
+function selectBestFdSession(
+  canon: FdSupportedHarness,
+  entries: ReadonlyArray<FdPathEntry>,
+  statFn: (path: string) => { mtimeMs: number },
+): string | undefined {
+  const matches: Array<FdSessionMatch & { target: string; fdNum: number }> = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    const match = matchFdSessionPath(canon, entry.target);
+    if (match) matches.push({ ...match, target: entry.target, fdNum: entry.fdNum });
+  }
+  if (!matches.length) return undefined;
+
+  if (canon === "omp") {
+    const rootTranscripts = new Set(matches.filter((m) => m.priority === 1).map((m) => m.id));
+    for (const match of matches) {
+      if (match.priority === 2 && rootTranscripts.has(match.id)) match.priority = 3;
+    }
+  }
+  const topPriority = matches.reduce((top, m) => Math.max(top, m.priority), 0);
+  const topMatches = matches.filter((m) => m.priority === topPriority);
+  const distinctIds = new Set(topMatches.map((m) => m.id));
+  if (distinctIds.size === 1) {
+    return topMatches[0]!.id;
+  }
+  // Antigravity conversations/*.db fallback without a presence/<uuid>.lock must never guess
+  // when multiple distinct conversation UUIDs (e.g. shared backend or subagent DBs) are open.
+  if (canon === "antigravity" && topPriority < 3) {
+    return undefined;
+  }
+
+  let best = topMatches[0]!;
+  let bestMtime = -1;
+  let bestTs = extractFilenameTimestampMs(best.target);
+  try {
+    const st = statFn(best.target);
+    if (Number.isFinite(st.mtimeMs)) bestMtime = st.mtimeMs;
+  } catch {
+    bestMtime = -1;
+  }
+  for (let i = 1; i < topMatches.length; i++) {
+    const cand = topMatches[i]!;
+    let candMtime = -1;
+    try {
+      const st = statFn(cand.target);
+      if (Number.isFinite(st.mtimeMs)) candMtime = st.mtimeMs;
+    } catch {
+      candMtime = -1;
+    }
+    const candTs = extractFilenameTimestampMs(cand.target);
+    const better =
+      candMtime !== bestMtime
+        ? candMtime > bestMtime
+        : candTs !== bestTs
+          ? candTs > bestTs
+          : cand.fdNum > best.fdNum;
+    if (better) {
+      best = cand;
+      bestMtime = candMtime;
+      bestTs = candTs;
+    }
+  }
+  return best.id;
+}
+
+export type RunLsofFn = (pids: number[]) => Promise<string>;
+
+/** macOS LaunchAgents omit `/usr/sbin` from PATH; resolve `/usr/sbin/lsof` directly when present. */
+export function resolveDarwinLsofBin(): string {
+  const full = "/usr/sbin/lsof";
+  try {
+    if (existsSync(full)) return full;
+  } catch {
+    // fall back to PATH lookup
+  }
+  return "lsof";
+}
+
+const defaultRunLsof: RunLsofFn = (pids) =>
+  new Promise((resolve, reject) => {
+    execFile(
+      resolveDarwinLsofBin(),
+      ["-O", "-b", "-w", "-nP", "-Fn", "-p", pids.join(",")],
+      { env: { ...process.env, LC_ALL: "C" }, timeout: DARWIN_LSOF_TIMEOUT_MS, maxBuffer: DARWIN_LSOF_MAX_BUFFER },
+      // lsof exits 1 when one of the PIDs exited mid-scan; stdout for surviving PIDs is still valid.
+      (err, stdout) => (stdout || !err ? resolve(stdout ?? "") : reject(err)),
+    );
+  });
 
 function extractFilenameTimestampMs(targetPath: string): number {
   const norm = targetPath.replace(/\\/g, "/");
@@ -259,6 +429,13 @@ interface FdPidCacheEntry {
   harness: FdSupportedHarness;
   id: string | undefined;
   expiresAt: number;
+  /** On darwin, cached async lsof hits remain warm SWR while background refresh re-probes after `expiresAt`. */
+  swr?: boolean;
+}
+
+export interface DarwinFdProbeTarget {
+  pid: number;
+  harness: string | undefined;
 }
 
 interface IgnoredArgvPin {
@@ -283,17 +460,26 @@ export interface SessionHintsOptions {
   fdCacheTtlMs?: number;
   /** Optional negative miss cache TTL in ms (defaults to `0`, never caching misses). */
   fdMissTtlMs?: number;
+  /** Positive hit refresh interval for async macOS `lsof` scans in ms (defaults to `15000`). */
+  darwinFdHitTtlMs?: number;
+  /** Miss backoff interval for async macOS `lsof` scans in ms (defaults to `2500`). */
+  darwinFdMissTtlMs?: number;
   /** Injectable `readdirSync` for deterministic cross-platform tests. */
   readdirSync?: (path: string) => string[];
   /** Injectable `readlinkSync` for deterministic cross-platform tests. */
   readlinkSync?: (path: string) => string;
   /** Injectable `statSync` for target mtime tie-breaking. */
   statSync?: (path: string) => { mtimeMs: number };
+  /** Injectable macOS `lsof` runner for deterministic unit/fuzz tests. */
+  runLsof?: RunLsofFn;
 }
 
 export class SessionHints {
   private cache = new Map<number, ClaudePidCacheEntry>();
   private fdCache = new Map<number, FdPidCacheEntry>();
+  private darwinLsofInFlight: Promise<boolean> | null = null;
+  private darwinLsofActivePids = new Set<number>();
+  private darwinLsofQueued: { targets: Map<number, FdSupportedHarness>; force: boolean } | null = null;
   private ignoredArgvByAgent = new Map<string, IgnoredArgvPin>();
   private ignoredArgvByPid = new Map<number, string | undefined>();
   private home: string;
@@ -303,9 +489,12 @@ export class SessionHints {
   private nowFn: () => number;
   private fdCacheTtlMs: number;
   private fdMissTtlMs: number;
+  private darwinFdHitTtlMs: number;
+  private darwinFdMissTtlMs: number;
   private readdirFn: (path: string) => string[];
   private readlinkFn: (path: string) => string;
   private fdStatFn: (path: string) => { mtimeMs: number };
+  private runLsofFn: RunLsofFn;
 
   constructor(home?: string, opts?: SessionHintsOptions) {
     this.home = home ?? homedir();
@@ -315,9 +504,12 @@ export class SessionHints {
     this.nowFn = opts?.now ?? Date.now;
     this.fdCacheTtlMs = Math.max(0, opts?.fdCacheTtlMs ?? DEFAULT_FD_CACHE_TTL_MS);
     this.fdMissTtlMs = Math.max(0, opts?.fdMissTtlMs ?? DEFAULT_FD_MISS_TTL_MS);
+    this.darwinFdHitTtlMs = Math.max(0, opts?.darwinFdHitTtlMs ?? DEFAULT_DARWIN_FD_HIT_TTL_MS);
+    this.darwinFdMissTtlMs = Math.max(0, opts?.darwinFdMissTtlMs ?? DEFAULT_DARWIN_FD_MISS_TTL_MS);
     this.readdirFn = opts?.readdirSync ?? ((p) => readdirSync(p));
     this.readlinkFn = opts?.readlinkSync ?? ((p) => String(readlinkSync(p)));
     this.fdStatFn = opts?.statSync ?? ((p) => statSync(p));
+    this.runLsofFn = opts?.runLsof ?? defaultRunLsof;
   }
 
   /** Forces the next `claudeSession(pid)` and `fdSession(..., pid)` lookups to re-read from OS/disk. */
@@ -408,15 +600,24 @@ export class SessionHints {
 
   /**
    * Live session id held open by process `pid` via Linux `/proc/<pid>/fd` symlinks
-   * (`omp` session-owner `.lock` or `.jsonl`, `codex` `.jsonl`, `claude` `.jsonl`).
+   * or macOS async `lsof` cache (`antigravity` `presence/<uuid>.lock` / `conversations/<uuid>.db`,
+   * `omp` session-owner `.lock` or `.jsonl`, `codex` `.jsonl`, `claude` `.jsonl`).
+   * On macOS this method is strictly synchronous cache-only (never scans `/proc`).
    */
   fdSession(harness: string | undefined, pid: number | undefined): string | undefined {
     const canon = normalizeFdHarness(harness);
     if (!canon || !pid || !Number.isInteger(pid) || pid <= 0) return undefined;
-    if (this.platform !== "linux") return undefined;
 
     const nowMs = this.nowFn();
     const cached = this.fdCache.get(pid);
+    if (this.platform === "darwin") {
+      if (cached && cached.harness === canon && (cached.swr || nowMs < cached.expiresAt)) {
+        return cached.id;
+      }
+      return undefined;
+    }
+    if (this.platform !== "linux") return undefined;
+
     if (cached && cached.harness === canon && nowMs < cached.expiresAt) {
       return cached.id;
     }
@@ -440,8 +641,7 @@ export class SessionHints {
       .sort((a, b) => a.num - b.num);
 
     const limit = Math.min(fds.length, MAX_FD_SCAN);
-    const matches: Array<FdSessionMatch & { target: string; fdNum: number }> = [];
-
+    const entries: FdPathEntry[] = [];
     for (let i = 0; i < limit; i++) {
       const fd = fds[i]!;
       let target: string;
@@ -450,55 +650,9 @@ export class SessionHints {
       } catch {
         continue;
       }
-      const match = matchFdSessionPath(canon, target);
-      if (match) matches.push({ ...match, target, fdNum: fd.num });
+      entries.push({ target, fdNum: fd.num });
     }
-    if (canon === "omp") {
-      const rootTranscripts = new Set(matches.filter((m) => m.priority === 1).map((m) => m.id));
-      for (const match of matches) {
-        if (match.priority === 2 && rootTranscripts.has(match.id)) match.priority = 3;
-      }
-    }
-    const topPriority = matches.reduce((top, m) => Math.max(top, m.priority), 0);
-    const topMatches = matches.filter((m) => m.priority === topPriority);
-
-    let id: string | undefined;
-    if (topMatches.length === 1) {
-      id = topMatches[0]!.id;
-    } else if (topMatches.length > 1) {
-      let best = topMatches[0]!;
-      let bestMtime = -1;
-      let bestTs = extractFilenameTimestampMs(best.target);
-      try {
-        const st = this.fdStatFn(best.target);
-        if (Number.isFinite(st.mtimeMs)) bestMtime = st.mtimeMs;
-      } catch {
-        bestMtime = -1;
-      }
-      for (let i = 1; i < topMatches.length; i++) {
-        const cand = topMatches[i]!;
-        let candMtime = -1;
-        try {
-          const st = this.fdStatFn(cand.target);
-          if (Number.isFinite(st.mtimeMs)) candMtime = st.mtimeMs;
-        } catch {
-          candMtime = -1;
-        }
-        const candTs = extractFilenameTimestampMs(cand.target);
-        const better =
-          candMtime !== bestMtime
-            ? candMtime > bestMtime
-            : candTs !== bestTs
-              ? candTs > bestTs
-              : cand.fdNum > best.fdNum;
-        if (better) {
-          best = cand;
-          bestMtime = candMtime;
-          bestTs = candTs;
-        }
-      }
-      id = best.id;
-    }
+    const id = selectBestFdSession(canon, entries, this.fdStatFn);
 
     if (id) {
       if (this.fdCacheTtlMs > 0) {
@@ -512,6 +666,121 @@ export class SessionHints {
       this.fdCache.delete(pid);
     }
     return id;
+  }
+
+  /**
+   * Async, non-blocking, single-flight batch macOS `lsof -nP -Fn -p <pids>` probe.
+   * Populates `fdCache` with SWR hits so `key()` / `fdSession()` resolve immediately on the next publish.
+   * Returns `true` when at least one PID's resolved session ID changed.
+   */
+  async refreshDarwinFds(
+    targets: ReadonlyArray<DarwinFdProbeTarget>,
+    opts?: { force?: boolean },
+  ): Promise<boolean> {
+    if (this.platform !== "darwin") return false;
+    const force = Boolean(opts?.force);
+    const nowMs = this.nowFn();
+    const ask = new Map<number, FdSupportedHarness>();
+    for (const t of targets) {
+      const canon = normalizeFdHarness(t.harness);
+      if (!canon || !Number.isInteger(t.pid) || t.pid <= 0) continue;
+      if (!force) {
+        const cached = this.fdCache.get(t.pid);
+        if (cached && cached.harness === canon && nowMs < cached.expiresAt) continue;
+      }
+      ask.set(t.pid, canon);
+    }
+    if (!ask.size) {
+      return this.darwinLsofInFlight ? this.darwinLsofInFlight : false;
+    }
+
+    if (this.darwinLsofInFlight) {
+      const novelAsk = new Map<number, FdSupportedHarness>();
+      for (const [pid, canon] of ask) {
+        if (force || (!this.fdCache.has(pid) && !this.darwinLsofActivePids.has(pid))) {
+          novelAsk.set(pid, canon);
+        }
+      }
+      if (novelAsk.size > 0) {
+        if (!this.darwinLsofQueued) {
+          this.darwinLsofQueued = { targets: new Map(novelAsk), force };
+        } else {
+          for (const [pid, canon] of novelAsk) this.darwinLsofQueued.targets.set(pid, canon);
+          if (force) this.darwinLsofQueued.force = true;
+        }
+        const firstChanged = await this.darwinLsofInFlight;
+        // Wait for any follow-up queued probe that picked up our forced or newly arrived PIDs.
+        const secondChanged = this.darwinLsofInFlight ? await this.darwinLsofInFlight : false;
+        return firstChanged || secondChanged;
+      }
+      return this.darwinLsofInFlight;
+    }
+
+    const runBatch = async (batch: Map<number, FdSupportedHarness>): Promise<boolean> => {
+      const pids = [...batch.keys()];
+      this.darwinLsofActivePids = new Set(pids);
+      let changed = false;
+      try {
+        const stdout = await this.runLsofFn(pids);
+        const byPid = parseLsofFdOutput(stdout);
+        const doneAt = this.nowFn();
+        for (const [pid, canon] of batch) {
+          const prev = this.fdCache.get(pid);
+          const entries = byPid.get(pid) ?? [];
+          const nextId = selectBestFdSession(canon, entries, this.fdStatFn);
+          const prevId = prev?.harness === canon ? prev.id : undefined;
+          if (nextId !== prevId) changed = true;
+          if (nextId) {
+            this.fdCache.set(pid, {
+              harness: canon,
+              id: nextId,
+              expiresAt: doneAt + this.darwinFdHitTtlMs,
+              swr: true,
+            });
+          } else {
+            this.fdCache.set(pid, {
+              harness: canon,
+              id: undefined,
+              expiresAt: doneAt + this.darwinFdMissTtlMs,
+              swr: false,
+            });
+          }
+        }
+      } catch {
+        const doneAt = this.nowFn();
+        for (const [pid, canon] of batch) {
+          const prev = this.fdCache.get(pid);
+          if (prev && prev.harness === canon && prev.id) {
+            // Preserve warm SWR hit on transient lsof error, re-probe after miss backoff.
+            this.fdCache.set(pid, { ...prev, expiresAt: doneAt + this.darwinFdMissTtlMs, swr: true });
+          } else {
+            this.fdCache.set(pid, {
+              harness: canon,
+              id: undefined,
+              expiresAt: doneAt + this.darwinFdMissTtlMs,
+              swr: false,
+            });
+          }
+        }
+      }
+      return changed;
+    };
+
+    const run = (async (): Promise<boolean> => {
+      let anyChanged = await runBatch(ask);
+      while (this.darwinLsofQueued) {
+        const next = this.darwinLsofQueued;
+        this.darwinLsofQueued = null;
+        const more = await runBatch(next.targets);
+        if (more) anyChanged = true;
+      }
+      return anyChanged;
+    })().finally(() => {
+      this.darwinLsofActivePids.clear();
+      this.darwinLsofInFlight = null;
+    });
+    this.darwinLsofInFlight = run;
+    return run;
   }
 
   /** Resolve the conversation shown in Codex's live footer using its local thread-name index. */

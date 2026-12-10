@@ -45,6 +45,319 @@ function isModifierKeyName(key: string): boolean {
   return key === "Meta" || key === "Control" || key === "Alt" || key === "Shift";
 }
 
+function isPrimaryModifierKeyName(key: string, isMac: boolean): boolean {
+  return isMac ? key === "Meta" : key === "Control";
+}
+
+export interface ModifierKeyLike {
+  key: string;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  repeat?: boolean;
+  isTrusted?: boolean;
+  isComposing?: boolean;
+  keyCode?: number;
+}
+
+export interface ModifierPointerLike {
+  metaKey: boolean;
+  ctrlKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+}
+
+export interface ModifierHoldControllerDeps {
+  isMac?: boolean;
+  holdDelayMs?: number;
+  pollIntervalMs?: number;
+  hasOpenDialog: () => boolean;
+  isWindowActive: () => boolean;
+  nativeAvailable: () => boolean;
+  queryOsModifiers: () => Promise<OsModifierState>;
+  onChordChange: (next: ShortcutModifierChord | null, reason?: string) => void;
+  onGhostBlocked: (
+    expected: ShortcutModifierChord,
+    os: OsModifierState,
+    source: "os_hid" | "unfocused" | "dom_mismatch",
+  ) => void;
+  setTimeoutFn?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimeoutFn?: (id: ReturnType<typeof setTimeout>) => void;
+  setIntervalFn?: (fn: () => void, ms: number) => ReturnType<typeof setInterval>;
+  clearIntervalFn?: (id: ReturnType<typeof setInterval>) => void;
+}
+
+export interface ModifierHoldController {
+  onKeyDown: (e: ModifierKeyLike) => void;
+  onKeyUp: (e: ModifierKeyLike) => void;
+  onClipboard: () => void;
+  onImeOrInput: () => void;
+  onPointerDown: () => void;
+  onWheel: () => void;
+  onBlur: () => void;
+  onVisibilityHidden: () => void;
+  onPointerMove: (e: ModifierPointerLike) => void;
+  dispose: () => void;
+  getState: () => {
+    activeChord: ShortcutModifierChord | null;
+    pendingChord: ShortcutModifierChord | null;
+    chordConsumed: boolean;
+    timerArmed: boolean;
+  };
+}
+
+/**
+ * Deterministic modifier-hold state machine with causal `chordConsumed` lock (zero magic time windows):
+ * - Once any non-modifier keydown, clipboard (`paste`/`copy`/`cut`), text input, IME composition,
+ *   or voice insertion occurs, the current modifier press is causally consumed and CANNOT arm the
+ *   hold HUD on subsequent non-modifier `keyup` (e.g. voice-IME synthetic `⌘V`) or key repeats.
+ * - `chordConsumed` unlocks only when the primary modifier actually releases (`keyup`), window
+ *   blurs/resets, or a fresh non-repeat primary modifier `keydown` begins.
+ */
+export function createModifierHoldController(deps: ModifierHoldControllerDeps): ModifierHoldController {
+  const isMac = deps.isMac ?? IS_MAC;
+  const holdDelayMs = deps.holdDelayMs ?? HOLD_DELAY_MS;
+  const pollIntervalMs = deps.pollIntervalMs ?? OS_MODIFIER_POLL_MS;
+  const scheduleTimeout = deps.setTimeoutFn ?? ((fn, ms) => setTimeout(fn, ms));
+  const cancelTimeout = deps.clearTimeoutFn ?? ((id) => clearTimeout(id));
+  const scheduleInterval = deps.setIntervalFn ?? ((fn, ms) => setInterval(fn, ms));
+  const cancelInterval = deps.clearIntervalFn ?? ((id) => clearInterval(id));
+
+  let disposed = false;
+  let gen = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let pollInFlight = false;
+  let activeChord: ShortcutModifierChord | null = null;
+  let pendingChord: ShortcutModifierChord | null = null;
+  let chordConsumed = false;
+
+  const stopPolling = () => {
+    if (pollTimer !== null) {
+      cancelInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  const applyChord = (next: ShortcutModifierChord | null, reason?: string) => {
+    if (activeChord === next) return;
+    const prev = activeChord;
+    activeChord = next;
+    if (next) {
+      if (!prev) startPolling();
+    } else {
+      stopPolling();
+    }
+    deps.onChordChange(next, reason);
+  };
+
+  const cancel = (reason = "cancelled") => {
+    gen += 1;
+    if (timer !== null) {
+      cancelTimeout(timer);
+      timer = null;
+    }
+    pendingChord = null;
+    applyChord(null, reason);
+  };
+
+  const consumeAndCancel = (reason: string) => {
+    chordConsumed = true;
+    cancel(reason);
+  };
+
+  const releaseAndCancel = (reason: string) => {
+    chordConsumed = false;
+    cancel(reason);
+  };
+
+  const startPolling = () => {
+    if (pollTimer !== null || !deps.nativeAvailable()) return;
+    pollTimer = scheduleInterval(() => {
+      if (disposed || activeChord === null || pollInFlight) return;
+      const myGen = gen;
+      pollInFlight = true;
+      void deps
+        .queryOsModifiers()
+        .then((os) => {
+          if (disposed || myGen !== gen || activeChord === null) return;
+          if (!deps.isWindowActive()) {
+            releaseAndCancel("blur");
+            return;
+          }
+          if (!os.supported) return;
+          const osChord = chordFromOsModifiers(os, isMac);
+          if (!osChord) {
+            releaseAndCancel("os_poll_released");
+            return;
+          }
+          if (osChord !== activeChord) {
+            pendingChord = osChord;
+            applyChord(osChord);
+          }
+        })
+        .finally(() => {
+          pollInFlight = false;
+        });
+    }, pollIntervalMs);
+  };
+
+  const armHoldTimer = (chord: ShortcutModifierChord) => {
+    if (chordConsumed) return;
+    pendingChord = chord;
+    if (timer !== null) return;
+    const scheduledGen = gen;
+    timer = scheduleTimeout(() => {
+      timer = null;
+      if (disposed || scheduledGen !== gen || !pendingChord || chordConsumed) return;
+      if (!deps.isWindowActive() || deps.hasOpenDialog()) {
+        deps.onGhostBlocked(
+          pendingChord,
+          { supported: false, meta: false, ctrl: false, alt: false, shift: false },
+          "unfocused",
+        );
+        releaseAndCancel("blur");
+        return;
+      }
+      const expected = pendingChord;
+      if (!deps.nativeAvailable()) {
+        applyChord(expected);
+        return;
+      }
+      void deps.queryOsModifiers().then((os) => {
+        if (disposed || scheduledGen !== gen || !pendingChord || chordConsumed) return;
+        if (!deps.isWindowActive() || deps.hasOpenDialog()) {
+          deps.onGhostBlocked(expected, os, "unfocused");
+          releaseAndCancel("blur");
+          return;
+        }
+        if (os.supported) {
+          const osChord = chordFromOsModifiers(os, isMac);
+          if (!osChord) {
+            deps.onGhostBlocked(expected, os, "os_hid");
+            releaseAndCancel("os_poll_released");
+            return;
+          }
+          pendingChord = osChord;
+          applyChord(osChord);
+          return;
+        }
+        applyChord(expected);
+      });
+    }, holdDelayMs);
+  };
+
+  return {
+    onKeyDown(e) {
+      if (deps.hasOpenDialog()) {
+        consumeAndCancel("dialog");
+        return;
+      }
+      if (e.isTrusted === false || isImeKeyEvent(e as unknown as KeyboardEvent)) {
+        consumeAndCancel("ime");
+        return;
+      }
+      if (!isModifierKeyName(e.key)) {
+        consumeAndCancel("chord_key");
+        return;
+      }
+      const next = chordFromModifierEvent(e, isMac);
+      if (!next) {
+        releaseAndCancel("keyup");
+        return;
+      }
+      if (e.repeat) {
+        if (activeChord !== null) {
+          pendingChord = next;
+          applyChord(next);
+        }
+        return;
+      }
+      if (chordConsumed) {
+        // Only a brand-new non-repeat press of the primary modifier unlocks a previously consumed chord.
+        if (!isPrimaryModifierKeyName(e.key, isMac)) return;
+        chordConsumed = false;
+      }
+      if (activeChord !== null) {
+        pendingChord = next;
+        applyChord(next);
+        return;
+      }
+      armHoldTimer(next);
+    },
+
+    onKeyUp(e) {
+      const remaining = chordFromModifierEvent(e, isMac);
+      if (!remaining || isPrimaryModifierKeyName(e.key, isMac)) {
+        releaseAndCancel("keyup");
+        return;
+      }
+      // Never re-arm the hold timer on a non-modifier keyup (e.g. `keyup("v", metaKey=true)` after Cmd+V paste).
+      if (activeChord !== null) {
+        pendingChord = remaining;
+        applyChord(remaining);
+      } else if (pendingChord !== null && isModifierKeyName(e.key) && !chordConsumed) {
+        pendingChord = remaining;
+      }
+    },
+
+    onClipboard() {
+      consumeAndCancel("clipboard");
+    },
+
+    onImeOrInput() {
+      consumeAndCancel("ime");
+    },
+
+    onPointerDown() {
+      releaseAndCancel("pointerdown");
+    },
+
+    onWheel() {
+      cancel("wheel");
+    },
+
+    onBlur() {
+      releaseAndCancel("blur");
+    },
+
+    onVisibilityHidden() {
+      releaseAndCancel("blur");
+    },
+
+    onPointerMove(e) {
+      if (pendingChord === null && activeChord === null) return;
+      const modHeld = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+      if (!modHeld) {
+        if (activeChord === null && pendingChord !== null) {
+          deps.onGhostBlocked(
+            pendingChord,
+            {
+              supported: false,
+              meta: Boolean(e.metaKey),
+              ctrl: Boolean(e.ctrlKey),
+              alt: Boolean(e.altKey),
+              shift: Boolean(e.shiftKey),
+            },
+            "dom_mismatch",
+          );
+        }
+        releaseAndCancel("pointer_mismatch");
+      }
+    },
+
+    dispose() {
+      disposed = true;
+      releaseAndCancel("unmount");
+    },
+
+    getState() {
+      return { activeChord, pendingChord, chordConsumed, timerArmed: timer !== null };
+    },
+  };
+}
+
 function inferChordFromText(text: string): ShortcutModifierChord {
   if (/(?:⌥⇧|Alt\+Shift)/i.test(text)) return "Mod+Alt+Shift";
   if (/(?:⇧|Shift)/i.test(text)) return "Mod+Shift";
@@ -132,199 +445,54 @@ export function useModifierHoldHints(): void {
       return;
     }
 
-    let disposed = false;
-    let gen = 0;
-    let timer: number | null = null;
-    let pollTimer: number | null = null;
-    let pollInFlight = false;
-    let activeChord: ShortcutModifierChord | null = null;
-    let pendingChord: ShortcutModifierChord | null = null;
     let shownAt = 0;
-
-    const stopPolling = () => {
-      if (pollTimer !== null) {
-        window.clearInterval(pollTimer);
-        pollTimer = null;
-      }
-    };
-
-    const startPolling = () => {
-      if (pollTimer !== null || !native.available()) return;
-      pollTimer = window.setInterval(() => {
-        if (disposed || activeChord === null || pollInFlight) return;
-        const myGen = gen;
-        pollInFlight = true;
-        void native
-          .queryOsModifiers()
-          .then((os) => {
-            if (disposed || myGen !== gen || activeChord === null) return;
-            if (document.hidden || !document.hasFocus()) {
-              cancel("blur");
-              return;
-            }
-            if (!os.supported) return;
-            const osChord = chordFromOsModifiers(os, IS_MAC);
-            if (!osChord) {
-              cancel("os_poll_released");
-              return;
-            }
-            if (osChord !== activeChord) {
-              pendingChord = osChord;
-              applyChord(osChord);
-            }
-          })
-          .finally(() => {
-            pollInFlight = false;
-          });
-      }, OS_MODIFIER_POLL_MS);
-    };
-
-    const applyChord = (next: ShortcutModifierChord | null, reason?: string) => {
-      if (activeChord === next) return;
-      const prev = activeChord;
-      activeChord = next;
-      if (next) {
-        if (!prev) {
-          shownAt = Date.now();
-          trackModifierHudShow(next);
-          startPolling();
-        }
-        document.documentElement.dataset.shortcutHints = next;
-      } else {
-        stopPolling();
-        delete document.documentElement.dataset.shortcutHints;
-        if (prev) {
-          trackModifierHudHide(prev, shownAt ? Date.now() - shownAt : 0, reason || "cancelled");
-          shownAt = 0;
-        }
-      }
-      if (modifierChordStore.get() !== next) {
-        modifierChordStore.set(next);
-      }
-    };
-
-    const cancel = (reason = "cancelled") => {
-      gen += 1;
-      if (timer !== null) {
-        window.clearTimeout(timer);
-        timer = null;
-      }
-      pendingChord = null;
-      applyChord(null, reason);
-    };
-
-    const armHoldTimer = (chord: ShortcutModifierChord) => {
-      pendingChord = chord;
-      if (timer !== null) return;
-      const scheduledGen = gen;
-      timer = window.setTimeout(() => {
-        timer = null;
-        if (disposed || scheduledGen !== gen || !pendingChord) return;
-        if (document.hidden || !document.hasFocus() || document.querySelector("[role=dialog][data-state=open]")) {
-          trackModifierGhostBlocked(
-            pendingChord,
-            { supported: false, meta: false, ctrl: false, alt: false, shift: false },
-            "unfocused",
-          );
-          cancel("blur");
-          return;
-        }
-        const expected = pendingChord;
-        if (!native.available()) {
-          applyChord(expected);
-          return;
-        }
-        void native.queryOsModifiers().then((os) => {
-          if (disposed || scheduledGen !== gen || !pendingChord) return;
-          if (document.hidden || !document.hasFocus() || document.querySelector("[role=dialog][data-state=open]")) {
-            trackModifierGhostBlocked(expected, os, "unfocused");
-            cancel("blur");
-            return;
+    let prevChord: ShortcutModifierChord | null = null;
+    const ctrl = createModifierHoldController({
+      isMac: IS_MAC,
+      holdDelayMs: HOLD_DELAY_MS,
+      pollIntervalMs: OS_MODIFIER_POLL_MS,
+      hasOpenDialog: () => Boolean(document.querySelector("[role=dialog][data-state=open]")),
+      isWindowActive: () => !document.hidden && document.hasFocus(),
+      nativeAvailable: () => native.available(),
+      queryOsModifiers: () => native.queryOsModifiers(),
+      onChordChange: (next, reason) => {
+        if (next) {
+          if (!prevChord) {
+            shownAt = Date.now();
+            trackModifierHudShow(next);
           }
-          if (os.supported) {
-            const osChord = chordFromOsModifiers(os, IS_MAC);
-            if (!osChord) {
-              trackModifierGhostBlocked(expected, os, "os_hid");
-              cancel("os_poll_released");
-              return;
-            }
-            pendingChord = osChord;
-            applyChord(osChord);
-            return;
+          document.documentElement.dataset.shortcutHints = next;
+        } else {
+          delete document.documentElement.dataset.shortcutHints;
+          if (prevChord) {
+            trackModifierHudHide(prevChord, shownAt ? Date.now() - shownAt : 0, reason || "cancelled");
+            shownAt = 0;
           }
-          applyChord(expected);
-        });
-      }, HOLD_DELAY_MS);
-    };
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      const hasDialog = Boolean(document.querySelector("[role=dialog][data-state=open]"));
-      if (hasDialog) {
-        cancel("dialog");
-        return;
-      }
-      if (e.isTrusted === false || isImeKeyEvent(e)) {
-        cancel("ime");
-        return;
-      }
-      if (!isModifierKeyName(e.key)) {
-        cancel("chord_key");
-        return;
-      }
-      const next = chordFromModifierEvent(e);
-      if (!next) {
-        cancel("keyup");
-        return;
-      }
-      if (activeChord !== null) {
-        pendingChord = next;
-        applyChord(next);
-        return;
-      }
-      armHoldTimer(next);
-    };
-
-    const onKeyUp = (e: KeyboardEvent) => {
-      const remaining = chordFromModifierEvent(e);
-      if (!remaining || (IS_MAC ? e.key === "Meta" : e.key === "Control")) {
-        cancel("keyup");
-        return;
-      }
-      pendingChord = remaining;
-      if (activeChord !== null) {
-        applyChord(remaining);
-      } else if (!isModifierKeyName(e.key) && timer === null) {
-        armHoldTimer(remaining);
-      }
-    };
-
-    const onClipboardCancel = () => cancel("clipboard");
-    const onImeCancel = () => cancel("ime");
-    const onPointerDown = () => cancel("pointerdown");
-    const onWheel = () => cancel("wheel");
-    const onBlur = () => cancel("blur");
-    const onPointerMove = (e: PointerEvent | MouseEvent) => {
-      if (pendingChord === null && activeChord === null) return;
-      const modHeld = IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
-      if (!modHeld) {
-        if (activeChord === null && pendingChord !== null) {
-          trackModifierGhostBlocked(
-            pendingChord,
-            {
-              supported: false,
-              meta: Boolean(e.metaKey),
-              ctrl: Boolean(e.ctrlKey),
-              alt: Boolean(e.altKey),
-              shift: Boolean(e.shiftKey),
-            },
-            "dom_mismatch",
-          );
         }
-        cancel("pointer_mismatch");
-      }
-    };
+        prevChord = next;
+        if (modifierChordStore.get() !== next) {
+          modifierChordStore.set(next);
+        }
+      },
+      onGhostBlocked: (expected, os, source) => {
+        trackModifierGhostBlocked(expected, os, source);
+      },
+      setTimeoutFn: (fn, ms) => window.setTimeout(fn, ms) as unknown as ReturnType<typeof setTimeout>,
+      clearTimeoutFn: (id) => window.clearTimeout(id as unknown as number),
+      setIntervalFn: (fn, ms) => window.setInterval(fn, ms) as unknown as ReturnType<typeof setInterval>,
+      clearIntervalFn: (id) => window.clearInterval(id as unknown as number),
+    });
+
+    const onKeyDown = (e: KeyboardEvent) => ctrl.onKeyDown(e);
+    const onKeyUp = (e: KeyboardEvent) => ctrl.onKeyUp(e);
+    const onClipboardCancel = () => ctrl.onClipboard();
+    const onImeCancel = () => ctrl.onImeOrInput();
+    const onPointerDown = () => ctrl.onPointerDown();
+    const onWheel = () => ctrl.onWheel();
+    const onBlur = () => ctrl.onBlur();
+    const onPointerMove = (e: PointerEvent | MouseEvent) => ctrl.onPointerMove(e);
     const onVisibility = () => {
-      if (document.hidden) cancel("blur");
+      if (document.hidden) ctrl.onVisibilityHidden();
     };
 
     window.addEventListener("keydown", onKeyDown, true);
@@ -336,6 +504,7 @@ export function useModifierHoldHints(): void {
     window.addEventListener("input", onImeCancel, true);
     window.addEventListener("compositionstart", onImeCancel, true);
     window.addEventListener("compositionupdate", onImeCancel, true);
+    window.addEventListener("compositionend", onImeCancel, true);
     window.addEventListener("contextmenu", onPointerDown, true);
     window.addEventListener("dragstart", onPointerDown, true);
     window.addEventListener("pointerdown", onPointerDown, true);
@@ -346,8 +515,7 @@ export function useModifierHoldHints(): void {
     document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
-      disposed = true;
-      cancel("unmount");
+      ctrl.dispose();
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("keyup", onKeyUp, true);
       window.removeEventListener("paste", onClipboardCancel, true);
@@ -357,6 +525,7 @@ export function useModifierHoldHints(): void {
       window.removeEventListener("input", onImeCancel, true);
       window.removeEventListener("compositionstart", onImeCancel, true);
       window.removeEventListener("compositionupdate", onImeCancel, true);
+      window.removeEventListener("compositionend", onImeCancel, true);
       window.removeEventListener("contextmenu", onPointerDown, true);
       window.removeEventListener("dragstart", onPointerDown, true);
       window.removeEventListener("pointerdown", onPointerDown, true);

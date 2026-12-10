@@ -67,7 +67,7 @@ import { extractCommandFromTerminalScreenLine } from "./portal/shims.ts";
 import { ToolUpdateManager, type ToolUpdateDeps } from "./toolUpdate.ts";
 import { UnifloAdapter, harnessId } from "./uniflo.ts";
 import { UnifloDaemonSupervisor } from "./unifloSupervisor.ts";
-import { SessionHints } from "./sessionhint.ts";
+import { SessionHints, isFdSupportedHarness, type DarwinFdProbeTarget } from "./sessionhint.ts";
 import { ProcessStarts } from "./procstart.ts";
 import { AgentSessionRestorer } from "./sessionRestore.ts";
 import { buildSessionPageSnapshot, detectSessionPageRewind, type SessionPageSnapshot } from "./sessionRewind.ts";
@@ -1756,12 +1756,46 @@ export class Host {
     }
   }
 
+  /** Collects live FD-supported agent PIDs for async macOS `lsof` session discovery. */
+  private collectDarwinFdTargets(agents: readonly Agent[]): DarwinFdProbeTarget[] {
+    const targets: DarwinFdProbeTarget[] = [];
+    const seen = new Set<number>();
+    for (const a of agents) {
+      if (a.isShell || isExitedToShell(a)) continue;
+      const h = harnessId(a.harness);
+      if (!isFdSupportedHarness(h)) continue;
+      const pid = (a.source === "hc" ? this.hc.terminals.get(a.localId)?.foreground?.pid : undefined) ?? a.programPid;
+      if (!pid || !Number.isInteger(pid) || pid <= 0 || seen.has(pid)) continue;
+      seen.add(pid);
+      targets.push({ pid, harness: h });
+    }
+    return targets;
+  }
+
+  /** Background non-blocking single-flight macOS FD session probe; triggers publish() when a binding changes. */
+  private refreshDarwinFdHints(agents: readonly Agent[], force = false): Promise<boolean> {
+    if (this.stopped) return Promise.resolve(false);
+    const targets = this.collectDarwinFdTargets(agents);
+    if (!targets.length) return Promise.resolve(false);
+    return this.sessionHints
+      .refreshDarwinFds(targets, { force })
+      .then((changed) => {
+        if (changed && !this.stopped) {
+          this.uniflo.clearNamedWait();
+          this.publish();
+        }
+        return changed;
+      })
+      .catch(() => false);
+  }
+
   private publishNow(): void {
     if (this.stopped) return;
     const prevAgents = this.agents;
     this.agents = this.collect();
     if (this.sources.includes("uniflo")) {
       for (const a of this.agents) void this.refreshCodexScreenHint(a);
+      void this.refreshDarwinFdHints(this.agents);
     }
     this.reconcileStreams(prevAgents, this.agents);
     if (this.sources.includes("hc")) {
@@ -4053,17 +4087,32 @@ export class Host {
       if (rawPid) this.sessionHints.invalidatePid(rawPid);
       if (!this.sessionBindInflight) {
         this.sessionBindInflight = (async () => {
-          try {
-            await this.uniflo.refresh();
-          } catch {
-            // Ignore transient Uniflo refresh errors; the single retry below degrades cleanly to null.
+          const fdTargets = this.collectDarwinFdTargets(this.agents);
+          if (rawPid && !fdTargets.some((t) => t.pid === rawPid)) {
+            const h = harnessId(a.harness);
+            if (isFdSupportedHarness(h)) fdTargets.push({ pid: rawPid, harness: h });
           }
+          await Promise.all([
+            fdTargets.length
+              ? this.sessionHints.refreshDarwinFds(fdTargets, { force: true }).catch(() => false)
+              : Promise.resolve(false),
+            this.uniflo.refresh().catch(() => {
+              // Ignore transient Uniflo refresh errors; the single retry below degrades cleanly to null.
+            }),
+          ]);
+          this.uniflo.clearNamedWait();
           if (this.hc.terminals.size > 0 || this.herdr.agents.length > 0) {
             this.agents = this.collect();
             this.publish();
           } else if (this.agents.length > 0) {
             const pids = new Map<string, number | undefined>(this.agents.map((x) => [x.key, x.programPid]));
-            this.agents = this.uniflo.enrich(this.agents, pids, new Map(), new Map(), new Map(), undefined, this.sessionClearedByAgent);
+            const retryHints = new Map<string, string>();
+            for (const x of this.agents) {
+              if (x.isShell || isExitedToShell(x)) continue;
+              const k = this.sessionHints.key(harnessId(x.harness), undefined, x.programPid, { agentKey: x.key });
+              if (k) retryHints.set(x.key, k);
+            }
+            this.agents = this.uniflo.enrich(this.agents, pids, retryHints, new Map(), new Map(), undefined, this.sessionClearedByAgent);
           }
         })().finally(() => {
           this.sessionBindInflight = null;

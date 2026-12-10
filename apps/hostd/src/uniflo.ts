@@ -2282,6 +2282,12 @@ export class UnifloAdapter {
   }
 
   /** A session named by an agent: from the recent list, the named cache, or fetched now for next time. */
+  /** Clears negative/throttle lookup backoff for explicit session re-bind retries. */
+  clearNamedWait(key?: string): void {
+    if (key) this.namedWait.delete(key);
+    else this.namedWait.clear();
+  }
+
   private namedSession(key: string): UnifloSession | undefined {
     // `claude attach <id>` names a short prefix of the id.
     const colon = key.indexOf(":");

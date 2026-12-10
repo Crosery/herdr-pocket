@@ -4,6 +4,7 @@ import { basename } from "node:path";
 import { promisify } from "node:util";
 import { compareConvEvents } from "@herdr-pocket/protocol";
 import { markdownTasks } from "./nativeTodo.ts";
+import { resolveDarwinLsofBin } from "./sessionhint.ts";
 import type {
   Agent,
   AgentProcessDetail,
@@ -791,8 +792,9 @@ export async function inspectAgentProcessDetail(
         }
       } else {
         try {
+          const lsofBin = process.platform === "darwin" ? resolveDarwinLsofBin() : "lsof";
           const { stdout } = await execFileAsync(
-            "lsof",
+            lsofBin,
             ["-n", "-P", "-a", "-p", String(Math.floor(pid)), "-d", "cwd,1,2", "-F", "fn"],
             { timeout: PROCESS_DETAIL_CMD_TIMEOUT_MS, maxBuffer: PROCESS_EXEC_MAX_BUFFER_BYTES },
           );

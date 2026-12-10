@@ -3483,6 +3483,38 @@ pub fn query_traffic_light_metrics(app: AppHandle) -> crate::mainwin::TrafficLig
     crate::mainwin::query_traffic_light_metrics(&app)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn resolve_macos_modifier_state<F>(
+    ns_meta: bool,
+    ns_ctrl: bool,
+    ns_alt: bool,
+    ns_shift: bool,
+    hid_flags: u64,
+    mut hid_key_down: F,
+) -> OsModifierState
+where
+    F: FnMut(u16) -> bool,
+{
+    const HID_FLAG_SHIFT: u64 = 0x0002_0000;
+    const HID_FLAG_CTRL: u64 = 0x0004_0000;
+    const HID_FLAG_ALT: u64 = 0x0008_0000;
+    const HID_FLAG_CMD: u64 = 0x0010_0000;
+    // Combine hardware HID driver modifier flags (supports remapped CapsLock/Option->Cmd without Input Monitoring)
+    // with hardware HID key codes (`HIDSystemState`), strictly rejecting synthetic session-only events
+    // (e.g. Chatterfly / WeType voice paste via CombinedSessionState).
+    let meta = ns_meta && ((hid_flags & HID_FLAG_CMD) != 0 || hid_key_down(55) || hid_key_down(54));
+    let ctrl = ns_ctrl && ((hid_flags & HID_FLAG_CTRL) != 0 || hid_key_down(59) || hid_key_down(62));
+    let alt = ns_alt && ((hid_flags & HID_FLAG_ALT) != 0 || hid_key_down(58) || hid_key_down(61));
+    let shift = ns_shift && ((hid_flags & HID_FLAG_SHIFT) != 0 || hid_key_down(56) || hid_key_down(60));
+    OsModifierState {
+        supported: true,
+        meta,
+        ctrl,
+        alt,
+        shift,
+    }
+}
+
 #[tauri::command]
 pub fn query_os_modifiers() -> OsModifierState {
     #[cfg(target_os = "macos")]
@@ -3493,28 +3525,18 @@ pub fn query_os_modifiers() -> OsModifierState {
             fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
             fn CGEventSourceFlagsState(state_id: i32) -> u64;
         }
-        const COMBINED_SESSION_STATE: i32 = 0; // kCGEventSourceStateCombinedSessionState
         const HID_SYSTEM_STATE: i32 = 1; // kCGEventSourceStateHIDSystemState
         let ns_flags = NSEvent::modifierFlags_class();
         let hid_flags = unsafe { CGEventSourceFlagsState(HID_SYSTEM_STATE) };
-        let down = |k: u16| unsafe { CGEventSourceKeyState(COMBINED_SESSION_STATE, k) };
-        // Combine real HID driver modifier flags (supports remapped CapsLock/Option->Cmd without Input Monitoring)
-        // with physical hardware key codes while rejecting synthetic session-only events (e.g. WeType XPC).
-        let meta = ns_flags.contains(NSEventModifierFlags::Command)
-            && ((hid_flags & 0x0010_0000) != 0 || down(55) || down(54));
-        let ctrl = ns_flags.contains(NSEventModifierFlags::Control)
-            && ((hid_flags & 0x0004_0000) != 0 || down(59) || down(62));
-        let alt = ns_flags.contains(NSEventModifierFlags::Option)
-            && ((hid_flags & 0x0008_0000) != 0 || down(58) || down(61));
-        let shift = ns_flags.contains(NSEventModifierFlags::Shift)
-            && ((hid_flags & 0x0002_0000) != 0 || down(56) || down(60));
-        return OsModifierState {
-            supported: true,
-            meta,
-            ctrl,
-            alt,
-            shift,
-        };
+        let hid_down = |k: u16| unsafe { CGEventSourceKeyState(HID_SYSTEM_STATE, k) };
+        return resolve_macos_modifier_state(
+            ns_flags.contains(NSEventModifierFlags::Command),
+            ns_flags.contains(NSEventModifierFlags::Control),
+            ns_flags.contains(NSEventModifierFlags::Option),
+            ns_flags.contains(NSEventModifierFlags::Shift),
+            hid_flags,
+            hid_down,
+        );
     }
     #[cfg(windows)]
     {
@@ -3841,8 +3863,9 @@ mod tests {
         is_sums_url, issue_local_preview_url, issue_mem_html_preview_url,
         open_direct_tunnel_blocking, parse_local_direct_bootstrap,
         process_pcm_bytes_with_processor, query_os_modifiers, read_local_direct_bootstrap,
-        read_local_file_slice_sync, read_local_file_sync, resolve_safe_local_file,
-        resolve_safe_local_reveal_target, resolve_safe_local_reveal_target_with_cfg_dir,
+        read_local_file_slice_sync, read_local_file_sync, resolve_macos_modifier_state,
+        resolve_safe_local_file, resolve_safe_local_reveal_target,
+        resolve_safe_local_reveal_target_with_cfg_dir,
     };
 
     #[test]
@@ -3852,6 +3875,44 @@ mod tests {
         assert!(st.supported);
         #[cfg(not(any(target_os = "macos", windows)))]
         assert!(!st.supported);
+    }
+
+    #[test]
+    fn resolve_macos_modifier_state_rejects_synthetic_session_command_without_hid() {
+        // Synthetic Chatterfly / WeType voice paste sets NSEvent::Command in session state
+        // while hardware HID flags and HID key states are all released -> MUST report meta=false.
+        let synthetic = resolve_macos_modifier_state(true, false, false, false, 0, |_| false);
+        assert!(synthetic.supported);
+        assert!(!synthetic.meta);
+        assert!(!synthetic.ctrl);
+        assert!(!synthetic.alt);
+        assert!(!synthetic.shift);
+
+        // Physical left Command keycode (55) on HIDSystemState -> meta=true.
+        let phys_left = resolve_macos_modifier_state(true, false, false, false, 0, |k| k == 55);
+        assert!(phys_left.meta);
+
+        // Physical right Command keycode (54) on HIDSystemState -> meta=true.
+        let phys_right = resolve_macos_modifier_state(true, false, false, false, 0, |k| k == 54);
+        assert!(phys_right.meta);
+
+        // Remapped CapsLock/Option -> Command reports HID driver flag bit 0x0010_0000 -> meta=true.
+        let remapped =
+            resolve_macos_modifier_state(true, false, false, false, 0x0010_0000, |_| false);
+        assert!(remapped.meta);
+
+        // All modifiers require both NSEvent active and HID hardware confirmation.
+        let all_hid =
+            resolve_macos_modifier_state(true, true, true, true, 0x001E_0000, |_| false);
+        assert!(all_hid.meta && all_hid.ctrl && all_hid.alt && all_hid.shift);
+        let stale_hid_only =
+            resolve_macos_modifier_state(false, false, false, false, 0x001E_0000, |_| true);
+        assert!(
+            !stale_hid_only.meta
+                && !stale_hid_only.ctrl
+                && !stale_hid_only.alt
+                && !stale_hid_only.shift
+        );
     }
 
     #[test]
