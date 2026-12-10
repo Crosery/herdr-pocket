@@ -1388,19 +1388,51 @@ export function extractInlineEditDiff(step: Pick<ToolStep, "name" | "input">): E
 export function extractTodoEntries(input: unknown): ParsedTodoEntry[] {
   const inp = parseToolInputObject(input);
   if (!inp) return [];
-  const todos = parseToolInputArray(inp.todos);
-  if (!todos) return [];
+  const rawOp = typeof inp.op === "string" ? inp.op.trim().toLowerCase() : "";
+  const op = /([a-z_]+)$/.exec(rawOp)?.[1] ?? rawOp;
   const out: ParsedTodoEntry[] = [];
-  for (const raw of todos) {
+  const pushEntry = (raw: unknown) => {
+    if (typeof raw === "string") {
+      const text = raw.trim();
+      if (!text) return;
+      out.push({
+        text,
+        done: op === "done" || op === "complete" || op === "completed",
+        active: op === "start" || op === "in_progress",
+      });
+      return;
+    }
     const rec = parseToolInputObject(raw);
-    if (!rec) continue;
-    const text = String(rec.content ?? rec.subject ?? rec.task ?? rec.title ?? "").trim();
-    if (!text) continue;
+    if (!rec) return;
+    if (Array.isArray(rec.items)) {
+      for (const child of rec.items) pushEntry(child);
+      return;
+    }
+    if (Array.isArray(rec.tasks)) {
+      for (const child of rec.tasks) pushEntry(child);
+      return;
+    }
+    const text = String(rec.content ?? rec.subject ?? rec.step ?? rec.description ?? rec.task ?? rec.title ?? "").trim();
+    if (!text) return;
     const status = String(rec.status ?? "").toLowerCase();
     out.push({
       text,
-      done: status === "completed" || status === "done" || rec.completed === true,
+      done: status === "completed" || status === "done" || rec.completed === true || rec.done === true,
       active: status === "in_progress" || status === "active",
+    });
+  };
+
+  const todos = parseToolInputArray(inp.todos ?? inp.steps ?? inp.plan ?? inp.items ?? inp.tasks ?? inp.list ?? inp.phases);
+  if (todos && todos.length > 0) {
+    for (const raw of todos) pushEntry(raw);
+    return out;
+  }
+  const single = typeof inp.task === "string" ? inp.task.trim() : typeof inp.item === "string" ? inp.item.trim() : "";
+  if (single) {
+    out.push({
+      text: single,
+      done: op === "done" || op === "complete" || op === "completed",
+      active: op === "start" || op === "in_progress",
     });
   }
   return out;

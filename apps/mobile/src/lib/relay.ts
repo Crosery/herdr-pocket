@@ -405,7 +405,9 @@ class SocketLink implements Link {
       this.hb.onInboundActivity();
       let frame: ServerFrame;
       try {
-        frame = JSON.parse(String(ev.data)) as ServerFrame;
+        const parsed = JSON.parse(String(ev.data)) as unknown;
+        if (!parsed || typeof parsed !== "object") return;
+        frame = parsed as ServerFrame;
       } catch {
         return;
       }
@@ -500,7 +502,7 @@ class SocketLink implements Link {
   }
 
   private onFrame(f: ServerFrame) {
-    if (this.closed) return;
+    if (this.closed || !f || typeof f !== "object") return;
     switch (f.type) {
       case "welcome": {
         this.welcomed = true;

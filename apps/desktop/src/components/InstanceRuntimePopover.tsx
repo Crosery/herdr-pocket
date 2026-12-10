@@ -30,6 +30,7 @@ import {
   clientFallbackTodoStore,
   floatingDockStore,
   reconcileAgentTodoList,
+  selectClientFallbackTodoForAgent,
   selectFloatingOverlaySummary,
   toggleTuck,
   type AgentProcessInfo,
@@ -101,6 +102,7 @@ export function buildDynamicCapsuleFacets(input: {
   todoCompleted: number;
   todoTotal: number;
   todoInProgress: number;
+  todoPending?: number;
   subTotalCount: number;
   workingSubCount: number;
 }): DynamicCapsuleFacet[] {
@@ -111,8 +113,15 @@ export function buildDynamicCapsuleFacets(input: {
   const hasTodos = input.todoTotal > 0;
   const hasProcesses = input.processesCount > 0;
   const hasSubs = input.subTotalCount > 0;
-  const todoPct =
-    hasTodos ? Math.min(PERCENT_FULL, Math.round((input.todoCompleted / input.todoTotal) * PERCENT_FULL)) : 0;
+  const todoPending = input.todoPending;
+  const todoAllDone = hasTodos && todoPending === 0 && input.todoInProgress === 0;
+  const todoActiveTotal =
+    todoPending !== undefined ? input.todoCompleted + input.todoInProgress + todoPending : input.todoTotal;
+  const todoPct = todoAllDone
+    ? PERCENT_FULL
+    : todoActiveTotal > 0
+      ? Math.min(PERCENT_FULL, Math.round((input.todoCompleted / todoActiveTotal) * PERCENT_FULL))
+      : 0;
 
   const makePortFacet = (): DynamicCapsuleFacet => {
     const connecting = input.openingPort !== null;
@@ -437,7 +446,15 @@ export function InstanceRuntimePopoverContent({
   );
   const todoCompleted = todoList?.summary.completed ?? 0;
   const todoTotal = todoList?.summary.total ?? 0;
-  const todoPct = todoTotal > 0 ? Math.min(PERCENT_FULL, Math.round((todoCompleted / todoTotal) * PERCENT_FULL)) : 0;
+  const todoInProgress = todoList?.summary.inProgress ?? 0;
+  const todoPending = todoList?.summary.pending ?? 0;
+  const todoActiveTotal = todoCompleted + todoInProgress + todoPending;
+  const todoAllDone = todoTotal > 0 && todoPending === 0 && todoInProgress === 0;
+  const todoPct = todoAllDone
+    ? PERCENT_FULL
+    : todoActiveTotal > 0
+      ? Math.min(PERCENT_FULL, Math.round((todoCompleted / todoActiveTotal) * PERCENT_FULL))
+      : 0;
 
   const renderPortRow = (p: AgentListeningPort) => {
     const displayUrl = p.url || `http://localhost:${p.port}`;
@@ -970,7 +987,14 @@ export function InstanceRuntimePopover({
   const popId = useId();
 
   const floatingDockState = floatingDockStore.use((s) => s);
-  const storeFallbackTodo = clientFallbackTodoStore.use((s) => s.byAgent[agent.key] ?? null);
+  const exitedToShell = Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
+  const storeFallbackTodo = clientFallbackTodoStore.use((s) =>
+    selectClientFallbackTodoForAgent(s, agent.key, agent.sessionKey, {
+      harness: agent.harness,
+      isShell: Boolean(agent.isShell),
+      exitedToShell,
+    }),
+  );
   const overlaySummary = useMemo(
     () => selectFloatingOverlaySummary(floatingDockState, agent.key),
     [floatingDockState, agent.key],
@@ -1295,6 +1319,7 @@ export function InstanceRuntimePopover({
   const todoTotal = todoList?.summary.total ?? 0;
   const todoCompleted = todoList?.summary.completed ?? 0;
   const todoInProgress = todoList?.summary.inProgress ?? 0;
+  const todoPending = todoList?.summary.pending ?? 0;
   const hasPorts = ports.length > 0;
   const hasProcesses = processes.length > 0;
   const hasTodos = todoTotal > 0;
@@ -1310,10 +1335,11 @@ export function InstanceRuntimePopover({
         todoCompleted,
         todoTotal,
         todoInProgress,
+        todoPending,
         subTotalCount,
         workingSubCount: workingCount,
       }),
-    [ports, portOpenUi.openingPort, processes.length, todoCompleted, todoTotal, todoInProgress, subTotalCount, workingCount],
+    [ports, portOpenUi.openingPort, processes.length, todoCompleted, todoTotal, todoInProgress, todoPending, subTotalCount, workingCount],
   );
 
   const [displayedFacetKind, setDisplayedFacetKind] = useState<RuntimeTab | null>(

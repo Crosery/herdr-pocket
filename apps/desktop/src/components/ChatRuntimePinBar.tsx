@@ -1,10 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity,
   CheckCircle2,
   ChevronDown,
-  ChevronRight,
-  ChevronUp,
   Circle,
   ExternalLink,
   Loader2,
@@ -13,10 +10,10 @@ import {
 import type { Agent, ConvEvent } from "@herdr-pocket/protocol";
 import { rpcCall } from "../lib/relay";
 import { liveStore } from "../lib/store";
-import { requestOpenProcessDetail } from "./ProcessDetailModal";
 import {
   clientFallbackTodoStore,
   reconcileAgentTodoList,
+  selectClientFallbackTodoForAgent,
   type AgentProcessInfo,
   type AgentRuntimeInfo,
   type AgentTodoItem,
@@ -81,7 +78,9 @@ export function normalizeTodoStatus(raw: unknown): AgentTodoStatus {
     case "running":
     case "working":
     case "started":
+    case "doing":
       return "in_progress";
+    case "abandoned":
     case "cancelled":
     case "canceled":
     case "skipped":
@@ -95,8 +94,8 @@ export function normalizeTodoStatus(raw: unknown): AgentTodoStatus {
 
 function normalizeToolName(rawName: string): string {
   const trimmed = rawName.trim();
-  const tail = trimmed.split(/[:.]|__/).pop() ?? trimmed;
-  return tail.trim().toLowerCase();
+  const tail = trimmed.split(/[.:/]|__/).pop() ?? trimmed;
+  return tail.trim().toLowerCase().replace(/_/g, "");
 }
 
 function parseMaybeObject(input: unknown): Record<string, unknown> | unknown[] | null {
@@ -168,7 +167,7 @@ function parseMarkdownChecklist(rawMarkdown: string): AgentTodoItem[] {
   return out;
 }
 
-function parseStructuredTodoArray(rawList: unknown[], idPrefix: string): AgentTodoItem[] {
+function parseStructuredTodoArray(rawList: unknown[]): AgentTodoItem[] {
   const out: AgentTodoItem[] = [];
   for (let i = 0; i < rawList.length && out.length < MAX_FALLBACK_TODO_ITEMS; i += 1) {
     const entry = rawList[i];
@@ -176,19 +175,23 @@ function parseStructuredTodoArray(rawList: unknown[], idPrefix: string): AgentTo
     const rec = entry as Record<string, unknown>;
     const content =
       asNonEmptyString(rec.content) ??
-      asNonEmptyString(rec.title) ??
+      asNonEmptyString(rec.subject) ??
       asNonEmptyString(rec.step) ??
       asNonEmptyString(rec.description) ??
-      asNonEmptyString(rec.subject) ??
+      asNonEmptyString(rec.text) ??
+      asNonEmptyString(rec.title) ??
       asNonEmptyString(rec.task) ??
-      asNonEmptyString(rec.text);
+      asNonEmptyString(rec.name);
     if (!content) continue;
     const id =
       asNonEmptyString(rec.id) ??
-      (typeof rec.id === "number" ? String(rec.id) : undefined) ??
+      (typeof rec.id === "number" && Number.isSafeInteger(rec.id) ? String(rec.id) : undefined) ??
       asNonEmptyString(rec.taskId) ??
-      `${idPrefix}-${out.length + 1}`;
-    const status = normalizeTodoStatus(rec.status ?? (rec.done === true ? "completed" : undefined));
+      (typeof rec.taskId === "number" && Number.isSafeInteger(rec.taskId) ? String(rec.taskId) : undefined) ??
+      String(out.length + 1);
+    const status = normalizeTodoStatus(
+      rec.status ?? (rec.completed === true || rec.done === true ? "completed" : undefined),
+    );
     const priority = asNonEmptyString(rec.priority);
     const activeForm = asNonEmptyString(rec.activeForm) ?? asNonEmptyString(rec.active_form);
     out.push({
@@ -219,144 +222,287 @@ function extractTaskIdFromResult(output: string | undefined): string | undefined
       // fall through to regex match
     }
   }
-  const m = TASK_RESULT_ID_RE.exec(trimmed);
+  const m = /(?:Task\s*#|["'](?:id|taskId)["']\s*:\s*["']?)([\w-]+)/i.exec(trimmed) ?? TASK_RESULT_ID_RE.exec(trimmed);
   return m?.[1];
 }
 
+function extractOmpTodoItems(rec: Record<string, unknown>, startIndex = 0): AgentTodoItem[] {
+  const rawRows: unknown[] = [];
+  if (Array.isArray(rec.list)) {
+    for (const entry of rec.list) {
+      if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        const phaseRec = entry as Record<string, unknown>;
+        if (Array.isArray(phaseRec.items)) {
+          rawRows.push(...phaseRec.items);
+          continue;
+        }
+        if (Array.isArray(phaseRec.tasks)) {
+          rawRows.push(...phaseRec.tasks);
+          continue;
+        }
+      }
+      rawRows.push(entry);
+    }
+  } else if (Array.isArray(rec.phases)) {
+    for (const phase of rec.phases) {
+      if (phase && typeof phase === "object" && !Array.isArray(phase)) {
+        const phaseRec = phase as Record<string, unknown>;
+        if (Array.isArray(phaseRec.tasks)) rawRows.push(...phaseRec.tasks);
+        else if (Array.isArray(phaseRec.items)) rawRows.push(...phaseRec.items);
+      }
+    }
+  } else {
+    const flat = rec.items ?? rec.tasks ?? rec.todos;
+    if (Array.isArray(flat)) {
+      rawRows.push(...flat);
+    } else if (typeof rec.item === "string" || typeof rec.task === "string") {
+      rawRows.push(rec.item ?? rec.task);
+    }
+  }
+  const out: AgentTodoItem[] = [];
+  for (let i = 0; i < rawRows.length && out.length < MAX_FALLBACK_TODO_ITEMS; i += 1) {
+    const entry = rawRows[i];
+    if (typeof entry === "string") {
+      const content = entry.trim();
+      if (!content) continue;
+      out.push({ id: String(startIndex + out.length + 1), content, status: "pending" });
+      continue;
+    }
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const row = entry as Record<string, unknown>;
+    const content =
+      asNonEmptyString(row.content) ??
+      asNonEmptyString(row.subject) ??
+      asNonEmptyString(row.step) ??
+      asNonEmptyString(row.description) ??
+      asNonEmptyString(row.text) ??
+      asNonEmptyString(row.title) ??
+      asNonEmptyString(row.task) ??
+      asNonEmptyString(row.name);
+    if (!content) continue;
+    const id =
+      asNonEmptyString(row.id) ??
+      (typeof row.id === "number" && Number.isSafeInteger(row.id) ? String(row.id) : undefined) ??
+      asNonEmptyString(row.taskId) ??
+      (typeof row.taskId === "number" && Number.isSafeInteger(row.taskId) ? String(row.taskId) : undefined) ??
+      String(startIndex + out.length + 1);
+    const status = normalizeTodoStatus(row.status ?? (row.completed === true || row.done === true ? "completed" : undefined));
+    const priority = asNonEmptyString(row.priority);
+    const activeForm = asNonEmptyString(row.activeForm) ?? asNonEmptyString(row.active_form);
+    out.push({
+      id,
+      content,
+      status,
+      ...(priority ? { priority } : {}),
+      ...(activeForm ? { activeForm } : {}),
+    });
+  }
+  return out;
+}
+
+function collectOmpTodoTargets(rec: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  const push = (val: unknown) => {
+    const s = asNonEmptyString(val) ?? (typeof val === "number" && Number.isSafeInteger(val) ? String(val) : undefined);
+    if (s) out.push(s);
+  };
+  push(rec.task);
+  push(rec.id);
+  push(rec.taskId);
+  push(rec.item);
+  push(rec.content);
+  for (const arr of [rec.tasks, rec.items]) {
+    if (Array.isArray(arr)) {
+      for (const el of arr) {
+        if (typeof el === "string" || typeof el === "number") push(el);
+        else if (el && typeof el === "object") {
+          const r = el as Record<string, unknown>;
+          push(r.id ?? r.taskId ?? r.content ?? r.task ?? r.title);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function applyOmpTodoOpClient(current: readonly AgentTodoItem[], rec: Record<string, unknown>): AgentTodoItem[] | null {
+  const rawOp = (asNonEmptyString(rec.op) ?? "").toLowerCase();
+  const op = /([a-z_]+)$/.exec(rawOp)?.[1] ?? rawOp;
+  if (op === "view" || op === "list") return null;
+  if (op === "clear" || op === "reset") return [];
+  if (
+    op === "init" ||
+    op === "plan" ||
+    op === "set" ||
+    op === "replace" ||
+    (!op && (Array.isArray(rec.list) || Array.isArray(rec.phases) || Array.isArray(rec.items) || Array.isArray(rec.tasks) || Array.isArray(rec.todos)))
+  ) {
+    const hasContainer =
+      Array.isArray(rec.list) || Array.isArray(rec.phases) || Array.isArray(rec.items) || Array.isArray(rec.tasks) || Array.isArray(rec.todos);
+    const next = extractOmpTodoItems(rec, 0);
+    return hasContainer || next.length > 0 ? next : null;
+  }
+  if (op === "append" || op === "add") {
+    const added = extractOmpTodoItems(rec, current.length);
+    if (!added.length) return null;
+    const usedIds = new Set(current.map((t) => t.id));
+    let seq = current.length + 1;
+    const merged = current.slice();
+    for (const row of added) {
+      let id = row.id;
+      while (usedIds.has(id)) id = String(seq++);
+      usedIds.add(id);
+      if (merged.length < MAX_FALLBACK_TODO_ITEMS) merged.push({ ...row, id });
+    }
+    return merged;
+  }
+  const targets = collectOmpTodoTargets(rec);
+  if (!targets.length) return null;
+  const targetSet = new Set(targets.map((t) => t.toLowerCase()));
+  const matches = (t: AgentTodoItem) => targetSet.has(t.id.toLowerCase()) || targetSet.has(t.content.trim().toLowerCase());
+  if (op === "rm" || op === "remove" || op === "delete") {
+    return current.filter((t) => !matches(t));
+  }
+  let nextStatus: AgentTodoStatus | null = null;
+  if (op === "done" || op === "complete" || op === "completed" || op === "finish") nextStatus = "completed";
+  else if (op === "start" || op === "in_progress" || op === "begin") nextStatus = "in_progress";
+  else if (op === "drop" || op === "cancel" || op === "skip" || op === "abandon") nextStatus = "cancelled";
+  else if (op === "block" || op === "unblock" || op === "pending") nextStatus = "pending";
+  else if (op === "update") nextStatus = rec.status !== undefined ? normalizeTodoStatus(rec.status) : null;
+  else return null;
+
+  let changed = false;
+  const updated = current.map((t) => {
+    if (!matches(t)) return t;
+    changed = true;
+    const nextContent =
+      op === "update"
+        ? (asNonEmptyString(rec.content) ?? asNonEmptyString(rec.subject) ?? asNonEmptyString(rec.title) ?? t.content)
+        : t.content;
+    return { ...t, content: nextContent, ...(nextStatus ? { status: nextStatus } : {}) };
+  });
+  return changed ? updated : null;
+}
+
+function upsertTodoItemInPlace(list: AgentTodoItem[], next: AgentTodoItem): AgentTodoItem[] {
+  const idx = list.findIndex((it) => it.id === next.id);
+  if (idx >= 0) {
+    const out = list.slice();
+    out[idx] = next;
+    return out;
+  }
+  if (list.length >= MAX_FALLBACK_TODO_ITEMS) return list;
+  return [...list, next];
+}
+
 /**
- * Extracts a normalized `AgentTodoList` from ChatUI `ConvEvent[]` across all major harnesses:
- * - Claude Code `TodoWrite` / `todo_write` and incremental `TaskCreate` / `TaskUpdate`
- * - OpenCode `todowrite`
- * - Codex `update_plan`
- * - Antigravity `update_steps`
- * - Gemini CLI `write_todos`
- * - Cline / Roo Code Markdown `update_todo_list`
+ * Extracts a normalized `AgentTodoList` from ChatUI `ConvEvent[]` across all major harnesses,
+ * using the exact same unified ordered state machine as hostd `TodoProjection` so snapshots
+ * (`TodoWrite`/`update_steps`/`update_plan`/`write_todos`/`update_todo_list`) and incremental
+ * `TaskCreate`/`TaskUpdate` (including in-place edits and `status: "deleted"`) stay in 100% parity.
  */
 export function extractClientFallbackTodoList(
   events: readonly ConvEvent[],
   harness: string,
+  opts?: { preserveEmptyClear?: boolean },
 ): AgentTodoList | null {
   if (!Array.isArray(events) || events.length === 0) return null;
 
-  const resultByCallId = new Map<string, string>();
+  const resultByCallId = new Map<string, { output: string; isError: boolean }>();
   for (const ev of events) {
     if (ev.kind === "tool_result" && ev.call_id && typeof ev.output === "string") {
-      resultByCallId.set(ev.call_id, ev.output);
+      resultByCallId.set(ev.call_id, { output: ev.output, isError: Boolean(ev.is_error) });
     }
   }
 
-  let latestSnapshot: { items: AgentTodoItem[]; source: string; updatedAt: number; seq: number } | null = null;
-  const taskMap = new Map<string, AgentTodoItem>();
-  let taskOrder: string[] = [];
+  let currentItems: AgentTodoItem[] = [];
+  let hasTodoState = false;
+  let lastSource = "";
+  let lastTs = 0;
   let nextTaskSeq = 1;
-  let lastTaskSeq = -1;
-  let lastTaskTs = 0;
-  let lastTaskSource = "TaskCreate";
 
   for (let idx = 0; idx < events.length; idx += 1) {
     const ev = events[idx]!;
-    if (ev.kind !== "tool_call") continue;
+    if (ev.kind !== "tool_call" || ev.partial || ev.truncated) continue;
     const rawName = ev.name ?? "";
     const norm = normalizeToolName(rawName);
     const parsed = parseMaybeObject(ev.input);
 
-    // 1. Claude Code TodoWrite / todo_write / OpenCode todowrite
-    if (norm === "todowrite" || norm === "todo_write") {
-      const arr =
-        parseMaybeArray(parsed) ??
-        (parsed && !Array.isArray(parsed) ? parseMaybeArray((parsed as Record<string, unknown>).todos) : null);
-      if (arr) {
-        const items = parseStructuredTodoArray(arr, "todo");
-        latestSnapshot = {
-          items,
-          source: rawName.trim() || "TodoWrite",
-          updatedAt: ev.ts || 0,
-          seq: idx,
-        };
-      }
-      continue;
-    }
-
-    // 2. Codex update_plan
-    if (norm === "update_plan") {
-      const arr =
-        parseMaybeArray(parsed) ??
-        (parsed && !Array.isArray(parsed) ? parseMaybeArray((parsed as Record<string, unknown>).plan) : null);
-      if (arr) {
-        const items = parseStructuredTodoArray(arr, "plan");
-        latestSnapshot = {
-          items,
-          source: "update_plan",
-          updatedAt: ev.ts || 0,
-          seq: idx,
-        };
-      }
-      continue;
-    }
-
-    // 3. Antigravity update_steps (steps may arrive as an array or a JSON-encoded string)
-    if (norm === "update_steps") {
-      const arr =
-        parseMaybeArray(parsed) ??
-        (parsed && !Array.isArray(parsed) ? parseMaybeArray((parsed as Record<string, unknown>).steps) : null);
-      if (arr) {
-        const items = parseStructuredTodoArray(arr, "step");
-        latestSnapshot = {
-          items,
-          source: "update_steps",
-          updatedAt: ev.ts || 0,
-          seq: idx,
-        };
-      }
-      continue;
-    }
-
-    // 4. Gemini CLI write_todos
-    if (norm === "write_todos") {
-      const arr =
-        parseMaybeArray(parsed) ??
-        (parsed && !Array.isArray(parsed) ? parseMaybeArray((parsed as Record<string, unknown>).todos) : null);
-      if (arr) {
-        const items = parseStructuredTodoArray(arr, "gemini");
-        latestSnapshot = {
-          items,
-          source: "write_todos",
-          updatedAt: ev.ts || 0,
-          seq: idx,
-        };
-      }
-      continue;
-    }
-
-    // 5. Cline / Roo Code update_todo_list (Markdown string OR array / JSON-encoded array)
-    if (norm === "update_todo_list") {
-      let items: AgentTodoItem[] | null = null;
-      if (typeof ev.input === "string" && !parsed) {
-        items = parseMarkdownChecklist(ev.input);
-      } else if (parsed && !Array.isArray(parsed)) {
-        const todosVal = (parsed as Record<string, unknown>).todos;
-        const asArr = parseMaybeArray(todosVal);
-        if (asArr) {
-          items = parseStructuredTodoArray(asArr, "todo");
-        } else if (typeof todosVal === "string") {
-          items = parseMarkdownChecklist(todosVal);
+    // 0. OMP (oh-my-pi) stateful `todo` tool (`init`/`plan`/`append`/`start`/`done`/`drop`/`rm`/`clear`/`view`)
+    if (norm === "todo") {
+      if (parsed && !Array.isArray(parsed)) {
+        const nextItems = applyOmpTodoOpClient(currentItems, parsed as Record<string, unknown>);
+        if (nextItems !== null) {
+          currentItems = nextItems;
+          hasTodoState = true;
+          lastSource = rawName.trim() || "todo";
+          lastTs = ev.ts || lastTs;
         }
-      } else if (Array.isArray(parsed)) {
-        items = parseStructuredTodoArray(parsed, "todo");
-      }
-      if (items) {
-        latestSnapshot = {
-          items,
-          source: "update_todo_list",
-          updatedAt: ev.ts || 0,
-          seq: idx,
-        };
       }
       continue;
     }
 
-    // 6. Claude Code incremental TaskCreate / task_create
-    if (norm === "taskcreate" || norm === "task_create") {
+    // 1. Snapshot replacement tools: TodoWrite / update_plan / update_steps / write_todos / update_todo_list
+    if (
+      norm === "todowrite" ||
+      norm === "updateplan" ||
+      norm === "planupdate" ||
+      norm === "updatesteps" ||
+      norm === "writetodos" ||
+      norm === "updatetodolist"
+    ) {
+      let nextItems: AgentTodoItem[] | null = null;
+      if (norm === "updatetodolist") {
+        if (typeof ev.input === "string" && !parsed) {
+          nextItems = parseMarkdownChecklist(ev.input);
+        } else if (parsed && !Array.isArray(parsed)) {
+          const rec = parsed as Record<string, unknown>;
+          const todosVal = rec.todos ?? rec.plan ?? rec.steps ?? rec.items;
+          const asArr = parseMaybeArray(todosVal);
+          if (asArr) {
+            nextItems = parseStructuredTodoArray(asArr);
+          } else if (typeof todosVal === "string") {
+            nextItems = parseMarkdownChecklist(todosVal);
+          }
+        } else if (Array.isArray(parsed)) {
+          nextItems = parseStructuredTodoArray(parsed);
+        }
+      } else {
+        const rec = parsed && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+        const fieldVal =
+          norm === "updateplan" || norm === "planupdate"
+            ? (rec?.plan ?? rec?.todos ?? rec?.steps ?? rec?.items)
+            : norm === "updatesteps"
+              ? (rec?.steps ?? rec?.todos ?? rec?.plan ?? rec?.items)
+              : (rec?.todos ?? rec?.plan ?? rec?.steps ?? rec?.items);
+        const arr = parseMaybeArray(parsed) ?? parseMaybeArray(fieldVal);
+        if (arr) {
+          const parsedItems = parseStructuredTodoArray(arr);
+          if (arr.length === 0 || parsedItems.length > 0) {
+            nextItems = parsedItems;
+          }
+        }
+      }
+      if (nextItems !== null) {
+        currentItems = nextItems;
+        hasTodoState = true;
+        lastSource =
+          norm === "updateplan" || norm === "planupdate"
+            ? "update_plan"
+            : norm === "updatesteps"
+              ? "update_steps"
+              : norm === "writetodos"
+                ? "write_todos"
+                : norm === "updatetodolist"
+                  ? "update_todo_list"
+                  : rawName.trim() || "TodoWrite";
+        lastTs = ev.ts || lastTs;
+      }
+      continue;
+    }
+
+    // 2. Claude Code incremental TaskCreate / task_create
+    if (norm === "taskcreate") {
       if (!parsed || Array.isArray(parsed)) continue;
       const rec = parsed as Record<string, unknown>;
       const content =
@@ -370,7 +516,10 @@ export function extractClientFallbackTodoList(
         asNonEmptyString(rec.taskId) ??
         (typeof rec.id === "number" ? String(rec.id) : undefined) ??
         (typeof rec.taskId === "number" ? String(rec.taskId) : undefined);
-      const resultId = extractTaskIdFromResult(resultByCallId.get(ev.call_id));
+      const resEntry = ev.call_id ? resultByCallId.get(ev.call_id) : undefined;
+      if (!explicitId && resEntry?.isError) continue;
+      const resultId = resEntry ? extractTaskIdFromResult(resEntry.output) : undefined;
+      if (!explicitId && resEntry && !resultId) continue;
       const id = explicitId ?? resultId ?? String(nextTaskSeq);
       const numericId = Number.parseInt(id, 10);
       if (Number.isFinite(numericId) && numericId >= nextTaskSeq) {
@@ -381,22 +530,21 @@ export function extractClientFallbackTodoList(
       const priority = asNonEmptyString(rec.priority);
       const activeForm = asNonEmptyString(rec.activeForm) ?? asNonEmptyString(rec.active_form);
       const status = rec.status !== undefined ? normalizeTodoStatus(rec.status) : "pending";
-      if (!taskMap.has(id)) taskOrder.push(id);
-      taskMap.set(id, {
+      currentItems = upsertTodoItemInPlace(currentItems, {
         id,
         content,
         status,
         ...(priority ? { priority } : {}),
         ...(activeForm ? { activeForm } : {}),
       });
-      lastTaskSeq = idx;
-      lastTaskTs = ev.ts || lastTaskTs;
-      lastTaskSource = rawName.trim() || "TaskCreate";
+      hasTodoState = true;
+      lastTs = ev.ts || lastTs;
+      lastSource = rawName.trim() || "TaskCreate";
       continue;
     }
 
-    // 7. Claude Code incremental TaskUpdate / task_update
-    if (norm === "taskupdate" || norm === "task_update") {
+    // 3. Claude Code incremental TaskUpdate / task_update
+    if (norm === "taskupdate") {
       if (!parsed || Array.isArray(parsed)) continue;
       const rec = parsed as Record<string, unknown>;
       const id =
@@ -407,14 +555,13 @@ export function extractClientFallbackTodoList(
       if (!id) continue;
       const rawStatus = asNonEmptyString(rec.status)?.toLowerCase();
       if (rawStatus === "deleted" || rawStatus === "delete" || rawStatus === "removed") {
-        taskMap.delete(id);
-        taskOrder = taskOrder.filter((k) => k !== id);
-        lastTaskSeq = idx;
-        lastTaskTs = ev.ts || lastTaskTs;
-        lastTaskSource = rawName.trim() || "TaskUpdate";
+        currentItems = currentItems.filter((it) => it.id !== id);
+        hasTodoState = true;
+        lastTs = ev.ts || lastTs;
+        lastSource = rawName.trim() || "TaskUpdate";
         continue;
       }
-      const prev = taskMap.get(id);
+      const prev = currentItems.find((it) => it.id === id);
       const nextContent =
         asNonEmptyString(rec.subject) ??
         asNonEmptyString(rec.title) ??
@@ -424,39 +571,28 @@ export function extractClientFallbackTodoList(
       const nextStatus = rawStatus ? normalizeTodoStatus(rawStatus) : (prev?.status ?? "pending");
       const nextPriority = asNonEmptyString(rec.priority) ?? prev?.priority;
       const nextActiveForm = asNonEmptyString(rec.activeForm) ?? asNonEmptyString(rec.active_form) ?? prev?.activeForm;
-      if (!prev) taskOrder.push(id);
-      taskMap.set(id, {
+      currentItems = upsertTodoItemInPlace(currentItems, {
         id,
         content: nextContent,
         status: nextStatus,
         ...(nextPriority ? { priority: nextPriority } : {}),
         ...(nextActiveForm ? { activeForm: nextActiveForm } : {}),
       });
-      lastTaskSeq = idx;
-      lastTaskTs = ev.ts || lastTaskTs;
-      lastTaskSource = rawName.trim() || "TaskUpdate";
+      hasTodoState = true;
+      lastTs = ev.ts || lastTs;
+      lastSource = rawName.trim() || "TaskUpdate";
     }
   }
 
-  const incrementalItems: AgentTodoItem[] = [];
-  for (const id of taskOrder) {
-    const item = taskMap.get(id);
-    if (item) incrementalItems.push(item);
-    if (incrementalItems.length >= MAX_FALLBACK_TODO_ITEMS) break;
-  }
-
-  const useIncremental =
-    lastTaskSeq >= 0 && (!latestSnapshot || lastTaskSeq > latestSnapshot.seq);
-
-  const chosenItems = useIncremental ? incrementalItems : (latestSnapshot?.items ?? []);
-  if (chosenItems.length === 0) return null;
+  if (!hasTodoState) return null;
+  if (currentItems.length === 0 && !(opts?.preserveEmptyClear && lastTs > 0)) return null;
 
   return {
-    items: chosenItems,
-    source: useIncremental ? lastTaskSource : latestSnapshot!.source,
+    items: currentItems,
+    source: lastSource || "TodoWrite",
     harness: harness || "unknown",
-    updatedAt: useIncremental ? lastTaskTs : latestSnapshot!.updatedAt,
-    summary: summarizeTodoItems(chosenItems),
+    updatedAt: lastTs,
+    summary: summarizeTodoItems(currentItems),
   };
 }
 
@@ -653,49 +789,118 @@ export type ChatRuntimePinTab = "todos" | "processes";
  * Light/Dark design-token compliance.
  */
 const RUNTIME_PIN_FETCH_TIMEOUT_MS = 8_000;
+const DRAWER_OPEN_SETTLE_MS = 260;
+const DRAWER_CLOSE_SETTLE_MS = 200;
+
+export type PinBarRuntimeFetchReason = "revision" | "bootstrap_todo" | null;
+
+/**
+ * Decides whether `ChatRuntimePinBar` should issue an `agent.runtime` RPC:
+ * - Never fetches while the hosting tab is hidden (`visible === false`) or the host is offline.
+ * - Re-fetches on `runtimeRevision` bumps only when hostd omitted inline `agent.runtime` (large-fleet budget).
+ * - Otherwise runs at most ONE todo-history bootstrap fetch per `(agentKey, sessionKey)` when `todoList` is
+ *   still absent, preventing hidden-tab and per-tick `agent.runtime` RPC storms.
+ */
+export function shouldFetchPinBarRuntime(input: {
+  visible: boolean;
+  hostOnline: boolean;
+  hasSnapshotRuntime: boolean;
+  hasSnapshotTodoList: boolean;
+  runtimeRevision: number | undefined;
+  sessionKey: string | undefined;
+  isShell: boolean;
+  bootstrappedTodoScope: string | null;
+  currentScope: string;
+}): PinBarRuntimeFetchReason {
+  if (!input.visible || !input.hostOnline) return null;
+  if (!input.hasSnapshotRuntime && input.runtimeRevision !== undefined) {
+    return "revision";
+  }
+  if (
+    !input.hasSnapshotTodoList &&
+    Boolean(input.sessionKey) &&
+    !input.isShell &&
+    input.bootstrappedTodoScope !== input.currentScope
+  ) {
+    return "bootstrap_todo";
+  }
+  return null;
+}
 
 export function ChatRuntimePinBar({
   agent,
   fallbackTodoList,
   onOpenInspector,
   defaultExpanded,
+  visible = true,
 }: {
   agent: Agent;
   fallbackTodoList?: AgentTodoList | null;
   onOpenInspector?: (tab: ChatRuntimePinTab) => void;
   defaultExpanded?: boolean;
+  visible?: boolean;
 }) {
   const snapshotRuntime = (agent as AgentWithRuntime).runtime;
   const runtimeRevision = (agent as Agent & { runtimeRevision?: number }).runtimeRevision;
   const [fetchedRuntime, setFetchedRuntime] = useState<AgentRuntimeInfo | null>(null);
   const hostOnline = liveStore.use((s) => Boolean(s.devices[agent.deviceId]?.online));
-  const storeFallbackTodo = clientFallbackTodoStore.use((s) => s.byAgent[agent.key] ?? null);
-  const needsRuntimeFetch =
-    (!snapshotRuntime && runtimeRevision !== undefined) ||
-    (!snapshotRuntime?.todoList && Boolean(agent.sessionKey) && !agent.isShell);
+  const exitedToShell = Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
+  const storeFallbackTodo = clientFallbackTodoStore.use((s) =>
+    selectClientFallbackTodoForAgent(s, agent.key, agent.sessionKey, {
+      harness: agent.harness,
+      isShell: Boolean(agent.isShell),
+      exitedToShell,
+    }),
+  );
+  const runtimeScope = `${agent.key}\u0000${agent.sessionKey ?? ""}`;
+  const bootstrappedTodoScopeRef = useRef<string | null>(null);
+  const lastFetchedRevisionRef = useRef<string | null>(null);
 
   useEffect(() => {
     setFetchedRuntime(null);
+    bootstrappedTodoScopeRef.current = null;
+    lastFetchedRevisionRef.current = null;
   }, [agent.key, agent.sessionKey]);
+
+  const fetchReason = shouldFetchPinBarRuntime({
+    visible,
+    hostOnline,
+    hasSnapshotRuntime: Boolean(snapshotRuntime),
+    hasSnapshotTodoList: Boolean(snapshotRuntime?.todoList),
+    runtimeRevision,
+    sessionKey: agent.sessionKey,
+    isShell: Boolean(agent.isShell),
+    bootstrappedTodoScope: bootstrappedTodoScopeRef.current,
+    currentScope: runtimeScope,
+  });
 
   useEffect(() => {
     // Under large-fleet snapshot pressure, hostd omits inline `agent.runtime` and bumps `runtimeRevision`;
-    // also fetch once when a live session has processes but no inline `todoList` yet so hostd registers
-    // `runtimeDemand` and seeds historical todos without requiring the user to open the top popover first.
-    if (!hostOnline || !needsRuntimeFetch) return;
+    // also fetch at most once per visible session when inline `todoList` is still absent so hostd registers
+    // `runtimeDemand` and seeds historical todos without flooding background tabs or re-firing on process ticks.
+    if (!fetchReason) return;
+    const revKey = `${runtimeScope}\u0000${runtimeRevision ?? ""}`;
+    if (fetchReason === "revision" && lastFetchedRevisionRef.current === revKey) return;
+    if (fetchReason === "bootstrap_todo") {
+      bootstrappedTodoScopeRef.current = runtimeScope;
+    } else {
+      lastFetchedRevisionRef.current = revKey;
+    }
     let alive = true;
     void rpcCall(agent.deviceId, "agent.runtime", { agent: agent.key }, RUNTIME_PIN_FETCH_TIMEOUT_MS)
       .then((res) => {
         if (alive && res) setFetchedRuntime(res);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (alive && fetchReason === "bootstrap_todo" && bootstrappedTodoScopeRef.current === runtimeScope) {
+          bootstrappedTodoScopeRef.current = null;
+        }
+      });
     return () => {
       alive = false;
     };
-  }, [agent.deviceId, agent.key, agent.sessionKey, hostOnline, needsRuntimeFetch, runtimeRevision]);
+  }, [agent.deviceId, agent.key, fetchReason, runtimeRevision, runtimeScope]);
 
-  const effectiveRuntime = snapshotRuntime ?? fetchedRuntime ?? undefined;
-  const processes = effectiveRuntime?.processes ?? [];
   const todoList = useMemo(
     () =>
       reconcileAgentTodoList(
@@ -708,24 +913,42 @@ export function ChatRuntimePinBar({
   );
 
   const hasTodos = Boolean(todoList && todoList.items.length > 0);
-  const hasProcesses = processes.length > 0;
 
   const [expanded, setExpanded] = useState<boolean>(() =>
     defaultExpanded !== undefined ? defaultExpanded : readPinBarExpanded(agent.key),
   );
-  const [activeTab, setActiveTab] = useState<ChatRuntimePinTab>(() => (hasTodos ? "todos" : "processes"));
+  type DrawerPhase = "closed" | "opening" | "open" | "closing";
+  const [drawerPhase, setDrawerPhase] = useState<DrawerPhase>(() =>
+    (defaultExpanded !== undefined ? defaultExpanded : readPinBarExpanded(agent.key)) ? "open" : "closed",
+  );
+  const drawerRef = useRef<HTMLDivElement | null>(null);
+  const drawerSettleTimerRef = useRef<number | null>(null);
+
+  const clearDrawerSettleTimer = () => {
+    if (drawerSettleTimerRef.current !== null) {
+      window.clearTimeout(drawerSettleTimerRef.current);
+      drawerSettleTimerRef.current = null;
+    }
+  };
 
   useEffect(() => {
-    setExpanded(defaultExpanded !== undefined ? defaultExpanded : readPinBarExpanded(agent.key));
+    clearDrawerSettleTimer();
+    const nextExpanded = defaultExpanded !== undefined ? defaultExpanded : readPinBarExpanded(agent.key);
+    setExpanded(nextExpanded);
+    setDrawerPhase(nextExpanded ? "open" : "closed");
   }, [agent.key, defaultExpanded]);
 
+  useEffect(() => () => clearDrawerSettleTimer(), []);
+
   useEffect(() => {
-    if (activeTab === "todos" && !hasTodos && hasProcesses) {
-      setActiveTab("processes");
-    } else if (activeTab === "processes" && !hasProcesses && hasTodos) {
-      setActiveTab("todos");
+    if (drawerPhase !== "opening" && drawerPhase !== "open") return;
+    const drawer = drawerRef.current;
+    if (!drawer || drawer.scrollHeight <= drawer.clientHeight + 2) return;
+    const activeRow = drawer.querySelector<HTMLElement>(".rt-pin-todo-row.is-active");
+    if (activeRow && typeof activeRow.scrollIntoView === "function") {
+      activeRow.scrollIntoView({ block: "nearest" });
     }
-  }, [activeTab, hasProcesses, hasTodos]);
+  }, [drawerPhase, todoList]);
 
   const activeTodoHeadline = useMemo(() => {
     if (!todoList || todoList.items.length === 0) return "";
@@ -736,32 +959,97 @@ export function ChatRuntimePinBar({
     return "全部完成";
   }, [todoList]);
 
-  if (!hasTodos && !hasProcesses) return null;
-
-  const toggleExpanded = () => {
-    setExpanded((prev) => {
-      const next = !prev;
-      writePinBarExpanded(agent.key, next);
-      return next;
-    });
-  };
-
   const completed = todoList?.summary.completed ?? 0;
   const total = todoList?.summary.total ?? 0;
   const inProgressCount = todoList?.summary.inProgress ?? 0;
-  const allTodosDone = hasTodos && completed >= total;
+  const pendingCount = todoList?.summary.pending ?? 0;
+  const activeTotal = completed + inProgressCount + pendingCount;
+  const allTodosDone = hasTodos && pendingCount === 0 && inProgressCount === 0;
   const isLiveRunning = inProgressCount > 0;
   const isIndeterminateProgress = hasTodos && completed === 0 && isLiveRunning;
-  const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
+  const pct = allTodosDone
+    ? 100
+    : activeTotal > 0
+      ? Math.min(100, Math.round((completed / activeTotal) * 100))
+      : 0;
   const countSignature = `${completed}/${total}`;
   const headlineSignature = `${countSignature}:${activeTodoHeadline}`;
+
+  // Animate roll transitions only on genuine live updates after initial mount (never flash on cold tab mount).
+  const rollBaselineRef = useRef<{
+    agentKey: string;
+    count: string;
+    headline: string;
+    countChanged: boolean;
+    headlineChanged: boolean;
+  }>({
+    agentKey: agent.key,
+    count: countSignature,
+    headline: headlineSignature,
+    countChanged: false,
+    headlineChanged: false,
+  });
+  if (rollBaselineRef.current.agentKey !== agent.key) {
+    rollBaselineRef.current = {
+      agentKey: agent.key,
+      count: countSignature,
+      headline: headlineSignature,
+      countChanged: false,
+      headlineChanged: false,
+    };
+  } else {
+    if (rollBaselineRef.current.count !== countSignature) {
+      rollBaselineRef.current.count = countSignature;
+      rollBaselineRef.current.countChanged = true;
+    }
+    if (rollBaselineRef.current.headline !== headlineSignature) {
+      rollBaselineRef.current.headline = headlineSignature;
+      rollBaselineRef.current.headlineChanged = true;
+    }
+  }
+  const shouldRollCount = rollBaselineRef.current.countChanged;
+  const shouldRollHeadline = rollBaselineRef.current.headlineChanged;
+
+  // Bottom tray is strictly dedicated to the live task checklist; running processes live in the top rail.
+  if (!hasTodos || !todoList) return null;
+
+  const toggleExpanded = () => {
+    clearDrawerSettleTimer();
+    const next = !expanded;
+    setExpanded(next);
+    writePinBarExpanded(agent.key, next);
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+    if (next) {
+      if (reducedMotion) {
+        setDrawerPhase("open");
+      } else {
+        setDrawerPhase("opening");
+        drawerSettleTimerRef.current = window.setTimeout(() => {
+          drawerSettleTimerRef.current = null;
+          setDrawerPhase((cur) => (cur === "opening" ? "open" : cur));
+        }, DRAWER_OPEN_SETTLE_MS);
+      }
+    } else if (reducedMotion) {
+      setDrawerPhase("closed");
+    } else {
+      setDrawerPhase("closing");
+      drawerSettleTimerRef.current = window.setTimeout(() => {
+        drawerSettleTimerRef.current = null;
+        setDrawerPhase((cur) => (cur === "closing" ? "closed" : cur));
+      }, DRAWER_CLOSE_SETTLE_MS);
+    }
+  };
+
+  const showDrawer = drawerPhase !== "closed";
   const progressToneClass = allTodosDone ? " is-done" : isLiveRunning ? " is-live" : "";
   const progressIndeterminateClass = isIndeterminateProgress ? " is-indeterminate" : "";
 
   return (
     <section
       className={`rt-pin-wrap${expanded ? " is-expanded" : ""}${allTodosDone ? " is-all-done" : ""}${isLiveRunning ? " is-live" : ""}`}
-      aria-label="实例任务与进程状态条"
+      aria-label="实例任务清单状态条"
       data-testid="chat-runtime-pin-bar"
     >
       <div className="rt-pin-bar">
@@ -770,57 +1058,37 @@ export function ChatRuntimePinBar({
           className="rt-pin-trigger"
           aria-expanded={expanded}
           onClick={toggleExpanded}
-          title={expanded ? "收起任务与运行进程" : "展开查看任务清单与运行进程"}
+          title={expanded ? "收起任务清单" : "展开查看完整任务清单"}
         >
-          {hasTodos ? (
+          <span className={`rt-pin-pill is-todo${isLiveRunning ? " is-live" : allTodosDone ? " is-done" : ""}`}>
+            <RadialTodoRing
+              size={14}
+              pct={pct}
+              live={isLiveRunning}
+              done={allTodosDone}
+              indeterminate={isIndeterminateProgress}
+            />
+            <span className="rt-pin-label">任务</span>
+            <span className="rt-pin-roll-viewport mono num">
+              <span key={countSignature} className={`rt-pin-roll-item${shouldRollCount ? " is-rolling" : ""}`}>
+                {countSignature}
+              </span>
+            </span>
+          </span>
+          {activeTodoHeadline ? (
             <>
-              <span className={`rt-pin-pill is-todo${isLiveRunning ? " is-live" : allTodosDone ? " is-done" : ""}`}>
-                <RadialTodoRing
-                  size={14}
-                  pct={pct}
-                  live={isLiveRunning}
-                  done={allTodosDone}
-                  indeterminate={isIndeterminateProgress}
-                />
-                <span className="rt-pin-label">任务</span>
-                <span className="rt-pin-roll-viewport mono num">
-                  <span key={countSignature} className="rt-pin-roll-item">
-                    {countSignature}
-                  </span>
+              <span className="rt-pin-sep" aria-hidden>
+                ·
+              </span>
+              <span className="rt-pin-active rt-pin-roll-viewport" title={activeTodoHeadline}>
+                <span key={headlineSignature} className={`rt-pin-roll-item${shouldRollHeadline ? " is-rolling" : ""} truncate`}>
+                  {activeTodoHeadline}
                 </span>
               </span>
-              {activeTodoHeadline ? (
-                <>
-                  <span className="rt-pin-sep" aria-hidden>
-                    ·
-                  </span>
-                  <span className="rt-pin-active rt-pin-roll-viewport" title={activeTodoHeadline}>
-                    <span key={headlineSignature} className="rt-pin-roll-item truncate">
-                      {activeTodoHeadline}
-                    </span>
-                  </span>
-                </>
-              ) : null}
             </>
           ) : null}
 
-          {hasProcesses ? (
-            <span className={`rt-pin-pill is-proc is-running${hasTodos ? " is-subtle" : ""}`}>
-              <Activity size={11.5} className="rt-ic-live-proc" aria-hidden />
-              <span>进程</span>
-              <span className="rt-pin-roll-viewport mono num">
-                <span key={processes.length} className="rt-pin-roll-item">
-                  {processes.length}
-                </span>
-              </span>
-            </span>
-          ) : null}
-
-          {expanded ? (
-            <ChevronUp size={13} className="rt-pin-chev" aria-hidden />
-          ) : (
-            <ChevronDown size={13} className="rt-pin-chev" aria-hidden />
-          )}
+          <ChevronDown size={13} className={`rt-pin-chev${expanded ? " is-expanded" : ""}`} aria-hidden />
         </button>
 
         {onOpenInspector ? (
@@ -828,16 +1096,16 @@ export function ChatRuntimePinBar({
             <button
               type="button"
               className="rt-pin-open-btn"
-              title="在实例检查器中打开"
-              aria-label="在实例检查器中打开"
-              onClick={() => onOpenInspector(activeTab)}
+              title="在实例检查器中打开任务清单"
+              aria-label="在实例检查器中打开任务清单"
+              onClick={() => onOpenInspector("todos")}
             >
               <ExternalLink size={11} aria-hidden />
             </button>
           </div>
         ) : null}
 
-        {!expanded && hasTodos ? (
+        {!expanded ? (
           <span className="rt-pin-sr-meter" aria-hidden>
             <span
               className={`rt-pin-bar-progress-fill${progressToneClass}${progressIndeterminateClass}`}
@@ -847,53 +1115,44 @@ export function ChatRuntimePinBar({
         ) : null}
       </div>
 
-      {expanded ? (
-        <div className="rt-pin-drawer" data-testid="chat-runtime-pin-drawer">
+      {showDrawer ? (
+        <div
+          ref={drawerRef}
+          className={`rt-pin-drawer${drawerPhase === "opening" ? " is-opening" : drawerPhase === "closing" ? " is-closing" : ""}`}
+          data-testid="chat-runtime-pin-drawer"
+          onAnimationEnd={(e) => {
+            if (e.target !== e.currentTarget) return;
+            clearDrawerSettleTimer();
+            if (drawerPhase === "opening") setDrawerPhase("open");
+            else if (drawerPhase === "closing") setDrawerPhase("closed");
+          }}
+        >
           <div className="rt-pin-drawer-head">
-            <div className="rt-pin-tabs" role="tablist" aria-label="运行态面板切换">
-              {hasTodos ? (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === "todos"}
-                  className={`rt-pin-tab is-todo${activeTab === "todos" ? " is-active" : ""}${isLiveRunning ? " is-live" : allTodosDone ? " is-done" : ""}`}
-                  title={todoList?.source ? `任务清单（来源 ${todoList.source}）` : "任务清单"}
-                  onClick={() => setActiveTab("todos")}
-                >
-                  <span className={`rt-pin-progress-rail${progressToneClass}${progressIndeterminateClass}`} aria-hidden>
-                    <RadialTodoRing
-                      size={13}
-                      pct={pct}
-                      live={isLiveRunning}
-                      done={allTodosDone}
-                      indeterminate={isIndeterminateProgress}
+            <div className="rt-pin-tabs">
+              <div
+                className={`rt-pin-tab is-todo is-active${isLiveRunning ? " is-live" : allTodosDone ? " is-done" : ""}`}
+                title={todoList.source ? `任务清单（来源 ${todoList.source}）` : "任务清单"}
+              >
+                <span className={`rt-pin-progress-rail${progressToneClass}${progressIndeterminateClass}`} aria-hidden>
+                  <RadialTodoRing
+                    size={13}
+                    pct={pct}
+                    live={isLiveRunning}
+                    done={allTodosDone}
+                    indeterminate={isIndeterminateProgress}
+                  />
+                  <span className="rt-pin-sr-meter">
+                    <span
+                      className={`rt-pin-progress-fill${progressToneClass}${progressIndeterminateClass}`}
+                      style={isIndeterminateProgress ? undefined : { width: `${pct}%` }}
                     />
-                    <span className="rt-pin-sr-meter">
-                      <span
-                        className={`rt-pin-progress-fill${progressToneClass}${progressIndeterminateClass}`}
-                        style={isIndeterminateProgress ? undefined : { width: `${pct}%` }}
-                      />
-                    </span>
                   </span>
-                  <span>任务清单</span>
-                  <span className="rt-pin-tab-count mono num">
-                    {completed}/{total}
-                  </span>
-                </button>
-              ) : null}
-              {hasProcesses ? (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === "processes"}
-                  className={`rt-pin-tab is-proc is-running${activeTab === "processes" ? " is-active" : ""}`}
-                  onClick={() => setActiveTab("processes")}
-                >
-                  <Activity size={11.5} className="rt-ic-live-proc" aria-hidden />
-                  <span>运行进程</span>
-                  <span className="rt-pin-tab-count mono num">{processes.length}</span>
-                </button>
-              ) : null}
+                </span>
+                <span>任务清单</span>
+                <span className="rt-pin-tab-count mono num">
+                  {completed}/{total}
+                </span>
+              </div>
             </div>
             <div className="rt-pin-drawer-meta">
               {onOpenInspector ? (
@@ -901,7 +1160,7 @@ export function ChatRuntimePinBar({
                   type="button"
                   className="rt-pin-inspect-link"
                   title="在实例检查器中打开详细视图"
-                  onClick={() => onOpenInspector(activeTab)}
+                  onClick={() => onOpenInspector("todos")}
                 >
                   <ExternalLink size={11} aria-hidden />
                   <span>详细</span>
@@ -910,95 +1169,42 @@ export function ChatRuntimePinBar({
             </div>
           </div>
 
-          {activeTab === "todos" && todoList ? (
-            <div className="rt-pin-list" role="list" aria-label="任务清单">
-              {todoList.items.map((item) => (
-                <div
-                  key={item.id}
-                  role="listitem"
-                  className={`rt-pin-todo-row${
-                    item.status === "completed"
-                      ? " is-done"
-                      : item.status === "in_progress"
-                        ? " is-active"
-                        : item.status === "cancelled"
-                          ? " is-cancelled"
-                          : ""
-                  }`}
-                >
-                  {renderTodoStatusIcon(item.status)}
-                  <div className="rt-todo-copy">
-                    <span className="rt-todo-text">{item.content}</span>
-                    {item.status === "in_progress" && item.activeForm && item.activeForm !== item.content ? (
-                      <span className="rt-todo-active-form truncate" title={item.activeForm}>
-                        {item.activeForm}
-                      </span>
-                    ) : null}
-                  </div>
-                  {item.priority ? (
-                    <span
-                      className={`rt-todo-priority mono${
-                        /^high|p0|p1|urgent$/i.test(item.priority) ? " is-high" : ""
-                      }`}
-                    >
-                      {item.priority}
+          <div className="rt-pin-list" role="list" aria-label="任务清单">
+            {todoList.items.map((item) => (
+              <div
+                key={item.id}
+                role="listitem"
+                className={`rt-pin-todo-row${
+                  item.status === "completed"
+                    ? " is-done"
+                    : item.status === "in_progress"
+                      ? " is-active"
+                      : item.status === "cancelled"
+                        ? " is-cancelled"
+                        : ""
+                }`}
+              >
+                {renderTodoStatusIcon(item.status)}
+                <div className="rt-todo-copy">
+                  <span className="rt-todo-text">{item.content}</span>
+                  {item.status === "in_progress" && item.activeForm && item.activeForm !== item.content ? (
+                    <span className="rt-todo-active-form truncate" title={item.activeForm}>
+                      {item.activeForm}
                     </span>
                   ) : null}
                 </div>
-              ))}
-            </div>
-          ) : null}
-
-          {activeTab === "processes" && hasProcesses ? (
-            <div className="rt-pin-list" role="list" aria-label="运行中进程">
-              {processes.map((proc) => {
-                const elapsed = formatProcessElapsed(proc.elapsedSec);
-                const cpu = formatProcessCpu(proc.cpuPct);
-                const rss = formatProcessRss(proc.rssKb);
-                return (
-                  <button
-                    key={`${proc.pid}-${proc.ppid}`}
-                    type="button"
-                    role="listitem"
-                    className="rt-pin-proc-row is-clickable"
-                    title={`点击查看 ${proc.name}（PID ${proc.pid}）详细执行结果`}
-                    onClick={() => requestOpenProcessDetail(agent.key, proc)}
+                {item.priority ? (
+                  <span
+                    className={`rt-todo-priority mono${
+                      /^high|p0|p1|urgent$/i.test(item.priority) ? " is-high" : ""
+                    }`}
                   >
-                    <div className="rt-proc-top">
-                      <div className="rt-proc-ident">
-                        <span className="rt-proc-live-dot" aria-hidden />
-                        <span className="rt-proc-name truncate" title={proc.name}>
-                          {proc.name}
-                        </span>
-                        <span className="rt-proc-pid mono num">PID {proc.pid}</span>
-                        {proc.state ? <span className="rt-proc-state mono">{proc.state}</span> : null}
-                      </div>
-                      <div className="rt-proc-metrics mono num">
-                        {elapsed ? <span>{elapsed}</span> : null}
-                        {cpu ? <span>{cpu}</span> : null}
-                        {rss ? <span>{rss}</span> : null}
-                        <ChevronRight size={11.5} className="rt-proc-chev" aria-hidden />
-                      </div>
-                    </div>
-                    {proc.command ? (
-                      <div className="rt-proc-cmd mono truncate" title={proc.command}>
-                        {proc.command}
-                      </div>
-                    ) : null}
-                    {proc.ports && proc.ports.length > 0 ? (
-                      <div className="rt-proc-ports">
-                        {proc.ports.map((port) => (
-                          <span key={port} className="rt-proc-port-pill mono num">
-                            :{port}
-                          </span>
-                        ))}
-                      </div>
-                    ) : null}
-                  </button>
-                );
-              })}
-            </div>
-          ) : null}
+                    {item.priority}
+                  </span>
+                ) : null}
+              </div>
+            ))}
+          </div>
         </div>
       ) : null}
     </section>

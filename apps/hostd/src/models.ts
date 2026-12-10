@@ -509,6 +509,11 @@ async function cachedCliCatalog(
     cliCatalogInflight.set(key, p);
   }
 
+  // SWR: when a warm (expired) catalog is already cached, return it immediately while refreshing in the background.
+  if (cached && cached.models.length > 0 && (opts?.backgroundIfColdMs ?? 0) > 0) {
+    return cached.models;
+  }
+
   const budgetMs = opts?.backgroundIfColdMs ?? 0;
   if (budgetMs > 0) {
     let timer: NodeJS.Timeout | undefined;
@@ -574,10 +579,7 @@ function refreshOmpCatalogBackground(): Promise<AgentModelOption[]> {
 }
 
 async function getOmpCatalog(): Promise<AgentModelOption[]> {
-  const cached = cliCatalogCache.get("omp");
-  if (cached && Date.now() - cached.at < CATALOG_CACHE_MS) return cached.models;
-  const models = await refreshOmpCatalogBackground();
-  return models.length ? models : (cached?.models ?? []);
+  return cachedCliCatalog("omp", loadOmpCliCatalogOnce, { backgroundIfColdMs: 250 });
 }
 
 async function getPiCatalog(): Promise<AgentModelOption[]> {

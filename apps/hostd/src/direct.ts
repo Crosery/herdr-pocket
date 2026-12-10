@@ -32,6 +32,9 @@ import {
 } from "@herdr-pocket/protocol";
 import { WebSocket, WebSocketServer } from "ws";
 
+/** Maximum unredeemed single-use direct-link tickets retained in memory under reconnect storms. */
+export const MAX_PENDING_TICKETS = 256;
+
 /** RFC 8439 ChaCha20-Poly1305 from Node's crypto. */
 export const nodeAead: DirectAead = {
   seal(key, nonce, plain) {
@@ -310,9 +313,18 @@ export class DirectServer {
   /** A ticket for `deviceId` (the caller the relay authenticated). */
   offer(deviceId: string): DirectOffer {
     if (!this.port) throw new Error("direct links are off");
+    const now = Date.now();
+    for (const [k, v] of this.tickets) {
+      if (v.expiresAt <= now) this.tickets.delete(k);
+    }
+    while (this.tickets.size >= MAX_PENDING_TICKETS) {
+      const oldest = this.tickets.keys().next().value;
+      if (oldest === undefined) break;
+      this.tickets.delete(oldest);
+    }
     const ticket = randomBytes(16).toString("hex");
     const key = randomBytes(32);
-    const expiresAt = Date.now() + TICKET_MS;
+    const expiresAt = now + TICKET_MS;
     this.tickets.set(ticket, { deviceId, key, expiresAt });
     return { port: this.port, addrs: directAddrs(), ticket, key: key.toString("base64"), expiresAt };
   }

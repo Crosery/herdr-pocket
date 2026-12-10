@@ -61,13 +61,25 @@ export function truncate(s: string, max: number): { text: string; truncated: boo
   return { text: `${s.slice(0, max)}\n…（已截断，共 ${s.length} 字）`, truncated: true };
 }
 
-export function debounce(fn: () => void, ms: number): () => void {
+export function debounce(fn: () => void, ms: number, maxWaitMs?: number): () => void {
   let t: NodeJS.Timeout | null = null;
+  let maxTimer: NodeJS.Timeout | null = null;
+  const invoke = () => {
+    if (t) {
+      clearTimeout(t);
+      t = null;
+    }
+    if (maxTimer) {
+      clearTimeout(maxTimer);
+      maxTimer = null;
+    }
+    fn();
+  };
   return () => {
     if (t) clearTimeout(t);
-    t = setTimeout(() => {
-      t = null;
-      fn();
-    }, ms);
+    t = setTimeout(invoke, ms);
+    if (maxWaitMs !== undefined && maxWaitMs > ms && !maxTimer) {
+      maxTimer = setTimeout(invoke, maxWaitMs);
+    }
   };
 }

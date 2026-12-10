@@ -79,5 +79,7 @@ function isFile(p: string): boolean {
 
 /** A program name without its Windows extension: `claude.cmd` -> `claude`. */
 export function programName(file: string): string {
-  return file.replace(/\.(exe|cmd|bat|com)$/i, "");
+  return file
+    .replace(/^-(?=(?:sh|zsh|bash|fish|nu|pwsh|powershell)(?:\.(?:exe|cmd|bat|com))?$)/i, "")
+    .replace(/\.(exe|cmd|bat|com)$/i, "");
 }

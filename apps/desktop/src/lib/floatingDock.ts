@@ -459,9 +459,13 @@ export const CLIENT_FALLBACK_TODO_MAX_ENTRIES = 64;
 
 export interface ClientFallbackTodoState {
   byAgent: Record<string, AgentTodoList>;
+  sessionByAgent: Record<string, string>;
 }
 
-export const clientFallbackTodoStore = createStore<ClientFallbackTodoState>({ byAgent: {} });
+export const clientFallbackTodoStore = createStore<ClientFallbackTodoState>({
+  byAgent: {},
+  sessionByAgent: {},
+});
 
 /** Structural equality check preventing redundant store notifications on unchanged Todo lists. */
 export function areAgentTodoListsEqual(
@@ -499,58 +503,160 @@ export function areAgentTodoListsEqual(
 }
 
 /**
+ * Binds an agent's fallback Todo cache to its current `sessionKey`, clearing stale Todo lists
+ * immediately whenever a terminal restarts, exits to shell, or launches a fresh agent session.
+ */
+export function syncClientFallbackTodoScope(
+  agentKey: string | null | undefined,
+  sessionKey: string | null | undefined,
+): void {
+  const key = agentKey?.trim();
+  if (!key) return;
+  const scope = sessionKey?.trim() ?? "";
+  const state = clientFallbackTodoStore.get();
+  const prevScope = state.sessionByAgent[key] ?? "";
+  if (prevScope === scope) {
+    if (!scope && state.byAgent[key]) {
+      const nextByAgent = { ...state.byAgent };
+      delete nextByAgent[key];
+      clientFallbackTodoStore.set({ ...state, byAgent: nextByAgent });
+    }
+    return;
+  }
+  const nextByAgent = { ...state.byAgent };
+  delete nextByAgent[key];
+  const nextSessionByAgent = { ...state.sessionByAgent };
+  if (scope) {
+    nextSessionByAgent[key] = scope;
+  } else {
+    delete nextSessionByAgent[key];
+  }
+  clientFallbackTodoStore.set({
+    byAgent: nextByAgent,
+    sessionByAgent: nextSessionByAgent,
+  });
+}
+
+/** Explicitly clears any cached fallback Todo list and session binding for `agentKey`. */
+export function clearClientFallbackTodoList(agentKey: string | null | undefined): void {
+  const key = agentKey?.trim();
+  if (!key) return;
+  const state = clientFallbackTodoStore.get();
+  if (!(key in state.byAgent) && !(key in state.sessionByAgent)) return;
+  const nextByAgent = { ...state.byAgent };
+  const nextSessionByAgent = { ...state.sessionByAgent };
+  delete nextByAgent[key];
+  delete nextSessionByAgent[key];
+  clientFallbackTodoStore.set({
+    byAgent: nextByAgent,
+    sessionByAgent: nextSessionByAgent,
+  });
+}
+
+/**
+ * Selects the cached client fallback Todo list for `agentKey`, enforcing `sessionKey`, shell/exit,
+ * and harness isolation so stale Todo entries from a previous session never bleed across terminal
+ * restarts, exits to shell, or harness swaps (even before the new agent has a bound `sessionKey`).
+ */
+export function selectClientFallbackTodoForAgent(
+  state: ClientFallbackTodoState,
+  agentKey: string | null | undefined,
+  sessionKey?: string | null,
+  opts?: { harness?: string | null; isShell?: boolean; exitedToShell?: boolean },
+): AgentTodoList | null {
+  if (opts?.isShell || opts?.exitedToShell) return null;
+  const key = agentKey?.trim();
+  if (!key) return null;
+  const entry = state.byAgent[key];
+  if (!entry) return null;
+  const boundScope = state.sessionByAgent[key];
+  const targetScope = sessionKey?.trim() ?? "";
+  if (boundScope && boundScope !== targetScope) return null;
+  const targetHarness = opts?.harness?.trim().toLowerCase();
+  const entryHarness = entry.harness?.trim().toLowerCase();
+  if (targetHarness && entryHarness && entryHarness !== "unknown" && entryHarness !== targetHarness) {
+    return null;
+  }
+  return entry;
+}
+
+/**
  * Publishes the live ChatUI-extracted Todo list for an agent so the pane header capsule
  * (`InstanceRuntimePopover`) and bottom docked tray (`ChatRuntimePinBar`) stay in exact sync.
  */
 export function publishClientFallbackTodoList(
   agentKey: string | null | undefined,
   todoList: AgentTodoList | null | undefined,
+  sessionKey?: string | null,
 ): void {
   const key = agentKey?.trim();
   if (!key) return;
-  const prev = clientFallbackTodoStore.get().byAgent;
+  if (sessionKey !== undefined) {
+    syncClientFallbackTodoScope(key, sessionKey);
+  }
+  const state = clientFallbackTodoStore.get();
+  const prev = state.byAgent;
   const existing = prev[key];
-  if (!todoList || todoList.items.length === 0) {
+  const hasTimestampedClear = Boolean(
+    todoList && todoList.items.length === 0 && Number.isFinite(todoList.updatedAt) && todoList.updatedAt > 0,
+  );
+  if (!todoList || (todoList.items.length === 0 && !hasTimestampedClear)) {
     if (!existing) return;
     const next = { ...prev };
     delete next[key];
-    clientFallbackTodoStore.set({ byAgent: next });
+    clientFallbackTodoStore.set({ ...state, byAgent: next });
     return;
   }
   if (areAgentTodoListsEqual(existing, todoList)) return;
   const next: Record<string, AgentTodoList> = { ...prev, [key]: todoList };
+  const nextSessionByAgent = { ...state.sessionByAgent };
   const keys = Object.keys(next);
   if (keys.length > CLIENT_FALLBACK_TODO_MAX_ENTRIES) {
     const oldest = keys[0];
-    if (oldest && oldest !== key) delete next[oldest];
+    if (oldest && oldest !== key) {
+      delete next[oldest];
+      delete nextSessionByAgent[oldest];
+    }
   }
-  clientFallbackTodoStore.set({ byAgent: next });
+  clientFallbackTodoStore.set({ byAgent: next, sessionByAgent: nextSessionByAgent });
 }
 
 /**
  * Reconciles live RPC, agent snapshot, and client-stream fallback Todo lists deterministically
- * so the header capsule and bottom tray never disagree (e.g. `0/5` vs `1/5`).
- * Priority: freshest positive `updatedAt`; when timestamps tie or are absent, higher completed
- * then in-progress count wins; final tie-breaker preserves caller priority order.
+ * so the header capsule and bottom tray never disagree (e.g. `0/5` vs `1/5`) and newer explicit
+ * empty clears (`items: []` with `updatedAt > 0`) are never resurrected by stale snapshots.
+ * Priority: freshest positive `updatedAt`; when timestamps tie or are absent, non-empty beats
+ * empty and higher completed then in-progress count wins; final tie-breaker preserves caller order.
  */
 export function reconcileAgentTodoList(
   ...candidates: Array<AgentTodoList | null | undefined>
 ): AgentTodoList | null {
   let best: AgentTodoList | null = null;
   for (const cand of candidates) {
-    if (!cand || !Array.isArray(cand.items) || cand.items.length === 0) continue;
+    if (!cand || !Array.isArray(cand.items)) continue;
+    const candTs = Number.isFinite(cand.updatedAt) ? cand.updatedAt : 0;
+    if (cand.items.length === 0 && candTs <= 0) continue;
     if (!best) {
       best = cand;
       continue;
     }
-    const candTs = Number.isFinite(cand.updatedAt) ? cand.updatedAt : 0;
     const bestTs = Number.isFinite(best.updatedAt) ? best.updatedAt : 0;
     if (candTs > 0 && bestTs > 0 && candTs !== bestTs) {
       if (candTs > bestTs) best = cand;
       continue;
     }
-    // Same timestamp (or one source lacks a timestamp): prefer strictly more progressed state
-    // when both describe the same list length or when one has fresher progress.
+    if (candTs > 0 && bestTs <= 0) {
+      best = cand;
+      continue;
+    }
+    if (bestTs > 0 && candTs <= 0) {
+      continue;
+    }
+    if (cand.items.length === 0 || best.items.length === 0) {
+      if (cand.items.length > best.items.length) best = cand;
+      continue;
+    }
+    // Same timestamp (or both lack timestamps): prefer strictly more progressed state.
     if (cand.summary.completed !== best.summary.completed) {
       if (cand.summary.completed > best.summary.completed) best = cand;
       continue;
@@ -558,9 +664,6 @@ export function reconcileAgentTodoList(
     if (cand.summary.inProgress !== best.summary.inProgress) {
       if (cand.summary.inProgress > best.summary.inProgress) best = cand;
       continue;
-    }
-    if (candTs > bestTs) {
-      best = cand;
     }
   }
   return best;
@@ -574,6 +677,6 @@ export function resetFloatingDockForTest(): void {
     layersByAgent: {},
   };
   floatingDockStore.set(empty);
-  clientFallbackTodoStore.set({ byAgent: {} });
+  clientFallbackTodoStore.set({ byAgent: {}, sessionByAgent: {} });
   persistDockPrefs(empty);
 }

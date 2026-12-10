@@ -826,6 +826,11 @@ export function encodeFastPtyKeys(mappedKeys: readonly string[]): string | null 
   return seq;
 }
 
+const HC_RESYNC_DEBOUNCE_MS = 400;
+const HC_RESYNC_MAX_WAIT_MS = 1_200;
+const HC_IMMEDIATE_RESYNC_DELAY_MS = 25;
+const HC_TITLE_FLUSH_DEBOUNCE_MS = 1_500;
+
 /**
  * Bridges the herdr GUI runtime (herdr-core). Keeps one `hc connect` JSON-RPC
  * session open for live events and the full terminal list; uses the `hc` CLI
@@ -845,9 +850,9 @@ export class HcAdapter extends EventEmitter {
   private rpcCallsServed = 0;
   private stopped = false;
   private backoff = 1000;
-  private resync = debounce(() => void this.list(), 400);
+  private resync = debounce(() => void this.list(), HC_RESYNC_DEBOUNCE_MS, HC_RESYNC_MAX_WAIT_MS);
   private doneResyncTimer: NodeJS.Timeout | null = null;
-  private titleFlush = debounce(() => this.emit("change"), 1500);
+  private titleFlush = debounce(() => this.emit("change"), HC_TITLE_FLUSH_DEBOUNCE_MS);
   private timer: NodeJS.Timeout | null = null;
   /** Last line from the subscription; herdr-core sends a heartbeat every 15 s. */
   private lastLine = 0;
@@ -856,6 +861,11 @@ export class HcAdapter extends EventEmitter {
   private listInFlight: Promise<void> | null = null;
   private listQueued = false;
   private listTrailing: Promise<void> | null = null;
+  /**
+   * Tracks stale `herdr.seen` watermarks left on a terminal by a previous agent after a new agent
+   * launches inside the same terminal, so the new agent's turn-1 `done` is not swallowed as `idle`.
+   */
+  private ignoredStaleSeen = new Map<string, number>();
 
   private hcBin: string;
   private screens: HcScreens;
@@ -906,7 +916,7 @@ export class HcAdapter extends EventEmitter {
           } catch {
             return;
           }
-          if (msg?.id !== 0) return;
+          if (!msg || typeof msg !== "object" || msg.id !== 0) return;
           const r = msg.result ?? {};
           const version = typeof r.version === "string" ? r.version : undefined;
           if (version) this.version = version;
@@ -942,13 +952,13 @@ export class HcAdapter extends EventEmitter {
     this.screens.stop();
   }
 
-  /** Non-starvable immediate resync for `done` transitions so busy sibling events cannot delay them. */
+  /** Non-starvable immediate resync for critical lifecycle transitions (`done`, `finished`, agent exit/launch). */
   private scheduleImmediateResync(): void {
     if (this.doneResyncTimer || this.stopped) return;
     this.doneResyncTimer = setTimeout(() => {
       this.doneResyncTimer = null;
       if (!this.stopped) void this.list();
-    }, 25);
+    }, HC_IMMEDIATE_RESYNC_DELAY_MS);
     this.doneResyncTimer.unref?.();
   }
 
@@ -1021,6 +1031,7 @@ export class HcAdapter extends EventEmitter {
     } catch {
       return;
     }
+    if (!msg || typeof msg !== "object") return;
     if (typeof msg.id === "number" && this.waiting.has(msg.id)) {
       this.waiting.get(msg.id)!(msg);
       this.waiting.delete(msg.id);
@@ -1031,6 +1042,17 @@ export class HcAdapter extends EventEmitter {
       if (p.type === "doc") {
         this.emit("doc");
         this.resync();
+        return;
+      }
+      if (p.type === "finished") {
+        const addr = typeof p.terminal === "string" ? p.terminal : "";
+        if (addr) {
+          this.ignoredStaleSeen.delete(addr);
+          if (this.terminals.delete(addr)) {
+            this.emit("change");
+          }
+        }
+        this.scheduleImmediateResync();
         return;
       }
       const t = typeof p.terminal === "string" ? this.terminals.get(p.terminal) : undefined;
@@ -1052,11 +1074,21 @@ export class HcAdapter extends EventEmitter {
         }
         if (t) {
           // Applied at once: the phone must not wait for a full list. Only a change
-          // of state matters; the status message changes every few seconds.
+          // of state, agent presence (exit to shell / launch from shell), or app matters.
           const before = HcAdapter.status(t);
           const kindBefore = HcAdapter.statusKind(t);
           const noteBefore = HcAdapter.note(t);
+          const hadStatusBefore = Boolean(t.status);
+          const appBefore = t.status?.app ?? null;
           t.status = next;
+          const hasStatusAfter = Boolean(t.status);
+          const appAfter = t.status?.app ?? null;
+          if (hadStatusBefore !== hasStatusAfter || appBefore !== appAfter) {
+            t.status_ms = Date.now();
+            this.emit("change");
+            this.scheduleImmediateResync();
+            return;
+          }
           if (HcAdapter.status(t) === before) {
             // Same state; a new error, kind change, or question still has to reach the phone.
             if (HcAdapter.note(t) !== noteBefore || HcAdapter.statusKind(t) !== kindBefore) this.emit("change");
@@ -1221,7 +1253,7 @@ export class HcAdapter extends EventEmitter {
         } catch {
           return;
         }
-        if (typeof msg?.id === "number" && this.rpcWaiting.has(msg.id)) {
+        if (msg && typeof msg === "object" && typeof msg.id === "number" && this.rpcWaiting.has(msg.id)) {
           const cb = this.rpcWaiting.get(msg.id)!;
           this.rpcWaiting.delete(msg.id);
           if (this.rpcChild === child) this.rpcCallsServed += 1;
@@ -1297,6 +1329,7 @@ export class HcAdapter extends EventEmitter {
     if (!Number.isFinite(turn) || turn <= 0) return false;
     const t = this.terminals.get(address);
     if (!t) return false;
+    this.ignoredStaleSeen.delete(address);
     const prevSeen = parseFiniteSeen(t.labels);
     const nextSeen = prevSeen !== null ? Math.max(prevSeen, turn) : turn;
     const nextVal = String(nextSeen);
@@ -1326,9 +1359,49 @@ export class HcAdapter extends EventEmitter {
         typeof t.created_ms === "number" &&
         t.created_ms > prev.created_ms;
       if (!prev || isRecreated) {
+        this.ignoredStaleSeen.delete(t.address);
         next.set(t.address, t);
         continue;
       }
+      const prevPid = typeof prev.foreground?.pid === "number" ? prev.foreground.pid : undefined;
+      const nextPid = typeof t.foreground?.pid === "number" ? t.foreground.pid : undefined;
+      const pidChanged = prevPid !== undefined && nextPid !== undefined && prevPid !== nextPid;
+      const prevApp = prev.status?.app ?? null;
+      const nextApp = t.status?.app ?? null;
+      const appChanged = prevApp !== nextApp;
+      const prevSeenVal = parseFiniteSeen(prev.labels);
+      const nextSeenRaw = parseFiniteSeen(t.labels);
+      const isAgentReplaced =
+        appChanged ||
+        (pidChanged &&
+          ((typeof prev.turn === "number" && typeof t.turn === "number" && t.turn < prev.turn) ||
+            (prevApp !== null &&
+              nextApp !== null &&
+              prev.status?.state === "idle" &&
+              normalizeStatus(t.status?.state) === "done" &&
+              prevSeenVal !== null &&
+              typeof t.turn === "number" &&
+              t.turn <= prevSeenVal)));
+
+      if (isAgentReplaced) {
+        const staleSeen = prevSeenVal ?? nextSeenRaw ?? this.ignoredStaleSeen.get(t.address);
+        if (staleSeen !== undefined && staleSeen !== null) {
+          this.ignoredStaleSeen.set(t.address, staleSeen);
+        }
+        let cleanedLabels = t.labels;
+        if (cleanedLabels && "herdr.seen" in cleanedLabels) {
+          const copy = { ...cleanedLabels };
+          delete copy["herdr.seen"];
+          cleanedLabels = copy;
+        }
+        next.set(t.address, {
+          ...t,
+          ...(cleanedLabels !== undefined ? { labels: cleanedLabels } : {}),
+        });
+        continue;
+      }
+
+      const ignoredSeen = this.ignoredStaleSeen.get(t.address);
       let mergedTurn = t.turn;
       if (typeof prev.turn === "number" && Number.isFinite(prev.turn)) {
         if (typeof t.turn !== "number" || !Number.isFinite(t.turn)) {
@@ -1341,11 +1414,17 @@ export class HcAdapter extends EventEmitter {
       if (mergedLabels === undefined) {
         if (prev.labels !== undefined) mergedLabels = { ...prev.labels };
       } else {
-        const prevSeen = parseFiniteSeen(prev.labels);
-        if (prevSeen !== null) {
-          const nextSeen = parseFiniteSeen(mergedLabels);
-          if (nextSeen === null || nextSeen < prevSeen) {
-            mergedLabels = { ...mergedLabels, "herdr.seen": String(prevSeen) };
+        if (ignoredSeen !== undefined && nextSeenRaw === ignoredSeen) {
+          const copy = { ...mergedLabels };
+          delete copy["herdr.seen"];
+          mergedLabels = copy;
+        } else if (ignoredSeen !== undefined && nextSeenRaw !== null && nextSeenRaw !== ignoredSeen) {
+          this.ignoredStaleSeen.delete(t.address);
+        }
+        if (prevSeenVal !== null) {
+          const curSeen = parseFiniteSeen(mergedLabels);
+          if (curSeen === null || curSeen < prevSeenVal) {
+            mergedLabels = { ...mergedLabels, "herdr.seen": String(prevSeenVal) };
           }
         }
       }
@@ -1355,6 +1434,9 @@ export class HcAdapter extends EventEmitter {
         ...(mergedLabels !== undefined ? { labels: mergedLabels } : {}),
       };
       next.set(t.address, merged);
+    }
+    for (const addr of this.ignoredStaleSeen.keys()) {
+      if (!next.has(addr)) this.ignoredStaleSeen.delete(addr);
     }
     this.terminals = next;
     if (HcAdapter.terminalsSig(next) !== before) this.emit("change");
@@ -1442,9 +1524,9 @@ export class HcAdapter extends EventEmitter {
     const name = t.name?.trim() || meta?.name?.trim() || undefined;
     // Publish foreground PID for agents reporting status OR recognized coding-agent harnesses
     // (e.g. mcode/minimax, mimo/mimocode, zcode, reasonix) whose CLI lacks a built-in hc status hook,
-    // while never tagging shells or generic foreground shell commands like `git status`.
+    // while never tagging shells, exited-to-shell terminals, or generic foreground shell commands.
     const programPid =
-      (t.status || isKnownAgentHarness(harness)) && typeof t.foreground?.pid === "number"
+      !exitedToShell && (t.status || isKnownAgentHarness(harness)) && typeof t.foreground?.pid === "number"
         ? t.foreground.pid
         : undefined;
     const agent: Agent & { exitedToShell?: boolean } = {

@@ -2676,12 +2676,12 @@ export function AiBrowserTabPane({
         durationMs: Date.now() - startedAt,
       });
     } else {
-      setMarkupCaptureError("未能截取当前浏览器画面，请确认页面已加载后重试");
+      setMarkupCaptureError("当前暂无可截取的浏览器画面，请确认页面已加载后重试");
       trackBrowserToolAction({
         engine: cefTabRef.current ? "cef" : "cdp",
         tool: "markup",
-        phase: "error",
-        detail: "capture_failed",
+        phase: "warn",
+        detail: "capture_unavailable",
         durationMs: Date.now() - startedAt,
       });
     }
@@ -3552,11 +3552,11 @@ export function AiBrowserTabPane({
               size="sm"
               className="aib-icon-btn"
               active={effectiveMarkupActive}
-              disabled={!effectiveMarkupActive && !hasLiveSession && !onRequestMarkup}
+              disabled={!effectiveMarkupActive && !hasLiveSession && !cefTab}
               tooltip={
                 effectiveMarkupActive
                   ? "退出截图涂鸦标注"
-                  : !hasLiveSession && !onRequestMarkup
+                  : !hasLiveSession && !cefTab
                     ? "打开页面后可截图涂鸦标注"
                     : "截图涂鸦标注"
               }
@@ -4446,7 +4446,7 @@ export function AiBrowserTabPane({
                 type="button"
                 role="menuitem"
                 className={`aib-menu-item${effectiveMarkupActive ? " is-active" : ""}`}
-                disabled={!effectiveMarkupActive && !hasLiveSession && !onRequestMarkup}
+                disabled={!effectiveMarkupActive && !hasLiveSession && !cefTab}
                 onClick={() => {
                   setMorePos(null);
                   handleRequestMarkup();

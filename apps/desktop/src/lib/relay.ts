@@ -600,7 +600,9 @@ class SocketClient {
       if (this.ws !== ws || typeof ev.data !== "string") return;
       this.lastSeen = Date.now();
       try {
-        this.onFrame(JSON.parse(ev.data) as ServerFrame);
+        const parsed = JSON.parse(ev.data) as unknown;
+        if (!parsed || typeof parsed !== "object") return;
+        this.onFrame(parsed as ServerFrame);
       } catch {
         // ignore invalid json
       }
@@ -852,7 +854,8 @@ class SocketClient {
         const msg = JSON.parse(ev.data) as {
           type?: string;
           notice?: { id: string; kind?: string; title: string; body: string; verdict?: string; agent?: string };
-        };
+        } | null;
+        if (!msg || typeof msg !== "object") return;
         if (msg.type === "notice" && msg.notice && !this.seenNoticeIds.has(msg.notice.id)) {
           this.seenNoticeIds.add(msg.notice.id);
           if (this.seenNoticeIds.size > 100) {

@@ -53,6 +53,7 @@ export const LAUNCHERS: Array<LaunchOption & { argv: string[] }> = [
   { id: "iflow", label: "iFlow", argv: ["iflow"], takesTask: false },
   { id: "deveco", label: "DevEco Code", argv: ["deveco"], takesTask: false },
   { id: "cline", label: "Cline", argv: ["cline"], takesTask: false },
+  { id: "kodu", label: "Kodu", argv: ["kodu"], takesTask: false },
 ];
 
 /** Where each program was last found: launching by full path works whatever PATH the desktop app has. */

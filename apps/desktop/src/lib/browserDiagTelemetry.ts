@@ -81,7 +81,7 @@ export interface ToolActionSample {
     | "external"
     | "copy-url"
     | "repro";
-  phase: "start" | "ok" | "error";
+  phase: "start" | "ok" | "warn" | "error";
   detail?: string;
   durationMs?: number;
 }
@@ -395,7 +395,8 @@ export function trackBrowserCursorState(
 
 /** Records browser parity toolbar actions (`grab`, `annotate`, `markup`, `find`, `zoom`, `viewport`, `color-scheme`, `devtools`, `cookie`). */
 export function trackBrowserToolAction(data: ToolActionSample): void {
-  const level: "info" | "error" = data.phase === "error" ? "error" : "info";
+  const level: "info" | "warn" | "error" =
+    data.phase === "error" ? "error" : data.phase === "warn" ? "warn" : "info";
   const cleanDetail = data.detail ? redactDiagText(data.detail) : "";
   const dur = typeof data.durationMs === "number" ? ` (${Math.round(data.durationMs)}ms)` : "";
   const summary = `[${data.engine}] 工具 ${data.tool} · ${data.phase}${dur}${cleanDetail ? `：${cleanDetail}` : ""}`;

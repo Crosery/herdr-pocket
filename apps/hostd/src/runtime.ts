@@ -36,15 +36,21 @@ const obj = (v: unknown): Record<string, unknown> =>
 const str = (v: unknown) => (typeof v === "string" ? v.trim().slice(0, MAX_TEXT) : "");
 const taskId = (v: unknown) => (typeof v === "number" && Number.isSafeInteger(v) ? String(v) : str(v));
 const status = (v: unknown): AgentTodoItem["status"] => {
-  switch (str(v).toLowerCase().replace(/[ -]/g, "_")) {
+  switch (str(v).toLowerCase().replace(/[\s-]+/g, "_")) {
     case "in_progress":
+    case "inprogress":
     case "active":
     case "running":
+    case "working":
+    case "started":
     case "doing":
       return "in_progress";
     case "completed":
-    case "done":
     case "complete":
+    case "done":
+    case "finished":
+    case "resolved":
+    case "x":
       return "completed";
     case "abandoned":
     case "cancelled":
@@ -52,12 +58,143 @@ const status = (v: unknown): AgentTodoItem["status"] => {
     case "skipped":
     case "failed":
     case "aborted":
-    case "deleted":
       return "cancelled";
     default:
       return "pending";
   }
 };
+const isDeletedTaskStatus = (v: unknown): boolean => {
+  const norm = str(v).toLowerCase();
+  return norm === "deleted" || norm === "delete" || norm === "removed";
+};
+function upsertTodoItem(list: readonly AgentTodoItem[], next: AgentTodoItem): AgentTodoItem[] {
+  const idx = list.findIndex((t) => t.id === next.id);
+  if (idx >= 0) {
+    const out = list.slice();
+    out[idx] = next;
+    return out;
+  }
+  return [...list, next];
+}
+function extractOmpTodoItems(v: Record<string, unknown>, startIndex = 0): AgentTodoItem[] {
+  const rawRows: unknown[] = [];
+  if (Array.isArray(v.list)) {
+    for (const entry of v.list) {
+      if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        const rec = entry as Record<string, unknown>;
+        if (Array.isArray(rec.items)) {
+          rawRows.push(...rec.items);
+          continue;
+        }
+        if (Array.isArray(rec.tasks)) {
+          rawRows.push(...rec.tasks);
+          continue;
+        }
+      }
+      rawRows.push(entry);
+    }
+  } else if (Array.isArray(v.phases)) {
+    for (const phase of v.phases) {
+      if (phase && typeof phase === "object" && !Array.isArray(phase)) {
+        const rec = phase as Record<string, unknown>;
+        if (Array.isArray(rec.tasks)) rawRows.push(...rec.tasks);
+        else if (Array.isArray(rec.items)) rawRows.push(...rec.items);
+      }
+    }
+  } else {
+    const flat = v.items ?? v.tasks ?? v.todos;
+    if (Array.isArray(flat)) {
+      rawRows.push(...flat);
+    } else if (typeof v.item === "string" || typeof v.task === "string") {
+      rawRows.push(v.item ?? v.task);
+    }
+  }
+  const out: AgentTodoItem[] = [];
+  for (let i = 0; i < rawRows.length && out.length < MAX_ITEMS; i += 1) {
+    const parsed = item(rawRows[i], startIndex + out.length);
+    if (parsed) out.push(parsed);
+  }
+  return out;
+}
+function collectOmpTargets(v: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  const push = (val: unknown) => {
+    const s = taskId(val);
+    if (s) out.push(s);
+  };
+  push(v.task);
+  push(v.id);
+  push(v.taskId);
+  push(v.item);
+  push(v.content);
+  for (const arr of [v.tasks, v.items]) {
+    if (Array.isArray(arr)) {
+      for (const el of arr) {
+        if (typeof el === "string" || typeof el === "number") push(el);
+        else if (el && typeof el === "object") {
+          const r = el as Record<string, unknown>;
+          push(r.id ?? r.taskId ?? r.content ?? r.task ?? r.title);
+        }
+      }
+    }
+  }
+  return out;
+}
+function applyOmpTodoOp(current: readonly AgentTodoItem[], v: Record<string, unknown>): AgentTodoItem[] | null {
+  const rawOp = str(v.op).toLowerCase();
+  const op = /([a-z_]+)$/.exec(rawOp)?.[1] ?? rawOp;
+  if (op === "view" || op === "list") return null;
+  if (op === "clear" || op === "reset") return [];
+  if (
+    op === "init" ||
+    op === "plan" ||
+    op === "set" ||
+    op === "replace" ||
+    (!op && (Array.isArray(v.list) || Array.isArray(v.phases) || Array.isArray(v.items) || Array.isArray(v.tasks) || Array.isArray(v.todos)))
+  ) {
+    const hasContainer =
+      Array.isArray(v.list) || Array.isArray(v.phases) || Array.isArray(v.items) || Array.isArray(v.tasks) || Array.isArray(v.todos);
+    const next = extractOmpTodoItems(v, 0);
+    return hasContainer || next.length > 0 ? next : null;
+  }
+  if (op === "append" || op === "add") {
+    const added = extractOmpTodoItems(v, current.length);
+    if (!added.length) return null;
+    const usedIds = new Set(current.map((t) => t.id));
+    let seq = current.length + 1;
+    const merged = current.slice();
+    for (const row of added) {
+      let id = row.id;
+      while (usedIds.has(id)) id = String(seq++);
+      usedIds.add(id);
+      merged.push({ ...row, id });
+    }
+    return merged;
+  }
+  const targets = collectOmpTargets(v);
+  if (!targets.length) return null;
+  const targetSet = new Set(targets.map((t) => t.toLowerCase()));
+  const matches = (t: AgentTodoItem) => targetSet.has(t.id.toLowerCase()) || targetSet.has(t.content.trim().toLowerCase());
+  if (op === "rm" || op === "remove" || op === "delete") {
+    return current.filter((t) => !matches(t));
+  }
+  let nextStatus: AgentTodoItem["status"] | null = null;
+  if (op === "done" || op === "complete" || op === "completed" || op === "finish") nextStatus = "completed";
+  else if (op === "start" || op === "in_progress" || op === "begin") nextStatus = "in_progress";
+  else if (op === "drop" || op === "cancel" || op === "skip" || op === "abandon") nextStatus = "cancelled";
+  else if (op === "block" || op === "unblock" || op === "pending") nextStatus = "pending";
+  else if (op === "update") nextStatus = v.status !== undefined ? status(v.status) : null;
+  else return null;
+
+  let changed = false;
+  const updated = current.map((t) => {
+    if (!matches(t)) return t;
+    changed = true;
+    const nextContent = op === "update" ? str(v.content ?? v.subject ?? v.title) || t.content : t.content;
+    return { ...t, content: nextContent, ...(nextStatus ? { status: nextStatus } : {}) };
+  });
+  return changed ? updated : null;
+}
 function item(v: unknown, index: number): AgentTodoItem | null {
   const row = obj(v),
     content = str(
@@ -67,9 +204,9 @@ function item(v: unknown, index: number): AgentTodoItem | null {
   return {
     id: taskId(row.id ?? row.taskId) || String(index + 1),
     content,
-    status: status(row.status ?? (row.completed === true ? "completed" : undefined)),
+    status: status(row.status ?? (row.completed === true || row.done === true ? "completed" : undefined)),
     ...(str(row.priority) ? { priority: str(row.priority) } : {}),
-    ...(str(row.activeForm) ? { activeForm: str(row.activeForm) } : {}),
+    ...(str(row.activeForm ?? row.active_form) ? { activeForm: str(row.activeForm ?? row.active_form) } : {}),
   };
 }
 
@@ -97,10 +234,10 @@ export class TodoProjection {
       const id = /(?:Task\s*#|["'](?:id|taskId)["']\s*:\s*["']?)([\w-]+)/i.exec(ev.output)?.[1];
       if (ev.is_error || !id) return false;
       source = "TaskCreate";
-      items = [...(this.list?.items ?? []).filter((t) => t.id !== id), { ...created, id }];
+      items = upsertTodoItem(this.list?.items ?? [], { ...created, id });
     } else if (ev.kind === "tool_call") {
       source = ev.name;
-      const name = source.toLowerCase().split(/[.:/]/).pop()?.replace(/_/g, "");
+      const name = source.toLowerCase().split(/[.:/]|__/).pop()?.replace(/_/g, "");
       let input = ev.input;
       if (typeof input === "string") {
         try {
@@ -110,19 +247,38 @@ export class TodoProjection {
         }
       }
       const v = obj(input);
-      if (name === "taskcreate" || name === "taskupdate") {
-        const id = taskId(v.taskId ?? v.id),
-          prev = this.list?.items.find((t) => t.id === id);
-        const next = item({ ...prev, ...v, id, content: v.content ?? v.subject ?? prev?.content }, 0);
-        if (!next) return false;
-        if (!id) {
-          if (name !== "taskcreate") return false;
-          if (this.pendingCreates.size >= MAX_ITEMS)
-            this.pendingCreates.delete(this.pendingCreates.keys().next().value!);
-          this.pendingCreates.set(ev.call_id, next);
-          return false;
+      if (name === "todo") {
+        const nextItems = applyOmpTodoOp(this.list?.items ?? [], v);
+        if (!nextItems) return false;
+        items = nextItems;
+      } else if (name === "taskcreate" || name === "taskupdate") {
+        const id = taskId(v.taskId ?? v.id);
+        if (name === "taskupdate" && id && isDeletedTaskStatus(v.status)) {
+          items = (this.list?.items ?? []).filter((t) => t.id !== id);
+        } else {
+          const prev = id ? this.list?.items.find((t) => t.id === id) : undefined;
+          const next = item(
+            {
+              ...prev,
+              ...v,
+              id,
+              content: v.content ?? v.subject ?? v.title ?? prev?.content,
+              status: v.status !== undefined ? v.status : prev?.status,
+              priority: str(v.priority) || prev?.priority,
+              activeForm: str(v.activeForm ?? v.active_form) || prev?.activeForm,
+            },
+            0,
+          );
+          if (!next) return false;
+          if (!id) {
+            if (name !== "taskcreate") return false;
+            if (this.pendingCreates.size >= MAX_ITEMS)
+              this.pendingCreates.delete(this.pendingCreates.keys().next().value!);
+            this.pendingCreates.set(ev.call_id, next);
+            return false;
+          }
+          items = upsertTodoItem(this.list?.items ?? [], next);
         }
-        items = [...(this.list?.items ?? []).filter((t) => t.id !== id), next];
       } else {
         if (
           !["todowrite", "writetodos", "updateplan", "planupdate", "updatesteps", "updatetodolist"].includes(name ?? "")

@@ -1008,6 +1008,9 @@
 .rt-pin-roll-item {
   display: inline-block;
   max-width: 100%;
+}
+
+.rt-pin-roll-item.is-rolling {
   will-change: transform, opacity;
   animation: rtPinRollIn 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
@@ -1175,9 +1178,14 @@
 .rt-pin-chev {
   color: var(--muted);
   flex: none;
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms ease;
 }
 
-/* Float the expanded task/process drawer over chat text (T3Code/Codex/DeepSeek calm craft) */
+.rt-pin-chev.is-expanded {
+  transform: rotate(180deg);
+}
+
+/* Float the expanded full task checklist over chat text (silky GPU-composited unfold/fold, tasks-only) */
 .rt-pin-drawer {
   position: absolute;
   left: 0;
@@ -1187,7 +1195,7 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 184px;
+  max-height: min(480px, 60vh);
   overflow-x: hidden;
   overflow-y: auto;
   scrollbar-width: thin;
@@ -1199,8 +1207,18 @@
   min-width: 0;
   max-width: 100%;
   box-sizing: border-box;
-  will-change: transform, opacity;
-  animation: rtPinDrawerFloatUp 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transform-origin: bottom center;
+}
+
+.rt-pin-drawer.is-opening {
+  will-change: transform, opacity, clip-path;
+  animation: rtPinDrawerFloatUp 240ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+.rt-pin-drawer.is-closing {
+  pointer-events: none;
+  will-change: transform, opacity, clip-path;
+  animation: rtPinDrawerFoldDown 180ms cubic-bezier(0.4, 0, 1, 1) forwards;
 }
 
 .rt-pin-drawer::-webkit-scrollbar {
@@ -1221,10 +1239,25 @@
   from {
     opacity: 0;
     transform: translate3d(0, 10px, 0) scale(0.985);
+    clip-path: inset(100% 0% 0% 0% round 14px);
   }
   to {
     opacity: 1;
     transform: translate3d(0, 0, 0) scale(1);
+    clip-path: inset(0% 0% 0% 0% round 14px);
+  }
+}
+
+@keyframes rtPinDrawerFoldDown {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+    clip-path: inset(0% 0% 0% 0% round 14px);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.985);
+    clip-path: inset(100% 0% 0% 0% round 14px);
   }
 }
 
@@ -1821,6 +1854,7 @@
 @media (prefers-reduced-motion: reduce) {
   .rt-todo-ic.spin,
   .rt-todo-ic.is-active,
+  .rt-radial-spin-layer,
   .rt-todo-row.is-active::before,
   .rt-todo-row.is-active::after,
   .rt-pin-todo-row.is-active::before,
@@ -1832,7 +1866,10 @@
   .rt-ic-live-sub,
   .rt-proc-live-dot,
   .rt-pin-roll-item,
+  .rt-pin-roll-item.is-rolling,
   .rt-pin-drawer,
+  .rt-pin-drawer.is-opening,
+  .rt-pin-drawer.is-closing,
   .rt-pin-bar-progress-fill.is-live::after,
   .rt-pin-progress-fill.is-live::after,
   .rt-pin-bar-progress-fill.is-indeterminate,
@@ -1846,13 +1883,40 @@
   }
 }
 
+/* Keep active runtime work indicators alive while the window is visible (even after 45s user-idle
+   or side-by-side blur); still pause cleanly under hidden/minimized (data-idle), low-power (data-calm),
+   and prefers-reduced-motion: reduce. Keep ::before/::after outside :is() for macOS WebKit parity. */
+:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-radial-spin-layer,
+:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-spin,
+:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-todo-ic.spin,
+:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-todo-ic.is-active,
+:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-pill .spin,
+:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-ic-live-port,
+:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-ic-live-proc,
+:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-ic-live-sub,
+:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-proc-live-dot,
+:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .inst-dyn-live-dot,
+:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .inst-btn.port.is-connecting .spin,
+:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-todo-row.is-active::before,
+:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-todo-row.is-active::after,
+:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-todo-row.is-active::before,
+:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-todo-row.is-active::after,
+:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-bar-progress-fill.is-live::after,
+:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-progress-fill.is-live::after,
+:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-bar-progress-fill.is-indeterminate,
+:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .rt-pin-progress-fill.is-indeterminate {
+  animation-play-state: running !important;
+}
+
 html[data-app-focused="false"] .proc-modal-overlay,
 html[data-app-focused="false"] .proc-modal-card,
-html[data-app-focused="false"] .rt-pin-roll-item,
-html[data-app-focused="false"] .rt-pin-drawer,
+html[data-app-focused="false"] .rt-pin-roll-item.is-rolling,
+html[data-app-focused="false"] .rt-pin-drawer.is-opening,
+html[data-app-focused="false"] .rt-pin-drawer.is-closing,
 :root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .proc-modal-overlay,
 :root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .proc-modal-card,
-:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .rt-pin-roll-item,
-:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .rt-pin-drawer {
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .rt-pin-roll-item.is-rolling,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .rt-pin-drawer.is-opening,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .rt-pin-drawer.is-closing {
   animation: none !important;
 }

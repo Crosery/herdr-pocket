@@ -1041,7 +1041,7 @@ export function TutorialSandboxStage({
           <span>{currentView.actionHint}</span>
         </div>
 
-        <div className="tour-progress-dots" aria-hidden="true">
+        <div className="tour-progress-dots" role="group" aria-label="引导步骤进度">
           {Array.from({ length: totalSteps }, (_, idx) => (
             <button
               key={idx}

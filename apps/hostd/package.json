@@ -1,6 +1,6 @@
 {
   "name": "@herdr-pocket/hostd",
-  "version": "0.3.15",
+  "version": "0.3.16-beta.1",
   "license": "AGPL-3.0-only",
   "private": true,
   "type": "module",

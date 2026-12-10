@@ -64,7 +64,7 @@ import { createSessionPrefetcher } from "../lib/sessionEventsCache";
 const sidebarSessionPrefetcher = createSessionPrefetcher((deviceId, agentKey, limit) =>
   rpcCall(deviceId, "session.events", { agent: agentKey, limit }, 6_000),
 );
-const SIDEBAR_IDLE_PREWARM_LIMIT = 12;
+const SIDEBAR_IDLE_PREWARM_LIMIT = 32;
 const SIDEBAR_IDLE_PREWARM_DELAY_MS = 280;
 
 function scheduleSessionPrefetch(deviceId: string, agentKey: string, sessionKey: string | null | undefined): void {

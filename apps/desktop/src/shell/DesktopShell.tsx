@@ -1591,6 +1591,9 @@ export function DesktopShell({
           20_000,
         );
         const createRpcMs = (typeof performance !== "undefined" ? performance.now() : Date.now()) - createRpcT0;
+        if (!created || typeof created.agent !== "string" || !created.agent.trim()) {
+          throw new Error("agent_create_missing_agent");
+        }
         const resolvedWhere = matchedSpace?.name || spaceName || undefined;
         addOptimisticShell(created.agent, created.terminal, resolvedWhere, resolvedFolder || undefined);
         const resolvedSpaceId = created.space || spaceId;

@@ -5969,13 +5969,25 @@ export class DirectCipher {
   }
 }
 
-type TextCodecs = { TextEncoder?: new () => { encode(s: string): Uint8Array }; TextDecoder?: new () => { decode(b: Uint8Array): string } };
+type TextCodecs = {
+  TextEncoder?: new () => { encode(s: string): Uint8Array };
+  TextDecoder?: new (label?: string, options?: { fatal?: boolean }) => {
+    decode(b: Uint8Array, options?: { stream?: boolean }): string;
+  };
+};
 const codecs = globalThis as unknown as TextCodecs;
+
+/**
+ * Safari / WKWebView permanently trips a `RangeError: Bad value` once a single `TextDecoder`
+ * instance accumulates 2 GiB of decoded input. Rotate proactively every 256 MiB (1/8th ceiling).
+ */
+export const TEXT_DECODER_ROTATE_BYTES = 256 * 1024 * 1024;
 
 let cachedTextEncoderCtor: TextCodecs["TextEncoder"];
 let cachedTextEncoder: { encode(s: string): Uint8Array } | undefined;
 let cachedTextDecoderCtor: TextCodecs["TextDecoder"];
-let cachedTextDecoder: { decode(b: Uint8Array): string } | undefined;
+let cachedTextDecoder: { decode(b: Uint8Array, options?: { stream?: boolean }): string } | undefined;
+let cachedTextDecoderBytes = 0;
 
 /** UTF-8 bytes of a string (reuses a cached platform `TextEncoder` when available). */
 export function utf8Encode(s: string): Uint8Array {
@@ -6006,15 +6018,141 @@ export function utf8Encode(s: string): Uint8Array {
   return Uint8Array.from(out);
 }
 
-/** The string in UTF-8 bytes (reuses a cached platform `TextDecoder`, with WHATWG-safe fallback). */
+/**
+ * True when `b` does not end inside an incomplete trailing UTF-8 multibyte sequence,
+ * so a streaming `TextDecoder` has zero buffered lead bytes and can be rotated safely.
+ */
+export function endsOnCompleteUtf8Boundary(b: Uint8Array): boolean {
+  const len = b.length;
+  if (len === 0) return true;
+  const last = b[len - 1]!;
+  if (last < 0x80) return true;
+  let cont = 0;
+  let idx = len - 1;
+  while (idx >= 0 && cont < 3 && (b[idx]! & 0xc0) === 0x80) {
+    cont += 1;
+    idx -= 1;
+  }
+  if (idx < 0) return true; // stray continuation bytes only: invalid, never pending
+  const lead = b[idx]!;
+  if (lead >= 0xc2 && lead <= 0xdf) return cont >= 1;
+  if (lead >= 0xe0 && lead <= 0xef) {
+    if (cont === 0) return false;
+    const b1 = b[idx + 1]!;
+    const validB1 = lead === 0xe0 ? b1 >= 0xa0 && b1 <= 0xbf : lead === 0xed ? b1 >= 0x80 && b1 <= 0x9f : b1 >= 0x80 && b1 <= 0xbf;
+    return validB1 ? cont >= 2 : true;
+  }
+  if (lead >= 0xf0 && lead <= 0xf4) {
+    if (cont === 0) return false;
+    const b1 = b[idx + 1]!;
+    const validB1 = lead === 0xf0 ? b1 >= 0x90 && b1 <= 0xbf : lead === 0xf4 ? b1 >= 0x80 && b1 <= 0x8f : b1 >= 0x80 && b1 <= 0xbf;
+    return validB1 ? cont >= 3 : true;
+  }
+  return true;
+}
+
+/**
+ * Streaming UTF-8 decoder that rotates its underlying `TextDecoder` on clean UTF-8 boundaries
+ * once cumulative bytes reach `rotateBytes`, and auto-recovers from WebKit `RangeError` cliffs.
+ */
+export function createRotatingUtf8StreamDecoder(rotateBytes = TEXT_DECODER_ROTATE_BYTES): {
+  decode(chunk: Uint8Array): string;
+  reset(): void;
+} {
+  let decoder: { decode(b: Uint8Array, options?: { stream?: boolean }): string } | null = null;
+  let bytesDecoded = 0;
+  let pendingIncomplete = false;
+  const makeDecoder = () => {
+    const Ctor = codecs.TextDecoder;
+    if (!Ctor) return null;
+    try {
+      return new Ctor("utf-8", { fatal: false });
+    } catch {
+      return new Ctor();
+    }
+  };
+  return {
+    reset() {
+      decoder = null;
+      bytesDecoded = 0;
+      pendingIncomplete = false;
+    },
+    decode(chunk: Uint8Array): string {
+      if (chunk.byteLength === 0) return "";
+      if (!decoder) {
+        decoder = makeDecoder();
+        bytesDecoded = 0;
+        pendingIncomplete = false;
+      }
+      if (!decoder) {
+        return utf8Decode(chunk);
+      }
+      if (!pendingIncomplete && bytesDecoded + chunk.byteLength > rotateBytes) {
+        decoder = makeDecoder();
+        bytesDecoded = 0;
+        if (!decoder) return utf8Decode(chunk);
+      }
+      try {
+        const out = decoder.decode(chunk, { stream: true });
+        bytesDecoded += chunk.byteLength;
+        pendingIncomplete = !endsOnCompleteUtf8Boundary(chunk);
+        if (!pendingIncomplete && bytesDecoded >= rotateBytes) {
+          decoder = makeDecoder();
+          bytesDecoded = 0;
+        }
+        return out;
+      } catch {
+        decoder = makeDecoder();
+        bytesDecoded = 0;
+        pendingIncomplete = false;
+        if (decoder) {
+          try {
+            const out = decoder.decode(chunk, { stream: true });
+            bytesDecoded = chunk.byteLength;
+            pendingIncomplete = !endsOnCompleteUtf8Boundary(chunk);
+            return out;
+          } catch {
+            decoder = null;
+          }
+        }
+        return utf8Decode(chunk);
+      }
+    },
+  };
+}
+
+/** The string in UTF-8 bytes (reuses a rotating platform `TextDecoder`, with self-healing WHATWG-safe fallback). */
 export function utf8Decode(b: Uint8Array): string {
   const Ctor = codecs.TextDecoder;
   if (Ctor) {
-    if (Ctor !== cachedTextDecoderCtor || !cachedTextDecoder) {
+    if (
+      Ctor !== cachedTextDecoderCtor ||
+      !cachedTextDecoder ||
+      cachedTextDecoderBytes + b.byteLength > TEXT_DECODER_ROTATE_BYTES
+    ) {
       cachedTextDecoderCtor = Ctor;
       cachedTextDecoder = new Ctor();
+      cachedTextDecoderBytes = 0;
     }
-    return cachedTextDecoder.decode(b);
+    try {
+      const out = cachedTextDecoder.decode(b);
+      cachedTextDecoderBytes += b.byteLength;
+      return out;
+    } catch {
+      // Discard wedged decoder (e.g. WebKit 2 GiB cumulative RangeError cliff) and retry once on a fresh instance.
+      cachedTextDecoder = undefined;
+      cachedTextDecoderBytes = 0;
+      try {
+        const fresh = new Ctor();
+        const out = fresh.decode(b);
+        cachedTextDecoderCtor = Ctor;
+        cachedTextDecoder = fresh;
+        cachedTextDecoderBytes = b.byteLength;
+        return out;
+      } catch {
+        // Fall through to pure-JS WHATWG-safe UTF-8 decoder below.
+      }
+    }
   }
   let s = "";
   const chunk: number[] = [];

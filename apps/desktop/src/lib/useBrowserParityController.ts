@@ -1114,7 +1114,7 @@ export function useBrowserParityController(
       trackBrowserToolAction({ engine, tool: "markup", phase: "ok", durationMs: dur });
     } else {
       setMarkupCaptureError("未能截取当前浏览器画面，请确认页面已加载后重试");
-      trackBrowserToolAction({ engine, tool: "markup", phase: "error", detail: "capture_empty", durationMs: dur });
+      trackBrowserToolAction({ engine, tool: "markup", phase: "warn", detail: "capture_empty", durationMs: dur });
     }
   }, []);
 

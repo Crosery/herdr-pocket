@@ -84,7 +84,7 @@ import { getGitDiff, getGitLog, getGitStatus, gitCheckout, gitCommit, gitDiscard
 import { scanAgentSlashCommands } from "./slash.ts";
 import { askAgentBtw } from "./btw.ts";
 import { boundedMap, FS_READ_WIDTH } from "./boundedMap.ts";
-import { nativeTodoEvent, readOmpPlan } from "./nativeTodo.ts";
+import { nativeTodoEvent, readAntigravityLatestStepsEvent, readOmpPlan } from "./nativeTodo.ts";
 import { buildProcessTrees, inspectAgentProcessDetail, RuntimeSnapshotBudget, TodoProjection } from "./runtime.ts";
 import {
   PEER_INTERRUPT_MAX_ROUNDS,
@@ -344,6 +344,7 @@ const HERDR_WINDOW_CLOSED_BACKOFF_MS = 15_000;
 const HERDR_WORKSPACES_REFRESH_TTL_MS = 5_000;
 const APP_SPACES_READ_TTL_MS = 4_000;
 const AGENT_USAGE_READ_TTL_MS = 2_000;
+const AGENT_COMMANDS_READ_TTL_MS = 15_000;
 const SESSION_CHILDREN_READ_TTL_MS = 1_500;
 
 export class Host {
@@ -491,6 +492,7 @@ export class Host {
   private modelReads = new HotRead<AgentModelsResult>(MODEL_READ_TTL_MS);
   private appSpacesReads = new HotRead<Awaited<ReturnType<HerdrApp["spaces"]>>>(APP_SPACES_READ_TTL_MS);
   private usageReads = new HotRead<Awaited<ReturnType<typeof getAgentUsageReport>>>(AGENT_USAGE_READ_TTL_MS);
+  private commandsReads = new HotRead<Awaited<ReturnType<typeof scanAgentSlashCommands>>>(AGENT_COMMANDS_READ_TTL_MS);
   private childrenReads = new HotRead<Awaited<ReturnType<UnifloAdapter["children"]>>>(SESSION_CHILDREN_READ_TTL_MS);
   private appSpacesKey(): string {
     if (this.hc.terminals.size === 0) return "empty";
@@ -536,12 +538,46 @@ export class Host {
       const todo = this.todoFor(a);
       if (!todo || !a.sessionKey) return;
       const TODO_HISTORY_FETCH_LIMIT = 300;
+      const TODO_HISTORY_BACKFILL_MAX_PAGES = 8;
+      const canUseUniflo = this.sources.includes("uniflo");
       const [page, native] = await Promise.all([
-        this.sources.includes("uniflo") ? this.uniflo.events(a.sessionKey, TODO_HISTORY_FETCH_LIMIT).catch(() => undefined) : undefined,
-        /^(?:omp|pi):/.test(a.sessionKey) ? this.uniflo.sessionSourcePath(a.sessionKey).then(path => readOmpPlan(a.sessionKey!, path)).catch(() => undefined) : nativeTodoEvent(a.sessionKey),
+        canUseUniflo ? this.uniflo.events(a.sessionKey, TODO_HISTORY_FETCH_LIMIT).catch(() => undefined) : undefined,
+        /^(?:omp|pi):/.test(a.sessionKey)
+          ? this.uniflo.sessionSourcePath(a.sessionKey).then((path) => readOmpPlan(a.sessionKey!, path)).catch(() => undefined)
+          : nativeTodoEvent(a.sessionKey),
       ]);
       for (const ev of page?.events ?? []) todo.observe(ev);
       if (native) todo.observe(native);
+      if (!todo.list && canUseUniflo && page?.more && page.nextBefore) {
+        const olderPages: ConvEvent[][] = [];
+        let cursor: string | null = page.nextBefore;
+        for (let step = 0; step < TODO_HISTORY_BACKFILL_MAX_PAGES && cursor; step += 1) {
+          const older: { events: ConvEvent[]; more: boolean; nextBefore: string | null } | undefined = await this.uniflo
+            .events(a.sessionKey, TODO_HISTORY_FETCH_LIMIT, cursor)
+            .catch(() => undefined);
+          if (!older || older.events.length === 0) break;
+          olderPages.push(older.events);
+          const probe = new TodoProjection(a.sessionKey, a.harness);
+          for (let p = olderPages.length - 1; p >= 0; p -= 1) {
+            for (const ev of olderPages[p]!) probe.observe(ev);
+          }
+          if (probe.list) {
+            for (let p = olderPages.length - 1; p >= 0; p -= 1) {
+              for (const ev of olderPages[p]!) todo.observe(ev);
+            }
+            for (const ev of page.events) todo.observe(ev);
+            if (native) todo.observe(native);
+            break;
+          }
+          if (!older.more || !older.nextBefore || older.nextBefore === cursor) break;
+          cursor = older.nextBefore;
+        }
+      }
+      if (!todo.list && /^(?:antigravity|agy):/.test(a.sessionKey)) {
+        const sourcePath = await this.uniflo.sessionSourcePath(a.sessionKey).catch(() => undefined);
+        const tailSteps = await readAntigravityLatestStepsEvent(a.sessionKey, sourcePath).catch(() => undefined);
+        if (tailSteps) todo.observe(tailSteps);
+      }
     });
   }
   private async refreshRuntimeBackground() {
@@ -5070,7 +5106,9 @@ export class Host {
     },
     "agent.commands": async (p) => {
       const a = this.resolve(p.agent);
-      const commands = a.isShell ? [] : await scanAgentSlashCommands(a.harness, a.cwd);
+      if (a.isShell) return { harness: a.harness, commands: [] };
+      const cacheKey = `${a.harness}\0${a.cwd ?? ""}`;
+      const commands = await this.commandsReads.get(cacheKey, () => scanAgentSlashCommands(a.harness, a.cwd));
       return { harness: a.harness, commands };
     },
     "agent.usage": async (p) => {
@@ -5155,11 +5193,14 @@ export class Host {
     },
     "agent.runtime": async (p) => {
       const a = this.resolve(p.agent), identity = binding(a);
+      const beforeSig = JSON.stringify(this.runtimeView(a));
       this.runtimeDemand.add(identity);
       await Promise.all([this.refreshProcessViews(), this.readTodos(a)]);
-      if (binding(this.resolve(p.agent)) !== identity) throw new RpcFailure("not_found", "会话已更换");
-      this.publish();
-      return this.runtimeView(a);
+      const after = this.resolve(p.agent);
+      if (binding(after) !== identity) throw new RpcFailure("not_found", "会话已更换");
+      const view = this.runtimeView(after);
+      if (JSON.stringify(view) !== beforeSig) this.publish();
+      return view;
     },
     "agent.process.detail": async (p) => {
       const pid = typeof p.pid === "number" && Number.isSafeInteger(p.pid) ? p.pid : 0;
@@ -5198,23 +5239,35 @@ export class Host {
       });
     },
     "agent.models": async (p) => {
-      const a = this.resolve(p.agent), key = this.modelReadKey(a);
-      return this.modelReads.get(key, async () => {
-        const version = this.observedModels.version(a), selection = this.observedModels.selection(a);
-        let observed: { currentModel?: string; currentThinking?: string } = {};
-        const result = await getAgentModels(a, {
-          uniflo: this.uniflo, unifloReady: this.sources.includes("uniflo"),
-          currentModelOverride: selection?.currentModel, currentThinkingOverride: selection?.currentThinking,
-          readTerminalTail: () => this.readModelText(a), onObserved: (value) => { observed = value; },
-        });
-        if (this.modelReadKey(this.resolve(p.agent)) !== key) throw new RpcFailure("conflict", "模型状态已更新，请刷新");
-        if (version === this.observedModels.version(a) && this.observedModels.observe(a, observed, version)) this.publishNow();
-        const active = this.resolve(p.agent);
-        // The catalog can contain a plausible alias/default that is not the selected provider.
-        const rest = result.models.filter(m => m.id !== active.model).map(m => m.source === "current" ? { ...m, source: "catalog" as const } : m);
-        const current = active.model ? result.models.find(m => m.id === active.model) ?? { id: active.model, label: active.model } : undefined;
-        return { ...result, currentModel: active.model, currentThinking: active.thinkingLevel, models: current ? [{ ...current, source: "current" as const }, ...rest] : rest };
-      });
+      const readModelsOnce = async (allowRetry: boolean): Promise<AgentModelsResult> => {
+        const a = this.resolve(p.agent), key = this.modelReadKey(a);
+        try {
+          return await this.modelReads.get(key, async () => {
+            const version = this.observedModels.version(a), selection = this.observedModels.selection(a);
+            let observed: { currentModel?: string; currentThinking?: string } = {};
+            const result = await getAgentModels(a, {
+              uniflo: this.uniflo, unifloReady: this.sources.includes("uniflo"),
+              currentModelOverride: selection?.currentModel, currentThinkingOverride: selection?.currentThinking,
+              readTerminalTail: () => this.readModelText(a), onObserved: (value) => { observed = value; },
+            });
+            const after = this.resolve(p.agent);
+            if (binding(after) !== binding(a)) throw new RpcFailure("conflict", "模型状态已更新，请刷新");
+            if (this.modelReadKey(after) === key && version === this.observedModels.version(a) && this.observedModels.observe(a, observed, version)) this.publishNow();
+            const active = this.resolve(p.agent);
+            // The catalog can contain a plausible alias/default that is not the selected provider.
+            const rest = result.models.filter(m => m.id !== active.model).map(m => m.source === "current" ? { ...m, source: "catalog" as const } : m);
+            const current = active.model ? result.models.find(m => m.id === active.model) ?? { id: active.model, label: active.model } : undefined;
+            return { ...result, currentModel: active.model, currentThinking: active.thinkingLevel, models: current ? [{ ...current, source: "current" as const }, ...rest] : rest };
+          });
+        } catch (err) {
+          // Transient sessionKey/PID bind mid-fetch: retry once against the fresh agent binding before failing.
+          if (allowRetry && err instanceof RpcFailure && err.code === "conflict") {
+            return readModelsOnce(false);
+          }
+          throw err;
+        }
+      };
+      return readModelsOnce(true);
     },
     "agent.setModel": async (p) => {
       this.writable();

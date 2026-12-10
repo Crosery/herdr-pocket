@@ -421,14 +421,67 @@ describe("B-314-UI-01..03: Zero Horizontal Scrollbar, Top-Rail Live Icons & T3Co
     assert.match(expandedTodosHtml, /rt-radial-svg/, "drawer header must render left-side radial progress ring");
     assert.doesNotMatch(expandedTodosHtml, /class="rt-pin-drawer-source"/, "must not clutter drawer header with raw update_steps badge");
     assert.match(expandedTodosHtml, /title="任务清单（来源 update_steps）"/, "source metadata stays accessible in tooltip");
-    assert.match(expandedTodosHtml, /rt-ic-live-proc/, "process tab icon reflects active running processes");
+    assert.doesNotMatch(expandedTodosHtml, /运行进程/, "bottom tray is dedicated to tasks only; processes live in the top rail");
     assert.match(expandedTodosHtml, /rt-todo-ic is-active rt-pin-spin spin/, "expanded in-progress todo item icon must carry live GPU spin class");
 
     const procOnlyAgent = { ...agent, runtime: { processes: agent.runtime.processes } };
-    const expandedProcsHtml = renderToStaticMarkup(
+    const procOnlyPinHtml = renderToStaticMarkup(
       React.createElement(ChatRuntimePinBar, { agent: procOnlyAgent as never, defaultExpanded: true }),
     );
-    assert.match(expandedProcsHtml, /rt-proc-live-dot/, "running process row displays live sky status dot");
+    assert.equal(procOnlyPinHtml, "", "process-only agents must not show the bottom task tray");
+
+    const popMod = await import(path.join(REPO_ROOT, "apps/desktop/src/components/InstanceRuntimePopover.tsx"));
+    const expandedProcsHtml = renderToStaticMarkup(
+      React.createElement(popMod.InstanceRuntimePopoverContent, {
+        agent: procOnlyAgent as never,
+        activeTab: "processes",
+        onSelectTab: () => {},
+        onRefreshActiveTab: () => {},
+        refreshing: false,
+        ports: [],
+        portsLoading: false,
+        portsUnsupported: false,
+        portQuery: "",
+        onPortQueryChange: () => {},
+        portProtocolFilter: "all",
+        onPortProtocolFilterChange: () => {},
+        cwdGroupOpen: true,
+        onToggleCwdGroup: () => {},
+        isLocalHost: true,
+        portOpenUi: { port: null, phase: "idle" },
+        stoppingPort: null,
+        onOpenPreview: () => {},
+        onCopyUrl: () => {},
+        onStopPort: () => {},
+        processes: agent.runtime.processes as never,
+        procQuery: "",
+        onProcQueryChange: () => {},
+        runtimeLoading: false,
+        runtimeUnsupported: false,
+        todoList: null,
+        todoFilter: "all",
+        onTodoFilterChange: () => {},
+        subs: [],
+        filteredSubs: [],
+        subTotalCount: 0,
+        workingCount: 0,
+        subsLoading: false,
+        showSubsTab: false,
+        subQuery: "",
+        onSubQueryChange: () => {},
+        onlyWorking: false,
+        onToggleOnlyWorking: () => {},
+        expanded: new Set(),
+        childrenMap: {},
+        loadingMap: {},
+        now: Date.now(),
+        onToggleBranch: () => {},
+        onSelectSub: () => {},
+        onOpenAside: () => {},
+        closeMenu: () => {},
+      }),
+    );
+    assert.match(expandedProcsHtml, /rt-proc-live-dot/, "running process row displays live sky status dot in top inspector");
     assert.match(expandedProcsHtml, /class="rt-proc-cmd mono truncate"/, "long process command uses strict single-line ellipsis");
   });
 });

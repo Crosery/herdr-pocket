@@ -84,6 +84,7 @@ const TB_AUTO_NAME_RE = /^tb\d+$/;
 
 /** Returns the `hc` terminal ID when `agentKey` belongs to `${hostId}/hc:<tid>`, else null. */
 export function extractHcTerminalId(hostId: string, agentKey: string): string | null {
+  if (typeof hostId !== "string" || !hostId || typeof agentKey !== "string" || !agentKey) return null;
   const prefix = `${hostId}/hc:`;
   if (!agentKey.startsWith(prefix)) return null;
   const tid = agentKey.slice(prefix.length).trim();

@@ -3111,7 +3111,7 @@ function EmptyMain({ onNewTerminal, onNewAgent }: { onNewTerminal: () => void; o
 }
 
 const MAX_KEPT_AGENT_TABS = 64;
-export const MAX_HOT_MOUNTED_AGENT_TABS = 8;
+export const MAX_HOT_MOUNTED_AGENT_TABS = 10;
 export const MAX_HOT_MOUNTED_NON_AGENT_TABS = 6;
 const MAX_KEPT_NON_AGENT_TABS = 6;
 const MAX_PREWARMED_AGENT_TABS = 2;

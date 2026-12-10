@@ -120,11 +120,18 @@ export class DirectLink {
           : ArrayBuffer.isView(ev.data)
             ? new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength)
             : new Uint8Array(ev.data as ArrayBuffer);
-      const text = this.cipher.open(bytes);
+      let text: string | null;
+      try {
+        text = this.cipher.open(bytes);
+      } catch {
+        return this.close();
+      }
       if (text === null) return this.close();
       let f: Frame;
       try {
-        f = JSON.parse(text) as Frame;
+        const parsed = JSON.parse(text) as unknown;
+        if (!parsed || typeof parsed !== "object") return;
+        f = parsed as Frame;
       } catch {
         return;
       }
@@ -198,9 +205,10 @@ export class DirectLink {
           give(why);
         };
         ws.onmessage = (ev) => {
-          const text = typeof ev.data === "string" || !ev.data ? null : cipher.open(new Uint8Array(ev.data as ArrayBuffer));
           let f: Frame | null = null;
           try {
+            const text =
+              typeof ev.data === "string" || !ev.data ? null : cipher.open(new Uint8Array(ev.data as ArrayBuffer));
             f = text === null ? null : (JSON.parse(text) as Frame);
           } catch {
             f = null;
@@ -233,6 +241,7 @@ export class DirectLink {
   }
 
   private onFrame(f: Frame) {
+    if (!f || typeof f !== "object") return;
     const now = Date.now();
     if (f.type === "rpc_result" && f.id) {
       this.lastBidirectionalRxAt = now;
@@ -300,7 +309,7 @@ export class DirectLink {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         this.consecutiveTimeouts += 1;
-        const staleBidirectional = Date.now() - this.lastBidirectionalRxAt > PONG_WAIT_MS;
+        const staleBidirectional = Date.now() - this.lastBidirectionalRxAt > PING_EVERY_MS + PONG_WAIT_MS;
         reject(new DirectError("timeout", "电脑那边没有及时回应", true));
         if (this.consecutiveTimeouts >= TIMEOUT_EVICT_LIMIT || staleBidirectional) {
           this.close();

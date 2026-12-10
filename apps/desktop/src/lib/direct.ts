@@ -242,6 +242,9 @@ const PONG_WAIT_MS = 10_000;
 export const DIRECT_INDEPENDENT_FRESH_MS = 45_000;
 export const WEBRTC_PING_MS = 6_000;
 export const WEBRTC_PONG_WAIT_MS = 2_500;
+/** Full ping+pong silence window before an RPC timeout alone treats a direct link as bidirectionally stale. */
+export const WEBRTC_BIDIRECTIONAL_STALE_MS = WEBRTC_PING_MS + WEBRTC_PONG_WAIT_MS;
+export const WS_BIDIRECTIONAL_STALE_MS = PING_MS + PONG_WAIT_MS;
 export const WEBRTC_INTERACTIVE_FAILOVER_MS = 1_800;
 const PONG_DRAIN_GRACE_MS = 250;
 const MISSED_PONG_LIMIT = 2;
@@ -581,15 +584,16 @@ function dialCandidate(
 
     ws.onmessage = async (ev) => {
       if (settled) return;
-      const bytes = await rawToBytes(ev.data);
-      const text = bytes ? cipher.open(bytes) : null;
-      if (text === null) {
-        fail("bad encrypted welcome frame");
-        return;
-      }
       try {
-        const frame = JSON.parse(text) as { type?: string };
-        if (frame.type !== "welcome") {
+        const bytes = await rawToBytes(ev.data);
+        if (settled) return;
+        const text = bytes ? cipher.open(bytes) : null;
+        if (text === null) {
+          fail("bad encrypted welcome frame");
+          return;
+        }
+        const frame = JSON.parse(text) as { type?: string } | null;
+        if (!frame || typeof frame !== "object" || frame.type !== "welcome") {
           fail("unexpected first frame");
           return;
         }
@@ -597,8 +601,8 @@ function dialCandidate(
         clearTimeout(timer);
         ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
         resolve({ kind: "ws", ws, cipher, addr, port, displayAddr });
-      } catch {
-        fail("invalid welcome json");
+      } catch (err) {
+        fail(`welcome decode failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     };
     ws.onerror = () => fail(`connect error on ${displayAddr}`);
@@ -1618,13 +1622,19 @@ export class DirectLink {
     }
     this.rxChain = this.rxChain.then(async () => {
       if (this.closed) return;
-      const bytes = await rawToBytes(data);
-      if (!bytes) {
-        logger.warn("link.direct", `unexpected non-binary direct frame on ${this.displayAddr}`);
+      try {
+        const bytes = await rawToBytes(data);
+        if (this.closed) return;
+        if (!bytes) {
+          logger.warn("link.direct", `unexpected non-binary direct frame on ${this.displayAddr}`);
+          this.close();
+          return;
+        }
+        this.processWsBytes(bytes);
+      } catch (err) {
+        logger.warn("link.direct", `direct frame rx error on ${this.displayAddr}: ${String(err)}`);
         this.close();
-        return;
       }
-      this.processWsBytes(bytes);
     });
   }
 
@@ -1664,7 +1674,14 @@ export class DirectLink {
 
   private processWsBytes(bytes: Uint8Array): void {
     if (this.closed || !this.cipher) return;
-    const plain = this.cipher.openBytes(bytes);
+    let plain: Uint8Array | null;
+    try {
+      plain = this.cipher.openBytes(bytes);
+    } catch (err) {
+      logger.warn("link.direct", `cipher open threw on ${this.displayAddr}: ${String(err)}`);
+      this.close();
+      return;
+    }
     if (plain === null) {
       logger.warn("link.direct", `cipher open failed on ${this.displayAddr}`);
       this.close();
@@ -1681,7 +1698,9 @@ export class DirectLink {
     }
     let frame: ServerFrame;
     try {
-      frame = JSON.parse(utf8Decode(plain)) as ServerFrame;
+      const parsed = JSON.parse(utf8Decode(plain)) as unknown;
+      if (!parsed || typeof parsed !== "object") return;
+      frame = parsed as ServerFrame;
     } catch {
       return;
     }
@@ -1760,7 +1779,9 @@ export class DirectLink {
     if (!raw) return;
     let frame: Record<string, unknown>;
     try {
-      frame = JSON.parse(raw) as Record<string, unknown>;
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== "object") return;
+      frame = parsed as Record<string, unknown>;
     } catch {
       return;
     }
@@ -1795,7 +1816,9 @@ export class DirectLink {
       if (entry.received < entry.total) return;
       this.partials.delete(id);
       try {
-        frame = JSON.parse(entry.parts.join("")) as Record<string, unknown>;
+        const parsed = JSON.parse(entry.parts.join("")) as unknown;
+        if (!parsed || typeof parsed !== "object") return;
+        frame = parsed as Record<string, unknown>;
       } catch {
         return;
       }
@@ -1815,6 +1838,7 @@ export class DirectLink {
   }
 
   private onDecodedFrame(frame: ServerFrame): void {
+    if (!frame || typeof frame !== "object") return;
     const now = Date.now();
     this.lastRxAt = now;
 
@@ -2182,13 +2206,15 @@ export class DirectLink {
         }
         const isWebRtc = this.transportKind === "webrtc";
         const isInteractiveFast = WEBRTC_INTERACTIVE_INPUT_METHODS.has(method);
-        const pongWaitMs = isWebRtc ? WEBRTC_PONG_WAIT_MS : PONG_WAIT_MS;
-        const staleBidirectional = Date.now() - this.lastBidirectionalRxAt > pongWaitMs;
+        const bidirectionalStaleMs = isWebRtc ? WEBRTC_BIDIRECTIONAL_STALE_MS : WS_BIDIRECTIONAL_STALE_MS;
+        const staleBidirectional = Date.now() - this.lastBidirectionalRxAt > bidirectionalStaleMs;
         const noBidirectionalSinceStart = this.lastBidirectionalRxAt < startedAt;
         const buffered = this.getBufferedAmount();
         // On WebRTC P2P, a timed-out interactive fast-lane RPC (e.g. terminal.input) with zero
         // bidirectional replies since dispatch (silent NAT rebind / asymmetric UDP drop, buf=0B)
         // immediately evicts the stalled P2P link instead of stranding keystrokes for 15+ seconds.
+        // Non-interactive backend RPCs (e.g. session.events / agent.usage) probe liveness first
+        // instead of evicting a healthy P2P link just because the routine 6s ping hasn't fired yet.
         const interactiveWebRtcStall = isWebRtc && isInteractiveFast && (noBidirectionalSinceStart || buffered === 0);
         const shouldEvict =
           this.consecutiveTimeouts >= TIMEOUT_EVICT_LIMIT ||

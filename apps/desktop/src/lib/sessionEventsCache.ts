@@ -9,11 +9,38 @@
 
 import type { ConvEvent } from "@herdr-pocket/protocol";
 
-export const MAX_CACHED_SESSIONS = 24;
+export const MAX_CACHED_SESSIONS = 48;
 export const MAX_CACHED_EVENTS_PER_SESSION = 160;
 export const MAX_BACKGROUND_CACHED_SESSIONS = 12;
 export const PREFETCH_CONCURRENCY = 2;
 export const PREFETCH_TTL_MS = 20_000;
+export const INITIAL_EVENTS_FETCH_LIMIT = 200;
+export const INITIAL_LOADING_REVEAL_DELAY_MS = 180;
+const SWR_REVALIDATE_MIN_LIMIT = 80;
+
+/**
+ * Picks the initial `session.events` RPC window and replace policy on mount / session switch:
+ * - On an SWR cache hit for the same session (`hydratedFromSwr && !sessionSwitched`), matches the
+ *   hydrated tail length (clamped to `[80, MAX_CACHED_EVENTS_PER_SESSION]`) and merges instead of
+ *   forcing a 200-event full replacement so unchanged sessions perform zero re-folds and zero scroll jumps.
+ * - On cold loads or genuine session switches, fetches the full `INITIAL_EVENTS_FETCH_LIMIT` (200) window.
+ */
+export function resolveInitialSessionFetchOptions(input: {
+  sessionSwitched: boolean;
+  hydratedFromSwr: boolean;
+  cachedEventCount: number;
+}): { limit: number; forceReplace: boolean } {
+  if (input.hydratedFromSwr && !input.sessionSwitched && input.cachedEventCount > 0) {
+    return {
+      limit: Math.min(MAX_CACHED_EVENTS_PER_SESSION, Math.max(SWR_REVALIDATE_MIN_LIMIT, input.cachedEventCount)),
+      forceReplace: false,
+    };
+  }
+  return {
+    limit: INITIAL_EVENTS_FETCH_LIMIT,
+    forceReplace: input.sessionSwitched,
+  };
+}
 
 export interface CachedSessionEntry {
   agentKey: string;

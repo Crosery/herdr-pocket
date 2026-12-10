@@ -1280,7 +1280,15 @@ describe("4. InstanceRuntimePopover (4-tab + folding), ChatRuntimePinBar SSR & D
     assert.equal(readPinBarExpanded("host-a/hc:t1"), true);
     assert.ok(backing.get(CHAT_RUNTIME_PIN_STORAGE_KEY)?.includes("host-a/hc:t1"));
 
-    // Collapsed 1-line bar using fallbackTodoList (older host without agent.runtime)
+    // Process-only agent -> bottom tray stays hidden (processes live in the top segmented rail)
+    const procOnlyHtml = renderToStaticMarkup(
+      React.createElement(ChatRuntimePinBar, {
+        agent: makeAgent({ runtime: { processes: sampleProcs.slice(0, 2) } }),
+      }),
+    );
+    assert.equal(procOnlyHtml, "");
+
+    // Collapsed 1-line bar using fallbackTodoList (older host without agent.runtime); tasks-only (no process duplication)
     const collapsedHtml = renderToStaticMarkup(
       React.createElement(ChatRuntimePinBar, {
         agent: makeAgent({ runtime: { processes: sampleProcs.slice(0, 2) } }),
@@ -1294,11 +1302,10 @@ describe("4. InstanceRuntimePopover (4-tab + folding), ChatRuntimePinBar SSR & D
     assert.match(collapsedHtml, /任务/);
     assert.match(collapsedHtml, /1\/3/);
     assert.match(collapsedHtml, /Adding 4-tab inspector/);
-    assert.match(collapsedHtml, /进程/);
-    assert.match(collapsedHtml, />2</);
+    assert.doesNotMatch(collapsedHtml, /进程/);
     assertCleanPocketHtml(collapsedHtml, "ChatRuntimePinBar collapsed SSR");
 
-    // Expanded drawer with mini-tabs & checklist rows
+    // Expanded drawer shows full task checklist directly without process tab clutter
     const expandedHtml = renderToStaticMarkup(
       React.createElement(ChatRuntimePinBar, {
         agent: makeAgent({ runtime: { processes: sampleProcs.slice(0, 2), todoList: sampleTodoList } }),
@@ -1308,7 +1315,7 @@ describe("4. InstanceRuntimePopover (4-tab + folding), ChatRuntimePinBar SSR & D
     );
     assert.match(expandedHtml, /data-testid="chat-runtime-pin-drawer"/);
     assert.match(expandedHtml, /任务清单/);
-    assert.match(expandedHtml, /运行进程/);
+    assert.doesNotMatch(expandedHtml, /运行进程/);
     assert.match(expandedHtml, /Create floatingDock coordinator/);
     assert.match(expandedHtml, /Upgrade InstanceRuntimePopover/);
     assertCleanPocketHtml(expandedHtml, "ChatRuntimePinBar expanded SSR");
@@ -1318,7 +1325,7 @@ describe("4. InstanceRuntimePopover (4-tab + folding), ChatRuntimePinBar SSR & D
     const dockCss = readDesktopFile("src/styles/runtime-dock.css");
     assert.match(dockCss, /@container panehead \(max-width:\s*440px\)/);
     assert.match(dockCss, /height:\s*28px/);
-    assert.match(dockCss, /max-height:\s*184px/);
+    assert.match(dockCss, /max-height:\s*min\(480px,\s*60vh\)/);
     assert.equal(/#(?:[0-9a-f]{3}|[0-9a-f]{6})\b/i.test(dockCss), false, "runtime-dock.css must use semantic CSS tokens, zero hex literals");
 
     for (const rel of [

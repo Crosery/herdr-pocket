@@ -518,6 +518,18 @@ const FILE_TREE_FRESH_SWITCH_GRACE_MS = 2_000;
 export const FILE_TREE_SWR_CACHE_MAX = 128;
 /** Stale-while-revalidate window (ms) for instant 0 ms directory rendering before silent refresh. */
 export const FILE_TREE_SWR_TTL_MS = 60_000;
+/** Max directory nesting depth rendered by FileTree to guarantee zero RangeError stack overflow on symlink/malformed loops. */
+export const MAX_FILE_TREE_DEPTH = 32;
+
+export function canDescendFileTreeDir(
+  nextPath: string,
+  nextDepth: number,
+  ancestors: ReadonlySet<string>,
+): boolean {
+  if (nextDepth > MAX_FILE_TREE_DEPTH) return false;
+  const norm = normalizeRelWorkspacePath(nextPath);
+  return !ancestors.has(nextPath) && !ancestors.has(norm);
+}
 const AGENT_MISSING_ERR_RE = /找不到这个\s*agent|不在这台电脑上/i;
 const FS_MISSING_ERR_RE =
   /\bENOENT\b|没有这个文件或目录|没有这个目录|工作目录已经不在了|没有工作目录|no such file or directory/i;
@@ -1073,7 +1085,14 @@ export function FileTree({
     }
   };
 
-  const render = (path: string, depth: number): React.ReactNode => {
+  const render = (
+    path: string,
+    depth: number,
+    ancestors: ReadonlySet<string> = new Set([path, normalizeRelWorkspacePath(path)]),
+  ): React.ReactNode => {
+    if (depth > MAX_FILE_TREE_DEPTH) {
+      return <div className="tree-note" style={{ paddingLeft: 10 + depth * 14 }}>目录层级过深，已停止展开</div>;
+    }
     const l = lists[path];
     if (!l || l === "loading") return <div className="tree-note" style={{ paddingLeft: 10 + depth * 14 }}>读取中…</div>;
     if ("error" in l) {
@@ -1150,7 +1169,11 @@ export function FileTree({
                   )
                 ) : null}
               </div>
-              {isDir && expanded ? render(e.path, depth + 1) : null}
+              {isDir && expanded
+                ? canDescendFileTreeDir(e.path, depth + 1, ancestors)
+                  ? render(e.path, depth + 1, new Set([...ancestors, e.path, normalizeRelWorkspacePath(e.path)]))
+                  : <div className="tree-note" style={{ paddingLeft: 10 + (depth + 1) * 14 }}>已跳过循环或过深目录</div>
+                : null}
             </div>
           );
         })}

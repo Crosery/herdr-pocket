@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   DIRECT_PORTAL_FS_PREFIX,
+  utf8Decode,
   type BrowserCursorOverlay,
   type HostPortalCapabilities,
   type PortalFileTicket,
@@ -1819,7 +1820,6 @@ export function subscribePortalFrames(
   if (isLocalMacWindow && item?.windowId) {
     const windowId = item.windowId;
     const intervalMs = Math.max(2, Math.floor(1000 / fps));
-    const decoder = typeof TextDecoder !== "undefined" ? new TextDecoder() : null;
     let sinceSeq: string | undefined;
     let localSeq = 0;
     let lastIdleBeatAt = 0;
@@ -1854,7 +1854,7 @@ export function subscribePortalFrames(
           const status = bytes[0];
           const metaLen = view.getUint32(1, false);
           const metaEnd = Math.min(bytes.byteLength, 5 + metaLen);
-          const meta = decoder ? decoder.decode(bytes.subarray(5, metaEnd)) : "";
+          const meta = utf8Decode(bytes.subarray(5, metaEnd));
           const dims = /dims:(\d+)x(\d+)/.exec(meta);
           const cur = /cursor:([0-9.]+),([0-9.]+),([01])/.exec(meta);
           const seqMatch = /seq:(\d+)/.exec(meta);

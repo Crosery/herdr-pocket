@@ -398,29 +398,62 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return parts.join("");
 }
 
-const UTF8_DECODER: TextDecoder | null = (() => {
-  try {
-    return typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8") : null;
-  } catch {
-    return null;
-  }
-})();
+/** Rotate cached `TextDecoder` instances at 256 MiB to stay far below WebKit's 2 GiB cumulative RangeError cliff. */
+const MOBILE_TEXT_DECODER_ROTATE_BYTES = 256 * 1024 * 1024;
 
-const UTF8_FATAL_DECODER: TextDecoder | null = (() => {
-  try {
-    return typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8", { fatal: true }) : null;
-  } catch {
-    return null;
-  }
-})();
+interface RotatingMobileDecoder {
+  decode(bytes: Uint8Array): string | null;
+}
 
-const GB18030_DECODER: TextDecoder | null = (() => {
+function createRotatingMobileDecoder(label: string, fatal: boolean): RotatingMobileDecoder | null {
+  if (typeof TextDecoder === "undefined") return null;
+  let dec: TextDecoder | null;
   try {
-    return typeof TextDecoder !== "undefined" ? new TextDecoder("gb18030") : null;
+    dec = new TextDecoder(label, fatal ? { fatal: true } : undefined);
   } catch {
     return null;
   }
-})();
+  let bytesDecoded = 0;
+  const recreate = (): TextDecoder | null => {
+    try {
+      return new TextDecoder(label, fatal ? { fatal: true } : undefined);
+    } catch {
+      return null;
+    }
+  };
+  return {
+    decode(bytes: Uint8Array): string | null {
+      if (!dec || bytesDecoded + bytes.byteLength > MOBILE_TEXT_DECODER_ROTATE_BYTES) {
+        dec = recreate();
+        bytesDecoded = 0;
+      }
+      if (!dec) return null;
+      try {
+        const out = dec.decode(bytes);
+        bytesDecoded += bytes.byteLength;
+        return out;
+      } catch (err) {
+        // For fatal UTF-8 decoders, TypeError indicates genuinely invalid UTF-8 bytes; only RangeError is a wedged decoder.
+        if (fatal && err instanceof TypeError) return null;
+        dec = recreate();
+        bytesDecoded = 0;
+        if (!dec) return null;
+        try {
+          const out = dec.decode(bytes);
+          bytesDecoded = bytes.byteLength;
+          return out;
+        } catch {
+          dec = null;
+          return null;
+        }
+      }
+    },
+  };
+}
+
+const UTF8_DECODER = createRotatingMobileDecoder("utf-8", false);
+const UTF8_FATAL_DECODER = createRotatingMobileDecoder("utf-8", true);
+const GB18030_DECODER = createRotatingMobileDecoder("gb18030", false);
 
 function decodeUtf8Pure(bytes: Uint8Array, fatal: boolean): string | null {
   const parts: string[] = [];
@@ -509,17 +542,16 @@ function decodeUtf8Pure(bytes: Uint8Array, fatal: boolean): string | null {
 }
 
 export function decodeUtf8(bytes: Uint8Array): string {
-  if (UTF8_DECODER) return UTF8_DECODER.decode(bytes);
+  if (UTF8_DECODER) {
+    const out = UTF8_DECODER.decode(bytes);
+    if (out !== null) return out;
+  }
   return decodeUtf8Pure(bytes, false) ?? "";
 }
 
 function decodeUtf8Strict(bytes: Uint8Array): string | null {
   if (UTF8_FATAL_DECODER) {
-    try {
-      return UTF8_FATAL_DECODER.decode(bytes);
-    } catch {
-      return null;
-    }
+    return UTF8_FATAL_DECODER.decode(bytes);
   }
   return decodeUtf8Pure(bytes, true);
 }
@@ -2265,11 +2297,8 @@ function decodeByteSeq(bytes: number[]): string {
   const utf8 = decodeUtf8Strict(arr);
   if (utf8 !== null) return utf8;
   if (GB18030_DECODER) {
-    try {
-      return GB18030_DECODER.decode(arr);
-    } catch {
-      // fall back to latin1
-    }
+    const out = GB18030_DECODER.decode(arr);
+    if (out !== null) return out;
   }
   return decodeLatin1(arr);
 }

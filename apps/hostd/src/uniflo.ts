@@ -333,6 +333,24 @@ export function cleanEvent(e: ConvEvent & Record<string, unknown>): ConvEvent | 
 /** The longest tool output / string tool input the client gets; it shows a preview. */
 const TOOL_OUTPUT_MAX = 4000;
 const TOOL_INPUT_MAX = 4000;
+/** Higher structured-payload cap for Todo/plan tool calls so long multi-step checklists are never clipped mid-JSON. */
+const TODO_TOOL_INPUT_MAX = 64 * 1024;
+const TODO_TOOL_NAMES = new Set([
+  "todo",
+  "todowrite",
+  "writetodos",
+  "updateplan",
+  "planupdate",
+  "updatesteps",
+  "updatetodolist",
+  "taskcreate",
+  "taskupdate",
+]);
+function isTodoToolName(name: unknown): boolean {
+  if (typeof name !== "string") return false;
+  const norm = name.trim().toLowerCase().split(/[.:/]|__/).pop()?.replace(/_/g, "") ?? "";
+  return TODO_TOOL_NAMES.has(norm);
+}
 /** Maximum characters for a single conversation message sent to the client (surrogate-safe). */
 const MESSAGE_TEXT_MAX = 64_000;
 
@@ -363,9 +381,9 @@ export function clipCharsSafe(s: string, maxChars: number): { text: string; trun
   return { text: `${s.slice(0, end)}\n…`, truncated: true };
 }
 
-function clipToolInput(input: unknown): { value: unknown; truncated: boolean } {
+function clipToolInput(input: unknown, maxChars = TOOL_INPUT_MAX): { value: unknown; truncated: boolean } {
   if (typeof input === "string") {
-    const clipped = clipCharsSafe(input, TOOL_INPUT_MAX);
+    const clipped = clipCharsSafe(input, maxChars);
     return { value: clipped.text, truncated: clipped.truncated };
   }
   if (!input || typeof input !== "object" || Array.isArray(input)) {
@@ -375,9 +393,9 @@ function clipToolInput(input: unknown): { value: unknown; truncated: boolean } {
   const src = input as Record<string, unknown>;
   let copy: Record<string, unknown> | null = null;
   for (const [k, v] of Object.entries(src)) {
-    if (typeof v === "string" && v.length > TOOL_INPUT_MAX) {
+    if (typeof v === "string" && v.length > maxChars) {
       copy ??= { ...src };
-      copy[k] = clipCharsSafe(v, TOOL_INPUT_MAX).text;
+      copy[k] = clipCharsSafe(v, maxChars).text;
       truncated = true;
     }
   }
@@ -1055,7 +1073,8 @@ export function toConvEvent(raw: ConvEvent & Record<string, unknown>): ConvEvent
     return { ...out, output: clipped.text, truncated: true } as ConvEvent;
   }
   if (e.kind === "tool_call" && e.input !== undefined) {
-    const clipped = clipToolInput(e.input);
+    const maxChars = isTodoToolName(e.name) ? TODO_TOOL_INPUT_MAX : TOOL_INPUT_MAX;
+    const clipped = clipToolInput(e.input, maxChars);
     if (clipped.truncated) {
       return { ...out, input: clipped.value, truncated: true } as ConvEvent;
     }
@@ -1927,8 +1946,16 @@ export class UnifloAdapter {
           }
         }
       }
-      if (e && (e.kind === "tool_call" || e.kind === "tool_result" || e.kind === "turn_end" || (e.kind === "system" && e.subtype === "model_switch")) && this.onLiveToolCall) {
-        this.onLiveToolCall(eventSession, e);
+      const hookEvent = e ?? (needsToolHook && this.onLiveToolCall ? toConvEvent(j.event) : null);
+      if (
+        hookEvent &&
+        (hookEvent.kind === "tool_call" ||
+          hookEvent.kind === "tool_result" ||
+          hookEvent.kind === "turn_end" ||
+          (hookEvent.kind === "system" && hookEvent.subtype === "model_switch")) &&
+        this.onLiveToolCall
+      ) {
+        this.onLiveToolCall(eventSession, hookEvent);
       }
       if (targets.size) {
         for (const fn of [...targets]) fn(e ?? null);
@@ -3369,15 +3396,17 @@ export class UnifloAdapter {
         return cached.result;
       }
       // Reuse a fresh superset page (e.g. cached limit=200 serving a limit=80 or limit=120 request)
+      // or a complete page (`more === false`) serving a larger limit (e.g. readTodos limit=300)
       // without hitting HTTP or re-hydrating Antigravity transcripts from disk.
-      const prefix = `${sessionKey}\0`;
-      for (const [k, entry] of this.eventsCache) {
-        if (!k.startsWith(prefix) || entry.limit < clampedLimit || now - entry.at >= cacheTtlMs) continue;
-        const all = entry.result.events;
-        if (all.length <= clampedLimit) {
-          return entry.result;
+      const sliceCachedPage = (
+        pageResult: { events: ConvEvent[]; more: boolean; nextBefore: string | null },
+        targetLimit: number,
+      ): { events: ConvEvent[]; more: boolean; nextBefore: string | null } => {
+        const all = pageResult.events;
+        if (all.length <= targetLimit) {
+          return pageResult;
         }
-        let start = all.length - clampedLimit;
+        let start = all.length - targetLimit;
         const boundaryPos = typeof all[start]?.pos === "string" ? all[start]!.pos!.trim() : "";
         if (boundaryPos && typeof all[start - 1]?.pos === "string" && all[start - 1]!.pos!.trim() === boundaryPos) {
           let forward = start;
@@ -3394,9 +3423,26 @@ export class UnifloAdapter {
         const firstPos = typeof sliced[0]?.pos === "string" && sliced[0]!.pos!.trim() ? sliced[0]!.pos!.trim() : null;
         return {
           events: sliced,
-          more: start > 0 || entry.result.more,
-          nextBefore: start > 0 ? (firstPos ?? entry.result.nextBefore) : entry.result.nextBefore,
+          more: start > 0 || pageResult.more,
+          nextBefore: start > 0 ? (firstPos ?? pageResult.nextBefore) : pageResult.nextBefore,
         };
+      };
+      const prefix = `${sessionKey}\0`;
+      for (const [k, entry] of this.eventsCache) {
+        if (!k.startsWith(prefix) || now - entry.at >= cacheTtlMs) continue;
+        if (entry.limit < clampedLimit && entry.result.more) continue;
+        return sliceCachedPage(entry.result, clampedLimit);
+      }
+      const exactInflight = this.eventsInflight.get(cacheKey);
+      if (exactInflight) return exactInflight;
+      for (const [k, inflightPromise] of this.eventsInflight) {
+        if (!k.startsWith(prefix)) continue;
+        const tail = k.slice(prefix.length);
+        if (tail.includes("\0")) continue; // skip paginated `before` requests
+        const inflightLimit = Number(tail);
+        if (Number.isFinite(inflightLimit) && inflightLimit >= clampedLimit) {
+          return inflightPromise.then((res) => sliceCachedPage(res, clampedLimit));
+        }
       }
     }
     const inflight = this.eventsInflight.get(cacheKey);

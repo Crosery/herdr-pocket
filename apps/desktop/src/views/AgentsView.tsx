@@ -71,7 +71,11 @@ import { AgentUsageCard } from "../components/AgentUsageCard";
 import { BtwSideDrawer, executeAgentBtw, type BtwTurn } from "../components/BtwSideDrawer";
 import { ChatRuntimePinBar, extractClientFallbackTodoList } from "../components/ChatRuntimePinBar";
 import { publishAgentRecentEventsForProcessDetail } from "../components/ProcessDetailModal";
-import { publishClientFallbackTodoList } from "../lib/floatingDock";
+import {
+  clearClientFallbackTodoList,
+  publishClientFallbackTodoList,
+  syncClientFallbackTodoScope,
+} from "../lib/floatingDock";
 import {
   ChatInlineImageThumb,
   ChatInlineVideoCard,
@@ -158,12 +162,14 @@ import {
 import { canUseChatUi } from "../shell/agentInfo";
 import { resolveLocalDirectLauncherArgv } from "../lib/fastLocalCreate";
 import {
+  INITIAL_LOADING_REVEAL_DELAY_MS,
   classifyChatEmptyNotice,
   createSessionPrefetcher,
   getCachedSessionEvents,
   invalidateCachedSession,
   isLiveBusyAgent,
   resolveChatLoadPlan,
+  resolveInitialSessionFetchOptions,
   resolveSessionNotFoundVerdict,
   setCachedSessionEvents,
   shouldPrewarmTermToChat,
@@ -710,7 +716,21 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   );
   const hostHasUniflo = !hostSources || hostSources.length === 0 || hostSources.includes("uniflo");
   const chatDisplayMode = settingsStore.use((s) => s.chatDisplayMode);
-  const [chatInitialLoading, setChatInitialLoading] = useState(false);
+  const [chatInitialLoading, setChatInitialLoading] = useState<boolean>(() => {
+    const exited = Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
+    if (agent.isShell || exited || !agent.sessionKey) return false;
+    const cached = getCachedSessionEvents(agent.key, agent.sessionKey);
+    return !(cached && cached.events.length > 0);
+  });
+  const [chatInitialLoadingRevealed, setChatInitialLoadingRevealed] = useState(false);
+  useEffect(() => {
+    if (!chatInitialLoading) {
+      setChatInitialLoadingRevealed(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setChatInitialLoadingRevealed(true), INITIAL_LOADING_REVEAL_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [chatInitialLoading]);
   const [chatBindingSession, setChatBindingSession] = useState(false);
   const [tab, setTab] = useState<"chat" | "term">(mode ?? initialTab);
   useEffect(() => {
@@ -743,8 +763,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       setTermVisited(true);
       return;
     }
-    if (!termVisited && visible && hostOnline && (agent.source === "hc" || agent.source === "herdr")) {
-      // Fast idle pre-warm for local and remote terminals makes Chat <-> Terminal switches instantaneous without mount flicker.
+    const isLocalDesktopHost = native.available() && Boolean(localHostId && agent.deviceId === localHostId);
+    if (!termVisited && visible && hostOnline && isLocalDesktopHost && (agent.source === "hc" || agent.source === "herdr")) {
+      // Fast idle pre-warm for local desktop terminals makes Chat <-> Terminal switches instantaneous without mount flicker,
+      // while avoiding hidden xterm canvas bloat and terminal.read/resize RPC storms on remote or web Chat sessions.
       const timer = window.setTimeout(() => setTermVisited(true), 32);
       return () => window.clearTimeout(timer);
     }
@@ -1096,6 +1118,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         clearAgentChatQueueState(activeAgentKeyRef.current, { preserveOutgoing: opts.preserveOutgoing });
         dismissBtwTurn(activeAgentKeyRef.current);
       }
+      clearClientFallbackTodoList(activeAgentKeyRef.current);
       if (opts?.resetShellAndSlash !== false) {
         setShellRaw("");
         setDiscoveredSlash([]);
@@ -1501,11 +1524,16 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     if (!hadEventsBeforeFetch) {
       setChatInitialLoading(true);
     }
-    void rpcCall(agent.deviceId, "session.events", { agent: agent.key, limit: 200 })
+    const fetchOpts = resolveInitialSessionFetchOptions({
+      sessionSwitched,
+      hydratedFromSwr: hydratedFromSwrRef.current,
+      cachedEventCount: eventsLenRef.current,
+    });
+    void rpcCall(agent.deviceId, "session.events", { agent: agent.key, limit: fetchOpts.limit })
       .then((res) => {
         if (!alive) return;
         applySessionEventsResponse("initial", agent.key, agent.sessionKey, res, {
-          forceReplace: sessionSwitched || hydratedFromSwrRef.current,
+          forceReplace: fetchOpts.forceReplace,
           merger,
           reqEpoch: initialEpoch,
         });
@@ -2166,14 +2194,23 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     () => (activeSub || agent.isShell ? [] : extractRewindTurnsFromEvents(displayedEvents)),
     [activeSub, agent.isShell, displayedEvents],
   );
+  const agentExitedToShell = Boolean((agent as Agent & { exitedToShell?: boolean }).exitedToShell);
   const fallbackTodoList = useMemo(
-    () => (activeSub || agent.isShell ? null : extractClientFallbackTodoList(displayedEvents, agent.harness)),
-    [activeSub, agent.harness, agent.isShell, displayedEvents],
+    () =>
+      activeSub || agent.isShell || agentExitedToShell
+        ? null
+        : extractClientFallbackTodoList(displayedEvents, agent.harness, { preserveEmptyClear: true }),
+    [activeSub, agent.harness, agent.isShell, agentExitedToShell, displayedEvents],
   );
   useEffect(() => {
-    if (activeSub || agent.isShell) return;
+    if (activeSub) return;
+    if (agent.isShell || agentExitedToShell) {
+      clearClientFallbackTodoList(agent.key);
+      return;
+    }
+    syncClientFallbackTodoScope(agent.key, eventsState.sessionKey ?? agent.sessionKey);
     publishClientFallbackTodoList(agent.key, fallbackTodoList);
-  }, [activeSub, agent.isShell, agent.key, fallbackTodoList]);
+  }, [activeSub, agent.isShell, agent.key, agent.sessionKey, agentExitedToShell, eventsState.sessionKey, fallbackTodoList]);
   useEffect(() => {
     if (activeSub) return;
     publishAgentRecentEventsForProcessDetail(agent.key, displayedEvents);
@@ -4378,6 +4415,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                   </PocketButton>
                 }
               />
+            ) : emptyNoticeKind === "loading_history" && !chatInitialLoadingRevealed ? (
+              null
             ) : emptyNoticeKind === "binding_session" || emptyNoticeKind === "loading_history" ? (
               <EmptyState
                 mood="waiting"
@@ -4863,6 +4902,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         {!isPlainShellChat ? (
           <ChatRuntimePinBar
             agent={agent}
+            visible={visible}
             fallbackTodoList={fallbackTodoList}
             onOpenInspector={(tab) => {
               if (typeof window !== "undefined") {
@@ -6631,6 +6671,9 @@ export function CreateAgentModal({
         task: trimmedTask,
         ...(!spaceId && useWorktree && worktreeBranch.trim() ? { worktreeBranch: worktreeBranch.trim() } : {}),
       }, 30_000);
+      if (!res || typeof res.agent !== "string" || !res.agent.trim()) {
+        throw new Error("创建失败：服务端未返回有效实例标识");
+      }
       onOpenChange(false);
       setTask("");
       onCreated({

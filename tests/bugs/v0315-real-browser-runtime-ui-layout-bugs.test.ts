@@ -535,6 +535,7 @@ describe("B-315-UI-01..02: Real Headless Chrome Runtime UI Layout, Concentric Ri
     });
     const agentTodo0Live = makeUiAgent("t0", { todos: makeTodoList(5, 0, 1), procs: [] });
     const agentTodo12 = makeUiAgent("t12", { todos: makeTodoList(12, 2, 1), procs: [] });
+    const agentTodo20 = makeUiAgent("t20", { todos: makeTodoList(20, 6, 1), procs: [] });
 
     const renderPin = (agent: any, defaultExpanded: boolean) =>
       renderToStaticMarkup(React.createElement(ChatRuntimePinBar, { agent, defaultExpanded }));
@@ -604,7 +605,7 @@ describe("B-315-UI-01..02: Real Headless Chrome Runtime UI Layout, Concentric Ri
 <html data-theme="${theme}"><head><meta charset="utf-8" /><style>
 ${CSS_BUNDLE}
 html, body { height: auto !important; overflow: visible !important; padding: 16px; background: var(--page); color: var(--ink); }
-.stage { position: relative; height: 244px; display: flex; flex-direction: column; justify-content: flex-end; margin-bottom: 16px; }
+.stage { position: relative; height: 520px; display: flex; flex-direction: column; justify-content: flex-end; margin-bottom: 16px; }
 .head-mock { display: flex; padding: 6px; container-type: inline-size; container-name: panehead; width: 520px; margin-bottom: 8px; }
 .desc-pair { display: flex; gap: 24px; padding: 12px; background: var(--surface); }
 .desc-box { width: 420px; padding: 6px 8px; background: var(--surface); }
@@ -615,12 +616,12 @@ html, body { height: auto !important; overflow: visible !important; padding: 16p
   <div data-case="pin-0live" style="width: 420px">${renderPin(agentTodo0Live, false)}</div>
   <div data-case="ring-1of6">${renderToStaticMarkup(React.createElement(RadialTodoRing, { size: 14, pct: 17, live: true, done: false, indeterminate: false }))}</div>
   <div data-case="ring-2of5">${renderToStaticMarkup(React.createElement(RadialTodoRing, { size: 14, pct: 40, live: true, done: false, indeterminate: false }))}</div>
-  <div class="stage" data-case="drawer-3proc" style="width: 640px">${renderPin(agent3, true)}</div>
-  <div class="stage" data-case="drawer-6proc" style="width: 640px">${renderPin(agent6, true)}</div>
-  <div class="stage" data-case="drawer-12proc-narrow" style="width: 420px">${renderPin(agent12, true)}</div>
   <div class="stage" data-case="drawer-6todos" style="width: 640px">${renderPin(agentTodo1of6, true)}</div>
   <div class="stage" data-case="drawer-12todos-narrow" style="width: 420px">${renderPin(agentTodo12, true)}</div>
+  <div class="stage" data-case="drawer-20todos-narrow" style="width: 420px">${renderPin(agentTodo20, true)}</div>
+  <div data-case="pop-procs-3" style="width: 640px; max-height: 320px; display: flex; flex-direction: column;">${renderPop(agent3, "processes")}</div>
   <div data-case="pop-procs" style="width: 420px; max-height: 320px; display: flex; flex-direction: column;">${renderPop(agent6, "processes")}</div>
+  <div data-case="pop-procs-12" style="width: 420px; max-height: 320px; display: flex; flex-direction: column;">${renderPop(agent12, "processes")}</div>
   <div data-case="pop-todos" style="width: 420px; max-height: 320px; display: flex; flex-direction: column;">${renderPop(agentTodo1of6, "todos")}</div>
   <div class="desc-pair">
     <div class="desc-box"><div id="desc-clipped" class="rt-proc-cmd mono truncate">agy known-good/agy npm rea-agents@6.4.0 mcp python3_gypq</div></div>

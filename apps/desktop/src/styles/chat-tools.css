@@ -3550,3 +3550,10 @@
 .vlab-bar.raw {
   background: var(--faint);
 }
+
+/* Keep active tool-call spinners and typing dots alive while the window is visible (even after 45s user-idle
+   or side-by-side blur); still pause/stop under hidden (data-idle), low-power (data-calm), and reduced-motion. */
+:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .act-spin,
+:root:is([data-blurred], [data-user-idle], [data-app-focused="false"]):not([data-idle]):not([data-calm]) .chat-typing-dots span {
+  animation-play-state: running !important;
+}

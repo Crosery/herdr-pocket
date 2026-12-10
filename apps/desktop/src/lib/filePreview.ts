@@ -63,16 +63,59 @@ interface XmlNode {
   text: string;
 }
 
-const UTF8_DECODER = new TextDecoder("utf-8");
-const UTF16LE_DECODER = new TextDecoder("utf-16le");
-const LATIN1_DECODER = new TextDecoder("latin1");
-const GB18030_DECODER = (() => {
-  try {
-    return new TextDecoder("gb18030");
-  } catch {
-    return LATIN1_DECODER;
-  }
-})();
+/** Rotate cached `TextDecoder` instances at 256 MiB to stay far below WebKit's 2 GiB cumulative RangeError cliff. */
+const FILE_PREVIEW_TEXT_DECODER_ROTATE_BYTES = 256 * 1024 * 1024;
+
+interface RotatingDecoder {
+  decode(bytes: Uint8Array): string;
+}
+
+function createRotatingDecoder(label: string, fallback?: RotatingDecoder): RotatingDecoder {
+  let dec: TextDecoder | null = null;
+  let bytesDecoded = 0;
+  let supported = true;
+  const instantiate = (): TextDecoder | null => {
+    if (!supported || typeof TextDecoder === "undefined") return null;
+    try {
+      return new TextDecoder(label);
+    } catch {
+      supported = false;
+      return null;
+    }
+  };
+  return {
+    decode(bytes: Uint8Array): string {
+      if (!dec || bytesDecoded + bytes.byteLength > FILE_PREVIEW_TEXT_DECODER_ROTATE_BYTES) {
+        dec = instantiate();
+        bytesDecoded = 0;
+      }
+      if (!dec) return fallback ? fallback.decode(bytes) : "";
+      try {
+        const out = dec.decode(bytes);
+        bytesDecoded += bytes.byteLength;
+        return out;
+      } catch {
+        dec = instantiate();
+        bytesDecoded = 0;
+        if (dec) {
+          try {
+            const out = dec.decode(bytes);
+            bytesDecoded = bytes.byteLength;
+            return out;
+          } catch {
+            dec = null;
+          }
+        }
+        return fallback ? fallback.decode(bytes) : "";
+      }
+    },
+  };
+}
+
+const UTF8_DECODER = createRotatingDecoder("utf-8");
+const UTF16LE_DECODER = createRotatingDecoder("utf-16le");
+const LATIN1_DECODER = createRotatingDecoder("latin1");
+const GB18030_DECODER = createRotatingDecoder("gb18030", LATIN1_DECODER);
 
 export function decodeBase64Fast(b64: string): Uint8Array {
   const fromB64 = (Uint8Array as unknown as { fromBase64?: (s: string) => Uint8Array }).fromBase64;

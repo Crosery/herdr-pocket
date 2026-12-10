@@ -8,6 +8,8 @@ const execFileAsync = promisify(execFile);
 
 const WINDOW_CACHE_MS = 15_000;
 const QUOTA_CACHE_MS = 30_000;
+const QUOTA_CLI_TIMEOUT_MS = 3_500;
+const QUOTA_CLI_MAX_BUFFER_BYTES = 512 * 1024;
 
 interface CachedWindow {
   at: number;
@@ -15,8 +17,10 @@ interface CachedWindow {
 }
 
 const windowCache = new Map<string, CachedWindow>();
+const windowInFlight = new Map<string, Promise<{ rows: UsageRow[]; total: UsageRow } | null>>();
 let quotaCache: { at: number; bars: AgentQuotaBar[] } | null = null;
 let quotaInFlight: Promise<AgentQuotaBar[]> | null = null;
+let quotaCacheEpoch = 0;
 
 function sanitizeAccountLabel(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
@@ -100,30 +104,52 @@ export function parseOmpUsageJson(raw: string): AgentQuotaBar[] {
   return bars;
 }
 
-export async function getDefaultOmpQuotas(): Promise<AgentQuotaBar[]> {
-  if (quotaCache && Date.now() - quotaCache.at < QUOTA_CACHE_MS) return quotaCache.bars;
+function refreshOmpQuotasInBackground(): Promise<AgentQuotaBar[]> {
   if (quotaInFlight) return quotaInFlight;
-  quotaInFlight = (async () => {
+  const epoch = quotaCacheEpoch;
+  let job: Promise<AgentQuotaBar[]> | null = null;
+  job = (async () => {
     try {
       const found = await findPrograms(["omp"]);
       const bin = found.get("omp");
       if (!bin) {
-        quotaCache = { at: Date.now(), bars: [] };
+        if (epoch === quotaCacheEpoch) quotaCache = { at: Date.now(), bars: [] };
         return [];
       }
-      const { stdout } = await execFileAsync(bin, ["usage", "--json", "--redact"], { timeout: 3500, maxBuffer: 512 * 1024 });
+      const { stdout } = await execFileAsync(bin, ["usage", "--json", "--redact"], {
+        timeout: QUOTA_CLI_TIMEOUT_MS,
+        maxBuffer: QUOTA_CLI_MAX_BUFFER_BYTES,
+      });
       const bars = parseOmpUsageJson(stdout);
-      quotaCache = { at: Date.now(), bars };
+      if (epoch === quotaCacheEpoch) quotaCache = { at: Date.now(), bars };
       return bars;
     } catch {
       const fallback = quotaCache?.bars ?? [];
-      quotaCache = { at: Date.now(), bars: fallback };
+      if (epoch === quotaCacheEpoch) quotaCache = { at: Date.now(), bars: fallback };
       return fallback;
     } finally {
-      quotaInFlight = null;
+      if (quotaInFlight === job) quotaInFlight = null;
     }
   })();
-  return quotaInFlight;
+  quotaInFlight = job;
+  return job;
+}
+
+/**
+ * Non-blocking stale-while-revalidate reader for `omp usage --json --redact`:
+ * returns cached quota bars immediately in O(1) (~0ms) and refreshes in the background when
+ * missing or expired so `agent.usage` RPCs are never stalled by the 3.5s CLI probe.
+ */
+export async function getDefaultOmpQuotas(): Promise<AgentQuotaBar[]> {
+  if (quotaCache && Date.now() - quotaCache.at < QUOTA_CACHE_MS) return quotaCache.bars;
+  void refreshOmpQuotasInBackground();
+  return quotaCache?.bars ?? [];
+}
+
+/** Seeds the `omp usage` quota cache asynchronously in the background without blocking startup or RPCs. */
+export function warmOmpQuotasInBackground(): void {
+  if (quotaCache && Date.now() - quotaCache.at < QUOTA_CACHE_MS) return;
+  void refreshOmpQuotasInBackground();
 }
 
 export interface CachedSessionUsageSummary {
@@ -186,14 +212,31 @@ function getWarmWindowUsage(since: "24h" | "7d"): { rows: UsageRow[]; total: Usa
 async function cachedWindowUsage(uniflo: UsageLike, since: "24h" | "7d"): Promise<{ rows: UsageRow[]; total: UsageRow } | null> {
   const hit = windowCache.get(since);
   if (hit && Date.now() - hit.at < WINDOW_CACHE_MS) return hit.data;
-  try {
-    const res = await uniflo.usage(since, "harness");
-    const data = { rows: res.rows, total: res.total };
-    windowCache.set(since, { at: Date.now(), data });
-    return data;
-  } catch {
-    return hit?.data ?? null;
+  const runRefresh = () => {
+    const existing = windowInFlight.get(since);
+    if (existing) return existing;
+    let p: Promise<{ rows: UsageRow[]; total: UsageRow } | null> | null = null;
+    p = (async () => {
+      try {
+        const res = await uniflo.usage(since, "harness");
+        const data = { rows: res.rows, total: res.total };
+        windowCache.set(since, { at: Date.now(), data });
+        return data;
+      } catch {
+        return windowCache.get(since)?.data ?? null;
+      } finally {
+        if (windowInFlight.get(since) === p) windowInFlight.delete(since);
+      }
+    })();
+    windowInFlight.set(since, p);
+    return p;
+  };
+  if (hit) {
+    // Serve warm stale window immediately and revalidate asynchronously.
+    void runRefresh();
+    return hit.data;
   }
+  return runRefresh();
 }
 
 function pickHarnessWindow(
@@ -208,7 +251,10 @@ function pickHarnessWindow(
 
 export function clearUsageCachesForTest(): void {
   windowCache.clear();
+  windowInFlight.clear();
+  quotaCacheEpoch += 1;
   quotaCache = null;
+  quotaInFlight = null;
 }
 
 export async function getAgentUsageReport(

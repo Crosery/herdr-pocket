@@ -13,7 +13,15 @@ import { ImageAddon } from "@xterm/addon-image";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebglAddon } from "@xterm/addon-webgl";
 import "@xterm/xterm/css/xterm.css";
-import { LARGE_PUT_LIMITS, PUT_LIMITS, applyRows, configKeySpec, type Agent, type TerminalDisplay } from "@herdr-pocket/protocol";
+import {
+  LARGE_PUT_LIMITS,
+  PUT_LIMITS,
+  applyRows,
+  configKeySpec,
+  createRotatingUtf8StreamDecoder,
+  type Agent,
+  type TerminalDisplay,
+} from "@herdr-pocket/protocol";
 import { copyToClipboard, detectPlatform, openExternalUrl } from "../lib/bridge";
 import { hasFileJumpModifier, openAgentFileTarget } from "../lib/openFileTarget";
 import { setConfig, useClientConfig } from "../lib/config";
@@ -530,6 +538,7 @@ export function TerminalSurface({
   const [resizeHud, setResizeHud] = useState<{ cols: number; rows: number } | null>(null);
   const reattachLocalRef = useRef<(() => void) | null>(null);
   const onActivatedAttachRef = useRef<(() => void) | null>(null);
+  const onDeactivatedPauseRef = useRef<(() => void) | null>(null);
   const clearOverlaysRef = useRef<(() => void) | null>(null);
   const onMissingVirtualAssetRef = useRef<(() => void) | null>(null);
   const placementSeqRef = useRef(0);
@@ -1081,6 +1090,7 @@ export function TerminalSurface({
         return;
       }
       const localConnId = localConnRef.current;
+      if (!activeRef.current) return;
       if (!localConnId && (localAttachPendingRef.current || !relayActiveRef.current)) {
         return;
       }
@@ -1713,7 +1723,7 @@ export function TerminalSurface({
     let fallbackLines: string[] = [];
     const splitter = new KittyApcSplitter();
     const placeholderRewriter = new KittyUnicodePlaceholderRewriter();
-    const textDecoder = new TextDecoder("utf-8", { fatal: false });
+    const textDecoder = createRotatingUtf8StreamDecoder();
     let pendingBytes: Uint8Array[] = [];
     let flushRaf = 0;
 
@@ -3549,7 +3559,7 @@ export function TerminalSurface({
         if (doReclaimAfterRaw) {
           reclaimAfterInitialRaw = false;
         }
-        writeSegmented(textDecoder.decode(merged, { stream: true }));
+        writeSegmented(textDecoder.decode(merged));
         if ((needsInitialReveal && !initialRevealQueued) || resetForRaw || doReclaimAfterRaw) {
           if (needsInitialReveal) initialRevealQueued = true;
           term.write("", () => {
@@ -3725,18 +3735,12 @@ export function TerminalSurface({
     };
 
     let lastRawSeq: number | null = null;
-    const startRelayStream = () => {
-      if (!alive || unsubRelay || agent.key.includes("/pending:")) return;
-      lastRawSeq = null;
-      if (!initialReadyDone) {
-        initialAttachPending = true;
-      }
-      if (!initialReadyDone && !hostReadyFallback) {
-        hostReadyFallback = window.setTimeout(() => markHostReady("relay"), RELAY_HOST_READY_FALLBACK_MS);
-      }
+    let pendingRelayOnActivate = false;
+    let pendingRelayFallbackOnActivate = false;
+    const armRelayFallback = () => {
       relayFallback?.dispose();
       relayFallback = createRelayFallbackController({
-        isAlive: () => alive,
+        isAlive: () => alive && activeRef.current,
         hasSawRaw: () => sawRaw,
         readScreen: () => rpcCall(agent.deviceId, "terminal.read", { agent: agent.key, lines: 200 }),
         onFallbackReadStart: () => {
@@ -3754,6 +3758,24 @@ export function TerminalSurface({
         setTimeoutFn: (fn, ms) => window.setTimeout(fn, ms) as unknown as ReturnType<typeof setTimeout>,
         clearTimeoutFn: (id) => window.clearTimeout(id as unknown as number),
       });
+      relayFallback.start();
+    };
+    const startRelayStream = () => {
+      if (!alive || unsubRelay || agent.key.includes("/pending:")) return;
+      if (!activeRef.current) {
+        pendingRelayOnActivate = true;
+        return;
+      }
+      pendingRelayOnActivate = false;
+      pendingRelayFallbackOnActivate = false;
+      lastRawSeq = null;
+      if (!initialReadyDone) {
+        initialAttachPending = true;
+      }
+      if (!initialReadyDone && !hostReadyFallback) {
+        hostReadyFallback = window.setTimeout(() => markHostReady("relay"), RELAY_HOST_READY_FALLBACK_MS);
+      }
+      armRelayFallback();
       relayActiveRef.current = true;
       unsubRelay = subscribeStream(
         agent.deviceId,
@@ -3848,7 +3870,6 @@ export function TerminalSurface({
           relayFallback?.onStreamState(state);
         },
       );
-      relayFallback.start();
     };
 
     const armSafetyReveal = () => {
@@ -3873,10 +3894,29 @@ export function TerminalSurface({
 
     let readyToAttachResolve: (() => void) | null = null;
     const isLayoutAttachable = () =>
-      hostEl.clientWidth >= 60 && hostEl.clientHeight >= 40;
+      activeRef.current && hostEl.clientWidth >= 60 && hostEl.clientHeight >= 40;
+    const pauseInactiveRelay = () => {
+      if (!alive || activeRef.current) return;
+      if (relayFallback) {
+        relayFallback.dispose();
+        relayFallback = null;
+        if (unsubRelay && !sawRaw) {
+          pendingRelayFallbackOnActivate = true;
+        }
+      }
+    };
     const notifyAttachReady = () => {
       if (activeRef.current && !initialReadyDone) {
         armSafetyReveal();
+      }
+      if (activeRef.current && alive) {
+        if (pendingRelayOnActivate && !unsubRelay && !activeLocalConnId) {
+          pendingRelayOnActivate = false;
+          startRelayStream();
+        } else if (pendingRelayFallbackOnActivate && unsubRelay && !sawRaw && !relayFallback) {
+          pendingRelayFallbackOnActivate = false;
+          armRelayFallback();
+        }
       }
       if (readyToAttachResolve && isLayoutAttachable()) {
         const resolve = readyToAttachResolve;
@@ -3885,6 +3925,7 @@ export function TerminalSurface({
       }
     };
     onActivatedAttachRef.current = notifyAttachReady;
+    onDeactivatedPauseRef.current = pauseInactiveRelay;
     const waitUntilAttachable = async (): Promise<void> => {
       if (isLayoutAttachable()) return;
       await new Promise<void>((resolve) => {
@@ -4324,6 +4365,9 @@ export function TerminalSurface({
       if (onActivatedAttachRef.current === notifyAttachReady) {
         onActivatedAttachRef.current = null;
       }
+      if (onDeactivatedPauseRef.current === pauseInactiveRelay) {
+        onDeactivatedPauseRef.current = null;
+      }
       if (readyToAttachResolve) {
         const resolve = readyToAttachResolve;
         readyToAttachResolve = null;
@@ -4522,6 +4566,7 @@ export function TerminalSurface({
       cancelWheelAnimRef.current?.();
       if (!active) {
         prevActiveRef.current = false;
+        onDeactivatedPauseRef.current?.();
       }
       if (localConnId) {
         void localTermFocus(localConnId, false);
